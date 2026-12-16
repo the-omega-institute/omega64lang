@@ -4,11 +4,11 @@
 
 用 `target/release/omega64lang-cli --selectors INPUT ../omega64mm0/spec/selectors.mm0 NEW_DIR`
 从同一批节点生成 program.rs、接线、原生证书和选择器 MM0、MM1。用固定内核提交
-[fcc7a0f](https://github.com/the-omega-institute/omega64mm0/tree/fcc7a0ff832af87ae61b381b93c5464664c9449f)
+[dda5049](https://github.com/the-omega-institute/omega64mm0/tree/dda504901ba345c051d7bab830be6c74aea1c162)
 的真值表。用 `rustc --edition=2021 NEW_DIR/program.rs -o NEW_DIR/native` 编译。
 消费者用 mm0-rs compile -W -s 和独立的 Rust、C 检查器核对。每条声明沿用相同
-的全 ok 前提。输出只决定目标的比较方向。此入口支持 1 至 3、15、19、21、22、
-24 至 29，plane 参数与移位距离限字面量。两份文本各限 16 MiB。
+的全 ok 前提。输出决定目标的比较方向。此入口支持 1 至 6、15 至 22、
+24 至 29 和 32，plane 参数与移位距离限字面量。两份文本各限 16 MiB。
 不支持的输入直接失败。完整原生闭合验收仍使用下面的原始路径。该提交仅供候选联调。
 
 当加减法左端引用另一条加减法且右端为字面量时，编译器在 MM1 中分步证明进借位。

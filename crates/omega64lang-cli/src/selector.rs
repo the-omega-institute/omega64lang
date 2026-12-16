@@ -23,7 +23,50 @@ fn wire(word: u64, position: usize, edge: bool) -> String {
     }
 }
 
-// verus-boundary fe9c66f6857700368e5ec379161572c0a589d7eb08145196c3a7c1e66fa78e48 Lowers a typed node to MM0 wire definitions. The external checker reconstructs this mapping separately.
+// After reading j bits, n plus the remaining length must reach 2^w
+// to affect the bit. A crossing exchanges the selector arguments.
+// verus-boundary d96ab3107d7f1a92c255ee3ce0743234ec7299414037f706b74c706d57faff17 Serializes counter states in declaration order for the independent verifier.
+fn counter(buf: &mut String, i: usize, inputs: Vec<String>) -> Vec<String> {
+    let mut totals = vec![];
+    let mut serial = 0usize;
+    while (1usize << totals.len()) <= inputs.len() {
+        let w = totals.len();
+        let span = 1usize << w;
+        let mut base = 0;
+        for (j, x) in inputs.iter().enumerate().rev() {
+            let next = |count: usize| {
+                let n = count % span;
+                let start = span.saturating_sub(inputs.len() - j - 1);
+                let name = if n < start {
+                    "low".into()
+                } else {
+                    format!("ct{i}n{}", base + (n - start))
+                };
+                if count < span {
+                    format!("( {name} f t )")
+                } else {
+                    format!("( {name} t f )")
+                }
+            };
+            let first = serial;
+            for n in 0..=j.min(span - 1) {
+                if n + inputs.len() - j >= span {
+                    define(
+                        buf,
+                        format!("ct{i}n{serial}"),
+                        &format!("{x} {} {}", next(n), next(n + 1)),
+                    );
+                    serial += 1;
+                }
+            }
+            base = first;
+        }
+        totals.push(format!("ct{i}n{base}"));
+    }
+    totals
+}
+
+// verus-boundary 86328f4216b166e63d043c2eb457b97278e71d222b0e1b242126b22cc8a2b6da Lowers a typed node to MM0 wire definitions. The external checker reconstructs this mapping separately.
 fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
     let n = r.node;
     let bad = || format!("unsupported selector operands on line {}", r.line);
@@ -31,7 +74,29 @@ fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
         return Err(bad());
     }
     let input = |j| wire(n.x, j, n.refs & 1 != 0);
-    let mut carry = String::from(if n.op == 24 { "high" } else { "low" });
+    let mut carry = String::from(if matches!(n.op, 24 | 32) {
+        "high"
+    } else {
+        "low"
+    });
+    let totals = match n.op {
+        4 => counter(buf, i, (0..64).map(input).collect()),
+        6 => {
+            let digits = (0..30)
+                .map(|j| {
+                    let any = define(
+                        buf,
+                        format!("nz{i}d{j}"),
+                        &table("union", &input(2 * j), &input(2 * j + 1)),
+                    );
+                    define(buf, format!("zero{i}d{j}"), &format!("{any} t f"))
+                })
+                .collect();
+            counter(buf, i, digits)
+        }
+        17 => counter(buf, i, vec![input(3), input(4), input(5)]),
+        _ => Vec::new(),
+    };
     for w in 0..64 {
         let x = input(w);
         let y = wire(n.y, w, n.refs & 2 != 0);
@@ -47,6 +112,17 @@ fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
                 let a = index.map(input).unwrap_or_else(|| "low".into());
                 format!("{a} f t")
             }
+            4 | 6 | 17 => format!("{} f t", totals.get(w).map_or("low", String::as_str)),
+            5 if w < 6 => format!("{y} f t"),
+            5 if w < 60 => format!("{} f t", input(w - 6)),
+            5 if w == 63 => format!("{x} t f"),
+            5 => format!("{x} f t"),
+            16 if w < 3 => format!("{x} f t"),
+            16 if w < 6 => table("xor", &input(w % 3), &wire(n.y, w % 3, n.refs & 2 != 0)),
+            18 if w < 3 => table("xor", &x, &input(w + 3)),
+            18 if w < 6 => format!("{x} f t"),
+            20 if (0x0e38e38e38e38e38u64 >> w) & 1 == 1 => format!("{x} f t"),
+            16 | 18 | 20 => "low f t".into(),
             15 | 19 => {
                 let mut all = String::from("high");
                 let mask = if n.op == 19 { 31 } else { n.x };
@@ -65,8 +141,13 @@ fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
             21 | 25 => table("meet", &x, &y),
             26 => table("union", &x, &y),
             27 => table("xor", &x, &y),
-            22 | 24 => {
-                let b = if n.op == 24 {
+            22 | 24 | 32 => {
+                let (x, y) = if n.op == 32 {
+                    (String::from("low"), x)
+                } else {
+                    (x, y)
+                };
+                let b = if n.op != 22 {
                     define(buf, format!("inv{i}w{w}"), &format!("{y} t f"))
                 } else {
                     y
@@ -198,6 +279,23 @@ mod tests {
         assert!(b.proof.contains("union01"));
         assert_eq!(b.proof.matches(" = 'h;").count(), 5);
         assert_eq!(b.spec.matches("theorem ").count(), 5);
+    }
+    #[test]
+    fn word_and_address_edges() {
+        let src = "count 18446744073709551615 0 0\neyes 0 0 0\nzoom 0 63 0\ncell 2 7 0\nconj $3 0 0\nshell $3 0 0\nshadow 13 0 0\nneg 1 0 0";
+        let mut rows = parse(src).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.out).collect::<Vec<_>>(),
+            [64, 30, (1 << 63) + 63, 42, 47, 2, 8, u64::MAX]
+        );
+        let a = render(&rows, "", true).unwrap();
+        rows[0].out ^= 64;
+        let b = render(&rows, "", true).unwrap();
+        assert_eq!(
+            a.spec.split_once("theorem ").unwrap().0,
+            b.spec.split_once("theorem ").unwrap().0
+        );
+        assert_ne!(a.spec, b.spec);
     }
     #[test]
     fn composed_carries_preserve_source_and_proof_budget() {

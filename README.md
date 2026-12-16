@@ -3,9 +3,9 @@
 Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
 MM0 computation profile with a fixed board premise. The same parsed rows
 produce program.rs, native evidence, source map, MM0 and MM1. Compile program.rs
-with rustc and MM1 with mm0-rs compile -W -s. Use the [pinned kernel's tables](https://github.com/the-omega-institute/omega64mm0/blob/fcc7a0ff832af87ae61b381b93c5464664c9449f/spec/selectors.mm0).
-This covers 1-3, 15 with literal inputs, 19, 21, 22 and 24-29 with literal
-shift distances. Other operations fail explicitly. MM0 and MM1 are capped at
+with rustc and MM1 with mm0-rs compile -W -s. Use the [pinned kernel's tables](https://github.com/the-omega-institute/omega64mm0/blob/dda504901ba345c051d7bab830be6c74aea1c162/spec/selectors.mm0).
+This covers 1-6, 15 with literal inputs, 16-22, 24-29 and 32. Shift distances
+must be literal. Other operations fail explicitly. MM0 and MM1 are capped at
 16 MiB each. Keep the original native closed checks for independent acceptance.
 
 When the left input of plus or minus refers to another plus or minus
