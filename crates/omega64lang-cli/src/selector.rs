@@ -66,10 +66,98 @@ fn counter(buf: &mut String, i: usize, inputs: Vec<String>) -> Vec<String> {
     totals
 }
 
-// verus-boundary f86e400dac2614bb3ca8ca945934b80a6f6ee88689a17aeb7120cf6260a66fef Lowers a typed node to MM0 wire definitions. The external checker reconstructs this mapping separately.
+// verus-boundary 479bd3d22bae8b9670f727e4f1386a98f56d4c3673391ef927ba2e0161b6330b Writes MM0 borrow, carry and guarded lane definitions from the same parsed node as the Rust emitter.
+fn lanes(buf: &mut String, i: usize, r: &Row) {
+    let n = r.node;
+    let arg = |v, mask, w| wire(v, w, n.refs & mask != 0);
+    let mut failed = String::from("low");
+    let mut updated = vec![];
+    for lane in 0..6 {
+        let zero = |v: u64, flag| n.refs & flag == 0 && (v >> (lane * 10)) & 511u64 == 0;
+        let subtract = !zero(n.z, 4);
+        let plus = !zero(n.y, 2);
+        let mut borrow = String::from("low");
+        let mut carry = String::from("low");
+        for w in 10 * lane..10 * lane + 9 {
+            let x = arg(n.x, 1, w);
+            let d = arg(n.z, 4, w);
+            let mut cell = |symbol: &str, op: &str, a: &str, b: &str, c: &str| {
+                let lo = table(&format!("{op}0"), b, c);
+                let hi = table(&format!("{op}1"), b, c);
+                define(
+                    buf,
+                    format!("{symbol}{i}w{w}"),
+                    &format!("{a} ( {lo} ) ( {hi} )"),
+                )
+            };
+            if n.op == 7 {
+                let add = arg(n.y, 2, w);
+                let diff = if subtract {
+                    cell("d", "sum", &x, &d, &borrow)
+                } else {
+                    x.clone()
+                };
+                updated.push(if plus {
+                    cell("s", "sum", &diff, &add, &carry)
+                } else {
+                    diff.clone()
+                });
+                if plus && w % 10 != 8 {
+                    carry = cell("c", "carry", &diff, &add, &carry);
+                }
+            }
+            if subtract {
+                borrow = if n.refs & 4 != 0 {
+                    cell("b", "borrow", &x, &d, &borrow)
+                } else {
+                    let rhs = if n.z >> w & 1 == 0 {
+                        format!("{borrow} ( borrow000 f t ) ( {x} ( borrow001 f t ) ( borrow101 f t ) )")
+                    } else {
+                        format!("{borrow} ( {x} ( borrow010 f t ) ( borrow110 f t ) ) ( borrow111 f t )")
+                    };
+                    define(buf, format!("b{i}w{w}"), &rhs)
+                };
+            }
+        }
+        if !subtract {
+            continue;
+        }
+        failed = define(
+            buf,
+            format!("m{i}l{lane}"),
+            &table("union", &failed, &borrow),
+        );
+    }
+    for w in 0..64 {
+        let x = arg(n.x, 1, w);
+        let expr = if n.op == 8 {
+            if w == 0 {
+                format!("{failed} t f")
+            } else {
+                "low f t".to_string()
+            }
+        } else if w < 60 && w % 10 < 9 {
+            let value = &updated[w - w / 10];
+            if value == &x {
+                format!("{x} f t")
+            } else {
+                format!("{failed} ( {value} f t ) ( {x} f t )")
+            }
+        } else {
+            format!("{x} f t")
+        };
+        define(buf, format!("r{i}w{w}"), &expr);
+    }
+}
+
+// verus-boundary 46254c28d687d4e3d35e224737d7a06c89c80be4046eb878e8c82947c8dbf0e2 Lowers a typed node to MM0 wire definitions. The external checker reconstructs this mapping separately.
 fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
     let n = r.node;
     let bad = || format!("unsupported selector operands on line {}", r.line);
+    if matches!(n.op, 7 | 8) {
+        lanes(buf, i, r);
+        return Ok(());
+    }
     if (n.op == 15 && n.refs != 0) || (matches!(n.op, 28 | 29) && n.refs & 2 != 0) {
         return Err(bad());
     }
@@ -284,6 +372,24 @@ mod tests {
         assert!(b.proof.contains("union01"));
         assert_eq!(b.proof.matches(" = 'h;").count(), 5);
         assert_eq!(b.spec.matches("theorem ").count(), 5);
+    }
+    #[test]
+    fn guarded_lane_selection() {
+        let mut rows = parse("step 1026 1 1025\nhit $0 0 1024\nstep $0 0 1024\nhit 511 1 1024\nstep 511 1 1024\nhit 1 0 1").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.out).collect::<Vec<_>>(),
+            [2, 0, 2, 0, 511, 1]
+        );
+        let a = render(&rows, "", true).unwrap();
+        rows[1].out = 1;
+        let b = render(&rows, "", true).unwrap();
+        assert_eq!(
+            a.spec.split_once("theorem ").unwrap().0,
+            b.spec.split_once("theorem ").unwrap().0
+        );
+        assert_ne!(a.spec, b.spec);
+        assert!(parse("hit 511 1 0").is_err());
+        assert!(parse("step 0 512 1").is_err());
     }
     #[test]
     fn word_and_address_edges() {

@@ -3,8 +3,11 @@
 Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
 MM0 computation profile with a fixed board premise. The same parsed rows
 produce program.rs, native evidence, source map, MM0 and MM1. Compile program.rs
-with rustc and MM1 with mm0-rs compile -W -s. Use the [pinned kernel's tables](https://github.com/the-omega-institute/omega64mm0/blob/60408d7ef5bd9cafd10bf081f64ff5b6da9680f5/spec/selectors.mm0).
-This covers 1-6, 15 with literal inputs, 16-22, 24-29 and 32. Shift distances
+with rustc and MM1 with mm0-rs compile -W -s. Use the [pinned kernel's tables](https://github.com/the-omega-institute/omega64mm0/blob/4d71b1b7d903318a300c7b72ba2863b2abd33290/spec/selectors.mm0).
+Step and hit share the six-lane borrow guard in the MM0 definitions.
+The compiler skips zero literal lanes and shortens borrow chains when the
+incoming borrow equals the subtrahend bit. References keep the original wires.
+This covers 1-8, 15 with literal inputs, 16-22, 24-29 and 32. Shift distances
 must be literal. Other operations fail explicitly. MM0 and MM1 are capped at
 16 MiB each. Keep the original native closed checks for independent acceptance.
 
