@@ -5,5 +5,5 @@ case "$#:${1-}" in
     0:|1:--verify-only) ;;
     *) exit 2 ;;
 esac
-cargo test --locked --workspace
+cargo test --locked --workspace -- --show-output
 cargo build --release --locked --workspace
