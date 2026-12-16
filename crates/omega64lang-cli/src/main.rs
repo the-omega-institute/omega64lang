@@ -11,7 +11,7 @@ struct Row {
     out: u64,
 }
 
-// verus-boundary 2dea2356e715a733b5fe079df404ad32aa2cd08f061b54c1e4751d4f4b1291c2 Converts UTF-8 lines to nodes via checked digits, prefix lookup, slot validation and the pinned evaluator. The source map and forwarding of typed references remain external.
+// verus-boundary d78de952f520b8c08075a8420f3d2daed257437ef36dbb1773b8f8a1e8754d41 Converts UTF-8 lines to nodes via checked digits, prefix lookup, slot validation and the pinned evaluator. The source map and forwarding of typed references remain external.
 fn parse(src: &str) -> Result<Vec<Row>, String> {
     if src.len() > 524288 {
         return Err("input exceeds 512 KiB".into());
@@ -107,7 +107,7 @@ struct Files {
     rust: String,
 }
 
-// verus-boundary e443a6b167079a4b5b50f2b15fcf2711e59e1f553df2ca6f3b7b80a8477c5bf9 Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
+// verus-boundary be8445ea2b07ccd9607817b618a009ef5ad7581f71246cd8ab995363147ca148 Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
 fn compile(src: &str, genesis: &str) -> Result<Files, String> {
     let rows = parse(src)?;
     let mut f = Files {

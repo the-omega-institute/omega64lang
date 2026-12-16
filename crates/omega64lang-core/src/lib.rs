@@ -83,7 +83,7 @@ pub enum View {
             x==Some(View::Matrix) || (op<=27 && y==Some(View::Matrix)),
 ))]
 pub fn layout(op: u64, x: Option<View>, y: Option<View>, z: Option<View>) -> Result<View, usize> {
-    use View::*;
+    use crate::View::*;
     // Arity and canonical zero padding are checked by admissible.
     if let Some(c) = z {
         if (op == 7 || op == 8) && c != Prime || op != 7 && op != 8 && c != Word {
