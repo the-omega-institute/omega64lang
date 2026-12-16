@@ -371,6 +371,34 @@ mod tests {
     }
 
     #[test]
+    fn layout_errors_survive_bitwise_intermediates() {
+        for op in ["xor $0 0", "or 0 $0", "and $0 63", "shr $0 0", "shl $0 0"] {
+            for start in ["cell 2 7 0", "times 6 7 0", "dot 6 7 0"] {
+                let src = format!("{start}\n{op} 0\ncount $1 0 0");
+                assert_eq!(parse(&src).err().as_deref(),
+                    Some("incompatible layout at operand 1 on line 3"), "{src}");
+            }
+        }
+        for bad in [
+            "cell 2 7 0\nshl 1 $0 0",
+            "cell 2 7 0\nplane 63 $0 0",
+            "plane 63 0 0\nshell $0 0 0",
+            "times 6 7 0\nconj $0 0 0",
+            "plane 63 0 0\ncell $0 0 0",
+            "plane 63 0 0\nshl 1 $0 0",
+            "plane 63 0 0\nplus 0 $0 0",
+            "cell 2 7 0\nplane 63 42 0\nor $0 $1 0",
+            "cell 2 7 0\nplane 63 42 0\nor $1 $0 0",
+            "plane 63 42 0\ntranspose $0 0 0",
+            "transpose 42 0 0\nno11 0 0 0\nmeet $0 $1 0",
+            "xor 42 0 0\nmeet 0 $0 0",
+            "neg 42 0 0\nor $0 0 0\nmeet $1 0 0",
+        ] {
+            assert!(compile(bad, "").err().unwrap().contains("incompatible layout"), "{bad}");
+        }
+    }
+
+    #[test]
     fn distinguish_mutants() {
         let i = 1 << 32;
         let j = 1 << 16;
