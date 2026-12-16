@@ -177,6 +177,37 @@ fn read(path: &str) -> Result<String, String> {
     }
     Ok(s)
 }
+fn publish(
+    dir: &Path,
+    files: [(&str, Vec<u8>); 5],
+    mut write: impl FnMut(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if dir.try_exists()? || dir.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "output must be a fresh path",
+        ));
+    }
+    let stage = dir.with_file_name(format!(".omega64lang-{}.tmp", std::process::id()));
+    if stage == dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "reserved temporary path",
+        ));
+    }
+    fs::create_dir(&stage)?;
+    let attempt = (|| {
+        for (name, data) in files {
+            write(&stage.join(name), &data)?;
+        }
+        fs::rename(&stage, dir)
+    })();
+    if attempt.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    attempt
+}
+
 // verus-boundary dd94f6ad0cf80e75618f780fbecfc72bd54483be32bb43ce739e7aaf615cbbfd Parses OS arguments and writes the requested output files.
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().collect();
@@ -185,18 +216,19 @@ fn run() -> Result<(), String> {
     };
     let f = compile(&read(source)?, &read(genesis)?)?;
     let dir = Path::new(out);
-    fs::create_dir(dir).map_err(|e| e.to_string())?;
     let bytes: Vec<_> = f.words.into_iter().flat_map(u64::to_le_bytes).collect();
-    for (name, data) in [
-        ("program.o64p", bytes),
-        ("program.nodes", f.nodes.into_bytes()),
-        ("program.rs", f.rust.into_bytes()),
-        ("program.mm0", f.spec.into_bytes()),
-        ("program.mm1", f.proof.into_bytes()),
-    ] {
-        fs::write(dir.join(name), data).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    publish(
+        dir,
+        [
+            ("program.o64p", bytes),
+            ("program.nodes", f.nodes.into_bytes()),
+            ("program.rs", f.rust.into_bytes()),
+            ("program.mm0", f.spec.into_bytes()),
+            ("program.mm1", f.proof.into_bytes()),
+        ],
+        |p, b| fs::write(p, b),
+    )
+    .map_err(|e| e.to_string())
 }
 // verus-boundary f58e433f5a8c927f423ec8a9a4d35f524f6b8856ac0a17c669f4baef2a6687e2 Reports errors to stderr and sets process status.
 fn main() {
@@ -208,6 +240,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_publication_keeps_last_success() {
+        let root =
+            std::env::temp_dir().join(format!("omega64lang-publication-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let old = root.join("old");
+        let new = root.join("new");
+        let files = || ["a", "b", "c", "d", "e"].map(|k| (k, vec![7u8]));
+        publish(&old, files(), |p, b| fs::write(p, b)).unwrap();
+        for fail in 0..5 {
+            let mut attempts = 0;
+            let r = publish(&new, files(), |p, b| {
+                if attempts == fail {
+                    return Err(std::io::Error::other("injected write error"));
+                }
+                attempts += 1;
+                fs::write(p, b)
+            });
+            assert!(r.is_err());
+            assert!(!new.exists());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        }
+        assert!(publish(&old, files(), |_, _| panic!()).is_err());
+        for (name, data) in files() {
+            assert_eq!(fs::read(old.join(name)).unwrap(), data);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn identity_and_limits() {
         let a = compile("transpose 128 0 0\ntranspose $0 0 0", "").unwrap();
