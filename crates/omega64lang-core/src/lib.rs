@@ -91,7 +91,11 @@ pub fn layout(
     use crate::Layout::*;
     // Arity and canonical zero padding are checked by admissible.
     if let Some(c) = z {
-        if (op == 7 || op == 8) && c != Prime || op != 7 && op != 8 && c != Word {
+        let ok = match op {
+            7 | 8 => matches!(c, Prime),
+            _ => matches!(c, Word),
+        };
+        if !ok {
             return Err(3);
         }
     }
@@ -99,14 +103,14 @@ pub fn layout(
     let scalar_y = matches!(y, None | Some(Word) | Some(Bool) | Some(Signed));
     if let Some(a) = x {
         let ok = match op {
-            1..=3 => a == Matrix,
-            4 | 21 => a == Board || a == Matrix,
-            5 | 6 | 20 => a == Slots,
-            7 | 8 => a == Prime,
-            17 | 18 => a == Cell,
+            1..=3 => matches!(a, Matrix),
+            4 | 21 => matches!(a, Board | Matrix),
+            5 | 6 | 20 => matches!(a, Slots),
+            7 | 8 => matches!(a, Prime),
+            17 | 18 => matches!(a, Cell),
             22..=24 | 32 => scalar_x,
             25..=29 => true,
-            _ => a == Word,
+            _ => matches!(a, Word),
         };
         if !ok {
             return Err(1);
@@ -114,11 +118,11 @@ pub fn layout(
     }
     if let Some(b) = y {
         let ok = match op {
-            7 | 8 => b == Prime,
-            21 => b == Board || b == Matrix,
+            7 | 8 => matches!(b, Prime),
+            21 => matches!(b, Board | Matrix),
             22..=24 => scalar_y,
             25..=27 => true,
-            _ => b == Word,
+            _ => matches!(b, Word),
         };
         if !ok {
             return Err(2);
