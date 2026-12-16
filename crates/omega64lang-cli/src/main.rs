@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
-use omega64lang_core::{admissible, bind, changes, layout, number, Layout};
+use omega64lang_core::{
+    admissible, bind, changes, charge, decide, layout, number, Decision, Layout,
+};
 use omega64mm0_core::{eval, Node, CLOSED, OPS};
 use std::{env, fs, io::Read, path::Path};
 
@@ -175,12 +177,142 @@ fn read(path: &str) -> Result<String, String> {
     }
     Ok(s)
 }
-// verus-boundary e340b0d47e563c9a0bc9a10a0d3970871fe1a34415e62ee8828f80d350135607 Stages the five files in a fresh sibling and invokes the filesystem rename operation after all writes succeed.
+type Package = Vec<(String, Vec<u8>)>;
+const MAX_BYTES: usize = 48 * 1024 * 1024;
+
+struct Segment {
+    source: String,
+    start: u64,
+    end: u64,
+    first_row: usize,
+    rows: usize,
+    first_step: usize,
+    steps: usize,
+    halted: bool,
+}
+
+// verus-boundary 653eadd68ac04ba10dc3efaf7ee7e377df8418ab91b4eda62a6f20b3463a225a Expands decimal packed rules through the fixed native hit and step evaluator, using the verified guard decision. Row serialization, cursor threading, state and source correspondence require independent replay.
+fn expand(input: &str) -> Result<Vec<Segment>, String> {
+    let mut lines = input.lines();
+    let mut state =
+        number(lines.next().unwrap_or("").as_bytes(), 10).ok_or("invalid initial state")?;
+    let mut rules = Vec::new();
+    for (i, line) in lines.enumerate() {
+        let mut fields = line.split_ascii_whitespace();
+        let mut word = || {
+            fields
+                .next()
+                .and_then(|t| number(t.as_bytes(), 10))
+                .ok_or_else(|| format!("invalid rule {i}"))
+        };
+        let (a, d) = (word()?, word()?);
+        if fields.next().is_some() || i >= 4096 {
+            return Err(format!("invalid rule {i}"));
+        }
+        rules.push((a, d));
+    }
+    if rules.is_empty() {
+        return Err("empty rules".into());
+    }
+    let mut segments = Vec::new();
+    let (mut total, mut steps) = (0usize, 0usize);
+    loop {
+        let (start, first_row, first_step) = (state, total, steps);
+        let mut source = String::new();
+        let mut operand = state.to_string();
+        let mut rule = 0;
+        let halted = loop {
+            let (a, d) = rules[rule];
+            let error = || format!("invalid transition at step {steps} rule {rule}");
+            let hit = eval(8, state, a, d).ok_or_else(error)?;
+            if total >= 4096 {
+                return Err("row limit before halt".into());
+            }
+            source += &format!("hit {operand} {a} {d}\n");
+            total += 1;
+            match decide(rule, rules.len(), hit).ok_or_else(error)? {
+                Decision::Halt => break true,
+                Decision::Next(index) => rule = index,
+                Decision::Apply => {
+                    if total >= 4096 {
+                        return Err("row limit before halt".into());
+                    }
+                    state = eval(7, state, a, d).ok_or_else(error)?;
+                    source += &format!("step {operand} {a} {d}\n");
+                    operand = format!("${}", total - first_row);
+                    total += 1;
+                    steps += 1;
+                    if steps - first_step == 128 {
+                        break false;
+                    }
+                    rule = 0;
+                }
+            }
+        };
+        segments.push(Segment {
+            source,
+            start,
+            end: state,
+            first_row,
+            rows: total - first_row,
+            first_step,
+            steps: steps - first_step,
+            halted,
+        });
+        if halted {
+            return Ok(segments);
+        }
+    }
+}
+
+// verus-boundary 3dc9f5079a244e84e55eb59b3392367eedf8abaeb94eceb4c6b37297182f6978 Flattens native little-endian words and the four textual products under a literal prefix.
+fn serialize(name: &str, f: Files, result: &mut Package) {
+    result.extend([
+        (
+            format!("{name}.o64p"),
+            f.words.into_iter().flat_map(u64::to_le_bytes).collect(),
+        ),
+        (format!("{name}.nodes"), f.nodes.into_bytes()),
+        (format!("{name}.rs"), f.rust.into_bytes()),
+        (format!("{name}.mm0"), f.spec.into_bytes()),
+        (format!("{name}.mm1"), f.proof.into_bytes()),
+    ]);
+}
+
+// verus-boundary 958a563be11890607d14b6bf60a5488d31e2e487ff97e28e45a97e86206d3839 Collects the serialized programs and index and charges file lengths. Byte accounting at the file boundary, allocation and publication remain external.
+fn bundle(input: &str, genesis: &str, ordered: bool) -> Result<Package, String> {
+    let mut result = Package::new();
+    if ordered {
+        let mut index = String::new();
+        for (i, seg) in expand(input)?.into_iter().enumerate() {
+            let prefix = format!("part{i}");
+            let status = if seg.halted { "halt" } else { "continue" };
+            index += &format!(
+                "{i} {} {} {} {} {} {} {status}\n",
+                seg.first_row, seg.rows, seg.first_step, seg.steps, seg.start, seg.end
+            );
+            serialize(&prefix, compile(&seg.source, genesis)?, &mut result);
+            result.push((format!("{prefix}.o64"), seg.source.into_bytes()));
+        }
+        result.push(("trajectory".into(), index.into_bytes()));
+    } else {
+        serialize("program", compile(input, genesis)?, &mut result);
+    }
+    Ok(result)
+}
+
+// verus-boundary e6388905261a530dc169c4577b1affbef9fa77c09ff4249074742c8f1faf6869 Stages the generated files in a fresh sibling and invokes the filesystem rename operation after all writes succeed.
 fn publish(
     dir: &Path,
-    files: [(&str, Vec<u8>); 5],
+    files: Package,
     mut write: impl FnMut(&Path, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    files
+        .iter()
+        .try_fold(MAX_BYTES, |left, (_, bytes)| charge(left, bytes.len()))
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "output exceeds 48 MiB")
+        })?;
     if dir.try_exists()? || dir.file_name().is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -207,27 +339,16 @@ fn publish(
     attempt
 }
 
-// verus-boundary ac53e9ee9ebe9756d579196c0af6dfd0a90d4ff23911f362501a51f50260eb6f Parses OS arguments and writes the requested output files.
+// verus-boundary e38ad815f4d149ac306ac72b184cddad8bd0f75b727de908307e4d51d018d82c Parses OS arguments and writes the requested output files.
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().collect();
-    let [_, source, genesis, out] = &args[..] else {
-        return Err("usage: omega64lang-cli PROGRAM.o64 genesis.mm0 NEW_DIR".into());
+    let (ordered, source, genesis, out) = match &args[..] {
+        [_, source, genesis, out] => (false, source, genesis, out),
+        [_, mode, source, genesis, out] if mode == "--ordered" => (true, source, genesis, out),
+        _ => return Err("usage: omega64lang-cli [--ordered] INPUT genesis.mm0 NEW_DIR".into()),
     };
-    let f = compile(&read(source)?, &read(genesis)?)?;
-    let dir = Path::new(out);
-    let bytes: Vec<_> = f.words.into_iter().flat_map(u64::to_le_bytes).collect();
-    publish(
-        dir,
-        [
-            ("program.o64p", bytes),
-            ("program.nodes", f.nodes.into_bytes()),
-            ("program.rs", f.rust.into_bytes()),
-            ("program.mm0", f.spec.into_bytes()),
-            ("program.mm1", f.proof.into_bytes()),
-        ],
-        |p, b| fs::write(p, b),
-    )
-    .map_err(|e| e.to_string())
+    let files = bundle(&read(source)?, &read(genesis)?, ordered)?;
+    publish(Path::new(out), files, |p, b| fs::write(p, b)).map_err(|e| e.to_string())
 }
 // verus-boundary f58e433f5a8c927f423ec8a9a4d35f524f6b8856ac0a17c669f4baef2a6687e2 Reports errors to stderr and sets process status.
 fn main() {
@@ -605,13 +726,54 @@ mod tests {
         assert_eq!(execute(10, 0x8000_0000, 1 << 48, 2), Some(32768));
     }
     #[test]
+    fn ordered_binding_and_halt() {
+        let result = bundle("1152\n0 1024\n0 1\n0 2\n", "", true).unwrap();
+        let get = |name: &str| result.iter().find(|(k, _)| k == name).unwrap().1.as_slice();
+        assert_eq!(
+            get("trajectory"),
+            b"0 0 383 0 128 1152 1 continue\n1 383 6 128 1 1 0 halt\n"
+        );
+        assert!(get("part0.o64").starts_with(
+            b"hit 1152 0 1024\nstep 1152 0 1024\nhit $1 0 1024\nhit $1 0 1\nstep $1 0 1\n"
+        ));
+        assert_eq!(
+            get("part1.o64"),
+            b"hit 1 0 1024\nhit 1 0 1\nstep 1 0 1\nhit $2 0 1024\nhit $2 0 1\nhit $2 0 2\n"
+        );
+        assert_eq!(get("part1.o64p").len(), (2 + 6 * 6) * 8);
+        let exact = expand("128\n0 1").unwrap();
+        assert_eq!(exact.len(), 2);
+        assert_eq!(exact[1].steps, 0);
+        assert_eq!(exact[1].source, "hit 0 0 1\n");
+        assert!(exact[1].halted);
+        let misses = "0 1\n".repeat(4096);
+        assert_eq!(expand(&format!("0\n{misses}")).unwrap()[0].rows, 4096);
+        assert_eq!(
+            expand(&format!("1\n{misses}")).err().unwrap(),
+            "row limit before halt"
+        );
+        assert_eq!(expand("0\n0 0").err().unwrap(), "row limit before halt");
+        assert_eq!(
+            expand("511\n1 0\n0 1").err().unwrap(),
+            "invalid transition at step 0 rule 0"
+        );
+        for malformed in ["", "0", "1\n1", "10\n1 2 0", "1\nx 2", "512\n0 1"] {
+            assert!(expand(malformed).is_err());
+        }
+    }
+
+    #[test]
     fn failed_publication_keeps_last_success() {
         let root =
             std::env::temp_dir().join(format!("omega64lang-publication-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let old = root.join("old");
         let new = root.join("new");
-        let files = || ["a", "b", "c", "d", "e"].map(|k| (k, vec![7u8]));
+        let files = || {
+            ["a", "b", "c", "d", "e"]
+                .map(|k| (String::from(k), vec![7u8]))
+                .to_vec()
+        };
         publish(&old, files(), |p, b| fs::write(p, b)).unwrap();
         for fail in 0..5 {
             let mut attempts = 0;
@@ -626,6 +788,26 @@ mod tests {
             assert!(!new.exists());
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         }
+        let too_big = vec![
+            ("one".into(), vec![0u8; MAX_BYTES]),
+            ("two".into(), vec![1]),
+        ];
+        assert_eq!(
+            publish(&new, too_big, |_, _| panic!()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(charge(MAX_BYTES, MAX_BYTES), Some(0));
+        let segments = bundle("128\n0 1", "", true).unwrap();
+        assert!(publish(&new, segments, |p, b| {
+            fs::write(p, b)?;
+            if p.ends_with("trajectory") {
+                return Err(std::io::Error::other("short index"));
+            }
+            Ok(())
+        })
+        .is_err());
+        assert!(!new.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         assert!(publish(&old, files(), |_, _| panic!()).is_err());
         for (name, data) in files() {
             assert_eq!(fs::read(old.join(name)).unwrap(), data);
