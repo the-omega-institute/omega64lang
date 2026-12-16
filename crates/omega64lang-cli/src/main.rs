@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
-use omega64lang_core::{admissible, bind, changes, layout, number, View};
+use omega64lang_core::{admissible, bind, changes, layout, number, Layout};
 use omega64mm0_core::{eval, Node, CLOSED, OPS};
 use std::{env, fs, io::Read, path::Path};
 
 struct Row {
     line: usize,
-    view: View,
+    view: Layout,
     node: Node,
     values: [u64; 3],
     out: u64,
@@ -134,14 +134,14 @@ fn compile(src: &str, genesis: &str) -> Result<Files, String> {
         });
         f.words.extend([op, n.refs, n.x, n.y, n.z, mask]);
         let view = match row.view {
-            View::Matrix => "matrix64",
-            View::Board => "board64",
-            View::Cell => "cell6",
-            View::Prime => "prime64",
-            View::Bool => "bool1",
-            View::Signed => "signed64",
-            View::Slots => "slots64",
-            View::Word => "word64",
+            Layout::Matrix => "matrix64",
+            Layout::Board => "board64",
+            Layout::Cell => "cell6",
+            Layout::Prime => "prime64",
+            Layout::Bool => "bool1",
+            Layout::Signed => "signed64",
+            Layout::Slots => "slots64",
+            Layout::Word => "word64",
         };
         f.nodes += &format!(
             "{i} {} {name} {view} {} {} {} {} {x} {y} {z} {out}\n",

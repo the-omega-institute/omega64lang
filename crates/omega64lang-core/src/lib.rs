@@ -57,7 +57,7 @@ pub fn admissible(op: u64, slot: u64, value: u64, edge: bool) -> bool {
 
 /// A literal takes its view from the receiving slot. References carry a view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum View {
+pub enum Layout {
     Matrix,
     Board,
     Cell,
@@ -73,17 +73,22 @@ pub enum View {
     requires 1<=op<=33,
     ensures
         r.is_err() ==> 1<=r.unwrap_err()<=3,
-        r.is_ok() && (op==17 || op==18) ==> x.is_none() || x==Some(View::Cell),
-        r.is_ok() && op<=3 ==> x.is_none() || x==Some(View::Matrix),
-        r.is_ok() && (op==4 || op==21) ==> x.is_none() || x==Some(View::Board) || x==Some(View::Matrix),
-        r.is_ok() && op==21 ==> y.is_none() || y==Some(View::Board) || y==Some(View::Matrix),
-        r.is_ok() && op>=25 && op<=29 && r.unwrap()==View::Board ==>
-            x==Some(View::Board) || (op<=27 && y==Some(View::Board)),
-        r.is_ok() && op>=25 && op<=29 && r.unwrap()==View::Matrix ==>
-            x==Some(View::Matrix) || (op<=27 && y==Some(View::Matrix)),
+        r.is_ok() && (op==17 || op==18) ==> x.is_none() || x==Some(Layout::Cell),
+        r.is_ok() && op<=3 ==> x.is_none() || x==Some(Layout::Matrix),
+        r.is_ok() && (op==4 || op==21) ==> x.is_none() || x==Some(Layout::Board) || x==Some(Layout::Matrix),
+        r.is_ok() && op==21 ==> y.is_none() || y==Some(Layout::Board) || y==Some(Layout::Matrix),
+        r.is_ok() && op>=25 && op<=29 && r.unwrap()==Layout::Board ==>
+            x==Some(Layout::Board) || (op<=27 && y==Some(Layout::Board)),
+        r.is_ok() && op>=25 && op<=29 && r.unwrap()==Layout::Matrix ==>
+            x==Some(Layout::Matrix) || (op<=27 && y==Some(Layout::Matrix)),
 ))]
-pub fn layout(op: u64, x: Option<View>, y: Option<View>, z: Option<View>) -> Result<View, usize> {
-    use crate::View::*;
+pub fn layout(
+    op: u64,
+    x: Option<Layout>,
+    y: Option<Layout>,
+    z: Option<Layout>,
+) -> Result<Layout, usize> {
+    use crate::Layout::*;
     // Arity and canonical zero padding are checked by admissible.
     if let Some(c) = z {
         if (op == 7 || op == 8) && c != Prime || op != 7 && op != 8 && c != Word {
