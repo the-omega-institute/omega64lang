@@ -119,7 +119,8 @@ fn compile(src: &str, genesis: &str) -> Result<Files, String> {
         proof: genesis.into(),
         nodes: String::new(),
         words: vec![CLOSED, rows.len() as u64],
-        rust: "use omega64mm0_core::eval;\nfn main(){\n".into(),
+        rust: String::from(include_str!("../../omega64lang-core/src/execute.rs"))
+            + "\nfn main(){\n",
     };
     for (i, row) in rows.iter().enumerate() {
         let n = row.node;
@@ -160,7 +161,7 @@ fn compile(src: &str, genesis: &str) -> Result<Files, String> {
         let goal = format!("$ {obs} {} $", term(x, Some(mask)));
         f.spec += &format!("theorem row{i}: {hyp} > {goal};\n");
         f.proof += &format!("pub theorem row{i} (h: {hyp}): {goal} = 'h;\n");
-        f.rust+=&format!("let v{i}=eval({op},{a},{b},{c}).unwrap();\nprintln!(\"{name} {{}} {{}} {{}} {{}}\",{a},{b},{c},v{i});\n");
+        f.rust+=&format!("let v{i}=execute({op},{a},{b},{c}).expect(\"row {i} {name}\");\nprintln!(\"{name} {{}} {{}} {{}} {{}}\",{a},{b},{c},v{i});\n");
     }
     f.rust += "}\n";
     Ok(f)
