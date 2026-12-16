@@ -22,7 +22,19 @@ Read program.nodes as whitespace-separated records in output order. The
 columns are zero-based ordinal, one-based source line, operation, result
 view, reference bits, three raw operands, three resolved operands and result.
 Bits 0 to 2 mark the corresponding raw slots as earlier ordinals. A cell
-address and a board bit are distinct. Layout conversions are external.
+address (cell6) and a board bit are distinct. Matrix operations use matrix64
+in row-major order. A plane or no11 produces a board64 predicate. Count
+accepts either board and meet requires matching layouts. Masks and shifts
+retain a board's view. Other bitwise results are plain words. Two references
+in and, or or xor must have the same layout. A literal uses the slot's view.
+The shift amount must be a word in 0..63. Signed components and boolean flags
+can feed modular arithmetic. Slot and exponent words retain separate views.
+
+Reordering a row-major address into Morton order moves low-to-high bits to
+positions [0,2,4,1,3,5]. The inverse uses [0,3,1,4,2,5]. The compiler tests
+perform both permutations explicitly with masks, shifts and unions for all
+64 addresses. A cell stores G in its low three bits and G XOR P above them.
+Decode these fields first to preserve the original matrix coordinates.
 
 [Science replay](https://github.com/the-omega-institute/omega64mmX) supplies
 independent expectations. The reference and emitted program share the K0
@@ -30,7 +42,8 @@ contract, source graph, Rust toolchain and machine integer operations. The
 reference uses packed lanes and explicit Hamilton formulas. Generated code
 checks lanes separately and multiplies quaternion basis vectors. The tests
 report accepted and rejected calls for each operation.
-Verus covers digit accumulation, prefix lookups, selected slot domains and bit change masks.
+Verus covers digit accumulation, prefix lookups, selected slot domains,
+board provenance through bit operations and bit change masks.
 The arithmetic proof covers bounds and selected result contracts. Full equivalence
 of the two implementations remains outside it. Parsing the source lines,
 emitting files, compiling Rust and MM1 are outside that proof. Host setup

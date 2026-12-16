@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
-use omega64lang_core::{admissible, bind, changes, number};
+use omega64lang_core::{admissible, bind, changes, layout, number, Layout};
 use omega64mm0_core::{eval, Node, CLOSED, OPS};
 use std::{env, fs, io::Read, path::Path};
 
 struct Row {
     line: usize,
+    view: Layout,
     node: Node,
     values: [u64; 3],
     out: u64,
 }
 
-// verus-boundary 2dea2356e715a733b5fe079df404ad32aa2cd08f061b54c1e4751d4f4b1291c2 Converts UTF-8 lines to nodes via checked digits, prefix lookup, slot validation and the pinned evaluator. Layout checks and source mapping remain external.
+// verus-boundary d78de952f520b8c08075a8420f3d2daed257437ef36dbb1773b8f8a1e8754d41 Converts UTF-8 lines to nodes via checked digits, prefix lookup, slot validation and the pinned evaluator. The source map and forwarding of typed references remain external.
 fn parse(src: &str) -> Result<Vec<Row>, String> {
     if src.len() > 524288 {
         return Err("input exceeds 512 KiB".into());
@@ -29,6 +30,7 @@ fn parse(src: &str) -> Result<Vec<Row>, String> {
             .position(|n| *n == name)
             .ok_or_else(|| format!("unknown operation on line {line}"))? as u64
             + 1;
+        let mut views = [None; 3];
         let mut slots = [0; 3];
         let mut values = [0; 3];
         let mut refs = 0u64;
@@ -49,16 +51,7 @@ fn parse(src: &str) -> Result<Vec<Row>, String> {
             }
             if edge {
                 refs |= 1 << k;
-                let producer = rows[raw as usize].node.op;
-                let board = matches!(producer, 1 | 2 | 3 | 15 | 19 | 21);
-                if (matches!(op, 1 | 2 | 3 | 4 | 21) && !board && !matches!(producer, 25..=29))
-                    || (matches!(op, 17 | 18) && !matches!(producer, 16 | 18))
-                {
-                    return Err(format!(
-                        "incompatible layout at operand {} on line {line}",
-                        k + 1
-                    ));
-                }
+                views[k] = Some(rows[raw as usize].view);
             }
             slots[k] = raw;
             values[k] = value;
@@ -66,12 +59,15 @@ fn parse(src: &str) -> Result<Vec<Row>, String> {
         if tokens.next().is_some() {
             return Err(format!("extra operand 4 on line {line}"));
         }
+        let view = layout(op, views[0], views[1], views[2])
+            .map_err(|k| format!("incompatible layout at operand {k} on line {line}"))?;
         let [x, y, z] = slots;
         let out = eval(op, values[0], values[1], values[2])
             .ok_or_else(|| format!("invalid {name} operands 1..3 on line {line}"))?;
         outputs.push(out);
         rows.push(Row {
             line,
+            view,
             node: Node { op, refs, x, y, z },
             values,
             out,
@@ -111,7 +107,7 @@ struct Files {
     rust: String,
 }
 
-// verus-boundary e443a6b167079a4b5b50f2b15fcf2711e59e1f553df2ca6f3b7b80a8477c5bf9 Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
+// verus-boundary ca13b56497e0f8dc212f258eb3c63faf3cd34be7cbe194d0e926f3b1470ce44b Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
 fn compile(src: &str, genesis: &str) -> Result<Files, String> {
     let rows = parse(src)?;
     let mut f = Files {
@@ -137,14 +133,15 @@ fn compile(src: &str, genesis: &str) -> Result<Files, String> {
             }
         });
         f.words.extend([op, n.refs, n.x, n.y, n.z, mask]);
-        let view = match op {
-            1..=3 | 15 | 19 | 21 => "board64",
-            16 | 18 => "cell6",
-            7 => "prime64",
-            8 => "bool1",
-            9 | 10 | 33 => "signed64",
-            5 | 20 => "slots64",
-            _ => "word64",
+        let view = match row.view {
+            Layout::Matrix => "matrix64",
+            Layout::Board => "board64",
+            Layout::Cell => "cell6",
+            Layout::Prime => "prime64",
+            Layout::Bool => "bool1",
+            Layout::Signed => "signed64",
+            Layout::Slots => "slots64",
+            Layout::Word => "word64",
         };
         f.nodes += &format!(
             "{i} {} {name} {view} {} {} {} {} {x} {y} {z} {out}\n",
@@ -284,12 +281,20 @@ mod tests {
                 let expected = eval(op, x, y, z);
                 let actual = execute(op, x, y, z);
                 assert_eq!(actual, expected, "{name} {x} {y} {z}");
-                let slots = [x, y, z];
-                let admitted = slots
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &v)| admissible(op, i as u64, v, false));
-                assert!(expected.is_none() || admitted, "{name} {x} {y} {z}");
+                let src = format!("{name} {x} {y} {z}");
+                match (parse(&src), actual) {
+                    (Ok(rows), Some(v)) => {
+                        assert_eq!(rows.len(), 1);
+                        let r = &rows[0];
+                        assert_eq!(
+                            (r.node.op, r.node.refs, r.values, r.out),
+                            (op, 0, [x, y, z], v),
+                            "{src}"
+                        );
+                    }
+                    (Err(err), None) => assert!(err.contains("line 1"), "{src} {err}"),
+                    _ => panic!("typed source and execution disagree for {src}"),
+                }
                 counts[expected.is_none() as usize] += 1;
             };
             check(0, 0, 0);
@@ -368,6 +373,198 @@ mod tests {
         for bad in [0, 34, MAX] {
             assert_eq!(execute(bad, 0, 0, 0), None);
         }
+    }
+
+    #[test]
+    fn layout_errors_survive_bitwise_intermediates() {
+        for op in ["xor $0 0", "or 0 $0", "and $0 63", "shr $0 0", "shl $0 0"] {
+            for start in ["cell 2 7 0", "times 6 7 0", "dot 6 7 0"] {
+                let src = format!("{start}\n{op} 0\ncount $1 0 0");
+                assert_eq!(
+                    parse(&src).err().as_deref(),
+                    Some("incompatible layout at operand 1 on line 3"),
+                    "{src}"
+                );
+            }
+        }
+        for bad in [
+            "cell 2 7 0\nshl 1 $0 0",
+            "cell 2 7 0\nplane 63 $0 0",
+            "plane 63 0 0\nshell $0 0 0",
+            "times 6 7 0\nconj $0 0 0",
+            "plane 63 0 0\ncell $0 0 0",
+            "plane 63 0 0\nshl 1 $0 0",
+            "plane 63 0 0\nplus 0 $0 0",
+            "cell 2 7 0\nplane 63 42 0\nor $0 $1 0",
+            "cell 2 7 0\nplane 63 42 0\nor $1 $0 0",
+            "plane 63 42 0\ntranspose $0 0 0",
+            "transpose 42 0 0\nno11 0 0 0\nmeet $0 $1 0",
+            "xor 42 0 0\nmeet 0 $0 0",
+            "neg 42 0 0\nor $0 0 0\nmeet $1 0 0",
+        ] {
+            assert!(
+                compile(bad, "")
+                    .err()
+                    .unwrap()
+                    .contains("incompatible layout"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn coordinate_round_trip() {
+        // Each bit position maps to a distinct destination. Emit ordinary
+        // masks, shifts and unions so the checker sees the whole permutation.
+        fn permute(w: u64, dest: [usize; 6]) -> u64 {
+            let mut src = format!("plus {w} 0 0\n");
+            for (k, d) in dest.into_iter().enumerate() {
+                let i = 1 + 3 * k;
+                let mask = 1 << k;
+                let shift = if d >= k { "shl" } else { "shr" };
+                let prev = if k == 0 {
+                    "0".into()
+                } else {
+                    format!("${}", i - 1)
+                };
+                src += &format!(
+                    "and $0 {mask} 0\n{shift} ${i} {} 0\nor ${} {prev} 0\n",
+                    k.abs_diff(d),
+                    i + 1
+                );
+            }
+            let rows = parse(&src).unwrap();
+            assert!(rows.iter().all(|r| r.view == Layout::Word));
+            rows.last().unwrap().out
+        }
+        for block in 0..64u64 {
+            let (g, p) = (block / 8, block % 8);
+            let m = (0..3)
+                .map(|k| (2 * (g >> k & 1) + (p >> k & 1)) * 4u64.pow(k))
+                .sum::<u64>();
+            assert_eq!(permute(block, [0, 2, 4, 1, 3, 5]), m);
+            assert_eq!(permute(m, [0, 3, 1, 4, 2, 5]), block);
+            let src = format!(
+                "cell {g} {p} 0\nand $0 7 0\nshr $0 3 0\nxor $1 $2 0\nshl $1 3 0\nor $4 $3 0"
+            );
+            let rows = parse(&src).unwrap();
+            assert_eq!(rows[0].out, 8 * (g ^ p) + g);
+            assert_eq!(rows[5].out, block);
+        }
+        assert_eq!(permute(56, [0, 2, 4, 1, 3, 5]), 42);
+        assert_eq!(permute(42, [0, 2, 4, 1, 3, 5]), 38);
+        assert_eq!(parse("plus 42 0 0").unwrap()[0].out, 42);
+        let records=compile("transpose 128 0 0\nand 255 $0 0\nplane 63 42 0\nor $2 0 0\nmeet $3 $2 0\nshr $4 42 0\ncount $5 0 0","").unwrap();
+        let layouts: Vec<_> = records
+            .nodes
+            .lines()
+            .map(|r| r.split_whitespace().nth(3).unwrap())
+            .collect();
+        assert_eq!(
+            layouts,
+            ["matrix64", "matrix64", "board64", "board64", "board64", "board64", "word64"]
+        );
+        assert_eq!(
+            records.nodes.lines().last().unwrap(),
+            "6 7 count word64 1 5 0 0 1 0 0 1"
+        );
+    }
+
+    #[test]
+    fn native_targets_are_independent_of_emission() {
+        use omega64mm0_core::{check_closed, Failure, Goal};
+        // Columns: operation name, three literal arguments, result.
+        // Include every rule and several pairs with equal final values.
+        let max = u64::MAX;
+        let source = [
+            ("pinch", 3, 0, 0, 1),
+            ("coherence", 3, 0, 0, 2),
+            ("transpose", 128, 0, 0, 1 << 56),
+            ("count", max, 0, 0, 64),
+            ("zoom", 0, 1, 0, (1 << 63) + 1),
+            ("eyes", 1, 0, 0, 29),
+            ("step", 0, 0, 1, 0),
+            ("hit", 0, 0, 1, 0),
+            ("dot", 1, 1, 0, 1),
+            ("spin", 1, 1, 0, 1),
+            ("quot", 64, 8, 0, 7),
+            ("rem", 64, 8, 0, 8),
+            ("crt", 1, 3, 0, 55),
+            ("tick", 55, 34, 0, 8),
+            ("plane", 63, 42, 0, 1 << 42),
+            ("cell", 2, 7, 0, 42),
+            ("shell", 42, 0, 0, 2),
+            ("conj", 42, 0, 0, 47),
+            ("no11", 0, 0, 0, 0x73700370737),
+            ("shadow", 13, 0, 0, 8),
+            ("meet", 3, 6, 0, 2),
+            ("plus", max, 1, 0, 0),
+            ("times", 1 << 63, 2, 0, 0),
+            ("minus", 0, 1, 0, max),
+            ("and", 3, 6, 0, 2),
+            ("or", 3, 6, 0, 7),
+            ("xor", 3, 6, 0, 5),
+            ("shl", 1, 63, 0, 1 << 63),
+            ("shr", max, 63, 0, 1),
+            ("div", 0, 1, 0, 0),
+            ("mod", 64, 8, 0, 0),
+            ("neg", 1, 0, 0, max),
+            ("mulq", 1, 1, 0, max),
+        ];
+        let mut src = String::new();
+        let mut program = Vec::new();
+        let mut goals = Vec::new();
+        for (i, (name, x, y, z, out)) in source.into_iter().enumerate() {
+            let op = i as u64 + 1;
+            src += &format!("{name} {x} {y} {z}\n");
+            program.push(Node {
+                op,
+                refs: 0,
+                x,
+                y,
+                z,
+            });
+            goals.push(Goal { op, x, y, z, out });
+        }
+        src += "count $14 0 0\n";
+        program.push(Node {
+            op: 4,
+            refs: 1,
+            x: 14,
+            y: 0,
+            z: 0,
+        });
+        goals.push(Goal {
+            op: 4,
+            x: 1 << 42,
+            y: 0,
+            z: 0,
+            out: 1,
+        });
+        let verify = |text: &str| {
+            let files = compile(text, "").unwrap();
+            check_closed(&program, &goals, &files.words)
+        };
+        assert_eq!(verify(&src), Ok(()));
+        assert_eq!(verify(&src.replace("plane 63 42", "plane 63 0x2a")), Ok(()));
+        for (before, after, why) in [
+            ("meet 3 6", "and 3 6", Failure::Graph(20)),
+            ("or 3 6", "or 6 3", Failure::Graph(25)),
+            ("count $14", "count 4398046511104", Failure::Graph(33)),
+            ("hit 0 0 1", "hit 0 0 0", Failure::Graph(7)),
+        ] {
+            assert_eq!(
+                verify(&src.replacen(before, after, 1)),
+                Err(why),
+                "{before}"
+            );
+        }
+        let missing = src.replace("step 0 0 1\n", "");
+        assert_eq!(
+            parse(&missing).err().as_deref(),
+            Some("incompatible layout at operand 1 on line 33")
+        );
+        assert_eq!(verify(&missing.replace("$14", "$13")), Err(Failure::Shape));
     }
 
     #[test]
