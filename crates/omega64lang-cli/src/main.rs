@@ -1,19 +1,86 @@
 #![forbid(unsafe_code)]
-use omega64lang_core::{changes, number};
-use omega64mm0_core::{eval, MAGIC, OPS};
+use omega64lang_core::{admissible, bind, changes, number};
+use omega64mm0_core::{eval, Node, CLOSED, OPS};
 use std::{env, fs, io::Read, path::Path};
 
-// verus-boundary 5bc75bc54e16ec8e0adabc1354d8bc692dd5720df505e946769b11f2f4c6091e Decodes operand references using the verified digit parser and local value table.
-fn operand(s: &str, values: &[u64]) -> Option<(u64, String)> {
-    if let Some(raw) = s.strip_prefix('$') {
-        let i = usize::try_from(number(raw.as_bytes(), 10)?).ok()?;
-        return Some((*values.get(i)?, format!("v{i}")));
+struct Row {
+    line: usize,
+    node: Node,
+    values: [u64; 3],
+    out: u64,
+}
+
+// verus-boundary 2dea2356e715a733b5fe079df404ad32aa2cd08f061b54c1e4751d4f4b1291c2 Converts UTF-8 lines to nodes via checked digits, prefix lookup, slot validation and the pinned evaluator. Layout checks and source mapping remain external.
+fn parse(src: &str) -> Result<Vec<Row>, String> {
+    if src.len() > 524288 {
+        return Err("input exceeds 512 KiB".into());
     }
-    let n = match s.strip_prefix("0x") {
-        Some(t) => number(t.as_bytes(), 16)?,
-        None => number(s.as_bytes(), 10)?,
-    };
-    Some((n, format!("{n}u64")))
+    let mut rows = Vec::<Row>::new();
+    let mut outputs = Vec::new();
+    for (offset, raw) in src.lines().enumerate() {
+        let mut tokens = raw.split('#').next().unwrap().split_ascii_whitespace();
+        let Some(name) = tokens.next() else { continue };
+        let line = offset + 1;
+        if rows.len() >= 4096 {
+            return Err(format!("row limit on line {line}"));
+        }
+        let op = OPS
+            .iter()
+            .position(|n| *n == name)
+            .ok_or_else(|| format!("unknown operation on line {line}"))? as u64
+            + 1;
+        let mut slots = [0; 3];
+        let mut values = [0; 3];
+        let mut refs = 0u64;
+        for k in 0..3 {
+            let bad = || format!("invalid operand {} on line {line}", k + 1);
+            let tok = tokens.next().ok_or_else(bad)?;
+            let (digits, base, edge) = if let Some(s) = tok.strip_prefix('$') {
+                (s, 10, true)
+            } else if let Some(s) = tok.strip_prefix("0x") {
+                (s, 16, false)
+            } else {
+                (tok, 10, false)
+            };
+            let raw = number(digits.as_bytes(), base).ok_or_else(bad)?;
+            let value = bind(&outputs, line, raw, edge).ok_or_else(bad)?;
+            if !admissible(op, k as u64, value, edge) {
+                return Err(bad());
+            }
+            if edge {
+                refs |= 1 << k;
+                let producer = rows[raw as usize].node.op;
+                let board = matches!(producer, 1 | 2 | 3 | 15 | 19 | 21);
+                if (matches!(op, 1 | 2 | 3 | 4 | 21) && !board && !matches!(producer, 25..=29))
+                    || (matches!(op, 17 | 18) && !matches!(producer, 16 | 18))
+                {
+                    return Err(format!(
+                        "incompatible layout at operand {} on line {line}",
+                        k + 1
+                    ));
+                }
+            }
+            slots[k] = raw;
+            values[k] = value;
+        }
+        if tokens.next().is_some() {
+            return Err(format!("extra operand 4 on line {line}"));
+        }
+        let [x, y, z] = slots;
+        let out = eval(op, values[0], values[1], values[2])
+            .ok_or_else(|| format!("invalid {name} operands 1..3 on line {line}"))?;
+        outputs.push(out);
+        rows.push(Row {
+            line,
+            node: Node { op, refs, x, y, z },
+            values,
+            out,
+        });
+    }
+    if rows.is_empty() {
+        return Err("empty program".into());
+    }
+    Ok(rows)
 }
 
 // verus-boundary b91ca60ee51f640a0eea945bbcf73582c0aa9e329c2042b7c2af8b5a2458cad4 Renders the standard MM0 term syntax for the external reference checker.
@@ -39,43 +106,49 @@ fn term(v: u64, d: Option<u64>) -> String {
 struct Files {
     spec: String,
     proof: String,
+    nodes: String,
     words: Vec<u64>,
     rust: String,
 }
-// verus-boundary a86cce0705560f4c690523f4bc04937a0e37cd8405ad2ef43caed2e3722c0b38 Assembles Rust and proof text and invokes pinned native evaluation.
+
+// verus-boundary b168eeb10599c6a40ce6a1ca85bc6fd1a04bba1c51f383dfb08e96d482dc24b8 Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
 fn compile(src: &str, genesis: &str) -> Result<Files, String> {
+    let rows = parse(src)?;
     let mut f = Files {
         spec: genesis.into(),
         proof: genesis.into(),
-        words: vec![MAGIC, 0],
+        nodes: String::new(),
+        words: vec![CLOSED, rows.len() as u64],
         rust: "use omega64mm0_core::eval;\nfn main(){\n".into(),
     };
-    let mut values = Vec::new();
-    for (line, raw) in src.lines().enumerate() {
-        let mut fields = raw.split('#').next().unwrap().split_ascii_whitespace();
-        let Some(name) = fields.next() else { continue };
-        let i = values.len();
-        let bad = || format!("invalid instruction or operand on line {}", line + 1);
-        if i == 4096 {
-            return Err(bad());
-        }
-        let op = OPS.iter().position(|v| *v == name).ok_or_else(bad)? as u64 + 1;
-        let mut arg = || {
-            fields
-                .next()
-                .and_then(|s| operand(s, &values))
-                .ok_or_else(bad)
-        };
-        let (x, a) = arg()?;
-        let (y, b) = arg()?;
-        let (z, c) = arg()?;
-        if fields.next().is_some() {
-            return Err(bad());
-        }
-        let out = eval(op, x, y, z).ok_or_else(bad)?;
-        values.push(out);
+    for (i, row) in rows.iter().enumerate() {
+        let n = row.node;
+        let op = n.op;
+        let name = OPS[(op - 1) as usize];
+        let [x, y, z] = row.values;
+        let out = row.out;
         let mask = changes(x, out);
-        f.words.extend([op, x, y, z, mask]);
+        let [a, b, c] = [(1, n.x), (2, n.y), (4, n.z)].map(|(tag, u)| {
+            if n.refs & tag != 0 {
+                format!("v{u}")
+            } else {
+                format!("{u}u64")
+            }
+        });
+        f.words.extend([op, n.refs, n.x, n.y, n.z, mask]);
+        let view = match op {
+            1..=3 | 15 | 19 | 21 => "board64",
+            16 | 18 => "cell6",
+            7 => "prime64",
+            8 => "bool1",
+            9 | 10 | 33 => "signed64",
+            5 | 20 => "slots64",
+            _ => "word64",
+        };
+        f.nodes += &format!(
+            "{i} {} {name} {view} {} {} {} {} {x} {y} {z} {out}\n",
+            row.line, n.refs, n.x, n.y, n.z
+        );
         let obs = format!(
             "observe {} {} {} {}",
             term(op, None),
@@ -89,10 +162,6 @@ fn compile(src: &str, genesis: &str) -> Result<Files, String> {
         f.proof += &format!("pub theorem row{i} (h: {hyp}): {goal} = 'h;\n");
         f.rust+=&format!("let v{i}=eval({op},{a},{b},{c}).unwrap();\nprintln!(\"{name} {{}} {{}} {{}} {{}}\",{a},{b},{c},v{i});\n");
     }
-    if values.is_empty() {
-        return Err("empty program".into());
-    }
-    f.words[1] = values.len() as u64;
     f.rust += "}\n";
     Ok(f)
 }
@@ -108,7 +177,39 @@ fn read(path: &str) -> Result<String, String> {
     }
     Ok(s)
 }
-// verus-boundary b933eda3bf17d7ff17111c6e2d40f4bac69fb659f22a3b70d1dca74056c091d0 Parses OS arguments and writes the requested output files.
+// verus-boundary e340b0d47e563c9a0bc9a10a0d3970871fe1a34415e62ee8828f80d350135607 Stages the five files in a fresh sibling and invokes the filesystem rename operation after all writes succeed.
+fn publish(
+    dir: &Path,
+    files: [(&str, Vec<u8>); 5],
+    mut write: impl FnMut(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if dir.try_exists()? || dir.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "output must be a fresh path",
+        ));
+    }
+    let stage = dir.with_file_name(format!(".omega64lang-{}.tmp", std::process::id()));
+    if stage == dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "reserved temporary path",
+        ));
+    }
+    fs::create_dir(&stage)?;
+    let attempt = (|| {
+        for (name, data) in files {
+            write(&stage.join(name), &data)?;
+        }
+        fs::rename(&stage, dir)
+    })();
+    if attempt.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    attempt
+}
+
+// verus-boundary ac53e9ee9ebe9756d579196c0af6dfd0a90d4ff23911f362501a51f50260eb6f Parses OS arguments and writes the requested output files.
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().collect();
     let [_, source, genesis, out] = &args[..] else {
@@ -116,17 +217,19 @@ fn run() -> Result<(), String> {
     };
     let f = compile(&read(source)?, &read(genesis)?)?;
     let dir = Path::new(out);
-    fs::create_dir(dir).map_err(|e| e.to_string())?;
     let bytes: Vec<_> = f.words.into_iter().flat_map(u64::to_le_bytes).collect();
-    for (name, data) in [
-        ("program.o64p", bytes),
-        ("program.rs", f.rust.into_bytes()),
-        ("program.mm0", f.spec.into_bytes()),
-        ("program.mm1", f.proof.into_bytes()),
-    ] {
-        fs::write(dir.join(name), data).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    publish(
+        dir,
+        [
+            ("program.o64p", bytes),
+            ("program.nodes", f.nodes.into_bytes()),
+            ("program.rs", f.rust.into_bytes()),
+            ("program.mm0", f.spec.into_bytes()),
+            ("program.mm1", f.proof.into_bytes()),
+        ],
+        |p, b| fs::write(p, b),
+    )
+    .map_err(|e| e.to_string())
 }
 // verus-boundary f58e433f5a8c927f423ec8a9a4d35f524f6b8856ac0a17c669f4baef2a6687e2 Reports errors to stderr and sets process status.
 fn main() {
@@ -139,20 +242,85 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn failed_publication_keeps_last_success() {
+        let root =
+            std::env::temp_dir().join(format!("omega64lang-publication-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let old = root.join("old");
+        let new = root.join("new");
+        let files = || ["a", "b", "c", "d", "e"].map(|k| (k, vec![7u8]));
+        publish(&old, files(), |p, b| fs::write(p, b)).unwrap();
+        for fail in 0..5 {
+            let mut attempts = 0;
+            let r = publish(&new, files(), |p, b| {
+                if attempts == fail {
+                    return Err(std::io::Error::other("injected write error"));
+                }
+                attempts += 1;
+                fs::write(p, b)
+            });
+            assert!(r.is_err());
+            assert!(!new.exists());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        }
+        assert!(publish(&old, files(), |_, _| panic!()).is_err());
+        for (name, data) in files() {
+            assert_eq!(fs::read(old.join(name)).unwrap(), data);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn identity_and_limits() {
+        let a = compile("transpose 128 0 0\ntranspose $0 0 0", "").unwrap();
+        let b = compile("# heading\n transpose 0x80 0 0 # eq\ntranspose $0 0 0", "").unwrap();
+        let c = compile("transpose 128 0 0\ntranspose 72057594037927936 0 0", "").unwrap();
+        assert_eq!(a.words, b.words);
+        assert_ne!(a.nodes, b.nodes);
+        assert_eq!(a.spec, c.spec);
+        assert_ne!(a.words, c.words);
+        assert_ne!(a.rust, c.rust);
+        assert!(parse("").is_err());
+        let one = "no11 0 0 0\n";
+        assert_eq!(parse(&one.repeat(4096)).unwrap().len(), 4096);
+        assert!(parse(&one.repeat(4097)).is_err());
+        let mut big = one.to_owned() + &"#".repeat(524288 - one.len());
+        assert_eq!(parse(&big).unwrap().len(), 1);
+        big.push(' ');
+        assert!(parse(&big).is_err());
+        for (src, msg) in [
+            ("#\nplus 2 $1 0", "operand 2 on line 2"),
+            ("plus 18446744073709551616 1 0", "operand 1"),
+            ("plus 1 2", "operand 3"),
+            ("plus 1 2 0 0", "operand 4"),
+            ("plus 0 0 0\nno11 $0 0 0", "operand 1 on line 2"),
+            ("cell 2 7 0\nmeet $0 1 0", "incompatible layout"),
+            ("div 1 0 0", "operand 2"),
+            ("quot 0 1 0", "operand 1"),
+            ("plane 64 0 0", "operand 1"),
+            ("cell 8 0 0", "operand 1"),
+        ] {
+            assert!(parse(src).err().unwrap().contains(msg), "{src}");
+        }
+    }
+
+    #[test]
     fn bound_program() {
         let f = compile(include_str!("../../../tests/example.o64"), "").unwrap();
         assert_eq!(
             f.words,
             vec![
-                MAGIC,
+                CLOSED,
                 2,
                 3,
+                0,
                 128,
                 0,
                 0,
                 128 ^ (1 << 56),
                 3,
-                1 << 56,
+                1,
+                0,
                 0,
                 0,
                 128 ^ (1 << 56)
@@ -167,7 +335,7 @@ mod tests {
                 .skip(1)
                 .map(|s| s.parse().unwrap())
                 .collect();
-            assert_eq!(fields[0] ^ f.words[6 + 5 * i], fields[3]);
+            assert_eq!(fields[0] ^ f.words[7 + 6 * i], fields[3]);
         }
         for bad in [
             "",
