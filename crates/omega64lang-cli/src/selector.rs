@@ -86,7 +86,67 @@ fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
     Ok(())
 }
 
-// verus-boundary 2be1093b7e8535f57c7a8b1d947ed71d0c614dc34318412a676970cd3680b8d2 Serializes the pair of MM0 and MM1 texts, bounding their final byte counts.
+// A direct conversion for two dependent ripple chains expands the first
+// chain inside every carry of the second. Split only the proof. Each have
+// converts the preceding board, starting at h and ending at the original goal.
+// verus-boundary d78bb376973c29605d63c684b1dcc7baa39e83ffc95833ff50146025235579db Writes intermediate MM1 conversions for dependent arithmetic. The MMB checkers must verify every hint against the unchanged MM0 statement.
+fn ripple(proof: &mut String, i: usize, r: &Row) {
+    let [x, y, _] = r.values;
+    let sub = r.node.op == 24;
+    let y = if sub { !y } else { y };
+    let src = r.node.x;
+    let bit = |word: u64, j: usize| (word >> j) & 1;
+    let mut carry = [0u64; 64];
+    carry[0] = u64::from(sub);
+    for j in 0..63 {
+        carry[j + 1] = (bit(x, j) + bit(y, j) + carry[j]) >> 1;
+    }
+    let mut prev = String::from("h");
+    proof.push_str("(focus\n");
+    for k in (0..64).rev() {
+        // Expose the referenced bit with both possible outcomes, then
+        // restore the original propagate selector by congruence.
+        for stage in ['a', 'b'] {
+            let expose = stage == 'a';
+            write!(proof, "  (have '{stage}{k} $ board").unwrap();
+            for w in 0..64 {
+                let atom = |value| if value == bit(r.out, w) { "ok" } else { "bad" };
+                if expose && w == k {
+                    let base = bit(y, k) ^ carry[k];
+                    write!(proof, " ( r{src}w{k} {} {} )", atom(base), atom(base ^ 1)).unwrap();
+                    continue;
+                }
+                write!(proof, " ( par{i}w{w}").unwrap();
+                let lo = w.min(k);
+                for parity in 0..=1 {
+                    for j in (lo..w).rev() {
+                        if expose && j == k {
+                            let next = |b: u64| {
+                                let c = if b == bit(y, k) { bit(x, k) } else { carry[k] };
+                                atom(parity ^ c)
+                            };
+                            write!(proof, " ( r{src}w{k} {} {}", next(0), next(1)).unwrap();
+                        } else {
+                            write!(proof, " ( par{i}w{j} {}", atom(parity ^ bit(x, j))).unwrap();
+                        }
+                    }
+                    if !expose || w <= k {
+                        write!(proof, " {}", atom(parity ^ carry[lo])).unwrap();
+                    }
+                    for _ in lo..w {
+                        proof.push_str(" )");
+                    }
+                }
+                proof.push_str(" )");
+            }
+            writeln!(proof, " $ '{prev})").unwrap();
+            prev = format!("{stage}{k}");
+        }
+    }
+    write!(proof, "  '{prev})").unwrap();
+}
+
+// verus-boundary 31df57e87db16918b9da574cac7493ce1fdf18eb4edaf7c4fea2a37f209bd9af Serializes the pair of MM0 and MM1 texts, bounding their final byte counts.
 pub(super) fn write(rows: &[Row], spec: &mut String, proof: &mut String) -> Result<(), String> {
     const LIMIT: usize = 16 * 1024 * 1024;
     for (i, r) in rows.iter().enumerate() {
@@ -107,7 +167,13 @@ pub(super) fn write(rows: &[Row], spec: &mut String, proof: &mut String) -> Resu
         }
         goal.push_str(" $");
         writeln!(spec, "theorem {name}: {hyp} > {goal};").unwrap();
-        writeln!(proof, "pub theorem {name} (h: {hyp}): {goal} = 'h;").unwrap();
+        write!(proof, "pub theorem {name} (h: {hyp}): {goal} = ").unwrap();
+        if matches!(n.op, 22 | 24) && n.refs == 1 && matches!(rows[n.x as usize].node.op, 22 | 24) {
+            ripple(proof, i, r);
+        } else {
+            proof.push_str("'h");
+        }
+        proof.push_str(";\n");
         if spec.len() > LIMIT || proof.len() > LIMIT {
             return Err(format!("selector output limit on line {}", r.line));
         }
@@ -132,6 +198,21 @@ mod tests {
         assert!(b.proof.contains("union01"));
         assert_eq!(b.proof.matches(" = 'h;").count(), 5);
         assert_eq!(b.spec.matches("theorem ").count(), 5);
+    }
+    #[test]
+    fn composed_carries_preserve_source_and_proof_budget() {
+        let src = "plus 18446744073709551615 1 0\nminus $0 1 0";
+        let a = compile(src, "").unwrap();
+        let rows = parse(src).unwrap();
+        assert_eq!((rows[0].out, rows[1].out), (0, u64::MAX));
+        let b = render(&rows, "", true).unwrap();
+        assert_eq!((a.rust, a.words, a.nodes), (b.rust, b.words, b.nodes));
+        assert!(b.spec.contains("row1op24ref1x0y1z0:"));
+        assert!(!b.spec.contains("have "));
+        assert!(b.proof.contains("(have 'a63"));
+        assert!(b.proof.contains(" ( r0w0 ok bad )"));
+        let many = format!("{src}{}", "\nminus $0 1 0".repeat(6));
+        assert!(render(&parse(&many).unwrap(), "", true).is_err());
     }
     #[test]
     fn corrupt_output_does_not_rewire_computation() {

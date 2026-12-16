@@ -8,6 +8,12 @@ This covers 1-3, 15 with literal inputs, 19, 21, 22 and 24-29 with literal
 shift distances. Other operations fail explicitly. MM0 and MM1 are capped at
 16 MiB each. Keep the original native closed checks for independent acceptance.
 
+When the left input of plus or minus refers to another plus or minus
+and the right input is literal, the compiler emits intermediate MM1
+conversions. This keeps the MM0 statements unchanged. The two-row
+MAX + 1 followed by subtraction of 1 takes 2,892,499 bytes of MM1.
+Check resource limits separately for longer chains.
+
 [中文](README.zh-CN.md) · [Example](tests/example.o64) · [Host guide](.chrono-harness/USAGE.md)
 
 Build with `sh verify.sh` and run the compiler with a fresh output path.

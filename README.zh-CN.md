@@ -11,6 +11,10 @@
 24 至 29，plane 参数与移位距离限字面量。两份文本各限 16 MiB。
 不支持的输入直接失败。完整原生闭合验收仍使用下面的原始路径。该提交仅供候选联调。
 
+当加减法左端引用另一条加减法且右端为字面量时，编译器在 MM1 中分步证明进借位。
+MM0 声明保持不变。MAX 加 1 后将结果减 1 的两行样例生成 2,892,499 字节的 MM1。
+更长的依赖链仍需单独验证资源上限。
+
 [English](README.md) · [示例](tests/example.o64) · [模板命令](.chrono-harness/USAGE.md)
 
 用 `sh verify.sh` 构建。将[内核](https://github.com/the-omega-institute/omega64mm0)放在同级目录，运行
