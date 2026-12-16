@@ -208,7 +208,12 @@ pub fn execute(op: u64, x: u64, y: u64, z: u64) -> Option<u64> {
         5 if y < 64 => (((x >> 60) ^ 8) << 60) | ((x % (1 << 54)) << 6) | y,
         6 => eyes(x),
         7 | 8 => return transition(x, y, z, op == 8),
-        9 | 10 | 33 if z < 4 => component(x, y, z, op != 33) as u64,
+        9 | 10 | 33 => {
+            if z >= 4 {
+                return None;
+            }
+            component(x, y, z, op != 33) as u64
+        }
         11 if x != 0 && y != 0 => (x - 1) / y,
         12 if x != 0 && y != 0 => {
             if x % y == 0 {

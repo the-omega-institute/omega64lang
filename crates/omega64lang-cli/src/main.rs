@@ -111,7 +111,7 @@ struct Files {
     rust: String,
 }
 
-// verus-boundary b168eeb10599c6a40ce6a1ca85bc6fd1a04bba1c51f383dfb08e96d482dc24b8 Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
+// verus-boundary e443a6b167079a4b5b50f2b15fcf2711e59e1f553df2ca6f3b7b80a8477c5bf9 Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
 fn compile(src: &str, genesis: &str) -> Result<Files, String> {
     let rows = parse(src)?;
     let mut f = Files {
