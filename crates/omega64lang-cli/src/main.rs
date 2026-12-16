@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod selector;
 use omega64lang_core::{
     admissible, bind, changes, charge, decide, layout, number, Decision, Layout,
 };
@@ -109,9 +110,13 @@ struct Files {
     rust: String,
 }
 
-// verus-boundary ca13b56497e0f8dc212f258eb3c63faf3cd34be7cbe194d0e926f3b1470ce44b Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
+// verus-boundary 6982a460b88f8ebd3d6e24332dcdd8798adca47c7fcbb4cc24af553973831d75 Parses source and serializes the original conditional profile.
 fn compile(src: &str, genesis: &str) -> Result<Files, String> {
-    let rows = parse(src)?;
+    render(&parse(src)?, genesis, false)
+}
+
+// verus-boundary 65bd35a6822475b2d3bab5659eaa79261d7877514a2d92ec507dae392f505848 Renders source maps, Rust, native witnesses and the requested MM0 profile.
+fn render(rows: &[Row], genesis: &str, selectors: bool) -> Result<Files, String> {
     let mut f = Files {
         spec: genesis.into(),
         proof: genesis.into(),
@@ -149,20 +154,25 @@ fn compile(src: &str, genesis: &str) -> Result<Files, String> {
             "{i} {} {name} {view} {} {} {} {} {x} {y} {z} {out}\n",
             row.line, n.refs, n.x, n.y, n.z
         );
-        let obs = format!(
-            "observe {} {} {} {}",
-            term(op, None),
-            term(x, None),
-            term(y, None),
-            term(z, None)
-        );
-        let hyp = format!("$ {obs} {} $", term(out, None));
-        let goal = format!("$ {obs} {} $", term(x, Some(mask)));
-        f.spec += &format!("theorem row{i}: {hyp} > {goal};\n");
-        f.proof += &format!("pub theorem row{i} (h: {hyp}): {goal} = 'h;\n");
+        if !selectors {
+            let obs = format!(
+                "observe {} {} {} {}",
+                term(op, None),
+                term(x, None),
+                term(y, None),
+                term(z, None)
+            );
+            let hyp = format!("$ {obs} {} $", term(out, None));
+            let goal = format!("$ {obs} {} $", term(x, Some(mask)));
+            f.spec += &format!("theorem row{i}: {hyp} > {goal};\n");
+            f.proof += &format!("pub theorem row{i} (h: {hyp}): {goal} = 'h;\n");
+        }
         f.rust+=&format!("let v{i}=execute({op},{a},{b},{c}).expect(\"row {i} {name}\");\nprintln!(\"{name} {{}} {{}} {{}} {{}}\",{a},{b},{c},v{i});\n");
     }
     f.rust += "}\n";
+    if selectors {
+        selector::write(rows, &mut f.spec, &mut f.proof)?;
+    }
     Ok(f)
 }
 
@@ -339,13 +349,25 @@ fn publish(
     attempt
 }
 
-// verus-boundary e38ad815f4d149ac306ac72b184cddad8bd0f75b727de908307e4d51d018d82c Parses OS arguments and writes the requested output files.
+// verus-boundary 439ce0f0970e17b889beeeb7baed3129a6c87d4545899a99f3b03e0381f24b30 Decodes the requested output format and publishes the files.
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().collect();
+    if let [_, mode, src, tables, out] = args.as_slice() {
+        if mode == "--selectors" {
+            let mut files = Package::new();
+            serialize(
+                "program",
+                render(&parse(&read(src)?)?, &read(tables)?, true)?,
+                &mut files,
+            );
+            return publish(Path::new(out), files, |p, b| fs::write(p, b))
+                .map_err(|e| e.to_string());
+        }
+    }
     let (ordered, source, genesis, out) = match &args[..] {
         [_, source, genesis, out] => (false, source, genesis, out),
         [_, mode, source, genesis, out] if mode == "--ordered" => (true, source, genesis, out),
-        _ => return Err("usage: omega64lang-cli [--ordered] INPUT genesis.mm0 NEW_DIR".into()),
+        _ => return Err("usage: omega64lang-cli [--ordered] INPUT genesis.mm0 NEW_DIR | --selectors INPUT selectors.mm0 NEW_DIR".into()),
     };
     let files = bundle(&read(source)?, &read(genesis)?, ordered)?;
     publish(Path::new(out), files, |p, b| fs::write(p, b)).map_err(|e| e.to_string())

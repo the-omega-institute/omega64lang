@@ -1,5 +1,16 @@
 # Omega64lang
 
+## MM0 计算子集
+
+用 `target/release/omega64lang-cli --selectors INPUT ../omega64mm0/spec/selectors.mm0 NEW_DIR`
+从同一批节点生成 program.rs、接线、原生证书和选择器 MM0、MM1。用固定内核提交
+[fcc7a0f](https://github.com/the-omega-institute/omega64mm0/tree/fcc7a0ff832af87ae61b381b93c5464664c9449f)
+的真值表。用 `rustc --edition=2021 NEW_DIR/program.rs -o NEW_DIR/native` 编译。
+消费者用 mm0-rs compile -W -s 和独立的 Rust、C 检查器核对。每条声明沿用相同
+的全 ok 前提。输出只决定目标的比较方向。此入口支持 1 至 3、15、19、21、22、
+24 至 29，plane 参数与移位距离限字面量。两份文本各限 16 MiB。
+不支持的输入直接失败。完整原生闭合验收仍使用下面的原始路径。该提交仅供候选联调。
+
 [English](README.md) · [示例](tests/example.o64) · [模板命令](.chrono-harness/USAGE.md)
 
 用 `sh verify.sh` 构建。将[内核](https://github.com/the-omega-institute/omega64mm0)放在同级目录，运行
