@@ -1,0 +1,100 @@
+{
+  "schema_version": 2,
+  "status": "active",
+  "owners": [
+    "host",
+    "host-registrations",
+    "rust-proof-policy-tests",
+    "omega-core",
+    "omega-certificate"
+  ],
+  "projects": [
+    {
+      "id": "host-registrations",
+      "kind": "production",
+      "language": "json",
+      "manifest": ".chrono-harness/projects.json",
+      "test_project": "rust-proof-policy-tests",
+      "actions": {
+        "filemap": {
+          "operation": "inspect.host-filemap",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "filemap",
+            ".chrono-harness/FILEMAP.json"
+          ]
+        }
+      }
+    },
+    {
+      "id": "rust-proof-policy-tests",
+      "kind": "test",
+      "language": "json",
+      "manifest": ".chrono-harness/FILEMAP.json",
+      "tests_for": "host-registrations",
+      "actions": {
+        "execute": {
+          "operation": "validate.rust-proofs",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "rust-contracts",
+            ".chrono-harness/config.json"
+          ]
+        }
+      }
+    },
+    {
+      "id": "omega-core",
+      "kind": "production",
+      "language": "rust",
+      "manifest": "crates/omega64lang-core/Cargo.toml",
+      "test_project": "omega-certificate",
+      "actions": {
+        "verify": {
+          "operation": "verify.omega-certificate",
+          "tool": "omega-verify",
+          "argv": [
+            "--verify-only"
+          ]
+        },
+        "prove_core": {
+          "operation": "verify.omega-core",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.omega-core.rlib,dep-info={operation_state}/verify.omega-core.rlib.d",
+            "crates/omega64lang-core/src/lib.rs",
+            "-o",
+            "{operation_state}/verify.omega-core.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.12.06.d8ac11a",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+          }
+        }
+      }
+    },
+    {
+      "id": "omega-certificate",
+      "kind": "test",
+      "language": "rust",
+      "manifest": "crates/omega64lang-core/tests/cases.rs",
+      "tests_for": "omega-core",
+      "actions": {
+        "execute": {
+          "operation": "validate.omega-proof",
+          "tool": "omega-verify",
+          "argv": []
+        }
+      }
+    }
+  ],
+  "scripts": []
+}

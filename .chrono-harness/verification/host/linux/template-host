@@ -1,0 +1,10 @@
+#!/bin/sh
+# Keep compiled template tools out of Git.
+set -eu
+file=$(mktemp)
+trap 'rm -f "$file"' EXIT
+curl -q -fsSL --proto '=https' --proto-redir '=https' \
+  https://raw.githubusercontent.com/the-omega-institute/omegamm0/35e5fedc069c31c34f1402418543e4975ab48e3d/.chrono-harness/verification/host/linux/template-host -o "$file"
+printf '%s  %s\n' 109b5735df89e2ff89f6f614c09e3100707f3a1d56ab31ac50f4a78fceb5b923 "$file" | shasum -a 256 -c - >&2
+chmod 700 "$file"
+"$file" "$@"

@@ -1,0 +1,84 @@
+_commit: v0.2.0
+_src_path: gh:chrono-harness/chrono-harness-copier
+check_landed_dependencies: false
+dependabot_auto_merge: true
+dependabot_compatible_only: false
+dependabot_updates:
+-   directory: /
+    groups:
+        chrono-host-bootstrap:
+            patterns:
+            - chrono-harness/chrono-harness-host-bootstrap
+        chrono-host-release:
+            patterns:
+            - chrono-harness/chrono-harness-host-release
+        chrono-pr:
+            patterns:
+            - chrono-harness/chrono-harness-pr
+        github-actions:
+            patterns:
+            - '*'
+    package-ecosystem: github-actions
+    schedule:
+        interval: daily
+dev_branch: "dev"
+features:
+- cache
+- ci
+- diagnostics
+- distribution
+- harness
+- host-bootstrap
+- host-release
+- inputs
+- instructions
+- judge-ci
+- judge-cost
+- judge-filemap
+- judge-mixed
+- judge-projects
+- registration
+- judge-routes
+- judge-workflow
+- pr
+- test-git
+- worktree
+- verus
+generate_check: false
+github_templates: true
+language: en
+local_check_retention: false
+manage_roadmap: true
+native_check_keep_seconds: 0
+portable_guides: true
+project_guide: '[Rust + Verus](.chrono-harness/TEMPLATE.md#rust-verus) · [简体中文](.chrono-harness/TEMPLATE.zh-CN.md#rust-verus)'
+publisher_workflow: Release
+release_plan: {}
+repository: "the-omega-institute/omega64lang"
+required_check: check / pull_request
+roadmap_actions_lock: false
+rust_contracts: true
+strict_host_adapters: {}
+tool_install_channels: stable
+tool_versions:
+    chrono-cache: v0.1.14
+    chrono-ci: v0.1.42
+    chrono-diagnostics: v0.1.9
+    chrono-distribution: v0.1.15
+    chrono-harness: v0.1.51
+    chrono-host-bootstrap: v0.1.30
+    chrono-host-release: v0.2.2
+    chrono-inputs: v0.1.25
+    chrono-instructions: v0.1.21
+    chrono-judge-ci: v0.1.28
+    chrono-judge-cost: v0.1.11
+    chrono-judge-filemap: v0.1.21
+    chrono-judge-mixed: v0.1.13
+    chrono-judge-projects: v0.1.29
+    chrono-judge-registration: v0.1.54
+    chrono-judge-routes: v0.1.21
+    chrono-judge-workflow: v0.1.17
+    chrono-pr: v0.2.0
+    chrono-test-git: v0.1.9
+    chrono-test-git-profile: v0.1.9
+    chrono-worktree: v0.1.34

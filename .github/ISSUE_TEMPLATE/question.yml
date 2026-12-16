@@ -1,0 +1,11 @@
+name: Ask a question
+description: Ask about usage, behavior or a design decision.
+labels: [question]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: What would you like to know?
+      description: Describe your use case and question.
+    validations:
+      required: true

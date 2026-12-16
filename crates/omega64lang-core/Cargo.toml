@@ -1,0 +1,8 @@
+[package]
+name = "omega64lang-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }
