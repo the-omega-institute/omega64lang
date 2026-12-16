@@ -464,7 +464,98 @@ mod tests {
             layouts,
             ["matrix64", "matrix64", "board64", "board64", "board64", "board64", "word64"]
         );
-        assert_eq!(records.words.last(), Some(&0));
+        assert_eq!(
+            records.nodes.lines().last().unwrap(),
+            "6 7 count word64 1 5 0 0 1 0 0 1"
+        );
+    }
+
+    #[test]
+    fn native_targets_are_independent_of_emission() {
+        use omega64mm0_core::{check_closed, Failure, Goal};
+        // Columns: operation name, three literal arguments, result.
+        // Include every rule and several pairs with equal final values.
+        let max = u64::MAX;
+        let source = [
+            ("pinch", 3, 0, 0, 1),
+            ("coherence", 3, 0, 0, 2),
+            ("transpose", 128, 0, 0, 1 << 56),
+            ("count", max, 0, 0, 64),
+            ("zoom", 0, 1, 0, (1 << 63) + 1),
+            ("eyes", 1, 0, 0, 29),
+            ("step", 0, 0, 1, 0),
+            ("hit", 0, 0, 1, 0),
+            ("dot", 1, 1, 0, 1),
+            ("spin", 1, 1, 0, 1),
+            ("quot", 64, 8, 0, 7),
+            ("rem", 64, 8, 0, 8),
+            ("crt", 1, 3, 0, 55),
+            ("tick", 55, 34, 0, 8),
+            ("plane", 63, 42, 0, 1 << 42),
+            ("cell", 2, 7, 0, 42),
+            ("shell", 42, 0, 0, 2),
+            ("conj", 42, 0, 0, 47),
+            ("no11", 0, 0, 0, 0x73700370737),
+            ("shadow", 13, 0, 0, 8),
+            ("meet", 3, 6, 0, 2),
+            ("plus", max, 1, 0, 0),
+            ("times", 1 << 63, 2, 0, 0),
+            ("minus", 0, 1, 0, max),
+            ("and", 3, 6, 0, 2),
+            ("or", 3, 6, 0, 7),
+            ("xor", 3, 6, 0, 5),
+            ("shl", 1, 63, 0, 1 << 63),
+            ("shr", max, 63, 0, 1),
+            ("div", 0, 1, 0, 0),
+            ("mod", 64, 8, 0, 0),
+            ("neg", 1, 0, 0, max),
+            ("mulq", 1, 1, 0, max),
+        ];
+        let mut src = String::new();
+        let mut program = Vec::new();
+        let mut goals = Vec::new();
+        for (i, (name, x, y, z, out)) in source.into_iter().enumerate() {
+            let op = i as u64 + 1;
+            src += &format!("{name} {x} {y} {z}\n");
+            program.push(Node {
+                op,
+                refs: 0,
+                x,
+                y,
+                z,
+            });
+            goals.push(Goal { op, x, y, z, out });
+        }
+        src += "count $14 0 0\n";
+        program.push(Node {
+            op: 4,
+            refs: 1,
+            x: 14,
+            y: 0,
+            z: 0,
+        });
+        goals.push(Goal {
+            op: 4,
+            x: 1 << 42,
+            y: 0,
+            z: 0,
+            out: 1,
+        });
+        let verify = |text: &str| {
+            let files = compile(text, "").unwrap();
+            check_closed(&program, &goals, &files.words)
+        };
+        assert_eq!(verify(&src), Ok(()));
+        assert_eq!(verify(&src.replace("plane 63 42", "plane 63 0x2a")), Ok(()));
+        for (before, after, why) in [
+            ("meet 3 6", "and 3 6", Failure::Graph(20)),
+            ("or 3 6", "or 6 3", Failure::Graph(25)),
+            ("count $14", "count 4398046511104", Failure::Graph(33)),
+            ("step 0 0 1\n", "", Failure::Shape),
+            ("hit 0 0 1", "hit 0 0 0", Failure::Graph(7)),
+        ] {
+            assert_eq!(verify(&src.replace(before, after)), Err(why), "{before}");
+        }
     }
 
     #[test]
