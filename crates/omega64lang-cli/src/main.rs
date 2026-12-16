@@ -1,19 +1,85 @@
 #![forbid(unsafe_code)]
-use omega64lang_core::{changes, number};
-use omega64mm0_core::{eval, MAGIC, OPS};
+use omega64lang_core::{admissible, bind, changes, number};
+use omega64mm0_core::{eval, Node, CLOSED, OPS};
 use std::{env, fs, io::Read, path::Path};
 
-// verus-boundary 5bc75bc54e16ec8e0adabc1354d8bc692dd5720df505e946769b11f2f4c6091e Decodes operand references using the verified digit parser and local value table.
-fn operand(s: &str, values: &[u64]) -> Option<(u64, String)> {
-    if let Some(raw) = s.strip_prefix('$') {
-        let i = usize::try_from(number(raw.as_bytes(), 10)?).ok()?;
-        return Some((*values.get(i)?, format!("v{i}")));
+struct Row {
+    line: usize,
+    node: Node,
+    values: [u64; 3],
+    out: u64,
+}
+
+fn parse(src: &str) -> Result<Vec<Row>, String> {
+    if src.len() > 524288 {
+        return Err("input exceeds 512 KiB".into());
     }
-    let n = match s.strip_prefix("0x") {
-        Some(t) => number(t.as_bytes(), 16)?,
-        None => number(s.as_bytes(), 10)?,
-    };
-    Some((n, format!("{n}u64")))
+    let mut rows = Vec::<Row>::new();
+    let mut outputs = Vec::new();
+    for (offset, raw) in src.lines().enumerate() {
+        let mut tokens = raw.split('#').next().unwrap().split_ascii_whitespace();
+        let Some(name) = tokens.next() else { continue };
+        let line = offset + 1;
+        if rows.len() >= 4096 {
+            return Err(format!("row limit on line {line}"));
+        }
+        let op = OPS
+            .iter()
+            .position(|n| *n == name)
+            .ok_or_else(|| format!("unknown operation on line {line}"))? as u64
+            + 1;
+        let mut slots = [0; 3];
+        let mut values = [0; 3];
+        let mut refs = 0u64;
+        for k in 0..3 {
+            let bad = || format!("invalid operand {} on line {line}", k + 1);
+            let tok = tokens.next().ok_or_else(bad)?;
+            let (digits, base, edge) = if let Some(s) = tok.strip_prefix('$') {
+                (s, 10, true)
+            } else if let Some(s) = tok.strip_prefix("0x") {
+                (s, 16, false)
+            } else {
+                (tok, 10, false)
+            };
+            let raw = number(digits.as_bytes(), base).ok_or_else(bad)?;
+            let value = bind(&outputs, line, raw, edge).ok_or_else(bad)?;
+            if !admissible(op, k as u64, value, edge) {
+                return Err(bad());
+            }
+            if edge {
+                refs |= 1 << k;
+                let producer = rows[raw as usize].node.op;
+                let board = matches!(producer, 1 | 2 | 3 | 15 | 19 | 21);
+                if (matches!(op, 1 | 2 | 3 | 4 | 21) && !board && !matches!(producer, 25..=29))
+                    || (matches!(op, 17 | 18) && !matches!(producer, 16 | 18))
+                {
+                    return Err(format!(
+                        "incompatible layout at operand {} on line {line}",
+                        k + 1
+                    ));
+                }
+            }
+            slots[k] = raw;
+            values[k] = value;
+        }
+        if tokens.next().is_some() {
+            return Err(format!("extra operand 4 on line {line}"));
+        }
+        let [x, y, z] = slots;
+        let out = eval(op, values[0], values[1], values[2])
+            .ok_or_else(|| format!("invalid {name} operands 1..3 on line {line}"))?;
+        outputs.push(out);
+        rows.push(Row {
+            line,
+            node: Node { op, refs, x, y, z },
+            values,
+            out,
+        });
+    }
+    if rows.is_empty() {
+        return Err("empty program".into());
+    }
+    Ok(rows)
 }
 
 // verus-boundary b91ca60ee51f640a0eea945bbcf73582c0aa9e329c2042b7c2af8b5a2458cad4 Renders the standard MM0 term syntax for the external reference checker.
@@ -39,43 +105,48 @@ fn term(v: u64, d: Option<u64>) -> String {
 struct Files {
     spec: String,
     proof: String,
+    nodes: String,
     words: Vec<u64>,
     rust: String,
 }
-// verus-boundary a86cce0705560f4c690523f4bc04937a0e37cd8405ad2ef43caed2e3722c0b38 Assembles Rust and proof text and invokes pinned native evaluation.
+
 fn compile(src: &str, genesis: &str) -> Result<Files, String> {
+    let rows = parse(src)?;
     let mut f = Files {
         spec: genesis.into(),
         proof: genesis.into(),
-        words: vec![MAGIC, 0],
+        nodes: String::new(),
+        words: vec![CLOSED, rows.len() as u64],
         rust: "use omega64mm0_core::eval;\nfn main(){\n".into(),
     };
-    let mut values = Vec::new();
-    for (line, raw) in src.lines().enumerate() {
-        let mut fields = raw.split('#').next().unwrap().split_ascii_whitespace();
-        let Some(name) = fields.next() else { continue };
-        let i = values.len();
-        let bad = || format!("invalid instruction or operand on line {}", line + 1);
-        if i == 4096 {
-            return Err(bad());
-        }
-        let op = OPS.iter().position(|v| *v == name).ok_or_else(bad)? as u64 + 1;
-        let mut arg = || {
-            fields
-                .next()
-                .and_then(|s| operand(s, &values))
-                .ok_or_else(bad)
-        };
-        let (x, a) = arg()?;
-        let (y, b) = arg()?;
-        let (z, c) = arg()?;
-        if fields.next().is_some() {
-            return Err(bad());
-        }
-        let out = eval(op, x, y, z).ok_or_else(bad)?;
-        values.push(out);
+    for (i, row) in rows.iter().enumerate() {
+        let n = row.node;
+        let op = n.op;
+        let name = OPS[(op - 1) as usize];
+        let [x, y, z] = row.values;
+        let out = row.out;
         let mask = changes(x, out);
-        f.words.extend([op, x, y, z, mask]);
+        let [a, b, c] = [(1, n.x), (2, n.y), (4, n.z)].map(|(tag, u)| {
+            if n.refs & tag != 0 {
+                format!("v{u}")
+            } else {
+                format!("{u}u64")
+            }
+        });
+        f.words.extend([op, n.refs, n.x, n.y, n.z, mask]);
+        let view = match op {
+            1..=3 | 15 | 19 | 21 => "board64",
+            16 | 18 => "cell6",
+            7 => "prime64",
+            8 => "bool1",
+            9 | 10 | 33 => "signed64",
+            5 | 20 => "slots64",
+            _ => "word64",
+        };
+        f.nodes += &format!(
+            "{i} {} {name} {view} {} {} {} {} {x} {y} {z} {out}\n",
+            row.line, n.refs, n.x, n.y, n.z
+        );
         let obs = format!(
             "observe {} {} {} {}",
             term(op, None),
@@ -89,10 +160,6 @@ fn compile(src: &str, genesis: &str) -> Result<Files, String> {
         f.proof += &format!("pub theorem row{i} (h: {hyp}): {goal} = 'h;\n");
         f.rust+=&format!("let v{i}=eval({op},{a},{b},{c}).unwrap();\nprintln!(\"{name} {{}} {{}} {{}} {{}}\",{a},{b},{c},v{i});\n");
     }
-    if values.is_empty() {
-        return Err("empty program".into());
-    }
-    f.words[1] = values.len() as u64;
     f.rust += "}\n";
     Ok(f)
 }
@@ -120,6 +187,7 @@ fn run() -> Result<(), String> {
     let bytes: Vec<_> = f.words.into_iter().flat_map(u64::to_le_bytes).collect();
     for (name, data) in [
         ("program.o64p", bytes),
+        ("program.nodes", f.nodes.into_bytes()),
         ("program.rs", f.rust.into_bytes()),
         ("program.mm0", f.spec.into_bytes()),
         ("program.mm1", f.proof.into_bytes()),
@@ -139,20 +207,56 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn identity_and_limits() {
+        let a = compile("transpose 128 0 0\ntranspose $0 0 0", "").unwrap();
+        let b = compile("# heading\n transpose 0x80 0 0 # eq\ntranspose $0 0 0", "").unwrap();
+        let c = compile("transpose 128 0 0\ntranspose 72057594037927936 0 0", "").unwrap();
+        assert_eq!(a.words, b.words);
+        assert_ne!(a.nodes, b.nodes);
+        assert_eq!(a.spec, c.spec);
+        assert_ne!(a.words, c.words);
+        assert_ne!(a.rust, c.rust);
+        assert!(parse("").is_err());
+        let one = "no11 0 0 0\n";
+        assert_eq!(parse(&one.repeat(4096)).unwrap().len(), 4096);
+        assert!(parse(&one.repeat(4097)).is_err());
+        let mut big = one.to_owned() + &"#".repeat(524288 - one.len());
+        assert_eq!(parse(&big).unwrap().len(), 1);
+        big.push(' ');
+        assert!(parse(&big).is_err());
+        for (src, msg) in [
+            ("#\nplus 2 $1 0", "operand 2 on line 2"),
+            ("plus 18446744073709551616 1 0", "operand 1"),
+            ("plus 1 2", "operand 3"),
+            ("plus 1 2 0 0", "operand 4"),
+            ("plus 0 0 0\nno11 $0 0 0", "operand 1 on line 2"),
+            ("cell 2 7 0\nmeet $0 1 0", "incompatible layout"),
+            ("div 1 0 0", "operand 2"),
+            ("quot 0 1 0", "operand 1"),
+            ("plane 64 0 0", "operand 1"),
+            ("cell 8 0 0", "operand 1"),
+        ] {
+            assert!(parse(src).err().unwrap().contains(msg), "{src}");
+        }
+    }
+
+    #[test]
     fn bound_program() {
         let f = compile(include_str!("../../../tests/example.o64"), "").unwrap();
         assert_eq!(
             f.words,
             vec![
-                MAGIC,
+                CLOSED,
                 2,
                 3,
+                0,
                 128,
                 0,
                 0,
                 128 ^ (1 << 56),
                 3,
-                1 << 56,
+                1,
+                0,
                 0,
                 0,
                 128 ^ (1 << 56)
@@ -167,7 +271,7 @@ mod tests {
                 .skip(1)
                 .map(|s| s.parse().unwrap())
                 .collect();
-            assert_eq!(fields[0] ^ f.words[6 + 5 * i], fields[3]);
+            assert_eq!(fields[0] ^ f.words[7 + 6 * i], fields[3]);
         }
         for bad in [
             "",

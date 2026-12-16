@@ -1,11 +1,12 @@
 {
-  "kernelRevision": "df78846a0f73448a96e457e38622b349e3ef6000",
+  "kernelRevision": "26b2a574c333c776a60af796955f7d7079e31cdb",
   "language": "o64",
   "maxRows": 4096,
   "artifacts": [
     "program.rs",
     "program.mm0",
     "program.mm1",
-    "program.o64p"
+    "program.o64p",
+    "program.nodes"
   ]
 }
