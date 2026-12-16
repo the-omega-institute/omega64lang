@@ -115,7 +115,7 @@ impl Work {
     }
 }
 
-// verus-boundary 2231cc116fc122cd9452604aaa929419d7400c2fb6b47894300574a4cd1b721e Serializes the row bindings, MM0 column witnesses and output projection.
+// verus-boundary a10664d01118e554f1532869a772ea7b8ef10dded3c7c20f8513276d2310ab8b Serializes the row bindings, MM0 column witnesses and output projection.
 fn arithmetic(
     buf: &mut String,
     i: usize,
@@ -138,7 +138,7 @@ fn arithmetic(
         *bytes += goal.len();
         claims.push((format!("link{i}s{s}r{from}"), goal));
     }
-    if matches!(n.op, 15 | 28 | 29) {
+    if matches!(n.op, 7 | 8 | 15 | 28 | 29) {
         return Ok(());
     }
     let mut work = Work::default();
@@ -243,21 +243,21 @@ fn counter(buf: &mut String, i: usize, inputs: Vec<String>) -> Vec<String> {
     totals
 }
 
-// verus-boundary 479bd3d22bae8b9670f727e4f1386a98f56d4c3673391ef927ba2e0161b6330b Writes MM0 borrow, carry and guarded lane definitions from the same parsed node as the Rust emitter.
+// verus-boundary fd760524ca0149539db69ad30808750c3da743caa141a701686fea7e6ac73375 Writes MM0 borrow, carry and guarded lane definitions from the same parsed node as the Rust emitter.
 fn lanes(buf: &mut String, i: usize, r: &Row) {
     let n = r.node;
-    let arg = |v, mask, w| wire(v, w, n.refs & mask != 0);
+    let [base, addend, debit] = r.values;
     let mut failed = String::from("low");
     let mut updated = vec![];
     for lane in 0..6 {
-        let zero = |v: u64, flag| n.refs & flag == 0 && (v >> (lane * 10)) & 511u64 == 0;
-        let subtract = !zero(n.z, 4);
-        let plus = !zero(n.y, 2);
+        let active = |v: u64| (v >> (lane * 10)) & 511u64 != 0;
+        let subtract = active(debit);
+        let plus = active(addend);
         let mut borrow = String::from("low");
         let mut carry = String::from("low");
         for w in 10 * lane..10 * lane + 9 {
-            let x = arg(n.x, 1, w);
-            let d = arg(n.z, 4, w);
+            let x = wire(base, w, false);
+            let d = wire(debit, w, false);
             let mut cell = |symbol: &str, op: &str, a: &str, b: &str, c: &str| {
                 let lo = table(&format!("{op}0"), b, c);
                 let hi = table(&format!("{op}1"), b, c);
@@ -268,7 +268,7 @@ fn lanes(buf: &mut String, i: usize, r: &Row) {
                 )
             };
             if n.op == 7 {
-                let add = arg(n.y, 2, w);
+                let add = wire(addend, w, false);
                 let diff = if subtract {
                     cell("d", "sum", &x, &d, &borrow)
                 } else {
@@ -284,16 +284,16 @@ fn lanes(buf: &mut String, i: usize, r: &Row) {
                 }
             }
             if subtract {
-                borrow = if n.refs & 4 != 0 {
-                    cell("b", "borrow", &x, &d, &borrow)
+                let rhs = if debit >> w & 1 == 0 {
+                    format!(
+                        "{borrow} ( borrow000 f t ) ( {x} ( borrow001 f t ) ( borrow101 f t ) )"
+                    )
                 } else {
-                    let rhs = if n.z >> w & 1 == 0 {
-                        format!("{borrow} ( borrow000 f t ) ( {x} ( borrow001 f t ) ( borrow101 f t ) )")
-                    } else {
-                        format!("{borrow} ( {x} ( borrow010 f t ) ( borrow110 f t ) ) ( borrow111 f t )")
-                    };
-                    define(buf, format!("b{i}w{w}"), &rhs)
+                    format!(
+                        "{borrow} ( {x} ( borrow010 f t ) ( borrow110 f t ) ) ( borrow111 f t )"
+                    )
                 };
+                borrow = define(buf, format!("b{i}w{w}"), &rhs);
             }
         }
         if !subtract {
@@ -306,7 +306,7 @@ fn lanes(buf: &mut String, i: usize, r: &Row) {
         );
     }
     for w in 0..64 {
-        let x = arg(n.x, 1, w);
+        let x = wire(base, w, false);
         let expr = if n.op == 8 {
             if w == 0 {
                 format!("{failed} t f")
@@ -493,16 +493,37 @@ fn ripple(proof: &mut String, i: usize, r: &Row) {
     write!(proof, "  '{prev})").unwrap();
 }
 
-// verus-boundary d5f89731704b1dde27af5e8bbb007fa9bc12e1915a0be1ca7bc586b849795559 Serializes MM0 and MM1 texts with explicit bounds on definitions and conversion bytes.
+// verus-boundary 6b1f6facb72500b839214a98841181cfb873b6c43dfac5afb788fcea3991472e Serializes MM0 and MM1 texts with explicit bounds on definitions and conversion bytes.
 pub(super) fn write(rows: &[Row], spec: &mut String, proof: &mut String) -> Result<(), String> {
     const LIMIT: usize = 16 * 1024 * 1024;
     let mut claims = Vec::new();
     let mut bytes = 0;
+    let mut inline = vec![None; rows.len()];
+    let mut live = vec![false; rows.len()];
+    for r in rows {
+        let n = r.node;
+        for (slot, source) in [n.x, n.y, n.z].into_iter().enumerate() {
+            if n.refs & (1 << slot) != 0 {
+                live[source as usize] = true;
+            }
+        }
+    }
     for (i, r) in rows.iter().enumerate() {
+        if !live[i] && r.node.refs == 0 {
+            inline[i] = match r.node.op {
+                21 | 25 => Some("meet"),
+                26 => Some("union"),
+                27 => Some("xor"),
+                _ => None,
+            };
+            if inline[i].is_some() {
+                continue;
+            }
+        }
         if matches!(r.node.op, 9..=14 | 23 | 30 | 31 | 33) {
             arithmetic(spec, i, r, &mut claims, &mut bytes)?;
         } else {
-            if (r.node.op == 15 && r.node.refs != 0)
+            if (matches!(r.node.op, 7 | 8 | 15) && r.node.refs != 0)
                 || (matches!(r.node.op, 28 | 29) && r.node.refs & 2 != 0)
             {
                 arithmetic(spec, i, r, &mut claims, &mut bytes)?;
@@ -528,7 +549,12 @@ pub(super) fn write(rows: &[Row], spec: &mut String, proof: &mut String) -> Resu
         let mut goal = String::from("$ board");
         for w in 0..64 {
             let pair = ["ok bad", "bad ok"][((r.out >> w) & 1) as usize];
-            write!(goal, " ( r{i}w{w} {pair} )").unwrap();
+            if let Some(symbol) = inline[i] {
+                let index = 2 * ((n.x >> w) & 1) + ((n.y >> w) & 1);
+                write!(goal, " ( {symbol}{index:02b} {pair} )").unwrap();
+            } else {
+                write!(goal, " ( r{i}w{w} {pair} )").unwrap();
+            }
         }
         goal.push_str(" $");
         writeln!(spec, "theorem {name}: {hyp} > {goal};").unwrap();
@@ -564,6 +590,27 @@ mod tests {
         assert_eq!(b.proof.matches(" = 'h;").count(), 5);
         assert_eq!(b.spec.matches("theorem ").count(), 5);
     }
+    #[test]
+    fn literal_pairs_fit_at_capacity_and_edges_stay_bound() {
+        let full = parse(&"meet 1 2 0\n".repeat(4096)).unwrap();
+        let f = render(&full, "", true).unwrap();
+        assert_eq!(f.spec.matches("theorem ").count(), 4096);
+        assert_eq!(
+            f.proof
+                .matches("( meet10 ok bad ) ( meet01 ok bad )")
+                .count(),
+            4096
+        );
+        let edges =
+            parse("step 2 0 0\nstep $0 0 1\nhit $1 $0 $1\nmeet 3 6 0\nmeet $3 2 0").unwrap();
+        let b = render(&edges, "", true).unwrap();
+        for edge in ["link1s0r0", "link2s0r1", "link2s1r0", "link2s2r1"] {
+            assert!(b.spec.contains(edge));
+        }
+        assert_eq!(b.proof.matches(" = 'h;").count(), 9);
+        assert!(b.spec.contains("def r3w63 "));
+    }
+
     #[test]
     fn guarded_lane_selection() {
         let mut rows = parse("step 1026 1 1025\nhit $0 0 1024\nstep $0 0 1024\nhit 511 1 1024\nstep 511 1 1024\nhit 1 0 1").unwrap();
