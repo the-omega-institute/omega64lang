@@ -42,11 +42,11 @@ pub fn admissible(op: u64, slot: u64, value: u64, edge: bool) -> bool {
         return !edge && value == 0;
     }
     match op {
-        5 | 28 | 29 if slot == 1 => value < 64,
-        10 | 33 if slot == 2 => value < 4,
+        5 | 28 | 29 => slot != 1 || value < 64,
+        10 | 33 => slot != 2 || value < 4,
         11 | 12 => value > 0,
         13 => value < 3 + slot,
-        14 | 30 | 31 if slot == 1 => value > 0,
+        14 | 30 | 31 => slot != 1 || value > 0,
         15 | 17 | 18 => value < 64,
         16 => value < 8,
         _ => true,
