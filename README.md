@@ -12,12 +12,19 @@ Each nonempty line is one mnemonic from the [kernel](https://github.com/the-omeg
 and three operands. Use unsigned decimal, 0x hex or $N to refer to a previous
 zero-based row. A hash starts a comment. Maximum 4096 instructions and 512 KiB.
 The pinned native evaluator rejects undefined instructions. Generated Rust
-preserves references and calls that same library. MM0 statements, MM1 proofs
-and native .o64p records describe the resolved operands. The caller supplies
-the trusted vocabulary. Use only completed output from an exit 0 run.
+preserves references and calls that same library. The K1 certificate retains
+original ordinals and literal slots. MM0 and MM1 express conditional conversions.
+The caller supplies the trusted vocabulary and separate source and goals.
+The compiler stages all five files before publishing a fresh output directory.
+
+Read program.nodes as whitespace-separated records in output order. The
+columns are zero-based ordinal, one-based source line, operation, result
+view, reference bits, three raw operands, three resolved operands and result.
+Bits 0 to 2 mark the corresponding raw slots as earlier ordinals. A cell
+address and a board bit are distinct. Layout conversions are external.
 
 [Science replay](https://github.com/the-omega-institute/omega64mmX) supplies
 independent expectations. A shared evaluator cannot establish its own correctness.
-Verus covers digit accumulation and bit change masks. Parsing the source lines,
+Verus covers digit accumulation, prefix lookups, selected slot domains and bit change masks. Parsing the source lines,
 emitting files, compiling Rust and MM1 are outside that proof. Host setup
 uses the omegamm0 35e5fed template with digest checked tool downloads.

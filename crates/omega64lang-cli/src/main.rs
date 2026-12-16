@@ -177,6 +177,7 @@ fn read(path: &str) -> Result<String, String> {
     }
     Ok(s)
 }
+// verus-boundary e340b0d47e563c9a0bc9a10a0d3970871fe1a34415e62ee8828f80d350135607 Stages the five files in a fresh sibling and invokes the filesystem rename operation after all writes succeed.
 fn publish(
     dir: &Path,
     files: [(&str, Vec<u8>); 5],
@@ -208,7 +209,7 @@ fn publish(
     attempt
 }
 
-// verus-boundary dd94f6ad0cf80e75618f780fbecfc72bd54483be32bb43ce739e7aaf615cbbfd Parses OS arguments and writes the requested output files.
+// verus-boundary ac53e9ee9ebe9756d579196c0af6dfd0a90d4ff23911f362501a51f50260eb6f Parses OS arguments and writes the requested output files.
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().collect();
     let [_, source, genesis, out] = &args[..] else {
