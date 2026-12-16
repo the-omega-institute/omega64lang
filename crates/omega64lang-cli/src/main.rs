@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
-use omega64lang_core::{admissible, bind, changes, number};
+use omega64lang_core::{admissible, bind, changes, layout, number, View};
 use omega64mm0_core::{eval, Node, CLOSED, OPS};
 use std::{env, fs, io::Read, path::Path};
 
 struct Row {
     line: usize,
+    view: View,
     node: Node,
     values: [u64; 3],
     out: u64,
 }
 
-// verus-boundary 2dea2356e715a733b5fe079df404ad32aa2cd08f061b54c1e4751d4f4b1291c2 Converts UTF-8 lines to nodes via checked digits, prefix lookup, slot validation and the pinned evaluator. Layout checks and source mapping remain external.
+// verus-boundary 2dea2356e715a733b5fe079df404ad32aa2cd08f061b54c1e4751d4f4b1291c2 Converts UTF-8 lines to nodes via checked digits, prefix lookup, slot validation and the pinned evaluator. The source map and forwarding of typed references remain external.
 fn parse(src: &str) -> Result<Vec<Row>, String> {
     if src.len() > 524288 {
         return Err("input exceeds 512 KiB".into());
@@ -29,6 +30,7 @@ fn parse(src: &str) -> Result<Vec<Row>, String> {
             .position(|n| *n == name)
             .ok_or_else(|| format!("unknown operation on line {line}"))? as u64
             + 1;
+        let mut views = [None; 3];
         let mut slots = [0; 3];
         let mut values = [0; 3];
         let mut refs = 0u64;
@@ -49,16 +51,7 @@ fn parse(src: &str) -> Result<Vec<Row>, String> {
             }
             if edge {
                 refs |= 1 << k;
-                let producer = rows[raw as usize].node.op;
-                let board = matches!(producer, 1 | 2 | 3 | 15 | 19 | 21);
-                if (matches!(op, 1 | 2 | 3 | 4 | 21) && !board && !matches!(producer, 25..=29))
-                    || (matches!(op, 17 | 18) && !matches!(producer, 16 | 18))
-                {
-                    return Err(format!(
-                        "incompatible layout at operand {} on line {line}",
-                        k + 1
-                    ));
-                }
+                views[k] = Some(rows[raw as usize].view);
             }
             slots[k] = raw;
             values[k] = value;
@@ -66,12 +59,15 @@ fn parse(src: &str) -> Result<Vec<Row>, String> {
         if tokens.next().is_some() {
             return Err(format!("extra operand 4 on line {line}"));
         }
+        let view = layout(op, views[0], views[1], views[2])
+            .map_err(|k| format!("incompatible layout at operand {k} on line {line}"))?;
         let [x, y, z] = slots;
         let out = eval(op, values[0], values[1], values[2])
             .ok_or_else(|| format!("invalid {name} operands 1..3 on line {line}"))?;
         outputs.push(out);
         rows.push(Row {
             line,
+            view,
             node: Node { op, refs, x, y, z },
             values,
             out,
@@ -137,14 +133,15 @@ fn compile(src: &str, genesis: &str) -> Result<Files, String> {
             }
         });
         f.words.extend([op, n.refs, n.x, n.y, n.z, mask]);
-        let view = match op {
-            1..=3 | 15 | 19 | 21 => "board64",
-            16 | 18 => "cell6",
-            7 => "prime64",
-            8 => "bool1",
-            9 | 10 | 33 => "signed64",
-            5 | 20 => "slots64",
-            _ => "word64",
+        let view = match row.view {
+            View::Matrix => "matrix64",
+            View::Board => "board64",
+            View::Cell => "cell6",
+            View::Prime => "prime64",
+            View::Bool => "bool1",
+            View::Signed => "signed64",
+            View::Slots => "slots64",
+            View::Word => "word64",
         };
         f.nodes += &format!(
             "{i} {} {name} {view} {} {} {} {} {x} {y} {z} {out}\n",
@@ -375,8 +372,11 @@ mod tests {
         for op in ["xor $0 0", "or 0 $0", "and $0 63", "shr $0 0", "shl $0 0"] {
             for start in ["cell 2 7 0", "times 6 7 0", "dot 6 7 0"] {
                 let src = format!("{start}\n{op} 0\ncount $1 0 0");
-                assert_eq!(parse(&src).err().as_deref(),
-                    Some("incompatible layout at operand 1 on line 3"), "{src}");
+                assert_eq!(
+                    parse(&src).err().as_deref(),
+                    Some("incompatible layout at operand 1 on line 3"),
+                    "{src}"
+                );
             }
         }
         for bad in [
@@ -394,7 +394,13 @@ mod tests {
             "xor 42 0 0\nmeet 0 $0 0",
             "neg 42 0 0\nor $0 0 0\nmeet $1 0 0",
         ] {
-            assert!(compile(bad, "").err().unwrap().contains("incompatible layout"), "{bad}");
+            assert!(
+                compile(bad, "")
+                    .err()
+                    .unwrap()
+                    .contains("incompatible layout"),
+                "{bad}"
+            );
         }
     }
 

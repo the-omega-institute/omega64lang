@@ -55,6 +55,98 @@ pub fn admissible(op: u64, slot: u64, value: u64, edge: bool) -> bool {
     }
 }
 
+/// A literal takes its view from the receiving slot. References carry a view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    Matrix,
+    Board,
+    Cell,
+    Slots,
+    Prime,
+    Bool,
+    Signed,
+    Word,
+}
+
+/// Validate resolved edges and classify the result. Slot errors are one-based.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires 1<=op<=33,
+    ensures
+        r.is_err() ==> 1<=r.unwrap_err()<=3,
+        r.is_ok() && (op==17 || op==18) ==> x.is_none() || x==Some(View::Cell),
+        r.is_ok() && op<=3 ==> x.is_none() || x==Some(View::Matrix),
+        r.is_ok() && (op==4 || op==21) ==> x.is_none() || x==Some(View::Board) || x==Some(View::Matrix),
+        r.is_ok() && op==21 ==> y.is_none() || y==Some(View::Board) || y==Some(View::Matrix),
+        r.is_ok() && op>=25 && op<=29 && r.unwrap()==View::Board ==>
+            x==Some(View::Board) || (op<=27 && y==Some(View::Board)),
+        r.is_ok() && op>=25 && op<=29 && r.unwrap()==View::Matrix ==>
+            x==Some(View::Matrix) || (op<=27 && y==Some(View::Matrix)),
+))]
+pub fn layout(op: u64, x: Option<View>, y: Option<View>, z: Option<View>) -> Result<View, usize> {
+    use View::*;
+    // Arity and canonical zero padding are checked by admissible.
+    if let Some(c) = z {
+        if (op == 7 || op == 8) && c != Prime || op != 7 && op != 8 && c != Word {
+            return Err(3);
+        }
+    }
+    let scalar_x = matches!(x, None | Some(Word) | Some(Bool) | Some(Signed));
+    let scalar_y = matches!(y, None | Some(Word) | Some(Bool) | Some(Signed));
+    if let Some(a) = x {
+        let ok = match op {
+            1..=3 => a == Matrix,
+            4 | 21 => a == Board || a == Matrix,
+            5 | 6 | 20 => a == Slots,
+            7 | 8 => a == Prime,
+            17 | 18 => a == Cell,
+            22..=24 | 32 => scalar_x,
+            25..=29 => true,
+            _ => a == Word,
+        };
+        if !ok {
+            return Err(1);
+        }
+    }
+    if let Some(b) = y {
+        let ok = match op {
+            7 | 8 => b == Prime,
+            21 => b == Board || b == Matrix,
+            22..=24 => scalar_y,
+            25..=27 => true,
+            _ => b == Word,
+        };
+        if !ok {
+            return Err(2);
+        }
+    }
+    if op == 21 || op >= 25 && op <= 27 {
+        if let (Some(a), Some(b)) = (x, y) {
+            if a != b {
+                return Err(2);
+            }
+        }
+    }
+    Ok(match op {
+        1..=3 => Matrix,
+        5 | 20 => Slots,
+        7 => Prime,
+        8 => Bool,
+        9 | 10 | 33 => Signed,
+        15 | 19 => Board,
+        16 | 18 => Cell,
+        21 | 25..=29 => {
+            let source = if x.is_some() || op >= 28 { x } else { y };
+            match source {
+                Some(Matrix) => Matrix,
+                Some(Board) => Board,
+                _ if op == 21 => Board,
+                _ => Word,
+            }
+        }
+        _ => Word,
+    })
+}
+
 /// A decimal or hexadecimal digit extends a word only if the whole value fits.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r.is_some() ==> (base==10 || base==16) && digit<base &&
