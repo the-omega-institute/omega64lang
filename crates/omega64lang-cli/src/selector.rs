@@ -66,7 +66,7 @@ fn counter(buf: &mut String, i: usize, inputs: Vec<String>) -> Vec<String> {
     totals
 }
 
-// verus-boundary 86328f4216b166e63d043c2eb457b97278e71d222b0e1b242126b22cc8a2b6da Lowers a typed node to MM0 wire definitions. The external checker reconstructs this mapping separately.
+// verus-boundary f86e400dac2614bb3ca8ca945934b80a6f6ee88689a17aeb7120cf6260a66fef Lowers a typed node to MM0 wire definitions. The external checker reconstructs this mapping separately.
 fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
     let n = r.node;
     let bad = || format!("unsupported selector operands on line {}", r.line);
@@ -101,11 +101,16 @@ fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
         let x = input(w);
         let y = wire(n.y, w, n.refs & 2 != 0);
         let body = match n.op {
-            1 | 2 | 3 | 28 | 29 => {
+            3 => {
+                let bits = (0..64)
+                    .map(|k| format!("( {} f t )", input(k)))
+                    .collect::<Vec<_>>();
+                format!("transpose{w} {}", bits.join(" "))
+            }
+            1 | 2 | 28 | 29 => {
                 let index = match n.op {
                     1 => (w % 9 == 0).then_some(w),
                     2 => (w % 9 != 0).then_some(w),
-                    3 => Some((w >> 3) | ((w & 7) << 3)),
                     28 => w.checked_sub(n.y as usize),
                     _ => Some(w + n.y as usize).filter(|&j| j < 64),
                 };
