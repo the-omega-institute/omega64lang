@@ -18,6 +18,23 @@ original ordinals and literal slots. MM0 and MM1 express conditional conversions
 The caller supplies the trusted vocabulary and separate source and goals.
 The compiler stages all five files before publishing a fresh output directory.
 
+Use `omega64lang-cli --ordered INPUT genesis.mm0 NEW_DIR` for an ordered
+trace. Supply an unsigned decimal initial state on line one and one packed
+K0 increment and denominator pair per line thereafter. Every attempted rule
+emits hit. Only the first match emits step and restarts the scan. A full
+scan of misses ends the trace. Overflow, invalid rules and exhausted bounds
+fail. Both modes limit the whole output to 4096 rows and 48 MiB before writing.
+
+After every 128 successful transitions a fresh part begins, even when it
+will contain only the final scan. Each part has partN.o64 and five matching
+outputs. References are local and each part starts with a literal state.
+Each trajectory record contains the zero-based part number, global row offset,
+row count, global step offset, step count, input state, output state and
+continue or halt. Starting at 1152 with rules `0 1024` and `0 1` takes 129
+steps with boundary state 1. Verus checks the single guard decision and byte
+debit. The receiver must reconstruct sources, goals and index independently
+from its own state and ordered rules, including failed guards and termination.
+
 Read program.nodes as whitespace-separated records in output order. The
 columns are zero-based ordinal, one-based source line, operation, result
 view, reference bits, three raw operands, three resolved operands and result.

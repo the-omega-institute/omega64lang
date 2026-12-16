@@ -191,6 +191,7 @@ struct Segment {
     halted: bool,
 }
 
+// verus-boundary 653eadd68ac04ba10dc3efaf7ee7e377df8418ab91b4eda62a6f20b3463a225a Expands decimal packed rules through the fixed native hit and step evaluator, using the verified guard decision. Row serialization, cursor threading, state and source correspondence require independent replay.
 fn expand(input: &str) -> Result<Vec<Segment>, String> {
     let mut lines = input.lines();
     let mut state =
@@ -264,6 +265,7 @@ fn expand(input: &str) -> Result<Vec<Segment>, String> {
     }
 }
 
+// verus-boundary 3dc9f5079a244e84e55eb59b3392367eedf8abaeb94eceb4c6b37297182f6978 Flattens native little-endian words and the four textual products under a literal prefix.
 fn serialize(name: &str, f: Files, result: &mut Package) {
     result.extend([
         (
@@ -277,6 +279,7 @@ fn serialize(name: &str, f: Files, result: &mut Package) {
     ]);
 }
 
+// verus-boundary 958a563be11890607d14b6bf60a5488d31e2e487ff97e28e45a97e86206d3839 Collects the serialized programs and index and charges file lengths. Byte accounting at the file boundary, allocation and publication remain external.
 fn bundle(input: &str, genesis: &str, ordered: bool) -> Result<Package, String> {
     let mut result = Package::new();
     if ordered {
@@ -298,7 +301,7 @@ fn bundle(input: &str, genesis: &str, ordered: bool) -> Result<Package, String> 
     Ok(result)
 }
 
-// verus-boundary e340b0d47e563c9a0bc9a10a0d3970871fe1a34415e62ee8828f80d350135607 Stages the generated files in a fresh sibling and invokes the filesystem rename operation after all writes succeed.
+// verus-boundary e6388905261a530dc169c4577b1affbef9fa77c09ff4249074742c8f1faf6869 Stages the generated files in a fresh sibling and invokes the filesystem rename operation after all writes succeed.
 fn publish(
     dir: &Path,
     files: Package,
@@ -336,7 +339,7 @@ fn publish(
     attempt
 }
 
-// verus-boundary ac53e9ee9ebe9756d579196c0af6dfd0a90d4ff23911f362501a51f50260eb6f Parses OS arguments and writes the requested output files.
+// verus-boundary e38ad815f4d149ac306ac72b184cddad8bd0f75b727de908307e4d51d018d82c Parses OS arguments and writes the requested output files.
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().collect();
     let (ordered, source, genesis, out) = match &args[..] {
