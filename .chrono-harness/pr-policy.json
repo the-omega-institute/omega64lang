@@ -1,0 +1,15 @@
+{
+  "schema": "chrono-pr-config/v3",
+  "gh": "gh",
+  "required_checks": [
+    "check / pull_request"
+  ],
+  "api_timeout_seconds": 60,
+  "watch_timeout_seconds": 3600,
+  "watch_interval_seconds": 60,
+  "output_limit_bytes": 1048576,
+  "worktree_origin": {
+    "program": "chrono-ci",
+    "context": ".chrono-harness/state/local/context.json"
+  }
+}

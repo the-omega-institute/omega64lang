@@ -1,0 +1,46 @@
+{
+  "schema_version": 2,
+  "status": "active",
+  "owners": [
+    "host",
+    "host-registrations",
+    "rust-proof-policy-tests"
+  ],
+  "projects": [
+    {
+      "id": "host-registrations",
+      "kind": "production",
+      "language": "json",
+      "manifest": ".chrono-harness/projects.json",
+      "test_project": "rust-proof-policy-tests",
+      "actions": {
+        "filemap": {
+          "operation": "inspect.host-filemap",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "filemap",
+            ".chrono-harness/FILEMAP.json"
+          ]
+        }
+      }
+    },
+    {
+      "id": "rust-proof-policy-tests",
+      "kind": "test",
+      "language": "json",
+      "manifest": ".chrono-harness/FILEMAP.json",
+      "tests_for": "host-registrations",
+      "actions": {
+        "execute": {
+          "operation": "validate.rust-proofs",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "rust-contracts",
+            ".chrono-harness/config.json"
+          ]
+        }
+      }
+    }
+  ],
+  "scripts": []
+}
