@@ -551,11 +551,20 @@ mod tests {
             ("meet 3 6", "and 3 6", Failure::Graph(20)),
             ("or 3 6", "or 6 3", Failure::Graph(25)),
             ("count $14", "count 4398046511104", Failure::Graph(33)),
-            ("step 0 0 1\n", "", Failure::Shape),
             ("hit 0 0 1", "hit 0 0 0", Failure::Graph(7)),
         ] {
-            assert_eq!(verify(&src.replace(before, after)), Err(why), "{before}");
+            assert_eq!(
+                verify(&src.replacen(before, after, 1)),
+                Err(why),
+                "{before}"
+            );
         }
+        let missing = src.replace("step 0 0 1\n", "");
+        assert_eq!(
+            parse(&missing).err().as_deref(),
+            Some("incompatible layout at operand 1 on line 33")
+        );
+        assert_eq!(verify(&missing.replace("$14", "$13")), Err(Failure::Shape));
     }
 
     #[test]
