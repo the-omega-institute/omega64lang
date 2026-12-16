@@ -6,6 +6,42 @@ use vstd::prelude::*;
 
 pub mod execute;
 
+/// Charge the actual serialized bytes before publishing any file.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_some() <==> size<=left,
+        r.is_some() ==> r.unwrap() as int + size as int == left,
+))]
+pub fn charge(left: usize, size: usize) -> Option<usize> {
+    left.checked_sub(size)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Next(usize),
+    Apply,
+    Halt,
+}
+
+/// One guard in an ordered scan. The caller must start each round at zero.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_some() <==> index<len && hit<=1,
+        r == Some(Decision::Apply) <==> index<len && hit==1,
+        r == Some(Decision::Halt) <==> index+1==len && hit==0,
+        index+1<len && hit==0 ==> r == Some(Decision::Next((index+1) as usize)),
+))]
+pub fn decide(index: usize, len: usize, hit: u64) -> Option<Decision> {
+    if index >= len || hit > 1 {
+        return None;
+    }
+    Some(if hit == 1 {
+        Decision::Apply
+    } else if index + 1 == len {
+        Decision::Halt
+    } else {
+        Decision::Next(index + 1)
+    })
+}
+
 /// Resolve only a literal or a prior ordinal. The physical line is one-based.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r.is_some() ==> prior.len()<4096 && prior.len()<line<=524288,
