@@ -1,0 +1,9 @@
+[package]
+name = "omega64lang-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+omega64lang-core = { path = "../omega64lang-core" }
+omega64mm0-core = { git = "https://github.com/the-omega-institute/omega64mm0", rev = "df78846a0f73448a96e457e38622b349e3ef6000" }

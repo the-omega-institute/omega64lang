@@ -22,6 +22,10 @@
         {
           "kind": "test-execution",
           "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
         }
       ],
       "verification": {
@@ -74,7 +78,12 @@
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
     },
     {
       "path": ".chrono-harness/ci/check.json",
@@ -85,6 +94,10 @@
         {
           "kind": "test-execution",
           "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
         }
       ],
       "verification": {
@@ -97,7 +110,12 @@
       "owner": "host",
       "surface": "judge-policy",
       "cost": "unmeasured",
-      "edges": [],
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ],
       "verification": {
         "role": "data",
         "roots": []
@@ -112,6 +130,10 @@
         {
           "kind": "test-execution",
           "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
         }
       ],
       "verification": {
@@ -128,6 +150,10 @@
         {
           "kind": "test-execution",
           "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
         }
       ],
       "verification": {
@@ -144,6 +170,10 @@
         {
           "kind": "test-execution",
           "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
         }
       ],
       "verification": {
@@ -251,6 +281,10 @@
         {
           "kind": "test-execution",
           "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
         }
       ],
       "verification": {
@@ -632,6 +666,22 @@
       "edges": []
     },
     {
+      "path": ".github/workflows/file-checks.yml",
+      "owner": "host",
+      "surface": "membership",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": ".github/workflows/issue-roadmap.yml",
       "owner": "host",
       "surface": "product",
@@ -659,6 +709,184 @@
       "surface": "instruction-policy",
       "cost": "unmeasured",
       "edges": []
+    },
+    {
+      "path": "README.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "README.zh-CN.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "spec/catalog.json",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "Cargo.toml",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
+      "path": "Cargo.lock",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
+      "path": "verify.sh",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
+      "path": "crates/omega64lang-core/Cargo.toml",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
+      "path": "crates/omega64lang-cli/Cargo.toml",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
+      "path": "crates/omega64lang-cli/src/main.rs",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "project:omega-core"
+        }
+      ]
+    },
+    {
+      "path": "crates/omega64lang-core/src/lib.rs",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "project:omega-core"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/omega64lang-core/src/lib.rs",
+            "operation": "verify.omega-core"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/omega64lang-core/tests/cases.rs",
+      "owner": "omega-certificate",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
+      "path": "tests/example.o64",
+      "owner": "omega-certificate",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
+      "path": "tests/example.goal",
+      "owner": "omega-certificate",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
     }
   ],
   "project_edges": [
@@ -931,6 +1159,56 @@
       "from": "project:rust-proof-policy-tests",
       "kind": "test-execution",
       "to": "test:rust-proof-policy-tests"
+    },
+    {
+      "from": "tool:omega-verify",
+      "kind": "runtime-input",
+      "to": "project:omega-core"
+    },
+    {
+      "from": "environment:PATH",
+      "kind": "runtime-input",
+      "to": "project:omega-core"
+    },
+    {
+      "from": "environment:HOME",
+      "kind": "runtime-input",
+      "to": "project:omega-core"
+    },
+    {
+      "from": "project:omega-core",
+      "kind": "test-execution",
+      "to": "test:omega-certificate"
+    },
+    {
+      "from": "tool:omega-verify",
+      "kind": "runtime-input",
+      "to": "project:omega-certificate"
+    },
+    {
+      "from": "environment:PATH",
+      "kind": "runtime-input",
+      "to": "project:omega-certificate"
+    },
+    {
+      "from": "environment:HOME",
+      "kind": "runtime-input",
+      "to": "project:omega-certificate"
+    },
+    {
+      "from": "project:omega-certificate",
+      "kind": "test-execution",
+      "to": "test:omega-certificate"
+    },
+    {
+      "from": "tool:verus",
+      "kind": "runtime-input",
+      "to": "project:omega-core"
+    },
+    {
+      "from": "input:proof-verus-launcher",
+      "kind": "runtime-input",
+      "to": "project:omega-core"
     }
   ],
   "execution_plans": {
@@ -940,6 +1218,14 @@
       ],
       "timeout_seconds": 30,
       "output_limit_bytes": 65536
+    },
+    "test:omega-certificate": {
+      "operations": [
+        "verify.omega-core",
+        "validate.omega-proof"
+      ],
+      "timeout_seconds": 600,
+      "output_limit_bytes": 2097152
     }
   },
   "cost_models": {
@@ -954,6 +1240,10 @@
   "test_costs": [
     {
       "test": "rust-proof-policy-tests",
+      "cost": "unmeasured"
+    },
+    {
+      "test": "omega-certificate",
       "cost": "unmeasured"
     }
   ]

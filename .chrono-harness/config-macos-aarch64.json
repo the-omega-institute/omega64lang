@@ -307,6 +307,35 @@
           "tool:chrono-judge-registration",
           "input:installed-registration"
         ]
+      },
+      {
+        "id": "check-omega-core",
+        "consumer": "project:omega-core",
+        "kind": "registered-tool-execution",
+        "inputs": [
+          "tool:omega-verify",
+          "environment:PATH",
+          "environment:HOME"
+        ]
+      },
+      {
+        "id": "check-omega-certificate",
+        "consumer": "project:omega-certificate",
+        "kind": "registered-tool-execution",
+        "inputs": [
+          "tool:omega-verify",
+          "environment:PATH",
+          "environment:HOME"
+        ]
+      },
+      {
+        "id": "verify-omega-core",
+        "consumer": "project:omega-core",
+        "kind": "verus-library-verification",
+        "inputs": [
+          "tool:verus",
+          "input:proof-verus-launcher"
+        ]
       }
     ]
   },
@@ -436,6 +465,15 @@
         "--version"
       ],
       "expected_version": "Verus\n  Version: 0.2026.12.06.d8ac11a\n  Profile: release\n  Platform: macos_aarch64\n  Toolchain: 1.100.1-aarch64-apple-darwin (overridden by environment variable RUSTUP_TOOLCHAIN)"
+    },
+    {
+      "id": "omega-verify",
+      "program": "./verify.sh",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": "omega-verify 1"
     }
   ],
   "semantic_fields": [],
@@ -493,13 +531,20 @@
       "owner": "host",
       "kind": "pr-reminder-state",
       "tracked": false
+    },
+    {
+      "path": "target/",
+      "owner": "omega-core",
+      "kind": "proof-compiler-output",
+      "tracked": false
     }
   ],
   "execution_units": {
     "units": {
       "rust-proof-policy": {
         "tests": [
-          "test:rust-proof-policy-tests"
+          "test:rust-proof-policy-tests",
+          "test:omega-certificate"
         ],
         "report_path": ".chrono-harness/state/rust-proof-policy/check.json"
       }
