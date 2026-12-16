@@ -4,6 +4,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+pub mod execute;
+
 /// Resolve only a literal or a prior ordinal. The physical line is one-based.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r.is_some() ==> prior.len()<4096 && prior.len()<line<=524288,

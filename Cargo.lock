@@ -17,4 +17,4 @@ version = "0.1.0"
 [[package]]
 name = "omega64mm0-core"
 version = "0.1.0"
-source = "git+https://github.com/the-omega-institute/omega64mm0?rev=26b2a574c333c776a60af796955f7d7079e31cdb#26b2a574c333c776a60af796955f7d7079e31cdb"
+source = "git+https://github.com/the-omega-institute/omega64mm0?rev=7c9ba32dce394837b7baa8e90f552ea255fc823a#7c9ba32dce394837b7baa8e90f552ea255fc823a"

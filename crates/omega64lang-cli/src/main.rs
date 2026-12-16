@@ -111,7 +111,7 @@ struct Files {
     rust: String,
 }
 
-// verus-boundary b168eeb10599c6a40ce6a1ca85bc6fd1a04bba1c51f383dfb08e96d482dc24b8 Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
+// verus-boundary e443a6b167079a4b5b50f2b15fcf2711e59e1f553df2ca6f3b7b80a8477c5bf9 Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
 fn compile(src: &str, genesis: &str) -> Result<Files, String> {
     let rows = parse(src)?;
     let mut f = Files {
@@ -119,7 +119,8 @@ fn compile(src: &str, genesis: &str) -> Result<Files, String> {
         proof: genesis.into(),
         nodes: String::new(),
         words: vec![CLOSED, rows.len() as u64],
-        rust: "use omega64mm0_core::eval;\nfn main(){\n".into(),
+        rust: String::from(include_str!("../../omega64lang-core/src/execute.rs"))
+            + "\nfn main(){\n",
     };
     for (i, row) in rows.iter().enumerate() {
         let n = row.node;
@@ -160,7 +161,7 @@ fn compile(src: &str, genesis: &str) -> Result<Files, String> {
         let goal = format!("$ {obs} {} $", term(x, Some(mask)));
         f.spec += &format!("theorem row{i}: {hyp} > {goal};\n");
         f.proof += &format!("pub theorem row{i} (h: {hyp}): {goal} = 'h;\n");
-        f.rust+=&format!("let v{i}=eval({op},{a},{b},{c}).unwrap();\nprintln!(\"{name} {{}} {{}} {{}} {{}}\",{a},{b},{c},v{i});\n");
+        f.rust+=&format!("let v{i}=execute({op},{a},{b},{c}).expect(\"row {i} {name}\");\nprintln!(\"{name} {{}} {{}} {{}} {{}}\",{a},{b},{c},v{i});\n");
     }
     f.rust += "}\n";
     Ok(f)
@@ -241,6 +242,171 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omega64lang_core::execute::execute;
+
+    #[test]
+    fn differential() {
+        const HIGH: u64 = 1 << 63;
+        const MAX: u64 = u64::MAX;
+        let wide = [
+            0,
+            1,
+            2,
+            3,
+            6,
+            7,
+            8,
+            21,
+            34,
+            42,
+            55,
+            63,
+            64,
+            511,
+            512,
+            65535,
+            HIGH - 1,
+            HIGH,
+            HIGH + 1,
+            MAX - 1,
+            MAX,
+            0xaaaa_5555_8421_1248,
+            0x8000_8000_8000_8000,
+            0x7fff_ffff_0001_8000,
+            0x0001_0000_0000,
+            0x0001_0000,
+        ];
+        assert_eq!(OPS.len(), 33);
+        for (index, name) in OPS.iter().enumerate() {
+            let op = index as u64 + 1;
+            let mut counts = [0; 2];
+            let mut check = |x, y, z| {
+                let expected = eval(op, x, y, z);
+                let actual = execute(op, x, y, z);
+                assert_eq!(actual, expected, "{name} {x} {y} {z}");
+                let slots = [x, y, z];
+                let admitted = slots
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &v)| admissible(op, i as u64, v, false));
+                assert!(expected.is_none() || admitted, "{name} {x} {y} {z}");
+                counts[expected.is_none() as usize] += 1;
+            };
+            check(0, 0, 0);
+            check(1, 1, 1);
+            check(0, 1, 0);
+            check(0, 0, 1);
+            check(MAX, MAX, MAX);
+            match op {
+                1..=4 | 6 | 20 | 32 => {
+                    for x in wide.into_iter().chain((0..64).map(|b| 1 << b)) {
+                        check(x, 0, 0);
+                    }
+                }
+                5 | 28 | 29 => {
+                    for x in wide {
+                        for y in 0..=65 {
+                            check(x, y, 0);
+                        }
+                    }
+                }
+                7 | 8 => {
+                    for j in 0..6 {
+                        let s = 10 * j;
+                        for digit in 0..=1023 {
+                            let d = digit << s;
+                            check(d, 0, 0);
+                            check(0, d, 0);
+                            check(0, 0, d);
+                            check(511 << s, d, 511 << s);
+                            check((15 << 60) | d, 1 << s, 0);
+                        }
+                    }
+                    for (x, y, z) in [
+                        (511, 1, 1024),
+                        (511 << 50, 1 << 50, 1),
+                        (0, 1 << 60, 1),
+                        (0, 0, 1 << 60),
+                        (0, 512 << 50, 1),
+                        (0, 0, 512 << 50 | 1),
+                        (511, 1, 0),
+                        (5 << 60, 0, 0),
+                    ] {
+                        check(x, y, z);
+                    }
+                }
+                13 => {
+                    for x in 0..=3 {
+                        for y in 0..=4 {
+                            for z in 0..=5 {
+                                check(x, y, z);
+                            }
+                        }
+                    }
+                }
+                15 | 16 | 17 | 18 | 19 => {
+                    let max = if op == 16 { 8 } else { 64 };
+                    for x in 0..=max {
+                        for y in 0..=if op <= 16 { max } else { 0 } {
+                            check(x, y, 0);
+                        }
+                    }
+                }
+                _ => {
+                    for x in wide {
+                        for y in wide {
+                            for z in 0..=if op == 10 || op == 33 { 4 } else { 0 } {
+                                check(x, y, z);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(counts[0] > 0 && counts[1] > 0);
+            println!("op={name} valid={} rejected={}", counts[0], counts[1]);
+        }
+        for bad in [0, 34, MAX] {
+            assert_eq!(execute(bad, 0, 0, 0), None);
+        }
+    }
+
+    #[test]
+    fn distinguish_mutants() {
+        let i = 1 << 32;
+        let j = 1 << 16;
+        let product = eval(33, i, j, 3);
+        assert_eq!(product, Some(1));
+        assert_eq!(execute(33, i, j, 3), product);
+        let reversed = execute(33, j, i, 3);
+        assert_eq!(reversed, Some(u64::MAX));
+        assert_ne!(product, reversed);
+
+        let miss = eval(8, 0, 0, 1);
+        assert_eq!(miss, Some(0));
+        assert_eq!(execute(8, 0, 0, 1), miss);
+        let forced_hit = execute(8, 0, 0, 0);
+        assert_eq!(forced_hit, Some(1));
+        assert_ne!(miss, forced_hit);
+        assert_eq!(execute(7, 0, 0, 1), execute(7, 0, 0, 0));
+        assert_eq!(execute(8, 511, 1, 1024), Some(0));
+        assert_eq!(execute(8, 511, 1, 0), None);
+        assert_eq!(execute(7, 0, 512 << 50, 1), None);
+
+        assert_eq!(
+            [25, 26, 27].map(|op| execute(op, 3, 6, 0)),
+            [Some(2), Some(7), Some(5)]
+        );
+        assert_eq!(
+            [0, 63, 64].map(|s| execute(28, 1, s, 0)),
+            [Some(1), Some(1 << 63), None]
+        );
+        assert_eq!(execute(32, 1, 0, 0), Some(u64::MAX));
+        assert_eq!(execute(32, 1 << 63, 0, 0), Some(1 << 63));
+        let low = 0x8000_8000_8000_8000;
+        assert_eq!(execute(9, low, low, 0), Some(1 << 32));
+        assert_eq!(execute(23, 1 << 32, 1 << 32, 0), Some(0));
+        assert_eq!(execute(10, 0x8000_0000, 1 << 48, 2), Some(32768));
+    }
     #[test]
     fn failed_publication_keeps_last_success() {
         let root =
