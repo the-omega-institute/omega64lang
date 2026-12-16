@@ -17,6 +17,8 @@ fn board(op: u64, x: u64, y: u64) -> u64 {
     while i < 64 {
         let row = i / 8;
         let col = i % 8;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(x==0 ==> x&i==0) by(bit_vector); }
         let bit = match op {
             1 => row == col && (x >> i) & 1 == 1,
             2 => row != col && (x >> i) & 1 == 1,
@@ -57,7 +59,7 @@ fn eyes(x: u64) -> u64 {
             flag && r.is_some() ==> r.unwrap()<=1,
 ))]
 fn transition(x: u64, y: u64, z: u64, flag: bool) -> Option<u64> {
-    if y >= 1 << 60 || z >= 1 << 60 {
+    if y >= 0x1000_0000_0000_0000 || z >= 0x1000_0000_0000_0000 {
         return None;
     }
     let mut next = (x >> 60) << 60;
@@ -65,7 +67,7 @@ fn transition(x: u64, y: u64, z: u64, flag: bool) -> Option<u64> {
     let mut overflow = false;
     let mut i = 0u64;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i<=6,
+        invariant i<=6, y<1152921504606846976, z<1152921504606846976,
         decreases 6-i,
     ))]
     while i < 6 {
@@ -120,7 +122,7 @@ fn component(x: u64, y: u64, k: u64, conjugate: bool) -> i64 {
     let mut sum = 0i64;
     let mut i = 0u64;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i<=4, -1073741824*i<=sum<=1073741824*i,
+        invariant i<=4, k<4, -1073741824*i<=sum<=1073741824*i,
         decreases 4-i,
     ))]
     while i < 4 {
@@ -205,7 +207,7 @@ pub fn execute(op: u64, x: u64, y: u64, z: u64) -> Option<u64> {
     Some(match op {
         1..=3 | 19 => board(op, x, y),
         4 => x.count_ones() as u64,
-        5 if y < 64 => (((x >> 60) ^ 8) << 60) | ((x % (1 << 54)) << 6) | y,
+        5 if y < 64 => (((x >> 60) ^ 8) << 60) | ((x & 0x003f_ffff_ffff_ffff) << 6) | y,
         6 => eyes(x),
         7 | 8 => return transition(x, y, z, op == 8),
         9 | 10 | 33 => {
@@ -231,7 +233,14 @@ pub fn execute(op: u64, x: u64, y: u64, z: u64) -> Option<u64> {
         20 => x & 0x0e38_e38e_38e3_8e38,
         21 | 25 => x & y,
         22 => ((x as u128) + (y as u128)) as u64,
-        23 => ((x as u128) * (y as u128)) as u64,
+        23 => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(0<=x*y<=340282366920938463463374607431768211455) by(nonlinear_arith)
+                    requires 0<=x<=18446744073709551615, 0<=y<=18446744073709551615;
+            }
+            ((x as u128) * (y as u128)) as u64
+        }
         24 => ((x as i128) - (y as i128)) as u64,
         26 => x | y,
         27 => x ^ y,
