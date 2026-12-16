@@ -1,15 +1,15 @@
 # Omega64lang
 
-## MM0 计算子集
+## MM0 具体计算
 
 用 `target/release/omega64lang-cli --selectors INPUT ../omega64mm0/spec/selectors.mm0 NEW_DIR`
 从同一批节点生成 program.rs、接线、原生证书和选择器 MM0、MM1。用固定内核提交
-[4d71b1b](https://github.com/the-omega-institute/omega64mm0/tree/4d71b1b7d903318a300c7b72ba2863b2abd33290)
+[7d7d241](https://github.com/the-omega-institute/omega64mm0/tree/7d7d241e6254588c0a7f2d07571956e45bf3420f)
 的真值表。用 `rustc --edition=2021 NEW_DIR/program.rs -o NEW_DIR/native` 编译。
 消费者用 mm0-rs compile -W -s 和独立的 Rust、C 检查器核对。每条声明沿用相同
 的全 ok 前提。输出决定目标的比较方向。step 和 hit 的六通道判断由 MM0 借位表给出。
-字面量为零时省去对应通道的加减，源程序引用仍按前行接线。此入口支持 1 至 8、15 至 22、
-24 至 29 和 32，plane 参数与移位距离限字面量。两份文本各限 16 MiB。
+字面量为零时省去对应通道的加减，源程序引用仍按前行接线。此入口支持全部 33 种操作的具体转换。
+掩码与移位距离可引用前行。MM0 同列核验结果位和进借位，Rust 另行重建并绑定每步。两份文本各限 16 MiB。
 不支持的输入直接失败。完整原生闭合验收仍使用下面的原始路径。该提交仅供候选联调。
 
 当加减法左端引用另一条加减法且右端为字面量时，编译器在 MM1 中分步证明进借位。

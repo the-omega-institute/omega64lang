@@ -2,6 +2,183 @@
 use super::Row;
 use std::fmt::Write;
 
+// Emit arithmetic witnesses using native wrapping operations. The receiver
+// recomputes columns and the order of steps from the original operands.
+#[derive(Default)]
+struct Work(Vec<(u64, u64, bool, u64, bool)>);
+
+impl Work {
+    // verus-boundary ff1d45493423751f902d8502059ed03f28a8a9faff1eafcbf61fa34f955cd073 Records a wrapping operation and its flag for the arithmetic witness.
+    fn op(&mut self, x: u64, y: u64, minus: bool) -> usize {
+        let (answer, high) = if minus {
+            x.overflowing_sub(y)
+        } else {
+            x.overflowing_add(y)
+        };
+        self.0.push((x, y, minus, answer, high));
+        self.0.len() - 1
+    }
+    // verus-boundary cdea06180f0b729f541b383b6b470f14b3f1ba93b578419005402386d4c1d591 Collects shift and restore witnesses for independent reconstruction.
+    fn division(&mut self, num: u64, den: u64) -> (usize, usize) {
+        let mut pos = num.checked_ilog2().unwrap_or(0).saturating_sub(den.ilog2());
+        let (mut dividend, mut quotient) = (num, 0);
+        loop {
+            let trial = den << pos;
+            let mut rem = self.op(dividend, trial, true);
+            let digit = if dividend < trial {
+                rem = self.op(self.0[rem].3, trial, false);
+                0
+            } else {
+                1 << pos
+            };
+            dividend = self.0[rem].3;
+            let q = self.op(quotient, digit, false);
+            quotient |= digit;
+            if pos == 0 {
+                return (q, rem);
+            }
+            pos -= 1;
+        }
+    }
+    // verus-boundary 2aafc0b130da6480691db3ec762243ce6a623e81c963add580f7f52cb98052e0 Collects signed or unsigned shifted terms in source order.
+    fn multiply(&mut self, mut total: u64, x: u64, y: u64, width: u32, minus: bool) -> usize {
+        let first = self.0.len();
+        for w in 0..width {
+            if y >> w & 1 != 0 {
+                let k = self.op(total, x << w, minus ^ (width == 16 && w == 15));
+                total = self.0[k].3;
+            }
+        }
+        if first == self.0.len() {
+            self.op(total, 0, minus)
+        } else {
+            self.0.len() - 1
+        }
+    }
+    // verus-boundary 49c13044d934f1f790c9e43a569d59d8b7684fbeeba07f1d42b4fea019d7c715 Collects arithmetic witnesses from the typed node before formatting its output claim.
+    fn generate(&mut self, op: u64, [x, y, z]: [u64; 3]) -> usize {
+        match op {
+            23 => self.multiply(0, x, y, 64, false),
+            9 | 10 | 33 => {
+                // Right-hand lane and Hamilton sign for each left-hand lane.
+                let pairs = [
+                    [(0, false), (1, true), (2, true), (3, true)],
+                    [(1, false), (0, false), (3, false), (2, true)],
+                    [(2, false), (3, true), (0, false), (1, false)],
+                    [(3, false), (2, false), (1, true), (0, false)],
+                ];
+                let lane = |n: u64, k: usize| {
+                    i16::from_be_bytes([n.to_be_bytes()[k * 2], n.to_be_bytes()[k * 2 + 1]]) as u64
+                };
+                let mut acc = 0;
+                for (i, (j, neg)) in pairs[z as usize].into_iter().enumerate() {
+                    let t =
+                        self.multiply(acc, lane(x, i), lane(y, j), 16, neg ^ (op != 33 && i != 0));
+                    acc = self.0[t].3;
+                }
+                self.0.len() - 1
+            }
+            11 | 12 | 30 | 31 => {
+                let num = if op <= 12 {
+                    self.op(x, 1, true);
+                    x - 1
+                } else {
+                    x
+                };
+                let (q, r) = self.division(num, y);
+                match op {
+                    11 | 30 => q,
+                    12 => self.op(self.0[r].3, 1, false),
+                    _ => r,
+                }
+            }
+            13 => {
+                let mut acc = 0;
+                for (residue, weight) in [(x, 40), (y, 45), (z, 36)] {
+                    let j = self.multiply(acc, residue, weight, 64, false);
+                    acc = self.0[j].3;
+                }
+                self.division(acc, 60).1
+            }
+            14 => {
+                let (mut a, mut b, mut steps) = (x, y, 0);
+                while b > 0 {
+                    self.division(a, b);
+                    self.op(steps, 1, false);
+                    (a, b) = (b, a % b);
+                    steps += 1;
+                }
+                self.0.len() - 1
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+// verus-boundary 2231cc116fc122cd9452604aaa929419d7400c2fb6b47894300574a4cd1b721e Serializes the row bindings, MM0 column witnesses and output projection.
+fn arithmetic(
+    buf: &mut String,
+    i: usize,
+    r: &Row,
+    claims: &mut Vec<(String, String)>,
+    bytes: &mut usize,
+) -> Result<(), String> {
+    let n = r.node;
+    for (s, v) in r.values.iter().enumerate() {
+        if n.refs & (1 << s) == 0 {
+            continue;
+        }
+        let from = [n.x, n.y, n.z][s];
+        let mut goal = String::from("$ board");
+        for j in 0..64 {
+            let pair = if v >> j & 1 == 1 { "bad ok" } else { "ok bad" };
+            write!(goal, " ( r{from}w{j} {pair} )").unwrap();
+        }
+        goal.push_str(" $");
+        *bytes += goal.len();
+        claims.push((format!("link{i}s{s}r{from}"), goal));
+    }
+    if matches!(n.op, 15 | 28 | 29) {
+        return Ok(());
+    }
+    let mut work = Work::default();
+    let result = work.generate(n.op, r.values);
+    for (k, (a, b, sub, value, high)) in work.0.into_iter().enumerate() {
+        let carries = a ^ b ^ value;
+        let kind = if sub { "sub" } else { "add" };
+        let mut goal = String::from("$ board");
+        for w in 0..64 {
+            let suffix = ((a >> w & 1) << 2) | ((b >> w & 1) << 1) | (carries >> w & 1);
+            let flag = if w == 63 {
+                high
+            } else {
+                carries >> (w + 1) & 1 != 0
+            };
+            let args = match (value >> w & 1, flag) {
+                (0, false) => "ok bad bad bad",
+                (0, true) => "bad ok bad bad",
+                (_, false) => "bad bad ok bad",
+                (_, true) => "bad bad bad ok",
+            };
+            write!(goal, " ( {kind}{suffix:03b} {args} )").unwrap();
+            if k == result {
+                define(
+                    buf,
+                    format!("r{i}w{w}"),
+                    &format!("{kind}{suffix:03b} f f t t"),
+                );
+            }
+        }
+        goal.push_str(" $");
+        *bytes += goal.len();
+        if *bytes + buf.len() > 16 * 1024 * 1024 {
+            return Err(format!("selector arithmetic limit on line {}", r.line));
+        }
+        claims.push((format!("calc{i}n{k}{kind}x{a}y{b}v{value}"), goal));
+    }
+    Ok(())
+}
+
 // verus-boundary 8a8f441750af22065dbbbc3f5a60f58e14ead090e5df1b85aa61bb1577c58d7d Serializes the four MM0 table applications selected by two wire names.
 fn table(name: &str, a: &str, b: &str) -> String {
     let pair = |i| format!("( {b} ( {name}{i}0 f t ) ( {name}{i}1 f t ) )");
@@ -150,16 +327,13 @@ fn lanes(buf: &mut String, i: usize, r: &Row) {
     }
 }
 
-// verus-boundary 46254c28d687d4e3d35e224737d7a06c89c80be4046eb878e8c82947c8dbf0e2 Lowers a typed node to MM0 wire definitions. The external checker reconstructs this mapping separately.
+// verus-boundary ec1b90c6c7feb42d0709decb25669806dc99c988aaf38e8eeaad9a4059daf10f Lowers a typed node to MM0 wire definitions. The external checker reconstructs this mapping separately.
 fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
     let n = r.node;
     let bad = || format!("unsupported selector operands on line {}", r.line);
     if matches!(n.op, 7 | 8) {
         lanes(buf, i, r);
         return Ok(());
-    }
-    if (n.op == 15 && n.refs != 0) || (matches!(n.op, 28 | 29) && n.refs & 2 != 0) {
-        return Err(bad());
     }
     let input = |j| wire(n.x, j, n.refs & 1 != 0);
     let mut carry = String::from(if matches!(n.op, 24 | 32) {
@@ -199,8 +373,8 @@ fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
                 let index = match n.op {
                     1 => (w % 9 == 0).then_some(w),
                     2 => (w % 9 != 0).then_some(w),
-                    28 => w.checked_sub(n.y as usize),
-                    _ => Some(w + n.y as usize).filter(|&j| j < 64),
+                    28 => w.checked_sub(r.values[1] as usize),
+                    _ => Some(w + r.values[1] as usize).filter(|&j| j < 64),
                 };
                 let a = index.map(input).unwrap_or_else(|| "low".into());
                 format!("{a} f t")
@@ -217,19 +391,18 @@ fn emit(i: usize, r: &Row, buf: &mut String) -> Result<(), String> {
             20 if (0x0e38e38e38e38e38u64 >> w) & 1 == 1 => format!("{x} f t"),
             16 | 18 | 20 => "low f t".into(),
             15 | 19 => {
-                let mut all = String::from("high");
-                let mask = if n.op == 19 { 31 } else { n.x };
+                let mut all = String::from("high f t");
+                let mask = if n.op == 19 { 31 } else { r.values[0] };
                 for j in (0..6).filter(|&j| mask & (1u64 << j) != 0) {
-                    let a = wire(w as u64, j, false);
-                    let test = if n.op == 19 {
-                        table("noPair", &a, &wire(w as u64, j + 1, false))
+                    let x = (w as u64 >> j) & 1;
+                    let gate = if n.op == 19 {
+                        format!("noPair{x}{}", (w as u64 >> (j + 1)) & 1)
                     } else {
-                        table("same", &a, &wire(n.y, j, false))
+                        format!("same{x}{}", r.values[1] >> j & 1)
                     };
-                    let b = define(buf, format!("test{i}w{w}b{j}"), &test);
-                    all = define(buf, format!("all{i}w{w}b{j}"), &table("meet", &all, &b));
+                    all = format!("{gate} f ( {all} )");
                 }
-                format!("{all} f t")
+                all
             }
             21 | 25 => table("meet", &x, &y),
             26 => table("union", &x, &y),
@@ -320,17 +493,35 @@ fn ripple(proof: &mut String, i: usize, r: &Row) {
     write!(proof, "  '{prev})").unwrap();
 }
 
-// verus-boundary 31df57e87db16918b9da574cac7493ce1fdf18eb4edaf7c4fea2a37f209bd9af Serializes the pair of MM0 and MM1 texts, bounding their final byte counts.
+// verus-boundary d5f89731704b1dde27af5e8bbb007fa9bc12e1915a0be1ca7bc586b849795559 Serializes MM0 and MM1 texts with explicit bounds on definitions and conversion bytes.
 pub(super) fn write(rows: &[Row], spec: &mut String, proof: &mut String) -> Result<(), String> {
     const LIMIT: usize = 16 * 1024 * 1024;
+    let mut claims = Vec::new();
+    let mut bytes = 0;
     for (i, r) in rows.iter().enumerate() {
-        emit(i, r, spec)?;
+        if matches!(r.node.op, 9..=14 | 23 | 30 | 31 | 33) {
+            arithmetic(spec, i, r, &mut claims, &mut bytes)?;
+        } else {
+            if (r.node.op == 15 && r.node.refs != 0)
+                || (matches!(r.node.op, 28 | 29) && r.node.refs & 2 != 0)
+            {
+                arithmetic(spec, i, r, &mut claims, &mut bytes)?;
+            }
+            emit(i, r, spec)?;
+        }
         if spec.len() > LIMIT {
             return Err(format!("selector definition limit on line {}", r.line));
         }
     }
     proof.clone_from(spec);
     let hyp = format!("$ board{} $", " ok".repeat(64));
+    for (name, goal) in claims {
+        writeln!(spec, "theorem {name}: {hyp} > {goal};").unwrap();
+        writeln!(proof, "pub theorem {name} (h: {hyp}): {goal} = 'h;").unwrap();
+        if spec.len() > LIMIT || proof.len() > LIMIT {
+            return Err("selector arithmetic output limit".into());
+        }
+    }
     for (i, r) in rows.iter().enumerate() {
         let n = r.node;
         let name = format!("row{i}op{}ref{}x{}y{}z{}", n.op, n.refs, n.x, n.y, n.z);
@@ -435,7 +626,26 @@ mod tests {
         assert_ne!(rhs, bad_rhs);
         assert!(rhs.contains("( r0w0 ok bad )"));
         assert!(bad_rhs.contains("( r0w0 bad ok )"));
-        assert!(render(&parse("plus 0 1 0\nshl 1 $0 0").unwrap(), "", true).is_err());
-        assert!(render(&parse("times 6 7 0").unwrap(), "", true).is_err());
+        let refs = parse("plus 0 1 0\nshl 1 $0 0\nplane $1 $1 0\nshr $2 $0 0").unwrap();
+        let linked = render(&refs, "", true).unwrap();
+        assert!(linked.spec.contains("link1s1r0"));
+        assert!(linked.spec.contains("link2s0r1"));
+        assert!(linked.spec.contains("link3s1r0"));
+        assert!(parse("plus 63 1 0\nshl 1 $0 0").is_err());
+        assert!(parse("times 6 7 1").is_err());
+    }
+    #[test]
+    fn arithmetic_preserves_earlier_results() {
+        let src = "quot 64 8 0\nrem 64 8 0\ntimes $0 8 0\nplus $2 $1 0\ncrt 1 3 0\ntick $4 34 0";
+        let rows = parse(src).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.out).collect::<Vec<_>>(),
+            [7, 8, 56, 64, 55, 8]
+        );
+        let a = render(&rows, "", true).unwrap();
+        assert_eq!(a.rust, compile(src, "").unwrap().rust);
+        assert!(a.spec.contains("row2op23ref1x0y8z0"));
+        assert!(a.spec.matches("theorem ").count() > rows.len());
+        assert!(a.spec.contains("sub001"));
     }
 }
