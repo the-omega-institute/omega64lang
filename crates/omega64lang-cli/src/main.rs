@@ -107,7 +107,7 @@ struct Files {
     rust: String,
 }
 
-// verus-boundary be8445ea2b07ccd9607817b618a009ef5ad7581f71246cd8ab995363147ca148 Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
+// verus-boundary ca13b56497e0f8dc212f258eb3c63faf3cd34be7cbe194d0e926f3b1470ce44b Serializes parsed rows into native witnesses, Rust, source maps and conditional MM0 statements.
 fn compile(src: &str, genesis: &str) -> Result<Files, String> {
     let rows = parse(src)?;
     let mut f = Files {
@@ -281,12 +281,20 @@ mod tests {
                 let expected = eval(op, x, y, z);
                 let actual = execute(op, x, y, z);
                 assert_eq!(actual, expected, "{name} {x} {y} {z}");
-                let slots = [x, y, z];
-                let admitted = slots
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &v)| admissible(op, i as u64, v, false));
-                assert!(expected.is_none() || admitted, "{name} {x} {y} {z}");
+                let src = format!("{name} {x} {y} {z}");
+                match (parse(&src), actual) {
+                    (Ok(rows), Some(v)) => {
+                        assert_eq!(rows.len(), 1);
+                        let r = &rows[0];
+                        assert_eq!(
+                            (r.node.op, r.node.refs, r.values, r.out),
+                            (op, 0, [x, y, z], v),
+                            "{src}"
+                        );
+                    }
+                    (Err(err), None) => assert!(err.contains("line 1"), "{src} {err}"),
+                    _ => panic!("typed source and execution disagree for {src}"),
+                }
                 counts[expected.is_none() as usize] += 1;
             };
             check(0, 0, 0);
@@ -402,6 +410,61 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn coordinate_round_trip() {
+        // Each bit position maps to a distinct destination. Emit ordinary
+        // masks, shifts and unions so the checker sees the whole permutation.
+        fn permute(w: u64, dest: [usize; 6]) -> u64 {
+            let mut src = format!("plus {w} 0 0\n");
+            for (k, d) in dest.into_iter().enumerate() {
+                let i = 1 + 3 * k;
+                let mask = 1 << k;
+                let shift = if d >= k { "shl" } else { "shr" };
+                let prev = if k == 0 {
+                    "0".into()
+                } else {
+                    format!("${}", i - 1)
+                };
+                src += &format!(
+                    "and $0 {mask} 0\n{shift} ${i} {} 0\nor ${} {prev} 0\n",
+                    k.abs_diff(d),
+                    i + 1
+                );
+            }
+            let rows = parse(&src).unwrap();
+            assert!(rows.iter().all(|r| r.view == Layout::Word));
+            rows.last().unwrap().out
+        }
+        for block in 0..64u64 {
+            let (g, p) = (block / 8, block % 8);
+            let m = (0..3)
+                .map(|k| (2 * (g >> k & 1) + (p >> k & 1)) * 4u64.pow(k))
+                .sum::<u64>();
+            assert_eq!(permute(block, [0, 2, 4, 1, 3, 5]), m);
+            assert_eq!(permute(m, [0, 3, 1, 4, 2, 5]), block);
+            let src = format!(
+                "cell {g} {p} 0\nand $0 7 0\nshr $0 3 0\nxor $1 $2 0\nshl $1 3 0\nor $4 $3 0"
+            );
+            let rows = parse(&src).unwrap();
+            assert_eq!(rows[0].out, 8 * (g ^ p) + g);
+            assert_eq!(rows[5].out, block);
+        }
+        assert_eq!(permute(56, [0, 2, 4, 1, 3, 5]), 42);
+        assert_eq!(permute(42, [0, 2, 4, 1, 3, 5]), 38);
+        assert_eq!(parse("plus 42 0 0").unwrap()[0].out, 42);
+        let records=compile("transpose 128 0 0\nand 255 $0 0\nplane 63 42 0\nor $2 0 0\nmeet $3 $2 0\nshr $4 42 0\ncount $5 0 0","").unwrap();
+        let layouts: Vec<_> = records
+            .nodes
+            .lines()
+            .map(|r| r.split_whitespace().nth(3).unwrap())
+            .collect();
+        assert_eq!(
+            layouts,
+            ["matrix64", "matrix64", "board64", "board64", "board64", "board64", "word64"]
+        );
+        assert_eq!(records.words.last(), Some(&0));
     }
 
     #[test]
