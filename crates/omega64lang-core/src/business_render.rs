@@ -333,7 +333,7 @@ fn compare_piece(
         &&& forall |i:int| 0 <= i < nodes.len() ==> 1 <= (#[trigger] nodes@[i]).op <= names.len()
     },
 ))]
-pub fn check_body(actual: &[u8], nodes: &[RawNode], names: &[&[u8]]) -> Result<(), BodyError> {
+fn check_body(actual: &[u8], nodes: &[RawNode], names: &[&[u8]]) -> Result<(), BodyError> {
     let mut offset = match compare_piece(actual, 0, ENTRY, Part::Entry) {
         Ok(end) => end,
         Err(err) => return Err(BodyError::Bytes(err)),
@@ -383,4 +383,89 @@ pub fn check_body(actual: &[u8], nodes: &[RawNode], names: &[&[u8]]) -> Result<(
         assert_seqs_equal!(actual@, actual@.take(offset as int) + actual@.subrange(offset as int, end as int));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ProgramError {
+    MissingEntry,
+    InvalidEntry,
+    Prefix(usize),
+    Body(usize, BodyError),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn entry_at(bytes: Seq<u8>, i: int) -> bool {
+    0 <= i && i + ENTRY@.len() <= bytes.len()
+    && (i == 0 || bytes[i - 1] == 10)
+    && bytes.subrange(i, i + ENTRY@.len()) == ENTRY@
+}
+
+pub open spec fn sole_entry(bytes: Seq<u8>, split: int) -> bool {
+    0 < split && entry_at(bytes, split)
+    && forall |i:int| #[trigger] entry_at(bytes, i) ==> i == split
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() ==> sole_entry(reference@, result.unwrap() as int),
+))]
+fn entry_offset(reference: &[u8]) -> Result<usize, ProgramError> {
+    let mut found = 0;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= reference.len(),
+            found == 0 || (0 < found < i && entry_at(reference@, found as int)),
+            forall |k: int| 0 <= k < i && #[trigger] entry_at(reference@, k)
+                ==> found > 0 && k == found,
+        decreases reference.len() - i,
+    ))]
+    while i < reference.len() {
+        if (i == 0 || reference[i - 1] == b'\n') && ENTRY.len() <= reference.len() - i {
+            let line = &reference[i..i + ENTRY.len()];
+            if first_difference(ENTRY, line).is_none() {
+                if i == 0 || found != 0 {
+                    return Err(ProgramError::InvalidEntry);
+                }
+                found = i;
+            }
+        }
+        i += 1;
+    }
+    if found == 0 { Err(ProgramError::MissingEntry) } else { Ok(found) }
+}
+
+/// Compare the complete candidate. Only the receiver's reference selects the boundary.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() ==> {
+        let head = result.unwrap()@;
+        let rows = canonical_statements(nodes@);
+        &&& sole_entry(reference@, head.len() as int)
+        &&& head == reference@.take(head.len() as int)
+        &&& actual@ == head + statement_body(rows, catalogue(names@))
+        &&& rendered(nodes@, rows)
+        &&& forall |i:int| 0 <= i < nodes.len() ==> 1 <= (#[trigger] nodes@[i]).op <= names.len()
+    },
+))]
+pub fn check_program<'a>(
+    actual: &'a [u8], reference: &[u8], nodes: &[RawNode], names: &[&[u8]],
+) -> Result<&'a [u8], ProgramError> {
+    let split = match entry_offset(reference) {
+        Ok(n) => n,
+        Err(error) => return Err(error),
+    };
+    let head = &actual[..split.min(actual.len())];
+    if let Some(i) = first_difference(&reference[..split], head) {
+        return Err(ProgramError::Prefix(i));
+    }
+    let body = &actual[split..];
+    match check_body(body, nodes, names) {
+        Ok(()) => {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert_seqs_equal!(actual@, head@ + body@); }
+            Ok(head)
+        }
+        Err(error) => Err(ProgramError::Body(split, error)),
+    }
 }
