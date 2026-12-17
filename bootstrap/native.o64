@@ -16,13 +16,13 @@ fn arithmetic n t | :
   n t `times` 2 1 `a.wrapping_mul(b)` binding drop
   n t `div` 2 1 `a/b` binding drop
   n t `rem` 2 1 `a%b` binding drop
-  n t `shl` 2 1 `a.checked_shl(b.min(64) as u32).unwrap_or(0)` binding drop
-  n t `shr` 2 1 `a.checked_shr(b.min(64) as u32).unwrap_or(0)` binding drop
+  n t `shl` 2 1 `if b<64 {a<<(b as u32)}else{0}` binding drop
+  n t `shr` 2 1 `if b<64 {a>>(b as u32)}else{0}` binding drop
   n t `meet` 2 1 `a&b` binding drop
   n t `or` 2 1 `a|b` binding drop
   n t `xor` 2 1 `a^b` binding drop
-  n t `eq` 2 1 `u64::from(a==b)` binding drop
-  n t `lt` 2 1 `u64::from(a<b)` binding drop
+  n t `eq` 2 1 `if a==b {1u64}else{0u64}` binding drop
+  n t `lt` 2 1 `if a<b {1u64}else{0u64}` binding drop
   n t `drop` 1 0 `let _=a` binding drop 0
 ;
 fn native_let dst depth | : dst `let ` cat dst depth native_arg drop dst 61 push 0 ;

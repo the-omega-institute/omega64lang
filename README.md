@@ -39,9 +39,21 @@ fix the permitted runtime. Never derive that trust decision from the candidate.
 The audit checks the complete Rust file, including row indices, original
 operand references, lexical form, entry and end. It checks resolved observations
 against the frozen word rules, referenced layouts and the Verus-verified
-division evaluator. Passing establishes structural correspondence under the
-selected runtime. The runtime semantics, byte parsing, rustc and operating system
-remain separate obligations. See [the verification roadmap](https://github.com/the-omega-institute/omega64lang/issues/27).
+division evaluator. The auditor also reconstructs the runtime from the
+[registered Verus module](crates/omega64lang-core/src/native_proof.rs).
+A shared edit to the reference and candidate cannot change this second input.
+The module retains the emitted code and inserts specifications and proofs.
+The only excluded statement prints the result. The auditor checks its spelling
+and checks that the proof's rejection guard is the one in the actual row.
+
+For opcodes 11, 12, 30 and 31 the proof covers all three u64 operands,
+validity, the raw zero on invalid input, and the result on valid input.
+A failed guard reaches the Rust assertion before evaluation. The mathematical
+[division relation](crates/omega64lang-core/src/division_proof.rs) distinguishes
+positive and ordinary remainders. The extraction of executable lines, the
+source parser and row comparison remain reviewed Rust. Output, assertion
+handling, rustc and the operating system are external. Other opcodes and
+general compiler correctness require additional proofs. See [the verification roadmap](https://github.com/the-omega-institute/omega64lang/issues/27).
 
 Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
 MM0 computation profile with a fixed board premise. The same parsed rows

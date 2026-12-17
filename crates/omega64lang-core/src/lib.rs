@@ -10,6 +10,8 @@ pub mod execute;
 pub mod audit_rules;
 mod bounds;
 pub mod division_proof;
+#[cfg(verus_keep_ghost)]
+mod native_proof;
 pub use bounds::charge;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
