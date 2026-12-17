@@ -69,6 +69,147 @@ pub fn next_pc(
     if next < len { Some(next) } else { None }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReplayFrame {
+    pub pc: usize,
+    pub depth: usize,
+    pub base: usize,
+}
+
+#[derive(Clone, Copy)]
+pub enum PcMove {
+    Next,
+    Forward(usize),
+    Backward(usize),
+    IfFalse { target: usize, truth: bool },
+}
+
+/// Commit the instruction pointer only after the selected edge is valid.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures
+        ok == valid_pc_move(old(frame).pc, len, edge),
+        final(frame).pc as int ==
+            if ok { selected_pc(old(frame).pc, edge) } else { old(frame).pc as int },
+        final(frame).base == old(frame).base, final(frame).depth == old(frame).depth,
+))]
+pub fn advance_replay_pc(frame: &mut ReplayFrame, len: usize, edge: PcMove) -> bool {
+    let (target, jump, backward) = match edge {
+        PcMove::Next => (None, false, false),
+        PcMove::Forward(to) => (Some(to), true, false),
+        PcMove::Backward(to) => (Some(to), true, true),
+        PcMove::IfFalse { target, truth } => (Some(target), !truth, false),
+    };
+    let Some(next) = next_pc(frame.pc, len, target, jump, backward) else {
+        return false;
+    };
+    frame.pc = next;
+    true
+}
+
+/// Apply an existing metering result directly to replay's remaining fuel.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == (spent <= *old(fuel)),
+        *final(fuel) as int == if ok { *old(fuel) as int - spent as int } else { *old(fuel) as int },
+))]
+pub fn debit_replay_ticks(fuel: &mut usize, spent: usize) -> bool {
+    let Some(left) = crate::charge(*fuel, spent) else {
+        return false;
+    };
+    *fuel = left;
+    true
+}
+
+/// The if and set instructions both pay for one take before looking at the
+/// active frame. An available tick is spent even when the frame is empty.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out == if *old(fuel) == 0 { Err(Fault::Fuel) }
+            else if base >= old(stack)@.len() { Err(Fault::Stack) }
+            else { Ok(old(stack)@.last()) },
+        *final(fuel) as int == if *old(fuel) == 0 { 0 } else { *old(fuel) as int - 1 },
+        ext_equal(final(stack)@, if out.is_ok() { old(stack)@.drop_last() } else { old(stack)@ }),
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+))]
+pub fn take_replay_word<T>(
+    stack: &mut Vec<T>, base: usize, fuel: &mut usize,
+) -> Result<T, Fault> {
+    if !debit_replay_ticks(fuel, 1) {
+        return Err(Fault::Fuel);
+    }
+    pop_frame(stack, base).ok_or(Fault::Stack)
+}
+
+#[derive(Clone, Copy)]
+pub enum ReplayControl {
+    If(usize),
+    Loop,
+    Move(PcMove),
+    Return,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum ReplayProgress<T> {
+    Moved,
+    Condition { target: usize, word: T },
+    Returned,
+    Fuel,
+    EmptyFrame,
+    InvalidTarget,
+    InvalidReturn,
+}
+
+/// Execute the control part of one real replay instruction. The if word is
+/// returned with its PC still pending so the caller can record the K5 rows.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out == replay_control_outcome(old(stack)@, *old(frame), len, *old(fuel), control),
+        final(frame).depth == old(frame).depth && final(frame).base == old(frame).base,
+        final(frame).pc as int == if out == ReplayProgress::Moved {
+            selected_pc(old(frame).pc, direct_control_move(control))
+        } else { old(frame).pc as int },
+        *final(fuel) as int == *old(fuel) as int - replay_control_ticks(*old(fuel), control),
+        ext_equal(final(stack)@, replay_control_stack(old(stack)@, out)),
+        old(frame).base <= old(stack)@.len() ==>
+            frame_prefix(old(stack)@, final(stack)@, old(frame).base as nat),
+))]
+pub fn replay_control_step<T: Copy>(
+    stack: &mut Vec<T>, frame: &mut ReplayFrame, len: usize, fuel: &mut usize,
+    control: ReplayControl,
+) -> ReplayProgress<T> {
+    let edge = match control {
+        ReplayControl::If(target) => {
+            return match take_replay_word(stack, frame.base, fuel) {
+                Ok(word) => ReplayProgress::Condition { target, word },
+                Err(Fault::Fuel) => ReplayProgress::Fuel,
+                Err(Fault::Stack) => ReplayProgress::EmptyFrame,
+            };
+        }
+        ReplayControl::Loop => {
+            if !debit_replay_ticks(fuel, 1) {
+                return ReplayProgress::Fuel;
+            }
+            PcMove::Next
+        }
+        ReplayControl::Move(edge) => edge,
+        ReplayControl::Return => {
+            return if return_word(stack, frame.base).is_some() {
+                ReplayProgress::Returned
+            } else {
+                ReplayProgress::InvalidReturn
+            };
+        }
+    };
+    if advance_replay_pc(frame, len, edge) {
+        ReplayProgress::Moved
+    } else {
+        ReplayProgress::InvalidTarget
+    }
+}
+
 /// Check a call's prior-function edge, caller prefix and argument slot count.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures result.is_some() <==> call_allowed(caller, callee, args, depth, prefix, local as nat),
@@ -129,6 +270,93 @@ pub fn close_reach(block: Reach, tail: bool) -> bool {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub open spec fn valid_pc_move(pc: usize, len: usize, edge: PcMove) -> bool {
+    pc < len && match edge {
+        PcMove::Next => pc + 1 < len,
+        PcMove::Forward(to) => pc < to < len,
+        PcMove::Backward(to) => to < pc && to < len,
+        PcMove::IfFalse { target, truth } => pc < target < len && (!truth || pc + 1 < len),
+    }
+}
+
+pub open spec fn selected_pc(pc: usize, edge: PcMove) -> int {
+    match edge {
+        PcMove::Next => pc as int + 1,
+        PcMove::Forward(to) | PcMove::Backward(to) => to as int,
+        PcMove::IfFalse { target, truth } => if truth { pc as int + 1 } else { target as int },
+    }
+}
+
+pub open spec fn direct_control_move(control: ReplayControl) -> PcMove {
+    match control {
+        ReplayControl::Move(edge) => edge,
+        _ => PcMove::Next,
+    }
+}
+
+pub open spec fn replay_control_ticks(fuel: usize, control: ReplayControl) -> int {
+    if fuel > 0 && matches!(control, ReplayControl::If(_) | ReplayControl::Loop) { 1 } else { 0 }
+}
+
+pub open spec fn replay_control_outcome<T>(
+    stack: Seq<T>, frame: ReplayFrame, len: usize, fuel: usize, control: ReplayControl,
+) -> ReplayProgress<T> {
+    match control {
+        ReplayControl::If(target) => {
+            if fuel == 0 { ReplayProgress::Fuel }
+            else if frame.base >= stack.len() { ReplayProgress::EmptyFrame }
+            else { ReplayProgress::Condition { target, word: stack.last() } }
+        }
+        ReplayControl::Return => {
+            if frame.base + 1 == stack.len() { ReplayProgress::Returned }
+            else { ReplayProgress::InvalidReturn }
+        }
+        _ => {
+            if matches!(control, ReplayControl::Loop) && fuel == 0 { ReplayProgress::Fuel }
+            else if valid_pc_move(frame.pc, len, direct_control_move(control)) { ReplayProgress::Moved }
+            else { ReplayProgress::InvalidTarget }
+        }
+    }
+}
+
+pub open spec fn replay_control_stack<T>(stack: Seq<T>, out: ReplayProgress<T>) -> Seq<T> {
+    match out {
+        ReplayProgress::Condition { .. } => stack.drop_last(),
+        _ => stack,
+    }
+}
+
+/// Substitute the executable control step's postconditions into the
+/// existing frame transition. Returning from the root keeps its final slice.
+pub proof fn replay_control_refines_frames<T>(
+    stack: Seq<T>, after: Seq<T>, cuts: Seq<nat>, frame: ReplayFrame, len: usize,
+    fuel: usize, control: ReplayControl, out: ReplayProgress<T>,
+)
+    requires frame_bases(cuts, stack.len()), frame.base == cuts.last(),
+        out == replay_control_outcome(stack, frame, len, fuel, control),
+        ext_equal(after, replay_control_stack(stack, out)),
+    ensures frame_step(
+        FrameState { stack, cuts, error: None::<ReplayProgress<T>> },
+        FrameState {
+            stack: after,
+            cuts: if out == ReplayProgress::Returned && cuts.len() > 1 { cuts.drop_last() } else { cuts },
+            error: match out {
+                ReplayProgress::Moved | ReplayProgress::Returned | ReplayProgress::Condition { .. } => None,
+                _ => Some(out),
+            },
+        },
+    ),
+{
+    reveal(frame_step);
+    if matches!(out, ReplayProgress::Condition { .. }) {
+        assert(frame.base < stack.len());
+        assert(ext_equal(stack.take(frame.base as int), after.take(frame.base as int)));
+    }
+    if out == ReplayProgress::Returned {
+        assert(cuts.last() + 1 == stack.len());
+    }
+}
+
 pub open spec fn call_allowed(
     caller: usize, callee: usize, args: usize, depth: usize, prefix: usize, local: nat,
 ) -> bool {
@@ -321,6 +549,48 @@ pub fn start_call<T: Copy>(
     };
     let (spent, ready) = transfer_arguments(stack, slots, args, fuel);
     (spent, if ready { Ok(child) } else { Err(Fault::Fuel) })
+}
+
+/// Enter a child with its own cursor, keeping the parent cursor available for
+/// resumption. A failed entry still commits the ticks and pops already paid.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        *final(fuel) <= *old(fuel),
+        ext_equal(final(stack)@, old(stack)@.take(
+            old(stack)@.len() as int - (*old(fuel) as int - *final(fuel) as int))),
+        parent.base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, parent.base as nat),
+        match out {
+            Err(Fault::Stack) =>
+                !shared_call_allowed(caller, callee, args, parent.depth, parent.base, old(stack)@.len())
+                && *final(fuel) == *old(fuel),
+            Err(Fault::Fuel) =>
+                shared_call_allowed(caller, callee, args, parent.depth, parent.base, old(stack)@.len())
+                && *old(fuel) < args && *final(fuel) == 0,
+            Ok(child) =>
+                shared_call_allowed(caller, callee, args, parent.depth, parent.base, old(stack)@.len())
+                && *final(fuel) as int + args == *old(fuel)
+                && child.pc == 0 && child.depth == parent.depth + 1 && child.depth <= 128
+                && child.base == final(stack)@.len() && child.base >= parent.base
+                && child.base + 128 <= 16384,
+        },
+        forall |i: int| 0 <= i < 64 ==> #[trigger] final(slots)@[i] ==
+            if args as int - (*old(fuel) as int - *final(fuel) as int) <= i < args {
+                old(stack)@[old(stack)@.len() as int - args as int + i]
+            } else {
+                old(slots)@[i]
+            },
+))]
+pub fn enter_replay_child<T: Copy>(
+    stack: &mut Vec<T>, slots: &mut [T; 64], caller: usize, callee: usize,
+    args: usize, parent: ReplayFrame, fuel: &mut usize,
+) -> Result<ReplayFrame, Fault> {
+    let (spent, entry) = start_call(stack, slots, caller, callee, args, parent.depth, parent.base, *fuel);
+    let charged = debit_replay_ticks(fuel, spent);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(charged); }
+    let _ = charged;
+    let base = entry?;
+    Ok(ReplayFrame { pc: 0, depth: parent.depth + 1, base })
 }
 
 /// A returning frame leaves its sole word at its base on the shared stack.

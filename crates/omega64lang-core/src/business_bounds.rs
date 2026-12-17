@@ -20,13 +20,13 @@ use crate::business_render::{decimal, entries, operand_bytes, statement_body, st
 #[cfg(verus_keep_ghost)]
 use crate::native_k5::{divisions, Goal};
 
-// These coefficients are checked from the compiler instructions in
-// bootstrap/audit/meter.rs. Machine generation and publication retries
-// are accounted for separately.
+// bootstrap/audit/meter.rs derives these costs from the compiler instructions.
 pub const FUEL_PER_SOURCE_BYTE: u64 = 433;
 pub const FUEL_PER_PHYSICAL_LINE: u64 = 204;
 pub const FUEL_PER_ROW: u64 = 29_863;
 pub const FUEL_FIXED: u64 = 164_811;
+pub const MACHINE_FUEL_BOUND: u64 = 13_517_623;
+pub const COMPILER_FUEL: u64 = 500_000_000;
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -386,25 +386,76 @@ pub proof fn ordinary_handles_fit(
 {
 }
 
-pub open spec fn ordinary_fuel(
-    source: nat, lines: nat, rows: nat, machine: nat, retries: nat,
-) -> int {
+/// VM fuel up to the native publication loop.
+pub open spec fn ordinary_fuel(source: nat, lines: nat, rows: nat) -> int {
     FUEL_FIXED as int + FUEL_PER_SOURCE_BYTE as int * source
         + FUEL_PER_PHYSICAL_LINE as int * lines + FUEL_PER_ROW as int * rows
-        + machine + retries
+        + MACHINE_FUEL_BOUND as int
 }
 
-pub proof fn ordinary_fuel_fits(
-    source: nat, lines: nat, rows: nat, machine: nat, retries: nat,
+pub proof fn ordinary_fuel_fits(source: nat, lines: nat, rows: nat)
+    requires
+        lines <= source <= 524288,
+        rows <= 4096,
+    ensures
+        ordinary_fuel(source, lines, rows) <= 469972738,
+        COMPILER_FUEL - ordinary_fuel(source, lines, rows) >= 30027262,
+{
+}
+
+/// Number of candidate names inspected, residual fuel and whether the loop
+/// reached a candidate that was neither skipped nor reported AlreadyExists.
+/// A collision at zero fuel terminates before incrementing the attempt index.
+pub open spec fn publication_probe(fuel: nat, collisions: nat) -> (nat, nat, bool)
+    decreases fuel,
+{
+    if collisions == 0 {
+        (1, fuel, true)
+    } else if fuel == 0 {
+        (1, 0, false)
+    } else {
+        let next = publication_probe((fuel - 1) as nat, (collisions - 1) as nat);
+        (next.0 + 1, next.1, next.2)
+    }
+}
+
+/// External I/O can end the search earlier. A candidate reached with zero
+/// fuel can still be claimed, because only a skip or collision calls tick.
+pub proof fn publication_probe_bound(fuel: nat, collisions: nat)
+    ensures
+        publication_probe(fuel, collisions).0 <= fuel + 1,
+        if collisions <= fuel {
+            publication_probe(fuel, collisions) == (collisions + 1, (fuel - collisions) as nat, true)
+        } else {
+            publication_probe(fuel, collisions) == (fuel + 1, 0nat, false)
+        },
+    decreases fuel,
+{
+    if 0 < fuel && 0 < collisions {
+        publication_probe_bound((fuel - 1) as nat, (collisions - 1) as nat);
+    }
+}
+
+/// A finite prefix of fuel + 1 collisions also covers an environment in
+/// which no available staging name is ever observed.
+pub proof fn ordinary_publication_bound(
+    source: nat, lines: nat, rows: nat, spent: nat, collisions: nat,
 )
     requires
         lines <= source <= 524288,
         rows <= 4096,
-        machine + retries <= 43544884,
+        spent <= ordinary_fuel(source, lines, rows),
     ensures
-        ordinary_fuel(source, lines, rows, 0, 0) <= 456455115,
-        ordinary_fuel(source, lines, rows, machine, retries) < 500000000,
+        ({
+            let remaining = (COMPILER_FUEL - spent) as nat;
+            let result = publication_probe(remaining, collisions);
+            result.0 <= 500000001
+                && (collisions <= remaining <==> result.2)
+                && (collisions <= 30027262 ==> result.2)
+        }),
 {
+    ordinary_fuel_fits(source, lines, rows);
+    publication_probe_bound((COMPILER_FUEL - spent) as nat, collisions);
 }
 
 /// The debit counts source and field copies, table and stream copies,
