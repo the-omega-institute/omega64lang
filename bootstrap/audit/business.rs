@@ -4,6 +4,7 @@ use omega64lang_core::audit_rules::single_annotation;
 use omega64lang_core::business_graph::{
     check_observations, graph_views, Observation, ObservationError, RawNode, ViewError, ViewProblem,
 };
+use omega64lang_core::business_input::bind_inputs;
 use omega64lang_core::business_render::{check_program, BodyError, Part, ProgramError};
 use omega64mm0_core::{check_closed, input, Failure, Goal, Node, CLOSED, OPS};
 
@@ -16,8 +17,11 @@ fn input_error(role: &str, error: input::Error) -> String {
     }
 }
 
-// verus-boundary 0f5ad837dde0c262f1a0cea6775dfb515295d0f3e35e67700022a752f747902b 从原图和目标组装冻结 K5 输入并逐字段投影目标，调用已证的图闭合、视图传播和除法求值，在宿主组合首错。
-fn check_targets(nodes: &[Node], raw_nodes: &[RawNode], goals: &[Goal]) -> Result<(), String> {
+// verus-boundary 07e79e76928f53cc73a39c7e2cf5561a21b0e08c27bac7d2abaf6cc6ff0f6f56 从原图和目标组装冻结 K5 输入并投影目标，调用已证的原始字节绑定、图闭合、视图传播和除法求值，在宿主组合首错。
+fn check_targets(
+    nodes: &[Node], raw_nodes: &[RawNode], goals: &[Goal],
+    source: &[u8], expected: &[u8], names: &[&[u8]],
+) -> Result<(), String> {
     // The witness is derived from the caller's nodes and goals. Frozen K5
     // checks the order, arity, three premises and closed result of each row.
     let mut witness = Vec::with_capacity(2 + 6 * nodes.len());
@@ -44,6 +48,9 @@ fn check_targets(nodes: &[Node], raw_nodes: &[RawNode], goals: &[Goal]) -> Resul
     let observations: Vec<_> = goals.iter().map(|g| Observation {
         op: g.op, x: g.x, y: g.y, z: g.z, out: g.out,
     }).collect();
+    if !bind_inputs(source, expected, raw_nodes, &observations, names) {
+        return Err("business source or goal bytes disagree with projected rows".into());
+    }
     check_observations(raw_nodes, &observations).map_err(|error| match error {
         ObservationError::Shape => "business goals: invalid observation shape".to_owned(),
         ObservationError::Row(row) => format!("business goal row {row}: observation disagreement"),
@@ -77,7 +84,7 @@ fn check_targets(nodes: &[Node], raw_nodes: &[RawNode], goals: &[Goal]) -> Resul
 /// Bind the supported Rust grammar to the original graph and independently
 /// check the requested closed observations. Prefix identity relies on the
 /// receiver's trust decision about the supplied reference program.
-// verus-boundary 5b924e81d0e79c79934ce05bdbf6b6053b60544fbb885f76881482ad7b07dfcc 调用冻结解析器，逐字段投影原节点，同一投影交给 Rust 文本和语言视图检查，格式化诊断。
+// verus-boundary 3c9496c25868a65fb3ac12f55a393834808a6539e0ca80c7265f93d372f6b9e5 调用冻结解析器并投影原节点，用同一目录表和输入核对原始字节、Rust 文本及视图，格式化诊断。
 pub(super) fn check_business<'a>(
     source: &[u8],
     goals: &[u8],
@@ -93,7 +100,8 @@ pub(super) fn check_business<'a>(
         })?;
     }
     let nodes = input::program(source).map_err(|e| input_error("source", e))?;
-    let goals = input::goals(goals).map_err(|e| input_error("goal", e))?;
+    let expected = goals;
+    let goals = input::goals(expected).map_err(|e| input_error("goal", e))?;
     if nodes.is_empty() {
         return Err("business source has no rows".into());
     }
@@ -146,7 +154,7 @@ pub(super) fn check_business<'a>(
             )
         }
     })?;
-    check_targets(&nodes, &raw_nodes, &goals)?;
+    check_targets(&nodes, &raw_nodes, &goals, source, expected, &names)?;
     Ok(prefix)
 }
 

@@ -187,3 +187,64 @@ fn observation_shape_and_domain_precede_evaluation() {
         assert_eq!(check_observations(&[invalid], &[invalid_goal]), Err(Row(0)));
     }
 }
+
+#[test]
+fn bind_source_and_goal_bytes_without_losing_edges_or_padding() {
+    use omega64lang_core::business_graph::{Observation, RawNode};
+    use omega64lang_core::business_input::bind_inputs;
+    let names: [&[u8]; 2] = [b"first", b"second"];
+    let nodes = [
+        RawNode { op: 1, refs: 0, x: 0, y: 0, z: 0 },
+        RawNode { op: 2, refs: 5, x: 0, y: u64::MAX, z: 0 },
+    ];
+    let expected = [
+        Observation { op: 1, x: 0, y: 0, z: 0, out: 0 },
+        Observation { op: 2, x: 0, y: u64::MAX, z: 0, out: 42 },
+    ];
+    let source = b"# skipped\nfirst\t0 00 0x0# next\r\n\nsecond $00\x0c0xfFfFfFfFfFfFfFfF $0";
+    let goals = b"first +0 0 00 +0\r\nsecond 0 18446744073709551615 +0 +0042\n";
+    let check = |s: &[u8], g: &[u8]| bind_inputs(s, g, &nodes, &expected, &names);
+    assert!(check(source, goals));
+    for bad in [
+        "first 0 0 0\nsecond 0 18446744073709551615 $0",
+        "first 0 0 0\nsecond $0 18446744073709551615 0",
+        "first 0 0 0\nsecond $1 18446744073709551615 $0",
+        "first 0 0 0\nsecond $0 18446744073709551616 $0",
+        "first 0 0 0\nsecond $0 18446744073709551615 $0 0",
+        "first +0 0 0\nsecond $0 18446744073709551615 $0",
+        "first 0 0 0\nfirst $0 18446744073709551615 $0",
+        "first 0 0 0",
+    ] {
+        assert!(!check(bad.as_bytes(), goals), "{bad}");
+    }
+    for bad in [
+        "first 0 0 0 0\nsecond 0 18446744073709551615 0 43",
+        "first 0 0 0 0\nsecond 0 18446744073709551615 0 0x2a",
+        "first 0 0 0 0\nsecond 0 18446744073709551615 $0 42",
+        "first 0 0 0 0\nsecond 0 18446744073709551615 0 42#",
+        "first 0 0 0 0\nsecond 0 18446744073709551615 0 42\n\n",
+        "first 0 0 0 0\nsecond 0 18446744073709551615 0 42 0",
+    ] {
+        assert!(!check(source, bad.as_bytes()), "{bad}");
+    }
+    // The frozen parser selects the first matching mnemonic, even for a
+    // caller-supplied table with duplicate entries.
+    let duplicate: [&[u8]; 2] = [b"first", b"first"];
+    let one = b"first 0 0 0";
+    let observation = b"first 0 0 0 0";
+    let later_node = RawNode { op: 2, ..nodes[0] };
+    let later_goal = Observation { op: 2, ..expected[0] };
+    assert!(bind_inputs(one, observation, &nodes[..1], &expected[..1], &duplicate));
+    assert!(!bind_inputs(one, observation, &[later_node], &expected[..1], &duplicate));
+    assert!(!bind_inputs(one, observation, &nodes[..1], &[later_goal], &duplicate));
+    let mut wrong = nodes;
+    wrong[1].refs |= 8;
+    assert!(!bind_inputs(source, goals, &wrong, &expected, &names));
+    assert!(!bind_inputs(source, goals, &nodes[..1], &expected, &names));
+    assert!(!bind_inputs(b"", b"", &[], &[], &names));
+    let mut limit = source.to_vec();
+    limit.resize(524288, b' ');
+    assert!(check(&limit, goals));
+    limit.push(b' ');
+    assert!(!check(&limit, goals));
+}

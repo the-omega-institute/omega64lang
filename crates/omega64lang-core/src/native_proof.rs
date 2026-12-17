@@ -1415,17 +1415,23 @@ fn execute_entry(
 }
 
 /// Compose the production byte check with execution, without assuming a trace.
-/// Both the actual observations and emitted bytes must pass their checks.
+/// Bind both input files to the very rows used to check and execute the entry.
 fn check_then_execute(
+    source: &[u8], expected: &[u8],
     actual: &[u8], reference: &[u8], nodes: &[graph::RawNode], labels: &[&str],
     observations: &[Goal],
 ) -> (result: Option<(usize, Vec<Goal>, Vec<u64>)>)
     ensures result.is_some() ==> {
         let goals = observations@;
         let (split, trace, outputs) = result.unwrap();
-        let valid = graph::closed(nodes@, goals);
         let body = actual@.skip(split as int);
-        &&& valid
+        &&& crate::business_input::inputs(source@, expected@, nodes@, goals, names(labels@))
+        &&& forall |other: Seq<graph::RawNode>, observed: Seq<Goal>|
+            #[trigger] crate::business_input::inputs(source@, expected@, other, observed, names(labels@))
+            ==> other == nodes@ && observed == goals
+        &&& graph::closed(nodes@, goals)
+        &&& exists |views: Seq<crate::Layout>| #[trigger] views.len() == nodes.len()
+            && graph::view_prefix(nodes@, views)
         &&& split <= actual.len()
         &&& render::sole_entry(reference@, split as int)
         &&& actual@.take(split as int) == reference@.take(split as int)
@@ -1454,9 +1460,25 @@ fn check_then_execute(
         Ok(prefix) => prefix,
         Err(_) => return None,
     };
+    if !crate::business_input::bind_inputs(source, expected, nodes, observations, table.as_slice()) {
+        return None;
+    }
     if graph::check_observations(nodes, observations).is_err() { return None; }
+    let views = match graph::graph_views(nodes) {
+        Ok(views) => views,
+        Err(_) => return None,
+    };
     proof {
+        assert(graph::view_prefix(nodes@, views@));
+        assert(exists |v: Seq<crate::Layout>| #[trigger] v.len() == nodes.len()
+            && graph::view_prefix(nodes@, v));
         vstd::assert_seqs_equal!(render::catalogue(table@), names(labels@));
+        assert forall |other: Seq<graph::RawNode>, observed: Seq<Goal>|
+            #[trigger] crate::business_input::inputs(source@, expected@, other, observed, names(labels@))
+            implies other == nodes@ && observed == observations@ by {
+            crate::business_input::unique_inputs(source@, expected@, names(labels@),
+                nodes@, observations@, other, observed);
+        }
         vstd::assert_seqs_equal!(actual@.take(head.len() as int), head@);
     }
     let (trace, outputs) = execute_entry(nodes, labels,
