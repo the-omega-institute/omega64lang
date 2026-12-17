@@ -152,3 +152,64 @@ fn source_and_slot_limits() {
         );
     }
 }
+
+fn compile_procedure(source: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+    // Run the production parser and emitter in the seed. Only the runtime
+    // prefix is omitted so the test can inspect the generated calls directly.
+    let program = format!(
+        "{}{}{}fn runtime rust | : 0 ;\n{}fn main | : @{source}@ compile_self ;",
+        include_str!("predicates.o64"),
+        include_str!("words.o64"),
+        include_str!("self.o64"),
+        include_str!("compile.o64"),
+    );
+    compile(program.as_bytes())
+}
+
+#[test]
+fn seed_compiles_calls_to_the_last_visible_function_within_fuel() {
+    let mut src = (0..1022)
+        .map(|i| format!("fn f{i} | : 0 ;\n"))
+        .collect::<String>();
+    src.push_str("fn a x | : x ;\nfn main | : 0 ");
+    src.push_str(&"a ".repeat(20_000));
+    src.push(';');
+    let (rust, nodes) = compile_procedure(&src).unwrap();
+    let calls = "f1022(h);\n".repeat(20_000) + "}\nfn main(){run(f1023);}\n";
+    assert!(rust.ends_with(calls.as_bytes()));
+    let nodes = String::from_utf8(nodes).unwrap();
+    assert_eq!(nodes.matches(" call 1022\n").count(), 20_000);
+}
+
+#[test]
+fn seed_preserves_shadowing_prefixes_and_declaration_order() {
+    let src = "fn a | : 1 ; fn aa a | : a ; fn a1 | a : 2 >a a ; fn main | : a aa a1 plus ;";
+    let (_, nodes) = compile_procedure(src).unwrap();
+    let nodes = String::from_utf8(nodes).unwrap();
+    let actions: Vec<_> = nodes
+        .lines()
+        .map(|s| s.split_once(' ').unwrap().1)
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "fn 0 0 0", "push 1", ";", "fn 1 1 1", "get 0", ";", "fn 2 0 1", "push 2", "set 0",
+            "get 0", ";", "fn 3 0 0", "call 0", "call 1", "call 2", "op 0", ";",
+        ]
+    );
+    for bad in [
+        "fn a | : 1 ; fn a | : 2 ; fn main | : a ;",
+        "fn main | a a : 0 ;",
+        "fn a | : a ; fn main | : a ;",
+        "fn a | : aa ; fn aa | : 1 ; fn main | : a ;",
+        "fn a | x : x ; fn main | : x ;",
+        "fn a | : 1 ; fn main | : 1 >a a ;",
+    ] {
+        assert!(
+            compile_procedure(bad)
+                .unwrap_err()
+                .contains("invalid source"),
+            "{bad}"
+        );
+    }
+}

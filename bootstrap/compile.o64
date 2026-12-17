@@ -1,18 +1,41 @@
-fn compile_self src | ts i prim syntax names arities heights rust nodes id pos name args slots mark s err depth height nesting k n a b code j tok assign kind lit done :
+# A terminal stores the one-based function and local numbers separately.
+# Each ASCII byte selects one of eight groups and one of sixteen links.
+# Offset zero is the root. All allocated children have positive offsets.
+fn zeroes n | b :
+  buf >b loop n 0 eq if break end b 0 push n 1 minus >n end b
+;
+fn child table edge blank | offset :
+  table edge get >offset
+  offset 0 eq if
+    table len >offset table blank cat table edge offset put
+  end offset
+;
+fn symbol table group node word i | cursor ch block :
+  loop
+    i word len eq if break end
+    word i get >ch
+    table cursor ch 4 shr plus group child >block
+    table block ch 15 meet plus node child >cursor
+    i 1 plus >i
+  end cursor
+;
+fn compile_self src | ts i prim syntax table group node key local arities heights rust nodes id pos name args slots mark s err depth height nesting k n a b code j assign done :
   src lex >ts
   prim_names >prim syntax_words >syntax
-  buf >names buf >arities buf >heights
+  16 zeroes >group 10 zeroes >node buf >table table node cat
+  buf >arities buf >heights
   buf >rust rust runtime drop rust `// o64 user functions` output_line drop buf >nodes
   loop
     i ts len eq if break end
     ts i get >pos pos at_error >err
-    done names len 1024 eq or if err fail end
+    done arities len 1024 eq or if err fail end
     ts i 1 plus get `fn` same not if err fail end
     i 2 plus >i i ts len eq if err fail end
     ts i 1 plus get >name i 2 plus >i
     name prim syntax identifier not if err fail end
-    names name find names len eq not if err fail end
-    names len >id buf >slots 0 >mark 0 >args
+    table group node name 0 symbol 8 plus >key
+    table key get if err fail end
+    arities len >id buf >slots 0 >mark 0 >args
     loop
       i ts len eq if err fail end
       ts i 1 plus get >s i 2 plus >i
@@ -21,8 +44,9 @@ fn compile_self src | ts i prim syntax names arities heights rust nodes id pos n
         slots len >args 1 >mark
       else
         s prim syntax identifier not if err fail end
-        slots len 64 eq slots s find slots len eq not or if err fail end
-        slots s push
+        table group node s 0 symbol 9 plus >local
+        slots len 64 eq table local get or if err fail end
+        slots local push table local slots len put
       end
     end
     name `main` same >done
@@ -78,10 +102,11 @@ fn compile_self src | ts i prim syntax names arities heights rust nodes id pos n
             nodes `push ` cat nodes n num
             rust `h.p(` cat rust n `);` suffix drop
           else
-            s 0 get 62 eq >assign s >tok
-            assign if s 1 s len 1 minus slice >tok end
-            slots tok find >n
-            n slots len lt if
+            s 0 get 62 eq >assign
+            table group node s assign symbol >local
+            table local 9 plus get >n
+            n if
+              n 1 minus >n
               assign if
                 nodes `set ` cat rust `r[` cat rust n `]=h.take();` suffix drop
                 1 >a 0 >b
@@ -90,13 +115,14 @@ fn compile_self src | ts i prim syntax names arities heights rust nodes id pos n
               end nodes n num
             else
               assign if err fail end
-              prim s find >n
-              n prim len lt if
+              table local 8 plus get >n
+              n 0 eq if
+                prim s find >n n prim len eq if err fail end
                 nodes `op ` cat nodes n num
                 rust `h.op(` cat rust n `);` suffix drop
                 n op_inputs >a n op_outputs >b
               else
-                names s find >n n names len eq if err fail end
+                n 1 minus >n
                 nodes `call ` cat nodes n num
                 rust `f` cat rust n `(h);` suffix drop
                 arities n get >a
@@ -112,7 +138,12 @@ fn compile_self src | ts i prim syntax names arities heights rust nodes id pos n
         nodes nl drop
       end
     end
-    names name push arities args push heights height push
+    # Remove this scope before publishing the completed function.
+    0 >j loop
+      j slots len eq if break end
+      table slots j get 0 put j 1 plus >j
+    end
+    arities args push heights height push table key arities len put
   end
   done not if `missing main` fail end
   rust `fn main(){run(f` cat rust id `);}` suffix drop
