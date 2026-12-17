@@ -12,19 +12,16 @@ fn reject(s: &str) -> ! {
     eprintln!("{s}");
     std::process::exit(1)
 }
-// verus-boundary e31489ec92fd3868fb0bfc1c6ed4043e109e3891f8fb738904f35133cc5e1f24 Read the external source or specification as size-limited UTF-8 bytes.
+// verus-boundary 16baa43052cca1aef941c6e2d88290566d2c4322018ab9e72c1833629c7522a4 Read the external source or specification as size-limited UTF-8 bytes.
 fn read(path: &str) -> Vec<u8> {
-    let mut data = Vec::new();
+    let mut data = String::new();
     fs::File::open(path)
-        .and_then(|f| f.take(LIMIT as u64 + 1).read_to_end(&mut data))
+        .and_then(|f| f.take(LIMIT as u64 + 1).read_to_string(&mut data))
         .unwrap_or_else(|e| reject(&e.to_string()));
     if data.len() > LIMIT {
         reject("input exceeds 512 KiB")
     }
-    if std::str::from_utf8(&data).is_err() {
-        reject("invalid UTF-8")
-    }
-    data
+    data.into_bytes()
 }
 pub struct H {
     stack: Vec<u64>,
@@ -324,7 +321,7 @@ impl H {
         self.p(x)
     }
 }
-// verus-boundary c5198db6433ec82bce01b87f3eb4449cec6123f675db7998f76d73c88f994fbd Read the process arguments and input buffers, invoke the generated entry and publish the staged files by rename.
+// verus-boundary 39da65cfa84952d8a52542ce563eb72b424695db7fcabdc3f73a511e757e33e1 Read the process arguments and input buffers, invoke the generated entry and publish the staged files by rename.
 pub fn run(entry: fn(&mut H)) {
     let args: Vec<_> = std::env::args().collect();
     let (mode, src, spec, dir) = match args.as_slice() {
@@ -332,7 +329,7 @@ pub fn run(entry: fn(&mut H)) {
         [_, src, spec, dir] => (0, src, Some(spec), dir),
         [_, m, src, spec, dir] if m == "--selectors" => (1, src, Some(spec), dir),
         [_, m, src, spec, dir] if m == "--ordered" => (2, src, Some(spec), dir),
-        _ => reject("invalid arguments"),
+        _ => reject("usage: omega64lang-cli [--ordered] INPUT genesis.mm0 NEW_DIR | --selectors INPUT selectors.mm0 NEW_DIR"),
     };
     let mut h = H {
         stack: vec![],
