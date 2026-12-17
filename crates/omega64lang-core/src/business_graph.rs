@@ -18,6 +18,73 @@ pub struct RawNode {
     pub z: u64,
 }
 
+pub use crate::native_k5::Goal as Observation;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservationError {
+    Shape,
+    Row(usize),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires row < goals.len(), slot < 3,
+    ensures ok == premise(goals@, row as int, reference_at(refs, slot as int), raw, value),
+))]
+fn matches_operand(
+    goals: &[Observation], row: usize, refs: u64, slot: usize, raw: u64, value: u64,
+) -> bool {
+    if reference_slot(refs, slot) {
+        raw < row as u64 && goals[raw as usize].out == value
+    } else {
+        raw == value
+    }
+}
+
+/// Re-establish all graph premises from the receiver's actual slices, even
+/// when the private definitions of the frozen checker are not exported.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_ok() <==> closed(nodes@, goals@),
+        match result {
+            Ok(()) => true,
+            Err(ObservationError::Shape) => nodes.len() == 0 || nodes.len() > 4096
+                || nodes.len() != goals.len(),
+            Err(ObservationError::Row(i)) => i < nodes.len() && nodes.len() == goals.len()
+                && !closed_row(nodes@, goals@, i as int)
+                && forall |j: int| 0 <= j < i ==> #[trigger] closed_row(nodes@, goals@, j),
+        },
+))]
+pub fn check_observations(nodes: &[RawNode], goals: &[Observation]) -> Result<(), ObservationError> {
+    if nodes.is_empty() || nodes.len() > 4096 || goals.len() != nodes.len() {
+        return Err(ObservationError::Shape);
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0 < nodes.len() <= 4096, goals.len() == nodes.len(), i <= nodes.len(),
+            forall |j: int| 0 <= j < i ==> #[trigger] closed_row(nodes@, goals@, j),
+        decreases nodes.len() - i,
+    ))]
+    while i < nodes.len() {
+        let n = nodes[i];
+        let g = goals[i];
+        if n.op != g.op
+            || !matches_operand(goals, i, n.refs, 0, n.x, g.x)
+            || !matches_operand(goals, i, n.refs, 1, n.y, g.y)
+            || !matches_operand(goals, i, n.refs, 2, n.z, g.z)
+            || !crate::native_proof::observation_value(g, n.refs)
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(!closed_row(nodes@, goals@, i as int)); }
+            return Err(ObservationError::Row(i));
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(closed_row(nodes@, goals@, i as int)); }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// The three operand slots are x, y and z in that order.
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(edge =>

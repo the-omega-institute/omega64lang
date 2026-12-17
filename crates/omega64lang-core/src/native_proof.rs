@@ -1,18 +1,27 @@
 #![allow(unused_mut,unused_variables,unused_assignments,dead_code)]
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
 use crate::division_proof::*;
-use crate::native_k5::{self, Goal};
+use crate::native_k5::Goal;
+#[cfg(verus_keep_ghost)]
+use crate::native_k5;
+#[cfg(verus_keep_ghost)]
 use crate::native_laws::*;
+#[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::lemma_mod_bound;
+#[cfg(verus_keep_ghost)]
 use vstd::bits::{lemma_nat_count_ones_bound, lemma_unsigned_int_max_is_pow2_minus_1, nat_count_ones};
 
 // Keep snapshots in the surrounding ghost scope while ordinary proof blocks
 // still use the standard Verus macro.
+#[cfg(verus_keep_ghost)]
 macro_rules! proof {
     (snapshot $name:ident = $value:expr) => { vstd::prelude::proof_decl! { let ghost $name = $value; } };
     ($($body:tt)*) => { vstd::prelude::proof! { $($body)* } };
 }
 
+#[cfg(verus_keep_ghost)]
 verus! {
 pub(super) open spec fn division_opcode(op: u64) -> bool {
     op == 11 || op == 12 || op == 30 || op == 31
@@ -1168,6 +1177,7 @@ let a=s0;let b=s1;let s0=a.wrapping_sub(b);
 proof! { finish_word(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 s0}
 #[cfg_attr(verus_keep_ghost, verus_spec(out => requires domain(r1,r2,r3,r4), ensures native_k5::meaning(Goal {op:r1,x:r2,y:r3,z:r4,out}), division_domain(r1,r2,r3,r4) ==> out as int == division_value(r1,r2,r3), ))]
+#[cfg(verus_keep_ghost)]
 fn m_row(label:&str,mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,mut r4:u64,)->u64{
 let mut r5=0u64;
 let s0=r1;
@@ -1192,6 +1202,42 @@ let s3=r5;
 let s0=r5;
 s0}
 // End of generated runtime.
+
+/// Recheck the exact goal against the same executable guard and evaluator
+/// whose bytes the receiver requires in generated Rust.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == (native_k5::arity(g, refs) && native_k5::meaning(g)),
+))]
+pub(crate) fn observation_value(g: Goal, refs: u64) -> bool {
+    let arity = m_arity(g.op);
+    let allowed = match arity {
+        0 => refs == 0,
+        1 => refs < 2,
+        2 => refs < 4,
+        _ => refs < 8,
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if native_k5::arity(g, refs) && native_k5::meaning(g) {
+            crate::business_graph::checked_domain(g, refs);
+            assert(allowed);
+        }
+    }
+    if !allowed || m_valid(g.op, g.x, g.y, g.z) == 0 {
+        return false;
+    }
+    let out = m_eval(g.op, g.x, g.y, g.z);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(native_k5::arity(g, refs));
+        let actual = Goal { out, ..g };
+        if native_k5::meaning(g) {
+            crate::business_graph::result_unique(g, actual);
+        }
+        if out == g.out { assert(actual == g); }
+    }
+    out == g.out
+}
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -1369,15 +1415,17 @@ fn execute_entry(
 }
 
 /// Compose the production byte check with execution, without assuming a trace.
-/// The caller still supplies the K5 projection and the reference runtime.
+/// Both the actual observations and emitted bytes must pass their checks.
 fn check_then_execute(
     actual: &[u8], reference: &[u8], nodes: &[graph::RawNode], labels: &[&str],
-    Ghost(goals): Ghost<Seq<Goal>>,
-) -> (result: Result<(usize, Vec<Goal>, Vec<u64>), render::ProgramError>)
-    requires graph::closed(nodes@, goals),
-    ensures result.is_ok() ==> {
+    observations: &[Goal],
+) -> (result: Option<(usize, Vec<Goal>, Vec<u64>)>)
+    ensures result.is_some() ==> {
+        let goals = observations@;
         let (split, trace, outputs) = result.unwrap();
+        let valid = graph::closed(nodes@, goals);
         let body = actual@.skip(split as int);
+        &&& valid
         &&& split <= actual.len()
         &&& render::sole_entry(reference@, split as int)
         &&& actual@.take(split as int) == reference@.take(split as int)
@@ -1404,15 +1452,16 @@ fn check_then_execute(
     }
     let head = match render::check_program(actual, reference, nodes, table.as_slice()) {
         Ok(prefix) => prefix,
-        Err(e) => return Err(e),
+        Err(_) => return None,
     };
+    if graph::check_observations(nodes, observations).is_err() { return None; }
     proof {
         vstd::assert_seqs_equal!(render::catalogue(table@), names(labels@));
         vstd::assert_seqs_equal!(actual@.take(head.len() as int), head@);
     }
     let (trace, outputs) = execute_entry(nodes, labels,
-        Ghost(actual@.skip(head.len() as int)), Ghost(goals));
-    Ok((head.len(), trace, outputs))
+        Ghost(actual@.skip(head.len() as int)), Ghost(observations@));
+    Some((head.len(), trace, outputs))
 }
 }
 

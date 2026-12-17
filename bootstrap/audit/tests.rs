@@ -580,6 +580,7 @@ fn annotation_erasure_cannot_discard_a_second_statement() {
     for (before, after) in [
         ("// Generated runtime starts here.\n", "// Generated runtime starts here.\n// Generated runtime starts here.\n"),
         ("// End of generated runtime.\n", "// End of generated runtime.\n// End of generated runtime.\n"),
+        ("#[cfg(verus_keep_ghost)]\nfn m_row(", "#[cfg(verus_keep_ghost)]\nfn other() {} fn m_row("),
         ("proof! { snapshot initial = r0 }", "proof! { snapshot initial = r0 } let r0=0u64; {}"),
         (", ))]\nfn not(", ", ))] fn extra() {} #[cfg_attr(verus_keep_ghost, verus_spec())]\nfn not("),
     ] {
