@@ -393,7 +393,7 @@ const BUSINESS_RUST: &str = concat!(
 );
 
 fn check_example(rust: &[u8]) -> Result<(), String> {
-    super::business::check_business(BUSINESS_SOURCE, BUSINESS_GOALS, rust, BUSINESS_TRUSTED)
+    super::business::check_business(BUSINESS_SOURCE, BUSINESS_GOALS, rust, BUSINESS_TRUSTED).map(|_| ())
 }
 
 #[test]

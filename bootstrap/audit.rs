@@ -148,15 +148,15 @@ fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-// verus-boundary 9627487b780f36eedc3971a1dd09415b1a8f6db25cb2f2ae4d622257a2792fdd 读取四份有界文件，将字节传给独立业务审计并报告成功。
+// verus-boundary 7195084cf59f1af3622b889c28ba3613b09ec75061aca5b842b184f05a7c0fd6 读取四份有界文件，将字节传给独立业务审计并报告成功。
 fn run_business(source: &Path, goal: &Path, rust: &Path, trusted: &Path) -> Result<(), String> {
     let source = read(source, source::SOURCE_LIMIT)?;
     let goal = read(goal, source::SOURCE_LIMIT)?;
     let rust = read(rust, ARTIFACT_LIMIT)?;
     let trusted = read(trusted, ARTIFACT_LIMIT)
         .map_err(|_| "reference program is unreadable or exceeds 16 MiB")?;
-    business::check_business(&source, &goal, &rust, &trusted)?;
-    business::audit_runtime(&rust)?;
+    let prefix = business::check_business(&source, &goal, &rust, &trusted)?;
+    business::audit_runtime(prefix)?;
     println!("business structural audit and K5 goal check OK. All 33 word operations bound to Verus source. External print excluded.");
     Ok(())
 }

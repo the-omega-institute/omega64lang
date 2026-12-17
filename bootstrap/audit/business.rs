@@ -1,7 +1,7 @@
 //! Validate a closed business translation against receiver-selected inputs.
 
 use omega64lang_core::business_graph::{reference_slot, RawNode};
-use omega64lang_core::business_render::{check_body, BodyError, Part, ENTRY};
+use omega64lang_core::business_render::{check_program, BodyError, Part, ProgramError};
 use omega64lang_core::layout;
 use omega64mm0_core::{check_closed, input, Failure, Goal, Node, CLOSED, OPS};
 
@@ -12,23 +12,6 @@ fn input_error(role: &str, error: input::Error) -> String {
         input::Error::Syntax(line) => format!("business {role} syntax at line {line}"),
         input::Error::Limit => format!("business {role} exceeds the byte or row limit"),
     }
-}
-
-/// The caller supplies a separately pinned and reviewed program. Its entry
-/// locates the end of the trusted prefix. No candidate bytes select the split.
-// verus-boundary 3326fbf690914438fae1c1b547e844cb136e42139f38f16b42ce88056cb60f64 以唯一规范入口切分接收者参考文件，参考版本的来源由接收者固定。
-fn trusted_prefix(program: &[u8]) -> Result<&[u8], String> {
-    let mut offset = 0;
-    let mut entry = None;
-    for line in program.split_inclusive(|&byte| byte == b'\n') {
-        if line == ENTRY.as_slice() && (offset == 0 || entry.replace(offset).is_some()) {
-            return Err("trusted business program needs a nonempty prefix and one entry".into());
-        }
-        offset += line.len();
-    }
-    entry
-        .map(|offset| &program[..offset])
-        .ok_or_else(|| "trusted business program has no canonical entry".into())
 }
 
 // verus-boundary 314eabb7987422d1bbe0f72aa5821714342aa23fd7cca5152496463e87d800ec 从原图和目标组装冻结 K5 检查输入，沿已核验的边调用语言布局规则并报告首个失败。
@@ -82,13 +65,13 @@ fn check_targets(nodes: &[Node], goals: &[Goal]) -> Result<(), String> {
 /// Bind the supported Rust grammar to the original graph and independently
 /// check the requested closed observations. Prefix identity relies on the
 /// receiver's trust decision about the supplied reference program.
-// verus-boundary 6ebf839dd241a7874e470fdbb5af81358928c02850a32f1c64ce19094bf1b250 解析冻结输入、投影原始图和助记符、检查接收端前缀并格式化字节诊断。语句字节比较由已证 check_body 执行，目标由冻结 K5 核验。
-pub(super) fn check_business(
+// verus-boundary f4b6cf41696f75edf4dc998f0198934d54380121206d34aa81fab2585591bbfa 调用冻结解析器与 K5，投影图与助记符，格式化已证整文件检查的诊断。
+pub(super) fn check_business<'a>(
     source: &[u8],
     goals: &[u8],
-    rust: &[u8],
+    rust: &'a [u8],
     trusted: &[u8],
-) -> Result<(), String> {
+) -> Result<&'a [u8], String> {
     for (role, bytes) in [("source", source), ("goals", goals)] {
         std::str::from_utf8(bytes).map_err(|error| {
             format!(
@@ -111,20 +94,6 @@ pub(super) fn check_business(
         ));
     }
 
-    let prefix = trusted_prefix(trusted)?;
-    let head = &rust[..prefix.len().min(rust.len())];
-    let line_at = |end| 1 + head[..end].iter().filter(|&&b| b == b'\n').count();
-    if let Some(first) = super::first_difference(prefix, head) {
-        let line = line_at(first);
-        let reason = if first == head.len() {
-            "got EOF"
-        } else {
-            "mismatch"
-        };
-        return Err(format!(
-            "trusted business prefix: line {line}, byte {first}: {reason}"
-        ));
-    }
     let raw_nodes: Vec<_> = nodes
         .iter()
         .map(|node| RawNode {
@@ -136,26 +105,37 @@ pub(super) fn check_business(
         })
         .collect();
     let names = OPS.map(str::as_bytes);
-    check_body(&rust[head.len()..], &raw_nodes, &names).map_err(|error| match error {
-        BodyError::UnknownOpcode(row) => format!("business source row {row}: unknown opcode"),
-        BodyError::Bytes(error) => {
+    let line_at = |end| 1 + rust[..end].iter().filter(|&&b| b == b'\n').count();
+    let prefix = check_program(rust, trusted, &raw_nodes, &names).map_err(|error| match error {
+        ProgramError::MissingEntry => "trusted business program has no canonical entry".into(),
+        ProgramError::InvalidEntry => "trusted business program needs a nonempty prefix and one entry".into(),
+        ProgramError::Prefix(first) => {
+            let line = line_at(first);
+            let reason = if first == rust.len() { "got EOF" } else { "mismatch" };
+            format!("trusted business prefix: line {line}, byte {first}: {reason}")
+        }
+        ProgramError::Body(_, BodyError::UnknownOpcode(row)) => {
+            format!("business source row {row}: unknown opcode")
+        }
+        ProgramError::Body(split, BodyError::Bytes(error)) => {
             let (subject, line) = match error.part {
                 Part::Entry => ("business entry".to_owned(), 0),
                 Part::Row(row) => (format!("business Rust row {row}"), row + 1),
                 Part::End => ("business entry end".to_owned(), nodes.len() + 1),
                 Part::Trailing => ("business Rust trailing bytes".to_owned(), nodes.len() + 2),
             };
-            let at = head.len() + error.offset;
+            let at = split + error.offset;
             super::byte_mismatch(
                 &subject,
-                line_at(head.len()) + line,
+                line_at(split) + line,
                 at,
                 error.expected,
                 rust.get(at).copied()
             )
         }
     })?;
-    check_targets(&nodes, &goals)
+    check_targets(&nodes, &goals)?;
+    Ok(prefix)
 }
 
 // Reconstruct the actual runtime from the module used by verify.omega-core.
@@ -227,9 +207,8 @@ pub(super) fn bind_runtime(prefix: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-// verus-boundary 30db545e7279978f6c1401893f819b560b90a2d539fa55f371214008629fdf00 切分实际业务入口，依次检查机器源码到 Rust 前缀及 Rust 前缀到证明模块的绑定。
-pub(super) fn audit_runtime(program: &[u8]) -> Result<(), String> {
-    let prefix = trusted_prefix(program)?;
+// verus-boundary 5cebabb1b6ac083f3212cfee151c67849b67abe029df0b7f2766aefb4f040066 用整文件检查返回的同一段前缀核对机器源码与证明模块。
+pub(super) fn audit_runtime(prefix: &[u8]) -> Result<(), String> {
     super::machine::bind_machine(prefix)?;
     bind_runtime(prefix)
 }
