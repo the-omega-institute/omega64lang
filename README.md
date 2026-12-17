@@ -1,5 +1,23 @@
 # Omega64lang
 
+Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
+MM0 computation profile with a fixed board premise. The same parsed rows
+produce program.rs, native evidence, source map, MM0 and MM1. Compile program.rs
+with rustc and MM1 with mm0-rs compile -W -s. Use the [pinned kernel's tables](https://github.com/the-omega-institute/omega64mm0/blob/beb259655fe3ecd7259184fc938723ee43d8bd7c/spec/selectors.mm0).
+Step and hit share the six-lane borrow guard in the MM0 definitions.
+The compiler skips zero literal lanes and shortens borrow chains when the
+incoming borrow equals the subtrahend bit. References keep the original wires.
+All 33 operations support ground conversions. Referenced masks and shift distances
+have explicit link theorems. Arithmetic witnesses check the result digit and carry
+or borrow in the same MM0 column. MM0 and MM1 are capped at
+16 MiB each. Keep the original native closed checks for independent acceptance.
+
+When the left input of plus or minus refers to another plus or minus
+and the right input is literal, the compiler emits intermediate MM1
+conversions. This keeps the MM0 statements unchanged. The two-row
+MAX + 1 followed by subtraction of 1 takes 2,892,499 bytes of MM1.
+Check resource limits separately for longer chains.
+
 [中文](README.zh-CN.md) · [Example](tests/example.o64) · [Host guide](.chrono-harness/USAGE.md)
 
 Build with `sh verify.sh` and run the compiler with a fresh output path.

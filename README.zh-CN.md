@@ -1,5 +1,21 @@
 # Omega64lang
 
+## MM0 具体计算
+
+用 `target/release/omega64lang-cli --selectors INPUT ../omega64mm0/spec/selectors.mm0 NEW_DIR`
+从同一批节点生成 program.rs、接线、原生证书和选择器 MM0、MM1。用固定内核提交
+[beb2596](https://github.com/the-omega-institute/omega64mm0/tree/beb259655fe3ecd7259184fc938723ee43d8bd7c)
+的真值表。用 `rustc --edition=2021 NEW_DIR/program.rs -o NEW_DIR/native` 编译。
+消费者用 mm0-rs compile -W -s 和独立的 Rust、C 检查器核对。每条声明沿用相同
+的全 ok 前提。输出决定目标的比较方向。step 和 hit 的六通道判断由 MM0 借位表给出。
+字面量为零时省去对应通道的加减，源程序引用仍按前行接线。此入口支持全部 33 种操作的具体转换。
+掩码与移位距离可引用前行。MM0 同列核验结果位和进借位，Rust 另行重建并绑定每步。两份文本各限 16 MiB。
+不支持的输入直接失败。完整原生闭合验收仍使用下面的原始路径。该提交仅供候选联调。
+
+当加减法左端引用另一条加减法且右端为字面量时，编译器在 MM1 中分步证明进借位。
+MM0 声明保持不变。MAX 加 1 后将结果减 1 的两行样例生成 2,892,499 字节的 MM1。
+更长的依赖链仍需单独验证资源上限。
+
 [English](README.md) · [示例](tests/example.o64) · [模板命令](.chrono-harness/USAGE.md)
 
 用 `sh verify.sh` 构建。将[内核](https://github.com/the-omega-institute/omega64mm0)放在同级目录，运行
@@ -10,7 +26,7 @@ target/release/omega64lang-cli tests/example.o64 ../omega64mm0/spec/genesis.mm0 
 
 每行一条指令，助记符后跟三个操作数。支持十进制、0x 十六进制和从零编号的前行引用，例如 `$0`。井号开始注释。程序限制 512 KiB 和 4096 条指令。输出目录必须尚不存在，失败时不使用任何残留产物。
 
-编译器一次解析所有节点。输入不可为空。空白、注释、前导零和同值十六进制字面量不影响原生证书。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/7c9ba32dce394837b7baa8e90f552ea255fc823a/spec/judgments.md#L80)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，五份产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
+编译器一次解析所有节点。输入不可为空。空白、注释、前导零和同值十六进制字面量不影响原生证书。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/beb259655fe3ecd7259184fc938723ee43d8bd7c/spec/judgments.md#primitive-relations)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，五份产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
 
 ## 有序轨迹
 
