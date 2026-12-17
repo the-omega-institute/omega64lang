@@ -153,9 +153,17 @@ fn render(rows: &[Row], genesis: &str, selectors: bool) -> Result<Files, String>
             Layout::Word => "word64",
         };
         f.nodes += &format!(
-            "{i} {} {name} {view} {} {} {} {} {x} {y} {z} {out}\n",
+            "{i} {} {name} {view} {} {} {} {} {x} {y} {z} {out}",
             row.line, n.refs, n.x, n.y, n.z
         );
+        if name == "tick" {
+            let (mut a, mut b) = (x, y);
+            while b != 0 {
+                (a, b) = (b, a % b);
+                f.nodes += &format!(" {b}");
+            }
+        }
+        f.nodes.push('\n');
         if !selectors {
             let obs = format!(
                 "observe {} {} {} {}",
@@ -570,6 +578,18 @@ mod tests {
         assert_eq!(
             records.nodes.lines().last().unwrap(),
             "6 7 count word64 1 5 0 0 1 0 0 1"
+        );
+    }
+
+    #[test]
+    fn tick_nodes_include_every_euclidean_remainder() {
+        let records = compile("plus 54 1 0\ntick $0 34 0\ntick 64 8 0\ntick 0 3 0", "").unwrap();
+        assert_eq!(
+            records.nodes,
+            "0 1 plus word64 0 54 1 0 54 1 0 55\n\
+             1 2 tick word64 1 0 34 0 55 34 0 8 21 13 8 5 3 2 1 0\n\
+             2 3 tick word64 0 64 8 0 64 8 0 1 0\n\
+             3 4 tick word64 0 0 3 0 0 3 0 1 0\n"
         );
     }
 

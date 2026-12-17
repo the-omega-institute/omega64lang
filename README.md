@@ -120,8 +120,12 @@ debit. The receiver must reconstruct sources, goals and index independently
 from its own state and ordered rules, including failed guards and termination.
 
 Read program.nodes as whitespace-separated records in output order. The
-columns are zero-based ordinal, one-based source line, operation, result
+first twelve fields are zero-based ordinal, one-based source line, operation, result
 view, reference bits, three raw operands, three resolved operands and result.
+Only `tick` appends one ordinary remainder per step. Start with the two
+resolved operands. For each remainder r, check b > 0 and r = a mod b,
+then replace (a,b) by (b,r). Require exactly the reported number of steps
+and a final zero. For (55,34) the suffix is `21 13 8 5 3 2 1 0`.
 Bits 0 to 2 mark the corresponding raw slots as earlier ordinals. A cell
 address (cell6) and a board bit are distinct. Matrix operations use matrix64
 in row-major order. A plane or no11 produces a board64 predicate. Count
