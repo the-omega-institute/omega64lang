@@ -4,7 +4,7 @@
 
 用 `target/release/omega64lang-cli --selectors INPUT ../omega64mm0/spec/selectors.mm0 NEW_DIR`
 从同一批节点生成 program.rs、接线、原生证书和选择器 MM0、MM1。用固定内核提交
-[f06ce70](https://github.com/the-omega-institute/omega64mm0/tree/f06ce70dc3aa76b5e112c41b8e6f883a9f073473)
+[a1906f9](https://github.com/the-omega-institute/omega64mm0/tree/a1906f91ade4abe950cded4ed49df94bda6ad1fc)
 的真值表。用 `rustc --edition=2021 NEW_DIR/program.rs -o NEW_DIR/native` 编译。
 消费者用 mm0-rs compile -W -s 和独立的 Rust、C 检查器核对。每条声明沿用相同
 的全 ok 前提。输出决定目标的比较方向。step 和 hit 的六通道判断由 MM0 借位表给出。
