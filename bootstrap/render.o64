@@ -61,6 +61,15 @@ fn conditional dst rows normal paired proof | at obs x result slot :
 fn publish prefix ext data | name :
   buf >name name prefix cat name ext cat name data save data 0 cut 0
 ;
+# The first twelve fields already bind x, y and the tick count.
+# Append the ordinary Euclidean remainders, including the final zero.
+fn clock_steps nodes a b | r :
+  loop
+    b 0 eq if break end
+    a b rem >r nodes r append_word drop
+    b >a r >b
+  end 0
+;
 fn render src prefix names | rows views nodes words rust spec proof at i name k normal paired :
   src names parse >rows view_names >views
   buf >nodes buf >words buf >rust rust 1 machine drop rust `fn main(){` output_line drop
@@ -73,6 +82,9 @@ fn render src prefix names | rows views nodes words rust spec proof at i name k 
       k 5 lt if words rows at k plus get little drop end
       k if nodes rows at k plus get append_word drop end
       k 1 plus >k
+    end
+    rows at get 14 eq if
+      nodes rows at 5 plus get rows at 6 plus get clock_steps drop
     end nodes nl drop
     words rows at 5 plus get rows at 8 plus get xor little drop
     rust i name rows at rust_row drop at 11 plus >at
