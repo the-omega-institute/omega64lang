@@ -1,5 +1,6 @@
 //! Validate a closed business translation against receiver-selected inputs.
 
+use omega64lang_core::audit_rules::single_annotation;
 use omega64lang_core::business_graph::{reference_slot, RawNode};
 use omega64lang_core::business_render::{check_program, BodyError, Part, ProgramError};
 use omega64lang_core::layout;
@@ -141,26 +142,35 @@ pub(super) fn check_business<'a>(
 // Reconstruct the actual runtime from the module used by verify.omega-core.
 // Keep the executable text verbatim. Only ghost annotations are removable.
 // The one external print is fixed explicitly and lies outside the proof.
-// verus-boundary 9e8b516acc07d87b66867cdac09d5fc82bdc7670dab5cb6d6d01074803a7c399 读取 Verus 已登记模块的文本，识别单行注解、固定外部打印语句和行守卫。字符串解析及注解提取需独立复核。
+// verus-boundary 8acb8832f18d0568db2bcd512e1c5cba3d1d3f7d2911997a10c6bde6dc518c3c 读取 Verus 已登记模块的文本，识别单行注解、固定外部打印语句和行守卫。字符串解析及注解提取需独立复核。
 pub(super) fn proved_prefix() -> Result<String, &'static str> {
-    let proof = include_str!("../../crates/omega64lang-core/src/native_proof.rs");
-    let (_, body) = proof
-        .split_once("// Generated runtime starts here.\n")
-        .ok_or("missing runtime start")?;
-    let (body, _) = body
-        .split_once("// End of generated runtime.\n")
-        .ok_or("missing runtime end")?;
+    extract_prefix(include_str!("../../crates/omega64lang-core/src/native_proof.rs"))
+}
+
+// verus-boundary 306070d6f8e821da9ea1145423b2d0e228b8ba1aa43bed32c10a9edd89d01fdc 解析证明模块的标记和行格式，核对固定打印与守卫。单行注解边界由已证 single_annotation 检查，源码切分仍为外部前提。
+pub(super) fn extract_prefix(proof: &str) -> Result<String, &'static str> {
+    const START: &str = "// Generated runtime starts here.\n";
+    const END: &str = "// End of generated runtime.\n";
+    let (before, rest) = proof.split_once(START).ok_or("missing runtime start")?;
+    let (body, after) = rest.split_once(END).ok_or("missing runtime end")?;
+    if (!before.is_empty() && !before.ends_with('\n')) || !body.ends_with('\n')
+        || before.contains(END) || rest.contains(START) || after.contains(END)
+    {
+        return Err("ambiguous runtime markers");
+    }
     let mut prefix =
         String::from("#![allow(unused_mut,unused_variables,unused_assignments,dead_code)]\n");
     let mut lines = body.lines();
     let mut printed = false;
     while let Some(line) = lines.next() {
-        if line.starts_with("#[cfg_attr(verus_keep_ghost, verus_spec(") && line.ends_with("))]") {
+        if line.starts_with("#[cfg_attr(verus_keep_ghost, verus_spec(") && line.ends_with("))]")
+            && single_annotation(&line.as_bytes()[1..], b'[', b']')
+        {
             continue;
         }
         if line == "#[cfg(verus_keep_ghost)]" {
             let ghost = lines.next().ok_or("missing proof")?;
-            if !ghost.starts_with("proof! {") || !ghost.ends_with('}') {
+            if !ghost.starts_with("proof! {") || !single_annotation(&ghost.as_bytes()[7..], b'{', b'}') {
                 return Err("unrecognized proof annotation");
             }
             continue;

@@ -540,6 +540,34 @@ fn business_reports_the_earliest_rust_mismatch() {
 }
 
 #[test]
+fn annotation_extent_rejects_hidden_or_early_delimiters() {
+    use omega64lang_core::audit_rules::single_annotation;
+    for text in ["{}", "{ if p { x } else { y } }"] {
+        assert!(single_annotation(text.as_bytes(), b'{', b'}'));
+    }
+    for text in ["", "{", "}{", "{}{}", "{}}", "{ { }", "{ // }", "{ /* }", "{ \"}\" }", "{ '\\n' }"] {
+        assert!(!single_annotation(text.as_bytes(), b'{', b'}'), "{text}");
+    }
+    assert!(single_annotation(b"[outer[inner]]", b'[', b']'));
+    assert!(!single_annotation(b"[one][two]", b'[', b']'));
+}
+
+#[test]
+fn annotation_erasure_cannot_discard_a_second_statement() {
+    let proof = include_str!("../../crates/omega64lang-core/src/native_proof.rs");
+    for (before, after) in [
+        ("// Generated runtime starts here.\n", "// Generated runtime starts here.\n// Generated runtime starts here.\n"),
+        ("// End of generated runtime.\n", "// End of generated runtime.\n// End of generated runtime.\n"),
+        ("proof! { snapshot initial = r0 }", "proof! { snapshot initial = r0 } let r0=0u64; {}"),
+        (", ))]\nfn not(", ", ))] fn extra() {} #[cfg_attr(verus_keep_ghost, verus_spec())]\nfn not("),
+    ] {
+        let changed = proof.replacen(before, after, 1);
+        assert_ne!(proof, changed);
+        assert!(super::business::extract_prefix(&changed).is_err(), "{after}");
+    }
+}
+
+#[test]
 fn rejects_a_shared_runtime_error_even_when_both_programs_match() {
     let prefix = super::business::proved_prefix().unwrap();
     super::business::bind_runtime(prefix.as_bytes()).unwrap();
