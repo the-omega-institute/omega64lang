@@ -4,7 +4,7 @@
 mod oracle_execution;
 mod selector;
 use omega64lang_core::{
-    admissible, bind, changes, charge, decide, layout, number, Decision, Layout,
+    admissible, bind, changes, charge, decide, layout, number, operand_number, Decision, Layout,
 };
 use omega64mm0_core::{eval, Node, CLOSED, OPS};
 use std::{fs, path::Path};
@@ -43,14 +43,7 @@ fn parse(src: &str) -> Result<Vec<Row>, String> {
         for k in 0..3 {
             let bad = || format!("invalid operand {} on line {line}", k + 1);
             let tok = tokens.next().ok_or_else(bad)?;
-            let (digits, base, edge) = if let Some(s) = tok.strip_prefix('$') {
-                (s, 10, true)
-            } else if let Some(s) = tok.strip_prefix("0x") {
-                (s, 16, false)
-            } else {
-                (tok, 10, false)
-            };
-            let raw = number(digits.as_bytes(), base).ok_or_else(bad)?;
+            let (edge, raw) = operand_number(tok.as_bytes()).map_err(|_| bad())?;
             let value = bind(&outputs, line, raw, edge).ok_or_else(bad)?;
             if !admissible(op, k as u64, value, edge) {
                 return Err(bad());

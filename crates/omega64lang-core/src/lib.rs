@@ -293,43 +293,284 @@ pub fn layout(
     Ok(view)
 }
 
-/// A decimal or hexadecimal digit extends a word only if the whole value fits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumberError {
+    Base,
+    Empty,
+    Digit(usize),
+    Overflow(usize),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_bound, lemma_small_mod};
+use vstd::arithmetic::mul::lemma_mul_inequality;
+
+pub open spec fn ascii_digit(word: u64) -> u64 {
+    if 48 <= word <= 57 { (word - 48) as u64 }
+    else if 65 <= word <= 70 { (word - 55) as u64 }
+    else if 97 <= word <= 102 { (word - 87) as u64 }
+    else { 16 }
+}
+
+pub open spec fn supported_radix(base: u64) -> bool {
+    base == 10 || base == 16
+}
+
+/// Unbounded value of the processed prefix of the digit string.
+pub open spec fn numeral(s: Seq<u8>, start: int, stop: int, base: u64) -> int
+    decreases stop - start,
+{
+    if stop <= start { 0 }
+    else { numeral(s, start, stop - 1, base) * base + ascii_digit(s[stop - 1] as u64) }
+}
+
+pub open spec fn digits_in_base(s: Seq<u8>, start: int, stop: int, base: u64) -> bool {
+    forall |j: int| start <= j < stop ==> ascii_digit((#[trigger] s[j]) as u64) < base
+}
+
+pub open spec fn number_valid(s: Seq<u8>, start: usize, base: u64) -> bool {
+    &&& supported_radix(base)
+    &&& start < s.len()
+    &&& digits_in_base(s, start as int, s.len() as int, base)
+    &&& numeral(s, start as int, s.len() as int, base) <= u64::MAX
+}
+
+pub open spec fn number_outcome(
+    s: Seq<u8>, start: usize, base: u64, out: Result<u64, NumberError>,
+) -> bool {
+    &&& out.is_ok() == number_valid(s, start, base)
+    &&& match out {
+        Ok(word) => word as int == numeral(s, start as int, s.len() as int, base),
+        Err(NumberError::Base) => !supported_radix(base),
+        Err(NumberError::Empty) => supported_radix(base) && start >= s.len(),
+        Err(NumberError::Digit(i)) => {
+            &&& supported_radix(base) && start <= i < s.len()
+            &&& digits_in_base(s, start as int, i as int, base)
+            &&& numeral(s, start as int, i as int, base) <= u64::MAX
+            &&& ascii_digit(s[i as int] as u64) >= base
+        },
+        Err(NumberError::Overflow(i)) => {
+            &&& supported_radix(base) && start <= i < s.len()
+            &&& digits_in_base(s, start as int, i as int + 1, base)
+            &&& numeral(s, start as int, i as int, base) <= u64::MAX
+            &&& numeral(s, start as int, i as int + 1, base) > u64::MAX
+        },
+    }
+}
+
+pub open spec fn number_reads(length: int, start: int, out: Result<u64, NumberError>) -> int {
+    match out {
+        Ok(_) => length - start,
+        Err(NumberError::Digit(i)) | Err(NumberError::Overflow(i)) => i as int - start + 1,
+        _ => 0,
+    }
+}
+
+pub open spec fn number_loop_entries(length: int, start: int, out: Result<u64, NumberError>) -> int {
+    number_reads(length, start, out) + if out.is_ok() { 1int } else { 0int }
+}
+
+/// Prefix values cannot decrease. Thus a fitting prefix certifies every
+/// earlier intermediate value, and overflow cannot be repaired by a suffix.
+pub proof fn numeral_monotone(s: Seq<u8>, start: int, i: int, j: int, base: u64)
+    requires 0 <= start <= i <= j <= s.len(), supported_radix(base),
+    ensures 0 <= numeral(s, start, i, base) <= numeral(s, start, j, base),
+    decreases j - start,
+{
+    if j > start {
+        let prev = numeral(s, start, j - 1, base);
+        if i == j {
+            numeral_monotone(s, start, j - 1, j - 1, base);
+        } else {
+            numeral_monotone(s, start, i, j - 1, base);
+        }
+        assert(prev * base >= prev) by(nonlinear_arith) requires prev >= 0, base >= 1;
+        assert(numeral(s, start, j, base) >= prev);
+    }
+}
+
+proof fn threshold(old: u64, base: u64, digit: u64)
+    requires supported_radix(base), digit < base,
+    ensures
+        (old as int <= (u64::MAX as int - digit as int) / (base as int))
+        == (old as int * base + digit <= u64::MAX),
+{
+    let room = u64::MAX as int - digit as int;
+    let divisor = base as int;
+    let q = room / divisor;
+    lemma_fundamental_div_mod(room, divisor);
+    lemma_mod_bound(room, divisor);
+    if old as int <= q {
+        lemma_mul_inequality(old as int, q, divisor);
+    } else {
+        lemma_mul_inequality(q + 1, old as int, divisor);
+        assert((q + 1) * divisor == q * divisor + divisor) by(nonlinear_arith);
+    }
+}
+
+/// Match the numeric operations of words.o64 against the very word rules
+/// the independent procedure replay uses. The source test pins their order.
+fn number_word_step(old: u64, base: u64, digit: u64) -> (out: Option<u64>)
+    requires supported_radix(base), digit < base,
+    ensures
+        out.is_some() == (old as int * base + digit <= u64::MAX),
+        out.is_some() ==> out.unwrap() as int == old as int * base + digit,
+{
+    use crate::audit_rules::word_binary;
+    let room = word_binary(1, u64::MAX, digit).unwrap();
+    let bound = word_binary(3, room, base).unwrap();
+    let overflow = word_binary(11, bound, old).unwrap();
+    proof {
+        lemma_small_mod((u64::MAX as int - digit as int) as nat, 0x10000000000000000nat);
+        assert(room as int == u64::MAX as int - digit as int);
+        threshold(old, base, digit);
+    }
+    if overflow != 0 {
+        return None;
+    }
+    let product = word_binary(2, old, base).unwrap();
+    let sum = word_binary(0, product, digit).unwrap();
+    proof {
+        lemma_small_mod((old as int * base) as nat, 0x10000000000000000nat);
+        assert(product as int == old as int * base);
+        lemma_small_mod((product as int + digit) as nat, 0x10000000000000000nat);
+    }
+    Some(sum)
+}
+
+pub open spec fn operand_prefix(s: Seq<u8>) -> (bool, usize, u64) {
+    if s.len() >= 2 && s[0] == 48 && s[1] == 120 { (false, 2, 16) }
+    else if s.len() != 0 && s[0] == 36 { (true, 1, 10) }
+    else { (false, 0, 10) }
+}
+
+} // verus!
+
+/// Match the digit primitive in words.o64, including its non-digit sentinel.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(d => ensures d == ascii_digit(word),))]
+fn word_digit(word: u64) -> u64 {
+    match word {
+        48..=57 => word - 48,
+        65..=70 => word - 55,
+        97..=102 => word - 87,
+        _ => 16,
+    }
+}
+
+/// The guard in words.o64 runs before either word operation can wrap.
+#[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r.is_some() ==> (base==10 || base==16) && digit<base &&
-        r.unwrap() as int == old_value as int * base as int + digit as int,
+    ensures r.is_some() == (supported_radix(base) && digit < base
+        && old_value as int * base + digit <= u64::MAX),
+        r.is_some() ==> r.unwrap() as int == old_value as int * base + digit,
 ))]
 pub fn append(old_value: u64, base: u64, digit: u64) -> Option<u64> {
     if (base != 10 && base != 16) || digit >= base {
         return None;
     }
-    old_value.checked_mul(base)?.checked_add(digit)
+    #[cfg(verus_keep_ghost)]
+    proof! { threshold(old_value, base, digit); }
+    if old_value > (u64::MAX - digit) / base {
+        return None;
+    }
+    Some(old_value * base + digit)
+}
+
+/// Numeric scan of words.o64 with the error cursor in the original token.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures number_outcome(s@, start, base, r),
+        0 <= number_reads(s.len() as int, start as int, r) <= s.len(),
+        start <= s.len() ==> number_reads(s.len() as int, start as int, r)
+            <= s.len() as int - start as int,
+        0 <= number_loop_entries(s.len() as int, start as int, r) <= s.len() as int + 1,
+))]
+pub fn number_from(s: &[u8], start: usize, base: u64) -> Result<u64, NumberError> {
+    if base != 10 && base != 16 {
+        return Err(NumberError::Base);
+    }
+    if start >= s.len() {
+        return Err(NumberError::Empty);
+    }
+    let mut i = start;
+    let mut value = 0;
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof_decl! { let ghost mut reads = 0int; }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant start <= i <= s.len(), supported_radix(base),
+            reads == i as int - start as int,
+            value as int == numeral(s@, start as int, i as int, base),
+            digits_in_base(s@, start as int, i as int, base),
+        decreases s.len() - i,
+    ))]
+    while i != s.len() {
+        let digit = word_digit(u64::from(s[i]));
+        #[cfg(verus_keep_ghost)]
+        proof! { reads = reads + 1; }
+        if digit >= base {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(reads == number_loop_entries(s.len() as int, start as int, Err(NumberError::Digit(i))));
+            }
+            return Err(NumberError::Digit(i));
+        }
+        if let Some(next) = append(value, base, digit) {
+            value = next;
+        } else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                numeral_monotone(s@, start as int, i as int + 1, s.len() as int, base);
+                assert(reads == number_loop_entries(s.len() as int, start as int, Err(NumberError::Overflow(i))));
+            }
+            return Err(NumberError::Overflow(i));
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(reads + 1 == number_loop_entries(s.len() as int, start as int, Ok(value)));
+    }
+    Ok(value)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r.is_some() ==> s.len()>0 && (base==10 || base==16),
+    ensures r.is_some() == number_valid(s@, 0, base),
+        r.is_some() ==> r.unwrap() as int == numeral(s@, 0, s.len() as int, base),
 ))]
 pub fn number(s: &[u8], base: u64) -> Option<u64> {
-    if s.len() == 0 {
-        return None;
+    match number_from(s, 0, base) {
+        Ok(word) => Some(word),
+        Err(_) => None,
     }
-    let mut i = 0;
-    let mut v = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i<=s.len(), i>0 ==> base==10 || base==16,
-        decreases s.len()-i,
-    ))]
-    while i < s.len() {
-        let b = s[i];
-        let d = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => 10 + b - b'a',
-            b'A'..=b'F' => 10 + b - b'A',
-            _ => return None,
-        };
-        v = append(v, base, d as u64)?;
-        i += 1;
+}
+
+/// Classify the original business token before consuming its digit suffix.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures ({
+        let (edge, start, radix) = operand_prefix(token@);
+        &&& r.is_ok() == number_valid(token@, start, radix)
+        &&& match r {
+            Ok((actual_edge, word)) => actual_edge == edge
+                && number_outcome(token@, start, radix, Ok(word)),
+            Err(error) => number_outcome(token@, start, radix, Err(error)),
+        }
+    }),
+))]
+pub fn operand_number(token: &[u8]) -> Result<(bool, u64), NumberError> {
+    let edge = !token.is_empty() && token[0] == b'$';
+    let (start, base) = if token.len() >= 2 && token[0] == b'0' && token[1] == b'x' {
+        (2, 16)
+    } else {
+        (if edge { 1 } else { 0 }, 10)
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! { assert((edge, start, base) == operand_prefix(token@)); }
+    match number_from(token, start, base) {
+        Ok(word) => Ok((edge, word)),
+        Err(error) => Err(error),
     }
-    Some(v)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(mask =>
