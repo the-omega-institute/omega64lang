@@ -1,7 +1,7 @@
 use super::source::{self, Function, Kind, PRIMITIVES};
 use omega64lang_core::business_bounds::{
     COMPILER_FUEL, FUEL_FIXED, FUEL_PER_PHYSICAL_LINE, FUEL_PER_ROW, FUEL_PER_SOURCE_BYTE,
-    MACHINE_FUEL_BOUND,
+    MACHINE_FUEL_BOUND, ordinary_front_line_visits,
 };
 use std::collections::BTreeMap;
 
@@ -161,7 +161,8 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     let conditional_row = conditional(1) - conditional(0);
     let render_row = render(1) - render(0);
 
-    // line_end and the outer fields loop each visit at most bytes + lines.
+    // ordinary_front_line_visits bounds line_end and the outer fields
+    // loop by bytes + lines for a complete scan.
     // The inner fields loop visits at most bytes + four tokens per row.
     // number consumes at most the source bytes plus three closing visits
     // per row. The two render loops each have one final guard visit.
@@ -385,4 +386,129 @@ fn publication_fuel_matches_native_runtime() {
     ] {
         assert!(target.contains(binding), "{binding}");
     }
+}
+
+fn replay_front(compiler: &str, input: &str, fuel: usize) -> Result<(usize, usize, usize, usize), String> {
+    let original = Meter::parse(compiler);
+    let start = original.functions.last().unwrap().pos;
+    let setup = if input.contains('\x0c') {
+        let mut init = String::from("buf >src");
+        for byte in input.bytes() {
+            init.push_str(&format!(" src {byte} push"));
+        }
+        init
+    } else {
+        format!("@{input}@ >src")
+    };
+    let source =
+        format!("{}fn main | src : {setup} src op_names parse drop 0 ;\n", &compiler[..start]);
+    let meter = Meter::parse(&source);
+    let run = super::replay::replay(&meter.functions, source.as_bytes(), fuel)?;
+    let visits = |name: &str| {
+        let function = &meter.functions[meter.indices[name]];
+        let mut loops = function.code.iter().filter(|i| matches!(i.kind, Kind::Loop));
+        let offset = loops.next().unwrap().pos;
+        assert!(loops.next().is_none());
+        run.stats.loop_visits.get(&offset).copied().unwrap_or(0)
+    };
+    let mut fields = meter.functions[meter.indices["fields_of"]].code.iter()
+        .filter(|i| matches!(i.kind, Kind::Loop))
+        .map(|i| run.stats.loop_visits.get(&i.pos).copied().unwrap_or(0));
+    let (outer, inner) = (fields.next().unwrap(), fields.next().unwrap());
+    assert!(fields.next().is_none());
+    Ok((visits("parse"), visits("line_end"), outer, inner))
+}
+
+#[test]
+fn ordinary_front_line_proof_matches_compiler_control() {
+    let meter = Meter::new();
+    let tokens = |name: &str| {
+        let index = meter.indices[name];
+        meter.bytes[meter.functions[index].pos..meter.functions[index + 1].pos]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .flat_map(str::split_ascii_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(tokens("not"), "fn not a | : a 0 eq ;");
+    assert_eq!(
+        tokens("line_end"),
+        "fn line_end src i | : loop i src len eq if break end src i get 10 eq if break end i 1 plus >i end i ;",
+    );
+    assert_eq!(tokens("space"), "fn space x | : x 32 eq x 9 eq or x 10 eq or x 13 eq or ;");
+    assert_eq!(
+        tokens("fields_of"),
+        concat!(
+            "fn fields_of src i stop comments | fields b start : buf >fields ",
+            "loop i stop eq if break end src i get >b b 35 eq comments meet if break end ",
+            "b space b 12 eq or if i 1 plus >i else i >start loop i stop eq if break end ",
+            "src i get >b b space b 12 eq or b 35 eq comments meet or if break end i 1 plus >i end ",
+            "fields src start i start minus slice push fields len 5 eq if break end end end fields ;",
+        )
+    );
+    assert_eq!(
+        tokens("parse"),
+        concat!(
+            "fn parse src names | rows i line stop fields : buf >rows ",
+            "loop i src len lt not if break end line 1 plus >line src i line_end >stop ",
+            "src i stop 1 fields_of >fields fields len if fields rows names line parse_row drop end ",
+            "stop 1 plus >i end rows len not if `empty program` fail end rows ;",
+        )
+    );
+}
+
+#[test]
+fn ordinary_front_accounts_for_the_eof_guard() {
+    let quota_rows = "plus 0 0 0\n".repeat(4096);
+    for (input, lines) in [
+        ("plus 0 0 0", 1),
+        ("plus 0 0 0\n", 1),
+        ("# first\n  \t\x0c\r\nplus\t  0 0 0#last", 3),
+        ("\n# first\nplus 0 0 0\r\n# final", 4),
+        ("plus 0 0 0\n\n", 2),
+        (quota_rows.as_str(), 4096),
+    ] {
+        let expected = ordinary_front_line_visits(input.as_bytes());
+        assert_eq!(expected.lines, lines);
+        assert_eq!(expected.first_bad_width, None);
+        assert_eq!(expected.rows, if input == quota_rows { 4096 } else { 1 });
+        assert_eq!(expected.tokens, 4 * expected.rows);
+        assert!(expected.inner <= input.len() + 4 * expected.rows);
+        assert_eq!(expected.parse, lines + 1);
+        assert_eq!(expected.line_end, input.len() + usize::from(!input.ends_with('\n')));
+        assert_eq!(
+            replay_front(COMPILER, input, COMPILER_FUEL as usize).unwrap(),
+            (expected.parse, expected.line_end, expected.outer, expected.inner)
+        );
+        println!("{} bytes, {lines} lines, parse {}, line_end {}", input.len(), expected.parse, expected.line_end);
+    }
+}
+
+#[test]
+fn ordinary_front_meter_detects_a_changed_cursor_and_preserves_first_error() {
+    let input = "plus 0 0 0\n";
+    let changed = COMPILER.replacen(
+        "src i get 10 eq if break end i 1 plus >i",
+        "src i get 10 eq if break end i 2 plus >i",
+        1,
+    );
+    let expected = ordinary_front_line_visits(input.as_bytes());
+    let (parse, line_end, _, _) = replay_front(&changed, input, COMPILER_FUEL as usize).unwrap();
+    assert_eq!(parse, expected.parse);
+    assert_eq!(line_end, 6);
+    assert_ne!(line_end, expected.line_end);
+
+    let extra = ordinary_front_line_visits(b"plus 0 0 0 1 2");
+    assert_eq!((extra.outer, extra.inner, extra.tokens), (9, 13, 5));
+    assert_eq!(extra.first_bad_width, Some(1));
+    let short = ordinary_front_line_visits(b"# header\nplus 1\nplus 0 0 0 1");
+    assert_eq!(short.first_bad_width, Some(2));
+    let error = replay_front(COMPILER, "plus 0 0 0 1 2", COMPILER_FUEL as usize).unwrap_err();
+    assert!(error.ends_with("extra operand 4 on line 1"), "{error}");
+
+    let invalid = "# heading\n\nplus 18446744073709551616 0 0\nunknown";
+    let error = replay_front(COMPILER, invalid, COMPILER_FUEL as usize).unwrap_err();
+    assert!(error.ends_with("invalid operand 1 on line 3"), "{error}");
+    println!("{error}");
 }

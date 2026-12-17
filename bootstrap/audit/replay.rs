@@ -29,6 +29,8 @@ pub struct Stats {
     pub peak_cells: usize,
     pub buffers: usize,
     pub charged_cells: usize,
+    #[cfg(test)]
+    pub loop_visits: BTreeMap<usize, usize>,
 }
 
 pub struct Run {
@@ -130,7 +132,7 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary d65192e22a423dfed33acda657f219844993b903aa52d6cfbddf8c45cc7ef878 解码已解析的指令，把 K5 跟踪返回的布尔值和宿主效果接到已证的 PC、栈与燃料更新。
+    // verus-boundary 61fad10a86917f9e39879f8499f72b2195480212a3be229acf4df917f8a262c7 解码已解析的指令，把 K5 跟踪返回的布尔值和宿主效果接到已证的 PC、栈与燃料更新。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -155,7 +157,13 @@ impl Interpreter<'_> {
                     ReplayControl::Move(PcMove::Backward(destination)), "invalid control target",
                 ),
                 Kind::End(None) => (ReplayControl::Move(PcMove::Next), "invalid control target"),
-                Kind::Loop => (ReplayControl::Loop, "invalid control target"),
+                Kind::Loop => {
+                    #[cfg(test)]
+                    {
+                        *self.stats.loop_visits.entry(instruction.pos).or_default() += 1;
+                    }
+                    (ReplayControl::Loop, "invalid control target")
+                }
                 Kind::Return | Kind::Finish => {
                     (ReplayControl::Return, "invalid control target")
                 }
