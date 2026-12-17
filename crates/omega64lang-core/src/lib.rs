@@ -9,6 +9,7 @@ pub mod execute;
 
 pub mod audit_rules;
 mod bounds;
+pub mod division_proof;
 pub use bounds::charge;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
