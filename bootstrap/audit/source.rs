@@ -276,7 +276,7 @@ fn require_depth(pos: usize, depth: usize, expected: usize) -> Result<()> {
     }
 }
 
-// verus-boundary 8408e5dca5552c58ba3b0e417928541f4a263375be443a916ef65ff0990c64da 将词解码为带源码偏移的 VM 指令，两种字面量均绑定原始载荷字节范围。Rust 解析控制流，Verus 栈规则检查入栈、出栈及边界深度。
+// verus-boundary 58b5b3c0e260bc2d941c7597c1421c7037ca7fe474c7e79bcafbee075ba0c418 将词解码为带源码偏移的 VM 指令，十进制字交给已证扫描器。Rust 保留文本载荷范围及控制流，调用已证栈规则检查深度。
 fn body(
     lexer: &mut Lexer<'_>,
     vars: &BTreeMap<&str, usize>,
@@ -384,7 +384,8 @@ fn body(
                 1,
             ),
             _ if word.bytes().all(|b| b.is_ascii_digit()) => (
-                Kind::Push(word.parse().map_err(|_| at(pos, "literal exceeds u64"))?),
+                Kind::Push(omega64lang_core::number(word.as_bytes(), 10)
+                    .ok_or_else(|| at(pos, "literal exceeds u64"))?),
                 0,
                 1,
             ),

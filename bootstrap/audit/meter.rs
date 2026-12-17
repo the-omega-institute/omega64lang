@@ -49,6 +49,16 @@ impl<'a> Meter<'a> {
         Self { bytes, functions, indices }
     }
 
+    fn tokens(&self, name: &str) -> String {
+        let index = self.indices[name];
+        self.bytes[self.functions[index].pos..self.functions[index + 1].pos]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .flat_map(str::split_ascii_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     // Sum both branches. A supplied bound counts entries to each lexical
     // loop, including an exiting guard. Omitted costs are accounted separately.
     fn cost(&self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>) -> u64 {
@@ -422,15 +432,7 @@ fn replay_front(compiler: &str, input: &str, fuel: usize) -> Result<(usize, usiz
 #[test]
 fn ordinary_front_line_proof_matches_compiler_control() {
     let meter = Meter::new();
-    let tokens = |name: &str| {
-        let index = meter.indices[name];
-        meter.bytes[meter.functions[index].pos..meter.functions[index + 1].pos]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .flat_map(str::split_ascii_whitespace)
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
+    let tokens = |name| meter.tokens(name);
     assert_eq!(tokens("not"), "fn not a | : a 0 eq ;");
     assert_eq!(
         tokens("line_end"),
@@ -511,4 +513,106 @@ fn ordinary_front_meter_detects_a_changed_cursor_and_preserves_first_error() {
     let error = replay_front(COMPILER, invalid, COMPILER_FUEL as usize).unwrap_err();
     assert!(error.ends_with("invalid operand 1 on line 3"), "{error}");
     println!("{error}");
+}
+
+fn replay_number(compiler: &str, input: &[u8], start: usize, base: u64)
+    -> Result<(u64, usize), String>
+{
+    let original = Meter::parse(compiler);
+    let main = original.functions.last().unwrap().pos;
+    let mut setup = String::from("buf >token");
+    for byte in input {
+        setup.push_str(&format!(" token {byte} push"));
+    }
+    let source = format!(
+        "{}fn main | token out : {setup} buf >out out token {start} {base} `numeric failure` number num `program.rs` out save 0 ;\n",
+        &compiler[..main],
+    );
+    let meter = Meter::parse(&source);
+    let result = super::replay::replay(&meter.functions, source.as_bytes(), COMPILER_FUEL as usize)?;
+    let number = &meter.functions[meter.indices["number"]];
+    let loop_pos = number.code.iter().find(|i| matches!(i.kind, Kind::Loop)).unwrap().pos;
+    let value = std::str::from_utf8(&result.files["program.rs"]).unwrap().parse().unwrap();
+    Ok((value, result.stats.loop_visits[&loop_pos]))
+}
+
+#[test]
+fn ordinary_numbers_replay_the_threshold_and_eof_guard() {
+    use omega64lang_core::number_from;
+    for (token, start, base, value, visits) in [
+        (b"18446744073709551615".as_slice(), 0, 10, u64::MAX, 21),
+        (b"0xfFfFfFfFfFfFfFfF", 2, 16, u64::MAX, 17),
+        (b"$000", 1, 10, 0, 4),
+        (b"0000123", 0, 10, 123, 8),
+    ] {
+        assert_eq!(number_from(token, start, base), Ok(value));
+        assert_eq!(replay_number(COMPILER, token, start, base).unwrap(), (value, visits));
+    }
+    for (token, start, base) in [
+        (b"18446744073709551616?".as_slice(), 0, 10),
+        (b"0x10000000000000000", 2, 16),
+        (b"$0x0", 1, 10),
+        (b"0x", 2, 16),
+        (b"", 0, 10),
+        (b"\xff", 0, 10),
+        (b"F", 0, 10),
+    ] {
+        assert!(replay_number(COMPILER, token, start, base).unwrap_err().ends_with("numeric failure"));
+    }
+    for input in ["plus 0x 0 0", "plus 0X0 0 0", "plus $0x0 0 0", "plus $ 0 0"] {
+        assert!(replay_front(COMPILER, input, COMPILER_FUEL as usize)
+            .unwrap_err().ends_with("invalid operand 1 on line 1"), "{input}");
+    }
+    replay_front(COMPILER, "plus 0xA 0 0\nplus $000 0 0", COMPILER_FUEL as usize).unwrap();
+}
+
+#[test]
+fn ordinary_number_proof_matches_source_and_reports_the_first_byte() {
+    use omega64lang_core::{number_from, operand_number, NumberError::*};
+    let meter = Meter::new();
+    assert_eq!(
+        meter.tokens("between"), "fn between x lo hi | : x lo lt not hi x lt not meet ;",
+    );
+    assert_eq!(
+        meter.tokens("digit"),
+        "fn digit b | : b 48 57 between if b 48 minus return end b 65 70 between if b 55 minus return end b 97 102 between if b 87 minus return end 16 ;",
+    );
+    let number = concat!(
+        "i token len lt not if err fail end loop i token len eq if break end ",
+        "token i get digit >d d base lt not if err fail end ",
+        "18446744073709551615 d minus base div n lt if err fail end ",
+        "n base times d plus >n i 1 plus >i end n ;",
+    );
+    assert_eq!(meter.tokens("number"), format!("fn number token i base err | n d : {number}"));
+    let row = meter.tokens("parse_row");
+    let (classify, _) = row.split_once(" >raw raw >v ").unwrap();
+    assert!(classify.ends_with(concat!(
+        "fields k 1 plus get >token token 0 get 36 eq >edge edge >start 10 >radix ",
+        "token len 2 lt not if token 0 get 48 eq token 1 get 120 eq meet ",
+        "if 2 >start 16 >radix end end token start radix err number",
+    )));
+
+    // Print the failing cursor in an evidence-only copy after the original
+    // guards have selected their failure. The production diagnostic stays opaque.
+    let first = meter.functions[meter.indices["number"]].pos;
+    let next = meter.functions[meter.indices["space"]].pos;
+    let instrumented = format!(
+        "{}{}{}", &COMPILER[..first],
+        COMPILER[first..next].replace("err fail", "err i num err fail"),
+        &COMPILER[next..],
+    );
+    for (token, start, base, expected, cursor) in [
+        (b"18446744073709551616?".as_slice(), 0, 10, Overflow(19), 19),
+        (b"1844674407370955161?6", 0, 10, Digit(19), 19),
+        (b"0x10000000000000000?", 2, 16, Overflow(18), 18),
+        (b"$0x0", 1, 10, Digit(2), 2),
+        (b"0x", 2, 16, Empty, 2),
+        (b"\xff", 0, 10, Digit(0), 0),
+    ] {
+        assert_eq!(number_from(token, start, base), Err(expected));
+        assert_eq!(operand_number(token), Err(expected));
+        let error = replay_number(&instrumented, token, start, base).unwrap_err();
+        assert!(error.ends_with(&format!("numeric failure{cursor}")), "{error}");
+        println!("{token:?} {expected:?}: {error}");
+    }
 }
