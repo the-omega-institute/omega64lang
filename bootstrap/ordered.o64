@@ -1,0 +1,62 @@
+fn rules_of src i | rules stop fields err :
+  buf >rules
+  loop i src len lt not if break end
+    src i line_end >stop src i stop 0 fields_of >fields
+    `invalid rule ` >err err rules len 2 div num
+    rules len 8192 eq fields len 2 eq not or if err fail end
+    rules fields 0 get 0 10 err number push rules fields 1 get 0 10 err number push
+    stop 1 plus >i
+  end
+  rules len not if `empty rules` fail end rules
+;
+fn transition src op operand a d | :
+  src op cat src operand cat src a append_word drop src d append_word drop src nl drop 0
+;
+fn ordered input names | i stop state rules index total steps part start first stepbase src operand
+  rule a d hit err prefix halted parts :
+  input 0 line_end >stop stop >i
+  i input len lt i 0 eq not meet if
+    input i 1 minus get 13 eq if i 1 minus >i end
+  end
+  input 0 i slice 0 10 `invalid initial state` number >state
+  input stop 1 plus rules_of >rules buf >index buf >parts
+  # Finish the entire scan before rendering, so row-limit failures publish nothing.
+  loop
+    state >start total >first steps >stepbase buf >src buf >operand operand state num
+    0 >rule
+    loop
+      rules rule get >a rules rule 1 plus get >d
+      `invalid transition at step ` >err err steps num err ` rule ` cat err rule 2 div num
+      8 state a d valid not if err fail end
+      total 4096 eq if `row limit before halt` fail end
+      8 state a d eval >hit src `hit ` operand a d transition drop total 1 plus >total
+      hit if
+        total 4096 eq if `row limit before halt` fail end
+        7 state a d valid not if err fail end 7 state a d eval >state
+        src `step ` operand a d transition drop
+        `$` >operand operand total first minus num
+        total 1 plus >total steps 1 plus >steps
+        steps stepbase minus 128 eq if break end
+        0 >rule
+      else
+        rule 2 plus >rule rule rules len eq if 1 >halted break end
+      end
+    end
+    index parts len num index first append_word drop index total first minus append_word drop
+    index stepbase append_word drop index steps stepbase minus append_word drop
+    index start append_word drop index state append_word drop
+    parts src push
+    halted if index ` halt` output_line drop break end
+    index ` continue` output_line drop
+  end
+  loop part parts len eq if break end
+    `part` >prefix prefix part num parts part get >src
+    src prefix names render drop prefix `.o64` src publish drop part 1 plus >part
+  end
+  `trajectory` index save 0
+;
+fn main | :
+  mode 3 eq if 1 compile_self return end
+  mode 2 eq if 1 op_names ordered return end
+  1 `program` op_names render
+;

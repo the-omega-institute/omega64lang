@@ -1,5 +1,51 @@
 # Omega64lang
 
+## 自举
+
+在仓库根目录运行 `sh verify.sh --bootstrap /绝对路径/新目录`。使用固定工具链 Rust 1.100.1。
+从交付目录调用 `C/compiler` 或 `B/compiler`，普通程序、`--ordered`、`--selectors`
+的参数与下文相同。用 `C/compiler --self compiler.o64 新目录` 重新生成 Rust 与接线记录。
+
+```text
+六份 .o64 -> compiler.o64 (S)
+手写种子 A(S) -> B/program.rs -> rustc + 宿主 -> B/compiler
+        移除 A -> B(S) -> C/program.rs -> rustc + 重建宿主 -> C/compiler
+                     C(S) -> D/program.rs
+S + 每代 .rs 和 .nodes -> 独立审计器 -> K5 分段核验 -> 逐字节检查
+B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> omega64mmX
+```
+
+| 模块 | 输入、职责与产物 |
+| --- | --- |
+| [words](bootstrap/words.o64) | 两种语法共用的数值解析，先检查溢出再运算 |
+| [self](bootstrap/self.o64) | 自编译模式的词法、声明、作用域、栈和控制检查，按原始字节位置输出接线，按函数编号生成 Rust |
+| [front](bootstrap/front.o64) | 33 种业务操作、三槽引用与布局，每行保存原始参数、解析值、结果和来源 |
+| [selectors](bootstrap/selectors.o64) | 同一行图的选择器证明与计算表 |
+| [render](bootstrap/render.o64) | 生成普通程序 Rust、原生闭合见证、来源、MM0 与 MM1 |
+| [ordered](bootstrap/ordered.o64) | 顺序规则和分段状态，调度四种入口 |
+
+自编译模式使用单字栈语言，格式为 `fn 名 参数 | 局部变量 : 指令 ;`。局部变量初值为零。
+名字是小写字母开头的 ASCII 小写字母、数字和下划线。用空白分词，词首井号开始行注释。
+反引号内是可打印 ASCII 字节。数字为无符号十进制。读变量直接写名字，赋值用 `>名字`。
+函数只调用前面已定义的函数，消费各实参并返回一个字。最后一个函数为无参 main。
+`if else end` 消费一个条件，`loop ... break ... end` 退出最内层循环，分支边界栈为空。
+例子 ``fn main | data : buf >data data 42 num `answer` data save 0 ;``。
+成功必须返回零并保存至少一个文件。无效句柄和不合法字节在运行时拒绝。
+
+[宿主](bootstrap/host.rs) 提供有界栈、64 位字运算、缓冲区、十进制输出、模式、
+输入字节、文件暂存和已有的 execute.rs 求值。普通程序的 Rust 包含该执行库。
+手写种子只用于第一代。后两次自编译使用空 PATH，独立重建的库和 B/C 二进制必须相同。
+上限为 512 KiB 源码、1024 个函数、每函数 64 个变量、64 层控制、128 层调用、
+每函数 128 个栈字、每个自编译输出 16 MiB、5 亿次计步、200 万缓冲区和 3200 万单元。
+自编译累计计费，普通模式释放截断部分。构建只在全部检查通过后发布。
+
+用 `cargo build --locked --release --bin omega64-audit` 可独立构建审计器。
+运行 `target/release/omega64-audit 交付目录/compiler.o64 交付目录/C` 复核源图与执行。
+审计器独立解析源码、检查每条指令与生成文本，重放控制流并向冻结 K5 提交闭合字运算。
+分段接续、内存、分支、输入输出和 Rust 语义仍依赖外部检查或工具。
+相同产物可能共有错误。业务语义由 omega64mmX 的独立预期与核验器另验。
+[路线图](https://github.com/the-omega-institute/omega64lang/issues/8) 记录故障对照与实测。
+
 ## MM0 具体计算
 
 用 `target/release/omega64lang-cli --selectors INPUT ../omega64mm0/spec/selectors.mm0 NEW_DIR`
