@@ -546,6 +546,19 @@ pub fn number(s: &[u8], base: u64) -> Option<u64> {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == operand_prefix(token@),
+))]
+pub(crate) fn operand_radix(token: &[u8]) -> (bool, usize, u64) {
+    let edge = !token.is_empty() && token[0] == b'$';
+    let (start, base) = if token.len() >= 2 && token[0] == b'0' && token[1] == b'x' {
+        (2, 16)
+    } else {
+        (if edge { 1 } else { 0 }, 10)
+    };
+    (edge, start, base)
+}
+
 /// Classify the original business token before consuming its digit suffix.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures ({
@@ -559,14 +572,7 @@ pub fn number(s: &[u8], base: u64) -> Option<u64> {
     }),
 ))]
 pub fn operand_number(token: &[u8]) -> Result<(bool, u64), NumberError> {
-    let edge = !token.is_empty() && token[0] == b'$';
-    let (start, base) = if token.len() >= 2 && token[0] == b'0' && token[1] == b'x' {
-        (2, 16)
-    } else {
-        (if edge { 1 } else { 0 }, 10)
-    };
-    #[cfg(verus_keep_ghost)]
-    proof! { assert((edge, start, base) == operand_prefix(token@)); }
+    let (edge, start, base) = operand_radix(token);
     match number_from(token, start, base) {
         Ok(word) => Ok((edge, word)),
         Err(error) => Err(error),
