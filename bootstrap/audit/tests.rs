@@ -506,3 +506,19 @@ fn business_reports_the_earliest_rust_mismatch() {
         .unwrap_err()
         .contains("business Rust row 2"));
 }
+
+#[test]
+fn rejects_a_shared_runtime_error_even_when_both_programs_match() {
+    let prefix = super::business::proved_prefix().unwrap();
+    super::business::bind_runtime(prefix.as_bytes()).unwrap();
+    for (old, new) in [
+        ("let s0=a%b;", "let s0=a/b;"),
+        ("assert!(a!=0,", "assert!(true,"),
+        ("let s0=m_valid(s0,s1,s2,s3,);", "let s0=1u64;"),
+        ("if b<64 {a<<(b as u32)}", "if b<=64 {a<<(b as u32)}"),
+    ] {
+        let changed = prefix.replace(old, new);
+        assert_ne!(prefix, changed);
+        assert!(super::business::bind_runtime(changed.as_bytes()).is_err());
+    }
+}

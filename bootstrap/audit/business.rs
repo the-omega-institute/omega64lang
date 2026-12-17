@@ -183,3 +183,77 @@ pub(super) fn check_business(
     )?;
     check_targets(&nodes, &goals)
 }
+
+// Reconstruct the actual runtime from the module used by verify.omega-core.
+// Keep the executable text verbatim. Only ghost annotations are removable.
+// The one external print is fixed explicitly and lies outside the proof.
+// verus-boundary 9e8b516acc07d87b66867cdac09d5fc82bdc7670dab5cb6d6d01074803a7c399 读取 Verus 已登记模块的文本，识别单行注解、固定外部打印语句和行守卫。字符串解析及注解提取需独立复核。
+pub(super) fn proved_prefix() -> Result<String, &'static str> {
+    let proof = include_str!("../../crates/omega64lang-core/src/native_proof.rs");
+    let (_, body) = proof
+        .split_once("// Generated runtime starts here.\n")
+        .ok_or("missing runtime start")?;
+    let (body, _) = body
+        .split_once("// End of generated runtime.\n")
+        .ok_or("missing runtime end")?;
+    let mut prefix =
+        String::from("#![allow(unused_mut,unused_variables,unused_assignments,dead_code)]\n");
+    let mut lines = body.lines();
+    let mut printed = false;
+    while let Some(line) = lines.next() {
+        if line.starts_with("#[cfg_attr(verus_keep_ghost, verus_spec(") && line.ends_with("))]") {
+            continue;
+        }
+        if line == "#[cfg(verus_keep_ghost)]" {
+            let ghost = lines.next().ok_or("missing proof")?;
+            if !ghost.starts_with("proof! {") || !ghost.ends_with('}') {
+                return Err("unrecognized proof annotation");
+            }
+            continue;
+        }
+        if line == "#[cfg(not(verus_keep_ghost))]" {
+            let print = lines.next().ok_or("missing print")?;
+            if printed || print != "{let a=s0;let b=s1;let c=s2;let d=s3;println!(\"{label} {a} {b} {c} {d}\");}" {
+                return Err("unrecognized external statement");
+            }
+            printed = true;
+            prefix.push_str(&print[1..print.len() - 1]);
+        } else if line.starts_with('#') || line.starts_with("proof!") {
+            return Err("unknown annotation");
+        } else {
+            prefix.push_str(line);
+        }
+        prefix.push('\n');
+    }
+    if !printed {
+        return Err("no external print");
+    }
+    let (_, gate) = proof.split_once("fn row_gate(").ok_or("missing gate")?;
+    let (_, gate) = gate.split_once(" -> u64 {\n").ok_or("missing gate body")?;
+    let (gate, _) = gate.split_once("\ns0}\n").ok_or("missing gate end")?;
+    let (_, row) = prefix.split_once("fn m_row(").ok_or("missing row")?;
+    let (_, row) = row.split_once(")->u64{\n").ok_or("missing row body")?;
+    let (guard, _) = row
+        .split_once("\nlet a=s0;let b=s1;assert!(a!=0,\"row {b} {label}\");\n")
+        .ok_or("missing row assertion")?;
+    if gate != guard {
+        return Err("row gate differs from proof");
+    }
+    Ok(prefix)
+}
+
+// verus-boundary 3bec704d69149eaa11d44ba68025bf2de8f09b76b5faa29ed27d0619e7da90bd 在 CLI 边界用已证的首差比较器对照完整前缀，格式化错位诊断。
+pub(super) fn bind_runtime(prefix: &[u8]) -> Result<(), String> {
+    let proved = proved_prefix()?;
+    if let Some(at) = super::first_difference(proved.as_bytes(), prefix) {
+        return Err(format!(
+            "runtime differs from verified arithmetic source at byte {at}"
+        ));
+    }
+    Ok(())
+}
+
+// verus-boundary 0531159c3744f555cf1489a756c967d077bdc9b2a4b0c7a37dfd119fd9448a1e 解析业务文件入口并对照证明源码，文件切分属于外部解析边界。
+pub(super) fn audit_runtime(program: &[u8]) -> Result<(), String> {
+    bind_runtime(trusted_prefix(program)?)
+}

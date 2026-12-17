@@ -1,0 +1,1187 @@
+#![allow(unused_mut,unused_variables,unused_assignments,dead_code)]
+use vstd::prelude::*;
+use crate::division_proof::*;
+use vstd::arithmetic::div_mod::lemma_mod_bound;
+use vstd::bits::{lemma_nat_count_ones_bound, lemma_unsigned_int_max_is_pow2_minus_1, nat_count_ones};
+
+// Keep snapshots in the surrounding ghost scope while ordinary proof blocks
+// still use the standard Verus macro.
+macro_rules! proof {
+    (snapshot $name:ident = $value:expr) => { vstd::prelude::proof_decl! { let ghost $name = $value; } };
+    ($($body:tt)*) => { vstd::prelude::proof! { $($body)* } };
+}
+
+verus! {
+spec fn division_opcode(op: u64) -> bool {
+    op == 11 || op == 12 || op == 30 || op == 31
+}
+
+spec fn word_right(x: u64, distance: u64) -> u64 {
+    if distance < 64 { x >> (distance as u32) } else { 0 }
+}
+
+spec fn word_left(x: u64, distance: u64) -> u64 {
+    if distance < 64 { x << (distance as u32) } else { 0 }
+}
+
+spec fn swap_bits(x: u64, distance: u64, mask: u64) -> u64 {
+    let differing = (x ^ word_right(x, distance)) & mask;
+    (x ^ differing) ^ word_left(differing, distance)
+}
+
+spec fn transpose_board(x: u64) -> u64 {
+    swap_bits(
+        swap_bits(swap_bits(x, 7, 0x00aa00aa00aa00aa), 14, 0x0000cccc0000cccc),
+        28,
+        0x00000000f0f0f0f0,
+    )
+}
+
+spec fn lane_word(x: u64, i: u64) -> u64 {
+    let shift = 3u64.wrapping_sub(i).wrapping_mul(16);
+    let low = word_right(x, shift) & 0xffff;
+    if low < 32768 { low } else { low.wrapping_sub(65536) }
+}
+
+spec fn transition_word(query: u64, x: u64, add: u64, take: u64) -> u64 {
+    let guard: u64 = 577024252550054400;
+    let forbidden: u64 = 17870846821652759040;
+    let payload: u64 = 17869719821159497215;
+    let residual = (x | guard).wrapping_sub(take);
+    let update = (residual & payload).wrapping_add(add);
+    if ((x & guard) | ((add | take) & forbidden)) != 0 {
+        0
+    } else if residual & guard != guard {
+        if query == 0 { 1 } else if query == 7 { x } else { 0 }
+    } else if update & guard != 0 {
+        0
+    } else if query == 7 {
+        update
+    } else {
+        1
+    }
+}
+
+spec fn division_steps(x: int, y: int) -> nat
+    recommends 0 <= x, 0 <= y,
+    decreases y,
+{
+    if y <= 0 {
+        0
+    } else {
+        1 + division_steps(y, x % y)
+    }
+}
+
+proof fn division_steps_bound(x: int, y: int)
+    requires 0 <= x, 0 <= y,
+    ensures division_steps(x, y) <= y,
+    decreases y,
+{
+    if y > 0 {
+        lemma_mod_bound(x, y);
+        division_steps_bound(y, x % y);
+    }
+}
+
+spec fn selected_position(op: u64, x: u64, y: u64, index: u64) -> u64 {
+    if (if op == 19 { index & (index << 1u32) == 0 } else { x & index == y }) {
+        1
+    } else {
+        0
+    }
+}
+
+spec fn board_prefix(op: u64, x: u64, y: u64, len: nat) -> u64
+    decreases len,
+{
+    if len == 0 {
+        0
+    } else {
+        let index = (len - 1) as u64;
+        board_prefix(op, x, y, (len - 1) as nat)
+            | word_left(selected_position(op, x, y, index), index)
+    }
+}
+
+spec fn negative_basis_product(i: u64, j: u64) -> bool {
+    i != 0 && j != 0 && j != (i % 3).wrapping_add(1)
+}
+
+spec fn component_prefix(x: u64, y: u64, lane: u64, conjugate: u64, len: nat) -> u64
+    decreases len,
+{
+    if len == 0 {
+        0
+    } else {
+        let i = (len - 1) as u64;
+        let j = i ^ lane;
+        let negative = if negative_basis_product(i, j) { 1u64 } else { 0u64 };
+        let flip = if i != 0 { conjugate & 1 } else { 0u64 };
+        let term = lane_word(x, i).wrapping_mul(lane_word(y, j));
+        let sum = component_prefix(x, y, lane, conjugate, (len - 1) as nat);
+        if negative != flip { sum.wrapping_sub(term) } else { sum.wrapping_add(term) }
+    }
+}
+
+proof fn count_cleared_low_bit(x: u64)
+    requires x != 0,
+    ensures nat_count_ones((x & x.wrapping_sub(1)) as nat) + 1 == nat_count_ones(x as nat),
+    decreases x,
+{
+    let cleared = x & x.wrapping_sub(1);
+    let half = x / 2;
+    if x % 2 == 1 {
+        assert(cleared / 2 == half && cleared % 2 == 0) by(bit_vector)
+            requires x % 2 == 1, cleared == x & x.wrapping_sub(1), half == x / 2;
+        if cleared == 0 {
+            assert(half == 0);
+        }
+    } else {
+        assert(half != 0 && half < x && cleared % 2 == 0
+            && cleared / 2 == half & half.wrapping_sub(1)) by(bit_vector)
+            requires x != 0, x % 2 != 1, cleared == x & x.wrapping_sub(1), half == x / 2;
+        count_cleared_low_bit(half);
+        if cleared == 0 {
+            assert(cleared / 2 == 0);
+        }
+    }
+    reveal_with_fuel(nat_count_ones, 2);
+}
+
+proof fn masked_count_bound(x: u64, mask: u64)
+    ensures nat_count_ones((x & mask) as nat) <= nat_count_ones(mask as nat),
+    decreases mask,
+{
+    let value = x & mask;
+    if mask != 0 {
+        let half_x = x / 2;
+        let half_mask = mask / 2;
+        assert(value / 2 == half_x & half_mask && value % 2 <= mask % 2) by(bit_vector)
+            requires value == x & mask, half_x == x / 2, half_mask == mask / 2;
+        masked_count_bound(half_x, half_mask);
+    } else {
+        assert(value == 0) by(bit_vector) requires value == x & mask, mask == 0;
+    }
+    reveal_with_fuel(nat_count_ones, 2);
+}
+}
+
+// Generated runtime starts here.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == if r0 == 0 { 1u64 } else { 0u64 }, ))]
+fn not(mut r0:u64,)->u64{
+let s0=r0;
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == if r1 <= r0 <= r2 { 1u64 } else { 0u64 }, ))]
+fn between(mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
+let s0=r0;
+let s1=r1;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+let s0=not(s0,);
+let s1=r2;
+let s2=r0;
+let a=s1;let b=s2;let s1=if a<b {1u64}else{0u64};
+let s1=not(s1,);
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == swap_bits(r0, r1, r2),))]
+fn m_swap(mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
+let mut r3=0u64;
+let s0=r0;
+let s1=r0;
+let s2=r1;
+let a=s1;let b=s2;let s1=if b<64 {a>>(b as u32)}else{0};
+let a=s0;let b=s1;let s0=a^b;
+let s1=r2;
+let a=s0;let b=s1;let s0=a&b;
+r3=s0;
+let s0=r0;
+let s1=r3;
+let a=s0;let b=s1;let s0=a^b;
+let s1=r3;
+let s2=r1;
+let a=s1;let b=s2;let s1=if b<64 {a<<(b as u32)}else{0};
+let a=s0;let b=s1;let s0=a^b;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == transpose_board(r0),))]
+fn m_transpose(mut r0:u64,)->u64{
+let s0=r0;
+let s1=7u64;
+let s2=47851476196393130u64;
+let s0=m_swap(s0,s1,s2,);
+let s1=14u64;
+let s2=225176545447116u64;
+let s0=m_swap(s0,s1,s2,);
+let s1=28u64;
+let s2=4042322160u64;
+let s0=m_swap(s0,s1,s2,);
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out as nat == nat_count_ones(r0 as nat), out <= 64,))]
+fn m_count(mut r0:u64,)->u64{
+let mut r1=0u64;
+#[cfg(verus_keep_ghost)]
+proof! { snapshot initial = r0 }
+#[cfg(verus_keep_ghost)]
+proof! { lemma_unsigned_int_max_is_pow2_minus_1(); lemma_nat_count_ones_bound(r0 as nat, 64); }
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant r1 as nat + nat_count_ones(r0 as nat) == nat_count_ones(initial as nat), nat_count_ones(initial as nat) <= 64, ensures r0 == 0, decreases r0,))]
+loop{
+let s0=r0;
+let s0=not(s0,);
+if s0!=0{
+break;
+}
+let s0=r0;
+let s1=r0;
+let s2=1u64;
+let a=s1;let b=s2;let s1=a.wrapping_sub(b);
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((r0 & r0.wrapping_sub(1)) < r0) by(bit_vector) requires r0 != 0; }
+#[cfg(verus_keep_ghost)]
+proof! { count_cleared_low_bit(r0); }
+r0=s0;
+let s0=r1;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r1=s0;
+}
+let s0=r1;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out as int == 30 - nat_count_ones((((r0 | (r0 >> 1u32)) & 0x0555555555555555u64)) as nat) as int, out <= 30,))]
+fn m_eyes(mut r0:u64,)->u64{
+let s0=30u64;
+let s1=r0;
+let s2=r0;
+let s3=1u64;
+let a=s2;let b=s3;let s2=if b<64 {a>>(b as u32)}else{0};
+let a=s1;let b=s2;let s1=a|b;
+let s2=384307168202282325u64;
+let a=s1;let b=s2;let s1=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert(nat_count_ones(384307168202282325) == 30) by(compute); masked_count_bound(a, b); }
+let s1=m_count(s1,);
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == board_prefix(r0, r1, r2, 64),))]
+fn m_board(mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
+let mut r3=0u64;
+let mut r4=0u64;
+let mut r5=0u64;
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant r4 <= 64, r3 == board_prefix(r0, r1, r2, r4 as nat), ensures r4 == 64, decreases 64 - r4,))]
+loop{
+let s0=r4;
+let s1=64u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+let s0=r0;
+let s1=19u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r4;
+let s1=r4;
+let s2=1u64;
+let a=s1;let b=s2;let s1=if b<64 {a<<(b as u32)}else{0};
+let a=s0;let b=s1;let s0=a&b;
+let s0=not(s0,);
+r5=s0;
+}else{
+let s0=r1;
+let s1=r4;
+let a=s0;let b=s1;let s0=a&b;
+let s1=r2;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+r5=s0;
+}
+let s0=r3;
+let s1=r5;
+let s2=r4;
+let a=s1;let b=s2;let s1=if b<64 {a<<(b as u32)}else{0};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert(s0 == board_prefix(r0, r1, r2, r4 as nat + 1)); }
+r3=s0;
+let s0=r4;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r4=s0;
+}
+let s0=r3;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == transition_word(r0, r1, r2, r3), r0 != 7 ==> out <= 1,))]
+fn m_transition(mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,)->u64{
+let mut r4=0u64;
+let mut r5=0u64;
+let s0=r1;
+let s1=577024252550054400u64;
+let a=s0;let b=s1;let s0=a&b;
+let s1=r2;
+let s2=r3;
+let a=s1;let b=s2;let s1=a|b;
+let s2=17870846821652759040u64;
+let a=s1;let b=s2;let s1=a&b;
+let a=s0;let b=s1;let s0=a|b;
+if s0!=0{
+let s0=0u64;
+return s0;
+}
+let s0=r1;
+let s1=577024252550054400u64;
+let a=s0;let b=s1;let s0=a|b;
+let s1=r3;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+r4=s0;
+let s0=r4;
+let s1=577024252550054400u64;
+let a=s0;let b=s1;let s0=a&b;
+let s1=577024252550054400u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s0=not(s0,);
+if s0!=0{
+let s0=r0;
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=1u64;
+return s0;
+}
+let s0=r0;
+let s1=7u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+return s0;
+}
+let s0=0u64;
+return s0;
+}
+let s0=r4;
+let s1=17869719821159497215u64;
+let a=s0;let b=s1;let s0=a&b;
+let s1=r2;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r5=s0;
+let s0=r5;
+let s1=577024252550054400u64;
+let a=s0;let b=s1;let s0=a&b;
+if s0!=0{
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=7u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r5;
+return s0;
+}
+let s0=1u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == lane_word(r0, r1), -32768 <= (out as i64) as int <= 32767,))]
+fn m_signed_lane(mut r0:u64,mut r1:u64,)->u64{
+let mut r2=0u64;
+let s0=r0;
+let s1=3u64;
+let s2=r1;
+let a=s1;let b=s2;let s1=a.wrapping_sub(b);
+let s2=16u64;
+let a=s1;let b=s2;let s1=a.wrapping_mul(b);
+let a=s0;let b=s1;let s0=if b<64 {a>>(b as u32)}else{0};
+let s1=65535u64;
+let a=s0;let b=s1;let s0=a&b;
+r2=s0;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & 0xffffu64) <= 65535u64) by(bit_vector); }
+let s0=r2;
+let s1=32768u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+let s0=r2;
+return s0;
+}
+let s0=r2;
+let s1=65536u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+#[cfg(verus_keep_ghost)]
+proof! { assert(-32768 <= ((r2.wrapping_sub(65536)) as i64) <= 32767) by(bit_vector) requires 32768 <= r2 <= 65535; }
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == component_prefix(r0, r1, r2, r3, 4),))]
+fn m_component(mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,)->u64{
+let mut r4=0u64;
+let mut r5=0u64;
+let mut r6=0u64;
+let mut r7=0u64;
+let mut r8=0u64;
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant r4 <= 4, r8 == component_prefix(r0, r1, r2, r3, r4 as nat), ensures r4 == 4, decreases 4 - r4,))]
+loop{
+let s0=r4;
+let s1=4u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+let s0=r4;
+let s1=r2;
+let a=s0;let b=s1;let s0=a^b;
+r5=s0;
+let s0=r0;
+let s1=r4;
+let s0=m_signed_lane(s0,s1,);
+let s1=r1;
+let s2=r5;
+let s1=m_signed_lane(s1,s2,);
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+r6=s0;
+let s0=r4;
+let s0=not(s0,);
+let s0=not(s0,);
+let s1=r5;
+let s1=not(s1,);
+let s1=not(s1,);
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let s1=r5;
+let s2=r4;
+let s3=3u64;
+let a=s2;let b=s3;let s2=a%b;
+let s3=1u64;
+let a=s2;let b=s3;let s2=a.wrapping_add(b);
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let s1=not(s1,);
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+r7=s0;
+#[cfg(verus_keep_ghost)]
+proof! { snapshot sum_before = r8 }
+let s0=r7;
+let s1=r3;
+let s2=r4;
+let s2=not(s2,);
+let s2=not(s2,);
+let a=s1;let b=s2;let s1=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if b == 1 { a & 1u64 } else { 0u64 }) by(bit_vector) requires b <= 1; }
+let a=s0;let b=s1;let s0=a^b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a ^ b) == 0 <==> a == b) by(bit_vector); }
+if s0!=0{
+let s0=r8;
+let s1=r6;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+r8=s0;
+}else{
+let s0=r8;
+let s1=r6;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r8=s0;
+}
+#[cfg(verus_keep_ghost)]
+proof! { assert(sum_before == component_prefix(r0, r1, r2, r3, r4 as nat)); assert(r8 == component_prefix(r0, r1, r2, r3, r4 as nat + 1)); }
+let s0=r4;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r4=s0;
+}
+let s0=r8;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out as nat == division_steps(r0 as int, r1 as int), out <= r1,))]
+fn m_divisions(mut r0:u64,mut r1:u64,)->u64{
+let mut r2=0u64;
+let mut r3=0u64;
+#[cfg(verus_keep_ghost)]
+proof! { snapshot initial = (r0, r1) }
+#[cfg(verus_keep_ghost)]
+proof! { division_steps_bound(r0 as int, r1 as int); }
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant r2 as nat + division_steps(r0 as int, r1 as int) == division_steps(initial.0 as int, initial.1 as int), division_steps(initial.0 as int, initial.1 as int) <= initial.1 as int, ensures r1 == 0, decreases r1,))]
+loop{
+let s0=r1;
+let s0=not(s0,);
+if s0!=0{
+break;
+}
+let s0=r0;
+let s1=r1;
+let a=s0;let b=s1;let s0=a%b;
+#[cfg(verus_keep_ghost)]
+proof! { lemma_mod_bound(a as int, b as int); assert(division_steps(a as int, b as int) == 1 + division_steps(b as int, s0 as int)); }
+r3=s0;
+let s0=r1;
+r0=s0;
+let s0=r3;
+r1=s0;
+let s0=r2;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r2=s0;
+}
+let s0=r2;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires division_opcode(r0), ensures out == 2, ))]
+fn m_arity(mut r0:u64,)->u64{
+let s0=r0;
+let s1=19u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=1u64;
+let s2=4u64;
+let s0=between(s0,s1,s2,);
+let s1=r0;
+let s2=6u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let s1=r0;
+let s2=17u64;
+let s3=18u64;
+let s1=between(s1,s2,s3,);
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let s1=r0;
+let s2=20u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let s1=r0;
+let s2=32u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+if s0!=0{
+let s0=1u64;
+return s0;
+}
+let s0=r0;
+let s1=7u64;
+let s2=8u64;
+let s0=between(s0,s1,s2,);
+let s1=r0;
+let s2=10u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let s1=r0;
+let s2=13u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let s1=r0;
+let s2=33u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+if s0!=0{
+let s0=3u64;
+return s0;
+}
+let s0=2u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires division_opcode(r0), ensures out == if division_domain(r0, r1, r2, r3) { 1u64 } else { 0u64 }, ))]
+fn m_valid(mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,)->u64{
+let mut r4=0u64;
+let s0=r0;
+let s1=1u64;
+let s2=33u64;
+let s0=between(s0,s1,s2,);
+let s0=not(s0,);
+if s0!=0{
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s0=m_arity(s0,);
+r4=s0;
+let s0=r4;
+let s1=3u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+let s1=r3;
+let s1=not(s1,);
+let s1=not(s1,);
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let s1=r4;
+let s2=2u64;
+let a=s1;let b=s2;let s1=if a<b {1u64}else{0u64};
+let s2=r2;
+let s2=not(s2,);
+let s2=not(s2,);
+let a=s1;let b=s2;let s1=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let s1=r4;
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let s2=r1;
+let s2=not(s2,);
+let s2=not(s2,);
+let a=s1;let b=s2;let s1=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+if s0!=0{
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=7u64;
+let s2=8u64;
+let s0=between(s0,s1,s2,);
+if s0!=0{
+let s0=0u64;
+let s1=r1;
+let s2=r2;
+let s3=r3;
+let s0=m_transition(s0,s1,s2,s3,);
+return s0;
+}
+let s0=r0;
+let s1=5u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r0;
+let s2=28u64;
+let s3=29u64;
+let s1=between(s1,s2,s3,);
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+if s0!=0{
+let s0=r2;
+let s1=64u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+return s0;
+}
+let s0=r0;
+let s1=10u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r0;
+let s2=33u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+if s0!=0{
+let s0=r3;
+let s1=4u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+return s0;
+}
+let s0=r0;
+let s1=11u64;
+let s2=12u64;
+let s0=between(s0,s1,s2,);
+if s0!=0{
+let s0=r1;
+let s0=not(s0,);
+let s0=not(s0,);
+let s1=r2;
+let s1=not(s1,);
+let s1=not(s1,);
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+return s0;
+}
+let s0=r0;
+let s1=13u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=3u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+let s1=r2;
+let s2=4u64;
+let a=s1;let b=s2;let s1=if a<b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let s1=r3;
+let s2=5u64;
+let a=s1;let b=s2;let s1=if a<b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+return s0;
+}
+let s0=r0;
+let s1=14u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r0;
+let s2=30u64;
+let s3=31u64;
+let s1=between(s1,s2,s3,);
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+if s0!=0{
+let s0=r2;
+let s0=not(s0,);
+let s0=not(s0,);
+return s0;
+}
+let s0=r0;
+let s1=15u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=64u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+let s1=r2;
+let s2=64u64;
+let a=s1;let b=s2;let s1=if a<b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+let s1=r1;
+let s2=r2;
+let a=s1;let b=s2;let s1=a&b;
+let s2=r2;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+return s0;
+}
+let s0=r0;
+let s1=16u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=8u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+let s1=r2;
+let s2=8u64;
+let a=s1;let b=s2;let s1=if a<b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a & b) == if a == 1 && b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+return s0;
+}
+let s0=r0;
+let s1=17u64;
+let s2=18u64;
+let s0=between(s0,s1,s2,);
+if s0!=0{
+let s0=r1;
+let s1=64u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+return s0;
+}
+let s0=1u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires division_opcode(r0), ensures !division_domain(r0, r1, r2, r3) ==> out == 0, division_domain(r0, r1, r2, r3) ==> out as int == if r0 == 11 || r0 == 30 { division_quotient(r0, r1, r2) } else { division_remainder(r0, r1, r2) }, ))]
+fn m_eval(mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,)->u64{
+let s0=r0;
+let s1=7u64;
+let s2=8u64;
+let s0=between(s0,s1,s2,);
+if s0!=0{
+let s0=r0;
+let s1=r1;
+let s2=r2;
+let s3=r3;
+let s0=m_transition(s0,s1,s2,s3,);
+return s0;
+}
+let s0=r0;
+let s1=r1;
+let s2=r2;
+let s3=r3;
+let s0=m_valid(s0,s1,s2,s3,);
+let s0=not(s0,);
+if s0!=0{
+let s0=0u64;
+return s0;
+}
+#[cfg(verus_keep_ghost)]
+proof! { canonical_division_pair(r0, r1, r2, r3); }
+let s0=r0;
+let s1=1u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=9241421688590303745u64;
+let a=s0;let b=s1;let s0=a&b;
+return s0;
+}
+let s0=r0;
+let s1=2u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=9205322385119247870u64;
+let a=s0;let b=s1;let s0=a&b;
+return s0;
+}
+let s0=r0;
+let s1=3u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s0=m_transpose(s0,);
+return s0;
+}
+let s0=r0;
+let s1=4u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s0=m_count(s0,);
+return s0;
+}
+let s0=r0;
+let s1=5u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=17293822569102704640u64;
+let a=s0;let b=s1;let s0=a&b;
+let s1=9223372036854775808u64;
+let a=s0;let b=s1;let s0=a^b;
+let s1=r1;
+let s2=18014398509481983u64;
+let a=s1;let b=s2;let s1=a&b;
+let s2=6u64;
+let a=s1;let b=s2;let s1=if b<64 {a<<(b as u32)}else{0};
+let a=s0;let b=s1;let s0=a|b;
+let s1=r2;
+let a=s0;let b=s1;let s0=a|b;
+return s0;
+}
+let s0=r0;
+let s1=6u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s0=m_eyes(s0,);
+return s0;
+}
+let s0=r0;
+let s1=9u64;
+let s2=10u64;
+let s0=between(s0,s1,s2,);
+let s1=r0;
+let s2=33u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let s2=r3;
+let s3=r0;
+let s4=33u64;
+let a=s3;let b=s4;let s3=if a==b {1u64}else{0u64};
+let s3=not(s3,);
+let s0=m_component(s0,s1,s2,s3,);
+return s0;
+}
+let s0=r0;
+let s1=11u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let s1=r2;
+let a=s0;let b=s1;let s0=a/b;
+return s0;
+}
+let s0=r0;
+let s1=12u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let s1=r2;
+let a=s0;let b=s1;let s0=a%b;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+return s0;
+}
+let s0=r0;
+let s1=13u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=40u64;
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+let s1=r2;
+let s2=45u64;
+let a=s1;let b=s2;let s1=a.wrapping_mul(b);
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+let s1=r3;
+let s2=36u64;
+let a=s1;let b=s2;let s1=a.wrapping_mul(b);
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+let s1=60u64;
+let a=s0;let b=s1;let s0=a%b;
+return s0;
+}
+let s0=r0;
+let s1=14u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let s0=m_divisions(s0,s1,);
+return s0;
+}
+let s0=r0;
+let s1=15u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r0;
+let s2=19u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+if s0!=0{
+let s0=r0;
+let s1=r1;
+let s2=r2;
+let s0=m_board(s0,s1,s2,);
+return s0;
+}
+let s0=r0;
+let s1=16u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r1;
+let s2=r2;
+let a=s1;let b=s2;let s1=a^b;
+let s2=3u64;
+let a=s1;let b=s2;let s1=if b<64 {a<<(b as u32)}else{0};
+let a=s0;let b=s1;let s0=a|b;
+return s0;
+}
+let s0=r0;
+let s1=17u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=3u64;
+let a=s0;let b=s1;let s0=if b<64 {a>>(b as u32)}else{0};
+let s0=m_count(s0,);
+return s0;
+}
+let s0=r0;
+let s1=18u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r1;
+let s2=3u64;
+let a=s1;let b=s2;let s1=if b<64 {a>>(b as u32)}else{0};
+let a=s0;let b=s1;let s0=a^b;
+return s0;
+}
+let s0=r0;
+let s1=20u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=1024819115206086200u64;
+let a=s0;let b=s1;let s0=a&b;
+return s0;
+}
+let s0=r0;
+let s1=21u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r0;
+let s2=25u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { assert((a | b) == if a == 1 || b == 1 { 1u64 } else { 0u64 }) by(bit_vector) requires a <= 1, b <= 1; }
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let a=s0;let b=s1;let s0=a&b;
+return s0;
+}
+let s0=r0;
+let s1=22u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+return s0;
+}
+let s0=r0;
+let s1=23u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+return s0;
+}
+let s0=r0;
+let s1=24u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+return s0;
+}
+let s0=r0;
+let s1=26u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let a=s0;let b=s1;let s0=a|b;
+return s0;
+}
+let s0=r0;
+let s1=27u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let a=s0;let b=s1;let s0=a^b;
+return s0;
+}
+let s0=r0;
+let s1=28u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let a=s0;let b=s1;let s0=if b<64 {a<<(b as u32)}else{0};
+return s0;
+}
+let s0=r0;
+let s1=29u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let a=s0;let b=s1;let s0=if b<64 {a>>(b as u32)}else{0};
+return s0;
+}
+let s0=r0;
+let s1=30u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let a=s0;let b=s1;let s0=a/b;
+return s0;
+}
+let s0=r0;
+let s1=31u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r1;
+let s1=r2;
+let a=s0;let b=s1;let s0=a%b;
+return s0;
+}
+let s0=0u64;
+let s1=r1;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires division_domain(r1, r2, r3, r4), ensures out as int == if r1 == 11 || r1 == 30 { division_quotient(r1, r2, r3) } else { division_remainder(r1, r2, r3) }, ))]
+fn m_row(label:&str,mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,mut r4:u64,)->u64{
+let mut r5=0u64;
+let s0=r1;
+let s1=r2;
+let s2=r3;
+let s3=r4;
+let s0=m_valid(s0,s1,s2,s3,);
+let s1=r0;
+let a=s0;let b=s1;assert!(a!=0,"row {b} {label}");
+let s0=r1;
+let s1=r2;
+let s2=r3;
+let s3=r4;
+let s0=m_eval(s0,s1,s2,s3,);
+r5=s0;
+let s0=r2;
+let s1=r3;
+let s2=r4;
+let s3=r5;
+#[cfg(not(verus_keep_ghost))]
+{let a=s0;let b=s1;let c=s2;let d=s3;println!("{label} {a} {b} {c} {d}");}
+let s0=r5;
+s0}
+// End of generated runtime.
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn check_generated_division(op: u64, x: u64, y: u64, z: u64)
+    -> (out: (u64, u64, Option<u64>))
+    requires division_opcode(op),
+    ensures out.0 == if out.2.is_some() { 1u64 } else { 0u64 },
+        out.1 == if out.2.is_some() { out.2.unwrap() } else { 0u64 },
+        out.2.is_some() <==> division_domain(op, x, y, z),
+{
+    let valid = m_valid(op, x, y, z);
+    let raw = m_eval(op, x, y, z);
+    let expected = eval_division(op, x, y, z);
+    (valid, raw, expected)
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires division_opcode(r1),
+    ensures out == if division_domain(r1, r2, r3, r4) { 1u64 } else { 0u64 },
+))]
+fn row_gate(mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,mut r4:u64,) -> u64 {
+let mut r5=0u64;
+let s0=r1;
+let s1=r2;
+let s2=r3;
+let s3=r4;
+let s0=m_valid(s0,s1,s2,s3,);
+let s1=r0;
+s0}
+#[cfg(verus_keep_ghost)]
+verus! {
+fn check_row_binding(label: &str, line: u64, op: u64, x: u64, y: u64, z: u64)
+    -> (out: Option<u64>)
+    requires division_opcode(op),
+    ensures out.is_some() <==> division_domain(op, x, y, z),
+        out.is_some() ==> out.unwrap() as int == if op == 11 || op == 30 {
+            division_quotient(op, x, y)
+        } else { division_remainder(op, x, y) },
+{
+    let gate = row_gate(line, op, x, y, z);
+    let reference = eval_division(op, x, y, z);
+    if gate == 0 {
+        assert(reference.is_none());
+        return None;
+    }
+    let value = m_row(label, line, op, x, y, z);
+    assert(reference == Some(value));
+    Some(value)
+}
+}
