@@ -34,6 +34,7 @@ pub struct FrontLineVisits {
     pub parse: usize,
     pub outer: usize,
     pub inner: usize,
+    pub number: usize,
     pub tokens: usize,
     pub rows: usize,
     pub first_bad_width: Option<usize>,
@@ -62,6 +63,7 @@ fn scan_line_end(source: &[u8], start: usize) -> usize {
 struct FieldVisits {
     outer: usize,
     inner: usize,
+    number: usize,
     tokens: usize,
 }
 
@@ -72,6 +74,35 @@ fn field_space(b: u8) -> bool {
     matches!(b, 32 | 9 | 10 | 13 | 12)
 }
 
+/// Count loop entries through the first failed digit, or through the
+/// closing guard on success. Prefix bytes are outside the number loop.
+#[cfg_attr(verus_keep_ghost, verus_spec(n =>
+    requires token.len() <= 524288,
+    ensures n <= token.len() + 1,
+        ({
+            let (_, start, radix) = crate::operand_prefix(token@);
+            exists |result: Result<u64, crate::NumberError>|
+                #[trigger] crate::number_outcome(token@, start, radix, result)
+                && n == crate::number_loop_entries(token.len() as int, start as int, result)
+        }),
+))]
+fn operand_visits(token: &[u8]) -> usize {
+    use crate::NumberError;
+    let (_, start, base) = crate::operand_radix(token);
+    let result = crate::number_from(token, start, base);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let (_, pos, radix) = crate::operand_prefix(token@);
+        assert(pos == start && radix == base);
+        assert(crate::number_outcome(token@, pos, radix, result));
+    }
+    match result {
+        Ok(_) => token.len() - start + 1,
+        Err(NumberError::Digit(i)) | Err(NumberError::Overflow(i)) => i - start + 1,
+        Err(_) => 0,
+    }
+}
+
 /// Ordinary parse calls fields_of with comments enabled. A fifth
 /// token stops the outer loop without another exit guard.
 #[cfg_attr(verus_keep_ghost, verus_spec(v =>
@@ -79,6 +110,8 @@ fn field_space(b: u8) -> bool {
     ensures
         v.outer <= end - start + 1,
         v.tokens <= 5,
+        v.tokens == 0 ==> v.number == 0,
+        v.number <= end - start + 3,
         v.tokens <= end - start,
         v.inner <= end - start + v.tokens,
 ))]
@@ -86,13 +119,17 @@ fn scan_fields(source: &[u8], start: usize, end: usize) -> FieldVisits {
     let mut i = start;
     let mut outer = 0;
     let mut inner = 0;
+    let mut number = 0;
     let mut tokens = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant_except_break start <= i <= end <= source.len(), source.len() <= 524288,
             outer <= i - start, inner <= i - start + tokens,
             tokens <= i - start, tokens < 5,
+            tokens == 0 ==> number == 0,
+            tokens > 0 ==> number <= i - start + tokens - 1,
         ensures outer <= end - start + 1, tokens <= end - start,
             tokens <= 5, inner <= end - start + tokens,
+            tokens == 0 ==> number == 0, number <= end - start + 3,
         decreases end - i,
     ))]
     loop {
@@ -103,7 +140,6 @@ fn scan_fields(source: &[u8], start: usize, end: usize) -> FieldVisits {
         if field_space(source[i]) {
             i += 1;
         } else {
-            #[cfg(verus_keep_ghost)]
             let first = i;
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant_except_break start <= first <= i <= end <= source.len(), source.len() <= 524288,
@@ -122,13 +158,16 @@ fn scan_fields(source: &[u8], start: usize, end: usize) -> FieldVisits {
                 }
                 i += 1;
             }
+            if tokens > 0 && tokens < 4 {
+                number += operand_visits(&source[first..i]);
+            }
             tokens += 1;
             if tokens == 5 {
                 break;
             }
         }
     }
-    FieldVisits { outer, inner, tokens }
+    FieldVisits { outer, inner, number, tokens }
 }
 
 /// Count physical-line and field-loop entries in bootstrap/front.o64.
@@ -143,6 +182,7 @@ fn scan_fields(source: &[u8], start: usize, end: usize) -> FieldVisits {
         visits.inner <= source.len() + visits.tokens,
         visits.tokens <= source.len(),
         visits.rows <= visits.lines,
+        visits.number <= source.len() + 3 * visits.rows,
         visits.first_bad_width.is_none() ==> visits.tokens == 4 * visits.rows,
         visits.first_bad_width.is_none() ==> visits.inner <= source.len() + 4 * visits.rows,
         visits.first_bad_width.is_some() ==> 1 <= visits.first_bad_width.unwrap() <= visits.lines,
@@ -160,10 +200,11 @@ pub fn ordinary_front_line_visits(source: &[u8]) -> FrontLineVisits {
     let mut first_bad_width: Option<usize> = None;
     let mut outer = 0;
     let mut inner = 0;
+    let mut number = 0;
     let mut tokens = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
-            rows <= lines,
+            rows <= lines, number <= cursor + 3 * rows, number <= len + 3 * rows,
             first_bad_width.is_none() ==> tokens == 4 * rows,
             first_bad_width.is_some() ==> 1 <= first_bad_width.unwrap() <= lines,
             outer <= cursor + lines, inner <= cursor + tokens, tokens <= cursor,
@@ -180,6 +221,7 @@ pub fn ordinary_front_line_visits(source: &[u8]) -> FrontLineVisits {
     while cursor < len {
         let stop = scan_line_end(source, cursor);
         let fields = scan_fields(source, cursor, stop);
+        number += fields.number;
         outer += fields.outer;
         inner += fields.inner;
         tokens += fields.tokens;
@@ -212,7 +254,7 @@ pub fn ordinary_front_line_visits(source: &[u8]) -> FrontLineVisits {
         }
     }
     FrontLineVisits {
-        lines, line_end: cursor, parse: lines + 1, outer, inner, tokens, rows, first_bad_width,
+        lines, line_end: cursor, parse: lines + 1, outer, inner, number, tokens, rows, first_bad_width,
     }
 }
 

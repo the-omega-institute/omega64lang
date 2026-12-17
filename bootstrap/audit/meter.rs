@@ -398,7 +398,7 @@ fn publication_fuel_matches_native_runtime() {
     }
 }
 
-fn replay_front(compiler: &str, input: &str, fuel: usize) -> Result<(usize, usize, usize, usize), String> {
+fn replay_front(compiler: &str, input: &str, fuel: usize) -> Result<(usize, usize, usize, usize, usize), String> {
     let original = Meter::parse(compiler);
     let start = original.functions.last().unwrap().pos;
     let setup = if input.contains('\x0c') {
@@ -426,7 +426,7 @@ fn replay_front(compiler: &str, input: &str, fuel: usize) -> Result<(usize, usiz
         .map(|i| run.stats.loop_visits.get(&i.pos).copied().unwrap_or(0));
     let (outer, inner) = (fields.next().unwrap(), fields.next().unwrap());
     assert!(fields.next().is_none());
-    Ok((visits("parse"), visits("line_end"), outer, inner))
+    Ok((visits("parse"), visits("line_end"), outer, inner, visits("number")))
 }
 
 #[test]
@@ -463,27 +463,30 @@ fn ordinary_front_line_proof_matches_compiler_control() {
 #[test]
 fn ordinary_front_accounts_for_the_eof_guard() {
     let quota_rows = "plus 0 0 0\n".repeat(4096);
-    for (input, lines) in [
-        ("plus 0 0 0", 1),
-        ("plus 0 0 0\n", 1),
-        ("# first\n  \t\x0c\r\nplus\t  0 0 0#last", 3),
-        ("\n# first\nplus 0 0 0\r\n# final", 4),
-        ("plus 0 0 0\n\n", 2),
-        (quota_rows.as_str(), 4096),
+    for (input, lines, rows, numbers) in [
+        ("plus 0 0 0", 1, 1, 6),
+        ("plus 0 0 0\n", 1, 1, 6),
+        ("# first\n  \t\x0c\r\nplus\t  0 0 0#last", 3, 1, 6),
+        ("\n# first\nplus 0 0 0\r\n# final", 4, 1, 6),
+        ("plus 0 0 0\n\n", 2, 1, 6),
+        ("plus 0x0A 2 0\nplus $000 0003 0", 2, 2, 18),
+        (quota_rows.as_str(), 4096, 4096, 24576),
     ] {
         let expected = ordinary_front_line_visits(input.as_bytes());
         assert_eq!(expected.lines, lines);
         assert_eq!(expected.first_bad_width, None);
-        assert_eq!(expected.rows, if input == quota_rows { 4096 } else { 1 });
+        assert_eq!(expected.rows, rows);
+        assert_eq!(expected.number, numbers);
+        assert!(expected.number <= input.len() + 3 * expected.rows);
         assert_eq!(expected.tokens, 4 * expected.rows);
         assert!(expected.inner <= input.len() + 4 * expected.rows);
         assert_eq!(expected.parse, lines + 1);
         assert_eq!(expected.line_end, input.len() + usize::from(!input.ends_with('\n')));
         assert_eq!(
             replay_front(COMPILER, input, COMPILER_FUEL as usize).unwrap(),
-            (expected.parse, expected.line_end, expected.outer, expected.inner)
+            (expected.parse, expected.line_end, expected.outer, expected.inner, expected.number)
         );
-        println!("{} bytes, {lines} lines, parse {}, line_end {}", input.len(), expected.parse, expected.line_end);
+        println!("{} bytes, {lines} lines, parse {}, line_end {}, number {numbers}", input.len(), expected.parse, expected.line_end);
     }
 }
 
@@ -496,7 +499,7 @@ fn ordinary_front_meter_detects_a_changed_cursor_and_preserves_first_error() {
         1,
     );
     let expected = ordinary_front_line_visits(input.as_bytes());
-    let (parse, line_end, _, _) = replay_front(&changed, input, COMPILER_FUEL as usize).unwrap();
+    let (parse, line_end, _, _, _) = replay_front(&changed, input, COMPILER_FUEL as usize).unwrap();
     assert_eq!(parse, expected.parse);
     assert_eq!(line_end, 6);
     assert_ne!(line_end, expected.line_end);
