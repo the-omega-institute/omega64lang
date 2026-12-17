@@ -7,13 +7,15 @@ use omega64lang_core::buffer_rules::{
 };
 use omega64lang_core::charge;
 use omega64lang_core::control::{
-    commit_output, control_meter, has_first_handle_guard, next_pc, pop_frame, return_word,
-    start_call, take_operands, Control, Fault,
+    advance_replay_pc, commit_output, debit_replay_ticks, enter_replay_child,
+    has_first_handle_guard, replay_control_step, return_word, take_operands, take_replay_word,
+    Fault, PcMove, ReplayControl, ReplayFrame, ReplayProgress,
 };
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
 const CELL_LIMIT: usize = MEMORY_BYTES / WORD_BYTES;
+const ROOT_FRAME: ReplayFrame = ReplayFrame { pc: 0, depth: 1, base: 0 };
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -46,7 +48,7 @@ struct Interpreter<'a> {
     stats: Stats,
 }
 
-// verus-boundary 1e03b65f7acff55efa5efe614b82955e54148c842c2a4bd74a5280482bceed7b 将源码字节装入 VM 缓冲区 1，将缓冲区 2 和 3 置空，以 mode=3 解释源码函数图。主函数须返回零且末段核验成功才能交出内存产物与统计。
+// verus-boundary 98c125fc69f9a3c925d9362726579c69d5a3d885e914ce51923b959c648929f2 将源码字节装入 VM 缓冲区 1，将缓冲区 2 和 3 置空，以 mode=3 解释源码函数图。主函数须返回零且末段核验成功才能交出内存产物与统计。
 pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
     let mut machine = Interpreter {
         functions,
@@ -63,7 +65,7 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     machine.allocate(std::iter::empty())?;
     machine.tick(3)?;
     let mut stack = Vec::new();
-    machine.function(functions.len() - 1, &mut [Word::default(); 64], 1, 0, &mut stack)?;
+    machine.function(functions.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack)?;
     let result = return_word(&stack, 0).ok_or("invalid main return stack")?;
     if result.value != 0 {
         return Err(format!("main returned {}, expected 0", result.value));
@@ -76,9 +78,11 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
 }
 
 impl Interpreter<'_> {
-    // verus-boundary d9a4fdea58bf72a03c9a5b69412b04de32e211d5b9b3f3d012d5ef76f0da1c06 用 Verus 核验的 charge 扣减 VM 剩余 tick 配额，成功后把扣减量写入统计，预算不足时提前返回。
+    // verus-boundary c0fa96291770fc2a9000bc3e04d1efcbd9642e6826889e91e285f66442effb50 将已证燃料扣减结果转换为失败诊断或更新统计。
     fn tick(&mut self, count: usize) -> Result<()> {
-        self.fuel = charge(self.fuel, count).ok_or("tick limit exceeded")?;
+        if !debit_replay_ticks(&mut self.fuel, count) {
+            return Err("tick limit exceeded".into());
+        }
         self.stats.ticks += count;
         Ok(())
     }
@@ -126,69 +130,66 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary 817d793e3cc2d1a2770f262580c7298886f06cb618cfd3e06f5e4636379f8f2e 在 Rust 中沿已证跳转解释帧。局部栈由实际共享栈和帧基址确定，返回时核对唯一栈字。
+    // verus-boundary d65192e22a423dfed33acda657f219844993b903aa52d6cfbddf8c45cc7ef878 解码已解析的指令，把 K5 跟踪返回的布尔值和宿主效果接到已证的 PC、栈与燃料更新。
     fn function(
-        &mut self, id: usize, slots: &mut [Word; 64], depth: usize, prefix: usize,
+        &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
     ) -> Result<()> {
-        if depth > 128 {
+        if frame.depth > 128 {
             return Err("call depth exceeds 128".into());
         }
-        self.stats.peak_calls = self.stats.peak_calls.max(depth);
+        self.stats.peak_calls = self.stats.peak_calls.max(frame.depth);
         let function = self.functions.get(id).ok_or("invalid function index")?;
-        let mut pc = 0;
         loop {
-            let instruction = function.code.get(pc).ok_or("invalid instruction index")?;
-            let local = charge(stack.len(), prefix).ok_or("invalid active stack frame")?;
-            let next = pc + 1;
+            let instruction = function.code.get(frame.pc).ok_or("invalid instruction index")?;
+            let local = charge(stack.len(), frame.base).ok_or("invalid active stack frame")?;
             self.stats.instructions += 1;
             let position =
                 |reason: String| format!("fn {id}, source byte {}: {reason}", instruction.pos);
-            let route = |target, jump, backward| {
-                next_pc(pc, function.code.len(), target, jump, backward)
-                    .ok_or_else(|| position("invalid control target".into()))
-            };
-            pc = match instruction.kind {
-                Kind::If(destination) => {
-                    let (spent, fault) = control_meter(Control::If, self.fuel, local);
-                    self.tick(spent).map_err(position)?;
-                    match fault {
-                        Some(Fault::Fuel) => return Err(position("tick limit exceeded".into())),
-                        Some(Fault::Stack) => return Err(position("operand stack underflow".into())),
-                        None => {}
-                    }
-                    let word = pop(stack, prefix).map_err(position)?;
-                    let truth = self.trace.condition(word).map_err(position)?;
-                    route(Some(destination), !truth, false)?
-                }
+            let (control, invalid) = match instruction.kind {
+                Kind::If(destination) => (ReplayControl::If(destination), "invalid control target"),
                 Kind::Break(destination) | Kind::Else(destination) => {
-                    route(Some(destination), true, false)?
+                    (ReplayControl::Move(PcMove::Forward(destination)), "invalid control target")
                 }
-                Kind::End(Some(destination)) => route(Some(destination), true, true)?,
-                Kind::End(None) => route(None, false, false)?,
-                Kind::Loop => {
-                    let (spent, fault) = control_meter(Control::Loop, self.fuel, local);
-                    self.tick(spent).map_err(position)?;
-                    if fault.is_some() {
-                        return Err(position("tick limit exceeded".into()));
-                    }
-                    route(None, false, false)?
-                }
+                Kind::End(Some(destination)) => (
+                    ReplayControl::Move(PcMove::Backward(destination)), "invalid control target",
+                ),
+                Kind::End(None) => (ReplayControl::Move(PcMove::Next), "invalid control target"),
+                Kind::Loop => (ReplayControl::Loop, "invalid control target"),
                 Kind::Return | Kind::Finish => {
-                    return return_word(stack, prefix).map(|_| ())
-                        .ok_or_else(|| position(format!("return stack has {local} words")));
+                    (ReplayControl::Return, "invalid control target")
                 }
                 Kind::Call(callee) => {
-                    self.call(id, callee, depth, prefix, stack, position)?;
-                    next
+                    self.call(id, callee, frame, stack, position)?;
+                    (ReplayControl::Move(PcMove::Next), "invalid instruction index")
                 }
                 kind => {
-                    self.step(kind, prefix, slots, stack)
+                    self.step(kind, frame.base, slots, stack)
                         .map_err(position)?;
-                    next
+                    (ReplayControl::Move(PcMove::Next), "invalid instruction index")
                 }
             };
-            let local = charge(stack.len(), prefix).ok_or("invalid active stack frame")?;
+            let before = self.fuel;
+            let result = replay_control_step(stack, &mut frame, function.code.len(), &mut self.fuel, control);
+            self.stats.ticks += before - self.fuel;
+            match result {
+                ReplayProgress::Moved => {}
+                ReplayProgress::Condition { target, word } => {
+                    let truth = self.trace.condition(word).map_err(position)?;
+                    let edge = PcMove::IfFalse { target, truth };
+                    if !advance_replay_pc(&mut frame, function.code.len(), edge) {
+                        return Err(position(invalid.into()));
+                    }
+                }
+                ReplayProgress::Returned => return Ok(()),
+                ReplayProgress::Fuel => return Err(position("tick limit exceeded".into())),
+                ReplayProgress::EmptyFrame => return Err(position("operand stack underflow".into())),
+                ReplayProgress::InvalidTarget => return Err(position(invalid.into())),
+                ReplayProgress::InvalidReturn => {
+                    return Err(position(format!("return stack has {local} words")));
+                }
+            }
+            let local = charge(stack.len(), frame.base).ok_or("invalid active stack frame")?;
             self.stats.peak_stack = self.stats.peak_stack.max(local);
             self.stats.peak_combined = self.stats.peak_combined.max(stack.len());
             if local > VALUE_LIMIT {
@@ -197,25 +198,26 @@ impl Interpreter<'_> {
         }
     }
 
-    // verus-boundary f5a86001893acf6ca8c51e8806d20f8f330df520a838d0a9ebfa23d2c6f198d8 绑定调用点位置，执行已证共享栈传参与 Rust 调用。内层错误保留最初生成的位置和错误内容。
+    // verus-boundary f62cde912f1eaf6d792ac218157ee2c56db9514dbc49c54b5aedc576c82e43d6 将已证子帧进入接到 Rust 调用和错误传播，统计已提交的扣费。
     fn call(
-        &mut self, caller: usize, callee: usize, depth: usize, prefix: usize,
+        &mut self, caller: usize, callee: usize, parent: ReplayFrame,
         stack: &mut Vec<Word>, position: impl Fn(String) -> String,
     ) -> Result<()> {
         let count = self.functions.get(callee).ok_or_else(|| position("invalid callee".into()))?.args;
         let mut slots = [Word::default(); 64];
-        let (spent, entry) = start_call(stack, &mut slots, caller, callee, count, depth, prefix, self.fuel);
-        self.tick(spent).map_err(&position)?;
+        let before = self.fuel;
+        let entry = enter_replay_child(stack, &mut slots, caller, callee, count, parent, &mut self.fuel);
+        self.stats.ticks += before - self.fuel;
         let child = entry.map_err(|fault| {
             position(match fault {
                 Fault::Fuel => "tick limit exceeded while entering function".into(),
                 Fault::Stack => "argument stack or call limit exceeded".into(),
             })
         })?;
-        self.function(callee, &mut slots, depth + 1, child, stack)
+        self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary 5edb4039db4603ba004ef178910383ac9e5ac1ab55fa724fb4d2bae4e755d1f6 按实际顺序分派指令，在两组取参之间检查右句柄。已证规则提交栈与扣费，Rust 和 K5 执行原语。
+    // verus-boundary 56522274911184e8aa0e4564138b635d4e53ecfc4f65e19e4bafe0dc4d22c844 按实际顺序分派指令，在两组取参之间检查右句柄。已证规则提交栈与扣费，Rust 和 K5 执行原语。
     fn step(
         &mut self,
         kind: Kind,
@@ -227,8 +229,13 @@ impl Interpreter<'_> {
             Kind::Push(word) => Some(word.into()),
             Kind::Get(slot) => Some(slots[slot]),
             Kind::Set(slot) => {
-                self.tick(1)?;
-                slots[slot] = pop(stack, prefix)?;
+                let before = self.fuel;
+                let taken = take_replay_word(stack, prefix, &mut self.fuel);
+                self.stats.ticks += before - self.fuel;
+                slots[slot] = taken.map_err(|fault| match fault {
+                    Fault::Fuel => "tick limit exceeded",
+                    Fault::Stack => "value stack underflow",
+                })?;
                 None
             }
             Kind::Text { start, end } => {
@@ -413,11 +420,6 @@ fn index(word: u64) -> Result<usize> {
     usize::try_from(word).map_err(|_| "offset does not fit host index".into())
 }
 
-// verus-boundary 5cffa59bf78d4982ed646ea658eeb252c4754a76cd728f40542f44bafeef53d0 将已证共享栈弹栈的空结果转换成解释器栈下溢错误。
-fn pop(stack: &mut Vec<Word>, prefix: usize) -> Result<Word> {
-    pop_frame(stack, prefix).ok_or_else(|| "value stack underflow".into())
-}
-
 #[cfg(test)]
 mod buffer_regressions {
     use super::*;
@@ -557,7 +559,7 @@ mod call_regressions {
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 1);
         let mut stack = vec![99.into(), 41.into(), 42.into()];
-        let fail = vm.call(1, 0, 1, 0, &mut stack, |reason| reason);
+        let fail = vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason);
         assert!(fail.unwrap_err().contains("tick limit"));
         assert_eq!(vm.fuel, 0);
         assert_eq!(stack.iter().map(|value| value.value).collect::<Vec<_>>(), [99, 41]);
@@ -569,7 +571,7 @@ mod call_regressions {
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 50);
         let mut stack = vec![99.into(), 42.into()];
-        let fail = vm.call(1, 0, 1, 0, &mut stack, |reason| reason);
+        let fail = vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason);
         assert!(fail.unwrap_err().contains("division by zero"));
         assert_eq!(stack.iter().map(|value| value.value).collect::<Vec<_>>(), [99]);
     }
@@ -580,13 +582,13 @@ mod call_regressions {
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 3);
         let mut stack = vec![99.into(), 41.into(), 42.into()];
-        vm.call(1, 0, 1, 0, &mut stack, |reason| reason).unwrap();
+        vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason).unwrap();
         assert_eq!(vm.fuel, 0);
         assert_eq!(stack.iter().map(|value| value.value).collect::<Vec<_>>(), [99, 42]);
 
         let mut vm = interpreter(&functions, 3);
         let mut stack = vec![41.into()];
-        let fail = vm.call(1, 0, 1, 0, &mut stack, |reason| reason);
+        let fail = vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason);
         assert!(fail.unwrap_err().contains("argument stack or call limit"));
         assert_eq!(vm.fuel, 3);
         assert_eq!(stack.len(), 1);
@@ -599,7 +601,7 @@ mod call_regressions {
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 150);
         let mut stack = Vec::new();
-        let failure = vm.function(2, &mut [Word::default(); 64], 1, 0, &mut stack).unwrap_err();
+        let failure = vm.function(2, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
         assert_eq!(failure, format!("fn 0, source byte {}: division by zero",
             src.windows(3).position(|w| w == b"div").unwrap()));
         assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [55, 77, 66]);
@@ -618,7 +620,7 @@ mod call_regressions {
         let functions = source::parse(src.as_bytes()).unwrap();
         let mut vm = interpreter(&functions, 10_000);
         let mut stack = Vec::new();
-        vm.function(127, &mut [Word::default(); 64], 1, 0, &mut stack).unwrap();
+        vm.function(127, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap();
         assert_eq!(stack.len(), 1);
         assert_eq!(stack[0].value, 128);
         assert_eq!(vm.stats.peak_calls, 128);
@@ -631,9 +633,41 @@ mod call_regressions {
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 7);
         let mut stack = Vec::new();
-        let failure = vm.function(2, &mut [Word::default(); 64], 1, 0, &mut stack).unwrap_err();
+        let failure = vm.function(2, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
         assert_eq!(failure, "fn 0, source byte 19: tick limit exceeded");
         assert_eq!(vm.fuel, 0);
         assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [55, 77, 66, 1]);
+    }
+
+    #[test]
+    fn invalid_fallthrough_is_reported_at_the_step_that_owns_it() {
+        let mut functions = source::parse(b"fn main | : 42 ;").unwrap();
+        let function = &mut functions[0];
+        function.code.pop();
+        let pos = function.code[0].pos;
+        let mut vm = interpreter(&functions, 1);
+        let mut stack = Vec::new();
+        let error = vm.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+        assert_eq!(error, format!("fn 0, source byte {pos}: invalid instruction index"));
+        assert_eq!(vm.fuel, 0);
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].value, 42);
+    }
+
+    #[test]
+    fn a_forged_branch_keeps_the_paid_pop_and_ancestor_prefix() {
+        let mut functions = source::parse(b"fn main | : 1 if end 0 ;").unwrap();
+        let branch = &mut functions[0].code[1];
+        let pos = branch.pos;
+        branch.kind = Kind::If(usize::MAX);
+        let mut vm = interpreter(&functions, 2);
+        let mut stack = vec![99.into()];
+        let frame = ReplayFrame { pc: 0, depth: 2, base: 1 };
+        let error = vm.function(0, &mut [Word::default(); 64], frame, &mut stack).unwrap_err();
+        assert_eq!(error, format!("fn 0, source byte {pos}: invalid control target"));
+        assert_eq!(vm.fuel, 0);
+        assert_eq!(vm.stats.ticks, 2);
+        assert_eq!(vm.stats.instructions, 2);
+        assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [99]);
     }
 }
