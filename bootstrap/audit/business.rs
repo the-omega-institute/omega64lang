@@ -63,7 +63,9 @@ fn check_targets(nodes: &[Node], goals: &[Goal]) -> Result<(), String> {
             && omega64lang_core::division_proof::eval_division(goal.op, goal.x, goal.y, goal.z)
                 != Some(goal.out)
         {
-            return Err(format!("business goal row {row}: division relation disagreement"));
+            return Err(format!(
+                "business goal row {row}: division relation disagreement"
+            ));
         }
         let inputs = [node.x, node.y, node.z];
         let [x, y, z] = std::array::from_fn(|slot| {
@@ -104,7 +106,7 @@ impl Candidate<'_> {
 /// Bind the supported Rust grammar to the original graph and independently
 /// check the requested closed observations. Prefix identity relies on the
 /// receiver's trust decision about the supplied reference program.
-// verus-boundary 76d7823545131fe0fa4567f487d095226e0fcf18b26d116939a24a4c478b2804 使用独立的有限业务 Rust 文法对照三槽和前缀全字节，调用冻结 K5 核验接收者目标。Rust 求值语义另证。
+// verus-boundary 58e48b9698916593cec76a20f6d3aa4ebc7bab4727e84c2af5575107bafeba97 使用独立的有限业务 Rust 文法对照三槽和前缀全字节，调用冻结 K5 核验接收者目标。Rust 求值语义另证。
 pub(super) fn check_business(
     source: &[u8],
     goals: &[u8],
@@ -133,12 +135,25 @@ pub(super) fn check_business(
         ));
     }
 
+    let prefix = trusted_prefix(trusted)?;
+    let head = &rust[..prefix.len().min(rust.len())];
+    let line_at = |end| 1 + head[..end].iter().filter(|&&b| b == b'\n').count();
+    if let Some(first) = super::first_difference(prefix, head) {
+        let line = line_at(first);
+        let reason = if first == head.len() {
+            "got EOF"
+        } else {
+            "mismatch"
+        };
+        return Err(format!(
+            "trusted business prefix: line {line}, byte {first}: {reason}"
+        ));
+    }
     let mut candidate = Candidate {
         bytes: rust,
-        offset: 0,
-        line: 1,
+        offset: head.len(),
+        line: line_at(head.len()),
     };
-    candidate.expect("trusted business prefix", trusted_prefix(trusted)?)?;
     candidate.expect("business entry", ENTRY)?;
     for (row, node) in nodes.iter().enumerate() {
         // This grammar describes the sole permitted statement. The raw node

@@ -393,6 +393,15 @@ fn business_reports_first_byte_and_node_for_rewired_or_modified_rows() {
 }
 
 #[test]
+fn business_prefix_diagnostics_only_disclose_the_position() {
+    let changed = BUSINESS_RUST.replace("selected prefix", "altered prefix");
+    assert_eq!(
+        check_example(changed.as_bytes()).unwrap_err(),
+        "trusted business prefix: line 1, byte 17: mismatch"
+    );
+}
+
+#[test]
 fn business_rejects_prefix_entry_and_tail_changes() {
     let rust = BUSINESS_RUST.as_bytes();
     for (candidate, expected) in [
