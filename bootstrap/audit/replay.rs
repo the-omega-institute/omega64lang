@@ -1,7 +1,7 @@
 use super::k5::{self, Trace, Word};
 use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
 use super::ARTIFACT_LIMIT;
-use omega64lang_core::audit_rules::{charge_used, stack_matches, valid_handle};
+use omega64lang_core::audit_rules::{call_prefix, charge_used, stack_matches, valid_handle};
 use omega64lang_core::charge;
 use std::collections::BTreeMap;
 
@@ -16,6 +16,7 @@ pub struct Stats {
     pub instructions: u64,
     pub ticks: usize,
     pub peak_stack: usize,
+    pub peak_combined: usize,
     pub peak_calls: usize,
     pub peak_cells: usize,
     pub buffers: usize,
@@ -39,7 +40,7 @@ struct Interpreter<'a> {
     stats: Stats,
 }
 
-// verus-boundary ea8abf8015dffda86b54c11342faf850fd6e26598e2c6d3d642d800dc42073c8 将源码字节装入 VM 缓冲区 1，将缓冲区 2 和 3 置空，以 mode=3 解释源码函数图。主函数须返回零且末段核验成功才能交出内存产物与统计。
+// verus-boundary f3c1e55c7f225bdbe92c0da4e27748aab1da2d9f1d0625bd91553192adc590fd 将源码字节装入 VM 缓冲区 1，将缓冲区 2 和 3 置空，以 mode=3 解释源码函数图。主函数须返回零且末段核验成功才能交出内存产物与统计。
 pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
     let mut machine = Interpreter {
         functions,
@@ -55,7 +56,7 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     machine.allocate(std::iter::empty())?;
     machine.allocate(std::iter::empty())?;
     machine.tick(3)?;
-    let result = machine.function(functions.len() - 1, &[], 1)?;
+    let result = machine.function(functions.len() - 1, &[], 1, 0)?;
     if result.value != 0 {
         return Err(format!("main returned {}, expected 0", result.value));
     }
@@ -117,8 +118,8 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary adeaffb3d4c3f4ef3935fcf4c062a227434248d37349a8c623d9302a188c45e3 按解析所得的指令位置解释函数帧。Rust 负责参数槽、循环回边、break 和返回时的栈状态，字层分支值由 K5 证书对应。
-    fn function(&mut self, id: usize, args: &[Word], depth: usize) -> Result<Word> {
+    // verus-boundary 0b3a9e5db75dec082bcf1bad841cb320b310694e698d8a46b8a5df4ea5390145 按解析所得的指令位置解释函数帧。Rust 负责参数槽、循环回边、break 和返回时的栈状态，字层分支值由 K5 证书对应。
+    fn function(&mut self, id: usize, args: &[Word], depth: usize, prefix: usize) -> Result<Word> {
         if depth > 128 {
             return Err("call depth exceeds 128".into());
         }
@@ -160,23 +161,25 @@ impl Interpreter<'_> {
                     return pop(&mut stack);
                 }
                 kind => {
-                    self.step(kind, depth, &mut slots, &mut stack)
+                    self.step(kind, depth, prefix, &mut slots, &mut stack)
                         .map_err(position)?;
                     next
                 }
             };
             self.stats.peak_stack = self.stats.peak_stack.max(stack.len());
+            self.stats.peak_combined = self.stats.peak_combined.max(prefix + stack.len());
             if stack.len() > VALUE_LIMIT {
                 return Err(position("value stack limit exceeded".into()));
             }
         }
     }
 
-    // verus-boundary 18053a5ee9d84a906b6d17204215b3030be82c4d04a5325174762a06f8ccd993 把取值、赋值、调用、字面量和原语指令分派到解释器状态。用 charge 检查实参或操作数数量，Rust 更新槽位、栈和调用帧。
+    // verus-boundary 05b8bf98113c917a6c9d30b8703223678c082d97f0653b730959de529994e20d 把取值、赋值、调用、字面量和原语指令分派到解释器状态。用 charge 检查实参或操作数数量，Rust 更新槽位、栈和调用帧。
     fn step(
         &mut self,
         kind: Kind,
         depth: usize,
+        prefix: usize,
         slots: &mut [Word],
         stack: &mut Vec<Word>,
     ) -> Result<()> {
@@ -193,8 +196,10 @@ impl Interpreter<'_> {
             }
             Kind::Call(callee) => {
                 let count = self.functions[callee].args;
-                let base = charge(stack.len(), count).ok_or("argument stack underflow")?;
-                let result = self.function(callee, &stack[base..], depth + 1)?;
+                let child = call_prefix(depth, prefix, stack.len(), count)
+                    .ok_or("argument stack or call limit exceeded")?;
+                let base = child - prefix;
+                let result = self.function(callee, &stack[base..], depth + 1, child)?;
                 stack.truncate(base);
                 stack.push(result);
                 None

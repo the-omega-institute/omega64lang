@@ -107,7 +107,7 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-// verus-boundary 8b59b7bba73b3aa5ff4e4894d8f185d2f54bc92474d7f651fdad61b08b9c1711 读取有界自举输入和产物，调用重放并报告统计和单调时钟耗时。
+// verus-boundary 655775a08e9d74e902fcfe54c59d9098e05e50496b58e22404f79ca5ca922ef7 读取有界自举输入和产物，调用重放并报告统计和单调时钟耗时。
 fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
     let started = Instant::now();
     let input = read(input, source::SOURCE_LIMIT)?;
@@ -123,8 +123,8 @@ fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
         nodes.len()
     );
     println!(
-        "replay: {} instructions, {} ticks, peak {} call frames, peak {} words/frame, peak {} live buffer cells, {} charged cells, {} buffers",
-        stats.instructions, stats.ticks, stats.peak_calls, stats.peak_stack, stats.peak_cells, stats.charged_cells, stats.buffers
+        "replay: {} instructions, {} ticks, peak {} call frames, peak {} words/frame, peak {} combined words, peak {} live buffer cells, {} charged cells, {} buffers",
+        stats.instructions, stats.ticks, stats.peak_calls, stats.peak_stack, stats.peak_combined, stats.peak_cells, stats.charged_cells, stats.buffers
     );
     println!(
         "K5: {} checked rows, {} segments, peak {} rows/segment, {} in-segment references, {} invalid raw calls; check_closed {:?}, total {:?}",
@@ -133,7 +133,7 @@ fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-// verus-boundary 6468bd3d41eb5013be9edc4bf89b223f42df609e9fb9005e2af54f99a34d9f9d 读取四份有界文件，将字节传给独立业务审计并报告成功。
+// verus-boundary 9627487b780f36eedc3971a1dd09415b1a8f6db25cb2f2ae4d622257a2792fdd 读取四份有界文件，将字节传给独立业务审计并报告成功。
 fn run_business(source: &Path, goal: &Path, rust: &Path, trusted: &Path) -> Result<(), String> {
     let source = read(source, source::SOURCE_LIMIT)?;
     let goal = read(goal, source::SOURCE_LIMIT)?;
@@ -142,7 +142,7 @@ fn run_business(source: &Path, goal: &Path, rust: &Path, trusted: &Path) -> Resu
         .map_err(|_| "reference program is unreadable or exceeds 16 MiB")?;
     business::check_business(&source, &goal, &rust, &trusted)?;
     business::audit_runtime(&rust)?;
-    println!("business structural audit and K5 goal check OK. Division opcodes 11,12,30,31 bound to Verus source. External print excluded.");
+    println!("business structural audit and K5 goal check OK. All 33 word operations bound to Verus source. External print excluded.");
     Ok(())
 }
 

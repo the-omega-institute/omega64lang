@@ -46,14 +46,24 @@ The module retains the emitted code and inserts specifications and proofs.
 The only excluded statement prints the result. The auditor checks its spelling
 and checks that the proof's rejection guard is the one in the actual row.
 
-For opcodes 11, 12, 30 and 31 the proof covers all three u64 operands,
-validity, the raw zero on invalid input, and the result on valid input.
+For all 33 opcodes and all three u64 arguments, the proof covers
+[operand validity](crates/omega64lang-core/src/native_laws.rs), the raw
+zero on invalid input and the [frozen result relation](crates/omega64lang-core/src/native_k5.rs)
+on valid input. The latter file contains the verbatim definitions from
+omega64mm0 0.1.0. The K5 relation for resolved operands has no reference flags.
+The independent graph check retains the actual flags and original references.
 A failed guard reaches the Rust assertion before evaluation. The mathematical
 [division relation](crates/omega64lang-core/src/division_proof.rs) distinguishes
-positive and ordinary remainders. The extraction of executable lines, the
+positive and ordinary remainders. The [graph proof](crates/omega64lang-core/src/business_graph.rs) starts
+with a closed K5 graph and matching canonical statements. It resolves
+the three operands from prior rows or literals. The production call in
+`emit_checked_row` preserves the prefix and returns the unique expected
+word. Induction gives equality of the resolved observations. These premises
+still depend on the selected input and the binding of the actual text.
+The extraction of executable lines, the
 source parser and row comparison remain reviewed Rust. Output, assertion
-handling, rustc and the operating system are external. Other opcodes and
-general compiler correctness require additional proofs. See [the verification roadmap](https://github.com/the-omega-institute/omega64lang/issues/27).
+handling, rustc and the operating system are external. General compiler
+correctness requires additional proofs. See [the verification roadmap](https://github.com/the-omega-institute/omega64lang/issues/27).
 
 Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
 MM0 computation profile with a fixed board premise. The same parsed rows
