@@ -1,3 +1,4 @@
+use omega64lang_core::audit_rules::{identifier_byte, space, stack_after, stack_matches};
 use std::collections::BTreeMap;
 
 pub const SOURCE_LIMIT: usize = 524_288;
@@ -77,15 +78,13 @@ struct Lexer<'a> {
     pos: usize,
 }
 
-fn space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
-}
-
+// verus-boundary 3f29246ffccc89bf2891582c09c962858e981a08e1e684d00c2a37413953e7d5 将从零计数的源码字节位置和失败原因编码为诊断文本。
 fn at(pos: usize, reason: &str) -> String {
     format!("source byte {pos}: {reason}")
 }
 
 impl<'a> Lexer<'a> {
+    // verus-boundary 4661fce66fc86c120a424ee83332a719bbfbb32e6a6c647cd20d26ff4d6272e2 在原始源码字节中跳过约定空白和行注释，将下一词转换为借用文本和起始字节偏移。检查字面量闭合、ASCII 范围与词界，EOF 返回 None。
     fn next(&mut self) -> Result<Option<Token<'a>>> {
         while let Some(&byte) = self.bytes.get(self.pos) {
             match byte {
@@ -131,22 +130,25 @@ impl<'a> Lexer<'a> {
         Ok(Some(Token { pos, word }))
     }
 
+    // verus-boundary 0bda8d244643f079fe0dda11035cff5b807e6e05e303d43f59a36c1a6a0d0a4c 在协议需要一个词的位置读取下一词，把 EOF 转为带当前字节偏移的语法错误。
     fn require(&mut self) -> Result<Token<'a>> {
         self.next()?
             .ok_or_else(|| at(self.pos, "unexpected end of source"))
     }
 }
 
+// verus-boundary 86f7d3052c8c80b95f8234671bc3c7914467f8f4d54a38d08f6c303cf03f7301 用 .o64 原语表把源词转换成 VM 原语编号，编号是固定表中的零基位置。
 fn primitive(name: &str) -> Option<usize> {
     PRIMITIVES.iter().position(|entry| entry.0 == name)
 }
 
+// verus-boundary 201f5d24460f9b38032faf23de44a7bc5cd67acad87176f14ca9cd2b9ed6fde6 把源码词转换为借用的函数或变量名。Verus 规则校验首字节及后续字节，Rust 按固定控制词和原语表检查保留名。
 fn name(token: Token<'_>) -> Result<&str> {
     let bytes = token.word.as_bytes();
-    if bytes.first().is_some_and(u8::is_ascii_lowercase)
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+    if bytes
+        .first()
+        .is_some_and(|&byte| identifier_byte(byte, true))
+        && bytes[1..].iter().all(|&byte| identifier_byte(byte, false))
         && !matches!(
             token.word,
             "fn" | "if" | "else" | "end" | "loop" | "break" | "return"
@@ -170,6 +172,7 @@ enum Block {
     },
 }
 
+// verus-boundary 5315bb165739e49b380bc531bdcf48b3b54e274d1dd09261dec0c3273fef2643 将不超过 512 KiB 的 UTF-8 源码解码为有序函数图。保留原始字节偏移，按声明顺序分配槽位并验证函数、槽位和调用深度上限，要求末函数 main 无参数。
 pub fn parse(bytes: &[u8]) -> Result<Vec<Function>> {
     if bytes.len() > SOURCE_LIMIT {
         return Err("source exceeds 524288 bytes".into());
@@ -230,6 +233,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Function>> {
     Ok(functions)
 }
 
+// verus-boundary 248e98c29744a256ac0a87f72a43484106da71ac24620f3075e0a683bd078f16 把已校验的源码名字转换为当前函数的零基槽号，按出现顺序登记，拒绝重名和第 65 个槽位。
 fn add_var<'a>(vars: &mut BTreeMap<&'a str, usize>, token: Token<'a>) -> Result<()> {
     if vars.len() == 64 || vars.insert(name(token)?, vars.len()).is_some() {
         return Err(at(token.pos, "duplicate variable or too many slots"));
@@ -237,8 +241,9 @@ fn add_var<'a>(vars: &mut BTreeMap<&'a str, usize>, token: Token<'a>) -> Result<
     Ok(())
 }
 
+// verus-boundary 481669329a85b9dd2ec9105122e3a0f5c4800a0881f4c69cd61571d763ce20c7 调用 Verus 栈深匹配规则，将失败转换成带源码位置和期望深度的诊断。
 fn require_depth(pos: usize, depth: usize, expected: usize) -> Result<()> {
-    if depth == expected {
+    if stack_matches(depth, expected) {
         Ok(())
     } else {
         Err(at(
@@ -248,6 +253,7 @@ fn require_depth(pos: usize, depth: usize, expected: usize) -> Result<()> {
     }
 }
 
+// verus-boundary c8a5fc5a268df55af98fe874a90767a24a7f253a8759e32052b7cec3597ef9a2 把函数体词序列解码成带源码偏移的 VM 指令。Rust 解析跳转和循环，break 绑定最近的循环，Verus 栈规则检查每个指令的入栈、出栈与边界深度。
 fn body(
     lexer: &mut Lexer<'_>,
     vars: &BTreeMap<&str, usize>,
@@ -379,17 +385,24 @@ fn body(
                 }
             }
         };
-        depth = depth
-            .checked_sub(take)
-            .ok_or_else(|| at(pos, "stack underflow"))?
-            + give;
-        if depth > VALUE_LIMIT || blocks.len() > 64 {
+        depth = stack_after(depth, take, give, VALUE_LIMIT).ok_or_else(|| {
+            at(
+                pos,
+                if depth < take {
+                    "stack underflow"
+                } else {
+                    "stack depth or control nesting limit exceeded"
+                },
+            )
+        })?;
+        if blocks.len() > 64 {
             return Err(at(pos, "stack depth or control nesting limit exceeded"));
         }
         code.push(Instruction { pos, kind });
     }
 }
 
+// verus-boundary eb36e6bc22abd8b2267d16e5b4ef08f208e12146d73c902acf9f65b69dbba828 将解析后的函数图及原始字面量字节按自举 v1 协议编码成 Rust 和节点字节串。保留十进制编号和 LF，倒序取参数，每个产物独立检查字节限额。
 pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     use std::fmt::Write as _;
 
@@ -463,6 +476,7 @@ pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u
     Ok((rust.into_bytes(), nodes.into_bytes()))
 }
 
+// verus-boundary f57e6cca8446d5b62bc1cb973cca3188823db23f0e963733726f12a8757b2d55 把固定指令的节点标签和 Rust 文本分别追加到各自产物，各补一个 LF。
 fn fixed(nodes: &mut String, rust: &mut String, node: &str, line: &str) {
     nodes.push_str(node);
     nodes.push('\n');

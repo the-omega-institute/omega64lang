@@ -9,6 +9,7 @@ const OPS: &[&str] = &[
     "len", "get", "put", "push", "cat", "cut", "slice", "same", "num", "drop", "fail", "save",
     "eval", "valid", "mode",
 ];
+// verus-boundary dfe6d2af787ddec0a5fd11d59d5f15c2de3f76d7673674ee46321e6416e77784 Decode the identifier class and reserved spellings of the seed source grammar.
 fn ident(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_lowercase())
         && s.bytes()
@@ -19,6 +20,7 @@ fn ident(s: &str) -> bool {
             "fn" | "if" | "else" | "end" | "loop" | "break" | "return"
         )
 }
+// verus-boundary 1892dfffe703633295d704e90a0a2908129dfccafe3e2dd63fab74f09247059b Translate bounded UTF-8 input to source spans. The independent reader checks offsets against original bytes.
 fn tokens(src: &[u8]) -> Result<Vec<(usize, &str)>, String> {
     if src.len() > 524288 {
         return Err("source exceeds 512 KiB".into());
@@ -64,6 +66,7 @@ fn tokens(src: &[u8]) -> Result<Vec<(usize, &str)>, String> {
     Ok(out)
 }
 
+// verus-boundary b909e8249fcb593639370fe9f3d7b9f28cfaa170ea67f7bdfed543434c665009 Translate function declarations and stack instructions to Rust and node records. The independent audit reconstructs both and replays the source.
 fn compile(src: &[u8]) -> Result<(String, String), String> {
     let mut ts = tokens(src)?.into_iter();
     let mut functions = HashMap::<&str, (usize, usize, usize)>::new();
@@ -213,12 +216,14 @@ fn compile(src: &[u8]) -> Result<(String, String), String> {
     }
     Ok((rs, nodes))
 }
+// verus-boundary 2bb117e8083cff1316fdf6fb164069b059fd06a072aeb074fb8a890411f3e756 Report a seed failure to stderr and set the process status.
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
         std::process::exit(1);
     }
 }
+// verus-boundary 680a3227271c4ef60228a524ccd6721a6b5d595b318f477b2c2cee8507dc6831 Load the source file and publish the initial two artifacts under a fresh directory.
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::{env, fs, io::Read, path::Path};
     let a = env::args().collect::<Vec<_>>();

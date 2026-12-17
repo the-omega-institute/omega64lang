@@ -56,6 +56,72 @@ fn mismatch_reports_first_byte_even_with_identical_lengths() {
 }
 
 #[test]
+fn byte_comparison_reports_the_end_of_either_prefix() {
+    assert!(compare("nodes", b"same\n", b"same\n").is_ok());
+    let shorter = compare("nodes", b"same\nrest", b"same\n").unwrap_err();
+    assert!(shorter.contains("line 2, byte 5: expected 0x72, got EOF"));
+    let longer = compare("nodes", b"same\n", b"same\nrest").unwrap_err();
+    assert!(longer.contains("line 2, byte 5: expected EOF, got 0x72"));
+}
+
+#[test]
+fn stack_quota_and_segment_bounds_reject_overflow() {
+    use omega64lang_core::audit_rules::{charge_used, segment_fits, stack_after, K5_ROWS};
+
+    assert_eq!(stack_after(128, 2, 2, 128), Some(128));
+    assert_eq!(stack_after(128, 2, 3, 128), None);
+    assert_eq!(stack_after(0, 1, 1, 128), None);
+    assert_eq!(stack_after(usize::MAX, 0, 1, usize::MAX), None);
+    assert_eq!(charge_used(32, 24, 8), Some(32));
+    assert_eq!(charge_used(32, 24, 9), None);
+    assert_eq!(charge_used(usize::MAX, usize::MAX, 1), None);
+    assert!(segment_fits(K5_ROWS - 8, 8));
+    assert!(!segment_fits(K5_ROWS - 7, 8));
+    assert!(!segment_fits(usize::MAX, 1));
+}
+
+#[test]
+fn artifact_read_preserves_bytes_and_enforces_exact_limit() {
+    use std::io::Write as _;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("omega64-audit-{}-{stamp}", std::process::id()));
+    let raw = b"a\r\n\0\xff";
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(raw).unwrap();
+    drop(file);
+    let at_limit = super::read(&path, raw.len());
+    let over_limit = super::read(&path, raw.len() - 1);
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(at_limit.unwrap(), raw);
+    assert!(over_limit.unwrap_err().ends_with("exceeds 4 bytes"));
+}
+
+#[test]
+fn literal_encoding_keeps_source_offsets_and_matches_exact_limit() {
+    let input = b"fn main | : `a #` drop 0 ;\n";
+    let program = source::parse(input).unwrap();
+    let (rust, nodes) = source::render(&program, input, 4096).unwrap();
+    assert_eq!(nodes, b"0 fn 0 0 0\n12 text 3\n18 op 22\n23 push 0\n25 ;\n");
+    assert!(rust
+        .windows(b"h.text(&[97,32,35,]);\n".len())
+        .any(|line| line == b"h.text(&[97,32,35,]);\n"));
+    assert_eq!(
+        source::render(&program, input, rust.len()).unwrap(),
+        (rust.clone(), nodes)
+    );
+    assert!(source::render(&program, input, rust.len() - 1).is_err());
+}
+
+#[test]
 fn arithmetic_replay_matches_unsigned_boundaries() {
     use super::k5::{Trace, Word};
 

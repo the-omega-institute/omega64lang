@@ -80,7 +80,7 @@ fn render src prefix names | rows views nodes words rust spec proof at i name k 
   end
   rust `}` output_line drop
   prefix `.rs` rust publish drop prefix `.nodes` nodes publish drop prefix `.o64p` words publish drop
-  buf >spec spec 2 cat buf >proof proof 2 cat
+  4 >spec spec 2 cat 5 >proof proof 2 cat
   mode 1 eq if
     rows spec proof selectors drop
     prefix `.mm0` spec publish drop

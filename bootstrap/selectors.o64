@@ -200,12 +200,29 @@ fn sel_generate work op x y z | at i j negative total weights operands steps :
   at
 ;
 
-# Claims hold consecutive (name, goal) buffer handles until all definitions exist.
-fn sel_link claims row slot source word | name goal w opening zero_pair one_pair close :
-  buf >name
+# A pending claim uses seven words: row, ordinal, kind, a, b, result, flag.
+# Kind 0 is add, 1 is subtract. Kind 2 is a link with slot as its ordinal,
+# source as a and resolved value as b.
+fn sel_record claims row ordinal kind a b value flag | :
+  claims row push claims ordinal push claims kind push
+  claims a push claims b push claims value push claims flag push
+  0
+;
+
+fn sel_link_size source | digits :
+  1 >digits
+  loop
+    source 10 lt if break end
+    source 10 div >source
+    digits 1 plus >digits
+  end
+  # 9 framing bytes, 14 per cell, 118 bit-index digits and 64 source indices.
+  1023 digits 64 times plus
+;
+
+fn sel_link name goal row slot source word | w opening zero_pair one_pair close :
   name `link` row `s` slot sel_tag drop
   name `r` cat name source num
-  buf >goal
   goal `$ board` cat
   ` ( r` >opening
   ` ok bad` >zero_pair
@@ -220,95 +237,115 @@ fn sel_link claims row slot source word | name goal w opening zero_pair one_pair
     w 1 plus >w
   end
   goal ` $` cat
-  claims name push claims goal push
-  goal len
+  0
 ;
 
-fn sel_arithmetic syntax spec claims work rows row bytes | base op refs slot selected k a b sub value high
-    carries kind goal w suffix flag args expr name tmp opening close prefix letters :
+fn sel_column a b carries w | :
+  a w sel_bit 2 shl b w sel_bit 1 shl or carries w sel_bit or
+;
+
+fn sel_work_def syntax spec row a b sub value | w carries kind name expr suffix :
+  a b xor value xor >carries
+  syntax 13 sub plus get >kind
+  ` f f t t` >suffix
+  buf >name buf >expr
+  loop
+    w 64 eq if break end
+    expr 0 cut
+    expr kind cat expr a b carries w sel_column 3 sel_digits drop expr suffix cat
+    syntax name row w 1 sel_wire drop
+    syntax spec name expr sel_define drop
+    w 1 plus >w
+  end
+  name 0 cut expr 0 cut
+  0
+;
+
+fn sel_arithmetic syntax spec claims work rows row bytes | base op refs slot source selected k a b sub value :
   row 11 times >base
   rows base get >op
   rows base 1 plus get >refs
   loop
     slot 3 eq if break end
     refs slot sel_bit if
-      bytes claims row slot rows base 2 plus slot plus get rows base 5 plus slot plus get sel_link plus >bytes
+      rows base 2 plus slot plus get >source
+      claims row slot 2 source rows base 5 plus slot plus get 0 0 sel_record drop
+      bytes source sel_link_size plus >bytes
     end
     slot 1 plus >slot
   end
   op 7 eq op 8 eq or op 15 eq or op 28 eq or op 29 eq or if bytes return end
   work 0 cut
   work op rows base 5 plus get rows base 6 plus get rows base 7 plus get sel_generate >selected
-  buf >expr
-  buf >name
-  buf >letters
-  letters ` ok bad bad bad` push
-  letters ` bad ok bad bad` push
-  letters ` bad bad ok bad` push
-  letters ` bad bad bad ok` push
-  ` ( ` >opening
-  ` )` >close
-  `$ board` >prefix
   loop
     k work len eq if break end
     work k get >a
     work k 1 plus get >b
     work k 2 plus get >sub
     work k 3 plus get >value
-    work k 4 plus get >high
-    a b xor value xor >carries
-    sub if `sub` >kind else `add` >kind end
-    buf >goal
-    goal prefix cat
-    0 >w
-    loop
-      w 64 eq if break end
-      a w sel_bit 2 shl b w sel_bit 1 shl or carries w sel_bit or >suffix
-      w 63 eq if high >flag else carries w 1 plus sel_bit >flag end
-      value w sel_bit 1 shl flag or >args
-      goal opening cat goal kind cat goal suffix 3 sel_digits drop
-      goal letters args get cat goal close cat
-      k selected eq if
-        expr 0 cut
-        expr kind cat expr suffix 3 sel_digits drop expr ` f f t t` cat
-        name 0 cut
-        name `r` row `w` w sel_tag drop
-        syntax spec name expr sel_define drop
-      end
-      w 1 plus >w
-    end
-    goal ` $` cat
-    bytes goal len plus >bytes
+    k selected eq if syntax spec row a b sub value sel_work_def drop end
+    # The goal has 9 framing bytes and 64 groups of 26 bytes.
+    bytes 1673 plus >bytes
     16777216 bytes spec len plus lt if
       `selector arithmetic limit on line ` rows base 10 plus get sel_error drop
     end
-    buf >tmp
-    tmp `calc` row `n` k 5 div sel_tag drop
-    tmp kind cat
-    tmp 120 push tmp a num
-    tmp 121 push tmp b num
-    tmp 118 push tmp value num
-    claims tmp push claims goal push
+    claims row k 5 div sub a b value work k 4 plus get sel_record drop
     k 5 plus >k
   end
   work 0 cut
   bytes
 ;
 
-fn sel_counter_next expr row base start span count | state :
-  expr ` ( ` cat
-  count span rem >state
-  state start lt if
-    expr `low` cat
-  else
-    expr `ct` row `n` base state start minus plus sel_tag drop
+fn sel_claim_text syntax name goal claims at | row ordinal kind a b value high w carries flag args :
+  claims at get >row
+  claims at 1 plus get >ordinal
+  claims at 2 plus get >kind
+  claims at 3 plus get >a
+  claims at 4 plus get >b
+  name 0 cut goal 0 cut
+  kind 2 eq if name goal row ordinal a b sel_link return end
+  claims at 5 plus get >value
+  claims at 6 plus get >high
+  syntax 13 kind plus get >kind
+  name `calc` row `n` ordinal sel_tag drop
+  name kind cat
+  name 120 push name a num
+  name 121 push name b num
+  name 118 push name value num
+  a b xor value xor >carries
+  goal `$ board` cat
+  loop
+    w 64 eq if break end
+    w 63 eq if high >flag else carries w 1 plus sel_bit >flag end
+    value w sel_bit 1 shl flag or >args
+    goal syntax 7 get cat goal kind cat
+    goal a b carries w sel_column 3 sel_digits drop
+    goal syntax 15 args plus get cat goal syntax 11 get cat
+    w 1 plus >w
   end
-  expr count span lt ` t f )` ` f t )` sel_pair drop
+  goal ` $` cat
   0
 ;
 
-fn sel_counter syntax spec row inputs totals | span size serial base j n first start remaining name expr :
+fn sel_counter_next syntax expr prefix base start span count normal flipped | state :
+  expr syntax 7 get cat
+  count span rem >state
+  state start lt if
+    expr syntax 5 get cat
+  else
+    expr prefix cat
+    expr base state start minus plus num
+  end
+  expr count span lt flipped normal sel_pair drop
+  0
+;
+
+fn sel_counter syntax spec row inputs totals | span size serial base j n first start remaining name expr prefix normal flipped :
   1 >span
+  buf >prefix
+  prefix `ct` cat prefix row num prefix 110 push
+  ` f t )` >normal
+  ` t f )` >flipped
   inputs len >size
   buf >name
   buf >expr
@@ -326,10 +363,10 @@ fn sel_counter syntax spec row inputs totals | span size serial base j n first s
       loop
         j n lt n span eq or if break end
         n remaining plus 1 plus span lt 1 xor if
-          name 0 cut name `ct` row `n` serial sel_tag drop
+          name 0 cut name prefix cat name serial num
           expr 0 cut expr inputs j get cat
-          expr row base start span n sel_counter_next drop
-          expr row base start span n 1 plus sel_counter_next drop
+          syntax expr prefix base start span n normal flipped sel_counter_next drop
+          syntax expr prefix base start span n 1 plus normal flipped sel_counter_next drop
           syntax spec name expr sel_define drop
           serial 1 plus >serial
         end
@@ -338,10 +375,11 @@ fn sel_counter syntax spec row inputs totals | span size serial base j n first s
       first >base
     end
     name 0 cut
-    name `ct` row `n` base sel_tag drop
+    name prefix cat name base num
     totals name 0 name len slice push
     span 1 shl >span
   end
+  name 0 cut expr 0 cut prefix 0 cut
   0
 ;
 
@@ -442,7 +480,7 @@ fn sel_lanes syntax spec row op base addend debit | lane start w subtract adding
         expr ` f t ) ( ` cat expr x cat expr ` f t )` cat
       end
     end
-    name 0 cut name `r` row `w` w sel_tag drop
+    syntax name row w 1 sel_wire drop
     syntax spec name expr sel_define drop
     w 1 plus >w
   end
@@ -476,28 +514,28 @@ fn sel_count_wires syntax spec row op raw edge totals | inputs x y j name expr n
   0
 ;
 
-fn sel_condition expr op mask value w | j tail scratch active gate prior :
-  buf >tail
-  buf >scratch
-  tail `high f t` cat
-  op 19 eq if 31 >mask `noPair` >gate else `same` >gate end
+# Each new gate wraps the lower gates. Emit outermost first to build the
+# expression directly in its destination.
+fn sel_condition syntax expr gate neighbors mask value w | j active gates :
+  6 >j
   loop
-    j 6 eq if break end
-    mask j sel_bit >active
-    active if
-      scratch 0 cut
-      scratch gate cat
-      scratch w j sel_bit 48 plus push
-      op 19 eq if w j 1 plus sel_bit >active else value j sel_bit >active end
-      scratch active 48 plus push
-      scratch ` f ( ` cat scratch tail cat scratch ` )` cat
-      tail >prior
-      scratch >tail
-      prior >scratch
+    j 0 eq if break end
+    j 1 minus >j
+    mask j sel_bit if
+      expr gate cat
+      expr w j sel_bit 48 plus push
+      neighbors if w j 1 plus sel_bit >active else value j sel_bit >active end
+      expr active 48 plus push
+      expr syntax 10 get cat
+      gates 1 plus >gates
     end
-    j 1 plus >j
   end
-  expr tail cat
+  expr syntax 12 get cat
+  loop
+    gates 0 eq if break end
+    expr syntax 11 get cat
+    gates 1 minus >gates
+  end
   0
 ;
 
@@ -541,7 +579,7 @@ fn sel_fixed_body syntax expr op w raw edge x y amount totals | index :
 ;
 
 # Format a normal wire body. Arithmetic column witnesses use sel_arithmetic.
-fn sel_body syntax expr op w rawx rawy xedge yedge xval yval totals all_inputs x y line | symbol :
+fn sel_body syntax expr op w rawx rawy xedge yedge yval totals all_inputs x y line | symbol :
   op 3 eq if
     expr `transpose` cat expr w num expr all_inputs cat
     0 return
@@ -554,9 +592,6 @@ fn sel_body syntax expr op w rawx rawy xedge yedge xval yval totals all_inputs x
   op 18 eq w 3 lt meet if
     syntax y rawx w 3 plus xedge sel_wire drop
     syntax expr `xor` x y sel_table return
-  end
-  op 15 eq op 19 eq or if
-    expr op xval yval w sel_condition return
   end
   op 21 eq op 25 eq or op 26 eq or op 27 eq or if
     op 26 eq if
@@ -599,7 +634,7 @@ fn sel_ripple_body syntax spec row op w x y carry expr name tmp | :
 ;
 
 fn sel_emit syntax spec row op refs rawx rawy xval yval zval line | carry totals x y expr name tmp
-    xedge yedge w k all_inputs ripple :
+    xedge yedge w k all_inputs ripple gate :
   op 7 eq op 8 eq or if
     syntax spec row op xval yval zval sel_lanes return
   end
@@ -608,6 +643,8 @@ fn sel_emit syntax spec row op refs rawx rawy xval yval zval line | carry totals
     buf >carry buf >tmp
     carry op 24 eq op 32 eq or `low` `high` sel_pair drop
   end
+  op 15 eq if `same` >gate end
+  op 19 eq if `noPair` >gate 31 >xval end
   refs 0 sel_bit >xedge
   refs 1 sel_bit >yedge
   op 4 eq op 6 eq or op 17 eq or if
@@ -632,9 +669,13 @@ fn sel_emit syntax spec row op refs rawx rawy xval yval zval line | carry totals
     ripple if
       syntax spec row op w x y carry expr name tmp sel_ripple_body drop
     else
-      syntax expr op w rawx rawy xedge yedge xval yval totals all_inputs x y line sel_body drop
+      gate if
+        syntax expr gate op 19 eq xval yval w sel_condition drop
+      else
+        syntax expr op w rawx rawy xedge yedge yval totals all_inputs x y line sel_body drop
+      end
     end
-    name 0 cut name `r` row `w` w sel_tag drop
+    syntax name row w 1 sel_wire drop
     syntax spec name expr sel_define drop
     w 1 plus >w
   end
@@ -804,6 +845,10 @@ fn selectors rows spec proof | count live inline claims work i j base refs op sy
   syntax `r` push syntax `w` push
   syntax `low` push syntax `high` push
   syntax ` ( ` push syntax `0 f t ) ( ` push syntax `1 f t ) )` push
+  syntax ` f ( ` push syntax ` )` push syntax `high f t` push
+  syntax `add` push syntax `sub` push
+  syntax ` ok bad bad bad` push syntax ` bad ok bad bad` push
+  syntax ` bad bad ok bad` push syntax ` bad bad bad ok` push
   rows len 11 div >count
   buf >live buf >inline buf >claims buf >work
   loop
@@ -858,6 +903,7 @@ fn selectors rows spec proof | count live inline claims work i j base refs op sy
     i 1 plus >i
     base 11 plus >base
   end
+  live 0 cut work 0 cut
   proof 0 cut
   proof spec cat
   buf >hyp
@@ -872,20 +918,18 @@ fn selectors rows spec proof | count live inline claims work i j base refs op sy
   hyp ` $` cat
   0 >i
   `'h;` >term
+  buf >name buf >goal
   loop
     i claims len eq if break end
-    claims i get >name
-    claims i 1 plus get >goal
+    syntax name goal claims i sel_claim_text drop
     spec proof name hyp goal sel_statement drop
     proof term cat proof 10 push
-    name 0 cut goal 0 cut
     16777216 spec len lt 16777216 proof len lt or if `selector arithmetic output limit` fail end
-    i 2 plus >i
+    i 7 plus >i
   end
   claims 0 cut
   0 >i
   0 >base
-  buf >name buf >goal
   loop
     i count eq if break end
     name goal rows i inline i get sel_row_claim drop
