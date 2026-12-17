@@ -1,9 +1,8 @@
 //! Validate a closed business translation against receiver-selected inputs.
 
 use omega64lang_core::audit_rules::single_annotation;
-use omega64lang_core::business_graph::{reference_slot, RawNode};
+use omega64lang_core::business_graph::{graph_views, RawNode, ViewError, ViewProblem};
 use omega64lang_core::business_render::{check_program, BodyError, Part, ProgramError};
-use omega64lang_core::layout;
 use omega64mm0_core::{check_closed, input, Failure, Goal, Node, CLOSED, OPS};
 
 
@@ -15,8 +14,8 @@ fn input_error(role: &str, error: input::Error) -> String {
     }
 }
 
-// verus-boundary 314eabb7987422d1bbe0f72aa5821714342aa23fd7cca5152496463e87d800ec 从原图和目标组装冻结 K5 检查输入，沿已核验的边调用语言布局规则并报告首个失败。
-fn check_targets(nodes: &[Node], goals: &[Goal]) -> Result<(), String> {
+// verus-boundary 706c41f18038b316d5ded70eb18bd7f03f2ce593fcbc23f82ab360cfbc90b938 从原图和目标组装冻结 K5 检查输入，调用已证的原节点视图传播和除法求值，在宿主组合首错。
+fn check_targets(nodes: &[Node], raw_nodes: &[RawNode], goals: &[Goal]) -> Result<(), String> {
     // The witness is derived from the caller's nodes and goals. Frozen K5
     // checks the order, arity, three premises and closed result of each row.
     let mut witness = Vec::with_capacity(2 + 6 * nodes.len());
@@ -39,10 +38,13 @@ fn check_targets(nodes: &[Node], goals: &[Goal]) -> Result<(), String> {
         Failure::Limit | Failure::Shape => format!("business goals: K5 {error:?}"),
     })?;
 
-    // K5 proves the word-level graph. Referenced layouts are a language rule.
-    let mut views = Vec::with_capacity(nodes.len());
-    for (row, node) in nodes.iter().enumerate() {
-        let goal = &goals[row];
+    // Preserve row order, with division before layout on the same row.
+    let view_error = graph_views(raw_nodes).err();
+    let through_first_error = match view_error {
+        Some(error) => &goals[..=error.row],
+        None => goals,
+    };
+    for (row, goal) in through_first_error.iter().enumerate() {
         if matches!(goal.op, 11 | 12 | 30 | 31)
             && omega64lang_core::division_proof::eval_division(goal.op, goal.x, goal.y, goal.z)
                 != Some(goal.out)
@@ -51,22 +53,20 @@ fn check_targets(nodes: &[Node], goals: &[Goal]) -> Result<(), String> {
                 "business goal row {row}: division relation disagreement"
             ));
         }
-        let inputs = [node.x, node.y, node.z];
-        let [x, y, z] = std::array::from_fn(|slot| {
-            reference_slot(node.refs, slot).then(|| views[inputs[slot] as usize])
-        });
-        let view = layout(node.op, x, y, z).map_err(|slot| {
-            format!("business source row {row}: incompatible layout at operand {slot}")
-        })?;
-        views.push(view);
     }
-    Ok(())
+    match view_error {
+        Some(ViewError { row, problem: ViewProblem::Layout(slot) }) =>
+            Err(format!("business source row {row}: incompatible layout at operand {slot}")),
+        Some(ViewError { row, problem: ViewProblem::Reference(slot) }) =>
+            Err(format!("business source row {row}: invalid prior reference at operand {slot}")),
+        None => Ok(()),
+    }
 }
 
 /// Bind the supported Rust grammar to the original graph and independently
 /// check the requested closed observations. Prefix identity relies on the
 /// receiver's trust decision about the supplied reference program.
-// verus-boundary f4b6cf41696f75edf4dc998f0198934d54380121206d34aa81fab2585591bbfa 调用冻结解析器与 K5，投影图与助记符，格式化已证整文件检查的诊断。
+// verus-boundary 5b924e81d0e79c79934ce05bdbf6b6053b60544fbb885f76881482ad7b07dfcc 调用冻结解析器，逐字段投影原节点，同一投影交给 Rust 文本和语言视图检查，格式化诊断。
 pub(super) fn check_business<'a>(
     source: &[u8],
     goals: &[u8],
@@ -135,7 +135,7 @@ pub(super) fn check_business<'a>(
             )
         }
     })?;
-    check_targets(&nodes, &goals)?;
+    check_targets(&nodes, &raw_nodes, &goals)?;
     Ok(prefix)
 }
 
