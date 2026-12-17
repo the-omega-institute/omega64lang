@@ -856,52 +856,67 @@ fn sel_ok_board | hyp i atom :
   hyp ` $` cat hyp
 ;
 
-# Emit one compact theorem per board. Source slots stay in the theorem stem.
+# Construct each of the eight input triples once for add and once for sub.
+# The flag selected at one column indexes the next column's triple.
+fn sel_column_tables sums pairs flags | i kind a b carry parity bit next
+    digits witness sound arguments :
+  buf >arguments
+  arguments ` ok bad bad bad )` push arguments ` bad ok bad bad )` push
+  arguments ` bad bad ok bad )` push arguments ` bad bad bad ok )` push
+  buf >digits
+  loop
+    i 16 eq if break end
+    i 3 shr >kind i 2 sel_bit >a i 1 sel_bit >b i 1 meet >carry
+    a b xor >parity parity carry xor >bit
+    kind if
+      a 1 xor b meet parity 1 xor carry meet or >next
+      ` ( sub` >sound
+    else
+      a b meet parity carry meet or >next
+      ` ( add` >sound
+    end
+    digits 0 cut digits i 3 sel_digits drop
+    ` ( sum` >witness witness digits cat
+    witness bit ` ok bad )` ` bad ok )` sel_pair drop
+    sound digits cat sound arguments bit 2 times next plus get cat
+    sums witness push pairs sound push flags next push
+    i 1 plus >i
+  end 0
+;
+
 # The receiver resolves each edge from earlier checked rows independently.
-fn sel_column_proofs rows spec proof | at row op x y w a b carry next parity bit
-    k kind name stem hyp witness sound syntax out :
+fn sel_column_proofs rows spec proof | at row op x y w carry k kind name stem hyp
+    witness sound sums pairs flags out board close first second term :
   sel_ok_board >hyp
-  buf >name buf >witness buf >sound buf >syntax
-  syntax `$ board` push syntax ` ( sum` push
-  syntax ` ( add` push syntax ` ( sub` push
-  syntax ` ok bad )` push syntax ` bad ok )` push
-  syntax ` ok bad bad bad )` push syntax ` bad ok bad bad )` push
-  syntax ` bad bad ok bad )` push syntax ` bad bad bad ok )` push
-  syntax ` $` push syntax `_witness` push syntax `_sound` push syntax `'h;` push
+  buf >name buf >witness buf >sound
+  buf >sums buf >pairs buf >flags
+  sums pairs flags sel_column_tables drop
+  `$ board` >board ` $` >close `_witness` >first `_sound` >second `'h;` >term
   loop
     at rows len eq if break end
     rows at get >op
     rows at 5 plus get >x rows at 6 plus get >y
     op 32 eq if x >y 0 >x end
-    op 22 eq not >kind
+    op 22 eq not 3 shl >kind
     rows at 8 plus get >out
     witness 0 cut sound 0 cut
-    witness syntax 0 get cat sound syntax 0 get cat
+    witness board cat sound board cat
     0 >w 0 >carry
     loop
       w 64 eq if break end
-      x w sel_bit >a y w sel_bit >b
-      a b xor >parity parity carry xor >bit
-      kind if
-        a 1 xor b meet parity 1 xor carry meet or >next
-      else
-        a b meet parity carry meet or >next
-      end
-      bit out w sel_bit eq not if
+      x w sel_bit 2 shl y w sel_bit 1 shl or carry or kind or >k
+      x y xor out xor w sel_bit carry eq not if
         `arithmetic column disagrees on line ` rows at 10 plus get sel_error drop
       end
-      a 2 shl b 1 shl or carry or >k
-      witness syntax 1 get cat witness k 3 sel_digits drop witness syntax 4 bit plus get cat
-      sound syntax 2 kind plus get cat sound k 3 sel_digits drop
-      sound syntax 6 bit 2 times plus next plus get cat
-      next >carry w 1 plus >w
+      witness sums k get cat sound pairs k get cat
+      flags k get >carry w 1 plus >w
     end
-    witness syntax 10 get cat sound syntax 10 get cat
+    witness close cat sound close cat
     name rows row sel_row_name drop name len >stem
-    name syntax 11 get cat spec proof name hyp witness sel_statement drop
-    proof syntax 13 get output_line drop
-    name stem cut name syntax 12 get cat spec proof name hyp sound sel_statement drop
-    proof syntax 13 get output_line drop
+    name first cat spec proof name hyp witness sel_statement drop
+    proof term output_line drop
+    name stem cut name second cat spec proof name hyp sound sel_statement drop
+    proof term output_line drop
     row 1 plus >row at 11 plus >at
   end 0
 ;

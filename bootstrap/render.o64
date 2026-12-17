@@ -35,9 +35,10 @@ fn term_table paired | table e item i tail :
 ;
 fn term dst table word mask | pos idx :
   dst `( ` cat
-  loop pos 64 eq if break end
+  loop
     word pos shr 15 meet mask pos shr 15 meet 4 shl or >idx
     dst table idx get cat pos 4 plus >pos
+    pos 64 eq if break end
   end
   dst table table len 1 minus get cat 0
 ;

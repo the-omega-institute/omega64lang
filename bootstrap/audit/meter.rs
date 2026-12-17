@@ -122,6 +122,8 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         "term_table",
         "conditional",
         "selectors",
+        "sel_arithmetic_graph",
+        "sel_column_proofs",
         "render",
         "compile_self",
         "ordered",
@@ -147,9 +149,19 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("argument", &[]),
         ("output_line", &[]),
         ("rust_row", &[4]),
-        ("term", &[17]),
+        // The loop ends immediately after its sixteenth four-bit group.
+        ("term", &[16]),
         ("publish", &[]),
         ("clock_steps", &[93]),
+        ("sel_bit", &[]),
+        ("sel_tag", &[]),
+        ("sel_pair", &[]),
+        ("sel_digits", &[4]),
+        ("sel_column_tables", &[17]),
+        ("sel_row_name", &[]),
+        ("sel_ok_board", &[65]),
+        ("sel_error", &[]),
+        ("sel_statement", &[]),
     ] {
         let cost = meter.cost(name, loops, &calls);
         calls.insert(meter.indices[name], cost);
@@ -159,16 +171,31 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     let fields_of = |outer, inner| meter.cost("fields_of", &[outer, inner], &calls);
     let parse = |n| meter.cost("parse", &[n], &calls);
     let number = |n| meter.cost("number", &[n], &calls);
-    let term_table = |entries| meter.cost("term_table", &[entries, 5, 65], &calls);
-    let conditional = |n| meter.cost("conditional", &[n, 4], &calls);
+    // The last outer guard exits before the inner loop. Count its
+    // visits separately, including the inner loop's own final guard.
+    let term_table = |entries: u64| {
+        meter.aggregate_cost("term_table", &[entries + 1, entries * 5, 65], &calls)
+    };
+    let conditional = |n: u64| meter.aggregate_cost("conditional", &[n + 1, 4 * n], &calls);
     let render = |n| meter.cost("render", &[n, 10], &calls);
+
+    let classify = |n| meter.cost("sel_arithmetic_graph", &[n], &calls);
+    let boards = |n| meter.cost("sel_column_proofs", &[n, 65], &calls);
 
     let line_scan = line_end(1) - line_end(0);
     let fields_outer = fields_of(1, 0) - fields_of(0, 0);
     let fields_inner = fields_of(1, 1) - fields_of(1, 0);
     let parse_line = parse(1) - parse(0);
     let number_digit = number(1) - number(0);
+    // A program takes exactly one of the two rendering paths. The
+    // classifier runs once with a final guard, including for mixed input.
     let conditional_row = conditional(1) - conditional(0);
+    let board_row = boards(1) - boards(0);
+    let classify_row = classify(1) - classify(0);
+    println!(
+        "conditional pair {}, boards {board_row}, classify {classify_row}",
+        2 * conditional_row
+    );
     let render_row = render(1) - render(0);
 
     // ordinary_front_line_visits bounds line_end and the outer fields
@@ -181,15 +208,15 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     let per_row = 4 * fields_inner
         + 3 * number(1)
         + meter.cost("parse_row", &[4], &calls)
-        + 2 * conditional_row
+        + (2 * conditional_row).max(board_row)
+        + classify_row
         + render_row;
     let fixed = 3
         + meter.cost("main", &[], &calls)
         + parse(1)
         + render(1)
-        + 2 * conditional(1)
-        + term_table(17)
-        + term_table(257);
+        + classify(1)
+        + (2 * conditional(0) + term_table(16) + term_table(256)).max(boards(1));
     assert_eq!(
         (per_byte, per_line, per_row, fixed),
         (
