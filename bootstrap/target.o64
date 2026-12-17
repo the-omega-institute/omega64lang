@@ -52,9 +52,10 @@ fn system_words n t | :
   n t `destination` 1 0 `self.dest=std::path::PathBuf::from(&self.args[a as usize])` binding drop
   n t `no_leaf` 0 1 `u64::from(self.dest.file_name().is_none())` binding drop
   n t `occupied` 0 1 `u64::from(self.dest.symlink_metadata().is_ok())` binding drop
-  n t `stage_path` 0 0 `self.stage=self.dest.with_file_name(format!(".omega64lang-{}.tmp",std::process::id()))` binding drop
+  n t `stage_path` 1 0 `self.stage=self.dest.with_file_name(format!(".omega64lang-{}-{}.tmp",std::process::id(),a))` binding drop
   n t `same_path` 0 1 `u64::from(self.stage==self.dest)` binding drop
   n t `make_dir` 0 0 `self.io=std::fs::create_dir(&self.stage)` binding drop
+  n t `io_exists` 0 1 `u64::from(self.io.as_ref().is_err_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists))` binding drop
   n t `file_keys` 0 0 `self.keys=self.files.keys().cloned().collect()` binding drop
   n t `select_key` 1 0 `self.name=self.keys[a as usize].clone()` binding drop
   n t `write_file` 0 0 `self.io=std::fs::write(self.stage.join(&self.name),&self.files[&self.name])` binding drop
