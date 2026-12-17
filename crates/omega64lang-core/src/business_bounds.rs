@@ -1,17 +1,34 @@
 //! Resource bounds for the ordinary business graph renderer.
+#[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::{
     lemma_div_by_self, lemma_div_is_ordered, lemma_fundamental_div_mod, lemma_mod_bound,
     lemma_small_mod,
 };
+#[cfg(verus_keep_ghost)]
 use vstd::arithmetic::mul::lemma_mul_inequality;
+#[cfg(verus_keep_ghost)]
 use vstd::arithmetic::power::{lemma_pow1, pow};
+#[cfg(verus_keep_ghost)]
 use vstd::arithmetic::power2::{lemma_pow2_strictly_increases, lemma_pow2_unfold, pow2};
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
 use crate::business_graph::{Operand, Statement};
+#[cfg(verus_keep_ghost)]
 use crate::business_render::{decimal, entries, operand_bytes, statement_body, statement_bytes};
+#[cfg(verus_keep_ghost)]
 use crate::native_k5::{divisions, Goal};
 
+// These coefficients are checked from the compiler instructions in
+// bootstrap/audit/meter.rs. Machine generation and publication retries
+// are accounted for separately.
+pub const FUEL_PER_SOURCE_BYTE: u64 = 433;
+pub const FUEL_PER_PHYSICAL_LINE: u64 = 204;
+pub const FUEL_PER_ROW: u64 = 29_863;
+pub const FUEL_FIXED: u64 = 164_811;
+
+#[cfg(verus_keep_ghost)]
 verus! {
 
 proof fn decimal_bound(word: u64, digits: nat)
@@ -367,6 +384,74 @@ pub proof fn ordinary_handles_fit(
     requires lines <= source_bytes <= 524288, rows <= 4096, fixed_handles <= 8192,
     ensures fixed_handles + lines + 41 * rows <= 700416,
 {
+}
+
+pub open spec fn ordinary_fuel(
+    source: nat, lines: nat, rows: nat, machine: nat, retries: nat,
+) -> int {
+    FUEL_FIXED as int + FUEL_PER_SOURCE_BYTE as int * source
+        + FUEL_PER_PHYSICAL_LINE as int * lines + FUEL_PER_ROW as int * rows
+        + machine + retries
+}
+
+pub proof fn ordinary_fuel_fits(
+    source: nat, lines: nat, rows: nat, machine: nat, retries: nat,
+)
+    requires
+        lines <= source <= 524288,
+        rows <= 4096,
+        machine + retries <= 43544884,
+    ensures
+        ordinary_fuel(source, lines, rows, 0, 0) <= 456455115,
+        ordinary_fuel(source, lines, rows, machine, retries) < 500000000,
+{
+}
+
+/// The debit counts source and field copies, table and stream copies,
+/// the live output buffers, and two recycled observation buffers.
+/// All other fixed charges are explicit. Queued file bytes have a
+/// separate output quota in runtime.o64::save_file.
+pub open spec fn ordinary_peak_charge(
+    source: nat, table: nat, rows: nat, runtime: nat, fixed: nat,
+) -> int {
+    16 * (source as int) + 10 * (table as int) + 8 * (runtime as int + 13 + 16)
+        + 2 * 1834 * 8 + (fixed as int) + (rows as int) * ordinary_row_charge()
+}
+
+pub open spec fn ordinary_row_charge() -> int {
+    let parse_row: int = 1128;
+    let rust_literals: int = 208;
+    let conditional_literals: int = 784;
+    let word_artifacts = 8 * (110 + node_row_bound() + 2048 + 48);
+    let stream_artifacts = conditional_row_bound(false) + conditional_row_bound(true);
+    parse_row + rust_literals + conditional_literals + word_artifacts + stream_artifacts
+}
+
+pub open spec fn ordinary_gross_charge(
+    source: nat, table: nat, rows: nat, runtime: nat, fixed: nat,
+) -> int {
+    ordinary_peak_charge(source, table, rows, runtime, fixed) + 29344 * (rows as int)
+}
+
+pub proof fn ordinary_memory_fits(
+    source: nat, table: nat, rows: nat, runtime: nat, fixed: nat,
+)
+    requires
+        source <= 524288, table <= 524288, rows <= 4096,
+        runtime <= 32768, fixed <= 8388608,
+    ensures
+        ordinary_peak_charge(source, table, rows, runtime, fixed) <= 147469192,
+        ordinary_peak_charge(source, table, rows, runtime, fixed) < 256000000,
+        ordinary_gross_charge(source, table, rows, runtime, fixed) <= 267662216,
+{
+    assert(node_row_bound() == 180);
+    assert(conditional_row_bound(false) + conditional_row_bound(true) == 9348);
+    assert(ordinary_row_charge() == 30556);
+    assert((rows as int) * ordinary_row_charge() == 30556 * (rows as int));
+    assert(ordinary_peak_charge(source, table, rows, runtime, fixed)
+        == 16 * (source as int) + 10 * (table as int) + 8 * (runtime as int)
+            + 29576 + (fixed as int) + 30556 * (rows as int));
+    assert(ordinary_peak_charge(source, table, rows, runtime, fixed) <= 147469192);
 }
 
 } // verus!

@@ -140,6 +140,23 @@ pub proof fn cut_word_relation(mode: u64, left: int, live: int, cumulative: int,
 {
 }
 
+/// The mode-0 refund in runtime.o64::shorten is measured in bytes.
+/// Its credited prefix and the remaining live contents partition the
+/// original debit, including when the prefix is empty or the whole buffer.
+pub proof fn ordinary_cut_preserves_memory(
+    handle: u64, left: int, other: int, old: int, keep: int,
+)
+    requires
+        0 <= left, 0 <= other, 0 <= keep <= old,
+        left + other + (if is_stream_spec(0, handle) { old } else { 8 * old }) == MEMORY_BYTES,
+    ensures
+        0 <= left + (if is_stream_spec(0, handle) { old - keep } else { 8 * (old - keep) })
+            <= MEMORY_BYTES,
+        left + (if is_stream_spec(0, handle) { old - keep } else { 8 * (old - keep) })
+            + other + (if is_stream_spec(0, handle) { keep } else { 8 * keep }) == MEMORY_BYTES,
+{
+}
+
 pub open spec fn logical_buffer(mode: u64, words: Seq<Seq<u64>>, streams: Seq<Seq<u8>>, h: int) -> Seq<u64> {
     if mode != 3 && (h == 4 || h == 5) {
         Seq::new(streams[h - 4].len(), |i: int| streams[h - 4][i] as u64)

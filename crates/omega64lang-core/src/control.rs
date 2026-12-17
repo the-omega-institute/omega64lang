@@ -161,31 +161,31 @@ pub proof fn closing_live_agrees(block: Reach, tail: bool)
 /// Copy the stack arguments in pop order into the callee's slots.
 /// Fuel failure retains the already completed pops.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires args <= old(caller)@.len(), args <= 64,
+    requires args <= old(caller)@.len(), args <= N,
     ensures
         result.0 == if fuel < args { fuel } else { args },
         result.1 == (args <= fuel),
         ext_equal(final(caller)@, old(caller)@.take(old(caller)@.len() as int - result.0 as int)),
-        forall |i: int| 0 <= i < 64 ==> #[trigger] final(slots)@[i] ==
+        forall |i: int| 0 <= i < N ==> #[trigger] final(slots)@[i] ==
             if args as int - result.0 as int <= i < args {
                 old(caller)@[old(caller)@.len() as int - args as int + i]
             } else {
                 old(slots)@[i]
             },
 ))]
-pub fn transfer_arguments<T: Copy>(
-    caller: &mut Vec<T>, slots: &mut [T; 64], args: usize, fuel: usize,
+pub fn transfer_arguments<T: Copy, const N: usize>(
+    caller: &mut Vec<T>, slots: &mut [T; N], args: usize, fuel: usize,
 ) -> (usize, bool) {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost before = caller@; let ghost prior = slots@; }
     let (spent, ready) = argument_ticks(fuel, args);
     let mut i = args;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant spent <= args, args - spent <= i <= args <= 64,
-            prior.len() == 64,
+        invariant spent <= args, args - spent <= i <= args <= N,
+            prior.len() == N,
             ext_equal(caller@, before.take(before.len() as int - (args as int - i as int))),
             args <= before.len(),
-            forall |j: int| 0 <= j < 64 ==> #[trigger] slots@[j] ==
+            forall |j: int| 0 <= j < N ==> #[trigger] slots@[j] ==
                 if i <= j < args {
                     before[before.len() as int - args as int + j]
                 } else {
@@ -198,6 +198,93 @@ pub fn transfer_arguments<T: Copy>(
         slots[i] = caller.pop().expect("validated call argument");
     }
     (spent, ready)
+}
+
+/// These primitives validate the top handle before taking their other word.
+#[cfg_attr(verus_keep_ghost, verus_spec(split =>
+    ensures split == (op == 17 || op == 20 || op == 24),
+))]
+pub fn has_first_handle_guard(op: usize) -> bool {
+    matches!(op, 17 | 20 | 24)
+}
+
+/// Take one uninterrupted group of operands, optionally including the
+/// dispatch tick. An empty pop spends a tick only if fuel was available.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires base <= old(stack)@.len(), take <= 4,
+    ensures
+        out.0 <= fuel,
+        out.0 == operand_ticks(old(stack)@.len() - base, take, fuel, dispatch),
+        ext_equal(final(stack)@, old(stack)@.take(
+            old(stack)@.len() as int - paid_pops(old(stack)@.len() - base, take, fuel, dispatch) as int)),
+        frame_prefix(old(stack)@, final(stack)@, base as nat),
+        out.1.is_ok() <==> (take <= old(stack)@.len() - base && (fuel as int) >= dispatch_tick(dispatch) + take),
+        out.1 == Err(Fault::Fuel) <==> ((fuel as int) < dispatch_tick(dispatch) +
+            if old(stack)@.len() - base >= take { take as int } else { old(stack)@.len() - base + 1 }),
+        out.1.is_ok() ==> forall |i: int| 0 <= i < take ==> #[trigger] final(words)@[i] ==
+            old(stack)@[old(stack)@.len() as int - take as int + i],
+))]
+pub fn take_operands<T: Copy>(
+    stack: &mut Vec<T>, words: &mut [T; 4], base: usize, take: usize, fuel: usize, dispatch: bool,
+) -> (usize, Result<(), Fault>) {
+    let initial = if dispatch { 1 } else { 0 };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost before = stack@; }
+    let Some(available) = crate::charge(fuel, initial) else {
+        return (0, Err(Fault::Fuel));
+    };
+    let local = stack.len() - base;
+    let count = local.min(take);
+    let (popped, _) = transfer_arguments(stack, words, count, available);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(local == before.len() - base);
+        assert(available + initial == fuel);
+        assert(popped == paid_pops(local as int, take, fuel, dispatch));
+    }
+    let spent = initial + popped;
+    if popped == take {
+        (spent, Ok(()))
+    } else if popped == available {
+        (spent, Err(Fault::Fuel))
+    } else {
+        (spent + 1, Err(Fault::Stack))
+    }
+}
+
+/// Commit an instruction's result, with the same order as H.p.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires base <= old(stack)@.len(),
+    ensures
+        out.0 == if output.is_some() && fuel > 0 {1usize} else {0usize},
+        out.0 <= fuel,
+        out.1 == if output.is_none() { Ok(()) }
+            else if fuel == 0 { Err(Fault::Fuel) }
+            else if old(stack)@.len() >= 16384 { Err(Fault::Stack) }
+            else { Ok(()) },
+        ext_equal(final(stack)@, if output.is_some() && out.1.is_ok() {
+            old(stack)@.push(output.unwrap())
+        } else {
+            old(stack)@
+        }),
+        frame_prefix(old(stack)@, final(stack)@, base as nat),
+))]
+pub fn commit_output<T>(
+    stack: &mut Vec<T>, base: usize, output: Option<T>, fuel: usize,
+) -> (usize, Result<(), Fault>) {
+    let Some(word) = output else {
+        return (0, Ok(()));
+    };
+    if fuel == 0 {
+        return (0, Err(Fault::Fuel));
+    }
+    if stack.len() >= 16384 {
+        return (1, Err(Fault::Stack));
+    }
+    push_frame(stack, base, word);
+    (1, Ok(()))
 }
 
 /// Validate the active suffix of the shared stack before transferring operands.
@@ -286,6 +373,49 @@ pub open spec fn shared_call_allowed(
     caller: usize, callee: usize, args: usize, depth: usize, base: usize, height: nat,
 ) -> bool {
     base <= height && call_allowed(caller, callee, args, depth, base, (height - base) as nat)
+}
+
+pub open spec fn dispatch_tick(dispatch: bool) -> int {
+    if dispatch { 1 } else { 0 }
+}
+
+pub open spec fn paid_pops(local: int, take: usize, fuel: usize, dispatch: bool) -> nat {
+    let available = if fuel < dispatch_tick(dispatch) {
+        0nat
+    } else {
+        (fuel as int - dispatch_tick(dispatch)) as nat
+    };
+    let available_words = if local < take { local } else { take as int };
+    if available < available_words { available } else { available_words as nat }
+}
+
+pub open spec fn operand_ticks(local: int, take: usize, fuel: usize, dispatch: bool) -> int {
+    let required = dispatch_tick(dispatch) + if local < take { local + 1 } else { take as int };
+    if fuel < required { fuel as int } else { required }
+}
+
+/// When the guard between two reads rejects, the first group's suffix is
+/// already removed and no additional group is charged. Otherwise the second
+/// group's removal composes with the first, including an unsuccessful pop.
+pub proof fn guarded_pop_refines_frame<T, E>(
+    before: Seq<T>, after_first: Seq<T>, after: Seq<T>, cuts: Seq<nat>,
+    first: nat, second: nat, error: Option<E>,
+)
+    requires
+        frame_bases(cuts, before.len()), first + second <= before.len() - cuts.last(),
+        ext_equal(after_first, before.take(before.len() as int - first as int)),
+        ext_equal(after, after_first.take(after_first.len() as int - second as int)),
+    ensures
+        ext_equal(after, before.take(before.len() as int - first as int - second as int)),
+        frame_step(
+            FrameState { stack: before, cuts, error: None::<E> },
+            FrameState { stack: after, cuts, error },
+        ),
+{
+    let remain = before.len() as int - first as int - second as int;
+    assert(ext_equal(after, before.take(remain)));
+    assert(ext_equal(before.take(cuts.last() as int), after.take(cuts.last() as int)));
+    reveal(frame_step);
 }
 
 pub open spec fn frame_prefix<T>(before: Seq<T>, after: Seq<T>, base: nat) -> bool {
@@ -379,18 +509,40 @@ pub proof fn child_frame_started<T>(before: Seq<T>, committed: Seq<T>, cuts: Seq
 {
     suspended_frames_unchanged(before, committed, cuts);
     let next = cuts.push(committed.len());
-    assert forall |i: int| 0 <= i < next.len() implies #[trigger] next[i] <= committed.len() by {
+    child_cuts_valid(cuts, committed.len());
+    let depth = cuts.len() as int;
+    let height = committed.len() as int;
+    assert(next[depth] == height && next[depth - 1] == cuts[depth - 1]);
+    assert(frame_slice(committed, next, depth) == committed.subrange(height, height));
+    assert(ext_equal(committed.subrange(height, height), Seq::<T>::empty()));
+    assert(frame_slice(committed, next, depth - 1) == frame_slice(committed, cuts, depth - 1));
+    assert forall |i: int| 0 <= i < cuts.len() - 1 implies #[trigger]
+        ext_equal(frame_slice(before, cuts, i), frame_slice(committed, next, i)) by {
+        prior_slice_after_entry(committed, cuts, i);
+        assert(ext_equal(frame_slice(before, cuts, i), frame_slice(committed, cuts, i)));
+    }
+}
+
+proof fn child_cuts_valid(cuts: Seq<nat>, height: nat)
+    requires frame_bases(cuts, height),
+    ensures frame_bases(cuts.push(height), height),
+{
+    let next = cuts.push(height);
+    assert forall |i: int| 0 <= i < next.len() implies #[trigger] next[i] <= height by {
         if i < cuts.len() { assert(next[i] == cuts[i]); }
     }
     assert forall |i: int| 0 <= i < next.len() - 1 implies #[trigger] next[i] <= next[i+1] by {
         if i + 1 < cuts.len() { assert(next[i + 1] == cuts[i + 1]); }
         assert(next[i] == cuts[i]);
     }
-    assert forall |i: int| 0 <= i < cuts.len() - 1 implies #[trigger]
-        ext_equal(frame_slice(before, cuts, i), frame_slice(committed, next, i)) by {
-        assert(frame_slice(committed, next, i) == frame_slice(committed, cuts, i));
-        assert(ext_equal(frame_slice(before, cuts, i), frame_slice(committed, cuts, i)));
-    }
+}
+
+proof fn prior_slice_after_entry<T>(committed: Seq<T>, cuts: Seq<nat>, i: int)
+    requires 0 <= i < cuts.len() - 1,
+    ensures frame_slice(committed, cuts.push(committed.len()), i) == frame_slice(committed, cuts, i),
+{
+    let next = cuts.push(committed.len());
+    assert(next[i] == cuts[i] && next[i+1] == cuts[i+1]);
 }
 
 /// With one word in a child, its removal from the frame path merges exactly

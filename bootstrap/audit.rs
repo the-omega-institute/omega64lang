@@ -14,6 +14,9 @@ mod source;
 #[cfg(test)]
 #[path = "audit/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "audit/meter.rs"]
+mod meter;
 
 use omega64lang_core::audit_rules::first_difference;
 use std::fs::File;

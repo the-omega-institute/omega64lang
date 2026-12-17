@@ -3,13 +3,12 @@ use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
 use super::ARTIFACT_LIMIT;
 use omega64lang_core::audit_rules::{charge_used, valid_handle};
 use omega64lang_core::buffer_rules::{
-    append_prefix, buffer_pop_meter, cut_cells, room_for_handle, slice_end, PopMeter,
-    MEMORY_BYTES, WORD_BYTES,
+    append_prefix, cut_cells, room_for_handle, slice_end, MEMORY_BYTES, WORD_BYTES,
 };
 use omega64lang_core::charge;
 use omega64lang_core::control::{
-    control_meter, next_pc, pop_frame, push_frame, return_word, start_call, truncate_frame,
-    Control, Fault,
+    commit_output, control_meter, has_first_handle_guard, next_pc, pop_frame, return_word,
+    start_call, take_operands, Control, Fault,
 };
 use std::collections::BTreeMap;
 
@@ -216,7 +215,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, depth + 1, child, stack)
     }
 
-    // verus-boundary b4a27749377ed8553e8cdb1f786fc5c19fad4e368cc97764e22433895b8662c9 分派非调用指令。已证共享栈函数负责追加和截断，Rust 和 K5 负责原语与槽位。
+    // verus-boundary 5edb4039db4603ba004ef178910383ac9e5ac1ab55fa724fb4d2bae4e755d1f6 按实际顺序分派指令，在两组取参之间检查右句柄。已证规则提交栈与扣费，Rust 和 K5 执行原语。
     fn step(
         &mut self,
         kind: Kind,
@@ -236,36 +235,49 @@ impl Interpreter<'_> {
                 Some(self.allocate(self.bytes[start..end].iter().copied().map(u64::from))?)
             }
             Kind::Op(op) => {
-                let (_, take, give) = PRIMITIVES[op];
-                let local = charge(stack.len(), prefix).ok_or("invalid active stack frame")?;
-                if op <= 21 {
-                    let (spent, status) = buffer_pop_meter(self.fuel, local, take);
-                    self.tick(spent)?;
-                    if status != PopMeter::Ready {
-                        let popped = spent.saturating_sub(1).min(local).min(take);
-                        truncate_frame(stack, prefix, stack.len() - popped);
-                        return Err(match status {
-                            PopMeter::Underflow => "operand stack underflow",
-                            _ => "tick limit exceeded",
-                        }.into());
-                    }
+                let &(_, take, give) = PRIMITIVES.get(op).ok_or("unknown primitive")?;
+                let mut args = [Word::default(); 4];
+                if has_first_handle_guard(op) {
+                    self.operands(stack, &mut args, prefix, 1, true)?;
+                    let right = args[0];
+                    self.handle(right.value)?;
+                    self.operands(stack, &mut args, prefix, 1, false)?;
+                    args[1] = right;
                 } else {
-                    self.tick(1 + take)?;
+                    self.operands(stack, &mut args, prefix, take, true)?;
                 }
-                let base = prefix + charge(local, take).ok_or("operand stack underflow")?;
-                let result = self.operation(op, &stack[base..]);
-                truncate_frame(stack, prefix, base);
-                let result = result?;
+                let result = self.operation(op, &args[..take])?;
                 debug_assert_eq!(usize::from(result.is_some()), give);
                 result
             }
             _ => unreachable!("control instructions handled in function"),
         };
-        if let Some(word) = output {
-            self.tick(1)?;
-            push_frame(stack, prefix, word);
+        if output.is_some() {
+            let (spent, status) = commit_output(stack, prefix, output, self.fuel);
+            self.tick(spent)?;
+            status.map_err(|fault| match fault {
+                Fault::Fuel => "tick limit exceeded",
+                Fault::Stack => "value stack limit exceeded",
+            })?;
         }
         Ok(())
+    }
+
+    // verus-boundary 926716ff4d41f1d838ab180a45032af8e56be390a2ebe9824727aae4b5ba78b2 用已证取参函数推进共享栈，并把实际扣费和失败原因交给重放统计与诊断。
+    fn operands(
+        &mut self, stack: &mut Vec<Word>, args: &mut [Word; 4], prefix: usize,
+        take: usize, dispatch: bool,
+    ) -> Result<()> {
+        if prefix > stack.len() {
+            return Err("invalid active stack frame".into());
+        }
+        let (spent, result) =
+            take_operands(stack, args, prefix, take, self.fuel, dispatch);
+        self.tick(spent)?;
+        result.map_err(|fault| match fault {
+            Fault::Fuel => "tick limit exceeded".into(),
+            Fault::Stack => "operand stack underflow".into(),
+        })
     }
 
     // verus-boundary 01c2d3c114781fa314180f7eedac1b20451d443d3928481927a1adc2b2bbddf9 将缓冲原语交给已证句柄、范围、前缀与退款规则。宿主 Vec 完成搬运和存储，K5 核验字运算，输出在宿主内存暂存。
@@ -377,19 +389,19 @@ impl Interpreter<'_> {
         Ok(Some(out))
     }
 
-    // verus-boundary eb46a62fda952d66ce2509f1c3ea3eadab433dfe94ed2d646b1cd07ddf5f2f93 将 VM 的文件名和数据缓冲区转换成内存产物。只接收 program.rs 和 program.nodes，每名仅一次，每个最多 16 MiB，数据必须由字节组成。
+    // verus-boundary b0ccf559dc42ccc6676b336b09a84702075a1f42c142adf499b551027bf5b934 按数据句柄、文件名、大小及重复名先后核对 self 的两份内存产物，再检查数据字节。
     fn save(&mut self, name_handle: u64, data_handle: u64) -> Result<()> {
+        let data = self.handle(data_handle)?;
         let name = match self.bytes(name_handle)?.as_slice() {
             b"program.rs" => "program.rs",
             b"program.nodes" => "program.nodes",
             _ => return Err("unexpected self output name".into()),
         };
-        if self.files.contains_key(name) {
-            return Err(format!("duplicate self output {name}"));
-        }
-        let data = self.handle(data_handle)?;
         if self.heap[data].len() > ARTIFACT_LIMIT {
             return Err(format!("{name} exceeds artifact size limit"));
+        }
+        if self.files.contains_key(name) {
+            return Err(format!("duplicate self output {name}"));
         }
         self.files.insert(name.into(), self.bytes(data_handle)?);
         Ok(())
@@ -429,6 +441,42 @@ mod buffer_regressions {
         }
     }
 
+
+    #[test]
+    fn right_handle_fault_precedes_the_next_pop_and_its_fuel() {
+        for op in [17, 20, 24] {
+            let mut vm = machine(2, 5);
+            let mut stack = vec![99.into(), 1.into(), 0.into()];
+            let error = vm.step(Kind::Op(op), 1, &mut [], &mut stack).unwrap_err();
+            assert_eq!(error, "invalid buffer handle 0", "op {op}");
+            assert_eq!(vm.fuel, 0, "op {op}");
+            assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [99, 1]);
+        }
+    }
+
+    #[test]
+    fn valid_right_handle_allows_a_later_fuel_fault() {
+        for op in [17, 20, 24] {
+            let mut vm = machine(2, 5);
+            let mut stack = vec![99.into(), 0.into(), 1.into()];
+            let error = vm.step(Kind::Op(op), 1, &mut [], &mut stack).unwrap_err();
+            assert_eq!(error, "tick limit exceeded", "op {op}");
+            assert_eq!(vm.fuel, 0, "op {op}");
+            assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [99, 0]);
+        }
+    }
+
+    #[test]
+    fn raw_operand_fuel_fault_commits_both_paid_pops() {
+        for op in [25, 26] {
+            let mut vm = machine(3, 5);
+            let mut stack = vec![99.into(), 1.into(), 2.into(), 3.into(), 4.into()];
+            let error = vm.step(Kind::Op(op), 1, &mut [], &mut stack).unwrap_err();
+            assert_eq!(error, "tick limit exceeded", "op {op}");
+            assert_eq!(vm.fuel, 0, "op {op}");
+            assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [99, 1, 2]);
+        }
+    }
     #[test]
     fn buffer_replay_commits_the_native_quota_prefix() {
         let mut cat = machine(10, 1);

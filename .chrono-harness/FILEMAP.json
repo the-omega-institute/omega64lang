@@ -924,6 +924,18 @@
       ]
     },
     {
+      "path": "bootstrap/audit/meter.rs",
+      "owner": "omega-certificate",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
       "path": "bootstrap/build.sh",
       "owner": "omega-core",
       "surface": "product",

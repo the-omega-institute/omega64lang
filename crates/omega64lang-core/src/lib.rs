@@ -12,7 +12,6 @@ pub mod audit_rules;
 pub mod buffer_rules;
 pub mod control;
 pub mod business_graph;
-#[cfg(verus_keep_ghost)]
 pub mod business_bounds;
 pub mod business_render;
 mod bounds;
