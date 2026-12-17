@@ -138,3 +138,52 @@ fn graph_views_resolve_only_reference_slots_and_keep_the_first_failed_row() {
         Err(ViewError { row: 3, problem: ViewProblem::Reference(1) })
     );
 }
+
+#[test]
+fn observation_rows_check_prior_values_and_unused_reference_bits() {
+    use omega64lang_core::business_graph::{check_observations, Observation, ObservationError::Row, RawNode};
+    let zero = RawNode { op: 22, refs: 0, x: u64::MAX, y: 1, z: 0 };
+    let sum = RawNode { op: 22, refs: 1, x: 0, y: 2, z: 0 };
+    let crt = RawNode { op: 13, refs: 7, x: 1, y: 1, z: 1 };
+    let nodes = [zero, sum, crt];
+    let goals = [
+        Observation { op: 22, x: u64::MAX, y: 1, z: 0, out: 0 },
+        Observation { op: 22, x: 0, y: 2, z: 0, out: 2 },
+        Observation { op: 13, x: 2, y: 2, z: 2, out: 2 },
+    ];
+    assert_eq!(check_observations(&nodes, &goals), Ok(()));
+    for refs in [5, 8, u64::MAX] {
+        let extra = RawNode { refs, ..sum };
+        assert_eq!(check_observations(&[zero, extra, crt], &goals), Err(Row(1)));
+    }
+    for changed in [
+        RawNode { x: 1, ..sum }, RawNode { x: u64::MAX, ..sum }, RawNode { op: 26, ..sum },
+    ] {
+        assert_eq!(check_observations(&[zero, changed, crt], &goals), Err(Row(1)));
+    }
+    for refs in [3, 5, 6] {
+        let wrong = RawNode { refs, ..crt };
+        assert_eq!(check_observations(&[zero, sum, wrong], &goals), Err(Row(2)));
+    }
+    let mut wrong = goals;
+    wrong[1].out = 3;
+    wrong[2].out = 3;
+    assert_eq!(check_observations(&nodes, &wrong), Err(Row(1)));
+}
+
+#[test]
+fn observation_shape_and_domain_precede_evaluation() {
+    use omega64lang_core::business_graph::{check_observations, Observation, ObservationError::*, RawNode};
+    let node = RawNode { op: 30, refs: 0, x: 0, y: 1, z: 0 };
+    let goal = Observation { op: 30, x: 0, y: 1, z: 0, out: 0 };
+    assert_eq!(check_observations(&[], &[]), Err(Shape));
+    assert_eq!(check_observations(&[node], &[]), Err(Shape));
+    assert_eq!(check_observations(&[], &[goal]), Err(Shape));
+    assert_eq!(check_observations(&vec![node; 4096], &vec![goal; 4096]), Ok(()));
+    assert_eq!(check_observations(&vec![node; 4097], &vec![goal; 4097]), Err(Shape));
+    for (op, y) in [(30, 0), (11, 1), (28, 64), (29, u64::MAX), (34, 1)] {
+        let invalid = RawNode { op, y, ..node };
+        let invalid_goal = Observation { op, y, ..goal };
+        assert_eq!(check_observations(&[invalid], &[invalid_goal]), Err(Row(0)));
+    }
+}

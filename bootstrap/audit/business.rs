@@ -1,7 +1,9 @@
 //! Validate a closed business translation against receiver-selected inputs.
 
 use omega64lang_core::audit_rules::single_annotation;
-use omega64lang_core::business_graph::{graph_views, RawNode, ViewError, ViewProblem};
+use omega64lang_core::business_graph::{
+    check_observations, graph_views, Observation, ObservationError, RawNode, ViewError, ViewProblem,
+};
 use omega64lang_core::business_render::{check_program, BodyError, Part, ProgramError};
 use omega64mm0_core::{check_closed, input, Failure, Goal, Node, CLOSED, OPS};
 
@@ -14,7 +16,7 @@ fn input_error(role: &str, error: input::Error) -> String {
     }
 }
 
-// verus-boundary 706c41f18038b316d5ded70eb18bd7f03f2ce593fcbc23f82ab360cfbc90b938 从原图和目标组装冻结 K5 检查输入，调用已证的原节点视图传播和除法求值，在宿主组合首错。
+// verus-boundary 0f5ad837dde0c262f1a0cea6775dfb515295d0f3e35e67700022a752f747902b 从原图和目标组装冻结 K5 输入并逐字段投影目标，调用已证的图闭合、视图传播和除法求值，在宿主组合首错。
 fn check_targets(nodes: &[Node], raw_nodes: &[RawNode], goals: &[Goal]) -> Result<(), String> {
     // The witness is derived from the caller's nodes and goals. Frozen K5
     // checks the order, arity, three premises and closed result of each row.
@@ -36,6 +38,15 @@ fn check_targets(nodes: &[Node], raw_nodes: &[RawNode], goals: &[Goal]) -> Resul
         | Failure::Rule(row)
         | Failure::Conclusion(row) => format!("business goal row {row}: K5 {error:?}"),
         Failure::Limit | Failure::Shape => format!("business goals: K5 {error:?}"),
+    })?;
+
+    drop(witness);
+    let observations: Vec<_> = goals.iter().map(|g| Observation {
+        op: g.op, x: g.x, y: g.y, z: g.z, out: g.out,
+    }).collect();
+    check_observations(raw_nodes, &observations).map_err(|error| match error {
+        ObservationError::Shape => "business goals: invalid observation shape".to_owned(),
+        ObservationError::Row(row) => format!("business goal row {row}: observation disagreement"),
     })?;
 
     // Preserve row order, with division before layout on the same row.
@@ -147,7 +158,7 @@ pub(super) fn proved_prefix() -> Result<String, &'static str> {
     extract_prefix(include_str!("../../crates/omega64lang-core/src/native_proof.rs"))
 }
 
-// verus-boundary 306070d6f8e821da9ea1145423b2d0e228b8ba1aa43bed32c10a9edd89d01fdc 解析证明模块的标记和行格式，核对固定打印与守卫。单行注解边界由已证 single_annotation 检查，源码切分仍为外部前提。
+// verus-boundary ba1d96e712a5f2489d43abbc7ffa5eb07d865ca184870fecf20724744017abef 解析证明模块的标记和行格式，核对固定打印与守卫。单行注解边界由已证 single_annotation 检查，源码切分仍为外部前提。
 pub(super) fn extract_prefix(proof: &str) -> Result<String, &'static str> {
     const START: &str = "// Generated runtime starts here.\n";
     const END: &str = "// End of generated runtime.\n";
@@ -170,6 +181,13 @@ pub(super) fn extract_prefix(proof: &str) -> Result<String, &'static str> {
         }
         if line == "#[cfg(verus_keep_ghost)]" {
             let ghost = lines.next().ok_or("missing proof")?;
+            // Only the standalone program prints. Preserve the entire row
+            // function when stripping its no_std receiver build guard.
+            if ghost == "fn m_row(label:&str,mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,mut r4:u64,)->u64{" {
+                prefix.push_str(ghost);
+                prefix.push('\n');
+                continue;
+            }
             if !ghost.starts_with("proof! {") || !single_annotation(&ghost.as_bytes()[7..], b'{', b'}') {
                 return Err("unrecognized proof annotation");
             }

@@ -16,11 +16,9 @@ pub mod business_bounds;
 pub mod business_render;
 mod bounds;
 pub mod division_proof;
-#[cfg(verus_keep_ghost)]
 mod native_k5;
 #[cfg(verus_keep_ghost)]
 mod native_laws;
-#[cfg(verus_keep_ghost)]
 mod native_proof;
 pub use bounds::charge;
 

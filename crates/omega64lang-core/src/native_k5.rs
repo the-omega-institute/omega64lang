@@ -1,7 +1,8 @@
 // Verbatim specifications from omega64mm0 beb259655fe3ecd7259184fc938723ee43d8bd7c.
 // crates/omega64mm0-core/src/proof.rs lines 6..13 and derivation.rs lines 40..209.
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-verus! {
+
 #[derive(Clone, Copy, Debug)]
 pub struct Goal {
     pub op: u64,
@@ -10,6 +11,9 @@ pub struct Goal {
     pub z: u64,
     pub out: u64,
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
 pub open spec fn arity(g: Goal, refs: u64) -> bool {
     let op = g.op;
     1 <= op <= 33 && refs < 8

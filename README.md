@@ -60,9 +60,12 @@ omega64mm0 0.1.0. The K5 relation for resolved operands has no reference flags.
 The independent graph check retains the actual flags and original references.
 A failed guard reaches the Rust assertion before evaluation. The mathematical
 [division relation](crates/omega64lang-core/src/division_proof.rs) distinguishes
-positive and ordinary remainders. The [graph proof](crates/omega64lang-core/src/business_graph.rs) starts
-with a closed K5 graph and matching canonical statements. It resolves
-the three operands from prior rows or literals. The production call in
+positive and ordinary remainders. After the frozen K5 check, the receiver
+[rechecks the projected graph](crates/omega64lang-core/src/business_graph.rs)
+using the emitted arity, guard and evaluation functions. The check accepts
+exactly closed graphs, including the reference bits on unused slots, and
+reports the first failed row on well-shaped input. Together with successful
+entry comparison, this supplies the premises for executing each statement. The production call in
 `emit_checked_row` preserves the prefix and returns the unique expected
 word. Induction gives equality of the resolved observations. The [body checker](crates/omega64lang-core/src/business_render.rs)
 proves that successful comparison binds the entire entry to those statements,
