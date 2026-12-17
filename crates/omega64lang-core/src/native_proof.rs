@@ -1201,6 +1201,7 @@ fn check_generated_division(op: u64, x: u64, y: u64, z: u64)
     ensures out.0 == if out.2.is_some() { 1u64 } else { 0u64 },
         out.1 == if out.2.is_some() { out.2.unwrap() } else { 0u64 },
         out.2.is_some() <==> division_domain(op, x, y, z),
+        out.2.is_some() ==> out.2.unwrap() as int == division_value(op,x,y),
 {
     let valid = m_valid(op, x, y, z);
     let raw = m_eval(op, x, y, z);
@@ -1279,5 +1280,49 @@ fn emit_checked_row(
             Goal { op, x, y, z, out: value });
     }
     value
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Operand order and arithmetic for the validated .o64 division paths.
+fn postfix_division_path(op: u64, x: u64, y: u64, z: u64) -> (out: Option<u64>)
+    requires division_opcode(op),
+    ensures
+        out.is_some() <==> division_domain(op,x,y,z),
+        out.is_some() ==> out.unwrap() as int == division_value(op,x,y),
+{
+    use crate::audit_rules::word_binary;
+    let positive = op == 11 || op == 12;
+    if z != 0 || y == 0 || (positive && x == 0) {
+        return None;
+    }
+    proof! { canonical_division_pair(op,x,y,z); }
+    let dividend = if positive { word_binary(1,x,1).unwrap() } else { x };
+    if op == 11 || op == 30 {
+        Some(word_binary(3,dividend,y).unwrap())
+    } else {
+        let remainder = word_binary(4,dividend,y).unwrap();
+        Some(if positive { word_binary(0,remainder,1).unwrap() } else { remainder })
+    }
+}
+
+/// Compare the word-primitive path with the byte-bound production functions.
+/// None denotes the failing row guard, before the production assertion.
+fn machine_division_binding(label: &str, line: u64, op: u64, x: u64, y: u64, z: u64) ->
+    (out: (u64, u64, Option<u64>))
+    requires division_opcode(op),
+    ensures
+        out.0 == if division_domain(op,x,y,z) {1u64} else {0u64},
+        out.2.is_some() <==> division_domain(op,x,y,z),
+        out.1 == if out.2.is_some() {out.2.unwrap()} else {0u64},
+        out.2.is_some() ==> out.2.unwrap() as int == division_value(op,x,y),
+{
+    let source = postfix_division_path(op,x,y,z);
+    let (flag, raw, reference) = check_generated_division(op,x,y,z);
+    let row = check_row_binding(label,line,op,x,y,z);
+    assert(row == source);
+    assert(source == reference);
+    (flag, raw, row)
 }
 }
