@@ -4,16 +4,15 @@ fn little dst n | i :
 fn argument dst refs slot n | :
   refs 1 slot shl meet if dst 118 push dst n num else dst n num dst `u64` cat end 0
 ;
-fn rust_row rust i name rows at | refs args k :
-  rows at 1 plus get >refs buf >args
+fn rust_row rust i name rows at | refs k :
+  rows at 1 plus get >refs
+  rust `let v` cat rust i num rust `=m_row("` cat rust name cat rust `",` cat
+  rust i num rust 44 push rust rows at get num
   loop k 3 eq if break end
-    args 44 push args refs k rows at 2 plus k plus get argument drop
+    rust 44 push rust refs k rows at 2 plus k plus get argument drop
     k 1 plus >k
   end
-  rust `let v` cat rust i num rust `=execute(` cat rust rows at get num rust args cat
-  rust `).expect("row ` cat rust i num rust 32 push rust name cat rust `");` output_line drop
-  rust `println!("` cat rust name cat rust ` {} {} {} {}"` cat rust args cat
-  rust `,v` cat rust i `);` suffix drop 0
+  rust `);` output_line drop 0
 ;
 # Each table entry emits four low bits in innermost-last MM0 order.
 fn term_table paired | table e item i tail :
@@ -64,7 +63,7 @@ fn publish prefix ext data | name :
 ;
 fn render src prefix names | rows views nodes words rust spec proof at i name k normal paired :
   src names parse >rows view_names >views
-  buf >nodes buf >words buf >rust rust 3 cat rust nl drop rust `fn main(){` output_line drop
+  buf >nodes buf >words buf >rust rust 1 machine drop rust `fn main(){` output_line drop
   words 72057805753038415 little drop words rows len 11 div little drop
   loop at rows len eq if break end
     at 11 div >i names rows at get 1 minus get >name

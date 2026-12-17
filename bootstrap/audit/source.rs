@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 pub const SOURCE_LIMIT: usize = 524_288;
 pub const VALUE_LIMIT: usize = 128;
 pub const CALL_LIMIT: usize = 128;
+pub const USER_FUNCTIONS: &str = "// o64 user functions\n";
 
 pub const PRIMITIVES: [(&str, usize, usize); 28] = [
     ("plus", 2, 1),
@@ -84,7 +85,7 @@ fn at(pos: usize, reason: &str) -> String {
 }
 
 impl<'a> Lexer<'a> {
-    // verus-boundary 4661fce66fc86c120a424ee83332a719bbfbb32e6a6c647cd20d26ff4d6272e2 在原始源码字节中跳过约定空白和行注释，将下一词转换为借用文本和起始字节偏移。检查字面量闭合、ASCII 范围与词界，EOF 返回 None。
+    // verus-boundary f3393e93c4052bf400c76e74e2089be03ed1f14cfe859db65ba47ba577821af6 从原始源码读取带字节偏移的词，跳过空白和行注释。反引号接受可打印 ASCII，@ 还接受 TAB、LF、CR。匹配的首个分隔符关闭字面量，其后必须为空白或 EOF。
     fn next(&mut self) -> Result<Option<Token<'a>>> {
         while let Some(&byte) = self.bytes.get(self.pos) {
             match byte {
@@ -101,12 +102,14 @@ impl<'a> Lexer<'a> {
         let Some(&first) = self.bytes.get(pos) else {
             return Ok(None);
         };
-        if first == b'\x60' {
+        if matches!(first, b'\x60' | b'@') {
             self.pos += 1;
             loop {
                 match self.bytes.get(self.pos) {
-                    Some(b'\x60') => break,
-                    Some(32..=126) => self.pos += 1,
+                    Some(&byte) if byte == first => break,
+                    Some(&byte) if matches!(byte, 32..=126) || (first == b'@' && space(byte)) => {
+                        self.pos += 1;
+                    }
                     _ => return Err(at(self.pos, "unterminated or non-ASCII string")),
                 }
             }
@@ -253,7 +256,7 @@ fn require_depth(pos: usize, depth: usize, expected: usize) -> Result<()> {
     }
 }
 
-// verus-boundary c8a5fc5a268df55af98fe874a90767a24a7f253a8759e32052b7cec3597ef9a2 把函数体词序列解码成带源码偏移的 VM 指令。Rust 解析跳转和循环，break 绑定最近的循环，Verus 栈规则检查每个指令的入栈、出栈与边界深度。
+// verus-boundary 2de5e01a83f41dd5accd44c13db419b0768b1dc819c40d1032c8b5ed90edfb88 将词解码为带源码偏移的 VM 指令，两种字面量均绑定原始载荷字节范围。Rust 解析控制流，Verus 栈规则检查入栈、出栈及边界深度。
 fn body(
     lexer: &mut Lexer<'_>,
     vars: &BTreeMap<&str, usize>,
@@ -349,7 +352,7 @@ fn body(
                 require_depth(pos, depth, 1)?;
                 (Kind::Return, 1, 0)
             }
-            _ if word.starts_with('\x60') => (
+            _ if word.starts_with(['\x60', '@']) => (
                 Kind::Text {
                     start: pos + 1,
                     end: pos + word.len() - 1,
@@ -402,11 +405,11 @@ fn body(
     }
 }
 
-// verus-boundary eb36e6bc22abd8b2267d16e5b4ef08f208e12146d73c902acf9f65b69dbba828 将解析后的函数图及原始字面量字节按自举 v1 协议编码成 Rust 和节点字节串。保留十进制编号和 LF，倒序取参数，每个产物独立检查字节限额。
+// verus-boundary c1964749a40b4b01674dcd1c6aa41543073058ee5a26466d82ccb3354ba5ab20 按 v2 编码节点及从独立标记行开始的用户 Rust 区，倒序取参数并调用本地 run。字面量仅以十进制字节数组编码，每个独立产物检查长度。
 pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     use std::fmt::Write as _;
 
-    let mut rust = String::from("use omega_host::H;\n");
+    let mut rust = String::from(USER_FUNCTIONS);
     let mut nodes = String::new();
     for (id, function) in program.iter().enumerate() {
         let Function {
@@ -464,12 +467,7 @@ pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u
             }
         }
     }
-    writeln!(
-        rust,
-        "fn main(){{omega_host::run(f{});}}",
-        program.len() - 1
-    )
-    .unwrap();
+    writeln!(rust, "fn main(){{run(f{});}}", program.len() - 1).unwrap();
     if rust.len() > limit {
         return Err("canonical Rust exceeds artifact size limit".into());
     }

@@ -5,14 +5,29 @@
 Run `sh verify.sh --bootstrap /absolute/new/directory` with Rust 1.100.1.
 From the resulting directory use `C/compiler` with the ordinary arguments below,
 or `C/compiler --self compiler.o64 next` to regenerate program.rs and program.nodes.
-[The build](bootstrap/build.sh) assembles the six .o64 modules, removes the
-Rust seed after producing B, uses B to produce C and C to produce D, and
-compares generated files, host libraries and executable bytes. The independent
-[replayer](bootstrap/audit.rs) checks the correspondence to the source and
-submits bounded word computations to the frozen K5 checker. Control, buffers,
-I/O, rustc, and the host runtime remain external. The research repository
-checks the application results independently. See the [module and limit
-table](README.zh-CN.md#自举) and [acceptance record](https://github.com/the-omega-institute/omega64lang/issues/8).
+[The build](bootstrap/build.sh) assembles compiler.o64 from twelve .o64 files.
+The Rust seed interprets this source once. After A exits and is removed,
+B compiles the same source into C, and C into D. Each generation is compiled
+in its own directory with only program.rs and Rust 2021. Publication requires
+byte equality of the Rust, node tables and executables. B and C are delivered.
+
+[Native lowering](bootstrap/native.o64) compiles postfix functions from
+[runtime.o64](bootstrap/runtime.o64) for stack, buffers, quotas, files and
+control, and from [machine.o64](bootstrap/machine.o64) for all 33 operations.
+[Target bindings](bootstrap/target.o64) supply Rust syntax, scalar and standard
+library operations, and one Linux libc call. The compiler uses renameat2 with
+RENAME_NOREPLACE to publish a directory without replacing an existing one.
+This requires Linux with libc and filesystem support for that operation.
+Business Rust needs only the standard library. It recomputes rows from
+operands and previous outputs, using the same .o64 word definitions.
+
+The [independent replayer](bootstrap/audit.rs) checks nodes and user code
+against the source, then replays the entire source and checks every output
+byte including the runtime. K5 checks segmented word operations. Control,
+allocation, I/O, Rust semantics and rustc remain external. The research
+repository checks business results against independent goals. See the
+[module and limit table](README.zh-CN.md#自举) and
+[acceptance record](https://github.com/the-omega-institute/omega64lang/issues/21).
 
 Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
 MM0 computation profile with a fixed board premise. The same parsed rows
@@ -34,7 +49,8 @@ Check resource limits separately for longer chains.
 
 [中文](README.zh-CN.md) · [Example](tests/example.o64) · [Host guide](.chrono-harness/USAGE.md)
 
-Build with `sh verify.sh` and run the compiler with a fresh output path.
+`sh verify.sh` installs generation C as `target/release/omega64lang-cli`.
+Cargo builds the seed, verifier and tests. Run C with a fresh output path.
 
 ```sh
 target/release/omega64lang-cli tests/example.o64 ../omega64mm0/spec/genesis.mm0 target/example
@@ -43,8 +59,8 @@ target/release/omega64lang-cli tests/example.o64 ../omega64mm0/spec/genesis.mm0 
 Each nonempty line is one mnemonic from the [kernel](https://github.com/the-omega-institute/omega64mm0)
 and three operands. Use unsigned decimal, 0x hex or $N to refer to a previous
 zero-based row. A hash starts a comment. Maximum 4096 instructions and 512 KiB.
-The pinned native evaluator rejects undefined instructions. Generated Rust
-preserves references and embeds [independent arithmetic](crates/omega64lang-core/src/execute.rs).
+The compiler rejects undefined instructions. Generated Rust
+preserves references.
 Compile program.rs directly with Rust 2021 without a kernel library. The K1 certificate retains
 original ordinals and literal slots. MM0 and MM1 express conditional conversions.
 The caller supplies the trusted vocabulary and separate source and goals.
@@ -89,11 +105,12 @@ Decode these fields first to preserve the original matrix coordinates.
 independent expectations. The reference and emitted program share the K0
 contract, source graph, Rust toolchain and machine integer operations. The
 reference uses packed lanes and explicit Hamilton formulas. Generated code
-checks lanes separately and multiplies quaternion basis vectors. The tests
-report accepted and rejected calls for each operation.
+uses guarded lanes and multiplies quaternion basis vectors. The separate
+[Rust test oracle](crates/omega64lang-core/src/execute.rs) checks individual
+lanes. Its differential tests report accepted and rejected calls per operation.
 Verus covers digit accumulation, prefix lookups, selected slot domains,
 board provenance through bit operations and bit change masks.
-The arithmetic proof covers bounds and selected result contracts. Full equivalence
-of the two implementations remains outside it. Parsing the source lines,
+The arithmetic proof covers bounds and selected contracts of the Rust oracle.
+It does not establish equivalence of all .o64 and generated operations. Parsing the source lines,
 emitting files, compiling Rust and MM1 are outside that proof. Host setup
 uses the omegamm0 35e5fed template with digest checked tool downloads.
