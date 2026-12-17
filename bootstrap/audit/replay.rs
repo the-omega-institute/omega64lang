@@ -2,12 +2,15 @@ use super::k5::{self, Trace, Word};
 use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
 use super::ARTIFACT_LIMIT;
 use omega64lang_core::audit_rules::{call_prefix, charge_used, stack_matches, valid_handle};
+use omega64lang_core::buffer_rules::{
+    append_prefix, buffer_pop_meter, cut_cells, room_for_handle, slice_end, PopMeter,
+    MEMORY_BYTES, WORD_BYTES,
+};
 use omega64lang_core::charge;
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
-const CELL_LIMIT: usize = 32_000_000;
-const HANDLE_LIMIT: usize = 2_000_000;
+const CELL_LIMIT: usize = MEMORY_BYTES / WORD_BYTES;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -91,9 +94,9 @@ impl Interpreter<'_> {
         Ok((self.heap.len() as u64 - 1).into())
     }
 
-    // verus-boundary 6fd458e00263b43512b8e2642532edfa3ad75ce177eeb0bd5290b0b0d73087a7 以堆槽数检查下一个缓冲区句柄，调用配额规则计入单元并增加缓冲区计数。
+    // verus-boundary b3b04fbdabb92b521829f7deda3f37ce66adaf32800026c0b45fe79f6d8ff26c 将宿主堆槽数交给已证句柄上限规则，成功后写入重放单元计费和缓冲区统计。
     fn reserve_buffer(&mut self, cells: usize) -> Result<()> {
-        if charge(HANDLE_LIMIT, self.heap.len()).is_none() {
+        if !room_for_handle(self.heap.len()) {
             return Err("buffer handle limit exceeded".into());
         }
         self.charge(cells)?;
@@ -174,7 +177,7 @@ impl Interpreter<'_> {
         }
     }
 
-    // verus-boundary 05b8bf98113c917a6c9d30b8703223678c082d97f0653b730959de529994e20d 把取值、赋值、调用、字面量和原语指令分派到解释器状态。用 charge 检查实参或操作数数量，Rust 更新槽位、栈和调用帧。
+    // verus-boundary eafac121817d9a171fa6835aeb7b0b294a1740cf6986061319a9a9d511fb9322 分派取值、调用和原语。缓冲原语调用已证弹栈计费并按结果更新宿主栈，返回字的 tick 发生在原语状态写入后。
     fn step(
         &mut self,
         kind: Kind,
@@ -206,10 +209,24 @@ impl Interpreter<'_> {
             }
             Kind::Op(op) => {
                 let (_, take, give) = PRIMITIVES[op];
-                self.tick(1 + take)?;
+                if (12..=21).contains(&op) {
+                    let (spent, status) = buffer_pop_meter(self.fuel, stack.len(), take);
+                    self.tick(spent)?;
+                    if status != PopMeter::Ready {
+                        let popped = spent.saturating_sub(1).min(stack.len()).min(take);
+                        stack.truncate(stack.len() - popped);
+                        return Err(match status {
+                            PopMeter::Underflow => "operand stack underflow",
+                            _ => "tick limit exceeded",
+                        }.into());
+                    }
+                } else {
+                    self.tick(1 + take)?;
+                }
                 let base = charge(stack.len(), take).ok_or("operand stack underflow")?;
-                let result = self.operation(op, &stack[base..])?;
+                let result = self.operation(op, &stack[base..]);
                 stack.truncate(base);
+                let result = result?;
                 debug_assert_eq!(usize::from(result.is_some()), give);
                 result
             }
@@ -222,7 +239,7 @@ impl Interpreter<'_> {
         Ok(())
     }
 
-    // verus-boundary d1f983311879c0b7332800793d56280107e64e24f55d045a8084bfff83e3d9e7 按 VM 协议分派栈操作数。K5 路径核验字运算和域内原生调用，Rust 实现缓冲区读写、截断、切片、输出暂存与运行模式。
+    // verus-boundary 01c2d3c114781fa314180f7eedac1b20451d443d3928481927a1adc2b2bbddf9 将缓冲原语交给已证句柄、范围、前缀与退款规则。宿主 Vec 完成搬运和存储，K5 核验字运算，输出在宿主内存暂存。
     fn operation(&mut self, op: usize, args: &[Word]) -> Result<Option<Word>> {
         let word = |slot: usize| args[slot].value;
         let out = match op {
@@ -248,19 +265,24 @@ impl Interpreter<'_> {
                 return Ok(None);
             }
             17 => {
-                let target = self.handle(word(0))?;
                 let source = self.handle(word(1))?;
-                self.charge(self.heap[source].len())?;
+                let target = self.handle(word(0))?;
+                let requested = self.heap[source].len();
+                let copied = append_prefix(CELL_LIMIT - self.stats.charged_cells, requested);
+                self.charge(copied)?;
                 match target.cmp(&source) {
-                    std::cmp::Ordering::Equal => self.heap[target].extend_from_within(..),
+                    std::cmp::Ordering::Equal => self.heap[target].extend_from_within(..copied),
                     std::cmp::Ordering::Less => {
                         let (left, right) = self.heap.split_at_mut(source);
-                        left[target].extend_from_slice(&right[0]);
+                        left[target].extend_from_slice(&right[0][..copied]);
                     }
                     std::cmp::Ordering::Greater => {
                         let (left, right) = self.heap.split_at_mut(target);
-                        right[0].extend_from_slice(&left[source]);
+                        right[0].extend_from_slice(&left[source][..copied]);
                     }
+                }
+                if copied < requested {
+                    return Err("buffer cell limit exceeded".into());
                 }
                 return Ok(None);
             }
@@ -268,33 +290,42 @@ impl Interpreter<'_> {
                 let buffer = self.handle(word(0))?;
                 let new = index(word(1))?;
                 let old = self.heap[buffer].len();
-                if new > old {
-                    return Err("cut extends buffer".into());
-                }
+                let (removed, _) =
+                    cut_cells(3, word(0), old, new).ok_or("cut extends buffer")?;
                 self.heap[buffer].truncate(new);
-                self.live_cells -= old - new;
+                self.live_cells -= removed;
                 return Ok(None);
             }
             19 => {
                 let buffer = self.handle(word(0))?;
-                let start = index(word(1))?;
-                let count = index(word(2))?;
-                let end = start.checked_add(count).ok_or("slice offset overflow")?;
-                if end > self.heap[buffer].len() {
-                    return Err("slice exceeds buffer".into());
-                }
-                self.reserve_buffer(count)?;
-                let cells = self.heap[buffer][start..end].to_vec();
+                let end = slice_end(self.heap[buffer].len(), word(1), word(2))
+                    .ok_or("slice exceeds buffer")?;
+                let start = word(1) as usize;
+                let count = end - start;
+                self.reserve_buffer(0)?;
+                let copied = append_prefix(CELL_LIMIT - self.stats.charged_cells, count);
+                self.charge(copied)?;
+                let cells = self.heap[buffer][start..start + copied].to_vec();
                 self.heap.push(cells);
+                if copied < count {
+                    return Err("buffer cell limit exceeded".into());
+                }
                 (self.heap.len() as u64 - 1).into()
             }
-            20 => u64::from(self.heap[self.handle(word(0))?] == self.heap[self.handle(word(1))?])
-                .into(),
+            20 => {
+                let right = self.handle(word(1))?;
+                let left = self.handle(word(0))?;
+                u64::from(self.heap[left] == self.heap[right]).into()
+            }
             21 => {
                 let buffer = self.handle(word(0))?;
                 let decimal = word(1).to_string();
-                self.charge(decimal.len())?;
-                self.heap[buffer].extend(decimal.bytes().map(u64::from));
+                let copied = append_prefix(CELL_LIMIT - self.stats.charged_cells, decimal.len());
+                self.charge(copied)?;
+                self.heap[buffer].extend(decimal.bytes().take(copied).map(u64::from));
+                if copied < decimal.len() {
+                    return Err("buffer cell limit exceeded".into());
+                }
                 return Ok(None);
             }
             22 => return Ok(None),
@@ -344,4 +375,83 @@ fn index(word: u64) -> Result<usize> {
 // verus-boundary 1b317e7989486f25138bbacc9eda116176924d78f218c24983e15a96e60dcb0f 从宿主 Vec 取出 VM 顶栈字，将空栈转换为解释器栈下溢错误。
 fn pop(stack: &mut Vec<Word>) -> Result<Word> {
     stack.pop().ok_or_else(|| "value stack underflow".into())
+}
+
+#[cfg(test)]
+mod buffer_regressions {
+    use super::*;
+
+    fn machine(fuel: usize, free: usize) -> Interpreter<'static> {
+        let heap = vec![vec![], vec![65, 66], vec![90]];
+        Interpreter {
+            functions: &[],
+            bytes: &[],
+            heap,
+            files: BTreeMap::new(),
+            live_cells: 3,
+            fuel,
+            trace: Trace::new(),
+            stats: Stats {
+                buffers: 2,
+                peak_cells: 3,
+                charged_cells: CELL_LIMIT - free,
+                ..Stats::default()
+            },
+        }
+    }
+
+    #[test]
+    fn buffer_replay_commits_the_native_quota_prefix() {
+        let mut cat = machine(10, 1);
+        assert!(cat.operation(17, &[1.into(), 1.into()]).is_err());
+        assert_eq!(cat.heap[1], [65, 66, 65]);
+        assert_eq!(cat.heap[2], [90]);
+        assert_eq!(cat.live_cells, 4);
+        assert_eq!(cat.stats.charged_cells, CELL_LIMIT);
+
+        let mut slice = machine(10, 1);
+        assert!(slice.operation(19, &[1.into(), 0.into(), 2.into()]).is_err());
+        assert_eq!(slice.heap, [vec![], vec![65, 66], vec![90], vec![65]]);
+        assert_eq!(slice.stats.buffers, 3);
+
+        let mut num = machine(10, 1);
+        assert!(num.operation(21, &[2.into(), 123.into()]).is_err());
+        assert_eq!(num.heap[2], [90, 49]);
+    }
+
+    #[test]
+    fn buffer_replay_reports_right_handle_first_and_fuel_in_pop_order() {
+        let mut vm = machine(2, 1);
+        for op in [17, 20] {
+            assert_eq!(
+                vm.operation(op, &[90.into(), 91.into()]).err().unwrap(),
+                "invalid buffer handle 91"
+            );
+        }
+        let mut stack = vec![1.into()];
+        let err = vm.step(Kind::Op(17), 1, 0, &mut [], &mut stack).unwrap_err();
+        assert_eq!(err, "tick limit exceeded");
+        assert_eq!(vm.fuel, 0);
+        assert!(stack.is_empty());
+
+        let mut vm = machine(3, 1);
+        let mut stack = vec![1.into()];
+        let err = vm.step(Kind::Op(17), 1, 0, &mut [], &mut stack).unwrap_err();
+        assert_eq!(err, "operand stack underflow");
+        assert_eq!(vm.fuel, 0);
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn buffer_replay_range_and_return_tick_fail_in_order() {
+        let mut vm = machine(4, 1);
+        let mut stack = vec![1.into(), 1.into(), 1.into()];
+        let err = vm.step(Kind::Op(19), 1, 0, &mut [], &mut stack).unwrap_err();
+        assert_eq!(err, "tick limit exceeded");
+        assert!(stack.is_empty());
+        assert_eq!(vm.heap[3], [66]);
+        let error = vm.operation(19, &[1.into(), u64::MAX.into(), 2.into()]).err().unwrap();
+        assert_eq!(error, "slice exceeds buffer");
+        assert_eq!(vm.heap.len(), 4);
+    }
 }

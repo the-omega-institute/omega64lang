@@ -30,9 +30,29 @@ fn handle | b :
   take >b b 0 eq b buffers lt 0 eq or if `invalid buffer` exit_error end
   b 2 eq table_arg 0 eq 0 eq meet if table_arg b read_into drop 0 set_table end b
 ;
-fn stream b | : read_mode 3 eq 0 eq b 4 eq b 5 eq or meet ;
+fn stream_slot mode b | : mode 3 eq 0 eq b 4 eq b 5 eq or meet ;
+fn stream b | : read_mode b stream_slot ;
 fn size b | : b stream if b 4 minus byte_len return end b vec_len ;
 fn raw b i | : b stream if b 4 minus i byte_get return end b i vec_get ;
+fn replace b i x | :
+  b stream if
+    255 x lt if `invalid byte` exit_error end
+    b 4 minus i x byte_put
+  else b i x vec_put end 0
+;
+fn valid_range n i count | : n i lt 0 eq n i minus count lt 0 eq meet ;
+fn equal_cells a b | n i :
+  a size >n b size n eq 0 eq if 0 return end
+  loop i n eq if break end
+    a i raw b i raw eq 0 eq if 0 return end
+    i 1 plus >i
+  end 1
+;
+fn equal a b | :
+  a b eq if 1 return end
+  a stream b stream or 0 eq if a b vec_same return end
+  a b equal_cells
+;
 fn append b x | :
   b stream if
     255 x lt if `invalid byte` exit_error end
@@ -47,25 +67,36 @@ fn copy dst src i n | limit :
     dst src i raw append drop i 1 plus >i
   end 0
 ;
-fn shorten b n | amount :
+fn cut_data b n | :
   b size n lt if `invalid cut` exit_error end
-  b size n minus >amount
-  b stream if
-    b 4 minus n byte_cut b 4 minus byte_shrink
-    memory amount plus set_memory
-  else
-    b n vec_cut
-    read_mode 3 eq 0 eq amount 0 eq 0 eq meet if
-      b vec_shrink memory amount 8 times plus set_memory
-    end
-  end 0
+  b stream if b 4 minus n byte_cut else b n vec_cut end 0
 ;
-fn decimal b word | scale :
+fn refund_cut mode b amount | :
+  mode 3 eq if 0 return end
+  mode b stream_slot if amount return end
+  amount 8 times
+;
+fn shorten b n | amount :
+  b size n minus >amount
+  b n cut_data drop
+  b stream if
+    b 4 minus byte_shrink
+  else
+    read_mode 3 eq 0 eq amount 0 eq 0 eq meet if
+      b vec_shrink
+    end
+  end memory read_mode b amount refund_cut plus set_memory 0
+;
+fn decimal_scale word | scale :
   1 >scale loop word scale div 10 lt if break end scale 10 times >scale end
+  scale
+;
+fn decimal_digits b word scale | :
   loop scale 0 eq if break end
     b word scale div 10 rem 48 plus append drop scale 10 div >scale
   end 0
 ;
+fn decimal b word | : b word word decimal_scale decimal_digits ;
 fn pack b | i x :
   pending loop i b size eq if break end b i raw >x
     255 x lt if `invalid byte` exit_error end
@@ -112,8 +143,8 @@ fn op id | a b x y z k out :
   id 13 eq if handle size p drop 0 return end
   id 14 eq id 15 eq or if
     id 15 eq if take >x end take >k handle >b
-    k b vec_len lt 0 eq if `invalid offset` exit_error end
-    id 15 eq if b k x vec_put else b k vec_get p drop end 0 return
+    k b size lt 0 eq if `invalid offset` exit_error end
+    id 15 eq if b k x replace drop else b k raw p drop end 0 return
   end
   id 16 eq if take >x handle x append drop 0 return end
   id 17 eq if handle >b handle >a
@@ -122,10 +153,10 @@ fn op id | a b x y z k out :
   end
   id 18 eq if take >x handle x shorten drop 0 return end
   id 19 eq if take >y take >x handle >b
-    b vec_len x lt b vec_len x minus y lt or if `invalid range` exit_error end
+    b size x y valid_range 0 eq if `invalid range` exit_error end
     fresh >a a b x y copy drop a p drop 0 return
   end
-  id 20 eq if handle >b handle b vec_same p drop 0 return end
+  id 20 eq if handle >b handle b equal p drop 0 return end
   id 21 eq if take >x handle x decimal drop 0 return end
   id 22 eq if take drop 0 return end
   id 23 eq if handle pack drop utf8 if report_bytes else `invalid text` end exit_error end
