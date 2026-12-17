@@ -23,8 +23,8 @@ use crate::native_k5::{divisions, Goal};
 // bootstrap/audit/meter.rs derives these costs from the compiler instructions.
 pub const FUEL_PER_SOURCE_BYTE: u64 = 433;
 pub const FUEL_PER_PHYSICAL_LINE: u64 = 204;
-pub const FUEL_PER_ROW: u64 = 29_863;
-pub const FUEL_FIXED: u64 = 164_811;
+pub const FUEL_PER_ROW: u64 = 29_255;
+pub const FUEL_FIXED: u64 = 155_592;
 pub const MACHINE_FUEL_BOUND: u64 = 13_517_623;
 pub const COMPILER_FUEL: u64 = 500_000_000;
 

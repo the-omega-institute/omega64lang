@@ -81,6 +81,33 @@ lines remain reviewed Rust. Output, assertion
 handling, rustc and the operating system are external. General compiler
 correctness requires additional proofs. See [the verification roadmap](https://github.com/the-omega-institute/omega64lang/issues/27).
 
+## Arithmetic programs
+
+For a program containing only `plus`, `minus` and `neg`, use
+`omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
+[64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0).
+The ordinary and `--selectors` entries share this path. Its four outputs are
+`program.rs`, `program.nodes`, `program.mm0` and `program.mm1`. Compile MM1
+with `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb`.
+
+Each row emits a result theorem and a result-with-flag theorem. The stem
+`row2op22ref3x0y1z0` encodes row 2, addition, reference mask 3 and raw
+slots 0, 1, 0. Both operands refer to earlier rows. A literal and a reference
+with equal values must be distinguished by the receiver. Negation keeps the
+original operand in the stem and uses zero minus that operand in the columns.
+Each board starts at bit zero. Each incoming flag after the first comes from
+the previous column. No previous row's proof is copied.
+
+The compiler's prefix length check only catches size mismatches. Verify the
+actual prefix and MM0B against the independently selected genesis. Check the
+entire target against the original graph, including the names, each resolved
+reference and the column arguments. A proof alone can validate a different
+question. The [migration](https://github.com/the-omega-institute/omega64lang/issues/56)
+still needs full graph verification, a new bootstrap audit and coverage of
+the other operations.
+
+## Other programs
+
 Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
 MM0 computation profile with a fixed board premise. The same parsed rows
 produce program.rs, native evidence, source map, MM0 and MM1. Compile program.rs
@@ -93,11 +120,9 @@ have explicit link theorems. Arithmetic witnesses check the result digit and car
 or borrow in the same MM0 column. MM0 and MM1 are capped at
 16 MiB each. Keep the original native closed checks for independent acceptance.
 
-When the left input of plus or minus refers to another plus or minus
+In mixed programs, when the left input of plus or minus refers to another plus or minus
 and the right input is literal, the compiler emits intermediate MM1
-conversions. This keeps the MM0 statements unchanged. The two-row
-MAX + 1 followed by subtraction of 1 takes 2,892,499 bytes of MM1.
-Check resource limits separately for longer chains.
+conversions. This keeps the MM0 statements unchanged. Check resource limits separately for chains in mixed programs.
 
 [中文](README.zh-CN.md) · [Example](tests/example.o64) · [Host guide](.chrono-harness/USAGE.md)
 
@@ -113,10 +138,11 @@ and three operands. Use unsigned decimal, 0x hex or $N to refer to a previous
 zero-based row. A hash starts a comment. Maximum 4096 instructions and 512 KiB.
 The compiler rejects undefined instructions. Generated Rust
 preserves references.
-Compile program.rs directly with Rust 2021 without a kernel library. The K1 certificate retains
+Compile program.rs directly with Rust 2021 without a kernel library. For programs outside the arithmetic path,
+the K1 certificate retains
 original ordinals and literal slots. MM0 and MM1 express conditional conversions.
 The caller supplies the trusted vocabulary and separate source and goals.
-The compiler stages all five files before publishing a fresh output directory.
+The compiler stages all output files before publishing a fresh output directory.
 
 Use `omega64lang-cli --ordered INPUT genesis.mm0 NEW_DIR` for an ordered
 trace. Supply an unsigned decimal initial state on line one and one packed
