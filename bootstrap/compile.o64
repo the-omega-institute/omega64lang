@@ -19,7 +19,17 @@ fn symbol table group node word i | cursor ch block :
     i 1 plus >i
   end cursor
 ;
-fn compile_self src | ts i prim syntax table group node key local arities heights rust nodes id pos name args slots mark s err depth height nesting k n a b code j assign done :
+# A frame packs the block kind, entry reachability and a saved fallthrough
+# for else or a reachable exit for loop.
+fn flow_open kind live | : live 2 shl kind or ;
+fn flow_else frame live | : frame 4 meet live 3 shl or 2 or ;
+fn flow_end frame live | kind :
+  frame 3 meet >kind
+  kind 0 eq if frame 4 meet 0 eq 0 eq return end
+  kind 1 eq if frame 8 meet 0 eq 0 eq return end
+  frame 8 meet 0 eq 0 eq live or
+;
+fn compile_self src | ts i prim syntax table group node key local arities heights rust nodes id pos name args slots mark s err depth height nesting k n a b j assign done live frame :
   src lex >ts
   prim_names >prim syntax_words >syntax
   16 zeroes >group 10 zeroes >node buf >table table node cat
@@ -53,7 +63,7 @@ fn compile_self src | ts i prim syntax table group node key local arities height
     done args 0 eq not meet if err fail end
     nodes pos num nodes 32 push
     rust nodes slots len id args emit_header drop
-    0 >depth buf >nesting 1 >height
+    0 >depth buf >nesting 1 >height 1 >live
     loop
       i ts len eq if err fail end
       ts i get >pos pos at_error >err
@@ -67,40 +77,62 @@ fn compile_self src | ts i prim syntax table group node key local arities height
           nesting len if err fail end
           rust `}` output_line drop break
         end
-        k 0 eq if nesting 0 push rust `if h.take()!=0{` output_line drop end
-        k 1 eq if nesting 1 push rust `loop{h.tick();` output_line drop end
+        k 0 eq if
+          nesting 0 live flow_open push
+          live if rust `if h.take()!=0{` output_line drop end
+        end
+        k 1 eq if
+          nesting 1 live flow_open push
+          live if rust `loop{h.tick();` output_line drop end
+        end
         nesting len 64 lt not nesting len 64 eq not meet if err fail end
         k 2 eq if
           nesting len 0 eq if err fail end
-          nesting nesting len 1 minus get if err fail end
-          nesting nesting len 1 minus 2 put rust `}else{` output_line drop
+          nesting nesting len 1 minus get >frame
+          frame 3 meet if err fail end
+          nesting nesting len 1 minus frame live flow_else put
+          frame 4 meet 0 eq 0 eq >live
+          live if rust `}else{` output_line drop end
         end
         k 3 eq if
           nesting len 0 eq if err fail end
-          nesting nesting len 1 minus cut rust `}` output_line drop
+          nesting nesting len 1 minus get >frame
+          nesting nesting len 1 minus cut
+          frame 4 meet if rust `}` output_line drop end
+          frame live flow_end >live
         end
-        k 4 eq if rust `return;` output_line drop end
+        k 4 eq if
+          live if rust `return;` output_line drop end
+          0 >live
+        end
         k 5 eq if
-          0 >j loop
-            j nesting len eq if err fail end
-            nesting j get 1 eq if break end j 1 plus >j
+          nesting len >j loop
+            j 0 eq if err fail end j 1 minus >j
+            nesting j get >frame
+            frame 3 meet 1 eq if
+              live if nesting j frame 8 or put end
+              break
+            end
           end
-          rust `break;` output_line drop
+          live if rust `break;` output_line drop end
+          0 >live
         end
       else
         0 >a 1 >b
         s 0 get 96 eq s 0 get 64 eq or if
           nodes `text ` cat nodes s len 2 minus num
-          rust `h.text(&[` cat 1 >j
-          loop j 1 plus s len eq if break end
-            rust s j get num rust 44 push j 1 plus >j
+          live if
+            rust `h.text(&[` cat 1 >j
+            loop j 1 plus s len eq if break end
+              rust s j get num rust 44 push j 1 plus >j
+            end
+            rust `]);` output_line drop
           end
-          rust `]);` output_line drop
         else
           s 0 get 48 57 between if
             s 0 10 err number >n
             nodes `push ` cat nodes n num
-            rust `h.p(` cat rust n `);` suffix drop
+            live if rust `h.p(` cat rust n `);` suffix drop end
           else
             s 0 get 62 eq >assign
             table group node s assign symbol >local
@@ -108,10 +140,12 @@ fn compile_self src | ts i prim syntax table group node key local arities height
             n if
               n 1 minus >n
               assign if
-                nodes `set ` cat rust `r[` cat rust n `]=h.take();` suffix drop
+                nodes `set ` cat
+                live if rust `r[` cat rust n `]=h.take();` suffix drop end
                 1 >a 0 >b
               else
-                nodes `get ` cat rust `h.p(r[` cat rust n `]);` suffix drop
+                nodes `get ` cat
+                live if rust `h.p(r[` cat rust n `]);` suffix drop end
               end nodes n num
             else
               assign if err fail end
@@ -119,12 +153,12 @@ fn compile_self src | ts i prim syntax table group node key local arities height
               n 0 eq if
                 prim s find >n n prim len eq if err fail end
                 nodes `op ` cat nodes n num
-                rust `h.op(` cat rust n `);` suffix drop
+                live if rust `h.op(` cat rust n `);` suffix drop end
                 n op_inputs >a n op_outputs >b
               else
                 n 1 minus >n
                 nodes `call ` cat nodes n num
-                rust `f` cat rust n `(h);` suffix drop
+                live if rust `f` cat rust n `(h);` suffix drop end
                 arities n get >a
                 heights n get 1 plus >j
                 height j lt if j >height end
