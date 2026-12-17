@@ -200,20 +200,21 @@ pub fn transfer_arguments<T: Copy>(
     (spent, ready)
 }
 
-/// Validate the call before transferring any operands.
+/// Validate the active suffix of the shared stack before transferring operands.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
         result.0 <= fuel,
         match result.1 {
-            Err(Fault::Stack) => !call_allowed(caller, callee, args, depth, prefix, old(stack)@.len())
+            Err(Fault::Stack) => !shared_call_allowed(caller, callee, args, depth, prefix, old(stack)@.len())
                 && result.0 == 0,
-            Err(Fault::Fuel) => call_allowed(caller, callee, args, depth, prefix, old(stack)@.len())
+            Err(Fault::Fuel) => shared_call_allowed(caller, callee, args, depth, prefix, old(stack)@.len())
                 && fuel < args && result.0 == fuel,
-            Ok(child) => call_allowed(caller, callee, args, depth, prefix, old(stack)@.len())
-                && args <= fuel && result.0 == args && child == prefix + final(stack)@.len()
+            Ok(child) => shared_call_allowed(caller, callee, args, depth, prefix, old(stack)@.len())
+                && args <= fuel && result.0 == args && child == final(stack)@.len()
                 && child + 128 <= 16384 && child <= depth as int * 127,
         },
         ext_equal(final(stack)@, old(stack)@.take(old(stack)@.len() as int - result.0 as int)),
+        prefix <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, prefix as nat),
         forall |i: int| 0 <= i < 64 ==> #[trigger] final(slots)@[i] ==
             if args as int - result.0 as int <= i < args {
                 old(stack)@[old(stack)@.len() as int - args as int + i]
@@ -225,37 +226,302 @@ pub fn start_call<T: Copy>(
     stack: &mut Vec<T>, slots: &mut [T; 64], caller: usize, callee: usize,
     args: usize, depth: usize, prefix: usize, fuel: usize,
 ) -> (usize, Result<usize, Fault>) {
-    let Some((_, child)) = call_frame(caller, callee, args, depth, prefix, stack.len()) else {
+    let Some(local) = crate::charge(stack.len(), prefix) else {
+        return (0, Err(Fault::Stack));
+    };
+    let Some((_, child)) = call_frame(caller, callee, args, depth, prefix, local) else {
         return (0, Err(Fault::Stack));
     };
     let (spent, ready) = transfer_arguments(stack, slots, args, fuel);
     (spent, if ready { Ok(child) } else { Err(Fault::Fuel) })
 }
 
-/// A returning frame owns exactly one local value.
+/// A returning frame leaves its sole word at its base on the shared stack.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures result.is_some() <==> local@.len() == 1,
-        result.is_some() ==> result.unwrap() == local@[0],
+    ensures result.is_some() <==> base + 1 == stack@.len(),
+        result.is_some() ==> result.unwrap() == stack@[base as int],
 ))]
-pub fn return_word<T: Copy>(local: &[T]) -> Option<T> {
-    if local.len() == 1 { Some(local[0]) } else { None }
+pub fn return_word<T: Copy>(stack: &[T], base: usize) -> Option<T> {
+    if stack.len().checked_sub(base) == Some(1) { Some(stack[base]) } else { None }
 }
 
-/// Resume a caller after the committed argument transfer.
+/// Pop only a word owned by the active frame.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures
-        match result {
-            Ok(word) => out == Ok(()) && ext_equal(final(caller)@, old(caller)@.push(word)),
-            Err(error) => out == Err(error) && ext_equal(final(caller)@, old(caller)@),
-        },
+        out.is_some() <==> base < old(stack)@.len(),
+        out.is_some() ==> out.unwrap() == old(stack)@.last()
+            && ext_equal(final(stack)@, old(stack)@.drop_last()),
+        out.is_none() ==> ext_equal(final(stack)@, old(stack)@),
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
 ))]
-pub fn finish_call<T, E>(caller: &mut Vec<T>, result: Result<T, E>) -> Result<(), E> {
-    caller.push(result?);
-    Ok(())
+pub fn pop_frame<T>(stack: &mut Vec<T>, base: usize) -> Option<T> {
+    if stack.len() > base { stack.pop() } else { None }
+}
+
+/// Truncation for consuming an operation's arguments.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires base <= keep <= old(stack)@.len(),
+    ensures ext_equal(final(stack)@, old(stack)@.take(keep as int)),
+        frame_prefix(old(stack)@, final(stack)@, base as nat),
+))]
+pub fn truncate_frame<T>(stack: &mut Vec<T>, base: usize, keep: usize) {
+    let _ = base;
+    stack.truncate(keep);
+}
+
+/// Append a word to the active frame.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires base <= old(stack)@.len(),
+    ensures ext_equal(final(stack)@, old(stack)@.push(word)),
+        frame_prefix(old(stack)@, final(stack)@, base as nat),
+))]
+pub fn push_frame<T>(stack: &mut Vec<T>, base: usize, word: T) {
+    let _ = base;
+    stack.push(word);
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub open spec fn shared_call_allowed(
+    caller: usize, callee: usize, args: usize, depth: usize, base: usize, height: nat,
+) -> bool {
+    base <= height && call_allowed(caller, callee, args, depth, base, (height - base) as nat)
+}
+
+pub open spec fn frame_prefix<T>(before: Seq<T>, after: Seq<T>, base: nat) -> bool {
+    &&& base <= before.len() && base <= after.len()
+    &&& ext_equal(before.take(base as int), after.take(base as int))
+}
+
+/// A chronological sequence of frame bases starts at zero. Equal
+/// neighboring bases describe an empty suspended frame.
+pub open spec fn frame_bases(cuts: Seq<nat>, height: nat) -> bool {
+    &&& cuts.len() > 0 && cuts[0] == 0
+    &&& forall |i: int| 0 <= i < cuts.len() ==> #[trigger] cuts[i] <= height
+    &&& forall |i: int| 0 <= i < cuts.len() - 1 ==> #[trigger] cuts[i] <= cuts[i + 1]
+}
+
+pub open spec fn frame_slice<T>(stack: Seq<T>, cuts: Seq<nat>, index: int) -> Seq<T> {
+    let end = if index + 1 < cuts.len() { cuts[index + 1] } else { stack.len() };
+    stack.subrange(cuts[index] as int, end as int)
+}
+
+pub open spec fn join_frames<T>(stack: Seq<T>, cuts: Seq<nat>, count: nat) -> Seq<T>
+    decreases count,
+{
+    if count == 0 {
+        Seq::empty()
+    } else {
+        join_frames(stack, cuts, (count - 1) as nat) + frame_slice(stack, cuts, count as int - 1)
+    }
+}
+
+/// Induction over the number of physical frames. Every local view,
+/// including empty frames, contributes exactly its own interval.
+pub proof fn join_frames_is_shared_stack<T>(stack: Seq<T>, cuts: Seq<nat>, count: nat)
+    requires frame_bases(cuts, stack.len()), count <= cuts.len(),
+    ensures ext_equal(join_frames(stack, cuts, count),
+        stack.take(if count < cuts.len() { cuts[count as int] as int } else { stack.len() as int })),
+    decreases count,
+{
+    if count > 0 {
+        let previous = (count - 1) as nat;
+        join_frames_is_shared_stack(stack, cuts, previous);
+        let lo = cuts[previous as int] as int;
+        let hi = if count < cuts.len() { cuts[count as int] as int } else { stack.len() as int };
+        assert(0 <= lo <= hi <= stack.len());
+        assert(ext_equal(stack.take(lo) + stack.subrange(lo, hi), stack.take(hi)));
+    } else {
+        assert(cuts[0] == 0);
+    }
+}
+
+/// Each instruction and call transfer that preserves the active frame's
+/// prefix also preserves every suspended frame beneath it.
+pub proof fn suspended_frames_unchanged<T>(before: Seq<T>, after: Seq<T>, cuts: Seq<nat>)
+    requires frame_bases(cuts, before.len()), frame_prefix(before, after, cuts.last()),
+    ensures frame_bases(cuts, after.len()),
+        forall |i: int| 0 <= i < cuts.len() - 1 ==> #[trigger]
+            ext_equal(frame_slice(before, cuts, i), frame_slice(after, cuts, i)),
+{
+    frame_bounds_transitive(cuts, (cuts.len() - 1) as nat);
+    assert forall |i: int| 0 <= i < cuts.len() implies #[trigger] cuts[i] <= after.len() by {
+        assert(cuts[i] <= cuts.last());
+    }
+    assert forall |i: int| 0 <= i < cuts.len() - 1 implies #[trigger]
+        ext_equal(frame_slice(before, cuts, i), frame_slice(after, cuts, i)) by {
+        let lo = cuts[i] as int;
+        let hi = cuts[i + 1] as int;
+        let bound = cuts.last() as int;
+        assert(0 <= lo <= hi <= bound);
+        let a = frame_slice(before, cuts, i);
+        let b = frame_slice(after, cuts, i);
+        assert(a.len() == hi - lo && b.len() == hi - lo);
+        assert forall |j: int| 0 <= j < a.len() implies #[trigger] a[j] == b[j] by {
+            assert(a[j] == before[lo + j] && b[j] == after[lo + j]);
+            assert(before.take(bound)[lo + j] == before[lo + j]);
+            assert(after.take(bound)[lo + j] == after[lo + j]);
+        }
+        assert(ext_equal(a, b));
+    }
+}
+
+/// On entering a child the caller's committed remainder becomes the last
+/// suspended slice. Older slices are still at the same indices.
+pub proof fn child_frame_started<T>(before: Seq<T>, committed: Seq<T>, cuts: Seq<nat>)
+    requires frame_bases(cuts, before.len()), frame_prefix(before, committed, cuts.last()),
+    ensures frame_bases(cuts.push(committed.len()), committed.len()),
+        frame_slice(committed, cuts.push(committed.len()), cuts.len() as int) == Seq::<T>::empty(),
+        ext_equal(frame_slice(committed, cuts.push(committed.len()), cuts.len() as int - 1),
+            frame_slice(committed, cuts, cuts.len() as int - 1)),
+        forall |i: int| 0 <= i < cuts.len() - 1 ==> #[trigger]
+            ext_equal(frame_slice(before, cuts, i), frame_slice(committed, cuts.push(committed.len()), i)),
+{
+    suspended_frames_unchanged(before, committed, cuts);
+    let next = cuts.push(committed.len());
+    assert forall |i: int| 0 <= i < next.len() implies #[trigger] next[i] <= committed.len() by {
+        if i < cuts.len() { assert(next[i] == cuts[i]); }
+    }
+    assert forall |i: int| 0 <= i < next.len() - 1 implies #[trigger] next[i] <= next[i+1] by {
+        if i + 1 < cuts.len() { assert(next[i + 1] == cuts[i + 1]); }
+        assert(next[i] == cuts[i]);
+    }
+    assert forall |i: int| 0 <= i < cuts.len() - 1 implies #[trigger]
+        ext_equal(frame_slice(before, cuts, i), frame_slice(committed, next, i)) by {
+        assert(frame_slice(committed, next, i) == frame_slice(committed, cuts, i));
+        assert(ext_equal(frame_slice(before, cuts, i), frame_slice(committed, cuts, i)));
+    }
+}
+
+/// With one word in a child, its removal from the frame path merges exactly
+/// that word into the caller's view without a store or a copy.
+pub proof fn child_frame_returned<T>(stack: Seq<T>, cuts: Seq<nat>)
+    requires frame_bases(cuts, stack.len()), cuts.len() >= 2, cuts.last() + 1 == stack.len(),
+    ensures frame_bases(cuts.drop_last(), stack.len()),
+        ext_equal(frame_slice(stack, cuts.drop_last(), cuts.len() as int - 2),
+            frame_slice(stack, cuts, cuts.len() as int - 2).push(stack.last())),
+        forall |i: int| 0 <= i < cuts.len() - 2 ==> #[trigger]
+            ext_equal(frame_slice(stack, cuts, i), frame_slice(stack, cuts.drop_last(), i)),
+{
+    let parent = cuts.drop_last();
+    assert forall |i: int| 0 <= i < parent.len() implies #[trigger] parent[i] <= stack.len() by {
+        assert(parent[i] == cuts[i]);
+    }
+    assert forall |i: int| 0 <= i < parent.len() - 1 implies #[trigger] parent[i] <= parent[i+1] by {
+        assert(parent[i] == cuts[i] && parent[i+1] == cuts[i+1]);
+    }
+    assert forall |i: int| 0 <= i < cuts.len() - 2 implies #[trigger]
+        ext_equal(frame_slice(stack, cuts, i), frame_slice(stack, parent, i)) by {
+        assert(parent[i] == cuts[i] && parent[i+1] == cuts[i+1]);
+    }
+    let i = cuts.len() as int - 2;
+    let lo = cuts[i] as int;
+    let hi = cuts.last() as int;
+    assert(0 <= lo <= hi < stack.len());
+    assert(ext_equal(stack.subrange(lo, hi+1), stack.subrange(lo, hi).push(stack.last())));
+}
+
+pub struct FrameState<T, E> {
+    pub stack: Seq<T>,
+    pub cuts: Seq<nat>,
+    pub error: Option<E>,
+}
+
+/// The boundary actions of production replay. Ordinary instructions
+/// preserve the active prefix. Entry commits the stack before opening a
+/// child. Return reuses the child's word in place. An error freezes both
+/// the stack and the frame layout at the failure point during unwinding.
+#[verifier::opaque]
+pub open spec fn frame_step<T, E>(a: FrameState<T, E>, b: FrameState<T, E>) -> bool {
+    if a.error.is_some() {
+        b == a
+    } else if b.error.is_some() {
+        b.cuts == a.cuts && frame_prefix(a.stack, b.stack, a.cuts.last())
+    } else {
+        (b.cuts == a.cuts && frame_prefix(a.stack, b.stack, a.cuts.last()))
+        || (b.cuts == a.cuts.push(b.stack.len()) && frame_prefix(a.stack, b.stack, a.cuts.last()))
+        || (a.cuts.len() >= 2 && a.cuts.last() + 1 == a.stack.len()
+            && b.cuts == a.cuts.drop_last() && b.stack == a.stack)
+    }
+}
+
+proof fn frame_step_valid<T, E>(a: FrameState<T,E>, b: FrameState<T,E>)
+    requires frame_bases(a.cuts, a.stack.len()), frame_step(a,b),
+    ensures frame_bases(b.cuts, b.stack.len()),
+{
+    reveal(frame_step);
+    if a.error.is_some() {
+        assert(b == a);
+    } else if b.cuts == a.cuts {
+        suspended_frames_unchanged(a.stack, b.stack, a.cuts);
+    } else if b.cuts == a.cuts.push(b.stack.len()) {
+        child_frame_started(a.stack, b.stack, a.cuts);
+    } else {
+        child_frame_returned(a.stack, a.cuts);
+    }
+}
+
+/// Induct across entries and returns in any finite execution prefix.
+pub proof fn nested_frame_composition<T, E>(states: Seq<FrameState<T, E>>, last: nat)
+    requires last < states.len(),
+        frame_bases(states[0].cuts, states[0].stack.len()),
+        forall |i: int| 0 <= i < last ==> #[trigger] frame_step(states[i], states[i+1]),
+    ensures frame_bases(states[last as int].cuts, states[last as int].stack.len()),
+        ext_equal(join_frames(states[last as int].stack, states[last as int].cuts,
+            states[last as int].cuts.len()), states[last as int].stack),
+    decreases last,
+{
+    let b = states[last as int];
+    if last > 0 {
+        let i = (last - 1) as nat;
+        assert forall |j: int| 0 <= j < i implies #[trigger] frame_step(states[j], states[j+1]) by {
+            assert(frame_step(states[j], states[j+1]));
+        }
+        nested_frame_composition(states, i);
+        assert(frame_step(states[i as int], states[i as int + 1]));
+        frame_step_valid(states[i as int], b);
+    }
+    join_frames_is_shared_stack(b.stack, b.cuts, b.cuts.len());
+}
+
+proof fn propagate_original_error<T,E>(a: FrameState<T,E>, b: FrameState<T,E>)
+    requires a.error.is_some(), frame_step(a,b),
+    ensures b == a,
+{
+    reveal(frame_step);
+}
+
+/// Every outward propagation keeps the original error and the physical
+/// stack at the failure point, including the deepest failing suffix.
+pub proof fn failed_frame_unwind<T,E>(states: Seq<FrameState<T,E>>, first: nat, last: nat)
+    requires first <= last < states.len(), states[first as int].error.is_some(),
+        forall |i: int| first <= i < last ==> #[trigger] frame_step(states[i], states[i+1]),
+    ensures states[last as int] == states[first as int],
+    decreases last - first,
+{
+    if first < last {
+        let i = (last-1) as nat;
+        assert forall |j: int| first <= j < i implies #[trigger] frame_step(states[j], states[j+1]) by {
+            assert(frame_step(states[j], states[j+1]));
+        }
+        failed_frame_unwind(states, first, i);
+        assert(frame_step(states[i as int], states[i as int + 1]));
+        propagate_original_error(states[i as int],states[last as int]);
+    }
+}
+
+proof fn frame_bounds_transitive(cuts: Seq<nat>, last: nat)
+    requires last < cuts.len(),
+        forall |i: int| 0 <= i < cuts.len() - 1 ==> #[trigger] cuts[i] <= cuts[i+1],
+    ensures forall |i: int| 0 <= i <= last ==> #[trigger] cuts[i] <= cuts[last as int],
+    decreases last,
+{
+    if last > 0 {
+        frame_bounds_transitive(cuts, (last-1) as nat);
+        assert(cuts[last as int - 1] <= cuts[last as int]);
+    }
+}
+
 /// The local stack in replay is the last part of the generated shared stack.
 /// Both a partially paid transfer and a fully paid transfer remove this suffix.
 pub proof fn shared_stack_after_arguments<T>(outer: Seq<T>, local: Seq<T>, spent: nat)
