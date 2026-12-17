@@ -58,10 +58,11 @@ positive and ordinary remainders. The [graph proof](crates/omega64lang-core/src/
 with a closed K5 graph and matching canonical statements. It resolves
 the three operands from prior rows or literals. The production call in
 `emit_checked_row` preserves the prefix and returns the unique expected
-word. Induction gives equality of the resolved observations. These premises
-still depend on the selected input and the binding of the actual text.
-The extraction of executable lines, the
-source parser and row comparison remain reviewed Rust. Output, assertion
+word. Induction gives equality of the resolved observations. The [body checker](crates/omega64lang-core/src/business_render.rs)
+proves that successful comparison binds the entire entry to those statements,
+including decimal operands, reference markers and the final byte.
+The input parser, raw field projection, mnemonic table, prefix split and
+extraction of executable lines remain reviewed Rust. Output, assertion
 handling, rustc and the operating system are external. General compiler
 correctness requires additional proofs. See [the verification roadmap](https://github.com/the-omega-institute/omega64lang/issues/27).
 
