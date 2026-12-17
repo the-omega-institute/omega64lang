@@ -4,7 +4,7 @@
 
 用 `target/release/omega64lang-cli --selectors INPUT ../omega64mm0/spec/selectors.mm0 NEW_DIR`
 从同一批节点生成 program.rs、接线、原生证书和选择器 MM0、MM1。用固定内核提交
-[ee4e277](https://github.com/the-omega-institute/omega64mm0/tree/ee4e277afd063eae6163cc66d45ac1f9530cf5c8)
+[beb2596](https://github.com/the-omega-institute/omega64mm0/tree/beb259655fe3ecd7259184fc938723ee43d8bd7c)
 的真值表。用 `rustc --edition=2021 NEW_DIR/program.rs -o NEW_DIR/native` 编译。
 消费者用 mm0-rs compile -W -s 和独立的 Rust、C 检查器核对。每条声明沿用相同
 的全 ok 前提。输出决定目标的比较方向。step 和 hit 的六通道判断由 MM0 借位表给出。
@@ -26,7 +26,7 @@ target/release/omega64lang-cli tests/example.o64 ../omega64mm0/spec/genesis.mm0 
 
 每行一条指令，助记符后跟三个操作数。支持十进制、0x 十六进制和从零编号的前行引用，例如 `$0`。井号开始注释。程序限制 512 KiB 和 4096 条指令。输出目录必须尚不存在，失败时不使用任何残留产物。
 
-编译器一次解析所有节点。输入不可为空。空白、注释、前导零和同值十六进制字面量不影响原生证书。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/7c9ba32dce394837b7baa8e90f552ea255fc823a/spec/judgments.md#L80)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，五份产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
+编译器一次解析所有节点。输入不可为空。空白、注释、前导零和同值十六进制字面量不影响原生证书。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/beb259655fe3ecd7259184fc938723ee43d8bd7c/spec/judgments.md#primitive-relations)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，五份产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
 
 ## 有序轨迹
 

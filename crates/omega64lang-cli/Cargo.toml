@@ -6,4 +6,4 @@ publish.workspace = true
 
 [dependencies]
 omega64lang-core = { path = "../omega64lang-core" }
-omega64mm0-core = { git = "https://github.com/the-omega-institute/omega64mm0", rev = "ee4e277afd063eae6163cc66d45ac1f9530cf5c8" }
+omega64mm0-core = { git = "https://github.com/the-omega-institute/omega64mm0", rev = "beb259655fe3ecd7259184fc938723ee43d8bd7c" }

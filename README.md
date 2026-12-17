@@ -3,7 +3,7 @@
 Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
 MM0 computation profile with a fixed board premise. The same parsed rows
 produce program.rs, native evidence, source map, MM0 and MM1. Compile program.rs
-with rustc and MM1 with mm0-rs compile -W -s. Use the [pinned kernel's tables](https://github.com/the-omega-institute/omega64mm0/blob/ee4e277afd063eae6163cc66d45ac1f9530cf5c8/spec/selectors.mm0).
+with rustc and MM1 with mm0-rs compile -W -s. Use the [pinned kernel's tables](https://github.com/the-omega-institute/omega64mm0/blob/beb259655fe3ecd7259184fc938723ee43d8bd7c/spec/selectors.mm0).
 Step and hit share the six-lane borrow guard in the MM0 definitions.
 The compiler skips zero literal lanes and shortens borrow chains when the
 incoming borrow equals the subtrahend bit. References keep the original wires.
