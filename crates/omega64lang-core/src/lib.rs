@@ -113,19 +113,93 @@ pub enum Layout {
     Word,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+use Layout::*;
+
+enum SlotViews {
+    Only(Layout),
+    BoardFamily,
+    Scalar,
+    Any,
+}
+
+// The receiving slots in source order. Canonical padding and word values
+// belong to the separate arity and numeric checks.
+spec fn slot_views(op: u64) -> (SlotViews, SlotViews, SlotViews) {
+    let w = SlotViews::Only(Word);
+    let board = SlotViews::BoardFamily;
+    let scalar = SlotViews::Scalar;
+    let any = SlotViews::Any;
+    match op {
+        1..=3 => (SlotViews::Only(Matrix), w, w),
+        4 => (board, w, w),
+        5 | 6 | 20 => (SlotViews::Only(Slots), w, w),
+        7 | 8 => (SlotViews::Only(Prime), SlotViews::Only(Prime), SlotViews::Only(Prime)),
+        17 | 18 => (SlotViews::Only(Cell), w, w),
+        21 => (board, board, w),
+        22..=24 => (scalar, scalar, w),
+        25..=27 => (any, any, w),
+        28 | 29 => (any, w, w),
+        32 => (scalar, w, w),
+        _ => (w, w, w),
+    }
+}
+
+spec fn accepts_view(slot: SlotViews, input: Option<Layout>) -> bool {
+    match input {
+        None => true,
+        Some(view) => match slot {
+            SlotViews::Only(required) => view == required,
+            SlotViews::BoardFamily => view == Board || view == Matrix,
+            SlotViews::Scalar => view == Word || view == Bool || view == Signed,
+            SlotViews::Any => true,
+        },
+    }
+}
+
+spec fn pair_checked(op: u64) -> bool {
+    op == 21 || 25 <= op <= 27
+}
+
+spec fn result_view(op: u64, x: Option<Layout>, y: Option<Layout>) -> Layout {
+    let from_right = pair_checked(op) && x.is_none();
+    let matrix = x == Some(Matrix) || (from_right && y == Some(Matrix));
+    let board = x == Some(Board) || (from_right && y == Some(Board));
+    match op {
+        1..=3 => Matrix,
+        5 | 20 => Slots,
+        7 => Prime,
+        8 => Bool,
+        9 | 10 | 33 => Signed,
+        15 | 19 => Board,
+        16 | 18 => Cell,
+        21 => if matrix { Matrix } else { Board },
+        25..=29 => if matrix { Matrix } else if board { Board } else { Word },
+        _ => Word,
+    }
+}
+
+/// Language view semantics, including the front end's first-error order.
+/// Opcodes outside 1..=33 have the Rust helper's plain-word fallback.
+pub closed spec fn layout_spec(
+    op: u64, x: Option<Layout>, y: Option<Layout>, z: Option<Layout>,
+) -> Result<Layout, usize> {
+    let (a, b, c) = slot_views(op);
+    if !accepts_view(c, z) { Err(3) }
+    else if !accepts_view(a, x) { Err(1) }
+    else if !accepts_view(b, y) || (pair_checked(op) && x.is_some() && y.is_some() && x != y) {
+        Err(2)
+    }
+    else { Ok(result_view(op, x, y)) }
+}
+
+} // verus!
+
 /// Validate resolved edges and classify the result. Slot errors are one-based.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires 1<=op<=33,
-    ensures
-        r.is_err() ==> 1<=r.unwrap_err()<=3,
-        r.is_ok() && (op==17 || op==18) ==> x.is_none() || x==Some(Layout::Cell),
-        r.is_ok() && op<=3 ==> x.is_none() || x==Some(Layout::Matrix),
-        r.is_ok() && (op==4 || op==21) ==> x.is_none() || x==Some(Layout::Board) || x==Some(Layout::Matrix),
-        r.is_ok() && op==21 ==> y.is_none() || y==Some(Layout::Board) || y==Some(Layout::Matrix),
-        r.is_ok() && op>=25 && op<=29 && r.unwrap()==Layout::Board ==>
-            x==Some(Layout::Board) || (op<=27 && y==Some(Layout::Board)),
-        r.is_ok() && op>=25 && op<=29 && r.unwrap()==Layout::Matrix ==>
-            x==Some(Layout::Matrix) || (op<=27 && y==Some(Layout::Matrix)),
+    ensures r == layout_spec(op, x, y, z),
 ))]
 pub fn layout(
     op: u64,
@@ -134,6 +208,8 @@ pub fn layout(
     z: Option<Layout>,
 ) -> Result<Layout, usize> {
     use crate::Layout::*;
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(layout_spec); }
     // Arity and canonical zero padding are checked by admissible.
     if let Some(c) = z {
         let ok = match op {
@@ -173,14 +249,26 @@ pub fn layout(
             return Err(2);
         }
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let (a, b, c) = slot_views(op);
+        assert(accepts_view(a, x));
+        assert(accepts_view(b, y));
+        assert(accepts_view(c, z));
+    }
     if op == 21 || op >= 25 && op <= 27 {
         if let (Some(a), Some(b)) = (x, y) {
-            if a != b {
+            let same = matches!(
+                (a, b),
+                (Matrix, Matrix) | (Board, Board) | (Cell, Cell) | (Slots, Slots)
+                    | (Prime, Prime) | (Bool, Bool) | (Signed, Signed) | (Word, Word)
+            );
+            if !same {
                 return Err(2);
             }
         }
     }
-    Ok(match op {
+    let view = match op {
         1..=3 => Matrix,
         5 | 20 => Slots,
         7 => Prime,
@@ -198,7 +286,13 @@ pub fn layout(
             }
         }
         _ => Word,
-    })
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(!(pair_checked(op) && x.is_some() && y.is_some() && x != y));
+        assert(view == result_view(op, x, y));
+    }
+    Ok(view)
 }
 
 /// A decimal or hexadecimal digit extends a word only if the whole value fits.

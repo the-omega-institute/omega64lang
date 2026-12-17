@@ -1,5 +1,7 @@
 //! Composition of closed K5 observations with the generated business statements.
 
+use alloc::vec::Vec;
+use crate::{layout, Layout};
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse;
 #[cfg(verus_keep_ghost)]
@@ -32,6 +34,89 @@ pub fn reference_slot(refs: u64, slot: usize) -> bool {
     refs & (1 << slot) != 0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewProblem {
+    Reference(usize),
+    Layout(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewError {
+    pub row: usize,
+    pub problem: ViewProblem,
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires slot < 3,
+    ensures out == operand_view(refs, slot as int, raw, prior@, prior@.len() as int),
+))]
+fn prior_view(
+    prior: &[Layout], refs: u64, slot: usize, raw: u64,
+) -> Result<Option<Layout>, ViewProblem> {
+    if !reference_slot(refs, slot) {
+        Ok(None)
+    } else if raw < prior.len() as u64 {
+        Ok(Some(prior[raw as usize]))
+    } else {
+        Err(ViewProblem::Reference(slot + 1))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == row_view(node, prior@, prior@.len() as int),
+))]
+fn checked_view(node: RawNode, prior: &[Layout]) -> Result<Layout, ViewProblem> {
+    let x = prior_view(prior, node.refs, 0, node.x)?;
+    let y = prior_view(prior, node.refs, 1, node.y)?;
+    let z = prior_view(prior, node.refs, 2, node.z)?;
+    match layout(node.op, x, y, z) {
+        Ok(view) => Ok(view),
+        Err(slot) => Err(ViewProblem::Layout(slot)),
+    }
+}
+
+/// Derive each row's layout from its original literal and reference slots.
+/// Report the first row that cannot be typed, with a zero-based row and a
+/// one-based operand. K5 checks arity and the numeric premises separately.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures match out {
+        Ok(views) => views@.len() == nodes@.len() && view_prefix(nodes@, views@),
+        Err(error) => first_view_error(nodes@, error),
+    },
+))]
+pub fn graph_views(nodes: &[RawNode]) -> Result<Vec<Layout>, ViewError> {
+    let mut views = Vec::with_capacity(nodes.len());
+    let mut row = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant row <= nodes.len(), views@.len() == row, view_prefix(nodes@, views@),
+        decreases nodes.len() - row,
+    ))]
+    while row < nodes.len() {
+        let node = nodes[row];
+        match checked_view(node, &views) {
+            Ok(view) => {
+                #[cfg(verus_keep_ghost)]
+                proof! { extend_view_prefix(nodes@, views@, view); }
+                views.push(view);
+            }
+            Err(problem) => {
+                let error = ViewError { row, problem };
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let prefix = views@;
+                    assert(view_prefix(nodes@, prefix)
+                        && row_view(nodes@[row as int], prefix, row as int) == Err(problem));
+                    assert(first_view_error(nodes@, error));
+                }
+                return Err(error);
+            }
+        }
+        row += 1;
+    }
+    Ok(views)
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 
@@ -43,6 +128,87 @@ pub open spec fn reference_at(refs: u64, slot: int) -> bool {
     if slot == 0 { refs & 1 != 0 }
     else if slot == 1 { refs & 2 != 0 }
     else { refs & 4 != 0 }
+}
+
+pub open spec fn operand_view(
+    refs: u64, slot: int, raw: u64, views: Seq<Layout>, row: int,
+) -> Result<Option<Layout>, ViewProblem> {
+    if !reference_at(refs, slot) { Ok(None) }
+    else if raw < row { Ok(Some(views[raw as int])) }
+    else { Err(ViewProblem::Reference((slot + 1) as usize)) }
+}
+
+pub open spec fn row_view(
+    node: RawNode, views: Seq<Layout>, row: int,
+) -> Result<Layout, ViewProblem> {
+    match (
+        operand_view(node.refs, 0, node.x, views, row),
+        operand_view(node.refs, 1, node.y, views, row),
+        operand_view(node.refs, 2, node.z, views, row),
+    ) {
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        (Ok(x), Ok(y), Ok(z)) => match crate::layout_spec(node.op, x, y, z) {
+            Ok(view) => Ok(view),
+            Err(slot) => Err(ViewProblem::Layout(slot)),
+        },
+    }
+}
+
+pub open spec fn view_prefix(nodes: Seq<RawNode>, views: Seq<Layout>) -> bool {
+    &&& views.len() <= nodes.len()
+    &&& forall |i: int| 0 <= i < views.len() ==>
+        row_view(nodes[i], views, i) == Ok(#[trigger] views[i])
+}
+
+pub open spec fn first_view_error(nodes: Seq<RawNode>, error: ViewError) -> bool {
+    &&& error.row < nodes.len()
+    &&& exists |prefix: Seq<Layout>| #[trigger] prefix.len() == error.row
+        && view_prefix(nodes, prefix)
+        && row_view(nodes[error.row as int], prefix, error.row as int) == Err(error.problem)
+}
+
+/// Any two valid prefixes of the same raw graph give the same prior views.
+pub proof fn view_prefixes_agree(
+    nodes: Seq<RawNode>, a: Seq<Layout>, b: Seq<Layout>, len: int,
+)
+    requires view_prefix(nodes, a), view_prefix(nodes, b), 0 <= len <= a.len(), len <= b.len(),
+    ensures forall |i: int| 0 <= i < len ==> #[trigger] a[i] == b[i],
+    decreases len,
+{
+    if len > 0 {
+        let row = len - 1;
+        view_prefixes_agree(nodes, a, b, row);
+        row_view_prefix(nodes[row], row, a, b);
+        assert(row_view(nodes[row], a, row) == Ok(a[row]));
+        assert(row_view(nodes[row], b, row) == Ok(b[row]));
+        assert forall |i: int| 0 <= i < len implies #[trigger] a[i] == b[i] by {
+            if i < row { assert(a[i] == b[i]); }
+        }
+    }
+}
+
+proof fn row_view_prefix(node: RawNode, row: int, a: Seq<Layout>, b: Seq<Layout>)
+    requires 0 <= row <= a.len(), row <= b.len(),
+        forall |i: int| 0 <= i < row ==> #[trigger] a[i] == b[i],
+    ensures row_view(node, a, row) == row_view(node, b, row),
+{
+    if node.x < row { assert(a[node.x as int] == b[node.x as int]); }
+    if node.y < row { assert(a[node.y as int] == b[node.y as int]); }
+    if node.z < row { assert(a[node.z as int] == b[node.z as int]); }
+}
+
+proof fn extend_view_prefix(nodes: Seq<RawNode>, prior: Seq<Layout>, view: Layout)
+    requires view_prefix(nodes, prior), prior.len() < nodes.len(),
+        row_view(nodes[prior.len() as int], prior, prior.len() as int) == Ok(view),
+    ensures view_prefix(nodes, prior.push(view)),
+{
+    let longer = prior.push(view);
+    assert forall |i: int| 0 <= i < longer.len() implies
+        row_view(nodes[i], longer, i) == Ok(#[trigger] longer[i]) by {
+        assert forall |j: int| 0 <= j < i implies #[trigger] prior[j] == longer[j] by {}
+        row_view_prefix(nodes[i], i, prior, longer);
+        if i < prior.len() { assert(prior[i] == longer[i]); }
+    }
 }
 
 
@@ -107,6 +273,18 @@ pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
     &&& 0 < nodes.len() <= 4096
     &&& goals.len() == nodes.len()
     &&& forall |i: int| 0 <= i < nodes.len() ==> #[trigger] closed_row(nodes, goals, i)
+}
+
+/// The modeled K5 premises rule out a missing or forward view reference.
+/// This uses the graph relation, independently of the host K5 invocation.
+pub proof fn closed_graph_view_error(nodes: Seq<RawNode>, goals: Seq<Goal>, error: ViewError)
+    requires closed(nodes, goals), first_view_error(nodes, error),
+    ensures matches!(error.problem, ViewProblem::Layout(_)),
+{
+    let row = error.row as int;
+    let prefix = choose |prefix: Seq<Layout>| #[trigger] prefix.len() == error.row
+        && view_prefix(nodes, prefix) && row_view(nodes[row], prefix, row) == Err(error.problem);
+    assert(closed_row(nodes, goals, row));
 }
 
 pub open spec fn resolves(operand: Operand, outputs: Seq<u64>, row: int, value: u64) -> bool {

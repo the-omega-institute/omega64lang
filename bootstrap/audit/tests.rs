@@ -530,6 +530,28 @@ fn business_requires_prior_references_and_language_layout() {
 }
 
 #[test]
+fn business_checks_k5_before_the_first_view_error() {
+    let rust = concat!(
+        "// independently selected prefix\nfn main(){\n",
+        "let v0=m_row(\"plus\",0,22,0u64,0u64,0u64);\n",
+        "let v1=m_row(\"count\",1,4,v0,0u64,0u64);\n",
+        "let v2=m_row(\"div\",2,30,8u64,2u64,0u64);\n}\n",
+    );
+    let source = b"plus 0 0 0\ncount $0 0 0\ndiv 8 2 0\n";
+    let valid_goals = b"plus 0 0 0 0\ncount 0 0 0 0\ndiv 8 2 0 4\n";
+    let invalid_goals = b"plus 0 0 0 0\ncount 0 0 0 0\ndiv 8 2 0 5\n";
+    let check = |goals| {
+        super::business::check_business(source, goals, rust.as_bytes(), BUSINESS_TRUSTED)
+            .unwrap_err()
+    };
+    assert_eq!(
+        check(valid_goals),
+        "business source row 1: incompatible layout at operand 1"
+    );
+    assert_eq!(check(invalid_goals), "business goal row 2: K5 Rule(2)");
+}
+
+#[test]
 fn business_reports_the_earliest_rust_mismatch() {
     let rust = BUSINESS_RUST
         .replace("v0,42u64", "v1,42u64")

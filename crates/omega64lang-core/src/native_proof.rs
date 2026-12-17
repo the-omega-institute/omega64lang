@@ -1281,6 +1281,139 @@ fn emit_checked_row(
     }
     value
 }
+
+use crate::business_render as render;
+use alloc::vec::Vec;
+use vstd::string::StringSliceAdditionalSpecFns;
+
+fn read_argument(prefix: &Vec<u64>, refs: u64, slot: usize, raw: u64) -> (out: u64)
+    requires
+        slot < 3,
+        graph::reference_at(refs, slot as int) ==> raw < prefix.len(),
+    ensures graph::resolves(graph::operand(refs, slot as int, raw), prefix@, prefix.len() as int, out),
+{
+    if graph::reference_slot(refs, slot) { prefix[raw as usize] } else { raw }
+}
+
+spec fn names(labels: Seq<&str>) -> Seq<Seq<u8>> {
+    Seq::new(labels.len(), |i: int| labels[i].spec_bytes())
+}
+
+/// Evaluate every statement of the unique entry in order. Only operands and
+/// prior returns supply the executable arguments. Goals occur solely in proofs.
+fn execute_entry(
+    nodes: &[graph::RawNode], labels: &[&str],
+    Ghost(bytes): Ghost<Seq<u8>>, Ghost(goals): Ghost<Seq<Goal>>,
+) -> (result: (Vec<Goal>, Vec<u64>))
+    requires
+        graph::closed(nodes@, goals),
+        render::exact_entry(bytes, nodes@, names(labels@)),
+    ensures
+        result.0@ == goals,
+        result.1.len() == nodes.len(),
+        forall |parsed: Seq<graph::Statement>|
+            #[trigger] render::decodes(bytes, parsed, names(labels@)) ==> {
+                &&& graph::run_prefix(parsed, result.0@, result.1@, parsed.len() as int)
+                &&& graph::observations(parsed, result.1@, goals)
+            },
+{
+    let ghost rows = render::canonical_statements(nodes@);
+    let mut trace: Vec<Goal> = Vec::new();
+    let mut outputs: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < nodes.len()
+        invariant
+            i <= nodes.len(), outputs.len() == i, trace.len() == i,
+            graph::closed(nodes@, goals),
+            render::exact_entry(bytes, nodes@, names(labels@)),
+            rows == render::canonical_statements(nodes@),
+            graph::agrees(outputs@, goals, i as int),
+            forall |j: int| 0 <= j < i ==> #[trigger] trace@[j] == goals[j],
+        decreases nodes.len() - i,
+    {
+        let node = nodes[i];
+        proof {
+            assert(graph::closed_row(nodes@, goals, i as int));
+            assert(rows[i as int] == graph::statement(node, i as int));
+            graph::row_ready(nodes@, goals, outputs@, i as int);
+        }
+        let x = read_argument(&outputs, node.refs, 0, node.x);
+        let y = read_argument(&outputs, node.refs, 1, node.y);
+        let z = read_argument(&outputs, node.refs, 2, node.z);
+        let label = labels[(node.op - 1) as usize];
+        let out = emit_checked_row(label, i as u64, node.op, x, y, z,
+            Ghost(nodes@), Ghost(goals), Ghost(outputs@));
+        let event = Goal { op: node.op, x, y, z, out };
+        proof {
+            graph::inputs_unique(rows[i as int], outputs@, i as int, event, goals[i as int]);
+            assert(event == goals[i as int]);
+        }
+        trace.push(event);
+        outputs.push(out);
+        i += 1;
+    }
+    proof {
+        vstd::assert_seqs_equal!(trace@, goals);
+        assert forall |j: int| 0 <= j < rows.len() implies {
+            &&& #[trigger] graph::args_match(rows[j], outputs@, j, trace@[j])
+            &&& outputs@[j] == trace@[j].out
+            &&& native_k5::meaning(trace@[j])
+        } by {
+            assert(graph::closed_row(nodes@, goals, j));
+            assert(rows[j] == graph::statement(nodes@[j], j));
+            graph::row_ready(nodes@, goals, outputs@, j);
+        }
+        render::decoded_trace(nodes@, names(labels@), bytes, rows, goals, trace@, outputs@);
+    }
+    (trace, outputs)
+}
+
+/// Compose the production byte check with execution, without assuming a trace.
+/// The caller still supplies the K5 projection and the reference runtime.
+fn check_then_execute(
+    actual: &[u8], reference: &[u8], nodes: &[graph::RawNode], labels: &[&str],
+    Ghost(goals): Ghost<Seq<Goal>>,
+) -> (result: Result<(usize, Vec<Goal>, Vec<u64>), render::ProgramError>)
+    requires graph::closed(nodes@, goals),
+    ensures result.is_ok() ==> {
+        let (split, trace, outputs) = result.unwrap();
+        let body = actual@.skip(split as int);
+        &&& split <= actual.len()
+        &&& render::sole_entry(reference@, split as int)
+        &&& actual@.take(split as int) == reference@.take(split as int)
+        &&& render::exact_entry(body, nodes@, names(labels@))
+        &&& trace@ == goals
+        &&& outputs.len() == nodes.len()
+        &&& forall |parsed: Seq<graph::Statement>|
+            #[trigger] render::decodes(body, parsed, names(labels@)) ==> {
+                &&& graph::run_prefix(parsed, trace@, outputs@, parsed.len() as int)
+                &&& graph::observations(parsed, outputs@, goals)
+            }
+    },
+{
+    let mut table: Vec<&[u8]> = Vec::new();
+    let mut i = 0;
+    while i < labels.len()
+        invariant
+            i <= labels.len(), table.len() == i,
+            forall |j: int| 0 <= j < i ==> (#[trigger] table@[j])@ == labels@[j].spec_bytes(),
+        decreases labels.len() - i,
+    {
+        table.push(labels[i].as_bytes());
+        i += 1;
+    }
+    let head = match render::check_program(actual, reference, nodes, table.as_slice()) {
+        Ok(prefix) => prefix,
+        Err(e) => return Err(e),
+    };
+    proof {
+        vstd::assert_seqs_equal!(render::catalogue(table@), names(labels@));
+        vstd::assert_seqs_equal!(actual@.take(head.len() as int), head@);
+    }
+    let (trace, outputs) = execute_entry(nodes, labels,
+        Ghost(actual@.skip(head.len() as int)), Ghost(goals));
+    Ok((head.len(), trace, outputs))
+}
 }
 
 #[cfg(verus_keep_ghost)]

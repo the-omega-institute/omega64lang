@@ -77,3 +77,64 @@ fn business_label_is_a_single_mnemonic() {
         );
     }
 }
+
+#[test]
+fn layout_preserves_board_families_and_reports_slots_in_frontend_order() {
+    use omega64lang_core::{layout, Layout::*};
+
+    for (op, x, y, z, expected) in [
+        (7, Some(Word), Some(Word), Some(Word), Err(3)),
+        (7, Some(Word), Some(Word), Some(Prime), Err(1)),
+        (7, Some(Prime), Some(Word), Some(Prime), Err(2)),
+        (7, None, Some(Prime), None, Ok(Prime)),
+        (21, Some(Board), Some(Matrix), None, Err(2)),
+        (21, None, None, None, Ok(Board)),
+        (21, None, Some(Matrix), None, Ok(Matrix)),
+        (25, None, Some(Board), None, Ok(Board)),
+        (26, Some(Matrix), None, None, Ok(Matrix)),
+        (27, Some(Cell), Some(Cell), None, Ok(Word)),
+        (27, Some(Word), Some(Bool), None, Err(2)),
+        (28, Some(Board), Some(Word), None, Ok(Board)),
+        (29, None, Some(Board), None, Err(2)),
+        (22, Some(Bool), Some(Signed), None, Ok(Word)),
+        (32, Some(Signed), None, None, Ok(Word)),
+        (32, Some(Signed), Some(Signed), None, Err(2)),
+    ] {
+        assert_eq!(layout(op, x, y, z), expected, "{op} {x:?} {y:?} {z:?}");
+    }
+}
+
+#[test]
+fn graph_views_resolve_only_reference_slots_and_keep_the_first_failed_row() {
+    use omega64lang_core::business_graph::{graph_views, RawNode, ViewError, ViewProblem};
+    use omega64lang_core::Layout::*;
+
+    let graph = [
+        RawNode { op: 3, refs: 0, x: 0, y: 0, z: 0 },
+        RawNode { op: 25, refs: 2, x: 0, y: 0, z: 0 },
+        RawNode { op: 28, refs: 1, x: 1, y: 0, z: 0 },
+        RawNode { op: 4, refs: 1, x: 2, y: 0, z: 0 },
+        RawNode { op: 19, refs: 0, x: 0, y: 0, z: 0 },
+    ];
+    assert_eq!(graph_views(&[]), Ok(vec![]));
+    assert_eq!(graph_views(&graph), Ok(vec![Matrix, Matrix, Matrix, Word, Board]));
+
+    let mut bad = graph;
+    bad[2].y = 0;
+    bad[2].refs = 3;
+    bad[3].x = u64::MAX;
+    assert_eq!(
+        graph_views(&bad),
+        Err(ViewError { row: 2, problem: ViewProblem::Layout(2) })
+    );
+    bad[2].refs = 1;
+    assert_eq!(
+        graph_views(&bad),
+        Err(ViewError { row: 3, problem: ViewProblem::Reference(1) })
+    );
+    bad[3].x = 3;
+    assert_eq!(
+        graph_views(&bad),
+        Err(ViewError { row: 3, problem: ViewProblem::Reference(1) })
+    );
+}
