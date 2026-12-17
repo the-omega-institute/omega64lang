@@ -1,0 +1,30 @@
+# Decimal and hexadecimal words. Overflow is checked before wrapping arithmetic.
+fn not a | : a 0 eq ;
+fn between x lo hi | : x lo lt not hi x lt not meet ;
+fn digit b | :
+  b 48 57 between if b 48 minus return end
+  b 65 70 between if b 55 minus return end
+  b 97 102 between if b 87 minus return end
+  16
+;
+fn number token i base err | n d :
+  i token len lt not if err fail end
+  loop
+    i token len eq if break end
+    token i get digit >d
+    d base lt not if err fail end
+    18446744073709551615 d minus base div n lt if err fail end
+    n base times d plus >n
+    i 1 plus >i
+  end n
+;
+fn space x | : x 32 eq x 9 eq or x 10 eq or x 13 eq or ;
+fn nl b | : b 10 push 0 ;
+fn find list word | i :
+  loop
+    i list len eq if break end
+    list i get word same if i return end
+    i 1 plus >i
+  end i
+;
+fn append_word b n | : b 32 push b n num 0 ;

@@ -1,0 +1,141 @@
+# The output is a flat vector of 11-word typed rows. Each row holds
+# op, ref mask, three source operands, three values, result, view and line.
+fn op_names | t :
+  buf >t
+  t `pinch` push t `coherence` push t `transpose` push t `count` push
+  t `zoom` push t `eyes` push t `step` push t `hit` push t `dot` push
+  t `spin` push t `quot` push t `rem` push t `crt` push t `tick` push
+  t `plane` push t `cell` push t `shell` push t `conj` push t `no11` push
+  t `shadow` push t `meet` push t `plus` push t `times` push t `minus` push
+  t `and` push t `or` push t `xor` push t `shl` push t `shr` push
+  t `div` push t `mod` push t `neg` push t `mulq` push t
+;
+fn view_names | t :
+  buf >t
+  t `word64` push t `matrix64` push t `board64` push t `cell6` push
+  t `prime64` push t `bool1` push t `signed64` push t `slots64` push t
+;
+fn width op | :
+  op 19 eq if 0 return end
+  op 5 lt op 6 eq or op 17 18 between or op 20 eq or op 32 eq or if 1 return end
+  op 7 8 between op 10 eq or op 13 eq or op 33 eq or if 3 return end
+  2
+;
+fn accepts op k x edge | :
+  k op width lt not if x edge or not return end
+  op 5 eq op 28 29 between or if k 1 eq not x 64 lt or return end
+  op 10 eq op 33 eq or if k 2 eq not x 4 lt or return end
+  op 11 12 between if x 0 eq not return end
+  op 13 eq if x 3 k plus lt return end
+  op 14 eq op 30 31 between or if k 1 eq not x 0 eq not or return end
+  op 15 eq op 17 18 between or if x 64 lt return end
+  op 16 eq if x 8 lt return end
+  1
+;
+# 8 marks an untyped literal. Views 0..7 follow view_names.
+fn compatible op k v | :
+  v 8 eq if 1 return end
+  op 7 8 between if v 4 eq return end
+  k 2 eq if v 0 eq return end
+  op 21 eq if v 1 2 between return end
+  op 25 27 between if 1 return end
+  op 22 24 between if v 0 eq v 5 6 between or return end
+  k 1 eq if v 0 eq return end
+  op 4 lt if v 1 eq return end
+  op 4 eq if v 1 2 between return end
+  op 5 6 between op 20 eq or if v 7 eq return end
+  op 17 18 between if v 3 eq return end
+  op 32 eq if v 0 eq v 5 6 between or return end
+  op 28 29 between if 1 return end
+  v 0 eq
+;
+fn on_line msg line | : msg ` on line ` cat msg line num msg ;
+fn layout op views line | k x y err :
+  2 >k
+  loop
+    op k views k get compatible not if
+      `incompatible layout at operand ` >err err k 1 plus num err line on_line fail
+    end
+    k 1 eq if break end k 1 plus 3 rem >k
+  end
+  views 0 get >x views 1 get >y
+  op 21 eq op 25 27 between or if
+    x 8 eq if y >x end
+    y 8 eq not x y eq not meet if `incompatible layout at operand 2` line on_line fail end
+  end
+  op 4 lt if 1 return end
+  op 5 eq op 20 eq or if 7 return end
+  op 7 eq if 4 return end
+  op 8 eq if 5 return end
+  op 9 10 between op 33 eq or if 6 return end
+  op 15 eq op 19 eq or if 2 return end
+  op 16 eq op 18 eq or if 3 return end
+  op 21 eq op 25 29 between or if
+    x 1 2 between if x return end op 21 eq if 2 return end
+  end 0
+;
+fn parse_row fields rows names line | at op refs k token err edge start radix raw v view views x y z :
+  rows len >at
+  at 45056 eq if `row limit` line on_line fail end
+  names fields 0 get find 1 plus >op
+  op 34 eq if `unknown operation` line on_line fail end
+  rows op push rows 0 push buf >views
+  loop
+    k 3 eq if break end
+    `invalid operand ` >err err k 1 plus num err line on_line drop
+    k 1 plus fields len eq if err fail end
+    fields k 1 plus get >token
+    token 0 get 36 eq >edge edge >start 10 >radix
+    token len 2 lt not if
+      token 0 get 48 eq token 1 get 120 eq meet if 2 >start 16 >radix end
+    end
+    token start radix err number >raw
+    raw >v 8 >view
+    edge if
+      raw at 11 div lt not if err fail end
+      rows raw 11 times 8 plus get >v
+      rows raw 11 times 9 plus get >view
+      refs 1 k shl or >refs
+    end
+    op k v edge accepts not if err fail end
+    rows raw push views view push
+    k 0 eq if v >x end k 1 eq if v >y end k 2 eq if v >z end
+    k 1 plus >k
+  end
+  fields len 4 eq not if `extra operand 4` line on_line fail end
+  op views line layout >view
+  op x y z valid not if
+    `invalid ` >err err fields 0 get cat err ` operands 1..3` cat err line on_line fail
+  end
+  rows at 1 plus refs put rows x push rows y push rows z push
+  rows op x y z eval push rows view push rows line push 0
+;
+fn line_end src i | :
+  loop i src len eq if break end src i get 10 eq if break end i 1 plus >i end i
+;
+fn fields_of src i stop comments | fields b start :
+  buf >fields
+  loop i stop eq if break end
+    src i get >b
+    b 35 eq comments meet if break end
+    b space b 12 eq or if i 1 plus >i else
+      i >start
+      loop i stop eq if break end
+        src i get >b
+        b space b 12 eq or b 35 eq comments meet or if break end i 1 plus >i
+      end
+      fields src start i start minus slice push
+      fields len 5 eq if break end
+    end
+  end fields
+;
+fn parse src names | rows i line stop fields :
+  buf >rows
+  loop i src len lt not if break end
+    line 1 plus >line src i line_end >stop
+    src i stop 1 fields_of >fields
+    fields len if fields rows names line parse_row drop end
+    stop 1 plus >i
+  end
+  rows len not if `empty program` fail end rows
+;

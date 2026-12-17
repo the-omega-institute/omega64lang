@@ -1,5 +1,19 @@
 # Omega64lang
 
+## Bootstrap
+
+Run `sh verify.sh --bootstrap /absolute/new/directory` with Rust 1.100.1.
+From the resulting directory use `C/compiler` with the ordinary arguments below,
+or `C/compiler --self compiler.o64 next` to regenerate program.rs and program.nodes.
+[The build](bootstrap/build.sh) assembles the six .o64 modules, removes the
+Rust seed after producing B, uses B to produce C and C to produce D, and
+compares generated files, host libraries and executable bytes. The independent
+[replayer](bootstrap/audit.rs) checks the correspondence to the source and
+submits bounded word computations to the frozen K5 checker. Control, buffers,
+I/O, rustc, and the host runtime remain external. The research repository
+checks the application results independently. See the [module and limit
+table](README.zh-CN.md#自举) and [acceptance record](https://github.com/the-omega-institute/omega64lang/issues/8).
+
 Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
 MM0 computation profile with a fixed board premise. The same parsed rows
 produce program.rs, native evidence, source map, MM0 and MM1. Compile program.rs

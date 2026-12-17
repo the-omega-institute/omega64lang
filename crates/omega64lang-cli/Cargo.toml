@@ -3,6 +3,15 @@ name = "omega64lang-cli"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+default-run = "omega64lang-cli"
+
+[[bin]]
+name = "omega64-audit"
+path = "../../bootstrap/audit.rs"
+
+[[bin]]
+name = "omega64-seed"
+path = "../../bootstrap/seed.rs"
 
 [dependencies]
 omega64lang-core = { path = "../omega64lang-core" }

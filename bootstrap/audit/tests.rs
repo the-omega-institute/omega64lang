@@ -1,0 +1,285 @@
+use super::{audit, compare, source};
+
+const SELF: &[u8] = br#"fn main | : `program.rs` 1 save `program.nodes` 1 save 0 ;
+"#;
+
+#[test]
+fn positions_and_argument_wiring_follow_original_bytes() {
+    let source =
+        b"# initial comment\r\nfn pair x y | a :\r x >a y a minus ;\nfn main | : 4 7 pair ;\n";
+    let program = source::parse(source).unwrap();
+    let (rust, nodes) = source::render(&program, source, 4096).unwrap();
+    assert_eq!(rust, b"use omega_host::H;\nfn f0(h:&mut H){\nlet mut r=[0u64;3];\nr[1]=h.take();\nr[0]=h.take();\nh.p(r[0]);\nr[2]=h.take();\nh.p(r[1]);\nh.p(r[2]);\nh.op(1);\n}\nfn f1(h:&mut H){\nlet mut r=[0u64;0];\nh.p(4);\nh.p(7);\nf0(h);\n}\nfn main(){omega_host::run(f1);}\n");
+    assert_eq!(nodes, b"19 fn 0 2 3\n38 get 0\n40 set 2\n43 get 1\n45 get 2\n47 op 1\n53 ;\n55 fn 1 0 0\n67 push 4\n69 push 7\n71 call 0\n76 ;\n");
+}
+
+#[test]
+fn rejects_bad_control_and_slot_wiring() {
+    for invalid in [
+        "fn main | : 1 2 if end ;",
+        "fn main | : if 0 end 0 ;",
+        "fn main | : 0 break ;",
+        "fn main | : 0 >absent 0 ;",
+        "fn main | : main ;",
+        "fn main | len : 0 ;",
+        "fn main | : `unclosed ;",
+        "fn main | : 18446744073709551616 ;",
+    ] {
+        assert!(source::parse(invalid.as_bytes()).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn replay_requires_self_outputs_and_zero_return() {
+    for (input, expected) in [
+        (SELF, "replay -> program.rs"),
+        (b"fn main | : 7 ;".as_slice(), "main returned 7"),
+        (
+            b"fn main | : 0 ;".as_slice(),
+            "replay did not save program.rs",
+        ),
+    ] {
+        let program = source::parse(input).unwrap();
+        let (rust, nodes) = source::render(&program, input, 4096).unwrap();
+        assert!(audit(input, &rust, &nodes)
+            .err()
+            .unwrap()
+            .contains(expected));
+    }
+}
+
+#[test]
+fn mismatch_reports_first_byte_even_with_identical_lengths() {
+    assert!(compare("nodes", b"get 0", b"get 1")
+        .unwrap_err()
+        .contains("byte 4"));
+}
+
+#[test]
+fn byte_comparison_reports_the_end_of_either_prefix() {
+    assert!(compare("nodes", b"same\n", b"same\n").is_ok());
+    let shorter = compare("nodes", b"same\nrest", b"same\n").unwrap_err();
+    assert!(shorter.contains("line 2, byte 5: expected 0x72, got EOF"));
+    let longer = compare("nodes", b"same\n", b"same\nrest").unwrap_err();
+    assert!(longer.contains("line 2, byte 5: expected EOF, got 0x72"));
+}
+
+#[test]
+fn stack_quota_and_segment_bounds_reject_overflow() {
+    use omega64lang_core::audit_rules::{charge_used, segment_fits, stack_after, K5_ROWS};
+
+    assert_eq!(stack_after(128, 2, 2, 128), Some(128));
+    assert_eq!(stack_after(128, 2, 3, 128), None);
+    assert_eq!(stack_after(0, 1, 1, 128), None);
+    assert_eq!(stack_after(usize::MAX, 0, 1, usize::MAX), None);
+    assert_eq!(charge_used(32, 24, 8), Some(32));
+    assert_eq!(charge_used(32, 24, 9), None);
+    assert_eq!(charge_used(usize::MAX, usize::MAX, 1), None);
+    assert!(segment_fits(K5_ROWS - 8, 8));
+    assert!(!segment_fits(K5_ROWS - 7, 8));
+    assert!(!segment_fits(usize::MAX, 1));
+}
+
+#[test]
+fn artifact_read_preserves_bytes_and_enforces_exact_limit() {
+    use std::io::Write as _;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("omega64-audit-{}-{stamp}", std::process::id()));
+    let raw = b"a\r\n\0\xff";
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(raw).unwrap();
+    drop(file);
+    let at_limit = super::read(&path, raw.len());
+    let over_limit = super::read(&path, raw.len() - 1);
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(at_limit.unwrap(), raw);
+    assert!(over_limit.unwrap_err().ends_with("exceeds 4 bytes"));
+}
+
+#[test]
+fn literal_encoding_keeps_source_offsets_and_matches_exact_limit() {
+    let input = b"fn main | : `a #` drop 0 ;\n";
+    let program = source::parse(input).unwrap();
+    let (rust, nodes) = source::render(&program, input, 4096).unwrap();
+    assert_eq!(nodes, b"0 fn 0 0 0\n12 text 3\n18 op 22\n23 push 0\n25 ;\n");
+    assert!(rust
+        .windows(b"h.text(&[97,32,35,]);\n".len())
+        .any(|line| line == b"h.text(&[97,32,35,]);\n"));
+    assert_eq!(
+        source::render(&program, input, rust.len()).unwrap(),
+        (rust.clone(), nodes)
+    );
+    assert!(source::render(&program, input, rust.len() - 1).is_err());
+}
+
+#[test]
+fn arithmetic_replay_matches_unsigned_boundaries() {
+    use super::k5::{Trace, Word};
+
+    let mut trace = Trace::new();
+    for (x, y) in [
+        (0u64, 0u64),
+        (u64::MAX, 1),
+        (1, u64::MAX),
+        (1 << 63, 63),
+        (1, 64),
+    ] {
+        for (op, expected) in [
+            (0, x.wrapping_add(y)),
+            (1, x.wrapping_sub(y)),
+            (2, x.wrapping_mul(y)),
+            (5, if y < 64 { x << y } else { 0 }),
+            (6, if y < 64 { x >> y } else { 0 }),
+            (10, u64::from(x == y)),
+            (11, u64::from(x < y)),
+        ] {
+            assert_eq!(
+                trace
+                    .numeric(op, Word::from(x), Word::from(y))
+                    .unwrap()
+                    .value,
+                expected
+            );
+        }
+    }
+    let mut word = Word::from(0);
+    for _ in 0..4100 {
+        word = trace.numeric(0, word, Word::from(1)).unwrap();
+    }
+    assert_eq!(word.value, 4100);
+    let stats = trace.finish().unwrap();
+    assert_eq!(stats.segments, 2);
+    assert_eq!(stats.peak_rows, 4096);
+    assert!(stats.edges > 4096);
+}
+
+#[test]
+fn k5_rejects_a_false_result_and_bad_reference() {
+    use super::k5::Trace;
+
+    let mut trace = Trace::new();
+    trace.row(22, [1.into(), 2.into(), 0.into()], 4);
+    assert!(trace.finish().unwrap_err().contains("Rule(0)"));
+
+    let mut trace = Trace::new();
+    let first = trace.row(22, [1.into(), 2.into(), 0.into()], 3);
+    let mut wrong = first;
+    wrong.value = 4;
+    trace.row(22, [wrong, 1.into(), 0.into()], 5);
+    assert!(trace.finish().unwrap_err().contains("Premise(1)"));
+}
+
+#[test]
+fn replay_follows_nested_flow_and_buffer_effects() {
+    use super::replay::replay;
+
+    let input = br#"
+fn sub x y | : x y minus ;
+fn main | index data copy :
+    mode 3 eq 2 len 3 len plus 0 eq meet if
+        `a #` >data
+    else `incorrect mode or inputs` fail end
+    loop
+        loop break end
+        index 3 eq if break end
+        data index 65 plus push
+        index 1 plus >index
+    end
+    data 3 3 slice >copy
+    copy copy cat
+    copy 5 cut
+    copy 1 97 put
+    copy 9 4 sub num
+    22 1 2 0 eval 3 eq if
+        `program.rs` copy save
+    else `bad eval` fail end
+    30 1 0 0 valid if `invalid div accepted` fail end
+    `program.nodes` 1 save
+    0 return 1
+;
+"#;
+    let functions = source::parse(input).unwrap();
+    let result = replay(&functions, input, 500_000_000).unwrap();
+    assert_eq!(result.files["program.rs"], b"AaCAB5");
+    assert_eq!(result.files["program.nodes"], input);
+    assert!(result.k5.rows > 20);
+    assert!(result.k5.edges > 10);
+    assert_eq!(result.k5.raw_invalid, 1);
+}
+
+#[test]
+fn replay_bounds_a_loop_and_rejects_bad_buffer_access() {
+    use super::replay::replay;
+
+    let looping = b"fn main | : loop end 0 ;";
+    let functions = source::parse(looping).unwrap();
+    assert!(replay(&functions, looping, 100)
+        .err()
+        .unwrap()
+        .contains("tick limit"));
+    let invalid = b"fn main | : 2 0 get ;";
+    let functions = source::parse(invalid).unwrap();
+    assert!(replay(&functions, invalid, 100)
+        .err()
+        .unwrap()
+        .contains("offset"));
+}
+
+#[test]
+fn rejects_coordinated_generated_edits_against_the_original() {
+    let input = b"fn main | v : 37 >v v ;\n";
+    let rust = b"use omega_host::H;\nfn f0(h:&mut H){\nlet mut r=[0u64;1];\nh.p(37);\nr[0]=h.take();\nh.p(r[0]);\n}\nfn main(){omega_host::run(f0);}\n";
+    let nodes = b"0 fn 0 0 1\n14 push 37\n17 set 0\n20 get 0\n22 ;\n";
+    let functions = source::parse(input).unwrap();
+    super::check_binding(&functions, input, rust, nodes).unwrap();
+    let rewired = String::from_utf8_lossy(nodes).replace("get 0", "get 1");
+    let altered_rust = String::from_utf8_lossy(rust).replace("h.p(r[0]);", "h.p(r[1]);");
+    assert!(super::check_binding(
+        &functions,
+        input,
+        altered_rust.as_bytes(),
+        rewired.as_bytes()
+    )
+    .unwrap_err()
+    .contains("program.nodes"));
+    assert!(
+        super::check_binding(&functions, input, altered_rust.as_bytes(), nodes)
+            .unwrap_err()
+            .contains("program.rs")
+    );
+    let changed = b"fn main | v : 38 >v v ;\n";
+    let changed_functions = source::parse(changed).unwrap();
+    assert!(super::check_binding(&changed_functions, changed, rust, nodes).is_err());
+}
+
+#[test]
+fn rejects_invalid_utf8_even_when_it_occurs_in_a_comment() {
+    assert!(source::parse(b"# \xff\nfn main | : 0 ;").is_err());
+}
+
+#[test]
+fn call_depth_bound_also_applies_to_unreachable_calls() {
+    use std::fmt::Write as _;
+
+    let mut input = String::from("fn f0 | : 0 ;\n");
+    for id in 1..127 {
+        writeln!(input, "fn f{id} | : f{} ;", id - 1).unwrap();
+    }
+    let main = "fn main | : 0 return f126 ;\n";
+    assert!(source::parse(format!("{input}{main}").as_bytes()).is_ok());
+    assert!(source::parse(
+        format!("{input}fn f127 | : f126 ;\nfn main | : 0 return f127 ;\n").as_bytes()
+    )
+    .err()
+    .unwrap()
+    .contains("call depth"));
+}
