@@ -112,66 +112,173 @@ pub fn identifier_byte(byte: u8, first: bool) -> bool {
     matches!(byte, b'a'..=b'z') || (!first && matches!(byte, b'0'..=b'9' | b'_'))
 }
 
+/// The replay evaluator and audited Rust spelling come from the same tokens.
+macro_rules! word_rules {
+    ($use:ident, $index:ident, $a:ident, $b:ident) => {
+        $use! {
+            $index;
+            0, "plus"  => [$a.wrapping_add($b)],
+            1, "minus" => [$a.wrapping_sub($b)],
+            2, "times" => [$a.wrapping_mul($b)],
+            3, "div"   => [$a / $b],
+            4, "rem"   => [$a % $b],
+            5, "shl"   => [if $b < 64 { $a << ($b as u32) } else { 0 }],
+            6, "shr"   => [if $b < 64 { $a >> ($b as u32) } else { 0 }],
+            7, "meet"  => [$a & $b],
+            8, "or"    => [$a | $b],
+            9, "xor"   => [$a ^ $b],
+            10, "eq"   => [if $a == $b { 1u64 } else { 0u64 }],
+            11, "lt"   => [if $a < $b { 1u64 } else { 0u64 }],
+        }
+    };
+}
+
+macro_rules! execute_word_rule {
+    ($index:ident; $($id:literal, $name:literal => [$($body:tt)+],)*) => {
+        match $index {
+            $($id => $($body)+,)*
+            _ => return None,
+        }
+    };
+}
+
+// Print the restricted expression grammar in the production byte format.
+macro_rules! word_rust {
+    ($a:ident . $method:ident ($b:ident)) => {
+        concat!(
+            stringify!($a),
+            ".",
+            stringify!($method),
+            "(",
+            stringify!($b),
+            ")"
+        )
+    };
+    ($a:ident $op:tt $b:ident) => {
+        concat!(stringify!($a), stringify!($op), stringify!($b))
+    };
+    (if $left:ident $test:tt $bound:literal { $a:ident $op:tt ($b:ident as $ty:ident) } else { $fallback:literal }) => {
+        concat!(
+            "if ",
+            stringify!($left),
+            stringify!($test),
+            stringify!($bound),
+            " {",
+            stringify!($a),
+            stringify!($op),
+            "(",
+            stringify!($b),
+            " as ",
+            stringify!($ty),
+            ")}else{",
+            stringify!($fallback),
+            "}"
+        )
+    };
+    (if $a:ident $test:tt $b:ident { $yes:literal } else { $no:literal }) => {
+        concat!(
+            "if ",
+            stringify!($a),
+            stringify!($test),
+            stringify!($b),
+            " {",
+            stringify!($yes),
+            "}else{",
+            stringify!($no),
+            "}"
+        )
+    };
+}
+
+macro_rules! ordered_word_indices {
+    (0 1 2 3 4 5 6 7 8 9 10 11) => {};
+}
+
+macro_rules! rust_word_rules {
+    ($_index:ident; $($id:tt, $name:literal => [$($body:tt)+],)*) => {
+        { ordered_word_indices!($($id)*);
+        [$(($name, word_rust!($($body)+))),*]
+        }
+    };
+}
+
+pub const WORD_RULES: [(&str, &str); 12] = word_rules!(rust_word_rules, index, a, b);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Exact historical scalar expression for each binary postfix primitive.
+pub open spec fn word_spelling(op: usize) -> &'static str {
+    match op {
+        0 => "a.wrapping_add(b)",
+        1 => "a.wrapping_sub(b)",
+        2 => "a.wrapping_mul(b)",
+        3 => "a/b",
+        4 => "a%b",
+        5 => "if b<64 {a<<(b as u32)}else{0}",
+        6 => "if b<64 {a>>(b as u32)}else{0}",
+        7 => "a&b",
+        8 => "a|b",
+        9 => "a^b",
+        10 => "if a==b {1u64}else{0u64}",
+        11 => "if a<b {1u64}else{0u64}",
+        _ => "",
+    }
+}
+}
+
+pub struct WordLowering {
+    pub left: usize,
+    pub right: usize,
+    pub expression: &'static str,
+}
+
+/// The stack's penultimate word is a, its last word is b, and the result
+/// replaces a. The pair of input and output slots is independent of the values.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() <==> op < WORD_RULES.len() && depth >= 2,
+        out.is_some() ==> {
+            let rule = out.unwrap();
+            &&& rule.left as int + 2 == depth
+            &&& rule.right as int + 1 == depth
+            &&& rule.expression == word_spelling(op)
+        },
+))]
+pub fn word_lowering(op: usize, depth: usize) -> Option<WordLowering> {
+    if op >= WORD_RULES.len() || depth < 2 {
+        return None;
+    }
+    Some(WordLowering {
+        left: depth - 2,
+        right: depth - 1,
+        expression: WORD_RULES[op].1,
+    })
+}
+
 /// Compute the procedure word result before constructing the K5 witness.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
-        r.is_some() <==> op <= 11 && ((op != 3 && op != 4) || y != 0),
+        r.is_some() <==> op <= 11 && ((op != 3 && op != 4) || b != 0),
         r.is_some() ==> {
             let out = r.unwrap();
-            &&& op == 0 ==> out as int == (x as int + y as int) % 0x10000000000000000
-            &&& op == 1 ==> out as int == (x as int - y as int) % 0x10000000000000000
-            &&& op == 2 ==> out as int == (x as int * y as int) % 0x10000000000000000
-            &&& op == 3 ==> out == x / y
-            &&& op == 4 ==> out == x % y
-            &&& op == 5 ==> out == if y < 64 { x << y } else { 0u64 }
-            &&& op == 6 ==> out == if y < 64 { x >> y } else { 0u64 }
-            &&& op == 7 ==> out == x & y
-            &&& op == 8 ==> out == x | y
-            &&& op == 9 ==> out == x ^ y
-            &&& op == 10 ==> out == if x == y { 1u64 } else { 0u64 }
-            &&& op == 11 ==> out == if x < y { 1u64 } else { 0u64 }
+            &&& op == 0 ==> out as int == (a as int + b as int) % 0x10000000000000000
+            &&& op == 1 ==> out as int == (a as int - b as int) % 0x10000000000000000
+            &&& op == 2 ==> out as int == (a as int * b as int) % 0x10000000000000000
+            &&& op == 3 ==> out == a / b
+            &&& op == 4 ==> out == a % b
+            &&& op == 5 ==> out == if b < 64 { a << b } else { 0u64 }
+            &&& op == 6 ==> out == if b < 64 { a >> b } else { 0u64 }
+            &&& op == 7 ==> out == a & b
+            &&& op == 8 ==> out == a | b
+            &&& op == 9 ==> out == a ^ b
+            &&& op == 10 ==> out == if a == b { 1u64 } else { 0u64 }
+            &&& op == 11 ==> out == if a < b { 1u64 } else { 0u64 }
         },
 ))]
-pub fn word_binary(op: usize, x: u64, y: u64) -> Option<u64> {
-    Some(match op {
-        0 => x.wrapping_add(y),
-        1 => x.wrapping_sub(y),
-        2 => x.wrapping_mul(y),
-        3 if y != 0 => x / y,
-        4 if y != 0 => x % y,
-        5 => {
-            if y < 64 {
-                x << y
-            } else {
-                0
-            }
-        }
-        6 => {
-            if y < 64 {
-                x >> y
-            } else {
-                0
-            }
-        }
-        7 => x & y,
-        8 => x | y,
-        9 => x ^ y,
-        10 => {
-            if x == y {
-                1
-            } else {
-                0
-            }
-        }
-        11 => {
-            if x < y {
-                1
-            } else {
-                0
-            }
-        }
-        _ => return None,
-    })
+pub fn word_binary(op: usize, a: u64, b: u64) -> Option<u64> {
+    if (op == 3 || op == 4) && b == 0 {
+        return None;
+    }
+    Some(word_rules!(execute_word_rule, op, a, b))
 }
 
 /// The value stack is shared by all active calls. A suspended caller must
@@ -196,4 +303,36 @@ pub fn call_prefix(depth: usize, prefix: usize, local: usize, args: usize) -> Op
         return None;
     }
     Some(prefix + kept)
+}
+
+pub const LET_A: &[u8; 7] = b"let a=s";
+pub const LET_B: &[u8; 8] = b";let b=s";
+pub const LET_RESULT: &[u8; 6] = b";let s";
+
+/// Append one binary instruction to the exact byte stream later compared with
+/// the generated prefix. Both reading a and writing the result use left.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(out)@ == old(out)@
+        + LET_A@ + crate::business_render::decimal(left as u64)
+        + LET_B@ + crate::business_render::decimal(right as u64)
+        + LET_RESULT@ + crate::business_render::decimal(left as u64)
+        + seq![b'='] + expression@ + seq![b';', b'\n'],
+))]
+pub fn append_word_instruction(
+    out: &mut alloc::vec::Vec<u8>,
+    left: usize,
+    right: usize,
+    expression: &[u8],
+) {
+    use crate::business_render::{append, write_decimal};
+    append(out, LET_A);
+    write_decimal(out, left as u64);
+    append(out, LET_B);
+    write_decimal(out, right as u64);
+    append(out, LET_RESULT);
+    write_decimal(out, left as u64);
+    out.push(b'=');
+    append(out, expression);
+    out.push(b';');
+    out.push(b'\n');
 }

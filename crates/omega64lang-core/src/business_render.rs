@@ -226,7 +226,7 @@ pub(crate) proof fn checked_body_trace(
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures final(out)@ == old(out)@ + bytes@,
 ))]
-fn append(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8]) {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= bytes.len(),
@@ -243,7 +243,7 @@ fn append(out: &mut Vec<u8>, bytes: &[u8]) {
     ensures final(out)@ == old(out)@ + decimal(n),
     decreases n,
 ))]
-fn write_decimal(out: &mut Vec<u8>, n: u64) {
+pub(crate) fn write_decimal(out: &mut Vec<u8>, n: u64) {
     if n >= 10 {
         write_decimal(out, n / 10);
     }

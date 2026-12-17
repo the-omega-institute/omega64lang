@@ -1,6 +1,7 @@
 //! Local execution and reachability checks for procedure control flow.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+use alloc::vec::Vec;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Control {
@@ -70,9 +71,7 @@ pub fn next_pc(
 
 /// Check a call's prior-function edge, caller prefix and argument slot count.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures result.is_some() <==> (callee < caller && args <= 64
-        && 1 <= depth < 128 && prefix as int <= (depth as int - 1) * 127
-        && args <= local <= 128 && local as int - args < 128),
+    ensures result.is_some() <==> call_allowed(caller, callee, args, depth, prefix, local as nat),
         result.is_some() ==> {
             let (base, child) = result.unwrap();
             &&& base as int + args == local
@@ -130,6 +129,14 @@ pub fn close_reach(block: Reach, tail: bool) -> bool {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub open spec fn call_allowed(
+    caller: usize, callee: usize, args: usize, depth: usize, prefix: usize, local: nat,
+) -> bool {
+    callee < caller && args <= 64
+        && 1 <= depth < 128 && prefix as int <= (depth as int - 1) * 127
+        && args <= local <= 128 && local as int - args < 128
+}
+
 pub open spec fn fall_code(block: Reach, tail: bool) -> bool {
     match block.kind {
         BlockKind::If => block.entry,
@@ -148,5 +155,130 @@ pub proof fn closing_live_agrees(block: Reach, tail: bool)
         BlockKind::Else => block.fallthrough || tail,
     }),
 {
+}
+}
+
+/// Copy the stack arguments in pop order into the callee's slots.
+/// Fuel failure retains the already completed pops.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires args <= old(caller)@.len(), args <= 64,
+    ensures
+        result.0 == if fuel < args { fuel } else { args },
+        result.1 == (args <= fuel),
+        ext_equal(final(caller)@, old(caller)@.take(old(caller)@.len() as int - result.0 as int)),
+        forall |i: int| 0 <= i < 64 ==> #[trigger] final(slots)@[i] ==
+            if args as int - result.0 as int <= i < args {
+                old(caller)@[old(caller)@.len() as int - args as int + i]
+            } else {
+                old(slots)@[i]
+            },
+))]
+pub fn transfer_arguments<T: Copy>(
+    caller: &mut Vec<T>, slots: &mut [T; 64], args: usize, fuel: usize,
+) -> (usize, bool) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost before = caller@; let ghost prior = slots@; }
+    let (spent, ready) = argument_ticks(fuel, args);
+    let mut i = args;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant spent <= args, args - spent <= i <= args <= 64,
+            prior.len() == 64,
+            ext_equal(caller@, before.take(before.len() as int - (args as int - i as int))),
+            args <= before.len(),
+            forall |j: int| 0 <= j < 64 ==> #[trigger] slots@[j] ==
+                if i <= j < args {
+                    before[before.len() as int - args as int + j]
+                } else {
+                    prior[j]
+                },
+        decreases i - (args as int - spent as int),
+    ))]
+    while i > args - spent {
+        i -= 1;
+        slots[i] = caller.pop().expect("validated call argument");
+    }
+    (spent, ready)
+}
+
+/// Validate the call before transferring any operands.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.0 <= fuel,
+        match result.1 {
+            Err(Fault::Stack) => !call_allowed(caller, callee, args, depth, prefix, old(stack)@.len())
+                && result.0 == 0,
+            Err(Fault::Fuel) => call_allowed(caller, callee, args, depth, prefix, old(stack)@.len())
+                && fuel < args && result.0 == fuel,
+            Ok(child) => call_allowed(caller, callee, args, depth, prefix, old(stack)@.len())
+                && args <= fuel && result.0 == args && child == prefix + final(stack)@.len()
+                && child + 128 <= 16384 && child <= depth as int * 127,
+        },
+        ext_equal(final(stack)@, old(stack)@.take(old(stack)@.len() as int - result.0 as int)),
+        forall |i: int| 0 <= i < 64 ==> #[trigger] final(slots)@[i] ==
+            if args as int - result.0 as int <= i < args {
+                old(stack)@[old(stack)@.len() as int - args as int + i]
+            } else {
+                old(slots)@[i]
+            },
+))]
+pub fn start_call<T: Copy>(
+    stack: &mut Vec<T>, slots: &mut [T; 64], caller: usize, callee: usize,
+    args: usize, depth: usize, prefix: usize, fuel: usize,
+) -> (usize, Result<usize, Fault>) {
+    let Some((_, child)) = call_frame(caller, callee, args, depth, prefix, stack.len()) else {
+        return (0, Err(Fault::Stack));
+    };
+    let (spent, ready) = transfer_arguments(stack, slots, args, fuel);
+    (spent, if ready { Ok(child) } else { Err(Fault::Fuel) })
+}
+
+/// A returning frame owns exactly one local value.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_some() <==> local@.len() == 1,
+        result.is_some() ==> result.unwrap() == local@[0],
+))]
+pub fn return_word<T: Copy>(local: &[T]) -> Option<T> {
+    if local.len() == 1 { Some(local[0]) } else { None }
+}
+
+/// Resume a caller after the committed argument transfer.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        match result {
+            Ok(word) => out == Ok(()) && ext_equal(final(caller)@, old(caller)@.push(word)),
+            Err(error) => out == Err(error) && ext_equal(final(caller)@, old(caller)@),
+        },
+))]
+pub fn finish_call<T, E>(caller: &mut Vec<T>, result: Result<T, E>) -> Result<(), E> {
+    caller.push(result?);
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The local stack in replay is the last part of the generated shared stack.
+/// Both a partially paid transfer and a fully paid transfer remove this suffix.
+pub proof fn shared_stack_after_arguments<T>(outer: Seq<T>, local: Seq<T>, spent: nat)
+    requires spent <= local.len(),
+    ensures ext_equal(
+        outer + local.take(local.len() as int - spent as int),
+        (outer + local).take((outer + local).len() as int - spent as int),
+    ),
+{
+    assert forall |i: int| 0 <= i < local.len() - spent implies
+        #[trigger] local.take(local.len() as int - spent as int)[i] == local[i] by {}
+}
+
+/// Adding a return word to the local prefix resumes the shared stack.
+pub proof fn shared_stack_after_return<T>(outer: Seq<T>, local: Seq<T>, args: nat, result: T)
+    requires args <= local.len(),
+    ensures ext_equal(
+        outer + local.take(local.len() as int - args as int).push(result),
+        (outer + local).take((outer + local).len() as int - args as int).push(result),
+    ),
+{
+    shared_stack_after_arguments(outer, local, args);
+    let prefix = local.take(local.len() as int - args as int);
+    assert(ext_equal(outer + prefix.push(result), (outer + prefix).push(result)));
 }
 }

@@ -1,9 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+extern crate alloc;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-extern crate alloc;
 
 #[cfg(any(test, verus_keep_ghost))]
 pub mod execute;
