@@ -70,8 +70,14 @@ entry comparison, this supplies the premises for executing each statement. The p
 word. Induction gives equality of the resolved observations. The [body checker](crates/omega64lang-core/src/business_render.rs)
 proves that successful comparison binds the entire entry to those statements,
 including decimal operands, reference markers and the final byte.
-The input parser, raw field projection, mnemonic table, prefix split and
-extraction of executable lines remain reviewed Rust. Output, assertion
+The [input check](crates/omega64lang-core/src/business_input.rs) reads the
+original source and goal bytes again. With a fixed mnemonic table, any two
+successful checks agree on all nodes and observations, including the difference
+between a reference to row zero and a literal zero. Success also binds this
+unique pair to the execution proof. Equivalence to the frozen parser and
+acceptance of every valid input remain open. File selection, UTF-8 checks,
+table selection, the calls connecting these checks and extraction of executable
+lines remain reviewed Rust. Output, assertion
 handling, rustc and the operating system are external. General compiler
 correctness requires additional proofs. See [the verification roadmap](https://github.com/the-omega-institute/omega64lang/issues/27).
 
