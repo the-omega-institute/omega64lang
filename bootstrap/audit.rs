@@ -39,29 +39,43 @@ fn compare(subject: &str, expected: &[u8], actual: &[u8]) -> Result<(), String> 
     ))
 }
 
-// verus-boundary feeeef26ea700da60a96b1b1961da42e230b9fdc637cfc45e3de5591b5d00a70 按规范重编码源码中的函数、槽位和跳转，再将节点和 Rust 字节交给首差规则，逐项核对候选产物。
+// verus-boundary 4d1b229e4bd5273b408ac59b2a5ec6f28a57b18a1cf14d3e689536d60b1612ec 拒绝 v1 前导行，要求非空前缀及独立标记行。将原始源码重新编码的节点和标记起始的用户区与候选逐字节比较。运行时前缀由 audit 中的独立重放全量比对。
 fn check_binding(
     program: &[source::Function],
     input: &[u8],
     rust: &[u8],
     nodes: &[u8],
 ) -> Result<(), String> {
+    if rust.starts_with(b"use omega_host::H;\n") {
+        return Err("program.rs: legacy v1 prologue".into());
+    }
+    let marker = source::USER_FUNCTIONS.as_bytes();
+    let user_start = rust
+        .windows(marker.len())
+        .enumerate()
+        .find(|&(at, line)| at > 0 && rust[at - 1] == b'\n' && line == marker)
+        .map(|(at, _)| at)
+        .ok_or("program.rs: missing runtime prefix or standalone user function marker")?;
     let (canonical_rust, canonical_nodes) = source::render(program, input, ARTIFACT_LIMIT)?;
     compare("source -> program.nodes", &canonical_nodes, nodes)?;
-    compare("source -> program.rs", &canonical_rust, rust)
+    compare(
+        "source -> program.rs user functions",
+        &canonical_rust,
+        &rust[user_start..],
+    )
 }
 
-// verus-boundary 8653a2228c2626d5d70079782029fdc93c165991da731842a1318fca9951efda 将同一份原始字节解码后用于静态产物绑定和 mode=3 重放，再比较两个暂存产物的原始字节。Rust 负责组织接受条件，K5 核验各段的字关系。
+// verus-boundary dff59775498748a7780ded8a24a285a2f00c956f2bba4cee17ef09a47f681f6d 从原始 S 解析并以 mode=3 独立重放。按重放所存的字节核对整个 program.rs（含运行时前缀）和 program.nodes。K5 核验段内字关系，前缀生成和缓冲区语义由 Rust 重放承担。
 fn audit(input: &[u8], rust: &[u8], nodes: &[u8]) -> Result<replay::Run, String> {
     let program = source::parse(input)?;
     check_binding(&program, input, rust, nodes)?;
     let run = replay::replay(&program, input, replay::TICK_LIMIT)?;
-    for (name, canonical) in [("program.rs", rust), ("program.nodes", nodes)] {
-        let actual = run
+    for (name, actual) in [("program.rs", rust), ("program.nodes", nodes)] {
+        let replayed = run
             .files
             .get(name)
             .ok_or_else(|| format!("replay did not save {name}"))?;
-        compare(&format!("replay -> {name}"), canonical, actual)?;
+        compare(&format!("replay -> {name}"), replayed, actual)?;
     }
     Ok(run)
 }

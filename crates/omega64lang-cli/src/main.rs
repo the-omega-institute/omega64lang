@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg(test)]
+#[path = "../../omega64lang-core/src/execute.rs"]
+mod oracle_execution;
 mod selector;
 use omega64lang_core::{
     admissible, bind, changes, charge, decide, layout, number, Decision, Layout,
 };
 use omega64mm0_core::{eval, Node, CLOSED, OPS};
-use std::{env, fs, io::Read, path::Path};
+use std::{fs, path::Path};
 
 struct Row {
     line: usize,
@@ -122,8 +125,7 @@ fn render(rows: &[Row], genesis: &str, selectors: bool) -> Result<Files, String>
         proof: genesis.into(),
         nodes: String::new(),
         words: vec![CLOSED, rows.len() as u64],
-        rust: String::from(include_str!("../../omega64lang-core/src/execute.rs"))
-            + "\nfn main(){\n",
+        rust: String::from("fn main(){\n"),
     };
     for (i, row) in rows.iter().enumerate() {
         let n = row.node;
@@ -176,17 +178,6 @@ fn render(rows: &[Row], genesis: &str, selectors: bool) -> Result<Files, String>
     Ok(f)
 }
 
-// verus-boundary b77f5b2c2f605ca7946f6f2e9288be2fdc30939e67a179c66b4f64a6ce112603 Reads a size limited OS file as UTF-8.
-fn read(path: &str) -> Result<String, String> {
-    let mut s = String::new();
-    fs::File::open(path)
-        .and_then(|f| f.take(524289).read_to_string(&mut s))
-        .map_err(|e| e.to_string())?;
-    if s.len() > 524288 {
-        return Err("input exceeds 512 KiB".into());
-    }
-    Ok(s)
-}
 type Package = Vec<(String, Vec<u8>)>;
 const MAX_BYTES: usize = 48 * 1024 * 1024;
 
@@ -349,40 +340,9 @@ fn publish(
     attempt
 }
 
-// verus-boundary 439ce0f0970e17b889beeeb7baed3129a6c87d4545899a99f3b03e0381f24b30 Decodes the requested output format and publishes the files.
-fn run() -> Result<(), String> {
-    let args: Vec<_> = env::args().collect();
-    if let [_, mode, src, tables, out] = args.as_slice() {
-        if mode == "--selectors" {
-            let mut files = Package::new();
-            serialize(
-                "program",
-                render(&parse(&read(src)?)?, &read(tables)?, true)?,
-                &mut files,
-            );
-            return publish(Path::new(out), files, |p, b| fs::write(p, b))
-                .map_err(|e| e.to_string());
-        }
-    }
-    let (ordered, source, genesis, out) = match &args[..] {
-        [_, source, genesis, out] => (false, source, genesis, out),
-        [_, mode, source, genesis, out] if mode == "--ordered" => (true, source, genesis, out),
-        _ => return Err("usage: omega64lang-cli [--ordered] INPUT genesis.mm0 NEW_DIR | --selectors INPUT selectors.mm0 NEW_DIR".into()),
-    };
-    let files = bundle(&read(source)?, &read(genesis)?, ordered)?;
-    publish(Path::new(out), files, |p, b| fs::write(p, b)).map_err(|e| e.to_string())
-}
-// verus-boundary f58e433f5a8c927f423ec8a9a4d35f524f6b8856ac0a17c669f4baef2a6687e2 Reports errors to stderr and sets process status.
-fn main() {
-    if let Err(e) = run() {
-        eprintln!("{e}");
-        std::process::exit(1)
-    }
-}
-#[cfg(test)]
 mod tests {
+    use super::oracle_execution::execute;
     use super::*;
-    use omega64lang_core::execute::execute;
 
     #[test]
     fn differential() {

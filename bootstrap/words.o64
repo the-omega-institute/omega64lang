@@ -1,6 +1,4 @@
 # Decimal and hexadecimal words. Overflow is checked before wrapping arithmetic.
-fn not a | : a 0 eq ;
-fn between x lo hi | : x lo lt not hi x lt not meet ;
 fn digit b | :
   b 48 57 between if b 48 minus return end
   b 65 70 between if b 55 minus return end

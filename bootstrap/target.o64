@@ -1,0 +1,105 @@
+# Target vocabulary. Each entry declares its stack effect and one Rust
+# expression. The native compiler supplies arguments a..d in source order.
+fn system_words n t | :
+  n t `read_mode` 0 1 `self.mode` binding drop
+  n t `write_mode` 1 0 `self.mode=a` binding drop
+  n t `fuel` 0 1 `self.fuel` binding drop
+  n t `set_fuel` 1 0 `self.fuel=a` binding drop
+  n t `memory` 0 1 `self.memory` binding drop
+  n t `set_memory` 1 0 `self.memory=a` binding drop
+  n t `budget` 0 1 `self.budget` binding drop
+  n t `set_budget` 1 0 `self.budget=a` binding drop
+  n t `stack_size` 0 1 `self.stack.len() as u64` binding drop
+  n t `stack_push` 1 0 `self.stack.push(a)` binding drop
+  n t `stack_pop` 0 1 `self.stack.pop().unwrap()` binding drop
+  n t `buffers` 0 1 `self.heap.len() as u64` binding drop
+  n t `new_vec` 0 0 `self.heap.push(Vec::new())` binding drop
+  n t `vec_len` 1 1 `self.heap[a as usize].len() as u64` binding drop
+  n t `vec_get` 2 1 `self.heap[a as usize][b as usize]` binding drop
+  n t `vec_put` 3 0 `self.heap[a as usize][b as usize]=c` binding drop
+  n t `vec_push` 2 0 `self.heap[a as usize].push(b)` binding drop
+  n t `vec_cut` 2 0 `self.heap[a as usize].truncate(b as usize)` binding drop
+  n t `vec_shrink` 1 0 `self.heap[a as usize].shrink_to_fit()` binding drop
+  n t `vec_same` 2 1 `u64::from(self.heap[a as usize]==self.heap[b as usize])` binding drop
+  n t `byte_len` 1 1 `self.bytes[a as usize].len() as u64` binding drop
+  n t `byte_get` 2 1 `u64::from(self.bytes[a as usize][b as usize])` binding drop
+  n t `byte_push` 2 0 `self.bytes[a as usize].push(b as u8)` binding drop
+  n t `byte_cut` 2 0 `self.bytes[a as usize].truncate(b as usize)` binding drop
+  n t `byte_shrink` 1 0 `self.bytes[a as usize].shrink_to_fit()` binding drop
+  n t `literal_size` 0 1 `l.len() as u64` binding drop
+  n t `literal_copy` 1 0 `self.heap[a as usize].extend(l.iter().copied().map(u64::from))` binding drop
+  n t `word_valid` 4 1 `m_valid(a,b,c,d)` binding drop
+  n t `word_eval` 4 1 `m_eval(a,b,c,d)` binding drop
+  n t `enter` 0 0 `entry(self)` binding drop
+  n t `argv` 0 0 `self.args=std::env::args().collect()` binding drop
+  n t `argc` 0 1 `self.args.len() as u64` binding drop
+  n t `is_self` 0 1 `u64::from(self.args[1]=="--self")` binding drop
+  n t `is_ordered` 0 1 `u64::from(self.args[1]=="--ordered")` binding drop
+  n t `is_selectors` 0 1 `u64::from(self.args[1]=="--selectors")` binding drop
+  n t `set_table` 1 0 `self.table=a` binding drop
+  n t `table_arg` 0 1 `self.table` binding drop
+  n t `clear_input` 0 0 `self.input.clear()` binding drop
+  n t `read_utf8` 2 0 `self.io=std::fs::File::open(&self.args[a as usize]).and_then(|f|f.take(b).read_to_string(&mut self.input)).map(drop)` binding drop
+  n t `input_len` 0 1 `self.input.len() as u64` binding drop
+  n t `input_copy` 1 0 `self.heap[a as usize].extend(self.input.bytes().map(u64::from))` binding drop
+  n t `files` 0 1 `self.files.len() as u64` binding drop
+  n t `prepare_name` 1 0 `self.name=self.heap[a as usize].iter().map(|&v|char::from(v as u8)).collect()` binding drop
+  n t `has_name` 0 1 `u64::from(self.files.contains_key(&self.name))` binding drop
+  n t `pending` 0 0 `self.pending.clear()` binding drop
+  n t `append_byte` 1 0 `self.pending.push(a as u8)` binding drop
+  n t `queue` 0 0 `self.files.insert(self.name.clone(),std::mem::take(&mut self.pending))` binding drop
+  n t `destination` 1 0 `self.dest=std::path::PathBuf::from(&self.args[a as usize])` binding drop
+  n t `no_leaf` 0 1 `u64::from(self.dest.file_name().is_none())` binding drop
+  n t `occupied` 0 1 `u64::from(self.dest.symlink_metadata().is_ok())` binding drop
+  n t `stage_path` 0 0 `self.stage=self.dest.with_file_name(format!(".omega64lang-{}.tmp",std::process::id()))` binding drop
+  n t `same_path` 0 1 `u64::from(self.stage==self.dest)` binding drop
+  n t `make_dir` 0 0 `self.io=std::fs::create_dir(&self.stage)` binding drop
+  n t `file_keys` 0 0 `self.keys=self.files.keys().cloned().collect()` binding drop
+  n t `select_key` 1 0 `self.name=self.keys[a as usize].clone()` binding drop
+  n t `write_file` 0 0 `self.io=std::fs::write(self.stage.join(&self.name),&self.files[&self.name])` binding drop
+  # Linux AT_FDCWD = -100, RENAME_NOREPLACE = 1. Both C strings live through the call.
+  n t `rename_failed` 0 1 `u64::from(unsafe{renameat2(-100,CString::new(self.stage.as_os_str().as_bytes()).unwrap().as_ptr(),-100,CString::new(self.dest.as_os_str().as_bytes()).unwrap().as_ptr(),1)}!=0)` binding drop
+  n t `capture_error` 0 0 `self.io=Err(std::io::Error::last_os_error())` binding drop
+  n t `remove_stage` 0 0 `drop(std::fs::remove_dir_all(&self.stage))` binding drop
+  n t `io_failed` 0 1 `u64::from(self.io.is_err())` binding drop
+  n t `report_io` 0 0 `eprintln!("{}",self.io.as_ref().unwrap_err())` binding drop
+  n t `report_bytes` 0 0 `eprintln!("{}",String::from_utf8_lossy(&self.pending))` binding drop
+  n t `utf8` 0 1 `u64::from(std::str::from_utf8(&self.pending).is_ok())` binding drop
+  n t `exit_error` 0 0 `std::process::exit(1)` binding drop
+  0
+;
+fn field decl init name ty value | :
+  decl name cat decl 58 push decl ty cat decl 44 push decl nl drop
+  init name cat init `: ` cat init value cat init 44 push init nl drop 0
+;
+fn state decl init | :
+  decl init `mode` `u64` `0` field drop
+  decl init `fuel` `u64` `0` field drop
+  decl init `memory` `u64` `0` field drop
+  decl init `budget` `u64` `0` field drop
+  decl init `table` `u64` `0` field drop
+  decl init `stack` `Vec<u64>` `vec![]` field drop
+  decl init `heap` `Vec<Vec<u64>>` `vec![vec![]]` field drop
+  decl init `bytes` `[Vec<u8>;2]` `[vec![],vec![]]` field drop
+  decl init `args` `Vec<String>` `vec![]` field drop
+  decl init `input` `String` `String::new()` field drop
+  decl init `pending` `Vec<u8>` `vec![]` field drop
+  decl init `name` `String` `String::new()` field drop
+  decl init `keys` `Vec<String>` `vec![]` field drop
+  decl init `files` `std::collections::BTreeMap<String,Vec<u8>>` `Default::default()` field drop
+  decl init `dest` `std::path::PathBuf` `Default::default()` field drop
+  decl init `stage` `std::path::PathBuf` `Default::default()` field drop
+  decl init `io` `std::io::Result<()>` `Ok(())` field drop 0
+;
+fn runtime rust | n t init :
+  rust 0 machine drop
+  buf >n buf >t n t arithmetic drop n t system_words drop
+  rust `use std::{io::Read,ffi::{CString,c_char},os::unix::ffi::OsStrExt};` output_line drop
+  rust `extern "C"{fn renameat2(fd:i32,old:*const c_char,to:i32,new:*const c_char,flags:u32)->i32;}` output_line drop
+  rust `struct H{` output_line drop buf >init rust init state drop
+  rust `}` output_line drop rust `impl H{` output_line drop
+  system_source rust 1 n t native drop
+  rust `}` output_line drop rust `fn run(entry:fn(&mut H)){` output_line drop
+  rust `let mut h=H{` output_line drop rust init cat rust `};` output_line drop
+  rust `h.launch(entry);` output_line drop rust `}` output_line drop 0
+;

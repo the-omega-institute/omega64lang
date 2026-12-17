@@ -1,0 +1,153 @@
+# Lower numeric postfix functions to native Rust scalars. Indexing of
+# temporaries is settled here, before any generated code runs.
+fn native_arg dst i | : dst 115 push dst i num 0 ;
+fn native_call dst name take depth method | j :
+  method if dst `self.` cat end dst name cat dst 40 push
+  loop j take eq if break end
+    dst depth j plus native_arg drop dst 44 push j 1 plus >j
+  end dst 41 push 0
+;
+fn binding names rules word arity results expr | :
+  names word push rules arity push rules results push rules expr push 0
+;
+fn arithmetic n t | :
+  n t `plus` 2 1 `a.wrapping_add(b)` binding drop
+  n t `minus` 2 1 `a.wrapping_sub(b)` binding drop
+  n t `times` 2 1 `a.wrapping_mul(b)` binding drop
+  n t `div` 2 1 `a/b` binding drop
+  n t `rem` 2 1 `a%b` binding drop
+  n t `shl` 2 1 `a.checked_shl(b.min(64) as u32).unwrap_or(0)` binding drop
+  n t `shr` 2 1 `a.checked_shr(b.min(64) as u32).unwrap_or(0)` binding drop
+  n t `meet` 2 1 `a&b` binding drop
+  n t `or` 2 1 `a|b` binding drop
+  n t `xor` 2 1 `a^b` binding drop
+  n t `eq` 2 1 `u64::from(a==b)` binding drop
+  n t `lt` 2 1 `u64::from(a<b)` binding drop
+  n t `drop` 1 0 `let _=a` binding drop 0
+;
+fn native_let dst depth | : dst `let ` cat dst depth native_arg drop dst 61 push 0 ;
+fn native_header dst name argc vars method | i :
+  dst `fn ` cat dst name cat dst 40 push
+  method if dst `&mut self,` cat end
+  name `m_row` same if dst `label:&str,` cat end
+  name `text` same if dst `l:&[u8],` cat end
+  name `launch` same if dst `entry:fn(&mut H),` cat end
+  loop i argc eq if break end
+    dst `mut r` cat dst i num dst `:u64,` cat i 1 plus >i
+  end
+  dst `)->u64{` output_line drop
+  loop i vars eq if break end
+    dst `let mut r` cat dst i `=0u64;` suffix drop i 1 plus >i
+  end 0
+;
+fn native_token tokens i | :
+  i tokens len lt not if `truncated native function` fail end tokens i get
+;
+fn native src dst method ins rules | tokens i pos name argc vars first functions args syntax word err
+    group stack k index write val key need give j nest t offset :
+  src lex >tokens buf >functions buf >args syntax_words >syntax
+  loop i tokens len eq if break end
+    tokens i get at_error >err
+    tokens i 1 plus get `fn` same not if err fail end
+    tokens i 3 plus native_token >name i 4 plus >i
+    name ins syntax identifier not if err fail end
+    functions name find functions len eq not if err fail end
+    buf >vars 1 >first
+    loop
+      tokens i 1 plus native_token >word i 2 plus >i
+      word `:` same first not meet if break end
+      word `|` same first meet if vars len >argc 0 >first else
+        word ins syntax identifier not if err fail end
+        vars word find vars len eq not vars len 64 eq or if err fail end
+        vars word push
+      end
+    end
+    dst name argc vars len method native_header drop
+    0 >stack buf >nest
+    loop
+      tokens i native_token >pos tokens i 1 plus get >word i 2 plus >i
+      pos at_error >err
+      word 0 get 96 eq if
+        method not stack or if err fail end
+        dst `eprintln!("{}",String::from_utf8_lossy(&[` cat
+        1 >j loop j 1 plus word len eq if break end
+          dst word j get num dst 44 push j 1 plus >j
+        end
+        dst `]));` output_line drop
+      else
+        syntax word find >k
+        k 7 lt if
+          stack k 0 eq k 4 eq or k 6 eq or eq not if err fail end 0 >stack
+          k 6 eq if nest len if err fail end dst `s0}` output_line drop break end
+          k 0 eq if dst `if s0!=0{` output_line drop nest 0 push end
+          k 1 eq if dst `loop{` output_line drop nest 1 push end
+          64 nest len lt if err fail end
+          k 2 eq if
+            nest len not if err fail end
+            nest nest len 1 minus get if err fail end
+            nest nest len 1 minus 2 put dst `}else{` output_line drop
+          end
+          k 3 eq if nest len not if err fail end nest nest len 1 minus cut dst `}` output_line drop end
+          k 4 eq if dst `return s0;` output_line drop end
+          k 5 eq if
+            0 >j loop j nest len eq if err fail end nest j get 1 eq if break end j 1 plus >j end
+            dst `break;` output_line drop
+          end
+        else
+          word 0 get 62 eq >write word >key
+          write if word 1 word len 1 minus slice >key end
+          vars key find >index
+          index vars len lt if
+            write if
+              stack not if err fail end stack 1 minus >stack
+              dst 114 push dst index num dst 61 push dst stack native_arg drop
+            else
+              dst stack native_let drop dst 114 push dst index num stack 1 plus >stack
+            end dst `;` output_line drop
+          else
+            write if err fail end
+            word 0 get 48 57 between if
+              dst stack native_let drop dst word 0 10 err number `u64;` suffix drop
+              stack 1 plus >stack
+            else
+              ins word find >k
+              k ins len lt if
+                k 3 times >offset rules offset get >need rules offset 1 plus get >give
+                stack need lt if err fail end stack need minus >stack
+                0 >j loop j need eq if break end
+                  dst `let ` cat dst 97 j plus push dst 61 push dst stack j plus native_arg drop
+                  dst 59 push j 1 plus >j
+                end
+                give if dst stack native_let drop end
+                dst rules offset 2 plus get cat dst `;` output_line drop stack give plus >stack
+              else
+                functions word find >index index functions len eq if err fail end
+                args index get >need stack need lt if err fail end stack need minus >stack
+                dst stack native_let drop dst word need stack method native_call drop
+                dst `;` output_line drop stack 1 plus >stack
+              end
+            end
+          end
+          128 stack lt if err fail end
+        end
+      end
+    end
+    functions name push args argc push
+  end 0
+;
+fn machine rust rows | n t src :
+  buf >n buf >t n t arithmetic drop machine_source >src
+  rows if
+    n t `require_row` 2 0 `assert!(a!=0,"row {b} {label}")` binding drop
+    n t `show_row` 4 0 `println!("{label} {a} {b} {c} {d}")` binding drop
+    src @
+fn m_row index op x y z | value :
+  op x y z m_valid index require_row
+  op x y z m_eval >value
+  x y z value show_row value
+;
+@ cat
+  end
+  rust `#![allow(unused_mut,unused_variables,unused_assignments,dead_code)]` output_line drop
+  src rust 0 n t native drop 0
+;

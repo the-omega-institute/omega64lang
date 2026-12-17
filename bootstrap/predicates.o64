@@ -1,0 +1,2 @@
+fn not a | : a 0 eq ;
+fn between x lo hi | : x lo lt not hi x lt not meet ;

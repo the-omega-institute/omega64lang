@@ -23,13 +23,19 @@ cargo build --locked --release --target-dir "$scratch/check" --bin omega64-audit
 audit=$scratch/check/release/omega64-audit
 rustc --edition=2021 -O bootstrap/seed.rs -o "$scratch/A"
 source_file=$stage/compiler.o64
-cat bootstrap/words.o64 bootstrap/self.o64 bootstrap/front.o64 bootstrap/selectors.o64 \
-    bootstrap/render.o64 bootstrap/ordered.o64 > "$source_file"
+{
+    cat bootstrap/predicates.o64 bootstrap/words.o64 bootstrap/self.o64
+    printf 'fn machine_source | : @\n'
+    cat bootstrap/predicates.o64 bootstrap/machine.o64
+    printf '@ ;\n'
+    cat bootstrap/runtime.o64 bootstrap/native.o64 bootstrap/target.o64 bootstrap/compile.o64 \
+        bootstrap/front.o64 bootstrap/selectors.o64 bootstrap/render.o64 bootstrap/ordered.o64
+} > "$source_file"
 source_hash=$(digest "$source_file")
 seed_hash=$(digest "$scratch/A")
 printf 'kernel %s\ntag %s\nsource %s\nseed %s\nrustc %s\n' \
     "$kernel" "$tag" "$source_hash" "$seed_hash" "$version" > "$stage/provenance"
-sha256sum "$audit" "$scratch/A" bootstrap/host.rs crates/omega64lang-core/src/execute.rs
+sha256sum "$audit" "$scratch/A"
 for gen in B C D; do
     case $gen in
         B) producer=$scratch/A ;;
@@ -46,17 +52,17 @@ for gen in B C D; do
         cmp "$stage/B/program.rs" "$dir/program.rs"
         cmp "$stage/B/program.nodes" "$dir/program.nodes"
     fi
-    if [ "$gen" != D ]; then
-        lib=$scratch/$gen/libomega_host.rlib
-        mkdir "$scratch/$gen"
-        rustc --edition=2021 -O --crate-name omega_host --crate-type rlib bootstrap/host.rs -o "$lib"
-        rustc --edition=2021 -O -A unused_mut -A unused_variables -A unused_assignments \
-            --remap-path-prefix "$dir=compiler" --extern "omega_host=$lib" \
-            "$dir/program.rs" -o "$dir/compiler"
-        sha256sum "$lib" "$dir/compiler"
+    isolated="$scratch/$gen"
+    mkdir "$isolated"
+    cp "$dir/program.rs" "$isolated/"
+    (cd "$isolated" && rustc --edition=2021 -O -D warnings program.rs -o compiler)
+    sha256sum "$isolated/compiler"
+    if [ "$gen" = D ]; then
+        cmp "$stage/C/compiler" "$isolated/compiler"
+    else
+        mv "$isolated/compiler" "$dir/compiler"
     fi
 done
-cmp "$scratch/B/libomega_host.rlib" "$scratch/C/libomega_host.rlib"
 cmp "$stage/B/compiler" "$stage/C/compiler"
 [ "$(rustc --version)" = "$version" ]
 (cd "$stage" && sha256sum B/compiler B/program.rs B/program.nodes C/compiler C/program.rs \

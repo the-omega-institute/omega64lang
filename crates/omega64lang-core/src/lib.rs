@@ -4,6 +4,7 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(any(test, verus_keep_ghost))]
 pub mod execute;
 
 pub mod audit_rules;

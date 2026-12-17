@@ -1,0 +1,171 @@
+# This library is compiled, never interpolated into the Rust target.
+fn system_source | : @
+fn tick | :
+  fuel 0 eq if `step limit` exit_error end fuel 1 minus set_fuel 0
+;
+fn p x | :
+  tick drop stack_size 16384 lt 0 eq if `stack limit` exit_error end x stack_push 0
+;
+fn take | :
+  tick drop stack_size 0 eq if `stack underflow` exit_error end stack_pop
+;
+fn charge n | :
+  memory n lt if `memory limit` exit_error end memory n minus set_memory 0
+;
+fn fresh | b :
+  buffers >b 2000000 b lt if `buffer limit` exit_error end new_vec b
+;
+fn text | b :
+  literal_size 8 times charge drop fresh >b b literal_copy b p drop 0
+;
+fn io_check clean | :
+  io_failed if clean if remove_stage end report_io exit_error end 0
+;
+fn read_into arg b | :
+  clear_input arg 524289 read_utf8 0 io_check drop
+  524288 input_len lt if `input exceeds 512 KiB` exit_error end
+  input_len 8 times charge drop b input_copy 0
+;
+fn handle | b :
+  take >b b 0 eq b buffers lt 0 eq or if `invalid buffer` exit_error end
+  b 2 eq table_arg 0 eq 0 eq meet if table_arg b read_into drop 0 set_table end b
+;
+fn stream b | : read_mode 3 eq 0 eq b 4 eq b 5 eq or meet ;
+fn size b | : b stream if b 4 minus byte_len return end b vec_len ;
+fn raw b i | : b stream if b 4 minus i byte_get return end b i vec_get ;
+fn append b x | :
+  b stream if
+    255 x lt if `invalid byte` exit_error end
+    1 charge drop b 4 minus x byte_push
+  else
+    8 charge drop b x vec_push
+  end 0
+;
+fn copy dst src i n | limit :
+  i n plus >limit
+  loop i limit eq if break end
+    dst src i raw append drop i 1 plus >i
+  end 0
+;
+fn shorten b n | amount :
+  b size n lt if `invalid cut` exit_error end
+  b size n minus >amount
+  b stream if
+    b 4 minus n byte_cut b 4 minus byte_shrink
+    memory amount plus set_memory
+  else
+    b n vec_cut
+    read_mode 3 eq 0 eq amount 0 eq 0 eq meet if
+      b vec_shrink memory amount 8 times plus set_memory
+    end
+  end 0
+;
+fn decimal b word | scale :
+  1 >scale loop word scale div 10 lt if break end scale 10 times >scale end
+  loop scale 0 eq if break end
+    b word scale div 10 rem 48 plus append drop scale 10 div >scale
+  end 0
+;
+fn pack b | i x :
+  pending loop i b size eq if break end b i raw >x
+    255 x lt if `invalid byte` exit_error end
+    x append_byte i 1 plus >i
+  end 0
+;
+fn filename b | i x ok :
+  b vec_len 0 eq 128 b vec_len lt or if `invalid output name` exit_error end
+  loop i b vec_len eq if break end
+    b i vec_get >x
+    47 x lt x 58 lt meet 64 x lt x 91 lt meet or 96 x lt x 123 lt meet or >ok
+    ok x 95 eq or x 45 eq or x 46 eq i 0 eq 0 eq meet or 0 eq if
+      `invalid output name` exit_error
+    end
+    i 1 plus >i
+  end b prepare_name 0
+;
+fn save_file data | name n :
+  handle >name name filename drop data size >n
+  files 4096 eq read_mode 3 eq 16777216 n lt meet or if `output exceeds limit` exit_error end
+  budget n lt if `output exceeds 48 MiB` exit_error end
+  has_name if `duplicate output` exit_error end
+  budget n minus set_budget data pack drop queue 0
+;
+fn binary id a b | :
+  id 0 eq if a b plus return end
+  id 1 eq if a b minus return end
+  id 2 eq if a b times return end
+  id 3 eq id 4 eq or b 0 eq meet if `division by zero` exit_error end
+  id 3 eq if a b div return end
+  id 4 eq if a b rem return end
+  id 5 eq if a b shl return end
+  id 6 eq if a b shr return end
+  id 7 eq if a b meet return end
+  id 8 eq if a b or return end
+  id 9 eq if a b xor return end
+  id 10 eq if a b eq return end
+  a b lt
+;
+fn op id | a b x y z k out :
+  tick drop
+  id 12 lt if take >y take >x id x y binary p drop 0 return end
+  id 12 eq if fresh p drop 0 return end
+  id 13 eq if handle size p drop 0 return end
+  id 14 eq id 15 eq or if
+    id 15 eq if take >x end take >k handle >b
+    k b vec_len lt 0 eq if `invalid offset` exit_error end
+    id 15 eq if b k x vec_put else b k vec_get p drop end 0 return
+  end
+  id 16 eq if take >x handle x append drop 0 return end
+  id 17 eq if handle >b handle >a
+    b stream a stream 0 eq meet if `byte stream requires a byte destination` exit_error end
+    a b 0 b size copy drop 0 return
+  end
+  id 18 eq if take >x handle x shorten drop 0 return end
+  id 19 eq if take >y take >x handle >b
+    b vec_len x lt b vec_len x minus y lt or if `invalid range` exit_error end
+    fresh >a a b x y copy drop a p drop 0 return
+  end
+  id 20 eq if handle >b handle b vec_same p drop 0 return end
+  id 21 eq if take >x handle x decimal drop 0 return end
+  id 22 eq if take drop 0 return end
+  id 23 eq if handle pack drop utf8 if report_bytes else `invalid text` end exit_error end
+  id 24 eq if handle save_file drop 0 return end
+  id 25 eq id 26 eq or if
+    take >z take >y take >x take >k
+    id 25 eq if k x y z word_eval >out else k x y z word_valid >out end
+    out p drop 0 return
+  end
+  id 27 eq if read_mode p drop 0 return end
+  27 id lt if `unknown operation` exit_error end 0
+;
+
+fn publish | i :
+  argc 1 minus destination
+  no_leaf occupied or if `output must be a fresh path` exit_error end
+  stage_path same_path if `output must be a fresh path` exit_error end
+  make_dir 0 io_check drop file_keys
+  loop i files eq if break end i select_key write_file 1 io_check drop i 1 plus >i end
+  rename_failed if capture_error 1 io_check drop end 0
+;
+fn launch | src table :
+  # Handles 1 through 3 each cost a tick in the seed and independent replay.
+  500000000 3 minus set_fuel 256000000 set_memory 50331648 set_budget argv
+  argc 4 eq if
+    is_self if 3 write_mode 2 >src else 1 >src 2 >table end
+  end
+  argc 5 eq if
+    is_selectors if 1 write_mode 2 >src 3 set_table end
+    is_ordered if 2 write_mode 2 >src 3 >table end
+  end
+  src 0 eq if
+    `usage: omega64lang-cli [--ordered] INPUT genesis.mm0 NEW_DIR | --selectors INPUT selectors.mm0 NEW_DIR`
+    exit_error
+  end
+  src fresh read_into drop fresh drop table if table 2 read_into drop end fresh drop
+  read_mode 3 eq 0 eq if fresh drop fresh drop end
+  enter
+  stack_size 1 eq 0 eq files 0 eq or if `invalid program result` exit_error end
+  stack_pop if `invalid program result` exit_error end
+  publish
+;
+@ ;

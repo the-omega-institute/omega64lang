@@ -1,0 +1,161 @@
+# Word operations on resolved operands. Result words wrap modulo 2^64.
+# Only not and between from predicates.o64 are required.
+
+# Exchange the off-diagonal bit pairs at one stage of the 8x8 transpose.
+fn m_swap word shift mask | delta :
+  word word shift shr xor mask meet >delta
+  word delta xor delta shift shl xor
+;
+
+fn m_transpose word | :
+  word 7 47851476196393130 m_swap
+  14 225176545447116 m_swap
+  28 4042322160 m_swap
+;
+
+fn m_count word | count :
+  loop
+    word not if break end
+    word word 1 minus meet >word
+    count 1 plus >count
+  end
+  count
+;
+
+# Retain one bit for each nonzero two-bit slot below the four-bit header.
+fn m_eyes word | :
+  30 word word 1 shr or 384307168202282325 meet m_count minus
+;
+
+fn m_board op x y | out i selected :
+  loop
+    i 64 eq if break end
+    op 19 eq if
+      i i 1 shl meet not >selected
+    else
+      x i meet y eq >selected
+    end
+    out selected i shl or >out
+    i 1 plus >i
+  end
+  out
+;
+
+# Six unsigned 9-bit lanes each have a guard at bit 9 of a 10-bit slot.
+# The top four bits of x pass through. They must be clear in y and z.
+# A guarded subtraction cannot borrow between lanes. A missing guard is
+# a miss, which takes precedence over addition overflow in any other lane.
+# Query 0 tests validity. Queries 7 and 8 compute step and hit respectively.
+fn m_transition query x y z | guarded sum :
+  x 577024252550054400 meet y z or 17870846821652759040 meet or if 0 return end
+  x 577024252550054400 or z minus >guarded
+  guarded 577024252550054400 meet 577024252550054400 eq not if
+    query 0 eq if 1 return end
+    query 7 eq if x return end
+    0 return
+  end
+  guarded 17869719821159497215 meet y plus >sum
+  sum 577024252550054400 meet if 0 return end
+  query 7 eq if sum return end
+  1
+;
+
+fn m_signed_lane word i | lane :
+  word 3 i minus 16 times shr 65535 meet >lane
+  lane 32768 lt if lane return end
+  lane 65536 minus
+;
+
+# The Hamilton basis product of lanes i and j lands in lane i XOR j.
+# Equal or reverse-cyclic vector pairs are negative. Conjugating the
+# left operand reverses the sign of its three vector lanes.
+fn m_component x y k conjugate | i j product negative total :
+  loop
+    i 4 eq if break end
+    i k xor >j
+    x i m_signed_lane y j m_signed_lane times >product
+    i not not j not not meet j i 3 rem 1 plus eq not meet >negative
+    negative conjugate i not not meet xor if
+      total product minus >total
+    else
+      total product plus >total
+    end
+    i 1 plus >i
+  end
+  total
+;
+
+fn m_divisions x y | count remainder :
+  loop
+    y not if break end
+    x y rem >remainder
+    y >x
+    remainder >y
+    count 1 plus >count
+  end
+  count
+;
+
+fn m_arity op | :
+  op 19 eq if 0 return end
+  op 1 4 between op 6 eq or op 17 18 between or op 20 eq or op 32 eq or if 1 return end
+  op 7 8 between op 10 eq or op 13 eq or op 33 eq or if 3 return end
+  2
+;
+
+fn m_valid op x y z | used :
+  op 1 33 between not if 0 return end
+  op m_arity >used
+  used 3 lt z not not meet
+  used 2 lt y not not meet or
+  used 0 eq x not not meet or if 0 return end
+
+  op 7 8 between if 0 x y z m_transition return end
+  op 5 eq op 28 29 between or if y 64 lt return end
+  op 10 eq op 33 eq or if z 4 lt return end
+  op 11 12 between if x not not y not not meet return end
+  op 13 eq if x 3 lt y 4 lt meet z 5 lt meet return end
+  op 14 eq op 30 31 between or if y not not return end
+  op 15 eq if x 64 lt y 64 lt meet x y meet y eq meet return end
+  op 16 eq if x 8 lt y 8 lt meet return end
+  op 17 18 between if x 64 lt return end
+  1
+;
+
+fn m_eval op x y z | :
+  op 7 8 between if op x y z m_transition return end
+  op x y z m_valid not if 0 return end
+
+  op 1 eq if x 9241421688590303745 meet return end
+  op 2 eq if x 9205322385119247870 meet return end
+  op 3 eq if x m_transpose return end
+  op 4 eq if x m_count return end
+  op 5 eq if
+    x 17293822569102704640 meet 9223372036854775808 xor
+    x 18014398509481983 meet 6 shl or y or return
+  end
+  op 6 eq if x m_eyes return end
+  op 9 10 between op 33 eq or if x y z op 33 eq not m_component return end
+  # Shift the dividend by one for the positive remainder convention.
+  op 11 eq if x 1 minus y div return end
+  op 12 eq if x 1 minus y rem 1 plus return end
+  # These CRT weights are one modulo their own modulus and zero modulo the others.
+  op 13 eq if x 40 times y 45 times plus z 36 times plus 60 rem return end
+  op 14 eq if x y m_divisions return end
+  op 15 eq op 19 eq or if op x y m_board return end
+  op 16 eq if x x y xor 3 shl or return end
+  op 17 eq if x 3 shr m_count return end
+  op 18 eq if x x 3 shr xor return end
+  op 20 eq if x 1024819115206086200 meet return end
+  op 21 eq op 25 eq or if x y meet return end
+  op 22 eq if x y plus return end
+  op 23 eq if x y times return end
+  op 24 eq if x y minus return end
+  op 26 eq if x y or return end
+  op 27 eq if x y xor return end
+  op 28 eq if x y shl return end
+  op 29 eq if x y shr return end
+  op 30 eq if x y div return end
+  op 31 eq if x y rem return end
+  0 x minus
+;

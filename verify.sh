@@ -11,3 +11,8 @@ cargo build --release --locked --workspace
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 sh bootstrap/build.sh "$work/verified"
+release=${CARGO_TARGET_DIR:-target}/release
+install_dir=$(mktemp -d "$release/.omega-cli.XXXXXXXX")
+trap 'rm -rf -- "$work" "$install_dir"' EXIT
+cp "$work/verified/C/compiler" "$install_dir/omega64lang-cli"
+mv -T -- "$install_dir/omega64lang-cli" "$release/omega64lang-cli"

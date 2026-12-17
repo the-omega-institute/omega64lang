@@ -1,4 +1,4 @@
-// This module is also emitted verbatim in a standalone program.
+// Rust differential test oracle and Verus proof subject.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 

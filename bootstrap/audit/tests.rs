@@ -9,7 +9,7 @@ fn positions_and_argument_wiring_follow_original_bytes() {
         b"# initial comment\r\nfn pair x y | a :\r x >a y a minus ;\nfn main | : 4 7 pair ;\n";
     let program = source::parse(source).unwrap();
     let (rust, nodes) = source::render(&program, source, 4096).unwrap();
-    assert_eq!(rust, b"use omega_host::H;\nfn f0(h:&mut H){\nlet mut r=[0u64;3];\nr[1]=h.take();\nr[0]=h.take();\nh.p(r[0]);\nr[2]=h.take();\nh.p(r[1]);\nh.p(r[2]);\nh.op(1);\n}\nfn f1(h:&mut H){\nlet mut r=[0u64;0];\nh.p(4);\nh.p(7);\nf0(h);\n}\nfn main(){omega_host::run(f1);}\n");
+    assert_eq!(rust, b"// o64 user functions\nfn f0(h:&mut H){\nlet mut r=[0u64;3];\nr[1]=h.take();\nr[0]=h.take();\nh.p(r[0]);\nr[2]=h.take();\nh.p(r[1]);\nh.p(r[2]);\nh.op(1);\n}\nfn f1(h:&mut H){\nlet mut r=[0u64;0];\nh.p(4);\nh.p(7);\nf0(h);\n}\nfn main(){run(f1);}\n");
     assert_eq!(nodes, b"19 fn 0 2 3\n38 get 0\n40 set 2\n43 get 1\n45 get 2\n47 op 1\n53 ;\n55 fn 1 0 0\n67 push 4\n69 push 7\n71 call 0\n76 ;\n");
 }
 
@@ -40,7 +40,8 @@ fn replay_requires_self_outputs_and_zero_return() {
         ),
     ] {
         let program = source::parse(input).unwrap();
-        let (rust, nodes) = source::render(&program, input, 4096).unwrap();
+        let (user_rust, nodes) = source::render(&program, input, 4096).unwrap();
+        let rust = [b"// runtime\n".as_slice(), &user_rust].concat();
         assert!(audit(input, &rust, &nodes)
             .err()
             .unwrap()
@@ -237,7 +238,7 @@ fn replay_bounds_a_loop_and_rejects_bad_buffer_access() {
 #[test]
 fn rejects_coordinated_generated_edits_against_the_original() {
     let input = b"fn main | v : 37 >v v ;\n";
-    let rust = b"use omega_host::H;\nfn f0(h:&mut H){\nlet mut r=[0u64;1];\nh.p(37);\nr[0]=h.take();\nh.p(r[0]);\n}\nfn main(){omega_host::run(f0);}\n";
+    let rust = b"// runtime\n// o64 user functions\nfn f0(h:&mut H){\nlet mut r=[0u64;1];\nh.p(37);\nr[0]=h.take();\nh.p(r[0]);\n}\nfn main(){run(f0);}\n";
     let nodes = b"0 fn 0 0 1\n14 push 37\n17 set 0\n20 get 0\n22 ;\n";
     let functions = source::parse(input).unwrap();
     super::check_binding(&functions, input, rust, nodes).unwrap();
@@ -259,6 +260,66 @@ fn rejects_coordinated_generated_edits_against_the_original() {
     let changed = b"fn main | v : 38 >v v ;\n";
     let changed_functions = source::parse(changed).unwrap();
     assert!(super::check_binding(&changed_functions, changed, rust, nodes).is_err());
+}
+
+#[test]
+fn rejects_v1_and_requires_a_standalone_user_function_marker() {
+    let input = b"fn main | : 0 ;\n";
+    let program = source::parse(input).unwrap();
+    let nodes = b"0 fn 0 0 0\n12 push 0\n14 ;\n";
+    let body = b"fn f0(h:&mut H){\nlet mut r=[0u64;0];\nh.p(0);\n}\nfn main(){run(f0);}\n";
+    let valid = [b"// runtime\n// o64 user functions\n".as_slice(), body].concat();
+    super::check_binding(&program, input, &valid, nodes).unwrap();
+    let legacy = b"use omega_host::H;\nfn f0(h:&mut H){\nlet mut r=[0u64;0];\nh.p(0);\n}\nfn main(){omega_host::run(f0);}\n";
+    assert!(audit(input, legacy, nodes)
+        .err()
+        .unwrap()
+        .contains("legacy"));
+    for prefix in [
+        b"// runtime // o64 user functions\n".as_slice(),
+        b"// o64 user functions\n",
+        b"// runtime\n// o64 user functions extra\n",
+        b"use omega_host::H;\n// o64 user functions\n",
+    ] {
+        assert!(super::check_binding(&program, input, &[prefix, body].concat(), nodes).is_err());
+    }
+}
+
+#[test]
+fn replay_catches_runtime_prefix_tampering_at_first_byte() {
+    let input = b"fn main | r : buf >r r 65 push r 10 push `program.rs` r save `program.nodes` 1 save 0 ;\n";
+    let program = source::parse(input).unwrap();
+    let (user_rust, nodes) = source::render(&program, input, 4096).unwrap();
+    let rust = [b"B\n".as_slice(), &user_rust].concat();
+    super::check_binding(&program, input, &rust, &nodes).unwrap();
+    let error = audit(input, &rust, &nodes).err().unwrap();
+    assert!(
+        error.contains("replay -> program.rs: line 1, byte 0: expected 0x41, got 0x42"),
+        "{error}"
+    );
+}
+
+#[test]
+fn multiline_text_uses_exact_payload_bytes_and_source_offsets() {
+    let input = b"fn main | : @x\r\n\t#`{}@ drop @@ drop 0 ;\n";
+    let program = source::parse(input).unwrap();
+    let (rust, nodes) = source::render(&program, input, 4096).unwrap();
+    assert_eq!(
+        nodes,
+        b"0 fn 0 0 0\n12 text 8\n23 op 22\n28 text 0\n31 op 22\n36 push 0\n38 ;\n"
+    );
+    assert_eq!(rust, b"// o64 user functions\nfn f0(h:&mut H){\nlet mut r=[0u64;0];\nh.text(&[120,13,10,9,35,96,123,125,]);\nh.op(22);\nh.text(&[]);\nh.op(22);\nh.p(0);\n}\nfn main(){run(f0);}\n");
+    for invalid in [
+        b"fn main | : @open ;".as_slice(),
+        b"fn main | : @a@drop 0 ;",
+        b"fn main | : @a@b@ drop 0 ;",
+        b"fn main | : @\x0ba@ drop 0 ;",
+        b"fn main | : @\x7fa@ drop 0 ;",
+        b"fn main | : @\xc3\xa9@ drop 0 ;",
+        b"fn main | : `a\nb` drop 0 ;",
+    ] {
+        assert!(source::parse(invalid).is_err(), "{invalid:?}");
+    }
 }
 
 #[test]
