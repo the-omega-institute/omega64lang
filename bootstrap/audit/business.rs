@@ -1,5 +1,6 @@
 //! Validate a closed business translation against receiver-selected inputs.
 
+use omega64lang_core::business_graph::reference_slot;
 use omega64lang_core::layout;
 use omega64mm0_core::{check_closed, input, Failure, Goal, Node, CLOSED, OPS};
 
@@ -31,7 +32,7 @@ fn trusted_prefix(program: &[u8]) -> Result<&[u8], String> {
         .ok_or_else(|| "trusted business program has no canonical entry".into())
 }
 
-// verus-boundary 0baf299f85565059c76954d2483e2fa738666a943e57f94239ef704e87d40e25 从原图和目标组装冻结 K5 检查输入，沿已核验的边调用语言布局规则并报告首个失败。
+// verus-boundary 314eabb7987422d1bbe0f72aa5821714342aa23fd7cca5152496463e87d800ec 从原图和目标组装冻结 K5 检查输入，沿已核验的边调用语言布局规则并报告首个失败。
 fn check_targets(nodes: &[Node], goals: &[Goal]) -> Result<(), String> {
     // The witness is derived from the caller's nodes and goals. Frozen K5
     // checks the order, arity, three premises and closed result of each row.
@@ -69,7 +70,7 @@ fn check_targets(nodes: &[Node], goals: &[Goal]) -> Result<(), String> {
         }
         let inputs = [node.x, node.y, node.z];
         let [x, y, z] = std::array::from_fn(|slot| {
-            (node.refs & (1 << slot) != 0).then(|| views[inputs[slot] as usize])
+            reference_slot(node.refs, slot).then(|| views[inputs[slot] as usize])
         });
         let view = layout(node.op, x, y, z).map_err(|slot| {
             format!("business source row {row}: incompatible layout at operand {slot}")
@@ -106,7 +107,7 @@ impl Candidate<'_> {
 /// Bind the supported Rust grammar to the original graph and independently
 /// check the requested closed observations. Prefix identity relies on the
 /// receiver's trust decision about the supplied reference program.
-// verus-boundary 58e48b9698916593cec76a20f6d3aa4ebc7bab4727e84c2af5575107bafeba97 使用独立的有限业务 Rust 文法对照三槽和前缀全字节，调用冻结 K5 核验接收者目标。Rust 求值语义另证。
+// verus-boundary 66daad63ba56250b927415f4a1960d4ee7d540f3fe637d43777210080a2232e8 使用独立的有限业务 Rust 文法对照三槽和前缀全字节，调用冻结 K5 核验接收者目标。Rust 求值语义另证。
 pub(super) fn check_business(
     source: &[u8],
     goals: &[u8],
@@ -161,7 +162,7 @@ pub(super) fn check_business(
         let name = OPS[(node.op - 1) as usize];
         let [x, y, z] = std::array::from_fn(|slot| {
             let raw = [node.x, node.y, node.z][slot];
-            if node.refs & (1 << slot) == 0 {
+            if !reference_slot(node.refs, slot) {
                 format!("{raw}u64")
             } else {
                 format!("v{raw}")

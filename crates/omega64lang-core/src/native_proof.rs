@@ -1,6 +1,8 @@
 #![allow(unused_mut,unused_variables,unused_assignments,dead_code)]
 use vstd::prelude::*;
 use crate::division_proof::*;
+use crate::native_k5::{self, Goal};
+use crate::native_laws::*;
 use vstd::arithmetic::div_mod::lemma_mod_bound;
 use vstd::bits::{lemma_nat_count_ones_bound, lemma_unsigned_int_max_is_pow2_minus_1, nat_count_ones};
 
@@ -12,24 +14,24 @@ macro_rules! proof {
 }
 
 verus! {
-spec fn division_opcode(op: u64) -> bool {
+pub(super) open spec fn division_opcode(op: u64) -> bool {
     op == 11 || op == 12 || op == 30 || op == 31
 }
 
-spec fn word_right(x: u64, distance: u64) -> u64 {
+pub(super) open spec fn word_right(x: u64, distance: u64) -> u64 {
     if distance < 64 { x >> (distance as u32) } else { 0 }
 }
 
-spec fn word_left(x: u64, distance: u64) -> u64 {
+pub(super) open spec fn word_left(x: u64, distance: u64) -> u64 {
     if distance < 64 { x << (distance as u32) } else { 0 }
 }
 
-spec fn swap_bits(x: u64, distance: u64, mask: u64) -> u64 {
+pub(super) open spec fn swap_bits(x: u64, distance: u64, mask: u64) -> u64 {
     let differing = (x ^ word_right(x, distance)) & mask;
     (x ^ differing) ^ word_left(differing, distance)
 }
 
-spec fn transpose_board(x: u64) -> u64 {
+pub(super) open spec fn transpose_board(x: u64) -> u64 {
     swap_bits(
         swap_bits(swap_bits(x, 7, 0x00aa00aa00aa00aa), 14, 0x0000cccc0000cccc),
         28,
@@ -37,32 +39,27 @@ spec fn transpose_board(x: u64) -> u64 {
     )
 }
 
-spec fn lane_word(x: u64, i: u64) -> u64 {
+pub(super) open spec fn lane_word(x: u64, i: u64) -> u64 {
     let shift = 3u64.wrapping_sub(i).wrapping_mul(16);
     let low = word_right(x, shift) & 0xffff;
     if low < 32768 { low } else { low.wrapping_sub(65536) }
 }
 
-spec fn transition_word(query: u64, x: u64, add: u64, take: u64) -> u64 {
-    let guard: u64 = 577024252550054400;
-    let forbidden: u64 = 17870846821652759040;
-    let payload: u64 = 17869719821159497215;
-    let residual = (x | guard).wrapping_sub(take);
-    let update = (residual & payload).wrapping_add(add);
-    if ((x & guard) | ((add | take) & forbidden)) != 0 {
+pub(super) open spec fn transition_word(query: u64, x: u64, add: u64, take: u64) -> u64 {
+    if bad_lane_bits(x, add, take) {
         0
-    } else if residual & guard != guard {
+    } else if misses(x, take) {
         if query == 0 { 1 } else if query == 7 { x } else { 0 }
-    } else if update & guard != 0 {
+    } else if packed_next(x, add, take) & guard() != 0 {
         0
     } else if query == 7 {
-        update
+        packed_next(x, add, take)
     } else {
         1
     }
 }
 
-spec fn division_steps(x: int, y: int) -> nat
+pub(super) open spec fn division_steps(x: int, y: int) -> nat
     recommends 0 <= x, 0 <= y,
     decreases y,
 {
@@ -84,7 +81,7 @@ proof fn division_steps_bound(x: int, y: int)
     }
 }
 
-spec fn selected_position(op: u64, x: u64, y: u64, index: u64) -> u64 {
+pub(super) open spec fn selected_position(op: u64, x: u64, y: u64, index: u64) -> u64 {
     if (if op == 19 { index & (index << 1u32) == 0 } else { x & index == y }) {
         1
     } else {
@@ -92,7 +89,7 @@ spec fn selected_position(op: u64, x: u64, y: u64, index: u64) -> u64 {
     }
 }
 
-spec fn board_prefix(op: u64, x: u64, y: u64, len: nat) -> u64
+pub(super) open spec fn board_prefix(op: u64, x: u64, y: u64, len: nat) -> u64
     decreases len,
 {
     if len == 0 {
@@ -104,11 +101,11 @@ spec fn board_prefix(op: u64, x: u64, y: u64, len: nat) -> u64
     }
 }
 
-spec fn negative_basis_product(i: u64, j: u64) -> bool {
+pub(super) open spec fn negative_basis_product(i: u64, j: u64) -> bool {
     i != 0 && j != 0 && j != (i % 3).wrapping_add(1)
 }
 
-spec fn component_prefix(x: u64, y: u64, lane: u64, conjugate: u64, len: nat) -> u64
+pub(super) open spec fn component_prefix(x: u64, y: u64, lane: u64, conjugate: u64, len: nat) -> u64
     decreases len,
 {
     if len == 0 {
@@ -523,7 +520,7 @@ r2=s0;
 }
 let s0=r2;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires division_opcode(r0), ensures out == 2, ))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == machine_arity(r0), division_opcode(r0) ==> out == 2, ))]
 fn m_arity(mut r0:u64,)->u64{
 let s0=r0;
 let s1=19u64;
@@ -593,8 +590,10 @@ return s0;
 }
 let s0=2u64;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires division_opcode(r0), ensures out == if division_domain(r0, r1, r2, r3) { 1u64 } else { 0u64 }, ))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == if domain(r0,r1,r2,r3) {1u64} else {0u64}, division_opcode(r0) ==> (out == 1 <==> division_domain(r0,r1,r2,r3)), ))]
 fn m_valid(mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,)->u64{
+#[cfg(verus_keep_ghost)]
+proof! { plane_subset(r1,r2); }
 let mut r4=0u64;
 let s0=r0;
 let s1=1u64;
@@ -653,6 +652,8 @@ if s0!=0{
 let s0=0u64;
 let s1=r1;
 let s2=r2;
+#[cfg(verus_keep_ghost)]
+proof! { lane_equivalence(Goal {op:r0,x:r1,y:r2,z:r3,out:0}); }
 let s3=r3;
 let s0=m_transition(s0,s1,s2,s3,);
 return s0;
@@ -791,7 +792,7 @@ return s0;
 }
 let s0=1u64;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires division_opcode(r0), ensures !division_domain(r0, r1, r2, r3) ==> out == 0, division_domain(r0, r1, r2, r3) ==> out as int == if r0 == 11 || r0 == 30 { division_quotient(r0, r1, r2) } else { division_remainder(r0, r1, r2) }, ))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures !domain(r0,r1,r2,r3) ==> out == 0, domain(r0,r1,r2,r3) ==> native_k5::meaning(Goal {op:r0,x:r1,y:r2,z:r3,out}), !division_domain(r0,r1,r2,r3) && division_opcode(r0) ==> out == 0, division_domain(r0,r1,r2,r3) ==> out as int == division_value(r0,r1,r2), ))]
 fn m_eval(mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,)->u64{
 let s0=r0;
 let s1=7u64;
@@ -803,6 +804,8 @@ let s1=r1;
 let s2=r2;
 let s3=r3;
 let s0=m_transition(s0,s1,s2,s3,);
+#[cfg(verus_keep_ghost)]
+proof! { finish_lanes(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -816,7 +819,7 @@ let s0=0u64;
 return s0;
 }
 #[cfg(verus_keep_ghost)]
-proof! { canonical_division_pair(r0, r1, r2, r3); }
+proof! { if division_domain(r0,r1,r2,r3) { canonical_division_pair(r0,r1,r2,r3); } }
 let s0=r0;
 let s1=1u64;
 let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
@@ -824,6 +827,8 @@ if s0!=0{
 let s0=r1;
 let s1=9241421688590303745u64;
 let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_board(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -833,6 +838,8 @@ if s0!=0{
 let s0=r1;
 let s1=9205322385119247870u64;
 let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_board(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -841,6 +848,8 @@ let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
 if s0!=0{
 let s0=r1;
 let s0=m_transpose(s0,);
+#[cfg(verus_keep_ghost)]
+proof! { finish_board(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -849,6 +858,8 @@ let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
 if s0!=0{
 let s0=r1;
 let s0=m_count(s0,);
+#[cfg(verus_keep_ghost)]
+proof! { finish_counts(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -868,6 +879,8 @@ let a=s1;let b=s2;let s1=if b<64 {a<<(b as u32)}else{0};
 let a=s0;let b=s1;let s0=a|b;
 let s1=r2;
 let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_fields(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -876,6 +889,8 @@ let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
 if s0!=0{
 let s0=r1;
 let s0=m_eyes(s0,);
+#[cfg(verus_keep_ghost)]
+proof! { finish_counts(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -897,6 +912,8 @@ let s4=33u64;
 let a=s3;let b=s4;let s3=if a==b {1u64}else{0u64};
 let s3=not(s3,);
 let s0=m_component(s0,s1,s2,s3,);
+#[cfg(verus_keep_ghost)]
+proof! { finish_component(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -908,6 +925,8 @@ let s1=1u64;
 let a=s0;let b=s1;let s0=a.wrapping_sub(b);
 let s1=r2;
 let a=s0;let b=s1;let s0=a/b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_division(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -921,6 +940,8 @@ let s1=r2;
 let a=s0;let b=s1;let s0=a%b;
 let s1=1u64;
 let a=s0;let b=s1;let s0=a.wrapping_add(b);
+#[cfg(verus_keep_ghost)]
+proof! { finish_division(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -940,6 +961,8 @@ let a=s1;let b=s2;let s1=a.wrapping_mul(b);
 let a=s0;let b=s1;let s0=a.wrapping_add(b);
 let s1=60u64;
 let a=s0;let b=s1;let s0=a%b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_fields(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -949,6 +972,8 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let s0=m_divisions(s0,s1,);
+#[cfg(verus_keep_ghost)]
+proof! { finish_tick(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -965,6 +990,8 @@ let s0=r0;
 let s1=r1;
 let s2=r2;
 let s0=m_board(s0,s1,s2,);
+#[cfg(verus_keep_ghost)]
+proof! { finish_board(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -978,6 +1005,8 @@ let a=s1;let b=s2;let s1=a^b;
 let s2=3u64;
 let a=s1;let b=s2;let s1=if b<64 {a<<(b as u32)}else{0};
 let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_fields(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -988,6 +1017,8 @@ let s0=r1;
 let s1=3u64;
 let a=s0;let b=s1;let s0=if b<64 {a>>(b as u32)}else{0};
 let s0=m_count(s0,);
+#[cfg(verus_keep_ghost)]
+proof! { finish_counts(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -999,6 +1030,8 @@ let s1=r1;
 let s2=3u64;
 let a=s1;let b=s2;let s1=if b<64 {a>>(b as u32)}else{0};
 let a=s0;let b=s1;let s0=a^b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_fields(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1008,6 +1041,8 @@ if s0!=0{
 let s0=r1;
 let s1=1024819115206086200u64;
 let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_fields(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1023,6 +1058,8 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=a&b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_word(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1032,6 +1069,8 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=a.wrapping_add(b);
+#[cfg(verus_keep_ghost)]
+proof! { finish_word(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1041,6 +1080,8 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+#[cfg(verus_keep_ghost)]
+proof! { finish_word(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1050,6 +1091,8 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+#[cfg(verus_keep_ghost)]
+proof! { finish_word(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1059,6 +1102,8 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=a|b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_word(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1068,6 +1113,8 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=a^b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_word(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1077,6 +1124,8 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=if b<64 {a<<(b as u32)}else{0};
+#[cfg(verus_keep_ghost)]
+proof! { finish_word(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1086,6 +1135,8 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=if b<64 {a>>(b as u32)}else{0};
+#[cfg(verus_keep_ghost)]
+proof! { finish_word(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1095,6 +1146,8 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=a/b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_division(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=r0;
@@ -1104,13 +1157,17 @@ if s0!=0{
 let s0=r1;
 let s1=r2;
 let a=s0;let b=s1;let s0=a%b;
+#[cfg(verus_keep_ghost)]
+proof! { finish_division(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 return s0;
 }
 let s0=0u64;
 let s1=r1;
 let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+#[cfg(verus_keep_ghost)]
+proof! { finish_word(Goal {op:r0,x:r1,y:r2,z:r3,out:s0}); }
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires division_domain(r1, r2, r3, r4), ensures out as int == if r1 == 11 || r1 == 30 { division_quotient(r1, r2, r3) } else { division_remainder(r1, r2, r3) }, ))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires domain(r1,r2,r3,r4), ensures native_k5::meaning(Goal {op:r1,x:r2,y:r3,z:r4,out}), division_domain(r1,r2,r3,r4) ==> out as int == division_value(r1,r2,r3), ))]
 fn m_row(label:&str,mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,mut r4:u64,)->u64{
 let mut r5=0u64;
 let s0=r1;
@@ -1152,8 +1209,8 @@ fn check_generated_division(op: u64, x: u64, y: u64, z: u64)
 }
 }
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires division_opcode(r1),
-    ensures out == if division_domain(r1, r2, r3, r4) { 1u64 } else { 0u64 },
+    ensures out == if domain(r1,r2,r3,r4) {1u64} else {0u64},
+    division_opcode(r1) ==> out == if division_domain(r1, r2, r3, r4) { 1u64 } else { 0u64 },
 ))]
 fn row_gate(mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,mut r4:u64,) -> u64 {
 let mut r5=0u64;
@@ -1168,11 +1225,10 @@ s0}
 verus! {
 fn check_row_binding(label: &str, line: u64, op: u64, x: u64, y: u64, z: u64)
     -> (out: Option<u64>)
-    requires division_opcode(op),
-    ensures out.is_some() <==> division_domain(op, x, y, z),
-        out.is_some() ==> out.unwrap() as int == if op == 11 || op == 30 {
-            division_quotient(op, x, y)
-        } else { division_remainder(op, x, y) },
+    ensures out.is_some() <==> domain(op,x,y,z),
+        out.is_some() ==> native_k5::meaning(Goal {op,x,y,z,out:out.unwrap()}),
+        division_opcode(op) ==> (out.is_some() <==> division_domain(op,x,y,z)),
+        out.is_some() && division_domain(op,x,y,z) ==> out.unwrap() as int == division_value(op,x,y),
 {
     let gate = row_gate(line, op, x, y, z);
     let reference = eval_division(op, x, y, z);
@@ -1181,7 +1237,47 @@ fn check_row_binding(label: &str, line: u64, op: u64, x: u64, y: u64, z: u64)
         return None;
     }
     let value = m_row(label, line, op, x, y, z);
-    assert(reference == Some(value));
+    if op == 11 || op == 12 || op == 30 || op == 31 {
+        assert(reference == Some(value));
+    }
     Some(value)
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+use crate::business_graph as graph;
+
+/// Advance an arbitrary checked prefix by the actual production call.
+/// The input values come from the canonical statement, not from its goal.
+fn emit_checked_row(
+    label: &str, line: u64, op: u64, x: u64, y: u64, z: u64,
+    Ghost(nodes): Ghost<Seq<graph::RawNode>>,
+    Ghost(goals): Ghost<Seq<Goal>>,
+    Ghost(prefix): Ghost<Seq<u64>>,
+) -> (out: u64)
+    requires
+        graph::closed(nodes, goals),
+        line < nodes.len(), line as int == prefix.len(),
+        graph::agrees(prefix, goals, line as int),
+        graph::args_match(graph::statement(nodes[line as int], line as int),
+            prefix, line as int, Goal { op, x, y, z, out: 0 }),
+    ensures
+        out == goals[line as int].out,
+        graph::agrees(prefix.push(out), goals, line as int + 1),
+{
+    proof {
+        let i = line as int;
+        let s = graph::statement(nodes[i], i);
+        assert(graph::closed_row(nodes, goals, i));
+        graph::row_ready(nodes, goals, prefix, i);
+        graph::inputs_unique(s, prefix, i, Goal { op, x, y, z, out: 0 }, goals[i]);
+    }
+    let value = m_row(label, line, op, x, y, z);
+    proof {
+        graph::row_returned(nodes, goals, prefix, line as int,
+            Goal { op, x, y, z, out: value });
+    }
+    value
 }
 }

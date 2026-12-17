@@ -522,3 +522,20 @@ fn rejects_a_shared_runtime_error_even_when_both_programs_match() {
         assert!(super::business::bind_runtime(changed.as_bytes()).is_err());
     }
 }
+
+#[test]
+fn a_nested_return_occupies_exactly_one_caller_slot() {
+    use omega64lang_core::audit_rules::call_prefix;
+    assert_eq!(call_prefix(1, 0, 128, 1), Some(127));
+    assert_eq!(call_prefix(1, 0, 128, 0), None);
+    assert_eq!(call_prefix(127, 126 * 127, 128, 1), Some(127 * 127));
+    assert_eq!(call_prefix(128, 0, 1, 1), None);
+    assert_eq!(call_prefix(1, 0, 1, 2), None);
+    assert_eq!(call_prefix(2, 128, 2, 1), None);
+    assert_eq!(call_prefix(usize::MAX, usize::MAX, 0, 0), None);
+
+    let src = b"fn sub x y | : x y minus ; fn wrap z | : 5 9 z sub plus ; fn main | : 11 3 wrap minus ;";
+    let run = super::replay::replay(&source::parse(src).unwrap(), src, 100).unwrap();
+    assert_eq!(run.stats.peak_calls, 3);
+    assert_eq!(run.stats.peak_combined, 4);
+}

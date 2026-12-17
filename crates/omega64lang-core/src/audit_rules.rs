@@ -173,3 +173,27 @@ pub fn word_binary(op: usize, x: u64, y: u64) -> Option<u64> {
         _ => return None,
     })
 }
+
+/// The value stack is shared by all active calls. A suspended caller must
+/// leave room for its one return word after transferring its arguments.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() <==> (1 <= depth < 128
+        && prefix as int <= (depth as int - 1) * 127
+        && args <= local <= 128 && local as int - args < 128),
+        out.is_some() ==> {
+            &&& out.unwrap() as int + args == prefix as int + local
+            &&& out.unwrap() as int <= depth as int * 127
+            &&& out.unwrap() as int + 128 <= 16384
+            &&& out.unwrap() as int + 1 <= prefix as int + 128
+        },
+))]
+pub fn call_prefix(depth: usize, prefix: usize, local: usize, args: usize) -> Option<usize> {
+    if depth == 0 || depth >= 128 || prefix > (depth - 1) * 127 || local > 128 {
+        return None;
+    }
+    let kept = crate::charge(local, args)?;
+    if kept >= 128 {
+        return None;
+    }
+    Some(prefix + kept)
+}
