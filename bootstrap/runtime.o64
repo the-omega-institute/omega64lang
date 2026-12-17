@@ -170,11 +170,19 @@ fn op id | a b x y z k out :
   27 id lt if `unknown operation` exit_error end 0
 ;
 
-fn publish | i :
+fn publish | i attempt :
   argc 1 minus destination
   no_leaf occupied or if `output must be a fresh path` exit_error end
-  stage_path same_path if `output must be a fresh path` exit_error end
-  make_dir 0 io_check drop file_keys
+  # Only an atomic create claims a stage. A collision spends existing fuel.
+  loop
+    attempt stage_path
+    same_path 0 eq if
+      make_dir
+      io_exists 0 eq if break end
+    end
+    tick drop attempt 1 plus >attempt
+  end
+  0 io_check drop file_keys
   loop i files eq if break end i select_key write_file 1 io_check drop i 1 plus >i end
   rename_failed if capture_error 1 io_check drop end 0
 ;
