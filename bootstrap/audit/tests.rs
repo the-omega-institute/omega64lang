@@ -344,3 +344,165 @@ fn call_depth_bound_also_applies_to_unreachable_calls() {
     .unwrap()
     .contains("call depth"));
 }
+
+// A small, test-only trusted artifact leaves each structural branch observable.
+const BUSINESS_TRUSTED: &[u8] = b"// independently selected prefix\nfn main(){\n}\n";
+const BUSINESS_SOURCE: &[u8] =
+    b"# source with a hexadecimal literal\nplus 0x29 1 0\nplus 42 0 0\nminus $0 42 0\ncrt 1 3 $2\n";
+const BUSINESS_GOALS: &[u8] = b"plus 41 1 0 42\nplus 42 0 0 42\nminus 42 42 0 0\ncrt 1 3 0 55\n";
+const BUSINESS_RUST: &str = concat!(
+    "// independently selected prefix\n",
+    "fn main(){\n",
+    "let v0=m_row(\"plus\",0,22,41u64,1u64,0u64);\n",
+    "let v1=m_row(\"plus\",1,22,42u64,0u64,0u64);\n",
+    "let v2=m_row(\"minus\",2,24,v0,42u64,0u64);\n",
+    "let v3=m_row(\"crt\",3,13,1u64,3u64,v2);\n",
+    "}\n",
+);
+
+fn check_example(rust: &[u8]) -> Result<(), String> {
+    super::business::check_business(BUSINESS_SOURCE, BUSINESS_GOALS, rust, BUSINESS_TRUSTED)
+}
+
+#[test]
+fn business_accepts_canonical_rows_with_all_three_slots() {
+    check_example(BUSINESS_RUST.as_bytes()).unwrap();
+}
+
+#[test]
+fn business_reports_first_byte_and_node_for_rewired_or_modified_rows() {
+    for (from, to, row, offset_in_field) in [
+        ("v0,42u64", "v1,42u64", 2, 1),
+        ("v0,42u64", "42u64,v0", 2, 0),
+        ("v0,42u64", "v0,41u64", 2, 4),
+        ("3u64,v2", "3u64,v1", 3, 6),
+        ("minus\",2,24", "minus\",2,22", 2, 10),
+        ("let v2=m_row", "let v2=42;//", 2, 7),
+        ("let v2=m_row", "let v9=m_row", 2, 5),
+        ("minus\",2,24", "times\",2,24", 2, 0),
+        ("minus\",2,24", "minus\",7,24", 2, 7),
+    ] {
+        let mutant = BUSINESS_RUST.replacen(from, to, 1);
+        let offset = BUSINESS_RUST.find(from).unwrap() + offset_in_field;
+        let error = check_example(mutant.as_bytes()).unwrap_err();
+        assert!(
+            error.contains(&format!("row {row}: line {}, byte {offset}:", row + 3)),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn business_prefix_diagnostics_only_disclose_the_position() {
+    let changed = BUSINESS_RUST.replace("selected prefix", "altered prefix");
+    assert_eq!(
+        check_example(changed.as_bytes()).unwrap_err(),
+        "trusted business prefix: line 1, byte 17: mismatch"
+    );
+}
+
+#[test]
+fn business_rejects_prefix_entry_and_tail_changes() {
+    let rust = BUSINESS_RUST.as_bytes();
+    for (candidate, expected) in [
+        (
+            BUSINESS_RUST.replace("selected prefix", "altered prefix"),
+            "trusted business prefix: line 1, byte 17",
+        ),
+        (
+            BUSINESS_RUST.replace("fn main(){", "fn other(){"),
+            "business entry: line 2",
+        ),
+        (
+            BUSINESS_RUST.replace("let v1=", "let _ = 7;\nlet v1="),
+            "business Rust row 1",
+        ),
+        (
+            BUSINESS_RUST.replace("let v1=", "// extra\nlet v1="),
+            "business Rust row 1",
+        ),
+        (
+            BUSINESS_RUST.replace("let v0=", "let v0 ="),
+            "business Rust row 0",
+        ),
+        (BUSINESS_RUST.to_owned() + "// trailing\n", "expected EOF"),
+    ] {
+        let error = check_example(candidate.as_bytes()).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+    for end in [0, 17, 52, rust.len() - 1] {
+        let error = check_example(&rust[..end]).unwrap_err();
+        assert!(error.contains("got EOF"), "{error}");
+    }
+    for trusted in [
+        b"fn main(){\n}\n".as_slice(),
+        b"// no entry\n",
+        b"a\nfn main(){\n}\nfn main(){\n}\n",
+    ] {
+        let error = super::business::check_business(BUSINESS_SOURCE, BUSINESS_GOALS, rust, trusted)
+            .unwrap_err();
+        assert!(error.contains("trusted business program"), "{error}");
+    }
+}
+
+#[test]
+fn business_rejects_bad_sources_and_goals_even_when_rust_is_unchanged() {
+    let check = |src, goals| {
+        super::business::check_business(src, goals, BUSINESS_RUST.as_bytes(), BUSINESS_TRUSTED)
+            .unwrap_err()
+    };
+    assert!(check(b"unknown 0 0 0\n", BUSINESS_GOALS).contains("source syntax at line 1"));
+    assert!(check(b"# comment\xff\nplus 1 2 0\n", BUSINESS_GOALS).contains("invalid UTF-8"));
+    assert!(check(BUSINESS_SOURCE, b"plus 41 1 0 42\n").contains("row 1"));
+    let extra = [BUSINESS_GOALS, b"plus 41 1 0 42\n"].concat();
+    assert!(check(BUSINESS_SOURCE, &extra).contains("row 4"));
+    let wrong = std::str::from_utf8(BUSINESS_GOALS).unwrap().replacen(
+        "plus 41 1 0 42",
+        "plus 41 1 0 43",
+        1,
+    );
+    assert!(check(BUSINESS_SOURCE, wrong.as_bytes()).contains("Rule(0)"));
+}
+
+#[test]
+fn business_requires_prior_references_and_language_layout() {
+    let rust = BUSINESS_RUST.replace("3u64,v2", "3u64,v3");
+    let source = std::str::from_utf8(BUSINESS_SOURCE)
+        .unwrap()
+        .replace("crt 1 3 $2", "crt 1 3 $3");
+    let error = super::business::check_business(
+        source.as_bytes(),
+        BUSINESS_GOALS,
+        rust.as_bytes(),
+        BUSINESS_TRUSTED,
+    )
+    .unwrap_err();
+    assert!(error.contains("Premise(3)"), "{error}");
+
+    let rust = concat!(
+        "// independently selected prefix\nfn main(){\n",
+        "let v0=m_row(\"plus\",0,22,0u64,0u64,0u64);\n",
+        "let v1=m_row(\"count\",1,4,v0,0u64,0u64);\n}\n",
+    );
+    let error = super::business::check_business(
+        b"plus 0 0 0\ncount $0 0 0\n",
+        b"plus 0 0 0 0\ncount 0 0 0 0\n",
+        rust.as_bytes(),
+        BUSINESS_TRUSTED,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("source row 1: incompatible layout at operand 1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn business_reports_the_earliest_rust_mismatch() {
+    let rust = BUSINESS_RUST
+        .replace("v0,42u64", "v1,42u64")
+        .replace("3u64,v2", "3u64,v1");
+    assert!(check_example(rust.as_bytes())
+        .unwrap_err()
+        .contains("business Rust row 2"));
+}

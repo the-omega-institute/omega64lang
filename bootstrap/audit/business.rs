@@ -1,0 +1,185 @@
+//! Validate a closed business translation against receiver-selected inputs.
+
+use omega64lang_core::layout;
+use omega64mm0_core::{check_closed, input, Failure, Goal, Node, CLOSED, OPS};
+
+const ENTRY: &[u8] = b"fn main(){\n";
+const END: &[u8] = b"}\n";
+
+// verus-boundary f8fdc9f30e092a37d6c5b9703222c8fc93be56005342a44cc74aa5af35c2066c 将冻结输入解析的语法和资源错误格式化为审计诊断。
+fn input_error(role: &str, error: input::Error) -> String {
+    match error {
+        input::Error::Syntax(line) => format!("business {role} syntax at line {line}"),
+        input::Error::Limit => format!("business {role} exceeds the byte or row limit"),
+    }
+}
+
+/// The caller supplies a separately pinned and reviewed program. Its entry
+/// locates the end of the trusted prefix. No candidate bytes select the split.
+// verus-boundary 93fc0f8170b9db54db9b8a33c5c842116253633dae18ac9dea284cc685b878ee 以唯一规范入口切分接收者参考文件，参考版本的来源由接收者固定。
+fn trusted_prefix(program: &[u8]) -> Result<&[u8], String> {
+    let mut offset = 0;
+    let mut entry = None;
+    for line in program.split_inclusive(|&byte| byte == b'\n') {
+        if line == ENTRY && (offset == 0 || entry.replace(offset).is_some()) {
+            return Err("trusted business program needs a nonempty prefix and one entry".into());
+        }
+        offset += line.len();
+    }
+    entry
+        .map(|offset| &program[..offset])
+        .ok_or_else(|| "trusted business program has no canonical entry".into())
+}
+
+// verus-boundary 0baf299f85565059c76954d2483e2fa738666a943e57f94239ef704e87d40e25 从原图和目标组装冻结 K5 检查输入，沿已核验的边调用语言布局规则并报告首个失败。
+fn check_targets(nodes: &[Node], goals: &[Goal]) -> Result<(), String> {
+    // The witness is derived from the caller's nodes and goals. Frozen K5
+    // checks the order, arity, three premises and closed result of each row.
+    let mut witness = Vec::with_capacity(2 + 6 * nodes.len());
+    witness.extend([CLOSED, nodes.len() as u64]);
+    for (node, goal) in nodes.iter().zip(goals) {
+        witness.extend([
+            node.op,
+            node.refs,
+            node.x,
+            node.y,
+            node.z,
+            goal.x ^ goal.out,
+        ]);
+    }
+    check_closed(nodes, goals, &witness).map_err(|error| match error {
+        Failure::Graph(row)
+        | Failure::Premise(row)
+        | Failure::Rule(row)
+        | Failure::Conclusion(row) => format!("business goal row {row}: K5 {error:?}"),
+        Failure::Limit | Failure::Shape => format!("business goals: K5 {error:?}"),
+    })?;
+
+    // K5 proves the word-level graph. Referenced layouts are a language rule.
+    let mut views = Vec::with_capacity(nodes.len());
+    for (row, node) in nodes.iter().enumerate() {
+        let goal = &goals[row];
+        if matches!(goal.op, 11 | 12 | 30 | 31)
+            && omega64lang_core::division_proof::eval_division(goal.op, goal.x, goal.y, goal.z)
+                != Some(goal.out)
+        {
+            return Err(format!(
+                "business goal row {row}: division relation disagreement"
+            ));
+        }
+        let inputs = [node.x, node.y, node.z];
+        let [x, y, z] = std::array::from_fn(|slot| {
+            (node.refs & (1 << slot) != 0).then(|| views[inputs[slot] as usize])
+        });
+        let view = layout(node.op, x, y, z).map_err(|slot| {
+            format!("business source row {row}: incompatible layout at operand {slot}")
+        })?;
+        views.push(view);
+    }
+    Ok(())
+}
+
+struct Candidate<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+    line: usize,
+}
+
+impl Candidate<'_> {
+    // Compare the next complete piece, reporting coordinates in the whole file.
+    // verus-boundary ecffbe4575b7866f4cbfbd9e6b2d9e8bd96f5c3a221e3c31e8587b64fbd9581c 将剩余字节切片交给首差规则，成功后前移完整文件坐标。
+    fn expect(&mut self, subject: &str, expected: &[u8]) -> Result<(), String> {
+        let end = self.bytes.len().min(self.offset + expected.len());
+        super::compare_at(
+            subject,
+            expected,
+            &self.bytes[self.offset..end],
+            self.line,
+            self.offset,
+        )?;
+        self.offset = end;
+        self.line += expected.iter().filter(|&&byte| byte == b'\n').count();
+        Ok(())
+    }
+}
+
+/// Bind the supported Rust grammar to the original graph and independently
+/// check the requested closed observations. Prefix identity relies on the
+/// receiver's trust decision about the supplied reference program.
+// verus-boundary 58e48b9698916593cec76a20f6d3aa4ebc7bab4727e84c2af5575107bafeba97 使用独立的有限业务 Rust 文法对照三槽和前缀全字节，调用冻结 K5 核验接收者目标。Rust 求值语义另证。
+pub(super) fn check_business(
+    source: &[u8],
+    goals: &[u8],
+    rust: &[u8],
+    trusted: &[u8],
+) -> Result<(), String> {
+    for (role, bytes) in [("source", source), ("goals", goals)] {
+        std::str::from_utf8(bytes).map_err(|error| {
+            format!(
+                "business {role}: invalid UTF-8 at byte {}",
+                error.valid_up_to()
+            )
+        })?;
+    }
+    let nodes = input::program(source).map_err(|e| input_error("source", e))?;
+    let goals = input::goals(goals).map_err(|e| input_error("goal", e))?;
+    if nodes.is_empty() {
+        return Err("business source has no rows".into());
+    }
+    if nodes.len() != goals.len() {
+        let first = nodes.len().min(goals.len());
+        return Err(format!(
+            "business goal row {first}: source has {} rows, goals have {}",
+            nodes.len(),
+            goals.len(),
+        ));
+    }
+
+    let prefix = trusted_prefix(trusted)?;
+    let head = &rust[..prefix.len().min(rust.len())];
+    let line_at = |end| 1 + head[..end].iter().filter(|&&b| b == b'\n').count();
+    if let Some(first) = super::first_difference(prefix, head) {
+        let line = line_at(first);
+        let reason = if first == head.len() {
+            "got EOF"
+        } else {
+            "mismatch"
+        };
+        return Err(format!(
+            "trusted business prefix: line {line}, byte {first}: {reason}"
+        ));
+    }
+    let mut candidate = Candidate {
+        bytes: rust,
+        offset: head.len(),
+        line: line_at(head.len()),
+    };
+    candidate.expect("business entry", ENTRY)?;
+    for (row, node) in nodes.iter().enumerate() {
+        // This grammar describes the sole permitted statement. The raw node
+        // still carries edge ordinals, including edges with equal resolved values.
+        let name = OPS[(node.op - 1) as usize];
+        let [x, y, z] = std::array::from_fn(|slot| {
+            let raw = [node.x, node.y, node.z][slot];
+            if node.refs & (1 << slot) == 0 {
+                format!("{raw}u64")
+            } else {
+                format!("v{raw}")
+            }
+        });
+        let statement = format!(
+            "let v{row}=m_row(\"{name}\",{row},{},{x},{y},{z});\n",
+            node.op
+        );
+        candidate.expect(&format!("business Rust row {row}"), statement.as_bytes())?;
+    }
+    candidate.expect("business entry end", END)?;
+    super::compare_at(
+        "business Rust trailing bytes",
+        b"",
+        &rust[candidate.offset..],
+        candidate.line,
+        candidate.offset,
+    )?;
+    check_targets(&nodes, &goals)
+}

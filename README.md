@@ -29,6 +29,20 @@ repository checks business results against independent goals. See the
 [module and limit table](README.zh-CN.md#自举) and
 [acceptance record](https://github.com/the-omega-institute/omega64lang/issues/21).
 
+### Business translation audit
+
+Build the independent auditor with `cargo build --locked --release --bin omega64-audit`.
+Use `target/release/omega64-audit --business SOURCE GOAL PROGRAM.rs TRUSTED_PROGRAM.rs`.
+The receiver supplies the original graph, expected observations and a separately
+authenticated reference program. Its bytes before the canonical main function
+fix the permitted runtime. Never derive that trust decision from the candidate.
+The audit checks the complete Rust file, including row indices, original
+operand references, lexical form, entry and end. It checks resolved observations
+against the frozen word rules, referenced layouts and the Verus-verified
+division evaluator. Passing establishes structural correspondence under the
+selected runtime. The runtime semantics, byte parsing, rustc and operating system
+remain separate obligations. See [the verification roadmap](https://github.com/the-omega-institute/omega64lang/issues/27).
+
 Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
 MM0 computation profile with a fixed board premise. The same parsed rows
 produce program.rs, native evidence, source map, MM0 and MM1. Compile program.rs

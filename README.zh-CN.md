@@ -60,6 +60,11 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 相同产物可能共有错误。业务语义由 omega64mmX 的独立预期与核验器另验。
 [路线图](https://github.com/the-omega-institute/omega64lang/issues/21) 记录故障对照与实测。
 
+## 业务翻译核对
+
+使用同一审计器的 `--business 原始源码 独立目标 候选.rs 独立固定的参考程序.rs`。接收方先在候选之外核实参考文件的身份，取其主函数之前的字节作为已选定的运行时。审计器核对完整 Rust 文件、行号、操作号、实参、前行引用和类型布局，并用冻结规则复核逐行目标。四种除法再与已通过 Verus 的商余函数比对。
+这项结论覆盖结构对应和指定目标。目标文件中实际运行时的全域语义、字节解析、rustc 和操作系统分别验收，详见[长期路线图](https://github.com/the-omega-institute/omega64lang/issues/27)。
+
 ## MM0 具体计算
 
 用 `target/release/omega64lang-cli --selectors INPUT ../omega64mm0/spec/selectors.mm0 NEW_DIR`

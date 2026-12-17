@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "audit/business.rs"]
+mod business;
 #[path = "audit/k5.rs"]
 mod k5;
 #[path = "audit/replay.rs"]
@@ -19,21 +21,34 @@ use std::time::Instant;
 
 const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 
-// verus-boundary e03f93b0c70019074650d589d7dd11c0f8aace9cc93fc81e99f610fd6059d42b 调用经 Verus 核验的首差规则，将差异转换为一基行号、零基字节偏移和十六进制或 EOF 诊断。
+// verus-boundary 5e46859bc0fa22f288456231cb20ff097207a75167ac67e5a4ac784eec1aa813 从文件起始坐标调用首差诊断。
 fn compare(subject: &str, expected: &[u8], actual: &[u8]) -> Result<(), String> {
+    compare_at(subject, expected, actual, 1, 0)
+}
+
+// verus-boundary 17cf5420f454c99e021efdf86037ecd3dfd3183e3a4b5469658d4d3cf60f56a5 调用经 Verus 核验的字节首差判据并格式化完整文件坐标和十六进制或 EOF 诊断。
+fn compare_at(
+    subject: &str,
+    expected: &[u8],
+    actual: &[u8],
+    start_line: usize,
+    offset: usize,
+) -> Result<(), String> {
     let Some(first) = first_difference(expected, actual) else {
         return Ok(());
     };
-    let line = 1 + expected[..first]
-        .iter()
-        .filter(|&&byte| byte == b'\n')
-        .count();
+    let line = start_line
+        + expected[..first]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
     let expected_byte = expected
         .get(first)
         .map_or_else(|| "EOF".into(), |byte| format!("0x{byte:02x}"));
     let actual_byte = actual
         .get(first)
         .map_or_else(|| "EOF".into(), |byte| format!("0x{byte:02x}"));
+    let first = offset + first;
     Err(format!(
         "{subject}: line {line}, byte {first}: expected {expected_byte}, got {actual_byte}"
     ))
@@ -92,15 +107,10 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-// verus-boundary de018d12614596dd2659148ba8eda285ca62b32ec7ae2908bfe73ad8e3d3dc2c 从进程读取两个 OS 路径参数，按 512 KiB 源码和每个 16 MiB 产物的上限读取固定文件名，委托审计后向标准输出写统计和单调时钟耗时。
-fn run() -> Result<(), String> {
-    let args: Vec<_> = std::env::args_os().collect();
-    let [_, input, expected_dir] = args.as_slice() else {
-        return Err("usage: audit COMPILER.o64 EXPECTED_DIR".into());
-    };
+// verus-boundary 8b59b7bba73b3aa5ff4e4894d8f185d2f54bc92474d7f651fdad61b08b9c1711 读取有界自举输入和产物，调用重放并报告统计和单调时钟耗时。
+fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
     let started = Instant::now();
-    let input = read(Path::new(input), source::SOURCE_LIMIT)?;
-    let dir = Path::new(expected_dir);
+    let input = read(input, source::SOURCE_LIMIT)?;
     let rust = read(&dir.join("program.rs"), ARTIFACT_LIMIT)?;
     let nodes = read(&dir.join("program.nodes"), ARTIFACT_LIMIT)?;
     let result = audit(&input, &rust, &nodes)?;
@@ -121,6 +131,35 @@ fn run() -> Result<(), String> {
         k5.rows, k5.segments, k5.peak_rows, k5.edges, k5.raw_invalid, k5.elapsed, started.elapsed()
     );
     Ok(())
+}
+
+// verus-boundary 38ea313eade82bac84257128fd8ad4ad89ee5a698edf39fe1556a5a9975c96c4 读取四份有界文件，将字节传给独立业务审计并报告成功。
+fn run_business(source: &Path, goal: &Path, rust: &Path, trusted: &Path) -> Result<(), String> {
+    let source = read(source, source::SOURCE_LIMIT)?;
+    let goal = read(goal, source::SOURCE_LIMIT)?;
+    let rust = read(rust, ARTIFACT_LIMIT)?;
+    let trusted = read(trusted, ARTIFACT_LIMIT)
+        .map_err(|_| "reference program is unreadable or exceeds 16 MiB")?;
+    business::check_business(&source, &goal, &rust, &trusted)?;
+    println!("business structural audit and K5 goal check OK");
+    Ok(())
+}
+
+// verus-boundary eafbf593208d4e720e2fc3ac5aef142cf794ca387c309efc02b5dd3cb66fbb9e 从 OS 取得路径参数并分派自举或闭合业务审计。
+fn run() -> Result<(), String> {
+    let args: Vec<_> = std::env::args_os().collect();
+    match args.as_slice() {
+        [_, mode, source, goal, rust, trusted] if mode == "--business" => run_business(
+            Path::new(source),
+            Path::new(goal),
+            Path::new(rust),
+            Path::new(trusted),
+        ),
+        [_, input, expected_dir] if input != "--business" => {
+            run_self(Path::new(input), Path::new(expected_dir))
+        }
+        _ => Err("usage: audit COMPILER.o64 EXPECTED_DIR | audit --business SOURCE GOAL PROGRAM.rs TRUSTED_PROGRAM.rs".into()),
+    }
 }
 
 // verus-boundary 11db8e8cc19045a83fe18a285a857e4edacce934292e7955a571ca7ee152ae03 将运行错误写入标准错误并以状态 1 退出，成功时正常返回进程。
