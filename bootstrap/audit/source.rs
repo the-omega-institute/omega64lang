@@ -6,6 +6,8 @@ pub const SOURCE_LIMIT: usize = 524_288;
 pub const VALUE_LIMIT: usize = 128;
 pub const CALL_LIMIT: usize = 128;
 pub const USER_FUNCTIONS: &str = "// o64 user functions\n";
+pub const REQUIRE_ROW: usize = PRIMITIVES.len();
+pub const SHOW_ROW: usize = REQUIRE_ROW + 1;
 
 pub const PRIMITIVES: [(&str, usize, usize); 28] = [
     ("plus", 2, 1),
@@ -176,8 +178,18 @@ enum Block {
     },
 }
 
-// verus-boundary 5315bb165739e49b380bc531bdcf48b3b54e274d1dd09261dec0c3273fef2643 将不超过 512 KiB 的 UTF-8 源码解码为有序函数图。保留原始字节偏移，按声明顺序分配槽位并验证函数、槽位和调用深度上限，要求末函数 main 无参数。
+// verus-boundary e57e8a6c5635ef35c7346b4159f719230fcd4b21c11dd8640b41b6d392f38f89 将不超过 512 KiB 的 UTF-8 源码解码为有序函数图。保留原始字节偏移，按声明顺序分配槽位并验证函数、槽位和调用深度上限，要求末函数 main 无参数。
 pub fn parse(bytes: &[u8]) -> Result<Vec<Function>> {
+    parse_profile(bytes, false)
+}
+
+// verus-boundary b185db83d3fef500b39ab1816102946cb779eacf75c1ec05d542ea7a1ae78d0c 选择机器前缀的解析入口。
+pub fn parse_machine(bytes: &[u8]) -> Result<Vec<Function>> {
+    parse_profile(bytes, true)
+}
+
+// verus-boundary e9049562f49ca2feeef65ad1fc1058cc2af593a1c078917bb0fb995e2958f1b3 将原始词流解码为有序函数图，检查选择的入口、函数槽和调用深度。
+fn parse_profile(bytes: &[u8], machine: bool) -> Result<Vec<Function>> {
     if bytes.len() > SOURCE_LIMIT {
         return Err("source exceeds 524288 bytes".into());
     }
@@ -193,6 +205,9 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Function>> {
         }
         let function_token = lexer.require()?;
         let function_name = name(function_token)?;
+        if machine && matches!(function_name, "require_row" | "show_row") {
+            return Err(at(function_token.pos, "reserved machine row effect"));
+        }
         if prior.contains_key(function_name) {
             return Err(at(function_token.pos, "duplicate function name"));
         }
@@ -202,16 +217,16 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Function>> {
             if token.word == "|" {
                 break vars.len();
             }
-            add_var(&mut vars, token)?;
+            add_var(&mut vars, token, machine)?;
         };
         loop {
             let token = lexer.require()?;
             if token.word == ":" {
                 break;
             }
-            add_var(&mut vars, token)?;
+            add_var(&mut vars, token, machine)?;
         }
-        let code = body(&mut lexer, &vars, &prior, &functions)?;
+        let code = body(&mut lexer, &vars, &prior, &functions, machine)?;
         let mut height = 1;
         for instruction in &code {
             if let Kind::Call(callee) = instruction.kind {
@@ -231,14 +246,18 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Function>> {
         });
         last_name = function_name;
     }
-    if last_name != "main" || functions.last().is_none_or(|main| main.args != 0) {
-        return Err("last function must be main with zero arguments".into());
+    let (entry, argc) = if machine { ("m_row", 5) } else { ("main", 0) };
+    if last_name != entry || functions.last().is_none_or(|main| main.args != argc) {
+        return Err(if machine { "last machine function must be m_row with five arguments" } else { "last function must be main with zero arguments" }.into());
     }
     Ok(functions)
 }
 
-// verus-boundary 248e98c29744a256ac0a87f72a43484106da71ac24620f3075e0a683bd078f16 把已校验的源码名字转换为当前函数的零基槽号，按出现顺序登记，拒绝重名和第 65 个槽位。
-fn add_var<'a>(vars: &mut BTreeMap<&'a str, usize>, token: Token<'a>) -> Result<()> {
+// verus-boundary 7ea826683c608e82f6939d41534deeaf8d8540fd02d25d2d90fcec2351a396eb 把已校验的源码名字转换为当前函数的零基槽号，按出现顺序登记，拒绝重名和第 65 个槽位。
+fn add_var<'a>(vars: &mut BTreeMap<&'a str, usize>, token: Token<'a>, machine: bool) -> Result<()> {
+    if machine && matches!(token.word, "require_row" | "show_row") {
+        return Err(at(token.pos, "reserved machine row effect"));
+    }
     if vars.len() == 64 || vars.insert(name(token)?, vars.len()).is_some() {
         return Err(at(token.pos, "duplicate variable or too many slots"));
     }
@@ -257,12 +276,13 @@ fn require_depth(pos: usize, depth: usize, expected: usize) -> Result<()> {
     }
 }
 
-// verus-boundary 2de5e01a83f41dd5accd44c13db419b0768b1dc819c40d1032c8b5ed90edfb88 将词解码为带源码偏移的 VM 指令，两种字面量均绑定原始载荷字节范围。Rust 解析控制流，Verus 栈规则检查入栈、出栈及边界深度。
+// verus-boundary 8408e5dca5552c58ba3b0e417928541f4a263375be443a916ef65ff0990c64da 将词解码为带源码偏移的 VM 指令，两种字面量均绑定原始载荷字节范围。Rust 解析控制流，Verus 栈规则检查入栈、出栈及边界深度。
 fn body(
     lexer: &mut Lexer<'_>,
     vars: &BTreeMap<&str, usize>,
     prior: &BTreeMap<&str, usize>,
     functions: &[Function],
+    machine: bool,
 ) -> Result<Vec<Instruction>> {
     let mut code = Vec::<Instruction>::new();
     let mut blocks = Vec::<Block>::new();
@@ -353,6 +373,8 @@ fn body(
                 require_depth(pos, depth, 1)?;
                 (Kind::Return, 1, 0)
             }
+            "require_row" if machine => (Kind::Op(REQUIRE_ROW), 2, 0),
+            "show_row" if machine => (Kind::Op(SHOW_ROW), 4, 0),
             _ if word.starts_with(['\x60', '@']) => (
                 Kind::Text {
                     start: pos + 1,
@@ -525,4 +547,64 @@ fn fixed(nodes: &mut String, rust: &mut String, live: bool, node: &str, line: &s
         rust.push_str(line);
         rust.push('\n');
     }
+}
+
+// verus-boundary c6898103c8de44de0638e82572a280fe0973619b1b6211c09ba9ecfb81a53b26 使用已解析函数头的原始偏移取回函数名。
+pub fn function_name<'a>(bytes: &'a [u8], function: &Function) -> Result<&'a str> {
+    let mut lexer = Lexer { bytes, pos: function.pos };
+    lexer.require()?;
+    Ok(lexer.require()?.word)
+}
+
+/// The row wrapper is an @ literal in the machine renderer.
+// verus-boundary 328498a4cc217ab539d5fc57cec2f0459d273df39156815375f0189ac329d55a 从 native.o64 的词流提取唯一的行包装字面量。
+pub fn machine_row(bytes: &[u8]) -> Result<&[u8]> {
+    let mut lexer = Lexer { bytes, pos: 0 };
+    let mut wrapper = None;
+    while let Some(token) = lexer.next()? {
+        if let Some(text) = token.word.strip_prefix('@').and_then(|s| s.strip_suffix('@')) {
+            let mut content = Lexer { bytes: text.as_bytes(), pos: 0 };
+            if content.next()?.is_some_and(|t| t.word == "fn")
+                && content.next()?.is_some_and(|t| t.word == "m_row")
+                && wrapper.replace(text.as_bytes()).is_some()
+            {
+                return Err(at(token.pos, "duplicate m_row literal"));
+            }
+        }
+    }
+    wrapper.ok_or_else(|| "no m_row literal in native.o64".into())
+}
+
+/// Check the declarations used by native.o64's stack-to-scalar templates.
+// verus-boundary ebd2bd6ac9a9f0cbf024863a5ace9a5eca3edbd48ef594b1711a97281d4cc10d 比较降级原语声明的名字、参数个数、结果个数及 Rust 表达式载荷。
+pub fn native_rules(bytes: &[u8], expected: &[(&str, &str, &str, &str)]) -> Result<()> {
+    let mut lexer = Lexer { bytes, pos: 0 };
+    let mut tokens = Vec::new();
+    while let Some(token) = lexer.next()? {
+        tokens.push(token);
+    }
+    for &(name, take, give, expression) in expected {
+        let mut found = false;
+        for row in tokens.windows(8) {
+            let [n, t, word, arity, results, expr, binding, drop] = row else {
+                unreachable!("windows of length eight");
+            };
+            if n.word != "n" || t.word != "t"
+                || word.word.strip_prefix('`').and_then(|s| s.strip_suffix('`')) != Some(name)
+                || binding.word != "binding" || drop.word != "drop"
+            {
+                continue;
+            }
+            if found || arity.word != take || results.word != give
+                || expr.word.strip_prefix('`').and_then(|s| s.strip_suffix('`')) != Some(expression)
+            {
+                return Err(at(word.pos, &format!("native template differs for {name}")));
+            }
+            found = true;
+        }
+        if !found {
+            return Err(format!("native template missing for {name}"));
+        }
+    }
+    Ok(())
 }

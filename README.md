@@ -36,6 +36,12 @@ Use `target/release/omega64-audit --business SOURCE GOAL PROGRAM.rs TRUSTED_PROG
 The receiver supplies the original graph, expected observations and a separately
 authenticated reference program. Its bytes before the canonical main function
 fix the permitted runtime. Never derive that trust decision from the candidate.
+The [machine audit](bootstrap/audit/machine.rs) independently parses
+the embedded predicates, machine procedures and row wrapper. It checks
+the native primitive templates and reconstructs the actual Rust prefix
+before comparing that prefix with the Verus module. The parser and
+re-encoder remain reviewed Rust. The division proof relates the checked
+word operations to all four generated division branches for every u64 input.
 The audit checks the complete Rust file, including row indices, original
 operand references, lexical form, entry and end. It checks resolved observations
 against the frozen word rules, referenced layouts and the Verus-verified

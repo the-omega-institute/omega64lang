@@ -571,3 +571,39 @@ fn a_nested_return_occupies_exactly_one_caller_slot() {
     assert_eq!(run.stats.peak_calls, 3);
     assert_eq!(run.stats.peak_combined, 4);
 }
+
+#[test]
+fn machine_validation_checks_operand_order_and_row_wrapper() {
+    let predicates = include_bytes!("../predicates.o64");
+    let machine = include_str!("../machine.o64");
+    let native = include_str!("../native.o64");
+    let target = super::business::proved_prefix().unwrap();
+    let check = |machine: &str, native: &str, target: &str| {
+        super::machine::validate(predicates, machine.as_bytes(), native.as_bytes(), target.as_bytes())
+    };
+    check(machine, native, &target).unwrap();
+
+    let rewired = machine.replace("x 1 minus y div return", "y 1 minus x div return");
+    assert_ne!(rewired, machine);
+    assert!(check(&rewired, native, &target)
+        .unwrap_err()
+        .contains("machine source -> native Rust prefix"));
+
+    let swapped = native.replace("`div` 2 1 `a/b`", "`div` 2 1 `b/a`");
+    assert_ne!(swapped, native);
+    assert!(check(machine, &swapped, &target)
+        .unwrap_err()
+        .contains("native template differs for div"));
+
+    let bypass = native.replace("op x y z m_valid index require_row", "1 index require_row");
+    assert_ne!(bypass, native);
+    assert!(check(machine, &bypass, &target)
+        .unwrap_err()
+        .contains("machine source -> native Rust prefix"));
+
+    let altered = target.replace("let a=s0;let b=s1;let s0=a/b;", "let a=s0;let b=s1;let s0=b/a;");
+    assert_ne!(altered, target);
+    assert!(check(machine, native, &altered)
+        .unwrap_err()
+        .contains("machine source -> native Rust prefix"));
+}

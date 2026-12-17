@@ -227,7 +227,9 @@ pub(super) fn bind_runtime(prefix: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-// verus-boundary 0531159c3744f555cf1489a756c967d077bdc9b2a4b0c7a37dfd119fd9448a1e 解析业务文件入口并对照证明源码，文件切分属于外部解析边界。
+// verus-boundary 30db545e7279978f6c1401893f819b560b90a2d539fa55f371214008629fdf00 切分实际业务入口，依次检查机器源码到 Rust 前缀及 Rust 前缀到证明模块的绑定。
 pub(super) fn audit_runtime(program: &[u8]) -> Result<(), String> {
-    bind_runtime(trusted_prefix(program)?)
+    let prefix = trusted_prefix(program)?;
+    super::machine::bind_machine(prefix)?;
+    bind_runtime(prefix)
 }

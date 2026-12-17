@@ -4,6 +4,8 @@
 mod business;
 #[path = "audit/k5.rs"]
 mod k5;
+#[path = "audit/machine.rs"]
+mod machine;
 #[path = "audit/replay.rs"]
 mod replay;
 #[path = "audit/source.rs"]
