@@ -28,8 +28,224 @@ pub const FUEL_FIXED: u64 = 164_811;
 pub const MACHINE_FUEL_BOUND: u64 = 13_517_623;
 pub const COMPILER_FUEL: u64 = 500_000_000;
 
+pub struct FrontLineVisits {
+    pub lines: usize,
+    pub line_end: usize,
+    pub parse: usize,
+    pub outer: usize,
+    pub inner: usize,
+    pub tokens: usize,
+    pub rows: usize,
+    pub first_bad_width: Option<usize>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(stop =>
+    requires start <= source.len(),
+    ensures
+        start <= stop <= source.len(),
+        stop == source.len() || source@[stop as int] == 10,
+        forall |i: int| start <= i < stop ==> source@[i] != 10,
+))]
+fn scan_line_end(source: &[u8], start: usize) -> usize {
+    let mut stop = start;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant start <= stop <= source.len(),
+            forall |i: int| start <= i < stop ==> source@[i] != 10,
+        decreases source.len() - stop,
+    ))]
+    while stop != source.len() && source[stop] != b'\n' {
+        stop += 1;
+    }
+    stop
+}
+
+struct FieldVisits {
+    outer: usize,
+    inner: usize,
+    tokens: usize,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (b == 32 || b == 9 || b == 10 || b == 13 || b == 12),
+))]
+fn field_space(b: u8) -> bool {
+    matches!(b, 32 | 9 | 10 | 13 | 12)
+}
+
+/// Ordinary parse calls fields_of with comments enabled. A fifth
+/// token stops the outer loop without another exit guard.
+#[cfg_attr(verus_keep_ghost, verus_spec(v =>
+    requires start <= end <= source.len(), source.len() <= 524288,
+    ensures
+        v.outer <= end - start + 1,
+        v.tokens <= 5,
+        v.tokens <= end - start,
+        v.inner <= end - start + v.tokens,
+))]
+fn scan_fields(source: &[u8], start: usize, end: usize) -> FieldVisits {
+    let mut i = start;
+    let mut outer = 0;
+    let mut inner = 0;
+    let mut tokens = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant_except_break start <= i <= end <= source.len(), source.len() <= 524288,
+            outer <= i - start, inner <= i - start + tokens,
+            tokens <= i - start, tokens < 5,
+        ensures outer <= end - start + 1, tokens <= end - start,
+            tokens <= 5, inner <= end - start + tokens,
+        decreases end - i,
+    ))]
+    loop {
+        outer += 1;
+        if i == end || source[i] == b'#' {
+            break;
+        }
+        if field_space(source[i]) {
+            i += 1;
+        } else {
+            #[cfg(verus_keep_ghost)]
+            let first = i;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant_except_break start <= first <= i <= end <= source.len(), source.len() <= 524288,
+                    first < end, source@[first as int] != 35,
+                    source@[first as int] != 32, source@[first as int] != 9,
+                    source@[first as int] != 10, source@[first as int] != 13,
+                    source@[first as int] != 12, inner <= i - start + tokens,
+                    tokens < 5, tokens <= first - start, outer <= first - start + 1,
+                ensures first < i <= end, inner <= i - start + tokens + 1,
+                decreases end - i,
+            ))]
+            loop {
+                inner += 1;
+                if i == end || field_space(source[i]) || source[i] == b'#' {
+                    break;
+                }
+                i += 1;
+            }
+            tokens += 1;
+            if tokens == 5 {
+                break;
+            }
+        }
+    }
+    FieldVisits { outer, inner, tokens }
+}
+
+/// Count physical-line and field-loop entries in bootstrap/front.o64.
+/// The totals describe a complete scan. A row error can halt it early.
+/// The line iterator can advance one past EOF after an unterminated line.
+#[cfg_attr(verus_keep_ghost, verus_spec(visits =>
+    requires source.len() <= 524288,
+    ensures
+        visits.lines == source_line_count(source@),
+        visits.lines <= source.len(),
+        visits.outer <= source.len() + visits.lines,
+        visits.inner <= source.len() + visits.tokens,
+        visits.tokens <= source.len(),
+        visits.rows <= visits.lines,
+        visits.first_bad_width.is_none() ==> visits.tokens == 4 * visits.rows,
+        visits.first_bad_width.is_none() ==> visits.inner <= source.len() + 4 * visits.rows,
+        visits.first_bad_width.is_some() ==> 1 <= visits.first_bad_width.unwrap() <= visits.lines,
+        visits.parse == visits.lines + 1,
+        visits.line_end == source.len() + final_eof_visit(source@),
+        visits.line_end <= source.len() + visits.lines,
+        forall |rows: nat| rows <= 4096 ==>
+            #[trigger] ordinary_fuel(source.len() as nat, visits.lines as nat, rows) <= 469972738,
+))]
+pub fn ordinary_front_line_visits(source: &[u8]) -> FrontLineVisits {
+    let len = source.len();
+    let mut cursor = 0;
+    let mut lines = 0;
+    let mut rows = 0;
+    let mut first_bad_width: Option<usize> = None;
+    let mut outer = 0;
+    let mut inner = 0;
+    let mut tokens = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            rows <= lines,
+            first_bad_width.is_none() ==> tokens == 4 * rows,
+            first_bad_width.is_some() ==> 1 <= first_bad_width.unwrap() <= lines,
+            outer <= cursor + lines, inner <= cursor + tokens, tokens <= cursor,
+            outer <= len + lines, inner <= len + tokens, tokens <= len,
+            cursor <= len + 1, lines <= cursor, lines <= len, len == source.len(),
+            cursor == 0 <==> lines == 0,
+            len <= 524288,
+            cursor == 0 || (cursor <= len && source@[cursor as int - 1] == 10)
+                || (cursor == len + 1 && len > 0 && source@[len as int - 1] != 10),
+            lines == line_feeds(source@, if cursor <= len { cursor as nat } else { len as nat })
+                + (if cursor > len { 1nat } else { 0nat }),
+        decreases if cursor < len { len - cursor } else { 0 },
+    ))]
+    while cursor < len {
+        let stop = scan_line_end(source, cursor);
+        let fields = scan_fields(source, cursor, stop);
+        outer += fields.outer;
+        inner += fields.inner;
+        tokens += fields.tokens;
+        if fields.tokens != 0 {
+            rows += 1;
+            if fields.tokens != 4 && first_bad_width.is_none() {
+                first_bad_width = Some(lines + 1);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            no_line_feeds(source@, cursor as nat, stop as nat);
+            if stop < len {
+                assert(line_feeds(source@, stop as nat + 1) == line_feeds(source@, stop as nat) + 1);
+            } else {
+                assert(source@[len as int - 1] != 10);
+            }
+        }
+        // Each line scan enters stop - cursor + 1 times, including its
+        // exit guard. Advancing by the same amount telescopes the sum.
+        cursor = stop + 1;
+        lines += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(cursor == len + final_eof_visit(source@));
+        assert forall |rows: nat| rows <= 4096 implies
+            #[trigger] ordinary_fuel(len as nat, lines as nat, rows) <= 469972738 by {
+            ordinary_fuel_fits(len as nat, lines as nat, rows);
+        }
+    }
+    FrontLineVisits {
+        lines, line_end: cursor, parse: lines + 1, outer, inner, tokens, rows, first_bad_width,
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
+
+spec fn line_feeds(source: Seq<u8>, end: nat) -> nat
+    decreases end,
+{
+    if end == 0 { 0 } else {
+        line_feeds(source, (end - 1) as nat) + if source[end - 1] == 10 { 1nat } else { 0nat }
+    }
+}
+
+pub open spec fn final_eof_visit(source: Seq<u8>) -> nat {
+    if source.len() > 0 && source[source.len() - 1] != 10 { 1 } else { 0 }
+}
+
+pub closed spec fn source_line_count(source: Seq<u8>) -> nat {
+    line_feeds(source, source.len()) + final_eof_visit(source)
+}
+
+proof fn no_line_feeds(source: Seq<u8>, start: nat, end: nat)
+    requires
+        start <= end <= source.len(),
+        forall |i: int| start <= i < end ==> source[i] != 10,
+    ensures line_feeds(source, end) == line_feeds(source, start),
+    decreases end,
+{
+    if start < end {
+        no_line_feeds(source, start, (end - 1) as nat);
+    }
+}
 
 proof fn decimal_bound(word: u64, digits: nat)
     requires 0 < digits, word < pow(10, digits),
@@ -206,6 +422,8 @@ proof fn euclid_fibonacci(a: u64, b: u64)
         lemma_div_is_ordered(b as int, a as int, b as int);
         assert(q >= 1);
         lemma_mul_inequality(1, q, b as int);
+        assert((a as int) == (b as int) * q + (r as int));
+        assert((b as int) * q == q * (b as int)) by(nonlinear_arith);
         assert((a as int) >= (b as int) + (r as int));
         euclid_fibonacci(b, r);
         fibonacci_next((divisions(b, r) + 1) as nat);
