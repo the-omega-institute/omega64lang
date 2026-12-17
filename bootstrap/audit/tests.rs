@@ -30,6 +30,38 @@ fn rejects_bad_control_and_slot_wiring() {
 }
 
 #[test]
+fn unreachable_control_keeps_nodes_and_elides_rust_statements() {
+    let input = b"fn main | : loop 1 if 0 return else 0 return end break end 9 ;";
+    let funcs = source::parse(input).unwrap();
+    let (rust, nodes) = source::render(&funcs, input, 4096).unwrap();
+    let rust = String::from_utf8(rust).unwrap();
+    let nodes = String::from_utf8(nodes).unwrap();
+    assert_eq!(rust.matches("return;").count(), 2);
+    assert!(!rust.contains("break;"));
+    assert!(!rust.contains("h.p(9)"));
+    assert!(nodes.lines().any(|line| line.ends_with(" break")));
+    assert!(nodes.lines().any(|line| line.ends_with(" push 9")));
+    assert!(source::parse(b"fn main | : 0 return 1 plus ;").is_err());
+}
+
+#[test]
+fn control_precedes_stack_fault_and_elides_unchosen_edges() {
+    use omega64lang_core::control::{call_frame, control_meter, next_pc, Control, Fault};
+
+    assert_eq!(control_meter(Control::If, 0, 0), (0, Some(Fault::Fuel)));
+    assert_eq!(control_meter(Control::If, 1, 0), (1, Some(Fault::Stack)));
+    assert_eq!(control_meter(Control::Return, 0, 1), (0, None));
+    assert_eq!(next_pc(2, 7, Some(5), false, false), Some(3));
+    assert_eq!(next_pc(2, 7, Some(5), true, false), Some(5));
+    assert_eq!(next_pc(5, 7, Some(2), true, true), Some(2));
+    assert_eq!(next_pc(2, 7, Some(7), false, false), None);
+    assert_eq!(next_pc(5, 7, Some(2), true, false), None);
+    assert_eq!(call_frame(2, 1, 2, 127, 0, 3), Some((1, 1)));
+    assert_eq!(call_frame(2, 1, 2, 128, 0, 3), None);
+    assert_eq!(call_frame(2, 2, 2, 1, 0, 3), None);
+}
+
+#[test]
 fn replay_requires_self_outputs_and_zero_return() {
     for (input, expected) in [
         (SELF, "replay -> program.rs"),

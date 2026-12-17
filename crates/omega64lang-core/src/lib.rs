@@ -10,6 +10,7 @@ pub mod execute;
 
 pub mod audit_rules;
 pub mod buffer_rules;
+pub mod control;
 pub mod business_graph;
 pub mod business_render;
 mod bounds;

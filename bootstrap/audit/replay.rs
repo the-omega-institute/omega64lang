@@ -1,12 +1,13 @@
 use super::k5::{self, Trace, Word};
 use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
 use super::ARTIFACT_LIMIT;
-use omega64lang_core::audit_rules::{call_prefix, charge_used, stack_matches, valid_handle};
+use omega64lang_core::audit_rules::{charge_used, valid_handle};
 use omega64lang_core::buffer_rules::{
     append_prefix, buffer_pop_meter, cut_cells, room_for_handle, slice_end, PopMeter,
     MEMORY_BYTES, WORD_BYTES,
 };
 use omega64lang_core::charge;
+use omega64lang_core::control::{argument_ticks, call_frame, control_meter, next_pc, Control, Fault};
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
@@ -121,50 +122,67 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary 0b3a9e5db75dec082bcf1bad841cb320b310694e698d8a46b8a5df4ea5390145 按解析所得的指令位置解释函数帧。Rust 负责参数槽、循环回边、break 和返回时的栈状态，字层分支值由 K5 证书对应。
+    // verus-boundary b2100a831d10388c99c866c851635daafbb6ff018989b8fde7fcad1a24b6ec32 按源码位置解释函数帧。Verus 规则检查参数 tick、控制目标和返回深度，K5 记录条件值，Rust 保持局部栈和槽。
     fn function(&mut self, id: usize, args: &[Word], depth: usize, prefix: usize) -> Result<Word> {
         if depth > 128 {
             return Err("call depth exceeds 128".into());
         }
         self.stats.peak_calls = self.stats.peak_calls.max(depth);
-        let function = &self.functions[id];
+        let function = self.functions.get(id).ok_or("invalid function index")?;
+        let (spent, all_args) = argument_ticks(self.fuel, args.len());
+        self.tick(spent)?;
+        if !all_args {
+            return Err("tick limit exceeded while entering function".into());
+        }
         let mut slots = [Word::default(); 64];
         slots[..args.len()].copy_from_slice(args);
         let mut stack = Vec::new();
-        self.tick(args.len())?;
 
         let mut pc = 0;
         loop {
-            let instruction = &function.code[pc];
+            let instruction = function.code.get(pc).ok_or("invalid instruction index")?;
             let next = pc + 1;
             self.stats.instructions += 1;
             let position =
                 |reason: String| format!("fn {id}, source byte {}: {reason}", instruction.pos);
+            let route = |target, jump, backward| {
+                next_pc(pc, function.code.len(), target, jump, backward)
+                    .ok_or_else(|| position("invalid control target".into()))
+            };
             pc = match instruction.kind {
                 Kind::If(destination) => {
-                    self.tick(1).map_err(position)?;
-                    if self.trace.condition(pop(&mut stack)?).map_err(position)? {
-                        next
-                    } else {
-                        destination
+                    let (spent, fault) = control_meter(Control::If, self.fuel, stack.len());
+                    self.tick(spent).map_err(position)?;
+                    match fault {
+                        Some(Fault::Fuel) => return Err(position("tick limit exceeded".into())),
+                        Some(Fault::Stack) => return Err(position("operand stack underflow".into())),
+                        None => {}
                     }
+                    let word = pop(&mut stack).map_err(position)?;
+                    let truth = self.trace.condition(word).map_err(position)?;
+                    route(Some(destination), !truth, false)?
                 }
-                Kind::Break(destination)
-                | Kind::Else(destination)
-                | Kind::End(Some(destination)) => destination,
-                Kind::End(None) => next,
+                Kind::Break(destination) | Kind::Else(destination) => {
+                    route(Some(destination), true, false)?
+                }
+                Kind::End(Some(destination)) => route(Some(destination), true, true)?,
+                Kind::End(None) => route(None, false, false)?,
                 Kind::Loop => {
-                    self.tick(1).map_err(position)?;
-                    next
+                    let (spent, fault) = control_meter(Control::Loop, self.fuel, stack.len());
+                    self.tick(spent).map_err(position)?;
+                    if fault.is_some() {
+                        return Err(position("tick limit exceeded".into()));
+                    }
+                    route(None, false, false)?
                 }
                 Kind::Return | Kind::Finish => {
-                    if !stack_matches(stack.len(), 1) {
+                    if control_meter(Control::Return, self.fuel, stack.len()).1.is_some() {
                         return Err(position(format!("return stack has {} words", stack.len())));
                     }
                     return pop(&mut stack);
                 }
                 kind => {
-                    self.step(kind, depth, prefix, &mut slots, &mut stack)
+                    self.step(kind, id, depth, prefix, &mut slots, &mut stack)
                         .map_err(position)?;
                     next
                 }
@@ -177,10 +195,11 @@ impl Interpreter<'_> {
         }
     }
 
-    // verus-boundary eafac121817d9a171fa6835aeb7b0b294a1740cf6986061319a9a9d511fb9322 分派取值、调用和原语。缓冲原语调用已证弹栈计费并按结果更新宿主栈，返回字的 tick 发生在原语状态写入后。
+    // verus-boundary 2ea8d1f68d2fa7569dc911247dbc36d811cba94c15b8e14a4c0f5a6d0bdd7a8b 分派取值、调用和原语。已证调用规则检查前序函数、实参区间和全局栈前缀，缓冲原语调用已证弹栈计费。Rust 更新宿主栈。
     fn step(
         &mut self,
         kind: Kind,
+        caller: usize,
         depth: usize,
         prefix: usize,
         slots: &mut [Word],
@@ -198,10 +217,9 @@ impl Interpreter<'_> {
                 Some(self.allocate(self.bytes[start..end].iter().copied().map(u64::from))?)
             }
             Kind::Call(callee) => {
-                let count = self.functions[callee].args;
-                let child = call_prefix(depth, prefix, stack.len(), count)
+                let count = self.functions.get(callee).ok_or("invalid callee")?.args;
+                let (base, child) = call_frame(caller, callee, count, depth, prefix, stack.len())
                     .ok_or("argument stack or call limit exceeded")?;
-                let base = child - prefix;
                 let result = self.function(callee, &stack[base..], depth + 1, child)?;
                 stack.truncate(base);
                 stack.push(result);
@@ -429,14 +447,14 @@ mod buffer_regressions {
             );
         }
         let mut stack = vec![1.into()];
-        let err = vm.step(Kind::Op(17), 1, 0, &mut [], &mut stack).unwrap_err();
+        let err = vm.step(Kind::Op(17), 0, 1, 0, &mut [], &mut stack).unwrap_err();
         assert_eq!(err, "tick limit exceeded");
         assert_eq!(vm.fuel, 0);
         assert!(stack.is_empty());
 
         let mut vm = machine(3, 1);
         let mut stack = vec![1.into()];
-        let err = vm.step(Kind::Op(17), 1, 0, &mut [], &mut stack).unwrap_err();
+        let err = vm.step(Kind::Op(17), 0, 1, 0, &mut [], &mut stack).unwrap_err();
         assert_eq!(err, "operand stack underflow");
         assert_eq!(vm.fuel, 0);
         assert!(stack.is_empty());
@@ -446,7 +464,7 @@ mod buffer_regressions {
     fn buffer_replay_range_and_return_tick_fail_in_order() {
         let mut vm = machine(4, 1);
         let mut stack = vec![1.into(), 1.into(), 1.into()];
-        let err = vm.step(Kind::Op(19), 1, 0, &mut [], &mut stack).unwrap_err();
+        let err = vm.step(Kind::Op(19), 0, 1, 0, &mut [], &mut stack).unwrap_err();
         assert_eq!(err, "tick limit exceeded");
         assert!(stack.is_empty());
         assert_eq!(vm.heap[3], [66]);

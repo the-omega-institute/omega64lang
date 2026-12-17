@@ -1,4 +1,5 @@
 use omega64lang_core::audit_rules::{identifier_byte, space, stack_after, stack_matches};
+use omega64lang_core::control::{close_reach, BlockKind, Reach};
 use std::collections::BTreeMap;
 
 pub const SOURCE_LIMIT: usize = 524_288;
@@ -405,7 +406,7 @@ fn body(
     }
 }
 
-// verus-boundary c1964749a40b4b01674dcd1c6aa41543073058ee5a26466d82ccb3354ba5ab20 按 v2 编码节点及从独立标记行开始的用户 Rust 区，倒序取参数并调用本地 run。字面量仅以十进制字节数组编码，每个独立产物检查长度。
+// verus-boundary c24ca0c0b2a1dc2c1ca023e612fae770b7dbe36eb28fc3c4941440869ec20be3 按 v2 编码完整节点表。根据结构化控制帧和已证闭块规则生成可达的用户 Rust，保留字面量载荷与参数顺序。
 pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     use std::fmt::Write as _;
 
@@ -423,44 +424,86 @@ pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u
         for slot in (0..*args).rev() {
             writeln!(rust, "r[{slot}]=h.take();").unwrap();
         }
+        let mut live = true;
+        let mut blocks = Vec::<Reach>::new();
         for &Instruction { pos, kind } in code {
             write!(nodes, "{pos} ").unwrap();
             match kind {
                 Kind::Push(word) => {
                     writeln!(nodes, "push {word}").unwrap();
-                    writeln!(rust, "h.p({word});").unwrap();
+                    if live {
+                        writeln!(rust, "h.p({word});").unwrap();
+                    }
                 }
                 Kind::Get(slot) => {
                     writeln!(nodes, "get {slot}").unwrap();
-                    writeln!(rust, "h.p(r[{slot}]);").unwrap();
+                    if live {
+                        writeln!(rust, "h.p(r[{slot}]);").unwrap();
+                    }
                 }
                 Kind::Set(slot) => {
                     writeln!(nodes, "set {slot}").unwrap();
-                    writeln!(rust, "r[{slot}]=h.take();").unwrap();
+                    if live {
+                        writeln!(rust, "r[{slot}]=h.take();").unwrap();
+                    }
                 }
                 Kind::Call(callee) => {
                     writeln!(nodes, "call {callee}").unwrap();
-                    writeln!(rust, "f{callee}(h);").unwrap();
+                    if live {
+                        writeln!(rust, "f{callee}(h);").unwrap();
+                    }
                 }
                 Kind::Op(op) => {
                     writeln!(nodes, "op {op}").unwrap();
-                    writeln!(rust, "h.op({op});").unwrap();
+                    if live {
+                        writeln!(rust, "h.op({op});").unwrap();
+                    }
                 }
                 Kind::Text { start, end } => {
                     writeln!(nodes, "text {}", end - start).unwrap();
-                    rust.push_str("h.text(&[");
-                    for byte in &bytes[start..end] {
-                        write!(rust, "{byte},").unwrap();
+                    if live {
+                        rust.push_str("h.text(&[");
+                        for byte in &bytes[start..end] {
+                            write!(rust, "{byte},").unwrap();
+                        }
+                        rust.push_str("]);\n");
                     }
-                    rust.push_str("]);\n");
                 }
-                Kind::If(_) => fixed(&mut nodes, &mut rust, "if", "if h.take()!=0{"),
-                Kind::Else(_) => fixed(&mut nodes, &mut rust, "else", "}else{"),
-                Kind::End(_) => fixed(&mut nodes, &mut rust, "end", "}"),
-                Kind::Loop => fixed(&mut nodes, &mut rust, "loop", "loop{h.tick();"),
-                Kind::Break(_) => fixed(&mut nodes, &mut rust, "break", "break;"),
-                Kind::Return => fixed(&mut nodes, &mut rust, "return", "return;"),
-                Kind::Finish => fixed(&mut nodes, &mut rust, ";", "}"),
+                Kind::If(_) | Kind::Loop => {
+                    let (kind, token, line) = if matches!(kind, Kind::Loop) {
+                        (BlockKind::Loop, "loop", "loop{h.tick();")
+                    } else {
+                        (BlockKind::If, "if", "if h.take()!=0{")
+                    };
+                    blocks.push(Reach { kind, entry: live, fallthrough: false });
+                    fixed(&mut nodes, &mut rust, live, token, line);
+                }
+                Kind::Else(_) => {
+                    let block = blocks.last_mut().ok_or_else(|| at(pos, "missing if frame"))?;
+                    block.kind = BlockKind::Else;
+                    block.fallthrough = live;
+                    live = block.entry;
+                    fixed(&mut nodes, &mut rust, live, "else", "}else{");
+                }
+                Kind::End(_) => {
+                    let block = blocks.pop().ok_or_else(|| at(pos, "missing control frame"))?;
+                    fixed(&mut nodes, &mut rust, block.entry, "end", "}");
+                    live = close_reach(block, live);
+                }
+                Kind::Break(_) => {
+                    if live {
+                        let inner = blocks.iter_mut().rev().find(|block| block.kind == BlockKind::Loop)
+                            .ok_or_else(|| at(pos, "missing loop frame"))?;
+                        inner.fallthrough = true;
+                    }
+                    fixed(&mut nodes, &mut rust, live, "break", "break;");
+                    live = false;
+                }
+                Kind::Return => {
+                    fixed(&mut nodes, &mut rust, live, "return", "return;");
+                    live = false;
+                }
+                Kind::Finish => fixed(&mut nodes, &mut rust, true, ";", "}"),
             }
             if rust.len() > limit || nodes.len() > limit {
                 return Err("canonical output exceeds artifact size limit".into());
@@ -474,10 +517,12 @@ pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u
     Ok((rust.into_bytes(), nodes.into_bytes()))
 }
 
-// verus-boundary f57e6cca8446d5b62bc1cb973cca3188823db23f0e963733726f12a8757b2d55 把固定指令的节点标签和 Rust 文本分别追加到各自产物，各补一个 LF。
-fn fixed(nodes: &mut String, rust: &mut String, node: &str, line: &str) {
+// verus-boundary 4ff43d7d70e031a7d309a1973dfee8928f4763b5f16be42bf15044251a63bb18 将固定指令总是写入节点表，按可达标记写入 Rust 文本。
+fn fixed(nodes: &mut String, rust: &mut String, live: bool, node: &str, line: &str) {
     nodes.push_str(node);
     nodes.push('\n');
-    rust.push_str(line);
-    rust.push('\n');
+    if live {
+        rust.push_str(line);
+        rust.push('\n');
+    }
 }
