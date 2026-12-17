@@ -792,20 +792,23 @@ fn sel_statement spec proof name hyp goal | :
   0
 ;
 
-fn sel_row_claim name goal rows row symbol | base op refs x y z out w index zero_pair one_pair close opening :
+fn sel_row_name name rows row | base :
   row 11 times >base
-  rows base get >op
-  rows base 1 plus get >refs
+  name 0 cut
+  name `row` row `op` rows base get sel_tag drop
+  name `ref` cat name rows base 1 plus get num
+  name 120 push name rows base 2 plus get num
+  name 121 push name rows base 3 plus get num
+  name 122 push name rows base 4 plus get num
+  0
+;
+
+fn sel_row_claim name goal rows row symbol | base x y out w index zero_pair one_pair close opening :
+  row 11 times >base
   rows base 2 plus get >x
   rows base 3 plus get >y
-  rows base 4 plus get >z
   rows base 8 plus get >out
-  name 0 cut
-  name `row` row `op` op sel_tag drop
-  name `ref` cat name refs num
-  name 120 push name x num
-  name 121 push name y num
-  name 122 push name z num
+  name rows row sel_row_name drop
   goal 0 cut
   goal `$ board` cat
   ` ok bad` >zero_pair
@@ -833,6 +836,74 @@ fn sel_row_claim name goal rows row symbol | base op refs x y z out w index zero
   end
   goal ` $` cat
   0
+;
+
+fn sel_arithmetic_graph rows | at op :
+  loop
+    at rows len eq if 1 return end
+    rows at get >op
+    op 22 eq op 24 eq or op 32 eq or not if 0 return end
+    at 11 plus >at
+  end 0
+;
+
+fn sel_ok_board | hyp i atom :
+  `$ board` >hyp
+  ` ok` >atom
+  loop
+    i 64 eq if break end hyp atom cat i 1 plus >i
+  end
+  hyp ` $` cat hyp
+;
+
+# Emit one compact theorem per board. Source slots stay in the theorem stem.
+# The receiver resolves each edge from earlier checked rows independently.
+fn sel_column_proofs rows spec proof | at row op x y w a b carry next parity bit
+    k kind name stem hyp witness sound syntax out :
+  sel_ok_board >hyp
+  buf >name buf >witness buf >sound buf >syntax
+  syntax `$ board` push syntax ` ( sum` push
+  syntax ` ( add` push syntax ` ( sub` push
+  syntax ` ok bad )` push syntax ` bad ok )` push
+  syntax ` ok bad bad bad )` push syntax ` bad ok bad bad )` push
+  syntax ` bad bad ok bad )` push syntax ` bad bad bad ok )` push
+  syntax ` $` push syntax `_witness` push syntax `_sound` push syntax `'h;` push
+  loop
+    at rows len eq if break end
+    rows at get >op
+    rows at 5 plus get >x rows at 6 plus get >y
+    op 32 eq if x >y 0 >x end
+    op 22 eq not >kind
+    rows at 8 plus get >out
+    witness 0 cut sound 0 cut
+    witness syntax 0 get cat sound syntax 0 get cat
+    0 >w 0 >carry
+    loop
+      w 64 eq if break end
+      x w sel_bit >a y w sel_bit >b
+      a b xor >parity parity carry xor >bit
+      kind if
+        a 1 xor b meet parity 1 xor carry meet or >next
+      else
+        a b meet parity carry meet or >next
+      end
+      bit out w sel_bit eq not if
+        `arithmetic column disagrees on line ` rows at 10 plus get sel_error drop
+      end
+      a 2 shl b 1 shl or carry or >k
+      witness syntax 1 get cat witness k 3 sel_digits drop witness syntax 4 bit plus get cat
+      sound syntax 2 kind plus get cat sound k 3 sel_digits drop
+      sound syntax 6 bit 2 times plus next plus get cat
+      next >carry w 1 plus >w
+    end
+    witness syntax 10 get cat sound syntax 10 get cat
+    name rows row sel_row_name drop name len >stem
+    name syntax 11 get cat spec proof name hyp witness sel_statement drop
+    proof syntax 13 get output_line drop
+    name stem cut name syntax 12 get cat spec proof name hyp sound sel_statement drop
+    proof syntax 13 get output_line drop
+    row 1 plus >row at 11 plus >at
+  end 0
 ;
 
 fn selectors rows spec proof | count live inline claims work i j base refs op symbol bytes x from hyp
@@ -906,16 +977,7 @@ fn selectors rows spec proof | count live inline claims work i j base refs op sy
   live 0 cut work 0 cut
   proof 0 cut
   proof spec cat
-  buf >hyp
-  hyp `$ board` cat
-  ` ok` >term
-  0 >i
-  loop
-    i 64 eq if break end
-    hyp term cat
-    i 1 plus >i
-  end
-  hyp ` $` cat
+  sel_ok_board >hyp
   0 >i
   `'h;` >term
   buf >name buf >goal

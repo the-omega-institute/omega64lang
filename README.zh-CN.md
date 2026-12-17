@@ -70,6 +70,24 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 
 ## MM0 具体计算
 
+## 只含加、减和取负的程序
+
+用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0)
+编译只含 `plus`、`minus`、`neg` 的程序。普通入口和 `--selectors` 都走这条路径。
+输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
+用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
+
+每行生成结果位和结果连同进借位两条定理。例如 `row2op22ref3x0y1z0` 表示第 2 行加法，
+引用掩码为 3，原始槽为 0、1、0，前两个槽引用前行。取负的名称保留原操作数，
+计算列写成零减该数。从最低位起，第一列进借位为零，后续各列接上一列的输出。
+前行引用只传递已求出的操作数，不复制前行证明。
+
+编译器仅按长度排除明显错误的前缀。接收方须用独立选定的创世规格核对完整前缀和 MM0B，
+并由原始图核对定理名、各处引用和所有列。把引用替换为同值字面量后，另一份题目也可能有合法证明。
+[迁移议题](https://github.com/the-omega-institute/omega64lang/issues/56) 继续跟踪全图验证、自举审计和其余操作。
+
+## 其他程序
+
 用 `target/release/omega64lang-cli --selectors INPUT ../omega64mm0/spec/selectors.mm0 NEW_DIR`
 从同一批节点生成 program.rs、接线、原生证书和选择器 MM0、MM1。用固定内核提交
 [beb2596](https://github.com/the-omega-institute/omega64mm0/tree/beb259655fe3ecd7259184fc938723ee43d8bd7c)
@@ -80,9 +98,8 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 掩码与移位距离可引用前行。MM0 同列核验结果位和进借位，Rust 另行重建并绑定每步。两份文本各限 16 MiB。
 不支持的输入直接失败。完整原生闭合验收仍使用下面的原始路径。该提交仅供候选联调。
 
-当加减法左端引用另一条加减法且右端为字面量时，编译器在 MM1 中分步证明进借位。
-MM0 声明保持不变。MAX 加 1 后将结果减 1 的两行样例生成 2,892,499 字节的 MM1。
-更长的依赖链仍需单独验证资源上限。
+混合程序中，当加减法左端引用另一条加减法且右端为字面量时，编译器在 MM1 中分步证明进借位。
+MM0 声明保持不变。混合依赖链仍需单独验证资源上限。
 
 [English](README.md) · [示例](tests/example.o64) · [模板命令](.chrono-harness/USAGE.md)
 
@@ -94,7 +111,7 @@ target/release/omega64lang-cli tests/example.o64 ../omega64mm0/spec/genesis.mm0 
 
 每行一条指令，助记符后跟三个操作数。支持十进制、0x 十六进制和从零编号的前行引用，例如 `$0`。井号开始注释。程序限制 512 KiB 和 4096 条指令。输出目录必须尚不存在，失败时不使用任何残留产物。
 
-编译器一次解析所有节点。输入不可为空。空白、注释、前导零和同值十六进制字面量不影响原生证书。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/beb259655fe3ecd7259184fc938723ee43d8bd7c/spec/judgments.md#primitive-relations)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，五份产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
+编译器一次解析所有节点。输入不可为空。空白、注释、前导零和同值十六进制字面量不影响原生证书。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/beb259655fe3ecd7259184fc938723ee43d8bd7c/spec/judgments.md#primitive-relations)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，所有产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
 
 ## 有序轨迹
 
@@ -126,7 +143,7 @@ and、or、xor 的两个引用须同类，移位量引用须为普通字。位�
 
 §38.25 两条证明的位序由 plane 的掩码和目标决定。使用[科研输入](https://github.com/the-omega-institute/omega64mmX/blob/43c9d12b2af7cff258fe6f255b4e5e7f678b370e/tests/ch38.o64)时，59 行和 74 行必须是同一张单点表，72 行还有 21。
 
-`program.o64p` 为 K1 小端闭合证书，保留原始接线并给出输出变化掩码。将独立给出的源码和目标连同 program.mm0、program.o64p 送入内核的 --closed 入口。MM0、MM1 仍只给出带假设的转换。生成的 program.rs 使用 [machine](bootstrap/machine.o64) 编译出的运算，可用 Rust 2021 单文件编译，不需要内核库。每行输出操作、三个实参和结果，核对时按顺序对照节点表的第 3 和第 9 到 12 列。
+含有其他指令的程序仍生成 `program.o64p`，它是 K1 小端闭合证书，保留原始接线并给出输出变化掩码。将独立给出的源码和目标连同 program.mm0、program.o64p 送入内核的 --closed 入口。MM0、MM1 仍只给出带假设的转换。生成的 program.rs 使用 [machine](bootstrap/machine.o64) 编译出的运算，可用 Rust 2021 单文件编译，不需要内核库。每行输出操作、三个实参和结果，核对时按顺序对照节点表的第 3 和第 9 到 12 列。
 
 ## 执行核对
 

@@ -70,28 +70,38 @@ fn clock_steps nodes a b | r :
     b >a r >b
   end 0
 ;
-fn render src prefix names | rows views nodes words rust spec proof at i name k normal paired :
+fn render src prefix names | rows views nodes words rust spec proof at i name k normal paired columns :
   src names parse >rows view_names >views
+  mode 2 eq not rows sel_arithmetic_graph meet >columns
+  # The receiver checks every genesis byte against the pinned MM0 library.
+  columns 2 len 25993 eq not meet if `arithmetic requires the MM0 column genesis` fail end
   buf >nodes buf >words buf >rust rust 1 machine drop rust `fn main(){` output_line drop
-  words 72057805753038415 little drop words rows len 11 div little drop
+  columns not if
+    words 72057805753038415 little drop words rows len 11 div little drop
+  end
   loop at rows len eq if break end
     at 11 div >i names rows at get 1 minus get >name
     nodes i num nodes rows at 10 plus get append_word drop nodes 32 push nodes name cat
     nodes 32 push nodes views rows at 9 plus get get cat
     0 >k loop k 9 eq if break end
-      k 5 lt if words rows at k plus get little drop end
+      columns not k 5 lt meet if words rows at k plus get little drop end
       k if nodes rows at k plus get append_word drop end
       k 1 plus >k
     end
     rows at get 14 eq if
       nodes rows at 5 plus get rows at 6 plus get clock_steps drop
     end nodes nl drop
-    words rows at 5 plus get rows at 8 plus get xor little drop
+    columns not if words rows at 5 plus get rows at 8 plus get xor little drop end
     rust i name rows at rust_row drop at 11 plus >at
   end
   rust `}` output_line drop
-  prefix `.rs` rust publish drop prefix `.nodes` nodes publish drop prefix `.o64p` words publish drop
+  prefix `.rs` rust publish drop prefix `.nodes` nodes publish drop
+  columns not if prefix `.o64p` words publish drop end
   4 >spec spec 2 cat 5 >proof proof 2 cat
+  columns if
+    rows spec proof sel_column_proofs drop
+    prefix `.mm0` spec publish drop prefix `.mm1` proof publish drop 0 return
+  end
   mode 1 eq if
     rows spec proof selectors drop
     prefix `.mm0` spec publish drop
