@@ -1,0 +1,372 @@
+//! Resource bounds for the ordinary business graph renderer.
+use vstd::arithmetic::div_mod::{
+    lemma_div_by_self, lemma_div_is_ordered, lemma_fundamental_div_mod, lemma_mod_bound,
+    lemma_small_mod,
+};
+use vstd::arithmetic::mul::lemma_mul_inequality;
+use vstd::arithmetic::power::{lemma_pow1, pow};
+use vstd::arithmetic::power2::{lemma_pow2_strictly_increases, lemma_pow2_unfold, pow2};
+use vstd::prelude::*;
+
+use crate::business_graph::{Operand, Statement};
+use crate::business_render::{decimal, entries, operand_bytes, statement_body, statement_bytes};
+use crate::native_k5::{divisions, Goal};
+
+verus! {
+
+proof fn decimal_bound(word: u64, digits: nat)
+    requires 0 < digits, word < pow(10, digits),
+    ensures decimal(word).len() <= digits,
+    decreases digits,
+{
+    reveal(pow);
+    if word >= 10 {
+        let q = word / 10;
+        let previous = (digits - 1) as nat;
+        lemma_pow1(10);
+        lemma_fundamental_div_mod(word as int, 10);
+        lemma_mod_bound(word as int, 10);
+        assert(digits > 1);
+        assert(q < pow(10, previous));
+        decimal_bound(q, previous);
+    }
+}
+
+proof fn decimal_word(word: u64)
+    ensures decimal(word).len() <= 20,
+{
+    assert(pow(10, 20) == 100000000000000000000int) by(compute_only);
+    decimal_bound(word, 20);
+}
+
+// This recurrence counts space plus decimal for every remainder appended by
+// render.o64::clock_steps. It includes the final zero.
+pub open spec fn clock_bytes(a: u64, b: u64) -> nat
+    decreases b,
+{
+    if b == 0 {
+        0
+    } else {
+        let r = (a % b) as u64;
+        1 + decimal(r).len() + clock_bytes(b, r)
+    }
+}
+
+proof fn two_steps_halve(b: u64, r: u64)
+    requires 0 < r < b,
+    ensures 2 * ((b % r) as int) < b,
+{
+    lemma_mod_bound(b as int, r as int);
+    if 2 * (r as int) > b {
+        let s = (b - r) as nat;
+        lemma_small_mod(s, r as nat);
+        lemma_fundamental_div_mod(b as int, r as int);
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod(
+            b as int, r as int, 1, s as int,
+        );
+    }
+}
+
+spec fn clock_allowance(bits: nat) -> int {
+    if bits <= 32 { 22 * (bits as int) } else { 704 + 42 * ((bits as int) - 32) }
+}
+
+proof fn clock_bound(a: u64, b: u64, bits: nat)
+    requires bits <= 64, b < pow2(bits),
+    ensures divisions(a, b) <= 2 * bits, clock_bytes(a, b) <= clock_allowance(bits),
+    decreases bits,
+{
+    reveal_with_fuel(clock_bytes, 3);
+    reveal_with_fuel(divisions, 3);
+    if b > 0 {
+        assert(pow2(0) == 1) by(compute_only);
+        assert(bits > 0);
+        let prev = (bits - 1) as nat;
+        lemma_pow2_unfold(bits);
+        let r = (a % b) as u64;
+        lemma_mod_bound(a as int, b as int);
+        let width: int = if bits <= 32 { 10 } else { 20 };
+        if bits <= 32 {
+            if bits < 32 {
+                lemma_pow2_strictly_increases(bits, 32);
+            }
+            assert(pow2(32) == 4294967296int) by(compute_only);
+            assert(pow(10, 10) == 10000000000int) by(compute_only);
+            decimal_bound(r, 10);
+        } else {
+            decimal_word(r);
+        }
+        assert(decimal(r).len() <= width);
+        assert(clock_allowance(bits) == clock_allowance(prev) + 2 * (width + 1));
+        if r > 0 {
+            let s = (b % r) as u64;
+            two_steps_halve(b, r);
+            lemma_mod_bound(b as int, r as int);
+            if bits <= 32 {
+                decimal_bound(s, 10);
+            } else {
+                decimal_word(s);
+            }
+            assert(decimal(s).len() <= width);
+            assert(s < pow2(prev));
+            clock_bound(r, s, prev);
+        }
+    }
+}
+
+pub proof fn ordinary_clock_bound(a: u64, b: u64)
+    ensures divisions(a, b) <= 92, clock_bytes(a, b) <= 2048,
+{
+    assert(pow2(64) == 18446744073709551616int) by(compute_only);
+    clock_bound(a, b, 64);
+    ordered_clock_bound(a, b);
+}
+
+pub proof fn ordinary_clock_attains_bound()
+    ensures divisions(7540113804746346429, 12200160415121876738) == 92,
+{
+    assert(divisions(7540113804746346429, 12200160415121876738) == 92)
+        by(compute_only);
+}
+
+spec fn fibonacci_pair(index: nat) -> (nat, nat)
+    decreases index,
+{
+    if index == 0 {
+        (0, 1)
+    } else {
+        let (a, b) = fibonacci_pair((index - 1) as nat);
+        (b, a + b)
+    }
+}
+
+spec fn fibonacci(index: nat) -> nat {
+    fibonacci_pair(index).0
+}
+
+proof fn fibonacci_next(index: nat)
+    ensures
+        fibonacci(index) <= fibonacci(index + 1),
+        fibonacci(index + 2) == fibonacci(index + 1) + fibonacci(index),
+    decreases index,
+{
+    reveal_with_fuel(fibonacci_pair, 3);
+    if index > 0 {
+        fibonacci_next((index - 1) as nat);
+    }
+}
+
+proof fn fibonacci_monotone(low: nat, high: nat)
+    requires low <= high,
+    ensures fibonacci(low) <= fibonacci(high),
+    decreases high,
+{
+    if low < high {
+        fibonacci_monotone(low, (high - 1) as nat);
+        fibonacci_next((high - 1) as nat);
+    }
+}
+
+// Positive quotients imply that each preceding dividend is at least
+// the sum of the two following positive entries. The last pair is at least
+// (2, 1) when the initial pair is strictly ordered.
+proof fn euclid_fibonacci(a: u64, b: u64)
+    requires 0 < b < a,
+    ensures divisions(a, b) >= 1,
+        fibonacci((divisions(a, b) + 2) as nat) <= a,
+        fibonacci((divisions(a, b) + 1) as nat) <= b,
+    decreases b,
+{
+    reveal_with_fuel(divisions, 2);
+    let r = (a % b) as u64;
+    lemma_mod_bound(a as int, b as int);
+    if r == 0 {
+        assert(fibonacci(2) == 1 && fibonacci(3) == 2) by(compute_only);
+    } else {
+        let q = (a as int) / (b as int);
+        lemma_fundamental_div_mod(a as int, b as int);
+        lemma_div_by_self(b as int);
+        lemma_div_is_ordered(b as int, a as int, b as int);
+        assert(q >= 1);
+        lemma_mul_inequality(1, q, b as int);
+        assert((a as int) >= (b as int) + (r as int));
+        euclid_fibonacci(b, r);
+        fibonacci_next((divisions(b, r) + 1) as nat);
+    }
+}
+
+proof fn ordered_clock_bound(a: u64, b: u64)
+    ensures divisions(a, b) <= 92,
+{
+    reveal_with_fuel(divisions, 2);
+    assert(fibonacci(94) == 19740274219868223167nat) by(compute_only);
+    if 0 < b < a {
+        euclid_fibonacci(a, b);
+        if divisions(a, b) >= 92 {
+            fibonacci_monotone(94, (divisions(a, b) + 2) as nat);
+        }
+    } else if 0 < a < b {
+        lemma_small_mod(a as nat, b as nat);
+        euclid_fibonacci(b, a);
+        if divisions(b, a) >= 92 {
+            fibonacci_monotone(94, (divisions(b, a) + 2) as nat);
+        }
+    } else if b > 0 {
+        assert(a == b || a == 0);
+        assert(a % b == 0) by(bit_vector) requires b > 0, a == b || a == 0;
+    }
+}
+
+proof fn operand_bound(arg: Operand)
+    ensures operand_bytes(arg).len() <= 23,
+{
+    match arg {
+        Operand::Literal(word) => decimal_word(word),
+        Operand::Prior(row) => decimal_word(row),
+    }
+}
+
+proof fn statement_bound(row: Statement, name: Seq<u8>)
+    requires 0 <= row.dest < 4096, row.op <= 33, name.len() <= 9,
+    ensures statement_bytes(row, name).len() <= 110,
+{
+    assert(pow(10, 4) == 10000int) by(compute_only);
+    assert(pow(10, 2) == 100int) by(compute_only);
+    decimal_bound(row.dest as u64, 4);
+    decimal_bound(row.op, 2);
+    operand_bound(row.x);
+    operand_bound(row.y);
+    operand_bound(row.z);
+}
+
+pub open spec fn ordinal_and_name_bounds(rows: Seq<Statement>, names: Seq<Seq<u8>>) -> bool {
+    &&& rows.len() <= 4096
+    &&& forall |i: int| 0 <= i < rows.len() ==> {
+            &&& (#[trigger] rows[i]).dest == i
+            &&& 1 <= rows[i].op <= 33
+            &&& rows[i].op <= names.len()
+            &&& names[rows[i].op as int - 1].len() <= 9
+    }
+}
+
+proof fn entries_bound(rows: Seq<Statement>, names: Seq<Seq<u8>>, count: nat)
+    requires count <= rows.len(), ordinal_and_name_bounds(rows, names),
+    ensures entries(rows, names, count).len() <= 11 + 110 * count,
+    decreases count,
+{
+    if count > 0 {
+        let row = rows[count - 1];
+        statement_bound(row, names[row.op as int - 1]);
+        entries_bound(rows, names, (count - 1) as nat);
+    }
+}
+
+pub proof fn ordinary_body_bound(rows: Seq<Statement>, names: Seq<Seq<u8>>)
+    requires ordinal_and_name_bounds(rows, names),
+    ensures statement_body(rows, names).len() <= 13 + 110 * rows.len(),
+{
+    entries_bound(rows, names, rows.len());
+}
+
+// render.o64::term writes two opening bytes, 64 groups, then "nil )"
+// and 64 closing pairs. conditional writes four normal terms in obs.
+pub open spec fn term_bound(paired: bool) -> int {
+    if paired { 2int + 64 * 6 + 5 + 64 * 2 } else { 2int + 64 * 5 + 5 + 64 * 2 }
+}
+
+pub open spec fn conditional_row_bound(proof_file: bool) -> int {
+    let obs = 10 + 4 * term_bound(false) + 4;
+    let frame: int = if proof_file { 15int + 4 + 5 + 5 + 9 } else { 11int + 4 + 2 + 5 + 4 };
+    frame + 2 * obs + term_bound(false) + term_bound(true)
+}
+
+// program.nodes has four short fields, refs, seven word fields, eleven
+// separators, and a newline before accounting for clock_bytes.
+pub open spec fn node_row_bound() -> int { 4int + 6 + 9 + 8 + 1 + 7 * 20 + 11 + 1 }
+
+pub open spec fn ordinary_package_bound(rows: nat, table: nat, runtime: nat) -> int {
+    2 * table + runtime + 13 + 16
+        + rows * (conditional_row_bound(false) + conditional_row_bound(true)
+            + 110 + node_row_bound() + 2048 + 48)
+}
+
+pub open spec fn clocks_wire_bytes(goals: Seq<Goal>, count: nat) -> nat
+    decreases count,
+{
+    if count == 0 {
+        0
+    } else {
+        let g = goals[count - 1];
+        let extra = if g.op == 14 { clock_bytes(g.x, g.y) } else { 0 };
+        clocks_wire_bytes(goals, (count - 1) as nat) + extra
+    }
+}
+
+pub proof fn clocks_wire_bound(goals: Seq<Goal>, count: nat)
+    requires count <= goals.len(),
+    ensures clocks_wire_bytes(goals, count) <= 2048 * count,
+    decreases count,
+{
+    if count > 0 {
+        let g = goals[count - 1];
+        if g.op == 14 {
+            ordinary_clock_bound(g.x, g.y);
+        }
+        clocks_wire_bound(goals, (count - 1) as nat);
+    }
+}
+
+pub proof fn ordinary_package_fits(rows: nat, table: nat, runtime: nat)
+    requires rows <= 4096, table <= 524288, runtime <= 32768,
+    ensures
+        conditional_row_bound(false) == 4668,
+        conditional_row_bound(true) == 4680,
+        node_row_bound() == 180,
+        ordinary_package_bound(rows, table, runtime) <= 49143837,
+        ordinary_package_bound(rows, table, runtime) < 50331648,
+{
+    assert(conditional_row_bound(false) + conditional_row_bound(true)
+        + 110 + node_row_bound() + 2048 + 48 == 11734);
+    assert(ordinary_package_bound(rows, table, runtime)
+        == 2 * table + runtime + 29 + 11734 * rows);
+}
+
+/// Debit of the five files under the field and framing counts of render.o64.
+pub proof fn ordinary_artifact_debit(
+    rows: Seq<Statement>, names: Seq<Seq<u8>>, goals: Seq<Goal>,
+    table: nat, runtime: nat,
+)
+    requires
+        ordinal_and_name_bounds(rows, names),
+        rows.len() == goals.len(),
+        table <= 524288,
+        runtime <= 32768,
+    ensures
+        2 * table + runtime + statement_body(rows, names).len() + 16
+            + rows.len() * (conditional_row_bound(false) + conditional_row_bound(true)
+                + node_row_bound() + 48)
+            + clocks_wire_bytes(goals, goals.len()) < 50331648,
+{
+    ordinary_body_bound(rows, names);
+    clocks_wire_bound(goals, goals.len());
+    ordinary_package_fits(rows.len(), table, runtime);
+    let count = rows.len() as int;
+    assert(conditional_row_bound(false) + conditional_row_bound(true) + node_row_bound() + 48
+        == 9576);
+    assert(ordinary_package_bound(rows.len(), table, runtime)
+        == 2 * table + runtime + 29 + 11734 * count);
+}
+
+/// On a successful parse, fields_of allocates one buffer per physical line
+/// and four slices per row. The other input-dependent handle counts are
+/// seven for parse_row, up to seven for rust_row, and 11 + 12 for conditional.
+/// Fixed runtime, opcode table and output setup belong to fixed_handles.
+pub proof fn ordinary_handles_fit(
+    source_bytes: nat, lines: nat, rows: nat, fixed_handles: nat,
+)
+    requires lines <= source_bytes <= 524288, rows <= 4096, fixed_handles <= 8192,
+    ensures fixed_handles + lines + 41 * rows <= 700416,
+{
+}
+
+} // verus!

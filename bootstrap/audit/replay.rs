@@ -8,7 +8,8 @@ use omega64lang_core::buffer_rules::{
 };
 use omega64lang_core::charge;
 use omega64lang_core::control::{
-    control_meter, finish_call, next_pc, return_word, start_call, Control, Fault,
+    control_meter, next_pc, pop_frame, push_frame, return_word, start_call, truncate_frame,
+    Control, Fault,
 };
 use std::collections::BTreeMap;
 
@@ -46,7 +47,7 @@ struct Interpreter<'a> {
     stats: Stats,
 }
 
-// verus-boundary 91f3a42fd4313d5616d53d9489aa890b396246c926bf48fd6e9f0505b43f0079 将源码字节装入 VM 缓冲区 1，将缓冲区 2 和 3 置空，以 mode=3 解释源码函数图。主函数须返回零且末段核验成功才能交出内存产物与统计。
+// verus-boundary 1e03b65f7acff55efa5efe614b82955e54148c842c2a4bd74a5280482bceed7b 将源码字节装入 VM 缓冲区 1，将缓冲区 2 和 3 置空，以 mode=3 解释源码函数图。主函数须返回零且末段核验成功才能交出内存产物与统计。
 pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
     let mut machine = Interpreter {
         functions,
@@ -62,7 +63,9 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     machine.allocate(std::iter::empty())?;
     machine.allocate(std::iter::empty())?;
     machine.tick(3)?;
-    let result = machine.function(functions.len() - 1, &mut [Word::default(); 64], 1, 0)?;
+    let mut stack = Vec::new();
+    machine.function(functions.len() - 1, &mut [Word::default(); 64], 1, 0, &mut stack)?;
+    let result = return_word(&stack, 0).ok_or("invalid main return stack")?;
     if result.value != 0 {
         return Err(format!("main returned {}, expected 0", result.value));
     }
@@ -124,20 +127,20 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary bcbcd662f54760294e1a78cc5545bb0a451a1cb230ad9176b277a4ad7c20411c 按源码位置运行带局部栈和独立参数槽的函数帧，调用已证控制目标与单字返回检查，K5 记录条件值。
+    // verus-boundary 817d793e3cc2d1a2770f262580c7298886f06cb618cfd3e06f5e4636379f8f2e 在 Rust 中沿已证跳转解释帧。局部栈由实际共享栈和帧基址确定，返回时核对唯一栈字。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], depth: usize, prefix: usize,
-    ) -> Result<Word> {
+        stack: &mut Vec<Word>,
+    ) -> Result<()> {
         if depth > 128 {
             return Err("call depth exceeds 128".into());
         }
         self.stats.peak_calls = self.stats.peak_calls.max(depth);
         let function = self.functions.get(id).ok_or("invalid function index")?;
-        let mut stack = Vec::new();
-
         let mut pc = 0;
         loop {
             let instruction = function.code.get(pc).ok_or("invalid instruction index")?;
+            let local = charge(stack.len(), prefix).ok_or("invalid active stack frame")?;
             let next = pc + 1;
             self.stats.instructions += 1;
             let position =
@@ -148,14 +151,14 @@ impl Interpreter<'_> {
             };
             pc = match instruction.kind {
                 Kind::If(destination) => {
-                    let (spent, fault) = control_meter(Control::If, self.fuel, stack.len());
+                    let (spent, fault) = control_meter(Control::If, self.fuel, local);
                     self.tick(spent).map_err(position)?;
                     match fault {
                         Some(Fault::Fuel) => return Err(position("tick limit exceeded".into())),
                         Some(Fault::Stack) => return Err(position("operand stack underflow".into())),
                         None => {}
                     }
-                    let word = pop(&mut stack).map_err(position)?;
+                    let word = pop(stack, prefix).map_err(position)?;
                     let truth = self.trace.condition(word).map_err(position)?;
                     route(Some(destination), !truth, false)?
                 }
@@ -165,7 +168,7 @@ impl Interpreter<'_> {
                 Kind::End(Some(destination)) => route(Some(destination), true, true)?,
                 Kind::End(None) => route(None, false, false)?,
                 Kind::Loop => {
-                    let (spent, fault) = control_meter(Control::Loop, self.fuel, stack.len());
+                    let (spent, fault) = control_meter(Control::Loop, self.fuel, local);
                     self.tick(spent).map_err(position)?;
                     if fault.is_some() {
                         return Err(position("tick limit exceeded".into()));
@@ -173,29 +176,50 @@ impl Interpreter<'_> {
                     route(None, false, false)?
                 }
                 Kind::Return | Kind::Finish => {
-                    return return_word(&stack)
-                        .ok_or_else(|| position(format!("return stack has {} words", stack.len())));
+                    return return_word(stack, prefix).map(|_| ())
+                        .ok_or_else(|| position(format!("return stack has {local} words")));
+                }
+                Kind::Call(callee) => {
+                    self.call(id, callee, depth, prefix, stack, position)?;
+                    next
                 }
                 kind => {
-                    self.step(kind, id, depth, prefix, slots, &mut stack)
+                    self.step(kind, prefix, slots, stack)
                         .map_err(position)?;
                     next
                 }
             };
-            self.stats.peak_stack = self.stats.peak_stack.max(stack.len());
-            self.stats.peak_combined = self.stats.peak_combined.max(prefix + stack.len());
-            if stack.len() > VALUE_LIMIT {
+            let local = charge(stack.len(), prefix).ok_or("invalid active stack frame")?;
+            self.stats.peak_stack = self.stats.peak_stack.max(local);
+            self.stats.peak_combined = self.stats.peak_combined.max(stack.len());
+            if local > VALUE_LIMIT {
                 return Err(position("value stack limit exceeded".into()));
             }
         }
     }
 
-    // verus-boundary 960da190f0d028ff69659cc8ff2dca1682ae54b51262e45bf6248c00fee8117a 分派指令，调用已证实参转移及返回写回，Rust 执行被调函数并传递错误。
+    // verus-boundary f5a86001893acf6ca8c51e8806d20f8f330df520a838d0a9ebfa23d2c6f198d8 绑定调用点位置，执行已证共享栈传参与 Rust 调用。内层错误保留最初生成的位置和错误内容。
+    fn call(
+        &mut self, caller: usize, callee: usize, depth: usize, prefix: usize,
+        stack: &mut Vec<Word>, position: impl Fn(String) -> String,
+    ) -> Result<()> {
+        let count = self.functions.get(callee).ok_or_else(|| position("invalid callee".into()))?.args;
+        let mut slots = [Word::default(); 64];
+        let (spent, entry) = start_call(stack, &mut slots, caller, callee, count, depth, prefix, self.fuel);
+        self.tick(spent).map_err(&position)?;
+        let child = entry.map_err(|fault| {
+            position(match fault {
+                Fault::Fuel => "tick limit exceeded while entering function".into(),
+                Fault::Stack => "argument stack or call limit exceeded".into(),
+            })
+        })?;
+        self.function(callee, &mut slots, depth + 1, child, stack)
+    }
+
+    // verus-boundary b4a27749377ed8553e8cdb1f786fc5c19fad4e368cc97764e22433895b8662c9 分派非调用指令。已证共享栈函数负责追加和截断，Rust 和 K5 负责原语与槽位。
     fn step(
         &mut self,
         kind: Kind,
-        caller: usize,
-        depth: usize,
         prefix: usize,
         slots: &mut [Word],
         stack: &mut Vec<Word>,
@@ -205,35 +229,21 @@ impl Interpreter<'_> {
             Kind::Get(slot) => Some(slots[slot]),
             Kind::Set(slot) => {
                 self.tick(1)?;
-                slots[slot] = pop(stack)?;
+                slots[slot] = pop(stack, prefix)?;
                 None
             }
             Kind::Text { start, end } => {
                 Some(self.allocate(self.bytes[start..end].iter().copied().map(u64::from))?)
             }
-            Kind::Call(callee) => {
-                let count = self.functions.get(callee).ok_or("invalid callee")?.args;
-                let mut callee_slots = [Word::default(); 64];
-                let (spent, entry) = start_call(
-                    stack, &mut callee_slots, caller, callee, count, depth, prefix, self.fuel,
-                );
-                self.tick(spent)?;
-                let child = entry.map_err(|fault| match fault {
-                    Fault::Fuel => "tick limit exceeded while entering function",
-                    Fault::Stack => "argument stack or call limit exceeded",
-                })?;
-                let result = self.function(callee, &mut callee_slots, depth + 1, child);
-                finish_call(stack, result)?;
-                None
-            }
             Kind::Op(op) => {
                 let (_, take, give) = PRIMITIVES[op];
-                if (12..=21).contains(&op) {
-                    let (spent, status) = buffer_pop_meter(self.fuel, stack.len(), take);
+                let local = charge(stack.len(), prefix).ok_or("invalid active stack frame")?;
+                if op <= 21 {
+                    let (spent, status) = buffer_pop_meter(self.fuel, local, take);
                     self.tick(spent)?;
                     if status != PopMeter::Ready {
-                        let popped = spent.saturating_sub(1).min(stack.len()).min(take);
-                        stack.truncate(stack.len() - popped);
+                        let popped = spent.saturating_sub(1).min(local).min(take);
+                        truncate_frame(stack, prefix, stack.len() - popped);
                         return Err(match status {
                             PopMeter::Underflow => "operand stack underflow",
                             _ => "tick limit exceeded",
@@ -242,9 +252,9 @@ impl Interpreter<'_> {
                 } else {
                     self.tick(1 + take)?;
                 }
-                let base = charge(stack.len(), take).ok_or("operand stack underflow")?;
+                let base = prefix + charge(local, take).ok_or("operand stack underflow")?;
                 let result = self.operation(op, &stack[base..]);
-                stack.truncate(base);
+                truncate_frame(stack, prefix, base);
                 let result = result?;
                 debug_assert_eq!(usize::from(result.is_some()), give);
                 result
@@ -253,7 +263,7 @@ impl Interpreter<'_> {
         };
         if let Some(word) = output {
             self.tick(1)?;
-            stack.push(word);
+            push_frame(stack, prefix, word);
         }
         Ok(())
     }
@@ -391,9 +401,9 @@ fn index(word: u64) -> Result<usize> {
     usize::try_from(word).map_err(|_| "offset does not fit host index".into())
 }
 
-// verus-boundary 1b317e7989486f25138bbacc9eda116176924d78f218c24983e15a96e60dcb0f 从宿主 Vec 取出 VM 顶栈字，将空栈转换为解释器栈下溢错误。
-fn pop(stack: &mut Vec<Word>) -> Result<Word> {
-    stack.pop().ok_or_else(|| "value stack underflow".into())
+// verus-boundary 5cffa59bf78d4982ed646ea658eeb252c4754a76cd728f40542f44bafeef53d0 将已证共享栈弹栈的空结果转换成解释器栈下溢错误。
+fn pop(stack: &mut Vec<Word>, prefix: usize) -> Result<Word> {
+    pop_frame(stack, prefix).ok_or_else(|| "value stack underflow".into())
 }
 
 #[cfg(test)]
@@ -448,14 +458,14 @@ mod buffer_regressions {
             );
         }
         let mut stack = vec![1.into()];
-        let err = vm.step(Kind::Op(17), 0, 1, 0, &mut [], &mut stack).unwrap_err();
+        let err = vm.step(Kind::Op(17), 0, &mut [], &mut stack).unwrap_err();
         assert_eq!(err, "tick limit exceeded");
         assert_eq!(vm.fuel, 0);
         assert!(stack.is_empty());
 
         let mut vm = machine(3, 1);
         let mut stack = vec![1.into()];
-        let err = vm.step(Kind::Op(17), 0, 1, 0, &mut [], &mut stack).unwrap_err();
+        let err = vm.step(Kind::Op(17), 0, &mut [], &mut stack).unwrap_err();
         assert_eq!(err, "operand stack underflow");
         assert_eq!(vm.fuel, 0);
         assert!(stack.is_empty());
@@ -465,7 +475,7 @@ mod buffer_regressions {
     fn buffer_replay_range_and_return_tick_fail_in_order() {
         let mut vm = machine(4, 1);
         let mut stack = vec![1.into(), 1.into(), 1.into()];
-        let err = vm.step(Kind::Op(19), 0, 1, 0, &mut [], &mut stack).unwrap_err();
+        let err = vm.step(Kind::Op(19), 0, &mut [], &mut stack).unwrap_err();
         assert_eq!(err, "tick limit exceeded");
         assert!(stack.is_empty());
         assert_eq!(vm.heap[3], [66]);
@@ -499,7 +509,7 @@ mod call_regressions {
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 1);
         let mut stack = vec![99.into(), 41.into(), 42.into()];
-        let fail = vm.step(Kind::Call(0), 1, 1, 0, &mut [], &mut stack);
+        let fail = vm.call(1, 0, 1, 0, &mut stack, |reason| reason);
         assert!(fail.unwrap_err().contains("tick limit"));
         assert_eq!(vm.fuel, 0);
         assert_eq!(stack.iter().map(|value| value.value).collect::<Vec<_>>(), [99, 41]);
@@ -511,7 +521,7 @@ mod call_regressions {
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 50);
         let mut stack = vec![99.into(), 42.into()];
-        let fail = vm.step(Kind::Call(0), 1, 1, 0, &mut [], &mut stack);
+        let fail = vm.call(1, 0, 1, 0, &mut stack, |reason| reason);
         assert!(fail.unwrap_err().contains("division by zero"));
         assert_eq!(stack.iter().map(|value| value.value).collect::<Vec<_>>(), [99]);
     }
@@ -522,16 +532,60 @@ mod call_regressions {
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 3);
         let mut stack = vec![99.into(), 41.into(), 42.into()];
-        vm.step(Kind::Call(0), 1, 1, 0, &mut [], &mut stack).unwrap();
+        vm.call(1, 0, 1, 0, &mut stack, |reason| reason).unwrap();
         assert_eq!(vm.fuel, 0);
         assert_eq!(stack.iter().map(|value| value.value).collect::<Vec<_>>(), [99, 42]);
 
         let mut vm = interpreter(&functions, 3);
         let mut stack = vec![41.into()];
-        let fail = vm.step(Kind::Call(0), 1, 1, 0, &mut [], &mut stack);
+        let fail = vm.call(1, 0, 1, 0, &mut stack, |reason| reason);
         assert!(fail.unwrap_err().contains("argument stack or call limit"));
         assert_eq!(vm.fuel, 3);
         assert_eq!(stack.len(), 1);
         assert_eq!(stack[0].value, 41);
+    }
+
+    #[test]
+    fn nested_failure_keeps_the_original_instruction_error() {
+        let src = b"fn leaf | : 66 1 0 div plus ; fn middle | : 77 leaf plus ; fn main | : 55 middle plus ;";
+        let functions = source::parse(src).unwrap();
+        let mut vm = interpreter(&functions, 150);
+        let mut stack = Vec::new();
+        let failure = vm.function(2, &mut [Word::default(); 64], 1, 0, &mut stack).unwrap_err();
+        assert_eq!(failure, format!("fn 0, source byte {}: division by zero",
+            src.windows(3).position(|w| w == b"div").unwrap()));
+        assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [55, 77, 66]);
+        assert_eq!(replay(&functions, src, 150).err().unwrap(), failure);
+    }
+
+    #[test]
+    fn nested_returns_merge_at_the_maximum_call_depth() {
+        use std::fmt::Write;
+
+        let mut src = String::from("fn f0 | : 1 ;\n");
+        for id in 1..127 {
+            writeln!(src, "fn f{id} | : 1 f{} plus ;", id - 1).unwrap();
+        }
+        src.push_str("fn main | : 1 f126 plus ;");
+        let functions = source::parse(src.as_bytes()).unwrap();
+        let mut vm = interpreter(&functions, 10_000);
+        let mut stack = Vec::new();
+        vm.function(127, &mut [Word::default(); 64], 1, 0, &mut stack).unwrap();
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].value, 128);
+        assert_eq!(vm.stats.peak_calls, 128);
+        assert_eq!(vm.stats.peak_combined, 128);
+    }
+
+    #[test]
+    fn nested_numeric_fuel_failure_keeps_the_paid_operand_pop() {
+        let src = b"fn leaf | : 66 1 0 div plus ; fn middle | : 77 leaf plus ; fn main | : 55 middle plus ;";
+        let functions = source::parse(src).unwrap();
+        let mut vm = interpreter(&functions, 7);
+        let mut stack = Vec::new();
+        let failure = vm.function(2, &mut [Word::default(); 64], 1, 0, &mut stack).unwrap_err();
+        assert_eq!(failure, "fn 0, source byte 19: tick limit exceeded");
+        assert_eq!(vm.fuel, 0);
+        assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [55, 77, 66, 1]);
     }
 }
