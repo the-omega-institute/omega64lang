@@ -336,3 +336,64 @@ pub fn append_word_instruction(
     out.push(b';');
     out.push(b'\n');
 }
+
+// Only the single-line annotation syntax used by the pinned runtime is erased.
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn nesting(bytes: Seq<u8>, n: nat, open: u8, close: u8) -> int
+    decreases n,
+{
+    if n == 0 { 0 } else {
+        nesting(bytes, (n - 1) as nat, open, close)
+        + if bytes[n - 1] == open { 1int } else if bytes[n - 1] == close { -1int } else { 0int }
+    }
+}
+
+pub open spec fn plain_token(b: u8) -> bool {
+    32 <= b <= 126 && b != 34 && b != 39 && b != 47 && b != 92 && b != 35
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> {
+        &&& bytes.len() >= 2
+        &&& bytes[0] == open && bytes[bytes.len() - 1] == close
+        &&& nesting(bytes@, bytes@.len(), open, close) == 0
+        &&& forall |j: int| 0 < j < bytes.len() ==>
+            #[trigger] nesting(bytes@, j as nat, open, close) > 0
+        &&& forall |j: int| 0 <= j < bytes.len() ==> plain_token(#[trigger] bytes@[j])
+    },
+))]
+pub fn single_annotation(bytes: &[u8], open: u8, close: u8) -> bool {
+    if bytes.len() < 2 || open == close || bytes[0] != open || bytes[bytes.len() - 1] != close {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(), depth <= i, open != close,
+            depth == nesting(bytes@, i as nat, open, close),
+            forall |j: int| 0 < j < i ==> #[trigger] nesting(bytes@, j as nat, open, close) > 0,
+            forall |j: int| 0 <= j < i ==> plain_token(#[trigger] bytes@[j]),
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() {
+        if i > 0 && depth == 0 {
+            return false;
+        }
+        let b = bytes[i];
+        if b < 32 || b > 126 || matches!(b, b'"' | b'\'' | b'/' | b'\\' | b'#') {
+            return false;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        }
+        i += 1;
+    }
+    depth == 0
+}
