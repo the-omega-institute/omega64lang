@@ -7,6 +7,15 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::assert_seqs_equal;
 
+#[derive(Clone, Copy)]
+pub struct RawNode {
+    pub op: u64,
+    pub refs: u64,
+    pub x: u64,
+    pub y: u64,
+    pub z: u64,
+}
+
 /// The three operand slots are x, y and z in that order.
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(edge =>
@@ -36,13 +45,6 @@ pub open spec fn reference_at(refs: u64, slot: int) -> bool {
     else { refs & 4 != 0 }
 }
 
-pub struct RawNode {
-    pub op: u64,
-    pub refs: u64,
-    pub x: u64,
-    pub y: u64,
-    pub z: u64,
-}
 
 /// A canonical Rust operand is either `<word>u64` or `v<ordinal>`.
 pub enum Operand {

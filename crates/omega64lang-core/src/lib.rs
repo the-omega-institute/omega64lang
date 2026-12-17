@@ -3,6 +3,7 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+extern crate alloc;
 
 #[cfg(any(test, verus_keep_ghost))]
 pub mod execute;
@@ -10,6 +11,7 @@ pub mod execute;
 pub mod audit_rules;
 pub mod buffer_rules;
 pub mod business_graph;
+pub mod business_render;
 mod bounds;
 pub mod division_proof;
 #[cfg(verus_keep_ghost)]

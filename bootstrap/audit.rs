@@ -26,7 +26,7 @@ fn compare(subject: &str, expected: &[u8], actual: &[u8]) -> Result<(), String> 
     compare_at(subject, expected, actual, 1, 0)
 }
 
-// verus-boundary 17cf5420f454c99e021efdf86037ecd3dfd3183e3a4b5469658d4d3cf60f56a5 调用经 Verus 核验的字节首差判据并格式化完整文件坐标和十六进制或 EOF 诊断。
+// verus-boundary 762dd577050e799dc97bb8daadb2e6378810863384bdfb08cdbdff8868b35273 调用经 Verus 核验的字节首差判据并格式化完整文件坐标和十六进制或 EOF 诊断。
 fn compare_at(
     subject: &str,
     expected: &[u8],
@@ -42,16 +42,29 @@ fn compare_at(
             .iter()
             .filter(|&&byte| byte == b'\n')
             .count();
-    let expected_byte = expected
-        .get(first)
-        .map_or_else(|| "EOF".into(), |byte| format!("0x{byte:02x}"));
-    let actual_byte = actual
-        .get(first)
-        .map_or_else(|| "EOF".into(), |byte| format!("0x{byte:02x}"));
-    let first = offset + first;
-    Err(format!(
-        "{subject}: line {line}, byte {first}: expected {expected_byte}, got {actual_byte}"
+    Err(byte_mismatch(
+        subject,
+        line,
+        offset + first,
+        expected.get(first).copied(),
+        actual.get(first).copied()
     ))
+}
+
+// verus-boundary a2e16cbbb68fed14b4c8090f08dd4a1e3111c6565f1be0c9f6e8c4cf07846dc2 格式化已定位的行号、字节和 EOF 诊断。
+fn byte_mismatch(
+    subject: &str,
+    line: usize,
+    offset: usize,
+    expected: Option<u8>,
+    actual: Option<u8>
+) -> String {
+    let byte = |value: Option<u8>| {
+        value.map_or_else(|| "EOF".into(), |value| format!("0x{value:02x}"))
+    };
+    let expected = byte(expected);
+    let actual = byte(actual);
+    format!("{subject}: line {line}, byte {offset}: expected {expected}, got {actual}")
 }
 
 // verus-boundary 4d1b229e4bd5273b408ac59b2a5ec6f28a57b18a1cf14d3e689536d60b1612ec 拒绝 v1 前导行，要求非空前缀及独立标记行。将原始源码重新编码的节点和标记起始的用户区与候选逐字节比较。运行时前缀由 audit 中的独立重放全量比对。
