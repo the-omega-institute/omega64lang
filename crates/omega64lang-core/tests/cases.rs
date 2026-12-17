@@ -59,3 +59,21 @@ fn division_rejects_invalid_domains_and_accepts_ordinary_zero() {
         assert_eq!(eval_division(op, 64, 8, 0), None);
     }
 }
+
+#[test]
+fn business_label_is_a_single_mnemonic() {
+    use omega64lang_core::business_graph::RawNode;
+    use omega64lang_core::business_render::check_program;
+    let reference = b"// head\nfn main(){\n}\n";
+    let node = RawNode { op: 1, refs: 0, x: 0, y: 0, z: 0 };
+    for (label, valid) in [
+        ("no11", true), ("pinch", true), ("", false), ("pin\"ch", false),
+        ("pin\nch", false), ("pin\\ch", false),
+    ] {
+        let rust = format!("// head\nfn main(){{\nlet v0=m_row(\"{label}\",0,1,0u64,0u64,0u64);\n}}\n");
+        assert_eq!(
+            check_program(rust.as_bytes(), reference, &[node], &[label.as_bytes()]).is_ok(),
+            valid, "{label:?}"
+        );
+    }
+}
