@@ -98,7 +98,7 @@ fn check_binding(
     )
 }
 
-// verus-boundary dff59775498748a7780ded8a24a285a2f00c956f2bba4cee17ef09a47f681f6d 从原始 S 解析并以 mode=3 独立重放。按重放所存的字节核对整个 program.rs（含运行时前缀）和 program.nodes。K5 核验段内字关系，前缀生成和缓冲区语义由 Rust 重放承担。
+// verus-boundary dff59775498748a7780ded8a24a285a2f00c956f2bba4cee17ef09a47f681f6d 从原始 S 解析并以 mode=3 独立重放。按重放所存的字节核对整个 program.rs（含运行时前缀）和 program.nodes。分段闭合结果和错误由重放返回。
 fn audit(input: &[u8], rust: &[u8], nodes: &[u8]) -> Result<replay::Run, String> {
     let program = source::parse(input)?;
     check_binding(&program, input, rust, nodes)?;
@@ -125,7 +125,7 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-// verus-boundary 655775a08e9d74e902fcfe54c59d9098e05e50496b58e22404f79ca5ca922ef7 读取有界自举输入和产物，调用重放并报告统计和单调时钟耗时。
+// verus-boundary 3d9a9de8b70eefad608ca1dd242953fd2b4320d59e5f3d02f743312d4c9224ef 读取有界自举输入和产物，调用重放并报告统计和单调时钟耗时。
 fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
     let started = Instant::now();
     let input = read(input, source::SOURCE_LIMIT)?;
@@ -145,8 +145,10 @@ fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
         stats.instructions, stats.ticks, stats.peak_calls, stats.peak_stack, stats.peak_combined, stats.peak_cells, stats.charged_cells, stats.buffers
     );
     println!(
-        "K5: {} checked rows, {} segments, peak {} rows/segment, {} in-segment references, {} invalid raw calls; check_closed {:?}, total {:?}",
-        k5.rows, k5.segments, k5.peak_rows, k5.edges, k5.raw_invalid, k5.elapsed, started.elapsed()
+        "closure: {} checked rows, {} segments, peak {} rows/segment, {} in-segment references, {} invalid raw calls, {} scalar rows in {} segments, {} frozen K5 rows in {} segments; closure checks {:?}, total {:?}",
+        k5.rows, k5.segments, k5.peak_rows, k5.edges, k5.raw_invalid,
+        k5.scalar_rows, k5.scalar_segments, k5.rows - k5.scalar_rows, k5.segments - k5.scalar_segments,
+        k5.elapsed, started.elapsed()
     );
     Ok(())
 }
