@@ -1188,6 +1188,42 @@
       ]
     },
     {
+      "path": "tests/oracle/Cargo.toml",
+      "owner": "omega-certificate",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
+      "path": "tests/oracle/Cargo.lock",
+      "owner": "omega-certificate",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
+      "path": "tests/oracle/differential.rs",
+      "owner": "omega-certificate",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
+    },
+    {
       "path": "crates/omega64lang-cli/src/selector.rs",
       "owner": "omega-certificate",
       "surface": "test",

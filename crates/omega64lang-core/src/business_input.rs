@@ -1,5 +1,7 @@
 //! Check both receiver-selected byte strings against the exact graph used by
-//! the language proof. The audit also obtains these rows from the pinned parser.
+//! the language proof. The reader and the independent byte check share a grammar.
+
+use alloc::vec::Vec;
 
 use crate::audit_rules::first_difference;
 use crate::business_graph::{Observation, RawNode, reference_slot};
@@ -9,6 +11,20 @@ use crate::business_graph::reference_at;
 use crate::business_render::catalogue;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+
+/// Receiver-owned order, independent of the compiler's op_names table.
+pub const NAMES: [&str; 33] = [
+    "pinch", "coherence", "transpose", "count", "zoom", "eyes", "step", "hit",
+    "dot", "spin", "quot", "rem", "crt", "tick", "plane", "cell", "shell",
+    "conj", "no11", "shadow", "meet", "plus", "times", "minus", "and", "or",
+    "xor", "shl", "shr", "div", "mod", "neg", "mulq",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputError {
+    Syntax(usize),
+    Limit,
+}
 
 #[derive(Clone, Copy)]
 enum Scan {
@@ -358,6 +374,459 @@ fn check_file(
     #[cfg(verus_keep_ghost)]
     proof! { reveal(remaining); }
     i == nodes.len()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.is_some() && target ==> !r.unwrap().0,
+        forall |edge: bool, v: u64| #[trigger] matches_word(bytes@, target, edge, v)
+            <==> r == Some((edge, v)),
+))]
+fn read_word(bytes: &[u8], target: bool) -> Option<(bool, u64)> {
+    if target {
+        let start = if !bytes.is_empty() && bytes[0] == b'+' { 1 } else { 0 };
+        match crate::number_from(bytes, start, 10) {
+            Ok(n) => Some((false, n)),
+            Err(_) => None,
+        }
+    } else {
+        crate::operand_number(bytes).ok()
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn named(bytes: Seq<u8>, names: Seq<Seq<u8>>, op: u64) -> bool {
+    &&& 1 <= op <= names.len()
+    &&& bytes.len() > 0 && bytes == names[op as int - 1]
+    &&& forall |j: int| 0 <= j < op - 1 ==> bytes != #[trigger] names[j]
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures forall |op: u64| #[trigger] named(bytes@, catalogue(names@), op) <==> r == Some(op),
+))]
+fn read_name(bytes: &[u8], names: &[&[u8]]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut k = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant k <= names.len(), bytes.len() > 0,
+            forall |j: int| 0 <= j < k ==> bytes@ != (#[trigger] names@[j])@,
+        decreases names.len() - k,
+    ))]
+    while k < names.len() {
+        if first_difference(names[k], bytes).is_none() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let table = catalogue(names@);
+                assert forall |op: u64| #[trigger] named(bytes@, table, op) implies op == k+1 by {
+                    if op > k+1 { assert(bytes@ != table[k as int]); }
+                }
+            }
+            return Some(k as u64 + 1);
+        }
+        k += 1;
+    }
+    None
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn decoded(s: Seq<u8>, p: int, end: int, table: Seq<Seq<u8>>, target: bool,
+    n: RawNode, v: Option<u64>) -> bool {
+    v.is_some() == target && row(s, p, end, table, n, v)
+}
+
+proof fn matching_field(bytes: Seq<u8>, target: bool, r: Option<(bool, u64)>)
+    requires forall |e: bool, v: u64| #[trigger] matches_word(bytes, target, e, v)
+        <==> r == Some((e, v)),
+    ensures r.is_none() ==> forall |e: bool, v: u64| !#[trigger] matches_word(bytes, target, e, v),
+        r.is_some() ==> matches_word(bytes, target, r.unwrap().0, r.unwrap().1),
+{}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires p <= end <= s.len(),
+    ensures r.is_some() ==> decoded(s@, p as int, end as int, catalogue(names@), target,
+            r.unwrap().0, r.unwrap().1),
+        r.is_some() && target ==> r.unwrap().0.refs == 0,
+        r.is_none() ==> forall |n: RawNode, v: Option<u64>|
+            !#[trigger] decoded(s@, p as int, end as int, catalogue(names@), target, n, v),
+))]
+fn read_row(
+    s: &[u8], p: usize, end: usize, names: &[&[u8]], target: bool,
+) -> Option<(RawNode, Option<u64>)> {
+    let (a, b) = token(s, p, end);
+    let Some(op) = read_name(&s[a..b], names) else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let table = catalogue(names@);
+            assert forall |n: RawNode, v: Option<u64>|
+                !#[trigger] decoded(s@, p as int, end as int, table, target, n, v) by {
+                assert(!named(s@.subrange(a as int, b as int), table, n.op));
+            }
+        }
+        return None;
+    };
+    let (i, j) = token(s, b, end);
+    let (k, l) = token(s, j, end);
+    let (m, q) = token(s, l, end);
+    let rx = read_word(&s[i..j], target);
+    let ry = read_word(&s[k..l], target);
+    let rz = read_word(&s[m..q], target);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        matching_field(s@.subrange(i as int, j as int), target, rx);
+        matching_field(s@.subrange(k as int, l as int), target, ry);
+        matching_field(s@.subrange(m as int, q as int), target, rz);
+    }
+    let (ex, x) = rx?;
+    let (ey, y) = ry?;
+    let (ez, z) = rz?;
+    let refs = ex as u64 | ((ey as u64) << 1) | ((ez as u64) << 2);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(refs < 8 && (refs & 1 != 0) == ex && (refs & 2 != 0) == ey
+            && (refs & 4 != 0) == ez) by(bit_vector)
+            requires refs == ex as u64 | ((ey as u64) << 1) | ((ez as u64) << 2);
+    }
+    let (out, finish) = if target {
+        let (o, r) = token(s, q, end);
+        let value = read_word(&s[o..r], true);
+        #[cfg(verus_keep_ghost)]
+        proof! { matching_field(s@.subrange(o as int, r as int), true, value); }
+        (Some(value?.1), r)
+    } else {
+        (None, q)
+    };
+    if scan(s, finish, end, Scan::Blank) != end {
+        return None;
+    }
+    let node = RawNode { op, refs, x, y, z };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let table = catalogue(names@);
+        assert(named(s@.subrange(a as int, b as int), table, op));
+        assert(a < b);
+        assert(row(s@, p as int, end as int, table, node, out));
+        if target {
+            assert(refs == 0) by(bit_vector)
+                requires refs < 8, refs & 1 == 0, refs & 2 == 0, refs & 4 == 0;
+        }
+    }
+    Some((node, out))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+spec fn readable(s: Seq<u8>, p: int, end: int, table: Seq<Seq<u8>>, target: bool) -> bool {
+    exists |n: RawNode, v: Option<u64>| #[trigger] decoded(s, p, end, table, target, n, v)
+}
+
+/// Source rows are counted before syntax, goal rows after syntax.
+/// The position and line counter include skipped physical source lines.
+#[verifier::opaque]
+spec fn failure(s: Seq<u8>, table: Seq<Seq<u8>>, target: bool, p: int, i: int, line: int)
+    -> Option<InputError>
+    decreases s.len() - p,
+{
+    if p >= s.len() { None } else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = if target { lf } else { stop(s, p, lf, Scan::Content) };
+        if next <= p || next > s.len() || line >= usize::MAX { Some(InputError::Limit) }
+        else if !target && stop(s, p, end, Scan::Blank) == end {
+            failure(s, table, target, next, i, line + 1)
+        } else if !target && i == 4096 {
+            Some(InputError::Limit)
+        } else if !readable(s, p, end, table, target) {
+            Some(InputError::Syntax((line + 1) as usize))
+        } else if i == 4096 {
+            Some(InputError::Limit)
+        } else {
+            failure(s, table, target, next, i + 1, line + 1)
+        }
+    }
+}
+
+pub closed spec fn first_error(s: Seq<u8>, table: Seq<Seq<u8>>, target: bool) -> Option<InputError> {
+    if s.len() > 524288 { Some(InputError::Limit) }
+    else { failure(s, table, target, 0, 0, 0) }
+}
+
+spec fn emitted(a: Seq<RawNode>, g: Seq<Observation>, target: bool) -> int {
+    if target { g.len() as int } else { a.len() as int }
+}
+
+spec fn prefix_for(a: Seq<RawNode>, g: Seq<Observation>, target: bool,
+    nodes: Seq<RawNode>, goals: Seq<Observation>) -> bool {
+    let i = emitted(a, g, target);
+    &&& i <= nodes.len()
+    &&& if target { goals.take(i) == g } else { nodes.take(i) == a }
+}
+
+/// Quantifying over candidate completions binds the accumulated prefix in
+/// both directions without cloning the receiver's buffers at runtime.
+spec fn progress(s: Seq<u8>, table: Seq<Seq<u8>>, target: bool, p: int,
+    a: Seq<RawNode>, g: Seq<Observation>) -> bool {
+    let i = emitted(a, g, target);
+    forall |nodes: Seq<RawNode>, goals: Seq<Observation>| nodes.len() == goals.len() ==>
+        (#[trigger] remaining(s, table, nodes, goals, target, 0, 0)
+            <==> prefix_for(a, g, target, nodes, goals)
+                && remaining(s, table, nodes, goals, target, p, i))
+}
+
+proof fn advance(s: Seq<u8>, table: Seq<Seq<u8>>, target: bool, p: int, next: int, end: int,
+    a: Seq<RawNode>, g: Seq<Observation>, n: RawNode, v: Option<u64>)
+    requires
+        0 <= p < next <= s.len(),
+        next == (if stop(s, p, s.len() as int, Scan::Line) < s.len() {
+            stop(s, p, s.len() as int, Scan::Line) + 1
+        } else { stop(s, p, s.len() as int, Scan::Line) }),
+        end == (if target { stop(s, p, s.len() as int, Scan::Line) }
+            else { stop(s, p, stop(s, p, s.len() as int, Scan::Line), Scan::Content) }),
+        target || stop(s, p, end, Scan::Blank) != end,
+        decoded(s, p, end, table, target, n, v),
+        target ==> n.refs == 0,
+        progress(s, table, target, p, a, g),
+    ensures progress(s, table, target, next,
+        if target { a } else { a.push(n) },
+        if target { g.push(Observation {op:n.op, x:n.x, y:n.y, z:n.z, out:v.unwrap()}) } else { g }),
+{
+    let i = emitted(a, g, target);
+    let a2 = if target { a } else { a.push(n) };
+    let g2 = if target { g.push(Observation {op:n.op, x:n.x, y:n.y, z:n.z, out:v.unwrap()}) } else { g };
+    assert forall |nodes: Seq<RawNode>, goals: Seq<Observation>| nodes.len() == goals.len() implies
+        (#[trigger] remaining(s, table, nodes, goals, target, 0, 0)
+            <==> prefix_for(a2, g2, target, nodes, goals)
+                && remaining(s, table, nodes, goals, target, next, i+1)) by {
+        reveal(remaining);
+        if i < nodes.len() {
+            assert(ext_equal(nodes.take(i+1), nodes.take(i).push(nodes[i])));
+            assert(ext_equal(goals.take(i+1), goals.take(i).push(goals[i])));
+            if remaining(s, table, nodes, goals, target, 0, 0) {
+                if target {
+                    same_row(s,p,end,table,n,v,goal_node(goals[i]),Some(goals[i].out));
+                    assert(g2[i] == goals[i]);
+                } else {
+                    same_row(s,p,end,table,n,v,nodes[i],None);
+                }
+            }
+            if prefix_for(a2, g2, target, nodes, goals) {
+                if target {
+                    assert(goals[i] == g2[i]);
+                    assert(ext_equal(goals.take(i), g));
+                    assert(goal_node(goals[i]) == n);
+                } else {
+                    assert(nodes.take(i+1)[i] == a2[i]);
+                    assert(a2[i] == n);
+                    assert(nodes[i] == n);
+                    assert(ext_equal(nodes.take(i), a));
+                }
+            }
+        }
+    }
+}
+
+} // verus!
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn full_file(s: Seq<u8>, table: Seq<Seq<u8>>, target: bool,
+    a: Seq<RawNode>, g: Seq<Observation>) -> bool {
+    &&& s.len() <= 524288 && emitted(a, g, target) <= 4096
+    &&& forall |nodes: Seq<RawNode>, goals: Seq<Observation>| nodes.len() == goals.len() ==>
+        (#[trigger] remaining(s, table, nodes, goals, target, 0, 0)
+            <==> if target { goals == g } else { nodes == a })
+}
+
+proof fn finish_file(s: Seq<u8>, table: Seq<Seq<u8>>, target: bool,
+    a: Seq<RawNode>, g: Seq<Observation>)
+    requires progress(s, table, target, s.len() as int, a, g),
+        s.len() <= 524288, emitted(a,g,target) <= 4096,
+    ensures full_file(s, table, target, a, g),
+{
+    let i = emitted(a,g,target);
+    assert forall |nodes: Seq<RawNode>, goals: Seq<Observation>| nodes.len() == goals.len() implies
+        (#[trigger] remaining(s, table, nodes, goals, target, 0, 0)
+            <==> if target { goals == g } else { nodes == a }) by {
+        reveal(remaining);
+        if nodes.len() == i {
+            assert(ext_equal(nodes.take(i), nodes));
+            assert(ext_equal(goals.take(i), goals));
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.err() == first_error(s@, catalogue(names@), target),
+        r.is_ok() ==> full_file(s@, catalogue(names@), target, r.unwrap().0@, r.unwrap().1@),
+))]
+fn read_file(
+    s: &[u8], names: &[&[u8]], target: bool,
+) -> Result<(Vec<RawNode>, Vec<Observation>), InputError> {
+    if s.len() > 524288 {
+        return Err(InputError::Limit);
+    }
+    let mut nodes = Vec::new();
+    let mut goals = Vec::new();
+    let mut p = 0;
+    let mut line = 0usize;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |a: Seq<RawNode>, g: Seq<Observation>| a.len() == g.len() implies
+            prefix_for(nodes@, goals@, target, a, g) by {
+            assert(ext_equal(a.take(0), nodes@));
+            assert(ext_equal(g.take(0), goals@));
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant line <= p <= s.len() <= 524288,
+            nodes.len() <= 4096, goals.len() <= 4096,
+            progress(s@, catalogue(names@), target, p as int, nodes@, goals@),
+            first_error(s@, catalogue(names@), target) ==
+                failure(s@, catalogue(names@), target, p as int,
+                    emitted(nodes@, goals@, target), line as int),
+        decreases s.len() - p,
+    ))]
+    while p < s.len() {
+        line += 1;
+        let lf = scan(s, p, s.len(), Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = if target { lf } else { scan(s, p, lf, Scan::Content) };
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal(failure); }
+        if !target && scan(s, p, end, Scan::Blank) == end {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                reveal(remaining);
+                assert(progress(s@, catalogue(names@), target, next as int, nodes@, goals@));
+            }
+        } else {
+            if !target && nodes.len() == 4096 {
+                return Err(InputError::Limit);
+            }
+            let Some((n, v)) = read_row(s, p, end, names, target) else {
+                return Err(InputError::Syntax(line));
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(decoded(s@, p as int, end as int, catalogue(names@), target, n, v));
+                assert(readable(s@, p as int, end as int, catalogue(names@), target));
+                let ix = emitted(nodes@, goals@, target);
+                let table = catalogue(names@);
+                assert(first_error(s@, table, target) == if ix == 4096 {
+                    Some(InputError::Limit)
+                } else {
+                    failure(s@, table, target, next as int, ix + 1, line as int)
+                });
+                advance(s@, catalogue(names@), target, p as int, next as int, end as int,
+                    nodes@, goals@, n, v);
+            }
+            if target {
+                if goals.len() == 4096 {
+                    return Err(InputError::Limit);
+                }
+                goals.push(Observation { op:n.op, x:n.x, y:n.y, z:n.z, out:v.unwrap() });
+            } else {
+                nodes.push(n);
+            }
+        }
+        p = next;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(failure);
+        finish_file(s@, catalogue(names@), target, nodes@, goals@);
+    }
+    Ok((nodes, goals))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+proof fn readable_suffix(s: Seq<u8>, table: Seq<Seq<u8>>, target: bool, p: int, i: int, line: int,
+    nodes: Seq<RawNode>, goals: Seq<Observation>)
+    requires
+        0 <= line <= p <= s.len() <= 524288, 0 <= i <= nodes.len() == goals.len() <= 4096,
+        remaining(s, table, nodes, goals, target, p, i),
+    ensures failure(s, table, target, p, i, line) == None,
+    decreases s.len() - p,
+{
+    reveal(remaining);
+    reveal(failure);
+    if p < s.len() {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = if target { lf } else { stop(s, p, lf, Scan::Content) };
+        let skip = !target && stop(s, p, end, Scan::Blank) == end;
+        if !skip {
+            if target {
+                assert(decoded(s, p, end, table, true, goal_node(goals[i]), Some(goals[i].out)));
+            } else {
+                assert(decoded(s, p, end, table, false, nodes[i], None));
+            }
+            assert(readable(s, p, end, table, target));
+        }
+        readable_suffix(s, table, target, next, if skip { i } else { i+1 }, line+1, nodes, goals);
+    }
+}
+
+pub open spec fn input_error(source: Seq<u8>, expected: Seq<u8>, table: Seq<Seq<u8>>)
+    -> Option<(bool, InputError)> {
+    match first_error(source, table, false) {
+        Some(e) => Some((false, e)),
+        None => match first_error(expected, table, true) {
+            Some(e) => Some((true, e)),
+            None => None,
+        }
+    }
+}
+
+/// Any pair admitted by the existing byte relation is readable.
+pub proof fn inputs_readable(source: Seq<u8>, expected: Seq<u8>, table: Seq<Seq<u8>>,
+    nodes: Seq<RawNode>, goals: Seq<Observation>)
+    requires inputs(source, expected, nodes, goals, table),
+    ensures input_error(source, expected, table) == None,
+{
+    readable_suffix(source, table, false, 0, 0, 0, nodes, goals);
+    readable_suffix(expected, table, true, 0, 0, 0, nodes, goals);
+}
+
+} // verus!
+
+/// Syntax only. The receiver reports empty programs and length mismatches
+/// after both files parse. A true error flag designates the goal file.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.err() == input_error(source@, expected@, catalogue(names@)),
+        r.is_ok() ==> ({
+            let (nodes, goals) = r.unwrap();
+            &&& nodes.len() <= 4096 && goals.len() <= 4096
+            &&& (inputs(source@, expected@, nodes@, goals@, catalogue(names@))
+                <==> 0 < nodes.len() == goals.len())
+            &&& forall |a: Seq<RawNode>, g: Seq<Observation>|
+                #[trigger] inputs(source@, expected@, a, g, catalogue(names@))
+                    ==> nodes@ == a && goals@ == g
+        }),
+))]
+pub fn read_inputs(source: &[u8], expected: &[u8], names: &[&[u8]])
+    -> Result<(Vec<RawNode>, Vec<Observation>), (bool, InputError)>
+{
+    let nodes = match read_file(source, names, false) {
+        Ok((a, _)) => a,
+        Err(e) => return Err((false, e)),
+    };
+    let goals = match read_file(expected, names, true) {
+        Ok((_, g)) => g,
+        Err(e) => return Err((true, e)),
+    };
+    Ok((nodes, goals))
 }
 
 /// Bind the exact input bytes to the projected values used for checking

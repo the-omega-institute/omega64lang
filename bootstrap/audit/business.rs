@@ -3,20 +3,10 @@
 use omega64lang_core::business_graph::{
     check_observations, graph_views, Observation, ObservationError, RawNode, ViewError, ViewProblem,
 };
-use omega64lang_core::business_input::bind_inputs;
+use omega64lang_core::business_input::{bind_inputs, read_inputs, InputError, NAMES};
 use omega64lang_core::business_render::{check_program, BodyError, Part, ProgramError};
 use omega64lang_core::business_runtime::proved_prefix;
 use omega64lang_core::scalar_closure::{check_all, Failure};
-use omega64mm0_core::{input, OPS};
-
-
-// verus-boundary f8fdc9f30e092a37d6c5b9703222c8fc93be56005342a44cc74aa5af35c2066c 将冻结输入解析的语法和资源错误格式化为审计诊断。
-fn input_error(role: &str, error: input::Error) -> String {
-    match error {
-        input::Error::Syntax(line) => format!("business {role} syntax at line {line}"),
-        input::Error::Limit => format!("business {role} exceeds the byte or row limit"),
-    }
-}
 
 // verus-boundary 8fb784699b1e10171a6006c9bd4c94163eff3b82bf79b530a9068b146c2c22ba 将同一组原节点和观测交给闭合、字节绑定、执行器复核及布局检查，保留宿主首错次序。
 fn check_targets(
@@ -66,7 +56,7 @@ fn check_targets(
 /// Bind the supported Rust grammar to the original graph and independently
 /// check the requested closed observations. Prefix identity relies on the
 /// receiver's trust decision about the supplied reference program.
-// verus-boundary 22cb1f935e8142412e04f1766bdca213c8d0068f813fe0c738c329ec4a39144a 调用冻结解析器并投影原节点，用同一目录表和输入核对原始字节、Rust 文本及视图，格式化诊断。
+// verus-boundary 7c54102cefbd5d25af0a7a97c21eba50420b3333df07d585dce54620de667fa5 先检查两份 UTF-8 输入，再调用已证读取器。同一操作表与节点用于核对原始字节、Rust 和视图。宿主选择文件并格式化诊断。
 pub(super) fn check_business<'a>(
     source: &[u8],
     goals: &[u8],
@@ -81,9 +71,15 @@ pub(super) fn check_business<'a>(
             )
         })?;
     }
-    let nodes = input::program(source).map_err(|e| input_error("source", e))?;
     let expected = goals;
-    let goals = input::goals(expected).map_err(|e| input_error("goal", e))?;
+    let names = NAMES.map(str::as_bytes);
+    let (nodes, goals) = read_inputs(source, expected, &names).map_err(|(target, error)| {
+        let role = if target { "goal" } else { "source" };
+        match error {
+            InputError::Syntax(line) => format!("business {role} syntax at line {line}"),
+            InputError::Limit => format!("business {role} exceeds the byte or row limit"),
+        }
+    })?;
     if nodes.is_empty() {
         return Err("business source has no rows".into());
     }
@@ -96,19 +92,8 @@ pub(super) fn check_business<'a>(
         ));
     }
 
-    let raw_nodes: Vec<_> = nodes
-        .iter()
-        .map(|node| RawNode {
-            op: node.op,
-            refs: node.refs,
-            x: node.x,
-            y: node.y,
-            z: node.z,
-        })
-        .collect();
-    let names = OPS.map(str::as_bytes);
     let line_at = |end| 1 + rust[..end].iter().filter(|&&b| b == b'\n').count();
-    let prefix = check_program(rust, trusted, &raw_nodes, &names).map_err(|error| match error {
+    let prefix = check_program(rust, trusted, &nodes, &names).map_err(|error| match error {
         ProgramError::MissingEntry => "trusted business program has no canonical entry".into(),
         ProgramError::InvalidEntry => "trusted business program needs a nonempty prefix and one entry".into(),
         ProgramError::Prefix(first) => {
@@ -136,10 +121,7 @@ pub(super) fn check_business<'a>(
             )
         }
     })?;
-    let observations: Vec<_> = goals.iter().map(|g| Observation {
-        op: g.op, x: g.x, y: g.y, z: g.z, out: g.out,
-    }).collect();
-    check_targets(&raw_nodes, &observations, source, expected, &names)?;
+    check_targets(&nodes, &goals, source, expected, &names)?;
     Ok(prefix)
 }
 

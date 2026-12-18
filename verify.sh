@@ -7,6 +7,7 @@ case "$#:${1-}" in
     *) exit 2 ;;
 esac
 cargo test --locked --workspace -- --show-output
+cargo test --locked --manifest-path tests/oracle/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/oracle" -- --show-output
 cargo build --release --locked --workspace
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
