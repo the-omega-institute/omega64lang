@@ -231,14 +231,12 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     println!("source byte {per_byte}, physical line {per_line}, row {per_row}, fixed {fixed}");
 }
 
-#[test]
-fn columns_bind_resolved_operands_and_keep_the_source_stem() {
+fn replay_columns(input: &str) -> (String, String) {
     let compiler = Meter::new();
     let start = compiler.functions.last().unwrap().pos;
     // Reuse the self replay's two in-memory output slots for the specimen.
     let source = format!(
-        "{}fn main | rows spec proof : @plus 10 0 0\nplus 12 0 0\n\
-         and $0 $1 0\nor $0 $1 0\nxor $0 $1 0\nmeet 10 12 0\n@ op_names parse >rows \
+        "{}fn main | rows spec proof : @{input}@ op_names parse >rows \
          rows sel_arithmetic_graph not if `column graph rejected` fail end \
          buf >spec buf >proof rows spec proof sel_column_proofs drop \
          `program.rs` spec save `program.nodes` proof save 0 ;\n",
@@ -247,8 +245,17 @@ fn columns_bind_resolved_operands_and_keep_the_source_stem() {
     let meter = Meter::parse(&source);
     let run = super::replay::replay(&meter.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
-    let spec = std::str::from_utf8(&run.files["program.rs"]).unwrap();
-    let proof = std::str::from_utf8(&run.files["program.nodes"]).unwrap();
+    (
+        String::from_utf8(run.files["program.rs"].clone()).unwrap(),
+        String::from_utf8(run.files["program.nodes"].clone()).unwrap(),
+    )
+}
+
+#[test]
+fn columns_bind_resolved_operands_and_keep_the_source_stem() {
+    let (spec, proof) = replay_columns(
+        "plus 10 0 0\nplus 12 0 0\nand $0 $1 0\nor $0 $1 0\nxor $0 $1 0\nmeet 10 12 0\n",
+    );
     let hyp = format!("$ board{} $", " ok".repeat(64));
     let specs: Vec<_> = spec.lines().collect();
     let proofs: Vec<_> = proof.lines().collect();
@@ -265,6 +272,52 @@ fn columns_bind_resolved_operands_and_keep_the_source_stem() {
             let y = (12u64 >> bit) & 1;
             let args = if result >> bit & 1 == 0 { "ok bad" } else { "bad ok" };
             goal.push_str(&format!(" ( {family}{x}{y} {args} )"));
+        }
+        goal.push_str(" $");
+        for (index, suffix) in ["witness", "sound"].into_iter().enumerate() {
+            let at = 2 * row + index;
+            assert_eq!(specs[at], format!("theorem {stem}_{suffix}: {hyp} > {goal};"));
+            assert_eq!(proofs[at], format!("pub theorem {stem}_{suffix} (h: {hyp}): {goal} = 'h;"));
+        }
+    }
+}
+
+#[test]
+fn shift_columns_keep_wrapped_source_bits_and_resolved_distances() {
+    let input = concat!(
+        "plus 9223372036854775809 0 0\n",
+        "plus 1 0 0\n",
+        "shl $0 $1 0\n",
+        "shr $0 $1 0\n",
+        "shl $0 63 0\n",
+        "shr $0 63 0\n",
+        "shl $0 0 0\n",
+        "shr $0 0 0\n",
+    );
+    let (spec, proof) = replay_columns(input);
+    let specs: Vec<_> = spec.lines().collect();
+    let proofs: Vec<_> = proof.lines().collect();
+    assert_eq!((specs.len(), proofs.len()), (16, 16));
+    let hyp = format!("$ board{} $", " ok".repeat(64));
+    for (row, stem, left, distance, result) in [
+        (2, "row2op28ref3x0y1z0", true, 1, 2u64),
+        (3, "row3op29ref3x0y1z0", false, 1, 1u64 << 62),
+        (4, "row4op28ref1x0y63z0", true, 63, 1u64 << 63),
+        (5, "row5op29ref1x0y63z0", false, 63, 1),
+        (6, "row6op28ref1x0y0z0", true, 0, 9223372036854775809),
+        (7, "row7op29ref1x0y0z0", false, 0, 9223372036854775809),
+    ] {
+        let mut goal = "$ board".to_owned();
+        for bit in 0..64 {
+            let (source_bit, in_range) = if left {
+                ((bit + 64 - distance) % 64, bit >= distance)
+            } else {
+                ((bit + distance) % 64, bit + distance < 64)
+            };
+            let a = (9223372036854775809u64 >> source_bit) & 1;
+            let b = u8::from(in_range);
+            let args = if result >> bit & 1 == 0 { "ok bad" } else { "bad ok" };
+            goal.push_str(&format!(" ( meet{a}{b} {args} )"));
         }
         goal.push_str(" $");
         for (index, suffix) in ["witness", "sound"].into_iter().enumerate() {

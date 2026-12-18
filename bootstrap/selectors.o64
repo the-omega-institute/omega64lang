@@ -842,8 +842,8 @@ fn sel_arithmetic_graph rows | at op :
   loop
     at rows len eq if 1 return end
     rows at get >op
-    # Bits 21, 22, 24, 25, 26, 27 and 32 select the column opcodes.
-    4552916992 op shr 1 meet not if 0 return end
+    # Bits 21, 22, 24 through 29 and 32 select the column opcodes.
+    5358223360 op shr 1 meet not if 0 return end
     at 11 plus >at
   end 0
 ;
@@ -934,6 +934,16 @@ fn sel_column_proofs rows spec proof | at row op x y w carry k kind cell name st
     rows at get >op
     rows at 5 plus get >x rows at 6 plus get >y
     op 32 eq if x >y 0 >x end
+    # Use the meet table with the rotated source word and the in-range mask.
+    # The rotation retains source bits in columns where the mask is zero.
+    op 28 eq if
+      x y shl x 64 y minus shr or >x
+      18446744073709551615 y shl >y
+    end
+    op 29 eq if
+      x y shr x 64 y minus shl or >x
+      18446744073709551615 y shr >y
+    end
     op sel_column_kind >kind
     rows at 8 plus get >out
     witness 0 cut sound 0 cut
