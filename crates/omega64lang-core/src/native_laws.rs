@@ -547,6 +547,37 @@ proof fn multiply_words(a: int, b: int)
     lemma_mul_mod_noop_general(a,b,modulus());
 }
 
+proof fn component_term(g: Goal, i: u64, prefix: int)
+    requires i < 4, g.z < 4,
+    ensures
+        -1073741824 <= k5::contribution(g,i) <= 1073741824,
+        ({
+            let j = i ^ g.z;
+            let negative = if negative_basis_product(i,j) { 1u64 } else { 0u64 };
+            let flip = if i != 0 { conjugate(g.op) & 1 } else { 0u64 };
+            let term = lane_word(g.x,i).wrapping_mul(lane_word(g.y,j));
+            word(prefix + k5::contribution(g,i)) ==
+                if negative != flip { word(prefix).wrapping_sub(term) }
+                else { word(prefix).wrapping_add(term) }
+        }),
+{
+    let k = g.z;
+    let j = i ^ k;
+    assert(j < 4) by(bit_vector) requires i<4, k<4, j == i^k;
+    signed_word(g.x,i);
+    signed_word(g.y,j);
+    let a = k5::signed(g.x,i);
+    let b = k5::signed(g.y,j);
+    assert(-1073741824 <= a*b <= 1073741824) by(nonlinear_arith)
+        requires -32768<=a<=32767, -32768<=b<=32767;
+    assert(negative_basis_product(i,j) == (i != 0 && j != 0 && (i == j || (i == 2 && j == 1)
+        || (i == 3 && j == 2) || (i == 1 && j == 3))));
+    let c = conjugate(g.op);
+    assert(c & 1 == c) by(bit_vector) requires c <= 1;
+    multiply_words(a,b);
+    add_words(prefix,a*b);
+}
+
 proof fn encoded_component(g: Goal,n: nat)
     requires n <= 4, g.z < 4,
     ensures component_prefix(g.x,g.y,g.z,conjugate(g.op),n) == word(k5::partial(g,n as u64)),
@@ -555,23 +586,9 @@ proof fn encoded_component(g: Goal,n: nat)
 {
     if n > 0 {
         let i = (n-1) as u64;
-        let k = g.z;
-        let j = i^k;
-        assert(j < 4) by(bit_vector) requires i<4, k<4, j == i^k;
         encoded_component(g,(n-1) as nat);
-        signed_word(g.x,i);
-        signed_word(g.y,j);
-        let a = k5::signed(g.x,i);
-        let b = k5::signed(g.y,j);
         let partial = k5::partial(g,i);
-        assert(-1073741824 <= a*b <= 1073741824) by(nonlinear_arith)
-            requires -32768<=a<=32767, -32768<=b<=32767;
-        assert(negative_basis_product(i,j) == (i != 0 && j != 0 && (i == j || (i == 2 && j == 1)
-            || (i == 3 && j == 2) || (i == 1 && j == 3))));
-        let c = conjugate(g.op);
-        assert(c & 1 == c) by(bit_vector) requires c <= 1;
-        multiply_words(a,b);
-        add_words(partial,a*b);
+        component_term(g,i,partial);
         assert(k5::partial(g,n as u64) == partial + k5::contribution(g,i));
     }
 }

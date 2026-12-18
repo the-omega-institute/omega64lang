@@ -292,6 +292,74 @@ fn arithmetic_replay_matches_unsigned_boundaries() {
 }
 
 #[test]
+fn scalar_expansions_stay_together_at_the_segment_boundary() {
+    use super::k5::Trace;
+
+    for (op, width, distance, expected) in [
+        (0, 1, 2, 3), (5, 2, 64, 0), (6, 2, u64::MAX, 0),
+        (10, 5, 1, 1), (11, 8, 2, 1),
+    ] {
+        for extra in 0..=1 {
+            let mut trace = Trace::new();
+            let prefix = 4096 - width + extra;
+            let mut x = literal(0);
+            let mut y = literal(0);
+            for i in 0..prefix {
+                let v = if i == 0 { 1 } else { distance };
+                let word = trace.numeric(0, literal(v), literal(0)).unwrap();
+                if i == 0 { x = word; } else { y = word; }
+            }
+            let out = trace.numeric(op, x, y).unwrap();
+            assert_eq!(out.value, expected);
+            assert_eq!(out.origin, Some((extra, if extra == 0 { 4095 } else { width as u64 - 1 })));
+            let stats = trace.finish().unwrap();
+            assert_eq!(stats.rows, 4096 + extra as u64);
+            assert_eq!(stats.segments, 1 + extra);
+            // A cross-segment operand is a literal. Only internal edges survive.
+            let (internal, external) = match op {
+                0 => (0, 2),
+                5 | 6 => (0, 3),
+                10 => (5, 2),
+                11 => (7, 6),
+                _ => unreachable!(),
+            };
+            assert_eq!(stats.edges, internal + if extra == 0 { external } else { 0 });
+        }
+    }
+}
+
+#[test]
+fn scalar_seal_failure_precedes_domain_error_and_never_splits_a_condition() {
+    use super::k5::Trace;
+
+    for (op, reason) in [(3, "division by zero"), (4, "remainder by zero")] {
+        let mut trace = Trace::new();
+        for _ in 0..4094 {
+            trace.numeric(0, literal(0), literal(0)).unwrap();
+        }
+        trace.condition(literal(u64::MAX)).unwrap();
+        for _ in 3..4096 {
+            trace.numeric(0, literal(0), literal(0)).unwrap();
+        }
+        assert_eq!(trace.numeric(op, literal(9), literal(0)).unwrap_err(), reason);
+        let out = trace.numeric(0, literal(1), literal(2)).unwrap();
+        assert_eq!(out.origin, Some((2, 0)));
+        let stats = trace.finish().unwrap();
+        assert_eq!((stats.segments, stats.rows, stats.edges), (3, 8191, 2));
+
+        let mut trace = Trace::new();
+        trace.row(22, [literal(0); 3], 1);
+        for _ in 1..4096 {
+            trace.numeric(0, literal(0), literal(0)).unwrap();
+        }
+        let fault = "scalar segment 1: Rule(0)";
+        assert_eq!(trace.numeric(op, literal(9), literal(0)).unwrap_err(), fault);
+        assert_eq!(trace.condition(literal(1)).unwrap_err(), fault);
+        assert_eq!(trace.finish().unwrap_err(), fault);
+    }
+}
+
+#[test]
 fn k5_rejects_a_false_result_and_bad_reference() {
     use super::k5::Trace;
 
