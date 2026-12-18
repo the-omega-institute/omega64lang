@@ -366,6 +366,21 @@ pub proof fn bitwise_meaning(g: Goal)
     reveal(meaning);
 }
 
+/// Lift a receiver's shift result into the row's word-level relation.
+pub proof fn shift_meaning(g: Goal)
+    requires
+        g.z == 0,
+        g.y < 64,
+        match g.op {
+            28 => g.out == g.x << (g.y as u32),
+            29 => g.out == g.x >> (g.y as u32),
+            _ => false,
+        },
+    ensures meaning(g),
+{
+    reveal(meaning);
+}
+
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
     &&& 0 < nodes.len() <= 4096
     &&& goals.len() == nodes.len()
