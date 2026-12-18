@@ -1587,6 +1587,35 @@
       }
     },
     {
+      "path": "crates/omega64lang-core/src/business_verdict.rs",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "project:omega-core"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/omega64lang-core/src/lib.rs",
+            "operation": "verify.omega-core"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/omega64lang-core/src/control.rs",
       "owner": "omega-core",
       "surface": "product",
