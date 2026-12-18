@@ -10,6 +10,8 @@ use vstd::bits::nat_count_ones;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::assert_seqs_equal;
+#[cfg(verus_keep_ghost)]
+use crate::division_proof::{division_domain, division_quotient, division_remainder};
 
 #[derive(Clone, Copy)]
 pub struct RawNode {
@@ -513,6 +515,20 @@ pub proof fn count_meaning(g: Goal)
     ensures meaning(g),
 {
     crate::native_laws::finish_counts(g);
+}
+
+/// Lift a division column result into the closed word relation.
+pub proof fn division_meaning(g: Goal)
+    requires
+        division_domain(g.op, g.x, g.y, g.z),
+        g.out as int == if g.op == 11 || g.op == 30 {
+            division_quotient(g.op, g.x, g.y)
+        } else {
+            division_remainder(g.op, g.x, g.y)
+        },
+    ensures meaning(g),
+{
+    crate::native_laws::finish_division(g);
 }
 
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {

@@ -842,8 +842,8 @@ fn sel_arithmetic_graph rows | at op :
   loop
     at rows len eq if 1 return end
     rows at get >op
-    # Bits 1 through 6, 15 through 22, 24 through 29 and 32.
-    5360287870 op shr 1 meet not if 0 return end
+    # Bits 1 through 6, 11, 12, 15 through 22 and 24 through 32.
+    8581519486 op shr 1 meet not if 0 return end
     at 11 plus >at
   end 0
 ;
@@ -913,8 +913,8 @@ fn sel_logic_tables sums pairs flags | family i a b value digits form name :
 ;
 
 fn sel_column_kind op | :
-  op 4 eq op 17 eq or op 22 eq or if 0 return end
-  op 6 eq op 24 eq or op 32 eq or if 8 return end
+  op 4 eq op 11 eq or op 17 eq or op 22 eq or op 30 eq or if 0 return end
+  op 6 eq op 12 eq or op 24 eq or op 31 eq or op 32 eq or if 8 return end
   op 26 eq if 24 return end
   op 5 eq op 16 eq or op 18 eq or op 27 eq or if 32 return end
   16
@@ -959,7 +959,7 @@ fn sel_transpose_swap word distance mask | differing :
 
 # The receiver resolves each edge from earlier checked rows independently.
 fn sel_column_proofs rows spec proof | at row op x y lower axes no11_low no11_high
-    w carry k kind cell name stem hyp
+    t half w carry k kind cell name stem hyp
     witness sound sums pairs flags out board close first second term :
   sel_ok_board >hyp
   buf >name buf >witness buf >sound
@@ -998,6 +998,19 @@ fn sel_column_proofs rows spec proof | at row op x y lower axes no11_low no11_hi
     op 4 eq op 17 eq or if
       4 x 1 shr 0 0 eval >y
       x 1 meet >x
+    end
+    op 11 12 between op 30 31 between or if
+      x >t
+      op 11 12 between if x 1 minus >t end
+      op 11 eq op 30 eq or if
+        # Both doubled quantities plus the low dividend bit fit in t.
+        t 1 shr >half
+        half y div 1 shl >x
+        half y rem 1 shl t 1 meet plus y lt not >y
+      else
+        # Keep the original dividend as the left operand in both conventions.
+        t y div y times >y
+      end
     end
     op 15 eq if
       x y axes 0 3 sel_plane_part >lower

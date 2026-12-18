@@ -73,7 +73,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 ## 按列证明
 
 用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0)
-编译只含 `pinch`、`coherence`、`transpose`、`count`、`zoom`、`eyes`、`plane`、`cell`、`shell`、`conj`、`no11`、`shadow`、`plus`、`minus`、`neg`、`meet`、`and`、`or`、`xor`、`shl`、`shr` 的程序。普通入口和 `--selectors` 都走这条路径。
+编译只含 `pinch`、`coherence`、`transpose`、`count`、`zoom`、`eyes`、`quot`、`rem`、`plane`、`cell`、`shell`、`conj`、`no11`、`shadow`、`plus`、`minus`、`neg`、`meet`、`and`、`or`、`xor`、`shl`、`shr`、`div`、`mod` 的程序。普通入口和 `--selectors` 都走这条路径。
 输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
 用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
 
@@ -91,6 +91,9 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 `count` 和 `shell` 的列将 `w` 的最低位与 `w >> 1` 的置位数相加，
 其中 `count` 的 `w` 是 `x`，`shell` 的 `w` 是 `x >> 3`。
 `eyes` 的列用 30 减去 `(x | (x >> 1)) & 0x0555555555555555` 的置位数。
+`quot` 和 `rem` 使用 `t = x - 1`，`div` 和 `mod` 使用 `t = x`。
+商的列将 `2 * ((t / 2) / y)` 与 `2 * ((t / 2) % y) + t % 2 >= y` 的指示位相加。
+余数的列从 `x` 中减去 `(t / y) * y`。两种约定都要求除数为正，正余数约定还要求 `x > 0`。
 定理名保留前行引用的原始序号。
 
 编译器仅按长度排除明显错误的前缀。接收方须用独立选定的创世规格核对完整前缀和 MM0B，
