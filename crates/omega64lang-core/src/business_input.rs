@@ -37,6 +37,64 @@ enum Scan {
 #[cfg(verus_keep_ghost)]
 verus! {
 
+use crate::business_render as render;
+use vstd::string::StringSliceAdditionalSpecFns;
+
+proof fn spelling(s: &str)
+    requires s@.len() > 0,
+        forall |j:int| 0 <= j < s@.len() ==> 97 <= (#[trigger] s@[j]) as int <= 122
+            || 48 <= s@[j] as int <= 57,
+    ensures render::mnemonic(s.spec_bytes()),
+{
+    assert forall |j:int| 0 <= j < s@.len() implies ((#[trigger] s@[j]) as int) < 128 by {}
+    assert(vstd::string::is_ascii(s));
+    vstd::string::is_ascii_spec_bytes(s);
+    assert forall |j:int| 0 <= j < s.spec_bytes().len()
+        implies render::letter_or_digit(#[trigger] s.spec_bytes()[j]) by {
+        assert(s.spec_bytes()[j] == s@[j] as u8);
+    }
+}
+
+// Literal reveals supply character facts for the actual receiver table.
+pub(crate) proof fn mnemonic_at(k: int)
+    requires 0 <= k < NAMES@.len(),
+    ensures render::mnemonic(NAMES@[k].spec_bytes()),
+{
+    if k == 0 { reveal_strlit("pinch"); spelling(NAMES@[0]); }
+    if k == 1 { reveal_strlit("coherence"); spelling(NAMES@[1]); }
+    if k == 2 { reveal_strlit("transpose"); spelling(NAMES@[2]); }
+    if k == 3 { reveal_strlit("count"); spelling(NAMES@[3]); }
+    if k == 4 { reveal_strlit("zoom"); spelling(NAMES@[4]); }
+    if k == 5 { reveal_strlit("eyes"); spelling(NAMES@[5]); }
+    if k == 6 { reveal_strlit("step"); spelling(NAMES@[6]); }
+    if k == 7 { reveal_strlit("hit"); spelling(NAMES@[7]); }
+    if k == 8 { reveal_strlit("dot"); spelling(NAMES@[8]); }
+    if k == 9 { reveal_strlit("spin"); spelling(NAMES@[9]); }
+    if k == 10 { reveal_strlit("quot"); spelling(NAMES@[10]); }
+    if k == 11 { reveal_strlit("rem"); spelling(NAMES@[11]); }
+    if k == 12 { reveal_strlit("crt"); spelling(NAMES@[12]); }
+    if k == 13 { reveal_strlit("tick"); spelling(NAMES@[13]); }
+    if k == 14 { reveal_strlit("plane"); spelling(NAMES@[14]); }
+    if k == 15 { reveal_strlit("cell"); spelling(NAMES@[15]); }
+    if k == 16 { reveal_strlit("shell"); spelling(NAMES@[16]); }
+    if k == 17 { reveal_strlit("conj"); spelling(NAMES@[17]); }
+    if k == 18 { reveal_strlit("no11"); spelling(NAMES@[18]); }
+    if k == 19 { reveal_strlit("shadow"); spelling(NAMES@[19]); }
+    if k == 20 { reveal_strlit("meet"); spelling(NAMES@[20]); }
+    if k == 21 { reveal_strlit("plus"); spelling(NAMES@[21]); }
+    if k == 22 { reveal_strlit("times"); spelling(NAMES@[22]); }
+    if k == 23 { reveal_strlit("minus"); spelling(NAMES@[23]); }
+    if k == 24 { reveal_strlit("and"); spelling(NAMES@[24]); }
+    if k == 25 { reveal_strlit("or"); spelling(NAMES@[25]); }
+    if k == 26 { reveal_strlit("xor"); spelling(NAMES@[26]); }
+    if k == 27 { reveal_strlit("shl"); spelling(NAMES@[27]); }
+    if k == 28 { reveal_strlit("shr"); spelling(NAMES@[28]); }
+    if k == 29 { reveal_strlit("div"); spelling(NAMES@[29]); }
+    if k == 30 { reveal_strlit("mod"); spelling(NAMES@[30]); }
+    if k == 31 { reveal_strlit("neg"); spelling(NAMES@[31]); }
+    if k == 32 { reveal_strlit("mulq"); spelling(NAMES@[32]); }
+}
+
 spec fn continues(b: u8, mode: Scan) -> bool {
     let blank = b == 9 || b == 12 || b == 13 || b == 32;
     match mode {

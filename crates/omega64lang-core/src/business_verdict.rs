@@ -82,6 +82,43 @@ proof fn traces(nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>, entr
     }
 }
 
+proof fn canonical_rows(nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>)
+    requires graph::closed(nodes, goals),
+    ensures render::well_formed(render::canonical_statements(nodes), names()),
+{
+    let rows = render::canonical_statements(nodes);
+    assert forall |i: int| 0 <= i < rows.len() implies {
+        let row = #[trigger] rows[i];
+        &&& row.dest == i
+        &&& 1 <= row.op <= names().len()
+        &&& render::mnemonic(names()[row.op as int - 1])
+    } by {
+        assert(graph::closed_row(nodes, goals, i));
+        input::mnemonic_at(nodes[i].op as int - 1);
+    }
+}
+
+/// Independent input, graph, layout and byte conditions for the receiver.
+pub open spec fn candidate(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
+    reference: Seq<u8>, nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>,
+    views: Seq<crate::Layout>, split: int) -> bool {
+    let rows = render::canonical_statements(nodes);
+    &&& input::inputs(source, expected, nodes, goals, names())
+    &&& graph::closed(nodes, goals)
+    &&& views.len() == nodes.len() && graph::view_prefix(nodes, views)
+    &&& render::sole_entry(reference, split)
+    &&& rust == reference.take(split) + render::statement_body(rows, names())
+}
+
+pub open spec fn admissible(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
+    reference: Seq<u8>) -> bool {
+    exists |nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>,
+        views: Seq<crate::Layout>, split: int|
+        #![trigger input::inputs(source, expected, nodes, goals, names()),
+            graph::view_prefix(nodes, views), render::sole_entry(reference, split)]
+        candidate(source, expected, rust, reference, nodes, goals, views, split)
+}
+
 pub open spec fn verified(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
     reference: Seq<u8>, head: Seq<u8>) -> bool {
     &&& exists |nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>|
@@ -94,7 +131,9 @@ pub open spec fn verified(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
 
 /// The caller checks UTF-8, chooses the trusted reference and validates its runtime.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures result.is_ok() ==> verified(source@, expected@, rust@, reference@, result.unwrap()@),
+    ensures
+        result.is_ok() <==> admissible(source@, expected@, rust@, reference@),
+        result.is_ok() ==> verified(source@, expected@, rust@, reference@, result.unwrap()@),
 ))]
 pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8])
     -> Result<&'a [u8], Error>
@@ -113,10 +152,34 @@ pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8
     let labels = table.as_slice();
     #[cfg(verus_keep_ghost)]
     proof! { vstd::assert_seqs_equal!(render::catalogue(labels@), names()); }
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof_decl! {
+        let ghost (ns, gs, vs, split) = choose |ns: Seq<graph::RawNode>, gs: Seq<graph::Observation>,
+            vs: Seq<crate::Layout>, split: int|
+            #[trigger] candidate(source@, expected@, rust@, reference@, ns, gs, vs, split);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if admissible(source@, expected@, rust@, reference@) {
+            assert(candidate(source@, expected@, rust@, reference@, ns, gs, vs, split));
+            input::inputs_readable(source@, expected@, names(), ns, gs);
+        }
+    }
     let (nodes, goals) = match input::read_inputs(source, expected, labels) {
         Ok(pair) => pair,
         Err((role, error)) => return Err(Error::Input(role, error)),
     };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if admissible(source@, expected@, rust@, reference@) {
+            assert(nodes@ == ns && goals@ == gs);
+            canonical_rows(ns, gs);
+            assert(render::sole_entry(reference@, split));
+            vstd::assert_seqs_equal!(rust@.take(split), reference@.take(split));
+            vstd::assert_seqs_equal!(rust@.skip(split),
+                render::statement_body(render::canonical_statements(ns), names()));
+        }
+    }
     if nodes.is_empty() { return Err(Error::Empty); }
     if nodes.len() != goals.len() { return Err(Error::Length(nodes.len(), goals.len())); }
     let raw = nodes.as_slice();
@@ -142,12 +205,14 @@ pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8
     };
     let mut row = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant row <= stop <= goals.len(),
+        invariant row <= stop <= goals.len(), graph::closed(nodes@, goals@),
         decreases stop - row,
     ))]
     while row < stop {
         let g = goals[row];
         if matches!(g.op, 11 | 12 | 30 | 31) {
+            #[cfg(verus_keep_ghost)]
+            proof! { graph::closed_division(nodes@, goals@, row as int); }
             match crate::division_proof::eval_division(g.op, g.x, g.y, g.z) {
                 Some(value) if value == g.out => (),
                 _ => return Err(Error::Division(row)),
@@ -156,10 +221,21 @@ pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8
         row += 1;
     }
     match views {
-        Err(e) => Err(Error::View(e)),
+        Err(e) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if admissible(source@, expected@, rust@, reference@) {
+                    graph::valid_views_exclude_error(nodes@, vs, e);
+                }
+            }
+            Err(Error::View(e))
+        }
         Ok(_views) => {
             #[cfg(verus_keep_ghost)]
             proof! {
+                assert(candidate(source@, expected@, rust@, reference@, nodes@, goals@,
+                    _views@, head@.len() as int));
+                assert(admissible(source@, expected@, rust@, reference@));
                 assert(graph::view_prefix(nodes@, _views@));
                 assert(exists |v: Seq<crate::Layout>| #[trigger] v.len() == nodes.len()
                     && graph::view_prefix(nodes@, v));
