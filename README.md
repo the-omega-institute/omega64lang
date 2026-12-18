@@ -50,8 +50,13 @@ seal still counts if division by zero then prevents the write. The proof binds
 each row, operand and reference, the result and the edge count. It preserves
 closure given a closed or empty segment and words from literals, earlier
 segments or matching rows of the current segment. It also preserves the
-validity of existing word sources. The host still supplies the decoded
-instructions and operands, timing and diagnostics. Timing for a rollover
+validity of existing word sources. For all twelve binary word operations,
+[numeric_step](crates/omega64lang-core/src/procedure.rs) takes the actual
+two stack operands and pushes the last written row with its original tag.
+The operand pops cost three ticks including dispatch. An arithmetic failure
+precedes the output tick. If the push fails, the written rows and seal still
+count. The host supplies decoded instructions, the stack and frame boundary,
+condition callbacks, timing and diagnostics. Timing for a rollover
 includes the expansion. Full execution and provenance across calls, I/O,
 Rust semantics and rustc remain outside this proof. The research
 repository checks business results against independent goals. See the

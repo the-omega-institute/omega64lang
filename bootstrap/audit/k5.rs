@@ -1,6 +1,6 @@
 use omega64lang_core::audit_rules::K5_ROWS as ROWS;
 use omega64lang_core::scalar_closure::expansion::Expansion;
-use omega64lang_core::procedure::{raw_step, DataFault, Kind};
+use omega64lang_core::procedure::{numeric_step, raw_step, DataFault, Kind, NumericFault};
 pub use omega64lang_core::control::ReplayWord as Word;
 use omega64lang_core::scalar_closure::{empty_segment, RawEvent, ReplaySegment, Seal, SealFault};
 use std::time::{Duration, Instant};
@@ -38,32 +38,56 @@ impl Trace {
         word
     }
 
-    // verus-boundary fc323bbad9e7c7fbdbdaa51a9db51ac86c797d7c8367211fe73d05ea25dc1ee3 已证展开负责预留、换段和所写行。宿主记录引用数量及换段耗时，算术错误也先累计已核验的段。
+    // verus-boundary 77f21d3a849666d4874adfc3da0f4359c0f4c801f6db0785ae9c19f866da0b72 计入已核验的封段和实际引用，即使返回字未能压栈。
     #[inline]
-    fn expand(&mut self, request: Expansion) -> Result<Word, String> {
-        let began = (self.segment.rows() > ROWS - 8).then(Instant::now);
-        let (sealed, written) = self.segment.expand(request).map_err(|e| self.diagnostic(e))?;
+    fn charge(&mut self, sealed: Option<Seal>, edges: u64, began: Option<Instant>) {
         if let Some(s) = sealed {
             self.account(s, began.expect("scalar expansions use at most eight rows"));
         }
-        let (word, edges) = written.ok_or_else(|| match request {
-            Expansion::Numeric(3, ..) => "division by zero".into(),
-            Expansion::Numeric(4, ..) => "remainder by zero".into(),
-            Expansion::Numeric(op, ..) => format!("invalid numeric primitive {op}"),
-            Expansion::Condition(_) => "missing K5 condition".into(),
-        })?;
         self.stats.edges += edges;
-        Ok(word)
     }
 
-    // verus-boundary 8be6c2c54e44819d589b5cbcfe6b585f76b5d6256ed20fcf4c84ee4ba6fb676e 将分支弹出的字交给三行非零检查，控制步骤单独决定跳转。
+    // verus-boundary edc78f2b84b23c9a8285d829c346000184788f842be9a6cc2a12cd8555ef8677 将分支弹出的字交给三行非零检查，控制步骤单独决定跳转。
     pub fn condition(&mut self, word: Word) -> Result<(), String> {
-        self.expand(Expansion::Condition(word)).map(|_| ())
+        let began = (self.segment.rows() > ROWS - 3).then(Instant::now);
+        let (sealed, written) = self.segment.expand(Expansion::Condition(word))
+            .map_err(|e| self.diagnostic(e))?;
+        let (_, edges) = written.ok_or("missing K5 condition")?;
+        self.charge(sealed, edges, began);
+        Ok(())
     }
 
-    // verus-boundary 47b250475e0fda6282113e8aa4f7e5094fd9645afdbc916f0ecea60ebf192d19 传入原始 VM 操作和两个带来源的字，返回已记录的末行。
-    pub fn numeric(&mut self, op: usize, x: Word, y: Word) -> Result<Word, String> {
-        self.expand(Expansion::Numeric(op, x, y))
+    // verus-boundary 6aeb162d52535804c01b07121113a1dbce9d574f8b20a74aadbffcdd3292ce1b 由已证数值步骤取栈操作数并写回末行，宿主累计实际收据。
+    #[inline]
+    pub fn arithmetic(&mut self, kind: Kind, stack: &mut Vec<Word>, base: usize, fuel: &mut usize)
+        -> Option<Result<(), DataFault<NumericFault>>>
+    {
+        let began = (self.segment.rows() > ROWS - 8).then(Instant::now);
+        let (out, event) = numeric_step(kind, &mut self.segment, stack, base, fuel)?;
+        if let Some((sealed, edges)) = event {
+            self.charge(sealed, edges, began);
+        }
+        Some(out)
+    }
+
+    // verus-boundary 2fcb57b6b57d5496274fac0fb3b76b4d4b1474742ac224f3b6a2a90fc877e181 按封段或算术错误翻译数值步骤的诊断。
+    pub fn numeric_error(&self, fault: NumericFault) -> String {
+        match fault {
+            NumericFault::Seal(f) => self.diagnostic(f),
+            NumericFault::Undefined(3) => "division by zero".into(),
+            NumericFault::Undefined(4) => "remainder by zero".into(),
+            NumericFault::Undefined(i) => format!("invalid numeric primitive {i}"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn numeric(&mut self, op: usize, x: Word, y: Word) -> Result<Word, String> {
+        let mut stack = vec![x, y];
+        let mut fuel = 4;
+        self.arithmetic(Kind::Op(op), &mut stack, 0, &mut fuel).unwrap()
+            .map_err(|e| super::replay::data_error(e, |f| self.numeric_error(f)))?;
+        assert_eq!((stack.len(), fuel), (1, 0));
+        Ok(stack[0])
     }
 
     // verus-boundary 759f41adbb52e5158a65bb5041fcb567ac874ceffe4c1cd105155647b5f47385 将显式调用交给已证的栈与段步骤。即使返回扣费失败，仍按真实事件累计无效次数或换段和引用计数。

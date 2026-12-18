@@ -195,7 +195,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary 4b94fa38c849d163826dc0fd1be702227d669426ddbc5ece54a1b8c32380b064 文本和缓冲区、显式 K5、其余数据步骤分别由已证入口执行。宿主累计计费并翻译诊断。
+    // verus-boundary 7e46171dcd9bc7658351b2bb2052a8c874d6d928a94c462bab2673f742393f27 文本和缓冲区、数值、显式 K5、其余数据步骤分别由已证入口执行。宿主累计计费并翻译诊断。
     fn step(
         &mut self,
         kind: Kind,
@@ -206,13 +206,16 @@ impl Interpreter<'_> {
         let mut left = self.fuel;
         let result = match buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left) {
             Some(out) => out.map_err(|e| data_error(e, buffer_error)),
-            None => match self.trace.explicit(kind, stack, prefix, &mut left) {
-                Some(out) => out.map_err(|e| data_error(e, |fault| self.trace.diagnostic(fault))),
-                None => data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
+            None => if let Some(result) = self.trace.arithmetic(kind, stack, prefix, &mut left) {
+                result.map_err(|e| data_error(e, |f| self.trace.numeric_error(f)))
+            } else if let Some(out) = self.trace.explicit(kind, stack, prefix, &mut left) {
+                out.map_err(|e| data_error(e, |fault| self.trace.diagnostic(fault)))
+            } else {
+                data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
                     |args, count| match kind {
                         Kind::Op(op) => self.operation(op, &args[..count]),
                         _ => unreachable!("only remaining primitives call the host"),
-                    }).map_err(|e| data_error(e, |message| message)),
+                    }).map_err(|e| data_error(e, |message| message))
             },
         };
         self.stats.ticks += self.fuel - left;
@@ -220,11 +223,10 @@ impl Interpreter<'_> {
         result
     }
 
-    // verus-boundary 9ef407f4eaf514e21b85e764f1cdd0ff625ec8accb0d153b776b1381a37a7cf1 处理剩余的数值、丢弃、报错、文件暂存与模式读取。
+    // verus-boundary 1aa9efe0b58bf3175e88222617986fd6432f969e66698a1766c94f5c36152378 处理丢弃、报错、文件暂存与模式读取。
     fn operation(&mut self, op: usize, args: &[Word]) -> Result<Option<Word>> {
         let word = |slot: usize| args[slot].value;
         let out = match op {
-            0..=11 => self.trace.numeric(op, args[0], args[1])?,
             22 => return Ok(None),
             23 => {
                 return Err(format!(
@@ -261,8 +263,8 @@ impl Interpreter<'_> {
     }
 }
 
-// verus-boundary cb1f34520520981c99a8111fd0b2fb9fecc005ca46699d36e10afee924e44b7c 将栈和参数错误转成宿主诊断，执行错误由所属步骤翻译。
-fn data_error<E>(fault: DataFault<E>, describe: impl FnOnce(E) -> String) -> String {
+// verus-boundary 3bc1c42374050e048950d6a6508e90747a43b1e1eb5bf06c4e8fc16bbf4be3be 将栈和参数错误转成宿主诊断，执行错误由所属步骤翻译。
+pub(super) fn data_error<E>(fault: DataFault<E>, describe: impl FnOnce(E) -> String) -> String {
     match fault {
         DataFault::Local(LocalFault::Slot) => "invalid local slot".into(),
         DataFault::Local(LocalFault::Frame) | DataFault::Frame => "invalid active stack frame".into(),
@@ -432,6 +434,47 @@ mod buffer_regressions {
             assert_eq!(error, "tick limit exceeded", "op {op}");
             assert_eq!(vm.fuel, 0, "op {op}");
             assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [99, 0]);
+        }
+    }
+
+    #[test]
+    fn numeric_stack_keeps_the_last_row_and_caller_across_rollover() {
+        let caller = Word { value: 1, origin: Some((0, 0)) };
+        for (prior, segment, row, edges) in [(4088, 0, 4095, 13), (4089, 1, 7, 7)] {
+            let mut vm = machine(4);
+            let mut stack = vec![caller];
+            for i in 0..prior {
+                let v = u64::from(i == 0);
+                let w = vm.trace.row(22, [literal(v), literal(0), literal(0)], v);
+                if i == 1 { stack.push(w); }
+            }
+            stack.push(caller);
+            let mut slots = [caller];
+            vm.step(Kind::Op(11), 1, &mut slots, &mut stack).unwrap();
+            assert_eq!(stack, [caller, Word { value: 1, origin: Some((segment, row)) }]);
+            assert_eq!(slots, [caller]);
+            assert_eq!((vm.fuel, vm.stats.ticks), (0, 4));
+            let stats = vm.trace.finish().unwrap();
+            assert_eq!((stats.rows, stats.segments, stats.edges), (prior + 8, segment + 1, edges));
+        }
+    }
+
+    #[test]
+    fn numeric_output_fault_preserves_rows_and_arithmetic_fault_precedes_push() {
+        for (op, divisor, budget, rows, error) in [
+            (10, 0, 3, 5, "tick limit exceeded"),
+            (3, 0, 3, 0, "division by zero"),
+            (4, 0, 3, 0, "remainder by zero"),
+            (3, 1, 4, 1, "value stack limit exceeded"),
+        ] {
+            let mut vm = machine(budget);
+            let mut stack = vec![literal(42); 16384];
+            stack.extend([literal(0), literal(divisor)]);
+            let out = vm.step(Kind::Op(op), 16384, &mut [], &mut stack);
+            assert_eq!(out.unwrap_err(), error);
+            assert_eq!(stack, vec![literal(42); 16384]);
+            assert_eq!((vm.fuel, vm.stats.ticks), (0, budget));
+            assert_eq!(vm.trace.finish().unwrap().rows, rows);
         }
     }
 
