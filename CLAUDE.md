@@ -250,3 +250,15 @@ separately under [the original roadmap](https://github.com/the-omega-institute/o
 Do not count a Rust result, a Verus proof or a matching trace as an
 MM0 calculation.
 
+### Stage delivery
+
+Define the stage outcome and its original acceptance criteria in the
+owning issue before implementation. Push intermediate commits to the
+stage's integration branch and validate the pinned changes locally.
+Keep failures and partial results on that branch. Open a merge PR for
+the complete stage only after the local evidence covers its agreed
+scope. Run the required CI for that candidate, merge the stage and
+verify the landed tree and actual consumers. Never turn a partial
+result into a completed stage by narrowing its scope. A stage merge
+does not authorize a kernel freeze or release.
+
