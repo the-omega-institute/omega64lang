@@ -443,22 +443,50 @@ fn field_columns_keep_both_transformed_inputs_and_source_stems() {
 
 #[test]
 fn count_columns_keep_split_operands_and_carry_or_borrow() {
-    let (spec, proof) = replay_columns(concat!(
+    assert_arithmetic_columns(concat!(
         "transpose 18446744073709551615 0 0\n",
         "count $0 0 0\n",
         "eyes 0x03ffffffffffffff 0 0\n",
         "cell 7 0 0\n",
         "shell $3 0 0\n",
-    ));
-    let specs: Vec<_> = spec.lines().collect();
-    let proofs: Vec<_> = proof.lines().collect();
-    assert_eq!((specs.len(), proofs.len()), (10, 10));
-    let hyp = format!("$ board{} $", " ok".repeat(64));
-    for (row, stem, family, x, y) in [
+    ), &[
         (1, "row1op4ref1x0y0z0", "add", 1u64, 63u64),
         (2, "row2op6ref0x288230376151711743y0z0", "sub", 30, 29),
         (4, "row4op17ref1x3y0z0", "add", 1, 2),
-    ] {
+    ]);
+}
+
+#[test]
+fn division_columns_keep_quotient_halves_and_remainder_product() {
+    assert_arithmetic_columns(concat!(
+        "plus 21 0 0\n",
+        "plus 3 0 0\n",
+        "quot $0 $1 0\n",
+        "rem $0 $1 0\n",
+        "div $0 $1 0\n",
+        "mod $0 $1 0\n",
+        "div 18446744073709551615 1 0\n",
+        "quot 18446744073709551615 18446744073709551615 0\n",
+        "rem 18446744073709551615 18446744073709551615 0\n",
+    ), &[
+        (2, "row2op11ref3x0y1z0", "add", 6, 0),
+        (3, "row3op12ref3x0y1z0", "sub", 21, 18),
+        (4, "row4op30ref3x0y1z0", "add", 6, 1),
+        (5, "row5op31ref3x0y1z0", "sub", 21, 21),
+        (6, "row6op30ref0x18446744073709551615y1z0", "add", u64::MAX - 1, 1),
+        (7, "row7op11ref0x18446744073709551615y18446744073709551615z0", "add", 0, 0),
+        (8, "row8op12ref0x18446744073709551615y18446744073709551615z0", "sub", u64::MAX, 0),
+    ]);
+}
+
+fn assert_arithmetic_columns(input: &str, expected: &[(usize, &str, &str, u64, u64)]) {
+    let (spec, proof) = replay_columns(input);
+    let specs: Vec<_> = spec.lines().collect();
+    let proofs: Vec<_> = proof.lines().collect();
+    let lines = input.lines().count() * 2;
+    assert_eq!((specs.len(), proofs.len()), (lines, lines));
+    let hyp = format!("$ board{} $", " ok".repeat(64));
+    for &(row, stem, family, x, y) in expected {
         let mut witness = "$ board".to_owned();
         let mut sound = "$ board".to_owned();
         let mut flag = 0;

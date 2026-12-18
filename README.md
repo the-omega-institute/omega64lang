@@ -84,8 +84,9 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 ## Column proofs
 
 For a program containing only `pinch`, `coherence`, `transpose`, `count`,
-`zoom`, `eyes`, `plane`, `cell`, `shell`, `conj`, `no11`, `shadow`, `plus`, `minus`, `neg`, `meet`,
-`and`, `or`, `xor`, `shl` and `shr`, use
+`zoom`, `eyes`, `quot`, `rem`, `plane`, `cell`, `shell`, `conj`, `no11`,
+`shadow`, `plus`, `minus`, `neg`, `meet`, `and`, `or`, `xor`, `shl`, `shr`,
+`div` and `mod`, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
 [64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0).
 The ordinary and `--selectors` entries share this path. Its four outputs are
@@ -122,6 +123,11 @@ The `count` and `shell` columns add the low bit of `w` to the population
 count of `w >> 1`. The word `w` is `x` for `count` and `x >> 3` for
 `shell`. The `eyes` columns subtract the population count of
 `(x | (x >> 1)) & 0x0555555555555555` from 30.
+The division rows use `t = x - 1` for `quot` and `rem`, and `t = x` for
+`div` and `mod`. The quotient columns add `2 * ((t / 2) / y)` to the
+indicator that `2 * ((t / 2) % y) + t % 2 >= y`. The remainder columns
+subtract `(t / y) * y` from `x`. The divisor is positive in both
+conventions. The positive-remainder convention also requires `x > 0`.
 References keep the source row number in the theorem stem.
 
 The compiler's prefix length check only catches size mismatches. Verify the
