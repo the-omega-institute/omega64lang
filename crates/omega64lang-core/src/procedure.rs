@@ -10,7 +10,10 @@ use crate::control::{
     selected_pc, valid_pc_move,
 };
 use crate::buffer_rules::{HeapFault, ReplayHeap};
-use crate::scalar_closure::{RawEvent, ReplaySegment, SealFault};
+use crate::scalar_closure::{RawEvent, ReplaySegment, Seal, SealFault};
+use crate::scalar_closure::expansion::Expansion;
+#[cfg(verus_keep_ghost)]
+use crate::scalar_closure::expansion::{self, Receipt};
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -1486,6 +1489,125 @@ pub fn raw_step(kind: Kind, seg: &mut ReplaySegment,
     proof! {
         assert(can_invoke(kind, PRIMITIVES@, 0, base, before, initial));
         assert(raw_completion(kind, &prior, seg, before, stack@, initial, *fuel, r, out));
+    }
+    Some(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumericFault {
+    Seal(SealFault),
+    Undefined(usize),
+}
+
+pub type NumericStatus = (Result<(), DataFault<NumericFault>>, Option<(Option<Seal>, u64)>);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn operands(i: usize, stack: Seq<ReplayWord>) -> Expansion {
+    Expansion::Numeric(i, stack[stack.len()-2], stack.last())
+}
+
+pub open spec fn numeric_completion(i: usize, prev: &ReplaySegment, next: &ReplaySegment,
+    stack: Seq<ReplayWord>, after: Seq<ReplayWord>, fuel: usize, left: usize,
+    r: Receipt, out: NumericStatus) -> bool {
+    let prefix = stack.take(stack.len() - 2);
+    let e = operands(i, stack);
+    &&& expansion::transition(prev, next, e, r)
+    &&& match r {
+        Err(f) => out == (Err(DataFault::Host(NumericFault::Seal(f))), None)
+            && after == prefix && left + 3 == fuel,
+        Ok((seal, None)) => out == (Err(DataFault::Host(NumericFault::Undefined(i))), Some((seal, 0u64)))
+            && after == prefix && left + 3 == fuel,
+        Ok((seal, Some((word, edges)))) => {
+            &&& out.1 == Some((seal, edges))
+            &&& out.0 == if fuel == 3 { Err(DataFault::Output(Fault::Fuel)) }
+                else if prefix.len() >= 16384 { Err(DataFault::Output(Fault::Stack)) } else { Ok(()) }
+            &&& left + (if fuel == 3 { 3int } else { 4int }) == fuel
+            &&& after == if out.0.is_ok() { prefix.push(word) } else { prefix }
+            &&& word == expansion::tagged(next.number(), next.nodes().len()-1, word.value)
+            &&& expansion::sourced(next, word)
+            &&& edges == expansion::edge_count(next.number(), e)
+            &&& expansion::wiring(next, next.nodes().len() - expansion::cost(e), e, word.value)
+        },
+    }
+}
+
+pub open spec fn numeric_instruction(i: usize, prev: &ReplaySegment, next: &ReplaySegment,
+    base: usize, stack: Seq<ReplayWord>, after: Seq<ReplayWord>, fuel: usize, left: usize,
+    out: NumericStatus) -> bool {
+    if can_invoke(Kind::Op(i), PRIMITIVES@, 0, base, stack, fuel) {
+        exists |r| #[trigger] numeric_completion(i, prev, next, stack, after, fuel, left, r, out)
+    } else {
+        *next == *prev && out.1.is_none() && out.0.is_err()
+            && rejected(Kind::Op(i), PRIMITIVES@, 0, base, stack, fuel, out.0, after, left)
+    }
+}
+}
+
+/// The only candidate for the output push is the actual final K5 row.
+/// A failed push still accounts for the rows and any completed seal.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires old(seg).shaped(),
+    ensures
+        final(seg).shaped(), *final(fuel) <= *old(fuel),
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+        result.is_some() == matches!(kind, Kind::Op(0..=11)),
+        result.is_none() ==> *final(seg) == *old(seg) && final(stack)@ == old(stack)@
+            && *final(fuel) == *old(fuel),
+        result.is_some() && result.unwrap().0.is_ok() ==> data_effect(kind, PRIMITIVES@, base,
+            old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+        forall |w: ReplayWord| #[trigger] expansion::sourced(old(seg), w) ==> expansion::sourced(final(seg), w),
+        match kind {
+            Kind::Op(i) if i <= 11 => {
+                &&& numeric_instruction(i, old(seg), final(seg), base, old(stack)@, final(stack)@,
+                    *old(fuel), *final(fuel), result.unwrap())
+                &&& expansion::sound(old(seg)) && old(stack)@.len() >= 2
+                    && expansion::supplied(old(seg), operands(i, old(stack)@)) ==> expansion::sound(final(seg))
+                &&& result.unwrap().0.is_ok() ==> {
+                    let word = final(stack)@.last();
+                    &&& word == expansion::tagged(final(seg).number(), final(seg).nodes().len()-1, word.value)
+                    &&& expansion::answer(operands(i, old(stack)@), word.value)
+                    &&& expansion::sourced(final(seg), word)
+                }
+            },
+            _ => true,
+        },
+))]
+pub fn numeric_step(kind: Kind, seg: &mut ReplaySegment,
+    stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize,
+) -> Option<NumericStatus> {
+    let Kind::Op(i @ 0..=11) = kind else { return None; };
+    if base > stack.len() { return Some((Err(DataFault::Frame), None)); }
+    #[cfg(verus_keep_ghost)]
+    proof! { crate::audit_rules::numeric_row(i); }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost before = stack@; let ghost initial = *fuel; let ghost prior = *seg; }
+    let mut args = [literal(0); 4];
+    if let Err(e) = arguments(i, PRIMITIVES[i].1, 0, stack, &mut args, base, fuel) {
+        return Some((Err(e), None));
+    }
+    let request = Expansion::Numeric(i, args[0], args[1]);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(request == operands(i, before)); }
+    let r = seg.expand(request);
+    let out = match r {
+        Err(e) => (Err(DataFault::Host(NumericFault::Seal(e))), None),
+        Ok((seal, None)) => (Err(DataFault::Host(NumericFault::Undefined(i))), Some((seal, 0))),
+        Ok((seal, Some((word, edges)))) => {
+            let (spent, status) = commit_output(stack, base, Some(word), *fuel);
+            *fuel -= spent;
+            let answer = match status {
+                Err(e) => Err(DataFault::Output(e)),
+                Ok(()) => Ok(()),
+            };
+            (answer, Some((seal, edges)))
+        },
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(can_invoke(kind, PRIMITIVES@, 0, base, before, initial));
+        assert(numeric_completion(i, &prior, seg, before, stack@, initial, *fuel, r, out));
     }
     Some(out)
 }

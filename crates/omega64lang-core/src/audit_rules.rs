@@ -239,6 +239,14 @@ pub const WORD_RULES: [(&str, &str); 12] = word_rules!(rust_word_rules, index, a
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub proof fn numeric_row(i: usize)
+    requires i <= 11,
+    ensures PRIMITIVES@.len() == 28,
+        PRIMITIVES@[i as int].1 == 2 && PRIMITIVES@[i as int].2 == 1,
+{
+    assert(0 <= i < 12);
+}
+
 pub proof fn raw_rows()
     ensures
         PRIMITIVES@.len() == 28,
