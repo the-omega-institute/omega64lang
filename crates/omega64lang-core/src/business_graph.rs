@@ -23,6 +23,9 @@ pub struct RawNode {
 }
 
 pub use crate::native_k5::Goal as Observation;
+pub use crate::native_proof::replay_value;
+#[cfg(verus_keep_ghost)]
+pub use crate::native_laws::machine_arity;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObservationError {
@@ -682,6 +685,12 @@ pub open spec fn io(op: u64, x: u64, y: u64, z: u64, out: u64) -> Goal {
 /// checked separately, before resolving any executable arguments.
 pub open spec fn row_domain(op: u64, x: u64, y: u64, z: u64) -> bool {
     crate::native_laws::domain(op,x,y,z)
+}
+
+/// The resolved word rule before the replayer attaches reference flags.
+pub open spec fn replay_accepts(op: u64, x: u64, y: u64, z: u64, out: u64) -> bool {
+    let g = io(op, x, y, z, out);
+    arity(g, 0) && meaning(g)
 }
 
 /// A checked target supplies a witness that the real row gate must accept.

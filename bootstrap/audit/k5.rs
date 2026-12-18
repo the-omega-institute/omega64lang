@@ -1,7 +1,6 @@
 use omega64lang_core::audit_rules::{nonzero, segment_fits, word_binary, K5_ROWS as ROWS};
-use omega64lang_core::business_graph::{Observation, RawNode};
+use omega64lang_core::business_graph::{replay_value, Observation, RawNode};
 use omega64lang_core::scalar_closure;
-use omega64mm0_core::eval;
 use std::time::{Duration, Instant};
 
 const ADD: u64 = 22;
@@ -158,27 +157,17 @@ impl Trace {
         Ok(self.binary(opcode, x, y, value))
     }
 
-    // verus-boundary dc71a49ed8a12caadd7262d1a25cccbc8d7e9ea37f3196319208f03fb70911ca 调用冻结 eval 为原始调用取得候选结果并决定是否产生闭合行。段检查独立复核全部收录行。
+    // verus-boundary 7eace54f44d56587fc6c79aa3ef08699958e0da232ea48ce3db0bda2821e9230 用已核验的运行时检查原始三槽，按返回元数保留来源。宿主负责分段、记录和选择返回值，独立段检查复核每个合法调用。
     pub fn raw(&mut self, valid: bool, op: u64, x: Word, y: Word, z: Word) -> Result<Word, String> {
-        let Some(result) = eval(op, x.value, y.value, z.value) else {
+        let Some((result, used)) = replay_value(op, x.value, y.value, z.value) else {
             self.stats.raw_invalid += 1;
             return Ok(0.into());
         };
         self.room(1)?;
         self.has_raw_rows = true;
-        // Reserved and unused inputs must remain literal zero in K5.
-        let x = if op == 19 { 0.into() } else { x };
-        let y = if matches!(op, 1..=4 | 6 | 17..=20 | 32) {
-            0.into()
-        } else {
-            y
-        };
-        let z = if matches!(op, 7 | 8 | 10 | 13 | 33) {
-            z
-        } else {
-            0.into()
-        };
-        let word = self.row(op, [x, y, z], result);
+        let mut args = [x, y, z];
+        args[used as usize..].fill(0.into());
+        let word = self.row(op, args, result);
         Ok(if valid { 1.into() } else { word })
     }
 

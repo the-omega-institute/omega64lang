@@ -1203,38 +1203,72 @@ let s0=r5;
 s0}
 // End of generated runtime.
 
+#[cfg(verus_keep_ghost)]
+use crate::business_graph::{checked_domain, replay_accepts, result_unique, row_domain};
+
+/// Check all three inputs before forgetting the origins of unused zero slots.
+/// The returned pair contains the actual result (even for a validity query)
+/// and the number of slots whose references must be retained.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.is_some() <==> row_domain(op, x, y, z),
+        forall |v: u64| #[trigger] replay_accepts(op, x, y, z, v)
+            <==> r.is_some() && r.unwrap().0 == v,
+        r.is_some() ==> native_k5::meaning(Goal { op, x, y, z, out: r.unwrap().0 }),
+        r.is_some() ==> r.unwrap().1 == machine_arity(op),
+        r.is_some() ==> r.unwrap().1 <= 3,
+        r.is_some() ==> (r.unwrap().1 < 3 ==> z == 0)
+            && (r.unwrap().1 < 2 ==> y == 0) && (r.unwrap().1 == 0 ==> x == 0),
+))]
+pub fn replay_value(op: u64, x: u64, y: u64, z: u64) -> Option<(u64, u64)> {
+    if m_valid(op, x, y, z) == 0 {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall |v: u64| !#[trigger] replay_accepts(op, x, y, z, v) by {
+                if replay_accepts(op, x, y, z, v) {
+                    checked_domain(Goal { op, x, y, z, out: v }, 0);
+                }
+            }
+        }
+        return None;
+    }
+    let out = m_eval(op, x, y, z);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(replay_accepts(op, x, y, z, out));
+        assert forall |v: u64| #[trigger] replay_accepts(op, x, y, z, v) implies out == v by {
+            result_unique(Goal { op, x, y, z, out }, Goal { op, x, y, z, out: v });
+        }
+    }
+    Some((out, m_arity(op)))
+}
+
 /// Recheck the exact goal against the same executable guard and evaluator
 /// whose bytes the receiver requires in generated Rust.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok == (native_k5::arity(g, refs) && native_k5::meaning(g)),
 ))]
 pub(crate) fn observation_value(g: Goal, refs: u64) -> bool {
-    let arity = m_arity(g.op);
+    let Some((out, arity)) = replay_value(g.op, g.x, g.y, g.z) else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(!replay_accepts(g.op, g.x, g.y, g.z, g.out));
+        }
+        return false;
+    };
     let allowed = match arity {
         0 => refs == 0,
         1 => refs < 2,
         2 => refs < 4,
         _ => refs < 8,
     };
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        if native_k5::arity(g, refs) && native_k5::meaning(g) {
-            crate::business_graph::checked_domain(g, refs);
-            assert(allowed);
-        }
-    }
-    if !allowed || m_valid(g.op, g.x, g.y, g.z) == 0 {
+    if !allowed {
         return false;
     }
-    let out = m_eval(g.op, g.x, g.y, g.z);
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(native_k5::arity(g, refs));
-        let actual = Goal { out, ..g };
-        if native_k5::meaning(g) {
-            crate::business_graph::result_unique(g, actual);
-        }
-        if out == g.out { assert(actual == g); }
+        assert(replay_accepts(g.op, g.x, g.y, g.z, g.out) == (out == g.out));
     }
     out == g.out
 }
