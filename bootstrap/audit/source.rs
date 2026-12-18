@@ -3,9 +3,9 @@ use omega64lang_core::control::{append_local, close_reach, local_effect, BlockKi
 use std::collections::BTreeMap;
 
 pub const SOURCE_LIMIT: usize = 524_288;
-pub const VALUE_LIMIT: usize = 128;
 pub const CALL_LIMIT: usize = 128;
 pub const USER_FUNCTIONS: &str = "// o64 user functions\n";
+pub use omega64lang_core::procedure::{Function, Instruction, Kind, VALUE_LIMIT};
 pub const REQUIRE_ROW: usize = PRIMITIVES.len();
 pub const SHOW_ROW: usize = REQUIRE_ROW + 1;
 
@@ -41,34 +41,6 @@ pub const PRIMITIVES: [(&str, usize, usize); 28] = [
 ];
 
 type Result<T> = std::result::Result<T, String>;
-
-#[derive(Clone, Copy)]
-pub enum Kind {
-    Local(Local),
-    Call(usize),
-    Op(usize),
-    Text { start: usize, end: usize },
-    If(usize),
-    Else(usize),
-    End(Option<usize>),
-    Loop,
-    Break(usize),
-    Return,
-    Finish,
-}
-
-pub struct Instruction {
-    pub pos: usize,
-    pub depth: usize,
-    pub kind: Kind,
-}
-
-pub struct Function {
-    pub pos: usize,
-    pub args: usize,
-    pub slots: usize,
-    pub code: Vec<Instruction>,
-}
 
 #[derive(Clone, Copy)]
 struct Token<'a> {

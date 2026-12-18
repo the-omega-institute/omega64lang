@@ -9,7 +9,7 @@ use omega64lang_core::charge;
 use omega64lang_core::control::{
     advance_replay_pc, commit_output, debit_replay_ticks, enter_replay_child,
     has_first_handle_guard, literal, replay_control_step, replay_local, return_word, take_operands,
-    Fault, LocalFault, PcMove, ReplayControl, ReplayFrame, ReplayProgress,
+    Fault, LocalFault, PcMove, ReplayFrame, ReplayProgress,
 };
 use std::collections::BTreeMap;
 
@@ -50,8 +50,10 @@ struct Interpreter<'a> {
     stats: Stats,
 }
 
-// verus-boundary 98c125fc69f9a3c925d9362726579c69d5a3d885e914ce51923b959c648929f2 将源码字节装入 VM 缓冲区 1，将缓冲区 2 和 3 置空，以 mode=3 解释源码函数图。主函数须返回零且末段核验成功才能交出内存产物与统计。
+// verus-boundary 91adf984ec1048b636b16ffaaa068eeb6c8d18b1cdcd80597e16f5c78e473000 将源码字节装入 VM 缓冲区 1，将缓冲区 2 和 3 置空，以 mode=3 解释源码函数图。主函数须返回零且末段核验成功才能交出内存产物与统计。
 pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
+    omega64lang_core::procedure::check_program(functions, &PRIMITIVES)
+        .map_err(|(id, pc)| format!("fn {id}, instruction {pc}: invalid control graph"))?;
     let mut machine = Interpreter {
         functions,
         bytes,
@@ -132,7 +134,7 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary dc53ba2a3dd9f216a0a3e6885474f88d2488e222100646d03b67c9fda5fd9b2f 解码已解析的指令，把 K5 跟踪返回的布尔值和宿主效果接到已证的 PC、栈与燃料更新。
+    // verus-boundary 1e42e60af0527f2136dd98bf18e39e03475e4ce105e4248f74d3132737b8c1df 解码已解析的指令，把 K5 跟踪返回的布尔值和宿主效果接到已证的 PC、栈与燃料更新。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -152,35 +154,23 @@ impl Interpreter<'_> {
             if !stack_matches(local, instruction.depth) {
                 return Err(position(format!("expected stack depth {}, got {local}", instruction.depth)));
             }
-            let (control, invalid) = match instruction.kind {
-                Kind::If(destination) => (ReplayControl::If(destination), "invalid control target"),
-                Kind::Break(destination) | Kind::Else(destination) => {
-                    (ReplayControl::Move(PcMove::Forward(destination)), "invalid control target")
-                }
-                Kind::End(Some(destination)) => (
-                    ReplayControl::Move(PcMove::Backward(destination)), "invalid control target",
-                ),
-                Kind::End(None) => (ReplayControl::Move(PcMove::Next), "invalid control target"),
-                Kind::Loop => {
-                    #[cfg(test)]
-                    {
-                        *self.stats.loop_visits.entry(instruction.pos).or_default() += 1;
-                    }
-                    (ReplayControl::Loop, "invalid control target")
-                }
-                Kind::Return | Kind::Finish => {
-                    (ReplayControl::Return, "invalid control target")
-                }
+            let invalid = match instruction.kind {
                 Kind::Call(callee) => {
                     self.call(id, callee, frame, stack, position)?;
-                    (ReplayControl::Move(PcMove::Next), "invalid instruction index")
+                    "invalid instruction index"
                 }
-                kind => {
-                    self.step(kind, frame.base, slots, stack)
-                        .map_err(position)?;
-                    (ReplayControl::Move(PcMove::Next), "invalid instruction index")
+                kind @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) => {
+                    self.step(kind, frame.base, slots, stack).map_err(position)?;
+                    "invalid instruction index"
                 }
+                #[cfg(test)]
+                Kind::Loop => {
+                    *self.stats.loop_visits.entry(instruction.pos).or_default() += 1;
+                    "invalid control target"
+                }
+                _ => "invalid control target",
             };
+            let control = omega64lang_core::procedure::action(instruction.kind);
             let before = self.fuel;
             let result = replay_control_step(stack, &mut frame, function.code.len(), &mut self.fuel, control);
             self.stats.ticks += before - self.fuel;

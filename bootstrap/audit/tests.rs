@@ -5,6 +5,78 @@ const SELF: &[u8] = br#"fn main | : `program.rs` 1 save `program.nodes` 1 save 0
 "#;
 
 #[test]
+fn same_depth_branch_must_match_the_structured_block() {
+    let bytes = b"fn main | : 0 if 7 drop end 0 ;";
+    let mut program = source::parse(bytes).unwrap();
+    let original = source::render(&program, bytes, 4096).unwrap();
+    super::replay::replay(&program, bytes, 100).unwrap();
+    let code = &mut program[0].code;
+    assert!(matches!(code[1].kind, source::Kind::If(5)));
+    assert_eq!(code[2].depth, code[5].depth);
+    code[1].kind = source::Kind::If(2);
+    assert_eq!(source::render(&program, bytes, 4096).unwrap(), original);
+    let error = super::replay::replay(&program, bytes, 100).err().expect("wrong block accepted");
+    assert!(error.contains("invalid control graph"), "{error}");
+}
+
+#[test]
+fn structured_edges_reject_wrong_loop_else_and_inactive_targets() {
+    use source::Kind;
+    let bytes = b"fn unused | : loop loop 1 if break else break end end break end 0 ; fn main | : 0 ;";
+    let check = |functions: &[source::Function]| {
+        omega64lang_core::procedure::check_program(functions, &source::PRIMITIVES)
+    };
+    let mut functions = source::parse(bytes).unwrap();
+    assert_eq!(check(&functions), Ok(()));
+    for (pc, expected, wrong) in [
+        (3, Kind::If(6), Kind::If(8)),
+        (4, Kind::Break(9), Kind::Break(11)),
+        (5, Kind::Else(8), Kind::Else(9)),
+        (6, Kind::Break(9), Kind::Break(11)),
+        (8, Kind::End(Some(1)), Kind::End(Some(0))),
+        (9, Kind::Break(11), Kind::Break(10)),
+        (10, Kind::End(Some(0)), Kind::End(Some(1))),
+    ] {
+        assert_eq!(functions[0].code[pc].kind, expected);
+        functions[0].code[pc].kind = wrong;
+        assert!(check(&functions).is_err(), "pc {pc}");
+        let error = super::replay::replay(&functions, bytes, 100).err().unwrap();
+        assert!(error.contains("fn 0, instruction") && error.contains("invalid control graph"));
+        functions[0].code[pc].kind = expected;
+    }
+    super::replay::replay(&functions, bytes, 100).unwrap();
+}
+
+#[test]
+fn structured_edges_check_declared_effects_before_replay() {
+    use source::Kind;
+    use omega64lang_core::{control::Local, procedure::check_program};
+    let bytes = b"fn f x | : x ; fn main | : 0 return 2 f ;";
+    let mut fs = source::parse(bytes).unwrap();
+    assert_eq!(check_program(&fs, &source::PRIMITIVES), Ok(()));
+    for (id, pc, wrong) in [
+        (0, 0, Kind::Local(Local::Get(1))),
+        (1, 0, Kind::Local(Local::Set(0))),
+        (1, 1, Kind::Finish),
+        (1, 3, Kind::Call(1)),
+        (1, 3, Kind::Call(usize::MAX)),
+        (1, 3, Kind::Op(usize::MAX)),
+        (1, 4, Kind::Return),
+    ] {
+        let old = fs[id].code[pc].kind;
+        fs[id].code[pc].kind = wrong;
+        assert!(check_program(&fs, &source::PRIMITIVES).is_err(), "fn {id}, pc {pc}");
+        fs[id].code[pc].kind = old;
+    }
+    fs[1].code[3].depth = 0;
+    assert!(check_program(&fs, &source::PRIMITIVES).is_err());
+    fs[1].code[3].depth = 1;
+    fs[0].args = 0;
+    assert!(check_program(&fs, &source::PRIMITIVES).is_err());
+    assert!(check_program(&[], &source::PRIMITIVES).is_err());
+}
+
+#[test]
 fn positions_and_argument_wiring_follow_original_bytes() {
     let source =
         b"# initial comment\r\nfn pair x y | a :\r x >a y a minus ;\nfn main | : 4 7 pair ;\n";
