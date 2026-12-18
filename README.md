@@ -84,8 +84,8 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 ## Column proofs
 
 For a program containing only `pinch`, `coherence`, `transpose`, `count`,
-`zoom`, `eyes`, `quot`, `rem`, `plane`, `cell`, `shell`, `conj`, `no11`,
-`shadow`, `plus`, `minus`, `neg`, `meet`, `and`, `or`, `xor`, `shl`, `shr`,
+`zoom`, `eyes`, `quot`, `rem`, `tick`, `plane`, `cell`, `shell`, `conj`, `no11`,
+`shadow`, `plus`, `times`, `minus`, `neg`, `meet`, `and`, `or`, `xor`, `shl`, `shr`,
 `div` and `mod`, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
 [64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0).
@@ -128,6 +128,11 @@ The division rows use `t = x - 1` for `quot` and `rem`, and `t = x` for
 indicator that `2 * ((t / 2) % y) + t % 2 >= y`. The remainder columns
 subtract `(t / y) * y` from `x`. The divisor is positive in both
 conventions. The positive-remainder convention also requires `x > 0`.
+The `times` columns add two partial products modulo `2^64`. They multiply
+`x` by the low 32 bits of `y` and by the high 32 bits of `y` in their original
+positions, respectively. The `tick` columns add 1 to the Euclidean division
+count starting at `(y, x % y)`. The initial divisor is positive. The
+sequence in `program.nodes` includes the final zero remainder.
 References keep the source row number in the theorem stem.
 
 The compiler's prefix length check only catches size mismatches. Verify the

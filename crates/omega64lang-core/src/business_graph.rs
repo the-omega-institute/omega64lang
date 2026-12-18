@@ -346,6 +346,7 @@ pub proof fn arithmetic_meaning(g: Goal)
         g.z == 0,
         match g.op {
             22 => g.out as int == (g.x as int + g.y as int) % 0x10000000000000000int,
+            23 => g.out as int == (g.x as int * g.y as int) % 0x10000000000000000int,
             24 => g.out as int == (g.x as int - g.y as int) % 0x10000000000000000int,
             32 => g.y == 0 && g.out as int == (0int - g.x as int) % 0x10000000000000000int,
             _ => false,
@@ -529,6 +530,31 @@ pub proof fn division_meaning(g: Goal)
     ensures meaning(g),
 {
     crate::native_laws::finish_division(g);
+}
+
+/// Number of Euclidean divisions, including the division giving remainder zero.
+pub open spec fn tick_steps(x: u64, y: u64) -> nat
+    decreases y,
+{
+    if y == 0 { 0 } else { 1 + tick_steps(y, (x % y) as u64) }
+}
+
+proof fn tick_steps_match(x: u64, y: u64)
+    ensures tick_steps(x,y) == crate::native_proof::division_steps(x as int,y as int),
+    decreases y,
+{
+    if y > 0 {
+        tick_steps_match(y, (x % y) as u64);
+    }
+}
+
+/// Lift a receiver's Euclidean trace length into the closed word relation.
+pub proof fn tick_meaning(g: Goal)
+    requires g.op == 14, g.z == 0, g.y > 0, g.out as nat == tick_steps(g.x,g.y),
+    ensures meaning(g),
+{
+    tick_steps_match(g.x,g.y);
+    crate::native_laws::finish_tick(g);
 }
 
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
