@@ -216,5 +216,49 @@ Clean promptly and preserve work. Use the host’s registered lifecycle entry to
 
 ## Project instructions
 
-<!-- Add project-specific instructions here. -->
+### Omega64 compiler and generated Rust
+
+Follow the [Omega64 architecture](https://github.com/the-omega-institute/omega64mm0/blob/dev/CLAUDE.md#omega64-architecture).
+Keep this agreement local to Omega64. Change it only on explicit owner
+instruction. First freeze the native 64-bit `genesis.mm0` specification
+in omega64mm0. Bind acceptance to the exact fixed bytes. A new Rust
+implementation cannot supply a missing MM0 definition.
+
+Maintain the compiler, runtime, word operations and emitters in
+[bootstrap/*.o64](bootstrap/). Fix generation at that source. Never
+handwrite or patch the generated compiler or business `.rs` files.
+The Rust seed starts the first generation only. Independent verification
+and audit tools stay outside the generated programs.
+
+```text
+compiler.o64 -- seed A --> B/program.rs -- rustc --> B/compiler
+compiler.o64 -- B ------> C/program.rs -- rustc --> C/compiler
+compiler.o64 -- C ------> D/program.rs -- rustc --> D/compiler
+business .o64 -- B or C --> one graph with original references
+                            |-- .rs --> rustc --> execution
+                            |-- .nodes --> source and trace checks
+                            |-- .mm0 --> genesis prefix and instance claims
+                            +-- .mm1 --> mm0-rs --> .mmb
+```
+
+[Self-compilation](bootstrap/compile.o64) must reproduce Rust, nodes and
+binaries across B, C and D without the seed after B. [Business generation](bootstrap/render.o64)
+must derive both paths from the same input. Supply the same target
+and proof for independent checking in omega64mmX. Record bootstrap
+agreement, MM0 derivations, Rust translation and program correctness
+separately under [the original roadmap](https://github.com/the-omega-institute/omega64lang/issues/27).
+Do not count a Rust result, a Verus proof or a matching trace as an
+MM0 calculation.
+
+### Stage delivery
+
+Define the stage outcome and its original acceptance criteria in the
+owning issue before implementation. Push intermediate commits to the
+stage's integration branch and validate the pinned changes locally.
+Keep failures and partial results on that branch. Open a merge PR for
+the complete stage only after the local evidence covers its agreed
+scope. Run the required CI for that candidate, merge the stage and
+verify the landed tree and actual consumers. Never turn a partial
+result into a completed stage by narrowing its scope. A stage merge
+does not authorize a kernel freeze or release.
 
