@@ -5,6 +5,8 @@ use crate::{layout, Layout};
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse;
 #[cfg(verus_keep_ghost)]
+use vstd::bits::nat_count_ones;
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::assert_seqs_equal;
@@ -494,6 +496,23 @@ pub proof fn field_meaning(g: Goal)
         _ => {},
     }
     crate::native_laws::finish_fields(g);
+}
+
+/// Lift the count column results into the closed word relation.
+pub proof fn count_meaning(g: Goal)
+    requires
+        g.y == 0,
+        g.z == 0,
+        match g.op {
+            4 => g.out as nat == nat_count_ones(g.x as nat),
+            6 => g.out as int == 30
+                - nat_count_ones(((g.x | (g.x >> 1u32)) & 0x0555555555555555u64) as nat) as int,
+            17 => g.x < 64 && g.out as nat == nat_count_ones((g.x >> 3u32) as nat),
+            _ => false,
+        },
+    ensures meaning(g),
+{
+    crate::native_laws::finish_counts(g);
 }
 
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
