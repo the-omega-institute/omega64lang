@@ -1,7 +1,10 @@
 //! Independent closure of replay and business observations.
 mod relations;
 
+use alloc::vec::Vec;
 use crate::audit_rules::K5_ROWS;
+use crate::control::{literal, ReplayWord};
+use crate::business_graph::replay_value;
 use crate::business_graph::{matches_operand, Observation, RawNode};
 #[cfg(verus_keep_ghost)]
 use crate::business_graph::{closed_row, premise, reference_at};
@@ -420,4 +423,319 @@ pub fn check_all(nodes: &[RawNode], goals: &[Observation]) -> Result<(), Failure
         }
     }
     result
+}
+
+/// The actual unsealed K5 segment. The ordinal names the references that
+/// can still be represented as edges in this segment.
+pub struct ReplaySegment {
+    ordinal: usize,
+    nodes: Vec<RawNode>,
+    goals: Vec<Observation>,
+    mixed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seal {
+    pub rows: usize,
+    pub scalar: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealFault {
+    Rejected(bool, Failure),
+    Ordinal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawEvent {
+    Invalid,
+    Recorded { sealed: Option<Seal>, refs: u64 },
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl ReplaySegment {
+    pub closed spec fn nodes(&self) -> Seq<RawNode> { self.nodes@ }
+    pub closed spec fn goals(&self) -> Seq<Observation> { self.goals@ }
+    pub closed spec fn number(&self) -> usize { self.ordinal }
+    pub closed spec fn is_mixed(&self) -> bool { self.mixed }
+
+    pub open spec fn shaped(&self) -> bool {
+        &&& self.nodes().len() == self.goals().len() <= K5_ROWS
+        &&& self.nodes().len() == 0 ==> !self.is_mixed()
+    }
+
+    pub open spec fn scalar_only(&self) -> bool {
+        !self.is_mixed() && forall |i: int| 0 <= i < self.nodes().len() ==>
+            scalar(#[trigger] self.nodes()[i].op)
+    }
+
+    pub open spec fn sealed(&self, next: &Self, out: Result<Seal, SealFault>) -> bool {
+        let mode = self.scalar_only();
+        match out {
+            Err(SealFault::Rejected(s, e)) => *next == *self && s == mode
+                && verdict(self.nodes(), self.goals(), mode, Err(e)),
+            Err(SealFault::Ordinal) => *next == *self && self.number() == usize::MAX
+                && established_for(self.nodes(), self.goals(), mode),
+            Ok(s) => {
+                &&& established_for(self.nodes(), self.goals(), mode)
+                &&& s.scalar == mode && s.rows == self.nodes().len()
+                &&& next.number() == self.number() + 1
+                &&& next.nodes().len() == 0 && next.goals().len() == 0 && !next.is_mixed()
+            },
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(s =>
+    ensures s.shaped(), s.number() == 0, s.nodes().len() == 0,
+))]
+pub fn empty_segment() -> ReplaySegment {
+    ReplaySegment {
+        ordinal: 0,
+        nodes: Vec::with_capacity(K5_ROWS),
+        goals: Vec::with_capacity(K5_ROWS),
+        mixed: false,
+    }
+}
+
+impl ReplaySegment {
+    #[cfg_attr(verus_keep_ghost, verus_spec(yes => ensures yes == self.scalar_only()))]
+    fn use_scalar(&self) -> bool {
+        if self.mixed { return false; }
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i <= self.nodes.len(),
+                forall |j: int| 0 <= j < i ==> scalar(#[trigger] self.nodes()[j].op),
+            decreases self.nodes.len() - i,
+        ))]
+        while i < self.nodes.len() {
+            if !supports(self.nodes[i].op) {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(!scalar(self.nodes()[i as int].op)); }
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(n => ensures n == self.nodes().len()))]
+    pub fn rows(&self) -> usize { self.nodes.len() }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(n => ensures n == self.number()))]
+    pub fn ordinal(&self) -> usize { self.ordinal }
+
+    /// Both expansion paths append one node and its observation together.
+    #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(word =>
+        requires old(self).shaped(), old(self).nodes().len() < K5_ROWS,
+        ensures final(self).shaped(), final(self).number() == old(self).number(),
+            final(self).nodes() == old(self).nodes().push(n),
+            final(self).goals() == old(self).goals().push(g),
+            final(self).is_mixed() == (old(self).is_mixed() || explicit),
+            word.value == g.out, word.origin == Some((old(self).number(), old(self).nodes().len() as u64)),
+    ))]
+    fn append(&mut self, n: RawNode, g: Observation, explicit: bool) -> ReplayWord {
+        let row = self.nodes.len() as u64;
+        self.nodes.push(n);
+        self.goals.push(g);
+        if explicit { self.mixed = true; }
+        ReplayWord { value: g.out, origin: Some((self.ordinal, row)) }
+    }
+
+    /// The scalar expander reserves space before calling this method.
+    /// A bad reservation must never leave an oversized segment.
+    #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        requires old(self).shaped(),
+        ensures final(self).shaped(), result.is_some() == (old(self).nodes().len() < K5_ROWS),
+            result.is_none() ==> *final(self) == *old(self),
+            result.is_some() ==> {
+                let (w, refs) = result.unwrap();
+                let n = final(self).nodes().last();
+                let g = final(self).goals().last();
+                let a = trace_operand(old(self).number(), args@[0].value, args@[0].origin);
+                let b = trace_operand(old(self).number(), args@[1].value, args@[1].origin);
+                let c = trace_operand(old(self).number(), args@[2].value, args@[2].origin);
+                &&& final(self).number() == old(self).number()
+                &&& final(self).is_mixed() == old(self).is_mixed()
+                &&& final(self).nodes() == old(self).nodes().push(n)
+                &&& final(self).goals() == old(self).goals().push(g)
+                &&& n.op == op && n.refs == refs && refs == a.0 + 2 * b.0 + 4 * c.0
+                &&& n.x == a.1 && n.y == b.1 && n.z == c.1
+                &&& g.op == op && g.x == args@[0].value && g.y == args@[1].value
+                &&& g.z == args@[2].value && g.out == out && w.value == out
+                &&& w.origin == Some((old(self).number(), old(self).nodes().len() as u64))
+            },
+    ))]
+    pub fn record(&mut self, op: u64, args: [ReplayWord; 3], out: u64) -> Option<(ReplayWord, u64)> {
+        if self.nodes.len() >= K5_ROWS { return None; }
+        let (n, g) = trace_row(self.ordinal, op, (args[0].value, args[0].origin),
+            (args[1].value, args[1].origin), (args[2].value, args[2].origin), out);
+        Some((self.append(n, g, false), n.refs))
+    }
+
+    /// Consume the exact checked segment only on success.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires old(self).shaped(), old(self).nodes().len() > 0,
+        ensures final(self).shaped(), old(self).sealed(final(self), out),
+    ))]
+    pub fn seal(&mut self) -> Result<Seal, SealFault> {
+        let scalar = self.use_scalar();
+        let checked = if scalar { check(&self.nodes, &self.goals) }
+            else { check_all(&self.nodes, &self.goals) };
+        if let Err(e) = checked { return Err(SealFault::Rejected(scalar, e)); }
+        if self.ordinal == usize::MAX { return Err(SealFault::Ordinal); }
+        let rows = self.nodes.len();
+        self.ordinal += 1;
+        self.nodes.clear();
+        self.goals.clear();
+        self.mixed = false;
+        Ok(Seal { rows, scalar })
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn raw_operand(segment: usize, w: ReplayWord, used: bool) -> (u64, u64) {
+    if used { trace_operand(segment, w.value, w.origin) } else { (0, 0) }
+}
+
+pub open spec fn raw_row(segment: usize, op: u64, x: ReplayWord, y: ReplayWord, z: ReplayWord,
+    node: RawNode, g: Observation) -> bool {
+    let count = crate::business_graph::machine_arity(op);
+    let a = raw_operand(segment, x, count >= 1);
+    let b = raw_operand(segment, y, count >= 2);
+    let c = raw_operand(segment, z, count >= 3);
+    &&& node.op == op && g.op == op
+    &&& node.refs == a.0 + 2 * b.0 + 4 * c.0
+    &&& node.x == a.1 && node.y == b.1 && node.z == c.1
+    &&& g.x == x.value && g.y == y.value && g.z == z.value
+    &&& arity(g, node.refs) && meaning(g)
+    &&& forall |v: u64| #[trigger] crate::business_graph::replay_accepts(op, x.value, y.value, z.value, v)
+        <==> v == g.out
+}
+
+pub open spec fn prior_word(segment: usize, prefix: Seq<Observation>, w: ReplayWord) -> bool {
+    match w.origin {
+        Some((owner, row)) if owner == segment =>
+            row < prefix.len() && prefix[row as int].out == w.value,
+        _ => true,
+    }
+}
+
+/// Separate the exact identity of a reference from the value check supplied
+/// by the earlier rows. A malformed reference remains visible to seal.
+pub proof fn raw_premises(segment: usize, op: u64, x: ReplayWord, y: ReplayWord, z: ReplayWord,
+    nodes: Seq<RawNode>, goals: Seq<Observation>, i: int)
+    requires 0 <= i < goals.len(), i < nodes.len(),
+        raw_row(segment, op, x, y, z, nodes[i], goals[i]),
+    ensures closed_row(nodes, goals, i) <==> {
+        let count = crate::business_graph::machine_arity(op);
+        &&& count >= 1 ==> prior_word(segment, goals.take(i), x)
+        &&& count >= 2 ==> prior_word(segment, goals.take(i), y)
+        &&& count >= 3 ==> prior_word(segment, goals.take(i), z)
+    },
+{
+    let count = crate::business_graph::machine_arity(op);
+    let (a, _) = raw_operand(segment, x, count >= 1);
+    let (b, _) = raw_operand(segment, y, count >= 2);
+    let (c, _) = raw_operand(segment, z, count >= 3);
+    let refs = nodes[i].refs;
+    assert(a <= 1 && b <= 1 && c <= 1);
+    assert(refs as int == a + 2 * b + 4 * c);
+    assert((refs & 1 != 0) == (a == 1) && (refs & 2 != 0) == (b == 1)
+        && (refs & 4 != 0) == (c == 1)) by (bit_vector)
+        requires a <= 1, b <= 1, c <= 1, refs == a + 2 * b + 4 * c;
+    assert(reference_at(refs, 0) == (a == 1));
+    assert(reference_at(refs, 1) == (b == 1));
+    assert(reference_at(refs, 2) == (c == 1));
+    if count < 3 { assert(goals[i].z == 0); }
+    if count < 2 { assert(goals[i].y == 0); }
+    if count < 1 { assert(goals[i].x == 0); }
+}
+
+pub open spec fn raw_transition(s: &ReplaySegment, next: &ReplaySegment, valid: bool, op: u64,
+    x: ReplayWord, y: ReplayWord, z: ReplayWord,
+    result: Result<(ReplayWord, RawEvent), SealFault>) -> bool {
+    let full = s.nodes().len() == K5_ROWS;
+    if !crate::business_graph::row_domain(op, x.value, y.value, z.value) {
+        *next == *s && result == Ok((ReplayWord { value: 0, origin: None }, RawEvent::Invalid))
+    } else {
+        match result {
+            Err(e) => full && s.sealed(next, Err(e)),
+            Ok((word, RawEvent::Recorded { sealed, refs })) => {
+                let n = if full { Seq::empty() } else { s.nodes() };
+                let g = if full { Seq::empty() } else { s.goals() };
+                &&& if full {
+                    &&& established_for(s.nodes(), s.goals(), s.scalar_only())
+                    &&& sealed == Some(Seal { rows: K5_ROWS, scalar: s.scalar_only() })
+                    &&& next.number() == s.number() + 1
+                } else { sealed.is_none() && next.number() == s.number() }
+                &&& next.is_mixed()
+                &&& next.nodes() == n.push(next.nodes().last())
+                &&& next.goals() == g.push(next.goals().last())
+                &&& refs == next.nodes().last().refs
+                &&& raw_row(next.number(), op, x, y, z, next.nodes().last(), next.goals().last())
+                &&& word == if valid { ReplayWord { value: 1, origin: None } }
+                    else { ReplayWord { value: next.goals().last().out,
+                        origin: Some((next.number(), n.len() as u64)) } }
+            },
+            _ => false,
+        }
+    }
+}
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(arg =>
+    requires !used ==> w.value == 0,
+    ensures arg.0 == w.value, arg.1 == if used { w.origin } else { None },
+))]
+fn operand_word(w: ReplayWord, used: bool) -> (u64, Option<(usize, u64)>) {
+    (w.value, if used { w.origin } else { None })
+}
+
+impl ReplaySegment {
+    /// Check every original word before dropping the origins of padding
+    /// slots. An invalid call cannot trigger a check of the previous segment.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires old(self).shaped(),
+        ensures final(self).shaped(), raw_transition(old(self), final(self), valid, op, x, y, z, r),
+    ))]
+    pub fn raw(&mut self, valid: bool, op: u64, x: ReplayWord, y: ReplayWord, z: ReplayWord)
+        -> Result<(ReplayWord, RawEvent), SealFault>
+    {
+        let Some((out, used)) = replay_value(op, x.value, y.value, z.value) else {
+            return Ok((literal(0), RawEvent::Invalid));
+        };
+        let sealed = if self.nodes.len() == K5_ROWS {
+            #[cfg(verus_keep_ghost)]
+            proof! { crate::audit_rules::k5_row_limit(); }
+            let receipt = self.seal()?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(ext_equal(self.nodes(), Seq::empty()));
+                assert(ext_equal(self.goals(), Seq::empty()));
+            }
+            Some(receipt)
+        } else { None };
+        let (n, g) = trace_row(self.ordinal, op, operand_word(x, used >= 1),
+            operand_word(y, used >= 2), operand_word(z, used >= 3), out);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let a = raw_operand(self.number(), x, used >= 1);
+            let b = raw_operand(self.number(), y, used >= 2);
+            let c = raw_operand(self.number(), z, used >= 3);
+            assert(a.0 <= 1 && b.0 <= 1 && c.0 <= 1);
+            assert(n.refs == a.0 + 2 * b.0 + 4 * c.0);
+            assert(arity(g, n.refs));
+            assert(raw_row(self.number(), op, x, y, z, n, g));
+        }
+        let actual = self.append(n, g, true);
+        let answer = if valid { literal(1) } else { actual };
+        Ok((answer, RawEvent::Recorded { sealed, refs: n.refs }))
+    }
 }
