@@ -794,6 +794,7 @@ pub proof fn bounded_prefix<E>(
         let b = states[last as int];
         &&& arrived(fs, ops, id, point(b))
         &&& b.frame.base == states[0].frame.base && b.frame.base <= b.stack.len()
+        &&& b.stack.len() <= states[0].stack.len() + 128
         &&& b.frame.depth == states[0].frame.depth
         &&& last + remaining(code, b) <= remaining(code, states[0])
         &&& last <= states[0].fuel * (code.len() + 1) + code.len()
