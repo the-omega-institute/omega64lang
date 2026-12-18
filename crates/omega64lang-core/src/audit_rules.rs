@@ -209,10 +209,51 @@ macro_rules! rust_word_rules {
     };
 }
 
+macro_rules! replay_primitives {
+    ($_index:ident; $($id:tt, $name:literal => [$($body:tt)+],)*) => {
+        [$(($name, 2, 1)),*,
+            ("buf", 0, 1),
+            ("len", 1, 1),
+            ("get", 2, 1),
+            ("put", 3, 0),
+            ("push", 2, 0),
+            ("cat", 2, 0),
+            ("cut", 2, 0),
+            ("slice", 3, 1),
+            ("same", 2, 1),
+            ("num", 2, 0),
+            ("drop", 1, 0),
+            ("fail", 1, 0),
+            ("save", 2, 0),
+            ("eval", 4, 1),
+            ("valid", 4, 1),
+            ("mode", 0, 1),
+        ]
+    };
+}
+
+/// Shared by the parser, control checker, meter and production replay.
+pub const PRIMITIVES: [(&str, usize, usize); 28] = word_rules!(replay_primitives, index, a, b);
+
 pub const WORD_RULES: [(&str, &str); 12] = word_rules!(rust_word_rules, index, a, b);
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub proof fn buffer_rows()
+    ensures
+        PRIMITIVES@.len() == 28,
+        PRIMITIVES@[12].1 == 0 && PRIMITIVES@[12].2 == 1,
+        PRIMITIVES@[13].1 == 1 && PRIMITIVES@[13].2 == 1,
+        PRIMITIVES@[14].1 == 2 && PRIMITIVES@[14].2 == 1,
+        PRIMITIVES@[15].1 == 3 && PRIMITIVES@[15].2 == 0,
+        PRIMITIVES@[16].1 == 2 && PRIMITIVES@[16].2 == 0,
+        PRIMITIVES@[17].1 == 2 && PRIMITIVES@[17].2 == 0,
+        PRIMITIVES@[18].1 == 2 && PRIMITIVES@[18].2 == 0,
+        PRIMITIVES@[19].1 == 3 && PRIMITIVES@[19].2 == 1,
+        PRIMITIVES@[20].1 == 2 && PRIMITIVES@[20].2 == 1,
+        PRIMITIVES@[21].1 == 2 && PRIMITIVES@[21].2 == 0,
+{}
+
 /// Exact historical scalar expression for each binary postfix primitive.
 pub open spec fn word_spelling(op: usize) -> &'static str {
     match op {

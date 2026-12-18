@@ -9,11 +9,14 @@ use crate::control::{
     frame_prefix, operand_ticks, paid_pops, replay_control_outcome, replay_control_stack, replay_control_ticks,
     selected_pc, valid_pc_move,
 };
+use crate::buffer_rules::{HeapFault, ReplayHeap};
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 pub const VALUE_LIMIT: usize = 128;
+
+pub use crate::audit_rules::PRIMITIVES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -1111,6 +1114,293 @@ pub open spec fn delivered<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option
     &&& after == if result.is_some() { stack.take(stack.len() - take).push(result.unwrap()) }
         else { stack.take(stack.len() - take) }
 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferFault {
+    Heap(HeapFault),
+    Text,
+    Get,
+    Put,
+    Cut,
+    Index,
+    Handle(u64),
+}
+
+pub type BufferResult = Result<Option<ReplayWord>, BufferFault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn buffer_kind(kind: Kind) -> bool {
+    matches!(kind, Kind::Text { .. } | Kind::Op(12..=21))
+}
+
+pub proof fn buffer_arity(kind: Kind)
+    requires buffer_kind(kind),
+    ensures data_cost(kind, PRIMITIVES@) == Some(match kind {
+        Kind::Text { .. } => (0nat, 1nat, 1nat),
+        Kind::Op(12) => (0, 1, 2),
+        Kind::Op(13) => (1, 1, 3),
+        Kind::Op(14 | 20) => (2, 1, 4),
+        Kind::Op(15) => (3, 0, 4),
+        Kind::Op(19) => (3, 1, 5),
+        _ => (2, 0, 3),
+    }),
+{
+    crate::audit_rules::buffer_rows();
+}
+
+pub open spec fn returned(x: u64) -> BufferResult {
+    Ok(Some(ReplayWord { value: x, origin: None }))
+}
+
+pub open spec fn issued(r: Result<usize, HeapFault>) -> BufferResult {
+    match r {
+        Ok(i) => returned(i as u64),
+        Err(e) => Err(BufferFault::Heap(e)),
+    }
+}
+
+pub open spec fn appended(ok: bool) -> BufferResult {
+    if ok { Ok(None) } else { Err(BufferFault::Heap(HeapFault::Cells)) }
+}
+
+/// Effect after successful argument collection. For cat and same, argument
+/// collection already checked the right handle before taking the left one.
+pub open spec fn buffer_effect(kind: Kind, bytes: Seq<u8>, h: &ReplayHeap, next: &ReplayHeap,
+    args: Seq<ReplayWord>, r: BufferResult) -> bool {
+    match kind {
+        Kind::Text { start, end } => if start <= end <= bytes.len() {
+            exists |a| #[trigger] issued(a) == r
+                && h.allocate_effect(next, bytes.subrange(start as int, end as int), a)
+        } else { *next == *h && r == Err(BufferFault::Text) },
+        Kind::Op(12) => exists |a| #[trigger] issued(a) == r
+            && h.allocate_effect(next, Seq::empty(), a),
+        Kind::Op(i) => {
+            let x = args[0].value;
+            let y = if args.len() > 1 { args[1].value } else { 0u64 };
+            let value = if args.len() > 2 { args[2].value } else { 0u64 };
+            if x > usize::MAX {
+                *next == *h && r == Err(BufferFault::Index)
+            } else if !h.handle(x as usize) {
+                *next == *h && r == Err(BufferFault::Handle(x))
+            } else if matches!(i, 14 | 15 | 18) && y > usize::MAX {
+                *next == *h && r == Err(BufferFault::Index)
+            } else {
+                let cells = h.words()[x as int]@;
+                let dst = x as usize;
+                match i {
+                    13 => *next == *h && r == returned(cells.len() as u64),
+                    14 => *next == *h && r == if y < cells.len() { returned(cells[y as int]) }
+                        else { Err(BufferFault::Get) },
+                    15 => if y < cells.len() {
+                        h.edited(next, dst, cells.update(y as int, value)) && h.grew(next, 0) && r == Ok(None)
+                    } else { *next == *h && r == Err(BufferFault::Put) },
+                    16 => if h.used() < crate::buffer_rules::MEMORY_BYTES / crate::buffer_rules::WORD_BYTES {
+                        h.edited(next, dst, cells.push(y)) && h.grew(next, 1) && r == Ok(None)
+                    } else { *next == *h && r == Err(BufferFault::Heap(HeapFault::Cells)) },
+                    17 => h.cat_effect(next, dst, y as usize, r.is_ok()) && r == appended(r.is_ok()),
+                    18 => if y <= cells.len() {
+                        &&& h.edited(next, dst, cells.take(y as int))
+                        &&& next.used() == h.used() && next.high() == h.high()
+                        &&& next.active() + cells.len() == h.active() + y
+                        &&& r == Ok(None)
+                    } else { *next == *h && r == Err(BufferFault::Cut) },
+                    19 => exists |a| #[trigger] issued(a) == r && h.slice_effect(next, dst, y, value, a),
+                    20 => *next == *h && r == returned(if cells == h.words()[y as int]@ { 1 } else { 0 }),
+                    21 => h.decimal_effect(next, dst, y, r.is_ok()) && r == appended(r.is_ok()),
+                    _ => false,
+                }
+            }
+        },
+        _ => false,
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == issued(a)))]
+fn issue_handle(a: Result<usize, HeapFault>) -> BufferResult {
+    match a {
+        Ok(i) => Ok(Some(literal(i as u64))),
+        Err(e) => Err(BufferFault::Heap(e)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == appended(ok)))]
+fn append_result(ok: bool) -> BufferResult {
+    if ok { Ok(None) } else { Err(BufferFault::Heap(HeapFault::Cells)) }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(same => ensures same == (a@ == b@)))]
+fn same_cells(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant a.len() == b.len(), i <= a.len(),
+            forall |j: int| 0 <= j < i ==> #[trigger] a@[j] == b@[j],
+        decreases a.len() - i,
+    ))]
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(ext_equal(a@, b@)); }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(h).valid(), buffer_kind(kind), args.len() <= 4,
+        args.len() == data_cost(kind, PRIMITIVES@).unwrap().0,
+        matches!(kind, Kind::Op(17 | 20)) ==> 0 < args@[1].value < old(h).words().len(),
+    ensures final(h).valid(), buffer_effect(kind, bytes@, old(h), final(h), args@, r),
+))]
+fn buffer_call(kind: Kind, bytes: &[u8], h: &mut ReplayHeap, args: &[ReplayWord]) -> BufferResult {
+    #[cfg(verus_keep_ghost)]
+    proof! { buffer_arity(kind); }
+    let i = match kind {
+        Kind::Text { start, end } => {
+            if start > end || end > bytes.len() { return Err(BufferFault::Text); }
+            return issue_handle(h.allocate(&bytes[start..end]));
+        }
+        Kind::Op(12) => {
+            let empty: &[u8] = &[];
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(ext_equal(empty@, Seq::empty())); }
+            return issue_handle(h.allocate(empty));
+        }
+        Kind::Op(i) => i,
+        _ => return Err(BufferFault::Text),
+    };
+    let x = args[0].value;
+    if x > usize::MAX as u64 { return Err(BufferFault::Index); }
+    let dst = x as usize;
+    if !crate::audit_rules::valid_handle(dst, h.buffers().len()) {
+        return Err(BufferFault::Handle(x));
+    }
+    if i == 13 { return Ok(Some(literal(h.buffers()[dst].len() as u64))); }
+    let y = args[1].value;
+    if matches!(i, 14 | 15 | 18) && y > usize::MAX as u64 { return Err(BufferFault::Index); }
+    match i {
+        14 => {
+            let pos = y as usize;
+            let cells = &h.buffers()[dst];
+            if pos >= cells.len() { return Err(BufferFault::Get); }
+            Ok(Some(literal(cells[pos])))
+        }
+        15 => if h.put(dst, y as usize, args[2].value) { Ok(None) } else { Err(BufferFault::Put) },
+        16 => append_result(h.push(dst, y)),
+        17 => append_result(h.cat(dst, y as usize)),
+        18 => if h.cut(dst, y as usize) { Ok(None) } else { Err(BufferFault::Cut) },
+        19 => issue_handle(h.slice(dst, y, args[2].value)),
+        20 => {
+            let same = same_cells(&h.buffers()[dst], &h.buffers()[y as usize]);
+            Ok(Some(literal(if same { 1 } else { 0 })))
+        }
+        _ => {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(i == 21); }
+            append_result(h.decimal(dst, y))
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The same heap mutation survives either output failure. A full stack
+/// spends the output tick, whereas an exhausted budget cannot spend it.
+pub open spec fn buffer_completion(kind: Kind, bytes: Seq<u8>, h: &ReplayHeap, next: &ReplayHeap,
+    stack: Seq<ReplayWord>, after: Seq<ReplayWord>, fuel: usize, left: usize,
+    r: BufferResult, out: Result<(), DataFault<BufferFault>>) -> bool {
+    let cost = data_cost(kind, PRIMITIVES@).unwrap();
+    let n = stack.len() - cost.0;
+    &&& buffer_effect(kind, bytes, h, next, stack.subrange(n, stack.len() as int), r)
+    &&& out == output_status(kind, stack, fuel, cost, r)
+    &&& left + (cost.2 - cost.1) + (if out.is_ok() { cost.1 as int }
+        else if out == Err(DataFault::Output(Fault::Stack)) { 1int } else { 0int }) == fuel
+    &&& after == if out.is_ok() && cost.1 == 1 { stack.take(n).push(r.unwrap().unwrap()) }
+        else { stack.take(n) }
+}
+
+pub open spec fn buffer_transition(kind: Kind, bytes: Seq<u8>, h: &ReplayHeap, next: &ReplayHeap,
+    base: usize, stack: Seq<ReplayWord>, after: Seq<ReplayWord>, fuel: usize, left: usize,
+    out: Result<(), DataFault<BufferFault>>) -> bool {
+    let count = h.words().len() as usize;
+    if can_invoke(kind, PRIMITIVES@, count, base, stack, fuel) {
+        exists |r| #[trigger] buffer_completion(kind, bytes, h, next, stack, after, fuel, left, r, out)
+    } else {
+        *next == *h && out.is_err()
+            && rejected(kind, PRIMITIVES@, count, base, stack, fuel, out, after, left)
+    }
+}
+}
+
+/// None delegates a non-buffer instruction without touching the machine.
+/// Buffer instructions never call the host, including on malformed text.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires old(h).valid(),
+    ensures
+        final(h).valid(), *final(fuel) <= *old(fuel),
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+        result.is_some() == buffer_kind(kind),
+        result.is_none() ==> *final(h) == *old(h) && final(stack)@ == old(stack)@
+            && *final(fuel) == *old(fuel),
+        result.is_some() ==> buffer_transition(kind, bytes@, old(h), final(h), base,
+            old(stack)@, final(stack)@, *old(fuel), *final(fuel), result.unwrap()),
+        result == Some(Ok(())) ==> data_effect(kind, PRIMITIVES@, base,
+            old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+))]
+pub fn buffer_step(kind: Kind, bytes: &[u8], h: &mut ReplayHeap,
+    stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize,
+) -> Option<Result<(), DataFault<BufferFault>>> {
+    if !matches!(kind, Kind::Text { .. } | Kind::Op(12..=21)) { return None; }
+    if base > stack.len() { return Some(Err(DataFault::Frame)); }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost before = stack@; let ghost initial = *fuel; let ghost prior = *h; }
+    let mut args = [literal(0); 4];
+    let count = h.buffers().len();
+    let (take, give) = if let Kind::Op(i) = kind {
+        let (_, take, give) = PRIMITIVES[i];
+        if let Err(e) = arguments(i, take, count, stack, &mut args, base, fuel) {
+            return Some(Err(e));
+        }
+        (take, give)
+    } else { (0, 1) };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(can_invoke(kind, PRIMITIVES@, count, base, before, initial));
+        assert(ext_equal(stack@, before.take(before.len() - take)));
+        assert(forall |i: int| 0 <= i < take ==> #[trigger] args@[i] == before[before.len() - take + i]);
+    }
+    let operands = &args[..take];
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(ext_equal(operands@, before.subrange(before.len() - take, before.len() as int)));
+    }
+    let r = buffer_call(kind, bytes, h, operands);
+    let out = match r {
+        Err(e) => Err(DataFault::Host(e)),
+        Ok(value) => {
+            let n = if value.is_some() { 1 } else { 0 };
+            if n != give { Err(DataFault::Arity) } else {
+                let (spent, status) = commit_output(stack, base, value, *fuel);
+                *fuel -= spent;
+                match status {
+                    Err(e) => Err(DataFault::Output(e)),
+                    Ok(()) => Ok(()),
+                }
+            }
+        }
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let cost = data_cost(kind, PRIMITIVES@).unwrap();
+        assert(cost.0 == take && cost.1 == give);
+        assert(out == output_status(kind, before, initial, cost, r));
+        assert(buffer_completion(kind, bytes@, &prior, h, before, stack@, initial, *fuel, r, out));
+    }
+    Some(out)
 }
 
 /// The host receives a copy of the inputs. It cannot mutate the operand

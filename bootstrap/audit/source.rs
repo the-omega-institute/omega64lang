@@ -9,36 +9,7 @@ pub use omega64lang_core::procedure::{Function, Instruction, Kind, VALUE_LIMIT};
 pub const REQUIRE_ROW: usize = PRIMITIVES.len();
 pub const SHOW_ROW: usize = REQUIRE_ROW + 1;
 
-pub const PRIMITIVES: [(&str, usize, usize); 28] = [
-    (omega64lang_core::audit_rules::WORD_RULES[0].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[1].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[2].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[3].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[4].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[5].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[6].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[7].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[8].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[9].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[10].0, 2, 1),
-    (omega64lang_core::audit_rules::WORD_RULES[11].0, 2, 1),
-    ("buf", 0, 1),
-    ("len", 1, 1),
-    ("get", 2, 1),
-    ("put", 3, 0),
-    ("push", 2, 0),
-    ("cat", 2, 0),
-    ("cut", 2, 0),
-    ("slice", 3, 1),
-    ("same", 2, 1),
-    ("num", 2, 0),
-    ("drop", 1, 0),
-    ("fail", 1, 0),
-    ("save", 2, 0),
-    ("eval", 4, 1),
-    ("valid", 4, 1),
-    ("mode", 0, 1),
-];
+pub use omega64lang_core::procedure::PRIMITIVES;
 
 type Result<T> = std::result::Result<T, String>;
 

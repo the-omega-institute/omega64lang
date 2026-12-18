@@ -217,6 +217,54 @@ impl ReplayHeap {
         &&& self.grew(other, cells.len() as int)
     }
 
+    pub open spec fn allocate_effect(&self, other: &Self, bytes: Seq<u8>, result: Result<usize, HeapFault>) -> bool {
+        &&& result == Err(HeapFault::Cells) <==> self.used() + bytes.len() > MEMORY_BYTES / WORD_BYTES
+        &&& result == Err(HeapFault::Cells) ==> *other == *self
+        &&& result == Err(HeapFault::Handles) <==> self.words().len() > HANDLE_LIMIT
+            && self.used() + bytes.len() <= MEMORY_BYTES / WORD_BYTES
+        &&& result == Err(HeapFault::Handles) ==> other.words() == self.words()
+            && other.active() == self.active() && other.high() == self.high()
+            && other.used() == self.used() + bytes.len()
+        &&& result != Err(HeapFault::Range)
+        &&& result.is_ok() ==> result.unwrap() == self.words().len()
+        &&& result.is_ok() ==> self.added(other,
+            Seq::new(bytes.len(), |i: int| bytes[i] as u64))
+    }
+
+    pub open spec fn slice_effect(&self, other: &Self, src: usize, start: u64, count: u64, result: Result<usize, HeapFault>) -> bool {
+        let source = self.words()[src as int]@;
+        let free = MEMORY_BYTES / WORD_BYTES - self.used();
+        let n = if count <= free { count as int } else { free };
+        if start + count > source.len() {
+            result == Err(HeapFault::Range) && *other == *self
+        } else if self.words().len() > HANDLE_LIMIT {
+            result == Err(HeapFault::Handles) && *other == *self
+        } else {
+            &&& self.added(other, source.subrange(start as int, start + n))
+            &&& result == if count <= free { Ok(self.words().len() as usize) }
+                else { Err(HeapFault::Cells) }
+        }
+    }
+
+    pub open spec fn cat_effect(&self, other: &Self, dst: usize, src: usize, ok: bool) -> bool {
+        let source = self.words()[src as int]@;
+        let free = MEMORY_BYTES / WORD_BYTES - self.used();
+        let n = if source.len() <= free { source.len() as int } else { free };
+        &&& ok == (n == source.len())
+        &&& self.grew(other, n)
+        &&& self.edited(other, dst, self.words()[dst as int]@ + source.take(n))
+    }
+
+    pub open spec fn decimal_effect(&self, other: &Self, dst: usize, value: u64, ok: bool) -> bool {
+        let digits = crate::business_render::decimal(value);
+        let free = MEMORY_BYTES / WORD_BYTES - self.used();
+        let n = if digits.len() <= free { digits.len() as int } else { free };
+        &&& ok == (n == digits.len())
+        &&& self.grew(other, n)
+        &&& self.edited(other, dst, self.words()[dst as int]@
+            + Seq::new(n as nat, |i: int| digits[i] as u64))
+    }
+
     proof fn preserve_edit(&self, other: &Self, i: usize)
         requires
             self.valid(), self.handle(i),
@@ -269,17 +317,7 @@ impl ReplayHeap {
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
         requires old(self).valid(),
         ensures final(self).valid(),
-            result == Err(HeapFault::Cells) <==> old(self).used() + bytes@.len() > MEMORY_BYTES / WORD_BYTES,
-            result == Err(HeapFault::Cells) ==> *final(self) == *old(self),
-            result == Err(HeapFault::Handles) <==> old(self).words().len() > HANDLE_LIMIT
-                && old(self).used() + bytes@.len() <= MEMORY_BYTES / WORD_BYTES,
-            result == Err(HeapFault::Handles) ==> final(self).words() == old(self).words()
-                && final(self).active() == old(self).active() && final(self).high() == old(self).high()
-                && final(self).used() == old(self).used() + bytes@.len(),
-            result != Err(HeapFault::Range),
-            result.is_ok() ==> result.unwrap() == old(self).words().len(),
-            result.is_ok() ==> old(self).added(final(self),
-                Seq::new(bytes@.len(), |i: int| bytes@[i] as u64)),
+            old(self).allocate_effect(final(self), bytes@, result),
     ))]
     pub fn allocate(&mut self, bytes: &[u8]) -> Result<usize, HeapFault> {
         let limit = MEMORY_BYTES / WORD_BYTES;
@@ -299,20 +337,7 @@ impl ReplayHeap {
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
         requires old(self).valid(), old(self).handle(src),
         ensures final(self).valid(),
-            ({
-                let source = old(self).words()[src as int]@;
-                let free = MEMORY_BYTES / WORD_BYTES - old(self).used();
-                let n = if count <= free { count as int } else { free };
-                if start + count > source.len() {
-                    result == Err(HeapFault::Range) && *final(self) == *old(self)
-                } else if old(self).words().len() > HANDLE_LIMIT {
-                    result == Err(HeapFault::Handles) && *final(self) == *old(self)
-                } else {
-                    &&& old(self).added(final(self), source.subrange(start as int, start + n))
-                    &&& result == if count <= free { Ok(old(self).words().len() as usize) }
-                        else { Err(HeapFault::Cells) }
-                }
-            }),
+            old(self).slice_effect(final(self), src, start, count, result),
     ))]
     pub fn slice(&mut self, src: usize, start: u64, count: u64) -> Result<usize, HeapFault> {
         if src == 0 || src >= self.buffers.len() {
@@ -352,14 +377,7 @@ impl ReplayHeap {
         requires old(self).valid(), old(self).handle(dst), old(self).handle(src),
         ensures
             final(self).valid(),
-            ({
-                let source = old(self).words()[src as int]@;
-                let free = MEMORY_BYTES / WORD_BYTES - old(self).used();
-                let n = if source.len() <= free { source.len() as int } else { free };
-                &&& ok == (n == source.len())
-                &&& old(self).grew(final(self), n)
-                &&& old(self).edited(final(self), dst, old(self).words()[dst as int]@ + source.take(n))
-            }),
+            old(self).cat_effect(final(self), dst, src, ok),
     ))]
     pub fn cat(&mut self, dst: usize, src: usize) -> bool {
         #[cfg(verus_keep_ghost)]
@@ -441,15 +459,7 @@ impl ReplayHeap {
     #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
         requires old(self).valid(), old(self).handle(dst),
         ensures final(self).valid(),
-            ({
-                let digits = crate::business_render::decimal(value);
-                let free = MEMORY_BYTES / WORD_BYTES - old(self).used();
-                let n = if digits.len() <= free { digits.len() as int } else { free };
-                &&& ok == (n == digits.len())
-                &&& old(self).grew(final(self), n)
-                &&& old(self).edited(final(self), dst, old(self).words()[dst as int]@
-                    + Seq::new(n as nat, |i: int| digits[i] as u64))
-            }),
+            old(self).decimal_effect(final(self), dst, value, ok),
     ))]
     pub fn decimal(&mut self, dst: usize, value: u64) -> bool {
         if dst == 0 || dst >= self.buffers.len() {
