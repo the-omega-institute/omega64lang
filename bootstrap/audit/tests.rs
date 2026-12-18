@@ -214,7 +214,7 @@ fn k5_rejects_a_false_result_and_bad_reference() {
 }
 
 #[test]
-fn closure_keeps_a_mixed_segment_under_the_frozen_checker() {
+fn mixed_closure_checks_original_rows_in_order() {
     use super::k5::Trace;
 
     let mut trace = Trace::new();
@@ -712,4 +712,89 @@ fn machine_validation_checks_operand_order_and_row_wrapper() {
     assert!(check(machine, native, &altered)
         .unwrap_err()
         .contains("machine source -> native Rust prefix"));
+}
+
+#[test]
+fn all_rule_closure_checks_the_third_reference_before_its_rule() {
+    use omega64lang_core::business_graph::{Observation, RawNode};
+    use omega64lang_core::scalar_closure::{check_all, Failure};
+
+    let nodes = [
+        RawNode { op: 22, refs: 0, x: 1, y: 0, z: 0 },
+        RawNode { op: 13, refs: 4, x: 0, y: 0, z: 0 },
+    ];
+    let goals = [
+        Observation { op: 22, x: 1, y: 0, z: 0, out: 1 },
+        Observation { op: 13, x: 0, y: 0, z: 1, out: 36 },
+    ];
+    assert_eq!(check_all(&nodes, &goals), Ok(()));
+    let mut bad = goals;
+    bad[1].z = 2;
+    bad[1].out = 0;
+    assert_eq!(check_all(&nodes, &bad), Err(Failure::Premise(1)));
+    bad[1].z = 1;
+    assert_eq!(check_all(&nodes, &bad), Err(Failure::Rule(1)));
+    bad[1].op = 12;
+    bad[1].z = 2;
+    assert_eq!(check_all(&nodes, &bad), Err(Failure::Graph(1)));
+}
+
+#[test]
+fn all_rule_closure_agrees_with_frozen_checker_on_words_and_faults() {
+    use omega64lang_core::business_graph::{Observation, RawNode};
+    use omega64lang_core::scalar_closure::check_all;
+    use omega64mm0_core::{check_closed, eval, Goal, Node, CLOSED};
+
+    fn agree(op: u64, refs: u64, x: u64, y: u64, z: u64, out: u64) -> bool {
+        let node = RawNode { op, refs, x, y, z };
+        let observation = Observation { op, x, y, z, out };
+        let frozen_node = Node { op, refs, x, y, z };
+        let frozen_goal = Goal { op, x, y, z, out };
+        let proof = [CLOSED, 1, op, refs, x, y, z, x ^ out];
+        let actual = check_all(&[node], &[observation]);
+        let expected = check_closed(&[frozen_node], &[frozen_goal], &proof);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{op} {refs} {x} {y} {z} -> {out}");
+        actual.is_ok()
+    }
+
+    let inputs = [
+        (u64::MAX, 0, 0), (u64::MAX, 0, 0), (128, 0, 0), (u64::MAX, 0, 0),
+        (u64::MAX, 63, 0), (0x3018555555555555, 0, 0),
+        (0x5000000000000402, 0x4000000100000, 0x401),
+        (0x5000000000000402, 0x4000000100000, 0x401),
+        (0x8000800080008000, 0x8000800080008000, 0),
+        (0x00020001fffe0003, 0x000000010002ffff, 3),
+        (u64::MAX, u64::MAX, 0), (u64::MAX, u64::MAX, 0), (2, 3, 4),
+        (12200160415121876738, 7540113804746346429, 0),
+        (63, 42, 0), (2, 7, 0), (63, 0, 0), (42, 0, 0), (0, 0, 0),
+        (u64::MAX, 0, 0), (1, u64::MAX, 0), (u64::MAX, 1, 0), (u64::MAX, u64::MAX, 0),
+        (0, 1, 0), (u64::MAX, 1, 0), (0, u64::MAX, 0), (u64::MAX, 1, 0),
+        (1, 63, 0), (u64::MAX, 63, 0), (u64::MAX, 1, 0),
+        (u64::MAX, u64::MAX, 0), (1 << 63, 0, 0),
+        (0x8000800080008000, 0x8000800080008000, 3),
+    ];
+
+    let edges = [0, 1, 2, 3, 7, 8, 31, 32, 63, 64, 511, 512, 1 << 59, u64::MAX];
+    for (i, &(x, y, z)) in inputs.iter().enumerate() {
+        let op = i as u64 + 1;
+        let out = eval(op, x, y, z).unwrap();
+        assert!(agree(op, 0, x, y, z, out));
+        for bit in 0..64 {
+            assert!(!agree(op, 0, x, y, z, out ^ (1 << bit)));
+        }
+        for refs in [1, 2, 4, 8, u64::MAX] {
+            assert!(!agree(op, refs, x, y, z, out));
+        }
+        for a in edges {
+            for b in edges {
+                for (x, y, z) in [(a, b, z), (x, a, b), (a, y, b)] {
+                    let out = eval(op, x, y, z).unwrap_or(0);
+                    agree(op, 0, x, y, z, out);
+                    agree(op, 0, x, y, z, out ^ 1);
+                }
+            }
+        }
+    }
+    assert!(!agree(0, 0, 0, 0, 0, 0));
+    assert!(!agree(34, 0, 0, 0, 0, 0));
 }

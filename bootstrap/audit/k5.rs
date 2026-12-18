@@ -1,8 +1,7 @@
 use omega64lang_core::audit_rules::{nonzero, segment_fits, word_binary, K5_ROWS as ROWS};
 use omega64lang_core::business_graph::{Observation, RawNode};
-use omega64lang_core::changes;
 use omega64lang_core::scalar_closure;
-use omega64mm0_core::{check_closed, eval, Goal, Node, CLOSED};
+use omega64mm0_core::eval;
 use std::time::{Duration, Instant};
 
 const ADD: u64 = 22;
@@ -48,24 +47,22 @@ pub struct Stats {
 pub struct Trace {
     nodes: Vec<RawNode>,
     goals: Vec<Observation>,
-    proof: Vec<u64>,
     has_raw_rows: bool,
     stats: Stats,
 }
 
 impl Trace {
-    // verus-boundary 46161a8b99b61474d5f38ee642385c75c7de7d6221a57e5f60f383da4c624e29 初始化实际节点、观测及供混合段使用的证明缓冲区。
+    // verus-boundary 1ac5f78726a2f67396735150f05b51da5150209482217853116acf09cc712489 初始化实际节点及观测缓冲区。
     pub fn new() -> Self {
         Self {
             nodes: Vec::with_capacity(ROWS),
             goals: Vec::with_capacity(ROWS),
-            proof: Vec::new(),
             has_raw_rows: false,
             stats: Stats::default(),
         }
     }
 
-    // verus-boundary 0b308582d3fc5cf95f9be172d38958ae0fb87eaf045eba174184953d9d9931f9 用经 Verus 核验的 4096 行容量规则检查本次展开，超长展开直接报错，当前段空间不足时调用冻结 K5 检查并刷新该段。
+    // verus-boundary 0b308582d3fc5cf95f9be172d38958ae0fb87eaf045eba174184953d9d9931f9 用经 Verus 核验的 4096 行容量规则检查本次展开，超长展开直接报错，当前段空间不足时调用闭合检查并刷新该段。
     fn room(&mut self, bound: usize) -> Result<(), String> {
         if !segment_fits(0, bound) {
             return Err("K5 expansion exceeds segment row limit".into());
@@ -95,20 +92,20 @@ impl Trace {
         self.row(op, [x, y, 0.into()], out)
     }
 
-    // verus-boundary ff7f8d57ba545bcd9741e33292f34b8dde99c30079f96d8e2b6869f668e799ff 把非零谓词展开为 K5 的取负、按位或与右移，用 Verus 核验的非零值作为末行候选，整段由冻结 K5 检查。
+    // verus-boundary ff7f8d57ba545bcd9741e33292f34b8dde99c30079f96d8e2b6869f668e799ff 把非零谓词展开为 K5 的取负、按位或与右移，用 Verus 核验的非零值作为末行候选，整段由独立闭合检查核验。
     fn nonzero(&mut self, word: Word) -> Word {
         let neg = self.row(NEG, [word, 0.into(), 0.into()], word.value.wrapping_neg());
         let bits = self.binary(OR, word, neg, word.value | neg.value);
         self.binary(SHR, bits, 63.into(), nonzero(word.value))
     }
 
-    // verus-boundary 04e0997de78f6f8b90ad7029ec34398c5755dbace59a6ebf7fe8bc5e07315431 预留三行后编码非零检查，将 0 或 1 结果转换为 VM 分支布尔值。解释器使用该值转移，审计成功要求所在段通过 K5。
+    // verus-boundary 04e0997de78f6f8b90ad7029ec34398c5755dbace59a6ebf7fe8bc5e07315431 预留三行后编码非零检查，将 0 或 1 结果转换为 VM 分支布尔值。解释器使用该值转移，审计成功要求所在段通过闭合检查。
     pub fn condition(&mut self, word: Word) -> Result<bool, String> {
         self.room(3)?;
         Ok(self.nonzero(word).value != 0)
     }
 
-    // verus-boundary a3bdcded854701674dff4fe4abda63ef70fe4e23e6b92c722afa7468793e1365 将 VM 的 0 至 11 号二元字操作映射到冻结 K5 行或等式展开。候选返回字来自 Verus 核验的 word_binary，K5 核验行关系，Rust 负责宽移位分支与 VM 操作映射。
+    // verus-boundary a3bdcded854701674dff4fe4abda63ef70fe4e23e6b92c722afa7468793e1365 将 VM 的 0 至 11 号二元字操作映射到冻结 K5 行或等式展开。候选返回字来自 Verus 核验的 word_binary，关系检查独立核验行结果，Rust 负责宽移位分支与 VM 操作映射。
     pub fn numeric(&mut self, op: usize, x: Word, y: Word) -> Result<Word, String> {
         self.room(match op {
             5 | 6 if y.value >= 64 => 2,
@@ -161,7 +158,7 @@ impl Trace {
         Ok(self.binary(opcode, x, y, value))
     }
 
-    // verus-boundary dc71a49ed8a12caadd7262d1a25cccbc8d7e9ea37f3196319208f03fb70911ca 调用冻结 K5 的 eval 判定原始操作的定义域，域内按其元数将结果编码入段，valid 请求返回 1。域外请求计数并返回 0，闭合证书只收录域内行。
+    // verus-boundary dc71a49ed8a12caadd7262d1a25cccbc8d7e9ea37f3196319208f03fb70911ca 调用冻结 eval 为原始调用取得候选结果并决定是否产生闭合行。段检查独立复核全部收录行。
     pub fn raw(&mut self, valid: bool, op: u64, x: Word, y: Word, z: Word) -> Result<Word, String> {
         let Some(result) = eval(op, x.value, y.value, z.value) else {
             self.stats.raw_invalid += 1;
@@ -185,7 +182,7 @@ impl Trace {
         Ok(if valid { 1.into() } else { word })
     }
 
-    // verus-boundary 92d1640dc93cc8af5563b1f5877eefdf1d1e8eeb8fdff73b4933f60a2cc1b6b4 非空段按实际操作号选用标量闭合或完整混合段核验。仅在核验成功后累计计数并清空。
+    // verus-boundary de47fda18346025b6128fccdb2560321e43834abd22e081f5ced82e494274d40 非空段按实际操作号选用标量闭合或完整混合段核验。仅在核验成功后累计计数并清空。
     fn check(&mut self) -> Result<(), String> {
         if self.nodes.is_empty() {
             return Ok(());
@@ -200,7 +197,7 @@ impl Trace {
             self.stats.scalar_rows += self.nodes.len() as u64;
             self.stats.scalar_segments += 1;
         } else {
-            self.check_mixed()
+            scalar_closure::check_all(&self.nodes, &self.goals)
                 .map_err(|error| format!("K5 segment {segment}: {error:?}"))?;
         }
         self.stats.elapsed += began.elapsed();
@@ -211,22 +208,6 @@ impl Trace {
         self.goals.clear();
         self.has_raw_rows = false;
         Ok(())
-    }
-
-    // verus-boundary 3d34e4a7624c56229c3bf8a66a126c7e0caea5640465996dc30f2a44ad6d7c0b 按字段取得完整混合段的冻结节点、目标和闭合证明字，保留段内接线。
-    fn check_mixed(&mut self) -> Result<(), omega64mm0_core::Failure> {
-        let nodes: Vec<_> = self.nodes.iter().map(|&RawNode { op, refs, x, y, z }| {
-            Node { op, refs, x, y, z }
-        }).collect();
-        let goals: Vec<_> = self.goals.iter().map(|&Observation { op, x, y, z, out }| {
-            Goal { op, x, y, z, out }
-        }).collect();
-        self.proof.clear();
-        self.proof.extend([CLOSED, nodes.len() as u64]);
-        for (node, goal) in nodes.iter().zip(&goals) {
-            self.proof.extend([node.op, node.refs, node.x, node.y, node.z, changes(goal.x, goal.out)]);
-        }
-        check_closed(&nodes, &goals, &self.proof)
     }
 
     // verus-boundary 6762a2be5b33b8091b41381a1cb7950093ed59055555c2e33f5d84a18c12b5fb 在返回核验统计前检查末段，并将拒绝结果传回调用者。
