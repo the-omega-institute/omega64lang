@@ -150,7 +150,7 @@ reference and the column arguments. A proof alone can validate a different
 question. The [migration](https://github.com/the-omega-institute/omega64lang/issues/56)
 still tracks full graph verification and bootstrap auditing.
 
-The ordinary and `--selectors` entries require the 25,993-byte column
+The ordinary, `--selectors` and `--ordered` entries require the 25,993-byte column
 genesis. Use the compiler revision recorded by a historical replay when
 rebuilding its archived package.
 
@@ -178,13 +178,14 @@ trace. Supply an unsigned decimal initial state on line one and one packed
 K0 increment and denominator pair per line thereafter. Every attempted rule
 emits hit. Only the first match emits step and restarts the scan. A full
 scan of misses ends the trace. Overflow, invalid rules and exhausted bounds
-fail. The ordered entry retains the K1 certificate and conditional MM0 and
-MM1 for each segment. Both modes limit the whole output to 4096 rows and
-48 MiB before writing.
+fail. Each part gets two column theorems per row, with the same bytes as
+compiling that part as a standalone source. All business modes limit the
+whole output to 4096 rows and 48 MiB before writing.
 
 After every 128 successful transitions a fresh part begins, even when it
-will contain only the final scan. Each part has partN.o64 and five matching
-outputs. References are local and each part starts with a literal state.
+will contain only the final scan. Each part has `partN.o64` and matching
+`.rs`, `.nodes`, `.mm0` and `.mm1` files. References are local and each
+part starts with a literal state.
 Each trajectory record contains the zero-based part number, global row offset,
 row count, global step offset, step count, input state, output state and
 continue or halt. Starting at 1152 with rules `0 1024` and `0 1` takes 129

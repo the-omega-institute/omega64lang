@@ -12,7 +12,7 @@ fn rules_of src i | rules stop fields err :
 fn transition src op operand a d | :
   src op cat src operand cat src a append_word drop src d append_word drop src nl drop 0
 ;
-fn ordered input names | i stop state rules index total steps part start first stepbase src operand
+fn ordered input names runtime | i stop state rules index total steps part start first stepbase src operand
   rule a d hit err prefix halted parts :
   input 0 line_end >stop stop >i
   i input len lt i 0 eq not meet if
@@ -51,12 +51,12 @@ fn ordered input names | i stop state rules index total steps part start first s
   end
   loop part parts len eq if break end
     `part` >prefix prefix part num parts part get >src
-    src prefix names render drop prefix `.o64` src publish drop part 1 plus >part
+    src prefix names runtime render drop prefix `.o64` src publish drop part 1 plus >part
   end
   `trajectory` index save 0
 ;
 fn main | :
   mode 3 eq if 1 compile_self return end
-  mode 2 eq if 1 op_names ordered return end
-  1 `program` op_names render
+  mode 2 eq if 1 op_names buf ordered return end
+  1 `program` op_names buf render
 ;
