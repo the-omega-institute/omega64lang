@@ -1415,6 +1415,26 @@
       }
     },
     {
+      "path": "crates/omega64lang-core/src/business_runtime.rs",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "project:omega-core"
+        }
+      ]
+    },
+    {
       "path": "crates/omega64lang-core/src/business_graph.rs",
       "owner": "omega-core",
       "surface": "product",
