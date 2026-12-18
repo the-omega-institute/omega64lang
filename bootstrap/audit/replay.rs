@@ -7,10 +7,10 @@ use omega64lang_core::buffer_rules::{
 };
 use omega64lang_core::charge;
 use omega64lang_core::control::{
-    advance_replay_pc, commit_output, debit_replay_ticks, enter_replay_child,
-    has_first_handle_guard, literal, replay_control_step, replay_local, return_word, take_operands,
-    Fault, LocalFault, PcMove, ReplayFrame, ReplayProgress,
+    commit_output, debit_replay_ticks, enter_replay_child, has_first_handle_guard,
+    literal, replay_local, return_word, take_operands, Fault, LocalFault, ReplayFrame, ReplayProgress,
 };
+use omega64lang_core::procedure::dispatch;
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
@@ -134,7 +134,7 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary 1e42e60af0527f2136dd98bf18e39e03475e4ce105e4248f74d3132737b8c1df 解码已解析的指令，把 K5 跟踪返回的布尔值和宿主效果接到已证的 PC、栈与燃料更新。
+    // verus-boundary e6530e240273e6706165e746d100016b28ebe1144a9b7c16398bea7899d5296a 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -170,19 +170,15 @@ impl Interpreter<'_> {
                 }
                 _ => "invalid control target",
             };
-            let control = omega64lang_core::procedure::action(instruction.kind);
             let before = self.fuel;
-            let result = replay_control_step(stack, &mut frame, function.code.len(), &mut self.fuel, control);
+            let result = dispatch(
+                stack, &mut frame, function.code.len(), &mut self.fuel, instruction.kind,
+                |word| self.trace.condition(word),
+            );
             self.stats.ticks += before - self.fuel;
-            match result {
+            match result.map_err(position)? {
                 ReplayProgress::Moved => {}
-                ReplayProgress::Condition { target, word } => {
-                    let truth = self.trace.condition(word).map_err(position)?;
-                    let edge = PcMove::IfFalse { target, truth };
-                    if !advance_replay_pc(&mut frame, function.code.len(), edge) {
-                        return Err(position(invalid.into()));
-                    }
-                }
+                ReplayProgress::Condition { .. } => return Err(position("unfinished condition".into())),
                 ReplayProgress::Returned => return Ok(()),
                 ReplayProgress::Fuel => return Err(position("tick limit exceeded".into())),
                 ReplayProgress::EmptyFrame => return Err(position("operand stack underflow".into())),

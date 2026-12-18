@@ -84,10 +84,11 @@ impl Trace {
         self.binary(SHR, bits, literal(63), nonzero(word.value))
     }
 
-    // verus-boundary 04e0997de78f6f8b90ad7029ec34398c5755dbace59a6ebf7fe8bc5e07315431 预留三行后编码非零检查，将 0 或 1 结果转换为 VM 分支布尔值。解释器使用该值转移，审计成功要求所在段通过闭合检查。
-    pub fn condition(&mut self, word: Word) -> Result<bool, String> {
+    // verus-boundary 0b630c246490d24dae184d63532de79ee6dcf78bf8eef0f2e19b87db941278fc 预留三行并记录弹出字的非零检查，所在段必须通过闭合检查。分支由已核验的控制步骤选择。
+    pub fn condition(&mut self, word: Word) -> Result<(), String> {
         self.room(3)?;
-        Ok(self.nonzero(word).value != 0)
+        self.nonzero(word);
+        Ok(())
     }
 
     // verus-boundary 9075094dd3677fd2e0c475ac40c920ded37c3f55bf0f7996abc60806e0df2f25 将 VM 的 0 至 11 号二元字操作映射到冻结 K5 行或等式展开。候选返回字来自 Verus 核验的 word_binary，关系检查独立核验行结果，Rust 负责宽移位分支与 VM 操作映射。
