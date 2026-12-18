@@ -3,7 +3,7 @@ use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
 use super::ARTIFACT_LIMIT;
 use omega64lang_core::audit_rules::{charge_used, stack_matches, valid_handle};
 use omega64lang_core::buffer_rules::{
-    append_prefix, cut_cells, room_for_handle, slice_end, MEMORY_BYTES, WORD_BYTES,
+    append_prefix, cut_cells, replay_cat, room_for_handle, slice_end, MEMORY_BYTES, WORD_BYTES,
 };
 use omega64lang_core::charge;
 use omega64lang_core::control::{
@@ -252,7 +252,7 @@ impl Interpreter<'_> {
         })
     }
 
-    // verus-boundary 0a6ae13ccac55253468cb9fcd5e4da1dfb735ecdc3930c43239feff2db71e1fe 将缓冲原语交给已证句柄、范围、前缀与退款规则。宿主 Vec 完成搬运和存储，K5 核验字运算，输出在宿主内存暂存。
+    // verus-boundary 7c6c6739a5fceb981d417e0a227aaf643f218005f0b9b996afd164b1bc3c6b1d 按源、目标顺序解析句柄，将 cat 的堆写入和单元计费交给 replay_cat。宿主仍执行其他缓冲操作、K5 调用、错误转换与文件暂存。
     fn operation(&mut self, op: usize, args: &[Word]) -> Result<Option<Word>> {
         let word = |slot: usize| args[slot].value;
         let out = match op {
@@ -279,21 +279,8 @@ impl Interpreter<'_> {
             17 => {
                 let source = self.handle(word(1))?;
                 let target = self.handle(word(0))?;
-                let requested = self.heap[source].len();
-                let copied = append_prefix(CELL_LIMIT - self.stats.charged_cells, requested);
-                self.charge(copied)?;
-                match target.cmp(&source) {
-                    std::cmp::Ordering::Equal => self.heap[target].extend_from_within(..copied),
-                    std::cmp::Ordering::Less => {
-                        let (left, right) = self.heap.split_at_mut(source);
-                        left[target].extend_from_slice(&right[0][..copied]);
-                    }
-                    std::cmp::Ordering::Greater => {
-                        let (left, right) = self.heap.split_at_mut(target);
-                        right[0].extend_from_slice(&left[source][..copied]);
-                    }
-                }
-                if copied < requested {
+                if !replay_cat(&mut self.heap, target, source, &mut self.stats.charged_cells,
+                    &mut self.live_cells, &mut self.stats.peak_cells) {
                     return Err("buffer cell limit exceeded".into());
                 }
                 return Ok(None);
@@ -497,6 +484,29 @@ mod buffer_regressions {
             assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [99, 1, 2]);
         }
     }
+    #[test]
+    fn cat_commits_only_the_paid_prefix_of_the_original_source() {
+        for (dst, src) in [(1, 1), (1, 2), (2, 1)] {
+            for free in 0..=3 {
+                let mut vm = machine(3, free);
+                let mut expected = vm.heap.clone();
+                let source = expected[src].clone();
+                let copied = free.min(source.len());
+                expected[dst].extend_from_slice(&source[..copied]);
+                let mut stack = vec![literal(88), literal(dst as u64), literal(src as u64)];
+                let result = vm.step(Kind::Op(17), 1, &mut [], &mut stack);
+                assert_eq!(result, if free < source.len() {
+                    Err("buffer cell limit exceeded".into())
+                } else { Ok(()) });
+                assert_eq!(stack, [literal(88)]);
+                assert_eq!((vm.fuel, vm.stats.ticks), (0, 3));
+                assert_eq!(vm.heap, expected);
+                assert_eq!(vm.stats.charged_cells, CELL_LIMIT - free + copied);
+                assert_eq!((vm.live_cells, vm.stats.peak_cells), (3 + copied, 3 + copied));
+            }
+        }
+    }
+
     #[test]
     fn buffer_replay_commits_the_native_quota_prefix() {
         let mut cat = machine(10, 1);

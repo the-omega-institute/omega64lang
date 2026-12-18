@@ -1,5 +1,6 @@
 //! Metering and state effects of procedure buffers.
 
+use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -49,6 +50,66 @@ pub fn room_for_handle(heap_len: usize) -> bool {
 ))]
 pub fn append_prefix(left: usize, requested: usize) -> usize {
     requested.min(left)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn cat_ready(heap: Seq<Vec<u64>>, dst: usize, src: usize,
+    charged: usize, live: usize) -> bool {
+    &&& 0 < dst < heap.len() && 0 < src < heap.len()
+    &&& heap[dst as int]@.len() <= live <= charged <= MEMORY_BYTES / WORD_BYTES
+}
+}
+
+/// Copy exactly the affordable prefix of the original source in self mode.
+/// Quota exhaustion keeps the writes and charges that precede it.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures
+        final(heap)@.len() == old(heap)@.len(),
+        forall |i:int| 0 <= i < old(heap)@.len() && i != dst ==>
+            #[trigger] final(heap)@[i] == old(heap)@[i],
+        if cat_ready(old(heap)@, dst, src, *old(charged), *old(live)) {
+            let before = old(heap)@[dst as int]@;
+            let source = old(heap)@[src as int]@;
+            let free = MEMORY_BYTES / WORD_BYTES - *old(charged);
+            let copied = if source.len() <= free { source.len() as int } else { free };
+            &&& ok == (source.len() <= free)
+            &&& final(heap)@[dst as int]@ == before + source.take(copied)
+            &&& *final(charged) == *old(charged) + copied
+            &&& *final(live) == *old(live) + copied
+            &&& *final(peak) == if *old(peak) < *final(live) { *final(live) } else { *old(peak) }
+        } else {
+            &&& !ok && final(heap)@ == old(heap)@
+            &&& *final(charged) == *old(charged) && *final(live) == *old(live)
+            &&& *final(peak) == *old(peak)
+        },
+))]
+pub fn replay_cat(heap: &mut [Vec<u64>], dst: usize, src: usize,
+    charged: &mut usize, live: &mut usize, peak: &mut usize) -> bool {
+    let limit = MEMORY_BYTES / WORD_BYTES;
+    if !crate::audit_rules::valid_handle(src, heap.len())
+        || !crate::audit_rules::valid_handle(dst, heap.len())
+        || heap[dst].len() > *live || *live > *charged || *charged > limit {
+        return false;
+    }
+    let requested = heap[src].len();
+    let copied = append_prefix(limit - *charged, requested);
+    *charged += copied;
+    *live += copied;
+    *peak = (*peak).max(*live);
+    if dst == src {
+        let buffer = &mut heap[dst];
+        buffer.resize(requested + copied, 0);
+        let (original, suffix) = buffer.split_at_mut(requested);
+        suffix.copy_from_slice(&original[..copied]);
+    } else if dst < src {
+        let (left, right) = heap.split_at_mut(src);
+        left[dst].extend_from_slice(&right[0][..copied]);
+    } else {
+        let (left, right) = heap.split_at_mut(dst);
+        right[0].extend_from_slice(&left[src][..copied]);
+    }
+    copied == requested
 }
 
 /// A cut in self mode releases logical cells while retaining their charge.
