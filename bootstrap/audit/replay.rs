@@ -8,8 +8,8 @@ use omega64lang_core::buffer_rules::{
 use omega64lang_core::charge;
 use omega64lang_core::control::{
     advance_replay_pc, commit_output, debit_replay_ticks, enter_replay_child,
-    has_first_handle_guard, replay_control_step, return_word, take_operands, take_replay_word,
-    Fault, PcMove, ReplayControl, ReplayFrame, ReplayProgress,
+    has_first_handle_guard, literal, replay_control_step, replay_local, return_word, take_operands,
+    Fault, LocalFault, PcMove, ReplayControl, ReplayFrame, ReplayProgress,
 };
 use std::collections::BTreeMap;
 
@@ -98,11 +98,11 @@ impl Interpreter<'_> {
         Ok(())
     }
 
-    // verus-boundary 022043ed33ff4549c4f59db8dfc97310d3c4e78a8dc7e77beee320c8db737453 在句柄与单元配额检查成功后，将确定长度的 VM 单元序列复制到新堆槽并返回其句柄，索引零保留。
+    // verus-boundary 4bb889eb3823a746ebb26b0ddeac222aa032c51093a310615570304e6216670b 在句柄与单元配额检查成功后，将确定长度的 VM 单元序列复制到新堆槽并返回其句柄，索引零保留。
     fn allocate(&mut self, cells: impl ExactSizeIterator<Item = u64>) -> Result<Word> {
         self.reserve_buffer(cells.len())?;
         self.heap.push(cells.collect());
-        Ok((self.heap.len() as u64 - 1).into())
+        Ok(literal(self.heap.len() as u64 - 1))
     }
 
     // verus-boundary b3b04fbdabb92b521829f7deda3f37ce66adaf32800026c0b45fe79f6d8ff26c 将宿主堆槽数交给已证句柄上限规则，成功后写入重放单元计费和缓冲区统计。
@@ -132,7 +132,7 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary 61fad10a86917f9e39879f8499f72b2195480212a3be229acf4df917f8a262c7 解码已解析的指令，把 K5 跟踪返回的布尔值和宿主效果接到已证的 PC、栈与燃料更新。
+    // verus-boundary 757970ac7c9263ee634ee14a4425db63f1ea902e1dd8fb16b05ebca98948d6c0 解码已解析的指令，把 K5 跟踪返回的布尔值和宿主效果接到已证的 PC、栈与燃料更新。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -142,6 +142,7 @@ impl Interpreter<'_> {
         }
         self.stats.peak_calls = self.stats.peak_calls.max(frame.depth);
         let function = self.functions.get(id).ok_or("invalid function index")?;
+        let slots = slots.get_mut(..function.slots).ok_or("invalid local slot")?;
         loop {
             let instruction = function.code.get(frame.pc).ok_or("invalid instruction index")?;
             let local = charge(stack.len(), frame.base).ok_or("invalid active stack frame")?;
@@ -225,7 +226,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary 56522274911184e8aa0e4564138b635d4e53ecfc4f65e19e4bafe0dc4d22c844 按实际顺序分派指令，在两组取参之间检查右句柄。已证规则提交栈与扣费，Rust 和 K5 执行原语。
+    // verus-boundary 44e00d6813b12df120016feb3d03517f1e3467ebfa6b7abc49dedcd4fa895eec 按实际顺序分派指令，在两组取参之间检查右句柄。已证规则提交栈与扣费，Rust 和 K5 执行原语。
     fn step(
         &mut self,
         kind: Kind,
@@ -234,17 +235,17 @@ impl Interpreter<'_> {
         stack: &mut Vec<Word>,
     ) -> Result<()> {
         let output = match kind {
-            Kind::Push(word) => Some(word.into()),
-            Kind::Get(slot) => Some(slots[slot]),
-            Kind::Set(slot) => {
+            Kind::Local(op) => {
                 let before = self.fuel;
-                let taken = take_replay_word(stack, prefix, &mut self.fuel);
+                let status = replay_local(op, stack, slots, prefix, &mut self.fuel);
                 self.stats.ticks += before - self.fuel;
-                slots[slot] = taken.map_err(|fault| match fault {
-                    Fault::Fuel => "tick limit exceeded",
-                    Fault::Stack => "value stack underflow",
-                })?;
-                None
+                return status.map_err(|fault| match fault {
+                    LocalFault::Slot => "invalid local slot",
+                    LocalFault::Frame => "invalid active stack frame",
+                    LocalFault::Fuel => "tick limit exceeded",
+                    LocalFault::Underflow => "value stack underflow",
+                    LocalFault::Overflow => "value stack limit exceeded",
+                }.into());
             }
             Kind::Text { start, end } => {
                 Some(self.allocate(self.bytes[start..end].iter().copied().map(u64::from))?)
@@ -295,17 +296,16 @@ impl Interpreter<'_> {
         })
     }
 
-    // verus-boundary 01c2d3c114781fa314180f7eedac1b20451d443d3928481927a1adc2b2bbddf9 将缓冲原语交给已证句柄、范围、前缀与退款规则。宿主 Vec 完成搬运和存储，K5 核验字运算，输出在宿主内存暂存。
+    // verus-boundary 0a6ae13ccac55253468cb9fcd5e4da1dfb735ecdc3930c43239feff2db71e1fe 将缓冲原语交给已证句柄、范围、前缀与退款规则。宿主 Vec 完成搬运和存储，K5 核验字运算，输出在宿主内存暂存。
     fn operation(&mut self, op: usize, args: &[Word]) -> Result<Option<Word>> {
         let word = |slot: usize| args[slot].value;
         let out = match op {
             0..=11 => self.trace.numeric(op, args[0], args[1])?,
             12 => self.allocate(std::iter::empty())?,
-            13 => (self.heap[self.handle(word(0))?].len() as u64).into(),
-            14 => (*self.heap[self.handle(word(0))?]
+            13 => literal(self.heap[self.handle(word(0))?].len() as u64),
+            14 => literal(*self.heap[self.handle(word(0))?]
                 .get(index(word(1))?)
-                .ok_or("invalid get offset")?)
-            .into(),
+                .ok_or("invalid get offset")?),
             15 => {
                 let buffer = self.handle(word(0))?;
                 let cell = self.heap[buffer]
@@ -366,12 +366,12 @@ impl Interpreter<'_> {
                 if copied < count {
                     return Err("buffer cell limit exceeded".into());
                 }
-                (self.heap.len() as u64 - 1).into()
+                literal(self.heap.len() as u64 - 1)
             }
             20 => {
                 let right = self.handle(word(1))?;
                 let left = self.handle(word(0))?;
-                u64::from(self.heap[left] == self.heap[right]).into()
+                literal(u64::from(self.heap[left] == self.heap[right]))
             }
             21 => {
                 let buffer = self.handle(word(0))?;
@@ -398,7 +398,7 @@ impl Interpreter<'_> {
             25 | 26 => self
                 .trace
                 .raw(op == 26, word(0), args[1], args[2], args[3])?,
-            27 => 3.into(),
+            27 => literal(3),
             _ => return Err(format!("unknown primitive {op}")),
         };
         Ok(Some(out))
@@ -431,6 +431,7 @@ fn index(word: u64) -> Result<usize> {
 #[cfg(test)]
 mod buffer_regressions {
     use super::*;
+    use omega64lang_core::control::Local;
 
     fn machine(fuel: usize, free: usize) -> Interpreter<'static> {
         let heap = vec![vec![], vec![65, 66], vec![90]];
@@ -451,12 +452,65 @@ mod buffer_regressions {
         }
     }
 
+    #[test]
+    fn local_load_and_store_preserve_the_exact_k5_word() {
+        let mut vm = machine(3, 5);
+        let a = Word { value: u64::MAX, origin: Some((1, 7)) };
+        let b = Word { value: u64::MAX, origin: Some((1, 8)) };
+        let mut slots = [a; 64];
+        let mut stack = vec![a, b];
+        for op in [Local::Set(63), Local::Get(63), Local::Push(u64::MAX)] {
+            vm.step(Kind::Local(op), 1, &mut slots, &mut stack).unwrap();
+        }
+        assert_eq!((vm.fuel, vm.stats.ticks), (0, 3));
+        assert_eq!(&slots[..63], &[a; 63]);
+        assert_eq!(slots[63], b);
+        assert_eq!(stack, [a, b, literal(u64::MAX)]);
+    }
+
+    #[test]
+    fn local_full_stack_checks_fuel_before_capacity() {
+        for op in [Local::Get(0), Local::Push(7)] {
+            for (fuel, reason) in [(0, "tick limit exceeded"), (1, "value stack limit exceeded")] {
+                let mut vm = machine(fuel, 5);
+                let mut stack = vec![literal(99); 16384];
+                let mut slots = [literal(7)];
+                assert_eq!(vm.step(Kind::Local(op), 0, &mut slots, &mut stack).unwrap_err(), reason);
+                assert_eq!((vm.fuel, vm.stats.ticks, slots[0].value), (0, fuel, 7));
+                assert_eq!(stack, vec![literal(99); 16384]);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_local_slots_never_debit_or_touch_the_frame() {
+        for op in [Kind::Local(Local::Get(1)), Kind::Local(Local::Set(1)), Kind::Local(Local::Get(usize::MAX)), Kind::Local(Local::Set(usize::MAX))] {
+            let mut vm = machine(1, 5);
+            let mut slots = [literal(7)];
+            let mut stack = vec![literal(99), literal(8)];
+            assert_eq!(vm.step(op, 1, &mut slots, &mut stack).unwrap_err(), "invalid local slot");
+            assert_eq!((vm.fuel, vm.stats.ticks, slots[0].value), (1, 0, 7));
+            assert_eq!(stack.iter().map(|w| w.value).collect::<Vec<_>>(), [99, 8]);
+        }
+    }
+
+    #[test]
+    fn local_write_never_borrows_a_suspended_word() {
+        for (fuel, reason) in [(0, "tick limit exceeded"), (1, "value stack underflow")] {
+            let mut vm = machine(fuel, 5);
+            let mut stack = vec![literal(99)];
+            let mut slots = [literal(7)];
+            assert_eq!(vm.step(Kind::Local(Local::Set(0)), 1, &mut slots, &mut stack).unwrap_err(), reason);
+            assert_eq!((vm.fuel, vm.stats.ticks, slots[0].value), (0, fuel, 7));
+            assert_eq!((stack.len(), stack[0].value), (1, 99));
+        }
+    }
 
     #[test]
     fn right_handle_fault_precedes_the_next_pop_and_its_fuel() {
         for op in [17, 20, 24] {
             let mut vm = machine(2, 5);
-            let mut stack = vec![99.into(), 1.into(), 0.into()];
+            let mut stack = vec![literal(99), literal(1), literal(0)];
             let error = vm.step(Kind::Op(op), 1, &mut [], &mut stack).unwrap_err();
             assert_eq!(error, "invalid buffer handle 0", "op {op}");
             assert_eq!(vm.fuel, 0, "op {op}");
@@ -468,7 +522,7 @@ mod buffer_regressions {
     fn valid_right_handle_allows_a_later_fuel_fault() {
         for op in [17, 20, 24] {
             let mut vm = machine(2, 5);
-            let mut stack = vec![99.into(), 0.into(), 1.into()];
+            let mut stack = vec![literal(99), literal(0), literal(1)];
             let error = vm.step(Kind::Op(op), 1, &mut [], &mut stack).unwrap_err();
             assert_eq!(error, "tick limit exceeded", "op {op}");
             assert_eq!(vm.fuel, 0, "op {op}");
@@ -480,7 +534,7 @@ mod buffer_regressions {
     fn raw_operand_fuel_fault_commits_both_paid_pops() {
         for op in [25, 26] {
             let mut vm = machine(3, 5);
-            let mut stack = vec![99.into(), 1.into(), 2.into(), 3.into(), 4.into()];
+            let mut stack = vec![literal(99), literal(1), literal(2), literal(3), literal(4)];
             let error = vm.step(Kind::Op(op), 1, &mut [], &mut stack).unwrap_err();
             assert_eq!(error, "tick limit exceeded", "op {op}");
             assert_eq!(vm.fuel, 0, "op {op}");
@@ -490,19 +544,19 @@ mod buffer_regressions {
     #[test]
     fn buffer_replay_commits_the_native_quota_prefix() {
         let mut cat = machine(10, 1);
-        assert!(cat.operation(17, &[1.into(), 1.into()]).is_err());
+        assert!(cat.operation(17, &[literal(1), literal(1)]).is_err());
         assert_eq!(cat.heap[1], [65, 66, 65]);
         assert_eq!(cat.heap[2], [90]);
         assert_eq!(cat.live_cells, 4);
         assert_eq!(cat.stats.charged_cells, CELL_LIMIT);
 
         let mut slice = machine(10, 1);
-        assert!(slice.operation(19, &[1.into(), 0.into(), 2.into()]).is_err());
+        assert!(slice.operation(19, &[literal(1), literal(0), literal(2)]).is_err());
         assert_eq!(slice.heap, [vec![], vec![65, 66], vec![90], vec![65]]);
         assert_eq!(slice.stats.buffers, 3);
 
         let mut num = machine(10, 1);
-        assert!(num.operation(21, &[2.into(), 123.into()]).is_err());
+        assert!(num.operation(21, &[literal(2), literal(123)]).is_err());
         assert_eq!(num.heap[2], [90, 49]);
     }
 
@@ -511,18 +565,18 @@ mod buffer_regressions {
         let mut vm = machine(2, 1);
         for op in [17, 20] {
             assert_eq!(
-                vm.operation(op, &[90.into(), 91.into()]).err().unwrap(),
+                vm.operation(op, &[literal(90), literal(91)]).err().unwrap(),
                 "invalid buffer handle 91"
             );
         }
-        let mut stack = vec![1.into()];
+        let mut stack = vec![literal(1)];
         let err = vm.step(Kind::Op(17), 0, &mut [], &mut stack).unwrap_err();
         assert_eq!(err, "tick limit exceeded");
         assert_eq!(vm.fuel, 0);
         assert!(stack.is_empty());
 
         let mut vm = machine(3, 1);
-        let mut stack = vec![1.into()];
+        let mut stack = vec![literal(1)];
         let err = vm.step(Kind::Op(17), 0, &mut [], &mut stack).unwrap_err();
         assert_eq!(err, "operand stack underflow");
         assert_eq!(vm.fuel, 0);
@@ -532,12 +586,12 @@ mod buffer_regressions {
     #[test]
     fn buffer_replay_range_and_return_tick_fail_in_order() {
         let mut vm = machine(4, 1);
-        let mut stack = vec![1.into(), 1.into(), 1.into()];
+        let mut stack = vec![literal(1), literal(1), literal(1)];
         let err = vm.step(Kind::Op(19), 0, &mut [], &mut stack).unwrap_err();
         assert_eq!(err, "tick limit exceeded");
         assert!(stack.is_empty());
         assert_eq!(vm.heap[3], [66]);
-        let error = vm.operation(19, &[1.into(), u64::MAX.into(), 2.into()]).err().unwrap();
+        let error = vm.operation(19, &[literal(1), literal(u64::MAX), literal(2)]).err().unwrap();
         assert_eq!(error, "slice exceeds buffer");
         assert_eq!(vm.heap.len(), 4);
     }
@@ -566,7 +620,7 @@ mod call_regressions {
         let src = b"fn child left right | : left ; fn main | : 0 ;";
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 1);
-        let mut stack = vec![99.into(), 41.into(), 42.into()];
+        let mut stack = vec![literal(99), literal(41), literal(42)];
         let fail = vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason);
         assert!(fail.unwrap_err().contains("tick limit"));
         assert_eq!(vm.fuel, 0);
@@ -578,7 +632,7 @@ mod call_regressions {
         let src = b"fn child arg | : 1 0 div ; fn main | : 0 ;";
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 50);
-        let mut stack = vec![99.into(), 42.into()];
+        let mut stack = vec![literal(99), literal(42)];
         let fail = vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason);
         assert!(fail.unwrap_err().contains("division by zero"));
         assert_eq!(stack.iter().map(|value| value.value).collect::<Vec<_>>(), [99]);
@@ -589,13 +643,13 @@ mod call_regressions {
         let src = b"fn child left right | : right return left ; fn main | : 0 ;";
         let functions = source::parse(src).unwrap();
         let mut vm = interpreter(&functions, 3);
-        let mut stack = vec![99.into(), 41.into(), 42.into()];
+        let mut stack = vec![literal(99), literal(41), literal(42)];
         vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason).unwrap();
         assert_eq!(vm.fuel, 0);
         assert_eq!(stack.iter().map(|value| value.value).collect::<Vec<_>>(), [99, 42]);
 
         let mut vm = interpreter(&functions, 3);
-        let mut stack = vec![41.into()];
+        let mut stack = vec![literal(41)];
         let fail = vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason);
         assert!(fail.unwrap_err().contains("argument stack or call limit"));
         assert_eq!(vm.fuel, 3);
@@ -648,6 +702,19 @@ mod call_regressions {
     }
 
     #[test]
+    fn local_slot_is_bounded_by_declaration_not_physical_storage() {
+        use omega64lang_core::control::Local;
+        let mut functions = source::parse(b"fn main | x : x ;").unwrap();
+        assert_eq!(functions[0].slots, 1);
+        functions[0].code[0].kind = Kind::Local(Local::Get(1));
+        let mut vm = interpreter(&functions, 1);
+        let mut stack = Vec::new();
+        let error = vm.function(0, &mut [literal(42); 64], ROOT_FRAME, &mut stack).unwrap_err();
+        assert_eq!(error, "fn 0, source byte 14: invalid local slot");
+        assert_eq!((vm.fuel, vm.stats.ticks, stack.len()), (1, 0, 0));
+    }
+
+    #[test]
     fn invalid_fallthrough_is_reported_at_the_step_that_owns_it() {
         let mut functions = source::parse(b"fn main | : 42 ;").unwrap();
         let function = &mut functions[0];
@@ -669,7 +736,7 @@ mod call_regressions {
         let pos = branch.pos;
         branch.kind = Kind::If(usize::MAX);
         let mut vm = interpreter(&functions, 2);
-        let mut stack = vec![99.into()];
+        let mut stack = vec![literal(99)];
         let frame = ReplayFrame { pc: 0, depth: 2, base: 1 };
         let error = vm.function(0, &mut [Word::default(); 64], frame, &mut stack).unwrap_err();
         assert_eq!(error, format!("fn 0, source byte {pos}: invalid control target"));

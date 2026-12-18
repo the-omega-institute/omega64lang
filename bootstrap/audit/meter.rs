@@ -1,3 +1,4 @@
+use omega64lang_core::control::Local;
 use super::source::{self, Function, Kind, PRIMITIVES};
 use omega64lang_core::business_bounds::{
     COMPILER_FUEL, FUEL_FIXED, FUEL_PER_PHYSICAL_LINE, FUEL_PER_ROW, FUEL_PER_SOURCE_BYTE,
@@ -92,7 +93,7 @@ impl<'a> Meter<'a> {
                     assert_eq!(weights.pop().unwrap().0, begin);
                     0
                 }
-                Kind::Push(_) | Kind::Get(_) | Kind::Set(_) | Kind::Text { .. } | Kind::If(_) => 1,
+                Kind::Local(_) | Kind::Text { .. } | Kind::If(_) => 1,
                 Kind::Op(op) => {
                     let (_, take, give) = PRIMITIVES[op];
                     (1 + take + give) as u64
@@ -626,7 +627,7 @@ fn machine_cost(meter: &Meter<'_>) -> u64 {
             if !matches!(window[3].kind, Kind::Call(id) if id == binding) {
                 return None;
             }
-            let Kind::Push(arity) = window[0].kind else {
+            let Kind::Local(Local::Push(arity)) = window[0].kind else {
                 panic!("primitive arity must be literal");
             };
             Some(arity)
@@ -705,7 +706,7 @@ fn machine_fuel_is_derived_from_fixed_compiler_bytes() {
         .filter(|w| matches!(w[1].kind, Kind::Call(id) if id == meter.indices["machine"]))
         .collect();
     assert_eq!(callsites.len(), 1);
-    assert!(matches!(callsites[0][0].kind, Kind::Push(1)));
+    assert!(matches!(callsites[0][0].kind, Kind::Local(Local::Push(1))));
     // Ordered rendering passes the same buffer handle to every part.
     // The first call fills it and render never shortens it.
     let render = meter.tokens("render");

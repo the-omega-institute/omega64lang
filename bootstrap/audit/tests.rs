@@ -1,3 +1,4 @@
+use omega64lang_core::control::literal;
 use super::{audit, compare, source};
 
 const SELF: &[u8] = br#"fn main | : `program.rs` 1 save `program.nodes` 1 save 0 ;
@@ -139,6 +140,27 @@ fn artifact_read_preserves_bytes_and_enforces_exact_limit() {
 }
 
 #[test]
+fn local_equal_values_still_bind_live_slots_and_dead_nodes() {
+    let input = b"fn main | x y : 42 >x 42 >y x return y ;";
+    let program = source::parse(input).unwrap();
+    let (body, nodes) = source::render(&program, input, 4096).unwrap();
+    let rust = [b"// prefix\n".as_slice(), body.as_slice()].concat();
+    let text = std::str::from_utf8(&rust).unwrap();
+    let table = std::str::from_utf8(&nodes).unwrap();
+    assert!(text.contains("r[0]=h.take();\nh.p(42);\nr[1]=h.take();\nh.p(r[0]);\nreturn;\n}"));
+    assert!(table.contains("get 1\n"));
+    super::check_binding(&program, input, &rust, &nodes).unwrap();
+    for (from, to) in [("h.p(r[0]);", "h.p(r[1]);"), ("r[1]=", "r[0]="), ("h.p(42);", "h.p(r[0]);")] {
+        let changed = text.replacen(from, to, 1);
+        let error = super::check_binding(&program, input, changed.as_bytes(), &nodes).unwrap_err();
+        assert!(error.contains("program.rs user functions"));
+    }
+    let changed = table.replace("get 1\n", "get 0\n");
+    let error = super::check_binding(&program, input, &rust, changed.as_bytes()).unwrap_err();
+    assert!(error.contains("program.nodes"));
+}
+
+#[test]
 fn literal_encoding_keeps_source_offsets_and_matches_exact_limit() {
     let input = b"fn main | : `a #` drop 0 ;\n";
     let program = source::parse(input).unwrap();
@@ -156,7 +178,7 @@ fn literal_encoding_keeps_source_offsets_and_matches_exact_limit() {
 
 #[test]
 fn arithmetic_replay_matches_unsigned_boundaries() {
-    use super::k5::{Trace, Word};
+    use super::k5::Trace;
 
     let mut trace = Trace::new();
     for (x, y) in [
@@ -177,16 +199,16 @@ fn arithmetic_replay_matches_unsigned_boundaries() {
         ] {
             assert_eq!(
                 trace
-                    .numeric(op, Word::from(x), Word::from(y))
+                    .numeric(op, literal(x), literal(y))
                     .unwrap()
                     .value,
                 expected
             );
         }
     }
-    let mut word = Word::from(0);
+    let mut word = literal(0);
     for _ in 0..4100 {
-        word = trace.numeric(0, word, Word::from(1)).unwrap();
+        word = trace.numeric(0, word, literal(1)).unwrap();
     }
     assert_eq!(word.value, 4100);
     let stats = trace.finish().unwrap();
@@ -202,14 +224,14 @@ fn k5_rejects_a_false_result_and_bad_reference() {
     use super::k5::Trace;
 
     let mut trace = Trace::new();
-    trace.row(22, [1.into(), 2.into(), 0.into()], 4);
+    trace.row(22, [literal(1), literal(2), literal(0)], 4);
     assert!(trace.finish().unwrap_err().contains("Rule(0)"));
 
     let mut trace = Trace::new();
-    let first = trace.row(22, [1.into(), 2.into(), 0.into()], 3);
+    let first = trace.row(22, [literal(1), literal(2), literal(0)], 3);
     let mut wrong = first;
     wrong.value = 4;
-    trace.row(22, [wrong, 1.into(), 0.into()], 5);
+    trace.row(22, [wrong, literal(1), literal(0)], 5);
     assert!(trace.finish().unwrap_err().contains("Premise(1)"));
 }
 
@@ -234,7 +256,7 @@ fn raw_replay_keeps_zero_edges_only_in_used_slots() {
     use super::k5::Trace;
 
     let mut trace = Trace::new();
-    let zero = trace.numeric(0, 0.into(), 0.into()).unwrap();
+    let zero = trace.numeric(0, literal(0), literal(0)).unwrap();
     let value = trace.raw(false, 32, zero, zero, zero).unwrap();
     assert_eq!(value.value, 0);
     let valid = trace.raw(true, 13, zero, value, zero).unwrap();
@@ -253,8 +275,8 @@ fn mixed_closure_checks_original_rows_in_order() {
     use super::k5::Trace;
 
     let mut trace = Trace::new();
-    let first = trace.row(22, [1.into(), 2.into(), 0.into()], 3);
-    let population = trace.raw(false, 4, first, 0.into(), 0.into()).unwrap();
+    let first = trace.row(22, [literal(1), literal(2), literal(0)], 3);
+    let population = trace.raw(false, 4, first, literal(0), literal(0)).unwrap();
     let last = trace.numeric(0, population, first).unwrap();
     assert_eq!(last.value, 5);
     let stats = trace.finish().unwrap();
@@ -262,12 +284,12 @@ fn mixed_closure_checks_original_rows_in_order() {
     assert_eq!((stats.scalar_rows, stats.scalar_segments), (0, 0));
 
     let mut trace = Trace::new();
-    trace.row(4, [3.into(), 0.into(), 0.into()], 2);
-    trace.row(22, [1.into(), 2.into(), 0.into()], 4);
+    trace.row(4, [literal(3), literal(0), literal(0)], 2);
+    trace.row(22, [literal(1), literal(2), literal(0)], 4);
     assert!(trace.finish().unwrap_err().contains("Rule(1)"));
 
     let mut trace = Trace::new();
-    let word = trace.raw(false, 22, 1.into(), 2.into(), 0.into()).unwrap();
+    let word = trace.raw(false, 22, literal(1), literal(2), literal(0)).unwrap();
     assert_eq!(word.value, 3);
     let stats = trace.finish().unwrap();
     assert_eq!((stats.rows, stats.scalar_rows), (1, 0));

@@ -1,5 +1,5 @@
 use omega64lang_core::audit_rules::{identifier_byte, space, stack_after, stack_matches};
-use omega64lang_core::control::{close_reach, BlockKind, Reach};
+use omega64lang_core::control::{append_local, close_reach, local_effect, BlockKind, Local, Reach};
 use std::collections::BTreeMap;
 
 pub const SOURCE_LIMIT: usize = 524_288;
@@ -44,9 +44,7 @@ type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
-    Push(u64),
-    Get(usize),
-    Set(usize),
+    Local(Local),
     Call(usize),
     Op(usize),
     Text { start: usize, end: usize },
@@ -276,7 +274,7 @@ fn require_depth(pos: usize, depth: usize, expected: usize) -> Result<()> {
     }
 }
 
-// verus-boundary 58b5b3c0e260bc2d941c7597c1421c7037ca7fe474c7e79bcafbee075ba0c418 将词解码为带源码偏移的 VM 指令，十进制字交给已证扫描器。Rust 保留文本载荷范围及控制流，调用已证栈规则检查深度。
+// verus-boundary 60931ad5387db6277795846b1d852f66705b5107a699f648ad0466669942251b 将词解码为带源码偏移的 VM 指令，十进制字交给已证扫描器。Rust 保留文本载荷范围及控制流，调用已证栈规则检查深度。
 fn body(
     lexer: &mut Lexer<'_>,
     vars: &BTreeMap<&str, usize>,
@@ -287,6 +285,10 @@ fn body(
     let mut code = Vec::<Instruction>::new();
     let mut blocks = Vec::<Block>::new();
     let mut depth = 0usize;
+    let local = |op| {
+        let (take, give) = local_effect(op);
+        (Kind::Local(op), take, give)
+    };
     loop {
         let Token { pos, word } = lexer.require()?;
         let pc = code.len();
@@ -383,25 +385,16 @@ fn body(
                 0,
                 1,
             ),
-            _ if word.bytes().all(|b| b.is_ascii_digit()) => (
-                Kind::Push(omega64lang_core::number(word.as_bytes(), 10)
-                    .ok_or_else(|| at(pos, "literal exceeds u64"))?),
-                0,
-                1,
-            ),
+            _ if word.bytes().all(|b| b.is_ascii_digit()) => local(Local::Push(
+                omega64lang_core::number(word.as_bytes(), 10)
+                    .ok_or_else(|| at(pos, "literal exceeds u64"))?,
+            )),
             _ => {
                 if let Some(target) = word.strip_prefix('>') {
-                    (
-                        Kind::Set(
-                            *vars
-                                .get(target)
-                                .ok_or_else(|| at(pos, "unknown assignment slot"))?,
-                        ),
-                        1,
-                        0,
-                    )
+                    let slot = *vars.get(target).ok_or_else(|| at(pos, "unknown assignment slot"))?;
+                    local(Local::Set(slot))
                 } else if let Some(&slot) = vars.get(word) {
-                    (Kind::Get(slot), 0, 1)
+                    local(Local::Get(slot))
                 } else if let Some(op) = primitive(word) {
                     let (_, take, give) = PRIMITIVES[op];
                     (Kind::Op(op), take, give)
@@ -429,12 +422,12 @@ fn body(
     }
 }
 
-// verus-boundary c24ca0c0b2a1dc2c1ca023e612fae770b7dbe36eb28fc3c4941440869ec20be3 按 v2 编码完整节点表。根据结构化控制帧和已证闭块规则生成可达的用户 Rust，保留字面量载荷与参数顺序。
+// verus-boundary f0fb6b6c223dc93593eb8c887674c1c1701404bec50a8616d72aa4508fde2336 按 v2 编码完整节点表。根据结构化控制帧和已证闭块规则生成可达的用户 Rust，保留字面量载荷与参数顺序。
 pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u8>, Vec<u8>)> {
-    use std::fmt::Write as _;
+    use std::io::Write as _;
 
-    let mut rust = String::from(USER_FUNCTIONS);
-    let mut nodes = String::new();
+    let mut rust = USER_FUNCTIONS.as_bytes().to_vec();
+    let mut nodes = Vec::new();
     for (id, function) in program.iter().enumerate() {
         let Function {
             pos,
@@ -452,24 +445,7 @@ pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u
         for &Instruction { pos, kind } in code {
             write!(nodes, "{pos} ").unwrap();
             match kind {
-                Kind::Push(word) => {
-                    writeln!(nodes, "push {word}").unwrap();
-                    if live {
-                        writeln!(rust, "h.p({word});").unwrap();
-                    }
-                }
-                Kind::Get(slot) => {
-                    writeln!(nodes, "get {slot}").unwrap();
-                    if live {
-                        writeln!(rust, "h.p(r[{slot}]);").unwrap();
-                    }
-                }
-                Kind::Set(slot) => {
-                    writeln!(nodes, "set {slot}").unwrap();
-                    if live {
-                        writeln!(rust, "r[{slot}]=h.take();").unwrap();
-                    }
-                }
+                Kind::Local(op) => append_local(&mut rust, &mut nodes, op, live),
                 Kind::Call(callee) => {
                     writeln!(nodes, "call {callee}").unwrap();
                     if live {
@@ -485,11 +461,11 @@ pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u
                 Kind::Text { start, end } => {
                     writeln!(nodes, "text {}", end - start).unwrap();
                     if live {
-                        rust.push_str("h.text(&[");
+                        rust.extend_from_slice(b"h.text(&[");
                         for byte in &bytes[start..end] {
                             write!(rust, "{byte},").unwrap();
                         }
-                        rust.push_str("]);\n");
+                        rust.extend_from_slice(b"]);\n");
                     }
                 }
                 Kind::If(_) | Kind::Loop => {
@@ -537,16 +513,16 @@ pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u
     if rust.len() > limit {
         return Err("canonical Rust exceeds artifact size limit".into());
     }
-    Ok((rust.into_bytes(), nodes.into_bytes()))
+    Ok((rust, nodes))
 }
 
-// verus-boundary 4ff43d7d70e031a7d309a1973dfee8928f4763b5f16be42bf15044251a63bb18 将固定指令总是写入节点表，按可达标记写入 Rust 文本。
-fn fixed(nodes: &mut String, rust: &mut String, live: bool, node: &str, line: &str) {
-    nodes.push_str(node);
-    nodes.push('\n');
+// verus-boundary 2fb6b7cff1881c414b9ad1bef41f9429c24511286830dc48ccd05912f7657b91 将固定指令总是写入节点表，按可达标记写入 Rust 文本。
+fn fixed(nodes: &mut Vec<u8>, rust: &mut Vec<u8>, live: bool, node: &str, line: &str) {
+    nodes.extend_from_slice(node.as_bytes());
+    nodes.push(b'\n');
     if live {
-        rust.push_str(line);
-        rust.push('\n');
+        rust.extend_from_slice(line.as_bytes());
+        rust.push(b'\n');
     }
 }
 
