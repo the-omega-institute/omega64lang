@@ -3,8 +3,8 @@
 ## 自举
 
 在仓库根目录运行 `sh verify.sh --bootstrap /绝对路径/新目录`。使用固定工具链 Rust 1.100.1。
-从交付目录调用 `C/compiler` 或 `B/compiler`，普通程序、`--ordered`、`--selectors`
-的参数与下文相同。用 `C/compiler --self compiler.o64 新目录` 重新生成 Rust 与接线记录。
+从交付目录调用 `C/compiler` 或 `B/compiler`。普通程序和各选项的参数见下文。用
+`C/compiler --self compiler.o64 新目录` 重新生成 Rust 与接线记录。
 
 ```text
 12 份 .o64 -> compiler.o64 (S)
@@ -28,7 +28,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 | [front](bootstrap/front.o64) | 33 种业务操作、三槽引用与布局，每行保存原始参数、解析值、结果和来源 |
 | [selectors](bootstrap/selectors.o64) | 同一行图的选择器证明与计算表 |
 | [render](bootstrap/render.o64) | 生成普通程序 Rust、原生闭合见证、来源、MM0 与 MM1 |
-| [ordered](bootstrap/ordered.o64) | 顺序规则和分段状态，调度四种入口 |
+| [ordered](bootstrap/ordered.o64) | 顺序规则和分段状态，按模式调度编译 |
 
 自编译模式使用单字栈语言，格式为 `fn 名 参数 | 局部变量 : 指令 ;`。局部变量初值为零。
 名字是小写字母开头的 ASCII 小写字母、数字和下划线。用空白分词，词首井号开始行注释。
@@ -73,7 +73,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 ## 按列证明
 
 用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0)
-编译只含 `pinch`、`coherence`、`transpose`、`count`、`zoom`、`eyes`、`dot`、`spin`、`quot`、`rem`、`crt`、`tick`、`plane`、`cell`、`shell`、`conj`、`no11`、`shadow`、`plus`、`times`、`minus`、`neg`、`meet`、`and`、`or`、`xor`、`shl`、`shr`、`div`、`mod`、`mulq` 的程序。普通入口和 `--selectors` 都走这条路径。
+编译使用 33 条指令中任意指令的程序。普通入口和 `--selectors` 都走这条路径。
 输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
 用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
 
@@ -98,33 +98,23 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 `tick` 的列将 1 与从 `(y, x % y)` 开始的欧氏除法次数相加。初始除数须大于零，`program.nodes` 的余数序列包含末尾的零。
 `crt` 的列从 `s = 40*x + 45*y + 36*z` 中减去 `(s / 60) * 60`。已解析的三个余数须满足 `x < 3`、`y < 4`、`z < 5`。
 `dot`、`spin` 和 `mulq` 的列将 `x` 高两项与低两项的有符号贡献分别求和后相加。两组保留原分量位置，都使用原行的操作、右词和分量选择器。`dot` 的选择器是字面零，`spin` 和 `mulq` 的选择器小于 4。
+`step` 未命中时将 `x` 与零相加，命中时将 `x-z` 与 `y` 相加。
+`hit` 用 `meet` 合取第 0 至 2 槽与第 3 至 5 槽的够用位，低三槽在左。
+输入字段通过合法性检查后，任一槽不足优先于其他槽的加法溢出。
 定理名保留前行引用的原始序号。
 
 编译器仅按长度排除明显错误的前缀。接收方须用独立选定的创世规格核对完整前缀和 MM0B，
 并由原始图核对定理名、各处引用和所有列。把引用替换为同值字面量后，另一份题目也可能有合法证明。
-[迁移议题](https://github.com/the-omega-institute/omega64lang/issues/56) 继续跟踪全图验证、自举审计和其余操作。
+[迁移议题](https://github.com/the-omega-institute/omega64lang/issues/56) 继续跟踪全图验证和自举审计。
 
-## 其他程序
-
-用 `target/release/omega64lang-cli --selectors INPUT ../omega64mm0/spec/selectors.mm0 NEW_DIR`
-从同一批节点生成 program.rs、接线、原生证书和选择器 MM0、MM1。用固定内核提交
-[beb2596](https://github.com/the-omega-institute/omega64mm0/tree/beb259655fe3ecd7259184fc938723ee43d8bd7c)
-的真值表。用 `rustc --edition=2021 NEW_DIR/program.rs -o NEW_DIR/native` 编译。
-消费者用 mm0-rs compile -W -s 和独立的 Rust、C 检查器核对。每条声明沿用相同
-的全 ok 前提。输出决定目标的比较方向。step 和 hit 的六通道判断由 MM0 借位表给出。
-字面量为零时省去对应通道的加减，源程序引用仍按前行接线。此入口支持全部 33 种操作的具体转换。
-掩码与移位距离可引用前行。MM0 同列核验结果位和进借位，Rust 另行重建并绑定每步。两份文本各限 16 MiB。
-不支持的输入直接失败。完整原生闭合验收仍使用下面的原始路径。该提交仅供候选联调。
-
-混合程序中，当加减法左端引用另一条加减法且右端为字面量时，编译器在 MM1 中分步证明进借位。
-MM0 声明保持不变。混合依赖链仍需单独验证资源上限。
+普通入口和 `--selectors` 要求 25,993 字节的列创世规格。重建归档包时使用归档回放固定的编译器提交。
 
 [English](README.md) · [示例](tests/example.o64) · [模板命令](.chrono-harness/USAGE.md)
 
-用 `sh verify.sh` 构建。将[内核](https://github.com/the-omega-institute/omega64mm0)放在同级目录，运行
+用 `sh verify.sh` 构建。将上文链接的 64 位创世规格保存为 `column-genesis.mm0`，然后运行
 
 ```sh
-target/release/omega64lang-cli tests/example.o64 ../omega64mm0/spec/genesis.mm0 target/example
+target/release/omega64lang-cli tests/example.o64 column-genesis.mm0 target/example
 ```
 
 每行一条指令，助记符后跟三个操作数。支持十进制、0x 十六进制和从零编号的前行引用，例如 `$0`。井号开始注释。程序限制 512 KiB 和 4096 条指令。输出目录必须尚不存在，失败时不使用任何残留产物。
@@ -161,7 +151,7 @@ and、or、xor 的两个引用须同类，移位量引用须为普通字。位�
 
 §38.25 两条证明的位序由 plane 的掩码和目标决定。使用[科研输入](https://github.com/the-omega-institute/omega64mmX/blob/43c9d12b2af7cff258fe6f255b4e5e7f678b370e/tests/ch38.o64)时，59 行和 74 行必须是同一张单点表，72 行还有 21。
 
-含有其他指令的程序仍生成 `program.o64p`，它是 K1 小端闭合证书，保留原始接线并给出输出变化掩码。将独立给出的源码和目标连同 program.mm0、program.o64p 送入内核的 --closed 入口。MM0、MM1 仍只给出带假设的转换。生成的 program.rs 使用 [machine](bootstrap/machine.o64) 编译出的运算，可用 Rust 2021 单文件编译，不需要内核库。每行输出操作、三个实参和结果，核对时按顺序对照节点表的第 3 和第 9 到 12 列。
+有序入口为每段生成 K1 小端闭合证书 `partN.o64p`。将独立给出的段源码和目标连同该段 MM0 和证书送入内核的 `--closed` 入口。该入口的 MM0、MM1 给出带假设的转换。生成的 program.rs 使用 [machine](bootstrap/machine.o64) 编译出的运算，可用 Rust 2021 单文件编译，不需要内核库。每行输出操作、三个实参和结果，核对时按顺序对照节点表的第 3 和第 9 到 12 列。
 
 ## 执行核对
 

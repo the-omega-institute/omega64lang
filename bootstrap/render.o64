@@ -73,7 +73,7 @@ fn clock_steps nodes a b | r :
 ;
 fn render src prefix names | rows views nodes words rust spec proof at i name k normal paired columns :
   src names parse >rows view_names >views
-  mode 2 eq not rows sel_arithmetic_graph meet >columns
+  mode 2 eq not >columns
   # The receiver checks every genesis byte against the pinned MM0 library.
   columns 2 len 25993 eq not meet if `column proofs require the MM0 column genesis` fail end
   buf >nodes buf >words buf >rust rust 1 machine drop rust `fn main(){` output_line drop
@@ -103,13 +103,8 @@ fn render src prefix names | rows views nodes words rust spec proof at i name k 
     rows spec proof sel_column_proofs drop
     prefix `.mm0` spec publish drop prefix `.mm1` proof publish drop 0 return
   end
-  mode 1 eq if
-    rows spec proof selectors drop
-    prefix `.mm0` spec publish drop
-  else
-    0 term_table >normal 1 term_table >paired
-    spec rows normal paired 0 conditional drop prefix `.mm0` spec publish drop
-    proof rows normal paired 1 conditional drop
-  end
+  0 term_table >normal 1 term_table >paired
+  spec rows normal paired 0 conditional drop prefix `.mm0` spec publish drop
+  proof rows normal paired 1 conditional drop
   prefix `.mm1` proof publish drop 0
 ;

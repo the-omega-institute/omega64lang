@@ -39,16 +39,16 @@ pub(super) proof fn plane_subset(x:u64, y:u64)
     assert((x & y == y) == (y & !x == 0)) by(bit_vector);
 }
 
-pub(super) open spec fn guard() -> u64 { 0x0802008020080200 }
+pub open spec fn guard() -> u64 { 0x0802008020080200 }
 pub(super) open spec fn head() -> u64 { 0xf000000000000000 }
-pub(super) open spec fn guarded(x: u64, z: u64) -> u64 { (x | guard()).wrapping_sub(z) }
-pub(super) open spec fn packed_next(x: u64, y: u64, z: u64) -> u64 {
+pub open spec fn guarded(x: u64, z: u64) -> u64 { (x | guard()).wrapping_sub(z) }
+pub open spec fn packed_next(x: u64, y: u64, z: u64) -> u64 {
     (guarded(x,z) & 0xf7fdff7fdff7fdffu64).wrapping_add(y)
 }
-pub(super) open spec fn bad_lane_bits(x: u64, y: u64, z: u64) -> bool {
+pub open spec fn bad_lane_bits(x: u64, y: u64, z: u64) -> bool {
     (x & guard()) | ((y | z) & 0xf802008020080200u64) != 0
 }
-pub(super) open spec fn misses(x: u64, z: u64) -> bool { guarded(x,z) & guard() != guard() }
+pub open spec fn misses(x: u64, z: u64) -> bool { guarded(x,z) & guard() != guard() }
 
 proof fn guard_bit(w: u64, i:u32)
     requires i < 6,
@@ -541,6 +541,12 @@ proof fn add_words(x: int, y: int)
     lemma_mod_adds(y,-(word(y) as int),m);
 }
 
+proof fn multiply_words(a: int, b: int)
+    ensures word(a).wrapping_mul(word(b)) == word(a*b),
+{
+    lemma_mul_mod_noop_general(a,b,modulus());
+}
+
 proof fn encoded_component(g: Goal,n: nat)
     requires n <= 4, g.z < 4,
     ensures component_prefix(g.x,g.y,g.z,conjugate(g.op),n) == word(k5::partial(g,n as u64)),
@@ -564,8 +570,7 @@ proof fn encoded_component(g: Goal,n: nat)
             || (i == 3 && j == 2) || (i == 1 && j == 3))));
         let c = conjugate(g.op);
         assert(c & 1 == c) by(bit_vector) requires c <= 1;
-        lemma_mul_mod_noop_general(a,b,modulus());
-        assert(word(a).wrapping_mul(word(b)) == word(a*b));
+        multiply_words(a,b);
         add_words(partial,a*b);
         assert(k5::partial(g,n as u64) == partial + k5::contribution(g,i));
     }
