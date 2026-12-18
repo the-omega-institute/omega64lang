@@ -406,6 +406,63 @@ fn main | index data copy :
 }
 
 #[test]
+fn guarded_operands_preserve_the_first_fault_and_exact_caller_prefix() {
+    use omega64lang_core::control::{Fault, ReplayWord};
+    use omega64lang_core::procedure::{data_step, DataFault, Kind};
+    let caller = ReplayWord { value: 1, origin: Some((4, 19)) };
+    for op in [17, 20, 24] {
+        for (right, budget, left, fault) in [
+            (0, 1, 0, DataFault::Take(Fault::Fuel)),
+            (0, 3, 1, DataFault::Handle(0)),
+            (2, 2, 0, DataFault::Handle(2)),
+            (1, 2, 0, DataFault::Take(Fault::Fuel)),
+            (1, 4, 1, DataFault::Take(Fault::Stack)),
+        ] {
+            let mut stack = vec![caller, literal(right)];
+            let mut fuel = budget;
+            let mut slots = [caller];
+            let out = data_step::<(), _>(Kind::Op(op), &source::PRIMITIVES, 2,
+                &mut stack, &mut slots, 1, &mut fuel, |_, _| panic!("unexpected callback"));
+            assert_eq!(out, Err(fault));
+            assert_eq!(fuel, left);
+            assert_eq!(slots, [caller]);
+            if budget == 1 {
+                assert_eq!(stack, [caller, literal(right)]);
+            } else {
+                assert_eq!(stack, [caller]);
+            }
+        }
+    }
+}
+
+#[test]
+fn host_and_output_failures_charge_only_attempted_work() {
+    use omega64lang_core::control::Fault;
+    use omega64lang_core::procedure::{data_step, DataFault, Kind};
+    let mut stack = vec![literal(7), literal(9), literal(1)];
+    let mut fuel = 3;
+    let out = data_step(Kind::Op(17), &source::PRIMITIVES, 2, &mut stack,
+        &mut [], 1, &mut fuel, |args, n| {
+            assert_eq!(args[..n], [literal(9), literal(1)]);
+            Err(77)
+        });
+    assert_eq!(out, Err(DataFault::Host(77)));
+    assert_eq!(stack, [literal(7)]);
+    assert_eq!(fuel, 0);
+
+    let full = vec![literal(7); 16384];
+    for (budget, left, fault) in [(0, 0, Fault::Fuel), (2, 1, Fault::Stack)] {
+        let mut stack = full.clone();
+        let mut fuel = budget;
+        let out = data_step(Kind::Text { start: 0, end: 0 }, &source::PRIMITIVES, 2,
+            &mut stack, &mut [], 0, &mut fuel, |_, _| Ok::<_, ()>(Some(literal(1))));
+        assert_eq!(out, Err(DataFault::Output(fault)));
+        assert_eq!(stack, full);
+        assert_eq!(fuel, left);
+    }
+}
+
+#[test]
 fn numeric_callbacks_cannot_publish_incorrect_results() {
     use omega64lang_core::procedure::{data_step, Kind};
     for (op, b, forged) in [(1, 5, 123), (3, 0, 1), (4, 0, 0), (5, 64, 19), (11, 5, 1)] {
