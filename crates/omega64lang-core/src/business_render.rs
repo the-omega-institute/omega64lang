@@ -596,6 +596,8 @@ fn encode_row(node: RawNode, index: usize, name: &[u8]) -> Vec<u8> {
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires offset <= actual.len(),
     ensures
+        offset + expected.len() <= actual.len()
+            && actual@.subrange(offset as int, offset + expected.len()) == expected@ ==> result.is_ok(),
         result.is_ok() ==> {
             let end = result.unwrap() as int;
             &&& end == offset + expected.len()
@@ -652,17 +654,39 @@ fn is_mnemonic(name: &[u8]) -> bool {
     i != 0
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn body_prefix(rows: Seq<Statement>, labels: Seq<Seq<u8>>, n: nat)
+    requires n <= rows.len(),
+    ensures embedded(entries(rows, labels, n), statement_body(rows, labels)),
+{
+    framed_entry(rows, labels, n, rows.len());
+    let full = entries(rows, labels, rows.len());
+    let k = entries(rows, labels, n).len() as int;
+    assert_seqs_equal!(statement_body(rows, labels).take(k), full.take(k));
+}
+}
+
 /// Scan the actual entry with the graph's raw operands, before resolving references.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures result.is_ok() ==> {
-        let rows = canonical_statements(nodes@);
-        &&& rendered(nodes@, rows)
-        &&& well_formed(rows, catalogue(names@))
-        &&& actual@ == statement_body(rows, catalogue(names@))
-        &&& forall |i:int| 0 <= i < nodes.len() ==> 1 <= (#[trigger] nodes@[i]).op <= names.len()
-    },
+    ensures
+        decodes(actual@, canonical_statements(nodes@), catalogue(names@)) ==> result.is_ok(),
+        result.is_ok() ==> {
+            let rows = canonical_statements(nodes@);
+            &&& rendered(nodes@, rows)
+            &&& well_formed(rows, catalogue(names@))
+            &&& actual@ == statement_body(rows, catalogue(names@))
+            &&& forall |i:int| 0 <= i < nodes.len() ==> 1 <= (#[trigger] nodes@[i]).op <= names.len()
+        },
 ))]
 fn check_body(actual: &[u8], nodes: &[RawNode], names: &[&[u8]]) -> Result<(), BodyError> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if decodes(actual@, canonical_statements(nodes@), catalogue(names@)) {
+            body_prefix(canonical_statements(nodes@), catalogue(names@), 0);
+            assert(actual@.subrange(0, ENTRY@.len() as int) == ENTRY@);
+        }
+    }
     let mut offset = match compare_piece(actual, 0, ENTRY, Part::Entry) {
         Ok(end) => end,
         Err(err) => return Err(BodyError::Bytes(err)),
@@ -681,6 +705,15 @@ fn check_body(actual: &[u8], nodes: &[RawNode], names: &[&[u8]]) -> Result<(), B
         decreases nodes.len() - row,
     ))]
     while row < nodes.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if decodes(actual@, rows, labels) {
+                assert(rows[row as int] == statement(nodes@[row as int], row as int));
+                assert(offset == row_offset(rows, labels, row as nat));
+                statement_at(actual@, rows, labels, row as int);
+                body_prefix(rows, labels, (row + 1) as nat);
+            }
+        }
         let node = nodes[row];
         if node.op == 0 || node.op > names.len() as u64 {
             return Err(BodyError::UnknownOpcode(row));
@@ -700,6 +733,13 @@ fn check_body(actual: &[u8], nodes: &[RawNode], names: &[&[u8]]) -> Result<(), B
         }
         offset = end;
         row += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if decodes(actual@, rows, labels) {
+            assert(offset == entries(rows, labels, rows.len()).len());
+            assert_seqs_equal!(actual@.subrange(offset as int, actual@.len() as int), END@);
+        }
     }
     let end = match compare_piece(actual, offset, END, Part::End) {
         Ok(end) => end,
@@ -743,6 +783,8 @@ pub open spec fn sole_entry(bytes: Seq<u8>, split: int) -> bool {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures result.is_ok() ==> sole_entry(reference@, result.unwrap() as int),
+        forall |k: int| #[trigger] sole_entry(reference@, k)
+            ==> result.is_ok() && result.unwrap() == k,
 ))]
 fn entry_offset(reference: &[u8]) -> Result<usize, ProgramError> {
     let mut found = 0;
@@ -759,6 +801,8 @@ fn entry_offset(reference: &[u8]) -> Result<usize, ProgramError> {
         if (i == 0 || reference[i - 1] == b'\n') && ENTRY.len() <= reference.len() - i {
             let line = &reference[i..i + ENTRY.len()];
             if first_difference(ENTRY, line).is_none() {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(entry_at(reference@, i as int)); }
                 if i == 0 || found != 0 {
                     return Err(ProgramError::InvalidEntry);
                 }
@@ -772,17 +816,21 @@ fn entry_offset(reference: &[u8]) -> Result<usize, ProgramError> {
 
 /// Compare the complete candidate. Only the receiver's reference selects the boundary.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures result.is_ok() ==> {
-        let head = result.unwrap()@;
-        let rows = canonical_statements(nodes@);
-        &&& sole_entry(reference@, head.len() as int)
-        &&& exact_entry(actual@.skip(head.len() as int), nodes@, catalogue(names@))
-        &&& head == reference@.take(head.len() as int)
-        &&& actual@ == head + statement_body(rows, catalogue(names@))
-        &&& rendered(nodes@, rows)
-        &&& well_formed(rows, catalogue(names@))
-        &&& forall |i:int| 0 <= i < nodes.len() ==> 1 <= (#[trigger] nodes@[i]).op <= names.len()
-    },
+    ensures
+        forall |k: int| #[trigger] sole_entry(reference@, k)
+            && decodes(actual@.skip(k), canonical_statements(nodes@), catalogue(names@))
+            && k <= actual.len() && actual@.take(k) == reference@.take(k) ==> result.is_ok(),
+        result.is_ok() ==> {
+            let head = result.unwrap()@;
+            let rows = canonical_statements(nodes@);
+            &&& sole_entry(reference@, head.len() as int)
+            &&& exact_entry(actual@.skip(head.len() as int), nodes@, catalogue(names@))
+            &&& head == reference@.take(head.len() as int)
+            &&& actual@ == head + statement_body(rows, catalogue(names@))
+            &&& rendered(nodes@, rows)
+            &&& well_formed(rows, catalogue(names@))
+            &&& forall |i:int| 0 <= i < nodes.len() ==> 1 <= (#[trigger] nodes@[i]).op <= names.len()
+        },
 ))]
 pub fn check_program<'a>(
     actual: &'a [u8], reference: &[u8], nodes: &[RawNode], names: &[&[u8]],
@@ -791,6 +839,8 @@ pub fn check_program<'a>(
         Ok(n) => n,
         Err(error) => return Err(error),
     };
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(sole_entry(reference@, split as int)); }
     let head = &actual[..split.min(actual.len())];
     if let Some(i) = first_difference(&reference[..split], head) {
         return Err(ProgramError::Prefix(i));

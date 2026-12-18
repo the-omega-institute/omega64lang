@@ -102,8 +102,16 @@ The CLI passes the four byte strings to the [verified decision](crates/omega64la
 On success the fixed mnemonic table determines one source graph and one goal
 sequence. The candidate consists of the selected prefix and the exact canonical
 entry. A complete normal trace exists, and every complete normal trace of the
-decoded entry agrees with the goals on every row and output. This guarantee
-applies to the specified statement semantics. File selection, UTF-8 checks,
+decoded entry agrees with the goals on every row and output.
+
+The converse holds for the production decision on bytes. Given a source and
+goal pair in the byte grammar, a closed graph with valid layouts, a reference
+with one canonical entry after a nonempty prefix, and the exact prefix plus
+the canonical statements for the graph, the checker returns that prefix.
+The proof derives the mnemonic syntax from all 33 receiver names. The
+compiler still has to produce these bytes on every valid input.
+
+These guarantees apply to the specified statement semantics. File selection, UTF-8 checks,
 runtime extraction and binding, and diagnostic formatting remain reviewed
 Rust. Output, assertion
 handling, rustc and the operating system are external. General compiler

@@ -261,6 +261,18 @@ pub proof fn view_prefixes_agree(
     }
 }
 
+pub(crate) proof fn valid_views_exclude_error(nodes: Seq<RawNode>, views: Seq<Layout>, error: ViewError)
+    requires view_prefix(nodes, views), views.len() == nodes.len(), first_view_error(nodes, error),
+    ensures false,
+{
+    let row = error.row as int;
+    let prefix = choose |prefix: Seq<Layout>| #[trigger] prefix.len() == row
+        && view_prefix(nodes, prefix) && row_view(nodes[row], prefix, row) == Err(error.problem);
+    view_prefixes_agree(nodes, views, prefix, row);
+    row_view_prefix(nodes[row], row, views, prefix);
+    assert(row_view(nodes[row], views, row) == Ok(views[row]));
+}
+
 proof fn row_view_prefix(node: RawNode, row: int, a: Seq<Layout>, b: Seq<Layout>)
     requires 0 <= row <= a.len(), row <= b.len(),
         forall |i: int| 0 <= i < row ==> #[trigger] a[i] == b[i],
@@ -994,6 +1006,26 @@ proof fn lanes_unique(a: Goal, b: Goal)
             assert(x == y) by(bit_vector) requires x >> 0u32 == y >> 0u32;
         }
     }
+}
+
+pub(crate) proof fn closed_division(nodes: Seq<RawNode>, goals: Seq<Goal>, i: int)
+    requires closed(nodes, goals), 0 <= i < goals.len(),
+        goals[i].op == 11 || goals[i].op == 12 || goals[i].op == 30 || goals[i].op == 31,
+    ensures ({
+        let g = goals[i];
+        &&& division_domain(g.op, g.x, g.y, g.z)
+        &&& g.out as int == if g.op == 11 || g.op == 30 {
+            division_quotient(g.op, g.x, g.y)
+        } else {
+            division_remainder(g.op, g.x, g.y)
+        }
+    }),
+{
+    let g = goals[i];
+    assert(closed_row(nodes, goals, i));
+    checked_domain(g, nodes[i].refs);
+    reveal(meaning);
+    division_result(g);
 }
 
 proof fn division_result(g: Goal)
