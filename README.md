@@ -10,6 +10,10 @@ The Rust seed interprets this source once. After A exits and is removed,
 B compiles the same source into C, and C into D. Each generation is compiled
 in its own directory with only program.rs and Rust 2021. Publication requires
 byte equality of the Rust, node tables and executables. B and C are delivered.
+The bootstrap receipt records the compiler source digest, seed digest and
+rustc version. Production builds and bootstrap require no kernel checkout.
+The full verification command also runs [historical comparisons](tests/oracle/Cargo.toml)
+in a separate Cargo workspace with its own lockfile and the pinned 0.1.0 dependency.
 
 [Native lowering](bootstrap/native.o64) compiles postfix functions from
 [runtime.o64](bootstrap/runtime.o64) for stack, buffers, quotas, files and
@@ -55,7 +59,10 @@ The audit checks the complete Rust file, including row indices, original
 operand references, lexical form, entry and end. It checks resolved observations
 against the word rules, referenced layouts and the Verus-verified division
 evaluator. The independently verified closure consumes the receiver's original
-rows and observations. The syntax parser still comes from the pinned kernel.
+rows and observations. The language reader checks the original three slots
+and a receiver-owned table of all 33 mnemonics. It reads the source first.
+On row 4097 source capacity takes precedence over syntax. Goal syntax takes
+precedence over capacity. Both files are limited to 524288 bytes each.
 The auditor also reconstructs the runtime from the
 [registered Verus module](crates/omega64lang-core/src/native_proof.rs).
 A shared edit to the reference and candidate cannot change this second input.
@@ -85,8 +92,11 @@ The [input check](crates/omega64lang-core/src/business_input.rs) reads the
 original source and goal bytes again. With a fixed mnemonic table, any two
 successful checks agree on all nodes and observations, including the difference
 between a reference to row zero and a literal zero. Success also binds this
-unique pair to the execution proof. Equivalence to the frozen parser and
-acceptance of every valid input remain open. File selection, UTF-8 checks,
+unique pair to the execution proof. The reader proves that every pair in
+this byte grammar is readable, and that successful nonempty, equal-length
+results satisfy the same grammar. Its first error is determined by the
+two byte strings and the table. General compiler acceptance and equivalence
+to the historical parser remain open. File selection, UTF-8 checks,
 table selection, the calls connecting these checks and extraction of executable
 lines remain reviewed Rust. Output, assertion
 handling, rustc and the operating system are external. General compiler

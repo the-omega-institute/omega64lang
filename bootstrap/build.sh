@@ -11,9 +11,6 @@ trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 1' INT TERM HUP
 stage=$scratch/result
 mkdir "$stage"
-kernel=beb259655fe3ecd7259184fc938723ee43d8bd7c
-tag=285211a729b2eb6c3c6dc62510348105273ae7ab
-grep -Fx "source = \"git+https://github.com/the-omega-institute/omega64mm0?rev=$kernel#$kernel\"" Cargo.lock
 digest() {
     hash=$(sha256sum -- "$1") || return 1
     printf '%s\n' "${hash%% *}"
@@ -33,8 +30,8 @@ source_file=$stage/compiler.o64
 } > "$source_file"
 source_hash=$(digest "$source_file")
 seed_hash=$(digest "$scratch/A")
-printf 'kernel %s\ntag %s\nsource %s\nseed %s\nrustc %s\n' \
-    "$kernel" "$tag" "$source_hash" "$seed_hash" "$version" > "$stage/provenance"
+printf 'source %s\nseed %s\nrustc %s\n' \
+    "$source_hash" "$seed_hash" "$version" > "$stage/provenance"
 sha256sum "$audit" "$scratch/A"
 for gen in B C D; do
     case $gen in

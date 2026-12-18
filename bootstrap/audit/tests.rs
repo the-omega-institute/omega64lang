@@ -274,50 +274,6 @@ fn mixed_closure_checks_original_rows_in_order() {
 }
 
 #[test]
-fn scalar_closure_matches_frozen_word_relations_and_reports_the_first_fault() {
-    use omega64lang_core::business_graph::{Observation, RawNode};
-    use omega64lang_core::scalar_closure::{check, trace_row, Failure};
-    use omega64mm0_core::{check_closed, eval, Goal, Node, CLOSED};
-
-    let choices = [0, 1, 2, 31, 63, 64, 65, 1 << 63, u64::MAX - 1, u64::MAX];
-    for op in 21..=32 {
-        for x in choices {
-            for y in choices {
-                for z in [0, 1] {
-                    let y = if op == 32 { 0 } else { y };
-                    let node = RawNode { op, refs: 0, x, y, z };
-                    let frozen = Node { op, refs: 0, x, y, z };
-                    let value = eval(op, x, y, z);
-                    for out in [value.unwrap_or(0), value.unwrap_or(0) ^ 1] {
-                        let witness = [CLOSED, 1, op, 0, x, y, z, x ^ out];
-                        let result = check(&[node], &[Observation { op, x, y, z, out }]);
-                        let want = check_closed(&[frozen], &[Goal { op, x, y, z, out }], &witness);
-                        assert_eq!(result.is_ok(), want.is_ok(), "{op} {x} {y} {z} -> {out}");
-                    }
-                }
-            }
-        }
-    }
-
-    let (first, a) = trace_row(5, 22, (1, None), (2, None), (0, None), 3);
-    let (second, b) = trace_row(5, 22, (3, Some((5, 0))), (3, Some((4, 0))), (0, None), 6);
-    assert_eq!((second.refs, second.x, second.y), (1, 0, 3));
-    assert_eq!(check(&[first, second], &[a, b]), Ok(()));
-    assert_eq!(check(&[], &[]), Err(Failure::Shape));
-    assert_eq!(check(&[first], &[]), Err(Failure::Shape));
-    assert_eq!(check(&vec![first; 4097], &[]), Err(Failure::Limit));
-    assert_eq!(check(&[first, second], &[Observation { out: 4, ..a }, b]), Err(Failure::Rule(0)));
-    assert_eq!(check(&[first, second], &[a, Observation { op: 24, x: 9, ..b }]), Err(Failure::Graph(1)));
-    assert_eq!(check(&[first, second], &[a, Observation { x: 4, out: 7, ..b }]), Err(Failure::Premise(1)));
-    assert_eq!(check(&[first, RawNode { x: 1, ..second }], &[a, b]), Err(Failure::Premise(1)));
-    let (with_third_ref, c) = trace_row(5, 22, (1, None), (2, None), (0, Some((5, 0))), 3);
-    let zero = Observation { x: 0, y: 0, out: 0, ..a };
-    let zero_node = RawNode { x: 0, y: 0, ..first };
-    assert_eq!(with_third_ref.refs, 4);
-    assert_eq!(check(&[zero_node, with_third_ref], &[zero, c]), Err(Failure::Rule(1)));
-}
-
-#[test]
 fn replay_follows_nested_flow_and_buffer_effects() {
     use super::replay::replay;
 
@@ -500,6 +456,53 @@ const BUSINESS_RUST: &str = concat!(
 
 fn check_example(rust: &[u8]) -> Result<(), String> {
     super::business::check_business(BUSINESS_SOURCE, BUSINESS_GOALS, rust, BUSINESS_TRUSTED).map(|_| ())
+}
+
+#[test]
+fn business_input_decodes_both_files_and_preserves_raw_edges() {
+    use omega64lang_core::business_input::{read_inputs, NAMES};
+
+    let table = NAMES.map(str::as_bytes);
+    let (nodes, goals) = read_inputs(
+        b"# blank\n\x0c\r\nplus\t0xFFFFFFFFFFFFFFFF 01 0# comment\ncrt $0 0 $0",
+        b"plus +18446744073709551615 +01 0 +0\r\ncrt 0 0 0 0",
+        &table,
+    ).unwrap();
+    assert_eq!((nodes.len(), goals.len()), (2, 2));
+    let a = nodes[0];
+    let b = nodes[1];
+    assert_eq!((a.op, a.refs, a.x, a.y, a.z), (22, 0, u64::MAX, 1, 0));
+    assert_eq!((b.op, b.refs, b.x, b.y, b.z), (13, 5, 0, 0, 0));
+    let g = goals[0];
+    assert_eq!((g.op, g.x, g.y, g.z, g.out), (22, u64::MAX, 1, 0, 0));
+    assert_eq!(goals[1].op, 13);
+    let (nodes, _) = read_inputs(b"x 1 0 0", b"", &[b"x", b"x"]).unwrap();
+    assert_eq!(nodes[0].op, 1);
+}
+
+#[test]
+fn business_input_reports_physical_lines_and_first_limit() {
+    use omega64lang_core::business_input::{read_inputs, InputError::*, NAMES};
+
+    let table = NAMES.map(str::as_bytes);
+    let err = |s: &[u8], g: &[u8]| read_inputs(s, g, &table).err().unwrap();
+    for bad in ["+", "$", "0x", "+1", "0Xf", "0x10000000000000000", "18446744073709551616"] {
+        let input = format!("\n # row\nplus 0 0 {bad}\n");
+        assert_eq!(err(input.as_bytes(), b"bad"), (false, Syntax(3)));
+    }
+    for bad in ["", "#", "0x0", "$0", "+", "18446744073709551616", "0 #"] {
+        let input = format!("plus 0 0 0 0\nplus 0 0 0 {bad}");
+        assert_eq!(err(b"", input.as_bytes()), (true, Syntax(2)));
+    }
+    assert_eq!(err(b"", b"\n"), (true, Syntax(1)));
+    assert_eq!(err(&vec![b' '; 524289], b""), (false, Limit));
+    assert_eq!(err(&vec![b' '; 524288], &vec![b' '; 524289]), (true, Limit));
+    let src = "plus 0 1 0\n".repeat(4096);
+    let goal = "plus 0 1 0 1\n".repeat(4096);
+    assert!(read_inputs(format!("{src}# ok\n").as_bytes(), goal.as_bytes(), &table).is_ok());
+    assert_eq!(err(format!("{src}bad").as_bytes(), b""), (false, Limit));
+    assert_eq!(err(b"", format!("{goal}bad").as_bytes()), (true, Syntax(4097)));
+    assert_eq!(err(b"", format!("{goal}plus 0 1 0 1").as_bytes()), (true, Limit));
 }
 
 #[test]
@@ -772,68 +775,4 @@ fn all_rule_closure_checks_the_third_reference_before_its_rule() {
     bad[1].op = 12;
     bad[1].z = 2;
     assert_eq!(check_all(&nodes, &bad), Err(Failure::Graph(1)));
-}
-
-#[test]
-fn all_rule_closure_agrees_with_frozen_checker_on_words_and_faults() {
-    use omega64lang_core::business_graph::{Observation, RawNode};
-    use omega64lang_core::scalar_closure::check_all;
-    use omega64mm0_core::{check_closed, eval, Goal, Node, CLOSED};
-
-    fn agree(op: u64, refs: u64, x: u64, y: u64, z: u64, out: u64) -> bool {
-        let node = RawNode { op, refs, x, y, z };
-        let observation = Observation { op, x, y, z, out };
-        let frozen_node = Node { op, refs, x, y, z };
-        let frozen_goal = Goal { op, x, y, z, out };
-        let proof = [CLOSED, 1, op, refs, x, y, z, x ^ out];
-        let actual = check_all(&[node], &[observation]);
-        let expected = check_closed(&[frozen_node], &[frozen_goal], &proof);
-        assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{op} {refs} {x} {y} {z} -> {out}");
-        actual.is_ok()
-    }
-
-    let inputs = [
-        (u64::MAX, 0, 0), (u64::MAX, 0, 0), (128, 0, 0), (u64::MAX, 0, 0),
-        (u64::MAX, 63, 0), (0x3018555555555555, 0, 0),
-        (0x5000000000000402, 0x4000000100000, 0x401),
-        (0x5000000000000402, 0x4000000100000, 0x401),
-        (0x8000800080008000, 0x8000800080008000, 0),
-        (0x00020001fffe0003, 0x000000010002ffff, 3),
-        (u64::MAX, u64::MAX, 0), (u64::MAX, u64::MAX, 0), (2, 3, 4),
-        (12200160415121876738, 7540113804746346429, 0),
-        (63, 42, 0), (2, 7, 0), (63, 0, 0), (42, 0, 0), (0, 0, 0),
-        (u64::MAX, 0, 0), (1, u64::MAX, 0), (u64::MAX, 1, 0), (u64::MAX, u64::MAX, 0),
-        (0, 1, 0), (u64::MAX, 1, 0), (0, u64::MAX, 0), (u64::MAX, 1, 0),
-        (1, 63, 0), (u64::MAX, 63, 0), (u64::MAX, 1, 0),
-        (u64::MAX, u64::MAX, 0), (1 << 63, 0, 0),
-        (0x8000800080008000, 0x8000800080008000, 3),
-    ];
-
-    let edges = [0, 1, 2, 3, 7, 8, 31, 32, 63, 64, 511, 512, 1 << 59, u64::MAX];
-    for (i, &(x, y, z)) in inputs.iter().enumerate() {
-        let op = i as u64 + 1;
-        let out = eval(op, x, y, z).unwrap();
-        let replay = omega64lang_core::business_graph::replay_value;
-        assert_eq!(replay(op, x, y, z).map(|v| v.0), Some(out));
-        assert!(agree(op, 0, x, y, z, out));
-        for bit in 0..64 {
-            assert!(!agree(op, 0, x, y, z, out ^ (1 << bit)));
-        }
-        for refs in [1, 2, 4, 8, u64::MAX] {
-            assert!(!agree(op, refs, x, y, z, out));
-        }
-        for a in edges {
-            for b in edges {
-                for (x, y, z) in [(a, b, z), (x, a, b), (a, y, b)] {
-                    let expected = eval(op, x, y, z);
-                    assert_eq!(replay(op, x, y, z).map(|v| v.0), expected, "{op} {x} {y} {z}");
-                    let out = expected.unwrap_or(0);
-                    agree(op, 0, x, y, z, out);
-                    agree(op, 0, x, y, z, out ^ 1);
-                }
-            }
-        }
-    }
-    assert!(!agree(0, 0, 0, 0, 0, 0));
-    assert!(!agree(34, 0, 0, 0, 0, 0));
 }

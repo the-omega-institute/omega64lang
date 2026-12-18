@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "omega64lang-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+autobins = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }
+
+[[test]]
+name = "oracle"
+path = "../../crates/omega64lang-cli/src/main.rs"
+
+[[test]]
+name = "differential"
+path = "differential.rs"
+
+[dev-dependencies]
+omega64lang-core = { path = "../../crates/omega64lang-core" }
+omega64mm0-core = { git = "https://github.com/the-omega-institute/omega64mm0", rev = "beb259655fe3ecd7259184fc938723ee43d8bd7c" }
