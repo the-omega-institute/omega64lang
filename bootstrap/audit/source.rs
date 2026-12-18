@@ -59,6 +59,7 @@ pub enum Kind {
 
 pub struct Instruction {
     pub pos: usize,
+    pub depth: usize,
     pub kind: Kind,
 }
 
@@ -274,7 +275,7 @@ fn require_depth(pos: usize, depth: usize, expected: usize) -> Result<()> {
     }
 }
 
-// verus-boundary 60931ad5387db6277795846b1d852f66705b5107a699f648ad0466669942251b 将词解码为带源码偏移的 VM 指令，十进制字交给已证扫描器。Rust 保留文本载荷范围及控制流，调用已证栈规则检查深度。
+// verus-boundary 69ec9a0422095cad98a2f4d96f95d88d7971bd7e62f09234356248e316986fd9 将词解码为带源码偏移的 VM 指令，十进制字交给已证扫描器。Rust 保留文本载荷范围及控制流，调用已证栈规则检查深度。
 fn body(
     lexer: &mut Lexer<'_>,
     vars: &BTreeMap<&str, usize>,
@@ -300,6 +301,7 @@ fn body(
                 require_depth(pos, depth, 1)?;
                 code.push(Instruction {
                     pos,
+                    depth,
                     kind: Kind::Finish,
                 });
                 return Ok(code);
@@ -405,7 +407,7 @@ fn body(
                 }
             }
         };
-        depth = stack_after(depth, take, give, VALUE_LIMIT).ok_or_else(|| {
+        let next_depth = stack_after(depth, take, give, VALUE_LIMIT).ok_or_else(|| {
             at(
                 pos,
                 if depth < take {
@@ -418,11 +420,12 @@ fn body(
         if blocks.len() > 64 {
             return Err(at(pos, "stack depth or control nesting limit exceeded"));
         }
-        code.push(Instruction { pos, kind });
+        code.push(Instruction { pos, depth, kind });
+        depth = next_depth;
     }
 }
 
-// verus-boundary f0fb6b6c223dc93593eb8c887674c1c1701404bec50a8616d72aa4508fde2336 按 v2 编码完整节点表。根据结构化控制帧和已证闭块规则生成可达的用户 Rust，保留字面量载荷与参数顺序。
+// verus-boundary 45c4374953d3d01d5821c3e9206421d1443e52254e6fd62d83456f36729a0989 按 v2 编码完整节点表。根据结构化控制帧和已证闭块规则生成可达的用户 Rust，保留字面量载荷与参数顺序。
 pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     use std::io::Write as _;
 
@@ -442,7 +445,7 @@ pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u
         }
         let mut live = true;
         let mut blocks = Vec::<Reach>::new();
-        for &Instruction { pos, kind } in code {
+        for &Instruction { pos, kind, .. } in code {
             write!(nodes, "{pos} ").unwrap();
             match kind {
                 Kind::Local(op) => append_local(&mut rust, &mut nodes, op, live),

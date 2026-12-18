@@ -1,7 +1,7 @@
 use super::k5::{self, Trace, Word};
 use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
 use super::ARTIFACT_LIMIT;
-use omega64lang_core::audit_rules::{charge_used, valid_handle};
+use omega64lang_core::audit_rules::{charge_used, stack_matches, valid_handle};
 use omega64lang_core::buffer_rules::{
     append_prefix, cut_cells, room_for_handle, slice_end, MEMORY_BYTES, WORD_BYTES,
 };
@@ -132,7 +132,7 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary 757970ac7c9263ee634ee14a4425db63f1ea902e1dd8fb16b05ebca98948d6c0 解码已解析的指令，把 K5 跟踪返回的布尔值和宿主效果接到已证的 PC、栈与燃料更新。
+    // verus-boundary dc53ba2a3dd9f216a0a3e6885474f88d2488e222100646d03b67c9fda5fd9b2f 解码已解析的指令，把 K5 跟踪返回的布尔值和宿主效果接到已证的 PC、栈与燃料更新。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -149,6 +149,9 @@ impl Interpreter<'_> {
             self.stats.instructions += 1;
             let position =
                 |reason: String| format!("fn {id}, source byte {}: {reason}", instruction.pos);
+            if !stack_matches(local, instruction.depth) {
+                return Err(position(format!("expected stack depth {}, got {local}", instruction.depth)));
+            }
             let (control, invalid) = match instruction.kind {
                 Kind::If(destination) => (ReplayControl::If(destination), "invalid control target"),
                 Kind::Break(destination) | Kind::Else(destination) => {
@@ -727,6 +730,21 @@ mod call_regressions {
         assert_eq!(vm.fuel, 0);
         assert_eq!(stack.len(), 1);
         assert_eq!(stack[0].value, 42);
+    }
+
+    #[test]
+    fn in_range_branch_cannot_skip_a_local_operand() {
+        let mut functions = source::parse(b"fn main | x : 0 if 42 >x end 0 ;").unwrap();
+        let code = &mut functions[0].code;
+        code[1].kind = Kind::If(3);
+        let pos = code[3].pos;
+        let mut vm = interpreter(&functions, 3);
+        let mut stack = vec![literal(99)];
+        let frame = ReplayFrame { pc: 0, depth: 2, base: 1 };
+        let error = vm.function(0, &mut [Word::default(); 64], frame, &mut stack).unwrap_err();
+        assert_eq!(error, format!("fn 0, source byte {pos}: expected stack depth 1, got 0"));
+        assert_eq!((vm.fuel, vm.stats.ticks), (1, 2));
+        assert_eq!(stack, [literal(99)]);
     }
 
     #[test]

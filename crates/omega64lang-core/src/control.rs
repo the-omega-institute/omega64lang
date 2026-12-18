@@ -814,6 +814,47 @@ pub proof fn local_correspondence(
 }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Compose local_effect and stack_after with the depth observed on arrival,
+/// then consume replay_local's actual return. Neither a local operand nor a
+/// successful transition is assumed. A mismatched arrival is rejected first.
+pub proof fn parsed_local_step(
+    op: Local, emitted: Local, depth: usize, take: usize, give: usize, next: usize,
+    stack: Seq<ReplayWord>, slots: Seq<ReplayWord>, base: usize, fuel: usize,
+    after: Seq<ReplayWord>, locals: Seq<ReplayWord>, left: usize, out: Result<(), LocalFault>,
+)
+    requires
+        local_statement(op) == local_statement(emitted),
+        local_slot_ok(op, slots.len()),
+        (take, give) == if op is Set { (1usize, 0usize) } else { (0usize, 1usize) },
+        take <= depth,
+        next == depth - take + give,
+        stack.len() == base + depth,
+        out == local_status(op, slots.len(), base, stack.len(), fuel),
+        left as int == if fuel > 0 { fuel - 1 } else { fuel as int },
+        after == if out.is_ok() { local_stack(op, stack, slots) } else { stack },
+        locals == if out.is_ok() { local_slots(op, stack, slots) } else { slots },
+    ensures
+        emitted == op,
+        physical_local(emitted, values(stack), values(slots), fuel)
+            == (values(after), values(locals), out),
+        out.is_ok() ==> after.len() == base + next,
+        out.is_err() ==> after == stack && locals == slots,
+        (out == Err(LocalFault::Fuel)) == (fuel == 0),
+        (out == Err(LocalFault::Overflow)) == (fuel > 0 && !(op is Set) && stack.len() >= 16384),
+        out.is_ok() || out == Err(LocalFault::Fuel) || out == Err(LocalFault::Overflow),
+        left as int == if out == Err(LocalFault::Fuel) { fuel as int } else { fuel - 1 },
+{
+    local_injective(op, emitted);
+    local_correspondence(emitted, op, stack, slots, base, fuel);
+    match op {
+        Local::Set(_) => { assert(base < stack.len()); },
+        _ => {},
+    }
+}
+}
+
 /// Validate the active suffix of the shared stack before transferring operands.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
