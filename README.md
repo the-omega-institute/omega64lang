@@ -83,20 +83,24 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 
 ## Arithmetic programs
 
-For a program containing only `plus`, `minus` and `neg`, use
+For a program containing only `plus`, `minus`, `neg`, `meet`, `and`, `or`
+and `xor`, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
 [64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0).
 The ordinary and `--selectors` entries share this path. Its four outputs are
 `program.rs`, `program.nodes`, `program.mm0` and `program.mm1`. Compile MM1
 with `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb`.
 
-Each row emits a result theorem and a result-with-flag theorem. The stem
+Each row emits a `_witness` theorem followed by a `_sound` theorem. The stem
 `row2op22ref3x0y1z0` encodes row 2, addition, reference mask 3 and raw
 slots 0, 1, 0. Both operands refer to earlier rows. A literal and a reference
 with equal values must be distinguished by the receiver. Negation keeps the
 original operand in the stem and uses zero minus that operand in the columns.
-Each board starts at bit zero. Each incoming flag after the first comes from
-the previous column. No previous row's proof is copied.
+Each board starts at bit zero. Arithmetic rows prove the result and its
+carry or borrow. Each incoming flag after the first comes from the previous
+column. Bitwise rows use the same board in both theorems. Each bit pair of the
+resolved operands selects a `meet`, `union` or `xor` definition. References
+keep the source row number in the theorem stem.
 
 The compiler's prefix length check only catches size mismatches. Verify the
 actual prefix and MM0B against the independently selected genesis. Check the

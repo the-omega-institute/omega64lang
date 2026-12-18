@@ -75,7 +75,7 @@ fn render src prefix names | rows views nodes words rust spec proof at i name k 
   src names parse >rows view_names >views
   mode 2 eq not rows sel_arithmetic_graph meet >columns
   # The receiver checks every genesis byte against the pinned MM0 library.
-  columns 2 len 25993 eq not meet if `arithmetic requires the MM0 column genesis` fail end
+  columns 2 len 25993 eq not meet if `column proofs require the MM0 column genesis` fail end
   buf >nodes buf >words buf >rust rust 1 machine drop rust `fn main(){` output_line drop
   columns not if
     words 72057805753038415 little drop words rows len 11 div little drop
