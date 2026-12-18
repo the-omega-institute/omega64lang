@@ -7,7 +7,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(crate) open spec fn machine_arity(op: u64) -> u64 {
+pub open spec fn machine_arity(op: u64) -> u64 {
     if op == 19 { 0 }
     else if 1 <= op <= 4 || op == 6 || 17 <= op <= 18 || op == 20 || op == 32 { 1 }
     else if 7 <= op <= 8 || op == 10 || op == 13 || op == 33 { 3 }

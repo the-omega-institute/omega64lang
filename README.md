@@ -25,9 +25,15 @@ The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output
 byte including the runtime. The verified closure checks scalar and mixed
 segments against the word relations, using the original operand slots and
-segment-local references. Explicit `eval` and `valid` replay calls still
-take their initial domain decision and candidate value from frozen K5. Control,
-allocation, I/O, Rust semantics and rustc remain external. The research
+segment-local references. For explicit `eval` and `valid` calls the replayer
+uses [the verified runtime](crates/omega64lang-core/src/native_proof.rs).
+Its `replay_value` checks all three words before the host clears unused
+references. It returns a result and arity exactly on the row domain. Only
+that result satisfies the resolved word rule. Invalid calls return zero
+without a row. Valid calls record the actual result even when it is zero
+or the caller requested only validity. The host handles reference transport,
+segment boundaries and the choice of return value. Control, allocation,
+I/O, Rust semantics and rustc remain external. The research
 repository checks business results against independent goals. See the
 [module and limit table](README.zh-CN.md#自举) and
 [acceptance record](https://github.com/the-omega-institute/omega64lang/issues/21).

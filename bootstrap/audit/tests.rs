@@ -214,6 +214,41 @@ fn k5_rejects_a_false_result_and_bad_reference() {
 }
 
 #[test]
+fn replay_value_distinguishes_invalid_calls_and_preserves_reserved_slots() {
+    use omega64lang_core::business_graph::replay_value;
+
+    assert_eq!(replay_value(22, u64::MAX, 1, 0), Some((0, 2)));
+    assert_eq!(replay_value(22, u64::MAX, 1, 1), None);
+    assert_eq!(replay_value(19, 0, 0, 0).unwrap().1, 0);
+    assert_eq!(replay_value(19, 1, 0, 0), None);
+    assert_eq!(replay_value(32, 0, 0, 0), Some((0, 1)));
+    assert_eq!(replay_value(32, 0, 1, 0), None);
+    assert_eq!(replay_value(13, 2, 3, 4), Some((59, 3)));
+    assert_eq!(replay_value(13, 2, 3, 5), None);
+    assert_eq!(replay_value(0, 0, 0, 0), None);
+    assert_eq!(replay_value(u64::MAX, 0, 0, 0), None);
+}
+
+#[test]
+fn raw_replay_keeps_zero_edges_only_in_used_slots() {
+    use super::k5::Trace;
+
+    let mut trace = Trace::new();
+    let zero = trace.numeric(0, 0.into(), 0.into()).unwrap();
+    let value = trace.raw(false, 32, zero, zero, zero).unwrap();
+    assert_eq!(value.value, 0);
+    let valid = trace.raw(true, 13, zero, value, zero).unwrap();
+    assert_eq!(valid.value, 1);
+    let bad = trace.raw(false, 22, zero, zero, valid).unwrap();
+    assert_eq!(bad.value, 0);
+    assert_eq!(trace.raw(true, 19, valid, zero, zero).unwrap().value, 0);
+    trace.raw(true, 19, zero, zero, zero).unwrap();
+    trace.raw(false, 22, bad, valid, zero).unwrap();
+    let stats = trace.finish().unwrap();
+    assert_eq!((stats.rows, stats.edges, stats.raw_invalid), (5, 4, 2));
+}
+
+#[test]
 fn mixed_closure_checks_original_rows_in_order() {
     use super::k5::Trace;
 
@@ -778,6 +813,8 @@ fn all_rule_closure_agrees_with_frozen_checker_on_words_and_faults() {
     for (i, &(x, y, z)) in inputs.iter().enumerate() {
         let op = i as u64 + 1;
         let out = eval(op, x, y, z).unwrap();
+        let replay = omega64lang_core::business_graph::replay_value;
+        assert_eq!(replay(op, x, y, z).map(|v| v.0), Some(out));
         assert!(agree(op, 0, x, y, z, out));
         for bit in 0..64 {
             assert!(!agree(op, 0, x, y, z, out ^ (1 << bit)));
@@ -788,7 +825,9 @@ fn all_rule_closure_agrees_with_frozen_checker_on_words_and_faults() {
         for a in edges {
             for b in edges {
                 for (x, y, z) in [(a, b, z), (x, a, b), (a, y, b)] {
-                    let out = eval(op, x, y, z).unwrap_or(0);
+                    let expected = eval(op, x, y, z);
+                    assert_eq!(replay(op, x, y, z).map(|v| v.0), expected, "{op} {x} {y} {z}");
+                    let out = expected.unwrap_or(0);
                     agree(op, 0, x, y, z, out);
                     agree(op, 0, x, y, z, out ^ 1);
                 }
