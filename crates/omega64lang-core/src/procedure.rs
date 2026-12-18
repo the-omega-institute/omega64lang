@@ -1,7 +1,12 @@
 //! Control-flow checks on the actual decoded procedure, before replay.
-use crate::control::{Local, PcMove, ReplayControl};
+use crate::control::{
+    advance_replay_pc, replay_control_step, Local, PcMove, ReplayControl, ReplayFrame,
+    ReplayProgress, ReplayWord,
+};
 #[cfg(verus_keep_ghost)]
-use crate::control::{selected_pc, valid_pc_move};
+use crate::control::{
+    replay_control_outcome, replay_control_stack, replay_control_ticks, selected_pc, valid_pc_move,
+};
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -516,7 +521,16 @@ pub proof fn path_depth(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: i
         let pair = effect(row.kind, id, f.slots, fs, ops).unwrap();
         next_depth(fs, ops, id, prev.pc, prev.truth, pair.0, pair.1);
     }
-    assert(destination(f.code@, p.pc as int, p.height as int));
+    destination_arrived(fs, ops, id, p);
+}
+
+proof fn destination_arrived(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int, p: Point)
+    requires valid_program(fs, ops), 0 <= id < fs.len(),
+        destination(fs[id].code@, p.pc as int, p.height as int),
+    ensures arrived(fs, ops, id, p),
+{
+    let f = fs[id];
+    assert(valid_function(fs, ops, id));
     assert(valid_row(fs, ops, id, p.pc as int));
     let ins = f.code@[p.pc as int];
     match ins.kind {
@@ -558,5 +572,262 @@ pub proof fn resume_depth(
     let args = fs[callee as int].args;
     assert(effect(Kind::Call(callee), id, fs[id].slots, fs, ops) == Some((args, 1)));
     next_depth(fs, ops, id, caller.pc, caller.truth, args, 1);
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The stack here already includes effects of a local, primitive or finished
+/// call. Only the control part of an instruction can change it further.
+pub open spec fn dispatched<E>(
+    stack: Seq<ReplayWord>, frame: ReplayFrame, len: usize, fuel: usize, kind: Kind,
+    after: Seq<ReplayWord>, next: ReplayFrame, left: usize, out: Result<ReplayProgress<ReplayWord>, E>,
+) -> bool {
+    let control = decoded(kind);
+    let raw = replay_control_outcome(stack, frame, len, fuel, control);
+    let edge = chosen(kind, stack.len() > 0 && stack.last().value != 0);
+    &&& next.base == frame.base && next.depth == frame.depth
+    &&& left == fuel - replay_control_ticks(fuel, control)
+    &&& ext_equal(after, replay_control_stack(stack, raw))
+    &&& next.pc as int == if out == Ok(ReplayProgress::Moved) {
+        selected_pc(frame.pc, edge)
+    } else { frame.pc as int }
+    &&& match raw {
+        ReplayProgress::Condition { .. } => out.is_err() || out == Ok(
+            if valid_pc_move(frame.pc, len, edge) { ReplayProgress::Moved }
+            else { ReplayProgress::InvalidTarget }),
+        _ => out == Ok(raw),
+    }
+}
+}
+
+/// K5 records the actual popped word before the branch commits. Its only
+/// influence on the PC is that an error prevents any move.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall |w: ReplayWord| #[trigger] record.requires((w,)),
+    ensures
+        dispatched(old(stack)@, *old(frame), len, *old(fuel), kind,
+            final(stack)@, *final(frame), *final(fuel), out),
+        match replay_control_outcome(old(stack)@, *old(frame), len, *old(fuel), decoded(kind)) {
+            ReplayProgress::Condition { word, .. } =>
+                record.ensures((word,), match out { Err(e) => Err(e), _ => Ok(()) }),
+            _ => true,
+        },
+))]
+pub fn dispatch<E, F: FnOnce(ReplayWord) -> Result<(), E>>(
+    stack: &mut Vec<ReplayWord>, frame: &mut ReplayFrame, len: usize, fuel: &mut usize,
+    kind: Kind, record: F,
+) -> Result<ReplayProgress<ReplayWord>, E> {
+    let step = replay_control_step(stack, frame, len, fuel, action(kind));
+    if let ReplayProgress::Condition { target, word } = step {
+        record(word)?;
+        let edge = PcMove::IfFalse { target, truth: word.value != 0 };
+        if advance_replay_pc(frame, len, edge) {
+            Ok(ReplayProgress::Moved)
+        } else {
+            Ok(ReplayProgress::InvalidTarget)
+        }
+    } else {
+        Ok(step)
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// States at instruction boundaries, including the suspended caller prefix.
+pub struct ReplayState {
+    pub frame: ReplayFrame,
+    pub stack: Seq<ReplayWord>,
+    pub fuel: usize,
+}
+
+pub open spec fn point(s: ReplayState) -> Point {
+    Point {
+        pc: s.frame.pc,
+        height: (s.stack.len() - s.frame.base) as nat,
+        truth: s.stack.len() > s.frame.base && s.stack.last().value != 0,
+    }
+}
+
+/// The interpreter runs data operations and complete calls before dispatch.
+/// For control instructions there is no intervening host step.
+pub open spec fn prepared(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int,
+    a: ReplayState, ready: ReplayState) -> bool
+    recommends 0 <= id < fs.len(), a.frame.pc < fs[id].code@.len(),
+{
+    let row = fs[id].code@[a.frame.pc as int];
+    match row.kind {
+        Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) | Kind::Call(_) => {
+            &&& ready.frame == a.frame
+            &&& ready.fuel <= a.fuel
+            &&& match effect(row.kind, id, fs[id].slots, fs, ops) {
+                Some((take, give)) => ready.stack.len() == a.stack.len() - take + give,
+                None => false,
+            }
+        },
+        _ => ready == a,
+    }
+}
+
+pub open spec fn step_result<E>(fs: Seq<Function>, id: int, ready: ReplayState,
+    b: ReplayState, out: Result<ReplayProgress<ReplayWord>, E>) -> bool
+    recommends 0 <= id < fs.len(), ready.frame.pc < fs[id].code@.len(),
+{
+    let code = fs[id].code@;
+    dispatched(ready.stack, ready.frame, code.len() as usize, ready.fuel,
+        code[ready.frame.pc as int].kind, b.stack, b.frame, b.fuel, out)
+}
+
+/// A checked instruction either commits its exact successor, returns one
+/// word, runs out of fuel, or propagates a condition recording error.
+pub proof fn dispatch_step<E>(
+    fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int, a: ReplayState, ready: ReplayState,
+    b: ReplayState, out: Result<ReplayProgress<ReplayWord>, E>,
+)
+    requires valid_program(fs, ops), 0 <= id < fs.len(), fs[id].code@.len() <= usize::MAX,
+        a.frame.base <= a.stack.len(), arrived(fs, ops, id, point(a)),
+        prepared(fs, ops, id, a, ready), step_result(fs, id, ready, b, out),
+    ensures ({
+        let code = fs[id].code@;
+        let kind = code[a.frame.pc as int].kind;
+        let charged = matches!(kind, Kind::Loop | Kind::If(_));
+        &&& b.frame.base == a.frame.base && b.frame.depth == a.frame.depth
+        &&& b.frame.base <= b.stack.len()
+        &&& b.fuel <= a.fuel
+        &&& (out == Ok(ReplayProgress::Fuel) <==> charged && a.fuel == 0)
+        &&& (out == Ok(ReplayProgress::Returned) <==> decoded(kind) == ReplayControl::Return)
+        &&& match out {
+            Ok(ReplayProgress::Moved) => {
+                &&& transition(fs, ops, id, point(a), point(b))
+                &&& arrived(fs, ops, id, point(b))
+                &&& charged ==> b.fuel + 1 == a.fuel
+                &&& b.frame.pc <= a.frame.pc ==> code[b.frame.pc as int].kind == Kind::Loop
+            },
+            Ok(ReplayProgress::Returned) => b == a && b.frame.base + 1 == b.stack.len(),
+            Ok(ReplayProgress::Fuel) => b == a,
+            Err(_) => kind is If && b.frame == a.frame && b.fuel + 1 == a.fuel
+                && b.stack == a.stack.drop_last(),
+            _ => false,
+        }
+    }),
+{
+    let code = fs[id].code@;
+    let row = code[a.frame.pc as int];
+    let pair = effect(row.kind, id, fs[id].slots, fs, ops).unwrap();
+    let raw = replay_control_outcome(ready.stack, ready.frame, code.len() as usize,
+        ready.fuel, decoded(row.kind));
+    if decoded(row.kind) == ReplayControl::Return {
+        assert(out == Ok(ReplayProgress::Returned));
+        assert(b == a);
+        return;
+    }
+    next_depth(fs, ops, id, a.frame.pc, point(a).truth, pair.0, pair.1);
+    match row.kind {
+        Kind::If(_) => {
+            assert(ready == a && a.frame.base < a.stack.len());
+            if a.fuel > 0 {
+                assert(raw is Condition);
+                assert(out.is_err() || out == Ok(ReplayProgress::Moved));
+            }
+        },
+        Kind::Loop => {},
+        _ => {},
+    }
+    if out == Ok(ReplayProgress::Moved) {
+        assert(b.stack.len() == a.stack.len() - pair.0 + pair.1);
+        assert(transition(fs, ops, id, point(a), point(b)));
+        destination_arrived(fs, ops, id, point(b));
+    } else if !out.is_err() {
+        assert(out == Ok(ReplayProgress::Fuel));
+        assert(b == a);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// A back edge is free but lands at a loop header. Give headers offset
+/// zero because leaving one always consumes fuel.
+pub open spec fn remaining(code: Seq<Instruction>, state: ReplayState) -> nat
+    recommends state.frame.pc < code.len(),
+{
+    let pc = state.frame.pc as int;
+    let offset = if code[pc].kind == Kind::Loop { 0nat } else { (code.len() - pc) as nat };
+    state.fuel as nat * (code.len() + 1) + offset
+}
+
+proof fn decrease(n: nat, fuel: nat, left: nat, u: nat, v: nat)
+    requires u <= n, v <= n, left <= fuel, left == fuel ==> v < u,
+    ensures left * (n + 1) + v < fuel * (n + 1) + u,
+{
+    if left < fuel {
+        assert((left + 1) * (n + 1) <= fuel * (n + 1)) by(nonlinear_arith)
+            requires left + 1 <= fuel;
+        assert((left + 1) * (n + 1) == left * (n + 1) + n + 1) by(nonlinear_arith);
+    }
+}
+
+/// A prefix contains the actual before-dispatch stacks and residual fuel.
+/// A completed nested call counts once in its caller. Neither the PC edge
+/// nor any bound on the length of this prefix is a premise.
+pub open spec fn committed<E>(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int,
+    a: ReplayState, ready: ReplayState, b: ReplayState) -> bool
+    recommends 0 <= id < fs.len(),
+{
+    &&& a.frame.pc < fs[id].code@.len()
+    &&& prepared(fs, ops, id, a, ready)
+    &&& step_result(fs, id, ready, b, Ok::<ReplayProgress<ReplayWord>, E>(ReplayProgress::Moved))
+}
+
+pub proof fn bounded_prefix<E>(
+    fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int,
+    states: Seq<ReplayState>, ready: Seq<ReplayState>, last: nat,
+)
+    requires valid_program(fs, ops), 0 <= id < fs.len(), fs[id].code@.len() <= usize::MAX,
+        last < states.len(), last <= ready.len(),
+        states[0].frame.pc == 0, states[0].frame.base == states[0].stack.len(),
+        forall |j: int| 0 <= j < last ==> #[trigger]
+            committed::<E>(fs, ops, id, states[j], ready[j], states[j+1]),
+    ensures ({
+        let code = fs[id].code@;
+        let b = states[last as int];
+        &&& arrived(fs, ops, id, point(b))
+        &&& b.frame.base == states[0].frame.base && b.frame.base <= b.stack.len()
+        &&& b.stack.len() <= states[0].stack.len() + 128
+        &&& b.frame.depth == states[0].frame.depth
+        &&& last + remaining(code, b) <= remaining(code, states[0])
+        &&& last <= states[0].fuel * (code.len() + 1) + code.len()
+    }),
+    decreases last,
+{
+    let code = fs[id].code@;
+    let b = states[last as int];
+    assert(valid_function(fs, ops, id));
+    if last == 0 {
+        destination_arrived(fs, ops, id, point(b));
+    } else {
+        let j = (last - 1) as nat;
+        let i = j as int;
+        let a = states[i];
+        assert forall |k: int| 0 <= k < j implies #[trigger]
+            committed::<E>(fs, ops, id, states[k], ready[k], states[k+1]) by {
+            assert(committed::<E>(fs, ops, id, states[k], ready[k], states[k+1]));
+        }
+        bounded_prefix::<E>(fs, ops, id, states, ready, j);
+        assert(committed::<E>(fs, ops, id, states[i], ready[i], states[i+1]));
+        dispatch_step::<E>(fs, ops, id, a, ready[i], b, Ok(ReplayProgress::Moved));
+        let x = a.frame.pc as int;
+        let y = b.frame.pc as int;
+        let u = if code[x].kind == Kind::Loop { 0nat } else { (code.len() - x) as nat };
+        let v = if code[y].kind == Kind::Loop { 0nat } else { (code.len() - y) as nat };
+        if b.fuel == a.fuel {
+            assert(code[x].kind != Kind::Loop);
+            assert(y > x || code[y].kind == Kind::Loop);
+            assert(v < u);
+        }
+        decrease(code.len(), a.fuel as nat, b.fuel as nat, u, v);
+        assert(remaining(code, b) < remaining(code, a));
+    }
 }
 }

@@ -406,6 +406,59 @@ fn main | index data copy :
 }
 
 #[test]
+fn condition_records_the_exact_popped_word_before_committing_the_edge() {
+    use omega64lang_core::control::{ReplayFrame, ReplayProgress, ReplayWord};
+    use omega64lang_core::procedure::{dispatch, Kind};
+    let frame = ReplayFrame { pc: 2, base: 1, depth: 2 };
+    for value in [0, 1, 1 << 63, u64::MAX] {
+        let word = ReplayWord { value, origin: Some((7, 31)) };
+        for (ticks, target, record) in [
+            (0, 5, Ok(())), (1, 5, Err("trace")), (1, 5, Ok(())),
+            (1, 6, Err("trace")), (1, 6, Ok(())),
+        ] {
+            let mut current = frame;
+            let mut stack = vec![literal(17), word];
+            let mut left = ticks;
+            let mut seen = None;
+            let out = dispatch(&mut stack, &mut current, 6, &mut left, Kind::If(target), |w| {
+                seen = Some(w);
+                record
+            });
+            assert_eq!(seen, (ticks > 0).then_some(word));
+            assert_eq!(left, 0);
+            assert_eq!(stack, if ticks == 0 { vec![literal(17), word] } else { vec![literal(17)] });
+            let mut expected = frame;
+            if ticks == 0 {
+                assert!(matches!(out, Ok(ReplayProgress::Fuel)));
+            } else if record.is_err() {
+                assert!(matches!(out, Err("trace")));
+            } else if target == 6 {
+                assert!(matches!(out, Ok(ReplayProgress::InvalidTarget)));
+            } else {
+                expected.pc = if value == 0 { 5 } else { 3 };
+                assert!(matches!(out, Ok(ReplayProgress::Moved)));
+            }
+            assert_eq!(current, expected);
+        }
+    }
+}
+
+#[test]
+fn replay_charges_each_loop_header_and_uses_the_full_condition_word() {
+    for (value, yes, no) in [(0, 7, 0), (1u64 << 63, 0, 7), (u64::MAX, 0, 7)] {
+        let input = format!("fn main | : loop {value} if {yes} return else {no} return end end 9 ;");
+        let bytes = input.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+        let run = super::replay::replay(&functions, bytes, 7).unwrap();
+        assert_eq!((run.stats.ticks, run.stats.instructions, run.k5.rows), (7, 5, 3));
+        for ticks in 3..7 {
+            let err = super::replay::replay(&functions, bytes, ticks).err().unwrap();
+            assert!(err.ends_with("tick limit exceeded"), "{err}");
+        }
+    }
+}
+
+#[test]
 fn replay_bounds_a_loop_and_rejects_bad_buffer_access() {
     use super::replay::replay;
 
