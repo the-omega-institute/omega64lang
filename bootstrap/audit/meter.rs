@@ -400,6 +400,47 @@ fn matrix_columns_keep_mask_order_transpose_direction_and_source_stems() {
     }
 }
 
+#[test]
+fn field_columns_keep_both_transformed_inputs_and_source_stems() {
+    let input = concat!(
+        "plus 6 0 0\n",
+        "plus 7 0 0\n",
+        "cell $0 $1 0\n",
+        "conj $2 0 0\n",
+        "zoom 0xf03fffffffffffff $1 0\n",
+        "shadow $4 0 0\n",
+        "zoom $5 63 0\n",
+    );
+    let (spec, proof) = replay_columns(input);
+    let specs: Vec<_> = spec.lines().collect();
+    let proofs: Vec<_> = proof.lines().collect();
+    assert_eq!((specs.len(), proofs.len()), (14, 14));
+    let hyp = format!("$ board{} $", " ok".repeat(64));
+    for (row, stem, family, x, y) in [
+        (2, "row2op16ref3x0y1z0", "xor", 54u64, 56u64),
+        (3, "row3op18ref1x2y0z0", "xor", 14, 1),
+        (4, "row4op5ref2x17311836967612186623y1z0", "xor",
+            0xffffffffffffffc0, 0x8000000000000007),
+        (5, "row5op20ref1x4y0z0", "meet", 0x7fffffffffffffc7, 0x0e38e38e38e38e38),
+        (6, "row6op5ref1x5y63z0", "xor", 0x0e38e38e38e38000, 0x800000000000003f),
+    ] {
+        let mut goal = "$ board".to_owned();
+        for bit in 0..64 {
+            let a = (x >> bit) & 1;
+            let b = (y >> bit) & 1;
+            let value = if family == "xor" { a ^ b } else { a & b };
+            let args = if value == 1 { "bad ok" } else { "ok bad" };
+            goal.push_str(&format!(" ( {family}{a}{b} {args} )"));
+        }
+        goal.push_str(" $");
+        for (index, suffix) in ["witness", "sound"].into_iter().enumerate() {
+            let at = 2 * row + index;
+            assert_eq!(specs[at], format!("theorem {stem}_{suffix}: {hyp} > {goal};"));
+            assert_eq!(proofs[at], format!("pub theorem {stem}_{suffix} (h: {hyp}): {goal} = 'h;"));
+        }
+    }
+}
+
 fn machine_cost(meter: &Meter<'_>) -> u64 {
     let source = &meter.functions[meter.indices["machine_source"]].code;
     let [literal, exit] = source.as_slice() else {

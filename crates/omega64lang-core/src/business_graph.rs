@@ -463,6 +463,39 @@ pub proof fn matrix_meaning(g: Goal)
     assert(g == reference);
 }
 
+/// Lift the field column results into the closed word relation.
+pub proof fn field_meaning(g: Goal)
+    requires
+        g.z == 0,
+        match g.op {
+            5 => g.y < 64 && g.out == (((g.x & 0xf000000000000000u64)
+                | ((g.x & 0x003fffffffffffffu64) << 6u32)) ^ (0x8000000000000000u64 | g.y)),
+            16 => g.x < 8 && g.y < 8 && g.out == ((g.x | (g.x << 3u32)) ^ (g.y << 3u32)),
+            18 => g.x < 64 && g.y == 0 && g.out == (g.x ^ (g.x >> 3u32)),
+            20 => g.y == 0 && g.out == (g.x & 0x0e38e38e38e38e38u64),
+            _ => false,
+        },
+    ensures meaning(g),
+{
+    let x = g.x;
+    let y = g.y;
+    match g.op {
+        5 => {
+            assert((((x & 0xf000000000000000u64) | ((x & 0x003fffffffffffffu64) << 6u32))
+                ^ (0x8000000000000000u64 | y))
+                == (((x & 0xf000000000000000u64) ^ 0x8000000000000000u64)
+                    | ((x & 0x003fffffffffffffu64) << 6u32) | y))
+                by (bit_vector) requires y < 64;
+        },
+        16 => {
+            assert(((x | (x << 3u32)) ^ (y << 3u32)) == (x | ((x ^ y) << 3u32)))
+                by (bit_vector) requires x < 8, y < 8;
+        },
+        _ => {},
+    }
+    crate::native_laws::finish_fields(g);
+}
+
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
     &&& 0 < nodes.len() <= 4096
     &&& goals.len() == nodes.len()
