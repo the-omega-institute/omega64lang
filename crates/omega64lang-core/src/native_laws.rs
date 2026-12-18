@@ -14,7 +14,7 @@ pub(crate) open spec fn machine_arity(op: u64) -> u64 {
     else { 2 }
 }
 
-pub(crate) open spec fn domain(op: u64, x: u64, y: u64, z: u64) -> bool {
+pub open spec fn domain(op: u64, x: u64, y: u64, z: u64) -> bool {
     k5::arity(Goal {op,x,y,z,out:0},0) && match op {
         5 | 28 | 29 => y < 64,
         7 | 8 => k5::lane_domain(Goal {op,x,y,z,out:0}),
