@@ -842,8 +842,8 @@ fn sel_arithmetic_graph rows | at op :
   loop
     at rows len eq if 1 return end
     rows at get >op
-    # Bits 1 through 6, 11, 12 and 14 through 32.
-    8589924478 op shr 1 meet not if 0 return end
+    # Bits 1 through 6 and 11 through 32.
+    8589932670 op shr 1 meet not if 0 return end
     at 11 plus >at
   end 0
 ;
@@ -914,7 +914,7 @@ fn sel_logic_tables sums pairs flags | family i a b value digits form name :
 
 fn sel_column_kind op | :
   op 4 eq op 11 eq or op 14 eq or op 17 eq or op 22 23 between or op 30 eq or if 0 return end
-  op 6 eq op 12 eq or op 24 eq or op 31 eq or op 32 eq or if 8 return end
+  op 6 eq op 12 13 between or op 24 eq or op 31 eq or op 32 eq or if 8 return end
   op 26 eq if 24 return end
   op 5 eq op 16 eq or op 18 eq or op 27 eq or if 32 return end
   16
@@ -1011,6 +1011,11 @@ fn sel_column_proofs rows spec proof | at row op x y lower axes no11_low no11_hi
         # Keep the original dividend as the left operand in both conventions.
         t y div y times >y
       end
+    end
+    op 13 eq if
+      # The validated residues give a weighted sum of at most 359.
+      x 40 times y 45 times plus rows at 7 plus get 36 times plus >x
+      x 60 div 60 times >y
     end
     op 14 eq if
       # The first step is mandatory. The tail is empty when its divisor is zero.
