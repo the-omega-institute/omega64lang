@@ -855,6 +855,8 @@ pub enum DataFault<E> {
         *final(fuel) <= *old(fuel),
         frame_prefix(old(stack)@, final(stack)@, base as nat),
         first && *old(fuel) == 0 ==> out == Err(Fault::Fuel) && final(stack)@ == old(stack)@,
+        base + take <= old(stack)@.len() && *old(fuel) >= take + (if first { 1int } else { 0int })
+            ==> out.is_ok(),
         out.is_ok() ==> base + take <= old(stack)@.len()
             && final(stack)@ == old(stack)@.take(old(stack)@.len() - take)
             && *final(fuel) + take + (if first { 1int } else { 0int }) == *old(fuel)
@@ -878,6 +880,9 @@ fn take_group(stack: &mut Vec<ReplayWord>, args: &mut [ReplayWord; 4], base: usi
         frame_prefix(old(stack)@, final(stack)@, base as nat),
         *old(fuel) == 0 && take <= 4 && (!matches!(op, 17 | 20 | 24) || take == 2)
             ==> out == Err(DataFault::Take(Fault::Fuel)) && final(stack)@ == old(stack)@,
+        take <= 4 && base + take <= old(stack)@.len() && *old(fuel) >= take + 1
+            && (!matches!(op, 17 | 20 | 24) || take == 2 && 0 < old(stack)@.last().value < buffers)
+            ==> out.is_ok(),
         out.is_ok() ==> take <= 4 && *final(fuel) + take + 1 == *old(fuel)
             && base + take <= old(stack)@.len()
             && final(stack)@ == old(stack)@.take(old(stack)@.len() - take)
@@ -945,6 +950,57 @@ pub open spec fn data_effect(kind: Kind, ops: Seq<(&str, usize, usize)>, base: u
     }
 }
 
+/// Resource and handle checks before calling the host. No output credit
+/// is needed yet, since a host error precedes the write.
+pub open spec fn can_invoke(kind: Kind, ops: Seq<(&str, usize, usize)>, buffers: usize,
+    base: usize, stack: Seq<ReplayWord>, fuel: usize) -> bool {
+    &&& base <= stack.len()
+    &&& match kind {
+        Kind::Text { .. } => true,
+        Kind::Op(i) => i < ops.len() && {
+            let take = ops[i as int].1;
+            &&& take <= 4 && base + take <= stack.len() && take + 1 <= fuel
+            &&& matches!(i, 17 | 20 | 24) ==> take == 2 && 0 < stack.last().value < buffers
+        },
+        _ => false,
+    }
+}
+
+pub open spec fn valid_output(kind: Kind, stack: Seq<ReplayWord>, take: nat, give: nat,
+    fuel: usize, ticks: nat, value: Option<ReplayWord>) -> bool {
+    &&& give == if value.is_some() { 1nat } else { 0nat }
+    &&& ticks <= fuel
+    &&& value.is_some() ==> stack.len() - take < 16384
+    &&& match kind {
+        Kind::Op(i) if i <= 11 => take == 2 && give == 1 && stack.len() >= 2
+            && crate::audit_rules::word_result(i, stack[stack.len()-2].value,
+                stack.last().value, value.unwrap().value),
+        _ => true,
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn response<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWord>, E>>(
+    host: F, kind: Kind, stack: Seq<ReplayWord>, fuel: usize, cost: (nat, nat, nat),
+    args: [ReplayWord; 4], result: Result<Option<ReplayWord>, E>, ok: bool,
+) -> bool {
+    let (take, give, ticks) = cost;
+    &&& forall |i: int| 0 <= i < take ==> #[trigger] args@[i] == stack[stack.len() - take + i]
+    &&& host.ensures((args, take as usize), result)
+    &&& ok == match result {
+        Ok(value) => valid_output(kind, stack, take, give, fuel, ticks, value),
+        Err(_) => false,
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn answered<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWord>, E>>(
+    host: F, kind: Kind, stack: Seq<ReplayWord>, fuel: usize, cost: (nat, nat, nat), ok: bool,
+) -> bool {
+    exists |a: [ReplayWord; 4], r: Result<Option<ReplayWord>, E>| #[trigger]
+        response(host, kind, stack, fuel, cost, a, r, ok)
+}
+
 #[verifier::prophetic]
 pub open spec fn delivered<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWord>, E>>(
     host: F, stack: Seq<ReplayWord>, after: Seq<ReplayWord>, take: nat, give: nat,
@@ -983,6 +1039,21 @@ pub open spec fn delivered<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option
             },
             _ => true,
         },
+        match kind {
+            Kind::Local(op) => {
+                let status = crate::control::local_status(op, old(slots)@.len(), base,
+                    old(stack)@.len(), *old(fuel));
+                &&& out == match status { Ok(()) => Ok(()), Err(e) => Err(DataFault::Local(e)) }
+                &&& out.is_err() ==> final(stack)@ == old(stack)@ && final(slots)@ == old(slots)@
+                &&& *final(fuel) as int == if crate::control::local_slot_ok(op, old(slots)@.len())
+                    && base <= old(stack)@.len() && *old(fuel) > 0 {
+                    *old(fuel) as int - 1
+                } else { *old(fuel) as int }
+            },
+            _ => out.is_ok() ==> can_invoke(kind, ops@, buffers, base, old(stack)@, *old(fuel)),
+        },
+        can_invoke(kind, ops@, buffers, base, old(stack)@, *old(fuel)) ==>
+            answered(host, kind, old(stack)@, *old(fuel), data_cost(kind, ops@).unwrap(), out.is_ok()),
         out.is_ok() ==> data_effect(kind, ops@, base,
             old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
         out.is_ok() ==> match kind {
@@ -1008,7 +1079,7 @@ pub fn data_step<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWor
     }
     if base > stack.len() { return Err(DataFault::Frame); }
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost before = stack@; }
+    proof_decl! { let ghost before = stack@; let ghost initial = *fuel; }
     let mut args = [literal(0); 4];
     let (take, give) = match kind {
         Kind::Text { .. } => (0, 1),
@@ -1026,7 +1097,19 @@ pub fn data_step<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWor
         assert(ext_equal(stack@, before.take(before.len() - take)));
         assert(forall |i: int| 0 <= i < take ==> #[trigger] args@[i] == before[before.len() - take + i]);
     }
-    let output = match host(args, take) {
+    let result = host(args, take);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let cost = data_cost(kind, ops@).unwrap();
+        assert(cost.0 == take && cost.1 == give && cost.2 == initial - *fuel + give);
+        let ok = match result {
+            Ok(value) => valid_output(kind, before, take as nat, give as nat, initial, cost.2, value),
+            Err(_) => false,
+        };
+        assert(response(host, kind, before, initial, cost, args, result, ok));
+        assert(answered(host, kind, before, initial, cost, ok));
+    }
+    let output = match result {
         Ok(value) => value,
         Err(e) => return Err(DataFault::Host(e)),
     };
