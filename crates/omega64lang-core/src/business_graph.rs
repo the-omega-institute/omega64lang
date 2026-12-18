@@ -381,6 +381,34 @@ pub proof fn shift_meaning(g: Goal)
     reveal(meaning);
 }
 
+/// Lift a receiver's checked plane or no11 board into the word-level relation.
+pub proof fn board_meaning(g: Goal)
+    requires
+        g.z == 0,
+        match g.op {
+            15 => g.x < 64 && g.y < 64 && (g.x & g.y) == g.y,
+            19 => g.x == 0 && g.y == 0,
+            _ => false,
+        },
+        forall |i: u64| i < 64 ==> (((#[trigger] (g.out >> i)) & 1) == 1)
+            == (if g.op == 15 { (i & g.x) == g.y } else { (i & (i << 1u32)) == 0 }),
+    ensures meaning(g),
+{
+    reveal(meaning);
+    let x = g.x;
+    let y = g.y;
+    if g.op == 15 {
+        assert(y & !x == 0) by(bit_vector) requires x & y == y;
+    }
+    assert forall |i: u64| i < 64 implies #[trigger] at(g,i) by {
+        assert((((g.out >> i) & 1) == 1)
+            == (if g.op == 15 { (i & x) == y } else { (i & (i << 1u32)) == 0 }));
+        if g.op == 19 {
+            crate::native_laws::no11_address(i);
+        }
+    };
+}
+
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
     &&& 0 < nodes.len() <= 4096
     &&& goals.len() == nodes.len()

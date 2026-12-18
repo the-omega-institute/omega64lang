@@ -83,8 +83,8 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 
 ## Column proofs
 
-For a program containing only `plus`, `minus`, `neg`, `meet`, `and`, `or`,
-`xor`, `shl` and `shr`, use
+For a program containing only `plane`, `no11`, `plus`, `minus`, `neg`,
+`meet`, `and`, `or`, `xor`, `shl` and `shr`, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
 [64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0).
 The ordinary and `--selectors` entries share this path. Its four outputs are
@@ -103,7 +103,12 @@ resolved operands selects a `meet`, `union` or `xor` definition. Shift rows
 use the same `meet` board in both theorems. The first selector is the
 rotated source bit and the second indicates whether that bit lies within
 the shift's range. The distance is below 64 and the third slot is a literal
-zero. References keep the source row number in the theorem stem.
+zero. A `plane` column uses `meet` to combine separate masked comparisons
+on the low and high three address bits. A `no11` column combines two
+adjacency checks. The first checks pairs whose higher bit is 1, 2 or 3,
+including the pair crossing the three-bit boundary. The second checks the
+pairs whose higher bit is 4 or 5. References keep the source row number in
+the theorem stem.
 
 The compiler's prefix length check only catches size mismatches. Verify the
 actual prefix and MM0B against the independently selected genesis. Check the

@@ -73,7 +73,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 ## 按列证明
 
 用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0)
-编译只含 `plus`、`minus`、`neg`、`meet`、`and`、`or`、`xor`、`shl`、`shr` 的程序。普通入口和 `--selectors` 都走这条路径。
+编译只含 `plane`、`no11`、`plus`、`minus`、`neg`、`meet`、`and`、`or`、`xor`、`shl`、`shr` 的程序。普通入口和 `--selectors` 都走这条路径。
 输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
 用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
 
@@ -82,6 +82,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 计算列写成零减该数。算术行从最低位起，第一列进借位为零，后续各列接上一列的输出。
 位运算行的两条定理用同一板式，按两个已解析操作数的位对选择 `meet`、`union` 或 `xor` 定义。
 移位行的两条定理也使用同一 `meet` 板式，第一位保留旋转后的源位，第二位表示源位置是否在移位范围内。移位量小于 64，第三槽是字面零。
+`plane` 的每列分别比较地址的低三位和高三位在掩码下的值，再以 `meet` 合取。`no11` 的两组相邻位分别以 1、2、3 和 4、5 为较高位编号，第一组包含跨三位边界的相邻位。
 定理名保留前行引用的原始序号。
 
 编译器仅按长度排除明显错误的前缀。接收方须用独立选定的创世规格核对完整前缀和 MM0B，
