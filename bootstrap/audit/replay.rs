@@ -10,7 +10,7 @@ use omega64lang_core::control::{
     debit_replay_ticks, enter_replay_child, literal, return_word, Fault, LocalFault, ReplayFrame,
     ReplayProgress,
 };
-use omega64lang_core::procedure::{data_step, dispatch, DataFault};
+use omega64lang_core::procedure::{buffer_step, data_step, dispatch, BufferFault, DataFault};
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
@@ -195,7 +195,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary 4473553abebab4d0dbb8e38db4b7614768172663c6129f9d637c1d9eaa089dea 将实际原语表、堆长度和栈交给核验过的数据步骤，宿主分配文本或执行原语，并转交扣费与诊断。
+    // verus-boundary 01eba79406795606e79dda4f1a4277b50a266e0a1779c6a920b86538a40db72f 先由已证步骤处理文本和缓冲区。未接手的指令交原数据步骤，宿主累计扣费并翻译诊断。
     fn step(
         &mut self,
         kind: Kind,
@@ -204,91 +204,24 @@ impl Interpreter<'_> {
         stack: &mut Vec<Word>,
     ) -> Result<()> {
         let mut left = self.fuel;
-        let result = data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
-            |args, count| match kind {
-                Kind::Text { start, end } => {
-                    self.allocate(&self.bytes[start..end]).map(Some)
-                }
-                Kind::Op(op) => self.operation(op, &args[..count]),
-                _ => unreachable!("only text and primitives call the host"),
-            });
+        let result = match buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left) {
+            Some(out) => out.map_err(|e| data_error(e, buffer_error)),
+            None => data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
+                |args, count| match kind {
+                    Kind::Op(op) => self.operation(op, &args[..count]),
+                    _ => unreachable!("only remaining primitives call the host"),
+                }).map_err(|e| data_error(e, |message| message)),
+        };
         self.stats.ticks += self.fuel - left;
         self.fuel = left;
-        result.map_err(|fault| match fault {
-            DataFault::Local(LocalFault::Slot) => "invalid local slot".into(),
-            DataFault::Local(LocalFault::Frame) | DataFault::Frame => "invalid active stack frame".into(),
-            DataFault::Local(LocalFault::Underflow) => "value stack underflow".into(),
-            DataFault::Local(LocalFault::Overflow) | DataFault::Output(Fault::Stack) =>
-                "value stack limit exceeded".into(),
-            DataFault::Take(Fault::Stack) => "operand stack underflow".into(),
-            DataFault::Local(LocalFault::Fuel) | DataFault::Take(Fault::Fuel)
-            | DataFault::Output(Fault::Fuel) => "tick limit exceeded".into(),
-            DataFault::Unknown => "unknown primitive".into(),
-            DataFault::Arity => "invalid primitive arity".into(),
-            DataFault::Numeric => "incorrect numeric result".into(),
-            DataFault::Index => "offset does not fit host index".into(),
-            DataFault::Handle(word) => format!("invalid buffer handle {word}"),
-            DataFault::Host(error) => error,
-        })
+        result
     }
 
-    // verus-boundary 1cfd83b4bf0208f65da4458e86d14934f329b64bf462e89709981b7030767478 解析句柄后由 ReplayHeap 执行所有写入及计费。宿主仍执行只读访问、K5 调用、错误转换与文件暂存。
+    // verus-boundary 375cae8780e6d2067b55d7b7b87bc8bf32fbcf6df9fa72e83b8a902a5a026b40 处理剩余的数值、显式 K5、丢弃、报错、文件暂存与模式读取。
     fn operation(&mut self, op: usize, args: &[Word]) -> Result<Option<Word>> {
         let word = |slot: usize| args[slot].value;
         let out = match op {
             0..=11 => self.trace.numeric(op, args[0], args[1])?,
-            12 => self.allocate(&[])?,
-            13 => literal(self.heap.buffers()[self.handle(word(0))?].len() as u64),
-            14 => literal(*self.heap.buffers()[self.handle(word(0))?]
-                .get(index(word(1))?)
-                .ok_or("invalid get offset")?),
-            15 => {
-                let buffer = self.handle(word(0))?;
-                if !self.heap.put(buffer, index(word(1))?, word(2)) {
-                    return Err("invalid put offset".into());
-                }
-                return Ok(None);
-            }
-            16 => {
-                let buffer = self.handle(word(0))?;
-                if !self.heap.push(buffer, word(1)) {
-                    return Err("buffer cell limit exceeded".into());
-                }
-                return Ok(None);
-            }
-            17 => {
-                let source = self.handle(word(1))?;
-                let target = self.handle(word(0))?;
-                if !self.heap.cat(target, source) {
-                    return Err("buffer cell limit exceeded".into());
-                }
-                return Ok(None);
-            }
-            18 => {
-                let buffer = self.handle(word(0))?;
-                let new = index(word(1))?;
-                if !self.heap.cut(buffer, new) {
-                    return Err("cut extends buffer".into());
-                }
-                return Ok(None);
-            }
-            19 => {
-                let buffer = self.handle(word(0))?;
-                let index = self.heap.slice(buffer, word(1), word(2)).map_err(heap_error)?;
-                literal(index as u64)
-            }
-            20 => {
-                let right = self.handle(word(1))?;
-                let left = self.handle(word(0))?;
-                literal(u64::from(self.heap.buffers()[left] == self.heap.buffers()[right]))
-            }
-            21 => {
-                let buffer = self.handle(word(0))?;
-                if !self.heap.decimal(buffer, word(1)) {
-                    return Err("buffer cell limit exceeded".into());
-                }
-                return Ok(None);
-            }
             22 => return Ok(None),
             23 => {
                 return Err(format!(
@@ -328,6 +261,39 @@ impl Interpreter<'_> {
     }
 }
 
+// verus-boundary cb1f34520520981c99a8111fd0b2fb9fecc005ca46699d36e10afee924e44b7c 将栈和参数错误转成宿主诊断，执行错误由所属步骤翻译。
+fn data_error<E>(fault: DataFault<E>, describe: impl FnOnce(E) -> String) -> String {
+    match fault {
+        DataFault::Local(LocalFault::Slot) => "invalid local slot".into(),
+        DataFault::Local(LocalFault::Frame) | DataFault::Frame => "invalid active stack frame".into(),
+        DataFault::Local(LocalFault::Underflow) => "value stack underflow".into(),
+        DataFault::Local(LocalFault::Overflow) | DataFault::Output(Fault::Stack) =>
+            "value stack limit exceeded".into(),
+        DataFault::Take(Fault::Stack) => "operand stack underflow".into(),
+        DataFault::Local(LocalFault::Fuel) | DataFault::Take(Fault::Fuel)
+        | DataFault::Output(Fault::Fuel) => "tick limit exceeded".into(),
+        DataFault::Unknown => "unknown primitive".into(),
+        DataFault::Arity => "invalid primitive arity".into(),
+        DataFault::Numeric => "incorrect numeric result".into(),
+        DataFault::Index => "offset does not fit host index".into(),
+        DataFault::Handle(word) => format!("invalid buffer handle {word}"),
+        DataFault::Host(error) => describe(error),
+    }
+}
+
+// verus-boundary 0c8c38f3efae13ac47814ccabd5fe720c0d38fbee8658da10d6f88a12f0edbf8 将缓冲区操作错误按操作种类和原始句柄翻译为重放诊断。
+fn buffer_error(fault: BufferFault) -> String {
+    match fault {
+        BufferFault::Heap(e) => heap_error(e),
+        BufferFault::Text => "invalid text range".into(),
+        BufferFault::Get => "invalid get offset".into(),
+        BufferFault::Put => "invalid put offset".into(),
+        BufferFault::Cut => "cut extends buffer".into(),
+        BufferFault::Index => "offset does not fit host index".into(),
+        BufferFault::Handle(word) => format!("invalid buffer handle {word}"),
+    }
+}
+
 // verus-boundary bfeeb5d9daf62f7349ca6bbd057404936123ad2683b3f44fe80784f2dd4484a5 按堆操作返回的错误类别选择宿主诊断。
 fn heap_error(fault: HeapFault) -> String {
     match fault {
@@ -363,6 +329,10 @@ mod buffer_regressions {
             trace: Trace::new(),
             stats: Stats::default(),
         }
+    }
+
+    fn run(vm: &mut Interpreter<'_>, op: usize, words: &[Word]) -> Result<()> {
+        vm.step(Kind::Op(op), 0, &mut [], &mut words.to_vec())
     }
 
     // Reach the quota through ordinary self-mode writes and cuts. Keep
@@ -477,6 +447,64 @@ mod buffer_regressions {
         }
     }
     #[test]
+    fn buffer_reads_return_literals_and_preserve_the_caller() {
+        let tag = |value| Word { value, origin: Some((7, 42)) };
+        let mut vm = machine(50);
+        run(&mut vm, 15, &[tag(1), tag(1), tag(u64::MAX)]).unwrap();
+        run(&mut vm, 19, &[tag(1), tag(0), tag(2)]).unwrap();
+        for (op, args, ticks, value) in [
+            (13, vec![tag(1)], 3, 2),
+            (14, vec![tag(1), tag(1)], 4, u64::MAX),
+            (20, vec![tag(1), tag(3)], 4, 1),
+            (20, vec![tag(1), tag(2)], 4, 0),
+        ] {
+            let mut stack = vec![tag(42)];
+            stack.extend_from_slice(&args);
+            let before = vm.fuel;
+            vm.step(Kind::Op(op), 1, &mut [], &mut stack).unwrap();
+            assert_eq!(stack, [tag(42), literal(value)]);
+            assert_eq!(vm.fuel + ticks, before);
+        }
+        run(&mut vm, 15, &[tag(3), tag(1), tag(0)]).unwrap();
+        let mut stack = vec![tag(1), tag(3)];
+        vm.step(Kind::Op(20), 0, &mut [], &mut stack).unwrap();
+        assert_eq!(stack, [literal(0)]);
+        assert_eq!(run(&mut vm, 14, &[tag(3), tag(2)]), Err("invalid get offset".into()));
+        assert_eq!(vm.heap.counters(), (5, 5, 5));
+    }
+
+    #[test]
+    fn text_allocation_precedes_output_fuel_and_stack_checks() {
+        let text = Kind::Text { start: 1, end: 3 };
+        for (fuel, left, reason) in [(0, 0, "tick limit exceeded"), (2, 1, "value stack limit exceeded")] {
+            let mut vm = machine(fuel);
+            vm.bytes = &[7, 0, 255, 1];
+            let mut stack = vec![literal(99); 16384];
+            let out = vm.step(text, 16384, &mut [], &mut stack);
+            assert_eq!(out, Err(reason.into()));
+            assert_eq!(stack, vec![literal(99); 16384]);
+            assert_eq!((vm.fuel, vm.stats.ticks), (left, fuel - left));
+            assert_eq!(vm.heap.counters(), (5, 5, 5));
+            assert_eq!(vm.heap.buffers()[3], [0, 255]);
+        }
+    }
+
+    #[test]
+    fn bad_text_range_is_rejected_before_allocation_or_output() {
+        let mut vm = machine(0);
+        vm.bytes = b"x";
+        let mut stack = vec![literal(7)];
+        for (start, end) in [(0, 2), (1, 0), (usize::MAX, usize::MAX)] {
+            let out = vm.step(Kind::Text { start, end }, 1, &mut [], &mut stack);
+            assert_eq!(out, Err("invalid text range".into()));
+            assert_eq!(vm.heap.counters(), (3, 3, 3));
+            assert_eq!(vm.heap.buffers().len(), 3);
+            assert_eq!(stack, [literal(7)]);
+            assert_eq!((vm.fuel, vm.stats.ticks), (0, 0));
+        }
+    }
+
+    #[test]
     fn text_debits_before_fresh_and_slice_checks_range_before_fresh() {
         use omega64lang_core::buffer_rules::HANDLE_LIMIT;
         for free in [0, 1] {
@@ -498,9 +526,9 @@ mod buffer_regressions {
             assert_eq!(err, Err("buffer cell limit exceeded".into()));
             assert!(stack.is_empty());
             assert_eq!(vm.allocate(&[]), Err("buffer handle limit exceeded".into()));
-            assert_eq!(vm.operation(19, &[literal(1), literal(2), literal(1)]),
+            assert_eq!(run(&mut vm, 19, &[literal(1), literal(2), literal(1)]),
                 Err("slice exceeds buffer".into()));
-            assert_eq!(vm.operation(19, &[literal(1), literal(0), literal(1)]),
+            assert_eq!(run(&mut vm, 19, &[literal(1), literal(0), literal(1)]),
                 Err("buffer handle limit exceeded".into()));
             assert_eq!(vm.heap.buffers().len(), HANDLE_LIMIT + 1);
             assert_eq!(vm.heap.counters(), (3, 16385, CELL_LIMIT));
@@ -509,7 +537,7 @@ mod buffer_regressions {
 
     #[test]
     fn all_writers_preserve_live_cells_and_the_historical_peak() {
-        let mut vm = machine(10);
+        let mut vm = machine(50);
         let calls: &[(usize, &[u64], (usize, usize, usize))] = &[
             (15, &[1, 1, u64::MAX], (3, 3, 3)),
             (16, &[2, 0], (4, 4, 4)),
@@ -522,7 +550,7 @@ mod buffer_regressions {
         ];
         for &(op, args, expected) in calls {
             let args = args.iter().copied().map(literal).collect::<Vec<_>>();
-            vm.operation(op, &args).unwrap();
+            run(&mut vm, op, &args).unwrap();
             assert_eq!(vm.heap.counters(), expected);
             assert_eq!(vm.heap.buffers().iter().map(Vec::len).sum::<usize>(), expected.0);
         }
@@ -537,7 +565,7 @@ mod buffer_regressions {
             (19, vec![1, 1, u64::MAX], "slice exceeds buffer"),
         ] {
             let args = args.into_iter().map(literal).collect::<Vec<_>>();
-            assert_eq!(vm.operation(op, &args), Err(error.into()));
+            assert_eq!(run(&mut vm, op, &args), Err(error.into()));
             assert_eq!(vm.heap.buffers(), before);
             assert_eq!(vm.heap.counters(), (26, 26, 30));
         }
@@ -569,28 +597,28 @@ mod buffer_regressions {
     #[test]
     fn buffer_replay_commits_the_native_quota_prefix() {
         let mut cat = near_limit(10, 1);
-        assert!(cat.operation(17, &[literal(1), literal(1)]).is_err());
+        assert!(run(&mut cat, 17, &[literal(1), literal(1)]).is_err());
         assert_eq!(cat.heap.buffers()[1], [65, 66, 65]);
         assert_eq!(cat.heap.buffers()[2], [90]);
         assert_eq!(cat.heap.counters().0, 4);
         assert_eq!(cat.heap.counters().2, CELL_LIMIT);
 
         let mut slice = near_limit(10, 1);
-        assert!(slice.operation(19, &[literal(1), literal(0), literal(2)]).is_err());
+        assert!(run(&mut slice, 19, &[literal(1), literal(0), literal(2)]).is_err());
         assert_eq!(slice.heap.buffers(), [vec![], vec![65, 66], vec![90], vec![65]]);
         assert_eq!(slice.heap.buffers().len(), 4);
 
         let mut num = near_limit(10, 1);
-        assert!(num.operation(21, &[literal(2), literal(123)]).is_err());
+        assert!(run(&mut num, 21, &[literal(2), literal(123)]).is_err());
         assert_eq!(num.heap.buffers()[2], [90, 49]);
     }
 
     #[test]
     fn buffer_replay_reports_right_handle_first_and_fuel_in_pop_order() {
-        let mut vm = machine(2);
+        let mut vm = machine(6);
         for op in [17, 20] {
             assert_eq!(
-                vm.operation(op, &[literal(90), literal(91)]).err().unwrap(),
+                run(&mut vm, op, &[literal(90), literal(91)]).err().unwrap(),
                 "invalid buffer handle 91"
             );
         }
@@ -616,7 +644,9 @@ mod buffer_regressions {
         assert_eq!(err, "tick limit exceeded");
         assert!(stack.is_empty());
         assert_eq!(vm.heap.buffers()[3], [66]);
-        let error = vm.operation(19, &[literal(1), literal(u64::MAX), literal(2)]).err().unwrap();
+        assert_eq!(vm.fuel, 0);
+        vm.fuel = 4;
+        let error = run(&mut vm, 19, &[literal(1), literal(u64::MAX), literal(2)]).err().unwrap();
         assert_eq!(error, "slice exceeds buffer");
         assert_eq!(vm.heap.buffers().len(), 4);
     }
