@@ -522,6 +522,7 @@ impl ReplaySegment {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(n => ensures n == self.nodes().len()))]
+    #[inline]
     pub fn rows(&self) -> usize { self.nodes.len() }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(n => ensures n == self.number()))]

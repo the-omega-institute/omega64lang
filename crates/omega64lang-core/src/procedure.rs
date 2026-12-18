@@ -1442,6 +1442,7 @@ pub open spec fn raw_instruction(kind: Kind, old_seg: &ReplaySegment, next: &Rep
 
 /// eval and valid take four words in the VM's actual stack order. Preserve
 /// the row event even if paying the final push fails.
+#[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires old(seg).shaped(),
     ensures

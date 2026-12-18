@@ -54,7 +54,8 @@ impl Trace {
         Ok(())
     }
 
-    // verus-boundary 26eecc3414808ef0c295f124fbb59866c0b1dfec589ec262fe6de0d007398f9f 将标量展开的三槽和结果交给已证段写入，预留行数仍由宿主负责。
+    // verus-boundary 8fa16d7dbe6ae3f4edac9d753fd8b8bd4872e7c8f4f496202788a5bcf29093a4 将标量展开的三槽和结果交给已证段写入，预留行数仍由宿主负责。
+    #[inline]
     pub(super) fn row(&mut self, op: u64, args: [Word; 3], out: u64) -> Word {
         let (word, refs) = self.segment.record(op, args, out).expect("reserved K5 row");
         self.stats.edges += u64::from(refs.count_ones());
@@ -133,7 +134,8 @@ impl Trace {
         Ok(self.binary(opcode, x, y, value))
     }
 
-    // verus-boundary 533f7afb6e519f94d699ec2bd0c2810842e1a6a62e165a56d5247d1cebb5d58f 将显式调用交给已证的栈与段步骤。即使返回扣费失败，仍按真实事件累计无效次数或换段和引用计数。
+    // verus-boundary 759f41adbb52e5158a65bb5041fcb567ac874ceffe4c1cd105155647b5f47385 将显式调用交给已证的栈与段步骤。即使返回扣费失败，仍按真实事件累计无效次数或换段和引用计数。
+    #[inline]
     pub fn explicit(&mut self, kind: Kind, stack: &mut Vec<Word>, base: usize, fuel: &mut usize)
         -> Option<Result<(), DataFault<SealFault>>>
     {
