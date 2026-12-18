@@ -1,11 +1,11 @@
 //! Validate a closed business translation against receiver-selected inputs.
 
-use omega64lang_core::audit_rules::single_annotation;
 use omega64lang_core::business_graph::{
     check_observations, graph_views, Observation, ObservationError, RawNode, ViewError, ViewProblem,
 };
 use omega64lang_core::business_input::bind_inputs;
 use omega64lang_core::business_render::{check_program, BodyError, Part, ProgramError};
+use omega64lang_core::business_runtime::proved_prefix;
 use omega64mm0_core::{check_closed, input, Failure, Goal, Node, CLOSED, OPS};
 
 
@@ -155,80 +155,6 @@ pub(super) fn check_business<'a>(
         }
     })?;
     check_targets(&nodes, &raw_nodes, &goals, source, expected, &names)?;
-    Ok(prefix)
-}
-
-// Reconstruct the actual runtime from the module used by verify.omega-core.
-// Keep the executable text verbatim. Only ghost annotations are removable.
-// The one external print is fixed explicitly and lies outside the proof.
-// verus-boundary 8acb8832f18d0568db2bcd512e1c5cba3d1d3f7d2911997a10c6bde6dc518c3c 读取 Verus 已登记模块的文本，识别单行注解、固定外部打印语句和行守卫。字符串解析及注解提取需独立复核。
-pub(super) fn proved_prefix() -> Result<String, &'static str> {
-    extract_prefix(include_str!("../../crates/omega64lang-core/src/native_proof.rs"))
-}
-
-// verus-boundary ba1d96e712a5f2489d43abbc7ffa5eb07d865ca184870fecf20724744017abef 解析证明模块的标记和行格式，核对固定打印与守卫。单行注解边界由已证 single_annotation 检查，源码切分仍为外部前提。
-pub(super) fn extract_prefix(proof: &str) -> Result<String, &'static str> {
-    const START: &str = "// Generated runtime starts here.\n";
-    const END: &str = "// End of generated runtime.\n";
-    let (before, rest) = proof.split_once(START).ok_or("missing runtime start")?;
-    let (body, after) = rest.split_once(END).ok_or("missing runtime end")?;
-    if (!before.is_empty() && !before.ends_with('\n')) || !body.ends_with('\n')
-        || before.contains(END) || rest.contains(START) || after.contains(END)
-    {
-        return Err("ambiguous runtime markers");
-    }
-    let mut prefix =
-        String::from("#![allow(unused_mut,unused_variables,unused_assignments,dead_code)]\n");
-    let mut lines = body.lines();
-    let mut printed = false;
-    while let Some(line) = lines.next() {
-        if line.starts_with("#[cfg_attr(verus_keep_ghost, verus_spec(") && line.ends_with("))]")
-            && single_annotation(&line.as_bytes()[1..], b'[', b']')
-        {
-            continue;
-        }
-        if line == "#[cfg(verus_keep_ghost)]" {
-            let ghost = lines.next().ok_or("missing proof")?;
-            // Only the standalone program prints. Preserve the entire row
-            // function when stripping its no_std receiver build guard.
-            if ghost == "fn m_row(label:&str,mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,mut r4:u64,)->u64{" {
-                prefix.push_str(ghost);
-                prefix.push('\n');
-                continue;
-            }
-            if !ghost.starts_with("proof! {") || !single_annotation(&ghost.as_bytes()[7..], b'{', b'}') {
-                return Err("unrecognized proof annotation");
-            }
-            continue;
-        }
-        if line == "#[cfg(not(verus_keep_ghost))]" {
-            let print = lines.next().ok_or("missing print")?;
-            if printed || print != "{let a=s0;let b=s1;let c=s2;let d=s3;println!(\"{label} {a} {b} {c} {d}\");}" {
-                return Err("unrecognized external statement");
-            }
-            printed = true;
-            prefix.push_str(&print[1..print.len() - 1]);
-        } else if line.starts_with('#') || line.starts_with("proof!") {
-            return Err("unknown annotation");
-        } else {
-            prefix.push_str(line);
-        }
-        prefix.push('\n');
-    }
-    if !printed {
-        return Err("no external print");
-    }
-    let (_, gate) = proof.split_once("fn row_gate(").ok_or("missing gate")?;
-    let (_, gate) = gate.split_once(" -> u64 {\n").ok_or("missing gate body")?;
-    let (gate, _) = gate.split_once("\ns0}\n").ok_or("missing gate end")?;
-    let (_, row) = prefix.split_once("fn m_row(").ok_or("missing row")?;
-    let (_, row) = row.split_once(")->u64{\n").ok_or("missing row body")?;
-    let (guard, _) = row
-        .split_once("\nlet a=s0;let b=s1;assert!(a!=0,\"row {b} {label}\");\n")
-        .ok_or("missing row assertion")?;
-    if gate != guard {
-        return Err("row gate differs from proof");
-    }
     Ok(prefix)
 }
 

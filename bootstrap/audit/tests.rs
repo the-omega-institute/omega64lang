@@ -575,24 +575,8 @@ fn annotation_extent_rejects_hidden_or_early_delimiters() {
 }
 
 #[test]
-fn annotation_erasure_cannot_discard_a_second_statement() {
-    let proof = include_str!("../../crates/omega64lang-core/src/native_proof.rs");
-    for (before, after) in [
-        ("// Generated runtime starts here.\n", "// Generated runtime starts here.\n// Generated runtime starts here.\n"),
-        ("// End of generated runtime.\n", "// End of generated runtime.\n// End of generated runtime.\n"),
-        ("#[cfg(verus_keep_ghost)]\nfn m_row(", "#[cfg(verus_keep_ghost)]\nfn other() {} fn m_row("),
-        ("proof! { snapshot initial = r0 }", "proof! { snapshot initial = r0 } let r0=0u64; {}"),
-        (", ))]\nfn not(", ", ))] fn extra() {} #[cfg_attr(verus_keep_ghost, verus_spec())]\nfn not("),
-    ] {
-        let changed = proof.replacen(before, after, 1);
-        assert_ne!(proof, changed);
-        assert!(super::business::extract_prefix(&changed).is_err(), "{after}");
-    }
-}
-
-#[test]
 fn rejects_a_shared_runtime_error_even_when_both_programs_match() {
-    let prefix = super::business::proved_prefix().unwrap();
+    let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
     super::business::bind_runtime(prefix.as_bytes()).unwrap();
     for (old, new) in [
         ("let s0=a%b;", "let s0=a/b;"),
@@ -628,7 +612,7 @@ fn machine_validation_checks_operand_order_and_row_wrapper() {
     let predicates = include_bytes!("../predicates.o64");
     let machine = include_str!("../machine.o64");
     let native = include_str!("../native.o64");
-    let target = super::business::proved_prefix().unwrap();
+    let target = omega64lang_core::business_runtime::proved_prefix().unwrap();
     let check = |machine: &str, native: &str, target: &str| {
         super::machine::validate(predicates, machine.as_bytes(), native.as_bytes(), target.as_bytes())
     };

@@ -363,7 +363,7 @@ fn machine_meter_counts_added_production_work() {
 fn actual_machine_body_replays_under_bound() {
     let meter = Meter::new();
     let original = &COMPILER[..meter.functions.last().unwrap().pos];
-    let expected = super::business::proved_prefix().unwrap();
+    let expected = omega64lang_core::business_runtime::proved_prefix().unwrap();
     let mut counts = Vec::new();
     for allocations in [5, 301] {
         let pad = "buf drop ".repeat(allocations);
