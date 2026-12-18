@@ -323,21 +323,32 @@ fn replay_value_distinguishes_invalid_calls_and_preserves_reserved_slots() {
     assert_eq!(replay_value(u64::MAX, 0, 0, 0), None);
 }
 
+fn raw(trace: &mut super::k5::Trace, valid: bool, op: u64, x: super::k5::Word,
+    y: super::k5::Word, z: super::k5::Word) -> super::k5::Word
+{
+    let mut stack = vec![literal(op), x, y, z];
+    let mut fuel = 6;
+    let kind = source::Kind::Op(if valid { 26 } else { 25 });
+    trace.explicit(kind, &mut stack, 0, &mut fuel).unwrap().unwrap();
+    assert_eq!((stack.len(), fuel), (1, 0));
+    stack[0]
+}
+
 #[test]
 fn raw_replay_keeps_zero_edges_only_in_used_slots() {
     use super::k5::Trace;
 
     let mut trace = Trace::new();
     let zero = trace.numeric(0, literal(0), literal(0)).unwrap();
-    let value = trace.raw(false, 32, zero, zero, zero).unwrap();
+    let value = raw(&mut trace, false, 32, zero, zero, zero);
     assert_eq!(value.value, 0);
-    let valid = trace.raw(true, 13, zero, value, zero).unwrap();
+    let valid = raw(&mut trace, true, 13, zero, value, zero);
     assert_eq!(valid.value, 1);
-    let bad = trace.raw(false, 22, zero, zero, valid).unwrap();
+    let bad = raw(&mut trace, false, 22, zero, zero, valid);
     assert_eq!(bad.value, 0);
-    assert_eq!(trace.raw(true, 19, valid, zero, zero).unwrap().value, 0);
-    trace.raw(true, 19, zero, zero, zero).unwrap();
-    trace.raw(false, 22, bad, valid, zero).unwrap();
+    assert_eq!(raw(&mut trace, true, 19, valid, zero, zero).value, 0);
+    raw(&mut trace, true, 19, zero, zero, zero);
+    raw(&mut trace, false, 22, bad, valid, zero);
     let stats = trace.finish().unwrap();
     assert_eq!((stats.rows, stats.edges, stats.raw_invalid), (5, 4, 2));
 }
@@ -348,7 +359,7 @@ fn mixed_closure_checks_original_rows_in_order() {
 
     let mut trace = Trace::new();
     let first = trace.row(22, [literal(1), literal(2), literal(0)], 3);
-    let population = trace.raw(false, 4, first, literal(0), literal(0)).unwrap();
+    let population = raw(&mut trace, false, 4, first, literal(0), literal(0));
     let last = trace.numeric(0, population, first).unwrap();
     assert_eq!(last.value, 5);
     let stats = trace.finish().unwrap();
@@ -361,7 +372,7 @@ fn mixed_closure_checks_original_rows_in_order() {
     assert!(trace.finish().unwrap_err().contains("Rule(1)"));
 
     let mut trace = Trace::new();
-    let word = trace.raw(false, 22, literal(1), literal(2), literal(0)).unwrap();
+    let word = raw(&mut trace, false, 22, literal(1), literal(2), literal(0));
     assert_eq!(word.value, 3);
     let stats = trace.finish().unwrap();
     assert_eq!((stats.rows, stats.scalar_rows), (1, 0));

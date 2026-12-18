@@ -10,6 +10,7 @@ use crate::control::{
     selected_pc, valid_pc_move,
 };
 use crate::buffer_rules::{HeapFault, ReplayHeap};
+use crate::scalar_closure::{RawEvent, ReplaySegment, SealFault};
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -1399,6 +1400,92 @@ pub fn buffer_step(kind: Kind, bytes: &[u8], h: &mut ReplayHeap,
         assert(cost.0 == take && cost.1 == give);
         assert(out == output_status(kind, before, initial, cost, r));
         assert(buffer_completion(kind, bytes@, &prior, h, before, stack@, initial, *fuel, r, out));
+    }
+    Some(out)
+}
+
+pub type RawStatus = (Result<(), DataFault<SealFault>>, Option<RawEvent>);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn raw_completion(kind: Kind, old_seg: &ReplaySegment, next: &ReplaySegment,
+    stack: Seq<ReplayWord>, after: Seq<ReplayWord>, fuel: usize, left: usize,
+    r: Result<(ReplayWord, RawEvent), SealFault>, out: RawStatus) -> bool {
+    let n = stack.len() - 4;
+    let valid = kind == Kind::Op(26);
+    &&& crate::scalar_closure::raw_transition(old_seg, next, valid, stack[n].value,
+        stack[n+1], stack[n+2], stack[n+3], r)
+    &&& match r {
+        Err(e) => out == (Err(DataFault::Host(e)), None) && after == stack.take(n)
+            && left + 5 == fuel,
+        Ok((word, event)) => {
+            &&& out.1 == Some(event)
+            &&& out.0 == if fuel == 5 { Err(DataFault::Output(Fault::Fuel)) }
+                else if n >= 16384 { Err(DataFault::Output(Fault::Stack)) } else { Ok(()) }
+            &&& after == if out.0.is_ok() { stack.take(n).push(word) } else { stack.take(n) }
+            &&& left + (if fuel == 5 { 5int } else { 6int }) == fuel
+        },
+    }
+}
+
+pub open spec fn raw_instruction(kind: Kind, old_seg: &ReplaySegment, next: &ReplaySegment,
+    base: usize, stack: Seq<ReplayWord>, after: Seq<ReplayWord>, fuel: usize, left: usize,
+    out: RawStatus) -> bool {
+    if can_invoke(kind, PRIMITIVES@, 0, base, stack, fuel) {
+        exists |r| #[trigger] raw_completion(kind, old_seg, next, stack, after, fuel, left, r, out)
+    } else {
+        *next == *old_seg && out.1.is_none() && out.0.is_err()
+            && rejected(kind, PRIMITIVES@, 0, base, stack, fuel, out.0, after, left)
+    }
+}
+}
+
+/// eval and valid take four words in the VM's actual stack order. Preserve
+/// the row event even if paying the final push fails.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires old(seg).shaped(),
+    ensures
+        final(seg).shaped(), *final(fuel) <= *old(fuel),
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+        result.is_some() == matches!(kind, Kind::Op(25 | 26)),
+        result.is_none() ==> *final(seg) == *old(seg) && final(stack)@ == old(stack)@
+            && *final(fuel) == *old(fuel),
+        result.is_some() ==> raw_instruction(kind, old(seg), final(seg), base,
+            old(stack)@, final(stack)@, *old(fuel), *final(fuel), result.unwrap()),
+        result.is_some() && result.unwrap().0.is_ok() ==> data_effect(kind, PRIMITIVES@, base,
+            old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+))]
+pub fn raw_step(kind: Kind, seg: &mut ReplaySegment,
+    stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize,
+) -> Option<RawStatus> {
+    let Kind::Op(i @ (25 | 26)) = kind else { return None; };
+    if base > stack.len() { return Some((Err(DataFault::Frame), None)); }
+    #[cfg(verus_keep_ghost)]
+    proof! { crate::audit_rules::raw_rows(); }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost before = stack@; let ghost initial = *fuel; let ghost prior = *seg; }
+    let mut args = [literal(0); 4];
+    if let Err(e) = arguments(i, PRIMITIVES[i].1, 0, stack, &mut args, base, fuel) {
+        return Some((Err(e), None));
+    }
+    let r = seg.raw(i == 26, args[0].value, args[1], args[2], args[3]);
+    let out = match r {
+        Err(e) => (Err(DataFault::Host(e)), None),
+        Ok((word, event)) => {
+            let (spent, status) = commit_output(stack, base, Some(word), *fuel);
+            *fuel -= spent;
+            let answer = match status {
+                Err(e) => Err(DataFault::Output(e)),
+                Ok(()) => Ok(()),
+            };
+            (answer, Some(event))
+        }
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(can_invoke(kind, PRIMITIVES@, 0, base, before, initial));
+        assert(raw_completion(kind, &prior, seg, before, stack@, initial, *fuel, r, out));
     }
     Some(out)
 }

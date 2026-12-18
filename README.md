@@ -31,13 +31,20 @@ byte including the runtime. The verified closure checks scalar and mixed
 segments against the word relations, using the original operand slots and
 segment-local references. For explicit `eval` and `valid` calls the replayer
 uses [the verified runtime](crates/omega64lang-core/src/native_proof.rs).
-Its `replay_value` checks all three words before the host clears unused
-references. It returns a result and arity exactly on the row domain. Only
-that result satisfies the resolved word rule. Invalid calls return zero
-without a row. Valid calls record the actual result even when it is zero
-or the caller requested only validity. The host handles reference transport,
-segment boundaries and the choice of return value. Control, allocation,
-I/O, Rust semantics and rustc remain external. The research
+The verified [instruction step](crates/omega64lang-core/src/procedure.rs)
+pops the operation number and three arguments in stack order. It calls
+`replay_value` on the original three words. An invalid call returns zero
+without recording a row or flushing a full segment. For a valid call the
+[segment writer](crates/omega64lang-core/src/scalar_closure.rs) checks a
+full segment before advancing, keeps references to used operands in the
+current segment and passes older values as literals. A failed check retains
+the old segment. Each new row records the actual result. `eval` returns
+its reference and `valid` returns the literal one. A failed output push
+preserves the row. These contracts assume equal node and observation counts
+within the segment limit and a clear mixed flag on an empty segment.
+The host still supplies the decoded instructions, scalar expansions, timing
+and diagnostics. The complete execution, I/O, Rust semantics and rustc
+remain outside this proof. The research
 repository checks business results against independent goals. See the
 [module and limit table](README.zh-CN.md#自举) and
 [acceptance record](https://github.com/the-omega-institute/omega64lang/issues/21).

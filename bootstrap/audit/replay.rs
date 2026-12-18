@@ -195,7 +195,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary 01eba79406795606e79dda4f1a4277b50a266e0a1779c6a920b86538a40db72f 先由已证步骤处理文本和缓冲区。未接手的指令交原数据步骤，宿主累计扣费并翻译诊断。
+    // verus-boundary 4b94fa38c849d163826dc0fd1be702227d669426ddbc5ece54a1b8c32380b064 文本和缓冲区、显式 K5、其余数据步骤分别由已证入口执行。宿主累计计费并翻译诊断。
     fn step(
         &mut self,
         kind: Kind,
@@ -206,18 +206,21 @@ impl Interpreter<'_> {
         let mut left = self.fuel;
         let result = match buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left) {
             Some(out) => out.map_err(|e| data_error(e, buffer_error)),
-            None => data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
-                |args, count| match kind {
-                    Kind::Op(op) => self.operation(op, &args[..count]),
-                    _ => unreachable!("only remaining primitives call the host"),
-                }).map_err(|e| data_error(e, |message| message)),
+            None => match self.trace.explicit(kind, stack, prefix, &mut left) {
+                Some(out) => out.map_err(|e| data_error(e, |fault| self.trace.diagnostic(fault))),
+                None => data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
+                    |args, count| match kind {
+                        Kind::Op(op) => self.operation(op, &args[..count]),
+                        _ => unreachable!("only remaining primitives call the host"),
+                    }).map_err(|e| data_error(e, |message| message)),
+            },
         };
         self.stats.ticks += self.fuel - left;
         self.fuel = left;
         result
     }
 
-    // verus-boundary 375cae8780e6d2067b55d7b7b87bc8bf32fbcf6df9fa72e83b8a902a5a026b40 处理剩余的数值、显式 K5、丢弃、报错、文件暂存与模式读取。
+    // verus-boundary 9ef407f4eaf514e21b85e764f1cdd0ff625ec8accb0d153b776b1381a37a7cf1 处理剩余的数值、丢弃、报错、文件暂存与模式读取。
     fn operation(&mut self, op: usize, args: &[Word]) -> Result<Option<Word>> {
         let word = |slot: usize| args[slot].value;
         let out = match op {
@@ -233,9 +236,6 @@ impl Interpreter<'_> {
                 self.save(word(0), word(1))?;
                 return Ok(None);
             }
-            25 | 26 => self
-                .trace
-                .raw(op == 26, word(0), args[1], args[2], args[3])?,
             27 => literal(3),
             _ => return Err(format!("unknown primitive {op}")),
         };
@@ -433,6 +433,63 @@ mod buffer_regressions {
             assert_eq!(vm.fuel, 0, "op {op}");
             assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [99, 0]);
         }
+    }
+
+    #[test]
+    fn raw_calls_commit_the_record_before_paying_the_output_tick() {
+        for op in [25, 26] {
+            for (z, rows, invalid) in [(0, 1, 0), (1, 0, 1)] {
+                let mut vm = machine(5);
+                let caller = Word { value: 0, origin: Some((3, 2)) };
+                let mut stack = vec![caller, literal(22), literal(u64::MAX), literal(1), literal(z)];
+                let mut slots = [caller];
+                let out = vm.step(Kind::Op(op), 1, &mut slots, &mut stack);
+                assert_eq!(out, Err("tick limit exceeded".into()));
+                assert_eq!((vm.fuel, vm.stats.ticks), (0, 5));
+                assert_eq!(stack, [caller]);
+                assert_eq!(slots, [caller]);
+                let stats = vm.trace.finish().unwrap();
+                assert_eq!((stats.rows, stats.raw_invalid, stats.edges), (rows, invalid, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_raw_does_not_flush_a_full_faulty_segment() {
+        let mut vm = machine(12);
+        for i in 0..4096 {
+            vm.trace.row(22, [literal(2), literal(3), literal(0)], if i == 42 { 0 } else { 5 });
+        }
+        let mut stack = vec![literal(22), literal(1), literal(2), literal(3)];
+        vm.step(Kind::Op(26), 0, &mut [], &mut stack).unwrap();
+        assert_eq!(stack, [literal(0)]);
+        stack.extend([literal(22), literal(1), literal(2), literal(0)]);
+        let out = vm.step(Kind::Op(25), 1, &mut [], &mut stack);
+        assert_eq!(out, Err("scalar segment 1: Rule(42)".into()));
+        assert_eq!((vm.fuel, vm.stats.ticks), (1, 11));
+        assert_eq!(stack, [literal(0)]);
+        assert_eq!(vm.trace.finish().unwrap_err(), "scalar segment 1: Rule(42)");
+    }
+
+    #[test]
+    fn raw_rollover_rebases_values_and_only_eval_returns_an_edge() {
+        let mut vm = machine(18);
+        let mut old = literal(0);
+        for _ in 0..4096 {
+            old = vm.trace.row(22, [literal(0); 3], 0);
+        }
+        let mut stack = vec![literal(22), old, old, old];
+        vm.step(Kind::Op(25), 0, &mut [], &mut stack).unwrap();
+        let first = Word { value: 0, origin: Some((1, 0)) };
+        assert_eq!(stack, [first]);
+        stack.extend([literal(32), first, first, first]);
+        vm.step(Kind::Op(26), 1, &mut [], &mut stack).unwrap();
+        assert_eq!(stack, [first, literal(1)]);
+        stack.extend([literal(13), first, old, first]);
+        vm.step(Kind::Op(25), 2, &mut [], &mut stack).unwrap();
+        assert_eq!(stack[2].origin, Some((1, 2)));
+        let stats = vm.trace.finish().unwrap();
+        assert_eq!((stats.rows, stats.segments, stats.scalar_rows, stats.edges), (4099, 2, 4096, 3));
     }
 
     #[test]
