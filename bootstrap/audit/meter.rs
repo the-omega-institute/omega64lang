@@ -158,6 +158,8 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("sel_pair", &[]),
         ("sel_digits", &[4]),
         ("sel_column_tables", &[17]),
+        ("sel_logic_tables", &[4, 5]),
+        ("sel_column_kind", &[]),
         ("sel_row_name", &[]),
         ("sel_ok_board", &[65]),
         ("sel_error", &[]),
@@ -227,6 +229,50 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         )
     );
     println!("source byte {per_byte}, physical line {per_line}, row {per_row}, fixed {fixed}");
+}
+
+#[test]
+fn columns_bind_resolved_operands_and_keep_the_source_stem() {
+    let compiler = Meter::new();
+    let start = compiler.functions.last().unwrap().pos;
+    // Reuse the self replay's two in-memory output slots for the specimen.
+    let source = format!(
+        "{}fn main | rows spec proof : @plus 10 0 0\nplus 12 0 0\n\
+         and $0 $1 0\nor $0 $1 0\nxor $0 $1 0\nmeet 10 12 0\n@ op_names parse >rows \
+         rows sel_arithmetic_graph not if `column graph rejected` fail end \
+         buf >spec buf >proof rows spec proof sel_column_proofs drop \
+         `program.rs` spec save `program.nodes` proof save 0 ;\n",
+        &COMPILER[..start]
+    );
+    let meter = Meter::parse(&source);
+    let run = super::replay::replay(&meter.functions, source.as_bytes(), COMPILER_FUEL as usize)
+        .unwrap();
+    let spec = std::str::from_utf8(&run.files["program.rs"]).unwrap();
+    let proof = std::str::from_utf8(&run.files["program.nodes"]).unwrap();
+    let hyp = format!("$ board{} $", " ok".repeat(64));
+    let specs: Vec<_> = spec.lines().collect();
+    let proofs: Vec<_> = proof.lines().collect();
+    assert_eq!((specs.len(), proofs.len()), (12, 12));
+    for (row, stem, family, result) in [
+        (2, "row2op25ref3x0y1z0", "meet", 8u64),
+        (3, "row3op26ref3x0y1z0", "union", 14),
+        (4, "row4op27ref3x0y1z0", "xor", 6),
+        (5, "row5op21ref0x10y12z0", "meet", 8),
+    ] {
+        let mut goal = "$ board".to_owned();
+        for bit in 0..64 {
+            let x = (10u64 >> bit) & 1;
+            let y = (12u64 >> bit) & 1;
+            let args = if result >> bit & 1 == 0 { "ok bad" } else { "bad ok" };
+            goal.push_str(&format!(" ( {family}{x}{y} {args} )"));
+        }
+        goal.push_str(" $");
+        for (index, suffix) in ["witness", "sound"].into_iter().enumerate() {
+            let at = 2 * row + index;
+            assert_eq!(specs[at], format!("theorem {stem}_{suffix}: {hyp} > {goal};"));
+            assert_eq!(proofs[at], format!("pub theorem {stem}_{suffix} (h: {hyp}): {goal} = 'h;"));
+        }
+    }
 }
 
 fn machine_cost(meter: &Meter<'_>) -> u64 {

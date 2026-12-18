@@ -842,7 +842,8 @@ fn sel_arithmetic_graph rows | at op :
   loop
     at rows len eq if 1 return end
     rows at get >op
-    op 22 eq op 24 eq or op 32 eq or not if 0 return end
+    # Bits 21, 22, 24, 25, 26, 27 and 32 select the column opcodes.
+    4552916992 op shr 1 meet not if 0 return end
     at 11 plus >at
   end 0
 ;
@@ -857,7 +858,7 @@ fn sel_ok_board | hyp i atom :
 ;
 
 # Construct each of the eight input triples once for add and once for sub.
-# The flag selected at one column indexes the next column's triple.
+# Each entry records its result bit and the flag entering the next column.
 fn sel_column_tables sums pairs flags | i kind a b carry parity bit next
     digits witness sound arguments :
   buf >arguments
@@ -879,25 +880,61 @@ fn sel_column_tables sums pairs flags | i kind a b carry parity bit next
     ` ( sum` >witness witness digits cat
     witness bit ` ok bad )` ` bad ok )` sel_pair drop
     sound digits cat sound arguments bit 2 times next plus get cat
-    sums witness push pairs sound push flags next push
+    sums witness push pairs sound push flags bit 1 shl next or push
     i 1 plus >i
   end 0
 ;
 
+fn sel_logic_tables sums pairs flags | family i a b value digits form name :
+  # Four pairs per family. Store each twice so both table types have
+  # the same index layout, with the low bit reserved for carry or borrow.
+  buf >digits
+  loop
+    family 3 eq if break end
+    family 0 eq if ` ( meet` >name else
+      family 1 eq if ` ( union` >name else ` ( xor` >name end
+    end
+    0 >i
+    loop
+      i 4 eq if break end
+      i 1 shr >a i 1 meet >b
+      family 0 eq if a b meet >value else
+        family 1 eq if a b or >value else a b xor >value end
+      end
+      digits 0 cut digits i 2 sel_digits drop
+      buf >form form name cat form digits cat
+      form value ` ok bad )` ` bad ok )` sel_pair drop
+      sums form push sums form push pairs form push pairs form push
+      flags value 1 shl push flags value 1 shl push
+      i 1 plus >i
+    end
+    family 1 plus >family
+  end 0
+;
+
+fn sel_column_kind op | :
+  op 22 eq if 0 return end
+  op 24 eq op 32 eq or if 8 return end
+  op 26 eq if 24 return end
+  op 27 eq if 32 return end
+  16
+;
+
 # The receiver resolves each edge from earlier checked rows independently.
-fn sel_column_proofs rows spec proof | at row op x y w carry k kind name stem hyp
+fn sel_column_proofs rows spec proof | at row op x y w carry k kind cell name stem hyp
     witness sound sums pairs flags out board close first second term :
   sel_ok_board >hyp
   buf >name buf >witness buf >sound
   buf >sums buf >pairs buf >flags
   sums pairs flags sel_column_tables drop
+  sums pairs flags sel_logic_tables drop
   `$ board` >board ` $` >close `_witness` >first `_sound` >second `'h;` >term
   loop
     at rows len eq if break end
     rows at get >op
     rows at 5 plus get >x rows at 6 plus get >y
     op 32 eq if x >y 0 >x end
-    op 22 eq not 3 shl >kind
+    op sel_column_kind >kind
     rows at 8 plus get >out
     witness 0 cut sound 0 cut
     witness board cat sound board cat
@@ -905,11 +942,12 @@ fn sel_column_proofs rows spec proof | at row op x y w carry k kind name stem hy
     loop
       w 64 eq if break end
       x w sel_bit 2 shl y w sel_bit 1 shl or carry or kind or >k
-      x y xor out xor w sel_bit carry eq not if
-        `arithmetic column disagrees on line ` rows at 10 plus get sel_error drop
+      flags k get >cell
+      out w sel_bit cell 1 shr eq not if
+        `column result disagrees on line ` rows at 10 plus get sel_error drop
       end
       witness sums k get cat sound pairs k get cat
-      flags k get >carry w 1 plus >w
+      cell 1 meet >carry w 1 plus >w
     end
     witness close cat sound close cat
     name rows row sel_row_name drop name len >stem

@@ -23,8 +23,8 @@ use crate::native_k5::{divisions, Goal};
 // bootstrap/audit/meter.rs derives these costs from the compiler instructions.
 pub const FUEL_PER_SOURCE_BYTE: u64 = 433;
 pub const FUEL_PER_PHYSICAL_LINE: u64 = 204;
-pub const FUEL_PER_ROW: u64 = 29_255;
-pub const FUEL_FIXED: u64 = 155_592;
+pub const FUEL_PER_ROW: u64 = 29_240;
+pub const FUEL_FIXED: u64 = 155_577;
 pub const MACHINE_FUEL_BOUND: u64 = 13_517_623;
 pub const COMPILER_FUEL: u64 = 500_000_000;
 
@@ -190,7 +190,7 @@ fn scan_fields(source: &[u8], start: usize, end: usize) -> FieldVisits {
         visits.line_end == source.len() + final_eof_visit(source@),
         visits.line_end <= source.len() + visits.lines,
         forall |rows: nat| rows <= 4096 ==>
-            #[trigger] ordinary_fuel(source.len() as nat, visits.lines as nat, rows) <= 469972738,
+            #[trigger] ordinary_fuel(source.len() as nat, visits.lines as nat, rows) <= 469911283,
 ))]
 pub fn ordinary_front_line_visits(source: &[u8]) -> FrontLineVisits {
     let len = source.len();
@@ -249,7 +249,7 @@ pub fn ordinary_front_line_visits(source: &[u8]) -> FrontLineVisits {
     proof! {
         assert(cursor == len + final_eof_visit(source@));
         assert forall |rows: nat| rows <= 4096 implies
-            #[trigger] ordinary_fuel(len as nat, lines as nat, rows) <= 469972738 by {
+            #[trigger] ordinary_fuel(len as nat, lines as nat, rows) <= 469911283 by {
             ordinary_fuel_fits(len as nat, lines as nat, rows);
         }
     }
@@ -658,8 +658,8 @@ pub proof fn ordinary_fuel_fits(source: nat, lines: nat, rows: nat)
         lines <= source <= 524288,
         rows <= 4096,
     ensures
-        ordinary_fuel(source, lines, rows) <= 469972738,
-        COMPILER_FUEL - ordinary_fuel(source, lines, rows) >= 30027262,
+        ordinary_fuel(source, lines, rows) <= 469911283,
+        COMPILER_FUEL - ordinary_fuel(source, lines, rows) >= 30088717,
 {
 }
 
@@ -711,7 +711,7 @@ pub proof fn ordinary_publication_bound(
             let result = publication_probe(remaining, collisions);
             result.0 <= 500000001
                 && (collisions <= remaining <==> result.2)
-                && (collisions <= 30027262 ==> result.2)
+                && (collisions <= 30088717 ==> result.2)
         }),
 {
     ordinary_fuel_fits(source, lines, rows);

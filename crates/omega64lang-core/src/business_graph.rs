@@ -351,6 +351,21 @@ pub proof fn arithmetic_meaning(g: Goal)
     reveal(meaning);
 }
 
+/// Lift a receiver's bitwise result into the row's word-level relation.
+pub proof fn bitwise_meaning(g: Goal)
+    requires
+        g.z == 0,
+        match g.op {
+            21 | 25 => g.out == (g.x & g.y),
+            26 => g.out == (g.x | g.y),
+            27 => g.out == (g.x ^ g.y),
+            _ => false,
+        },
+    ensures meaning(g),
+{
+    reveal(meaning);
+}
+
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
     &&& 0 < nodes.len() <= 4096
     &&& goals.len() == nodes.len()
