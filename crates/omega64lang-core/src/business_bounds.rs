@@ -1,4 +1,4 @@
-//! Resource bounds for the ordinary business graph renderer.
+//! Resource bounds for the shared business graph renderer.
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::{
     lemma_div_by_self, lemma_div_is_ordered, lemma_fundamental_div_mod, lemma_mod_bound,
@@ -27,6 +27,7 @@ pub const FUEL_PER_ROW: u64 = 29_240;
 pub const FUEL_FIXED: u64 = 155_577;
 pub const MACHINE_FUEL_BOUND: u64 = 13_517_623;
 pub const COMPILER_FUEL: u64 = 500_000_000;
+pub const ORDERED_SCAN_FUEL_BOUND: u64 = 4_500_000;
 
 pub struct FrontLineVisits {
     pub lines: usize,
@@ -545,16 +546,18 @@ pub proof fn ordinary_body_bound(rows: Seq<Statement>, names: Seq<Seq<u8>>)
     entries_bound(rows, names, rows.len());
 }
 
-// render.o64::term writes two opening bytes, 64 groups, then "nil )"
-// and 64 closing pairs. conditional writes four normal terms in obs.
-pub open spec fn term_bound(paired: bool) -> int {
-    if paired { 2int + 64 * 6 + 5 + 64 * 2 } else { 2int + 64 * 5 + 5 + 64 * 2 }
-}
-
-pub open spec fn conditional_row_bound(proof_file: bool) -> int {
-    let obs = 10 + 4 * term_bound(false) + 4;
-    let frame: int = if proof_file { 15int + 4 + 5 + 5 + 9 } else { 11int + 4 + 2 + 5 + 4 };
-    frame + 2 * obs + term_bound(false) + term_bound(true)
+// selectors.o64 emits one witness and one sound theorem in each file.
+// Each title has at most 86 bytes including the suffix. Every board has
+// 9 bytes of framing and 64 columns. Arithmetic takes at most 18 witness
+// and 26 sound bytes per column. Each logic column takes at most 19 bytes
+// in each theorem, so the same combined bound applies.
+pub open spec fn column_row_bound() -> int {
+    let hyp = 9int + 64 * 3;
+    let witness = 9int + 64 * 18;
+    let sound = 9int + 64 * 26;
+    let spec_frame = 8int + 2 + 3 + 2;
+    let proof_frame = 12int + 5 + 3 + 3 + 4;
+    2 * (spec_frame + proof_frame + 2 * (86 + hyp) + witness + sound)
 }
 
 // program.nodes has four short fields, refs, seven word fields, eleven
@@ -562,9 +565,7 @@ pub open spec fn conditional_row_bound(proof_file: bool) -> int {
 pub open spec fn node_row_bound() -> int { 4int + 6 + 9 + 8 + 1 + 7 * 20 + 11 + 1 }
 
 pub open spec fn ordinary_package_bound(rows: nat, table: nat, runtime: nat) -> int {
-    2 * table + runtime + 13 + 16
-        + rows * (conditional_row_bound(false) + conditional_row_bound(true)
-            + 110 + node_row_bound() + 2048 + 48)
+    2 * table + runtime + 13 + rows * (column_row_bound() + 110 + node_row_bound() + 2048)
 }
 
 pub open spec fn clocks_wire_bytes(goals: Seq<Goal>, count: nat) -> nat
@@ -596,19 +597,17 @@ pub proof fn clocks_wire_bound(goals: Seq<Goal>, count: nat)
 pub proof fn ordinary_package_fits(rows: nat, table: nat, runtime: nat)
     requires rows <= 4096, table <= 524288, runtime <= 32768,
     ensures
-        conditional_row_bound(false) == 4668,
-        conditional_row_bound(true) == 4680,
+        column_row_bound() == 6900,
         node_row_bound() == 180,
-        ordinary_package_bound(rows, table, runtime) <= 49143837,
+        ordinary_package_bound(rows, table, runtime) <= 38920205,
         ordinary_package_bound(rows, table, runtime) < 50331648,
 {
-    assert(conditional_row_bound(false) + conditional_row_bound(true)
-        + 110 + node_row_bound() + 2048 + 48 == 11734);
+    assert(column_row_bound() + 110 + node_row_bound() + 2048 == 9238);
     assert(ordinary_package_bound(rows, table, runtime)
-        == 2 * table + runtime + 29 + 11734 * rows);
+        == 2 * table + runtime + 13 + 9238 * rows);
 }
 
-/// Debit of the five files under the field and framing counts of render.o64.
+/// Debit of the four files under the field and framing counts of render.o64.
 pub proof fn ordinary_artifact_debit(
     rows: Seq<Statement>, names: Seq<Seq<u8>>, goals: Seq<Goal>,
     table: nat, runtime: nat,
@@ -619,25 +618,64 @@ pub proof fn ordinary_artifact_debit(
         table <= 524288,
         runtime <= 32768,
     ensures
-        2 * table + runtime + statement_body(rows, names).len() + 16
-            + rows.len() * (conditional_row_bound(false) + conditional_row_bound(true)
-                + node_row_bound() + 48)
+        2 * table + runtime + statement_body(rows, names).len()
+            + rows.len() * (column_row_bound() + node_row_bound())
             + clocks_wire_bytes(goals, goals.len()) < 50331648,
 {
     ordinary_body_bound(rows, names);
     clocks_wire_bound(goals, goals.len());
     ordinary_package_fits(rows.len(), table, runtime);
     let count = rows.len() as int;
-    assert(conditional_row_bound(false) + conditional_row_bound(true) + node_row_bound() + 48
-        == 9576);
+    assert(column_row_bound() + node_row_bound() == 7080);
     assert(ordinary_package_bound(rows.len(), table, runtime)
-        == 2 * table + runtime + 29 + 11734 * count);
+        == 2 * table + runtime + 13 + 9238 * count);
 }
+
+/// Each step emits a hit and a step. A successful halt emits at least
+/// one more hit. At each 128-step boundary the next part starts afresh.
+pub proof fn ordered_parts_fit(rows: nat, steps: nat)
+    requires 2 * steps + 1 <= rows <= 4096,
+    ensures steps / 128 + 1 <= 16,
+{}
+
+/// Ordered parts have no clock suffix. Each reconstructed source row
+/// is at most 69 bytes and each index record is at most 80 bytes.
+pub open spec fn ordered_package_bound(rows: nat, parts: nat, runtime: nat) -> int {
+    (2 * 25993 + runtime + 13 + 80) * parts
+        + rows * (column_row_bound() + node_row_bound() + 110 + 69)
+}
+
+pub proof fn ordered_package_fits(rows: nat, parts: nat, runtime: nat)
+    requires rows <= 4096, parts <= 16, runtime <= 32768,
+    ensures
+        ordered_package_bound(rows, parts, runtime) <= 31090416,
+        ordered_package_bound(rows, parts, runtime) < 50331648,
+        5 * parts + 1 <= 4096,
+{
+    let overhead = 2 * 25993int + runtime as int + 13 + 80;
+    lemma_mul_inequality(overhead, 84847, parts as int);
+    assert(overhead * parts <= 84847 * parts);
+    assert(column_row_bound() + node_row_bound() + 110 + 69 == 7259);
+}
+
+pub open spec fn ordered_fuel(input_bytes: nat, rows: nat, parts: nat) -> int {
+    FUEL_FIXED as int * parts
+        + FUEL_PER_SOURCE_BYTE as int * (input_bytes + 69 * rows)
+        + FUEL_PER_PHYSICAL_LINE as int * (4097 + rows)
+        + FUEL_PER_ROW as int * rows
+        + MACHINE_FUEL_BOUND as int + ORDERED_SCAN_FUEL_BOUND as int
+}
+
+pub proof fn ordered_fuel_fits(input_bytes: nat, rows: nat, parts: nat)
+    requires input_bytes <= 524288, rows <= 4096, parts <= 16,
+    ensures ordered_fuel(input_bytes, rows, parts) <= 491338163,
+        ordered_fuel(input_bytes, rows, parts) < COMPILER_FUEL,
+{}
 
 /// On a successful parse, fields_of allocates one buffer per physical line
 /// and four slices per row. The other input-dependent handle counts are
-/// seven for parse_row, up to seven for rust_row, and 11 + 12 for conditional.
-/// Fixed runtime, opcode table and output setup belong to fixed_handles.
+/// seven for parse_row and up to seven for rust_row. The remaining
+/// per-row allowance covers the literals used by the column renderer.
 pub proof fn ordinary_handles_fit(
     source_bytes: nat, lines: nat, rows: nat, fixed_handles: nat,
 )
@@ -719,23 +757,22 @@ pub proof fn ordinary_publication_bound(
 }
 
 /// The debit counts source and field copies, table and stream copies,
-/// the live output buffers, and two recycled observation buffers.
+/// the live output buffers, and two recycled column boards.
 /// All other fixed charges are explicit. Queued file bytes have a
 /// separate output quota in runtime.o64::save_file.
 pub open spec fn ordinary_peak_charge(
     source: nat, table: nat, rows: nat, runtime: nat, fixed: nat,
 ) -> int {
-    16 * (source as int) + 10 * (table as int) + 8 * (runtime as int + 13 + 16)
-        + 2 * 1834 * 8 + (fixed as int) + (rows as int) * ordinary_row_charge()
+    16 * (source as int) + 10 * (table as int) + 8 * (2 * runtime as int + 13)
+        + 2 * 1673 * 8 + (fixed as int) + (rows as int) * ordinary_row_charge()
 }
 
 pub open spec fn ordinary_row_charge() -> int {
     let parse_row: int = 1128;
     let rust_literals: int = 208;
-    let conditional_literals: int = 784;
-    let word_artifacts = 8 * (110 + node_row_bound() + 2048 + 48);
-    let stream_artifacts = conditional_row_bound(false) + conditional_row_bound(true);
-    parse_row + rust_literals + conditional_literals + word_artifacts + stream_artifacts
+    let column_literals: int = 784;
+    let word_artifacts = 8 * (110 + node_row_bound() + 2048);
+    parse_row + rust_literals + column_literals + word_artifacts + column_row_bound()
 }
 
 pub open spec fn ordinary_gross_charge(
@@ -751,18 +788,17 @@ pub proof fn ordinary_memory_fits(
         source <= 524288, table <= 524288, rows <= 4096,
         runtime <= 32768, fixed <= 8388608,
     ensures
-        ordinary_peak_charge(source, table, rows, runtime, fixed) <= 147469192,
+        ordinary_peak_charge(source, table, rows, runtime, fixed) <= 136128760,
         ordinary_peak_charge(source, table, rows, runtime, fixed) < 256000000,
-        ordinary_gross_charge(source, table, rows, runtime, fixed) <= 267662216,
+        ordinary_gross_charge(source, table, rows, runtime, fixed) <= 256321784,
 {
     assert(node_row_bound() == 180);
-    assert(conditional_row_bound(false) + conditional_row_bound(true) == 9348);
-    assert(ordinary_row_charge() == 30556);
-    assert((rows as int) * ordinary_row_charge() == 30556 * (rows as int));
+    assert(column_row_bound() == 6900);
+    assert(ordinary_row_charge() == 27724);
+    assert((rows as int) * ordinary_row_charge() == 27724 * (rows as int));
     assert(ordinary_peak_charge(source, table, rows, runtime, fixed)
-        == 16 * (source as int) + 10 * (table as int) + 8 * (runtime as int)
-            + 29576 + (fixed as int) + 30556 * (rows as int));
-    assert(ordinary_peak_charge(source, table, rows, runtime, fixed) <= 147469192);
+        == 16 * (source as int) + 10 * (table as int) + 16 * (runtime as int)
+            + 26872 + (fixed as int) + 27724 * (rows as int));
 }
 
 } // verus!
