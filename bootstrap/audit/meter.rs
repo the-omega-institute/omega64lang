@@ -441,6 +441,50 @@ fn field_columns_keep_both_transformed_inputs_and_source_stems() {
     }
 }
 
+#[test]
+fn count_columns_keep_split_operands_and_carry_or_borrow() {
+    let (spec, proof) = replay_columns(concat!(
+        "transpose 18446744073709551615 0 0\n",
+        "count $0 0 0\n",
+        "eyes 0x03ffffffffffffff 0 0\n",
+        "cell 7 0 0\n",
+        "shell $3 0 0\n",
+    ));
+    let specs: Vec<_> = spec.lines().collect();
+    let proofs: Vec<_> = proof.lines().collect();
+    assert_eq!((specs.len(), proofs.len()), (10, 10));
+    let hyp = format!("$ board{} $", " ok".repeat(64));
+    for (row, stem, family, x, y) in [
+        (1, "row1op4ref1x0y0z0", "add", 1u64, 63u64),
+        (2, "row2op6ref0x288230376151711743y0z0", "sub", 30, 29),
+        (4, "row4op17ref1x3y0z0", "add", 1, 2),
+    ] {
+        let mut witness = "$ board".to_owned();
+        let mut sound = "$ board".to_owned();
+        let mut flag = 0;
+        for i in 0..64 {
+            let a = ((x >> i) & 1) as i64;
+            let b = ((y >> i) & 1) as i64;
+            let column = if family == "add" { a + b + flag } else { a - b - flag };
+            let bit = column.rem_euclid(2);
+            let next = i64::from(if family == "add" { column >= 2 } else { column < 0 });
+            let w = ["ok bad", "bad ok"][bit as usize];
+            let s = ["ok bad bad bad", "bad ok bad bad", "bad bad ok bad", "bad bad bad ok"]
+                [(2 * bit + next) as usize];
+            witness.push_str(&format!(" ( sum{a}{b}{flag} {w} )"));
+            sound.push_str(&format!(" ( {family}{a}{b}{flag} {s} )"));
+            flag = next;
+        }
+        assert_eq!(flag, 0);
+        for (index, (suffix, mut goal)) in [("witness", witness), ("sound", sound)].into_iter().enumerate() {
+            goal.push_str(" $");
+            let at = 2 * row + index;
+            assert_eq!(specs[at], format!("theorem {stem}_{suffix}: {hyp} > {goal};"));
+            assert_eq!(proofs[at], format!("pub theorem {stem}_{suffix} (h: {hyp}): {goal} = 'h;"));
+        }
+    }
+}
+
 fn machine_cost(meter: &Meter<'_>) -> u64 {
     let source = &meter.functions[meter.indices["machine_source"]].code;
     let [literal, exit] = source.as_slice() else {

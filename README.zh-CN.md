@@ -73,7 +73,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 ## 按列证明
 
 用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0)
-编译只含 `pinch`、`coherence`、`transpose`、`zoom`、`plane`、`cell`、`conj`、`no11`、`shadow`、`plus`、`minus`、`neg`、`meet`、`and`、`or`、`xor`、`shl`、`shr` 的程序。普通入口和 `--selectors` 都走这条路径。
+编译只含 `pinch`、`coherence`、`transpose`、`count`、`zoom`、`eyes`、`plane`、`cell`、`shell`、`conj`、`no11`、`shadow`、`plus`、`minus`、`neg`、`meet`、`and`、`or`、`xor`、`shl`、`shr` 的程序。普通入口和 `--selectors` 都走这条路径。
 输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
 用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
 
@@ -88,6 +88,9 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 `x | (x << 3)` 和 `y << 3`、`x` 和 `x >> 3`、以及
 `(x & 0xf000000000000000) | ((x & 0x003fffffffffffff) << 6)` 和 `0x8000000000000000 | y`。
 `shadow` 的两条定理使用相同的 `meet` 板式，第一位是源位，第二位取自掩码 `0x0e38e38e38e38e38`。
+`count` 和 `shell` 的列将 `w` 的最低位与 `w >> 1` 的置位数相加，
+其中 `count` 的 `w` 是 `x`，`shell` 的 `w` 是 `x >> 3`。
+`eyes` 的列用 30 减去 `(x | (x >> 1)) & 0x0555555555555555` 的置位数。
 定理名保留前行引用的原始序号。
 
 编译器仅按长度排除明显错误的前缀。接收方须用独立选定的创世规格核对完整前缀和 MM0B，

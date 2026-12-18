@@ -83,8 +83,8 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 
 ## Column proofs
 
-For a program containing only `pinch`, `coherence`, `transpose`, `zoom`,
-`plane`, `cell`, `conj`, `no11`, `shadow`, `plus`, `minus`, `neg`, `meet`,
+For a program containing only `pinch`, `coherence`, `transpose`, `count`,
+`zoom`, `eyes`, `plane`, `cell`, `shell`, `conj`, `no11`, `shadow`, `plus`, `minus`, `neg`, `meet`,
 `and`, `or`, `xor`, `shl` and `shr`, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
 [64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0).
@@ -118,6 +118,10 @@ The two `xor` inputs are `x | (x << 3)` and `y << 3` for `cell`, `x` and
 `(x & 0xf000000000000000) | ((x & 0x003fffffffffffff) << 6)` and
 `0x8000000000000000 | y` for `zoom`. A `shadow` column uses `meet`
 with the source bit first and the bit of `0x0e38e38e38e38e38` second.
+The `count` and `shell` columns add the low bit of `w` to the population
+count of `w >> 1`. The word `w` is `x` for `count` and `x >> 3` for
+`shell`. The `eyes` columns subtract the population count of
+`(x | (x >> 1)) & 0x0555555555555555` from 30.
 References keep the source row number in the theorem stem.
 
 The compiler's prefix length check only catches size mismatches. Verify the

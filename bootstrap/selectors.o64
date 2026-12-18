@@ -842,8 +842,8 @@ fn sel_arithmetic_graph rows | at op :
   loop
     at rows len eq if 1 return end
     rows at get >op
-    # Bits 1 through 3, 5, 15, 16, 18 through 22, 24 through 29 and 32.
-    5360156718 op shr 1 meet not if 0 return end
+    # Bits 1 through 6, 15 through 22, 24 through 29 and 32.
+    5360287870 op shr 1 meet not if 0 return end
     at 11 plus >at
   end 0
 ;
@@ -913,8 +913,8 @@ fn sel_logic_tables sums pairs flags | family i a b value digits form name :
 ;
 
 fn sel_column_kind op | :
-  op 22 eq if 0 return end
-  op 24 eq op 32 eq or if 8 return end
+  op 4 eq op 17 eq or op 22 eq or if 0 return end
+  op 6 eq op 24 eq or op 32 eq or if 8 return end
   op 26 eq if 24 return end
   op 5 eq op 16 eq or op 18 eq or op 27 eq or if 32 return end
   16
@@ -987,6 +987,17 @@ fn sel_column_proofs rows spec proof | at row op x y lower axes no11_low no11_hi
     op 5 eq if
       x 17293822569102704640 meet x 18014398509481983 meet 6 shl or >x
       9223372036854775808 y or >y
+    end
+    # The count opcode calls m_count. Derive each right operand from
+    # the resolved input before the column result is compared to the row.
+    op 6 eq if
+      4 x x 1 shr or 384307168202282325 meet 0 0 eval >y
+      30 >x
+    end
+    op 17 eq if x 3 shr >x end
+    op 4 eq op 17 eq or if
+      4 x 1 shr 0 0 eval >y
+      x 1 meet >x
     end
     op 15 eq if
       x y axes 0 3 sel_plane_part >lower
