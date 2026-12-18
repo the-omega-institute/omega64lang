@@ -42,9 +42,18 @@ the old segment. Each new row records the actual result. `eval` returns
 its reference and `valid` returns the literal one. A failed output push
 preserves the row. These contracts assume equal node and observation counts
 within the segment limit and a clear mixed flag on an empty segment.
-The host still supplies the decoded instructions, scalar expansions, timing
-and diagnostics. The complete execution, I/O, Rust semantics and rustc
-remain outside this proof. The research
+The [scalar writer](crates/omega64lang-core/src/scalar_closure/expansion.rs)
+reserves the entire expansion before checking the arithmetic domain. Ordinary
+operations use one row, wide shifts two, conditions three, equality five and
+unsigned comparison eight. A failed seal retains the old segment. A successful
+seal still counts if division by zero then prevents the write. The proof binds
+each row, operand and reference, the result and the edge count. It preserves
+closure given a closed or empty segment and words from literals, earlier
+segments or matching rows of the current segment. It also preserves the
+validity of existing word sources. The host still supplies the decoded
+instructions and operands, timing and diagnostics. Timing for a rollover
+includes the expansion. Full execution and provenance across calls, I/O,
+Rust semantics and rustc remain outside this proof. The research
 repository checks business results against independent goals. See the
 [module and limit table](README.zh-CN.md#自举) and
 [acceptance record](https://github.com/the-omega-institute/omega64lang/issues/21).

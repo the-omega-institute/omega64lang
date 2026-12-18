@@ -1,5 +1,6 @@
 //! Independent closure of replay and business observations.
 mod relations;
+pub mod expansion;
 
 use alloc::vec::Vec;
 use crate::audit_rules::K5_ROWS;
