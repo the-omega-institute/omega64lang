@@ -125,7 +125,7 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-// verus-boundary 3d9a9de8b70eefad608ca1dd242953fd2b4320d59e5f3d02f743312d4c9224ef 读取有界自举输入和产物，调用重放并报告统计和单调时钟耗时。
+// verus-boundary d1a4aa9825edbe4ef699a13340f3acbe8a24d0818c77522d8b740e46bf6aba46 读取有界自举输入和产物，调用重放并报告统计和单调时钟耗时。
 fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
     let started = Instant::now();
     let input = read(input, source::SOURCE_LIMIT)?;
@@ -145,7 +145,7 @@ fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
         stats.instructions, stats.ticks, stats.peak_calls, stats.peak_stack, stats.peak_combined, stats.peak_cells, stats.charged_cells, stats.buffers
     );
     println!(
-        "closure: {} checked rows, {} segments, peak {} rows/segment, {} in-segment references, {} invalid raw calls, {} scalar rows in {} segments, {} frozen K5 rows in {} segments; closure checks {:?}, total {:?}",
+        "closure: {} checked rows, {} segments, peak {} rows/segment, {} in-segment references, {} invalid raw calls, {} scalar rows in {} segments, {} mixed rows in {} segments; closure checks {:?}, total {:?}",
         k5.rows, k5.segments, k5.peak_rows, k5.edges, k5.raw_invalid,
         k5.scalar_rows, k5.scalar_segments, k5.rows - k5.scalar_rows, k5.segments - k5.scalar_segments,
         k5.elapsed, started.elapsed()
@@ -153,7 +153,7 @@ fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-// verus-boundary 7195084cf59f1af3622b889c28ba3613b09ec75061aca5b842b184f05a7c0fd6 读取四份有界文件，将字节传给独立业务审计并报告成功。
+// verus-boundary f71e05235168d72553e90989bd6d5d3fea29b135c20983b7c3860f91f54ffdbc 读取四份有界文件，将字节传给独立业务审计并报告成功。
 fn run_business(source: &Path, goal: &Path, rust: &Path, trusted: &Path) -> Result<(), String> {
     let source = read(source, source::SOURCE_LIMIT)?;
     let goal = read(goal, source::SOURCE_LIMIT)?;
@@ -162,7 +162,7 @@ fn run_business(source: &Path, goal: &Path, rust: &Path, trusted: &Path) -> Resu
         .map_err(|_| "reference program is unreadable or exceeds 16 MiB")?;
     let prefix = business::check_business(&source, &goal, &rust, &trusted)?;
     business::audit_runtime(prefix)?;
-    println!("business structural audit and K5 goal check OK. All 33 word operations bound to Verus source. External print excluded.");
+    println!("business structural audit and goal closure OK. All 33 word operations bound to Verus source. External print excluded.");
     Ok(())
 }
 

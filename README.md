@@ -23,10 +23,10 @@ operands and previous outputs, using the same .o64 word definitions.
 
 The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output
-byte including the runtime. The verified scalar closure checks replay segments
-with opcodes 21 through 32 against the word relations, using the original
-operand slots and segment-local references. Replay segments with explicit
-business calls and business audits use the frozen checker. Control,
+byte including the runtime. The verified closure checks scalar and mixed
+segments against the word relations, using the original operand slots and
+segment-local references. Explicit `eval` and `valid` replay calls still
+take their initial domain decision and candidate value from frozen K5. Control,
 allocation, I/O, Rust semantics and rustc remain external. The research
 repository checks business results against independent goals. See the
 [module and limit table](README.zh-CN.md#自举) and
@@ -47,8 +47,10 @@ re-encoder remain reviewed Rust. The division proof relates the checked
 word operations to all four generated division branches for every u64 input.
 The audit checks the complete Rust file, including row indices, original
 operand references, lexical form, entry and end. It checks resolved observations
-against the frozen word rules, referenced layouts and the Verus-verified
-division evaluator. The auditor also reconstructs the runtime from the
+against the word rules, referenced layouts and the Verus-verified division
+evaluator. The independently verified closure consumes the receiver's original
+rows and observations. The syntax parser still comes from the pinned kernel.
+The auditor also reconstructs the runtime from the
 [registered Verus module](crates/omega64lang-core/src/native_proof.rs).
 A shared edit to the reference and candidate cannot change this second input.
 The module retains the emitted code and inserts specifications and proofs.
@@ -63,7 +65,7 @@ omega64mm0 0.1.0. The K5 relation for resolved operands has no reference flags.
 The independent graph check retains the actual flags and original references.
 A failed guard reaches the Rust assertion before evaluation. The mathematical
 [division relation](crates/omega64lang-core/src/division_proof.rs) distinguishes
-positive and ordinary remainders. After the frozen K5 check, the receiver
+positive and ordinary remainders. After closure checking, the receiver
 [rechecks the projected graph](crates/omega64lang-core/src/business_graph.rs)
 using the emitted arity, guard and evaluation functions. The check accepts
 exactly closed graphs, including the reference bits on unused slots, and

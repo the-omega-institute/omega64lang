@@ -1,4 +1,6 @@
-//! Independent word-level closure for the scalar segments of bootstrap replay.
+//! Independent closure of replay and business observations.
+mod relations;
+
 use crate::audit_rules::K5_ROWS;
 use crate::business_graph::{matches_operand, Observation, RawNode};
 #[cfg(verus_keep_ghost)]
@@ -36,16 +38,32 @@ pub open spec fn trace_operand(segment: usize, value: u64, origin: Option<(usize
 }
 
 pub open spec fn scalar_row(nodes: Seq<RawNode>, goals: Seq<Observation>, i: int) -> bool {
-    scalar(nodes[i].op) && closed_row(nodes, goals, i)
+    accepted_row(nodes, goals, i, true)
 }
 
 pub open spec fn established(nodes: Seq<RawNode>, goals: Seq<Observation>) -> bool {
+    established_for(nodes, goals, true)
+}
+
+pub open spec fn accepted_row(
+    nodes: Seq<RawNode>, goals: Seq<Observation>, i: int, scalar_only: bool,
+) -> bool {
+    (!scalar_only || scalar(nodes[i].op)) && closed_row(nodes, goals, i)
+}
+
+pub open spec fn established_for(nodes: Seq<RawNode>, goals: Seq<Observation>, scalar_only: bool) -> bool {
     &&& 0 < nodes.len() <= K5_ROWS
     &&& nodes.len() == goals.len()
-    &&& forall |i: int| 0 <= i < nodes.len() ==> #[trigger] scalar_row(nodes, goals, i)
+    &&& forall |i: int| 0 <= i < nodes.len() ==> #[trigger] accepted_row(nodes, goals, i, scalar_only)
 }
 
 pub open spec fn row_failure(nodes: Seq<RawNode>, goals: Seq<Observation>, i: usize) -> Option<Failure> {
+    row_failure_for(nodes, goals, i, true)
+}
+
+pub open spec fn row_failure_for(
+    nodes: Seq<RawNode>, goals: Seq<Observation>, i: usize, scalar_only: bool,
+) -> Option<Failure> {
     let j = i as int;
     let n = nodes[j];
     let g = goals[j];
@@ -56,10 +74,27 @@ pub open spec fn row_failure(nodes: Seq<RawNode>, goals: Seq<Observation>, i: us
         || !premise(goals, j, reference_at(n.refs, 2), n.z, g.z)
     {
         Some(Failure::Premise(i))
-    } else if !scalar(n.op) || !arity(g, n.refs) || !meaning(g) {
+    } else if (scalar_only && !scalar(n.op)) || !arity(g, n.refs) || !meaning(g) {
         Some(Failure::Rule(i))
     } else {
         None
+    }
+}
+
+pub open spec fn verdict(
+    nodes: Seq<RawNode>, goals: Seq<Observation>, scalar_only: bool, result: Result<(), Failure>,
+) -> bool {
+    &&& (result.is_ok() <==> established_for(nodes, goals, scalar_only))
+    &&& ((result == Err(Failure::Limit)) <==> (nodes.len() > K5_ROWS || goals.len() > K5_ROWS))
+    &&& ((result == Err(Failure::Shape)) <==> (nodes.len() <= K5_ROWS && goals.len() <= K5_ROWS
+            && (nodes.len() == 0 || nodes.len() != goals.len())))
+    &&& match result {
+        Err(Failure::Graph(i)) | Err(Failure::Premise(i)) | Err(Failure::Rule(i)) =>
+            0 < nodes.len() <= K5_ROWS && nodes.len() == goals.len() && i < nodes.len()
+            && row_failure_for(nodes, goals, i, scalar_only) == Some(result.unwrap_err())
+            && !accepted_row(nodes, goals, i as int, scalar_only)
+            && forall |j: int| 0 <= j < i ==> #[trigger] accepted_row(nodes, goals, j, scalar_only),
+        _ => true,
     }
 }
 
@@ -176,6 +211,45 @@ fn division_rule(g: Observation) -> bool {
     }
 }
 
+// Positive remainders become ordinary remainders after subtracting one
+// from the dividend and remainder. The quotient is unchanged.
+#[cfg_attr(verus_keep_ghost, verus_spec(holds =>
+    requires g.op == 11 || g.op == 12,
+    ensures holds == meaning(g),
+))]
+fn positive_division_rule(g: Observation) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(meaning); }
+    if g.x == 0 || (g.op == 12 && g.out == 0) {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if meaning(g) {
+                let (q, r) = choose |q: u64, r: u64| #[trigger] quotient_pair(g, q, r);
+                assert(g.x > 0 && r > 0);
+            }
+        }
+        return false;
+    }
+    let shifted = Observation {
+        op: if g.op == 11 { 30 } else { 31 },
+        x: g.x - 1,
+        out: if g.op == 11 { g.out } else { g.out - 1 },
+        ..g
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if meaning(g) {
+            let (q, r) = choose |q: u64, r: u64| #[trigger] quotient_pair(g, q, r);
+            assert(quotient_pair(shifted, q, (r - 1) as u64));
+        }
+        if meaning(shifted) {
+            let (q, r) = choose |q: u64, r: u64| #[trigger] quotient_pair(shifted, q, r);
+            assert(quotient_pair(g, q, (r + 1) as u64));
+        }
+    }
+    division_rule(shifted)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok == (scalar(g.op) && arity(g, refs) && meaning(g)),
 ))]
@@ -239,12 +313,34 @@ fn scalar_rule(g: Observation, refs: u64) -> bool {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == (arity(g, refs) && meaning(g) && (!scalar_only || scalar(g.op))),
+))]
+fn rule(g: Observation, refs: u64, scalar_only: bool) -> bool {
+    if supports(g.op) {
+        return scalar_rule(g, refs);
+    }
+    let Observation { op, x, y, z, .. } = g;
+    if scalar_only || op == 0 || op > 33 || refs >= 8
+        || (op == 19 && (x != 0 || refs != 0))
+        || (matches!(op, 1..=4 | 6 | 17..=20) && (y != 0 || refs >= 2))
+        || (!matches!(op, 7 | 8 | 10 | 13 | 33) && (z != 0 || refs >= 4))
+    {
+        return false;
+    }
+    if op == 11 || op == 12 {
+        positive_division_rule(g)
+    } else {
+        relations::other_rule(g)
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(error =>
     requires i < nodes.len(), nodes.len() == goals.len(),
-    ensures error == row_failure(nodes@, goals@, i),
-        error.is_none() <==> scalar_row(nodes@, goals@, i as int),
+    ensures error == row_failure_for(nodes@, goals@, i, scalar_only),
+        error.is_none() <==> accepted_row(nodes@, goals@, i as int, scalar_only),
 ))]
-fn check_row(nodes: &[RawNode], goals: &[Observation], i: usize) -> Option<Failure> {
+fn check_row(nodes: &[RawNode], goals: &[Observation], i: usize, scalar_only: bool) -> Option<Failure> {
     let n = nodes[i];
     let g = goals[i];
     if n.op != g.op {
@@ -256,7 +352,7 @@ fn check_row(nodes: &[RawNode], goals: &[Observation], i: usize) -> Option<Failu
     {
         return Some(Failure::Premise(i));
     }
-    if !scalar_rule(g, n.refs) {
+    if !rule(g, n.refs, scalar_only) {
         return Some(Failure::Rule(i));
     }
     None
@@ -265,21 +361,9 @@ fn check_row(nodes: &[RawNode], goals: &[Observation], i: usize) -> Option<Failu
 /// Check the exact input rows, including every slot's resolved premise.
 /// A fault identifies the earliest row and the first failing phase at that row.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures
-        result.is_ok() <==> established(nodes@, goals@),
-        (result == Err(Failure::Limit)) <==> (nodes.len() > K5_ROWS || goals.len() > K5_ROWS),
-        (result == Err(Failure::Shape)) <==> (nodes.len() <= K5_ROWS && goals.len() <= K5_ROWS
-            && (nodes.len() == 0 || nodes.len() != goals.len())),
-        match result {
-            Err(Failure::Graph(i)) | Err(Failure::Premise(i)) | Err(Failure::Rule(i)) =>
-                0 < nodes.len() <= K5_ROWS && nodes.len() == goals.len() && i < nodes.len()
-                && row_failure(nodes@, goals@, i) == Some(result.unwrap_err())
-                && !(#[trigger] scalar_row(nodes@, goals@, i as int))
-                && forall |j: int| 0 <= j < i ==> #[trigger] scalar_row(nodes@, goals@, j),
-            _ => true,
-        },
+    ensures verdict(nodes@, goals@, scalar_only, result),
 ))]
-pub fn check(nodes: &[RawNode], goals: &[Observation]) -> Result<(), Failure> {
+fn check_rows(nodes: &[RawNode], goals: &[Observation], scalar_only: bool) -> Result<(), Failure> {
     if nodes.len() > K5_ROWS || goals.len() > K5_ROWS {
         return Err(Failure::Limit);
     }
@@ -289,14 +373,51 @@ pub fn check(nodes: &[RawNode], goals: &[Observation]) -> Result<(), Failure> {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant 0 < nodes.len() <= K5_ROWS, goals.len() == nodes.len(), i <= nodes.len(),
-            forall |j: int| 0 <= j < i ==> #[trigger] scalar_row(nodes@, goals@, j),
+            forall |j: int| 0 <= j < i ==> #[trigger] accepted_row(nodes@, goals@, j, scalar_only),
         decreases nodes.len() - i,
     ))]
     while i < nodes.len() {
-        if let Some(error) = check_row(nodes, goals, i) {
+        if let Some(error) = check_row(nodes, goals, i, scalar_only) {
             return Err(error);
         }
         i += 1;
     }
     Ok(())
+}
+
+/// Check a segment restricted to the scalar word rules.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures verdict(nodes@, goals@, true, result),))]
+pub fn check(nodes: &[RawNode], goals: &[Observation]) -> Result<(), Failure> {
+    check_rows(nodes, goals, true)
+}
+
+/// Check all 33 operations against the observations and the original graph.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures verdict(nodes@, goals@, false, result),
+        result.is_ok() <==> crate::business_graph::closed(nodes@, goals@),
+))]
+pub fn check_all(nodes: &[RawNode], goals: &[Observation]) -> Result<(), Failure> {
+    let result = check_rows(nodes, goals, false);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        crate::audit_rules::k5_row_limit();
+        assert(result.is_ok() <==> established_for(nodes@, goals@, false));
+        if result.is_ok() {
+            assert(0 < nodes.len() <= 4096 && nodes.len() == goals.len());
+            assert forall |i: int| 0 <= i < nodes.len() implies
+                #[trigger] closed_row(nodes@, goals@, i) by {
+                assert(accepted_row(nodes@, goals@, i, false));
+            };
+            assert(crate::business_graph::closed(nodes@, goals@));
+        }
+        if crate::business_graph::closed(nodes@, goals@) {
+            assert(0 < nodes.len() <= K5_ROWS && nodes.len() == goals.len());
+            assert forall |i: int| 0 <= i < nodes.len() implies
+                #[trigger] accepted_row(nodes@, goals@, i, false) by {
+                assert(closed_row(nodes@, goals@, i));
+            };
+            assert(established_for(nodes@, goals@, false));
+        }
+    }
+    result
 }

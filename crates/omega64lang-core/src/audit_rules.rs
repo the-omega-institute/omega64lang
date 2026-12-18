@@ -3,6 +3,13 @@ use vstd::prelude::*;
 
 pub const K5_ROWS: usize = 4096;
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub proof fn k5_row_limit()
+    ensures K5_ROWS == 4096,
+{}
+}
+
 /// A length mismatch is reported at the end of the common prefix.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures

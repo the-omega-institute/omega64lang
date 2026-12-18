@@ -1,5 +1,5 @@
 //! Check both receiver-selected byte strings against the exact graph used by
-//! the language proof. The frozen checker still verifies its own inputs.
+//! the language proof. The audit also obtains these rows from the pinned parser.
 
 use crate::audit_rules::first_difference;
 use crate::business_graph::{Observation, RawNode, reference_slot};
