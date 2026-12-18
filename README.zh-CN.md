@@ -73,7 +73,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 ## 按列证明
 
 用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0)
-编译只含 `pinch`、`coherence`、`transpose`、`count`、`zoom`、`eyes`、`quot`、`rem`、`crt`、`tick`、`plane`、`cell`、`shell`、`conj`、`no11`、`shadow`、`plus`、`times`、`minus`、`neg`、`meet`、`and`、`or`、`xor`、`shl`、`shr`、`div`、`mod` 的程序。普通入口和 `--selectors` 都走这条路径。
+编译只含 `pinch`、`coherence`、`transpose`、`count`、`zoom`、`eyes`、`dot`、`spin`、`quot`、`rem`、`crt`、`tick`、`plane`、`cell`、`shell`、`conj`、`no11`、`shadow`、`plus`、`times`、`minus`、`neg`、`meet`、`and`、`or`、`xor`、`shl`、`shr`、`div`、`mod`、`mulq` 的程序。普通入口和 `--selectors` 都走这条路径。
 输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
 用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
 
@@ -97,6 +97,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 `times` 的两列输入分别为 `x` 乘以 `y` 原位的低 32 位和高 32 位所得的部分积，按模 `2^64` 相加。
 `tick` 的列将 1 与从 `(y, x % y)` 开始的欧氏除法次数相加。初始除数须大于零，`program.nodes` 的余数序列包含末尾的零。
 `crt` 的列从 `s = 40*x + 45*y + 36*z` 中减去 `(s / 60) * 60`。已解析的三个余数须满足 `x < 3`、`y < 4`、`z < 5`。
+`dot`、`spin` 和 `mulq` 的列将 `x` 高两项与低两项的有符号贡献分别求和后相加。两组保留原分量位置，都使用原行的操作、右词和分量选择器。`dot` 的选择器是字面零，`spin` 和 `mulq` 的选择器小于 4。
 定理名保留前行引用的原始序号。
 
 编译器仅按长度排除明显错误的前缀。接收方须用独立选定的创世规格核对完整前缀和 MM0B，

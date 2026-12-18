@@ -570,6 +570,24 @@ pub proof fn crt_meaning(g: Goal)
     crate::native_laws::finish_fields(g);
 }
 
+/// Signed term from lane i of x and lane i XOR z of y, numbered high to low.
+pub open spec fn component_contribution(g: Goal, i: u64) -> int {
+    crate::native_k5::contribution(g, i)
+}
+
+/// Lift the four signed contributions into the closed word relation.
+/// Source arity and reference constraints are checked by `closed_row`.
+pub proof fn component_meaning(g: Goal)
+    requires
+        g.op == 9 || g.op == 10 || g.op == 33,
+        g.z < 4,
+        (g.out as i64) as int == component_contribution(g,0) + component_contribution(g,1)
+            + component_contribution(g,2) + component_contribution(g,3),
+    ensures meaning(g),
+{
+    crate::native_laws::finish_component_sum(g);
+}
+
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
     &&& 0 < nodes.len() <= 4096
     &&& goals.len() == nodes.len()

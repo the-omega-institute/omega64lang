@@ -84,9 +84,9 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 ## Column proofs
 
 For a program containing only `pinch`, `coherence`, `transpose`, `count`,
-`zoom`, `eyes`, `quot`, `rem`, `crt`, `tick`, `plane`, `cell`, `shell`, `conj`, `no11`,
+`zoom`, `eyes`, `dot`, `spin`, `quot`, `rem`, `crt`, `tick`, `plane`, `cell`, `shell`, `conj`, `no11`,
 `shadow`, `plus`, `times`, `minus`, `neg`, `meet`, `and`, `or`, `xor`, `shl`, `shr`,
-`div` and `mod`, use
+`div`, `mod` and `mulq`, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
 [64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0).
 The ordinary and `--selectors` entries share this path. Its four outputs are
@@ -135,6 +135,11 @@ count starting at `(y, x % y)`. The initial divisor is positive. The
 sequence in `program.nodes` includes the final zero remainder.
 The `crt` columns subtract `(s / 60) * 60` from `s = 40*x + 45*y + 36*z`.
 The resolved residues satisfy `x < 3`, `y < 4` and `z < 5`.
+The `dot`, `spin` and `mulq` columns add the signed contributions from
+the high two lanes of `x` to those from its low two lanes. Each half keeps
+the original lane positions and uses the same operation, right operand and
+component selector as the source row. The selector is a literal zero for
+`dot` and below 4 for `spin` and `mulq`.
 References keep the source row number in the theorem stem.
 
 The compiler's prefix length check only catches size mismatches. Verify the
