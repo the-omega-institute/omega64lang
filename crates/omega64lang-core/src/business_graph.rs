@@ -336,6 +336,21 @@ pub open spec fn closed_row(nodes: Seq<RawNode>, goals: Seq<Goal>, i: int) -> bo
     &&& meaning(g)
 }
 
+/// Lift a receiver's arithmetic result into the row's word-level relation.
+pub proof fn arithmetic_meaning(g: Goal)
+    requires
+        g.z == 0,
+        match g.op {
+            22 => g.out as int == (g.x as int + g.y as int) % 0x10000000000000000int,
+            24 => g.out as int == (g.x as int - g.y as int) % 0x10000000000000000int,
+            32 => g.y == 0 && g.out as int == (0int - g.x as int) % 0x10000000000000000int,
+            _ => false,
+        },
+    ensures meaning(g),
+{
+    reveal(meaning);
+}
+
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
     &&& 0 < nodes.len() <= 4096
     &&& goals.len() == nodes.len()
@@ -375,7 +390,7 @@ pub open spec fn io(op: u64, x: u64, y: u64, z: u64, out: u64) -> Goal {
 
 /// Numeric domain of the generated row guard. Raw reference validity is
 /// checked separately, before resolving any executable arguments.
-pub(crate) open spec fn row_domain(op: u64, x: u64, y: u64, z: u64) -> bool {
+pub open spec fn row_domain(op: u64, x: u64, y: u64, z: u64) -> bool {
     crate::native_laws::domain(op,x,y,z)
 }
 
@@ -540,7 +555,7 @@ proof fn prefix_unique(nodes: Seq<RawNode>, s: Seq<Statement>, goals: Seq<Goal>,
 }
 
 /// Every complete production trace yields the exact requested resolved goals.
-pub(crate) proof fn graph_equivalence(nodes: Seq<RawNode>, s: Seq<Statement>, goals: Seq<Goal>,
+pub proof fn graph_equivalence(nodes: Seq<RawNode>, s: Seq<Statement>, goals: Seq<Goal>,
     trace: Seq<Goal>, outputs: Seq<u64>)
     requires
         closed(nodes, goals),
@@ -559,7 +574,7 @@ pub(crate) proof fn graph_equivalence(nodes: Seq<RawNode>, s: Seq<Statement>, go
 }
 
 /// Existence of a trace and enabled calls follows from K5 success at each row.
-pub(crate) proof fn checked_trace(nodes: Seq<RawNode>, s: Seq<Statement>, goals: Seq<Goal>)
+pub proof fn checked_trace(nodes: Seq<RawNode>, s: Seq<Statement>, goals: Seq<Goal>)
     requires closed(nodes, goals), rendered(nodes, s),
     ensures
         observations(s, Seq::new(goals.len(), |i: int| goals[i].out), goals),
