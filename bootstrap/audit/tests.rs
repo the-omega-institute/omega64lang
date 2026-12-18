@@ -406,6 +406,56 @@ fn main | index data copy :
 }
 
 #[test]
+fn numeric_callbacks_cannot_publish_incorrect_results() {
+    use omega64lang_core::procedure::{data_step, Kind};
+    for (op, b, forged) in [(1, 5, 123), (3, 0, 1), (4, 0, 0), (5, 64, 19), (11, 5, 1)] {
+        let mut stack = vec![literal(7), literal(19), literal(b)];
+        let mut fuel = 4;
+        let result = data_step(Kind::Op(op), &source::PRIMITIVES, 1, &mut stack, &mut [], 1,
+            &mut fuel, |_, _| Ok::<_, ()>(Some(literal(forged))));
+        assert!(result.is_err(), "accepted op {op} with result {forged}");
+        assert_eq!(stack, [literal(7)]);
+        assert_eq!(fuel, 1);
+    }
+}
+
+#[test]
+fn primitive_results_must_match_the_declared_arity_even_in_release() {
+    use omega64lang_core::control::ReplayWord;
+    use omega64lang_core::procedure::{data_step, DataFault, Kind};
+    for (op, &(_, take, give)) in source::PRIMITIVES.iter().enumerate() {
+        let words: Vec<_> = (0..take).map(|i| ReplayWord {
+            value: 1, origin: Some((2, i as u64)),
+        }).collect();
+        for count in [0, 1] {
+            let mut stack = vec![literal(7)];
+            stack.extend_from_slice(&words);
+            let mut fuel = 6;
+            let mut invoked = false;
+            let value = [2, 0, 1, 1, 0, 2, 0, 1, 1, 0, 1, 0].get(op).copied().unwrap_or(9);
+            let out = data_step(Kind::Op(op), &source::PRIMITIVES, 2,
+                &mut stack, &mut [], 1, &mut fuel, |args, n| {
+                    invoked = true;
+                    assert_eq!(&args[..n], words);
+                    Ok::<_, ()>((count == 1).then_some(literal(value)))
+                });
+            assert!(invoked);
+            if count != give {
+                assert_eq!(out, Err(DataFault::Arity));
+                assert_eq!(fuel, 5 - take);
+                assert_eq!(stack, [literal(7)]);
+            } else {
+                assert_eq!(out, Ok(()));
+                assert_eq!(fuel, 5 - take - give);
+                assert_eq!(stack[0], literal(7));
+                assert_eq!(stack.len(), 1 + give);
+                if give == 1 { assert_eq!(stack[1], literal(value)); }
+            }
+        }
+    }
+}
+
+#[test]
 fn condition_records_the_exact_popped_word_before_committing_the_edge() {
     use omega64lang_core::control::{ReplayFrame, ReplayProgress, ReplayWord};
     use omega64lang_core::procedure::{dispatch, Kind};

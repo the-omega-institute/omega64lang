@@ -1,11 +1,13 @@
 //! Control-flow checks on the actual decoded procedure, before replay.
 use crate::control::{
-    advance_replay_pc, replay_control_step, Local, PcMove, ReplayControl, ReplayFrame,
+    advance_replay_pc, commit_output, has_first_handle_guard, literal, replay_control_step,
+    replay_local, take_operands, Fault, Local, LocalFault, PcMove, ReplayControl, ReplayFrame,
     ReplayProgress, ReplayWord,
 };
 #[cfg(verus_keep_ghost)]
 use crate::control::{
-    replay_control_outcome, replay_control_stack, replay_control_ticks, selected_pc, valid_pc_move,
+    frame_prefix, replay_control_outcome, replay_control_stack, replay_control_ticks,
+    selected_pc, valid_pc_move,
 };
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
@@ -829,5 +831,260 @@ pub proof fn bounded_prefix<E>(
         decrease(code.len(), a.fuel as nat, b.fuel as nat, u, v);
         assert(remaining(code, b) < remaining(code, a));
     }
+}
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DataFault<E> {
+    Local(LocalFault),
+    Frame,
+    Unknown,
+    Arity,
+    Numeric,
+    Take(Fault),
+    Index,
+    Handle(u64),
+    Host(E),
+    Output(Fault),
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires base <= old(stack)@.len(), take <= 4,
+    ensures
+        *final(fuel) <= *old(fuel),
+        frame_prefix(old(stack)@, final(stack)@, base as nat),
+        first && *old(fuel) == 0 ==> out == Err(Fault::Fuel) && final(stack)@ == old(stack)@,
+        out.is_ok() ==> base + take <= old(stack)@.len()
+            && final(stack)@ == old(stack)@.take(old(stack)@.len() - take)
+            && *final(fuel) + take + (if first { 1int } else { 0int }) == *old(fuel)
+            && forall |i: int| 0 <= i < take ==> #[trigger] final(args)@[i]
+                == old(stack)@[old(stack)@.len() - take + i],
+))]
+fn take_group(stack: &mut Vec<ReplayWord>, args: &mut [ReplayWord; 4], base: usize,
+    take: usize, fuel: &mut usize, first: bool) -> Result<(), Fault> {
+    let (spent, result) = take_operands(stack, args, base, take, *fuel, first);
+    *fuel -= spent;
+    result
+}
+
+/// cat, same and save check the right handle before touching the left
+/// operand. Both paths deliver the original words in source order.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires base <= old(stack)@.len(),
+    ensures
+        *final(fuel) <= *old(fuel),
+        frame_prefix(old(stack)@, final(stack)@, base as nat),
+        *old(fuel) == 0 && take <= 4 && (!matches!(op, 17 | 20 | 24) || take == 2)
+            ==> out == Err(DataFault::Take(Fault::Fuel)) && final(stack)@ == old(stack)@,
+        out.is_ok() ==> take <= 4 && *final(fuel) + take + 1 == *old(fuel)
+            && base + take <= old(stack)@.len()
+            && final(stack)@ == old(stack)@.take(old(stack)@.len() - take)
+            && (forall |i: int| 0 <= i < take ==> #[trigger] final(args)@[i]
+                == old(stack)@[old(stack)@.len() - take + i])
+            && (matches!(op, 17 | 20 | 24) ==> take == 2 && 0 < final(args)@[1].value < buffers),
+))]
+fn arguments<E>(op: usize, take: usize, buffers: usize, stack: &mut Vec<ReplayWord>,
+    args: &mut [ReplayWord; 4], base: usize, fuel: &mut usize) -> Result<(), DataFault<E>> {
+    if take > 4 { return Err(DataFault::Arity); }
+    if has_first_handle_guard(op) {
+        if take != 2 { return Err(DataFault::Arity); }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = stack@; }
+        if let Err(e) = take_group(stack, args, base, 1, fuel, true) {
+            return Err(DataFault::Take(e));
+        }
+        let right = args[0];
+        if right.value > usize::MAX as u64 { return Err(DataFault::Index); }
+        if !crate::audit_rules::valid_handle(right.value as usize, buffers) {
+            return Err(DataFault::Handle(right.value));
+        }
+        if let Err(e) = take_group(stack, args, base, 1, fuel, false) {
+            return Err(DataFault::Take(e));
+        }
+        args[1] = right;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(ext_equal(stack@, before.take(before.len() - 2)));
+            assert(args@[0] == before[before.len() - 2]);
+            assert(args@[1] == before[before.len() - 1]);
+        }
+        Ok(())
+    } else {
+        match take_group(stack, args, base, take, fuel, true) {
+            Err(e) => Err(DataFault::Take(e)),
+            Ok(()) => Ok(()),
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Number of stack words consumed, words produced and total ticks on
+/// success. A text literal allocates before paying only its output tick.
+pub open spec fn data_cost(kind: Kind, ops: Seq<(&str, usize, usize)>) -> Option<(nat, nat, nat)> {
+    match kind {
+        Kind::Local(Local::Set(_)) => Some((1, 0, 1)),
+        Kind::Local(_) | Kind::Text { .. } => Some((0, 1, 1)),
+        Kind::Op(i) => if i < ops.len() {
+            let take = ops[i as int].1 as nat;
+            let give = ops[i as int].2 as nat;
+            Some((take, give, 1 + take + give))
+        } else { None },
+        _ => None,
+    }
+}
+
+pub open spec fn data_effect(kind: Kind, ops: Seq<(&str, usize, usize)>, base: usize,
+    stack: Seq<ReplayWord>, fuel: usize, after: Seq<ReplayWord>, left: usize) -> bool {
+    match data_cost(kind, ops) {
+        Some((take, give, ticks)) => base + take <= stack.len()
+            && after.len() == stack.len() - take + give && fuel == left + ticks,
+        None => false,
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn delivered<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWord>, E>>(
+    host: F, stack: Seq<ReplayWord>, after: Seq<ReplayWord>, take: nat, give: nat,
+    args: [ReplayWord; 4], result: Option<ReplayWord>,
+) -> bool {
+    &&& take <= 4 && take <= stack.len()
+    &&& forall |i: int| 0 <= i < take ==> #[trigger] args@[i] == stack[stack.len() - take + i]
+    &&& host.ensures((args, take as usize), Ok(result))
+    &&& give == if result.is_some() { 1nat } else { 0nat }
+    &&& after == if result.is_some() { stack.take(stack.len() - take).push(result.unwrap()) }
+        else { stack.take(stack.len() - take) }
+}
+}
+
+/// The host receives a copy of the inputs. It cannot mutate the operand
+/// stack or spend the instruction's fuel. A missing or extra output is a
+/// hard error, including in release builds.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall |a: [ReplayWord; 4], n: usize| n <= 4 ==> #[trigger] host.requires((a, n)),
+    ensures
+        *final(fuel) <= *old(fuel),
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+        match kind {
+            Kind::Op(i) => {
+                &&& base <= old(stack)@.len() && i < ops.len() && *old(fuel) == 0
+                    && ops@[i as int].1 <= 4 && (!matches!(i, 17 | 20 | 24) || ops@[i as int].1 == 2)
+                    ==> out == Err(DataFault::Take(Fault::Fuel))
+                        && final(stack)@ == old(stack)@ && final(slots)@ == old(slots)@
+                &&& out.is_ok() && matches!(i, 17 | 20 | 24) ==>
+                    base + 2 <= old(stack)@.len() && 0 < old(stack)@.last().value < buffers
+                &&& out.is_ok() && i <= 11 ==> base + 2 <= old(stack)@.len()
+                    && final(stack)@.len() + 1 == old(stack)@.len()
+                    && crate::audit_rules::word_result(i, old(stack)@[old(stack)@.len()-2].value,
+                        old(stack)@.last().value, final(stack)@.last().value)
+            },
+            _ => true,
+        },
+        out.is_ok() ==> data_effect(kind, ops@, base,
+            old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+        out.is_ok() ==> match kind {
+            Kind::Local(op) => final(stack)@ == crate::control::local_stack(op, old(stack)@, old(slots)@)
+                && final(slots)@ == crate::control::local_slots(op, old(stack)@, old(slots)@),
+            _ => {
+                let cost = data_cost(kind, ops@).unwrap();
+                &&& final(slots)@ == old(slots)@
+                &&& exists |a: [ReplayWord; 4], result: Option<ReplayWord>| #[trigger]
+                    delivered(host, old(stack)@, final(stack)@, cost.0, cost.1, a, result)
+            }
+        },
+))]
+pub fn data_step<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWord>, E>>(
+    kind: Kind, ops: &[(&str, usize, usize)], buffers: usize, stack: &mut Vec<ReplayWord>,
+    slots: &mut [ReplayWord], base: usize, fuel: &mut usize, host: F,
+) -> Result<(), DataFault<E>> {
+    if let Kind::Local(op) = kind {
+        return match replay_local(op, stack, slots, base, fuel) {
+            Err(e) => Err(DataFault::Local(e)),
+            Ok(()) => Ok(()),
+        };
+    }
+    if base > stack.len() { return Err(DataFault::Frame); }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost before = stack@; }
+    let mut args = [literal(0); 4];
+    let (take, give) = match kind {
+        Kind::Text { .. } => (0, 1),
+        Kind::Op(op) => {
+            if op >= ops.len() { return Err(DataFault::Unknown); }
+            let (_, take, give) = ops[op];
+            arguments(op, take, buffers, stack, &mut args, base, fuel)?;
+            (take, give)
+        },
+        _ => return Err(DataFault::Unknown),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(base + take <= before.len());
+        assert(ext_equal(stack@, before.take(before.len() - take)));
+        assert(forall |i: int| 0 <= i < take ==> #[trigger] args@[i] == before[before.len() - take + i]);
+    }
+    let output = match host(args, take) {
+        Ok(value) => value,
+        Err(e) => return Err(DataFault::Host(e)),
+    };
+    let count = if output.is_some() { 1 } else { 0 };
+    if count != give { return Err(DataFault::Arity); }
+    if let Kind::Op(i) = kind {
+        if i <= 11 {
+            if take != 2 || give != 1 { return Err(DataFault::Arity); }
+            let expected = crate::audit_rules::word_binary(i, args[0].value, args[1].value);
+            if expected != Some(output.unwrap().value) { return Err(DataFault::Numeric); }
+        }
+    }
+    let (spent, status) = commit_output(stack, base, output, *fuel);
+    *fuel -= spent;
+    if let Err(e) = status { return Err(DataFault::Output(e)); }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(host.ensures((args, take), Ok(output)));
+        assert(ext_equal(stack@, if output.is_some() { before.take(before.len() - take).push(output.unwrap()) }
+            else { before.take(before.len() - take) }));
+        assert(delivered(host, before, stack@, take as nat, give as nat, args, output));
+        let cost = data_cost(kind, ops@).unwrap();
+        assert(cost.0 == take && cost.1 == give);
+        assert(exists |a: [ReplayWord; 4], result: Option<ReplayWord>| #[trigger]
+            delivered(host, before, stack@, cost.0, cost.1, a, result));
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Compose data_step and dispatch for a checked row. The data step acts on
+/// the stack and fuel only. It does not receive a mutable frame.
+pub proof fn data_transition<E>(
+    fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int,
+    a: ReplayState, ready: ReplayState, b: ReplayState, out: Result<ReplayProgress<ReplayWord>, E>,
+)
+    requires valid_program(fs, ops), 0 <= id < fs.len(), fs[id].code@.len() <= usize::MAX,
+        a.frame.base <= a.stack.len(), arrived(fs, ops, id, point(a)), ready.frame == a.frame,
+        data_effect(fs[id].code@[a.frame.pc as int].kind, ops, a.frame.base,
+            a.stack, a.fuel, ready.stack, ready.fuel),
+        step_result(fs, id, ready, b, out),
+    ensures
+        prepared(fs, ops, id, a, ready),
+        out == Ok(ReplayProgress::Moved),
+        committed::<E>(fs, ops, id, a, ready, b),
+        transition(fs, ops, id, point(a), point(b)),
+        arrived(fs, ops, id, point(b)),
+        b.frame.pc == a.frame.pc + 1, b.stack == ready.stack, b.fuel == ready.fuel < a.fuel,
+{
+    let kind = fs[id].code@[a.frame.pc as int].kind;
+    match kind {
+        Kind::Local(op) => { match op { Local::Set(_) => {}, _ => {} } },
+        Kind::Op(_) => {},
+        Kind::Text { .. } => {},
+        _ => {},
+    }
+    assert(prepared(fs, ops, id, a, ready));
+    dispatch_step(fs, ops, id, a, ready, b, out);
 }
 }

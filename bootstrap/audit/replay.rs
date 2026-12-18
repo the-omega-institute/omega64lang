@@ -7,10 +7,10 @@ use omega64lang_core::buffer_rules::{
 };
 use omega64lang_core::charge;
 use omega64lang_core::control::{
-    commit_output, debit_replay_ticks, enter_replay_child, has_first_handle_guard,
-    literal, replay_local, return_word, take_operands, Fault, LocalFault, ReplayFrame, ReplayProgress,
+    debit_replay_ticks, enter_replay_child, literal, return_word, Fault, LocalFault, ReplayFrame,
+    ReplayProgress,
 };
-use omega64lang_core::procedure::dispatch;
+use omega64lang_core::procedure::{data_step, dispatch, DataFault};
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
@@ -215,7 +215,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary 44e00d6813b12df120016feb3d03517f1e3467ebfa6b7abc49dedcd4fa895eec 按实际顺序分派指令，在两组取参之间检查右句柄。已证规则提交栈与扣费，Rust 和 K5 执行原语。
+    // verus-boundary fb4cef983b3ee2619a1f125256d23823f1a4ea14fbd4e8ff9d07d912bcf2877a 将实际原语表、堆长度和栈交给核验过的数据步骤，宿主分配文本或执行原语，并转交扣费与诊断。
     fn step(
         &mut self,
         kind: Kind,
@@ -223,65 +223,32 @@ impl Interpreter<'_> {
         slots: &mut [Word],
         stack: &mut Vec<Word>,
     ) -> Result<()> {
-        let output = match kind {
-            Kind::Local(op) => {
-                let before = self.fuel;
-                let status = replay_local(op, stack, slots, prefix, &mut self.fuel);
-                self.stats.ticks += before - self.fuel;
-                return status.map_err(|fault| match fault {
-                    LocalFault::Slot => "invalid local slot",
-                    LocalFault::Frame => "invalid active stack frame",
-                    LocalFault::Fuel => "tick limit exceeded",
-                    LocalFault::Underflow => "value stack underflow",
-                    LocalFault::Overflow => "value stack limit exceeded",
-                }.into());
-            }
-            Kind::Text { start, end } => {
-                Some(self.allocate(self.bytes[start..end].iter().copied().map(u64::from))?)
-            }
-            Kind::Op(op) => {
-                let &(_, take, give) = PRIMITIVES.get(op).ok_or("unknown primitive")?;
-                let mut args = [Word::default(); 4];
-                if has_first_handle_guard(op) {
-                    self.operands(stack, &mut args, prefix, 1, true)?;
-                    let right = args[0];
-                    self.handle(right.value)?;
-                    self.operands(stack, &mut args, prefix, 1, false)?;
-                    args[1] = right;
-                } else {
-                    self.operands(stack, &mut args, prefix, take, true)?;
+        let mut left = self.fuel;
+        let result = data_step(kind, &PRIMITIVES, self.heap.len(), stack, slots, prefix, &mut left,
+            |args, count| match kind {
+                Kind::Text { start, end } => {
+                    self.allocate(self.bytes[start..end].iter().copied().map(u64::from)).map(Some)
                 }
-                let result = self.operation(op, &args[..take])?;
-                debug_assert_eq!(usize::from(result.is_some()), give);
-                result
-            }
-            _ => unreachable!("control instructions handled in function"),
-        };
-        if output.is_some() {
-            let (spent, status) = commit_output(stack, prefix, output, self.fuel);
-            self.tick(spent)?;
-            status.map_err(|fault| match fault {
-                Fault::Fuel => "tick limit exceeded",
-                Fault::Stack => "value stack limit exceeded",
-            })?;
-        }
-        Ok(())
-    }
-
-    // verus-boundary 926716ff4d41f1d838ab180a45032af8e56be390a2ebe9824727aae4b5ba78b2 用已证取参函数推进共享栈，并把实际扣费和失败原因交给重放统计与诊断。
-    fn operands(
-        &mut self, stack: &mut Vec<Word>, args: &mut [Word; 4], prefix: usize,
-        take: usize, dispatch: bool,
-    ) -> Result<()> {
-        if prefix > stack.len() {
-            return Err("invalid active stack frame".into());
-        }
-        let (spent, result) =
-            take_operands(stack, args, prefix, take, self.fuel, dispatch);
-        self.tick(spent)?;
+                Kind::Op(op) => self.operation(op, &args[..count]),
+                _ => unreachable!("only text and primitives call the host"),
+            });
+        self.stats.ticks += self.fuel - left;
+        self.fuel = left;
         result.map_err(|fault| match fault {
-            Fault::Fuel => "tick limit exceeded".into(),
-            Fault::Stack => "operand stack underflow".into(),
+            DataFault::Local(LocalFault::Slot) => "invalid local slot".into(),
+            DataFault::Local(LocalFault::Frame) | DataFault::Frame => "invalid active stack frame".into(),
+            DataFault::Local(LocalFault::Underflow) => "value stack underflow".into(),
+            DataFault::Local(LocalFault::Overflow) | DataFault::Output(Fault::Stack) =>
+                "value stack limit exceeded".into(),
+            DataFault::Take(Fault::Stack) => "operand stack underflow".into(),
+            DataFault::Local(LocalFault::Fuel) | DataFault::Take(Fault::Fuel)
+            | DataFault::Output(Fault::Fuel) => "tick limit exceeded".into(),
+            DataFault::Unknown => "unknown primitive".into(),
+            DataFault::Arity => "invalid primitive arity".into(),
+            DataFault::Numeric => "incorrect numeric result".into(),
+            DataFault::Index => "offset does not fit host index".into(),
+            DataFault::Handle(word) => format!("invalid buffer handle {word}"),
+            DataFault::Host(error) => error,
         })
     }
 
