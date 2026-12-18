@@ -83,8 +83,8 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 
 ## Column proofs
 
-For a program containing only `plane`, `no11`, `plus`, `minus`, `neg`,
-`meet`, `and`, `or`, `xor`, `shl` and `shr`, use
+For a program containing only `pinch`, `coherence`, `transpose`, `plane`,
+`no11`, `plus`, `minus`, `neg`, `meet`, `and`, `or`, `xor`, `shl` and `shr`, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
 [64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0).
 The ordinary and `--selectors` entries share this path. Its four outputs are
@@ -107,8 +107,11 @@ zero. A `plane` column uses `meet` to combine separate masked comparisons
 on the low and high three address bits. A `no11` column combines two
 adjacency checks. The first checks pairs whose higher bit is 1, 2 or 3,
 including the pair crossing the three-bit boundary. The second checks the
-pairs whose higher bit is 4 or 5. References keep the source row number in
-the theorem stem.
+pairs whose higher bit is 4 or 5. For `pinch` and `coherence`, the first
+input to `meet` is the source bit and the second indicates whether the
+position is on or off the matrix diagonal, respectively. For `transpose`,
+the output at row `r`, column `c` uses the source bit at row `c`, column `r`
+and a constant one. References keep the source row number in the theorem stem.
 
 The compiler's prefix length check only catches size mismatches. Verify the
 actual prefix and MM0B against the independently selected genesis. Check the

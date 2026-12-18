@@ -163,6 +163,7 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("sel_address_axes", &[]),
         ("sel_plane_part", &[4]),
         ("sel_no11_part", &[4]),
+        ("sel_transpose_swap", &[]),
         ("sel_row_name", &[]),
         ("sel_ok_board", &[65]),
         ("sel_error", &[]),
@@ -350,6 +351,45 @@ fn board_columns_keep_both_three_bit_conditions() {
             };
             let args = if a && b { "bad ok" } else { "ok bad" };
             goal.push_str(&format!(" ( meet{}{} {args} )", u8::from(a), u8::from(b)));
+        }
+        goal.push_str(" $");
+        for (index, suffix) in ["witness", "sound"].into_iter().enumerate() {
+            let at = 2 * row + index;
+            assert_eq!(specs[at], format!("theorem {stem}_{suffix}: {hyp} > {goal};"));
+            assert_eq!(proofs[at], format!("pub theorem {stem}_{suffix} (h: {hyp}): {goal} = 'h;"));
+        }
+    }
+}
+
+#[test]
+fn matrix_columns_keep_mask_order_transpose_direction_and_source_stems() {
+    let input = concat!(
+        "pinch 9223372036854775937 0 0\n",
+        "coherence 9223372036854775937 0 0\n",
+        "transpose 9223372036854775937 0 0\n",
+        "coherence $2 0 0\n",
+        "transpose $3 0 0\n",
+    );
+    let (spec, proof) = replay_columns(input);
+    let specs: Vec<_> = spec.lines().collect();
+    let proofs: Vec<_> = proof.lines().collect();
+    assert_eq!((specs.len(), proofs.len()), (10, 10));
+    let hyp = format!("$ board{} $", " ok".repeat(64));
+    let word = 9223372036854775937u64;
+    for (row, (stem, op, x)) in [
+        ("row0op1ref0x9223372036854775937y0z0", 1, word),
+        ("row1op2ref0x9223372036854775937y0z0", 2, word),
+        ("row2op3ref0x9223372036854775937y0z0", 3, word),
+        ("row3op2ref1x2y0z0", 2, (1u64 << 63) | (1u64 << 56) | 1),
+        ("row4op3ref1x3y0z0", 3, 1u64 << 56),
+    ].into_iter().enumerate() {
+        let mut goal = "$ board".to_owned();
+        for i in 0..64 {
+            let source = if op == 3 { 8 * (i % 8) + i / 8 } else { i };
+            let a = (x >> source) & 1;
+            let b = u64::from(op == 3 || (op == 1) == (i / 8 == i % 8));
+            let args = if a & b == 1 { "bad ok" } else { "ok bad" };
+            goal.push_str(&format!(" ( meet{a}{b} {args} )"));
         }
         goal.push_str(" $");
         for (index, suffix) in ["witness", "sound"].into_iter().enumerate() {

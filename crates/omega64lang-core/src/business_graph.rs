@@ -409,6 +409,60 @@ pub proof fn board_meaning(g: Goal)
     };
 }
 
+/// Lift a receiver's checked matrix columns into the closed word relation.
+pub proof fn matrix_meaning(g: Goal)
+    requires
+        g.y == 0,
+        g.z == 0,
+        1 <= g.op <= 3,
+        forall |i: u64| i < 64 ==> (((#[trigger] (g.out >> i)) & 1) == 1)
+            == (match g.op {
+                1 => ((g.x >> i) & 1) == 1 && i / 8 == i % 8,
+                2 => ((g.x >> i) & 1) == 1 && i / 8 != i % 8,
+                _ => ((g.x >> (8 * (i % 8) + i / 8) as u64) & 1) == 1,
+            }),
+    ensures meaning(g),
+{
+    let out = match g.op {
+        1 => g.x & 0x8040201008040201u64,
+        2 => g.x & 0x7fbfdfeff7fbfdfeu64,
+        _ => crate::native_proof::transpose_board(g.x),
+    };
+    let reference = Goal { out, ..g };
+    crate::native_laws::finish_board(reference);
+    reveal(meaning);
+    let actual = g.out;
+    let x = g.x;
+    assert forall |i: u64| i < 64 implies
+        #[trigger] ((actual >> i) & 1) == ((out >> i) & 1) by {
+        assert(at(reference,i));
+        assert((((x >> i) & 1) == 1) == (((x >> i) & 1) != 0)) by(bit_vector);
+        let input = ((x >> i) & 1) == 1;
+        assert((((g.out >> i) & 1) == 1)
+            == (match g.op {
+                1 => ((g.x >> i) & 1) == 1 && i / 8 == i % 8,
+                2 => ((g.x >> i) & 1) == 1 && i / 8 != i % 8,
+                _ => ((g.x >> (8 * (i % 8) + i / 8) as u64) & 1) == 1,
+            }));
+        let reference_bit = ((out >> i) & 1) == 1;
+        if g.op == 1 {
+            assert(reference_bit == (input && i / 8 == i % 8));
+        } else if g.op == 2 {
+            assert(reference_bit == (input && i / 8 != i % 8));
+        } else {
+            assert(g.op == 3);
+            let transposed = (8 * (i % 8) + i / 8) as u64;
+            assert((((x >> transposed) & 1) == 1) == (((x >> transposed) & 1) != 0)) by(bit_vector);
+            assert(reference_bit == (((x >> transposed) & 1) == 1));
+        }
+        assert((((actual >> i) & 1) == 1) == reference_bit);
+        assert(((actual >> i) & 1) <= 1 && ((out >> i) & 1) <= 1) by(bit_vector);
+    };
+    bit_suffix(actual, out, 0);
+    assert(actual == out) by(bit_vector) requires actual >> 0u64 == out >> 0u64;
+    assert(g == reference);
+}
+
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
     &&& 0 < nodes.len() <= 4096
     &&& goals.len() == nodes.len()
