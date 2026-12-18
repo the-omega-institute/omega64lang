@@ -111,10 +111,10 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 
 [English](README.md) · [示例](tests/example.o64) · [模板命令](.chrono-harness/USAGE.md)
 
-用 `sh verify.sh` 构建。将[内核](https://github.com/the-omega-institute/omega64mm0)放在同级目录，运行
+用 `sh verify.sh` 构建。将上文链接的 64 位创世规格保存为 `column-genesis.mm0`，然后运行
 
 ```sh
-target/release/omega64lang-cli tests/example.o64 ../omega64mm0/spec/genesis.mm0 target/example
+target/release/omega64lang-cli tests/example.o64 column-genesis.mm0 target/example
 ```
 
 每行一条指令，助记符后跟三个操作数。支持十进制、0x 十六进制和从零编号的前行引用，例如 `$0`。井号开始注释。程序限制 512 KiB 和 4096 条指令。输出目录必须尚不存在，失败时不使用任何残留产物。

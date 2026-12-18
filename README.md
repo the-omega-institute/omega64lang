@@ -157,10 +157,11 @@ rebuilding its archived package.
 [中文](README.zh-CN.md) · [Example](tests/example.o64) · [Host guide](.chrono-harness/USAGE.md)
 
 `sh verify.sh` installs generation C as `target/release/omega64lang-cli`.
-Cargo builds the seed, verifier and tests. Run C with a fresh output path.
+Cargo builds the seed, verifier and tests. Save the linked 64-bit genesis
+as `column-genesis.mm0` and run C with a fresh output path.
 
 ```sh
-target/release/omega64lang-cli tests/example.o64 ../omega64mm0/spec/genesis.mm0 target/example
+target/release/omega64lang-cli tests/example.o64 column-genesis.mm0 target/example
 ```
 
 Each nonempty line is one mnemonic from the [kernel](https://github.com/the-omega-institute/omega64mm0)
