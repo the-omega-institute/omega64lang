@@ -588,6 +588,59 @@ pub proof fn component_meaning(g: Goal)
     crate::native_laws::finish_component_sum(g);
 }
 
+/// Native packed transition for the validation query 0 or result queries 7 and 8.
+pub open spec fn transition_value(query: u64, x: u64, y: u64, z: u64) -> u64 {
+    crate::native_proof::transition_word(query,x,y,z)
+}
+
+/// A ten-bit field, with the least significant lane numbered zero.
+pub open spec fn transition_lane(word: u64, i: u32) -> int {
+    crate::native_k5::lane(word,i)
+}
+
+pub open spec fn transition_lacks(g: Goal, i: u32) -> bool {
+    crate::native_k5::lacks(g,i)
+}
+
+pub open spec fn transition_next_lane(g: Goal, i: u32) -> int {
+    crate::native_k5::next_digit(g,i)
+}
+
+pub open spec fn transition_lane_domain(g: Goal) -> bool {
+    crate::native_k5::lane_domain(g)
+}
+
+pub open spec fn transition_lanes(g: Goal) -> bool {
+    crate::native_k5::lanes(g)
+}
+
+/// Relate native validation and the selected result to the six-lane semantics.
+pub proof fn transition_lane_equivalence(g: Goal)
+    requires g.op == 7 || g.op == 8,
+    ensures
+        (transition_value(0,g.x,g.y,g.z) == 1) == transition_lane_domain(g),
+        transition_lane_domain(g) && g.out == transition_value(g.op,g.x,g.y,g.z)
+            ==> transition_lanes(g),
+{
+    crate::native_laws::lane_equivalence(g);
+}
+
+/// Lift a validated packed transition into the closed word relation.
+pub proof fn transition_meaning(g: Goal)
+    requires
+        g.op == 7 || g.op == 8,
+        transition_value(0,g.x,g.y,g.z) == 1,
+        g.out == transition_value(g.op,g.x,g.y,g.z),
+    ensures meaning(g),
+{
+    let inputs = Goal { out: 0, ..g };
+    transition_lane_equivalence(inputs);
+    assert(arity(inputs,0));
+    assert(transition_lane_domain(inputs));
+    assert(crate::native_laws::domain(g.op,g.x,g.y,g.z));
+    crate::native_laws::finish_lanes(g);
+}
+
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
     &&& 0 < nodes.len() <= 4096
     &&& goals.len() == nodes.len()

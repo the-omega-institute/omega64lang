@@ -54,7 +54,7 @@ pub(super) open spec fn lane_word(x: u64, i: u64) -> u64 {
     if low < 32768 { low } else { low.wrapping_sub(65536) }
 }
 
-pub(super) open spec fn transition_word(query: u64, x: u64, add: u64, take: u64) -> u64 {
+pub open spec fn transition_word(query: u64, x: u64, add: u64, take: u64) -> u64 {
     if bad_lane_bits(x, add, take) {
         0
     } else if misses(x, take) {

@@ -83,10 +83,7 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 
 ## Column proofs
 
-For a program containing only `pinch`, `coherence`, `transpose`, `count`,
-`zoom`, `eyes`, `dot`, `spin`, `quot`, `rem`, `crt`, `tick`, `plane`, `cell`, `shell`, `conj`, `no11`,
-`shadow`, `plus`, `times`, `minus`, `neg`, `meet`, `and`, `or`, `xor`, `shl`, `shr`,
-`div`, `mod` and `mulq`, use
+For a program using any of the 33 operations, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
 [64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0).
 The ordinary and `--selectors` entries share this path. Its four outputs are
@@ -140,6 +137,10 @@ the high two lanes of `x` to those from its low two lanes. Each half keeps
 the original lane positions and uses the same operation, right operand and
 component selector as the source row. The selector is a literal zero for
 `dot` and below 4 for `spin` and `mulq`.
+The `step` columns add `x` and zero on a miss, or `x - z` and `y` on a
+hit. The `hit` columns use `meet` with the sufficiency bit for lanes 0–2
+first and the bit for lanes 3–5 second. A miss takes precedence over a
+lane addition overflow after the input fields have passed validation.
 References keep the source row number in the theorem stem.
 
 The compiler's prefix length check only catches size mismatches. Verify the
@@ -147,26 +148,11 @@ actual prefix and MM0B against the independently selected genesis. Check the
 entire target against the original graph, including the names, each resolved
 reference and the column arguments. A proof alone can validate a different
 question. The [migration](https://github.com/the-omega-institute/omega64lang/issues/56)
-still needs full graph verification, a new bootstrap audit and coverage of
-the other operations.
+still tracks full graph verification and bootstrap auditing.
 
-## Other programs
-
-Use `omega64lang-cli --selectors INPUT selectors.mm0 NEW_DIR` for the candidate
-MM0 computation profile with a fixed board premise. The same parsed rows
-produce program.rs, native evidence, source map, MM0 and MM1. Compile program.rs
-with rustc and MM1 with mm0-rs compile -W -s. Use the [pinned kernel's tables](https://github.com/the-omega-institute/omega64mm0/blob/beb259655fe3ecd7259184fc938723ee43d8bd7c/spec/selectors.mm0).
-Step and hit share the six-lane borrow guard in the MM0 definitions.
-The compiler skips zero literal lanes and shortens borrow chains when the
-incoming borrow equals the subtrahend bit. References keep the original wires.
-All 33 operations support ground conversions. Referenced masks and shift distances
-have explicit link theorems. Arithmetic witnesses check the result digit and carry
-or borrow in the same MM0 column. MM0 and MM1 are capped at
-16 MiB each. Keep the original native closed checks for independent acceptance.
-
-In mixed programs, when the left input of plus or minus refers to another plus or minus
-and the right input is literal, the compiler emits intermediate MM1
-conversions. This keeps the MM0 statements unchanged. Check resource limits separately for chains in mixed programs.
+The ordinary and `--selectors` entries require the 25,993-byte column
+genesis. Use the compiler revision recorded by a historical replay when
+rebuilding its archived package.
 
 [中文](README.zh-CN.md) · [Example](tests/example.o64) · [Host guide](.chrono-harness/USAGE.md)
 
@@ -182,9 +168,7 @@ and three operands. Use unsigned decimal, 0x hex or $N to refer to a previous
 zero-based row. A hash starts a comment. Maximum 4096 instructions and 512 KiB.
 The compiler rejects undefined instructions. Generated Rust
 preserves references.
-Compile program.rs directly with Rust 2021 without a kernel library. For programs outside the arithmetic path,
-the K1 certificate retains
-original ordinals and literal slots. MM0 and MM1 express conditional conversions.
+Compile program.rs directly with Rust 2021 without a kernel library.
 The caller supplies the trusted vocabulary and separate source and goals.
 The compiler stages all output files before publishing a fresh output directory.
 
@@ -193,7 +177,9 @@ trace. Supply an unsigned decimal initial state on line one and one packed
 K0 increment and denominator pair per line thereafter. Every attempted rule
 emits hit. Only the first match emits step and restarts the scan. A full
 scan of misses ends the trace. Overflow, invalid rules and exhausted bounds
-fail. Both modes limit the whole output to 4096 rows and 48 MiB before writing.
+fail. The ordered entry retains the K1 certificate and conditional MM0 and
+MM1 for each segment. Both modes limit the whole output to 4096 rows and
+48 MiB before writing.
 
 After every 128 successful transitions a fresh part begins, even when it
 will contain only the final scan. Each part has partN.o64 and five matching
