@@ -23,7 +23,10 @@ operands and previous outputs, using the same .o64 word definitions.
 
 The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output
-byte including the runtime. K5 checks segmented word operations. Control,
+byte including the runtime. The verified scalar closure checks replay segments
+with opcodes 21 through 32 against the word relations, using the original
+operand slots and segment-local references. Replay segments with explicit
+business calls and business audits use the frozen checker. Control,
 allocation, I/O, Rust semantics and rustc remain external. The research
 repository checks business results against independent goals. See the
 [module and limit table](README.zh-CN.md#自举) and

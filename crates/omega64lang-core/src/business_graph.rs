@@ -34,7 +34,7 @@ pub enum ObservationError {
     requires row < goals.len(), slot < 3,
     ensures ok == premise(goals@, row as int, reference_at(refs, slot as int), raw, value),
 ))]
-fn matches_operand(
+pub(crate) fn matches_operand(
     goals: &[Observation], row: usize, refs: u64, slot: usize, raw: u64, value: u64,
 ) -> bool {
     if reference_slot(refs, slot) {

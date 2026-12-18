@@ -19,6 +19,7 @@ pub mod business_render;
 pub mod business_runtime;
 mod bounds;
 pub mod division_proof;
+pub mod scalar_closure;
 mod native_k5;
 #[cfg(verus_keep_ghost)]
 mod native_laws;

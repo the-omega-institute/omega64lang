@@ -191,6 +191,8 @@ fn arithmetic_replay_matches_unsigned_boundaries() {
     assert_eq!(word.value, 4100);
     let stats = trace.finish().unwrap();
     assert_eq!(stats.segments, 2);
+    assert_eq!(stats.scalar_segments, 2);
+    assert_eq!(stats.scalar_rows, stats.rows);
     assert_eq!(stats.peak_rows, 4096);
     assert!(stats.edges > 4096);
 }
@@ -209,6 +211,75 @@ fn k5_rejects_a_false_result_and_bad_reference() {
     wrong.value = 4;
     trace.row(22, [wrong, 1.into(), 0.into()], 5);
     assert!(trace.finish().unwrap_err().contains("Premise(1)"));
+}
+
+#[test]
+fn closure_keeps_a_mixed_segment_under_the_frozen_checker() {
+    use super::k5::Trace;
+
+    let mut trace = Trace::new();
+    let first = trace.row(22, [1.into(), 2.into(), 0.into()], 3);
+    let population = trace.raw(false, 4, first, 0.into(), 0.into()).unwrap();
+    let last = trace.numeric(0, population, first).unwrap();
+    assert_eq!(last.value, 5);
+    let stats = trace.finish().unwrap();
+    assert_eq!((stats.rows, stats.edges, stats.segments), (3, 3, 1));
+    assert_eq!((stats.scalar_rows, stats.scalar_segments), (0, 0));
+
+    let mut trace = Trace::new();
+    trace.row(4, [3.into(), 0.into(), 0.into()], 2);
+    trace.row(22, [1.into(), 2.into(), 0.into()], 4);
+    assert!(trace.finish().unwrap_err().contains("Rule(1)"));
+
+    let mut trace = Trace::new();
+    let word = trace.raw(false, 22, 1.into(), 2.into(), 0.into()).unwrap();
+    assert_eq!(word.value, 3);
+    let stats = trace.finish().unwrap();
+    assert_eq!((stats.rows, stats.scalar_rows), (1, 0));
+}
+
+#[test]
+fn scalar_closure_matches_frozen_word_relations_and_reports_the_first_fault() {
+    use omega64lang_core::business_graph::{Observation, RawNode};
+    use omega64lang_core::scalar_closure::{check, trace_row, Failure};
+    use omega64mm0_core::{check_closed, eval, Goal, Node, CLOSED};
+
+    let choices = [0, 1, 2, 31, 63, 64, 65, 1 << 63, u64::MAX - 1, u64::MAX];
+    for op in 21..=32 {
+        for x in choices {
+            for y in choices {
+                for z in [0, 1] {
+                    let y = if op == 32 { 0 } else { y };
+                    let node = RawNode { op, refs: 0, x, y, z };
+                    let frozen = Node { op, refs: 0, x, y, z };
+                    let value = eval(op, x, y, z);
+                    for out in [value.unwrap_or(0), value.unwrap_or(0) ^ 1] {
+                        let witness = [CLOSED, 1, op, 0, x, y, z, x ^ out];
+                        let result = check(&[node], &[Observation { op, x, y, z, out }]);
+                        let want = check_closed(&[frozen], &[Goal { op, x, y, z, out }], &witness);
+                        assert_eq!(result.is_ok(), want.is_ok(), "{op} {x} {y} {z} -> {out}");
+                    }
+                }
+            }
+        }
+    }
+
+    let (first, a) = trace_row(5, 22, (1, None), (2, None), (0, None), 3);
+    let (second, b) = trace_row(5, 22, (3, Some((5, 0))), (3, Some((4, 0))), (0, None), 6);
+    assert_eq!((second.refs, second.x, second.y), (1, 0, 3));
+    assert_eq!(check(&[first, second], &[a, b]), Ok(()));
+    assert_eq!(check(&[], &[]), Err(Failure::Shape));
+    assert_eq!(check(&[first], &[]), Err(Failure::Shape));
+    assert_eq!(check(&vec![first; 4097], &[]), Err(Failure::Limit));
+    assert_eq!(check(&[first, second], &[Observation { out: 4, ..a }, b]), Err(Failure::Rule(0)));
+    assert_eq!(check(&[first, second], &[a, Observation { op: 24, x: 9, ..b }]), Err(Failure::Graph(1)));
+    assert_eq!(check(&[first, second], &[a, Observation { x: 4, out: 7, ..b }]), Err(Failure::Premise(1)));
+    assert_eq!(check(&[first, RawNode { x: 1, ..second }], &[a, b]), Err(Failure::Premise(1)));
+    let (with_third_ref, c) = trace_row(5, 22, (1, None), (2, None), (0, Some((5, 0))), 3);
+    let zero = Observation { x: 0, y: 0, out: 0, ..a };
+    let zero_node = RawNode { x: 0, y: 0, ..first };
+    assert_eq!(with_third_ref.refs, 4);
+    assert_eq!(check(&[zero_node, with_third_ref], &[zero, c]), Err(Failure::Rule(1)));
 }
 
 #[test]
