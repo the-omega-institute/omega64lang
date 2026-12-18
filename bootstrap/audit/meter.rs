@@ -160,6 +160,9 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("sel_column_tables", &[17]),
         ("sel_logic_tables", &[4, 5]),
         ("sel_column_kind", &[]),
+        ("sel_address_axes", &[]),
+        ("sel_plane_part", &[4]),
+        ("sel_no11_part", &[4]),
         ("sel_row_name", &[]),
         ("sel_ok_board", &[65]),
         ("sel_error", &[]),
@@ -318,6 +321,35 @@ fn shift_columns_keep_wrapped_source_bits_and_resolved_distances() {
             let b = u8::from(in_range);
             let args = if result >> bit & 1 == 0 { "ok bad" } else { "bad ok" };
             goal.push_str(&format!(" ( meet{a}{b} {args} )"));
+        }
+        goal.push_str(" $");
+        for (index, suffix) in ["witness", "sound"].into_iter().enumerate() {
+            let at = 2 * row + index;
+            assert_eq!(specs[at], format!("theorem {stem}_{suffix}: {hyp} > {goal};"));
+            assert_eq!(proofs[at], format!("pub theorem {stem}_{suffix} (h: {hyp}): {goal} = 'h;"));
+        }
+    }
+}
+
+#[test]
+fn board_columns_keep_both_three_bit_conditions() {
+    let input = "plus 45 0 0\nplus 36 0 0\nplane $0 $1 0\nno11 0 0 0\n";
+    let (spec, proof) = replay_columns(input);
+    let specs: Vec<_> = spec.lines().collect();
+    let proofs: Vec<_> = proof.lines().collect();
+    assert_eq!((specs.len(), proofs.len()), (8, 8));
+    let hyp = format!("$ board{} $", " ok".repeat(64));
+    for (row, stem) in [(2, "row2op15ref3x0y1z0"), (3, "row3op19ref0x0y0z0")] {
+        let mut goal = "$ board".to_owned();
+        for i in 0..64 {
+            let (a, b) = if row == 2 {
+                (i & 45 & 7 == 36 & 7, i & 45 & 56 == 36 & 56)
+            } else {
+                let adjacent = i & (i << 1);
+                (adjacent & 14 == 0, adjacent & 48 == 0)
+            };
+            let args = if a && b { "bad ok" } else { "ok bad" };
+            goal.push_str(&format!(" ( meet{}{} {args} )", u8::from(a), u8::from(b)));
         }
         goal.push_str(" $");
         for (index, suffix) in ["witness", "sound"].into_iter().enumerate() {

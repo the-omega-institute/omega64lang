@@ -457,6 +457,16 @@ proof fn prefix_bit(op:u64,x:u64,y:u64,len:nat,i:u64)
     }
 }
 
+pub(super) proof fn no11_address(i: u64)
+    requires i < 64,
+    ensures (i & (i << 1u32) == 0) == (i % 4 != 3 && (i/2) % 4 != 3
+        && (i/4) % 4 != 3 && (i/8) % 4 != 3 && i/16 != 3),
+{
+    assert((i & (i << 1u32) == 0) == (i % 4 != 3 && (i/2) % 4 != 3
+        && (i/4) % 4 != 3 && (i/8) % 4 != 3 && i/16 != 3)) by(bit_vector)
+            requires i < 64;
+}
+
 pub(super) proof fn finish_board(g: Goal)
     requires domain(g.op,g.x,g.y,g.z),
         match g.op {
@@ -493,9 +503,7 @@ pub(super) proof fn finish_board(g: Goal)
                 assert((x & i) == (i & x)) by(bit_vector);
                 assert(k5::at(g,i));
             } else {
-                assert((i & (i << 1u32) == 0) == (i % 4 != 3 && (i/2) % 4 != 3
-                    && (i/4) % 4 != 3 && (i/8) % 4 != 3 && i/16 != 3)) by(bit_vector)
-                        requires i < 64;
+                no11_address(i);
                 assert(k5::at(g,i));
             }
         }
