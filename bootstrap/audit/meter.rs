@@ -479,6 +479,23 @@ fn division_columns_keep_quotient_halves_and_remainder_product() {
     ]);
 }
 
+#[test]
+fn product_and_tick_columns_encode_partial_products_and_euclidean_tail() {
+    assert_arithmetic_columns(concat!(
+        "plus 18446744073709551615 0 0\n",
+        "plus 4294967297 0 0\n",
+        "times $0 $1 0\n",
+        "tick 0 18446744073709551615 0\n",
+        "tick 55 34 0\n",
+        "tick 7540113804746346429 12200160415121876738 0\n",
+    ), &[
+        (2, "row2op23ref3x0y1z0", "add", u64::MAX, 0xffffffff00000000),
+        (3, "row3op14ref0x0y18446744073709551615z0", "add", 1, 0),
+        (4, "row4op14ref0x55y34z0", "add", 1, 7),
+        (5, "row5op14ref0x7540113804746346429y12200160415121876738z0", "add", 1, 91),
+    ]);
+}
+
 fn assert_arithmetic_columns(input: &str, expected: &[(usize, &str, &str, u64, u64)]) {
     let (spec, proof) = replay_columns(input);
     let specs: Vec<_> = spec.lines().collect();
@@ -503,7 +520,8 @@ fn assert_arithmetic_columns(input: &str, expected: &[(usize, &str, &str, u64, u
             sound.push_str(&format!(" ( {family}{a}{b}{flag} {s} )"));
             flag = next;
         }
-        assert_eq!(flag, 0);
+        let final_flag = if family == "add" { x.overflowing_add(y).1 } else { x < y };
+        assert_eq!(flag, i64::from(final_flag));
         for (index, (suffix, mut goal)) in [("witness", witness), ("sound", sound)].into_iter().enumerate() {
             goal.push_str(" $");
             let at = 2 * row + index;
