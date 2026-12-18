@@ -597,6 +597,15 @@ pub(super) proof fn finish_component(g: Goal)
     reveal(k5::meaning);
 }
 
+pub(super) proof fn finish_component_sum(g: Goal)
+    requires g.op == 9 || g.op == 10 || g.op == 33, g.z < 4,
+        (g.out as i64) as int == k5::partial(g,4),
+    ensures k5::meaning(g),
+{
+    encoded_component(g,4);
+    reveal(k5::meaning);
+}
+
 pub(super) proof fn finish_word(g: Goal)
     requires domain(g.op,g.x,g.y,g.z),
         match g.op {

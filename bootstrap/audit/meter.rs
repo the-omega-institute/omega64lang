@@ -514,6 +514,26 @@ fn crt_columns_keep_all_three_raw_slots_and_resolved_weights() {
     ]);
 }
 
+#[test]
+fn component_columns_keep_the_signed_high_and_low_lane_sums() {
+    assert_arithmetic_columns(concat!(
+        "plus 0x00020001fffe0003 0 0\n",
+        "plus 0x000000010002ffff 0 0\n",
+        "plus 1 0 0\n",
+        "dot $0 $1 0\n",
+        "spin $0 $1 $2\n",
+        "spin $0 $1 2\n",
+        "mulq $0 $1 $2\n",
+        "mulq $0 $1 2\n",
+    ), &[
+        (3, "row3op9ref3x0y1z0", "add", 1, (-7i64) as u64),
+        (4, "row4op10ref7x0y1z2", "add", 2, 4),
+        (5, "row5op10ref3x0y1z2", "add", 3, (-3i64) as u64),
+        (6, "row6op33ref7x0y1z2", "add", 2, (-4i64) as u64),
+        (7, "row7op33ref3x0y1z2", "add", 5, 3),
+    ]);
+}
+
 fn assert_arithmetic_columns(input: &str, expected: &[(usize, &str, &str, u64, u64)]) {
     let (spec, proof) = replay_columns(input);
     let specs: Vec<_> = spec.lines().collect();
