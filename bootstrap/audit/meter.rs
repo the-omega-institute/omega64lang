@@ -496,6 +496,24 @@ fn product_and_tick_columns_encode_partial_products_and_euclidean_tail() {
     ]);
 }
 
+#[test]
+fn crt_columns_keep_all_three_raw_slots_and_resolved_weights() {
+    assert_arithmetic_columns(concat!(
+        "plus 2 0 0\n",
+        "plus 3 0 0\n",
+        "plus 4 0 0\n",
+        "crt 0 0 0\n",
+        "crt $0 $1 $2\n",
+        "crt 2 3 $2\n",
+        "crt 0 0 2\n",
+    ), &[
+        (3, "row3op13ref0x0y0z0", "sub", 0, 0),
+        (4, "row4op13ref7x0y1z2", "sub", 359, 300),
+        (5, "row5op13ref4x2y3z2", "sub", 359, 300),
+        (6, "row6op13ref0x0y0z2", "sub", 72, 60),
+    ]);
+}
+
 fn assert_arithmetic_columns(input: &str, expected: &[(usize, &str, &str, u64, u64)]) {
     let (spec, proof) = replay_columns(input);
     let specs: Vec<_> = spec.lines().collect();

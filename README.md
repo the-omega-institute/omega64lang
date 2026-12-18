@@ -84,7 +84,7 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 ## Column proofs
 
 For a program containing only `pinch`, `coherence`, `transpose`, `count`,
-`zoom`, `eyes`, `quot`, `rem`, `tick`, `plane`, `cell`, `shell`, `conj`, `no11`,
+`zoom`, `eyes`, `quot`, `rem`, `crt`, `tick`, `plane`, `cell`, `shell`, `conj`, `no11`,
 `shadow`, `plus`, `times`, `minus`, `neg`, `meet`, `and`, `or`, `xor`, `shl`, `shr`,
 `div` and `mod`, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
@@ -133,6 +133,8 @@ The `times` columns add two partial products modulo `2^64`. They multiply
 positions, respectively. The `tick` columns add 1 to the Euclidean division
 count starting at `(y, x % y)`. The initial divisor is positive. The
 sequence in `program.nodes` includes the final zero remainder.
+The `crt` columns subtract `(s / 60) * 60` from `s = 40*x + 45*y + 36*z`.
+The resolved residues satisfy `x < 3`, `y < 4` and `z < 5`.
 References keep the source row number in the theorem stem.
 
 The compiler's prefix length check only catches size mismatches. Verify the

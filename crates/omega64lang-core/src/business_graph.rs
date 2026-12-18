@@ -557,6 +557,19 @@ pub proof fn tick_meaning(g: Goal)
     crate::native_laws::finish_tick(g);
 }
 
+/// Lift the CRT column result into the closed word relation.
+pub proof fn crt_meaning(g: Goal)
+    requires
+        g.op == 13,
+        g.x < 3,
+        g.y < 4,
+        g.z < 5,
+        g.out as int == (40 * g.x as int + 45 * g.y as int + 36 * g.z as int) % 60,
+    ensures meaning(g),
+{
+    crate::native_laws::finish_fields(g);
+}
+
 pub open spec fn closed(nodes: Seq<RawNode>, goals: Seq<Goal>) -> bool {
     &&& 0 < nodes.len() <= 4096
     &&& goals.len() == nodes.len()
