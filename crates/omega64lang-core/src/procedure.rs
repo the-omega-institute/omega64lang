@@ -840,6 +840,7 @@ pub enum DataFault<E> {
     Frame,
     Unknown,
     Arity,
+    Numeric,
     Take(Fault),
     Index,
     Handle(u64),
@@ -853,6 +854,7 @@ pub enum DataFault<E> {
     ensures
         *final(fuel) <= *old(fuel),
         frame_prefix(old(stack)@, final(stack)@, base as nat),
+        first && *old(fuel) == 0 ==> out == Err(Fault::Fuel) && final(stack)@ == old(stack)@,
         out.is_ok() ==> base + take <= old(stack)@.len()
             && final(stack)@ == old(stack)@.take(old(stack)@.len() - take)
             && *final(fuel) + take + (if first { 1int } else { 0int }) == *old(fuel)
@@ -874,6 +876,8 @@ fn take_group(stack: &mut Vec<ReplayWord>, args: &mut [ReplayWord; 4], base: usi
     ensures
         *final(fuel) <= *old(fuel),
         frame_prefix(old(stack)@, final(stack)@, base as nat),
+        *old(fuel) == 0 && take <= 4 && (!matches!(op, 17 | 20 | 24) || take == 2)
+            ==> out == Err(DataFault::Take(Fault::Fuel)) && final(stack)@ == old(stack)@,
         out.is_ok() ==> take <= 4 && *final(fuel) + take + 1 == *old(fuel)
             && base + take <= old(stack)@.len()
             && final(stack)@ == old(stack)@.take(old(stack)@.len() - take)
@@ -964,6 +968,21 @@ pub open spec fn delivered<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option
     ensures
         *final(fuel) <= *old(fuel),
         base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+        match kind {
+            Kind::Op(i) => {
+                &&& base <= old(stack)@.len() && i < ops.len() && *old(fuel) == 0
+                    && ops@[i as int].1 <= 4 && (!matches!(i, 17 | 20 | 24) || ops@[i as int].1 == 2)
+                    ==> out == Err(DataFault::Take(Fault::Fuel))
+                        && final(stack)@ == old(stack)@ && final(slots)@ == old(slots)@
+                &&& out.is_ok() && matches!(i, 17 | 20 | 24) ==>
+                    base + 2 <= old(stack)@.len() && 0 < old(stack)@.last().value < buffers
+                &&& out.is_ok() && i <= 11 ==> base + 2 <= old(stack)@.len()
+                    && final(stack)@.len() + 1 == old(stack)@.len()
+                    && crate::audit_rules::word_result(i, old(stack)@[old(stack)@.len()-2].value,
+                        old(stack)@.last().value, final(stack)@.last().value)
+            },
+            _ => true,
+        },
         out.is_ok() ==> data_effect(kind, ops@, base,
             old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
         out.is_ok() ==> match kind {
@@ -1013,6 +1032,13 @@ pub fn data_step<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWor
     };
     let count = if output.is_some() { 1 } else { 0 };
     if count != give { return Err(DataFault::Arity); }
+    if let Kind::Op(i) = kind {
+        if i <= 11 {
+            if take != 2 || give != 1 { return Err(DataFault::Arity); }
+            let expected = crate::audit_rules::word_binary(i, args[0].value, args[1].value);
+            if expected != Some(output.unwrap().value) { return Err(DataFault::Numeric); }
+        }
+    }
     let (spent, status) = commit_output(stack, base, output, *fuel);
     *fuel -= spent;
     if let Err(e) = status { return Err(DataFault::Output(e)); }

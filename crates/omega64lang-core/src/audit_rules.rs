@@ -261,25 +261,30 @@ pub fn word_lowering(op: usize, depth: usize) -> Option<WordLowering> {
     })
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn word_result(op: usize, a: u64, b: u64, out: u64) -> bool {
+    &&& op <= 11 && ((op != 3 && op != 4) || b != 0)
+    &&& op == 0 ==> out as int == (a as int + b as int) % 0x10000000000000000
+    &&& op == 1 ==> out as int == (a as int - b as int) % 0x10000000000000000
+    &&& op == 2 ==> out as int == (a as int * b as int) % 0x10000000000000000
+    &&& op == 3 ==> out == a / b
+    &&& op == 4 ==> out == a % b
+    &&& op == 5 ==> out == if b < 64 { a << b } else { 0u64 }
+    &&& op == 6 ==> out == if b < 64 { a >> b } else { 0u64 }
+    &&& op == 7 ==> out == a & b
+    &&& op == 8 ==> out == a | b
+    &&& op == 9 ==> out == a ^ b
+    &&& op == 10 ==> out == if a == b { 1u64 } else { 0u64 }
+    &&& op == 11 ==> out == if a < b { 1u64 } else { 0u64 }
+}
+}
+
 /// Compute the procedure word result before constructing the K5 witness.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         r.is_some() <==> op <= 11 && ((op != 3 && op != 4) || b != 0),
-        r.is_some() ==> {
-            let out = r.unwrap();
-            &&& op == 0 ==> out as int == (a as int + b as int) % 0x10000000000000000
-            &&& op == 1 ==> out as int == (a as int - b as int) % 0x10000000000000000
-            &&& op == 2 ==> out as int == (a as int * b as int) % 0x10000000000000000
-            &&& op == 3 ==> out == a / b
-            &&& op == 4 ==> out == a % b
-            &&& op == 5 ==> out == if b < 64 { a << b } else { 0u64 }
-            &&& op == 6 ==> out == if b < 64 { a >> b } else { 0u64 }
-            &&& op == 7 ==> out == a & b
-            &&& op == 8 ==> out == a | b
-            &&& op == 9 ==> out == a ^ b
-            &&& op == 10 ==> out == if a == b { 1u64 } else { 0u64 }
-            &&& op == 11 ==> out == if a < b { 1u64 } else { 0u64 }
-        },
+        r.is_some() ==> word_result(op, a, b, r.unwrap()),
 ))]
 pub fn word_binary(op: usize, a: u64, b: u64) -> Option<u64> {
     if (op == 3 || op == 4) && b == 0 {

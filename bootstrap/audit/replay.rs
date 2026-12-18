@@ -215,7 +215,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary ba676b9a04feaa125989276d0e7020c682bf8a1d16a9cf0eee7cb0e67532d957 将实际原语表、堆长度和栈交给核验过的数据步骤，宿主分配文本或执行原语，并转交扣费与诊断。
+    // verus-boundary fb4cef983b3ee2619a1f125256d23823f1a4ea14fbd4e8ff9d07d912bcf2877a 将实际原语表、堆长度和栈交给核验过的数据步骤，宿主分配文本或执行原语，并转交扣费与诊断。
     fn step(
         &mut self,
         kind: Kind,
@@ -245,6 +245,7 @@ impl Interpreter<'_> {
             | DataFault::Output(Fault::Fuel) => "tick limit exceeded".into(),
             DataFault::Unknown => "unknown primitive".into(),
             DataFault::Arity => "invalid primitive arity".into(),
+            DataFault::Numeric => "incorrect numeric result".into(),
             DataFault::Index => "offset does not fit host index".into(),
             DataFault::Handle(word) => format!("invalid buffer handle {word}"),
             DataFault::Host(error) => error,

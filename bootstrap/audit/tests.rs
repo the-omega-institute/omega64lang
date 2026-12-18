@@ -406,6 +406,20 @@ fn main | index data copy :
 }
 
 #[test]
+fn numeric_callbacks_cannot_publish_incorrect_results() {
+    use omega64lang_core::procedure::{data_step, Kind};
+    for (op, b, forged) in [(1, 5, 123), (3, 0, 1), (4, 0, 0), (5, 64, 19), (11, 5, 1)] {
+        let mut stack = vec![literal(7), literal(19), literal(b)];
+        let mut fuel = 4;
+        let result = data_step(Kind::Op(op), &source::PRIMITIVES, 1, &mut stack, &mut [], 1,
+            &mut fuel, |_, _| Ok::<_, ()>(Some(literal(forged))));
+        assert!(result.is_err(), "accepted op {op} with result {forged}");
+        assert_eq!(stack, [literal(7)]);
+        assert_eq!(fuel, 1);
+    }
+}
+
+#[test]
 fn primitive_results_must_match_the_declared_arity_even_in_release() {
     use omega64lang_core::control::ReplayWord;
     use omega64lang_core::procedure::{data_step, DataFault, Kind};
@@ -418,11 +432,12 @@ fn primitive_results_must_match_the_declared_arity_even_in_release() {
             stack.extend_from_slice(&words);
             let mut fuel = 6;
             let mut invoked = false;
+            let value = [2, 0, 1, 1, 0, 2, 0, 1, 1, 0, 1, 0].get(op).copied().unwrap_or(9);
             let out = data_step(Kind::Op(op), &source::PRIMITIVES, 2,
                 &mut stack, &mut [], 1, &mut fuel, |args, n| {
                     invoked = true;
                     assert_eq!(&args[..n], words);
-                    Ok::<_, ()>((count == 1).then_some(literal(9)))
+                    Ok::<_, ()>((count == 1).then_some(literal(value)))
                 });
             assert!(invoked);
             if count != give {
@@ -434,7 +449,7 @@ fn primitive_results_must_match_the_declared_arity_even_in_release() {
                 assert_eq!(fuel, 5 - take - give);
                 assert_eq!(stack[0], literal(7));
                 assert_eq!(stack.len(), 1 + give);
-                if give == 1 { assert_eq!(stack[1], literal(9)); }
+                if give == 1 { assert_eq!(stack[1], literal(value)); }
             }
         }
     }
