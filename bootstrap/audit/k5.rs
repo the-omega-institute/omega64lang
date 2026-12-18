@@ -1,5 +1,7 @@
 use omega64lang_core::audit_rules::{nonzero, segment_fits, word_binary, K5_ROWS as ROWS};
 use omega64lang_core::business_graph::{replay_value, Observation, RawNode};
+use omega64lang_core::control::literal;
+pub use omega64lang_core::control::ReplayWord as Word;
 use omega64lang_core::scalar_closure;
 use std::time::{Duration, Instant};
 
@@ -14,22 +16,6 @@ const SHR: u64 = 29;
 const DIV: u64 = 30;
 const MOD: u64 = 31;
 const NEG: u64 = 32;
-
-#[derive(Clone, Copy, Default)]
-pub struct Word {
-    pub value: u64,
-    origin: Option<(usize, u64)>,
-}
-
-impl From<u64> for Word {
-    // verus-boundary 8f56d072ee83297ed02c6f5c4c865adf29fe732e2b16c86698c8261d08f0f3fa 将宿主 u64 包装为 VM 字面量，来源字段为空，因此进入 K5 行时使用字值。
-    fn from(value: u64) -> Self {
-        Self {
-            value,
-            origin: None,
-        }
-    }
-}
 
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -86,16 +72,16 @@ impl Trace {
         }
     }
 
-    // verus-boundary 7ae2b5085739f9aaf74d2072d60794e795402155366b0a4cfc6b14556dcd4c7a 把两个字操作数转成 K5 三槽调用，第三槽使用无来源的字面零。
+    // verus-boundary 4991763eeebbe2f37bceab223d485aff73d7def9caec14f311d3c781c94f4213 把两个字操作数转成 K5 三槽调用，第三槽使用无来源的字面零。
     fn binary(&mut self, op: u64, x: Word, y: Word, out: u64) -> Word {
-        self.row(op, [x, y, 0.into()], out)
+        self.row(op, [x, y, literal(0)], out)
     }
 
-    // verus-boundary ff7f8d57ba545bcd9741e33292f34b8dde99c30079f96d8e2b6869f668e799ff 把非零谓词展开为 K5 的取负、按位或与右移，用 Verus 核验的非零值作为末行候选，整段由独立闭合检查核验。
+    // verus-boundary b2842616cff399789573bae3d50478d23d01542a25b6167624fa3d9ec863e7bc 把非零谓词展开为 K5 的取负、按位或与右移，用 Verus 核验的非零值作为末行候选，整段由独立闭合检查核验。
     fn nonzero(&mut self, word: Word) -> Word {
-        let neg = self.row(NEG, [word, 0.into(), 0.into()], word.value.wrapping_neg());
+        let neg = self.row(NEG, [word, literal(0), literal(0)], word.value.wrapping_neg());
         let bits = self.binary(OR, word, neg, word.value | neg.value);
-        self.binary(SHR, bits, 63.into(), nonzero(word.value))
+        self.binary(SHR, bits, literal(63), nonzero(word.value))
     }
 
     // verus-boundary 04e0997de78f6f8b90ad7029ec34398c5755dbace59a6ebf7fe8bc5e07315431 预留三行后编码非零检查，将 0 或 1 结果转换为 VM 分支布尔值。解释器使用该值转移，审计成功要求所在段通过闭合检查。
@@ -104,7 +90,7 @@ impl Trace {
         Ok(self.nonzero(word).value != 0)
     }
 
-    // verus-boundary a3bdcded854701674dff4fe4abda63ef70fe4e23e6b92c722afa7468793e1365 将 VM 的 0 至 11 号二元字操作映射到冻结 K5 行或等式展开。候选返回字来自 Verus 核验的 word_binary，关系检查独立核验行结果，Rust 负责宽移位分支与 VM 操作映射。
+    // verus-boundary 9075094dd3677fd2e0c475ac40c920ded37c3f55bf0f7996abc60806e0df2f25 将 VM 的 0 至 11 号二元字操作映射到冻结 K5 行或等式展开。候选返回字来自 Verus 核验的 word_binary，关系检查独立核验行结果，Rust 负责宽移位分支与 VM 操作映射。
     pub fn numeric(&mut self, op: usize, x: Word, y: Word) -> Result<Word, String> {
         self.room(match op {
             5 | 6 if y.value >= 64 => 2,
@@ -127,7 +113,7 @@ impl Trace {
             4 => MOD,
             5 | 6 if b >= 64 => {
                 // K5 shifts require distances below 64. Certify the guard and zero separately.
-                self.binary(SHR, y, 6.into(), b >> 6);
+                self.binary(SHR, y, literal(6), b >> 6);
                 return Ok(self.binary(XOR, x, x, value));
             }
             5 => SHL,
@@ -138,37 +124,37 @@ impl Trace {
             10 => {
                 let difference = self.binary(XOR, x, y, a ^ b);
                 let nonzero = self.nonzero(difference);
-                return Ok(self.binary(XOR, nonzero, 1.into(), value));
+                return Ok(self.binary(XOR, nonzero, literal(1), value));
             }
             11 => {
                 // The most significant subtraction borrow decides unsigned comparison.
-                let inverted_a = self.binary(XOR, x, u64::MAX.into(), !a);
+                let inverted_a = self.binary(XOR, x, literal(u64::MAX), !a);
                 let generate = self.binary(AND, inverted_a, y, !a & b);
                 let unequal = self.binary(XOR, x, y, a ^ b);
-                let equal = self.binary(XOR, unequal, u64::MAX.into(), !(a ^ b));
+                let equal = self.binary(XOR, unequal, literal(u64::MAX), !(a ^ b));
                 let difference = self.binary(SUB, x, y, a.wrapping_sub(b));
                 let propagate = self.binary(AND, equal, difference, equal.value & difference.value);
                 let borrows =
                     self.binary(OR, generate, propagate, generate.value | propagate.value);
-                return Ok(self.binary(SHR, borrows, 63.into(), value));
+                return Ok(self.binary(SHR, borrows, literal(63), value));
             }
             _ => unreachable!("word_binary rejected this opcode"),
         };
         Ok(self.binary(opcode, x, y, value))
     }
 
-    // verus-boundary 7eace54f44d56587fc6c79aa3ef08699958e0da232ea48ce3db0bda2821e9230 用已核验的运行时检查原始三槽，按返回元数保留来源。宿主负责分段、记录和选择返回值，独立段检查复核每个合法调用。
+    // verus-boundary 130f0d6e8828a642d13b5ba210868da5b7c5f87b52e670e08643686afd21a359 用已核验的运行时检查原始三槽，按返回元数保留来源。宿主负责分段、记录和选择返回值，独立段检查复核每个合法调用。
     pub fn raw(&mut self, valid: bool, op: u64, x: Word, y: Word, z: Word) -> Result<Word, String> {
         let Some((result, used)) = replay_value(op, x.value, y.value, z.value) else {
             self.stats.raw_invalid += 1;
-            return Ok(0.into());
+            return Ok(literal(0));
         };
         self.room(1)?;
         self.has_raw_rows = true;
         let mut args = [x, y, z];
-        args[used as usize..].fill(0.into());
+        args[used as usize..].fill(literal(0));
         let word = self.row(op, args, result);
-        Ok(if valid { 1.into() } else { word })
+        Ok(if valid { literal(1) } else { word })
     }
 
     // verus-boundary de47fda18346025b6128fccdb2560321e43834abd22e081f5ced82e494274d40 非空段按实际操作号选用标量闭合或完整混合段核验。仅在核验成功后累计计数并清空。

@@ -1,6 +1,6 @@
 //! Local execution and reachability checks for procedure control flow.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{assert_seqs_equal, prelude::*};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -513,6 +513,305 @@ pub fn commit_output<T>(
     }
     push_frame(stack, base, word);
     (1, Ok(()))
+}
+
+/// Values keep their K5 source across a local load or store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayWord {
+    pub value: u64,
+    pub origin: Option<(usize, u64)>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.value == value, out.origin.is_none(),
+))]
+pub fn literal(value: u64) -> ReplayWord {
+    ReplayWord { value, origin: None }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Local {
+    Push(u64),
+    Get(usize),
+    Set(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalFault {
+    Slot,
+    Frame,
+    Fuel,
+    Underflow,
+    Overflow,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn local_slot_ok(op: Local, count: nat) -> bool {
+    match op {
+        Local::Push(_) => true,
+        Local::Get(i) | Local::Set(i) => i < count,
+    }
+}
+
+pub open spec fn local_status(op: Local, count: nat, base: usize, height: nat, fuel: usize)
+    -> Result<(), LocalFault>
+{
+    if !local_slot_ok(op, count) { Err(LocalFault::Slot) }
+    else if base > height { Err(LocalFault::Frame) }
+    else if fuel == 0 { Err(LocalFault::Fuel) }
+    else if op is Set {
+        if base == height { Err(LocalFault::Underflow) } else { Ok(()) }
+    } else if height >= 16384 { Err(LocalFault::Overflow) }
+    else { Ok(()) }
+}
+
+pub open spec fn local_stack(op: Local, stack: Seq<ReplayWord>, slots: Seq<ReplayWord>)
+    -> Seq<ReplayWord>
+{
+    match op {
+        Local::Push(n) => stack.push(ReplayWord { value: n, origin: None }),
+        Local::Get(i) => stack.push(slots[i as int]),
+        Local::Set(_) => stack.drop_last(),
+    }
+}
+
+pub open spec fn local_slots(op: Local, stack: Seq<ReplayWord>, slots: Seq<ReplayWord>)
+    -> Seq<ReplayWord>
+{
+    match op {
+        Local::Set(i) => slots.update(i as int, stack.last()),
+        _ => slots,
+    }
+}
+}
+
+pub const LOCAL_PUSH: &[u8; 4] = &[b'h', b'.', b'p', b'('];
+pub const LOCAL_GET: &[u8; 6] = &[b'h', b'.', b'p', b'(', b'r', b'['];
+pub const LOCAL_SET: &[u8; 2] = &[b'r', b'['];
+
+#[cfg(verus_keep_ghost)]
+use crate::business_render::{decimal, decimal_law, decimal_value};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn local_statement(op: Local) -> Seq<u8> {
+    match op {
+        Local::Push(n) => LOCAL_PUSH@ + decimal(n) + b");\n"@,
+        Local::Get(i) => LOCAL_GET@ + decimal(i as u64) + b"]);\n"@,
+        Local::Set(i) => LOCAL_SET@ + decimal(i as u64) + b"]=h.take();\n"@,
+    }
+}
+
+pub open spec fn local_node(op: Local) -> Seq<u8> {
+    match op {
+        Local::Push(n) => b"push "@ + decimal(n) + b"\n"@,
+        Local::Get(i) => b"get "@ + decimal(i as u64) + b"\n"@,
+        Local::Set(i) => b"set "@ + decimal(i as u64) + b"\n"@,
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn same_decimal(prefix: Seq<u8>, x: u64, y: u64, suffix: Seq<u8>)
+    requires prefix + decimal(x) + suffix == prefix + decimal(y) + suffix,
+    ensures x == y,
+{
+    decimal_law(x);
+    decimal_law(y);
+    let a = prefix + decimal(x) + suffix;
+    let b = prefix + decimal(y) + suffix;
+    assert(a.len() == b.len());
+    assert(decimal(x).len() == decimal(y).len());
+    assert_seqs_equal!(a.skip(prefix.len() as int).take(decimal(x).len() as int), decimal(x));
+    assert_seqs_equal!(b.skip(prefix.len() as int).take(decimal(y).len() as int), decimal(y));
+    assert(decimal_value(decimal(x)) == decimal_value(decimal(y)));
+}
+
+proof fn local_tag(op: Local)
+    ensures
+        (local_statement(op)[0] == b'r') == (op is Set),
+        !(op is Set) ==> ((local_statement(op)[4] == b'r') == (op is Get)),
+{
+    let s = local_statement(op);
+    match op {
+        Local::Push(n) => {
+            decimal_law(n);
+            assert(s[0] == b'h');
+            assert(s[4] == decimal(n)[0]);
+            assert(b'0' <= decimal(n)[0] <= b'9');
+        },
+        Local::Get(_) => { assert(s[0] == b'h'); assert(s[4] == b'r'); },
+        Local::Set(_) => { assert(s[0] == b'r'); },
+    }
+}
+
+/// Equal live statements recover the operation and its raw argument, even
+/// when two distinct local slots hold equal words.
+pub proof fn local_injective(a: Local, b: Local)
+    requires local_statement(a) == local_statement(b),
+    ensures a == b,
+{
+    local_tag(a);
+    local_tag(b);
+    match (a, b) {
+        (Local::Push(x), Local::Push(y)) => same_decimal(LOCAL_PUSH@, x, y, b");\n"@),
+        (Local::Get(x), Local::Get(y)) => same_decimal(LOCAL_GET@, x as u64, y as u64, b"]);\n"@),
+        (Local::Set(x), Local::Set(y)) => same_decimal(LOCAL_SET@, x as u64, y as u64, b"]=h.take();\n"@),
+        _ => {},
+    }
+}
+}
+
+/// The node is present even when control flow omits the Rust statement.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        final(nodes)@ == old(nodes)@ + local_node(op),
+        final(rust)@ == if live { old(rust)@ + local_statement(op) } else { old(rust)@ },
+))]
+pub fn append_local(rust: &mut Vec<u8>, nodes: &mut Vec<u8>, op: Local, live: bool) {
+    use crate::business_render::{append, write_decimal};
+    let (name, prefix, n, suffix): (&[u8], &[u8], u64, &[u8]) = match op {
+        Local::Push(n) => (b"push ", LOCAL_PUSH, n, b");\n"),
+        Local::Get(i) => (b"get ", LOCAL_GET, i as u64, b"]);\n"),
+        Local::Set(i) => (b"set ", LOCAL_SET, i as u64, b"]=h.take();\n"),
+    };
+    append(nodes, name);
+    write_decimal(nodes, n);
+    append(nodes, b"\n");
+    if live {
+        append(rust, prefix);
+        write_decimal(rust, n);
+        append(rust, suffix);
+    }
+}
+
+/// Supply the parser's stack_after check and its underflow diagnostic.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == if op is Set { (1usize, 0usize) } else { (0usize, 1usize) },
+))]
+pub fn local_effect(op: Local) -> (usize, usize) {
+    match op {
+        Local::Set(_) => (1, 0),
+        _ => (0, 1),
+    }
+}
+
+/// H.p and H.take charge before checking stack capacity or underflow.
+/// A malformed decoded slot or frame is rejected before either call.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out == local_status(op, old(slots)@.len(), base, old(stack)@.len(), *old(fuel)),
+        *final(fuel) as int == if local_slot_ok(op, old(slots)@.len())
+            && base <= old(stack)@.len() && *old(fuel) > 0 {
+            *old(fuel) as int - 1
+        } else { *old(fuel) as int },
+        final(stack)@ == if out.is_ok() { local_stack(op, old(stack)@, old(slots)@) }
+            else { old(stack)@ },
+        final(slots)@ == if out.is_ok() { local_slots(op, old(stack)@, old(slots)@) }
+            else { old(slots)@ },
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+))]
+pub fn replay_local(
+    op: Local, stack: &mut Vec<ReplayWord>, slots: &mut [ReplayWord], base: usize, fuel: &mut usize,
+) -> Result<(), LocalFault> {
+    if let Local::Get(i) | Local::Set(i) = op {
+        if i >= slots.len() {
+            return Err(LocalFault::Slot);
+        }
+    }
+    if base > stack.len() {
+        return Err(LocalFault::Frame);
+    }
+    let word = match op {
+        Local::Set(i) => {
+            let taken = match take_replay_word(stack, base, fuel) {
+                Ok(word) => word,
+                Err(Fault::Fuel) => return Err(LocalFault::Fuel),
+                Err(Fault::Stack) => return Err(LocalFault::Underflow),
+            };
+            slots[i] = taken;
+            return Ok(());
+        }
+        Local::Get(i) => slots[i],
+        Local::Push(n) => literal(n),
+    };
+    let (spent, status) = commit_output(stack, base, Some(word), *fuel);
+    *fuel -= spent;
+    match status {
+        Ok(()) => Ok(()),
+        Err(Fault::Fuel) => Err(LocalFault::Fuel),
+        Err(Fault::Stack) => Err(LocalFault::Overflow),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn values(words: Seq<ReplayWord>) -> Seq<u64> {
+    Seq::new(words.len(), |i: int| words[i].value)
+}
+
+/// Physical H.p / H.take semantics in bootstrap/runtime.o64. The generated
+/// stack carries no K5 origins and H.take cannot see the caller's frame base.
+pub open spec fn physical_local(op: Local, stack: Seq<u64>, slots: Seq<u64>, fuel: usize)
+    -> (Seq<u64>, Seq<u64>, Result<(), LocalFault>)
+    recommends local_slot_ok(op, slots.len()),
+{
+    if fuel == 0 {
+        (stack, slots, Err(LocalFault::Fuel))
+    } else {
+        match op {
+            Local::Set(i) => if stack.len() == 0 {
+                (stack, slots, Err(LocalFault::Underflow))
+            } else {
+                (stack.drop_last(), slots.update(i as int, stack.last()), Ok(()))
+            },
+            _ if stack.len() >= 16384 => (stack, slots, Err(LocalFault::Overflow)),
+            Local::Get(i) => (stack.push(slots[i as int]), slots, Ok(())),
+            Local::Push(n) => (stack.push(n), slots, Ok(())),
+        }
+    }
+}
+
+/// A live local statement selects one transition. A set in a nested frame
+/// needs a local word: on an empty suffix, the physical pop could otherwise
+/// consume a caller word. At the root both machines report underflow.
+pub proof fn local_correspondence(
+    emitted: Local, op: Local, stack: Seq<ReplayWord>, slots: Seq<ReplayWord>,
+    base: usize, fuel: usize,
+)
+    requires
+        local_statement(emitted) == local_statement(op),
+        local_slot_ok(op, slots.len()),
+        base <= stack.len(),
+        op is Set && base > 0 && fuel > 0 ==> base < stack.len(),
+    ensures ({
+        let status = local_status(op, slots.len(), base, stack.len(), fuel);
+        let after = if status.is_ok() { local_stack(op, stack, slots) } else { stack };
+        let locals = if status.is_ok() { local_slots(op, stack, slots) } else { slots };
+        physical_local(emitted, values(stack), values(slots), fuel)
+            == (values(after), values(locals), status)
+    }),
+{
+    local_injective(emitted, op);
+    if local_status(op, slots.len(), base, stack.len(), fuel).is_ok() {
+        match op {
+            Local::Push(n) => {
+                assert_seqs_equal!(values(local_stack(op, stack, slots)), values(stack).push(n));
+            },
+            Local::Get(i) => {
+                assert_seqs_equal!(values(local_stack(op, stack, slots)), values(stack).push(values(slots)[i as int]));
+            },
+            Local::Set(i) => {
+                assert_seqs_equal!(values(stack.drop_last()), values(stack).drop_last());
+                assert_seqs_equal!(values(local_slots(op, stack, slots)),
+                    values(slots).update(i as int, values(stack).last()));
+            },
+        }
+    }
+}
 }
 
 /// Validate the active suffix of the shared stack before transferring operands.

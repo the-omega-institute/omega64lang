@@ -3,6 +3,7 @@
 
 use super::source::{self, Kind, PRIMITIVES, REQUIRE_ROW, SHOW_ROW};
 use omega64lang_core::audit_rules::{append_word_instruction, word_lowering, WORD_RULES};
+use omega64lang_core::control::Local;
 use std::io::Write as _;
 
 const PREDICATES: &[u8] = include_bytes!("../predicates.o64");
@@ -20,7 +21,7 @@ pub(super) fn bind_machine(target: &[u8]) -> Result<(), String> {
 
 /// Reconstruct each target instruction from source identity and stack slots.
 /// This uses the audit parser's resolved calls and checked control structure.
-// verus-boundary 8a140d6fa8e306beffe29a07ae2eeb0e94222cd20253b3c3206b9adde7e4da4d 独立解析机器和包装，调用已证的二元原语槽映射与字节写入，串接其余目标语句，再比较实际前缀。
+// verus-boundary 223f8c900c5b7b58e9a450d19cde3aa80a44c97f59d3170054505b714760cf1d 独立解析机器和包装，调用已证的二元原语槽映射与字节写入，串接其余目标语句，再比较实际前缀。
 pub(super) fn validate(
     predicates: &[u8],
     machine: &[u8],
@@ -62,15 +63,15 @@ pub(super) fn validate(
         let mut depth = 0;
         for instruction in &function.code {
             match instruction.kind {
-                Kind::Push(value) => {
+                Kind::Local(Local::Push(value)) => {
                     writeln!(expected, "let s{depth}={value}u64;").unwrap();
                     depth += 1;
                 }
-                Kind::Get(slot) => {
+                Kind::Local(Local::Get(slot)) => {
                     writeln!(expected, "let s{depth}=r{slot};").unwrap();
                     depth += 1;
                 }
-                Kind::Set(slot) => {
+                Kind::Local(Local::Set(slot)) => {
                     depth -= 1;
                     writeln!(expected, "r{slot}=s{depth};").unwrap();
                 }
