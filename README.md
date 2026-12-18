@@ -96,9 +96,16 @@ unique pair to the execution proof. The reader proves that every pair in
 this byte grammar is readable, and that successful nonempty, equal-length
 results satisfy the same grammar. Its first error is determined by the
 two byte strings and the table. General compiler acceptance and equivalence
-to the historical parser remain open. File selection, UTF-8 checks,
-table selection, the calls connecting these checks and extraction of executable
-lines remain reviewed Rust. Output, assertion
+to the historical parser remain open.
+
+The CLI passes the four byte strings to the [verified decision](crates/omega64lang-core/src/business_verdict.rs).
+On success the fixed mnemonic table determines one source graph and one goal
+sequence. The candidate consists of the selected prefix and the exact canonical
+entry. A complete normal trace exists, and every complete normal trace of the
+decoded entry agrees with the goals on every row and output. This guarantee
+applies to the specified statement semantics. File selection, UTF-8 checks,
+runtime extraction and binding, and diagnostic formatting remain reviewed
+Rust. Output, assertion
 handling, rustc and the operating system are external. General compiler
 correctness requires additional proofs. See [the verification roadmap](https://github.com/the-omega-institute/omega64lang/issues/27).
 

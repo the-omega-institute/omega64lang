@@ -454,6 +454,30 @@ const BUSINESS_RUST: &str = concat!(
     "}\n",
 );
 
+#[test]
+fn business_verdict_checks_actual_bytes_before_closed_goals() {
+    use omega64lang_core::business_verdict::{check, Error};
+    use omega64lang_core::business_render::{BodyError, Part, ProgramError};
+    let run = |src, goals, rust| check(src, goals, rust, BUSINESS_TRUSTED);
+    let rust = BUSINESS_RUST.as_bytes();
+    let prefix = run(BUSINESS_SOURCE, BUSINESS_GOALS, rust).unwrap();
+    assert_eq!(prefix, b"// independently selected prefix\n");
+    assert!(matches!(run(b"", b"", b""), Err(Error::Empty)));
+    assert!(matches!(run(b"", b"bad", b""), Err(Error::Input(true, _))));
+    assert!(matches!(run(BUSINESS_SOURCE, b"", b""), Err(Error::Length(4, 0))));
+    let wrong = BUSINESS_RUST.replace("24,v0,", "24,v1,");
+    let bad_goals = std::str::from_utf8(BUSINESS_GOALS).unwrap().replace("41 1 0 42", "41 1 0 41");
+    for goals in [BUSINESS_GOALS, bad_goals.as_bytes()] {
+        let err = run(BUSINESS_SOURCE, goals, wrong.as_bytes()).unwrap_err();
+        match err {
+            Error::Program(4, ProgramError::Body(_, BodyError::Bytes(diff))) =>
+                assert!(matches!(diff.part, Part::Row(2))),
+            other => panic!("unexpected verdict {other:?}"),
+        }
+    }
+    assert!(matches!(run(BUSINESS_SOURCE, bad_goals.as_bytes(), rust), Err(Error::Closure(_))));
+}
+
 fn check_example(rust: &[u8]) -> Result<(), String> {
     super::business::check_business(BUSINESS_SOURCE, BUSINESS_GOALS, rust, BUSINESS_TRUSTED).map(|_| ())
 }
