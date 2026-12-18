@@ -112,6 +112,384 @@ pub fn replay_cat(heap: &mut [Vec<u64>], dst: usize, src: usize,
     copied == requested
 }
 
+/// Word buffers for self replay. No writer outside this module can change
+/// the storage independently of its counters. Slot zero is always empty.
+pub struct ReplayHeap {
+    buffers: Vec<Vec<u64>>,
+    charged: usize,
+    live: usize,
+    peak: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapFault {
+    Handles,
+    Cells,
+    Range,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn cell_sum(h: Seq<Vec<u64>>, n: nat) -> nat
+    decreases n,
+{
+    if n == 0 { 0 } else {
+        cell_sum(h, (n - 1) as nat) + h[n - 1]@.len()
+    }
+}
+
+pub proof fn replay_limits()
+    ensures MEMORY_BYTES / WORD_BYTES == 32_000_000, HANDLE_LIMIT == 2_000_000,
+{}
+
+proof fn buffer_bound(h: Seq<Vec<u64>>, i: int, n: nat)
+    requires 0 <= i < n <= h.len(),
+    ensures h[i]@.len() <= cell_sum(h, n),
+    decreases n,
+{
+    if i < n - 1 { buffer_bound(h, i, (n - 1) as nat); }
+}
+
+// Induct over the actual storage. The suffix after a changed slot can
+// have arbitrary lengths, including other buffers with identical values.
+proof fn changed_sum(a: Seq<Vec<u64>>, b: Seq<Vec<u64>>, i: int, n: nat)
+    requires
+        0 <= i < n <= a.len(), n <= b.len(),
+        forall |j: int| 0 <= j < n && j != i ==> #[trigger] b[j] == a[j],
+    ensures cell_sum(b, n) + a[i]@.len() == cell_sum(a, n) + b[i]@.len(),
+    decreases n,
+{
+    if i < n - 1 {
+        changed_sum(a, b, i, (n - 1) as nat);
+        assert(b[n - 1] == a[n - 1]);
+    } else {
+        same_sum(a, b, (n - 1) as nat);
+    }
+}
+
+proof fn same_sum(a: Seq<Vec<u64>>, b: Seq<Vec<u64>>, n: nat)
+    requires
+        n <= a.len(), n <= b.len(),
+        forall |j: int| 0 <= j < n ==> #[trigger] b[j] == a[j],
+    ensures cell_sum(b, n) == cell_sum(a, n),
+    decreases n,
+{
+    if n > 0 {
+        same_sum(a, b, (n - 1) as nat);
+        assert(b[n - 1] == a[n - 1]);
+    }
+}
+
+impl ReplayHeap {
+    pub closed spec fn words(&self) -> Seq<Vec<u64>> { self.buffers@ }
+    pub closed spec fn used(&self) -> usize { self.charged }
+    pub closed spec fn active(&self) -> usize { self.live }
+    pub closed spec fn high(&self) -> usize { self.peak }
+
+    pub open spec fn valid(&self) -> bool {
+        &&& 1 <= self.words().len() <= HANDLE_LIMIT + 1
+        &&& self.words()[0]@.len() == 0
+        &&& self.active() == cell_sum(self.words(), self.words().len())
+        &&& self.active() <= self.high() <= self.used() <= MEMORY_BYTES / WORD_BYTES
+    }
+
+    pub open spec fn handle(&self, i: usize) -> bool {
+        0 < i < self.words().len()
+    }
+
+    pub open spec fn edited(&self, other: &Self, i: usize, contents: Seq<u64>) -> bool {
+        &&& other.words().len() == self.words().len()
+        &&& other.words()[i as int]@ == contents
+        &&& forall |j: int| 0 <= j < self.words().len() && j != i ==>
+            #[trigger] other.words()[j] == self.words()[j]
+    }
+
+    pub open spec fn grew(&self, other: &Self, n: int) -> bool {
+        &&& other.used() == self.used() + n
+        &&& other.active() == self.active() + n
+        &&& other.high() == if other.active() > self.high() { other.active() } else { self.high() }
+    }
+
+    pub open spec fn added(&self, other: &Self, cells: Seq<u64>) -> bool {
+        &&& other.words().len() == self.words().len() + 1
+        &&& other.words()[self.words().len() as int]@ == cells
+        &&& forall |j: int| 0 <= j < self.words().len() ==> #[trigger] other.words()[j] == self.words()[j]
+        &&& self.grew(other, cells.len() as int)
+    }
+
+    proof fn preserve_edit(&self, other: &Self, i: usize)
+        requires
+            self.valid(), self.handle(i),
+            self.edited(other, i, other.words()[i as int]@),
+            other.active() + self.words()[i as int]@.len()
+                == self.active() + other.words()[i as int]@.len(),
+            other.active() <= other.high() <= other.used() <= MEMORY_BYTES / WORD_BYTES,
+        ensures other.valid(),
+    {
+        changed_sum(self.words(), other.words(), i as int, self.words().len());
+        assert(other.words()[0] == self.words()[0]);
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(h =>
+    ensures h.valid(), h.words().len() == 1, h.used() == 0,
+))]
+pub fn empty_replay_heap() -> ReplayHeap {
+    let mut buffers = Vec::new();
+    buffers.push(Vec::new());
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_with_fuel(cell_sum, 2); }
+    ReplayHeap { buffers, live: 0, charged: 0, peak: 0 }
+}
+
+impl ReplayHeap {
+    #[cfg_attr(verus_keep_ghost, verus_spec(index =>
+        requires old(self).valid(), old(self).words().len() <= HANDLE_LIMIT,
+            old(self).used() + cells@.len() <= MEMORY_BYTES / WORD_BYTES,
+        ensures index == old(self).words().len(), final(self).valid(),
+            old(self).added(final(self), cells@),
+    ))]
+    fn insert(&mut self, cells: Vec<u64>) -> usize {
+        let index = self.buffers.len();
+        self.live += cells.len();
+        self.charged += cells.len();
+        self.peak = self.peak.max(self.live);
+        self.buffers.push(cells);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            same_sum(old(self).words(), self.words(), index as nat);
+            assert(self.words()[0] == old(self).words()[0]);
+        }
+        index
+    }
+
+    /// Text pays before fresh checks the handle limit. Failed fresh keeps
+    /// the debit but cannot increase the live size or its peak.
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        requires old(self).valid(),
+        ensures final(self).valid(),
+            result == Err(HeapFault::Cells) <==> old(self).used() + bytes@.len() > MEMORY_BYTES / WORD_BYTES,
+            result == Err(HeapFault::Cells) ==> *final(self) == *old(self),
+            result == Err(HeapFault::Handles) <==> old(self).words().len() > HANDLE_LIMIT
+                && old(self).used() + bytes@.len() <= MEMORY_BYTES / WORD_BYTES,
+            result == Err(HeapFault::Handles) ==> final(self).words() == old(self).words()
+                && final(self).active() == old(self).active() && final(self).high() == old(self).high()
+                && final(self).used() == old(self).used() + bytes@.len(),
+            result != Err(HeapFault::Range),
+            result.is_ok() ==> result.unwrap() == old(self).words().len(),
+            result.is_ok() ==> old(self).added(final(self),
+                Seq::new(bytes@.len(), |i: int| bytes@[i] as u64)),
+    ))]
+    pub fn allocate(&mut self, bytes: &[u8]) -> Result<usize, HeapFault> {
+        let limit = MEMORY_BYTES / WORD_BYTES;
+        let Some(paid) = crate::audit_rules::charge_used(limit, self.charged, bytes.len()) else {
+            return Err(HeapFault::Cells);
+        };
+        if !room_for_handle(self.buffers.len()) {
+            self.charged = paid;
+            return Err(HeapFault::Handles);
+        }
+        let mut cells = Vec::with_capacity(bytes.len());
+        append_bytes(&mut cells, bytes);
+        Ok(self.insert(cells))
+    }
+
+    /// A valid range creates the destination before the first word is charged.
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        requires old(self).valid(), old(self).handle(src),
+        ensures final(self).valid(),
+            ({
+                let source = old(self).words()[src as int]@;
+                let free = MEMORY_BYTES / WORD_BYTES - old(self).used();
+                let n = if count <= free { count as int } else { free };
+                if start + count > source.len() {
+                    result == Err(HeapFault::Range) && *final(self) == *old(self)
+                } else if old(self).words().len() > HANDLE_LIMIT {
+                    result == Err(HeapFault::Handles) && *final(self) == *old(self)
+                } else {
+                    &&& old(self).added(final(self), source.subrange(start as int, start + n))
+                    &&& result == if count <= free { Ok(old(self).words().len() as usize) }
+                        else { Err(HeapFault::Cells) }
+                }
+            }),
+    ))]
+    pub fn slice(&mut self, src: usize, start: u64, count: u64) -> Result<usize, HeapFault> {
+        if src == 0 || src >= self.buffers.len() {
+            return Err(HeapFault::Range);
+        }
+        let Some(end) = slice_end(self.buffers[src].len(), start, count) else {
+            return Err(HeapFault::Range);
+        };
+        if !room_for_handle(self.buffers.len()) {
+            return Err(HeapFault::Handles);
+        }
+        let first = start as usize;
+        let copied = append_prefix(MEMORY_BYTES / WORD_BYTES - self.charged, end - first);
+        let mut cells = Vec::with_capacity(copied);
+        cells.extend_from_slice(&self.buffers[src][first..first + copied]);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(ext_equal(cells@, self.words()[src as int]@.subrange(first as int, first + copied)));
+        }
+        let index = self.insert(cells);
+        if copied < end - first { Err(HeapFault::Cells) } else { Ok(index) }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(b => ensures b@ == self.words()))]
+    pub fn buffers(&self) -> &[Vec<u64>] {
+        &self.buffers
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(c =>
+        ensures c == (self.active(), self.high(), self.used()),
+    ))]
+    pub fn counters(&self) -> (usize, usize, usize) {
+        (self.live, self.peak, self.charged)
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        requires old(self).valid(), old(self).handle(dst), old(self).handle(src),
+        ensures
+            final(self).valid(),
+            ({
+                let source = old(self).words()[src as int]@;
+                let free = MEMORY_BYTES / WORD_BYTES - old(self).used();
+                let n = if source.len() <= free { source.len() as int } else { free };
+                &&& ok == (n == source.len())
+                &&& old(self).grew(final(self), n)
+                &&& old(self).edited(final(self), dst, old(self).words()[dst as int]@ + source.take(n))
+            }),
+    ))]
+    pub fn cat(&mut self, dst: usize, src: usize) -> bool {
+        #[cfg(verus_keep_ghost)]
+        proof! { buffer_bound(self.buffers@, dst as int, self.buffers@.len()); }
+        let ok = replay_cat(&mut self.buffers, dst, src, &mut self.charged,
+            &mut self.live, &mut self.peak);
+        #[cfg(verus_keep_ghost)]
+        proof! { old(self).preserve_edit(self, dst); }
+        ok
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        requires old(self).valid(), old(self).handle(dst),
+        ensures final(self).valid(),
+            ok == (pos < old(self).words()[dst as int]@.len()),
+            !ok ==> *final(self) == *old(self),
+            ok ==> old(self).grew(final(self), 0),
+            ok ==> old(self).edited(final(self), dst,
+                old(self).words()[dst as int]@.update(pos as int, value)),
+    ))]
+    pub fn put(&mut self, dst: usize, pos: usize, value: u64) -> bool {
+        if dst == 0 || dst >= self.buffers.len() || pos >= self.buffers[dst].len() {
+            return false;
+        }
+        self.buffers[dst][pos] = value;
+        #[cfg(verus_keep_ghost)]
+        proof! { old(self).preserve_edit(self, dst); }
+        true
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        requires old(self).valid(), old(self).handle(dst),
+        ensures final(self).valid(),
+            ok == (keep <= old(self).words()[dst as int]@.len()),
+            !ok ==> *final(self) == *old(self),
+            ok ==> old(self).edited(final(self), dst, old(self).words()[dst as int]@.take(keep as int)),
+            final(self).used() == old(self).used(),
+            final(self).high() == old(self).high(),
+            ok ==> final(self).active() + old(self).words()[dst as int]@.len() == old(self).active() + keep,
+    ))]
+    pub fn cut(&mut self, dst: usize, keep: usize) -> bool {
+        if dst == 0 || dst >= self.buffers.len() {
+            return false;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { buffer_bound(self.buffers@, dst as int, self.buffers@.len()); }
+        let n = self.buffers[dst].len();
+        let Some((removed, _)) = cut_cells(3, dst as u64, n, keep) else {
+            return false;
+        };
+        self.buffers[dst].truncate(keep);
+        self.live -= removed;
+        #[cfg(verus_keep_ghost)]
+        proof! { old(self).preserve_edit(self, dst); }
+        true
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        requires old(self).valid(), old(self).handle(dst),
+        ensures final(self).valid(),
+            ok == (old(self).used() < MEMORY_BYTES / WORD_BYTES),
+            !ok ==> *final(self) == *old(self),
+            ok ==> old(self).edited(final(self), dst, old(self).words()[dst as int]@.push(value)),
+            ok ==> old(self).grew(final(self), 1),
+    ))]
+    pub fn push(&mut self, dst: usize, value: u64) -> bool {
+        if dst == 0 || dst >= self.buffers.len() || self.charged >= MEMORY_BYTES / WORD_BYTES {
+            return false;
+        }
+        self.buffers[dst].push(value);
+        self.charged += 1;
+        self.live += 1;
+        self.peak = self.peak.max(self.live);
+        #[cfg(verus_keep_ghost)]
+        proof! { old(self).preserve_edit(self, dst); }
+        true
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        requires old(self).valid(), old(self).handle(dst),
+        ensures final(self).valid(),
+            ({
+                let digits = crate::business_render::decimal(value);
+                let free = MEMORY_BYTES / WORD_BYTES - old(self).used();
+                let n = if digits.len() <= free { digits.len() as int } else { free };
+                &&& ok == (n == digits.len())
+                &&& old(self).grew(final(self), n)
+                &&& old(self).edited(final(self), dst, old(self).words()[dst as int]@
+                    + Seq::new(n as nat, |i: int| digits[i] as u64))
+            }),
+    ))]
+    pub fn decimal(&mut self, dst: usize, value: u64) -> bool {
+        if dst == 0 || dst >= self.buffers.len() {
+            return false;
+        }
+        let mut digits = Vec::new();
+        crate::business_render::write_decimal(&mut digits, value);
+        let copied = append_prefix(MEMORY_BYTES / WORD_BYTES - self.charged, digits.len());
+        append_bytes(&mut self.buffers[dst], &digits[..copied]);
+        self.charged += copied;
+        self.live += copied;
+        self.peak = self.peak.max(self.live);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(ext_equal(self.words()[dst as int]@, old(self).words()[dst as int]@
+                + Seq::new(copied as nat, |i: int| digits@[i] as u64)));
+            old(self).preserve_edit(self, dst);
+        }
+        copied == digits.len()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(out)@ == old(out)@ + Seq::new(bytes@.len(), |i: int| bytes@[i] as u64),
+))]
+fn append_bytes(out: &mut Vec<u64>, bytes: &[u8]) {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(),
+            out@ == old(out)@ + Seq::new(i as nat, |j: int| bytes@[j] as u64),
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() {
+        out.push(bytes[i] as u64);
+        i += 1;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(ext_equal(out@, old(out)@ + Seq::new(i as nat, |j: int| bytes@[j] as u64))); }
+    }
+}
+
 /// A cut in self mode releases logical cells while retaining their charge.
 /// The native business runtime refunds the representation's bytes.
 #[inline]
