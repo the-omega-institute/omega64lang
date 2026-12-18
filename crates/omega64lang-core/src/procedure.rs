@@ -6,7 +6,7 @@ use crate::control::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::control::{
-    frame_prefix, replay_control_outcome, replay_control_stack, replay_control_ticks,
+    frame_prefix, operand_ticks, paid_pops, replay_control_outcome, replay_control_stack, replay_control_ticks,
     selected_pc, valid_pc_move,
 };
 use alloc::vec::Vec;
@@ -848,10 +848,62 @@ pub enum DataFault<E> {
     Output(Fault),
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+/// First failure, completed pops, and ticks spent before reaching the host.
+/// An invalid right handle ends the instruction after its first pop, even
+/// if taking the missing left operand would have exhausted the budget.
+pub open spec fn argument_status<E>(op: usize, take: usize, buffers: usize,
+    base: usize, stack: Seq<ReplayWord>, fuel: usize) -> (Result<(), DataFault<E>>, nat, int) {
+    let guarded = matches!(op, 17 | 20 | 24);
+    let local = stack.len() - base;
+    let pops = paid_pops(local, take, fuel, true);
+    let spent = operand_ticks(local, take, fuel, true);
+    let right = stack.last().value;
+    if take > 4 || guarded && take != 2 {
+        (Err(DataFault::Arity), 0, 0)
+    } else if guarded && pops > 0 && right > usize::MAX {
+        (Err(DataFault::Index), 1, 2)
+    } else if guarded && pops > 0 && !(0 < right < buffers) {
+        (Err(DataFault::Handle(right)), 1, 2)
+    } else if local >= take && fuel >= 1 + take {
+        (Ok(()), pops, spent)
+    } else if fuel < 1 + (if local >= take { take as int } else { local + 1 }) {
+        (Err(DataFault::Take(Fault::Fuel)), pops, spent)
+    } else {
+        (Err(DataFault::Take(Fault::Stack)), pops, spent)
+    }
+}
+
+/// Rejection before a non-local instruction can invoke its callback.
+pub open spec fn rejected<E>(kind: Kind, ops: Seq<(&str, usize, usize)>, buffers: usize,
+    base: usize, stack: Seq<ReplayWord>, fuel: usize, out: Result<(), DataFault<E>>,
+    after: Seq<ReplayWord>, left: usize) -> bool {
+    if base > stack.len() {
+        out == Err(DataFault::Frame) && after == stack && left == fuel
+    } else {
+        match kind {
+            Kind::Op(i) if i < ops.len() => {
+                let status = argument_status(i, ops[i as int].1, buffers, base, stack, fuel);
+                &&& out.is_err() && out == status.0
+                &&& after == stack.take(stack.len() - status.1)
+                &&& left + status.2 == fuel
+            },
+            _ => out == Err(DataFault::Unknown) && after == stack && left == fuel,
+        }
+    }
+}
+}
+
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires base <= old(stack)@.len(), take <= 4,
     ensures
+        *final(fuel) + operand_ticks(old(stack)@.len() - base, take, *old(fuel), first) == *old(fuel),
+        final(stack)@ == old(stack)@.take(old(stack)@.len()
+            - paid_pops(old(stack)@.len() - base, take, *old(fuel), first)),
+        out == Err(Fault::Fuel) <==> (*old(fuel) as int) < crate::control::dispatch_tick(first)
+            + (if old(stack)@.len() - base >= take { take as int } else { old(stack)@.len() - base + 1 }),
         *final(fuel) <= *old(fuel),
         frame_prefix(old(stack)@, final(stack)@, base as nat),
         first && *old(fuel) == 0 ==> out == Err(Fault::Fuel) && final(stack)@ == old(stack)@,
@@ -878,6 +930,12 @@ fn take_group(stack: &mut Vec<ReplayWord>, args: &mut [ReplayWord; 4], base: usi
     ensures
         *final(fuel) <= *old(fuel),
         frame_prefix(old(stack)@, final(stack)@, base as nat),
+        ({
+            let status = argument_status::<E>(op, take, buffers, base, old(stack)@, *old(fuel));
+            &&& out == status.0
+            &&& final(stack)@ == old(stack)@.take(old(stack)@.len() - status.1)
+            &&& *final(fuel) + status.2 == *old(fuel)
+        }),
         *old(fuel) == 0 && take <= 4 && (!matches!(op, 17 | 20 | 24) || take == 2)
             ==> out == Err(DataFault::Take(Fault::Fuel)) && final(stack)@ == old(stack)@,
         take <= 4 && base + take <= old(stack)@.len() && *old(fuel) >= take + 1
@@ -979,6 +1037,46 @@ pub open spec fn valid_output(kind: Kind, stack: Seq<ReplayWord>, take: nat, giv
     }
 }
 
+/// The host runs after the last pop, before the output tick. Check its
+/// answer before attempting to push, even if no fuel remains.
+pub open spec fn output_status<E>(kind: Kind, stack: Seq<ReplayWord>, fuel: usize,
+    cost: (nat, nat, nat), result: Result<Option<ReplayWord>, E>) -> Result<(), DataFault<E>> {
+    let (take, give, ticks) = cost;
+    match result {
+        Err(e) => Err(DataFault::Host(e)),
+        Ok(value) => {
+            let numeric = matches!(kind, Kind::Op(i) if i <= 11);
+            if give != (if value.is_some() { 1nat } else { 0nat })
+                || numeric && (take != 2 || give != 1) {
+                Err(DataFault::Arity)
+            } else if match kind {
+                Kind::Op(i) if i <= 11 => !crate::audit_rules::word_result(i,
+                    stack[stack.len()-2].value, stack.last().value, value.unwrap().value),
+                _ => false,
+            } {
+                Err(DataFault::Numeric)
+            } else if value.is_some() && fuel < ticks {
+                Err(DataFault::Output(Fault::Fuel))
+            } else if value.is_some() && stack.len() - take >= 16384 {
+                Err(DataFault::Output(Fault::Stack))
+            } else {
+                Ok(())
+            }
+        },
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn host_outcome<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWord>, E>>(
+    host: F, kind: Kind, stack: Seq<ReplayWord>, fuel: usize, cost: (nat, nat, nat),
+    out: Result<(), DataFault<E>>,
+) -> bool {
+    exists |a: [ReplayWord; 4], r: Result<Option<ReplayWord>, E>| {
+        &&& #[trigger] response(host, kind, stack, fuel, cost, a, r, out.is_ok())
+        &&& out == output_status(kind, stack, fuel, cost, r)
+    }
+}
+
 #[verifier::prophetic]
 pub open spec fn response<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWord>, E>>(
     host: F, kind: Kind, stack: Seq<ReplayWord>, fuel: usize, cost: (nat, nat, nat),
@@ -1052,8 +1150,21 @@ pub open spec fn delivered<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option
             },
             _ => out.is_ok() ==> can_invoke(kind, ops@, buffers, base, old(stack)@, *old(fuel)),
         },
+        !matches!(kind, Kind::Local(_))
+            && !can_invoke(kind, ops@, buffers, base, old(stack)@, *old(fuel)) ==>
+            rejected(kind, ops@, buffers, base, old(stack)@, *old(fuel),
+                out, final(stack)@, *final(fuel)),
         can_invoke(kind, ops@, buffers, base, old(stack)@, *old(fuel)) ==>
             answered(host, kind, old(stack)@, *old(fuel), data_cost(kind, ops@).unwrap(), out.is_ok()),
+        can_invoke(kind, ops@, buffers, base, old(stack)@, *old(fuel)) ==> {
+            let cost = data_cost(kind, ops@).unwrap();
+            &&& host_outcome(host, kind, old(stack)@, *old(fuel), cost, out)
+            &&& out.is_err() ==> final(stack)@ == old(stack)@.take(old(stack)@.len() - cost.0)
+                && *final(fuel) + (cost.2 - cost.1)
+                    + (if out == Err(DataFault::Output(Fault::Stack)) { 1int } else { 0int })
+                    == *old(fuel)
+        },
+        out.is_err() ==> final(slots)@ == old(slots)@,
         out.is_ok() ==> data_effect(kind, ops@, base,
             old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
         out.is_ok() ==> match kind {
@@ -1108,6 +1219,9 @@ pub fn data_step<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWor
         };
         assert(response(host, kind, before, initial, cost, args, result, ok));
         assert(answered(host, kind, before, initial, cost, ok));
+        let status = output_status(kind, before, initial, cost, result);
+        assert(status.is_ok() == ok);
+        assert(host_outcome(host, kind, before, initial, cost, status));
     }
     let output = match result {
         Ok(value) => value,
