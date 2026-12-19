@@ -167,10 +167,22 @@ impl<'a> Meter<'a> {
             };
             assert!(prefix.is_none_or(|prior| prior == local));
             prefix = Some(local);
-            let guard = if kind(start + 2) == Kind::Call(self.indices["not"]) {
+            // The divisor-three table precedes initialization of low and
+            // stop. Its final charged visit must break at prefix zero.
+            let cutoff = kind(start + 2);
+            match (name, loops.len()) {
+                ("clock_slots", 0) => assert_eq!(cutoff, Kind::Call(self.indices["not"]),
+                    "short prefix cutoff must test zero for the divisor-three table"),
+                ("clock_slots", _) => assert_eq!(cutoff, Kind::Local(Local::Get(17)),
+                    "short prefix cutoff must read stop"),
+                ("clock_mixed", _) => assert_eq!(cutoff, Kind::Local(Local::Get(4)),
+                    "short prefix cutoff must read the supplied stop"),
+                _ => {}
+            }
+            let guard = if cutoff == Kind::Call(self.indices["not"]) {
                 start + 3
             } else {
-                assert!(matches!(kind(start + 2), Kind::Local(Local::Get(_))));
+                assert!(matches!(cutoff, Kind::Local(Local::Get(_))));
                 assert_eq!(kind(start + 3), op("lt"));
                 start + 4
             };
@@ -832,6 +844,47 @@ fn clock_meter_rejects_a_nonhalving_prefix_scan() {
     let changed = COMPILER.replacen("prefix 1 shr >prefix", "prefix 0 shr >prefix", 1);
     assert_ne!(changed, COMPILER);
     compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
+fn clock_meter_checks_short_prefix_cutoffs() {
+    // The divisor-three table runs before low is initialized. Comparing
+    // against low instead of checking for zero never ends the scan.
+    let table = "prefix not if break end";
+    let changed = COMPILER.replacen(table, "prefix low lt if break end", 1);
+    assert_ne!(changed, COMPILER);
+    for (compiler, valid) in [(COMPILER, true), (changed.as_str(), false)] {
+        let start = Meter::parse(compiler).functions.last().unwrap().pos;
+        let input = format!(
+            "{}fn main | out : buf >out out 22 3 2 clock_trials append_word drop \
+             `program.rs` out save `program.nodes` buf save 0 ;",
+            &compiler[..start],
+        );
+        let test = Meter::parse(&input);
+        let result = super::replay::replay(&test.functions, input.as_bytes(), FUEL_PER_ROW as usize);
+        if valid {
+            assert_eq!(result.unwrap().files["program.rs"], b" 61184");
+        } else {
+            assert!(result.err().unwrap().contains("tick limit exceeded"));
+        }
+    }
+    let reject = |source: &str| {
+        let failure = std::panic::catch_unwind(|| compiler_calls(&Meter::parse(source)))
+            .expect_err("invalid prefix cutoff was charged as a finite loop");
+        let message = failure.downcast_ref::<String>().map(String::as_str)
+            .or_else(|| failure.downcast_ref::<&str>().copied()).unwrap();
+        assert!(message.contains("short prefix cutoff"), "{message}");
+    };
+    reject(&changed);
+    let guard = "prefix stop lt if break end";
+    let mut checked = 0;
+    for (start, _) in COMPILER.match_indices(guard) {
+        let mut source = COMPILER.to_owned();
+        source.replace_range(start..start + guard.len(), "prefix prefix lt if break end");
+        reject(&source);
+        checked += 1;
+    }
+    assert_eq!(checked, 4);
 }
 
 #[test]
