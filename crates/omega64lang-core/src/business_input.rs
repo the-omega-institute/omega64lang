@@ -461,11 +461,131 @@ fn read_word(bytes: &[u8], target: bool) -> Option<(bool, u64)> {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-spec fn named(bytes: Seq<u8>, names: Seq<Seq<u8>>, op: u64) -> bool {
+pub open spec fn named(bytes: Seq<u8>, names: Seq<Seq<u8>>, op: u64) -> bool {
     &&& 1 <= op <= names.len()
     &&& bytes.len() > 0 && bytes == names[op as int - 1]
     &&& forall |j: int| 0 <= j < op - 1 ==> bytes != #[trigger] names[j]
 }
+
+// The audit supplies the literal bytes from front.o64 and the receiver's
+// catalogue. The compiler reads a name only after a nonzero table hit.
+pub open spec fn front_slot(word: Seq<u8>) -> u64
+    recommends word.len() >= 2,
+{
+    (word[0] as u64).wrapping_add((word.len() as u64).wrapping_mul(12))
+        .wrapping_sub((word.last() as u64) << 4) & 63
+}
+
+pub open spec fn front_hit(index: Seq<u8>, word: Seq<u8>) -> u64 {
+    if word.len() < 2 { 0 }
+    else { (index[front_slot(word) as int] as u64).wrapping_sub(48) }
+}
+
+pub open spec fn front_id(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>) -> u64 {
+    let op = front_hit(index, word);
+    if op != 0 && names[op - 1] == word { op } else { 0 }
+}
+
+proof fn slot_bound(word: Seq<u8>)
+    requires word.len() >= 2,
+    ensures front_slot(word) < 64,
+{
+    let n = (word[0] as u64).wrapping_add((word.len() as u64).wrapping_mul(12))
+        .wrapping_sub((word.last() as u64) << 4);
+    assert(n & 63u64 < 64u64) by(bit_vector);
+}
+
+spec fn indexed(index: Seq<u8>, names: Seq<Seq<u8>>, i: int) -> bool {
+    &&& names[i].len() >= 2
+    &&& front_hit(index, names[i]) == i + 1
+}
+
+proof fn index_sound(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>)
+    requires index.len() == 64, names.len() == 33,
+        forall |j:int| 0 <= j < 64 ==> (#[trigger] index[j] as u64).wrapping_sub(48) <= 33,
+        forall |i:int| 0 <= i < names.len() ==> #[trigger] indexed(index, names, i),
+    ensures
+        front_hit(index, word) <= names.len(),
+        forall |op: u64| #[trigger] named(word, names, op)
+            <==> op != 0 && front_id(index, names, word) == op,
+        front_id(index, names, word) == 0 <==>
+            forall |i:int| 0 <= i < names.len() ==> word != #[trigger] names[i],
+{
+    if word.len() >= 2 { slot_bound(word); }
+    let hit = front_hit(index, word);
+    assert(hit <= names.len());
+    assert forall |i:int| 0 <= i < names.len() && word == #[trigger] names[i]
+        implies hit == i + 1 && word.len() >= 2 by {
+        assert(indexed(index, names, i));
+    }
+    if hit != 0 && names[hit - 1] == word {
+        assert(named(word, names, hit));
+    } else {
+        assert forall |i:int| 0 <= i < names.len() implies word != #[trigger] names[i] by {}
+    }
+}
+
+pub open spec fn lookup_agrees(index: Seq<u8>, table: Seq<Seq<u8>>, word: Seq<u8>) -> bool {
+    &&& front_hit(index, word) <= table.len()
+    &&& forall |op: u64| #[trigger] named(word, table, op)
+        <==> op != 0 && front_id(index, table, word) == op
+    &&& front_id(index, table, word) == 0 <==>
+        forall |i:int| 0 <= i < table.len() ==> word != #[trigger] table[i]
+}
+}
+
+/// Check all offsets, including slots not reached by a known mnemonic.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> index.len() == 64 && names.len() == 33 &&
+        forall |word: Seq<u8>| #[trigger] lookup_agrees(index@, catalogue(names@), word),
+))]
+pub fn check_operation_index(index: &[u8], names: &[&[u8]]) -> bool {
+    if index.len() != 64 || names.len() != 33 {
+        return false;
+    }
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant j <= 64, index.len() == 64,
+            forall |k:int| 0 <= k < j ==> (#[trigger] index@[k] as u64).wrapping_sub(48) <= 33,
+        decreases 64 - j,
+    ))]
+    while j < 64 {
+        if (index[j] as u64).wrapping_sub(48) > 33 {
+            return false;
+        }
+        j += 1;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= names.len() == 33, index.len() == 64,
+            forall |k:int| 0 <= k < 64 ==> (#[trigger] index@[k] as u64).wrapping_sub(48) <= 33,
+            forall |k:int| 0 <= k < i ==> #[trigger] indexed(index@, catalogue(names@), k),
+        decreases names.len() - i,
+    ))]
+    while i < names.len() {
+        let word = names[i];
+        if word.len() < 2 {
+            return false;
+        }
+        let slot = (word[0] as u64).wrapping_add((word.len() as u64).wrapping_mul(12))
+            .wrapping_sub((word[word.len() - 1] as u64) << 4) & 63;
+        #[cfg(verus_keep_ghost)]
+        proof! { slot_bound(word@); assert(slot == front_slot(word@)); }
+        if (index[slot as usize] as u64).wrapping_sub(48) != i as u64 + 1 {
+            return false;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(indexed(index@, catalogue(names@), i as int)); }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let table = catalogue(names@);
+        assert forall |word: Seq<u8>| #[trigger] lookup_agrees(index@, table, word) by {
+            index_sound(index@, table, word);
+        }
+    }
+    true
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

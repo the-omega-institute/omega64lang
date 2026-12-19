@@ -3559,9 +3559,35 @@ fn ordinary_front_accounts_for_the_eof_guard() {
 #[test]
 fn ordinary_front_index_resolves_the_catalogue_and_rejects_collisions() {
     use std::fmt::Write;
-    use omega64lang_core::business_input::NAMES;
+    use omega64lang_core::business_input::{NAMES, check_operation_index};
 
     let meter = Meter::new();
+    // Bind the Verus lookup model to the literal bytes, including unoccupied
+    // slots, before trying individual words in the VM.
+    let code = &meter.functions[meter.indices["operation_index"]].code;
+    let [literal, exit] = code.as_slice() else { panic!("expected the operation index") };
+    assert_eq!(exit.kind, Kind::Finish);
+    let Kind::Text { start, end } = literal.kind else { panic!("expected the index bytes") };
+    let index = &meter.bytes.as_bytes()[start..end];
+    let table = NAMES.map(str::as_bytes);
+    assert!(check_operation_index(index, &table));
+    let mut bad = index.to_vec();
+    bad[1] = 48 + 34; // id selects slot 1 and would read past the catalogue.
+    assert!(!check_operation_index(&bad, &table));
+    let mut swapped = table;
+    swapped.swap(0, 1);
+    assert!(!check_operation_index(index, &swapped));
+    let mut catalogue = String::from("fn op_names | t : buf >t");
+    for word in NAMES {
+        write!(catalogue, " t `{word}` push").unwrap();
+    }
+    assert_eq!(meter.tokens("op_names"), catalogue + " t ;");
+    assert_eq!(meter.tokens("operation_id"), concat!(
+        "fn operation_id names index word | size slot op : word len >size ",
+        "size 2 lt if 0 return end word 0 get size 12 times plus word size 1 minus get ",
+        "4 shl minus 63 meet >slot index slot get 48 minus >op ",
+        "op if names op 1 minus get word same if op return end end 0 ;",
+    ));
     let start = meter.functions.last().unwrap().pos;
     let mut source = format!(
         "{}fn main | names index out : op_names >names operation_index >index buf >out ",
@@ -3570,7 +3596,7 @@ fn ordinary_front_index_resolves_the_catalogue_and_rejects_collisions() {
     let mut expected = String::new();
     let words = NAMES.into_iter().zip(1..=33).chain([
         ("plvs", 0), // Same first byte, length and last byte as plus.
-        ("p", 0), ("PLUS", 0),
+        ("id", 0), ("p", 0), ("PLUS", 0),
     ]);
     for (word, op) in words {
         write!(source, "out names index `{word}` operation_id append_word drop ").unwrap();
