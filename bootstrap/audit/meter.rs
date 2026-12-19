@@ -1851,6 +1851,8 @@ fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
         "tick 13835058055282163714 9223372036854775809 0\n",
         "tick 13835058055282163715 9223372036854775809 0\n",
         "tick 13835058055282163713 9223372036854775808 0\n",
+        // Only the second packed prefix of the first division supplies 111.
+        "tick 5275648 27557888 0\n",
     );
     assert_arithmetic_columns(input, [
         (0, "row0op14ref0x169y420z0", tick_columns(169, 420, 6)),
@@ -1865,6 +1867,7 @@ fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
             tick_columns(13_835_058_055_282_163_715, (1 << 63) + 1, 4)),
         (8, "row8op14ref0x13835058055282163713y9223372036854775808z0",
             tick_columns(13_835_058_055_282_163_713, 1 << 63, 5)),
+        (9, "row9op14ref0x5275648y27557888z0", tick_columns(5_275_648, 27_557_888, 6)),
     ]);
 }
 
@@ -1981,6 +1984,8 @@ fn clock_hard_visits_two_narrow_prefixes_per_iteration() {
         ((1u64 << 32) - 2, (1u64 << 63) + 5, 24320),
         (1u64 << 32, (1u64 << 63) + 5, 24320),
         ((1u64 << 32) + 2, (1u64 << 63) + 5, 20224),
+        // The only 111 comes from the second lane, just below the paired cutoff.
+        (262_144, 542_720, 32512),
     ] {
         let source = format!(
             "{}fn main | out : buf >out out {initial} {a} {b} clock_hard append_word drop \
