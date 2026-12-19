@@ -199,34 +199,43 @@ fn write_group dst sel defs | j :
   end
   dst defs 17 get cat 0
 ;
-fn dictionary x y product goal sound defs sums | k a u v b z c sel base keep both one neither m col :
+# Bit j in each mask records column k+j, where U is always bit j of x.
+fn factor_slots sel mask x slot | :
+  mask x meet if sel 1 slot 8 plus shl or >sel end
+  mask x or x xor if sel 1 slot shl or >sel end
+  sel
+;
+fn dictionary x y product goal sound defs sums | k a v z c sel keep b
+    even odd p0 p2 p4 p5 p6 p7 :
+  18446744073709551615 >keep
   loop
     k 64 eq if break end
-    x k shl >u y k sel_bit >v
-    v if u >b else 0 >b end
-    a b plus >z
-    a b xor z xor >c
-    u k shr 1 meet 3 shl v 2 shl or a k shr 1 meet 1 shl or >col
-    sel 1 col shl or >sel
-    goal sums a k sel_bit 2 shl b k sel_bit 1 shl or get cat
-    z k sel_bit product k sel_bit eq not if `proposal mismatch` fail end
-    0 2 minus k shl >keep
-    u a meet keep meet >both
-    u a or 0 1 minus xor keep meet >neither
-    u a xor keep meet >one
-    v 2 shl >base
-    sel neither c meet base 1 plus used >sel
-    sel neither c or c xor base used >sel
-    sel both c meet base 11 plus used >sel
-    sel both c or c xor base 10 plus used >sel
-    one a meet >m
-    sel m c meet base 3 plus used >sel
-    sel m c or c xor base 2 plus used >sel
-    one u meet >m
-    sel m c meet base 9 plus used >sel
-    sel m c or c xor base 8 plus used >sel
-    z >a k 1 plus >k
+    y 1 meet >v
+    v if
+      a x plus >z
+      a x xor z xor >c
+      a keep meet >odd
+      odd keep xor >even
+      p4 even c or c xor or >p4
+      p5 even c meet or >p5
+      p6 odd c or c xor or >p6
+      p7 odd c meet or >p7
+    else
+      # With V=0 all carries vanish, so slots 1,3,9,11 stay empty.
+      a >z
+      a keep meet >odd
+      p0 odd keep xor or >p0
+      p2 odd or >p2
+    end
+    x v meet >b
+    goal sums a 1 meet 2 shl b 1 shl or get cat
+    z product xor 1 meet if `proposal mismatch` fail end
+    z 1 shr >a product 1 shr >product y 1 shr >y
+    keep 1 shr >keep k 1 plus >k
   end
+  0 p0 x 0 factor_slots p2 x 2 factor_slots >sel
+  sel p4 x 4 factor_slots p5 x 5 factor_slots >sel
+  sel p6 x 6 factor_slots p7 x 7 factor_slots >sel
   sound sel defs write_group
 ;
 # A single table covers the triples used by all 64 restoring steps.
@@ -285,8 +294,15 @@ fn div_board dst sel pairs | j :
   end
   dst pairs 41 get cat 0
 ;
+# The divisor is fixed during a division. Group trial columns by the
+# minuend bit and incoming borrow, then split each mask by divisor bit.
+fn trial_slots sel mask y slot | :
+  mask y meet if sel 1 slot 2 plus shl or >sel end
+  mask y or y xor if sel 1 slot shl or >sel end
+  sel
+;
 fn long_div op x y goal sound sums pairs out | positive quotient sel k n r d q
-    borrow carry a b flag i z choices :
+    carry a b flag z p0 p1 p4 p5 high c :
   op 11 12 between >positive op 11 eq op 30 eq or >quotient
   0 y guard_set >sel
   positive if
@@ -294,47 +310,44 @@ fn long_div op x y goal sound sums pairs out | positive quotient sel k n r d q
     sel x 1 x 1 minus 8 div_used >sel
     x 1 minus >x
   end
-  buf >choices 64 >k
-  loop
-    k 0 eq if break end k 1 minus >k
-    r 63 shr if `shift overflow` fail end
-    r 1 shl x k sel_bit or >n
-    n y minus >d
-    sel n y d 8 div_used >sel
-    n y xor d xor >carry
-    n y lt >borrow
-    quotient if
-      n 63 sel_bit 2 shl y 63 sel_bit 1 shl or carry 63 sel_bit or >flag
-      choices flag push
-    end
-    borrow if n >r else
-      d >r q 1 k shl or >q
-    end
-  end
-  quotient if
-    q out eq not if `bad quotient` fail end
-    loop
-      i 64 eq if break end
-      goal sums choices 63 i minus get 40 plus get cat
-      i 1 plus >i
-    end
-    choices 0 cut
-  else
+  y 63 shr 1 shl >high
+  quotient not if
+    # At k=0 the restored trial gives the final ordinary remainder.
+    x 1 shr y rem 1 shl x 1 meet or >a
+    a y lt if 0 >b else y >b end
+    a b minus >r
     positive if
       r >a 1 >b r 1 plus >z
       sel a b z 0 div_used >sel
     else
-      n >a borrow if 0 >b else y >b end r >z
-      sel a b z 8 div_used >sel
+      r >z sel a b z 8 div_used >sel
     end
     z out eq not if `bad remainder` fail end
-    a b xor z xor >carry
-    loop
-      i 64 eq if break end
-      a i sel_bit 2 shl b i sel_bit 1 shl or carry i sel_bit or >flag
-      goal sums flag get cat i 1 plus >i
-    end
+    a b xor z xor >c
   end
+  # The prefix above k is at most 63 bits. Its remainder fits before
+  # shifting the next digit in, including the empty prefix at k=63.
+  loop
+    k 64 eq if break end
+    x k shr >n
+    n 1 shr y rem 1 shl n 1 meet or >n
+    n y minus >d n y xor d xor >carry
+    p0 n carry or 18446744073709551615 xor or >p0
+    p1 n carry or n xor or >p1
+    p4 n carry or carry xor or >p4
+    p5 n carry meet or >p5
+    quotient if
+      n 63 shr 2 shl high or carry 63 shr or 40 plus >flag
+      n y lt not if q 1 k shl or >q end
+    else
+      a k sel_bit 2 shl b k sel_bit 1 shl or c k sel_bit or >flag
+    end
+    goal sums flag get cat
+    k 1 plus >k
+  end
+  quotient if q out eq not if `bad quotient` fail end end
+  sel p0 y 8 trial_slots p1 y 9 trial_slots >sel
+  sel p4 y 12 trial_slots p5 y 13 trial_slots >sel
   sound sel pairs div_board
 ;
 # Width of the positive prefix. A zero word has no positive prefixes.

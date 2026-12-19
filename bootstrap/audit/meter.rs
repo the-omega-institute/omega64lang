@@ -188,8 +188,10 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("guard_set", &[]),
         ("extra_tables", &[45, 9]),
         ("div_board", &[21]),
+        ("factor_slots", &[]),
         ("dictionary", &[65]),
-        ("long_div", &[65,65,65]),
+        ("trial_slots", &[]),
+        ("long_div", &[65]),
         ("clock_width", &[]),
         ("increments", &[]),
         ("clock_board", &[93, 65, 65]),
@@ -583,6 +585,28 @@ fn product_and_tick_columns_encode_partial_products_and_euclidean_tail() {
         (3, "row3op14ref0x0y18446744073709551615z0", tick_columns(0, u64::MAX, 1)),
         (4, "row4op14ref0x55y34z0", tick_columns(55, 34, 8)),
         (5, "row5op14ref0x7540113804746346429y12200160415121876738z0", tick_columns(7540113804746346429, 12200160415121876738, 92)),
+    ]);
+}
+
+#[test]
+fn product_columns_span_only_the_live_suffix_of_each_stage() {
+    let input = concat!(
+        "times 0 0 0\ntimes 1 0 0\ntimes 9223372036854775808 1 0\n",
+        "times 9503899755861107956 5096184999620234291 0\n",
+        "times 18446744073709551615 18446744073709551615 0\n",
+        "times 9223372036854775808 9223372036854775808 0\n",
+    );
+    let full = product_columns(9503899755861107956, 5096184999620234291);
+    for (index, cell) in full.1.iter().enumerate() {
+        assert_eq!(cell == "ok", index >= 16 || matches!(index, 1 | 3 | 9 | 11));
+    }
+    assert_arithmetic_columns(input, [
+        (0, "row0op23ref0x0y0z0", product_columns(0, 0)),
+        (1, "row1op23ref0x1y0z0", product_columns(1, 0)),
+        (2, "row2op23ref0x9223372036854775808y1z0", product_columns(1 << 63, 1)),
+        (3, "row3op23ref0x9503899755861107956y5096184999620234291z0", full),
+        (4, "row4op23ref0x18446744073709551615y18446744073709551615z0", product_columns(u64::MAX, u64::MAX)),
+        (5, "row5op23ref0x9223372036854775808y9223372036854775808z0", product_columns(1 << 63, 1 << 63)),
     ]);
 }
 
