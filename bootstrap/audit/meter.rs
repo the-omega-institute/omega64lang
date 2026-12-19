@@ -66,6 +66,28 @@ impl<'a> Meter<'a> {
         self.weighted_cost(name, loops, calls, false, |parent, visits| parent * visits)
     }
 
+    // The final visit to a row loop stops at its leading break. Charge
+    // that guard once in addition to the full visits for actual rows.
+    fn closing_guard(&self, name: &str) -> Option<u64> {
+        let code = &self.functions[self.indices[name]].code;
+        let start = code.iter().position(|ins| ins.kind == Kind::Loop)?;
+        let guard = code.get(start..start + 8)?;
+        let word = |i: usize| self.bytes[guard[i].pos..].split_ascii_whitespace().next();
+        if word(1) != Some("at") || word(2) != Some("rows") {
+            return None;
+        }
+        let [Kind::Loop, Kind::Local(Local::Get(_)), Kind::Local(Local::Get(_)),
+            Kind::Op(len), Kind::Op(eq), Kind::If(next), Kind::Break(exit), Kind::End(None)]
+            = std::array::from_fn(|i| guard[i].kind) else { return None };
+        if next != start + 8 || exit <= next || code.get(exit - 1)?.kind != Kind::End(Some(start)) {
+            return None;
+        }
+        let ("len", a, b) = PRIMITIVES[len] else { return None };
+        let ("eq", c, d) = PRIMITIVES[eq] else { return None };
+        // Loop, two local reads, two primitives with their operands, if.
+        Some((6 + a + b + c + d) as u64)
+    }
+
     // Here each bound counts visits across the full call, including
     // visits from every invocation by its enclosing loops.
     fn aggregate_cost(&self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>) -> u64 {
@@ -125,6 +147,34 @@ impl<'a> Meter<'a> {
         assert!(branches.is_empty());
         assert_eq!(weights.len(), 1);
         cost
+    }
+}
+
+#[test]
+fn row_exit_charges_only_the_closing_guard() {
+    for count in [0, 1, 5] {
+        for work in ["", "0 drop"] {
+            let source = format!(
+                "fn main | rows at : @{}@ >rows loop at rows len eq if break end \
+                 {work} at 1 plus >at end 0 ;",
+                "x".repeat(count),
+            );
+            let meter = Meter::parse(&source);
+            let run = super::replay::replay(&meter.functions, source.as_bytes(), 1024).unwrap();
+            let calls = BTreeMap::new();
+            let bound = meter.cost("main", &[count as u64], &calls)
+                + meter.closing_guard("main").unwrap();
+            assert_eq!(3 + bound, run.stats.ticks as u64, "{count} rows, {work}");
+        }
+    }
+}
+
+#[test]
+fn row_exit_requires_the_immediate_break_on_the_row_boundary() {
+    for guard in ["at rows len eq if 0 drop break end", "at at len eq if break end",
+        "i rows len eq if break end", "at rows len lt if break end"] {
+        let source = format!("fn main | rows at i : buf >rows loop {guard} end 0 ;");
+        assert_eq!(Meter::parse(&source).closing_guard("main"), None, "{guard}");
     }
 }
 
@@ -240,14 +290,14 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     let fixed = 3
         + meter.cost("main", &[], &calls)
         + parse(1)
-        + render(1)
-        + boards(1);
+        + render(0) + meter.closing_guard("render").unwrap()
+        + boards(0) + meter.closing_guard("sel_column_proofs").unwrap();
     assert!(per_byte <= FUEL_PER_SOURCE_BYTE);
     assert!(per_line <= FUEL_PER_PHYSICAL_LINE);
     println!("per_byte {per_byte} lines {per_line} per_row {per_row} fixed {fixed}, board_row {board_row}, render {render_row}");
     println!("front {line_scan} {fields_outer} {fields_inner} {number_digit} board setup {}", boards(0));
-    assert!(per_row <= FUEL_PER_ROW);
     assert!(fixed <= FUEL_FIXED);
+    assert!(per_row <= FUEL_PER_ROW);
     println!("source byte {per_byte}, physical line {per_line}, row {per_row}, fixed {fixed}");
 
     // Charge the rule text to the same byte and line bounds as the front.
