@@ -808,32 +808,53 @@ fn missing_100_widths_cover_restoring_trials() {
 // bits with borrow starting at a retained column survives truncation:
 // the highest differing lower bit already forces that borrow.
 fn missing_111_drops() -> [usize; 28] {
-    let mut cost = [[usize::MAX; 28]; 128];
+    let mut pairs = Vec::new();
+    let mut from = vec![Vec::new(); 256];
     for a in 128usize..256 {
-        cost[a - 128][0] = 0;
         for b in 128..=a {
             if (0..8).any(|k| {
                 let n = a >> k;
                 n & b & n.wrapping_sub(b) != 0
             }) { continue; }
-            // The normalized drop lies in [2^-e, (A-B+1)/128),
-            // where e is the two-step width drop. Count its least
-            // possible integer value along each nonincreasing path.
-            let e = if a == b { 8 } else { 7 - (a - b).ilog2() as usize };
-            for steps in 1..28 {
-                let prior = cost[b - 128][steps - 1];
-                if prior == usize::MAX { break; }
-                cost[a - 128][steps] = cost[a - 128][steps].min(prior + e);
-            }
+            from[a].push((pairs.len(), b));
+            pairs.push((a, b));
         }
     }
-    std::array::from_fn(|n| cost.iter().map(|row| row[n]).min().unwrap())
+
+    // The last completed pair has no constraint on the next trial.
+    // Its normalized drop lies in [2^-e, (A-B+1)/128).
+    let mut loss: Vec<usize> = pairs.iter().map(|&(a, b)|
+        if a == b { 8 } else { 7 - (a - b).ilog2() as usize }
+    ).collect();
+    // For two completed pairs, use a = q*b + c in units of the
+    // leading bit of c divided by 128. With e = log2(a)-log2(c),
+    // m = q << (log2(b)-log2(c)) is an integer >= 2^e. It must fit
+    // m*B+C < (A+1)*2^e and A*2^e < m*(B+1)+C+1. Test the largest
+    // integer satisfying the first inequality. Round e >= 8 down to 8.
+    let edges: Vec<Vec<_>> = pairs.iter().map(|&(a, b)| {
+        from[b].iter().map(|&(next, c)| {
+            let drop = (1..8).find(|&e| {
+                let m = (((a + 1) << e) - c - 1) / b;
+                m >= 1 << e && (a << e) < m * (b + 1) + c + 1
+            }).unwrap_or(8);
+            (next, drop)
+        }).collect()
+    }).collect();
+    let mut drops = [0; 28];
+    drops[1] = *loss.iter().min().unwrap();
+    for bound in &mut drops[2..] {
+        loss = edges.iter().map(|row| {
+            row.iter().map(|&(next, drop)| drop + loss[next]).min().unwrap()
+        }).collect();
+        *bound = *loss.iter().min().unwrap();
+    }
+    drops
 }
 
 #[test]
 fn missing_111_drops_cover_unnormalized_trials() {
     let lower = missing_111_drops();
-    assert!(lower[24] > 128);
+    assert!(lower[22] > 128);
     let width = |n: u64| 64 - n.leading_zeros() as usize;
     let mut longest = 0;
     for x in 1..=1024u64 {
@@ -886,33 +907,15 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
             *cost = (ordinary + price_pair(a, b, false), trimmed_base + price_pair(a, b, true));
         }
     }
-    // For integer E, the line through powers at D and D+1 bounds
-    // 2^-E below: 2^(D+1) * 2^-E >= D+2-E.
-    let power_sum = |terms: usize, exponents: usize| {
-        (1..=16).map(|d| (1024 * (terms * (d + 2)).saturating_sub(exponents)) >> (d + 1))
-            .max().unwrap()
-    };
-    // Unroll the remaining normalized differences once more.
-    // The lower bound contains every single coefficient and all
-    // products on nonadjacent steps. In the products, an
-    // endpoint appears m-2 times and an interior exponent m-3.
-    let tail: [[i64; WIDTH + 1]; 28] = std::array::from_fn(|terms| {
-        std::array::from_fn(|width: usize| {
-            let exponents = (2 * width).saturating_sub(3);
-            let pairs = terms.saturating_sub(1) * terms.saturating_sub(2) / 2;
-            let pair_exponents = terms.saturating_sub(2) * exponents.saturating_sub(1);
-            (power_sum(terms, exponents) + power_sum(pairs, pair_exponents)) as i64
-        })
-    });
     // A state has the current two widths and whether 100 is known
     // on entry. Its cost covers the complete prior calls.
-    let scan = |limit: usize, track_100: bool, penalty: i64, min_calls: usize| {
+    let scan = |limit: usize, track_100: bool, missing_111: bool| {
         let mut missing_100 = [0; 28];
         let mut known_100 = [0; 28];
         let mut paths = [[(None, None); WIDTH + 1]; WIDTH + 1];
         for row in paths.iter_mut().skip(1) {
             for state in row.iter_mut().skip(1) {
-                *state = (Some(0i64), track_100.then_some(0i64));
+                *state = (Some(0u64), track_100.then_some(0u64));
             }
         }
         for position in 1..=limit {
@@ -922,26 +925,21 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
             let next_ordered = position - 1;
             let next_cap = if position == 1 { WIDTH }
                 else { (WIDTH - next_ordered / 2).min(82 - 3 * next_ordered) };
-            let required_tail = &tail[min_calls.saturating_sub(position)];
-            let debit_tail = &tail[min_calls.saturating_sub(position + 2)];
             for a in 1..=WIDTH {
-                if position > 1 && required_tail[a] >= 1024 {
-                    continue;
-                }
                 for b in 1..=WIDTH {
-                    // Only priced scans bound the last entry missing 111.
+                    // Apply the width bound only to paths missing 111.
                     // Skip the initial, possibly inverted pair. The two-step
                     // drops telescope to the loss in the sum of both widths.
-                    if penalty > 0 && position > 1 && a + b + drops[position - 2] > 2 * WIDTH {
+                    if missing_111 && position > 1 && a + b + drops[position - 2] > 2 * WIDTH {
                         continue;
                     }
                     let (unknown, known) = paths[a][b];
                     if unknown.is_none() && known.is_none() { continue; }
                     let (full, mut trimmed) = pair[a][b];
                     if !track_100 { trimmed += first_101; }
-                    let keep_missing = unknown.map(|ticks| ticks + full as i64);
-                    let finish_missing = unknown.map(|ticks| ticks + full.max(trimmed) as i64);
-                    let finish_known = known.map(|ticks| ticks + trimmed as i64);
+                    let keep_missing = unknown.map(|ticks| ticks + full);
+                    let finish_missing = unknown.map(|ticks| ticks + full.max(trimmed));
+                    let finish_known = known.map(|ticks| ticks + trimmed);
                     best_missing = best_missing.max(finish_missing.unwrap_or(0));
                     best_known = best_known.max(finish_known.unwrap_or(0));
                     if position == limit { continue; }
@@ -951,45 +949,26 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
                     let rem_cap = if position == 1 { if a == WIDTH { b } else { b.min(63) } }
                         else { b.min(a - 1) };
                     for c in 1..=rem_cap {
-                        // Any missing 101 or 111 at the last entry
-                        // makes every completed ordered pair nonrising.
-                        // Its normalized drop pays 2^-(A-C) times
-                        // the following normalized remainder. A
-                        // minimum total call count bounds that
-                        // remainder using its still-required tail.
-                        let debit = if position == 1 { 0 } else { (1024 + debit_tail[c]) >> (a - c) };
-                        let debit = penalty * debit;
                         let (next_unknown, next_known) = &mut next[b][c];
                         if !track_100 || b <= width_without_100[position + 1] {
                             let prior = if track_100 { keep_missing } else { finish_missing };
-                            *next_unknown = (*next_unknown).max(prior.map(|ticks| ticks - debit));
+                            *next_unknown = (*next_unknown).max(prior);
                         }
                         if track_100 {
-                            *next_known = (*next_known).max(finish_missing.max(finish_known).map(|ticks| ticks - debit));
+                            *next_known = (*next_known).max(finish_missing.max(finish_known));
                         }
                     }
                 }
             }
-            missing_100[position] = (best_missing + 1023 * penalty) as u64;
-            known_100[position] = (best_known + 1023 * penalty) as u64;
+            missing_100[position] = best_missing;
+            known_100[position] = best_known;
             paths = next;
         }
         [missing_100, known_100]
     };
-    let [short, _] = scan(5, false, 0, 0);
-    let [mut missing, mut known] = scan(27, true, 0, 0);
-    // For a last entry with 100 but without 111, the debit totals at
-    // most 1023. Maximizing ticks minus a nonnegative price times
-    // the debit, then adding back 1023 times that price, is a bound.
-    // A single price suffices for the short tails. Only the longest
-    // paths need the stronger bounds from their remaining width.
-    // Reaching call 26 would already consume more than 128 bits.
-    for (min_calls, penalty) in [(0, 3), (22, 4), (25, 6)] {
-        let [_, tightened] = scan(27, true, penalty, min_calls);
-        for i in min_calls.max(1)..=27 {
-            known[i] = known[i].min(tightened[i]);
-        }
-    }
+    let [short, _] = scan(5, false, false);
+    let [mut missing, _] = scan(27, true, false);
+    let [_, mut known] = scan(27, true, true);
     // With 100 present and 101 still absent, every prior call
     // returned before the ordinary loops. Their reduction counts
     // telescope from the first ordered width to the last call.
@@ -1324,9 +1303,9 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     for (name, visits) in [
         ("clock_slots", [3, 0, 0, 0]),
         ("clock_mixed", [2, 0, 0, 0]),
-        // Call 26 with 111 absent would require 24 ordered drops
+        // Call 24 with 111 absent would require 22 ordered drops
         // totaling at least 129 bits. Still pay both full traversals.
-        ("clock_hard", [0, 5, 25, 0]),
+        ("clock_hard", [0, 5, 23, 0]),
         ("clock_trials", [1, 1, 1, 0]),
         // The final board guard exits to the expensive proof suffix,
         // so the maximum path never adds a write on that visit.
@@ -1351,7 +1330,9 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     assert_ne!(reduced, COMPILER);
     let after = costs(&Meter::parse(&reduced));
     assert!(after[1] > before[1]);
-    assert_eq!(after[2] - before[2], 3 * 50);
+    // Marginal charge on the maximizing path. An individual path
+    // can perform more reductions while taking fewer ordinary scans.
+    assert_eq!(after[2] - before[2], 3 * 52);
     assert_eq!([after[0], after[3]], [before[0], before[3]]);
 
     let paired = COMPILER.replace("p p 1 shr 32 shl or >pair",
