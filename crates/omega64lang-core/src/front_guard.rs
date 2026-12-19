@@ -193,24 +193,24 @@ fn run(fs: &[Function], id: usize, pc: usize, args: &[Word], stack: Vec<Word>, s
             assert(frame_result(fs@, id, next, values(args@, x), t, result.at(x), rest as nat));
             match ins.kind {
                 Kind::If(_) => {
-                    assert(t =~= seq![]);
+                    assert(ext_equal(t, seq![]));
                     assert(next == crate::control::selected_pc(pc, crate::procedure::chosen(ins.kind, s[0] != 0)));
                     assert(frame_result(fs@, id, pc, values(args@, x), s, result.at(x), steps as nat));
                 },
-                Kind::Local(Local::Push(v)) => assert(t =~= s.push(v)),
-                Kind::Local(Local::Get(i)) => assert(t =~= s.push(values(args@, x)[i as int])),
+                Kind::Local(Local::Push(v)) => assert(ext_equal(t, s.push(v))),
+                Kind::Local(Local::Get(i)) => assert(ext_equal(t, s.push(values(args@, x)[i as int]))),
                 Kind::Op(op) => {
                     let v = work@.last().at(x);
-                    assert(t =~= s.take(n-2).push(v));
+                    assert(ext_equal(t, s.take(n-2).push(v)));
                     assert(crate::audit_rules::word_result(op, s[n-2], s[n-1], v));
                     assert(frame_result(fs@, id, pc, values(args@, x), s, result.at(x), steps as nat));
                 },
                 Kind::Call(child) => {
                     let keep = n - fs@[child as int].args;
                     let v = work@.last().at(x);
-                    assert(t =~= s.take(keep).push(v));
-                    assert(values(stack@.skip(keep), x) =~= s.skip(keep));
-                    assert(values(Seq::empty(), x) =~= seq![]);
+                    assert(ext_equal(t, s.take(keep).push(v)));
+                    assert(ext_equal(values(stack@.skip(keep), x), s.skip(keep)));
+                    assert(ext_equal(values(Seq::empty(), x), seq![]));
                     assert(frame_result(fs@, child, 0, s.skip(keep), seq![], v, rest as nat));
                     assert(frame_result(fs@, id, pc, values(args@, x), s, result.at(x), steps as nat));
                 },
@@ -252,8 +252,8 @@ pub fn check_slot(fs: &[Function], width: usize, accepts: usize, op: u64, slot: 
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(frame_result(fs@, width, 0, values(w@, 64), values(seq![], 64), size.at(64), PATH_LIMIT as nat));
-        assert(values(w@, 64) =~= seq![op]);
-        assert(values(seq![], 64) =~= seq![]);
+        assert(ext_equal(values(w@, 64), seq![op]));
+        assert(ext_equal(values(seq![], 64), seq![]));
     }
     let mut n = 0u64;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -278,8 +278,8 @@ pub fn check_slot(fs: &[Function], width: usize, accepts: usize, op: u64, slot: 
                     assert(frame_result(fs@, accepts, 0, values(input@, y), values(seq![], y),
                         v.at(y), PATH_LIMIT as nat));
                     assert(x | 0u64 == x) by(bit_vector);
-                    assert(values(input@, y) =~= seq![op, used, slot, x, edge as u64]);
-                    assert(values(seq![], y) =~= seq![]);
+                    assert(ext_equal(values(input@, y), seq![op, used, slot, x, edge as u64]));
+                    assert(ext_equal(values(seq![], y), seq![]));
                     assert(accepts_slot(op, slot, n, edge) == accepts_slot(op, slot, x, edge));
                 }
             }
