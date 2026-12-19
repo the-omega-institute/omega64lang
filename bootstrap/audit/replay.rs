@@ -798,6 +798,11 @@ mod call_regressions {
             let (_, used) = replay_value(op, x, y, 0).unwrap();
             assert_eq!(invoke(width, &[op]), used, "width of {op}");
             for k in 0..3 {
+                for edge in [false, true] {
+                    assert!(omega64lang_core::front_guard::check_slot(
+                        &functions, width, accepts, op, k, edge,
+                    ), "unverified slot op={op} k={k} edge={edge}");
+                }
                 for x in [0, 1, 2, 3, 4, 5, 7, 8, 63, 64, u64::MAX] {
                     for edge in [false, true] {
                         let args = [op, used, k, x, edge as u64];
@@ -806,6 +811,24 @@ mod call_regressions {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn front_guard_rejects_a_hidden_value_and_a_changed_helper() {
+        use omega64lang_core::front_guard::check_slot;
+
+        let original = source::parse(COMPILER.as_bytes()).unwrap();
+        let width = front_id(&original, "fn width ");
+        let accepts = front_id(&original, "fn accepts ");
+        assert!(check_slot(&original, width, accepts, 1, 0, false));
+        for (from, to) in [
+            ("k arity lt not if", "x 65537 eq if 0 return end k arity lt not if"),
+            ("fn not a | : a 0 eq", "fn not a | : a 1 eq"),
+        ] {
+            let changed = COMPILER.replacen(from, to, 1);
+            let fs = source::parse(changed.as_bytes()).unwrap();
+            assert!(!check_slot(&fs, width, accepts, 1, 0, false), "{to}");
         }
     }
 
