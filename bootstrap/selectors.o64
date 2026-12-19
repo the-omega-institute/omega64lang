@@ -602,6 +602,55 @@ fn clock_slots sel a b | low twice n c kept changed missing mask flip
   top if sel a top prefix clock_tail return end
   sel
 ;
+# With 110 already present, a trial one can only add 100, 101
+# or 111. Accumulate those columns for the fixed divisor. A proper
+# prefix fits in 63 bits even if doubling b is unrepresentable.
+fn clock_hard sel a b | twice p n d kept changed low second gap adjacent :
+  b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
+  b 0 b minus meet >low
+  # For even b, prefix 1 gives 100. Below low, a trial one
+  # sees neither a divisor one nor an incoming borrow.
+  low 1 eq not if sel 4096 or >sel end
+  a 1 shr >p
+  # When the only divisor ones form one run starting at low,
+  # any higher trial one has borrowed (n < 2*b). If the prefix
+  # is also a run starting at or below low, reduction preserves
+  # that form, so there is no incoming borrow on a trial one.
+  b b low plus meet not if
+    sel 4096 or 65280 eq if sel return end
+    p 0 p minus meet >n
+    low n lt not if p p n plus meet not if sel return end end
+  end
+  sel 32512 eq if
+    # A 111 needs a lower divisor one and a trial one. For
+    # unreduced prefixes a one immediately over a zero can
+    # align to any lower adjacent pair of divisor ones.
+    b low xor >second
+    second not if sel return end
+    second 0 second minus meet >second
+    p twice lt if
+      p 1 shl p or p 1 shl xor >gap
+      gap second lt if sel return end
+      b b 1 shl meet >adjacent
+      adjacent if gap adjacent 0 adjacent minus meet lt not if 65280 return end end
+    end
+    loop
+      p second lt if sel return end
+      p twice rem >n
+      n b meet n b minus meet if 65280 return end
+      p 1 shr >p
+    end
+  end
+  loop
+    p low lt if break end
+    p twice rem >n
+    n b minus >d
+    kept n d meet or >kept
+    changed n d or d xor or >changed
+    p 1 shr >p
+  end
+  sel b kept changed clock_ones
+;
 # The caller has counted every division. For 6..27 divisions the
 # first five ordered pairs supply the five easy slots. For shorter
 # chains inspect all eight. Visit final trials before proper prefixes.
@@ -622,7 +671,11 @@ fn clock_trials x y count | a b r n d sel :
   end
   loop
     y not if break end
-    sel x y clock_slots >sel
+    count 6 lt if
+      sel x y clock_slots >sel
+    else
+      sel x y clock_hard >sel
+    end
     sel 65280 eq if break end
     x y rem >r y >x r >y
   end sel

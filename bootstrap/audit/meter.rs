@@ -262,7 +262,7 @@ fn successive_loops_use_their_own_visit_limits() {
 
 // At ordered Euclidean pair i, X_i >= X_(i+1) > 0. A call means
 // some trial slot was absent from every earlier complete pair, since
-// clock_trials takes all final trials first and clock_slots adds the
+// clock_trials takes all final trials first and the second scan adds the
 // union for the proper prefixes. Include the call that fills this slot.
 //
 // 110 occurs at the first prefix as wide as the divisor's low bit.
@@ -306,6 +306,7 @@ fn successive_loops_use_their_own_visit_limits() {
 // visit 28 already has all slots in the union of its prefix trials.
 fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
     let slots = meter.indices["clock_slots"];
+    let hard = meter.indices["clock_hard"];
     let trials = meter.indices["clock_trials"];
     let board = &meter.functions[meter.indices["clock_board"]];
     let scan = &meter.functions[trials];
@@ -319,10 +320,14 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
     let (end, start) = scan.code.iter().enumerate().filter_map(|(end, ins)| {
         if let Kind::End(Some(start)) = ins.kind { Some((end, start)) } else { None }
     }).nth(1).expect("missing prefix loop");
-    assert!(start < site && site < end);
+    let narrow = unique(scan, hard);
+    assert!(start < site && site < narrow && narrow < end);
     let call = unique(board, trials);
     let count = |word| Kind::Local(Local::Push(word));
     let lt = Kind::Op(PRIMITIVES.iter().position(|p| p.0 == "lt").unwrap());
+    let get = |i| Kind::Local(Local::Get(i));
+    assert_eq!(board.code[call - 7].kind, get(11)); // clock_board count
+    assert_eq!(board.code[call - 1].kind, get(11));
     assert_eq!(board.code[call - 6].kind, count(28));
     assert_eq!(board.code[call - 5].kind, lt);
     assert!(matches!(board.code[call - 4].kind, Kind::If(dst) if dst > call));
@@ -336,25 +341,34 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
         meter.path_cost("clock_board", &[rounds + 1], &board_calls)
     };
     let saturated = outer(92, 0);
-    let short = outer(5, meter.path_cost("clock_trials", &[6, 6], calls));
+    assert_eq!(scan.args, 3);
+    assert!(!scan.code.iter().any(|i| i.kind == Kind::Local(Local::Set(2))));
+    assert_eq!(scan.code[site - 7].kind, get(2), "prefix scan must branch on the round count");
+    assert_eq!(scan.code[site - 6].kind, count(6));
+    assert_eq!(scan.code[site - 5].kind, lt);
+    assert_eq!(scan.code[site - 4].kind, Kind::If(narrow - 3));
+    assert_eq!(scan.code[site + 2].kind, Kind::Else(narrow + 3));
+    let mut small = calls.clone();
+    small.insert(hard, 0);
+    let short = outer(5, meter.path_cost("clock_trials", &[6, 6], &small));
 
     // The sixth division guarantees 000..011 and 110. Only the three
     // hard slots can still be absent. A proper prefix starts at X_i >> 1
     // and halves each visit. Its width bound includes the closing guard.
     let full = unique(scan, meter.indices["div_used"]);
     assert!(full < start);
+    assert_eq!(scan.code[full - 9].kind, get(2));
     assert_eq!(scan.code[full - 8].kind, count(6));
     assert_eq!(scan.code[full - 7].kind, lt);
     assert!(matches!(scan.code[full - 6].kind, Kind::If(dst) if dst > full));
-    let mut long = calls.clone();
-    long.insert(meter.indices["clock_mixed"], 0);
-    let mut direct = long.clone();
+    let mut direct = calls.clone();
     direct.insert(slots, 0);
+    direct.insert(hard, 0);
     direct.insert(meter.indices["div_used"], 0);
     let widths = std::iter::once(64).chain((0..26).map(|i| 64.min(82 - 3 * i)));
     let mut cost = meter.path_cost("clock_trials", &[28, 28], &direct);
     for width in widths {
-        cost += meter.path_cost("clock_slots", &[width, width], &long);
+        cost += meter.path_cost("clock_hard", &[width, width], calls);
     }
     let medium = outer(27, cost);
     println!("clock_board by rounds 1..5 {short}, 6..27 {medium}, 28..92 {saturated}");
@@ -458,6 +472,15 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
 }
 
 #[test]
+#[should_panic(expected = "prefix scan must branch on the round count")]
+fn clock_meter_rejects_dispatch_on_a_different_operand() {
+    let changed = COMPILER.replace("count 6 lt if\n      sel x y clock_slots",
+        "x 6 lt if\n      sel x y clock_slots");
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
 fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     let meter = Meter::new();
     let costs = |m: &Meter| {
@@ -469,7 +492,8 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     // One literal and one drop cost three ticks. The conservative path
     // walker also allows an incomplete final visit after the last guard.
     for (name, visits) in [
-        ("clock_slots", [6, 27, 0]),
+        ("clock_slots", [6, 0, 0]),
+        ("clock_hard", [0, 27, 0]),
         ("clock_trials", [1, 1, 0]),
         // The final board guard exits to the expensive proof suffix,
         // so the maximum path never adds a write on that visit.
@@ -858,6 +882,43 @@ fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
 }
 
 #[test]
+fn clock_hard_matches_restoring_trials_for_each_initial_mask() {
+    use std::fmt::Write;
+    let compiler = Meter::new();
+    let start = compiler.functions.last().unwrap().pos;
+    let mut source = format!("{}fn main | out : buf >out ", &COMPILER[..start]);
+    let mut expected = String::new();
+    for (a, b) in [
+        (1, 2), (2, 1), (13, 11), (64, 21), (64, 9), (96, 10), (131, 65),
+        (u64::MAX, 1 << 63), (u64::MAX, u64::MAX), (u64::MAX - 1, 0x7fff_ffff),
+        (68719476732, 144115188069564412), (18446744073709551611, 17870283321406128049),
+    ] {
+        let mut uses = ColumnUses::default();
+        let mut last = 0;
+        restore(&mut uses, a, b, |i, _, row| {
+            if i == 0 {
+                for inputs in row.inputs {
+                    last |= 1u64 << ColumnOp::Sub.slot(inputs);
+                }
+            }
+        });
+        let all = (8..16).filter(|&i| uses.0[i]).fold(0, |m, i| m | (1u64 << i));
+        // Each call starts with the final trial and at least the five
+        // slots guaranteed by the sixth positive divisor.
+        for extra in [0, 16, 32, 48, 128, 144, 160, 176] {
+            let initial = last | ((0x4f | extra) << 8);
+            write!(source, "out {initial} {a} {b} clock_hard append_word drop ").unwrap();
+            write!(expected, " {}", initial | all).unwrap();
+        }
+    }
+    source.push_str("`program.rs` out save `program.nodes` buf save 0 ;");
+    let test = Meter::parse(&source);
+    let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
+        .unwrap();
+    assert_eq!(run.files["program.rs"], expected.as_bytes());
+}
+
+#[test]
 fn clock_slots_include_only_visited_subtractions_at_full_width() {
     for (a, b) in [
         (5, 8),
@@ -882,6 +943,10 @@ fn clock_slots_include_only_visited_subtractions_at_full_width() {
         (u64::MAX - 1, 2),
         (u64::MAX, 4),
         (169 << 55, 420 << 55),
+        (2196, 1493),
+        (255, 4094),
+        (4069, 3265),
+        (u64::MAX, 0x8000_0000_0000_000d),
         (6088866971082817540, 15132095847476494352),
         (1152921642045800446, 1152921504606846975),
         (9187343239835811839, u64::MAX),
