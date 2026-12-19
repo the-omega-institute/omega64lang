@@ -31,6 +31,18 @@ struct Meter<'a> {
     indices: BTreeMap<&'a str, usize>,
 }
 
+fn instruction_ticks(kind: Kind, calls: &BTreeMap<usize, u64>) -> u64 {
+    match kind {
+        Kind::Local(_) | Kind::Text { .. } => 1,
+        Kind::Op(op) => {
+            let (_, take, give) = PRIMITIVES[op];
+            (1 + take + give) as u64
+        }
+        Kind::Call(callee) => calls[&callee],
+        _ => unreachable!("control instruction needs a path"),
+    }
+}
+
 impl<'a> Meter<'a> {
     fn new() -> Self {
         Self::parse(COMPILER)
@@ -64,6 +76,50 @@ impl<'a> Meter<'a> {
     // invocation, so a conditional can take the larger arm on every visit.
     fn cost(&self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>) -> u64 {
         self.weighted_cost(name, loops, calls, false, |parent, visits| parent * visits)
+    }
+
+    // Use this only for whole calls with fixed visit limits. A difference
+    // of two path maxima need not bound an extra visit. Follow the VM's edges
+    // so a return never incurs the suffix and a break only pays it once.
+    fn path_cost(&self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>) -> u64 {
+        let f = &self.functions[self.indices[name]];
+        let mut suffix = vec![0u64; f.code.len() + 1];
+        let mut limits = loops.iter().rev();
+        let mut active = None;
+        let mut pc = f.code.len();
+        while pc > 0 {
+            pc -= 1;
+            let next = suffix[pc + 1];
+            let kind = f.code[pc].kind;
+            suffix[pc] = match kind {
+                Kind::Return | Kind::Finish => 0,
+                Kind::Break(dst) | Kind::Else(dst) => suffix[dst],
+                Kind::If(dst) => 1 + next.max(suffix[dst]),
+                Kind::End(None) => next,
+                Kind::End(Some(start)) => {
+                    assert!(active.is_none(), "nested loop in {name}");
+                    let visits = *limits.next().expect("missing loop bound");
+                    assert!(visits > 0);
+                    active = Some((start, pc, visits));
+                    // Keep even a partial visit that faults before
+                    // reaching this edge. Only a new visit is excluded.
+                    0
+                }
+                Kind::Loop => 1 + next,
+                _ => next + instruction_ticks(kind, calls),
+            };
+            if kind == Kind::Loop {
+                let (start, end, visits) = active.take().expect("missing loop end");
+                assert_eq!(pc, start);
+                if visits > 1 {
+                    suffix[end] = suffix[start];
+                    active = Some((start, end, visits - 1));
+                    pc = end;
+                }
+            }
+        }
+        assert!(active.is_none() && limits.next().is_none());
+        f.args as u64 + suffix[0]
     }
 
     // The final visit to a row loop stops at its leading break. Charge
@@ -133,13 +189,8 @@ impl<'a> Meter<'a> {
                     cost = prefix + if aggregate { cost + other } else { cost.max(other) };
                     0
                 }
-                Kind::Local(_) | Kind::Text { .. } => 1,
-                Kind::Op(op) => {
-                    let (_, take, give) = PRIMITIVES[op];
-                    (1 + take + give) as u64
-                }
-                Kind::Call(callee) => calls[&callee],
                 Kind::Break(_) | Kind::Return | Kind::Finish => 0,
+                kind => instruction_ticks(kind, calls),
             };
             cost += ticks * weight;
         }
@@ -179,8 +230,37 @@ fn row_exit_requires_the_immediate_break_on_the_row_boundary() {
 }
 
 #[test]
-fn ordinary_meter_is_derived_from_compiler_instructions() {
-    let meter = Meter::new();
+fn returning_paths_stop_at_the_exit_taken() {
+    for (source, visits) in [
+        ("fn main | : 1 if 0 drop 0 drop 0 return end 0 drop 0 ;", &[][..]),
+        ("fn main | : 0 if 0 drop 0 return end 0 drop 0 drop 0 ;", &[]),
+        ("fn main | : 1 if 0 drop 0 drop else 0 drop end 0 ;", &[]),
+        ("fn main | : 0 if 0 drop else 0 drop 0 drop end 0 ;", &[]),
+        ("fn main | i : loop i 2 eq if 0 drop 0 drop 0 drop 0 return end i 1 plus >i end 0 ;", &[3]),
+        ("fn main | i : loop i 2 eq if 0 drop 0 drop 0 drop break end i 1 plus >i end 0 ;", &[3]),
+    ] {
+        let meter = Meter::parse(source);
+        let run = super::replay::replay(&meter.functions, source.as_bytes(), 1024).unwrap();
+        let cost = meter.path_cost("main", visits, &BTreeMap::new());
+        assert_eq!(3 + cost, run.stats.ticks as u64, "{source}");
+    }
+}
+
+#[test]
+fn successive_loops_use_their_own_visit_limits() {
+    // Include the partial last body up to a potential fault. It costs
+    // seven ticks versus the one-tick successful suffix. Keep the two
+    // body costs distinct so exchanging the visit limits is observable.
+    let source = "fn main | i : loop i 1 eq if break end 0 drop i 1 plus >i end \
+        loop i 3 eq if break end i 1 plus >i end 0 ;";
+    let meter = Meter::parse(source);
+    let run = super::replay::replay(&meter.functions, source.as_bytes(), 1024).unwrap();
+    let cost = meter.path_cost("main", &[2, 3], &BTreeMap::new());
+    assert_eq!(3 + cost, run.stats.ticks as u64 + 7 - 1);
+    assert_eq!(meter.path_cost("main", &[3, 2], &BTreeMap::new()), cost + 3);
+}
+
+fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
     let mut calls = BTreeMap::new();
     for name in [
         "line_end",
@@ -252,10 +332,20 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("component_board", &[4, 15]),
         ("count_board", &[31, 65]),
     ] {
-        let cost = meter.cost(name, loops, &calls);
+        let cost = match name {
+            "clock_slots" | "clock_board" => meter.path_cost(name, loops, &calls),
+            _ => meter.cost(name, loops, &calls),
+        };
         calls.insert(meter.indices[name], cost);
     }
 
+    calls
+}
+
+#[test]
+fn ordinary_meter_is_derived_from_compiler_instructions() {
+    let meter = Meter::new();
+    let calls = compiler_calls(&meter);
     let line_end = |n| meter.cost("line_end", &[n], &calls);
     let fields_of = |outer, inner| meter.cost("fields_of", &[outer, inner], &calls);
     let parse = |n| meter.cost("parse", &[n], &calls);
@@ -265,14 +355,14 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     for name in ["sum_word","div_used","guard_set","div_board","dictionary","long_div","clock_slots","clock_board","crt_board","lane_board","component_board","count_board"] {
         println!("{name} {}",calls[&meter.indices[name]]);
     }
-    let boards = |n| meter.cost("sel_column_proofs", &[n, 65], &calls);
+    let boards = |n, table| meter.cost("sel_column_proofs", &[n, 65], table);
 
     let line_scan = line_end(1) - line_end(0);
     let fields_outer = fields_of(1, 0) - fields_of(0, 0);
     let fields_inner = fields_of(1, 1) - fields_of(1, 0);
     let parse_line = parse(1) - parse(0);
     let number_digit = number(1) - number(0);
-    let board_row = boards(1) - boards(0);
+    let board_row = boards(1, &calls) - boards(0, &calls);
     let render_row = render(1) - render(0);
 
     // ordinary_front_line_visits bounds line_end and the outer fields
@@ -291,26 +381,40 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         + meter.cost("main", &[], &calls)
         + parse(1)
         + render(0) + meter.closing_guard("render").unwrap()
-        + boards(0) + meter.closing_guard("sel_column_proofs").unwrap();
+        + boards(0, &calls) + meter.closing_guard("sel_column_proofs").unwrap();
     assert!(per_byte <= FUEL_PER_SOURCE_BYTE);
     assert!(per_line <= FUEL_PER_PHYSICAL_LINE);
     println!("per_byte {per_byte} lines {per_line} per_row {per_row} fixed {fixed}, board_row {board_row}, render {render_row}");
-    println!("front {line_scan} {fields_outer} {fields_inner} {number_digit} board setup {}", boards(0));
+    println!("front {line_scan} {fields_outer} {fields_inner} {number_digit} board setup {}", boards(0, &calls));
     assert!(fixed <= FUEL_FIXED);
+    // Isolate the competing paths so that a large clock bound cannot
+    // conceal a second overrun. The full check below always includes it.
+    let mut others = calls.clone();
+    others.insert(meter.indices["clock_board"], 0);
+    let non_clock = per_row - board_row + (boards(1, &others) - boards(0, &others));
+    println!("row excluding clock_board work {non_clock}");
+    assert!(non_clock <= FUEL_PER_ROW);
     assert!(per_row <= FUEL_PER_ROW);
     println!("source byte {per_byte}, physical line {per_line}, row {per_row}, fixed {fixed}");
+}
 
+#[test]
+fn ordered_scan_meter_is_derived_from_compiler_instructions() {
+    let meter = Meter::new();
+    let mut calls = compiler_calls(&meter);
+    let fields = |inner| meter.cost("fields_of", &[1, inner], &calls);
+    let fields_inner = fields(1) - fields(0);
     // Charge the rule text to the same byte and line bounds as the front.
     // The remaining calls below exclude that text work and part rendering.
     // On rejection the scan can visit one additional guard or rule line.
-    let number_end = number(1);
+    let number_end = meter.cost("number", &[1], &calls);
     let two_tokens = 2 * (fields_inner + number_end);
     let rules = meter.cost("rules_of", &[4097], &calls) + 4096 * two_tokens;
     calls.insert(meter.indices["rules_of"], rules);
     let transition = meter.cost("transition", &[], &calls);
     calls.insert(meter.indices["transition"], transition);
     let ordered = meter.aggregate_cost("ordered", &[17, 4097, 17], &calls) + number_end;
-    println!("column row {board_row}, ordered scan overhead {ordered}");
+    println!("ordered scan overhead {ordered}");
     assert!(ordered <= omega64lang_core::business_bounds::ORDERED_SCAN_FUEL_BOUND);
 }
 
