@@ -802,10 +802,64 @@ fn missing_100_widths_cover_restoring_trials() {
     assert_eq!(check(x, 2 * x + 5, &absent_100_widths(u64::MAX)), 3);
 }
 
+// Consider completed ordered calls while 111 is still absent.
+// A and B are the leading eight bits, padded on the right. Once
+// aligned, the dividend prefix is below 2*b. A 111 on its retained
+// bits with borrow starting at a retained column survives truncation:
+// the highest differing lower bit already forces that borrow.
+fn missing_111_drops() -> [usize; 28] {
+    let mut cost = [[usize::MAX; 28]; 128];
+    for a in 128usize..256 {
+        cost[a - 128][0] = 0;
+        for b in 128..=a {
+            if (0..8).any(|k| {
+                let n = a >> k;
+                n & b & n.wrapping_sub(b) != 0
+            }) { continue; }
+            // The normalized drop lies in [2^-e, (A-B+1)/128),
+            // where e is the two-step width drop. Count its least
+            // possible integer value along each nonincreasing path.
+            let e = if a == b { 8 } else { 7 - (a - b).ilog2() as usize };
+            for steps in 1..28 {
+                let prior = cost[b - 128][steps - 1];
+                if prior == usize::MAX { break; }
+                cost[a - 128][steps] = cost[a - 128][steps].min(prior + e);
+            }
+        }
+    }
+    std::array::from_fn(|n| cost.iter().map(|row| row[n]).min().unwrap())
+}
+
+#[test]
+fn missing_111_drops_cover_unnormalized_trials() {
+    let lower = missing_111_drops();
+    assert!(lower[24] > 128);
+    let width = |n: u64| 64 - n.leading_zeros() as usize;
+    let mut longest = 0;
+    for x in 1..=1024u64 {
+        for y in 1..x.min(512) {
+            let (mut a, mut b) = (x, y);
+            let mut steps = 0;
+            while a % b != 0 {
+                if (0..width(a)).any(|k| {
+                    let n = (a >> k) % (2 * b);
+                    n & b & n.wrapping_sub(b) != 0
+                }) { break; }
+                (a, b) = (b, a % b);
+                steps += 1;
+                assert!(width(x) + width(y) >= lower[steps] + width(a) + width(b), "{x}/{y}");
+            }
+            longest = longest.max(steps);
+        }
+    }
+    assert!(longest >= 4);
+}
+
 fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
     const WIDTH: usize = 64;
     let [ordinary, trimmed, when_101_known, when_101_absent] = overhead;
     let width_without_100 = absent_100_widths(u64::MAX);
+    let drops = missing_111_drops();
     let trimmed_base = when_101_known.max(when_101_absent);
     // An entry with 100 can still lack 101. If that call runs the
     // preliminary scan and then reaches the trimmed scan, it has
@@ -875,6 +929,12 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
                     continue;
                 }
                 for b in 1..=WIDTH {
+                    // Only priced scans bound the last entry missing 111.
+                    // Skip the initial, possibly inverted pair. The two-step
+                    // drops telescope to the loss in the sum of both widths.
+                    if penalty > 0 && position > 1 && a + b + drops[position - 2] > 2 * WIDTH {
+                        continue;
+                    }
                     let (unknown, known) = paths[a][b];
                     if unknown.is_none() && known.is_none() { continue; }
                     let (full, mut trimmed) = pair[a][b];
@@ -918,13 +978,13 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
     };
     let [short, _] = scan(5, false, 0, 0);
     let [mut missing, mut known] = scan(27, true, 0, 0);
-    // If the last entry has 100, at least one of 101 and 111 is
-    // missing there. Along its ordered part the debit totals at
+    // For a last entry with 100 but without 111, the debit totals at
     // most 1023. Maximizing ticks minus a nonnegative price times
     // the debit, then adding back 1023 times that price, is a bound.
     // A single price suffices for the short tails. Only the longest
     // paths need the stronger bounds from their remaining width.
-    for (min_calls, penalty) in [(0, 3), (22, 4), (25, 6), (27, 1)] {
+    // Reaching call 26 would already consume more than 128 bits.
+    for (min_calls, penalty) in [(0, 3), (22, 4), (25, 6)] {
         let [_, tightened] = scan(27, true, penalty, min_calls);
         for i in min_calls.max(1)..=27 {
             known[i] = known[i].min(tightened[i]);
@@ -1264,9 +1324,9 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     for (name, visits) in [
         ("clock_slots", [3, 0, 0, 0]),
         ("clock_mixed", [2, 0, 0, 0]),
-        // The maximum prefix charge occurs at 26 calls. The two
-        // traversals still pay for all 27 rounds and their guards.
-        ("clock_hard", [0, 5, 26, 0]),
+        // Call 26 with 111 absent would require 24 ordered drops
+        // totaling at least 129 bits. Still pay both full traversals.
+        ("clock_hard", [0, 5, 25, 0]),
         ("clock_trials", [1, 1, 1, 0]),
         // The final board guard exits to the expensive proof suffix,
         // so the maximum path never adds a write on that visit.
@@ -1291,7 +1351,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     assert_ne!(reduced, COMPILER);
     let after = costs(&Meter::parse(&reduced));
     assert!(after[1] > before[1]);
-    assert_eq!(after[2] - before[2], 3 * 51);
+    assert_eq!(after[2] - before[2], 3 * 50);
     assert_eq!([after[0], after[3]], [before[0], before[3]]);
 
     let paired = COMPILER.replace("p p 1 shr 32 shl or >pair",
