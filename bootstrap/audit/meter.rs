@@ -191,11 +191,12 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("dictionary", &[65]),
         ("long_div", &[65,65,65]),
         ("clock_width", &[]),
+        ("increments", &[]),
         ("clock_board", &[93, 65, 65]),
         ("crt_board", &[3,65]),
         ("lane_board", &[7,7,65]),
         ("component_board", &[5,17,65]),
-        ("count_board", &[65,65]),
+        ("count_board", &[31,65,65]),
     ] {
         let cost = meter.cost(name, loops, &calls);
         calls.insert(meter.indices[name], cost);
@@ -477,6 +478,35 @@ fn count_columns_keep_split_operands_and_carry_or_borrow() {
         (1, "row1op4ref1x0y0z0", count_columns(u64::MAX, 0..64, false)),
         (2, "row2op6ref0x288230376151711743y0z0", count_columns(0x03ff_ffff_ffff_ffff, 0..30, true)),
         (4, "row4op17ref1x3y0z0", count_columns(63, 3..6, false)),
+    ]);
+}
+
+#[test]
+fn digit_updates_distinguish_zero_before_and_after_the_first_one() {
+    let input = concat!(
+        "count 0 0 0\ncount 1 0 0\ncount 9223372036854775808 0 0\n",
+        "count 3 0 0\ncount 7 0 0\ncount 15 0 0\n",
+        "eyes 0 0 0\neyes 1 0 0\neyes 9 0 0\neyes 57 0 0\n",
+        "eyes 1152921504606846975 0 0\n",
+        "shell 7 0 0\nshell 32 0 0\nshell 8 0 0\nshell 48 0 0\nshell 56 0 0\n",
+    );
+    assert_arithmetic_columns(input, [
+        (0, "row0op4ref0x0y0z0", count_columns(0, 0..64, false)),
+        (1, "row1op4ref0x1y0z0", count_columns(1, 0..64, false)),
+        (2, "row2op4ref0x9223372036854775808y0z0", count_columns(1 << 63, 0..64, false)),
+        (3, "row3op4ref0x3y0z0", count_columns(3, 0..64, false)),
+        (4, "row4op4ref0x7y0z0", count_columns(7, 0..64, false)),
+        (5, "row5op4ref0x15y0z0", count_columns(15, 0..64, false)),
+        (6, "row6op6ref0x0y0z0", count_columns(0, 0..30, true)),
+        (7, "row7op6ref0x1y0z0", count_columns(1, 0..30, true)),
+        (8, "row8op6ref0x9y0z0", count_columns(9, 0..30, true)),
+        (9, "row9op6ref0x57y0z0", count_columns(57, 0..30, true)),
+        (10, "row10op6ref0x1152921504606846975y0z0", count_columns((1 << 60) - 1, 0..30, true)),
+        (11, "row11op17ref0x7y0z0", count_columns(7, 3..6, false)),
+        (12, "row12op17ref0x32y0z0", count_columns(32, 3..6, false)),
+        (13, "row13op17ref0x8y0z0", count_columns(8, 3..6, false)),
+        (14, "row14op17ref0x48y0z0", count_columns(48, 3..6, false)),
+        (15, "row15op17ref0x56y0z0", count_columns(56, 3..6, false)),
     ]);
 }
 

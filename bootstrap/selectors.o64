@@ -348,6 +348,16 @@ fn clock_width a | width part :
   a 2 shr >part part if part >a width 2 plus >width end
   width a 1 shr plus
 ;
+# Higher columns always include 000. For successive increments the first
+# four old values introduce 010, then 110/001, then 100, then 101.
+fn increments sel count | :
+  sel 1 or >sel
+  count if sel 4 or >sel end
+  1 count lt if sel 66 or >sel end
+  2 count lt if sel 16 or >sel end
+  3 count lt if sel 32 or >sel end
+  sel
+;
 fn clock_board a b goal sound sums pairs out | sel k r n d count flag i c :
   b not if `zero divisor` fail end
   loop
@@ -374,11 +384,7 @@ fn clock_board a b goal sound sums pairs out | sel k r n d count flag i c :
     count 1 plus >count b >a r >b
   end
   count out eq not if `tick count` fail end
-  # Exact union of the slots for all increments from 0 to count.
-  sel 5 or >sel
-  1 count lt if sel 66 or >sel end
-  2 count lt if sel 16 or >sel end
-  3 count lt if sel 32 or >sel end
+  sel count increments >sel
   count 1 minus >n
   n 1 xor count xor >c
   loop i 64 eq if break end
@@ -514,25 +520,37 @@ fn component_board op x y z goal sound sums pairs out | i j a b k sel partial
   sound sel pairs div_board
 ;
 # Use all source digits. For eyes, each union entry consumes one low pair.
-fn count_board op x goal sound sums pairs out | k n sub i j a b old value sel carry :
-  64 >n
-  op 6 eq >sub
-  sub if 30 >n 30 >value end
-  op 17 eq if 3 >n 3 >i end
-  loop
-    k n eq if break end
-    x i sel_bit >b
-    i 1 plus >i
-    sub if
-      x i sel_bit >a
+fn count_board op x goal sound sums pairs out | n sub i j a b old value sel carry :
+  op 6 eq if
+    30 >value
+    loop
+      i 60 eq if break end
+      x i sel_bit >b
+      x i 1 plus sel_bit >a
       sel 1 b 1 shl a or 16 plus shl or >sel
       b a or >b
+      value >old old b minus >value
+      i 2 plus >i
+    end
+    # At 30, even a zero digit uses 000 and 100. The first three
+    # decrements add 010/101 at 30, 110 at 29, and 001 at 28.
+    17 >sub
+    value 30 lt if sub 36 or >sub end
+    value 29 lt if sub 64 or >sub end
+    value 28 lt if sub 2 or >sub end
+    sel sub 8 shl or >sel
+  else
+    64 >n
+    op 17 eq if 6 >n 3 >i end
+    loop
+      i n eq if break end
+      x i sel_bit >b
+      value >old old b plus >value
+      # Adding zero to a nonzero subtotal also visits 100.
+      b not if old if 16 >sel end end
       i 1 plus >i
     end
-    value >old
-    sub if old b minus >value else old b plus >value end
-    sel old b value sub 3 shl div_used >sel
-    k 1 plus >k
+    sel value increments >sel
   end
   value out eq not if `count result` fail end
   old b xor value xor >carry
