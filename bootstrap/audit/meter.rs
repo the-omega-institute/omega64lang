@@ -7,7 +7,7 @@ use omega64lang_core::business_bounds::{
 use std::collections::BTreeMap;
 
 // Source units and their order are the same as in bootstrap/build.sh.
-const COMPILER: &str = concat!(
+pub(super) const COMPILER: &str = concat!(
     include_str!("../predicates.o64"),
     include_str!("../words.o64"),
     include_str!("../self.o64"),
@@ -3637,6 +3637,10 @@ fn ordinary_front_meter_detects_a_changed_cursor_and_preserves_first_error() {
     let invalid = "# heading\n\nplus 18446744073709551616 0 0\nunknown";
     let error = replay_front(COMPILER, invalid, COMPILER_FUEL as usize).unwrap_err();
     assert!(error.ends_with("invalid operand 1 on line 3"), "{error}");
+    // Both references have the wrong view. Layout checks slot 3 before slot 1.
+    let conflict = "plus 0 0 0\nstep $0 0 $0";
+    let error = replay_front(COMPILER, conflict, COMPILER_FUEL as usize).unwrap_err();
+    assert!(error.ends_with("incompatible layout at operand 3 on line 2"), "{error}");
     println!("{error}");
 }
 

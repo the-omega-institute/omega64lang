@@ -770,6 +770,58 @@ mod call_regressions {
     }
 
     #[test]
+    fn front_layout_matches_receiver_for_every_view_triple() {
+        use crate::meter::COMPILER;
+        use omega64lang_core::{layout, Layout::*};
+
+        let bytes = COMPILER.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+        let find = |prefix: &str| functions.iter()
+            .position(|f| COMPILER[f.pos..].starts_with(prefix)).unwrap();
+        let caller = find("fn parse_row ");
+        let callee = find("fn layout ");
+        let mut vm = interpreter(&functions, TICK_LIMIT);
+        vm.bytes = bytes;
+        let mut stack = Vec::new();
+        vm.call(functions.len() - 1, find("fn view_names "), ROOT_FRAME, &mut stack, |e| e)
+            .unwrap();
+        let ids = &vm.heap.buffers()[stack[0].value as usize];
+        let names: Vec<_> = ids.iter().map(|&id| vm.bytes(id).unwrap()).collect();
+        assert_eq!(names, ["word64", "matrix64", "board64", "cell6", "prime64",
+            "bool1", "signed64", "slots64"].map(str::as_bytes));
+
+        // Encoding 8 is a literal. Include triples unreachable after arity checks.
+        let views = [Word, Matrix, Board, Cell, Prime, Bool, Signed, Slots];
+        let mut counts = [0usize; 4];
+        for op in 1..=33 {
+            for n in 0..729u16 {
+                let slots = [n % 9, n / 9 % 9, n / 81].map(|i| i as u8);
+                let [x, y, z] = slots.map(|i| views.get(i as usize).copied());
+                let mut vm = interpreter(&functions, TICK_LIMIT);
+                vm.bytes = bytes;
+                let handle = vm.allocate(&slots).unwrap();
+                let mut stack = vec![literal(op), handle, literal(123)];
+                let actual = vm.call(caller, callee, ROOT_FRAME, &mut stack, |e| e);
+                match layout(op, x, y, z) {
+                    Ok(view) => {
+                        assert!(actual.is_ok(), "{op} {slots:?} {actual:?}");
+                        assert_eq!(stack.len(), 1);
+                        assert_eq!(views.get(stack[0].value as usize), Some(&view), "{op} {slots:?}");
+                        counts[0] += 1;
+                    }
+                    Err(k) => {
+                        let suffix = format!(": fail: incompatible layout at operand {k} on line 123");
+                        assert!(actual.as_ref().is_err_and(|e| e.ends_with(&suffix)),
+                            "{op} {slots:?} expected {suffix}, got {actual:?}");
+                        counts[k] += 1;
+                    }
+                }
+            }
+        }
+        println!("layout successes and first failures by slot {counts:?}");
+    }
+
+    #[test]
     fn call_failure_keeps_the_effect_of_arguments_already_popped() {
         let src = b"fn child left right | : left ; fn main | : 0 ;";
         let functions = source::parse(src).unwrap();
