@@ -687,7 +687,8 @@ fn clock_slots sel a b position | low twice n c kept changed missing mask flip
 # With 110 already present, a trial one can only add 100, 101
 # or 111. Accumulate those columns for the fixed divisor. A proper
 # prefix fits in 63 bits even if doubling b is unrepresentable.
-fn clock_hard sel a b | twice p n d kept changed low second gap adjacent :
+fn clock_hard sel a b | twice p n d kept changed low second gap adjacent
+    wide_stop lane_b pair pair_kept pair_changed :
   b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
   b 0 b minus meet >low
   # For even b, prefix 1 gives 100. Below low, a trial one
@@ -733,13 +734,32 @@ fn clock_hard sel a b | twice p n d kept changed low second gap adjacent :
     changed n d or d xor or >changed
     p 1 shr >p
   end
+  low >wide_stop
+  low 2147483648 lt if 2147483648 >wide_stop end
   loop
-    p low lt if break end
+    p wide_stop lt if break end
     p b minus >d
     kept p d meet or >kept
     changed p d or d xor or >changed
     p 1 shr >p
   end
+  p low lt if sel b kept changed clock_ones return end
+  # Two 31-bit trial words fit in separate 32-bit fields. The extra
+  # high bit of each field keeps its subtraction borrow in that field.
+  b 2147483647 meet >lane_b
+  lane_b lane_b 32 shl or >lane_b
+  loop
+    p low lt if break end
+    p p 1 shr 32 shl or >pair
+    pair 9223372039002259456 or lane_b minus pair meet >d
+    pair_kept d or >pair_kept
+    pair_changed pair d xor or >pair_changed
+    # A second prefix below low contributes only the already known
+    # 100 for even b. For odd b that second prefix is zero.
+    p 2 shr >p
+  end
+  kept pair_kept 2147483647 meet pair_kept 32 shr or or >kept
+  changed pair_changed 2147483647 meet pair_changed 32 shr or or >changed
   sel b kept changed clock_ones
 ;
 # The caller has counted every division. For 6..27 divisions the
