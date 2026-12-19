@@ -60,25 +60,26 @@ impl<'a> Meter<'a> {
             .join(" ")
     }
 
-    // Sum both branches. A supplied bound counts entries to each lexical
-    // loop, including an exiting guard. Omitted costs are accounted separately.
+    // Bounds include the closing guard. Each loop bound here applies per
+    // invocation, so a conditional can take the larger arm on every visit.
     fn cost(&self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>) -> u64 {
-        self.weighted_cost(name, loops, calls, |parent, visits| parent * visits)
+        self.weighted_cost(name, loops, calls, false, |parent, visits| parent * visits)
     }
 
     // Here each bound counts visits across the full call, including
     // visits from every invocation by its enclosing loops.
     fn aggregate_cost(&self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>) -> u64 {
-        self.weighted_cost(name, loops, calls, |_, visits| visits)
+        self.weighted_cost(name, loops, calls, true, |_, visits| visits)
     }
 
     fn weighted_cost(
         &self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>,
-        loop_weight: impl Fn(u64, u64) -> u64,
+        aggregate: bool, loop_weight: impl Fn(u64, u64) -> u64,
     ) -> u64 {
         let f = &self.functions[self.indices[name]];
         let mut cost = f.args as u64;
         let mut weights = vec![(usize::MAX, 1)];
+        let mut branches = Vec::new();
         let mut visits = loops.iter();
         for (pc, instruction) in f.code.iter().enumerate() {
             let mut weight = weights.last().unwrap().1;
@@ -93,17 +94,35 @@ impl<'a> Meter<'a> {
                     assert_eq!(weights.pop().unwrap().0, begin);
                     0
                 }
-                Kind::Local(_) | Kind::Text { .. } | Kind::If(_) => 1,
+                Kind::If(_) => {
+                    branches.push((cost + weight, 0));
+                    cost = 0;
+                    0
+                }
+                Kind::Else(_) => {
+                    branches.last_mut().unwrap().1 = cost;
+                    cost = 0;
+                    0
+                }
+                Kind::End(None) => {
+                    let (prefix, other) = branches.pop().unwrap();
+                    // Aggregate bounds can cover different visits of the
+                    // two arms. Both totals must then be charged.
+                    cost = prefix + if aggregate { cost + other } else { cost.max(other) };
+                    0
+                }
+                Kind::Local(_) | Kind::Text { .. } => 1,
                 Kind::Op(op) => {
                     let (_, take, give) = PRIMITIVES[op];
                     (1 + take + give) as u64
                 }
                 Kind::Call(callee) => calls[&callee],
-                Kind::Else(_) | Kind::End(None) | Kind::Break(_) | Kind::Return | Kind::Finish => 0,
+                Kind::Break(_) | Kind::Return | Kind::Finish => 0,
             };
             cost += ticks * weight;
         }
         assert!(visits.next().is_none());
+        assert!(branches.is_empty());
         assert_eq!(weights.len(), 1);
         cost
     }
@@ -162,6 +181,20 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("sel_ok_board", &[65]),
         ("sel_error", &[]),
         ("sel_statement", &[]),
+        ("table", &[17, 49]),
+        ("used", &[]),
+        ("write_group", &[17]),
+        ("div_used", &[]),
+        ("guard_set", &[]),
+        ("extra_tables", &[45, 9]),
+        ("div_board", &[21]),
+        ("dictionary", &[65]),
+        ("long_div", &[65,65,65]),
+        ("clock_board", &[93,65,65]),
+        ("crt_board", &[3,65]),
+        ("lane_board", &[7,7,65]),
+        ("component_board", &[5,17,65]),
+        ("count_board", &[65,65]),
     ] {
         let cost = meter.cost(name, loops, &calls);
         calls.insert(meter.indices[name], cost);
@@ -173,6 +206,9 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     let number = |n| meter.cost("number", &[n], &calls);
     let render = |n| meter.cost("render", &[n, 9], &calls);
 
+    for name in ["used","div_used","guard_set","div_board","dictionary","long_div","clock_board","crt_board","lane_board","component_board","count_board"] {
+        println!("{name} {}",calls[&meter.indices[name]]);
+    }
     let boards = |n| meter.cost("sel_column_proofs", &[n, 65], &calls);
 
     let line_scan = line_end(1) - line_end(0);
@@ -202,6 +238,8 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         + boards(1);
     assert!(per_byte <= FUEL_PER_SOURCE_BYTE);
     assert!(per_line <= FUEL_PER_PHYSICAL_LINE);
+    println!("per_byte {per_byte} lines {per_line} per_row {per_row} fixed {fixed}, board_row {board_row}, render {render_row}");
+    println!("front {line_scan} {fields_outer} {fields_inner} {number_digit} board setup {}", boards(0));
     assert!(per_row <= FUEL_PER_ROW);
     assert!(fixed <= FUEL_FIXED);
     println!("source byte {per_byte}, physical line {per_line}, row {per_row}, fixed {fixed}");
@@ -427,22 +465,23 @@ fn field_columns_keep_both_transformed_inputs_and_source_stems() {
 
 #[test]
 fn count_columns_keep_split_operands_and_carry_or_borrow() {
-    assert_arithmetic_columns(concat!(
+    let input = concat!(
         "transpose 18446744073709551615 0 0\n",
         "count $0 0 0\n",
         "eyes 0x03ffffffffffffff 0 0\n",
         "cell 7 0 0\n",
         "shell $3 0 0\n",
-    ), &[
-        (1, "row1op4ref1x0y0z0", "add", 1u64, 63u64),
-        (2, "row2op6ref0x288230376151711743y0z0", "sub", 30, 29),
-        (4, "row4op17ref1x3y0z0", "add", 1, 2),
+    );
+    assert_arithmetic_columns(input, [
+        (1, "row1op4ref1x0y0z0", count_columns(u64::MAX, 0..64, false)),
+        (2, "row2op6ref0x288230376151711743y0z0", count_columns(0x03ff_ffff_ffff_ffff, 0..30, true)),
+        (4, "row4op17ref1x3y0z0", count_columns(63, 3..6, false)),
     ]);
 }
 
 #[test]
 fn division_columns_keep_quotient_halves_and_remainder_product() {
-    assert_arithmetic_columns(concat!(
+    let input = concat!(
         "plus 21 0 0\n",
         "plus 3 0 0\n",
         "quot $0 $1 0\n",
@@ -452,37 +491,55 @@ fn division_columns_keep_quotient_halves_and_remainder_product() {
         "div 18446744073709551615 1 0\n",
         "quot 18446744073709551615 18446744073709551615 0\n",
         "rem 18446744073709551615 18446744073709551615 0\n",
-    ), &[
-        (2, "row2op11ref3x0y1z0", "add", 6, 0),
-        (3, "row3op12ref3x0y1z0", "sub", 21, 18),
-        (4, "row4op30ref3x0y1z0", "add", 6, 1),
-        (5, "row5op31ref3x0y1z0", "sub", 21, 21),
-        (6, "row6op30ref0x18446744073709551615y1z0", "add", u64::MAX - 1, 1),
-        (7, "row7op11ref0x18446744073709551615y18446744073709551615z0", "add", 0, 0),
-        (8, "row8op12ref0x18446744073709551615y18446744073709551615z0", "sub", u64::MAX, 0),
+    );
+    assert_arithmetic_columns(input, [
+        (2, "row2op11ref3x0y1z0", division_columns(21, 3, true, true)),
+        (3, "row3op12ref3x0y1z0", division_columns(21, 3, true, false)),
+        (4, "row4op30ref3x0y1z0", division_columns(21, 3, false, true)),
+        (5, "row5op31ref3x0y1z0", division_columns(21, 3, false, false)),
+        (6, "row6op30ref0x18446744073709551615y1z0", division_columns(u64::MAX, 1, false, true)),
+        (7, "row7op11ref0x18446744073709551615y18446744073709551615z0", division_columns(u64::MAX, u64::MAX, true, true)),
+        (8, "row8op12ref0x18446744073709551615y18446744073709551615z0", division_columns(u64::MAX, u64::MAX, true, false)),
+    ]);
+}
+
+#[test]
+fn guard_slots_distinguish_first_one_and_both_suffix_digits() {
+    let input = concat!(
+        "div 0 9223372036854775808 0\n",
+        "div 0 13835058055282163712 0\n",
+        "div 0 9223372036854775809 0\n",
+        "div 0 18446744073709551615 0\n",
+    );
+    assert_arithmetic_columns(input, [
+        (0, "row0op30ref0x0y9223372036854775808z0", division_columns(0, 1 << 63, false, true)),
+        (1, "row1op30ref0x0y13835058055282163712z0", division_columns(0, 3 << 62, false, true)),
+        (2, "row2op30ref0x0y9223372036854775809z0", division_columns(0, (1 << 63) + 1, false, true)),
+        (3, "row3op30ref0x0y18446744073709551615z0", division_columns(0, u64::MAX, false, true)),
     ]);
 }
 
 #[test]
 fn product_and_tick_columns_encode_partial_products_and_euclidean_tail() {
-    assert_arithmetic_columns(concat!(
+    let input = concat!(
         "plus 18446744073709551615 0 0\n",
         "plus 4294967297 0 0\n",
         "times $0 $1 0\n",
         "tick 0 18446744073709551615 0\n",
         "tick 55 34 0\n",
         "tick 7540113804746346429 12200160415121876738 0\n",
-    ), &[
-        (2, "row2op23ref3x0y1z0", "add", u64::MAX, 0xffffffff00000000),
-        (3, "row3op14ref0x0y18446744073709551615z0", "add", 1, 0),
-        (4, "row4op14ref0x55y34z0", "add", 1, 7),
-        (5, "row5op14ref0x7540113804746346429y12200160415121876738z0", "add", 1, 91),
+    );
+    assert_arithmetic_columns(input, [
+        (2, "row2op23ref3x0y1z0", product_columns(u64::MAX, 4294967297)),
+        (3, "row3op14ref0x0y18446744073709551615z0", tick_columns(0, u64::MAX, 1)),
+        (4, "row4op14ref0x55y34z0", tick_columns(55, 34, 8)),
+        (5, "row5op14ref0x7540113804746346429y12200160415121876738z0", tick_columns(7540113804746346429, 12200160415121876738, 92)),
     ]);
 }
 
 #[test]
 fn crt_columns_keep_all_three_raw_slots_and_resolved_weights() {
-    assert_arithmetic_columns(concat!(
+    let input = concat!(
         "plus 2 0 0\n",
         "plus 3 0 0\n",
         "plus 4 0 0\n",
@@ -490,17 +547,18 @@ fn crt_columns_keep_all_three_raw_slots_and_resolved_weights() {
         "crt $0 $1 $2\n",
         "crt 2 3 $2\n",
         "crt 0 0 2\n",
-    ), &[
-        (3, "row3op13ref0x0y0z0", "sub", 0, 0),
-        (4, "row4op13ref7x0y1z2", "sub", 359, 300),
-        (5, "row5op13ref4x2y3z2", "sub", 359, 300),
-        (6, "row6op13ref0x0y0z2", "sub", 72, 60),
+    );
+    assert_arithmetic_columns(input, [
+        (3, "row3op13ref0x0y0z0", crt_columns([0, 0, 0])),
+        (4, "row4op13ref7x0y1z2", crt_columns([2, 3, 4])),
+        (5, "row5op13ref4x2y3z2", crt_columns([2, 3, 4])),
+        (6, "row6op13ref0x0y0z2", crt_columns([0, 0, 2])),
     ]);
 }
 
 #[test]
 fn component_columns_keep_the_signed_high_and_low_lane_sums() {
-    assert_arithmetic_columns(concat!(
+    let input = concat!(
         "plus 0x00020001fffe0003 0 0\n",
         "plus 0x000000010002ffff 0 0\n",
         "plus 1 0 0\n",
@@ -509,85 +567,377 @@ fn component_columns_keep_the_signed_high_and_low_lane_sums() {
         "spin $0 $1 2\n",
         "mulq $0 $1 $2\n",
         "mulq $0 $1 2\n",
-    ), &[
-        (3, "row3op9ref3x0y1z0", "add", 1, (-7i64) as u64),
-        (4, "row4op10ref7x0y1z2", "add", 2, 4),
-        (5, "row5op10ref3x0y1z2", "add", 3, (-3i64) as u64),
-        (6, "row6op33ref7x0y1z2", "add", 2, (-4i64) as u64),
-        (7, "row7op33ref3x0y1z2", "add", 5, 3),
+    );
+    let x = [2, 1, -2, 3];
+    let y = [0, 1, 2, -1];
+    assert_arithmetic_columns(input, [
+        (3, "row3op9ref3x0y1z0", component_columns(x, y, 0, true, [1, -7])),
+        (4, "row4op10ref7x0y1z2", component_columns(x, y, 1, true, [2, 4])),
+        (5, "row5op10ref3x0y1z2", component_columns(x, y, 2, true, [3, -3])),
+        (6, "row6op33ref7x0y1z2", component_columns(x, y, 1, false, [2, -4])),
+        (7, "row7op33ref3x0y1z2", component_columns(x, y, 2, false, [5, 3])),
     ]);
 }
 
 #[test]
 fn step_columns_keep_the_state_on_a_miss_before_checking_overflow() {
-    assert_arithmetic_columns(concat!(
+    let input = concat!(
         "step 523264 1024 1\n",
         "step 523265 1024 1025\n",
         "step 5764607523034234881 2 1\n",
-    ), &[
-        (0, "row0op7ref0x523264y1024z1", "add", 523264, 0),
-        (1, "row1op7ref0x523265y1024z1025", "add", 522240, 1024),
-        (2, "row2op7ref0x5764607523034234881y2z1", "add", 5764607523034234880, 2),
+    );
+    assert_arithmetic_columns(input, [
+        (0, "row0op7ref0x523264y1024z1", lane_columns(523264, 1024, 1, false, 523264)),
+        (1, "row1op7ref0x523265y1024z1025", lane_columns(523265, 1024, 1025, false, 523264)),
+        (2, "row2op7ref0x5764607523034234881y2z1", lane_columns(5764607523034234881, 2, 1, false, 5764607523034234882)),
     ]);
 }
 
 #[test]
 fn hit_columns_distinguish_the_two_groups_even_on_a_miss() {
-    let (spec, proof) = replay_columns(concat!(
+    let input = concat!(
         "hit 0 0 1\n",
         "hit 0 0 1073741824\n",
         "hit 0 0 1073741825\n",
         "hit 1073741825 0 1073741825\n",
-    ));
+    );
+    assert_arithmetic_columns(input, [
+        (0, "row0op8ref0x0y0z1", lane_columns(0, 0, 1, true, 0)),
+        (1, "row1op8ref0x0y0z1073741824", lane_columns(0, 0, 1073741824, true, 0)),
+        (2, "row2op8ref0x0y0z1073741825", lane_columns(0, 0, 1073741825, true, 0)),
+        (3, "row3op8ref0x1073741825y0z1073741825", lane_columns(1073741825, 0, 1073741825, true, 1)),
+    ]);
+}
+
+type ProofBoards = (Vec<String>, Vec<String>);
+
+fn assert_arithmetic_columns(input: &str, expected: impl IntoIterator<Item = (usize, &'static str, ProofBoards)>) {
+    let (spec, proof) = replay_columns(input);
+    let specs: Vec<_> = spec.split_inclusive('\n').collect();
+    let proofs: Vec<_> = proof.split_inclusive('\n').collect();
+    let lines = 2 * input.lines().count();
+    assert_eq!((specs.len(), proofs.len()), (lines, lines));
     let hyp = format!("$ board{} $", " ok".repeat(64));
-    for (row, stem, first) in [
-        (0, "row0op8ref0x0y0z1", " ( meet01 ok bad )"),
-        (1, "row1op8ref0x0y0z1073741824", " ( meet10 ok bad )"),
-        (2, "row2op8ref0x0y0z1073741825", " ( meet00 ok bad )"),
-        (3, "row3op8ref0x1073741825y0z1073741825", " ( meet11 bad ok )"),
-    ] {
-        let goal = format!("$ board{first}{} $", " ( meet00 ok bad )".repeat(63));
-        for (index, suffix) in ["witness", "sound"].into_iter().enumerate() {
+    for (row, stem, (witness, sound)) in expected {
+        for (index, (suffix, columns)) in [("witness", witness), ("sound", sound)].into_iter().enumerate() {
+            assert_eq!(columns.len(), 64);
+            let goal = format!("$ board {} $", columns.join(" "));
             let at = 2 * row + index;
-            assert_eq!(spec.lines().nth(at).unwrap(), format!("theorem {stem}_{suffix}: {hyp} > {goal};"));
-            assert_eq!(proof.lines().nth(at).unwrap(), format!("pub theorem {stem}_{suffix} (h: {hyp}): {goal} = 'h;"));
+            assert_eq!(specs[at], format!("theorem {stem}_{suffix}: {hyp} > {goal};\n"));
+            assert_eq!(proofs[at], format!("pub theorem {stem}_{suffix} (h: {hyp}): {goal} = 'h;\n"));
         }
     }
 }
 
-fn assert_arithmetic_columns(input: &str, expected: &[(usize, &str, &str, u64, u64)]) {
-    let (spec, proof) = replay_columns(input);
-    let specs: Vec<_> = spec.lines().collect();
-    let proofs: Vec<_> = proof.lines().collect();
-    let lines = input.lines().count() * 2;
-    assert_eq!((specs.len(), proofs.len()), (lines, lines));
-    let hyp = format!("$ board{} $", " ok".repeat(64));
-    for &(row, stem, family, x, y) in expected {
-        let mut witness = "$ board".to_owned();
-        let mut sound = "$ board".to_owned();
-        let mut flag = 0;
-        for i in 0..64 {
-            let a = ((x >> i) & 1) as i64;
-            let b = ((y >> i) & 1) as i64;
-            let column = if family == "add" { a + b + flag } else { a - b - flag };
-            let bit = column.rem_euclid(2);
-            let next = i64::from(if family == "add" { column >= 2 } else { column < 0 });
-            let w = ["ok bad", "bad ok"][bit as usize];
-            let s = ["ok bad bad bad", "bad ok bad bad", "bad bad ok bad", "bad bad bad ok"]
-                [(2 * bit + next) as usize];
-            witness.push_str(&format!(" ( sum{a}{b}{flag} {w} )"));
-            sound.push_str(&format!(" ( {family}{a}{b}{flag} {s} )"));
-            flag = next;
-        }
-        let final_flag = if family == "add" { x.overflowing_add(y).1 } else { x < y };
-        assert_eq!(flag, i64::from(final_flag));
-        for (index, (suffix, mut goal)) in [("witness", witness), ("sound", sound)].into_iter().enumerate() {
-            goal.push_str(" $");
-            let at = 2 * row + index;
-            assert_eq!(specs[at], format!("theorem {stem}_{suffix}: {hyp} > {goal};"));
-            assert_eq!(proofs[at], format!("pub theorem {stem}_{suffix} (h: {hyp}): {goal} = 'h;"));
-        }
+fn word_bit(word: u64, i: usize) -> usize {
+    ((word >> i) & 1) as usize
+}
+
+fn one_hot(value: usize, arity: usize) -> String {
+    (0..arity)
+        .map(|i| if i == value { "ok" } else { "bad" })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Clone, Copy)]
+enum ColumnOp {
+    Add,
+    Sub,
+}
+
+impl ColumnOp {
+    fn term(self) -> &'static str {
+        match self { Self::Add => "add", Self::Sub => "sub" }
     }
+
+    fn digit(self, [a, b, flag]: [usize; 3]) -> (usize, usize) {
+        let column = match self {
+            Self::Add => a as i8 + b as i8 + flag as i8,
+            Self::Sub => a as i8 - b as i8 - flag as i8,
+        };
+        (column.rem_euclid(2) as usize, usize::from(!(0..2).contains(&column)))
+    }
+
+    fn slot(self, inputs: [usize; 3]) -> usize {
+        let [a, b, flag] = inputs;
+        8 * usize::from(matches!(self, Self::Sub)) + 4 * a + 2 * b + flag
+    }
+}
+
+struct WordColumns {
+    inputs: [[usize; 3]; 64],
+    value: u64,
+    flag: usize,
+}
+
+impl WordColumns {
+    fn new(op: ColumnOp, a: u64, b: u64) -> Self {
+        let (mut value, mut flag) = (0, 0);
+        let inputs = std::array::from_fn(|i| {
+            let inputs = [word_bit(a, i), word_bit(b, i), flag];
+            let (bit, next) = op.digit(inputs);
+            value |= (bit as u64) << i;
+            flag = next;
+            inputs
+        });
+        let (word, overflow) = match op {
+            ColumnOp::Add => a.overflowing_add(b),
+            ColumnOp::Sub => a.overflowing_sub(b),
+        };
+        assert_eq!((value, flag), (word, usize::from(overflow)));
+        Self { inputs, value, flag }
+    }
+
+    fn sum_board(&self) -> Vec<String> {
+        self.inputs.iter().enumerate().map(|(i, &[a, b, carry])| {
+            format!("( sum{a}{b}{carry} {} )", one_hot(word_bit(self.value, i), 2))
+        }).collect()
+    }
+}
+
+#[derive(Default)]
+struct ColumnUses([bool; 20]);
+
+impl ColumnUses {
+    fn arithmetic(&mut self, op: ColumnOp, a: u64, b: u64) -> WordColumns {
+        let row = WordColumns::new(op, a, b);
+        for inputs in row.inputs {
+            self.0[op.slot(inputs)] = true;
+        }
+        row
+    }
+
+    fn union(&mut self, a: usize, b: usize) -> usize {
+        self.0[16 + 2 * a + b] = true;
+        a | b
+    }
+
+    fn nonzero(&mut self, word: u64) {
+        let result = (0..64).fold(0, |any, i| self.union(any, word_bit(word, i)));
+        assert_eq!(result, 1);
+    }
+
+    fn boards(self, witness: Vec<String>) -> ProofBoards {
+        let sound = (0..64).map(|slot| {
+            if slot >= self.0.len() || !self.0[slot] {
+                return "ok".into();
+            }
+            if slot >= 16 {
+                let (a, b) = ((slot - 16) / 2, slot % 2);
+                return format!("( union{a}{b} {} )", one_hot(a | b, 2));
+            }
+            let op = if slot < 8 { ColumnOp::Add } else { ColumnOp::Sub };
+            let [a, b, flag] = [(slot >> 2) & 1, (slot >> 1) & 1, slot & 1];
+            let (bit, next) = op.digit([a, b, flag]);
+            format!("( {}{a}{b}{flag} {} )", op.term(), one_hot(2 * bit + next, 4))
+        }).collect();
+        (witness, sound)
+    }
+}
+
+fn count_columns(x: u64, digits: std::ops::Range<usize>, eyes: bool) -> ProofBoards {
+    let mut uses = ColumnUses::default();
+    let op = if eyes { ColumnOp::Sub } else { ColumnOp::Add };
+    let mut value = if eyes { 30 } else { 0 };
+    let expected = if eyes {
+        digits.clone().filter(|i| (x >> (2 * i)) & 3 == 0).count() as u64
+    } else {
+        ((x >> digits.start) & (u64::MAX >> (64 - digits.len()))).count_ones() as u64
+    };
+    let last = digits.map(|i| {
+        let digit = if eyes { uses.union(word_bit(x, 2 * i), word_bit(x, 2 * i + 1)) }
+            else { word_bit(x, i) };
+        let row = uses.arithmetic(op, value, digit as u64);
+        value = row.value;
+        row
+    }).last().unwrap();
+    assert_eq!(value, expected);
+    uses.boards(last.sum_board())
+}
+
+fn restore(
+    uses: &mut ColumnUses, dividend: u64, divisor: u64,
+    mut observe: impl FnMut(usize, u64, &WordColumns),
+) -> u64 {
+    let mut remainder = 0;
+    for i in (0..64).rev() {
+        let trial = (2 * remainder) | word_bit(dividend, i) as u64;
+        let row = uses.arithmetic(ColumnOp::Sub, trial, divisor);
+        remainder = if row.flag == 0 { row.value } else { trial };
+        observe(i, trial, &row);
+    }
+    assert_eq!(remainder, dividend % divisor);
+    remainder
+}
+
+fn division_columns(x: u64, y: u64, positive: bool, quotient: bool) -> ProofBoards {
+    let mut uses = ColumnUses::default();
+    uses.nonzero(y);
+    let mut dividend = x;
+    if positive {
+        uses.nonzero(x);
+        dividend = uses.arithmetic(ColumnOp::Sub, x, 1).value;
+    }
+    let (mut q, mut last_trial, mut final_borrow) = (0, 0, 0);
+    let mut choices = vec![String::new(); 64];
+    let remainder = restore(&mut uses, dividend, y, |i, trial, row| {
+        let [a, b, flag] = row.inputs[63];
+        choices[i] = format!("( borrow{a}{b}{flag} {} )", one_hot(row.flag, 2));
+        q |= ((1 - row.flag) as u64) << i;
+        last_trial = trial;
+        final_borrow = row.flag;
+    });
+    assert_eq!(q, dividend / y);
+    let witness = if quotient {
+        choices
+    } else {
+        let last = if positive {
+            uses.arithmetic(ColumnOp::Add, remainder, 1)
+        } else {
+            uses.arithmetic(ColumnOp::Sub, last_trial, if final_borrow == 0 { y } else { 0 })
+        };
+        assert_eq!(last.value, dividend % y + u64::from(positive));
+        last.sum_board()
+    };
+    uses.boards(witness)
+}
+
+fn tick_columns(mut x: u64, mut y: u64, expected: u64) -> ProofBoards {
+    let mut uses = ColumnUses::default();
+    let mut count = 0;
+    let mut witness = Vec::new();
+    while y != 0 {
+        uses.nonzero(y);
+        let remainder = restore(&mut uses, x, y, |_, _, _| {});
+        let row = uses.arithmetic(ColumnOp::Add, count, 1);
+        count = row.value;
+        witness = row.sum_board();
+        (x, y) = (y, remainder);
+    }
+    assert_eq!(count, expected);
+    uses.boards(witness)
+}
+
+fn product_columns(x: u64, y: u64) -> ProofBoards {
+    let mut slots = [false; 16];
+    let mut accumulator = 0;
+    let mut witness = Vec::new();
+    for i in 0..64 {
+        let shifted = x << i;
+        let multiplier_bit = word_bit(y, i);
+        let part = shifted * multiplier_bit as u64;
+        let row = WordColumns::new(ColumnOp::Add, accumulator, part);
+        let [a, b, flag] = row.inputs[i];
+        assert_eq!(flag, 0);
+        assert_eq!(word_bit(row.value, i), word_bit(x.wrapping_mul(y), i));
+        witness.push(format!("( sum{a}{b}{flag} {} )", one_hot(word_bit(row.value, i), 2)));
+        for column in i..64 {
+            let [a, _, carry] = row.inputs[column];
+            let u = word_bit(shifted, column);
+            slots[8 * u + 4 * multiplier_bit + 2 * a + carry] = true;
+        }
+        accumulator = row.value;
+    }
+    assert_eq!(accumulator, x.wrapping_mul(y));
+    let sound = (0..64).map(|slot| {
+        if slot >= slots.len() || !slots[slot] {
+            return "ok".into();
+        }
+        let (u, v, a, carry) = ((slot >> 3) & 1, (slot >> 2) & 1, (slot >> 1) & 1, slot & 1);
+        let (bit, next) = ColumnOp::Add.digit([a, u & v, carry]);
+        let leaf = one_hot(2 * bit + next, 4);
+        format!("( meet{u}{v} ( add{a}0{carry} {leaf} ) ( add{a}1{carry} {leaf} ) )")
+    }).collect();
+    (witness, sound)
+}
+
+fn crt_columns(residues: [u64; 3]) -> ProofBoards {
+    let [x, y, z] = residues;
+    let result = (40 * x + 45 * y + 36 * z) % 60;
+    let mut uses = ColumnUses::default();
+    assert_eq!(uses.arithmetic(ColumnOp::Sub, result, 60).flag, 1);
+    let mut witness = Vec::new();
+    for (modulus, residue) in (3..=5).zip(residues) {
+        assert_eq!(uses.arithmetic(ColumnOp::Sub, residue, modulus).flag, 1);
+        let q = result / modulus;
+        let twice = uses.arithmetic(ColumnOp::Add, q, q).value;
+        let mut multiple = uses.arithmetic(ColumnOp::Add, twice, if modulus == 3 { q } else { twice }).value;
+        if modulus == 5 {
+            multiple = uses.arithmetic(ColumnOp::Add, multiple, q).value;
+        }
+        assert_eq!(multiple, q * modulus);
+        let row = uses.arithmetic(ColumnOp::Add, multiple, residue);
+        assert_eq!(row.value, result);
+        witness = row.sum_board();
+    }
+    uses.boards(witness)
+}
+
+fn component_columns(x: [i64; 4], y: [i64; 4], component: usize, conjugate: bool, halves: [i64; 2]) -> ProofBoards {
+    // Signs of ordered Hamilton basis products before conjugating the left factor.
+    let negative = [[false, false, false, false], [false, true, false, true],
+                    [false, true, true, false], [false, false, true, true]];
+    let mut uses = ColumnUses::default();
+    let (mut accumulator, mut totals) = (0, [0; 2]);
+    let mut witness = Vec::new();
+    for (i, a) in x.into_iter().enumerate() {
+        let j = i ^ component;
+        let b = y[j];
+        let mut partial = 0;
+        // Accumulate the signed multiplier's prefix from its sign bit down.
+        for shift in (0..16).rev() {
+            let digit = word_bit(b as u64, shift) as i64;
+            let twice = uses.arithmetic(ColumnOp::Add, partial as u64, partial as u64).value;
+            let op = if shift == 15 { ColumnOp::Sub } else { ColumnOp::Add };
+            partial = uses.arithmetic(op, twice, (a * digit) as u64).value as i64;
+            assert_eq!(partial, a * (b >> shift));
+        }
+        assert_eq!(partial, a * b);
+        let negate = negative[i][j] ^ (conjugate && i != 0);
+        let op = if negate { ColumnOp::Sub } else { ColumnOp::Add };
+        totals[i / 2] += if negate { -a * b } else { a * b };
+        let row = uses.arithmetic(op, accumulator, partial as u64);
+        accumulator = row.value;
+        witness = row.sum_board();
+    }
+    assert_eq!(totals, halves);
+    assert_eq!(accumulator as i64, halves.into_iter().sum());
+    uses.boards(witness)
+}
+
+fn lane_columns(x: u64, y: u64, z: u64, hit: bool, expected: u64) -> ProofBoards {
+    let mut uses = ColumnUses::default();
+    for rule in [y, z] {
+        assert_eq!(uses.arithmetic(ColumnOp::Sub, rule, 1 << 60).flag, 1);
+    }
+    let lanes = |word| std::array::from_fn::<_, 6, _>(|i| (word >> (10 * i)) & 1023);
+    let (state, adds, debits) = (lanes(x), lanes(y), lanes(z));
+    let mut miss = 0;
+    for i in 0..6 {
+        for digit in [state[i], adds[i], debits[i]] {
+            assert_eq!(uses.arithmetic(ColumnOp::Sub, digit, 512).flag, 1);
+        }
+        let guard = uses.arithmetic(ColumnOp::Sub, state[i], debits[i]);
+        miss = uses.union(miss, guard.flag);
+    }
+    assert_eq!(miss != 0, (0..6).any(|i| state[i] < debits[i]));
+    let packed = if miss != 0 {
+        x & ((1 << 60) - 1)
+    } else {
+        (0..6).map(|i| {
+            let next = uses.arithmetic(ColumnOp::Add, state[i] - debits[i], adds[i]).value;
+            assert_eq!(uses.arithmetic(ColumnOp::Sub, next, 512).flag, 1);
+            next << (10 * i)
+        }).sum()
+    };
+    let row = if hit {
+        uses.arithmetic(ColumnOp::Sub, 1, miss as u64)
+    } else {
+        uses.arithmetic(ColumnOp::Add, (x >> 60) << 60, packed)
+    };
+    assert_eq!(row.value, expected);
+    uses.boards(row.sum_board())
 }
 
 fn machine_cost(meter: &Meter<'_>) -> u64 {
