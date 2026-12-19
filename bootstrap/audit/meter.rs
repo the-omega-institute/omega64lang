@@ -464,7 +464,14 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
         (ins.kind == set(11)).then_some(i)).eq([board_end - 5]),
         "clock_board count must only change in the remainder loop");
     assert_eq!(board.code[call - 7].kind, get(11)); // clock_board count
-    assert_eq!(board.code[call - 1].kind, get(11));
+    // A round count bounds the trial scans only for the pair that produced it.
+    assert_eq!(
+        std::array::from_fn::<_, 3, _>(|i| board.code[call - 3 + i].kind),
+        [get(0), get(1), get(11)],
+        "clock_trials must receive the original clock_board pair and count",
+    );
+    assert!(board.code[..call].iter().all(|ins| ins.kind != set(0) && ins.kind != set(1)),
+        "clock_board must preserve both input operands before clock_trials");
     assert_eq!(board.code[call - 6].kind, count(28));
     assert_eq!(board.code[call - 5].kind, lt);
     assert!(matches!(board.code[call - 4].kind, Kind::If(dst) if dst > call));
@@ -1548,6 +1555,23 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
 fn clock_meter_rejects_rewriting_the_saturation_count() {
     let dispatch = "count 28 lt if x y count clock_trials >sel else 65280 >sel end";
     let changed = COMPILER.replace(dispatch, &format!("27 count lt if 2 >count end\n  {dispatch}\n  out >count"));
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock_trials must receive the original clock_board pair and count")]
+fn clock_meter_rejects_substituting_the_trial_pair() {
+    let changed = COMPILER.replacen("x y count clock_trials", "a b count clock_trials", 1);
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock_board must preserve both input operands before clock_trials")]
+fn clock_meter_rejects_restoring_a_replaced_trial_operand() {
+    let dispatch = "count 28 lt if x y count clock_trials >sel else 65280 >sel end";
+    let changed = COMPILER.replacen(dispatch, &format!("y >b 1 >y\n  {dispatch}\n  b >y"), 1);
     assert_ne!(changed, COMPILER);
     compiler_calls(&Meter::parse(&changed));
 }
