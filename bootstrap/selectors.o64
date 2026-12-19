@@ -698,14 +698,12 @@ fn clock_hard sel a b | twice p n d kept changed low candidates gap near
   # sees neither a divisor one nor an incoming borrow.
   low 1 eq not if sel 4096 or >sel end
   a 1 shr >p
-  # When the only divisor ones form one run starting at low,
-  # any higher trial one has borrowed (n < 2*b). If the prefix
-  # is also a run starting at or below low, reduction preserves
-  # that form, so there is no incoming borrow on a trial one.
-  b b low plus meet not if
-    sel 4096 or 65280 eq if sel return end
-    p 0 p minus meet >n
-    low n lt not if p p n plus meet not if sel return end end
+  # With b/low = 2^m-1, reducing a run p/low = 2^h-1
+  # modulo 2*(2^m-1) leaves a run of length 1+(h-1)%m
+  # for h>0, and zero for h=0. Lower bits never borrow.
+  b low plus >gap
+  b gap meet not if
+    p p low plus meet low lt if sel return end
   end
   # A proper prefix needs reduction only while p >= 2*b.
   # Afterwards the remaining prefixes are already trial words.
@@ -720,25 +718,17 @@ fn clock_hard sel a b | twice p n d kept changed low candidates gap near
   # After reduction, the remaining trials are p, p>>1, ... .
   p low lt if sel b kept changed clock_ones return end
   sel 12288 meet 12288 lt if
-    b low plus >gap
     gap 0 gap minus meet >gap
-    gap not p gap lt or if
-      # Every reachable column at or above low is a divisor one.
-      # Only 111 can be new there, witnessed by a trial falling
-      # edge reaching the second divisor one.
-      b low xor >candidates
-      candidates if
-        p p 1 shl >n n or n xor
-        candidates 0 candidates minus meet lt not if sel 32768 or >sel end
-      end
+    # The bits from low to the top of p form a run iff adding
+    # low clears every one at or above it. With no reachable
+    # divisor gap, a break in the run witnesses 111. Otherwise
+    # the gap gets 100 on a run, or 101 on a break.
+    p p low plus meet low lt >n
+    gap 1 minus p lt not if
+      n not if sel 32768 or >sel end
       sel b kept changed clock_ones return
     end
-    p p low plus meet low lt if
-      # All bits from low to the top of p are ones, so none of
-      # the shifted trial ones can borrow. The first divisor zero
-      # is reachable and contributes 100.
-      sel 4096 or b kept changed clock_ones return
-    end
+    n if sel 4096 or b kept changed clock_ones return end
     # Align the first one above a zero with gap, or align the top
     # one if the zero lies below gap. This supplies 101.
     sel 8192 or >sel
@@ -768,11 +758,15 @@ fn clock_hard sel a b | twice p n d kept changed low candidates gap near
     # give exactly one alignment. Both masks are powers of two,
     # so their quotient is the divisor for that right shift.
     gap 0 stop minus meet >gap
+    p gap stop div div >n
     candidates stop eq gap gap 1 minus meet not meet if
-      p gap stop div div >n
       n b meet n b minus meet if sel 32768 or return end
       sel return
     end
+    # A possible alignment has 2^shift <= gap / stop. Every
+    # trial below this quotient is therefore beyond the last
+    # possible witness, even with several candidate columns.
+    stop n lt if n >stop end
   end
   stop >wide_stop
   stop 2147483648 lt if 2147483648 >wide_stop end
