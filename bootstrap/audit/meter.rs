@@ -614,9 +614,21 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
         && hard_tokens.contains("candidates b 2 shl meet >near")
         && hard_tokens.matches("candidates near xor >candidates").count() == 2
         && hard_tokens.contains("candidates 0 candidates minus meet >stop stop not gap stop lt or if sel return end")
-        && hard_tokens.contains("gap 0 stop minus meet >gap p gap stop div div >n")
-        && hard_tokens.contains("stop n lt if n >stop end"),
+        && hard_tokens.contains("gap 0 stop minus meet >gap p gap stop div div >n"),
         "the 111-only cutoff must exclude the first divisor one and both handled distances");
+    // n = p / (gap / stop) is the lower bound used by both scans.
+    // Even a one-unit increase drops the witness for 3010 / 1033.
+    let div = op("div");
+    let quotient = hard_code.windows(6).position(|w|
+        w.iter().map(|ins| ins.kind).eq([get(4), get(11), get(17), div, div, set(5)]))
+        .expect("missing 111 alignment quotient") + 6;
+    let cutoff = hard_code.windows(7).enumerate().find_map(|(pc, w)|
+        w.iter().map(|ins| ins.kind).eq([get(17), get(5), lt, Kind::If(pc + 7),
+            get(5), set(17), Kind::End(None)]).then_some(pc))
+        .expect("missing conditional 111 cutoff");
+    assert!(quotient <= cutoff && cutoff < *unreduced
+        && hard_code[quotient..cutoff].iter().all(|ins| ins.kind != set(5)),
+        "the 111-only cutoff must use the original alignment quotient");
     let only_111 = hard_code.windows(6).position(|w|
         w[..5].iter().map(|ins| ins.kind).eq([get(0), count(36864), op("meet"), count(4096), op("eq")])
             && matches!(w[5].kind, Kind::If(_)))
@@ -1124,6 +1136,15 @@ fn clock_meter_rejects_extra_write_to_far_candidates_before_cutoff() {
     let original = "candidates 0 candidates minus meet >stop";
     let changed = COMPILER.replace(original,
         "b >candidates candidates 0 candidates minus meet >stop");
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "the 111-only cutoff must use the original alignment quotient")]
+fn clock_meter_rejects_overwriting_the_alignment_quotient() {
+    let original = "stop n lt if n >stop end";
+    let changed = COMPILER.replace(original, "n 1 plus >n stop n lt if n >stop end");
     assert_ne!(changed, COMPILER);
     compiler_calls(&Meter::parse(&changed));
 }
