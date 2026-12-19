@@ -688,10 +688,30 @@ fn clock_slots sel a b position | low twice n c kept changed missing mask flip
   top if sel a top prefix clock_tail return end
   sel
 ;
+# Small prefixes fit in independent fields, including every shift
+# of the original prefix. The high bit insulates each subtraction.
+fn clock_111_small p b | pair divisor bias :
+  p 128 lt if
+    p 567382630219905 times 284803830071167 meet >pair
+    b 127 meet 72340172838076673 times >divisor
+    pair 9259542123273814144 or divisor minus pair meet divisor meet if 32768 return end
+    0 return
+  end
+  p 35185445863425 times 1152675210780966911 meet >pair
+  b 32767 meet 281479271743489 times >divisor
+  9223512776490647552 divisor minus >bias
+  loop
+    pair if else break end
+    pair bias plus pair meet divisor meet if 32768 return end
+    pair 4 shr 576188069258921983 meet >pair
+  end
+  0
+;
 # A first 111 at a divisor one requires zeros in the trial down
 # to the preceding divisor one. A trial one at t with d lower
 # zeros can align with any such pair ending at j <= t, gap <= d.
-fn clock_111 p b | edges zeros near tails head start mask part :
+fn clock_111 p b | edges zeros near tails prior start mask part :
+  p 32768 lt if p b clock_111_small return end
   p >edges p 18446744073709551615 xor >zeros
   edges zeros 1 shl meet >edges
   b b 1 shl meet >near
@@ -715,21 +735,21 @@ fn clock_111 p b | edges zeros near tails head start mask part :
   # The first run can start at bit zero. A trailing open run
   # above all edges has no effect. Each closed run uses >= 8 bits.
   edges zeros 7 shl meet 18446744073709551488 meet >edges
-  edges not if 0 return end
+  edges if else 0 return end
   zeros zeros 1 shr meet >tails
   tails tails 2 shr meet >tails
   tails tails 3 shr meet >tails
   tails p 1 shl 1 or meet >tails
   loop
-    edges not if break end
-    edges 0 edges minus meet >head
+    edges if else break end
+    edges 1 minus >prior
+    edges prior xor >mask
+    edges prior meet >edges
     tails 0 tails minus meet >start
-    head head 1 minus or >mask
     b mask meet >part
     # Each reachable one contributes a block of d+1 ones.
     # At the first overlap the higher start bit becomes zero.
-    part mask start div times part meet part eq not if 32768 return end
-    edges head xor >edges
+    part mask start div times part meet part lt if 32768 return end
     tails start xor >tails
   end
   0
@@ -737,7 +757,7 @@ fn clock_111 p b | edges zeros near tails head start mask part :
 # With just 111 outstanding, reduction needs a single intersection.
 fn clock_last a b | p twice n :
   a 1 shr >p
-  b 63 shr if p b clock_111 return end
+  a 2 shr b lt if p b clock_111 return end
   b 1 shl >twice
   loop
     p twice lt if break end
@@ -896,10 +916,13 @@ fn clock_trials x y count | a b r n d sel position short common only kept :
   count 4 lt >short
   short not if
     20224 >sel
+    # Without 100 all divisors would be odd. The suffix bound
+    # in absent_100_widths excludes 18 ordered divisions.
+    18 count lt if 24320 >sel end
     # Twenty ordered nonterminal pairs without 111 would require
     # at least 128 bits of width loss. Allow an initial inversion
     # and the final exact division outside those twenty pairs.
-    21 count lt if 52992 >sel end
+    21 count lt if 57088 >sel end
     count 4 eq if
       # A zero prefix witnesses 011 for any divisor with two
       # ones. The exceptional chain starts with two full-width
@@ -1168,75 +1191,76 @@ fn sel_column_proofs rows spec proof nodes names | at row op x y lower axes no11
     nodes names views rows row at node_fields drop
     rows at get >op
     rows at 5 plus get >x rows at 6 plus get >y
-    op 1 eq if 9241421688590303745 >y end
-    op 2 eq if 9205322385119247870 >y end
-    op 3 eq if
-      x 7 47851476196393130 sel_transpose_swap
-      14 225176545447116 sel_transpose_swap
-      28 4042322160 sel_transpose_swap >x
-      18446744073709551615 >y
-    end
-    # Field proofs keep these transformed operands in the original column order.
-    op 5 eq if
-      x 17293822569102704640 meet x 18014398509481983 meet 6 shl or >x
-      9223372036854775808 y or >y
-    end
-    op 15 eq if
-      x y axes 0 3 sel_plane_part >lower
-      x y axes 3 6 sel_plane_part >y
-      lower >x
-    end
-    op 16 eq if x x 3 shl or >x y 3 shl >y end
-    op 18 eq if x 3 shr >y end
-    op 19 eq if no11_low >x no11_high >y end
-    op 20 eq if 1024819115206086200 >y end
-    op 32 eq if x >y 0 >x end
-    # Use the meet table with the rotated source word and the in-range mask.
-    # The rotation retains source bits in columns where the mask is zero.
-    op 28 eq if
-      x y shl x 64 y minus shr or >x
-      18446744073709551615 y shl >y
-    end
-    op 29 eq if
-      x y shr x 64 y minus shl or >x
-      18446744073709551615 y shr >y
-    end
-    op sel_column_kind >kind
     rows at 8 plus get >out
     witness 0 cut sound 0 cut
     witness board cat sound board cat
-    op 4 eq op 6 eq or op 17 eq or if
-      op x witness sound sums pairs out count_board drop
-    else op 9 10 between op 33 eq or if
-      op x y rows at 7 plus get witness sound sums pairs out component_board drop
-    else op 7 8 between if
-      op x y rows at 7 plus get witness sound sums pairs out lane_board drop
-    else op 13 eq if
-      x y rows at 7 plus get witness sound sums pairs out crt_board drop
-    else op 14 eq if
+    op 14 eq if
       x y witness sound sums pairs out nodes clock_board drop
-    else op 11 12 between op 30 31 between or if
-      op x y witness sound sums pairs out long_div drop
-    else op 23 eq if
-      x y out witness sound defs sums dictionary drop
     else
-      0 >w 0 >carry
-      loop
-        w 64 eq if break end
-        x w sel_bit 2 shl y w sel_bit 1 shl or carry or kind or >k
-        flags k get >cell
-        out w sel_bit cell 1 shr eq not if
-          `column result disagrees on line ` rows at 10 plus get sel_error drop
-        end
-        witness sums k get cat sound pairs k get cat
-        cell 1 meet >carry w 1 plus >w
+      op 1 eq if 9241421688590303745 >y end
+      op 2 eq if 9205322385119247870 >y end
+      op 3 eq if
+        x 7 47851476196393130 sel_transpose_swap
+        14 225176545447116 sel_transpose_swap
+        28 4042322160 sel_transpose_swap >x
+        18446744073709551615 >y
       end
-    end
-    end
-    end
-    end
-    end
-    end
+      # Field proofs keep these transformed operands in the original column order.
+      op 5 eq if
+        x 17293822569102704640 meet x 18014398509481983 meet 6 shl or >x
+        9223372036854775808 y or >y
+      end
+      op 15 eq if
+        x y axes 0 3 sel_plane_part >lower
+        x y axes 3 6 sel_plane_part >y
+        lower >x
+      end
+      op 16 eq if x x 3 shl or >x y 3 shl >y end
+      op 18 eq if x 3 shr >y end
+      op 19 eq if no11_low >x no11_high >y end
+      op 20 eq if 1024819115206086200 >y end
+      op 32 eq if x >y 0 >x end
+      # Use the meet table with the rotated source word and the in-range mask.
+      # The rotation retains source bits in columns where the mask is zero.
+      op 28 eq if
+        x y shl x 64 y minus shr or >x
+        18446744073709551615 y shl >y
+      end
+      op 29 eq if
+        x y shr x 64 y minus shl or >x
+        18446744073709551615 y shr >y
+      end
+      op sel_column_kind >kind
+      op 4 eq op 6 eq or op 17 eq or if
+        op x witness sound sums pairs out count_board drop
+      else op 9 10 between op 33 eq or if
+        op x y rows at 7 plus get witness sound sums pairs out component_board drop
+      else op 7 8 between if
+        op x y rows at 7 plus get witness sound sums pairs out lane_board drop
+      else op 13 eq if
+        x y rows at 7 plus get witness sound sums pairs out crt_board drop
+      else op 11 12 between op 30 31 between or if
+        op x y witness sound sums pairs out long_div drop
+      else op 23 eq if
+        x y out witness sound defs sums dictionary drop
+      else
+        0 >w 0 >carry
+        loop
+          w 64 eq if break end
+          x w sel_bit 2 shl y w sel_bit 1 shl or carry or kind or >k
+          flags k get >cell
+          out w sel_bit cell 1 shr eq not if
+            `column result disagrees on line ` rows at 10 plus get sel_error drop
+          end
+          witness sums k get cat sound pairs k get cat
+          cell 1 meet >carry w 1 plus >w
+        end
+      end
+      end
+      end
+      end
+      end
+      end
     end
     nodes nl drop
     witness close cat sound close cat

@@ -641,10 +641,10 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     }
     prefix.push_str(" edges zeros 7 shl meet 18446744073709551488 meet >edges");
     assert!(edge_tokens.contains(&prefix), "each 111 edge must have seven lower zeros");
-    assert!(edge_tokens.contains("loop edges not if break end edges 0 edges minus meet >head")
-        && edge_tokens.contains("edges head xor >edges tails start xor >tails end 0 ;")
+    assert!(edge_tokens.contains("loop edges if else break end edges 1 minus >prior edges prior xor >mask edges prior meet >edges")
+        && edge_tokens.contains("tails start xor >tails end 0 ;")
         && edge_tokens.matches(">edges").count() == 9
-        && edge_tokens.matches(">head").count() == 1
+        && edge_tokens.matches(">prior").count() == 1
         && edge_tokens.matches(">zeros").count() == 1,
         "the 111 scan must remove exactly one edge per visit");
     let only_111 = hard_code.windows(6).position(|w|
@@ -700,10 +700,11 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     let last_code = &meter.functions[last].code;
     let [(begin, _, end)] = meter.prefix_loops("clock_last").try_into().unwrap();
     assert!(meter.tokens("clock_last").contains(
-        "a 1 shr >p b 63 shr if p b clock_111 return end b 1 shl >twice loop p twice lt if break end"
+        "a 1 shr >p a 2 shr b lt if p b clock_111 return end b 1 shl >twice loop p twice lt if break end"
     ), "the 111 cutoff must double a representable divisor");
     assert!(last_code.iter().all(|ins| ![set(0), set(1)].contains(&ins.kind)));
     assert_eq!(last_code.iter().filter(|ins| ins.kind == set(3)).count(), 1);
+    let no_reduction = clock_last_dispatch(meter);
     let last_body = last_code[begin..end].iter().map(|ins| match ins.kind {
         Kind::Loop | Kind::If(_) => 1,
         Kind::Return | Kind::Break(_) | Kind::Else(_) | Kind::End(None) => 0,
@@ -716,20 +717,39 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
         |pc| (pc == fast_dispatch).then_some(true));
     let fast = clock_100_cost(meter, calls, fast_entry);
     let edge_code = &meter.functions[meter.indices["clock_111"]].code;
-    let entry = edge_code.iter().position(|ins| ins.kind == Kind::Loop).unwrap();
-    let exit = edge_code.iter().position(|ins| ins.kind == Kind::End(Some(entry))).unwrap();
-    assert_eq!(edge_code[entry + 3].kind, Kind::If(entry + 6));
-    assert_eq!(edge_code[entry + 4].kind, Kind::Break(exit + 1));
-    let close = BTreeMap::from([(entry, entry + 3)]);
+    let small = meter.indices["clock_111_small"];
+    let small_dispatch = unique(&meter.functions[meter.indices["clock_111"]], small) - 3;
+    assert!(edge_tokens.starts_with("fn clock_111 p b | edges zeros near tails prior start mask part : p 32768 lt if p b clock_111_small return end "));
+    let edge_scan = clock_111_loop(edge_code, 2, calls);
+    let small_code = &meter.functions[small].code;
+    assert!(small_code.iter().all(|ins| ![set(0), set(1)].contains(&ins.kind)),
+        "the packed 111 scan must preserve its inputs");
+    let small_scan = clock_111_loop(small_code, 2, calls);
+    assert!(meter.tokens("clock_111_small").starts_with("fn clock_111_small p b | pair divisor bias : p 128 lt if "));
+    assert!(meter.tokens("clock_111_small").contains("p 35185445863425 times 1152675210780966911 meet >pair b 32767 meet"));
+    assert!(meter.tokens("clock_111_small").ends_with("pair 4 shr 576188069258921983 meet >pair end 0 ;"));
+    assert_eq!(small_code.iter().filter(|ins| ins.kind == set(2)).count(), 3);
     let mut rates = [(0, 0); 8];
-    let mut quick = [0; 8];
+    let mut quick = [[0; 2]; 8];
     for (groups, rate) in rates.iter_mut().enumerate() {
-        let edges = meter.path_cost_with_closing("clock_111", &[groups as u64 + 1], calls,
-            &close, |_| None);
+        let small_price = meter.path_cost_on("clock_111_small", &[1], calls, |pc| {
+            if pc == 3 { Some(groups == 0) }
+            else if pc == small_scan.0 { Some(false) }
+            else { None }
+        }) + if groups == 1 { 4 * small_scan.1 } else { 0 };
+        prices.insert(small, small_price);
+        let edges = meter.path_cost_on("clock_111", &[1], &prices, |pc| {
+            if pc == small_dispatch { Some(groups < 2) }
+            else if pc == edge_scan.0 { Some(false) }
+            else { None }
+        }) + if groups >= 2 { groups as u64 * edge_scan.1 } else { 0 };
         prices.insert(meter.indices["clock_111"], edges);
-        prices.insert(last, meter.prefix_scan_cost("clock_last", &[1], &prices, |_| None));
-        quick[groups] = meter.prefix_scan_cost("clock_hard", &[1; 4], &prices, |pc| {
-            if pc == fast_dispatch { Some(false) } else if pc == last_dispatch { Some(true) } else { None }
+        quick[groups] = [true, false].map(|no_body| {
+            prices.insert(last, meter.prefix_scan_cost("clock_last", &[1], &prices,
+                |pc| (pc == no_reduction).then_some(no_body)));
+            meter.prefix_scan_cost("clock_hard", &[1; 4], &prices, |pc| {
+                if pc == fast_dispatch { Some(false) } else if pc == last_dispatch { Some(true) } else { None }
+            })
         });
         prices.insert(last, 0);
         let price = |known| meter.prefix_scan_cost("clock_hard", &[1; 4], &prices, |pc| {
@@ -783,7 +803,10 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     // at least 128 bits of width while a positive pair remains.
     assert!(missing_111_drops()[20] >= 128);
     assert!(meter.tokens("clock_trials").contains(
-        "short not if 20224 >sel 21 count lt if 52992 >sel end count 4 eq if"
+        "short not if 20224 >sel 18 count lt if 24320 >sel end"
+    ), "100 must be included from round 19");
+    assert!(meter.tokens("clock_trials").contains(
+        "21 count lt if 57088 >sel end count 4 eq if"
     ), "111 must be included from round 22");
     let medium_by_missing = [(missing_100, 27), (missing_101, 27), (missing_111, 21)]
         .map(|(bodies, limit)| (6..=limit).map(|r| hard_cost(r, &bodies)).max().unwrap());
@@ -1161,9 +1184,37 @@ fn clock_100_cost(meter: &Meter<'_>, calls: &BTreeMap<usize, u64>, entry: u64) -
     table
 }
 
+fn clock_last_dispatch(meter: &Meter<'_>) -> usize {
+    let code = &meter.functions[meter.indices["clock_last"]].code;
+    let get = |i| Kind::Local(Local::Get(i));
+    let op = |name| Kind::Op(PRIMITIVES.iter().position(|p| p.0 == name).unwrap());
+    code.windows(11).enumerate().find_map(|(pc, window)| {
+        window.iter().map(|ins| ins.kind).eq([
+            get(0), Kind::Local(Local::Push(2)), op("shr"), get(1), op("lt"), Kind::If(pc + 11),
+            get(2), get(1), Kind::Call(meter.indices["clock_111"]), Kind::Return, Kind::End(None),
+        ]).then_some(pc + 5)
+    }).expect("clock_last must dispatch on the absence of reduced prefixes")
+}
+
+fn clock_111_loop(code: &[source::Instruction], local: usize, calls: &BTreeMap<usize, u64>) -> (usize, u64) {
+    let start = code.iter().position(|ins| ins.kind == Kind::Loop).unwrap();
+    let end = code.iter().position(|ins| ins.kind == Kind::End(Some(start))).unwrap();
+    assert_eq!(code.iter().filter(|ins| ins.kind == Kind::Loop).count(), 1);
+    assert_eq!(code[start + 1].kind, Kind::Local(Local::Get(local)));
+    assert_eq!(code[start + 2].kind, Kind::If(start + 4));
+    assert_eq!(code[start + 3].kind, Kind::Else(start + 6));
+    assert_eq!(code[start + 4].kind, Kind::Break(end + 1));
+    let body = code[start..end].iter().map(|ins| match ins.kind {
+        Kind::Loop | Kind::If(_) => 1,
+        Kind::Return | Kind::Break(_) | Kind::Else(_) | Kind::End(None) => 0,
+        kind => instruction_ticks(kind, calls),
+    }).sum();
+    (start + 2, body)
+}
+
 fn clock_hard_scan_costs(
     rates: &[u64], ordinary: [u64; 2], edges: [(u64, u64); 8], when_101_absent: u64,
-    fast: &[[u64; 65]; 65], quick: [u64; 8], last_body: u64,
+    fast: &[[u64; 65]; 65], quick: [[u64; 2]; 8], last_body: u64,
 ) -> [[u64; 28]; 4] {
     const WIDTH: usize = 64;
     let limits = limits_100();
@@ -1204,7 +1255,7 @@ fn clock_hard_scan_costs(
             let normal = price_pair(a, b, true);
             let specialized = (0..=a.saturating_sub(b + 1)).map(|r| {
                 let n = a - 1 - r;
-                (r as u64 * last_body + quick[n / 8]).max(r as u64 * rates[0] + when_101_absent)
+                (r as u64 * last_body + quick[n / 8][usize::from(r != 0)]).max(r as u64 * rates[0] + when_101_absent)
             }).max().unwrap();
             final_slot[a][b] = specialized;
             // Retain both rates for the short chains with exceptional masks.
@@ -1213,13 +1264,13 @@ fn clock_hard_scan_costs(
     }
     // For a missing 111, track 100 absent, 100 alone, and both
     // 100 and 101. The final-trial pass can produce any of them.
-    let scan = |limit: usize, missing_111: bool| {
+    let scan = |limit: usize, missing_111: bool, preset_100: bool| {
         let mut missing_100 = [0; 28];
         let mut known_100 = [0; 28];
         let mut paths = [[(None, None, None); WIDTH + 1]; WIDTH + 1];
         for row in paths.iter_mut().skip(1) {
             for state in row.iter_mut().skip(1) {
-                *state = (Some(0u64), missing_111.then_some(0u64), missing_111.then_some(0u64));
+                *state = ((!preset_100).then_some(0u64), missing_111.then_some(0u64), missing_111.then_some(0u64));
             }
         }
         for position in 1..=limit {
@@ -1293,9 +1344,16 @@ fn clock_hard_scan_costs(
         }
         [missing_100, known_100]
     };
-    let [mut short, _] = scan(5, false);
+    let [mut short, _] = scan(5, false, false);
     let mut missing = clock_missing_100_costs(limits, &pair, fast, rates[0], when_101_absent);
-    let [_, mut known] = scan(27, true);
+    // If the union lacks 100 then prefix 1 forces every divisor
+    // odd, and every final trial also lacks 100. Call 2 must
+    // therefore fit the nonempty suffix interval for this length.
+    // A zero cap rules it out, including an inverted first pair.
+    assert!(limits[19..].iter().all(|row| row[2].0 == 0));
+    let [_, mut known] = scan(18, true, false);
+    let [_, preset] = scan(21, true, true);
+    known[19..].copy_from_slice(&preset[19..]);
     // With 100 present and 101 still absent, every prior call
     // returned before the ordinary loops. Their reduction counts
     // telescope from the first ordered width to the last call.
@@ -1552,30 +1610,40 @@ fn clock_mixed_respects_the_short_dispatch_and_analytic_exits() {
 #[test]
 #[should_panic(expected = "111 must be included from round 22")]
 fn clock_meter_requires_the_proved_111_threshold() {
-    let bad = COMPILER.replace("21 count lt if 52992", "22 count lt if 52992");
+    let bad = COMPILER.replace("21 count lt if 57088", "22 count lt if 57088");
+    assert_ne!(bad, COMPILER);
+    compiler_calls(&Meter::parse(&bad));
+}
+#[test]
+#[should_panic(expected = "100 must be included from round 19")]
+fn clock_meter_requires_the_proved_100_threshold() {
+    let bad = COMPILER.replace("18 count lt if 24320", "17 count lt if 24320");
     assert_ne!(bad, COMPILER);
     compiler_calls(&Meter::parse(&bad));
 }
 
+
 #[test]
-fn clock_trials_include_111_at_the_proved_threshold() {
+fn clock_trials_include_each_slot_at_its_proved_threshold() {
     let meter = Meter::new();
     let start = meter.functions.last().unwrap().pos;
-    for count in [21, 22] {
+    for count in [18, 19, 21, 22] {
         for inverted in [false, true] {
             let (mut x, mut y) = (2u64, 1u64);
             for _ in 1..count - usize::from(inverted) { (x, y) = (x + y, x); }
             if inverted { (x, y) = (y, x); }
             let (mut a, mut b) = (x, y);
             let mut used = ColumnUses::default();
-            let mut witnessed = false;
+            let mut has_100 = false;
+            let mut has_111 = false;
             for _ in 0..count {
                 let r = restore(&mut used, a, b, |_, _, row| {
-                    witnessed |= row.inputs.contains(&[1, 1, 1]);
+                    has_100 |= row.inputs.contains(&[1, 0, 0]);
+                    has_111 |= row.inputs.contains(&[1, 1, 1]);
                 });
                 (a, b) = (b, r);
             }
-            assert!(witnessed && b == 0);
+            assert!(has_100 && has_111 && b == 0);
             let source = format!(
                 "{}fn main | out : buf >out out {x} {y} {count} clock_trials append_word drop \
                  `program.rs` out save `program.nodes` buf save 0 ;", &COMPILER[..start]);
@@ -1584,7 +1652,10 @@ fn clock_trials_include_111_at_the_proved_threshold() {
                 super::replay::replay(&test.functions, src.as_bytes(), COMPILER_FUEL as usize).unwrap()
             };
             let base = run(&source);
-            let charged = run(&source.replace("52992 >sel", "0 drop 52992 >sel"));
+            let charged = run(&source.replace("57088 >sel", "0 drop 57088 >sel"));
+            let first = run(&source.replace("24320 >sel", "0 drop 24320 >sel"));
+            assert_eq!(first.files, base.files);
+            assert_eq!(first.stats.ticks - base.stats.ticks, if count >= 19 { 3 } else { 0 });
             assert_eq!(base.files["program.rs"], b" 65280");
             assert_eq!(base.files, charged.files);
             assert_eq!(charged.stats.ticks - base.stats.ticks, if count == 22 { 3 } else { 0 });
@@ -1700,8 +1771,8 @@ fn clock_meter_rejects_charging_short_gaps_as_long_runs() {
 #[test]
 #[should_panic(expected = "the 111 scan must remove exactly one edge")]
 fn clock_meter_rejects_extra_write_to_remaining_edges() {
-    let original = "edges not if 0 return end";
-    let changed = COMPILER.replace(original, "p >edges edges not if 0 return end");
+    let original = "edges if else 0 return end";
+    let changed = COMPILER.replace(original, "p >edges edges if else 0 return end");
     assert!(changed != COMPILER);
     compiler_calls(&Meter::parse(&changed));
 }
@@ -1709,8 +1780,8 @@ fn clock_meter_rejects_extra_write_to_remaining_edges() {
 #[test]
 #[should_panic(expected = "the 111 scan must remove exactly one edge")]
 fn clock_meter_rejects_overwriting_the_lowest_edge() {
-    let original = "edges head xor >edges";
-    let changed = COMPILER.replace(original, "0 >head edges head xor >edges");
+    let original = "edges prior meet >edges";
+    let changed = COMPILER.replace(original, "0 >prior edges prior meet >edges");
     assert!(changed != COMPILER);
     compiler_calls(&Meter::parse(&changed));
 }
@@ -1724,17 +1795,30 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
         clock_board_cost(m, &calls)
     };
     let before = costs(&meter);
+    // A conditional charge in front of clock_last must not become
+    // the dispatch for skipping reduction. At (2^63+9)/16 the
+    // reduced arm pays all 512 operations on its first visit.
+    let marker = "a 1 shr >p\n  a 2 shr b lt";
+    let extra = format!("a 2 shr b lt not if {}end\n  {marker}", "0 drop ".repeat(512));
+    let changed = COMPILER.replacen(marker, &extra, 1);
+    assert_ne!(changed, COMPILER);
+    let reduced_entry = |m: &Meter| {
+        let pc = clock_last_dispatch(m);
+        let calls = BTreeMap::from([(m.indices["clock_111"], 0), (m.indices["not"], m.cost("not", &[], &BTreeMap::new()))]);
+        m.prefix_scan_cost("clock_last", &[1], &calls, |i| (i == pc).then_some(false))
+    };
+    assert!(reduced_entry(&Meter::parse(&changed)) >= reduced_entry(&meter) + 512 * 3);
     // One literal and one drop cost three ticks. The loop path walker
     // allows a partial final visit. A zero divisor precludes a slot call.
     for (name, visits) in [
         ("clock_slots", [3, 0, 0, 0]),
         ("clock_mixed", [2, 0, 0, 0]),
         // Check marginal charges at the maximizing paths.
-        ("clock_hard", [0, 5, 21, 0]),
+        ("clock_hard", [0, 5, 18, 0]),
         ("clock_trials", [1, 1, 1, 0]),
         // The final board guard exits to the expensive proof suffix,
         // so the maximum path never adds a write on that visit.
-        ("append_word", [3, 5, 21, 92]),
+        ("append_word", [3, 5, 18, 92]),
     ] {
         let mut extra = COMPILER.to_owned();
         extra.insert_str(meter.functions[meter.indices[name]].code[0].pos, "0 drop ");
@@ -1757,7 +1841,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     assert!(after[1] > before[1]);
     // Marginal charge on the maximizing path. An individual path
     // can perform more reductions while taking fewer ordinary scans.
-    assert_eq!(after[2] - before[2], 3 * 42);
+    assert_eq!(after[2] - before[2], 3 * 45);
     assert_eq!([after[0], after[3]], [before[0], before[3]]);
 
     let charged = COMPILER.replace("b mask meet >part", "0 drop b mask meet >part");
@@ -2365,6 +2449,8 @@ fn clock_last_counts_the_reduction_that_supplies_111() {
     assert_eq!(charged.files, base.files);
     let omitted = run(&src.replace(trial, ""));
     assert_eq!(omitted.files["program.rs"], b" 32512");
+    let skipped = run(&src.replace("a 2 shr b lt if p b clock_111", "a 3 shr b lt if p b clock_111"));
+    assert_eq!(skipped.files["program.rs"], b" 32512");
 }
 
 #[test]
@@ -2387,9 +2473,14 @@ fn clock_hard_checks_111_across_unreduced_prefixes() {
         (272, 145, true, 0), // the lowest divisor candidate would miss 111
         (1956, 1033, false, 0),
         (3010, 1033, true, 0),
-        (256, 129, true, 1),   // seven low zeros
+        (256, 129, true, 0),   // seven low zeros
         (258, 129, false, 0),  // six low zeros
-        (256, 257, false, 2),  // the higher divisor one is out of reach
+        (288, 129, false, 0),  // adjacent packed fields must stay independent
+        (256, 257, false, 0),  // the higher divisor one is out of reach
+        (1024, 8197, true, 0), // packed witness after the first four lanes
+        (65536, 32769, true, 1),
+        (65538, 32769, false, 2),
+        (65536, 65537, false, 2),
         (0x1010_1010_1010_100, 0x8080_8080_8080_80, false, 8),
     ] {
         let source = format!(
