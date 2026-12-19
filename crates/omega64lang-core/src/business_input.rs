@@ -41,10 +41,10 @@ use crate::business_render as render;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 proof fn spelling(s: &str)
-    requires s@.len() > 0,
+    requires 0 < s@.len() <= 9,
         forall |j:int| 0 <= j < s@.len() ==> 97 <= (#[trigger] s@[j]) as int <= 122
             || 48 <= s@[j] as int <= 57,
-    ensures render::mnemonic(s.spec_bytes()),
+    ensures render::mnemonic(s.spec_bytes()), s.spec_bytes().len() <= 9,
 {
     assert forall |j:int| 0 <= j < s@.len() implies ((#[trigger] s@[j]) as int) < 128 by {}
     assert(vstd::string::is_ascii(s));
@@ -58,8 +58,9 @@ proof fn spelling(s: &str)
 // Literal reveals supply character facts for the actual receiver table.
 pub(crate) proof fn mnemonic_at(k: int)
     requires 0 <= k < NAMES@.len(),
-    ensures render::mnemonic(NAMES@[k].spec_bytes()),
+    ensures render::mnemonic(NAMES@[k].spec_bytes()), NAMES@[k].spec_bytes().len() <= 9,
 {
+    if k >= 16 { later_mnemonic(k); return; }
     if k == 0 { reveal_strlit("pinch"); spelling(NAMES@[0]); }
     if k == 1 { reveal_strlit("coherence"); spelling(NAMES@[1]); }
     if k == 2 { reveal_strlit("transpose"); spelling(NAMES@[2]); }
@@ -76,6 +77,12 @@ pub(crate) proof fn mnemonic_at(k: int)
     if k == 13 { reveal_strlit("tick"); spelling(NAMES@[13]); }
     if k == 14 { reveal_strlit("plane"); spelling(NAMES@[14]); }
     if k == 15 { reveal_strlit("cell"); spelling(NAMES@[15]); }
+}
+
+proof fn later_mnemonic(k: int)
+    requires 16 <= k < NAMES@.len(),
+    ensures render::mnemonic(NAMES@[k].spec_bytes()), NAMES@[k].spec_bytes().len() <= 9,
+{
     if k == 16 { reveal_strlit("shell"); spelling(NAMES@[16]); }
     if k == 17 { reveal_strlit("conj"); spelling(NAMES@[17]); }
     if k == 18 { reveal_strlit("no11"); spelling(NAMES@[18]); }

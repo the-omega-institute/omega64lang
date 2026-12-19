@@ -6,6 +6,8 @@ use crate::scalar_closure::{self, Failure};
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+#[cfg(verus_keep_ghost)]
+use crate::business_bounds as bounds;
 
 #[derive(Debug)]
 pub enum Error {
@@ -84,7 +86,9 @@ proof fn traces(nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>, entr
 
 proof fn canonical_rows(nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>)
     requires graph::closed(nodes, goals),
-    ensures render::well_formed(render::canonical_statements(nodes), names()),
+    ensures
+        render::well_formed(render::canonical_statements(nodes), names()),
+        bounds::ordinal_and_name_bounds(render::canonical_statements(nodes), names()),
 {
     let rows = render::canonical_statements(nodes);
     assert forall |i: int| 0 <= i < rows.len() implies {
@@ -92,6 +96,7 @@ proof fn canonical_rows(nodes: Seq<graph::RawNode>, goals: Seq<graph::Observatio
         &&& row.dest == i
         &&& 1 <= row.op <= names().len()
         &&& render::mnemonic(names()[row.op as int - 1])
+        &&& names()[row.op as int - 1].len() <= 9
     } by {
         assert(graph::closed_row(nodes, goals, i));
         input::mnemonic_at(nodes[i].op as int - 1);
@@ -117,6 +122,38 @@ pub open spec fn admissible(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
         #![trigger input::inputs(source, expected, nodes, goals, names()),
             graph::view_prefix(nodes, views), render::sole_entry(reference, split)]
         candidate(source, expected, rust, reference, nodes, goals, views, split)
+}
+
+/// Construct the Rust witness from the input graph before any compiler run.
+/// The package estimate uses the renderer's per-row MM0 and node allowances.
+/// Executing the .o64 renderer within those allowances is a separate obligation.
+pub proof fn canonical_candidate(
+    source: Seq<u8>, expected: Seq<u8>, reference: Seq<u8>, split: int,
+    nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>, views: Seq<crate::Layout>,
+)
+    requires
+        input::inputs(source, expected, nodes, goals, names()),
+        graph::closed(nodes, goals),
+        views.len() == nodes.len(), graph::view_prefix(nodes, views),
+        render::sole_entry(reference, split), split <= 32768,
+    ensures
+        input::input_error(source, expected, names()) == None,
+        ({
+            let rows = render::canonical_statements(nodes);
+            let rust = reference.take(split) + render::statement_body(rows, names());
+            &&& admissible(source, expected, rust, reference)
+            &&& rust.len() <= split + 13 + 110 * nodes.len()
+            &&& rust.len() + 2 * 25993 + bounds::clocks_wire_bytes(goals, goals.len())
+                + nodes.len() * (bounds::column_row_bound() + bounds::node_row_bound()) < 50331648
+        }),
+{
+    input::inputs_readable(source, expected, names(), nodes, goals);
+    canonical_rows(nodes, goals);
+    let rows = render::canonical_statements(nodes);
+    let rust = reference.take(split) + render::statement_body(rows, names());
+    assert(candidate(source, expected, rust, reference, nodes, goals, views, split));
+    bounds::ordinary_body_bound(rows, names());
+    bounds::ordinary_artifact_debit(rows, names(), goals, 25993, split as nat);
 }
 
 pub open spec fn verified(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
