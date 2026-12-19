@@ -194,7 +194,8 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("long_div", &[65]),
         ("clock_width", &[]),
         ("increments", &[]),
-        ("clock_board", &[93, 65]),
+        ("clock_slots", &[65]),
+        ("clock_board", &[93]),
         ("crt_board", &[3]),
         ("lane_board", &[7, 7]),
         // Four lanes, each with the sign digit outside the 15-step loop.
@@ -212,7 +213,7 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     let number = |n| meter.cost("number", &[n], &calls);
     let render = |n| meter.cost("render", &[n], &calls);
 
-    for name in ["sum_word","div_used","guard_set","div_board","dictionary","long_div","clock_board","crt_board","lane_board","component_board","count_board"] {
+    for name in ["sum_word","div_used","guard_set","div_board","dictionary","long_div","clock_slots","clock_board","crt_board","lane_board","component_board","count_board"] {
         println!("{name} {}",calls[&meter.indices[name]]);
     }
     let boards = |n| meter.cost("sel_column_proofs", &[n, 65], &calls);
@@ -557,6 +558,30 @@ fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
 }
 
 #[test]
+fn clock_slots_include_only_visited_subtractions_at_full_width() {
+    for (a, b) in [
+        (535, 2223),
+        (169 << 55, 420 << 55),
+        (535 << 52, 2223 << 52),
+        (u64::MAX, u64::MAX),
+        (u64::MAX, 1 << 63),
+        (u64::MAX, 1),
+        (1, u64::MAX),
+        (1 << 63, (1 << 63) - 1),
+    ] {
+        let (mut x, mut y, mut steps) = (a, b, 0);
+        while y != 0 {
+            (x, y) = (y, x % y);
+            steps += 1;
+        }
+        let stem = format!("row0op14ref0x{a}y{b}z0");
+        assert_arithmetic_columns(&format!("tick {a} {b} 0\n"), [
+            (0, stem.as_str(), tick_columns(a, b, steps)),
+        ]);
+    }
+}
+
+#[test]
 fn guard_slots_distinguish_first_one_and_both_suffix_digits() {
     let input = concat!(
         "div 0 9223372036854775808 0\n",
@@ -725,7 +750,7 @@ fn signed_digits_keep_sign_subtraction_doubling_and_zero_addends() {
 
 type ProofBoards = (Vec<String>, Vec<String>);
 
-fn assert_arithmetic_columns(input: &str, expected: impl IntoIterator<Item = (usize, &'static str, ProofBoards)>) {
+fn assert_arithmetic_columns<'a>(input: &str, expected: impl IntoIterator<Item = (usize, &'a str, ProofBoards)>) {
     let (spec, proof) = replay_columns(input);
     let specs: Vec<_> = spec.split_inclusive('\n').collect();
     let proofs: Vec<_> = proof.split_inclusive('\n').collect();

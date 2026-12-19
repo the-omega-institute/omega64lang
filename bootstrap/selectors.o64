@@ -388,29 +388,35 @@ fn increments sel count | :
   3 count lt if sel 32 or >sel end
   sel
 ;
-fn clock_board a b goal sound sums pairs out nodes | sel k r n d count :
+# Each trial before the first set bit is 0-b. Include those columns
+# exactly once. All positive prefixes use the same divisor.
+fn clock_slots sel a b | k n c p0 p1 p4 p5 :
+  a clock_width >k
+  k 64 lt if
+    b 0 b minus xor >p1
+    p1 18446744073709551615 xor >p0
+  end
+  loop
+    k not if break end
+    k 1 minus >k
+    a k shr >n
+    n 1 shr b rem 1 shl n 1 meet or >n
+    n b xor n b minus xor >c
+    p0 n c or 18446744073709551615 xor or >p0
+    p1 n c or n xor or >p1
+    p4 n c or c xor or >p4
+    p5 n c meet or >p5
+  end
+  sel p0 b 8 trial_slots p1 b 9 trial_slots
+      p4 b 12 trial_slots p5 b 13 trial_slots
+;
+fn clock_board a b goal sound sums pairs out nodes | sel r n count :
   b not if `zero divisor` fail end
   loop
     b not if break end
     sel 983040 meet 983040 eq not if sel b guard_set >sel end
-    0 >r
-    sel 65280 meet 65280 eq if
-      a b rem >r
-    else
-      a clock_width >k
-      # With a zero prefix, every removed trial is 0-b and restores zero.
-      k 64 lt if sel 0 b 0 b minus 8 div_used >sel end
-      loop
-        k not if break end
-        sel 65280 meet 65280 eq if a b rem >r break end
-        k 1 minus >k
-        r 63 shr if `shift overflow` fail end
-        r 1 shl a k sel_bit or >n
-        n b minus >d
-        sel n b d 8 div_used >sel
-        n b lt if n >r else d >r end
-      end
-    end
+    sel 65280 meet 65280 eq not if sel a b clock_slots >sel end
+    a b rem >r
     nodes r append_word drop
     count 1 plus >count b >a r >b
   end
