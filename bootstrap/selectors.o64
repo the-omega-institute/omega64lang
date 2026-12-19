@@ -812,8 +812,10 @@ fn clock_hard sel a b | twice p n d kept changed low candidates gap near
 ;
 # Four or more divisions supply the five easy slots, with one
 # four-division exception. Visit final trials before proper prefixes.
-fn clock_trials x y count | a b r n d sel position :
-  count 5 lt not if 20224 >sel else
+fn clock_trials x y count | a b r n d sel position short common only kept :
+  count 4 lt >short
+  short not if
+    20224 >sel
     count 4 eq if
       # A zero prefix witnesses 011 for any divisor with two
       # ones. The exceptional chain starts with two full-width
@@ -821,7 +823,7 @@ fn clock_trials x y count | a b r n d sel position :
       # this witness and the last two divisors are powers of two.
       # Leave 011 clear and collect the hard slots as usual.
       y 9223372036854775809 eq x y minus 4611686018427387905 eq meet
-      if 18176 >sel else 20224 >sel end
+      if 18176 >sel end
     end
   end
   x >a y >b
@@ -829,10 +831,16 @@ fn clock_trials x y count | a b r n d sel position :
     b not if break end
     a 1 shr b rem 1 shl a 1 meet or >n
     n b minus >d
-    count 4 lt if
+    short if
       sel n b d 8 div_used >sel
     else
-      sel b n d meet n d or d xor clock_ones >sel
+      # Partition the trial's one columns by divisor, then by difference.
+      n b meet >common
+      n common xor >only
+      only d meet >kept
+      kept if sel 4096 or >sel end
+      only kept xor if sel 8192 or >sel end
+      common d meet if sel 32768 or >sel end
     end
     sel 65280 eq if sel return end
     a b rem >r b >a r >b

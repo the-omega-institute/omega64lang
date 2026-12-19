@@ -514,9 +514,14 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     let div_used = meter.indices["div_used"];
     let full = unique(scan, div_used);
     assert!(final_start < full && full < final_end && final_end < start);
-    assert_eq!(scan.code[full - 9].kind, get(2));
-    assert_eq!(scan.code[full - 8].kind, count(4));
-    assert_eq!(scan.code[full - 7].kind, lt);
+    let short = 10;
+    let short_setup = scan.code[..final_start].windows(4).position(|ins|
+        [ins[0].kind, ins[1].kind, ins[2].kind, ins[3].kind] == [get(2), count(4), lt, set(short)])
+        .expect("final-trial dispatch must cache count < 4");
+    assert!(scan.code[..short_setup].iter().all(|ins|
+        matches!(ins.kind, Kind::Local(_) | Kind::Text { .. } | Kind::Op(_))));
+    assert_eq!(scan.code.iter().filter(|ins| ins.kind == set(short)).count(), 1);
+    assert_eq!(scan.code[full - 7].kind, get(short));
     let final_dispatch = full - 6;
     assert!(matches!(scan.code[final_dispatch].kind, Kind::If(dst) if dst > full));
     let scan_kind = |pc: usize| scan.code[pc].kind;
@@ -1869,13 +1874,15 @@ fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
         "tick 18446744073709551583 27 0\n",
         "tick 2 3 0\n",
         "tick 3 2 0\n",
-        "tick 3 5 0\n",
+        "tick 3 5 0\n", // Only a final trial supplies 101.
         "tick 9223372036854775808 1 0\n",
         "tick 13835058055282163714 9223372036854775809 0\n",
         "tick 13835058055282163715 9223372036854775809 0\n",
         "tick 13835058055282163713 9223372036854775808 0\n",
         // Only the second packed prefix of the first division supplies 111.
         "tick 5275648 27557888 0\n",
+        "tick 7 59 0\n", // Only a final trial supplies 100.
+        "tick 3 14 0\n", // Only a final trial supplies 111.
     );
     assert_arithmetic_columns(input, [
         (0, "row0op14ref0x169y420z0", tick_columns(169, 420, 6)),
@@ -1891,6 +1898,8 @@ fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
         (8, "row8op14ref0x13835058055282163713y9223372036854775808z0",
             tick_columns(13_835_058_055_282_163_713, 1 << 63, 5)),
         (9, "row9op14ref0x5275648y27557888z0", tick_columns(5_275_648, 27_557_888, 6)),
+        (10, "row10op14ref0x7y59z0", tick_columns(7, 59, 4)),
+        (11, "row11op14ref0x3y14z0", tick_columns(3, 14, 4)),
     ]);
 }
 
