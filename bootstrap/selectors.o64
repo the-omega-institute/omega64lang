@@ -411,19 +411,28 @@ fn clock_tail sel a top prefix | :
   sel
 ;
 # Short chains may still need the trial-zero columns and 110.
-fn clock_mixed sel a b prefix stop twice top | n c p0 p1 p4 p5 :
+fn clock_mixed sel a b prefix stop twice top | n d joined zero rise fall both :
   loop
     prefix stop lt if break end
     prefix twice rem >n
-    n b xor n b minus xor >c
-    p0 n c or 18446744073709551615 xor or >p0
-    p1 n c or n xor or >p1
-    p4 n c or c xor or >p4
-    p5 n c meet or >p5
+    n b minus >d
+    n d or >joined
+    zero joined 18446744073709551615 xor or >zero
+    rise joined n xor or >rise
+    fall joined d xor or >fall
+    both n d meet or >both
     prefix 1 shr >prefix
   end
-  sel p0 b 8 trial_slots p1 b 9 trial_slots
-      p4 b 12 trial_slots p5 b 13 trial_slots >sel
+  # Split the four (trial, difference) classes by the fixed divisor.
+  # The borrow digit is trial xor difference xor divisor.
+  zero b or b xor if sel 256 or >sel end
+  zero b meet if sel 2048 or >sel end
+  rise b or b xor if sel 512 or >sel end
+  rise b meet if sel 1024 or >sel end
+  fall b or b xor if sel 8192 or >sel end
+  fall b meet if sel 16384 or >sel end
+  both b or b xor if sel 4096 or >sel end
+  both b meet if sel 32768 or >sel end
   top if sel a top prefix clock_tail return end
   sel
 ;
@@ -454,7 +463,15 @@ fn clock_slots sel a b | low twice n c kept changed missing mask flip
   b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
   # Prefix 1 always contributes 100 for a positive dividend
   # and an even divisor. Shorter prefixes cannot borrow below low.
-  low 1 eq not if a if sel 4096 or >sel end end
+  low 1 eq not if
+    a if sel 4096 or >sel end
+    # With an even divisor an even proper prefix has 000 at bit 0.
+    # Only an all-one sequence of 63 prefix bits has no even prefix.
+    prefix 9223372036854775807 eq not if sel 256 or >sel end
+  end
+  # The shortest proper prefix reaching low lies in [low, 2*low).
+  # It is unreduced and its bit at low matches the divisor's first one.
+  prefix low lt not if sel 16384 or >sel end
   # A proper prefix below low exists unless a has bit 63 and b
   # is odd. Its columns from low onward match the trial 0-b.
   a 63 shr not low 1 eq not or if

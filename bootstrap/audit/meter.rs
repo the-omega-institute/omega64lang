@@ -348,9 +348,26 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
     assert_eq!(scan.code[site - 5].kind, lt);
     assert_eq!(scan.code[site - 4].kind, Kind::If(narrow - 3));
     assert_eq!(scan.code[site + 2].kind, Kind::Else(narrow + 3));
+    let check = scan.code[start..start + 6].iter().map(|ins| ins.kind).collect::<Vec<_>>();
+    assert_eq!(check, [
+        Kind::Loop, get(1), Kind::Call(meter.indices["not"]), Kind::If(start + 6),
+        Kind::Break(end + 1), Kind::End(None),
+    ], "prefix scan must stop at a zero divisor");
+    let rem = Kind::Op(PRIMITIVES.iter().position(|p| p.0 == "rem").unwrap());
+    let set = |i| Kind::Local(Local::Set(i));
+    let advance = scan.code[end - 8..end].iter().map(|ins| ins.kind).collect::<Vec<_>>();
+    assert_eq!(advance, [get(0), get(1), rem, set(5), get(1), set(0), get(5), set(1)],
+        "prefix scan must advance the Euclidean pair");
+    for (local, pc) in [(0, end - 3), (1, end - 1)] {
+        let writes = scan.code.iter().enumerate().filter_map(|(i, ins)| (ins.kind == set(local)).then_some(i));
+        assert!(writes.eq([pc]), "prefix scan must keep the original Euclidean pair");
+    }
     let mut small = calls.clone();
     small.insert(hard, 0);
-    let short = outer(5, meter.path_cost("clock_trials", &[6, 6], &small));
+    small.insert(slots, 0);
+    // The sixth visit can pay the closing guard but the zero divisor
+    // branch exits before any sixth clock_slots call.
+    let short = outer(5, meter.path_cost("clock_trials", &[6, 6], &small) + 5 * calls[&slots]);
 
     // The sixth division guarantees 000..011 and 110. Only the three
     // hard slots can still be absent. A proper prefix starts at X_i >> 1
@@ -481,6 +498,15 @@ fn clock_meter_rejects_dispatch_on_a_different_operand() {
 }
 
 #[test]
+#[should_panic(expected = "prefix scan must stop at a zero divisor")]
+fn clock_meter_rejects_a_closing_guard_on_the_dividend() {
+    let changed = COMPILER.replace("y not if break end\n    count 6 lt if",
+        "x not if break end\n    count 6 lt if");
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
 fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     let meter = Meter::new();
     let costs = |m: &Meter| {
@@ -489,10 +515,10 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
         clock_board_cost(m, &calls)
     };
     let before = costs(&meter);
-    // One literal and one drop cost three ticks. The conservative path
-    // walker also allows an incomplete final visit after the last guard.
+    // One literal and one drop cost three ticks. The loop path walker
+    // allows a partial final visit. A zero divisor precludes a slot call.
     for (name, visits) in [
-        ("clock_slots", [6, 0, 0]),
+        ("clock_slots", [5, 0, 0]),
         ("clock_hard", [0, 27, 0]),
         ("clock_trials", [1, 1, 0]),
         // The final board guard exits to the expensive proof suffix,
@@ -916,6 +942,23 @@ fn clock_hard_matches_restoring_trials_for_each_initial_mask() {
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
     assert_eq!(run.files["program.rs"], expected.as_bytes());
+}
+
+#[test]
+fn clock_short_witnesses_110_before_scanning_the_prefixes() {
+    let compiler = Meter::new();
+    let start = compiler.functions.last().unwrap().pos;
+    let prefix = &COMPILER[..start];
+    let source = format!(
+        "{prefix}fn main | out : buf >out out 16128 18446744073709551252 \
+         9223372036854775458 clock_slots append_word drop \
+         `program.rs` out save `program.nodes` buf save 0 ;",
+    );
+    let test = Meter::parse(&source);
+    let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
+        .unwrap();
+    assert_eq!(run.files["program.rs"], b" 32512");
+    assert!(run.stats.ticks < 4_800, "{} ticks", run.stats.ticks);
 }
 
 #[test]
