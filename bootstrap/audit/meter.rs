@@ -696,71 +696,119 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     [small_short, easy_short, medium, saturated]
 }
 
+const LOW_BITS: usize = 8;
+const MODULUS: usize = 1 << LOW_BITS;
+
 // At shift k the restoring trial is (a >> k) - 2*b*(q >> (k+1)).
-// The low 6-k bits survive reducing a, b and q modulo 64. Finding
-// 100 there rules out an entry still missing that slot on the next call.
+// Its low LOW_BITS-k digits only depend on the three residues.
 fn may_lack_100(a: usize, b: usize, q: usize) -> bool {
-    (0..6).all(|k| {
+    (0..LOW_BITS).all(|k| {
         let n = (a >> k).wrapping_sub(2 * b * (q >> (k + 1)));
-        n & !b & n.wrapping_sub(b) & ((64 >> k) - 1) == 0
+        n & !b & n.wrapping_sub(b) & ((MODULUS >> k) - 1) == 0
     })
 }
 
-// A missing 100 on entry to call 2 implies an odd first divisor.
-// Every final trial has already run. An odd dividend and even
-// divisor would have given 100 at bit 0, so all divisors are odd.
-// From call 2, each completed step with a successor has odd a,b,c
-// and positive even q in a = q*b+c. Track a bound on a for each
-// pair of low six digits (A,B). Q is q modulo 64, with 0 read as 64.
-fn absent_100_widths(first: u64) -> [usize; 28] {
-    const M: usize = 64;
+// For each total round count and entry position, enclose the widths
+// of (a,b) by an upper bound for a and a lower bound for b.
+type Widths100 = [[(usize, usize); 28]; 28];
+
+fn absent_100_widths() -> Widths100 {
+    // If call 2 still lacks 100, the first divisor was odd. All final
+    // trials have already run, so no odd dividend can be followed by
+    // an even divisor (bit 0 would give 100). From call 2 we have a>b.
+    const M: usize = MODULUS;
     const N: usize = M / 2;
-    let mut edges = vec![Vec::new(); N * N];
+    let index = |a: usize, b: usize| a / 2 * N + b / 2;
+    let mut completed = vec![Vec::new(); N * N];
+    let mut finals = vec![Vec::new(); N * N];
+    let mut terminal = vec![(0, 0); N * N];
     for a in (1..M).step_by(2) {
         for b in (1..M).step_by(2) {
+            // At exact division the odd quotient is >=3. Its smallest
+            // representative in residue class 1 is M+1.
+            let s = index(a, b);
+            let q = (3..=M + 1).step_by(2).find(|q| q * b % M == a).unwrap();
+            terminal[s] = ((q * b) as u128, b as u128);
             for q in (2..=M).step_by(2) {
-                if may_lack_100(a, b, q) {
-                    let c = a.wrapping_sub(q * b) % M;
-                    edges[a / 2 * N + b / 2].push((b / 2 * N + c / 2, q as u64));
+                // All nonterminal quotients are positive even. Their
+                // final trial is the remainder c. Proper prefixes need
+                // only lack 100 on the way to a later missing entry.
+                let c = a.wrapping_sub(q * b) % M;
+                if c & !b & c.wrapping_sub(b) != 0 { continue; }
+                let edge = (index(b, c), q as u128);
+                finals[s].push(edge);
+                if may_lack_100(a, b, q) { completed[s].push(edge); }
+            }
+        }
+    }
+
+    // For a suffix of length r, bound each word below. Since a=q*b+c,
+    // minima from different successors can only enlarge the interval.
+    let mut need = vec![vec![], terminal];
+    let infinity = 1u128 << 64;
+    for len in 2..27 {
+        let mut lower = vec![(infinity, infinity); N * N];
+        for (s, row) in finals.iter().enumerate() {
+            for &(to, q) in row {
+                let (b, c) = need[len - 1][to];
+                lower[s].0 = lower[s].0.min(q * b + c);
+                lower[s].1 = lower[s].1.min(b);
+            }
+        }
+        need.push(lower);
+    }
+    let floor = |cap: u128, s: usize| {
+        let a = (2 * (s / N) + 1) as u128;
+        if cap < a { 0 } else { cap - (cap - a) % M as u128 }
+    };
+    let width = |x: u128| 128 - x.leading_zeros() as usize;
+    let mut bounds = [[(0, 65); 28]; 28];
+    for (rounds, limits) in bounds.iter_mut().enumerate().skip(2) {
+        limits[1] = (64, 1);
+        let mut caps: Vec<_> = (0..N * N).map(|s| floor(u64::MAX as u128, s)).collect();
+        for pos in 2..=rounds {
+            let left = rounds + 1 - pos;
+            let mut next = vec![0; N * N];
+            for (s, &cap) in caps.iter().enumerate() {
+                let (a, b) = need[left][s];
+                if cap < a { continue; }
+                limits[pos].0 = limits[pos].0.max(width(cap));
+                limits[pos].1 = limits[pos].1.min(width(b));
+                if left == 1 { continue; }
+                for &(to, q) in &completed[s] {
+                    let (b, c) = need[left - 1][to];
+                    let upper = floor(cap.saturating_sub(c) / q, to);
+                    if upper >= b { next[to] = next[to].max(upper); }
                 }
             }
+            caps = next;
         }
     }
-    let mut widths = [64; 28];
-    widths[2] = 64 - first.leading_zeros() as usize;
-    let mut largest = [first; N * N];
-    for width in &mut widths[3..] {
-        let mut next = [0; N * N];
-        for (bound, choices) in largest.iter().zip(&edges) {
-            // c > 0, so b <= (bound-1)/Q. Allow every positive b
-            // under that cap, even if its high digits are infeasible.
-            if *bound == 0 { continue; }
-            for &(to, q) in choices {
-                next[to] = next[to].max((bound - 1) / q);
-            }
-        }
-        largest = next;
-        *width = 64 - largest.iter().max().unwrap().leading_zeros() as usize;
-    }
-    widths
+    bounds
+}
+
+fn limits_100() -> &'static Widths100 {
+    // The arithmetic bounds are independent of instruction prices.
+    static LIMITS: std::sync::OnceLock<Widths100> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(absent_100_widths)
 }
 
 #[test]
 fn low_trial_filter_matches_independent_subtraction() {
     // Add a high bit to b so every residue c is a valid remainder.
-    // Include q = 64, whose representative must remain positive.
-    for b in (65..128usize).step_by(2) {
-        for c in (1..64).step_by(2) {
-            for q in (2..=64).step_by(2) {
+    // Include q = MODULUS, whose representative must remain positive.
+    for b in (MODULUS + 1..2 * MODULUS).step_by(2) {
+        for c in (1..MODULUS).step_by(2) {
+            for q in (2..=MODULUS).step_by(2) {
                 let a = q * b + c;
-                let witness = (0..6).any(|k| {
+                let witness = (0..LOW_BITS).any(|k| {
                     let trial = (a >> k) % (2 * b);
-                    (0..6 - k).any(|j| {
+                    (0..LOW_BITS - k).any(|j| {
                         let bit = 1 << j;
                         trial & bit != 0 && b & bit == 0 && trial % bit >= b % bit
                     })
                 });
-                assert_eq!(may_lack_100(a % 64, b % 64, q), !witness, "{a}/{b}");
+                assert_eq!(may_lack_100(a % MODULUS, b % MODULUS, q), !witness, "{a}/{b}");
             }
         }
     }
@@ -768,7 +816,7 @@ fn low_trial_filter_matches_independent_subtraction() {
 
 #[test]
 fn missing_100_widths_cover_restoring_trials() {
-    let check = |x: u64, y: u64, widths: &[usize; 28]| {
+    let check = |x: u64, y: u64, widths: &Widths100| {
         let (mut a, mut b) = (u128::from(x), u128::from(y));
         let mut pairs = Vec::new();
         while b != 0 {
@@ -783,23 +831,28 @@ fn missing_100_widths_cover_restoring_trials() {
             return 0;
         }
         for (i, &(a, b)) in pairs.iter().enumerate() {
-            assert!(128 - a.leading_zeros() as usize <= widths[i + 1], "{x}/{y} call {}", i + 1);
+            let (upper, lower) = widths[pairs.len()][i + 1];
+            assert!(128 - a.leading_zeros() as usize <= upper, "{x}/{y} call {}", i + 1);
+            assert!(128 - b.leading_zeros() as usize >= lower, "{x}/{y} call {}", i + 1);
             if (1..64).any(|k| hit((a >> k) % (2 * b), b)) { return i + 1; }
         }
         pairs.len()
     };
-    let widths = absent_100_widths(127);
+    let widths = limits_100();
     let mut longest = 0;
     for y in 1..128 {
         for x in 0..512 {
-            longest = longest.max(check(x, y, &widths));
+            longest = longest.max(check(x, y, widths));
         }
     }
     assert!(longest >= 4);
+    // The final trials of 203/895 miss 100. Its second call adds
+    // the slot, so requiring all suffix prefixes to miss is unsound.
+    assert_eq!(check(203, 895, widths), 2);
     // An initial inversion, then quotient 2 and remainder 5.
     // The first two ordered dividends have widths 64 and 63.
     let x = (1u64 << 62) + 67;
-    assert_eq!(check(x, 2 * x + 5, &absent_100_widths(u64::MAX)), 3);
+    assert_eq!(check(x, 2 * x + 5, widths), 3);
 }
 
 // Consider completed ordered calls while 111 is still absent.
@@ -879,7 +932,10 @@ fn missing_111_drops_cover_unnormalized_trials() {
 fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
     const WIDTH: usize = 64;
     let [ordinary, trimmed, when_101_known, when_101_absent] = overhead;
-    let width_without_100 = absent_100_widths(u64::MAX);
+    let limits = limits_100();
+    let width_without_100: [usize; 28] = std::array::from_fn(|pos|
+        limits.iter().map(|row| row[pos].0).max().unwrap()
+    );
     let drops = missing_111_drops();
     let trimmed_base = when_101_known.max(when_101_absent);
     // An entry with 100 can still lack 101. If that call runs the
@@ -909,13 +965,13 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
     }
     // A state has the current two widths and whether 100 is known
     // on entry. Its cost covers the complete prior calls.
-    let scan = |limit: usize, track_100: bool, missing_111: bool| {
+    let scan = |limit: usize, missing_111: bool| {
         let mut missing_100 = [0; 28];
         let mut known_100 = [0; 28];
         let mut paths = [[(None, None); WIDTH + 1]; WIDTH + 1];
         for row in paths.iter_mut().skip(1) {
             for state in row.iter_mut().skip(1) {
-                *state = (Some(0u64), track_100.then_some(0u64));
+                *state = (Some(0u64), missing_111.then_some(0u64));
             }
         }
         for position in 1..=limit {
@@ -936,7 +992,7 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
                     let (unknown, known) = paths[a][b];
                     if unknown.is_none() && known.is_none() { continue; }
                     let (full, mut trimmed) = pair[a][b];
-                    if !track_100 { trimmed += first_101; }
+                    if !missing_111 { trimmed += first_101; }
                     let keep_missing = unknown.map(|ticks| ticks + full);
                     let finish_missing = unknown.map(|ticks| ticks + full.max(trimmed));
                     let finish_known = known.map(|ticks| ticks + trimmed);
@@ -950,11 +1006,11 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
                         else { b.min(a - 1) };
                     for c in 1..=rem_cap {
                         let (next_unknown, next_known) = &mut next[b][c];
-                        if !track_100 || b <= width_without_100[position + 1] {
-                            let prior = if track_100 { keep_missing } else { finish_missing };
+                        if !missing_111 || b <= width_without_100[position + 1] {
+                            let prior = if missing_111 { keep_missing } else { finish_missing };
                             *next_unknown = (*next_unknown).max(prior);
                         }
-                        if track_100 {
+                        if missing_111 {
                             *next_known = (*next_known).max(finish_missing.max(finish_known));
                         }
                     }
@@ -966,9 +1022,28 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
         }
         [missing_100, known_100]
     };
-    let [short, _] = scan(5, false, false);
-    let [mut missing, _] = scan(27, true, false);
-    let [_, mut known] = scan(27, true, true);
+    let [mut short, _] = scan(5, false);
+    // Reaching another entry still missing 100 requires a positive
+    // even quotient from call 2 onwards, so the divisor loses at least
+    // one bit. Charge a possible final call at every reachable entry.
+    let mut missing = [0; 28];
+    for rounds in 6..=27 {
+        let mut prior = [Some(0u64); WIDTH + 1];
+        for pos in 1..=rounds {
+            let (upper, lower) = limits[rounds][pos];
+            let mut next = [None; WIDTH + 1];
+            for a in 1..=upper {
+                let Some(ticks) = prior[a] else { continue; };
+                for b in lower..=if pos == 1 { WIDTH } else { a - 1 } {
+                    let (full, trimmed) = pair[a][b];
+                    missing[rounds] = missing[rounds].max(ticks + full.max(trimmed));
+                    next[b] = next[b].max(Some(ticks + full));
+                }
+            }
+            prior = next;
+        }
+    }
+    let [_, mut known] = scan(27, true);
     // With 100 present and 101 still absent, every prior call
     // returned before the ordinary loops. Their reduction counts
     // telescope from the first ordered width to the last call.
@@ -986,11 +1061,11 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
             }
         }
     }
-    let mut totals = [short, missing, missing_101, known];
-    for path in &mut totals {
+    // Only missing-100 was already priced for the actual round count.
+    for path in [&mut short, &mut missing_101, &mut known] {
         for i in 1..path.len() { path[i] = path[i].max(path[i - 1]); }
     }
-    totals
+    [short, missing, missing_101, known]
 }
 
 fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
