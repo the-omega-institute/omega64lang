@@ -82,6 +82,13 @@ impl<'a> Meter<'a> {
     // of two path maxima need not bound an extra visit. Follow the VM's edges
     // so a return never incurs the suffix and a break only pays it once.
     fn path_cost(&self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>) -> u64 {
+        self.path_cost_on(name, loops, calls, |_| None)
+    }
+
+    fn path_cost_on(
+        &self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>,
+        branch: impl Fn(usize) -> Option<bool>,
+    ) -> u64 {
         let f = &self.functions[self.indices[name]];
         let mut suffix = vec![0u64; f.code.len() + 1];
         let mut limits = loops.iter().rev();
@@ -94,7 +101,11 @@ impl<'a> Meter<'a> {
             suffix[pc] = match kind {
                 Kind::Return | Kind::Finish => 0,
                 Kind::Break(dst) | Kind::Else(dst) => suffix[dst],
-                Kind::If(dst) => 1 + next.max(suffix[dst]),
+                Kind::If(dst) => 1 + match branch(pc) {
+                    Some(true) => next,
+                    Some(false) => suffix[dst],
+                    None => next.max(suffix[dst]),
+                },
                 Kind::End(None) => next,
                 Kind::End(Some(start)) => {
                     assert!(active.is_none(), "nested loop in {name}");
@@ -306,6 +317,7 @@ fn successive_loops_use_their_own_visit_limits() {
 // visit 28 already has all slots in the union of its prefix trials.
 fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
     let slots = meter.indices["clock_slots"];
+    let mixed = meter.indices["clock_mixed"];
     let hard = meter.indices["clock_hard"];
     let trials = meter.indices["clock_trials"];
     let board = &meter.functions[meter.indices["clock_board"]];
@@ -317,14 +329,18 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
         pc
     };
     let site = unique(scan, slots);
-    let (end, start) = scan.code.iter().enumerate().filter_map(|(end, ins)| {
+    let mut scans = scan.code.iter().enumerate().filter_map(|(end, ins)| {
         if let Kind::End(Some(start)) = ins.kind { Some((end, start)) } else { None }
-    }).nth(1).expect("missing prefix loop");
+    });
+    let (final_end, final_start) = scans.next().expect("missing final-trial loop");
+    let (end, start) = scans.next().expect("missing prefix loop");
+    assert!(scans.next().is_none());
     let narrow = unique(scan, hard);
     assert!(start < site && site < narrow && narrow < end);
     let call = unique(board, trials);
     let count = |word| Kind::Local(Local::Push(word));
-    let lt = Kind::Op(PRIMITIVES.iter().position(|p| p.0 == "lt").unwrap());
+    let op = |name| Kind::Op(PRIMITIVES.iter().position(|p| p.0 == name).unwrap());
+    let lt = op("lt");
     let get = |i| Kind::Local(Local::Get(i));
     assert_eq!(board.code[call - 7].kind, get(11)); // clock_board count
     assert_eq!(board.code[call - 1].kind, get(11));
@@ -335,25 +351,31 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
     // The caller emits all remainders before testing the count. At
     // 28..92 there is no scan. Bound both arms of the final branch,
     // including its argument reads, even when the call itself is absent.
+    let short_guard = board.code.windows(4).position(|ins|
+        [ins[0].kind, ins[1].kind, ins[2].kind] == [get(11), count(3), lt]
+            && matches!(ins[3].kind, Kind::If(_)))
+        .expect("clock nonzero guard selection must branch on the round count") + 3;
     let outer = |rounds: u64, charge| {
         let mut board_calls = calls.clone();
         board_calls.insert(trials, charge);
-        meter.path_cost("clock_board", &[rounds + 1], &board_calls)
+        meter.path_cost_on("clock_board", &[rounds + 1], &board_calls, |pc|
+            (rounds <= 5 && pc == short_guard).then_some(rounds < 3))
     };
     let saturated = outer(92, 0);
     assert_eq!(scan.args, 3);
     assert!(!scan.code.iter().any(|i| i.kind == Kind::Local(Local::Set(2))));
-    assert_eq!(scan.code[site - 7].kind, get(2), "prefix scan must branch on the round count");
-    assert_eq!(scan.code[site - 6].kind, count(6));
-    assert_eq!(scan.code[site - 5].kind, lt);
-    assert_eq!(scan.code[site - 4].kind, Kind::If(narrow - 3));
-    assert_eq!(scan.code[site + 2].kind, Kind::Else(narrow + 3));
+    assert_eq!(scan.code[site - 8].kind, get(2), "prefix scan must branch on the round count");
+    assert_eq!(scan.code[site - 7].kind, count(6));
+    assert_eq!(scan.code[site - 6].kind, lt);
+    let prefix_dispatch = site - 5;
+    assert_eq!(scan.code[prefix_dispatch].kind, Kind::If(narrow - 3));
+    assert_eq!(scan.code[site + 6].kind, Kind::Else(narrow + 3));
     let check = scan.code[start..start + 6].iter().map(|ins| ins.kind).collect::<Vec<_>>();
     assert_eq!(check, [
         Kind::Loop, get(1), Kind::Call(meter.indices["not"]), Kind::If(start + 6),
         Kind::Break(end + 1), Kind::End(None),
     ], "prefix scan must stop at a zero divisor");
-    let rem = Kind::Op(PRIMITIVES.iter().position(|p| p.0 == "rem").unwrap());
+    let rem = op("rem");
     let set = |i| Kind::Local(Local::Set(i));
     let advance = scan.code[end - 8..end].iter().map(|ins| ins.kind).collect::<Vec<_>>();
     assert_eq!(advance, [get(0), get(1), rem, set(5), get(1), set(0), get(5), set(1)],
@@ -362,28 +384,104 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
         let writes = scan.code.iter().enumerate().filter_map(|(i, ins)| (ins.kind == set(local)).then_some(i));
         assert!(writes.eq([pc]), "prefix scan must keep the original Euclidean pair");
     }
+    let position = 9;
+    assert_eq!(scan.code[site - 1].kind, get(position));
+    assert_eq!(
+        std::array::from_fn::<_, 4, _>(|i| scan.code[site + 2 + i].kind),
+        [get(position), count(1), op("plus"), set(position)],
+        "short prefix scan must increment position after each call",
+    );
+    assert!(scan.code.iter().enumerate().filter_map(|(i, ins)|
+        (ins.kind == set(position)).then_some(i)).eq([site + 5]),
+        "short prefix position must begin at zero and have only its loop increment");
+    let slot_code = &meter.functions[slots];
+    let mixed_site = unique(slot_code, mixed);
+    let kind = |pc: usize| slot_code.code[pc].kind;
+    assert_eq!(slot_code.args, 4);
+    assert!(!slot_code.code.iter().any(|ins| ins.kind == set(3)));
+    let limit = mixed_site - 14;
+    assert_eq!(
+        std::array::from_fn::<_, 4, _>(|i| kind(limit + i)),
+        [count(1), get(3), lt, Kind::If(mixed_site - 7)],
+        "only the first two pairs may dispatch a mixed scan",
+    );
+    assert!(matches!(kind(limit + 4), Kind::Text { .. }));
+    assert_eq!(kind(limit + 5), op("fail"));
+    assert_eq!(kind(limit + 6), Kind::End(None));
+    let mut phases = slot_code.code.windows(4).enumerate().filter_map(|(pc, ins)| {
+        ([ins[0].kind, ins[1].kind, ins[2].kind] == [count(1), get(3), lt]
+            && matches!(ins[3].kind, Kind::If(_))).then_some(pc)
+    });
+    let head = phases.next().expect("short slot head must branch on position");
+    assert_eq!(phases.next(), Some(limit));
+    assert!(phases.next().is_none() && head < limit);
+
+    let div_used = meter.indices["div_used"];
+    let full = unique(scan, div_used);
+    assert!(final_start < full && full < final_end && final_end < start);
+    assert_eq!(scan.code[full - 9].kind, get(2));
+    assert_eq!(scan.code[full - 8].kind, count(6));
+    assert_eq!(scan.code[full - 7].kind, lt);
+    let final_dispatch = full - 6;
+    assert!(matches!(scan.code[final_dispatch].kind, Kind::If(dst) if dst > full));
+    let scan_kind = |pc: usize| scan.code[pc].kind;
+    assert_eq!(
+        std::array::from_fn::<_, 6, _>(|i| scan_kind(final_start + i)),
+        [Kind::Loop, get(4), Kind::Call(meter.indices["not"]), Kind::If(final_start + 6),
+         Kind::Break(final_end + 1), Kind::End(None)],
+        "final-trial scan must stop at a zero divisor",
+    );
+    assert_eq!(
+        std::array::from_fn::<_, 4, _>(|i| scan_kind(final_start - 4 + i)),
+        [get(0), set(3), get(1), set(4)],
+        "final-trial scan must start with the original Euclidean pair",
+    );
+    assert_eq!(
+        std::array::from_fn::<_, 8, _>(|i| scan_kind(final_end - 8 + i)),
+        [get(3), get(4), rem, set(5), get(4), set(3), get(5), set(4)],
+        "final-trial scan must advance the Euclidean pair",
+    );
+    for (local, writes) in [(3, [final_start - 3, final_end - 3]),
+                            (4, [final_start - 1, final_end - 1])] {
+        let pcs = scan.code.iter().enumerate().filter_map(|(pc, ins)|
+            (ins.kind == set(local)).then_some(pc));
+        assert!(pcs.eq(writes), "final-trial scan must keep the original Euclidean pair");
+    }
+
     let mut small = calls.clone();
     small.insert(hard, 0);
     small.insert(slots, 0);
-    // The sixth visit can pay the closing guard but the zero divisor
-    // branch exits before any sixth clock_slots call.
-    let short = outer(5, meter.path_cost("clock_trials", &[6, 6], &small) + 5 * calls[&slots]);
+    small.insert(div_used, 0);
+    let mut late = calls.clone();
+    late.insert(mixed, 0);
+    // Each pair chooses its own exit, singleton, or multi-slot scan. The
+    // mixed callee is reachable only in positions zero and one. All
+    // paths still pay their guards, including the final loop visit.
+    let short = (1..=5).map(|rounds| {
+        let trials_cost = meter.path_cost_on("clock_trials", &[rounds + 1; 2], &small,
+            |pc| (pc == final_dispatch || pc == prefix_dispatch).then_some(true))
+            + rounds * calls[&div_used];
+        let early_cost = rounds.min(2) * calls[&slots];
+        // X_3 is below 2^63 even with an initial inversion and two
+        // high divisors. All later dividends decrease.
+        let late_cost: u64 = (2..rounds).map(|position| {
+            let width = if position == 2 { 64 } else { 63 };
+            meter.path_cost_on("clock_slots", &[width, width], &late,
+                |pc| (pc == limit + 3 || pc == head + 3).then_some(true))
+        }).sum();
+        outer(rounds, trials_cost + early_cost + late_cost)
+    }).max().unwrap();
 
     // The sixth division guarantees 000..011 and 110. Only the three
     // hard slots can still be absent. A proper prefix starts at X_i >> 1
     // and halves each visit. Its width bound includes the closing guard.
-    let full = unique(scan, meter.indices["div_used"]);
-    assert!(full < start);
-    assert_eq!(scan.code[full - 9].kind, get(2));
-    assert_eq!(scan.code[full - 8].kind, count(6));
-    assert_eq!(scan.code[full - 7].kind, lt);
-    assert!(matches!(scan.code[full - 6].kind, Kind::If(dst) if dst > full));
     let mut direct = calls.clone();
     direct.insert(slots, 0);
     direct.insert(hard, 0);
-    direct.insert(meter.indices["div_used"], 0);
+    direct.insert(div_used, 0);
     let widths = std::iter::once(64).chain((0..26).map(|i| 64.min(82 - 3 * i)));
-    let mut cost = meter.path_cost("clock_trials", &[28, 28], &direct);
+    let mut cost = meter.path_cost_on("clock_trials", &[28, 28], &direct,
+        |pc| (pc == prefix_dispatch).then_some(false));
     for width in widths {
         cost += meter.path_cost("clock_hard", &[width, width], calls);
     }
@@ -491,8 +589,8 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
 #[test]
 #[should_panic(expected = "prefix scan must branch on the round count")]
 fn clock_meter_rejects_dispatch_on_a_different_operand() {
-    let changed = COMPILER.replace("count 6 lt if\n      sel x y clock_slots",
-        "x 6 lt if\n      sel x y clock_slots");
+    let changed = COMPILER.replace("count 6 lt if\n      sel x y position clock_slots",
+        "x 6 lt if\n      sel x y position clock_slots");
     assert_ne!(changed, COMPILER);
     compiler_calls(&Meter::parse(&changed));
 }
@@ -504,6 +602,63 @@ fn clock_meter_rejects_a_closing_guard_on_the_dividend() {
         "x not if break end\n    count 6 lt if");
     assert_ne!(changed, COMPILER);
     compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "only the first two pairs may dispatch a mixed scan")]
+fn clock_meter_rejects_a_third_mixed_call() {
+    let changed = COMPILER.replace("1 position lt if `late mixed clock scan`",
+        "2 position lt if `late mixed clock scan`");
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "short prefix scan must increment position after each call")]
+fn clock_meter_rejects_a_repeated_short_position() {
+    let changed = COMPILER.replace("position 1 plus >position", "position 0 plus >position");
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "final-trial scan must stop at a zero divisor")]
+fn clock_meter_rejects_a_final_trial_guard_on_the_dividend() {
+    let changed = COMPILER.replace("b not if break end\n    a 1 shr b rem",
+        "a not if break end\n    a 1 shr b rem");
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
+fn clock_mixed_can_run_twice_but_the_old_slow_inputs_use_other_paths() {
+    let meter = Meter::new();
+    let start = meter.functions.last().unwrap().pos;
+    let entry = meter.functions[meter.indices["clock_mixed"]].code[0].pos;
+    for (x, y, count, mixed) in [
+        (9_223_372_036_854_775_812u64, 9_223_372_036_854_775_809u64, 2, 2),
+        (9_223_372_036_854_775_814, 9_223_372_036_854_775_809, 4, 2),
+        (9_223_372_036_854_775_874, 9_223_372_036_854_775_809, 5, 2),
+        (18_446_744_073_709_551_252, 9_223_372_036_854_775_458, 5, 0),
+        (18_446_744_073_709_551_607, 9_223_372_036_854_775_800, 2, 0),
+        (1_152_922_604_118_999_040, 9_223_389_629_049_208_834, 5, 0),
+    ] {
+        let main = format!(
+            "fn main | out : buf >out out {x} {y} {count} clock_trials append_word drop \
+             `program.rs` out save `program.nodes` buf save 0 ;"
+        );
+        let mut source = format!("{}{main}", &COMPILER[..start]);
+        let replay = |source: &str| {
+            let test = Meter::parse(source);
+            super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
+                .unwrap()
+        };
+        let original = replay(&source);
+        source.insert_str(entry, "0 drop ");
+        let charged = replay(&source);
+        assert_eq!(charged.files, original.files);
+        assert_eq!(charged.stats.ticks - original.stats.ticks, 3 * mixed, "{x} / {y}");
+    }
 }
 
 #[test]
@@ -519,6 +674,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     // allows a partial final visit. A zero divisor precludes a slot call.
     for (name, visits) in [
         ("clock_slots", [5, 0, 0]),
+        ("clock_mixed", [2, 0, 0]),
         ("clock_hard", [0, 27, 0]),
         ("clock_trials", [1, 1, 0]),
         // The final board guard exits to the expensive proof suffix,
@@ -951,7 +1107,7 @@ fn clock_short_witnesses_110_before_scanning_the_prefixes() {
     let prefix = &COMPILER[..start];
     let source = format!(
         "{prefix}fn main | out : buf >out out 16128 18446744073709551252 \
-         9223372036854775458 clock_slots append_word drop \
+         9223372036854775458 0 clock_slots append_word drop \
          `program.rs` out save `program.nodes` buf save 0 ;",
     );
     let test = Meter::parse(&source);
@@ -1004,6 +1160,10 @@ fn clock_slots_include_only_visited_subtractions_at_full_width() {
         (u64::MAX, 1),
         (1, u64::MAX),
         (1 << 63, (1 << 63) - 1),
+        (9_223_372_036_854_775_814, 9_223_372_036_854_775_809),
+        (9_223_372_036_854_775_874, 9_223_372_036_854_775_809),
+        ((1 << 63) + 3, (1 << 63) + 7),
+        (u64::MAX - 3, u64::MAX),
     ] {
         let (mut x, mut y, mut steps) = (a, b, 0);
         let mut suffix = String::new();

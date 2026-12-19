@@ -438,7 +438,7 @@ fn clock_mixed sel a b prefix stop twice top | n d joined zero rise fall both :
 ;
 # The restored trial for prefix p is p mod (2*b). When b has
 # bit 63 set, all prefixes are smaller than that modulus.
-fn clock_slots sel a b | low twice n c kept changed missing mask flip
+fn clock_slots sel a b position | low twice n c kept changed missing mask flip
     prefix top gap second stop digit :
   b 0 b minus meet >low
   a 1 shr >prefix
@@ -461,31 +461,34 @@ fn clock_slots sel a b | low twice n c kept changed missing mask flip
   # Only proper prefixes remain. They are below 2^63, so a
   # modulus of MAX is equivalent to 2*b when doubling overflows.
   b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
-  # Prefix 1 always contributes 100 for a positive dividend
-  # and an even divisor. Shorter prefixes cannot borrow below low.
-  low 1 eq not if
-    a if sel 4096 or >sel end
-    # With an even divisor an even proper prefix has 000 at bit 0.
-    # Only an all-one sequence of 63 prefix bits has no even prefix.
-    prefix 9223372036854775807 eq not if sel 256 or >sel end
-  end
-  # The shortest proper prefix reaching low lies in [low, 2*low).
-  # It is unreduced and its bit at low matches the divisor's first one.
-  prefix low lt not if sel 16384 or >sel end
-  # A proper prefix below low exists unless a has bit 63 and b
-  # is odd. Its columns from low onward match the trial 0-b.
-  a 63 shr not low 1 eq not or if
-    sel 1024 or >sel
-    b low eq not if sel 2048 or >sel end
-    b b 1 minus or 18446744073709551615 eq not if sel 512 or >sel end
-    low 2 lt not if
-      low 2 eq not a 63 shr not or if sel 256 or >sel end
-    end
+  1 position lt if
+    # The final trials and the first two complete pairs, together with
+    # the current non-power-of-two divisor, witness all five easy slots.
+    sel 20224 or >sel
+    low 1 eq not if sel 4096 or >sel end
   else
-    # A full-width dividend's last proper prefix is one.
-    # Its borrow starts at the second divisor one, if any.
-    sel 20224 meet 20224 eq not if
-      sel 1 b 1 b minus 8 div_used >sel
+    # Prefix 1 supplies 100 for a positive dividend and an even divisor.
+    low 1 eq not if
+      a if sel 4096 or >sel end
+      # An even proper prefix has 000 at bit 0 for an even divisor.
+      prefix 9223372036854775807 eq not if sel 256 or >sel end
+    end
+    # The shortest proper prefix reaching low lies in [low, 2*low).
+    prefix low lt not if sel 16384 or >sel end
+    # A proper prefix below low exists unless a has bit 63 and b is odd.
+    # Its columns from low onward match the trial 0-b.
+    a 63 shr not low 1 eq not or if
+      sel 1024 or >sel
+      sel 2048 or >sel
+      b b 1 minus or 18446744073709551615 eq not if sel 512 or >sel end
+      low 2 lt not if
+        low 2 eq not a 63 shr not or if sel 256 or >sel end
+      end
+    else
+      # A full-width dividend's last proper prefix is one.
+      sel 20224 meet 20224 eq not if
+        sel 1 b 1 b minus 8 div_used >sel
+      end
     end
   end
   sel 65280 meet 65280 eq if sel return end
@@ -604,14 +607,18 @@ fn clock_slots sel a b | low twice n c kept changed missing mask flip
     end
   else
     sel 20224 meet 20224 eq not if
+      # After two complete pairs, the current pair and prior trials
+      # supply the five easy slots whenever a mixed scan is possible.
+      1 position lt if `late mixed clock scan` fail end
       sel a b prefix stop twice top clock_mixed return
     end
     loop
       prefix stop lt if break end
       prefix twice rem >n
       n b minus >c
-      kept n c meet or >kept
-      changed n c or c xor or >changed
+      n c meet >mask
+      kept mask or >kept
+      changed n mask xor or >changed
       prefix 1 shr >prefix
     end
     sel b kept changed clock_ones >sel
@@ -671,7 +678,7 @@ fn clock_hard sel a b | twice p n d kept changed low second gap adjacent :
 # The caller has counted every division. For 6..27 divisions the
 # first five ordered pairs supply the five easy slots. For shorter
 # chains inspect all eight. Visit final trials before proper prefixes.
-fn clock_trials x y count | a b r n d sel :
+fn clock_trials x y count | a b r n d sel position :
   count 6 lt not if 20224 >sel end
   x >a y >b
   loop
@@ -689,7 +696,8 @@ fn clock_trials x y count | a b r n d sel :
   loop
     y not if break end
     count 6 lt if
-      sel x y clock_slots >sel
+      sel x y position clock_slots >sel
+      position 1 plus >position
     else
       sel x y clock_hard >sel
     end
