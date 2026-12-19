@@ -89,10 +89,18 @@ impl<'a> Meter<'a> {
         &self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>,
         branch: impl Fn(usize) -> Option<bool>,
     ) -> u64 {
+        self.path_cost_with_closing(name, loops, calls, &BTreeMap::new(), branch)
+    }
+
+    fn path_cost_with_closing(
+        &self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>,
+        closing: &BTreeMap<usize, usize>, branch: impl Fn(usize) -> Option<bool>,
+    ) -> u64 {
         let f = &self.functions[self.indices[name]];
         let mut suffix = vec![0u64; f.code.len() + 1];
         let mut limits = loops.iter().rev();
         let mut active = None;
+        let mut final_guard = None;
         let mut pc = f.code.len();
         while pc > 0 {
             pc -= 1;
@@ -101,6 +109,7 @@ impl<'a> Meter<'a> {
             suffix[pc] = match kind {
                 Kind::Return | Kind::Finish => 0,
                 Kind::Break(dst) | Kind::Else(dst) => suffix[dst],
+                Kind::If(_) if final_guard == Some(pc) => 1 + next,
                 Kind::If(dst) => 1 + match branch(pc) {
                     Some(true) => next,
                     Some(false) => suffix[dst],
@@ -112,6 +121,7 @@ impl<'a> Meter<'a> {
                     let visits = *limits.next().expect("missing loop bound");
                     assert!(visits > 0);
                     active = Some((start, pc, visits));
+                    final_guard = closing.get(&start).copied();
                     // Keep even a partial visit that faults before
                     // reaching this edge. Only a new visit is excluded.
                     0
@@ -120,6 +130,7 @@ impl<'a> Meter<'a> {
                 _ => next + instruction_ticks(kind, calls),
             };
             if kind == Kind::Loop {
+                final_guard = None;
                 let (start, end, visits) = active.take().expect("missing loop end");
                 assert_eq!(pc, start);
                 if visits > 1 {
@@ -131,6 +142,59 @@ impl<'a> Meter<'a> {
         }
         assert!(active.is_none() && limits.next().is_none());
         f.args as u64 + suffix[0]
+    }
+
+    fn prefix_scan_cost(
+        &self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>,
+        branch: impl Fn(usize) -> Option<bool>,
+    ) -> u64 {
+        let f = &self.functions[self.indices[name]];
+        let op = |name| Kind::Op(PRIMITIVES.iter().position(|p| p.0 == name).unwrap());
+        let kind = |pc: usize| f.code[pc].kind;
+        let mut prefix = None;
+        let mut writes = Vec::new();
+        let mut closing = BTreeMap::new();
+        for (end, ins) in f.code.iter().enumerate() {
+            let Kind::End(Some(start)) = ins.kind else { continue };
+            let Kind::Local(Local::Get(local)) = kind(start + 1) else {
+                panic!("prefix scan must test its prefix at entry");
+            };
+            assert!(prefix.is_none_or(|prior| prior == local));
+            prefix = Some(local);
+            let guard = if kind(start + 2) == Kind::Call(self.indices["not"]) {
+                start + 3
+            } else {
+                assert!(matches!(kind(start + 2), Kind::Local(Local::Get(_))));
+                assert_eq!(kind(start + 3), op("lt"));
+                start + 4
+            };
+            assert_eq!(kind(guard), Kind::If(guard + 3));
+            assert_eq!(kind(guard + 1), Kind::Break(end + 1));
+            assert_eq!(kind(guard + 2), Kind::End(None));
+            let get = Kind::Local(Local::Get(local));
+            let set = Kind::Local(Local::Set(local));
+            assert_eq!(
+                std::array::from_fn::<_, 4, _>(|i| kind(end - 4 + i)),
+                [get, Kind::Local(Local::Push(1)), op("shr"), set],
+                "prefix scan must halve its prefix on each back edge",
+            );
+            writes.push(end - 1);
+            closing.insert(start, guard);
+        }
+        let local = prefix.expect("missing prefix scan");
+        let set = Kind::Local(Local::Set(local));
+        let mut setters = f.code.iter().enumerate().filter_map(|(i, ins)| (ins.kind == set).then_some(i));
+        if name == "clock_slots" {
+            let init = setters.next().expect("missing proper-prefix initialization");
+            assert_eq!(
+                std::array::from_fn::<_, 3, _>(|i| kind(init - 3 + i)),
+                [Kind::Local(Local::Get(1)), Kind::Local(Local::Push(1)), op("shr")],
+            );
+        } else {
+            assert_eq!(local, 3, "mixed scan must start with its prefix argument");
+        }
+        assert!(setters.eq(writes), "prefix scan must preserve the halving sequence");
+        self.path_cost_with_closing(name, loops, calls, &closing, branch)
     }
 
     // The final visit to a row loop stops at its leading break. Charge
@@ -408,6 +472,11 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
     assert!(matches!(kind(limit + 4), Kind::Text { .. }));
     assert_eq!(kind(limit + 5), op("fail"));
     assert_eq!(kind(limit + 6), Kind::End(None));
+    assert_eq!(
+        std::array::from_fn::<_, 7, _>(|i| kind(mixed_site - 7 + i)),
+        [get(0), get(1), get(2), get(13), get(17), get(5), get(14)],
+        "mixed scan must receive the proper prefix and its cutoff",
+    );
     let mut phases = slot_code.code.windows(4).enumerate().filter_map(|(pc, ins)| {
         ([ins[0].kind, ins[1].kind, ins[2].kind] == [count(1), get(3), lt]
             && matches!(ins[3].kind, Kind::If(_))).then_some(pc)
@@ -466,7 +535,10 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
         // high divisors. All later dividends decrease.
         let late_cost: u64 = (2..rounds).map(|position| {
             let width = if position == 2 { 64 } else { 63 };
-            meter.path_cost_on("clock_slots", &[width; 4], &late,
+            // The table scans positive prefixes. Otherwise, a live
+            // hard slot needs a prefix of at least two. The top cutoff
+            // is >= 4 and each surviving gap or second bit is >= 2.
+            meter.prefix_scan_cost("clock_slots", &[width, width - 1, width - 1, width - 1], &late,
                 |pc| (pc == limit + 3 || pc == head + 3).then_some(true))
         }).sum();
         outer(rounds, trials_cost + early_cost + late_cost)
@@ -566,7 +638,7 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
         ("count_board", &[31, 65]),
     ] {
         let cost = match name {
-            "clock_slots" | "clock_mixed" => meter.path_cost(name, loops, &calls),
+            "clock_slots" | "clock_mixed" => meter.prefix_scan_cost(name, loops, &calls, |_| None),
             _ => meter.cost(name, loops, &calls),
         };
         calls.insert(meter.indices[name], cost);
@@ -665,7 +737,8 @@ fn clock_mixed_skips_the_analytic_tail_before_the_first_loop_visit() {
 fn clock_five_and_six_rounds_visit_different_prefix_scans() {
     let compiler = Meter::new();
     let start = compiler.functions.last().unwrap().pos;
-    for (x, y, count) in [(5, 8, 5), (169, 420, 6)] {
+    for (x, y, count) in [(18_446_744_073_709_551_252u64, 9_223_372_036_854_775_458u64, 5),
+                          (169, 420, 6)] {
         let source = format!(
             "{}fn main | out : buf >out out {x} {y} {count} clock_trials append_word drop \
              `program.rs` out save `program.nodes` buf save 0 ;",
@@ -680,6 +753,14 @@ fn clock_five_and_six_rounds_visit_different_prefix_scans() {
             assert_eq!(visited, expected, "{count} rounds in {name}");
         }
     }
+}
+
+#[test]
+#[should_panic(expected = "prefix scan must halve its prefix on each back edge")]
+fn clock_meter_rejects_a_nonhalving_prefix_scan() {
+    let changed = COMPILER.replacen("prefix 1 shr >prefix", "prefix 0 shr >prefix", 1);
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
 }
 
 #[test]
@@ -709,6 +790,12 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
             assert_eq!(after[i] - before[i], 3 * visits[i], "{name}, path {i}");
         }
     }
+    let body = COMPILER.replacen("prefix stop lt if break end\n    prefix twice rem >n",
+        "prefix stop lt if break end\n    0 drop prefix twice rem >n", 1);
+    assert_ne!(body, COMPILER);
+    let after = costs(&Meter::parse(&body));
+    assert_eq!(after[0] - before[0], 3 * 2 * 63);
+    assert_eq!(after[1..], before[1..]);
 }
 
 #[test]
@@ -1122,6 +1209,32 @@ fn clock_hard_matches_restoring_trials_for_each_initial_mask() {
 }
 
 #[test]
+fn clock_short_combines_proved_prefix_runs_without_loop_visits() {
+    let compiler = Meter::new();
+    let start = compiler.functions.last().unwrap().pos;
+    for (initial, a, b, want) in [
+        (24320, 1u64 << 63, (1u64 << 62) + 21, 65280),
+        (24320, 8, 9, 32512),
+        (0, u64::MAX, 3, 18176),
+        (0, 3u64 << 61, 3, 20224),
+        (0, 16, 3, 61184),
+    ] {
+        let source = format!(
+            "{}fn main | out : buf >out out {initial} {a} {b} 0 clock_slots append_word drop \
+             `program.rs` out save `program.nodes` buf save 0 ;",
+            &COMPILER[..start],
+        );
+        let test = Meter::parse(&source);
+        let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
+            .unwrap();
+        assert_eq!(run.files["program.rs"], format!(" {want}").as_bytes(), "{a} / {b}");
+        assert!(test.functions[test.indices["clock_slots"]].code.iter()
+            .filter(|ins| ins.kind == Kind::Loop)
+            .all(|ins| !run.stats.loop_visits.contains_key(&ins.pos)), "{a} / {b}");
+    }
+}
+
+#[test]
 fn clock_short_witnesses_110_before_scanning_the_prefixes() {
     let compiler = Meter::new();
     let start = compiler.functions.last().unwrap().pos;
@@ -1189,6 +1302,8 @@ fn clock_slots_include_only_visited_subtractions_at_full_width() {
         (u64::MAX - 2, u64::MAX - 2),
         (u64::MAX, 3),
         (0, 3),
+        (24, 9),
+        (3u64 << 61, 3),
         (4, 3),
         (6, 3),
         (8, 3),

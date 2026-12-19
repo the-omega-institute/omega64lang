@@ -448,10 +448,29 @@ fn clock_slots sel a b position | low twice n c kept changed missing mask flip
   # packed bytes, from low to high after the padding byte, are
   # 0e 46 86 41 2d 65 in subtraction slot order.
   b 3 eq if
-    loop
-      prefix not if break end
-      sel 28478732096638464 prefix 6 rem 3 shl shr 65280 meet or >sel
-      prefix 1 shr >prefix
+    prefix 0 prefix minus meet >c
+    prefix prefix c plus meet if
+      loop
+        prefix not if break end
+        sel 28478732096638464 prefix 6 rem 3 shl shr 65280 meet or >sel
+        prefix 1 shr >prefix
+      end
+    else
+      # A contiguous run of ones first shifts through low zeros,
+      # then loses one high digit at each step. The unshifted
+      # odd runs visit 1 and, starting at length two, 3 modulo 6.
+      prefix if sel 17920 or >sel end
+      prefix c eq not if sel 16640 or >sel end
+      1 c lt if
+        # For positive offsets the residue stays zero, or visits
+        # 2 at offset one and 4 at offset two.
+        prefix 6 rem if
+          sel 34304 or >sel
+          2 c lt if sel 11520 or >sel end
+        else
+          sel 3584 or >sel
+        end
+      end
     end
     a 63 shr not if sel 3584 or >sel end
     sel return
@@ -525,11 +544,24 @@ fn clock_slots sel a b position | low twice n c kept changed missing mask flip
   # one can reach the first divisor zero.
   prefix twice lt sel 20224 meet 20224 eq meet if
     prefix 0 prefix minus meet >c
-    low c lt not prefix prefix c plus meet not meet if
-      b low plus >gap
-      gap 0 gap minus meet >gap
-      gap if prefix gap lt not if sel 4096 or >sel end end
-      sel return
+    prefix prefix c plus meet not if
+      low c lt not if
+        b low plus >gap
+        gap 0 gap minus meet >gap
+        gap if prefix gap lt not if sel 4096 or >sel end end
+        sel return
+      end
+      sel 4096 meet if
+        # Above the run's lowest bit the widest prefix minimizes
+        # the lower digits at each trial one. At or below that bit,
+        # shift the lowest one into the column to make those digits zero.
+        prefix b minus >n
+        prefix b xor n xor prefix meet >mask
+        c 1 shl 1 minus low 1 shl 1 minus xor mask or >mask
+        mask b meet if sel 32768 or >sel end
+        mask b or b xor if sel 8192 or >sel end
+        sel return
+      end
     end
   end
   low >stop
