@@ -190,7 +190,8 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("div_board", &[21]),
         ("dictionary", &[65]),
         ("long_div", &[65,65,65]),
-        ("clock_board", &[93,65,65]),
+        ("clock_width", &[]),
+        ("clock_board", &[93, 65, 65]),
         ("crt_board", &[3,65]),
         ("lane_board", &[7,7,65]),
         ("component_board", &[5,17,65]),
@@ -500,6 +501,24 @@ fn division_columns_keep_quotient_halves_and_remainder_product() {
         (6, "row6op30ref0x18446744073709551615y1z0", division_columns(u64::MAX, 1, false, true)),
         (7, "row7op11ref0x18446744073709551615y18446744073709551615z0", division_columns(u64::MAX, u64::MAX, true, true)),
         (8, "row8op12ref0x18446744073709551615y18446744073709551615z0", division_columns(u64::MAX, u64::MAX, true, false)),
+    ]);
+}
+
+#[test]
+fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
+    let input = concat!(
+        "tick 169 420 0\n",
+        "tick 2 3 0\n",
+        "tick 3 2 0\n",
+        "tick 3 5 0\n",
+        "tick 9223372036854775808 1 0\n",
+    );
+    assert_arithmetic_columns(input, [
+        (0, "row0op14ref0x169y420z0", tick_columns(169, 420, 6)),
+        (1, "row1op14ref0x2y3z0", tick_columns(2, 3, 3)),
+        (2, "row2op14ref0x3y2z0", tick_columns(3, 2, 2)),
+        (3, "row3op14ref0x3y5z0", tick_columns(3, 5, 4)),
+        (4, "row4op14ref0x9223372036854775808y1z0", tick_columns(1 << 63, 1, 1)),
     ]);
 }
 

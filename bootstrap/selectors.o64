@@ -337,31 +337,48 @@ fn long_div op x y goal sound sums pairs out | positive quotient sel k n r d q
   end
   sound sel pairs div_board
 ;
-# Each Euclidean step contributes guard, subtraction and count slots.
-# Remainder restoration needs no extra addition or subtraction.
-fn clock_board a b goal sound sums pairs out | sel k r n d count next flag i c :
+# Width of the positive prefix. A zero word has no positive prefixes.
+fn clock_width a | width part :
+  a not if 0 return end
+  1 >width
+  a 32 shr >part part if part >a width 32 plus >width end
+  a 16 shr >part part if part >a width 16 plus >width end
+  a 8 shr >part part if part >a width 8 plus >width end
+  a 4 shr >part part if part >a width 4 plus >width end
+  a 2 shr >part part if part >a width 2 plus >width end
+  width a 1 shr plus
+;
+fn clock_board a b goal sound sums pairs out | sel k r n d count flag i c :
   b not if `zero divisor` fail end
   loop
     b not if break end
     sel 983040 meet 983040 eq not if sel b guard_set >sel end
-    64 >k 0 >r
-    loop
-      k not if break end
-      # All eight subtraction entries have already been requested.
-      sel 65280 meet 65280 eq if a b rem >r break end
-      k 1 minus >k
-      r 63 shr if `shift overflow` fail end
-      r 1 shl a k sel_bit or >n
-      n b minus >d
-      sel n b d 8 div_used >sel
-      n b lt if n >r else d >r end
+    0 >r
+    sel 65280 meet 65280 eq if
+      a b rem >r
+    else
+      a clock_width >k
+      # With a zero prefix, every removed trial is 0-b and restores zero.
+      k 64 lt if sel 0 b 0 b minus 8 div_used >sel end
+      loop
+        k not if break end
+        sel 65280 meet 65280 eq if a b rem >r break end
+        k 1 minus >k
+        r 63 shr if `shift overflow` fail end
+        r 1 shl a k sel_bit or >n
+        n b minus >d
+        sel n b d 8 div_used >sel
+        n b lt if n >r else d >r end
+      end
     end
-    count 1 plus >next
-    # Adding one uses 010 or 110 at bit zero and only b=0 above it.
-    sel 119 meet 119 eq not if sel count 1 next 0 div_used >sel end
-    next >count b >a r >b
+    count 1 plus >count b >a r >b
   end
   count out eq not if `tick count` fail end
+  # Exact union of the slots for all increments from 0 to count.
+  sel 5 or >sel
+  1 count lt if sel 66 or >sel end
+  2 count lt if sel 16 or >sel end
+  3 count lt if sel 32 or >sel end
   count 1 minus >n
   n 1 xor count xor >c
   loop i 64 eq if break end
