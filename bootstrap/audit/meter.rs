@@ -875,7 +875,7 @@ fn missing_100_widths_cover_restoring_trials() {
 }
 
 // Consider completed ordered calls while 111 is still absent.
-// A and B are the leading ten bits, padded on the right. Once
+// A and B are the leading eleven bits, padded on the right. Once
 // aligned, the dividend prefix is below 2*b. A 111 on its retained
 // bits with borrow starting at a retained column survives truncation:
 // the highest differing lower bit already forces that borrow.
@@ -885,7 +885,7 @@ fn missing_111_drops() -> [usize; 28] {
 }
 
 fn calculate_111_drops() -> [usize; 28] {
-    const BITS: usize = 10;
+    const BITS: usize = 11;
     const ONE: usize = 1 << (BITS - 1);
     let mut pairs = Vec::new();
     let mut from = vec![Vec::new(); 2 * ONE];
@@ -947,12 +947,31 @@ fn missing_111_drops_cover_unnormalized_trials() {
                 }) { break; }
                 (a, b) = (b, a % b);
                 steps += 1;
+                assert!(width(a) > width(b), "{x}/{y} at {steps}");
                 assert!(width(x) + width(y) >= lower[steps] + width(a) + width(b), "{x}/{y}");
             }
             longest = longest.max(steps);
         }
     }
     assert!(longest >= 4);
+}
+
+#[test]
+fn clock_missing_111_requires_the_entire_trial_sequence() {
+    let width = |x: u64| 64 - x.leading_zeros();
+    for (x, y, expected) in [
+        (255, 8191, None), // initial inversion
+        (3, 2, None),
+        (u64::MAX, 1 << 63, None),
+        (29, 5, Some(1)), // reduction at shift 1 supplies the missing slot
+    ] {
+        let mut first = None;
+        let r = restore(&mut ColumnUses::default(), x, y, |k, _, row| {
+            if row.inputs.contains(&[1, 1, 1]) { first.get_or_insert(k); }
+        });
+        assert_eq!(first, expected, "{x}/{y}");
+        assert_eq!(width(r) < width(y), first.is_none(), "{x}/{y}");
+    }
 }
 
 fn completed_without_100_or_111(position: usize, a: usize, b: usize, c: usize) -> bool {
@@ -1091,6 +1110,12 @@ fn clock_hard_scan_costs(
                     // inputs and an initial inversion.
                     let rem_cap = if position == 1 { if a == WIDTH { b } else { b.min(63) } }
                         else { b.min(a - 1) };
+                    // While 111 stays absent, each restored remainder
+                    // is below the divisor's highest bit H. Inductively
+                    // the trial is below 2H, and [H, divisor) would
+                    // borrow into the shared top bit, witnessing 111.
+                    // Apply this only to successors, even on inversion.
+                    let rem_cap = if missing_111 { rem_cap.min(b - 1) } else { rem_cap };
                     for c in 1..=rem_cap {
                         let (next_unknown, next_known) = &mut next[b][c];
                         let fits_both = completed_without_100_or_111(position, a, b, c);
@@ -1472,7 +1497,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
         ("clock_trials", [1, 1, 1, 0]),
         // The final board guard exits to the expensive proof suffix,
         // so the maximum path never adds a write on that visit.
-        ("append_word", [3, 5, 27, 92]),
+        ("append_word", [3, 5, 26, 92]),
     ] {
         let mut extra = COMPILER.to_owned();
         extra.insert_str(meter.functions[meter.indices[name]].code[0].pos, "0 drop ");
@@ -1495,7 +1520,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     assert!(after[1] > before[1]);
     // Marginal charge on the maximizing path. An individual path
     // can perform more reductions while taking fewer ordinary scans.
-    assert_eq!(after[2] - before[2], 3 * 48);
+    assert_eq!(after[2] - before[2], 3 * 39);
     assert_eq!([after[0], after[3]], [before[0], before[3]]);
 
     let charged = COMPILER.replace("b mask meet >part", "0 drop b mask meet >part");
