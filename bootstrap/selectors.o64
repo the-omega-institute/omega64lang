@@ -418,16 +418,19 @@ fn clock_mixed sel a b prefix stop twice top | n d retained zero fall both :
   b 63 shr b 1 meet meet b 2 meet not meet if
     prefix prefix 1 shr or 9223372036854775807 eq not if sel 512 or >sel end
   end
+  18446744073709551615 >zero
   loop
     prefix stop lt if break end
     prefix twice rem >n
     n b minus >d
-    zero n d or 18446744073709551615 xor or >zero
+    zero n d or meet >zero
     n d meet >retained
     fall n retained xor or >fall
     both retained or >both
     prefix 1 shr >prefix
   end
+  # The complement is the union of the trial-zero, difference-zero columns.
+  zero 18446744073709551615 xor >zero
   # Split the remaining (trial, difference) classes by the fixed divisor.
   # The borrow digit is trial xor difference xor divisor.
   zero b or b xor if sel 256 or >sel end
@@ -688,7 +691,7 @@ fn clock_slots sel a b position | low twice n c kept changed missing mask flip
 # or 111. Accumulate those columns for the fixed divisor. A proper
 # prefix fits in 63 bits even if doubling b is unrepresentable.
 fn clock_hard sel a b | twice p n d kept changed low second gap adjacent
-    wide_stop lane_b pair pair_kept pair_changed :
+    wide_stop lane_b pair pair_kept :
   b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
   b 0 b minus meet >low
   # For even b, prefix 1 gives 100. Below low, a trial one
@@ -717,12 +720,6 @@ fn clock_hard sel a b | twice p n d kept changed low second gap adjacent
       b b 1 shl meet >adjacent
       adjacent if gap adjacent 0 adjacent minus meet lt not if 65280 return end end
     end
-    loop
-      p second lt if sel return end
-      p twice rem >n
-      n b meet n b minus meet if 65280 return end
-      p 1 shr >p
-    end
   end
   # A proper prefix needs reduction only while p >= 2*b.
   # Afterwards the remaining prefixes are already trial words.
@@ -734,13 +731,23 @@ fn clock_hard sel a b | twice p n d kept changed low second gap adjacent
     changed n d or d xor or >changed
     p 1 shr >p
   end
+  # After reduction, the remaining trials are p, p>>1, ... . Let
+  # gap be the first zero above b's lowest one. A 101 is possible
+  # exactly when p reaches gap and its bits from low to the top
+  # are not all ones. Align the first one above a zero with gap,
+  # or align the top one if the zero lies below gap.
+  b low plus >gap
+  gap 0 gap minus meet >gap
+  gap if p gap lt not if
+    p p low plus meet low lt not if sel 8192 or >sel end
+  end end
+  sel 8192 or 65280 eq if sel b kept changed clock_ones return end
   low >wide_stop
   low 2147483648 lt if 2147483648 >wide_stop end
   loop
     p wide_stop lt if break end
     p b minus >d
     kept p d meet or >kept
-    changed p d or d xor or >changed
     p 1 shr >p
   end
   p low lt if sel b kept changed clock_ones return end
@@ -753,26 +760,33 @@ fn clock_hard sel a b | twice p n d kept changed low second gap adjacent
     p p 1 shr 32 shl or >pair
     pair 9223372039002259456 or lane_b minus pair meet >d
     pair_kept d or >pair_kept
-    pair_changed pair d xor or >pair_changed
     # A second prefix below low contributes only the already known
     # 100 for even b. For odd b that second prefix is zero.
     p 2 shr >p
   end
   kept pair_kept 2147483647 meet pair_kept 32 shr or or >kept
-  changed pair_changed 2147483647 meet pair_changed 32 shr or or >changed
   sel b kept changed clock_ones
 ;
-# The caller has counted every division. For 6..27 divisions the
-# first five ordered pairs supply the five easy slots. For shorter
-# chains inspect all eight. Visit final trials before proper prefixes.
+# Four or more divisions supply the five easy slots, with one
+# four-division exception. Visit final trials before proper prefixes.
 fn clock_trials x y count | a b r n d sel position :
-  count 6 lt not if 20224 >sel end
+  count 5 lt not if 20224 >sel else
+    count 4 eq if
+      # A zero prefix witnesses 011 for any divisor with two
+      # ones. The exceptional chain starts with two full-width
+      # dividends and divisors 2^63+1 and 2^62+1. Neither has
+      # this witness and the last two divisors are powers of two.
+      # Leave 011 clear and collect the hard slots as usual.
+      y 9223372036854775809 eq x y minus 4611686018427387905 eq meet
+      if 18176 >sel else 20224 >sel end
+    end
+  end
   x >a y >b
   loop
     b not if break end
     a 1 shr b rem 1 shl a 1 meet or >n
     n b minus >d
-    count 6 lt if
+    count 4 lt if
       sel n b d 8 div_used >sel
     else
       sel b n d meet n d or d xor clock_ones >sel
@@ -782,7 +796,7 @@ fn clock_trials x y count | a b r n d sel position :
   end
   loop
     y not if break end
-    count 6 lt if
+    count 4 lt if
       sel x y position clock_slots >sel
       position 1 plus >position
     else
