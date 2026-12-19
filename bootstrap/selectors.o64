@@ -723,12 +723,21 @@ fn clock_hard sel a b | twice p n d kept changed low second gap adjacent :
       p 1 shr >p
     end
   end
+  # A proper prefix needs reduction only while p >= 2*b.
+  # Afterwards the remaining prefixes are already trial words.
   loop
-    p low lt if break end
+    p twice lt if break end
     p twice rem >n
     n b minus >d
     kept n d meet or >kept
     changed n d or d xor or >changed
+    p 1 shr >p
+  end
+  loop
+    p low lt if break end
+    p b minus >d
+    kept p d meet or >kept
+    changed p d or d xor or >changed
     p 1 shr >p
   end
   sel b kept changed clock_ones

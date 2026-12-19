@@ -148,12 +148,18 @@ impl<'a> Meter<'a> {
         &self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>,
         branch: impl Fn(usize) -> Option<bool>,
     ) -> u64 {
+        let closing = self.prefix_loops(name).into_iter().map(|(start, guard, _)| (start, guard))
+            .collect();
+        self.path_cost_with_closing(name, loops, calls, &closing, branch)
+    }
+
+    fn prefix_loops(&self, name: &str) -> Vec<(usize, usize, usize)> {
         let f = &self.functions[self.indices[name]];
         let op = |name| Kind::Op(PRIMITIVES.iter().position(|p| p.0 == name).unwrap());
         let kind = |pc: usize| f.code[pc].kind;
         let mut prefix = None;
         let mut writes = Vec::new();
-        let mut closing = BTreeMap::new();
+        let mut loops = Vec::new();
         for (end, ins) in f.code.iter().enumerate() {
             let Kind::End(Some(start)) = ins.kind else { continue };
             let Kind::Local(Local::Get(local)) = kind(start + 1) else {
@@ -168,9 +174,15 @@ impl<'a> Meter<'a> {
                 assert_eq!(kind(start + 3), op("lt"));
                 start + 4
             };
-            assert_eq!(kind(guard), Kind::If(guard + 3));
-            assert_eq!(kind(guard + 1), Kind::Break(end + 1));
-            assert_eq!(kind(guard + 2), Kind::End(None));
+            if kind(guard + 1) == Kind::Break(end + 1) {
+                assert_eq!(kind(guard), Kind::If(guard + 3));
+                assert_eq!(kind(guard + 2), Kind::End(None));
+            } else {
+                assert_eq!(kind(guard), Kind::If(guard + 4));
+                assert_eq!(kind(guard + 1), Kind::Local(Local::Get(0)));
+                assert_eq!(kind(guard + 2), Kind::Return);
+                assert_eq!(kind(guard + 3), Kind::End(None));
+            }
             let get = Kind::Local(Local::Get(local));
             let set = Kind::Local(Local::Set(local));
             assert_eq!(
@@ -179,12 +191,12 @@ impl<'a> Meter<'a> {
                 "prefix scan must halve its prefix on each back edge",
             );
             writes.push(end - 1);
-            closing.insert(start, guard);
+            loops.push((start, guard, end));
         }
         let local = prefix.expect("missing prefix scan");
         let set = Kind::Local(Local::Set(local));
         let mut setters = f.code.iter().enumerate().filter_map(|(i, ins)| (ins.kind == set).then_some(i));
-        if name == "clock_slots" {
+        if name != "clock_mixed" {
             let init = setters.next().expect("missing proper-prefix initialization");
             assert_eq!(
                 std::array::from_fn::<_, 3, _>(|i| kind(init - 3 + i)),
@@ -194,7 +206,7 @@ impl<'a> Meter<'a> {
             assert_eq!(local, 3, "mixed scan must start with its prefix argument");
         }
         assert!(setters.eq(writes), "prefix scan must preserve the halving sequence");
-        self.path_cost_with_closing(name, loops, calls, &closing, branch)
+        loops
     }
 
     // The final visit to a row loop stops at its leading break. Charge
@@ -423,7 +435,7 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
         let mut board_calls = calls.clone();
         board_calls.insert(trials, charge);
         meter.path_cost_on("clock_board", &[rounds + 1], &board_calls, |pc|
-            (rounds <= 5 && pc == short_guard).then_some(rounds < 3))
+            (rounds < 28 && pc == short_guard).then_some(rounds < 3))
     };
     let saturated = outer(92, 0);
     assert_eq!(scan.args, 3);
@@ -544,20 +556,61 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
         outer(rounds, trials_cost + early_cost + late_cost)
     }).max().unwrap();
 
-    // The sixth division guarantees 000..011 and 110. Only the three
-    // hard slots can still be absent. A proper prefix starts at X_i >> 1
-    // and halves each visit. Its width bound includes the closing guard.
+    // The sixth division guarantees 000..011 and 110. The prefix scan
+    // either returns from its singleton loop or takes the two phases
+    // of the general loop. The phases share the same shrinking prefix.
+    assert_eq!(
+        std::array::from_fn::<_, 3, _>(|i| scan_kind(narrow - 3 + i)),
+        [get(8), get(0), get(1)],
+        "medium prefix scan must receive the current Euclidean pair",
+    );
+    let hard_code = &meter.functions[hard].code;
+    let hard_loops = meter.prefix_loops("clock_hard");
+    let [(single, _, _), (reduced, _, _), (unreduced, _, _)] = hard_loops.as_slice()
+        else { panic!("expected one singleton and two general prefix loops") };
+    assert_eq!(
+        [*single, *reduced, *unreduced].map(|pc| hard_code[pc + 2].kind),
+        [get(10), get(3), get(9)],
+        "medium reduction must stop at twice the divisor",
+    );
+    assert!(meter.tokens("clock_hard").contains(
+        "b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end b 0 b minus meet >low"
+    ), "medium cutoffs must be the doubled divisor and its lowest one");
+    assert_eq!(hard_code.iter().filter(|ins| ins.kind == set(3)).count(), 2);
+    assert_eq!(hard_code.iter().filter(|ins| ins.kind == set(9)).count(), 1);
+    // The zero-body path pays every applicable guard, helper, and
+    // early exit. A body is acyclic, so its cost is at most the sum of
+    // its instructions, including the return on the singleton path.
+    let overhead = meter.prefix_scan_cost("clock_hard", &[1; 3], calls, |_| None);
+    let body_rates: Vec<_> = hard_loops.iter().map(|&(start, _, end)| {
+        hard_code[start..end].iter().map(|ins| match ins.kind {
+            Kind::Loop | Kind::If(_) => 1,
+            Kind::Return | Kind::Break(_) | Kind::Else(_) | Kind::End(None) => 0,
+            kind => instruction_ticks(kind, calls),
+        }).sum::<u64>()
+    }).collect();
+    let ordinary_rate = body_rates[0].max(body_rates[2]);
+    let reduction_extra = body_rates[1].saturating_sub(ordinary_rate);
+
     let mut direct = calls.clone();
     direct.insert(slots, 0);
     direct.insert(hard, 0);
     direct.insert(div_used, 0);
-    let widths = std::iter::once(64).chain((0..26).map(|i| 64.min(82 - 3 * i)));
-    let mut cost = meter.path_cost_on("clock_trials", &[28, 28], &direct,
-        |pc| (pc == prefix_dispatch).then_some(false));
-    for width in widths {
-        cost += meter.path_cost("clock_hard", &[width, width], calls);
-    }
-    let medium = outer(27, cost);
+    let medium = (6..=27).map(|rounds| {
+        let traversal = meter.path_cost_on("clock_trials", &[rounds + 1; 2], &direct,
+            |pc| (pc == prefix_dispatch || pc == final_dispatch).then_some(false));
+        // Reserve the first pair for a possible inversion. Afterwards
+        // x_i >= x_(i+1) + x_(i+2) > 2*x_(i+2) while both pairs exist.
+        let prefix_bodies = 63 + (0..rounds - 1).map(|i| (64 - i / 2).min(82 - 3*i) - 1)
+            .sum::<u64>();
+        // A reduced prefix at shift k >= 1 implies q >= 2^(k+1).
+        // Thus r_i <= max(0, width(x_i) - width(x_(i+1)) - 1).
+        // The width drops telescope, and each disjoint pair of ordered
+        // rounds consumes at least one drop outside the reduction bodies.
+        let reduction_bodies = 63 - (rounds - 1) / 2;
+        outer(rounds, traversal + rounds * overhead + prefix_bodies * ordinary_rate
+            + reduction_bodies * reduction_extra)
+    }).max().unwrap();
     println!("clock_board by rounds 1..5 {short}, 6..27 {medium}, 28..92 {saturated}");
     [short, medium, saturated]
 }
@@ -764,6 +817,15 @@ fn clock_meter_rejects_a_nonhalving_prefix_scan() {
 }
 
 #[test]
+#[should_panic(expected = "medium reduction must stop at twice the divisor")]
+fn clock_meter_rejects_an_unbounded_reduction_phase() {
+    let changed = COMPILER.replace("p twice lt if break end\n    p twice rem >n",
+        "p low lt if break end\n    p twice rem >n");
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
+}
+
+#[test]
 fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     let meter = Meter::new();
     let costs = |m: &Meter| {
@@ -796,6 +858,13 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     let after = costs(&Meter::parse(&body));
     assert_eq!(after[0] - before[0], 3 * 2 * 63);
     assert_eq!(after[1..], before[1..]);
+
+    let reduced = COMPILER.replace("p twice lt if break end\n    p twice rem >n",
+        "p twice lt if break end\n    0 drop p twice rem >n");
+    assert_ne!(reduced, COMPILER);
+    let after = costs(&Meter::parse(&reduced));
+    assert_eq!(after[1] - before[1], 3 * 50);
+    assert_eq!([after[0], after[2]], [before[0], before[2]]);
 }
 
 #[test]
@@ -1157,6 +1226,7 @@ fn division_columns_keep_quotient_halves_and_remainder_product() {
 fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
     let input = concat!(
         "tick 169 420 0\n",
+        "tick 18446744073709551583 27 0\n",
         "tick 2 3 0\n",
         "tick 3 2 0\n",
         "tick 3 5 0\n",
@@ -1164,10 +1234,11 @@ fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
     );
     assert_arithmetic_columns(input, [
         (0, "row0op14ref0x169y420z0", tick_columns(169, 420, 6)),
-        (1, "row1op14ref0x2y3z0", tick_columns(2, 3, 3)),
-        (2, "row2op14ref0x3y2z0", tick_columns(3, 2, 2)),
-        (3, "row3op14ref0x3y5z0", tick_columns(3, 5, 4)),
-        (4, "row4op14ref0x9223372036854775808y1z0", tick_columns(1 << 63, 1, 1)),
+        (1, "row1op14ref0x18446744073709551583y27z0", tick_columns(u64::MAX - 32, 27, 6)),
+        (2, "row2op14ref0x2y3z0", tick_columns(2, 3, 3)),
+        (3, "row3op14ref0x3y2z0", tick_columns(3, 2, 2)),
+        (4, "row4op14ref0x3y5z0", tick_columns(3, 5, 4)),
+        (5, "row5op14ref0x9223372036854775808y1z0", tick_columns(1 << 63, 1, 1)),
     ]);
 }
 
