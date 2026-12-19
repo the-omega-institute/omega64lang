@@ -734,6 +734,19 @@ fn clock_111 p b | edges zeros near tails head start mask part :
   end
   0
 ;
+# With just 111 outstanding, reduction needs a single intersection.
+fn clock_last a b | p twice n :
+  a 1 shr >p
+  b 63 shr if p b clock_111 return end
+  b 1 shl >twice
+  loop
+    p twice lt if break end
+    p twice rem >n
+    n b meet n b minus meet if 32768 return end
+    p 1 shr >p
+  end
+  p b clock_111
+;
 # Once 100 is the only missing slot, look for any trial one at a
 # divisor zero where the difference is also one.
 fn clock_100 a b | p n twice gap mask limit pair lane_b lane_mask
@@ -797,6 +810,7 @@ fn clock_100 a b | p n twice gap mask limit pair lane_b lane_mask
 fn clock_hard sel a b | twice p n d kept changed low gap
     wide_stop lane_b pair pair_kept stop :
   sel 61184 eq if sel a b clock_100 or return end
+  sel 32512 eq if sel a b clock_last or return end
   b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
   b 0 b minus meet >low
   # For even b, prefix 1 gives 100. Below low, a trial one
