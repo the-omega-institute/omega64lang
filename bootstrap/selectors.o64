@@ -379,65 +379,192 @@ fn increments sel count | :
 ;
 # The restored trial for prefix p is p mod (2*b). When b has
 # bit 63 set, all prefixes are smaller than that modulus.
-fn clock_slots sel a b | low twice n c p0 p1 p4 p5 missing mask flip :
+fn clock_slots sel a b | low twice n c p0 p1 p4 p5 missing mask flip
+    prefix top gap second stop digit :
   b 0 b minus meet >low
+  a 1 shr >prefix
+  # With one divisor bit, reduction keeps just the low digits
+  # through that bit. No borrow enters it. Above it the borrow
+  # is one exactly when that digit in the trial was zero.
+  b low eq if
+    low 1 eq if
+      prefix if sel 16640 or >sel end
+      a 18446744073709551615 eq not if sel 1536 or >sel end
+    else
+      sel 1024 or >sel
+      prefix if sel 4096 or >sel end
+      low 2 eq not a 18446744073709551615 eq not or if sel 256 or >sel end
+      prefix low lt not if sel 16640 or >sel end
+      low 63 shr not if sel 512 or >sel end
+    end
+    sel return
+  end
   # Only proper prefixes remain. They are below 2^63, so a
   # modulus of MAX is equivalent to 2*b when doubling overflows.
   b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
   # Prefix 1 always contributes 100 for a positive dividend
   # and an even divisor. Shorter prefixes cannot borrow below low.
   low 1 eq not if a if sel 4096 or >sel end end
+  # A proper prefix below low exists unless a has bit 63 and b
+  # is odd. Its columns from low onward match the trial 0-b.
+  a 63 shr not low 1 eq not or if
+    sel 1024 or >sel
+    b low eq not if sel 2048 or >sel end
+    b b 1 minus or 18446744073709551615 eq not if sel 512 or >sel end
+    low 2 lt not if
+      low 2 eq not a 63 shr not or if sel 256 or >sel end
+    end
+  else
+    # A full-width dividend's last proper prefix is one.
+    # Its borrow starts at the second divisor one, if any.
+    sel 20224 meet 20224 eq not if
+      sel 1 b 1 b minus 8 div_used >sel
+    end
+  end
   sel 65280 meet 65280 eq if sel return end
+  # If every nonzero prefix is an unreduced low run of ones,
+  # the widest one covers all trial ones. The shortest covers
+  # every possible borrow at a trial zero. For column j within
+  # the run, a prefix of length j leaves a zero with no borrow.
+  prefix twice lt prefix prefix 1 plus meet not meet prefix 0 eq not meet if
+    sel prefix b prefix b minus 8 div_used >sel
+    sel 1 b 1 b minus 8 div_used >sel
+    prefix 1 shl >mask
+    mask b meet if sel 1024 or >sel end
+    mask b or b xor if sel 256 or >sel end
+    sel return
+  end
+  # An unreduced run of trial ones starting no higher than low
+  # cannot borrow at a set bit. Shifting the prefix preserves
+  # that property. For odd b, 100 exists exactly when a trial
+  # one can reach the first divisor zero.
+  prefix twice lt sel 20224 meet 20224 eq meet if
+    prefix 0 prefix minus meet >c
+    low c lt not prefix prefix c plus meet not meet if
+      b low plus >gap
+      gap 0 gap minus meet >gap
+      gap if prefix gap lt not if sel 4096 or >sel end end
+      sel return
+    end
+  end
+  low >stop
+  # For b = 2^h+1, h>=2, scan until the first prefix below 2^h.
+  # All remaining prefixes have an exact closed form below.
+  b low xor >top
+  low 1 eq top 2 lt not meet top top 1 minus meet not meet if
+    top >stop
+  else
+    0 >top
+  end
   # For b = 2^s * (2^d-1), bits below s have no borrow. A trial
   # with a bit above the run must borrow there since n < 2*b.
   b b low plus meet not if
+    # Under b the trial is the prefix itself. The first zero in
+    # the run supplies 010. A second zero is supplied by the
+    # shortest prefix. A one after a zero supplies 111.
+    prefix b lt if
+      sel 3072 or >sel
+      prefix low div >n
+      n if sel 16384 or >sel end
+      n n 1 plus meet if sel 32768 or >sel end
+      b low plus if sel 512 or >sel end
+      low 2 eq a 18446744073709551615 eq not meet if sel 256 or >sel end
+      sel return
+    end
     sel 61184 meet 61184 eq if sel return end
     # For a prefix 2^m-2^l with l<=s and m>s, reduce m modulo d
     # starting at s+1: 2^(s+1+d) == 2^(s+1) mod 2*b.
     # The trial is a run of ones starting at l. If m<=s it is below low.
     # No set bit in such a trial can have an incoming borrow.
     sel 20224 meet 20224 eq if
-      a 1 shr >n
+      prefix >n
       n 0 n minus meet >c
       low c lt not if n n c plus meet not if sel return end end
     end
   end
   sel 65280 meet 65280 xor >missing
-  # In 100 and 111 the difference bit is one, in 101 zero.
-  # All three require a one in the trial. Prefix zero adds none.
-  missing 4096 eq missing 8192 eq or missing 32768 eq or if
-    missing 32768 eq if b >mask else b 18446744073709551615 xor >mask end
-    missing 8192 eq if 18446744073709551615 >flip end
-    a 1 shr >a
+  # A 101 needs a trial one at a divisor zero above the lowest
+  # divisor one. A 100 needs the same whenever b is odd. A 111
+  # needs a trial one at or above the second divisor one.
+  # The unreduced prefix bounds its restored trial from above.
+  top not sel 20224 meet 20224 eq meet if
+    # Test the widest proper prefix for the missing hard slots.
+    # This can leave just one slot for the cheaper search below.
+    missing missing 1 minus meet if
+      prefix twice rem >n
+      n b minus >c
+      n b or b xor >mask
+      mask c meet if sel 4096 or >sel end
+      mask c or c xor if sel 8192 or >sel end
+      n b meet c meet if sel 32768 or >sel end
+      0 >mask
+      sel 65280 meet 65280 xor >missing
+    end
+    0 >gap
+    missing 12288 meet if
+      b low plus >gap
+      gap 0 gap minus meet >gap
+      gap not prefix gap lt or if
+        missing 52992 meet >missing
+        0 >gap
+      end
+    end
+    missing 32768 meet if
+      b low xor >second
+      second 0 second minus meet >second
+      second not prefix second lt or if
+        missing 32512 meet >missing
+        0 >second
+      end
+    end
+    missing not if sel return end
+    gap not if second >gap else
+      second if second gap lt if second >gap end end
+    end
+    gap >stop
+  end
+  # With a single missing slot, its three digits specify the
+  # trial bit, divisor bit and (by parity) difference bit.
+  missing missing 1 minus meet not if
+    missing 52224 meet if b >mask else b 18446744073709551615 xor >mask end
+    missing 61440 meet not if 18446744073709551615 >digit end
+    missing 38400 meet not if 18446744073709551615 >flip end
     loop
-      a low lt if break end
-      a twice rem >n
-      n mask meet n b minus flip xor meet if sel missing or >sel break end
-      a 1 shr >a
+      prefix stop lt if break end
+      prefix twice rem >n
+      n digit xor mask meet n b minus flip xor meet if sel missing or return end
+      prefix 1 shr >prefix
     end
   else
-    # For p < low, columns from low up match 0-b. Below low,
-    # p=1 supplies 100 and also 000 when there are two low bits.
-    a 63 shr not low 1 eq not or if
-      b 0 b minus xor >p1
-      p1 18446744073709551615 xor >p0
-      a 63 shr low 2 eq meet if low >p0 end
-    end
-    # The unshifted prefix was already processed. A full-width
-    # dividend has no zero prefix, so low=2 adds no 000 below low.
-    a 1 shr >a
+    # Accumulate the remaining trial columns by digit and borrow.
     loop
-      a low lt if break end
-      a twice rem >n
+      prefix stop lt if break end
+      prefix twice rem >n
       n b xor n b minus xor >c
       p0 n c or 18446744073709551615 xor or >p0
       p1 n c or n xor or >p1
       p4 n c or c xor or >p4
       p5 n c meet or >p5
-      a 1 shr >a
+      prefix 1 shr >prefix
     end
     sel p0 b 8 trial_slots p1 b 9 trial_slots
         p4 b 12 trial_slots p5 b 13 trial_slots >sel
+  end
+  top if
+    # At column h the tail supplies 010 for positive prefixes
+    # and 011 for prefix zero. The first one of an even prefix
+    # clears the borrow below h.
+    sel 1024 or >sel
+    a 63 shr not if sel 2048 or >sel end
+    prefix if
+      sel 16640 or >sel
+      prefix prefix 1 minus meet if sel 4096 or >sel end
+      prefix prefix 1 plus meet if sel 8192 or >sel end
+    end
+    # Above h the borrow is one. At h=63, 001 instead requires
+    # a tail prefix ending in 00.
+    top 63 shr not prefix prefix 1 shr or 9223372036854775807 eq not or
+    if sel 512 or >sel end
   end
   sel
 ;
