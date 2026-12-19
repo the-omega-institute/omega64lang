@@ -387,9 +387,10 @@ fn increments sel count | :
 ;
 # For a trial one, difference = 1 xor divisor xor borrow. Once
 # 110 is known, just split trial ones by the difference digit.
-fn clock_ones sel b kept changed | :
-  kept b or b xor if sel 4096 or >sel end
-  kept b meet if sel 32768 or >sel end
+fn clock_ones sel b kept changed | common :
+  kept b meet >common
+  kept common xor if sel 4096 or >sel end
+  common if sel 32768 or >sel end
   changed b or b xor if sel 8192 or >sel end
   sel
 ;
@@ -779,19 +780,34 @@ fn clock_hard sel a b | twice p n d kept changed low candidates gap near
     p 2 shr >p
   end
   p stop lt if sel b kept changed clock_ones return end
-  # Two 31-bit trial words fit in separate 32-bit fields. The extra
-  # high bit of each field keeps its subtraction borrow in that field.
-  b 2147483647 meet >lane_b
-  lane_b lane_b 32 shl or >lane_b
+  # Copies spaced one bit closer than the lane width move the
+  # i-th copy into place after masking its lowest i bits away.
+  # The high bit of each lane isolates the subtraction borrow.
+  p 32768 lt not if
+    stop >wide_stop
+    stop 32768 lt if 32768 >wide_stop end
+    b 2147483647 meet 4294967297 times >lane_b
+    loop
+      p wide_stop lt if break end
+      p 2147483649 times 4611686016279904255 meet >pair
+      pair_kept pair 9223372039002259456 or lane_b minus pair meet or >pair_kept
+      p 2 shr >p
+    end
+    kept pair_kept 2147483647 meet pair_kept 32 shr or or >kept
+    p stop lt if sel b kept changed clock_ones return end
+  end
+  # Below 2^15, one subtraction takes four further prefixes.
+  # Any extra lanes below stop still represent true prefixes.
+  b 32767 meet 281479271743489 times >lane_b
+  0 >pair_kept
   loop
     p stop lt if break end
-    p p 1 shr 32 shl or >pair
-    pair 9223372039002259456 or lane_b minus pair meet >d
-    pair_kept d or >pair_kept
-    # A second prefix below stop cannot add any new slot.
-    p 2 shr >p
+    p 35185445863425 times 1152675210780966911 meet >pair
+    pair_kept pair 9223512776490647552 or lane_b minus pair meet or >pair_kept
+    p 4 shr >p
   end
-  kept pair_kept 2147483647 meet pair_kept 32 shr or or >kept
+  pair_kept pair_kept 32 shr or >pair_kept
+  kept pair_kept pair_kept 16 shr or 32767 meet or >kept
   sel b kept changed clock_ones
 ;
 # Four or more divisions supply the five easy slots, with one

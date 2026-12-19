@@ -197,7 +197,9 @@ impl<'a> Meter<'a> {
             }
             let get = Kind::Local(Local::Get(local));
             let set = Kind::Local(Local::Set(local));
-            let shift = if name == "clock_hard" && !loops.is_empty() { 2 } else { 1 };
+            let shift = if name == "clock_hard" {
+                [1, 2, 2, 4][loops.len()]
+            } else { 1 };
             assert_eq!(
                 std::array::from_fn::<_, 4, _>(|i| kind(end - 4 + i)),
                 [get, Kind::Local(Local::Push(shift)), op("shr"), set],
@@ -578,11 +580,11 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     );
     let hard_code = &meter.functions[hard].code;
     let hard_loops = meter.prefix_loops("clock_hard");
-    let [(reduced, _, _), (unreduced, _, _), (paired, _, _)] = hard_loops.as_slice()
-        else { panic!("expected three medium prefix loops") };
+    let [(reduced, _, _), (unreduced, _, _), (paired, _, _), (narrow, _, _)] = hard_loops.as_slice()
+        else { panic!("expected four medium prefix loops") };
     assert_eq!(
-        [*reduced, *unreduced, *paired].map(|pc| hard_code[pc + 2].kind),
-        [get(3), get(13), get(17)],
+        [*reduced, *unreduced, *paired, *narrow].map(|pc| hard_code[pc + 2].kind),
+        [get(3), get(13), get(13), get(17)],
         "medium reduction must stop at twice the divisor",
     );
     assert!(meter.tokens("clock_hard").contains(
@@ -594,10 +596,13 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     assert!(hard_tokens.contains(
         "stop >wide_stop stop 2147483648 lt if 2147483648 >wide_stop end loop p wide_stop lt if break end"
     ), "ordinary prefix scans must switch fields at bit 31");
-    assert_eq!(hard_code.iter().filter(|ins| ins.kind == set(13)).count(), 2);
+    assert_eq!(hard_code.iter().filter(|ins| ins.kind == set(13)).count(), 4);
     assert!(meter.tokens("clock_hard").contains(
-        "end p stop lt if sel b kept changed clock_ones return end b 2147483647 meet >lane_b"
+        "end p stop lt if sel b kept changed clock_ones return end p 32768 lt not if stop >wide_stop stop 32768 lt if 32768 >wide_stop end b 2147483647 meet 4294967297 times >lane_b loop p wide_stop lt if break end"
     ), "wide cutoff above bit 31 must exit before the paired scan");
+    assert!(hard_tokens.contains(
+        "kept pair_kept 2147483647 meet pair_kept 32 shr or or >kept p stop lt if sel b kept changed clock_ones return end end b 32767 meet 281479271743489 times >lane_b 0 >pair_kept loop p stop lt if break end"
+    ), "the four-lane scan must consume only prefixes below bit 15");
     assert_eq!(hard_code.iter().filter(|ins| ins.kind == set(17)).count(), 3);
     // The bound stop >= 8 assumes the two masks are built and
     // subtracted in order without any intervening reassignment.
@@ -633,6 +638,12 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
         w[..5].iter().map(|ins| ins.kind).eq([get(0), count(36864), op("meet"), count(4096), op("eq")])
             && matches!(w[5].kind, Kind::If(_)))
         .expect("the narrow 111 dispatch must branch on the known slots") + 5;
+    let pair_dispatch = hard_code.windows(5).position(|w|
+        w[..4].iter().map(|ins| ins.kind).eq([get(4), count(32768), lt,
+            Kind::Call(meter.indices["not"])])
+            && matches!(w[4].kind, Kind::If(_)))
+        .expect("missing 15-bit lane dispatch") + 4;
+    assert!(*unreduced < pair_dispatch && pair_dispatch < *paired);
     let before_101 = hard_code.windows(6).position(|w|
         w[..5].iter().map(|ins| ins.kind).eq([get(0), count(12288), op("meet"), count(12288), lt])
             && matches!(w[5].kind, Kind::If(dst) if dst < only_111))
@@ -650,17 +661,21 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     // The zero-body path pays every applicable guard, helper, and
     // early exit. A body is acyclic, so its cost is at most the sum of
     // its instructions.
-    let price = |branch: &dyn Fn(usize) -> Option<bool>| {
-        meter.prefix_scan_cost("clock_hard", &[1; 3], calls, branch)
+    let price = |has_pair, branch: &dyn Fn(usize) -> Option<bool>| {
+        meter.prefix_scan_cost("clock_hard", &[1; 4], calls, |pc|
+            if pc == pair_dispatch { has_pair } else { branch(pc) })
     };
-    let ordinary = price(&|pc| (pc == only_111).then_some(false));
-    let trimmed = price(&|pc| (pc == only_111).then_some(true));
-    let when_101_known = price(&|pc| match pc {
+    // A prefix that reaches the lane dispatch after a wide loop
+    // has 30 or 31 bits. Without the wide loop it kept its width.
+    let by_width = |branch: &dyn Fn(usize) -> Option<bool>| [false, true].map(|v| price(Some(v), branch));
+    let ordinary = by_width(&|pc| (pc == only_111).then_some(false));
+    let trimmed = by_width(&|pc| (pc == only_111).then_some(true));
+    let when_101_known = by_width(&|pc| match pc {
         pc if pc == before_101 => Some(false),
         pc if pc == only_111 => Some(true),
         _ => None,
     });
-    let when_101_absent = price(&|pc| match pc {
+    let when_101_absent = price(None, &|pc| match pc {
         pc if pc == before_101 || pc == publish_101 => Some(true),
         _ => None,
     });
@@ -672,7 +687,7 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
         }).sum::<u64>()
     }).collect();
     let [short_bodies, missing_100, missing_101, missing_111] = clock_hard_scan_costs(
-        &body_rates, [ordinary, trimmed, when_101_known, when_101_absent],
+        &body_rates, ordinary, trimmed, when_101_known, when_101_absent,
     );
 
     let mut direct = calls.clone();
@@ -936,19 +951,22 @@ fn missing_111_drops_cover_unnormalized_trials() {
     assert!(longest >= 4);
 }
 
-fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
+fn clock_hard_scan_costs(
+    rates: &[u64], ordinary: [u64; 2], trimmed: [u64; 2],
+    when_101_known: [u64; 2], when_101_absent: u64,
+) -> [[u64; 28]; 4] {
     const WIDTH: usize = 64;
-    let [ordinary, trimmed, when_101_known, when_101_absent] = overhead;
     let limits = limits_100();
     let width_without_100: [usize; 28] = std::array::from_fn(|pos|
         limits.iter().map(|row| row[pos].0).max().unwrap()
     );
     let drops = missing_111_drops();
-    let trimmed_base = when_101_known.max(when_101_absent);
+    let trimmed_base = when_101_known.map(|cost| cost.max(when_101_absent));
     // An entry with 100 can still lack 101. If that call runs the
     // preliminary scan and then reaches the trimmed scan, it has
     // just set 101. Charge the extra preliminary work once.
-    let first_101 = trimmed.saturating_sub(trimmed_base);
+    let first_101 = trimmed.into_iter().zip(trimmed_base)
+        .map(|(all, base)| all.saturating_sub(base)).max().unwrap();
     // With known 100 and the five easy slots, the remaining ordinary
     // scan can only seek 111. Its first unresolved divisor column
     // has a lower one at distance >= 3, so stop is at least 8.
@@ -960,14 +978,18 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
             // Each wide body consumes two prefixes, including the
             // first narrow prefix when the wide count is odd.
             let wide = n.saturating_sub(31).div_ceil(2);
-            let narrow = n.saturating_sub(2 * wide).saturating_sub(if known_100 { 3 } else { 0 });
-            r as u64 * rates[0] + wide as u64 * rates[1] + narrow.div_ceil(2) as u64 * rates[2]
+            let narrow = n.saturating_sub(2 * wide);
+            let paired = narrow.saturating_sub(15).div_ceil(2);
+            let four = narrow.saturating_sub(2 * paired).saturating_sub(if known_100 { 3 } else { 0 });
+            let overhead = if known_100 { trimmed_base } else { ordinary }[usize::from(n >= 16)];
+            overhead + r as u64 * rates[0] + wide as u64 * rates[1] + paired as u64 * rates[2]
+                + four.div_ceil(4) as u64 * rates[3]
         }).max().unwrap()
     };
     let mut pair = [[(0, 0); WIDTH + 1]; WIDTH + 1];
     for (a, row) in pair.iter_mut().enumerate().skip(1) {
         for (b, cost) in row.iter_mut().enumerate().skip(1) {
-            *cost = (ordinary + price_pair(a, b, false), trimmed_base + price_pair(a, b, true));
+            *cost = (price_pair(a, b, false), price_pair(a, b, true));
         }
     }
     // A state has the current two widths and whether 100 is known
@@ -1425,13 +1447,21 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     assert!(after[1] > before[1]);
     // Marginal charge on the maximizing path. An individual path
     // can perform more reductions while taking fewer ordinary scans.
-    assert_eq!(after[2] - before[2], 3 * 48);
+    assert_eq!(after[2] - before[2], 3 * 49);
     assert_eq!([after[0], after[3]], [before[0], before[3]]);
 
-    let paired = COMPILER.replace("p p 1 shr 32 shl or >pair",
-        "0 drop p p 1 shr 32 shl or >pair");
+    let paired = COMPILER.replace("p 2147483649 times 4611686016279904255 meet >pair",
+        "0 drop p 2147483649 times 4611686016279904255 meet >pair");
     assert_ne!(paired, COMPILER);
     let after = costs(&Meter::parse(&paired));
+    assert!(after[1] > before[1]);
+    assert!(after[2] > before[2]);
+    assert_eq!([after[0], after[3]], [before[0], before[3]]);
+
+    let four = COMPILER.replace("p 35185445863425 times 1152675210780966911 meet >pair",
+        "0 drop p 35185445863425 times 1152675210780966911 meet >pair");
+    assert_ne!(four, COMPILER);
+    let after = costs(&Meter::parse(&four));
     assert!(after[1] > before[1]);
     assert!(after[2] > before[2]);
     assert_eq!([after[0], after[3]], [before[0], before[3]]);
@@ -1934,11 +1964,10 @@ fn clock_hard_checks_111_across_unreduced_prefixes() {
         assert_eq!(added, actual, "{a} / {b}");
         assert_eq!(run.files["program.rs"], if added { b" 65280" } else { b" 32512" }, "{a} / {b}");
         let hard = &test.functions[test.indices["clock_hard"]];
-        let [_, _, (paired, _, _)] = test.prefix_loops("clock_hard").try_into().unwrap();
-        let paired = run.stats.loop_visits.get(&hard.code[paired].pos).copied().unwrap_or(0);
-        assert_eq!(paired > 1, scanned, "{a} / {b}");
-        if (a, b) == (1956, 1033) { assert_eq!(paired, 2); }
-        if (a, b) == (3010, 1033) { assert_eq!(paired, 3); }
+        let [_, _, _, (four, _, _)] = test.prefix_loops("clock_hard").try_into().unwrap();
+        let visits = run.stats.loop_visits.get(&hard.code[four].pos).copied().unwrap_or(0);
+        assert_eq!(visits > 1, scanned, "{a} / {b}");
+        if (a, b) == (1956, 1033) || (a, b) == (3010, 1033) { assert_eq!(visits, 2); }
     }
 }
 
@@ -1977,9 +2006,10 @@ fn clock_hard_visits_two_narrow_prefixes_per_iteration() {
         assert!(visits < 21, "{a} / {b}: {visits} loop visits");
         if a == (1u64 << 32) + 2 {
             let code = &test.functions[test.indices["clock_hard"]].code;
-            let [_, (wide, _, _), (paired, _, _)] = test.prefix_loops("clock_hard").try_into().unwrap();
+            let [_, (wide, _, _), (paired, _, _), (four, _, _)] = test.prefix_loops("clock_hard").try_into().unwrap();
             assert_eq!(run.stats.loop_visits.get(&code[wide].pos), Some(&2));
-            assert_eq!(run.stats.loop_visits.get(&code[paired].pos), Some(&16));
+            assert_eq!(run.stats.loop_visits.get(&code[paired].pos), Some(&9));
+            assert_eq!(run.stats.loop_visits.get(&code[four].pos), Some(&5));
         }
     }
 }
@@ -1992,7 +2022,7 @@ fn clock_hard_matches_restoring_trials_for_each_initial_mask() {
     let mut source = format!("{}fn main | out : buf >out ", &COMPILER[..start]);
     let mut expected = String::new();
     for (a, b) in [
-        (1, 2), (2, 1), (13, 11), (64, 21), (64, 9), (96, 10), (131, 65),
+        (1, 2), (2, 1), (12, 5), (13, 11), (64, 21), (64, 9), (96, 10), (131, 65),
         (505, 27), (914, 265), (22, 3), (5, 9), (32, 7),
         (u64::MAX, 1 << 63), (u64::MAX, u64::MAX), (u64::MAX - 1, 0x7fff_ffff),
         (68719476732, 144115188069564412), (18446744073709551611, 17870283321406128049),
