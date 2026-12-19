@@ -734,16 +734,74 @@ fn clock_111 p b | edges zeros near tails head start mask part :
   end
   0
 ;
+# Once 100 is the only missing slot, look for any trial one at a
+# divisor zero where the difference is also one.
+fn clock_100 a b | p n twice gap mask limit pair lane_b lane_mask
+    b2 b4 b8 mask2 mask4 mask8 :
+  b 18446744073709551615 xor >mask
+  b 1 plus mask meet >gap
+  # A mask of low ones cannot see 100 on any trial below 2*b.
+  gap 1 minus b eq if 0 return end
+  b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
+  a 1 shr >p
+  loop
+    p twice lt if break end
+    p twice rem >n
+    n n b minus meet mask meet if 4096 return end
+    p 1 shr >p
+  end
+  p gap lt if 0 return end
+  p 2147483648 lt not if
+    gap >limit
+    gap 2147483648 lt if 2147483648 >limit end
+    b 1 shl >b2 b 2 shl >b4 b 3 shl >b8
+    mask 1 shl >mask2 mask 2 shl >mask4 mask 3 shl >mask8
+    loop
+      p limit lt if break end
+      # Align every difference and its divisor-zero mask to p.
+      # The shifted masks discard columns below each trial.
+      p b minus mask meet
+      p b2 minus mask2 meet or
+      p b4 minus mask4 meet or
+      p b8 minus mask8 meet or p meet if 4096 return end
+      p 4 shr >p
+    end
+    p gap lt if 0 return end
+  end
+  p 32768 lt not if
+    gap >limit
+    gap 32768 lt if 32768 >limit end
+    b 2147483647 meet 4294967297 times >lane_b
+    lane_b 18446744073709551615 xor >lane_mask
+    loop
+      p limit lt if break end
+      p 2147483649 times 4611686016279904255 meet >pair
+      pair 9223372039002259456 or lane_b minus pair meet lane_mask meet if 4096 return end
+      p 2 shr >p
+    end
+    p gap lt if 0 return end
+  end
+  b 32767 meet 281479271743489 times >lane_b
+  lane_b 18446744073709551615 xor >lane_mask
+  loop
+    p gap lt if break end
+    p 35185445863425 times 1152675210780966911 meet >pair
+    pair 9223512776490647552 or lane_b minus pair meet lane_mask meet if 4096 return end
+    p 4 shr >p
+  end
+  0
+;
 # With 110 already present, a trial one can only add 100, 101
 # or 111. Accumulate those columns for the fixed divisor. A proper
 # prefix fits in 63 bits even if doubling b is unrepresentable.
 fn clock_hard sel a b | twice p n d kept changed low gap
     wide_stop lane_b pair pair_kept stop :
+  sel 61184 eq if sel a b clock_100 or return end
   b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
   b 0 b minus meet >low
   # For even b, prefix 1 gives 100. Below low, a trial one
   # sees neither a divisor one nor an incoming borrow.
-  low 1 eq not if sel 4096 or >sel end
+  1 low lt if sel 4096 or >sel end
   a 1 shr >p
   # With b/low = 2^m-1, reducing a run p/low = 2^h-1
   # modulo 2*(2^m-1) leaves a run of length 1+(h-1)%m
