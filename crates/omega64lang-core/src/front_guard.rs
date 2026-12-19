@@ -288,3 +288,203 @@ pub fn check_slot(fs: &[Function], width: usize, accepts: usize, op: u64, slot: 
         n += 1;
     }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Start at the five local reads in parse_row, after resolving a reference.
+/// Only the value and the flag at entry are assumed, not the callee result.
+pub open spec fn load_args(code: Seq<crate::procedure::Instruction>, start: int, locals: Seq<u64>, n: nat)
+    -> Seq<u64>
+    decreases n,
+{
+    if n == 0 { seq![] }
+    else {
+        let stack = load_args(code, start, locals, (n-1) as nat);
+        match code[start+n-1].kind {
+            Kind::Local(op) => crate::control::physical_local(op, stack, locals, 1).0,
+            _ => stack,
+        }
+    }
+}
+
+pub open spec fn width_site(fs: Seq<Function>, caller: usize, w: usize, width: usize) -> bool {
+    let code = fs[caller as int].code@;
+    &&& caller < fs.len() && width < caller && w + 2 < code.len()
+    &&& code[w as int].kind == Kind::Local(Local::Get(6))
+    &&& code[w+1].kind == Kind::Call(width)
+    &&& code[w+2].kind == Kind::Local(Local::Set(7))
+}
+
+pub open spec fn width_transfer(
+    fs: Seq<Function>, caller: usize, w: usize, locals: Seq<u64>,
+) -> bool {
+    let code = fs[caller as int].code@;
+    let args = load_args(code, w as int, locals, 1);
+    let arity = machine_arity(locals[6]);
+    &&& args == seq![locals[6]]
+    &&& match code[w+1].kind {
+        Kind::Call(id) => frame_result(fs, id, 0, args, seq![], arity, PATH_LIMIT as nat),
+        _ => false,
+    }
+    &&& match code[w+2].kind {
+        Kind::Local(op) => crate::control::physical_local(op, seq![arity], locals, 1)
+            == (seq![], locals.update(7, arity), Ok(())),
+        _ => false,
+    }
+}
+
+pub open spec fn guard_site(
+    fs: Seq<Function>, caller: usize, start: usize, accepts: usize, neg: usize,
+) -> bool {
+    let code = fs[caller as int].code@;
+    &&& caller < fs.len() && accepts < caller && neg < caller
+    &&& start + 11 < code.len() <= usize::MAX
+    &&& code[start as int].kind == Kind::Local(Local::Get(6))
+    &&& code[start+1].kind == Kind::Local(Local::Get(7))
+    &&& code[start+2].kind == Kind::Local(Local::Get(9))
+    &&& code[start+3].kind == Kind::Local(Local::Get(18))
+    &&& code[start+4].kind == Kind::Local(Local::Get(13))
+    &&& code[start+5].kind == Kind::Call(accepts)
+    &&& code[start+6].kind == Kind::Call(neg)
+    &&& code[start+7].kind == Kind::If((start+11) as usize)
+    &&& code[start+8].kind == Kind::Local(Local::Get(12))
+    &&& code[start+9].kind == Kind::Op(23)
+    &&& code[start+10].kind == Kind::End(None)
+}
+
+pub open spec fn guard_decision(
+    fs: Seq<Function>, caller: usize, start: usize, locals: Seq<u64>, edge: bool,
+) -> bool {
+    let code = fs[caller as int].code@;
+    let args = load_args(code, start as int, locals, 5);
+    let ok = accepts_slot(locals[6], locals[9], locals[18], edge);
+    let branch = crate::procedure::chosen(code[start+7].kind, !ok);
+    &&& args == seq![locals[6], machine_arity(locals[6]), locals[9], locals[18], edge as u64]
+    &&& match code[start+5].kind {
+        Kind::Call(id) => frame_result(fs, id, 0, args, seq![], ok as u64, PATH_LIMIT as nat),
+        _ => false,
+    }
+    &&& match code[start+6].kind {
+        Kind::Call(id) => frame_result(fs, id, 0, seq![ok as u64], seq![], (!ok) as u64, PATH_LIMIT as nat),
+        _ => false,
+    }
+    &&& crate::control::selected_pc((start+7) as usize, branch)
+        == if ok { start+11 } else { start+8 }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> frame_result(fs@, neg, 0, seq![b as u64], seq![], (!b) as u64, PATH_LIMIT as nat),
+))]
+fn check_negation(fs: &[Function], neg: usize, b: bool) -> bool {
+    let input = [known(b as u64)];
+    let Some(v) = run(fs, neg, 0, &input, Vec::new(), PATH_LIMIT) else { return false; };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(frame_result(fs@, neg, 0, values(input@, 64), values(seq![], 64),
+            v.at(64), PATH_LIMIT as nat));
+        assert(ext_equal(values(input@, 64), seq![b as u64]));
+        assert(ext_equal(values(seq![], 64), seq![]));
+    }
+    !v.symbolic && v.bits == (!b) as u64
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn bind_call(
+    fs: Seq<Function>, caller: usize, start: usize, accepts: usize, neg: usize,
+    locals: Seq<u64>, edge: bool,
+)
+    requires
+        guard_site(fs, caller, start, accepts, neg),
+        locals.len() == 24, locals[7] == machine_arity(locals[6]), locals[13] == edge as u64,
+        slot_matches(fs, accepts, locals[6], locals[9], edge, locals[18]),
+        frame_result(fs, neg, 0, seq![0u64], seq![], 1, PATH_LIMIT as nat),
+        frame_result(fs, neg, 0, seq![1u64], seq![], 0, PATH_LIMIT as nat),
+    ensures guard_decision(fs, caller, start, locals, edge),
+{
+    let code = fs[caller as int].code@;
+    reveal_with_fuel(load_args, 6);
+    assert(load_args(code, start as int, locals, 5)
+        == seq![locals[6], locals[7], locals[9], locals[18], locals[13]]);
+    let ok = accepts_slot(locals[6], locals[9], locals[18], edge);
+    let args = load_args(code, start as int, locals, 5);
+    assert(args == seq![locals[6], machine_arity(locals[6]), locals[9], locals[18], edge as u64]);
+    assert(frame_result(fs, accepts, 0, args, seq![], ok as u64, PATH_LIMIT as nat));
+    assert(frame_result(fs, neg, 0, seq![ok as u64], seq![], (!ok) as u64, PATH_LIMIT as nat))
+        by { if ok {} }
+    let branch = crate::procedure::chosen(code[start+7].kind, !ok);
+    assert(crate::control::selected_pc((start+7) as usize, branch)
+        == if ok { start+11 } else { start+8 });
+}
+}
+
+/// Bind the scalar certificates to parse_row's decoded call sites. Slot
+/// numbers follow its header. Entry to the five reads is a premise.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> width_site(fs@, caller, w, width)
+        && guard_site(fs@, caller, start, accepts, neg)
+        && (forall |locals: Seq<u64>| locals.len() == 24 && locals[6] == op
+            ==> #[trigger] width_transfer(fs@, caller, w, locals))
+        && frame_result(fs@, width, 0, seq![op], seq![], machine_arity(op), PATH_LIMIT as nat)
+        && (forall |i: int| 0 <= i < fs@[caller as int].code@.len()
+            && #[trigger] fs@[caller as int].code@[i].kind == Kind::Local(Local::Set(7))
+            ==> i == w + 2)
+        && forall |locals: Seq<u64>| locals.len() == 24 && locals[6] == op
+            && locals[7] == machine_arity(op) && locals[9] == slot && locals[13] == edge as u64
+            ==> #[trigger] guard_decision(fs@, caller, start, locals, edge),
+))]
+pub fn check_call(
+    fs: &[Function], caller: usize, width: usize, accepts: usize, neg: usize,
+    w: usize, start: usize, op: u64, slot: u64, edge: bool,
+) -> bool {
+    use Local::{Get, Set};
+    if caller >= fs.len() || width >= caller || accepts >= caller || neg >= caller
+        || fs[caller].slots != 24 || fs[caller].args != 5 { return false; }
+    let code = &fs[caller].code;
+    if start >= code.len() || code.len() - start <= 11 || w >= start || start - w <= 2 {
+        return false;
+    }
+    if !matches!(code[w].kind, Kind::Local(Get(6)))
+        || !matches!(code[w+1].kind, Kind::Call(i) if i == width)
+        || !matches!(code[w+2].kind, Kind::Local(Set(7)))
+        || !matches!(code[start].kind, Kind::Local(Get(6)))
+        || !matches!(code[start+1].kind, Kind::Local(Get(7)))
+        || !matches!(code[start+2].kind, Kind::Local(Get(9)))
+        || !matches!(code[start+3].kind, Kind::Local(Get(18)))
+        || !matches!(code[start+4].kind, Kind::Local(Get(13)))
+        || !matches!(code[start+5].kind, Kind::Call(i) if i == accepts)
+        || !matches!(code[start+6].kind, Kind::Call(i) if i == neg)
+        || !matches!(code[start+7].kind, Kind::If(dst) if dst == start+11)
+        || !matches!(code[start+8].kind, Kind::Local(Get(12)))
+        || !matches!(code[start+9].kind, Kind::Op(23))
+        || !matches!(code[start+10].kind, Kind::End(None))
+    { return false; }
+    let mut pc = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant pc <= code.len(), w < start < code.len(), code.len() - start > 11,
+            forall |i: int| 0 <= i < pc && #[trigger] code@[i].kind == Kind::Local(Local::Set(7))
+                ==> i == w + 2,
+        decreases code.len() - pc,
+    ))]
+    while pc < code.len() {
+        if pc != w+2 && matches!(code[pc].kind, Kind::Local(Set(7))) { return false; }
+        pc += 1;
+    }
+    if !check_slot(fs, width, accepts, op, slot, edge)
+        || !check_negation(fs, neg, false) || !check_negation(fs, neg, true) { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |locals: Seq<u64>| locals.len() == 24 && locals[6] == op
+            implies #[trigger] width_transfer(fs@, caller, w, locals)
+        by {
+            reveal_with_fuel(load_args, 2);
+            assert(ext_equal(seq![machine_arity(op)].drop_last(), seq![]));
+        }
+        assert forall |locals: Seq<u64>| locals.len() == 24 && locals[6] == op
+            && locals[7] == machine_arity(op) && locals[9] == slot && locals[13] == edge as u64
+            implies #[trigger] guard_decision(fs@, caller, start, locals, edge)
+            by { bind_call(fs@, caller, start, accepts, neg, locals, edge); }
+    }
+    true
+}

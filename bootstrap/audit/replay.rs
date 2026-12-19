@@ -781,8 +781,28 @@ mod call_regressions {
 
         let functions = source::parse(COMPILER.as_bytes()).unwrap();
         let caller = front_id(&functions, "fn parse_row ");
+        // Bind the decoded local indices used in the proof to their declared roles.
+        let header = COMPILER[functions[caller].pos..].split_once(':').unwrap().0;
+        assert_eq!(header.split_ascii_whitespace().skip(2).collect::<Vec<_>>(), [
+            "fields", "rows", "names", "index", "line", "|", "at", "op", "arity", "refs",
+            "k", "operand", "token", "err", "edge", "start", "radix", "raw", "source_at",
+            "v", "view", "views", "x", "y", "z",
+        ]);
+        assert_eq!(PRIMITIVES[23], ("fail", 1, 0));
         let width = front_id(&functions, "fn width ");
         let accepts = front_id(&functions, "fn accepts ");
+        let neg = front_id(&functions, "fn not ");
+        let site = |callee: usize, count: usize| {
+            let code = &functions[caller].code;
+            let mut calls = code.iter().enumerate().filter(|(_, i)| i.kind == Kind::Call(callee));
+            let (pc, ins) = calls.next().unwrap();
+            assert!(calls.next().is_none());
+            assert_eq!(ins.depth, count);
+            pc - count
+        };
+        let w = site(width, 1);
+        let start = site(accepts, 5);
+        omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
         let invoke = |callee, args: &[u64]| {
             let mut vm = interpreter(&functions, TICK_LIMIT);
             vm.bytes = COMPILER.as_bytes();
@@ -799,8 +819,8 @@ mod call_regressions {
             assert_eq!(invoke(width, &[op]), used, "width of {op}");
             for k in 0..3 {
                 for edge in [false, true] {
-                    assert!(omega64lang_core::front_guard::check_slot(
-                        &functions, width, accepts, op, k, edge,
+                    assert!(omega64lang_core::front_guard::check_call(
+                        &functions, caller, width, accepts, neg, w, start, op, k, edge,
                     ), "unverified slot op={op} k={k} edge={edge}");
                 }
                 for x in [0, 1, 2, 3, 4, 5, 7, 8, 63, 64, u64::MAX] {
@@ -829,6 +849,39 @@ mod call_regressions {
             let changed = COMPILER.replacen(from, to, 1);
             let fs = source::parse(changed.as_bytes()).unwrap();
             assert!(!check_slot(&fs, width, accepts, 1, 0, false), "{to}");
+        }
+    }
+
+    #[test]
+    fn front_calls_use_the_resolved_word_and_keep_the_reference_flag() {
+        let functions = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&functions, "fn parse ");
+        let names = front_id(&functions, "fn op_names ");
+        for (text, error) in [
+            ("plus 63 0 0\nshl 1 $0 0", None),
+            ("plus 64 0 0\nshl 1 $0 0", Some("invalid operand 2 on line 2")),
+            ("plus 0 0 0\nshl 1 0 $0", Some("invalid operand 3 on line 2")),
+            ("plus 0 0 0\nshl 1 0 0", None),
+            ("plus 1 0 0\ndiv 9 $0 0", None),
+        ] {
+            let mut vm = interpreter(&functions, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let caller = functions.len() - 1;
+            let mut stack = vec![vm.allocate(text.as_bytes()).unwrap()];
+            vm.call(caller, names, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            let result = vm.call(caller, parse, ROOT_FRAME, &mut stack, |e| e);
+            if let Some(expected) = error {
+                let actual = result.unwrap_err();
+                assert!(actual.ends_with(expected), "{text}: {actual}");
+            } else {
+                result.unwrap();
+                assert_eq!(stack.len(), 1);
+                let rows = &vm.heap.buffers()[stack[0].value as usize];
+                assert_eq!(rows.len(), 22);
+                assert_eq!(rows[12], if text.contains('$') { 2 } else { 0 });
+                assert_eq!(rows[14], 0);
+                assert_eq!(rows[17], rows[8]);
+            }
         }
     }
 
