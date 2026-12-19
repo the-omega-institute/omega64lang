@@ -856,16 +856,23 @@ fn missing_100_widths_cover_restoring_trials() {
 }
 
 // Consider completed ordered calls while 111 is still absent.
-// A and B are the leading eight bits, padded on the right. Once
+// A and B are the leading ten bits, padded on the right. Once
 // aligned, the dividend prefix is below 2*b. A 111 on its retained
 // bits with borrow starting at a retained column survives truncation:
 // the highest differing lower bit already forces that borrow.
 fn missing_111_drops() -> [usize; 28] {
+    static DROPS: std::sync::OnceLock<[usize; 28]> = std::sync::OnceLock::new();
+    *DROPS.get_or_init(calculate_111_drops)
+}
+
+fn calculate_111_drops() -> [usize; 28] {
+    const BITS: usize = 10;
+    const ONE: usize = 1 << (BITS - 1);
     let mut pairs = Vec::new();
-    let mut from = vec![Vec::new(); 256];
-    for a in 128usize..256 {
-        for b in 128..=a {
-            if (0..8).any(|k| {
+    let mut from = vec![Vec::new(); 2 * ONE];
+    for a in ONE..2 * ONE {
+        for b in ONE..=a {
+            if (0..BITS).any(|k| {
                 let n = a >> k;
                 n & b & n.wrapping_sub(b) != 0
             }) { continue; }
@@ -875,21 +882,21 @@ fn missing_111_drops() -> [usize; 28] {
     }
 
     // The last completed pair has no constraint on the next trial.
-    // Its normalized drop lies in [2^-e, (A-B+1)/128).
+    // Its normalized drop lies in [2^-e, (A-B+1)/ONE).
     let mut loss: Vec<usize> = pairs.iter().map(|&(a, b)|
-        if a == b { 8 } else { 7 - (a - b).ilog2() as usize }
+        if a == b { BITS } else { BITS - 1 - (a - b).ilog2() as usize }
     ).collect();
     // For two completed pairs, use a = q*b + c in units of the
-    // leading bit of c divided by 128. With e = log2(a)-log2(c),
+    // leading bit of c divided by ONE. With e = log2(a)-log2(c),
     // m = q << (log2(b)-log2(c)) is an integer >= 2^e. It must fit
     // m*B+C < (A+1)*2^e and A*2^e < m*(B+1)+C+1. Test the largest
-    // integer satisfying the first inequality. Round e >= 8 down to 8.
-    let edges: Vec<Vec<_>> = pairs.iter().map(|&(a, b)| {
+    // integer satisfying the first inequality. Round e >= BITS down to BITS.
+    let edges: Vec<Vec<_>> = pairs.iter().zip(&loss).map(|(&(a, b), &lo)| {
         from[b].iter().map(|&(next, c)| {
-            let drop = (1..8).find(|&e| {
+            let drop = (lo..BITS).find(|&e| {
                 let m = (((a + 1) << e) - c - 1) / b;
                 m >= 1 << e && (a << e) < m * (b + 1) + c + 1
-            }).unwrap_or(8);
+            }).unwrap_or(BITS);
             (next, drop)
         }).collect()
     }).collect();
@@ -907,7 +914,7 @@ fn missing_111_drops() -> [usize; 28] {
 #[test]
 fn missing_111_drops_cover_unnormalized_trials() {
     let lower = missing_111_drops();
-    assert!(lower[22] > 128);
+    assert!(lower[21] > 128);
     let width = |n: u64| 64 - n.leading_zeros() as usize;
     let mut longest = 0;
     for x in 1..=1024u64 {
@@ -976,7 +983,6 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
         }
         for position in 1..=limit {
             let mut best_missing = 0;
-            let mut best_known = 0;
             let mut next = [[(None, None); WIDTH + 1]; WIDTH + 1];
             let next_ordered = position - 1;
             let next_cap = if position == 1 { WIDTH }
@@ -997,7 +1003,20 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
                     let finish_missing = unknown.map(|ticks| ticks + full.max(trimmed));
                     let finish_known = known.map(|ticks| ticks + trimmed);
                     best_missing = best_missing.max(finish_missing.unwrap_or(0));
-                    best_known = best_known.max(finish_known.unwrap_or(0));
+                    if let Some(ticks) = finish_known {
+                        // An ordered suffix ending in exact division has
+                        // final pair >= (2,1). Each earlier quotient is
+                        // positive. Include the entry that supplies 111
+                        // even if no further prefix calls are necessary.
+                        let (mut x, mut y) = (2u64, 1u64);
+                        for best in &mut known_100[position..=limit] {
+                            if position > 1 && (x.ilog2() as usize >= a || y.ilog2() as usize >= b) {
+                                break;
+                            }
+                            *best = (*best).max(ticks);
+                            (x, y) = (x + y, x);
+                        }
+                    }
                     if position == limit { continue; }
                     if b > next_cap { continue; }
                     // A full-width X_2 requires two full-width
@@ -1017,7 +1036,6 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
                 }
             }
             missing_100[position] = best_missing;
-            known_100[position] = best_known;
             paths = next;
         }
         [missing_100, known_100]
@@ -1061,8 +1079,8 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
             }
         }
     }
-    // Only missing-100 was already priced for the actual round count.
-    for path in [&mut short, &mut missing_101, &mut known] {
+    // Both 100 and 111 were priced for the actual round count.
+    for path in [&mut short, &mut missing_101] {
         for i in 1..path.len() { path[i] = path[i].max(path[i - 1]); }
     }
     [short, missing, missing_101, known]
@@ -1378,9 +1396,9 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     for (name, visits) in [
         ("clock_slots", [3, 0, 0, 0]),
         ("clock_mixed", [2, 0, 0, 0]),
-        // Call 24 with 111 absent would require 22 ordered drops
-        // totaling at least 129 bits. Still pay both full traversals.
-        ("clock_hard", [0, 5, 23, 0]),
+        // The maximum pays for all 27 rounds. Even after 21 prefix
+        // calls it must leave enough width for six further divisions.
+        ("clock_hard", [0, 5, 21, 0]),
         ("clock_trials", [1, 1, 1, 0]),
         // The final board guard exits to the expensive proof suffix,
         // so the maximum path never adds a write on that visit.
@@ -1407,7 +1425,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     assert!(after[1] > before[1]);
     // Marginal charge on the maximizing path. An individual path
     // can perform more reductions while taking fewer ordinary scans.
-    assert_eq!(after[2] - before[2], 3 * 52);
+    assert_eq!(after[2] - before[2], 3 * 48);
     assert_eq!([after[0], after[3]], [before[0], before[3]]);
 
     let paired = COMPILER.replace("p p 1 shr 32 shl or >pair",
