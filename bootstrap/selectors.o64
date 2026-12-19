@@ -719,28 +719,30 @@ fn clock_hard sel a b | twice p n d kept changed low candidates gap near
   end
   # After reduction, the remaining trials are p, p>>1, ... .
   p low lt if sel b kept changed clock_ones return end
-  b low plus >gap
-  gap 0 gap minus meet >gap
-  gap not p gap lt or if
-    # Every reachable column at or above low is a divisor one.
-    # Only 111 can be new there, witnessed by a trial falling
-    # edge reaching the second divisor one.
-    b low xor >candidates
-    candidates if
-      p p 1 shl >n n or n xor
-      candidates 0 candidates minus meet lt not if sel 32768 or >sel end
+  sel 12288 meet 12288 lt if
+    b low plus >gap
+    gap 0 gap minus meet >gap
+    gap not p gap lt or if
+      # Every reachable column at or above low is a divisor one.
+      # Only 111 can be new there, witnessed by a trial falling
+      # edge reaching the second divisor one.
+      b low xor >candidates
+      candidates if
+        p p 1 shl >n n or n xor
+        candidates 0 candidates minus meet lt not if sel 32768 or >sel end
+      end
+      sel b kept changed clock_ones return
     end
-    sel b kept changed clock_ones return
+    p p low plus meet low lt if
+      # All bits from low to the top of p are ones, so none of
+      # the shifted trial ones can borrow. The first divisor zero
+      # is reachable and contributes 100.
+      sel 4096 or b kept changed clock_ones return
+    end
+    # Align the first one above a zero with gap, or align the top
+    # one if the zero lies below gap. This supplies 101.
+    sel 8192 or >sel
   end
-  p p low plus meet low lt if
-    # All bits from low to the top of p are ones, so none of
-    # the shifted trial ones can borrow. The first divisor zero
-    # is reachable and contributes 100.
-    sel 4096 or b kept changed clock_ones return
-  end
-  # Align the first one above a zero with gap, or align the top
-  # one if the zero lies below gap. This supplies 101.
-  sel 8192 or >sel
   sel 65280 eq if sel return end
   low >stop
   sel 36864 meet 4096 eq if
@@ -762,14 +764,25 @@ fn clock_hard sel a b | twice p n d kept changed low candidates gap near
     candidates near xor >candidates
     candidates 0 candidates minus meet >stop
     stop not gap stop lt or if sel return end
+    # A single candidate divisor column and a single trial edge
+    # give exactly one alignment. Both masks are powers of two,
+    # so their quotient is the divisor for that right shift.
+    gap 0 stop minus meet >gap
+    candidates stop eq gap gap 1 minus meet not meet if
+      p gap stop div div >n
+      n b meet n b minus meet if sel 32768 or return end
+      sel return
+    end
   end
   stop >wide_stop
   stop 2147483648 lt if 2147483648 >wide_stop end
   loop
     p wide_stop lt if break end
-    p b minus >d
-    kept p d meet or >kept
-    p 1 shr >p
+    p 1 shr >n
+    p p b minus meet n n b minus meet or kept or >kept
+    # The second trial can cross into the narrow field or fall
+    # below stop. It is still an unreduced restoring trial.
+    p 2 shr >p
   end
   p stop lt if sel b kept changed clock_ones return end
   # Two 31-bit trial words fit in separate 32-bit fields. The extra
