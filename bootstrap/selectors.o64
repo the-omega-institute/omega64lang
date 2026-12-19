@@ -289,15 +289,23 @@ fn extra_tables sums pairs flags | i term low high :
     i 3 shr 4 meet i 2 shr 2 meet or i 1 shr 1 meet or >high
     buf >term term sums low get cat term sums high get cat sums term push
     i 1 plus >i
-  end 0
+  end
+  # A clock count is at most 92. Columns 8..63 of its increment
+  # all have inputs 000. Store the 28 identical pairs at sums[112].
+  buf >term 0 >i
+  loop i 28 eq if break end term sums 48 get cat i 1 plus >i end
+  sums term push 0
 ;
-fn sum_word goal sums a b c | i :
+fn sum_digits goal sums a b c width | i :
   loop
-    i 64 eq if break end
+    i width eq if break end
     goal sums a i shr 3 meet 4 shl b i shr 3 meet 2 shl or
       c i shr 3 meet or 48 plus get cat
     i 2 plus >i
   end 0
+;
+fn sum_word goal sums a b c | :
+  goal sums a b c 64 sum_digits
 ;
 fn div_board dst sel pairs | j :
   loop
@@ -594,36 +602,45 @@ fn clock_slots sel a b | low twice n c kept changed missing mask flip
   top if sel a top prefix clock_tail return end
   sel
 ;
-fn clock_board x y goal sound sums pairs out nodes | sel r n count odd a b d :
+# The caller has counted every division. For 6..27 divisions the
+# first five ordered pairs supply the five easy slots. For shorter
+# chains inspect all eight. Visit final trials before proper prefixes.
+fn clock_trials x y count | a b r n d sel :
+  count 6 lt not if 20224 >sel end
+  x >a y >b
+  loop
+    b not if break end
+    a 1 shr b rem 1 shl a 1 meet or >n
+    n b minus >d
+    count 6 lt if
+      sel n b d 8 div_used >sel
+    else
+      sel b n d meet n d or d xor clock_ones >sel
+    end
+    sel 65280 eq if sel return end
+    a b rem >r b >a r >b
+  end
+  loop
+    y not if break end
+    sel x y clock_slots >sel
+    sel 65280 eq if break end
+    x y rem >r y >x r >y
+  end sel
+;
+fn clock_board x y goal sound sums pairs out nodes | sel r n count odd a b :
   y not if `zero divisor` fail end
   x >a y >b 1 >odd
   loop
     b not if break end
     odd b meet >odd
-    # For each division collect its last trial before scanning
-    # earlier prefixes. One full set covers every remaining trial.
-    sel 65280 meet 65280 eq not if
-      a 1 shr b rem 1 shl a 1 meet or >n
-      count 5 lt if
-        sel n b n b minus 8 div_used >sel
-      else
-        # By visit six there are at least five ordered pairs.
-        # Their prefixes supply 000, 001, 010, 011 and 110.
-        # By visit 28 the normalized-width bound in clock_board_cost
-        # forces all eight. Still write every remainder below.
-        count 27 eq if
-          sel 65280 or >sel
-        else
-          n b minus >d
-          sel 20224 or b n d meet n d or d xor clock_ones >sel
-        end
-      end
-    end
     a b rem >r
     nodes r append_word drop
     count 1 plus >count b >a r >b
   end
   count out eq not if `tick count` fail end
+  # The width bound in clock_board_cost guarantees all eight slots
+  # for a chain reaching division 28. Remainders are never skipped.
+  count 28 lt if x y count clock_trials >sel else 65280 >sel end
   # With three divisors the first two cannot both be powers of
   # two, and the third is below 2^63. Only 00 depends on parity.
   count 3 lt if
@@ -633,15 +650,10 @@ fn clock_board x y goal sound sums pairs out nodes | sel r n count odd a b d :
     sel 917504 or >sel
     odd not if sel 65536 or >sel end
   end
-  loop
-    y not if break end
-    sel 65280 meet 65280 eq if break end
-    sel x y clock_slots >sel
-    x y rem >r y >x r >y
-  end
   sel count increments >sel
   count 1 minus >n
-  goal sums n 1 n 1 xor count xor sum_word drop
+  goal sums n 1 n 1 xor count xor 8 sum_digits drop
+  goal sums 112 get cat
   sound sel pairs div_board
 ;
 # Reconstruct t as m*q+r with exact additions. The last column
