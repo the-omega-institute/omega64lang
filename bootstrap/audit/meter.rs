@@ -162,6 +162,21 @@ impl<'a> Meter<'a> {
         let mut loops = Vec::new();
         for (end, ins) in f.code.iter().enumerate() {
             let Kind::End(Some(start)) = ins.kind else { continue };
+            if name == "clock_100" && loops.len() == 2 {
+                let pair = Kind::Local(Local::Get(6));
+                let write = Kind::Local(Local::Set(6));
+                assert_eq!(f.code[start + 1..start + 6].iter().map(|ins| ins.kind).collect::<Vec<_>>(), [
+                    pair, Kind::If(start + 4), Kind::Else(start + 6), Kind::Break(end + 1), Kind::End(None),
+                ]);
+                assert_eq!(f.code[end - 6..end].iter().map(|ins| ins.kind).collect::<Vec<_>>(), [
+                    pair, Kind::Local(Local::Push(4)), op("shr"),
+                    Kind::Local(Local::Push(576188069258921983)), op("meet"), write,
+                ], "packed fields must advance by four without crossing lane boundaries");
+                assert!(f.code.iter().enumerate().filter_map(|(i, ins)| (ins.kind == write).then_some(i))
+                    .eq([start - 1, end - 1]));
+                loops.push((start, start + 2, end));
+                continue;
+            }
             let Kind::Local(Local::Get(local)) = kind(start + 1) else {
                 panic!("prefix scan must test its prefix at entry");
             };
@@ -199,7 +214,7 @@ impl<'a> Meter<'a> {
             let set = Kind::Local(Local::Set(local));
             let shift = match name {
                 "clock_hard" => [1, 2, 2, 4][loops.len()],
-                "clock_100" => [1, 4, 2, 4][loops.len()],
+                "clock_100" => [1, 4][loops.len()],
                 _ => 1,
             };
             assert_eq!(
@@ -763,8 +778,15 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     };
     let easy_short = (4..=5).map(|r| hard_cost(r, &short_bodies)).max().unwrap();
     let short = small_short.max(easy_short);
-    let medium_by_missing = [missing_100, missing_101, missing_111]
-        .map(|bodies| (6..=27).map(|r| hard_cost(r, &bodies)).max().unwrap());
+    // Drop the first pair (possible inversion) and the last
+    // (exact division). At 22 rounds, absence of 111 would cost
+    // at least 128 bits of width while a positive pair remains.
+    assert!(missing_111_drops()[20] >= 128);
+    assert!(meter.tokens("clock_trials").contains(
+        "short not if 20224 >sel 21 count lt if 52992 >sel end count 4 eq if"
+    ), "111 must be included from round 22");
+    let medium_by_missing = [(missing_100, 27), (missing_101, 27), (missing_111, 21)]
+        .map(|(bodies, limit)| (6..=limit).map(|r| hard_cost(r, &bodies)).max().unwrap());
     let medium = *medium_by_missing.iter().max().unwrap();
     println!("clock_board by rounds 1..5 {short}, 6..27 {medium}, 28..92 {saturated}");
     println!("clock_board medium by missing slot 100/101/111 {medium_by_missing:?}");
@@ -1078,46 +1100,40 @@ fn clock_double_absence_bounds_only_completed_ordered_pairs() {
 fn clock_100_cost(meter: &Meter<'_>, calls: &BTreeMap<usize, u64>, entry: u64) -> [[u64; 65]; 65] {
     let loops = meter.prefix_loops("clock_100");
     let code = &meter.functions[meter.indices["clock_100"]].code;
-    let tokens = meter.tokens("clock_100");
-    assert!(tokens.contains("b 18446744073709551615 xor >mask b 1 plus mask meet >gap gap 1 minus b eq if 0 return end"));
-    assert!(tokens.contains("b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end a 1 shr >p loop p twice lt if break end"));
-    assert!(tokens.contains("p 2147483648 lt not if gap >limit gap 2147483648 lt if 2147483648 >limit end"));
-    assert!(tokens.contains("p 32768 lt not if gap >limit gap 32768 lt if 32768 >limit end"));
-    assert!(tokens.contains("p 4 shr >p end p gap lt if 0 return end end p 32768 lt not if"));
-    assert!(tokens.contains("p 2 shr >p end p gap lt if 0 return end end b 32767 meet"));
-    let [reduce, wide, pair, narrow] = loops.as_slice() else { panic!("expected four 100 scans") };
-    let get = |i| Kind::Local(Local::Get(i));
     let set = |i| Kind::Local(Local::Set(i));
-    let op = |name| Kind::Op(PRIMITIVES.iter().position(|p| p.0 == name).unwrap());
-    assert_eq!([reduce, wide, pair, narrow].map(|l| code[l.0 + 2].kind), [get(4), get(7), get(7), get(5)]);
     assert!(code.iter().all(|ins| ![set(0), set(1)].contains(&ins.kind)),
         "clock_100 must preserve the input widths");
-    for (local, writes) in [(4, 2), (5, 1), (7, 4)] {
+    let tokens = meter.tokens("clock_100");
+    assert!(tokens.contains("b 1 plus >next_bit b next_bit meet if else 0 return end b 18446744073709551615 xor >mask"));
+    assert!(tokens.contains("b 1 shl >b2 b 63 shr if 18446744073709551615 >twice else b2 >twice end a 1 shr >p loop p twice lt if break end"));
+    assert!(tokens.contains("p 32768 lt if else next_bit mask meet >limit limit 32768 lt if 32768 >limit end"));
+    assert!(tokens.contains("loop p limit lt if break end"));
+    assert!(tokens.contains("p 4 shr >p end p 32768 lt if else 0 return end end b 32767 meet"));
+    assert!(tokens.contains("p 35185445863425 times 1152675210780966911 meet >pair loop pair if else break end"));
+    let [reduce, wide, narrow] = loops.as_slice() else { panic!("expected three 100 scans") };
+    let get = |i| Kind::Local(Local::Get(i));
+    let op = |name| Kind::Op(PRIMITIVES.iter().position(|p| p.0 == name).unwrap());
+    assert_eq!([reduce, wide].map(|l| code[l.0 + 2].kind), [get(4), get(17)]);
+    for (local, writes) in [(4, 2), (5, 1), (9, 1), (16, 1), (17, 2)] {
         assert_eq!(code.iter().filter(|ins| ins.kind == set(local)).count(), writes);
     }
-    let dispatch = |shift| code.windows(5).position(|w| {
-        w[0].kind == get(2) && w[1].kind == Kind::Local(Local::Push(1u64 << shift))
-            && w[2].kind == op("lt") && w[3].kind == Kind::Call(meter.indices["not"])
-            && matches!(w[4].kind, Kind::If(_))
-    }).unwrap() + 4;
-    let wide_dispatch = dispatch(31);
-    let pair_dispatch = dispatch(15);
+    let branch = |words: &[Kind]| code.windows(words.len() + 1).position(|w| {
+        w[..words.len()].iter().map(|ins| ins.kind).eq(words.iter().copied())
+            && matches!(w[words.len()].kind, Kind::If(_))
+    }).unwrap() + words.len();
+    let wide_dispatch = branch(&[get(2), Kind::Local(Local::Push(32768)), op("lt")]);
     assert!(reduce.2 < wide_dispatch && wide_dispatch < wide.0);
-    assert!(wide.2 < pair_dispatch && pair_dispatch < pair.0);
-    let overhead = |bits| entry + meter.prefix_scan_cost("clock_100", &[1; 4], calls, |pc| {
-        if pc == wide_dispatch { Some(bits >= 32) }
-        else if pc == pair_dispatch { Some(bits >= 16) }
-        else { None }
-    });
-    let fixed = [overhead(0), overhead(16), overhead(32)];
-    let repunit_guard = code.windows(6).position(|w| {
-        w[..5].iter().map(|ins| ins.kind).eq([
-            get(5), Kind::Local(Local::Push(1)), op("minus"), get(1), op("eq"),
-        ]) && matches!(w[5].kind, Kind::If(_))
-    }).unwrap() + 5;
-    assert!(repunit_guard < reduce.0);
-    let unit = entry + meter.prefix_scan_cost("clock_100", &[1; 4], calls,
-        |pc| (pc == repunit_guard).then_some(true));
+    let empty_tail = BTreeMap::from([(reduce.0, reduce.1), (wide.0, wide.1)]);
+    let overhead = |branch: &dyn Fn(usize) -> Option<bool>| entry
+        + meter.path_cost_with_closing("clock_100", &[1; 3], calls, &empty_tail, |pc| {
+            if pc == narrow.1 { Some(false) } else { branch(pc) }
+        });
+    let fixed = [false, true].map(|wide| overhead(&|pc| {
+        (pc == wide_dispatch).then_some(!wide)
+    }));
+    let unit_guard = branch(&[get(1), get(16), op("meet")]);
+    assert!(unit_guard < reduce.0);
+    let unit = overhead(&|pc| (pc == unit_guard).then_some(false));
     let rates: Vec<_> = loops.iter().map(|&(start, _, end)| {
         code[start..end].iter().map(|ins| match ins.kind {
             Kind::Loop | Kind::If(_) => 1,
@@ -1129,15 +1145,16 @@ fn clock_100_cost(meter: &Meter<'_>, calls: &BTreeMap<usize, u64>, entry: u64) -
     for (a, row) in table.iter_mut().enumerate().skip(1) {
         for (b, ticks) in row.iter_mut().enumerate().skip(1) {
             if b == 1 { *ticks = unit; continue; }
-            *ticks = (0..=a.saturating_sub(b + 1)).map(|r| {
+            // Shift k >= 1 is reduced exactly when q >= 2^(k+1).
+            // For operand widths a,b the quotient width is a-b or a-b+1.
+            // Price that many visits even when a witness returns early.
+            let drop = a.saturating_sub(b);
+            *ticks = (drop.saturating_sub(2)..=drop.saturating_sub(1)).map(|r| {
                 let n = a - 1 - r;
-                let wide = n.saturating_sub(31).div_ceil(4);
-                let n2 = n - 4 * wide;
-                let pair = n2.saturating_sub(15).div_ceil(2);
-                let narrow = (n2 - 2 * pair).div_ceil(4);
-                fixed[usize::from(n >= 16) + usize::from(n >= 32)]
-                    + r as u64 * rates[0] + wide as u64 * rates[1]
-                    + pair as u64 * rates[2] + narrow as u64 * rates[3]
+                let wide = n.saturating_sub(15).div_ceil(4);
+                let narrow = (n - 4 * wide).div_ceil(4);
+                fixed[usize::from(wide != 0)]
+                    + r as u64 * rates[0] + wide as u64 * rates[1] + narrow as u64 * rates[2]
             }).max().unwrap();
         }
     }
@@ -1320,17 +1337,23 @@ fn clock_missing_100_costs(
             for a in 1..=upper {
                 for b in lower..=if pos == 1 { 64 } else { a - 1 } {
                     let (full, trimmed) = pair[a][b];
+                    // From call 2 all divisors are odd on this path:
+                    // the first completed pair rules out an even divisor,
+                    // and an odd dividend with an even divisor has 100
+                    // in its final trial. A two-bit divisor is therefore 3,
+                    // which takes the same repunit exit as 1.
+                    let fast_cost = fast[a][if pos > 1 && b == 2 { 1 } else { b }];
                     let early = before_101 + a.saturating_sub(b + 1) as u64 * reduction;
                     let rem = if pos == 1 { a.min(b) } else { (a - 1).min(b) };
                     for (flags, ticks) in prior[a][b].into_iter().enumerate() {
                         let Some(ticks) = ticks else { continue; };
-                        let last = if flags == ONLY_100 { fast[a][b] } else { full.max(trimmed).max(early) };
+                        let last = if flags == ONLY_100 { fast_cost } else { full.max(trimmed).max(early) };
                         bounds[rounds] = bounds[rounds].max(ticks + last);
                         for after in flags..=ONLY_100 {
                             if after & flags != flags { continue; }
                             let mut cap = rem;
                             if after & KNOWN_111 == 0 && pos > 1 { cap = cap.min(a - b); }
-                            let body = if flags == ONLY_100 { fast[a][b] }
+                            let body = if flags == ONLY_100 { fast_cost }
                                 else if after & KNOWN_101 == 0 { early } else { full };
                             next[b][cap][after] = next[b][cap][after].max(Some(ticks + body));
                         }
@@ -1527,6 +1550,49 @@ fn clock_mixed_respects_the_short_dispatch_and_analytic_exits() {
 }
 
 #[test]
+#[should_panic(expected = "111 must be included from round 22")]
+fn clock_meter_requires_the_proved_111_threshold() {
+    let bad = COMPILER.replace("21 count lt if 52992", "22 count lt if 52992");
+    assert_ne!(bad, COMPILER);
+    compiler_calls(&Meter::parse(&bad));
+}
+
+#[test]
+fn clock_trials_include_111_at_the_proved_threshold() {
+    let meter = Meter::new();
+    let start = meter.functions.last().unwrap().pos;
+    for count in [21, 22] {
+        for inverted in [false, true] {
+            let (mut x, mut y) = (2u64, 1u64);
+            for _ in 1..count - usize::from(inverted) { (x, y) = (x + y, x); }
+            if inverted { (x, y) = (y, x); }
+            let (mut a, mut b) = (x, y);
+            let mut used = ColumnUses::default();
+            let mut witnessed = false;
+            for _ in 0..count {
+                let r = restore(&mut used, a, b, |_, _, row| {
+                    witnessed |= row.inputs.contains(&[1, 1, 1]);
+                });
+                (a, b) = (b, r);
+            }
+            assert!(witnessed && b == 0);
+            let source = format!(
+                "{}fn main | out : buf >out out {x} {y} {count} clock_trials append_word drop \
+                 `program.rs` out save `program.nodes` buf save 0 ;", &COMPILER[..start]);
+            let run = |src: &str| {
+                let test = Meter::parse(src);
+                super::replay::replay(&test.functions, src.as_bytes(), COMPILER_FUEL as usize).unwrap()
+            };
+            let base = run(&source);
+            let charged = run(&source.replace("52992 >sel", "0 drop 52992 >sel"));
+            assert_eq!(base.files["program.rs"], b" 65280");
+            assert_eq!(base.files, charged.files);
+            assert_eq!(charged.stats.ticks - base.stats.ticks, if count == 22 { 3 } else { 0 });
+        }
+    }
+}
+
+#[test]
 fn clock_switches_prefix_scans_at_four_rounds() {
     let compiler = Meter::new();
     let start = compiler.functions.last().unwrap().pos;
@@ -1668,7 +1734,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
         ("clock_trials", [1, 1, 1, 0]),
         // The final board guard exits to the expensive proof suffix,
         // so the maximum path never adds a write on that visit.
-        ("append_word", [3, 5, 26, 92]),
+        ("append_word", [3, 5, 21, 92]),
     ] {
         let mut extra = COMPILER.to_owned();
         extra.insert_str(meter.functions[meter.indices[name]].code[0].pos, "0 drop ");
@@ -1691,7 +1757,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     assert!(after[1] > before[1]);
     // Marginal charge on the maximizing path. An individual path
     // can perform more reductions while taking fewer ordinary scans.
-    assert_eq!(after[2] - before[2], 3 * 37);
+    assert_eq!(after[2] - before[2], 3 * 42);
     assert_eq!([after[0], after[3]], [before[0], before[3]]);
 
     let charged = COMPILER.replace("b mask meet >part", "0 drop b mask meet >part");
@@ -2149,7 +2215,7 @@ fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
 #[test]
 #[should_panic(expected = "prefix scan must advance by its accounted prefix count")]
 fn clock_100_rejects_a_three_bit_stride() {
-    let changed = COMPILER.replace("p 4 shr >p\n    end\n    p gap lt", "p 3 shr >p\n    end\n    p gap lt");
+    let changed = COMPILER.replace("p 4 shr >p\n    end\n    p 32768 lt if else", "p 3 shr >p\n    end\n    p 32768 lt if else");
     assert_ne!(changed, COMPILER);
     Meter::parse(&changed).prefix_loops("clock_100");
 }
@@ -2157,8 +2223,8 @@ fn clock_100_rejects_a_three_bit_stride() {
 #[test]
 #[should_panic(expected = "clock_100 must preserve the input widths")]
 fn clock_100_rejects_an_overwritten_divisor() {
-    let changed = COMPILER.replace("gap 1 minus b eq if 0 return end",
-        "gap 1 minus b eq if 0 return end 1 >b");
+    let changed = COMPILER.replace("b next_bit meet if else 0 return end",
+        "b next_bit meet if else 0 return end 1 >b");
     assert_ne!(changed, COMPILER);
     let meter = Meter::parse(&changed);
     compiler_calls(&meter);
@@ -2186,6 +2252,29 @@ fn clock_only_100_covers_each_wide_alignment() {
         let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
         assert_eq!(run.files["program.rs"], b" 65280", "wide alignment {shift}");
+    }
+}
+
+#[test]
+fn clock_only_100_rolls_packed_prefixes_without_spilling() {
+    let meter = Meter::new();
+    let start = meter.functions.last().unwrap().pos;
+    for (a, b, first) in [(480u64, 247u64, Some(5)), (32, 9, None)] {
+        let mut witness = None;
+        restore(&mut ColumnUses::default(), a, b, |k, _, row| {
+            if k > 0 && row.inputs.contains(&[1, 0, 0]) { witness = Some(k); }
+        });
+        assert_eq!(witness, first, "{a}/{b}");
+        let source = format!(
+            "{}fn main | out : buf >out out {a} {b} clock_100 append_word drop \
+             `program.rs` out save `program.nodes` buf save 0 ;",
+            &COMPILER[..start],
+        );
+        let test = Meter::parse(&source);
+        let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
+            .unwrap();
+        let flag: &[u8] = if first.is_some() { b" 4096" } else { b" 0" };
+        assert_eq!(run.files["program.rs"], flag, "{a}/{b}");
     }
 }
 
