@@ -769,21 +769,58 @@ mod call_regressions {
         }
     }
 
+    use crate::meter::COMPILER;
+
+    fn front_id(functions: &[Function], prefix: &str) -> usize {
+        functions.iter().position(|f| COMPILER[f.pos..].starts_with(prefix)).unwrap()
+    }
+
+    #[test]
+    fn front_width_and_slot_guards_match_resolved_operands() {
+        use omega64lang_core::{admissible, business_graph::replay_value};
+
+        let functions = source::parse(COMPILER.as_bytes()).unwrap();
+        let caller = front_id(&functions, "fn parse_row ");
+        let width = front_id(&functions, "fn width ");
+        let accepts = front_id(&functions, "fn accepts ");
+        let invoke = |callee, args: &[u64]| {
+            let mut vm = interpreter(&functions, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let mut stack = args.iter().copied().map(literal).collect();
+            vm.call(caller, callee, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            assert_eq!(stack.len(), 1);
+            stack[0].value
+        };
+        for op in 1..=33 {
+            // Choose a legal row to obtain the independently verified machine arity.
+            let y = u64::from(matches!(op, 11 | 12 | 14 | 30 | 31));
+            let x = u64::from(matches!(op, 11 | 12));
+            let (_, used) = replay_value(op, x, y, 0).unwrap();
+            assert_eq!(invoke(width, &[op]), used, "width of {op}");
+            for k in 0..3 {
+                for x in [0, 1, 2, 3, 4, 5, 7, 8, 63, 64, u64::MAX] {
+                    for edge in [false, true] {
+                        let args = [op, used, k, x, edge as u64];
+                        assert_eq!(invoke(accepts, &args), admissible(op, k, x, edge) as u64,
+                            "accepts {args:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn front_layout_matches_receiver_for_every_view_triple() {
-        use crate::meter::COMPILER;
         use omega64lang_core::{layout, Layout::*};
 
         let bytes = COMPILER.as_bytes();
         let functions = source::parse(bytes).unwrap();
-        let find = |prefix: &str| functions.iter()
-            .position(|f| COMPILER[f.pos..].starts_with(prefix)).unwrap();
-        let caller = find("fn parse_row ");
-        let callee = find("fn layout ");
+        let caller = front_id(&functions, "fn parse_row ");
+        let callee = front_id(&functions, "fn layout ");
         let mut vm = interpreter(&functions, TICK_LIMIT);
         vm.bytes = bytes;
         let mut stack = Vec::new();
-        vm.call(functions.len() - 1, find("fn view_names "), ROOT_FRAME, &mut stack, |e| e)
+        vm.call(functions.len() - 1, front_id(&functions, "fn view_names "), ROOT_FRAME, &mut stack, |e| e)
             .unwrap();
         let ids = &vm.heap.buffers()[stack[0].value as usize];
         let names: Vec<_> = ids.iter().map(|&id| vm.bytes(id).unwrap()).collect();

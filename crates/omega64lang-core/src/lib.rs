@@ -75,7 +75,8 @@ pub fn bind(prior: &[u64], line: usize, raw: u64, edge: bool) -> Option<u64> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> 1<=op<=33 && slot<3,
+    ensures ok == business_graph::accepts_slot(op, slot, value, edge),
+        ok ==> 1<=op<=33 && slot<3,
         ok && op==19 ==> !edge && value==0,
         ok && (op==30 || op==31) && slot==1 ==> value>0,
 ))]

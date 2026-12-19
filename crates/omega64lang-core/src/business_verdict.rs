@@ -53,6 +53,8 @@ pub open spec fn translation(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
     let rows = render::canonical_statements(nodes);
     &&& input::inputs(source, expected, nodes, goals, names())
     &&& graph::closed(nodes, goals)
+    &&& forall |i: int| 0 <= i < nodes.len() ==>
+        #[trigger] graph::front_operands(goals[i], nodes[i].refs)
     &&& exists |views: Seq<crate::Layout>| #[trigger] views.len() == nodes.len()
         && graph::view_prefix(nodes, views)
     &&& render::sole_entry(reference, head.len() as int)
@@ -68,7 +70,10 @@ proof fn traces(nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>, entr
         graph::closed(nodes, goals),
         render::exact_entry(entry, nodes, names()),
         graph::rendered(nodes, render::canonical_statements(nodes)),
-    ensures executions(entry, render::canonical_statements(nodes), goals),
+    ensures
+        executions(entry, render::canonical_statements(nodes), goals),
+        forall |i: int| 0 <= i < nodes.len() ==>
+            #[trigger] graph::front_operands(goals[i], nodes[i].refs),
 {
     let rows = render::canonical_statements(nodes);
     let outputs = Seq::new(goals.len(), |i: int| goals[i].out);

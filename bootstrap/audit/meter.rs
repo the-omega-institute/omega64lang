@@ -3641,6 +3641,10 @@ fn ordinary_front_meter_detects_a_changed_cursor_and_preserves_first_error() {
     let conflict = "plus 0 0 0\nstep $0 0 $0";
     let error = replay_front(COMPILER, conflict, COMPILER_FUEL as usize).unwrap_err();
     assert!(error.ends_with("incompatible layout at operand 3 on line 2"), "{error}");
+    replay_front(COMPILER, "plus 0 0 0\nneg $0 0 0", COMPILER_FUEL as usize).unwrap();
+    let edge = "plus 0 0 0\nneg $0 $0 0";
+    let error = replay_front(COMPILER, edge, COMPILER_FUEL as usize).unwrap_err();
+    assert!(error.ends_with("invalid operand 2 on line 2"), "{error}");
     println!("{error}");
 }
 

@@ -699,6 +699,48 @@ pub open spec fn row_domain(op: u64, x: u64, y: u64, z: u64) -> bool {
     crate::native_laws::domain(op,x,y,z)
 }
 
+/// A padding slot must be a literal zero, even when an earlier row returned zero.
+pub open spec fn accepts_slot(op: u64, k: u64, x: u64, edge: bool) -> bool {
+    &&& 1 <= op <= 33 && k < 3
+    &&& if k >= machine_arity(op) { x == 0 && !edge }
+        else { match op {
+            5 | 28 | 29 => k != 1 || x < 64,
+            10 | 33 => k != 2 || x < 4,
+            11 | 12 => x != 0,
+            13 => x < 3 + k,
+            14 | 30 | 31 => k != 1 || x != 0,
+            15 | 17 | 18 => x < 64,
+            16 => x < 8,
+            _ => true,
+        } }
+}
+
+/// Only the lane rules and plane inclusion still relate different operands.
+pub open spec fn front_operands(g: Goal, refs: u64) -> bool {
+    &&& refs < 8
+    &&& accepts_slot(g.op, 0, g.x, reference_at(refs, 0))
+    &&& accepts_slot(g.op, 1, g.y, reference_at(refs, 1))
+    &&& accepts_slot(g.op, 2, g.z, reference_at(refs, 2))
+    &&& match g.op {
+        7 | 8 => lane_domain(io(g.op, g.x, g.y, g.z, 0)),
+        15 => g.x & g.y == g.y,
+        _ => true,
+    }
+}
+
+pub proof fn front_operands_exact(g: Goal, refs: u64)
+    ensures front_operands(g, refs) <==>
+        arity(g, refs) && row_domain(g.op, g.x, g.y, g.z),
+{
+    if refs >= 8 || g.op == 0 || g.op > 33 { return; }
+    assert((refs & 4 == 0) == (refs < 4)
+        && (refs & 6 == 0) == (refs < 2)
+        && (refs & 6 == 0) == (refs & 4 == 0 && refs & 2 == 0)
+        && (refs == 0) == (refs & 6 == 0 && refs & 1 == 0))
+        by(bit_vector) requires refs < 8;
+    if g.op == 15 { crate::native_laws::plane_subset(g.x,g.y); }
+}
+
 /// The resolved word rule before the replayer attaches reference flags.
 pub open spec fn replay_accepts(op: u64, x: u64, y: u64, z: u64, out: u64) -> bool {
     let g = io(op, x, y, z, out);
@@ -889,6 +931,7 @@ pub proof fn checked_trace(nodes: Seq<RawNode>, s: Seq<Statement>, goals: Seq<Go
     requires closed(nodes, goals), rendered(nodes, s),
     ensures
         observations(s, Seq::new(goals.len(), |i: int| goals[i].out), goals),
+        forall |i: int| 0 <= i < s.len() ==> #[trigger] front_operands(goals[i], nodes[i].refs),
         forall |i: int| 0 <= i < s.len() ==> #[trigger]
             row_domain(goals[i].op, goals[i].x, goals[i].y, goals[i].z),
 {
@@ -906,6 +949,12 @@ pub proof fn checked_trace(nodes: Seq<RawNode>, s: Seq<Statement>, goals: Seq<Go
         row_domain(goals[i].op, goals[i].x, goals[i].y, goals[i].z) by {
         assert(closed_row(nodes, goals, i));
         row_ready(nodes, goals, outputs, i);
+    }
+    assert forall |i: int| 0 <= i < s.len() implies
+        #[trigger] front_operands(goals[i], nodes[i].refs) by {
+        assert(closed_row(nodes, goals, i));
+        assert(row_domain(goals[i].op, goals[i].x, goals[i].y, goals[i].z));
+        front_operands_exact(goals[i], nodes[i].refs);
     }
 }
 
