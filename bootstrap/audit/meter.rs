@@ -224,14 +224,13 @@ impl<'a> Meter<'a> {
         loops
     }
 
-    // The final visit to a row loop stops at its leading break. Charge
-    // that guard once in addition to the full visits for actual rows.
-    fn closing_guard(&self, name: &str) -> Option<u64> {
+    // Charge the final visit to a lead guard separately from full visits.
+    fn closing_guard(&self, name: &str, cursor: &str, input: &str) -> Option<u64> {
         let code = &self.functions[self.indices[name]].code;
         let start = code.iter().position(|ins| ins.kind == Kind::Loop)?;
         let guard = code.get(start..start + 8)?;
         let word = |i: usize| self.bytes[guard[i].pos..].split_ascii_whitespace().next();
-        if word(1) != Some("at") || word(2) != Some("rows") {
+        if word(1) != Some(cursor) || word(2) != Some(input) {
             return None;
         }
         let [Kind::Loop, Kind::Local(Local::Get(_)), Kind::Local(Local::Get(_)),
@@ -316,7 +315,7 @@ fn row_exit_charges_only_the_closing_guard() {
             let run = super::replay::replay(&meter.functions, source.as_bytes(), 1024).unwrap();
             let calls = BTreeMap::new();
             let bound = meter.cost("main", &[count as u64], &calls)
-                + meter.closing_guard("main").unwrap();
+                + meter.closing_guard("main", "at", "rows").unwrap();
             assert_eq!(3 + bound, run.stats.ticks as u64, "{count} rows, {work}");
         }
     }
@@ -327,7 +326,7 @@ fn row_exit_requires_the_immediate_break_on_the_row_boundary() {
     for guard in ["at rows len eq if 0 drop break end", "at at len eq if break end",
         "i rows len eq if break end", "at rows len lt if break end"] {
         let source = format!("fn main | rows at i : buf >rows loop {guard} end 0 ;");
-        assert_eq!(Meter::parse(&source).closing_guard("main"), None, "{guard}");
+        assert_eq!(Meter::parse(&source).closing_guard("main", "at", "rows"), None, "{guard}");
     }
 }
 
@@ -1130,9 +1129,10 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
         ("digit", &[]),
         ("space", &[]),
         ("nl", &[]),
-        ("find", &[34]),
         ("append_word", &[]),
         ("op_names", &[]),
+        ("operation_index", &[]),
+        ("operation_id", &[]),
         ("view_names", &[]),
         ("width", &[]),
         ("accepts", &[]),
@@ -1185,6 +1185,8 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
     ] {
         let cost = match name {
             "clock_slots" | "clock_mixed" => meter.prefix_scan_cost(name, loops, &calls, |_| None),
+            "operation_id" | "width" | "accepts" | "compatible" | "layout" =>
+                meter.path_cost(name, loops, &calls),
             _ => meter.cost(name, loops, &calls),
         };
         calls.insert(meter.indices[name], cost);
@@ -1484,6 +1486,26 @@ fn short_clock_fits_its_static_budget() {
     assert!(one_to_three.max(four_to_five) <= 19_055);
 }
 
+fn parse_row_cost(meter: &Meter<'_>, calls: &BTreeMap<usize, u64>) -> u64 {
+    let code = &meter.functions[meter.indices["parse_row"]].code;
+    let start = code.iter().position(|ins| ins.kind == Kind::Loop).unwrap();
+    let end = code.iter().position(|ins| ins.kind == Kind::End(Some(start))).unwrap();
+    let words = |range: std::ops::Range<usize>| {
+        code[range].iter().map(|ins| meter.bytes[ins.pos..].split_ascii_whitespace().next().unwrap())
+            .collect::<Vec<_>>()
+    };
+    // k starts at zero. The sole update takes the one-based operand
+    // index, and the third pass exits before another visit.
+    assert_eq!(words(start..start + 5), ["loop", "k", "1", "plus", ">operand"]);
+    assert_eq!(words(end - 8..end), ["operand", ">k", "k", "3", "eq", "if", "break", "end"]);
+    assert_eq!(code[end - 3].kind, Kind::If(end));
+    assert_eq!(code[end - 2].kind, Kind::Break(end + 1));
+    let tokens = meter.tokens("parse_row");
+    assert_eq!(tokens.split_whitespace().filter(|&token| token == ">k").count(), 1);
+    assert_eq!(tokens.split_whitespace().filter(|&token| token == ">operand").count(), 1);
+    meter.path_cost("parse_row", &[3], calls)
+}
+
 #[test]
 fn ordinary_meter_is_derived_from_compiler_instructions() {
     let meter = Meter::new();
@@ -1504,6 +1526,7 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     let fields_inner = fields_of(1, 1) - fields_of(1, 0);
     let parse_line = parse(1) - parse(0);
     let number_digit = number(1) - number(0);
+    let number_end = number(0) + meter.closing_guard("number", "i", "token").unwrap();
     let board_row = boards(1, &calls) - boards(0, &calls);
     let render_row = render(1) - render(0);
 
@@ -1515,15 +1538,15 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     let per_byte = line_scan + fields_outer + fields_inner + number_digit;
     let per_line = line_end(0) + line_scan + fields_of(0, 0) + fields_outer + parse_line;
     let per_row = 4 * fields_inner
-        + 3 * number(1)
-        + meter.cost("parse_row", &[4], &calls)
+        + 3 * number_end
+        + parse_row_cost(&meter, &calls)
         + board_row
         + render_row;
     let fixed = 3
         + meter.cost("main", &[], &calls)
         + parse(1)
-        + render(0) + meter.closing_guard("render").unwrap()
-        + boards(0, &calls) + meter.closing_guard("sel_column_proofs").unwrap();
+        + render(0) + meter.closing_guard("render", "at", "rows").unwrap()
+        + boards(0, &calls) + meter.closing_guard("sel_column_proofs", "at", "rows").unwrap();
     assert!(per_byte <= FUEL_PER_SOURCE_BYTE);
     assert!(per_line <= FUEL_PER_PHYSICAL_LINE);
     println!("per_byte {per_byte} lines {per_line} per_row {per_row} fixed {fixed}, board_row {board_row}, render {render_row}");
@@ -2934,9 +2957,9 @@ fn ordinary_front_line_proof_matches_compiler_control() {
     assert_eq!(
         tokens("parse"),
         concat!(
-            "fn parse src names | rows i line stop fields : buf >rows ",
+            "fn parse src names | rows i line stop fields index : buf >rows operation_index >index ",
             "loop i src len lt not if break end line 1 plus >line src i line_end >stop ",
-            "src i stop 1 fields_of >fields fields len if fields rows names line parse_row drop end ",
+            "src i stop 1 fields_of >fields fields len if fields rows names index line parse_row drop end ",
             "stop 1 plus >i end rows len not if `empty program` fail end rows ;",
         )
     );
@@ -2970,6 +2993,36 @@ fn ordinary_front_accounts_for_the_eof_guard() {
         );
         println!("{} bytes, {lines} lines, parse {}, line_end {}, number {numbers}", input.len(), expected.parse, expected.line_end);
     }
+}
+
+#[test]
+fn ordinary_front_index_resolves_the_catalogue_and_rejects_collisions() {
+    use std::fmt::Write;
+    use omega64lang_core::business_input::NAMES;
+
+    let meter = Meter::new();
+    let start = meter.functions.last().unwrap().pos;
+    let mut source = format!(
+        "{}fn main | names index out : op_names >names operation_index >index buf >out ",
+        &COMPILER[..start],
+    );
+    let mut expected = String::new();
+    let words = NAMES.into_iter().zip(1..=33).chain([
+        ("plvs", 0), // Same first byte, length and last byte as plus.
+        ("p", 0), ("PLUS", 0),
+    ]);
+    for (word, op) in words {
+        write!(source, "out names index `{word}` operation_id append_word drop ").unwrap();
+        write!(expected, " {op}").unwrap();
+    }
+    source.push_str("`program.rs` out save `program.nodes` buf save 0 ;");
+    let test = Meter::parse(&source);
+    let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
+        .unwrap();
+    assert_eq!(run.files["program.rs"], expected.as_bytes());
+    let error = replay_front(COMPILER, "plus 0 0 0\n# skip\nplvs 0 0 0", COMPILER_FUEL as usize)
+        .unwrap_err();
+    assert!(error.ends_with("unknown operation on line 3"), "{error}");
 }
 
 #[test]
@@ -3072,7 +3125,7 @@ fn ordinary_number_proof_matches_source_and_reports_the_first_byte() {
     let row = meter.tokens("parse_row");
     let (classify, _) = row.split_once(" >raw raw >v ").unwrap();
     assert!(classify.ends_with(concat!(
-        "fields k 1 plus get >token token 0 get 36 eq >edge edge >start 10 >radix ",
+        "fields operand get >token token 0 get 36 eq >edge edge >start 10 >radix ",
         "token len 2 lt not if token 0 get 48 eq token 1 get 120 eq meet ",
         "if 2 >start 16 >radix end end token start radix err number",
     )));
