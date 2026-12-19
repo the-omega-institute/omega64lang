@@ -291,7 +291,19 @@ fn successive_loops_use_their_own_visit_limits() {
 // Euclidean division gives s_j - s_(j+1) >= 2^-e, e=d_j+d_(j+1),
 // for j=0..i-2. Since 32*2^-e >= 6-e for integer e >= 0 (the line
 // through e=4,5), telescoping gives 2(64-width(X_i)) > 6(i-1)-32.
-// Hence width(X_i) <= 82-3i in all cases, impossible at i=28.
+// Hence width(X_i) <= 82-3i in all cases.
+//
+// At i=26 we need X_i >= 2 to divide by another positive remainder.
+// Missing 100 is already impossible: adding k=4 gives another
+// (26-3)-14 = 9 factors, so the total is at least 70.
+// For 101 or 111, expand s_j >= s_(j+1) + 2^-e_j s_(j+2).
+// In addition to 1 and all 25 single terms this includes every
+// product of two nonadjacent terms. Sum e_j <= 124. The 276 pairs
+// have total exponent <= 23*124. Using 32*2^-e >= 6-e on singles
+// and 2048*2^-e >= 12-e on products gives
+// s_0 >= 1 + 26/32 + 460/2048 > 2, impossible. Thus even with
+// an initial swap there are at most 27 calls, and a chain reaching
+// visit 28 already has all slots in the union of its prefix trials.
 fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> u64 {
     let slots = meter.indices["clock_slots"];
     let board = &meter.functions[meter.indices["clock_board"]];
@@ -308,15 +320,32 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> u64 {
     // scan starts at X_i >> 1, halves every visit and stops below a
     // positive threshold, so width includes the closing guard. The
     // single- and multi-slot scans are exclusive branches.
-    let widths = std::iter::once(64).chain((0..28).map(|i| 64.min(82 - 3 * i)));
-    let mut outer = calls.clone();
+    let widths = std::iter::once(64).chain((0..26).map(|i| 64.min(82 - 3 * i)));
+    // A chain of at most five divisions may use clock_mixed. Longer
+    // chains include at least five ordered pairs: the sixth visit
+    // guarantees slots 000..011 and 110 as proved above. Even when
+    // already saturated, sel keeps those slots and never loses one.
+    let short = meter.path_cost("clock_board", &[6, 6], calls);
+    let mut long = calls.clone();
+    long.insert(meter.indices["clock_mixed"], 0);
+    let mut outer = long.clone();
     outer.insert(slots, 0);
-    let visits = widths.clone().count() as u64 + 1;
-    let mut cost = meter.path_cost("clock_board", &[93, visits], &outer);
-    for width in widths {
-        cost += meter.path_cost("clock_slots", &[width, width], calls);
+    // Direct full trials run at counts 0..4. Direct trial-one
+    // updates run at counts 5..26. All later visits are saturated.
+    // Calls within clock_slots retain their complete costs.
+    let mut finals = 0;
+    for (name, count) in [("div_used", 5), ("clock_ones", 22)] {
+        let callee = meter.indices[name];
+        assert_eq!(board.code.iter().filter(|ins| ins.kind == Kind::Call(callee)).count(), 1);
+        outer.insert(callee, 0);
+        finals += count * calls[&callee];
     }
-    cost
+    let visits = widths.clone().count() as u64 + 1;
+    let mut cost = meter.path_cost("clock_board", &[93, visits], &outer) + finals;
+    for width in widths {
+        cost += meter.path_cost("clock_slots", &[width, width], &long);
+    }
+    short.max(cost)
 }
 
 fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
@@ -382,6 +411,9 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
         ("trial_slots", &[]),
         ("long_div", &[65]),
         ("increments", &[]),
+        ("clock_ones", &[]),
+        ("clock_tail", &[]),
+        ("clock_mixed", &[64]),
         ("clock_slots", &[64, 64]),
         ("crt_board", &[3]),
         ("lane_board", &[7, 7]),
@@ -391,7 +423,7 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
         ("count_board", &[31, 65]),
     ] {
         let cost = match name {
-            "clock_slots" => meter.path_cost(name, loops, &calls),
+            "clock_slots" | "clock_mixed" => meter.path_cost(name, loops, &calls),
             _ => meter.cost(name, loops, &calls),
         };
         calls.insert(meter.indices[name], cost);
@@ -412,7 +444,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     let delta = compiler_calls(&changed)[&board] - compiler_calls(&meter)[&board];
     // One literal and one drop cost three ticks. Allow the reversed
     // pair, then every ordered pair until the last missing slot.
-    assert_eq!(delta, 3 * 29);
+    assert_eq!(delta, 3 * 27);
 }
 
 #[test]
@@ -786,6 +818,15 @@ fn clock_keeps_unsaturated_paths_and_counter_boundaries() {
 #[test]
 fn clock_slots_include_only_visited_subtractions_at_full_width() {
     for (a, b) in [
+        (5, 8),
+        (8, 13),
+        (13, 8),
+        (13, 21),
+        (196418, 317811),
+        (317811, 514229),
+        (514229, 832040),
+        (u64::MAX - 8, (1 << 63) - 8),
+        (1152922604118999040, 9223389629049208834),
         (535, 2223),
         (0, 1 << 63),
         (1, 1 << 63),

@@ -377,9 +377,51 @@ fn increments sel count | :
   3 count lt if sel 32 or >sel end
   sel
 ;
+# For a trial one, difference = 1 xor divisor xor borrow. Once
+# 110 is known, just split trial ones by the difference digit.
+fn clock_ones sel b kept changed | :
+  kept b or b xor if sel 4096 or >sel end
+  kept b meet if sel 32768 or >sel end
+  changed b or b xor if sel 8192 or >sel end
+  sel
+;
+fn clock_tail sel a top prefix | :
+  # At column h the tail supplies 010 for positive prefixes
+  # and 011 for prefix zero. The first one of an even prefix
+  # clears the borrow below h.
+  sel 1024 or >sel
+  a 63 shr not if sel 2048 or >sel end
+  prefix if
+    sel 16640 or >sel
+    prefix prefix 1 minus meet if sel 4096 or >sel end
+    prefix prefix 1 plus meet if sel 8192 or >sel end
+  end
+  # Above h the borrow is one. At h=63, 001 instead requires
+  # a tail prefix ending in 00.
+  top 63 shr not prefix prefix 1 shr or 9223372036854775807 eq not or
+  if sel 512 or >sel end
+  sel
+;
+# Short chains may still need the trial-zero columns and 110.
+fn clock_mixed sel a b prefix stop twice top | n c p0 p1 p4 p5 :
+  loop
+    prefix stop lt if break end
+    prefix twice rem >n
+    n b xor n b minus xor >c
+    p0 n c or 18446744073709551615 xor or >p0
+    p1 n c or n xor or >p1
+    p4 n c or c xor or >p4
+    p5 n c meet or >p5
+    prefix 1 shr >prefix
+  end
+  sel p0 b 8 trial_slots p1 b 9 trial_slots
+      p4 b 12 trial_slots p5 b 13 trial_slots >sel
+  top if sel a top prefix clock_tail return end
+  sel
+;
 # The restored trial for prefix p is p mod (2*b). When b has
 # bit 63 set, all prefixes are smaller than that modulus.
-fn clock_slots sel a b | low twice n c p0 p1 p4 p5 missing mask flip
+fn clock_slots sel a b | low twice n c kept changed missing mask flip
     prefix top gap second stop digit :
   b 0 b minus meet >low
   a 1 shr >prefix
@@ -536,39 +578,23 @@ fn clock_slots sel a b | low twice n c p0 p1 p4 p5 missing mask flip
       prefix 1 shr >prefix
     end
   else
-    # Accumulate the remaining trial columns by digit and borrow.
+    sel 20224 meet 20224 eq not if
+      sel a b prefix stop twice top clock_mixed return
+    end
     loop
       prefix stop lt if break end
       prefix twice rem >n
-      n b xor n b minus xor >c
-      p0 n c or 18446744073709551615 xor or >p0
-      p1 n c or n xor or >p1
-      p4 n c or c xor or >p4
-      p5 n c meet or >p5
+      n b minus >c
+      kept n c meet or >kept
+      changed n c or c xor or >changed
       prefix 1 shr >prefix
     end
-    sel p0 b 8 trial_slots p1 b 9 trial_slots
-        p4 b 12 trial_slots p5 b 13 trial_slots >sel
+    sel b kept changed clock_ones >sel
   end
-  top if
-    # At column h the tail supplies 010 for positive prefixes
-    # and 011 for prefix zero. The first one of an even prefix
-    # clears the borrow below h.
-    sel 1024 or >sel
-    a 63 shr not if sel 2048 or >sel end
-    prefix if
-      sel 16640 or >sel
-      prefix prefix 1 minus meet if sel 4096 or >sel end
-      prefix prefix 1 plus meet if sel 8192 or >sel end
-    end
-    # Above h the borrow is one. At h=63, 001 instead requires
-    # a tail prefix ending in 00.
-    top 63 shr not prefix prefix 1 shr or 9223372036854775807 eq not or
-    if sel 512 or >sel end
-  end
+  top if sel a top prefix clock_tail return end
   sel
 ;
-fn clock_board x y goal sound sums pairs out nodes | sel r n count odd a b :
+fn clock_board x y goal sound sums pairs out nodes | sel r n count odd a b d :
   y not if `zero divisor` fail end
   x >a y >b 1 >odd
   loop
@@ -578,7 +604,20 @@ fn clock_board x y goal sound sums pairs out nodes | sel r n count odd a b :
     # earlier prefixes. One full set covers every remaining trial.
     sel 65280 meet 65280 eq not if
       a 1 shr b rem 1 shl a 1 meet or >n
-      sel n b n b minus 8 div_used >sel
+      count 5 lt if
+        sel n b n b minus 8 div_used >sel
+      else
+        # By visit six there are at least five ordered pairs.
+        # Their prefixes supply 000, 001, 010, 011 and 110.
+        # By visit 28 the normalized-width bound in clock_board_cost
+        # forces all eight. Still write every remainder below.
+        count 27 eq if
+          sel 65280 or >sel
+        else
+          n b minus >d
+          sel 20224 or b n d meet n d or d xor clock_ones >sel
+        end
+      end
     end
     a b rem >r
     nodes r append_word drop
