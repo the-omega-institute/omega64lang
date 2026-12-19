@@ -696,9 +696,116 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     [small_short, easy_short, medium, saturated]
 }
 
+// At shift k the restoring trial is (a >> k) - 2*b*(q >> (k+1)).
+// The low 6-k bits survive reducing a, b and q modulo 64. Finding
+// 100 there rules out an entry still missing that slot on the next call.
+fn may_lack_100(a: usize, b: usize, q: usize) -> bool {
+    (0..6).all(|k| {
+        let n = (a >> k).wrapping_sub(2 * b * (q >> (k + 1)));
+        n & !b & n.wrapping_sub(b) & ((64 >> k) - 1) == 0
+    })
+}
+
+// A missing 100 on entry to call 2 implies an odd first divisor.
+// Every final trial has already run. An odd dividend and even
+// divisor would have given 100 at bit 0, so all divisors are odd.
+// From call 2, each completed step with a successor has odd a,b,c
+// and positive even q in a = q*b+c. Track a bound on a for each
+// pair of low six digits (A,B). Q is q modulo 64, with 0 read as 64.
+fn absent_100_widths(first: u64) -> [usize; 28] {
+    const M: usize = 64;
+    const N: usize = M / 2;
+    let mut edges = vec![Vec::new(); N * N];
+    for a in (1..M).step_by(2) {
+        for b in (1..M).step_by(2) {
+            for q in (2..=M).step_by(2) {
+                if may_lack_100(a, b, q) {
+                    let c = a.wrapping_sub(q * b) % M;
+                    edges[a / 2 * N + b / 2].push((b / 2 * N + c / 2, q as u64));
+                }
+            }
+        }
+    }
+    let mut widths = [64; 28];
+    widths[2] = 64 - first.leading_zeros() as usize;
+    let mut largest = [first; N * N];
+    for width in &mut widths[3..] {
+        let mut next = [0; N * N];
+        for (bound, choices) in largest.iter().zip(&edges) {
+            // c > 0, so b <= (bound-1)/Q. Allow every positive b
+            // under that cap, even if its high digits are infeasible.
+            if *bound == 0 { continue; }
+            for &(to, q) in choices {
+                next[to] = next[to].max((bound - 1) / q);
+            }
+        }
+        largest = next;
+        *width = 64 - largest.iter().max().unwrap().leading_zeros() as usize;
+    }
+    widths
+}
+
+#[test]
+fn low_trial_filter_matches_independent_subtraction() {
+    // Add a high bit to b so every residue c is a valid remainder.
+    // Include q = 64, whose representative must remain positive.
+    for b in (65..128usize).step_by(2) {
+        for c in (1..64).step_by(2) {
+            for q in (2..=64).step_by(2) {
+                let a = q * b + c;
+                let witness = (0..6).any(|k| {
+                    let trial = (a >> k) % (2 * b);
+                    (0..6 - k).any(|j| {
+                        let bit = 1 << j;
+                        trial & bit != 0 && b & bit == 0 && trial % bit >= b % bit
+                    })
+                });
+                assert_eq!(may_lack_100(a % 64, b % 64, q), !witness, "{a}/{b}");
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_100_widths_cover_restoring_trials() {
+    let check = |x: u64, y: u64, widths: &[usize; 28]| {
+        let (mut a, mut b) = (u128::from(x), u128::from(y));
+        let mut pairs = Vec::new();
+        while b != 0 {
+            pairs.push((a, b));
+            (a, b) = (b, a % b);
+        }
+        let hit = |n: u128, b| (0..64).any(|j| {
+            let bit = 1 << j;
+            n & bit != 0 && b & bit == 0 && n % bit >= b % bit
+        });
+        if pairs.len() < 4 || pairs.iter().any(|&(a, b)| hit(a % (2 * b), b)) {
+            return 0;
+        }
+        for (i, &(a, b)) in pairs.iter().enumerate() {
+            assert!(128 - a.leading_zeros() as usize <= widths[i + 1], "{x}/{y} call {}", i + 1);
+            if (1..64).any(|k| hit((a >> k) % (2 * b), b)) { return i + 1; }
+        }
+        pairs.len()
+    };
+    let widths = absent_100_widths(127);
+    let mut longest = 0;
+    for y in 1..128 {
+        for x in 0..512 {
+            longest = longest.max(check(x, y, &widths));
+        }
+    }
+    assert!(longest >= 4);
+    // An initial inversion, then quotient 2 and remainder 5.
+    // The first two ordered dividends have widths 64 and 63.
+    let x = (1u64 << 62) + 67;
+    assert_eq!(check(x, 2 * x + 5, &absent_100_widths(u64::MAX)), 3);
+}
+
 fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
     const WIDTH: usize = 64;
     let [ordinary, trimmed, when_101_known, when_101_absent] = overhead;
+    let width_without_100 = absent_100_widths(u64::MAX);
     let trimmed_base = when_101_known.max(when_101_absent);
     // An entry with 100 can still lack 101. If that call runs the
     // preliminary scan and then reaches the trimmed scan, it has
@@ -759,12 +866,6 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
             let mut best_known = 0;
             let mut next = [[(None, None); WIDTH + 1]; WIDTH + 1];
             let next_ordered = position - 1;
-            // The odd-divisor proof above counts forced powers of two
-            // from triples with equal bit-reversed low digits. For
-            // four digits at most 2*(2^3-1) triples can differ.
-            let triples = next_ordered.saturating_sub(3);
-            let reserved: usize = [0, 2, 6, 14].iter()
-                .map(|&exceptions| triples.saturating_sub(exceptions)).sum();
             let next_cap = if position == 1 { WIDTH }
                 else { (WIDTH - next_ordered / 2).min(82 - 3 * next_ordered) };
             let required_tail = &tail[min_calls.saturating_sub(position)];
@@ -799,7 +900,7 @@ fn clock_hard_scan_costs(rates: &[u64], overhead: [u64; 4]) -> [[u64; 28]; 4] {
                         let debit = if position == 1 { 0 } else { (1024 + debit_tail[c]) >> (a - c) };
                         let debit = penalty * debit;
                         let (next_unknown, next_known) = &mut next[b][c];
-                        if !track_100 || b <= WIDTH.saturating_sub(reserved) {
+                        if !track_100 || b <= width_without_100[position + 1] {
                             let prior = if track_100 { keep_missing } else { finish_missing };
                             *next_unknown = (*next_unknown).max(prior.map(|ticks| ticks - debit));
                         }
