@@ -450,6 +450,19 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     let op = |name| Kind::Op(PRIMITIVES.iter().position(|p| p.0 == name).unwrap());
     let lt = op("lt");
     let get = |i| Kind::Local(Local::Get(i));
+    let set = |i| Kind::Local(Local::Set(i));
+    let [(board_begin, board_end)] = board.code.iter().enumerate().filter_map(|(end, ins)| {
+        if let Kind::End(Some(begin)) = ins.kind { Some((begin, end)) } else { None }
+    }).collect::<Vec<_>>().try_into().expect("one clock remainder loop");
+    assert!(board_begin < board_end && board_end < call);
+    assert_eq!(
+        std::array::from_fn::<_, 8, _>(|i| board.code[board_end - 8 + i].kind),
+        [get(11), count(1), op("plus"), set(11), get(14), set(13), get(9), set(14)],
+        "clock_board must count each remainder loop body",
+    );
+    assert!(board.code.iter().enumerate().filter_map(|(i, ins)|
+        (ins.kind == set(11)).then_some(i)).eq([board_end - 5]),
+        "clock_board count must only change in the remainder loop");
     assert_eq!(board.code[call - 7].kind, get(11)); // clock_board count
     assert_eq!(board.code[call - 1].kind, get(11));
     assert_eq!(board.code[call - 6].kind, count(28));
@@ -484,7 +497,6 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
         Kind::Break(end + 1), Kind::End(None),
     ], "prefix scan must stop at a zero divisor");
     let rem = op("rem");
-    let set = |i| Kind::Local(Local::Set(i));
     let advance = scan.code[end - 8..end].iter().map(|ins| ins.kind).collect::<Vec<_>>();
     assert_eq!(advance, [get(0), get(1), rem, set(5), get(1), set(0), get(5), set(1)],
         "prefix scan must advance the Euclidean pair");
@@ -1529,6 +1541,15 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
     let paths = clock_board_cost(meter, &clock);
     calls.insert(meter.indices["clock_board"], *paths.iter().max().unwrap());
     calls
+}
+
+#[test]
+#[should_panic(expected = "clock_board count must only change in the remainder loop")]
+fn clock_meter_rejects_rewriting_the_saturation_count() {
+    let dispatch = "count 28 lt if x y count clock_trials >sel else 65280 >sel end";
+    let changed = COMPILER.replace(dispatch, &format!("27 count lt if 2 >count end\n  {dispatch}\n  out >count"));
+    assert_ne!(changed, COMPILER);
+    compiler_calls(&Meter::parse(&changed));
 }
 
 #[test]
