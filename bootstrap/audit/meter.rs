@@ -260,6 +260,65 @@ fn successive_loops_use_their_own_visit_limits() {
     assert_eq!(meter.path_cost("main", &[3, 2], &BTreeMap::new()), cost + 3);
 }
 
+// At ordered Euclidean pair i, X_i >= X_(i+1) > 0. A call means
+// some trial slot was absent from every earlier complete pair, since
+// clock_board takes all final trials first and clock_slots adds the
+// union for the proper prefixes. Include the call that fills this slot.
+//
+// 110 occurs at the first prefix as wide as the divisor's low bit.
+// X_2 < 2^63 (a larger first divisor forces quotient one or exact
+// division). From pair 2 the zero prefix supplies 010 and 001, and a
+// successful trial supplies 000 in the high column. The zero prefix
+// also supplies 011 unless the divisor is a power of two. Two successive
+// power-of-two divisors terminate the chain. Thus for i >= 4 only
+// 100, 101 and 111 can still be missing.
+//
+// Missing 100 forces X_1..X_i odd by the prefix 1. For j=1..i-2
+// the quotient q_j is even, so the final trial is X_(j+2). At its
+// lowest difference from X_(j+1) it must be the one with digit 0,
+// else we see 100. Thus X_2..X_i have nonincreasing bit-reversed
+// low k bits. For k=1,2,3 there are at most 0,1,3 strict changes.
+// Each spoils at most two triples. Each equal triple forces 2^k | q_j.
+// Summing the three divisibility levels over j=2..i-2 gives at least
+// 3(i-3)-8 factors of two, hence width(X_i) <= 64 - (3i-17).
+//
+// Missing 101 or 111 forces nonincreasing normalized values s_j in
+// [1,2), obtained by shifting each leading bit to the units place.
+// Otherwise the dividend prefix as wide as the divisor is smaller,
+// giving 111 at their top bit. The next trial has one extra bit and
+// gives 101 there (the ordered dividend must be wider).
+// With d_j the successive width drops this implies q_j >= 2^d_j.
+// Euclidean division gives s_j - s_(j+1) >= 2^-e, e=d_j+d_(j+1),
+// for j=0..i-2. Since 32*2^-e >= 6-e for integer e >= 0 (the line
+// through e=4,5), telescoping gives 2(64-width(X_i)) > 6(i-1)-32.
+// Hence width(X_i) <= 82-3i in all cases, impossible at i=28.
+fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> u64 {
+    let slots = meter.indices["clock_slots"];
+    let board = &meter.functions[meter.indices["clock_board"]];
+    let mut sites = board.code.iter().enumerate()
+        .filter(|(_, ins)| ins.kind == Kind::Call(slots));
+    let (site, _) = sites.next().expect("missing slot call");
+    assert!(sites.next().is_none());
+    let (end, start) = board.code.iter().enumerate().filter_map(|(end, ins)| {
+        if let Kind::End(Some(start)) = ins.kind { Some((end, start)) } else { None }
+    }).nth(1).expect("missing prefix loop");
+    assert!(start < site && site < end);
+
+    // Allow an unordered initial call (including dividend zero). Each
+    // scan starts at X_i >> 1, halves every visit and stops below a
+    // positive threshold, so width includes the closing guard. The
+    // single- and multi-slot scans are exclusive branches.
+    let widths = std::iter::once(64).chain((0..28).map(|i| 64.min(82 - 3 * i)));
+    let mut outer = calls.clone();
+    outer.insert(slots, 0);
+    let visits = widths.clone().count() as u64 + 1;
+    let mut cost = meter.path_cost("clock_board", &[93, visits], &outer);
+    for width in widths {
+        cost += meter.path_cost("clock_slots", &[width, width], calls);
+    }
+    cost
+}
+
 fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
     let mut calls = BTreeMap::new();
     for name in [
@@ -324,7 +383,6 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
         ("long_div", &[65]),
         ("increments", &[]),
         ("clock_slots", &[64, 64]),
-        ("clock_board", &[93, 93]),
         ("crt_board", &[3]),
         ("lane_board", &[7, 7]),
         // Four lanes, each with the sign digit outside the 15-step loop.
@@ -333,13 +391,28 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
         ("count_board", &[31, 65]),
     ] {
         let cost = match name {
-            "clock_slots" | "clock_board" => meter.path_cost(name, loops, &calls),
+            "clock_slots" => meter.path_cost(name, loops, &calls),
             _ => meter.cost(name, loops, &calls),
         };
         calls.insert(meter.indices[name], cost);
     }
 
+    calls.insert(meter.indices["clock_board"], clock_board_cost(meter, &calls));
     calls
+}
+
+#[test]
+fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
+    let meter = Meter::new();
+    let board = meter.indices["clock_board"];
+    let slots = meter.indices["clock_slots"];
+    let mut extra = COMPILER.to_owned();
+    extra.insert_str(meter.functions[slots].code[0].pos, "0 drop ");
+    let changed = Meter::parse(&extra);
+    let delta = compiler_calls(&changed)[&board] - compiler_calls(&meter)[&board];
+    // One literal and one drop cost three ticks. Allow the reversed
+    // pair, then every ordered pair until the last missing slot.
+    assert_eq!(delta, 3 * 29);
 }
 
 #[test]
