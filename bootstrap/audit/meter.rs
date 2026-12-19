@@ -955,6 +955,50 @@ fn missing_111_drops_cover_unnormalized_trials() {
     assert!(longest >= 4);
 }
 
+fn completed_without_100_or_111(position: usize, a: usize, b: usize, c: usize) -> bool {
+    // The first pair can be inverted. For any ordered pair let n
+    // be the B-bit prefix and y the divisor. If n < y, their top
+    // bit witnesses 111. For x = floor(n/2) < y, no 100 or 111
+    // means x & (x-y) == 0. Thus x is a submask of y-x-1 and
+    // 2*x < y, so n <= y. With n = y the remainder fits A-B bits.
+    position == 1 || c <= a.saturating_sub(b)
+}
+
+#[test]
+fn clock_double_absence_bounds_only_completed_ordered_pairs() {
+    let width = |x: u64| 64 - x.leading_zeros() as usize;
+    for (x, y) in [(255u64, 8191u64), (2_097_151, 8191), (7936, 7681)] {
+        let (mut a, mut b) = (x, y);
+        let mut pairs = Vec::new();
+        while b != 0 {
+            let mut used = ColumnUses::default();
+            let mut hit = None;
+            restore(&mut used, a, b, |k, _, row| {
+                if row.inputs.contains(&[1, 0, 0]) || row.inputs.contains(&[1, 1, 1]) {
+                    assert_ne!(k, 0, "final trial {a}/{b}");
+                    hit = Some(k);
+                }
+            });
+            let c = a % b;
+            pairs.push((width(a), width(b), width(c), hit));
+            (a, b) = (b, c);
+        }
+        assert_eq!(pairs.len(), 6);
+        for (i, (a, b, c, hit)) in pairs.into_iter().enumerate() {
+            let fits = completed_without_100_or_111(i + 1, a, b, c);
+            if hit.is_some() {
+                assert_eq!((x, i, a, b, c), (7936, 0, 13, 13, 8));
+                assert!(!completed_without_100_or_111(2, a, b, c));
+                break;
+            }
+            assert!(fits, "{x}/{y} at {i}");
+            if c == 0 { assert_eq!(i, 5); }
+            else if i != 0 || x >= y { assert_eq!(a, b + c); }
+            else { assert!(a < b && c == a); }
+        }
+    }
+}
+
 fn clock_hard_scan_costs(
     rates: &[u64], ordinary: [u64; 2], edges: [(u64, u64); 8], when_101_absent: u64,
 ) -> [[u64; 28]; 4] {
@@ -1049,7 +1093,8 @@ fn clock_hard_scan_costs(
                         else { b.min(a - 1) };
                     for c in 1..=rem_cap {
                         let (next_unknown, next_known) = &mut next[b][c];
-                        if !missing_111 || b <= width_without_100[position + 1] {
+                        let fits_both = completed_without_100_or_111(position, a, b, c);
+                        if !missing_111 || fits_both && b <= width_without_100[position + 1] {
                             let prior = if missing_111 { keep_missing } else { finish_missing };
                             *next_unknown = (*next_unknown).max(prior);
                         }
@@ -1450,7 +1495,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     assert!(after[1] > before[1]);
     // Marginal charge on the maximizing path. An individual path
     // can perform more reductions while taking fewer ordinary scans.
-    assert_eq!(after[2] - before[2], 3 * 46);
+    assert_eq!(after[2] - before[2], 3 * 48);
     assert_eq!([after[0], after[3]], [before[0], before[3]]);
 
     let charged = COMPILER.replace("b mask meet >part", "0 drop b mask meet >part");
