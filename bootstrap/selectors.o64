@@ -188,9 +188,7 @@ fn table | b x y a c t u s args :
   b u push
   b
 ;
-fn used sel bits i | :
-  bits if sel 1 i shl or return end sel
-;
+
 fn write_group dst sel defs | j :
   loop
     j 16 eq if break end
@@ -240,21 +238,22 @@ fn dictionary x y product goal sound defs sums | k a v z c sel keep b
 ;
 # A single table covers the triples used by all 64 restoring steps.
 # Subtraction uses entries 8..15, addition uses 0..7.
-fn div_used sel a b result offset | both neither one c :
-  a b xor result xor >c
-  a b meet >both
-  a b or 0 1 minus xor >neither
+fn div_used sel a b result offset | both neither one c mask :
   a b xor >one
-  sel neither c meet offset 1 plus used >sel
-  sel neither c or c xor offset used >sel
-  sel both c meet offset 7 plus used >sel
-  sel both c or c xor offset 6 plus used >sel
+  one result xor >c
+  a b meet >both
+  a b or 18446744073709551615 xor >neither
+  neither c meet if 2 >mask end
+  neither c or c xor if mask 1 or >mask end
+  both c meet if mask 128 or >mask end
+  both c or c xor if mask 64 or >mask end
   one a meet >both
-  sel both c meet offset 5 plus used >sel
-  sel both c or c xor offset 4 plus used >sel
+  both c meet if mask 32 or >mask end
+  both c or c xor if mask 16 or >mask end
   one b meet >both
-  sel both c meet offset 3 plus used >sel
-  sel both c or c xor offset 2 plus used
+  both c meet if mask 8 or >mask end
+  both c or c xor if mask 4 or >mask end
+  sel mask offset shl or
 ;
 # The first one consumes 01. Before it only 00 is possible.
 # Above it every zero consumes 10 and every one consumes 11.
@@ -270,7 +269,7 @@ fn guard_set sel a | first rest high :
   sel
 ;
 # Append one literal and the fixed padding after the 40 column entries.
-fn extra_tables sums pairs flags | i term :
+fn extra_tables sums pairs flags | i term low high :
   pairs ` ok` push buf >term
   loop term len 132 eq if break end term pairs 40 get cat end
   pairs term push
@@ -280,6 +279,24 @@ fn extra_tables sums pairs flags | i term :
     term flags i 8 plus get 1 meet ` ok bad )` ` bad ok )` sel_pair drop
     sums term push
     i 1 plus >i
+  end
+  # Append all pairs of sum columns, indexed by the low two bits of
+  # each input in the order aa bb cc. Write the lower column first.
+  0 >i
+  loop
+    i 64 eq if break end
+    i 2 shr 4 meet i 1 shr 2 meet or i 1 meet or >low
+    i 3 shr 4 meet i 2 shr 2 meet or i 1 shr 1 meet or >high
+    buf >term term sums low get cat term sums high get cat sums term push
+    i 1 plus >i
+  end 0
+;
+fn sum_word goal sums a b c | i :
+  loop
+    i 64 eq if break end
+    goal sums a i shr 3 meet 4 shl b i shr 3 meet 2 shl or
+      c i shr 3 meet or 48 plus get cat
+    i 2 plus >i
   end 0
 ;
 fn div_board dst sel pairs | j :
@@ -371,7 +388,7 @@ fn increments sel count | :
   3 count lt if sel 32 or >sel end
   sel
 ;
-fn clock_board a b goal sound sums pairs out | sel k r n d count flag i c :
+fn clock_board a b goal sound sums pairs out nodes | sel k r n d count :
   b not if `zero divisor` fail end
   loop
     b not if break end
@@ -394,21 +411,18 @@ fn clock_board a b goal sound sums pairs out | sel k r n d count flag i c :
         n b lt if n >r else d >r end
       end
     end
+    nodes r append_word drop
     count 1 plus >count b >a r >b
   end
   count out eq not if `tick count` fail end
   sel count increments >sel
   count 1 minus >n
-  n 1 xor count xor >c
-  loop i 64 eq if break end
-    n i sel_bit 2 shl 1 i sel_bit 1 shl or c i sel_bit or >flag
-    goal sums flag get cat i 1 plus >i
-  end
+  goal sums n 1 n 1 xor count xor sum_word drop
   sound sel pairs div_board
 ;
 # Reconstruct t as m*q+r with exact additions. The last column
 # of each subtraction binds a strict range check.
-fn crt_board x y z goal sound sums pairs out | sel m r q a b t carry i flag :
+fn crt_board x y z goal sound sums pairs out | sel m r q a b t :
   out 60 lt not if `CRT representative` fail end
   0 out 60 out 60 minus 8 div_used >sel
   3 >m
@@ -431,29 +445,25 @@ fn crt_board x y z goal sound sums pairs out | sel m r q a b t carry i flag :
     m 5 eq if break end
     m 1 plus >m
   end
-  t z xor out xor >carry
-  loop i 64 eq if break end
-    t i sel_bit 2 shl z i sel_bit 1 shl or carry i sel_bit or >flag
-    goal sums flag get cat i 1 plus >i
-  end
+  goal sums t z t z xor out xor sum_word drop
   sound sel pairs div_board
 ;
 # The low six base-1024 digits are independently bounded.
 # Visit every guard before deciding whether any additions are needed.
 fn lane_board op x y z goal sound sums pairs out | i k e a d sel miss borrow mask
-    packed next hi lo word flag carry :
+    packed next hi lo word :
   1152921504606846976 >mask
   y mask lt z mask lt meet not if `rule head` fail end
-  0 y mask y mask minus 8 div_used >sel
-  sel z mask z mask minus 8 div_used >sel
+  # For w < 2^k, w - 2^k visits 010 at k and 001 above it.
+  # Below k only 000 and 100 occur. The clear guard bits in y
+  # force 000. A nonzero result lane needs a nonzero input lane.
+  1792 >sel
+  x mask 1 minus meet y or z or if sel 4096 or >sel end
   loop
     i 6 eq if break end
     i 10 times >k
     x k shr 1023 meet >e y k shr 1023 meet >a z k shr 1023 meet >d
     e a or d or 512 lt not if `lane format` fail end
-    sel e 512 e 512 minus 8 div_used >sel
-    sel a 512 a 512 minus 8 div_used >sel
-    sel d 512 d 512 minus 8 div_used >sel
     sel e d e d minus 8 div_used >sel
     e d lt >borrow
     sel 1 miss 1 shl borrow or 16 plus shl or >sel
@@ -471,7 +481,6 @@ fn lane_board op x y z goal sound sums pairs out | i k e a d sel miss borrow mas
       y k shr 1023 meet >a e a plus >next
       next 512 lt not if `lane overflow` fail end
       sel e a next 0 div_used >sel
-      sel next 512 next 512 minus 8 div_used >sel
       packed next k shl or >packed
       i 1 plus >i
     end
@@ -484,56 +493,66 @@ fn lane_board op x y z goal sound sums pairs out | i k e a d sel miss borrow mas
     sel hi lo word 8 div_used >sel
   end
   word out eq not if `lane result` fail end
-  hi lo xor word xor >carry 0 >i
-  loop i 64 eq if break end
-    hi i sel_bit 2 shl lo i sel_bit 1 shl or carry i sel_bit or >flag
-    goal sums flag get cat i 1 plus >i
-  end
+  goal sums hi lo hi lo xor word xor sum_word drop
   sound sel pairs div_board
 ;
 # Four signed products with high-to-low two's complement multipliers.
 fn component_board op x y z goal sound sums pairs out | i j a b k sel partial
-    twice delta next neg left right value carry bit :
+    twice delta next neg left right value carry
+    p0 p1 p4 p5 seen both rise fall :
   loop
-    i 4 eq if break end
     i z xor >j
     x 3 i minus 16 times shr 65535 meet >a
     a 32768 lt not if a 65536 minus >a end
     y 3 j minus 16 times shr 65535 meet >b
-    16 >k 0 >partial
+    # The initial double is 0+0. Subtract the sign digit once.
+    b 32768 meet if a >delta else 0 >delta end
+    0 delta minus >partial
+    sel 0 delta partial 8 div_used >sel
+    15 >k 0 >p0 0 >p1 0 >p4 0 >p5
     loop
-      k not if break end
       k 1 minus >k
+      # When adding partial to itself the incoming carry is partial << 1.
       partial partial plus >twice
-      sel partial partial twice 0 div_used >sel
-      b k sel_bit if a >delta else 0 >delta end
-      k 15 eq if
-        twice delta minus >next
-        sel twice delta next 8 div_used >sel
+      both partial twice meet or >both
+      rise partial twice or twice xor or >rise
+      fall partial twice or partial xor or >fall
+      b k shr 1 meet if
+        twice a plus >next
+        twice a xor next xor >carry
+        p0 twice carry or 18446744073709551615 xor or >p0
+        p1 twice carry or twice xor or >p1
+        p4 twice carry or carry xor or >p4
+        p5 twice carry meet or >p5
+        next >partial
       else
-        twice delta plus >next
-        sel twice delta next 0 div_used >sel
+        # Adding zero only contributes 000 or 100.
+        seen twice or >seen
+        twice >partial
       end
-      next >partial
+      k not if break end
     end
+    sel p0 a 0 trial_slots p1 a 1 trial_slots >sel
+    sel p4 a 4 trial_slots p5 a 5 trial_slots >sel
     i j eq i 2 eq j 1 eq meet or i 3 eq j 2 eq meet or i 1 eq j 3 eq meet or
       i 0 eq not meet j 0 eq not meet >neg
     op 33 eq not i 0 eq not meet neg xor >neg
     value >left partial >right
     neg if left right minus >value else left right plus >value end
     sel left right value neg 3 shl div_used >sel
-    i 1 plus >i
+    i 1 plus >i i 4 eq if break end
   end
+  sel 1 or >sel
+  both if sel 128 or >sel end
+  rise if sel 64 or >sel end
+  fall if sel 2 or >sel end
+  seen if sel 16 or >sel end
   value out eq not if `component result` fail end
-  left right xor value xor >carry
-  loop k 64 eq if break end
-    left k sel_bit 2 shl right k sel_bit 1 shl or carry k sel_bit or >bit
-    goal sums bit get cat k 1 plus >k
-  end
+  goal sums left right left right xor value xor sum_word drop
   sound sel pairs div_board
 ;
 # Use all source digits. For eyes, each union entry consumes one low pair.
-fn count_board op x goal sound sums pairs out | n sub i j a b old value sel carry :
+fn count_board op x goal sound sums pairs out | n sub i a b old value sel :
   op 6 eq if
     30 >value
     loop
@@ -566,18 +585,23 @@ fn count_board op x goal sound sums pairs out | n sub i j a b old value sel carr
     sel value increments >sel
   end
   value out eq not if `count result` fail end
-  old b xor value xor >carry
-  0 >i
-  loop
-    i 64 eq if break end
-    old i sel_bit 2 shl b i sel_bit 1 shl or carry i sel_bit or >j
-    goal sums j get cat i 1 plus >i
-  end
+  goal sums old b old b xor value xor sum_word drop
   sound sel pairs div_board
 ;
-fn sel_column_proofs rows spec proof | at row op x y lower axes no11_low no11_high
+# Emit the twelve fixed node fields before the clock's optional remainder suffix.
+fn node_fields nodes names views rows row at | k :
+  nodes row num nodes rows at 10 plus get append_word drop
+  nodes 32 push nodes names rows at get 1 minus get cat
+  nodes 32 push nodes views rows at 9 plus get get cat
+  1 >k loop k 9 eq if break end
+    nodes rows at k plus get append_word drop
+    k 1 plus >k
+  end 0
+;
+fn sel_column_proofs rows spec proof nodes names | at row op x y lower axes no11_low no11_high
     t w carry k kind cell name stem hyp
-    witness sound sums pairs flags out board close first second term defs :
+    witness sound sums pairs flags out board close first second term defs views :
+  view_names >views
   table >defs sel_ok_board >hyp
   buf >name buf >witness buf >sound
   buf >sums buf >pairs buf >flags
@@ -591,6 +615,7 @@ fn sel_column_proofs rows spec proof | at row op x y lower axes no11_low no11_hi
   `$ board` >board ` $` >close `_witness` >first `_sound` >second `'h;` >term
   loop
     at rows len eq if break end
+    nodes names views rows row at node_fields drop
     rows at get >op
     rows at 5 plus get >x rows at 6 plus get >y
     op 1 eq if 9241421688590303745 >y end
@@ -639,7 +664,7 @@ fn sel_column_proofs rows spec proof | at row op x y lower axes no11_low no11_hi
     else op 13 eq if
       x y rows at 7 plus get witness sound sums pairs out crt_board drop
     else op 14 eq if
-      x y witness sound sums pairs out clock_board drop
+      x y witness sound sums pairs out nodes clock_board drop
     else op 11 12 between op 30 31 between or if
       op x y witness sound sums pairs out long_div drop
     else op 23 eq if
@@ -663,6 +688,7 @@ fn sel_column_proofs rows spec proof | at row op x y lower axes no11_low no11_hi
     end
     end
     end
+    nodes nl drop
     witness close cat sound close cat
     name rows row sel_row_name drop name len >stem
     name first cat spec proof name hyp witness sel_statement drop

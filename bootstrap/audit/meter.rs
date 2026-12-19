@@ -165,7 +165,7 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("output_line", &[]),
         ("rust_row", &[4]),
         ("publish", &[]),
-        ("clock_steps", &[93]),
+        ("node_fields", &[9]),
         ("sel_bit", &[]),
         ("sel_tag", &[]),
         ("sel_pair", &[]),
@@ -182,11 +182,11 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("sel_error", &[]),
         ("sel_statement", &[]),
         ("table", &[17, 49]),
-        ("used", &[]),
         ("write_group", &[17]),
         ("div_used", &[]),
         ("guard_set", &[]),
-        ("extra_tables", &[45, 9]),
+        ("extra_tables", &[45, 9, 65]),
+        ("sum_word", &[33]),
         ("div_board", &[21]),
         ("factor_slots", &[]),
         ("dictionary", &[65]),
@@ -194,11 +194,13 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
         ("long_div", &[65]),
         ("clock_width", &[]),
         ("increments", &[]),
-        ("clock_board", &[93, 65, 65]),
-        ("crt_board", &[3,65]),
-        ("lane_board", &[7,7,65]),
-        ("component_board", &[5,17,65]),
-        ("count_board", &[31,65,65]),
+        ("clock_board", &[93, 65]),
+        ("crt_board", &[3]),
+        ("lane_board", &[7, 7]),
+        // Four lanes, each with the sign digit outside the 15-step loop.
+        // Both guards follow the last body, with no extra loop visit.
+        ("component_board", &[4, 15]),
+        ("count_board", &[31, 65]),
     ] {
         let cost = meter.cost(name, loops, &calls);
         calls.insert(meter.indices[name], cost);
@@ -208,9 +210,9 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     let fields_of = |outer, inner| meter.cost("fields_of", &[outer, inner], &calls);
     let parse = |n| meter.cost("parse", &[n], &calls);
     let number = |n| meter.cost("number", &[n], &calls);
-    let render = |n| meter.cost("render", &[n, 9], &calls);
+    let render = |n| meter.cost("render", &[n], &calls);
 
-    for name in ["used","div_used","guard_set","div_board","dictionary","long_div","clock_board","crt_board","lane_board","component_board","count_board"] {
+    for name in ["sum_word","div_used","guard_set","div_board","dictionary","long_div","clock_board","crt_board","lane_board","component_board","count_board"] {
         println!("{name} {}",calls[&meter.indices[name]]);
     }
     let boards = |n| meter.cost("sel_column_proofs", &[n, 65], &calls);
@@ -268,7 +270,7 @@ fn replay_columns(input: &str) -> (String, String) {
     // Reuse the self replay's two in-memory output slots for the specimen.
     let source = format!(
         "{}fn main | rows spec proof : @{input}@ op_names parse >rows \
-         buf >spec buf >proof rows spec proof sel_column_proofs drop \
+         buf >spec buf >proof rows spec proof buf op_names sel_column_proofs drop \
          `program.rs` spec save `program.nodes` proof save 0 ;\n",
         &COMPILER[..start]
     );
@@ -679,6 +681,45 @@ fn hit_columns_distinguish_the_two_groups_even_on_a_miss() {
         (1, "row1op8ref0x0y0z1073741824", lane_columns(0, 0, 1073741824, true, 0)),
         (2, "row2op8ref0x0y0z1073741825", lane_columns(0, 0, 1073741825, true, 0)),
         (3, "row3op8ref0x1073741825y0z1073741825", lane_columns(1073741825, 0, 1073741825, true, 1)),
+    ]);
+}
+
+#[test]
+fn range_columns_keep_all_zero_and_saturated_lanes_distinct() {
+    let input = concat!(
+        "step 0 0 0\nhit 0 0 0\n",
+        "step 0xf000000000000000 0 0\n",
+        "step 0 511 0\nstep 511 511 511\nhit 511 511 511\n",
+    );
+    assert_arithmetic_columns(input, [
+        (0, "row0op7ref0x0y0z0", lane_columns(0, 0, 0, false, 0)),
+        (1, "row1op8ref0x0y0z0", lane_columns(0, 0, 0, true, 1)),
+        (2, "row2op7ref0x17293822569102704640y0z0", lane_columns(15 << 60, 0, 0, false, 15 << 60)),
+        (3, "row3op7ref0x0y511z0", lane_columns(0, 511, 0, false, 511)),
+        (4, "row4op7ref0x511y511z511", lane_columns(511, 511, 511, false, 511)),
+        (5, "row5op8ref0x511y511z511", lane_columns(511, 511, 511, true, 1)),
+    ]);
+}
+
+#[test]
+fn signed_digits_keep_sign_subtraction_doubling_and_zero_addends() {
+    let input = concat!(
+        "dot 0 0 0\ndot 1 1 0\ndot 1 2 0\ndot 1 65535 0\n",
+        "dot 65535 32768 0\ndot 32768 32768 0\ndot 32767 32767 0\n",
+        "dot 0x8000800080008000 0x8000800080008000 0\n",
+    );
+    let lane = |x, y| component_columns([0,0,0,x], [0,0,0,y], 0, true, [0,x*y]);
+    let lo = [-32768; 4];
+    assert_arithmetic_columns(input, [
+        (0, "row0op9ref0x0y0z0", lane(0, 0)),
+        (1, "row1op9ref0x1y1z0", lane(1, 1)),
+        (2, "row2op9ref0x1y2z0", lane(1, 2)),
+        (3, "row3op9ref0x1y65535z0", lane(1, -1)),
+        (4, "row4op9ref0x65535y32768z0", lane(-1, -32768)),
+        (5, "row5op9ref0x32768y32768z0", lane(-32768, -32768)),
+        (6, "row6op9ref0x32767y32767z0", lane(32767, 32767)),
+        (7, "row7op9ref0x9223512776490647552y9223512776490647552z0",
+            component_columns(lo, lo, 0, true, [1 << 31, 1 << 31])),
     ]);
 }
 

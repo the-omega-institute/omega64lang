@@ -14,38 +14,21 @@ fn rust_row rust i name rows at | refs k :
 fn publish prefix ext data | name :
   buf >name name prefix cat name ext cat name data save data 0 cut 0
 ;
-# The first twelve fields already bind x, y and the tick count.
-# Append the ordinary Euclidean remainders, including the final zero.
-fn clock_steps nodes a b | r :
-  loop
-    b 0 eq if break end
-    a b rem >r nodes r append_word drop
-    b >a r >b
-  end 0
-;
-fn render src prefix names runtime | rows views nodes rust spec proof at i name k :
-  src names parse >rows view_names >views
+fn render src prefix names runtime | rows nodes rust spec proof at i name :
+  src names parse >rows
   # The receiver checks every genesis byte against the pinned MM0 library.
   2 len 25993 eq not if `column proofs require the MM0 column genesis` fail end
   # The standalone Rust prefix is identical for every part.
   runtime len not if runtime 1 machine drop runtime `fn main(){` output_line drop end
-  buf >nodes buf >rust rust runtime cat
+  buf >rust rust runtime cat
   loop at rows len eq if break end
     at 11 div >i names rows at get 1 minus get >name
-    nodes i num nodes rows at 10 plus get append_word drop nodes 32 push nodes name cat
-    nodes 32 push nodes views rows at 9 plus get get cat
-    1 >k loop k 9 eq if break end
-      nodes rows at k plus get append_word drop
-      k 1 plus >k
-    end
-    rows at get 14 eq if
-      nodes rows at 5 plus get rows at 6 plus get clock_steps drop
-    end nodes nl drop
     rust i name rows at rust_row drop at 11 plus >at
   end
   rust `}` output_line drop
-  prefix `.rs` rust publish drop prefix `.nodes` nodes publish drop
-  4 >spec spec 2 cat 5 >proof proof 2 cat
-  rows spec proof sel_column_proofs drop
+  prefix `.rs` rust publish drop
+  buf >nodes 4 >spec spec 2 cat 5 >proof proof 2 cat
+  rows spec proof nodes names sel_column_proofs drop
+  prefix `.nodes` nodes publish drop
   prefix `.mm0` spec publish drop prefix `.mm1` proof publish drop 0
 ;
