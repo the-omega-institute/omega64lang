@@ -688,10 +688,56 @@ fn clock_slots sel a b position | low twice n c kept changed missing mask flip
   top if sel a top prefix clock_tail return end
   sel
 ;
+# A first 111 at a divisor one requires zeros in the trial down
+# to the preceding divisor one. A trial one at t with d lower
+# zeros can align with any such pair ending at j <= t, gap <= d.
+fn clock_111 p b | edges zeros near tails head start mask part :
+  p >edges p 18446744073709551615 xor >zeros
+  edges zeros 1 shl meet >edges
+  b b 1 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  edges zeros 2 shl meet >edges
+  b b 2 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  edges zeros 3 shl meet >edges
+  b b 3 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  edges zeros 4 shl meet >edges
+  b b 4 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  edges zeros 5 shl meet >edges
+  b b 5 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  edges zeros 6 shl meet >edges
+  b b 6 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  # Pair each remaining edge with the start of its zero run.
+  # The first run can start at bit zero. A trailing open run
+  # above all edges has no effect. Each closed run uses >= 8 bits.
+  edges zeros 7 shl meet 18446744073709551488 meet >edges
+  edges not if 0 return end
+  zeros zeros 1 shr meet >tails
+  tails tails 2 shr meet >tails
+  tails tails 3 shr meet >tails
+  tails p 1 shl 1 or meet >tails
+  loop
+    edges not if break end
+    edges 0 edges minus meet >head
+    tails 0 tails minus meet >start
+    head head 1 minus or >mask
+    b mask meet >part
+    # Each reachable one contributes a block of d+1 ones.
+    # At the first overlap the higher start bit becomes zero.
+    part mask start div times part meet part eq not if 32768 return end
+    edges head xor >edges
+    tails start xor >tails
+  end
+  0
+;
 # With 110 already present, a trial one can only add 100, 101
 # or 111. Accumulate those columns for the fixed divisor. A proper
 # prefix fits in 63 bits even if doubling b is unrepresentable.
-fn clock_hard sel a b | twice p n d kept changed low candidates gap near
+fn clock_hard sel a b | twice p n d kept changed low gap
     wide_stop lane_b pair pair_kept stop :
   b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
   b 0 b minus meet >low
@@ -738,36 +784,7 @@ fn clock_hard sel a b | twice p n d kept changed low candidates gap near
   low >stop
   sel 36864 meet 4096 eq if
     kept b meet if sel 32768 or return end
-    # The first 111 of a trial must have zero trial digits from
-    # the previous divisor one up to (but excluding) its own column.
-    # For an unreduced prefix p, shifting can align a qualifying
-    # trial one with any equal or lower column. Deal with distances
-    # one and two across the whole word, then scan only unresolved
-    # columns at or above their lowest possible divisor one.
-    b low xor >candidates
-    p p 1 shl >n n or n xor >gap
-    b b 1 shl meet >near
-    near if gap near 0 near minus meet lt not if sel 32768 or return end end
-    candidates near xor >candidates
-    gap p 2 shl >n n or n xor >gap
-    candidates b 2 shl meet >near
-    near if gap near 0 near minus meet lt not if sel 32768 or return end end
-    candidates near xor >candidates
-    candidates 0 candidates minus meet >stop
-    stop not gap stop lt or if sel return end
-    # A single candidate divisor column and a single trial edge
-    # give exactly one alignment. Both masks are powers of two,
-    # so their quotient is the divisor for that right shift.
-    gap 0 stop minus meet >gap
-    p gap stop div div >n
-    candidates stop eq gap gap 1 minus meet not meet if
-      n b meet n b minus meet if sel 32768 or return end
-      sel return
-    end
-    # A possible alignment has 2^shift <= gap / stop. Every
-    # trial below this quotient is therefore beyond the last
-    # possible witness, even with several candidate columns.
-    stop n lt if n >stop end
+    sel p b clock_111 or return
   end
   stop >wide_stop
   stop 2147483648 lt if 2147483648 >wide_stop end

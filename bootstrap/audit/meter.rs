@@ -588,7 +588,7 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
         else { panic!("expected four medium prefix loops") };
     assert_eq!(
         [*reduced, *unreduced, *paired, *narrow].map(|pc| hard_code[pc + 2].kind),
-        [get(3), get(13), get(13), get(17)],
+        [get(3), get(11), get(11), get(15)],
         "medium reduction must stop at twice the divisor",
     );
     assert!(meter.tokens("clock_hard").contains(
@@ -600,44 +600,35 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     assert!(hard_tokens.contains(
         "stop >wide_stop stop 2147483648 lt if 2147483648 >wide_stop end loop p wide_stop lt if break end"
     ), "ordinary prefix scans must switch fields at bit 31");
-    assert_eq!(hard_code.iter().filter(|ins| ins.kind == set(13)).count(), 4);
+    assert_eq!(hard_code.iter().filter(|ins| ins.kind == set(11)).count(), 4);
     assert!(meter.tokens("clock_hard").contains(
         "end p stop lt if sel b kept changed clock_ones return end p 32768 lt not if stop >wide_stop stop 32768 lt if 32768 >wide_stop end b 2147483647 meet 4294967297 times >lane_b loop p wide_stop lt if break end"
     ), "wide cutoff above bit 31 must exit before the paired scan");
     assert!(hard_tokens.contains(
         "kept pair_kept 2147483647 meet pair_kept 32 shr or or >kept p stop lt if sel b kept changed clock_ones return end end b 32767 meet 281479271743489 times >lane_b 0 >pair_kept loop p stop lt if break end"
     ), "the four-lane scan must consume only prefixes below bit 15");
-    assert_eq!(hard_code.iter().filter(|ins| ins.kind == set(17)).count(), 3);
-    // The bound stop >= 8 assumes the two masks are built and
-    // subtracted in order without any intervening reassignment.
-    let mask_writes = hard_code.iter().filter_map(|ins| match ins.kind {
-        Kind::Local(Local::Set(i @ (10 | 12))) => Some(i),
-        _ => None,
-    });
-    assert!(mask_writes.eq([10, 12, 10, 12, 10]),
-        "the 111-only cutoff must preserve its candidate and near masks");
+    assert_eq!(hard_code.iter().filter(|ins| ins.kind == set(15)).count(), 1);
     assert!(hard_tokens.contains("low 1 eq not if sel 4096 or >sel end")
         && hard_tokens.contains("n if sel 4096 or b kept changed clock_ones return end sel 8192 or >sel end sel 65280 eq if sel return end low >stop sel 36864 meet 4096 eq if")
-        && hard_tokens.contains("b low xor >candidates")
-        && hard_tokens.contains("b b 1 shl meet >near")
-        && hard_tokens.contains("candidates b 2 shl meet >near")
-        && hard_tokens.matches("candidates near xor >candidates").count() == 2
-        && hard_tokens.contains("candidates 0 candidates minus meet >stop stop not gap stop lt or if sel return end")
-        && hard_tokens.contains("gap 0 stop minus meet >gap p gap stop div div >n"),
-        "the 111-only cutoff must exclude the first divisor one and both handled distances");
-    // n = p / (gap / stop) is the lower bound used by both scans.
-    // Even a one-unit increase drops the witness for 3010 / 1033.
-    let div = op("div");
-    let quotient = hard_code.windows(6).position(|w|
-        w.iter().map(|ins| ins.kind).eq([get(4), get(11), get(17), div, div, set(5)]))
-        .expect("missing 111 alignment quotient") + 6;
-    let cutoff = hard_code.windows(7).enumerate().find_map(|(pc, w)|
-        w.iter().map(|ins| ins.kind).eq([get(17), get(5), lt, Kind::If(pc + 7),
-            get(5), set(17), Kind::End(None)]).then_some(pc))
-        .expect("missing conditional 111 cutoff");
-    assert!(quotient <= cutoff && cutoff < *unreduced
-        && hard_code[quotient..cutoff].iter().all(|ins| ins.kind != set(5)),
-        "the 111-only cutoff must use the original alignment quotient");
+        && hard_tokens.contains("sel p b clock_111 or return end stop >wide_stop"),
+        "the 111-only branch must return before the ordinary loops");
+
+    // An edge requires seven lower zero digits, all inside the
+    // word. Its eight positions cannot overlap any other edge.
+    // Each loop visit removes exactly the lowest remaining edge.
+    let edge_tokens = meter.tokens("clock_111");
+    let mut prefix = "p >edges p 18446744073709551615 xor >zeros".to_owned();
+    for i in 1..=6 {
+        prefix.push_str(&format!(" edges zeros {i} shl meet >edges b b {i} shl meet >near edges near 0 near minus or meet if 32768 return end"));
+    }
+    prefix.push_str(" edges zeros 7 shl meet 18446744073709551488 meet >edges");
+    assert!(edge_tokens.contains(&prefix), "each 111 edge must have seven lower zeros");
+    assert!(edge_tokens.contains("loop edges not if break end edges 0 edges minus meet >head")
+        && edge_tokens.contains("edges head xor >edges tails start xor >tails end 0 ;")
+        && edge_tokens.matches(">edges").count() == 9
+        && edge_tokens.matches(">head").count() == 1
+        && edge_tokens.matches(">zeros").count() == 1,
+        "the 111 scan must remove exactly one edge per visit");
     let only_111 = hard_code.windows(6).position(|w|
         w[..5].iter().map(|ins| ins.kind).eq([get(0), count(36864), op("meet"), count(4096), op("eq")])
             && matches!(w[5].kind, Kind::If(_)))
@@ -665,24 +656,33 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
     // The zero-body path pays every applicable guard, helper, and
     // early exit. A body is acyclic, so its cost is at most the sum of
     // its instructions.
-    let price = |has_pair, branch: &dyn Fn(usize) -> Option<bool>| {
-        meter.prefix_scan_cost("clock_hard", &[1; 4], calls, |pc|
-            if pc == pair_dispatch { has_pair } else { branch(pc) })
-    };
-    // A prefix that reaches the lane dispatch after a wide loop
-    // has 30 or 31 bits. Without the wide loop it kept its width.
-    let by_width = |branch: &dyn Fn(usize) -> Option<bool>| [false, true].map(|v| price(Some(v), branch));
-    let ordinary = by_width(&|pc| (pc == only_111).then_some(false));
-    let trimmed = by_width(&|pc| (pc == only_111).then_some(true));
-    let when_101_known = by_width(&|pc| match pc {
-        pc if pc == before_101 => Some(false),
-        pc if pc == only_111 => Some(true),
-        _ => None,
-    });
-    let when_101_absent = price(None, &|pc| match pc {
-        pc if pc == before_101 || pc == publish_101 => Some(true),
-        _ => None,
-    });
+    let mut prices = calls.clone();
+    let edge_code = &meter.functions[meter.indices["clock_111"]].code;
+    let entry = edge_code.iter().position(|ins| ins.kind == Kind::Loop).unwrap();
+    let exit = edge_code.iter().position(|ins| ins.kind == Kind::End(Some(entry))).unwrap();
+    assert_eq!(edge_code[entry + 3].kind, Kind::If(entry + 6));
+    assert_eq!(edge_code[entry + 4].kind, Kind::Break(exit + 1));
+    let close = BTreeMap::from([(entry, entry + 3)]);
+    let mut rates = [(0, 0); 8];
+    for (groups, rate) in rates.iter_mut().enumerate() {
+        let edges = meter.path_cost_with_closing("clock_111", &[groups as u64 + 1], calls,
+            &close, |_| None);
+        prices.insert(meter.indices["clock_111"], edges);
+        let price = |known| meter.prefix_scan_cost("clock_hard", &[1; 4], &prices, |pc| {
+            if pc == before_101 { known }
+            else if pc == only_111 { Some(true) }
+            else { None }
+        });
+        *rate = (price(None), price(Some(false)));
+    }
+    let ordinary = [false, true].map(|has_pair|
+        meter.prefix_scan_cost("clock_hard", &[1; 4], &prices, |pc| {
+            if pc == pair_dispatch { Some(has_pair) }
+            else if pc == only_111 { Some(false) }
+            else { None }
+        }));
+    let when_101_absent = meter.prefix_scan_cost("clock_hard", &[1; 4], &prices,
+        |pc| (pc == before_101 || pc == publish_101).then_some(true));
     let body_rates: Vec<_> = hard_loops.iter().map(|&(start, _, end)| {
         hard_code[start..end].iter().map(|ins| match ins.kind {
             Kind::Loop | Kind::If(_) => 1,
@@ -691,7 +691,7 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 4] {
         }).sum::<u64>()
     }).collect();
     let [short_bodies, missing_100, missing_101, missing_111] = clock_hard_scan_costs(
-        &body_rates, ordinary, trimmed, when_101_known, when_101_absent,
+        &body_rates, ordinary, rates, when_101_absent,
     );
 
     let mut direct = calls.clone();
@@ -956,8 +956,7 @@ fn missing_111_drops_cover_unnormalized_trials() {
 }
 
 fn clock_hard_scan_costs(
-    rates: &[u64], ordinary: [u64; 2], trimmed: [u64; 2],
-    when_101_known: [u64; 2], when_101_absent: u64,
+    rates: &[u64], ordinary: [u64; 2], edges: [(u64, u64); 8], when_101_absent: u64,
 ) -> [[u64; 28]; 4] {
     const WIDTH: usize = 64;
     let limits = limits_100();
@@ -965,28 +964,27 @@ fn clock_hard_scan_costs(
         limits.iter().map(|row| row[pos].0).max().unwrap()
     );
     let drops = missing_111_drops();
-    let trimmed_base = when_101_known.map(|cost| cost.max(when_101_absent));
-    // An entry with 100 can still lack 101. If that call runs the
-    // preliminary scan and then reaches the trimmed scan, it has
-    // just set 101. Charge the extra preliminary work once.
-    let first_101 = trimmed.into_iter().zip(trimmed_base)
-        .map(|(all, base)| all.saturating_sub(base)).max().unwrap();
-    // With known 100 and the five easy slots, the remaining ordinary
-    // scan can only seek 111. Its first unresolved divisor column
-    // has a lower one at distance >= 3, so stop is at least 8.
+    // A 100-known entry that does not yet have 101 either exits
+    // early or publishes 101, whose extra cost is incurred once.
+    let first_101 = edges.iter().map(|&(all, base)|
+        all.saturating_sub(base.max(when_101_absent))).max().unwrap();
     let price_pair = |a: usize, b: usize, known_100: bool| {
         // A reduced prefix at shift k >= 1 has width at least B+1.
         // It consumes that prefix before either ordinary phase.
         (0..=a.saturating_sub(b + 1)).map(|r| {
             let n = a - 1 - r;
+            let reduced = r as u64 * rates[0];
+            if known_100 {
+                return reduced + edges[n / 8].1.max(when_101_absent);
+            }
             // Each wide body consumes two prefixes, including the
             // first narrow prefix when the wide count is odd.
             let wide = n.saturating_sub(31).div_ceil(2);
             let narrow = n.saturating_sub(2 * wide);
             let paired = narrow.saturating_sub(15).div_ceil(2);
-            let four = narrow.saturating_sub(2 * paired).saturating_sub(if known_100 { 3 } else { 0 });
-            let overhead = if known_100 { trimmed_base } else { ordinary }[usize::from(n >= 16)];
-            overhead + r as u64 * rates[0] + wide as u64 * rates[1] + paired as u64 * rates[2]
+            let four = narrow.saturating_sub(2 * paired);
+            let overhead = ordinary[usize::from(n >= 16)];
+            overhead + reduced + wide as u64 * rates[1] + paired as u64 * rates[2]
                 + four.div_ceil(4) as u64 * rates[3]
         }).max().unwrap()
     };
@@ -1385,29 +1383,28 @@ fn clock_meter_rejects_a_wide_prefix_in_the_paired_scan() {
 }
 
 #[test]
-#[should_panic(expected = "the 111-only cutoff must exclude")]
-fn clock_meter_rejects_charging_an_unhandled_distance_as_resolved() {
-    let changed = COMPILER.replace("candidates b 2 shl meet >near", "candidates b 3 shl meet >near");
+#[should_panic(expected = "each 111 edge must have seven lower zeros")]
+fn clock_meter_rejects_charging_short_gaps_as_long_runs() {
+    let changed = COMPILER.replace("edges zeros 7 shl meet", "edges zeros 6 shl meet");
     assert!(changed != COMPILER);
     compiler_calls(&Meter::parse(&changed));
 }
 
 #[test]
-#[should_panic(expected = "the 111-only cutoff must preserve its candidate and near masks")]
-fn clock_meter_rejects_extra_write_to_far_candidates_before_cutoff() {
-    let original = "candidates 0 candidates minus meet >stop";
-    let changed = COMPILER.replace(original,
-        "b >candidates candidates 0 candidates minus meet >stop");
-    assert_ne!(changed, COMPILER);
+#[should_panic(expected = "the 111 scan must remove exactly one edge")]
+fn clock_meter_rejects_extra_write_to_remaining_edges() {
+    let original = "edges not if 0 return end";
+    let changed = COMPILER.replace(original, "p >edges edges not if 0 return end");
+    assert!(changed != COMPILER);
     compiler_calls(&Meter::parse(&changed));
 }
 
 #[test]
-#[should_panic(expected = "the 111-only cutoff must use the original alignment quotient")]
-fn clock_meter_rejects_overwriting_the_alignment_quotient() {
-    let original = "stop n lt if n >stop end";
-    let changed = COMPILER.replace(original, "n 1 plus >n stop n lt if n >stop end");
-    assert_ne!(changed, COMPILER);
+#[should_panic(expected = "the 111 scan must remove exactly one edge")]
+fn clock_meter_rejects_overwriting_the_lowest_edge() {
+    let original = "edges head xor >edges";
+    let changed = COMPILER.replace(original, "0 >head edges head xor >edges");
+    assert!(changed != COMPILER);
     compiler_calls(&Meter::parse(&changed));
 }
 
@@ -1425,8 +1422,7 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     for (name, visits) in [
         ("clock_slots", [3, 0, 0, 0]),
         ("clock_mixed", [2, 0, 0, 0]),
-        // The maximum pays for all 27 rounds. Even after 21 prefix
-        // calls it must leave enough width for six further divisions.
+        // Check marginal charges at the maximizing paths.
         ("clock_hard", [0, 5, 21, 0]),
         ("clock_trials", [1, 1, 1, 0]),
         // The final board guard exits to the expensive proof suffix,
@@ -1454,7 +1450,13 @@ fn clock_meter_charges_extra_work_on_each_possible_slot_call() {
     assert!(after[1] > before[1]);
     // Marginal charge on the maximizing path. An individual path
     // can perform more reductions while taking fewer ordinary scans.
-    assert_eq!(after[2] - before[2], 3 * 49);
+    assert_eq!(after[2] - before[2], 3 * 46);
+    assert_eq!([after[0], after[3]], [before[0], before[3]]);
+
+    let charged = COMPILER.replace("b mask meet >part", "0 drop b mask meet >part");
+    assert!(charged != COMPILER);
+    let after = costs(&Meter::parse(&charged));
+    assert!(after[2] > before[2]);
     assert_eq!([after[0], after[3]], [before[0], before[3]]);
 
     let paired = COMPILER.replace("p 2147483649 times 4611686016279904255 meet >pair",
@@ -1966,22 +1968,26 @@ fn clock_hard_finishes_101_after_reduced_prefixes() {
 fn clock_hard_checks_111_across_unreduced_prefixes() {
     let compiler = Meter::new();
     let start = compiler.functions.last().unwrap().pos;
-    for (a, b, added, scanned) in [
-        (8, 5, true, false),   // distance two
-        (10, 5, false, false), // a trial one blocks its lower borrow
-        (12, 5, false, false),
-        (32, 5, true, false),  // follows a reduced trial
-        (8, 23, true, false),  // below the first divisor zero
-        (14, 23, false, false),
-        (16, 9, true, false),   // distance three with zero shift
-        (32, 9, true, false),   // distance three after one shift
-        (36, 17, false, false), // two zeros are insufficient
-        (36, 41, false, false), // the unique nonzero shift has no borrow
-        (32, 73, true, true),   // two divisor columns survive
-        (146, 73, false, true),
-        (272, 145, true, true), // the lowest divisor candidate would miss 111
-        (1956, 1033, false, true), // only two alignments survive
-        (3010, 1033, true, true), // a 111 exactly at the clipped cutoff
+    for (a, b, added, visits) in [
+        (8, 5, true, 0),   // distance two
+        (10, 5, false, 0), // a trial one blocks its lower borrow
+        (12, 5, false, 0),
+        (32, 5, true, 0),  // follows a reduced trial
+        (8, 23, true, 0),  // below the first divisor zero
+        (14, 23, false, 0),
+        (16, 9, true, 0),   // distance three with zero shift
+        (32, 9, true, 0),   // distance three after one shift
+        (36, 17, false, 0), // two zeros are insufficient
+        (36, 41, false, 0), // the unique nonzero shift has no borrow
+        (32, 73, true, 0),
+        (146, 73, false, 0),
+        (272, 145, true, 0), // the lowest divisor candidate would miss 111
+        (1956, 1033, false, 0),
+        (3010, 1033, true, 0),
+        (256, 129, true, 1),   // seven low zeros
+        (258, 129, false, 0),  // six low zeros
+        (256, 257, false, 2),  // the higher divisor one is out of reach
+        (0x1010_1010_1010_100, 0x8080_8080_8080_80, false, 8),
     ] {
         let source = format!(
             "{}fn main | out : buf >out out 32512 {a} {b} clock_hard append_word drop \
@@ -1998,11 +2004,18 @@ fn clock_hard_checks_111_across_unreduced_prefixes() {
         });
         assert_eq!(added, actual, "{a} / {b}");
         assert_eq!(run.files["program.rs"], if added { b" 65280" } else { b" 32512" }, "{a} / {b}");
-        let hard = &test.functions[test.indices["clock_hard"]];
-        let [_, _, _, (four, _, _)] = test.prefix_loops("clock_hard").try_into().unwrap();
-        let visits = run.stats.loop_visits.get(&hard.code[four].pos).copied().unwrap_or(0);
-        assert_eq!(visits > 1, scanned, "{a} / {b}");
-        if (a, b) == (1956, 1033) || (a, b) == (3010, 1033) { assert_eq!(visits, 2); }
+        let code = &test.functions[test.indices["clock_111"]].code;
+        let entry = code.iter().find(|ins| ins.kind == Kind::Loop).unwrap();
+        let count = run.stats.loop_visits.get(&entry.pos).copied().unwrap_or(0);
+        assert_eq!(count, visits, "{a} / {b}");
+        if visits == 8 {
+            let charged = source.replace("b mask meet >part", "0 drop b mask meet >part");
+            let mutated = Meter::parse(&charged);
+            let after = super::replay::replay(&mutated.functions, charged.as_bytes(), COMPILER_FUEL as usize)
+                .unwrap();
+            assert_eq!(run.files, after.files);
+            assert_eq!(after.stats.ticks - run.stats.ticks, 7 * 3);
+        }
     }
 }
 
