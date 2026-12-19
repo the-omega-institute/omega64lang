@@ -690,8 +690,8 @@ fn clock_slots sel a b position | low twice n c kept changed missing mask flip
 # With 110 already present, a trial one can only add 100, 101
 # or 111. Accumulate those columns for the fixed divisor. A proper
 # prefix fits in 63 bits even if doubling b is unrepresentable.
-fn clock_hard sel a b | twice p n d kept changed low second gap adjacent
-    wide_stop lane_b pair pair_kept :
+fn clock_hard sel a b | twice p n d kept changed low candidates gap near
+    wide_stop lane_b pair pair_kept stop :
   b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
   b 0 b minus meet >low
   # For even b, prefix 1 gives 100. Below low, a trial one
@@ -707,20 +707,6 @@ fn clock_hard sel a b | twice p n d kept changed low second gap adjacent
     p 0 p minus meet >n
     low n lt not if p p n plus meet not if sel return end end
   end
-  sel 32512 eq if
-    # A 111 needs a lower divisor one and a trial one. For
-    # unreduced prefixes a one immediately over a zero can
-    # align to any lower adjacent pair of divisor ones.
-    b low xor >second
-    second not if sel return end
-    second 0 second minus meet >second
-    p twice lt if
-      p 1 shl p or p 1 shl xor >gap
-      gap second lt if sel return end
-      b b 1 shl meet >adjacent
-      adjacent if gap adjacent 0 adjacent minus meet lt not if 65280 return end end
-    end
-  end
   # A proper prefix needs reduction only while p >= 2*b.
   # Afterwards the remaining prefixes are already trial words.
   loop
@@ -731,37 +717,71 @@ fn clock_hard sel a b | twice p n d kept changed low second gap adjacent
     changed n d or d xor or >changed
     p 1 shr >p
   end
-  # After reduction, the remaining trials are p, p>>1, ... . Let
-  # gap be the first zero above b's lowest one. A 101 is possible
-  # exactly when p reaches gap and its bits from low to the top
-  # are not all ones. Align the first one above a zero with gap,
-  # or align the top one if the zero lies below gap.
+  # After reduction, the remaining trials are p, p>>1, ... .
+  p low lt if sel b kept changed clock_ones return end
   b low plus >gap
   gap 0 gap minus meet >gap
-  gap if p gap lt not if
-    p p low plus meet low lt not if sel 8192 or >sel end
-  end end
-  sel 8192 or 65280 eq if sel b kept changed clock_ones return end
-  low >wide_stop
-  low 2147483648 lt if 2147483648 >wide_stop end
+  gap not p gap lt or if
+    # Every reachable column at or above low is a divisor one.
+    # Only 111 can be new there, witnessed by a trial falling
+    # edge reaching the second divisor one.
+    b low xor >candidates
+    candidates if
+      p p 1 shl >n n or n xor
+      candidates 0 candidates minus meet lt not if sel 32768 or >sel end
+    end
+    sel b kept changed clock_ones return
+  end
+  p p low plus meet low lt if
+    # All bits from low to the top of p are ones, so none of
+    # the shifted trial ones can borrow. The first divisor zero
+    # is reachable and contributes 100.
+    sel 4096 or b kept changed clock_ones return
+  end
+  # Align the first one above a zero with gap, or align the top
+  # one if the zero lies below gap. This supplies 101.
+  sel 8192 or >sel
+  sel 65280 eq if sel return end
+  low >stop
+  sel 36864 meet 4096 eq if
+    kept b meet if sel 32768 or return end
+    # The first 111 of a trial must have zero trial digits from
+    # the previous divisor one up to (but excluding) its own column.
+    # For an unreduced prefix p, shifting can align a qualifying
+    # trial one with any equal or lower column. Deal with distances
+    # one and two across the whole word, then scan only unresolved
+    # columns at or above their lowest possible divisor one.
+    b low xor >candidates
+    p p 1 shl >n n or n xor >gap
+    b b 1 shl meet >near
+    near if gap near 0 near minus meet lt not if sel 32768 or return end end
+    candidates near xor >candidates
+    gap p 2 shl >n n or n xor >gap
+    candidates b 2 shl meet >near
+    near if gap near 0 near minus meet lt not if sel 32768 or return end end
+    candidates near xor >candidates
+    candidates 0 candidates minus meet >stop
+    stop not gap stop lt or if sel return end
+  end
+  stop >wide_stop
+  stop 2147483648 lt if 2147483648 >wide_stop end
   loop
     p wide_stop lt if break end
     p b minus >d
     kept p d meet or >kept
     p 1 shr >p
   end
-  p low lt if sel b kept changed clock_ones return end
+  p stop lt if sel b kept changed clock_ones return end
   # Two 31-bit trial words fit in separate 32-bit fields. The extra
   # high bit of each field keeps its subtraction borrow in that field.
   b 2147483647 meet >lane_b
   lane_b lane_b 32 shl or >lane_b
   loop
-    p low lt if break end
+    p stop lt if break end
     p p 1 shr 32 shl or >pair
     pair 9223372039002259456 or lane_b minus pair meet >d
     pair_kept d or >pair_kept
-    # A second prefix below low contributes only the already known
-    # 100 for even b. For odd b that second prefix is zero.
+    # A second prefix below stop cannot add any new slot.
     p 2 shr >p
   end
   kept pair_kept 2147483647 meet pair_kept 32 shr or or >kept
