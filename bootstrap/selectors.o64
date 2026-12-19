@@ -410,25 +410,28 @@ fn clock_tail sel a top prefix | :
   if sel 512 or >sel end
   sel
 ;
-# Short chains may still need the trial-zero columns and 110.
-fn clock_mixed sel a b prefix stop twice top | n d joined zero rise fall both :
+# The head accounts for 010 and every possible 001 except at a
+# zero below the second one of a high odd divisor. Its proper
+# trials are unreduced. Two adjacent zeros in a proper prefix
+# then give 001 at column 1 if that divisor column is zero.
+fn clock_mixed sel a b prefix stop twice top | n d retained zero fall both :
+  b 63 shr b 1 meet meet b 2 meet not meet if
+    prefix prefix 1 shr or 9223372036854775807 eq not if sel 512 or >sel end
+  end
   loop
     prefix stop lt if break end
     prefix twice rem >n
     n b minus >d
-    n d or >joined
-    zero joined 18446744073709551615 xor or >zero
-    rise joined n xor or >rise
-    fall joined d xor or >fall
-    both n d meet or >both
+    zero n d or 18446744073709551615 xor or >zero
+    n d meet >retained
+    fall n retained xor or >fall
+    both retained or >both
     prefix 1 shr >prefix
   end
-  # Split the four (trial, difference) classes by the fixed divisor.
+  # Split the remaining (trial, difference) classes by the fixed divisor.
   # The borrow digit is trial xor difference xor divisor.
   zero b or b xor if sel 256 or >sel end
   zero b meet if sel 2048 or >sel end
-  rise b or b xor if sel 512 or >sel end
-  rise b meet if sel 1024 or >sel end
   fall b or b xor if sel 8192 or >sel end
   fall b meet if sel 16384 or >sel end
   both b or b xor if sel 4096 or >sel end
@@ -440,8 +443,20 @@ fn clock_mixed sel a b prefix stop twice top | n d joined zero rise fall both :
 # bit 63 set, all prefixes are smaller than that modulus.
 fn clock_slots sel a b position | low twice n c kept changed missing mask flip
     prefix top gap second stop digit :
-  b 0 b minus meet >low
   a 1 shr >prefix
+  # For divisor three the six restoring trials are 0..5. The
+  # packed bytes, from low to high after the padding byte, are
+  # 0e 46 86 41 2d 65 in subtraction slot order.
+  b 3 eq if
+    loop
+      prefix not if break end
+      sel 28478732096638464 prefix 6 rem 3 shl shr 65280 meet or >sel
+      prefix 1 shr >prefix
+    end
+    a 63 shr not if sel 3584 or >sel end
+    sel return
+  end
+  b 0 b minus meet >low
   # With one divisor bit, reduction keeps just the low digits
   # through that bit. No borrow enters it. Above it the borrow
   # is one exactly when that digit in the trial was zero.
@@ -523,6 +538,7 @@ fn clock_slots sel a b position | low twice n c kept changed missing mask flip
   b low xor >top
   low 1 eq top 2 lt not meet top top 1 minus meet not meet if
     top >stop
+    prefix stop lt if sel a top prefix clock_tail return end
   else
     0 >top
   end
@@ -599,11 +615,21 @@ fn clock_slots sel a b position | low twice n c kept changed missing mask flip
     missing 52224 meet if b >mask else b 18446744073709551615 xor >mask end
     missing 61440 meet not if 18446744073709551615 >digit end
     missing 38400 meet not if 18446744073709551615 >flip end
-    loop
-      prefix stop lt if break end
-      prefix twice rem >n
-      n digit xor mask meet n b minus flip xor meet if sel missing or return end
-      prefix 1 shr >prefix
+    # For 100 and 111 both the trial and difference digits are one.
+    missing 36864 meet if
+      loop
+        prefix stop lt if break end
+        prefix twice rem >n
+        n mask meet n b minus meet if sel missing or return end
+        prefix 1 shr >prefix
+      end
+    else
+      loop
+        prefix stop lt if break end
+        prefix twice rem >n
+        n digit xor mask meet n b minus flip xor meet if sel missing or return end
+        prefix 1 shr >prefix
+      end
     end
   else
     sel 20224 meet 20224 eq not if

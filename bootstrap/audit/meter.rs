@@ -466,7 +466,7 @@ fn clock_board_cost(meter: &Meter, calls: &BTreeMap<usize, u64>) -> [u64; 3] {
         // high divisors. All later dividends decrease.
         let late_cost: u64 = (2..rounds).map(|position| {
             let width = if position == 2 { 64 } else { 63 };
-            meter.path_cost_on("clock_slots", &[width, width], &late,
+            meter.path_cost_on("clock_slots", &[width; 4], &late,
                 |pc| (pc == limit + 3 || pc == head + 3).then_some(true))
         }).sum();
         outer(rounds, trials_cost + early_cost + late_cost)
@@ -557,7 +557,7 @@ fn compiler_calls(meter: &Meter) -> BTreeMap<usize, u64> {
         ("clock_ones", &[]),
         ("clock_tail", &[]),
         ("clock_mixed", &[64]),
-        ("clock_slots", &[64, 64]),
+        ("clock_slots", &[64; 4]),
         ("crt_board", &[3]),
         ("lane_board", &[7, 7]),
         // Four lanes, each with the sign digit outside the 15-step loop.
@@ -631,14 +631,14 @@ fn clock_meter_rejects_a_final_trial_guard_on_the_dividend() {
 }
 
 #[test]
-fn clock_mixed_can_run_twice_but_the_old_slow_inputs_use_other_paths() {
+fn clock_mixed_skips_the_analytic_tail_before_the_first_loop_visit() {
     let meter = Meter::new();
     let start = meter.functions.last().unwrap().pos;
     let entry = meter.functions[meter.indices["clock_mixed"]].code[0].pos;
     for (x, y, count, mixed) in [
-        (9_223_372_036_854_775_812u64, 9_223_372_036_854_775_809u64, 2, 2),
-        (9_223_372_036_854_775_814, 9_223_372_036_854_775_809, 4, 2),
-        (9_223_372_036_854_775_874, 9_223_372_036_854_775_809, 5, 2),
+        (9_223_372_036_854_775_812u64, 9_223_372_036_854_775_809u64, 2, 0),
+        (9_223_372_036_854_775_814, 9_223_372_036_854_775_809, 4, 1),
+        (9_223_372_036_854_775_874, 9_223_372_036_854_775_809, 5, 1),
         (18_446_744_073_709_551_252, 9_223_372_036_854_775_458, 5, 0),
         (18_446_744_073_709_551_607, 9_223_372_036_854_775_800, 2, 0),
         (1_152_922_604_118_999_040, 9_223_389_629_049_208_834, 5, 0),
@@ -658,6 +658,27 @@ fn clock_mixed_can_run_twice_but_the_old_slow_inputs_use_other_paths() {
         let charged = replay(&source);
         assert_eq!(charged.files, original.files);
         assert_eq!(charged.stats.ticks - original.stats.ticks, 3 * mixed, "{x} / {y}");
+    }
+}
+
+#[test]
+fn clock_five_and_six_rounds_visit_different_prefix_scans() {
+    let compiler = Meter::new();
+    let start = compiler.functions.last().unwrap().pos;
+    for (x, y, count) in [(5, 8, 5), (169, 420, 6)] {
+        let source = format!(
+            "{}fn main | out : buf >out out {x} {y} {count} clock_trials append_word drop \
+             `program.rs` out save `program.nodes` buf save 0 ;",
+            &COMPILER[..start],
+        );
+        let test = Meter::parse(&source);
+        let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
+            .unwrap();
+        for (name, expected) in [("clock_slots", count == 5), ("clock_hard", count == 6)] {
+            let visited = test.functions[test.indices[name]].code.iter()
+                .any(|ins| ins.kind == Kind::Loop && run.stats.loop_visits.contains_key(&ins.pos));
+            assert_eq!(visited, expected, "{count} rounds in {name}");
+        }
     }
 }
 
@@ -1164,6 +1185,14 @@ fn clock_slots_include_only_visited_subtractions_at_full_width() {
         (9_223_372_036_854_775_874, 9_223_372_036_854_775_809),
         ((1 << 63) + 3, (1 << 63) + 7),
         (u64::MAX - 3, u64::MAX),
+        (u64::MAX - 6, u64::MAX - 6),
+        (u64::MAX - 2, u64::MAX - 2),
+        (u64::MAX, 3),
+        (0, 3),
+        (4, 3),
+        (6, 3),
+        (8, 3),
+        (10, 3),
     ] {
         let (mut x, mut y, mut steps) = (a, b, 0);
         let mut suffix = String::new();
