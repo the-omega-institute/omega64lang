@@ -4097,7 +4097,7 @@ impl FieldSetup {
         if n == 0 { return; }
         assert(s[1].frame.pc == 21 && s[1].stack == a.stack.drop_last());
         assert(saved == self.old.update(5, a.stack.last()));
-        assert(crate::control::values(saved) =~= frame.update(5, stop));
+        assert(ext_equal(crate::control::values(saved), frame.update(5, stop)));
         if n > 1 {
             assert(s[2].frame.pc == 22 && s[2].stack == s[1].stack.push(self.old[0]));
         }
@@ -4111,7 +4111,7 @@ impl FieldSetup {
             assert(s[5].frame.pc == 25 && s[5].stack == s[4].stack.push(arg(1)));
         }
         let args = seq![self.old[0], self.old[3], a.stack.last(), arg(1)];
-        assert(s[n].stack =~= a.stack.drop_last() + args.take(n-1));
+        assert(ext_equal(s[n].stack, a.stack.drop_last() + args.take(n-1)));
     }
 }
 
@@ -4231,7 +4231,7 @@ impl LineVisit {
         crate::audit_rules::numeric_row(0);
         crate::audit_rules::numeric_row(10);
         let b = self.at[i+1];
-        assert(b.stack.drop_last() =~= b.stack.take(b.frame.base as int));
+        assert(ext_equal(b.stack.drop_last(), b.stack.take(b.frame.base as int)));
     }
 
     proof fn advance(self, fs: Seq<Function>, id: usize, h: &ReplayHeap, s: Seq<u8>,
@@ -4261,9 +4261,9 @@ impl LineVisit {
         assert(v[2].frame.pc == 2 && v[2].stack == stack.push(a.slots[1]));
         assert(v[3].frame.pc == 3 && v[3].stack == v[2].stack.push(a.slots[0]));
         self.fetch(fs, id, h, 3, s, src, p);
-        assert(v[3].stack.take(v[3].stack.len()-1) =~= v[2].stack);
+        assert(ext_equal(v[3].stack.take(v[3].stack.len()-1), v[2].stack));
         self.numeric(fs, id, h, 4);
-        assert(v[4].stack.take(stack.len() as int) =~= stack);
+        assert(ext_equal(v[4].stack.take(stack.len() as int), stack));
         assert((v[5].stack.last().value != 0) == (p == s.len()));
         if p == s.len() {
             assert(v[6].frame.pc == 6 && v[6].stack == stack);
@@ -4273,10 +4273,10 @@ impl LineVisit {
         assert(v[9].frame.pc == 9 && v[9].stack == stack.push(a.slots[0]));
         assert(v[10].frame.pc == 10 && v[10].stack == v[9].stack.push(a.slots[1]));
         self.fetch(fs, id, h, 10, s, src, p);
-        assert(v[10].stack.take(stack.len() as int) =~= stack);
+        assert(ext_equal(v[10].stack.take(stack.len() as int), stack));
         assert(v[12].frame.pc == 12 && v[12].stack == v[11].stack.push(arg(10)));
         self.numeric(fs, id, h, 12);
-        assert(v[12].stack.take(stack.len() as int) =~= stack);
+        assert(ext_equal(v[12].stack.take(stack.len() as int), stack));
         assert((v[13].stack.last().value != 0) == (s[p as int] == 10));
         if s[p as int] == 10 {
             assert(v[14].frame.pc == 14 && v[14].stack == stack);
@@ -4286,7 +4286,7 @@ impl LineVisit {
         assert(v[17].frame.pc == 17 && v[17].stack == stack.push(a.slots[1]));
         assert(v[18].frame.pc == 18 && v[18].stack == v[17].stack.push(arg(1)));
         self.numeric(fs, id, h, 18);
-        assert(v[18].stack.take(stack.len() as int) =~= stack);
+        assert(ext_equal(v[18].stack.take(stack.len() as int), stack));
         assert(v[19].stack.last().value == p+1);
         assert(v[20].frame.pc == 20 && v[20].stack == stack);
         assert(b.slots == a.slots.update(1, v[19].stack.last()));
@@ -4427,7 +4427,7 @@ impl LineCall {
         assert(a.vm.frame.pc == 19 && a.vm.stack == self.read.stack.push(a.slots[3]));
         assert(b.id == line && b.vm.frame.base == base);
         assert(b.vm.stack == a.vm.stack.take(base));
-        assert(b.vm.stack =~= self.start.stack);
+        assert(ext_equal(b.vm.stack, self.start.stack));
         assert(b.slots[0] == a.vm.stack[base] && b.slots[1] == a.vm.stack[base+1]);
         assert(crate::control::values(a.slots)[0] == a.slots[0].value);
         assert(crate::control::values(a.slots)[3] == a.slots[3].value);
@@ -4522,7 +4522,7 @@ impl FieldReturn {
         let start = self.setup.states[0];
         let base = start.frame.base as int;
         assert(p.vm.frame.pc == 25 && p.vm.stack.len() == base + 4);
-        assert(p.vm.stack.take(base) =~= start.stack.drop_last());
+        assert(ext_equal(p.vm.stack.take(base), start.stack.drop_last()));
         assert(a.slots[0] == p.vm.stack[base] && a.slots[1] == p.vm.stack[base+1]);
         assert(a.slots[2] == p.vm.stack[base+2] && a.slots[3] == p.vm.stack[base+3]);
         assert(dispatch(fs[parse as int].code@, frame, run.stop, t, false, line, fields, row));
