@@ -800,6 +800,85 @@ mod call_regressions {
     }
 
     #[test]
+    fn division_board_uses_real_tables_and_the_sound_destination() {
+        use omega64lang_core::{control::Local, front_guard::*};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let div = front_id(&fs, "fn long_div ");
+        let parent = front_id(&fs, "fn sel_column_proofs ");
+        let board = front_id(&fs, "fn div_board ");
+        let run = |fs: &[Function], sel: Option<u64>| {
+            let mut vm = interpreter(fs, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let goal = vm.allocate(b"G").unwrap();
+            let sound = vm.allocate(b"S").unwrap();
+            let sums = vm.allocate(&[]).unwrap();
+            let pairs = vm.allocate(&[]).unwrap();
+            let flags = vm.allocate(&[]).unwrap();
+            for name in ["fn sel_column_tables ", "fn sel_logic_tables ", "fn extra_tables "] {
+                let mut stack = vec![sums,pairs,flags];
+                vm.call(parent,front_id(fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            }
+            let read = |table: Word, index: usize| {
+                let handle = vm.heap.buffers()[table.value as usize][index];
+                assert!(![0,goal.value,sound.value,sums.value,pairs.value].contains(&handle));
+                vm.bytes(handle).unwrap()
+            };
+            let bit = |v| if v { "bad ok" } else { "ok bad" };
+            for i in 0..8usize {
+                let (a,b,c) = (i >> 2, (i >> 1) & 1, i & 1);
+                let sum = a+b+c;
+                assert_eq!(read(sums,i),format!(" ( sum{i:03b} {} )",bit(sum%2 == 1)).as_bytes());
+                assert_eq!(read(sums,40+i),format!(" ( borrow{i:03b} {} )",bit(a < b+c)).as_bytes());
+                for (base,name,high) in [(0,"add",sum >= 2),(8,"sub",a < b+c)] {
+                    let mut args = ["bad";4];
+                    args[2*(sum%2)+high as usize] = "ok";
+                    assert_eq!(read(pairs,base+i),format!(" ( {name}{i:03b} {} )",args.join(" ")).as_bytes());
+                }
+            }
+            for j in 0..4 {
+                assert_eq!(read(pairs,24+2*j),format!(" ( union{j:02b} {} )",bit(j != 0)).as_bytes());
+            }
+            assert_eq!(read(pairs,40), b" ok");
+            assert_eq!(read(pairs,41), b" ok".repeat(44));
+            let mut expected = vec![b'S'];
+            if let Some(sel) = sel {
+                for j in 0..64 {
+                    if j >= 20 || sel & (1 << j) == 0 { expected.extend(b" ok"); }
+                    else { expected.extend(read(pairs, if j < 16 { j } else { 24+2*(j-16) })); }
+                }
+                let mut stack = vec![sound,literal(sel),pairs];
+                vm.call(div,board,ROOT_FRAME,&mut stack,|e| e).unwrap();
+                assert_eq!(stack, [literal(0)]);
+            } else {
+                let mut stack = vec![literal(30),literal(64),literal(8),goal,sound,sums,pairs,literal(8)];
+                vm.call(parent,div,ROOT_FRAME,&mut stack,|e| e).unwrap();
+            }
+            (vm.bytes(goal.value).unwrap(),vm.bytes(sound.value).unwrap(),expected)
+        };
+        assert!(check_board_call(&fs,div,board));
+        for sel in [0,1,1<<15,1<<16,1<<19,0x55555,u64::MAX] {
+            let (goal,sound,expected) = run(&fs,Some(sel));
+            assert_eq!(goal,b"G");
+            assert_eq!(sound,expected);
+        }
+        for (pc,op,sel) in [(17,Local::Get(1),1),(28,Local::Push(26),1<<16),
+                            (36,Local::Push(41),0),(47,Local::Push(40),0)] {
+            let old = std::mem::replace(&mut fs[board].code[pc].kind,Kind::Local(op));
+            let (_,sound,expected) = run(&fs,Some(sel));
+            assert_ne!(sound,expected);
+            assert!(!check_board_call(&fs,div,board));
+            fs[board].code[pc].kind = old;
+        }
+        let (goal,sound,_) = run(&fs,None);
+        assert!(sound.len() > 1);
+        fs[div].code[265].kind = Kind::Local(Local::Get(3));
+        let (wrong,empty,_) = run(&fs,None);
+        assert_eq!(empty,b"S");
+        assert_eq!(wrong,[&goal[..],&sound[1..]].concat());
+        assert!(!check_board_call(&fs,div,board));
+    }
+
+    #[test]
     fn long_div_prefix_and_answer_checks() {
         use omega64lang_core::{control::Local, front_guard::*};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
