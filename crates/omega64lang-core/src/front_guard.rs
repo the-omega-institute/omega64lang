@@ -4666,7 +4666,7 @@ spec fn blank_event(n: usize, a: ReplayState, b: ReplayState) -> bool {
 proof fn blank_prefix(n: usize, a: ReplayState, b: ReplayState)
     requires blank_event(n, a, b),
     ensures b.stack == a.stack.take(a.stack.len()-2).push(b.stack.last()),
-        b.stack.last().origin.is_some(),
+        b.stack.last().origin.is_some(), b.stack.len() <= 16384,
 {
     let (p,q,out) = choose |p: &crate::scalar_closure::ReplaySegment,
         q: &crate::scalar_closure::ReplaySegment, out: crate::procedure::NumericStatus|
@@ -5721,27 +5721,64 @@ pub struct FieldAppend {
 
 impl FieldAppend {
     #[verifier::opaque]
-    pub open spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
-        let v = self.states;
-        let l = self.start.active.slots;
-        let h = &self.start.heaps.last();
-        let after = self.next.heaps.last();
-        let c = fs[id as int].code@;
-        &&& v.len() == 9 && v[0] == self.start.active.vm && v[8] == self.next.active.vm
-        &&& self.next.active.id == id && self.next.active.slots == l
-        &&& self.next.callers == self.start.callers
-        &&& self.next.heaps == self.start.heaps.push(self.copy).push(after)
-        &&& self.copy.valid() && after.valid()
+    pub open spec fn prepare(fs: Seq<Function>, id: usize, start: RowPoint, v: Seq<ReplayState>) -> bool {
+        let l = start.active.slots;
+        &&& v.len() >= 7 && v[0] == start.active.vm
         &&& parse_local(fs, id, v[0], v[1], l, l)
         &&& parse_local(fs, id, v[1], v[2], l, l)
         &&& parse_local(fs, id, v[2], v[3], l, l)
         &&& parse_local(fs, id, v[3], v[4], l, l)
         &&& parse_local(fs, id, v[4], v[5], l, l)
         &&& blank_op(fs, id, v[5], v[6])
-        &&& buffer_transition(c[v[6].frame.pc as int].kind, seq![], h, &self.copy,
-            v[6].frame.base, v[6].stack, v[7].stack, v[6].fuel, v[7].fuel, Ok(()))
+    }
+
+    proof fn prepared(fs: Seq<Function>, id: usize, start: RowPoint, v: Seq<ReplayState>)
+        requires scan_steps(fs, id), table_sites(fs[id as int].code@), Self::prepare(fs, id, start, v),
+            start.active.id == id, start.active.vm.frame.pc == 66,
+            start.active.vm.frame.base == start.active.vm.stack.len(), start.active.slots.len() == 7,
+            start.active.slots[6].value < start.active.slots[1].value,
+        ensures ({
+            let l = start.active.slots;
+            let a = start.active.vm;
+            let m = v[6];
+            &&& v.len() >= 7 && v[0] == a && m.frame.pc == 72 && m.fuel+9 == a.fuel
+            &&& m.frame.base == a.frame.base && m.frame.depth == a.frame.depth
+            &&& m.stack == a.stack.push(l[4]).push(l[0]).push(l[6]).push(m.stack.last())
+            &&& m.stack.last().value == l[1].value-l[6].value && m.stack.last().origin.is_some()
+            &&& m.stack.len() <= 16384
+        }),
+    {
+        reveal(FieldAppend::prepare);
+        let l = start.active.slots;
+        let args = v[0].stack.push(l[4]).push(l[0]).push(l[6]);
+        assert(v[5].frame.pc == 71 && v[5].stack == args.push(l[1]).push(l[6]));
+        reveal(blank_op);
+        crate::audit_rules::numeric_row(1);
+        blank_prefix(1, v[5], v[6]);
+        assert(ext_equal(v[5].stack.take(args.len() as int), args));
+    }
+
+    pub open spec fn sliced(fs: Seq<Function>, id: usize, start: RowPoint,
+        v: Seq<ReplayState>, copy: &ReplayHeap) -> bool {
+        &&& v.len() >= 8 && Self::prepare(fs, id, start, v) && copy.valid()
+        &&& buffer_transition(fs[id as int].code@[v[6].frame.pc as int].kind, seq![],
+            &start.heaps.last(), copy, v[6].frame.base, v[6].stack, v[7].stack,
+            v[6].fuel, v[7].fuel, Ok(()))
         &&& step_result::<()>(fs, id as int, ReplayState { frame: v[6].frame, ..v[7] },
             v[7], Ok(ReplayProgress::Moved))
+    }
+
+    #[verifier::opaque]
+    pub open spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
+        let v = self.states;
+        let l = self.start.active.slots;
+        let after = self.next.heaps.last();
+        let c = fs[id as int].code@;
+        &&& v.len() == 9 && v[8] == self.next.active.vm
+        &&& self.next.active.id == id && self.next.active.slots == l
+        &&& self.next.callers == self.start.callers
+        &&& self.next.heaps == self.start.heaps.push(self.copy).push(after)
+        &&& Self::sliced(fs, id, self.start, v, &self.copy) && after.valid()
         &&& buffer_transition(c[v[7].frame.pc as int].kind, seq![], &self.copy, &after,
             v[7].frame.base, v[7].stack, v[8].stack, v[7].fuel, v[8].fuel, Ok(()))
         &&& step_result::<()>(fs, id as int, ReplayState { frame: v[7].frame, ..v[8] },
@@ -5780,14 +5817,7 @@ impl FieldAppend {
         let h = &self.start.heaps.last();
         let after = &self.next.heaps.last();
         let pre = stack.push(l[4]);
-        let args = pre.push(l[0]).push(l[6]);
-        assert(v[5].frame.pc == 71 && v[5].stack == args.push(l[1]).push(l[6]));
-        reveal(blank_op);
-        crate::audit_rules::numeric_row(1);
-        blank_prefix(1, v[5], v[6]);
-        assert(ext_equal(v[5].stack.take(args.len() as int), args));
-        assert(v[6].frame.pc == 72 && v[6].stack == args.push(v[6].stack.last()));
-        assert(v[6].stack.last().value == x[1] - x[6]);
+        Self::prepared(fs, id, self.start, v);
         buffer_arity(Kind::Op(19));
         let r = choose |r| #[trigger] buffer_completion(Kind::Op(19), seq![], h, &self.copy,
             v[6].stack, v[7].stack, v[6].fuel, v[7].fuel, r, Ok(()));
@@ -6347,6 +6377,152 @@ impl FieldReturn {
 verus! {
 use crate::procedure::{BufferFault, DataFault};
 use crate::control::{Fault, LocalFault, local_status};
+use crate::buffer_rules::{HeapFault, HANDLE_LIMIT, MEMORY_BYTES, WORD_BYTES};
+
+impl FieldAppend {
+    /// The slice at PC 72 checks its arguments before allocating. A cells
+    /// failure retains the copied prefix, and an output failure retains
+    /// the complete allocation even though the handle never reaches PC 73.
+    pub proof fn slice_result(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, start: RowPoint, v: Seq<ReplayState>, after: &ReplayHeap,
+        post: Seq<ReplayWord>, left: usize, out: Result<(), DataFault<BufferFault>>)
+        requires field_sites(fs, parse, line, fields, row), Self::prepare(fs, fields, start, v),
+            start.active.id == fields, start.active.vm.frame.pc == 66,
+            start.active.vm.frame.base == start.active.vm.stack.len(), start.active.slots.len() == 7,
+            start.active.slots[6].value < start.active.slots[1].value,
+            start.heaps.len() > 0, start.heaps.last().valid(),
+            buffer_transition(fs[fields as int].code@[v[6].frame.pc as int].kind, seq![],
+                &start.heaps.last(), after, v[6].frame.base, v[6].stack, post, v[6].fuel, left, out),
+        ensures ({
+            let m = v[6];
+            let h = &start.heaps.last();
+            let l = start.active.slots;
+            let pre = start.active.vm.stack.push(l[4]);
+            let src = l[0].value;
+            let lo = l[6].value;
+            let hi = l[1].value;
+            let free = MEMORY_BYTES / WORD_BYTES - h.used();
+            &&& m.frame.pc == 72 && m.fuel + 9 == start.active.vm.fuel
+            &&& m.frame.base == start.active.vm.frame.base && m.frame.depth == start.active.vm.frame.depth
+            &&& m.stack == pre.push(l[0]).push(l[6]).push(m.stack.last())
+            &&& m.stack.last().origin.is_some() && m.stack.last().value == hi-lo
+            &&& if m.fuel < 4 {
+                &&& out == Err(DataFault::Take(Fault::Fuel)) && left == 0 && *after == *h
+                &&& post == m.stack.take(m.stack.len() - (if m.fuel == 0 { 0int } else { m.fuel-1 }))
+            } else {
+                &&& post == if out.is_ok() {
+                    pre.push(ReplayWord { value: h.words().len() as u64, origin: None })
+                } else { pre }
+                &&& left + (if out.is_ok() { 5int } else { 4int }) == m.fuel
+                &&& if src > usize::MAX {
+                    out == Err(DataFault::Host(BufferFault::Index)) && *after == *h
+                } else if !h.handle(src as usize) {
+                    out == Err(DataFault::Host(BufferFault::Handle(src))) && *after == *h
+                } else if hi > h.words()[src as int]@.len() {
+                    out == Err(DataFault::Host(BufferFault::Heap(HeapFault::Range))) && *after == *h
+                } else if h.words().len() > HANDLE_LIMIT {
+                    out == Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles))) && *after == *h
+                } else {
+                    let end = if hi-lo > free { lo+free } else { hi as int };
+                    &&& h.added(after, h.words()[src as int]@.subrange(lo as int, end))
+                    &&& out == if hi-lo > free { Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells))) }
+                        else if m.fuel == 4 { Err(DataFault::Output(Fault::Fuel)) } else { Ok(()) }
+                }
+            }
+        }),
+    {
+        Self::prepared(fs, fields, start, v);
+        let m = v[6];
+        let h = &start.heaps.last();
+        let l = start.active.slots;
+        let pre = start.active.vm.stack.push(l[4]);
+        let src = l[0].value;
+        let lo = l[6].value;
+        let n = (l[1].value-lo) as u64;
+        let k = Kind::Op(19);
+        crate::audit_rules::buffer_rows();
+        buffer_arity(k);
+        assert(crate::procedure::can_invoke(k, PRIMITIVES@, h.words().len() as usize,
+            m.frame.base, m.stack, m.fuel) == (m.fuel >= 4));
+        if m.fuel >= 4 {
+            let r = choose |r| #[trigger] buffer_completion(k, seq![], h, after,
+                m.stack, post, m.fuel, left, r, out);
+            let args = m.stack.subrange(m.stack.len()-3, m.stack.len() as int);
+            assert(buffer_effect(k, seq![], h, after, args, r));
+            assert(args[0].value == src && args[1].value == lo && args[2].value == n);
+            assert(ext_equal(m.stack.take(m.stack.len()-3), pre));
+            if src <= usize::MAX && h.handle(src as usize) {
+                let result = choose |result| #[trigger] crate::procedure::issued(result) == r
+                    && h.slice_effect(after, src as usize, lo, n, result);
+                if result is Ok { assert(r == returned(h.words().len() as u64)); }
+            }
+        }
+    }
+
+    /// A failed table push leaves the complete slice allocated. With fewer
+    /// than three ticks even a bad table handle has not yet been checked.
+    pub proof fn push_result(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, start: RowPoint, v: Seq<ReplayState>, copy: &ReplayHeap, after: &ReplayHeap,
+        post: Seq<ReplayWord>, left: usize, out: Result<(), DataFault<BufferFault>>)
+        requires field_sites(fs, parse, line, fields, row), Self::sliced(fs, fields, start, v, copy),
+            start.active.id == fields, start.active.vm.frame.pc == 66,
+            start.active.vm.frame.base == start.active.vm.stack.len(), start.active.slots.len() == 7,
+            start.active.slots[6].value < start.active.slots[1].value,
+            start.heaps.len() > 0, start.heaps.last().valid(),
+            buffer_transition(fs[fields as int].code@[v[7].frame.pc as int].kind, seq![],
+                copy, after, v[7].frame.base, v[7].stack, post, v[7].fuel, left, out),
+        ensures ({
+            let m = v[7];
+            let h = &start.heaps.last();
+            let l = start.active.slots;
+            let token = h.words().len() as u64;
+            let table = l[4].value;
+            &&& m.frame.pc == 73 && m.fuel + 14 == start.active.vm.fuel
+            &&& m.frame.base == start.active.vm.frame.base && m.frame.depth == start.active.vm.frame.depth
+            &&& m.stack == start.active.vm.stack.push(l[4]).push(ReplayWord { value: token, origin: None })
+            &&& h.added(copy, h.words()[l[0].value as int]@.subrange(l[6].value as int, l[1].value as int))
+            &&& out.is_err() ==> *after == *copy
+            &&& if m.fuel < 3 {
+                &&& out == Err(DataFault::Take(Fault::Fuel)) && left == 0
+                &&& post == if m.fuel == 2 { m.stack.drop_last() } else { m.stack }
+            } else {
+                &&& post == start.active.vm.stack && left + 3 == m.fuel
+                &&& if table > usize::MAX {
+                    out == Err(DataFault::Host(BufferFault::Index))
+                } else if !copy.handle(table as usize) {
+                    out == Err(DataFault::Host(BufferFault::Handle(table)))
+                } else if copy.used() >= MEMORY_BYTES / WORD_BYTES {
+                    out == Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))
+                } else {
+                    out == Ok(()) && copy.grew(after, 1)
+                        && copy.edited(after, table as usize, copy.words()[table as int]@.push(token))
+                }
+            }
+        }),
+    {
+        let m = v[7];
+        Self::slice_result(fs, parse, line, fields, row, start, v, copy, m.stack, m.fuel, Ok(()));
+        let k = Kind::Op(16);
+        let table = start.active.slots[4];
+        crate::audit_rules::buffer_rows();
+        buffer_arity(k);
+        assert(m.frame.pc == 73 && m.stack.len() == m.frame.base+2);
+        assert(crate::procedure::can_invoke(k, PRIMITIVES@, copy.words().len() as usize,
+            m.frame.base, m.stack, m.fuel) == (m.fuel >= 3));
+        if m.fuel >= 3 {
+            let r = choose |r| #[trigger] buffer_completion(k, seq![], copy, after,
+                m.stack, post, m.fuel, left, r, out);
+            let args = m.stack.subrange(m.stack.len()-2, m.stack.len() as int);
+            assert(buffer_effect(k, seq![], copy, after, args, r));
+            assert(args[0] == table && args[1] == m.stack.last());
+            assert(ext_equal(m.stack.take(m.stack.len()-2), start.active.vm.stack));
+        } else if m.fuel == 2 {
+            assert(ext_equal(m.stack.take(m.stack.len()-1), m.stack.drop_last()));
+        } else {
+            assert(ext_equal(m.stack.take(m.stack.len() as int), m.stack));
+        }
+    }
+}
 
 impl FieldSetup {
     /// At the first unexecuted local, fuel is checked before stack
