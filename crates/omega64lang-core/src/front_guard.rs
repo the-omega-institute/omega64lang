@@ -1962,6 +1962,37 @@ spec fn scan_steps(fs: Seq<Function>, id: usize) -> bool {
     &&& fs[id as int].code@[30].kind == Kind::Op(0)
     &&& fs[id as int].code@[31].kind == Kind::Local(Local::Set(1))
     &&& fs[id as int].code@[32].kind == Kind::Else(82)
+    &&& fs[id as int].code@[33].kind == Kind::Local(Local::Get(1))
+    &&& fs[id as int].code@[34].kind == Kind::Local(Local::Set(6))
+    &&& fs[id as int].code@[35].kind == Kind::Loop
+    &&& fs[id as int].code@[36].kind == Kind::Local(Local::Get(1))
+    &&& fs[id as int].code@[37].kind == Kind::Local(Local::Get(2))
+    &&& fs[id as int].code@[38].kind == Kind::Op(10)
+    &&& fs[id as int].code@[39].kind == Kind::If(42)
+    &&& fs[id as int].code@[40].kind == Kind::Break(66)
+    &&& fs[id as int].code@[42].kind == Kind::Local(Local::Get(0))
+    &&& fs[id as int].code@[43].kind == Kind::Local(Local::Get(1))
+    &&& fs[id as int].code@[44].kind == Kind::Op(14)
+    &&& fs[id as int].code@[45].kind == Kind::Local(Local::Set(5))
+    &&& fs[id as int].code@[46].kind == Kind::Local(Local::Get(5))
+    &&& fs[id as int].code@[47].kind == fs[id as int].code@[22].kind
+    &&& fs[id as int].code@[48].kind == Kind::Local(Local::Get(5))
+    &&& fs[id as int].code@[49].kind == Kind::Local(Local::Push(12))
+    &&& fs[id as int].code@[50].kind == Kind::Op(10)
+    &&& fs[id as int].code@[51].kind == Kind::Op(8)
+    &&& fs[id as int].code@[52].kind == Kind::Local(Local::Get(5))
+    &&& fs[id as int].code@[53].kind == Kind::Local(Local::Push(35))
+    &&& fs[id as int].code@[54].kind == Kind::Op(10)
+    &&& fs[id as int].code@[55].kind == Kind::Local(Local::Get(3))
+    &&& fs[id as int].code@[56].kind == Kind::Op(7)
+    &&& fs[id as int].code@[57].kind == Kind::Op(8)
+    &&& fs[id as int].code@[58].kind == Kind::If(61)
+    &&& fs[id as int].code@[59].kind == Kind::Break(66)
+    &&& fs[id as int].code@[61].kind == Kind::Local(Local::Get(1))
+    &&& fs[id as int].code@[62].kind == Kind::Local(Local::Push(1))
+    &&& fs[id as int].code@[63].kind == Kind::Op(0)
+    &&& fs[id as int].code@[64].kind == Kind::Local(Local::Set(1))
+    &&& fs[id as int].code@[65].kind == Kind::End(Some(35))
     &&& forall |h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>|
         scan_frame(h, l, s) ==> #[trigger] scan_test(fs, id, h, l, s)
 }
@@ -2465,14 +2496,15 @@ pub proof fn source_operand(
         trace.points[0].active.vm.stack == returned_table.entered.active.vm.stack,
         trace.points[0].active.vm.stack == returned_table.setup.states[0].stack.drop_last(),
         trace.points[0].active.vm.fuel + 105 + 83*(leading_end(s, p)-p)
-            <= returned_table.setup.states[0].fuel,
+            + first_scan_cost(s, p) <= returned_table.setup.states[0].fuel,
         trace.points[0].active.vm.stack == run.entry.first.stack,
         returned_table.lead.heads.last().active.vm.frame.pc == 33,
+        returned_table.body is Some && returned_table.body.unwrap().heads.last().active.vm.frame.pc == 66,
         trace.points[0].active.vm.fuel + 92 + 83*(leading_end(s, p)-p)
-            <= run.entry.first.fuel,
+            + first_scan_cost(s, p) <= run.entry.first.fuel,
         trace.points[0].active.vm.stack == returned_table.line_call.start.stack,
         trace.points[0].active.vm.fuel + 110 + 83*(leading_end(s, p)-p)
-            + 30*(run.stop-p)
+            + first_scan_cost(s, p) + 30*(run.stop-p)
             + (if run.stop == s.len() { 11int } else { 23int }) <= returned_table.line_call.start.fuel,
         gate.old == returned_table.setup.old.update(5, returned_table.setup.states[0].stack.last()),
         trace.points[0].active.vm.stack == gate.store.stack.drop_last(),
@@ -4648,8 +4680,8 @@ proof fn blank_binary(fs: Seq<Function>, id: usize, a: ReplayState, b: ReplaySta
     assert(ext_equal(b.stack, base.push(b.stack.last())));
 }
 
-pub struct FieldBlank {
-    pub start: RowPoint,
+/// Shared space call and form-feed test, starting at PC 21 or PC 46.
+pub struct FieldSpace {
     pub call: RowPoint,
     pub entered: RowPoint,
     pub space: Seq<ReplayState>,
@@ -4659,20 +4691,18 @@ pub struct FieldBlank {
     pub equal: ReplayState,
     pub combine: ReplayState,
     pub test: ReplayState,
-    pub next: RowPoint,
 }
 
-impl FieldBlank {
+impl FieldSpace {
     #[verifier::opaque]
-    pub open spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
-        let a = self.start.active;
+    pub open spec fn steps(self, fs: Seq<Function>, id: usize, start: RowPoint) -> bool {
+        let a = start.active;
         let b = self.call.active;
         let c = self.entered.active;
         let d = self.exit.active;
         let e = self.resumed.active;
-        let f = self.next.active;
         &&& b.id == id && parse_local(fs, id, a.vm, b.vm, a.slots, b.slots)
-        &&& self.call.heaps == self.start.heaps && self.call.callers == self.start.callers
+        &&& self.call.heaps == start.heaps && self.call.callers == start.callers
         &&& self.call.call(fs, self.entered)
         &&& self.space.len() == 16 && c.vm == self.space[0] && d.vm == self.space[15]
         &&& d.id == c.id && d.slots == c.slots
@@ -4683,9 +4713,6 @@ impl FieldBlank {
         &&& parse_local(fs, id, self.literal, self.equal, e.slots, e.slots)
         &&& blank_op(fs, id, self.equal, self.combine)
         &&& blank_op(fs, id, self.combine, self.test)
-        &&& step_result::<()>(fs, id as int, self.test, f.vm, Ok(ReplayProgress::Moved))
-        &&& f.id == id && f.slots == e.slots
-        &&& self.next.heaps == self.resumed.heaps && self.next.callers == self.resumed.callers
     }
 
     #[verifier::opaque]
@@ -4716,7 +4743,7 @@ impl FieldBlank {
             &&& b.stack.last().value == (prev || self.entered.active.slots[0].value == literal) as u64
         }),
     {
-        reveal(FieldBlank::piece);
+        reveal(FieldSpace::piece);
         let id = self.entered.active.id;
         let x = self.entered.active.slots[0];
         let s = self.space;
@@ -4737,32 +4764,32 @@ impl FieldBlank {
         }
     }
 
-    proof fn child(self, fs: Seq<Function>, id: usize)
-        requires scan_steps(fs,id), self.steps(fs,id), self.start.active.id == id,
-            self.start.active.vm.frame.pc == 21,
-            self.start.active.vm.frame.base == self.start.active.vm.stack.len(),
-            self.start.active.slots.len() == 7,
+    proof fn child(self, fs: Seq<Function>, id: usize, start: RowPoint)
+        requires scan_steps(fs,id), self.steps(fs,id,start), start.active.id == id,
+            start.active.vm.frame.pc == 21 || start.active.vm.frame.pc == 46,
+            start.active.vm.frame.base == start.active.vm.stack.len(),
+            start.active.slots.len() == 7,
         ensures ({
-            let a = self.start.active;
+            let a = start.active;
             let b = self.resumed.active;
             &&& self.entered.active.slots[0] == a.slots[5]
             &&& self.exit.active.vm.fuel + 36 == self.entered.active.vm.fuel
-            &&& b.id == id && b.vm.frame.pc == 23 && b.slots == a.slots
+            &&& b.id == id && b.vm.frame.pc == a.vm.frame.pc + 2 && b.slots == a.slots
             &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
             &&& b.vm.fuel + 38 == a.vm.fuel
             &&& b.vm.stack == a.vm.stack.push(b.vm.stack.last())
             &&& b.vm.stack.last().value == whitespace(a.slots[5].value) as u64
-            &&& self.resumed.heaps == self.start.heaps && self.resumed.callers == self.start.callers
+            &&& self.resumed.heaps == start.heaps && self.resumed.callers == start.callers
         }),
     {
-        reveal(FieldBlank::steps);
-        let a = self.start.active;
+        reveal(FieldSpace::steps);
+        let a = start.active;
         let call = self.call.active;
         let c = self.entered.active;
         let s = self.space;
         let x = a.slots[5].value;
         let stack = a.vm.stack;
-        assert(call.vm.frame.pc == 22 && call.vm.stack == stack.push(a.slots[5]));
+        assert(call.vm.frame.pc == a.vm.frame.pc + 1 && call.vm.stack == stack.push(a.slots[5]));
         assert(space_code(fs,c.id));
         assert(c.vm.frame.base == stack.len());
         assert(ext_equal(c.vm.stack, stack));
@@ -4775,8 +4802,58 @@ impl FieldBlank {
         assert(ext_equal(s[7].stack.take(stack.len() as int), stack));
         assert(ext_equal(s[11].stack.take(stack.len() as int), stack));
         assert(self.exit.callers.last() == call);
-        assert(self.exit.callers.drop_last() == self.start.callers);
+        assert(self.exit.callers.drop_last() == start.callers);
         assert(self.resumed.active.vm.stack == s[15].stack);
+    }
+
+    proof fn advance(self, fs: Seq<Function>, id: usize, start: RowPoint)
+        requires scan_steps(fs,id), self.steps(fs,id,start), start.active.id == id,
+            start.active.vm.frame.pc == 21 || start.active.vm.frame.pc == 46,
+            start.active.vm.frame.base == start.active.vm.stack.len(),
+            start.active.slots.len() == 7,
+        ensures ({
+            let a = start.active;
+            let x = a.slots[5].value;
+            let t = self.test;
+            &&& self.entered.active.slots[0] == a.slots[5]
+            &&& self.exit.active.vm.fuel + 36 == self.entered.active.vm.fuel
+            &&& self.resumed.active.slots == a.slots
+            &&& self.resumed.heaps == start.heaps && self.resumed.callers == start.callers
+            &&& t.frame.pc == a.vm.frame.pc + 6 && t.fuel + 48 == a.vm.fuel
+            &&& t.frame.base == a.vm.frame.base && t.frame.depth == a.vm.frame.depth
+            &&& t.stack == a.vm.stack.push(t.stack.last())
+            &&& t.stack.last().value == (whitespace(x) || x == 12) as u64
+        }),
+    {
+        self.child(fs, id, start);
+        reveal(FieldSpace::steps);
+        let a = start.active;
+        let x = a.slots[5];
+        let b = self.resumed.active.vm;
+        assert(self.literal.frame.pc == b.frame.pc + 1 && self.literal.stack == b.stack.push(x));
+        assert(self.equal.frame.pc == b.frame.pc + 2 && self.equal.stack == self.literal.stack.push(arg(12)));
+        blank_binary(fs, id, self.equal, self.combine, b.stack, x, arg(12), 10);
+        blank_binary(fs, id, self.combine, self.test, a.vm.stack,
+            b.stack.last(), self.combine.stack.last(), 8);
+        mask_facts(x.value);
+    }
+}
+
+pub struct FieldBlank {
+    pub start: RowPoint,
+    pub prefix: FieldSpace,
+    pub next: RowPoint,
+}
+
+impl FieldBlank {
+    #[verifier::opaque]
+    pub open spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
+        let r = self.prefix.resumed;
+        let b = self.next.active;
+        &&& self.prefix.steps(fs, id, self.start)
+        &&& step_result::<()>(fs, id as int, self.prefix.test, b.vm, Ok(ReplayProgress::Moved))
+        &&& b.id == id && b.slots == r.active.slots
+        &&& self.next.heaps == r.heaps && self.next.callers == r.callers
     }
 
     proof fn advance(self, fs: Seq<Function>, id: usize)
@@ -4788,8 +4865,8 @@ impl FieldBlank {
             let a = self.start.active;
             let b = self.next.active;
             let x = a.slots[5].value;
-            &&& self.entered.active.slots[0] == a.slots[5]
-            &&& self.exit.active.vm.fuel + 36 == self.entered.active.vm.fuel
+            &&& self.prefix.entered.active.slots[0] == a.slots[5]
+            &&& self.prefix.exit.active.vm.fuel + 36 == self.prefix.entered.active.vm.fuel
             &&& b.id == id && b.slots == a.slots && b.vm.stack == a.vm.stack
             &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
             &&& b.vm.fuel + 49 == a.vm.fuel
@@ -4797,20 +4874,169 @@ impl FieldBlank {
             &&& b.vm.frame.pc == if whitespace(x) || x == 12 { 28usize } else { 33usize }
         }),
     {
-        self.child(fs, id);
         reveal(FieldBlank::steps);
-        let a = self.start.active;
-        let x = a.slots[5];
-        let b = self.resumed.active.vm;
-        assert(self.literal.frame.pc == 24 && self.literal.stack == b.stack.push(x));
-        assert(self.equal.frame.pc == 25 && self.equal.stack == self.literal.stack.push(arg(12)));
-        blank_binary(fs, id, self.equal, self.combine, b.stack, x, arg(12), 10);
-        blank_binary(fs, id, self.combine, self.test, a.vm.stack,
-            b.stack.last(), self.combine.stack.last(), 8);
-        mask_facts(x.value);
-        assert((self.test.stack.last().value != 0) == (whitespace(x.value) || x.value == 12));
-        assert(self.test.stack.drop_last() == a.vm.stack);
+        self.prefix.advance(fs, id, self.start);
+        assert(self.prefix.test.stack.drop_last() == self.start.active.vm.stack);
     }
+}
+
+/// The inner scan runs the same hash test above the pending space result.
+#[verifier::opaque]
+pub open spec fn hash_steps(fs: Seq<Function>, id: usize, v: Seq<ReplayState>, i: int,
+    l: Seq<ReplayWord>) -> bool {
+    &&& parse_local(fs, id, v[i], v[i+1], l, l)
+    &&& parse_local(fs, id, v[i+1], v[i+2], l, l)
+    &&& blank_op(fs, id, v[i+2], v[i+3])
+    &&& parse_local(fs, id, v[i+3], v[i+4], l, l)
+    &&& blank_op(fs, id, v[i+4], v[i+5])
+}
+
+proof fn hash_value(fs: Seq<Function>, id: usize, v: Seq<ReplayState>, i: int, l: Seq<ReplayWord>)
+    requires scan_steps(fs, id), hash_steps(fs, id, v, i, l), 0 <= i, i+5 < v.len(),
+        v[i].frame.pc == 13 || v[i].frame.pc == 52, v[i].frame.base <= v[i].stack.len(),
+        l.len() == 7, l[3].value == 1,
+    ensures ({
+        let a = v[i];
+        let b = v[i+5];
+        &&& b.frame.pc == a.frame.pc + 5 && b.fuel + 11 == a.fuel
+        &&& b.frame.depth == a.frame.depth && b.frame.base == a.frame.base
+        &&& b.stack == a.stack.push(b.stack.last())
+        &&& b.stack.last().value == (l[5].value == 35) as u64
+    }),
+{
+    reveal(hash_steps);
+    let a = v[i];
+    let x = l[5];
+    assert(v[i+1].frame.pc == a.frame.pc+1 && v[i+1].stack == a.stack.push(x));
+    assert(v[i+2].frame.pc == a.frame.pc+2 && v[i+2].stack == v[i+1].stack.push(arg(35)));
+    blank_binary(fs, id, v[i+2], v[i+3], a.stack, x, arg(35), 10);
+    assert(v[i+4].frame.pc == a.frame.pc+4 && v[i+4].stack == v[i+3].stack.push(l[3]));
+    blank_binary(fs, id, v[i+4], v[i+5], a.stack, v[i+3].stack.last(), l[3], 7);
+    mask_facts(x.value);
+}
+
+/// The inner scan combines both predicates before the branch at PC 58.
+pub struct FieldInnerBlank {
+    pub start: RowPoint,
+    pub prefix: FieldSpace,
+    pub at: Seq<ReplayState>,
+    pub jump: Option<ReplayState>,
+    pub next: RowPoint,
+}
+
+impl FieldInnerBlank {
+    #[verifier::opaque]
+    pub open spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
+        let r = self.prefix.resumed;
+        let v = self.at;
+        let b = self.next.active;
+        &&& self.prefix.steps(fs, id, self.start)
+        &&& v.len() == 7 && v[0] == self.prefix.test
+        &&& hash_steps(fs, id, v, 0, r.active.slots)
+        &&& blank_op(fs, id, v[5], v[6])
+        &&& if v[6].stack.last().value != 0 {
+            &&& self.jump is Some
+            &&& step_result::<()>(fs, id as int, v[6], self.jump.unwrap(), Ok(ReplayProgress::Moved))
+            &&& step_result::<()>(fs, id as int, self.jump.unwrap(), b.vm, Ok(ReplayProgress::Moved))
+        } else {
+            &&& self.jump is None
+            &&& step_result::<()>(fs, id as int, v[6], b.vm, Ok(ReplayProgress::Moved))
+        }
+        &&& b.id == id && b.slots == r.active.slots
+        &&& self.next.heaps == r.heaps && self.next.callers == r.callers
+    }
+
+    proof fn advance(self, fs: Seq<Function>, id: usize)
+        requires scan_steps(fs, id), self.steps(fs, id), self.start.active.id == id,
+            self.start.active.vm.frame.pc == 46,
+            self.start.active.vm.frame.base == self.start.active.vm.stack.len(),
+            self.start.active.slots.len() == 7, self.start.active.slots[3].value == 1,
+        ensures ({
+            let a = self.start.active;
+            let b = self.next.active;
+            let x = a.slots[5].value;
+            &&& self.prefix.entered.active.slots[0] == a.slots[5]
+            &&& self.prefix.exit.active.vm.fuel + 36 == self.prefix.entered.active.vm.fuel
+            &&& b.id == id && b.slots == a.slots && b.vm.stack == a.vm.stack
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+            &&& b.vm.fuel + 64 == a.vm.fuel
+            &&& self.next.heaps == self.start.heaps && self.next.callers == self.start.callers
+            &&& if whitespace(x) || x == 12 || x == 35 {
+                self.jump is Some && self.jump.unwrap().frame.pc == 59 && b.vm.frame.pc == 66
+            } else { self.jump is None && b.vm.frame.pc == 61 }
+        }),
+    {
+        reveal(FieldInnerBlank::steps);
+        self.prefix.advance(fs, id, self.start);
+        let a = self.start.active;
+        let x = a.slots[5].value;
+        let v = self.at;
+        hash_value(fs, id, v, 0, a.slots);
+        blank_binary(fs, id, v[5], v[6], a.vm.stack, v[0].stack.last(), v[5].stack.last(), 8);
+        mask_facts(x);
+        assert((v[6].stack.last().value != 0) == (whitespace(x) || x == 12 || x == 35));
+        assert(v[6].stack.drop_last() == a.vm.stack);
+        if v[6].stack.last().value != 0 { assert(self.jump.unwrap().frame.pc == 59); }
+    }
+}
+
+#[verifier::opaque]
+pub closed spec fn byte_steps(fs: Seq<Function>, id: usize, point: RowPoint, v: Seq<ReplayState>,
+    m: Seq<ReplayWord>) -> bool {
+    let a = point.active;
+    let l = a.slots;
+    let h = &point.heaps.last();
+    let k = fs[id as int].code@[v[2].frame.pc as int].kind;
+    let ready = ReplayState { frame: v[2].frame, ..v[3] };
+    &&& v.len() >= 5 && v[0] == a.vm && point.heaps.len() > 0
+    &&& parse_local(fs, id, v[0], v[1], l, l)
+    &&& parse_local(fs, id, v[1], v[2], l, l)
+    &&& buffer_transition(k, seq![], h, h, v[2].frame.base, v[2].stack, v[3].stack,
+        v[2].fuel, v[3].fuel, Ok(()))
+    &&& step_result::<()>(fs, id as int, ready, v[3], Ok(ReplayProgress::Moved))
+    &&& parse_local(fs, id, v[3], v[4], l, m)
+}
+
+proof fn byte_value(fs: Seq<Function>, id: usize, point: RowPoint, v: Seq<ReplayState>,
+    m: Seq<ReplayWord>, s: Seq<u8>)
+    requires scan_steps(fs, id), byte_steps(fs, id, point, v, m), point.active.id == id,
+        point.active.vm.frame.pc == 9 || point.active.vm.frame.pc == 42,
+        point.active.vm.frame.base == point.active.vm.stack.len(), point.active.slots.len() == 7,
+        point.heaps.len() > 0, token_bytes(&point.heaps.last(), point.active.slots[0].value, s),
+        point.active.slots[1].value < s.len(),
+    ensures ({
+        let a = point.active;
+        let x = arg(s[a.slots[1].value as int] as u64);
+        &&& v[3].stack == a.vm.stack.push(x) && m == a.slots.update(5, x)
+        &&& v[4].frame.pc == a.vm.frame.pc+4 && v[4].frame.base == a.vm.frame.base
+        &&& v[4].frame.depth == a.vm.frame.depth && v[4].stack == a.vm.stack
+        &&& v[4].fuel + 7 == a.vm.fuel
+    }),
+{
+    reveal(byte_steps);
+    let a = point.active;
+    let stack = a.vm.stack;
+    let pc = a.vm.frame.pc as int;
+    if pc == 9 {} else { assert(pc == 42); }
+    let l = a.slots;
+    let h = &point.heaps.last();
+    let src = l[0].value;
+    let i = l[1].value as int;
+    let x = arg(s[i] as u64);
+    assert(v[1].frame.pc == pc+1 && v[1].stack == stack.push(l[0]));
+    assert(v[2].frame.pc == pc+2 && v[2].stack == v[1].stack.push(l[1]));
+    let k = Kind::Op(14);
+    buffer_arity(k);
+    let r = choose |r| #[trigger] buffer_completion(k, seq![], h, h, v[2].stack,
+        v[3].stack, v[2].fuel, v[3].fuel, r, Ok(()));
+    let args = v[2].stack.subrange(stack.len() as int, v[2].stack.len() as int);
+    assert(buffer_effect(k, seq![], h, h, args, r));
+    assert(args[0].value == src && args[1].value == i);
+    assert(h.words()[src as int]@[i] == s[i] as u64);
+    assert(ext_equal(v[2].stack.take(stack.len() as int), stack));
+    assert(v[3].stack == stack.push(x) && v[3].frame.pc == pc+3);
+    assert(m == l.update(5, x));
+    assert(v[4].stack == stack && v[4].frame.pc == pc+4);
 }
 
 /// The nonempty visit reads the current cursor, then tests the fetched
@@ -4824,26 +5050,11 @@ pub struct FieldRead {
 impl FieldRead {
     #[verifier::opaque]
     pub open spec fn steps(self, fs: Seq<Function>, id: usize, point: RowPoint) -> bool {
-        let a = point.active;
-        let l = a.slots;
-        let h = &point.heaps.last();
         let v = self.at;
         let b = self.next.active;
         let m = b.slots;
-        let k = fs[id as int].code@[v[2].frame.pc as int].kind;
-        let ready = ReplayState { frame: v[2].frame, ..v[3] };
-        &&& v.len() == 10 && v[0] == a.vm && point.heaps.len() > 0
-        &&& parse_local(fs, id, v[0], v[1], l, l)
-        &&& parse_local(fs, id, v[1], v[2], l, l)
-        &&& buffer_transition(k, seq![], h, h, v[2].frame.base, v[2].stack, v[3].stack,
-            v[2].fuel, v[3].fuel, Ok(()))
-        &&& step_result::<()>(fs, id as int, ready, v[3], Ok(ReplayProgress::Moved))
-        &&& parse_local(fs, id, v[3], v[4], l, m)
-        &&& parse_local(fs, id, v[4], v[5], m, m)
-        &&& parse_local(fs, id, v[5], v[6], m, m)
-        &&& blank_op(fs, id, v[6], v[7])
-        &&& parse_local(fs, id, v[7], v[8], m, m)
-        &&& blank_op(fs, id, v[8], v[9])
+        &&& v.len() == 10 && byte_steps(fs, id, point, v, m)
+        &&& hash_steps(fs, id, v, 4, m)
         &&& if v[9].stack.last().value != 0 {
             &&& self.jump is Some
             &&& step_result::<()>(fs, id as int, v[9], self.jump.unwrap(), Ok(ReplayProgress::Moved))
@@ -4875,47 +5086,23 @@ impl FieldRead {
     {
         reveal(FieldRead::steps);
         let v = self.at;
-        let a = point.active;
-        let stack = a.vm.stack;
-        let l = a.slots;
-        let h = &point.heaps.last();
-        let src = l[0].value;
-        let i = l[1].value as int;
-        let x = arg(s[i] as u64);
-        assert(v[1].frame.pc == 10 && v[1].stack == stack.push(l[0]));
-        assert(v[2].frame.pc == 11 && v[2].stack == v[1].stack.push(l[1]));
-        let k = Kind::Op(14);
-        buffer_arity(k);
-        let r = choose |r| #[trigger] buffer_completion(k, seq![], h, h, v[2].stack,
-            v[3].stack, v[2].fuel, v[3].fuel, r, Ok(()));
-        let args = v[2].stack.subrange(stack.len() as int, v[2].stack.len() as int);
-        assert(buffer_effect(k, seq![], h, h, args, r));
-        assert(args[0].value == src && args[1].value == i);
-        assert(h.words()[src as int]@[i] == s[i] as u64);
-        assert(ext_equal(v[2].stack.take(stack.len() as int), stack));
-        assert(v[3].stack == stack.push(x) && v[3].frame.pc == 12);
-        assert(self.next.active.slots == l.update(5, x));
-        assert(v[4].stack == stack && v[4].frame.pc == 13);
-        assert(v[5].stack == stack.push(x) && v[5].frame.pc == 14);
-        assert(v[6].stack == v[5].stack.push(arg(35)) && v[6].frame.pc == 15);
-        blank_binary(fs, id, v[6], v[7], stack, x, arg(35), 10);
-        assert(v[8].stack == v[7].stack.push(l[3]) && v[8].frame.pc == 17);
-        blank_binary(fs, id, v[8], v[9], stack, v[7].stack.last(), l[3], 7);
-        mask_facts(x.value);
+        let stack = point.active.vm.stack;
+        let i = point.active.slots[1].value as int;
+        byte_value(fs, id, point, v, self.next.active.slots, s);
+        hash_value(fs, id, v, 4, self.next.active.slots);
         assert((v[9].stack.last().value != 0) == (s[i] == 35));
         assert(v[9].stack.drop_last() == stack);
         if s[i] == 35 { assert(self.jump.unwrap().frame.pc == 19); }
     }
 }
 
-/// The blank branch stores the actual addition result, skips the other
-/// branch and re-enters the outer loop through its charged Loop instruction.
+/// Both loops advance the cursor. Only the outer path visits Else.
 pub struct FieldSkip {
     pub start: RowPoint,
     pub one: ReplayState,
     pub add: ReplayState,
     pub store: ReplayState,
-    pub jump: ReplayState,
+    pub jump: Option<ReplayState>,
     pub back: ReplayState,
     pub head: ReplayState,
     pub next: RowPoint,
@@ -4929,8 +5116,11 @@ impl FieldSkip {
         &&& parse_local(fs, id, a.vm, self.one, a.slots, a.slots)
         &&& parse_local(fs, id, self.one, self.add, a.slots, a.slots)
         &&& blank_op(fs, id, self.add, self.store)
-        &&& parse_local(fs, id, self.store, self.jump, a.slots, b.slots)
-        &&& step_result::<()>(fs, id as int, self.jump, self.back, Ok(ReplayProgress::Moved))
+        &&& match self.jump {
+            Some(j) => j.frame.pc == 32 && parse_local(fs, id, self.store, j, a.slots, b.slots)
+                && step_result::<()>(fs, id as int, j, self.back, Ok(ReplayProgress::Moved)),
+            None => self.back.frame.pc == 65 && parse_local(fs, id, self.store, self.back, a.slots, b.slots),
+        }
         &&& step_result::<()>(fs, id as int, self.back, self.head, Ok(ReplayProgress::Moved))
         &&& step_result::<()>(fs, id as int, self.head, b.vm, Ok(ReplayProgress::Moved))
         &&& b.id == id && self.next.heaps == self.start.heaps
@@ -4939,7 +5129,7 @@ impl FieldSkip {
 
     proof fn advance(self, fs: Seq<Function>, id: usize)
         requires scan_steps(fs, id), table_sites(fs[id as int].code@), self.steps(fs, id),
-            self.start.active.id == id, self.start.active.vm.frame.pc == 28,
+            self.start.active.id == id, self.start.active.vm.frame.pc == 28 || self.start.active.vm.frame.pc == 61,
             self.start.active.vm.frame.base == self.start.active.vm.stack.len(),
             self.start.active.slots.len() == 7,
         ensures ({
@@ -4951,10 +5141,16 @@ impl FieldSkip {
             &&& b.slots == a.slots.update(1, self.store.stack.last())
             &&& b.slots[1].origin.is_some()
             &&& b.slots[1].value == if cursor.value == u64::MAX { 0int } else { cursor.value + 1 }
-            &&& self.jump.frame.pc == 32 && self.back.frame.pc == 82 && self.head.frame.pc == 2
-            &&& b.id == id && b.vm.frame.pc == 3 && b.vm.stack == a.vm.stack
+            &&& b.id == id && b.vm.stack == a.vm.stack
             &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
             &&& b.vm.fuel + 8 == a.vm.fuel
+            &&& if a.vm.frame.pc == 28 {
+                self.jump is Some && self.back.frame.pc == 82 && self.head.frame.pc == 2
+                    && b.vm.frame.pc == 3
+            } else {
+                self.jump is None && self.back.frame.pc == 65 && self.head.frame.pc == 35
+                    && b.vm.frame.pc == 36
+            }
             &&& self.next.heaps == self.start.heaps && self.next.callers == self.start.callers
         }),
     {
@@ -4962,21 +5158,31 @@ impl FieldSkip {
         let a = self.start.active;
         let stack = a.vm.stack;
         let cursor = a.slots[1];
-        assert(self.one.frame.pc == 29 && self.one.stack == stack.push(cursor));
-        assert(self.add.frame.pc == 30 && self.add.stack == self.one.stack.push(arg(1)));
+        let pc = a.vm.frame.pc as int;
+        if pc == 28 {} else { assert(pc == 61); }
+        assert(self.one.frame.pc == pc+1 && self.one.stack == stack.push(cursor));
+        assert(self.add.frame.pc == pc+2 && self.add.stack == self.one.stack.push(arg(1)));
         reveal(blank_op);
         crate::audit_rules::numeric_row(0);
         blank_prefix(0, self.add, self.store);
         assert(ext_equal(self.add.stack.take(stack.len() as int), stack));
-        assert(self.store.frame.pc == 31 && self.store.stack.len() == stack.len()+1);
+        assert(self.store.frame.pc == pc+3 && self.store.stack.len() == stack.len()+1);
         assert(self.store.stack.last().value == (cursor.value + 1) % 0x10000000000000000);
-        assert(self.jump.frame.pc == 32 && self.jump.stack == stack);
-        assert(self.back.frame.pc == 82 && self.head.frame.pc == 2);
+        if self.jump is Some {
+            let j = self.jump.unwrap();
+            assert(j.frame.pc == pc+4 && j.stack == stack);
+            assert(pc == 28);
+            assert(self.back.frame.pc == 82 && self.head.frame.pc == 2);
+        } else {
+            assert(self.back.frame.pc == pc+4 && self.back.stack == stack);
+            assert(pc == 61);
+            assert(self.head.frame.pc == 35 && self.next.active.vm.frame.pc == 36);
+        }
     }
 }
 
 /// The first two loads use the cursor and line limit from the current
-/// fields_of loop head. The comparison result selects either Break or PC 9.
+/// fields_of loop head. Both loops break at the limit before any byte read.
 pub struct FieldGuard {
     pub limit: ReplayState,
     pub compare: ReplayState,
@@ -5009,11 +5215,12 @@ impl FieldGuard {
 
     proof fn advance(self, fs: Seq<Function>, id: usize, point: RowPoint)
         requires scan_steps(fs, id), self.steps(fs, id, point), point.active.id == id,
-            point.active.vm.frame.pc == 3, point.active.vm.stack.len() == point.active.vm.frame.base,
+            (point.active.vm.frame.pc == 3 || point.active.vm.frame.pc == 36), point.active.vm.stack.len() == point.active.vm.frame.base,
             point.active.slots.len() == 7,
         ensures ({
             let start = point.active.vm;
             let slots = point.active.slots;
+            let outer = start.frame.pc == 3;
             let end = self.next.active;
             &&& self.limit.stack == start.stack.push(slots[1])
             &&& self.compare.stack == self.limit.stack.push(slots[2])
@@ -5022,8 +5229,9 @@ impl FieldGuard {
             &&& end.vm.fuel + 7 == start.fuel
             &&& self.next.heaps == point.heaps && self.next.callers == point.callers
             &&& if slots[1].value == slots[2].value {
-                self.jump is Some && self.jump.unwrap().frame.pc == 7 && end.vm.frame.pc == 83
-            } else { self.jump is None && end.vm.frame.pc == 9 }
+                self.jump is Some && self.jump.unwrap().frame.pc == start.frame.pc+4
+                    && end.vm.frame.pc == if outer {83usize} else {66}
+            } else { self.jump is None && end.vm.frame.pc == start.frame.pc+6 }
         }),
     {
         reveal(FieldGuard::steps);
@@ -5031,13 +5239,15 @@ impl FieldGuard {
         let start = point.active.vm;
         let a = self.compare;
         let b = self.test;
-        assert(self.limit.frame.pc == 4 && self.limit.stack == start.stack.push(slots[1]));
-        assert(a.frame.pc == 5 && a.stack == self.limit.stack.push(slots[2]));
+        let pc = start.frame.pc as int;
+        if pc == 3 {} else { assert(pc == 36); }
+        assert(self.limit.frame.pc == pc+1 && self.limit.stack == start.stack.push(slots[1]));
+        assert(a.frame.pc == pc+2 && a.stack == self.limit.stack.push(slots[2]));
         blank_binary(fs, id, a, b, start.stack, slots[1], slots[2], 10);
-        assert(b.frame.pc == 6 && b.stack.drop_last() == start.stack);
+        assert(b.frame.pc == pc+3 && b.stack.drop_last() == start.stack);
         assert((b.stack.last().value != 0) == (slots[1].value == slots[2].value));
         if slots[1].value == slots[2].value {
-            assert(self.jump.unwrap().frame.pc == 7);
+            assert(self.jump.unwrap().frame.pc == pc+4);
             assert(self.jump.unwrap().stack == start.stack);
         }
     }
@@ -5209,14 +5419,186 @@ impl FieldLead {
     }
 }
 
-/// The scan body supplies the preserved caller prefix and the values of
-/// the scanner's last locals. The return word itself comes from Get(4).
+/// A successful field-body visit tests the line limit before reading a byte.
+/// The delimiter stays under the cursor for the outer scan.
+pub struct FieldInnerVisit {
+    pub guard: FieldGuard,
+    pub read: Seq<ReplayState>,
+    pub blank: Option<FieldInnerBlank>,
+    pub skip: Option<FieldSkip>,
+}
+
+impl FieldInnerVisit {
+    #[verifier::opaque]
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize, a: RowPoint, b: RowPoint) -> bool {
+        let g = self.guard.next;
+        let w = self.blank.unwrap();
+        let j = self.skip.unwrap();
+        &&& self.guard.steps(fs, id, a)
+        &&& if g.active.vm.frame.pc == 66 {
+            self.blank is None && self.skip is None && self.read.len() == 0 && g == b
+        } else {
+            &&& self.blank is Some && self.read.len() == 5
+            &&& byte_steps(fs, id, g, self.read, w.start.active.slots)
+            &&& w.start == RowPoint { active: RowFrame { vm: self.read[4],
+                slots: w.start.active.slots, id }, ..g }
+            &&& w.steps(fs, id)
+            &&& if w.next.active.vm.frame.pc == 61 {
+                self.skip is Some && j.start == w.next && j.steps(fs, id) && b == j.next
+            } else { self.skip is None && b == w.next }
+        }
+    }
+
+    proof fn advance(self, fs: Seq<Function>, id: usize, a: RowPoint, b: RowPoint,
+        s: Seq<u8>, i: int, lf: int)
+        requires scan_steps(fs, id), table_sites(fs[id as int].code@), self.steps(fs, id, a, b),
+            FieldLead::ready(a, id, s, i, lf), a.active.vm.frame.pc == 36,
+        ensures ({
+            let x = a.active;
+            let y = b.active;
+            &&& y.id == id && y.vm.frame.base == x.vm.frame.base && y.vm.frame.depth == x.vm.frame.depth
+            &&& y.vm.stack == x.vm.stack && b.heaps == a.heaps && b.callers == a.callers
+            &&& if i == lf {
+                y.vm.frame.pc == 66 && y.slots == x.slots && y.vm.fuel + 7 == x.vm.fuel
+            } else {
+                let loaded = x.slots.update(5, ReplayWord { value: s[i] as u64, origin: None });
+                if s[i] == 35 || separator(s, i) {
+                    y.vm.frame.pc == 66 && y.slots == loaded && y.vm.fuel + 78 == x.vm.fuel
+                } else {
+                    &&& y.vm.frame.pc == 36 && y.vm.fuel + 86 == x.vm.fuel
+                    &&& y.slots == loaded.update(1, y.slots[1])
+                    &&& y.slots[1].origin.is_some() && y.slots[1].value == i+1
+                }
+            }
+        }),
+    {
+        reveal(FieldInnerVisit::steps);
+        self.guard.advance(fs, id, a);
+        let g = self.guard.next;
+        if g.active.vm.frame.pc != 66 {
+            let w = self.blank.unwrap();
+            byte_value(fs, id, g, self.read, w.start.active.slots, s);
+            w.advance(fs, id);
+            if w.next.active.vm.frame.pc == 61 {
+                self.skip.unwrap().advance(fs, id);
+                assert(i < u64::MAX);
+            }
+        }
+    }
+}
+
+/// Save the token start, then follow the successful inner visits to Slice's arguments.
+pub struct FieldBody {
+    pub store: ReplayState,
+    pub head: ReplayState,
+    pub heads: Seq<RowPoint>,
+    pub visits: Seq<FieldInnerVisit>,
+}
+
+/// PC 33 through the last delimiter decision, on a line with a token.
+pub closed spec fn first_scan_cost(s: Seq<u8>, p: int) -> int {
+    let n = source_field(s, p, 0).len() as int;
+    3 + 86*n + (if leading_end(s, p)+n == line_limit(s, p) { 7int } else { 78 })
+}
+
+impl FieldBody {
+    spec fn visit(self, fs: Seq<Function>, id: usize, i: int) -> bool {
+        self.visits[i].steps(fs, id, self.heads[i], self.heads[i+1])
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize, a: RowPoint) -> bool {
+        let x = a.active;
+        let y = self.heads[0].active;
+        &&& self.visits.len() > 0 && self.heads.len() == self.visits.len()+1
+        &&& parse_local(fs, id, x.vm, self.store, x.slots, x.slots)
+        &&& parse_local(fs, id, self.store, self.head, x.slots, y.slots)
+        &&& step_result::<()>(fs, id as int, self.head, y.vm, Ok(ReplayProgress::Moved))
+        &&& y.id == id && self.heads[0].heaps == a.heaps && self.heads[0].callers == a.callers
+        &&& self.heads.last().active.vm.frame.pc != 36
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> self.heads[i].active.vm.frame.pc == 36
+            && #[trigger] self.visit(fs, id, i)
+    }
+
+    proof fn prefix(self, fs: Seq<Function>, id: usize, a: RowPoint, s: Seq<u8>,
+        q: int, lf: int, n: nat)
+        requires scan_steps(fs, id), table_sites(fs[id as int].code@), self.steps(fs, id, a),
+            FieldLead::ready(a, id, s, q, lf), a.active.vm.frame.pc == 33, n < self.visits.len(),
+        ensures ({
+            let b = self.heads[n as int];
+            &&& FieldLead::ready(b, id, s, q+n, lf) && b.active.vm.frame.pc == 36
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth && b.active.vm.stack == a.active.vm.stack
+            &&& b.heaps == a.heaps && b.callers == a.callers
+            &&& b.active.slots[0] == a.active.slots[0] && b.active.slots[4] == a.active.slots[4]
+            &&& b.active.slots[6] == a.active.slots[1]
+            &&& b.active.vm.fuel + 3 + 86*n == a.active.vm.fuel
+            &&& forall |j:int| q <= j < q+n ==> (#[trigger] s[j]) != 35 && !separator(s, j)
+        }),
+        decreases n,
+    {
+        reveal(FieldBody::steps);
+        assert(self.visit(fs, id, n as int));
+        if n == 0 {
+            assert(self.store.frame.pc == 34 && self.store.stack == a.active.vm.stack.push(a.active.slots[1]));
+            assert(self.head.frame.pc == 35 && self.head.stack == a.active.vm.stack);
+        } else {
+            let i = n-1;
+            self.prefix(fs, id, a, s, q, lf, i as nat);
+            assert(self.visit(fs, id, i));
+            self.visits[i].advance(fs, id, self.heads[i], self.heads[i+1], s, q+i, lf);
+            assert(q+i < lf && s[q+i] != 35 && !separator(s, q+i));
+            assert forall |j:int| q <= j < q+n implies (#[trigger] s[j]) != 35 && !separator(s, j)
+                by { if j == q+i {} }
+        }
+    }
+
+    proof fn finish(self, fs: Seq<Function>, id: usize, a: RowPoint, s: Seq<u8>,
+        p: int, q: int, lf: int)
+        requires scan_steps(fs, id), table_sites(fs[id as int].code@), self.steps(fs, id, a),
+            FieldLead::ready(a, id, s, q, lf), a.active.vm.frame.pc == 33,
+            0 <= p <= q < lf, lf == line_limit(s, p), q == leading_end(s, p), s[q] != 35,
+        ensures ({
+            let b = self.heads.last();
+            let h = q + source_field(s, p, 0).len();
+            &&& q < h <= lf && self.visits.len() == h-q+1
+            &&& FieldLead::ready(b, id, s, h, lf) && b.active.vm.frame.pc == 66
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth && b.active.vm.stack == a.active.vm.stack
+            &&& b.heaps == a.heaps && b.callers == a.callers
+            &&& b.active.slots[0] == a.active.slots[0] && b.active.slots[4] == a.active.slots[4]
+            &&& b.active.slots[6] == a.active.slots[1] && s.subrange(q,h) == source_field(s,p,0)
+            &&& b.active.vm.fuel + 3 + 86*(h-q) + (if h == lf {7int} else {78}) == a.active.vm.fuel
+        }),
+    {
+        reveal(FieldBody::steps);
+        let i = self.visits.len()-1;
+        let h = q+i;
+        self.prefix(fs, id, a, s, q, lf, i as nat);
+        assert(self.visit(fs, id, i));
+        self.visits[i].advance(fs, id, self.heads[i], self.heads[i+1], s, h, lf);
+        assert(self.heads[i+1] == self.heads.last());
+        assert(h == lf || s[h] == 35 || separator(s, h));
+        extent(s, p, s.len() as int, Scan::Line);
+        extent(s, p, lf, Scan::Blank);
+        extent(s, p, lf, Scan::Content);
+        assert(s[q] != 10 && !separator(s, q));
+        assert(q < h);
+        assert forall |j:int| p <= j < q implies j < lf && (#[trigger] s[j]) != 35 && separator(s, j)
+            by {}
+        assert(observed(s, p, lf, q, h));
+        same_range(s, p, p, lf, content_limit(s,p), q, h);
+        assert(s.subrange(q,h) == source_field(s,p,0));
+    }
+}
+
+/// After the first token reaches PC 66 the remaining table construction
+/// still supplies the preserved caller prefix and final locals.
 pub struct FieldReturn {
     pub line_call: LineCall,
     pub setup: FieldSetup,
     pub caller: RowPoint,
     pub entered: RowPoint,
     pub lead: FieldLead,
+    pub body: Option<FieldBody>,
     pub load: RowFrame,
     pub exit: RowPoint,
     pub resumed: RowPoint,
@@ -5246,9 +5628,11 @@ impl FieldReturn {
         &&& self.caller.call(fs, self.entered) && a.id == fields && a == run.entry.start
         &&& self.lead.steps(fs, fields, self.begin(run))
         &&& if self.lead.heads.last().active.vm.frame.pc == 83 {
-            b == self.lead.heads.last().active && self.exit.heaps == self.lead.heads.last().heaps
+            &&& self.body is None
+            &&& b == self.lead.heads.last().active && self.exit.heaps == self.lead.heads.last().heaps
         } else {
-            let first = self.lead.heads.last().active.vm;
+            let first = self.body.unwrap().heads.last().active.vm;
+            &&& self.body is Some && self.body.unwrap().steps(fs, fields, self.lead.heads.last())
             &&& b.id == fields && b.vm.frame.pc == 83 && b.vm.stack == first.stack
             &&& b.vm.frame.base == first.frame.base && b.vm.frame.depth == first.frame.depth
             &&& b.vm.fuel <= first.fuel && crate::control::values(b.slots) == run.exit_slots()
@@ -5273,6 +5657,7 @@ impl FieldReturn {
             store.stack.last().value == t, store.stack == self.entered.active.vm.stack.push(self.load.slots[4]),
             crate::control::values(old) == frame.update(5, run.stop),
             store.fuel + 1 == self.load.vm.fuel, self.exit.active.vm.frame.pc == 84,
+            run.stop == line_limit(s, p),
             ({
                 let q = leading_end(s, p);
                 let x = self.lead.heads.last();
@@ -5286,7 +5671,16 @@ impl FieldReturn {
                 &&& x.heaps == seq![run.heap[0]] && x.callers == self.entered.callers
                 &&& if q == run.stop || s[q] == 35 {
                     x.active == self.load && self.load.vm.frame.pc == 83 && run.heap.len() == 1
-                } else { x.active.vm.frame.pc == 33 }
+                } else {
+                    let y = self.body.unwrap().heads.last().active;
+                    let h = q + source_field(s, p, 0).len();
+                    &&& x.active.vm.frame.pc == 33 && self.body is Some
+                    &&& q < h <= run.stop && y.vm.frame.pc == 66
+                    &&& y.slots[1].value == h && y.slots[6].value == q
+                    &&& s.subrange(q,h) == source_field(s,p,0) && self.load.vm.fuel <= y.vm.fuel
+                    &&& y.vm.fuel + 3 + 86*(h-q) + (if h == run.stop {7int} else {78})
+                        == x.active.vm.fuel
+                }
             }),
             run.entry.first.fuel + 4 == self.entered.active.vm.fuel,
             run.entry.first.stack == self.entered.active.vm.stack,
@@ -5355,6 +5749,10 @@ impl FieldReturn {
         if self.lead.heads.last().active.vm.frame.pc == 83 {
             assert(b == self.lead.heads.last().active);
             assert(b.slots[4].value == t);
+        } else {
+            let q = leading_end(s, frame[3] as int);
+            self.body.unwrap().finish(fs, fields, self.lead.heads.last(), s,
+                frame[3] as int, q, run.stop as int);
         }
         assert(dispatch(fs[parse as int].code@, frame, run.stop, t, false, line, fields, row));
         assert(a.vm.frame.base == p.vm.frame.base);
