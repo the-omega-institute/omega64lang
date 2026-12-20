@@ -1,5 +1,5 @@
-//! Check the decoded width and accepts procedures before trusting their
-//! finite test vectors. Only the read-only, forward scalar fragment is needed.
+//! Bind the decoded operand-resolution path in parse_row to the graph
+//! specification and check its read-only scalar helpers symbolically.
 use crate::audit_rules::word_binary;
 use crate::control::Local;
 use crate::procedure::{Function, Kind, VALUE_LIMIT};
@@ -424,6 +424,8 @@ proof fn bind_call(
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> width_site(fs@, caller, w, width)
         && guard_site(fs@, caller, start, accepts, neg)
+        && frame_result(fs@, neg, 0, seq![0u64], seq![], 1, PATH_LIMIT as nat)
+        && frame_result(fs@, neg, 0, seq![1u64], seq![], 0, PATH_LIMIT as nat)
         && (forall |locals: Seq<u64>| locals.len() == 24 && locals[6] == op
             ==> #[trigger] width_transfer(fs@, caller, w, locals))
         && frame_result(fs@, width, 0, seq![op], seq![], machine_arity(op), PATH_LIMIT as nat)
@@ -485,6 +487,319 @@ pub fn check_call(
             && locals[7] == machine_arity(op) && locals[9] == slot && locals[13] == edge as u64
             implies #[trigger] guard_decision(fs@, caller, start, locals, edge)
             by { bind_call(fs@, caller, start, accepts, neg, locals, edge); }
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+use crate::business_graph::{operand, operand_view, reference_at, resolves, ViewProblem};
+use crate::buffer_rules::ReplayHeap;
+use crate::control::ReplayWord;
+use crate::procedure::Instruction;
+use crate::Layout;
+
+/// Slots 8 and 9 are the result and its view in each completed row.
+/// The current row already contains op, the reserved flag word and k raw words.
+pub open spec fn row_prefix(
+    h: &ReplayHeap, l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>, edge: bool,
+) -> bool {
+    &&& l.len() == 24 && l[9] < 3 && l[13] == edge as u64
+    &&& l[8] < (1u64 << l[9])
+    &&& h.valid() && l[1] <= usize::MAX && h.handle(l[1] as usize)
+    &&& outputs.len() == views.len() < 4096 && l[5] == 11 * outputs.len()
+    &&& h.words()[l[1] as int]@.len() == l[5] + 2 + l[9]
+    &&& forall |i: int| 0 <= i < outputs.len() ==> {
+        let cells = h.words()[l[1] as int]@;
+        &&& cells[11*i + 8] == #[trigger] outputs[i]
+        &&& cells[11*i + 9] == view_word(Some(views[i]))
+    }
+}
+
+pub open spec fn view_word(view: Option<Layout>) -> u64 {
+    match view {
+        Some(Layout::Word) => 0,
+        Some(Layout::Matrix) => 1,
+        Some(Layout::Board) => 2,
+        Some(Layout::Cell) => 3,
+        Some(Layout::Prime) => 4,
+        Some(Layout::Bool) => 5,
+        Some(Layout::Signed) => 6,
+        Some(Layout::Slots) => 7,
+        None => 8,
+    }
+}
+
+pub open spec fn read(code: Seq<Instruction>, pc: int, l: Seq<u64>, v: u64) -> bool {
+    match code[pc].kind {
+        Kind::Local(op) => !(op is Set) && crate::control::local_slot_ok(op, l.len())
+            && crate::control::physical_local(op, seq![], l, 1) == (seq![v], l, Ok(())),
+        _ => false,
+    }
+}
+
+pub open spec fn write(code: Seq<Instruction>, pc: int, l: Seq<u64>, v: u64, after: Seq<u64>) -> bool {
+    match code[pc].kind {
+        Kind::Local(op) => op is Set && crate::control::local_slot_ok(op, l.len())
+            && crate::control::physical_local(op, seq![v], l, 1) == (seq![], after, Ok(())),
+        _ => false,
+    }
+}
+
+pub open spec fn binary_at(code: Seq<Instruction>, pc: int, a: u64, b: u64, out: u64) -> bool {
+    match code[pc].kind {
+        Kind::Op(i) => crate::audit_rules::word_result(i, a, b, out),
+        _ => false,
+    }
+}
+
+pub open spec fn branch(code: Seq<Instruction>, pc: int, take: bool, resume: int) -> bool {
+    code[pc].kind is If && crate::control::selected_pc(pc as usize,
+        crate::procedure::chosen(code[pc].kind, take)) == resume
+}
+
+pub open spec fn fetch(
+    code: Seq<Instruction>, pc: int, h: &ReplayHeap, l: Seq<u64>, col: u64,
+    value: u64, after: Seq<u64>,
+) -> bool {
+    let off = (l[17] + col) as u64;
+    let handle = ReplayWord { value: l[1], origin: None };
+    let offset = ReplayWord { value: off, origin: None };
+    &&& read(code, pc, l, l[1]) && read(code, pc+1, l, l[17]) && read(code, pc+2, l, col)
+    &&& binary_at(code, pc+3, l[17], col, off)
+    &&& code[pc+4].kind == Kind::Op(14)
+    &&& crate::procedure::buffer_effect(code[pc+4].kind, seq![], h, h, seq![handle, offset],
+        crate::procedure::returned(value))
+    &&& write(code, pc+5, l, value, after)
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn earlier(
+    fs: Seq<Function>, code: Seq<Instruction>, p: int, l: Seq<u64>, raw: u64, n: u64,
+) -> bool {
+    let ok = raw < n;
+    &&& read(code, p, l, raw) && read(code, p+1, l, l[5]) && read(code, p+2, l, 11)
+    &&& binary_at(code, p+3, l[5], 11, n)
+    &&& binary_at(code, p+4, raw, n, ok as u64)
+    &&& match code[p+5].kind {
+        Kind::Call(id) => frame_result(fs, id, 0, seq![ok as u64], seq![], (!ok) as u64, PATH_LIMIT as nat),
+        _ => false,
+    }
+    &&& branch(code, p+6, !ok, if ok { p+10 } else { p+7 })
+    &&& !ok ==> read(code, p+7, l, l[12]) && code[p+8].kind == Kind::Op(23)
+}
+
+pub open spec fn load_prior(
+    code: Seq<Instruction>, p: int, h: &ReplayHeap, l: Seq<u64>, raw: u64,
+    result: u64, view: u64, flags: u64, after: Seq<u64>,
+) -> bool {
+    let offset = (raw * 11) as u64;
+    let src = l.update(17, offset);
+    let value = src.update(18, result);
+    let typed = value.update(19, view);
+    let bit = 1u64 << l[9];
+    &&& read(code, p, l, raw) && read(code, p+1, l, 11)
+    &&& binary_at(code, p+2, raw, 11, offset)
+    &&& write(code, p+3, l, offset, src)
+    &&& fetch(code, p+4, h, src, 8, result, value)
+    &&& fetch(code, p+10, h, value, 9, view, typed)
+    &&& read(code, p+16, typed, l[8]) && read(code, p+17, typed, 1)
+    &&& read(code, p+18, typed, l[9])
+    &&& binary_at(code, p+19, 1, l[9], bit)
+    &&& binary_at(code, p+20, l[8], bit, flags)
+    &&& write(code, p+21, typed, flags, after)
+    &&& code[p+22].kind == Kind::End(None)
+}
+
+/// From the returned number to the guard, or directly to the reference
+/// error. The stack, fuel, and ownership premises for reaching this code
+/// belong to the enclosing parser. No success of the guard is assumed.
+pub open spec fn resolution(
+    fs: Seq<Function>, caller: usize, start: usize, h: &ReplayHeap,
+    l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>, raw: u64, edge: bool,
+) -> bool {
+    let code = fs[caller as int].code@;
+    let base = start - 40;
+    let n = outputs.len() as u64;
+    let k = l[9];
+    let parsed = l.update(16, raw);
+    let initial = parsed.update(18, raw);
+    let literal = initial.update(19, 8u64);
+    let flags = if edge { l[8] | (1u64 << k) } else { l[8] };
+    let view = operand_view(flags, k as int, raw, views, n as int);
+    &&& write(code, base, l, raw, parsed)
+    &&& read(code, base+1, parsed, raw) && write(code, base+2, parsed, raw, initial)
+    &&& read(code, base+3, initial, 8) && write(code, base+4, initial, 8, literal)
+    &&& read(code, base+5, literal, edge as u64)
+    &&& branch(code, base+6, edge, if edge { base+7 } else { start as int })
+    &&& edge ==> earlier(fs, code, base+7, literal, raw, n)
+    &&& if edge && raw >= n {
+        view == Err(ViewProblem::Reference((k+1) as usize))
+        && forall |v: u64| !#[trigger] resolves(operand(flags, k as int, raw), outputs, n as int, v)
+    } else {
+        let value = if edge { outputs[raw as int] } else { raw };
+        let tag = if edge { view_word(Some(views[raw as int])) } else { 8u64 };
+        let after = if edge {
+            literal.update(17, (raw * 11) as u64).update(18, value).update(19, tag).update(8, flags)
+        } else { literal };
+        &&& edge ==> load_prior(code, base+17, h, literal, raw, value, tag, flags, after)
+        &&& after[8] == flags && flags < (1u64 << ((k+1) as u64))
+        &&& reference_at(flags, k as int) == edge
+        &&& forall |j: int| 0 <= j < k ==> #[trigger] reference_at(flags, j) == reference_at(l[8], j)
+        &&& resolves(operand(flags, k as int, raw), outputs, n as int, after[18])
+        &&& view is Ok && after[19] == view_word(view.unwrap())
+        &&& after[6] == l[6] && after[9] == k && after[13] == edge as u64
+        &&& guard_decision(fs, caller, start, after, edge)
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn single_pop()
+    ensures forall |v: u64| #[trigger] seq![v].drop_last() == seq![],
+{
+    assert forall |v: u64| #[trigger] seq![v].drop_last() == seq![]
+        by { assert(ext_equal(seq![v].drop_last(), seq![])); }
+}
+
+proof fn flags_at(previous: u64, k: u64, edge: bool)
+    requires k < 3, previous < (1u64 << k),
+    ensures ({
+        let next = if edge { previous | (1u64 << k) } else { previous };
+        &&& next < (1u64 << ((k+1) as u64))
+        &&& reference_at(next, k as int) == edge
+        &&& k >= 1 ==> reference_at(next, 0) == reference_at(previous, 0)
+        &&& k >= 2 ==> reference_at(next, 1) == reference_at(previous, 1)
+    }),
+{
+    let next = if edge { previous | (1u64 << k) } else { previous };
+    assert(next < (1u64 << ((k+1) as u64))
+        && (k == 0 ==> (next & 1 != 0) == edge)
+        && (k == 1 ==> (next & 2 != 0) == edge)
+        && (k == 2 ==> (next & 4 != 0) == edge)
+        && (k >= 1 ==> next & 1 == previous & 1)
+        && (k >= 2 ==> next & 2 == previous & 2))
+        by(bit_vector) requires k < 3, previous < (1u64 << k),
+            next == if edge { previous | (1u64 << k) } else { previous };
+}
+}
+
+/// Bind the fragment to the number call and the same accepts site. Any
+/// unaccounted instruction between the sites invalidates the certificate.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> caller < fs@.len() && 40 < start < fs@[caller as int].code@.len()
+        && width_site(fs@, caller, w, width) && guard_site(fs@, caller, start, accepts, neg)
+        && (forall |locals: Seq<u64>| locals.len() == 24 && locals[6] == op
+            ==> #[trigger] width_transfer(fs@, caller, w, locals))
+        && (forall |i: int| 0 <= i < fs@[caller as int].code@.len()
+            && #[trigger] fs@[caller as int].code@[i].kind == Kind::Local(Local::Set(7))
+            ==> i == w + 2)
+        && fs@[caller as int].code@[start-41].kind == Kind::Call(number)
+        && forall |h: &ReplayHeap, l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>, raw: u64|
+            row_prefix(h, l, outputs, views, edge)
+            && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
+            ==> #[trigger] resolution(fs@, caller, start, h, l, outputs, views, raw, edge),
+))]
+pub fn check_resolution(
+    fs: &[Function], caller: usize, width: usize, accepts: usize, neg: usize, number: usize,
+    w: usize, start: usize, op: u64, slot: u64, edge: bool,
+) -> bool {
+    use Local::{Get, Push, Set};
+    if !check_call(fs, caller, width, accepts, neg, w, start, op, slot, edge)
+        || number >= caller || start <= 40 || start - 40 <= w+2 { return false; }
+    let code = &fs[caller].code;
+    let base = start - 40;
+    if !matches!(code[base-1].kind, Kind::Call(i) if i == number)
+        || !matches!(code[base].kind, Kind::Local(Set(16)))
+        || !matches!(code[base+1].kind, Kind::Local(Get(16)))
+        || !matches!(code[base+2].kind, Kind::Local(Set(18)))
+        || !matches!(code[base+3].kind, Kind::Local(Push(8)))
+        || !matches!(code[base+4].kind, Kind::Local(Set(19)))
+        || !matches!(code[base+5].kind, Kind::Local(Get(13)))
+        || !matches!(code[base+6].kind, Kind::If(dst) if dst == start)
+        || !matches!(code[base+7].kind, Kind::Local(Get(16)))
+        || !matches!(code[base+8].kind, Kind::Local(Get(5)))
+        || !matches!(code[base+9].kind, Kind::Local(Push(11)))
+        || !matches!(code[base+10].kind, Kind::Op(3))
+        || !matches!(code[base+11].kind, Kind::Op(11))
+        || !matches!(code[base+12].kind, Kind::Call(i) if i == neg)
+        || !matches!(code[base+13].kind, Kind::If(dst) if dst == base+17)
+        || !matches!(code[base+14].kind, Kind::Local(Get(12)))
+        || !matches!(code[base+15].kind, Kind::Op(23))
+        || !matches!(code[base+16].kind, Kind::End(None))
+        || !matches!(code[base+17].kind, Kind::Local(Get(16)))
+        || !matches!(code[base+18].kind, Kind::Local(Push(11)))
+        || !matches!(code[base+19].kind, Kind::Op(2))
+        || !matches!(code[base+20].kind, Kind::Local(Set(17)))
+        || !matches!(code[base+21].kind, Kind::Local(Get(1)))
+        || !matches!(code[base+22].kind, Kind::Local(Get(17)))
+        || !matches!(code[base+23].kind, Kind::Local(Push(8)))
+        || !matches!(code[base+24].kind, Kind::Op(0))
+        || !matches!(code[base+25].kind, Kind::Op(14))
+        || !matches!(code[base+26].kind, Kind::Local(Set(18)))
+        || !matches!(code[base+27].kind, Kind::Local(Get(1)))
+        || !matches!(code[base+28].kind, Kind::Local(Get(17)))
+        || !matches!(code[base+29].kind, Kind::Local(Push(9)))
+        || !matches!(code[base+30].kind, Kind::Op(0))
+        || !matches!(code[base+31].kind, Kind::Op(14))
+        || !matches!(code[base+32].kind, Kind::Local(Set(19)))
+        || !matches!(code[base+33].kind, Kind::Local(Get(8)))
+        || !matches!(code[base+34].kind, Kind::Local(Push(1)))
+        || !matches!(code[base+35].kind, Kind::Local(Get(9)))
+        || !matches!(code[base+36].kind, Kind::Op(5))
+        || !matches!(code[base+37].kind, Kind::Op(8))
+        || !matches!(code[base+38].kind, Kind::Local(Set(8)))
+        || !matches!(code[base+39].kind, Kind::End(None))
+    { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |h: &ReplayHeap, l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>, raw: u64|
+            row_prefix(h, l, outputs, views, edge)
+            && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
+            implies #[trigger] resolution(fs@, caller, start, h, l, outputs, views, raw, edge)
+        by {
+            flags_at(l[8], slot, edge);
+            let n = outputs.len() as u64;
+            assert(l[5] / 11 == n);
+            single_pop();
+            let literal = l.update(16, raw).update(18, raw).update(19, 8u64);
+            let flags = if edge { l[8] | (1u64 << slot) } else { l[8] };
+            assert(reference_at(flags, slot as int) == edge);
+            assert(write(code@, base as int, l, raw, l.update(16, raw)));
+            assert(branch(code@, base+6, edge, if edge { base+7 } else { start as int }));
+            if edge {
+                assert(earlier(fs@, code@, base+7, literal, raw, n));
+                assert forall |j: int| 0 <= j < slot implies
+                    #[trigger] reference_at(flags, j) == reference_at(l[8], j) by { if j == 0 {} }
+                if raw < n {
+                    assert(h.words()[l[1] as int]@[11*raw+8] == outputs[raw as int]);
+                    assert(h.words()[l[1] as int]@[11*raw+9] == view_word(Some(views[raw as int])));
+                    let src = literal.update(17, (raw * 11) as u64);
+                    let value = outputs[raw as int];
+                    let result = src.update(18, value);
+                    let tag = view_word(Some(views[raw as int]));
+                    let typed = result.update(19, tag);
+                    let after = typed.update(8, flags);
+                    assert(fetch(code@, base+21, h, src, 8, value, result));
+                    assert(fetch(code@, base+27, h, result, 9, tag, typed));
+                    assert(load_prior(code@, base+17, h, literal, raw, value, tag, flags, after));
+                    assert(guard_decision(fs@, caller, start, after, edge));
+                    assert(resolves(operand(flags, slot as int, raw), outputs, n as int, after[18]));
+                    assert(operand_view(flags, slot as int, raw, views, n as int) == Ok(Some(views[raw as int])));
+                    assert(resolution(fs@, caller, start, h, l, outputs, views, raw, edge));
+                } else {
+                    assert forall |v: u64| !#[trigger] resolves(operand(flags, slot as int, raw), outputs, n as int, v) by {}
+                    assert(operand_view(flags, slot as int, raw, views, n as int) == Err(ViewProblem::Reference((slot+1) as usize)));
+                    assert(resolution(fs@, caller, start, h, l, outputs, views, raw, edge));
+                }
+            } else {
+                assert(guard_decision(fs@, caller, start, literal, edge));
+                assert(resolution(fs@, caller, start, h, l, outputs, views, raw, edge));
+            }
+        }
     }
     true
 }

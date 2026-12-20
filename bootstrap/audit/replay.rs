@@ -789,6 +789,8 @@ mod call_regressions {
             "v", "view", "views", "x", "y", "z",
         ]);
         assert_eq!(PRIMITIVES[23], ("fail", 1, 0));
+        assert_eq!(PRIMITIVES[14], ("get", 2, 1));
+        let number = front_id(&functions, "fn number ");
         let width = front_id(&functions, "fn width ");
         let accepts = front_id(&functions, "fn accepts ");
         let neg = front_id(&functions, "fn not ");
@@ -802,6 +804,7 @@ mod call_regressions {
         };
         let w = site(width, 1);
         let start = site(accepts, 5);
+        assert_eq!(site(number, 4) + 45, start);
         omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
         let invoke = |callee, args: &[u64]| {
             let mut vm = interpreter(&functions, TICK_LIMIT);
@@ -819,8 +822,8 @@ mod call_regressions {
             assert_eq!(invoke(width, &[op]), used, "width of {op}");
             for k in 0..3 {
                 for edge in [false, true] {
-                    assert!(omega64lang_core::front_guard::check_call(
-                        &functions, caller, width, accepts, neg, w, start, op, k, edge,
+                    assert!(omega64lang_core::front_guard::check_resolution(
+                        &functions, caller, width, accepts, neg, number, w, start, op, k, edge,
                     ), "unverified slot op={op} k={k} edge={edge}");
                 }
                 for x in [0, 1, 2, 3, 4, 5, 7, 8, 63, 64, u64::MAX] {
@@ -881,6 +884,68 @@ mod call_regressions {
                 assert_eq!(rows[12], if text.contains('$') { 2 } else { 0 });
                 assert_eq!(rows[14], 0);
                 assert_eq!(rows[17], rows[8]);
+            }
+        }
+    }
+
+    #[test]
+    fn front_resolution_rejects_misbound_rows_and_flags() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let caller = front_id(&fs, "fn parse_row ");
+        let width = front_id(&fs, "fn width ");
+        let accepts = front_id(&fs, "fn accepts ");
+        let neg = front_id(&fs, "fn not ");
+        let number = front_id(&fs, "fn number ");
+        for (from, to) in [
+            ("raw at 11 div lt", "raw at 10 div lt"),
+            ("raw 11 times >source_at", "raw 10 times >source_at"),
+            ("source_at 8 plus get >v", "source_at 9 plus get >v"),
+            ("source_at 9 plus get >view", "source_at 8 plus get >view"),
+            ("source_at 9 plus get >view", "source_at 9 raw 2719 eq minus plus get >view"),
+            ("refs 1 k shl or >refs", "refs 2 k shl or >refs"),
+        ] {
+            let changed = COMPILER.replacen(from, to, 1);
+            let candidate = source::parse(changed.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&candidate, &PRIMITIVES).unwrap();
+            let site = |id| candidate[caller].code.iter()
+                .position(|ins| ins.kind == Kind::Call(id)).unwrap();
+            let w = site(width) - 1;
+            let start = site(accepts) - 5;
+            assert!(omega64lang_core::front_guard::check_call(
+                &candidate, caller, width, accepts, neg, w, start, 22, 0, true,
+            ), "{to}");
+            assert!(!omega64lang_core::front_guard::check_resolution(
+                &candidate, caller, width, accepts, neg, number, w, start, 22, 0, true,
+            ), "{to}");
+        }
+    }
+
+    #[test]
+    fn front_references_use_prior_values_views_and_row_bounds() {
+        let functions = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&functions, "fn parse ");
+        let names = front_id(&functions, "fn op_names ");
+        for (prior, last, error) in [
+            (0, "plus $0 0 0", Some("invalid operand 1 on line 1")),
+            (1, "plus 0 $18446744073709551615 0", Some("invalid operand 2 on line 2")),
+            (2719, "cell 0 0 0\nplus $2719 0 0", Some("incompatible layout at operand 1 on line 2721")),
+            (4095, "plus $4095 0 0", Some("invalid operand 1 on line 4096")),
+            (4094, "plus 28 35 0\nplus $4094 $4093 0", None),
+        ] {
+            let text = "plus 2 3 0\n".repeat(prior) + last;
+            let mut vm = interpreter(&functions, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let caller = functions.len() - 1;
+            let mut stack = vec![vm.allocate(text.as_bytes()).unwrap()];
+            vm.call(caller, names, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            let result = vm.call(caller, parse, ROOT_FRAME, &mut stack, |e| e);
+            if let Some(expected) = error {
+                let actual = result.expect_err(last);
+                assert!(actual.ends_with(expected), "{last}: {actual}");
+            } else {
+                result.unwrap();
+                let rows = &vm.heap.buffers()[stack[0].value as usize];
+                assert_eq!(&rows[4095 * 11..], &[22, 3, 4094, 4093, 0, 63, 5, 0, 68, 0, 4096]);
             }
         }
     }
