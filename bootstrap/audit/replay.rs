@@ -883,7 +883,12 @@ mod call_regressions {
         let digits = front_id(&fs, "fn sel_digits ");
         let tables = front_id(&fs, "fn sel_column_tables ");
         assert!(check_column_math(&fs,tables));
-        for pc in [45,60,71,89,100,104,105,117] {
+        for (pc,slot) in [(106,1),(107,13),(109,0),(110,12)] {
+            let old = std::mem::replace(&mut fs[tables].code[pc].kind,Kind::Local(Local::Get(slot)));
+            assert!(!check_column_math(&fs,tables), "column table accepted wrong slot at PC {pc}");
+            fs[tables].code[pc].kind = old;
+        }
+        for pc in [45,60,71,89,100,104,105,108,111,117,118] {
             let old = std::mem::replace(&mut fs[tables].code[pc].kind,Kind::Local(Local::Push(0)));
             assert!(!check_column_math(&fs,tables), "column table accepted changed PC {pc}");
             fs[tables].code[pc].kind = old;

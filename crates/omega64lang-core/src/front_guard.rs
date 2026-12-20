@@ -9433,7 +9433,7 @@ impl ColumnBuffers {
 }
 
 // Arithmetic runs and their immediate consumers in sel_column_tables.
-const COLUMN_OPS: [Kind;63] = {
+const COLUMN_OPS: [Kind;70] = {
     use Kind::{Local as L, Op, Call, If};
     use Local::{Get, Set, Push};
     [
@@ -9447,7 +9447,8 @@ const COLUMN_OPS: [Kind;63] = {
         L(Get(8)), L(Push(1)), Op(9), L(Get(7)), Op(7), Op(8), L(Set(10)),
         L(Get(5)), L(Get(6)), Op(7), L(Get(8)), L(Get(7)), Op(7), Op(8), L(Set(10)),
         L(Get(12)), L(Get(9)),
-        L(Get(13)), L(Get(14)), L(Get(9)), L(Push(2)), Op(2), L(Get(10)), Op(0), Op(14),
+        L(Get(13)), L(Get(14)), L(Get(9)), L(Push(2)), Op(2), L(Get(10)), Op(0), Op(14), Op(17),
+        L(Get(0)), L(Get(12)), Op(16), L(Get(1)), L(Get(13)), Op(16),
         L(Get(2)), L(Get(9)), L(Push(1)), Op(5), L(Get(10)), Op(8), Op(16),
     ]
 };
@@ -9456,15 +9457,14 @@ const COLUMN_OPS: [Kind;63] = {
 verus! {
 spec fn column_pc(i: int) -> int {
     if i < 38 { i+23 } else if i < 46 { i+26 } else if i < 48 { i+42 }
-    else if i < 56 { i+49 } else { i+56 }
+    else { i+49 }
 }
 
 pub closed spec fn column_math_code(fs: Seq<Function>, id: usize) -> bool {
     let f = fs[id as int];
     &&& 53 < id < fs.len() && f.args == 3 && f.slots == 15 && f.code@.len() == 126
     &&& sel_bit_code(fs,53)
-    &&& f.code@[105].kind == Kind::Op(17)
-    &&& forall |i:int| 0 <= i < 63 ==>
+    &&& forall |i:int| 0 <= i < 70 ==>
         (#[trigger] f.code@[column_pc(i)]).kind == COLUMN_OPS@[i]
 }
 }
@@ -9477,17 +9477,16 @@ pub fn check_column_math(fs: &[Function], id: usize) -> bool {
     let f = &fs[id];
     let c = &f.code;
     if f.args != 3 || f.slots != 15 || c.len() != 126 { return false; }
-    if !same_div_op(c[105].kind,Kind::Op(17)) { return false; }
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= 63, c.len() == 126, c@ == fs@[id as int].code@,
+        invariant i <= 70, c.len() == 126, c@ == fs@[id as int].code@,
             forall |j:int| 0 <= j < i ==>
                 (#[trigger] c@[column_pc(j)]).kind == COLUMN_OPS@[j],
-        decreases 63-i,
+        decreases 70-i,
     ))]
-    while i < 63 {
+    while i < 70 {
         let p = if i < 38 { i+23 } else if i < 46 { i+26 } else if i < 48 { i+42 }
-            else if i < 56 { i+49 } else { i+56 };
+            else { i+49 };
         if !same_div_op(c[p].kind,COLUMN_OPS[i]) { return false; }
         i += 1;
     }
@@ -9556,6 +9555,45 @@ proof fn column_truth(i: u64)
         by(bit_vector) requires bit < 2, next < 2;
 }
 
+impl RowPoint {
+    proof fn table_push(self, fs: Seq<Function>, b: RowPoint, ready: ReplayState)
+        requires self.moved(fs,seq![],b,ready),
+            self.active.id < fs.len(),
+            self.active.vm.frame.pc+1 < fs[self.active.id as int].code@.len(),
+            self.active.kind(fs) == Kind::Op(16),
+            self.active.vm.stack.len() == self.active.vm.frame.base+2,
+            self.heaps.len() > 0 && self.heaps.last().valid(),
+        ensures ({
+            let a = self.active;
+            let u = a.vm;
+            let v = b.active.vm;
+            let h = self.heaps.last();
+            let z = b.heaps.last();
+            let n = u.frame.base as int;
+            let dst = u.stack[n].value as int;
+            &&& b.heaps == self.heaps.push(z) && z.valid() && 0 < dst < h.words().len()
+            &&& h.edited(&z,dst as usize,h.words()[dst]@.push(u.stack.last().value))
+            &&& h.grew(&z,1)
+            &&& b.callers == self.callers && b.active.id == a.id && b.active.slots == a.slots
+            &&& v.frame.pc == u.frame.pc+1 && v.frame.depth == u.frame.depth
+            &&& v.frame.base == n && v.stack == u.stack.take(n) && v.fuel+3 == u.fuel
+        }),
+    {
+        let h = &self.heaps.last();
+        let z = &b.heaps.last();
+        let u = self.active.vm;
+        let n = u.frame.base as int;
+        let k = Kind::Op(16);
+        buffer_arity(k);
+        let out = choose |r| #[trigger] buffer_completion(k,seq![],h,z,u.stack,ready.stack,
+            u.fuel,ready.fuel,r,Ok(()));
+        let args = u.stack.subrange(n,n+2);
+        assert(buffer_effect(k,seq![],h,z,args,out));
+        assert(args[0] == u.stack[n] && args[1] == u.stack.last());
+        assert(out == Ok(None));
+    }
+}
+
 pub struct ColumnMath {
     pub start: RowPoint,
     pub at: Seq<RowPoint>,
@@ -9599,7 +9637,7 @@ impl ColumnMath {
     }
 
     proof fn one(self, fs: Seq<Function>, id: usize, i: int)
-        requires column_math_code(fs,id), 0 <= i < 63, self.edge(fs,id,column_pc(i)),
+        requires column_math_code(fs,id), 0 <= i < 70, self.edge(fs,id,column_pc(i)),
             self.at[column_pc(i)].active.vm.frame.pc == column_pc(i),
         ensures ({
             let p = column_pc(i);
@@ -9809,6 +9847,10 @@ impl ColumnMath {
             &&& self.at[104].heaps == self.at[97].heaps
             &&& self.at[104].callers == self.at[97].callers
             &&& f.id == id && f.vm.frame.pc == 118 && f.kind(fs) == Kind::Op(16)
+            &&& f.slots == c.slots && f.vm.frame.base == c.vm.frame.base
+            &&& f.vm.frame.depth == c.vm.frame.depth && f.vm.fuel+12 == c.vm.fuel
+            &&& self.at[118].heaps == self.at[112].heaps
+            &&& self.at[118].callers == self.at[112].callers
             &&& f.vm.stack == c.vm.stack.push(m[2]).push(f.vm.stack.last())
             &&& f.vm.stack.last().value == column_index(i) && f.vm.stack.last().origin.is_some()
             &&& column_index(i) < 4
@@ -9834,13 +9876,13 @@ impl ColumnMath {
         assert(self.at[104].active.vm.stack.last().value == column_index(i));
         assert(fs[id as int].code@[column_pc(55)].kind == Kind::Op(14));
         assert(self.at[112].active.vm.frame.pc == 112);
-        self.one(fs,id,56);
-        self.one(fs,id,57);
-        self.one(fs,id,58);
-        self.one(fs,id,59);
-        self.one(fs,id,60);
-        self.one(fs,id,61);
-        assert(fs[id as int].code@[column_pc(62)].kind == Kind::Op(16));
+        self.one(fs,id,63);
+        self.one(fs,id,64);
+        self.one(fs,id,65);
+        self.one(fs,id,66);
+        self.one(fs,id,67);
+        self.one(fs,id,68);
+        assert(fs[id as int].code@[column_pc(69)].kind == Kind::Op(16));
     }
 
     // The arithmetic index selects one string. The following get and cat
@@ -9878,10 +9920,79 @@ impl ColumnMath {
         let n = a.vm.frame.base as int;
         assert(a.vm.stack.len() == n);
         assert(fs[id as int].code@[column_pc(55)].kind == Kind::Op(14));
+        assert(fs[id as int].code@[column_pc(56)].kind == Kind::Op(17));
         self.append.advance(fs,id);
         assert(v.stack[n] == a.slots[13] && v.stack[n+1] == self.next.active.slots[14]);
         assert(v.stack[n+2] == v.stack.last());
         assert(ext_equal(v.stack.take(n),a.vm.stack));
+    }
+
+    // The three pushes are ordered. Each edit refers to the heap produced
+    // by the preceding one, without assuming the table handles are distinct.
+    pub proof fn publish(self, fs: Seq<Function>, id: usize,
+        sums: ReplayState, pairs: ReplayState, flags: ReplayState)
+        requires column_math_code(fs,id), self.steps(fs,id), self.uses(fs,id), self.start.active.id == id,
+            self.start.active.vm.frame.pc == 23, self.start.active.slots.len() == 15,
+            self.start.active.slots[3].value < 16,
+            self.start.active.vm.stack.len() == self.start.active.vm.frame.base,
+            self.at.len() >= 120,
+            self.edge(fs,id,106), self.edge(fs,id,107),
+            self.at[108].moved(fs,seq![],self.at[109],sums),
+            self.edge(fs,id,109), self.edge(fs,id,110),
+            self.at[111].moved(fs,seq![],self.at[112],pairs),
+            self.at[118].moved(fs,seq![],self.at[119],flags),
+        ensures ({
+            let a = self.at[106];
+            let b = self.at[119];
+            let l = self.at[97].active.slots;
+            let h = a.heaps.last();
+            let x = self.at[109].heaps.last();
+            let y = self.at[112].heaps.last();
+            let z = b.heaps.last();
+            let t = l[0].value as int;
+            let u = l[1].value as int;
+            let v = l[2].value as int;
+            let flag = column_index(self.start.active.slots[3].value);
+            &&& a.active.slots == l && a.heaps.len() > 0 && h.valid()
+            &&& 0 < t < h.words().len() && 0 < u < x.words().len() && 0 < v < y.words().len()
+            &&& h.edited(&x,t as usize,h.words()[t]@.push(l[12].value)) && h.grew(&x,1)
+            &&& x.edited(&y,u as usize,x.words()[u]@.push(l[13].value)) && x.grew(&y,1)
+            &&& y.edited(&z,v as usize,y.words()[v]@.push(flag)) && y.grew(&z,1)
+            &&& b.heaps == a.heaps.push(x).push(y).push(z) && x.valid() && y.valid() && z.valid()
+            &&& b.active.id == id && b.active.vm.frame.pc == 119 && b.active.slots == l
+            &&& b.callers == a.callers && b.active.vm.stack == a.active.vm.stack
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.fuel+25 == a.active.vm.fuel
+        }),
+    {
+        self.consume(fs,id);
+        self.append_sound(fs,id);
+        let a = self.at[106].active;
+        let n = a.vm.frame.base as int;
+        let s = a.vm.stack;
+        let l = a.slots;
+        assert(self.at[97].active.vm.frame.pc == 97);
+        assert(s.len() == n);
+        self.one(fs,id,57);
+        self.one(fs,id,58);
+        assert(fs[id as int].code@[column_pc(59)].kind == Kind::Op(16));
+        let first = self.at[108].active.vm.stack;
+        assert(first[n] == l[0] && first.last() == l[12]);
+        assert(ext_equal(first.take(n),s));
+        self.at[108].table_push(fs,self.at[109],sums);
+        self.one(fs,id,60);
+        self.one(fs,id,61);
+        assert(fs[id as int].code@[column_pc(62)].kind == Kind::Op(16));
+        let second = self.at[111].active.vm.stack;
+        assert(second[n] == l[1] && second.last() == l[13]);
+        assert(ext_equal(second.take(n),s));
+        self.at[111].table_push(fs,self.at[112],pairs);
+        assert(self.at[112].active.vm.frame.pc == 112);
+        let third = self.at[118].active.vm.stack;
+        assert(third[n] == l[2]);
+        assert(ext_equal(third.take(n),s));
+        self.at[118].table_push(fs,self.at[119],flags);
     }
 }
 }
