@@ -800,6 +800,36 @@ mod call_regressions {
     }
 
     #[test]
+    fn trial_slots_collect_each_digit_without_overwriting_the_seed() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let helper = front_id(&fs, "fn trial_slots ");
+        // long_div and component_board share this helper. Classify each
+        // selected column independently, including both ends of the word.
+        for (caller, base) in [("fn long_div ", 8), ("fn component_board ", 0)] {
+            let id = front_id(&fs, caller);
+            let mut vm = interpreter(&fs, TICK_LIMIT);
+            for slot in [base, base + 1, base + 4, base + 5] {
+                for i in 0..64 {
+                    let bit = 1u64 << i;
+                    for (mask, y) in [(0, bit), (bit, bit), (bit, !bit), (u64::MAX, bit)] {
+                        let seed = 0x10000u64 | (1u64 << (slot ^ 1));
+                        let mut expected = seed;
+                        for j in 0..64 {
+                            if (mask >> j) & 1 != 0 {
+                                expected |= 1 << (slot + 2 * ((y >> j) & 1));
+                            }
+                        }
+                        let mut stack = vec![literal(seed), literal(mask), literal(y), literal(slot)];
+                        vm.call(id, helper, ROOT_FRAME, &mut stack, |e| e).unwrap();
+                        assert_eq!(stack.len(), 1);
+                        assert_eq!(stack[0].value, expected, "{slot} {mask:#x} {y:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn front_width_and_slot_guards_match_resolved_operands() {
         use omega64lang_core::{admissible, business_graph::replay_value};
 

@@ -2282,7 +2282,7 @@ fn digit_updates_distinguish_zero_before_and_after_the_first_one() {
 }
 
 #[test]
-fn division_columns_keep_quotient_halves_and_remainder_product() {
+fn division_columns_match_all_restoring_trials() {
     let input = concat!(
         "plus 21 0 0\n",
         "plus 3 0 0\n",
@@ -2293,6 +2293,10 @@ fn division_columns_keep_quotient_halves_and_remainder_product() {
         "div 18446744073709551615 1 0\n",
         "quot 18446744073709551615 18446744073709551615 0\n",
         "rem 18446744073709551615 18446744073709551615 0\n",
+        // Only bit 0 contributes slot 8, and only bit 63 contributes slot 14.
+        "div 0 18446744073709551614 0\n",
+        "div 9223372036854775808 9223372036854775808 0\n",
+        "div 8 6 0\n", // All eight subtraction triples occur.
     );
     assert_arithmetic_columns(input, [
         (2, "row2op11ref3x0y1z0", division_columns(21, 3, true, true)),
@@ -2302,6 +2306,10 @@ fn division_columns_keep_quotient_halves_and_remainder_product() {
         (6, "row6op30ref0x18446744073709551615y1z0", division_columns(u64::MAX, 1, false, true)),
         (7, "row7op11ref0x18446744073709551615y18446744073709551615z0", division_columns(u64::MAX, u64::MAX, true, true)),
         (8, "row8op12ref0x18446744073709551615y18446744073709551615z0", division_columns(u64::MAX, u64::MAX, true, false)),
+        (9, "row9op30ref0x0y18446744073709551614z0", division_columns(0, u64::MAX - 1, false, true)),
+        (10, "row10op30ref0x9223372036854775808y9223372036854775808z0",
+            division_columns(1 << 63, 1 << 63, false, true)),
+        (11, "row11op30ref0x8y6z0", division_columns(8, 6, false, true)),
     ]);
 }
 
