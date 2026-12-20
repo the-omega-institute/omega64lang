@@ -790,6 +790,7 @@ mod call_regressions {
         ]);
         assert_eq!(PRIMITIVES[23], ("fail", 1, 0));
         assert_eq!(PRIMITIVES[14], ("get", 2, 1));
+        assert_eq!(PRIMITIVES[13], ("len", 1, 1));
         let number = front_id(&functions, "fn number ");
         let width = front_id(&functions, "fn width ");
         let accepts = front_id(&functions, "fn accepts ");
@@ -921,12 +922,43 @@ mod call_regressions {
     }
 
     #[test]
+    fn front_number_prefix_rejects_wrong_arguments_and_short_reads() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let caller = front_id(&fs, "fn parse_row ");
+        let neg = front_id(&fs, "fn not ");
+        let number = front_id(&fs, "fn number ");
+        let pc = fs[caller].code.iter().position(|ins| ins.kind == Kind::Call(number)).unwrap();
+        assert!(omega64lang_core::front_guard::check_prefix(&fs, caller, neg, number, pc));
+        for (from, to) in [
+            ("fields operand get >token", "fields k get >token"),
+            ("token 0 get 36 eq", "token 0 get 37 eq"),
+            ("token len 2 lt not", "token len 1 lt not"),
+            ("token 1 get 120 eq", "token 0 get 120 eq"),
+            ("2 >start 16 >radix", "2 >start 10 >radix"),
+            ("token start radix err number", "token start radix line number"),
+        ] {
+            let changed = COMPILER.replacen(from, to, 1);
+            let candidate = source::parse(changed.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&candidate, &PRIMITIVES).unwrap();
+            assert_eq!(candidate[caller].code[pc].kind, Kind::Call(number));
+            assert!(!omega64lang_core::front_guard::check_prefix(
+                &candidate, caller, neg, number, pc,
+            ), "{to}");
+        }
+    }
+
+    #[test]
     fn front_references_use_prior_values_views_and_row_bounds() {
         let functions = source::parse(COMPILER.as_bytes()).unwrap();
         let parse = front_id(&functions, "fn parse ");
         let names = front_id(&functions, "fn op_names ");
         for (prior, last, error) in [
             (0, "plus $0 0 0", Some("invalid operand 1 on line 1")),
+            (1, "plus %0 0 0", Some("invalid operand 1 on line 2")),
+            (1, "plus 0 $ 0", Some("invalid operand 2 on line 2")),
+            (1, "plus 0x 0 0", Some("invalid operand 1 on line 2")),
+            (1, "plus $0x0 0 0", Some("invalid operand 1 on line 2")),
+            (1, "plus 0 0x10000000000000000 0", Some("invalid operand 2 on line 2")),
             (1, "plus 0 $18446744073709551615 0", Some("invalid operand 2 on line 2")),
             (2719, "cell 0 0 0\nplus $2719 0 0", Some("incompatible layout at operand 1 on line 2721")),
             (4095, "plus $4095 0 0", Some("invalid operand 1 on line 4096")),

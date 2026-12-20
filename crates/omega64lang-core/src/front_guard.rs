@@ -501,10 +501,10 @@ use crate::Layout;
 
 /// Slots 8 and 9 are the result and its view in each completed row.
 /// The current row already contains op, the reserved flag word and k raw words.
-pub open spec fn row_prefix(
-    h: &ReplayHeap, l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>, edge: bool,
+pub open spec fn row_storage(
+    h: &ReplayHeap, l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>,
 ) -> bool {
-    &&& l.len() == 24 && l[9] < 3 && l[13] == edge as u64
+    &&& l.len() == 24 && l[9] < 3
     &&& l[8] < (1u64 << l[9])
     &&& h.valid() && l[1] <= usize::MAX && h.handle(l[1] as usize)
     &&& outputs.len() == views.len() < 4096 && l[5] == 11 * outputs.len()
@@ -514,6 +514,12 @@ pub open spec fn row_prefix(
         &&& cells[11*i + 8] == #[trigger] outputs[i]
         &&& cells[11*i + 9] == view_word(Some(views[i]))
     }
+}
+
+pub open spec fn row_prefix(
+    h: &ReplayHeap, l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>, edge: bool,
+) -> bool {
+    row_storage(h, l, outputs, views) && l[13] == edge as u64
 }
 
 pub open spec fn view_word(view: Option<Layout>) -> u64 {
@@ -563,13 +569,9 @@ pub open spec fn fetch(
     value: u64, after: Seq<u64>,
 ) -> bool {
     let off = (l[17] + col) as u64;
-    let handle = ReplayWord { value: l[1], origin: None };
-    let offset = ReplayWord { value: off, origin: None };
     &&& read(code, pc, l, l[1]) && read(code, pc+1, l, l[17]) && read(code, pc+2, l, col)
     &&& binary_at(code, pc+3, l[17], col, off)
-    &&& code[pc+4].kind == Kind::Op(14)
-    &&& crate::procedure::buffer_effect(code[pc+4].kind, seq![], h, h, seq![handle, offset],
-        crate::procedure::returned(value))
+    &&& get_word(code, pc+4, h, l[1], off, value)
     &&& write(code, pc+5, l, value, after)
 }
 }
@@ -690,7 +692,7 @@ proof fn flags_at(previous: u64, k: u64, edge: bool)
 /// Bind the fragment to the number call and the same accepts site. Any
 /// unaccounted instruction between the sites invalidates the certificate.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> caller < fs@.len() && 40 < start < fs@[caller as int].code@.len()
+    ensures ok ==> caller < fs@.len() && 82 < start < fs@[caller as int].code@.len()
         && width_site(fs@, caller, w, width) && guard_site(fs@, caller, start, accepts, neg)
         && (forall |locals: Seq<u64>| locals.len() == 24 && locals[6] == op
             ==> #[trigger] width_transfer(fs@, caller, w, locals))
@@ -698,6 +700,17 @@ proof fn flags_at(previous: u64, k: u64, edge: bool)
             && #[trigger] fs@[caller as int].code@[i].kind == Kind::Local(Local::Set(7))
             ==> i == w + 2)
         && fs@[caller as int].code@[start-41].kind == Kind::Call(number)
+        && (forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
+            selected_field(h, l, token, s)
+            ==> #[trigger] prefix_path(fs@, caller, (start-41) as usize, number, h, l, token, s))
+        && (forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>,
+                    outputs: Seq<u64>, views: Seq<Layout>, raw: u64|
+            selected_field(h, l, token, s) && row_storage(h, l, outputs, views)
+            && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
+            && crate::operand_prefix(s).0 == edge
+            && crate::number_outcome(s, crate::operand_prefix(s).1, crate::operand_prefix(s).2, Ok(raw))
+            ==> #[trigger] resolution(fs@, caller, start, h, classified(l, token, s),
+                outputs, views, raw, edge))
         && forall |h: &ReplayHeap, l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>, raw: u64|
             row_prefix(h, l, outputs, views, edge)
             && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
@@ -709,7 +722,8 @@ pub fn check_resolution(
 ) -> bool {
     use Local::{Get, Push, Set};
     if !check_call(fs, caller, width, accepts, neg, w, start, op, slot, edge)
-        || number >= caller || start <= 40 || start - 40 <= w+2 { return false; }
+        || number >= caller || start <= 82 || start - 83 <= w+2
+        || !check_prefix(fs, caller, neg, number, start-41) { return false; }
     let code = &fs[caller].code;
     let base = start - 40;
     if !matches!(code[base-1].kind, Kind::Call(i) if i == number)
@@ -798,6 +812,190 @@ pub fn check_resolution(
             } else {
                 assert(guard_decision(fs@, caller, start, literal, edge));
                 assert(resolution(fs@, caller, start, h, l, outputs, views, raw, edge));
+            }
+        }
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The selected field exists and its buffer holds the given nonempty
+/// token. Producing that field from source bytes is a separate obligation.
+pub open spec fn selected_field(h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>) -> bool {
+    &&& h.valid() && l.len() == 24 && l[9] < 3 && l[10] == l[9] + 1
+    &&& l[0] <= usize::MAX && h.handle(l[0] as usize)
+    &&& l[10] < h.words()[l[0] as int]@.len()
+    &&& h.words()[l[0] as int]@[l[10] as int] == token
+    &&& token <= usize::MAX && h.handle(token as usize)
+    &&& 0 < s.len() <= usize::MAX && h.words()[token as int]@.len() == s.len()
+    &&& forall |i: int| 0 <= i < s.len() ==>
+        h.words()[token as int]@[i] == (#[trigger] s[i]) as u64
+}
+
+pub open spec fn classified(l: Seq<u64>, token: u64, s: Seq<u8>) -> Seq<u64> {
+    let (edge, start, base) = crate::operand_prefix(s);
+    l.update(11, token).update(13, edge as u64).update(14, start as u64).update(15, base)
+}
+
+pub open spec fn get_word(
+    code: Seq<Instruction>, pc: int, h: &ReplayHeap, handle: u64, offset: u64, value: u64,
+) -> bool {
+    let a = ReplayWord { value: handle, origin: None };
+    let b = ReplayWord { value: offset, origin: None };
+    &&& code[pc].kind == Kind::Op(14)
+    &&& crate::procedure::buffer_effect(code[pc].kind, seq![], h, h, seq![a, b],
+        crate::procedure::returned(value))
+}
+
+pub open spec fn compare_byte(
+    code: Seq<Instruction>, p: int, h: &ReplayHeap, l: Seq<u64>, offset: u64, byte: u8, test: u64,
+) -> bool {
+    &&& read(code, p, l, l[11]) && read(code, p+1, l, offset)
+    &&& get_word(code, p+2, h, l[11], offset, byte as u64)
+    &&& read(code, p+3, l, test)
+    &&& binary_at(code, p+4, byte as u64, test, (byte == test) as u64)
+}
+
+pub open spec fn prefix_path(
+    fs: Seq<Function>, caller: usize, pc: usize, number: usize,
+    h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>,
+) -> bool {
+    let code = fs[caller as int].code@;
+    let p = pc - 42;
+    let (edge, start, base) = crate::operand_prefix(s);
+    let with_token = l.update(11, token);
+    let flagged = with_token.update(13, edge as u64);
+    let offset = flagged.update(14, edge as u64);
+    let decimal = offset.update(15, 10u64);
+    let ready = classified(l, token, s);
+    let short = s.len() < 2;
+    let src = ReplayWord { value: token, origin: None };
+    &&& read(code, p, l, l[0]) && read(code, p+1, l, l[10])
+    &&& get_word(code, p+2, h, l[0], l[10], token)
+    &&& write(code, p+3, l, token, with_token)
+    &&& compare_byte(code, p+4, h, with_token, 0, s[0], 36)
+    &&& (s[0] == 36) == edge && write(code, p+9, with_token, edge as u64, flagged)
+    &&& read(code, p+10, flagged, edge as u64) && write(code, p+11, flagged, edge as u64, offset)
+    &&& read(code, p+12, offset, 10) && write(code, p+13, offset, 10, decimal)
+    &&& read(code, p+14, decimal, token) && code[p+15].kind == Kind::Op(13)
+    &&& crate::procedure::buffer_effect(code[p+15].kind, seq![], h, h, seq![src],
+        crate::procedure::returned(s.len() as u64))
+    &&& read(code, p+16, decimal, 2)
+    &&& binary_at(code, p+17, s.len() as u64, 2, short as u64)
+    &&& match code[p+18].kind {
+        Kind::Call(id) => frame_result(fs, id, 0, seq![short as u64], seq![],
+            (!short) as u64, PATH_LIMIT as nat),
+        _ => false,
+    }
+    &&& branch(code, p+19, !short, if short { p+38 } else { p+20 })
+    &&& if short { ready == decimal } else {
+        let hex = s[0] == 48 && s[1] == 120;
+        let skip = decimal.update(14, 2u64);
+        &&& compare_byte(code, p+20, h, decimal, 0, s[0], 48)
+        &&& compare_byte(code, p+25, h, decimal, 1, s[1], 120)
+        &&& binary_at(code, p+30, (s[0] == 48) as u64, (s[1] == 120) as u64, hex as u64)
+        &&& branch(code, p+31, hex, if hex { p+32 } else { p+37 })
+        &&& if hex {
+            &&& read(code, p+32, decimal, 2) && write(code, p+33, decimal, 2, skip)
+            &&& read(code, p+34, skip, 16) && write(code, p+35, skip, 16, ready)
+            &&& code[p+36].kind == Kind::End(None)
+        } else { ready == decimal }
+        &&& code[p+37].kind == Kind::End(None)
+    }
+    &&& load_args(code, p+38, ready, 4) == seq![token, start as u64, base, l[12]]
+    &&& code[pc as int].kind == Kind::Call(number) && fs[number as int].args == 4
+    &&& ready[13] == edge as u64
+}
+}
+
+/// Check the caller before number. Slot and token indices use the same
+/// parse_row header as check_resolution.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> caller < fs@.len() && number < caller && 42 <= pc < fs@[caller as int].code@.len()
+        && forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
+            selected_field(h, l, token, s)
+            ==> #[trigger] prefix_path(fs@, caller, pc, number, h, l, token, s),
+))]
+pub fn check_prefix(fs: &[Function], caller: usize, neg: usize, number: usize, pc: usize) -> bool {
+    use Local::{Get, Push, Set};
+    if caller >= fs.len() || number >= caller || neg >= caller || fs[number].args != 4
+        || fs[caller].slots != 24 || fs[caller].args != 5 { return false; }
+    let code = &fs[caller].code;
+    if pc < 42 || pc >= code.len() { return false; }
+    let p = pc - 42;
+    if !matches!(code[p].kind, Kind::Local(Get(0)))
+        || !matches!(code[p+1].kind, Kind::Local(Get(10)))
+        || !matches!(code[p+2].kind, Kind::Op(14))
+        || !matches!(code[p+3].kind, Kind::Local(Set(11)))
+        || !matches!(code[p+4].kind, Kind::Local(Get(11)))
+        || !matches!(code[p+5].kind, Kind::Local(Push(0)))
+        || !matches!(code[p+6].kind, Kind::Op(14))
+        || !matches!(code[p+7].kind, Kind::Local(Push(36)))
+        || !matches!(code[p+8].kind, Kind::Op(10))
+        || !matches!(code[p+9].kind, Kind::Local(Set(13)))
+        || !matches!(code[p+10].kind, Kind::Local(Get(13)))
+        || !matches!(code[p+11].kind, Kind::Local(Set(14)))
+        || !matches!(code[p+12].kind, Kind::Local(Push(10)))
+        || !matches!(code[p+13].kind, Kind::Local(Set(15)))
+        || !matches!(code[p+14].kind, Kind::Local(Get(11)))
+        || !matches!(code[p+15].kind, Kind::Op(13))
+        || !matches!(code[p+16].kind, Kind::Local(Push(2)))
+        || !matches!(code[p+17].kind, Kind::Op(11))
+        || !matches!(code[p+18].kind, Kind::Call(i) if i == neg)
+        || !matches!(code[p+19].kind, Kind::If(dst) if dst == p+38)
+        || !matches!(code[p+20].kind, Kind::Local(Get(11)))
+        || !matches!(code[p+21].kind, Kind::Local(Push(0)))
+        || !matches!(code[p+22].kind, Kind::Op(14))
+        || !matches!(code[p+23].kind, Kind::Local(Push(48)))
+        || !matches!(code[p+24].kind, Kind::Op(10))
+        || !matches!(code[p+25].kind, Kind::Local(Get(11)))
+        || !matches!(code[p+26].kind, Kind::Local(Push(1)))
+        || !matches!(code[p+27].kind, Kind::Op(14))
+        || !matches!(code[p+28].kind, Kind::Local(Push(120)))
+        || !matches!(code[p+29].kind, Kind::Op(10))
+        || !matches!(code[p+30].kind, Kind::Op(7))
+        || !matches!(code[p+31].kind, Kind::If(dst) if dst == p+37)
+        || !matches!(code[p+32].kind, Kind::Local(Push(2)))
+        || !matches!(code[p+33].kind, Kind::Local(Set(14)))
+        || !matches!(code[p+34].kind, Kind::Local(Push(16)))
+        || !matches!(code[p+35].kind, Kind::Local(Set(15)))
+        || !matches!(code[p+36].kind, Kind::End(None))
+        || !matches!(code[p+37].kind, Kind::End(None))
+        || !matches!(code[p+38].kind, Kind::Local(Get(11)))
+        || !matches!(code[p+39].kind, Kind::Local(Get(14)))
+        || !matches!(code[p+40].kind, Kind::Local(Get(15)))
+        || !matches!(code[p+41].kind, Kind::Local(Get(12)))
+        || !matches!(code[p+42].kind, Kind::Call(i) if i == number)
+    { return false; }
+    if !check_negation(fs, neg, false) || !check_negation(fs, neg, true) { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        single_pop();
+        assert forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
+            selected_field(h, l, token, s)
+            implies #[trigger] prefix_path(fs@, caller, pc, number, h, l, token, s)
+        by {
+            reveal_with_fuel(load_args, 5);
+            let (edge, start, base) = crate::operand_prefix(s);
+            let ready = classified(l, token, s);
+            assert(load_args(code@, p+38, ready, 4) == seq![token, start as u64, base, l[12]]);
+            assert(get_word(code@, p+2, h, l[0], l[10], token));
+            assert(get_word(code@, p+6, h, token, 0, s[0] as u64));
+            if s.len() >= 2 {
+                assert(get_word(code@, p+27, h, token, 1, s[1] as u64));
+                let x = (s[0] == 48) as u64;
+                let y = (s[1] == 120) as u64;
+                assert((x & y) == (x == 1 && y == 1) as u64)
+                    by(bit_vector) requires x <= 1, y <= 1;
+                assert(binary_at(code@, p+30, x, y, (s[0] == 48 && s[1] == 120) as u64));
+                if s[0] == 48 && s[1] == 120 {
+                    let decimal = l.update(11, token).update(13, 0u64).update(14, 0u64).update(15, 10u64);
+                    assert(ext_equal(decimal.update(14, 2u64).update(15, 16u64), ready));
+                }
+                assert(prefix_path(fs@, caller, pc, number, h, l, token, s));
+            } else {
+                assert(prefix_path(fs@, caller, pc, number, h, l, token, s));
             }
         }
     }
