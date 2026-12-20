@@ -841,10 +841,7 @@ pub open spec fn selected_field(h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<
     &&& l[0] <= usize::MAX && h.handle(l[0] as usize)
     &&& l[10] < h.words()[l[0] as int]@.len()
     &&& h.words()[l[0] as int]@[l[10] as int] == token
-    &&& token <= usize::MAX && h.handle(token as usize)
-    &&& 0 < s.len() <= usize::MAX && h.words()[token as int]@.len() == s.len()
-    &&& forall |i: int| 0 <= i < s.len() ==>
-        h.words()[token as int]@[i] == (#[trigger] s[i]) as u64
+    &&& 0 < s.len() && token_bytes(h, token, s)
 }
 
 pub open spec fn classified(l: Seq<u64>, token: u64, s: Seq<u8>) -> Seq<u64> {
@@ -1038,4 +1035,427 @@ pub fn check_prefix(fs: &[Function], caller: usize, neg: usize, number: usize, p
         }
     }
     true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn digit_result(fs: Seq<Function>, id: usize, byte: u64) -> bool {
+    frame_result(fs, id, 0, seq![byte], seq![], crate::ascii_digit(byte), PATH_LIMIT as nat)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> forall |byte: u64| byte < 256 ==> #[trigger] digit_result(fs@, id, byte),
+))]
+fn check_digits(fs: &[Function], id: usize) -> bool {
+    let mut b = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant b <= 256,
+            forall |byte: u64| byte < b ==> #[trigger] digit_result(fs@, id, byte),
+        decreases 256 - b,
+    ))]
+    while b < 256 {
+        let input = [known(b)];
+        let Some(d) = run(fs, id, 0, &input, Vec::new(), PATH_LIMIT) else { return false; };
+        if d.symbolic || d.bits != crate::word_digit(b) { return false; }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(frame_result(fs@, id, 0, values(input@, 64), values(seq![], 64),
+                d.at(64), PATH_LIMIT as nat));
+            assert(ext_equal(values(input@, 64), seq![b]));
+            assert(ext_equal(values(seq![], 64), seq![]));
+            assert(digit_result(fs@, id, b));
+        }
+        b += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn token_bytes(h: &ReplayHeap, t: u64, s: Seq<u8>) -> bool {
+    &&& h.valid() && t <= usize::MAX && h.handle(t as usize)
+    &&& s.len() <= usize::MAX && h.words()[t as int]@.len() == s.len()
+    &&& forall |i: int| 0 <= i < s.len() ==> h.words()[t as int]@[i] == (#[trigger] s[i]) as u64
+}
+
+pub open spec fn number_frame(h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>) -> bool {
+    &&& l.len() == 6 && token_bytes(h, l[0], s)
+    &&& l[1] <= s.len() && crate::supported_radix(l[2])
+}
+
+pub open spec fn length_test(
+    c: Seq<Instruction>, p: int, h: &ReplayHeap, l: Seq<u64>, n: u64, test: bool,
+) -> bool {
+    let t = ReplayWord { value: l[0], origin: None };
+    &&& read(c, p, l, l[1]) && read(c, p+1, l, l[0])
+    &&& c[p+2].kind == Kind::Op(13)
+    &&& crate::procedure::buffer_effect(c[p+2].kind, seq![], h, h, seq![t],
+        crate::procedure::returned(n))
+    &&& binary_at(c, p+3, l[1], n, test as u64)
+}
+
+pub open spec fn fail_if(
+    fs: Seq<Function>, c: Seq<Instruction>, p: int, l: Seq<u64>, valid: bool,
+) -> bool {
+    &&& match c[p].kind {
+        Kind::Call(id) => frame_result(fs, id, 0, seq![valid as u64], seq![],
+            (!valid) as u64, PATH_LIMIT as nat),
+        _ => false,
+    }
+    &&& branch(c, p+1, !valid, if valid { p+5 } else { p+2 })
+    &&& !valid ==> read(c, p+2, l, l[3]) && c[p+3].kind == Kind::Op(23)
+}
+
+/// An empty suffix fails on entry. At a loop head the same cursor
+/// instead returns the accumulator, without dereferencing the token.
+pub open spec fn number_read(
+    fs: Seq<Function>, id: usize, h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>,
+) -> bool {
+    let c = fs[id as int].code@;
+    let i = l[1];
+    let n = s.len() as u64;
+    &&& length_test(c, 0, h, l, n, i < n)
+    &&& fail_if(fs, c, 4, l, i < n)
+    &&& c[9].kind == Kind::Loop && length_test(c, 10, h, l, n, i == n)
+    &&& branch(c, 14, i == n, if i == n { 15int } else { 17int })
+    &&& if i == n {
+        &&& c[15].kind == Kind::Break(52)
+        &&& read(c, 52, l, l[4]) && c[53].kind == Kind::Finish
+    } else {
+        let b = s[i as int] as u64;
+        let d = crate::ascii_digit(b);
+        let next = l.update(5, d);
+        &&& read(c, 17, l, l[0]) && read(c, 18, l, i)
+        &&& get_word(c, 19, h, l[0], i, b)
+        &&& match c[20].kind {
+            Kind::Call(child) => digit_result(fs, child, b),
+            _ => false,
+        }
+        &&& write(c, 21, l, d, next)
+        &&& read(c, 22, next, d) && read(c, 23, next, l[2])
+        &&& binary_at(c, 24, d, l[2], (d < l[2]) as u64)
+        &&& fail_if(fs, c, 25, next, d < l[2])
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// From the first overflow check through the back edge. The value and
+/// cursor change only on success, after the pre-multiply bound is checked.
+pub open spec fn accumulate(c: Seq<Instruction>, l: Seq<u64>) -> bool {
+    let i = l[1];
+    let b = l[2];
+    let v = l[4];
+    let d = l[5];
+    let room = (u64::MAX - d) as u64;
+    let bound = room / b;
+    let full = v as int * b + d;
+    let overflow = full > u64::MAX;
+    &&& read(c, 30, l, u64::MAX) && read(c, 31, l, d)
+    &&& binary_at(c, 32, u64::MAX, d, room) && read(c, 33, l, b)
+    &&& binary_at(c, 34, room, b, bound) && read(c, 35, l, v)
+    &&& binary_at(c, 36, bound, v, overflow as u64)
+    &&& branch(c, 37, overflow, if overflow { 38int } else { 41int })
+    &&& if overflow {
+        read(c, 38, l, l[3]) && c[39].kind == Kind::Op(23)
+    } else {
+        let product = (v as int * b) as u64;
+        let next = l.update(4, full as u64);
+        let cursor = (i + 1) as u64;
+        &&& read(c, 41, l, v) && read(c, 42, l, b)
+        &&& binary_at(c, 43, v, b, product)
+        &&& read(c, 44, l, d) && binary_at(c, 45, product, d, full as u64)
+        &&& write(c, 46, l, full as u64, next)
+        &&& read(c, 47, next, i) && read(c, 48, next, 1)
+        &&& binary_at(c, 49, i, 1, cursor) && cursor == i+1
+        &&& write(c, 50, next, cursor, next.update(1, cursor))
+        &&& c[51].kind == Kind::End(Some(9))
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> forall |l: Seq<u64>| l.len() == 6 && l[1] < u64::MAX
+        && crate::supported_radix(l[2]) && l[5] < l[2] ==> #[trigger] accumulate(c@, l),
+))]
+fn check_accumulate(c: &[crate::procedure::Instruction]) -> bool {
+    use Local::{Get, Push, Set};
+    if c.len() != 54
+        || !matches!(c[30].kind, Kind::Local(Push(u64::MAX)))
+        || !matches!(c[31].kind, Kind::Local(Get(5)))
+        || !matches!(c[32].kind, Kind::Op(1))
+        || !matches!(c[33].kind, Kind::Local(Get(2)))
+        || !matches!(c[34].kind, Kind::Op(3))
+        || !matches!(c[35].kind, Kind::Local(Get(4)))
+        || !matches!(c[36].kind, Kind::Op(11))
+        || !matches!(c[37].kind, Kind::If(41))
+        || !matches!(c[38].kind, Kind::Local(Get(3)))
+        || !matches!(c[39].kind, Kind::Op(23))
+        || !matches!(c[40].kind, Kind::End(None))
+        || !matches!(c[41].kind, Kind::Local(Get(4)))
+        || !matches!(c[42].kind, Kind::Local(Get(2)))
+        || !matches!(c[43].kind, Kind::Op(2))
+        || !matches!(c[44].kind, Kind::Local(Get(5)))
+        || !matches!(c[45].kind, Kind::Op(0))
+        || !matches!(c[46].kind, Kind::Local(Set(4)))
+        || !matches!(c[47].kind, Kind::Local(Get(1)))
+        || !matches!(c[48].kind, Kind::Local(Push(1)))
+        || !matches!(c[49].kind, Kind::Op(0))
+        || !matches!(c[50].kind, Kind::Local(Set(1)))
+        || !matches!(c[51].kind, Kind::End(Some(9)))
+    { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        single_pop();
+        assert forall |l: Seq<u64>| l.len() == 6 && l[1] < u64::MAX
+            && crate::supported_radix(l[2]) && l[5] < l[2] implies #[trigger] accumulate(c@, l)
+        by {
+            let i = l[1];
+            let b = l[2];
+            let v = l[4];
+            let d = l[5];
+            let room = (u64::MAX - d) as u64;
+            let full = v as int * b + d;
+            crate::threshold(v, b, d);
+            vstd::arithmetic::div_mod::lemma_small_mod(room as nat, 0x10000000000000000nat);
+            assert(binary_at(c@, 36, room / b, v, (full > u64::MAX) as u64));
+            if full <= u64::MAX {
+                vstd::arithmetic::div_mod::lemma_small_mod((v as int * b) as nat, 0x10000000000000000nat);
+                vstd::arithmetic::div_mod::lemma_small_mod(full as nat, 0x10000000000000000nat);
+                vstd::arithmetic::div_mod::lemma_small_mod((i+1) as nat, 0x10000000000000000nat);
+                assert(binary_at(c@, 43, v, b, (v as int * b) as u64));
+                assert(binary_at(c@, 45, (v as int * b) as u64, d, full as u64));
+            }
+        }
+    }
+    true
+}
+
+/// Bind the number loop to the byte decoder and checked accumulation.
+/// Check the actual callee once for all byte inputs.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> id < fs@.len() && fs@[id as int].args == 4 && fs@[id as int].slots == 6
+        && fs@[id as int].code@.len() == 54
+        && number_steps(fs@, id),
+))]
+pub fn check_number_read(fs: &[Function], id: usize, neg: usize) -> bool {
+    use Local::{Get, Set};
+    if id >= fs.len() || neg >= id || fs[id].args != 4 || fs[id].slots != 6 { return false; }
+    let c = &fs[id].code;
+    if c.len() != 54
+        || !matches!(c[0].kind, Kind::Local(Get(1)))
+        || !matches!(c[1].kind, Kind::Local(Get(0)))
+        || !matches!(c[2].kind, Kind::Op(13))
+        || !matches!(c[3].kind, Kind::Op(11))
+        || !matches!(c[4].kind, Kind::Call(i) if i == neg)
+        || !matches!(c[5].kind, Kind::If(9))
+        || !matches!(c[6].kind, Kind::Local(Get(3)))
+        || !matches!(c[7].kind, Kind::Op(23))
+        || !matches!(c[8].kind, Kind::End(None))
+        || !matches!(c[9].kind, Kind::Loop)
+        || !matches!(c[10].kind, Kind::Local(Get(1)))
+        || !matches!(c[11].kind, Kind::Local(Get(0)))
+        || !matches!(c[12].kind, Kind::Op(13))
+        || !matches!(c[13].kind, Kind::Op(10))
+        || !matches!(c[14].kind, Kind::If(17))
+        || !matches!(c[15].kind, Kind::Break(52))
+        || !matches!(c[16].kind, Kind::End(None))
+        || !matches!(c[17].kind, Kind::Local(Get(0)))
+        || !matches!(c[18].kind, Kind::Local(Get(1)))
+        || !matches!(c[19].kind, Kind::Op(14))
+        || !matches!(c[21].kind, Kind::Local(Set(5)))
+        || !matches!(c[22].kind, Kind::Local(Get(5)))
+        || !matches!(c[23].kind, Kind::Local(Get(2)))
+        || !matches!(c[24].kind, Kind::Op(11))
+        || !matches!(c[25].kind, Kind::Call(i) if i == neg)
+        || !matches!(c[26].kind, Kind::If(30))
+        || !matches!(c[27].kind, Kind::Local(Get(3)))
+        || !matches!(c[28].kind, Kind::Op(23))
+        || !matches!(c[29].kind, Kind::End(None))
+        || !matches!(c[52].kind, Kind::Local(Get(4)))
+        || !matches!(c[53].kind, Kind::Finish)
+    { return false; }
+    let Kind::Call(digit) = c[20].kind else { return false; };
+    if digit >= id || !check_digits(fs, digit) || !check_accumulate(c)
+        || !check_negation(fs, neg, false) || !check_negation(fs, neg, true) { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        single_pop();
+        assert forall |h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>|
+            number_frame(h, l, s) implies #[trigger] number_read(fs@, id, h, l, s)
+        by {
+            let i = l[1];
+            let n = s.len() as u64;
+            assert(length_test(c@, 0, h, l, n, i < n));
+            assert(length_test(c@, 10, h, l, n, i == n));
+            if i < n {
+                let b = s[i as int] as u64;
+                let d = crate::ascii_digit(b);
+                assert(get_word(c@, 19, h, l[0], i, b));
+                assert(digit_result(fs@, digit, b));
+                let next = l.update(5, d);
+                assert(write(c@, 21, l, d, next));
+                assert(fail_if(fs@, c@, 25, next, d < l[2]));
+            }
+            assert(fail_if(fs@, c@, 4, l, i < n));
+        }
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+use crate::{NumberError, number_outcome, numeral, digits_in_base, ascii_digit, supported_radix};
+
+/// A certificate for one call of number on a read-only token. Each
+/// successful digit advances the cursor, so the suffix bounds recursion.
+pub open spec fn number_loop(
+    fs: Seq<Function>, id: usize, h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>,
+    left: nat, out: Result<u64, NumberError>,
+) -> bool
+    decreases left,
+{
+    let i = l[1];
+    &&& number_frame(h, l, s) && i + left == s.len()
+    &&& number_read(fs, id, h, l, s)
+    &&& if left == 0 {
+        out == Ok(l[4])
+    } else {
+        let d = ascii_digit(s[i as int] as u64);
+        let next = l.update(5, d);
+        let v = l[4] as int * l[2] + d;
+        if d >= l[2] {
+            out == Err(NumberError::Digit(i as usize))
+        } else {
+            &&& accumulate(fs[id as int].code@, next)
+            &&& if v > u64::MAX {
+                out == Err(NumberError::Overflow(i as usize))
+            } else {
+                number_loop(fs, id, h, next.update(4, v as u64).update(1, (i+1) as u64),
+                    s, (left-1) as nat, out)
+            }
+        }
+    }
+}
+
+pub open spec fn number_path(
+    fs: Seq<Function>, id: usize, h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>,
+    out: Result<u64, NumberError>,
+) -> bool {
+    &&& number_frame(h, l, s) && l[4] == 0
+    &&& number_read(fs, id, h, l, s)
+    &&& if l[1] == s.len() { out == Err(NumberError::Empty) }
+        else { number_loop(fs, id, h, l, s, (s.len()-l[1]) as nat, out) }
+}
+
+pub open spec fn number_steps(fs: Seq<Function>, id: usize) -> bool {
+    &&& forall |l: Seq<u64>| l.len() == 6 && l[1] < u64::MAX
+        && supported_radix(l[2]) && l[5] < l[2]
+        ==> #[trigger] accumulate(fs[id as int].code@, l)
+    &&& forall |h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>|
+        number_frame(h, l, s) ==> #[trigger] number_read(fs, id, h, l, s)
+}
+
+proof fn scan_digits(
+    fs: Seq<Function>, id: usize, h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>, start: usize,
+)
+    requires
+        number_steps(fs, id), number_frame(h, l, s),
+        start < s.len(), start <= l[1],
+        digits_in_base(s, start as int, l[1] as int, l[2]),
+        numeral(s, start as int, l[1] as int, l[2]) == l[4],
+    ensures exists |out: Result<u64, NumberError>|
+        #[trigger] number_loop(fs, id, h, l, s, (s.len()-l[1]) as nat, out)
+        && number_outcome(s, start, l[2], out),
+    decreases s.len() - l[1],
+{
+    let i = l[1];
+    let b = l[2];
+    let left = (s.len()-i) as nat;
+    assert(number_read(fs, id, h, l, s));
+    if i == s.len() {
+        assert(number_loop(fs, id, h, l, s, left, Ok(l[4])));
+        assert(number_outcome(s, start, b, Ok(l[4])));
+    } else {
+        let d = ascii_digit(s[i as int] as u64);
+        let next = l.update(5, d);
+        let v = l[4] as int * b + d;
+        if d >= b {
+            let bad = Err(NumberError::Digit(i as usize));
+            assert(!digits_in_base(s, start as int, s.len() as int, b));
+            assert(number_loop(fs, id, h, l, s, left, bad));
+            assert(number_outcome(s, start, b, bad));
+        } else {
+            assert(accumulate(fs[id as int].code@, next));
+            assert(digits_in_base(s, start as int, i+1, b));
+            assert(numeral(s, start as int, i+1, b) == v);
+            if v > u64::MAX {
+                let bad = Err(NumberError::Overflow(i as usize));
+                crate::numeral_monotone(s, start as int, i+1, s.len() as int, b);
+                assert(number_loop(fs, id, h, l, s, left, bad));
+                assert(number_outcome(s, start, b, bad));
+            } else {
+                let after = next.update(4, v as u64).update(1, (i+1) as u64);
+                assert(number_frame(h, after, s));
+                scan_digits(fs, id, h, after, s, start);
+                let out = choose |r: Result<u64, NumberError>|
+                    #[trigger] number_loop(fs, id, h, after, s, (s.len()-after[1]) as nat, r)
+                    && number_outcome(s, start, after[2], r);
+                assert(number_loop(fs, id, h, l, s, left, out));
+            }
+        }
+    }
+}
+
+pub proof fn number_execution(
+    fs: Seq<Function>, id: usize, h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>,
+)
+    requires number_steps(fs, id), number_frame(h, l, s), l[4] == 0,
+    ensures exists |out: Result<u64, NumberError>|
+        #[trigger] number_path(fs, id, h, l, s, out)
+        && number_outcome(s, l[1] as usize, l[2], out),
+{
+    assert(number_read(fs, id, h, l, s));
+    if l[1] == s.len() {
+        assert(number_path(fs, id, h, l, s, Err(NumberError::Empty)));
+        assert(number_outcome(s, l[1] as usize, l[2], Err(NumberError::Empty)));
+    } else {
+        let start = l[1] as usize;
+        scan_digits(fs, id, h, l, s, start);
+        let out = choose |r: Result<u64, NumberError>|
+            #[trigger] number_loop(fs, id, h, l, s, (s.len()-l[1]) as nat, r)
+            && number_outcome(s, start, l[2], r);
+        assert(number_path(fs, id, h, l, s, out));
+    }
+}
+
+/// Use the four arguments read by parse_row and zeroed scratch locals.
+/// Arrival at this caller and the VM's call-frame discipline are premises.
+pub proof fn selected_number(
+    fs: Seq<Function>, caller: usize, pc: usize, id: usize, h: &ReplayHeap, l: Seq<u64>,
+    token: u64, s: Seq<u8>,
+)
+    requires
+        selected_field(h, l, token, s), prefix_path(fs, caller, pc, id, h, l, token, s),
+        caller < fs.len(), 42 <= pc < fs[caller as int].code@.len(),
+        id < caller, fs[id as int].slots == 6, number_steps(fs, id),
+    ensures ({
+        let args = load_args(fs[caller as int].code@, pc-4, classified(l, token, s), 4);
+        let (_, start, base) = crate::operand_prefix(s);
+        let local = args + seq![0u64, 0u64];
+        exists |out: Result<u64, NumberError>|
+            #[trigger] number_path(fs, id, h, local, s, out)
+            && number_outcome(s, start, base, out)
+    }),
+{
+    let args = load_args(fs[caller as int].code@, pc-4, classified(l, token, s), 4);
+    let (_, start, base) = crate::operand_prefix(s);
+    assert(args == seq![token, start as u64, base, l[12]]);
+    let local = args + seq![0u64, 0u64];
+    assert(start <= s.len() && supported_radix(base));
+    assert(number_frame(h, local, s));
+    number_execution(fs, id, h, local, s);
+}
 }

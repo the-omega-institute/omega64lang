@@ -795,6 +795,7 @@ mod call_regressions {
         let width = front_id(&functions, "fn width ");
         let accepts = front_id(&functions, "fn accepts ");
         let neg = front_id(&functions, "fn not ");
+        assert!(omega64lang_core::front_guard::check_number_read(&functions, number, neg));
         let site = |callee: usize, count: usize| {
             let code = &functions[caller].code;
             let mut calls = code.iter().enumerate().filter(|(_, i)| i.kind == Kind::Call(callee));
@@ -922,6 +923,43 @@ mod call_regressions {
     }
 
     #[test]
+    fn front_number_reads_the_current_byte_and_returns_the_accumulator() {
+        use omega64lang_core::front_guard::check_number_read;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let number = front_id(&fs, "fn number ");
+        let neg = front_id(&fs, "fn not ");
+        let digit = front_id(&fs, "fn digit ");
+        for b in 0..=255u8 {
+            let mut vm = interpreter(&fs, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let mut stack = vec![literal(u64::from(b))];
+            vm.call(number, digit, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            assert_eq!(stack.len(), 1);
+            let want = char::from(b).to_digit(16).unwrap_or(16);
+            assert_eq!(stack[0].value, u64::from(want), "byte {b}");
+        }
+        for (from, to) in [
+            ("b 97 102 between", "b 97 101 between"),
+            ("b 48 57 between", "b 48 58 between"),
+            ("i token len lt not if err fail", "i token len eq not if err fail"),
+            ("i token len eq if break", "i token len lt if break"),
+            ("token i get digit", "token 0 get digit"),
+            ("d base lt not", "d 16 lt not"),
+            ("d base lt not", "d base 1 plus lt not"),
+            ("d base lt not if err fail", "d base lt not if token fail"),
+            ("d minus base div n lt", "d minus base div n eq"),
+            ("n base times d plus", "n base plus d plus"),
+            ("i 1 plus >i\n  end n\n;", "i 2 plus >i\n  end n\n;"),
+            ("i 1 plus >i\n  end n\n;", "i 1 plus >i\n  end d\n;"),
+        ] {
+            let text = COMPILER.replacen(from, to, 1);
+            let candidate = source::parse(text.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&candidate, &PRIMITIVES).unwrap();
+            assert!(!check_number_read(&candidate, number, neg), "{to}");
+        }
+    }
+
+    #[test]
     fn front_number_prefix_rejects_wrong_arguments_and_short_reads() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let caller = front_id(&fs, "fn parse_row ");
@@ -955,6 +993,9 @@ mod call_regressions {
         for (prior, last, error) in [
             (0, "plus $0 0 0", Some("invalid operand 1 on line 1")),
             (1, "plus %0 0 0", Some("invalid operand 1 on line 2")),
+            (1, "plus 0x: 0 0", Some("invalid operand 1 on line 2")),
+            (1, "plus 0xG 0 0", Some("invalid operand 1 on line 2")),
+            (1, "plus A 0 0", Some("invalid operand 1 on line 2")),
             (1, "plus 0 $ 0", Some("invalid operand 2 on line 2")),
             (1, "plus 0x 0 0", Some("invalid operand 1 on line 2")),
             (1, "plus $0x0 0 0", Some("invalid operand 1 on line 2")),
