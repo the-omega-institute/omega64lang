@@ -814,6 +814,20 @@ pub fn check_resolution(
                 assert(resolution(fs@, caller, start, h, l, outputs, views, raw, edge));
             }
         }
+        assert forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>,
+                outputs: Seq<u64>, views: Seq<Layout>, raw: u64|
+            selected_field(h, l, token, s) && row_storage(h, l, outputs, views)
+            && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
+            && crate::operand_prefix(s).0 == edge
+            && crate::number_outcome(s, crate::operand_prefix(s).1, crate::operand_prefix(s).2, Ok(raw))
+            implies #[trigger] resolution(fs@, caller, start, h, classified(l, token, s),
+                outputs, views, raw, edge)
+        by {
+            let ready = classified(l, token, s);
+            assert(row_prefix(h, ready, outputs, views, edge));
+            assert(ready[6] == op && ready[7] == machine_arity(op) && ready[9] == slot);
+            assert(resolution(fs@, caller, start, h, ready, outputs, views, raw, edge));
+        }
     }
     true
 }
