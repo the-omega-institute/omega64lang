@@ -926,6 +926,8 @@ mod call_regressions {
         for (text, start, end, stop, expected) in [
             ("", 0, 0, 0, vec![]),
             ("a\n\n", 2, 2, 2, vec![]),
+            ("x\n\x0bq", 2, 4, 4, vec!["\x0bq"]),
+            ("x\n\x0c#q", 2, 5, 3, vec![]),
             ("abc\n\tplus\u{c}12 $0 0#x\nraw", 4, 19, 17, vec!["plus", "12", "$0", "0"]),
             ("#plus 12 3 4", 0, 12, 0, vec![]),
             ("x y z 0 extra sixth", 0, 19, 13, vec!["x", "y", "z", "0", "extra"]),
