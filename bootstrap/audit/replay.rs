@@ -30,6 +30,12 @@ pub struct Stats {
     pub charged_cells: usize,
     #[cfg(test)]
     pub loop_visits: BTreeMap<usize, usize>,
+    #[cfg(test)]
+    watch_row: Option<usize>,
+    #[cfg(test)]
+    fields: Option<(u64, usize)>,
+    #[cfg(test)]
+    watched_rows: usize,
 }
 
 pub struct Run {
@@ -176,7 +182,7 @@ impl Interpreter<'_> {
         }
     }
 
-    // verus-boundary f62cde912f1eaf6d792ac218157ee2c56db9514dbc49c54b5aedc576c82e43d6 将已证子帧进入接到 Rust 调用和错误传播，统计已提交的扣费。
+    // verus-boundary ca55432c51f8c20887195eb5dc335117dfba8e798e101c7bd55f4b3027fd8310 将已证子帧进入接到 Rust 调用和错误传播，统计已提交的扣费。
     fn call(
         &mut self, caller: usize, callee: usize, parent: ReplayFrame,
         stack: &mut Vec<Word>, position: impl Fn(String) -> String,
@@ -192,10 +198,22 @@ impl Interpreter<'_> {
                 Fault::Stack => "argument stack or call limit exceeded".into(),
             })
         })?;
+        #[cfg(test)]
+        if self.stats.watch_row == Some(callee) {
+            let table = slots[0].value;
+            let limit = self.heap.buffers().len();
+            assert!(table > 0 && table < limit as u64);
+            assert_eq!(table as usize + 1 + self.heap.buffers()[table as usize].len(), limit);
+            let previous = self.stats.fields.replace((table, limit));
+            self.stats.watched_rows += 1;
+            let result = self.function(callee, &mut slots, child, stack);
+            self.stats.fields = previous;
+            return result;
+        }
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary 7e46171dcd9bc7658351b2bb2052a8c874d6d928a94c462bab2673f742393f27 文本和缓冲区、数值、显式 K5、其余数据步骤分别由已证入口执行。宿主累计计费并翻译诊断。
+    // verus-boundary e1fd1d184abf59186d4f0f826328af35429b2c4803ed03369c42b3cadd06d52e 文本和缓冲区、数值、显式 K5、其余数据步骤分别由已证入口执行。宿主累计计费并翻译诊断。
     fn step(
         &mut self,
         kind: Kind,
@@ -204,6 +222,12 @@ impl Interpreter<'_> {
         stack: &mut Vec<Word>,
     ) -> Result<()> {
         let mut left = self.fuel;
+        #[cfg(test)]
+        if let Some((table, limit)) = self.stats.fields {
+            if !omega64lang_core::front_guard::check_destination(kind, stack, prefix, table, limit) {
+                return Err(format!("write to fields [{table}, {limit}) by {kind:?}"));
+            }
+        }
         let result = match buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left) {
             Some(out) => out.map_err(|e| data_error(e, buffer_error)),
             None => if let Some(result) = self.trace.arithmetic(kind, stack, prefix, &mut left) {
@@ -1072,6 +1096,41 @@ mod call_regressions {
     }
 
     #[test]
+    fn front_field_guard_tracks_destinations_across_calls() {
+        use omega64lang_core::front_guard::check_destination;
+        for (op, take) in [(15, 3), (16, 2), (17, 2), (18, 2), (21, 2)] {
+            for dst in [4, 5, 6, 7] {
+                let mut stack = vec![literal(5); take + 1];
+                stack[1] = literal(dst);
+                assert_eq!(check_destination(Kind::Op(op), &stack, 1, 5, 7), dst == 4 || dst == 7);
+                assert!(check_destination(Kind::Op(op), &stack, 2, 5, 7));
+            }
+        }
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let row = front_id(&fs, "fn parse_row ");
+        let names = front_id(&fs, "fn op_names ");
+        for (from, to, op) in [
+            ("rows op push", "fields 2 get 0 fields 2 get 0 get put rows op push", 15),
+            ("err operand num", "fields 2 get operand num", 21),
+            ("err line on_line drop", "fields line on_line drop", 17),
+        ] {
+            let changed = COMPILER.replacen(from, to, 1);
+            let fs = source::parse(changed.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            let mut vm = interpreter(&fs, TICK_LIMIT);
+            vm.bytes = changed.as_bytes();
+            vm.stats.watch_row = Some(row);
+            let mut stack = vec![vm.allocate(b"plus 12 3 0").unwrap()];
+            let caller = fs.len()-1;
+            vm.call(caller, names, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            let err = vm.call(caller, parse, ROOT_FRAME, &mut stack, |e| e).unwrap_err();
+            assert!(err.contains("write to fields") && err.ends_with(&format!("by Op({op})")), "{err}");
+            assert_eq!(vm.stats.fields, None);
+        }
+    }
+
+    #[test]
     fn front_row_preserves_the_table_and_all_operand_bytes() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let parse = front_id(&fs, "fn parse ");
@@ -1079,11 +1138,12 @@ mod call_regressions {
         let fields = front_id(&fs, "fn fields_of ");
         let names = front_id(&fs, "fn op_names ");
         let index = front_id(&fs, "fn operation_index ");
-        for (text, error) in [
-            ("plus 12 3 0", None),
-            ("plus 12 $0 0", Some("invalid operand 2 on line 1")),
-            ("plus 12 3 1", Some("invalid operand 3 on line 1")),
-            ("plus 12 3 0 9", Some("extra operand 4 on line 1")),
+        for (text, fuel, error) in [
+            ("plus 12 3 0", TICK_LIMIT, None),
+            ("plus 12 3 0", 300, Some("tick limit exceeded")),
+            ("plus 12 $0 0", TICK_LIMIT, Some("invalid operand 2 on line 1")),
+            ("plus 12 3 1", TICK_LIMIT, Some("invalid operand 3 on line 1")),
+            ("plus 12 3 0 9", TICK_LIMIT, Some("extra operand 4 on line 1")),
         ] {
             let mut vm = interpreter(&fs, TICK_LIMIT);
             vm.bytes = COMPILER.as_bytes();
@@ -1102,10 +1162,18 @@ mod call_regressions {
             let after = vm.heap.buffers().len();
             let original = vm.heap.buffers()[first..after].to_vec();
             stack.extend([rows, names, index, literal(1)]);
+            vm.fuel = fuel;
+            vm.stats.watch_row = Some(row);
             let result = vm.call(parse, row, ROOT_FRAME, &mut stack, |e| e);
+            assert_eq!(vm.stats.watched_rows, 1);
+            assert_eq!(vm.stats.fields, None);
             assert_eq!(vm.heap.buffers()[first..after], original, "{text}");
             if let Some(expected) = error {
-                assert!(result.unwrap_err().ends_with(expected), "{text}");
+                let reason = result.unwrap_err();
+                assert!(reason.ends_with(expected), "{text}: {reason}");
+                if fuel < TICK_LIMIT {
+                    assert!(!vm.heap.buffers()[rows.value as usize].is_empty());
+                }
             } else {
                 result.unwrap();
                 assert_eq!(vm.heap.buffers()[rows.value as usize],
@@ -1118,6 +1186,7 @@ mod call_regressions {
     fn front_references_use_prior_values_views_and_row_bounds() {
         let functions = source::parse(COMPILER.as_bytes()).unwrap();
         let parse = front_id(&functions, "fn parse ");
+        let row = front_id(&functions, "fn parse_row ");
         let names = front_id(&functions, "fn op_names ");
         for (prior, last, error) in [
             (0, "plus $0 0 0", Some("invalid operand 1 on line 1")),
@@ -1136,11 +1205,14 @@ mod call_regressions {
         ] {
             let text = "plus 2 3 0\n".repeat(prior) + last;
             let mut vm = interpreter(&functions, TICK_LIMIT);
+            vm.stats.watch_row = Some(row);
             vm.bytes = COMPILER.as_bytes();
             let caller = functions.len() - 1;
             let mut stack = vec![vm.allocate(text.as_bytes()).unwrap()];
             vm.call(caller, names, ROOT_FRAME, &mut stack, |e| e).unwrap();
             let result = vm.call(caller, parse, ROOT_FRAME, &mut stack, |e| e);
+            assert_eq!(vm.stats.watched_rows, prior + last.lines().count());
+            assert_eq!(vm.stats.fields, None);
             if let Some(expected) = error {
                 let actual = result.expect_err(last);
                 assert!(actual.ends_with(expected), "{last}: {actual}");

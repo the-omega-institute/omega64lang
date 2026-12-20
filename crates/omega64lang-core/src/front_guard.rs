@@ -1,7 +1,7 @@
 //! Bind the decoded operand-resolution path in parse_row to the graph
 //! specification and check its read-only scalar helpers symbolically.
 use crate::audit_rules::word_binary;
-use crate::control::Local;
+use crate::control::{Local, ReplayWord};
 use crate::procedure::{Function, Kind, VALUE_LIMIT};
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
@@ -495,7 +495,6 @@ pub fn check_call(
 verus! {
 use crate::business_graph::{operand, operand_view, reference_at, resolves, ViewProblem};
 use crate::buffer_rules::ReplayHeap;
-use crate::control::ReplayWord;
 use crate::procedure::Instruction;
 use crate::Layout;
 
@@ -2312,7 +2311,7 @@ pub proof fn source_fields(
     requires field_sites(fs, parse, line, fields, row),
         front_execution(fs, line, fields, s, p, src, t, before, run),
         frame.len() == 8, frame[0] == src, frame[3] == p,
-    ensures scan_cost(s, p, before, run), ({
+    ensures t == before.words().len(), scan_cost(s, p, before, run), ({
         let h = run.heap.last();
         &&& run.log.len() <= 5 && h.valid() && t <= usize::MAX && h.handle(t as usize)
         &&& h.words()[t as int]@.len() == run.log.len()
@@ -2679,6 +2678,7 @@ spec fn prefix_ok(c: Seq<Instruction>, s: Seq<u8>, p: int, src: u64, t: u64, bef
     let cursor = cursor_at(p, run.log, n);
     let end = content_limit(s, p);
     let bytes = run.bytes(n);
+    &&& t == before.words().len()
     &&& field_table(h, src, t, s, p, end, n)
     &&& p <= cursor <= end && n <= bytes <= cursor-p
     &&& n > 0 ==> cursor == field_at(s, p, end, (n-1) as nat).1
@@ -2847,16 +2847,16 @@ verus! {
 /// Fields occupy handles from the new table through the last slice.
 /// Later allocations are unrestricted. Edits must target another buffer,
 /// including when a failing append retains only part of its input.
-pub open spec fn outside_fields(kind: Kind, stack: Seq<ReplayWord>, table: u64, limit: nat) -> bool {
+pub open spec fn outside_fields(kind: Kind, stack: Seq<ReplayWord>, base: usize, table: u64, limit: nat) -> bool {
     let n = stack.len();
     match kind {
-        Kind::Op(15) => n < 3 || stack[n-3].value < table || limit <= stack[n-3].value,
-        Kind::Op(16 | 17 | 18 | 21) => n < 2 || stack[n-2].value < table || limit <= stack[n-2].value,
+        Kind::Op(15) => n < base+3 || stack[n-3].value < table || limit <= stack[n-3].value,
+        Kind::Op(16 | 17 | 18 | 21) => n < base+2 || stack[n-2].value < table || limit <= stack[n-2].value,
         _ => true,
     }
 }
 
-spec fn retains(h: &ReplayHeap, next: &ReplayHeap, table: u64, limit: nat) -> bool {
+pub open spec fn retains(h: &ReplayHeap, next: &ReplayHeap, table: u64, limit: nat) -> bool {
     &&& h.words().len() <= next.words().len()
     &&& forall |j:int| table <= j < limit ==> #[trigger] next.words()[j] == h.words()[j]
 }
@@ -2908,7 +2908,7 @@ proof fn keep_transition(kind: Kind, bytes: Seq<u8>, h: &ReplayHeap, next: &Repl
     out: Result<(), crate::procedure::DataFault<crate::procedure::BufferFault>>,
     table: u64, limit: nat)
     requires limit <= h.words().len(), crate::procedure::buffer_kind(kind),
-        outside_fields(kind, stack, table, limit),
+        outside_fields(kind, stack, base, table, limit),
         buffer_transition(kind, bytes, h, next, base, stack, post, fuel, left, out),
     ensures retains(h, next, table, limit),
 {
@@ -2941,7 +2941,7 @@ pub open spec fn field_action(h: &ReplayHeap, next: &ReplayHeap, table: u64, lim
     exists |kind: Kind, bytes: Seq<u8>, base: usize, stack: Seq<ReplayWord>,
         post: Seq<ReplayWord>, fuel: usize, left: usize, out| {
         &&& crate::procedure::buffer_kind(kind)
-        &&& outside_fields(kind, stack, table, limit)
+        &&& outside_fields(kind, stack, base, table, limit)
         &&& #[trigger] buffer_transition(kind, bytes, h, next, base, stack, post, fuel, left, out)
     }
 }
@@ -2964,13 +2964,66 @@ pub proof fn preserve_fields(path: Seq<ReplayHeap>, table: u64, n: nat)
             choose |kind: Kind, bytes: Seq<u8>, base: usize, stack: Seq<ReplayWord>,
                 post: Seq<ReplayWord>, fuel: usize, left: usize, out| {
                 &&& crate::procedure::buffer_kind(kind)
-                &&& outside_fields(kind, stack, table, limit)
+                &&& outside_fields(kind, stack, base, table, limit)
                 &&& #[trigger] buffer_transition(kind, bytes, h, next, base, stack, post, fuel, left, out)
             };
         keep_transition(kind, bytes, h, next, base, stack, post, fuel, left, out, table, limit);
         assert forall |j:int| table <= j < limit implies
             #[trigger] next.words()[j] == path[0].words()[j]
         by { assert(h.words()[j] == path[0].words()[j]); }
+    }
+}
+}
+
+/// Inspect the destination before the VM consumes its arguments. A store of
+/// the previous value is still a store. A short stack cannot perform a write.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == outside_fields(kind, stack@, base, table, limit as nat),
+))]
+pub fn check_destination(kind: Kind, stack: &[ReplayWord], base: usize, table: u64, limit: usize) -> bool {
+    let take = match kind {
+        Kind::Op(15) => 3usize,
+        Kind::Op(16 | 17 | 18 | 21) => 2usize,
+        _ => return true,
+    };
+    if stack.len() < take || stack.len() - take < base { return true; }
+    let dst = stack[stack.len() - take].value;
+    dst < table || dst >= limit as u64
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Extend the history from the pre-dispatch destination check and the
+/// actual buffer_step postcondition. Delegation leaves the history alone.
+pub proof fn record_buffer_step(
+    path: Seq<ReplayHeap>, table: u64, kind: Kind, bytes: Seq<u8>, next: &ReplayHeap,
+    base: usize, stack: Seq<ReplayWord>, post: Seq<ReplayWord>, fuel: usize, left: usize,
+    result: Option<Result<(), crate::procedure::DataFault<crate::procedure::BufferFault>>>,
+)
+    requires field_history(path, table), next.valid(),
+        outside_fields(kind, stack, base, table, path[0].words().len()),
+        result.is_some() == crate::procedure::buffer_kind(kind),
+        result.is_none() ==> *next == path.last(),
+        result.is_some() ==> buffer_transition(kind, bytes, &path.last(), next,
+            base, stack, post, fuel, left, result.unwrap()),
+    ensures field_history(if result.is_some() { path.push(*next) } else { path }, table),
+        retains(&path[0], next, table, path[0].words().len()),
+{
+    let last = (path.len() - 1) as int;
+    if let Some(out) = result {
+        let limit = path[0].words().len();
+        assert(field_action(&path[last], next, table, limit));
+        let p = path.push(*next);
+        assert forall |i:int| 0 <= i < p.len()-1 implies #[trigger] field_action(
+            &p[i], &p[i+1], table, p[0].words().len()) by {
+            if i < last {
+                assert(field_action(&path[i], &path[i+1], table, limit));
+            }
+        }
+        assert(field_history(p, table));
+        preserve_fields(p, table, path.len());
+    } else {
+        preserve_fields(path, table, last as nat);
     }
 }
 }
