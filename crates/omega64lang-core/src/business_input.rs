@@ -27,7 +27,7 @@ pub enum InputError {
 }
 
 #[derive(Clone, Copy)]
-enum Scan {
+pub(crate) enum Scan {
     Line,
     Content,
     Blank,
@@ -102,7 +102,7 @@ proof fn later_mnemonic(k: int)
     if k == 32 { reveal_strlit("mulq"); spelling(NAMES@[32]); }
 }
 
-spec fn continues(b: u8, mode: Scan) -> bool {
+pub(crate) open spec fn continues(b: u8, mode: Scan) -> bool {
     let blank = b == 9 || b == 12 || b == 13 || b == 32;
     match mode {
         Scan::Line => b != 10,
@@ -113,14 +113,14 @@ spec fn continues(b: u8, mode: Scan) -> bool {
 }
 
 /// First byte that is outside this run, or the exclusive end.
-spec fn stop(s: Seq<u8>, p: int, end: int, mode: Scan) -> int
+pub(crate) open spec fn stop(s: Seq<u8>, p: int, end: int, mode: Scan) -> int
     decreases end - p,
 {
     if p >= end || !continues(s[p], mode) { p }
     else { stop(s, p + 1, end, mode) }
 }
 
-spec fn field(s: Seq<u8>, p: int, end: int) -> (int, int) {
+pub(crate) open spec fn field(s: Seq<u8>, p: int, end: int) -> (int, int) {
     let a = stop(s, p, end, Scan::Blank);
     (a, stop(s, a, end, Scan::Word))
 }

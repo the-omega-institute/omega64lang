@@ -835,7 +835,7 @@ fn check_slot_path(
 #[cfg(verus_keep_ghost)]
 verus! {
 /// The selected field exists and its buffer holds the given nonempty
-/// token. Producing that field from source bytes is a separate obligation.
+/// token. source_operand derives this from a successful source scan.
 pub open spec fn selected_field(h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>) -> bool {
     &&& h.valid() && l.len() == 24 && l[9] < 3 && l[10] == l[9] + 1
     &&& l[0] <= usize::MAX && h.handle(l[0] as usize)
@@ -1581,4 +1581,836 @@ pub fn check_resolution(
         k += 1;
     }
     true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+use crate::business_input::{Scan, field, stop};
+
+/// Receiver order up to the fifth field. The fifth lets parse_row reject
+/// an extra argument even if the rest of the line is never tokenized.
+pub(crate) open spec fn field_at(s: Seq<u8>, p: int, end: int, k: nat) -> (int, int)
+    decreases k,
+{
+    if k == 0 { field(s, p, end) }
+    else { field(s, field_at(s, p, end, (k-1) as nat).1, end) }
+}
+
+pub(crate) open spec fn field_table(
+    h: &ReplayHeap, src: u64, table: u64, s: Seq<u8>, p: int, end: int, n: nat,
+) -> bool {
+    &&& token_bytes(h, src, s) && src < table <= usize::MAX && h.handle(table as usize)
+    &&& 0 <= p <= end <= s.len() && n <= 5
+    &&& h.words()[table as int]@.len() == n
+    &&& forall |j: int| 0 <= j < n ==> {
+        let token = #[trigger] h.words()[table as int]@[j];
+        let (a, b) = field_at(s, p, end, j as nat);
+        &&& table < token && p <= a < b <= end
+        &&& token_bytes(h, token, s.subrange(a, b))
+    }
+}
+
+spec fn arg(x: u64) -> ReplayWord { ReplayWord { value: x, origin: None } }
+
+/// Argument order and results at the actual slice and push sites.
+spec fn appended_field(
+    c: Seq<Instruction>, l: Seq<u64>, h: &ReplayHeap, copy: &ReplayHeap,
+    next: &ReplayHeap, token: u64,
+) -> bool {
+    let count = (l[1] - l[6]) as u64;
+    &&& slice_args(c, l)
+    &&& crate::procedure::buffer_effect(c[72].kind, seq![], h, copy,
+        seq![arg(l[0]), arg(l[6]), arg(count)], crate::procedure::returned(token))
+    &&& crate::procedure::buffer_effect(c[73].kind, seq![], copy, next,
+        seq![arg(l[4]), arg(token)], Ok(None))
+}
+
+spec fn table_exit(c: Seq<Instruction>, l: Seq<u64>, h: &ReplayHeap, n: u64) -> bool {
+    &&& read(c, 74, l, l[4]) && c[75].kind == Kind::Op(13)
+    &&& crate::procedure::buffer_effect(c[75].kind, seq![], h, h, seq![arg(l[4])],
+        crate::procedure::returned(n))
+    &&& read(c, 76, l, 5) && binary_at(c, 77, n, 5, (n == 5) as u64)
+    &&& branch(c, 78, n == 5, if n == 5 { 79int } else { 81int })
+    &&& c[79].kind == Kind::Break(83) && c[81].kind == Kind::End(None)
+    &&& c[82].kind == Kind::End(Some(2)) && read(c, 83, l, l[4]) && c[84].kind == Kind::Finish
+}
+
+proof fn kept_token(h: &ReplayHeap, copy: &ReplayHeap, next: &ReplayHeap, table: u64,
+    t: u64, bytes: Seq<u8>)
+    requires token_bytes(h, t, bytes), next.valid(), t != table, table <= usize::MAX,
+        copy.words().len() == h.words().len() + 1,
+        copy.words()[t as int] == h.words()[t as int],
+        next.words().len() == copy.words().len(),
+        next.words()[t as int] == copy.words()[t as int],
+    ensures token_bytes(next, t, bytes),
+{}
+
+proof fn extend_table(
+    h: &ReplayHeap, copy: &ReplayHeap, next: &ReplayHeap, l: Seq<u64>,
+    s: Seq<u8>, p: int, end: int, n: nat, token: u64, c: Seq<Instruction>,
+)
+    requires l.len() == 7, field_table(h, l[0], l[4], s, p, end, n), n < 5,
+        field_at(s, p, end, n) == (l[6] as int, l[1] as int),
+        p <= l[6] < l[1] <= end, copy.valid(), next.valid(),
+        appended_field(c, l, h, copy, next, token),
+    ensures field_table(next, l[0], l[4], s, p, end, n+1),
+{
+    let src = l[0];
+    let table = l[4];
+    let a = l[6] as int;
+    let b = l[1] as int;
+    let count = (b-a) as u64;
+    let r = choose |r| #[trigger] crate::procedure::issued(r) == crate::procedure::returned(token)
+        && h.slice_effect(copy, src as usize, l[6], count, r);
+    assert(r is Ok);
+    assert(token == h.words().len());
+    assert(h.added(copy, h.words()[src as int]@.subrange(a, b)));
+    assert(copy.words()[table as int] == h.words()[table as int]);
+    assert(copy.edited(next, table as usize, h.words()[table as int]@.push(token)));
+    assert(next.handle(table as usize));
+    assert(next.words()[table as int]@.len() == n+1);
+    kept_token(h, copy, next, table, src, s);
+    assert(token_bytes(next, l[0], s));
+    assert(next.words()[token as int] == copy.words()[token as int]);
+    assert forall |i: int| 0 <= i < b-a implies
+        next.words()[token as int]@[i] == (#[trigger] s.subrange(a, b)[i]) as u64
+    by { assert(h.words()[src as int]@[a+i] == s[a+i] as u64); }
+    assert(token_bytes(next, token, s.subrange(a, b)));
+    assert forall |j: int| 0 <= j < n+1 implies {
+        let t = #[trigger] next.words()[table as int]@[j];
+        let (x, y) = field_at(s, p, end, j as nat);
+        &&& table < t && p <= x < y <= end
+        &&& token_bytes(next, t, s.subrange(x, y))
+    } by {
+        if j < n {
+            let t = h.words()[table as int]@[j];
+            let (x, y) = field_at(s, p, end, j as nat);
+            assert(table < t && token_bytes(h, t, s.subrange(x, y)));
+            kept_token(h, copy, next, table, t, s.subrange(x, y));
+            assert(next.words()[table as int]@[j] == t);
+        } else {
+            assert(next.words()[table as int]@[j] == token);
+        }
+    }
+    assert(field_table(next, src, table, s, p, end, n+1));
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// A cursor can stop without reading a byte at EOF. Otherwise it reads
+/// the actual buffer, returns on LF and advances by one on every other byte.
+spec fn line_step(
+    c: Seq<Instruction>, h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>,
+) -> bool {
+    let i = l[1];
+    let eof = i == s.len();
+    &&& length_test(c, 1, h, l, s.len() as u64, eof)
+    &&& branch(c, 5, eof, if eof { 6int } else { 8int })
+    &&& c[6].kind == Kind::Break(21) && read(c, 21, l, i) && c[22].kind == Kind::Finish
+    &&& !eof ==> {
+        let b = s[i as int];
+        let lf = !crate::business_input::continues(b, Scan::Line);
+        &&& read(c, 8, l, l[0]) && read(c, 9, l, i) && get_word(c, 10, h, l[0], i, b as u64)
+        &&& read(c, 11, l, 10) && binary_at(c, 12, b as u64, 10, lf as u64)
+        &&& branch(c, 13, lf, if lf { 14int } else { 16int }) && c[14].kind == Kind::Break(21)
+        &&& !lf ==> advance(c, 16, l) && c[20].kind == Kind::End(Some(0))
+    }
+}
+
+spec fn advance(c: Seq<Instruction>, pc: int, l: Seq<u64>) -> bool {
+    let next = (l[1]+1) as u64;
+    &&& read(c, pc, l, l[1]) && read(c, pc+1, l, 1)
+    &&& binary_at(c, pc+2, l[1], 1, next) && write(c, pc+3, l, next, l.update(1, next))
+}
+
+spec fn line_steps(c: Seq<Instruction>) -> bool {
+    &&& c.len() == 23 && c[0].kind == Kind::Loop
+    &&& forall |h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>|
+        l.len() == 2 && token_bytes(h, l[0], s) && l[1] <= s.len()
+        ==> #[trigger] line_step(c, h, l, s)
+}
+
+spec fn whitespace(b: u64) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+spec fn space_value(fs: Seq<Function>, id: usize, b: u64) -> bool {
+    frame_result(fs, id, 0, seq![b], seq![], whitespace(b) as u64, PATH_LIMIT as nat)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> id < fs@.len() && fs@[id as int].args == 2 && fs@[id as int].slots == 2
+        && line_steps(fs@[id as int].code@),
+))]
+fn check_line(fs: &[Function], id: usize) -> bool {
+    use Local::{Get, Push, Set};
+    if id >= fs.len() || fs[id].args != 2 || fs[id].slots != 2 { return false; }
+    let c = &fs[id].code;
+    if c.len() != 23 || !matches!(c[0].kind, Kind::Loop)
+        || !matches!(c[1].kind, Kind::Local(Get(1)))
+        || !matches!(c[2].kind, Kind::Local(Get(0)))
+        || !matches!(c[3].kind, Kind::Op(13))
+        || !matches!(c[4].kind, Kind::Op(10))
+        || !matches!(c[5].kind, Kind::If(8))
+        || !matches!(c[6].kind, Kind::Break(21))
+        || !matches!(c[8].kind, Kind::Local(Get(0)))
+        || !matches!(c[9].kind, Kind::Local(Get(1)))
+        || !matches!(c[10].kind, Kind::Op(14))
+        || !matches!(c[11].kind, Kind::Local(Push(10)))
+        || !matches!(c[12].kind, Kind::Op(10))
+        || !matches!(c[13].kind, Kind::If(16))
+        || !matches!(c[14].kind, Kind::Break(21))
+        || !matches!(c[16].kind, Kind::Local(Get(1)))
+        || !matches!(c[17].kind, Kind::Local(Push(1)))
+        || !matches!(c[18].kind, Kind::Op(0))
+        || !matches!(c[19].kind, Kind::Local(Set(1)))
+        || !matches!(c[20].kind, Kind::End(Some(0)))
+        || !matches!(c[21].kind, Kind::Local(Get(1)))
+        || !matches!(c[22].kind, Kind::Finish)
+    { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        single_pop();
+        assert forall |h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>|
+            l.len() == 2 && token_bytes(h, l[0], s) && l[1] <= s.len()
+            implies #[trigger] line_step(c@, h, l, s)
+        by {
+            let i = l[1];
+            if i < s.len() {
+                assert(get_word(c@, 10, h, l[0], i, s[i as int] as u64));
+                assert(advance(c@, 16, l));
+            }
+        }
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> forall |b: u64| b < 256 ==> #[trigger] space_value(fs@, id, b),
+))]
+fn check_space(fs: &[Function], id: usize) -> bool {
+    let mut b = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant b <= 256, forall |x: u64| x < b ==> #[trigger] space_value(fs@, id, x),
+        decreases 256 - b,
+    ))]
+    while b < 256 {
+        let input = [known(b)];
+        let Some(d) = run(fs, id, 0, &input, Vec::new(), PATH_LIMIT) else { return false; };
+        if d.symbolic || d.bits != matches!(b, 32 | 9 | 10 | 13) as u64 { return false; }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(frame_result(fs@, id, 0, values(input@, 64), values(seq![], 64),
+                d.at(64), PATH_LIMIT as nat));
+            assert(ext_equal(values(input@, 64), seq![b]));
+            assert(ext_equal(values(seq![], 64), seq![]));
+            assert(space_value(fs@, id, b));
+        }
+        b += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn read_test(c: Seq<Instruction>, pc: int, h: &ReplayHeap, l: Seq<u64>,
+    b: u64, done: bool, exit: usize) -> bool {
+    &&& read(c, pc, l, l[1]) && read(c, pc+1, l, l[2])
+    &&& binary_at(c, pc+2, l[1], l[2], done as u64)
+    &&& branch(c, pc+3, done, if done { pc+4 } else { pc+6 })
+    &&& c[pc+4].kind == Kind::Break(exit)
+    &&& !done ==> {
+        &&& read(c, pc+6, l, l[0]) && read(c, pc+7, l, l[1])
+        &&& get_word(c, pc+8, h, l[0], l[1], b)
+        &&& write(c, pc+9, l, b, l.update(5, b))
+    }
+}
+
+spec fn comment(c: Seq<Instruction>, pc: int, l: Seq<u64>, b: u64) -> bool {
+    let hash = (b == 35) as u64;
+    &&& read(c, pc, l, b) && read(c, pc+1, l, 35)
+    &&& binary_at(c, pc+2, b, 35, hash) && read(c, pc+3, l, 1)
+    &&& binary_at(c, pc+4, hash, 1, hash)
+}
+
+spec fn blank_test(fs: Seq<Function>, c: Seq<Instruction>, pc: int, l: Seq<u64>, b: u64) -> bool {
+    &&& read(c, pc, l, b)
+    &&& match c[pc+1].kind {
+        Kind::Call(child) => space_value(fs, child, b),
+        _ => false,
+    }
+    &&& read(c, pc+2, l, b) && read(c, pc+3, l, 12)
+    &&& binary_at(c, pc+4, b, 12, (b == 12) as u64)
+    &&& binary_at(c, pc+5, whitespace(b) as u64, (b == 12) as u64,
+        (whitespace(b) || b == 12) as u64)
+}
+
+spec fn scan_frame(h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>) -> bool {
+    &&& l.len() == 7 && token_bytes(h, l[0], s) && l[1] <= l[2] <= s.len() && l[3] == 1
+}
+
+spec fn scan_test(fs: Seq<Function>, id: usize, h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>) -> bool {
+    let c = fs[id as int].code@;
+    let i = l[1];
+    let done = i == l[2];
+    let b = if done { 0u64 } else { s[i as int] as u64 };
+    let hash = b == 35;
+    let blank = whitespace(b) || b == 12;
+    let after = l.update(5, b);
+    &&& read_test(c, 3, h, l, b, done, 83) && read_test(c, 36, h, l, b, done, 66)
+    &&& !done ==> {
+        &&& comment(c, 13, after, b) && branch(c, 18, hash, if hash { 19int } else { 21int })
+        &&& c[19].kind == Kind::Break(83)
+        &&& blank_test(fs, c, 21, after, b)
+        &&& branch(c, 27, blank, if blank { 28int } else { 33int })
+        &&& advance(c, 28, after) && c[32].kind == Kind::Else(82)
+        &&& read(c, 33, after, i) && write(c, 34, after, i, after.update(6, i))
+        &&& c[35].kind == Kind::Loop && blank_test(fs, c, 46, after, b)
+        &&& comment(c, 52, after, b)
+        &&& binary_at(c, 57, blank as u64, hash as u64, (blank || hash) as u64)
+        &&& branch(c, 58, blank || hash, if blank || hash { 59int } else { 61int })
+        &&& c[59].kind == Kind::Break(66) && advance(c, 61, after)
+        &&& c[65].kind == Kind::End(Some(35))
+    }
+}
+
+spec fn scan_steps(fs: Seq<Function>, id: usize) -> bool {
+    &&& id < fs.len() && fs[id as int].args == 4 && fs[id as int].slots == 7
+    &&& fs[id as int].code@.len() == 85
+    &&& forall |h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>|
+        scan_frame(h, l, s) ==> #[trigger] scan_test(fs, id, h, l, s)
+}
+
+proof fn mask_facts(b: u64)
+    ensures ((b == 35) as u64 & 1u64) == (b == 35) as u64,
+        (whitespace(b) as u64 | (b == 12) as u64) == (whitespace(b) || b == 12) as u64,
+        ((whitespace(b) || b == 12) as u64 | (b == 35) as u64)
+            == (whitespace(b) || b == 12 || b == 35) as u64,
+{
+    assert((0u64 & 1u64) == 0u64 && (1u64 & 1u64) == 1u64
+        && (0u64 | 0u64) == 0u64 && (0u64 | 1u64) == 1u64
+        && (1u64 | 0u64) == 1u64 && (1u64 | 1u64) == 1u64) by (compute);
+    if whitespace(b) {} else if b == 12 {} else if b == 35 {}
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> scan_steps(fs@, id)))]
+fn check_scans(fs: &[Function], id: usize) -> bool {
+    use Local::{Get, Push, Set};
+    if id >= fs.len() || fs[id].args != 4 || fs[id].slots != 7 { return false; }
+    let c = &fs[id].code;
+    if c.len() != 85 { return false; }
+    let Kind::Call(space) = c[22].kind else { return false; };
+    if space >= id || !check_space(fs, space)
+        || !matches!(c[3].kind, Kind::Local(Get(1)))
+        || !matches!(c[4].kind, Kind::Local(Get(2)))
+        || !matches!(c[5].kind, Kind::Op(10))
+        || !matches!(c[6].kind, Kind::If(9))
+        || !matches!(c[7].kind, Kind::Break(83))
+        || !matches!(c[8].kind, Kind::End(None))
+        || !matches!(c[9].kind, Kind::Local(Get(0)))
+        || !matches!(c[10].kind, Kind::Local(Get(1)))
+        || !matches!(c[11].kind, Kind::Op(14))
+        || !matches!(c[12].kind, Kind::Local(Set(5)))
+        || !matches!(c[13].kind, Kind::Local(Get(5)))
+        || !matches!(c[14].kind, Kind::Local(Push(35)))
+        || !matches!(c[15].kind, Kind::Op(10))
+        || !matches!(c[16].kind, Kind::Local(Get(3)))
+        || !matches!(c[17].kind, Kind::Op(7))
+        || !matches!(c[18].kind, Kind::If(21))
+        || !matches!(c[19].kind, Kind::Break(83))
+        || !matches!(c[20].kind, Kind::End(None))
+        || !matches!(c[21].kind, Kind::Local(Get(5)))
+        || !matches!(c[23].kind, Kind::Local(Get(5)))
+        || !matches!(c[24].kind, Kind::Local(Push(12)))
+        || !matches!(c[25].kind, Kind::Op(10))
+        || !matches!(c[26].kind, Kind::Op(8))
+        || !matches!(c[27].kind, Kind::If(33))
+        || !matches!(c[28].kind, Kind::Local(Get(1)))
+        || !matches!(c[29].kind, Kind::Local(Push(1)))
+        || !matches!(c[30].kind, Kind::Op(0))
+        || !matches!(c[31].kind, Kind::Local(Set(1)))
+        || !matches!(c[32].kind, Kind::Else(82))
+        || !matches!(c[33].kind, Kind::Local(Get(1)))
+        || !matches!(c[34].kind, Kind::Local(Set(6)))
+        || !matches!(c[35].kind, Kind::Loop)
+        || !matches!(c[36].kind, Kind::Local(Get(1)))
+        || !matches!(c[37].kind, Kind::Local(Get(2)))
+        || !matches!(c[38].kind, Kind::Op(10))
+        || !matches!(c[39].kind, Kind::If(42))
+        || !matches!(c[40].kind, Kind::Break(66))
+        || !matches!(c[41].kind, Kind::End(None))
+        || !matches!(c[42].kind, Kind::Local(Get(0)))
+        || !matches!(c[43].kind, Kind::Local(Get(1)))
+        || !matches!(c[44].kind, Kind::Op(14))
+        || !matches!(c[45].kind, Kind::Local(Set(5)))
+        || !matches!(c[46].kind, Kind::Local(Get(5)))
+        || !matches!(c[47].kind, Kind::Call(k) if k == space)
+        || !matches!(c[48].kind, Kind::Local(Get(5)))
+        || !matches!(c[49].kind, Kind::Local(Push(12)))
+        || !matches!(c[50].kind, Kind::Op(10))
+        || !matches!(c[51].kind, Kind::Op(8))
+        || !matches!(c[52].kind, Kind::Local(Get(5)))
+        || !matches!(c[53].kind, Kind::Local(Push(35)))
+        || !matches!(c[54].kind, Kind::Op(10))
+        || !matches!(c[55].kind, Kind::Local(Get(3)))
+        || !matches!(c[56].kind, Kind::Op(7))
+        || !matches!(c[57].kind, Kind::Op(8))
+        || !matches!(c[58].kind, Kind::If(61))
+        || !matches!(c[59].kind, Kind::Break(66))
+        || !matches!(c[60].kind, Kind::End(None))
+        || !matches!(c[61].kind, Kind::Local(Get(1)))
+        || !matches!(c[62].kind, Kind::Local(Push(1)))
+        || !matches!(c[63].kind, Kind::Op(0))
+        || !matches!(c[64].kind, Kind::Local(Set(1)))
+        || !matches!(c[65].kind, Kind::End(Some(35)))
+    { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        single_pop();
+        assert forall |h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>|
+            scan_frame(h, l, s) implies #[trigger] scan_test(fs@, id, h, l, s)
+        by {
+            let i = l[1];
+            let done = i == l[2];
+            let b = if done { 0u64 } else { s[i as int] as u64 };
+            let after = l.update(5, b);
+            if !done {
+                assert(get_word(c@, 11, h, l[0], i, b));
+                assert(get_word(c@, 44, h, l[0], i, b));
+                assert(write(c@, 12, l, b, after) && write(c@, 45, l, b, after));
+                mask_facts(b);
+                assert(space_value(fs@, space, b));
+                assert(comment(c@, 13, after, b) && comment(c@, 52, after, b));
+                assert(blank_test(fs@, c@, 21, after, b) && blank_test(fs@, c@, 46, after, b));
+                assert(advance(c@, 28, after) && advance(c@, 61, after));
+            }
+            assert(read_test(c@, 3, h, l, b, done, 83));
+            assert(read_test(c@, 36, h, l, b, done, 66));
+        }
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn extent(s: Seq<u8>, p: int, end: int, mode: Scan)
+    requires 0 <= p <= end <= s.len(),
+    ensures ({
+        let q = stop(s, p, end, mode);
+        &&& p <= q <= end
+        &&& q < end ==> !crate::business_input::continues(s[q], mode)
+        &&& forall |i: int| p <= i < q ==> crate::business_input::continues(#[trigger] s[i], mode)
+    }),
+    decreases end-p,
+{
+    if p < end && crate::business_input::continues(s[p], mode) {
+        extent(s, p+1, end, mode);
+    }
+}
+
+/// The decoded loop reads exactly the receiver's line, including its
+/// terminating LF when present. The first EOF test entails no byte read.
+spec fn line_run(c: Seq<Instruction>, h: &ReplayHeap, src: u64, s: Seq<u8>, p: int, lf: int) -> bool {
+    &&& p <= lf <= s.len()
+    &&& forall |i:int| p <= i <= lf ==> {
+        &&& line_step(c, h, seq![src, i as u64], s)
+        &&& (i == s.len() || (#[trigger] s[i]) == 10) == (i == lf)
+    }
+}
+
+proof fn scan_line(c: Seq<Instruction>, h: &ReplayHeap, src: u64, s: Seq<u8>, p: int)
+    requires token_bytes(h, src, s), 0 <= p <= s.len(), line_steps(c),
+    ensures line_run(c, h, src, s, p, stop(s, p, s.len() as int, Scan::Line)),
+{
+    extent(s, p, s.len() as int, Scan::Line);
+    let lf = stop(s, p, s.len() as int, Scan::Line);
+    assert forall |i:int| p <= i <= lf implies {
+        &&& line_step(c, h, seq![src, i as u64], s)
+        &&& (i == s.len() || (#[trigger] s[i]) == 10) == (i == lf)
+    } by {
+        assert(seq![src, i as u64][1] == i);
+        assert(line_step(c, h, seq![src, i as u64], s));
+    }
+}
+
+spec fn separator(s: Seq<u8>, i: int) -> bool {
+    whitespace(s[i] as u64) || s[i] == 12
+}
+
+/// Outer loop tests the comment before the space call. Inner loop
+/// combines the two predicates. Both stop before dereferencing lf.
+spec fn field_run(s: Seq<u8>, p: int, lf: int, cursor: int, end: int, a: int, b: int) -> bool {
+    &&& p <= cursor <= a <= b <= end <= lf <= s.len()
+    &&& forall |i:int| cursor <= i <= a ==> {
+        &&& (i == lf || (#[trigger] s[i]) == 35) == (i == end)
+        &&& i < end ==> separator(s, i) == (i < a)
+    }
+    &&& (a == b) == (a == end)
+    &&& a < b ==> forall |i:int| a <= i <= b ==>
+        (i == lf || (#[trigger] s[i]) == 35 || separator(s, i)) == (i == b)
+}
+
+proof fn scan_field(s: Seq<u8>, p: int, cursor: int, lf: int, end: int)
+    requires 0 <= p <= cursor <= end, p <= s.len(),
+        lf == stop(s, p, s.len() as int, Scan::Line), end == stop(s, p, lf, Scan::Content),
+    ensures field_run(s, p, lf, cursor, end, field(s, cursor, end).0, field(s, cursor, end).1),
+{
+    extent(s, p, s.len() as int, Scan::Line);
+    extent(s, p, lf, Scan::Content);
+    let (a, b) = field(s, cursor, end);
+    extent(s, cursor, end, Scan::Blank);
+    extent(s, a, end, Scan::Word);
+    assert forall |i:int| cursor <= i <= a implies {
+        &&& (i == lf || (#[trigger] s[i]) == 35) == (i == end)
+        &&& i < end ==> separator(s, i) == (i < a)
+    } by { if i < end { assert(s[i] != 10); } }
+    if a < end {
+        assert(crate::business_input::continues(s[a], Scan::Word));
+        assert(a < b);
+    }
+    assert forall |i:int| a <= i <= b implies
+        (i == lf || (#[trigger] s[i]) == 35 || separator(s, i)) == (i == b)
+    by { if i < end { assert(s[i] != 10); } }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Observations at the two scan loops. These are the VM stop conditions,
+/// independent of the receiver's recursive field specification.
+spec fn stops_at(s: Seq<u8>, i: int, lf: int) -> bool {
+    i == lf || s[i] == 35
+}
+
+spec fn observed(s: Seq<u8>, i: int, lf: int, start: int, last: int) -> bool {
+    &&& 0 <= i <= start <= last <= lf <= s.len()
+    &&& forall |j: int| i <= j < start ==> j < lf && (#[trigger] s[j]) != 35 && separator(s, j)
+    &&& if start == last { stops_at(s, start, lf) }
+        else {
+            &&& forall |j: int| start <= j < last ==> j < lf && (#[trigger] s[j]) != 35 && !separator(s, j)
+            &&& stops_at(s, last, lf) || separator(s, last)
+        }
+}
+
+proof fn same_range(s: Seq<u8>, p: int, cursor: int, lf: int, end: int, start: int, last: int)
+    requires 0 <= p <= cursor <= end, p <= s.len(),
+        lf == stop(s, p, s.len() as int, Scan::Line), end == stop(s, p, lf, Scan::Content),
+        observed(s, cursor, lf, start, last),
+    ensures (start, last) == field(s, cursor, end), last <= end,
+{
+    scan_field(s, p, cursor, lf, end);
+    let (a, b) = field(s, cursor, end);
+    if start < a {
+        assert(s[start] != 35 && separator(s, start));
+    }
+    if a < start {
+        assert(s[a] != 35);
+        assert(separator(s, a));
+    }
+    assert(a == start);
+    if b < last {
+        assert(s[b] != 35);
+        assert(!separator(s, b));
+    }
+    if last < b {
+        assert(s[last] != 35 && !separator(s, last));
+    }
+}
+
+spec fn table_sites(c: Seq<Instruction>) -> bool {
+    &&& c[0].kind == Kind::Op(12) && c[2].kind == Kind::Loop
+    &&& forall |l: Seq<u64>, t: u64| l.len() == 7 ==> #[trigger] write(c, 1, l, t, l.update(4, t))
+    &&& forall |l: Seq<u64>, h: &ReplayHeap, n: u64|
+        l.len() == 7 && l[4] <= usize::MAX && h.handle(l[4] as usize)
+        && h.words()[l[4] as int]@.len() == n ==> #[trigger] table_exit(c, l, h, n)
+    &&& forall |l: Seq<u64>| l.len() == 7 && l[6] < l[1] ==> #[trigger] slice_args(c, l)
+}
+
+spec fn slice_args(c: Seq<Instruction>, l: Seq<u64>) -> bool {
+    &&& read(c, 66, l, l[4]) && read(c, 67, l, l[0]) && read(c, 68, l, l[6])
+    &&& read(c, 69, l, l[1]) && read(c, 70, l, l[6])
+    &&& binary_at(c, 71, l[1], l[6], (l[1]-l[6]) as u64)
+    &&& c[72].kind == Kind::Op(19) && c[73].kind == Kind::Op(16)
+}
+
+spec fn line_limit(s: Seq<u8>, p: int) -> int {
+    stop(s, p, s.len() as int, Scan::Line)
+}
+
+spec fn content_limit(s: Seq<u8>, p: int) -> int {
+    stop(s, p, line_limit(s, p), Scan::Content)
+}
+
+spec fn cursor_at(p: int, log: Seq<Seq<u64>>, n: nat) -> int {
+    if n == 0 { p } else { log[n-1][1] as int }
+}
+
+/// Successful effects only. heap[0] follows buf. Each pair of further
+/// snapshots is taken after slice and push, respectively. log[j] records
+/// the seven locals just before the j-th slice, including its byte bounds.
+spec fn scan_log(c: Seq<Instruction>, s: Seq<u8>, p: int, src: u64, t: u64,
+    before: &ReplayHeap, heap: Seq<ReplayHeap>, log: Seq<Seq<u64>>, ids: Seq<u64>) -> bool {
+    let lf = line_limit(s, p);
+    &&& 0 <= p <= s.len() && token_bytes(before, src, s)
+    &&& log.len() <= 5 && heap.len() == 2*log.len()+1 && ids.len() == log.len()
+    &&& forall |i:int| 0 <= i < heap.len() ==> #[trigger] heap[i].valid()
+    &&& crate::procedure::buffer_effect(c[0].kind, seq![], before, &heap[0], seq![],
+        crate::procedure::returned(t))
+    &&& forall |j:int| 0 <= j < log.len() ==> {
+        let l = #[trigger] log[j];
+        &&& l.len() == 7 && l[0] == src && l[2] == lf && l[3] == 1 && l[4] == t && l[6] < l[1]
+        &&& observed(s, cursor_at(p, log, j as nat), lf, l[6] as int, l[1] as int)
+        &&& crate::procedure::buffer_effect(c[72].kind, seq![], &heap[2*j], &heap[2*j+1],
+            seq![arg(src), arg(l[6]), arg((l[1]-l[6]) as u64)], crate::procedure::returned(ids[j]))
+        &&& crate::procedure::buffer_effect(c[73].kind, seq![], &heap[2*j+1], &heap[2*j+2],
+            seq![arg(t), arg(ids[j])], Ok(None))
+    }
+}
+
+proof fn log_prefix(c: Seq<Instruction>, s: Seq<u8>, p: int, src: u64, t: u64,
+    before: &ReplayHeap, heap: Seq<ReplayHeap>, log: Seq<Seq<u64>>, ids: Seq<u64>, n: nat)
+    requires table_sites(c), scan_log(c, s, p, src, t, before, heap, log, ids), n <= log.len(),
+    ensures field_table(&heap[2*(n as int)], src, t, s, p, content_limit(s, p), n),
+        p <= cursor_at(p, log, n) <= content_limit(s, p),
+        n > 0 ==> cursor_at(p, log, n) == field_at(s, p, content_limit(s, p), (n-1) as nat).1,
+        n > 0 ==> table_exit(c, log[n-1], &heap[2*(n as int)], n as u64),
+    decreases n,
+{
+    let end = content_limit(s, p);
+    if n == 0 {
+        extent(s, p, s.len() as int, Scan::Line);
+        extent(s, p, line_limit(s, p), Scan::Content);
+        let r = choose |r| #[trigger] crate::procedure::issued(r) == crate::procedure::returned(t)
+            && before.allocate_effect(&heap[0], seq![], r);
+        assert(r is Ok && before.words().len() == t);
+        assert(heap[0].words()[src as int] == before.words()[src as int]);
+        assert(token_bytes(&heap[0], src, s));
+        assert(heap[0].words()[t as int]@.len() == 0);
+    } else {
+        let j = (n-1) as nat;
+        log_prefix(c, s, p, src, t, before, heap, log, ids, j);
+        let l = log[j as int];
+        assert(l.len() == 7 && l[6] < l[1]);
+        let cursor = cursor_at(p, log, j);
+        same_range(s, p, cursor, line_limit(s, p), end, l[6] as int, l[1] as int);
+        assert(field_at(s, p, end, j) == (l[6] as int, l[1] as int));
+        assert(slice_args(c, l));
+        assert(appended_field(c, l, &heap[2*(j as int)], &heap[2*(j as int)+1], &heap[2*(n as int)], ids[j as int]));
+        extend_table(&heap[2*(j as int)], &heap[2*(j as int)+1], &heap[2*(n as int)], l, s, p, end, j, ids[j as int], c);
+        assert(table_exit(c, l, &heap[2*(n as int)], n as u64));
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn dispatch(c: Seq<Instruction>, l: Seq<u64>, lf: u64, t: u64, has_fields: bool,
+    line: usize, fields: usize, row: usize) -> bool {
+    let a = l.update(5, lf);
+    let b = a.update(6, t);
+    &&& read(c, 17, l, l[0]) && read(c, 18, l, l[3]) && c[19].kind == Kind::Call(line)
+    &&& write(c, 20, l, lf, a)
+    &&& read(c, 21, a, l[0]) && read(c, 22, a, l[3]) && read(c, 23, a, lf)
+    &&& read(c, 24, a, 1) && c[25].kind == Kind::Call(fields) && write(c, 26, a, t, b)
+    &&& read(c, 27, b, t) && c[28].kind == Kind::Op(13)
+    &&& branch(c, 29, has_fields, if has_fields { 30int } else { 38int })
+    &&& has_fields ==> {
+        &&& read(c, 30, b, t) && read(c, 31, b, l[2]) && read(c, 32, b, l[1])
+        &&& read(c, 33, b, l[7]) && read(c, 34, b, l[4]) && c[35].kind == Kind::Call(row)
+    }
+}
+
+pub closed spec fn field_sites(fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize)
+    -> bool {
+    &&& parse < fs.len() && line < parse && fields < parse && row < parse
+    &&& fs[parse as int].args == 2 && fs[parse as int].slots == 8
+    &&& fs[parse as int].code@.len() > 38 && fs[row as int].args == 5
+    &&& line_steps(fs[line as int].code@) && scan_steps(fs, fields)
+    &&& table_sites(fs[fields as int].code@)
+    &&& forall |l: Seq<u64>, lf: u64, t: u64, more: bool| l.len() == 8
+        ==> #[trigger] dispatch(fs[parse as int].code@, l, lf, t, more, line, fields, row)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> table_sites(c@)))]
+fn check_table(c: &[crate::procedure::Instruction]) -> bool {
+    use Local::{Get, Push, Set};
+    if c.len() != 85
+        || !matches!(c[0].kind, Kind::Op(12))
+        || !matches!(c[1].kind, Kind::Local(Set(4)))
+        || !matches!(c[2].kind, Kind::Loop)
+        || !matches!(c[66].kind, Kind::Local(Get(4)))
+        || !matches!(c[67].kind, Kind::Local(Get(0)))
+        || !matches!(c[68].kind, Kind::Local(Get(6)))
+        || !matches!(c[69].kind, Kind::Local(Get(1)))
+        || !matches!(c[70].kind, Kind::Local(Get(6)))
+        || !matches!(c[71].kind, Kind::Op(1))
+        || !matches!(c[72].kind, Kind::Op(19))
+        || !matches!(c[73].kind, Kind::Op(16))
+        || !matches!(c[74].kind, Kind::Local(Get(4)))
+        || !matches!(c[75].kind, Kind::Op(13))
+        || !matches!(c[76].kind, Kind::Local(Push(5)))
+        || !matches!(c[77].kind, Kind::Op(10))
+        || !matches!(c[78].kind, Kind::If(81))
+        || !matches!(c[79].kind, Kind::Break(83))
+        || !matches!(c[80].kind, Kind::End(None))
+        || !matches!(c[81].kind, Kind::End(None))
+        || !matches!(c[82].kind, Kind::End(Some(2)))
+        || !matches!(c[83].kind, Kind::Local(Get(4)))
+        || !matches!(c[84].kind, Kind::Finish)
+    { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        single_pop();
+        assert forall |l: Seq<u64>, h: &ReplayHeap, n: u64|
+            l.len() == 7 && l[4] <= usize::MAX && h.handle(l[4] as usize)
+            && h.words()[l[4] as int]@.len() == n implies #[trigger] table_exit(c@, l, h, n)
+        by {
+            assert(crate::procedure::buffer_effect(c@[75].kind, seq![], h, h, seq![arg(l[4])],
+                crate::procedure::returned(n)));
+        }
+        assert forall |l: Seq<u64>| l.len() == 7 && l[6] < l[1] implies #[trigger] slice_args(c@, l)
+        by { assert(binary_at(c@, 71, l[1], l[6], (l[1]-l[6]) as u64)); }
+    }
+    true
+}
+
+/// Bind ordinary source parsing (comments enabled) to the two scanners
+/// and the same row function that consumes their output.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> field_sites(fs@, parse, line, fields, row),
+))]
+pub fn check_fields(fs: &[Function], parse: usize, line: usize, fields: usize, row: usize) -> bool {
+    use Local::{Get, Push, Set};
+    if parse >= fs.len() || line >= parse || fields >= parse || row >= parse
+        || fs[parse].args != 2 || fs[parse].slots != 8 || fs[row].args != 5
+        || !check_line(fs, line) || !check_scans(fs, fields) || !check_table(&fs[fields].code)
+    { return false; }
+    let c = &fs[parse].code;
+    if c.len() <= 38
+        || !matches!(c[17].kind, Kind::Local(Get(0)))
+        || !matches!(c[18].kind, Kind::Local(Get(3)))
+        || !matches!(c[19].kind, Kind::Call(k) if k == line)
+        || !matches!(c[20].kind, Kind::Local(Set(5)))
+        || !matches!(c[21].kind, Kind::Local(Get(0)))
+        || !matches!(c[22].kind, Kind::Local(Get(3)))
+        || !matches!(c[23].kind, Kind::Local(Get(5)))
+        || !matches!(c[24].kind, Kind::Local(Push(1)))
+        || !matches!(c[25].kind, Kind::Call(k) if k == fields)
+        || !matches!(c[26].kind, Kind::Local(Set(6)))
+        || !matches!(c[27].kind, Kind::Local(Get(6)))
+        || !matches!(c[28].kind, Kind::Op(13))
+        || !matches!(c[29].kind, Kind::If(38))
+        || !matches!(c[30].kind, Kind::Local(Get(6)))
+        || !matches!(c[31].kind, Kind::Local(Get(2)))
+        || !matches!(c[32].kind, Kind::Local(Get(1)))
+        || !matches!(c[33].kind, Kind::Local(Get(7)))
+        || !matches!(c[34].kind, Kind::Local(Get(4)))
+        || !matches!(c[35].kind, Kind::Call(k) if k == row)
+    { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        single_pop();
+        assert forall |l: Seq<u64>, lf: u64, t: u64, more: bool| l.len() == 8
+            implies #[trigger] dispatch(c@, l, lf, t, more, line, fields, row)
+        by {
+            let a = l.update(5, lf);
+            assert(write(c@, 20, l, lf, a));
+            assert(write(c@, 26, a, t, a.update(6, t)));
+        }
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Ordinary source only. A successful return either stopped at five
+/// fields or observed a final run of blanks ending at '#' or line end.
+pub closed spec fn source_scan(
+    fs: Seq<Function>, fields: usize, s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap,
+    heap: Seq<ReplayHeap>, log: Seq<Seq<u64>>, ids: Seq<u64>, finish: int,
+) -> bool {
+    &&& scan_log(fs[fields as int].code@, s, p, src, t, before, heap, log, ids)
+    &&& log.len() == 5 || observed(s, cursor_at(p, log, log.len()), line_limit(s, p), finish, finish)
+}
+
+pub closed spec fn source_field(s: Seq<u8>, p: int, index: nat) -> Seq<u8> {
+    let (a, b) = field_at(s, p, content_limit(s, p), index);
+    s.subrange(a, b)
+}
+
+pub proof fn source_fields(
+    fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize, frame: Seq<u64>,
+    s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, heap: Seq<ReplayHeap>,
+    log: Seq<Seq<u64>>, ids: Seq<u64>, finish: int,
+)
+    requires field_sites(fs, parse, line, fields, row),
+        source_scan(fs, fields, s, p, src, t, before, heap, log, ids, finish),
+        frame.len() == 8, frame[0] == src, frame[3] == p,
+    ensures ({
+        let h = heap.last();
+        &&& log.len() <= 5 && h.valid() && t <= usize::MAX && h.handle(t as usize)
+        &&& h.words()[t as int]@.len() == log.len()
+        &&& forall |j: nat| j < log.len() ==> {
+            let word = #[trigger] source_field(s, p, j);
+            &&& word.len() > 0 && token_bytes(&h, h.words()[t as int]@[j as int], word)
+        }
+        &&& log.len() < 5 ==> source_field(s, p, log.len()).len() == 0
+    }),
+{
+    let c = fs[fields as int].code@;
+    let lf = line_limit(s, p);
+    let end = content_limit(s, p);
+    let n = log.len();
+    scan_line(fs[line as int].code@, before, src, s, p);
+    log_prefix(c, s, p, src, t, before, heap, log, ids, n);
+    let h = heap.last();
+    assert(field_table(&h, src, t, s, p, end, n));
+    assert(dispatch(fs[parse as int].code@, frame, lf as u64, t, n != 0, line, fields, row));
+    assert(crate::procedure::buffer_effect(fs[parse as int].code@[28].kind, seq![], &h, &h,
+        seq![arg(t)], crate::procedure::returned(n as u64)));
+    if n < 5 {
+        let cursor = cursor_at(p, log, n);
+        same_range(s, p, cursor, lf, end, finish, finish);
+        assert(field_at(s, p, end, n) == (finish, finish));
+    }
+    assert forall |j: nat| j < n implies {
+        let word = #[trigger] source_field(s, p, j);
+        &&& word.len() > 0 && token_bytes(&h, h.words()[t as int]@[j as int], word)
+    } by {
+        let (a, b) = field_at(s, p, end, j);
+        assert(token_bytes(&h, h.words()[t as int]@[j as int], s.subrange(a, b)));
+        assert(a < b);
+    }
+}
+
+/// Parsing earlier operands can allocate and edit other buffers. Require
+/// preservation only of this table and the handle it selects.
+pub proof fn source_operand(
+    fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize, frame: Seq<u64>,
+    s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, heap: Seq<ReplayHeap>,
+    log: Seq<Seq<u64>>, ids: Seq<u64>, finish: int, h: &ReplayHeap, l: Seq<u64>, token: u64,
+    number: usize, start: usize, outputs: Seq<u64>, views: Seq<Layout>,
+)
+    requires field_sites(fs, parse, line, fields, row),
+        source_scan(fs, fields, s, p, src, t, before, heap, log, ids, finish),
+        frame.len() == 8, frame[0] == src, frame[3] == p,
+        l.len() == 24, l[0] == t, l[9] < 3, l[10] == l[9]+1, l[10] < log.len(),
+        h.valid(), heap.last().words().len() <= h.words().len(),
+        heap.last().words()[t as int] == h.words()[t as int],
+        token == h.words()[t as int]@[l[10] as int],
+        heap.last().words()[token as int] == h.words()[token as int],
+        row_storage(h, l, outputs, views), 1 <= l[6] <= 33, l[7] == machine_arity(l[6]),
+        forall |op: u64, slot: u64, edge: bool| 1 <= op <= 33 && slot < 3
+            ==> #[trigger] covered(fs, row, number, start, op, slot, edge),
+    ensures operand_path(fs, row, number, start, h, l, token,
+        source_field(s, p, l[10] as nat), outputs, views),
+{
+    source_fields(fs, parse, line, fields, row, frame, s, p, src, t, before, heap, log, ids, finish);
+    let word = source_field(s, p, l[10] as nat);
+    assert(token_bytes(&heap.last(), token, word));
+    assert(selected_field(h, l, token, word));
+    assert(covered(fs, row, number, start, l[6], l[9], crate::operand_prefix(word).0));
+}
 }

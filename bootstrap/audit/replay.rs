@@ -894,6 +894,66 @@ mod call_regressions {
     }
 
     #[test]
+    fn front_source_fields_preserve_each_slice_and_stop_at_five() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let fields = front_id(&fs, "fn fields_of ");
+        let line = front_id(&fs, "fn line_end ");
+        let parse = front_id(&fs, "fn parse ");
+        for (text, start, end, expected) in [
+            ("abc\n\tplus\u{c}12 $0 0#x\nraw", 4, 19, vec!["plus", "12", "$0", "0"]),
+            ("#plus 12 3 4", 0, 12, vec![]),
+            ("x y z 0 extra sixth", 0, 19, vec!["x", "y", "z", "0", "extra"]),
+            ("\r\n", 0, 1, vec![]),
+            ("x y", 0, 3, vec!["x", "y"]),
+        ] {
+            let mut vm = interpreter(&fs, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let src = vm.allocate(text.as_bytes()).unwrap();
+            let mut stack = vec![src, literal(start)];
+            vm.call(parse, line, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            assert_eq!(stack.len(), 1);
+            assert_eq!(stack[0].value, end, "{text:?}");
+            let mut stack = vec![src, literal(start), literal(end), literal(1)];
+            vm.call(parse, fields, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            assert_eq!(stack.len(), 1);
+            let heap = vm.heap.buffers();
+            let table = &heap[stack[0].value as usize];
+            assert_eq!(table.len(), expected.len(), "{text:?}");
+            for (&handle, word) in table.iter().zip(expected) {
+                assert_eq!(heap[handle as usize], word.bytes().map(u64::from).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn front_scanners_reject_wrong_fields_even_with_the_same_first_error() {
+        use omega64lang_core::front_guard::check_fields;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let fields = front_id(&fs, "fn fields_of ");
+        let line = front_id(&fs, "fn line_end ");
+        let row = front_id(&fs, "fn parse_row ");
+        assert!(check_fields(&fs, parse, line, fields, row));
+        for (from, to) in [
+            ("i src len eq if break end src i get 10 eq", "i src len eq if break end src i get 13 eq"),
+            ("src i stop 1 fields_of", "src i stop 0 fields_of"),
+            ("x 32 eq x 9 eq or", "x 32 eq x 8 eq or"),
+            ("b 35 eq comments meet or", "b 256 eq comments meet or"),
+            ("fields src start i start minus slice", "fields src 0 i start minus slice"),
+            ("fields src start i start minus slice", "fields src start i i minus slice"),
+            ("fields src start i start minus slice", "src src start i start minus slice"),
+            ("fields len 5 eq", "fields len 6 eq"),
+            ("fields rows names index line parse_row", "rows fields names index line parse_row"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(), 1, "{from}");
+            let text = COMPILER.replacen(from, to, 1);
+            let changed = source::parse(text.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&changed, &PRIMITIVES).unwrap();
+            assert!(!check_fields(&changed, parse, line, fields, row), "{to}");
+        }
+    }
+
+    #[test]
     fn front_resolution_rejects_misbound_rows_and_flags() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let caller = front_id(&fs, "fn parse_row ");
