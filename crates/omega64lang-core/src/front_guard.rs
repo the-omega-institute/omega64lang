@@ -716,7 +716,7 @@ proof fn flags_at(previous: u64, k: u64, edge: bool)
             && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
             ==> #[trigger] resolution(fs@, caller, start, h, l, outputs, views, raw, edge),
 ))]
-pub fn check_resolution(
+fn check_slot_path(
     fs: &[Function], caller: usize, width: usize, accepts: usize, neg: usize, number: usize,
     w: usize, start: usize, op: u64, slot: u64, edge: bool,
 ) -> bool {
@@ -1458,4 +1458,127 @@ pub proof fn selected_number(
     assert(number_frame(h, local, s));
     number_execution(fs, id, h, local, s);
 }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// One witness covers the call and its continuation. Number errors stop
+/// here. A returned word is the sole raw operand given to resolution.
+pub open spec fn operand_path(
+    fs: Seq<Function>, caller: usize, number: usize, start: usize, h: &ReplayHeap,
+    l: Seq<u64>, token: u64, s: Seq<u8>, outputs: Seq<u64>, views: Seq<Layout>,
+) -> bool {
+    let ready = classified(l, token, s);
+    let args = load_args(fs[caller as int].code@, start-45, ready, 4);
+    let local = args + seq![0u64, 0u64];
+    let (edge, pos, base) = crate::operand_prefix(s);
+    &&& prefix_path(fs, caller, (start-41) as usize, number, h, l, token, s)
+    &&& exists |out: Result<u64, NumberError>| {
+        &&& #[trigger] number_path(fs, number, h, local, s, out)
+        &&& number_outcome(s, pos, base, out)
+        &&& out is Ok ==> resolution(fs, caller, start, h, ready, outputs, views, out.unwrap(), edge)
+    }
+}
+
+pub open spec fn covered(
+    fs: Seq<Function>, caller: usize, number: usize, start: usize, op: u64, slot: u64, edge: bool,
+) -> bool {
+    &&& forall |h: &ReplayHeap, l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>, raw: u64|
+        row_prefix(h, l, outputs, views, edge)
+        && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
+        ==> #[trigger] resolution(fs, caller, start, h, l, outputs, views, raw, edge)
+    &&& forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>, outputs: Seq<u64>, views: Seq<Layout>|
+        selected_field(h, l, token, s) && row_storage(h, l, outputs, views)
+        && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
+        && crate::operand_prefix(s).0 == edge
+        ==> #[trigger] operand_path(fs, caller, number, start, h, l, token, s, outputs, views)
+}
+}
+
+/// Validate the number procedure once, then check all opcode, slot and
+/// reference cases on the same decoded program.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> caller < fs@.len() && number < caller
+        && 82 < start < fs@[caller as int].code@.len()
+        && width_site(fs@, caller, w, width) && guard_site(fs@, caller, start, accepts, neg)
+        && (forall |l: Seq<u64>| l.len() == 24 && 1 <= l[6] <= 33
+            ==> #[trigger] width_transfer(fs@, caller, w, l))
+        && (forall |i: int| 0 <= i < fs@[caller as int].code@.len()
+            && #[trigger] fs@[caller as int].code@[i].kind == Kind::Local(Local::Set(7))
+            ==> i == w + 2)
+        && fs@[caller as int].code@[start-41].kind == Kind::Call(number)
+        && (forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
+            selected_field(h, l, token, s)
+            ==> #[trigger] prefix_path(fs@, caller, (start-41) as usize, number, h, l, token, s))
+        && (forall |op: u64, slot: u64, edge: bool| 1 <= op <= 33 && slot < 3
+            ==> #[trigger] covered(fs@, caller, number, start, op, slot, edge)),
+))]
+pub fn check_resolution(
+    fs: &[Function], caller: usize, width: usize, accepts: usize, neg: usize,
+    number: usize, w: usize, start: usize,
+) -> bool {
+    if number >= caller || !check_number_read(fs, number, neg) { return false; }
+    let mut k = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant k <= 198, number < caller, number < fs@.len(), number_steps(fs@, number),
+            fs@[number as int].slots == 6,
+            k > 0 ==> caller < fs@.len() && 82 < start < fs@[caller as int].code@.len()
+                && width_site(fs@, caller, w, width) && guard_site(fs@, caller, start, accepts, neg)
+                && (forall |i: int| 0 <= i < fs@[caller as int].code@.len()
+                    && #[trigger] fs@[caller as int].code@[i].kind == Kind::Local(Local::Set(7))
+                    ==> i == w + 2)
+                && fs@[caller as int].code@[start-41].kind == Kind::Call(number)
+                && (forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
+                    selected_field(h, l, token, s)
+                    ==> #[trigger] prefix_path(fs@, caller, (start-41) as usize, number, h, l, token, s)),
+            forall |l: Seq<u64>| l.len() == 24 && 1 <= l[6] <= 33 && (l[6]-1)*6 < k
+                ==> #[trigger] width_transfer(fs@, caller, w, l),
+            forall |op: u64, slot: u64, edge: bool| 1 <= op <= 33 && slot < 3
+                && (op-1)*6 + slot*2 + (edge as int) < k
+                ==> #[trigger] covered(fs@, caller, number, start, op, slot, edge),
+        decreases 198 - k,
+    ))]
+    while k < 198 {
+        let op = 1 + k / 6;
+        let slot = (k % 6) / 2;
+        let edge = k % 2 != 0;
+        if !check_slot_path(fs, caller, width, accepts, neg, number, w, start, op, slot, edge) {
+            return false;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>,
+                    outputs: Seq<u64>, views: Seq<Layout>|
+                selected_field(h, l, token, s) && row_storage(h, l, outputs, views)
+                && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
+                && crate::operand_prefix(s).0 == edge
+                implies #[trigger] operand_path(fs@, caller, number, start, h, l, token, s, outputs, views)
+            by {
+                let pc = (start-41) as usize;
+                assert(prefix_path(fs@, caller, pc, number, h, l, token, s));
+                selected_number(fs@, caller, pc, number, h, l, token, s);
+                let ready = classified(l, token, s);
+                let args = load_args(fs@[caller as int].code@, start-45, ready, 4);
+                let local = args + seq![0u64, 0u64];
+                let (_, pos, base) = crate::operand_prefix(s);
+                let out = choose |r: Result<u64, NumberError>|
+                    #[trigger] number_path(fs@, number, h, local, s, r)
+                    && number_outcome(s, pos, base, r);
+                if out is Ok {
+                    assert(resolution(fs@, caller, start, h, ready, outputs, views, out.unwrap(), edge));
+                }
+            }
+            assert(covered(fs@, caller, number, start, op, slot, edge));
+            assert forall |o: u64, t: u64, e: bool| 1 <= o <= 33 && t < 3
+                && (o-1)*6 + t*2 + (e as int) < k+1
+                implies #[trigger] covered(fs@, caller, number, start, o, t, e)
+            by {
+                if (o-1)*6 + t*2 + e as int == k {
+                    assert(o == op && t == slot && e == edge);
+                }
+            }
+        }
+        k += 1;
+    }
+    true
 }

@@ -795,7 +795,6 @@ mod call_regressions {
         let width = front_id(&functions, "fn width ");
         let accepts = front_id(&functions, "fn accepts ");
         let neg = front_id(&functions, "fn not ");
-        assert!(omega64lang_core::front_guard::check_number_read(&functions, number, neg));
         let site = |callee: usize, count: usize| {
             let code = &functions[caller].code;
             let mut calls = code.iter().enumerate().filter(|(_, i)| i.kind == Kind::Call(callee));
@@ -807,6 +806,15 @@ mod call_regressions {
         let w = site(width, 1);
         let start = site(accepts, 5);
         assert_eq!(site(number, 4) + 45, start);
+        assert!(omega64lang_core::front_guard::check_resolution(
+            &functions, caller, width, accepts, neg, number, w, start,
+        ));
+        let mutant = COMPILER.replacen("b 97 102 between", "b 97 101 between", 1);
+        let bad = source::parse(mutant.as_bytes()).unwrap();
+        omega64lang_core::procedure::check_program(&bad, &PRIMITIVES).unwrap();
+        assert!(!omega64lang_core::front_guard::check_resolution(
+            &bad, caller, width, accepts, neg, number, w, start,
+        ));
         omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
         let invoke = |callee, args: &[u64]| {
             let mut vm = interpreter(&functions, TICK_LIMIT);
@@ -823,11 +831,6 @@ mod call_regressions {
             let (_, used) = replay_value(op, x, y, 0).unwrap();
             assert_eq!(invoke(width, &[op]), used, "width of {op}");
             for k in 0..3 {
-                for edge in [false, true] {
-                    assert!(omega64lang_core::front_guard::check_resolution(
-                        &functions, caller, width, accepts, neg, number, w, start, op, k, edge,
-                    ), "unverified slot op={op} k={k} edge={edge}");
-                }
                 for x in [0, 1, 2, 3, 4, 5, 7, 8, 63, 64, u64::MAX] {
                     for edge in [false, true] {
                         let args = [op, used, k, x, edge as u64];
@@ -917,7 +920,7 @@ mod call_regressions {
                 &candidate, caller, width, accepts, neg, w, start, 22, 0, true,
             ), "{to}");
             assert!(!omega64lang_core::front_guard::check_resolution(
-                &candidate, caller, width, accepts, neg, number, w, start, 22, 0, true,
+                &candidate, caller, width, accepts, neg, number, w, start,
             ), "{to}");
         }
     }
