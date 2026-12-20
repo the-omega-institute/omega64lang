@@ -9811,6 +9811,8 @@ impl ColumnMath {
         &&& self.at.len() >= 119
         &&& self.append.start == self.at[104] && self.append.cat == self.at[105]
         &&& self.append.next == self.at[106] && self.append.steps(fs,id)
+        &&& self.edge(fs,id,106) && self.edge(fs,id,107)
+        &&& self.edge(fs,id,109) && self.edge(fs,id,110)
         &&& forall |p:int| p == 88 || p == 97 || p == 112 ==> ({
             let a = #[trigger] self.at[p].active;
             let l = a.slots;
@@ -9936,9 +9938,7 @@ impl ColumnMath {
             self.start.active.slots[3].value < 16,
             self.start.active.vm.stack.len() == self.start.active.vm.frame.base,
             self.at.len() >= 120,
-            self.edge(fs,id,106), self.edge(fs,id,107),
             self.at[108].moved(fs,seq![],self.at[109],sums),
-            self.edge(fs,id,109), self.edge(fs,id,110),
             self.at[111].moved(fs,seq![],self.at[112],pairs),
             self.at[118].moved(fs,seq![],self.at[119],flags),
         ensures ({
