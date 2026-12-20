@@ -818,6 +818,14 @@ mod call_regressions {
                 let mut stack = vec![sums,pairs,flags];
                 vm.call(parent,front_id(fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
             }
+            let ready = |g,s| check_division_tables(&vm.heap,g,s,sums.value,pairs.value);
+            assert!(ready(goal.value,sound.value));
+            assert!(!ready(goal.value,goal.value));
+            assert!(!ready(u64::MAX,sound.value));
+            assert!(!ready(goal.value,sums.value));
+            let suffix = vm.heap.buffers()[pairs.value as usize][41];
+            assert!(!ready(suffix,sound.value));
+            assert!(!ready(goal.value,vm.heap.buffers()[sums.value as usize][47]));
             let read = |table: Word, index: usize| {
                 let handle = vm.heap.buffers()[table.value as usize][index];
                 assert!(![0,goal.value,sound.value,sums.value,pairs.value].contains(&handle));
@@ -852,9 +860,42 @@ mod call_regressions {
             } else {
                 let mut stack = vec![literal(30),literal(64),literal(8),goal,sound,sums,pairs,literal(8)];
                 vm.call(parent,div,ROOT_FRAME,&mut stack,|e| e).unwrap();
+                // Both appends individually have readable inputs. Aliasing the
+                // goal to the suffix would also write the goal into the board.
+                if check_board_call(fs,div,board) {
+                    let normal = vm.bytes(sound.value).unwrap();
+                    assert!(vm.heap.cut(sound.value as usize,1));
+                    let mut stack = vec![literal(30),literal(64),literal(8),literal(suffix),
+                        sound,sums,pairs,literal(8)];
+                    vm.call(parent,div,ROOT_FRAME,&mut stack,|e| e).unwrap();
+                    let extra = vm.bytes(goal.value).unwrap();
+                    assert_eq!(vm.bytes(sound.value).unwrap(),[&normal[..],&extra[1..]].concat());
+                    assert!(vm.heap.cut(sound.value as usize,normal.len()));
+                    assert!(vm.heap.cut(pairs.value as usize,41));
+                    assert!(!check_division_tables(&vm.heap,goal.value,sound.value,sums.value,pairs.value));
+                    assert!(vm.heap.push(pairs.value as usize,u64::MAX));
+                    assert!(!check_division_tables(&vm.heap,goal.value,sound.value,sums.value,pairs.value));
+                }
             }
             (vm.bytes(goal.value).unwrap(),vm.bytes(sound.value).unwrap(),expected)
         };
+        let bit = front_id(&fs, "fn sel_bit ");
+        let digits = front_id(&fs, "fn sel_digits ");
+        let tables = front_id(&fs, "fn sel_column_tables ");
+        assert!(check_column_math(&fs,tables));
+        for pc in [45,60,71,89,100,117] {
+            let old = std::mem::replace(&mut fs[tables].code[pc].kind,Kind::Local(Local::Push(0)));
+            assert!(!check_column_math(&fs,tables));
+            fs[tables].code[pc].kind = old;
+        }
+        assert!(check_column_buffers(&fs,parent));
+        assert!(check_sel_digits(&fs,digits,bit));
+        let old = std::mem::replace(&mut fs[parent].code[15].kind,Kind::Local(Local::Set(24)));
+        assert!(!check_column_buffers(&fs,parent));
+        fs[parent].code[15].kind = old;
+        let old = std::mem::replace(&mut fs[digits].code[15].kind,Kind::Local(Local::Push(49)));
+        assert!(!check_sel_digits(&fs,digits,bit));
+        fs[digits].code[15].kind = old;
         assert!(check_board_call(&fs,div,board));
         for sel in [0,1,1<<15,1<<16,1<<19,0x55555,u64::MAX] {
             let (goal,sound,expected) = run(&fs,Some(sel));

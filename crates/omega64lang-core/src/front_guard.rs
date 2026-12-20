@@ -8797,6 +8797,1048 @@ impl BoardCall {
 #[cfg(verus_keep_ghost)]
 verus! {
 
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn div_key(k:u64, board:bool) -> bool {
+    if board { k < 16 || (24 <= k <= 30 && k % 2 == 0) || k == 40 || k == 41 }
+    else { k < 8 || 40 <= k < 48 }
+}
+
+pub open spec fn div_table(h:&ReplayHeap, tab:u64, goal:u64, sound:u64, board:bool) -> bool {
+    &&& 0 < tab < h.words().len() && tab != goal && tab != sound
+    &&& forall |k:u64| #[trigger] div_key(k,board) ==> {
+        let src = h.words()[tab as int]@[k as int];
+        &&& k < h.words()[tab as int]@.len()
+        &&& 0 < src < h.words().len() && src != goal && src != sound
+    }
+}
+
+pub open spec fn division_tables(h:&ReplayHeap, goal:u64, sound:u64, sums:u64, pairs:u64) -> bool {
+    &&& h.valid() && 0 < goal < h.words().len() && 0 < sound < h.words().len()
+    &&& goal != sound && sums != pairs
+    &&& div_table(h,sums,goal,sound,false) && div_table(h,pairs,goal,sound,true)
+}
+
+pub proof fn division_ready(h:&ReplayHeap, goal:u64, sound:u64, tab:u64, flags:Seq<u64>, board:bool)
+    requires h.valid(), 0 < goal < h.words().len(), 0 < sound < h.words().len(),
+        div_table(h,tab,goal,sound,board),
+        forall |i:int| 0 <= i < flags.len() ==> div_key(#[trigger] flags[i],board),
+    ensures cat_ready(h,if board {sound} else {goal},tab,flags),
+{
+    assert forall |i:int| 0 <= i < flags.len() implies {
+        let k = #[trigger] flags[i];
+        let src = h.words()[tab as int]@[k as int];
+        &&& k < h.words()[tab as int]@.len() && 0 < src < h.words().len()
+        &&& src != goal && src != sound
+    } by { assert(div_key(flags[i],board)); }
+}
+
+// The target append must preserve every board lookup, including its suffix.
+pub proof fn division_keep(h:&ReplayHeap, z:&ReplayHeap, goal:u64, sound:u64, pairs:u64,
+    flags:Seq<u64>, n:nat)
+    requires div_table(h,pairs,goal,sound,true), 0 < goal < h.words().len(),
+        z.valid(), h.edited(z,goal as usize,z.words()[goal as int]@),
+        n <= flags.len(), forall |i:int| 0 <= i < flags.len() ==> div_key(#[trigger] flags[i],true),
+    ensures div_table(z,pairs,goal,sound,true),
+        cat_words(z,pairs,flags,n) == cat_words(h,pairs,flags,n),
+    decreases n,
+{
+    assert(z.words()[pairs as int] == h.words()[pairs as int]);
+    if n > 0 {
+        division_keep(h,z,goal,sound,pairs,flags,(n-1) as nat);
+        let k = flags[n-1];
+        assert(div_key(k,true));
+        let src = h.words()[pairs as int]@[k as int] as int;
+        assert(src != goal && z.words()[src] == h.words()[src]);
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> div_table(h,tab,goal,sound,board),
+))]
+fn check_div_table(h:&crate::buffer_rules::ReplayHeap, tab:u64, goal:u64, sound:u64, board:bool) -> bool {
+    let rows = h.buffers();
+    if tab == 0 || tab >= rows.len() as u64 || tab == goal || tab == sound { return false; }
+    let cells = &rows[tab as usize];
+    let mut k = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant k <= 48, rows@ == h.words(), 0 < tab < rows.len(), tab != goal, tab != sound,
+            cells@ == rows@[tab as int]@,
+            forall |j:u64| j < k && #[trigger] div_key(j,board) ==> {
+                let src = cells@[j as int];
+                &&& j < cells.len() && 0 < src < rows.len() && src != goal && src != sound
+            },
+        decreases 48-k,
+    ))]
+    while k < 48 {
+        let used = if board { k < 16 || (24 <= k && k <= 30 && k % 2 == 0) || k == 40 || k == 41 }
+                   else { k < 8 || (40 <= k && k < 48) };
+        if used {
+            if k >= cells.len() as u64 { return false; }
+            let src = cells[k as usize];
+            if src == 0 || src >= rows.len() as u64 || src == goal || src == sound { return false; }
+        }
+        k += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires h.valid(),
+    ensures ok ==> division_tables(h,goal,sound,sums,pairs),
+))]
+pub fn check_division_tables(h:&crate::buffer_rules::ReplayHeap, goal:u64, sound:u64,
+    sums:u64, pairs:u64) -> bool {
+    let len = h.buffers().len() as u64;
+    goal > 0 && goal < len && sound > 0 && sound < len && goal != sound && sums != pairs
+        && check_div_table(h,sums,goal,sound,false) && check_div_table(h,pairs,goal,sound,true)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> sel_digits_code(fs@,id,bit)))]
+pub fn check_sel_digits(fs: &[Function], id: usize, bit: usize) -> bool {
+    use Local::{Get, Push, Set};
+    if id >= fs.len() || bit >= id || !check_sel_bit(fs,bit) { return false; }
+    let c = &fs[id].code;
+    fs[id].args == 3 && fs[id].slots == 3 && c.len() == 21
+        && matches!(c[0].kind, Kind::Loop) && matches!(c[1].kind, Kind::Local(Get(2)))
+        && matches!(c[2].kind, Kind::Local(Push(0))) && matches!(c[3].kind, Kind::Op(10))
+        && matches!(c[4].kind, Kind::If(7)) && matches!(c[5].kind, Kind::Break(19))
+        && matches!(c[6].kind, Kind::End(None)) && matches!(c[7].kind, Kind::Local(Get(2)))
+        && matches!(c[8].kind, Kind::Local(Push(1))) && matches!(c[9].kind, Kind::Op(1))
+        && matches!(c[10].kind, Kind::Local(Set(2))) && matches!(c[11].kind, Kind::Local(Get(0)))
+        && matches!(c[12].kind, Kind::Local(Get(1))) && matches!(c[13].kind, Kind::Local(Get(2)))
+        && matches!(c[14].kind, Kind::Call(child) if child == bit)
+        && matches!(c[15].kind, Kind::Local(Push(48))) && matches!(c[16].kind, Kind::Op(0))
+        && matches!(c[17].kind, Kind::Op(16)) && matches!(c[18].kind, Kind::End(Some(0)))
+        && matches!(c[19].kind, Kind::Local(Push(0))) && matches!(c[20].kind, Kind::Finish)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn sel_digits_code(fs: Seq<Function>, id: usize, bit: usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& id < fs.len() && bit < id && sel_bit_code(fs,bit)
+    &&& fs[id as int].args == 3 && fs[id as int].slots == 3 && c.len() == 21
+    &&& c[0].kind == Kind::Loop && c[1].kind == Kind::Local(Local::Get(2))
+    &&& c[2].kind == Kind::Local(Local::Push(0)) && c[3].kind == Kind::Op(10)
+    &&& c[4].kind == Kind::If(7) && c[5].kind == Kind::Break(19)
+    &&& c[6].kind == Kind::End(None) && c[7].kind == Kind::Local(Local::Get(2))
+    &&& c[8].kind == Kind::Local(Local::Push(1)) && c[9].kind == Kind::Op(1)
+    &&& c[10].kind == Kind::Local(Local::Set(2)) && c[11].kind == Kind::Local(Local::Get(0))
+    &&& c[12].kind == Kind::Local(Local::Get(1)) && c[13].kind == Kind::Local(Local::Get(2))
+    &&& c[14].kind == Kind::Call(bit)
+    &&& c[15].kind == Kind::Local(Local::Push(48)) && c[16].kind == Kind::Op(0)
+    &&& c[17].kind == Kind::Op(16) && c[18].kind == Kind::End(Some(0))
+    &&& c[19].kind == Kind::Local(Local::Push(0)) && c[20].kind == Kind::Finish
+}
+
+/// High positions are zero-filled, as in sel_bit for shifts beyond a word.
+pub open spec fn sel_digits(value: u64, width: u64) -> Seq<u64> {
+    Seq::new(width as nat,|i:int| {
+        let p = (width-1-i) as u64;
+        if p < 64 && (value >> p) & 1u64 != 0 {49u64} else {48u64}
+    })
+}
+
+pub struct SelDigitsHead {
+    pub at: Seq<ReplayState>,
+}
+
+impl SelDigitsHead {
+    #[verifier::opaque]
+    spec fn steps(self, fs: Seq<Function>, id: usize, a: RowPoint, b: ReplayState) -> bool {
+        let v = self.at;
+        let l = a.active.slots;
+        &&& v.len() == 6 && v[0] == a.active.vm
+        &&& step_result::<()>(fs,id as int,v[0],v[1],Ok(ReplayProgress::Moved))
+        &&& parse_local(fs,id,v[1],v[2],l,l) && parse_local(fs,id,v[2],v[3],l,l)
+        &&& blank_op(fs,id,v[3],v[4])
+        &&& if v[4].stack.last().value != 0 {
+            &&& step_result::<()>(fs,id as int,v[4],v[5],Ok(ReplayProgress::Moved))
+            &&& step_result::<()>(fs,id as int,v[5],b,Ok(ReplayProgress::Moved))
+        } else {
+            step_result::<()>(fs,id as int,v[4],b,Ok(ReplayProgress::Moved))
+        }
+    }
+
+    proof fn advance(self, fs: Seq<Function>, id: usize, bit: usize, a: RowPoint, b: ReplayState)
+        requires sel_digits_code(fs,id,bit), self.steps(fs,id,a,b), a.active.slots.len() == 3,
+            a.active.vm.frame.pc == 0, a.active.vm.stack.len() == a.active.vm.frame.base,
+        ensures b.frame.pc == if a.active.slots[2].value == 0 {19int} else {7int},
+            b.stack == a.active.vm.stack, b.fuel+8 == a.active.vm.fuel,
+            b.frame.base == a.active.vm.frame.base, b.frame.depth == a.active.vm.frame.depth,
+    {
+        reveal(SelDigitsHead::steps);
+        let v = self.at;
+        let width = a.active.slots[2];
+        let s = a.active.vm.stack;
+        assert(v[1].frame.pc == 1 && v[1].stack == s);
+        assert(v[2].frame.pc == 2 && v[2].stack == s.push(width));
+        assert(v[3].frame.pc == 3 && v[3].stack == s.push(width).push(arg(0)));
+        blank_binary(fs,id,v[3],v[4],s,width,arg(0),10);
+        if width.value == 0 {
+            assert(v[5].frame.pc == 5 && v[5].stack == s);
+        }
+    }
+}
+
+pub struct SelDigitsVisit {
+    pub start: RowPoint,
+    pub head: SelDigitsHead,
+    pub body: Seq<ReplayState>,
+    pub bit: SelBitCall,
+    pub add: ReplayState,
+    pub push: RowPoint,
+    pub write: ReplayState,
+    pub back: RowPoint,
+}
+
+impl SelDigitsVisit {
+    #[verifier::opaque]
+    spec fn steps(self, fs: Seq<Function>, id: usize, bit: usize, next: RowPoint) -> bool {
+        let v = self.body;
+        let l = self.start.active.slots;
+        let a = self.bit.caller;
+        let m = a.active.slots;
+        let b = self.bit.next;
+        &&& v.len() == 7 && self.head.steps(fs,id,self.start,v[0]) && v[0].frame.pc == 7
+        &&& parse_local(fs,id,v[0],v[1],l,l) && parse_local(fs,id,v[1],v[2],l,l)
+        &&& blank_op(fs,id,v[2],v[3]) && parse_local(fs,id,v[3],v[4],l,m)
+        &&& parse_local(fs,id,v[4],v[5],m,m) && parse_local(fs,id,v[5],v[6],m,m)
+        &&& parse_local(fs,id,v[6],a.active.vm,m,m)
+        &&& a.active.id == id && a.callers == self.start.callers && a.heaps == self.start.heaps
+        &&& self.bit.steps(fs,bit)
+        &&& parse_local(fs,id,b.active.vm,self.add,b.active.slots,self.push.active.slots)
+        &&& blank_op(fs,id,self.add,self.push.active.vm)
+        &&& self.push.active.id == id && self.push.callers == b.callers && self.push.heaps == b.heaps
+        &&& self.push.moved(fs,seq![],self.back,self.write)
+        &&& step_result::<()>(fs,id as int,self.back.active.vm,next.active.vm,Ok(ReplayProgress::Moved))
+        &&& next.active.id == id && next.active.slots == self.back.active.slots
+        &&& next.heaps == self.back.heaps && next.callers == self.back.callers
+    }
+
+    proof fn advance(self, fs: Seq<Function>, id: usize, bit: usize, next: RowPoint)
+        requires sel_digits_code(fs,id,bit), self.steps(fs,id,bit,next),
+            self.start.active.id == id, self.start.active.slots.len() == 3,
+            self.start.active.vm.frame.pc == 0,
+            self.start.active.vm.stack.len() == self.start.active.vm.frame.base,
+            self.start.heaps.len() > 0, self.start.heaps.last().valid(),
+        ensures ({
+            let a = self.start.active;
+            let b = next.active;
+            let l = a.slots;
+            let m = b.slots;
+            let h = self.start.heaps.last();
+            let z = next.heaps.last();
+            let dst = l[0].value as int;
+            let p = (l[2].value-1) as u64;
+            let digit = if p < 64 && (l[1].value >> p) & 1u64 != 0 {49u64} else {48u64};
+            &&& b.id == id && b.vm.frame.pc == 0 && b.vm.frame.depth == a.vm.frame.depth
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.stack == a.vm.stack
+            &&& b.vm.fuel + 39 == a.vm.fuel && next.callers == self.start.callers
+            &&& m.len() == 3 && m[0] == l[0] && m[1] == l[1] && m[2].value+1 == l[2].value
+            &&& next.heaps == self.start.heaps.push(z) && z.valid() && h.grew(&z,1)
+            &&& 0 < dst < h.words().len() && h.edited(&z,dst as usize,h.words()[dst]@.push(digit))
+        }),
+    {
+        reveal(SelDigitsVisit::steps);
+        let v = self.body;
+        let s = self.start.active.vm.stack;
+        let l = self.start.active.slots;
+        self.head.advance(fs,id,bit,self.start,v[0]);
+        assert(l[2].value > 0);
+        assert(v[1].frame.pc == 8 && v[1].stack == s.push(l[2]));
+        assert(v[2].frame.pc == 9 && v[2].stack == v[1].stack.push(arg(1)));
+        reveal(blank_op);
+        crate::audit_rules::numeric_row(1);
+        blank_prefix(1,v[2],v[3]);
+        assert(ext_equal(v[2].stack.take(s.len() as int),s));
+        let w = v[3].stack.last();
+        assert(w.value+1 == l[2].value);
+        assert(v[4].frame.pc == 11 && v[4].stack == s);
+        assert(self.bit.caller.active.slots == l.update(2,w));
+        assert(v[5].frame.pc == 12 && v[5].stack == s.push(l[0]));
+        assert(v[6].frame.pc == 13 && v[6].stack == v[5].stack.push(l[1]));
+        let call = self.bit.caller.active.vm;
+        assert(call.frame.pc == 14 && call.stack == v[6].stack.push(w));
+        self.bit.advance(fs,bit);
+        assert(ext_equal(call.stack.take(s.len() as int+1),s.push(l[0])));
+        let answer = self.bit.next.active.vm.stack.last();
+        let p = w.value;
+        let x = l[1].value;
+        assert(answer.value == if p < 64 { (x >> p) & 1u64 } else { 0u64 });
+        assert((x >> p) & 1u64 <= 1) by(bit_vector);
+        assert(answer.value <= 1);
+        assert(self.add.frame.pc == 16 && self.add.stack == s.push(l[0]).push(answer).push(arg(48)));
+        let u = self.push.active.vm;
+        crate::audit_rules::numeric_row(0);
+        blank_prefix(0,self.add,u);
+        assert(ext_equal(self.add.stack.take(s.len() as int+1),s.push(l[0])));
+        assert(u.stack.last().value == 48 + answer.value);
+        assert(u.frame.pc == 17 && u.stack == s.push(l[0]).push(u.stack.last()));
+        let h = &self.start.heaps.last();
+        let z = &self.back.heaps.last();
+        let k = Kind::Op(16);
+        buffer_arity(k);
+        let out = choose |r| #[trigger] buffer_completion(k,seq![],h,z,u.stack,self.write.stack,
+            u.fuel,self.write.fuel,r,Ok(()));
+        let args = u.stack.subrange(s.len() as int,s.len() as int+2);
+        assert(buffer_effect(k,seq![],h,z,args,out));
+        assert(args[0] == l[0] && args[1] == u.stack.last());
+        assert(out == Ok(None));
+        assert(ext_equal(u.stack.take(s.len() as int),s));
+        assert(self.back.active.vm.frame.pc == 18 && self.back.active.vm.stack == s);
+    }
+}
+
+pub struct SelDigitsCall {
+    pub caller: RowPoint,
+    pub entered: RowPoint,
+    pub visits: Seq<SelDigitsVisit>,
+    pub stop: RowPoint,
+    pub last: SelDigitsHead,
+    pub zero: ReplayState,
+    pub exit: RowPoint,
+    pub next: RowPoint,
+}
+
+impl SelDigitsCall {
+    spec fn at(self, i: int) -> RowPoint {
+        if i == self.visits.len() { self.stop } else { self.visits[i].start }
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize, bit: usize) -> bool {
+        let a = self.caller.active;
+        let l = self.stop.active.slots;
+        &&& a.id < fs.len() && a.vm.frame.pc < fs[a.id as int].code@.len()
+        &&& self.caller.call(fs,self.entered) && self.entered.active.id == id
+        &&& self.entered == self.at(0)
+        &&& forall |i:int| 0 <= i < self.visits.len() ==>
+            (#[trigger] self.visits[i]).steps(fs,id,bit,self.at(i+1))
+        &&& self.last.steps(fs,id,self.stop,self.zero) && self.zero.frame.pc == 19
+        &&& parse_local(fs,id,self.zero,self.exit.active.vm,l,self.exit.active.slots)
+        &&& self.exit.active.id == id && self.exit.heaps == self.stop.heaps
+        &&& self.exit.callers == self.stop.callers && self.exit.resume(fs,self.next)
+    }
+
+    proof fn prefix(self, fs: Seq<Function>, id: usize, bit: usize, n: nat)
+        requires sel_digits_code(fs,id,bit), self.steps(fs,id,bit), n <= self.visits.len(),
+            self.caller.heaps.len() > 0, self.caller.heaps.last().valid(),
+            0 < self.entered.active.slots[0].value < self.caller.heaps.last().words().len(),
+        ensures ({
+            let a = self.entered.active;
+            let l = a.slots;
+            let p = self.at(n as int);
+            let b = p.active;
+            let m = b.slots;
+            let h = self.caller.heaps.last();
+            let z = p.heaps.last();
+            let dst = l[0].value as int;
+            let digits = sel_digits(l[1].value,l[2].value);
+            &&& b.id == id && b.vm.frame.pc == 0 && b.vm.frame.depth == a.vm.frame.depth
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.stack == a.vm.stack
+            &&& b.vm.fuel + 39*n == a.vm.fuel && p.callers == self.entered.callers
+            &&& m.len() == 3 && m[0] == l[0] && m[1] == l[1] && m[2].value+n == l[2].value
+            &&& p.heaps.len() == self.caller.heaps.len()+n && z.valid() && h.grew(&z,n as int)
+            &&& h.edited(&z,dst as usize,h.words()[dst]@ + digits.take(n as int))
+        }),
+        decreases n,
+    {
+        reveal(SelDigitsCall::steps);
+        let l = self.entered.active.slots;
+        let d = l[0].value as int;
+        let h = self.caller.heaps.last();
+        let digits = sel_digits(l[1].value,l[2].value);
+        if n == 0 {
+            assert(ext_equal(h.words()[d]@ + digits.take(0),h.words()[d]@));
+        } else {
+            let i = (n-1) as nat;
+            self.prefix(fs,id,bit,i);
+            let v = self.visits[i as int];
+            let p = self.at(n as int);
+            assert(v.steps(fs,id,bit,p));
+            assert(v.start == self.at(i as int));
+            v.advance(fs,id,bit,p);
+            let b = v.start.heaps.last();
+            let z = p.heaps.last();
+            assert(n <= digits.len());
+            assert(ext_equal(h.words()[d]@ + digits.take(n as int),
+                (h.words()[d]@ + digits.take(i as int)).push(digits[i as int])));
+            assert(z.words()[d]@ == b.words()[d]@.push(digits[i as int]));
+            assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+                #[trigger] z.words()[j] == h.words()[j] by {
+                assert(b.words()[j] == h.words()[j]);
+            }
+        }
+    }
+
+    pub proof fn advance(self, fs: Seq<Function>, id: usize, bit: usize)
+        requires sel_digits_code(fs,id,bit), self.steps(fs,id,bit),
+            self.caller.heaps.len() > 0, self.caller.heaps.last().valid(), ({
+                let s = self.caller.active.vm.stack;
+                0 < s[s.len()-3].value < self.caller.heaps.last().words().len()
+            }),
+        ensures ({
+            let a = self.caller.active;
+            let b = self.next.active;
+            let s = a.vm.stack;
+            let i = s.len()-3;
+            let dst = s[i].value as int;
+            let value = s[i+1].value;
+            let width = s[i+2].value;
+            let h = self.caller.heaps.last();
+            let z = self.next.heaps.last();
+            &&& s.len() >= 3 && a.vm.frame.base <= i && self.visits.len() == width
+            &&& b.vm.stack == s.take(i).push(ReplayWord { value: 0, origin: None })
+            &&& b.id == a.id && b.slots == a.slots && b.vm.frame.pc == a.vm.frame.pc+1
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+            &&& b.vm.fuel + 12 + 39*width == a.vm.fuel && self.next.callers == self.caller.callers
+            &&& self.next.heaps.len() == self.caller.heaps.len()+width && z.valid()
+            &&& h.edited(&z,dst as usize,h.words()[dst]@ + sel_digits(value,width))
+            &&& h.grew(&z,width as int)
+        }),
+    {
+        reveal(SelDigitsCall::steps);
+        let a = self.caller.active;
+        let s = a.vm.stack;
+        let i = s.len()-3;
+        let l = self.entered.active.slots;
+        assert(l[0] == s[i] && l[1] == s[i+1] && l[2] == s[i+2]);
+        self.prefix(fs,id,bit,self.visits.len());
+        assert(self.at(self.visits.len() as int) == self.stop);
+        self.last.advance(fs,id,bit,self.stop,self.zero);
+        assert(self.visits.len() == s[i+2].value);
+        let digits = sel_digits(s[i+1].value,s[i+2].value);
+        assert(ext_equal(digits.take(self.visits.len() as int),digits));
+        assert(self.exit.active.vm.frame.pc == 20);
+        assert(self.exit.active.vm.stack == s.take(i).push(arg(0)));
+        assert(self.exit.callers.last() == a);
+        assert(self.exit.callers.drop_last() == self.caller.callers);
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> column_buffers_code(fs@,id),
+))]
+pub fn check_column_buffers(fs: &[Function], id: usize) -> bool {
+    if id >= fs.len() { return false; }
+    let c = &fs[id].code;
+    if fs[id].args != 5 || fs[id].slots != 36 || c.len() <= 18 { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 6, id < fs.len(), c@ == fs@[id as int].code@, c.len() > 18,
+            fs@[id as int].args == 5, fs@[id as int].slots == 36,
+            forall |j:int| 0 <= j < i ==> #[trigger] column_alloc(c@,j),
+        decreases 6-i,
+    ))]
+    while i < 6 {
+        let slot = if i == 0 { 20 } else { 22+i };
+        if !matches!(c[6+2*i].kind, Kind::Op(12))
+            || !matches!(c[7+2*i].kind, Kind::Local(Local::Set(k)) if k == slot) {
+            return false;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(column_alloc(c@,i as int)); }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn column_alloc(c: Seq<Instruction>, i: int) -> bool {
+    let j = if i == 0 { 20int } else { 22+i };
+    &&& c[6+2*i].kind == Kind::Op(12)
+    &&& c[7+2*i].kind == Kind::Local(Local::Set(j as usize))
+}
+
+pub open spec fn column_buffers_code(fs: Seq<Function>, id: usize) -> bool {
+    let f = fs[id as int];
+    &&& id < fs.len() && f.args == 5 && f.slots == 36 && f.code@.len() > 18
+    &&& forall |i:int| 0 <= i < 6 ==> #[trigger] column_alloc(f.code@,i)
+}
+
+/// A successful buf pushes the old handle count. The following Set
+/// consumes that word, leaving the original caller prefix intact.
+pub struct ColumnBuffers {
+    pub start: RowPoint,
+    pub points: Seq<RowPoint>,
+    pub ready: Seq<ReplayState>,
+    pub store: Seq<RowPoint>,
+    pub next: RowPoint,
+}
+
+impl ColumnBuffers {
+    #[verifier::opaque]
+    pub open spec fn pair(self, fs: Seq<Function>, id: usize, i: int) -> bool {
+        let a = self.points[i];
+        let b = self.store[i];
+        let c = self.points[i+1];
+        &&& a.moved(fs,seq![],b,self.ready[i])
+        &&& parse_local(fs,id,b.active.vm,c.active.vm,b.active.slots,c.active.slots)
+        &&& c.active.id == id && c.callers == b.callers && c.heaps == b.heaps
+    }
+
+    pub open spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
+        &&& self.points.len() == 7 && self.ready.len() == 6 && self.store.len() == 6
+        &&& self.points[0] == self.start && self.points[6] == self.next
+        &&& self.start.active.id == id && self.start.active.vm.frame.pc == 6
+        &&& self.start.heaps.len() > 0 && self.start.heaps.last().valid()
+        &&& forall |i:int| 0 <= i < 6 ==> #[trigger] self.pair(fs,id,i)
+    }
+
+    proof fn allocated(self, fs: Seq<Function>, id: usize, i: int)
+        requires column_buffers_code(fs,id), self.steps(fs,id), 0 <= i < 6,
+            ({
+                let a = self.points[i];
+                &&& a.active.id == id && a.active.vm.frame.pc == 6+2*i
+                &&& a.active.slots.len() == 36 && a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[i+1];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let j = if i == 0 { 20int } else { 22+i };
+            &&& b.heaps == a.heaps.push(z) && z.valid() && h.added(&z,seq![])
+            &&& b.active.slots == a.active.slots.update(j,arg(h.words().len() as u64))
+            &&& b.active.id == id && b.callers == a.callers
+            &&& b.active.vm.frame.pc == 8+2*i && b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.fuel+3 == a.active.vm.fuel
+        }),
+    {
+        reveal(ColumnBuffers::pair);
+        assert(self.pair(fs,id,i));
+        assert(column_alloc(fs[id as int].code@,i));
+        let a = self.points[i];
+        let v = a.active.vm;
+        let w = self.ready[i];
+        let m = self.store[i];
+        let h = &a.heaps.last();
+        let z = &m.heaps.last();
+        let k = Kind::Op(12);
+        buffer_arity(k);
+        assert(a.active.kind(fs) == k);
+        let r = choose |r| #[trigger] buffer_completion(k,seq![],h,z,v.stack,w.stack,
+            v.fuel,w.fuel,r,Ok(()));
+        assert(r.is_ok());
+        let issued = choose |issued| #[trigger] crate::procedure::issued(issued) == r
+            && h.allocate_effect(z,seq![],issued);
+        assert(issued.is_ok());
+        assert(ext_equal(z.words()[h.words().len() as int]@,Seq::<u64>::empty()));
+        assert(h.added(z,seq![]));
+        assert(r == returned(h.words().len() as u64));
+        assert(ext_equal(v.stack.take(v.stack.len() as int),v.stack));
+        assert(m.active.vm.stack == v.stack.push(arg(h.words().len() as u64)));
+        assert(m.active.vm.frame.pc == 7+2*i);
+        assert(self.points[i+1].active.vm.stack == v.stack);
+    }
+
+    proof fn prefix(self, fs: Seq<Function>, id: usize, i: nat)
+        requires column_buffers_code(fs,id), self.steps(fs,id), i <= 6,
+            self.start.active.slots.len() == 36,
+            self.start.active.vm.stack.len() == self.start.active.vm.frame.base,
+        ensures ({
+            let a = self.start;
+            let b = self.points[i as int];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let n = h.words().len() as int;
+            &&& b.active.id == id && b.callers == a.callers && b.active.slots.len() == 36
+            &&& b.active.vm.frame.pc == 6+2*i && b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.fuel+3*i == a.active.vm.fuel
+            &&& b.heaps.len() == a.heaps.len()+i && b.heaps.take(a.heaps.len() as int) == a.heaps
+            &&& z.valid() && z.words().len() == n+i
+            &&& z.active() == h.active() && z.high() == h.high() && z.used() == h.used()
+            &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
+            &&& forall |j:int| n <= j < n+i ==> (#[trigger] z.words()[j])@.len() == 0
+            &&& forall |j:int| 0 <= j < 36 ==> #[trigger] b.active.slots[j] ==
+                if j == 20 && i > 0 { arg(n as u64) }
+                else if 23 <= j < 22+i { arg((n+j-22) as u64) } else { a.active.slots[j] }
+        }),
+        decreases i,
+    {
+        if i == 0 {
+            assert(ext_equal(self.start.heaps.take(self.start.heaps.len() as int),self.start.heaps));
+        } else {
+            self.prefix(fs,id,(i-1) as nat);
+            self.allocated(fs,id,i-1);
+            let a = self.start;
+            let prev = self.points[i-1];
+            let b = self.points[i as int];
+            let n = a.heaps.last().words().len() as int;
+            let z = b.heaps.last();
+            let h = prev.heaps.last();
+            assert(ext_equal(b.heaps.take(a.heaps.len() as int),a.heaps));
+            assert forall |j:int| 0 <= j < 36 implies #[trigger] b.active.slots[j] ==
+                if j == 20 && i > 0 { arg(n as u64) }
+                else if 23 <= j < 22+i { arg((n+j-22) as u64) } else { a.active.slots[j] } by {
+                if i == 1 {} else { assert(23 <= 21+i < 28); }
+            }
+            assert forall |j:int| n <= j < n+i implies (#[trigger] z.words()[j])@.len() == 0 by {
+                if j < h.words().len() { assert(z.words()[j] == h.words()[j]); }
+            }
+        }
+    }
+
+    pub proof fn advance(self, fs: Seq<Function>, id: usize)
+        requires column_buffers_code(fs,id), self.steps(fs,id),
+            self.start.active.slots.len() == 36,
+            self.start.active.vm.stack.len() == self.start.active.vm.frame.base,
+        ensures ({
+            let a = self.start;
+            let b = self.next;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let n = h.words().len() as int;
+            let l = b.active.slots;
+            &&& a.active.id == id && a.active.vm.frame.pc == 6 && a.heaps.len() > 0 && h.valid()
+            &&& b.active.id == id && b.callers == a.callers && l.len() == 36
+            &&& b.active.vm.frame.pc == 18 && b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.fuel+18 == a.active.vm.fuel
+            &&& b.heaps.len() == a.heaps.len()+6 && b.heaps.take(a.heaps.len() as int) == a.heaps
+            &&& z.valid() && z.words().len() == n+6
+            &&& z.active() == h.active() && z.high() == h.high() && z.used() == h.used()
+            &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
+            &&& forall |j:int| n <= j < n+6 ==> (#[trigger] z.words()[j])@.len() == 0
+            &&& 0 < l[20].value < l[23].value < l[24].value < l[25].value < l[26].value
+                < l[27].value < z.words().len()
+            &&& l[20].value == n && l[20].origin.is_none()
+            &&& forall |j:int| 23 <= j < 28 ==> (#[trigger] l[j]).value == n+j-22
+                && l[j].origin.is_none()
+            &&& forall |j:int| 0 <= j < 36 && j != 20 && !(23 <= j < 28) ==>
+                #[trigger] l[j] == a.active.slots[j]
+        }),
+    {
+        self.prefix(fs,id,6);
+        let n = self.start.heaps.last().words().len() as int;
+        crate::buffer_rules::replay_limits();
+        assert(n+6 <= u64::MAX);
+    }
+}
+}
+
+// Arithmetic runs and their immediate consumers in sel_column_tables.
+const COLUMN_OPS: [Kind;63] = {
+    use Kind::{Local as L, Op, Call, If};
+    use Local::{Get, Set, Push};
+    [
+        L(Get(3)), L(Push(3)), Op(6), L(Set(4)),
+        L(Get(3)), L(Push(2)), Call(53), L(Set(5)),
+        L(Get(3)), L(Push(1)), Call(53), L(Set(6)),
+        L(Get(3)), L(Push(1)), Op(7), L(Set(7)),
+        L(Get(5)), L(Get(6)), Op(9), L(Set(8)),
+        L(Get(8)), L(Get(7)), Op(9), L(Set(9)), L(Get(4)), If(64),
+        L(Get(5)), L(Push(1)), Op(9), L(Get(6)), Op(7),
+        L(Get(8)), L(Push(1)), Op(9), L(Get(7)), Op(7), Op(8), L(Set(10)),
+        L(Get(5)), L(Get(6)), Op(7), L(Get(8)), L(Get(7)), Op(7), Op(8), L(Set(10)),
+        L(Get(12)), L(Get(9)),
+        L(Get(13)), L(Get(14)), L(Get(9)), L(Push(2)), Op(2), L(Get(10)), Op(0), Op(14),
+        L(Get(2)), L(Get(9)), L(Push(1)), Op(5), L(Get(10)), Op(8), Op(16),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn column_pc(i: int) -> int {
+    if i < 38 { i+23 } else if i < 46 { i+26 } else if i < 48 { i+42 }
+    else if i < 56 { i+49 } else { i+56 }
+}
+
+pub closed spec fn column_math_code(fs: Seq<Function>, id: usize) -> bool {
+    let f = fs[id as int];
+    &&& 53 < id < fs.len() && f.args == 3 && f.slots == 15 && f.code@.len() == 126
+    &&& sel_bit_code(fs,53)
+    &&& forall |i:int| 0 <= i < 63 ==>
+        (#[trigger] f.code@[column_pc(i)]).kind == COLUMN_OPS@[i]
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> column_math_code(fs@,id),
+))]
+pub fn check_column_math(fs: &[Function], id: usize) -> bool {
+    if id <= 53 || id >= fs.len() || !check_sel_bit(fs,53) { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    if f.args != 3 || f.slots != 15 || c.len() != 126 { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 63, c.len() == 126, c@ == fs@[id as int].code@,
+            forall |j:int| 0 <= j < i ==>
+                (#[trigger] c@[column_pc(j)]).kind == COLUMN_OPS@[j],
+        decreases 63-i,
+    ))]
+    while i < 63 {
+        let p = if i < 38 { i+23 } else if i < 46 { i+26 } else if i < 48 { i+42 }
+            else if i < 56 { i+49 } else { i+56 };
+        if !same_div_op(c[p].kind,COLUMN_OPS[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn column_total(i: u64) -> int {
+    let a = ((i/4)%2) as int;
+    let b = ((i/2)%2) as int;
+    let c = (i%2) as int;
+    if i < 8 { a+b+c } else { a-b-c }
+}
+
+pub open spec fn column_bit(i: u64) -> u64 {
+    (column_total(i)%2) as u64
+}
+
+pub open spec fn column_next(i: u64) -> u64 {
+    (column_total(i) < 0 || column_total(i) >= 2) as u64
+}
+
+pub open spec fn column_index(i: u64) -> u64 {
+    (2*column_bit(i)+column_next(i)) as u64
+}
+
+proof fn column_truth(i: u64)
+    requires i < 16,
+    ensures ({
+        let a = (i >> 2u64) & 1u64;
+        let b = (i >> 1u64) & 1u64;
+        let c = i & 1u64;
+        let parity = a ^ b;
+        let carry = (a & b) | (parity & c);
+        let borrow = ((a ^ 1u64) & b) | ((parity ^ 1u64) & c);
+        let bit = column_bit(i);
+        let next = column_next(i);
+        &&& i >> 3u64 == (i >= 8) as u64 && a == (i/4)%2 && b == (i/2)%2 && c == i%2
+        &&& bit == parity ^ c && next == if i < 8 {carry} else {borrow}
+        &&& bit < 2 && next < 2 && column_index(i) < 4
+        &&& column_index(i) == (bit << 1u64) | next
+    }),
+{
+    let a = (i >> 2u64) & 1u64;
+    let b = (i >> 1u64) & 1u64;
+    let c = i & 1u64;
+    let p = a ^ b;
+    let bit = p ^ c;
+    let carry = (a & b) | (p & c);
+    let borrow = ((a ^ 1u64) & b) | ((p ^ 1u64) & c);
+    assert(i >> 3u64 == (i >= 8) as u64 && a == (i/4)%2 && b == (i/2)%2 && c == i%2
+        && a < 2 && b < 2 && c < 2) by(bit_vector)
+        requires i < 16, a == (i >> 2u64) & 1u64, b == (i >> 1u64) & 1u64, c == i & 1u64;
+    assert(bit < 2 && carry < 2 && borrow < 2
+        && a.wrapping_add(b).wrapping_add(c) == bit.wrapping_add(carry.wrapping_mul(2))
+        && a.wrapping_add(borrow.wrapping_mul(2)) == b.wrapping_add(c).wrapping_add(bit))
+        by(bit_vector)
+        requires a < 2, b < 2, c < 2, bit == a ^ b ^ c,
+            carry == (a & b) | ((a ^ b) & c),
+            borrow == ((a ^ 1u64) & b) | ((a ^ b ^ 1u64) & c);
+    assert(a+b+c == bit+2*carry && a+2*borrow == b+c+bit);
+    let next = if i < 8 {carry} else {borrow};
+    assert(bit == column_bit(i) && next == column_next(i));
+    assert(((bit << 1u64) | next) == bit.wrapping_mul(2).wrapping_add(next))
+        by(bit_vector) requires bit < 2, next < 2;
+}
+
+pub struct ColumnMath {
+    pub start: RowPoint,
+    pub at: Seq<RowPoint>,
+    pub bits: Seq<SelBitCall>,
+    pub next: RowPoint,
+}
+
+impl ColumnMath {
+    spec fn sub(self) -> bool { self.at[48].active.vm.stack.last().value != 0 }
+
+    spec fn dest(self, p: int) -> int {
+        if p == 48 && !self.sub() { 64int } else { p+1 }
+    }
+
+    #[verifier::opaque]
+    spec fn edge(self, fs: Seq<Function>, id: usize, p: int) -> bool {
+        let a = self.at[p];
+        let b = self.at[self.dest(p)];
+        let x = a.active;
+        let y = b.active;
+        &&& x.id == id && y.id == id && a.heaps == b.heaps && a.callers == b.callers
+        &&& match fs[id as int].code@[x.vm.frame.pc as int].kind {
+            Kind::Local(_) => parse_local(fs,id,x.vm,y.vm,x.slots,y.slots),
+            Kind::Op(n) => n < 12 && x.slots == y.slots && blank_op(fs,id,x.vm,y.vm),
+            Kind::Call(53) => {
+                let call = self.bits[if p == 29 {0int} else {1int}];
+                call.caller == a && call.next == b && call.steps(fs,53)
+            },
+            Kind::If(_) => x.slots == y.slots
+                && step_result::<()>(fs,id as int,x.vm,y.vm,Ok(ReplayProgress::Moved)),
+            _ => false,
+        }
+    }
+
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
+        &&& self.at.len() >= 73 && self.bits.len() == 2 && self.at[23] == self.start
+        &&& self.next == self.at[if self.sub() {61int} else {72int}]
+        &&& forall |p:int| 23 <= p <= 48 || (self.sub() && 49 <= p <= 60)
+            || (!self.sub() && 64 <= p <= 71) ==> #[trigger] self.edge(fs,id,p)
+    }
+
+    proof fn one(self, fs: Seq<Function>, id: usize, i: int)
+        requires column_math_code(fs,id), 0 <= i < 63, self.edge(fs,id,column_pc(i)),
+            self.at[column_pc(i)].active.vm.frame.pc == column_pc(i),
+        ensures ({
+            let p = column_pc(i);
+            let a = self.at[p];
+            let b = self.at[self.dest(p)];
+            let x = a.active;
+            let y = b.active;
+            let s = x.vm.stack;
+            let t = y.vm.stack;
+            let z = t.last();
+            &&& b.heaps == a.heaps && b.callers == a.callers && y.id == id
+            &&& y.vm.frame.pc == self.dest(p) && y.vm.frame.base == x.vm.frame.base
+            &&& y.vm.frame.depth == x.vm.frame.depth
+            &&& !(COLUMN_OPS@[i] is Local) ==> x.slots == y.slots
+            &&& match COLUMN_OPS@[i] {
+                Kind::Local(op) => y.vm.fuel+1 == x.vm.fuel
+                    && t == crate::control::local_stack(op,s,x.slots)
+                    && y.slots == crate::control::local_slots(op,s,x.slots),
+                Kind::If(_) => t == s.drop_last() && y.vm.fuel+1 == x.vm.fuel,
+                Kind::Op(op) => t == s.drop_last().drop_last().push(z) && z.origin.is_some()
+                    && y.vm.fuel+4 == x.vm.fuel
+                    && crate::audit_rules::word_result(op,s[s.len()-2].value,s.last().value,z.value),
+                Kind::Call(53) => t == s.drop_last().drop_last().push(z) && y.vm.fuel+13 == x.vm.fuel
+                    && z.value == if s.last().value < 64 {
+                        (s[s.len()-2].value >> s.last().value) & 1u64
+                    } else { 0u64 },
+                _ => false,
+            }
+        }),
+    {
+        reveal(ColumnMath::edge);
+        let p = column_pc(i);
+        assert(fs[id as int].code@[column_pc(i)].kind == COLUMN_OPS@[i]);
+        let a = self.at[p].active;
+        let b = self.at[self.dest(p)].active;
+        let s = a.vm.stack;
+        if p != 48 {
+            assert(!(COLUMN_OPS@[i] is If)) by {
+                assert(i != 25);
+            }
+        }
+        match COLUMN_OPS@[i] {
+            Kind::Call(53) => {
+                self.bits[if p == 29 {0int} else {1int}].advance(fs,53);
+                assert(ext_equal(s.take(s.len()-2),s.drop_last().drop_last()));
+            },
+            Kind::Op(n) => {
+                reveal(blank_op);
+                crate::audit_rules::numeric_row(n);
+                blank_prefix(n,a.vm,b.vm);
+                assert(ext_equal(s.take(s.len()-2),s.drop_last().drop_last()));
+            },
+            _ => {},
+        }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl ColumnMath {
+    proof fn inputs(self, fs: Seq<Function>, id: usize)
+        requires column_math_code(fs,id), self.steps(fs,id), self.start.active.id == id,
+            self.start.active.vm.frame.pc == 23, self.start.active.slots.len() == 15,
+            self.start.active.slots[3].value < 16,
+            self.start.active.vm.stack.len() == self.start.active.vm.frame.base,
+        ensures ({
+            let a = self.start.active;
+            let b = self.at[39].active;
+            let l = a.slots;
+            let m = b.slots;
+            let i = l[3].value;
+            &&& b.id == id && b.vm.frame.pc == 39
+            &&& b.vm.stack == a.vm.stack && b.vm.frame.depth == a.vm.frame.depth
+            &&& b.vm.frame.base == a.vm.frame.base && self.start.callers == self.at[39].callers
+            &&& self.at[39].heaps == self.start.heaps && m.len() == 15
+            &&& m == l.update(4,m[4]).update(5,m[5]).update(6,m[6]).update(7,m[7])
+            &&& m[3] == l[3] && m[4].value == (i >= 8) as u64
+            &&& m[5].value == (i/4)%2 && m[6].value == (i/2)%2 && m[7].value == i%2
+            &&& b.vm.fuel + 46 == a.vm.fuel
+        }),
+    {
+        let i = self.start.active.slots[3].value;
+        column_truth(i);
+        self.one(fs,id,0);
+        self.one(fs,id,1);
+        self.one(fs,id,2);
+        self.one(fs,id,3);
+        self.one(fs,id,4);
+        self.one(fs,id,5);
+        self.one(fs,id,6);
+        self.one(fs,id,7);
+        self.one(fs,id,8);
+        self.one(fs,id,9);
+        self.one(fs,id,10);
+        self.one(fs,id,11);
+        self.one(fs,id,12);
+        self.one(fs,id,13);
+        self.one(fs,id,14);
+        self.one(fs,id,15);
+    }
+
+    pub proof fn advance(self, fs: Seq<Function>, id: usize)
+        requires column_math_code(fs,id), self.steps(fs,id), self.start.active.id == id,
+            self.start.active.vm.frame.pc == 23, self.start.active.slots.len() == 15,
+            self.start.active.slots[3].value < 16,
+            self.start.active.vm.stack.len() == self.start.active.vm.frame.base,
+        ensures ({
+            let a = self.start.active;
+            let b = self.next.active;
+            let l = a.slots;
+            let m = b.slots;
+            let i = l[3].value;
+            &&& b.id == id && b.vm.frame.pc == if i < 8 {72int} else {61int}
+            &&& b.vm.stack == a.vm.stack && b.vm.frame.depth == a.vm.frame.depth
+            &&& b.vm.frame.base == a.vm.frame.base && self.start.callers == self.next.callers
+            &&& self.next.heaps == self.start.heaps && m.len() == 15
+            &&& m == l.update(4,m[4]).update(5,m[5]).update(6,m[6]).update(7,m[7])
+                .update(8,m[8]).update(9,m[9]).update(10,m[10])
+            &&& m[3] == l[3] && m[4].value == (i >= 8) as u64
+            &&& m[5].value == (i/4)%2 && m[6].value == (i/2)%2 && m[7].value == i%2
+            &&& m[8].value == m[5].value ^ m[6].value && m[9].value == column_bit(i)
+            &&& m[10].value == column_next(i) && m[9].origin.is_some() && m[10].origin.is_some()
+            &&& column_bit(i) < 2 && column_next(i) < 2 && column_index(i) < 4
+            &&& b.vm.fuel + (if i < 8 {79int} else {89int}) == a.vm.fuel
+        }),
+    {
+        let i = self.start.active.slots[3].value;
+        column_truth(i);
+        self.inputs(fs,id);
+        self.one(fs,id,16);
+        self.one(fs,id,17);
+        self.one(fs,id,18);
+        self.one(fs,id,19);
+        self.one(fs,id,20);
+        self.one(fs,id,21);
+        self.one(fs,id,22);
+        self.one(fs,id,23);
+        self.one(fs,id,24);
+        self.one(fs,id,25);
+        assert(self.sub() == (i >= 8));
+        assert(self.at[47].active.slots[9].value == column_bit(i));
+        if self.sub() {
+            self.one(fs,id,26);
+            self.one(fs,id,27);
+            self.one(fs,id,28);
+            self.one(fs,id,29);
+            self.one(fs,id,30);
+            self.one(fs,id,31);
+            self.one(fs,id,32);
+            self.one(fs,id,33);
+            self.one(fs,id,34);
+            self.one(fs,id,35);
+            self.one(fs,id,36);
+            self.one(fs,id,37);
+        } else {
+            self.one(fs,id,38);
+            self.one(fs,id,39);
+            self.one(fs,id,40);
+            self.one(fs,id,41);
+            self.one(fs,id,42);
+            self.one(fs,id,43);
+            self.one(fs,id,44);
+            self.one(fs,id,45);
+        }
+        assert(self.next.active.slots[10].value == column_next(i));
+    }
+
+    // The caller supplies preservation across the intervening string work.
+    pub closed spec fn uses(self, fs: Seq<Function>, id: usize) -> bool {
+        &&& self.at.len() >= 119
+        &&& forall |p:int| p == 88 || p == 97 || p == 112 ==> ({
+            let a = #[trigger] self.at[p].active;
+            let l = a.slots;
+            let m = self.next.active.slots;
+            &&& a.id == id && a.vm.frame.pc == p && a.vm.stack.len() == a.vm.frame.base
+            &&& l.len() == 15 && l[2] == m[2] && l[9] == m[9] && l[10] == m[10] && l[14] == m[14]
+        })
+        &&& forall |p:int| 88 <= p <= 89 || 97 <= p <= 103 || 112 <= p <= 117
+            ==> #[trigger] self.edge(fs,id,p)
+    }
+
+    pub proof fn consume(self, fs: Seq<Function>, id: usize)
+        requires column_math_code(fs,id), self.steps(fs,id), self.uses(fs,id), self.start.active.id == id,
+            self.start.active.vm.frame.pc == 23, self.start.active.slots.len() == 15,
+            self.start.active.slots[3].value < 16,
+            self.start.active.vm.stack.len() == self.start.active.vm.frame.base,
+        ensures ({
+            let i = self.start.active.slots[3].value;
+            let m = self.next.active.slots;
+            let w = self.at[90].active;
+            let r = self.at[104].active;
+            let f = self.at[118].active;
+            let a = self.at[88].active;
+            let b = self.at[97].active;
+            let c = self.at[112].active;
+            &&& w.id == id && w.vm.frame.pc == 90 && w.slots == a.slots
+            &&& w.vm.stack == a.vm.stack.push(a.slots[12]).push(m[9])
+            &&& w.vm.stack.last().value == column_bit(i)
+            &&& r.id == id && r.vm.frame.pc == 104 && r.kind(fs) == Kind::Op(14)
+            &&& r.vm.stack == b.vm.stack.push(b.slots[13]).push(m[14]).push(r.vm.stack.last())
+            &&& r.vm.stack.last().value == column_index(i) && r.vm.stack.last().origin.is_some()
+            &&& f.id == id && f.vm.frame.pc == 118 && f.kind(fs) == Kind::Op(16)
+            &&& f.vm.stack == c.vm.stack.push(m[2]).push(f.vm.stack.last())
+            &&& f.vm.stack.last().value == column_index(i) && f.vm.stack.last().origin.is_some()
+            &&& column_index(i) < 4
+        }),
+    {
+        self.advance(fs,id);
+        let i = self.start.active.slots[3].value;
+        column_truth(i);
+        assert(self.at[88].active.vm.frame.pc == 88);
+        self.one(fs,id,46);
+        self.one(fs,id,47);
+        assert(self.at[97].active.vm.frame.pc == 97);
+        self.one(fs,id,48);
+        self.one(fs,id,49);
+        self.one(fs,id,50);
+        assert(self.at[100].active.vm.stack.last().value == column_bit(i));
+        self.one(fs,id,51);
+        self.one(fs,id,52);
+        assert(self.at[102].active.vm.stack.last().value == column_bit(i)*2);
+        self.one(fs,id,53);
+        assert(self.at[103].active.vm.stack.last().value == column_next(i));
+        self.one(fs,id,54);
+        assert(self.at[104].active.vm.stack.last().value == column_index(i));
+        assert(fs[id as int].code@[column_pc(55)].kind == Kind::Op(14));
+        assert(self.at[112].active.vm.frame.pc == 112);
+        self.one(fs,id,56);
+        self.one(fs,id,57);
+        self.one(fs,id,58);
+        self.one(fs,id,59);
+        self.one(fs,id,60);
+        self.one(fs,id,61);
+        assert(fs[id as int].code@[column_pc(62)].kind == Kind::Op(16));
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
