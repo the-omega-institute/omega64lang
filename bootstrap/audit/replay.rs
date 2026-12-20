@@ -924,6 +924,8 @@ mod call_regressions {
         let line = front_id(&fs, "fn line_end ");
         let parse = front_id(&fs, "fn parse ");
         for (text, start, end, stop, expected) in [
+            ("", 0, 0, 0, vec![]),
+            ("a\n\n", 2, 2, 2, vec![]),
             ("abc\n\tplus\u{c}12 $0 0#x\nraw", 4, 19, 17, vec!["plus", "12", "$0", "0"]),
             ("#plus 12 3 4", 0, 12, 0, vec![]),
             ("x y z 0 extra sixth", 0, 19, 13, vec!["x", "y", "z", "0", "extra"]),
@@ -936,7 +938,10 @@ mod call_regressions {
             vm.bytes = COMPILER.as_bytes();
             let src = vm.allocate(text.as_bytes()).unwrap();
             let mut stack = vec![src, literal(start)];
+            let fuel = vm.fuel;
             vm.call(parse, line, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            let terminal = if end as usize == text.len() { 12 } else { 24 };
+            assert_eq!(fuel - vm.fuel, 2 + 30 * (end-start) as usize + terminal, "{text:?}");
             assert_eq!(stack.len(), 1);
             assert_eq!(stack[0].value, end, "{text:?}");
             let before = vm.heap.counters();
@@ -970,6 +975,64 @@ mod call_regressions {
                 assert_eq!(heap[handle as usize], word.bytes().map(u64::from).collect::<Vec<_>>());
             }
         }
+    }
+
+    #[test]
+    fn front_fields_entry_keeps_stop_and_charges_each_argument_once() {
+        use omega64lang_core::front_guard::check_fields;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let fields = front_id(&fs, "fn fields_of ");
+        let line = front_id(&fs, "fn line_end ");
+        let row = front_id(&fs, "fn parse_row ");
+        let caller = Word { value: 8, origin: Some((2, 8)) };
+        let start = Word { value: 0, origin: Some((3, 0)) };
+        let src = Word { value: 1, origin: Some((0, 1)) };
+        let run = |program: &[Function], bytes: &[u8], fuel: usize, stop: Word| {
+            let mut vm = interpreter(program, fuel);
+            vm.bytes = bytes;
+            let input: &[u8] = if stop.value == 0 { b"\n" } else { b"x\n" };
+            assert_eq!(vm.allocate(input).unwrap().value, src.value);
+            let mut slots = [Word::default(); 64];
+            slots[0] = src;
+            slots[3] = start;
+            slots[5] = literal(42);
+            let mut expected = slots;
+            if fuel > 0 { expected[5] = stop; }
+            let mut stack = vec![caller, stop];
+            let frame = ReplayFrame { pc: 20, depth: 2, base: 1 };
+            let err = vm.function(parse, &mut slots, frame, &mut stack).unwrap_err();
+            let (id, pc, suffix) = match fuel {
+                0..=4 => (parse, 20 + fuel, ""),
+                5..=8 => (parse, 25, " while entering function"),
+                _ => (fields, 0, ""),
+            };
+            let pos = fs[id].code[pc].pos;
+            assert_eq!(err, format!("fn {id}, source byte {pos}: tick limit exceeded{suffix}"));
+            assert_eq!((vm.stats.ticks, vm.fuel), (fuel, 0));
+            assert_eq!(slots, expected);
+            stack
+        };
+        let stop = Word { value: 0, origin: Some((5, 0)) };
+        let at = |fuel| run(&fs, COMPILER.as_bytes(), fuel, stop);
+        assert_eq!(at(0), [caller, stop]);
+        let args = [caller, src, start, stop, literal(1)];
+        for n in 0..4 {
+            assert_eq!(at(1 + n), args[..=n]);
+            assert_eq!(at(9 - n), args[..=n]);
+        }
+        assert_eq!(at(5), args);
+
+        // Same empty line, values and diagnostic location. Only the third argument's origin changes.
+        let text = COMPILER.replacen("src i stop 1 fields_of", "src i i    1 fields_of", 1);
+        let changed = source::parse(text.as_bytes()).unwrap();
+        omega64lang_core::procedure::check_program(&changed, &PRIMITIVES).unwrap();
+        assert!(!check_fields(&changed, parse, line, fields, row));
+        let wrong = run(&changed, text.as_bytes(), 5, stop);
+        assert_eq!(wrong, [caller, src, start, start, literal(1)]);
+        let end = literal(1);
+        assert_eq!(run(&fs, COMPILER.as_bytes(), 5, end), [caller, src, start, end, literal(1)]);
+        assert_eq!(run(&changed, text.as_bytes(), 5, end), wrong);
     }
 
     #[test]
