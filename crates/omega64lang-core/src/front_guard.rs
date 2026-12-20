@@ -2359,14 +2359,21 @@ pub proof fn source_fields(
 pub proof fn source_operand(
     fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize, frame: Seq<u64>,
     s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, run: FieldTrace,
-    path: Seq<ReplayHeap>, h: &ReplayHeap, l: Seq<u64>, token: u64,
+    trace: RowTrace, w: Writers, bytes: Seq<u8>, h: &ReplayHeap, l: Seq<u64>, token: u64,
     number: usize, start: usize, outputs: Seq<u64>, views: Seq<Layout>,
 )
     requires field_sites(fs, parse, line, fields, row),
         front_execution(fs, line, fields, s, p, src, t, before, run),
         frame.len() == 8, frame[0] == src, frame[3] == p,
         l.len() == 24, l[0] == t, l[9] < 3, l[10] == l[9]+1, l[10] < run.log.len(),
-        field_history(path, t), path[0] == run.heap.last(), path.last() == *h,
+        w.row == row, trace.observed(fs, w, t, run.heap.last(), bytes),
+        ({
+            let end = trace.points.last();
+            &&& end.heaps.last() == *h && end.active.id == row && end.callers.len() == 0
+            &&& end.active.vm.frame.pc + 83 == start
+            &&& end.active.slots.len() == l.len()
+            &&& forall |i:int| 0 <= i < l.len() ==> #[trigger] l[i] == end.active.slots[i].value
+        }),
         token == h.words()[t as int]@[l[10] as int],
         row_storage(h, l, outputs, views), 1 <= l[6] <= 33, l[7] == machine_arity(l[6]),
         forall |op: u64, slot: u64, edge: bool| 1 <= op <= 33 && slot < 3
@@ -2375,6 +2382,8 @@ pub proof fn source_operand(
         source_field(s, p, l[10] as nat), outputs, views),
 {
     source_fields(fs, parse, line, fields, row, frame, s, p, src, t, before, run);
+    trace.prefix(fs, w, t, run.heap.last(), bytes, trace.ready.len());
+    let path = trace.points.last().heaps;
     preserve_fields(path, t, (path.len()-1) as nat);
     assert(path[path.len()-1] == *h);
     assert(run.heap.last().words()[t as int] == h.words()[t as int]);
@@ -3406,6 +3415,367 @@ impl Writers {
             preserve_fields(path, table, (path.len()-1) as nat);
             assert(path[path.len()-1] == path.last());
             Self::fresh(k, bytes, &path.last(), next, base, stack, post, fuel, left);
+        }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+use crate::control::{frame_prefix, ReplayProgress};
+use crate::procedure::{ReplayState, point, arrived, dispatch_step, step_result, buffer_kind};
+
+/// The host saves the caller's locals and PC. Its stack here is a ghost
+/// snapshot from before argument transfer, not a second physical stack.
+pub struct RowFrame {
+    pub id: usize,
+    pub vm: ReplayState,
+    pub slots: Seq<ReplayWord>,
+}
+
+pub struct RowPoint {
+    pub active: RowFrame,
+    pub callers: Seq<RowFrame>,
+    pub heaps: Seq<ReplayHeap>,
+}
+
+impl RowFrame {
+    pub open spec fn kind(self, fs: Seq<Function>) -> Kind {
+        fs[self.id as int].code@[self.vm.frame.pc as int].kind
+    }
+
+    pub open spec fn live(self, fs: Seq<Function>, w: Writers, t: u64, limit: nat) -> bool {
+        &&& self.id < fs.len()
+        &&& w.frame(fs, self.id, self.vm.frame.pc as int, self.vm.frame.base,
+            self.vm.stack, self.slots, t, limit)
+    }
+
+    /// Each link names the exact Call instruction to resume. Crossing a
+    /// link uses only the words below the arguments, including K5 origins.
+    pub open spec fn saved(self, fs: Seq<Function>, w: Writers, t: u64, limit: nat,
+        parents: Seq<RowFrame>, outer: Seq<ReplayWord>) -> bool
+        decreases parents.len(),
+    {
+        let base = self.vm.frame.base;
+        if parents.len() == 0 {
+            self.id == w.row && base == outer.len() && self.vm.stack.take(base as int) == outer
+        } else {
+            let p = parents.last();
+            &&& p.live(fs, w, t, limit)
+            &&& p.kind(fs) == Kind::Call(self.id)
+            &&& base + fs[self.id as int].args == p.vm.stack.len()
+            &&& p.vm.frame.base <= base && self.vm.frame.depth == p.vm.frame.depth + 1
+            &&& self.vm.fuel <= p.vm.fuel
+            &&& frame_prefix(p.vm.stack, self.vm.stack, base as nat)
+            &&& p.saved(fs, w, t, limit, parents.drop_last(), outer)
+        }
+    }
+
+    proof fn still_saved(self, fs: Seq<Function>, w: Writers, t: u64, limit: nat,
+        parents: Seq<RowFrame>, outer: Seq<ReplayWord>, next: RowFrame)
+        requires self.saved(fs, w, t, limit, parents, outer),
+            self.id == next.id, self.vm.frame.base == next.vm.frame.base,
+            self.vm.frame.depth == next.vm.frame.depth, next.vm.fuel <= self.vm.fuel,
+            frame_prefix(self.vm.stack, next.vm.stack, self.vm.frame.base as nat),
+        ensures next.saved(fs, w, t, limit, parents, outer),
+    {}
+
+    proof fn depth(self, fs: Seq<Function>, w: Writers, t: u64, limit: nat)
+        requires self.live(fs, w, t, limit), valid_program(fs, PRIMITIVES@),
+        ensures arrived(fs, PRIMITIVES@, self.id as int, point(self.vm)),
+    {
+        let id = self.id as int;
+        let pc = self.vm.frame.pc as int;
+        assert(crate::procedure::valid_function(fs, PRIMITIVES@, id));
+        assert(crate::procedure::valid_row(fs, PRIMITIVES@, id, pc));
+        match self.kind(fs) { Kind::Return | Kind::Finish => {}, _ => {} }
+    }
+}
+
+impl RowPoint {
+    pub open spec fn safe(self, fs: Seq<Function>, w: Writers, t: u64,
+        first: ReplayHeap, outer: Seq<ReplayWord>) -> bool {
+        &&& field_history(self.heaps, t) && self.heaps[0] == first
+        &&& self.active.live(fs, w, t, first.words().len())
+        &&& self.active.saved(fs, w, t, first.words().len(), self.callers, outer)
+    }
+
+    /// Successful enter_replay_child starting from a zeroed local array.
+    pub open spec fn call(self, fs: Seq<Function>, next: RowPoint) -> bool {
+        let p = self.active;
+        let c = next.active;
+        let base = c.vm.frame.base;
+        let n = fs[c.id as int].args;
+        &&& p.kind(fs) == Kind::Call(c.id) && c.id < fs.len()
+        &&& next.callers == self.callers.push(p) && next.heaps == self.heaps
+        &&& c.vm.frame.pc == 0 && c.vm.frame.depth == p.vm.frame.depth + 1
+        &&& c.vm.fuel + n == p.vm.fuel
+        &&& base == c.vm.stack.len() && base + n == p.vm.stack.len()
+        &&& c.vm.stack == p.vm.stack.take(base as int)
+        &&& c.slots.len() == fs[c.id as int].slots
+        &&& forall |i:int| 0 <= i < c.slots.len() ==> #[trigger] c.slots[i] ==
+            if i < n { p.vm.stack[base+i] } else { ReplayWord { value: 0, origin: None } }
+    }
+
+    /// The child's return dispatch is followed by the parent's dispatch
+    /// on the same stack and residual fuel, with no data instruction.
+    pub open spec fn resume(self, fs: Seq<Function>, next: RowPoint) -> bool {
+        let c = self.active;
+        let p = self.callers.last();
+        let ready = ReplayState { frame: p.vm.frame, ..c.vm };
+        &&& self.callers.len() > 0 && next.callers == self.callers.drop_last()
+        &&& self.heaps == next.heaps
+        &&& matches!(c.kind(fs), Kind::Return | Kind::Finish)
+        &&& step_result::<()>(fs, c.id as int, c.vm, c.vm, Ok(ReplayProgress::Returned))
+        &&& next.active.id == p.id && next.active.slots == p.slots
+        &&& step_result::<()>(fs, p.id as int, ready, next.active.vm, Ok(ReplayProgress::Moved))
+    }
+}
+
+proof fn shorter_prefix(a: Seq<ReplayWord>, b: Seq<ReplayWord>, n: nat, k: nat)
+    requires frame_prefix(a, b, n), k <= n,
+    ensures frame_prefix(a, b, k),
+{
+    assert(ext_equal(a.take(n as int).take(k as int), a.take(k as int)));
+    assert(ext_equal(b.take(n as int).take(k as int), b.take(k as int)));
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl RowPoint {
+    proof fn push(self, fs: Seq<Function>, w: Writers, t: u64, first: ReplayHeap,
+        outer: Seq<ReplayWord>, next: RowPoint)
+        requires valid_program(fs, PRIMITIVES@), w.message < w.layout < w.row, t > 0,
+            self.safe(fs, w, t, first, outer), self.call(fs, next),
+        ensures next.safe(fs, w, t, first, outer),
+    {
+        let p = self.active;
+        let c = next.active;
+        let base = c.vm.frame.base;
+        let limit = first.words().len();
+        p.depth(fs, w, t, limit);
+        assert(p.kind(fs) == Kind::Call(c.id));
+        assert(p.vm.frame.base <= base);
+        assert forall |i:int| 0 <= i < c.slots.len() implies #[trigger] c.slots[i].value ==
+            if i < fs[c.id as int].args { p.vm.stack[base+i].value } else { 0u64 }
+        by { assert(c.slots[i] == next.active.slots[i]); }
+        w.enter_helper(fs, p.id, p.vm.frame.pc as int, p.vm.frame.base, p.vm.stack, p.slots,
+            t, limit, c.id, base, c.vm.stack, c.slots);
+        assert(ext_equal(c.vm.stack.take(base as int), c.vm.stack));
+        assert(ext_equal(next.callers.drop_last(), self.callers));
+        assert(next.callers.last() == p);
+        assert(c.saved(fs, w, t, limit, next.callers, outer));
+    }
+
+    proof fn pop(self, fs: Seq<Function>, w: Writers, t: u64, first: ReplayHeap,
+        outer: Seq<ReplayWord>, next: RowPoint)
+        requires valid_program(fs, PRIMITIVES@),
+            forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX,
+            self.safe(fs, w, t, first, outer), self.resume(fs, next),
+        ensures next.safe(fs, w, t, first, outer),
+            next.active.vm.stack == self.active.vm.stack,
+            next.active.vm.stack.len() == self.active.vm.frame.base + 1,
+    {
+        let p = self.callers.last();
+        let c = self.active;
+        let b = next.active;
+        let limit = first.words().len();
+        let base = c.vm.frame.base;
+        let args = fs[c.id as int].args;
+        c.depth(fs, w, t, limit);
+        dispatch_step::<()>(fs, PRIMITIVES@, c.id as int, c.vm, c.vm, c.vm,
+            Ok(ReplayProgress::Returned));
+        assert(p.live(fs, w, t, limit));
+        p.depth(fs, w, t, limit);
+        let ready = ReplayState { frame: p.vm.frame, ..c.vm };
+        assert(p.kind(fs) == Kind::Call(c.id));
+        assert(crate::procedure::prepared(fs, PRIMITIVES@, p.id as int, p.vm, ready));
+        dispatch_step::<()>(fs, PRIMITIVES@, p.id as int, p.vm, ready, b.vm, Ok(ReplayProgress::Moved));
+        assert(b.vm.stack == c.vm.stack);
+        shorter_prefix(p.vm.stack, b.vm.stack, base as nat, p.vm.frame.base as nat);
+        w.advance(fs, p.id, point(p.vm), point(b.vm), p.vm.frame.base,
+            p.vm.stack, p.slots, b.vm.stack, b.slots, t, limit, args, 1);
+        p.still_saved(fs, w, t, limit, next.callers, outer, b);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl RowPoint {
+    /// Snapshot between data execution and dispatch. For non-buffer host
+    /// operations retain only the stack shape from delivered / numeric /
+    /// raw completion. The returned word can have any value and origin.
+    pub open spec fn moved(self, fs: Seq<Function>, bytes: Seq<u8>,
+        next: RowPoint, ready: ReplayState) -> bool {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        let base = a.vm.frame.base;
+        let pre = a.vm.stack;
+        let h = self.heaps.last();
+        let post = next.heaps.last();
+        &&& self.callers == next.callers && a.id == b.id
+        &&& crate::procedure::committed::<()>(fs, PRIMITIVES@, a.id as int, a.vm, ready, b.vm)
+        &&& if buffer_kind(k) {
+            &&& next.heaps == self.heaps.push(post) && post.valid()
+            &&& buffer_transition(k, bytes, &h, &post, base, pre, ready.stack,
+                a.vm.fuel, ready.fuel, Ok(()))
+        } else { next.heaps == self.heaps }
+        &&& match k {
+            Kind::Call(_) => false,
+            Kind::Local(op) => ready.stack == crate::control::local_stack(op, pre, a.slots)
+                && b.slots == crate::control::local_slots(op, pre, a.slots),
+            Kind::Op(i) if !buffer_kind(k) => {
+                let n = pre.len()-PRIMITIVES@[i as int].1;
+                &&& b.slots == a.slots
+                &&& ready.stack == if PRIMITIVES@[i as int].2 == 1 {
+                    pre.take(n).push(ready.stack.last())
+                } else { pre.take(n) }
+            }
+            _ => b.slots == a.slots,
+        }
+    }
+
+    proof fn advance_row(self, fs: Seq<Function>, w: Writers, t: u64, first: ReplayHeap,
+        outer: Seq<ReplayWord>, bytes: Seq<u8>, next: RowPoint, ready: ReplayState)
+        requires valid_program(fs, PRIMITIVES@),
+            forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX,
+            self.safe(fs, w, t, first, outer), self.moved(fs, bytes, next, ready),
+        ensures next.safe(fs, w, t, first, outer),
+    {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        let id = a.id as int;
+        let limit = first.words().len();
+        let base = a.vm.frame.base;
+        let pre = a.vm.stack;
+        let post = b.vm.stack;
+        a.depth(fs, w, t, limit);
+        dispatch_step::<()>(fs, PRIMITIVES@, id, a.vm, ready, b.vm, Ok(ReplayProgress::Moved));
+        let (take, give) = effect(k, id, fs[id].slots, fs, PRIMITIVES@).unwrap();
+        let n = pre.len()-take;
+        let h = self.heaps.last();
+        let after = next.heaps.last();
+        if buffer_kind(k) {
+            w.record(fs, a.id, a.vm.frame.pc as int, base, pre, a.slots, t, self.heaps,
+                bytes, &after, ready.stack, a.vm.fuel, ready.fuel, Some(Ok(())));
+            let r = choose |r| #[trigger] buffer_completion(k, bytes, &h, &after, pre,
+                ready.stack, a.vm.fuel, ready.fuel, r, Ok(()));
+            assert(crate::procedure::data_cost(k, PRIMITIVES@).unwrap().0 == take);
+            assert(post == ready.stack);
+            assert(ext_equal(post.take(n), pre.take(n)));
+        } else {
+            match k {
+                Kind::Local(op) => {
+                    assert(post == ready.stack);
+                    match op { Local::Set(_) => {}, _ => {} }
+                }
+                Kind::Op(_) => { assert(post == ready.stack); }
+                Kind::If(_) => { assert(post == pre.drop_last()); }
+                _ => { assert(post == pre); }
+            }
+            assert(ext_equal(post.take(n), pre.take(n)));
+        }
+        shorter_prefix(pre, post, n as nat, base as nat);
+        w.advance(fs, a.id, point(a.vm), point(b.vm), base, pre, a.slots, post, b.slots,
+            t, limit, take, give);
+        a.still_saved(fs, w, t, limit, self.callers, outer, b);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Finite prefix, stopped at any instruction boundary (including inside
+/// a helper). Only ordinary moves use an intermediate data-step snapshot.
+pub struct RowTrace {
+    pub points: Seq<RowPoint>,
+    pub ready: Seq<ReplayState>,
+}
+
+impl RowTrace {
+    pub open spec fn edge(self, fs: Seq<Function>, bytes: Seq<u8>, i: int) -> bool {
+        let a = self.points[i];
+        let b = self.points[i+1];
+        a.call(fs, b) || a.resume(fs, b) || a.moved(fs, bytes, b, self.ready[i])
+    }
+
+    pub open spec fn observed(self, fs: Seq<Function>, w: Writers, t: u64,
+        first: ReplayHeap, bytes: Seq<u8>) -> bool {
+        let start = self.points[0];
+        let a = start.active;
+        &&& valid_program(fs, PRIMITIVES@) && w.message < w.layout < w.row < fs.len()
+        &&& w.checked(fs, w.row, fs[w.row as int].code@.len() as int)
+        &&& forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX
+        &&& first.valid() && t > 0
+        &&& self.points.len() == self.ready.len()+1 && start.heaps == seq![first]
+        &&& start.callers.len() == 0 && a.id == w.row && a.vm.frame.pc == 0
+        &&& a.vm.stack.len() == a.vm.frame.base && a.slots.len() == fs[w.row as int].slots
+        &&& a.slots[0].value == t && a.slots[1].value < t
+        &&& forall |i:int| 5 <= i < a.slots.len() ==> #[trigger] a.slots[i].value == 0
+        &&& forall |i:int| 0 <= i < self.ready.len() ==> #[trigger] self.edge(fs, bytes, i)
+    }
+
+    pub proof fn prefix(self, fs: Seq<Function>, w: Writers, t: u64,
+        first: ReplayHeap, bytes: Seq<u8>, n: nat)
+        requires self.observed(fs, w, t, first, bytes), n < self.points.len(),
+        ensures self.points[n as int].safe(fs, w, t, first, self.points[0].active.vm.stack),
+        decreases n,
+    {
+        let b = self.points[n as int];
+        let outer = self.points[0].active.vm.stack;
+        if n == 0 {
+            let a = b.active;
+            w.enter_row(fs, a.vm.frame.base, outer, a.slots, t, first.words().len());
+            assert(ext_equal(outer.take(a.vm.frame.base as int), outer));
+            assert(a.saved(fs, w, t, first.words().len(), b.callers, outer));
+            assert(field_history(b.heaps, t));
+        } else {
+            let i = n-1;
+            self.prefix(fs, w, t, first, bytes, i as nat);
+            assert(self.edge(fs, bytes, i));
+            let p = self.points[i];
+            if p.call(fs, b) {
+                p.push(fs, w, t, first, outer, b);
+            } else if p.resume(fs, b) {
+                p.pop(fs, w, t, first, outer, b);
+            } else {
+                p.advance_row(fs, w, t, first, outer, bytes, b, self.ready[i]);
+            }
+        }
+    }
+
+    /// Errors terminate the prefix. A buffer operation may already have
+    /// changed the heap before failing to deliver its result.
+    pub proof fn stopped(self, fs: Seq<Function>, w: Writers, t: u64,
+        first: ReplayHeap, bytes: Seq<u8>, after: &ReplayHeap, stack: Seq<ReplayWord>,
+        left: usize, failure: Option<crate::procedure::DataFault<crate::procedure::BufferFault>>)
+        requires self.observed(fs, w, t, first, bytes), after.valid(),
+            ({
+                let end = self.points.last();
+                let a = end.active;
+                match failure {
+                    None => *after == end.heaps.last(),
+                    Some(e) => buffer_kind(a.kind(fs)) && buffer_transition(a.kind(fs), bytes,
+                        &end.heaps.last(), after, a.vm.frame.base, a.vm.stack, stack,
+                        a.vm.fuel, left, Err(e)),
+                }
+            }),
+        ensures retains(&first, after, t, first.words().len()),
+    {
+        self.prefix(fs, w, t, first, bytes, self.ready.len());
+        let end = self.points.last();
+        let a = end.active;
+        match failure {
+            Some(e) => w.record(fs, a.id, a.vm.frame.pc as int, a.vm.frame.base,
+                a.vm.stack, a.slots, t, end.heaps, bytes, after, stack, a.vm.fuel, left, Some(Err(e))),
+            None => {
+                preserve_fields(end.heaps, t, (end.heaps.len()-1) as nat);
+                assert(end.heaps[end.heaps.len()-1] == *after);
+            }
         }
     }
 }

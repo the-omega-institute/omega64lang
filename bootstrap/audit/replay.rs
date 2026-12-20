@@ -1188,6 +1188,8 @@ mod call_regressions {
             assert_eq!(stack[0].value as usize, first);
             let after = vm.heap.buffers().len();
             let original = vm.heap.buffers()[first..after].to_vec();
+            let saved = [Word { value: 7, origin: Some((1, 0)) }, Word { value: 7, origin: Some((1, 1)) }];
+            stack.splice(..0, saved);
             stack.extend([rows, names, index, literal(1)]);
             vm.fuel = fuel;
             vm.stats.watch_row = Some(row);
@@ -1195,14 +1197,17 @@ mod call_regressions {
             assert_eq!(vm.stats.watched_rows, 1);
             assert_eq!(vm.stats.fields, None);
             assert_eq!(vm.heap.buffers()[first..after], original, "{text}");
+            assert_eq!(stack.get(..saved.len()), Some(saved.as_slice()), "{text}");
             if let Some(expected) = error {
                 let reason = result.unwrap_err();
                 assert!(reason.ends_with(expected), "{text}: {reason}");
                 if fuel < TICK_LIMIT {
-                    assert!(!vm.heap.buffers()[rows.value as usize].is_empty());
+                    assert_eq!(vm.fuel, 0);
+                    assert_eq!(vm.heap.buffers()[rows.value as usize], [22, 0]);
                 }
             } else {
                 result.unwrap();
+                assert_eq!(&stack[saved.len()..], &[literal(0)]);
                 assert_eq!(vm.heap.buffers()[rows.value as usize],
                     [22, 0, 12, 3, 0, 12, 3, 0, 15, 0, 1]);
             }
