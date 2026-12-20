@@ -2188,6 +2188,7 @@ spec fn dispatch(c: Seq<Instruction>, l: Seq<u64>, lf: u64, t: u64, has_fields: 
     &&& read(c, 21, a, l[0]) && read(c, 22, a, l[3]) && read(c, 23, a, lf)
     &&& read(c, 24, a, 1) && c[25].kind == Kind::Call(fields) && write(c, 26, a, t, b)
     &&& read(c, 27, b, t) && c[28].kind == Kind::Op(13)
+    &&& c[26].kind == Kind::Local(Local::Set(6)) && c[27].kind == Kind::Local(Local::Get(6))
     &&& branch(c, 29, has_fields, if has_fields { 30int } else { 38int })
     &&& has_fields ==> {
         &&& read(c, 30, b, t) && read(c, 31, b, l[2]) && read(c, 32, b, l[1])
@@ -2359,16 +2360,19 @@ pub proof fn source_fields(
 pub proof fn source_operand(
     fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize, frame: Seq<u64>,
     s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, run: FieldTrace,
-    entry: RowEntry, trace: RowTrace, w: Writers, bytes: Seq<u8>, h: &ReplayHeap, l: Seq<u64>, token: u64,
+    gate: TableBranch, entry: RowEntry, trace: RowTrace, w: Writers,
+    bytes: Seq<u8>, h: &ReplayHeap, l: Seq<u64>, token: u64,
     number: usize, start: usize, outputs: Seq<u64>, views: Seq<Layout>,
 )
     requires field_sites(fs, parse, line, fields, row),
         front_execution(fs, line, fields, s, p, src, t, before, run),
         frame.len() == 8, frame[0] == src, frame[3] == p,
         l.len() == 24, l[0] == t, l[9] < 3, l[10] == l[9]+1, l[10] < run.log.len(),
-        w.row == row, frame[2] < t,
-        entry.transfer(fs, parse, row, frame.update(5, run.stop).update(6, t), trace.points[0].active),
-        trace.replay(fs, w, run.heap.last(), bytes),
+        w.row == row, frame[2] <= usize::MAX, before.handle(frame[2] as usize),
+        gate.observed(fs, parse, bytes, frame, t, run), gate.slots == entry.slots,
+        entry.loads(fs, parse, row, trace.points[0].active),
+        step_result::<()>(fs, parse as int, gate.test, entry.states[0], Ok(ReplayProgress::Moved)),
+        trace.replay(fs, w, gate.heap, bytes),
         ({
             let end = trace.points.last();
             &&& end.heaps.last() == *h && end.active.id == row && end.callers.len() == 0
@@ -2382,8 +2386,14 @@ pub proof fn source_operand(
             ==> #[trigger] covered(fs, row, number, start, op, slot, edge),
     ensures operand_path(fs, row, number, start, h, l, token,
         source_field(s, p, l[10] as nat), outputs, views),
+        trace.points[0].active.vm.fuel + 16 == gate.store.fuel,
+        trace.points[0].active.vm.stack == gate.store.stack.drop_last(),
 {
     source_fields(fs, parse, line, fields, row, frame, s, p, src, t, before, run);
+    assert(fs[parse as int].code@.len() <= usize::MAX);
+    gate.decide::<()>(fs, parse, line, fields, row, frame, s, p, src, t, before, run,
+        bytes, entry.states[0], Ok(ReplayProgress::Moved));
+    assert(entry.states[0].frame.pc == 30);
     entry.arguments(fs, parse, line, fields, row, frame, run.stop, t, trace.points[0].active);
     assert(trace.observed(fs, w, t, run.heap.last(), bytes));
     trace.prefix(fs, w, t, run.heap.last(), bytes, trace.ready.len());
@@ -3791,30 +3801,38 @@ pub struct RowEntry {
     pub slots: Seq<ReplayWord>,
 }
 
+pub open spec fn parse_local(fs: Seq<Function>, parse: usize, a: ReplayState, b: ReplayState,
+    slots: Seq<ReplayWord>, after: Seq<ReplayWord>) -> bool {
+    let k = fs[parse as int].code@[a.frame.pc as int].kind;
+    match k {
+        Kind::Local(op) => {
+            let stack = crate::control::local_stack(op, a.stack, slots);
+            let ready = ReplayState { stack, fuel: b.fuel, ..a };
+            &&& after == crate::control::local_slots(op, a.stack, slots)
+            &&& crate::procedure::data_effect(k, PRIMITIVES@, a.frame.base,
+                a.stack, a.fuel, stack, b.fuel)
+            &&& step_result::<()>(fs, parse as int, ready, b, Ok(ReplayProgress::Moved))
+        }
+        _ => false,
+    }
+}
+
 impl RowEntry {
     pub open spec fn load(self, fs: Seq<Function>, parse: usize, i: int) -> bool {
-        let a = self.states[i];
-        let b = self.states[i+1];
-        let k = fs[parse as int].code@[a.frame.pc as int].kind;
-        match k {
-            Kind::Local(op) => {
-                let stack = crate::control::local_stack(op, a.stack, self.slots);
-                let ready = ReplayState { stack, fuel: b.fuel, ..a };
-                &&& crate::procedure::data_effect(k, PRIMITIVES@, a.frame.base,
-                    a.stack, a.fuel, stack, b.fuel)
-                &&& step_result::<()>(fs, parse as int, ready, b, Ok(ReplayProgress::Moved))
-            }
-            _ => false,
-        }
+        parse_local(fs, parse, self.states[i], self.states[i+1], self.slots, self.slots)
+    }
+
+    pub open spec fn loads(self, fs: Seq<Function>, parse: usize, row: usize, child: RowFrame) -> bool {
+        &&& self.states.len() == 6
+        &&& forall |i:int| 0 <= i < 5 ==> #[trigger] self.load(fs, parse, i)
+        &&& child.id == row
+        &&& crate::procedure::entered(fs, parse, row, self.states[5], child.vm, child.slots)
     }
 
     pub open spec fn transfer(self, fs: Seq<Function>, parse: usize, row: usize,
         locals: Seq<u64>, child: RowFrame) -> bool {
-        &&& self.states.len() == 6 && self.states[0].frame.pc == 30
+        &&& self.loads(fs, parse, row, child) && self.states[0].frame.pc == 30
         &&& crate::control::values(self.slots) == locals
-        &&& forall |i:int| 0 <= i < 5 ==> #[trigger] self.load(fs, parse, i)
-        &&& child.id == row
-        &&& crate::procedure::entered(fs, parse, row, self.states[5], child.vm, child.slots)
     }
 
     proof fn one(self, fs: Seq<Function>, parse: usize, i: int, v: u64)
@@ -3878,6 +3896,119 @@ impl RowEntry {
         assert(child.slots.len() >= 5);
         assert forall |i:int| 5 <= i < child.slots.len() implies #[trigger] child.slots[i].value == 0
         by { assert(child.slots[i] == arg(0)); }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Snapshots from fields_of returning one table through the branch on its length.
+/// The host completes len before control advances to the condition.
+pub struct TableBranch {
+    pub store: ReplayState,
+    pub read: ReplayState,
+    pub measure: ReplayState,
+    pub ready: ReplayState,
+    pub test: ReplayState,
+    pub old: Seq<ReplayWord>,
+    pub slots: Seq<ReplayWord>,
+    pub heap: ReplayHeap,
+}
+
+impl TableBranch {
+    pub open spec fn observed(self, fs: Seq<Function>, parse: usize, bytes: Seq<u8>,
+        frame: Seq<u64>, t: u64, run: FieldTrace) -> bool {
+        let a = self.store;
+        let m = self.measure;
+        let r = self.ready;
+        &&& a.frame.pc == 26 && a.stack.len() == a.frame.base + 1 && a.stack.last().value == t
+        &&& crate::control::values(self.old) == frame.update(5, run.stop)
+        &&& parse_local(fs, parse, a, self.read, self.old, self.slots)
+        &&& parse_local(fs, parse, self.read, m, self.slots, self.slots)
+        &&& buffer_transition(fs[parse as int].code@[m.frame.pc as int].kind,
+            bytes, &run.heap.last(), &self.heap, m.frame.base, m.stack, r.stack, m.fuel, r.fuel, Ok(()))
+        &&& r.frame == m.frame
+        &&& step_result::<()>(fs, parse as int, r, self.test, Ok(ReplayProgress::Moved))
+    }
+
+    proof fn length(self, fs: Seq<Function>, parse: usize, bytes: Seq<u8>,
+        frame: Seq<u64>, t: u64, run: FieldTrace)
+        requires self.observed(fs, parse, bytes, frame, t, run),
+            parse < fs.len(), fs[parse as int].code@.len() > 29, frame.len() == 8,
+            fs[parse as int].code@[26].kind == Kind::Local(Local::Set(6)),
+            fs[parse as int].code@[27].kind == Kind::Local(Local::Get(6)),
+            fs[parse as int].code@[28].kind == Kind::Op(13),
+            run.heap.len() > 0, run.log.len() <= 5,
+            t <= usize::MAX, run.heap.last().handle(t as usize),
+            run.heap.last().words()[t as int]@.len() == run.log.len(),
+        ensures self.heap == run.heap.last(),
+            crate::control::values(self.slots) == frame.update(5, run.stop).update(6, t),
+            self.slots[6] == self.store.stack.last(),
+            self.test.stack == self.store.stack.drop_last().push(arg(run.log.len() as u64)),
+            self.test.frame.pc == 29, self.test.frame.base == self.store.frame.base,
+            self.test.frame.depth == self.store.frame.depth, self.test.fuel + 5 == self.store.fuel,
+    {
+        let a = self.store;
+        let m = self.measure;
+        let r = self.ready;
+        assert(crate::control::values(self.old).len() == self.old.len());
+        assert(frame.update(5, run.stop).len() == 8);
+        assert(self.old.len() == 8);
+        assert(self.slots == self.old.update(6, a.stack.last()));
+        assert(ext_equal(crate::control::values(self.slots), frame.update(5, run.stop).update(6, t)));
+        assert(self.read.frame.pc == 27);
+        assert(m.frame.pc == 28);
+        assert(m.stack == a.stack.drop_last().push(a.stack.last()));
+        let h = &run.heap.last();
+        let k = Kind::Op(13);
+        buffer_arity(k);
+        let res = choose |res| #[trigger] buffer_completion(k, bytes, h, &self.heap,
+            m.stack, r.stack, m.fuel, r.fuel, res, Ok(()));
+        let args = m.stack.subrange(m.stack.len()-1, m.stack.len() as int);
+        assert(args[0].value == t);
+        assert(buffer_effect(k, bytes, h, &self.heap, args, res));
+        assert(res == returned(run.log.len() as u64));
+        assert(ext_equal(m.stack.take(m.stack.len()-1), a.stack.drop_last()));
+        assert(r.stack == a.stack.drop_last().push(arg(run.log.len() as u64)));
+        assert(self.test.stack == r.stack);
+    }
+
+    pub proof fn decide<E>(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, s: Seq<u8>, p: int, src: u64, t: u64,
+        before: &ReplayHeap, run: FieldTrace, bytes: Seq<u8>, after: ReplayState,
+        out: Result<ReplayProgress<ReplayWord>, E>)
+        requires field_sites(fs, parse, line, fields, row),
+            fs[parse as int].code@.len() <= usize::MAX,
+            front_execution(fs, line, fields, s, p, src, t, before, run),
+            frame.len() == 8, frame[0] == src, frame[3] == p,
+            self.observed(fs, parse, bytes, frame, t, run),
+            step_result(fs, parse as int, self.test, after, out),
+        ensures self.heap == run.heap.last(),
+            crate::control::values(self.slots) == frame.update(5, run.stop).update(6, t),
+            self.slots[6] == self.store.stack.last(),
+            (source_field(s, p, 0).len() > 0) == (run.log.len() > 0),
+            after.frame.base == self.store.frame.base, after.frame.depth == self.store.frame.depth,
+            self.store.fuel >= 5,
+            if self.store.fuel == 5 {
+                &&& out == Ok(ReplayProgress::Fuel) && after.fuel == 0 && after.frame.pc == 29
+                &&& after.stack == self.store.stack.drop_last().push(
+                    ReplayWord { value: run.log.len() as u64, origin: None })
+            } else {
+                &&& after.stack == self.store.stack.drop_last() && after.fuel + 6 == self.store.fuel
+                &&& if out.is_err() { after.frame.pc == 29 } else {
+                    out == Ok(ReplayProgress::Moved)
+                        && after.frame.pc == if source_field(s, p, 0).len() == 0 { 38usize } else { 30 }
+                }
+            },
+    {
+        source_fields(fs, parse, line, fields, row, frame, s, p, src, t, before, run);
+        let c = fs[parse as int].code@;
+        assert(dispatch(c, frame, run.stop, t, false, line, fields, row));
+        assert(c[29].kind == Kind::If(38));
+        self.length(fs, parse, bytes, frame, t, run);
+        assert(self.test.stack.last().value == run.log.len());
+        assert(self.test.stack.drop_last() == self.store.stack.drop_last());
+        assert((source_field(s, p, 0).len() > 0) == (run.log.len() > 0));
     }
 }
 }

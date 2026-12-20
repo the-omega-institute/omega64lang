@@ -973,6 +973,47 @@ mod call_regressions {
     }
 
     #[test]
+    fn front_table_branch_charges_the_condition_once_and_keeps_the_caller() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let fields = front_id(&fs, "fn fields_of ");
+        let code = &fs[parse].code;
+        for (text, n) in [(" \t\r", 0), (" #skip", 0), ("plus#tail", 1),
+            ("plus 12 3 0", 4), ("x 1 2 3 4 extra", 5)] {
+            let mut vm = interpreter(&fs, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let src = vm.allocate(text.as_bytes()).unwrap();
+            let caller = Word { value: n, origin: Some((3, 7)) };
+            let mut stack = vec![caller, src, literal(0), literal(text.len() as u64), literal(1)];
+            vm.call(parse, fields, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            let table = stack[1];
+            let mut slots = [Word::default(); 64];
+            slots[0] = src;
+            let frame = ReplayFrame { pc: 26, depth: 2, base: 1 };
+            let mut fail_at = |fuel, pc: usize, data: &mut Vec<Word>| {
+                let before = vm.stats.ticks;
+                vm.fuel = fuel;
+                let err = vm.function(parse, &mut slots, frame, data).unwrap_err();
+                assert_eq!(err, format!("fn {parse}, source byte {}: tick limit exceeded", code[pc].pos));
+                assert_eq!((vm.stats.ticks - before, vm.fuel), (fuel, 0));
+            };
+            let mut at_if = stack.clone();
+            fail_at(5, 29, &mut at_if);
+            assert_eq!(at_if, [caller, literal(n)], "{text:?}");
+            fail_at(6, if n == 0 { 38 } else { 30 }, &mut stack);
+            assert_eq!(slots[6], table);
+            assert_eq!(stack, [caller]);
+
+            let mut failed = ReplayFrame { pc: 29, ..frame };
+            let mut left = 1;
+            let result = dispatch(&mut at_if, &mut failed, code.len(), &mut left, code[29].kind, Err);
+            assert_eq!(result.err(), Some(literal(n)));
+            assert_eq!((failed.pc, left), (29, 0));
+            assert_eq!(at_if, [caller]);
+        }
+    }
+
+    #[test]
     fn front_scanners_reject_wrong_fields_even_with_the_same_first_error() {
         use omega64lang_core::front_guard::check_fields;
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
