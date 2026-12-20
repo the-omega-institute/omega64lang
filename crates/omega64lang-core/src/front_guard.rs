@@ -824,7 +824,7 @@ pub fn check_resolution(
                 outputs, views, raw, edge)
         by {
             let ready = classified(l, token, s);
-            assert(row_prefix(h, ready, outputs, views, edge));
+            classification_preserves_row(h, l, token, s, outputs, views);
             assert(ready[6] == op && ready[7] == machine_arity(op) && ready[9] == slot);
             assert(resolution(fs@, caller, start, h, ready, outputs, views, raw, edge));
         }
@@ -850,6 +850,30 @@ pub open spec fn selected_field(h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<
 pub open spec fn classified(l: Seq<u64>, token: u64, s: Seq<u8>) -> Seq<u64> {
     let (edge, start, base) = crate::operand_prefix(s);
     l.update(11, token).update(13, edge as u64).update(14, start as u64).update(15, base)
+}
+
+proof fn classification_preserves_row(
+    h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>, outputs: Seq<u64>, views: Seq<Layout>,
+)
+    requires row_storage(h, l, outputs, views), 0 < s.len(),
+    ensures ({
+        let r = classified(l, token, s);
+        &&& row_prefix(h, r, outputs, views, crate::operand_prefix(s).0)
+        &&& r[6] == l[6] && r[7] == l[7] && r[9] == l[9]
+    }),
+{
+    let r = classified(l, token, s);
+    assert(r.len() == 24 && r[1] == l[1] && r[5] == l[5]);
+    assert(r[8] == l[8] && r[9] == l[9]);
+    assert(r[13] == crate::operand_prefix(s).0 as u64);
+    let cells = h.words()[r[1] as int]@;
+    assert forall |i: int| 0 <= i < outputs.len() implies
+        cells[11*i + 8] == #[trigger] outputs[i]
+        && cells[11*i + 9] == view_word(Some(views[i])) by {
+        assert(h.words()[l[1] as int]@[11*i + 8] == outputs[i]);
+        assert(h.words()[l[1] as int]@[11*i + 9] == view_word(Some(views[i])));
+    }
+    assert(row_storage(h, r, outputs, views));
 }
 
 pub open spec fn get_word(
