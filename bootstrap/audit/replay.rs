@@ -800,6 +800,59 @@ mod call_regressions {
     }
 
     #[test]
+    fn long_div_prefix_and_answer_checks() {
+        use omega64lang_core::{control::Local, front_guard::*};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs, "fn long_div ");
+        let caller = front_id(&fs, "fn sel_column_proofs ");
+        assert!(check_div_used(&fs, front_id(&fs, "fn div_used ")));
+        assert!(check_guard_set(&fs, front_id(&fs, "fn guard_set "), 0));
+        assert!(check_div_prefix(&fs, id));
+        for (owner, pc, kind) in [
+            (id, 2, Kind::Local(Local::Push(11))), (id, 15, Kind::Call(72)),
+            (id, 18, Kind::If(36)), (id, 31, Kind::Local(Local::Set(11))),
+            (id, 34, Kind::Op(0)), (id, 45, Kind::If(114)), (id, 50, Kind::Op(3)),
+            (id, 61, Kind::If(68)), (id, 87, Kind::Call(73)),
+            (id, 96, Kind::Local(Local::Push(0))), (id, 101, Kind::Local(Local::Get(20))),
+            (id, 104, Kind::If(115)), (id, 106, Kind::Op(22)),
+            (id, 113, Kind::Local(Local::Set(21))), (0, 2, Kind::Op(11)),
+            (1, 0, Kind::Local(Local::Push(1))), (72, 2, Kind::Op(8)), (73, 1, Kind::Call(1)),
+        ] {
+            let old = std::mem::replace(&mut fs[owner].code[pc].kind, kind);
+            assert!(!check_div_prefix(&fs, id), "{owner} {pc} {kind:?}");
+            fs[owner].code[pc].kind = old;
+        }
+        for (op, x, y, answer) in [
+            (11, 64, 8, 7), (12, 64, 8, 8), (30, 64, 8, 8), (31, 64, 8, 0),
+            (11, 1, 1, 0), (12, u64::MAX, u64::MAX, u64::MAX),
+            (30, u64::MAX, 1, u64::MAX), (31, 0, 1, 0), (31, 9, 8, 1),
+        ] {
+            for out in [answer, answer ^ 1] {
+                let mut vm = interpreter(&fs, TICK_LIMIT);
+                vm.bytes = COMPILER.as_bytes();
+                let goal = vm.allocate(&[]).unwrap();
+                let sound = vm.allocate(&[]).unwrap();
+                // Single-byte witnesses make each actual append observable.
+                let cell = vm.allocate(b"X").unwrap();
+                let table = vm.allocate(&[cell.value as u8; 64]).unwrap();
+                let mut stack = vec![literal(op), literal(x), literal(y), goal, sound, table, table, literal(out)];
+                let result = vm.call(caller, id, ROOT_FRAME, &mut stack, |e| e);
+                let q = op == 11 || op == 30;
+                if out == answer {
+                    result.unwrap();
+                    assert_eq!(vm.bytes(sound.value).unwrap(), [b'X'; 21]);
+                } else {
+                    let (pc, why) = if q { (242, "bad quotient") } else { (106, "bad remainder") };
+                    assert_eq!(result.unwrap_err(),
+                        format!("fn {id}, source byte {}: fail: {why}", fs[id].code[pc].pos));
+                    assert!(vm.bytes(sound.value).unwrap().is_empty());
+                }
+                assert_eq!(vm.bytes(goal.value).unwrap().len(), if q || out == answer {64} else {0});
+            }
+        }
+    }
+
+    #[test]
     fn long_div_guard_and_back_edge() {
         use omega64lang_core::{control::Local, front_guard::check_trial_loop};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();

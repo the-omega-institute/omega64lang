@@ -5972,6 +5972,1505 @@ impl DivMiddle {
     }
 }
 
+}
+// Prefix of selectors.o64 long_div. The error text's byte offsets are
+// irrelevant to the branch destination, so only its kind is checked.
+const DIV_PREFIX: [Kind;115] = {
+    use Kind::{Local as L, Op, Call, If, Else, End, Text};
+    use Local::{Get, Set, Push};
+    [
+        L(Get(0)), L(Push(11)), L(Push(12)), Call(1), L(Set(8)), L(Get(0)),
+        L(Push(11)), Op(10), L(Get(0)), L(Push(30)), Op(10), Op(8),
+        L(Set(9)), L(Push(0)), L(Get(2)), Call(73), L(Set(10)), L(Get(8)),
+        If(37), L(Get(10)), L(Get(1)), Call(73), L(Set(10)), L(Get(10)),
+        L(Get(1)), L(Push(1)), L(Get(1)), L(Push(1)), Op(1), L(Push(8)),
+        Call(72), L(Set(10)), L(Get(1)), L(Push(1)), Op(1), L(Set(1)),
+        End(None), L(Get(2)), L(Push(63)), Op(6), L(Push(1)), Op(5),
+        L(Set(25)), L(Get(9)), Call(0), If(115), L(Get(1)), L(Push(1)),
+        Op(6), L(Get(2)), Op(4), L(Push(1)), Op(5), L(Get(1)),
+        L(Push(1)), Op(7), Op(8), L(Set(17)), L(Get(17)), L(Get(2)),
+        Op(11), If(65), L(Push(0)), L(Set(18)), Else(68), L(Get(2)),
+        L(Set(18)), End(None), L(Get(17)), L(Get(18)), Op(1), L(Set(13)),
+        L(Get(8)), If(90), L(Get(13)), L(Set(17)), L(Push(1)), L(Set(18)),
+        L(Get(13)), L(Push(1)), Op(0), L(Set(20)), L(Get(10)), L(Get(17)),
+        L(Get(18)), L(Get(20)), L(Push(0)), Call(72), L(Set(10)), Else(100),
+        L(Get(13)), L(Set(20)), L(Get(10)), L(Get(17)), L(Get(18)), L(Get(20)),
+        L(Push(8)), Call(72), L(Set(10)), End(None), L(Get(20)), L(Get(7)),
+        Op(10), Call(0), If(108), Text { start: 0, end: 0 }, Op(23), End(None),
+        L(Get(17)), L(Get(18)), Op(9), L(Get(20)), Op(9), L(Set(26)),
+        End(None),
+    ]
+};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> div_prefix_code(fs@,id)))]
+pub fn check_div_prefix(fs: &[Function], id: usize) -> bool {
+    if id >= fs.len() || fs[id].args != 8 || fs[id].slots != 27 || fs[id].code.len() <= 115
+        || !check_between_call(fs,1,0) || !check_neg_call(fs,0)
+        || !check_guard_set(fs,73,0) || !check_div_used(fs,72) { return false; }
+    let c = &fs[id].code;
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i<=115, id<fs.len(), c.len()>115, c@ == fs@[id as int].code@,
+            forall |j:int| 0<=j<i ==> prefix_kind((#[trigger] c@[j]).kind,j),
+        decreases 115-i,
+    ))]
+    while i < 115 {
+        if i == 105 {
+            if !matches!(c[i].kind,Kind::Text { .. }) { return false; }
+        } else {
+            let ok = match (c[i].kind,DIV_PREFIX[i]) {
+                (Kind::Op(a),Kind::Op(b)) => a==b,
+                (Kind::Call(a),Kind::Call(b)) => a==b,
+                (Kind::If(a),Kind::If(b)) => a==b,
+                (Kind::Else(a),Kind::Else(b)) => a==b,
+                (Kind::End(None),Kind::End(None)) => true,
+                (Kind::Local(Local::Get(a)),Kind::Local(Local::Get(b))) => a==b,
+                (Kind::Local(Local::Set(a)),Kind::Local(Local::Set(b))) => a==b,
+                (Kind::Local(Local::Push(a)),Kind::Local(Local::Push(b))) => a==b,
+                _ => false,
+            };
+            if !ok { return false; }
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn prefix_kind(k: Kind, i: int) -> bool {
+    if i == 105 { k is Text } else { k == DIV_PREFIX@[i] }
+}
+
+pub closed spec fn div_prefix_code(fs: Seq<Function>, id: usize) -> bool {
+    &&& id < fs.len() && fs[id as int].args == 8 && fs[id as int].slots == 27
+    &&& fs[id as int].code@.len() > 115
+    &&& between_code(fs,1,0) && neg_code(fs,0) && guard_code(fs,73,0) && used_code(fs,72)
+    &&& forall |j:int| 0<=j<115 ==> prefix_kind((#[trigger] fs[id as int].code@[j]).kind,j)
+}
+
+use crate::division_proof as dv;
+
+pub open spec fn div_seed(op: u64, x: u64, y: u64) -> u64 {
+    let p = op == 11 || op == 12;
+    let a = guard_bits(0,y);
+    let n = if p { x.wrapping_sub(1) } else { x };
+    let b = if p { used_bits(guard_bits(a,x),x,1,n,8) } else { a };
+    let t = dv::trial_word(n,y,0);
+    let sub = if t < y { 0u64 } else { y };
+    let r = t.wrapping_sub(sub);
+    if op == 11 || op == 30 { b } else if p {
+        used_bits(b,r,1,r.wrapping_add(1),0)
+    } else { used_bits(b,t,sub,r,8) }
+}
+
+/// States indexed by PC. Only the arm selected by each real If has to
+/// supply steps. The trace stops at either the error text or the loop.
+pub struct DivPrefix {
+    pub caller: RowPoint,
+    pub at: Seq<RowPoint>,
+    pub between: BetweenCall,
+    pub guard: Seq<GuardCall>,
+    pub used: Seq<UsedCall>,
+    pub neg: Seq<NegCall>,
+}
+
+impl DivPrefix {
+    spec fn taken(self, i: int) -> bool {
+        self.at[i].active.vm.stack.last().value != 0
+    }
+
+    spec fn dest(self, i: int) -> int {
+        match DIV_PREFIX@[i] {
+            Kind::If(j) => if self.taken(i) { i+1 } else { j as int },
+            Kind::Else(j) => j as int,
+            _ => i+1,
+        }
+    }
+
+    #[verifier::opaque]
+    spec fn edge(self, fs: Seq<Function>, id: usize, i: int) -> bool {
+        let a = self.at[i];
+        let b = self.at[self.dest(i)];
+        let x = a.active;
+        let y = b.active;
+        &&& x.id == id && x.vm.frame.pc == i && y.id == id
+        &&& a.heaps == b.heaps && a.callers == b.callers
+        &&& match fs[id as int].code@[i].kind {
+            Kind::Local(_) => parse_local(fs,id,x.vm,y.vm,x.slots,y.slots),
+            Kind::Op(n) => n < 12 && x.slots == y.slots && blank_op(fs,id,x.vm,y.vm),
+            Kind::Call(1) => self.between.caller == a && self.between.next == b
+                && self.between.steps(fs,1,0),
+            Kind::Call(0) => {
+                let call = self.neg[if i == 44 {0int} else {1int}];
+                call.caller == a && call.next == b && call.steps(fs,0)
+            },
+            Kind::Call(73) => {
+                let call = self.guard[if i == 15 {0int} else {1int}];
+                call.caller == a && call.next == b && call.steps(fs,73,0)
+            },
+            Kind::Call(72) => {
+                let call = self.used[if i == 30 {0int} else {1int}];
+                call.caller == a && call.next == b && call.steps(fs,72)
+            },
+            Kind::If(_) | Kind::Else(_) | Kind::End(None) => x.slots == y.slots
+                && step_result::<()>(fs,id as int,x.vm,y.vm,Ok(ReplayProgress::Moved)),
+            _ => false,
+        }
+    }
+
+    spec fn live(self, i: int) -> bool {
+        if i < 19 { true }
+        else if i < 37 { self.taken(18) }
+        else if i < 46 { true }
+        else if !self.taken(45) { false }
+        else if i < 62 { true }
+        else if i < 65 { self.taken(61) }
+        else if i < 68 { !self.taken(61) }
+        else if i < 74 { true }
+        else if i < 90 { self.taken(73) }
+        else if i < 100 { !self.taken(73) }
+        else if i < 105 { true }
+        else { i >= 108 && !self.taken(104) }
+    }
+
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize, end: RowPoint) -> bool {
+        &&& self.at.len() == 116 && self.guard.len() == 2 && self.neg.len() == 2 && self.used.len() == 2
+        &&& self.caller.call(fs,self.at[0]) && self.at[0].active.id == id
+        &&& forall |i:int| 0<=i<115 && self.live(i) ==> #[trigger] self.edge(fs,id,i)
+        &&& end == self.at[if self.taken(45) && self.taken(104) {105int} else {115int}]
+    }
+
+    spec fn state(self, i: int, id: usize) -> bool {
+        let a = self.at[0];
+        let b = self.at[i];
+        &&& b.active.id == id && b.active.vm.frame.pc == i
+        &&& b.callers == a.callers && b.heaps == a.heaps
+        &&& b.active.vm.frame.base == a.active.vm.frame.base
+        &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+    }
+
+    proof fn one(self, fs: Seq<Function>, id: usize, end: RowPoint, i: int)
+        requires div_prefix_code(fs,id), self.steps(fs,id,end), 0<=i<115, self.live(i),
+            self.state(i,id),
+            DIV_PREFIX@[i] == Kind::Call(73) ==> self.at[i].active.vm.stack.len() >= 2
+                && self.taken(i),
+        ensures self.state(self.dest(i),id), ({
+            let a = self.at[i].active;
+            let b = self.at[self.dest(i)].active;
+            let s = a.vm.stack;
+            let t = b.vm.stack;
+            let n = s.len() as int;
+            let z = t.last();
+            let top = s.last().value;
+            &&& !(DIV_PREFIX@[i] is Local) ==> b.slots == a.slots
+            &&& match DIV_PREFIX@[i] {
+                Kind::Local(op) => t == crate::control::local_stack(op,s,a.slots)
+                    && b.slots == crate::control::local_slots(op,s,a.slots),
+                Kind::If(_) => t == s.drop_last(),
+                Kind::Else(_) | Kind::End(None) => t == s,
+                Kind::Op(op) => t == s.drop_last().drop_last().push(z)
+                    && crate::audit_rules::word_result(op,s[n-2].value,top,z.value),
+                Kind::Call(0) => t == s.drop_last().push(z) && z.value == (top == 0) as u64,
+                Kind::Call(1) => t == s.take(n-3).push(z)
+                    && z.value == (s[n-2].value <= s[n-3].value <= top) as u64,
+                Kind::Call(73) => t == s.take(n-2).push(z) && z.value == guard_bits(s[n-2].value,top),
+                Kind::Call(72) => t == s.take(n-5).push(z)
+                    && z.value == used_bits(s[n-5].value,s[n-4].value,s[n-3].value,s[n-2].value,top),
+                _ => false,
+            }
+        }),
+    {
+        assert(self.edge(fs,id,i));
+        reveal(DivPrefix::edge);
+        assert(fs[id as int].code@[i].kind == DIV_PREFIX@[i]);
+        let a = self.at[i].active;
+        let b = self.at[self.dest(i)].active;
+        let s = a.vm.stack;
+        match DIV_PREFIX@[i] {
+            Kind::Call(0) => {
+                self.neg[if i == 44 {0int} else {1int}].advance(fs,0);
+                assert(ext_equal(s.take(s.len()-1),s.drop_last()));
+            },
+            Kind::Call(1) => self.between.advance(fs,1,0),
+            Kind::Call(73) => self.guard[if i == 15 {0int} else {1int}].advance(fs,73,0),
+            Kind::Call(72) => self.used[if i == 30 {0int} else {1int}].advance(fs,72),
+            Kind::Op(n) => {
+                reveal(blank_op);
+                crate::audit_rules::numeric_row(n);
+                blank_prefix(n,a.vm,b.vm);
+                assert(ext_equal(s.take(s.len()-2),s.drop_last().drop_last()));
+            },
+            _ => {},
+        }
+    }
+
+    spec fn balanced(self, i: int, id:usize) -> bool {
+        self.state(i,id) && self.at[i].active.vm.stack == self.at[0].active.vm.stack
+            && self.at[i].active.slots.len() == 27
+    }
+
+    proof fn modes(self, fs:Seq<Function>, id:usize, end:RowPoint)
+        requires div_prefix_code(fs,id), self.steps(fs,id,end), self.balanced(0,id),
+            self.at[0].active.slots[2].value > 0,
+        ensures ({
+            let l = self.at[0].active.slots;
+            let op = l[0].value;
+            let b = self.at[if self.taken(18) {19int} else {37int}].active.slots;
+            &&& self.balanced(if self.taken(18) {19int} else {37int},id)
+            &&& b == l.update(8,b[8]).update(9,b[9]).update(10,b[10])
+            &&& b[8].value == (11 <= op <= 12) as u64 && self.taken(18) == (11 <= op <= 12)
+            &&& b[9].value == (op == 11 || op == 30) as u64
+            &&& b[10].value == guard_bits(0,l[2].value)
+        }),
+    {
+        let v = self.at;
+        let l = v[0].active.slots;
+        let s = v[0].active.vm.stack;
+        self.one(fs,id,end,0);
+        self.one(fs,id,end,1);
+        self.one(fs,id,end,2);
+        self.one(fs,id,end,3);
+        assert(ext_equal(v[3].active.vm.stack.take(s.len() as int),s));
+        self.one(fs,id,end,4);
+        self.one(fs,id,end,5);
+        self.one(fs,id,end,6);
+        self.one(fs,id,end,7);
+        self.one(fs,id,end,8);
+        self.one(fs,id,end,9);
+        self.one(fs,id,end,10);
+        self.one(fs,id,end,11);
+        assert((0u64|0u64)==0u64 && (0u64|1u64)==1u64 && (1u64|0u64)==1u64) by(bit_vector);
+        self.one(fs,id,end,12);
+        self.one(fs,id,end,13);
+        self.one(fs,id,end,14);
+        self.one(fs,id,end,15);
+        assert(ext_equal(v[15].active.vm.stack.take(s.len() as int),s));
+        self.one(fs,id,end,16);
+        self.one(fs,id,end,17);
+        self.one(fs,id,end,18);
+        assert(self.state(self.dest(18),id));
+        assert(self.at[self.dest(18)].active.slots.len() == 27);
+        assert(ext_equal(self.at[self.dest(18)].active.vm.stack,self.at[0].active.vm.stack));
+    }
+
+    proof fn adjust(self, fs:Seq<Function>, id:usize, end:RowPoint)
+        requires div_prefix_code(fs,id), self.steps(fs,id,end), self.balanced(19,id),
+            self.taken(18), self.at[19].active.slots[1].value > 0,
+        ensures self.balanced(37,id), ({
+            let l = self.at[19].active.slots;
+            let m = self.at[37].active.slots;
+            let x = l[1].value;
+            &&& m == l.update(10,m[10]).update(1,m[1]) && m[1].value == x-1
+            &&& m[10].value == used_bits(guard_bits(l[10].value,x),x,1,(x-1) as u64,8)
+        }),
+    {
+        let v = self.at;
+        let s = v[19].active.vm.stack;
+        self.one(fs,id,end,19);
+        self.one(fs,id,end,20);
+        self.one(fs,id,end,21);
+        assert(ext_equal(v[21].active.vm.stack.take(s.len() as int),s));
+        self.one(fs,id,end,22);
+        self.one(fs,id,end,23);
+        self.one(fs,id,end,24);
+        self.one(fs,id,end,25);
+        self.one(fs,id,end,26);
+        self.one(fs,id,end,27);
+        self.one(fs,id,end,28);
+        self.one(fs,id,end,29);
+        self.one(fs,id,end,30);
+        assert(ext_equal(v[30].active.vm.stack.take(s.len() as int),s));
+        self.one(fs,id,end,31);
+        self.one(fs,id,end,32);
+        self.one(fs,id,end,33);
+        self.one(fs,id,end,34);
+        self.one(fs,id,end,35);
+        self.one(fs,id,end,36);
+        assert(self.state(37,id));
+        assert(self.at[37].active.slots.len() == 27);
+        assert(ext_equal(self.at[37].active.vm.stack,self.at[0].active.vm.stack));
+        let l = v[19].active.slots;
+        let m = v[37].active.slots;
+        assert(ext_equal(m,l.update(10,m[10]).update(1,m[1])));
+    }
+
+    proof fn route(self, fs:Seq<Function>, id:usize, end:RowPoint)
+        requires div_prefix_code(fs,id), self.steps(fs,id,end), self.balanced(37,id),
+        ensures self.balanced(if self.taken(45) {46int} else {115int},id), ({
+            let l = self.at[37].active.slots;
+            let b = self.at[if self.taken(45) {46int} else {115int}].active.slots;
+            &&& self.taken(45) == (l[9].value == 0)
+            &&& b == l.update(25,b[25]) && b[25].value == (l[2].value >> 63u64) << 1u64
+        }),
+    {
+        self.one(fs,id,end,37);
+        self.one(fs,id,end,38);
+        self.one(fs,id,end,39);
+        self.one(fs,id,end,40);
+        self.one(fs,id,end,41);
+        self.one(fs,id,end,42);
+        self.one(fs,id,end,43);
+        self.one(fs,id,end,44);
+        self.one(fs,id,end,45);
+        assert(self.state(self.dest(45),id));
+        assert(self.at[self.dest(45)].active.slots.len() == 27);
+        assert(ext_equal(self.at[self.dest(45)].active.vm.stack,self.at[0].active.vm.stack));
+    }
+
+    proof fn restore(self, fs:Seq<Function>, id:usize, end:RowPoint)
+        requires div_prefix_code(fs,id), self.steps(fs,id,end), self.balanced(46,id),
+            self.taken(45), self.at[46].active.slots[2].value > 0,
+        ensures self.balanced(68,id), ({
+            let l = self.at[46].active.slots;
+            let m = self.at[68].active.slots;
+            let n = dv::trial_word(l[1].value,l[2].value,0);
+            &&& m == l.update(17,m[17]).update(18,m[18]) && m[17].value == n
+            &&& m[18].value == if n < l[2].value {0u64} else {l[2].value}
+        }),
+    {
+        let x = self.at[46].active.slots[1].value;
+        assert(x >> 0u64 == x) by(bit_vector);
+        self.one(fs,id,end,46);
+        self.one(fs,id,end,47);
+        self.one(fs,id,end,48);
+        self.one(fs,id,end,49);
+        self.one(fs,id,end,50);
+        self.one(fs,id,end,51);
+        self.one(fs,id,end,52);
+        self.one(fs,id,end,53);
+        self.one(fs,id,end,54);
+        self.one(fs,id,end,55);
+        self.one(fs,id,end,56);
+        self.one(fs,id,end,57);
+        self.one(fs,id,end,58);
+        self.one(fs,id,end,59);
+        self.one(fs,id,end,60);
+        self.one(fs,id,end,61);
+        if self.taken(61) {
+            self.one(fs,id,end,62);
+            self.one(fs,id,end,63);
+            self.one(fs,id,end,64);
+            assert(self.state(68,id));
+            assert(self.at[68].active.slots.len() == 27);
+            assert(ext_equal(self.at[68].active.vm.stack,self.at[0].active.vm.stack));
+        } else {
+            self.one(fs,id,end,65);
+            self.one(fs,id,end,66);
+            self.one(fs,id,end,67);
+            assert(self.state(68,id));
+            assert(self.at[68].active.slots.len() == 27);
+            assert(ext_equal(self.at[68].active.vm.stack,self.at[0].active.vm.stack));
+        }
+    }
+
+    proof fn remainder(self, fs:Seq<Function>, id:usize, end:RowPoint)
+        requires div_prefix_code(fs,id), self.steps(fs,id,end), self.balanced(68,id), self.taken(45),
+        ensures self.balanced(100,id), ({
+            let l = self.at[68].active.slots;
+            let m = self.at[100].active.slots;
+            let r = l[17].value.wrapping_sub(l[18].value);
+            let p = l[8].value != 0;
+            &&& m == l.update(13,m[13]).update(17,m[17]).update(18,m[18])
+                .update(20,m[20]).update(10,m[10])
+            &&& m[13].value == r
+            &&& m[17].value == if p {r} else {l[17].value}
+            &&& m[18].value == if p {1u64} else {l[18].value}
+            &&& m[20].value == if p {r.wrapping_add(1)} else {r}
+            &&& m[10].value == used_bits(l[10].value,m[17].value,m[18].value,m[20].value,
+                if p {0u64} else {8u64})
+        }),
+    {
+        let v = self.at;
+        let l = v[68].active.slots;
+        let s = v[68].active.vm.stack;
+        let m = v[100].active.slots;
+        self.one(fs,id,end,68);
+        self.one(fs,id,end,69);
+        self.one(fs,id,end,70);
+        self.one(fs,id,end,71);
+        self.one(fs,id,end,72);
+        self.one(fs,id,end,73);
+        if self.taken(73) {
+            self.one(fs,id,end,74);
+            self.one(fs,id,end,75);
+            self.one(fs,id,end,76);
+            self.one(fs,id,end,77);
+            self.one(fs,id,end,78);
+            self.one(fs,id,end,79);
+            self.one(fs,id,end,80);
+            self.one(fs,id,end,81);
+            self.one(fs,id,end,82);
+            self.one(fs,id,end,83);
+            self.one(fs,id,end,84);
+            self.one(fs,id,end,85);
+            self.one(fs,id,end,86);
+            self.one(fs,id,end,87);
+            assert(ext_equal(v[87].active.vm.stack.take(s.len() as int),s));
+            self.one(fs,id,end,88);
+            self.one(fs,id,end,89);
+            assert(self.state(100,id));
+            assert(self.at[100].active.slots.len() == 27);
+            assert(ext_equal(self.at[100].active.vm.stack,self.at[0].active.vm.stack));
+        } else {
+            self.one(fs,id,end,90);
+            self.one(fs,id,end,91);
+            self.one(fs,id,end,92);
+            self.one(fs,id,end,93);
+            self.one(fs,id,end,94);
+            self.one(fs,id,end,95);
+            self.one(fs,id,end,96);
+            self.one(fs,id,end,97);
+            assert(ext_equal(v[97].active.vm.stack.take(s.len() as int),s));
+            self.one(fs,id,end,98);
+            self.one(fs,id,end,99);
+            assert(self.state(100,id));
+            assert(self.at[100].active.slots.len() == 27);
+            assert(ext_equal(self.at[100].active.vm.stack,self.at[0].active.vm.stack));
+            assert(ext_equal(m,l.update(13,m[13]).update(17,m[17]).update(18,m[18])
+                .update(20,m[20]).update(10,m[10])));
+        }
+    }
+
+    proof fn check(self, fs:Seq<Function>, id:usize, end:RowPoint)
+        requires div_prefix_code(fs,id), self.steps(fs,id,end), self.balanced(100,id), self.taken(45),
+        ensures self.balanced(end.active.vm.frame.pc as int,id), ({
+            let l = self.at[100].active.slots;
+            let m = end.active.slots;
+            &&& end.active.vm.frame.pc == if l[20].value == l[7].value {115int} else {105int}
+            &&& end == self.at[end.active.vm.frame.pc as int]
+            &&& if l[20].value == l[7].value {
+                m == l.update(26,m[26]) && m[26].value == l[17].value ^ l[18].value ^ l[20].value
+            } else { m == l }
+        }),
+    {
+        self.one(fs,id,end,100);
+        self.one(fs,id,end,101);
+        self.one(fs,id,end,102);
+        self.one(fs,id,end,103);
+        self.one(fs,id,end,104);
+        assert(self.state(self.dest(104),id));
+        assert(self.at[self.dest(104)].active.slots.len() == 27);
+        assert(ext_equal(self.at[self.dest(104)].active.vm.stack,self.at[0].active.vm.stack));
+        if !self.taken(104) {
+            self.one(fs,id,end,108);
+            self.one(fs,id,end,109);
+            self.one(fs,id,end,110);
+            self.one(fs,id,end,111);
+            self.one(fs,id,end,112);
+            self.one(fs,id,end,113);
+            self.one(fs,id,end,114);
+            assert(self.state(115,id));
+            assert(self.at[115].active.slots.len() == 27);
+            assert(ext_equal(self.at[115].active.vm.stack,self.at[0].active.vm.stack));
+        }
+    }
+
+    /// The eight arguments, from the caller's stack before entering long_div.
+    pub open spec fn args(self, op:u64, x:u64, y:u64, out:u64) -> bool {
+        let s = self.caller.active.vm.stack;
+        let n = s.len() as int;
+        &&& n >= 8 && s[n-8].value == op && s[n-7].value == x && s[n-6].value == y
+        &&& s[n-1].value == out
+    }
+
+    pub proof fn prepare(self, fs:Seq<Function>, id:usize, end:RowPoint, op:u64,x:u64,y:u64,out:u64)
+        requires div_prefix_code(fs,id), self.steps(fs,id,end), self.args(op,x,y,out),
+            dv::division_domain(op,x,y,0),
+        ensures ({
+            let b = end.active;
+            let l = b.slots;
+            let q = op == 11 || op == 30;
+            &&& b.id == id && b.vm.stack.len() == b.vm.frame.base && l.len() == 27
+            &&& l[0].value == op && l[1].value == x as int - dv::division_offset(op)
+            &&& l[2].value == y && l[7].value == out && l[8].value == dv::division_offset(op)
+            &&& l[9].value == q as u64 && l[10].value == div_seed(op,x,y)
+            &&& l[11].value == 0 && l[15].value == 0 && l[21].value == 0 && l[22].value == 0
+            &&& l[23].value == 0 && l[24].value == 0
+            &&& l[25].value == (y >> 63u64) << 1u64
+            &&& !q ==> l[20].value == dv::division_remainder(op,x,y)
+            &&& b.vm.frame.pc == if q || out == dv::division_remainder(op,x,y) {115int} else {105int}
+        }),
+    {
+        let a = self.at[0].active;
+        let l = a.slots;
+        let s = self.caller.active.vm.stack;
+        let n = s.len() as int;
+        assert(l[0] == s[n-8] && l[1] == s[n-7] && l[2] == s[n-6] && l[7] == s[n-1]);
+        assert(l[11].value == 0 && l[15].value == 0 && l[21].value == 0 && l[22].value == 0
+            && l[23].value == 0 && l[24].value == 0);
+        self.modes(fs,id,end);
+        if self.taken(18) { self.adjust(fs,id,end); }
+        self.route(fs,id,end);
+        if self.taken(45) {
+            self.restore(fs,id,end);
+            self.remainder(fs,id,end);
+            let t = (x as int-dv::division_offset(op)) as u64;
+            let w = dv::trial_word(t,y,0);
+            dv::division_trial_slots(op,x,y,0,0,0);
+            dv::canonical_division_pair(op,x,y,0);
+            let r = if w < y {w} else {w.wrapping_sub(y)};
+            assert(r as int + dv::division_offset(op) == dv::division_remainder(op,x,y));
+            assert(self.at[100].active.slots[20].value == dv::division_remainder(op,x,y));
+            self.check(fs,id,end);
+        }
+    }
+}
+
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> neg_code(fs@,id),
+))]
+pub fn check_neg_call(fs: &[Function], id: usize) -> bool {
+    if id >= fs.len() { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    f.args == 1 && f.slots == 1 && c.len() == 4
+        && matches!(c[0].kind, Kind::Local(Local::Get(0)))
+        && matches!(c[1].kind, Kind::Local(Local::Push(0)))
+        && matches!(c[2].kind, Kind::Op(10)) && matches!(c[3].kind, Kind::Finish)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> between_code(fs@,id,neg),
+))]
+pub fn check_between_call(fs: &[Function], id: usize, neg: usize) -> bool {
+    if id >= fs.len() || neg >= id || !check_neg_call(fs,neg) { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    f.args == 3 && f.slots == 3 && c.len() == 10
+        && matches!(c[0].kind, Kind::Local(Local::Get(0)))
+        && matches!(c[1].kind, Kind::Local(Local::Get(1)))
+        && matches!(c[2].kind, Kind::Op(11)) && matches!(c[3].kind, Kind::Call(i) if i == neg)
+        && matches!(c[4].kind, Kind::Local(Local::Get(2)))
+        && matches!(c[5].kind, Kind::Local(Local::Get(0)))
+        && matches!(c[6].kind, Kind::Op(11)) && matches!(c[7].kind, Kind::Call(i) if i == neg)
+        && matches!(c[8].kind, Kind::Op(7)) && matches!(c[9].kind, Kind::Finish)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn neg_code(fs: Seq<Function>, id: usize) -> bool {
+    let f = fs[id as int];
+    let c = f.code@;
+    &&& id < fs.len() && f.args == 1 && f.slots == 1 && c.len() == 4
+    &&& c[0].kind == Kind::Local(Local::Get(0)) && c[1].kind == Kind::Local(Local::Push(0))
+    &&& c[2].kind == Kind::Op(10) && c[3].kind == Kind::Finish
+}
+
+pub open spec fn between_code(fs: Seq<Function>, id: usize, neg: usize) -> bool {
+    let f = fs[id as int];
+    let c = f.code@;
+    &&& neg < id < fs.len() && neg_code(fs,neg)
+    &&& f.args == 3 && f.slots == 3 && c.len() == 10
+    &&& c[0].kind == Kind::Local(Local::Get(0)) && c[1].kind == Kind::Local(Local::Get(1))
+    &&& c[2].kind == Kind::Op(11) && c[3].kind == Kind::Call(neg)
+    &&& c[4].kind == Kind::Local(Local::Get(2)) && c[5].kind == Kind::Local(Local::Get(0))
+    &&& c[6].kind == Kind::Op(11) && c[7].kind == Kind::Call(neg)
+    &&& c[8].kind == Kind::Op(7) && c[9].kind == Kind::Finish
+}
+
+pub struct NegCall {
+    pub caller: RowPoint,
+    pub entered: RowPoint,
+    pub read: ReplayState,
+    pub zero: ReplayState,
+    pub exit: RowPoint,
+    pub next: RowPoint,
+}
+
+impl NegCall {
+    #[verifier::opaque]
+    pub open spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
+        let a = self.entered.active;
+        let l = a.slots;
+        &&& self.caller.call(fs,self.entered) && a.id == id
+        &&& parse_local(fs,id,a.vm,self.read,l,l) && parse_local(fs,id,self.read,self.zero,l,l)
+        &&& blank_op(fs,id,self.zero,self.exit.active.vm)
+        &&& self.exit.active.id == id && self.exit.active.slots == l
+        &&& self.exit.heaps == self.entered.heaps && self.exit.callers == self.entered.callers
+        &&& self.exit.resume(fs,self.next)
+    }
+
+    pub proof fn advance(self, fs: Seq<Function>, id: usize)
+        requires neg_code(fs,id), self.steps(fs,id),
+        ensures ({
+            let a = self.caller.active;
+            let b = self.next.active;
+            let n = a.vm.stack.len()-1;
+            &&& a.vm.frame.base <= n && b.vm.stack == a.vm.stack.take(n).push(b.vm.stack.last())
+            &&& b.vm.stack.last().value == (a.vm.stack.last().value == 0) as u64
+            &&& b.id == a.id && b.slots == a.slots && b.vm.frame.pc == a.vm.frame.pc+1
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+            &&& self.next.heaps == self.caller.heaps && self.next.callers == self.caller.callers
+            &&& b.vm.fuel+7 == a.vm.fuel
+        }),
+    {
+        reveal(NegCall::steps);
+        let a = self.caller.active;
+        let e = self.entered.active;
+        let l = e.slots;
+        let v = e.vm.stack;
+        assert(l[0] == a.vm.stack[a.vm.stack.len()-1]);
+        assert(self.read.frame.pc == 1 && self.read.stack == v.push(l[0]));
+        assert(self.zero.frame.pc == 2 && self.zero.stack == self.read.stack.push(arg(0)));
+        blank_binary(fs,id,self.zero,self.exit.active.vm,v,l[0],arg(0),10);
+        assert(self.exit.callers.last() == a);
+        assert(self.exit.callers.drop_last() == self.caller.callers);
+        assert(self.next.active.vm.stack == self.exit.active.vm.stack);
+    }
+}
+
+pub struct BetweenCall {
+    pub caller: RowPoint,
+    pub entered: RowPoint,
+    pub loads: Seq<ReplayState>,
+    pub lower: NegCall,
+    pub upper: NegCall,
+    pub exit: RowPoint,
+    pub next: RowPoint,
+}
+
+impl BetweenCall {
+    #[verifier::opaque]
+    pub open spec fn steps(self, fs: Seq<Function>, id: usize, neg: usize) -> bool {
+        let a = self.entered.active;
+        let l = a.slots;
+        let v = self.loads;
+        let b = self.lower.caller;
+        let c = self.lower.next;
+        let d = self.upper.caller;
+        let e = self.upper.next;
+        &&& self.caller.call(fs,self.entered) && a.id == id && v.len() == 4
+        &&& parse_local(fs,id,a.vm,v[0],l,l) && parse_local(fs,id,v[0],v[1],l,l)
+        &&& blank_op(fs,id,v[1],b.active.vm)
+        &&& b.active.id == id && b.active.slots == l
+        &&& b.heaps == self.entered.heaps && b.callers == self.entered.callers
+        &&& self.lower.steps(fs,neg)
+        &&& parse_local(fs,id,c.active.vm,v[2],c.active.slots,c.active.slots)
+        &&& parse_local(fs,id,v[2],v[3],c.active.slots,c.active.slots)
+        &&& blank_op(fs,id,v[3],d.active.vm)
+        &&& d.active.id == id && d.active.slots == c.active.slots
+        &&& d.heaps == c.heaps && d.callers == c.callers
+        &&& self.upper.steps(fs,neg)
+        &&& blank_op(fs,id,e.active.vm,self.exit.active.vm)
+        &&& self.exit.active.id == id && self.exit.active.slots == e.active.slots
+        &&& self.exit.heaps == e.heaps && self.exit.callers == e.callers
+        &&& self.exit.resume(fs,self.next)
+    }
+
+    proof fn lt(fs: Seq<Function>, id: usize, a: ReplayState, b: ReplayState,
+        base: Seq<ReplayWord>, x: ReplayWord, y: ReplayWord)
+        requires id < fs.len(), a.frame.pc < fs[id as int].code@.len(),
+            fs[id as int].code@[a.frame.pc as int].kind == Kind::Op(11),
+            blank_op(fs,id,a,b), a.stack == base.push(x).push(y), a.frame.base <= base.len(),
+        ensures b.frame.pc == a.frame.pc+1, b.frame.base == a.frame.base,
+            b.frame.depth == a.frame.depth, b.fuel+4 == a.fuel,
+            b.stack == base.push(b.stack.last()), b.stack.last().value == (x.value < y.value) as u64,
+    {
+        reveal(blank_op);
+        crate::audit_rules::numeric_row(11);
+        blank_prefix(11,a,b);
+        assert(ext_equal(a.stack.take(base.len() as int),base));
+    }
+
+    pub proof fn advance(self, fs: Seq<Function>, id: usize, neg: usize)
+        requires between_code(fs,id,neg), self.steps(fs,id,neg),
+        ensures ({
+            let a = self.caller.active;
+            let b = self.next.active;
+            let s = a.vm.stack;
+            let n = s.len()-3;
+            &&& a.vm.frame.base <= n && b.vm.stack == s.take(n).push(b.vm.stack.last())
+            &&& b.vm.stack.last().value == (s[n+1].value <= s[n].value <= s[n+2].value) as u64
+            &&& b.id == a.id && b.slots == a.slots && b.vm.frame.pc == a.vm.frame.pc+1
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+            &&& self.next.heaps == self.caller.heaps && self.next.callers == self.caller.callers
+            &&& b.vm.fuel+33 == a.vm.fuel
+        }),
+    {
+        reveal(BetweenCall::steps);
+        let a = self.entered.active;
+        let l = a.slots;
+        let base = a.vm.stack;
+        let v = self.loads;
+        let b = self.lower.caller.active.vm;
+        let c = self.lower.next.active.vm;
+        let d = self.upper.caller.active.vm;
+        let e = self.upper.next.active.vm;
+        let s = self.caller.active.vm.stack;
+        let n = s.len()-3;
+        assert(l[0] == s[n] && l[1] == s[n+1] && l[2] == s[n+2]);
+        assert(v[0].frame.pc == 1 && v[0].stack == base.push(l[0]));
+        assert(v[1].frame.pc == 2 && v[1].stack == v[0].stack.push(l[1]));
+        Self::lt(fs,id,v[1],b,base,l[0],l[1]);
+        self.lower.advance(fs,neg);
+        assert(ext_equal(b.stack.take(n),base));
+        assert(c.frame.pc == 4 && c.stack == base.push(c.stack.last()));
+        assert(v[2].frame.pc == 5 && v[2].stack == c.stack.push(l[2]));
+        assert(v[3].frame.pc == 6 && v[3].stack == v[2].stack.push(l[0]));
+        Self::lt(fs,id,v[3],d,c.stack,l[2],l[0]);
+        self.upper.advance(fs,neg);
+        assert(ext_equal(d.stack.take(n+1),c.stack));
+        assert(e.frame.pc == 8 && e.stack == c.stack.push(e.stack.last()));
+        blank_binary(fs,id,e,self.exit.active.vm,base,c.stack.last(),e.stack.last(),7);
+        let x = l[0].value;
+        let lo = l[1].value;
+        let hi = l[2].value;
+        let left = c.stack.last().value;
+        let right = e.stack.last().value;
+        assert(left == (lo <= x) as u64 && right == (x <= hi) as u64);
+        assert((left & right) == (lo <= x <= hi) as u64) by {
+            if lo <= x {
+                if x <= hi { assert((1u64 & 1u64) == 1) by(bit_vector); }
+                else { assert((1u64 & 0u64) == 0) by(bit_vector); }
+            } else { assert((0u64 & right) == 0) by(bit_vector); }
+        }
+        assert(self.exit.callers.last() == self.caller.active);
+        assert(self.exit.callers.drop_last() == self.caller.callers);
+        assert(self.next.active.vm.stack == self.exit.active.vm.stack);
+        assert(self.next.active.vm.fuel+33 == self.caller.active.vm.fuel);
+        assert(self.next.active.vm.stack.last().value == (lo <= x <= hi) as u64);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+}
+
+const USED: [Kind; 110] = {
+    use Kind::{End, Finish, If, Local as L, Op};
+    use Local::{Get, Push, Set};
+    [
+        L(Get(1)), L(Get(2)), Op(9), L(Set(7)),
+        L(Get(7)), L(Get(3)), Op(9), L(Set(8)),
+        L(Get(1)), L(Get(2)), Op(7), L(Set(5)),
+        L(Get(1)), L(Get(2)), Op(8), L(Push(u64::MAX)), Op(9), L(Set(6)),
+        L(Get(6)), L(Get(8)), Op(7), If(25), L(Push(2)), L(Set(9)), End(None),
+        L(Get(6)), L(Get(8)), Op(8), L(Get(8)), Op(9), If(36),
+        L(Get(9)), L(Push(1)), Op(8), L(Set(9)), End(None),
+        L(Get(5)), L(Get(8)), Op(7), If(45), L(Get(9)), L(Push(128)), Op(8), L(Set(9)), End(None),
+        L(Get(5)), L(Get(8)), Op(8), L(Get(8)), Op(9), If(56),
+        L(Get(9)), L(Push(64)), Op(8), L(Set(9)), End(None),
+        L(Get(7)), L(Get(1)), Op(7), L(Set(5)),
+        L(Get(5)), L(Get(8)), Op(7), If(69), L(Get(9)), L(Push(32)), Op(8), L(Set(9)), End(None),
+        L(Get(5)), L(Get(8)), Op(8), L(Get(8)), Op(9), If(80),
+        L(Get(9)), L(Push(16)), Op(8), L(Set(9)), End(None),
+        L(Get(7)), L(Get(2)), Op(7), L(Set(5)),
+        L(Get(5)), L(Get(8)), Op(7), If(93), L(Get(9)), L(Push(8)), Op(8), L(Set(9)), End(None),
+        L(Get(5)), L(Get(8)), Op(8), L(Get(8)), Op(9), If(104),
+        L(Get(9)), L(Push(4)), Op(8), L(Set(9)), End(None),
+        L(Get(0)), L(Get(9)), L(Get(4)), Op(5), Op(8), Finish,
+    ]
+};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> used_code(fs@,id)))]
+pub fn check_div_used(fs: &[Function], id: usize) -> bool {
+    if id >= fs.len() || fs[id].args != 5 || fs[id].slots != 10 { return false; }
+    let c = &fs[id].code;
+    if c.len() != 110 { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 110, c.len() == 110, c@ == fs@[id as int].code@,
+            forall |j:int| 0 <= j < i ==> #[trigger] c@[j].kind == USED@[j],
+        decreases 110-i,
+    ))]
+    while i < 110 {
+        let same = match (c[i].kind, USED[i]) {
+            (Kind::Op(a), Kind::Op(b)) | (Kind::If(a), Kind::If(b)) => a == b,
+            (Kind::Local(Local::Get(a)), Kind::Local(Local::Get(b))) => a == b,
+            (Kind::Local(Local::Set(a)), Kind::Local(Local::Set(b))) => a == b,
+            (Kind::Local(Local::Push(a)), Kind::Local(Local::Push(b))) => a == b,
+            (Kind::End(None), Kind::End(None)) | (Kind::Finish, Kind::Finish) => true,
+            _ => false,
+        };
+        if !same { return false; }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn used_code(fs: Seq<Function>, id: usize) -> bool {
+    &&& id < fs.len() && fs[id as int].args == 5 && fs[id as int].slots == 10
+    &&& fs[id as int].code@.len() == 110
+    &&& forall |j:int| 0 <= j < 110 ==> #[trigger] fs[id as int].code@[j].kind == USED@[j]
+}
+
+pub open spec fn used_bits(sel: u64, a: u64, b: u64, result: u64, offset: u64) -> u64 {
+    let one = a ^ b;
+    let c = one ^ result;
+    let neither = (a | b) ^ u64::MAX;
+    let both = a & b;
+    let mask = (if neither & c != 0 { 2u64 } else { 0u64 })
+        | (if (neither | c) ^ c != 0 { 1u64 } else { 0u64 })
+        | (if both & c != 0 { 128u64 } else { 0u64 })
+        | (if (both | c) ^ c != 0 { 64u64 } else { 0u64 })
+        | (if (one & a) & c != 0 { 32u64 } else { 0u64 })
+        | (if ((one & a) | c) ^ c != 0 { 16u64 } else { 0u64 })
+        | (if (one & b) & c != 0 { 8u64 } else { 0u64 })
+        | (if ((one & b) | c) ^ c != 0 { 4u64 } else { 0u64 });
+    sel | (if offset < 64 { mask << offset } else { 0u64 })
+}
+
+/// Five arguments, 33 setup ticks, four pairs of 7 and 12, two
+/// 7-tick group changes, and 11 for the return expression, plus hits.
+pub open spec fn used_ticks(a: u64, b: u64, result: u64) -> int {
+    let one = a ^ b;
+    let c = one ^ result;
+    let neither = (a | b) ^ u64::MAX;
+    let both = a & b;
+    139 + (if neither & c != 0 { 2int } else { 0int })
+        + (if (neither | c) ^ c != 0 { 7int } else { 0int })
+        + (if both & c != 0 { 7int } else { 0int })
+        + (if (both | c) ^ c != 0 { 7int } else { 0int })
+        + (if (one & a) & c != 0 { 7int } else { 0int })
+        + (if ((one & a) | c) ^ c != 0 { 7int } else { 0int })
+        + (if (one & b) & c != 0 { 7int } else { 0int })
+        + (if ((one & b) | c) ^ c != 0 { 7int } else { 0int })
+}
+
+/// Only visited instruction indices carry snapshots. A false If targets
+/// the instruction after End, leaving its skipped slots unconstrained.
+pub struct UsedCall {
+    pub caller: RowPoint,
+    pub entered: RowPoint,
+    pub at: Seq<ReplayState>,
+    pub locals: Seq<Seq<ReplayWord>>,
+    pub exit: RowPoint,
+    pub next: RowPoint,
+}
+
+impl UsedCall {
+    #[verifier::opaque]
+    spec fn edge(self, fs: Seq<Function>, id: usize, i: int) -> bool {
+        let v = self.at;
+        let l = self.locals;
+        match fs[id as int].code@[v[i].frame.pc as int].kind {
+            Kind::Local(_) => parse_local(fs,id,v[i],v[i+1],l[i],l[i+1]),
+            Kind::Op(_) => l[i+1] == l[i] && blank_op(fs,id,v[i],v[i+1]),
+            Kind::If(dst) => {
+                let j = if v[i].stack.last().value != 0 { i+1 } else { dst as int };
+                l[j] == l[i] && step_result::<()>(fs,id as int,v[i],v[j],Ok(ReplayProgress::Moved))
+            },
+            Kind::End(None) => l[i+1] == l[i]
+                && step_result::<()>(fs,id as int,v[i],v[i+1],Ok(ReplayProgress::Moved)),
+            _ => false,
+        }
+    }
+
+    spec fn line(self, fs: Seq<Function>, id: usize, p: int, q: int) -> bool {
+        forall |i:int| p <= i < q ==> #[trigger] self.edge(fs,id,i)
+    }
+
+    spec fn block(self, fs: Seq<Function>, id: usize, p: int, cond: int, q: int) -> bool {
+        &&& self.line(fs,id,p,cond+1)
+        &&& self.at[cond].stack.last().value != 0 ==> self.line(fs,id,cond+1,q)
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
+        let a = self.entered.active;
+        let b = self.exit.active;
+        &&& self.caller.active.id < fs.len()
+        &&& self.caller.active.vm.frame.pc < fs[self.caller.active.id as int].code@.len()
+        &&& self.caller.call(fs,self.entered) && a.id == id
+        &&& self.at.len() == 110 && self.locals.len() == 110
+        &&& self.at[0] == a.vm && self.locals[0] == a.slots
+        &&& self.line(fs,id,0,18)
+        &&& self.block(fs,id,18,21,25) && self.block(fs,id,25,30,36)
+        &&& self.block(fs,id,36,39,45) && self.block(fs,id,45,50,56)
+        &&& self.line(fs,id,56,60)
+        &&& self.block(fs,id,60,63,69) && self.block(fs,id,69,74,80)
+        &&& self.line(fs,id,80,84)
+        &&& self.block(fs,id,84,87,93) && self.block(fs,id,93,98,104)
+        &&& self.line(fs,id,104,109)
+        &&& b.id == id && self.at[109] == b.vm && self.locals[109] == b.slots
+        &&& self.exit.heaps == self.entered.heaps && self.exit.callers == self.entered.callers
+        &&& self.exit.resume(fs,self.next)
+    }
+
+    pub proof fn advance(self, fs: Seq<Function>, id: usize)
+        requires used_code(fs,id), self.steps(fs,id),
+        ensures ({
+            let a = self.caller.active;
+            let b = self.next.active;
+            let s = a.vm.stack;
+            let i = s.len()-5;
+            let t = b.vm.stack;
+            let w = t.last();
+            &&& s.len() >= 5 && t == s.take(i).push(w) && w.origin.is_some()
+            &&& w.value == used_bits(s[i].value,s[i+1].value,s[i+2].value,s[i+3].value,s[i+4].value)
+            &&& b.id == a.id && b.slots == a.slots && b.vm.frame.pc == a.vm.frame.pc+1
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+            &&& self.next.heaps == self.caller.heaps && self.next.callers == self.caller.callers
+            &&& b.vm.fuel + used_ticks(s[i+1].value,s[i+2].value,s[i+3].value) == a.vm.fuel
+        }),
+    {
+        reveal(UsedCall::steps);
+        self.prepare(fs,id);
+        let l = self.locals[0];
+        let v = self.at;
+        self.select(fs,id,18,21,25,6,true,2,true);
+        let first = if self.locals[18][6].value & self.locals[18][8].value != 0 {2u64} else {0u64};
+        assert(0u64 | first == first) by(bit_vector);
+        assert(self.locals[25][9].value == first);
+        self.select(fs,id,25,30,36,6,false,1,false);
+        self.select(fs,id,36,39,45,5,true,128,false);
+        self.select(fs,id,45,50,56,5,false,64,false);
+        self.run(fs,id,56);
+        self.run(fs,id,57);
+        self.run(fs,id,58);
+        self.run(fs,id,59);
+        let one = l[1].value ^ l[2].value;
+        assert(self.locals[60][5].value == one & l[1].value);
+        self.select(fs,id,60,63,69,5,true,32,false);
+        self.select(fs,id,69,74,80,5,false,16,false);
+        self.run(fs,id,80);
+        self.run(fs,id,81);
+        self.run(fs,id,82);
+        self.run(fs,id,83);
+        assert(self.locals[84][5].value == one & l[2].value);
+        self.select(fs,id,84,87,93,5,true,8,false);
+        self.select(fs,id,93,98,104,5,false,4,false);
+        assert(v[104].stack == v[0].stack);
+        self.run(fs,id,104);
+        self.run(fs,id,105);
+        self.run(fs,id,106);
+        self.run(fs,id,107);
+        self.run(fs,id,108);
+        let mask = self.locals[104][9].value;
+        assert(v[108].stack.last().value == if l[4].value < 64 {mask << l[4].value} else {0u64});
+        assert(v[109].stack.last().value == l[0].value | v[108].stack.last().value);
+        assert(v[109].stack == v[0].stack.push(v[109].stack.last()));
+        assert(v[109].stack.last().value == used_bits(l[0].value,l[1].value,l[2].value,
+            l[3].value,l[4].value));
+        let a = self.caller.active;
+        assert(self.exit.callers.last() == a);
+        assert(self.exit.callers.drop_last() == self.caller.callers);
+    }
+
+    proof fn prepare(self, fs: Seq<Function>, id: usize)
+        requires used_code(fs,id), self.steps(fs,id),
+        ensures self.span(0,18,33), ({
+            let l = self.locals[0];
+            let m = self.locals[18];
+            &&& l.len() == 10 && m.len() == 10
+            &&& m[0] == l[0] && m[1] == l[1] && m[2] == l[2] && m[4] == l[4]
+            &&& m[5].value == l[1].value & l[2].value
+            &&& m[6].value == (l[1].value | l[2].value) ^ u64::MAX
+            &&& m[7].value == l[1].value ^ l[2].value
+            &&& m[8].value == m[7].value ^ l[3].value
+            &&& m[9].value == 0
+        }),
+    {
+        reveal(UsedCall::steps);
+        self.run(fs,id,0);
+        self.run(fs,id,1);
+        self.run(fs,id,2);
+        self.run(fs,id,3);
+        self.run(fs,id,4);
+        self.run(fs,id,5);
+        self.run(fs,id,6);
+        self.run(fs,id,7);
+        assert(self.at[8].stack == self.at[0].stack);
+        self.run(fs,id,8);
+        self.run(fs,id,9);
+        self.run(fs,id,10);
+        self.run(fs,id,11);
+        self.run(fs,id,12);
+        self.run(fs,id,13);
+        self.run(fs,id,14);
+        self.run(fs,id,15);
+        self.run(fs,id,16);
+        self.run(fs,id,17);
+        let v = self.at;
+        assert(v[18].frame.pc == 18 && v[18].frame.base == v[0].frame.base);
+        assert(v[18].frame.depth == v[0].frame.depth);
+        assert(v[18].stack == v[0].stack);
+        assert(v[18].fuel + 33 == v[0].fuel);
+        assert(self.span(0,18,33));
+    }
+
+    proof fn run(self, fs: Seq<Function>, id: usize, i: int)
+        requires used_code(fs,id), self.edge(fs,id,i), 0 <= i < 109,
+            self.at.len() == 110, self.locals.len() == 110, self.at[i].frame.pc == i,
+            match USED@[i] { Kind::If(_) => false, _ => true },
+        ensures ({
+            let a = self.at[i];
+            let b = self.at[i+1];
+            let l = self.locals[i];
+            let m = self.locals[i+1];
+            &&& b.frame.pc == i+1 && b.frame.base == a.frame.base && b.frame.depth == a.frame.depth
+            &&& match USED@[i] {
+                Kind::Local(op) => b.fuel + 1 == a.fuel
+                    && b.stack == crate::control::local_stack(op,a.stack,l)
+                    && m == crate::control::local_slots(op,a.stack,l),
+                Kind::Op(n) => {
+                    let z = b.stack.last();
+                    &&& b.fuel + 4 == a.fuel && m == l && z.origin.is_some()
+                    &&& b.stack == a.stack.drop_last().drop_last().push(z)
+                    &&& crate::audit_rules::word_result(n,a.stack[a.stack.len()-2].value,
+                        a.stack.last().value,z.value)
+                },
+                Kind::End(None) => b.fuel == a.fuel && m == l && b.stack == a.stack,
+                _ => false,
+            }
+        }),
+    {
+        reveal(UsedCall::edge);
+        let a = self.at[i];
+        let b = self.at[i+1];
+        assert(fs[id as int].code@[i].kind == USED@[i]);
+        if let Kind::Op(n) = USED@[i] {
+            reveal(blank_op);
+            crate::audit_rules::numeric_row(n);
+            blank_prefix(n,a,b);
+            assert(ext_equal(a.stack.drop_last().drop_last(),a.stack.take(a.stack.len()-2)));
+        }
+    }
+
+    spec fn span(self, p: int, q: int, cost: int) -> bool {
+        let a = self.at[p];
+        let b = self.at[q];
+        &&& b.frame.pc == q && b.frame.base == a.frame.base && b.frame.depth == a.frame.depth
+        &&& b.stack == a.stack && b.fuel + cost == a.fuel
+    }
+
+    proof fn select(self, fs: Seq<Function>, id: usize, p: int, cond: int, q: int,
+        g: usize, odd: bool, bit: u64, first: bool)
+        requires used_code(fs,id), self.block(fs,id,p,cond,q),
+            self.at.len() == 110, self.locals.len() == 110, 0 <= p < q <= 109,
+            self.at[p].frame.pc == p, self.locals[p].len() == 10, g < 10,
+            cond == p + if odd { 3int } else { 5int },
+            q == cond + if first { 4int } else { 6int },
+            USED@[p] == Kind::Local(Local::Get(g)), USED@[p+1] == Kind::Local(Local::Get(8)),
+            USED@[p+2] == Kind::Op(if odd { 7 } else { 8 }),
+            !odd ==> USED@[p+3] == Kind::Local(Local::Get(8)) && USED@[p+4] == Kind::Op(9),
+            USED@[cond] == Kind::If(q as usize), USED@[q-1] == Kind::End(None),
+            USED@[q-2] == Kind::Local(Local::Set(9)),
+            first ==> USED@[cond+1] == Kind::Local(Local::Push(bit)) && self.locals[p][9].value == 0,
+            !first ==> USED@[cond+1] == Kind::Local(Local::Get(9))
+                && USED@[cond+2] == Kind::Local(Local::Push(bit)) && USED@[cond+3] == Kind::Op(8),
+        ensures ({
+            let l = self.locals[p];
+            let m = self.locals[q];
+            let x = l[g as int].value;
+            let c = l[8].value;
+            let hit = if odd { x & c != 0 } else { (x | c) ^ c != 0 };
+            &&& self.span(p,q,(if odd {7int} else {12int}) +
+                (if !hit {0int} else if first {2int} else {7int}))
+            &&& m == l.update(9,m[9])
+            &&& m[9].value == l[9].value | (if hit {bit} else {0u64})
+        }),
+    {
+        self.run(fs,id,p);
+        self.run(fs,id,p+1);
+        self.run(fs,id,p+2);
+        if !odd {
+            self.run(fs,id,p+3);
+            self.run(fs,id,p+4);
+        }
+        let v = self.at;
+        let l = self.locals[p];
+        let x = l[g as int].value;
+        let c = l[8].value;
+        assert(v[cond].stack.last().value == if odd {x & c} else {(x | c) ^ c});
+        assert(v[cond].stack.drop_last() == v[p].stack);
+        assert(v[cond].frame.pc == cond);
+        assert(self.edge(fs,id,cond));
+        assert(fs[id as int].code@[cond].kind == Kind::If(q as usize));
+        reveal(UsedCall::edge);
+        if v[cond].stack.last().value != 0 {
+            assert(v[cond+1].stack == v[p].stack && v[cond+1].frame.pc == cond+1);
+            self.run(fs,id,cond+1);
+            if !first {
+                self.run(fs,id,cond+2);
+                self.run(fs,id,cond+3);
+            }
+            self.run(fs,id,q-2);
+            self.run(fs,id,q-1);
+            assert(self.locals[q] == l.update(9,v[q-2].stack.last()));
+            if first { assert(0u64 | bit == bit) by(bit_vector); }
+            assert(self.locals[q][9].value == l[9].value | bit);
+            assert(ext_equal(self.locals[q],l.update(9,self.locals[q][9])));
+        } else {
+            assert(self.locals[q] == l);
+            assert(ext_equal(l,l.update(9,l[9])));
+            let prior = l[9].value;
+            assert(prior | 0u64 == prior) by(bit_vector);
+        }
+        let hit = if odd { x & c != 0 } else { (x | c) ^ c != 0 };
+        assert(self.locals[q] == l.update(9,self.locals[q][9]));
+        assert(self.locals[q][9].value == l[9].value | (if hit {bit} else {0u64}));
+        assert(v[q].frame.pc == q && v[q].frame.base == v[p].frame.base);
+        assert(v[q].frame.depth == v[p].frame.depth);
+        assert(v[q].stack == v[p].stack);
+        assert(v[q].fuel + (if odd {7int} else {12int}) +
+            (if !hit {0int} else if first {2int} else {7int}) == v[p].fuel);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+}
+
+// The callee is resolved by id. The Text bytes are unreachable for a
+// nonzero input. Both positions are checked separately from this layout.
+const GUARD: [Kind;55] = {
+    use Kind::{Local as L,Op,If,Call,End};
+    use Local::{Get,Push,Set};
+    [
+        L(Get(1)),Call(0),If(6),Kind::Text {start:0,end:0},Op(23),End(None),
+        L(Get(1)),L(Push(0)),L(Get(1)),Op(1),Op(7),L(Set(2)),
+        L(Get(1)),L(Get(2)),Op(9),L(Set(3)),
+        L(Push(0)),L(Get(2)),L(Push(1)),Op(5),Op(1),L(Set(4)),
+        L(Get(0)),L(Push(131072)),Op(8),L(Set(0)),
+        L(Get(2)),L(Push(1)),Op(10),Call(0),If(36),
+        L(Get(0)),L(Push(65536)),Op(8),L(Set(0)),End(None),
+        L(Get(3)),L(Get(4)),Op(10),Call(0),If(46),
+        L(Get(0)),L(Push(262144)),Op(8),L(Set(0)),End(None),
+        L(Get(3)),If(53),
+        L(Get(0)),L(Push(524288)),Op(8),L(Set(0)),End(None),
+        L(Get(0)),Kind::Finish,
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn guard_code(fs:Seq<Function>,id:usize,neg:usize)->bool {
+    let c=fs[id as int].code@;
+    &&& neg<id<fs.len() && fs[id as int].args==2 && fs[id as int].slots==5 && c.len()==55
+    &&& neg_code(fs,neg)
+    &&& forall |i:int| 0<=i<55 ==> match GUARD@[i] {
+        Kind::Call(_) => #[trigger] c[i].kind==Kind::Call(neg),
+        Kind::Text {..} => c[i].kind is Text,
+        _ => c[i].kind==GUARD@[i],
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> guard_code(fs@,id,neg)))]
+pub fn check_guard_set(fs:&[Function],id:usize,neg:usize)->bool {
+    use Local::{Get,Push,Set};
+    if neg>=id || id>=fs.len() || fs[id].args!=2 || fs[id].slots!=5
+        || !check_neg_call(fs,neg) { return false; }
+    let c=&fs[id].code;
+    if c.len()!=55 { return false; }
+    let mut i=0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i<=55,c.len()==55,c@==fs@[id as int].code@,
+            forall |j:int| 0<=j<i ==> match GUARD@[j] {
+                Kind::Call(_) => #[trigger] c@[j].kind==Kind::Call(neg),
+                Kind::Text {..} => c@[j].kind is Text,
+                _ => c@[j].kind==GUARD@[j],
+            },
+        decreases 55-i,
+    ))]
+    while i<55 {
+        let same=match (c[i].kind,GUARD[i]) {
+            (Kind::Op(a),Kind::Op(b)) => a==b,
+            (Kind::If(a),Kind::If(b)) => a==b,
+            (Kind::Call(a),Kind::Call(_)) => a==neg,
+            (Kind::Text {..},Kind::Text {..}) | (Kind::End(None),Kind::End(None))
+                | (Kind::Finish,Kind::Finish) => true,
+            (Kind::Local(Get(a)),Kind::Local(Get(b))) => a==b,
+            (Kind::Local(Set(a)),Kind::Local(Set(b))) => a==b,
+            (Kind::Local(Push(a)),Kind::Local(Push(b))) => a==b,
+            _ => false,
+        };
+        if !same { return false; }
+        i+=1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn guard_bits(sel:u64,a:u64)->u64 {
+    let first=a & 0u64.wrapping_sub(a);
+    let rest=a ^ first;
+    let upper=0u64.wrapping_sub(first << 1u64);
+    let s=sel | 131072u64;
+    let s=if first!=1 {s | 65536u64} else {s};
+    let s=if rest!=upper {s | 262144u64} else {s};
+    if rest!=0 {s | 524288u64} else {s}
+}
+
+pub open spec fn guard_ticks(a:u64)->int {
+    let first=a & 0u64.wrapping_sub(a);
+    let rest=a ^ first;
+    let upper=0u64.wrapping_sub(first << 1u64);
+    80+(if first!=1 {7int} else {0int})+(if rest!=upper {7int} else {0int})
+        +(if rest!=0 {7int} else {0int})
+}
+
+/// PCs index the snapshots. Skipped instructions impose no trace obligations.
+pub struct GuardCall {
+    pub caller: RowPoint,
+    pub entered: RowPoint,
+    pub at: Seq<ReplayState>,
+    pub locals: Seq<Seq<ReplayWord>>,
+    pub nots: Seq<NegCall>,
+    pub exit: RowPoint,
+    pub next: RowPoint,
+}
+
+impl GuardCall {
+    pub open spec fn point(self,i:int)->RowPoint {
+        RowPoint { active:RowFrame { id:self.entered.active.id,vm:self.at[i],slots:self.locals[i] },
+            ..self.entered }
+    }
+
+    #[verifier::opaque]
+    pub open spec fn edge(self,fs:Seq<Function>,id:usize,i:int)->bool {
+        let v=self.at;
+        let l=self.locals;
+        match fs[id as int].code@[v[i].frame.pc as int].kind {
+            Kind::Local(_) => parse_local(fs,id,v[i],v[i+1],l[i],l[i+1]),
+            Kind::Op(_) => l[i+1]==l[i] && blank_op(fs,id,v[i],v[i+1]),
+            Kind::End(None) => l[i+1]==l[i] &&
+                step_result::<()>(fs,id as int,v[i],v[i+1],Ok(ReplayProgress::Moved)),
+            _ => false,
+        }
+    }
+
+    pub open spec fn via(self,fs:Seq<Function>,neg:usize,i:int,k:int)->bool {
+        let n=self.nots[k];
+        &&& n.caller==self.point(i) && n.next==self.point(i+1)
+        &&& n.steps(fs,neg)
+    }
+
+    #[verifier::opaque]
+    pub open spec fn branch(self,fs:Seq<Function>,id:usize,i:int)->bool {
+        let v=self.at;
+        let j=if v[i].stack.last().value!=0 {i+1} else {i+6};
+        &&& step_result::<()>(fs,id as int,v[i],v[j],Ok(ReplayProgress::Moved))
+        &&& self.locals[j]==self.locals[i]
+        &&& v[i].stack.last().value!=0 ==> forall |k:int| i<k<i+6 ==> #[trigger] self.edge(fs,id,k)
+    }
+
+    #[verifier::opaque]
+    pub open spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize)->bool {
+        &&& self.at.len()==55 && self.locals.len()==55 && self.nots.len()==3
+        &&& self.caller.call(fs,self.entered) && self.entered.active.id==id
+        &&& self.entered==self.point(0)
+        &&& self.edge(fs,id,0) && self.via(fs,neg,1,0)
+        &&& step_result::<()>(fs,id as int,self.at[2],self.at[6],Ok(ReplayProgress::Moved))
+        &&& self.locals[2]==self.locals[6]
+        &&& forall |i:int| 6<=i<=28 || 36<=i<=38 || i==46 || i==53 ==> #[trigger] self.edge(fs,id,i)
+        &&& self.via(fs,neg,29,1) && self.via(fs,neg,39,2)
+        &&& self.branch(fs,id,30) && self.branch(fs,id,40) && self.branch(fs,id,47)
+        &&& self.exit==self.point(54) && self.exit.resume(fs,self.next)
+    }
+
+    proof fn run(self,fs:Seq<Function>,id:usize,neg:usize,i:int)
+        requires guard_code(fs,id,neg), self.edge(fs,id,i), 0<=i<54,
+            self.at[i].frame.pc==i,
+            match GUARD@[i] { Kind::Local(_)|Kind::Op(_)|Kind::End(None)=>true,_=>false },
+        ensures ({
+            let a=self.at[i];
+            let b=self.at[i+1];
+            let l=self.locals[i];
+            let m=self.locals[i+1];
+            &&& b.frame.pc==i+1 && b.frame.base==a.frame.base && b.frame.depth==a.frame.depth
+            &&& match GUARD@[i] {
+                Kind::Local(op) => b.fuel+1==a.fuel && b.stack==crate::control::local_stack(op,a.stack,l)
+                    && m==crate::control::local_slots(op,a.stack,l),
+                Kind::Op(n) => {
+                    let x=a.stack[a.stack.len()-2].value;
+                    let y=a.stack.last().value;
+                    let z=b.stack.last();
+                    &&& b.fuel+4==a.fuel && m==l && z.origin.is_some()
+                    &&& b.stack==a.stack.drop_last().drop_last().push(z)
+                    &&& crate::audit_rules::word_result(n,x,y,z.value)
+                },
+                Kind::End(None) => m==l && b.stack==a.stack && b.fuel==a.fuel,
+                _ => false,
+            }
+        }),
+    {
+        reveal(GuardCall::edge);
+        let a=self.at[i];
+        let b=self.at[i+1];
+        assert(fs[id as int].code@[i].kind==GUARD@[i]);
+        if let Kind::Op(n)=GUARD@[i] {
+            reveal(blank_op);
+            crate::audit_rules::numeric_row(n);
+            blank_prefix(n,a,b);
+            assert(ext_equal(a.stack.drop_last().drop_last(),a.stack.take(a.stack.len()-2)));
+        }
+    }
+
+    proof fn write(self,fs:Seq<Function>,id:usize,neg:usize,i:int,mask:u64)
+        requires guard_code(fs,id,neg), self.branch(fs,id,i),
+            (i==30 && mask==65536) || (i==40 && mask==262144) || (i==47 && mask==524288),
+            self.at.len()==55, self.locals.len()==55, self.at[i].frame.pc==i,
+            self.at[i].stack.len()==self.at[i].frame.base+1, self.locals[i].len()==5,
+        ensures ({
+            let a=self.at[i];
+            let b=self.at[i+6];
+            let l=self.locals[i];
+            let m=self.locals[i+6];
+            let set=a.stack.last().value!=0;
+            &&& b.frame.pc==i+6 && b.frame.base==a.frame.base && b.frame.depth==a.frame.depth
+            &&& b.stack==a.stack.drop_last() && b.fuel+(if set {8int} else {1int})==a.fuel
+            &&& m==if set {l.update(0,self.at[i+4].stack.last())} else {l}
+            &&& m[0].value==if set {l[0].value | mask} else {l[0].value}
+            &&& l[0].origin.is_some() ==> m[0].origin.is_some()
+        }),
+    {
+        reveal(GuardCall::branch);
+        let v=self.at;
+        let l=self.locals[i];
+        let pc=(i+6) as usize;
+        assert(fs[id as int].code@[i].kind==Kind::If(pc));
+        if v[i].stack.last().value!=0 {
+            assert(GUARD@[i+1]==Kind::Local(Local::Get(0)));
+            assert(GUARD@[i+2]==Kind::Local(Local::Push(mask)));
+            assert(GUARD@[i+3]==Kind::Op(8));
+            assert(GUARD@[i+4]==Kind::Local(Local::Set(0)));
+            assert(GUARD@[i+5]==Kind::End(None));
+            self.run(fs,id,neg,i+1);
+            self.run(fs,id,neg,i+2);
+            self.run(fs,id,neg,i+3);
+            self.run(fs,id,neg,i+4);
+            self.run(fs,id,neg,i+5);
+        }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl GuardCall {
+    proof fn start(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires guard_code(fs,id,neg), self.steps(fs,id,neg),
+            self.caller.active.vm.stack.len()>=2, self.caller.active.vm.stack.last().value!=0,
+        ensures ({
+            let a=self.caller.active.vm;
+            let b=self.at[26];
+            let l=self.locals[26];
+            let n=a.stack.len()-2;
+            let x=a.stack.last().value;
+            let first=x & 0u64.wrapping_sub(x);
+            &&& b.frame.pc==26 && b.stack==a.stack.take(n) && b.frame.base==n
+            &&& b.frame.depth==a.frame.depth+1 && b.fuel+49==a.fuel
+            &&& l.len()==5 && l[0].value==a.stack[n].value | 131072u64
+            &&& l[0].origin.is_some()
+            &&& l[1]==a.stack.last() && l[2].value==first && l[3].value==x ^ first
+            &&& l[4].value==0u64.wrapping_sub(first << 1u64)
+        }),
+    {
+        reveal(GuardCall::steps);
+        let a=self.caller.active.vm;
+        let s=a.stack;
+        let n=s.len()-2;
+        let v=self.at;
+        let l=self.locals;
+        let x=s.last().value;
+        let first=x & 0u64.wrapping_sub(x);
+        assert(l[0][0]==s[n] && l[0][1]==s.last());
+        self.run(fs,id,neg,0);
+        self.nots[0].advance(fs,neg);
+        assert(ext_equal(v[1].stack.take(n),v[0].stack));
+        assert(v[2].stack.last().value==0);
+        assert(fs[id as int].code@[2].kind==Kind::If(6));
+        assert(v[6].frame.pc==6 && v[6].stack==v[0].stack);
+        self.run(fs,id,neg,6);
+        self.run(fs,id,neg,7);
+        self.run(fs,id,neg,8);
+        self.run(fs,id,neg,9);
+        self.run(fs,id,neg,10);
+        self.run(fs,id,neg,11);
+        assert(l[12][2].value==first);
+        self.run(fs,id,neg,12);
+        self.run(fs,id,neg,13);
+        self.run(fs,id,neg,14);
+        self.run(fs,id,neg,15);
+        assert(l[16][3].value==x ^ first);
+        self.run(fs,id,neg,16);
+        self.run(fs,id,neg,17);
+        self.run(fs,id,neg,18);
+        self.run(fs,id,neg,19);
+        self.run(fs,id,neg,20);
+        self.run(fs,id,neg,21);
+        assert(l[22][4].value==0u64.wrapping_sub(first << 1u64));
+        self.run(fs,id,neg,22);
+        self.run(fs,id,neg,23);
+        self.run(fs,id,neg,24);
+        self.run(fs,id,neg,25);
+    }
+
+    pub proof fn advance(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires guard_code(fs,id,neg), self.steps(fs,id,neg),
+            self.caller.active.vm.stack.len()>=2, self.caller.active.vm.stack.last().value!=0,
+        ensures ({
+            let a=self.caller.active;
+            let b=self.next.active;
+            let s=a.vm.stack;
+            let n=s.len()-2;
+            let word=self.exit.active.slots[0];
+            &&& a.vm.frame.base<=n && b.vm.stack==s.take(n).push(word)
+            &&& b.vm.stack==s.take(n).push(b.vm.stack.last())
+            &&& b.vm.stack.last().value==guard_bits(s[n].value,s.last().value)
+            &&& word.value==guard_bits(s[n].value,s.last().value) && word.origin.is_some()
+            &&& b.id==a.id && b.slots==a.slots && b.vm.frame.pc==a.vm.frame.pc+1
+            &&& b.vm.frame.base==a.vm.frame.base && b.vm.frame.depth==a.vm.frame.depth
+            &&& self.next.heaps==self.caller.heaps && self.next.callers==self.caller.callers
+            &&& b.vm.fuel+guard_ticks(s.last().value)==a.vm.fuel
+        }),
+    {
+        self.start(fs,id,neg);
+        reveal(GuardCall::steps);
+        let v=self.at;
+        let l=self.locals;
+        let a=self.caller.active;
+        let s=a.vm.stack;
+        let n=s.len()-2;
+        let x=s.last().value;
+        let first=x & 0u64.wrapping_sub(x);
+        let rest=x ^ first;
+        let upper=0u64.wrapping_sub(first << 1u64);
+        let base=s.take(n);
+        self.run(fs,id,neg,26);
+        self.run(fs,id,neg,27);
+        self.run(fs,id,neg,28);
+        self.nots[1].advance(fs,neg);
+        assert(ext_equal(v[29].stack.take(n),base));
+        assert(v[30].stack.last().value!=0 <==> first!=1);
+        self.write(fs,id,neg,30,65536);
+        assert(v[36].stack==base);
+        assert(l[36][3].value==rest && l[36][4].value==upper);
+        self.run(fs,id,neg,36);
+        self.run(fs,id,neg,37);
+        self.run(fs,id,neg,38);
+        self.nots[2].advance(fs,neg);
+        assert(ext_equal(v[39].stack.take(n),base));
+        assert(v[40].stack.last().value!=0 <==> rest!=upper);
+        self.write(fs,id,neg,40,262144);
+        assert(v[46].stack==base && l[46][3].value==rest);
+        self.run(fs,id,neg,46);
+        self.write(fs,id,neg,47,524288);
+        assert(v[53].stack==base && l[53][0].value==guard_bits(s[n].value,x));
+        self.run(fs,id,neg,53);
+        assert(v[54].stack==base.push(self.exit.active.slots[0]));
+        assert(self.exit.callers.last()==a);
+        assert(self.exit.callers.drop_last()==self.caller.callers);
+        assert(self.next.active.vm.stack==v[54].stack);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
