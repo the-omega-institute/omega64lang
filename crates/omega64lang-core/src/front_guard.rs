@@ -1613,6 +1613,7 @@ pub(crate) open spec fn field_table(
 spec fn arg(x: u64) -> ReplayWord { ReplayWord { value: x, origin: None } }
 
 /// Argument order and results at the actual slice and push sites.
+#[verifier::opaque]
 spec fn appended_field(
     c: Seq<Instruction>, l: Seq<u64>, h: &ReplayHeap, copy: &ReplayHeap,
     next: &ReplayHeap, token: u64,
@@ -1655,6 +1656,7 @@ proof fn extend_table(
         appended_field(c, l, h, copy, next, token),
     ensures field_table(next, l[0], l[4], s, p, end, n+1),
 {
+    reveal(appended_field);
     let src = l[0];
     let table = l[4];
     let a = l[6] as int;
@@ -2034,6 +2036,34 @@ proof fn scan_line(c: Seq<Instruction>, h: &ReplayHeap, src: u64, s: Seq<u8>, p:
     }
 }
 
+/// The loop tests the cursor once even for an empty line or EOF.
+spec fn vm_line(c: Seq<Instruction>, h: &ReplayHeap, src: u64, s: Seq<u8>,
+    i: u64, visits: nat, last: u64) -> bool
+    decreases visits,
+{
+    let data = h.words()[src as int]@;
+    &&& visits > 0 && line_step(c, h, seq![src, i], s)
+    &&& if i == data.len() || data[i as int] == 10 {
+        visits == 1 && last == i
+    } else {
+        vm_line(c, h, src, s, (i+1) as u64, (visits-1) as nat, last)
+    }
+}
+
+proof fn line_exit(c: Seq<Instruction>, h: &ReplayHeap, src: u64, s: Seq<u8>,
+    i: u64, visits: nat, last: u64)
+    requires token_bytes(h, src, s), i <= s.len(), vm_line(c, h, src, s, i, visits, last),
+    ensures last == stop(s, i as int, s.len() as int, Scan::Line), visits == last-i+1,
+    decreases visits,
+{
+    if i < s.len() {
+        assert(h.words()[src as int]@[i as int] == s[i as int] as u64);
+        if s[i as int] != 10 {
+            line_exit(c, h, src, s, (i+1) as u64, (visits-1) as nat, last);
+        }
+    }
+}
+
 spec fn separator(s: Seq<u8>, i: int) -> bool {
     whitespace(s[i] as u64) || s[i] == 12
 }
@@ -2146,61 +2176,6 @@ spec fn cursor_at(p: int, log: Seq<Seq<u64>>, n: nat) -> int {
     if n == 0 { p } else { log[n-1][1] as int }
 }
 
-/// Successful effects only. heap[0] follows buf. Each pair of further
-/// snapshots is taken after slice and push, respectively. log[j] records
-/// the seven locals just before the j-th slice, including its byte bounds.
-spec fn scan_log(c: Seq<Instruction>, s: Seq<u8>, p: int, src: u64, t: u64,
-    before: &ReplayHeap, heap: Seq<ReplayHeap>, log: Seq<Seq<u64>>, ids: Seq<u64>) -> bool {
-    let lf = line_limit(s, p);
-    &&& 0 <= p <= s.len() && token_bytes(before, src, s)
-    &&& log.len() <= 5 && heap.len() == 2*log.len()+1 && ids.len() == log.len()
-    &&& forall |i:int| 0 <= i < heap.len() ==> #[trigger] heap[i].valid()
-    &&& crate::procedure::buffer_effect(c[0].kind, seq![], before, &heap[0], seq![],
-        crate::procedure::returned(t))
-    &&& forall |j:int| 0 <= j < log.len() ==> {
-        let l = #[trigger] log[j];
-        &&& l.len() == 7 && l[0] == src && l[2] == lf && l[3] == 1 && l[4] == t && l[6] < l[1]
-        &&& observed(s, cursor_at(p, log, j as nat), lf, l[6] as int, l[1] as int)
-        &&& crate::procedure::buffer_effect(c[72].kind, seq![], &heap[2*j], &heap[2*j+1],
-            seq![arg(src), arg(l[6]), arg((l[1]-l[6]) as u64)], crate::procedure::returned(ids[j]))
-        &&& crate::procedure::buffer_effect(c[73].kind, seq![], &heap[2*j+1], &heap[2*j+2],
-            seq![arg(t), arg(ids[j])], Ok(None))
-    }
-}
-
-proof fn log_prefix(c: Seq<Instruction>, s: Seq<u8>, p: int, src: u64, t: u64,
-    before: &ReplayHeap, heap: Seq<ReplayHeap>, log: Seq<Seq<u64>>, ids: Seq<u64>, n: nat)
-    requires table_sites(c), scan_log(c, s, p, src, t, before, heap, log, ids), n <= log.len(),
-    ensures field_table(&heap[2*(n as int)], src, t, s, p, content_limit(s, p), n),
-        p <= cursor_at(p, log, n) <= content_limit(s, p),
-        n > 0 ==> cursor_at(p, log, n) == field_at(s, p, content_limit(s, p), (n-1) as nat).1,
-        n > 0 ==> table_exit(c, log[n-1], &heap[2*(n as int)], n as u64),
-    decreases n,
-{
-    let end = content_limit(s, p);
-    if n == 0 {
-        extent(s, p, s.len() as int, Scan::Line);
-        extent(s, p, line_limit(s, p), Scan::Content);
-        let r = choose |r| #[trigger] crate::procedure::issued(r) == crate::procedure::returned(t)
-            && before.allocate_effect(&heap[0], seq![], r);
-        assert(r is Ok && before.words().len() == t);
-        assert(heap[0].words()[src as int] == before.words()[src as int]);
-        assert(token_bytes(&heap[0], src, s));
-        assert(heap[0].words()[t as int]@.len() == 0);
-    } else {
-        let j = (n-1) as nat;
-        log_prefix(c, s, p, src, t, before, heap, log, ids, j);
-        let l = log[j as int];
-        assert(l.len() == 7 && l[6] < l[1]);
-        let cursor = cursor_at(p, log, j);
-        same_range(s, p, cursor, line_limit(s, p), end, l[6] as int, l[1] as int);
-        assert(field_at(s, p, end, j) == (l[6] as int, l[1] as int));
-        assert(slice_args(c, l));
-        assert(appended_field(c, l, &heap[2*(j as int)], &heap[2*(j as int)+1], &heap[2*(n as int)], ids[j as int]));
-        extend_table(&heap[2*(j as int)], &heap[2*(j as int)+1], &heap[2*(n as int)], l, s, p, end, j, ids[j as int], c);
-        assert(table_exit(c, l, &heap[2*(n as int)], n as u64));
-    }
-}
 }
 
 #[cfg(verus_keep_ghost)]
@@ -2325,16 +2300,6 @@ pub fn check_fields(fs: &[Function], parse: usize, line: usize, fields: usize, r
 
 #[cfg(verus_keep_ghost)]
 verus! {
-/// Ordinary source only. A successful return either stopped at five
-/// fields or observed a final run of blanks ending at '#' or line end.
-pub closed spec fn source_scan(
-    fs: Seq<Function>, fields: usize, s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap,
-    heap: Seq<ReplayHeap>, log: Seq<Seq<u64>>, ids: Seq<u64>, finish: int,
-) -> bool {
-    &&& scan_log(fs[fields as int].code@, s, p, src, t, before, heap, log, ids)
-    &&& log.len() == 5 || observed(s, cursor_at(p, log, log.len()), line_limit(s, p), finish, finish)
-}
-
 pub closed spec fn source_field(s: Seq<u8>, p: int, index: nat) -> Seq<u8> {
     let (a, b) = field_at(s, p, content_limit(s, p), index);
     s.subrange(a, b)
@@ -2342,36 +2307,39 @@ pub closed spec fn source_field(s: Seq<u8>, p: int, index: nat) -> Seq<u8> {
 
 pub proof fn source_fields(
     fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize, frame: Seq<u64>,
-    s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, heap: Seq<ReplayHeap>,
-    log: Seq<Seq<u64>>, ids: Seq<u64>, finish: int,
+    s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, run: FieldTrace,
 )
     requires field_sites(fs, parse, line, fields, row),
-        source_scan(fs, fields, s, p, src, t, before, heap, log, ids, finish),
+        front_execution(fs, line, fields, s, p, src, t, before, run),
         frame.len() == 8, frame[0] == src, frame[3] == p,
-    ensures ({
-        let h = heap.last();
-        &&& log.len() <= 5 && h.valid() && t <= usize::MAX && h.handle(t as usize)
-        &&& h.words()[t as int]@.len() == log.len()
-        &&& forall |j: nat| j < log.len() ==> {
+    ensures scan_cost(s, p, before, run), ({
+        let h = run.heap.last();
+        &&& run.log.len() <= 5 && h.valid() && t <= usize::MAX && h.handle(t as usize)
+        &&& h.words()[t as int]@.len() == run.log.len()
+        &&& forall |j: nat| j < run.log.len() ==> {
             let word = #[trigger] source_field(s, p, j);
             &&& word.len() > 0 && token_bytes(&h, h.words()[t as int]@[j as int], word)
         }
-        &&& log.len() < 5 ==> source_field(s, p, log.len()).len() == 0
+        &&& run.log.len() < 5 ==> source_field(s, p, run.log.len()).len() == 0
     }),
 {
     let c = fs[fields as int].code@;
     let lf = line_limit(s, p);
     let end = content_limit(s, p);
-    let n = log.len();
+    let n = run.log.len();
     scan_line(fs[line as int].code@, before, src, s, p);
-    log_prefix(c, s, p, src, t, before, heap, log, ids, n);
-    let h = heap.last();
+    line_exit(fs[line as int].code@, before, src, s, p as u64, run.line_visits, run.stop);
+    assert(run.stop == lf);
+    walk_prefix(fs, fields, s, p, src, t, before, run, n);
+    close_scan(fs, fields, s, p, src, t, before, run);
+    let finish = run.finish();
+    let h = run.heap.last();
     assert(field_table(&h, src, t, s, p, end, n));
     assert(dispatch(fs[parse as int].code@, frame, lf as u64, t, n != 0, line, fields, row));
     assert(crate::procedure::buffer_effect(fs[parse as int].code@[28].kind, seq![], &h, &h,
         seq![arg(t)], crate::procedure::returned(n as u64)));
     if n < 5 {
-        let cursor = cursor_at(p, log, n);
+        let cursor = cursor_at(p, run.log, n);
         same_range(s, p, cursor, lf, end, finish, finish);
         assert(field_at(s, p, end, n) == (finish, finish));
     }
@@ -2389,28 +2357,460 @@ pub proof fn source_fields(
 /// preservation only of this table and the handle it selects.
 pub proof fn source_operand(
     fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize, frame: Seq<u64>,
-    s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, heap: Seq<ReplayHeap>,
-    log: Seq<Seq<u64>>, ids: Seq<u64>, finish: int, h: &ReplayHeap, l: Seq<u64>, token: u64,
+    s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, run: FieldTrace, h: &ReplayHeap, l: Seq<u64>, token: u64,
     number: usize, start: usize, outputs: Seq<u64>, views: Seq<Layout>,
 )
     requires field_sites(fs, parse, line, fields, row),
-        source_scan(fs, fields, s, p, src, t, before, heap, log, ids, finish),
+        front_execution(fs, line, fields, s, p, src, t, before, run),
         frame.len() == 8, frame[0] == src, frame[3] == p,
-        l.len() == 24, l[0] == t, l[9] < 3, l[10] == l[9]+1, l[10] < log.len(),
-        h.valid(), heap.last().words().len() <= h.words().len(),
-        heap.last().words()[t as int] == h.words()[t as int],
+        l.len() == 24, l[0] == t, l[9] < 3, l[10] == l[9]+1, l[10] < run.log.len(),
+        h.valid(), run.heap.last().words().len() <= h.words().len(),
+        run.heap.last().words()[t as int] == h.words()[t as int],
         token == h.words()[t as int]@[l[10] as int],
-        heap.last().words()[token as int] == h.words()[token as int],
+        run.heap.last().words()[token as int] == h.words()[token as int],
         row_storage(h, l, outputs, views), 1 <= l[6] <= 33, l[7] == machine_arity(l[6]),
         forall |op: u64, slot: u64, edge: bool| 1 <= op <= 33 && slot < 3
             ==> #[trigger] covered(fs, row, number, start, op, slot, edge),
     ensures operand_path(fs, row, number, start, h, l, token,
         source_field(s, p, l[10] as nat), outputs, views),
 {
-    source_fields(fs, parse, line, fields, row, frame, s, p, src, t, before, heap, log, ids, finish);
+    source_fields(fs, parse, line, fields, row, frame, s, p, src, t, before, run);
     let word = source_field(s, p, l[10] as nat);
-    assert(token_bytes(&heap.last(), token, word));
+    assert(token_bytes(&run.heap.last(), token, word));
     assert(selected_field(h, l, token, word));
     assert(covered(fs, row, number, start, l[6], l[9], crate::operand_prefix(word).0));
 }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// At pc 2 a blank advances. At pc 35 a nonblank advances. Both loops
+/// test the line bound first and stop on a comment. The counter includes
+/// the last test, even at the end of an unterminated line.
+spec fn field_walk(
+    fs: Seq<Function>, id: usize, h: &ReplayHeap, s: Seq<u8>, l: Seq<u64>,
+    inner: bool, visits: nat, exit: Seq<u64>,
+) -> bool
+    decreases visits,
+{
+    let i = l[1];
+    let b = if i == l[2] { 0u64 } else { h.words()[l[0] as int]@[i as int] };
+    let got = l.update(5, b);
+    &&& visits > 0 && scan_test(fs, id, h, l, s)
+    &&& if i == l[2] {
+        visits == 1 && exit == l
+    } else if b == 35 || (whitespace(b) || b == 12) == inner {
+        visits == 1 && exit == got
+    } else {
+        field_walk(fs, id, h, s, got.update(1, (i+1) as u64), inner, (visits-1) as nat, exit)
+    }
+}
+
+spec fn walk_stop(s: Seq<u8>, i: int, lf: int, inner: bool) -> bool {
+    stops_at(s, i, lf) || separator(s, i) == inner
+}
+
+proof fn walk_extent(
+    fs: Seq<Function>, id: usize, h: &ReplayHeap, s: Seq<u8>, l: Seq<u64>,
+    inner: bool, visits: nat, exit: Seq<u64>,
+)
+    requires scan_frame(h, l, s), field_walk(fs, id, h, s, l, inner, visits, exit),
+    ensures
+        exit.len() == 7, exit[0] == l[0], exit[2] == l[2], exit[3] == 1,
+        exit[4] == l[4], exit[6] == l[6], l[1] <= exit[1] <= l[2],
+        visits == exit[1] - l[1] + 1,
+        exit[1] < l[2] ==> exit[5] == s[exit[1] as int] as u64,
+        walk_stop(s, exit[1] as int, l[2] as int, inner),
+        forall |j:int| l[1] <= j < exit[1] ==> !#[trigger] walk_stop(s, j, l[2] as int, inner),
+    decreases visits,
+{
+    let i = l[1];
+    if i != l[2] {
+        let b = h.words()[l[0] as int]@[i as int];
+        assert(b == s[i as int] as u64);
+        if b != 35 && (whitespace(b) || b == 12) != inner {
+            let next = l.update(5, b).update(1, (i+1) as u64);
+            walk_extent(fs, id, h, s, next, inner, (visits-1) as nat, exit);
+            assert forall |j:int| i <= j < exit[1] implies
+                !#[trigger] walk_stop(s, j, l[2] as int, inner) by {
+                if j > i { assert(!walk_stop(s, j, next[2] as int, inner)); }
+            }
+        }
+    }
+}
+
+spec fn entry_locals(src: u64, pos: int, lf: int, t: u64) -> Seq<u64> {
+    seq![src, pos as u64, lf as u64, 1u64, t, 0u64, 0u64]
+}
+
+/// At a word, the outer exit saves i as start and enters the inner
+/// loop at the same byte. No positions or range lengths are assumed.
+spec fn word_walk(fs: Seq<Function>, id: usize, h: &ReplayHeap, s: Seq<u8>,
+    l: Seq<u64>, blank_end: Seq<u64>, last: Seq<u64>, outer: nat, inner: nat) -> bool {
+    &&& field_walk(fs, id, h, s, l, false, outer, blank_end)
+    &&& blank_end[1] != blank_end[2] && blank_end[5] != 35
+    &&& field_walk(fs, id, h, s, blank_end.update(6, blank_end[1]), true, inner, last)
+}
+
+proof fn word_extent(fs: Seq<Function>, id: usize, h: &ReplayHeap, s: Seq<u8>,
+    l: Seq<u64>, blank_end: Seq<u64>, last: Seq<u64>, outer: nat, inner: nat)
+    requires scan_frame(h, l, s), word_walk(fs, id, h, s, l, blank_end, last, outer, inner),
+    ensures
+        last.len() == 7, last[0] == l[0], last[2] == l[2], last[3] == 1, last[4] == l[4],
+        l[1] <= last[6] < last[1] <= l[2],
+        observed(s, l[1] as int, l[2] as int, last[6] as int, last[1] as int),
+        outer == last[6] - l[1] + 1, inner == last[1] - last[6] + 1,
+{
+    walk_extent(fs, id, h, s, l, false, outer, blank_end);
+    let a = blank_end[1] as int;
+    let lf = l[2] as int;
+    let next = blank_end.update(6, blank_end[1]);
+    walk_extent(fs, id, h, s, next, true, inner, last);
+    let b = last[1] as int;
+    assert(s[a] != 35 && !separator(s, a));
+    assert(a < b);
+    assert forall |j: int| l[1] <= j < a implies j < lf && (#[trigger] s[j]) != 35 && separator(s, j)
+        by { assert(!walk_stop(s, j, lf, false)); }
+    assert forall |j: int| a <= j < b implies j < lf && (#[trigger] s[j]) != 35 && !separator(s, j)
+        by { assert(!walk_stop(s, j, lf, true)); }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+use crate::procedure::{buffer_transition, buffer_completion, buffer_effect, buffer_arity, returned};
+
+/// Projection of a successful buffer_step. The caller prefix and the
+/// arithmetic origins on the arguments may vary between calls.
+#[verifier::opaque]
+spec fn buffer_run(kind: Kind, h: &ReplayHeap, next: &ReplayHeap,
+    args: Seq<u64>, result: Option<u64>) -> bool {
+    exists |bytes: Seq<u8>, base: usize, stack: Seq<ReplayWord>,
+        post: Seq<ReplayWord>, fuel: usize, left: usize| {
+        let pre = stack.take(stack.len()-args.len());
+        &&& base + args.len() <= stack.len()
+        &&& forall |i: int| 0 <= i < args.len() ==>
+            stack[pre.len()+i].value == (#[trigger] args[i])
+        &&& #[trigger] buffer_transition(kind, bytes, h, next, base, stack, post, fuel, left, Ok(()))
+        &&& post.len() == pre.len() + (if result is Some { 1int } else { 0int })
+        &&& result is Some ==> post.last().value == result.unwrap()
+    }
+}
+
+proof fn buffer_projection(kind: Kind, h: &ReplayHeap, next: &ReplayHeap,
+    args: Seq<u64>, result: Option<u64>)
+    requires buffer_run(kind, h, next, args, result),
+        (kind == Kind::Op(12) && args.len() == 0 && result is Some)
+        || (kind == Kind::Op(19) && args.len() == 3 && result is Some)
+        || (kind == Kind::Op(16) && args.len() == 2 && result is None),
+    ensures buffer_effect(kind, seq![], h, next, Seq::new(args.len(), |i:int| arg(args[i])),
+        if result is Some { returned(result.unwrap()) } else { Ok(None) }),
+{
+    reveal(buffer_run);
+    let (bytes, base, stack, post, fuel, left) = choose |bytes: Seq<u8>, base: usize,
+        stack: Seq<ReplayWord>, post: Seq<ReplayWord>, fuel: usize, left: usize| {
+        let pre = stack.take(stack.len()-args.len());
+        &&& base + args.len() <= stack.len()
+        &&& forall |i: int| 0 <= i < args.len() ==>
+            stack[pre.len()+i].value == (#[trigger] args[i])
+        &&& #[trigger] buffer_transition(kind, bytes, h, next, base, stack, post, fuel, left, Ok(()))
+        &&& post.len() == pre.len() + (if result is Some { 1int } else { 0int })
+        &&& result is Some ==> post.last().value == result.unwrap()
+    };
+    let pre = stack.take(stack.len()-args.len());
+    buffer_arity(kind);
+    let r = choose |r| #[trigger] buffer_completion(kind, bytes, h, next, stack, post, fuel, left, r, Ok(()));
+    let actual = stack.subrange(pre.len() as int, stack.len() as int);
+    assert(buffer_effect(kind, bytes, h, next, actual, r));
+    assert(post.take(pre.len() as int) =~= pre);
+    assert(r is Ok);
+    if result is Some {
+        assert(r.unwrap() is Some && post.last() == r.unwrap().unwrap());
+        assert(r == returned(result.unwrap()));
+    } else { assert(r == Ok(None)); }
+    if args.len() > 0 {
+        assert(actual[0].value == args[0] && actual[1].value == args[1]);
+        if args.len() == 3 { assert(actual[2].value == args[2]); }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Loop observations only. The last outer test exists exactly when
+/// the table length check did not jump to the return instruction.
+pub struct FieldTrace {
+    pub line_visits: nat,
+    pub stop: u64,
+    pub heap: Seq<ReplayHeap>,
+    pub log: Seq<Seq<u64>>,
+    pub ids: Seq<u64>,
+    pub starts: Seq<Seq<u64>>,
+    pub outer: Seq<nat>,
+    pub inner: Seq<nat>,
+    pub tail: Option<(nat, Seq<u64>)>,
+}
+
+impl FieldTrace {
+    spec fn frame(self, p: int, src: u64, lf: int, t: u64, j: int) -> Seq<u64> {
+        if j == 0 { entry_locals(src, p, lf, t) } else { self.log[j-1] }
+    }
+
+    pub open spec fn visits(self, n: nat, inner: bool) -> nat
+        decreases n,
+    {
+        if n == 0 { 0 } else {
+            self.visits((n-1) as nat, inner) + if inner { self.inner[n-1] } else { self.outer[n-1] }
+        }
+    }
+
+    pub open spec fn outer_visits(self) -> nat {
+        self.visits(self.log.len(), false) + if self.tail is Some { self.tail.unwrap().0 } else { 0nat }
+    }
+
+    pub open spec fn bytes(self, n: nat) -> int
+        decreases n,
+    {
+        if n == 0 { 0 } else {
+            self.bytes((n-1) as nat) + self.log[n-1][1] - self.log[n-1][6]
+        }
+    }
+
+    pub open spec fn finish(self) -> int {
+        if self.tail is Some { self.tail.unwrap().1[1] as int } else { self.log.last()[1] as int }
+    }
+}
+
+spec fn one_word(fs: Seq<Function>, id: usize, s: Seq<u8>, p: int, src: u64, t: u64,
+    run: FieldTrace, j: int) -> bool {
+    let c = fs[id as int].code@;
+    let h = &run.heap[2*j];
+    let copy = &run.heap[2*j+1];
+    let next = &run.heap[2*j+2];
+    let l = run.log[j];
+    let first = run.frame(p, src, run.stop as int, t, j);
+    let table = next.words()[t as int]@;
+    &&& word_walk(fs, id, h, s, first, run.starts[j], l, run.outer[j], run.inner[j])
+    &&& buffer_run(c[72].kind, h, copy, seq![l[0], l[6], (l[1]-l[6]) as u64], Some(run.ids[j]))
+    &&& buffer_run(c[73].kind, copy, next, seq![l[4], run.ids[j]], None)
+    &&& (table.len() == 5) == (j+1 == run.log.len() && run.tail is None)
+}
+
+spec fn field_execution(fs: Seq<Function>, id: usize, s: Seq<u8>, p: int, src: u64,
+    t: u64, before: &ReplayHeap, run: FieldTrace) -> bool {
+    let n = run.log.len();
+    &&& token_bytes(before, src, s) && 0 <= p <= s.len()
+    &&& run.heap.len() == 2*n+1 && run.ids.len() == n
+    &&& run.starts.len() == n && run.outer.len() == n && run.inner.len() == n
+    &&& forall |j:int| 0 <= j < run.heap.len() ==> #[trigger] run.heap[j].valid()
+    &&& buffer_run(fs[id as int].code@[0].kind, before, &run.heap[0], seq![], Some(t))
+    &&& forall |j:int| 0 <= j < n ==> #[trigger] one_word(fs, id, s, p, src, t, run, j)
+    &&& match run.tail {
+        None => n > 0,
+        Some((count, last)) => {
+            let l = run.frame(p, src, run.stop as int, t, n as int);
+            &&& field_walk(fs, id, &run.heap.last(), s, l, false, count, last)
+            &&& last[1] == last[2] || last[5] == 35
+        },
+    }
+}
+
+pub closed spec fn front_execution(fs: Seq<Function>, line: usize, fields: usize,
+    s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, run: FieldTrace) -> bool {
+    &&& vm_line(fs[line as int].code@, before, src, s, p as u64, run.line_visits, run.stop)
+    &&& field_execution(fs, fields, s, p, src, t, before, run)
+}
+
+spec fn recorded(c: Seq<Instruction>, s: Seq<u8>, p: int, src: u64, t: u64,
+    run: FieldTrace, j: int) -> bool {
+    let l = run.log[j];
+    let lf = line_limit(s, p);
+    &&& l.len() == 7 && l[0] == src && l[2] == lf && l[3] == 1 && l[4] == t && l[6] < l[1]
+    &&& observed(s, cursor_at(p, run.log, j as nat), lf, l[6] as int, l[1] as int)
+    &&& appended_field(c, l, &run.heap[2*j], &run.heap[2*j+1], &run.heap[2*j+2], run.ids[j])
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn word_buffers(c: Seq<Instruction>, l: Seq<u64>, h: &ReplayHeap, copy: &ReplayHeap,
+    next: &ReplayHeap, id: u64)
+    requires table_sites(c), l.len() == 7, l[6] < l[1],
+        buffer_run(c[72].kind, h, copy, seq![l[0], l[6], (l[1]-l[6]) as u64], Some(id)),
+        buffer_run(c[73].kind, copy, next, seq![l[4], id], None),
+    ensures appended_field(c, l, h, copy, next, id),
+{
+    reveal(appended_field);
+    assert(slice_args(c, l));
+    let args = seq![l[0], l[6], (l[1]-l[6]) as u64];
+    buffer_projection(c[72].kind, h, copy, args, Some(id));
+    assert(Seq::new(args.len(), |i:int| arg(args[i])) =~=
+        seq![arg(l[0]), arg(l[6]), arg((l[1]-l[6]) as u64)]);
+    let push = seq![l[4], id];
+    buffer_projection(c[73].kind, copy, next, push, None);
+    assert(Seq::new(push.len(), |i:int| arg(push[i])) =~= seq![arg(l[4]), arg(id)]);
+}
+
+proof fn added_cells(c: Seq<Instruction>, l: Seq<u64>, h: &ReplayHeap, copy: &ReplayHeap,
+    next: &ReplayHeap, id: u64, s: Seq<u8>)
+    requires appended_field(c, l, h, copy, next, id), token_bytes(h, l[0], s),
+        l[6] < l[1] <= s.len(), h.handle(l[4] as usize), l[4] <= usize::MAX,
+    ensures next.words().len() == h.words().len()+1,
+        next.used() == h.used() + (l[1]-l[6]) + 1,
+        next.active() == h.active() + (l[1]-l[6]) + 1,
+        next.high() == if next.active() > h.high() { next.active() } else { h.high() },
+{
+    reveal(appended_field);
+    let r = choose |r| #[trigger] crate::procedure::issued(r) == returned(id)
+        && h.slice_effect(copy, l[0] as usize, l[6], (l[1]-l[6]) as u64, r);
+    assert(r is Ok);
+    assert(h.grew(copy, l[1]-l[6]));
+    assert(copy.grew(next, 1));
+}
+
+spec fn prefix_ok(c: Seq<Instruction>, s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap,
+    run: FieldTrace, n: nat) -> bool {
+    let h = &run.heap[2*(n as int)];
+    let cursor = cursor_at(p, run.log, n);
+    let end = content_limit(s, p);
+    let bytes = run.bytes(n);
+    &&& field_table(h, src, t, s, p, end, n)
+    &&& p <= cursor <= end && n <= bytes <= cursor-p
+    &&& n > 0 ==> cursor == field_at(s, p, end, (n-1) as nat).1
+    &&& (n == 5) == (n == run.log.len() && run.tail is None)
+    &&& run.visits(n, true) == bytes+n
+    &&& run.visits(n, false) == cursor-p-bytes+n
+    &&& h.words().len() == before.words().len()+1+n
+    &&& h.used() == before.used()+bytes+n && h.active() == before.active()+bytes+n
+    &&& h.high() == if h.active() > before.high() { h.active() } else { before.high() }
+    &&& forall |j:int| 0 <= j < n ==> #[trigger] recorded(c, s, p, src, t, run, j)
+}
+
+proof fn first_table(c: Seq<Instruction>, s: Seq<u8>, p: int, src: u64, t: u64,
+    before: &ReplayHeap, run: FieldTrace)
+    requires table_sites(c), token_bytes(before, src, s), 0 <= p <= s.len(),
+        run.heap.len() > 0, run.heap[0].valid(), run.tail is None ==> run.log.len() > 0,
+        buffer_run(c[0].kind, before, &run.heap[0], seq![], Some(t)),
+    ensures prefix_ok(c, s, p, src, t, before, run, 0),
+        buffer_effect(c[0].kind, seq![], before, &run.heap[0], seq![], returned(t)),
+{
+    let h = &run.heap[0];
+    buffer_projection(c[0].kind, before, h, seq![], Some(t));
+    let empty = Seq::<u64>::empty();
+    assert(Seq::new(0, |i:int| arg(empty[i])) =~= Seq::<ReplayWord>::empty());
+    let r = choose |r| #[trigger] crate::procedure::issued(r) == returned(t)
+        && before.allocate_effect(h, seq![], r);
+    assert(r is Ok && t == before.words().len());
+    assert(h.words()[src as int] == before.words()[src as int]);
+    assert(h.words()[t as int]@.len() == 0);
+    assert(token_bytes(h, src, s));
+    extent(s, p, s.len() as int, Scan::Line);
+    extent(s, p, line_limit(s, p), Scan::Content);
+    assert(field_table(h, src, t, s, p, content_limit(s, p), 0));
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn walk_prefix(fs: Seq<Function>, id: usize, s: Seq<u8>, p: int, src: u64,
+    t: u64, before: &ReplayHeap, run: FieldTrace, n: nat)
+    requires field_execution(fs, id, s, p, src, t, before, run),
+        run.stop == line_limit(s, p),
+        table_sites(fs[id as int].code@), n <= run.log.len(),
+    ensures prefix_ok(fs[id as int].code@, s, p, src, t, before, run, n),
+    decreases n,
+{
+    let c = fs[id as int].code@;
+    if n == 0 {
+        first_table(c, s, p, src, t, before, run);
+    } else {
+        let j = n-1;
+        walk_prefix(fs, id, s, p, src, t, before, run, j as nat);
+        let h = &run.heap[2*j];
+        let copy = &run.heap[2*j+1];
+        let next = &run.heap[2*j+2];
+        let l = run.log[j];
+        let end = content_limit(s, p);
+        let lf = line_limit(s, p);
+        let cursor = cursor_at(p, run.log, j as nat);
+        let first = run.frame(p, src, lf, t, j);
+        assert(one_word(fs, id, s, p, src, t, run, j));
+        assert(j < 5);
+        if j > 0 {
+            assert(recorded(c, s, p, src, t, run, j-1));
+        } else {
+            extent(s, p, s.len() as int, Scan::Line);
+        }
+        assert(first.len() == 7 && first[0] == src && first[1] == cursor
+            && first[2] == lf && first[3] == 1 && first[4] == t);
+        assert(scan_frame(h, first, s));
+        word_extent(fs, id, h, s, first, run.starts[j], l, run.outer[j], run.inner[j]);
+        same_range(s, p, cursor, lf, end, l[6] as int, l[1] as int);
+        assert(field_at(s, p, end, j as nat) == (l[6] as int, l[1] as int));
+        word_buffers(c, l, h, copy, next, run.ids[j]);
+        assert(recorded(c, s, p, src, t, run, j));
+        extend_table(h, copy, next, l, s, p, end, j as nat, run.ids[j], c);
+        added_cells(c, l, h, copy, next, run.ids[j], s);
+        assert(table_exit(c, l, next, n as u64));
+        assert((n == 5) == (n == run.log.len() && run.tail is None));
+        assert(run.bytes(n) == run.bytes(j as nat) + l[1] - l[6]);
+        assert(run.visits(n, true) == run.bytes(n) + n);
+        assert(run.visits(n, false) == l[1]-p-run.bytes(n)+n);
+        assert forall |k:int| 0 <= k < n implies #[trigger] recorded(c, s, p, src, t, run, k)
+        by { if k < j { assert(recorded(c, s, p, src, t, run, k)); } }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn close_scan(fs: Seq<Function>, id: usize, s: Seq<u8>, p: int, src: u64,
+    t: u64, before: &ReplayHeap, run: FieldTrace)
+    requires field_execution(fs, id, s, p, src, t, before, run), table_sites(fs[id as int].code@),
+        run.stop == line_limit(s, p),
+        prefix_ok(fs[id as int].code@, s, p, src, t, before, run, run.log.len()),
+    ensures run.finish() <= line_limit(s, p),
+        run.finish() >= cursor_at(p, run.log, run.log.len()),
+        run.outer_visits() == run.finish()-p-run.bytes(run.log.len())+run.log.len()
+            + if run.log.len() < 5 { 1int } else { 0int },
+        run.log.len() < 5 ==> observed(s, cursor_at(p, run.log, run.log.len()),
+            line_limit(s, p), run.finish(), run.finish()),
+{
+    let lf = line_limit(s, p);
+    let n = run.log.len();
+    let c = fs[id as int].code@;
+    let cursor = cursor_at(p, run.log, n);
+    extent(s, p, s.len() as int, Scan::Line);
+    extent(s, p, lf, Scan::Content);
+    if run.tail is Some {
+        let (count, last) = run.tail.unwrap();
+        let l = run.frame(p, src, lf, t, n as int);
+        if n > 0 { assert(recorded(c, s, p, src, t, run, n-1)); }
+        assert(l.len() == 7 && l[0] == src && l[1] == cursor && l[2] == lf && l[3] == 1);
+        assert(scan_frame(&run.heap.last(), l, s));
+        walk_extent(fs, id, &run.heap.last(), s, l, false, count, last);
+        assert(stops_at(s, run.finish(), lf));
+        assert forall |j:int| cursor <= j < run.finish() implies
+            j < lf && (#[trigger] s[j]) != 35 && separator(s, j)
+        by { assert(!walk_stop(s, j, lf, false)); }
+    }
+}
+
+/// Count loop visits, not elapsed cycles. The local condition callback,
+/// host dispatch and sufficient fuel for the successful run remain external.
+pub open spec fn scan_cost(s: Seq<u8>, p: int, before: &ReplayHeap, run: FieldTrace) -> bool {
+    let h = run.heap.last();
+    let n = run.log.len();
+    let bytes = run.bytes(n);
+    let lf = run.stop as int;
+    &&& run.line_visits == lf-p+1
+    &&& p <= run.finish() <= lf <= s.len() && n <= bytes <= run.finish()-p
+    &&& run.visits(n, true) == bytes+n
+    &&& run.outer_visits() == run.finish()-p-bytes+n + if n < 5 { 1int } else { 0int }
+    &&& run.visits(n, true) <= lf-p+n && run.outer_visits() <= lf-p+1
+    &&& h.words().len() == before.words().len()+1+n
+    &&& h.active() == before.active()+bytes+n && h.used() == before.used()+bytes+n
+    &&& h.high() == if h.active() > before.high() { h.active() } else { before.high() }
+}
+
 }

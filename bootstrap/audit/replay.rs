@@ -899,12 +899,14 @@ mod call_regressions {
         let fields = front_id(&fs, "fn fields_of ");
         let line = front_id(&fs, "fn line_end ");
         let parse = front_id(&fs, "fn parse ");
-        for (text, start, end, expected) in [
-            ("abc\n\tplus\u{c}12 $0 0#x\nraw", 4, 19, vec!["plus", "12", "$0", "0"]),
-            ("#plus 12 3 4", 0, 12, vec![]),
-            ("x y z 0 extra sixth", 0, 19, vec!["x", "y", "z", "0", "extra"]),
-            ("\r\n", 0, 1, vec![]),
-            ("x y", 0, 3, vec!["x", "y"]),
+        for (text, start, end, stop, expected) in [
+            ("abc\n\tplus\u{c}12 $0 0#x\nraw", 4, 19, 17, vec!["plus", "12", "$0", "0"]),
+            ("#plus 12 3 4", 0, 12, 0, vec![]),
+            ("x y z 0 extra sixth", 0, 19, 13, vec!["x", "y", "z", "0", "extra"]),
+            ("\r\n", 0, 1, 1, vec![]),
+            ("x y", 0, 3, 3, vec!["x", "y"]),
+            ("x 1 2 3 4", 0, 9, 9, vec!["x", "1", "2", "3", "4"]),
+            ("  ab    #tail", 0, 13, 8, vec!["ab"]),
         ] {
             let mut vm = interpreter(&fs, TICK_LIMIT);
             vm.bytes = COMPILER.as_bytes();
@@ -913,12 +915,33 @@ mod call_regressions {
             vm.call(parse, line, ROOT_FRAME, &mut stack, |e| e).unwrap();
             assert_eq!(stack.len(), 1);
             assert_eq!(stack[0].value, end, "{text:?}");
+            let before = vm.heap.counters();
+            let handles = vm.heap.buffers().len();
             let mut stack = vec![src, literal(start), literal(end), literal(1)];
             vm.call(parse, fields, ROOT_FRAME, &mut stack, |e| e).unwrap();
             assert_eq!(stack.len(), 1);
             let heap = vm.heap.buffers();
             let table = &heap[stack[0].value as usize];
             assert_eq!(table.len(), expected.len(), "{text:?}");
+            let n = table.len();
+            let bytes = expected.iter().map(|word| word.len()).sum::<usize>();
+            let visits = |id: usize, pc: usize| {
+                let ins = &fs[id].code[pc];
+                assert_eq!(ins.kind, Kind::Loop);
+                vm.stats.loop_visits.get(&ins.pos).copied().unwrap_or(0)
+            };
+            assert_eq!(visits(line, 0), (end - start) as usize + 1);
+            let blanks = stop - start as usize - bytes;
+            assert_eq!(visits(fields, 2), blanks + n + usize::from(n < 5), "{text:?}");
+            assert_eq!(visits(fields, 35), bytes + n);
+            let total: usize = fs[fields].code.iter().filter(|i| i.kind == Kind::Loop)
+                .map(|i| vm.stats.loop_visits.get(&i.pos).copied().unwrap_or(0)).sum();
+            assert_eq!(total, stop - start as usize + 2 * n + usize::from(n < 5));
+            assert_eq!(heap.len(), handles + 1 + n);
+            let after = vm.heap.counters();
+            assert_eq!(after.0 - before.0, bytes + n);
+            assert_eq!(after.1, before.1.max(after.0));
+            assert_eq!(after.2 - before.2, bytes + n);
             for (&handle, word) in table.iter().zip(expected) {
                 assert_eq!(heap[handle as usize], word.bytes().map(u64::from).collect::<Vec<_>>());
             }
