@@ -1899,6 +1899,11 @@ spec fn scan_test(fs: Seq<Function>, id: usize, h: &ReplayHeap, l: Seq<u64>, s: 
 spec fn scan_steps(fs: Seq<Function>, id: usize) -> bool {
     &&& id < fs.len() && fs[id as int].args == 4 && fs[id as int].slots == 7
     &&& fs[id as int].code@.len() == 85
+    &&& fs[id as int].code@[3].kind == Kind::Local(Local::Get(1))
+    &&& fs[id as int].code@[4].kind == Kind::Local(Local::Get(2))
+    &&& fs[id as int].code@[5].kind == Kind::Op(10)
+    &&& fs[id as int].code@[6].kind == Kind::If(9)
+    &&& fs[id as int].code@[7].kind == Kind::Break(83)
     &&& forall |h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>|
         scan_frame(h, l, s) ==> #[trigger] scan_test(fs, id, h, l, s)
 }
@@ -2396,11 +2401,11 @@ pub proof fn source_operand(
         trace.points[0].active.vm.fuel + 17 == returned_table.load.vm.fuel,
         trace.points[0].active.vm.stack == returned_table.entered.active.vm.stack,
         trace.points[0].active.vm.stack == returned_table.setup.states[0].stack.drop_last(),
-        trace.points[0].active.vm.fuel + 30 <= returned_table.setup.states[0].fuel,
+        trace.points[0].active.vm.fuel + 37 <= returned_table.setup.states[0].fuel,
         trace.points[0].active.vm.stack == run.entry.first.stack,
-        trace.points[0].active.vm.fuel + 17 <= run.entry.first.fuel,
+        trace.points[0].active.vm.fuel + 24 <= run.entry.first.fuel,
         trace.points[0].active.vm.stack == returned_table.line_call.start.stack,
-        trace.points[0].active.vm.fuel + 35 + 30*(run.stop-p)
+        trace.points[0].active.vm.fuel + 42 + 30*(run.stop-p)
             + (if run.stop == s.len() { 11int } else { 23int }) <= returned_table.line_call.start.fuel,
         gate.old == returned_table.setup.old.update(5, returned_table.setup.states[0].stack.last()),
         trace.points[0].active.vm.stack == gate.store.stack.drop_last(),
@@ -4513,6 +4518,89 @@ impl FieldEntry {
     }
 }
 
+/// The first two loads use the cursor and line limit from the actual
+/// fields_of entry. The comparison result selects either Break or PC 9.
+pub struct FieldGuard {
+    pub limit: ReplayState,
+    pub compare: ReplayState,
+    pub test: ReplayState,
+    pub jump: Option<ReplayState>,
+    pub next: RowPoint,
+}
+
+impl FieldGuard {
+    #[verifier::opaque]
+    pub open spec fn steps(self, fs: Seq<Function>, id: usize, entry: FieldEntry,
+        heap: ReplayHeap, callers: Seq<RowFrame>) -> bool {
+        let slots = entry.head.slots;
+        let a = self.compare;
+        let b = self.test;
+        let ready = ReplayState { frame: a.frame, ..b };
+        let k = fs[id as int].code@[a.frame.pc as int].kind;
+        let out = self.next.active;
+        &&& parse_local(fs, id, entry.first, self.limit, slots, slots)
+        &&& parse_local(fs, id, self.limit, a, slots, slots)
+        // Successful numeric_step followed by its control dispatch.
+        &&& frame_prefix(a.stack, b.stack, a.frame.base as nat)
+        &&& crate::procedure::data_effect(k, PRIMITIVES@, a.frame.base,
+            a.stack, a.fuel, b.stack, b.fuel)
+        &&& match k {
+            Kind::Op(n) => n <= 11 && crate::scalar_closure::expansion::answer(
+                crate::procedure::operands(n, a.stack), b.stack.last().value),
+            _ => false,
+        }
+        &&& step_result::<()>(fs, id as int, ready, b, Ok(ReplayProgress::Moved))
+        &&& if b.stack.last().value != 0 {
+            &&& self.jump is Some
+            &&& step_result::<()>(fs, id as int, b, self.jump.unwrap(), Ok(ReplayProgress::Moved))
+            &&& step_result::<()>(fs, id as int, self.jump.unwrap(), out.vm, Ok(ReplayProgress::Moved))
+        } else {
+            &&& self.jump is None
+            &&& step_result::<()>(fs, id as int, b, out.vm, Ok(ReplayProgress::Moved))
+        }
+        &&& out.id == id && out.slots == slots
+        &&& self.next.heaps == seq![heap] && self.next.callers == callers
+    }
+
+    proof fn advance(self, fs: Seq<Function>, id: usize, entry: FieldEntry,
+        heap: ReplayHeap, callers: Seq<RowFrame>)
+        requires scan_steps(fs, id), self.steps(fs, id, entry, heap, callers),
+            entry.first.frame.pc == 3, entry.first.stack.len() == entry.first.frame.base,
+            entry.head.slots.len() == 7,
+        ensures ({
+            let start = entry.first;
+            let slots = entry.head.slots;
+            let end = self.next.active;
+            &&& self.limit.stack == start.stack.push(slots[1])
+            &&& self.compare.stack == self.limit.stack.push(slots[2])
+            &&& end.id == id && end.slots == slots && end.vm.stack == start.stack
+            &&& end.vm.frame.base == start.frame.base && end.vm.frame.depth == start.frame.depth
+            &&& end.vm.fuel + 7 == start.fuel
+            &&& self.next.heaps == seq![heap] && self.next.callers == callers
+            &&& if slots[1].value == slots[2].value {
+                self.jump is Some && self.jump.unwrap().frame.pc == 7 && end.vm.frame.pc == 83
+            } else { self.jump is None && end.vm.frame.pc == 9 }
+        }),
+    {
+        reveal(FieldGuard::steps);
+        let slots = entry.head.slots;
+        let start = entry.first;
+        let a = self.compare;
+        let b = self.test;
+        assert(self.limit.frame.pc == 4 && self.limit.stack == start.stack.push(slots[1]));
+        assert(a.frame.pc == 5 && a.stack == self.limit.stack.push(slots[2]));
+        crate::audit_rules::numeric_row(10);
+        assert(b.frame.pc == 6 && b.stack.len() == start.frame.base + 1);
+        assert(ext_equal(b.stack.drop_last(), b.stack.take(b.frame.base as int)));
+        assert(ext_equal(a.stack.take(b.frame.base as int), start.stack));
+        assert((b.stack.last().value != 0) == (slots[1].value == slots[2].value));
+        if slots[1].value == slots[2].value {
+            assert(self.jump.unwrap().frame.pc == 7);
+            assert(self.jump.unwrap().stack == start.stack);
+        }
+    }
+}
+
 /// The scan body supplies the preserved caller prefix and the values of
 /// the scanner's last locals. The return word itself comes from Get(4).
 pub struct FieldReturn {
@@ -4520,6 +4608,7 @@ pub struct FieldReturn {
     pub setup: FieldSetup,
     pub caller: RowPoint,
     pub entered: RowPoint,
+    pub guard: FieldGuard,
     pub load: RowFrame,
     pub exit: RowPoint,
     pub resumed: RowPoint,
@@ -4539,10 +4628,15 @@ impl FieldReturn {
         &&& self.line_call.observed(fs, parse, line, frame, before, self.setup, self.caller)
         &&& self.setup.locals(fs, parse, p.slots, 5)
         &&& self.caller.call(fs, self.entered) && a.id == fields && a == run.entry.start
-        &&& b.id == fields && b.vm.frame.pc == 83 && b.vm.stack == run.entry.first.stack
-        &&& b.vm.frame.base == run.entry.first.frame.base
-        &&& b.vm.frame.depth == run.entry.first.frame.depth
-        &&& b.vm.fuel <= run.entry.first.fuel && crate::control::values(b.slots) == run.exit_slots()
+        &&& self.guard.steps(fs, fields, run.entry, run.heap[0], self.entered.callers)
+        &&& if self.guard.next.active.vm.frame.pc == 83 {
+            b == self.guard.next.active && self.exit.heaps == self.guard.next.heaps
+        } else {
+            let first = self.guard.next.active.vm;
+            &&& b.id == fields && b.vm.frame.pc == 83 && b.vm.stack == first.stack
+            &&& b.vm.frame.base == first.frame.base && b.vm.frame.depth == first.frame.depth
+            &&& b.vm.fuel <= first.fuel && crate::control::values(b.slots) == run.exit_slots()
+        }
         &&& self.exit.callers == self.entered.callers && self.exit.heaps == run.heap
         &&& c.id == fields && parse_local(fs, fields, b.vm, c.vm, b.slots, c.slots)
         &&& self.exit.resume(fs, self.resumed)
@@ -4562,7 +4656,16 @@ impl FieldReturn {
             store.stack.last().value == t, store.stack == self.entered.active.vm.stack.push(self.load.slots[4]),
             crate::control::values(old) == frame.update(5, run.stop),
             store.fuel + 1 == self.load.vm.fuel, self.exit.active.vm.frame.pc == 84,
-            self.load.vm.fuel <= run.entry.first.fuel,
+            self.load.vm.fuel <= self.guard.next.active.vm.fuel,
+            self.guard.next.active.vm.fuel + 7 == run.entry.first.fuel,
+            self.guard.next.active.vm.stack == run.entry.first.stack,
+            self.guard.next.active.slots == run.entry.head.slots,
+            self.guard.next.heaps == seq![run.heap[0]],
+            self.guard.next.callers == self.entered.callers,
+            if p == run.stop {
+                self.guard.next.active == self.load && self.load.vm.frame.pc == 83
+                    && run.heap.len() == 1 && store.fuel+8 == run.entry.first.fuel
+            } else { self.guard.next.active.vm.frame.pc == 9 },
             run.entry.first.fuel + 4 == self.entered.active.vm.fuel,
             run.entry.first.stack == self.entered.active.vm.stack,
             run.entry.first.frame.pc == 3 && run.entry.head.vm.frame.pc == 2,
@@ -4609,6 +4712,14 @@ impl FieldReturn {
         assert(a.slots[5] == arg(0) && a.slots[6] == arg(0));
         assert(ext_equal(crate::control::values(run.entry.head.slots),
             entry_locals(src, frame[3] as int, run.stop as int, t)));
+        assert(run.entry.head.slots.len() == 7);
+        self.guard.advance(fs, fields, run.entry, run.heap[0], self.entered.callers);
+        assert(run.entry.head.slots[1].value == frame[3]);
+        assert(run.entry.head.slots[2].value == run.stop);
+        if frame[3] == run.stop {
+            assert(b == self.guard.next.active);
+            assert(b.slots[4].value == t);
+        }
         assert(dispatch(fs[parse as int].code@, frame, run.stop, t, false, line, fields, row));
         assert(a.vm.frame.base == p.vm.frame.base);
         assert(self.exit.callers.last() == p);
