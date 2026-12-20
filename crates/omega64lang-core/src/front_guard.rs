@@ -2522,7 +2522,7 @@ proof fn buffer_projection(kind: Kind, h: &ReplayHeap, next: &ReplayHeap,
     let r = choose |r| #[trigger] buffer_completion(kind, bytes, h, next, stack, post, fuel, left, r, Ok(()));
     let actual = stack.subrange(pre.len() as int, stack.len() as int);
     assert(buffer_effect(kind, bytes, h, next, actual, r));
-    assert(post.take(pre.len() as int) =~= pre);
+    assert(ext_equal(post.take(pre.len() as int), pre));
     assert(r is Ok);
     if result is Some {
         assert(r.unwrap() is Some && post.last() == r.unwrap().unwrap());
@@ -2644,11 +2644,11 @@ proof fn word_buffers(c: Seq<Instruction>, l: Seq<u64>, h: &ReplayHeap, copy: &R
     assert(slice_args(c, l));
     let args = seq![l[0], l[6], (l[1]-l[6]) as u64];
     buffer_projection(c[72].kind, h, copy, args, Some(id));
-    assert(Seq::new(args.len(), |i:int| arg(args[i])) =~=
-        seq![arg(l[0]), arg(l[6]), arg((l[1]-l[6]) as u64)]);
+    assert(ext_equal(Seq::new(args.len(), |i:int| arg(args[i])),
+        seq![arg(l[0]), arg(l[6]), arg((l[1]-l[6]) as u64)]));
     let push = seq![l[4], id];
     buffer_projection(c[73].kind, copy, next, push, None);
-    assert(Seq::new(push.len(), |i:int| arg(push[i])) =~= seq![arg(l[4]), arg(id)]);
+    assert(ext_equal(Seq::new(push.len(), |i:int| arg(push[i])), seq![arg(l[4]), arg(id)]));
 }
 
 proof fn added_cells(c: Seq<Instruction>, l: Seq<u64>, h: &ReplayHeap, copy: &ReplayHeap,
@@ -2697,7 +2697,7 @@ proof fn first_table(c: Seq<Instruction>, s: Seq<u8>, p: int, src: u64, t: u64,
     let h = &run.heap[0];
     buffer_projection(c[0].kind, before, h, seq![], Some(t));
     let empty = Seq::<u64>::empty();
-    assert(Seq::new(0, |i:int| arg(empty[i])) =~= Seq::<ReplayWord>::empty());
+    assert(ext_equal(Seq::new(0, |i:int| arg(empty[i])), Seq::<ReplayWord>::empty()));
     let r = choose |r| #[trigger] crate::procedure::issued(r) == returned(t)
         && before.allocate_effect(h, seq![], r);
     assert(r is Ok && t == before.words().len());
