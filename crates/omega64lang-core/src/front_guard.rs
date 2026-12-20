@@ -3943,6 +3943,88 @@ impl RowTrace {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub closed spec fn trial_code(fs: Seq<Function>, id: usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& id < fs.len() && fs[id as int].args == 4 && fs[id as int].slots == 4 && c.len() == 28
+    &&& c[0].kind == Kind::Local(Local::Get(1)) && c[1].kind == Kind::Local(Local::Get(2))
+    &&& c[2].kind == Kind::Op(7) && c[3].kind == Kind::If(13)
+    &&& c[4].kind == Kind::Local(Local::Get(0)) && c[5].kind == Kind::Local(Local::Push(1))
+    &&& c[6].kind == Kind::Local(Local::Get(3)) && c[7].kind == Kind::Local(Local::Push(2))
+    &&& c[8].kind == Kind::Op(0) && c[9].kind == Kind::Op(5) && c[10].kind == Kind::Op(8)
+    &&& c[11].kind == Kind::Local(Local::Set(0)) && c[12].kind == Kind::End(None)
+    &&& c[13].kind == Kind::Local(Local::Get(1)) && c[14].kind == Kind::Local(Local::Get(2))
+    &&& c[15].kind == Kind::Op(8) && c[16].kind == Kind::Local(Local::Get(2))
+    &&& c[17].kind == Kind::Op(9) && c[18].kind == Kind::If(26)
+    &&& c[19].kind == Kind::Local(Local::Get(0)) && c[20].kind == Kind::Local(Local::Push(1))
+    &&& c[21].kind == Kind::Local(Local::Get(3))
+    &&& c[22].kind == Kind::Op(5) && c[23].kind == Kind::Op(8)
+    &&& c[24].kind == Kind::Local(Local::Set(0)) && c[25].kind == Kind::End(None)
+    &&& c[26].kind == Kind::Local(Local::Get(0)) && c[27].kind == Kind::Finish
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> trial_code(fs@, id)))]
+pub fn check_trial_slots(fs: &[Function], id: usize) -> bool {
+    use Local::{Get, Push, Set};
+    if id >= fs.len() || fs[id].args != 4 || fs[id].slots != 4 { return false; }
+    let c = &fs[id].code;
+    c.len() == 28
+        && matches!(c[0].kind, Kind::Local(Get(1))) && matches!(c[1].kind, Kind::Local(Get(2)))
+        && matches!(c[2].kind, Kind::Op(7)) && matches!(c[3].kind, Kind::If(13))
+        && matches!(c[4].kind, Kind::Local(Get(0))) && matches!(c[5].kind, Kind::Local(Push(1)))
+        && matches!(c[6].kind, Kind::Local(Get(3))) && matches!(c[7].kind, Kind::Local(Push(2)))
+        && matches!(c[8].kind, Kind::Op(0)) && matches!(c[9].kind, Kind::Op(5))
+        && matches!(c[10].kind, Kind::Op(8)) && matches!(c[11].kind, Kind::Local(Set(0)))
+        && matches!(c[12].kind, Kind::End(None)) && matches!(c[13].kind, Kind::Local(Get(1)))
+        && matches!(c[14].kind, Kind::Local(Get(2))) && matches!(c[15].kind, Kind::Op(8))
+        && matches!(c[16].kind, Kind::Local(Get(2))) && matches!(c[17].kind, Kind::Op(9))
+        && matches!(c[18].kind, Kind::If(26)) && matches!(c[19].kind, Kind::Local(Get(0)))
+        && matches!(c[20].kind, Kind::Local(Push(1))) && matches!(c[21].kind, Kind::Local(Get(3)))
+        && matches!(c[22].kind, Kind::Op(5)) && matches!(c[23].kind, Kind::Op(8))
+        && matches!(c[24].kind, Kind::Local(Set(0))) && matches!(c[25].kind, Kind::End(None))
+        && matches!(c[26].kind, Kind::Local(Get(0))) && matches!(c[27].kind, Kind::Finish)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn trial_pair_code(fs: Seq<Function>, id: usize, child: usize,
+    p: int, mask: int, g: u64) -> bool {
+    let c = fs[id as int].code@;
+    &&& id < fs.len() && child < id && fs[id as int].args == 8 && fs[id as int].slots == 27
+    &&& 0 <= p && p+10 <= c.len() && mask+1 < 27 && 0 <= mask && g <= 12
+    &&& c[p].kind == Kind::Local(Local::Get(10))
+    &&& c[p+1].kind == Kind::Local(Local::Get(mask as usize))
+    &&& c[p+2].kind == Kind::Local(Local::Get(2))
+    &&& c[p+3].kind == Kind::Local(Local::Push(g))
+    &&& c[p+4].kind == Kind::Call(child)
+    &&& c[p+5].kind == Kind::Local(Local::Get((mask+1) as usize))
+    &&& c[p+6].kind == Kind::Local(Local::Get(2))
+    &&& c[p+7].kind == Kind::Local(Local::Push((g+1) as u64))
+    &&& c[p+8].kind == Kind::Call(child) && c[p+9].kind == Kind::Local(Local::Set(10))
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==>
+    trial_pair_code(fs@,id,child,p as int,mask as int,g)))]
+pub fn check_trial_pair(fs: &[Function], id: usize, child: usize, p: usize, mask: usize, g: u64) -> bool {
+    use Local::{Get, Push, Set};
+    if id >= fs.len() || child >= id || fs[id].args != 8 || fs[id].slots != 27 { return false; }
+    let c = &fs[id].code;
+    mask < 26 && g <= 12 && p <= c.len() && c.len()-p >= 10
+        && matches!(c[p].kind, Kind::Local(Get(10)))
+        && matches!(c[p+1].kind, Kind::Local(Get(i)) if i == mask)
+        && matches!(c[p+2].kind, Kind::Local(Get(2)))
+        && matches!(c[p+3].kind, Kind::Local(Push(x)) if x == g)
+        && matches!(c[p+4].kind, Kind::Call(i) if i == child)
+        && matches!(c[p+5].kind, Kind::Local(Get(i)) if i == mask+1)
+        && matches!(c[p+6].kind, Kind::Local(Get(2)))
+        && matches!(c[p+7].kind, Kind::Local(Push(x)) if x == g+1)
+        && matches!(c[p+8].kind, Kind::Call(i) if i == child)
+        && matches!(c[p+9].kind, Kind::Local(Set(10)))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 /// At the nonempty branch, parse loads fields, rows, names, index and
 /// line before calling parse_row. Each snapshot is before an instruction.
 pub struct RowEntry {
@@ -4695,6 +4777,317 @@ proof fn blank_binary(fs: Seq<Function>, id: usize, a: ReplayState, b: ReplaySta
     assert(b.stack.len() == base.len()+1);
     assert(ext_equal(a.stack.take(base.len() as int), base));
     assert(ext_equal(b.stack, base.push(b.stack.last())));
+}
+
+/// A trial_slots call. Indexed states are live only at visited PCs.
+pub struct TrialCall {
+    pub caller: RowPoint,
+    pub entered: RowPoint,
+    pub at: Seq<ReplayState>,
+    pub middle: Seq<ReplayWord>,
+    pub exit: RowPoint,
+    pub next: RowPoint,
+}
+
+impl TrialCall {
+    #[verifier::opaque]
+    pub open spec fn write(self, fs: Seq<Function>, id: usize, high: bool) -> bool {
+        let i = if high { 4int } else { 19int };
+        let j = if high { 9int } else { 22int };
+        let l = if high { self.entered.active.slots } else { self.middle };
+        let m = if high { self.middle } else { self.exit.active.slots };
+        let v = self.at;
+        &&& parse_local(fs,id,v[i],v[i+1],l,l)
+        &&& parse_local(fs,id,v[i+1],v[i+2],l,l)
+        &&& parse_local(fs,id,v[i+2],v[i+3],l,l)
+        &&& high ==> parse_local(fs,id,v[7],v[8],l,l) && blank_op(fs,id,v[8],v[9])
+        &&& blank_op(fs,id,v[j],v[j+1]) && blank_op(fs,id,v[j+1],v[j+2])
+        &&& parse_local(fs,id,v[j+2],v[j+3],l,m)
+        &&& step_result::<()>(fs,id as int,v[j+3],v[j+4],Ok(ReplayProgress::Moved))
+    }
+
+    #[verifier::opaque]
+    pub open spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
+        let v = self.at;
+        let a = self.entered.active;
+        let l = a.slots;
+        let m = self.middle;
+        let b = self.exit.active;
+        &&& self.caller.call(fs,self.entered) && a.id == id
+        &&& v.len() == 28 && v[0] == a.vm
+        &&& parse_local(fs,id,v[0],v[1],l,l) && parse_local(fs,id,v[1],v[2],l,l)
+        &&& blank_op(fs,id,v[2],v[3])
+        &&& if v[3].stack.last().value != 0 {
+            step_result::<()>(fs,id as int,v[3],v[4],Ok(ReplayProgress::Moved))
+                && self.write(fs,id,true)
+        } else {
+            step_result::<()>(fs,id as int,v[3],v[13],Ok(ReplayProgress::Moved)) && m == l
+        }
+        &&& parse_local(fs,id,v[13],v[14],m,m) && parse_local(fs,id,v[14],v[15],m,m)
+        &&& blank_op(fs,id,v[15],v[16]) && parse_local(fs,id,v[16],v[17],m,m)
+        &&& blank_op(fs,id,v[17],v[18])
+        &&& if v[18].stack.last().value != 0 {
+            step_result::<()>(fs,id as int,v[18],v[19],Ok(ReplayProgress::Moved))
+                && self.write(fs,id,false)
+        } else {
+            step_result::<()>(fs,id as int,v[18],v[26],Ok(ReplayProgress::Moved)) && b.slots == m
+        }
+        &&& parse_local(fs,id,v[26],v[27],b.slots,b.slots) && b.vm == v[27] && b.id == id
+        &&& self.exit.heaps == self.entered.heaps && self.exit.callers == self.entered.callers
+        &&& self.exit.resume(fs,self.next)
+    }
+
+    proof fn written(self, fs: Seq<Function>, id: usize, high: bool)
+        requires trial_code(fs,id), self.write(fs,id,high), self.at.len() == 28,
+            ({
+                let a = self.at[if high {4int} else {19int}];
+                let l = if high { self.entered.active.slots } else { self.middle };
+                a.frame.pc == (if high {4int} else {19int}) && a.stack.len() == a.frame.base
+                    && l.len() == 4 && l[3].value <= 13
+            }),
+        ensures ({
+            let a = self.at[if high {4int} else {19int}];
+            let b = self.at[if high {13int} else {26int}];
+            let l = if high { self.entered.active.slots } else { self.middle };
+            let m = if high { self.middle } else { self.exit.active.slots };
+            let pos = (l[3].value + if high {2int} else {0int}) as u64;
+            &&& b.frame.pc == (if high {13int} else {26int}) && b.stack == a.stack
+            &&& b.frame.base == a.frame.base && b.frame.depth == a.frame.depth
+            &&& b.fuel + (if high {17int} else {12int}) == a.fuel
+            &&& m == l.update(0,self.at[if high {11int} else {24int}].stack.last())
+            &&& m[0].value == l[0].value | (1u64 << pos)
+        }),
+    {
+        reveal(TrialCall::write);
+        let i = if high {4int} else {19int};
+        let j = if high {9int} else {22int};
+        let l = if high { self.entered.active.slots } else { self.middle };
+        let v = self.at;
+        let stack = v[i].stack;
+        let base = stack.push(l[0]);
+        assert(v[i+1].frame.pc == i+1 && v[i+1].stack == base);
+        assert(v[i+2].frame.pc == i+2 && v[i+2].stack == base.push(arg(1)));
+        assert(v[i+3].frame.pc == i+3 && v[i+3].stack == v[i+2].stack.push(l[3]));
+        reveal(blank_op);
+        if high {
+            assert(v[8].frame.pc == 8 && v[8].stack == v[7].stack.push(arg(2)));
+            crate::audit_rules::numeric_row(0);
+            blank_prefix(0,v[8],v[9]);
+            assert(ext_equal(v[8].stack.take(stack.len() as int+2),base.push(arg(1))));
+            assert(v[9].stack.last().value == l[3].value+2);
+        }
+        assert(v[j].frame.pc == j && v[j].stack == base.push(arg(1)).push(v[j].stack.last()));
+        crate::audit_rules::numeric_row(5);
+        blank_prefix(5,v[j],v[j+1]);
+        assert(ext_equal(v[j].stack.take(base.len() as int),base));
+        assert(v[j+1].stack == base.push(v[j+1].stack.last()));
+        blank_binary(fs,id,v[j+1],v[j+2],stack,l[0],v[j+1].stack.last(),8);
+        assert(v[j+3].frame.pc == j+3 && v[j+3].stack == stack);
+    }
+
+    proof fn high(self, fs: Seq<Function>, id: usize)
+        requires trial_code(fs,id), self.steps(fs,id), self.entered.active.slots[3].value <= 13,
+        ensures ({
+            let v = self.at;
+            let a = self.entered.active;
+            let l = a.slots;
+            let m = self.middle;
+            let hit = l[1].value & l[2].value != 0;
+            &&& v.len() == 28 && l.len() == 4 && a.vm == v[0] && a.vm.stack.len() == a.vm.frame.base
+            &&& v[13].frame.pc == 13 && v[13].stack == a.vm.stack
+            &&& v[13].frame.depth == a.vm.frame.depth && v[13].frame.base == a.vm.frame.base
+            &&& v[13].fuel + (if hit {24int} else {7int}) == a.vm.fuel
+            &&& m == if hit { l.update(0,v[11].stack.last()) } else { l }
+            &&& m[0].value == if hit { l[0].value | (1u64 << (l[3].value+2) as u64) } else { l[0].value }
+        }),
+    {
+        reveal(TrialCall::steps);
+        let v = self.at;
+        let l = self.entered.active.slots;
+        let stack = v[0].stack;
+        assert(v[1].frame.pc == 1 && v[1].stack == stack.push(l[1]));
+        assert(v[2].frame.pc == 2 && v[2].stack == v[1].stack.push(l[2]));
+        blank_binary(fs,id,v[2],v[3],stack,l[1],l[2],7);
+        assert(v[3].stack.drop_last() == stack);
+        if v[3].stack.last().value != 0 {
+            self.written(fs,id,true);
+        }
+    }
+
+    pub proof fn result(self, fs: Seq<Function>, id: usize)
+        requires trial_code(fs,id), self.steps(fs,id), self.entered.active.slots[3].value <= 13,
+        ensures ({
+            let a = self.caller.active;
+            let l = self.entered.active.slots;
+            let b = self.next.active;
+            let base = a.vm.stack.len()-4;
+            let mask = l[1].value;
+            let y = l[2].value;
+            let word = self.exit.active.slots[0];
+            &&& l.len() == 4 && a.vm.stack.len() >= 4
+            &&& l == a.vm.stack.subrange(base,a.vm.stack.len() as int)
+            &&& b.vm.stack == a.vm.stack.take(base).push(word)
+            &&& word.value == crate::division_proof::trial_slots(l[0].value,mask,y,l[3].value)
+            &&& b.id == a.id && b.slots == a.slots && b.vm.frame.pc == a.vm.frame.pc+1
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+            &&& self.next.heaps == self.caller.heaps && self.next.callers == self.caller.callers
+            &&& b.vm.fuel+24+(if mask & y != 0 {17int} else {0int})
+                +(if (mask|y)^y != 0 {12int} else {0int}) == a.vm.fuel
+        }),
+    {
+        self.high(fs,id);
+        reveal(TrialCall::steps);
+        let v = self.at;
+        let m = self.middle;
+        let stack = v[13].stack;
+        assert(v[14].frame.pc == 14 && v[14].stack == stack.push(m[1]));
+        assert(v[15].frame.pc == 15 && v[15].stack == v[14].stack.push(m[2]));
+        blank_binary(fs,id,v[15],v[16],stack,m[1],m[2],8);
+        assert(v[17].frame.pc == 17 && v[17].stack == v[16].stack.push(m[2]));
+        reveal(blank_op);
+        crate::audit_rules::numeric_row(9);
+        blank_prefix(9,v[17],v[18]);
+        assert(ext_equal(v[17].stack.take(stack.len() as int),stack));
+        assert(v[18].frame.pc == 18 && v[18].stack.drop_last() == stack);
+        assert(v[18].stack.last().value == (m[1].value | m[2].value) ^ m[2].value);
+        if v[18].stack.last().value != 0 {
+            self.written(fs,id,false);
+        }
+        assert(v[26].frame.pc == 26 && v[26].stack == stack);
+        assert(v[27].frame.pc == 27 && v[27].stack == stack.push(self.exit.active.slots[0]));
+        let a = self.caller.active;
+        assert(self.exit.callers.last() == a);
+        assert(self.exit.callers.drop_last() == self.caller.callers);
+        assert(ext_equal(self.entered.active.slots,
+            a.vm.stack.subrange(a.vm.stack.len()-4,a.vm.stack.len() as int)));
+    }
+}
+
+/// Two consecutive trial_slots calls with the first output kept on the
+/// stack as the second seed. Only the second result is stored in sel.
+pub struct TrialPair {
+    pub start: RowPoint,
+    pub loads: Seq<ReplayState>,
+    pub first: TrialCall,
+    pub second: TrialCall,
+    pub next: RowPoint,
+}
+
+impl TrialPair {
+    #[verifier::opaque]
+    pub open spec fn steps(self, fs: Seq<Function>, id: usize, child: usize) -> bool {
+        let a = self.start.active;
+        let l = a.slots;
+        let v = self.loads;
+        let b = self.first.caller;
+        let c = self.first.next;
+        let d = self.second.caller;
+        let e = self.second.next;
+        &&& v.len() == 5 && b.active.id == id && b.active.slots == l
+        &&& b.heaps == self.start.heaps && b.callers == self.start.callers
+        &&& parse_local(fs,id,a.vm,v[0],l,l) && parse_local(fs,id,v[0],v[1],l,l)
+        &&& parse_local(fs,id,v[1],v[2],l,l) && parse_local(fs,id,v[2],b.active.vm,l,l)
+        &&& self.first.steps(fs,child)
+        &&& d.active.id == id && d.active.slots == c.active.slots
+        &&& d.heaps == c.heaps && d.callers == c.callers
+        &&& parse_local(fs,id,c.active.vm,v[3],c.active.slots,c.active.slots)
+        &&& parse_local(fs,id,v[3],v[4],c.active.slots,c.active.slots)
+        &&& parse_local(fs,id,v[4],d.active.vm,c.active.slots,c.active.slots)
+        &&& self.second.steps(fs,child)
+        &&& parse_local(fs,id,e.active.vm,self.next.active.vm,e.active.slots,self.next.active.slots)
+        &&& self.next.active.id == id && self.next.heaps == e.heaps && self.next.callers == e.callers
+    }
+
+    proof fn advance(self, fs: Seq<Function>, id: usize, child: usize, p: int, mask: int, g: u64)
+        requires trial_code(fs,child), trial_pair_code(fs,id,child,p,mask,g),
+            self.steps(fs,id,child), self.start.active.id == id, self.start.active.slots.len() == 27,
+            self.start.active.vm.frame.pc == p,
+        ensures ({
+            let a = self.start.active;
+            let b = self.next.active;
+            let l = a.slots;
+            let y = l[2].value;
+            let t = crate::division_proof::trial_slots(l[10].value,l[mask].value,y,g);
+            &&& b.slots == l.update(10,self.second.exit.active.slots[0])
+            &&& b.slots[10].value == crate::division_proof::trial_slots(t,l[mask+1].value,y,(g+1) as u64)
+            &&& b.vm.stack == a.vm.stack && b.id == id && b.vm.frame.pc == p+10
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+            &&& self.next.heaps == self.start.heaps && self.next.callers == self.start.callers
+            &&& self.second.entered.active.slots[0] == self.first.exit.active.slots[0]
+        }),
+    {
+        reveal(TrialPair::steps);
+        reveal(TrialCall::steps);
+        let a = self.start.active;
+        let l = a.slots;
+        let v = self.loads;
+        let b = self.first.caller.active.vm;
+        let c = self.first.next.active.vm;
+        let d = self.second.caller.active.vm;
+        let e = self.second.next.active.vm;
+        let n = a.vm.stack.len() as int;
+        assert(v[0].frame.pc == p+1 && v[0].stack == a.vm.stack.push(l[10]));
+        assert(v[1].frame.pc == p+2 && v[1].stack == v[0].stack.push(l[mask]));
+        assert(v[2].frame.pc == p+3 && v[2].stack == v[1].stack.push(l[2]));
+        assert(b.frame.pc == p+4 && b.stack == v[2].stack.push(arg(g)));
+        assert(self.first.entered.active.slots[3] == b.stack[n+3]);
+        self.first.result(fs,child);
+        assert(ext_equal(b.stack.take(n),a.vm.stack));
+        assert(c.stack == a.vm.stack.push(self.first.exit.active.slots[0]));
+        assert(v[3].frame.pc == p+6 && v[3].stack == c.stack.push(l[mask+1]));
+        assert(v[4].frame.pc == p+7 && v[4].stack == v[3].stack.push(l[2]));
+        assert(d.frame.pc == p+8 && d.stack == v[4].stack.push(arg((g+1) as u64)));
+        assert(self.second.entered.active.slots[3] == d.stack[n+3]);
+        self.second.result(fs,child);
+        assert(ext_equal(d.stack.take(n),a.vm.stack));
+        assert(e.stack == a.vm.stack.push(self.second.exit.active.slots[0]));
+        assert(self.first.entered.active.slots[0] == l[10]);
+        assert(self.first.entered.active.slots[1] == l[mask]);
+        assert(self.first.entered.active.slots[2] == l[2]);
+        assert(self.second.entered.active.slots[0] == self.first.exit.active.slots[0]);
+        assert(self.second.entered.active.slots[1] == l[mask+1]);
+        assert(self.second.entered.active.slots[2] == l[2]);
+    }
+
+    pub proof fn board(self, other: TrialPair, fs: Seq<Function>, id: usize, child: usize,
+        p: int, op: u64, x: u64, y: u64, z: u64, slot: u64)
+        requires trial_code(fs,child), trial_pair_code(fs,id,child,p,21,8),
+            trial_pair_code(fs,id,child,p+10,23,12), self.steps(fs,id,child),
+            other.steps(fs,id,child), self.next == other.start,
+            self.start.active.id == id, self.start.active.vm.frame.pc == p,
+            self.start.active.slots.len() == 27, slot < 64,
+            crate::division_proof::division_domain(op,x,y,z),
+            ({
+                let l = self.start.active.slots;
+                let t = (x as int-crate::division_proof::division_offset(op)) as u64;
+                &&& l[0].value == op && l[1].value == t && l[2].value == y
+                &&& l[21].value == crate::division_proof::trial_mask(t,y,8,64)
+                &&& l[22].value == crate::division_proof::trial_mask(t,y,9,64)
+                &&& l[23].value == crate::division_proof::trial_mask(t,y,12,64)
+                &&& l[24].value == crate::division_proof::trial_mask(t,y,13,64)
+            }),
+        ensures ({
+            let l = self.start.active.slots;
+            let b = other.next.active;
+            let t = l[1].value;
+            &&& b.id == id && b.vm.frame.pc == p+20 && b.vm.stack == self.start.active.vm.stack
+            &&& other.next.heaps == self.start.heaps && other.next.callers == self.start.callers
+            &&& b.slots == l.update(10,other.second.exit.active.slots[0])
+            &&& (b.slots[10].value & (1u64 << slot) != 0) ==
+                (l[10].value & (1u64 << slot) != 0 || (8 <= slot < 16 &&
+                    exists |k:u64,j:u64| k < 64 && j < 64 &&
+                    #[trigger] crate::division_proof::trial_column(
+                        crate::division_proof::trial_word(t,y,k),y,j) == slot))
+        }),
+    {
+        self.advance(fs,id,child,p,21,8);
+        other.advance(fs,id,child,p+10,23,12);
+        let l = self.start.active.slots;
+        let b = other.next.active;
+        assert(ext_equal(b.slots,l.update(10,other.second.exit.active.slots[0])));
+        assert(b.slots[10].value == crate::division_proof::trial_board(l[10].value,l[1].value,y,64));
+        crate::division_proof::division_trial_slots(op,x,y,z,l[10].value,slot);
+    }
 }
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.

@@ -803,6 +803,11 @@ mod call_regressions {
     fn trial_slots_collect_each_digit_without_overwriting_the_seed() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let helper = front_id(&fs, "fn trial_slots ");
+        assert!(omega64lang_core::front_guard::check_trial_slots(&fs, helper));
+        let div = front_id(&fs, "fn long_div ");
+        let start = fs[div].code.len() - 25;
+        assert!(omega64lang_core::front_guard::check_trial_pair(&fs, div, helper, start, 21, 8));
+        assert!(omega64lang_core::front_guard::check_trial_pair(&fs, div, helper, start + 10, 23, 12));
         // long_div and component_board share this helper. Classify each
         // selected column independently, including both ends of the word.
         for (caller, base) in [("fn long_div ", 8), ("fn component_board ", 0)] {
@@ -820,7 +825,11 @@ mod call_regressions {
                             }
                         }
                         let mut stack = vec![literal(seed), literal(mask), literal(y), literal(slot)];
+                        let before = vm.fuel;
                         vm.call(id, helper, ROOT_FRAME, &mut stack, |e| e).unwrap();
+                        let paid = 4 + 20 + 17 * usize::from(mask & y != 0)
+                            + 12 * usize::from(mask & !y != 0);
+                        assert_eq!(before - vm.fuel, paid, "{slot} {mask:#x} {y:#x}");
                         assert_eq!(stack.len(), 1);
                         assert_eq!(stack[0].value, expected, "{slot} {mask:#x} {y:#x}");
                     }
