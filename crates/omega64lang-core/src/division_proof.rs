@@ -357,3 +357,67 @@ pub fn eval_division(op: u64, x: u64, y: u64, z: u64) -> Option<u64> {
         _ => return None,
     })
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The first k iterations of long_div fill the quotient from low to high.
+pub open spec fn quotient_bits(x: u64, y: u64, k: nat) -> u64
+    recommends y > 0,
+{
+    if k >= 64 { x / y } else { (x / y) & (1u64 << (k as u64)).wrapping_sub(1) }
+}
+
+proof fn quotient_shift(x: u64, y: u64, k: u64)
+    requires y > 0, k < 64,
+    ensures (x / y) >> k == (x >> k) / y,
+    decreases k,
+{
+    let q = x / y;
+    if k == 0 {
+        assert(x >> 0u64 == x && q >> 0u64 == q) by(bit_vector);
+    } else {
+        let j = (k-1) as u64;
+        quotient_shift(x,y,j);
+        assert(x >> k == (x >> j) / 2u64 && q >> k == (q >> j) / 2u64)
+            by(bit_vector) requires k < 64, 0 < k, j == (k-1) as u64;
+        let p = (x >> j) as int;
+        vstd::arithmetic::div_mod::lemma_div_denominator(p,y as int,2);
+        vstd::arithmetic::div_mod::lemma_div_denominator(p,2,y as int);
+    }
+}
+
+pub proof fn quotient_bit_step(x: u64, y: u64, k: u64)
+    requires y > 0, k < 64,
+    ensures
+        quotient_bits(x,y,k as nat + 1) == if trial_word(x,y,k) < y {
+            quotient_bits(x,y,k as nat)
+        } else {
+            quotient_bits(x,y,k as nat) | (1u64 << k)
+        },
+        quotient_bits(x,y,0) == 0,
+        quotient_bits(x,y,64) == x / y,
+{
+    quotient_shift(x,y,k);
+    trial_exact(x,y,k);
+    let p = (x >> k) as int;
+    let d = y as int;
+    let h = p / (2*d);
+    let r = p % (2*d);
+    lemma_fundamental_div_mod(p,2*d);
+    lemma_mod_bound(p,2*d);
+    if r < d {
+        assert(p == d*(2*h)+r) by(nonlinear_arith) requires p == (2*d)*h+r;
+        lemma_fundamental_div_mod_converse(p,d,2*h,r);
+    } else {
+        assert(p == d*(2*h+1)+(r-d)) by(nonlinear_arith) requires p == (2*d)*h+r;
+        lemma_fundamental_div_mod_converse(p,d,2*h+1,r-d);
+    }
+    let q = x / y;
+    assert(((q >> k) % 2u64 == 0) == (trial_word(x,y,k) < y));
+    assert(q & (1u64 << 0u64).wrapping_sub(1) == 0) by(bit_vector);
+    let low = q & (1u64 << k).wrapping_sub(1);
+    assert((if k == 63 { q } else { q & (1u64 << ((k+1) as u64)).wrapping_sub(1) })
+        == if (q >> k) % 2u64 == 0 { low } else { low | (1u64 << k) })
+        by(bit_vector) requires k < 64, low == q & (1u64 << k).wrapping_sub(1);
+}
+}

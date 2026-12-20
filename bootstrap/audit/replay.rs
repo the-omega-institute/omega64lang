@@ -853,6 +853,69 @@ mod call_regressions {
     }
 
     #[test]
+    fn long_div_emits_the_selected_column_before_advancing() {
+        use omega64lang_core::{control::Local, front_guard::check_trial_loop};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs, "fn long_div ");
+        let caller = front_id(&fs, "fn sel_column_proofs ");
+        let neg = front_id(&fs, "fn not ");
+        let run = |program: &[Function], op, x, y, out| {
+            let mut vm = interpreter(program, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let goal = vm.allocate(&[]).unwrap();
+            let sound = vm.allocate(&[]).unwrap();
+            let mut ids = [0u8; 48];
+            for (k, slot) in ids.iter_mut().enumerate() {
+                *slot = u8::try_from(vm.allocate(&[k as u8]).unwrap().value).unwrap();
+            }
+            let table = vm.allocate(&ids).unwrap();
+            let mut stack = vec![literal(op), literal(x), literal(y), goal, sound, table, table, literal(out)];
+            let status = vm.call(caller, id, ROOT_FRAME, &mut stack, |e| e);
+            (status, vm.bytes(goal.value).unwrap())
+        };
+        for (x,y) in [(64,8),(9,8),(0,1),(1,1),(1,u64::MAX),(u64::MAX,1),
+            (u64::MAX,u64::MAX),(u64::MAX,1<<63),(1<<63,(1<<63)+1),(0x123456789abcdef0,73)] {
+            for op in [11,12,30,31] {
+                let positive = op < 30;
+                if positive && x == 0 {continue;}
+                let n = x - u64::from(positive);
+                let quotient = op == 11 || op == 30;
+                let out = if quotient {n/y} else {n%y + u64::from(positive)};
+                let (status, bytes) = run(&fs, op, x, y, out);
+                status.unwrap();
+                assert_eq!(bytes.len(), 64);
+                for (k, &observed) in bytes.iter().enumerate() {
+                    // Use double width and compare the low prefixes to find
+                    // a borrow independently of the VM's XOR identity.
+                    let t = |i| ((n >> i) as u128 % (2 * y as u128)) as u64;
+                    let (a,b,p) = if quotient {(t(k),y,63)}
+                        else if positive {(n%y,1,k)}
+                        else {(t(0), if t(0) < y {0} else {y},k)};
+                    let low = (1u64 << p) - 1;
+                    let incoming = if !quotient && positive {a & low == low && p > 0}
+                        else {a & low < b & low};
+                    let expected = 4*((a>>p)&1) + 2*((b>>p)&1) + u64::from(incoming);
+                    assert_eq!(u64::from(observed), expected + if quotient {40} else {0},
+                        "op={op} x={x} y={y} column={k}");
+                }
+            }
+        }
+        for (pc, kind, op, answer) in [
+            (191, Kind::Local(Local::Push(0)), 30, 8),
+            (210, Kind::Local(Local::Push(1)), 12, 8),
+            (199, Kind::Local(Local::Get(11)), 30, 8),
+            (226, Kind::Local(Local::Get(7)), 12, 8),
+        ] {
+            let correct = run(&fs, op, 64, 8, answer);
+            let old = std::mem::replace(&mut fs[id].code[pc].kind, kind);
+            let changed = run(&fs, op, 64, 8, answer);
+            assert_ne!(changed, correct, "unchanged output at {pc}");
+            assert!(!check_trial_loop(&fs, id, neg), "mutation at {pc} accepted");
+            fs[id].code[pc].kind = old;
+        }
+    }
+
+    #[test]
     fn long_div_guard_and_back_edge() {
         use omega64lang_core::{control::Local, front_guard::check_trial_loop};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
