@@ -800,6 +800,38 @@ mod call_regressions {
     }
 
     #[test]
+    fn long_div_guard_and_back_edge() {
+        use omega64lang_core::{control::Local, front_guard::check_trial_loop};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs, "fn long_div ");
+        let (head, tail) = (115, 229);
+        let neg = front_id(&fs, "fn not ");
+        let exit = tail + 5;
+        assert_eq!(exit + 11, fs[id].code.len() - 25);
+        omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+        assert!(check_trial_loop(&fs, id, neg));
+        for (pc, kind) in [
+            (head+2, Kind::Local(Local::Push(63))),
+            (head+4, Kind::If(head+6)),
+            (head+5, Kind::Break(tail+4)),
+            (head+7+33, Kind::Local(Local::Set(22))),
+            (head+7+55, Kind::Local(Local::Set(23))),
+            (178, Kind::Local(Local::Get(8))),
+            (179, Kind::If(229)),
+            (205, Kind::Local(Local::Set(24))),
+            (tail+3, Kind::Local(Local::Set(10))),
+            (tail+4, Kind::End(Some(head+1))),
+            (exit+2, Kind::Local(Local::Get(7))),
+            (exit+6, Kind::If(exit+11)),
+            (exit+8, Kind::Op(22)),
+        ] {
+            let old = std::mem::replace(&mut fs[id].code[pc].kind, kind);
+            assert!(!check_trial_loop(&fs, id, neg), "{pc} {kind:?}");
+            fs[id].code[pc].kind = old;
+        }
+    }
+
+    #[test]
     fn trial_slots_collect_each_digit_without_overwriting_the_seed() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let helper = front_id(&fs, "fn trial_slots ");
