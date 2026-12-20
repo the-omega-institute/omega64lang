@@ -3027,3 +3027,386 @@ pub proof fn record_buffer_step(
     }
 }
 }
+
+/// Only these local slots may supply a write destination. In parse_row
+/// these are rows, err and views. In layout only err is writable. The
+/// on_line helper receives its destination as its first argument.
+#[derive(Clone, Copy)]
+pub struct Writers {
+    pub row: usize,
+    pub layout: usize,
+    pub message: usize,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl Writers {
+    pub open spec fn slot(self, id: usize, slot: usize) -> bool {
+        (id == self.row && (slot == 1 || slot == 12 || slot == 20))
+        || (id == self.layout && slot == 6) || (id == self.message && slot == 0)
+    }
+
+    pub open spec fn start(self, id: usize, k: Kind) -> bool {
+        match k {
+            Kind::Text { .. } | Kind::Op(12) => true,
+            Kind::Local(Local::Get(i)) => self.slot(id, i),
+            _ => false,
+        }
+    }
+
+    /// A jump arrives with an empty frame. A nonempty frame has a
+    /// straight-line predecessor, which may leave its bottom untouched.
+    pub open spec fn bottom(self, fs: Seq<Function>, id: usize, pc: int) -> bool
+        recommends id < fs.len(), 0 <= pc <= fs[id as int].code@.len(),
+        decreases pc,
+    {
+        if pc <= 0 { false } else {
+            let f = fs[id as int];
+            let prev = f.code@[pc-1];
+            match crate::procedure::effect(prev.kind, id as int, f.slots, fs, crate::procedure::PRIMITIVES@) {
+                Some((take, _)) => if take < prev.depth { self.bottom(fs, id, pc-1) }
+                    else { self.start(id, prev.kind) },
+                None => false,
+            }
+        }
+    }
+
+    pub open spec fn guarded(self, fs: Seq<Function>, id: usize, pc: int) -> bool {
+        let ins = fs[id as int].code@[pc];
+        match ins.kind {
+            Kind::Op(15) => ins.depth == 3 && self.bottom(fs, id, pc),
+            Kind::Op(16 | 17 | 18 | 21) => ins.depth == 2 && self.bottom(fs, id, pc),
+            Kind::Local(Local::Set(i)) => self.slot(id, i) ==>
+                ins.depth == 1 && self.bottom(fs, id, pc),
+            Kind::Call(child) => child < id && child != self.row
+                && (child == self.message ==> ins.depth == 2 && self.bottom(fs, id, pc)),
+            _ => true,
+        }
+    }
+
+    pub open spec fn checked(self, fs: Seq<Function>, id: usize, end: int) -> bool
+        decreases id, end,
+    {
+        &&& id < fs.len() && 0 <= end <= fs[id as int].code@.len()
+        &&& (id == self.row ==> fs[id as int].args == 5)
+        &&& (id == self.message ==> fs[id as int].args == 2)
+        &&& (id == self.layout ==> fs[id as int].args == 3)
+        &&& end > 0 ==> {
+            &&& self.checked(fs, id, end-1)
+            &&& self.guarded(fs, id, end-1)
+            &&& match fs[id as int].code@[end-1].kind {
+                Kind::Call(child) => child < id && self.checked(fs, child, fs[child as int].code@.len() as int),
+                _ => true,
+            }
+        }
+    }
+}
+}
+
+impl Writers {
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        ensures ok == self.slot(id, slot),
+    ))]
+    fn writable(&self, id: usize, slot: usize) -> bool {
+        (id == self.row && matches!(slot, 1 | 12 | 20))
+            || (id == self.layout && slot == 6) || (id == self.message && slot == 0)
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        ensures ok ==> self.checked(fs@, id, fs@[id as int].code@.len() as int),
+        decreases id,
+    ))]
+    fn check_calls(&self, fs: &[Function], id: usize) -> bool {
+        if id >= fs.len() { return false; }
+        let f = &fs[id];
+        if (id == self.row && f.args != 5) || (id == self.message && f.args != 2)
+            || (id == self.layout && f.args != 3) { return false; }
+        let mut pc = 0;
+        let mut bottom = false;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant id < fs.len(), f == &fs@[id as int], pc <= f.code.len(),
+                id == self.row ==> f.args == 5, id == self.message ==> f.args == 2,
+                id == self.layout ==> f.args == 3,
+                bottom == self.bottom(fs@, id, pc as int),
+                self.checked(fs@, id, pc as int),
+            decreases f.code.len() - pc,
+        ))]
+        while pc < f.code.len() {
+            let ins = f.code[pc];
+            let Some((take, _)) = crate::procedure::stack_effect(
+                ins.kind, id, f.slots, fs, &crate::procedure::PRIMITIVES,
+            ) else { return false; };
+            match ins.kind {
+                Kind::Op(15) => if ins.depth != 3 || !bottom { return false; },
+                Kind::Op(16 | 17 | 18 | 21) => if ins.depth != 2 || !bottom { return false; },
+                Kind::Local(Local::Set(i)) => {
+                    if self.writable(id, i) && (ins.depth != 1 || !bottom) { return false; }
+                }
+                Kind::Call(child) => {
+                    if child >= id || child == self.row
+                        || (child == self.message && (ins.depth != 2 || !bottom))
+                        || !self.check_calls(fs, child) { return false; }
+                }
+                _ => {}
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self.guarded(fs@, id, pc as int));
+                assert(self.checked(fs@, id, pc+1));
+            }
+            if take >= ins.depth {
+                bottom = match ins.kind {
+                    Kind::Text { .. } | Kind::Op(12) => true,
+                    Kind::Local(Local::Get(i)) => self.writable(id, i),
+                    _ => false,
+                };
+            }
+            pc += 1;
+        }
+        true
+    }
+
+    /// Check all branches of the decoded row and every function it calls.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        ensures ok ==> self.checked(fs@, self.row, fs@[self.row as int].code@.len() as int)
+            && crate::procedure::valid_program(fs@, crate::procedure::PRIMITIVES@)
+            && self.message < self.layout < self.row,
+    ))]
+    pub fn check(&self, fs: &[Function]) -> bool {
+        self.message < self.layout && self.layout < self.row
+            && crate::procedure::check_program(fs, &crate::procedure::PRIMITIVES).is_ok()
+            && self.check_calls(fs, self.row)
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+use crate::procedure::{effect, valid_program, PRIMITIVES, Point, transition};
+
+pub open spec fn other(word: ReplayWord, table: u64, limit: nat) -> bool {
+    word.value < table || limit <= word.value
+}
+
+impl Writers {
+    pub proof fn at(self, fs: Seq<Function>, id: usize, end: int, pc: int)
+        requires self.checked(fs, id, end), 0 <= pc < end,
+        ensures self.guarded(fs, id, pc),
+            match fs[id as int].code@[pc].kind {
+                Kind::Call(child) => child < id && self.checked(fs, child, fs[child as int].code@.len() as int),
+                _ => true,
+            },
+        decreases end,
+    {
+        if pc < end-1 { self.at(fs, id, end-1, pc); }
+    }
+
+    pub open spec fn frame(self, fs: Seq<Function>, id: usize, pc: int, base: usize,
+        stack: Seq<ReplayWord>, slots: Seq<ReplayWord>, table: u64, limit: nat) -> bool {
+        let f = fs[id as int];
+        &&& self.checked(fs, id, f.code@.len() as int)
+        &&& 0 <= pc < f.code@.len() && slots.len() == f.slots
+        &&& stack.len() == base + f.code@[pc].depth
+        &&& forall |i:usize| i < slots.len() && #[trigger] self.slot(id, i)
+            ==> other(slots[i as int], table, limit)
+        &&& stack.len() > base && self.bottom(fs, id, pc) ==> other(stack[base as int], table, limit)
+    }
+
+    /// Holds before dispatch, without assuming any remaining fuel or
+    /// success of the write. Includes the final failed instruction.
+    pub proof fn destination(self, fs: Seq<Function>, id: usize, pc: int, base: usize,
+        stack: Seq<ReplayWord>, slots: Seq<ReplayWord>, table: u64, limit: nat)
+        requires self.frame(fs, id, pc, base, stack, slots, table, limit),
+        ensures outside_fields(fs[id as int].code@[pc].kind, stack, base, table, limit),
+    {
+        self.at(fs, id, fs[id as int].code@.len() as int, pc);
+        match fs[id as int].code@[pc].kind {
+            Kind::Op(15) => { assert(stack.len()-3 == base); }
+            Kind::Op(16 | 17 | 18 | 21) => { assert(stack.len()-2 == base); }
+            _ => {}
+        }
+    }
+
+    /// For successful moves, use the stack prefix below the consumed
+    /// operands. Only local loads and fresh allocations can originate a
+    /// writable bottom. Control jumps arrive at depth zero.
+    pub proof fn advance(self, fs: Seq<Function>, id: usize, a: Point, b: Point, base: usize,
+        stack: Seq<ReplayWord>, slots: Seq<ReplayWord>, post: Seq<ReplayWord>, locals: Seq<ReplayWord>,
+        table: u64, limit: nat, take: usize, give: usize)
+        requires valid_program(fs, PRIMITIVES@), id < fs.len(), fs[id as int].code@.len() <= usize::MAX,
+            self.frame(fs, id, a.pc as int, base, stack, slots, table, limit),
+            transition(fs, PRIMITIVES@, id as int, a, b),
+            stack.len() == base + a.height, post.len() == base + b.height,
+            crate::control::frame_prefix(stack, post, (stack.len()-take) as nat),
+            ({
+                let k = fs[id as int].code@[a.pc as int].kind;
+                &&& effect(k, id as int, fs[id as int].slots, fs, PRIMITIVES@) == Some((take, give))
+                &&& match k {
+                    Kind::Local(op) => post == crate::control::local_stack(op, stack, slots)
+                        && locals == crate::control::local_slots(op, stack, slots),
+                    Kind::Text { .. } | Kind::Op(12) => locals == slots && post.len() > 0
+                        && limit <= post.last().value,
+                    _ => locals == slots,
+                }
+            }),
+        ensures self.frame(fs, id, b.pc as int, base, post, locals, table, limit),
+    {
+        let f = fs[id as int];
+        let k = f.code@[a.pc as int].kind;
+        self.at(fs, id, f.code@.len() as int, a.pc as int);
+        crate::procedure::next_depth(fs, PRIMITIVES@, id as int, a.pc, a.truth, take, give);
+        assert(crate::procedure::destination(f.code@, b.pc as int, b.height as int));
+        assert forall |i:usize| i < locals.len() && #[trigger] self.slot(id, i)
+            implies other(locals[i as int], table, limit)
+        by {
+            if k == Kind::Local(Local::Set(i)) {
+                assert(stack.len() == base + 1);
+                assert(locals[i as int] == stack[base as int]);
+            } else {
+                assert(locals[i as int] == slots[i as int]);
+            }
+        }
+        if post.len() > base && self.bottom(fs, id, b.pc as int) {
+            match k {
+                Kind::If(_) | Kind::Loop | Kind::Else(_) | Kind::Break(_) | Kind::End(_)
+                    | Kind::Return | Kind::Finish => { assert(false); }
+                _ => {}
+            }
+            assert(b.pc == a.pc + 1);
+            if take < a.height {
+                let n = stack.len()-take;
+                assert(stack.take(n)[base as int] == stack[base as int]);
+                assert(post.take(n)[base as int] == post[base as int]);
+                assert(self.bottom(fs, id, a.pc as int));
+            } else {
+                assert(self.start(id, k));
+                match k {
+                    Kind::Local(Local::Get(i)) => {
+                        assert(self.slot(id, i));
+                        assert(post[base as int] == slots[i as int]);
+                    }
+                    _ => {
+                        assert(matches!(k, Kind::Text { .. } | Kind::Op(12)));
+                        buffer_arity(k);
+                        assert(take == 0 && give == 1);
+                        assert(post.len() == base + 1);
+                    }
+                }
+            }
+            assert(other(post[base as int], table, limit));
+        }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl Writers {
+    pub proof fn enter_row(self, fs: Seq<Function>, base: usize, stack: Seq<ReplayWord>,
+        slots: Seq<ReplayWord>, table: u64, limit: nat)
+        requires valid_program(fs, PRIMITIVES@), self.message < self.layout < self.row < fs.len(),
+            self.checked(fs, self.row, fs[self.row as int].code@.len() as int),
+            stack.len() == base, slots.len() == fs[self.row as int].slots,
+            slots[0].value == table, slots[1].value < table,
+            forall |i:int| 5 <= i < slots.len() ==> #[trigger] slots[i].value == 0,
+        ensures self.frame(fs, self.row, 0, base, stack, slots, table, limit),
+    {
+        assert(crate::procedure::valid_function(fs, PRIMITIVES@, self.row as int));
+        assert forall |i:usize| i < slots.len() && #[trigger] self.slot(self.row, i)
+            implies other(slots[i as int], table, limit)
+        by { if i != 1 { assert(slots[i as int].value == 0); } }
+    }
+
+    /// Arguments occupy the initial slots. A helper other than on_line
+    /// has no writable arguments, and all non-arguments start at zero.
+    pub proof fn enter_helper(self, fs: Seq<Function>, id: usize, pc: int, base: usize,
+        stack: Seq<ReplayWord>, slots: Seq<ReplayWord>, table: u64, limit: nat,
+        child: usize, child_base: usize, suspended: Seq<ReplayWord>, initial: Seq<ReplayWord>)
+        requires valid_program(fs, PRIMITIVES@), self.message < self.layout < self.row,
+            table > 0, id < fs.len(), child < fs.len(),
+            self.frame(fs, id, pc, base, stack, slots, table, limit),
+            fs[id as int].code@[pc].kind == Kind::Call(child),
+            child_base == suspended.len(), child_base + fs[child as int].args == stack.len(),
+            initial.len() == fs[child as int].slots,
+            forall |i:int| 0 <= i < initial.len() ==> #[trigger] initial[i].value ==
+                if i < fs[child as int].args { stack[child_base+i].value } else { 0u64 },
+        ensures self.frame(fs, child, 0, child_base, suspended, initial, table, limit),
+    {
+        self.at(fs, id, fs[id as int].code@.len() as int, pc);
+        assert(crate::procedure::valid_function(fs, PRIMITIVES@, child as int));
+        assert forall |i:usize| i < initial.len() && #[trigger] self.slot(child, i)
+            implies other(initial[i as int], table, limit)
+        by {
+            if child == self.message {
+                assert(child_base == base);
+                assert(initial[0].value == stack[base as int].value);
+            } else { assert(initial[i as int].value == 0); }
+        }
+    }
+
+    /// Use the heap allocator's returned handle, even when several
+    /// successful allocations have occurred since the field scan.
+    pub proof fn fresh(kind: Kind, bytes: Seq<u8>, h: &ReplayHeap, next: &ReplayHeap,
+        base: usize, stack: Seq<ReplayWord>, post: Seq<ReplayWord>, fuel: usize, left: usize)
+        requires matches!(kind, Kind::Text { .. } | Kind::Op(12)), h.valid(),
+            buffer_transition(kind, bytes, h, next, base, stack, post, fuel, left, Ok(())),
+        ensures post.len() > 0, post.last().value == h.words().len(),
+    {
+        buffer_arity(kind);
+        let r = choose |r| #[trigger] buffer_completion(kind, bytes, h, next, stack, post,
+            fuel, left, r, Ok(()));
+        assert(r is Ok);
+        match kind {
+            Kind::Text { start, end } => {
+                assert(start <= end <= bytes.len());
+                let a = choose |a| #[trigger] crate::procedure::issued(a) == r
+                    && h.allocate_effect(next, bytes.subrange(start as int, end as int), a);
+                assert(a is Ok);
+            }
+            _ => {
+                let a = choose |a| #[trigger] crate::procedure::issued(a) == r
+                    && h.allocate_effect(next, seq![], a);
+                assert(a is Ok);
+            }
+        }
+        assert(r == returned(h.words().len() as u64));
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl Writers {
+    /// Compose the static check and the actual VM postcondition. The
+    /// caller supplies the frame invariant, not a write-address oracle.
+    pub proof fn record(self, fs: Seq<Function>, id: usize, pc: int, base: usize,
+        stack: Seq<ReplayWord>, slots: Seq<ReplayWord>, table: u64, path: Seq<ReplayHeap>,
+        bytes: Seq<u8>, next: &ReplayHeap, post: Seq<ReplayWord>, fuel: usize, left: usize,
+        result: Option<Result<(), crate::procedure::DataFault<crate::procedure::BufferFault>>>)
+        requires field_history(path, table), next.valid(), id < fs.len(),
+            self.frame(fs, id, pc, base, stack, slots, table, path[0].words().len()),
+            ({
+                let k = fs[id as int].code@[pc].kind;
+                &&& result.is_some() == crate::procedure::buffer_kind(k)
+                &&& result.is_none() ==> *next == path.last()
+                &&& result.is_some() ==> buffer_transition(k, bytes, &path.last(), next,
+                    base, stack, post, fuel, left, result.unwrap())
+            }),
+        ensures field_history(if result.is_some() { path.push(*next) } else { path }, table),
+            retains(&path[0], next, table, path[0].words().len()),
+            ({
+                let k = fs[id as int].code@[pc].kind;
+                matches!(k, Kind::Text { .. } | Kind::Op(12)) && result == Some(Ok(())) ==>
+                    post.len() > 0 && path[0].words().len() <= post.last().value
+            }),
+    {
+        let k = fs[id as int].code@[pc].kind;
+        self.destination(fs, id, pc, base, stack, slots, table, path[0].words().len());
+        record_buffer_step(path, table, k, bytes, next, base, stack, post, fuel, left, result);
+        if matches!(k, Kind::Text { .. } | Kind::Op(12)) && result == Some(Ok(())) {
+            preserve_fields(path, table, (path.len()-1) as nat);
+            assert(path[path.len()-1] == path.last());
+            Self::fresh(k, bytes, &path.last(), next, base, stack, post, fuel, left);
+        }
+    }
+}
+}

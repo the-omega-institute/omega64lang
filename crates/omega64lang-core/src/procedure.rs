@@ -241,7 +241,7 @@ pub open spec fn successors(code: Seq<Instruction>, pc: int, height: int) -> boo
     requires id < fs.len(),
     ensures out == effect(kind, id as int, slots, fs@, ops@),
 ))]
-fn stack_effect(kind: Kind, id: usize, slots: usize, fs: &[Function],
+pub(crate) fn stack_effect(kind: Kind, id: usize, slots: usize, fs: &[Function],
     ops: &[(&str, usize, usize)]) -> Option<(usize, usize)> {
     match kind {
         Kind::Local(op) => {

@@ -1096,6 +1096,33 @@ mod call_regressions {
     }
 
     #[test]
+    fn front_writes_check_every_branch_and_called_helper() {
+        use omega64lang_core::front_guard::Writers;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let writers = Writers {
+            row: front_id(&fs, "fn parse_row "),
+            layout: front_id(&fs, "fn layout "),
+            message: front_id(&fs, "fn on_line "),
+        };
+        assert!(writers.check(&fs));
+        for (before, after) in [
+            ("op not if `unknown operation`", "op not if fields 0 fields 0 get put `unknown operation`"),
+            ("buf >views", "fields >views"),
+            ("err line on_line drop", "fields line on_line drop"),
+            ("msg line num msg", "line msg num msg"),
+            ("err k 1 plus num", "views k 1 plus num"),
+            ("d base lt not if err fail", "d base lt not if token 0 cut err fail"),
+            ("rows raw push", "fields raw push"),
+            ("rows op x y z eval push", "fields op x y z eval push"),
+        ] {
+            let changed = COMPILER.replacen(before, after, 1);
+            let fs = source::parse(changed.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            assert!(!writers.check(&fs), "{after}");
+        }
+    }
+
+    #[test]
     fn front_field_guard_tracks_destinations_across_calls() {
         use omega64lang_core::front_guard::check_destination;
         for (op, take) in [(15, 3), (16, 2), (17, 2), (18, 2), (21, 2)] {
