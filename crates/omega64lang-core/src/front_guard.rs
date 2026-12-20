@@ -2318,7 +2318,8 @@ pub proof fn source_fields(
         &&& h.words()[t as int]@.len() == run.log.len()
         &&& forall |j: nat| j < run.log.len() ==> {
             let word = #[trigger] source_field(s, p, j);
-            &&& word.len() > 0 && token_bytes(&h, h.words()[t as int]@[j as int], word)
+            &&& word.len() > 0 && t < h.words()[t as int]@[j as int]
+            &&& token_bytes(&h, h.words()[t as int]@[j as int], word)
         }
         &&& run.log.len() < 5 ==> source_field(s, p, run.log.len()).len() == 0
     }),
@@ -2345,7 +2346,8 @@ pub proof fn source_fields(
     }
     assert forall |j: nat| j < n implies {
         let word = #[trigger] source_field(s, p, j);
-        &&& word.len() > 0 && token_bytes(&h, h.words()[t as int]@[j as int], word)
+        &&& word.len() > 0 && t < h.words()[t as int]@[j as int]
+        &&& token_bytes(&h, h.words()[t as int]@[j as int], word)
     } by {
         let (a, b) = field_at(s, p, end, j);
         assert(token_bytes(&h, h.words()[t as int]@[j as int], s.subrange(a, b)));
@@ -2353,21 +2355,20 @@ pub proof fn source_fields(
     }
 }
 
-/// Parsing earlier operands can allocate and edit other buffers. Require
-/// preservation only of this table and the handle it selects.
+/// Earlier operands may append to the rows or to fresh diagnostic buffers.
+/// Derive the original table and selected bytes from their write targets.
 pub proof fn source_operand(
     fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize, frame: Seq<u64>,
-    s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, run: FieldTrace, h: &ReplayHeap, l: Seq<u64>, token: u64,
+    s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, run: FieldTrace,
+    path: Seq<ReplayHeap>, h: &ReplayHeap, l: Seq<u64>, token: u64,
     number: usize, start: usize, outputs: Seq<u64>, views: Seq<Layout>,
 )
     requires field_sites(fs, parse, line, fields, row),
         front_execution(fs, line, fields, s, p, src, t, before, run),
         frame.len() == 8, frame[0] == src, frame[3] == p,
         l.len() == 24, l[0] == t, l[9] < 3, l[10] == l[9]+1, l[10] < run.log.len(),
-        h.valid(), run.heap.last().words().len() <= h.words().len(),
-        run.heap.last().words()[t as int] == h.words()[t as int],
+        field_history(path, t), path[0] == run.heap.last(), path.last() == *h,
         token == h.words()[t as int]@[l[10] as int],
-        run.heap.last().words()[token as int] == h.words()[token as int],
         row_storage(h, l, outputs, views), 1 <= l[6] <= 33, l[7] == machine_arity(l[6]),
         forall |op: u64, slot: u64, edge: bool| 1 <= op <= 33 && slot < 3
             ==> #[trigger] covered(fs, row, number, start, op, slot, edge),
@@ -2375,8 +2376,12 @@ pub proof fn source_operand(
         source_field(s, p, l[10] as nat), outputs, views),
 {
     source_fields(fs, parse, line, fields, row, frame, s, p, src, t, before, run);
+    preserve_fields(path, t, (path.len()-1) as nat);
+    assert(path[path.len()-1] == *h);
+    assert(run.heap.last().words()[t as int] == h.words()[t as int]);
     let word = source_field(s, p, l[10] as nat);
     assert(token_bytes(&run.heap.last(), token, word));
+    assert(run.heap.last().words()[token as int] == h.words()[token as int]);
     assert(selected_field(h, l, token, word));
     assert(covered(fs, row, number, start, l[6], l[9], crate::operand_prefix(word).0));
 }
@@ -2712,6 +2717,44 @@ proof fn first_table(c: Seq<Instruction>, s: Seq<u8>, p: int, src: u64, t: u64,
 
 #[cfg(verus_keep_ghost)]
 verus! {
+proof fn next_word(fs: Seq<Function>, id: usize, s: Seq<u8>, p: int, src: u64,
+    t: u64, before: &ReplayHeap, run: FieldTrace, j: int)
+    requires field_execution(fs, id, s, p, src, t, before, run),
+        run.stop == line_limit(s, p), table_sites(fs[id as int].code@), 0 <= j < run.log.len(),
+        prefix_ok(fs[id as int].code@, s, p, src, t, before, run, j as nat),
+    ensures recorded(fs[id as int].code@, s, p, src, t, run, j),
+        p <= run.log[j][6] < run.log[j][1] <= content_limit(s, p),
+        (run.heap[2*j+2].words()[t as int]@.len() == 5) == (j+1 == run.log.len() && run.tail is None),
+        field_at(s, p, content_limit(s, p), j as nat) == (run.log[j][6] as int, run.log[j][1] as int),
+        run.inner[j] == run.log[j][1] - run.log[j][6] + 1,
+        run.outer[j] == run.log[j][6] - cursor_at(p, run.log, j as nat) + 1,
+{
+    let c = fs[id as int].code@;
+    let h = &run.heap[2*j];
+    let copy = &run.heap[2*j+1];
+    let next = &run.heap[2*j+2];
+    let l = run.log[j];
+    let end = content_limit(s, p);
+    let lf = line_limit(s, p);
+    let cursor = cursor_at(p, run.log, j as nat);
+    let first = run.frame(p, src, lf, t, j);
+    assert(one_word(fs, id, s, p, src, t, run, j));
+    assert(j < 5);
+    if j > 0 {
+        assert(recorded(c, s, p, src, t, run, j-1));
+    } else {
+        extent(s, p, s.len() as int, Scan::Line);
+    }
+    assert(first.len() == 7 && first[0] == src && first[1] == cursor
+        && first[2] == lf && first[3] == 1 && first[4] == t);
+    assert(scan_frame(h, first, s));
+    word_extent(fs, id, h, s, first, run.starts[j], l, run.outer[j], run.inner[j]);
+    same_range(s, p, cursor, lf, end, l[6] as int, l[1] as int);
+    assert(field_at(s, p, end, j as nat) == (l[6] as int, l[1] as int));
+    word_buffers(c, l, h, copy, next, run.ids[j]);
+    assert(recorded(c, s, p, src, t, run, j));
+}
+
 proof fn walk_prefix(fs: Seq<Function>, id: usize, s: Seq<u8>, p: int, src: u64,
     t: u64, before: &ReplayHeap, run: FieldTrace, n: nat)
     requires field_execution(fs, id, s, p, src, t, before, run),
@@ -2731,24 +2774,8 @@ proof fn walk_prefix(fs: Seq<Function>, id: usize, s: Seq<u8>, p: int, src: u64,
         let next = &run.heap[2*j+2];
         let l = run.log[j];
         let end = content_limit(s, p);
-        let lf = line_limit(s, p);
-        let cursor = cursor_at(p, run.log, j as nat);
-        let first = run.frame(p, src, lf, t, j);
-        assert(one_word(fs, id, s, p, src, t, run, j));
+        next_word(fs, id, s, p, src, t, before, run, j);
         assert(j < 5);
-        if j > 0 {
-            assert(recorded(c, s, p, src, t, run, j-1));
-        } else {
-            extent(s, p, s.len() as int, Scan::Line);
-        }
-        assert(first.len() == 7 && first[0] == src && first[1] == cursor
-            && first[2] == lf && first[3] == 1 && first[4] == t);
-        assert(scan_frame(h, first, s));
-        word_extent(fs, id, h, s, first, run.starts[j], l, run.outer[j], run.inner[j]);
-        same_range(s, p, cursor, lf, end, l[6] as int, l[1] as int);
-        assert(field_at(s, p, end, j as nat) == (l[6] as int, l[1] as int));
-        word_buffers(c, l, h, copy, next, run.ids[j]);
-        assert(recorded(c, s, p, src, t, run, j));
         extend_table(h, copy, next, l, s, p, end, j as nat, run.ids[j], c);
         added_cells(c, l, h, copy, next, run.ids[j], s);
         assert(table_exit(c, l, next, n as u64));
@@ -2813,4 +2840,137 @@ pub open spec fn scan_cost(s: Seq<u8>, p: int, before: &ReplayHeap, run: FieldTr
     &&& h.high() == if h.active() > before.high() { h.active() } else { before.high() }
 }
 
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Fields occupy handles from the new table through the last slice.
+/// Later allocations are unrestricted. Edits must target another buffer,
+/// including when a failing append retains only part of its input.
+pub open spec fn outside_fields(kind: Kind, stack: Seq<ReplayWord>, table: u64, limit: nat) -> bool {
+    let n = stack.len();
+    match kind {
+        Kind::Op(15) => n < 3 || stack[n-3].value < table || limit <= stack[n-3].value,
+        Kind::Op(16 | 17 | 18 | 21) => n < 2 || stack[n-2].value < table || limit <= stack[n-2].value,
+        _ => true,
+    }
+}
+
+spec fn retains(h: &ReplayHeap, next: &ReplayHeap, table: u64, limit: nat) -> bool {
+    &&& h.words().len() <= next.words().len()
+    &&& forall |j:int| table <= j < limit ==> #[trigger] next.words()[j] == h.words()[j]
+}
+
+proof fn keep_allocation(h: &ReplayHeap, next: &ReplayHeap, bytes: Seq<u8>,
+    table: u64, limit: nat, r: crate::procedure::BufferResult)
+    requires limit <= h.words().len(),
+        exists |a| #[trigger] crate::procedure::issued(a) == r && h.allocate_effect(next, bytes, a),
+    ensures retains(h, next, table, limit),
+{
+    let a = choose |a| #[trigger] crate::procedure::issued(a) == r && h.allocate_effect(next, bytes, a);
+    if a is Err { assert(next.words() == h.words()); }
+}
+
+proof fn keep_effect(kind: Kind, bytes: Seq<u8>, h: &ReplayHeap, next: &ReplayHeap,
+    args: Seq<ReplayWord>, r: crate::procedure::BufferResult, table: u64, limit: nat)
+    requires limit <= h.words().len(), buffer_effect(kind, bytes, h, next, args, r),
+        matches!(kind, Kind::Op(15 | 16 | 17 | 18 | 21)) ==>
+            (args[0].value < table || limit <= args[0].value),
+    ensures retains(h, next, table, limit),
+{
+    match kind {
+        Kind::Text { start, end } => if start <= end <= bytes.len() {
+            keep_allocation(h, next, bytes.subrange(start as int, end as int), table, limit, r);
+        },
+        Kind::Op(12) => keep_allocation(h, next, seq![], table, limit, r),
+        Kind::Op(19) => {
+            let x = args[0].value;
+            let y = if args.len() > 1 { args[1].value } else { 0u64 };
+            let n = if args.len() > 2 { args[2].value } else { 0u64 };
+            if x <= usize::MAX && h.handle(x as usize) {
+                let a = choose |a| #[trigger] crate::procedure::issued(a) == r
+                    && h.slice_effect(next, x as usize, y, n, a);
+            }
+        },
+        Kind::Op(i) => {
+            if *next != *h {
+                let x = args[0].value;
+                assert(matches!(i, 15 | 16 | 17 | 18 | 21));
+                assert(h.edited(next, x as usize, next.words()[x as int]@));
+            }
+        },
+        _ => {},
+    }
+}
+
+proof fn keep_transition(kind: Kind, bytes: Seq<u8>, h: &ReplayHeap, next: &ReplayHeap,
+    base: usize, stack: Seq<ReplayWord>, post: Seq<ReplayWord>, fuel: usize, left: usize,
+    out: Result<(), crate::procedure::DataFault<crate::procedure::BufferFault>>,
+    table: u64, limit: nat)
+    requires limit <= h.words().len(), crate::procedure::buffer_kind(kind),
+        outside_fields(kind, stack, table, limit),
+        buffer_transition(kind, bytes, h, next, base, stack, post, fuel, left, out),
+    ensures retains(h, next, table, limit),
+{
+    let ops = crate::procedure::PRIMITIVES@;
+    if crate::procedure::can_invoke(kind, ops, h.words().len() as usize, base, stack, fuel) {
+        let r = choose |r| #[trigger] buffer_completion(kind, bytes, h, next, stack, post, fuel, left, r, out);
+        let n = stack.len() - crate::procedure::data_cost(kind, ops).unwrap().0;
+        let args = stack.subrange(n, stack.len() as int);
+        buffer_arity(kind);
+        if matches!(kind, Kind::Op(15 | 16 | 17 | 18 | 21)) {
+            assert(args[0] == stack[n]);
+        }
+        keep_effect(kind, bytes, h, next, args, r, table, limit);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Project buffer instructions in execution order. Non-buffer instructions
+/// must leave the heap alone. The final step may have failed after a write.
+pub open spec fn field_history(path: Seq<ReplayHeap>, table: u64) -> bool {
+    &&& path.len() > 0
+    &&& forall |i:int| 0 <= i < path.len() ==> #[trigger] path[i].valid()
+    &&& forall |i:int| 0 <= i < path.len()-1 ==> #[trigger] field_action(
+        &path[i], &path[i+1], table, path[0].words().len())
+}
+
+pub open spec fn field_action(h: &ReplayHeap, next: &ReplayHeap, table: u64, limit: nat) -> bool {
+    exists |kind: Kind, bytes: Seq<u8>, base: usize, stack: Seq<ReplayWord>,
+        post: Seq<ReplayWord>, fuel: usize, left: usize, out| {
+        &&& crate::procedure::buffer_kind(kind)
+        &&& outside_fields(kind, stack, table, limit)
+        &&& #[trigger] buffer_transition(kind, bytes, h, next, base, stack, post, fuel, left, out)
+    }
+}
+
+pub proof fn preserve_fields(path: Seq<ReplayHeap>, table: u64, n: nat)
+    requires field_history(path, table), n < path.len(),
+    ensures path[0].words().len() <= path[n as int].words().len(),
+        forall |j:int| table <= j < path[0].words().len() ==>
+            #[trigger] path[n as int].words()[j] == path[0].words()[j],
+    decreases n,
+{
+    if n > 0 {
+        preserve_fields(path, table, (n-1) as nat);
+        let h = &path[n-1];
+        let next = &path[n as int];
+        let limit = path[0].words().len();
+        assert(field_action(&path[n-1], &path[(n-1)+1], table, path[0].words().len()));
+        assert(field_action(h, next, table, limit));
+        let (kind, bytes, base, stack, post, fuel, left, out) =
+            choose |kind: Kind, bytes: Seq<u8>, base: usize, stack: Seq<ReplayWord>,
+                post: Seq<ReplayWord>, fuel: usize, left: usize, out| {
+                &&& crate::procedure::buffer_kind(kind)
+                &&& outside_fields(kind, stack, table, limit)
+                &&& #[trigger] buffer_transition(kind, bytes, h, next, base, stack, post, fuel, left, out)
+            };
+        keep_transition(kind, bytes, h, next, base, stack, post, fuel, left, out, table, limit);
+        assert forall |j:int| table <= j < limit implies
+            #[trigger] next.words()[j] == path[0].words()[j]
+        by { assert(h.words()[j] == path[0].words()[j]); }
+    }
+}
 }

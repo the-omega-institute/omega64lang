@@ -1072,6 +1072,49 @@ mod call_regressions {
     }
 
     #[test]
+    fn front_row_preserves_the_table_and_all_operand_bytes() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let row = front_id(&fs, "fn parse_row ");
+        let fields = front_id(&fs, "fn fields_of ");
+        let names = front_id(&fs, "fn op_names ");
+        let index = front_id(&fs, "fn operation_index ");
+        for (text, error) in [
+            ("plus 12 3 0", None),
+            ("plus 12 $0 0", Some("invalid operand 2 on line 1")),
+            ("plus 12 3 1", Some("invalid operand 3 on line 1")),
+            ("plus 12 3 0 9", Some("extra operand 4 on line 1")),
+        ] {
+            let mut vm = interpreter(&fs, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let src = vm.allocate(text.as_bytes()).unwrap();
+            let caller = fs.len() - 1;
+            let mut stack = Vec::new();
+            vm.call(caller, names, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            let names = stack.pop().unwrap();
+            let rows = vm.allocate(&[]).unwrap();
+            vm.call(parse, index, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            let index = stack.pop().unwrap();
+            let first = vm.heap.buffers().len();
+            stack.extend([src, literal(0), literal(text.len() as u64), literal(1)]);
+            vm.call(parse, fields, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            assert_eq!(stack[0].value as usize, first);
+            let after = vm.heap.buffers().len();
+            let original = vm.heap.buffers()[first..after].to_vec();
+            stack.extend([rows, names, index, literal(1)]);
+            let result = vm.call(parse, row, ROOT_FRAME, &mut stack, |e| e);
+            assert_eq!(vm.heap.buffers()[first..after], original, "{text}");
+            if let Some(expected) = error {
+                assert!(result.unwrap_err().ends_with(expected), "{text}");
+            } else {
+                result.unwrap();
+                assert_eq!(vm.heap.buffers()[rows.value as usize],
+                    [22, 0, 12, 3, 0, 12, 3, 0, 15, 0, 1]);
+            }
+        }
+    }
+
+    #[test]
     fn front_references_use_prior_values_views_and_row_bounds() {
         let functions = source::parse(COMPILER.as_bytes()).unwrap();
         let parse = front_id(&functions, "fn parse ");
