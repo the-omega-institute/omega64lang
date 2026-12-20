@@ -1784,3 +1784,56 @@ pub proof fn data_transition<E>(
     dispatch_step(fs, ops, id, a, ready, b, out);
 }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The callee uses the declared prefix of a fresh array. Entries in
+/// the argument range retain the complete word, including its source.
+pub open spec fn entered(fs: Seq<Function>, caller: usize, callee: usize, a: ReplayState,
+    child: ReplayState, slots: Seq<ReplayWord>) -> bool {
+    let f = fs[callee as int];
+    let n = f.args;
+    let base = child.frame.base;
+    &&& callee < fs.len()
+    &&& crate::control::shared_call_allowed(caller, callee, n, a.frame.depth, a.frame.base, a.stack.len())
+    &&& child.frame.pc == 0 && child.frame.depth == a.frame.depth + 1
+    &&& child.fuel + n == a.fuel && base + n == a.stack.len()
+    &&& child.stack == a.stack.take(base as int) && base == child.stack.len()
+    &&& slots.len() == f.slots
+    &&& forall |i:int| 0 <= i < slots.len() ==> #[trigger] slots[i] ==
+        if i < n { a.stack[base+i] } else { ReplayWord { value: 0, origin: None } }
+}
+}
+
+/// None denotes an unknown callee. Invalid frame shape and exhausted
+/// argument fuel keep their distinct VM diagnostics.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out.is_none() == (callee >= fs@.len()),
+        *final(fuel) <= *old(fuel),
+        final(stack)@ == old(stack)@.take(old(stack)@.len() - (*old(fuel) - *final(fuel))),
+        match out {
+            None => *final(fuel) == *old(fuel),
+            Some(Err(Fault::Stack)) => *final(fuel) == *old(fuel)
+                && !crate::control::shared_call_allowed(caller, callee, fs@[callee as int].args,
+                    parent.depth, parent.base, old(stack)@.len()),
+            Some(Err(Fault::Fuel)) => *final(fuel) == 0 && *old(fuel) < fs@[callee as int].args
+                && crate::control::shared_call_allowed(caller, callee, fs@[callee as int].args,
+                    parent.depth, parent.base, old(stack)@.len()),
+            Some(Ok(frame)) => fs@[callee as int].slots <= 64 ==> entered(fs@, caller, callee,
+                ReplayState { frame: parent, stack: old(stack)@, fuel: *old(fuel) },
+                ReplayState { frame, stack: final(stack)@, fuel: *final(fuel) },
+                final(slots)@.take(fs@[callee as int].slots as int)),
+        },
+))]
+pub fn enter_function(fs: &[Function], caller: usize, callee: usize, parent: ReplayFrame,
+    stack: &mut Vec<ReplayWord>, slots: &mut [ReplayWord; 64], fuel: &mut usize)
+    -> Option<Result<ReplayFrame, Fault>>
+{
+    if callee >= fs.len() { return None; }
+    let n = fs[callee].args;
+    *slots = [literal(0); 64];
+    let result = crate::control::enter_replay_child(stack, slots, caller, callee, n, parent, fuel);
+    Some(result)
+}

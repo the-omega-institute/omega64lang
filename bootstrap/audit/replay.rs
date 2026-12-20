@@ -7,10 +7,10 @@ use omega64lang_core::buffer_rules::{
 };
 use omega64lang_core::charge;
 use omega64lang_core::control::{
-    debit_replay_ticks, enter_replay_child, literal, return_word, Fault, LocalFault, ReplayFrame,
+    debit_replay_ticks, literal, return_word, Fault, LocalFault, ReplayFrame,
     ReplayProgress,
 };
-use omega64lang_core::procedure::{buffer_step, data_step, dispatch, BufferFault, DataFault};
+use omega64lang_core::procedure::{buffer_step, data_step, dispatch, enter_function, BufferFault, DataFault};
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
@@ -182,15 +182,15 @@ impl Interpreter<'_> {
         }
     }
 
-    // verus-boundary ca55432c51f8c20887195eb5dc335117dfba8e798e101c7bd55f4b3027fd8310 将已证子帧进入接到 Rust 调用和错误传播，统计已提交的扣费。
+    // verus-boundary 9993dfaad23951d08aaa103e33db50ee70f8e1c1e4b6bf1187b7833fdecde9ab 将已证子帧进入接到 Rust 调用和错误传播，统计已提交的扣费。
     fn call(
         &mut self, caller: usize, callee: usize, parent: ReplayFrame,
         stack: &mut Vec<Word>, position: impl Fn(String) -> String,
     ) -> Result<()> {
-        let count = self.functions.get(callee).ok_or_else(|| position("invalid callee".into()))?.args;
         let mut slots = [Word::default(); 64];
         let before = self.fuel;
-        let entry = enter_replay_child(stack, &mut slots, caller, callee, count, parent, &mut self.fuel);
+        let entry = enter_function(self.functions, caller, callee, parent, stack, &mut slots, &mut self.fuel)
+            .ok_or_else(|| position("invalid callee".into()))?;
         self.stats.ticks += before - self.fuel;
         let child = entry.map_err(|fault| {
             position(match fault {
@@ -1309,12 +1309,25 @@ mod call_regressions {
     fn call_failure_keeps_the_effect_of_arguments_already_popped() {
         let src = b"fn child left right | : left ; fn main | : 0 ;";
         let functions = source::parse(src).unwrap();
-        let mut vm = interpreter(&functions, 1);
-        let mut stack = vec![literal(99), literal(41), literal(42)];
-        let fail = vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason);
-        assert!(fail.unwrap_err().contains("tick limit"));
-        assert_eq!(vm.fuel, 0);
-        assert_eq!(stack.iter().map(|value| value.value).collect::<Vec<_>>(), [99, 41]);
+        let words = [literal(99), Word { value: 41, origin: Some((1, 7)) },
+            Word { value: 41, origin: Some((1, 8)) }];
+        for fuel in 0..=1 {
+            let mut vm = interpreter(&functions, fuel);
+            let mut stack = words.to_vec();
+            let fail = vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason);
+            assert_eq!(fail.unwrap_err(), "tick limit exceeded while entering function");
+            assert_eq!((vm.fuel, vm.stats.ticks), (0, fuel));
+            assert_eq!(stack, words[..3-fuel]);
+        }
+        let mut vm = interpreter(&functions, 3);
+        let mut stack = words.to_vec();
+        let fail = vm.call(1, 2, ROOT_FRAME, &mut stack, |reason| reason);
+        assert_eq!(fail.unwrap_err(), "invalid callee");
+        assert_eq!((vm.fuel, vm.stats.ticks), (3, 0));
+        assert_eq!(stack, words);
+        vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason).unwrap();
+        assert_eq!(stack, words[..2]);
+        assert_eq!((vm.fuel, vm.stats.ticks), (0, 3));
     }
 
     #[test]

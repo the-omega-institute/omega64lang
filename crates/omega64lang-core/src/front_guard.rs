@@ -2359,14 +2359,16 @@ pub proof fn source_fields(
 pub proof fn source_operand(
     fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize, frame: Seq<u64>,
     s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, run: FieldTrace,
-    trace: RowTrace, w: Writers, bytes: Seq<u8>, h: &ReplayHeap, l: Seq<u64>, token: u64,
+    entry: RowEntry, trace: RowTrace, w: Writers, bytes: Seq<u8>, h: &ReplayHeap, l: Seq<u64>, token: u64,
     number: usize, start: usize, outputs: Seq<u64>, views: Seq<Layout>,
 )
     requires field_sites(fs, parse, line, fields, row),
         front_execution(fs, line, fields, s, p, src, t, before, run),
         frame.len() == 8, frame[0] == src, frame[3] == p,
         l.len() == 24, l[0] == t, l[9] < 3, l[10] == l[9]+1, l[10] < run.log.len(),
-        w.row == row, trace.observed(fs, w, t, run.heap.last(), bytes),
+        w.row == row, frame[2] < t,
+        entry.transfer(fs, parse, row, frame.update(5, run.stop).update(6, t), trace.points[0].active),
+        trace.replay(fs, w, run.heap.last(), bytes),
         ({
             let end = trace.points.last();
             &&& end.heaps.last() == *h && end.active.id == row && end.callers.len() == 0
@@ -2382,6 +2384,8 @@ pub proof fn source_operand(
         source_field(s, p, l[10] as nat), outputs, views),
 {
     source_fields(fs, parse, line, fields, row, frame, s, p, src, t, before, run);
+    entry.arguments(fs, parse, line, fields, row, frame, run.stop, t, trace.points[0].active);
+    assert(trace.observed(fs, w, t, run.heap.last(), bytes));
     trace.prefix(fs, w, t, run.heap.last(), bytes, trace.ready.len());
     let path = trace.points.last().heaps;
     preserve_fields(path, t, (path.len()-1) as nat);
@@ -3500,21 +3504,13 @@ impl RowPoint {
         &&& self.active.saved(fs, w, t, first.words().len(), self.callers, outer)
     }
 
-    /// Successful enter_replay_child starting from a zeroed local array.
+    /// Use the same entry contract as the host, including argument origins.
     pub open spec fn call(self, fs: Seq<Function>, next: RowPoint) -> bool {
         let p = self.active;
         let c = next.active;
-        let base = c.vm.frame.base;
-        let n = fs[c.id as int].args;
-        &&& p.kind(fs) == Kind::Call(c.id) && c.id < fs.len()
+        &&& p.kind(fs) == Kind::Call(c.id)
+        &&& crate::procedure::entered(fs, p.id, c.id, p.vm, c.vm, c.slots)
         &&& next.callers == self.callers.push(p) && next.heaps == self.heaps
-        &&& c.vm.frame.pc == 0 && c.vm.frame.depth == p.vm.frame.depth + 1
-        &&& c.vm.fuel + n == p.vm.fuel
-        &&& base == c.vm.stack.len() && base + n == p.vm.stack.len()
-        &&& c.vm.stack == p.vm.stack.take(base as int)
-        &&& c.slots.len() == fs[c.id as int].slots
-        &&& forall |i:int| 0 <= i < c.slots.len() ==> #[trigger] c.slots[i] ==
-            if i < n { p.vm.stack[base+i] } else { ReplayWord { value: 0, origin: None } }
     }
 
     /// The child's return dispatch is followed by the parent's dispatch
@@ -3703,20 +3699,25 @@ impl RowTrace {
         a.call(fs, b) || a.resume(fs, b) || a.moved(fs, bytes, b, self.ready[i])
     }
 
-    pub open spec fn observed(self, fs: Seq<Function>, w: Writers, t: u64,
+    pub open spec fn replay(self, fs: Seq<Function>, w: Writers,
         first: ReplayHeap, bytes: Seq<u8>) -> bool {
         let start = self.points[0];
-        let a = start.active;
         &&& valid_program(fs, PRIMITIVES@) && w.message < w.layout < w.row < fs.len()
         &&& w.checked(fs, w.row, fs[w.row as int].code@.len() as int)
         &&& forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX
-        &&& first.valid() && t > 0
         &&& self.points.len() == self.ready.len()+1 && start.heaps == seq![first]
-        &&& start.callers.len() == 0 && a.id == w.row && a.vm.frame.pc == 0
+        &&& start.callers.len() == 0
+        &&& forall |i:int| 0 <= i < self.ready.len() ==> #[trigger] self.edge(fs, bytes, i)
+    }
+
+    pub open spec fn observed(self, fs: Seq<Function>, w: Writers, t: u64,
+        first: ReplayHeap, bytes: Seq<u8>) -> bool {
+        let a = self.points[0].active;
+        &&& self.replay(fs, w, first, bytes) && first.valid() && t > 0
+        &&& a.id == w.row && a.vm.frame.pc == 0
         &&& a.vm.stack.len() == a.vm.frame.base && a.slots.len() == fs[w.row as int].slots
         &&& a.slots[0].value == t && a.slots[1].value < t
         &&& forall |i:int| 5 <= i < a.slots.len() ==> #[trigger] a.slots[i].value == 0
-        &&& forall |i:int| 0 <= i < self.ready.len() ==> #[trigger] self.edge(fs, bytes, i)
     }
 
     pub proof fn prefix(self, fs: Seq<Function>, w: Writers, t: u64,
@@ -3777,6 +3778,106 @@ impl RowTrace {
                 assert(end.heaps[end.heaps.len()-1] == *after);
             }
         }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// At the nonempty branch, parse loads fields, rows, names, index and
+/// line before calling parse_row. Each snapshot is before an instruction.
+pub struct RowEntry {
+    pub states: Seq<ReplayState>,
+    pub slots: Seq<ReplayWord>,
+}
+
+impl RowEntry {
+    pub open spec fn load(self, fs: Seq<Function>, parse: usize, i: int) -> bool {
+        let a = self.states[i];
+        let b = self.states[i+1];
+        let k = fs[parse as int].code@[a.frame.pc as int].kind;
+        match k {
+            Kind::Local(op) => {
+                let stack = crate::control::local_stack(op, a.stack, self.slots);
+                let ready = ReplayState { stack, fuel: b.fuel, ..a };
+                &&& crate::procedure::data_effect(k, PRIMITIVES@, a.frame.base,
+                    a.stack, a.fuel, stack, b.fuel)
+                &&& step_result::<()>(fs, parse as int, ready, b, Ok(ReplayProgress::Moved))
+            }
+            _ => false,
+        }
+    }
+
+    pub open spec fn transfer(self, fs: Seq<Function>, parse: usize, row: usize,
+        locals: Seq<u64>, child: RowFrame) -> bool {
+        &&& self.states.len() == 6 && self.states[0].frame.pc == 30
+        &&& crate::control::values(self.slots) == locals
+        &&& forall |i:int| 0 <= i < 5 ==> #[trigger] self.load(fs, parse, i)
+        &&& child.id == row
+        &&& crate::procedure::entered(fs, parse, row, self.states[5], child.vm, child.slots)
+    }
+
+    proof fn one(self, fs: Seq<Function>, parse: usize, i: int, v: u64)
+        requires parse < fs.len(), self.states.len() == 6, 0 <= i < 5,
+            self.load(fs, parse, i), self.states[i].frame.pc == 30+i,
+            fs[parse as int].code@.len() > 35,
+            read(fs[parse as int].code@, 30+i, crate::control::values(self.slots), v),
+        ensures ({
+            let a = self.states[i];
+            let b = self.states[i+1];
+            &&& b.frame.pc == 31+i && b.fuel+1 == a.fuel
+            &&& b.stack.len() == a.stack.len()+1 && b.stack.last().value == v
+            &&& b.stack == a.stack.push(b.stack.last())
+        }),
+    {
+        let a = self.states[i];
+        let b = self.states[i+1];
+        match fs[parse as int].code@[30+i].kind {
+            Kind::Local(Local::Get(j)) => {
+                assert(crate::control::values(self.slots)[j as int] == self.slots[j as int].value);
+                assert(seq![self.slots[j as int].value] == seq![v]);
+                assert(seq![self.slots[j as int].value][0] == seq![v][0]);
+                assert(b.stack == a.stack.push(self.slots[j as int]));
+            }
+            Kind::Local(Local::Push(x)) => {
+                assert(seq![x][0] == seq![v][0]);
+                assert(b.stack == a.stack.push(arg(x)));
+            }
+            _ => { assert(false); }
+        }
+        assert(b.frame.pc == 31+i);
+        assert(b.fuel+1 == a.fuel);
+        assert(b.stack.len() == a.stack.len()+1);
+        assert(b.stack.last().value == v);
+        assert(b.stack == a.stack.push(b.stack.last()));
+    }
+
+    pub proof fn arguments(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, l: Seq<u64>, lf: u64, t: u64, child: RowFrame)
+        requires field_sites(fs, parse, line, fields, row), l.len() == 8,
+            valid_program(fs, PRIMITIVES@),
+            self.transfer(fs, parse, row, l.update(5, lf).update(6, t), child),
+        ensures fs[parse as int].code@[35].kind == Kind::Call(row),
+            child.vm.stack == self.states[0].stack,
+            child.vm.fuel + 10 == self.states[0].fuel,
+            child.slots[0].value == t, child.slots[1].value == l[2],
+            child.slots[2].value == l[1], child.slots[3].value == l[7],
+            child.slots[4].value == l[4],
+            forall |i:int| 5 <= i < child.slots.len() ==> #[trigger] child.slots[i].value == 0,
+    {
+        assert(dispatch(fs[parse as int].code@, l, lf, t, true, line, fields, row));
+        self.one(fs, parse, 0, t);
+        self.one(fs, parse, 1, l[2]);
+        self.one(fs, parse, 2, l[1]);
+        self.one(fs, parse, 3, l[7]);
+        self.one(fs, parse, 4, l[4]);
+        let stack = self.states[0].stack;
+        let args = self.states[5].stack;
+        assert(ext_equal(stack, args.take(stack.len() as int)));
+        assert(crate::procedure::valid_function(fs, PRIMITIVES@, row as int));
+        assert(child.slots.len() >= 5);
+        assert forall |i:int| 5 <= i < child.slots.len() implies #[trigger] child.slots[i].value == 0
+        by { assert(child.slots[i] == arg(0)); }
     }
 }
 }
