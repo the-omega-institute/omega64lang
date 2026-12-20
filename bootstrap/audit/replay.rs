@@ -1010,6 +1010,39 @@ mod call_regressions {
     }
 
     #[test]
+    fn front_table_fuel_failure_distinguishes_allocated_and_returned() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let fields = front_id(&fs, "fn fields_of ");
+        for (text, close) in [("z\nA", 11), ("z\nA\nx", 23)] {
+            // From parse PC 17 through scanning one byte and entering fields_of.
+            let entry = 14 + 30 + close;
+            for extra in 0..=2 {
+                let mut vm = interpreter(&fs, entry + extra);
+                vm.bytes = COMPILER.as_bytes();
+                let mut slots = [Word::default(); 64];
+                slots[0] = vm.allocate(text.as_bytes()).unwrap();
+                slots[3] = literal(2);
+                let caller = literal(42);
+                let mut stack = vec![caller];
+                let frame = ReplayFrame { pc: 17, depth: 2, base: 1 };
+                let err = vm.function(parse, &mut slots, frame, &mut stack).unwrap_err();
+                let pos = fs[fields].code[usize::from(extra == 2)].pos;
+                assert_eq!(err, format!("fn {fields}, source byte {pos}: tick limit exceeded"));
+                assert_eq!((vm.stats.ticks, vm.fuel), (entry + extra, 0));
+                assert_eq!(slots[5].value, 3);
+                let mut expected = vec![vec![], text.bytes().map(u64::from).collect()];
+                if extra > 0 { expected.push(vec![]); }
+                assert_eq!(vm.heap.buffers(), expected);
+                assert_eq!(vm.heap.counters(), (text.len(), text.len(), text.len()));
+                let mut returned = vec![caller];
+                if extra == 2 { returned.push(literal(2)); }
+                assert_eq!(stack, returned);
+            }
+        }
+    }
+
+    #[test]
     fn front_partial_field_keeps_the_committed_prefix_and_first_fault() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let parse = front_id(&fs, "fn parse ");

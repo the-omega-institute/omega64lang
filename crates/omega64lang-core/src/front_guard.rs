@@ -6247,6 +6247,62 @@ impl FieldReturn {
         &&& self.caller.call(fs, self.entered) && a.id == fields && a == run.entry.start
     }
 
+    /// The call already binds the source and line limit when the first
+    /// allocation fails. No table handle or post-allocation heap is needed.
+    proof fn before_table(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int)
+        requires field_sites(fs, parse, line, fields, row), frame.len() == 8,
+            frame[0] == src, frame[3] == p, token_bytes(before, src, s), 0 <= p <= s.len(),
+            run.line.steps(fs, line, before, src, p, run.line_visits, run.stop),
+            self.called(fs, parse, line, fields, frame, run, before),
+        ensures run.stop == line_limit(s,p),
+            self.setup.old == self.line_call.caller.active.slots,
+            self.line_call.caller.active.slots.len() == 8,
+            self.line_call.scan.end.slots.len() == 2,
+            self.setup.states[0].stack.last() == self.line_call.scan.end.slots[1],
+            self.entered.heaps.len() > 0,
+            self.caller.active.vm.frame.pc == 25, self.caller.call(fs, self.entered),
+            self.entered.active == run.entry.start, self.entered.active.id == fields,
+            crate::control::values(self.caller.active.slots) == frame.update(5, run.stop),
+            self.caller.callers == self.line_call.caller.callers,
+            self.entered.heaps == self.line_call.caller.heaps && self.entered.heaps.last() == *before,
+            self.entered.active.vm.stack == self.line_call.start.stack,
+            self.entered.active.vm.fuel + 14 + 30*(run.stop-p)
+                + (if run.stop == s.len() { 11int } else { 23int }) == self.line_call.start.fuel,
+            self.caller.active.slots == self.line_call.caller.active.slots.update(5, self.line_call.scan.end.slots[1]),
+            ({
+                let a = self.entered.active;
+                let start = self.setup.states[0];
+                &&& a.vm.frame.pc == 0 && a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 7
+                &&& a.slots[0] == self.setup.old[0] && a.slots[1] == self.setup.old[3]
+                &&& a.slots[2] == start.stack.last()
+                &&& a.slots[3] == ReplayWord { value: 1, origin: None }
+                &&& a.slots[5] == arg(0) && a.slots[6] == arg(0)
+                &&& a.vm.fuel + 9 == start.fuel && a.vm.stack == start.stack.drop_last()
+                &&& self.caller.active.slots == self.setup.old.update(5, start.stack.last())
+                &&& a.slots[0].value == frame[0] && a.slots[1].value == frame[3]
+                &&& a.slots[2].value == run.stop && a.slots[3].value == 1
+                &&& a.vm.fuel + 4 == self.caller.active.vm.fuel
+                &&& a.vm.stack == self.caller.active.vm.stack.take(self.caller.active.vm.frame.base as int)
+            }),
+    {
+        reveal(FieldReturn::called);
+        self.line_call.resume(fs, parse, line, fields, row, frame, before, self.setup,
+            self.caller, s, src, p, run);
+        let a = self.entered.active;
+        let b = self.caller.active;
+        self.setup.replay(fs, parse, line, fields, row, frame, run.stop, b.slots, 5);
+        let start = self.setup.states[0];
+        let base = start.frame.base as int;
+        assert(b.vm.frame.pc == 25 && b.vm.stack.len() == base + 4);
+        assert(ext_equal(b.vm.stack.take(base), start.stack.drop_last()));
+        assert(a.slots[0] == b.vm.stack[base] && a.slots[1] == b.vm.stack[base+1]);
+        assert(a.slots[2] == b.vm.stack[base+2] && a.slots[3] == b.vm.stack[base+3]);
+        assert(a.slots[5] == arg(0) && a.slots[6] == arg(0));
+        run.line.finish(fs, parse, line, fields, row, before, s, src, p, run.line_visits, run.stop);
+    }
+
     // Replay until the field table exists, even if no scan ever returns.
     proof fn start_scan(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
         row: usize, frame: Seq<u64>, run: FieldTrace, t: u64,
@@ -6289,20 +6345,9 @@ impl FieldReturn {
                 &&& a.vm.stack == self.caller.active.vm.stack.take(self.caller.active.vm.frame.base as int)
             }),
     {
-        reveal(FieldReturn::called);
+        self.before_table(fs, parse, line, fields, row, frame, run, before, s, src, p);
         run.entry.replay(fs, fields, before, &run.heap[0], t);
-        self.line_call.resume(fs, parse, line, fields, row, frame, before, self.setup,
-            self.caller, s, src, p, run);
         let p = self.caller.active;
-        let a = self.entered.active;
-        self.setup.replay(fs, parse, line, fields, row, frame, run.stop, p.slots, 5);
-        let start = self.setup.states[0];
-        let base = start.frame.base as int;
-        assert(p.vm.frame.pc == 25 && p.vm.stack.len() == base + 4);
-        assert(ext_equal(p.vm.stack.take(base), start.stack.drop_last()));
-        assert(a.slots[0] == p.vm.stack[base] && a.slots[1] == p.vm.stack[base+1]);
-        assert(a.slots[2] == p.vm.stack[base+2] && a.slots[3] == p.vm.stack[base+3]);
-        assert(a.slots[5] == arg(0) && a.slots[6] == arg(0));
         assert(ext_equal(crate::control::values(run.entry.head.slots),
             entry_locals(src, frame[3] as int, run.stop as int, t)));
         assert(run.entry.head.slots.len() == 7);
@@ -6520,6 +6565,94 @@ verus! {
 use crate::procedure::{BufferFault, DataFault};
 use crate::control::{Fault, LocalFault, local_status};
 use crate::buffer_rules::{HeapFault, HANDLE_LIMIT, MEMORY_BYTES, WORD_BYTES};
+
+impl FieldReturn {
+    /// The table buffer may exist even when its handle cannot be returned.
+    pub proof fn table_result(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int, after: &ReplayHeap, post: Seq<ReplayWord>, left: usize,
+        out: Result<(), DataFault<BufferFault>>)
+        requires field_sites(fs, parse, line, fields, row), frame.len() == 8,
+            frame[0] == src, frame[3] == p, token_bytes(before, src, s), 0 <= p <= s.len(),
+            run.line.steps(fs, line, before, src, p, run.line_visits, run.stop),
+            self.called(fs, parse, line, fields, frame, run, before), after.valid(),
+            ({
+                let a = self.entered.active;
+                buffer_transition(a.kind(fs), seq![], before, after,
+                    a.vm.frame.base, a.vm.stack, post, a.vm.fuel, left, out)
+            }),
+        ensures ({
+            let a = self.entered.active;
+            let f = a.vm.fuel;
+            let stack = self.line_call.start.stack;
+            let n = before.words().len();
+            &&& a.id == fields && a.vm.frame.pc == 0 && a.vm.stack == stack
+            &&& a.slots[0] == self.line_call.caller.active.slots[0] && a.slots[0].value == src
+            &&& a.slots[1] == self.line_call.caller.active.slots[3] && a.slots[1].value == p
+            &&& a.slots[2] == self.line_call.scan.end.slots[1] && a.slots[2].value == line_limit(s,p)
+            &&& a.slots[3] == ReplayWord { value: 1, origin: None }
+            &&& self.entered.heaps.last() == *before && token_bytes(after, src, s)
+            &&& f + 14 + 30*(run.stop-p) + (if run.stop == s.len() {11int} else {23int})
+                == self.line_call.start.fuel
+            &&& after.used() == before.used() && after.active() == before.active()
+            &&& after.high() == before.high()
+            &&& post == if out.is_ok() {
+                stack.push(ReplayWord { value: n as u64, origin: None })
+            } else { stack }
+            &&& if f == 0 {
+                *after == *before && left == 0 && out == Err(DataFault::Take(Fault::Fuel))
+            } else if n > HANDLE_LIMIT {
+                after.words() == before.words() && left+1 == f
+                    && out == Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles)))
+            } else {
+                &&& before.added(after, seq![])
+                &&& out == if f == 1 { Err(DataFault::Output(Fault::Fuel)) }
+                    else if stack.len() >= 16384 { Err(DataFault::Output(Fault::Stack)) }
+                    else { Ok(()) }
+                &&& left + (if f == 1 {1int} else {2int}) == f
+            }
+        }),
+    {
+        self.before_table(fs, parse, line, fields, row, frame, run, before, s, src, p);
+        let a = self.entered.active;
+        let k = Kind::Op(12);
+        crate::buffer_rules::replay_limits();
+        crate::audit_rules::buffer_rows();
+        buffer_arity(k);
+        assert(a.kind(fs) == k);
+        assert(a.slots[0] == self.line_call.caller.active.slots[0]);
+        assert(a.slots[1] == self.line_call.caller.active.slots[3]);
+        assert(a.slots[2] == self.line_call.scan.end.slots[1]);
+        assert(crate::procedure::can_invoke(k, PRIMITIVES@, before.words().len() as usize,
+            a.vm.frame.base, a.vm.stack, a.vm.fuel) == (a.vm.fuel > 0));
+        if a.vm.fuel > 0 {
+            let r = choose |r| #[trigger] buffer_completion(k, seq![], before, after,
+                a.vm.stack, post, a.vm.fuel, left, r, out);
+            let handle = choose |handle| #[trigger] crate::procedure::issued(handle) == r
+                && before.allocate_effect(after, seq![], handle);
+            if before.words().len() > HANDLE_LIMIT {
+                assert(handle == Err(HeapFault::Handles));
+                assert(out == Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles))));
+            } else {
+                assert(handle is Ok && r == returned(before.words().len() as u64));
+                assert(ext_equal(after.words()[before.words().len() as int]@, seq![]));
+                assert(before.added(after, seq![]));
+                assert(after.high() == before.high());
+                if a.vm.fuel == 1 {
+                    assert(out == Err(DataFault::Output(Fault::Fuel)));
+                } else if a.vm.stack.len() >= 16384 {
+                    assert(out == Err(DataFault::Output(Fault::Stack)));
+                } else { assert(out == Ok(())); }
+            }
+        } else {
+            assert(out == Err(DataFault::Take(Fault::Fuel)));
+            assert(left == 0);
+        }
+        assert(ext_equal(a.vm.stack.take(a.vm.stack.len() as int), a.vm.stack));
+        assert(after.words()[src as int] == before.words()[src as int]);
+        assert(token_bytes(after, src, s));
+    }
+}
 
 impl FieldAppend {
     // Feed the partial scan directly into the buffer checks. No PC, source
