@@ -5720,16 +5720,20 @@ pub struct FieldAppend {
 }
 
 impl FieldAppend {
+    pub open spec fn loads(fs: Seq<Function>, id: usize, start: RowPoint,
+        v: Seq<ReplayState>, n: int) -> bool {
+        let l = start.active.slots;
+        &&& 0 <= n <= 5 && v.len() > n && v[0] == start.active.vm
+        &&& n >= 1 ==> parse_local(fs, id, v[0], v[1], l, l)
+        &&& n >= 2 ==> parse_local(fs, id, v[1], v[2], l, l)
+        &&& n >= 3 ==> parse_local(fs, id, v[2], v[3], l, l)
+        &&& n >= 4 ==> parse_local(fs, id, v[3], v[4], l, l)
+        &&& n >= 5 ==> parse_local(fs, id, v[4], v[5], l, l)
+    }
+
     #[verifier::opaque]
     pub open spec fn prepare(fs: Seq<Function>, id: usize, start: RowPoint, v: Seq<ReplayState>) -> bool {
-        let l = start.active.slots;
-        &&& v.len() >= 7 && v[0] == start.active.vm
-        &&& parse_local(fs, id, v[0], v[1], l, l)
-        &&& parse_local(fs, id, v[1], v[2], l, l)
-        &&& parse_local(fs, id, v[2], v[3], l, l)
-        &&& parse_local(fs, id, v[3], v[4], l, l)
-        &&& parse_local(fs, id, v[4], v[5], l, l)
-        &&& blank_op(fs, id, v[5], v[6])
+        v.len() >= 7 && Self::loads(fs, id, start, v, 5) && blank_op(fs, id, v[5], v[6])
     }
 
     proof fn prepared(fs: Seq<Function>, id: usize, start: RowPoint, v: Seq<ReplayState>)
@@ -6068,15 +6072,24 @@ impl FieldScan {
         if n == 0 { a } else { self.words[n-1].count.next }
     }
 
+    // A partial execution has complete records only for committed fields.
+    // It need not have a final blank scan or a return instruction.
+    #[verifier::opaque]
+    spec fn rounds(self, fs: Seq<Function>, id: usize, a: RowPoint,
+        run: FieldTrace) -> bool {
+        let n = self.words.len();
+        &&& run.log.len() == n && run.heap.len() == 2*n+1 && run.ids.len() == n
+        &&& run.starts.len() == n && run.outer.len() == n && run.inner.len() == n
+        &&& forall |j:int| 0 <= j < n ==> #[trigger] self.words[j].steps(fs,id,self.at(a,j),run,j)
+            && self.at(a,j).active.vm.frame.pc == 3
+    }
+
     #[verifier::opaque]
     pub closed spec fn steps(self, fs: Seq<Function>, id: usize, a: RowPoint, b: RowPoint,
         run: FieldTrace) -> bool {
         let n = self.words.len();
         let last = self.at(a,n as int);
-        &&& run.log.len() == n && run.heap.len() == 2*n+1 && run.ids.len() == n
-        &&& run.starts.len() == n && run.outer.len() == n && run.inner.len() == n
-        &&& forall |j:int| 0 <= j < n ==> #[trigger] self.words[j].steps(fs,id,self.at(a,j),run,j)
-            && self.at(a,j).active.vm.frame.pc == 3
+        &&& self.rounds(fs,id,a,run)
         &&& b.active.vm.frame.pc == 83
         &&& match self.tail {
             None => run.tail is None && b == last,
@@ -6096,9 +6109,9 @@ impl FieldScan {
         &&& crate::control::values(a.active.slots) == entry_locals(src,p,run.stop as int,t)
     }
 
-    proof fn prefix(self, fs: Seq<Function>, id: usize, a: RowPoint, b: RowPoint, run: FieldTrace,
+    proof fn prefix(self, fs: Seq<Function>, id: usize, a: RowPoint, run: FieldTrace,
         s: Seq<u8>, p: int, src: u64, t: u64, n: nat)
-        requires scan_steps(fs,id), table_sites(fs[id as int].code@), self.steps(fs,id,a,b,run),
+        requires scan_steps(fs,id), table_sites(fs[id as int].code@), self.rounds(fs,id,a,run),
             Self::initial(a,run,id,s,p,src,t), n <= self.words.len(),
         ensures ({
             let x = self.at(a,n as int);
@@ -6117,11 +6130,12 @@ impl FieldScan {
             &&& x.heaps.last() == run.heap[2*n as int]
             &&& field_table(&run.heap[2*n as int],src,t,s,p,end,n)
             &&& forall |j:int| 0 <= j <= 2*n ==> #[trigger] run.heap[j].valid()
-            &&& forall |j:int| 0 <= j < n ==> #[trigger] one_word(fs,id,s,p,src,t,run,j)
+            &&& forall |j:int| 0 <= j < n && ((j == 4) == (j+1 == run.log.len() && run.tail is None))
+                ==> #[trigger] one_word(fs,id,s,p,src,t,run,j)
         }),
         decreases n,
     {
-        reveal(FieldScan::steps);
+        reveal(FieldScan::rounds);
         let x = self.at(a,n as int);
         if n == 0 {
             assert(ext_equal(run.heap.take(1),a.heaps));
@@ -6129,15 +6143,16 @@ impl FieldScan {
             assert(crate::control::values(a.active.slots)[4] == a.active.slots[4].value);
         } else {
             let j = n-1;
-            self.prefix(fs,id,a,b,run,s,p,src,t,j as nat);
+            self.prefix(fs,id,a,run,s,p,src,t,j as nat);
             let y = self.at(a,j);
             assert(self.words[j].steps(fs,id,y,run,j));
             assert(j < 5);
             self.words[j].advance(fs,id,y,run,j,s,p,src,t);
             assert(ext_equal(x.heaps,run.heap.take(2*(n as int)+1)));
-            if n < self.words.len() { assert(self.words[n as int].steps(fs,id,x,run,n as int)); }
-            assert((j == 4) == (n == run.log.len() && run.tail is None));
-            assert(one_word(fs,id,s,p,src,t,run,j));
+            assert forall |k:int| 0 <= k < n && ((k == 4) == (k+1 == run.log.len() && run.tail is None))
+                implies #[trigger] one_word(fs,id,s,p,src,t,run,k) by {
+                if k == j { assert(one_word(fs,id,s,p,src,t,run,j)); }
+            }
             assert forall |k:int| 0 <= k <= 2*n implies #[trigger] run.heap[k].valid() by {
                 if k > 2*j { assert(k == 2*j+1 || k == 2*j+2); }
             }
@@ -6165,8 +6180,9 @@ impl FieldScan {
                 && b == self.tail.unwrap().heads.last(),
     {
         reveal(FieldScan::steps);
+        reveal(FieldScan::rounds);
         let n = self.words.len();
-        self.prefix(fs,id,a,b,run,s,p,src,t,n);
+        self.prefix(fs,id,a,run,s,p,src,t,n);
         let x = self.at(a,n as int);
         let r = cursor_at(p,run.log,n);
         assert(ext_equal(x.heaps,run.heap));
@@ -6181,6 +6197,9 @@ impl FieldScan {
             assert(run.tail.unwrap().1[1] == run.stop || run.tail.unwrap().1[5] == 35);
         } else {
             assert(n == 5);
+        }
+        assert forall |j:int| 0 <= j < n implies #[trigger] one_word(fs,id,s,p,src,t,run,j) by {
+            assert((j == 4) == (j+1 == run.log.len() && run.tail is None));
         }
         if n > 0 { assert(self.words[0].steps(fs,id,self.at(a,0),run,0)); }
     }
@@ -6216,18 +6235,108 @@ impl FieldReturn {
     }
 
     #[verifier::opaque]
-    pub open spec fn observed(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
-        frame: Seq<u64>, run: FieldTrace, store: ReplayState, old: Seq<ReplayWord>,
+    pub closed spec fn called(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        frame: Seq<u64>, run: FieldTrace,
         before: &ReplayHeap) -> bool {
         let p = self.caller.active;
         let a = self.entered.active;
-        let b = self.load;
-        let c = self.exit.active;
         &&& p.id == parse && self.setup.states[5] == p.vm
         &&& self.line_call.scan == run.line
         &&& self.line_call.observed(fs, parse, line, frame, before, self.setup, self.caller)
         &&& self.setup.locals(fs, parse, p.slots, 5)
         &&& self.caller.call(fs, self.entered) && a.id == fields && a == run.entry.start
+    }
+
+    // Replay until the field table exists, even if no scan ever returns.
+    proof fn start_scan(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, t: u64,
+        before: &ReplayHeap, s: Seq<u8>, src: u64, p: int)
+        requires field_sites(fs, parse, line, fields, row), frame.len() == 8,
+            frame[0] == src, frame[3] == p, token_bytes(before, src, s), 0 <= p <= s.len(),
+            run.line.steps(fs, line, before, src, p, run.line_visits, run.stop),
+            run.heap.len() > 0, run.heap[0].valid(),
+            run.entry.steps(fs, fields, before, &run.heap[0], t),
+            self.called(fs, parse, line, fields, frame, run, before),
+        ensures FieldScan::initial(self.begin(run), run, fields, s, p, src, t),
+            run.stop == line_limit(s,p), t == before.words().len(),
+            self.caller.active.vm.frame.pc == 25, self.caller.call(fs, self.entered),
+            self.entered.active == run.entry.start, self.entered.active.id == fields,
+            crate::control::values(self.caller.active.slots) == frame.update(5, run.stop),
+            run.entry.first.fuel + 4 == self.entered.active.vm.fuel,
+            run.entry.first.stack == self.entered.active.vm.stack,
+            run.entry.first.frame.pc == 3 && run.entry.head.vm.frame.pc == 2,
+            run.entry.head.slots == self.entered.active.slots.update(4,
+                ReplayWord { value: t, origin: None }),
+            crate::control::values(run.entry.head.slots)
+                == seq![src, p as u64, run.stop, 1u64, t, 0u64, 0u64],
+            self.caller.callers == self.line_call.caller.callers,
+            self.entered.heaps == self.line_call.caller.heaps && self.entered.heaps.last() == *before,
+            self.entered.active.vm.stack == self.line_call.start.stack,
+            self.entered.active.vm.fuel + 14 + 30*(run.stop-p)
+                + (if run.stop == s.len() { 11int } else { 23int }) == self.line_call.start.fuel,
+            self.caller.active.slots == self.line_call.caller.active.slots.update(5, self.line_call.scan.end.slots[1]),
+            ({
+                let a = self.entered.active;
+                let start = self.setup.states[0];
+                &&& a.slots[0] == self.setup.old[0] && a.slots[1] == self.setup.old[3]
+                &&& a.slots[2] == start.stack.last()
+                &&& a.slots[3] == ReplayWord { value: 1, origin: None }
+                &&& a.vm.fuel + 9 == start.fuel && a.vm.stack == start.stack.drop_last()
+                &&& self.caller.active.slots == self.setup.old.update(5, start.stack.last())
+                &&& a.slots[0].value == frame[0] && a.slots[1].value == frame[3]
+                &&& a.slots[2].value == run.stop && a.slots[3].value == 1
+                &&& a.vm.fuel + 4 == self.caller.active.vm.fuel
+                &&& a.vm.stack == self.caller.active.vm.stack.take(self.caller.active.vm.frame.base as int)
+            }),
+    {
+        reveal(FieldReturn::called);
+        run.entry.replay(fs, fields, before, &run.heap[0], t);
+        self.line_call.resume(fs, parse, line, fields, row, frame, before, self.setup,
+            self.caller, s, src, p, run);
+        let p = self.caller.active;
+        let a = self.entered.active;
+        self.setup.replay(fs, parse, line, fields, row, frame, run.stop, p.slots, 5);
+        let start = self.setup.states[0];
+        let base = start.frame.base as int;
+        assert(p.vm.frame.pc == 25 && p.vm.stack.len() == base + 4);
+        assert(ext_equal(p.vm.stack.take(base), start.stack.drop_last()));
+        assert(a.slots[0] == p.vm.stack[base] && a.slots[1] == p.vm.stack[base+1]);
+        assert(a.slots[2] == p.vm.stack[base+2] && a.slots[3] == p.vm.stack[base+3]);
+        assert(a.slots[5] == arg(0) && a.slots[6] == arg(0));
+        assert(ext_equal(crate::control::values(run.entry.head.slots),
+            entry_locals(src, frame[3] as int, run.stop as int, t)));
+        assert(run.entry.head.slots.len() == 7);
+        let h = &run.heap[0];
+        let r = choose |r| #[trigger] crate::procedure::issued(r) == returned(t)
+            && before.allocate_effect(h, seq![], r);
+        assert(r is Ok);
+        assert(h.words()[src as int] == before.words()[src as int]);
+        assert(token_bytes(h, src, s));
+        run.line.finish(fs, parse, line, fields, row, before, s, src, frame[3] as int,
+            run.line_visits, run.stop);
+        assert(run.entry.head.slots[1].value == frame[3]);
+        assert(run.entry.head.slots[2].value == run.stop);
+        assert(self.begin(run).heaps.last() == *h);
+        assert(self.begin(run).active.slots[0].value == src);
+        assert(self.begin(run).active.slots[3].value == 1);
+        extent(s, frame[3] as int, s.len() as int, Scan::Line);
+        assert(run.stop <= s.len());
+        assert(FieldLead::ready(self.begin(run), fields, s, frame[3] as int, run.stop as int));
+        let init = self.begin(run);
+        let pos = frame[3] as int;
+        extent(s, pos, run.stop as int, Scan::Content);
+        assert(h.words()[t as int]@.len() == 0);
+        assert(field_table(h,src,t,s,pos,content_limit(s,pos),0));
+        assert(FieldScan::initial(init,run,fields,s,pos,src,t));
+    }
+
+    #[verifier::opaque]
+    pub open spec fn observed(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        frame: Seq<u64>, run: FieldTrace, store: ReplayState, old: Seq<ReplayWord>,
+        before: &ReplayHeap) -> bool {
+        let b = self.load;
+        let c = self.exit.active;
+        &&& self.called(fs, parse, line, fields, frame, run, before)
         &&& self.scan.steps(fs, fields, self.begin(run), RowPoint {
             active: b, heaps: run.heap, callers: self.entered.callers,
         }, run)
@@ -6235,6 +6344,72 @@ impl FieldReturn {
         &&& c.id == fields && parse_local(fs, fields, b.vm, c.vm, b.slots, c.slots)
         &&& self.exit.resume(fs, self.resumed)
         &&& self.resumed.active.vm == store && self.resumed.active.slots == old
+    }
+
+    // The current field need not be copied. Only earlier rounds are complete.
+    #[verifier::opaque]
+    pub closed spec fn scanning(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        frame: Seq<u64>, run: FieldTrace, before: &ReplayHeap, lead: FieldLead, body: FieldBody) -> bool {
+        let a = self.begin(run);
+        let x = self.scan.at(a, self.scan.words.len() as int);
+        &&& self.called(fs,parse,line,fields,frame,run,before)
+        &&& self.scan.rounds(fs,fields,a,run)
+        &&& lead.steps(fs,fields,x) && x.active.vm.frame.pc == 3
+        &&& lead.heads.last().active.vm.frame.pc == 33
+        &&& body.steps(fs,fields,lead.heads.last())
+    }
+
+    /// From parse PC 17 to the actual start of the copying instructions.
+    proof fn copy_entry(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, t: u64,
+        before: &ReplayHeap, s: Seq<u8>, src: u64, p: int, lead: FieldLead, body: FieldBody)
+        requires field_sites(fs, parse, line, fields, row), frame.len() == 8,
+            frame[0] == src, frame[3] == p, token_bytes(before, src, s), 0 <= p <= s.len(),
+            run.line.steps(fs, line, before, src, p, run.line_visits, run.stop),
+            run.heap.len() > 0, run.heap[0].valid(),
+            run.entry.steps(fs, fields, before, &run.heap[0], t),
+            self.scanning(fs,parse,line,fields,frame,run,before,lead,body),
+        ensures ({
+            let y = body.heads.last();
+            let v = y.active.vm;
+            let l = y.active.slots;
+            let j = self.scan.words.len();
+            let r = cursor_at(p,run.log,j);
+            let lo = l[6].value as int;
+            let hi = l[1].value as int;
+            &&& j == run.log.len() && j < 5 && body.heads.len() > 0
+            &&& run.stop == line_limit(s,p) && t == before.words().len()
+            &&& y.active.id == fields && v.frame.pc == 66 && v.frame.base == v.stack.len()
+            &&& v.stack == self.line_call.start.stack && y.callers == self.entered.callers
+            &&& l.len() == 7 && l[0].value == src && l[4].value == t
+            &&& y.heaps == run.heap && y.heaps.len() == 2*j+1
+            &&& field_table(&y.heaps.last(),src,t,s,p,content_limit(s,p),j)
+            &&& p <= r <= lo < hi <= run.stop <= s.len()
+            &&& (lo,hi) == field_at(s,p,content_limit(s,p),j)
+            &&& s.subrange(lo,hi) == source_field(s,p,j)
+            &&& v.fuel + run.word_ticks(p,j) + 83*(lo-r) + 75 + first_scan_cost(s,r)
+                + 18 + 30*(run.stop-p) + (if run.stop == s.len() { 11int } else { 23int })
+                == self.line_call.start.fuel
+        }),
+    {
+        reveal(FieldReturn::scanning);
+        reveal(FieldScan::rounds);
+        self.start_scan(fs,parse,line,fields,row,frame,run,t,before,s,src,p);
+        let a = self.begin(run);
+        let j = self.scan.words.len();
+        self.scan.prefix(fs,fields,a,run,s,p,src,t,j);
+        let r = cursor_at(p,run.log,j);
+        let lf = run.stop as int;
+        suffix_stop(s,p,r,s.len() as int,Scan::Line);
+        suffix_stop(s,p,r,lf,Scan::Content);
+        let x = self.scan.at(a,j as int);
+        lead.finish(fs,fields,x,s,r,lf);
+        let q = leading_end(s,r);
+        body.finish(fs,fields,lead.heads.last(),s,r,q,lf);
+        let hi = body.heads.last().active.slots[1].value as int;
+        assert(field_at(s,p,content_limit(s,p),j) == (q,hi));
+        assert(ext_equal(x.heaps, run.heap));
+        reveal(FieldBody::steps);
     }
 
     pub proof fn resume_table(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
@@ -6306,46 +6481,13 @@ impl FieldReturn {
             }),
     {
         reveal(FieldReturn::observed);
-        run.entry.replay(fs, fields, before, &run.heap[0], t);
-        self.line_call.resume(fs, parse, line, fields, row, frame, before, self.setup,
-            self.caller, s, src, p, run);
+        self.start_scan(fs,parse,line,fields,row,frame,run,t,before,s,src,p);
         let p = self.caller.active;
         let a = self.entered.active;
         let b = self.load;
         let c = self.exit.active;
-        self.setup.replay(fs, parse, line, fields, row, frame, run.stop, p.slots, 5);
-        let start = self.setup.states[0];
-        let base = start.frame.base as int;
-        assert(p.vm.frame.pc == 25 && p.vm.stack.len() == base + 4);
-        assert(ext_equal(p.vm.stack.take(base), start.stack.drop_last()));
-        assert(a.slots[0] == p.vm.stack[base] && a.slots[1] == p.vm.stack[base+1]);
-        assert(a.slots[2] == p.vm.stack[base+2] && a.slots[3] == p.vm.stack[base+3]);
-        assert(a.slots[5] == arg(0) && a.slots[6] == arg(0));
-        assert(ext_equal(crate::control::values(run.entry.head.slots),
-            entry_locals(src, frame[3] as int, run.stop as int, t)));
-        assert(run.entry.head.slots.len() == 7);
-        let h = &run.heap[0];
-        let r = choose |r| #[trigger] crate::procedure::issued(r) == returned(t)
-            && before.allocate_effect(h, seq![], r);
-        assert(r is Ok);
-        assert(h.words()[src as int] == before.words()[src as int]);
-        assert(token_bytes(h, src, s));
-        run.line.finish(fs, parse, line, fields, row, before, s, src, frame[3] as int,
-            run.line_visits, run.stop);
-        assert(run.entry.head.slots[1].value == frame[3]);
-        assert(run.entry.head.slots[2].value == run.stop);
-        assert(self.begin(run).heaps.last() == *h);
-        assert(self.begin(run).active.slots[0].value == src);
-        assert(self.begin(run).active.slots[3].value == 1);
-        extent(s, frame[3] as int, s.len() as int, Scan::Line);
-        assert(run.stop <= s.len());
-        assert(FieldLead::ready(self.begin(run), fields, s, frame[3] as int, run.stop as int));
         let init = self.begin(run);
         let pos = frame[3] as int;
-        extent(s, pos, run.stop as int, Scan::Content);
-        assert(h.words()[t as int]@.len() == 0);
-        assert(field_table(h,src,t,s,pos,content_limit(s,pos),0));
-        assert(FieldScan::initial(init,run,fields,s,pos,src,t));
         let end = RowPoint { active: b, heaps: run.heap, callers: self.entered.callers };
         self.scan.finish(fs,fields,init,end,run,s,pos,src,t,before);
         reveal(FieldRound::steps);
@@ -6380,6 +6522,195 @@ use crate::control::{Fault, LocalFault, local_status};
 use crate::buffer_rules::{HeapFault, HANDLE_LIMIT, MEMORY_BYTES, WORD_BYTES};
 
 impl FieldAppend {
+    // Feed the partial scan directly into the buffer checks. No PC, source
+    // range, stack height or handle on the failed field is a premise.
+    pub closed spec fn reaching_copy(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, t: u64, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int, ret: FieldReturn, lead: FieldLead, body: FieldBody) -> bool {
+        &&& field_sites(fs, parse, line, fields, row) && frame.len() == 8
+        &&& frame[0] == src && frame[3] == p && token_bytes(before,src,s) && 0 <= p <= s.len()
+        &&& run.line.steps(fs,line,before,src,p,run.line_visits,run.stop)
+        &&& run.heap.len() > 0 && run.heap[0].valid()
+        &&& run.entry.steps(fs,fields,before,&run.heap[0],t)
+        &&& ret.scanning(fs,parse,line,fields,frame,run,before,lead,body)
+    }
+
+    pub closed spec fn ticks_to_copy(s: Seq<u8>, p: int, run: FieldTrace) -> int {
+        let j = run.log.len();
+        let r = cursor_at(p,run.log,j);
+        let lo = field_at(s,p,content_limit(s,p),j).0;
+        run.word_ticks(p,j) + 83*(lo-r) + 75 + first_scan_cost(s,r)
+            + 18 + 30*(run.stop-p) + (if run.stop == s.len() { 11int } else { 23int })
+    }
+
+    pub proof fn load_status(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, t: u64, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int, ret: FieldReturn, lead: FieldLead, body: FieldBody,
+        v: Seq<ReplayState>, n: int, op: Local)
+        requires Self::reaching_copy(fs,parse,line,fields,row,frame,run,t,before,s,src,p,ret,lead,body),
+            Self::loads(fs,fields,body.heads.last(),v,n), n < 5,
+            fs[fields as int].code@[v[n].frame.pc as int].kind == Kind::Local(op),
+        ensures ({
+            let y = body.heads.last();
+            let a = y.active.vm;
+            let l = y.active.slots;
+            let args = a.stack.push(l[4]).push(l[0]).push(l[6]).push(l[1]).push(l[6]);
+            let m = v[n];
+            &&& m.frame.pc == 66+n && m.frame.base == a.stack.len()
+            &&& m.stack == args.take(a.stack.len()+n)
+            &&& m.fuel+n+Self::ticks_to_copy(s,p,run) == ret.line_call.start.fuel
+            &&& local_status(op,l.len(),m.frame.base,m.stack.len(),m.fuel) ==
+                if m.fuel == 0 { Err(LocalFault::Fuel) }
+                else if m.stack.len() >= 16384 { Err(LocalFault::Overflow) } else { Ok(()) }
+        }),
+    {
+        ret.copy_entry(fs,parse,line,fields,row,frame,run,t,before,s,src,p,lead,body);
+        let a = v[0];
+        let l = body.heads.last().active.slots;
+        let args = a.stack.push(l[4]).push(l[0]).push(l[6]).push(l[1]).push(l[6]);
+        assert(0 <= n <= 4);
+        assert(ext_equal(v[n].stack, args.take(a.stack.len()+n)));
+    }
+
+    pub proof fn length_fault(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, t: u64, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int, ret: FieldReturn, lead: FieldLead, body: FieldBody, v: Seq<ReplayState>,
+        prev: &crate::scalar_closure::ReplaySegment, next: &crate::scalar_closure::ReplaySegment,
+        post: Seq<ReplayWord>, left: usize, out: crate::procedure::NumericStatus)
+        requires Self::reaching_copy(fs,parse,line,fields,row,frame,run,t,before,s,src,p,ret,lead,body),
+            Self::loads(fs,fields,body.heads.last(),v,5), v[5].fuel < 4,
+            crate::procedure::numeric_instruction(1,prev,next,v[5].frame.base,v[5].stack,
+                post,v[5].fuel,left,out),
+        ensures ({
+            let l = body.heads.last().active.slots;
+            let args = v[0].stack.push(l[4]).push(l[0]).push(l[6]);
+            let m = v[5];
+            &&& m.frame.pc == 71 && fs[fields as int].code@[71].kind == Kind::Op(1)
+            &&& m.stack == args.push(l[1]).push(l[6])
+            &&& m.fuel+5+Self::ticks_to_copy(s,p,run) == ret.line_call.start.fuel && left == 0
+            &&& if m.fuel < 3 {
+                &&& out == (Err(DataFault::Take(Fault::Fuel)),None) && *next == *prev
+                &&& post == if m.fuel == 2 { args.push(l[1]) } else { m.stack }
+            } else {
+                &&& post == args
+                &&& if out.1.is_some() { out.0 == Err(DataFault::Output(Fault::Fuel)) }
+                    else { matches!(out.0,Err(DataFault::Host(crate::procedure::NumericFault::Seal(_))))
+                        && *next == *prev }
+            }
+        }),
+    {
+        ret.copy_entry(fs,parse,line,fields,row,frame,run,t,before,s,src,p,lead,body);
+        let l = body.heads.last().active.slots;
+        let args = v[0].stack.push(l[4]).push(l[0]).push(l[6]);
+        let m = v[5];
+        assert(m.stack == args.push(l[1]).push(l[6]));
+        crate::audit_rules::numeric_row(1);
+        if m.fuel < 3 {
+            assert(ext_equal(m.stack.take(m.stack.len() as int), m.stack));
+            assert(ext_equal(m.stack.take(m.stack.len()-1), args.push(l[1])));
+        } else {
+            assert(ext_equal(m.stack.take(m.stack.len()-2), args));
+            let r = choose |r| #[trigger] crate::procedure::numeric_completion(1,prev,next,
+                m.stack,post,m.fuel,left,r,out);
+            match r { Ok((_,None)) => { assert(false); }, _ => {} }
+        }
+    }
+
+    pub proof fn copy_field(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, t: u64, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int, ret: FieldReturn, lead: FieldLead, body: FieldBody,
+        v: Seq<ReplayState>, after: &ReplayHeap, post: Seq<ReplayWord>, left: usize,
+        out: Result<(), DataFault<BufferFault>>)
+        requires Self::reaching_copy(fs,parse,line,fields,row,frame,run,t,before,s,src,p,ret,lead,body),
+            Self::prepare(fs,fields,body.heads.last(),v),
+            buffer_transition(fs[fields as int].code@[v[6].frame.pc as int].kind, seq![],
+                &run.heap.last(), after, v[6].frame.base, v[6].stack, post, v[6].fuel, left, out),
+        ensures ({
+            let m = v[6];
+            let h = &run.heap.last();
+            let j = run.log.len();
+            let token = source_field(s,p,j);
+            let free = MEMORY_BYTES / WORD_BYTES - h.used();
+            let copied = if token.len() > free { free } else { token.len() as int };
+            let idx = h.words().len() as int;
+            &&& j < 5 && token.len() > 0 && h.words()[t as int]@.len() == j
+            &&& m.frame.pc == 72 && m.stack.last().value == token.len()
+            &&& m.fuel + 9 + Self::ticks_to_copy(s,p,run) == ret.line_call.start.fuel
+            &&& if m.fuel < 4 {
+                out == Err(DataFault::Take(Fault::Fuel)) && left == 0 && *after == *h
+            } else if idx > HANDLE_LIMIT {
+                out == Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles))) && *after == *h
+            } else {
+                &&& after.words().len() == idx+1 && after.used() == h.used()+copied
+                &&& after.words()[t as int] == h.words()[t as int]
+                &&& after.words()[idx]@.len() == copied
+                &&& forall |k:int| 0 <= k < copied ==> #[trigger] after.words()[idx]@[k] == token[k] as u64
+                &&& out == if token.len() > free { Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells))) }
+                    else if m.fuel == 4 { Err(DataFault::Output(Fault::Fuel)) } else { Ok(()) }
+            }
+        }),
+    {
+        ret.copy_entry(fs,parse,line,fields,row,frame,run,t,before,s,src,p,lead,body);
+        let y = body.heads.last();
+        let h = &run.heap.last();
+        let j = run.log.len();
+        let lo = y.active.slots[6].value as int;
+        let hi = y.active.slots[1].value as int;
+        Self::slice_result(fs,parse,line,fields,row,y,v,after,post,left,out);
+        if v[6].fuel >= 4 && h.words().len() <= HANDLE_LIMIT {
+            let idx = h.words().len() as int;
+            let free = MEMORY_BYTES / WORD_BYTES - h.used();
+            let end = if hi-lo > free { lo+free } else { hi };
+            assert(h.added(after,h.words()[src as int]@.subrange(lo,end)));
+            assert forall |k:int| 0 <= k < end-lo implies
+                #[trigger] after.words()[idx]@[k] == source_field(s,p,j)[k] as u64 by {
+                assert(after.words()[idx]@[k] == h.words()[src as int]@[lo+k]);
+                assert(source_field(s,p,j)[k] == s[lo+k]);
+            }
+        }
+    }
+
+    pub proof fn insert_field(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, t: u64, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int, ret: FieldReturn, lead: FieldLead, body: FieldBody,
+        v: Seq<ReplayState>, copy: &ReplayHeap, after: &ReplayHeap,
+        post: Seq<ReplayWord>, left: usize, out: Result<(), DataFault<BufferFault>>)
+        requires Self::reaching_copy(fs,parse,line,fields,row,frame,run,t,before,s,src,p,ret,lead,body),
+            Self::sliced(fs,fields,body.heads.last(),v,copy),
+            buffer_transition(fs[fields as int].code@[v[7].frame.pc as int].kind, seq![],
+                copy, after, v[7].frame.base, v[7].stack, post, v[7].fuel, left, out),
+        ensures ({
+            let m = v[7];
+            let h = &run.heap.last();
+            let j = run.log.len();
+            let token = h.words().len() as u64;
+            &&& j < 5 && h.words()[t as int]@.len() == j
+            &&& m.frame.pc == 73 && m.fuel + 14 + Self::ticks_to_copy(s,p,run) == ret.line_call.start.fuel
+            &&& token_bytes(copy,token,source_field(s,p,j))
+            &&& copy.words()[t as int] == h.words()[t as int]
+            &&& out.is_err() ==> *after == *copy
+            &&& if m.fuel < 3 {
+                out == Err(DataFault::Take(Fault::Fuel)) && left == 0
+            } else if copy.used() >= MEMORY_BYTES / WORD_BYTES {
+                out == Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))
+            } else {
+                &&& out == Ok(()) && left + 17 + Self::ticks_to_copy(s,p,run) == ret.line_call.start.fuel
+                &&& post == ret.line_call.start.stack
+                &&& after.words()[t as int]@ == h.words()[t as int]@.push(token)
+                &&& after.words()[token as int] == copy.words()[token as int]
+            }
+        }),
+    {
+        ret.copy_entry(fs,parse,line,fields,row,frame,run,t,before,s,src,p,lead,body);
+        Self::copy_field(fs,parse,line,fields,row,frame,run,t,before,s,src,p,ret,lead,body,
+            v,copy,v[7].stack,v[7].fuel,Ok(()));
+        Self::push_result(fs,parse,line,fields,row,body.heads.last(),v,copy,after,post,left,out);
+        let h = &run.heap.last();
+        let idx = h.words().len() as int;
+        assert(t < idx && copy.handle(t as usize));
+        assert(token_bytes(copy,idx as u64,source_field(s,p,run.log.len())));
+    }
+
     /// The slice at PC 72 checks its arguments before allocating. A cells
     /// failure retains the copied prefix, and an output failure retains
     /// the complete allocation even though the handle never reaches PC 73.

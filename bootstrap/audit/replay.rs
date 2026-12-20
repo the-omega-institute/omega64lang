@@ -1010,6 +1010,74 @@ mod call_regressions {
     }
 
     #[test]
+    fn front_partial_field_keeps_the_committed_prefix_and_first_fault() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let fields = front_id(&fs, "fn fields_of ");
+        // PC 17 starts line_end. A final token can stop on EOF, LF or '#'.
+        for (tail, lf, close) in [("", 13, 11), ("\nnext", 13, 23), ("#x\n", 15, 23)] {
+            let text = format!("z\nA BC D E FG{tail}");
+            let mut ticks = 18 + 30 * (lf - 2) + close;
+            let mut cursor = 2;
+            let mut committed = vec![vec![], text.bytes().map(u64::from).collect(), vec![]];
+            for (lo, hi) in [(2, 3), (4, 6), (7, 8), (9, 10), (11, 13)] {
+                let token: Vec<u64> = text[lo..hi].bytes().map(u64::from).collect();
+                ticks += 83 * (lo - cursor) + 75 + 3 + 86 * (hi - lo)
+                    + if hi == lf { 7 } else { 78 };
+                for extra in 0..=17 {
+                    let mut vm = interpreter(&fs, ticks + extra);
+                    vm.bytes = COMPILER.as_bytes();
+                    let mut slots = [Word::default(); 64];
+                    slots[0] = vm.allocate(text.as_bytes()).unwrap();
+                    slots[3] = literal(2);
+                    let caller = literal(42);
+                    let mut stack = vec![caller];
+                    let frame = ReplayFrame { pc: 17, depth: 2, base: 1 };
+                    let err = vm.function(parse, &mut slots, frame, &mut stack).unwrap_err();
+                    let pc = match extra {
+                        0..=4 => 66 + extra,
+                        5..=8 => 71,
+                        9..=13 => 72,
+                        14..=16 => 73,
+                        _ => 74,
+                    };
+                    let pos = fs[fields].code[pc].pos;
+                    assert_eq!(err, format!("fn {fields}, source byte {pos}: tick limit exceeded"),
+                        "{text:?} at {lo}, {extra} ticks");
+                    assert_eq!((vm.stats.ticks, vm.fuel), (ticks + extra, 0));
+                    assert_eq!(slots[5].value, lf as u64);
+                    assert_eq!(stack[0], caller);
+                    let height = match extra {
+                        0..=5 => 1 + extra,
+                        6..=8 => 12 - extra,
+                        9..=10 => 5,
+                        11..=13 => 15 - extra,
+                        14..=15 => 3,
+                        _ => 18 - extra,
+                    };
+                    assert_eq!(stack.len(), height, "{lo}, {extra} ticks");
+                    if (9..=10).contains(&extra) {
+                        assert_eq!(stack[4].value, token.len() as u64);
+                        assert!(stack[4].origin.is_some());
+                    }
+                    let mut expected = committed.clone();
+                    // Four ticks at Slice copy the bytes but cannot return the handle.
+                    if extra >= 13 { expected.push(token.clone()); }
+                    if extra == 17 { expected[2].push(committed.len() as u64); }
+                    assert_eq!(vm.heap.buffers(), expected, "{lo}, {extra} ticks");
+                    let used = expected.iter().map(Vec::len).sum::<usize>();
+                    assert_eq!(vm.heap.counters(), (used, used, used));
+                }
+                let handle = committed.len() as u64;
+                committed.push(token);
+                committed[2].push(handle);
+                cursor = hi;
+                ticks += 17 + 11;
+            }
+        }
+    }
+
+    #[test]
     fn front_fields_entry_keeps_stop_and_charges_each_argument_once() {
         use omega64lang_core::front_guard::check_fields;
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
