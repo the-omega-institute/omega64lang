@@ -2149,6 +2149,7 @@ proof fn same_range(s: Seq<u8>, p: int, cursor: int, lf: int, end: int, start: i
 
 spec fn table_sites(c: Seq<Instruction>) -> bool {
     &&& c[0].kind == Kind::Op(12) && c[2].kind == Kind::Loop
+    &&& c[83].kind == Kind::Local(Local::Get(4)) && c[84].kind == Kind::Finish
     &&& forall |l: Seq<u64>, t: u64| l.len() == 7 ==> #[trigger] write(c, 1, l, t, l.update(4, t))
     &&& forall |l: Seq<u64>, h: &ReplayHeap, n: u64|
         l.len() == 7 && l[4] <= usize::MAX && h.handle(l[4] as usize)
@@ -2312,7 +2313,8 @@ pub proof fn source_fields(
     requires field_sites(fs, parse, line, fields, row),
         front_execution(fs, line, fields, s, p, src, t, before, run),
         frame.len() == 8, frame[0] == src, frame[3] == p,
-    ensures t == before.words().len(), scan_cost(s, p, before, run), ({
+    ensures t == before.words().len(), scan_cost(s, p, before, run),
+        run.exit_slots().len() == 7, run.exit_slots()[4] == t, ({
         let h = run.heap.last();
         &&& run.log.len() <= 5 && h.valid() && t <= usize::MAX && h.handle(t as usize)
         &&& h.words()[t as int]@.len() == run.log.len()
@@ -2360,7 +2362,7 @@ pub proof fn source_fields(
 pub proof fn source_operand(
     fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize, frame: Seq<u64>,
     s: Seq<u8>, p: int, src: u64, t: u64, before: &ReplayHeap, run: FieldTrace,
-    gate: TableBranch, entry: RowEntry, trace: RowTrace, w: Writers,
+    returned_table: FieldReturn, gate: TableBranch, entry: RowEntry, trace: RowTrace, w: Writers,
     bytes: Seq<u8>, h: &ReplayHeap, l: Seq<u64>, token: u64,
     number: usize, start: usize, outputs: Seq<u64>, views: Seq<Layout>,
 )
@@ -2369,7 +2371,8 @@ pub proof fn source_operand(
         frame.len() == 8, frame[0] == src, frame[3] == p,
         l.len() == 24, l[0] == t, l[9] < 3, l[10] == l[9]+1, l[10] < run.log.len(),
         w.row == row, frame[2] <= usize::MAX, before.handle(frame[2] as usize),
-        gate.observed(fs, parse, bytes, frame, t, run), gate.slots == entry.slots,
+        returned_table.observed(fs, parse, fields, frame, run, gate.store, gate.old),
+        gate.steps(fs, parse, bytes, run), gate.slots == entry.slots,
         entry.loads(fs, parse, row, trace.points[0].active),
         step_result::<()>(fs, parse as int, gate.test, entry.states[0], Ok(ReplayProgress::Moved)),
         trace.replay(fs, w, gate.heap, bytes),
@@ -2387,10 +2390,13 @@ pub proof fn source_operand(
     ensures operand_path(fs, row, number, start, h, l, token,
         source_field(s, p, l[10] as nat), outputs, views),
         trace.points[0].active.vm.fuel + 16 == gate.store.fuel,
+        trace.points[0].active.vm.fuel + 17 == returned_table.load.vm.fuel,
+        trace.points[0].active.vm.stack == returned_table.entered.active.vm.stack,
         trace.points[0].active.vm.stack == gate.store.stack.drop_last(),
 {
     source_fields(fs, parse, line, fields, row, frame, s, p, src, t, before, run);
     assert(fs[parse as int].code@.len() <= usize::MAX);
+    returned_table.resume_table(fs, parse, line, fields, row, frame, run, t, gate.store, gate.old);
     gate.decide::<()>(fs, parse, line, fields, row, frame, s, p, src, t, before, run,
         bytes, entry.states[0], Ok(ReplayProgress::Moved));
     assert(entry.states[0].frame.pc == 30);
@@ -2579,6 +2585,10 @@ pub struct FieldTrace {
 }
 
 impl FieldTrace {
+    pub open spec fn exit_slots(self) -> Seq<u64> {
+        if self.tail is Some { self.tail.unwrap().1 } else { self.log.last() }
+    }
+
     spec fn frame(self, p: int, src: u64, lf: int, t: u64, j: int) -> Seq<u64> {
         if j == 0 { entry_locals(src, p, lf, t) } else { self.log[j-1] }
     }
@@ -2820,6 +2830,7 @@ proof fn close_scan(fs: Seq<Function>, id: usize, s: Seq<u8>, p: int, src: u64,
         run.stop == line_limit(s, p),
         prefix_ok(fs[id as int].code@, s, p, src, t, before, run, run.log.len()),
     ensures run.finish() <= line_limit(s, p),
+        run.exit_slots().len() == 7, run.exit_slots()[4] == t,
         run.finish() >= cursor_at(p, run.log, run.log.len()),
         run.outer_visits() == run.finish()-p-run.bytes(run.log.len())+run.log.len()
             + if run.log.len() < 5 { 1int } else { 0int },
@@ -2843,6 +2854,8 @@ proof fn close_scan(fs: Seq<Function>, id: usize, s: Seq<u8>, p: int, src: u64,
         assert forall |j:int| cursor <= j < run.finish() implies
             j < lf && (#[trigger] s[j]) != 35 && separator(s, j)
         by { assert(!walk_stop(s, j, lf, false)); }
+    } else {
+        assert(recorded(c, s, p, src, t, run, n-1));
     }
 }
 
@@ -3919,10 +3932,15 @@ impl TableBranch {
     pub open spec fn observed(self, fs: Seq<Function>, parse: usize, bytes: Seq<u8>,
         frame: Seq<u64>, t: u64, run: FieldTrace) -> bool {
         let a = self.store;
-        let m = self.measure;
-        let r = self.ready;
         &&& a.frame.pc == 26 && a.stack.len() == a.frame.base + 1 && a.stack.last().value == t
         &&& crate::control::values(self.old) == frame.update(5, run.stop)
+        &&& self.steps(fs, parse, bytes, run)
+    }
+
+    pub open spec fn steps(self, fs: Seq<Function>, parse: usize, bytes: Seq<u8>, run: FieldTrace) -> bool {
+        let a = self.store;
+        let m = self.measure;
+        let r = self.ready;
         &&& parse_local(fs, parse, a, self.read, self.old, self.slots)
         &&& parse_local(fs, parse, self.read, m, self.slots, self.slots)
         &&& buffer_transition(fs[parse as int].code@[m.frame.pc as int].kind,
@@ -4009,6 +4027,185 @@ impl TableBranch {
         assert(self.test.stack.last().value == run.log.len());
         assert(self.test.stack.drop_last() == self.store.stack.drop_last());
         assert((source_field(s, p, 0).len() > 0) == (run.log.len() > 0));
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The scan body supplies the preserved caller prefix and the values of
+/// the scanner's last locals. The return word itself comes from Get(4).
+pub struct FieldReturn {
+    pub caller: RowPoint,
+    pub entered: RowPoint,
+    pub load: RowFrame,
+    pub exit: RowPoint,
+    pub resumed: RowPoint,
+}
+
+impl FieldReturn {
+    pub open spec fn observed(self, fs: Seq<Function>, parse: usize, fields: usize,
+        frame: Seq<u64>, run: FieldTrace, store: ReplayState, old: Seq<ReplayWord>) -> bool {
+        let p = self.caller.active;
+        let a = self.entered.active;
+        let b = self.load;
+        let c = self.exit.active;
+        let args = p.vm.stack;
+        let base = p.vm.frame.base as int;
+        &&& p.id == parse && p.vm.frame.pc == 25
+        &&& args.len() == base + 4
+        &&& args[base].value == frame[0] && args[base+1].value == frame[3]
+        &&& args[base+2].value == run.stop && args[base+3].value == 1
+        &&& crate::control::values(p.slots) == frame.update(5, run.stop)
+        &&& self.caller.call(fs, self.entered) && a.id == fields
+        &&& b.id == fields && b.vm.frame.pc == 83 && b.vm.stack == a.vm.stack
+        &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+        &&& b.vm.fuel <= a.vm.fuel && crate::control::values(b.slots) == run.exit_slots()
+        &&& self.exit.callers == self.entered.callers && self.exit.heaps == run.heap
+        &&& c.id == fields && parse_local(fs, fields, b.vm, c.vm, b.slots, c.slots)
+        &&& self.exit.resume(fs, self.resumed)
+        &&& self.resumed.active.vm == store && self.resumed.active.slots == old
+    }
+
+    pub proof fn resume_table(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, t: u64, store: ReplayState, old: Seq<ReplayWord>)
+        requires field_sites(fs, parse, line, fields, row), frame.len() == 8,
+            run.exit_slots().len() == 7, run.exit_slots()[4] == t,
+            self.observed(fs, parse, fields, frame, run, store, old),
+        ensures store.frame.pc == 26, store.stack.len() == store.frame.base + 1,
+            store.stack.last().value == t, store.stack == self.entered.active.vm.stack.push(self.load.slots[4]),
+            crate::control::values(old) == frame.update(5, run.stop),
+            store.fuel + 1 == self.load.vm.fuel, self.exit.active.vm.frame.pc == 84,
+            self.resumed.callers == self.caller.callers, old == self.caller.active.slots,
+            ({
+                let a = self.entered.active;
+                &&& a.slots[0].value == frame[0] && a.slots[1].value == frame[3]
+                &&& a.slots[2].value == run.stop && a.slots[3].value == 1
+                &&& a.vm.fuel + 4 == self.caller.active.vm.fuel
+                &&& a.vm.stack == self.caller.active.vm.stack.take(store.frame.base as int)
+            }),
+    {
+        let p = self.caller.active;
+        let a = self.entered.active;
+        let b = self.load;
+        let c = self.exit.active;
+        assert(dispatch(fs[parse as int].code@, frame, run.stop, t, false, line, fields, row));
+        assert(a.vm.frame.base == p.vm.frame.base);
+        assert(self.exit.callers.last() == p);
+        assert(self.exit.callers.drop_last() == self.caller.callers);
+        assert(crate::control::values(b.slots)[4] == b.slots[4].value);
+        assert(c.vm.stack == b.vm.stack.push(b.slots[4]));
+        assert(c.vm.frame.pc == 84);
+        assert(store.stack == c.vm.stack);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+use crate::procedure::{BufferFault, DataFault};
+use crate::control::{Fault, LocalFault, local_status};
+
+impl TableBranch {
+    /// Local failures leave the saved words alone. Successful locals use
+    /// the same dispatch as the full path. The last host call may fail
+    /// before reading the handle, or after reading it but before output.
+    pub open spec fn attempt(self, fs: Seq<Function>, parse: usize, bytes: Seq<u8>, run: FieldTrace,
+        status: Result<(), DataFault<BufferFault>>, end: ReplayState, kept: Seq<ReplayWord>) -> bool {
+        let a = self.store;
+        let b = self.read;
+        let m = self.measure;
+        let c = fs[parse as int].code@;
+        let first = c[a.frame.pc as int].kind;
+        let set = match first {
+            Kind::Local(op) => local_status(op, self.old.len(), a.frame.base, a.stack.len(), a.fuel),
+            _ => Err(LocalFault::Slot),
+        };
+        &&& first is Local
+        &&& if set.is_err() {
+            &&& status == Err(DataFault::Local(set.unwrap_err()))
+            &&& kept == self.old && self.heap == run.heap.last()
+            &&& end.frame == a.frame && end.stack == a.stack
+            &&& end.fuel + (if a.fuel > 0 { 1int } else { 0int }) == a.fuel
+        } else {
+            let second = c[b.frame.pc as int].kind;
+            let get = match second {
+                Kind::Local(op) => local_status(op, self.slots.len(), b.frame.base, b.stack.len(), b.fuel),
+                _ => Err(LocalFault::Slot),
+            };
+            &&& parse_local(fs, parse, a, b, self.old, self.slots)
+            &&& kept == self.slots && second is Local
+            &&& if get.is_err() {
+                &&& status == Err(DataFault::Local(get.unwrap_err()))
+                &&& self.heap == run.heap.last()
+                &&& end.frame == b.frame && end.stack == b.stack
+                &&& end.fuel + (if b.fuel > 0 { 1int } else { 0int }) == b.fuel
+            } else {
+                &&& parse_local(fs, parse, b, m, self.slots, self.slots)
+                &&& end.frame == m.frame
+                &&& buffer_transition(c[m.frame.pc as int].kind, bytes, &run.heap.last(), &self.heap,
+                    m.frame.base, m.stack, end.stack, m.fuel, end.fuel, status)
+            }
+        }
+    }
+
+    pub proof fn early_fuel(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, s: Seq<u8>, p: int, src: u64, t: u64,
+        before: &ReplayHeap, run: FieldTrace, bytes: Seq<u8>, ret: FieldReturn,
+        status: Result<(), DataFault<BufferFault>>, end: ReplayState, kept: Seq<ReplayWord>)
+        requires field_sites(fs, parse, line, fields, row),
+            front_execution(fs, line, fields, s, p, src, t, before, run),
+            frame.len() == 8, frame[0] == src, frame[3] == p,
+            ret.observed(fs, parse, fields, frame, run, self.store, self.old),
+            self.store.stack.len() <= 16384, self.store.fuel < 5,
+            self.attempt(fs, parse, bytes, run, status, end, kept),
+        ensures end.fuel == 0, self.heap == run.heap.last(), ({
+            let a = self.store;
+            let f = a.fuel;
+            &&& end.frame.base == a.frame.base && end.frame.depth == a.frame.depth
+            &&& end.frame.pc == if f == 0 { 26usize } else if f == 1 { 27 } else { 28 }
+            &&& status == if f < 2 { Err(DataFault::Local(LocalFault::Fuel)) }
+                else if f < 4 { Err(DataFault::Take(Fault::Fuel)) }
+                else { Err(DataFault::Output(Fault::Fuel)) }
+            &&& kept == if f == 0 { self.old } else { self.old.update(6, a.stack.last()) }
+            &&& end.stack == if f == 1 || f == 4 { a.stack.drop_last() } else { a.stack }
+        }),
+    {
+        let a = self.store;
+        let b = self.read;
+        let m = self.measure;
+        source_fields(fs, parse, line, fields, row, frame, s, p, src, t, before, run);
+        ret.resume_table(fs, parse, line, fields, row, frame, run, t, a, self.old);
+        assert(dispatch(fs[parse as int].code@, frame, run.stop, t, false, line, fields, row));
+        assert(crate::control::values(self.old).len() == self.old.len());
+        assert(frame.update(5, run.stop).len() == 8);
+        assert(self.old.len() == 8);
+        if a.fuel > 0 {
+            assert(b.frame.pc == 27);
+            assert(b.stack == a.stack.drop_last());
+            assert(self.slots == self.old.update(6, a.stack.last()));
+            if a.fuel > 1 {
+                assert(m.frame.pc == 28);
+                assert(m.stack == a.stack);
+                let h = &run.heap.last();
+                let k = Kind::Op(13);
+                crate::audit_rules::buffer_rows();
+                buffer_arity(k);
+                if m.fuel < 2 {
+                    assert(!crate::procedure::can_invoke(k, PRIMITIVES@, h.words().len() as usize,
+                        m.frame.base, m.stack, m.fuel));
+                    assert(ext_equal(m.stack.take(m.stack.len() as int), a.stack));
+                } else {
+                    let r = choose |r| #[trigger] buffer_completion(k, bytes, h, &self.heap,
+                        m.stack, end.stack, m.fuel, end.fuel, r, status);
+                    let args = m.stack.subrange(m.stack.len()-1, m.stack.len() as int);
+                    assert(args[0].value == t);
+                    assert(buffer_effect(k, bytes, h, &self.heap, args, r));
+                    assert(r == returned(run.log.len() as u64));
+                    assert(ext_equal(m.stack.take(m.stack.len()-1), a.stack.drop_last()));
+                }
+            }
+        }
     }
 }
 }

@@ -987,22 +987,27 @@ mod call_regressions {
             let mut stack = vec![caller, src, literal(0), literal(text.len() as u64), literal(1)];
             vm.call(parse, fields, ROOT_FRAME, &mut stack, |e| e).unwrap();
             let table = stack[1];
-            let mut slots = [Word::default(); 64];
-            slots[0] = src;
             let frame = ReplayFrame { pc: 26, depth: 2, base: 1 };
-            let mut fail_at = |fuel, pc: usize, data: &mut Vec<Word>| {
+            let mut fail_at = |fuel, pc: usize| {
+                let mut slots = [Word::default(); 64];
+                slots[0] = src;
+                let mut data = stack.clone();
                 let before = vm.stats.ticks;
                 vm.fuel = fuel;
-                let err = vm.function(parse, &mut slots, frame, data).unwrap_err();
+                let err = vm.function(parse, &mut slots, frame, &mut data).unwrap_err();
                 assert_eq!(err, format!("fn {parse}, source byte {}: tick limit exceeded", code[pc].pos));
                 assert_eq!((vm.stats.ticks - before, vm.fuel), (fuel, 0));
+                assert_eq!(slots[6], if fuel == 0 { Word::default() } else { table });
+                data
             };
-            let mut at_if = stack.clone();
-            fail_at(5, 29, &mut at_if);
+            assert_eq!(fail_at(0, 26), [caller, table]);
+            assert_eq!(fail_at(1, 27), [caller]);
+            assert_eq!(fail_at(2, 28), [caller, table]);
+            assert_eq!(fail_at(3, 28), [caller, table]);
+            assert_eq!(fail_at(4, 28), [caller]);
+            let mut at_if = fail_at(5, 29);
             assert_eq!(at_if, [caller, literal(n)], "{text:?}");
-            fail_at(6, if n == 0 { 38 } else { 30 }, &mut stack);
-            assert_eq!(slots[6], table);
-            assert_eq!(stack, [caller]);
+            assert_eq!(fail_at(6, if n == 0 { 38 } else { 30 }), [caller]);
 
             let mut failed = ReplayFrame { pc: 29, ..frame };
             let mut left = 1;
