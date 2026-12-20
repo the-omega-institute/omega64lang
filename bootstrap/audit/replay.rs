@@ -883,9 +883,9 @@ mod call_regressions {
         let digits = front_id(&fs, "fn sel_digits ");
         let tables = front_id(&fs, "fn sel_column_tables ");
         assert!(check_column_math(&fs,tables));
-        for pc in [45,60,71,89,100,117] {
+        for pc in [45,60,71,89,100,104,105,117] {
             let old = std::mem::replace(&mut fs[tables].code[pc].kind,Kind::Local(Local::Push(0)));
-            assert!(!check_column_math(&fs,tables));
+            assert!(!check_column_math(&fs,tables), "column table accepted changed PC {pc}");
             fs[tables].code[pc].kind = old;
         }
         assert!(check_column_buffers(&fs,parent));
