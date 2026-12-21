@@ -20683,8 +20683,10 @@ proof fn top_real(a:u64,b:u64,c:u64,ha:u64,hb:u64,hc:u64)
     let ra = pow2((63-ha) as nat) as int;
     let rb = pow2((63-hb) as nat) as int;
     let rc = pow2((63-hc) as nat) as int;
-    assert(z*(a*ra) == m*(b*rb) + c*rc) by(nonlinear_arith)
-        requires z*ra == rc,l*rb == rc,m == q*l,a as int == q*b+c;
+    assert(z*(a*ra) == a*(z*ra)) by(nonlinear_arith);
+    assert((q*l)*(b*rb) == (q*b)*(l*rb)) by(nonlinear_arith);
+    assert((q*b+c)*rc == (q*b)*rc + c*rc) by(nonlinear_arith);
+    assert(z*(a*ra) == m*(b*rb) + c*rc);
     top_multiplier(head11(a,ha),head11(b,hb),head11(c,hc),z,m,
         high_scale(a,ha),high_scale(b,hb),high_scale(c,hc));
 }
