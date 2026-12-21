@@ -16223,6 +16223,67 @@ const SLOTS_ONES: [Kind;59] = {
     ]
 };
 
+const SLOTS_SINGLE: [Kind;104] = {
+    use Kind::{Local as L,Op,Call,If,Else,Loop,Break,End,Return};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(10)),L(Get(10)),L(Push(1)),Op(1),Op(7),Call(0),If(909),
+        L(Get(10)),L(Push(52224)),Op(7),If(819),L(Get(2)),L(Set(11)),Else(824),
+        L(Get(2)),L(Push(18446744073709551615)),Op(9),L(Set(11)),End(None),L(Get(10)),L(Push(61440)),
+        Op(7),Call(0),If(832),L(Push(18446744073709551615)),L(Set(18)),End(None),L(Get(10)),
+        L(Push(38400)),Op(7),Call(0),If(840),L(Push(18446744073709551615)),L(Set(12)),End(None),
+        L(Get(10)),L(Push(36864)),Op(7),If(874),Loop,L(Get(13)),L(Get(17)),
+        Op(11),If(851),Break(873),End(None),L(Get(13)),L(Get(5)),Op(4),
+        L(Set(6)),L(Get(6)),L(Get(11)),Op(7),L(Get(6)),L(Get(2)),Op(1),
+        Op(7),If(868),L(Get(0)),L(Get(10)),Op(8),Return,End(None),
+        L(Get(13)),L(Push(1)),Op(6),L(Set(13)),End(Some(844)),Else(908),Loop,
+        L(Get(13)),L(Get(17)),Op(11),If(881),Break(907),End(None),L(Get(13)),
+        L(Get(5)),Op(4),L(Set(6)),L(Get(6)),L(Get(18)),Op(9),L(Get(11)),
+        Op(7),L(Get(6)),L(Get(2)),Op(1),L(Get(12)),Op(9),Op(7),
+        If(902),L(Get(0)),L(Get(10)),Op(8),Return,End(None),L(Get(13)),
+        L(Push(1)),Op(6),L(Set(13)),End(Some(874)),End(None),Else(974),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn single_op(p:int,neg:usize) -> Kind {
+    if p == 810 || p == 827 || p == 835 {Kind::Call(neg)}
+    else {SLOTS_SINGLE@[p-805]}
+}
+
+spec fn slots_single_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    &&& id < fs.len() && fs[id as int].code@.len() > 909
+    &&& forall |p:int| 805 <= p < 909 ==> (#[trigger] fs[id as int].code@[p]).kind == single_op(p,neg)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> slots_single_code(fs@,id,neg),
+))]
+fn check_slots_single(fs:&[Function],id:usize,neg:usize) -> bool {
+    if id >= fs.len() || fs[id].code.len() <= 909 {return false;}
+    let c = &fs[id].code;
+    let mut p = 805usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 805 <= p <= 909, c.len() > 909, c@ == fs@[id as int].code@,
+            forall |i:int| 805 <= i < p ==> (#[trigger] c@[i]).kind == single_op(i,neg),
+        decreases 909-p,
+    ))]
+    while p < 909 {
+        let op = if matches!(p,810|827|835) {Kind::Call(neg)} else {SLOTS_SINGLE[p-805]};
+        if !match op {
+            Kind::Loop => matches!(c[p].kind,Kind::Loop),
+            Kind::Break(dst) => matches!(c[p].kind,Kind::Break(other) if other == dst),
+            Kind::End(Some(dst)) => matches!(c[p].kind,Kind::End(Some(other)) if other == dst),
+            Kind::Return => matches!(c[p].kind,Kind::Return),
+            _ => same_div_op(c[p].kind,op),
+        } {return false;}
+        p += 1;
+    }
+    true
+}
+
 const SLOTS_PROBE: [Kind;161] = {
     use Kind::{Local as L,Op,Call,If,Else,End,Return};
     use Local::{Get,Set,Push};
@@ -16494,6 +16555,7 @@ spec fn ones_op(p:int,neg:usize,used:usize) -> Kind {
 pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
     &&& slots_early_code(fs,id,neg,used)
     &&& slots_top_code(fs,id,neg) && slots_band_code(fs,id,neg) && slots_probe_code(fs,id,neg)
+    &&& slots_single_code(fs,id,neg)
     &&& fs[id as int].code@[390].kind == Kind::Return
     &&& forall |p:int| 392 <= p < 501 ==> (#[trigger] fs[id as int].code@[p]).kind == shifted_op(p,neg)
     &&& forall |p:int| 331 <= p < 390 ==> (#[trigger] fs[id as int].code@[p]).kind == ones_op(p,neg,used)
@@ -16505,7 +16567,8 @@ pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usiz
 ))]
 pub fn check_slots_ones(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
     if !check_slots_early(fs,id,neg,used) || !check_slots_top(fs,id,neg)
-        || !check_slots_band(fs,id,neg) || !check_slots_probe(fs,id,neg) { return false; }
+        || !check_slots_band(fs,id,neg) || !check_slots_probe(fs,id,neg)
+        || !check_slots_single(fs,id,neg) { return false; }
     let c = &fs[id].code;
     let mut p = 331usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -22271,6 +22334,7 @@ spec fn short_ready(l:Seq<ReplayWord>,slot:u64) -> bool {
     &&& l[5].value == if b >> 63 == 0 { b << 1 } else { u64::MAX }
     &&& trial_seen(a,b,0,slot) ==> slot_set(l[0].value,slot)
     &&& zero_covered(l[0].value,a,b,slot)
+    &&& l[12].value == 0 && l[18].value == 0
 }
 
 // A single run shifted up from bit zero. Borrowing trial ones above c
@@ -24924,6 +24988,383 @@ impl SlotsOnesTrace {
         let m = z[719].active.slots;
         assert(short_ready(m,slot));
         self.probe_finish(r,fs,id,neg,slot);
+    }
+}
+
+// A one-hot missing mask chooses one restoring column. The divisor
+// bit chooses the mask polarity. Difference parity chooses the flip.
+spec fn single_mask(x:u64,b:u64) -> u64 {
+    if x & 52224u64 != 0 {b} else {b ^ u64::MAX}
+}
+
+spec fn single_hits(x:u64,n:u64,b:u64) -> u64 {
+    let mask = single_mask(x,b);
+    let digit = if x & 61440u64 == 0 {u64::MAX} else {0u64};
+    let flip = if x & 38400u64 == 0 {u64::MAX} else {0u64};
+    let d = n.wrapping_sub(b);
+    if x & 36864u64 != 0 {n & mask & d} else {(n ^ digit) & mask & (d ^ flip)}
+}
+
+proof fn single_match(a:u64,b:u64,k:u64,x:u64,slot:u64)
+    requires b > 0,k < 64,8 <= slot < 16,x & x.wrapping_sub(1) == 0,slot_set(x,slot),
+    ensures (single_hits(x,crate::division_proof::trial_word(a,b,k),b) != 0) == trial_seen(a,b,k,slot),
+{
+    use crate::division_proof::{trial_group,trial_hits,trial_word};
+    let p = a >> k;
+    let n = trial_word(a,b,k);
+    let g = if slot==8 || slot==10 {8u64} else if slot==9 || slot==11 {9u64}
+            else if slot==12 || slot==14 {12u64} else {13u64};
+    assert(p >> 0 == p) by(bit_vector);
+    clock_final_partition(0,p,b,true,slot,g);
+    clock_final_exact(0,p,b,true,slot);
+    let m = trial_group(n,b,g);
+    assert(x == 1u64 << slot && 0u64 & (1u64 << slot) == 0) by(bit_vector)
+        requires 8 <= slot < 16,x & x.wrapping_sub(1) == 0,slot_set(x,slot);
+    assert((single_hits(x,n,b) != 0) == trial_hits(m,b,g,slot)) by(bit_vector)
+        requires x == 1u64 << slot,8 <= slot < 16,m == trial_group(n,b,g),
+            g == if slot==8 || slot==10 {8u64} else if slot==9 || slot==11 {9u64}
+            else if slot==12 || slot==14 {12u64} else {13u64};
+}
+
+spec fn single_config(l:Seq<ReplayWord>,fast:bool) -> bool {
+    let x = l[10].value;
+    &&& fast == (x & 36864u64 != 0)
+    &&& l[11].value == single_mask(x,l[2].value)
+    &&& l[18].value == if x & 61440u64 == 0 {u64::MAX} else {0u64}
+    &&& l[12].value == if x & 38400u64 == 0 {u64::MAX} else {0u64}
+}
+
+impl SumPart {
+    proof fn single_op(self,fs:Seq<Function>,id:usize,neg:usize,p:int)
+        requires slots_single_code(fs,id,neg),self.edge(fs,id,p),
+            self.at[p].active.vm.frame.pc == p,805 <= p < 909,p != 810,p != 827,p != 835,
+        ensures self.executed(fs,id,p,SLOTS_SINGLE@[p-805]),
+    {
+        assert(fs[id as int].code@[p].kind == single_op(p,neg));
+        self.execute(fs,id,p,SLOTS_SINGLE@[p-805]);
+    }
+}
+
+// The last visit either takes the stopping branch or returns a
+// match. Every other visit must execute the right shift and back edge.
+pub struct SingleScan {
+    pub code: SumPart,
+    pub few: NegCall,
+    pub digit: NegCall,
+    pub flip: NegCall,
+    pub visits: Seq<SumPart>,
+    pub after: RowPoint,
+}
+
+impl SingleScan {
+    spec fn fast(self) -> bool { self.code.trial_start_taken(843) }
+
+    #[verifier::opaque]
+    spec fn setup_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& z.len() > 909 && c.steps(fs,id,805,810)
+        &&& self.few.caller == z[810] && self.few.steps(fs,neg) && self.few.next == z[811]
+        &&& c.trial_start_if(fs,id,811,909)
+        &&& c.trial_start_taken(811) ==> {
+            &&& c.steps(fs,id,812,815) && c.trial_start_if(fs,id,815,819)
+            &&& if c.trial_start_taken(815) {
+                c.steps(fs,id,816,818) && string_dispatch(fs,id,z[818],z[824])
+            } else {c.steps(fs,id,819,823) && string_dispatch(fs,id,z[823],z[824])}
+            &&& c.steps(fs,id,824,827)
+            &&& self.digit.caller == z[827] && self.digit.steps(fs,neg) && self.digit.next == z[828]
+            &&& c.trial_start_if(fs,id,828,832)
+            &&& c.trial_start_taken(828) ==> c.steps(fs,id,829,831) && string_dispatch(fs,id,z[831],z[832])
+            &&& c.steps(fs,id,832,835)
+            &&& self.flip.caller == z[835] && self.flip.steps(fs,neg) && self.flip.next == z[836]
+            &&& c.trial_start_if(fs,id,836,840)
+            &&& c.trial_start_taken(836) ==> c.steps(fs,id,837,839) && string_dispatch(fs,id,z[839],z[840])
+            &&& c.steps(fs,id,840,843) && c.trial_start_if(fs,id,843,874)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn divisor_mask(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_single_code(fs,id,neg),neg_code(fs,neg),self.setup_steps(fs,id,neg),
+            self.code.at[805].active.vm.frame.pc == 805,self.code.at[805].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[805].active;
+            let l = v.slots;
+            let x = l[10].value;
+            let take = self.code.trial_start_taken(811);
+            let w = self.code.at[if take {824int} else {909int}].active;
+            &&& take == (x & x.wrapping_sub(1) == 0)
+            &&& w.vm.stack == v.vm.stack && w.vm.frame.pc == if take {824int} else {909int}
+            &&& if take {w.slots == l.update(11,w.slots[11])
+                && w.slots[11].value == single_mask(x,l[2].value)} else {w.slots == l}
+        }),
+    {
+        reveal(SingleScan::setup_steps);
+        let c = self.code;
+        let z = c.at;
+        let s = z[805].active.vm.stack;
+        let code = fs[id as int].code@;
+        c.single_op(fs,id,neg,805);
+        c.single_op(fs,id,neg,806);
+        c.single_op(fs,id,neg,807);
+        c.single_op(fs,id,neg,808);
+        c.single_op(fs,id,neg,809);
+        self.few.advance(fs,neg);
+        assert(code[811].kind == Kind::If(909));
+        assert(ext_equal(z[811].active.vm.stack.drop_last(),s));
+        if !c.trial_start_taken(811) {return;}
+        c.single_op(fs,id,neg,812);
+        c.single_op(fs,id,neg,813);
+        c.single_op(fs,id,neg,814);
+        assert(code[815].kind == Kind::If(819));
+        assert(ext_equal(z[815].active.vm.stack.drop_last(),s));
+        if c.trial_start_taken(815) {
+            c.single_op(fs,id,neg,816);
+            c.single_op(fs,id,neg,817);
+            assert(code[818].kind == Kind::Else(824));
+            assert(ext_equal(z[818].active.vm.stack,s));
+        } else {
+            c.single_op(fs,id,neg,819);
+            c.single_op(fs,id,neg,820);
+            c.single_op(fs,id,neg,821);
+            c.single_op(fs,id,neg,822);
+            assert(code[823].kind == Kind::End(None));
+            assert(ext_equal(z[823].active.vm.stack,s));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn polarity(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_single_code(fs,id,neg),neg_code(fs,neg),self.setup_steps(fs,id,neg),
+            self.code.trial_start_taken(811),self.code.at[824].active.vm.frame.pc == 824,
+            ({let l = self.code.at[824].active.slots;
+                l.len() == 19 && l[12].value == 0 && l[18].value == 0
+                    && l[11].value == single_mask(l[10].value,l[2].value)}),
+        ensures ({
+            let v = self.code.at[824].active;
+            let p = if self.fast() {844int} else {874int};
+            let w = self.code.at[p].active;
+            &&& w.vm.stack == v.vm.stack && w.vm.frame.pc == p
+            &&& w.slots == v.slots.update(12,w.slots[12]).update(18,w.slots[18])
+            &&& single_config(w.slots,self.fast())
+        }),
+    {
+        reveal(SingleScan::setup_steps);
+        let c = self.code;
+        let z = c.at;
+        let s = z[824].active.vm.stack;
+        let code = fs[id as int].code@;
+        c.single_op(fs,id,neg,824);
+        c.single_op(fs,id,neg,825);
+        c.single_op(fs,id,neg,826);
+        self.digit.advance(fs,neg);
+        assert(code[828].kind == Kind::If(832));
+        assert(ext_equal(z[828].active.vm.stack.drop_last(),s));
+        if c.trial_start_taken(828) {
+            c.single_op(fs,id,neg,829);
+            c.single_op(fs,id,neg,830);
+            assert(code[831].kind == Kind::End(None));
+            assert(ext_equal(z[831].active.vm.stack,s));
+        }
+        c.single_op(fs,id,neg,832);
+        c.single_op(fs,id,neg,833);
+        c.single_op(fs,id,neg,834);
+        self.flip.advance(fs,neg);
+        assert(code[836].kind == Kind::If(840));
+        assert(ext_equal(z[836].active.vm.stack.drop_last(),s));
+        if c.trial_start_taken(836) {
+            c.single_op(fs,id,neg,837);
+            c.single_op(fs,id,neg,838);
+            assert(code[839].kind == Kind::End(None));
+            assert(ext_equal(z[839].active.vm.stack,s));
+        }
+        c.single_op(fs,id,neg,840);
+        c.single_op(fs,id,neg,841);
+        c.single_op(fs,id,neg,842);
+        assert(code[843].kind == Kind::If(874));
+        assert(ext_equal(z[843].active.vm.stack.drop_last(),s));
+        let m = z[if self.fast() {844int} else {874int}].active.slots;
+        assert(ext_equal(m,z[824].active.slots.update(12,m[12]).update(18,m[18])));
+    }
+}
+
+
+// A visit starts at Loop and ends at the next Loop, a return,
+// or the common continuation after the two nested conditionals.
+impl SumPart {
+    #[verifier::opaque]
+    spec fn single_steps(self,fs:Seq<Function>,id:usize,fast:bool,end:RowPoint,last:bool,hit:bool) -> bool {
+        let z = self.at;
+        let p = if fast {844int} else {874int};
+        let q = if fast {862int} else {896int};
+        &&& z.len() > 908
+        &&& string_dispatch(fs,id,z[p],z[p+1])
+        &&& self.steps(fs,id,p+1,p+4) && self.trial_start_if(fs,id,p+4,p+7)
+        &&& if self.trial_start_taken(p+4) {
+            &&& last && !hit
+            &&& string_dispatch(fs,id,z[p+5],z[q+11])
+            &&& string_dispatch(fs,id,z[q+11],z[908]) && string_dispatch(fs,id,z[908],end)
+        } else {
+            &&& self.steps(fs,id,p+7,q) && self.trial_start_if(fs,id,q,q+6)
+            &&& if self.trial_start_taken(q) {
+                &&& last && hit && self.steps(fs,id,q+1,q+4) && z[q+4] == end
+            } else {
+                &&& !last && self.steps(fs,id,q+6,q+10) && string_dispatch(fs,id,z[q+10],end)
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn single_guard(self,fs:Seq<Function>,id:usize,neg:usize,fast:bool,end:RowPoint,last:bool,hit:bool)
+        requires slots_single_code(fs,id,neg),self.single_steps(fs,id,fast,end,last,hit),
+            ({let p = if fast {844int} else {874int};
+                self.at[p].active.vm.frame.pc == p && self.at[p].active.slots.len() == 19}),
+        ensures ({
+            let p = if fast {844int} else {874int};
+            let v = self.at[p].active;
+            let l = v.slots;
+            let done = self.trial_start_taken(p+4);
+            let w = if done {end.active} else {self.at[p+7].active};
+            &&& done == (l[13].value < l[17].value)
+            &&& w.slots == l && w.vm.stack == v.vm.stack
+            &&& w.vm.frame.pc == if done {974int} else {p+7}
+        }),
+    {
+        reveal(SumPart::single_steps);
+        let c = self;
+        let p = if fast {844int} else {874int};
+        let code = fs[id as int].code@;
+        assert(code[p].kind == Kind::Loop);
+        c.single_op(fs,id,neg,p+1);
+        c.single_op(fs,id,neg,p+2);
+        c.single_op(fs,id,neg,p+3);
+        assert(code[p+4].kind == Kind::If((p+7) as usize));
+        assert(ext_equal(c.at[p+4].active.vm.stack.drop_last(),c.at[p].active.vm.stack));
+        if c.trial_start_taken(p+4) {
+            let q = if fast {873int} else {907int};
+            assert(code[p+5].kind == Kind::Break(q as usize));
+            assert(code[q].kind == if fast {Kind::Else(908)} else {Kind::End(None)});
+            assert(code[908].kind == Kind::Else(974));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn single_plain(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_single_code(fs,id,neg),self.steps(fs,id,851,862),
+            self.at[851].active.vm.frame.pc == 851,self.at[851].active.slots.len() == 19,
+            single_config(self.at[851].active.slots,true),
+        ensures ({
+            let v = self.at[851].active;
+            let l = v.slots;
+            let w = self.at[862].active;
+            let n = (l[13].value % l[5].value) as u64;
+            &&& w.vm.frame.pc == 862 && w.vm.stack.drop_last() == v.vm.stack
+            &&& w.slots == l.update(6,w.slots[6])
+            &&& w.vm.stack.last().value == single_hits(l[10].value,n,l[2].value)
+        }),
+    {
+        let c = self;
+        let s = c.at[851].active.vm.stack;
+        c.single_op(fs,id,neg,851);
+        c.single_op(fs,id,neg,852);
+        c.single_op(fs,id,neg,853);
+        c.single_op(fs,id,neg,854);
+        assert(ext_equal(c.at[855].active.vm.stack,s));
+        c.single_op(fs,id,neg,855);
+        c.single_op(fs,id,neg,856);
+        c.single_op(fs,id,neg,857);
+        c.single_op(fs,id,neg,858);
+        c.single_op(fs,id,neg,859);
+        c.single_op(fs,id,neg,860);
+        c.single_op(fs,id,neg,861);
+        assert(ext_equal(c.at[862].active.vm.stack.drop_last(),s));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn single_flipped(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_single_code(fs,id,neg),self.steps(fs,id,881,896),
+            self.at[881].active.vm.frame.pc == 881,self.at[881].active.slots.len() == 19,
+            single_config(self.at[881].active.slots,false),
+        ensures ({
+            let v = self.at[881].active;
+            let l = v.slots;
+            let w = self.at[896].active;
+            let n = (l[13].value % l[5].value) as u64;
+            &&& w.vm.frame.pc == 896 && w.vm.stack.drop_last() == v.vm.stack
+            &&& w.slots == l.update(6,w.slots[6])
+            &&& w.vm.stack.last().value == single_hits(l[10].value,n,l[2].value)
+        }),
+    {
+        let c = self;
+        let s = c.at[881].active.vm.stack;
+        c.single_op(fs,id,neg,881);
+        c.single_op(fs,id,neg,882);
+        c.single_op(fs,id,neg,883);
+        c.single_op(fs,id,neg,884);
+        assert(ext_equal(c.at[885].active.vm.stack,s));
+        c.single_op(fs,id,neg,885);
+        c.single_op(fs,id,neg,886);
+        c.single_op(fs,id,neg,887);
+        c.single_op(fs,id,neg,888);
+        c.single_op(fs,id,neg,889);
+        c.single_op(fs,id,neg,890);
+        c.single_op(fs,id,neg,891);
+        c.single_op(fs,id,neg,892);
+        c.single_op(fs,id,neg,893);
+        c.single_op(fs,id,neg,894);
+        c.single_op(fs,id,neg,895);
+        assert(ext_equal(c.at[896].active.vm.stack.drop_last(),s));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn single_advance(self,fs:Seq<Function>,id:usize,neg:usize,fast:bool,end:RowPoint,last:bool,hit:bool)
+        requires slots_single_code(fs,id,neg),self.single_steps(fs,id,fast,end,last,hit),
+            ({let p = if fast {844int} else {874int};
+                let v = self.at[p].active;
+                v.vm.frame.pc == p && v.slots.len() == 19 && single_config(v.slots,fast)}),
+        ensures ({
+            let p = if fast {844int} else {874int};
+            let v = self.at[p].active;
+            let l = v.slots;
+            let m = end.active.slots;
+            let n = (l[13].value % l[5].value) as u64;
+            let found = l[13].value >= l[17].value && single_hits(l[10].value,n,l[2].value) != 0;
+            &&& last == (l[13].value < l[17].value || found)
+            &&& last ==> hit == found
+            &&& if last && hit {
+                end.active.vm.stack.last().value == l[0].value | l[10].value
+            } else {
+                &&& end.active.vm.stack == v.vm.stack
+                &&& if last {m == l && end.active.vm.frame.pc == 974} else {
+                    &&& end.active.vm.frame.pc == p
+                    &&& m == l.update(6,m[6]).update(13,m[13]) && m[13].value == l[13].value >> 1
+                }
+            }
+        }),
+    {
+        reveal(SumPart::single_steps);
+        let c = self;
+        let p = if fast {844int} else {874int};
+        let q = if fast {862int} else {896int};
+        let code = fs[id as int].code@;
+        let s = c.at[p].active.vm.stack;
+        self.single_guard(fs,id,neg,fast,end,last,hit);
+        if c.trial_start_taken(p+4) {return;}
+        if fast {c.single_plain(fs,id,neg);} else {c.single_flipped(fs,id,neg);}
+        assert(code[q].kind == Kind::If((q+6) as usize));
+        if c.trial_start_taken(q) {
+            c.single_op(fs,id,neg,q+1);
+            c.single_op(fs,id,neg,q+2);
+            c.single_op(fs,id,neg,q+3);
+            assert(code[q+4].kind == Kind::Return);
+        } else {
+            c.single_op(fs,id,neg,q+6);
+            c.single_op(fs,id,neg,q+7);
+            c.single_op(fs,id,neg,q+8);
+            c.single_op(fs,id,neg,q+9);
+            assert(ext_equal(c.at[q+10].active.vm.stack,s));
+            assert(code[q+10].kind == Kind::End(Some(p as usize)));
+        }
     }
 }
 
