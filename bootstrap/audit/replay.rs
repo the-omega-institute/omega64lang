@@ -1988,6 +1988,52 @@ mod call_regressions {
     }
 
     #[test]
+    fn wide_last_slot_detects_every_near_distance_and_the_long_boundary() {
+        use omega64lang_core::{control::Local,front_guard::check_trial_dispatch};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let trial=front_id(&fs,"fn clock_trials ");
+        let small=front_id(&fs,"fn clock_slots ");
+        let hard=front_id(&fs,"fn clock_hard ");
+        let tail=front_id(&fs,"fn clock_111 ");
+        let check=|fs:&[Function]| check_trial_dispatch(fs,trial,small,hard);
+        let run=|fs:&[Function],a:u64,b:u64| {
+            let mut vm=interpreter(fs,29240);
+            let mut slots=[Word::default();64];
+            slots[..3].copy_from_slice(&[literal(0x7f00),literal(a),literal(b)]);
+            let mut stack=vec![literal(42)];
+            vm.function(hard,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            stack[1].value
+        };
+        let reference=|a:u64,b:u64| (1..64).fold(0x7f00,|s,k| s|scalar_final(a>>k,b,true).1);
+        assert!(check(&fs));
+        // At bit j, the divisor has two ones d places apart. A lower
+        // trial one just outside the gap excludes longer runs ending at j.
+        for j in [15,16,31,32,47,48,61,62] {
+            for d in 1..=7 {
+                let x=1u64<<j;
+                let b=x|(x>>d);
+                for p in [x,x|(x>>(d+1)),x|(x>>d),2*x-1] {
+                    assert_eq!(run(&fs,2*p,b),reference(2*p,b),"p={p} b={b}");
+                }
+            }
+        }
+        let mut missed=Vec::new();
+        for (pc,a,b,v) in (1..=6).map(|d| (27+23*(d-1),65536+(32768>>d),32768+(32768>>d),0))
+            .chain([(154,65536,33024,0),(164,131070,32768,32768)]) {
+            let f=tail;
+            let want=reference(a,b);
+            assert_eq!(run(&fs,a,b),want);
+            let old=std::mem::replace(&mut fs[f].code[pc].kind,Kind::Local(Local::Push(v)));
+            let bad=run(&fs,a,b);
+            assert_ne!(bad,want,"{f} pc {pc}, {a}/{b}");
+            if check(&fs) {missed.push((pc,a,b,want,bad));}
+            fs[f].code[pc].kind=old;
+        }
+        assert!(missed.is_empty(),"undetected {missed:?}");
+    }
+
+    #[test]
     fn last_slot_uses_reduced_prefixes_before_packed_fields() {
         use omega64lang_core::{control::Local,front_guard::check_trial_dispatch};
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
