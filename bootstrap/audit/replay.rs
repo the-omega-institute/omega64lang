@@ -2063,6 +2063,9 @@ mod call_regressions {
             for a in (1..=128).chain([b,b.saturating_mul(4),1<<63,u64::MAX]) {
                 let flags=(1..64).fold(0,|m,k| m|scalar_final(a>>k,b,false).1);
                 for seed in [0x4f00,0x5f00,0x6f00,0xcf00,0xdf00] {
+                    // For a=1 the only prefix equal to one is the final trial.
+                    // It has already been recorded when clock_hard is called.
+                    let seed=if a==1 {seed|scalar_final(a,b,false).1} else {seed};
                     let good=seed|flags;
                     assert_eq!(run_hard_slot(&fs,hard,seed,a,b),good,"{seed:x} {a}/{b}");
                     cases.push((seed,a,b,good));
