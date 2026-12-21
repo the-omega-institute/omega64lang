@@ -13557,6 +13557,154 @@ impl SumLoop {
     }
 }
 
+/// The caller has already pushed the six arguments. A successful return
+/// replaces them with zero, preserving the suspended stack and frame.
+pub struct SumDigitCall {
+    pub caller: RowPoint,
+    pub body: SumLoop,
+    pub finish: RowPoint,
+    pub resumed: RowPoint,
+}
+
+impl SumDigitCall {
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let a = self.caller.active;
+        &&& a.id < fs.len() && a.vm.frame.pc < fs[a.id as int].code@.len()
+        &&& self.caller.call(fs,self.body.at(0)) && self.body.at(0).active.id == id
+        &&& self.body.digit_steps(fs,id)
+        &&& string_local(fs,id,self.body.exit,self.finish)
+        &&& self.finish.resume(fs,self.resumed)
+    }
+
+    pub open spec fn arguments(self,dst:u64,t:u64,a:u64,b:u64,c:u64,n:nat) -> bool {
+        let s = self.caller.active.vm.stack;
+        let m = s.len()-6;
+        &&& s.len() >= 6 && self.caller.heaps.len() > 0
+        &&& s[m].value == dst && s[m+1].value == t && s[m+2].value == a
+        &&& s[m+3].value == b && s[m+4].value == c && s[m+5].value == 2*n
+    }
+
+    pub open spec fn returned(self,n:nat) -> bool {
+        let a = self.caller.active;
+        let b = self.resumed.active;
+        let s = a.vm.stack;
+        &&& self.body.visits.len() == n && self.resumed.heaps.len() > 0
+        &&& self.resumed.callers == self.caller.callers && b.id == a.id && b.slots == a.slots
+        &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+        &&& b.vm.frame.pc == a.vm.frame.pc+1 && b.vm.fuel+80*n+15 == a.vm.fuel
+        &&& b.vm.stack == s.take(s.len()-6).push(ReplayWord { value: 0, origin: None })
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn read(self,fs:Seq<Function>,id:usize,dst:u64,t:u64,a:u64,b:u64,c:u64,n:nat)
+        requires digit_code(fs,id), self.steps(fs,id), self.arguments(dst,t,a,b,c,n),
+            n <= 32, cat_ready(&self.caller.heaps.last(),dst,t,sum_keys(a,b,c,n)),
+        ensures self.returned(n), cat_prefix(&self.caller.heaps.last(),
+            &self.resumed.heaps.last(),dst,t,sum_keys(a,b,c,n),n),
+    {
+        reveal(SumDigitCall::steps);
+        let p = self.caller;
+        let v = self.body.at(0);
+        let l = v.active.slots;
+        let s = p.active.vm.stack;
+        let m = s.len()-6;
+        assert(v.active.vm.frame.base == m && l.len() == 7);
+        assert(l[0] == s[m] && l[1] == s[m+1] && l[2] == s[m+2]);
+        assert(l[3] == s[m+3] && l[4] == s[m+4] && l[5] == s[m+5] && l[6] == arg(0));
+        assert(self.body.digit_entry(id,n));
+        self.body.digit_exit(fs,id,n);
+        let e = self.body.exit;
+        let r = self.finish;
+        assert(e.active.kind(fs) == Kind::Local(Local::Push(0)));
+        assert(r.active.vm.frame.pc == 40 && r.active.vm.stack == s.take(m).push(arg(0)));
+        assert(r.callers.last() == p.active && r.callers.drop_last() == p.callers);
+    }
+}
+
+proof fn sum_size(a:u64,b:u64,c:u64,n:nat)
+    ensures sum_text(a,b,c,n).len() == 18*n,
+    decreases n,
+{
+    if n > 0 {
+        sum_size(a,b,c,(n-1) as nat);
+        let i = sum_cell(a,b,c,(n-1) as u64);
+        assert(column_witness(i).len() == 18);
+    }
+}
+
+// Retaining the producer's table and pair strings allows the target to
+// accumulate unrelated text and the heap to grow before the read.
+proof fn keep_digit_input(h:ReplayHeap,z:ReplayHeap,dst:u64,t:u64,keys:Seq<u64>,n:nat)
+    requires cat_ready(&h,dst,t,keys), n <= keys.len(), z.valid(),
+        retains(&h,&z,t,h.words().len()),
+        forall |i:int| 0 <= i < keys.len() ==> t < h.words()[t as int]@[(#[trigger] keys[i]) as int],
+    ensures cat_ready(&z,dst,t,keys), cat_words(&h,t,keys,n) == cat_words(&z,t,keys,n),
+    decreases n,
+{
+    assert(z.words()[t as int] == h.words()[t as int]);
+    if n > 0 {
+        keep_digit_input(h,z,dst,t,keys,(n-1) as nat);
+        let src = h.words()[t as int]@[keys[n-1] as int];
+        assert(t < src < h.words().len());
+        assert(z.words()[src as int] == h.words()[src as int]);
+    }
+}
+
+impl ColumnCall {
+    /// Compose the column and pair producers with an actual sum_digits
+    /// call. The separate padding read in clock_board is outside this call.
+    pub proof fn read_sum_output(self, fs:Seq<Function>, parent:usize, id:usize, bytes:Seq<u8>,
+        log:Seq<ColumnEffect>, extra:usize, tail:SumSuffix, a:u64, b:u64, c:u64, n:nat,
+        reader:usize, d:SumDigitCall)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
+            self.buffers.start.active.slots.len() == 36,
+            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
+            sum_code(fs,extra), tail.steps(fs,extra), sum_start(tail.start(),extra,56),
+            n <= 32, ({
+                let h = self.next.heaps.last();
+                let l = self.next.active.slots;
+                let x = extended_heap(h,log,log.len());
+                &&& extensions(h,bytes,l[25].value,log)
+                &&& forall |j:int| 0 <= j < log.len() ==> (#[trigger] log[j]).out.is_ok()
+                &&& x == tail.start().heaps.last() && tail.start().active.slots[0] == l[25]
+                &&& x.words()[l[25].value as int]@.len() == 48
+                &&& x.words()[l[26].value as int]@.len() == 42
+            }),
+            digit_code(fs,reader), d.steps(fs,reader), ({
+                let l = self.next.active.slots;
+                let h = tail.exit().heaps.last();
+                let z = d.caller.heaps.last();
+                &&& d.arguments(l[23].value,l[25].value,a,b,c,n)
+                &&& z.valid() && retains(&h,&z,l[25].value,h.words().len())
+            }),
+        ensures d.returned(n), ({
+            let h = d.caller.heaps.last();
+            let z = d.resumed.heaps.last();
+            let dst = self.next.active.slots[23].value as usize;
+            &&& h.edited(&z,dst,h.words()[dst as int]@ + sum_text(a,b,c,2*n))
+            &&& h.grew(&z,36int*n)
+        }),
+    {
+        self.sum_output(fs,parent,id,bytes,log,extra,tail,a,b,c,n);
+        let h = tail.exit().heaps.last();
+        let z = d.caller.heaps.last();
+        let t = self.next.active.slots[25].value;
+        let dst = self.next.active.slots[23].value;
+        let keys = sum_keys(a,b,c,n);
+        pair_text(h,t,a,b,c,n,n);
+        assert forall |i:int| 0 <= i < keys.len() implies
+            t < h.words()[t as int]@[(#[trigger] keys[i]) as int] by {
+            let k = keys[i] as int;
+            assert(48 <= k < 112);
+            assert(h.words()[t as int]@[k] == tail.start().heaps.last().words().len()+k-48);
+        }
+        keep_digit_input(h,z,dst,t,keys,n);
+        d.read(fs,reader,dst,t,a,b,c,n);
+        sum_size(a,b,c,2*n);
+    }
+}
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,

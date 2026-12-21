@@ -957,7 +957,9 @@ mod call_regressions {
                                      ("fn sum_word ",1u64<<63,u64::MAX,0x5555_aaaa_5555_aaaa,64)]
             .into_iter().chain(packed) {
             let mut stack = vec![goal,sums,literal(a),literal(b),literal(c),literal(width as u64)];
+            let before = vm.stats.ticks;
             vm.call(front_id(&fs,caller),front_id(&fs,"fn sum_digits "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            assert_eq!(vm.stats.ticks-before,40*width as usize+15);
             assert_eq!(stack,[literal(0)]);
             let mut want = String::from("G");
             for i in 0..width { want.push_str(&digit(a,b,c,i)); }
