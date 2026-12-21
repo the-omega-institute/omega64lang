@@ -14893,7 +14893,7 @@ spec fn guard_item(h:&ReplayHeap,u:u64,k:u64,kind:Kind,s:Seq<ReplayWord>,base:us
         }
 }
 
-spec fn guard_six(h:&ReplayHeap,u:u64,kind:Kind,s:Seq<ReplayWord>,base:usize) -> bool {
+pub closed spec fn guard_six(h:&ReplayHeap,u:u64,kind:Kind,s:Seq<ReplayWord>,base:usize) -> bool {
     &&& guard_item(h,u,24,kind,s,base) && guard_item(h,u,26,kind,s,base)
     &&& guard_item(h,u,28,kind,s,base) && guard_item(h,u,30,kind,s,base)
     &&& guard_item(h,u,40,kind,s,base) && guard_item(h,u,41,kind,s,base)
