@@ -26946,6 +26946,16 @@ spec fn mixed_ready(s:u64,b:u64) -> bool {
         (b >> 63 != 0 && b & 3u64 == 1 && !slot_set(used_bits(0,1,b,1u64.wrapping_sub(b),8),9))
 }
 
+} // verus!
+
+#[cfg(verus_keep_ghost)]
+pub use mixed_prefix::MixedScan;
+
+#[cfg(verus_keep_ghost)]
+mod mixed_prefix {
+use super::*;
+
+verus! {
 spec fn mixed_head(s:u64,p:u64,b:u64) -> u64 {
     if b >> 63 != 0 && b & 3u64 == 1 && (p | (p >> 1)) != 9223372036854775807u64 {
         s | 512u64
@@ -27626,7 +27636,7 @@ impl MixedScan {
 
 impl SingleScan {
     #[verifier::opaque]
-    spec fn mixed_steps(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch) -> bool {
+    pub(super) closed spec fn mixed_steps(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch) -> bool {
         let c = self.code;
         let z = c.at;
         let m = self.mixed;
@@ -27643,7 +27653,7 @@ impl SingleScan {
     }
 
     #[verifier::spinoff_prover]
-    proof fn mixed_call(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch,slot:u64)
+    pub(super) proof fn mixed_call(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch,slot:u64)
         requires mixed_code(fs,id,neg),slots_top_code(fs,id,neg),neg_code(fs,neg),
             self.mixed_steps(fs,id,neg,r),8 <= slot < 16,
             self.code.at[916].active.vm.frame.pc == 916,self.code.at[916].active.slots.len() == 19,
@@ -27684,6 +27694,7 @@ impl SingleScan {
     }
 }
 
+} // verus!
 }
 
 #[cfg(verus_keep_ghost)]
