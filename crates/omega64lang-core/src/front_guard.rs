@@ -23215,7 +23215,8 @@ impl SlotsOnesTrace {
             let l = v.slots;
             let w = self.code.at[515].active;
             let top = l[2].value ^ l[4].value;
-            &&& w.vm.frame.pc == 515 && w.vm.stack.drop_last() == v.vm.stack
+            &&& w.vm.frame.pc == 515 && w.vm.stack.len() == v.vm.stack.len()+1
+            &&& w.vm.stack == v.vm.stack.push(w.vm.stack.last())
             &&& w.slots == l.update(17,l[4]).update(14,w.slots[14])
             &&& w.slots[14].value == top
             &&& w.vm.stack.last().value == ((l[4].value == 1) as u64) & (((top < 2) as u64 == 0) as u64)
@@ -23238,7 +23239,9 @@ impl SlotsOnesTrace {
         self.top_op(fs,id,neg,512);
         self.large.advance(fs,neg);
         self.top_op(fs,id,neg,514);
-        assert(ext_equal(z[515].active.vm.stack.drop_last(),z[501].active.vm.stack));
+        let w = z[515].active.vm.stack;
+        assert(w.len() == z[501].active.vm.stack.len()+1);
+        assert(ext_equal(w,z[501].active.vm.stack.push(w.last())));
         assert(ext_equal(z[515].active.slots,l.update(17,l[4]).update(14,z[515].active.slots[14])));
     }
 
@@ -23274,6 +23277,7 @@ impl SlotsOnesTrace {
         self.top_op(fs,id,neg,518);
         self.top_op(fs,id,neg,519);
         self.power.advance(fs,neg);
+        assert(ext_equal(z[521].active.vm.stack.drop_last(),z[515].active.vm.stack));
         self.top_op(fs,id,neg,521);
         let val = z[522].active.vm.stack.last().value;
         assert((val != 0) == top_special(b) && (top_special(b) ==> low == 1)) by(bit_vector)
