@@ -1479,6 +1479,53 @@ mod call_regressions {
     }
 
     #[test]
+    fn last_short_pair_uses_the_whole_chain_for_the_preset() {
+        use omega64lang_core::control::Local;
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_slots ");
+        let neg=front_id(&fs,"fn not ");
+        let check=|fs:&[Function]| omega64lang_core::front_guard::check_slots_late(fs,id,neg);
+        assert!(check(&fs));
+        let pair=|a:u64,b:u64| (0..64).fold(0,|mask,k| mask|scalar_final(a>>k,b,true).1);
+        let run=|fs:&[Function],a:u64,b:u64,seed:u64| {
+            let mut vm=interpreter(fs,29240);
+            let mut slots=[Word::default();64];
+            slots[..4].copy_from_slice(&[literal(seed),literal(a),literal(b),literal(2)]);
+            let mut stack=vec![literal(42)];
+            vm.function(id,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            assert_eq!(slots[5].value,2*b);
+            stack[1].value
+        };
+        // With x < y = x + b the three pairs are (x,y), (y,x), (x,b).
+        let x=u64::MAX-40;
+        assert_eq!(x%5,0);
+        assert_eq!(pair(x,5)&2048,0);
+        assert_ne!(pair(x,x+5)&2048,0);
+        for b in [5u64,6,7,9,10,14,17,33,257,65537,1<<60|1,(1<<61)-2] {
+            let max_q=(u64::MAX-b)/b;
+            for q in [2,3,max_q] {
+                let a=q*b;
+                let y=a+b;
+                let all=pair(a,y)|pair(y,a)|pair(a,b);
+                let seed=pair(a,y)|pair(y,a)|scalar_final(a,b,true).1;
+                assert_eq!(run(&fs,a,b,seed),all,"{a}/{b}");
+                assert_eq!(run(&fs,a,b,0xff00),0xff00);
+            }
+        }
+        // A wrong bit in either preset can fabricate a witness.
+        for (pc,b,mask) in [(202,5,20224|32768),(211,6,4096|32768)] {
+            let seed=scalar_final(2*b,b,true).1;
+            let before=run(&fs,2*b,b,seed);
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(mask)));
+            assert!(!check(&fs));
+            assert_eq!(before&32768,0);
+            assert_eq!(run(&fs,2*b,b,seed),before|32768);
+            fs[id].code[pc].kind=old;
+        }
+    }
+
+    #[test]
     fn three_dispatch_preserves_last_trial_and_rejects_filled_seed() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
