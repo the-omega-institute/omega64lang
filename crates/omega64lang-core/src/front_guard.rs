@@ -12362,40 +12362,40 @@ impl SumPart {
         &&& forall |p:int| lo <= p < hi ==> #[trigger] self.edge(fs,id,p)
     }
 
-    proof fn op(self, fs: Seq<Function>, id: usize, i: int)
-        requires sum_code(fs,id), 0 <= i < 64, self.edge(fs,id,sum_pc(i)),
-            self.at[sum_pc(i)].active.vm.frame.pc == sum_pc(i),
-        ensures ({
-            let p = sum_pc(i);
-            let a = self.at[p];
-            let b = self.at[p+1];
-            let x = a.active.vm;
-            let y = b.active.vm;
-            let l = a.active.slots;
-            let m = b.active.slots;
-            &&& a.active.id == id && b.active.id == id && a.active.kind(fs) == SUM_OPS@[i]
-            &&& match SUM_OPS@[i] {
-                Kind::Local(op) => string_local(fs,id,a,b)
-                    && y.frame.pc == p+1 && y.frame.base == x.frame.base && y.frame.depth == x.frame.depth
-                    && y.fuel+1 == x.fuel && y.stack == crate::control::local_stack(op,x.stack,l)
-                    && m == crate::control::local_slots(op,x.stack,l),
-                Kind::Op(n) => if n < 12 {
-                    &&& a.heaps == b.heaps && a.callers == b.callers && l == m
-                    &&& y.frame.pc == p+1 && y.frame.base == x.frame.base && y.frame.depth == x.frame.depth
-                    &&& y.fuel+4 == x.fuel && y.stack == x.stack.drop_last().drop_last().push(y.stack.last())
-                    &&& crate::audit_rules::word_result(n,x.stack[x.stack.len()-2].value,
-                        x.stack.last().value,y.stack.last().value)
-                } else { a.moved(fs,seq![],b,self.ready[p]) },
-                _ => false,
-            }
-        }),
+    spec fn executed(self,fs:Seq<Function>,id:usize,p:int,kind:Kind) -> bool {
+        let a = self.at[p];
+        let b = self.at[p+1];
+        let x = a.active.vm;
+        let y = b.active.vm;
+        let l = a.active.slots;
+        let m = b.active.slots;
+        &&& a.active.id == id && b.active.id == id && a.active.kind(fs) == kind
+        &&& match kind {
+            Kind::Local(op) => string_local(fs,id,a,b)
+                && y.frame.pc == p+1 && y.frame.base == x.frame.base && y.frame.depth == x.frame.depth
+                && y.fuel+1 == x.fuel && y.stack == crate::control::local_stack(op,x.stack,l)
+                && m == crate::control::local_slots(op,x.stack,l),
+            Kind::Op(n) => if n < 12 {
+                &&& a.heaps == b.heaps && a.callers == b.callers && l == m
+                &&& y.frame.pc == p+1 && y.frame.base == x.frame.base && y.frame.depth == x.frame.depth
+                &&& y.fuel+4 == x.fuel && y.stack == x.stack.drop_last().drop_last().push(y.stack.last())
+                &&& crate::audit_rules::word_result(n,x.stack[x.stack.len()-2].value,
+                    x.stack.last().value,y.stack.last().value)
+            } else { a.moved(fs,seq![],b,self.ready[p]) },
+            _ => false,
+        }
+    }
+
+    proof fn execute(self,fs:Seq<Function>,id:usize,p:int,kind:Kind)
+        requires id < fs.len(), 0 <= p < fs[id as int].code@.len(),
+            self.edge(fs,id,p), self.at[p].active.vm.frame.pc == p,
+            fs[id as int].code@[p].kind == kind,
+        ensures self.executed(fs,id,p,kind),
     {
         reveal(SumPart::edge);
-        assert(fs[id as int].code@[sum_pc(i)].kind == SUM_OPS@[i]);
-        let p = sum_pc(i);
         let a = self.at[p].active.vm;
         let b = self.at[p+1].active.vm;
-        if let Kind::Op(n) = SUM_OPS@[i] {
+        if let Kind::Op(n) = kind {
             if n < 12 {
                 reveal(blank_op);
                 crate::audit_rules::numeric_row(n);
@@ -12403,6 +12403,14 @@ impl SumPart {
                 assert(ext_equal(a.stack.drop_last().drop_last(),a.stack.take(a.stack.len()-2)));
             }
         }
+    }
+
+    proof fn op(self, fs: Seq<Function>, id: usize, i: int)
+        requires sum_code(fs,id), 0 <= i < 64, self.edge(fs,id,sum_pc(i)),
+            self.at[sum_pc(i)].active.vm.frame.pc == sum_pc(i),
+        ensures self.executed(fs,id,sum_pc(i),SUM_OPS@[i]),
+    {
+        self.execute(fs,id,sum_pc(i),SUM_OPS@[i]);
     }
 }
 
@@ -13239,6 +13247,119 @@ impl ColumnCall {
         keep_built(h,x,z,t);
         pair_text(z,t,a,b,c,n,n);
         self.readers(fs,parent,id,bytes,z,sum_keys(a,b,c,n));
+    }
+}
+
+}
+
+// The sum_digits body reads two adjacent bits of each word at a time.
+// The width comes from argument 5, and the loop advances by two.
+const DIGIT_OPS: [Kind;27] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Push};
+    [
+        L(Get(0)), L(Get(1)),
+        L(Get(2)), L(Get(6)), Op(6), L(Push(3)), Op(7), L(Push(4)), Op(5),
+        L(Get(3)), L(Get(6)), Op(6), L(Push(3)), Op(7), L(Push(2)), Op(5), Op(8),
+        L(Get(4)), L(Get(6)), Op(6), L(Push(3)), Op(7), Op(8),
+        L(Push(48)), Op(0), Op(14), Op(17),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn digit_code(fs:Seq<Function>,id:usize) -> bool {
+    let f = fs[id as int];
+    let c = f.code@;
+    &&& id < fs.len() && f.args == 6 && f.slots == 7 && c.len() == 41
+    &&& c[0].kind == Kind::Loop && c[1].kind == Kind::Local(Local::Get(6))
+    &&& c[2].kind == Kind::Local(Local::Get(5)) && c[3].kind == Kind::Op(10)
+    &&& c[4].kind == Kind::If(7) && c[5].kind == Kind::Break(39) && c[6].kind == Kind::End(None)
+    &&& forall |p:int| 7 <= p < 34 ==> (#[trigger] c[p]).kind == DIGIT_OPS@[p-7]
+    &&& c[34].kind == Kind::Local(Local::Get(6)) && c[35].kind == Kind::Local(Local::Push(2))
+    &&& c[36].kind == Kind::Op(0) && c[37].kind == Kind::Local(Local::Set(6))
+    &&& c[38].kind == Kind::End(Some(0)) && c[39].kind == Kind::Local(Local::Push(0))
+    &&& c[40].kind == Kind::Finish
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> digit_code(fs@,id)))]
+pub fn check_digit_code(fs:&[Function],id:usize) -> bool {
+    use Local::{Get,Push,Set};
+    if id >= fs.len() { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    if f.args != 6 || f.slots != 7 || c.len() != 41 { return false; }
+    let mut p = 7usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 7 <= p <= 34, c.len() == 41, c@ == fs@[id as int].code@,
+            forall |i:int| 7 <= i < p ==> (#[trigger] c@[i]).kind == DIGIT_OPS@[i-7],
+        decreases 34-p,
+    ))]
+    while p < 34 {
+        if !same_div_op(c[p].kind,DIGIT_OPS[p-7]) { return false; }
+        p += 1;
+    }
+    matches!(c[0].kind,Kind::Loop) && matches!(c[1].kind,Kind::Local(Get(6)))
+        && matches!(c[2].kind,Kind::Local(Get(5))) && matches!(c[3].kind,Kind::Op(10))
+        && matches!(c[4].kind,Kind::If(7)) && matches!(c[5].kind,Kind::Break(39))
+        && matches!(c[6].kind,Kind::End(None)) && matches!(c[34].kind,Kind::Local(Get(6)))
+        && matches!(c[35].kind,Kind::Local(Push(2))) && matches!(c[36].kind,Kind::Op(0))
+        && matches!(c[37].kind,Kind::Local(Set(6))) && matches!(c[38].kind,Kind::End(Some(0)))
+        && matches!(c[39].kind,Kind::Local(Push(0))) && matches!(c[40].kind,Kind::Finish)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl DivHead {
+    proof fn digit_test(self, fs:Seq<Function>, id:usize, a:RowPoint, b:RowPoint)
+        requires digit_code(fs,id), self.steps(fs,id,a,b), sum_start(a,id,0),
+        ensures b.heaps == a.heaps, b.active.slots == a.active.slots,
+            sum_frame(a,b,if a.active.slots[6].value == a.active.slots[5].value {39int} else {7int},8),
+    {
+        let s = a.active.vm.stack;
+        let v = self.at;
+        let i = a.active.slots[6];
+        let width = a.active.slots[5];
+        assert(v[1].frame.pc == 1 && v[1].stack == s);
+        assert(v[2].frame.pc == 2 && v[2].stack == s.push(i));
+        assert(v[3].frame.pc == 3 && v[3].stack == s.push(i).push(width));
+        blank_binary(fs,id,v[3],v[4],s,i,width,10);
+        if i.value == width.value {
+            assert(v[5].frame.pc == 5 && v[5].stack == s);
+        }
+    }
+}
+
+impl DivTail {
+    proof fn digit_increment(self, fs:Seq<Function>, id:usize, a:RowPoint, b:RowPoint)
+        requires digit_code(fs,id), self.steps(fs,id,a,b), sum_start(a,id,34),
+            a.active.slots[6].value <= 62,
+        ensures b.heaps == a.heaps, sum_frame(a,b,0,7),
+            b.active.slots == a.active.slots.update(6,self.at[3].stack.last()),
+            b.active.slots[6].value == a.active.slots[6].value+2,
+    {
+        let s = a.active.vm.stack;
+        let v = self.at;
+        let i = a.active.slots[6];
+        assert(v[1].frame.pc == 35 && v[1].stack == s.push(i));
+        assert(v[2].frame.pc == 36 && v[2].stack == s.push(i).push(arg(2)));
+        reveal(blank_op);
+        crate::audit_rules::numeric_row(0);
+        blank_prefix(0,v[2],v[3]);
+        assert(ext_equal(v[2].stack.take(s.len() as int),s));
+        assert(v[3].stack.last().value == i.value+2);
+        assert(v[4].frame.pc == 38 && v[4].stack == s);
+    }
+}
+
+impl SumPart {
+    proof fn digit_op(self,fs:Seq<Function>,id:usize,p:int)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), 7 <= p < 34,
+            self.at[p].active.vm.frame.pc == p,
+        ensures self.executed(fs,id,p,DIGIT_OPS@[p-7]),
+    {
+        self.execute(fs,id,p,DIGIT_OPS@[p-7]);
     }
 }
 

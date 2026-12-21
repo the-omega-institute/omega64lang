@@ -967,6 +967,76 @@ mod call_regressions {
     }
 
     #[test]
+    fn sum_digits_reads_even_widths_and_charges_the_last_guard() {
+        use omega64lang_core::control::Local;
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs, "fn sum_digits ");
+        let parent = front_id(&fs, "fn sel_column_proofs ");
+        let checked = |fs:&[Function]| omega64lang_core::front_guard::check_digit_code(fs,id);
+        assert!(checked(&fs));
+        let run = |fs:&[Function],width:usize,budget:usize,complete:bool| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let dst = vm.allocate(b"G").unwrap();
+            let tab = [vm.allocate(&[]).unwrap(),vm.allocate(&[]).unwrap(),vm.allocate(&[]).unwrap()];
+            for name in ["fn sel_column_tables ","fn sel_logic_tables ","fn extra_tables "] {
+                let mut stack = tab.to_vec();
+                vm.call(parent,front_id(fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            }
+            let mut slots = [Word::default();64];
+            slots[..6].copy_from_slice(&[dst,tab[0],literal(1),literal(2),literal(4),literal(width as u64)]);
+            let mut stack = vec![literal(42)];
+            let before = vm.heap.counters();
+            let start = vm.stats.ticks;
+            vm.fuel = budget;
+            let result = vm.function(id,&mut slots,ReplayFrame { pc:0, depth:2, base:1 },&mut stack);
+            if complete {
+                result.unwrap();
+                assert_eq!(stack,[literal(42),literal(0)]);
+            } else {
+                assert!(result.unwrap_err().contains("tick limit exceeded"));
+            }
+            assert_eq!(vm.stats.ticks-start,budget);
+            let word = vm.bytes(dst.value).unwrap();
+            let produced = word.len()-1;
+            assert_eq!(word[0],b'G');
+            let (live,_,charged) = vm.heap.counters();
+            assert_eq!((live-before.0,charged-before.2),(produced,produced));
+            (word,slots[6].value)
+        };
+        for n in 0..=32 {
+            let cost = 80*n+9;
+            let (text,end) = run(&fs,2*n,cost,true);
+            assert_eq!(end,2*n as u64);
+            assert_eq!(text.len(),1+36*n);
+            assert_eq!(run(&fs,2*n,cost-1,false),(text,end));
+        }
+        // The last cat has not yet committed. A short budget must
+        // leave just three pairs for clock_board and 31 for sum_word.
+        for n in [4,32] {
+            let old = run(&fs,2*n-2,80*(n-1)+9,true);
+            assert_eq!(run(&fs,2*n,80*n-8,false),old);
+        }
+        let (good,_) = run(&fs,8,329,true);
+        for (pc,op) in [(9,Local::Get(3)),(16,Local::Get(2)),(24,Local::Get(3)),
+                        (30,Local::Push(49))] {
+            let save = fs[id].code[pc].kind;
+            fs[id].code[pc].kind = Kind::Local(op);
+            assert!(!checked(&fs));
+            let (wrong,end) = run(&fs,8,329,true);
+            assert_eq!((end,wrong.len()),(8,good.len()));
+            assert_ne!(wrong,good);
+            fs[id].code[pc].kind = save;
+        }
+        // Read overlapping pairs. A stride change that still
+        // terminates must be rejected even if the resulting text is valid.
+        fs[id].code[35].kind = Kind::Local(Local::Push(1));
+        assert!(!checked(&fs));
+        let (overlap,end) = run(&fs,8,649,true);
+        assert_eq!((end,overlap.len()),(8,1+16*18));
+    }
+
+    #[test]
     fn extra_tables_builds_pairs_then_clock_padding() {
         use omega64lang_core::control::Local;
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
