@@ -9282,6 +9282,7 @@ impl SelDigitsCall {
         }
     }
 
+    #[verifier::spinoff_prover]
     proof fn prefix(self, fs: Seq<Function>, id: usize, bit: usize, n: nat)
         requires sel_digits_code(fs,id,bit), self.steps(fs,id,bit), n <= self.visits.len(),
             self.caller.heaps.len() > 0, self.caller.heaps.last().valid(),
@@ -17996,12 +17997,15 @@ impl FinalScan {
             if self.returns {self.exit == select.exit} else {
                 scan.steps(fs,id,neg,slots,hard) && scan.start() == self.exit && scan.exit == select.exit
             },
-            slots_run_code(fs,slots,neg),
+            slots_run_code(fs,slots,neg),slots_power_code(fs,slots,neg),
             !self.returns ==> forall |j:int| 0 <= j < scan.rounds.len() ==> {
                 let r = #[trigger] scan.rounds[j];
                 let count = select.start().active.slots[11].value;
-                if count < 4 && r.entered.active.slots[2].value == 3 {
+                let b = r.entered.active.slots[2].value;
+                if count < 4 && b == 3 {
                     exists |t:SlotsThreeTrace| #[trigger] t.steps(r,fs,slots,neg)
+                } else if count < 4 && b == b & 0u64.wrapping_sub(b) {
+                    exists |t:SlotsPowerTrace| #[trigger] t.steps(r,fs,slots,neg)
                 } else { r.prefix_contract(slot,count) }
             },
         ensures ({
@@ -18028,10 +18032,15 @@ impl FinalScan {
                 (#[trigger] scan.rounds[j]).prefix_contract(slot,count) by {
                 let r = scan.rounds[j];
                 assert(scan.aligned(j,slots,hard,count));
-                if count < 4 && r.entered.active.slots[2].value == 3 {
+                let b = r.entered.active.slots[2].value;
+                if count < 4 && b == 3 {
                     let trace = choose |t:SlotsThreeTrace| #[trigger] t.steps(r,fs,slots,neg);
                     assert(r.steps(fs,id,slots,hard));
                     r.three(fs,id,slots,hard,neg,trace,slot);
+                } else if count < 4 && b == b & 0u64.wrapping_sub(b) {
+                    let trace = choose |t:SlotsPowerTrace| #[trigger] t.steps(r,fs,slots,neg);
+                    assert(r.steps(fs,id,slots,hard));
+                    r.power(fs,id,slots,hard,neg,trace,slot);
                 }
             }
             scan.read_slot(0,slot,slots,hard,count);
@@ -18520,6 +18529,157 @@ pub open spec fn slots_power(sel:u64,a:u64,b:u64) -> u64 {
         if low >> 63 == 0 { v | 512u64 } else { v }
     }
 }
+
+// For a one-bit divisor the remainder consists of exactly the lower bits.
+proof fn slots_power_low(x:u64,b:u64)
+    requires b > 0, b == b & 0u64.wrapping_sub(b),
+    ensures (x%b) as u64 == x & b.wrapping_sub(1),
+    decreases b,
+{
+    if b == 1 {
+        assert(x & 1u64.wrapping_sub(1) == 0) by(bit_vector);
+    } else {
+        let d = b >> 1;
+        let h = x >> 1;
+        assert(d > 0 && d < b && d == d & 0u64.wrapping_sub(d)
+            && 2u128 * d as u128 == b as u128) by(bit_vector)
+            requires b > 1, b == b & 0u64.wrapping_sub(b), d == b >> 1;
+        slots_power_low(h,d);
+        let r = (h%d) as u64;
+        let q = h as int / d as int;
+        let t = x & b.wrapping_sub(1);
+        assert(t < b && x as u128 == 2u128 * h as u128 + (x&1u64) as u128
+            && t as u128 == 2u128 * r as u128 + (x&1u64) as u128) by(bit_vector)
+            requires b > 1, b == b & 0u64.wrapping_sub(b), d == b >> 1, h == x >> 1,
+                r == h & d.wrapping_sub(1), t == x & b.wrapping_sub(1);
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(h as int,d as int);
+        assert(q * (b as int) == 2 * (d as int * q)) by(nonlinear_arith)
+            requires b as int == 2 * (d as int);
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(x as int,b as int,q,t as int);
+    }
+}
+
+// A shift witnessing a one at b exists exactly when x reaches b.
+proof fn slots_power_find(x:u64,b:u64) -> (k:u64)
+    requires b > 0, b == b & 0u64.wrapping_sub(b), x >= b,
+    ensures k < 64, (x >> k) & b != 0,
+    decreases x,
+{
+    let z = x >> 1;
+    if z < b {
+        assert((x >> 0u64) & b != 0) by(bit_vector)
+            requires b > 0,b == b & 0u64.wrapping_sub(b),x >= b,x >> 1 < b;
+        0
+    } else {
+        assert(z < x) by(bit_vector) requires z == x >> 1,x > 0;
+        let r = slots_power_find(z,b);
+        assert(r < 63 && (x >> r.wrapping_add(1)) == z >> r) by(bit_vector)
+            requires r < 64,z == x >> 1,(z >> r) & b != 0;
+        assert(r.wrapping_add(1) == (r+1) as u64) by(bit_vector);
+        (r+1) as u64
+    }
+}
+
+// At b the incoming borrow is zero. Above b a borrow persists only
+// when the trial lacks that bit. Digits below b pass through unchanged.
+spec fn slots_power_hit(x:u64,b:u64,slot:u64) -> bool {
+    let below = b.wrapping_sub(1);
+    let take = x & b != 0;
+    let higher = b >> 63 == 0;
+    if slot == 8 { x & below != below || (take && higher) }
+    else if slot == 9 { !take && higher }
+    else if slot == 10 { !take }
+    else if slot == 12 { x & below != 0 }
+    else { slot == 14 && take }
+}
+
+proof fn slots_power_column(a:u64,b:u64,k:u64,slot:u64)
+    requires b > 0, b == b & 0u64.wrapping_sub(b), k < 64, 8 <= slot < 16,
+    ensures trial_seen(a,b,k,slot) == slots_power_hit(a >> k,b,slot),
+{
+    use crate::division_proof::trial_word;
+    let x = a >> k;
+    let n = trial_word(a,b,k);
+    slots_power_low(x >> 1,b);
+    assert(x >> 0u64 == x) by(bit_vector);
+    assert(n == trial_word(x,b,0));
+    assert(n == x & (b | b.wrapping_sub(1))) by(bit_vector)
+        requires b > 0, b == b & 0u64.wrapping_sub(b),
+            n == ((((x >> 1) & b.wrapping_sub(1)) << 1) | (x & 1));
+    clock_final_exact(0,x,b,true,slot);
+    assert(0u64 & (1u64 << slot) == 0) by(bit_vector);
+    assert(slot_set(used_bits(0,n,b,n.wrapping_sub(b),8),slot) == slots_power_hit(x,b,slot))
+        by(bit_vector) requires b > 0, b == b & 0u64.wrapping_sub(b), 8 <= slot < 16,
+            n == x & (b | b.wrapping_sub(1));
+}
+
+spec fn slots_power_all(a:u64,b:u64,slot:u64) -> bool {
+    if b == 1 {
+        ((slot == 8 || slot == 14) && a != 0) || ((slot == 9 || slot == 10) && a != u64::MAX)
+    } else {
+        slot == 8 || slot == 10 || (slot == 9 && b >> 63 == 0)
+            || (slot == 12 && a != 0) || (slot == 14 && a >= b)
+    }
+}
+
+proof fn slots_power_pair(a:u64,b:u64,slot:u64)
+    requires b > 0, b == b & 0u64.wrapping_sub(b),8 <= slot < 16,
+    ensures pair_seen(a,b,slot) == slots_power_all(a,b,slot),
+{
+    if pair_seen(a,b,slot) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot);
+        slots_power_column(a,b,k,slot);
+        assert(slots_power_all(a,b,slot)) by(bit_vector)
+            requires k < 64,b > 0,b == b & 0u64.wrapping_sub(b),8 <= slot < 16,
+                slots_power_hit(a >> k,b,slot);
+    } else if slots_power_all(a,b,slot) {
+        assert(1u64 & 0u64.wrapping_sub(1) == 1) by(bit_vector);
+        let k = if slot == 14 {
+            let i = slots_power_find(a,b);
+            assert(slots_power_hit(a >> i,b,slot)) by(bit_vector)
+                requires slot == 14,(a >> i) & b != 0;
+            i
+        } else if (b == 1 && slot == 8) || slot == 12 {
+            let i = slots_power_find(a,1);
+            assert(slots_power_hit(a >> i,b,slot)) by(bit_vector)
+                requires (b == 1 && slot == 8) || (b > 1 && slot == 12),
+                    b == b & 0u64.wrapping_sub(b),(a >> i) & 1 != 0;
+            i
+        } else if b == 1 || (slot == 8 && b == 2 && a != u64::MAX) {
+            let z = a ^ u64::MAX;
+            assert(z >= 1) by(bit_vector) requires z == a ^ u64::MAX,a != u64::MAX;
+            let i = slots_power_find(z,1);
+            assert(slots_power_hit(a >> i,b,slot)) by(bit_vector)
+                requires (b == 1 && (slot == 9 || slot == 10)) || (slot == 8 && b == 2),
+                    z == a ^ u64::MAX,(z >> i) & 1 != 0;
+            i
+        } else if b == 2 && slot == 8 {
+            assert(slots_power_hit(a >> 0u64,b,slot)) by(bit_vector)
+                requires b == 2,slot == 8,a == u64::MAX;
+            0u64
+        } else {
+            assert(slots_power_hit(a >> 63u64,b,slot)) by(bit_vector)
+                requires b > 1,b == b & 0u64.wrapping_sub(b),
+                    (slot == 8 && b != 2) || slot == 10 || (slot == 9 && b >> 63 == 0);
+            63u64
+        };
+        slots_power_column(a,b,k,slot);
+        assert(trial_seen(a,b,k,slot));
+    }
+}
+
+pub proof fn slots_power_exact(sel:u64,a:u64,b:u64,slot:u64)
+    requires b > 0,b == b & 0u64.wrapping_sub(b),8 <= slot < 16,
+        trial_seen(a,b,0,slot) ==> slot_set(sel,slot),
+    ensures slot_set(slots_power(sel,a,b),slot) == (slot_set(sel,slot) || pair_seen(a,b,slot)),
+{
+    slots_power_pair(a,b,slot);
+    slots_power_column(a,b,0,slot);
+    assert(a >> 0u64 == a) by(bit_vector);
+    assert(slot_set(slots_power(sel,a,b),slot) == (slot_set(sel,slot) || slots_power_all(a,b,slot)))
+        by(bit_vector) requires b > 0,b == b & 0u64.wrapping_sub(b),8 <= slot < 16,
+            slots_power_hit(a,b,slot) ==> slot_set(sel,slot);
+}
 pub open spec fn power_ticks(a:u64,b:u64) -> int {
     let p = a >> 1;
     41 + (if p != 0 {7int} else {0int}) + if b == 1 {
@@ -18790,6 +18950,53 @@ impl SlotsPower {
             self.many(fs,id,neg);
         }
         assert(c[182].kind == Kind::Local(Local::Get(0)));
+    }
+}
+
+pub struct SlotsPowerTrace {
+    pub entry: SlotsThreeStart,
+    pub body: SlotsPower,
+}
+
+impl SlotsPowerTrace {
+    pub open spec fn steps(self,r:TrialDispatch,fs:Seq<Function>,slots:usize,neg:usize) -> bool {
+        &&& self.entry.steps(fs,slots) && self.body.steps(fs,slots,neg)
+        &&& r.entered == self.entry.start() && self.entry.end == self.body.start()
+        &&& r.exit == self.body.end()
+    }
+}
+
+impl TrialDispatch {
+    #[verifier::spinoff_prover]
+    pub proof fn power(self,fs:Seq<Function>,id:usize,slots:usize,hard:usize,neg:usize,
+        trace:SlotsPowerTrace,slot:u64)
+        requires trial_dispatch_code(fs,id,slots,hard),self.steps(fs,id,slots,hard),
+            self.start().active.vm.frame.pc == 138,self.start().active.slots.len() == 14,
+            self.start().active.slots[2].value < 4,({
+                let b = self.start().active.slots[1].value;
+                b > 0 && b == b & 0u64.wrapping_sub(b)
+            }),
+            slots_power_code(fs,slots,neg),trace.steps(self,fs,slots,neg),8 <= slot < 16,
+        ensures ({
+            let l = self.start().active.slots;
+            let a = l[0].value;
+            let b = l[1].value;
+            &&& self.end().active.slots[8].value == slots_power(l[8].value,a,b)
+            &&& self.prefix_contract(slot,l[2].value)
+            &&& self.cost() == 23+power_ticks(a,b) && self.cost() <= 160
+        }),
+    {
+        self.advance(fs,id,slots,hard);
+        let l = self.start().active.slots;
+        let sel = l[8].value;
+        let a = l[0].value;
+        let b = l[1].value;
+        assert(b != 3u64) by(bit_vector) requires b == b & 0u64.wrapping_sub(b);
+        trace.entry.advance(fs,slots,neg,self.code.at[146]);
+        trace.body.advance(fs,slots,neg);
+        if !trial_seen(a,b,0,slot) || slot_set(sel,slot) {
+            slots_power_exact(sel,a,b,slot);
+        }
     }
 }
 
