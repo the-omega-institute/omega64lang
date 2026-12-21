@@ -14921,7 +14921,7 @@ proof fn proof_text(z:ReplayHeap,u:u64,sel:u64,n:nat)
         let keys = board_flags(sel);
         let out = board_text(keys,n);
         &&& cat_words(&z,u,keys,n) == out
-        &&& out.len() <= (if n <= 16 {26*n} else if n <= 20 {416+19*(n-16)} else {624})
+        &&& out.len() <= (if n <= 16 {26int*n} else if n <= 20 {416+19*(n-16)} else {624int})
     }),
     decreases n,
 {
