@@ -11986,6 +11986,16 @@ pub proof fn extend_columns(a: ReplayHeap, h: ReplayHeap, z: ReplayHeap, sums: u
 }
 
 impl ColumnCall {
+    pub open spec fn published_column(self, z: ReplayHeap, j: int) -> bool {
+        let n = self.buffers.start.heaps.last().words().len() as int;
+        let l = self.next.active.slots;
+        let sum = z.words()[l[25].value as int]@[j];
+        let sound = z.words()[l[26].value as int]@[j];
+        &&& sound == n+12+4*j && sum == n+13+4*j
+        &&& z.words()[l[27].value as int]@[j] == column_index(j as u64)
+        &&& column_value(z,j,sum,sound)
+    }
+
     /// The first sixteen records survive expansion, including all the
     /// strings behind the handles, not just the three arrays of numbers.
     #[verifier::spinoff_prover]
@@ -12008,15 +12018,7 @@ impl ColumnCall {
             &&& z.words()[n+1]@.len() == 0 && z.words()[n+2]@.len() == 0
             &&& 16 <= z.words()[t]@.len() && 16 <= z.words()[u]@.len() && 16 <= z.words()[v]@.len()
         }),
-        forall |j:int| 0 <= j < 16 ==> ({
-            let n = self.buffers.start.heaps.last().words().len() as int;
-            let l = self.next.active.slots;
-            let sum = #[trigger] z.words()[self.next.active.slots[25].value as int]@[j];
-            let sound = z.words()[l[26].value as int]@[j];
-            &&& sound == n+12+4*j && sum == n+13+4*j
-            &&& z.words()[l[27].value as int]@[j] == column_index(j as u64)
-            &&& column_value(z,j,sum,sound)
-        }),
+        forall |j:int| 0 <= j < 16 ==> #[trigger] self.published_column(z,j),
         forall |j:int| 16 <= j < z.words()[self.next.active.slots[27].value as int]@.len() ==>
             #[trigger] z.words()[self.next.active.slots[27].value as int]@[j] < 4,
     {
@@ -12040,15 +12042,7 @@ impl ColumnCall {
             #[trigger] z.words()[v]@[j] < 4 by {
             assert(a.words()[v]@.len() <= j);
         }
-        assert forall |j:int| 0 <= j < 16 implies ({
-            let n = self.buffers.start.heaps.last().words().len() as int;
-            let l = self.next.active.slots;
-            let sum = #[trigger] z.words()[self.next.active.slots[25].value as int]@[j];
-            let sound = z.words()[l[26].value as int]@[j];
-            &&& sound == n+12+4*j && sum == n+13+4*j
-            &&& z.words()[l[27].value as int]@[j] == column_index(j as u64)
-            &&& column_value(z,j,sum,sound)
-        }) by {
+        assert forall |j:int| 0 <= j < 16 implies #[trigger] self.published_column(z,j) by {
             let m = self.body.visits[j].math.at[97].active.slots;
             assert(a.words()[t]@[j] == m[12].value);
             assert(z.words()[t]@[j] == a.words()[t]@[j]);
@@ -12153,12 +12147,12 @@ impl ColumnCall {
         let pairs = z.words()[u as int]@;
         assert forall |j:int| 0 <= j < sums.len() implies
             sound < (#[trigger] sums[j]) < z.words().len() by {
-            if j < 16 { assert(column_value(z,j,sums[j],pairs[j])); }
+            if j < 16 { assert(self.published_column(z,j)); }
             else { assert(a.words().len() <= sums[j] < z.words().len()); }
         }
         assert forall |j:int| 0 <= j < pairs.len() implies
             sound < (#[trigger] pairs[j]) < z.words().len() by {
-            if j < 16 { assert(column_value(z,j,sums[j],pairs[j])); }
+            if j < 16 { assert(self.published_column(z,j)); }
             else { assert(a.words().len() <= pairs[j] < z.words().len()); }
         }
         assert(div_table(&z,t,goal,sound,false));
@@ -12176,7 +12170,7 @@ impl ColumnCall {
             &&& column_value(z,j,witness,pairs[j])
             &&& z.words()[l[27].value as int]@[j] == column_index(j as u64)
         } by {
-            assert(column_value(z,j,sums[j],pairs[j]));
+            assert(self.published_column(z,j));
         }
     }
 }
@@ -13239,7 +13233,7 @@ impl ColumnCall {
             &&& t < src < x.words().len()
             &&& x.words()[src as int]@ == column_witness(j as u64)
         } by {
-            assert(column_value(x,j,x.words()[t as int]@[j],x.words()[t+1]@[j]));
+            assert(self.published_column(x,j));
         }
         tail.finish(fs,extra);
         keep_built(h,x,z,t);
