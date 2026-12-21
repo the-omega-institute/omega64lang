@@ -12128,6 +12128,9 @@ impl ColumnCall {
             let u = l[26].value;
             &&& division_tables(&z,l[23].value,l[24].value,t,u)
             &&& cat_ready(&z,l[23].value,t,keys)
+            &&& 0 < l[23].value < l[24].value < t < l[26].value < z.words().len()
+            &&& forall |j:int| 0 <= j < z.words()[l[26].value as int]@.len() ==>
+                l[26].value < (#[trigger] z.words()[l[26].value as int]@[j]) < z.words().len()
             &&& forall |i:int| 0 <= i < 16 ==> {
                 let witness = #[trigger] z.words()[t as int]@[i];
                 &&& column_value(z,i,witness,z.words()[u as int]@[i])
@@ -12151,7 +12154,7 @@ impl ColumnCall {
             else { assert(a.words().len() <= sums[j] < z.words().len()); }
         }
         assert forall |j:int| 0 <= j < pairs.len() implies
-            sound < (#[trigger] pairs[j]) < z.words().len() by {
+            u < (#[trigger] pairs[j]) < z.words().len() by {
             if j < 16 { assert(self.published_column(z,j)); }
             else { assert(a.words().len() <= pairs[j] < z.words().len()); }
         }
@@ -13224,6 +13227,9 @@ impl ColumnCall {
             &&& t < tail.start().heaps.last().words().len()
             &&& built_pairs(tail.start().heaps.last(),z,t)
             &&& division_tables(&z,l[23].value,l[24].value,t,l[26].value)
+            &&& 0 < l[23].value < l[24].value < t < l[26].value < z.words().len()
+            &&& forall |j:int| 0 <= j < z.words()[l[26].value as int]@.len() ==>
+                l[26].value < (#[trigger] z.words()[l[26].value as int]@[j]) < z.words().len()
             &&& cat_ready(&z,l[23].value,t,keys)
             &&& cat_words(&z,t,keys,n) == sum_text(a,b,c,2*n)
             &&& tail.exit().active.vm.fuel+8537 == tail.start().active.vm.fuel
@@ -13684,7 +13690,7 @@ impl ColumnCall {
             let h = d.caller.heaps.last();
             let z = d.resumed.heaps.last();
             let dst = self.next.active.slots[23].value as usize;
-            &&& h.edited(&z,dst,h.words()[dst as int]@ + sum_text(a,b,c,2*n))
+            &&& z.valid() && h.edited(&z,dst,h.words()[dst as int]@ + sum_text(a,b,c,2*n))
             &&& h.grew(&z,36int*n)
         }),
     {
@@ -13788,6 +13794,9 @@ impl ClockColumns {
         let x = self.code;
         &&& x.steps(fs,id,97,111) && self.digits.caller == x.at[111]
         &&& self.digits.steps(fs,reader) && self.digits.resumed == x.at[112]
+        &&& crate::procedure::data_effect(x.at[112].active.kind(fs),PRIMITIVES@,
+            x.at[112].active.vm.frame.base,x.at[112].active.vm.stack,x.at[112].active.vm.fuel,
+            x.ready[112].stack,x.ready[112].fuel)
         &&& x.steps(fs,id,112,121) && x.at[121].call(fs,self.board.start)
         &&& self.board.steps(fs,board) && self.board.end.next.resume(fs,self.next)
     }
@@ -14016,6 +14025,31 @@ impl ClockColumns {
         assert(ext_equal(self.board.end.next.callers.drop_last(),a.callers));
     }
 }
+
+
+/// A retained range protects the table as well as all the proof
+/// strings referenced by the mask. Append-only growth is allowed.
+proof fn clock_board_words(a:ReplayHeap,z:ReplayHeap,t:u64,u:u64,g:u64,s:u64,sel:u64)
+    requires a.valid(), 0 < g < s < t < u < a.words().len(), z.valid(),
+        retains(&a,&z,t,a.words().len()), div_table(&a,u,g,s,true),
+        forall |j:int| 0 <= j < a.words()[u as int]@.len() ==>
+            u < (#[trigger] a.words()[u as int]@[j]) < a.words().len(),
+    ensures cat_ready(&z,s,u,board_flags(sel)),
+        cat_words(&a,u,board_flags(sel),21) == cat_words(&z,u,board_flags(sel),21),
+{
+    let f = board_flags(sel);
+    clock_keys(sel);
+    assert forall |i:int| 0 <= i < f.len() implies {
+        let k = #[trigger] f[i];
+        let src = a.words()[u as int]@[k as int];
+        &&& k < a.words()[u as int]@.len() && u < src < a.words().len()
+    } by { assert(div_key(f[i],true)); }
+    assert(cat_ready(&a,s,u,f));
+    assert(z.words()[u as int] == a.words()[u as int]);
+    assert(retains(&a,&z,u,a.words().len()));
+    keep_digit_input(a,z,s,u,f,21);
+}
+
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
