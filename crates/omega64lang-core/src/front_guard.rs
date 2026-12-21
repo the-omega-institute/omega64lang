@@ -18182,7 +18182,7 @@ impl TrialDispatch {
             let sel = l[8].value;
             let a = l[0].value;
             let p = a >> 1;
-            let ticks = if slots_three_sparse(p) {44*trace.body.rounds.len()+10} else {run_ticks(p)};
+            let ticks = if slots_three_sparse(p) {44int*trace.body.rounds.len()+10} else {run_ticks(p)};
             &&& slot_set(self.end().active.slots[8].value,slot) == (slot_set(sel,slot)
                 || exists |j:u64| 1 <= j < 64 && #[trigger] trial_seen(a,3,j,slot))
             &&& self.prefix_contract(slot,l[2].value)
