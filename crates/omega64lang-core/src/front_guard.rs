@@ -9509,6 +9509,85 @@ pub fn check_column_math(fs: &[Function], id: usize) -> bool {
     true
 }
 
+const COLUMN_ARGS: [&[u8;17];4] = [
+    b" ok bad bad bad )", b" bad ok bad bad )", b" bad bad ok bad )", b" bad bad bad ok )",
+];
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn column_arg(c: Seq<Instruction>, bytes: Seq<u8>, i: int) -> bool {
+    let p = 2+3*i;
+    &&& c[p].kind == Kind::Local(Local::Get(14))
+    &&& c[p+2].kind == Kind::Op(16)
+    &&& match c[p+1].kind {
+        Kind::Text { start, end } => start <= end <= bytes.len()
+            && bytes.subrange(start as int,end as int) == COLUMN_ARGS@[i]@,
+        _ => false,
+    }
+}
+
+pub closed spec fn column_call_code(fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>) -> bool {
+    let c = fs[parent as int].code@;
+    let d = fs[id as int].code@;
+    &&& column_buffers_code(fs,parent) && column_math_code(fs,id) && id < parent && c.len() > 23
+    &&& c[18].kind == Kind::Local(Local::Get(25)) && c[19].kind == Kind::Local(Local::Get(26))
+    &&& c[20].kind == Kind::Local(Local::Get(27)) && c[21].kind == Kind::Call(id)
+    &&& c[22].kind == Kind::Op(22)
+    &&& d[0].kind == Kind::Op(12) && d[1].kind == Kind::Local(Local::Set(14))
+    &&& d[14].kind == Kind::Op(12) && d[15].kind == Kind::Local(Local::Set(11))
+    &&& forall |i:int| 0 <= i < 4 ==> #[trigger] column_arg(d,bytes,i)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> column_call_code(fs@,parent,id,bytes@),
+))]
+pub fn check_column_call(fs: &[Function], parent: usize, id: usize, bytes: &[u8]) -> bool {
+    use Local::{Get, Set};
+    if id >= parent || parent >= fs.len() || !check_column_buffers(fs,parent)
+        || !check_column_math(fs,id) { return false; }
+    let c = &fs[parent].code;
+    let d = &fs[id].code;
+    if c.len() <= 23 || !matches!(c[18].kind,Kind::Local(Get(25)))
+        || !matches!(c[19].kind,Kind::Local(Get(26))) || !matches!(c[20].kind,Kind::Local(Get(27)))
+        || !matches!(c[21].kind,Kind::Call(k) if k == id) || !matches!(c[22].kind,Kind::Op(22))
+        || !matches!(d[0].kind,Kind::Op(12)) || !matches!(d[1].kind,Kind::Local(Set(14)))
+        || !matches!(d[14].kind,Kind::Op(12)) || !matches!(d[15].kind,Kind::Local(Set(11))) {
+        return false;
+    }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 4, d.len() == 126, d@ == fs@[id as int].code@,
+            forall |j:int| 0 <= j < i ==> #[trigger] column_arg(d@,bytes@,j),
+        decreases 4-i,
+    ))]
+    while i < 4 {
+        let p = 2+3*i;
+        if !matches!(d[p].kind,Kind::Local(Get(14))) || !matches!(d[p+2].kind,Kind::Op(16)) {
+            return false;
+        }
+        let Kind::Text { start, end } = d[p+1].kind else { return false; };
+        if end > bytes.len() || start > end || end-start != 17 { return false; }
+        let mut j = 0usize;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i < 4, j <= 17, start+17 == end, end <= bytes.len(),
+                forall |t:int| 0 <= t < j ==> #[trigger] bytes@[start+t] == COLUMN_ARGS@[i as int]@[t],
+            decreases 17-j,
+        ))]
+        while j < 17 {
+            if bytes[start+j] != COLUMN_ARGS[i][j] { return false; }
+            j += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(ext_equal(bytes@.subrange(start as int,end as int),COLUMN_ARGS@[i as int]@));
+            assert(column_arg(d@,bytes@,i as int));
+        }
+        i += 1;
+    }
+    true
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 pub open spec fn column_total(i: u64) -> int {

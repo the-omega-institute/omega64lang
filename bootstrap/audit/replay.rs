@@ -800,6 +800,56 @@ mod call_regressions {
     }
 
     #[test]
+    fn column_call_preserves_table_roles_and_argument_order() {
+        use omega64lang_core::{control::Local, front_guard::*};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs, "fn sel_column_proofs ");
+        let tables = front_id(&fs, "fn sel_column_tables ");
+        let accepted = |fs: &[Function]| check_column_call(fs,parent,tables,COMPILER.as_bytes());
+        let run = |fs: &[Function]| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default(); 64];
+            for word in &mut slots[..5] { *word = vm.allocate(&[]).unwrap(); }
+            let mut stack = vec![literal(42)];
+            vm.function(parent,&mut slots,ReplayFrame { pc: 6, base: 1, depth: 2 },&mut stack).unwrap();
+            assert_eq!(stack,[literal(42),literal(0)]);
+            let first = |slot: usize| {
+                let table = &vm.heap.buffers()[slots[slot].value as usize];
+                vm.bytes(table[0]).unwrap()
+            };
+            (first(25), first(26), slots[4])
+        };
+        let sum = b" ( sum000 ok bad )".to_vec();
+        let add = b" ( add000 ok bad bad bad )".to_vec();
+        assert_eq!(run(&fs),(sum.clone(),add.clone(),literal(5)));
+        assert!(accepted(&fs));
+        for pc in [3,6,9,12] {
+            let Kind::Text { start, end } = fs[tables].code[pc].kind else { panic!() };
+            assert!(!check_column_call(&fs,parent,tables,&COMPILER.as_bytes()[..end-1]));
+            let mut bytes = COMPILER.as_bytes().to_vec();
+            bytes[start+1] ^= 1;
+            assert!(!check_column_call(&fs,parent,tables,&bytes));
+        }
+        let swap = |fs: &mut [Function], id: usize, a: usize, b: usize| {
+            let x = fs[id].code[a].kind;
+            fs[id].code[a].kind = fs[id].code[b].kind;
+            fs[id].code[b].kind = x;
+        };
+        swap(&mut fs,parent,18,19);
+        assert_eq!(run(&fs),(add.clone(),sum.clone(),literal(5)));
+        let roles = accepted(&fs);
+        swap(&mut fs,parent,18,19);
+        swap(&mut fs,tables,3,6);
+        assert_eq!(run(&fs),(sum.clone(),b" ( add000 bad ok bad bad )".to_vec(),literal(5)));
+        let arguments = accepted(&fs);
+        swap(&mut fs,tables,3,6);
+        fs[parent].code[22].kind = Kind::Local(Local::Set(4));
+        assert_eq!(run(&fs),(sum,add,literal(0)));
+        assert_eq!((roles,arguments,accepted(&fs)),(false,false,false));
+    }
+
+    #[test]
     fn column_loop_checks_count_order_and_return() {
         use omega64lang_core::{control::Local, front_guard::check_column_math};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
@@ -916,7 +966,7 @@ mod call_regressions {
         let bit = front_id(&fs, "fn sel_bit ");
         let digits = front_id(&fs, "fn sel_digits ");
         let tables = front_id(&fs, "fn sel_column_tables ");
-        assert!(check_column_math(&fs,tables));
+        assert!(check_column_call(&fs,parent,tables,COMPILER.as_bytes()));
         for (pc,slot) in [(106,1),(107,13),(109,0),(110,12)] {
             let old = std::mem::replace(&mut fs[tables].code[pc].kind,Kind::Local(Local::Get(slot)));
             assert!(!check_column_math(&fs,tables), "column table accepted wrong slot at PC {pc}");
