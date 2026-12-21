@@ -35,6 +35,8 @@ pub struct Stats {
     #[cfg(test)]
     fields: Option<(u64, usize)>,
     #[cfg(test)]
+    columns: Option<(u64, usize)>,
+    #[cfg(test)]
     watched_rows: usize,
 }
 
@@ -226,6 +228,14 @@ impl Interpreter<'_> {
         if let Some((table, limit)) = self.stats.fields {
             if !omega64lang_core::front_guard::check_destination(kind, stack, prefix, table, limit) {
                 return Err(format!("write to fields [{table}, {limit}) by {kind:?}"));
+            }
+        }
+        #[cfg(test)]
+        if let Some((sums, limit)) = self.stats.columns {
+            if !omega64lang_core::front_guard::check_column_destination(
+                kind, stack, prefix, sums, limit, self.heap.buffers().len(),
+            ) {
+                return Err(format!("invalid table extension by {kind:?}"));
             }
         }
         let result = match buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left) {
@@ -912,7 +922,11 @@ mod call_regressions {
             }).collect::<Vec<_>>();
             if first.is_empty() { first = before; } else { assert_eq!(first,before,"{name}"); }
             assert_eq!(vm.bytes(goal.value).unwrap(),b"G");
+            if name == "fn sel_column_tables " {
+                vm.stats.columns = Some((tables[0].value,heap.len()));
+            }
         }
+        vm.stats.columns = None;
 
         // Build the literal for one digit directly from the three input bits.
         let digit = |a:u64,b:u64,c:u64,i:u32| {
@@ -937,6 +951,46 @@ mod call_regressions {
             for i in 0..width { want.push_str(&digit(a,b,c,i)); }
             assert_eq!(vm.bytes(goal.value).unwrap(),want.as_bytes());
             assert!(vm.heap.cut(goal.value as usize,1));
+        }
+    }
+
+    #[test]
+    fn table_extension_checks_writes_before_they_reach_the_heap() {
+        let anchor = "pairs ` ok` push buf >term";
+        for (write,op) in [
+            ("sums 0 sums 0 get put",15),
+            ("pairs 0 get 0 pairs 0 get 0 get put",15),
+            ("flags flags len cut",18),
+            ("sums sums 0 get push",16),
+            ("pairs sums push",16),
+            ("flags 4 push",16),
+        ] {
+            let src = COMPILER.replacen(anchor,&format!("{write} {anchor}"),1);
+            let fs = source::parse(src.as_bytes()).unwrap();
+            let find = |name:&str| fs.iter().position(|f| src[f.pos..].starts_with(name)).unwrap();
+            let parent = find("fn sel_column_proofs ");
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = src.as_bytes();
+            // Keep a suspended caller word below every operand in the extensions.
+            let mut stack = vec![literal(42),vm.allocate(&[]).unwrap(),vm.allocate(&[]).unwrap(),
+                                 vm.allocate(&[]).unwrap()];
+            let root = ReplayFrame { base: 1, depth: 2, ..ROOT_FRAME };
+            let args = stack.clone();
+            vm.call(parent,find("fn sel_column_tables "),root,&mut stack,|e| e).unwrap();
+            vm.stats.columns = Some((args[1].value,vm.heap.buffers().len()));
+            stack = args.clone();
+            vm.call(parent,find("fn sel_logic_tables "),root,&mut stack,|e| e).unwrap();
+            let saved = vm.heap.buffers().to_vec();
+            stack = args.clone();
+            let err = vm.call(parent,find("fn extra_tables "),root,&mut stack,|e| e).unwrap_err();
+            assert!(err.ends_with(&format!("invalid table extension by Op({op})")),"{err}");
+            assert_eq!(vm.heap.buffers(),saved);
+            if op != 16 {
+                vm.stats.columns = None;
+                stack = args;
+                vm.call(parent,find("fn extra_tables "),root,&mut stack,|e| e).unwrap();
+                for t in 1..=3 { assert_eq!(vm.heap.buffers()[t][..40],saved[t]); }
+            }
         }
     }
 

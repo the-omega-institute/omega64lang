@@ -11818,6 +11818,141 @@ impl ColumnCall {
 #[cfg(verus_keep_ghost)]
 verus! {
 
+/// The two extensions can append new references to sums and pairs, and
+/// two-bit flags to the third table. Other writes need a new destination.
+pub open spec fn column_destination(kind: Kind, stack: Seq<ReplayWord>, base: usize,
+    sums: u64, limit: nat, count: nat) -> bool {
+    let n = stack.len();
+    let dst = stack[n-2].value;
+    let val = stack.last().value;
+    outside_fields(kind,stack,base,0,limit) || (
+        kind == Kind::Op(16) && base+2 <= n && sums <= dst <= sums+2
+        && if dst == sums+2 { val < 4 } else { limit <= val < count }
+    )
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == column_destination(kind,stack@,base,sums,limit as nat,count as nat),
+))]
+pub fn check_column_destination(kind: Kind, stack: &[ReplayWord], base: usize,
+    sums: u64, limit: usize, count: usize) -> bool {
+    if check_destination(kind,stack,base,0,limit) { return true; }
+    if !matches!(kind,Kind::Op(16)) || stack.len() < 2 || stack.len()-2 < base { return false; }
+    let dst = stack[stack.len()-2].value;
+    let val = stack[stack.len()-1].value;
+    if dst < sums || dst-sums > 2 { return false; }
+    if dst-sums == 2 { val < 4 } else { limit as u64 <= val && val < count as u64 }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Existing table cells retain their indices. Newly appended entries are
+/// either two-bit flags or references allocated after the column builder.
+pub open spec fn extended_table(a: ReplayHeap, z: ReplayHeap, t: int, flags: bool) -> bool {
+    let old = a.words()[t]@;
+    let now = z.words()[t]@;
+    &&& old.len() <= now.len()
+    &&& forall |i:int| 0 <= i < old.len() ==> #[trigger] now[i] == old[i]
+    &&& forall |i:int| old.len() <= i < now.len() ==> {
+        let v = #[trigger] now[i];
+        if flags { v < 4 } else { a.words().len() <= v < z.words().len() }
+    }
+}
+
+pub open spec fn extended_columns(a: ReplayHeap, z: ReplayHeap, sums: u64) -> bool {
+    let t = sums as int;
+    &&& a.valid() && z.valid() && 0 < t && t+2 < a.words().len() <= z.words().len()
+    &&& forall |j:int| 0 <= j < a.words().len() && (j < t || t+2 < j)
+        ==> #[trigger] z.words()[j] == a.words()[j]
+    &&& extended_table(a,z,t,false)
+    &&& extended_table(a,z,t+1,false)
+    &&& extended_table(a,z,t+2,true)
+}
+
+proof fn extend_one_table(a: ReplayHeap, h: ReplayHeap, z: ReplayHeap, t: int, flags: bool)
+    requires extended_table(a,h,t,flags), h.words().len() <= z.words().len(),
+        h.words()[t] == z.words()[t] || ({
+            let w = z.words()[t]@;
+            &&& w.len() > 0 && w == h.words()[t]@.push(w.last())
+            &&& if flags { w.last() < 4 } else { a.words().len() <= w.last() < h.words().len() }
+        }),
+    ensures extended_table(a,z,t,flags),
+{
+    let old = a.words()[t]@;
+    let cur = h.words()[t]@;
+    let now = z.words()[t]@;
+    assert forall |i:int| old.len() <= i < now.len() implies {
+        let v = #[trigger] now[i];
+        if flags { v < 4 } else { a.words().len() <= v < z.words().len() }
+    } by {
+        if i < cur.len() { assert(now[i] == cur[i]); }
+        else { assert(now[i] == now.last()); }
+    }
+    assert forall |i:int| 0 <= i < old.len() implies #[trigger] now[i] == old[i] by {
+        assert(now[i] == cur[i]);
+    }
+}
+
+/// A push can fail after popping operands. The heap is then unchanged.
+proof fn extension_push(k: Kind, bytes: Seq<u8>, h: ReplayHeap, z: ReplayHeap, base: usize,
+    stack: Seq<ReplayWord>, post: Seq<ReplayWord>, fuel: usize, left: usize,
+    out: Result<(),crate::procedure::DataFault<crate::procedure::BufferFault>>)
+    requires k == Kind::Op(16), h.valid(), stack.len() >= base+2,
+        buffer_transition(k,bytes,&h,&z,base,stack,post,fuel,left,out),
+    ensures h == z || ({
+        let t = stack[stack.len()-2].value as int;
+        &&& 0 < t < h.words().len()
+        &&& h.edited(&z,t as usize,h.words()[t]@.push(stack.last().value))
+    }),
+{
+    if h != z {
+        buffer_arity(k);
+        let r = choose |r| #[trigger] buffer_completion(k,bytes,&h,&z,stack,post,fuel,left,r,out);
+        let n = stack.len() as int;
+        let args = stack.subrange(n-2,n);
+        assert(buffer_effect(k,bytes,&h,&z,args,r));
+        assert(args[0] == stack[n-2] && args[1] == stack.last());
+    }
+}
+
+/// Apply the buffer_step postcondition on either exit. Keep the initial
+/// limit across both calls, including edits inside nested helpers.
+pub proof fn extend_columns(a: ReplayHeap, h: ReplayHeap, z: ReplayHeap, sums: u64,
+    k: Kind, bytes: Seq<u8>, base: usize, stack: Seq<ReplayWord>, post: Seq<ReplayWord>,
+    fuel: usize, left: usize,
+    result: Option<Result<(),crate::procedure::DataFault<crate::procedure::BufferFault>>>)
+    requires extended_columns(a,h,sums), z.valid(),
+        column_destination(k,stack,base,sums,a.words().len(),h.words().len()),
+        result.is_some() == buffer_kind(k),
+        result.is_none() ==> h == z,
+        result.is_some() ==> buffer_transition(k,bytes,&h,&z,base,stack,post,fuel,left,result.unwrap()),
+    ensures extended_columns(a,z,sums),
+{
+    if let Some(out) = result {
+        let limit = a.words().len();
+        let t = sums as int;
+        if outside_fields(k,stack,base,0,limit) {
+            keep_transition(k,bytes,&h,&z,base,stack,post,fuel,left,out,0,limit);
+            assert(h.words()[t] == z.words()[t] && h.words()[t+1] == z.words()[t+1]
+                && h.words()[t+2] == z.words()[t+2]);
+        } else {
+            extension_push(k,bytes,h,z,base,stack,post,fuel,left,out);
+            let d = stack[stack.len()-2].value as int;
+            if h != z {
+                assert(z.words()[d]@.last() == stack.last().value);
+            }
+        }
+        assert forall |j:int| 0 <= j < limit && (j < t || t+2 < j)
+            implies #[trigger] z.words()[j] == a.words()[j] by {
+            assert(z.words()[j] == h.words()[j]);
+        }
+        extend_one_table(a,h,z,t,false);
+        extend_one_table(a,h,z,t+1,false);
+        extend_one_table(a,h,z,t+2,true);
+    }
+}
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
