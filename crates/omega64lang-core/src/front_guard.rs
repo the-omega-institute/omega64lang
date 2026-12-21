@@ -10048,7 +10048,7 @@ spec fn column_words(a: RowPoint, table: int) -> Seq<u64> {
 }
 
 impl ColumnVisit {
-    pub open spec fn strings_preserve(self) -> bool {
+    spec fn strings_preserve(self) -> bool {
         let a = self.math.next;
         let b = self.math.at[97];
         let l = b.active.slots;
@@ -10185,7 +10185,7 @@ impl ColumnLoop {
             self.exit.heaps == self.stop.heaps, self.exit.callers == self.start.callers,
             self.exit.active.id == id, self.exit.active.slots == self.stop.active.slots,
             self.exit.active.vm.frame.pc == 125, self.exit.active.kind(fs) == Kind::Finish,
-            self.exit.active.vm.stack == self.start.active.vm.stack.push(arg(0)),
+            self.exit.active.vm.stack == self.start.active.vm.stack.push(ReplayWord { value: 0, origin: None }),
             self.exit.active.vm.fuel + 9 == self.stop.active.vm.fuel,
     {
         self.prefix(fs,id,self.visits.len());
