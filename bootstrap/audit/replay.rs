@@ -800,6 +800,40 @@ mod call_regressions {
     }
 
     #[test]
+    fn column_loop_checks_count_order_and_return() {
+        use omega64lang_core::{control::Local, front_guard::check_column_math};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs, "fn sel_column_proofs ");
+        let tables = front_id(&fs, "fn sel_column_tables ");
+        let run = |fs: &[Function], indices: std::ops::Range<usize>, stride, returned| {
+            let mut vm = interpreter(fs, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let mut stack = vec![vm.allocate(&[]).unwrap(), vm.allocate(&[]).unwrap(),
+                                 vm.allocate(&[]).unwrap()];
+            let handles = stack.clone();
+            vm.call(parent,tables,ROOT_FRAME,&mut stack,|e| e).unwrap();
+            assert_eq!(stack, [literal(returned)]);
+            let expected: Vec<_> = indices.step_by(stride).map(|i| {
+                let (a,b,c) = (((i >> 2) & 1) as i32, ((i >> 1) & 1) as i32, (i & 1) as i32);
+                let value = if i < 8 { a+b+c } else { a-b-c };
+                (2*value.rem_euclid(2) + i32::from(!(0..2).contains(&value))) as u64
+            }).collect();
+            for h in &handles[..2] {
+                assert_eq!(vm.heap.buffers()[h.value as usize].len(),expected.len());
+            }
+            assert_eq!(vm.heap.buffers()[handles[2].value as usize],expected);
+        };
+        run(&fs,0..16,1,0);
+        assert!(check_column_math(&fs,tables));
+        for (pc,val,limit,stride,returned) in [(18,15,15,1,0),(120,2,16,2,0),(124,1,16,1,1)] {
+            let old = std::mem::replace(&mut fs[tables].code[pc].kind,Kind::Local(Local::Push(val)));
+            run(&fs,0..limit,stride,returned);
+            assert!(!check_column_math(&fs,tables),"accepted changed loop at PC {pc}");
+            fs[tables].code[pc].kind = old;
+        }
+    }
+
+    #[test]
     fn division_board_uses_real_tables_and_the_sound_destination() {
         use omega64lang_core::{control::Local, front_guard::*};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();

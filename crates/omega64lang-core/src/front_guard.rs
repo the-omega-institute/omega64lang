@@ -4073,44 +4073,56 @@ pub fn check_trial_pair(fs: &[Function], id: usize, child: usize, p: usize, mask
 
 #[cfg(verus_keep_ghost)]
 verus! {
-/// head is Loop. tail is the Get(11) in k 1 plus >k end.
-pub closed spec fn div_loop_code(fs: Seq<Function>, id: usize, head: int, tail: int) -> bool {
+/// Both long_div and sel_column_tables count from the Loop to the final increment.
+spec fn counted_loop(fs: Seq<Function>, id: usize, head: int, tail: int, slot: usize, limit: u64) -> bool {
     let c = fs[id as int].code@;
-    &&& id < fs.len() && fs[id as int].args == 8 && fs[id as int].slots == 27
+    &&& id < fs.len()
     &&& 0 <= head && head+7 < tail && tail+5 < c.len() && c.len() <= usize::MAX
     &&& c[head].kind == Kind::Loop
-    &&& c[head+1].kind == Kind::Local(Local::Get(11))
-    &&& c[head+2].kind == Kind::Local(Local::Push(64))
+    &&& c[head+1].kind == Kind::Local(Local::Get(slot))
+    &&& c[head+2].kind == Kind::Local(Local::Push(limit))
     &&& c[head+3].kind == Kind::Op(10)
     &&& c[head+4].kind == Kind::If((head+7) as usize)
     &&& c[head+5].kind == Kind::Break((tail+5) as usize)
     &&& c[head+6].kind == Kind::End(None)
-    &&& c[tail].kind == Kind::Local(Local::Get(11))
+    &&& c[tail].kind == Kind::Local(Local::Get(slot))
     &&& c[tail+1].kind == Kind::Local(Local::Push(1))
     &&& c[tail+2].kind == Kind::Op(0)
-    &&& c[tail+3].kind == Kind::Local(Local::Set(11))
+    &&& c[tail+3].kind == Kind::Local(Local::Set(slot))
     &&& c[tail+4].kind == Kind::End(Some(head as usize))
+}
+
+pub closed spec fn div_loop_code(fs: Seq<Function>, id: usize, head: int, tail: int) -> bool {
+    &&& counted_loop(fs,id,head,tail,11,64)
+    &&& fs[id as int].args == 8 && fs[id as int].slots == 27
 }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == div_loop_code(fs@,id,head as int,tail as int)))]
 fn check_div_loop(fs: &[Function], id: usize, head: usize, tail: usize) -> bool {
+    check_counted_loop(fs,id,head,tail,11,64) && fs[id].args == 8 && fs[id].slots == 27
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == counted_loop(fs@,id,head as int,tail as int,slot,limit),
+    ok ==> id < fs.len()))]
+fn check_counted_loop(fs: &[Function], id: usize, head: usize, tail: usize, slot: usize, limit: u64) -> bool {
     use Local::{Get, Push, Set};
-    if id >= fs.len() || fs[id].args != 8 || fs[id].slots != 27 { return false; }
+    if id >= fs.len() { return false; }
     let c = &fs[id].code;
     head < tail && tail-head > 7 && tail < c.len() && c.len()-tail > 5
         && matches!(c[head].kind, Kind::Loop)
-        && matches!(c[head+1].kind, Kind::Local(Get(11)))
-        && matches!(c[head+2].kind, Kind::Local(Push(64)))
+        && matches!(c[head+1].kind, Kind::Local(Get(i)) if i == slot)
+        && matches!(c[head+2].kind, Kind::Local(Push(x)) if x == limit)
         && matches!(c[head+3].kind, Kind::Op(10))
         && matches!(c[head+4].kind, Kind::If(i) if i == head+7)
         && matches!(c[head+5].kind, Kind::Break(i) if i == tail+5)
         && matches!(c[head+6].kind, Kind::End(None))
-        && matches!(c[tail].kind, Kind::Local(Get(11)))
+        && matches!(c[tail].kind, Kind::Local(Get(i)) if i == slot)
         && matches!(c[tail+1].kind, Kind::Local(Push(1)))
         && matches!(c[tail+2].kind, Kind::Op(0))
-        && matches!(c[tail+3].kind, Kind::Local(Set(11)))
+        && matches!(c[tail+3].kind, Kind::Local(Set(i)) if i == slot)
         && matches!(c[tail+4].kind, Kind::End(Some(i)) if i == head)
 }
 
@@ -4138,26 +4150,26 @@ impl DivHead {
         }
     }
 
-    pub proof fn advance(self, fs: Seq<Function>, id: usize, head: int, tail: int,
-        a: RowPoint, b: RowPoint)
-        requires div_loop_code(fs,id,head,tail), self.steps(fs,id,a,b),
-            a.active.id == id, a.active.slots.len() == 27, a.active.slots[11].value <= 64,
+    proof fn test(self, fs: Seq<Function>, id: usize, head: int, tail: int,
+        slot: usize, limit: u64, a: RowPoint, b: RowPoint)
+        requires counted_loop(fs,id,head,tail,slot,limit), self.steps(fs,id,a,b),
+            a.active.id == id, slot < a.active.slots.len(),
             a.active.vm.frame.pc == head, a.active.vm.stack.len() == a.active.vm.frame.base,
         ensures b.callers == a.callers, b.heaps == a.heaps, b.active.id == id,
             b.active.slots == a.active.slots, b.active.vm.stack == a.active.vm.stack,
             b.active.vm.frame.base == a.active.vm.frame.base,
             b.active.vm.frame.depth == a.active.vm.frame.depth,
             b.active.vm.fuel + 8 == a.active.vm.fuel,
-            b.active.vm.frame.pc == if a.active.slots[11].value == 64 { tail+5 } else { head+7 },
+            b.active.vm.frame.pc == if a.active.slots[slot as int].value == limit { tail+5 } else { head+7 },
     {
         let v = self.at;
-        let k = a.active.slots[11];
+        let k = a.active.slots[slot as int];
         let s = a.active.vm.stack;
         assert(v[1].frame.pc == head+1 && v[1].stack == s);
         assert(v[2].frame.pc == head+2 && v[2].stack == s.push(k));
-        assert(v[3].frame.pc == head+3 && v[3].stack == s.push(k).push(arg(64)));
-        blank_binary(fs,id,v[3],v[4],s,k,arg(64),10);
-        if k.value == 64 {
+        assert(v[3].frame.pc == head+3 && v[3].stack == s.push(k).push(arg(limit)));
+        blank_binary(fs,id,v[3],v[4],s,k,arg(limit),10);
+        if k.value == limit {
             assert(v[5].frame.pc == head+5 && v[5].stack == s);
         }
     }
@@ -4180,21 +4192,21 @@ impl DivTail {
         &&& step_result::<()>(fs,id as int,v[4],b.active.vm,Ok(ReplayProgress::Moved))
     }
 
-    pub proof fn advance(self, fs: Seq<Function>, id: usize, head: int, tail: int,
-        a: RowPoint, b: RowPoint)
-        requires div_loop_code(fs,id,head,tail), self.steps(fs,id,a,b),
-            a.active.id == id, a.active.slots.len() == 27, a.active.slots[11].value < 64,
+    proof fn increment(self, fs: Seq<Function>, id: usize, head: int, tail: int,
+        slot: usize, limit: u64, a: RowPoint, b: RowPoint)
+        requires counted_loop(fs,id,head,tail,slot,limit), self.steps(fs,id,a,b),
+            a.active.id == id, slot < a.active.slots.len(), a.active.slots[slot as int].value < limit,
             a.active.vm.frame.pc == tail, a.active.vm.stack.len() == a.active.vm.frame.base,
         ensures b.callers == a.callers, b.heaps == a.heaps, b.active.id == id,
-            b.active.slots == a.active.slots.update(11,self.at[3].stack.last()),
-            b.active.slots[11].value == a.active.slots[11].value+1,
-            b.active.slots[11].origin.is_some(), b.active.vm.stack == a.active.vm.stack,
+            b.active.slots == a.active.slots.update(slot as int,self.at[3].stack.last()),
+            b.active.slots[slot as int].value == a.active.slots[slot as int].value+1,
+            b.active.slots[slot as int].origin.is_some(), b.active.vm.stack == a.active.vm.stack,
             b.active.vm.frame.base == a.active.vm.frame.base,
             b.active.vm.frame.depth == a.active.vm.frame.depth,
             b.active.vm.fuel + 7 == a.active.vm.fuel, b.active.vm.frame.pc == head,
     {
         let v = self.at;
-        let k = a.active.slots[11];
+        let k = a.active.slots[slot as int];
         let s = a.active.vm.stack;
         assert(v[1].frame.pc == tail+1 && v[1].stack == s.push(k));
         assert(v[2].frame.pc == tail+2 && v[2].stack == s.push(k).push(arg(1)));
@@ -5725,7 +5737,7 @@ impl DivVisit {
             flag_appended(self.start,next,trial_column(initial,k as u64)),
     {
         reveal(DivVisit::steps);
-        self.head.advance(fs,id,115,229,self.start,self.round.start);
+        self.head.test(fs,id,115,229,11,64,self.start,self.round.start);
         assert(k < 64);
         self.round.advance(fs,id,122);
         self.middle.advance(fs,id,self.round.next,self.increment);
@@ -5733,7 +5745,7 @@ impl DivVisit {
         let m = self.round.next.active.slots;
         assert(l[11] == m[11]);
         dv::quotient_bit_step(initial[1].value,initial[2].value,k as u64);
-        self.tail.advance(fs,id,115,229,self.increment,next);
+        self.tail.increment(fs,id,115,229,11,64,self.increment,next);
         assert(l[21] == m[21] && l[22] == m[22] && l[23] == m[23] && l[24] == m[24]);
     }
 }
@@ -5827,7 +5839,7 @@ impl TrialLoop {
         }),
     {
         self.prefix(fs,id,neg,end,self.visits.len());
-        self.last.advance(fs,id,115,229,self.stop,self.check);
+        self.last.test(fs,id,115,229,11,64,self.stop,self.check);
         assert(self.visits.len() == 64);
         self.compare.advance(fs,id,neg,234,self.check,self.branch);
         if self.branch.active.vm.frame.pc == 244 {
@@ -8014,7 +8026,7 @@ impl TrialLoop {
         self.columns(fs,id,neg,end,64);
         assert(self.at(64) == self.stop);
         self.prefix(fs,id,neg,end,64);
-        self.last.advance(fs,id,115,229,self.stop,self.check);
+        self.last.test(fs,id,115,229,11,64,self.stop,self.check);
         self.compare.advance(fs,id,neg,234,self.check,self.branch);
         assert(end.heaps == self.stop.heaps);
     }
@@ -9464,6 +9476,8 @@ pub closed spec fn column_math_code(fs: Seq<Function>, id: usize) -> bool {
     let f = fs[id as int];
     &&& 53 < id < fs.len() && f.args == 3 && f.slots == 15 && f.code@.len() == 126
     &&& sel_bit_code(fs,53)
+    &&& counted_loop(fs,id,16,119,3,16)
+    &&& f.code@[124].kind == Kind::Local(Local::Push(0)) && f.code@[125].kind == Kind::Finish
     &&& forall |i:int| 0 <= i < 70 ==>
         (#[trigger] f.code@[column_pc(i)]).kind == COLUMN_OPS@[i]
 }
@@ -9477,6 +9491,8 @@ pub fn check_column_math(fs: &[Function], id: usize) -> bool {
     let f = &fs[id];
     let c = &f.code;
     if f.args != 3 || f.slots != 15 || c.len() != 126 { return false; }
+    if !check_counted_loop(fs,id,16,119,3,16) || !matches!(c[124].kind, Kind::Local(Local::Push(0)))
+        || !matches!(c[125].kind, Kind::Finish) { return false; }
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= 70, c.len() == 126, c@ == fs@[id as int].code@,
@@ -9993,6 +10009,187 @@ impl ColumnMath {
         assert(third[n] == l[2]);
         assert(ext_equal(third.take(n),s));
         self.at[118].table_push(fs,self.at[119],flags);
+    }
+}
+
+/// A successful loop iteration. The string builder between arithmetic and
+/// PC 97 must preserve the caller, counter and three existing output tables.
+pub struct ColumnVisit {
+    pub start: RowPoint,
+    pub head: DivHead,
+    pub math: ColumnMath,
+    pub sums: ReplayState,
+    pub pairs: ReplayState,
+    pub flags: ReplayState,
+    pub tail: DivTail,
+}
+
+spec fn column_frame(a: RowPoint, b: RowPoint) -> bool {
+    let x = a.active;
+    let y = b.active;
+    &&& b.callers == a.callers && y.id == x.id && y.slots.len() == 15
+    &&& y.vm.stack == x.vm.stack && y.vm.frame.base == x.vm.frame.base
+    &&& y.vm.frame.depth == x.vm.frame.depth
+    &&& y.slots[0] == x.slots[0] && y.slots[1] == x.slots[1] && y.slots[2] == x.slots[2]
+}
+
+spec fn column_tables(a: RowPoint) -> bool {
+    let l = a.active.slots;
+    let n = a.heaps.last().words().len();
+    let t = l[0].value;
+    let u = l[1].value;
+    let v = l[2].value;
+    &&& a.heaps.len() > 0 && a.heaps.last().valid()
+    &&& 0 < t < n && 0 < u < n && 0 < v < n && t != u && t != v && u != v
+}
+
+spec fn column_words(a: RowPoint, table: int) -> Seq<u64> {
+    a.heaps.last().words()[a.active.slots[table].value as int]@
+}
+
+impl ColumnVisit {
+    pub open spec fn strings_preserve(self) -> bool {
+        let a = self.math.next;
+        let b = self.math.at[97];
+        let l = b.active.slots;
+        &&& column_frame(a,b) && l[3] == a.active.slots[3]
+        &&& column_tables(b)
+        &&& l[13].value != l[0].value && l[13].value != l[1].value && l[13].value != l[2].value
+        &&& column_words(a,0) == column_words(b,0)
+        &&& column_words(a,1) == column_words(b,1)
+        &&& column_words(a,2) == column_words(b,2)
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize, next: RowPoint) -> bool {
+        let m = self.math;
+        &&& self.head.steps(fs,id,self.start,m.start) && m.start.active.vm.frame.pc == 23
+        &&& m.at.len() >= 120 && m.steps(fs,id) && m.uses(fs,id)
+        &&& self.strings_preserve()
+        &&& m.at[108].moved(fs,seq![],m.at[109],self.sums)
+        &&& m.at[111].moved(fs,seq![],m.at[112],self.pairs)
+        &&& m.at[118].moved(fs,seq![],m.at[119],self.flags)
+        &&& self.tail.steps(fs,id,m.at[119],next)
+    }
+
+    proof fn advance(self, fs: Seq<Function>, id: usize, b: RowPoint, k: nat)
+        requires column_math_code(fs,id), self.steps(fs,id,b), k <= 16,
+            self.start.active.id == id, self.start.active.vm.frame.pc == 16,
+            self.start.active.slots.len() == 15, self.start.active.slots[3].value == k,
+            self.start.active.vm.stack.len() == self.start.active.vm.frame.base,
+            column_tables(self.start),
+        ensures k < 16, column_frame(self.start,b), column_tables(b),
+            b.active.vm.frame.pc == 16, b.active.slots[3].value == k+1,
+            column_words(b,0) == column_words(self.start,0).push(self.math.at[97].active.slots[12].value),
+            column_words(b,1) == column_words(self.start,1).push(self.math.at[97].active.slots[13].value),
+            column_words(b,2) == column_words(self.start,2).push(column_index(k as u64)),
+    {
+        reveal(ColumnVisit::steps);
+        let a = self.start;
+        let m = self.math;
+        self.head.test(fs,id,16,119,3,16,a,m.start);
+        assert(k < 16);
+        m.advance(fs,id);
+        assert(column_frame(a,m.next));
+        m.append_sound(fs,id);
+        let l = m.at[97].active.slots;
+        let t = l[0].value as int;
+        let u = l[1].value as int;
+        let v = l[2].value as int;
+        let h = m.at[106].heaps.last();
+        assert(h.words()[t]@ == column_words(a,0));
+        assert(h.words()[u]@ == column_words(a,1));
+        assert(h.words()[v]@ == column_words(a,2));
+        m.publish(fs,id,self.sums,self.pairs,self.flags);
+        let x = m.at[109].heaps.last();
+        let y = m.at[112].heaps.last();
+        let z = m.at[119].heaps.last();
+        assert(x.words()[u] == h.words()[u] && x.words()[v] == h.words()[v]);
+        assert(y.words()[t] == x.words()[t] && y.words()[v] == x.words()[v]);
+        assert(z.words()[t] == y.words()[t] && z.words()[u] == y.words()[u]);
+        self.tail.increment(fs,id,16,119,3,16,m.at[119],b);
+    }
+}
+
+pub struct ColumnLoop {
+    pub start: RowPoint,
+    pub visits: Seq<ColumnVisit>,
+    pub stop: RowPoint,
+    pub last: DivHead,
+    pub zero: RowPoint,
+    pub exit: RowPoint,
+}
+
+impl ColumnLoop {
+    spec fn at(self, i: int) -> RowPoint {
+        if i == self.visits.len() { self.stop } else { self.visits[i].start }
+    }
+
+    pub closed spec fn entry(self, id: usize) -> bool {
+        let a = self.start;
+        &&& a.active.id == id && a.active.vm.frame.pc == 16
+        &&& a.active.vm.stack.len() == a.active.vm.frame.base
+        &&& a.active.slots.len() == 15 && a.active.slots[3].value == 0 && column_tables(a)
+        &&& column_words(a,0).len() == 0 && column_words(a,1).len() == 0 && column_words(a,2).len() == 0
+    }
+
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize) -> bool {
+        let x = self.zero;
+        let y = self.exit;
+        &&& self.start == self.at(0)
+        &&& forall |i:int| 0 <= i < self.visits.len() ==>
+            (#[trigger] self.visits[i]).steps(fs,id,self.at(i+1))
+        &&& self.last.steps(fs,id,self.stop,x) && x.active.vm.frame.pc == 124
+        &&& y.active.id == id && y.callers == x.callers && y.heaps == x.heaps
+        &&& parse_local(fs,id,x.active.vm,y.active.vm,x.active.slots,y.active.slots)
+    }
+
+    pub closed spec fn contents(self, a: RowPoint, k: nat) -> bool {
+        &&& column_frame(self.start,a) && column_tables(a) && a.active.slots[3].value == k
+        &&& column_words(a,0).len() == k && column_words(a,1).len() == k && column_words(a,2).len() == k
+        &&& forall |j:int| 0 <= j < k ==> ({
+            let l = (#[trigger] self.visits[j]).math.at[97].active.slots;
+            &&& column_words(a,0)[j] == l[12].value && column_words(a,1)[j] == l[13].value
+            &&& column_words(a,2)[j] == column_index(j as u64)
+        })
+    }
+
+    proof fn prefix(self, fs: Seq<Function>, id: usize, k: nat)
+        requires column_math_code(fs,id), self.entry(id), self.steps(fs,id), k <= self.visits.len(),
+        ensures k <= 16, self.at(k as int).active.vm.frame.pc == 16, self.contents(self.at(k as int),k),
+        decreases k,
+    {
+        if k > 0 {
+            self.prefix(fs,id,(k-1) as nat);
+            let v = self.visits[k-1];
+            let b = self.at(k as int);
+            assert(v.steps(fs,id,b));
+            v.advance(fs,id,b,(k-1) as nat);
+            assert forall |j:int| 0 <= j < k implies ({
+                let l = (#[trigger] self.visits[j]).math.at[97].active.slots;
+                &&& column_words(b,0)[j] == l[12].value && column_words(b,1)[j] == l[13].value
+                &&& column_words(b,2)[j] == column_index(j as u64)
+            }) by {
+                if j < k-1 {
+                    assert(column_words(v.start,2)[j] == column_index(j as u64));
+                }
+            }
+        }
+    }
+
+    /// Count visits from the real guard and back edge, including the final
+    /// break. The trace length is not supplied by the caller.
+    pub proof fn finish(self, fs: Seq<Function>, id: usize)
+        requires column_math_code(fs,id), self.entry(id), self.steps(fs,id),
+        ensures self.visits.len() == 16, self.contents(self.stop,16),
+            self.exit.heaps == self.stop.heaps, self.exit.callers == self.start.callers,
+            self.exit.active.id == id, self.exit.active.slots == self.stop.active.slots,
+            self.exit.active.vm.frame.pc == 125, self.exit.active.kind(fs) == Kind::Finish,
+            self.exit.active.vm.stack == self.start.active.vm.stack.push(arg(0)),
+            self.exit.active.vm.fuel + 9 == self.stop.active.vm.fuel,
+    {
+        self.prefix(fs,id,self.visits.len());
+        self.last.test(fs,id,16,119,3,16,self.stop,self.zero);
     }
 }
 }
