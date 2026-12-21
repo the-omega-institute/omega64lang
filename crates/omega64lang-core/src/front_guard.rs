@@ -7207,6 +7207,7 @@ impl UsedCall {
         &&& b.stack == a.stack && b.fuel + cost == a.fuel
     }
 
+    #[verifier::spinoff_prover]
     proof fn select(self, fs: Seq<Function>, id: usize, p: int, cond: int, q: int,
         g: usize, odd: bool, bit: u64, first: bool)
         requires used_code(fs,id), self.block(fs,id,p,cond,q),
@@ -13964,6 +13965,7 @@ impl EuclidRound {
     #[verifier::opaque]
     pub closed spec fn steps(self,fs:Seq<Function>,id:usize,word:usize,b:RowPoint) -> bool {
         let x = self.code;
+        &&& x.at.len() > 38
         &&& x.steps(fs,id,18,28) && self.writer.steps(fs,word,x.at[28],x.at[29])
         &&& x.steps(fs,id,29,38) && string_dispatch(fs,id,x.at[38],b)
     }
@@ -14009,7 +14011,7 @@ impl EuclidRound {
 
     #[verifier::spinoff_prover]
     proof fn advance(self,fs:Seq<Function>,id:usize,neg:usize,word:usize,b:RowPoint)
-        requires euclid_code(fs,id,neg,word),self.steps(fs,id,word,b), ({
+        requires euclid_code(fs,id,neg,word),self.steps(fs,id,word,b),self.code.at.len()>38, ({
             let a = self.code.at[18];
             &&& a.active.vm.frame.pc == 18 && a.active.slots.len() == 15
             &&& a.active.slots[11].value < 92 && a.heaps.len()>0 && a.heaps.last().valid()
@@ -14056,6 +14058,13 @@ impl EuclidRound {
         assert(v[38].active.vm.frame.pc == 38);
         assert(ext_equal(v[38].active.vm.stack,s));
         assert(b.active.vm.frame.pc == 12);
+        assert(v[18].active.id == id);
+        assert(v[30].active.vm.fuel+2 == v[29].active.vm.fuel);
+        assert(b.active.vm.fuel+42 == v[18].active.vm.fuel);
+        assert(b.active.vm.stack == s);
+        assert(b.callers == v[18].callers);
+        assert(b.active.vm.frame.base == v[18].active.vm.frame.base);
+        assert(b.active.vm.frame.depth == v[18].active.vm.frame.depth);
         assert(sum_frame(v[18],b,12,42));
     }
 }
@@ -14805,6 +14814,163 @@ impl ClockColumns {
         x.execute(fs,id,96,Kind::Local(Local::Set(8)));
         assert(ext_equal(self.start().active.vm.stack,a.vm.stack));
     }
+}
+
+pub struct EuclidGuard {
+    pub head: RowPoint,
+    pub load: RowPoint,
+    pub negation: NegCall,
+    pub branch: RowPoint,
+}
+
+impl EuclidGuard {
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize,to:RowPoint,last:bool) -> bool {
+        &&& string_dispatch(fs,id,self.head,self.load)
+        &&& string_local(fs,id,self.load,self.negation.caller)
+        &&& self.negation.steps(fs,neg)
+        &&& string_dispatch(fs,id,self.negation.next,self.branch)
+        &&& if last { self.branch.active.vm.frame.pc == 16 && string_dispatch(fs,id,self.branch,to) }
+            else { self.branch.active.vm.frame.pc == 18 && self.branch == to }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn test(self,fs:Seq<Function>,id:usize,neg:usize,word:usize,to:RowPoint,last:bool)
+        requires euclid_code(fs,id,neg,word),self.steps(fs,id,neg,to,last),
+            self.head.active.vm.frame.pc == 12,self.head.active.slots.len() == 15,
+        ensures ({
+            let a = self.head;
+            &&& a.active.id == id && to.active.id == id
+            &&& sum_frame(a,to,if last {39int} else {18int},10)
+            &&& to.active.slots == a.active.slots && to.heaps == a.heaps
+            &&& last == (a.active.slots[14].value == 0)
+        }),
+    {
+        reveal(EuclidGuard::steps);
+        let a = self.head;
+        let s = a.active.vm.stack;
+        let n = self.negation;
+        assert(self.load.active.vm.frame.pc == 13);
+        assert(n.caller.active.vm.stack == s.push(a.active.slots[14]));
+        n.advance(fs,neg);
+        assert(ext_equal(n.caller.active.vm.stack.take(s.len() as int),s));
+        assert(n.next.active.vm.frame.pc == 15);
+        assert(self.branch.active.vm.frame.pc == if a.active.slots[14].value == 0 {16int} else {18int});
+        assert(ext_equal(self.branch.active.vm.stack,s));
+    }
+}
+
+pub open spec fn euclid_text(a:u64,b:u64) -> Seq<u64>
+    decreases b,
+{
+    if b == 0 { seq![] } else {
+        let r = (a % b) as u64;
+        remainder_text(r) + euclid_text(b,r)
+    }
+}
+
+pub open spec fn divisor_mask(a:u64,b:u64,mask:u64) -> u64
+    decreases b,
+{
+    if b == 0 { mask } else { divisor_mask(b,(a % b) as u64,mask & b) }
+}
+
+pub struct EuclidLoop {
+    pub visits: Seq<EuclidGuard>,
+    pub rounds: Seq<EuclidRound>,
+    pub exit: RowPoint,
+}
+
+impl EuclidLoop {
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize,word:usize) -> bool {
+        let n = self.rounds.len() as int;
+        &&& self.visits.len() == n+1
+        &&& self.visits[n].steps(fs,id,neg,self.exit,true)
+        &&& forall |i:int| 0 <= i < n ==> {
+            let r = #[trigger] self.rounds[i];
+            &&& r.code.at.len() > 38
+            &&& self.visits[i].steps(fs,id,neg,r.code.at[18],false)
+            &&& r.steps(fs,id,word,self.visits[i+1].head)
+        }
+    }
+    #[verifier::spinoff_prover]
+    proof fn suffix(self,fs:Seq<Function>,id:usize,neg:usize,word:usize,i:int)
+        requires euclid_code(fs,id,neg,word), self.steps(fs,id,neg,word),
+            0 <= i <= self.rounds.len(), ({
+            let a = self.visits[i].head;
+            let l = a.active.slots;
+            &&& a.active.vm.frame.pc == 12 && l.len() == 15
+            &&& a.heaps.len()>0 && a.heaps.last().valid()
+            &&& 0 < l[7].value < a.heaps.last().words().len()
+            &&& l[11].value + crate::native_k5::divisions(l[13].value,l[14].value) <= 92
+        }),
+        ensures ({
+            let a = self.visits[i].head;
+            let l = a.active.slots;
+            let b = self.exit;
+            let m = b.active.slots;
+            let n = self.rounds.len()-i;
+            let x = l[13].value;
+            let y = l[14].value;
+            let d = l[7].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let text = euclid_text(x,y);
+            &&& sum_frame(a,b,39,10+52*n) && a.active.id == id
+            &&& m.len() == 15 && m[11].value == l[11].value+n && m[14].value == 0
+            &&& m[12].value == divisor_mask(x,y,l[12].value)
+            &&& forall |j:int| 0 <= j < 11 && j != 9 ==> (#[trigger] m[j]) == l[j]
+            &&& n == crate::native_k5::divisions(x,y)
+            &&& text.len() == crate::business_bounds::clock_bytes(x,y)
+            &&& b.heaps.len() == a.heaps.len()+2*n && z.valid()
+            &&& h.edited(&z,d as usize,h.words()[d]@+text) && h.grew(&z,text.len() as int)
+        }),
+        decreases self.rounds.len()-i,
+    {
+        let g = self.visits[i];
+        let a = g.head;
+        let l = a.active.slots;
+        let b = self.exit;
+        let x = l[13].value;
+        let y = l[14].value;
+        let d = l[7].value as int;
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        if i == self.rounds.len() {
+            g.test(fs,id,neg,word,b,true);
+            assert(y == 0);
+            assert(ext_equal(h.words()[d]@+euclid_text(x,y),h.words()[d]@));
+            assert(h.grew(&z,0));
+        } else {
+            let r = self.rounds[i];
+            let q = self.visits[i+1].head;
+            let p = r.code.at[18];
+            g.test(fs,id,neg,word,p,false);
+            assert(y != 0);
+            let t = (x%y) as u64;
+            assert(crate::native_k5::divisions(x,y) == 1+crate::native_k5::divisions(y,t));
+            remainder_length(y,t);
+            r.advance(fs,id,neg,word,q);
+            assert(q.active.slots[7] == l[7]);
+            assert(q.active.slots[13].value == y && q.active.slots[14].value == t);
+            self.suffix(fs,id,neg,word,i+1);
+            let k = q.heaps.last();
+            assert(sum_frame(a,b,39,10+52*(self.rounds.len()-i)));
+            assert(ext_equal(z.words()[d]@,h.words()[d]@+euclid_text(x,y)));
+            assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+                #[trigger] z.words()[j] == h.words()[j] by { assert(k.words()[j] == h.words()[j]); }
+            assert forall |j:int| 0 <= j < 11 && j != 9 implies
+                #[trigger] b.active.slots[j] == l[j] by { assert(q.active.slots[j] == l[j]); }
+        }
+    }
+}
+
+proof fn remainder_length(a:u64,b:u64)
+    ensures 0 <= crate::native_k5::divisions(a,b) <= crate::business_bounds::clock_bytes(a,b),
+        euclid_text(a,b).len() == crate::business_bounds::clock_bytes(a,b),
+    decreases b,
+{
+    if b != 0 { remainder_length(b,(a%b) as u64); }
 }
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
