@@ -23497,6 +23497,7 @@ proof fn band_sound(a:u64,b:u64,d:u64,slot:u64)
 {
     use crate::division_proof::{trial_word,trial_column};
     let p = a >> 1;
+    assert((a >> 1) >> 1 < b) by(bit_vector) requires a >> 1 < b;
     let l = first_one(b);
     if slot == 8 {
         if p != 9223372036854775807u64 {
@@ -23574,6 +23575,7 @@ proof fn band_complete(a:u64,b:u64,d:u64,k:u64,j:u64)
         requires n < b,band(b),d < 63,first_one(b) == 1u64 << d,j < 64,col == trial_column(n,b,j);
 }
 
+#[verifier::spinoff_prover]
 proof fn band_exact(s:u64,a:u64,b:u64,slot:u64)
     requires band(b),a >> 1 < b,8 <= slot < 16,trial_seen(a,b,0,slot) ==> slot_set(s,slot),
         first_one(b) >= 4 ==> slot_set(s,8),
@@ -23582,6 +23584,7 @@ proof fn band_exact(s:u64,a:u64,b:u64,slot:u64)
         == (slot_set(s,slot) || pair_seen(a,b,slot)),
 {
     use crate::division_proof::{trial_word,trial_column};
+    assert((a >> 1) >> 1 < b) by(bit_vector) requires a >> 1 < b;
     let d = band_shift(a >> 1,b);
     let q = (a >> 1) >> d;
     assert(slot_set(band_flags(s,a,b,q),slot) == (slot_set(s,slot) || band_hit(a,b,q,slot)))
@@ -25304,6 +25307,7 @@ impl FieldReturn {
     }
 
     /// From parse PC 17 to the actual start of the copying instructions.
+    #[verifier::spinoff_prover]
     proof fn copy_entry(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
         row: usize, frame: Seq<u64>, run: FieldTrace, t: u64,
         before: &ReplayHeap, s: Seq<u8>, src: u64, p: int, lead: FieldLead, body: FieldBody)
@@ -25650,6 +25654,7 @@ impl FieldAppend {
         }
     }
 
+    #[verifier::spinoff_prover]
     pub proof fn copy_field(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
         row: usize, frame: Seq<u64>, run: FieldTrace, t: u64, before: &ReplayHeap, s: Seq<u8>,
         src: u64, p: int, ret: FieldReturn, lead: FieldLead, body: FieldBody,
@@ -25704,6 +25709,7 @@ impl FieldAppend {
         }
     }
 
+    #[verifier::spinoff_prover]
     pub proof fn insert_field(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
         row: usize, frame: Seq<u64>, run: FieldTrace, t: u64, before: &ReplayHeap, s: Seq<u8>,
         src: u64, p: int, ret: FieldReturn, lead: FieldLead, body: FieldBody,
