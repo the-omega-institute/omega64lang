@@ -17219,6 +17219,8 @@ impl ProperScan {
         &&& self.returned.active.vm.frame.depth == a.active.vm.frame.depth
         &&& self.returned.callers == a.callers
         &&& n <= l[2].value
+        &&& self.visits.len() == n + if self.full {0int} else {1int}
+        &&& !self.full ==> self.visits[n].head.active.slots == m
         &&& if self.full {m[8].value == 65280} else {n == l[2].value && m[1].value == 0}
         &&& m[8] == if i < n { self.rounds[n-1].exit.active.vm.stack.last() } else {l[8]}
     }
@@ -17350,6 +17352,165 @@ impl FinalScan {
         self.selected(fs,board,id,guard,neg,used,prefix,select);
         if !self.returns {
             scan.finish(fs,id,neg,slots,hard,select.start().active.slots[11].value);
+        }
+    }
+}
+
+// Read the subtraction columns directly, independently of the optimized
+// dispatch, lookup tables and the point where the VM stops scanning.
+pub open spec fn trial_seen(a:u64,b:u64,k:u64,slot:u64) -> bool {
+    exists |j:u64| j < 64 && #[trigger] crate::division_proof::trial_column(
+        crate::division_proof::trial_word(a,b,k),b,j) == slot
+}
+
+pub open spec fn pair_seen(a:u64,b:u64,slot:u64) -> bool {
+    exists |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot)
+}
+
+pub open spec fn chain_seen(a:u64,b:u64,slot:u64) -> bool
+    decreases b,
+{
+    b != 0 && (pair_seen(a,b,slot) || chain_seen(b,(a%b) as u64,slot))
+}
+
+pub open spec fn slot_set(mask:u64,slot:u64) -> bool {
+    mask & (1u64 << slot) != 0
+}
+
+proof fn full_slot(slot:u64)
+    requires 8 <= slot < 16,
+    ensures slot_set(65280,slot),
+{
+    assert(65280u64 & (1u64 << slot) != 0) by(bit_vector) requires 8 <= slot < 16;
+}
+
+pub proof fn pair_seen_exact(a:u64,b:u64,sel:u64,slot:u64)
+    requires b > 0,8 <= slot < 16,
+    ensures slot_set(crate::division_proof::trial_board(sel,a,b,64),slot)
+        == (slot_set(sel,slot) || pair_seen(a,b,slot)),
+{
+    use crate::division_proof::{division_trial_slots,trial_column,trial_word};
+    division_trial_slots(30,a,b,0,sel,slot);
+    if pair_seen(a,b,slot) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot);
+        let j = choose |j:u64| j < 64 && #[trigger] trial_column(trial_word(a,b,k),b,j) == slot;
+        assert(trial_column(trial_word(a,b,k),b,j) == slot);
+    } else if exists |k:u64,j:u64| k < 64 && j < 64 &&
+        #[trigger] trial_column(trial_word(a,b,k),b,j) == slot {
+        let (k,j) = choose |k:u64,j:u64| k < 64 && j < 64 &&
+            #[trigger] trial_column(trial_word(a,b,k),b,j) == slot;
+        assert(trial_seen(a,b,k,slot));
+    }
+}
+
+// The first pass can only add real columns. Even a saturated first pass
+// must provide a witness for every bit not present in its original seed.
+#[verifier::spinoff_prover]
+proof fn last_trials_sound(a:u64,b:u64,sel:u64,short:bool,slot:u64)
+    requires 8 <= slot < 16,
+    ensures ({
+        let v = last_trials(a,b,sel,short);
+        &&& slot_set(sel,slot) ==> slot_set(v.0,slot)
+        &&& slot_set(v.0,slot) ==> slot_set(sel,slot) || chain_seen(a,b,slot)
+        &&& v.2 ==> v.0 == 65280
+    }),
+    decreases b,
+{
+    if b != 0 {
+        clock_final_exact(sel,a,b,short,slot);
+        let out = clock_final_bits(sel,a,b,short);
+        if slot_set(out,slot) && !slot_set(sel,slot) {
+            assert(trial_seen(a,b,0,slot));
+            assert(pair_seen(a,b,slot));
+        }
+        if out != 65280 { last_trials_sound(b,(a%b) as u64,out,short,slot); }
+    }
+}
+
+impl TrialDispatch {
+    // The observed child has to cover this particular pair. This includes
+    // any previously established flags (including the k=0 trial).
+    pub open spec fn covers(self,slot:u64) -> bool {
+        let e = self.entered.active.slots;
+        let out = self.exit.active.vm.stack.last().value;
+        slot_set(out,slot) == (slot_set(e[0].value,slot) || pair_seen(e[1].value,e[2].value,slot))
+    }
+}
+
+impl ProperScan {
+    #[verifier::spinoff_prover]
+    proof fn read_slot(self,i:int,slot:u64,slots:usize,hard:usize,count:u64)
+        requires 8 <= slot < 16,0 <= i < self.visits.len(),self.outcome(0),
+            forall |j:int| i <= j < self.rounds.len() ==> #[trigger] self.aligned(j,slots,hard,count),
+            forall |j:int| i <= j < self.rounds.len() ==> (#[trigger] self.rounds[j]).covers(slot),
+        ensures ({
+            let l = self.visits[i].head.active.slots;
+            slot_set(self.returned.active.slots[8].value,slot)
+                == (slot_set(l[8].value,slot) || chain_seen(l[0].value,l[1].value,slot))
+        }),
+        decreases self.visits.len()-i,
+    {
+        let n = self.rounds.len() as int;
+        let l = self.visits[i].head.active.slots;
+        if i == n {
+            assert(l[1].value == 0);
+        } else {
+            let r = self.rounds[i];
+            assert(self.aligned(i,slots,hard,count));
+            assert(r.covers(slot));
+            assert(l[1].value > 0);
+            if self.full && i+1 == n {
+                full_slot(slot);
+            } else {
+                let t = self.visits[i+1].head.active.slots;
+                assert(t[1].value == l[0].value % l[1].value);
+                self.read_slot(i+1,slot,slots,hard,count);
+            }
+        }
+    }
+}
+
+impl FinalScan {
+    // Exact per column, including any initial presets, given local child coverage
+    // in addition to the successful instruction trace used by composed.
+    #[verifier::spinoff_prover]
+    pub proof fn exact_slot(self,fs:Seq<Function>,board:usize,id:usize,guard:usize,
+        neg:usize,used:usize,slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,
+        scan:ProperScan,slot:u64)
+        requires 8 <= slot < 16, select_clock_code(fs,board,id,guard,neg),select.trial_steps(fs,board,id),
+            select.start().active.vm.frame.pc == 47,select.start().active.slots.len() == 15,
+            select.start().active.slots[11].value < 28,select.entered == prefix.start(),
+            select.start().active.slots[11].value == crate::native_k5::divisions(
+                select.start().active.slots[0].value,select.start().active.slots[1].value),
+            trial_start_code(fs,id,neg),prefix.steps(fs,id,neg),
+            final_scan_code(fs,id,neg,used),self.steps(fs,id,neg,used),self.start() == prefix.end(),
+            proper_scan_code(fs,id,neg),trial_dispatch_code(fs,id,slots,hard),
+            if self.returns {self.exit == select.exit} else {
+                scan.steps(fs,id,neg,slots,hard) && scan.start() == self.exit && scan.exit == select.exit
+            },
+            !self.returns ==> forall |j:int| 0 <= j < scan.rounds.len() ==>
+                (#[trigger] scan.rounds[j]).covers(slot),
+        ensures ({
+            let l = select.start().active.slots;
+            let x = l[0].value;
+            let y = l[1].value;
+            let count = l[11].value;
+            slot_set(select.trial_mask(),slot) ==
+                (slot_set(trial_start_mask(x,y,count),slot) || chain_seen(x,y,slot))
+        }),
+    {
+        self.composed(fs,board,id,guard,neg,used,slots,hard,prefix,select,scan);
+        let l = select.start().active.slots;
+        let x = l[0].value;
+        let y = l[1].value;
+        let count = l[11].value;
+        let sel = trial_start_mask(x,y,count);
+        last_trials_sound(x,y,sel,count < 4,slot);
+        if self.returns {
+            full_slot(slot);
+        } else {
+            assert(scan.visits.len() > 0);
+            scan.read_slot(0,slot,slots,hard,count);
         }
     }
 }
