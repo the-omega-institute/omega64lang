@@ -20783,6 +20783,50 @@ proof fn early_head_sound(s:u64,a:u64,b:u64,low:u64,slot:u64)
 }
 
 impl SumPart {
+    // Both ordinary-divisor paths compute the low bit and test bit 63
+    // before choosing between doubling and saturation.
+    #[verifier::spinoff_prover]
+    proof fn non_power_head(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_late_code(fs,id,neg),self.steps(fs,id,103,112),
+            string_dispatch(fs,id,self.at[112],self.at[185]),self.steps(fs,id,185,188),
+            self.at[103].active.vm.frame.pc == 103,self.at[103].active.slots.len() == 19,
+            ({
+                let b = self.at[103].active.slots[2].value;
+                b != b & 0u64.wrapping_sub(b)
+            }),
+        ensures ({
+            let v = self.at[103].active;
+            let b = v.slots[2].value;
+            let w = self.at[188].active;
+            &&& w.vm.frame.pc == 188 && w.vm.stack.drop_last() == v.vm.stack
+            &&& w.vm.stack.last().value == b >> 63
+            &&& w.slots == v.slots.update(4,w.slots[4])
+            &&& w.slots[4].value == b & 0u64.wrapping_sub(b)
+        }),
+    {
+        let z = self.at;
+        let s = z[103].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.execute(fs,id,103,SLOTS_POWER@[0]);
+        self.execute(fs,id,104,SLOTS_POWER@[1]);
+        self.execute(fs,id,105,SLOTS_POWER@[2]);
+        self.execute(fs,id,106,SLOTS_POWER@[3]);
+        self.execute(fs,id,107,SLOTS_POWER@[4]);
+        self.execute(fs,id,108,SLOTS_POWER@[5]);
+        assert(ext_equal(z[109].active.vm.stack,s));
+        self.execute(fs,id,109,SLOTS_POWER@[6]);
+        self.execute(fs,id,110,SLOTS_POWER@[7]);
+        self.execute(fs,id,111,SLOTS_POWER@[8]);
+        assert(c[112].kind == Kind::If(185));
+        assert(ext_equal(z[112].active.vm.stack.drop_last(),s));
+        self.execute(fs,id,185,SLOTS_LATE@[0]);
+        self.execute(fs,id,186,SLOTS_LATE@[1]);
+        self.execute(fs,id,187,SLOTS_LATE@[2]);
+        assert(ext_equal(z[188].active.vm.stack.drop_last(),s));
+        let m = z[188].active.slots;
+        assert(ext_equal(m,z[103].active.slots.update(4,m[4])));
+    }
+
     spec fn short_return_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize) -> bool {
         &&& self.at.len() > 331
         &&& self.steps(fs,id,322,327) && self.trial_start_if(fs,id,327,331)
@@ -20856,17 +20900,12 @@ impl SlotsLateTrace {
     }
 
     proof fn op(self,fs:Seq<Function>,id:usize,neg:usize,i:int)
-        requires slots_late_code(fs,id,neg),103 <= i < 112 || 185 <= i < 216 && i != 208,
+        requires slots_late_code(fs,id,neg),189 <= i < 216,i != 208,
             self.code.edge(fs,id,i),self.code.at[i].active.vm.frame.pc == i,
-        ensures self.code.executed(fs,id,i,if i < 112 {SLOTS_POWER@[i-103]} else {SLOTS_LATE@[i-185]}),
+        ensures self.code.executed(fs,id,i,SLOTS_LATE@[i-185]),
     {
-        if i < 112 {
-            assert(fs[id as int].code@[i].kind == SLOTS_POWER@[i-103]);
-            self.code.execute(fs,id,i,SLOTS_POWER@[i-103]);
-        } else {
-            assert(fs[id as int].code@[i].kind == SLOTS_LATE@[i-185]);
-            self.code.execute(fs,id,i,SLOTS_LATE@[i-185]);
-        }
+        assert(fs[id as int].code@[i].kind == SLOTS_LATE@[i-185]);
+        self.code.execute(fs,id,i,SLOTS_LATE@[i-185]);
     }
 
     #[verifier::spinoff_prover]
@@ -20896,20 +20935,7 @@ impl SlotsLateTrace {
         let b = l[2].value;
         let s = z[103].active.vm.stack;
         let c = fs[id as int].code@;
-        self.op(fs,id,neg,103);
-        self.op(fs,id,neg,104);
-        self.op(fs,id,neg,105);
-        self.op(fs,id,neg,106);
-        self.op(fs,id,neg,107);
-        self.op(fs,id,neg,108);
-        self.op(fs,id,neg,109);
-        self.op(fs,id,neg,110);
-        self.op(fs,id,neg,111);
-        assert(c[112].kind == Kind::If(185));
-        assert(ext_equal(z[112].active.vm.stack.drop_last(),s));
-        self.op(fs,id,neg,185);
-        self.op(fs,id,neg,186);
-        self.op(fs,id,neg,187);
+        self.code.non_power_head(fs,id,neg);
         assert(b >> 63 == 0) by(bit_vector) requires b < 9223372036854775808u64;
         assert(c[188].kind == Kind::If(192));
         assert(ext_equal(z[188].active.vm.stack.drop_last(),s));
@@ -21123,16 +21149,13 @@ impl SlotsEarlyTrace {
     proof fn op(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,p:int)
         requires slots_early_code(fs,id,neg,used),self.code.edge(fs,id,p),
             self.code.at[p].active.vm.frame.pc == p,
-            103 <= p < 112 || 185 <= p < 200 || 216 <= p < 322 &&
+            189 <= p < 200 || 216 <= p < 322 &&
                 p != 219 && p != 231 && p != 242 && p != 252 && p != 256 && p != 274 &&
                 p != 284 && p != 289 && p != 293 && p != 308 && p != 317,
-        ensures self.code.executed(fs,id,p,if p < 112 {SLOTS_POWER@[p-103]}
-            else if p < 216 {SLOTS_LATE@[p-185]} else {SLOTS_EARLY@[p-216]}),
+        ensures self.code.executed(fs,id,p,if p < 216 {SLOTS_LATE@[p-185]} else {SLOTS_EARLY@[p-216]}),
     {
         let c = fs[id as int].code@;
-        if p < 112 {
-            assert(c[p].kind == SLOTS_POWER@[p-103]);
-        } else if p < 216 {
+        if p < 216 {
             assert(c[p].kind == SLOTS_LATE@[p-185]);
         } else {
             assert(c[p].kind == early_op(p,neg,used));
@@ -21200,20 +21223,7 @@ impl SlotsEarlyTrace {
         let l = z[103].active.slots;
         let s = z[103].active.vm.stack;
         let c = fs[id as int].code@;
-        self.op(fs,id,neg,used,103);
-        self.op(fs,id,neg,used,104);
-        self.op(fs,id,neg,used,105);
-        self.op(fs,id,neg,used,106);
-        self.op(fs,id,neg,used,107);
-        self.op(fs,id,neg,used,108);
-        self.op(fs,id,neg,used,109);
-        self.op(fs,id,neg,used,110);
-        self.op(fs,id,neg,used,111);
-        assert(c[112].kind == Kind::If(185));
-        assert(ext_equal(z[112].active.vm.stack.drop_last(),s));
-        self.op(fs,id,neg,used,185);
-        self.op(fs,id,neg,used,186);
-        self.op(fs,id,neg,used,187);
+        self.code.non_power_head(fs,id,neg);
         assert(c[188].kind == Kind::If(192));
         assert(ext_equal(z[188].active.vm.stack.drop_last(),s));
         if self.code.trial_start_taken(188) {
