@@ -14084,7 +14084,7 @@ impl ColumnCall {
             &&& w.next.active.vm.stack == w.start().active.vm.stack.push(arg(0))
             &&& e.words()[g]@ == h.words()[g]@ + sum_text(n,1,n ^ 1u64 ^ m,64)
             &&& e.words()[s]@ == h.words()[s]@ + out
-            &&& h.grew(&e,1152+out.len()) && retains(&a,&e,r[4].value,a.words().len())
+            &&& h.grew(&e,1152+out.len() as int) && retains(&a,&e,r[4].value,a.words().len())
         }),
     {
         w.prepare(fs,clock,reader,board);
