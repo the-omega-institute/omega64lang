@@ -12066,22 +12066,20 @@ impl ColumnCall {
     /// first sixteen records and checked extension writes. Only the minimum
     /// lengths needed by each reader are required of the new suffixes.
     pub proof fn readers(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>,
-        log: Seq<ColumnEffect>, keys: Seq<u64>)
+        z: ReplayHeap, keys: Seq<u64>)
         requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
             self.buffers.start.active.slots.len() == 36,
             self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
             ({
                 let a = self.next.heaps.last();
                 let l = self.next.active.slots;
-                let z = extended_heap(a,log,log.len());
-                &&& extensions(a,bytes,l[25].value,log)
+                &&& extended_columns(a,z,l[25].value)
                 &&& 48 <= z.words()[l[25].value as int]@.len()
                 &&& 42 <= z.words()[l[26].value as int]@.len()
                 &&& forall |i:int| 0 <= i < keys.len() ==> #[trigger] keys[i] < z.words()[l[25].value as int]@.len()
             }),
         ensures ({
             let l = self.next.active.slots;
-            let z = extended_heap(self.next.heaps.last(),log,log.len());
             let t = l[25].value;
             let u = l[26].value;
             &&& division_tables(&z,l[23].value,l[24].value,t,u)
@@ -12096,10 +12094,8 @@ impl ColumnCall {
         self.finish(fs,parent,id,bytes);
         let l = self.next.active.slots;
         let a = self.next.heaps.last();
-        let z = extended_heap(a,log,log.len());
         let t = l[25].value;
         let u = l[26].value;
-        keep_columns(a,bytes,t,log,log.len());
         self.published(fs,parent,id,bytes,z);
         let goal = l[23].value;
         let sound = l[24].value;
@@ -12214,38 +12210,6 @@ proof fn pair_text(z: ReplayHeap, t: u64, a: u64, b: u64, c: u64, n: nat, j: nat
         assert(sum_text(a,b,c,(2*j-1) as nat) == prior+low);
         assert(sum_text(a,b,c,2*j) == (prior+low)+high);
         assert(ext_equal((prior+low)+high,prior+(low+high)));
-    }
-}
-
-impl ColumnCall {
-    /// Both sum_word and the live part of clock_board consume even widths.
-    /// A successful concatenation supplies the same bytes as individual
-    /// column witnesses in ascending bit order.
-    pub proof fn sum_output(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>,
-        log: Seq<ColumnEffect>, a: u64, b: u64, c: u64, n: nat)
-        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
-            self.buffers.start.active.slots.len() == 36,
-            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
-            n <= 32, ({
-                let h = self.next.heaps.last();
-                let l = self.next.active.slots;
-                let z = extended_heap(h,log,log.len());
-                &&& extensions(h,bytes,l[25].value,log)
-                &&& sum_pairs(z,l[25].value)
-                &&& 42 <= z.words()[l[26].value as int]@.len()
-            }),
-        ensures ({
-            let l = self.next.active.slots;
-            let z = extended_heap(self.next.heaps.last(),log,log.len());
-            let keys = sum_keys(a,b,c,n);
-            &&& cat_ready(&z,l[23].value,l[25].value,keys)
-            &&& cat_words(&z,l[25].value,keys,n) == sum_text(a,b,c,2*n)
-        }),
-    {
-        let z = extended_heap(self.next.heaps.last(),log,log.len());
-        let t = self.next.active.slots[25].value;
-        pair_text(z,t,a,b,c,n,n);
-        self.readers(fs,parent,id,bytes,log,sum_keys(a,b,c,n));
     }
 }
 
@@ -12617,7 +12581,7 @@ impl SumPart {
 }
 
 
-spec fn sum_start(a: RowPoint, id: usize, p: int) -> bool {
+pub open spec fn sum_start(a: RowPoint, id: usize, p: int) -> bool {
     &&& a.active.id == id && a.active.slots.len() == 7 && a.active.vm.frame.pc == p
     &&& a.active.vm.stack.len() == a.active.vm.frame.base
     &&& a.heaps.len() > 0 && a.heaps.last().valid()
@@ -13045,7 +13009,7 @@ impl SumSuffix {
     }
 }
 
-spec fn built_pairs(h:ReplayHeap,z:ReplayHeap,t:u64) -> bool {
+pub open spec fn built_pairs(h:ReplayHeap,z:ReplayHeap,t:u64) -> bool {
     let n = h.words().len() as int;
     let tbl = z.words()[t as int]@;
     &&& z.valid() && z.words().len() == n+65 && tbl.len() == 113
@@ -13060,7 +13024,7 @@ spec fn built_pairs(h:ReplayHeap,z:ReplayHeap,t:u64) -> bool {
 impl SumSuffix {
     /// End at Finish, before the control return. Both loop lengths
     /// follow from the final break, not a supplied count.
-    pub proof fn finish(self, fs:Seq<Function>, id:usize)
+    proof fn finish(self, fs:Seq<Function>, id:usize)
         requires sum_code(fs,id), self.steps(fs,id), sum_start(self.start(),id,56), ({
             let a = self.start();
             let t = a.active.slots[0].value;
@@ -13109,6 +13073,88 @@ impl SumSuffix {
             assert(u.words()[n+k]@ == pair_string(k));
             assert(z.words()[n+k] == u.words()[n+k]);
         }
+    }
+}
+
+
+proof fn keep_built(a:ReplayHeap,h:ReplayHeap,z:ReplayHeap,t:u64)
+    requires extended_columns(a,h,t), h.words()[t as int]@.len() == 48, built_pairs(h,z,t),
+    ensures extended_columns(a,z,t), z.words()[t+1] == h.words()[t+1],
+{
+    let n = h.words().len();
+    let old = a.words()[t as int]@;
+    let tbl = z.words()[t as int]@;
+    assert forall |j:int| 0 <= j < a.words().len() && (j < t || t+2 < j) implies
+        #[trigger] z.words()[j] == a.words()[j] by {
+        assert(h.words()[j] == a.words()[j]);
+    }
+    assert forall |j:int| 0 <= j < old.len() implies #[trigger] tbl[j] == old[j] by {
+        assert(tbl[j] == h.words()[t as int]@[j]);
+    }
+    assert forall |j:int| old.len() <= j < tbl.len() implies
+        ({
+            let v = #[trigger] tbl[j];
+            a.words().len() <= v < z.words().len()
+        }) by {
+        if j < 48 { assert(tbl[j] == h.words()[t as int]@[j]); }
+        else { assert(tbl[j] == n+j-48); }
+    }
+    assert(z.words()[t+1] == h.words()[t+1] && z.words()[t+2] == h.words()[t+2]);
+    extend_one_table(a,h,z,t+1,false);
+    extend_one_table(a,h,z,t+2,true);
+}
+
+impl ColumnCall {
+    /// The checked prefix of expansion now ends at extra_tables PC 56.
+    /// The VM suffix proves all 64 pairs and the padding from the
+    /// retained single columns, without assuming their final contents.
+    pub proof fn sum_output(self, fs:Seq<Function>, parent:usize, id:usize, bytes:Seq<u8>,
+        log:Seq<ColumnEffect>, extra:usize, tail:SumSuffix, a:u64, b:u64, c:u64, n:nat)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
+            self.buffers.start.active.slots.len() == 36,
+            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
+            sum_code(fs,extra), tail.steps(fs,extra), sum_start(tail.start(),extra,56),
+            n <= 32, ({
+                let h = self.next.heaps.last();
+                let l = self.next.active.slots;
+                let x = extended_heap(h,log,log.len());
+                &&& extensions(h,bytes,l[25].value,log)
+                &&& forall |j:int| 0 <= j < log.len() ==> (#[trigger] log[j]).out.is_ok()
+                &&& x == tail.start().heaps.last() && tail.start().active.slots[0] == l[25]
+                &&& x.words()[l[25].value as int]@.len() == 48
+                &&& x.words()[l[26].value as int]@.len() == 42
+            }),
+        ensures ({
+            let l = self.next.active.slots;
+            let z = tail.exit().heaps.last();
+            let keys = sum_keys(a,b,c,n);
+            let t = l[25].value;
+            &&& built_pairs(tail.start().heaps.last(),z,t)
+            &&& division_tables(&z,l[23].value,l[24].value,t,l[26].value)
+            &&& cat_ready(&z,l[23].value,t,keys)
+            &&& cat_words(&z,t,keys,n) == sum_text(a,b,c,2*n)
+            &&& tail.exit().active.vm.fuel+8537 == tail.start().active.vm.fuel
+        }),
+    {
+        self.finish(fs,parent,id,bytes);
+        let l = self.next.active.slots;
+        let t = l[25].value;
+        let h = self.next.heaps.last();
+        let x = tail.start().heaps.last();
+        let z = tail.exit().heaps.last();
+        keep_columns(h,bytes,t,log,log.len());
+        self.published(fs,parent,id,bytes,x);
+        assert forall |j:int| 0 <= j < 8 implies {
+            let src = #[trigger] x.words()[t as int]@[j];
+            &&& t < src < x.words().len()
+            &&& x.words()[src as int]@ == column_witness(j as u64)
+        } by {
+            assert(column_value(x,j,x.words()[t as int]@[j],x.words()[t+1]@[j]));
+        }
+        tail.finish(fs,extra);
+        keep_built(h,x,z,t);
+        pair_text(z,t,a,b,c,n,n);
+        self.readers(fs,parent,id,bytes,z,sum_keys(a,b,c,n));
     }
 }
 
