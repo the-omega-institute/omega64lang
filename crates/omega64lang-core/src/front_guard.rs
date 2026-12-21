@@ -21925,7 +21925,7 @@ proof fn early_zero_covered(s:u64,a:u64,b:u64,low:u64,slot:u64)
 }
 
 // Successful instructions after the saturation check. A jump to PC
-// 540 leaves a separate obligation about the later scans.
+// 644 leaves a separate obligation about the later scans.
 pub struct SlotsOnesTrace {
     pub code: SumPart,
     pub run: NegCall,
@@ -21938,6 +21938,10 @@ pub struct SlotsOnesTrace {
     pub large: NegCall,
     pub power: NegCall,
     pub tail: ClockTailTrace,
+    pub band_test: NegCall,
+    pub not_max: NegCall,
+    pub within: NegCall,
+    pub solid: NegCall,
 }
 
 impl SlotsOnesTrace {
@@ -21979,6 +21983,7 @@ impl SlotsOnesTrace {
         &&& c.at.len() > 501 && self.guard_steps(fs,id,neg)
         &&& !c.trial_start_taken(346) ==> self.shifted_steps(r,fs,id,neg)
         &&& !c.trial_start_taken(346) && self.scans_more() ==> self.top_steps(r,fs,id,neg)
+        &&& !c.trial_start_taken(346) && self.scans_more() && !self.direct() ==> self.band_steps(r,fs,id,neg)
         &&& c.trial_start_taken(346) ==> {
             &&& self.endpoint_steps(fs,id,used,347,self.wide)
             &&& self.endpoint_steps(fs,id,used,356,self.one)
@@ -22143,8 +22148,8 @@ impl SlotsOnesTrace {
     }
 
     pub closed spec fn remaining(self,r:TrialDispatch,slot:u64) -> bool {
-        let l = self.code.at[540].active.slots;
-        !self.code.trial_start_taken(346) && self.scans_more() && !self.direct() ==> (
+        let l = self.code.at[644].active.slots;
+        !self.code.trial_start_taken(346) && self.scans_more() && !self.direct() && self.band_more() ==> (
             (trial_seen(l[1].value,l[2].value,0,slot) ==> slot_set(l[0].value,slot)) ==>
             slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot)))
@@ -22743,6 +22748,7 @@ impl SlotsOnesTrace {
             self.code.at[392].active.vm.frame.pc == 392,self.code.at[392].active.slots.len() == 19,
             !self.code.trial_start_taken(346),self.remaining(r,slot),8 <= slot < 16,
             self.scans_more() ==> self.top_steps(r,fs,id,neg),
+            self.scans_more() && !self.direct() ==> self.band_steps(r,fs,id,neg),
             ({let l = self.code.at[392].active.slots;
                 short_ready(l,slot) && !ones_guard(l[13].value,l[5].value)}),
         ensures ({
@@ -23319,6 +23325,7 @@ impl SlotsOnesTrace {
         requires slots_top_code(fs,id,neg),neg_code(fs,neg),self.top_steps(r,fs,id,neg),
             self.code.at[501].active.vm.frame.pc == 501,self.code.at[501].active.slots.len() == 19,
             short_ready(self.code.at[501].active.slots,slot),8 <= slot < 16,
+            slots_band_code(fs,id,neg),!self.direct() ==> self.band_steps(r,fs,id,neg),
             self.remaining(r,slot),!self.code.trial_start_taken(346),self.scans_more(),
         ensures ({
             let l = self.code.at[501].active.slots;
@@ -23331,6 +23338,9 @@ impl SlotsOnesTrace {
         if self.direct() {
             self.direct_result(r,fs,id,neg);
             tail_exact(l[0].value,l[1].value,l[2].value,l[2].value ^ 1u64,slot);
+        } else {
+            assert(short_ready(self.code.at[540].active.slots,slot));
+            self.band_result(r,fs,id,neg,slot);
         }
     }
 }
@@ -23596,6 +23606,318 @@ proof fn band_exact(s:u64,a:u64,b:u64,slot:u64)
         let j = choose |j:u64| j < 64 && #[trigger] trial_column(trial_word(a,b,k),b,j) == slot;
         ones_unreduced(a,b,k);
         band_complete(a,b,d,k,j);
+    }
+}
+
+impl SlotsOnesTrace {
+    spec fn band_more(self) -> bool {
+        let c = self.code;
+        !c.trial_start_taken(546) || !c.trial_start_taken(550) && !c.trial_start_taken(608)
+            && (!c.trial_start_taken(617) || !c.trial_start_taken(630) || !c.trial_start_taken(637))
+    }
+
+    spec fn small_band_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& c.steps(fs,id,551,560) && self.flag_steps(fs,id,560)
+        &&& c.steps(fs,id,566,571) && self.flag_steps(fs,id,571)
+        &&& c.steps(fs,id,577,580) && self.flag_steps(fs,id,580)
+        &&& c.steps(fs,id,586,592)
+        &&& self.not_max.caller == z[592] && self.not_max.steps(fs,neg) && self.not_max.next == z[593]
+        &&& c.steps(fs,id,593,594) && self.flag_steps(fs,id,594)
+        &&& string_local(fs,id,z[600],r.exit)
+    }
+
+    #[verifier::opaque]
+    spec fn wide_band_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& c.steps(fs,id,603,608) && c.trial_start_if(fs,id,608,612)
+        &&& if c.trial_start_taken(608) { string_local(fs,id,z[609],r.exit) } else {
+            &&& c.steps(fs,id,612,617) && c.trial_start_if(fs,id,617,643)
+            &&& c.trial_start_taken(617) ==> {
+                &&& c.steps(fs,id,618,629)
+                &&& self.within.caller == z[629] && self.within.steps(fs,neg) && self.within.next == z[630]
+                &&& c.trial_start_if(fs,id,630,642)
+                &&& c.trial_start_taken(630) ==> {
+                    &&& c.steps(fs,id,631,636)
+                    &&& self.solid.caller == z[636] && self.solid.steps(fs,neg) && self.solid.next == z[637]
+                    &&& c.trial_start_if(fs,id,637,641)
+                    &&& if c.trial_start_taken(637) { string_local(fs,id,z[638],r.exit) }
+                        else { string_dispatch(fs,id,z[641],z[642]) }
+                }
+                &&& self.band_more() ==> string_dispatch(fs,id,z[642],z[643])
+            }
+            &&& self.band_more() ==> string_dispatch(fs,id,z[643],z[644])
+        }
+    }
+
+    #[verifier::opaque]
+    spec fn band_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& z.len() > 644 && c.steps(fs,id,540,545)
+        &&& self.band_test.caller == z[545] && self.band_test.steps(fs,neg) && self.band_test.next == z[546]
+        &&& c.trial_start_if(fs,id,546,644)
+        &&& c.trial_start_taken(546) ==> {
+            &&& c.steps(fs,id,547,550) && c.trial_start_if(fs,id,550,603)
+            &&& if c.trial_start_taken(550) {self.small_band_steps(r,fs,id,neg)}
+                else {self.wide_band_steps(r,fs,id,neg)}
+        }
+    }
+
+    proof fn band_op(self,fs:Seq<Function>,id:usize,neg:usize,p:int)
+        requires slots_band_code(fs,id,neg),self.code.edge(fs,id,p),
+            self.code.at[p].active.vm.frame.pc == p,540 <= p < 644,
+            p != 545,p != 592,p != 629,p != 636,
+        ensures self.code.executed(fs,id,p,SLOTS_BAND@[p-540]),
+    {
+        assert(fs[id as int].code@[p].kind == band_op(p,neg));
+        self.code.execute(fs,id,p,SLOTS_BAND@[p-540]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn band_route(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,slot:u64)
+        requires slots_band_code(fs,id,neg),neg_code(fs,neg),self.band_steps(r,fs,id,neg),
+            self.code.at[540].active.vm.frame.pc == 540,self.code.at[540].active.slots.len() == 19,
+            short_ready(self.code.at[540].active.slots,slot),
+        ensures ({
+            let l = self.code.at[540].active.slots;
+            let b = l[2].value;
+            let p = l[13].value;
+            let pc = if !band(b) {644int} else if p < b {551int} else {603int};
+            let w = self.code.at[pc].active;
+            &&& self.code.trial_start_taken(546) == band(b)
+            &&& band(b) ==> self.code.trial_start_taken(550) == (p < b)
+            &&& w.vm.frame.pc == pc && w.slots == l && w.vm.stack == self.code.at[540].active.vm.stack
+        }),
+    {
+        reveal(SlotsOnesTrace::band_steps);
+        let c = self.code;
+        let z = c.at;
+        let s = z[540].active.vm.stack;
+        self.band_op(fs,id,neg,540);
+        self.band_op(fs,id,neg,541);
+        self.band_op(fs,id,neg,542);
+        self.band_op(fs,id,neg,543);
+        self.band_op(fs,id,neg,544);
+        self.band_test.advance(fs,neg);
+        assert(fs[id as int].code@[546].kind == Kind::If(644));
+        assert(ext_equal(z[546].active.vm.stack.drop_last(),s));
+        if c.trial_start_taken(546) {
+            self.band_op(fs,id,neg,547);
+            self.band_op(fs,id,neg,548);
+            self.band_op(fs,id,neg,549);
+            assert(fs[id as int].code@[550].kind == Kind::If(603));
+            assert(ext_equal(z[550].active.vm.stack.drop_last(),s));
+        }
+    }
+
+
+    #[verifier::spinoff_prover]
+    proof fn band_flag(self,fs:Seq<Function>,id:usize,neg:usize,p:int,mask:u64)
+        requires slots_band_code(fs,id,neg),self.flag_steps(fs,id,p),
+            (p == 560 && mask == 16384) || (p == 571 && mask == 32768)
+                || (p == 580 && mask == 512) || (p == 594 && mask == 256),
+            self.code.at[p].active.vm.frame.pc == p,self.code.at[p].active.slots.len() == 19,
+        ensures ({
+            let a = self.code.at[p].active;
+            let b = self.code.at[p+6].active;
+            &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == if self.code.trial_start_taken(p) {a.slots[0].value | mask}
+                else {a.slots[0].value}
+        }),
+    {
+        let c = fs[id as int].code@;
+        let z = self.code.at;
+        assert(c[p].kind == Kind::If((p+6) as usize));
+        if self.code.trial_start_taken(p) {
+            self.band_op(fs,id,neg,p+1);
+            self.band_op(fs,id,neg,p+2);
+            self.band_op(fs,id,neg,p+3);
+            self.band_op(fs,id,neg,p+4);
+            assert(SLOTS_BAND@[p+2-540] == Kind::Local(Local::Push(mask)));
+            assert(c[p+5].kind == Kind::End(None));
+            assert(ext_equal(z[p+5].active.vm.stack,z[p].active.vm.stack.drop_last()));
+        }
+        let m = z[p+6].active.slots;
+        assert(ext_equal(m,z[p].active.slots.update(0,m[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn small_band(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_band_code(fs,id,neg),neg_code(fs,neg),self.small_band_steps(r,fs,id,neg),
+            self.code.at[551].active.vm.frame.pc == 551,self.code.at[551].active.slots.len() == 19,
+            ({let l = self.code.at[551].active.slots;
+                l[4].value == first_one(l[2].value)}),
+        ensures ({
+            let l = self.code.at[551].active.slots;
+            r.exit.active.vm.stack.last().value ==
+                band_flags(l[0].value,l[1].value,l[2].value,(l[13].value/l[4].value) as u64)
+        }),
+    {
+        let z = self.code.at;
+        let s = z[551].active.vm.stack;
+        let l = z[551].active.slots;
+        let a = l[1].value;
+        let low = l[4].value;
+        self.band_op(fs,id,neg,551);
+        self.band_op(fs,id,neg,552);
+        self.band_op(fs,id,neg,553);
+        self.band_op(fs,id,neg,554);
+        self.band_op(fs,id,neg,555);
+        self.band_op(fs,id,neg,556);
+        self.band_op(fs,id,neg,557);
+        self.band_op(fs,id,neg,558);
+        self.band_op(fs,id,neg,559);
+        self.band_flag(fs,id,neg,560,16384);
+        assert(ext_equal(z[566].active.vm.stack,s));
+        self.band_op(fs,id,neg,566);
+        self.band_op(fs,id,neg,567);
+        self.band_op(fs,id,neg,568);
+        self.band_op(fs,id,neg,569);
+        self.band_op(fs,id,neg,570);
+        self.band_flag(fs,id,neg,571,32768);
+        assert(ext_equal(z[577].active.vm.stack,s));
+        self.band_op(fs,id,neg,577);
+        self.band_op(fs,id,neg,578);
+        self.band_op(fs,id,neg,579);
+        self.band_flag(fs,id,neg,580,512);
+        assert(ext_equal(z[586].active.vm.stack,s));
+        self.band_op(fs,id,neg,586);
+        self.band_op(fs,id,neg,587);
+        self.band_op(fs,id,neg,588);
+        self.band_op(fs,id,neg,589);
+        self.band_op(fs,id,neg,590);
+        self.band_op(fs,id,neg,591);
+        self.not_max.advance(fs,neg);
+        self.band_op(fs,id,neg,593);
+        let v = z[594].active.vm.stack.last().value;
+        assert(v == ((low == 2) as u64) & ((a != u64::MAX) as u64));
+        assert((v != 0) == (low == 2 && a != u64::MAX)) by(bit_vector)
+            requires v == ((low == 2) as u64) & ((a != u64::MAX) as u64);
+        self.band_flag(fs,id,neg,594,256);
+        assert(ext_equal(z[600].active.vm.stack,s));
+        assert(fs[id as int].code@[600].kind == Kind::Local(Local::Get(0)));
+    }
+
+    // A non-returning path may change only the two scratch registers.
+    #[verifier::spinoff_prover]
+    proof fn wide_band(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,slot:u64)
+        requires slots_band_code(fs,id,neg),neg_code(fs,neg),self.wide_band_steps(r,fs,id,neg),
+            self.code.at[603].active.vm.frame.pc == 603,self.code.at[603].active.slots.len() == 19,
+            self.code.trial_start_taken(546),!self.code.trial_start_taken(550),8 <= slot < 16,
+            ({let l = self.code.at[603].active.slots;
+                short_ready(l,slot) && band(l[2].value) && l[13].value >= l[2].value}),
+        ensures ({
+            let v = self.code.at[603].active;
+            let l = v.slots;
+            let w = self.code.at[644].active;
+            let m = w.slots;
+            if self.band_more() {
+                &&& w.vm.frame.pc == 644 && w.vm.stack == v.vm.stack
+                &&& m == l.update(6,m[6]).update(7,m[7])
+            } else {
+                slot_set(r.exit.active.vm.stack.last().value,slot) ==
+                    (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+            }
+        }),
+    {
+        reveal(SlotsOnesTrace::wide_band_steps);
+        let c = self.code;
+        let z = c.at;
+        let s = z[603].active.vm.stack;
+        let l = z[603].active.slots;
+        let a = l[1].value;
+        let b = l[2].value;
+        let p = l[13].value;
+        let code = fs[id as int].code@;
+        assert(a != 0) by(bit_vector) requires a >> 1 >= b,b > 0;
+        self.band_op(fs,id,neg,603);
+        self.band_op(fs,id,neg,604);
+        self.band_op(fs,id,neg,605);
+        self.band_op(fs,id,neg,606);
+        self.band_op(fs,id,neg,607);
+        assert(code[608].kind == Kind::If(612));
+        assert(ext_equal(z[608].active.vm.stack.drop_last(),s));
+        if c.trial_start_taken(608) {
+            assert(code[609].kind == Kind::Local(Local::Get(0)));
+            band_skip(l[0].value,a,b,slot);
+            return;
+        }
+        self.band_op(fs,id,neg,612);
+        self.band_op(fs,id,neg,613);
+        self.band_op(fs,id,neg,614);
+        self.band_op(fs,id,neg,615);
+        self.band_op(fs,id,neg,616);
+        assert(code[617].kind == Kind::If(643));
+        assert(ext_equal(z[617].active.vm.stack.drop_last(),s));
+        if c.trial_start_taken(617) {
+            self.band_op(fs,id,neg,618);
+            self.band_op(fs,id,neg,619);
+            self.band_op(fs,id,neg,620);
+            self.band_op(fs,id,neg,621);
+            self.band_op(fs,id,neg,622);
+            self.band_op(fs,id,neg,623);
+            self.band_op(fs,id,neg,624);
+            self.band_op(fs,id,neg,625);
+            self.band_op(fs,id,neg,626);
+            self.band_op(fs,id,neg,627);
+            self.band_op(fs,id,neg,628);
+            self.within.advance(fs,neg);
+            assert(code[630].kind == Kind::If(642));
+            assert(ext_equal(z[630].active.vm.stack.drop_last(),s));
+            assert(z[630].active.slots[7].value == first_one(p));
+            if c.trial_start_taken(630) {
+                self.band_op(fs,id,neg,631);
+                self.band_op(fs,id,neg,632);
+                self.band_op(fs,id,neg,633);
+                self.band_op(fs,id,neg,634);
+                self.band_op(fs,id,neg,635);
+                self.solid.advance(fs,neg);
+                assert(code[637].kind == Kind::If(641));
+                assert(ext_equal(z[637].active.vm.stack.drop_last(),s));
+                if c.trial_start_taken(637) {
+                    assert(code[638].kind == Kind::Local(Local::Get(0)));
+                    band_skip(l[0].value,a,b,slot);
+                    return;
+                }
+                assert(code[641].kind == Kind::End(None));
+            }
+            assert(code[642].kind == Kind::End(None));
+        }
+        assert(code[643].kind == Kind::End(None));
+        let m = z[644].active.slots;
+        assert(ext_equal(m,l.update(6,m[6]).update(7,m[7])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn band_result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,slot:u64)
+        requires slots_band_code(fs,id,neg),neg_code(fs,neg),self.band_steps(r,fs,id,neg),
+            self.code.at[540].active.vm.frame.pc == 540,self.code.at[540].active.slots.len() == 19,
+            short_ready(self.code.at[540].active.slots,slot),8 <= slot < 16,
+            self.remaining(r,slot),!self.code.trial_start_taken(346),self.scans_more(),!self.direct(),
+        ensures ({
+            let l = self.code.at[540].active.slots;
+            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+                (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+        }),
+    {
+        reveal(SlotsOnesTrace::band_steps);
+        self.band_route(r,fs,id,neg,slot);
+        let l = self.code.at[540].active.slots;
+        if band(l[2].value) {
+            if l[13].value < l[2].value {
+                self.small_band(r,fs,id,neg);
+                band_exact(l[0].value,l[1].value,l[2].value,slot);
+                return;
+            }
+            self.wide_band(r,fs,id,neg,slot);
+            if !self.band_more() {return;}
+        }
+        let m = self.code.at[644].active.slots;
+        assert(m[0] == l[0] && m[1] == l[1] && m[2] == l[2]);
     }
 }
 
