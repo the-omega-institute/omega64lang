@@ -942,8 +942,20 @@ mod call_regressions {
             assert_eq!(read(48+key as usize),want.as_bytes(),"pair {key}");
         }
         assert_eq!(read(112),digit(0,0,0,0).repeat(56).as_bytes());
+        // Vary the neighbouring pairs. Every position sees all 64 keys.
+        let packed = (0..64u64).map(|seed| {
+            let (mut a,mut b,mut c) = (0,0,0);
+            for j in 0..32 {
+                let key = (seed + 13*j) % 64;
+                a |= (key >> 4) << (2*j);
+                b |= ((key >> 2) & 3) << (2*j);
+                c |= (key & 3) << (2*j);
+            }
+            ("fn sum_word ",a,b,c,64u32)
+        });
         for (caller,a,b,c,width) in [("fn clock_board ",91,1,91^1^92,8u32),
-                                     ("fn sum_word ",1u64<<63,u64::MAX,0x5555_aaaa_5555_aaaa,64)] {
+                                     ("fn sum_word ",1u64<<63,u64::MAX,0x5555_aaaa_5555_aaaa,64)]
+            .into_iter().chain(packed) {
             let mut stack = vec![goal,sums,literal(a),literal(b),literal(c),literal(width as u64)];
             vm.call(front_id(&fs,caller),front_id(&fs,"fn sum_digits "),ROOT_FRAME,&mut stack,|e| e).unwrap();
             assert_eq!(stack,[literal(0)]);

@@ -12126,6 +12126,129 @@ impl ColumnCall {
     }
 }
 
+/// In extra_tables the six-bit key has layout aa bb cc. The two
+/// selectors used to build its string take alternating bits.
+pub open spec fn pair_low(k: u64) -> u64 {
+    ((k >> 2u64) & 4u64) | ((k >> 1u64) & 2u64) | (k & 1u64)
+}
+
+pub open spec fn pair_high(k: u64) -> u64 {
+    ((k >> 3u64) & 4u64) | ((k >> 2u64) & 2u64) | ((k >> 1u64) & 1u64)
+}
+
+pub open spec fn pair_key(a: u64, b: u64, c: u64, i: u64) -> u64 {
+    (((a >> i) & 3u64) << 4u64) | (((b >> i) & 3u64) << 2u64) | ((c >> i) & 3u64)
+}
+
+pub open spec fn sum_cell(a: u64, b: u64, c: u64, i: u64) -> u64 {
+    (((a >> i) & 1u64) << 2u64) | (((b >> i) & 1u64) << 1u64) | ((c >> i) & 1u64)
+}
+
+pub proof fn pair_selectors(a: u64, b: u64, c: u64, i: u64)
+    requires i < 63,
+    ensures ({
+        let k = pair_key(a,b,c,i);
+        &&& k < 64 && pair_low(k) < 8 && pair_high(k) < 8
+        &&& pair_low(k) == sum_cell(a,b,c,i)
+        &&& pair_high(k) == sum_cell(a,b,c,(i+1) as u64)
+    }),
+{
+    let k = pair_key(a,b,c,i);
+    let lo = pair_low(k);
+    let hi = pair_high(k);
+    let x = a >> i;
+    let y = b >> i;
+    let z = c >> i;
+    assert(k < 64 && lo < 8 && hi < 8
+        && lo == (((x & 1u64) << 2u64) | ((y & 1u64) << 1u64) | (z & 1u64))
+        && hi == ((((x >> 1u64) & 1u64) << 2u64) | (((y >> 1u64) & 1u64) << 1u64)
+            | ((z >> 1u64) & 1u64))) by(bit_vector)
+        requires k == (((x & 3u64) << 4u64) | ((y & 3u64) << 2u64) | (z & 3u64)),
+            lo == (((k >> 2u64) & 4u64) | ((k >> 1u64) & 2u64) | (k & 1u64)),
+            hi == (((k >> 3u64) & 4u64) | ((k >> 2u64) & 2u64) | ((k >> 1u64) & 1u64));
+    assert((a >> i) >> 1u64 == a >> i.wrapping_add(1)
+        && (b >> i) >> 1u64 == b >> i.wrapping_add(1)
+        && (c >> i) >> 1u64 == c >> i.wrapping_add(1)) by(bit_vector) requires i < 63;
+}
+
+pub open spec fn sum_keys(a: u64, b: u64, c: u64, n: nat) -> Seq<u64> {
+    Seq::new(n,|j:int| (48 + pair_key(a,b,c,(2*j) as u64)) as u64)
+}
+
+pub open spec fn sum_text(a: u64, b: u64, c: u64, n: nat) -> Seq<u64>
+    decreases n,
+{
+    if n == 0 { seq![] }
+    else { sum_text(a,b,c,(n-1) as nat) + column_witness(sum_cell(a,b,c,(n-1) as u64)) }
+}
+
+/// Content obligation on the 64 entries created after the borrow columns.
+/// The padding entry at 112 is not a pair and is excluded.
+pub open spec fn sum_pairs(z: ReplayHeap, t: u64) -> bool {
+    let entries = z.words()[t as int]@;
+    &&& entries.len() >= 112
+    &&& forall |k:u64| k < 64 ==> {
+        let src = #[trigger] entries[48+k];
+        z.words()[src as int]@ == column_witness(pair_low(k)) + column_witness(pair_high(k))
+    }
+}
+
+proof fn pair_text(z: ReplayHeap, t: u64, a: u64, b: u64, c: u64, n: nat, j: nat)
+    requires sum_pairs(z,t), j <= n <= 32,
+    ensures cat_words(&z,t,sum_keys(a,b,c,n),j) == sum_text(a,b,c,2*j),
+        forall |i:int| 0 <= i < j ==> 48 <= (#[trigger] sum_keys(a,b,c,n)[i]) < 112,
+    decreases j,
+{
+    if j > 0 {
+        pair_text(z,t,a,b,c,n,(j-1) as nat);
+        let i = (2*(j-1)) as u64;
+        pair_selectors(a,b,c,i);
+        let k = pair_key(a,b,c,i);
+        let keys = sum_keys(a,b,c,n);
+        assert(keys[j-1] == 48+k);
+        let src = z.words()[t as int]@[48+k];
+        let low = column_witness(pair_low(k));
+        let high = column_witness(pair_high(k));
+        assert(z.words()[src as int]@ == low+high);
+        let prior = sum_text(a,b,c,(2*j-2) as nat);
+        assert(sum_text(a,b,c,(2*j-1) as nat) == prior+low);
+        assert(sum_text(a,b,c,2*j) == (prior+low)+high);
+        assert(ext_equal((prior+low)+high,prior+(low+high)));
+    }
+}
+
+impl ColumnCall {
+    /// Both sum_word and the live part of clock_board consume even widths.
+    /// A successful concatenation supplies the same bytes as individual
+    /// column witnesses in ascending bit order.
+    pub proof fn sum_output(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>,
+        log: Seq<ColumnEffect>, a: u64, b: u64, c: u64, n: nat)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
+            self.buffers.start.active.slots.len() == 36,
+            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
+            n <= 32, ({
+                let h = self.next.heaps.last();
+                let l = self.next.active.slots;
+                let z = extended_heap(h,log,log.len());
+                &&& extensions(h,bytes,l[25].value,log)
+                &&& sum_pairs(z,l[25].value)
+                &&& 42 <= z.words()[l[26].value as int]@.len()
+            }),
+        ensures ({
+            let l = self.next.active.slots;
+            let z = extended_heap(self.next.heaps.last(),log,log.len());
+            let keys = sum_keys(a,b,c,n);
+            &&& cat_ready(&z,l[23].value,l[25].value,keys)
+            &&& cat_words(&z,l[25].value,keys,n) == sum_text(a,b,c,2*n)
+        }),
+    {
+        let z = extended_heap(self.next.heaps.last(),log,log.len());
+        let t = self.next.active.slots[25].value;
+        pair_text(z,t,a,b,c,n,n);
+        self.readers(fs,parent,id,bytes,log,sum_keys(a,b,c,n));
+    }
+}
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
