@@ -848,6 +848,7 @@ pub open spec fn classified(l: Seq<u64>, token: u64, s: Seq<u8>) -> Seq<u64> {
     l.update(11, token).update(13, edge as u64).update(14, start as u64).update(15, base)
 }
 
+#[verifier::spinoff_prover]
 proof fn classification_preserves_row(
     h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>, outputs: Seq<u64>, views: Seq<Layout>,
 )
@@ -869,6 +870,8 @@ proof fn classification_preserves_row(
         assert(h.words()[l[1] as int]@[11*i + 8] == outputs[i]);
         assert(h.words()[l[1] as int]@[11*i + 9] == view_word(Some(views[i])));
     }
+    assert(r[9] < 3 && r[8] < (1u64 << r[9]));
+    assert(h.handle(r[1] as usize) && cells.len() == r[5] + 2 + r[9]);
     assert(row_storage(h, r, outputs, views));
 }
 
@@ -27660,6 +27663,99 @@ proof fn last_seven(p:u64,b:u64)
     last_shift(p >> 6,b);
     assert(0u64 >> 1 == 0) by(bit_vector);
     assert(!last_tail(0,b));
+}
+
+
+// A visit returns at 63 on a hit, leaves the loop at 72 when
+// the packed word is empty, or advances four trial positions.
+pub struct PackedLast {
+    pub code: SumPart,
+    pub visits: Seq<SumPart>,
+    pub hit: bool,
+}
+
+impl SumPart {
+    proof fn packed_op(self,fs:Seq<Function>,id:usize,p:int)
+        requires last_block(fs,id,CLOCK_PACKED@,0),0 <= p < 73,
+            self.edge(fs,id,p),self.at[p].active.vm.frame.pc == p,
+            match CLOCK_PACKED@[p] {Kind::Call(_) => false,_ => true},
+        ensures self.executed(fs,id,p,CLOCK_PACKED@[p]),
+    {
+        self.execute(fs,id,p,CLOCK_PACKED@[p]);
+    }
+
+    #[verifier::opaque]
+    spec fn packed_steps(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool) -> bool {
+        let z = self.at;
+        &&& z.len() == 74 && string_dispatch(fs,id,z[48],z[49])
+        &&& self.steps(fs,id,49,50) && self.trial_start_if(fs,id,50,52)
+        &&& if done && !hit {
+            &&& !self.trial_start_taken(50) && string_dispatch(fs,id,z[52],z[72])
+            &&& self.steps(fs,id,72,73) && end == z[73]
+        } else {
+            &&& self.trial_start_taken(50) && string_dispatch(fs,id,z[51],z[54])
+            &&& self.steps(fs,id,54,61) && self.trial_start_if(fs,id,61,65)
+            &&& done == self.trial_start_taken(61)
+            &&& if done {self.steps(fs,id,62,63) && end == z[63]}
+                else {self.steps(fs,id,65,71) && string_dispatch(fs,id,z[71],end)}
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn packed_visit(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool)
+        requires last_block(fs,id,CLOCK_PACKED@,0),self.packed_steps(fs,id,end,done,hit),
+            self.at[48].active.vm.frame.pc == 48,self.at[48].active.slots.len() == 5,
+            self.at[48].active.slots[4].value == packed_bias(self.at[48].active.slots[3].value),
+        ensures ({
+            let l = self.at[48].active.slots;
+            let w = end.active;
+            let x = l[2].value;
+            let found = packed_hit(x,l[3].value);
+            &&& done == (x == 0 || found)
+            &&& if done {
+                &&& hit == found && w.vm.frame.pc == if hit {63int} else {73int}
+                &&& w.vm.stack.last().value == if hit {32768u64} else {0u64}
+            } else {
+                &&& w.vm.frame.pc == 48 && w.slots == l.update(2,w.slots[2])
+                &&& w.slots[2].value == packed_next(x)
+            }
+        }),
+    {
+        reveal(SumPart::packed_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        let l = c.at[48].active.slots;
+        assert(code[48].kind == Kind::Loop);
+        c.packed_op(fs,id,49);
+        assert(code[50].kind == Kind::If(52));
+        if done && !hit {
+            assert(code[52].kind == Kind::Break(72));
+            c.packed_op(fs,id,72);
+            let d = l[3].value;
+            assert(!packed_hit(0,d)) by(bit_vector);
+        } else {
+            assert(code[51].kind == Kind::Else(54));
+            c.packed_op(fs,id,54);
+            c.packed_op(fs,id,55);
+            c.packed_op(fs,id,56);
+            c.packed_op(fs,id,57);
+            c.packed_op(fs,id,58);
+            c.packed_op(fs,id,59);
+            c.packed_op(fs,id,60);
+            assert(code[61].kind == Kind::If(65));
+            if done {
+                c.packed_op(fs,id,62);
+            } else {
+                c.packed_op(fs,id,65);
+                c.packed_op(fs,id,66);
+                c.packed_op(fs,id,67);
+                c.packed_op(fs,id,68);
+                c.packed_op(fs,id,69);
+                c.packed_op(fs,id,70);
+                assert(code[71].kind == Kind::End(Some(48)));
+            }
+        }
+    }
 }
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
