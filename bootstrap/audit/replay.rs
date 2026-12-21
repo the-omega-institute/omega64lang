@@ -2086,6 +2086,45 @@ mod call_regressions {
         assert!(missed.is_empty(),"undetected {missed:?}");
     }
 
+    #[test]
+    fn grouped_trials_keep_each_lane_and_stop_borrows_at_field_boundaries() {
+        use omega64lang_core::{control::Local::Push,front_guard::check_trial_dispatch};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let trial=front_id(&fs,"fn clock_trials ");
+        let small=front_id(&fs,"fn clock_slots ");
+        let hard=front_id(&fs,"fn clock_hard ");
+        let check=|fs:&[Function]| check_trial_dispatch(fs,trial,small,hard);
+        assert!(check(&fs));
+        let mut missed=Vec::new();
+        // These are direct helper inputs. For b=2^j+1 the only 111
+        // comes from the lane where the shifted prefix equals 2^j.
+        let mut probe=|pc:usize,seed:u64,p:u64,b:u64| {
+            let a=p<<1;
+            let good=(1..64).fold(seed,|m,k| m|scalar_final(a>>k,b,false).1);
+            assert_eq!(run_hard_slot(&fs,hard,seed,a,b),good,"original at {pc}");
+            let old=std::mem::replace(&mut fs[hard].code[pc].kind,Kind::Local(Push(0)));
+            let bad=run_hard_slot(&fs,hard,seed,a,b);
+            assert_ne!(bad,good,"no distinguishing input at {pc} for {a}/{b}");
+            if check(&fs) {missed.push((pc,seed,a,b,good,bad));}
+            fs[hard].code[pc].kind=old;
+        };
+        for (pc,j,lane) in [(228,31,0),(233,31,1),(233,61,1),
+            (307,15,0),(310,15,1),(310,29,1),(371,6,0),(372,6,1),(365,6,2),(365,6,3)] {
+            probe(pc,0x6f00,1<<(j+lane),(1<<j)+1);
+        }
+        // Removing the guard lets the preceding lane borrow from
+        // an otherwise equal low part of the next subtraction.
+        for (pc,j) in [(293,18),(351,6)] {
+            probe(pc,0x6f00,2*((1<<j)+1),(5<<j)+1);
+        }
+        // A leading mismatch can finish immediately after either
+        // two-prefix loop. Retain the 011 gap of the seed on return.
+        for (pc,j) in [(251,30),(320,14)] {
+            probe(pc,0xc700,2<<j,5<<j);
+        }
+        assert!(missed.is_empty(),"undetected {missed:?}");
+    }
+
     fn scalar_last_slot(a:u64,b:u64) -> u64 {
         (1..64).fold(0x7f00,|s,k| s|scalar_final(a>>k,b,true).1)
     }
