@@ -10438,6 +10438,15 @@ impl ColumnInit {
         assert(b.heaps.last().words()[n as int] == x.words()[n as int]);
     }
 
+    spec fn kept(self, z: ReplayHeap, j: int) -> bool {
+        z.words()[j] == self.at[0].heaps.last().words()[j]
+    }
+
+    spec fn argument(z: ReplayHeap, n: int, j: int) -> bool {
+        &&& z.words()[n+1+j]@ == arg_bytes(j)
+        &&& z.words()[n]@[j] == n+1+j
+    }
+
     spec fn initialized(self, i: nat) -> bool {
         let a = self.at[0];
         let b = self.at[2+3*(i as int)];
@@ -10448,9 +10457,8 @@ impl ColumnInit {
         &&& b.active.slots == a.active.slots.update(14,arg(n as u64))
         &&& z.words().len() == n+1+i && z.words()[n]@.len() == i
         &&& z.used() == h.used()+18*i && z.active() == h.active()+18*i
-        &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
-        &&& forall |j:int| 0 <= j < i ==> (#[trigger] z.words()[n+1+j])@ == arg_bytes(j)
-            && z.words()[n]@[j] == n+1+j
+        &&& forall |j:int| 0 <= j < n ==> #[trigger] self.kept(z,j)
+        &&& forall |j:int| 0 <= j < i ==> #[trigger] Self::argument(z,n,j)
     }
 
     proof fn prefix(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>, i: nat)
@@ -10486,15 +10494,17 @@ impl ColumnInit {
             assert(z.words().len() == n+1+i && z.words()[n]@.len() == i);
             assert(z.used() == self.at[0].heaps.last().used()+18*i);
             assert(z.active() == self.at[0].heaps.last().active()+18*i);
-            assert forall |j:int| 0 <= j < n implies #[trigger] z.words()[j] == self.at[0].heaps.last().words()[j] by {
+            assert forall |j:int| 0 <= j < n implies #[trigger] self.kept(z,j) by {
+                assert(self.kept(h,j));
                 assert(z.words()[j] == x.words()[j] && x.words()[j] == h.words()[j]);
             }
-            assert forall |j:int| 0 <= j < i implies (#[trigger] z.words()[n+1+j])@ == arg_bytes(j)
-                && z.words()[n]@[j] == n+1+j by {
+            assert forall |j:int| 0 <= j < i implies #[trigger] Self::argument(z,n,j) by {
                 if j < i-1 {
+                    assert(Self::argument(h,n,j));
                     let t = n+1+j;
                     assert(z.words()[t] == x.words()[t] && x.words()[t] == h.words()[t]);
-                    assert(h.words()[n+1+j]@ == arg_bytes(j));
+                } else {
+                    assert(j == i-1 && n+1+j == h.words().len());
                 }
             }
             assert(init_frame(self.at[0],end,2+3*(i as int),3+5*(i as int)));
@@ -10530,8 +10540,13 @@ impl ColumnInit {
         let x = self.at[14].heaps.last();
         let z = self.at[16].heaps.last();
         assert(z.words()[n] == x.words()[n]);
+        assert forall |j:int| 0 <= j < n implies #[trigger] z.words()[j] == self.at[0].heaps.last().words()[j] by {
+            assert(self.kept(x,j));
+            assert(z.words()[j] == x.words()[j]);
+        }
         assert forall |j:int| 0 <= j < 4 implies (#[trigger] z.words()[n+1+j])@ == arg_bytes(j)
             && z.words()[n]@[j] == n+1+j by {
+            assert(Self::argument(x,n,j));
             assert(z.words()[n+1+j] == x.words()[n+1+j]);
         }
     }
@@ -11532,6 +11547,7 @@ impl ColumnCall {
         }),
     {
         self.prepare(fs,parent,id,bytes);
+        assert(self.body.steps(fs,id)) by { reveal(ColumnCall::steps); }
         self.body.finish(fs,id);
         self.restore(fs,parent,id,bytes);
         let b = self.next;
