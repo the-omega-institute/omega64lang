@@ -31930,6 +31930,18 @@ impl SumPart {
 }
 
 #[cfg(verus_keep_ghost)]
+pub use field_scan::{
+    FieldSpace, FieldBlank, FieldInnerBlank, FieldRead, FieldSkip, FieldGuard, FieldVisit,
+    FieldLead, FieldInnerVisit, FieldBody, FieldAppend, FieldCount, FieldRound, FieldScan,
+    FieldReturn, hash_steps, byte_steps, first_scan_cost,
+};
+
+// The field scanner derives byte locations, allocation failures and costs
+// independently of the arithmetic operations that consume its tokens.
+#[cfg(verus_keep_ghost)]
+mod field_scan {
+use super::*;
+
 verus! {
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
@@ -34365,3 +34377,4 @@ impl TableBranch {
     }
 }
 }
+} // field_scan
