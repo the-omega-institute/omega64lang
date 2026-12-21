@@ -22332,6 +22332,45 @@ impl SlotsOnesTrace {
     }
 
     #[verifier::spinoff_prover]
+    proof fn contiguous_test(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_ones_code(fs,id,neg,used),self.shifted_steps(r,fs,id,neg),
+            self.code.trial_start_taken(401),self.code.at[402].active.vm.frame.pc == 402,
+            self.code.at[402].active.slots.len() == 19,
+        ensures ({
+            let c = self.code;
+            let v = c.at[402].active;
+            let l = v.slots;
+            let p = l[13].value;
+            let lo = first_one(p);
+            let pc = if c.trial_start_taken(414) {415int} else {500int};
+            let w = c.at[pc].active;
+            &&& c.trial_start_taken(414) == (p & p.wrapping_add(lo) == 0)
+            &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack
+            &&& w.slots == l.update(7,w.slots[7]) && w.slots[7].value == lo
+        }),
+    {
+        reveal(SlotsOnesTrace::shifted_steps);
+        let z = self.code.at;
+        let s = z[402].active.vm.stack;
+        let code = fs[id as int].code@;
+        self.op(fs,id,neg,used,402);
+        self.op(fs,id,neg,used,403);
+        self.op(fs,id,neg,used,404);
+        self.op(fs,id,neg,used,405);
+        self.op(fs,id,neg,used,406);
+        self.op(fs,id,neg,used,407);
+        assert(ext_equal(z[408].active.vm.stack,s));
+        self.op(fs,id,neg,used,408);
+        self.op(fs,id,neg,used,409);
+        self.op(fs,id,neg,used,410);
+        self.op(fs,id,neg,used,411);
+        self.op(fs,id,neg,used,412);
+        self.contiguous.advance(fs,neg);
+        assert(code[414].kind == Kind::If(500));
+        assert(ext_equal(z[414].active.vm.stack.drop_last(),s));
+    }
+
+    #[verifier::spinoff_prover]
     proof fn shifted_guard(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize)
         requires slots_ones_code(fs,id,neg,used),self.shifted_steps(r,fs,id,neg),
             self.code.at[392].active.vm.frame.pc == 392,self.code.at[392].active.slots.len() == 19,
@@ -22364,21 +22403,7 @@ impl SlotsOnesTrace {
         let code = fs[id as int].code@;
         self.shifted_start(r,fs,id,neg,used);
         if !c.trial_start_taken(401) { return; }
-        self.op(fs,id,neg,used,402);
-        self.op(fs,id,neg,used,403);
-        self.op(fs,id,neg,used,404);
-        self.op(fs,id,neg,used,405);
-        self.op(fs,id,neg,used,406);
-        self.op(fs,id,neg,used,407);
-        assert(ext_equal(z[408].active.vm.stack,s));
-        self.op(fs,id,neg,used,408);
-        self.op(fs,id,neg,used,409);
-        self.op(fs,id,neg,used,410);
-        self.op(fs,id,neg,used,411);
-        self.op(fs,id,neg,used,412);
-        self.contiguous.advance(fs,neg);
-        assert(code[414].kind == Kind::If(500));
-        assert(ext_equal(z[414].active.vm.stack.drop_last(),s));
+        self.contiguous_test(r,fs,id,neg,used);
         if c.trial_start_taken(414) {
             self.op(fs,id,neg,used,415);
             self.op(fs,id,neg,used,416);
