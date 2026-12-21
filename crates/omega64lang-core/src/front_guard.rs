@@ -17980,8 +17980,8 @@ impl ProperScan {
 }
 
 impl FinalScan {
-    // Exact per column, including any initial presets, given local child coverage
-    // in addition to the successful instruction trace used by composed.
+    // Only the two long-chain presets still need separate witnesses.
+    // As in composed, the child calls require successful execution traces.
     #[verifier::spinoff_prover]
     pub proof fn exact_slot(self,fs:Seq<Function>,board:usize,id:usize,guard:usize,
         neg:usize,used:usize,slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,
@@ -18014,7 +18014,7 @@ impl FinalScan {
             let y = l[1].value;
             let count = l[11].value;
             slot_set(select.trial_mask(),slot) ==
-                (slot_set(trial_start_mask(x,y,count),slot) || chain_seen(x,y,slot))
+                (chain_seen(x,y,slot) || (count >= 19 && slot == 12) || (count >= 22 && slot == 15))
         }),
     {
         self.composed(fs,board,id,guard,neg,used,slots,hard,prefix,select,scan);
@@ -18023,6 +18023,7 @@ impl FinalScan {
         let y = l[1].value;
         let count = l[11].value;
         let sel = trial_start_mask(x,y,count);
+        trial_preset_exact(x,y,count,slot);
         last_trials_sound(x,y,sel,count < 4,slot);
         if self.returns {
             full_slot(slot);
@@ -18996,6 +18997,287 @@ impl TrialDispatch {
         trace.body.advance(fs,slots,neg);
         if !trial_seen(a,b,0,slot) || slot_set(sel,slot) {
             slots_power_exact(sel,a,b,slot);
+        }
+    }
+}
+
+// The shortest prefix reaching t is still below 2*t, even for t=2^63.
+proof fn reaching_prefix(a:u64,t:u64) -> (k:u64)
+    requires 0 < t <= a,
+    ensures k < 64, t <= a >> k, (a >> k) >> 1 < t,
+    decreases a,
+{
+    let h = a >> 1;
+    if h < t {
+        assert(a >> 0u64 == a) by(bit_vector);
+        0
+    } else {
+        assert(h < a) by(bit_vector) requires h == a >> 1, a > 0;
+        let j = reaching_prefix(h,t);
+        assert(j < 63 && a >> j.wrapping_add(1) == h >> j) by(bit_vector)
+            requires h == a >> 1, j < 64, h >> j != 0;
+        assert(j.wrapping_add(1) == (j+1) as u64) by(bit_vector);
+        (j+1) as u64
+    }
+}
+
+proof fn unreduced_prefix(a:u64,b:u64,k:u64,slot:u64)
+    requires b > 0, k < 64, (a >> k) >> 1 < b, 8 <= slot < 16,
+        slot_set(used_bits(0,a >> k,b,(a >> k).wrapping_sub(b),8),slot),
+    ensures pair_seen(a,b,slot),
+{
+    use crate::division_proof::trial_word;
+    let x = a >> k;
+    let h = x >> 1;
+    vstd::arithmetic::div_mod::lemma_small_mod(h as nat,b as nat);
+    assert(((h << 1) | (x & 1u64)) == x && x >> 0u64 == x) by(bit_vector)
+        requires h == x >> 1;
+    clock_final_exact(0,x,b,true,slot);
+    assert(trial_word(a,b,k) == x && trial_word(x,b,0) == x);
+    assert(0u64 & (1u64 << slot) == 0) by(bit_vector);
+    assert(trial_seen(a,b,k,slot));
+}
+
+// For the fourth division, both operands fit in 63 bits. A zero
+// prefix and two first crossings witness four of the preset columns.
+proof fn four_prefix_slots(a:u64,b:u64,slot:u64)
+    requires 0 < b < a < 9223372036854775808u64,
+        slot == 8 || slot == 9 || slot == 10 || slot == 14,
+    ensures pair_seen(a,b,slot),
+{
+    if slot == 8 {
+        let k = reaching_prefix(a,b);
+        let x = a >> k;
+        assert(x < 9223372036854775808u64) by(bit_vector)
+            requires a < 9223372036854775808u64,x == a >> k,k < 64;
+        assert(slot_set(used_bits(0,x,b,x.wrapping_sub(b),8),8)) by(bit_vector)
+            requires b <= x, x < 9223372036854775808u64;
+        unreduced_prefix(a,b,k,slot);
+    } else if slot == 14 {
+        let low = b & 0u64.wrapping_sub(b);
+        assert(0 < low <= b) by(bit_vector) requires b > 0, low == b & 0u64.wrapping_sub(b);
+        let k = reaching_prefix(a,low);
+        let x = a >> k;
+        assert(slot_set(used_bits(0,x,b,x.wrapping_sub(b),8),14)) by(bit_vector)
+            requires low == b & 0u64.wrapping_sub(b), low <= x, x >> 1 < low;
+        unreduced_prefix(a,b,k,slot);
+    } else {
+        assert(a >> 63u64 == 0 && (0u64 >> 1) == 0) by(bit_vector)
+            requires a < 9223372036854775808u64;
+        assert(slot_set(used_bits(0,0,b,0u64.wrapping_sub(b),8),slot)) by(bit_vector)
+            requires 0 < b < 9223372036854775808u64, slot == 9 || slot == 10;
+        unreduced_prefix(a,b,63,slot);
+    }
+}
+
+pub proof fn preset_four(x:u64,y:u64,slot:u64)
+    requires crate::native_k5::divisions(x,y) >= 4,
+        slot == 8 || slot == 9 || slot == 10 || slot == 14,
+    ensures chain_seen(x,y,slot),
+{
+    reveal_with_fuel(crate::native_k5::divisions,4);
+    assert(y > 0);
+    let r = (x%y) as u64;
+    let s = (y%r) as u64;
+    let t = (r%s) as u64;
+    assert(0 < t < s < r < y);
+    if r >= 9223372036854775808u64 {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(y as int,r as int,1,y-r);
+    }
+    assert(s < 9223372036854775808u64);
+    four_prefix_slots(s,t,slot);
+    reveal_with_fuel(chain_seen,4);
+}
+
+proof fn eleven_high(b:u64) -> (j:u64)
+    requires b > 0,
+    ensures j < 64, b >> j == 1,
+    decreases b,
+{
+    if b == 1 { assert(1u64 >> 0u64 == 1) by(bit_vector); 0 }
+    else {
+        let h = b >> 1;
+        assert(0 < h < b) by(bit_vector) requires b > 1,h == b >> 1;
+        let i = eleven_high(h);
+        assert(i < 63 && b >> ((i+1) as u64) == 1) by(bit_vector)
+            requires i < 64,(b >> 1) >> i == 1;
+        (i+1) as u64
+    }
+}
+
+// At the divisor's highest bit, trial 63 supplies either 0 or 1.
+// Any larger lower part of b would borrow into that bit and exhibit 011.
+proof fn eleven_shape(a:u64,b:u64) -> (j:u64)
+    requires b > 0,!pair_seen(a,b,11),
+    ensures j < 64, b >> j == 1,
+        b == 1u64 << j || (a >= 9223372036854775808 && b as int == (1u64 << j) as int + 1),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let j = eleven_high(b);
+    let w = a >> 63u64;
+    assert(w >> 1 == 0 && w & 1 == w) by(bit_vector) requires w == a >> 63u64;
+    assert(0u64 % b == 0);
+    assert((0u64 << 1) | w == w) by(bit_vector);
+    assert(trial_word(a,b,63) == w);
+    if trial_column(w,b,j) == 11 {
+        assert(trial_seen(a,b,63,11));
+        assert(pair_seen(a,b,11));
+    }
+    assert(b == 1u64 << j || (a >= 9223372036854775808 && b == (1u64 << j).wrapping_add(1)))
+        by(bit_vector) requires j < 64,b >> j == 1,trial_column(a >> 63u64,b,j) != 11;
+    assert((1u64 << j).wrapping_add(1) as u128 == (1u64 << j) as u128 + 1)
+        by(bit_vector) requires j < 64;
+    j
+}
+
+// For the next divisor 2^j+1, the prefix 2^(j+1) supplies 011 at j.
+// Only a low one in the full-width dividend can obstruct this prefix.
+proof fn eleven_double(a:u64,b:u64,j:u64)
+    requires a == 9223372036854775808 || a == 9223372036854775809,
+        1 <= j <= 62, b as int == (1u64 << j) as int + 1, !pair_seen(a,b,11),
+    ensures a == 9223372036854775809 && j == 62 && b == 4611686018427387905,
+{
+    use crate::division_proof::{trial_word,trial_column};
+    if a == 9223372036854775808 || j < 62 {
+        let k = (62-j) as u64;
+        let w = a >> k;
+        assert(w >> 1 == 1u64 << j && w & 1 == 0 && ((w >> 1) << 1) | (w & 1) == w)
+            by(bit_vector) requires 1 <= j <= 62,k == 62u64.wrapping_sub(j),
+                w == a >> k,a == 9223372036854775808 || (a == 9223372036854775809 && j < 62);
+        let h = (w >> 1) as int;
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(h,b as int,0,h);
+        assert((w >> 1) % b == w >> 1);
+        assert(trial_word(a,b,k) == w);
+        assert(b == (1u64 << j).wrapping_add(1));
+        assert(trial_column(w,b,j) == 11) by(bit_vector)
+            requires 1 <= j <= 62,b == (1u64 << j).wrapping_add(1),w >> 1 == 1u64 << j,w & 1 == 0;
+        assert(trial_seen(a,b,k,11));
+        assert(pair_seen(a,b,11));
+    }
+    assert(1u64 << 62 == 4611686018427387904) by(bit_vector);
+}
+
+pub proof fn preset_eleven(x:u64,y:u64)
+    requires crate::native_k5::divisions(x,y) >= 4,
+        !(crate::native_k5::divisions(x,y) == 4 && trial_start_exception(x,y)),
+    ensures chain_seen(x,y,11),
+{
+    use crate::native_k5::divisions;
+    reveal_with_fuel(divisions,5);
+    reveal_with_fuel(chain_seen,4);
+    if chain_seen(x,y,11) { return; }
+    assert(y > 0);
+    let r = (x%y) as u64;
+    assert(r > 0 && divisions(y,r) >= 3 && !chain_seen(y,r,11));
+    let t = (y%r) as u64;
+    assert(t > 0 && divisions(r,t) >= 2 && !chain_seen(r,t,11));
+    assert(r%t != 0);
+    let j = eleven_shape(y,r);
+    let d = 1u64 << j;
+    if y < 9223372036854775808 {
+        let i = eleven_shape(r,t);
+        assert(t == 1u64 << i);
+        assert(t == t & 0u64.wrapping_sub(t)) by(bit_vector) requires t == 1u64 << i;
+        slots_power_low(r,t);
+        assert(r & t.wrapping_sub(1) == 0) by(bit_vector)
+            requires i < 64,j < 64,t == 1u64 << i,r == 1u64 << j,t < r;
+        assert(false);
+    }
+    let h = eleven_shape(x,y);
+    assert(h == 63) by(bit_vector) requires h < 64,y >= 9223372036854775808,y >> h == 1;
+    assert(1u64 << 63 == 9223372036854775808) by(bit_vector);
+    assert(y == 9223372036854775808 || y == 9223372036854775809);
+    if r == d {
+        assert(r == r & 0u64.wrapping_sub(r)) by(bit_vector) requires r == 1u64 << j;
+        slots_power_low(y,r);
+        assert(y & r.wrapping_sub(1) <= 1) by(bit_vector)
+            requires r == 1u64 << j,j < 64,
+                y == 9223372036854775808 || y == 9223372036854775809;
+        assert(t == 1);
+        assert(false);
+    }
+    assert(1 <= j <= 62) by(bit_vector)
+        requires j < 64,r >> j == 1,r != 1u64 << j,r < 9223372036854775809;
+    eleven_double(y,r,j);
+    assert(x >= 9223372036854775808);
+    if x < y {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(x as int,y as int,0,x as int);
+        assert(false);
+    }
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+        x as int,y as int,1,x as int-y as int);
+    assert(x.wrapping_sub(y) == 4611686018427387905);
+    assert(divisions(9223372036854775809,4611686018427387905) == 3) by(compute);
+}
+
+// For the exceptional first two pairs k=0 is unreduced. All subsequent
+// prefixes are positive and no wider than the divisor's highest bit.
+proof fn eleven_absent_pair(a:u64,b:u64)
+    requires (a == 13835058055282163714 && b == 9223372036854775809)
+        || (a == 9223372036854775809 && b == 4611686018427387905),
+    ensures !pair_seen(a,b,11),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    if pair_seen(a,b,11) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,11);
+        let x = a >> k;
+        let h = x >> 1;
+        assert(h < b && ((h << 1) | (x & 1u64)) == x) by(bit_vector)
+            requires k < 64,x == a >> k,h == x >> 1,
+                (a == 13835058055282163714 && b == 9223372036854775809)
+                || (a == 9223372036854775809 && b == 4611686018427387905);
+        vstd::arithmetic::div_mod::lemma_small_mod(h as nat,b as nat);
+        assert(trial_word(a,b,k) == x);
+        let j = choose |j:u64| j < 64 && #[trigger] trial_column(trial_word(a,b,k),b,j) == 11;
+        assert(trial_column(x,b,j) != 11) by(bit_vector)
+            requires k < 64,j < 64,x == a >> k,
+                (a == 13835058055282163714 && b == 9223372036854775809)
+                || (a == 9223372036854775809 && b == 4611686018427387905);
+    }
+}
+
+proof fn eleven_exception(x:u64,y:u64)
+    requires trial_start_exception(x,y),
+    ensures !chain_seen(x,y,11),crate::native_k5::divisions(x,y) == 4,
+{
+    let r = 4611686018427387905u64;
+    let t = 4611686018427387904u64;
+    assert(x == 13835058055282163714) by(bit_vector)
+        requires y == 9223372036854775809,x.wrapping_sub(y) == 4611686018427387905;
+    assert(x%y == r && y%r == t && r%t == 1 && t%1 == 0);
+    eleven_absent_pair(x,y);
+    eleven_absent_pair(y,r);
+    assert(t == t & 0u64.wrapping_sub(t) && 1u64 == 1u64 & 0u64.wrapping_sub(1)) by(bit_vector)
+        requires t == 4611686018427387904;
+    slots_power_pair(r,t,11);
+    slots_power_pair(t,1,11);
+    reveal_with_fuel(chain_seen,5);
+    reveal_with_fuel(crate::native_k5::divisions,5);
+}
+
+// A preset is not itself evidence. Account for 100 and 111 separately.
+pub proof fn trial_preset_exact(x:u64,y:u64,count:u64,slot:u64)
+    requires count == crate::native_k5::divisions(x,y),8 <= slot < 16,
+    ensures ({
+        let set = slot_set(trial_start_mask(x,y,count),slot);
+        &&& (set || chain_seen(x,y,slot)) == (chain_seen(x,y,slot)
+            || (count >= 19 && slot == 12) || (count >= 22 && slot == 15))
+        &&& count >= 4 && slot == 11 ==> chain_seen(x,y,slot) == !trial_start_exception(x,y)
+    }),
+{
+    let exc = trial_start_exception(x,y);
+    let sel = trial_start_mask(x,y,count);
+    assert(slot_set(sel,slot) == ((count >= 4 && (slot == 8 || slot == 9 || slot == 10
+        || slot == 14 || (slot == 11 && !(count == 4 && exc))))
+        || (count >= 19 && slot == 12) || (count >= 22 && slot == 15))) by(bit_vector)
+        requires 8 <= slot < 16,sel == if count < 4 {0u64}
+            else if count == 4 && exc {18176u64} else if count > 21 {57088u64}
+            else if count > 18 {24320u64} else {20224u64};
+    if count >= 4 {
+        if slot == 11 {
+            if exc { eleven_exception(x,y); } else { preset_eleven(x,y); }
+        } else if slot == 8 || slot == 9 || slot == 10 || slot == 14 {
+            preset_four(x,y,slot);
         }
     }
 }

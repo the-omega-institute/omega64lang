@@ -1511,6 +1511,52 @@ mod call_regressions {
     }
 
     #[test]
+    fn fourth_division_presets_need_the_exception_and_the_threshold() {
+        use omega64lang_core::control::Local;
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_trials ");
+        let neg=front_id(&fs,"fn not ");
+        let check=|fs:&[Function]| omega64lang_core::front_guard::check_trial_start(fs,id,neg);
+        let run=|fs:&[Function],x:u64,y:u64,count:u64| {
+            let mut vm=interpreter(fs,TICK_LIMIT);
+            let mut words=[Word::default();64];
+            words[..3].copy_from_slice(&[literal(x),literal(y),literal(count)]);
+            let mut stack=vec![literal(42)];
+            vm.function(id,&mut words,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            stack[1].value
+        };
+        let x=13835058055282163714u64;
+        let y=9223372036854775809u64;
+        let r=4611686018427387905u64;
+        assert!(check(&fs));
+        // Prepending a smaller dividend inverts the first pair. The
+        // exceptional four-pair suffix persists, but 011 is now present.
+        for (a,b,count) in [(x,y,4),(y,r,3),(y,x,5),(8,5,4),(5,8,5)] {
+            let (mut u,mut v,mut expected,mut steps)=(a,b,0,0);
+            while v!=0 {
+                let pair=(0..64).fold(0,|w,k| w|scalar_final(u>>k,v,true).1);
+                if steps==3 { assert_eq!(pair&0x4700,0x4700); }
+                expected|=pair;
+                (u,v)=(v,u%v);
+                steps+=1;
+            }
+            assert_eq!(steps,count);
+            assert_eq!(expected&0x0800!=0,(a,b)!=(x,y) && (a,b)!=(y,r));
+            assert_eq!(run(&fs,a,b,count),expected);
+        }
+        // Removing the exception and starting one round too early each
+        // invent the same absent column on an actual division chain.
+        for (pc,val,a,b,count) in [(37,0x4f00,x,y,4),(1,3,y,r,3)] {
+            let good=run(&fs,a,b,count);
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(val)));
+            assert!(!check(&fs));
+            assert_eq!(run(&fs,a,b,count)^good,0x0800);
+            fs[id].code[pc].kind=old;
+        }
+    }
+
+    #[test]
     fn final_scan_stops_at_return_or_prefix_loop() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
