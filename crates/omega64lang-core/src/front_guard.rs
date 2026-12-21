@@ -15419,10 +15419,144 @@ const TRIAL_DISPATCH: [Kind;21] = {
     ]
 };
 
+// Call(0) is bound to the verified child. The untaken clock_100 arm
+// has a different target, which this proof does not use.
+const HARD_LAST: [Kind;22] = {
+    use Kind::{Local as L,Op,If,End,Return,Call};
+    use Local::{Get,Push};
+    [
+        L(Get(0)),L(Push(61184)),Op(10),If(11),L(Get(0)),L(Get(1)),L(Get(2)),
+        Call(1),Op(8),Return,End(None),L(Get(0)),L(Push(32512)),Op(10),
+        If(22),L(Get(0)),L(Get(1)),L(Get(2)),Call(0),Op(8),Return,
+        End(None),
+    ]
+};
+
+const CLOCK_LAST: [Kind;49] = {
+    use Kind::{Local as L,Op,If,End,Return,Loop,Break,Call};
+    use Local::{Get,Push,Set};
+    [
+        L(Get(0)),L(Push(1)),Op(6),L(Set(2)),L(Get(0)),L(Push(2)),Op(6),
+        L(Get(1)),Op(11),If(15),L(Get(2)),L(Get(1)),Call(0),Return,
+        End(None),L(Get(1)),L(Push(1)),Op(5),L(Set(3)),Loop,L(Get(2)),
+        L(Get(3)),Op(11),If(26),Break(46),End(None),L(Get(2)),L(Get(3)),
+        Op(4),L(Set(4)),L(Get(4)),L(Get(1)),Op(7),L(Get(4)),L(Get(1)),
+        Op(1),Op(7),If(41),L(Push(32768)),Return,End(None),L(Get(2)),
+        L(Push(1)),Op(6),L(Set(2)),End(Some(19)),L(Get(2)),L(Get(1)),Call(0),
+    ]
+};
+
+const LAST_SMALL: [Kind;9] = {
+    use Kind::{Local as L,Op,If,End,Return,Call};
+    use Local::{Get,Push};
+    [
+        L(Get(0)),L(Push(32768)),Op(11),If(9),L(Get(0)),L(Get(1)),Call(0),
+        Return,End(None),
+    ]
+};
+
+const CLOCK_PACKED: [Kind;73] = {
+    use Kind::{Local as L,Op,If,End,Return,Loop,Break,Else};
+    use Local::{Get,Push,Set};
+    [
+        L(Get(0)),L(Push(128)),Op(11),If(32),L(Get(0)),L(Push(567382630219905)),Op(2),
+        L(Push(284803830071167)),Op(7),L(Set(2)),L(Get(1)),L(Push(127)),Op(7),L(Push(72340172838076673)),
+        Op(2),L(Set(3)),L(Get(2)),L(Push(9259542123273814144)),Op(8),L(Get(3)),Op(1),
+        L(Get(2)),Op(7),L(Get(3)),Op(7),If(29),L(Push(32768)),Return,
+        End(None),L(Push(0)),Return,End(None),L(Get(0)),L(Push(35185445863425)),Op(2),
+        L(Push(1152675210780966911)),Op(7),L(Set(2)),L(Get(1)),L(Push(32767)),Op(7),L(Push(281479271743489)),
+        Op(2),L(Set(3)),L(Push(9223512776490647552)),L(Get(3)),Op(1),L(Set(4)),Loop,
+        L(Get(2)),If(52),Else(54),Break(72),End(None),L(Get(2)),L(Get(4)),
+        Op(0),L(Get(2)),Op(7),L(Get(3)),Op(7),If(65),L(Push(32768)),
+        Return,End(None),L(Get(2)),L(Push(4)),Op(6),L(Push(576188069258921983)),Op(7),
+        L(Set(2)),End(Some(48)),L(Push(0)),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn called_at(fs:Seq<Function>,id:usize,p:int) -> usize {
+    match fs[id as int].code@[p].kind {Kind::Call(t) => t,_ => 0}
+}
+
+spec fn last_block(fs:Seq<Function>,id:usize,ops:Seq<Kind>,child:usize) -> bool {
+    &&& id < fs.len() && ops.len() < fs[id as int].code@.len()
+    &&& forall |p:int| 0 <= p < ops.len() ==> (#[trigger] fs[id as int].code@[p]).kind ==
+        match ops[p] { Kind::Call(0) => Kind::Call(child), Kind::Call(_) => Kind::Call(called_at(fs,id,p)), k => k }
+}
+
+spec fn last_code(fs:Seq<Function>,hard:usize) -> bool {
+    let last = called_at(fs,hard,18);
+    let tail = called_at(fs,last,12);
+    let packed = called_at(fs,tail,6);
+    &&& packed < tail < last < hard < fs.len()
+    &&& fs[hard as int].args == 3 && fs[hard as int].slots == 16
+    &&& fs[last as int].args == 2 && fs[last as int].slots == 5
+    &&& fs[tail as int].args == 2 && fs[tail as int].slots == 10
+    &&& fs[packed as int].args == 2 && fs[packed as int].slots == 5
+    &&& last_block(fs,hard,HARD_LAST@,last)
+    &&& last_block(fs,last,CLOCK_LAST@,tail) && fs[last as int].code@[49].kind == Kind::Finish
+    &&& last_block(fs,tail,LAST_SMALL@,packed)
+    &&& last_block(fs,packed,CLOCK_PACKED@,0) && fs[packed as int].code@[73].kind == Kind::Finish
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> last_block(fs@,id,ops@,child),
+))]
+fn check_last_block(fs:&[Function],id:usize,ops:&[Kind],child:usize) -> bool {
+    if id >= fs.len() || fs[id].code.len() <= ops.len() {return false;}
+    let c = &fs[id].code;
+    let mut p = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant p <= ops.len(),ops.len() < c.len(),c@ == fs@[id as int].code@,
+            forall |i:int| 0 <= i < p ==> (#[trigger] c@[i]).kind ==
+                match ops@[i] {Kind::Call(0) => Kind::Call(child),Kind::Call(_) => Kind::Call(called_at(fs@,id,i)),k => k},
+        decreases ops.len()-p,
+    ))]
+    while p < ops.len() {
+        if !match ops[p] {
+            Kind::Call(0) => matches!(c[p].kind,Kind::Call(t) if t == child),
+            Kind::Call(_) => matches!(c[p].kind,Kind::Call(_)),
+            Kind::Loop => matches!(c[p].kind,Kind::Loop),
+            Kind::Break(dst) => matches!(c[p].kind,Kind::Break(other) if other == dst),
+            Kind::End(Some(dst)) => matches!(c[p].kind,Kind::End(Some(other)) if other == dst),
+            Kind::Return => matches!(c[p].kind,Kind::Return),
+            k => same_div_op(c[p].kind,k),
+        } {return false;}
+        p += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> last_code(fs@,hard),
+))]
+fn check_last_code(fs:&[Function],hard:usize) -> bool {
+    if hard >= fs.len() || fs[hard].code.len() <= 21 {return false;}
+    let Kind::Call(last) = fs[hard].code[18].kind else {return false;};
+    if last >= hard || fs[last].code.len() != 50 {return false;}
+    let Kind::Call(tail) = fs[last].code[12].kind else {return false;};
+    if tail >= last || fs[tail].code.len() <= 8 {return false;}
+    let Kind::Call(packed) = fs[tail].code[6].kind else {return false;};
+    packed < tail && fs[packed].code.len() == 74
+        && fs[hard].args == 3 && fs[hard].slots == 16
+        && fs[last].args == 2 && fs[last].slots == 5
+        && fs[tail].args == 2 && fs[tail].slots == 10
+        && fs[packed].args == 2 && fs[packed].slots == 5
+        && check_last_block(fs,hard,&HARD_LAST,last)
+        && check_last_block(fs,last,&CLOCK_LAST,tail)
+        && check_last_block(fs,tail,&LAST_SMALL,packed)
+        && check_last_block(fs,packed,&CLOCK_PACKED,0)
+        && matches!(fs[last].code[49].kind,Kind::Finish)
+        && matches!(fs[packed].code[73].kind,Kind::Finish)
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 pub closed spec fn trial_dispatch_code(fs:Seq<Function>,id:usize,slots:usize,hard:usize) -> bool {
     let f = fs[id as int];
+    &&& last_code(fs,hard)
     &&& slots < id < fs.len() && hard < id
     &&& fs[slots as int].args == 4 && fs[slots as int].slots >= 4
     &&& fs[hard as int].args == 3 && fs[hard as int].slots >= 3
@@ -15439,7 +15573,7 @@ pub closed spec fn trial_dispatch_code(fs:Seq<Function>,id:usize,slots:usize,har
 pub fn check_trial_dispatch(fs:&[Function],id:usize,slots:usize,hard:usize) -> bool {
     if slots >= id || hard >= id || id >= fs.len()
         || fs[slots].args != 4 || fs[slots].slots < 4
-        || fs[hard].args != 3 || fs[hard].slots < 3
+        || !check_last_code(fs,hard)
         || fs[id].args != 3 || fs[id].slots != 14 { return false; }
     let c = &fs[id].code;
     if c.len() <= 159 { return false; }
@@ -27389,6 +27523,145 @@ impl SingleScan {
         assert(r.exit.active.vm.stack == m.exit().active.vm.stack);
     }
 }
+
+// Slot 111 needs a trial one, a divisor one and an incoming borrow.
+// After reduction stops, every subsequent trial is just a right shift.
+spec fn last_hit(p:u64,b:u64) -> bool {
+    p & b & p.wrapping_sub(b) != 0
+}
+
+spec fn last_tail(p:u64,b:u64) -> bool
+    decreases p,
+{
+    if p >> 1 >= p {false} else {last_hit(p,b) || last_tail(p >> 1,b)}
+}
+
+proof fn last_trial(a:u64,b:u64,k:u64)
+    requires b > 0,k < 64,
+    ensures trial_seen(a,b,k,15) == last_hit(crate::division_proof::trial_word(a,b,k),b),
+{
+    let p = a >> k;
+    let n = crate::division_proof::trial_word(a,b,k);
+    assert(p >> 0 == p) by(bit_vector);
+    clock_final_exact(0,p,b,false,15);
+    let v = clock_final_bits(0,p,b,false);
+    let x = n ^ (n & b);
+    let d = n.wrapping_sub(b);
+    let r = if x & d != 0 {4096u64} else {0u64};
+    let s = if x ^ (x & d) != 0 {r | 8192u64} else {r};
+    assert(slot_set(v,15) == last_hit(n,b)) by(bit_vector)
+        requires r == 4096 || r == 0,s == r | 8192u64 || s == r,
+            v == if n & b & n.wrapping_sub(b) != 0 {s | 32768u64} else {s};
+    assert(!slot_set(0,15)) by(bit_vector);
+}
+
+proof fn last_shift(p:u64,b:u64)
+    ensures last_tail(p,b) == (last_hit(p,b) || last_tail(p >> 1,b)),
+{
+    assert((p >> 1 >= p) == (p == 0) && (p == 0 ==> p >> 1 == 0 && !last_hit(p,b))) by(bit_vector);
+}
+
+proof fn last_unreduced(a:u64,b:u64,k:u64)
+    requires b > 0,1 <= k < 64,(a >> k) >> 1 < b,
+    ensures last_tail(a >> k,b) == scan_target(a,b,0,k,15),
+    decreases 64-k,
+{
+    use crate::division_proof::trial_word;
+    let p = a >> k;
+    let h = p >> 1;
+    last_trial(a,b,k);
+    vstd::arithmetic::div_mod::lemma_small_mod(h as nat,b as nat);
+    assert((h << 1) | (p & 1u64) == p) by(bit_vector) requires h == p >> 1;
+    assert(trial_word(a,b,k) == p);
+    last_shift(p,b);
+    scan_next(a,b,k,15,0);
+    let t = (k+1) as u64;
+    if t < 64 {
+        assert(a >> t == h && h >> 1 <= h) by(bit_vector)
+            requires k < 63,t == k+1,h == (a >> k) >> 1;
+        last_unreduced(a,b,t);
+    } else {
+        assert(h == 0) by(bit_vector) requires h == (a >> k) >> 1,k == 63;
+        assert(!scan_target(a,b,0,t,15));
+        last_shift(0,b);
+        assert(0u64 >> 1 == 0) by(bit_vector);
+        assert(!last_tail(0,b));
+    }
+}
+
+spec fn byte_pair(p:u64) -> u64 {
+    p.wrapping_mul(567382630219905) & 284803830071167u64
+}
+
+spec fn byte_b(b:u64) -> u64 {
+    (b & 127u64).wrapping_mul(72340172838076673)
+}
+
+spec fn byte_hit(x:u64,d:u64) -> bool {
+    (x | 9259542123273814144u64).wrapping_sub(d) & x & d != 0
+}
+
+spec fn packed_pair(p:u64) -> u64 {
+    p.wrapping_mul(35185445863425) & 1152675210780966911u64
+}
+
+spec fn packed_b(b:u64) -> u64 {
+    (b & 32767u64).wrapping_mul(281479271743489)
+}
+
+spec fn packed_bias(d:u64) -> u64 { 9223512776490647552u64.wrapping_sub(d) }
+
+spec fn packed_hit(x:u64,d:u64) -> bool {
+    x.wrapping_add(packed_bias(d)) & x & d != 0
+}
+
+spec fn packed_next(x:u64) -> u64 { (x >> 4) & 576188069258921983u64 }
+
+#[verifier::spinoff_prover]
+proof fn last_four(p:u64,b:u64)
+    requires p < 32768,
+    ensures ({
+        let x = packed_pair(p);
+        &&& (x == 0) == (p == 0)
+        &&& packed_next(x) == packed_pair(p >> 4)
+        &&& last_tail(p,b) == (packed_hit(x,packed_b(b)) || last_tail(p >> 4,b))
+    }),
+{
+    let x = packed_pair(p);
+    assert((x == 0) == (p == 0) && packed_next(x) == packed_pair(p >> 4)) by(bit_vector)
+        requires x == packed_pair(p),p < 32768;
+    assert(packed_hit(x,packed_b(b)) == (last_hit(p,b) || last_hit(p >> 1,b)
+        || last_hit(p >> 2,b) || last_hit(p >> 3,b))) by(bit_vector)
+        requires x == packed_pair(p),p < 32768;
+    assert((p >> 1) >> 1 == p >> 2 && (p >> 2) >> 1 == p >> 3 && (p >> 3) >> 1 == p >> 4) by(bit_vector);
+    last_shift(p,b);
+    last_shift(p >> 1,b);
+    last_shift(p >> 2,b);
+    last_shift(p >> 3,b);
+}
+
+#[verifier::spinoff_prover]
+proof fn last_seven(p:u64,b:u64)
+    requires p < 128,
+    ensures last_tail(p,b) == byte_hit(byte_pair(p),byte_b(b)),
+{
+    assert(byte_hit(byte_pair(p),byte_b(b)) == (last_hit(p,b) || last_hit(p >> 1,b)
+        || last_hit(p >> 2,b) || last_hit(p >> 3,b) || last_hit(p >> 4,b)
+        || last_hit(p >> 5,b) || last_hit(p >> 6,b))) by(bit_vector) requires p < 128;
+    assert((p >> 1) >> 1 == p >> 2 && (p >> 2) >> 1 == p >> 3 && (p >> 3) >> 1 == p >> 4
+        && (p >> 4) >> 1 == p >> 5 && (p >> 5) >> 1 == p >> 6 && (p >> 6) >> 1 == 0)
+        by(bit_vector) requires p < 128;
+    last_shift(p,b);
+    last_shift(p >> 1,b);
+    last_shift(p >> 2,b);
+    last_shift(p >> 3,b);
+    last_shift(p >> 4,b);
+    last_shift(p >> 5,b);
+    last_shift(p >> 6,b);
+    assert(0u64 >> 1 == 0) by(bit_vector);
+    assert(!last_tail(0,b));
+}
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
