@@ -27842,11 +27842,6 @@ impl GeneralPrefix {
         assert(ext_equal(m,r.entered.active.slots.update(3,m[3])));
     }
 
-        }
-        &&& c.steps(fs,id,34,43) && c.trial_start_if(fs,id,43,49)
-        &&& c.trial_start_taken(43) ==> c.steps(fs,id,44,48) && string_dispatch(fs,id,z[48],z[49])
-    }
-
     #[verifier::spinoff_prover]
     proof fn init(self,r:TrialDispatch,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.init_steps(r,fs,id),
