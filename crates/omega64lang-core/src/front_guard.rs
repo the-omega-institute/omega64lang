@@ -12007,15 +12007,18 @@ impl ColumnCall {
             &&& t == n+3 && u == n+4 && v == n+5
             &&& z.words()[n+1]@.len() == 0 && z.words()[n+2]@.len() == 0
             &&& 16 <= z.words()[t]@.len() && 16 <= z.words()[u]@.len() && 16 <= z.words()[v]@.len()
-            &&& forall |j:int| 0 <= j < 16 ==> {
-                let sum = #[trigger] z.words()[t]@[j];
-                let sound = z.words()[u]@[j];
-                &&& sound == n+12+4*j && sum == n+13+4*j
-                &&& z.words()[v]@[j] == column_index(j as u64)
-                &&& column_value(z,j,sum,sound)
-            }
-            &&& forall |j:int| 16 <= j < z.words()[v]@.len() ==> #[trigger] z.words()[v]@[j] < 4
         }),
+        forall |j:int| 0 <= j < 16 ==> ({
+            let n = self.buffers.start.heaps.last().words().len() as int;
+            let l = self.next.active.slots;
+            let sum = #[trigger] z.words()[l[25].value as int]@[j];
+            let sound = z.words()[l[26].value as int]@[j];
+            &&& sound == n+12+4*j && sum == n+13+4*j
+            &&& z.words()[l[27].value as int]@[j] == column_index(j as u64)
+            &&& column_value(z,j,sum,sound)
+        }),
+        forall |j:int| 16 <= j < z.words()[self.next.active.slots[27].value as int]@.len() ==>
+            #[trigger] z.words()[self.next.active.slots[27].value as int]@[j] < 4,
     {
         self.finish(fs,parent,id,bytes);
         let a = self.next.heaps.last();
@@ -12025,22 +12028,27 @@ impl ColumnCall {
         let v = l[27].value as int;
         let n = self.buffers.start.heaps.last().words().len() as int;
         assert(0 < n && n+76 <= z.words().len() && z.valid());
+        assert(l[23].value == n+1 && l[24].value == n+2);
+        assert(t == n+3 && u == n+4 && v == n+5);
         assert(z.words()[n+1] == a.words()[n+1] && z.words()[n+2] == a.words()[n+2]);
         assert(z.words()[n+1]@.len() == 0 && z.words()[n+2]@.len() == 0);
         assert(extended_table(a,z,t,false) && extended_table(a,z,u,false)
             && extended_table(a,z,v,true));
+        assert(16 <= z.words()[t]@.len() && 16 <= z.words()[u]@.len() && 16 <= z.words()[v]@.len());
         assert(a.words()[v]@.len() == 16);
         assert forall |j:int| 16 <= j < z.words()[v]@.len() implies
             #[trigger] z.words()[v]@[j] < 4 by {
             assert(a.words()[v]@.len() <= j);
         }
-        assert forall |j:int| 0 <= j < 16 implies {
-            let sum = #[trigger] z.words()[t]@[j];
-            let sound = z.words()[u]@[j];
+        assert forall |j:int| 0 <= j < 16 implies ({
+            let n = self.buffers.start.heaps.last().words().len() as int;
+            let l = self.next.active.slots;
+            let sum = #[trigger] z.words()[l[25].value as int]@[j];
+            let sound = z.words()[l[26].value as int]@[j];
             &&& sound == n+12+4*j && sum == n+13+4*j
-            &&& z.words()[v]@[j] == column_index(j as u64)
+            &&& z.words()[l[27].value as int]@[j] == column_index(j as u64)
             &&& column_value(z,j,sum,sound)
-        } by {
+        }) by {
             let m = self.body.visits[j].math.at[97].active.slots;
             assert(a.words()[t]@[j] == m[12].value);
             assert(z.words()[t]@[j] == a.words()[t]@[j]);
