@@ -2019,7 +2019,7 @@ mod call_regressions {
         let mut missed=Vec::new();
         for (f,pc,a,b,v) in [(hard,16,29,5,0),(last,30,29,5,0),(last,42,56,5,2),
             (last,10,8,5,0),(last,46,32,5,0),(tail,4,8,5,0),
-            (packed,21,8,5,0),(packed,36,256,129,0),(packed,68,262,131,0)] {
+            (packed,21,8,5,0),(packed,35,256,129,0),(packed,68,262,131,0)] {
             let want=reference(a,b);
             assert_eq!(run(&fs,a,b),want);
             let old=std::mem::replace(&mut fs[f].code[pc].kind,Kind::Local(Local::Push(v)));
