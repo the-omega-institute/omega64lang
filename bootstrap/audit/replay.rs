@@ -2074,7 +2074,7 @@ mod call_regressions {
         }
         let mut missed=Vec::new();
         // Reduction, first gap, both early exits, saturated result, and 111-only call.
-        for pc in [45,49,58,62,81,90,96,112,120,125,131,140,150,164,173,181,197,202] {
+        for pc in [45,49,58,62,81,90,96,112,122,125,131,140,150,164,173,181,197,202] {
             let old=std::mem::replace(&mut fs[hard].code[pc].kind,Kind::Local(Push(0)));
             let witness=cases.iter().find_map(|&(seed,a,b,good)| {
                 let bad=run_hard_slot(&fs,hard,seed,a,b);
