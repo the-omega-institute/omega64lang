@@ -850,6 +850,46 @@ mod call_regressions {
     }
 
     #[test]
+    fn column_table_cost_and_fresh_strings() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs, "fn sel_column_proofs ");
+        let tables = front_id(&fs, "fn sel_column_tables ");
+        // Three arguments, setup, sixteen visits and the final break and return.
+        let ticks = 3 + 26 + 8*(310+320) + 9;
+        for budget in [ticks-1,ticks] {
+            let mut vm = interpreter(&fs,budget);
+            vm.bytes = COMPILER.as_bytes();
+            let guard = vm.allocate(b"keep").unwrap();
+            let mut stack = vec![vm.allocate(&[]).unwrap(), vm.allocate(&[]).unwrap(),
+                                 vm.allocate(&[]).unwrap()];
+            let handles = stack.clone();
+            let initial = vm.heap.buffers().len();
+            let result = vm.call(parent,tables,ROOT_FRAME,&mut stack,|e| e);
+            assert_eq!((vm.stats.ticks,vm.fuel),(budget,0));
+            assert_eq!(vm.bytes(guard.value).unwrap(),b"keep");
+            if budget < ticks {
+                assert!(result.unwrap_err().contains("tick limit exceeded"));
+                continue;
+            }
+            result.unwrap();
+            assert_eq!(stack,[literal(0)]);
+            let buffers = vm.heap.buffers();
+            assert_eq!(buffers.len(),initial+6+16*4);
+            for i in 0..16 {
+                let op = initial+6+4*i;
+                assert_eq!(buffers[handles[0].value as usize][i],(op+1) as u64);
+                assert_eq!(buffers[handles[1].value as usize][i],op as u64);
+                assert_eq!(buffers[op+1].len(),18);
+                assert_eq!(buffers[op].len(),26);
+            }
+            // Each refresh after the first releases three cells, still charged.
+            let charged = 4+72+16*68;
+            let live = charged-15*3;
+            assert_eq!(vm.heap.counters(),(live,live,charged));
+        }
+    }
+
+    #[test]
     fn column_call_checks_emitted_digits_operator_and_result() {
         use omega64lang_core::{control::Local, front_guard::check_column_call};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();

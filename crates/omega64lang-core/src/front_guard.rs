@@ -10706,6 +10706,170 @@ impl ColumnDigits {
     }
 }
 
+impl RowPoint {
+    proof fn append_buffer(self, fs: Seq<Function>, b: RowPoint, ready: ReplayState)
+        requires self.moved(fs,seq![],b,ready), self.active.id < fs.len(),
+            self.active.vm.frame.pc+1 < fs[self.active.id as int].code@.len(),
+            self.active.kind(fs) == Kind::Op(17),
+            self.active.vm.stack.len() == self.active.vm.frame.base+2,
+            self.heaps.len() > 0, self.heaps.last().valid(),
+        ensures ({
+            let v = self.active.vm;
+            let h = self.heaps.last();
+            let z = b.heaps.last();
+            let n = v.frame.base as int;
+            let d = v.stack[n].value as int;
+            let r = v.stack[n+1].value as int;
+            &&& b.callers == self.callers && b.active.id == self.active.id && b.active.slots == self.active.slots
+            &&& b.active.vm.frame.base == n && b.active.vm.frame.depth == v.frame.depth
+            &&& b.active.vm.frame.pc == v.frame.pc+1 && b.active.vm.fuel+3 == v.fuel
+            &&& b.active.vm.stack == v.stack.take(n) && b.heaps == self.heaps.push(z) && z.valid()
+            &&& 0 < d < h.words().len() && 0 < r < h.words().len()
+            &&& h.edited(&z,d as usize,h.words()[d]@ + h.words()[r]@)
+            &&& h.grew(&z,h.words()[r]@.len() as int)
+        }),
+    {
+        let v = self.active.vm;
+        let n = v.frame.base as int;
+        let h = &self.heaps.last();
+        let z = &b.heaps.last();
+        let k = Kind::Op(17);
+        buffer_arity(k);
+        let out = choose |r| #[trigger] buffer_completion(k,seq![],h,z,v.stack,ready.stack,
+            v.fuel,ready.fuel,r,Ok(()));
+        let args = v.stack.subrange(n,n+2);
+        assert(buffer_effect(k,seq![],h,z,args,out));
+        assert(args[0] == v.stack[n] && args[1] == v.stack[n+1]);
+        assert(out.is_ok());
+        let word = h.words()[v.stack[n+1].value as int]@;
+        assert(ext_equal(word.take(word.len() as int),word));
+    }
+
+    proof fn literal_bytes(self, fs: Seq<Function>, bytes: Seq<u8>, b: RowPoint,
+        ready: ReplayState, word: Seq<u8>)
+        requires self.moved(fs,bytes,b,ready), self.active.id < fs.len(),
+            self.active.vm.frame.pc+1 < fs[self.active.id as int].code@.len(),
+            column_text(self.active.kind(fs),bytes,word),
+            self.heaps.len() > 0, self.heaps.last().valid(),
+        ensures ({
+            let v = self.active.vm;
+            let h = self.heaps.last();
+            let z = b.heaps.last();
+            &&& b.callers == self.callers && b.active.id == self.active.id && b.active.slots == self.active.slots
+            &&& b.active.vm.frame.base == v.frame.base && b.active.vm.frame.depth == v.frame.depth
+            &&& b.active.vm.frame.pc == v.frame.pc+1 && b.active.vm.fuel+1 == v.fuel
+            &&& b.active.vm.stack == v.stack.push(arg(h.words().len() as u64))
+            &&& b.heaps == self.heaps.push(z) && z.valid()
+            &&& h.added(&z,ascii_column(word))
+        }),
+    {
+        self.allocate_word(fs,bytes,b,ready);
+        match self.active.kind(fs) {
+            Kind::Text { start, end } => {
+                assert(ext_equal(Seq::new((end-start) as nat,|i:int| bytes[start+i] as u64),
+                    ascii_column(word))) by {
+                    assert forall |j:int| 0 <= j < word.len() implies #[trigger] bytes[start+j] == word[j] by {
+                        assert(bytes.subrange(start as int,end as int)[j] == bytes[start+j]);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+spec fn ascii_column(s: Seq<u8>) -> Seq<u64> {
+    Seq::new(s.len(),|i:int| s[i] as u64)
+}
+
+spec fn string_dispatch(fs: Seq<Function>, id: usize, a: RowPoint, b: RowPoint) -> bool {
+    &&& a.active.id == id && b.active.id == id && a.active.slots == b.active.slots
+    &&& b.callers == a.callers && b.heaps == a.heaps
+    &&& step_result::<()>(fs,id as int,a.active.vm,b.active.vm,Ok(ReplayProgress::Moved))
+}
+
+/// Both sel_pair paths visit the same number of instructions. The VM's
+/// If dispatch determines which argument supplies the bytes for cat.
+pub struct SelPairCall {
+    pub entry: RowPoint,
+    pub test: RowPoint,
+    pub branch: RowPoint,
+    pub dest: RowPoint,
+    pub cat: RowPoint,
+    pub ready: ReplayState,
+    pub end: RowPoint,
+    pub zero: RowPoint,
+    pub exit: RowPoint,
+}
+
+impl SelPairCall {
+    #[verifier::opaque]
+    spec fn steps(self, fs: Seq<Function>, a: RowPoint, b: RowPoint) -> bool {
+        &&& a.call(fs,self.entry)
+        &&& string_local(fs,55,self.entry,self.test)
+        &&& string_dispatch(fs,55,self.test,self.branch)
+        &&& string_local(fs,55,self.branch,self.dest)
+        &&& string_local(fs,55,self.dest,self.cat)
+        &&& self.cat.moved(fs,seq![],self.end,self.ready)
+        &&& string_dispatch(fs,55,self.end,self.zero)
+        &&& string_local(fs,55,self.zero,self.exit)
+        &&& self.exit.resume(fs,b)
+    }
+
+    proof fn advance(self, fs: Seq<Function>, id: usize, bytes: Seq<u8>, a: RowPoint, b: RowPoint)
+        requires column_strings(fs,id,bytes), self.steps(fs,a,b),
+            a.active.id == id, a.active.vm.frame.pc == 92,
+            a.active.vm.stack.len() == a.active.vm.frame.base+4,
+            a.heaps.len() > 0, a.heaps.last().valid(),
+        ensures ({
+            let v = a.active.vm;
+            let n = v.frame.base as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let d = v.stack[n].value as int;
+            let j = if v.stack[n+1].value == 0 {n+2} else {n+3};
+            let r = v.stack[j].value as int;
+            &&& b.active.id == id && b.active.slots == a.active.slots && b.callers == a.callers
+            &&& b.active.vm.frame.pc == 93 && b.active.vm.frame.depth == v.frame.depth
+            &&& b.active.vm.frame.base == n && b.active.vm.fuel+12 == v.fuel
+            &&& b.active.vm.stack == v.stack.take(n).push(arg(0))
+            &&& b.heaps == a.heaps.push(z) && z.valid()
+            &&& 0 < d < h.words().len() && 0 < r < h.words().len()
+            &&& h.edited(&z,d as usize,h.words()[d]@ + h.words()[r]@)
+            &&& h.grew(&z,h.words()[r]@.len() as int)
+        }),
+    {
+        reveal(SelPairCall::steps);
+        reveal(column_strings);
+        let v = a.active.vm;
+        let n = v.frame.base as int;
+        let s = v.stack.take(n);
+        let l = self.entry.active.slots;
+        let c = fs[55].code@;
+        let zero = v.stack[n+1].value == 0;
+        let p = if zero {6int} else {2int};
+        let j = if zero {2int} else {3int};
+        assert(self.entry.active.vm.frame.base == n && self.entry.active.vm.stack == s);
+        assert(l[1] == v.stack[n+1] && l[0] == v.stack[n] && l[j] == v.stack[n+j]);
+        assert(c[0].kind == SEL_PAIR@[0] && c[1].kind == SEL_PAIR@[1]);
+        assert(self.test.active.vm.stack == s.push(l[1]));
+        assert(ext_equal(self.test.active.vm.stack.drop_last(),s));
+        assert(self.branch.active.vm.frame.pc == p && self.branch.active.vm.stack == s);
+        assert(c[p].kind == Kind::Local(Local::Get(0)));
+        assert(c[p+1].kind == Kind::Local(Local::Get(j as usize)));
+        assert(c[p+2].kind == Kind::Op(17));
+        assert(self.cat.active.vm.frame.pc == p+2 && self.cat.active.vm.stack == s.push(l[0]).push(l[j]));
+        assert(ext_equal(self.cat.active.vm.stack.take(n),s));
+        self.cat.append_buffer(fs,self.end,self.ready);
+        assert(self.end.active.vm.frame.pc == p+3);
+        assert(c[p+3].kind == if zero {Kind::End(None)} else {Kind::Else(10)});
+        assert(self.zero.active.vm.frame.pc == 10);
+        assert(c[10].kind == SEL_PAIR@[10]);
+        assert(self.exit.active.vm.stack == s.push(arg(0)));
+        assert(self.exit.callers.last() == a.active && self.exit.callers.drop_last() == a.callers);
+    }
+}
+
 /// A successful loop iteration. The string builder between arithmetic and
 /// PC 97 must preserve the caller, counter and three existing output tables.
 pub struct ColumnVisit {
