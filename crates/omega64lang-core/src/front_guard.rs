@@ -15419,8 +15419,39 @@ const TRIAL_DISPATCH: [Kind;21] = {
     ]
 };
 
-// Call(0) is bound to the verified child. The untaken clock_100 arm
-// has a different target, which this proof does not use.
+const CLOCK_ZERO: [Kind;192] = {
+    use Kind::{Local as L,Op,If,End,Return,Loop,Break,Else};
+    use Local::{Get,Push,Set};
+    [
+        L(Get(1)),L(Push(1)),Op(0),L(Set(16)),L(Get(1)),L(Get(16)),Op(7),If(9),
+        Else(12),L(Push(0)),Return,End(None),L(Get(1)),L(Push(18446744073709551615)),Op(9),L(Set(5)),
+        L(Get(1)),L(Push(1)),Op(5),L(Set(9)),L(Get(1)),L(Push(63)),Op(6),If(27),
+        L(Push(18446744073709551615)),L(Set(4)),Else(30),L(Get(9)),L(Set(4)),End(None),L(Get(0)),L(Push(1)),
+        Op(6),L(Set(2)),Loop,L(Get(2)),L(Get(4)),Op(11),If(41),Break(61),
+        End(None),L(Get(2)),L(Get(4)),Op(4),L(Set(3)),L(Get(3)),L(Get(3)),L(Get(1)),
+        Op(1),Op(7),L(Get(5)),Op(7),If(56),L(Push(4096)),Return,End(None),
+        L(Get(2)),L(Push(1)),Op(6),L(Set(2)),End(Some(34)),L(Get(2)),L(Push(32768)),Op(11),
+        If(66),Else(147),L(Get(16)),L(Get(5)),Op(7),L(Set(17)),L(Get(17)),L(Push(32768)),
+        Op(11),If(77),L(Push(32768)),L(Set(17)),End(None),L(Get(1)),L(Push(2)),Op(5),
+        L(Set(10)),L(Get(1)),L(Push(3)),Op(5),L(Set(11)),L(Get(5)),L(Push(1)),Op(5),
+        L(Set(12)),L(Get(5)),L(Push(2)),Op(5),L(Set(13)),L(Get(5)),L(Push(3)),Op(5),
+        L(Set(14)),Loop,L(Get(2)),L(Get(17)),Op(11),If(104),Break(138),End(None),
+        L(Get(2)),L(Get(1)),Op(1),L(Get(5)),Op(7),L(Get(2)),L(Get(9)),Op(1),
+        L(Get(12)),Op(7),Op(8),L(Get(2)),L(Get(10)),Op(1),L(Get(13)),Op(7),
+        Op(8),L(Get(2)),L(Get(11)),Op(1),L(Get(14)),Op(7),Op(8),L(Get(2)),
+        Op(7),If(133),L(Push(4096)),Return,End(None),L(Get(2)),L(Push(4)),Op(6),
+        L(Set(2)),End(Some(97)),L(Get(2)),L(Push(32768)),Op(11),If(143),Else(146),L(Push(0)),
+        Return,End(None),End(None),L(Get(1)),L(Push(32767)),Op(7),L(Push(281479271743489)),Op(2),
+        L(Set(7)),L(Get(7)),L(Push(18446744073709551615)),Op(9),L(Set(8)),L(Push(9223512776490647552)),L(Get(7)),Op(1),
+        L(Set(15)),L(Get(2)),L(Push(35185445863425)),Op(2),L(Push(1152675210780966911)),Op(7),L(Set(6)),Loop,
+        L(Get(6)),If(171),Else(173),Break(191),End(None),L(Get(6)),L(Get(15)),Op(0),
+        L(Get(6)),Op(7),L(Get(8)),Op(7),If(184),L(Push(4096)),Return,End(None),
+        L(Get(6)),L(Push(4)),Op(6),L(Push(576188069258921983)),Op(7),L(Set(6)),End(Some(167)),L(Push(0)),
+    ]
+};
+
+// Call(0) selects clock_last. Call(1) selects clock_100, whose body
+// is checked separately at the target of instruction 7.
 const HARD_LAST: [Kind;22] = {
     use Kind::{Local as L,Op,If,End,Return,Call};
     use Local::{Get,Push};
@@ -15523,7 +15554,10 @@ spec fn last_code(fs:Seq<Function>,hard:usize) -> bool {
     let last = called_at(fs,hard,18);
     let tail = called_at(fs,last,12);
     let packed = called_at(fs,tail,6);
+    let zero = called_at(fs,hard,7);
     &&& packed < tail < last < hard < fs.len()
+    &&& zero < hard && fs[zero as int].args == 2 && fs[zero as int].slots == 18
+    &&& last_block(fs,zero,CLOCK_ZERO@,0) && fs[zero as int].code@[192].kind == Kind::Finish
     &&& fs[hard as int].args == 3 && fs[hard as int].slots == 16
     &&& fs[last as int].args == 2 && fs[last as int].slots == 5
     &&& fs[tail as int].args == 2 && fs[tail as int].slots == 10
@@ -15570,6 +15604,10 @@ fn check_last_code(fs:&[Function],hard:usize) -> bool {
     #[cfg(verus_keep_ghost)]
     proof! { reveal(last_code); }
     if hard >= fs.len() || fs[hard].code.len() <= 21 {return false;}
+    let Kind::Call(zero) = fs[hard].code[7].kind else {return false;};
+    if zero >= hard || fs[zero].args != 2 || fs[zero].slots != 18
+        || fs[zero].code.len() != 193 || !matches!(fs[zero].code[192].kind,Kind::Finish)
+        || !check_last_block(fs,zero,&CLOCK_ZERO,0) {return false;}
     let Kind::Call(last) = fs[hard].code[18].kind else {return false;};
     if last >= hard || fs[last].code.len() != 50 {return false;}
     let Kind::Call(tail) = fs[last].code[12].kind else {return false;};
@@ -18933,6 +18971,8 @@ impl FinalScan {
                         && t.code.short_remaining(r,fs,slots,neg,used)
                 } else if r.entered.active.slots[0].value == 32512 {
                     exists |t:HardLast| #[trigger] t.steps(r,fs,hard)
+                } else if r.entered.active.slots[0].value == 61184 {
+                    exists |t:HardZero| #[trigger] t.steps(r,fs,hard)
                 } else { r.prefix_contract(slot,count) }
             },
         ensures ({
@@ -18986,6 +19026,10 @@ impl FinalScan {
                     t.result(r,fs,id,slots,neg,hard,used,slot);
                 } else if r.entered.active.slots[0].value == 32512 {
                     let t = choose |t:HardLast| #[trigger] t.steps(r,fs,hard);
+                    assert(r.steps(fs,id,slots,hard));
+                    t.covers(r,fs,id,slots,hard,slot);
+                } else if r.entered.active.slots[0].value == 61184 {
+                    let t = choose |t:HardZero| #[trigger] t.steps(r,fs,hard);
                     assert(r.steps(fs,id,slots,hard));
                     t.covers(r,fs,id,slots,hard,slot);
                 }
@@ -28247,6 +28291,930 @@ impl LastCall {
     }
 }
 
+
+// 100 is a trial one opposite a divisor zero with no incoming borrow.
+spec fn zero_hit(p:u64,b:u64) -> bool {
+    p & (b ^ u64::MAX) & p.wrapping_sub(b) != 0
+}
+
+spec fn zero_tail(p:u64,b:u64) -> bool
+    decreases p,
+{
+    if p >> 1 >= p {false} else {zero_hit(p,b) || zero_tail(p >> 1,b)}
+}
+
+#[verifier::spinoff_prover]
+proof fn zero_trial(a:u64,b:u64,k:u64)
+    requires b > 0,k < 64,
+    ensures trial_seen(a,b,k,12) == zero_hit(crate::division_proof::trial_word(a,b,k),b),
+{
+    let p = a >> k;
+    let n = crate::division_proof::trial_word(a,b,k);
+    assert(p >> 0 == p) by(bit_vector);
+    clock_final_exact(0,p,b,false,12);
+    let v = clock_final_bits(0,p,b,false);
+    let x = n ^ (n & b);
+    let d = n.wrapping_sub(b);
+    let r = if x & d != 0 {4096u64} else {0u64};
+    let s = if x ^ (x & d) != 0 {r | 8192u64} else {r};
+    assert(crate::division_proof::trial_word(p,b,0) == n);
+    assert(0u64 | 4096u64 == 4096u64 && !slot_set(0,12)) by(bit_vector);
+    assert(slot_set(v,12) == zero_hit(n,b)) by(bit_vector)
+        requires x == n ^ (n & b),d == n.wrapping_sub(b),
+            r == (if x & d != 0 {4096u64} else {0u64}),s == r | 8192u64 || s == r,
+            v == (if n & b & d != 0 {s | 32768u64} else {s});
+}
+
+proof fn zero_shift(p:u64,b:u64)
+    ensures zero_tail(p,b) == (zero_hit(p,b) || zero_tail(p >> 1,b)),
+        p == 0 ==> !zero_tail(p,b),
+{
+    assert((p >> 1 >= p) == (p == 0) && (p == 0 ==> p >> 1 == 0 && !zero_hit(p,b))) by(bit_vector);
+}
+
+proof fn zero_unreduced(a:u64,b:u64,k:u64)
+    requires b > 0,1 <= k < 64,(a >> k) >> 1 < b,
+    ensures zero_tail(a >> k,b) == scan_target(a,b,0,k,12),
+    decreases 64-k,
+{
+    use crate::division_proof::trial_word;
+    let p = a >> k;
+    let h = p >> 1;
+    zero_trial(a,b,k);
+    vstd::arithmetic::div_mod::lemma_small_mod(h as nat,b as nat);
+    assert((h << 1) | (p & 1u64) == p) by(bit_vector) requires h == p >> 1;
+    assert(trial_word(a,b,k) == p);
+    zero_shift(p,b);
+    scan_next(a,b,k,12,0);
+    let t = (k+1) as u64;
+    if t < 64 {
+        assert(a >> t == h && h >> 1 <= h) by(bit_vector)
+            requires k < 63,t == k+1,h == (a >> k) >> 1;
+        zero_unreduced(a,b,t);
+    } else {
+        assert(h == 0) by(bit_vector) requires h == (a >> k) >> 1,k == 63;
+        assert(!scan_target(a,b,0,t,12));
+        zero_shift(0,b);
+    }
+}
+
+// A divisor of all low ones can only expose its next higher zero
+// when the upper trial bit borrows from the lower part (trial < 2*b).
+#[verifier::spinoff_prover]
+proof fn zero_low_ones(a:u64,b:u64)
+    requires b > 0,b & b.wrapping_add(1) == 0,
+    ensures !scan_target(a,b,0,1,12),
+{
+    if scan_target(a,b,0,1,12) {
+        let k = choose |k:u64| 1 <= k < 64 && 0 <= a >> k && #[trigger] trial_seen(a,b,k,12);
+        let n = crate::division_proof::trial_word(a,b,k);
+        zero_trial(a,b,k);
+        let h = (((a >> k) >> 1) % b) as u64;
+        vstd::arithmetic::div_mod::lemma_mod_bound(((a >> k) >> 1) as int,b as int);
+        assert(n >> 1 < b) by(bit_vector)
+            requires h < b,n == (h << 1) | ((a >> k) & 1u64);
+        assert(!zero_hit(n,b)) by(bit_vector)
+            requires n >> 1 < b,b & b.wrapping_add(1) == 0;
+    }
+}
+
+spec fn zero_limit(b:u64) -> u64 {
+    let first = b.wrapping_add(1) & (b ^ u64::MAX);
+    if first < 32768 {32768u64} else {first}
+}
+
+proof fn zero_below(p:u64,b:u64)
+    requires 32768 <= p < zero_limit(b),
+    ensures !zero_tail(p,b),
+{
+    let l = b.wrapping_add(1) & (b ^ u64::MAX);
+    assert(p < l);
+    zero_below_bit(p,b,l);
+}
+
+proof fn zero_below_bit(p:u64,b:u64,l:u64)
+    requires p < l,l == b.wrapping_add(1) & (b ^ u64::MAX),
+    ensures !zero_tail(p,b),
+    decreases p,
+{
+    zero_shift(p,b);
+    if p > 0 {
+        assert(!zero_hit(p,b) && p >> 1 < p) by(bit_vector)
+            requires p > 0,p < l,l == b.wrapping_add(1) & (b ^ u64::MAX);
+        zero_below_bit(p >> 1,b,l);
+    }
+}
+
+spec fn zero_wide(p:u64,b:u64) -> bool {
+    let mask = b ^ u64::MAX;
+    p & ((p.wrapping_sub(b) & mask) | (p.wrapping_sub(b << 1) & (mask << 1))
+        | (p.wrapping_sub(b << 2) & (mask << 2)) | (p.wrapping_sub(b << 3) & (mask << 3))) != 0
+}
+
+spec fn zero_packed(x:u64,d:u64) -> bool {
+    x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX) != 0
+}
+
+#[verifier::spinoff_prover]
+proof fn zero_four(p:u64,b:u64)
+    ensures zero_tail(p,b) == (zero_wide(p,b) || zero_tail(p >> 4,b)),
+        p < 32768 ==> zero_packed(packed_pair(p),packed_b(b)) == zero_wide(p,b),
+{
+    zero_shift(p,b);
+    zero_shift(p >> 1,b);
+    zero_shift(p >> 2,b);
+    zero_shift(p >> 3,b);
+    assert((p >> 1) >> 1 == p >> 2 && (p >> 2) >> 1 == p >> 3 && (p >> 3) >> 1 == p >> 4) by(bit_vector);
+    assert(zero_wide(p,b) == (zero_hit(p,b) || zero_hit(p >> 1,b)
+        || zero_hit(p >> 2,b) || zero_hit(p >> 3,b))) by(bit_vector);
+    if p < 32768 {
+        let x = packed_pair(p);
+        let d = packed_b(b);
+        let y = x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX);
+        assert((y >> 0) & 65535u64 == (p >> 0) & (b ^ u64::MAX) & (p >> 0).wrapping_sub(b)) by(bit_vector)
+            requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX);
+        assert((y >> 16) & 65535u64 == (p >> 1) & (b ^ u64::MAX) & (p >> 1).wrapping_sub(b)) by(bit_vector)
+            requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX);
+        assert((y >> 32) & 65535u64 == (p >> 2) & (b ^ u64::MAX) & (p >> 2).wrapping_sub(b)) by(bit_vector)
+            requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX);
+        assert((y >> 48) & 65535u64 == (p >> 3) & (b ^ u64::MAX) & (p >> 3).wrapping_sub(b)) by(bit_vector)
+            requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX);
+        assert((y != 0) == ((y >> 0) & 65535u64 != 0 || (y >> 16) & 65535u64 != 0
+            || (y >> 32) & 65535u64 != 0 || (y >> 48) & 65535u64 != 0)) by(bit_vector);
+        assert(p >> 0 == p) by(bit_vector);
+        assert(zero_packed(x,d) == zero_wide(p,b));
+    }
+}
+
+// The three loops use different stopping conditions. Each visit
+// describes only observed steps, including the final break or return.
+pub struct ZeroLoop {
+    pub visits: Seq<SumPart>,
+    pub hit: bool,
+}
+
+impl SumPart {
+    proof fn zero_op(self,fs:Seq<Function>,id:usize,p:int)
+        requires last_block(fs,id,CLOCK_ZERO@,0),0 <= p < 192,
+            self.edge(fs,id,p),self.at[p].active.vm.frame.pc == p,
+        ensures self.executed(fs,id,p,CLOCK_ZERO@[p]),
+    {
+        assert(match CLOCK_ZERO@[p] {Kind::Call(_) => false,_ => true});
+        self.execute(fs,id,p,CLOCK_ZERO@[p]);
+    }
+
+    #[verifier::opaque]
+    spec fn zero_narrow_steps(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool) -> bool {
+        let z = self.at;
+        &&& z.len() == 193 && string_dispatch(fs,id,z[167],z[168])
+        &&& self.steps(fs,id,168,169) && self.trial_start_if(fs,id,169,171)
+        &&& if done && !hit {
+            &&& !self.trial_start_taken(169) && string_dispatch(fs,id,z[171],z[191])
+            &&& self.steps(fs,id,191,192) && end == z[192]
+        } else {
+            &&& self.trial_start_taken(169) && string_dispatch(fs,id,z[170],z[173])
+            &&& self.steps(fs,id,173,180) && self.trial_start_if(fs,id,180,184)
+            &&& done == self.trial_start_taken(180)
+            &&& if done {self.steps(fs,id,181,182) && end == z[182]}
+                else {self.steps(fs,id,184,190) && string_dispatch(fs,id,z[190],end)}
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn zero_narrow(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_narrow_steps(fs,id,end,done,hit),
+            self.at[167].active.vm.frame.pc == 167,self.at[167].active.slots.len() == 18,
+            self.at[167].active.slots[8].value == self.at[167].active.slots[7].value ^ u64::MAX,
+            self.at[167].active.slots[15].value == packed_bias(self.at[167].active.slots[7].value),
+        ensures ({
+            let l = self.at[167].active.slots;
+            let w = end.active;
+            let x = l[6].value;
+            let found = zero_packed(x,l[7].value);
+            &&& done == (x == 0 || found)
+            &&& if done {
+                &&& hit == found && w.vm.frame.pc == if hit {182int} else {192int}
+                &&& w.vm.stack.last().value == if hit {4096u64} else {0u64}
+            } else {
+                &&& w.vm.frame.pc == 167 && w.slots == l.update(6,w.slots[6])
+                &&& w.slots[6].value == packed_next(x)
+            }
+        }),
+    {
+        reveal(SumPart::zero_narrow_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        assert(code[167].kind == Kind::Loop);
+        c.zero_op(fs,id,168);
+        assert(code[169].kind == Kind::If(171));
+        if done && !hit {
+            assert(code[171].kind == Kind::Break(191));
+            c.zero_op(fs,id,191);
+            let d = c.at[167].active.slots[7].value;
+            assert(!zero_packed(0,d)) by(bit_vector);
+        } else {
+            assert(code[170].kind == Kind::Else(173));
+            c.zero_op(fs,id,173);
+            c.zero_op(fs,id,174);
+            c.zero_op(fs,id,175);
+            c.zero_op(fs,id,176);
+            c.zero_op(fs,id,177);
+            c.zero_op(fs,id,178);
+            c.zero_op(fs,id,179);
+            assert(code[180].kind == Kind::If(184));
+            if done {c.zero_op(fs,id,181);} else {
+                c.zero_op(fs,id,184);
+                c.zero_op(fs,id,185);
+                c.zero_op(fs,id,186);
+                c.zero_op(fs,id,187);
+                c.zero_op(fs,id,188);
+                c.zero_op(fs,id,189);
+                assert(code[190].kind == Kind::End(Some(167)));
+            }
+        }
+    }
+}
+
+impl ZeroLoop {
+    #[verifier::opaque]
+    spec fn narrow_steps(self,fs:Seq<Function>,id:usize,c:SumPart,end:RowPoint) -> bool {
+        &&& c.steps(fs,id,147,167)
+        &&& self.visits.len() > 0 && self.visits[0].at[167] == c.at[167]
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> {
+            let done = i+1 == self.visits.len();
+            let out = if done {end} else {self.visits[i+1].at[167]};
+            (#[trigger] self.visits[i]).zero_narrow_steps(fs,id,out,done,self.hit)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn narrow_scan(self,fs:Seq<Function>,id:usize,c:SumPart,end:RowPoint,i:int,p:u64,b:u64)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.narrow_steps(fs,id,c,end),
+            0 <= i < self.visits.len(),p < 32768,({
+                let v = self.visits[i].at[167].active;
+                let l = v.slots;
+                &&& v.vm.frame.pc == 167 && l.len() == 18 && l[6].value == packed_pair(p)
+                &&& l[7].value == packed_b(b) && l[8].value == l[7].value ^ u64::MAX
+                &&& l[15].value == packed_bias(packed_b(b))
+            }),
+        ensures end.active.vm.stack.last().value == if zero_tail(p,b) {4096u64} else {0u64},
+        decreases self.visits.len()-i,
+    {
+        reveal(ZeroLoop::narrow_steps);
+        let done = i+1 == self.visits.len();
+        let out = if done {end} else {self.visits[i+1].at[167]};
+        self.visits[i].zero_narrow(fs,id,out,done,self.hit);
+        last_four(p,b);
+        zero_four(p,b);
+        if !done {
+            assert(p >> 4 < 32768) by(bit_vector) requires p < 32768;
+            self.narrow_scan(fs,id,c,end,i+1,p >> 4,b);
+        } else if p == 0 {
+            zero_shift(0,b);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn narrow(self,fs:Seq<Function>,id:usize,c:SumPart,end:RowPoint)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.narrow_steps(fs,id,c,end),
+            c.at[147].active.vm.frame.pc == 147,c.at[147].active.slots.len() == 18,
+            c.at[147].active.slots[2].value < 32768,
+        ensures ({
+            let l = c.at[147].active.slots;
+            end.active.vm.stack.last().value == if zero_tail(l[2].value,l[1].value) {4096u64} else {0u64}
+        }),
+    {
+        reveal(ZeroLoop::narrow_steps);
+        let l = c.at[147].active.slots;
+        c.zero_op(fs,id,147);
+        c.zero_op(fs,id,148);
+        c.zero_op(fs,id,149);
+        c.zero_op(fs,id,150);
+        c.zero_op(fs,id,151);
+        c.zero_op(fs,id,152);
+        c.zero_op(fs,id,153);
+        c.zero_op(fs,id,154);
+        c.zero_op(fs,id,155);
+        c.zero_op(fs,id,156);
+        c.zero_op(fs,id,157);
+        c.zero_op(fs,id,158);
+        c.zero_op(fs,id,159);
+        c.zero_op(fs,id,160);
+        c.zero_op(fs,id,161);
+        c.zero_op(fs,id,162);
+        c.zero_op(fs,id,163);
+        c.zero_op(fs,id,164);
+        c.zero_op(fs,id,165);
+        c.zero_op(fs,id,166);
+        self.narrow_scan(fs,id,c,end,0,l[2].value,l[1].value);
+    }
+}
+
+spec fn zero_setup(l:Seq<ReplayWord>) -> bool {
+    &&& l.len() == 18 && l[1].value > 0
+    &&& l[5].value == l[1].value ^ u64::MAX && l[9].value == l[1].value << 1
+    &&& l[16].value == l[1].value.wrapping_add(1)
+}
+
+spec fn zero_aligned(l:Seq<ReplayWord>) -> bool {
+    &&& zero_setup(l)
+    &&& l[17].value == zero_limit(l[1].value)
+    &&& l[10].value == l[1].value << 2 && l[11].value == l[1].value << 3
+    &&& l[12].value == l[5].value << 1 && l[13].value == l[5].value << 2
+    &&& l[14].value == l[5].value << 3
+}
+
+impl SumPart {
+    #[verifier::opaque]
+    spec fn zero_align_steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let z = self.at;
+        &&& self.steps(fs,id,66,73) && self.trial_start_if(fs,id,73,77)
+        &&& self.trial_start_taken(73) ==> self.steps(fs,id,74,76) && string_dispatch(fs,id,z[76],z[77])
+        &&& self.steps(fs,id,77,97)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn zero_align(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_align_steps(fs,id),
+            self.at[66].active.vm.frame.pc == 66,zero_setup(self.at[66].active.slots),
+        ensures ({
+            let v = self.at[97].active;
+            &&& v.vm.frame.pc == 97 && zero_aligned(v.slots)
+            &&& v.slots[1] == self.at[66].active.slots[1] && v.slots[2] == self.at[66].active.slots[2]
+        }),
+    {
+        reveal(SumPart::zero_align_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        c.zero_op(fs,id,66);
+        c.zero_op(fs,id,67);
+        c.zero_op(fs,id,68);
+        c.zero_op(fs,id,69);
+        c.zero_op(fs,id,70);
+        c.zero_op(fs,id,71);
+        c.zero_op(fs,id,72);
+        assert(code[73].kind == Kind::If(77));
+        if c.trial_start_taken(73) {
+            c.zero_op(fs,id,74);
+            c.zero_op(fs,id,75);
+            assert(code[76].kind == Kind::End(None));
+        }
+        let l = c.at[77].active.slots;
+        assert(l[17].value == zero_limit(l[1].value));
+        c.zero_op(fs,id,77);
+        c.zero_op(fs,id,78);
+        c.zero_op(fs,id,79);
+        c.zero_op(fs,id,80);
+        c.zero_op(fs,id,81);
+        c.zero_op(fs,id,82);
+        c.zero_op(fs,id,83);
+        c.zero_op(fs,id,84);
+        c.zero_op(fs,id,85);
+        c.zero_op(fs,id,86);
+        c.zero_op(fs,id,87);
+        c.zero_op(fs,id,88);
+        c.zero_op(fs,id,89);
+        c.zero_op(fs,id,90);
+        c.zero_op(fs,id,91);
+        c.zero_op(fs,id,92);
+        c.zero_op(fs,id,93);
+        c.zero_op(fs,id,94);
+        c.zero_op(fs,id,95);
+        c.zero_op(fs,id,96);
+    }
+
+    #[verifier::opaque]
+    spec fn zero_wide_steps(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool) -> bool {
+        let z = self.at;
+        &&& z.len() == 193 && string_dispatch(fs,id,z[97],z[98])
+        &&& self.steps(fs,id,98,101) && self.trial_start_if(fs,id,101,104)
+        &&& self.trial_start_taken(101) == (done && !hit)
+        &&& if done && !hit {string_dispatch(fs,id,z[102],end)} else {
+            &&& self.steps(fs,id,104,129) && self.trial_start_if(fs,id,129,133)
+            &&& self.trial_start_taken(129) == done
+            &&& if done {self.steps(fs,id,130,131) && z[131] == end}
+                else {self.steps(fs,id,133,137) && string_dispatch(fs,id,z[137],end)}
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn zero_wide_visit(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_wide_steps(fs,id,end,done,hit),
+            self.at[97].active.vm.frame.pc == 97,zero_aligned(self.at[97].active.slots),
+        ensures ({
+            let l = self.at[97].active.slots;
+            let p = l[2].value;
+            let w = end.active;
+            &&& (p < l[17].value) == (done && !hit)
+            &&& p >= l[17].value ==> done == zero_wide(p,l[1].value)
+            &&& if done && hit {w.vm.frame.pc == 131 && w.vm.stack.last().value == 4096}
+                else if done {w.vm.frame.pc == 138 && w.slots == l}
+                else {w.vm.frame.pc == 97 && w.slots == l.update(2,w.slots[2]) && w.slots[2].value == p >> 4}
+        }),
+    {
+        reveal(SumPart::zero_wide_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        assert(code[97].kind == Kind::Loop);
+        c.zero_op(fs,id,98);
+        c.zero_op(fs,id,99);
+        c.zero_op(fs,id,100);
+        assert(code[101].kind == Kind::If(104));
+        if done && !hit {
+            assert(code[102].kind == Kind::Break(138));
+        } else {
+            c.zero_op(fs,id,104);
+            c.zero_op(fs,id,105);
+            c.zero_op(fs,id,106);
+            c.zero_op(fs,id,107);
+            c.zero_op(fs,id,108);
+            c.zero_op(fs,id,109);
+            c.zero_op(fs,id,110);
+            c.zero_op(fs,id,111);
+            c.zero_op(fs,id,112);
+            c.zero_op(fs,id,113);
+            c.zero_op(fs,id,114);
+            c.zero_op(fs,id,115);
+            c.zero_op(fs,id,116);
+            c.zero_op(fs,id,117);
+            c.zero_op(fs,id,118);
+            c.zero_op(fs,id,119);
+            c.zero_op(fs,id,120);
+            c.zero_op(fs,id,121);
+            c.zero_op(fs,id,122);
+            c.zero_op(fs,id,123);
+            c.zero_op(fs,id,124);
+            c.zero_op(fs,id,125);
+            c.zero_op(fs,id,126);
+            c.zero_op(fs,id,127);
+            c.zero_op(fs,id,128);
+            assert(code[129].kind == Kind::If(133));
+            let l = c.at[97].active.slots;
+            assert(c.trial_start_taken(129) == zero_wide(l[2].value,l[1].value));
+            if done {c.zero_op(fs,id,130);} else {
+                c.zero_op(fs,id,133);
+                c.zero_op(fs,id,134);
+                c.zero_op(fs,id,135);
+                c.zero_op(fs,id,136);
+                assert(code[137].kind == Kind::End(Some(97)));
+            }
+        }
+    }
+}
+
+impl ZeroLoop {
+    #[verifier::opaque]
+    spec fn wide_steps(self,fs:Seq<Function>,id:usize,c:SumPart) -> bool {
+        &&& c.zero_align_steps(fs,id)
+        &&& self.visits.len() > 0 && self.visits[0].at[97] == c.at[97]
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> {
+            let done = i+1 == self.visits.len();
+            let out = if done {c.at[if self.hit {131int} else {138int}]} else {self.visits[i+1].at[97]};
+            (#[trigger] self.visits[i]).zero_wide_steps(fs,id,out,done,self.hit)
+        }
+        &&& !self.hit ==> {
+            &&& c.steps(fs,id,138,141) && c.trial_start_if(fs,id,141,143)
+            &&& if c.trial_start_taken(141) {
+                &&& string_dispatch(fs,id,c.at[142],c.at[146])
+                &&& string_dispatch(fs,id,c.at[146],c.at[147])
+            } else {c.steps(fs,id,143,144)}
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn wide_scan(self,fs:Seq<Function>,id:usize,c:SumPart,i:int)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.wide_steps(fs,id,c),
+            0 <= i < self.visits.len(),self.visits[i].at[97].active.vm.frame.pc == 97,
+            zero_aligned(self.visits[i].at[97].active.slots),
+        ensures ({
+            let l = self.visits[i].at[97].active.slots;
+            let b = l[1].value;
+            let p = l[2].value;
+            let w = c.at[138].active;
+            &&& if self.hit {zero_tail(p,b) && c.at[131].active.vm.stack.last().value == 4096}
+                else {
+                    &&& w.vm.frame.pc == 138 && w.slots.len() == 18 && w.slots[1].value == b
+                    &&& w.slots[2].value < zero_limit(b)
+                    &&& zero_tail(p,b) == zero_tail(w.slots[2].value,b)
+                }
+        }),
+        decreases self.visits.len()-i,
+    {
+        reveal(ZeroLoop::wide_steps);
+        let done = i+1 == self.visits.len();
+        let out = if done {c.at[if self.hit {131int} else {138int}]} else {self.visits[i+1].at[97]};
+        let l = self.visits[i].at[97].active.slots;
+        self.visits[i].zero_wide_visit(fs,id,out,done,self.hit);
+        zero_four(l[2].value,l[1].value);
+        if !done {self.wide_scan(fs,id,c,i+1);}
+    }
+}
+
+impl SumPart {
+    #[verifier::opaque]
+    spec fn zero_entry_steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let z = self.at;
+        &&& z.len() == 193 && self.steps(fs,id,0,7) && self.trial_start_if(fs,id,7,9)
+        &&& if self.trial_start_taken(7) {
+            &&& string_dispatch(fs,id,z[8],z[12])
+            &&& self.steps(fs,id,12,23) && self.trial_start_if(fs,id,23,27)
+            &&& if self.trial_start_taken(23) {
+                &&& self.steps(fs,id,24,26) && string_dispatch(fs,id,z[26],z[30])
+            } else {
+                &&& self.steps(fs,id,27,29) && string_dispatch(fs,id,z[29],z[30])
+            }
+            &&& self.steps(fs,id,30,34)
+        } else {self.steps(fs,id,9,10)}
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn zero_entry(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_entry_steps(fs,id),
+            self.at[0].active.vm.frame.pc == 0,self.at[0].active.slots.len() == 18,
+            self.at[0].active.slots[1].value > 0,
+        ensures ({
+            let l = self.at[0].active.slots;
+            let b = l[1].value;
+            let v = self.at[34].active;
+            let m = v.slots;
+            &&& self.trial_start_taken(7) == (b & b.wrapping_add(1) != 0)
+            &&& if self.trial_start_taken(7) {
+                &&& v.vm.frame.pc == 34 && zero_setup(m) && m[0] == l[0] && m[1] == l[1]
+                &&& m[2].value == l[0].value >> 1
+                &&& m[4].value == if b >> 63 == 0 {b << 1} else {u64::MAX}
+            } else {self.at[10].active.vm.stack.last().value == 0}
+        }),
+    {
+        reveal(SumPart::zero_entry_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        c.zero_op(fs,id,0);
+        c.zero_op(fs,id,1);
+        c.zero_op(fs,id,2);
+        c.zero_op(fs,id,3);
+        c.zero_op(fs,id,4);
+        c.zero_op(fs,id,5);
+        c.zero_op(fs,id,6);
+        assert(code[7].kind == Kind::If(9));
+        if c.trial_start_taken(7) {
+            assert(code[8].kind == Kind::Else(12));
+            c.zero_op(fs,id,12);
+            c.zero_op(fs,id,13);
+            c.zero_op(fs,id,14);
+            c.zero_op(fs,id,15);
+            c.zero_op(fs,id,16);
+            c.zero_op(fs,id,17);
+            c.zero_op(fs,id,18);
+            c.zero_op(fs,id,19);
+            c.zero_op(fs,id,20);
+            c.zero_op(fs,id,21);
+            c.zero_op(fs,id,22);
+            assert(code[23].kind == Kind::If(27));
+            if c.trial_start_taken(23) {
+                c.zero_op(fs,id,24);
+                c.zero_op(fs,id,25);
+                assert(code[26].kind == Kind::Else(30));
+            } else {
+                c.zero_op(fs,id,27);
+                c.zero_op(fs,id,28);
+                assert(code[29].kind == Kind::End(None));
+            }
+            c.zero_op(fs,id,30);
+            c.zero_op(fs,id,31);
+            c.zero_op(fs,id,32);
+            c.zero_op(fs,id,33);
+        } else {c.zero_op(fs,id,9);}
+    }
+
+    #[verifier::opaque]
+    spec fn zero_reduce_steps(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool) -> bool {
+        let z = self.at;
+        &&& z.len() == 193 && string_dispatch(fs,id,z[34],z[35])
+        &&& self.steps(fs,id,35,38) && self.trial_start_if(fs,id,38,41)
+        &&& self.trial_start_taken(38) == (done && !hit)
+        &&& if done && !hit {string_dispatch(fs,id,z[39],end)} else {
+            &&& self.steps(fs,id,41,52) && self.trial_start_if(fs,id,52,56)
+            &&& self.trial_start_taken(52) == done
+            &&& if done {self.steps(fs,id,53,54) && z[54] == end}
+                else {self.steps(fs,id,56,60) && string_dispatch(fs,id,z[60],end)}
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn zero_reduce(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_reduce_steps(fs,id,end,done,hit),
+            self.at[34].active.vm.frame.pc == 34,zero_setup(self.at[34].active.slots),
+        ensures ({
+            let l = self.at[34].active.slots;
+            let w = end.active;
+            let m = w.slots;
+            let p = l[2].value;
+            let twice = l[4].value;
+            &&& (p < twice) == (done && !hit)
+            &&& p >= twice ==> done == zero_hit((p % twice) as u64,l[1].value)
+            &&& if done && hit {w.vm.frame.pc == 54 && w.vm.stack.last().value == 4096}
+                else if done {w.vm.frame.pc == 61 && m == l}
+                else {
+                    &&& w.vm.frame.pc == 34 && zero_setup(m) && m[0] == l[0] && m[1] == l[1]
+                    &&& m[4] == l[4] && m[2].value == p >> 1
+                }
+        }),
+    {
+        reveal(SumPart::zero_reduce_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        assert(code[34].kind == Kind::Loop);
+        c.zero_op(fs,id,35);
+        c.zero_op(fs,id,36);
+        c.zero_op(fs,id,37);
+        assert(code[38].kind == Kind::If(41));
+        if done && !hit {
+            assert(code[39].kind == Kind::Break(61));
+        } else {
+            c.zero_op(fs,id,41);
+            c.zero_op(fs,id,42);
+            c.zero_op(fs,id,43);
+            c.zero_op(fs,id,44);
+            c.zero_op(fs,id,45);
+            c.zero_op(fs,id,46);
+            c.zero_op(fs,id,47);
+            c.zero_op(fs,id,48);
+            c.zero_op(fs,id,49);
+            c.zero_op(fs,id,50);
+            c.zero_op(fs,id,51);
+            assert(code[52].kind == Kind::If(56));
+            let l = c.at[34].active.slots;
+            let n = c.at[45].active.slots[3].value;
+            let b = l[1].value;
+            assert((n & n.wrapping_sub(b) & (b ^ u64::MAX) != 0) == zero_hit(n,b)) by(bit_vector);
+            if done {c.zero_op(fs,id,53);} else {
+                c.zero_op(fs,id,56);
+                c.zero_op(fs,id,57);
+                c.zero_op(fs,id,58);
+                c.zero_op(fs,id,59);
+                assert(code[60].kind == Kind::End(Some(34)));
+            }
+        }
+    }
+}
+
+impl ZeroLoop {
+    #[verifier::opaque]
+    spec fn reduce_steps(self,fs:Seq<Function>,id:usize,c:SumPart) -> bool {
+        &&& self.visits.len() > 0 && self.visits[0].at[34] == c.at[34]
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> {
+            let done = i+1 == self.visits.len();
+            let out = if done {c.at[if self.hit {54int} else {61int}]} else {self.visits[i+1].at[34]};
+            (#[trigger] self.visits[i]).zero_reduce_steps(fs,id,out,done,self.hit)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reduce_scan(self,fs:Seq<Function>,id:usize,c:SumPart,i:int,k:u64)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.reduce_steps(fs,id,c),
+            0 <= i < self.visits.len(),1 <= k < 64,({
+                let v = self.visits[i].at[34].active;
+                let l = v.slots;
+                &&& v.vm.frame.pc == 34 && zero_setup(l) && l[2].value == l[0].value >> k
+                &&& l[4].value == if l[1].value >> 63 == 0 {l[1].value << 1} else {u64::MAX}
+            }),
+        ensures ({
+            let l = self.visits[i].at[34].active.slots;
+            let b = l[1].value;
+            let a = l[0].value;
+            let w = c.at[61].active;
+            &&& if self.hit {
+                c.at[54].active.vm.stack.last().value == 4096 && scan_target(a,b,0,k,12)
+            } else {
+                &&& w.vm.frame.pc == 61 && zero_setup(w.slots) && w.slots[1].value == b
+                &&& scan_target(a,b,0,k,12) == zero_tail(w.slots[2].value,b)
+            }
+        }),
+        decreases self.visits.len()-i,
+    {
+        reveal(ZeroLoop::reduce_steps);
+        let done = i+1 == self.visits.len();
+        let out = if done {c.at[if self.hit {54int} else {61int}]} else {self.visits[i+1].at[34]};
+        let l = self.visits[i].at[34].active.slots;
+        let a = l[0].value;
+        let b = l[1].value;
+        let twice = l[4].value;
+        self.visits[i].zero_reduce(fs,id,out,done,self.hit);
+        if done && !self.hit {
+            assert((a >> k) >> 1 < b) by(bit_vector) requires 1 <= k < 64,a >> k < twice,
+                twice == (if b >> 63 == 0 {b << 1} else {u64::MAX});
+            zero_unreduced(a,b,k);
+        } else {
+            scan_trial(a,b,k,twice);
+            zero_trial(a,b,k);
+            scan_next(a,b,k,12,0);
+            if !done {
+                assert(k < 63 && (a >> k) >> 1 == a >> k.wrapping_add(1)) by(bit_vector)
+                    requires a >> k >= twice,b > 0,1 <= k < 64,
+                        twice == (if b >> 63 == 0 {b << 1} else {u64::MAX});
+                self.reduce_scan(fs,id,c,i+1,(k+1) as u64);
+            }
+        }
+    }
+}
+
+pub struct ZeroCall {
+    pub code: SumPart,
+    pub reduction: ZeroLoop,
+    pub wide: ZeroLoop,
+    pub narrow: ZeroLoop,
+}
+
+impl ZeroCall {
+    spec fn exit(self) -> RowPoint {
+        let c = self.code;
+        c.at[if !c.trial_start_taken(7) {10int} else if self.reduction.hit {54int}
+            else if !c.trial_start_taken(64) && self.wide.hit {131int}
+            else if !c.trial_start_taken(64) && !c.trial_start_taken(141) {144int}
+            else if self.narrow.hit {182int} else {192int}]
+    }
+
+    #[verifier::opaque]
+    spec fn tail_steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let c = self.code;
+        &&& c.steps(fs,id,61,64) && c.trial_start_if(fs,id,64,66)
+        &&& if c.trial_start_taken(64) {string_dispatch(fs,id,c.at[65],c.at[147])}
+            else {self.wide.wide_steps(fs,id,c)}
+        &&& (c.trial_start_taken(64) || (!self.wide.hit && c.trial_start_taken(141)))
+            ==> self.narrow.narrow_steps(fs,id,c,self.exit())
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn tail_result(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.tail_steps(fs,id),
+            self.code.trial_start_taken(7),!self.reduction.hit,
+            self.code.at[61].active.vm.frame.pc == 61,zero_setup(self.code.at[61].active.slots),
+        ensures ({
+            let l = self.code.at[61].active.slots;
+            self.exit().active.vm.stack.last().value == if zero_tail(l[2].value,l[1].value) {4096u64} else {0u64}
+        }),
+    {
+        reveal(ZeroCall::tail_steps);
+        let c = self.code;
+        let code = fs[id as int].code@;
+        let l = c.at[61].active.slots;
+        let p = l[2].value;
+        let b = l[1].value;
+        c.zero_op(fs,id,61);
+        c.zero_op(fs,id,62);
+        c.zero_op(fs,id,63);
+        assert(code[64].kind == Kind::If(66));
+        if c.trial_start_taken(64) {
+            assert(code[65].kind == Kind::Else(147));
+        } else {
+            reveal(ZeroLoop::wide_steps);
+            c.zero_align(fs,id);
+            self.wide.wide_scan(fs,id,c,0);
+            if self.wide.hit {return;}
+            let q = c.at[138].active.slots[2].value;
+            assert(zero_tail(p,b) == zero_tail(q,b));
+            c.zero_op(fs,id,138);
+            c.zero_op(fs,id,139);
+            c.zero_op(fs,id,140);
+            assert(code[141].kind == Kind::If(143));
+            if !c.trial_start_taken(141) {
+                c.zero_op(fs,id,143);
+                zero_below(q,b);
+                return;
+            }
+            assert(code[142].kind == Kind::Else(146));
+            assert(code[146].kind == Kind::End(None));
+        }
+        let m = c.at[147].active.slots;
+        assert(m[1].value == b && m[2].value < 32768 && zero_tail(m[2].value,b) == zero_tail(p,b));
+        self.narrow.narrow(fs,id,c,self.exit());
+    }
+
+    #[verifier::opaque]
+    spec fn steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let c = self.code;
+        &&& c.zero_entry_steps(fs,id)
+        &&& c.trial_start_taken(7) ==> {
+            &&& self.reduction.reduce_steps(fs,id,c)
+            &&& !self.reduction.hit ==> self.tail_steps(fs,id)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn result(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.steps(fs,id),
+            self.code.at[0].active.vm.frame.pc == 0,self.code.at[0].active.slots.len() == 18,
+            self.code.at[0].active.slots[1].value > 0,
+        ensures ({
+            let l = self.code.at[0].active.slots;
+            self.exit().active.vm.stack.last().value ==
+                if scan_target(l[0].value,l[1].value,0,1,12) {4096u64} else {0u64}
+        }),
+    {
+        reveal(ZeroCall::steps);
+        let c = self.code;
+        let l = c.at[0].active.slots;
+        c.zero_entry(fs,id);
+        if !c.trial_start_taken(7) {
+            zero_low_ones(l[0].value,l[1].value);
+        } else {
+            reveal(ZeroLoop::reduce_steps);
+            self.reduction.reduce_scan(fs,id,c,0,1);
+            if !self.reduction.hit {self.tail_result(fs,id);}
+        }
+    }
+}
+
+pub struct HardZero {
+    pub code: SumPart,
+    pub child: ZeroCall,
+}
+
+impl HardZero {
+    #[verifier::opaque]
+    pub closed spec fn steps(self,r:TrialDispatch,fs:Seq<Function>,hard:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        let id = called_at(fs,hard,7);
+        let e = self.child.code.at[0];
+        let v = self.child.exit();
+        &&& z.len() > 11 && z[0] == r.entered && z[9] == r.exit
+        &&& c.steps(fs,hard,0,3) && c.trial_start_if(fs,hard,3,11)
+        &&& c.trial_start_taken(3) ==> {
+            &&& c.steps(fs,hard,4,7) && z[7].call(fs,e) && e.active.id == id
+            &&& self.child.steps(fs,id) && v.active.id == id
+            &&& v.callers == e.callers && v.heaps == e.heaps
+            &&& v.active.vm.stack == e.active.vm.stack.push(v.active.vm.stack.last())
+            &&& v.resume(fs,z[8]) && c.steps(fs,hard,8,9)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn result(self,r:TrialDispatch,fs:Seq<Function>,hard:usize)
+        requires last_code(fs,hard),self.steps(r,fs,hard),
+            r.entered.active.vm.frame.pc == 0,r.entered.active.slots.len() == 16,
+            r.entered.active.slots[0].value == 61184,r.entered.active.slots[2].value > 0,
+        ensures ({
+            let l = r.entered.active.slots;
+            r.exit.active.vm.stack.last().value == if scan_target(l[1].value,l[2].value,0,1,12)
+                {65280u64} else {61184u64}
+        }),
+    {
+        reveal(last_code);
+        reveal(HardZero::steps);
+        let c = self.code;
+        let z = c.at;
+        let code = fs[hard as int].code@;
+        let l = z[0].active.slots;
+        let id = called_at(fs,hard,7);
+        c.execute(fs,hard,0,HARD_LAST@[0]);
+        c.execute(fs,hard,1,HARD_LAST@[1]);
+        c.execute(fs,hard,2,HARD_LAST@[2]);
+        assert(code[3].kind == Kind::If(11));
+        c.execute(fs,hard,4,HARD_LAST@[4]);
+        c.execute(fs,hard,5,HARD_LAST@[5]);
+        c.execute(fs,hard,6,HARD_LAST@[6]);
+        assert(code[7].kind == Kind::Call(id));
+        let e = self.child.code.at[0].active;
+        assert(e.slots[0] == l[1] && e.slots[1] == l[2]);
+        self.child.result(fs,id);
+        let v = self.child.exit();
+        assert(v.callers.last() == z[7].active);
+        assert(z[8].active.vm.stack == v.active.vm.stack);
+        assert(e.vm.stack.last().value == 61184);
+        c.execute(fs,hard,8,HARD_LAST@[8]);
+        assert(61184u64 | 4096u64 == 65280u64 && 61184u64 | 0u64 == 61184u64) by(bit_vector);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn covers(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,hard:usize,slot:u64)
+        requires trial_dispatch_code(fs,id,slots,hard),r.steps(fs,id,slots,hard),
+            r.start().active.vm.frame.pc == 138,r.start().active.slots.len() == 14,
+            r.start().active.slots[2].value >= 4,r.start().active.slots[1].value > 0,
+            self.steps(r,fs,hard),r.entered.active.slots[0].value == 61184,8 <= slot < 16,
+        ensures r.prefix_contract(slot,r.start().active.slots[2].value),
+    {
+        r.advance(fs,id,slots,hard);
+        let l = r.entered.active.slots;
+        let a = l[1].value;
+        let b = l[2].value;
+        assert(r.code.at[156].call(fs,r.entered));
+        reveal(last_code);
+        self.result(r,fs,hard);
+        let v = r.exit.active.vm.stack.last().value;
+        assert(slot_set(61184,slot) == (slot != 12) && (v == 65280 ==> slot_set(v,slot))) by(bit_vector)
+            requires 8 <= slot < 16;
+        if slot == 12 {
+            if pair_seen(a,b,12) {
+                let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,12);
+                if k > 0 {assert(scan_target(a,b,0,1,12));}
+            } else if scan_target(a,b,0,1,12) {
+                let k = choose |k:u64| 1 <= k < 64 && 0 <= a >> k && #[trigger] trial_seen(a,b,k,12);
+                assert(pair_seen(a,b,12));
+            }
+        }
+    }
+}
 
 pub struct HardLast {
     pub code: SumPart,
