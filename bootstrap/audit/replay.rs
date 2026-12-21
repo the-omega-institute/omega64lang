@@ -1328,6 +1328,69 @@ mod call_regressions {
     }
 
     #[test]
+    fn three_table_includes_only_actual_proper_prefixes() {
+        use omega64lang_core::control::Local;
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_slots ");
+        let neg=front_id(&fs,"fn not ");
+        let checked=|fs:&[Function]| omega64lang_core::front_guard::check_slots_three_return(fs,id,neg);
+        assert!(checked(&fs),"{:?}",&fs[id].code[..103]);
+        let run=|fs:&[Function],a:u64,seed:u64| {
+            let p=a>>1;
+            let count=(64-p.leading_zeros()) as usize;
+            let ticks=38+44*count+10+15+7*usize::from(a>>63==0);
+            let mut want=seed;
+            for j in 1..64 {want|=scalar_final(a>>j,3,true).1;}
+            let mut got=0;
+            for budget in [ticks,ticks-1] {
+                let mut vm=interpreter(fs,budget);
+                let mut slots=[Word::default();64];
+                slots[..4].copy_from_slice(&[literal(seed),literal(a),literal(3),literal(0)]);
+                let mut stack=vec![literal(42)];
+                let res=vm.function(id,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack);
+                if budget==ticks {
+                    res.unwrap();
+                    assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+                    got=stack[1].value;
+                } else {
+                    let pos=fs[id].code[100].pos;
+                    let err=res.unwrap_err();
+                    assert!(err.contains(&format!("fn {id}, source byte {pos}: tick limit exceeded")),
+                        "{a} at {budget}: {err}");
+                    assert_eq!(stack,[literal(42)]);
+                }
+                assert_eq!(vm.stats.ticks,budget);
+                assert_eq!(vm.stats.loop_visits[&fs[id].code[20].pos],count+1);
+                assert_eq!(slots[13].value,0);
+            }
+            (got,want)
+        };
+        let mut residues=0;
+        for a in (0..512u64).chain([1<<63|2,1<<63|10,u64::MAX-4,0xaaaa_aaaa_aaaa_aaaa]) {
+            let p=a>>1;
+            if (p & !(p>>1)).count_ones() < 2 {continue;}
+            residues|=1<<(p%6);
+            for seed in [0,0x8000_0000_0000_8107] {
+                let (got,want)=run(&fs,a,seed);
+                assert_eq!(got,want,"{a} with seed {seed:#x}");
+            }
+        }
+        assert_eq!(residues,63);
+        for (pc,kind) in [(5,Kind::Local(Local::Push(4))),(21,Kind::Local(Local::Get(1))),
+            (27,Kind::Local(Local::Push(0))),(29,Kind::Local(Local::Push(5))),
+            (39,Kind::Local(Local::Push(2))),(91,Kind::Local(Local::Push(62))),
+            (96,Kind::Local(Local::Push(0))),(100,Kind::Local(Local::Get(1)))] {
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,kind);
+            assert!(!checked(&fs));
+            if pc==27 || pc==96 {
+                let (got,want)=run(&fs,10,0);
+                assert_ne!(got,want);
+            }
+            fs[id].code[pc].kind=old;
+        }
+    }
+
+    #[test]
     fn final_scan_stops_at_return_or_prefix_loop() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();

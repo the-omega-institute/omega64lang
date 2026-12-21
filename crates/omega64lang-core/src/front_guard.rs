@@ -15595,6 +15595,384 @@ impl TrialDispatch {
 }
 }
 
+const SLOTS_THREE_IN: [Kind;20] = {
+    use Kind::{Local as L,Op,If};
+    use Local::{Get,Push,Set};
+    [
+        L(Get(1)),L(Push(1)),Op(6),L(Set(13)),
+        L(Get(2)),L(Push(3)),Op(10),If(103),
+        L(Get(13)),L(Push(0)),L(Get(13)),Op(1),Op(7),L(Set(7)),
+        L(Get(13)),L(Get(13)),L(Get(7)),Op(0),Op(7),If(44),
+    ]
+};
+
+const SLOTS_THREE_BODY: [Kind;16] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Push,Set};
+    [
+        L(Get(0)),L(Push(28478732096638464)),L(Get(13)),L(Push(6)),Op(4),L(Push(3)),
+        Op(5),Op(6),L(Push(65280)),Op(7),Op(8),L(Set(0)),
+        L(Get(13)),L(Push(1)),Op(6),L(Set(13)),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn slots_three_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    let f = fs[id as int];
+    let c = f.code@;
+    &&& neg < id < fs.len() && neg_code(fs,neg)
+    &&& f.args == 4 && f.slots == 19 && c.len() > 103
+    &&& forall |p:int| 0 <= p < 20 ==> (#[trigger] c[p]).kind == SLOTS_THREE_IN@[p]
+    &&& c[20].kind == Kind::Loop && c[21].kind == Kind::Local(Local::Get(13))
+    &&& c[22].kind == Kind::Call(neg) && c[23].kind == Kind::If(26)
+    &&& c[24].kind == Kind::Break(43) && c[25].kind == Kind::End(None)
+    &&& forall |p:int| 26 <= p < 42 ==> (#[trigger] c[p]).kind == SLOTS_THREE_BODY@[p-26]
+    &&& c[42].kind == Kind::End(Some(20)) && c[43].kind == Kind::Else(90)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> slots_three_code(fs@,id,neg),
+))]
+pub fn check_slots_three(fs:&[Function],id:usize,neg:usize) -> bool {
+    use Kind::{Local as L,Call,Loop,If,Break,End,Else};
+    if neg >= id || id >= fs.len() || !check_neg_call(fs,neg) { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    if f.args != 4 || f.slots != 19 || c.len() <= 103 { return false; }
+    let mut p = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant p <= 20, c.len() > 103, c@ == fs@[id as int].code@,
+            forall |i:int| 0 <= i < p ==> (#[trigger] c@[i]).kind == SLOTS_THREE_IN@[i],
+        decreases 20-p,
+    ))]
+    while p < 20 {
+        if !same_div_op(c[p].kind,SLOTS_THREE_IN[p]) { return false; }
+        p += 1;
+    }
+    p = 26;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 26 <= p <= 42, c.len() > 103, c@ == fs@[id as int].code@,
+            forall |i:int| 26 <= i < p ==> (#[trigger] c@[i]).kind == SLOTS_THREE_BODY@[i-26],
+        decreases 42-p,
+    ))]
+    while p < 42 {
+        if !same_div_op(c[p].kind,SLOTS_THREE_BODY[p-26]) { return false; }
+        p += 1;
+    }
+    matches!(c[20].kind,Loop) && matches!(c[21].kind,L(Local::Get(13)))
+        && matches!(c[22].kind,Call(n) if n == neg) && matches!(c[23].kind,If(26))
+        && matches!(c[24].kind,Break(43)) && matches!(c[25].kind,End(None))
+        && matches!(c[42].kind,End(Some(20))) && matches!(c[43].kind,Else(90))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn slots_three_sparse(p:u64) -> bool {
+    p & p.wrapping_add(p & 0u64.wrapping_sub(p)) != 0
+}
+
+pub open spec fn slots_three_mask(p:u64) -> u64 {
+    (28478732096638464u64 >> (((p%6) as u64) << 3)) & 65280u64
+}
+
+pub proof fn slots_three_lookup(p:u64)
+    ensures slots_three_mask(p) == used_bits(0,(p%6) as u64,3,((p%6) as u64).wrapping_sub(3),8),
+{
+    let n = (p%6) as u64;
+    assert(n < 6);
+    assert((28478732096638464u64 >> (n << 3)) & 65280u64
+        == used_bits(0,n,3,n.wrapping_sub(3),8)) by (bit_vector)
+        requires n < 6;
+}
+
+pub open spec fn slots_three_scan(sel:u64,p:u64) -> (u64,int)
+    decreases p,
+{
+    if p == 0 { (sel,10int) } else {
+        let r = slots_three_scan(sel | slots_three_mask(p),(p/2) as u64);
+        (r.0,44+r.1)
+    }
+}
+
+pub proof fn slots_three_step(sel:u64,p:u64)
+    ensures slots_three_scan(sel,p) == if p == 0 { (sel,10int) } else {
+        let r = slots_three_scan(sel | slots_three_mask(p),p >> 1);
+        (r.0,44+r.1)
+    },
+{
+    assert((p/2) as u64 == p >> 1) by (bit_vector);
+}
+
+pub struct SlotsThreeStart {
+    pub code: SumPart,
+    pub end: RowPoint,
+}
+
+impl SlotsThreeStart {
+    pub open spec fn start(self) -> RowPoint { self.code.at[0] }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let c = self.code;
+        let t = c.at;
+        let take = t[7].active.vm.stack.last().value != 0;
+        &&& c.steps(fs,id,0,7)
+        &&& string_dispatch(fs,id,t[7],if take { t[8] } else { self.end })
+        &&& take ==> c.steps(fs,id,8,19) && string_dispatch(fs,id,t[19],self.end)
+    }
+
+    proof fn op(self,fs:Seq<Function>,id:usize,neg:usize,p:int)
+        requires slots_three_code(fs,id,neg),0 <= p < 20,self.code.edge(fs,id,p),
+            self.code.at[p].active.vm.frame.pc == p,
+        ensures self.code.executed(fs,id,p,SLOTS_THREE_IN@[p]),
+    {
+        assert(fs[id as int].code@[p].kind == SLOTS_THREE_IN@[p]);
+        self.code.execute(fs,id,p,SLOTS_THREE_IN@[p]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn advance(self,fs:Seq<Function>,id:usize,neg:usize,caller:RowPoint)
+        requires slots_three_code(fs,id,neg),self.steps(fs,id),caller.call(fs,self.start()),
+        ensures ({
+            let a = self.start();
+            let l = a.active.slots;
+            let z = self.end;
+            let m = z.active.slots;
+            let p = l[1].value >> 1;
+            &&& a.active.id == id && l.len() == 19 && a.active.vm.frame.pc == 0
+            &&& a.active.vm.fuel+4 == caller.active.vm.fuel
+            &&& forall |i:int| 4 <= i < 19 ==> (#[trigger] l[i]) == arg(0)
+            &&& z.heaps == a.heaps && m[13].value == p
+            &&& if l[2].value == 3 {
+                &&& sum_frame(a,z,if slots_three_sparse(p) {20} else {44},38)
+                &&& m == l.update(13,m[13]).update(7,m[7])
+                &&& m[7].value == p & 0u64.wrapping_sub(p)
+            } else {
+                &&& sum_frame(a,z,103,14) && m == l.update(13,m[13])
+            }
+        }),
+    {
+        reveal(SlotsThreeStart::steps);
+        let t = self.code.at;
+        let s = t[0].active.vm.stack;
+        let l = t[0].active.slots;
+        self.op(fs,id,neg,0);
+        self.op(fs,id,neg,1);
+        self.op(fs,id,neg,2);
+        self.op(fs,id,neg,3);
+        assert(ext_equal(t[4].active.vm.stack,s));
+        self.op(fs,id,neg,4);
+        self.op(fs,id,neg,5);
+        self.op(fs,id,neg,6);
+        assert(ext_equal(t[7].active.vm.stack.drop_last(),s));
+        assert(fs[id as int].code@[7].kind == Kind::If(103));
+        if l[2].value == 3 {
+            let p = l[1].value >> 1;
+            self.op(fs,id,neg,8);
+            self.op(fs,id,neg,9);
+            self.op(fs,id,neg,10);
+            self.op(fs,id,neg,11);
+            assert(t[12].active.vm.stack.last().value == 0u64.wrapping_sub(p));
+            self.op(fs,id,neg,12);
+            self.op(fs,id,neg,13);
+            assert(ext_equal(t[14].active.vm.stack,s));
+            let c = p & 0u64.wrapping_sub(p);
+            assert(t[14].active.slots[7].value == c);
+            self.op(fs,id,neg,14);
+            self.op(fs,id,neg,15);
+            self.op(fs,id,neg,16);
+            self.op(fs,id,neg,17);
+            assert(t[18].active.vm.stack.last().value == p.wrapping_add(c));
+            self.op(fs,id,neg,18);
+            assert(ext_equal(t[19].active.vm.stack.drop_last(),s));
+            assert(fs[id as int].code@[19].kind == Kind::If(44));
+            assert((t[19].active.vm.stack.last().value != 0) == slots_three_sparse(p));
+        }
+    }
+}
+
+pub struct SlotsThreeRound {
+    pub code: SumPart,
+}
+
+impl SlotsThreeRound {
+    pub open spec fn start(self) -> RowPoint { self.code.at[26] }
+
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,to:RowPoint) -> bool {
+        &&& self.code.steps(fs,id,26,42)
+        &&& string_dispatch(fs,id,self.code.at[42],to)
+    }
+
+    proof fn op(self,fs:Seq<Function>,id:usize,neg:usize,p:int)
+        requires slots_three_code(fs,id,neg),26 <= p < 42,self.code.edge(fs,id,p),
+            self.code.at[p].active.vm.frame.pc == p,
+        ensures self.code.executed(fs,id,p,SLOTS_THREE_BODY@[p-26]),
+    {
+        assert(fs[id as int].code@[p].kind == SLOTS_THREE_BODY@[p-26]);
+        self.code.execute(fs,id,p,SLOTS_THREE_BODY@[p-26]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn advance(self,fs:Seq<Function>,id:usize,neg:usize,to:RowPoint)
+        requires slots_three_code(fs,id,neg),self.steps(fs,id,to),
+            self.start().active.vm.frame.pc == 26,self.start().active.slots.len() == 19,
+        ensures ({
+            let a = self.start();
+            let l = a.active.slots;
+            let m = to.active.slots;
+            &&& a.active.id == id && sum_frame(a,to,20,34) && a.heaps == to.heaps
+            &&& m == l.update(0,m[0]).update(13,m[13])
+            &&& m[0].value == l[0].value | slots_three_mask(l[13].value)
+            &&& m[13].value == l[13].value >> 1
+        }),
+    {
+        let t = self.code.at;
+        let s = t[26].active.vm.stack;
+        let p = t[26].active.slots[13].value;
+        self.op(fs,id,neg,26);
+        self.op(fs,id,neg,27);
+        self.op(fs,id,neg,28);
+        self.op(fs,id,neg,29);
+        self.op(fs,id,neg,30);
+        self.op(fs,id,neg,31);
+        self.op(fs,id,neg,32);
+        let n = (p%6) as u64;
+        assert(n < 6);
+        assert(n << 3 < 64) by (bit_vector) requires n < 6;
+        assert(t[33].active.vm.stack.last().value == n << 3);
+        self.op(fs,id,neg,33);
+        self.op(fs,id,neg,34);
+        self.op(fs,id,neg,35);
+        assert(t[36].active.vm.stack.last().value == slots_three_mask(p));
+        self.op(fs,id,neg,36);
+        self.op(fs,id,neg,37);
+        assert(ext_equal(t[38].active.vm.stack,s));
+        self.op(fs,id,neg,38);
+        self.op(fs,id,neg,39);
+        self.op(fs,id,neg,40);
+        self.op(fs,id,neg,41);
+        assert(fs[id as int].code@[42].kind == Kind::End(Some(20)));
+        assert(ext_equal(t[42].active.vm.stack,s));
+    }
+}
+
+pub struct SlotsThreeLoop {
+    pub visits: Seq<EuclidGuard>,
+    pub rounds: Seq<SlotsThreeRound>,
+    pub leave: RowPoint,
+    pub end: RowPoint,
+}
+
+impl SlotsThreeLoop {
+    pub open spec fn start(self) -> RowPoint { self.visits[0].head }
+
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let n = self.rounds.len() as int;
+        &&& self.visits.len() == n+1
+        &&& self.visits[n].scan_steps(fs,id,neg,self.leave,true,20)
+        &&& string_dispatch(fs,id,self.leave,self.end)
+        &&& forall |i:int| 0 <= i < n ==> {
+            let r = #[trigger] self.rounds[i];
+            &&& self.visits[i].scan_steps(fs,id,neg,r.start(),false,20)
+            &&& r.steps(fs,id,self.visits[i+1].head)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn suffix(self,fs:Seq<Function>,id:usize,neg:usize,i:int)
+        requires slots_three_code(fs,id,neg),self.steps(fs,id,neg),0 <= i < self.visits.len(),
+            self.visits[i].head.active.vm.frame.pc == 20,self.visits[i].head.active.slots.len() == 19,
+        ensures ({
+            let a = self.visits[i].head;
+            let l = a.active.slots;
+            let m = self.end.active.slots;
+            let out = slots_three_scan(l[0].value,l[13].value);
+            &&& a.active.id == id && sum_frame(a,self.end,90,out.1) && a.heaps == self.end.heaps
+            &&& m == l.update(0,m[0]).update(13,m[13])
+            &&& m[0].value == out.0 && m[13].value == 0
+            &&& out.1 == 44 * (self.rounds.len()-i) + 10
+        }),
+        decreases self.visits.len()-i,
+    {
+        let g = self.visits[i];
+        let l = g.head.active.slots;
+        let m = self.end.active.slots;
+        let sel = l[0].value;
+        let p = l[13].value;
+        slots_three_step(sel,p);
+        if i == self.rounds.len() {
+            g.scan_test(fs,id,neg,self.leave,true,20,13,43);
+            assert(p == 0);
+        } else {
+            let r = self.rounds[i];
+            let to = self.visits[i+1].head;
+            g.scan_test(fs,id,neg,r.start(),false,20,13,43);
+            assert(p != 0);
+            r.advance(fs,id,neg,to);
+            self.suffix(fs,id,neg,i+1);
+        }
+        assert(ext_equal(m,l.update(0,m[0]).update(13,m[13])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn from_entry(self,fs:Seq<Function>,id:usize,neg:usize,caller:RowPoint,entry:SlotsThreeStart)
+        requires slots_three_code(fs,id,neg),entry.steps(fs,id),caller.call(fs,entry.start()),
+            self.steps(fs,id,neg),entry.end == self.start(),entry.start().active.slots[2].value == 3,
+            slots_three_sparse(entry.start().active.slots[1].value >> 1),
+        ensures ({
+            let a = entry.start();
+            let l = a.active.slots;
+            let m = self.end.active.slots;
+            let p = l[1].value >> 1;
+            let out = slots_three_scan(l[0].value,p);
+            &&& a.active.id == id && a.active.vm.frame.pc == 0 && l.len() == 19
+            &&& sum_frame(a,self.end,90,38+out.1) && self.end.heaps == a.heaps
+            &&& m == l.update(0,m[0]).update(7,m[7]).update(13,m[13])
+            &&& m[0].value == out.0 && m[13].value == 0 && m[7].value == p & 0u64.wrapping_sub(p)
+            &&& out.1 == 44*self.rounds.len()+10
+        }),
+    {
+        entry.advance(fs,id,neg,caller);
+        let l = entry.start().active.slots;
+        let m = self.end.active.slots;
+        self.suffix(fs,id,neg,0);
+        assert(ext_equal(m,l.update(0,m[0]).update(7,m[7]).update(13,m[13])));
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> slots_three_return_code(fs@,id,neg),
+))]
+pub fn check_slots_three_return(fs:&[Function],id:usize,neg:usize) -> bool {
+    use Kind::{Local as L,Call,If,End,Op,Return};
+    use Local::{Get,Push,Set};
+    if !check_slots_three(fs,id,neg) { return false; }
+    let c = &fs[id].code;
+    matches!(c[90].kind,L(Get(1))) && matches!(c[91].kind,L(Push(63)))
+        && matches!(c[92].kind,Op(6)) && matches!(c[93].kind,Call(n) if n==neg)
+        && matches!(c[94].kind,If(100)) && matches!(c[95].kind,L(Get(0)))
+        && matches!(c[96].kind,L(Push(3584))) && matches!(c[97].kind,Op(8))
+        && matches!(c[98].kind,L(Set(0))) && matches!(c[99].kind,End(None))
+        && matches!(c[100].kind,L(Get(0))) && matches!(c[101].kind,Return)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn slots_three_return_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& slots_three_code(fs,id,neg)
+    &&& c[90].kind == Kind::Local(Local::Get(1)) && c[91].kind == Kind::Local(Local::Push(63))
+    &&& c[92].kind == Kind::Op(6) && c[93].kind == Kind::Call(neg)
+    &&& c[94].kind == Kind::If(100) && c[95].kind == Kind::Local(Local::Get(0))
+    &&& c[96].kind == Kind::Local(Local::Push(3584)) && c[97].kind == Kind::Op(8)
+    &&& c[98].kind == Kind::Local(Local::Set(0)) && c[99].kind == Kind::End(None)
+    &&& c[100].kind == Kind::Local(Local::Get(0)) && c[101].kind == Kind::Return
+}
+}
+
 const TRIAL_START: [Kind;46] = {
     use Kind::{Local as L,Op,Call,If,End};
     use Local::{Get,Set,Push};
@@ -16816,7 +17194,7 @@ impl EuclidGuard {
     proof fn scan_test(self,fs:Seq<Function>,id:usize,neg:usize,to:RowPoint,last:bool,
         p:int,slot:usize,stop:int)
         requires id < fs.len(), neg_code(fs,neg), self.scan_steps(fs,id,neg,to,last,p),
-            self.head.active.vm.frame.pc == p,self.head.active.slots.len() == 14,slot < 14,
+            self.head.active.vm.frame.pc == p,slot < self.head.active.slots.len(),
             0 <= p && p+6 <= usize::MAX && 0 <= stop <= usize::MAX && ({
                 let c = fs[id as int].code@;
                 &&& p+6 < c.len() && stop < c.len()
@@ -17511,6 +17889,214 @@ impl FinalScan {
         } else {
             assert(scan.visits.len() > 0);
             scan.read_slot(0,slot,slots,hard,count);
+        }
+    }
+}
+
+// The table loop stops before zero. The epilogue supplies that column
+// exactly when at least one of the 63 proper prefixes is zero.
+proof fn three_column(a:u64,k:u64,slot:u64)
+    requires k < 64, 8 <= slot < 16,
+    ensures slot_set(slots_three_mask(a >> k),slot) == trial_seen(a,3,k,slot),
+{
+    use crate::division_proof::{trial_exact,trial_word};
+    let p = a >> k;
+    slots_three_lookup(p);
+    trial_exact(a,3,k);
+    trial_exact(p,3,0);
+    assert(p >> 0u64 == p) by(bit_vector);
+    assert(trial_word(a,3,k) == trial_word(p,3,0));
+    assert(trial_word(a,3,k) == p%6);
+    clock_final_exact(0,p,3,true,slot);
+    assert(slots_three_mask(p) == clock_final_bits(0,p,3,true));
+    assert(0u64 & (1u64 << slot) == 0) by(bit_vector);
+}
+
+pub open spec fn three_zero(a:u64) -> u64 {
+    if a >> 63u64 == 0 {3584} else {0}
+}
+
+proof fn three_nonzero(sel:u64,a:u64,k:u64,slot:u64)
+    requires 1 <= k < 64, 8 <= slot < 16,
+    ensures ({
+        let p = a >> k;
+        let v = slots_three_scan(sel,p);
+        &&& slot_set(v.0,slot) == (slot_set(sel,slot) || exists |j:u64| k <= j < 64
+            && a >> j != 0 && #[trigger] trial_seen(a,3,j,slot))
+        &&& 10 <= v.1 <= 10+44*(64-k)
+    }),
+    decreases 64-k,
+{
+    let p = a >> k;
+    slots_three_step(sel,p);
+    if p == 0 {
+        assert forall |j:u64| k <= j < 64 implies a >> j == 0 by {
+            assert(a >> j == 0) by(bit_vector) requires k <= j < 64, a >> k == 0;
+        }
+    } else {
+        three_column(a,k,slot);
+        let m = slots_three_mask(p);
+        let next = sel | m;
+        assert(((sel | m) & (1u64 << slot) != 0)
+            == (sel & (1u64 << slot) != 0 || m & (1u64 << slot) != 0)) by(bit_vector);
+        let r = slots_three_scan(next,p >> 1);
+        if k == 63 {
+            assert(p >> 1u64 == 0) by(bit_vector) requires p == a >> 63u64;
+            slots_three_step(next,0);
+        } else {
+            assert(p >> 1u64 == a >> ((k+1) as u64)) by(bit_vector)
+                requires p == a >> k,k < 63;
+            three_nonzero(next,a,(k+1) as u64,slot);
+        }
+        if slot_set(r.0,slot) && !slot_set(next,slot) {
+            assert(k < 63);
+            let j = choose |j:u64| (k+1) as u64 <= j < 64 &&
+                a >> j != 0 && #[trigger] trial_seen(a,3,j,slot);
+            assert(k <= j && trial_seen(a,3,j,slot));
+        } else if !slot_set(r.0,slot) {
+            assert forall |j:u64| k <= j < 64 && a >> j != 0 implies
+                !(#[trigger] trial_seen(a,3,j,slot)) by {
+                if j > k { assert((k+1) as u64 <= j); }
+            }
+        }
+    }
+}
+
+pub proof fn slots_three_exact(sel:u64,a:u64,slot:u64)
+    requires 8 <= slot < 16,
+    ensures ({
+        let r = slots_three_scan(sel,a >> 1);
+        &&& slot_set(r.0 | three_zero(a),slot) == (slot_set(sel,slot)
+            || exists |j:u64| 1 <= j < 64 && #[trigger] trial_seen(a,3,j,slot))
+        &&& 10 <= r.1 <= 2782
+    }),
+{
+    three_nonzero(sel,a,1,slot);
+    let m = slots_three_scan(sel,a >> 1).0;
+    let z = three_zero(a);
+    assert(((m | z) & (1u64 << slot) != 0)
+        == (m & (1u64 << slot) != 0 || z & (1u64 << slot) != 0)) by(bit_vector);
+    assert(slots_three_mask(0) == 3584) by(compute_only);
+    if a >> 63u64 == 0 {
+        three_column(a,63,slot);
+        assert(slot_set(z,slot) == trial_seen(a,3,63,slot));
+    } else {
+        assert(0u64 & (1u64 << slot) == 0) by(bit_vector);
+    }
+    if !slot_set(m | z,slot) {
+        assert forall |j:u64| 1 <= j < 64 implies !(#[trigger] trial_seen(a,3,j,slot)) by {
+            if a >> j == 0 {
+                assert(a >> 63u64 == 0) by(bit_vector) requires j < 64, a >> j == 0;
+                three_column(a,j,slot);
+            }
+        }
+    } else if slot_set(m,slot) && !slot_set(sel,slot) {
+        let j = choose |j:u64| 1 <= j < 64 && a >> j != 0 && #[trigger] trial_seen(a,3,j,slot);
+        assert(trial_seen(a,3,j,slot));
+    }
+}
+
+pub struct SlotsThreeReturn {
+    pub code: SumPart,
+    pub test: NegCall,
+}
+
+impl SlotsThreeReturn {
+    pub open spec fn start(self) -> RowPoint { self.code.at[90] }
+    pub open spec fn end(self) -> RowPoint { self.code.at[101] }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let x = self.code;
+        let z = x.at;
+        let take = z[94].active.vm.stack.last().value != 0;
+        &&& z.len() > 101 && x.steps(fs,id,90,93)
+        &&& self.test.caller == z[93] && self.test.steps(fs,neg) && self.test.next == z[94]
+        &&& string_dispatch(fs,id,z[94],z[if take {95int} else {100int}])
+        &&& take ==> (x.steps(fs,id,95,99) && string_dispatch(fs,id,z[99],z[100]))
+        &&& string_local(fs,id,z[100],z[101])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn advance(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_three_return_code(fs,id,neg), self.steps(fs,id,neg),
+            self.start().active.vm.frame.pc == 90, self.start().active.slots.len() == 19,
+        ensures ({
+            let a = self.start();
+            let b = self.end();
+            let v = a.active.vm;
+            let w = b.active.vm;
+            let l = a.active.slots;
+            &&& a.active.id == id && b.active.id == id
+            &&& a.heaps == b.heaps && a.callers == b.callers
+            &&& w.frame.pc == 101 && w.frame.base == v.frame.base && w.frame.depth == v.frame.depth
+            &&& w.stack == v.stack.push(w.stack.last())
+            &&& w.stack.last().value == l[0].value | three_zero(l[1].value)
+            &&& w.fuel + 15 + (if l[1].value >> 63u64 == 0 {7int} else {0int}) == v.fuel
+        }),
+    {
+        reveal(SlotsThreeReturn::steps);
+        let x = self.code;
+        let z = x.at;
+        let s = z[90].active.vm.stack;
+        let l = z[90].active.slots;
+        x.execute(fs,id,90,Kind::Local(Local::Get(1)));
+        x.execute(fs,id,91,Kind::Local(Local::Push(63)));
+        x.execute(fs,id,92,Kind::Op(6));
+        self.test.advance(fs,neg);
+        assert(ext_equal(z[93].active.vm.stack.take(s.len() as int),s));
+        assert(ext_equal(z[94].active.vm.stack.drop_last(),s));
+        if l[1].value >> 63u64 == 0 {
+            x.execute(fs,id,95,Kind::Local(Local::Get(0)));
+            x.execute(fs,id,96,Kind::Local(Local::Push(3584)));
+            x.execute(fs,id,97,Kind::Op(8));
+            x.execute(fs,id,98,Kind::Local(Local::Set(0)));
+            assert(ext_equal(z[99].active.vm.stack,s));
+        } else {
+            let v = l[0].value;
+            assert(v | 0u64 == v) by(bit_vector);
+        }
+    }
+}
+
+impl TrialDispatch {
+    #[verifier::spinoff_prover]
+    pub proof fn three(self,fs:Seq<Function>,id:usize,slots:usize,hard:usize,neg:usize,
+        entry:SlotsThreeStart,body:SlotsThreeLoop,ret:SlotsThreeReturn,slot:u64)
+        requires trial_dispatch_code(fs,id,slots,hard),self.steps(fs,id,slots,hard),
+            self.start().active.vm.frame.pc == 138,self.start().active.slots.len() == 14,
+            self.start().active.slots[2].value < 4,self.start().active.slots[1].value == 3,
+            slots_three_sparse(self.start().active.slots[0].value >> 1),
+            slots_three_return_code(fs,slots,neg),entry.steps(fs,slots),
+            body.steps(fs,slots,neg),ret.steps(fs,slots,neg),
+            self.entered == entry.start(),entry.end == body.start(),
+            body.end == ret.start(),self.exit == ret.end(),8 <= slot < 16,
+        ensures ({
+            let l = self.start().active.slots;
+            let sel = l[8].value;
+            let a = l[0].value;
+            &&& slot_set(self.end().active.slots[8].value,slot) == (slot_set(sel,slot)
+                || exists |j:u64| 1 <= j < 64 && #[trigger] trial_seen(a,3,j,slot))
+            &&& (trial_seen(a,3,0,slot) ==> slot_set(sel,slot)) ==> self.covers(slot)
+            &&& self.cost() == 23+38+44*body.rounds.len()+10+15+(if a >> 63u64 == 0 {7int} else {0int})
+            &&& self.cost() <= 2865
+        }),
+    {
+        self.advance(fs,id,slots,hard);
+        body.from_entry(fs,slots,neg,self.code.at[146],entry);
+        ret.advance(fs,slots,neg);
+        let l = self.start().active.slots;
+        let a = l[0].value;
+        let sel = l[8].value;
+        slots_three_exact(sel,a,slot);
+        if pair_seen(a,3,slot) {
+            let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,3,k,slot);
+            if k != 0 {
+                assert(exists |j:u64| 1 <= j < 64 && #[trigger] trial_seen(a,3,j,slot));
+            }
+        } else if exists |j:u64| 1 <= j < 64 && #[trigger] trial_seen(a,3,j,slot) {
+            let j = choose |j:u64| 1 <= j < 64 && #[trigger] trial_seen(a,3,j,slot);
+            assert(pair_seen(a,3,slot));
         }
     }
 }
