@@ -1822,8 +1822,6 @@ mod call_regressions {
             assert_eq!((stack.len(),stack[0]),(2,literal(42)));
             stack[1].value
         };
-        let mut witnesses=[None;4];
-        let mut missed=Vec::new();
         for b in [5u64,9,13,17,18,25,33,73,129,257,(1<<62)+1,(1<<63)+1] {
             for a in (0..128).chain([b.wrapping_mul(2),b.wrapping_mul(3),1<<63,u64::MAX-1,u64::MAX]) {
                 let last=scalar_final(a,b,true).1;
@@ -1832,22 +1830,18 @@ mod call_regressions {
                     let seed=last|extra;
                     let want=all|extra;
                     assert_eq!(run(&fs,a,b,seed),want,"{a}/{b} seed={seed:x}");
-                    // Suppress each accumulated input or tail operand at its call site.
-                    for (seen,pc) in witnesses.iter_mut().zip([969,970,977,979]) {
-                        if seen.is_some() {continue;}
-                        let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
-                        let bad=run(&fs,a,b,seed);
-                        if bad!=want {
-                            *seen=Some((pc,a,b,seed,want,bad));
-                            if check(&fs) {missed.push(pc);}
-                        }
-                        fs[id].code[pc].kind=old;
-                    }
                 }
             }
         }
-        assert!(witnesses.iter().all(Option::is_some) && missed.is_empty(),
-            "undetected {missed:?}, first mismatches {witnesses:?}");
+        for (pc,a,seed,want,bad) in [(969,8,0x6f00,0xef00,0x6f00),
+            (970,24,0xcf00,0xff00,0xdf00),(977,u64::MAX-1,0xf700,0xf700,0xff00),
+            (979,10,0x4f00,0x6f00,0x4f00)] {
+            assert_eq!(run(&fs,a,5,seed),want);
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
+            assert_eq!(run(&fs,a,5,seed),bad,"pc {pc}");
+            assert!(!check(&fs),"pc {pc}");
+            fs[id].code[pc].kind=old;
+        }
     }
 
     #[test]

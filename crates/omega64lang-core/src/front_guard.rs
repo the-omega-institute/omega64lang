@@ -16223,6 +16223,104 @@ const SLOTS_ONES: [Kind;59] = {
     ]
 };
 
+const SLOTS_ACCUM: [Kind;38] = {
+    use Kind::{Local as L,Op,Loop,Break,If,End};
+    use Local::{Get,Set,Push};
+    [
+        Loop,L(Get(13)),L(Get(17)),Op(11),If(940),Break(967),End(None),
+        L(Get(13)),L(Get(5)),Op(4),L(Set(6)),L(Get(6)),L(Get(2)),Op(1),
+        L(Set(7)),L(Get(6)),L(Get(7)),Op(7),L(Set(11)),L(Get(8)),L(Get(11)),
+        Op(8),L(Set(8)),L(Get(9)),L(Get(6)),L(Get(11)),Op(9),Op(8),L(Set(9)),
+        L(Get(13)),L(Push(1)),Op(6),L(Set(13)),End(Some(933)),
+        L(Get(0)),L(Get(2)),L(Get(8)),L(Get(9)),
+    ]
+};
+
+const CLOCK_ONES: [Kind;32] = {
+    use Kind::{Local as L,Op,If,End};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(2)),L(Get(1)),Op(7),L(Set(4)),
+        L(Get(2)),L(Get(4)),Op(9),If(13),L(Get(0)),L(Push(4096)),Op(8),L(Set(0)),End(None),
+        L(Get(4)),If(20),L(Get(0)),L(Push(32768)),Op(8),L(Set(0)),End(None),
+        L(Get(3)),L(Get(1)),Op(8),L(Get(1)),Op(9),If(31),L(Get(0)),L(Push(8192)),Op(8),L(Set(0)),
+        End(None),L(Get(0)),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn accum_id(fs:Seq<Function>,id:usize) -> usize {
+    match fs[id as int].code@[971].kind {Kind::Call(t) => t,_ => 0}
+}
+
+spec fn accum_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    let c = fs[id as int].code@;
+    let t = accum_id(fs,id);
+    let f = fs[t as int];
+    &&& id < fs.len() && c.len() == 985
+    &&& c[909].kind == Kind::Local(Local::Get(0)) && c[910].kind == Kind::Local(Local::Push(20224))
+    &&& c[911].kind == Kind::Op(7) && c[912].kind == Kind::Local(Local::Push(20224))
+    &&& c[913].kind == Kind::Op(10) && c[914].kind == Kind::Call(neg) && c[915].kind == Kind::If(933)
+    &&& forall |p:int| 933 <= p < 971 ==> (#[trigger] c[p]).kind == SLOTS_ACCUM@[p-933]
+    &&& c[971].kind == Kind::Call(t) && c[972].kind == Kind::Local(Local::Set(0))
+    &&& c[973].kind == Kind::End(None)
+    &&& t < id && f.args == 4 && f.slots == 5 && f.code@.len() == 33
+    &&& forall |p:int| 0 <= p < 32 ==> (#[trigger] f.code@[p]).kind == CLOCK_ONES@[p]
+    &&& f.code@[32].kind == Kind::Finish
+    &&& c[976].kind == Kind::Local(Local::Get(0)) && c[977].kind == Kind::Local(Local::Get(1))
+    &&& c[978].kind == Kind::Local(Local::Get(14)) && c[979].kind == Kind::Local(Local::Get(13))
+    &&& c[980].kind == Kind::Call(tail_id(fs,id)) && c[981].kind == Kind::Return
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> accum_code(fs@,id,neg),
+))]
+fn check_slots_accum(fs:&[Function],id:usize,neg:usize) -> bool {
+    if id >= fs.len() || fs[id].code.len() != 985 {return false;}
+    let c = &fs[id].code;
+    let Kind::Call(t) = c[971].kind else {return false;};
+    if t >= id {return false;}
+    let f = &fs[t];
+    if f.args != 4 || f.slots != 5 || f.code.len() != 33 {return false;}
+    let mut p = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant p <= 32, f.code.len() == 33,
+            forall |i:int| 0 <= i < p ==> (#[trigger] f.code@[i]).kind == CLOCK_ONES@[i],
+        decreases 32-p,
+    ))]
+    while p < 32 {
+        if !same_div_op(f.code[p].kind,CLOCK_ONES[p]) {return false;}
+        p += 1;
+    }
+    p = 933;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 933 <= p <= 971, c.len() == 985,
+            forall |i:int| 933 <= i < p ==> (#[trigger] c@[i]).kind == SLOTS_ACCUM@[i-933],
+        decreases 971-p,
+    ))]
+    while p < 971 {
+        if !match SLOTS_ACCUM[p-933] {
+            Kind::Loop => matches!(c[p].kind,Kind::Loop),
+            Kind::Break(dst) => matches!(c[p].kind,Kind::Break(other) if other == dst),
+            Kind::End(Some(dst)) => matches!(c[p].kind,Kind::End(Some(other)) if other == dst),
+            op => same_div_op(c[p].kind,op),
+        } {return false;}
+        p += 1;
+    }
+    let Kind::Call(tail) = c[533].kind else {return false;};
+    matches!(f.code[32].kind,Kind::Finish)
+        && matches!(c[909].kind,Kind::Local(Local::Get(0)))
+        && matches!(c[910].kind,Kind::Local(Local::Push(20224))) && matches!(c[911].kind,Kind::Op(7))
+        && matches!(c[912].kind,Kind::Local(Local::Push(20224))) && matches!(c[913].kind,Kind::Op(10))
+        && matches!(c[914].kind,Kind::Call(n) if n == neg) && matches!(c[915].kind,Kind::If(933))
+        && matches!(c[972].kind,Kind::Local(Local::Set(0))) && matches!(c[973].kind,Kind::End(None))
+        && matches!(c[976].kind,Kind::Local(Local::Get(0))) && matches!(c[977].kind,Kind::Local(Local::Get(1)))
+        && matches!(c[978].kind,Kind::Local(Local::Get(14))) && matches!(c[979].kind,Kind::Local(Local::Get(13)))
+        && matches!(c[980].kind,Kind::Call(n) if n == tail) && matches!(c[981].kind,Kind::Return)
+}
+
 const SLOTS_SINGLE: [Kind;104] = {
     use Kind::{Local as L,Op,Call,If,Else,Loop,Break,End,Return};
     use Local::{Get,Set,Push};
@@ -16565,7 +16663,7 @@ spec fn ones_op(p:int,neg:usize,used:usize) -> Kind {
 pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
     &&& slots_early_code(fs,id,neg,used)
     &&& slots_top_code(fs,id,neg) && slots_band_code(fs,id,neg) && slots_probe_code(fs,id,neg)
-    &&& slots_single_code(fs,id,neg)
+    &&& slots_single_code(fs,id,neg) && accum_code(fs,id,neg)
     &&& fs[id as int].code@[390].kind == Kind::Return
     &&& forall |p:int| 392 <= p < 501 ==> (#[trigger] fs[id as int].code@[p]).kind == shifted_op(p,neg)
     &&& forall |p:int| 331 <= p < 390 ==> (#[trigger] fs[id as int].code@[p]).kind == ones_op(p,neg,used)
@@ -16578,7 +16676,7 @@ pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usiz
 pub fn check_slots_ones(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
     if !check_slots_early(fs,id,neg,used) || !check_slots_top(fs,id,neg)
         || !check_slots_band(fs,id,neg) || !check_slots_probe(fs,id,neg)
-        || !check_slots_single(fs,id,neg) { return false; }
+        || !check_slots_single(fs,id,neg) || !check_slots_accum(fs,id,neg) { return false; }
     let c = &fs[id].code;
     let mut p = 331usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -23560,7 +23658,7 @@ impl SlotsOnesTrace {
         requires slots_top_code(fs,id,neg),neg_code(fs,neg),self.top_steps(r,fs,id,neg),
             self.code.at[501].active.vm.frame.pc == 501,self.code.at[501].active.slots.len() == 19,
             short_ready(self.code.at[501].active.slots,slot),8 <= slot < 16,
-            slots_single_code(fs,id,neg),
+            slots_single_code(fs,id,neg),accum_code(fs,id,neg),
             slots_band_code(fs,id,neg),!self.direct() ==> self.band_steps(r,fs,id,neg),
             slots_probe_code(fs,id,neg),self.past_band() ==> self.probe_steps(r,fs,id,neg),
             self.remaining(r,fs,id,neg,slot),!self.code.trial_start_taken(346),self.scans_more(),
@@ -24231,6 +24329,7 @@ impl SlotsOnesTrace {
             self.code.at[540].active.vm.frame.pc == 540,self.code.at[540].active.slots.len() == 19,
             short_ready(self.code.at[540].active.slots,slot),8 <= slot < 16,
             normal_stop(self.code.at[540].active.slots),slots_single_code(fs,id,neg),
+            accum_code(fs,id,neg),slots_top_code(fs,id,neg),
             self.remaining(r,fs,id,neg,slot),!self.code.trial_start_taken(346),self.scans_more(),!self.direct(),
             slots_probe_code(fs,id,neg),self.past_band() ==> self.probe_steps(r,fs,id,neg),
         ensures ({
@@ -24998,6 +25097,7 @@ impl SlotsOnesTrace {
             self.code.at[644].active.vm.frame.pc == 644,self.code.at[644].active.slots.len() == 19,
             short_ready(self.code.at[644].active.slots,slot),8 <= slot < 16,
             normal_stop(self.code.at[644].active.slots),slots_single_code(fs,id,neg),
+            accum_code(fs,id,neg),slots_top_code(fs,id,neg),
             self.remaining(r,fs,id,neg,slot),self.past_band(),
         ensures ({
             let l = self.code.at[644].active.slots;
@@ -25084,6 +25184,7 @@ impl SumPart {
 pub struct SingleScan {
     pub code: SumPart,
     pub few: NegCall,
+    pub tail: ClockTailTrace,
     pub digit: NegCall,
     pub flip: NegCall,
     pub visits: Seq<SumPart>,
@@ -25456,6 +25557,7 @@ impl SingleScan {
                 let x = l[10].value;
                 let b = l[2].value;
                 &&& v.vm.frame.pc == self.head() && l.len() == 19 && single_config(l,self.fast())
+                &&& k > 1 ==> l[17].value <= l[1].value >> k.wrapping_sub(1)
                 &&& l[17].value > 0 && b > 0 && x & x.wrapping_sub(1) == 0
                 &&& l[13].value == if k < 64 {l[1].value >> k} else {0u64}
                 &&& l[5].value == if b >> 63 == 0 {b << 1} else {u64::MAX}
@@ -25470,6 +25572,7 @@ impl SingleScan {
             &&& slot_set(x,slot) ==> self.hit == scan_target(l[1].value,l[2].value,l[17].value,k,slot)
             &&& if self.hit { r.exit.active.vm.stack.last().value == l[0].value | x }
                 else {
+                    &&& stopped_at(l[1].value,l[17].value,k,m[13].value)
                     &&& w.vm.frame.pc == 974 && w.vm.stack == v.vm.stack
                     &&& m == l.update(6,m[6]).update(13,m[13]) && m[13].value < l[17].value
                 }
@@ -25493,6 +25596,7 @@ impl SingleScan {
                 assert(a >> u <= a >> k) by(bit_vector) requires k <= u < 64;
                 assert(false);
             }
+            stop_here(a,stop,k,l[13].value);
             assert(ext_equal(m,l.update(6,m[6]).update(13,m[13])));
             return;
         }
@@ -25507,8 +25611,12 @@ impl SingleScan {
             assert((a >> k) >> 1 == if t < 64 {a >> t} else {0u64}) by(bit_vector)
                 requires k < 64,t == k+1;
             assert(single_config(end.active.slots,self.fast()));
+            assert(t.wrapping_sub(1) == k) by(bit_vector) requires t == k+1;
             self.suffix(fs,id,neg,r,i+1,t,slot);
-            if !self.hit {assert(ext_equal(m,l.update(6,m[6]).update(13,m[13])));}
+            if !self.hit {
+                stop_back(a,stop,k,m[13].value);
+                assert(ext_equal(m,l.update(6,m[6]).update(13,m[13])));
+            }
         }
     }
 }
@@ -25559,7 +25667,10 @@ proof fn below_stop(s:u64,a:u64,b:u64,k:u64,slot:u64)
 }
 
 spec fn normal_stop(l:Seq<ReplayWord>) -> bool {
-    l[17].value == if l[14].value == 0 {l[4].value} else {l[14].value}
+    let b = l[2].value;
+    let top = l[14].value;
+    &&& l[17].value == if top == 0 {l[4].value} else {top}
+    &&& top != 0 ==> top_special(b) && top == b ^ 1u64 && l[13].value >= top
 }
 
 proof fn single_needed(l:Seq<ReplayWord>,slot:u64)
@@ -25605,12 +25716,13 @@ impl SingleScan {
             &&& !self.hit ==> {
                 &&& z.len() > 983 && z[974] == self.after
                 &&& c.steps(fs,id,974,975) && c.trial_start_if(fs,id,975,983)
+                &&& c.trial_start_taken(975) ==> self.tail.after_steps(c,fs,id,neg,r)
                 &&& !c.trial_start_taken(975) ==> string_local(fs,id,z[983],r.exit)
             }
         }
     }
 
-    // Leave the multiple-slot branch and the special divisor tail open.
+    // The multi-slot branch begins at PC 909.
     spec fn pending(self,r:TrialDispatch,slot:u64) -> bool {
         let c = self.code;
         let out = r.exit.active.vm.stack.last().value;
@@ -25619,19 +25731,13 @@ impl SingleScan {
             let l = v.slots;
             v.vm.frame.pc == 909 && l.len() == 19 && probe_ready(l,slot) ==>
                 slot_set(out,slot) == (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
-        } else {
-            let v = c.at[976].active;
-            let l = v.slots;
-            !self.hit && c.trial_start_taken(975) && v.vm.frame.pc == 976 && l.len() == 19
-                && l[14].value != 0 && l[13].value < l[14].value ==>
-                slot_set(out,slot) == (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
-        }
+        } else {true}
     }
 
     #[verifier::spinoff_prover]
     proof fn result(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch,slot:u64)
         requires slots_single_code(fs,id,neg),neg_code(fs,neg),self.steps(fs,id,neg,r),
-            self.pending(r,slot),8 <= slot < 16,
+            self.pending(r,slot),8 <= slot < 16,accum_code(fs,id,neg),slots_top_code(fs,id,neg),
             self.code.at[805].active.vm.frame.pc == 805,self.code.at[805].active.slots.len() == 19,
             probe_ready(self.code.at[805].active.slots,slot),
         ensures ({
@@ -25670,6 +25776,14 @@ impl SingleScan {
         if c.trial_start_taken(975) {
             assert(l[14].value != 0 && stop == l[14].value);
             assert(z[976].active.vm.frame.pc == 976 && z[976].active.slots == m);
+            self.tail.after_result(c,fs,id,neg,r);
+            assert(scan_target(a,b,stop,1,slot) ==> slot_set(s,slot)) by {
+                if scan_target(a,b,stop,1,slot) {
+                    let k = choose |k:u64| 1 <= k < 64 && stop <= a >> k && #[trigger] trial_seen(a,b,k,slot);
+                    assert(pair_seen(a,b,slot));
+                }
+            }
+            scanned_tail(s,a,b,stop,m[13].value,slot);
         } else {
             assert(l[14].value == 0);
             assert(z[983].active.vm.frame.pc == 983 && z[983].active.slots == m);
@@ -25683,6 +25797,7 @@ impl SlotsOnesTrace {
     proof fn scan_result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,slot:u64)
         requires slots_single_code(fs,id,neg),neg_code(fs,neg),8 <= slot < 16,
             self.remaining(r,fs,id,neg,slot),self.past_band(),self.probe_more(),
+            accum_code(fs,id,neg),slots_top_code(fs,id,neg),
             self.code.at[805].active.vm.frame.pc == 805,self.code.at[805].active.slots.len() == 19,
             probe_ready(self.code.at[805].active.slots,slot),
         ensures ({
@@ -25694,6 +25809,205 @@ impl SlotsOnesTrace {
         let t = choose |t:SingleScan| #[trigger] t.steps(fs,id,neg,r)
             && t.code.at[805] == self.code.at[805] && t.pending(r,slot);
         t.result(fs,id,neg,r,slot);
+    }
+}
+
+// When the cutoff is a special divisor's high bit, the first
+// prefix below it is still positive. Keep its shift across visits.
+spec fn shifted_value(a:u64,k:u64) -> u64 { a >> k }
+
+spec fn stopped_at(a:u64,stop:u64,k:u64,p:u64) -> bool {
+    stop >= 4 ==> exists |u:u64| k <= u < 64 && p == #[trigger] shifted_value(a,u)
+        && (u == k || stop <= a >> u.wrapping_sub(1))
+}
+
+proof fn stop_here(a:u64,stop:u64,k:u64,p:u64)
+    requires 1 <= k <= 64,p == (if k < 64 {a >> k} else {0u64}),
+        k > 1 ==> stop <= a >> k.wrapping_sub(1),
+    ensures stopped_at(a,stop,k,p),
+{
+    if stop >= 4 {
+        assert(k < 64) by(bit_vector)
+            requires 1 <= k <= 64,stop >= 4,k > 1 ==> stop <= a >> k.wrapping_sub(1);
+        assert(p == shifted_value(a,k));
+    }
+}
+
+proof fn stop_back(a:u64,stop:u64,k:u64,p:u64)
+    requires 1 <= k < 64,stop <= a >> k,stopped_at(a,stop,(k+1) as u64,p),
+    ensures stopped_at(a,stop,k,p),
+{
+    if stop >= 4 {
+        let u = choose |u:u64| k+1 <= u < 64 && p == #[trigger] shifted_value(a,u)
+            && (u == k+1 || stop <= a >> u.wrapping_sub(1));
+        if u == k+1 {assert(u.wrapping_sub(1) == k) by(bit_vector) requires u == k+1;}
+        assert(stop <= a >> u.wrapping_sub(1));
+        assert(p == shifted_value(a,u));
+    }
+}
+
+spec fn delayed_tail(a:u64,b:u64,top:u64,p:u64,u:u64) -> bool {
+    &&& 2 <= u < 64 && p == a >> u && p < top && a >> u.wrapping_sub(1) >= top
+    &&& top >= 4 && top & top.wrapping_sub(1) == 0 && b == top | 1u64
+}
+
+proof fn tail_unreduced(a:u64,b:u64,top:u64,p:u64,u:u64,k:u64)
+    requires delayed_tail(a,b,top,p,u),u <= k < 64,
+    ensures crate::division_proof::trial_word(a,b,k) == a >> k,
+{
+    let n = a >> k;
+    assert(n < b && b > 0) by(bit_vector) requires n == a >> k,u <= k < 64,
+        p == a >> u,p < top,b == top | 1u64;
+    crate::division_proof::trial_exact(a,b,k);
+    vstd::arithmetic::div_mod::lemma_small_mod(n as nat,(2*b) as nat);
+}
+
+proof fn delayed_witness(a:u64,b:u64,top:u64,p:u64,u:u64,k:u64,j:u64,slot:u64)
+    requires delayed_tail(a,b,top,p,u),u <= k < 64,j < 64,
+        crate::division_proof::trial_column(a >> k,b,j) == slot,
+    ensures pair_seen(a,b,slot),
+{
+    tail_unreduced(a,b,top,p,u,k);
+    assert(crate::division_proof::trial_column(crate::division_proof::trial_word(a,b,k),b,j) == slot);
+    assert(trial_seen(a,b,k,slot));
+}
+
+#[verifier::spinoff_prover]
+proof fn delayed_sound(a:u64,b:u64,top:u64,p:u64,u:u64,s:u64,slot:u64)
+    requires delayed_tail(a,b,top,p,u),8 <= slot < 16,
+        slot_set(tail_word(s,a,top,p),slot),!slot_set(s,slot),
+    ensures pair_seen(a,b,slot),
+{
+    use crate::division_proof::trial_column;
+    assert(p > 0 && top >> 63 == 0) by(bit_vector) requires delayed_tail(a,b,top,p,u);
+    assert(slot < 15 && (slot == 11 ==> a >> 63 == 0)
+        && (slot == 12 ==> p & p.wrapping_sub(1) != 0)
+        && (slot == 13 ==> p & p.wrapping_add(1) != 0)) by(bit_vector)
+        requires slot_set(tail_word(s,a,top,p),slot),!slot_set(s,slot),8 <= slot < 16;
+    if slot == 12 {
+        let j = eleven_high(p);
+        assert(trial_column(p,b,j) == 12) by(bit_vector)
+            requires j < 64,p >> j == 1,p & p.wrapping_sub(1) != 0,
+                p < top,top & top.wrapping_sub(1) == 0,b == top | 1u64;
+        delayed_witness(a,b,top,p,u,u,j,slot);
+    } else if slot == 13 {
+        let rises = (p & (!(p << 1))) & 0xfffffffffffffffeu64;
+        assert(rises != 0) by(bit_vector)
+            requires p & p.wrapping_add(1) != 0,rises == (p & (!(p << 1))) & 0xfffffffffffffffeu64;
+        let j = eleven_high(rises);
+        let k = u.wrapping_add(j).wrapping_sub(1);
+        assert(u <= k < 64 && (a >> k) & 3u64 == 2) by(bit_vector)
+            requires j < 64,rises >> j == 1,rises == (p & (!(p << 1))) & 0xfffffffffffffffeu64,
+                p == a >> u,u < 64,k == u.wrapping_add(j).wrapping_sub(1);
+        assert(trial_column(a >> k,b,1) == 13) by(bit_vector)
+            requires a >> k & 3u64 == 2,top >= 4,top & top.wrapping_sub(1) == 0,b == top | 1u64;
+        delayed_witness(a,b,top,p,u,k,1,slot);
+    } else if slot == 8 || slot == 14 {
+        assert(a > 0) by(bit_vector) requires a >> u > 0,u < 64;
+        let k = eleven_high(a);
+        let j = if slot == 8 {1u64} else {0u64};
+        assert(u <= k && trial_column(a >> k,b,j) == slot) by(bit_vector)
+            requires u < 64,a >> u > 0,k < 64,a >> k == 1,slot == 8 || slot == 14,
+                j == if slot == 8 {1u64} else {0u64},
+                top >= 4,top & top.wrapping_sub(1) == 0,b == top | 1u64;
+        delayed_witness(a,b,top,p,u,k,j,slot);
+    } else {
+        let h = eleven_high(top);
+        let j = if slot == 9 {63u64} else if slot == 10 && a >> 63 == 0 {0u64} else {h};
+        assert(trial_column(a >> 63,b,j) == slot) by(bit_vector)
+            requires 9 <= slot <= 11,slot == 11 ==> a >> 63 == 0,h < 64,top >> h == 1,
+                top >> 63 == 0,top >= 4,top & top.wrapping_sub(1) == 0,b == top | 1u64,
+                j == if slot == 9 {63u64} else if slot == 10 && a >> 63 == 0 {0u64} else {h};
+        delayed_witness(a,b,top,p,u,63,j,slot);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn delayed_complete(a:u64,b:u64,top:u64,p:u64,u:u64,s:u64,slot:u64,k:u64)
+    requires delayed_tail(a,b,top,p,u),1 <= k < 64,a >> k < top,trial_seen(a,b,k,slot),
+    ensures slot_set(tail_word(s,a,top,p),slot),
+{
+    use crate::division_proof::{trial_column,trial_word};
+    assert(u <= k) by(bit_vector) requires k < 64,2 <= u < 64,a >> u.wrapping_sub(1) >= top,a >> k < top;
+    tail_unreduced(a,b,top,p,u,k);
+    let j = choose |j:u64| j < 64 && #[trigger] trial_column(trial_word(a,b,k),b,j) == slot;
+    let n = a >> k;
+    assert((n == 0 ==> a >> 63 == 0) && (n != 0 ==> p != 0)
+        && (p & p.wrapping_sub(1) == 0 ==> n & n.wrapping_sub(1) == 0)
+        && (p & p.wrapping_add(1) == 0 ==> n & n.wrapping_add(1) == 0))
+        by(bit_vector) requires u <= k < 64,n == a >> k,p == a >> u;
+    assert(8 <= slot < 15 && (slot == 8 || slot == 14 ==> n != 0)
+        && (slot == 11 ==> n == 0) && (slot == 12 ==> n & n.wrapping_sub(1) != 0)
+        && (slot == 13 ==> n & n.wrapping_add(1) != 0))
+        by(bit_vector) requires top >= 4,top & top.wrapping_sub(1) == 0,b == top | 1u64,
+            n < top,j < 64,slot == trial_column(n,b,j);
+    assert(top >> 63 == 0) by(bit_vector) requires delayed_tail(a,b,top,p,u);
+    assert(slot_set(tail_word(s,a,top,p),slot)) by(bit_vector)
+        requires 8 <= slot < 15,top >> 63 == 0,slot == 11 ==> a >> 63 == 0,
+            slot == 8 || slot == 14 ==> p != 0,slot == 12 ==> p & p.wrapping_sub(1) != 0,
+            slot == 13 ==> p & p.wrapping_add(1) != 0;
+}
+
+#[verifier::spinoff_prover]
+proof fn scanned_tail(s:u64,a:u64,b:u64,top:u64,p:u64,slot:u64)
+    requires 8 <= slot < 16,top_special(b),top == b ^ 1u64,top <= a >> 1,p < top,
+        stopped_at(a,top,1,p),
+        trial_seen(a,b,0,slot) ==> slot_set(s,slot),
+        scan_target(a,b,top,1,slot) ==> slot_set(s,slot),
+    ensures slot_set(tail_word(s,a,top,p),slot) == (slot_set(s,slot) || pair_seen(a,b,slot)),
+{
+    assert(top >= 4 && b == top | 1u64) by(bit_vector) requires top_special(b),top == b ^ 1u64;
+    let u = choose |u:u64| 1 <= u < 64 && p == #[trigger] shifted_value(a,u)
+        && (u == 1 || top <= a >> u.wrapping_sub(1));
+    assert(delayed_tail(a,b,top,p,u));
+    if slot_set(s,slot) {
+        assert(slot_set(tail_word(s,a,top,p),slot)) by(bit_vector) requires slot_set(s,slot);
+    } else if slot_set(tail_word(s,a,top,p),slot) {
+        delayed_sound(a,b,top,p,u,s,slot);
+    } else if pair_seen(a,b,slot) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot);
+        if a >> k >= top {assert(scan_target(a,b,top,1,slot));}
+        delayed_complete(a,b,top,p,u,s,slot,k);
+    }
+}
+
+impl ClockTailTrace {
+    spec fn after_steps(self,c:SumPart,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch) -> bool {
+        let z = c.at;
+        let t = tail_id(fs,id);
+        let y = self.code.at;
+        &&& c.steps(fs,id,976,980)
+        &&& z[980].call(fs,y[0]) && y[0].active.id == t
+        &&& self.steps(fs,t,neg) && y[63].active.id == t
+        &&& y[63].callers == y[0].callers && y[63].heaps == y[0].heaps
+        &&& y[63].resume(fs,r.exit)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn after_result(self,c:SumPart,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch)
+        requires accum_code(fs,id,neg),slots_top_code(fs,id,neg),neg_code(fs,neg),
+            self.after_steps(c,fs,id,neg,r),
+            c.at[976].active.vm.frame.pc == 976,c.at[976].active.slots.len() == 19,
+        ensures ({
+            let l = c.at[976].active.slots;
+            &&& r.exit.active.vm.frame.pc == 981
+            &&& r.exit.active.vm.stack.last().value == tail_word(l[0].value,l[1].value,l[14].value,l[13].value)
+        }),
+    {
+        let z = c.at;
+        let t = tail_id(fs,id);
+        let y = self.code.at;
+        let l = z[976].active.slots;
+        c.execute(fs,id,976,Kind::Local(Local::Get(0)));
+        c.execute(fs,id,977,Kind::Local(Local::Get(1)));
+        c.execute(fs,id,978,Kind::Local(Local::Get(14)));
+        c.execute(fs,id,979,Kind::Local(Local::Get(13)));
+        assert(fs[id as int].code@[980].kind == Kind::Call(t));
+        let e = y[0].active.slots;
+        assert(e[0] == l[0] && e[1] == l[1] && e[2] == l[14] && e[3] == l[13]);
+        self.result(fs,t,neg);
+        assert(y[63].callers.last() == z[980].active);
+        assert(r.exit.active.vm.stack == y[63].active.vm.stack);
     }
 }
 
