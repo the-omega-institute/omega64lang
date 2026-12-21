@@ -19410,6 +19410,7 @@ proof fn high_step(a:u64,b:u64,ha:u64,hb:u64,slot:u64) -> (hc:u64)
 
 // For integer t, (12-t) * 2^t <= 2048 and (6-t) * 2^t <= 32.
 // The second inequality follows from the first at t+6.
+#[verifier::spinoff_prover]
 proof fn high_tangent(t:nat)
     ensures (12-t)*pow2(t) <= 2048,
     decreases 12-t,
@@ -19424,7 +19425,10 @@ proof fn high_tangent(t:nat)
         high_tangent(t+1);
         vstd::arithmetic::power2::lemma_pow2_unfold(t+1);
         let m = pow2(t) as int;
-        assert((12-t)*m <= (11-t)*(2*m)) by(nonlinear_arith) requires t <= 10,m >= 0;
+        assert(pow2(t+1) == 2*m);
+        assert((11-t)*pow2(t+1) <= 2048);
+        assert((12-t)*m <= 2048) by(nonlinear_arith)
+            requires t <= 10,m >= 0,(11-t)*(2*m) <= 2048;
     }
 }
 
@@ -21992,6 +21996,7 @@ impl FieldAppend {
         assert(ext_equal(v[n].stack, args.take(a.stack.len()+n)));
     }
 
+    #[verifier::spinoff_prover]
     pub proof fn length_fault(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
         row: usize, frame: Seq<u64>, run: FieldTrace, t: u64, before: &ReplayHeap, s: Seq<u8>,
         src: u64, p: int, ret: FieldReturn, lead: FieldLead, body: FieldBody, v: Seq<ReplayState>,
