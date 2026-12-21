@@ -12427,6 +12427,13 @@ impl SumPart {
         self.op(fs,id,16);
         self.op(fs,id,17);
         assert(self.at[80].active.vm.stack.last().value == pair_low(self.at[65].active.slots[3].value));
+        let a = self.at[65];
+        let b = self.at[81];
+        let tmp = self.at[80].active.vm.stack;
+        assert(ext_equal(tmp.drop_last(),a.active.vm.stack));
+        assert(sum_frame(a,b,81,37));
+        assert(b.active.slots == a.active.slots.update(5,tmp.last()));
+        assert(b.active.slots[5] == tmp.last());
     }
 
     proof fn high(self, fs: Seq<Function>, id: usize)
@@ -12459,6 +12466,13 @@ impl SumPart {
         self.op(fs,id,34);
         self.op(fs,id,35);
         assert(self.at[98].active.vm.stack.last().value == pair_high(self.at[81].active.slots[3].value));
+        let a = self.at[81];
+        let b = self.at[99];
+        let tmp = self.at[98].active.vm.stack;
+        assert(ext_equal(tmp.drop_last(),a.active.vm.stack));
+        assert(sum_frame(a,b,99,42));
+        assert(b.active.slots == a.active.slots.update(6,tmp.last()));
+        assert(b.active.slots[6] == tmp.last());
     }
 }
 
@@ -12493,6 +12507,39 @@ impl SumPart {
         assert(ext_equal(mid.active.vm.stack.drop_last(),a.active.vm.stack));
     }
 
+    proof fn read_cat(self, fs: Seq<Function>, id: usize, r: int)
+        requires sum_code(fs,id),
+            (r == 38 || r == 43) && self.steps(fs,id,65,114) || r == 55 && self.steps(fs,id,130,135),
+            ({
+                let a = self.at[sum_pc(r)];
+                &&& a.active.vm.frame.pc == sum_pc(r) && a.active.slots.len() == 7
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+            self.at[sum_pc(r)+3].active.vm.frame.pc == sum_pc(r)+3,
+            self.at[sum_pc(r)+3].heaps.len() > 0, self.at[sum_pc(r)+3].heaps.last().valid(),
+        ensures ({
+            let p = sum_pc(r);
+            let g = BoardCat { start:self.at[p+3], read:self.ready[p+3], cat:self.at[p+4],
+                               write:self.ready[p+4], next:self.at[p+5] };
+            &&& g.steps(fs,id)
+            &&& fs[id as int].code@[p+3].kind == Kind::Op(14)
+            &&& fs[id as int].code@[p+4].kind == Kind::Op(17)
+        }),
+    {
+        let p = sum_pc(r);
+        reveal(SumPart::edge);
+        reveal(BoardCat::steps);
+        assert(self.edge(fs,id,p+3));
+        assert(self.edge(fs,id,p+4));
+        assert(fs[id as int].code@[sum_pc(r+3)].kind == SUM_OPS@[r+3]);
+        assert(fs[id as int].code@[sum_pc(r+4)].kind == SUM_OPS@[r+4]);
+        assert(self.at[p+3].active.kind(fs) == Kind::Op(14));
+        assert(self.at[p+3].moved(fs,seq![],self.at[p+4],self.ready[p+3]));
+        assert(self.at[p+4].active.vm.frame.pc == p+4);
+        assert(self.at[p+4].active.kind(fs) == Kind::Op(17));
+    }
+
     proof fn append(self, fs: Seq<Function>, id: usize, r: int)
         requires sum_code(fs,id),
             (r == 38 || r == 43) && self.steps(fs,id,65,114) || r == 55 && self.steps(fs,id,130,135),
@@ -12521,16 +12568,9 @@ impl SumPart {
         self.op(fs,id,r+1);
         self.op(fs,id,r+2);
         assert(self.at[p+3].active.vm.stack == s.push(l[4]).push(l[0]).push(top));
-        self.op(fs,id,r+3);
-        assert(self.at[p+3].active.kind(fs) == Kind::Op(14));
+        self.read_cat(fs,id,r);
         let g = BoardCat { start:self.at[p+3], read:self.ready[p+3], cat:self.at[p+4],
                            write:self.ready[p+4], next:self.at[p+5] };
-        reveal(SumPart::edge);
-        reveal(BoardCat::steps);
-        assert(self.edge(fs,id,p+4));
-        assert(fs[id as int].code@[sum_pc(r+4)].kind == SUM_OPS@[r+4]);
-        assert(fs[id as int].code@[p+4].kind == Kind::Op(17));
-        assert(g.cat.active.vm.frame.pc == p+4);
         g.advance(fs,id);
         let n = s.len() as int;
         assert(g.start.active.vm.stack[n] == l[4] && g.start.active.vm.stack[n+1] == l[0]
@@ -12573,6 +12613,92 @@ impl SumPart {
         g.table_push(fs,self.at[p+3],self.ready[p+2]);
         assert(g.active.vm.stack[s.len() as int] == l[0] && g.active.vm.stack.last() == l[4]);
         assert(ext_equal(g.active.vm.stack.take(s.len() as int),s));
+    }
+}
+
+
+spec fn sum_start(a: RowPoint, id: usize, p: int) -> bool {
+    &&& a.active.id == id && a.active.slots.len() == 7 && a.active.vm.frame.pc == p
+    &&& a.active.vm.stack.len() == a.active.vm.frame.base
+    &&& a.heaps.len() > 0 && a.heaps.last().valid()
+}
+
+spec fn singles(h: ReplayHeap, t: u64) -> bool {
+    &&& 0 < t < h.words().len() && h.words()[t as int]@.len() >= 8
+    &&& forall |j:int| 0 <= j < 8 ==> {
+        let src = #[trigger] h.words()[t as int]@[j];
+        &&& t < src < h.words().len()
+        &&& h.words()[src as int]@ == column_witness(j as u64)
+    }
+}
+
+spec fn pair_string(i:u64) -> Seq<u64> {
+    column_witness(pair_low(i)) + column_witness(pair_high(i))
+}
+
+spec fn new_entry(h: ReplayHeap, z: ReplayHeap, t: u64, word: Seq<u64>) -> bool {
+    let n = h.words().len();
+    &&& z.words().len() == n+1 && z.words()[n as int]@ == word
+    &&& z.words()[t as int]@ == h.words()[t as int]@.push(n as u64)
+    &&& z.used() == h.used()+word.len()+1 && z.active() == h.active()+word.len()+1
+    &&& forall |j:int| 0 <= j < n && j != t ==> #[trigger] z.words()[j] == h.words()[j]
+}
+
+proof fn selectors_in_range(i:u64)
+    ensures pair_low(i) < 8 && pair_high(i) < 8,
+{
+    assert((((i >> 2u64) & 4u64) | ((i >> 1u64) & 2u64) | (i & 1u64)) < 8
+        && (((i >> 3u64) & 4u64) | ((i >> 2u64) & 2u64) | ((i >> 1u64) & 1u64)) < 8)
+        by(bit_vector);
+}
+
+impl SumPart {
+    proof fn pair(self,fs:Seq<Function>,id:usize)
+        requires sum_code(fs,id), self.steps(fs,id,65,114), sum_start(self.at[65],id,65),
+            singles(self.at[65].heaps.last(),self.at[65].active.slots[0].value),
+        ensures ({
+            let a = self.at[65];
+            let b = self.at[114];
+            let l = a.active.slots;
+            &&& sum_frame(a,b,114,107) && sum_start(b,id,114)
+            &&& forall |j:int| 0 <= j < 4 ==> #[trigger] b.active.slots[j] == l[j]
+            &&& new_entry(a.heaps.last(),b.heaps.last(),l[0].value,pair_string(l[3].value))
+        }),
+    {
+        let a = self.at[65];
+        let h = a.heaps.last();
+        let t = a.active.slots[0].value;
+        let i = a.active.slots[3].value;
+        let n = h.words().len() as int;
+        self.low(fs,id);
+        self.high(fs,id);
+        self.fresh(fs,id,36);
+        self.append(fs,id,38);
+        self.append(fs,id,43);
+        self.push(fs,id,48);
+        let x = self.at[101].heaps.last();
+        let y = self.at[106].heaps.last();
+        let u = self.at[111].heaps.last();
+        let z = self.at[114].heaps.last();
+        assert(x.words()[t as int] == h.words()[t as int]);
+        assert(y.words()[t as int] == x.words()[t as int]);
+        assert(u.words()[t as int] == y.words()[t as int]);
+        selectors_in_range(i);
+        let lo = h.words()[t as int]@[pair_low(i) as int];
+        let hi = h.words()[t as int]@[pair_high(i) as int];
+        assert(t < lo < n && t < hi < n);
+        assert(x.words()[lo as int] == h.words()[lo as int]);
+        assert(x.words()[hi as int] == h.words()[hi as int]);
+        assert(y.words()[hi as int] == x.words()[hi as int]);
+        assert(ext_equal(seq![] + column_witness(pair_low(i)),column_witness(pair_low(i))));
+        assert(y.words()[n]@ == column_witness(pair_low(i)));
+        assert(u.words()[n]@ == pair_string(i));
+        assert(z.words()[n] == u.words()[n]);
+        assert forall |j:int| 0 <= j < n && j != t implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(x.words()[j] == h.words()[j]);
+            assert(y.words()[j] == x.words()[j]);
+            assert(u.words()[j] == y.words()[j]);
+        }
     }
 }
 
