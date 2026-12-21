@@ -22930,6 +22930,30 @@ impl SlotsOnesTrace {
     }
 
     #[verifier::spinoff_prover]
+    proof fn widest_difference(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_ones_code(fs,id,neg,used),self.code.steps(fs,id,450,462),
+            self.code.at[450].active.vm.frame.pc == 450,self.code.at[450].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[450].active;
+            let l = v.slots;
+            let w = self.code.at[454].active;
+            let m = w.slots;
+            &&& w.vm.frame.pc == 454 && w.vm.stack == v.vm.stack
+            &&& m == l.update(6,m[6])
+            &&& m[6].value == l[13].value.wrapping_sub(l[2].value)
+        }),
+    {
+        let z = self.code.at;
+        let s = z[450].active.vm.stack;
+        self.op(fs,id,neg,used,450);
+        self.op(fs,id,neg,used,451);
+        self.op(fs,id,neg,used,452);
+        self.op(fs,id,neg,used,453);
+        assert(ext_equal(z[454].active.vm.stack,s));
+        assert(ext_equal(z[454].active.slots,z[450].active.slots.update(6,z[454].active.slots[6])));
+    }
+
+    #[verifier::spinoff_prover]
     proof fn borrow_widest(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
         requires slots_ones_code(fs,id,neg,used),self.code.steps(fs,id,450,462),
             self.code.at[450].active.vm.frame.pc == 450,self.code.at[450].active.slots.len() == 19,
@@ -22945,11 +22969,7 @@ impl SlotsOnesTrace {
     {
         let z = self.code.at;
         let s = z[450].active.vm.stack;
-        self.op(fs,id,neg,used,450);
-        self.op(fs,id,neg,used,451);
-        self.op(fs,id,neg,used,452);
-        self.op(fs,id,neg,used,453);
-        assert(ext_equal(z[454].active.vm.stack,s));
+        self.widest_difference(fs,id,neg,used);
         self.op(fs,id,neg,used,454);
         self.op(fs,id,neg,used,455);
         self.op(fs,id,neg,used,456);
@@ -23675,6 +23695,11 @@ impl SlotsOnesTrace {
             tail_exact(l[0].value,l[1].value,l[2].value,l[2].value ^ 1u64,slot);
         } else {
             assert(short_ready(self.code.at[540].active.slots,slot));
+            let a = l[1].value;
+            let b = l[2].value;
+            assert(top_special(b) ==> a >> 1 >= (b ^ 1u64)) by(bit_vector)
+                requires !direct_tail(a,b,b ^ 1u64);
+            assert(normal_stop(self.code.at[540].active.slots));
             self.band_result(r,fs,id,neg,slot);
         }
     }
@@ -25932,10 +25957,14 @@ proof fn delayed_complete(a:u64,b:u64,top:u64,p:u64,u:u64,s:u64,slot:u64,k:u64)
     tail_unreduced(a,b,top,p,u,k);
     let j = choose |j:u64| j < 64 && #[trigger] trial_column(trial_word(a,b,k),b,j) == slot;
     let n = a >> k;
-    assert((n == 0 ==> a >> 63 == 0) && (n != 0 ==> p != 0)
+    let off = (k-u) as u64;
+    assert(n == p >> off && off < 64) by(bit_vector)
+        requires u <= k < 64,p == a >> u,n == a >> k,off == k-u;
+    assert(n == 0 ==> a >> 63 == 0) by(bit_vector) requires k < 64,n == a >> k;
+    assert((n != 0 ==> p != 0)
         && (p & p.wrapping_sub(1) == 0 ==> n & n.wrapping_sub(1) == 0)
         && (p & p.wrapping_add(1) == 0 ==> n & n.wrapping_add(1) == 0))
-        by(bit_vector) requires u <= k < 64,n == a >> k,p == a >> u;
+        by(bit_vector) requires off < 64,n == p >> off;
     assert(8 <= slot < 15 && (slot == 8 || slot == 14 ==> n != 0)
         && (slot == 11 ==> n == 0) && (slot == 12 ==> n & n.wrapping_sub(1) != 0)
         && (slot == 13 ==> n & n.wrapping_add(1) != 0))
