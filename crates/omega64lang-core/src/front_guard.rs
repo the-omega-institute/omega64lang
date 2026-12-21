@@ -27611,6 +27611,18 @@ impl SingleScan {
     }
 }
 
+}
+
+#[cfg(verus_keep_ghost)]
+pub use single_missing::{HardLast, HardZero, LastCall, PackedLast, SparseLast, ZeroCall, ZeroLoop};
+
+// Both specialized scans share the same four-field prefix layout.
+// Keep their verification independent of the general dispatch proof.
+#[cfg(verus_keep_ghost)]
+mod single_missing {
+use super::*;
+
+verus! {
 // Slot 111 needs a trial one, a divisor one and an incoming borrow.
 // After reduction stops, every subsequent trial is just a right shift.
 spec fn last_hit(p:u64,b:u64) -> bool {
@@ -29267,7 +29279,7 @@ impl HardZero {
     }
 
     #[verifier::spinoff_prover]
-    proof fn covers(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,hard:usize,slot:u64)
+    pub(super) proof fn covers(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,hard:usize,slot:u64)
         requires trial_dispatch_code(fs,id,slots,hard),r.steps(fs,id,slots,hard),
             r.start().active.vm.frame.pc == 138,r.start().active.slots.len() == 14,
             r.start().active.slots[2].value >= 4,r.start().active.slots[1].value > 0,
@@ -29366,7 +29378,7 @@ impl HardLast {
     }
 
     #[verifier::spinoff_prover]
-    proof fn covers(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,hard:usize,slot:u64)
+    pub(super) proof fn covers(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,hard:usize,slot:u64)
         requires trial_dispatch_code(fs,id,slots,hard),r.steps(fs,id,slots,hard),
             r.start().active.vm.frame.pc == 138,r.start().active.slots.len() == 14,
             r.start().active.slots[2].value >= 4,r.start().active.slots[1].value > 0,
@@ -30534,6 +30546,11 @@ impl SumPart {
     }
 }
 
+} // verus!
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
