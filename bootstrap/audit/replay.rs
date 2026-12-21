@@ -1225,6 +1225,38 @@ mod call_regressions {
         }
     }
 
+    // Use the independent restoring divider for flags. Only the nested
+    // trial and guard calls are measured separately from the parent.
+    fn clock_expected(fs:&[Function],x:u64,y:u64) -> (usize,usize,Vec<u8>,Vec<String>) {
+        let clock = front_id(fs,"fn clock_board ");
+        let trial = front_id(fs,"fn clock_trials ");
+        let guard = front_id(fs,"fn guard_set ");
+        let (mut a,mut b,mut n,mut odd) = (x,y,0,1);
+        let mut text = String::from("N");
+        let mut guards = 0;
+        while b != 0 {
+            if n < 2 {
+                let mut vm = interpreter(fs,TICK_LIMIT);
+                let mut stack = vec![literal(0),literal(b)];
+                vm.call(clock,guard,ROOT_FRAME,&mut stack,|e| e).unwrap();
+                guards += vm.stats.ticks;
+            }
+            odd &= b;
+            (a,b) = (b,a%b);
+            text.push_str(&format!(" {b}"));
+            n += 1;
+        }
+        let first = if n < 28 {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            let mut stack = vec![literal(x),literal(y),literal(n as u64)];
+            vm.call(clock,trial,ROOT_FRAME,&mut stack,|e| e).unwrap();
+            11 + vm.stats.ticks
+        } else { 9 };
+        let last = if n < 3 { 19 + guards + 3*(n-1) } else { 23 + 7*(odd==0) as usize };
+        let (_,columns) = crate::meter::tick_columns(x,y,n as u64);
+        (n,first+last,text.into_bytes(),columns)
+    }
+
     #[test]
     fn clock_selection_matches_every_restoring_and_nonzero_column() {
         use omega64lang_core::control::Local;
@@ -1260,32 +1292,10 @@ mod call_regressions {
             (slots[8].value,vm.bytes(nodes.value).unwrap())
         };
         let check = |fs:&[Function],x:u64,y:u64| {
-            let (mut a,mut b,mut n,mut odd) = (x,y,0,1);
-            let mut text = String::from("N");
-            let mut guards = 0;
-            while b != 0 {
-                if n < 2 {
-                    let mut vm = interpreter(fs,TICK_LIMIT);
-                    let mut stack = vec![literal(0),literal(b)];
-                    vm.call(clock,guard,ROOT_FRAME,&mut stack,|e| e).unwrap();
-                    guards += vm.stats.ticks;
-                }
-                odd &= b;
-                (a,b) = (b,a%b);
-                text.push_str(&format!(" {b}"));
-                n += 1;
-            }
-            let first = if n < 28 {
-                let mut vm = interpreter(fs,TICK_LIMIT);
-                let mut stack = vec![literal(x),literal(y),literal(n as u64)];
-                vm.call(clock,trial,ROOT_FRAME,&mut stack,|e| e).unwrap();
-                11 + vm.stats.ticks
-            } else { 9 };
-            let last = if n < 3 { 19 + guards + 3*(n-1) } else { 23 + 7*(odd==0) as usize };
-            let (_,columns) = crate::meter::tick_columns(x,y,n as u64);
+            let (n,delta,text,columns) = clock_expected(fs,x,y);
             let want = (8..20).fold(0,|mask,i| mask | (u64::from(columns[i] != "ok") << i));
-            assert_eq!(run(fs,x,y,n,first+last),(want,text.into_bytes()),"{x}/{y}");
-            (n,first+last)
+            assert_eq!(run(fs,x,y,n,delta),(want,text),"{x}/{y}");
+            (n,delta)
         };
         let (mut a,mut b) = (1u64,1u64);
         for n in 1..=92 {
@@ -1464,6 +1474,7 @@ mod call_regressions {
         let run = |fs:&[Function],count:u64,budget:usize,full:Option<(u64,u64)>| {
             let mut vm = interpreter(fs,TICK_LIMIT);
             vm.bytes = COMPILER.as_bytes();
+            let nodes = vm.allocate(b"N").unwrap();
             let goal = vm.allocate(b"G").unwrap();
             let sound = vm.allocate(b"S").unwrap();
             let sums = vm.allocate(&[]).unwrap();
@@ -1473,7 +1484,6 @@ mod call_regressions {
                 let mut stack = vec![sums,pairs,flags];
                 vm.call(parent,front_id(fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
             }
-            let nodes = vm.allocate(&[]).unwrap();
             let mut stack = vec![literal(42)];
             let start = vm.stats.ticks;
             vm.fuel = budget;
@@ -1488,24 +1498,44 @@ mod call_regressions {
                 vm.function(clock,&mut slots,ReplayFrame{pc:97,depth:2,base:1},&mut stack)
             };
             if result.is_ok() { assert_eq!(stack,[literal(42),literal(0)]); }
-            (vm.bytes(goal.value).unwrap(),vm.bytes(sound.value).unwrap(),vm.stats.ticks-start,result)
+            (vm.bytes(goal.value).unwrap(),vm.bytes(sound.value).unwrap(),vm.bytes(nodes.value).unwrap(),
+                vm.stats.ticks-start,result)
         };
-        let mut x = 1u64;
-        let mut y = 1u64;
+        let check_full = |x:u64,y:u64| {
+            let (n,delta,node_text,columns) = clock_expected(&fs,x,y);
+            let proof = format!("S {}",columns.join(" ")).into_bytes();
+            let board_fee:usize = columns[..20].iter().enumerate().map(|(j,c)|
+                if c == "ok" {41} else if j < 16 {48} else {63}).sum();
+            let increments = 33 + 7*n.min(4);
+            let exact = 445 + 52*n + delta + increments + board_fee;
+            let (goal,sound,nodes,used,result) = run(&fs,n as u64,exact,Some((x,y)));
+            result.unwrap_or_else(|err| panic!("{x}/{y} n={n} exact={exact}: {err}"));
+            assert_eq!(used,exact,"{x}/{y} n={n}");
+            assert_eq!(goal,want(n as u64));
+            assert_eq!(sound,proof);
+            assert_eq!(nodes,node_text);
+            // The last instruction pushes zero after all output has been appended.
+            let (g,s,r,used,result) = run(&fs,n as u64,exact-1,Some((x,y)));
+            let pos = fs[board].code[50].pos;
+            assert!(result.unwrap_err().contains(&format!("fn {board}, source byte {pos}: tick limit exceeded")));
+            assert_eq!(used,exact-1);
+            assert_eq!((g,s,r),(goal,sound,nodes));
+            n
+        };
+        let (mut x,mut y) = (1u64,1u64);
         for n in 1..=92 {
-            let (text,sound,_,result) = run(&fs,n,TICK_LIMIT,Some((x,y)));
-            result.unwrap();
-            assert_eq!(text,want(n));
-            assert!(sound.len()>1);
+            assert_eq!(check_full(x,y),n);
             if n < 92 { (x,y) = (y,x+y); }
         }
+        for (x,y) in [(0,1<<63),(1,u64::MAX),(203,895),(7,5),(3,5),(22,5),
+            (13835058055282163714,9223372036854775809)] { check_full(x,y); }
         for (a,b,n,why) in [(1,0,0,"zero divisor"),(1,1,2,"tick count")] {
-            let (text,sound,_,result) = run(&fs,n,TICK_LIMIT,Some((a,b)));
+            let (text,sound,_,_,result) = run(&fs,n,TICK_LIMIT,Some((a,b)));
             assert!(result.unwrap_err().contains(why));
             assert_eq!((text,sound),(b"G".to_vec(),b"S".to_vec()));
         }
         let check = |budget:usize,pc:usize,len:usize| {
-            let (text,sound,ticks,result) = run(&fs,92,budget,None);
+            let (text,sound,_,ticks,result) = run(&fs,92,budget,None);
             let pos = fs[clock].code[pc].pos;
             assert!(result.unwrap_err().contains(&format!("source byte {pos}: tick limit exceeded")));
             assert_eq!(ticks,budget);
@@ -1514,25 +1544,25 @@ mod call_regressions {
         };
         check(369,117,1+8*18);
         check(370,118,1+64*18);
-        let (good,sound,ticks,result) = run(&fs,92,TICK_LIMIT,None);
+        let (good,sound,_,ticks,result) = run(&fs,92,TICK_LIMIT,None);
         result.unwrap();
         assert_eq!(good,want(92));
         for (pc,op) in [(103,Local::Get(11)),(108,Local::Get(10)),(115,Local::Push(111))] {
             let save = fs[clock].code[pc].kind;
             fs[clock].code[pc].kind = Kind::Local(op);
             assert!(!checked(&fs));
-            let (wrong,proof,cost,result) = run(&fs,92,TICK_LIMIT,None);
+            let (wrong,proof,_,cost,result) = run(&fs,92,TICK_LIMIT,None);
             result.unwrap();
             assert_eq!((cost,&proof),(ticks,&sound));
             assert_ne!(wrong,good);
             fs[clock].code[pc].kind = save;
         }
-        let (goal1,proof1,_,ok) = run(&fs,1,TICK_LIMIT,Some((1,1)));
+        let (goal1,proof1,_,_,ok) = run(&fs,1,TICK_LIMIT,Some((1,1)));
         ok.unwrap();
         for (pc,op) in [(93,Local::Get(11)),(94,Local::Get(8)),(96,Local::Set(10))] {
             let save = std::mem::replace(&mut fs[clock].code[pc].kind,Kind::Local(op));
             assert!(!checked(&fs));
-            let (text,wrong,_,result) = run(&fs,1,TICK_LIMIT,Some((1,1)));
+            let (text,wrong,_,_,result) = run(&fs,1,TICK_LIMIT,Some((1,1)));
             result.unwrap();
             assert_eq!(text,goal1);
             assert_ne!(wrong,proof1);
@@ -1540,7 +1570,7 @@ mod call_regressions {
         }
         fs[clock].code[119].kind = Kind::Local(Local::Get(10));
         assert!(!checked(&fs));
-        let (text,wrong,_,result) = run(&fs,92,TICK_LIMIT,None);
+        let (text,wrong,_,_,result) = run(&fs,92,TICK_LIMIT,None);
         result.unwrap();
         assert_eq!(text,good);
         assert_ne!(wrong,sound);
