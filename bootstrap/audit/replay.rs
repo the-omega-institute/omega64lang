@@ -2048,6 +2048,40 @@ mod call_regressions {
         assert!(missed.is_empty(),"undetected {missed:?}");
     }
 
+    #[test]
+    fn general_prefix_rejects_wrong_run_guard_and_reduced_flags() {
+        use omega64lang_core::{control::Local::Push,front_guard::check_trial_dispatch};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let trial=front_id(&fs,"fn clock_trials ");
+        let small=front_id(&fs,"fn clock_slots ");
+        let hard=front_id(&fs,"fn clock_hard ");
+        let check=|fs:&[Function]| check_trial_dispatch(fs,trial,small,hard);
+        assert!(check(&fs));
+        let mut cases=Vec::new();
+        for b in [1u64,2,3,4,5,6,7,8,9,10,11,12,13,15,16,19,23,31,32,33,
+            255,256,257,32768,1<<62,(1<<63)-1,1<<63,(1<<63)+1,u64::MAX] {
+            for a in (1..=128).chain([b,b.saturating_mul(4),1<<63,u64::MAX]) {
+                let flags=(1..64).fold(0,|m,k| m|scalar_final(a>>k,b,false).1);
+                for seed in [0x4f00,0x5f00,0x6f00,0xcf00,0xdf00] {
+                    let good=seed|flags;
+                    assert_eq!(run_hard_slot(&fs,hard,seed,a,b),good,"{seed:x} {a}/{b}");
+                    cases.push((seed,a,b,good));
+                }
+            }
+        }
+        let mut missed=Vec::new();
+        for pc in [45,49,58,62,81,90,96,112] {
+            let old=std::mem::replace(&mut fs[hard].code[pc].kind,Kind::Local(Push(0)));
+            let witness=cases.iter().find_map(|&(seed,a,b,good)| {
+                let bad=run_hard_slot(&fs,hard,seed,a,b);
+                (bad!=good).then_some((pc,seed,a,b,good,bad))
+            }).unwrap_or_else(|| panic!("no distinguishing input for {pc}"));
+            if check(&fs) {missed.push(witness);}
+            fs[hard].code[pc].kind=old;
+        }
+        assert!(missed.is_empty(),"undetected {missed:?}");
+    }
+
     fn scalar_last_slot(a:u64,b:u64) -> u64 {
         (1..64).fold(0x7f00,|s,k| s|scalar_final(a>>k,b,true).1)
     }
