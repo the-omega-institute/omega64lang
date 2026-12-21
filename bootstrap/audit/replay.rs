@@ -1479,6 +1479,65 @@ mod call_regressions {
     }
 
     #[test]
+    fn nonempty_low_run_uses_unreduced_endpoints_and_intermediate_zeroes() {
+        use omega64lang_core::{control::Local,front_guard::check_slots_ones};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_slots ");
+        let neg=front_id(&fs,"fn not ");
+        let used=front_id(&fs,"fn div_used ");
+        let check=|fs:&[Function]| check_slots_ones(fs,id,neg,used);
+        assert!(check(&fs));
+        let run=|fs:&[Function],a:u64,b:u64,seed:u64,pos:u64| {
+            let mut vm=interpreter(fs,29240);
+            let mut slots=[Word::default();64];
+            slots[..4].copy_from_slice(&[literal(seed),literal(a),literal(b),literal(pos)]);
+            let mut stack=vec![literal(42)];
+            vm.function(id,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            stack[1].value
+        };
+        // Observe the branch before either path can change the result.
+        let mut probe=source::parse(COMPILER.as_bytes()).unwrap();
+        for (i,v) in [(347,1),(392,0)] {
+            probe[id].code[i].kind=Kind::Local(Local::Push(v));
+            probe[id].code[i+1].kind=Kind::Return;
+        }
+        assert!(!check(&probe));
+        for n in 1..=63 {
+            let p=(1u64<<n)-1;
+            for b in [5u64,6,p/2,p/2+2,p,(1<<63)+1,u64::MAX] {
+                if b==0 || b==3 || b.is_power_of_two() {continue;}
+                for a in [2*p,2*p+1,2*(p-1)] {
+                    let prefix=a/2;
+                    let taken=prefix>0 && (prefix+1).is_power_of_two() && prefix/2<b;
+                    let last=scalar_final(a,b,true).1;
+                    let all=(1..64).fold(last,|mask,k| mask|scalar_final(a>>k,b,true).1);
+                    for pos in 0..=2 {
+                        let extra=if pos==2 {0x4f00 | if b%2==0 {4096} else {0}} else {0};
+                        assert_eq!(run(&probe,a,b,0,pos),u64::from(taken),"{a}/{b} pos={pos}");
+                        assert_eq!(run(&fs,a,b,last|extra,pos),all|extra,"{a}/{b} pos={pos}");
+                    }
+                }
+            }
+        }
+        // Both intermediate-zero writes must be checked, even with div_used intact.
+        for (pc,mask) in [(374,1024),(385,256)] {
+            let (a,b)=(14,6);
+            let seed=scalar_final(a,b,true).1;
+            let before=run(&fs,a,b,seed,0);
+            assert_eq!(before&32768,0);
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(mask|32768)));
+            assert!(!check(&fs));
+            assert_eq!(run(&fs,a,b,seed,0),before|32768);
+            fs[id].code[pc].kind=old;
+        }
+        let before=run(&fs,0,6,0,0);
+        fs[id].code[346].kind=Kind::If(347);
+        assert!(!check(&fs));
+        assert_ne!(run(&fs,0,6,0,0),before);
+    }
+
+    #[test]
     fn early_pair_preset_is_a_subset_of_real_trial_columns() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
