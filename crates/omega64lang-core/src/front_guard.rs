@@ -15526,7 +15526,15 @@ impl ClockSelect {
         assert(ext_equal(z[73].active.vm.stack.drop_last(),s));
         assert(fs[id as int].code@[73].kind == Kind::If(79));
         if r != 0 {
-            remainder_length(r,(l[1].value%r) as u64);
+            let y = l[1].value;
+            let t = (y % r) as u64;
+            assert(crate::native_k5::divisions(l[0].value,y) == 1 + crate::native_k5::divisions(y,r));
+            assert(crate::native_k5::divisions(y,r) == 1 + crate::native_k5::divisions(r,t));
+            if t != 0 {
+                remainder_length(t,(r%t) as u64);
+                assert(crate::native_k5::divisions(r,t) == 1 + crate::native_k5::divisions(t,(r%t) as u64));
+                assert(false);
+            }
             assert(l[1].value%r == 0);
             x.select_op(fs,id,trial,guard,neg,74);
             x.select_op(fs,id,trial,guard,neg,75);
