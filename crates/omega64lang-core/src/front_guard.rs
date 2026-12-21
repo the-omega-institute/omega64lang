@@ -14670,6 +14670,8 @@ impl ColumnCall {
             &&& e.words()[g]@ == h.words()[g]@ + sum_text(n,1,n ^ 1u64 ^ m,64)
             &&& e.words()[s]@ == h.words()[s]@ + out
             &&& h.grew(&e,1152+out.len() as int) && retains(&a,&e,r[4].value,a.words().len())
+            &&& forall |j:int| 0 <= j < h.words().len() && j != g && j != s ==>
+                (#[trigger] e.words()[j]) == h.words()[j]
         }),
     {
         w.save_increment(fs,clock,inc,d);
@@ -14699,6 +14701,8 @@ impl ColumnCall {
         w.close(fs,clock,reader,board);
         assert(z.words()[s as int] == h.words()[s as int]);
         assert(e.words()[g as int] == z.words()[g as int]);
+        assert forall |j:int| 0 <= j < h.words().len() && j != g && j != s implies
+            (#[trigger] e.words()[j]) == h.words()[j] by { assert(z.words()[j] == h.words()[j]); }
         assert forall |j:int| t <= j < a.words().len() implies
             (#[trigger] e.words()[j]) == a.words()[j] by { assert(e.words()[j] == z.words()[j]); }
     }
@@ -15458,6 +15462,287 @@ pub proof fn clock_guard_mask(x:u64,y:u64,sel:u64)
     guard_fold(x,y,sel);
     assert(sel|983040u64==sel|917504u64|65536u64 && sel|917504u64==sel|917504u64|0u64)
         by(bit_vector);
+}
+impl ClockSelect {
+    #[verifier::opaque]
+    spec fn short_steps(self,fs:Seq<Function>,id:usize,guard:usize,neg:usize) -> bool {
+        let x = self.code;
+        let z = x.at;
+        let again = z[73].active.vm.stack.last().value != 0;
+        &&& x.steps(fs,id,64,66) && self.first.caller == z[66]
+        &&& self.first.steps(fs,guard,neg) && self.first.next == z[67]
+        &&& x.steps(fs,id,67,73)
+        &&& string_dispatch(fs,id,z[73],z[if again {74int} else {79int}])
+        &&& again ==> {
+            &&& x.steps(fs,id,74,76) && self.second.caller == z[76]
+            &&& self.second.steps(fs,guard,neg) && self.second.next == z[77]
+            &&& x.steps(fs,id,77,78) && string_dispatch(fs,id,z[78],z[79])
+        }
+        &&& string_dispatch(fs,id,z[79],z[93])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn short(self,fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize)
+        requires select_clock_code(fs,id,trial,guard,neg), self.short_steps(fs,id,guard,neg),
+            self.code.at.len() > 93, ({
+                let a = self.code.at[64].active;
+                &&& a.vm.frame.pc == 64 && a.slots.len() == 15 && a.slots[1].value > 0
+                &&& crate::native_k5::divisions(a.slots[0].value,a.slots[1].value) < 3
+            }),
+        ensures ({
+            let a = self.code.at[64];
+            let b = self.end();
+            let l = a.active.slots;
+            let m = b.active.slots;
+            let r = (l[0].value % l[1].value) as u64;
+            &&& sum_frame(a,b,93,12+guard_ticks(l[1].value)+(if r == 0 {0int} else {3+guard_ticks(r)}))
+            &&& b.heaps == a.heaps && m == l.update(8,m[8]).update(9,m[9]) && m[9].value == r
+            &&& m[8].value == clock_guards(l[0].value,l[1].value,l[8].value)
+        }),
+    {
+        reveal(ClockSelect::short_steps);
+        reveal_with_fuel(crate::native_k5::divisions,3);
+        reveal_with_fuel(clock_guards,3);
+        let x = self.code;
+        let z = x.at;
+        let l = z[64].active.slots;
+        let s = z[64].active.vm.stack;
+        let n = s.len() as int;
+        let r = (l[0].value % l[1].value) as u64;
+        x.select_op(fs,id,trial,guard,neg,64);
+        x.select_op(fs,id,trial,guard,neg,65);
+        assert(z[66].active.vm.stack[n] == l[8] && z[66].active.vm.stack[n+1] == l[1]);
+        self.first.advance(fs,guard,neg);
+        assert(ext_equal(z[66].active.vm.stack.take(n),s));
+        x.select_op(fs,id,trial,guard,neg,67);
+        assert(ext_equal(z[68].active.vm.stack,s));
+        assert(z[68].active.slots[8].value == guard_bits(l[8].value,l[1].value));
+        x.select_op(fs,id,trial,guard,neg,68);
+        x.select_op(fs,id,trial,guard,neg,69);
+        x.select_op(fs,id,trial,guard,neg,70);
+        x.select_op(fs,id,trial,guard,neg,71);
+        x.select_op(fs,id,trial,guard,neg,72);
+        assert(z[73].active.vm.stack.last().value == r);
+        assert(ext_equal(z[73].active.vm.stack.drop_last(),s));
+        assert(fs[id as int].code@[73].kind == Kind::If(79));
+        if r != 0 {
+            remainder_length(r,(l[1].value%r) as u64);
+            assert(l[1].value%r == 0);
+            x.select_op(fs,id,trial,guard,neg,74);
+            x.select_op(fs,id,trial,guard,neg,75);
+            assert(z[76].active.vm.stack[n] == z[68].active.slots[8]);
+            assert(z[76].active.vm.stack[n+1].value == r);
+            self.second.advance(fs,guard,neg);
+            assert(ext_equal(z[76].active.vm.stack.take(n),s));
+            x.select_op(fs,id,trial,guard,neg,77);
+            assert(ext_equal(z[78].active.vm.stack,s));
+            assert(fs[id as int].code@[78].kind == Kind::End(None));
+        }
+        assert(z[79].active.vm.frame.pc == 79);
+        assert(fs[id as int].code@[79].kind == Kind::Else(93));
+        let m = z[79].active.slots;
+        assert(ext_equal(m,l.update(8,m[8]).update(9,m[9])));
+    }
+
+    #[verifier::opaque]
+    spec fn long_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let x = self.code;
+        let z = x.at;
+        let more = z[86].active.vm.stack.last().value != 0;
+        &&& x.steps(fs,id,80,85)
+        &&& self.parity.caller == z[85] && self.parity.steps(fs,neg) && self.parity.next == z[86]
+        &&& string_dispatch(fs,id,z[86],z[if more {87int} else {92int}])
+        &&& more ==> x.steps(fs,id,87,91) && string_dispatch(fs,id,z[91],z[92])
+        &&& string_dispatch(fs,id,z[92],z[93])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn long(self,fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize)
+        requires select_clock_code(fs,id,trial,guard,neg), self.long_steps(fs,id,neg),
+            self.code.at.len() > 93, ({
+                let a = self.code.at[80].active;
+                let l = a.slots;
+                &&& a.vm.frame.pc == 80 && l.len() == 15
+                &&& crate::native_k5::divisions(l[0].value,l[1].value) >= 3
+                &&& l[12].value == divisor_mask(l[0].value,l[1].value,1)
+            }),
+        ensures ({
+            let a = self.code.at[80];
+            let b = self.end();
+            let l = a.active.slots;
+            let m = b.active.slots;
+            &&& sum_frame(a,b,93,if l[12].value == 0 {23int} else {16int})
+            &&& b.heaps == a.heaps && m == l.update(8,m[8])
+            &&& m[8].value == clock_guards(l[0].value,l[1].value,l[8].value)
+        }),
+    {
+        reveal(ClockSelect::long_steps);
+        let x = self.code;
+        let z = x.at;
+        let l = z[80].active.slots;
+        let s = z[80].active.vm.stack;
+        x.select_op(fs,id,trial,guard,neg,80);
+        x.select_op(fs,id,trial,guard,neg,81);
+        x.select_op(fs,id,trial,guard,neg,82);
+        x.select_op(fs,id,trial,guard,neg,83);
+        x.select_op(fs,id,trial,guard,neg,84);
+        assert(z[84].active.slots[8].value == l[8].value | 917504u64);
+        assert(ext_equal(z[84].active.vm.stack,s));
+        self.parity.advance(fs,neg);
+        assert(ext_equal(z[85].active.vm.stack.take(s.len() as int),s));
+        assert(z[86].active.vm.frame.pc == 86);
+        assert(fs[id as int].code@[86].kind == Kind::If(92));
+        assert(ext_equal(z[86].active.vm.stack.drop_last(),s));
+        clock_guard_mask(l[0].value,l[1].value,l[8].value);
+        if l[12].value == 0 {
+            x.select_op(fs,id,trial,guard,neg,87);
+            x.select_op(fs,id,trial,guard,neg,88);
+            x.select_op(fs,id,trial,guard,neg,89);
+            x.select_op(fs,id,trial,guard,neg,90);
+            assert(ext_equal(z[91].active.vm.stack,s));
+            assert(fs[id as int].code@[91].kind == Kind::End(None));
+        } else {
+            let v = z[84].active.slots[8].value;
+            assert(v | 0u64 == v) by(bit_vector);
+        }
+        assert(z[92].active.vm.frame.pc == 92);
+        assert(fs[id as int].code@[92].kind == Kind::End(None));
+        let m = z[92].active.slots;
+        assert(ext_equal(m,l.update(8,m[8])));
+    }
+
+    pub open spec fn guard_cost(self) -> int {
+        let l = self.start().active.slots;
+        let r = (l[0].value % l[1].value) as u64;
+        if l[11].value < 3 {
+            19+guard_ticks(l[1].value)+(if r == 0 {0int} else {3+guard_ticks(r)})
+        } else if l[12].value == 0 {30int} else {23int}
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize) -> bool {
+        let x = self.code;
+        let take = x.at[63].active.vm.stack.last().value != 0;
+        &&& self.trial_steps(fs,id,trial) && x.steps(fs,id,60,63)
+        &&& string_dispatch(fs,id,x.at[63],x.at[if take {64int} else {80int}])
+        &&& if take { self.short_steps(fs,id,guard,neg) } else { self.long_steps(fs,id,neg) }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn selected(self,fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize)
+        requires select_clock_code(fs,id,trial,guard,neg), self.steps(fs,id,trial,guard,neg), ({
+            let a = self.start().active;
+            let l = a.slots;
+            &&& a.vm.frame.pc == 47 && l.len() == 15 && l[1].value > 0
+            &&& l[11].value == crate::native_k5::divisions(l[0].value,l[1].value)
+            &&& l[12].value == divisor_mask(l[0].value,l[1].value,1)
+        }),
+        ensures ({
+            let a = self.start();
+            let l = a.active.slots;
+            let b = self.end();
+            let m = b.active.slots;
+            let t = self.entered.active.slots;
+            &&& a.active.id == id && sum_frame(a,b,93,self.trial_cost()+self.guard_cost())
+            &&& b.heaps == a.heaps && m.len() == 15
+            &&& forall |j:int| 0 <= j < 15 && j != 8 && j != 9 ==> (#[trigger] m[j]) == l[j]
+            &&& m[8].value == clock_guards(l[0].value,l[1].value,self.trial_mask())
+            &&& l[11].value < 28 ==> t[0] == l[0] && t[1] == l[1] && t[2] == l[11]
+                && self.trial_cost() == 14 + self.entered.active.vm.fuel - self.exit.active.vm.fuel
+        }),
+    {
+        reveal(ClockSelect::steps);
+        reveal(ClockSelect::trial_steps);
+        self.trials(fs,id,trial,guard,neg);
+        self.code.select_limit(fs,id,trial,guard,neg,60,3,80);
+        let l = self.start().active.slots;
+        let m = self.end().active.slots;
+        if l[11].value < 3 { self.short(fs,id,trial,guard,neg); }
+        else { self.long(fs,id,trial,guard,neg); }
+        assert forall |j:int| 0 <= j < 15 && j != 8 && j != 9 implies (#[trigger] m[j]) == l[j] by {
+            assert(self.code.at[60].active.slots[j] == l[j]);
+        }
+    }
+}
+impl ColumnCall {
+    /// For a successful clock_board trace, without assuming the count
+    /// or either guard mask. clock_trials still owes its subtraction mask.
+    #[verifier::spinoff_prover]
+    pub proof fn clock_trace(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        log:Seq<ColumnEffect>,extra:usize,tail:SumSuffix,clock:usize,reader:usize,board:usize,
+        inc:usize,d:IncrementCall,w:ClockColumns,neg:usize,word:usize,trial:usize,guard:usize,
+        caller:RowPoint,p:EuclidPrefix,q:ClockSelect)
+        requires self.sum_steps(fs,parent,id,bytes,log,extra,tail),
+            euclid_code(fs,clock,neg,word), p.steps(fs,clock,neg,word),
+            select_clock_code(fs,clock,trial,guard,neg), q.steps(fs,clock,trial,guard,neg),
+            p.next == q.start(), q.end() == w.before_increment(),
+            clock_increment_code(fs,clock,inc), w.increment_steps(fs,clock,inc,d),
+            clock_sum_code(fs,clock,reader,board), w.steps(fs,clock,reader,board), ({
+                let a = p.start.at[0];
+                let l = a.active.slots;
+                let t = self.next.active.slots;
+                let h = caller.heaps.last();
+                let z = tail.exit().heaps.last();
+                &&& p.start.at.len() > 12 && caller.call(fs,a) && a.active.id == clock
+                &&& caller.heaps.len() > 0 && h.valid() && l[1].value > 0
+                &&& 0 < l[7].value < l[2].value < l[3].value < l[4].value < h.words().len()
+                &&& l[2].value == t[23].value && l[3].value == t[24].value
+                &&& l[4].value == t[25].value && l[5].value == t[26].value
+                &&& retains(&z,&h,l[4].value,z.words().len())
+            }),
+        ensures ({
+            let a = p.start.at[0];
+            let l = a.active.slots;
+            let x = l[0].value;
+            let y = l[1].value;
+            let m = l[6].value;
+            let n = (m-1) as u64;
+            let h = caller.heaps.last();
+            let e = w.next.heaps.last();
+            let z = tail.exit().heaps.last();
+            let g = l[2].value as int;
+            let s = l[3].value as int;
+            let dst = l[7].value as int;
+            let sel = increment_bits(clock_guards(x,y,q.trial_mask()),m);
+            let out = cat_words(&z,l[5].value,board_flags(sel),21);
+            &&& 1 <= m <= 92 && m == crate::native_k5::divisions(x,y)
+            &&& m < 28 ==> q.entered.active.slots[0] == l[0]
+                && q.entered.active.slots[1] == l[1] && q.entered.active.slots[2].value == m
+            &&& m >= 28 ==> q.trial_mask() == 65280 && q.trial_cost() == 9
+            &&& w.start().active.slots[8].value == sel
+            &&& e.words()[dst]@ == h.words()[dst]@ + euclid_text(x,y)
+            &&& e.words()[g]@ == h.words()[g]@ + sum_text(n,1,n ^ 1u64 ^ m,64)
+            &&& e.words()[s]@ == h.words()[s]@ + out
+            &&& h.grew(&e,crate::business_bounds::clock_bytes(x,y)+1152+out.len() as int)
+            &&& retains(&z,&e,l[4].value,z.words().len())
+            &&& w.code.at[121].active.vm.fuel+415+52*m+q.trial_cost()+q.guard_cost()
+                +increment_ticks(m) == a.active.vm.fuel
+            &&& w.next.active.id == clock && w.next.active.kind(fs) == Kind::Finish
+            &&& w.next.active.vm.frame.pc == 122 && w.next.callers == a.callers
+            &&& w.next.active.vm.stack == a.active.vm.stack.push(ReplayWord { value: 0, origin: None })
+        }),
+    {
+        p.counted(fs,clock,neg,word,caller);
+        let a = p.start.at[0];
+        let l = a.active.slots;
+        let b = q.start().active.slots;
+        assert(b[0] == l[0] && b[1] == l[1]);
+        q.selected(fs,clock,trial,guard,neg);
+        let v = w.before_increment();
+        let r = v.active.slots;
+        assert(r[0] == b[0] && r[1] == b[1] && r[11] == b[11]);
+        assert(r[2] == b[2] && r[3] == b[3] && r[4] == b[4] && r[5] == b[5]);
+        let h = caller.heaps.last();
+        let z = tail.exit().heaps.last();
+        let mid = v.heaps.last();
+        assert forall |j:int| l[4].value <= j < z.words().len() implies
+            (#[trigger] mid.words()[j]) == z.words()[j] by { assert(mid.words()[j] == h.words()[j]); }
+        self.clock_output(fs,parent,id,bytes,log,extra,tail,clock,reader,board,inc,d,w);
+        let e = w.next.heaps.last();
+        assert(e.words()[l[7].value as int] == mid.words()[l[7].value as int]);
+        assert(mid.words()[l[2].value as int] == h.words()[l[2].value as int]);
+        assert(mid.words()[l[3].value as int] == h.words()[l[3].value as int]);
+    }
 }
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
