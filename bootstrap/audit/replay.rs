@@ -215,7 +215,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary 5521f0f0cd2f8bd287329ae31845fea493b9c4017d53d80f909b51889869fe06 文本和缓冲区、数值、显式 K5、其余数据步骤分别由已证入口执行。宿主累计计费并翻译诊断。测试可在执行前检查字段和扩表写入。
+    // verus-boundary ad898e213db59a2c0cd143462b8151a36a7be3e4083bbcd67bd4cd685428d92d 文本和缓冲区、数值、显式 K5、其余数据步骤分别由已证入口执行。宿主累计计费并翻译诊断。测试在执行前核对字段、扩表写入及已发布的证明文字。
     fn step(
         &mut self,
         kind: Kind,
@@ -232,8 +232,8 @@ impl Interpreter<'_> {
         }
         #[cfg(test)]
         if let Some((sums, limit)) = self.stats.columns {
-            if !omega64lang_core::front_guard::check_column_destination(
-                kind, stack, prefix, sums, limit, self.heap.buffers().len(),
+            if !omega64lang_core::front_guard::check_column_extension(
+                kind, stack, prefix, sums, limit, &self.heap,
             ) {
                 return Err(format!("invalid table extension by {kind:?}"));
             }
@@ -1097,6 +1097,72 @@ mod call_regressions {
             assert_eq!(wrong.len(),113);
             assert_eq!(wrong.iter().zip(&good).position(|(x,y)| x != y),Some(bad));
             fs[id].code[pc].kind = saved;
+        }
+    }
+
+    #[test]
+    fn table_publication_checks_content_and_protects_the_referenced_bytes() {
+        use omega64lang_core::front_guard::{check_board_suffix,check_column_extension};
+        let build = |src:&str, watch:bool, stop:Option<(u64,usize)>| {
+            let fs = source::parse(src.as_bytes()).unwrap();
+            let find = |name:&str| fs.iter().position(|f| src[f.pos..].starts_with(name)).unwrap();
+            let parent = find("fn sel_column_proofs ");
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = src.as_bytes();
+            let args = vec![literal(42),vm.allocate(&[]).unwrap(),vm.allocate(&[]).unwrap(),
+                                vm.allocate(&[]).unwrap()];
+            let root = ReplayFrame { base: 1, depth: 2, ..ROOT_FRAME };
+            let t = args[1].value;
+            let u = args[2].value;
+            let mut stack = args.clone();
+            vm.call(parent,find("fn sel_column_tables "),root,&mut stack,|e| e).unwrap();
+            let limit = vm.heap.buffers().len();
+            if watch { vm.stats.columns = Some((t,limit)); }
+            for name in ["fn sel_logic_tables ","fn extra_tables "] {
+                stack.clone_from(&args);
+                let r = vm.call(parent,find(name),root,&mut stack,|e| e);
+                if let Err(msg) = r {
+                    let (op,len) = stop.expect(&msg);
+                    assert!(msg.ends_with(&format!("invalid table extension by Op({op})")),"{msg}");
+                    let a = &vm.heap.buffers()[u as usize];
+                    assert_eq!(a.len(),len);
+                    if op == 15 {
+                        assert_eq!(vm.bytes(a[26]).unwrap(),b" ( union01 bad ok )");
+                    }
+                    return;
+                }
+                assert_eq!(stack,[literal(42),literal(0)]);
+            }
+            assert!(stop.is_none());
+            assert_eq!(check_board_suffix(&vm.heap,u),watch);
+            if watch {
+                let a = &vm.heap.buffers()[u as usize];
+                for k in [24,26,28,30,40,41] {
+                    let src = literal(a[k]);
+                    for op in [15,16,17,18,21] {
+                        let mut write = vec![literal(42),src,literal(0)];
+                        if op == 15 { write.push(literal(0)); }
+                        let check = |base| check_column_extension(Kind::Op(op),&write,base,t,limit,&vm.heap);
+                        assert!(!check(1));
+                        assert!(check(2)); // Caller owns the destination word. No store can run.
+                    }
+                    assert!(check_column_extension(Kind::Op(14),&[src,literal(0)],0,t,limit,&vm.heap));
+                }
+                assert!(!check_column_extension(Kind::Op(16),&args,0,u64::MAX,limit,&vm.heap));
+            }
+        };
+        build(COMPILER,true,None);
+        for (old,new,op,len) in [
+            ("form name cat form digits cat",
+             "form name cat family 1 eq i 1 eq meet if form `10` cat else form digits cat end",16,26),
+            ("pairs ` ok` push buf >term","pairs ` ox` push buf >term",16,40),
+            ("term pairs 40 get cat end","term ` ox` cat end",16,41),
+            ("pairs ` ok` push buf >term","pairs 26 get 8 49 put pairs ` ok` push buf >term",15,40),
+        ] {
+            let src = COMPILER.replacen(old,new,1);
+            assert_ne!(src,COMPILER);
+            build(&src,false,None);
+            build(&src,true,Some((op,len)));
         }
     }
 

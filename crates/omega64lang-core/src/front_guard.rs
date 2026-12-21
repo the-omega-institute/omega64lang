@@ -14821,14 +14821,10 @@ fn check_union_word(w:&[u64],j:u64) -> bool {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     requires 16 <= k, div_key(k,true),
-    ensures ok ==> suffix_item(h,u,k),
+    ensures ok ==> u < src < h.words().len() && h.words()[src as int]@ == board_fragment(k),
 ))]
-fn check_suffix_item(h:&crate::buffer_rules::ReplayHeap,u:u64,k:u64) -> bool {
+fn check_fragment(h:&crate::buffer_rules::ReplayHeap,u:u64,k:u64,src:u64) -> bool {
     let rows = h.buffers();
-    if u == 0 || u >= rows.len() as u64 { return false; }
-    let entries = &rows[u as usize];
-    if k >= entries.len() as u64 { return false; }
-    let src = entries[k as usize];
     if src <= u || src >= rows.len() as u64 { return false; }
     let w = &rows[src as usize];
     if k < 40 {
@@ -14858,6 +14854,18 @@ fn check_suffix_item(h:&crate::buffer_rules::ReplayHeap,u:u64,k:u64) -> bool {
     true
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires 16 <= k, div_key(k,true),
+    ensures ok ==> suffix_item(h,u,k),
+))]
+fn check_suffix_item(h:&crate::buffer_rules::ReplayHeap,u:u64,k:u64) -> bool {
+    let rows = h.buffers();
+    if u == 0 || u >= rows.len() as u64 { return false; }
+    let entries = &rows[u as usize];
+    if k >= entries.len() as u64 { return false; }
+    check_fragment(h,u,k,entries[k as usize])
+}
+
 /// The first sixteen entries already follow from ColumnCall::published.
 /// Check only the other entries used by div_board, at extra_tables PC 56.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
@@ -14867,6 +14875,151 @@ pub fn check_board_suffix(h:&crate::buffer_rules::ReplayHeap,u:u64) -> bool {
     check_suffix_item(h,u,24) && check_suffix_item(h,u,26) &&
     check_suffix_item(h,u,28) && check_suffix_item(h,u,30) &&
     check_suffix_item(h,u,40) && check_suffix_item(h,u,41)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Protect the buffer behind a published reference. When a push would
+/// publish this index for the first time, inspect the referenced text.
+spec fn guard_item(h:&ReplayHeap,u:u64,k:u64,kind:Kind,s:Seq<ReplayWord>,base:usize) -> bool {
+    let a = h.words()[u as int]@;
+    let src = a[k as int];
+    let fresh = s.last().value;
+    &&& k < a.len() ==> outside_fields(kind,s,base,src,src+1)
+    &&& k == a.len() && kind == Kind::Op(16) && base+2 <= s.len() &&
+        s[s.len()-2].value == u ==> {
+            &&& u < fresh < h.words().len()
+            &&& h.words()[fresh as int]@ == board_fragment(k)
+        }
+}
+
+spec fn guard_six(h:&ReplayHeap,u:u64,kind:Kind,s:Seq<ReplayWord>,base:usize) -> bool {
+    &&& guard_item(h,u,24,kind,s,base) && guard_item(h,u,26,kind,s,base)
+    &&& guard_item(h,u,28,kind,s,base) && guard_item(h,u,30,kind,s,base)
+    &&& guard_item(h,u,40,kind,s,base) && guard_item(h,u,41,kind,s,base)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires 0 < u < h.words().len(), 16 <= k, div_key(k,true),
+    ensures ok ==> guard_item(h,u,k,kind,s@,base),
+))]
+fn check_publication(h:&crate::buffer_rules::ReplayHeap,u:u64,k:u64,kind:Kind,
+    s:&[ReplayWord],base:usize) -> bool {
+    let a = &h.buffers()[u as usize];
+    if k < a.len() as u64 {
+        let src = a[k as usize];
+        if src >= h.buffers().len() as u64 { return false; }
+        return check_destination(kind,s,base,src,src as usize+1);
+    }
+    if k == a.len() as u64 && matches!(kind,Kind::Op(16)) && s.len() >= 2 &&
+        base <= s.len()-2 && s[s.len()-2].value == u {
+        return check_fragment(h,u,k,s[s.len()-1].value);
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> column_destination(kind,s@,base,sums,limit as nat,h.words().len()),
+        ok ==> sums+1 < h.words().len() && guard_six(h,(sums+1) as u64,kind,s@,base),
+))]
+pub fn check_column_extension(kind:Kind,s:&[ReplayWord],base:usize,sums:u64,limit:usize,
+    h:&crate::buffer_rules::ReplayHeap) -> bool {
+    let n = h.buffers().len();
+    if n < 2 || sums >= (n-1) as u64 ||
+        !check_column_destination(kind,s,base,sums,limit,n) { return false; }
+    let u = sums+1;
+    check_publication(h,u,24,kind,s,base) && check_publication(h,u,26,kind,s,base) &&
+    check_publication(h,u,28,kind,s,base) && check_publication(h,u,30,kind,s,base) &&
+    check_publication(h,u,40,kind,s,base) && check_publication(h,u,41,kind,s,base)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn watched_writes(a:ReplayHeap,log:Seq<ColumnEffect>,u:u64) -> bool {
+    forall |i:int| 0 <= i < log.len() ==> {
+        let e = #[trigger] log[i];
+        guard_six(&extended_heap(a,log,i as nat),u,e.kind,e.stack,e.base)
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn after_publication(h:ReplayHeap,u:u64,k:u64,bytes:Seq<u8>,e:ColumnEffect,t:u64,limit:nat)
+    requires h.valid(), 0 < t, t+1 == u, u < limit <= h.words().len(),
+        16 <= k, div_key(k,true), e.checked(bytes,t,limit,h),
+        guard_item(&h,u,k,e.kind,e.stack,e.base),
+        k < h.words()[u as int]@.len() ==> suffix_item(&h,u,k),
+    ensures k < e.next.words()[u as int]@.len() ==> suffix_item(&e.next,u,k),
+{
+    let a = h.words()[u as int]@;
+    let z = e.next;
+    let b = z.words()[u as int]@;
+    let s = e.stack;
+    if outside_fields(e.kind,s,e.base,0,limit) {
+        keep_transition(e.kind,bytes,&h,&z,e.base,s,e.post,e.fuel,e.left,e.out,0,limit);
+        assert(z.words()[u as int] == h.words()[u as int]);
+    } else {
+        extension_push(e.kind,bytes,h,z,e.base,s,e.post,e.fuel,e.left,e.out);
+        if h != z {
+            let d = s[s.len()-2].value;
+            if d == u {
+                assert(b == a.push(s.last().value));
+                if k == a.len() {
+                    let src = s.last().value;
+                    assert(u < src < h.words().len());
+                    assert(z.words()[src as int] == h.words()[src as int]);
+                    assert(b[k as int] == src);
+                }
+            } else { assert(z.words()[u as int] == h.words()[u as int]); }
+        }
+    }
+    if k < a.len() {
+        let src = a[k as int];
+        assert(outside_fields(e.kind,s,e.base,src,src+1));
+        keep_transition(e.kind,bytes,&h,&z,e.base,s,e.post,e.fuel,e.left,e.out,src,src+1);
+        assert(z.words()[src as int] == h.words()[src as int]);
+        assert(b[k as int] == src);
+    }
+}
+
+proof fn published_item(a:ReplayHeap,bytes:Seq<u8>,t:u64,u:u64,k:u64,log:Seq<ColumnEffect>,n:nat)
+    requires a.valid(), 0 < t && t+2 < a.words().len(), t+1 == u,
+        a.words()[u as int]@.len() == 16, 16 <= k, div_key(k,true),
+        extensions(a,bytes,t,log), watched_writes(a,log,u), n <= log.len(),
+    ensures ({
+        let z = extended_heap(a,log,n);
+        k < z.words()[u as int]@.len() ==> suffix_item(&z,u,k)
+    }),
+    decreases n,
+{
+    if n > 0 {
+        let i = (n-1) as nat;
+        let h = extended_heap(a,log,i);
+        let e = log[i as int];
+        published_item(a,bytes,t,u,k,log,i);
+        keep_columns(a,bytes,t,log,i);
+        assert(e.checked(bytes,t,a.words().len(),h));
+        assert(guard_six(&h,u,e.kind,e.stack,e.base));
+        assert(k == 24 || k == 26 || k == 28 || k == 30 || k == 40 || k == 41);
+        after_publication(h,u,k,bytes,e,t,a.words().len());
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn published_suffix(a:ReplayHeap,bytes:Seq<u8>,t:u64,u:u64,log:Seq<ColumnEffect>)
+    requires a.valid(), 0 < t && t+2 < a.words().len(), t+1 == u,
+        a.words()[u as int]@.len() == 16,
+        extensions(a,bytes,t,log), watched_writes(a,log,u),
+        extended_heap(a,log,log.len()).words()[u as int]@.len() == 42,
+    ensures board_suffix(&extended_heap(a,log,log.len()),u),
+{
+    published_item(a,bytes,t,u,24,log,log.len());
+    published_item(a,bytes,t,u,26,log,log.len());
+    published_item(a,bytes,t,u,28,log,log.len());
+    published_item(a,bytes,t,u,30,log,log.len());
+    published_item(a,bytes,t,u,40,log,log.len());
+    published_item(a,bytes,t,u,41,log,log.len());
+}
 }
 
 #[cfg(verus_keep_ghost)]
@@ -18486,7 +18639,10 @@ impl ColumnCall {
             &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> {
                 &&& board_flags(sel) == expected_clock_keys(x,y)
                 &&& e.words()[s]@ == h.words()[s]@ + cat_words(&z,l[5].value,expected_clock_keys(x,y),21)
-                &&& board_suffix(&tail.start().heaps.last(),l[5].value) ==> {
+                &&& watched_writes(self.next.heaps.last(),log,l[5].value) ==>
+                    board_suffix(&tail.start().heaps.last(),l[5].value)
+                &&& (watched_writes(self.next.heaps.last(),log,l[5].value)
+                    || board_suffix(&tail.start().heaps.last(),l[5].value)) ==> {
                     let proof_bytes = board_text(expected_clock_keys(x,y),21);
                     &&& e.words()[s]@ == h.words()[s]@ + proof_bytes
                     &&& proof_bytes.len() <= 624
@@ -18548,6 +18704,10 @@ impl ColumnCall {
             (#[trigger] mid.words()[j]) == z.words()[j] by { assert(mid.words()[j] == h.words()[j]); }
         self.clock_output(fs,parent,id,bytes,log,extra,tail,clock,reader,board,inc,d,w);
         let e = w.next.heaps.last();
+        if watched_writes(self.next.heaps.last(),log,l[5].value) {
+            self.finish(fs,parent,id,bytes);
+            published_suffix(self.next.heaps.last(),bytes,l[4].value,l[5].value,log);
+        }
         if (l[6].value >= 28 || q.recorded(fs,trial,neg))
             && board_suffix(&tail.start().heaps.last(),l[5].value) {
             self.proof_entries(tail);
