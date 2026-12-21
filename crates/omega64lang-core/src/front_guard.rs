@@ -15446,12 +15446,34 @@ const CLOCK_LAST: [Kind;49] = {
     ]
 };
 
-const LAST_SMALL: [Kind;9] = {
-    use Kind::{Local as L,Op,If,End,Return,Call};
-    use Local::{Get,Push};
+const LAST_PREFIX: [Kind;167] = {
+    use Kind::{Local as L,Op,If,End,Return,Else,Call};
+    use Local::{Get,Push,Set};
     [
         L(Get(0)),L(Push(32768)),Op(11),If(9),L(Get(0)),L(Get(1)),Call(0),
-        Return,End(None),
+        Return,End(None),L(Get(0)),L(Set(2)),L(Get(0)),L(Push(18446744073709551615)),Op(9),
+        L(Set(3)),L(Get(2)),L(Get(3)),L(Push(1)),Op(5),Op(7),L(Set(2)),
+        L(Get(1)),L(Get(1)),L(Push(1)),Op(5),Op(7),L(Set(4)),L(Get(2)),
+        L(Get(4)),L(Push(0)),L(Get(4)),Op(1),Op(8),Op(7),If(38),
+        L(Push(32768)),Return,End(None),L(Get(2)),L(Get(3)),L(Push(2)),Op(5),
+        Op(7),L(Set(2)),L(Get(1)),L(Get(1)),L(Push(2)),Op(5),Op(7),
+        L(Set(4)),L(Get(2)),L(Get(4)),L(Push(0)),L(Get(4)),Op(1),Op(8),
+        Op(7),If(61),L(Push(32768)),Return,End(None),L(Get(2)),L(Get(3)),
+        L(Push(3)),Op(5),Op(7),L(Set(2)),L(Get(1)),L(Get(1)),L(Push(3)),
+        Op(5),Op(7),L(Set(4)),L(Get(2)),L(Get(4)),L(Push(0)),L(Get(4)),
+        Op(1),Op(8),Op(7),If(84),L(Push(32768)),Return,End(None),
+        L(Get(2)),L(Get(3)),L(Push(4)),Op(5),Op(7),L(Set(2)),L(Get(1)),
+        L(Get(1)),L(Push(4)),Op(5),Op(7),L(Set(4)),L(Get(2)),L(Get(4)),
+        L(Push(0)),L(Get(4)),Op(1),Op(8),Op(7),If(107),L(Push(32768)),
+        Return,End(None),L(Get(2)),L(Get(3)),L(Push(5)),Op(5),Op(7),
+        L(Set(2)),L(Get(1)),L(Get(1)),L(Push(5)),Op(5),Op(7),L(Set(4)),
+        L(Get(2)),L(Get(4)),L(Push(0)),L(Get(4)),Op(1),Op(8),Op(7),
+        If(130),L(Push(32768)),Return,End(None),L(Get(2)),L(Get(3)),L(Push(6)),
+        Op(5),Op(7),L(Set(2)),L(Get(1)),L(Get(1)),L(Push(6)),Op(5),
+        Op(7),L(Set(4)),L(Get(2)),L(Get(4)),L(Push(0)),L(Get(4)),Op(1),
+        Op(8),Op(7),If(153),L(Push(32768)),Return,End(None),L(Get(2)),
+        L(Get(3)),L(Push(7)),Op(5),Op(7),L(Push(18446744073709551488)),Op(7),L(Set(2)),
+        L(Get(2)),If(164),Else(167),L(Push(0)),Return,End(None),
     ]
 };
 
@@ -15497,7 +15519,7 @@ spec fn last_code(fs:Seq<Function>,hard:usize) -> bool {
     &&& fs[packed as int].args == 2 && fs[packed as int].slots == 5
     &&& last_block(fs,hard,HARD_LAST@,last)
     &&& last_block(fs,last,CLOCK_LAST@,tail) && fs[last as int].code@[49].kind == Kind::Finish
-    &&& last_block(fs,tail,LAST_SMALL@,packed)
+    &&& last_block(fs,tail,LAST_PREFIX@,packed)
     &&& last_block(fs,packed,CLOCK_PACKED@,0) && fs[packed as int].code@[73].kind == Kind::Finish
 }
 }
@@ -15549,7 +15571,7 @@ fn check_last_code(fs:&[Function],hard:usize) -> bool {
         && fs[packed].args == 2 && fs[packed].slots == 5
         && check_last_block(fs,hard,&HARD_LAST,last)
         && check_last_block(fs,last,&CLOCK_LAST,tail)
-        && check_last_block(fs,tail,&LAST_SMALL,packed)
+        && check_last_block(fs,tail,&LAST_PREFIX,packed)
         && check_last_block(fs,packed,&CLOCK_PACKED,0)
         && matches!(fs[last].code[49].kind,Kind::Finish)
         && matches!(fs[packed].code[73].kind,Kind::Finish)
@@ -28091,10 +28113,8 @@ impl LastCall {
             &&& p.exit().callers == e.callers && p.exit().heaps == e.heaps
             &&& p.exit().resume(fs,z[7]) && self.returned == z[7]
         } else {
-            // The wide zero-run scan beginning at PC 9 remains a separate obligation.
-            let l = z[9].active.slots;
-            self.returned.active.vm.stack.last().value ==
-                if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
+            &&& c.steps(fs,t,9,15)
+            &&& c.near_steps(fs,t,1,self.returned)
         }
     }
 
@@ -28130,6 +28150,8 @@ impl LastCall {
             p.result(fs,h);
             assert(p.exit().callers.last() == z[6].active);
             assert(z[7].active.vm.stack == p.exit().active.vm.stack);
+        } else {
+            c.wide_result(fs,t,self.returned);
         }
     }
 
@@ -28309,6 +28331,382 @@ impl HardLast {
                 assert(pair_seen(a,b,15));
             }
         }
+    }
+}
+
+
+// A trial one with d preceding zeroes can be aligned with any pair
+// of divisor ones d places apart ending no higher than the trial one.
+spec fn near_edges(p:u64,d:u64) -> u64
+    decreases d,
+{
+    if d == 0 {p} else {near_edges(p,(d-1) as u64) & ((p ^ u64::MAX) << d)}
+}
+
+spec fn near_match(edges:u64,b:u64,d:u64) -> bool {
+    let pair = b & (b << d);
+    edges & (pair | 0u64.wrapping_sub(pair)) != 0
+}
+
+spec fn near_found(p:u64,b:u64,d:u64) -> bool
+    decreases d,
+{
+    d != 0 && (near_match(near_edges(p,d),b,d) || near_found(p,b,(d-1) as u64))
+}
+
+spec fn aligned(p:u64,b:u64,d:u64) -> bool
+    decreases d,
+{
+    d != 0 && (near_edges(p,d) & b & (b << d) != 0 || aligned(p,b,(d-1) as u64))
+}
+
+// One right shift removes only the alignment at the current height.
+// A new edge in a lower column cannot be produced by truncation.
+#[verifier::spinoff_prover]
+proof fn near_shift(p:u64,b:u64,d:u64)
+    requires d <= 7,
+    ensures p == 0 ==> near_edges(p,d) == 0 && !near_found(p,b,d),
+        near_edges(p >> 1,d) == (near_edges(p,d) >> 1) & (u64::MAX << d),
+        near_found(p,b,d) == (aligned(p,b,d) || near_found(p >> 1,b,d)),
+    decreases d,
+{
+    if d == 0 {
+        assert(p >> 1 == (p >> 1) & (u64::MAX << 0)) by(bit_vector);
+    } else {
+        let q = p >> 1;
+        let k = (d-1) as u64;
+        near_shift(p,b,k);
+        let prev = near_edges(p,k);
+        let e = near_edges(p,d);
+        let f = near_edges(q,d);
+        if p == 0 {
+            assert(e == 0 && !near_match(e,b,d)) by(bit_vector)
+                requires prev == 0,e == prev & ((p ^ u64::MAX) << d);
+        }
+        assert(f == (e >> 1) & (u64::MAX << d)) by(bit_vector)
+            requires 1 <= d <= 7,k == d-1,q == p >> 1,
+                e == prev & ((p ^ u64::MAX) << d),
+                f == ((prev >> 1) & (u64::MAX << k)) & ((q ^ u64::MAX) << d);
+        assert(near_match(e,b,d) == (e & b & (b << d) != 0 || near_match(f,b,d))) by(bit_vector)
+            requires 1 <= d <= 7,f == (e >> 1) & (u64::MAX << d);
+    }
+}
+
+// A borrow entering a shared one must come from a lower divisor one.
+// Either a gap of at most six witnesses a hit, or seven trial zeroes
+// survive. The converse uses the entire remaining run, not just its tail.
+#[verifier::spinoff_prover]
+proof fn near_column(p:u64,b:u64)
+    ensures aligned(p,b,6) ==> last_hit(p,b),
+        last_hit(p,b) ==> aligned(p,b,6) || near_edges(p,7) != 0,
+{
+    let e1 = p & ((p ^ u64::MAX) << 1);
+    let e2 = e1 & ((p ^ u64::MAX) << 2);
+    let e3 = e2 & ((p ^ u64::MAX) << 3);
+    let e4 = e3 & ((p ^ u64::MAX) << 4);
+    let e5 = e4 & ((p ^ u64::MAX) << 5);
+    let e6 = e5 & ((p ^ u64::MAX) << 6);
+    let e7 = e6 & ((p ^ u64::MAX) << 7);
+    assert(e1 == near_edges(p,1));
+    assert(e2 == near_edges(p,2));
+    assert(e3 == near_edges(p,3));
+    assert(e4 == near_edges(p,4));
+    assert(e5 == near_edges(p,5));
+    assert(e6 == near_edges(p,6));
+    assert(e7 == near_edges(p,7));
+    reveal_with_fuel(aligned,7);
+    let h = aligned(p,b,6);
+    assert(h == (
+            e1 & b & (b << 1) != 0 ||
+            e2 & b & (b << 2) != 0 ||
+            e3 & b & (b << 3) != 0 ||
+            e4 & b & (b << 4) != 0 ||
+            e5 & b & (b << 5) != 0 ||
+            e6 & b & (b << 6) != 0
+    ));
+    assert((h ==> last_hit(p,b)) && (last_hit(p,b) ==> h || e7 != 0)) by(bit_vector)
+        requires
+            e1 == p & ((p ^ u64::MAX) << 1),
+            e2 == e1 & ((p ^ u64::MAX) << 2),
+            e3 == e2 & ((p ^ u64::MAX) << 3),
+            e4 == e3 & ((p ^ u64::MAX) << 4),
+            e5 == e4 & ((p ^ u64::MAX) << 5),
+            e6 == e5 & ((p ^ u64::MAX) << 6),
+            e7 == e6 & ((p ^ u64::MAX) << 7),
+            h == (
+            e1 & b & (b << 1) != 0 ||
+            e2 & b & (b << 2) != 0 ||
+            e3 & b & (b << 3) != 0 ||
+            e4 & b & (b << 4) != 0 ||
+            e5 & b & (b << 5) != 0 ||
+            e6 & b & (b << 6) != 0
+            );
+}
+
+#[verifier::spinoff_prover]
+proof fn near_exact(p:u64,b:u64)
+    ensures near_found(p,b,6) ==> last_tail(p,b),
+        last_tail(p,b) ==> near_found(p,b,6) || near_edges(p,7) != 0,
+    decreases p,
+{
+    last_shift(p,b);
+    near_shift(p,b,6);
+    near_shift(p,b,7);
+    near_column(p,b);
+    let e = near_edges(p,7);
+    assert(e == 0 ==> (e >> 1) & (u64::MAX << 7) == 0) by(bit_vector);
+    if p != 0 {
+        assert(p >> 1 < p) by(bit_vector) requires p > 0;
+        near_exact(p >> 1,b);
+    }
+}
+
+
+// Each of the six copies has its own shift constants and branch target.
+spec fn near_pc(d:u64) -> int {15 + 23*(d as int-1)}
+
+spec fn near_layout(a:int,d:u64) -> bool {
+    use Kind::{Local as L,Op,If,Return};
+    use Local::{Get,Push,Set};
+    let k = LAST_PREFIX@;
+    &&& k[a+0] == L(Get(2))
+    &&& k[a+1] == L(Get(3))
+    &&& k[a+2] == L(Push(d))
+    &&& k[a+3] == Op(5)
+    &&& k[a+4] == Op(7)
+    &&& k[a+5] == L(Set(2))
+    &&& k[a+6] == L(Get(1))
+    &&& k[a+7] == L(Get(1))
+    &&& k[a+8] == L(Push(d))
+    &&& k[a+9] == Op(5)
+    &&& k[a+10] == Op(7)
+    &&& k[a+11] == L(Set(4))
+    &&& k[a+12] == L(Get(2))
+    &&& k[a+13] == L(Get(4))
+    &&& k[a+14] == L(Push(0))
+    &&& k[a+15] == L(Get(4))
+    &&& k[a+16] == Op(1)
+    &&& k[a+17] == Op(8)
+    &&& k[a+18] == Op(7)
+    &&& k[a+19] == If((a+23) as usize)
+    &&& k[a+20] == L(Push(32768))
+    &&& k[a+21] == Return
+}
+
+#[verifier::spinoff_prover]
+proof fn near_layout_exact(d:u64)
+    requires 1 <= d <= 6,
+    ensures near_layout(near_pc(d),d),
+{
+    assert(near_layout(15,1));
+    assert(near_layout(38,2));
+    assert(near_layout(61,3));
+    assert(near_layout(84,4));
+    assert(near_layout(107,5));
+    assert(near_layout(130,6));
+}
+
+impl SumPart {
+    proof fn near_op(self,fs:Seq<Function>,id:usize,p:int)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),9 <= p < 167,
+            self.edge(fs,id,p),self.at[p].active.vm.frame.pc == p,
+            match LAST_PREFIX@[p] {Kind::Call(_) => false,_ => true},
+        ensures self.executed(fs,id,p,LAST_PREFIX@[p]),
+    {
+        self.execute(fs,id,p,LAST_PREFIX@[p]);
+    }
+
+    #[verifier::opaque]
+    spec fn near_visit(self,fs:Seq<Function>,id:usize,d:u64) -> bool {
+        let a = near_pc(d);
+        &&& self.at.len() > a+23
+        &&& self.steps(fs,id,a,a+19) && self.trial_start_if(fs,id,a+19,a+23)
+        &&& self.trial_start_taken(a+19) ==> self.steps(fs,id,a+20,a+21)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn near_one(self,fs:Seq<Function>,id:usize,d:u64)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),1 <= d <= 6,
+            self.near_visit(fs,id,d),self.at[near_pc(d)].active.vm.frame.pc == near_pc(d),
+            self.at[near_pc(d)].active.slots.len() == 10,
+        ensures ({
+            let a = near_pc(d);
+            let l = self.at[a].active.slots;
+            let e = l[2].value & (l[3].value << d);
+            let v = self.at[a+23].active;
+            &&& self.trial_start_taken(a+19) == near_match(e,l[1].value,d)
+            &&& if self.trial_start_taken(a+19) {
+                &&& self.at[a+21].active.vm.stack.last().value == 32768
+                &&& self.at[a+21].active.vm.frame.pc == a+21
+            } else {
+                &&& v.vm.frame.pc == a+23 && v.slots.len() == 10
+                &&& v.slots[0] == l[0] && v.slots[1] == l[1]
+                &&& v.slots[2].value == e && v.slots[3] == l[3]
+            }
+        }),
+    {
+        reveal(SumPart::near_visit);
+        near_layout_exact(d);
+        let a = near_pc(d);
+        let c = self;
+        let code = fs[id as int].code@;
+        c.near_op(fs,id,a+0);
+        c.near_op(fs,id,a+1);
+        c.near_op(fs,id,a+2);
+        c.near_op(fs,id,a+3);
+        c.near_op(fs,id,a+4);
+        c.near_op(fs,id,a+5);
+        c.near_op(fs,id,a+6);
+        c.near_op(fs,id,a+7);
+        c.near_op(fs,id,a+8);
+        c.near_op(fs,id,a+9);
+        c.near_op(fs,id,a+10);
+        c.near_op(fs,id,a+11);
+        c.near_op(fs,id,a+12);
+        c.near_op(fs,id,a+13);
+        c.near_op(fs,id,a+14);
+        c.near_op(fs,id,a+15);
+        c.near_op(fs,id,a+16);
+        c.near_op(fs,id,a+17);
+        c.near_op(fs,id,a+18);
+        assert(code[a+19].kind == Kind::If((a+23) as usize));
+        if c.trial_start_taken(a+19) { c.near_op(fs,id,a+20); }
+    }
+}
+
+proof fn near_monotone(p:u64,b:u64,d:u64)
+    requires 1 <= d <= 6,near_found(p,b,d),
+    ensures near_found(p,b,6),
+    decreases 6-d,
+{
+    if d < 6 {near_monotone(p,b,(d+1) as u64);}
+}
+
+impl SumPart {
+    // d=7 is the transition to the sparse scan. Only the nonempty
+    // continuation still needs a separate result proof from PC 167.
+    #[verifier::opaque]
+    spec fn near_steps(self,fs:Seq<Function>,id:usize,d:u64,end:RowPoint) -> bool
+        decreases 7-d,
+    {
+        let a = near_pc(d);
+        let z = self.at;
+        &&& z.len() > 167
+        &&& if d < 7 {
+            &&& self.near_visit(fs,id,d)
+            &&& if self.trial_start_taken(a+19) {end == z[a+21]}
+                else {self.near_steps(fs,id,(d+1) as u64,end)}
+        } else {
+            &&& self.steps(fs,id,153,162) && self.trial_start_if(fs,id,162,164)
+            &&& if self.trial_start_taken(162) {
+                let l = z[167].active.slots;
+                &&& string_dispatch(fs,id,z[163],z[167])
+                &&& end.active.vm.stack.last().value ==
+                    if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
+            } else {self.steps(fs,id,164,165) && end == z[165]}
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn near_end(self,fs:Seq<Function>,id:usize,end:RowPoint)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),self.near_steps(fs,id,7,end),
+            self.at[153].active.vm.frame.pc == 153,self.at[153].active.slots.len() == 10,
+            ({
+                let l = self.at[153].active.slots;
+                &&& l[2].value == near_edges(l[0].value,6)
+                &&& l[3].value == l[0].value ^ u64::MAX
+                &&& !near_found(l[0].value,l[1].value,6)
+            }),
+        ensures ({
+            let l = self.at[153].active.slots;
+            end.active.vm.stack.last().value ==
+                if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
+        }),
+    {
+        reveal(SumPart::near_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        let l = c.at[153].active.slots;
+        let p = l[0].value;
+        let b = l[1].value;
+        c.near_op(fs,id,153);
+        c.near_op(fs,id,154);
+        c.near_op(fs,id,155);
+        c.near_op(fs,id,156);
+        c.near_op(fs,id,157);
+        c.near_op(fs,id,158);
+        c.near_op(fs,id,159);
+        c.near_op(fs,id,160);
+        c.near_op(fs,id,161);
+        assert(code[162].kind == Kind::If(164));
+        let x = l[2].value;
+        assert(x & ((p ^ u64::MAX) << 7) & 18446744073709551488u64
+            == x & ((p ^ u64::MAX) << 7)) by(bit_vector);
+        assert(c.trial_start_taken(162) == (near_edges(p,7) != 0));
+        if c.trial_start_taken(162) {
+            assert(code[163].kind == Kind::Else(167));
+            assert(c.at[167].active.vm.frame.pc == 167);
+            assert(c.at[167].active.slots[2].value == near_edges(p,7));
+        } else {
+            c.near_op(fs,id,164);
+            near_exact(p,b);
+            assert(!last_tail(p,b));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn near_result(self,fs:Seq<Function>,id:usize,d:u64,end:RowPoint)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),1 <= d <= 7,
+            self.near_steps(fs,id,d,end),self.at[near_pc(d)].active.vm.frame.pc == near_pc(d),
+            self.at[near_pc(d)].active.slots.len() == 10,
+            ({
+                let l = self.at[near_pc(d)].active.slots;
+                &&& l[2].value == near_edges(l[0].value,(d-1) as u64)
+                &&& l[3].value == l[0].value ^ u64::MAX
+                &&& !near_found(l[0].value,l[1].value,(d-1) as u64)
+            }),
+        ensures ({
+            let l = self.at[near_pc(d)].active.slots;
+            end.active.vm.stack.last().value ==
+                if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
+        }),
+        decreases 7-d,
+    {
+        if d == 7 {self.near_end(fs,id,end);return;}
+        reveal(SumPart::near_steps);
+        let a = near_pc(d);
+        let l = self.at[a].active.slots;
+        let p = l[0].value;
+        let b = l[1].value;
+        self.near_one(fs,id,d);
+        assert(self.trial_start_taken(a+19) == near_found(p,b,d));
+        if self.trial_start_taken(a+19) {
+            near_monotone(p,b,d);
+            near_exact(p,b);
+        } else {
+            self.near_result(fs,id,(d+1) as u64,end);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn wide_result(self,fs:Seq<Function>,id:usize,end:RowPoint)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
+            self.steps(fs,id,9,15),self.near_steps(fs,id,1,end),
+            self.at[9].active.vm.frame.pc == 9,self.at[9].active.slots.len() == 10,
+        ensures ({
+            let l = self.at[9].active.slots;
+            end.active.vm.stack.last().value ==
+                if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
+        }),
+    {
+        let c = self;
+        c.near_op(fs,id,9);
+        c.near_op(fs,id,10);
+        c.near_op(fs,id,11);
+        c.near_op(fs,id,12);
+        c.near_op(fs,id,13);
+        c.near_op(fs,id,14);
+        self.near_result(fs,id,1,end);
     }
 }
 
