@@ -27943,7 +27943,7 @@ spec fn stable(l:Seq<ReplayWord>,m:Seq<ReplayWord>) -> bool {
 
 impl SumPart {
     #[verifier::opaque]
-    spec fn reduce_steps(self,fs:Seq<Function>,id:usize,end:RowPoint,last:bool) -> bool {
+    spec fn general_reduce_steps(self,fs:Seq<Function>,id:usize,end:RowPoint,last:bool) -> bool {
         let z = self.at;
         &&& z.len() > 107 && string_dispatch(fs,id,z[74],z[75])
         &&& self.steps(fs,id,75,78) && self.trial_start_if(fs,id,78,81)
@@ -28018,9 +28018,9 @@ impl SumPart {
     }
 
     #[verifier::spinoff_prover]
-    proof fn reduce_visit(self,fs:Seq<Function>,id:usize,end:RowPoint,last:bool)
+    proof fn general_reduce_visit(self,fs:Seq<Function>,id:usize,end:RowPoint,last:bool)
         requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),
-            self.reduce_steps(fs,id,end,last),self.at[74].active.vm.frame.pc == 74,
+            self.general_reduce_steps(fs,id,end,last),self.at[74].active.vm.frame.pc == 74,
             self.at[74].active.slots.len() == 16,
         ensures ({
             let l = self.at[74].active.slots;
@@ -28034,7 +28034,7 @@ impl SumPart {
             }
         }),
     {
-        reveal(SumPart::reduce_steps);
+        reveal(SumPart::general_reduce_steps);
         let c = self;
         let code = fs[id as int].code@;
         assert(code[74].kind == Kind::Loop);
@@ -28059,7 +28059,7 @@ impl GeneralPrefix {
         &&& forall |i:int| 0 <= i < self.visits.len() ==> {
             let last = i+1 == self.visits.len();
             let end = if last {self.code.at[108]} else {self.visits[i+1].at[74]};
-            (#[trigger] self.visits[i]).reduce_steps(fs,id,end,last)
+            (#[trigger] self.visits[i]).general_reduce_steps(fs,id,end,last)
         }
     }
 
@@ -28099,7 +28099,7 @@ impl GeneralPrefix {
         let b = l[2].value;
         let twice = l[3].value;
         let k = (i+1) as u64;
-        self.visits[i].reduce_visit(fs,id,end,last);
+        self.visits[i].general_reduce_visit(fs,id,end,last);
         if last {return;}
         let m = end.active.slots;
         assert(k < 63 && (a >> k) >> 1 == a >> ((k+1) as u64)) by(bit_vector)
