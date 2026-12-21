@@ -12795,7 +12795,7 @@ impl SumLoop {
         let a = self.at(0);
         let b = self.at(k as int);
         let p = if pad {123int} else {58int};
-        &&& sum_start(b,id,p) && sum_frame(a,b,p,if pad {25*k} else {122*k})
+        &&& sum_start(b,id,p) && sum_frame(a,b,p,if pad {25int*k} else {122int*k})
         &&& b.active.slots[3].value == k
         &&& forall |j:int| 0 <= j < (if pad {5int} else {3int}) && j != 3
             ==> #[trigger] b.active.slots[j] == a.active.slots[j]
@@ -12887,7 +12887,7 @@ impl SumLoop {
             let h = a.heaps.last();
             let z = self.at(k as int).heaps.last();
             &&& h.edited(&z,a.active.slots[4].value as usize,padding(k))
-            &&& h.grew(&z,36*k)
+            &&& h.grew(&z,36int*k)
         }),
         decreases k,
     {
