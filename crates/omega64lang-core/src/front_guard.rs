@@ -18756,10 +18756,10 @@ impl FinalScan {
                 } else if count < 4 && b == b & 0u64.wrapping_sub(b) {
                     exists |t:SlotsPowerTrace| #[trigger] t.steps(r,fs,slots,neg)
                 } else if r.late(count,j) {
-                    exists |t:SlotsLateTrace| #[trigger] t.steps(r,fs,slots,neg) && t.code.short_remaining(r,fs,slots,neg,used,slot)
+                    exists |t:SlotsLateTrace| #[trigger] t.steps(r,fs,slots,neg) && t.code.short_remaining(r,fs,slots,neg,used)
                 } else if count < 4 {
                     exists |t:SlotsEarlyTrace| #[trigger] t.steps(r,fs,slots,neg,used)
-                        && t.code.short_remaining(r,fs,slots,neg,used,slot)
+                        && t.code.short_remaining(r,fs,slots,neg,used)
                 } else { r.prefix_contract(slot,count) }
             },
         ensures ({
@@ -18806,7 +18806,7 @@ impl FinalScan {
                     assert(scan.rounds.len() == 3 && j == 2);
                 } else if count < 4 {
                     let t = choose |t:SlotsEarlyTrace| #[trigger] t.steps(r,fs,slots,neg,used)
-                        && t.code.short_remaining(r,fs,slots,neg,used,slot);
+                        && t.code.short_remaining(r,fs,slots,neg,used);
                     assert(scan.rounds.len() <= count);
                     assert(r.entered.active.slots[3].value < 2);
                     assert(r.steps(fs,id,slots,hard));
@@ -21442,15 +21442,15 @@ impl SumPart {
     }
 
     pub closed spec fn short_remaining(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,
-        used:usize,slot:u64) -> bool {
+        used:usize) -> bool {
         !self.trial_start_taken(327) ==> exists |t:SlotsOnesTrace| #[trigger] t.steps(r,fs,id,neg,used)
-            && t.code.at[331] == self.at[331] && t.remaining(r,fs,id,neg,slot)
+            && t.code.at[331] == self.at[331] && t.remaining(r,fs,id,neg)
     }
 
     #[verifier::spinoff_prover]
     proof fn short_return(self,r:TrialDispatch,fs:Seq<Function>,slots:usize,neg:usize,used:usize,slot:u64)
         requires slots_ones_code(fs,slots,neg,used),self.short_return_steps(r,fs,slots),
-            self.short_remaining(r,fs,slots,neg,used,slot),8 <= slot < 16,
+            self.short_remaining(r,fs,slots,neg,used),8 <= slot < 16,
             short_ready(self.at[322].active.slots,slot),
             self.at[322].active.vm.frame.pc == 322,self.at[322].active.slots.len() == 19,
         ensures ({
@@ -21477,7 +21477,7 @@ impl SumPart {
             assert(z[331].active.slots == z[322].active.slots);
             assert(z[331].active.vm.frame.pc == 331);
             let t = choose |t:SlotsOnesTrace| #[trigger] t.steps(r,fs,slots,neg,used)
-                && t.code.at[331] == z[331] && t.remaining(r,fs,slots,neg,slot);
+                && t.code.at[331] == z[331] && t.remaining(r,fs,slots,neg);
             t.result(r,fs,slots,neg,used,slot);
         }
     }
@@ -21590,7 +21590,7 @@ impl SlotsLateTrace {
 
     #[verifier::spinoff_prover]
     proof fn result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize,hard:usize,used:usize,slot:u64)
-        requires slots_ones_code(fs,slots,neg,used),self.steps(r,fs,slots,neg),self.code.short_remaining(r,fs,slots,neg,used,slot),
+        requires slots_ones_code(fs,slots,neg,used),self.steps(r,fs,slots,neg),self.code.short_remaining(r,fs,slots,neg,used),
             trial_dispatch_code(fs,id,slots,hard),r.steps(fs,id,slots,hard),
             r.start().active.vm.frame.pc == 138,r.start().active.slots.len() == 14,
             r.start().active.slots[2].value == 3,r.entered.active.slots[3].value == 2,
@@ -21648,7 +21648,7 @@ impl ProperScan {
             self.rounds[2].late(3,2),
             forall |i:int| 0 <= i < 3 ==> #[trigger] self.aligned(i,slots,hard,3),
             exists |t:SlotsLateTrace| #[trigger] t.steps(self.rounds[2],fs,slots,neg)
-                && t.code.short_remaining(self.rounds[2],fs,slots,neg,used,slot),
+                && t.code.short_remaining(self.rounds[2],fs,slots,neg,used),
         ensures ({
             let l = self.start().active.slots;
             let r = self.rounds[2];
@@ -21678,7 +21678,7 @@ impl ProperScan {
         assert(a%b == 0);
         assert(slot_set(late_bits(b),8)) by(bit_vector);
         late_preset(x,y,a,b,8);
-        let t = choose |t:SlotsLateTrace| #[trigger] t.steps(r,fs,slots,neg) && t.code.short_remaining(r,fs,slots,neg,used,slot);
+        let t = choose |t:SlotsLateTrace| #[trigger] t.steps(r,fs,slots,neg) && t.code.short_remaining(r,fs,slots,neg,used);
         assert(r.steps(fs,id,slots,hard));
         t.result(r,fs,id,slots,neg,hard,used,slot);
         if slot_set(late_bits(b),slot) {
@@ -22070,7 +22070,7 @@ impl SlotsEarlyTrace {
     proof fn result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize,
         hard:usize,used:usize,slot:u64)
         requires slots_ones_code(fs,slots,neg,used),self.steps(r,fs,slots,neg,used),
-            self.code.short_remaining(r,fs,slots,neg,used,slot),trial_dispatch_code(fs,id,slots,hard),
+            self.code.short_remaining(r,fs,slots,neg,used),trial_dispatch_code(fs,id,slots,hard),
             r.steps(fs,id,slots,hard),r.start().active.vm.frame.pc == 138,r.start().active.slots.len() == 14,
             r.start().active.slots[2].value < 4,r.entered.active.slots[3].value < 2,8 <= slot < 16,
             ({
@@ -22500,15 +22500,15 @@ impl SlotsOnesTrace {
         assert(fs[id as int].code@[389].kind == Kind::Local(Local::Get(0)));
     }
 
-    pub closed spec fn remaining(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,slot:u64) -> bool {
+    pub closed spec fn remaining(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize) -> bool {
         self.past_band() && self.probe_more() ==> exists |t:SingleScan| #[trigger] t.steps(fs,id,neg,r)
-            && t.code.at[805] == self.code.at[805] && t.pending(r,slot)
+            && t.code.at[805] == self.code.at[805]
     }
 
     #[verifier::spinoff_prover]
     proof fn result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize,slot:u64)
         requires slots_ones_code(fs,id,neg,used),self.steps(r,fs,id,neg,used),
-            self.remaining(r,fs,id,neg,slot),8 <= slot < 16,
+            self.remaining(r,fs,id,neg),8 <= slot < 16,
             self.code.at[331].active.vm.frame.pc == 331,self.code.at[331].active.slots.len() == 19,
             ({
                 let l = self.code.at[331].active.slots;
@@ -23177,7 +23177,7 @@ impl SlotsOnesTrace {
     proof fn shifted_result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize,slot:u64)
         requires slots_ones_code(fs,id,neg,used),self.shifted_steps(r,fs,id,neg),
             self.code.at[392].active.vm.frame.pc == 392,self.code.at[392].active.slots.len() == 19,
-            !self.code.trial_start_taken(346),self.remaining(r,fs,id,neg,slot),8 <= slot < 16,
+            !self.code.trial_start_taken(346),self.remaining(r,fs,id,neg),8 <= slot < 16,
             self.scans_more() ==> self.top_steps(r,fs,id,neg),
             self.scans_more() && !self.direct() ==> self.band_steps(r,fs,id,neg),
             self.past_band() ==> self.probe_steps(r,fs,id,neg),
@@ -23784,10 +23784,10 @@ impl SlotsOnesTrace {
         requires slots_top_code(fs,id,neg),neg_code(fs,neg),self.top_steps(r,fs,id,neg),
             self.code.at[501].active.vm.frame.pc == 501,self.code.at[501].active.slots.len() == 19,
             short_ready(self.code.at[501].active.slots,slot),8 <= slot < 16,
-            slots_single_code(fs,id,neg),accum_code(fs,id,neg),
+            slots_single_code(fs,id,neg),accum_code(fs,id,neg),mixed_code(fs,id,neg),
             slots_band_code(fs,id,neg),!self.direct() ==> self.band_steps(r,fs,id,neg),
             slots_probe_code(fs,id,neg),self.past_band() ==> self.probe_steps(r,fs,id,neg),
-            self.remaining(r,fs,id,neg,slot),!self.code.trial_start_taken(346),self.scans_more(),
+            self.remaining(r,fs,id,neg),!self.code.trial_start_taken(346),self.scans_more(),
         ensures ({
             let l = self.code.at[501].active.slots;
             slot_set(r.exit.active.vm.stack.last().value,slot) ==
@@ -24460,8 +24460,8 @@ impl SlotsOnesTrace {
             self.code.at[540].active.vm.frame.pc == 540,self.code.at[540].active.slots.len() == 19,
             short_ready(self.code.at[540].active.slots,slot),8 <= slot < 16,
             normal_stop(self.code.at[540].active.slots),slots_single_code(fs,id,neg),
-            accum_code(fs,id,neg),slots_top_code(fs,id,neg),
-            self.remaining(r,fs,id,neg,slot),!self.code.trial_start_taken(346),self.scans_more(),!self.direct(),
+            mixed_code(fs,id,neg),accum_code(fs,id,neg),slots_top_code(fs,id,neg),
+            self.remaining(r,fs,id,neg),!self.code.trial_start_taken(346),self.scans_more(),!self.direct(),
             slots_probe_code(fs,id,neg),self.past_band() ==> self.probe_steps(r,fs,id,neg),
         ensures ({
             let l = self.code.at[540].active.slots;
@@ -25229,8 +25229,8 @@ impl SlotsOnesTrace {
             self.code.at[644].active.vm.frame.pc == 644,self.code.at[644].active.slots.len() == 19,
             short_ready(self.code.at[644].active.slots,slot),8 <= slot < 16,
             normal_stop(self.code.at[644].active.slots),slots_single_code(fs,id,neg),
-            accum_code(fs,id,neg),slots_top_code(fs,id,neg),
-            self.remaining(r,fs,id,neg,slot),self.past_band(),
+            mixed_code(fs,id,neg),accum_code(fs,id,neg),slots_top_code(fs,id,neg),
+            self.remaining(r,fs,id,neg),self.past_band(),
         ensures ({
             let l = self.code.at[644].active.slots;
             slot_set(r.exit.active.vm.stack.last().value,slot) ==
@@ -25317,6 +25317,7 @@ pub struct SingleScan {
     pub code: SumPart,
     pub few: NegCall,
     pub easy: NegCall,
+    pub mixed: MixedScan,
     pub ones: SumPart,
     pub tail: ClockTailTrace,
     pub digit: NegCall,
@@ -26355,25 +26356,16 @@ impl SingleScan {
         &&& if c.trial_start_taken(811) {
             &&& self.loop_steps(fs,id,r)
             &&& !self.hit ==> z[974] == self.after && self.finish_steps(fs,id,neg,r)
-        } else {self.many_steps(fs,id,neg,r)}
-    }
-
-    // Only an incomplete easy mask can enter the mixed scan.
-    spec fn pending(self,r:TrialDispatch,slot:u64) -> bool {
-        let c = self.code;
-        let out = r.exit.active.vm.stack.last().value;
-        if !c.trial_start_taken(811) && c.trial_start_taken(915) {
-            let v = c.at[916].active;
-            let l = v.slots;
-            v.vm.frame.pc == 916 && l.len() == 19 && probe_ready(l,slot) && l[0].value & 20224u64 != 20224u64 ==>
-                slot_set(out,slot) == (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
-        } else {true}
+        } else {
+            &&& self.many_steps(fs,id,neg,r)
+            &&& c.trial_start_taken(915) ==> self.mixed_steps(fs,id,neg,r)
+        }
     }
 
     #[verifier::spinoff_prover]
     proof fn result(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch,slot:u64)
         requires slots_single_code(fs,id,neg),neg_code(fs,neg),self.steps(fs,id,neg,r),
-            self.pending(r,slot),8 <= slot < 16,accum_code(fs,id,neg),slots_top_code(fs,id,neg),
+            mixed_code(fs,id,neg),8 <= slot < 16,accum_code(fs,id,neg),slots_top_code(fs,id,neg),
             self.code.at[805].active.vm.frame.pc == 805,self.code.at[805].active.slots.len() == 19,
             probe_ready(self.code.at[805].active.slots,slot),
         ensures ({
@@ -26393,7 +26385,9 @@ impl SingleScan {
         self.divisor_mask(fs,id,neg);
         if !c.trial_start_taken(811) {
             self.many_route(fs,id,neg,r);
-            if !c.trial_start_taken(915) {
+            if c.trial_start_taken(915) {
+                self.mixed_call(fs,id,neg,r,slot);
+            } else {
                 self.many_result(fs,id,neg,r,slot);
             }
             return;
@@ -26430,8 +26424,8 @@ impl SingleScan {
 impl SlotsOnesTrace {
     proof fn scan_result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,slot:u64)
         requires slots_single_code(fs,id,neg),neg_code(fs,neg),8 <= slot < 16,
-            self.remaining(r,fs,id,neg,slot),self.past_band(),self.probe_more(),
-            accum_code(fs,id,neg),slots_top_code(fs,id,neg),
+            self.remaining(r,fs,id,neg),self.past_band(),self.probe_more(),
+            mixed_code(fs,id,neg),accum_code(fs,id,neg),slots_top_code(fs,id,neg),
             self.code.at[805].active.vm.frame.pc == 805,self.code.at[805].active.slots.len() == 19,
             probe_ready(self.code.at[805].active.slots,slot),
         ensures ({
@@ -26441,7 +26435,7 @@ impl SlotsOnesTrace {
         }),
     {
         let t = choose |t:SingleScan| #[trigger] t.steps(fs,id,neg,r)
-            && t.code.at[805] == self.code.at[805] && t.pending(r,slot);
+            && t.code.at[805] == self.code.at[805];
         t.result(fs,id,neg,r,slot);
     }
 }
@@ -27142,6 +27136,259 @@ impl MixedScan {
     }
 }
 
+
+impl MixedScan {
+    #[verifier::opaque]
+    spec fn split_steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let c = self.code;
+        let t = mixed_id(fs,id);
+        &&& c.steps(fs,t,70,74)
+        &&& c.steps(fs,t,74,79) && c.ones_flag_steps(fs,t,79)
+        &&& c.steps(fs,t,85,88) && c.ones_flag_steps(fs,t,88)
+        &&& c.steps(fs,t,94,99) && c.ones_flag_steps(fs,t,99)
+        &&& c.steps(fs,t,105,108) && c.ones_flag_steps(fs,t,108)
+        &&& c.steps(fs,t,114,119) && c.ones_flag_steps(fs,t,119)
+        &&& c.steps(fs,t,125,128) && c.ones_flag_steps(fs,t,128)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn split_pair(self,fs:Seq<Function>,id:usize,neg:usize,i:int,lo:u64,hi:u64)
+        requires mixed_code(fs,id,neg),self.split_steps(fs,id),
+            (i == 0 && lo == 256 && hi == 2048) || (i == 1 && lo == 8192 && hi == 16384)
+                || (i == 2 && lo == 4096 && hi == 32768),
+            self.code.at[74+20*i].active.vm.frame.pc == 74+20*i,self.code.at[74+20*i].active.slots.len() == 13,
+        ensures ({
+            let v = self.code.at[74+20*i].active;
+            let l = v.slots;
+            let w = self.code.at[94+20*i].active;
+            &&& w.vm.frame.pc == 94+20*i && w.vm.stack == v.vm.stack
+            &&& w.slots == l.update(0,w.slots[0])
+            &&& w.slots[0].value == mixed_pair(l[0].value,l[2].value,l[10+i].value,lo,hi)
+        }),
+    {
+        reveal(MixedScan::split_steps);
+        let p = 74+20*i;
+        let c = self.code;
+        let z = c.at;
+        let s = z[p].active.vm.stack;
+        assert(c.steps(fs,mixed_id(fs,id),p,p+5));
+        c.mix_op(fs,id,neg,p);
+        c.mix_op(fs,id,neg,p+1);
+        c.mix_op(fs,id,neg,p+2);
+        c.mix_op(fs,id,neg,p+3);
+        c.mix_op(fs,id,neg,p+4);
+        assert(CLOCK_MIXED@[p] == Kind::Local(Local::Get((10+i) as usize)));
+        c.mix_flag(fs,id,neg,p+5,lo);
+        assert(ext_equal(z[p+11].active.vm.stack,s));
+        c.mix_op(fs,id,neg,p+11);
+        c.mix_op(fs,id,neg,p+12);
+        c.mix_op(fs,id,neg,p+13);
+        assert(CLOCK_MIXED@[p+11] == Kind::Local(Local::Get((10+i) as usize)));
+        c.mix_flag(fs,id,neg,p+14,hi);
+        let w = z[p+20].active;
+        assert(ext_equal(w.vm.stack,s));
+        assert(ext_equal(w.slots,z[p].active.slots.update(0,w.slots[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn split(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires mixed_code(fs,id,neg),self.split_steps(fs,id),
+            self.code.at[70].active.vm.frame.pc == 70,self.code.at[70].active.slots.len() == 13,
+        ensures ({
+            let l = self.code.at[70].active.slots;
+            let w = self.code.at[134].active;
+            &&& w.vm.frame.pc == 134 && w.slots == l.update(0,w.slots[0]).update(10,w.slots[10])
+            &&& w.slots[3] == l[3] && w.slots[0].value == mixed_state(l)
+        }),
+    {
+        reveal(MixedScan::split_steps);
+        let c = self.code;
+        c.mix_op(fs,id,neg,70);
+        c.mix_op(fs,id,neg,71);
+        c.mix_op(fs,id,neg,72);
+        c.mix_op(fs,id,neg,73);
+        self.split_pair(fs,id,neg,0,256,2048);
+        self.split_pair(fs,id,neg,1,8192,16384);
+        self.split_pair(fs,id,neg,2,4096,32768);
+        let m = c.at[134].active.slots;
+        assert(ext_equal(m,c.at[70].active.slots.update(0,m[0]).update(10,m[10])));
+    }
+}
+
+
+impl MixedScan {
+    spec fn exit(self) -> RowPoint {
+        self.code.at[if self.code.trial_start_taken(135) {141int} else {144int}]
+    }
+
+    #[verifier::opaque]
+    spec fn return_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let t = mixed_id(fs,id);
+        let z = c.at;
+        let h = tail_id(fs,id);
+        let y = self.tail.code.at;
+        &&& z.len() == 145 && c.steps(fs,t,134,135) && c.trial_start_if(fs,t,135,143)
+        &&& if c.trial_start_taken(135) {
+            &&& c.steps(fs,t,136,140) && z[140].call(fs,y[0]) && y[0].active.id == h
+            &&& self.tail.steps(fs,h,neg) && y[63].active.id == h
+            &&& y[63].callers == y[0].callers && y[63].heaps == y[0].heaps
+            &&& y[63].resume(fs,z[141])
+        } else { c.steps(fs,t,143,144) }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn finish(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires mixed_code(fs,id,neg),slots_top_code(fs,id,neg),neg_code(fs,neg),
+            self.return_steps(fs,id,neg),self.code.at[134].active.vm.frame.pc == 134,
+            self.code.at[134].active.slots.len() == 13,
+        ensures ({
+            let l = self.code.at[134].active.slots;
+            let s = l[0].value;
+            let w = self.exit().active;
+            &&& w.vm.frame.pc == if l[6].value != 0 {141int} else {144int}
+            &&& w.vm.stack.last().value == if l[6].value != 0 {
+                tail_word(s,l[1].value,l[6].value,l[3].value)
+            } else {s}
+        }),
+    {
+        reveal(MixedScan::return_steps);
+        let c = self.code;
+        let t = mixed_id(fs,id);
+        let z = c.at;
+        let l = z[134].active.slots;
+        c.mix_op(fs,id,neg,134);
+        assert(fs[t as int].code@[135].kind == Kind::If(143));
+        if c.trial_start_taken(135) {
+            let h = tail_id(fs,id);
+            let y = self.tail.code.at;
+            c.mix_op(fs,id,neg,136);
+            c.mix_op(fs,id,neg,137);
+            c.mix_op(fs,id,neg,138);
+            c.mix_op(fs,id,neg,139);
+            assert(fs[t as int].code@[140].kind == Kind::Call(h));
+            let e = y[0].active.slots;
+            assert(e[0] == l[0] && e[1] == l[1] && e[2] == l[6] && e[3] == l[3]);
+            self.tail.result(fs,h,neg);
+            assert(y[63].callers.last() == z[140].active);
+            assert(z[141].active.vm.stack == y[63].active.vm.stack);
+        } else {
+            c.mix_op(fs,id,neg,143);
+        }
+    }
+
+    spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        self.head_steps(fs,id,neg) && self.loop_steps(fs,id)
+            && self.split_steps(fs,id) && self.return_steps(fs,id,neg)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn result(self,fs:Seq<Function>,id:usize,neg:usize,slot:u64,l:Seq<ReplayWord>)
+        requires mixed_code(fs,id,neg),slots_top_code(fs,id,neg),neg_code(fs,neg),
+            self.steps(fs,id,neg),8 <= slot < 16,l.len() == 19,probe_ready(l,slot),
+            l[0].value & 20224u64 != 20224u64,({
+                let v = self.code.at[0].active;
+                let m = v.slots;
+                &&& v.vm.frame.pc == 0 && m.len() == 13
+                &&& m[0] == l[0] && m[1] == l[1] && m[2] == l[2] && m[3] == l[13]
+                &&& m[4] == l[17] && m[5] == l[5] && m[6] == l[14]
+                &&& m[11].value == 0 && m[12].value == 0
+            }),
+        ensures slot_set(self.exit().active.vm.stack.last().value,slot)
+            == (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot)),
+    {
+        reveal(MixedScan::loop_steps);
+        let z = self.code.at;
+        let s = l[0].value;
+        let a = l[1].value;
+        let b = l[2].value;
+        let stop = l[17].value;
+        self.head(fs,id,neg);
+        let start = z[30].active.slots;
+        let h = mixed_head(s,a >> 1,b);
+        mixed_head_exact(s,a,b,slot);
+        assert(mixed_bits(h,b,u64::MAX,0,0) == h) by(bit_vector);
+        assert(mixed_state(start) == h);
+        single_needed(l,slot);
+        self.suffix(fs,id,neg,0,1,slot);
+        self.split(fs,id,neg);
+        let m = z[134].active.slots;
+        let v = m[0].value;
+        assert(slot_set(v,slot) == (slot_set(h,slot)
+            || (slot != 9 && slot != 10 && scan_target(a,b,stop,1,slot))));
+        if scan_target(a,b,stop,1,slot) {
+            let k = choose |k:u64| 1 <= k < 64 && stop <= a >> k && #[trigger] trial_seen(a,b,k,slot);
+            assert(pair_seen(a,b,slot));
+        }
+        assert(scan_target(a,b,stop,1,slot) ==> slot_set(v,slot));
+        self.finish(fs,id,neg);
+        if l[14].value != 0 {
+            assert(l[14].value == stop);
+            scanned_tail(v,a,b,stop,m[3].value,slot);
+        }
+    }
+}
+
+
+impl SingleScan {
+    #[verifier::opaque]
+    spec fn mixed_steps(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch) -> bool {
+        let c = self.code;
+        let z = c.at;
+        let m = self.mixed;
+        let v = m.code.at[0];
+        let t = mixed_id(fs,id);
+        &&& c.steps(fs,id,916,919) && c.trial_start_if(fs,id,919,923)
+        &&& !c.trial_start_taken(919) ==> {
+            &&& c.steps(fs,id,923,930)
+            &&& z[930].call(fs,v) && v.active.id == t
+            &&& m.steps(fs,id,neg) && m.exit().active.id == t
+            &&& m.exit().callers == v.callers && m.exit().heaps == v.heaps
+            &&& m.exit().resume(fs,r.exit)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn mixed_call(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch,slot:u64)
+        requires mixed_code(fs,id,neg),slots_top_code(fs,id,neg),neg_code(fs,neg),
+            self.mixed_steps(fs,id,neg,r),8 <= slot < 16,
+            self.code.at[916].active.vm.frame.pc == 916,self.code.at[916].active.slots.len() == 19,
+            probe_ready(self.code.at[916].active.slots,slot),
+            self.code.at[916].active.slots[0].value & 20224u64 != 20224u64,
+        ensures ({
+            let l = self.code.at[916].active.slots;
+            &&& !self.code.trial_start_taken(919) && r.exit.active.vm.frame.pc == 931
+            &&& slot_set(r.exit.active.vm.stack.last().value,slot)
+                == (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+        }),
+    {
+        reveal(SingleScan::mixed_steps);
+        let c = self.code;
+        let z = c.at;
+        let l = z[916].active.slots;
+        c.execute(fs,id,916,Kind::Local(Local::Push(1)));
+        c.execute(fs,id,917,Kind::Local(Local::Get(3)));
+        c.execute(fs,id,918,Kind::Op(11));
+        assert(fs[id as int].code@[919].kind == Kind::If(923));
+        assert(l[3].value < 2 && !c.trial_start_taken(919));
+        c.execute(fs,id,923,Kind::Local(Local::Get(0)));
+        c.execute(fs,id,924,Kind::Local(Local::Get(1)));
+        c.execute(fs,id,925,Kind::Local(Local::Get(2)));
+        c.execute(fs,id,926,Kind::Local(Local::Get(13)));
+        c.execute(fs,id,927,Kind::Local(Local::Get(17)));
+        c.execute(fs,id,928,Kind::Local(Local::Get(5)));
+        c.execute(fs,id,929,Kind::Local(Local::Get(14)));
+        assert(fs[id as int].code@[930].kind == Kind::Call(mixed_id(fs,id)));
+        let m = self.mixed;
+        let e = m.code.at[0].active.slots;
+        assert(e[0] == l[0] && e[1] == l[1] && e[2] == l[2] && e[3] == l[13]);
+        assert(e[4] == l[17] && e[5] == l[5] && e[6] == l[14]);
+        assert(e[11].value == 0 && e[12].value == 0);
+        m.result(fs,id,neg,slot,l);
+        assert(m.exit().callers.last() == z[930].active);
+        assert(r.exit.active.vm.stack == m.exit().active.vm.stack);
+    }
+}
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
