@@ -9143,7 +9143,7 @@ impl SelDigitsCall {
     }
 
     proof fn extend_digits(h: ReplayHeap, b: ReplayHeap, z: ReplayHeap, d: int, digits: Seq<u64>, i: int)
-        requires 0 < d < h.words().len(), 0 <= i < digits.len(),
+        requires 0 < d < h.words().len(), d <= usize::MAX, 0 <= i < digits.len(),
             h.edited(&b,d as usize,h.words()[d]@ + digits.take(i)), h.grew(&b,i),
             b.edited(&z,d as usize,b.words()[d]@.push(digits[i])), b.grew(&z,1),
         ensures h.edited(&z,d as usize,h.words()[d]@ + digits.take(i+1)), h.grew(&z,i+1),
@@ -9198,6 +9198,8 @@ impl SelDigitsCall {
             let z = p.heaps.last();
             assert(n <= digits.len());
             assert(z.words()[d]@ == b.words()[d]@.push(digits[i as int]));
+            crate::buffer_rules::replay_limits();
+            assert(d <= usize::MAX);
             Self::extend_digits(h,b,z,d,digits,i as int);
         }
     }
@@ -9984,6 +9986,43 @@ impl ColumnMath {
         self.one(fs,id,15);
     }
 
+    proof fn parity(self, fs: Seq<Function>, id: usize)
+        requires column_math_code(fs,id), self.steps(fs,id), self.start.active.id == id,
+            self.start.active.vm.frame.pc == 23, self.start.active.slots.len() == 15,
+            self.start.active.slots[3].value < 16,
+            self.start.active.vm.stack.len() == self.start.active.vm.frame.base,
+        ensures ({
+            let a = self.start.active;
+            let b = self.at[48].active;
+            let l = a.slots;
+            let m = b.slots;
+            let i = l[3].value;
+            &&& b.id == id && b.vm.frame.pc == 48 && self.sub() == (i >= 8)
+            &&& b.vm.stack == a.vm.stack.push(m[4]) && b.vm.frame.depth == a.vm.frame.depth
+            &&& b.vm.frame.base == a.vm.frame.base && self.start.callers == self.at[48].callers
+            &&& self.at[48].heaps == self.start.heaps && m.len() == 15
+            &&& m == l.update(4,m[4]).update(5,m[5]).update(6,m[6]).update(7,m[7])
+                .update(8,m[8]).update(9,m[9])
+            &&& m[3] == l[3] && m[4].value == (i >= 8) as u64
+            &&& m[5].value == (i/4)%2 && m[6].value == (i/2)%2 && m[7].value == i%2
+            &&& m[8].value == m[5].value ^ m[6].value && m[9].value == column_bit(i)
+            &&& m[9].origin.is_some() && b.vm.fuel + 61 == a.vm.fuel
+        }),
+    {
+        let i = self.start.active.slots[3].value;
+        column_truth(i);
+        self.inputs(fs,id);
+        self.one(fs,id,16);
+        self.one(fs,id,17);
+        self.one(fs,id,18);
+        self.one(fs,id,19);
+        self.one(fs,id,20);
+        self.one(fs,id,21);
+        self.one(fs,id,22);
+        self.one(fs,id,23);
+        self.one(fs,id,24);
+    }
+
     pub proof fn advance(self, fs: Seq<Function>, id: usize)
         requires column_math_code(fs,id), self.steps(fs,id), self.start.active.id == id,
             self.start.active.vm.frame.pc == 23, self.start.active.slots.len() == 15,
@@ -10012,19 +10051,10 @@ impl ColumnMath {
     {
         let i = self.start.active.slots[3].value;
         column_truth(i);
-        self.inputs(fs,id);
-        self.one(fs,id,16);
-        self.one(fs,id,17);
-        self.one(fs,id,18);
-        self.one(fs,id,19);
-        self.one(fs,id,20);
-        self.one(fs,id,21);
-        self.one(fs,id,22);
-        self.one(fs,id,23);
-        self.one(fs,id,24);
+        self.parity(fs,id);
         self.one(fs,id,25);
         assert(self.sub() == (i >= 8));
-        assert(self.at[47].active.slots[9].value == column_bit(i));
+        assert(self.at[48].active.slots[9].value == column_bit(i));
         if self.sub() {
             self.one(fs,id,26);
             self.one(fs,id,27);
@@ -10447,7 +10477,9 @@ impl ColumnInit {
             assert(n+i <= u64::MAX);
             self.string(fs,parent,id,bytes,i-1);
             let x = self.at[p+2].heaps.last();
-            let z = self.at[p+3].heaps.last();
+            let end = self.at[2+3*(i as int)];
+            assert(end == self.at[p+3]);
+            let z = end.heaps.last();
             assert(self.at[p].active.slots[14].value == n);
             assert(init_frame(self.at[0],self.at[p+3],p+3,3+5*(i as int)));
             assert(self.at[p+3].active.slots == self.at[0].active.slots.update(14,arg(n as u64)));
@@ -10465,6 +10497,8 @@ impl ColumnInit {
                     assert(h.words()[n+1+j]@ == arg_bytes(j));
                 }
             }
+            assert(init_frame(self.at[0],end,2+3*(i as int),3+5*(i as int)));
+            assert(end.active.slots == self.at[0].active.slots.update(14,arg(n as u64)));
             assert(self.initialized(i));
         }
     }
@@ -11434,6 +11468,40 @@ impl ColumnCall {
         }
     }
 
+    proof fn restore(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
+            self.buffers.start.active.slots.len() == 36,
+            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
+            self.body.exit.callers == self.caller.callers.push(self.caller.active),
+            self.body.exit.active.vm.stack == self.buffers.start.active.vm.stack.push(arg(0)),
+            self.caller.callers == self.buffers.start.callers, self.caller.active.id == parent,
+            self.caller.active.vm.frame.pc == 21,
+            self.caller.active.vm.frame.base == self.buffers.start.active.vm.frame.base,
+            self.caller.active.vm.frame.depth == self.buffers.start.active.vm.frame.depth,
+        ensures ({
+            let a = self.buffers.start;
+            let b = self.next;
+            &&& b.callers == a.callers && b.active.id == parent && b.active.vm.frame.pc == 23
+            &&& b.active.vm.stack == a.active.vm.stack && b.active.slots == self.caller.active.slots
+            &&& b.active.vm.frame.base == a.active.vm.frame.base && b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.fuel+2 == self.body.exit.active.vm.fuel
+            &&& b.heaps == self.body.exit.heaps
+        }),
+    {
+        reveal(ColumnCall::steps);
+        let a = self.buffers.start;
+        let b = self.next;
+        let s = a.active.vm.stack;
+        let c = self.caller;
+        let r = self.resumed;
+        let e = self.body.exit;
+        assert(e.callers.last() == c.active && e.callers.drop_last() == a.callers);
+        assert(r.active.vm.frame.pc == 22 && r.active.vm.stack == s.push(arg(0)));
+        assert(r.active.kind(fs) == Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(ext_equal(r.active.vm.stack.take(s.len() as int),s));
+    }
+
     /// On return, the parent has the original stack and saved locals.
     /// Read each published column through the parent's own handles.
     pub proof fn finish(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>)
@@ -11463,20 +11531,10 @@ impl ColumnCall {
             })
         }),
     {
-        reveal(ColumnCall::steps);
         self.prepare(fs,parent,id,bytes);
         self.body.finish(fs,id);
-        let a = self.buffers.start;
+        self.restore(fs,parent,id,bytes);
         let b = self.next;
-        let s = a.active.vm.stack;
-        let c = self.caller;
-        let r = self.resumed;
-        let e = self.body.exit;
-        assert(e.callers.last() == c.active && e.callers.drop_last() == a.callers);
-        assert(r.active.vm.frame.pc == 22 && r.active.vm.stack == s.push(arg(0)));
-        assert(r.active.kind(fs) == Kind::Op(22));
-        crate::audit_rules::drop_row();
-        assert(ext_equal(r.active.vm.stack.take(s.len() as int),s));
         let l = b.active.slots;
         let t = l[25].value as int;
         let u = l[26].value as int;
