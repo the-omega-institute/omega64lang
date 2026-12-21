@@ -11953,6 +11953,179 @@ pub proof fn extend_columns(a: ReplayHeap, h: ReplayHeap, z: ReplayHeap, sums: u
     }
 }
 
+impl ColumnCall {
+    /// The first sixteen records survive expansion, including all the
+    /// strings behind the handles, not just the three arrays of numbers.
+    pub proof fn published(self, fs: Seq<Function>, parent: usize, id: usize,
+        bytes: Seq<u8>, z: ReplayHeap)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
+            self.buffers.start.active.slots.len() == 36,
+            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
+            extended_columns(self.next.heaps.last(),z,self.next.active.slots[25].value),
+        ensures ({
+            let a = self.buffers.start;
+            let n = a.heaps.last().words().len() as int;
+            let l = self.next.active.slots;
+            let t = l[25].value as int;
+            let u = l[26].value as int;
+            let v = l[27].value as int;
+            &&& 0 < n && n+76 <= z.words().len() && z.valid()
+            &&& l[23].value == n+1 && l[24].value == n+2
+            &&& t == n+3 && u == n+4 && v == n+5
+            &&& z.words()[n+1]@.len() == 0 && z.words()[n+2]@.len() == 0
+            &&& 16 <= z.words()[t]@.len() && 16 <= z.words()[u]@.len() && 16 <= z.words()[v]@.len()
+            &&& forall |j:int| 0 <= j < 16 ==> {
+                let sum = #[trigger] z.words()[t]@[j];
+                let sound = z.words()[u]@[j];
+                &&& sound == n+12+4*j && sum == n+13+4*j
+                &&& z.words()[v]@[j] == column_index(j as u64)
+                &&& column_value(z,j,sum,sound)
+            }
+            &&& forall |j:int| 16 <= j < z.words()[v]@.len() ==> #[trigger] z.words()[v]@[j] < 4
+        }),
+    {
+        self.finish(fs,parent,id,bytes);
+        reveal(ColumnCall::steps);
+        let a = self.next.heaps.last();
+        let l = self.next.active.slots;
+        let t = l[25].value as int;
+        let u = l[26].value as int;
+        let v = l[27].value as int;
+        let n = self.buffers.start.heaps.last().words().len() as int;
+        assert forall |j:int| 0 <= j < 16 implies {
+            let sum = #[trigger] z.words()[t]@[j];
+            let sound = z.words()[u]@[j];
+            &&& sound == n+12+4*j && sum == n+13+4*j
+            &&& z.words()[v]@[j] == column_index(j as u64)
+            &&& column_value(z,j,sum,sound)
+        } by {
+            let m = self.body.visits[j].math.at[97].active.slots;
+            assert(a.words()[t]@[j] == m[12].value);
+            assert(z.words()[t]@[j] == a.words()[t]@[j]);
+            assert(z.words()[u]@[j] == a.words()[u]@[j]);
+            assert(z.words()[v]@[j] == a.words()[v]@[j]);
+            assert(z.words()[n+12+4*j] == a.words()[n+12+4*j]);
+            assert(z.words()[n+13+4*j] == a.words()[n+13+4*j]);
+        }
+    }
+}
+
+/// These are the heap effects of the VM in execution order. The destination
+/// test uses the same initial boundary in both extensions. A failure can be
+/// the last effect but cannot justify the execution of another instruction.
+pub struct ColumnEffect {
+    pub kind: Kind,
+    pub base: usize,
+    pub stack: Seq<ReplayWord>,
+    pub post: Seq<ReplayWord>,
+    pub fuel: usize,
+    pub left: usize,
+    pub out: Result<(),crate::procedure::DataFault<crate::procedure::BufferFault>>,
+    pub next: ReplayHeap,
+}
+
+impl ColumnEffect {
+    pub open spec fn checked(self, bytes: Seq<u8>, sums: u64, limit: nat, h: ReplayHeap) -> bool {
+        &&& self.next.valid() && buffer_kind(self.kind)
+        &&& column_destination(self.kind,self.stack,self.base,sums,limit,h.words().len())
+        &&& buffer_transition(self.kind,bytes,&h,&self.next,self.base,self.stack,self.post,
+            self.fuel,self.left,self.out)
+    }
+}
+
+pub open spec fn extended_heap(a: ReplayHeap, log: Seq<ColumnEffect>, n: nat) -> ReplayHeap {
+    if n == 0 { a } else { log[n-1].next }
+}
+
+pub open spec fn extensions(a: ReplayHeap, bytes: Seq<u8>, sums: u64, log: Seq<ColumnEffect>) -> bool {
+    forall |i:int| 0 <= i < log.len() ==> {
+        let e = #[trigger] log[i];
+        &&& e.checked(bytes,sums,a.words().len(),extended_heap(a,log,i as nat))
+        &&& i+1 < log.len() ==> e.out.is_ok()
+    }
+}
+
+pub proof fn keep_columns(a: ReplayHeap, bytes: Seq<u8>, sums: u64, log: Seq<ColumnEffect>, n: nat)
+    requires a.valid(), 0 < sums && sums+2 < a.words().len(), extensions(a,bytes,sums,log),
+        n <= log.len(),
+    ensures extended_columns(a,extended_heap(a,log,n),sums),
+    decreases n,
+{
+    if n > 0 {
+        let i = (n-1) as nat;
+        keep_columns(a,bytes,sums,log,i);
+        let e = log[i as int];
+        let h = extended_heap(a,log,i);
+        assert(e.checked(bytes,sums,a.words().len(),h));
+        extend_columns(a,h,e.next,sums,e.kind,bytes,e.base,e.stack,e.post,e.fuel,e.left,Some(e.out));
+    }
+}
+
+impl ColumnCall {
+    /// Recover the division consumer's lookup preconditions from the actual
+    /// first sixteen records and checked extension writes. Only the minimum
+    /// lengths needed by each reader are required of the new suffixes.
+    pub proof fn readers(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>,
+        log: Seq<ColumnEffect>, keys: Seq<u64>)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
+            self.buffers.start.active.slots.len() == 36,
+            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
+            ({
+                let a = self.next.heaps.last();
+                let l = self.next.active.slots;
+                let z = extended_heap(a,log,log.len());
+                &&& extensions(a,bytes,l[25].value,log)
+                &&& 48 <= z.words()[l[25].value as int]@.len()
+                &&& 42 <= z.words()[l[26].value as int]@.len()
+                &&& forall |i:int| 0 <= i < keys.len() ==> #[trigger] keys[i] < z.words()[l[25].value as int]@.len()
+            }),
+        ensures ({
+            let l = self.next.active.slots;
+            let z = extended_heap(self.next.heaps.last(),log,log.len());
+            let t = l[25].value;
+            let u = l[26].value;
+            &&& division_tables(&z,l[23].value,l[24].value,t,u)
+            &&& cat_ready(&z,l[23].value,t,keys)
+            &&& forall |i:int| 0 <= i < 16 ==> {
+                let witness = #[trigger] z.words()[t as int]@[i];
+                &&& column_value(z,i,witness,z.words()[u as int]@[i])
+                &&& z.words()[l[27].value as int]@[i] == column_index(i as u64)
+            }
+        }),
+    {
+        self.finish(fs,parent,id,bytes);
+        let l = self.next.active.slots;
+        let a = self.next.heaps.last();
+        let z = extended_heap(a,log,log.len());
+        let t = l[25].value;
+        let u = l[26].value;
+        keep_columns(a,bytes,t,log,log.len());
+        self.published(fs,parent,id,bytes,z);
+        let goal = l[23].value;
+        let sound = l[24].value;
+        let sums = z.words()[t as int]@;
+        let pairs = z.words()[u as int]@;
+        assert forall |j:int| 0 <= j < sums.len() implies
+            sound < (#[trigger] sums[j]) < z.words().len() by {
+            if j < 16 { assert(column_value(z,j,sums[j],pairs[j])); }
+            else { assert(a.words().len() <= sums[j] < z.words().len()); }
+        }
+        assert forall |j:int| 0 <= j < pairs.len() implies
+            sound < (#[trigger] pairs[j]) < z.words().len() by {
+            if j < 16 { assert(column_value(z,j,sums[j],pairs[j])); }
+            else { assert(a.words().len() <= pairs[j] < z.words().len()); }
+        }
+        assert(div_table(&z,t,goal,sound,false));
+        assert(div_table(&z,u,goal,sound,true));
+        assert forall |i:int| 0 <= i < keys.len() implies {
+            let j = #[trigger] keys[i];
+            &&& j < sums.len() && 0 < sums[j as int] < z.words().len() && sums[j as int] != goal
+        } by {
+            assert(sound < sums[keys[i] as int] < z.words().len());
+        }
+    }
+}
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,

@@ -215,7 +215,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary e1fd1d184abf59186d4f0f826328af35429b2c4803ed03369c42b3cadd06d52e 文本和缓冲区、数值、显式 K5、其余数据步骤分别由已证入口执行。宿主累计计费并翻译诊断。
+    // verus-boundary 5521f0f0cd2f8bd287329ae31845fea493b9c4017d53d80f909b51889869fe06 文本和缓冲区、数值、显式 K5、其余数据步骤分别由已证入口执行。宿主累计计费并翻译诊断。测试可在执行前检查字段和扩表写入。
     fn step(
         &mut self,
         kind: Kind,
