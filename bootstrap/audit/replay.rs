@@ -1288,7 +1288,9 @@ mod call_regressions {
         let clock = front_id(&fs,"fn clock_board ");
         let reader = front_id(&fs,"fn sum_digits ");
         let board = front_id(&fs,"fn div_board ");
-        let checked = |fs:&[Function]| omega64lang_core::front_guard::check_clock_sum(fs,clock,reader,board);
+        let inc = front_id(&fs,"fn increments ");
+        let checked = |fs:&[Function]| omega64lang_core::front_guard::check_clock_sum(fs,clock,reader,board)
+            && omega64lang_core::front_guard::check_clock_increment(fs,clock,inc);
         assert!(checked(&fs));
         let parent = front_id(&fs,"fn sel_column_proofs ");
         let want = |count:u64| {
@@ -1367,6 +1369,17 @@ mod call_regressions {
             result.unwrap();
             assert_eq!((cost,&proof),(ticks,&sound));
             assert_ne!(wrong,good);
+            fs[clock].code[pc].kind = save;
+        }
+        let (goal1,proof1,_,ok) = run(&fs,1,TICK_LIMIT,Some((1,1)));
+        ok.unwrap();
+        for (pc,op) in [(93,Local::Get(11)),(94,Local::Get(8)),(96,Local::Set(10))] {
+            let save = std::mem::replace(&mut fs[clock].code[pc].kind,Kind::Local(op));
+            assert!(!checked(&fs));
+            let (text,wrong,_,result) = run(&fs,1,TICK_LIMIT,Some((1,1)));
+            result.unwrap();
+            assert_eq!(text,goal1);
+            assert_ne!(wrong,proof1);
             fs[clock].code[pc].kind = save;
         }
         fs[clock].code[119].kind = Kind::Local(Local::Get(10));

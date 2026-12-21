@@ -13903,6 +13903,28 @@ impl IncrementCall {
 }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn clock_increment_code(fs:Seq<Function>,id:usize,inc:usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& id < fs.len() && 97 < c.len() && increments_code(fs,inc)
+    &&& c[93].kind == Kind::Local(Local::Get(8)) && c[94].kind == Kind::Local(Local::Get(11))
+    &&& c[95].kind == Kind::Call(inc) && c[96].kind == Kind::Local(Local::Set(8))
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> clock_increment_code(fs@,id,inc),
+))]
+pub fn check_clock_increment(fs:&[Function],id:usize,inc:usize) -> bool {
+    if id >= fs.len() || !check_increments(fs,inc) { return false; }
+    let c = &fs[id].code;
+    c.len() > 97 && matches!(c[93].kind,Kind::Local(Local::Get(8)))
+        && matches!(c[94].kind,Kind::Local(Local::Get(11)))
+        && matches!(c[95].kind,Kind::Call(k) if k == inc)
+        && matches!(c[96].kind,Kind::Local(Local::Set(8)))
+}
+
 const CLOCK_SUM: [Kind;14] = {
     use Kind::{Local as L,Op};
     use Local::{Get,Push,Set};
@@ -14240,42 +14262,50 @@ proof fn clock_board_words(a:ReplayHeap,z:ReplayHeap,t:u64,u:u64,g:u64,s:u64,sel
 
 
 impl ColumnCall {
-    /// Relate both outputs of clock_board PC 97..122 to the original
-    /// tables. The caller supplies the count and selector at PC 97.
+    /// Relate both outputs of clock_board PC 93..122 to the original
+    /// tables. The caller supplies the count and pre-increment flags.
     #[verifier::spinoff_prover]
     pub proof fn clock_output(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
         log:Seq<ColumnEffect>,extra:usize,tail:SumSuffix,clock:usize,reader:usize,board:usize,
-        w:ClockColumns)
+        inc:usize,d:IncrementCall,w:ClockColumns)
         requires self.sum_steps(fs,parent,id,bytes,log,extra,tail),
-            clock_sum_code(fs,clock,reader,board), w.entry(clock), w.steps(fs,clock,reader,board), ({
+            clock_increment_code(fs,clock,inc), w.increment_steps(fs,clock,inc,d),
+            clock_sum_code(fs,clock,reader,board), w.steps(fs,clock,reader,board), ({
                 let l = self.next.active.slots;
-                let r = w.start().active.slots;
                 let a = tail.exit().heaps.last();
+                let p = w.before_increment();
+                let r = p.active.slots;
+                &&& p.heaps.len() > 0 && p.heaps.last().valid() && 1 <= r[11].value < 256
                 &&& r[2].value == l[23].value && r[3].value == l[24].value
                 &&& r[4].value == l[25].value && r[5].value == l[26].value
-                &&& retains(&a,&w.start().heaps.last(),l[25].value,a.words().len())
+                &&& retains(&a,&p.heaps.last(),l[25].value,a.words().len())
             }),
         ensures ({
-            let r = w.start().active.slots;
+            let p = w.before_increment();
+            let r = p.active.slots;
             let m = r[11].value;
             let n = (m-1) as u64;
             let a = tail.exit().heaps.last();
-            let h = w.start().heaps.last();
+            let h = p.heaps.last();
             let e = w.next.heaps.last();
             let g = r[2].value as int;
             let s = r[3].value as int;
-            let out = cat_words(&a,r[5].value,board_flags(r[8].value),21);
+            let sel = increment_bits(r[8].value,m);
+            let out = cat_words(&a,r[5].value,board_flags(sel),21);
+            &&& w.start().active.slots[8].value == sel
             &&& w.board.bodies.len() == 20 && w.digits.body.visits.len() == 4
-            &&& w.code.at[118].active.vm.fuel+370 == w.start().active.vm.fuel
-            &&& w.code.at[121].active.vm.fuel+373 == w.start().active.vm.fuel
+            &&& w.code.at[118].active.vm.fuel+373+increment_ticks(m) == p.active.vm.fuel
+            &&& w.code.at[121].active.vm.fuel+376+increment_ticks(m) == p.active.vm.fuel
             &&& w.next.active.id == clock && w.next.active.kind(fs) == Kind::Finish
-            &&& w.next.active.vm.frame.pc == 122 && w.next.callers == w.start().callers
-            &&& w.next.active.vm.stack == w.start().active.vm.stack.push(ReplayWord { value: 0, origin: None })
+            &&& w.next.active.vm.frame.pc == 122 && w.next.callers == p.callers
+            &&& w.next.active.vm.stack == p.active.vm.stack.push(ReplayWord { value: 0, origin: None })
             &&& e.words()[g]@ == h.words()[g]@ + sum_text(n,1,n ^ 1u64 ^ m,64)
             &&& e.words()[s]@ == h.words()[s]@ + out
             &&& h.grew(&e,1152+out.len() as int) && retains(&a,&e,r[4].value,a.words().len())
         }),
     {
+        w.save_increment(fs,clock,inc,d);
+        assert(w.entry(clock));
         w.prepare(fs,clock,reader,board);
         let r = w.start().active.slots;
         let (g,s,t,u) = (r[2].value,r[3].value,r[4].value,r[5].value);
@@ -14389,6 +14419,44 @@ pub proof fn increment_exact(sel:u64,n:u64,k:u64)
             by(bit_vector)
             requires i < 64, c == old ^ 1u64 ^ old.wrapping_add(1),
                 k == (((old >> i) & 1u64) << 2u64) | (((1u64 >> i) & 1u64) << 1u64) | ((c >> i) & 1u64);
+    }
+}
+
+impl ClockColumns {
+    pub open spec fn before_increment(self) -> RowPoint { self.code.at[93] }
+
+    pub open spec fn increment_steps(self,fs:Seq<Function>,id:usize,inc:usize,d:IncrementCall) -> bool {
+        let x = self.code;
+        let a = self.before_increment();
+        &&& x.steps(fs,id,93,95) && d.caller == x.at[95] && d.steps(fs,inc)
+        &&& d.next == x.at[96] && x.steps(fs,id,96,97)
+        &&& a.active.id == id && a.active.vm.frame.pc == 93 && a.active.slots.len() == 15
+        &&& a.active.vm.stack.len() == a.active.vm.frame.base
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn save_increment(self,fs:Seq<Function>,id:usize,inc:usize,d:IncrementCall)
+        requires clock_increment_code(fs,id,inc), self.increment_steps(fs,id,inc,d),
+        ensures ({
+            let a = self.before_increment();
+            let b = self.start();
+            let l = a.active.slots;
+            let r = b.active.slots;
+            &&& sum_frame(a,b,97,3+increment_ticks(l[11].value)) && b.heaps == a.heaps
+            &&& r == l.update(8,r[8]) && r[8].value == increment_bits(l[8].value,l[11].value)
+        }),
+    {
+        let x = self.code;
+        let a = self.before_increment().active;
+        x.execute(fs,id,93,Kind::Local(Local::Get(8)));
+        x.execute(fs,id,94,Kind::Local(Local::Get(11)));
+        let s = d.caller.active.vm.stack;
+        let n = a.vm.stack.len() as int;
+        assert(s[n] == a.slots[8] && s[n+1] == a.slots[11]);
+        assert(ext_equal(s.take(n),a.vm.stack));
+        d.result(fs,inc);
+        x.execute(fs,id,96,Kind::Local(Local::Set(8)));
+        assert(ext_equal(self.start().active.vm.stack,a.vm.stack));
     }
 }
 
