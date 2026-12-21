@@ -28885,6 +28885,7 @@ proof fn run_pair_step(b:u64,x:u64,y:u64,l:u64,k:u64,i:u64)
     assert((c & ((m ^ 1u64) << i)) == (c & ((n ^ 1u64) << i))) by(bit_vector)
         requires i < 64,x > 1,first_one(x) == x,c == x.wrapping_sub(1),
             a == (c | x),m == n || (n == c && m == a);
+    assert(y > 0) by(bit_vector) requires y == 1u64 << l,l < 64;
     assert((x & ((m ^ 1u64) << i) != 0) == slot_set(x.wrapping_sub(y),i)) by(bit_vector)
         requires i < 64,l < 64,y == 1u64 << l,x > 1,first_one(x) == x,
             y <= x,m == sparse_mask(x) >> l;
