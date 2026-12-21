@@ -16223,6 +16223,64 @@ const SLOTS_ONES: [Kind;59] = {
     ]
 };
 
+const SLOTS_BAND: [Kind;104] = {
+    use Kind::{Local as L,Op,Call,If,End,Return};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(2)),L(Get(2)),L(Get(4)),Op(0),Op(7),Call(0),If(644),
+        L(Get(13)),L(Get(2)),Op(11),If(603),
+        L(Get(0)),L(Push(3072)),Op(8),L(Set(0)),L(Get(13)),L(Get(4)),Op(3),L(Set(6)),
+        L(Get(6)),If(566),L(Get(0)),L(Push(16384)),Op(8),L(Set(0)),End(None),
+        L(Get(6)),L(Get(6)),L(Push(1)),Op(0),Op(7),If(577),
+        L(Get(0)),L(Push(32768)),Op(8),L(Set(0)),End(None),
+        L(Get(2)),L(Get(4)),Op(0),If(586),L(Get(0)),L(Push(512)),Op(8),L(Set(0)),End(None),
+        L(Get(4)),L(Push(2)),Op(10),L(Get(1)),L(Push(u64::MAX)),Op(10),Call(0),Op(7),If(600),
+        L(Get(0)),L(Push(256)),Op(8),L(Set(0)),End(None),L(Get(0)),Return,End(None),
+        L(Get(0)),L(Push(61184)),Op(7),L(Push(61184)),Op(10),If(612),L(Get(0)),Return,End(None),
+        L(Get(0)),L(Push(20224)),Op(7),L(Push(20224)),Op(10),If(643),
+        L(Get(13)),L(Set(6)),L(Get(6)),L(Push(0)),L(Get(6)),Op(1),Op(7),L(Set(7)),
+        L(Get(4)),L(Get(7)),Op(11),Call(0),If(642),
+        L(Get(6)),L(Get(6)),L(Get(7)),Op(0),Op(7),Call(0),If(641),
+        L(Get(0)),Return,End(None),End(None),End(None),End(None),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn band_op(p:int,neg:usize) -> Kind {
+    if p == 545 || p == 592 || p == 629 || p == 636 {Kind::Call(neg)}
+    else {SLOTS_BAND@[p-540]}
+}
+
+spec fn slots_band_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    &&& id < fs.len() && fs[id as int].code@.len() > 644
+    &&& forall |p:int| 540 <= p < 644 ==> (#[trigger] fs[id as int].code@[p]).kind == band_op(p,neg)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> slots_band_code(fs@,id,neg),
+))]
+fn check_slots_band(fs:&[Function],id:usize,neg:usize) -> bool {
+    if id >= fs.len() || fs[id].code.len() <= 644 {return false;}
+    let c = &fs[id].code;
+    let mut p = 540usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 540 <= p <= 644, c.len() > 644, c@ == fs@[id as int].code@,
+            forall |i:int| 540 <= i < p ==> (#[trigger] c@[i]).kind == band_op(i,neg),
+        decreases 644-p,
+    ))]
+    while p < 644 {
+        let op = if matches!(p,545|592|629|636) {Kind::Call(neg)} else {SLOTS_BAND[p-540]};
+        if !match op {
+            Kind::Return => matches!(c[p].kind,Kind::Return),
+            _ => same_div_op(c[p].kind,op),
+        } {return false;}
+        p += 1;
+    }
+    true
+}
+
 const SLOTS_TOP: [Kind;39] = {
     use Kind::{Local as L,Op,Call,If,End,Else,Return};
     use Local::{Get,Set,Push};
@@ -16368,7 +16426,7 @@ spec fn ones_op(p:int,neg:usize,used:usize) -> Kind {
 
 pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
     &&& slots_early_code(fs,id,neg,used)
-    &&& slots_top_code(fs,id,neg)
+    &&& slots_top_code(fs,id,neg) && slots_band_code(fs,id,neg)
     &&& fs[id as int].code@[390].kind == Kind::Return
     &&& forall |p:int| 392 <= p < 501 ==> (#[trigger] fs[id as int].code@[p]).kind == shifted_op(p,neg)
     &&& forall |p:int| 331 <= p < 390 ==> (#[trigger] fs[id as int].code@[p]).kind == ones_op(p,neg,used)
@@ -16379,7 +16437,8 @@ pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usiz
     ensures ok ==> slots_ones_code(fs@,id,neg,used),
 ))]
 pub fn check_slots_ones(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
-    if !check_slots_early(fs,id,neg,used) || !check_slots_top(fs,id,neg) { return false; }
+    if !check_slots_early(fs,id,neg,used) || !check_slots_top(fs,id,neg)
+        || !check_slots_band(fs,id,neg) { return false; }
     let c = &fs[id].code;
     let mut p = 331usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -23271,6 +23330,121 @@ impl SlotsOnesTrace {
             tail_exact(l[0].value,l[1].value,l[2].value,l[2].value ^ 1u64,slot);
         }
     }
+}
+
+// A band is a divisor whose set bits form one contiguous run.
+// Proper restoring trials are below 2*b. Outside the band, trial
+// ones below low cannot borrow, and trial ones above it must borrow.
+spec fn band(b:u64) -> bool {
+    b > 0 && b != first_one(b) && b != 3 && b & b.wrapping_add(first_one(b)) == 0
+}
+
+proof fn band_no_100(a:u64,b:u64,k:u64,j:u64)
+    requires band(b),first_one(b) == 1,k < 64,j < 64,
+    ensures crate::division_proof::trial_column(crate::division_proof::trial_word(a,b,k),b,j) != 12,
+{
+    use crate::division_proof::{trial_exact,trial_word,trial_column};
+    let n = trial_word(a,b,k);
+    trial_exact(a,b,k);
+    vstd::arithmetic::div_mod::lemma_mod_bound((a >> k) as int,2*b as int);
+    assert(trial_column(n,b,j) != 12) by(bit_vector)
+        requires band(b),first_one(b) == 1,j < 64,(n as u128) < 2u128 * b as u128;
+}
+
+// Reduce one prefix using the previous trial, not the previous prefix.
+// The two candidate remainders are separated by b, including equality.
+proof fn band_remainder(x:u64,b:u64)
+    requires b > 0,
+    ensures ({
+        let t = crate::division_proof::trial_word(x,b,0);
+        &&& (t as int) < 2*b as int
+        &&& (x%b) as u64 == if t < b {t} else {t.wrapping_sub(b)}
+    }),
+{
+    use crate::division_proof::{trial_exact,trial_word};
+    use vstd::arithmetic::div_mod::{lemma_mod_bound,lemma_fundamental_div_mod,
+        lemma_fundamental_div_mod_converse};
+    assert(x >> 0u64 == x) by(bit_vector);
+    trial_exact(x,b,0);
+    let t = trial_word(x,b,0);
+    let q = x as int / (2*b as int);
+    lemma_mod_bound(x as int,2*b as int);
+    lemma_fundamental_div_mod(x as int,2*b as int);
+    assert(x as int == 2*q*(b as int)+t as int) by(nonlinear_arith)
+        requires x as int == (2*b as int)*q+t as int;
+    if t < b {
+        lemma_fundamental_div_mod_converse(x as int,b as int,2*q,t as int);
+    } else {
+        assert(x as int == (2*q+1)*(b as int)+(t-b)) by(nonlinear_arith)
+            requires x as int == 2*q*(b as int)+t as int;
+        lemma_fundamental_div_mod_converse(x as int,b as int,2*q+1,t-b);
+        assert(t.wrapping_sub(b) == (t-b) as u64) by(bit_vector) requires t >= b;
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn band_restore(x:u64,b:u64)
+    requires band(b),x & x.wrapping_add(first_one(x)) == 0,first_one(x) <= first_one(b),
+    ensures ({
+        let t = crate::division_proof::trial_word(x,b,0);
+        &&& t & t.wrapping_add(first_one(t)) == 0 && first_one(t) <= first_one(x)
+    }),
+    decreases x,
+{
+    use crate::division_proof::trial_word;
+    assert(x >> 0u64 == x) by(bit_vector);
+    if x == 0 {
+        assert(trial_word(x,b,0) == 0);
+        assert(0u64 & 0u64.wrapping_add(first_one(0)) == 0) by(bit_vector);
+        return;
+    }
+    let h = x >> 1;
+    assert(h < x && h & h.wrapping_add(first_one(h)) == 0 && first_one(h) <= first_one(x))
+        by(bit_vector) requires h == x >> 1,x != 0,x & x.wrapping_add(first_one(x)) == 0;
+    band_restore(h,b);
+    band_remainder(h,b);
+    let prev = trial_word(h,b,0);
+    let r = (h%b) as u64;
+    assert(r & r.wrapping_add(first_one(r)) == 0 && first_one(r) <= first_one(prev))
+        by(bit_vector) requires band(b),(prev as u128) < 2u128 * b as u128,
+            prev & prev.wrapping_add(first_one(prev)) == 0,first_one(prev) <= first_one(b),
+            r == if prev < b {prev} else {prev.wrapping_sub(b)};
+    let t = trial_word(x,b,0);
+    assert(t & t.wrapping_add(first_one(t)) == 0 && first_one(t) <= first_one(x))
+        by(bit_vector) requires h == x >> 1,x & x.wrapping_add(first_one(x)) == 0,
+            t == (r << 1) | (x & 1u64),r & r.wrapping_add(first_one(r)) == 0,
+            first_one(r) <= first_one(h);
+}
+
+proof fn band_skip(s:u64,a:u64,b:u64,slot:u64)
+    requires 8 <= slot < 16,band(b),first_one(b) != 1 ==> slot_set(s,12),
+        trial_seen(a,b,0,slot) ==> slot_set(s,slot),
+        s & 61184u64 == 61184u64 || ({
+            let p = a >> 1;
+            &&& s & 20224u64 == 20224u64
+            &&& first_one(p) <= first_one(b) && p & p.wrapping_add(first_one(p)) == 0
+        }),
+    ensures pair_seen(a,b,slot) ==> slot_set(s,slot),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    if !pair_seen(a,b,slot) || slot_set(s,slot) {return;}
+    let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot);
+    let j = choose |j:u64| j < 64 && #[trigger] trial_column(trial_word(a,b,k),b,j) == slot;
+    if slot == 12 {band_no_100(a,b,k,j);return;}
+    assert((slot == 13 || slot == 15) && s & 61184u64 != 61184u64) by(bit_vector)
+        requires 8 <= slot < 16,slot != 12,!slot_set(s,slot),
+            s & 61184u64 == 61184u64 || s & 20224u64 == 20224u64;
+    let x = a >> k;
+    let p = a >> 1;
+    assert(first_one(x) <= first_one(p) && x & x.wrapping_add(first_one(x)) == 0
+        && x >> 0u64 == x) by(bit_vector)
+        requires p == a >> 1,x == a >> k,1 <= k < 64,p & p.wrapping_add(first_one(p)) == 0;
+    band_restore(x,b);
+    let t = trial_word(a,b,k);
+    assert(t == trial_word(x,b,0));
+    assert(trial_column(t,b,j) != slot) by(bit_vector)
+        requires j < 64,t & t.wrapping_add(first_one(t)) == 0,first_one(t) <= first_one(b),
+            slot == 13 || slot == 15;
 }
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
