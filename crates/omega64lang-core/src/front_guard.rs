@@ -13200,36 +13200,48 @@ proof fn keep_built(a:ReplayHeap,h:ReplayHeap,z:ReplayHeap,t:u64)
 }
 
 impl ColumnCall {
+    pub open spec fn sum_steps(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        log:Seq<ColumnEffect>,extra:usize,tail:SumSuffix) -> bool {
+        &&& column_call_code(fs,parent,id,bytes) && self.steps(fs,parent,id,bytes)
+        &&& self.buffers.start.active.slots.len() == 36
+        &&& self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base
+        &&& sum_code(fs,extra) && tail.steps(fs,extra) && sum_start(tail.start(),extra,56)
+        &&& ({
+            let h = self.next.heaps.last();
+            let l = self.next.active.slots;
+            let x = extended_heap(h,log,log.len());
+            &&& extensions(h,bytes,l[25].value,log)
+            &&& forall |j:int| 0 <= j < log.len() ==> (#[trigger] log[j]).out.is_ok()
+            &&& x == tail.start().heaps.last() && tail.start().active.slots[0] == l[25]
+            &&& x.words()[l[25].value as int]@.len() == 48
+            &&& x.words()[l[26].value as int]@.len() == 42
+        })
+    }
+
+    pub open spec fn clock_tables(self,tail:SumSuffix) -> bool {
+        let l = self.next.active.slots;
+        let t = l[25].value;
+        let z = tail.exit().heaps.last();
+        &&& t < tail.start().heaps.last().words().len()
+        &&& built_pairs(tail.start().heaps.last(),z,t)
+        &&& division_tables(&z,l[23].value,l[24].value,t,l[26].value)
+        &&& 0 < l[23].value < l[24].value < t < l[26].value < z.words().len()
+        &&& forall |j:int| 0 <= j < z.words()[l[26].value as int]@.len() ==>
+            l[26].value < (#[trigger] z.words()[l[26].value as int]@[j]) < z.words().len()
+    }
+
     /// The checked prefix of expansion now ends at extra_tables PC 56.
     /// The VM suffix proves all 64 pairs and the padding from the
     /// retained single columns, without assuming their final contents.
     pub proof fn sum_output(self, fs:Seq<Function>, parent:usize, id:usize, bytes:Seq<u8>,
         log:Seq<ColumnEffect>, extra:usize, tail:SumSuffix, a:u64, b:u64, c:u64, n:nat)
-        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
-            self.buffers.start.active.slots.len() == 36,
-            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
-            sum_code(fs,extra), tail.steps(fs,extra), sum_start(tail.start(),extra,56),
-            n <= 32, ({
-                let h = self.next.heaps.last();
-                let l = self.next.active.slots;
-                let x = extended_heap(h,log,log.len());
-                &&& extensions(h,bytes,l[25].value,log)
-                &&& forall |j:int| 0 <= j < log.len() ==> (#[trigger] log[j]).out.is_ok()
-                &&& x == tail.start().heaps.last() && tail.start().active.slots[0] == l[25]
-                &&& x.words()[l[25].value as int]@.len() == 48
-                &&& x.words()[l[26].value as int]@.len() == 42
-            }),
+        requires self.sum_steps(fs,parent,id,bytes,log,extra,tail), n <= 32,
         ensures ({
             let l = self.next.active.slots;
             let z = tail.exit().heaps.last();
             let keys = sum_keys(a,b,c,n);
             let t = l[25].value;
-            &&& t < tail.start().heaps.last().words().len()
-            &&& built_pairs(tail.start().heaps.last(),z,t)
-            &&& division_tables(&z,l[23].value,l[24].value,t,l[26].value)
-            &&& 0 < l[23].value < l[24].value < t < l[26].value < z.words().len()
-            &&& forall |j:int| 0 <= j < z.words()[l[26].value as int]@.len() ==>
-                l[26].value < (#[trigger] z.words()[l[26].value as int]@[j]) < z.words().len()
+            &&& self.clock_tables(tail)
             &&& cat_ready(&z,l[23].value,t,keys)
             &&& cat_words(&z,t,keys,n) == sum_text(a,b,c,2*n)
             &&& tail.exit().active.vm.fuel+8537 == tail.start().active.vm.fuel
@@ -13665,20 +13677,7 @@ impl ColumnCall {
     pub proof fn read_sum_output(self, fs:Seq<Function>, parent:usize, id:usize, bytes:Seq<u8>,
         log:Seq<ColumnEffect>, extra:usize, tail:SumSuffix, a:u64, b:u64, c:u64, n:nat,
         reader:usize, d:SumDigitCall)
-        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
-            self.buffers.start.active.slots.len() == 36,
-            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
-            sum_code(fs,extra), tail.steps(fs,extra), sum_start(tail.start(),extra,56),
-            n <= 32, ({
-                let h = self.next.heaps.last();
-                let l = self.next.active.slots;
-                let x = extended_heap(h,log,log.len());
-                &&& extensions(h,bytes,l[25].value,log)
-                &&& forall |j:int| 0 <= j < log.len() ==> (#[trigger] log[j]).out.is_ok()
-                &&& x == tail.start().heaps.last() && tail.start().active.slots[0] == l[25]
-                &&& x.words()[l[25].value as int]@.len() == 48
-                &&& x.words()[l[26].value as int]@.len() == 42
-            }),
+        requires self.sum_steps(fs,parent,id,bytes,log,extra,tail), n <= 32,
             digit_code(fs,reader), d.steps(fs,reader), ({
                 let l = self.next.active.slots;
                 let h = tail.exit().heaps.last();
@@ -13686,7 +13685,7 @@ impl ColumnCall {
                 &&& d.arguments(l[23].value,l[25].value,a,b,c,n)
                 &&& z.valid() && retains(&h,&z,l[25].value,h.words().len())
             }),
-        ensures d.returned(n), ({
+        ensures self.clock_tables(tail), d.returned(n), ({
             let h = d.caller.heaps.last();
             let z = d.resumed.heaps.last();
             let dst = self.next.active.slots[23].value as usize;
@@ -14050,6 +14049,73 @@ proof fn clock_board_words(a:ReplayHeap,z:ReplayHeap,t:u64,u:u64,g:u64,s:u64,sel
     keep_digit_input(a,z,s,u,f,21);
 }
 
+
+impl ColumnCall {
+    /// Relate both outputs of clock_board PC 97..122 to the original
+    /// tables. The caller supplies the count and selector at PC 97.
+    #[verifier::spinoff_prover]
+    pub proof fn clock_output(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        log:Seq<ColumnEffect>,extra:usize,tail:SumSuffix,clock:usize,reader:usize,board:usize,
+        w:ClockColumns)
+        requires self.sum_steps(fs,parent,id,bytes,log,extra,tail),
+            clock_sum_code(fs,clock,reader,board), w.entry(clock), w.steps(fs,clock,reader,board), ({
+                let l = self.next.active.slots;
+                let r = w.start().active.slots;
+                let a = tail.exit().heaps.last();
+                &&& r[2].value == l[23].value && r[3].value == l[24].value
+                &&& r[4].value == l[25].value && r[5].value == l[26].value
+                &&& retains(&a,&w.start().heaps.last(),l[25].value,a.words().len())
+            }),
+        ensures ({
+            let r = w.start().active.slots;
+            let m = r[11].value;
+            let n = (m-1) as u64;
+            let a = tail.exit().heaps.last();
+            let h = w.start().heaps.last();
+            let e = w.next.heaps.last();
+            let g = r[2].value as int;
+            let s = r[3].value as int;
+            let out = cat_words(&a,r[5].value,board_flags(r[8].value),21);
+            &&& w.board.bodies.len() == 20 && w.digits.body.visits.len() == 4
+            &&& w.code.at[118].active.vm.fuel+370 == w.start().active.vm.fuel
+            &&& w.code.at[121].active.vm.fuel+373 == w.start().active.vm.fuel
+            &&& w.next.active.id == clock && w.next.active.kind(fs) == Kind::Finish
+            &&& w.next.active.vm.frame.pc == 122 && w.next.callers == w.start().callers
+            &&& w.next.active.vm.stack == w.start().active.vm.stack.push(arg(0))
+            &&& e.words()[g]@ == h.words()[g]@ + sum_text(n,1,n ^ 1u64 ^ m,64)
+            &&& e.words()[s]@ == h.words()[s]@ + out
+            &&& h.grew(&e,1152+out.len()) && retains(&a,&e,r[4].value,a.words().len())
+        }),
+    {
+        w.prepare(fs,clock,reader,board);
+        let r = w.start().active.slots;
+        let (g,s,t,u) = (r[2].value,r[3].value,r[4].value,r[5].value);
+        let m = r[11].value;
+        let n = (m-1) as u64;
+        let c = n ^ 1u64 ^ m;
+        assert(c < 256) by(bit_vector) requires n < 256, m < 256, c == n ^ 1u64 ^ m;
+        self.read_sum_output(fs,parent,id,bytes,log,extra,tail,n,1,c,4,reader,w.digits);
+        w.pad(fs,clock,reader,board);
+        let a = tail.exit().heaps.last();
+        let h = w.start().heaps.last();
+        let x = w.digits.resumed.heaps.last();
+        let z = w.code.at[121].heaps.last();
+        let e = w.next.heaps.last();
+        assert(h.words()[t as int] == a.words()[t as int]);
+        let pad = a.words()[t as int]@[112] as int;
+        assert(t < pad < a.words().len());
+        assert(h.words()[pad] == a.words()[pad]);
+        clock_append(h,x,z,g,t,n,c);
+        assert forall |j:int| t <= j < a.words().len() implies
+            (#[trigger] z.words()[j]) == a.words()[j] by { assert(z.words()[j] == h.words()[j]); }
+        clock_board_words(a,z,t,u,g,s,r[8].value);
+        w.close(fs,clock,reader,board);
+        assert(z.words()[s as int] == h.words()[s as int]);
+        assert(e.words()[g as int] == z.words()[g as int]);
+        assert forall |j:int| t <= j < a.words().len() implies
+            (#[trigger] e.words()[j]) == a.words()[j] by { assert(e.words()[j] == z.words()[j]); }
+    }
+}
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {

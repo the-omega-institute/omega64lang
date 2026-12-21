@@ -1313,6 +1313,12 @@ mod call_regressions {
             assert_ne!(wrong,good);
             fs[clock].code[pc].kind = save;
         }
+        fs[clock].code[119].kind = Kind::Local(Local::Get(10));
+        assert!(!checked(&fs));
+        let (text,wrong,_,result) = run(&fs,92,TICK_LIMIT,None);
+        result.unwrap();
+        assert_eq!(text,good);
+        assert_ne!(wrong,sound);
     }
 
     #[test]
