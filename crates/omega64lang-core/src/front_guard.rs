@@ -14306,6 +14306,92 @@ impl ColumnCall {
     }
 }
 
+/// Column j reads the old digit, the digit of one, and the carry
+/// into j. The low bit of the carry word is always clear.
+pub open spec fn increment_column(old:u64,j:u64) -> u64 {
+    sum_cell(old,1,old ^ 1u64 ^ old.wrapping_add(1),j)
+}
+
+pub open spec fn increment_seen(n:u64,k:u64) -> bool {
+    exists |old:u64,j:u64| old < n && j < 64 && #[trigger] increment_column(old,j) == k
+}
+
+pub proof fn increment_digit(old:u64,j:u64)
+    requires j < 64,
+    ensures ({
+        let k = increment_column(old,j);
+        let after = old.wrapping_add(1);
+        let c = old ^ 1u64 ^ after;
+        &&& k < 8 && c & 1u64 == 0
+        &&& column_bit(k) == (after >> j) & 1u64
+        &&& j < 63 ==> column_next(k) == (c >> (j+1) as u64) & 1u64
+    }),
+{
+    let after = old.wrapping_add(1);
+    let c = old ^ 1u64 ^ after;
+    let k = increment_column(old,j);
+    assert(k < 8 && c & 1u64 == 0) by(bit_vector)
+        requires c == old ^ 1u64 ^ old.wrapping_add(1),
+            k == (((old >> j) & 1u64) << 2u64) | (((1u64 >> j) & 1u64) << 1u64) | ((c >> j) & 1u64);
+    column_truth(k);
+    let a = (k >> 2u64) & 1u64;
+    let b = (k >> 1u64) & 1u64;
+    let d = k & 1u64;
+    assert(a ^ b ^ d == (after >> j) & 1u64 &&
+        (j < 63 ==> ((a & b) | ((a ^ b) & d)) == (c >> j.wrapping_add(1)) & 1u64))
+        by(bit_vector)
+        requires j < 64, after == old.wrapping_add(1), c == old ^ 1u64 ^ after,
+            k == (((old >> j) & 1u64) << 2u64) | (((1u64 >> j) & 1u64) << 1u64) | ((c >> j) & 1u64),
+            a == (k >> 2u64) & 1u64, b == (k >> 1u64) & 1u64, d == k & 1u64;
+    if j < 63 { assert(j.wrapping_add(1) == j+1) by(bit_vector) requires j < 63; }
+}
+
+/// The zero column is padding even for a count of zero. Every other new
+/// flag has a witness among the first four additions in the low two bits.
+pub proof fn increment_exact(sel:u64,n:u64,k:u64)
+    requires k < 64,
+    ensures ((increment_bits(sel,n) >> k) & 1u64 != 0) <==>
+        ((sel >> k) & 1u64 != 0 || k == 0 || increment_seen(n,k)),
+{
+    let s0 = sel | 1u64;
+    let s1 = if n > 0 { s0 | 4u64 } else { s0 };
+    let s2 = if n > 1 { s1 | 66u64 } else { s1 };
+    let s3 = if n > 2 { s2 | 16u64 } else { s2 };
+    let z = increment_bits(sel,n);
+    let found = (k == 2 && n > 0) || ((k == 1 || k == 6) && n > 1)
+        || (k == 4 && n > 2) || (k == 5 && n > 3);
+    assert(((z >> k) & 1u64 != 0) <==> ((sel >> k) & 1u64 != 0 || k == 0 || found))
+        by(bit_vector)
+        requires k < 64,
+            s0 == sel | 1u64, s1 == (if n > 0 { s0 | 4u64 } else { s0 }),
+            s2 == (if n > 1 { s1 | 66u64 } else { s1 }),
+            s3 == (if n > 2 { s2 | 16u64 } else { s2 }),
+            z == (if n > 3 { s3 | 32u64 } else { s3 }),
+            found == ((k == 2 && n > 0) || ((k == 1 || k == 6) && n > 1)
+                || (k == 4 && n > 2) || (k == 5 && n > 3));
+    if found {
+        let old = if k == 2 {0u64} else if k == 1 || k == 6 {1u64} else if k == 4 {2u64} else {3u64};
+        let i = if k == 2 || k == 6 {0u64} else {1u64};
+        let c = old ^ 1u64 ^ old.wrapping_add(1);
+        assert(((((old >> i) & 1u64) << 2u64) | (((1u64 >> i) & 1u64) << 1u64)
+            | ((c >> i) & 1u64)) == k) by(bit_vector)
+            requires k == 1 || k == 2 || k == 4 || k == 5 || k == 6,
+                old == (if k == 2 {0u64} else if k == 1 || k == 6 {1u64} else if k == 4 {2u64} else {3u64}),
+                i == (if k == 2 || k == 6 {0u64} else {1u64}), c == old ^ 1u64 ^ old.wrapping_add(1);
+        assert(increment_column(old,i) == k);
+        assert(old < n && i < 64);
+        assert(increment_seen(n,k));
+    } else if increment_seen(n,k) {
+        let (old,i) = choose |old:u64,i:u64| old < n && i < 64 && #[trigger] increment_column(old,i) == k;
+        let c = old ^ 1u64 ^ old.wrapping_add(1);
+        assert(k == 0 || k == 2 || ((k == 1 || k == 6) && old >= 1)
+            || (k == 4 && old >= 2) || (k == 5 && old >= 3))
+            by(bit_vector)
+            requires i < 64, c == old ^ 1u64 ^ old.wrapping_add(1),
+                k == (((old >> i) & 1u64) << 2u64) | (((1u64 >> i) & 1u64) << 1u64) | ((c >> i) & 1u64);
+    }
+}
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
