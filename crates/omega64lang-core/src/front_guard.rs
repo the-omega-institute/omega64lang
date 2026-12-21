@@ -28437,6 +28437,48 @@ impl GeneralPrefix {
     }
 
     #[verifier::spinoff_prover]
+    proof fn first_gap(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.code.steps(fs,id,125,144),
+            self.code.at[125].active.vm.frame.pc == 125,self.code.at[125].active.slots.len() == 16,
+        ensures ({
+            let l = self.code.at[125].active.slots;
+            let v = self.code.at[131].active;
+            &&& v.vm.frame.pc == 131 && v.slots == l.update(10,v.slots[10])
+            &&& v.slots[10].value == first_one(l[10].value)
+        }),
+    {
+        let c = self.code;
+        c.general_op(fs,id,125);
+        c.general_op(fs,id,126);
+        c.general_op(fs,id,127);
+        c.general_op(fs,id,128);
+        c.general_op(fs,id,129);
+        c.general_op(fs,id,130);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn test_run(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.code.steps(fs,id,125,144),
+            self.code.at[131].active.vm.frame.pc == 131,self.code.at[131].active.slots.len() == 16,
+        ensures ({
+            let l = self.code.at[131].active.slots;
+            let v = self.code.at[139].active;
+            &&& v.vm.frame.pc == 139 && v.slots == l.update(5,v.slots[5])
+            &&& v.slots[5].value == run(l[4].value,l[9].value) as u64
+        }),
+    {
+        let c = self.code;
+        c.general_op(fs,id,131);
+        c.general_op(fs,id,132);
+        c.general_op(fs,id,133);
+        c.general_op(fs,id,134);
+        c.general_op(fs,id,135);
+        c.general_op(fs,id,136);
+        c.general_op(fs,id,137);
+        c.general_op(fs,id,138);
+    }
+
+    #[verifier::spinoff_prover]
     proof fn detect(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize)
         requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.gap_steps(r,fs,id,slots,neg),
             self.code.at[119].active.vm.frame.pc == 119,self.code.at[119].active.slots.len() == 16,
@@ -28469,20 +28511,8 @@ impl GeneralPrefix {
         c.general_op(fs,id,123);
         assert(fs[id as int].code@[124].kind == Kind::If(177));
         if c.trial_start_taken(124) {
-            c.general_op(fs,id,125);
-            c.general_op(fs,id,126);
-            c.general_op(fs,id,127);
-            c.general_op(fs,id,128);
-            c.general_op(fs,id,129);
-            c.general_op(fs,id,130);
-            c.general_op(fs,id,131);
-            c.general_op(fs,id,132);
-            c.general_op(fs,id,133);
-            c.general_op(fs,id,134);
-            c.general_op(fs,id,135);
-            c.general_op(fs,id,136);
-            c.general_op(fs,id,137);
-            c.general_op(fs,id,138);
+            self.first_gap(fs,id);
+            self.test_run(fs,id);
             let m = z[139].active.slots;
             assert(ext_equal(m,z[119].active.slots.update(5,m[5]).update(10,m[10])));
         }
