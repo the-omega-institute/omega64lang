@@ -17998,6 +17998,7 @@ impl FinalScan {
         neg:usize,used:usize,slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,
         scan:ProperScan,slot:u64)
         requires 8 <= slot < 16, select_clock_code(fs,board,id,guard,neg),select.trial_steps(fs,board,id),
+            slot == 12 && select.start().active.slots[11].value >= 19 ==> low_checked(),
             select.start().active.vm.frame.pc == 47,select.start().active.slots.len() == 15,
             select.start().active.slots[11].value < 28,select.entered == prefix.start(),
             select.start().active.slots[11].value == crate::native_k5::divisions(
@@ -18025,7 +18026,7 @@ impl FinalScan {
             let y = l[1].value;
             let count = l[11].value;
             slot_set(select.trial_mask(),slot) ==
-                (chain_seen(x,y,slot) || (count >= 19 && slot == 12) || (count >= 22 && slot == 15))
+                (chain_seen(x,y,slot) || (count >= 22 && slot == 15))
         }),
     {
         self.composed(fs,board,id,guard,neg,used,slots,hard,prefix,select,scan);
@@ -19269,13 +19270,18 @@ proof fn eleven_exception(x:u64,y:u64)
 // A preset is not itself evidence. Account for 100 and 111 separately.
 pub proof fn trial_preset_exact(x:u64,y:u64,count:u64,slot:u64)
     requires count == crate::native_k5::divisions(x,y),8 <= slot < 16,
+        slot == 12 && count >= 19 ==> low_checked(),
     ensures ({
         let set = slot_set(trial_start_mask(x,y,count),slot);
-        &&& (set || chain_seen(x,y,slot)) == (chain_seen(x,y,slot)
-            || (count >= 19 && slot == 12) || (count >= 22 && slot == 15))
+        &&& (set || chain_seen(x,y,slot)) == (chain_seen(x,y,slot) || (count >= 22 && slot == 15))
         &&& count >= 4 && slot == 11 ==> chain_seen(x,y,slot) == !trial_start_exception(x,y)
     }),
 {
+    if slot == 12 && count >= 19 {
+        let t = choose |t:Seq<Vec<(u128,u128)>>| low_valid(t);
+        low_certificate(t);
+        assert(chain_seen(x,y,12));
+    }
     let exc = trial_start_exception(x,y);
     let sel = trial_start_mask(x,y,count);
     assert(slot_set(sel,slot) == ((count >= 4 && (slot == 8 || slot == 9 || slot == 10
@@ -19688,6 +19694,296 @@ pub proof fn saturated_trials(x:u64,y:u64,slot:u64)
     } else { preset_four(x,y,slot); }
 }
 
+// Every 100 position has n=1, b=0 and difference=1.
+proof fn absent100_word(a:u64,b:u64,k:u64)
+    requires b > 0,k < 64,!pair_seen(a,b,12),
+    ensures ({
+        let n = crate::division_proof::trial_word(a,b,k);
+        n & (b ^ u64::MAX) & n.wrapping_sub(b) == 0
+    }),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let n = trial_word(a,b,k);
+    let w = n & (b ^ u64::MAX) & n.wrapping_sub(b);
+    if w != 0 {
+        assert(1u64 == 1u64 & 0u64.wrapping_sub(1)) by(bit_vector);
+        let j = slots_power_find(w,1);
+        assert(trial_column(n,b,j) == 12) by(bit_vector)
+            requires w == n & (b ^ u64::MAX) & n.wrapping_sub(b),j < 64,(w >> j) & 1 != 0;
+        assert(trial_seen(a,b,k,12));
+        assert(pair_seen(a,b,12));
+    }
+}
+
+// Each of the 128 odd residues is encoded by dropping its last bit.
+// Row 1 is exact division, rows 2..18 bound nonterminal continuations.
+spec fn low_index(a:u64,b:u64) -> int {
+    (((a & 255) >> 1) as int)*128 + ((b & 255) >> 1) as int
+}
+
+spec fn low_shape(t:Seq<Vec<(u128,u128)>>) -> bool {
+    t.len() >= 19 && forall |i:int| 1 <= i <= 18 ==> (#[trigger] t[i]).len() == 16384
+}
+
+spec fn low_edge(t:Seq<Vec<(u128,u128)>>,b:u64,c:u64,q:u64,n:int) -> bool {
+    let i = low_index(q.wrapping_mul(b).wrapping_add(c),b);
+    let p = t[n]@[i];
+    let child = if c == 0 { (b as u128,0u128) } else { t[n-1]@[low_index(b,c)] };
+    &&& p.0 <= q as int*child.0 + child.1
+    &&& p.1 <= child.0
+}
+
+spec fn low_case(t:Seq<Vec<(u128,u128)>>,b:u64,c:u64,q:u64) -> bool {
+    if c == 0 { low_edge(t,b,0,q.wrapping_add(1),1) }
+    else { forall |n:int| 2 <= n <= 18 ==> #[trigger] low_edge(t,b,c,q,n) }
+}
+
+spec fn low_domain(b:u64,c:u64) -> bool {
+    b < 256 && b & 1 == 1 && c < 256 && (c == 0 || c & 1 == 1)
+        && c & (b ^ u64::MAX) & c.wrapping_sub(b) == 0
+}
+
+spec fn low_all(t:Seq<Vec<(u128,u128)>>,b:u64,c:u64) -> bool {
+    low_domain(b,c) ==> forall |q:u64| 2 <= q <= 256 && q & 1 == 0 ==>
+        #[trigger] low_case(t,b,c,q)
+}
+
+spec fn low_valid(t:Seq<Vec<(u128,u128)>>) -> bool {
+    &&& low_shape(t)
+    &&& forall |i:int| 0 <= i < 16384 ==> (#[trigger] t[18]@[i]).0 > u64::MAX
+    &&& forall |b:u64,c:u64| #[trigger] low_all(t,b,c)
+}
+
+spec fn preset_100() -> bool {
+    forall |x:u64,y:u64| #[trigger] crate::native_k5::divisions(x,y) >= 19 ==> chain_seen(x,y,12)
+}
+
+pub closed spec fn low_checked() -> bool {
+    exists |t:Seq<Vec<(u128,u128)>>| low_valid(t)
+}
+
+// Use the smallest positive even representative, or the smallest odd
+// representative >= 3 on the last division (residue 1 then costs 257).
+proof fn low_suffix(t:Seq<Vec<(u128,u128)>>,a:u64,b:u64)
+    requires low_valid(t), a > b > 0, a & 1 == 1, !chain_seen(a,b,12),
+    ensures ({
+        let n = crate::native_k5::divisions(a,b);
+        let p = t[n]@[low_index(a,b)];
+        &&& 1 <= n < 18
+        &&& p.0 <= a && p.1 <= b
+    }),
+    decreases b,
+{
+    use crate::native_k5::divisions;
+    reveal_with_fuel(divisions,3);
+    reveal_with_fuel(chain_seen,2);
+    low_odd(a,b);
+    let n = divisions(a,b);
+    let c = (a%b) as u64;
+    let q = (a/b) as u64;
+    let br = b & 255;
+    let cr = c & 255;
+    let k = (q.wrapping_sub(2) & 254).wrapping_add(2);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a as int,b as int);
+    vstd::arithmetic::div_mod::lemma_div_pos_is_pos(a as int,b as int);
+    let quotient = a as int/b as int;
+    assert(0 < quotient <= a) by(nonlinear_arith)
+        requires quotient >= 0, a as int == b*quotient+c, c < b < a, c >= 0;
+    assert(q > 0 && q*b+c == a) by(nonlinear_arith)
+        requires q == quotient,quotient > 0,a as int == b*quotient+c;
+    assert(q.wrapping_mul(b).wrapping_add(c) == a);
+    if c != 0 {
+        low_odd(b,c);
+        absent100_word(a,b,0);
+        let u = crate::division_proof::trial_word(a,b,0);
+        clock_final_exact(0,a,b,false,12);
+        assert(u == c) by(bit_vector)
+            requires u == ((((a>>1u64)%b)<<1u64)|(a&1u64)),
+                c == (if u < b { u } else { u.wrapping_sub(b) }),
+                a & 1 == 1,c & 1 == 1,b & 1 == 1;
+        low_suffix(t,b,c);
+        assert(q != 1) by(bit_vector) requires a & 1 == 1,b & 1 == 1,c & 1 == 1,
+            q.wrapping_mul(b).wrapping_add(c) == a;
+    }
+    assert(1 <= n <= 18);
+    let qr = if cr == 0 { k.wrapping_add(1) } else { k };
+    assert(q >= 2) by(nonlinear_arith) requires q > 0,q*b+c == a,
+        a > b > 0, c == 0 || (q != 1);
+    assert(low_domain(br,cr) && 2 <= k <= 256 && k & 1 == 0 && qr <= q
+        && (cr == 0) == (c == 0) && low_index(a,b) == low_index(qr.wrapping_mul(br).wrapping_add(cr),br)
+        && low_index(b,c) == low_index(br,cr) && br <= b) by(bit_vector)
+        requires a & 1 == 1,b & 1 == 1, c == 0 || (c & 1 == 1 && c & (b ^ u64::MAX) & c.wrapping_sub(b) == 0),
+            br == b & 255,cr == c & 255,q >= 2,q.wrapping_mul(b).wrapping_add(c) == a,
+            k == (q.wrapping_sub(2) & 254).wrapping_add(2),qr == (if cr == 0 { k.wrapping_add(1) } else { k });
+    assert(low_all(t,br,cr));
+    assert(low_case(t,br,cr,k));
+    assert(low_edge(t,br,cr,qr,n));
+    let child = if cr == 0 { (br as u128,0u128) } else { t[n-1]@[low_index(br,cr)] };
+    assert(child.0 <= b && child.1 <= c);
+    assert(qr as int*child.0 + child.1 <= a) by(nonlinear_arith)
+        requires child.0 <= b,child.1 <= c,qr <= q,q*b+c == a;
+    assert(0 <= low_index(a,b) < 16384) by(bit_vector);
+    assert(t[n]@[low_index(a,b)].0 <= a);
+}
+
+proof fn low_certificate(t:Seq<Vec<(u128,u128)>>)
+    requires low_valid(t),
+    ensures preset_100(),
+{
+    use crate::native_k5::divisions;
+    assert forall |x:u64,y:u64| #[trigger] divisions(x,y) >= 19 implies chain_seen(x,y,12) by {
+        if !chain_seen(x,y,12) {
+            reveal_with_fuel(divisions,2);
+            reveal_with_fuel(chain_seen,2);
+            let r = (x%y) as u64;
+            assert(y > r > 0 && divisions(y,r) >= 18);
+            if x == 0 { vstd::arithmetic::div_mod::lemma_small_mod(0,y as nat); }
+            low_odd(x,y);
+            low_suffix(t,y,r);
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(i =>
+    ensures i == low_index(a,b), i < 16384,
+))]
+fn low_offset(a:u64,b:u64) -> usize {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(((a & 255) >> 1) < 128 && ((b & 255) >> 1) < 128) by(bit_vector);
+    }
+    ((a & 255) >> 1) as usize * 128 + ((b & 255) >> 1) as usize
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires low_shape(t@),low_domain(b,c),2 <= q <= 256,q & 1 == 0,
+    ensures ok ==> low_case(t@,b,c,q),
+))]
+fn low_check_case(t:&[Vec<(u128,u128)>],b:u64,c:u64,q:u64) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(q*b+c < 65536 && (q+1)*b < 65536) by(nonlinear_arith)
+            requires q <= 256,b < 256,c < 256;
+    }
+    if c == 0 {
+        let odd = q + 1;
+        let a = odd * b;
+        let p = t[1][low_offset(a,b)];
+        return p.0 <= a as u128 && p.1 <= b as u128;
+    }
+    let i = low_offset(q*b+c,b);
+    let j = low_offset(b,c);
+    let mut n = 2usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 2 <= n <= 19,c != 0,low_shape(t@),low_domain(b,c),2 <= q <= 256,
+            i < 16384,j < 16384,
+            i == low_index(q.wrapping_mul(b).wrapping_add(c),b),j == low_index(b,c),
+            forall |m:int| 2 <= m < n ==> #[trigger] low_edge(t@,b,c,q,m),
+        decreases 19-n,
+    ))]
+    while n <= 18 {
+        let p = t[n][i];
+        let child = t[n-1][j];
+        if child.0 > 1u128 << 64 || child.1 > 1u128 << 64 { return false; }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(1u128 << 64 == 18446744073709551616u128) by(bit_vector);
+            assert(q*child.0 <= u128::MAX && q*child.0+child.1 <= u128::MAX)
+                by(nonlinear_arith) requires q <= 256,
+                    child.0 <= 18446744073709551616,child.1 <= 18446744073709551616;
+        }
+        if p.0 > (q as u128)*child.0+child.1 || p.1 > child.0 { return false; }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(low_edge(t@,b,c,q,n as int)); }
+        n += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires low_shape(t@),
+    ensures ok ==> low_all(t@,b,c),
+))]
+fn low_check_pair(t:&[Vec<(u128,u128)>],b:u64,c:u64) -> bool {
+    if b >= 256 || b & 1 != 1 || c >= 256 || (c != 0 && c & 1 != 1)
+        || c & (b ^ u64::MAX) & c.wrapping_sub(b) != 0 { return true; }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(2u64 & 1 == 0) by(bit_vector); }
+    let mut q = 2u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 2 <= q <= 258,q & 1 == 0,low_shape(t@),low_domain(b,c),
+            forall |k:u64| 2 <= k < q && k & 1 == 0 ==> #[trigger] low_case(t@,b,c,k),
+        decreases 258-q,
+    ))]
+    while q <= 256 {
+        if !low_check_case(t,b,c,q) { return false; }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(q.wrapping_add(2) & 1 == 0 && q.wrapping_add(1) & 1 == 1)
+            by(bit_vector) requires q & 1 == 0; }
+        q += 2;
+    }
+    true
+}
+
+/// Validate the meter's lower bounds without trusting its edge list,
+/// minima, saturation or pruning. Only the audit needs this certificate.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> low_checked(),
+))]
+pub fn check_preset_100(t:&[Vec<(u128,u128)>]) -> bool {
+    if t.len() < 19 { return false; }
+    let mut n = 1usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 1 <= n <= 19,t.len() >= 19,
+            forall |i:int| 1 <= i < n ==> (#[trigger] t@[i]).len() == 16384,
+        decreases 19-n,
+    ))]
+    while n <= 18 {
+        if t[n].len() != 16384 { return false; }
+        n += 1;
+    }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 16384,low_shape(t@),
+            forall |j:int| 0 <= j < i ==> (#[trigger] t@[18]@[j]).0 > u64::MAX,
+        decreases 16384-i,
+    ))]
+    while i < 16384 {
+        if t[18][i].0 <= u64::MAX as u128 { return false; }
+        i += 1;
+    }
+    let mut b = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant b <= 256,low_shape(t@),
+            forall |v:u64,w:u64| v < b ==> #[trigger] low_all(t@,v,w),
+        decreases 256-b,
+    ))]
+    while b < 256 {
+        let mut c = 0u64;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant c <= 256,b < 256,low_shape(t@),
+                forall |w:u64| w < c ==> #[trigger] low_all(t@,b,w),
+            decreases 256-c,
+        ))]
+        while c < 256 {
+            if !low_check_pair(t,b,c) { return false; }
+            c += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert forall |w:u64| #[trigger] low_all(t@,b,w) by {} }
+        b += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |v:u64,w:u64| #[trigger] low_all(t@,v,w) by {}
+        assert(low_valid(t@));
+        assert(low_checked());
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,

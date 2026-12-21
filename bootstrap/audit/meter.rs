@@ -852,7 +852,7 @@ fn may_lack_100(a: usize, b: usize, q: usize) -> bool {
 // of (a,b) by an upper bound for a and a lower bound for b.
 type Widths100 = [[(usize, usize); 28]; 28];
 
-fn absent_100_widths() -> Widths100 {
+fn suffixes_100() -> (Vec<Vec<(u128,u128)>>, Vec<Vec<(usize,u128)>>) {
     // If call 2 still lacks 100, the first divisor was odd. All final
     // trials have already run, so no odd dividend can be followed by
     // an even divisor (bit 0 would give 100). From call 2 we have a>b.
@@ -897,6 +897,16 @@ fn absent_100_widths() -> Widths100 {
         }
         need.push(lower);
     }
+    (need, completed)
+}
+
+fn absent_100_widths() -> Widths100 {
+    const M: usize = MODULUS;
+    const N: usize = M / 2;
+    let (need, completed) = suffixes_100();
+    // Validate the actual suffix table before using the round-19 preset.
+    // The checker enumerates divisors, remainders and quotients independently.
+    assert!(omega64lang_core::front_guard::check_preset_100(&need));
     let floor = |cap: u128, s: usize| {
         let a = (2 * (s / N) + 1) as u128;
         if cap < a { 0 } else { cap - (cap - a) % M as u128 }
@@ -1667,6 +1677,20 @@ fn clock_meter_requires_the_proved_100_threshold() {
     compiler_calls(&Meter::parse(&bad));
 }
 
+
+#[test]
+fn clock_100_rejects_false_suffix_bounds() {
+    use omega64lang_core::front_guard::check_preset_100;
+    let (mut t, _) = suffixes_100();
+    assert!(check_preset_100(&t));
+    // State (1,1) mod 256 admits the terminal pair (257,1).
+    // Its predecessor with q=2 has residues (3,1) and value 515.
+    for (row, index, bad) in [(1,0,258), (2,128,516), (18,0,u64::MAX as u128)] {
+        let saved = std::mem::replace(&mut t[row][index].0, bad);
+        assert!(!check_preset_100(&t), "row {row} index {index}");
+        t[row][index].0 = saved;
+    }
+}
 
 #[test]
 fn clock_trials_include_each_slot_at_its_proved_threshold() {
