@@ -1718,6 +1718,48 @@ mod call_regressions {
     }
 
     #[test]
+    fn widest_prefix_pruning_preserves_reachable_columns() {
+        use omega64lang_core::{control::Local,front_guard::check_slots_ones};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_slots ");
+        let neg=front_id(&fs,"fn not ");
+        let used=front_id(&fs,"fn div_used ");
+        let check=|fs:&[Function]| check_slots_ones(fs,id,neg,used);
+        assert!(check(&fs),"{:?}",&fs[id].code[644..805]);
+        let run=|fs:&[Function],a:u64,b:u64,seed:u64,pos:u64| {
+            let mut vm=interpreter(fs,29240);
+            let mut slots=[Word::default();64];
+            slots[..4].copy_from_slice(&[literal(seed),literal(a),literal(b),literal(pos)]);
+            let mut stack=vec![literal(42)];
+            vm.function(id,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            stack[1].value
+        };
+        for b in [7u64,9,13,18,19,25,73,129,(1<<63)+5,u64::MAX-2,u64::MAX] {
+            for a in [0,1,10,18,23,37,52,63,b,b.wrapping_mul(2),b.wrapping_mul(4),
+                0xaaaaaaaaaaaaaaaa,u64::MAX-1,u64::MAX] {
+                let last=scalar_final(a,b,true).1;
+                let all=(1..64).fold(last,|w,k| w|scalar_final(a>>k,b,true).1);
+                for pos in 0..=2 {
+                    let extra=if pos==2 {0x4f00|if b%2==0 {4096} else {0}} else {0};
+                    for seed in [extra,0x4f00,0x7f00,0xef00] {
+                        assert_eq!(run(&fs,a,b,last|seed,pos),all|seed|extra,"{a}/{b} pos={pos} seed={seed:#x}");
+                    }
+                }
+            }
+        }
+        // Zeroing either threshold discards a real witness and returns too early.
+        for (a,pc,seed,missing) in [(10,735,0xef00,4096),(18,764,0x7f00,32768)] {
+            let seed=seed|scalar_final(a,13,true).1;
+            assert_eq!(run(&fs,a,13,seed,0),0xff00);
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
+            assert_eq!(run(&fs,a,13,seed,0),0xff00^missing,"{a}/13 pc {pc}");
+            assert!(!check(&fs),"{a}/13 pc {pc}");
+            fs[id].code[pc].kind=old;
+        }
+    }
+
+    #[test]
     fn early_pair_preset_is_a_subset_of_real_trial_columns() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
