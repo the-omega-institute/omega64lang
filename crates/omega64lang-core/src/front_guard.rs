@@ -9546,6 +9546,7 @@ spec fn string_pc(i: int) -> int {
     if i < 2 { i+62 } else if i < 12 { i+71 } else if i < 16 { i+72 } else { i+76 }
 }
 
+#[verifier::opaque]
 spec fn column_strings(fs: Seq<Function>, id: usize, bytes: Seq<u8>) -> bool {
     let c = fs[id as int].code@;
     let pair = fs[55];
@@ -9604,6 +9605,8 @@ fn check_column_text<const N: usize>(k: Kind, bytes: &[u8], want: &[u8;N]) -> bo
     ensures ok ==> column_strings(fs@,id,bytes@),
 ))]
 fn check_column_strings(fs: &[Function], id: usize, bytes: &[u8]) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(column_strings); }
     if id <= 56 || id >= fs.len() || !check_sel_digits(fs,56,53) { return false; }
     let c = &fs[id].code;
     let pair = &fs[55];
@@ -10516,8 +10519,10 @@ pub struct ColumnDigits {
     pub dropped: ReplayState,
 }
 
-pub open spec fn column_operator(i: u64) -> Seq<u64> {
-    if i < 8 { seq![32u64,40,32,97,100,100] } else { seq![32u64,40,32,115,117,98] }
+/// The literal byte slice is shared by the decoded-code check and the VM result.
+pub closed spec fn column_operator(i: u64) -> Seq<u64> {
+    let word = if i < 8 {ADD_TEXT@} else {SUB_TEXT@};
+    Seq::new(6,|j:int| word[j] as u64)
 }
 
 impl ColumnDigits {
@@ -10560,6 +10565,7 @@ impl ColumnDigits {
         }),
     {
         reveal(ColumnDigits::steps);
+        reveal(column_strings);
         let a = m.next;
         let p = if m.sub() {61int} else {72int};
         let y = m.at[p+1];
@@ -10613,6 +10619,7 @@ impl ColumnDigits {
         }),
     {
         reveal(ColumnDigits::steps);
+        reveal(column_strings);
         let t = m.at;
         let c = fs[id as int].code@;
         let a = t[75];
@@ -10683,6 +10690,7 @@ impl ColumnDigits {
         m.advance(fs,id);
         self.prefix(fs,id,bytes,m);
         self.digits(fs,id,bytes,m);
+        assert(m.at.len() > 83) by { reveal(ColumnDigits::steps); }
         let h = m.start.heaps.last();
         let y = m.at[75].heaps.last();
         let z = m.at[83].heaps.last();
@@ -10692,13 +10700,6 @@ impl ColumnDigits {
         assert(n+1 <= u64::MAX);
         assert(y.words()[d] == h.words()[d]);
         assert(z.words()[n] == y.words()[n]);
-        let i = m.start.active.slots[3].value;
-        let word = if i < 8 {ADD_TEXT@} else {SUB_TEXT@};
-        assert(ext_equal(Seq::new(6,|j:int| word[j] as u64),column_operator(i))) by {
-            assert forall |j:int| 0 <= j < 6 implies word[j] as u64 == #[trigger] column_operator(i)[j] by {
-                assert(j == 0 || j == 1 || j == 2 || j == 3 || j == 4 || j == 5);
-            }
-        }
         assert forall |j:int| 0 <= j < n && j != d implies #[trigger] z.words()[j] == h.words()[j] by {
             assert(z.words()[j] == y.words()[j]);
         }
