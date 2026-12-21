@@ -13928,6 +13928,92 @@ impl ClockColumns {
         x.execute(fs,id,118,CLOCK_PAD@[6]);
         x.execute(fs,id,119,CLOCK_PAD@[7]);
         x.execute(fs,id,120,CLOCK_PAD@[8]);
+        let b = x.at[121];
+        assert(x.at[113].active.vm.fuel + 2 == v.fuel);
+        assert(x.at[118].active.vm.fuel+370 == self.start().active.vm.fuel);
+        assert(b.active.vm.fuel+373 == self.start().active.vm.fuel);
+        assert(b.active.slots == self.digits.caller.active.slots);
+        assert(b.callers == self.start().callers && b.heaps.len() > 0);
+        assert(ext_equal(b.active.vm.stack,s.push(l[3]).push(l[8]).push(l[5])));
+        assert(cat_step(&self.digits.resumed.heaps.last(),&b.heaps.last(),l[2].value,l[4].value,112));
+    }
+}
+
+
+/// The initial 8 columns and final 56-column append touch only goal.
+/// Source strings may be shared, but the pad must remain read-only.
+proof fn clock_append(h:ReplayHeap,x:ReplayHeap,z:ReplayHeap,g:u64,t:u64,a:u64,c:u64)
+    requires a < 256, c < 256, 0 < g < t < h.words().len(),
+        h.words()[t as int]@.len() == 113, ({
+            let pad = h.words()[t as int]@[112] as int;
+            &&& t < pad < h.words().len() && h.words()[pad]@ == sum_text(0,0,0,56)
+        }),
+        h.edited(&x,g as usize,h.words()[g as int]@+sum_text(a,1,c,8)), h.grew(&x,144),
+        cat_step(&x,&z,g,t,112),
+    ensures h.edited(&z,g as usize,h.words()[g as int]@+sum_text(a,1,c,64)),
+        h.grew(&z,1152), z.valid(),
+{
+    assert(x.words()[t as int] == h.words()[t as int]);
+    let pad = h.words()[t as int]@[112] as int;
+    assert(x.words()[pad] == h.words()[pad]);
+    sum_size(0,0,0,56);
+    clock_text(a,c,56);
+    let old = h.words()[g as int]@;
+    let low = sum_text(a,1,c,8);
+    let high = sum_text(0,0,0,56);
+    assert(ext_equal((old+low)+high,old+(low+high)));
+    assert forall |j:int| 0 <= j < h.words().len() && j != g implies
+        (#[trigger] z.words()[j]) == h.words()[j] by { assert(z.words()[j] == x.words()[j]); }
+}
+
+proof fn clock_keys(sel:u64)
+    ensures forall |i:int| 0 <= i < 21 ==> div_key(#[trigger] board_flags(sel)[i],true),
+{
+    assert forall |i:int| 0 <= i < 21 implies div_key(#[trigger] board_flags(sel)[i],true)
+    by {
+        if i < 20 { assert(board_flags(sel)[i] == board_index(sel,i as u64)); }
+    }
+}
+
+impl ClockColumns {
+    /// Finish on the original stack. The last board string at index 41
+    /// is included even when none of the first twenty flags is set.
+    #[verifier::spinoff_prover]
+    proof fn close(self,fs:Seq<Function>,id:usize,reader:usize,board:usize)
+        requires clock_sum_code(fs,id,reader,board), self.steps(fs,id,reader,board),
+            self.entry(id), self.digits.returned(4), self.digits.resumed.heaps.last().valid(), ({
+                let l = self.start().active.slots;
+                let z = self.code.at[121].heaps.last();
+                &&& cat_ready(&z,l[3].value,l[5].value,board_flags(l[8].value))
+            }),
+        ensures ({
+            let a = self.start();
+            let l = a.active.slots;
+            let w = self.code.at[121];
+            let z = self.next;
+            let b = z.active;
+            &&& self.board.bodies.len() == 20
+            &&& z.callers == a.callers && b.id == id && b.vm.frame.pc == 122 && b.kind(fs) == Kind::Finish
+            &&& b.vm.frame.depth == a.active.vm.frame.depth && b.vm.frame.base == a.active.vm.frame.base
+            &&& b.vm.stack == a.active.vm.stack.push(arg(0)) && b.slots == w.active.slots
+            &&& z.heaps.len() == w.heaps.len()+42
+            &&& cat_prefix(&w.heaps.last(),&z.heaps.last(),l[3].value,l[5].value,board_flags(l[8].value),21)
+        }),
+    {
+        self.pad(fs,id,reader,board);
+        reveal(ClockColumns::steps);
+        let a = self.start();
+        let s = a.active.vm.stack;
+        let l = a.active.slots;
+        let call = self.code.at[121].active;
+        let b = self.board.start.active;
+        assert(b.id == board && b.vm.frame.base == s.len());
+        assert(b.slots[0] == l[3] && b.slots[1] == l[8] && b.slots[2] == l[5]);
+        assert(b.slots[3].value == 0);
+        assert(ext_equal(call.vm.stack.take(s.len() as int),s));
+        self.board.finish(fs,board);
+        assert(self.board.end.next.callers.last() == call);
+        assert(ext_equal(self.board.end.next.callers.drop_last(),a.callers));
     }
 }
 
