@@ -28407,6 +28407,7 @@ proof fn near_column(p:u64,b:u64)
     let e5 = e4 & ((p ^ u64::MAX) << 5);
     let e6 = e5 & ((p ^ u64::MAX) << 6);
     let e7 = e6 & ((p ^ u64::MAX) << 7);
+    reveal_with_fuel(near_edges,8);
     assert(e1 == near_edges(p,1));
     assert(e2 == near_edges(p,2));
     assert(e3 == near_edges(p,3));

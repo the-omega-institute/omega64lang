@@ -1987,6 +1987,20 @@ mod call_regressions {
         }
     }
 
+    fn run_last_slot(fs:&[Function],hard:usize,a:u64,b:u64) -> u64 {
+        let mut vm=interpreter(fs,29240);
+        let mut slots=[Word::default();64];
+        slots[..3].copy_from_slice(&[literal(0x7f00),literal(a),literal(b)]);
+        let mut stack=vec![literal(42)];
+        vm.function(hard,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+        assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+        stack[1].value
+    }
+
+    fn scalar_last_slot(a:u64,b:u64) -> u64 {
+        (1..64).fold(0x7f00,|s,k| s|scalar_final(a>>k,b,true).1)
+    }
+
     #[test]
     fn wide_last_slot_detects_every_near_distance_and_the_long_boundary() {
         use omega64lang_core::{control::Local,front_guard::check_trial_dispatch};
@@ -1996,16 +2010,6 @@ mod call_regressions {
         let hard=front_id(&fs,"fn clock_hard ");
         let tail=front_id(&fs,"fn clock_111 ");
         let check=|fs:&[Function]| check_trial_dispatch(fs,trial,small,hard);
-        let run=|fs:&[Function],a:u64,b:u64| {
-            let mut vm=interpreter(fs,29240);
-            let mut slots=[Word::default();64];
-            slots[..3].copy_from_slice(&[literal(0x7f00),literal(a),literal(b)]);
-            let mut stack=vec![literal(42)];
-            vm.function(hard,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
-            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
-            stack[1].value
-        };
-        let reference=|a:u64,b:u64| (1..64).fold(0x7f00,|s,k| s|scalar_final(a>>k,b,true).1);
         assert!(check(&fs));
         // At bit j, the divisor has two ones d places apart. A lower
         // trial one just outside the gap excludes longer runs ending at j.
@@ -2014,7 +2018,7 @@ mod call_regressions {
                 let x=1u64<<j;
                 let b=x|(x>>d);
                 for p in [x,x|(x>>(d+1)),x|(x>>d),2*x-1] {
-                    assert_eq!(run(&fs,2*p,b),reference(2*p,b),"p={p} b={b}");
+                    assert_eq!(run_last_slot(&fs,hard,2*p,b),scalar_last_slot(2*p,b),"p={p} b={b}");
                 }
             }
         }
@@ -2022,10 +2026,10 @@ mod call_regressions {
         for (pc,a,b,v) in (1..=6).map(|d| (27+23*(d-1),65536+(32768>>d),32768+(32768>>d),0))
             .chain([(154,65536,33024,0),(164,131070,32768,32768)]) {
             let f=tail;
-            let want=reference(a,b);
-            assert_eq!(run(&fs,a,b),want);
+            let want=scalar_last_slot(a,b);
+            assert_eq!(run_last_slot(&fs,hard,a,b),want);
             let old=std::mem::replace(&mut fs[f].code[pc].kind,Kind::Local(Local::Push(v)));
-            let bad=run(&fs,a,b);
+            let bad=run_last_slot(&fs,hard,a,b);
             assert_ne!(bad,want,"{f} pc {pc}, {a}/{b}");
             if check(&fs) {missed.push((pc,a,b,want,bad));}
             fs[f].code[pc].kind=old;
@@ -2044,32 +2048,22 @@ mod call_regressions {
         let tail=front_id(&fs,"fn clock_111 ");
         let packed=front_id(&fs,"fn clock_111_small ");
         let check=|fs:&[Function]| check_trial_dispatch(fs,trial,small,hard);
-        let run=|fs:&[Function],a:u64,b:u64| {
-            let mut vm=interpreter(fs,29240);
-            let mut slots=[Word::default();64];
-            slots[..3].copy_from_slice(&[literal(0x7f00),literal(a),literal(b)]);
-            let mut stack=vec![literal(42)];
-            vm.function(hard,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
-            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
-            stack[1].value
-        };
-        let reference=|a:u64,b:u64| (1..64).fold(0x7f00,|s,k| s|scalar_final(a>>k,b,true).1);
         assert!(check(&fs));
         for b in [1u64,3,5,7,11,63,65,127,128,129,257,1033,16385,32767,32768,
             32769,65535,65537,(1<<62)+1,(1<<63)+1,u64::MAX] {
             for a in (0..128).chain([b,b.wrapping_mul(4).wrapping_sub(1),b.wrapping_mul(4),
                 255,256,510,512,3010,65534,65535,65536,65537,1<<63,u64::MAX]) {
-                assert_eq!(run(&fs,a,b),reference(a,b),"{a}/{b}");
+                assert_eq!(run_last_slot(&fs,hard,a,b),scalar_last_slot(a,b),"{a}/{b}");
             }
         }
         let mut missed=Vec::new();
         for (f,pc,a,b,v) in [(hard,16,29,5,0),(last,30,29,5,0),(last,42,56,5,2),
             (last,10,8,5,0),(last,46,32,5,0),(tail,4,8,5,0),
             (packed,21,8,5,0),(packed,35,256,129,0),(packed,68,262,131,0)] {
-            let want=reference(a,b);
-            assert_eq!(run(&fs,a,b),want);
+            let want=scalar_last_slot(a,b);
+            assert_eq!(run_last_slot(&fs,hard,a,b),want);
             let old=std::mem::replace(&mut fs[f].code[pc].kind,Kind::Local(Local::Push(v)));
-            let bad=run(&fs,a,b);
+            let bad=run_last_slot(&fs,hard,a,b);
             assert_ne!(bad,want,"{f} pc {pc}, {a}/{b}");
             if check(&fs) {missed.push((pc,a,b,want,bad));}
             fs[f].code[pc].kind=old;
