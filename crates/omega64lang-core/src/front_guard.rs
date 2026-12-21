@@ -28650,7 +28650,8 @@ proof fn gap_shift(m:u64,i:u64)
     decreases i,
 {
     if i == 0 {
-        assert((1u64 << 0).wrapping_mul(m) == m << 0) by(bit_vector);
+        assert(1u64 << i == 1 && m << i == m) by(bit_vector) requires i == 0;
+        vstd::arithmetic::div_mod::lemma_small_mod(m as nat,18446744073709551616nat);
     } else {
         let j = (i-1) as u64;
         let h = 1u64 << j;
@@ -28724,8 +28725,9 @@ proof fn gap_product(c:u64,m:u64)
     decreases c,
 {
     if c == 0 {
-        assert(0u64.wrapping_mul(m) == 0) by(bit_vector);
-        assert forall |j:u64| #[trigger] gap_pair(0,m,j) ==> false by {
+        vstd::arithmetic::div_mod::lemma_small_mod(0,18446744073709551616nat);
+        assert(c.wrapping_mul(m) == 0);
+        assert forall |j:u64| #[trigger] gap_pair(0,m,j) implies false by {
             assert(!gap_pair(0,m,j)) by(bit_vector);
         }
         return;
@@ -28795,7 +28797,9 @@ proof fn gap_equivalent(b:u64,e:u64,t:u64)
         } else if m < s {
             vstd::arithmetic::div_mod::lemma_basic_div(m as int,s as int);
             let c = b & m;
-            assert((c.wrapping_mul(0) & c < c) == (c != 0)) by(bit_vector);
+            vstd::arithmetic::div_mod::lemma_small_mod(0,18446744073709551616nat);
+            assert(c.wrapping_mul(0) == 0);
+            assert((0u64 & c < c) == (c != 0)) by(bit_vector);
         }
     }
 }
