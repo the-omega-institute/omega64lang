@@ -13325,8 +13325,15 @@ impl DivHead {
         assert(v[2].frame.pc == 2 && v[2].stack == s.push(i));
         assert(v[3].frame.pc == 3 && v[3].stack == s.push(i).push(width));
         blank_binary(fs,id,v[3],v[4],s,i,width,10);
+        assert(v[4].frame.pc == 4 && v[4].fuel+7 == a.active.vm.fuel);
         if i.value == width.value {
             assert(v[5].frame.pc == 5 && v[5].stack == s);
+            assert(b.active.vm.frame.pc == 39);
+            assert(sum_frame(a,b,39,8));
+        } else {
+            assert(b.active.vm.frame.pc == 7);
+            assert(b.active.vm.stack == s);
+            assert(sum_frame(a,b,7,8));
         }
     }
 }
@@ -13360,6 +13367,193 @@ impl SumPart {
         ensures self.executed(fs,id,p,DIGIT_OPS@[p-7]),
     {
         self.execute(fs,id,p,DIGIT_OPS@[p-7]);
+    }
+}
+
+impl SumPart {
+    /// At get, the caller's stack is followed by destination, table and
+    /// the exact key. The shift count comes from the running counter.
+    #[verifier::spinoff_prover]
+    proof fn digit_key(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63,
+        ensures ({
+            let a = self.at[7];
+            let b = self.at[32];
+            let l = a.active.slots;
+            let s = b.active.vm.stack;
+            let k = pair_key(l[2].value,l[3].value,l[4].value,l[6].value);
+            &&& a.heaps == b.heaps && a.callers == b.callers && b.active.slots == l
+            &&& b.active.id == id && b.active.vm.frame.pc == 32
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.fuel+58 == a.active.vm.fuel
+            &&& s == a.active.vm.stack.push(l[0]).push(l[1]).push(s.last())
+            &&& s.last().value == 48+k && k < 64
+        }),
+    {
+        self.digit_op(fs,id,7);
+        self.digit_op(fs,id,8);
+        self.digit_op(fs,id,9);
+        self.digit_op(fs,id,10);
+        self.digit_op(fs,id,11);
+        self.digit_op(fs,id,12);
+        self.digit_op(fs,id,13);
+        self.digit_op(fs,id,14);
+        self.digit_op(fs,id,15);
+        self.digit_op(fs,id,16);
+        self.digit_op(fs,id,17);
+        self.digit_op(fs,id,18);
+        self.digit_op(fs,id,19);
+        self.digit_op(fs,id,20);
+        self.digit_op(fs,id,21);
+        self.digit_op(fs,id,22);
+        self.digit_op(fs,id,23);
+        self.digit_op(fs,id,24);
+        self.digit_op(fs,id,25);
+        self.digit_op(fs,id,26);
+        self.digit_op(fs,id,27);
+        self.digit_op(fs,id,28);
+        self.digit_op(fs,id,29);
+        self.digit_op(fs,id,30);
+        self.digit_op(fs,id,31);
+        let l = self.at[7].active.slots;
+        let k = pair_key(l[2].value,l[3].value,l[4].value,l[6].value);
+        pair_selectors(l[2].value,l[3].value,l[4].value,l[6].value);
+        assert(self.at[30].active.vm.stack.last().value == k);
+        let s = self.at[32].active.vm.stack;
+        assert(s.last().value == 48+k);
+        assert(ext_equal(s,self.at[7].active.vm.stack.push(l[0]).push(l[1]).push(s.last())));
+    }
+
+    proof fn digit_append(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63,
+        ensures ({
+            let a = self.at[7];
+            let b = self.at[34];
+            let l = a.active.slots;
+            let k = pair_key(l[2].value,l[3].value,l[4].value,l[6].value);
+            &&& sum_frame(a,b,34,65) && sum_start(b,id,34) && b.active.slots == l
+            &&& cat_step(&a.heaps.last(),&b.heaps.last(),l[0].value,l[1].value,(48+k) as u64)
+        }),
+    {
+        self.digit_key(fs,id);
+        self.digit_op(fs,id,32);
+        assert(self.at[32].moved(fs,seq![],self.at[33],self.ready[32]));
+        assert(self.at[33].active.vm.frame.pc == 33);
+        self.digit_op(fs,id,33);
+        let g = BoardCat { start:self.at[32], read:self.ready[32], cat:self.at[33],
+                           write:self.ready[33], next:self.at[34] };
+        reveal(BoardCat::steps);
+        assert(g.steps(fs,id));
+        g.advance(fs,id);
+        let a = self.at[7];
+        let s = g.start.active.vm.stack;
+        let n = a.active.vm.stack.len() as int;
+        assert(s[n] == a.active.slots[0] && s[n+1] == a.active.slots[1] && s[n+2] == s.last());
+        assert(ext_equal(s.take(n),a.active.vm.stack));
+    }
+}
+
+impl SumLoop {
+    /// Successful records for sum_digits. Neither the iteration count nor
+    /// the selected table indices are supplied as execution assumptions.
+    #[verifier::opaque]
+    pub closed spec fn digit_steps(self,fs:Seq<Function>,id:usize) -> bool {
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> {
+            let v = #[trigger] self.visits[i];
+            &&& v.head.steps(fs,id,v.start,v.part.at[7])
+            &&& v.part.at[7].active.vm.frame.pc == 7
+            &&& v.part.steps(fs,id,7,34)
+            &&& v.tail.steps(fs,id,v.part.at[34],self.at(i+1int))
+        }
+        &&& self.last.steps(fs,id,self.stop,self.exit)
+        &&& self.exit.active.vm.frame.pc == 39
+    }
+
+    spec fn digit_entry(self,id:usize,n:nat) -> bool {
+        let a = self.at(0);
+        let l = a.active.slots;
+        &&& sum_start(a,id,0) && l[6].value == 0 && l[5].value == 2*n && n <= 32
+        &&& cat_ready(&a.heaps.last(),l[0].value,l[1].value,
+            sum_keys(l[2].value,l[3].value,l[4].value,n))
+    }
+
+    spec fn digit_prefix(self,id:usize,n:nat,k:nat) -> bool {
+        let a = self.at(0);
+        let l = a.active.slots;
+        let b = self.at(k as int);
+        let keys = sum_keys(l[2].value,l[3].value,l[4].value,n);
+        &&& k <= n && sum_frame(a,b,0,80*k) && sum_start(b,id,0)
+        &&& b.active.slots[6].value == 2*k
+        &&& b.active.slots == l.update(6,b.active.slots[6])
+        &&& cat_prefix(&a.heaps.last(),&b.heaps.last(),l[0].value,l[1].value,keys,k)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn next_digit(self,fs:Seq<Function>,id:usize,n:nat,i:nat)
+        requires digit_code(fs,id), self.digit_steps(fs,id), self.digit_entry(id,n),
+            i < self.visits.len(), self.digit_prefix(id,n,i),
+        ensures self.digit_prefix(id,n,i+1),
+    {
+        reveal(SumLoop::digit_steps);
+        let a = self.at(0);
+        let l = a.active.slots;
+        let v = self.visits[i as int];
+        let p = v.start;
+        let x = v.part.at[7];
+        let y = v.part.at[34];
+        let b = self.at(i+1int);
+        assert(p == self.at(i as int));
+        v.head.digit_test(fs,id,p,x);
+        assert(i < n);
+        assert(x.active.slots[6].value == 2*i);
+        v.part.digit_append(fs,id);
+        v.tail.digit_increment(fs,id,y,b);
+        assert(ext_equal(b.active.slots,l.update(6,b.active.slots[6])));
+        let keys = sum_keys(l[2].value,l[3].value,l[4].value,n);
+        assert(keys[i as int] == (48+pair_key(l[2].value,l[3].value,l[4].value,(2*i) as u64)) as u64);
+        assert(cat_step(&p.heaps.last(),&b.heaps.last(),l[0].value,l[1].value,keys[i as int]));
+        cat_extend(&a.heaps.last(),&p.heaps.last(),&b.heaps.last(),l[0].value,l[1].value,keys,i);
+    }
+
+    proof fn digits(self,fs:Seq<Function>,id:usize,n:nat,k:nat)
+        requires digit_code(fs,id), self.digit_steps(fs,id), self.digit_entry(id,n),
+            k <= self.visits.len(),
+        ensures self.digit_prefix(id,n,k),
+        decreases k,
+    {
+        if k == 0 {
+            let a = self.at(0);
+            let l = a.active.slots;
+            assert(ext_equal(l,l.update(6,l[6])));
+            cat_start(&a.heaps.last(),l[0].value,l[1].value,sum_keys(l[2].value,l[3].value,l[4].value,n));
+        } else {
+            self.digits(fs,id,n,(k-1) as nat);
+            self.next_digit(fs,id,n,(k-1) as nat);
+        }
+    }
+
+    proof fn digit_exit(self,fs:Seq<Function>,id:usize,n:nat)
+        requires digit_code(fs,id), self.digit_steps(fs,id), self.digit_entry(id,n),
+        ensures ({
+            let a = self.at(0);
+            let l = a.active.slots;
+            let b = self.exit;
+            let keys = sum_keys(l[2].value,l[3].value,l[4].value,n);
+            &&& self.visits.len() == n && sum_frame(a,b,39,80*n+8) && sum_start(b,id,39)
+            &&& b.active.slots[6].value == 2*n && b.active.slots == l.update(6,b.active.slots[6])
+            &&& cat_prefix(&a.heaps.last(),&b.heaps.last(),l[0].value,l[1].value,keys,n)
+        }),
+    {
+        let k = self.visits.len();
+        self.digits(fs,id,n,k);
+        assert(self.at(k as int) == self.stop);
+        reveal(SumLoop::digit_steps);
+        self.last.digit_test(fs,id,self.stop,self.exit);
+        assert(self.stop.active.slots[5].value == 2*n);
+        assert(k == n);
     }
 }
 
@@ -15729,6 +15923,7 @@ impl TableBranch {
         }
     }
 
+    #[verifier::spinoff_prover]
     pub proof fn early_fuel(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
         row: usize, frame: Seq<u64>, s: Seq<u8>, p: int, src: u64, t: u64,
         before: &ReplayHeap, run: FieldTrace, bytes: Seq<u8>, ret: FieldReturn,
