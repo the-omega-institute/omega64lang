@@ -17989,9 +17989,94 @@ impl ClockSelect {
         }
     }
 }
+// The guard and increment columns share the selector word with the
+// subtraction columns. Neither may change a subtraction table key.
+proof fn guard_preserves_trial(x:u64,y:u64,sel:u64,slot:u64)
+    requires 8 <= slot < 16,
+    ensures slot_set(clock_guards(x,y,sel),slot) == slot_set(sel,slot),
+    decreases y,
+{
+    if y > 0 {
+        guard_preserves_trial(y,(x%y) as u64,guard_bits(sel,y),slot);
+        assert(slot_set(guard_bits(sel,y),slot) == slot_set(sel,slot)) by(bit_vector)
+            requires 8 <= slot < 16;
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_key(x:u64,y:u64,mask:u64,count:u64,slot:u64)
+    requires 8 <= slot < 16,
+    ensures ({
+        let sel = increment_bits(clock_guards(x,y,mask),count);
+        &&& slot_set(sel,slot) == slot_set(mask,slot)
+        &&& board_flags(sel)[slot as int] == if slot_set(mask,slot) {slot} else {40u64}
+    }),
+{
+    guard_preserves_trial(x,y,mask,slot);
+    let g = clock_guards(x,y,mask);
+    let sel = increment_bits(g,count);
+    assert(slot_set(sel,slot) == slot_set(g,slot) &&
+        ((sel >> slot) & 1u64 != 0) == slot_set(sel,slot)) by(bit_vector)
+        requires 8 <= slot < 16,sel == increment_bits(g,count);
+    assert(board_flags(sel)[slot as int] == board_index(sel,slot));
+}
+
+impl ClockSelect {
+    // At 28 divisions the VM uses the saturated mask directly. Before
+    // that, bind the child trace to the functions actually called by
+    // clock_trials. Require each preset table only where used.
+    #[verifier::opaque]
+    pub closed spec fn recorded(self,fs:Seq<Function>,trial:usize,neg:usize) -> bool {
+        let count = self.start().active.slots[11].value;
+        count < 28 ==> {
+            &&& count >= 19 ==> low_checked()
+            &&& count >= 22 ==> top_checked()
+            &&& exists |p:TrialStart,t:FinalScan,s:ProperScan| #[trigger] t.trial_path(fs,trial,neg,
+                called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156),p,self,s)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn emitted_trial(self,fs:Seq<Function>,clock:usize,trial:usize,guard:usize,neg:usize,slot:u64)
+        requires 8 <= slot < 16,select_clock_code(fs,clock,trial,guard,neg),
+            self.steps(fs,clock,trial,guard,neg),self.recorded(fs,trial,neg),
+            self.start().active.vm.frame.pc == 47,self.start().active.slots.len() == 15,
+            self.start().active.slots[11].value == crate::native_k5::divisions(
+                self.start().active.slots[0].value,self.start().active.slots[1].value),
+        ensures ({
+            let l = self.start().active.slots;
+            let x = l[0].value;
+            let y = l[1].value;
+            let sel = increment_bits(clock_guards(x,y,self.trial_mask()),l[11].value);
+            &&& slot_set(self.trial_mask(),slot) == chain_seen(x,y,slot)
+            &&& slot_set(sel,slot) == chain_seen(x,y,slot)
+            &&& board_flags(sel)[slot as int] == if chain_seen(x,y,slot) {slot} else {40u64}
+        }),
+    {
+        reveal(ClockSelect::steps);
+        reveal(ClockSelect::recorded);
+        let l = self.start().active.slots;
+        let x = l[0].value;
+        let y = l[1].value;
+        if l[11].value < 28 {
+            let used = called_at(fs,trial,75);
+            let slots = called_at(fs,trial,146);
+            let hard = called_at(fs,trial,156);
+            let (p,t,s) = choose |p:TrialStart,t:FinalScan,s:ProperScan|
+                #[trigger] t.trial_path(fs,trial,neg,used,slots,hard,p,self,s);
+            t.exact_slot(fs,clock,trial,guard,neg,used,slots,hard,p,self,s,slot);
+        } else {
+            saturated_trials(x,y,slot);
+            full_slot(slot);
+        }
+        trial_key(x,y,self.trial_mask(),l[11].value,slot);
+    }
+}
+
 impl ColumnCall {
     /// For a successful clock_board trace, without assuming the count
-    /// or either guard mask. Below 28 divisions the mask uses clock_trials.
+    /// or either guard mask. The emitted trial keys are exact given the
+    /// executed child paths below 28 divisions, unconditionally above.
     #[verifier::spinoff_prover]
     pub proof fn clock_trace(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
         log:Seq<ColumnEffect>,extra:usize,tail:SumSuffix,clock:usize,reader:usize,board:usize,
@@ -18034,8 +18119,12 @@ impl ColumnCall {
             &&& m < 28 ==> q.entered.active.slots[0] == l[0]
                 && q.entered.active.slots[1] == l[1] && q.entered.active.slots[2].value == m
             &&& m >= 28 ==> q.trial_mask() == 65280 && q.trial_cost() == 9
-            &&& m >= 28 ==> forall |slot:u64| 8 <= slot < 16 ==>
-                slot_set(q.trial_mask(),slot) == #[trigger] chain_seen(x,y,slot)
+            &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> forall |slot:u64| 8 <= slot < 16 ==> {
+                let seen = chain_seen(x,y,slot);
+                &&& slot_set(q.trial_mask(),slot) == #[trigger] chain_seen(x,y,slot)
+                &&& slot_set(sel,slot) == seen
+                &&& board_flags(sel)[slot as int] == if seen {slot} else {40u64}
+            }
             &&& w.start().active.slots[8].value == sel
             &&& e.words()[dst]@ == h.words()[dst]@ + euclid_text(x,y)
             &&& e.words()[g]@ == h.words()[g]@ + sum_text(n,1,n ^ 1u64 ^ m,64)
@@ -18058,13 +18147,18 @@ impl ColumnCall {
         let b = q.start().active.slots;
         assert(b[0] == l[0] && b[1] == l[1]);
         q.selected(fs,clock,trial,guard,neg);
-        if l[6].value >= 28 {
+        if l[6].value >= 28 || q.recorded(fs,trial,neg) {
+            if l[6].value >= 28 { reveal(ClockSelect::recorded); }
             let x = l[0].value;
             let y = l[1].value;
-            assert forall |slot:u64| 8 <= slot < 16 implies
-                slot_set(q.trial_mask(),slot) == #[trigger] chain_seen(x,y,slot) by {
-                saturated_trials(x,y,slot);
-                full_slot(slot);
+            let sel = increment_bits(clock_guards(x,y,q.trial_mask()),l[6].value);
+            assert forall |slot:u64| 8 <= slot < 16 implies {
+                let seen = chain_seen(x,y,slot);
+                &&& slot_set(q.trial_mask(),slot) == #[trigger] chain_seen(x,y,slot)
+                &&& slot_set(sel,slot) == seen
+                &&& board_flags(sel)[slot as int] == if seen {slot} else {40u64}
+            } by {
+                q.emitted_trial(fs,clock,trial,guard,neg,slot);
             }
         }
         let v = w.before_increment();
@@ -19072,6 +19166,42 @@ impl ProperScan {
 }
 
 impl FinalScan {
+    // Only traversed children are required. An early return from the
+    // final trials has no proper-prefix loop or subsidiary call records.
+    #[verifier::opaque]
+    pub closed spec fn trial_path(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
+        slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan) -> bool {
+        &&& select.entered == prefix.start()
+        &&& trial_start_code(fs,id,neg) && prefix.steps(fs,id,neg)
+        &&& final_scan_code(fs,id,neg,used) && self.steps(fs,id,neg,used) && self.start() == prefix.end()
+        &&& proper_scan_code(fs,id,neg) && trial_dispatch_code(fs,id,slots,hard)
+        &&& if self.returns {self.exit == select.exit} else {
+            scan.steps(fs,id,neg,slots,hard) && scan.start() == self.exit && scan.exit == select.exit
+        }
+        &&& slots_run_code(fs,slots,neg) && slots_ones_code(fs,slots,neg,used)
+        &&& !self.returns ==> forall |j:int| 0 <= j < scan.rounds.len() ==> {
+            let r = #[trigger] scan.rounds[j];
+            let count = select.start().active.slots[11].value;
+            let b = r.entered.active.slots[2].value;
+            if count < 4 && b == 3 {
+                exists |t:SlotsThreeTrace| #[trigger] t.steps(r,fs,slots,neg)
+            } else if count < 4 && b == b & 0u64.wrapping_sub(b) {
+                exists |t:SlotsPowerTrace| #[trigger] t.steps(r,fs,slots,neg)
+            } else if r.late(count,j) {
+                exists |t:SlotsLateTrace| #[trigger] t.steps(r,fs,slots,neg) && t.code.short_remaining(r,fs,slots,neg,used)
+            } else if count < 4 {
+                exists |t:SlotsEarlyTrace| #[trigger] t.steps(r,fs,slots,neg,used)
+                    && t.code.short_remaining(r,fs,slots,neg,used)
+            } else if r.entered.active.slots[0].value == 32512 {
+                exists |t:HardLast| #[trigger] t.steps(r,fs,hard)
+            } else if r.entered.active.slots[0].value == 61184 {
+                exists |t:HardZero| #[trigger] t.steps(r,fs,hard)
+            } else {
+                exists |t:GeneralPrefix| #[trigger] t.steps(r,fs,hard,slots,neg)
+            }
+        }
+    }
+
     // The two long-chain presets use independently checked meter tables.
     // As in composed, the child calls require successful execution traces.
     #[verifier::spinoff_prover]
@@ -19082,37 +19212,10 @@ impl FinalScan {
             slot == 12 && select.start().active.slots[11].value >= 19 ==> low_checked(),
             slot == 15 && select.start().active.slots[11].value >= 22 ==> top_checked(),
             select.start().active.vm.frame.pc == 47,select.start().active.slots.len() == 15,
-            select.start().active.slots[11].value < 28,select.entered == prefix.start(),
+            select.start().active.slots[11].value < 28,
             select.start().active.slots[11].value == crate::native_k5::divisions(
                 select.start().active.slots[0].value,select.start().active.slots[1].value),
-            trial_start_code(fs,id,neg),prefix.steps(fs,id,neg),
-            final_scan_code(fs,id,neg,used),self.steps(fs,id,neg,used),self.start() == prefix.end(),
-            proper_scan_code(fs,id,neg),trial_dispatch_code(fs,id,slots,hard),
-            if self.returns {self.exit == select.exit} else {
-                scan.steps(fs,id,neg,slots,hard) && scan.start() == self.exit && scan.exit == select.exit
-            },
-            slots_run_code(fs,slots,neg),slots_ones_code(fs,slots,neg,used),
-            !self.returns ==> forall |j:int| 0 <= j < scan.rounds.len() ==> {
-                let r = #[trigger] scan.rounds[j];
-                let count = select.start().active.slots[11].value;
-                let b = r.entered.active.slots[2].value;
-                if count < 4 && b == 3 {
-                    exists |t:SlotsThreeTrace| #[trigger] t.steps(r,fs,slots,neg)
-                } else if count < 4 && b == b & 0u64.wrapping_sub(b) {
-                    exists |t:SlotsPowerTrace| #[trigger] t.steps(r,fs,slots,neg)
-                } else if r.late(count,j) {
-                    exists |t:SlotsLateTrace| #[trigger] t.steps(r,fs,slots,neg) && t.code.short_remaining(r,fs,slots,neg,used)
-                } else if count < 4 {
-                    exists |t:SlotsEarlyTrace| #[trigger] t.steps(r,fs,slots,neg,used)
-                        && t.code.short_remaining(r,fs,slots,neg,used)
-                } else if r.entered.active.slots[0].value == 32512 {
-                    exists |t:HardLast| #[trigger] t.steps(r,fs,hard)
-                } else if r.entered.active.slots[0].value == 61184 {
-                    exists |t:HardZero| #[trigger] t.steps(r,fs,hard)
-                } else {
-                    exists |t:GeneralPrefix| #[trigger] t.steps(r,fs,hard,slots,neg)
-                }
-            },
+            self.trial_path(fs,id,neg,used,slots,hard,prefix,select,scan),
         ensures ({
             let l = select.start().active.slots;
             let x = l[0].value;
@@ -19120,6 +19223,7 @@ impl FinalScan {
             slot_set(select.trial_mask(),slot) == chain_seen(x,y,slot)
         }),
     {
+        reveal(FinalScan::trial_path);
         self.composed(fs,board,id,guard,neg,used,slots,hard,prefix,select,scan);
         let l = select.start().active.slots;
         let x = l[0].value;

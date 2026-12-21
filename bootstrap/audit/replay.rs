@@ -2792,6 +2792,40 @@ mod call_regressions {
             assert_ne!(wrong,good);
             fs[clock].code[pc].kind = save;
         }
+        // A wrong trial slot can change just the proof, with the same
+        // count, goal and remainder stream. Check the final table bytes.
+        let trial = front_id(&fs,"fn clock_trials ");
+        let neg = front_id(&fs,"fn not ");
+        let guard = front_id(&fs,"fn guard_set ");
+        let x = 13835058055282163714u64;
+        let y = 9223372036854775809u64;
+        for (a,b,n,id,pc,wrong,slot) in [
+            (y,4611686018427387905,3,trial,1,3,11),
+            (x,y,4,trial,37,0x4f00,11),
+            (514229,317811,27,clock,57,0x7f00,15),
+            (832040,514229,28,clock,57,0x7f00,15),
+        ] {
+            let (g,s,r,_,result) = run(&fs,n,TICK_LIMIT,Some((a,b)));
+            result.unwrap();
+            let (_,mut columns) = crate::meter::tick_columns(a,b,n);
+            assert_eq!(s,format!("S {}",columns.join(" ")).into_bytes());
+            let save = std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(wrong)));
+            let (g2,s2,r2,_,result) = run(&fs,n,TICK_LIMIT,Some((a,b)));
+            result.unwrap();
+            assert_eq!((g2,r2),(g,r));
+            if n < 27 {
+                assert_eq!(columns[slot],"ok");
+                columns[slot] = crate::meter::tick_columns(8,6,2).1[slot].clone();
+            } else if n == 28 {
+                assert_ne!(columns[slot],"ok");
+                columns[slot] = "ok".into();
+            }
+            assert_eq!(s2,format!("S {}",columns.join(" ")).into_bytes(),"{a}/{b}");
+            assert_eq!(s == s2,n == 27);
+            assert!(!omega64lang_core::front_guard::check_clock_select(&fs,clock,trial,guard,neg)
+                || !omega64lang_core::front_guard::check_trial_start(&fs,trial,neg));
+            fs[id].code[pc].kind = save;
+        }
         let (goal1,proof1,_,_,ok) = run(&fs,1,TICK_LIMIT,Some((1,1)));
         ok.unwrap();
         for (pc,op) in [(93,Local::Get(11)),(94,Local::Get(8)),(96,Local::Set(10))] {
