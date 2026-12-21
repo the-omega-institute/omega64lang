@@ -15235,6 +15235,184 @@ pub proof fn column_path_suffix(a:ReplayHeap,bytes:Seq<u8>,t:u64,u:u64,path:Seq<
 #[cfg(verus_keep_ghost)]
 verus! {
 
+impl RowTrace {
+    /// One slot per VM edge. Calls and returns preserve the heap. For
+    /// delegated instructions the snapshot is taken before host execution.
+    spec fn column_edge(self,fs:Seq<Function>,i:int) -> ColumnStep {
+        let a = self.points[i].active;
+        let k = a.kind(fs);
+        let data = buffer_kind(k);
+        ColumnStep {
+            kind:k, base:a.vm.frame.base, stack:a.vm.stack, fuel:a.vm.fuel,
+            post:if data { self.ready[i].stack } else { a.vm.stack },
+            left:if data { self.ready[i].fuel } else { a.vm.fuel },
+            result:if data { Ok(Some(Ok(()))) } else { Ok(None) },
+            next:self.points[i+1].heaps.last(),
+        }
+    }
+
+    spec fn projection(self,fs:Seq<Function>) -> Seq<ColumnStep> {
+        Seq::new(self.ready.len(),|i:int| self.column_edge(fs,i))
+    }
+
+    pub closed spec fn column_effects(self,fs:Seq<Function>) -> Seq<ColumnEffect> {
+        column_log(self.projection(fs),self.ready.len())
+    }
+
+    /// Use the destination and publication checks only at instructions
+    /// that can edit an existing buffer. Allocation and reads are free of
+    /// this premise, including reads of a previously published reference.
+    pub open spec fn column_edges(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64) -> bool {
+        let limit = self.points[0].heaps.last().words().len();
+        &&& self.points.len() == self.ready.len()+1
+        &&& forall |i:int| 0 <= i < self.ready.len() ==> {
+            let a = self.points[i];
+            let f = a.active;
+            let k = f.kind(fs);
+            let h = a.heaps.last();
+            &&& f.id < fs.len() && f.vm.frame.pc < fs[f.id as int].code@.len()
+            &&& #[trigger] self.edge(fs,bytes,i)
+            &&& matches!(k,Kind::Op(15 | 16 | 17 | 18 | 21)) ==> {
+                &&& column_destination(k,f.vm.stack,f.vm.frame.base,t,limit,h.words().len())
+                &&& guard_six(&h,(t+1) as u64,k,f.vm.stack,f.vm.frame.base)
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn projected_edge(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.column_edges(fs,bytes,t), 0 <= i < self.ready.len(),
+            self.points[i].heaps.len() > 0, self.points[i].heaps.last().valid(),
+            t+1 < self.points[i].heaps.last().words().len(),
+        ensures ({
+            let h = self.points[i].heaps.last();
+            let z = self.points[i+1];
+            let s = self.column_edge(fs,i);
+            &&& s.dispatch(h,bytes,t,self.points[0].heaps.last().words().len())
+            &&& s.proceeds() && s.next == z.heaps.last()
+            &&& z.heaps.len() == self.points[i].heaps.len() + (if buffer_kind(s.kind) {1int} else {0int})
+        }),
+    {
+        let a = self.points[i];
+        let b = self.points[i+1];
+        let f = a.active;
+        let k = f.kind(fs);
+        let s = self.column_edge(fs,i);
+        assert(self.edge(fs,bytes,i));
+        if !matches!(k,Kind::Op(15 | 16 | 17 | 18 | 21)) {
+            reveal(guard_item);
+            assert(guard_six(&a.heaps.last(),(t+1) as u64,k,f.vm.stack,f.vm.frame.base));
+        }
+        if buffer_kind(k) {
+            assert(!a.call(fs,b) && !a.resume(fs,b));
+            assert(a.moved(fs,bytes,b,self.ready[i]));
+            assert(self.ready[i].fuel <= f.vm.fuel);
+            assert(s.result == Ok(Some(Ok(()))));
+        } else {
+            assert(b.heaps == a.heaps);
+            assert(s.result == Ok(None));
+        }
+    }
+
+    /// Reconstruct each prefix from the VM, even when a buffer instruction
+    /// is read-only or returns the same value. Such steps still count.
+    #[verifier::spinoff_prover]
+    proof fn projection_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,n:nat)
+        requires self.column_edges(fs,bytes,t), n <= self.ready.len(),
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            0 < t && t+2 < self.points[0].heaps.last().words().len(),
+        ensures ({
+            let first = self.points[0].heaps;
+            let path = self.projection(fs);
+            let z = self.points[n as int].heaps;
+            &&& z.len() == first.len()+column_log(path,n).len()
+            &&& column_heap(first.last(),path,n) == z.last()
+            &&& extended_columns(first.last(),z.last(),t)
+            &&& n > 0 ==> path[n-1].proceeds() &&
+                path[n-1].dispatch(column_heap(first.last(),path,(n-1) as nat),
+                    bytes,t,first.last().words().len())
+        }),
+        decreases n,
+    {
+        let first = self.points[0].heaps;
+        let path = self.projection(fs);
+        if n > 0 {
+            let i = n-1;
+            self.projection_prefix(fs,bytes,t,i as nat);
+            let h = self.points[i].heaps.last();
+            assert(extended_columns(first.last(),h,t));
+            self.projected_edge(fs,bytes,t,i);
+            let s = path[i];
+            assert(s == self.column_edge(fs,i));
+            assert(s.dispatch(h,bytes,t,first.last().words().len()));
+            extend_columns(first.last(),h,s.next,t,s.kind,bytes,s.base,s.stack,s.post,
+                s.fuel,s.left,s.result.unwrap());
+            assert(column_log(path,n) == s.append(column_log(path,i as nat)));
+            if buffer_kind(s.kind) {
+                assert(s.result == Ok(Some(Ok(()))));
+            } else { assert(s.result == Ok(None)); }
+        } else {
+            assert(column_log(path,0) == seq![]);
+        }
+    }
+}
+
+impl ColumnCall {
+    /// The interpreter segment starts on return to the parent at PC 23
+    /// and ends in extra_tables at PC 56. No separate log or suffix
+    /// snapshot is supplied. The two sizes and slot binding are still
+    /// obligations of the table-building code.
+    pub open spec fn expansion(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        run:RowTrace,extra:usize,tail:SumSuffix) -> bool {
+        let l = self.next.active.slots;
+        let h = tail.start().heaps.last();
+        &&& column_call_code(fs,parent,id,bytes) && self.steps(fs,parent,id,bytes)
+        &&& self.buffers.start.active.slots.len() == 36
+        &&& self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base
+        &&& run.points[0] == self.next && run.points.last() == tail.start()
+        &&& run.column_edges(fs,bytes,l[25].value)
+        &&& sum_code(fs,extra) && tail.steps(fs,extra) && sum_start(tail.start(),extra,56)
+        &&& tail.start().active.slots[0] == l[25]
+        &&& h.words()[l[25].value as int]@.len() == 48
+        &&& h.words()[l[26].value as int]@.len() == 42
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn from_expansion(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        run:RowTrace,extra:usize,tail:SumSuffix)
+        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+        ensures ({
+            let log = run.column_effects(fs);
+            let u = self.next.active.slots[26].value;
+            &&& self.sum_steps(fs,parent,id,bytes,log,extra,tail)
+            &&& watched_writes(self.next.heaps.last(),log,u)
+            &&& board_suffix(&tail.start().heaps.last(),u)
+            &&& tail.start().heaps.len() == self.next.heaps.len()+log.len()
+        }),
+    {
+        self.finish(fs,parent,id,bytes);
+        let l = self.next.active.slots;
+        let t = l[25].value;
+        let u = l[26].value;
+        let first = self.next.heaps.last();
+        let path = run.projection(fs);
+        let n = run.ready.len();
+        assert(run.points[n as int] == tail.start());
+        assert(n > 0);
+        run.projection_prefix(fs,bytes,t,n);
+        assert forall |i:int| 0 <= i < path.len() implies {
+            let s = #[trigger] path[i];
+            &&& s.dispatch(column_heap(first,path,i as nat),bytes,t,first.words().len())
+            &&& i+1 < path.len() ==> s.proceeds()
+        } by {
+            run.projection_prefix(fs,bytes,t,(i+1) as nat);
+        }
+        assert(column_path(first,bytes,t,path));
+        assert(path.last().next == tail.start().heaps.last());
+        column_path_suffix(first,bytes,t,u,path);
+    }
+}
+
 /// Text expected independently of the mutable table and its handles.
 pub open spec fn board_text(keys:Seq<u64>,n:nat) -> Seq<u64>
     decreases n,
@@ -18801,6 +18979,48 @@ impl ClockSelect {
 }
 
 impl ColumnCall {
+    /// Link the continuous expansion trace to the actual appended bytes.
+    /// Below saturation the selector must still supply the trial evidence.
+    #[verifier::spinoff_prover]
+    pub proof fn generated_clock(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        run:RowTrace,extra:usize,tail:SumSuffix,clock:usize,reader:usize,board:usize,
+        inc:usize,d:IncrementCall,w:ClockColumns,neg:usize,word:usize,trial:usize,guard:usize,
+        caller:RowPoint,p:EuclidPrefix,q:ClockSelect)
+        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+            euclid_code(fs,clock,neg,word), p.steps(fs,clock,neg,word),
+            select_clock_code(fs,clock,trial,guard,neg), q.steps(fs,clock,trial,guard,neg),
+            p.next == q.start(), q.end() == w.before_increment(),
+            clock_increment_code(fs,clock,inc), w.increment_steps(fs,clock,inc,d),
+            clock_sum_code(fs,clock,reader,board), w.steps(fs,clock,reader,board), ({
+                let a = p.start.at[0];
+                let l = a.active.slots;
+                let t = self.next.active.slots;
+                let h = caller.heaps.last();
+                let z = tail.exit().heaps.last();
+                &&& p.start.at.len() > 12 && caller.call(fs,a) && a.active.id == clock
+                &&& caller.heaps.len() > 0 && h.valid() && l[1].value > 0
+                &&& 0 < l[7].value < l[2].value < l[3].value < l[4].value < h.words().len()
+                &&& l[2].value == t[23].value && l[3].value == t[24].value
+                &&& l[4].value == t[25].value && l[5].value == t[26].value
+                &&& retains(&z,&h,l[4].value,z.words().len())
+            }),
+            p.start.at[0].active.slots[6].value < 28 ==> q.recorded(fs,trial,neg),
+        ensures ({
+            let l = p.start.at[0].active.slots;
+            let h = caller.heaps.last();
+            let e = w.next.heaps.last();
+            let dst = l[3].value as int;
+            let text = board_text(expected_clock_keys(l[0].value,l[1].value),21);
+            &&& e.words()[dst]@ == h.words()[dst]@ + text
+            &&& text.len() <= 624
+            &&& e.used() <= h.used()+3824 && e.active() <= h.active()+3824
+        }),
+    {
+        self.from_expansion(fs,parent,id,bytes,run,extra,tail);
+        self.clock_trace(fs,parent,id,bytes,run.column_effects(fs),extra,tail,clock,
+            reader,board,inc,d,w,neg,word,trial,guard,caller,p,q);
+    }
+
     /// For a successful clock_board trace, without assuming the count
     /// or either guard mask. All emitted keys are exact given the
     /// executed child paths below 28 divisions, unconditionally above.

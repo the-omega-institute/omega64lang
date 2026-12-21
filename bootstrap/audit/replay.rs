@@ -1135,6 +1135,64 @@ mod call_regressions {
     }
 
     #[test]
+    fn expansion_reaches_sum_suffix_through_real_parent_and_nested_calls() {
+        use omega64lang_core::front_guard::check_board_suffix;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let extra = front_id(&fs,"fn extra_tables ");
+        let frame = ReplayFrame {pc:6,base:1,depth:2};
+        let setup = || {
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default();64];
+            for word in &mut slots[..5] { *word = vm.allocate(&[]).unwrap(); }
+            (vm,slots,vec![literal(42)])
+        };
+        // Independently measure the two helpers, excluding the verified
+        // 8537 ticks from the first reset through the end of extra_tables.
+        let (mut parts,mut args,mut stack) = setup();
+        for w in &mut args[22..28] { *w = parts.allocate(&[]).unwrap(); }
+        let mut spent = 0;
+        for name in ["fn sel_column_tables ","fn sel_logic_tables ","fn extra_tables "] {
+            stack.extend_from_slice(&args[25..28]);
+            let before = parts.stats.ticks;
+            parts.call(parent,front_id(&fs,name),frame,&mut stack,|e| e).unwrap();
+            assert_eq!(stack.pop(),Some(literal(0)));
+            if name != "fn sel_column_tables " { spent += parts.stats.ticks-before; }
+        }
+        // PC 6..23 costs 5101. Two triples of local reads and one drop
+        // remain in the parent. Each call already accounts for its arguments.
+        let cost = 5101 + 6 + 2 + spent - 8537;
+        let run = |split:bool| {
+            let (mut vm,mut slots,mut stack) = setup();
+            let mut start = frame;
+            vm.fuel = cost;
+            if split {
+                vm.fuel = 5101;
+                let err = vm.function(parent,&mut slots,start,&mut stack).unwrap_err();
+                assert!(err.ends_with(&format!("source byte {}: tick limit exceeded",
+                    fs[parent].code[23].pos)),"{err}");
+                assert_eq!(stack,[literal(42)]);
+                assert_eq!(vm.stats.ticks,5101);
+                assert_eq!(slots[25..28],args[25..28]);
+                vm.fuel = cost-5101;
+                vm.stats.columns = Some((slots[25].value,vm.heap.buffers().len()));
+                start.pc = 23;
+            }
+            let err = vm.function(parent,&mut slots,start,&mut stack).unwrap_err();
+            assert!(err.ends_with(&format!("source byte {}: tick limit exceeded",
+                fs[extra].code[56].pos)),"{err}");
+            assert_eq!((vm.fuel,vm.stats.ticks),(0,cost));
+            assert_eq!(stack,[literal(42)]);
+            assert_eq!(slots[25..28].iter().map(|w| vm.heap.buffers()[w.value as usize].len())
+                .collect::<Vec<_>>(),[48,42,40]);
+            assert!(check_board_suffix(&vm.heap,slots[26].value));
+            (vm.heap.buffers().to_vec(),vm.heap.counters(),slots,stack)
+        };
+        assert_eq!(run(false),run(true));
+    }
+
+    #[test]
     fn parent_runs_both_table_extensions_under_one_watch() {
         use omega64lang_core::front_guard::check_board_suffix;
         let run = |src:&str,watch:bool,fault:bool| {
