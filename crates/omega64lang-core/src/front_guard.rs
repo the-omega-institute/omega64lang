@@ -8636,6 +8636,19 @@ verus! {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// Through n bodies, including their successful loop tests. The final
+/// test, suffix and argument transfer are charged at their own sites.
+pub open spec fn board_ticks(sel:u64,n:nat) -> int
+    decreases n,
+{
+    if n == 0 { 0 }
+    else {
+        let j = (n-1) as u64;
+        board_ticks(sel,(n-1) as nat) +
+            (if board_index(sel,j) == 40 {41int} else if j < 16 {48int} else {63int})
+    }
+}
+
 /// Include the closing visit. The number of body visits follows from
 /// the actual branch and the increment, independently of the trace size.
 pub struct BoardLoop {
@@ -8680,6 +8693,8 @@ impl BoardLoop {
             &&& b.slots.len() == 4 && b.slots[3].value == n
             &&& b.slots[0] == l[0] && b.slots[1] == l[1] && b.slots[2] == l[2]
             &&& row.callers == self.start.callers && row.heaps.len() == self.start.heaps.len()+2*n
+            &&& b.vm.fuel + board_ticks(l[1].value,n) == a.vm.fuel
+            &&& 41*n <= board_ticks(l[1].value,n) <= 48*n + (if n > 16 {15*(n-16)} else {0int})
             &&& cat_prefix(&self.start.heaps.last(),&row.heaps.last(),l[0].value,l[2].value,
                 board_flags(l[1].value),n)
         }),
@@ -8702,7 +8717,11 @@ impl BoardLoop {
             body.advance(fs,id);
             let b = body.start.heaps.last();
             let z = body.next.heaps.last();
-            assert(flags[i] == board_index(l[1].value,i as u64));
+            let k = board_index(l[1].value,i as u64);
+            assert(flags[i] == k);
+            assert(body.start.active.slots[3].value == i as u64);
+            assert(board_ticks(l[1].value,n) == board_ticks(l[1].value,i as nat)
+                + (if k == 40 {41int} else if i < 16 {48int} else {63int}));
             cat_extend(&h,&b,&z,l[0].value,l[2].value,flags,i as nat);
         }
     }
@@ -8718,6 +8737,8 @@ impl BoardLoop {
             &&& b.vm.stack == a.vm.stack.push(ReplayWord { value: 0, origin: None }) && b.vm.frame.base == a.vm.frame.base
             &&& b.vm.frame.depth == a.vm.frame.depth && row.callers == self.start.callers
             &&& row.heaps.len() == self.start.heaps.len()+42
+            &&& b.vm.fuel + board_ticks(l[1].value,20) + 19 == a.vm.fuel
+            &&& 820 <= board_ticks(l[1].value,20) <= 1020
             &&& cat_prefix(&self.start.heaps.last(),&row.heaps.last(),l[0].value,l[2].value,
                 board_flags(l[1].value),21)
         }),
@@ -14584,6 +14605,8 @@ impl ClockColumns {
             &&& b.vm.frame.depth == a.active.vm.frame.depth && b.vm.frame.base == a.active.vm.frame.base
             &&& b.vm.stack == a.active.vm.stack.push(arg(0)) && b.slots == w.active.slots
             &&& z.heaps.len() == w.heaps.len()+42
+            &&& b.vm.fuel + board_ticks(l[8].value,20) + 22 == w.active.vm.fuel
+            &&& 820 <= board_ticks(l[8].value,20) <= 1020
             &&& cat_prefix(&w.heaps.last(),&z.heaps.last(),l[3].value,l[5].value,board_flags(l[8].value),21)
         }),
     {
@@ -14664,6 +14687,8 @@ impl ColumnCall {
             &&& w.board.bodies.len() == 20 && w.digits.body.visits.len() == 4
             &&& w.code.at[118].active.vm.fuel+373+increment_ticks(m) == p.active.vm.fuel
             &&& w.code.at[121].active.vm.fuel+376+increment_ticks(m) == p.active.vm.fuel
+            &&& w.next.active.vm.fuel+398+increment_ticks(m)+board_ticks(sel,20) == p.active.vm.fuel
+            &&& 820 <= board_ticks(sel,20) <= 1020
             &&& w.next.active.id == clock && w.next.active.kind(fs) == Kind::Finish
             &&& w.next.active.vm.frame.pc == 122 && w.next.callers == p.callers
             &&& w.next.active.vm.stack == p.active.vm.stack.push(ReplayWord { value: 0, origin: None })
@@ -15725,6 +15750,9 @@ impl ColumnCall {
             &&& retains(&z,&e,l[4].value,z.words().len())
             &&& w.code.at[121].active.vm.fuel+415+52*m+q.trial_cost()+q.guard_cost()
                 +increment_ticks(m) == a.active.vm.fuel
+            &&& w.next.active.vm.fuel+445+52*m+q.trial_cost()+q.guard_cost()
+                +increment_ticks(m)+board_ticks(sel,20) == caller.active.vm.fuel
+            &&& 820 <= board_ticks(sel,20) <= 1020
             &&& w.next.active.id == clock && w.next.active.kind(fs) == Kind::Finish
             &&& w.next.active.vm.frame.pc == 122 && w.next.callers == a.callers
             &&& w.next.active.vm.stack == a.active.vm.stack.push(ReplayWord { value: 0, origin: None })
