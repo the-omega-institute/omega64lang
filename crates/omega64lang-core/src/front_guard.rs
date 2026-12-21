@@ -11288,7 +11288,7 @@ proof fn keep_arguments(a: RowPoint, b: RowPoint)
     }
 }
 
-spec fn column_value(h: ReplayHeap, i: int, sum: u64, sound: u64) -> bool {
+pub open spec fn column_value(h: ReplayHeap, i: int, sum: u64, sound: u64) -> bool {
     &&& 0 < sound < sum < h.words().len()
     &&& h.words()[sum as int]@ == column_witness(i as u64)
     &&& h.words()[sound as int]@ == column_proof(i as u64)
