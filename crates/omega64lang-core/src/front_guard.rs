@@ -9339,20 +9339,8 @@ impl ColumnBuffers {
         let w = self.ready[i];
         let m = self.store[i];
         let h = &a.heaps.last();
-        let z = &m.heaps.last();
-        let k = Kind::Op(12);
-        buffer_arity(k);
-        assert(a.active.kind(fs) == k);
-        let r = choose |r| #[trigger] buffer_completion(k,seq![],h,z,v.stack,w.stack,
-            v.fuel,w.fuel,r,Ok(()));
-        assert(r.is_ok());
-        let issued = choose |issued| #[trigger] crate::procedure::issued(issued) == r
-            && h.allocate_effect(z,seq![],issued);
-        assert(issued.is_ok());
-        assert(ext_equal(z.words()[h.words().len() as int]@,Seq::<u64>::empty()));
-        assert(h.added(z,seq![]));
-        assert(r == returned(h.words().len() as u64));
-        assert(ext_equal(v.stack.take(v.stack.len() as int),v.stack));
+        assert(a.active.kind(fs) == Kind::Op(12));
+        a.allocate_word(fs,seq![],m,w);
         assert(m.active.vm.stack == v.stack.push(arg(h.words().len() as u64)));
         assert(m.active.vm.frame.pc == 7+2*i);
         assert(self.points[i+1].active.vm.stack == v.stack);
@@ -9557,7 +9545,7 @@ pub fn check_column_call(fs: &[Function], parent: usize, id: usize, bytes: &[u8]
     }
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= 4, d.len() == 126, d@ == fs@[id as int].code@,
+        invariant i <= 4, id < fs.len(), d.len() == 126, d@ == fs@[id as int].code@,
             forall |j:int| 0 <= j < i ==> #[trigger] column_arg(d@,bytes@,j),
         decreases 4-i,
     ))]
@@ -9580,7 +9568,13 @@ pub fn check_column_call(fs: &[Function], parent: usize, id: usize, bytes: &[u8]
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(ext_equal(bytes@.subrange(start as int,end as int),COLUMN_ARGS@[i as int]@));
+            let s = bytes@.subrange(start as int,end as int);
+            let want = COLUMN_ARGS@[i as int]@;
+            assert(s.len() == 17 && want.len() == 17);
+            assert forall |t:int| 0 <= t < 17 implies #[trigger] s[t] == want[t] by {
+                assert(bytes@[start+t] == COLUMN_ARGS@[i as int]@[t]);
+            }
+            assert(ext_equal(s,want));
             assert(column_arg(d@,bytes@,i as int));
         }
         i += 1;
@@ -9686,6 +9680,61 @@ impl RowPoint {
         assert(buffer_effect(k,seq![],h,z,args,out));
         assert(args[0] == u.stack[n] && args[1] == u.stack.last());
         assert(out == Ok(None));
+    }
+}
+
+impl RowPoint {
+    /// Both buf and a source string allocate one fresh handle. Compute
+    /// the contents from the instruction's byte range before using it.
+    proof fn allocate_word(self, fs: Seq<Function>, bytes: Seq<u8>, b: RowPoint, ready: ReplayState)
+        requires self.moved(fs,bytes,b,ready), self.active.id < fs.len(),
+            self.active.vm.frame.pc+1 < fs[self.active.id as int].code@.len(),
+            matches!(self.active.kind(fs),Kind::Op(12) | Kind::Text { .. }),
+            self.heaps.len() > 0, self.heaps.last().valid(),
+        ensures ({
+            let h = self.heaps.last();
+            let z = b.heaps.last();
+            let v = self.active.vm;
+            let w = b.active.vm;
+            &&& b.active.id == self.active.id && b.callers == self.callers
+            &&& b.active.slots == self.active.slots && w.frame.base == v.frame.base
+            &&& w.frame.depth == v.frame.depth && w.frame.pc == v.frame.pc+1
+            &&& w.stack == v.stack.push(arg(h.words().len() as u64))
+            &&& b.heaps == self.heaps.push(z) && z.valid()
+            &&& match self.active.kind(fs) {
+                Kind::Text { start, end } => start <= end <= bytes.len() && w.fuel+1 == v.fuel
+                    && h.added(&z,Seq::new((end-start) as nat,|i:int| bytes[start+i] as u64)),
+                _ => h.added(&z,seq![]) && w.fuel+2 == v.fuel,
+            }
+        }),
+    {
+        let h = &self.heaps.last();
+        let z = &b.heaps.last();
+        let v = self.active.vm;
+        let k = self.active.kind(fs);
+        buffer_arity(k);
+        let r = choose |r| #[trigger] buffer_completion(k,bytes,h,z,v.stack,ready.stack,
+            v.fuel,ready.fuel,r,Ok(()));
+        assert(r.is_ok());
+        match k {
+            Kind::Text { start, end } => {
+                assert(start <= end <= bytes.len());
+                let s = bytes.subrange(start as int,end as int);
+                let issued = choose |a| #[trigger] crate::procedure::issued(a) == r
+                    && h.allocate_effect(z,s,a);
+                assert(issued.is_ok());
+                assert(ext_equal(Seq::new(s.len(),|i:int| s[i] as u64),
+                    Seq::new((end-start) as nat,|i:int| bytes[start+i] as u64)));
+            }
+            _ => {
+                let issued = choose |a| #[trigger] crate::procedure::issued(a) == r
+                    && h.allocate_effect(z,seq![],a);
+                assert(issued.is_ok());
+                assert(ext_equal(z.words()[h.words().len() as int]@,Seq::<u64>::empty()));
+            }
+        }
+        assert(r == returned(h.words().len() as u64));
+        assert(ext_equal(v.stack.take(v.stack.len() as int),v.stack));
     }
 }
 
