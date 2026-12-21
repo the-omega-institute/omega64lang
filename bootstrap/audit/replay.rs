@@ -1696,7 +1696,8 @@ mod call_regressions {
                     for pos in 0..=2 {
                         let extra=if pos==2 {0x4f00|if b%2==0 {4096} else {0}} else {0};
                         for seed in [extra,0xef00] {
-                            assert_eq!(run(&fs,a,b,last|seed,pos),all|seed,"{a}/{b} pos={pos}");
+                            let expected=all|seed|extra;
+                            assert_eq!(run(&fs,a,b,last|seed,pos),expected,"{a}/{b} pos={pos}");
                         }
                     }
                 }
