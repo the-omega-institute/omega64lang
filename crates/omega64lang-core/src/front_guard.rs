@@ -10285,11 +10285,11 @@ impl ColumnInit {
             self.at[0].heaps.len() > 0, self.at[0].heaps.last().valid(),
         ensures ({
             let a = self.at[0];
-            let b = self.at[2+3*i];
+            let b = self.at[2+3*(i as int)];
             let h = a.heaps.last();
             let z = b.heaps.last();
             let n = h.words().len() as int;
-            &&& init_frame(a,b,2+3*i,3+5*i)
+            &&& init_frame(a,b,2+3*(i as int),3+5*(i as int))
             &&& b.active.slots == a.active.slots.update(14,arg(n as u64))
             &&& z.words().len() == n+1+i && z.words()[n]@.len() == i
             &&& z.used() == h.used()+18*i && z.active() == h.active()+18*i
@@ -10548,6 +10548,90 @@ impl ColumnLoop {
     {
         self.prefix(fs,id,self.visits.len());
         self.last.test(fs,id,16,119,3,16,self.stop,self.zero);
+    }
+}
+
+/// Parent PC 6 through PC 23. The child loop proves its own visit count.
+pub struct ColumnCall {
+    pub buffers: ColumnBuffers,
+    pub read: Seq<ReplayState>,
+    pub caller: RowPoint,
+    pub init: ColumnInit,
+    pub body: ColumnLoop,
+    pub resumed: RowPoint,
+    pub dropped: ReplayState,
+    pub next: RowPoint,
+}
+
+impl ColumnCall {
+    #[verifier::opaque]
+    pub closed spec fn steps(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>) -> bool {
+        let a = self.buffers.next;
+        let l = a.active.slots;
+        let b = self.caller;
+        let r = self.resumed;
+        &&& self.buffers.steps(fs,parent) && self.read.len() == 2
+        &&& parse_local(fs,parent,a.active.vm,self.read[0],l,l)
+        &&& parse_local(fs,parent,self.read[0],self.read[1],l,l)
+        &&& parse_local(fs,parent,self.read[1],b.active.vm,l,b.active.slots)
+        &&& b.active.id == parent && b.callers == a.callers && b.heaps == a.heaps
+        &&& b.call(fs,self.init.at[0]) && self.init.steps(fs,id,bytes)
+        &&& self.init.at[16] == self.body.start && self.body.steps(fs,id)
+        &&& self.body.exit.resume(fs,r)
+        &&& r.moved(fs,seq![],self.next,self.dropped)
+        &&& crate::procedure::data_effect(r.active.kind(fs),PRIMITIVES@,r.active.vm.frame.base,
+            r.active.vm.stack,r.active.vm.fuel,self.dropped.stack,self.dropped.fuel)
+    }
+
+    proof fn prepare(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
+            self.buffers.start.active.slots.len() == 36,
+            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
+        ensures ({
+            let a = self.buffers.start;
+            let c = self.caller;
+            let l = c.active.slots;
+            let b = self.body.start;
+            let n = a.heaps.last().words().len() as int;
+            let h = b.heaps.last();
+            &&& c.active.id == parent && c.callers == a.callers && l == self.buffers.next.active.slots
+            &&& c.active.vm.frame.pc == 21 && c.active.vm.frame.base == a.active.vm.frame.base
+            &&& c.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& l.len() == 36 && l[25].value == n+3 && l[26].value == n+4 && l[27].value == n+5
+            &&& self.body.entry(id) && b.callers == c.callers.push(c.active)
+            &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.fuel+50 == a.active.vm.fuel
+            &&& b.active.slots[0] == l[25] && b.active.slots[1] == l[26] && b.active.slots[2] == l[27]
+            &&& b.active.slots[14].value == n+6 && b.active.slots[11].value == n+11
+            &&& h.words().len() == n+12 && h.words()[n+11]@.len() == 0
+            &&& h.words()[n+6]@.len() == 4 && h.used() == a.heaps.last().used()+72
+            &&& forall |j:int| 0 <= j < 4 ==> (#[trigger] h.words()[n+7+j])@ == arg_bytes(j)
+                && h.words()[n+6]@[j] == n+7+j
+        }),
+    {
+        reveal(ColumnCall::steps);
+        self.buffers.advance(fs,parent);
+        let a = self.buffers.next;
+        let c = self.caller;
+        let s = a.active.vm.stack;
+        let l = a.active.slots;
+        let first = self.init.at[0];
+        assert(self.read[0].frame.pc == 19 && self.read[0].stack == s.push(l[25]));
+        assert(self.read[1].frame.pc == 20 && self.read[1].stack == self.read[0].stack.push(l[26]));
+        assert(c.active.vm.frame.pc == 21 && c.active.vm.stack == self.read[1].stack.push(l[27]));
+        assert(first.active.id == id && first.active.vm.frame.base == s.len());
+        assert(ext_equal(c.active.vm.stack.take(s.len() as int),s));
+        assert(first.active.slots[0] == l[25] && first.active.slots[1] == l[26]
+            && first.active.slots[2] == l[27] && first.active.slots[3].value == 0);
+        self.init.finish(fs,parent,id,bytes);
+        let n = self.buffers.start.heaps.last().words().len() as int;
+        let h = self.body.start.heaps.last();
+        crate::buffer_rules::replay_limits();
+        assert(n+12 <= u64::MAX);
+        assert(h.words()[n+3] == a.heaps.last().words()[n+3]);
+        assert(h.words()[n+4] == a.heaps.last().words()[n+4]);
+        assert(h.words()[n+5] == a.heaps.last().words()[n+5]);
+        assert(column_tables(self.body.start));
+        assert(self.body.entry(id));
     }
 }
 }
