@@ -9984,7 +9984,7 @@ impl ColumnMath {
             let m = b.slots;
             let i = l[3].value;
             &&& b.id == id && b.vm.frame.pc == if i < 8 {72int} else {61int}
-            &&& self.sub() == (i >= 8)
+            &&& (self.at[48].active.vm.stack.last().value != 0) == (i >= 8)
             &&& b.vm.stack == a.vm.stack && b.vm.frame.depth == a.vm.frame.depth
             &&& b.vm.frame.base == a.vm.frame.base && self.start.callers == self.next.callers
             &&& self.next.heaps == self.start.heaps && m.len() == 15
@@ -10236,7 +10236,7 @@ pub struct ColumnInit {
     pub ready: Seq<ReplayState>,
 }
 
-spec fn init_frame(a: RowPoint, b: RowPoint, pc: int, cost: int) -> bool {
+pub open spec fn init_frame(a: RowPoint, b: RowPoint, pc: int, cost: int) -> bool {
     &&& b.callers == a.callers && b.active.id == a.active.id
     &&& b.active.vm.frame.pc == pc && b.active.vm.frame.base == a.active.vm.frame.base
     &&& b.active.vm.frame.depth == a.active.vm.frame.depth
@@ -10516,6 +10516,10 @@ pub struct ColumnDigits {
     pub dropped: ReplayState,
 }
 
+pub open spec fn column_operator(i: u64) -> Seq<u64> {
+    if i < 8 { seq![32u64,40,32,97,100,100] } else { seq![32u64,40,32,115,117,98] }
+}
+
 impl ColumnDigits {
     #[verifier::opaque]
     pub closed spec fn steps(self, fs: Seq<Function>, id: usize, bytes: Seq<u8>, m: ColumnMath) -> bool {
@@ -10665,13 +10669,12 @@ impl ColumnDigits {
             let h = m.start.heaps.last();
             let z = b.heaps.last();
             let n = h.words().len() as int;
-            let word = if i < 8 {ADD_TEXT@} else {SUB_TEXT@};
             let d = l[11].value as int;
             &&& init_frame(m.next,b,83,141) && self.call.visits.len() == 3
-            &&& l == m.next.active.slots.update(13,arg(n as u64))
+            &&& l == m.next.active.slots.update(13,ReplayWord { value: n as u64, origin: None })
             &&& l[3].value == i && l[9].value == column_bit(i) && l[10].value == column_next(i)
             &&& d == m.start.active.slots[11].value && d < n && l[13].value == n
-            &&& z.words().len() == n+1 && z.words()[n]@ == Seq::new(6,|j:int| word[j] as u64)
+            &&& z.words().len() == n+1 && z.words()[n]@ == column_operator(i)
             &&& z.words()[d]@ == sel_digits(i,3) && z.used() == h.used()+9
             &&& z.active()+h.words()[d]@.len() == h.active()+9
             &&& forall |j:int| 0 <= j < n && j != d ==> #[trigger] z.words()[j] == h.words()[j]
@@ -10689,6 +10692,13 @@ impl ColumnDigits {
         assert(n+1 <= u64::MAX);
         assert(y.words()[d] == h.words()[d]);
         assert(z.words()[n] == y.words()[n]);
+        let i = m.start.active.slots[3].value;
+        let word = if i < 8 {ADD_TEXT@} else {SUB_TEXT@};
+        assert(ext_equal(Seq::new(6,|j:int| word[j] as u64),column_operator(i))) by {
+            assert forall |j:int| 0 <= j < 6 implies word[j] as u64 == #[trigger] column_operator(i)[j] by {
+                assert(j == 0 || j == 1 || j == 2 || j == 3 || j == 4 || j == 5);
+            }
+        }
         assert forall |j:int| 0 <= j < n && j != d implies #[trigger] z.words()[j] == h.words()[j] by {
             assert(z.words()[j] == y.words()[j]);
         }
