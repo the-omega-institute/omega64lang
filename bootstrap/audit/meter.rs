@@ -3133,7 +3133,7 @@ fn division_columns(x: u64, y: u64, positive: bool, quotient: bool) -> ProofBoar
     uses.boards(witness)
 }
 
-fn tick_columns(mut x: u64, mut y: u64, expected: u64) -> ProofBoards {
+pub(super) fn tick_columns(mut x: u64, mut y: u64, expected: u64) -> ProofBoards {
     let mut uses = ColumnUses::default();
     let mut count = 0;
     let mut witness = Vec::new();

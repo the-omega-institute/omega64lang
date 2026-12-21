@@ -15124,6 +15124,341 @@ impl EuclidPrefix {
     }
 }
 
+}
+
+const CLOCK_SELECT: [Kind;46] = {
+    use Kind::{Local as L,Op,If,Else,Call,End};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(11)),L(Push(28)),Op(11),If(57),
+        L(Get(0)),L(Get(1)),L(Get(11)),Call(0),L(Set(8)),Else(60),
+        L(Push(65280)),L(Set(8)),End(None),
+        L(Get(11)),L(Push(3)),Op(11),If(80),
+        L(Get(8)),L(Get(1)),Call(0),L(Set(8)),
+        L(Get(0)),L(Get(1)),Op(4),L(Set(9)),L(Get(9)),If(79),
+        L(Get(8)),L(Get(9)),Call(0),L(Set(8)),End(None),Else(93),
+        L(Get(8)),L(Push(917504)),Op(8),L(Set(8)),
+        L(Get(12)),Call(0),If(92),
+        L(Get(8)),L(Push(65536)),Op(8),L(Set(8)),End(None),End(None),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn select_clock_code(fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& trial < id < fs.len() && guard < id && guard_code(fs,guard,neg)
+    &&& fs[trial as int].args == 3 && fs[trial as int].slots >= 3
+    &&& fs[id as int].args == 8 && fs[id as int].slots == 15 && c.len() > 93
+    &&& forall |p:int| 47 <= p < 93 ==> (#[trigger] c[p]).kind ==
+        (if p == 54 { Kind::Call(trial) } else if p == 66 || p == 76 { Kind::Call(guard) }
+         else if p == 85 { Kind::Call(neg) } else { CLOCK_SELECT@[p-47] })
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> select_clock_code(fs@,id,trial,guard,neg),
+))]
+pub fn check_clock_select(fs:&[Function],id:usize,trial:usize,guard:usize,neg:usize) -> bool {
+    if trial >= id || guard >= id || id >= fs.len() || !check_guard_set(fs,guard,neg)
+        || fs[trial].args != 3 || fs[trial].slots < 3 || fs[id].args != 8 || fs[id].slots != 15
+    { return false; }
+    let c = &fs[id].code;
+    if c.len() <= 93 { return false; }
+    let mut p = 47usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 47 <= p <= 93, c.len() > 93, c@ == fs@[id as int].code@,
+            forall |i:int| 47 <= i < p ==> (#[trigger] c@[i]).kind ==
+                (if i == 54 { Kind::Call(trial) } else if i == 66 || i == 76 { Kind::Call(guard) }
+                 else if i == 85 { Kind::Call(neg) } else { CLOCK_SELECT@[i-47] }),
+        decreases 93-p,
+    ))]
+    while p < 93 {
+        let op = match p {
+            54 => Kind::Call(trial),
+            66 | 76 => Kind::Call(guard),
+            85 => Kind::Call(neg),
+            _ => CLOCK_SELECT[p-47],
+        };
+        if !same_div_op(c[p].kind,op) { return false; }
+        p += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl SumPart {
+    proof fn select_op(self,fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize,p:int)
+        requires select_clock_code(fs,id,trial,guard,neg),47 <= p < 93,
+            p != 54, p != 66, p != 76, p != 85, self.edge(fs,id,p),
+            self.at[p].active.vm.frame.pc == p,
+        ensures self.executed(fs,id,p,CLOCK_SELECT@[p-47]),
+    {
+        assert(fs[id as int].code@[p].kind == CLOCK_SELECT@[p-47]);
+        self.execute(fs,id,p,CLOCK_SELECT@[p-47]);
+    }
+
+    // Both switches read count and leave all slots unchanged.
+    #[verifier::spinoff_prover]
+    proof fn select_limit(self,fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize,p:int,
+        limit:u64,skip:int)
+        requires select_clock_code(fs,id,trial,guard,neg),
+            (p == 47 && limit == 28 && skip == 57) || (p == 60 && limit == 3 && skip == 80),
+            self.steps(fs,id,p,p+3), self.at[p].active.vm.frame.pc == p, self.at[p].active.slots.len() == 15,
+            string_dispatch(fs,id,self.at[p+3],
+                self.at[if self.at[p+3].active.vm.stack.last().value != 0 {p+4} else {skip}]),
+        ensures ({
+            let a = self.at[p];
+            let q = if a.active.slots[11].value < limit {p+4} else {skip};
+            let b = self.at[q];
+            &&& a.active.id == id && sum_frame(a,b,q,7)
+            &&& a.active.slots == b.active.slots && a.heaps == b.heaps
+            &&& (self.at[p+3].active.vm.stack.last().value != 0) == (a.active.slots[11].value < limit)
+        }),
+    {
+        let s = self.at[p].active.vm.stack;
+        self.select_op(fs,id,trial,guard,neg,p);
+        self.select_op(fs,id,trial,guard,neg,p+1);
+        self.select_op(fs,id,trial,guard,neg,p+2);
+        assert(CLOCK_SELECT@[p-47] == Kind::Local(Local::Get(11)));
+        assert(CLOCK_SELECT@[p+1-47] == Kind::Local(Local::Push(limit)));
+        assert(CLOCK_SELECT@[p+2-47] == Kind::Op(11));
+        assert(fs[id as int].code@[p+3].kind == Kind::If(skip as usize));
+        let v = self.at[p+3].active.vm;
+        assert(ext_equal(v.stack.drop_last(),s));
+    }
+}
+
+/// The separate clock_trials proof must supply the body between entry
+/// and return. Its argument order and the charged caller are checked here.
+pub struct ClockSelect {
+    pub code: SumPart,
+    pub entered: RowPoint,
+    pub exit: RowPoint,
+    pub first: GuardCall,
+    pub second: GuardCall,
+    pub parity: NegCall,
+}
+
+impl ClockSelect {
+    pub open spec fn start(self) -> RowPoint { self.code.at[47] }
+    pub open spec fn end(self) -> RowPoint { self.code.at[93] }
+
+    #[verifier::opaque]
+    pub closed spec fn trial_steps(self,fs:Seq<Function>,id:usize,trial:usize) -> bool {
+        let x = self.code;
+        let a = self.entered;
+        let b = self.exit;
+        let v = a.active.vm;
+        let w = b.active.vm;
+        let take = x.at[50].active.vm.stack.last().value != 0;
+        &&& x.at.len() > 93 && x.steps(fs,id,47,50)
+        &&& string_dispatch(fs,id,x.at[50],x.at[if take {51int} else {57int}])
+        &&& if take {
+            &&& x.steps(fs,id,51,54) && x.at[54].call(fs,a) && a.active.id == trial
+            &&& b.active.id == trial && a.heaps == b.heaps && a.callers == b.callers
+            &&& w.frame.base == v.frame.base && w.frame.depth == v.frame.depth && w.fuel <= v.fuel
+            &&& w.stack == v.stack.push(w.stack.last()) && b.resume(fs,x.at[55])
+            &&& x.steps(fs,id,55,56) && string_dispatch(fs,id,x.at[56],x.at[60])
+        } else {
+            x.steps(fs,id,57,59) && string_dispatch(fs,id,x.at[59],x.at[60])
+        }
+    }
+
+    pub open spec fn trial_mask(self) -> u64 {
+        if self.start().active.slots[11].value < 28 { self.exit.active.vm.stack.last().value }
+        else { 65280u64 }
+    }
+
+    pub open spec fn trial_cost(self) -> int {
+        if self.start().active.slots[11].value < 28 {
+            11 + self.code.at[54].active.vm.fuel - self.exit.active.vm.fuel
+        } else { 9 }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn trials(self,fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize)
+        requires select_clock_code(fs,id,trial,guard,neg), self.trial_steps(fs,id,trial),
+            self.start().active.vm.frame.pc == 47, self.start().active.slots.len() == 15,
+        ensures ({
+            let a = self.start();
+            let b = self.code.at[60];
+            let l = a.active.slots;
+            let r = b.active.slots;
+            let t = self.entered.active.slots;
+            &&& a.active.id == id && sum_frame(a,b,60,self.trial_cost()) && b.heaps == a.heaps
+            &&& r == l.update(8,r[8]) && r[8].value == self.trial_mask()
+            &&& l[11].value < 28 ==> t[0] == l[0] && t[1] == l[1] && t[2] == l[11]
+                && self.trial_cost() == 14 + self.entered.active.vm.fuel - self.exit.active.vm.fuel
+        }),
+    {
+        reveal(ClockSelect::trial_steps);
+        let x = self.code;
+        let z = x.at;
+        let a = z[47].active;
+        let s = a.vm.stack;
+        x.select_limit(fs,id,trial,guard,neg,47,28,57);
+        if a.slots[11].value < 28 {
+            x.select_op(fs,id,trial,guard,neg,51);
+            x.select_op(fs,id,trial,guard,neg,52);
+            x.select_op(fs,id,trial,guard,neg,53);
+            let e = self.entered.active;
+            let n = s.len() as int;
+            assert(z[54].active.vm.frame.pc == 54);
+            assert(e.vm.frame.base == n);
+            assert(e.slots[0] == z[54].active.vm.stack[n]);
+            assert(e.slots[1] == z[54].active.vm.stack[n+1]);
+            assert(e.slots[2] == z[54].active.vm.stack[n+2]);
+            assert(ext_equal(e.vm.stack,s));
+            assert(self.exit.callers.last() == z[54].active);
+            assert(ext_equal(self.exit.callers.drop_last(),z[54].callers));
+            assert(z[55].active.vm.frame.pc == 55);
+            x.select_op(fs,id,trial,guard,neg,55);
+            assert(fs[id as int].code@[56].kind == Kind::Else(60));
+            assert(ext_equal(z[56].active.vm.stack,s));
+        } else {
+            x.select_op(fs,id,trial,guard,neg,57);
+            x.select_op(fs,id,trial,guard,neg,58);
+            assert(fs[id as int].code@[59].kind == Kind::End(None));
+            assert(ext_equal(z[59].active.vm.stack,s));
+        }
+    }
+}
+pub open spec fn clock_guards(x:u64,y:u64,sel:u64)->u64
+    decreases y,
+{
+    if y==0 {sel} else {clock_guards(y,(x%y) as u64,guard_bits(sel,y))}
+}
+
+pub open spec fn clock_guards_rev(x:u64,y:u64,sel:u64)->u64
+    decreases y,
+{
+    if y==0 {sel} else {guard_bits(clock_guards_rev(y,(x%y) as u64,sel),y)}
+}
+
+// A smaller one-bit divisor divides the larger one exactly.
+proof fn clock_powers(a:u64,b:u64)
+    requires 0<b<a, a & 0u64.wrapping_sub(a) == a, b & 0u64.wrapping_sub(b) == b,
+    ensures exists |k:int| a == #[trigger] (k * (b as int)),
+    decreases b,
+{
+    if b==1 {
+        assert(a==(a as int)*(b as int));
+    } else {
+        assert((a>>1u64) & 0u64.wrapping_sub(a>>1u64)==a>>1u64
+            && (b>>1u64) & 0u64.wrapping_sub(b>>1u64)==b>>1u64
+            && 0u64 < b>>1u64 && b>>1u64 < a>>1u64
+            && (a>>1u64)<<1u64 == a && (b>>1u64)<<1u64 == b) by(bit_vector)
+            requires 1u64<b, b<a, a & 0u64.wrapping_sub(a)==a, b & 0u64.wrapping_sub(b)==b;
+        let u=a>>1u64;
+        let v=b>>1u64;
+        assert(u==a/2 && v==b/2 && a%2==0 && b%2==0) by(bit_vector)
+            requires u==a>>1u64,v==b>>1u64,u<<1u64==a,v<<1u64==b;
+        clock_powers(u,v);
+        let k=choose |k:int| u==#[trigger] (k * (v as int));
+        assert(a==k*b) by(nonlinear_arith)
+            requires a==2*u,b==2*v,u==k*v;
+    }
+}
+
+proof fn guard_one(sel:u64,b:u64)
+    requires b>0,
+    ensures guard_bits(sel,b)==sel|guard_bits(0,b),
+        guard_bits(0,b)|917504u64==if (1u64&b)==0 {983040u64} else {917504u64},
+        b & 0u64.wrapping_sub(b)!=b ==> guard_bits(0,b) & 524288u64 !=0,
+        b<9223372036854775808u64 ==> guard_bits(0,b) & 262144u64 !=0,
+        guard_bits(0,b) & 131072u64 !=0,
+{
+    let low=b & 0u64.wrapping_sub(b);
+    let rest=b^low;
+    let upper=0u64.wrapping_sub(low<<1u64);
+    assert((low!=1u64)==((1u64&b)==0) && (rest!=0)==(low!=b)
+        && (b<9223372036854775808u64 ==> rest!=upper)) by(bit_vector)
+        requires b>0,low==b & 0u64.wrapping_sub(b),rest==b^low,
+            upper==0u64.wrapping_sub(low<<1u64);
+    let v=guard_bits(0,b);
+    let w=guard_bits(sel,b);
+    assert forall |t:u64| #[trigger] (t|0u64)==t by {assert(t|0u64==t) by(bit_vector);}
+    assert(w==sel|v && v|917504u64==if low!=1 {983040u64} else {917504u64}
+        && (rest!=0 ==> v&524288u64!=0) && (rest!=upper ==> v&262144u64!=0)
+        && v&131072u64!=0) by(bit_vector)
+        requires v==((0u64|131072u64) | (if low!=1 {65536u64}else{0u64})
+            | (if rest!=upper {262144u64}else{0u64}) | (if rest!=0 {524288u64}else{0u64})),
+            w==((sel|131072u64) | (if low!=1 {65536u64}else{0u64})
+            | (if rest!=upper {262144u64}else{0u64}) | (if rest!=0 {524288u64}else{0u64}));
+}
+
+proof fn guard_fold(x:u64,y:u64,sel:u64)
+    ensures ({
+        let q=clock_guards_rev(x,y,0);
+        &&& clock_guards(x,y,sel)==sel|q
+        &&& clock_guards_rev(x,y,sel)==sel|q
+        &&& divisor_mask(x,y,0)==0
+        &&& q|917504u64==(if divisor_mask(x,y,1)==0 {983040u64} else {917504u64})
+    }),
+    decreases y,
+{
+    if y==0 {
+        assert(sel|0u64==sel && 0u64|917504u64==917504u64) by(bit_vector);
+    } else {
+        let r=(x%y) as u64;
+        let z=guard_bits(0,y);
+        let q=clock_guards_rev(y,r,0);
+        let t=clock_guards_rev(y,r,sel);
+        guard_one(sel,y); guard_one(q,y); guard_one(t,y);
+        guard_fold(y,r,sel);
+        guard_fold(y,r,guard_bits(sel,y));
+        assert((sel|z)|q==sel|(q|z) && (sel|q)|z==sel|(q|z)
+            && 0u64&y==0 && 1u64&y<=1) by(bit_vector);
+        let d=divisor_mask(y,r,1);
+        assert((q|z)|917504u64==(if d==0 || (1u64&y)==0 {983040u64} else {917504u64}))
+            by(bit_vector)
+            requires q|917504u64==(if d==0 {983040u64} else {917504u64}),
+                z|917504u64==(if (1u64&y)==0 {983040u64} else {917504u64});
+    }
+}
+
+pub proof fn clock_guard_mask(x:u64,y:u64,sel:u64)
+    requires crate::native_k5::divisions(x,y)>=3,
+    ensures clock_guards(x,y,sel)==sel|917504u64|(if divisor_mask(x,y,1)==0 {65536u64}else{0u64}),
+        clock_guards_rev(x,y,sel)==clock_guards(x,y,sel),
+{
+    use vstd::arithmetic::div_mod::*;
+    reveal_with_fuel(crate::native_k5::divisions,3);
+    assert(y>0);
+    let r=(x%y) as u64;
+    assert(0<r<y);
+    let s=(y%r) as u64;
+    assert(0<s<r<y);
+    if y & 0u64.wrapping_sub(y)==y && r & 0u64.wrapping_sub(r)==r {
+        clock_powers(y,r);
+        let k=choose |k:int| y==#[trigger] (k * (r as int));
+        lemma_mod_multiples_basic(k,r as int);
+        assert(false);
+    }
+    if r>=9223372036854775808u64 {
+        lemma_fundamental_div_mod_converse(y as int,r as int,1,y-r);
+    }
+    assert(s<9223372036854775808u64);
+    let a=guard_bits(0,y);
+    let b=guard_bits(0,r);
+    let c=guard_bits(0,s);
+    guard_one(0,y); guard_one(0,r); guard_one(0,s);
+    let t=clock_guards_rev(s,(r%s) as u64,0);
+    guard_one(t,s);
+    guard_one(t|c,r);
+    guard_one((t|c)|b,y);
+    let q=clock_guards_rev(x,y,0);
+    reveal_with_fuel(clock_guards_rev,3);
+    assert(q==((t|c)|b)|a);
+    assert(q|917504u64==q) by(bit_vector)
+        requires q==((t|c)|b)|a,a&131072u64!=0,c&262144u64!=0,
+            a&524288u64!=0 || b&524288u64!=0;
+    guard_fold(x,y,sel);
+    assert(sel|983040u64==sel|917504u64|65536u64 && sel|917504u64==sel|917504u64|0u64)
+        by(bit_vector);
+}
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,

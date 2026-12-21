@@ -1226,6 +1226,92 @@ mod call_regressions {
     }
 
     #[test]
+    fn clock_selection_matches_every_restoring_and_nonzero_column() {
+        use omega64lang_core::control::Local;
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let clock = front_id(&fs,"fn clock_board ");
+        let trial = front_id(&fs,"fn clock_trials ");
+        let guard = front_id(&fs,"fn guard_set ");
+        let neg = front_id(&fs,"fn not ");
+        let checked = |fs:&[Function]| omega64lang_core::front_guard::check_clock_select(
+            fs,clock,trial,guard,neg);
+        assert!(checked(&fs),"{:?}",&fs[clock].code[47..93]);
+        let run = |fs:&[Function], x:u64, y:u64, count:usize, delta:usize| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let nodes = vm.allocate(b"N").unwrap();
+            let mut slots = [Word::default();64];
+            slots[0] = literal(x);
+            slots[1] = literal(y);
+            slots[6] = literal(count as u64);
+            slots[7] = nodes;
+            let mut stack = vec![literal(42)];
+            let budget = 39 + 52*count + delta;
+            vm.fuel = budget;
+            let used = vm.stats.ticks;
+            let err = vm.function(clock,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack)
+                .unwrap_err();
+            let pos = fs[clock].code[93].pos;
+            assert!(err.contains(&format!("fn {clock}, source byte {pos}: tick limit exceeded")),
+                "{x}/{y} with {count} rounds: {err}");
+            assert_eq!(vm.stats.ticks-used,budget);
+            assert_eq!(stack,[literal(42)]);
+            assert_eq!((slots[0].value,slots[1].value,slots[11].value),(x,y,count as u64));
+            (slots[8].value,vm.bytes(nodes.value).unwrap())
+        };
+        let check = |fs:&[Function],x:u64,y:u64| {
+            let (mut a,mut b,mut n,mut odd) = (x,y,0,1);
+            let mut text = String::from("N");
+            let mut guards = 0;
+            while b != 0 {
+                if n < 2 {
+                    let mut vm = interpreter(fs,TICK_LIMIT);
+                    let mut stack = vec![literal(0),literal(b)];
+                    vm.call(clock,guard,ROOT_FRAME,&mut stack,|e| e).unwrap();
+                    guards += vm.stats.ticks;
+                }
+                odd &= b;
+                (a,b) = (b,a%b);
+                text.push_str(&format!(" {b}"));
+                n += 1;
+            }
+            let first = if n < 28 {
+                let mut vm = interpreter(fs,TICK_LIMIT);
+                let mut stack = vec![literal(x),literal(y),literal(n as u64)];
+                vm.call(clock,trial,ROOT_FRAME,&mut stack,|e| e).unwrap();
+                11 + vm.stats.ticks
+            } else { 9 };
+            let last = if n < 3 { 19 + guards + 3*(n-1) } else { 23 + 7*(odd==0) as usize };
+            let (_,columns) = crate::meter::tick_columns(x,y,n as u64);
+            let want = (8..20).fold(0,|mask,i| mask | (u64::from(columns[i] != "ok") << i));
+            assert_eq!(run(fs,x,y,n,first+last),(want,text.into_bytes()),"{x}/{y}");
+            (n,first+last)
+        };
+        let (mut a,mut b) = (1u64,1u64);
+        for n in 1..=92 {
+            assert_eq!(check(&fs,a,b).0,n);
+            if n < 92 { (a,b) = (b,a+b); }
+        }
+        for (x,y) in [(0,1<<63),(1,u64::MAX),(203,895),(7,5),(3,5),(22,5),
+            (13835058055282163714,9223372036854775809)] { check(&fs,x,y); }
+        for (pc,x,y) in [(57,317811,514229),(81,3,5),(88,22,5)] {
+            let (n,delta) = check(&fs,x,y);
+            let (good,bytes) = run(&fs,x,y,n,delta);
+            let old = std::mem::replace(&mut fs[clock].code[pc].kind,Kind::Local(Local::Push(0)));
+            assert!(!checked(&fs));
+            let (bad,unchanged) = run(&fs,x,y,n,delta);
+            assert_ne!(bad,good);
+            assert_eq!(bytes,unchanged);
+            fs[clock].code[pc].kind = old;
+        }
+        for (pc,literal) in [(48,27),(61,2)] {
+            let old = std::mem::replace(&mut fs[clock].code[pc].kind,Kind::Local(Local::Push(literal)));
+            assert!(!checked(&fs));
+            fs[clock].code[pc].kind = old;
+        }
+    }
+
+    #[test]
     fn clock_remainder_prefix_writes_the_exact_euclidean_trace() {
         use omega64lang_core::control::Local;
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
