@@ -29183,7 +29183,7 @@ proof fn isolate(p:u64,b:u64,four:bool)
             requires x & 9223512776490647552u64 == 0,d & 9223512776490647552u64 == 0,
                 (x >> 48) & 32767u64 == p >> 3,(d >> 48) & 32767u64 == b & 32767u64,y == subtract(x,d,true);
         assert(fold_fields(y,true) == two(p,b) | two(p >> 2,b)) by(bit_vector)
-            requires (y >> 0) & 65535u64 == kept(p >> 0,b),
+            requires p < 32768,(y >> 0) & 65535u64 == kept(p >> 0,b),
                 (y >> 16) & 65535u64 == kept(p >> 1,b),
                 (y >> 32) & 65535u64 == kept(p >> 2,b),
                 (y >> 48) & 65535u64 == kept(p >> 3,b);
@@ -29202,7 +29202,7 @@ proof fn isolate(p:u64,b:u64,four:bool)
             requires x & 9223372039002259456u64 == 0,d & 9223372039002259456u64 == 0,
                 (x >> 32) & 2147483647u64 == p >> 1,(d >> 32) & 2147483647u64 == b & 2147483647u64,y == subtract(x,d,false);
         assert(fold_fields(y,false) == two(p,b)) by(bit_vector)
-            requires (y >> 0) & 4294967295u64 == kept(p >> 0,b),
+            requires p < 2147483648,(y >> 0) & 4294967295u64 == kept(p >> 0,b),
                 (y >> 32) & 4294967295u64 == kept(p >> 1,b);
     }
 }
