@@ -15451,8 +15451,8 @@ const CLOCK_ZERO: [Kind;192] = {
 };
 
 // Call(0) selects clock_last. The other calls bind to the checked
-// clock_100, not and clock_ones bodies at 7, 60 and 116 respectively.
-const HARD_LAST: [Kind;119] = {
+// clock_100, not, clock_ones and clock_111 bodies.
+const HARD_LAST: [Kind;208] = {
     use Kind::{Local as L,Op,If,Else,End,Return,Loop,Break,Call};
     use Local::{Get,Push,Set};
     [
@@ -15474,6 +15474,19 @@ const HARD_LAST: [Kind;119] = {
         L(Get(6)),Op(9),Op(8),L(Set(8)),L(Get(4)),L(Push(1)),Op(6),
         L(Set(4)),End(Some(74)),L(Get(4)),L(Get(9)),Op(11),If(119),L(Get(0)),
         L(Get(2)),L(Get(7)),L(Get(8)),Call(1),Return,End(None),
+        L(Get(0)),L(Push(12288)),Op(7),L(Push(12288)),Op(11),If(177),L(Get(10)),
+        L(Push(0)),L(Get(10)),Op(1),Op(7),L(Set(10)),L(Get(4)),L(Get(4)),
+        L(Get(9)),Op(0),Op(7),L(Get(9)),Op(11),L(Set(5)),L(Get(10)),
+        L(Push(1)),Op(1),L(Get(4)),Op(11),Call(1),If(161),L(Get(5)),
+        Call(1),If(154),L(Get(0)),L(Push(32768)),Op(8),L(Set(0)),End(None),
+        L(Get(0)),L(Get(2)),L(Get(7)),L(Get(8)),Call(1),Return,End(None),
+        L(Get(5)),If(172),L(Get(0)),L(Push(4096)),Op(8),L(Get(2)),L(Get(7)),
+        L(Get(8)),Call(1),Return,End(None),L(Get(0)),L(Push(8192)),Op(8),
+        L(Set(0)),End(None),L(Get(0)),L(Push(65280)),Op(10),If(184),L(Get(0)),
+        Return,End(None),L(Get(9)),L(Set(15)),L(Get(0)),L(Push(36864)),Op(7),
+        L(Push(4096)),Op(10),If(208),L(Get(7)),L(Get(2)),Op(7),If(201),
+        L(Get(0)),L(Push(32768)),Op(8),Return,End(None),L(Get(0)),L(Get(4)),
+        L(Get(2)),Call(1),Op(8),Return,End(None),
     ]
 };
 
@@ -15577,6 +15590,7 @@ spec fn last_code(fs:Seq<Function>,hard:usize) -> bool {
     &&& fs[tail as int].args == 2 && fs[tail as int].slots == 10
     &&& fs[packed as int].args == 2 && fs[packed as int].slots == 5
     &&& last_block(fs,hard,HARD_LAST@,last)
+    &&& fs[hard as int].code@[204].kind == Kind::Call(tail)
     &&& last_block(fs,last,CLOCK_LAST@,tail) && fs[last as int].code@[49].kind == Kind::Finish
     &&& last_block(fs,tail,LAST_PREFIX@,packed) && fs[tail as int].code@[240].kind == Kind::Finish
     &&& last_block(fs,packed,CLOCK_PACKED@,0) && fs[packed as int].code@[73].kind == Kind::Finish
@@ -15633,6 +15647,7 @@ fn check_last_code(fs:&[Function],hard:usize) -> bool {
         && fs[tail].args == 2 && fs[tail].slots == 10
         && fs[packed].args == 2 && fs[packed].slots == 5
         && check_last_block(fs,hard,&HARD_LAST,last)
+        && matches!(fs[hard].code[204].kind,Kind::Call(t) if t == tail)
         && check_last_block(fs,last,&CLOCK_LAST,tail)
         && check_last_block(fs,tail,&LAST_PREFIX,packed)
         && matches!(fs[tail].code[240].kind,Kind::Finish)
@@ -15649,6 +15664,10 @@ pub closed spec fn trial_dispatch_code(fs:Seq<Function>,id:usize,slots:usize,har
     &&& fs[slots as int].code@.len() > 971
     &&& fs[hard as int].code@[60].kind == Kind::Call(called_at(fs,id,5))
     &&& fs[hard as int].code@[116].kind == Kind::Call(accum_id(fs,slots))
+    &&& fs[hard as int].code@[144].kind == Kind::Call(called_at(fs,id,5))
+    &&& fs[hard as int].code@[158].kind == Kind::Call(accum_id(fs,slots))
+    &&& fs[hard as int].code@[147].kind == Kind::Call(called_at(fs,id,5))
+    &&& fs[hard as int].code@[169].kind == Kind::Call(accum_id(fs,slots))
     &&& slots < id < fs.len() && hard < id
     &&& fs[slots as int].args == 4 && fs[slots as int].slots >= 4
     &&& fs[hard as int].args == 3 && fs[hard as int].slots >= 3
@@ -15674,7 +15693,11 @@ pub fn check_trial_dispatch(fs:&[Function],id:usize,slots:usize,hard:usize) -> b
     let Kind::Call(neg) = c[5].kind else {return false;};
     let Kind::Call(ones) = fs[slots].code[971].kind else {return false;};
     if !matches!(fs[hard].code[60].kind,Kind::Call(t) if t == neg)
-        || !matches!(fs[hard].code[116].kind,Kind::Call(t) if t == ones) {return false;}
+        || !matches!(fs[hard].code[116].kind,Kind::Call(t) if t == ones)
+        || !matches!(fs[hard].code[144].kind,Kind::Call(t) if t == neg)
+        || !matches!(fs[hard].code[158].kind,Kind::Call(t) if t == ones)
+        || !matches!(fs[hard].code[147].kind,Kind::Call(t) if t == neg)
+        || !matches!(fs[hard].code[169].kind,Kind::Call(t) if t == ones) {return false;}
     let mut p = 138usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant 138 <= p <= 159, c.len() > 159, c@ == fs@[id as int].code@,
@@ -27765,12 +27788,16 @@ pub struct GeneralPrefix {
     pub neg: NegCall,
     pub visits: Seq<SumPart>,
     pub ones: SumPart,
+    pub outside: NegCall,
+    pub broken: NegCall,
+    pub last: LastCall,
 }
 
 impl SumPart {
     proof fn general_op(self,fs:Seq<Function>,id:usize,p:int)
         requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),
-            0 <= p < 119,p != 7,p != 18,p != 60,p != 116,
+            0 <= p < 208,p != 7,p != 18,p != 60,p != 116,
+            p != 144,p != 147,p != 158,p != 169,p != 204,
             self.edge(fs,id,p),self.at[p].active.vm.frame.pc == p,
         ensures self.executed(fs,id,p,HARD_LAST@[p]),
     {
@@ -27916,6 +27943,7 @@ impl GeneralPrefix {
             } else {
                 &&& v.vm.frame.pc == 74 && v.slots == l.update(4,v.slots[4]).update(10,v.slots[10])
                 &&& v.slots[4].value == l[1].value >> 1
+                &&& v.slots[10].value == b.wrapping_add(low)
             }
         }),
     {
@@ -28208,28 +28236,630 @@ proof fn unchanged(l:Seq<ReplayWord>,slot:u64)
         requires 8 <= slot < 16,!tracked(slot);
 }
 
+// Once p < 2*b each remaining trial is a shift of p. The lowest
+// zero above the trailing one-run of b is absent if gap wraps to 0.
+spec fn reaches(p:u64,b:u64) -> bool {
+    first_one(b.wrapping_add(first_one(b))).wrapping_sub(1) < p
+}
+
+spec fn solid(p:u64,b:u64) -> bool { run(p,first_one(b)) }
+
+spec fn hit(p:u64,b:u64,slot:u64) -> bool {
+    let d = p.wrapping_sub(b);
+    let outside = p ^ (p & b);
+    if slot == 12 {outside & d != 0}
+    else if slot == 13 {outside ^ (outside & d) != 0}
+    else {p & b & d != 0}
+}
+
+spec fn tail(p:u64,b:u64,slot:u64) -> bool
+    decreases p,
+{
+    p >> 1 < p && (hit(p,b,slot) || tail(p >> 1,b,slot))
+}
+
+#[verifier::spinoff_prover]
+proof fn suffix_trial(a:u64,b:u64,k:u64,slot:u64)
+    requires 1 <= k < 64,b > 0,(a >> k) >> 1 < b,tracked(slot),
+    ensures scan_target(a,b,0,k,slot) == tail(a >> k,b,slot),
+    decreases 64-k,
+{
+    use crate::division_proof::trial_word;
+    let p = a >> k;
+    let h = p >> 1;
+    vstd::arithmetic::div_mod::lemma_small_mod(h as nat,b as nat);
+    assert((h << 1) | (p & 1u64) == p && p >> 0 == p) by(bit_vector) requires h == p >> 1;
+    assert(trial_word(p,b,0) == p && trial_word(a,b,k) == p);
+    clock_final_exact(0,p,b,false,slot);
+    let v = clock_final_bits(0,p,b,false);
+    let x = p ^ (p & b);
+    let d = p.wrapping_sub(b);
+    let r = if x & d != 0 {4096u64} else {0u64};
+    let s = if x ^ (x & d) != 0 {r | 8192u64} else {r};
+    assert(0u64 | 4096u64 == 4096u64 && !slot_set(0,slot)) by(bit_vector);
+    assert(slot_set(v,slot) == hit(p,b,slot)) by(bit_vector)
+        requires tracked(slot),x == p ^ (p & b),d == p.wrapping_sub(b),
+            r == if x & d != 0 {4096u64} else {0u64},
+            s == if x ^ (x & d) != 0 {r | 8192u64} else {r},
+            v == if p & b & d != 0 {s | 32768u64} else {s};
+    assert(trial_seen(a,b,k,slot) == hit(p,b,slot));
+    scan_next(a,b,k,slot,0);
+    let t = (k+1) as u64;
+    if t < 64 {
+        assert(a >> t == h && h >> 1 <= h) by(bit_vector)
+            requires k < 63,t == k+1,h == (a >> k) >> 1;
+        suffix_trial(a,b,t,slot);
+    } else {
+        assert(h == 0 && 0u64 >> 1 == 0) by(bit_vector) requires h == (a >> k) >> 1,k == 63;
+        assert(!scan_target(a,b,0,t,slot));
+        assert(!tail(0,b,slot));
+    }
+    assert(h >= p ==> h == 0 && p == 0 && !hit(p,b,slot)) by(bit_vector) requires h == p >> 1;
+}
+
+// Below the gap there is no outside column above low. A broken
+// run supplies 111 and an even b has already supplied 100.
+#[verifier::spinoff_prover]
+proof fn before_gap(p:u64,b:u64,slot:u64)
+    requires b > 0,!reaches(p,b),tracked(slot),
+    ensures slot == 12 && first_one(b) == 1 ==> !tail(p,b,slot),
+        slot == 13 ==> !tail(p,b,slot),
+        slot == 15 ==> tail(p,b,slot) == !solid(p,b),
+    decreases p,
+{
+    let h = p >> 1;
+    assert((h < p) == (p != 0) && !reaches(h,b)) by(bit_vector)
+        requires h == p >> 1,!reaches(p,b);
+    assert((slot == 12 && first_one(b) == 1 || slot == 13) ==> !hit(p,b,slot)) by(bit_vector)
+        requires b > 0,!reaches(p,b);
+    assert(slot == 15 ==> hit(p,b,slot) == !solid(p,b)) by(bit_vector)
+        requires b > 0,!reaches(p,b);
+    assert(solid(p,b) ==> solid(h,b)) by(bit_vector) requires h == p >> 1;
+    if p != 0 {before_gap(h,b,slot);}
+    else {assert(solid(p,b)) by(bit_vector) requires p == 0,b > 0;}
+}
+
+// With a reachable gap the first broken run witnesses 101. Otherwise
+// the first trial reaching the gap witnesses 100 and no borrow survives.
+#[verifier::spinoff_prover]
+proof fn at_gap(p:u64,b:u64,slot:u64)
+    requires b > 0,reaches(p,b),tracked(slot),
+    ensures solid(p,b) ==> tail(p,b,slot) == (slot == 12),
+        !solid(p,b) && slot == 13 ==> tail(p,b,slot),
+    decreases p,
+{
+    let h = p >> 1;
+    assert(h < p) by(bit_vector) requires h == p >> 1,reaches(p,b);
+    if solid(p,b) {
+        assert(solid(h,b) && hit(p,b,slot) == (slot == 12)) by(bit_vector)
+            requires h == p >> 1,b > 0,solid(p,b),reaches(p,b),tracked(slot);
+        if reaches(h,b) {at_gap(h,b,slot);} else {before_gap(h,b,slot);}
+    } else if slot == 13 && !hit(p,b,13) {
+        assert(reaches(h,b) && !solid(h,b)) by(bit_vector)
+            requires h == p >> 1,b > 0,reaches(p,b),!solid(p,b),!hit(p,b,13);
+        at_gap(h,b,slot);
+    }
+}
+
+// At 177 the only possible addition from this test is 101. A return
+// through clock_ones must also retain both masks from the reduction.
+spec fn needs_gap(s:u64) -> bool { s & 12288u64 < 12288u64 }
+
+spec fn gap_done(s:u64,p:u64,b:u64) -> bool {
+    needs_gap(s) && (!reaches(p,b) || solid(p,b))
+}
+
+spec fn gap_word(s:u64,p:u64,b:u64) -> u64 {
+    if !needs_gap(s) {s}
+    else if !reaches(p,b) {if solid(p,b) {s} else {s | 32768u64}}
+    else if solid(p,b) {s | 4096u64} else {s | 8192u64}
+}
+
+spec fn only_last(s:u64) -> bool {s & 36864u64 == 4096u64}
+
+spec fn goal(l:Seq<ReplayWord>,slot:u64) -> bool {
+    slot_set(flags(l),slot) || (tracked(slot) && tail(l[4].value,l[2].value,slot))
+}
+
+#[verifier::spinoff_prover]
+proof fn gap_exact(s:u64,p:u64,b:u64,x:u64,y:u64,slot:u64)
+    requires b > 0,8 <= slot < 16,first_one(b) > 1 ==> slot_set(s,12),
+    ensures ({
+        let u = gap_word(s,p,b);
+        let seen = tracked(slot) && tail(p,b,slot);
+        &&& (slot_set(accum_bits(s,b,x,y),slot) || seen)
+            == (slot_set(accum_bits(u,b,x,y),slot) || (!gap_done(s,p,b) && seen))
+        &&& !gap_done(s,p,b) ==> slot_set(u,13)
+    }),
+{
+    let u = gap_word(s,p,b);
+    if !needs_gap(s) {
+        assert(slot_set(s,13)) by(bit_vector) requires !needs_gap(s);
+        return;
+    }
+    if !reaches(p,b) {
+        if tracked(slot) {before_gap(p,b,slot);}
+        assert(slot_set(accum_bits(u,b,x,y),slot) ==
+            (slot_set(accum_bits(s,b,x,y),slot) || (slot == 15 && !solid(p,b)))) by(bit_vector)
+            requires u == if solid(p,b) {s} else {s | 32768u64},8 <= slot < 16;
+        assert(slot == 12 && first_one(b) != 1 ==> slot_set(accum_bits(s,b,x,y),slot)) by(bit_vector)
+            requires b > 0,first_one(b) > 1 ==> slot_set(s,12);
+    } else {
+        if tracked(slot) {at_gap(p,b,slot);}
+        if solid(p,b) {
+            assert(slot_set(accum_bits(u,b,x,y),slot) ==
+                (slot_set(accum_bits(s,b,x,y),slot) || slot == 12)) by(bit_vector)
+                requires u == s | 4096u64,8 <= slot < 16;
+        } else {
+            assert(slot_set(u,13) && slot_set(accum_bits(u,b,x,y),slot) ==
+                (slot_set(accum_bits(s,b,x,y),slot) || slot == 13)) by(bit_vector)
+                requires u == s | 8192u64,8 <= slot < 16;
+        }
+    }
+}
+
+impl GeneralPrefix {
+    spec fn gap_return(self) -> bool {
+        let c = self.code;
+        c.trial_start_taken(124) && (c.trial_start_taken(145) || c.trial_start_taken(162))
+    }
+
+    #[verifier::opaque]
+    spec fn gap_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& z.len() > 208 && c.steps(fs,id,119,124) && c.trial_start_if(fs,id,124,177)
+        &&& c.trial_start_taken(124) ==> {
+            &&& c.steps(fs,id,125,144)
+            &&& self.outside.caller == z[144] && self.outside.steps(fs,neg) && self.outside.next == z[145]
+            &&& c.trial_start_if(fs,id,145,161)
+            &&& if c.trial_start_taken(145) {
+                &&& c.steps(fs,id,146,147)
+                &&& self.broken.caller == z[147] && self.broken.steps(fs,neg) && self.broken.next == z[148]
+                &&& c.trial_start_if(fs,id,148,154)
+                &&& c.trial_start_taken(148) ==> c.steps(fs,id,149,153) && string_dispatch(fs,id,z[153],z[154])
+                &&& c.steps(fs,id,154,158)
+            } else {
+                &&& c.steps(fs,id,161,162) && c.trial_start_if(fs,id,162,172)
+                &&& if c.trial_start_taken(162) {c.steps(fs,id,163,169)}
+                    else {c.steps(fs,id,172,176) && string_dispatch(fs,id,z[176],z[177])}
+            }
+        }
+        &&& self.gap_return() ==> {
+            let pc = if c.trial_start_taken(145) {158int} else {169int};
+            let t = accum_id(fs,slots);
+            let y = self.ones.at;
+            &&& z[pc].call(fs,y[0]) && y[0].active.id == t
+            &&& self.ones.ones_steps(fs,t) && y[32].active.id == t
+            &&& y[32].callers == y[0].callers && y[32].heaps == y[0].heaps
+            &&& y[32].resume(fs,z[pc+1]) && r.exit == z[pc+1]
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn detect(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.gap_steps(r,fs,id,slots,neg),
+            self.code.at[119].active.vm.frame.pc == 119,self.code.at[119].active.slots.len() == 16,
+            ({
+                let l = self.code.at[119].active.slots;
+                &&& l[9].value == first_one(l[2].value)
+                &&& l[10].value == l[2].value.wrapping_add(l[9].value)
+            }),
+        ensures ({
+            let l = self.code.at[119].active.slots;
+            let v = self.code.at[139].active;
+            let m = v.slots;
+            &&& self.code.trial_start_taken(124) == needs_gap(l[0].value)
+            &&& if self.code.trial_start_taken(124) {
+                &&& v.vm.frame.pc == 139 && m == l.update(5,m[5]).update(10,m[10])
+                &&& m[5].value == solid(l[4].value,l[2].value) as u64
+                &&& m[10].value == first_one(l[10].value)
+            } else {
+                self.code.at[177].active.slots == l && self.code.at[177].active.vm.frame.pc == 177
+            }
+        }),
+    {
+        reveal(GeneralPrefix::gap_steps);
+        let c = self.code;
+        let z = c.at;
+        c.general_op(fs,id,119);
+        c.general_op(fs,id,120);
+        c.general_op(fs,id,121);
+        c.general_op(fs,id,122);
+        c.general_op(fs,id,123);
+        assert(fs[id as int].code@[124].kind == Kind::If(177));
+        if c.trial_start_taken(124) {
+            c.general_op(fs,id,125);
+            c.general_op(fs,id,126);
+            c.general_op(fs,id,127);
+            c.general_op(fs,id,128);
+            c.general_op(fs,id,129);
+            c.general_op(fs,id,130);
+            c.general_op(fs,id,131);
+            c.general_op(fs,id,132);
+            c.general_op(fs,id,133);
+            c.general_op(fs,id,134);
+            c.general_op(fs,id,135);
+            c.general_op(fs,id,136);
+            c.general_op(fs,id,137);
+            c.general_op(fs,id,138);
+            let m = z[139].active.slots;
+            assert(ext_equal(m,z[119].active.slots.update(5,m[5]).update(10,m[10])));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn decide_gap(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.gap_steps(r,fs,id,slots,neg),
+            neg_code(fs,neg),self.code.trial_start_taken(124),self.code.at[139].active.vm.frame.pc == 139,
+            self.code.at[139].active.slots.len() == 16,
+        ensures ({
+            let c = self.code;
+            let z = c.at;
+            let l = z[139].active.slots;
+            let inside = l[10].value.wrapping_sub(1) < l[4].value;
+            let full = l[5].value != 0;
+            &&& c.trial_start_taken(145) == !inside
+            &&& if !inside {
+                let v = z[154].active;
+                &&& v.vm.frame.pc == 154 && v.slots == l.update(0,v.slots[0])
+                &&& v.slots[0].value == if full {l[0].value} else {l[0].value | 32768u64}
+            } else {
+                &&& c.trial_start_taken(162) == full
+                &&& if full {z[163].active.vm.frame.pc == 163 && z[163].active.slots == l}
+                    else {
+                        let v = z[177].active;
+                        &&& v.vm.frame.pc == 177 && v.slots == l.update(0,v.slots[0])
+                        &&& v.slots[0].value == l[0].value | 8192u64
+                    }
+            }
+        }),
+    {
+        reveal(GeneralPrefix::gap_steps);
+        let c = self.code;
+        let z = c.at;
+        let code = fs[id as int].code@;
+        c.general_op(fs,id,139);
+        c.general_op(fs,id,140);
+        c.general_op(fs,id,141);
+        c.general_op(fs,id,142);
+        c.general_op(fs,id,143);
+        self.outside.advance(fs,neg);
+        assert(code[145].kind == Kind::If(161));
+        if c.trial_start_taken(145) {
+            c.general_op(fs,id,146);
+            self.broken.advance(fs,neg);
+            assert(code[148].kind == Kind::If(154));
+            if c.trial_start_taken(148) {
+                c.general_op(fs,id,149);
+                c.general_op(fs,id,150);
+                c.general_op(fs,id,151);
+                c.general_op(fs,id,152);
+                assert(code[153].kind == Kind::End(None));
+            }
+        } else {
+            c.general_op(fs,id,161);
+            assert(code[162].kind == Kind::If(172));
+            if !c.trial_start_taken(162) {
+                c.general_op(fs,id,172);
+                c.general_op(fs,id,173);
+                c.general_op(fs,id,174);
+                c.general_op(fs,id,175);
+                assert(code[176].kind == Kind::End(None));
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn gap_ones(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.gap_steps(r,fs,id,slots,neg),
+            self.gap_return(),accum_code(fs,slots,neg),
+            fs[id as int].code@[158].kind == Kind::Call(accum_id(fs,slots)),
+            fs[id as int].code@[169].kind == Kind::Call(accum_id(fs,slots)),
+            ({
+                let q = if self.code.trial_start_taken(145) {154int} else {163int};
+                let v = self.code.at[q].active;
+                &&& v.vm.frame.pc == q && v.slots.len() == 16
+            }),
+        ensures ({
+            let early = self.code.trial_start_taken(145);
+            let l = self.code.at[if early {154int} else {163int}].active.slots;
+            let s = if early {l[0].value} else {l[0].value | 4096u64};
+            r.exit.active.vm.stack.last().value == accum_bits(s,l[2].value,l[7].value,l[8].value)
+        }),
+    {
+        reveal(GeneralPrefix::gap_steps);
+        let c = self.code;
+        let z = c.at;
+        let y = self.ones.at;
+        let e = y[0].active.slots;
+        if c.trial_start_taken(145) {
+            c.general_op(fs,id,154);
+            c.general_op(fs,id,155);
+            c.general_op(fs,id,156);
+            c.general_op(fs,id,157);
+            let l = z[154].active.slots;
+            assert(e[0] == l[0] && e[1] == l[2] && e[2] == l[7] && e[3] == l[8]);
+            assert(y[32].callers.last() == z[158].active);
+        } else {
+            c.general_op(fs,id,163);
+            c.general_op(fs,id,164);
+            c.general_op(fs,id,165);
+            c.general_op(fs,id,166);
+            c.general_op(fs,id,167);
+            c.general_op(fs,id,168);
+            let l = z[163].active.slots;
+            assert(e[0].value == l[0].value | 4096u64 && e[1] == l[2] && e[2] == l[7] && e[3] == l[8]);
+            assert(y[32].callers.last() == z[169].active);
+        }
+        self.ones.ones_result(fs,slots,neg);
+        assert(r.exit.active.vm.stack == y[32].active.vm.stack);
+    }
+}
+
+spec fn carried(l:Seq<ReplayWord>,m:Seq<ReplayWord>) -> bool {
+    &&& m.len() == 16 && m[1] == l[1] && m[2] == l[2] && m[4] == l[4]
+    &&& m[7] == l[7] && m[8] == l[8] && m[9] == l[9] && m[14] == l[14]
+}
+
+impl GeneralPrefix {
+    #[verifier::spinoff_prover]
+    proof fn gap_result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize,slot:u64)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.gap_steps(r,fs,id,slots,neg),
+            neg_code(fs,neg),accum_code(fs,slots,neg),8 <= slot < 16,
+            fs[id as int].code@[158].kind == Kind::Call(accum_id(fs,slots)),
+            fs[id as int].code@[169].kind == Kind::Call(accum_id(fs,slots)),
+            ({
+                let v = self.code.at[119].active;
+                let l = v.slots;
+                &&& v.vm.frame.pc == 119 && l.len() == 16 && l[2].value > 0
+                &&& l[9].value == first_one(l[2].value)
+                &&& l[10].value == l[2].value.wrapping_add(l[9].value)
+                &&& l[9].value > 1 ==> slot_set(l[0].value,12)
+            }),
+        ensures ({
+            let l = self.code.at[119].active.slots;
+            let v = self.code.at[177].active;
+            let m = v.slots;
+            if self.gap_return() {
+                slot_set(r.exit.active.vm.stack.last().value,slot) == goal(l,slot)
+            } else {
+                &&& v.vm.frame.pc == 177 && carried(l,m)
+                &&& slot_set(m[0].value,13) && goal(m,slot) == goal(l,slot)
+            }
+        }),
+    {
+        reveal(GeneralPrefix::gap_steps);
+        let c = self.code;
+        let z = c.at;
+        let l = z[119].active.slots;
+        let s = l[0].value;
+        let p = l[4].value;
+        let b = l[2].value;
+        self.detect(r,fs,id,slots,neg);
+        if c.trial_start_taken(124) {
+            self.decide_gap(r,fs,id,slots,neg);
+            assert(c.trial_start_taken(145) == !reaches(p,b));
+            assert(!c.trial_start_taken(145) ==> c.trial_start_taken(162) == solid(p,b));
+        }
+        assert(self.gap_return() == gap_done(s,p,b));
+        gap_exact(s,p,b,l[7].value,l[8].value,slot);
+        if self.gap_return() {
+            self.gap_ones(r,fs,id,slots,neg);
+        } else {
+            assert(z[177].active.slots[0].value == gap_word(s,p,b));
+        }
+    }
+
+    spec fn grouped(self) -> bool {
+        !self.code.trial_start_taken(180) && !self.code.trial_start_taken(191)
+    }
+
+    #[verifier::opaque]
+    spec fn select_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        let t = called_at(fs,called_at(fs,id,18),12);
+        let child = self.last;
+        let e = child.tail.at[0];
+        let v = child.returned;
+        &&& z.len() > 208 && c.steps(fs,id,177,180) && c.trial_start_if(fs,id,180,184)
+        &&& if c.trial_start_taken(180) {c.steps(fs,id,181,182) && r.exit == z[182]} else {
+            &&& c.steps(fs,id,184,191) && c.trial_start_if(fs,id,191,208)
+            &&& c.trial_start_taken(191) ==> {
+                &&& c.steps(fs,id,192,195) && c.trial_start_if(fs,id,195,201)
+                &&& if c.trial_start_taken(195) {c.steps(fs,id,196,199) && r.exit == z[199]} else {
+                    &&& c.steps(fs,id,201,204) && z[204].call(fs,e) && e.active.id == t
+                    &&& child.tail_steps(fs,t) && v.active.id == t
+                    &&& v.callers == e.callers && v.heaps == e.heaps
+                    &&& v.active.vm.stack == e.active.vm.stack.push(v.active.vm.stack.last())
+                    &&& v.resume(fs,z[205]) && c.steps(fs,id,205,206) && r.exit == z[206]
+                }
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn select_route(self,r:TrialDispatch,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.select_steps(r,fs,id),
+            self.code.at[177].active.vm.frame.pc == 177,self.code.at[177].active.slots.len() == 16,
+        ensures ({
+            let c = self.code;
+            let z = c.at;
+            let l = z[177].active.slots;
+            let s = l[0].value;
+            let w = z[208].active;
+            &&& c.trial_start_taken(180) == (s == 65280)
+            &&& if s == 65280 {r.exit.active.vm.stack.last().value == s} else {
+                &&& c.trial_start_taken(191) == only_last(s)
+                &&& if only_last(s) {
+                    &&& z[192].active.vm.frame.pc == 192
+                    &&& z[192].active.slots == l.update(15,l[9])
+                } else {
+                    &&& w.vm.frame.pc == 208 && w.slots == l.update(15,l[9])
+                }
+            }
+        }),
+    {
+        reveal(GeneralPrefix::select_steps);
+        let c = self.code;
+        let code = fs[id as int].code@;
+        c.general_op(fs,id,177);
+        c.general_op(fs,id,178);
+        c.general_op(fs,id,179);
+        assert(code[180].kind == Kind::If(184));
+        if c.trial_start_taken(180) {
+            c.general_op(fs,id,181);
+        } else {
+            c.general_op(fs,id,184);
+            c.general_op(fs,id,185);
+            c.general_op(fs,id,186);
+            c.general_op(fs,id,187);
+            c.general_op(fs,id,188);
+            c.general_op(fs,id,189);
+            c.general_op(fs,id,190);
+            assert(code[191].kind == Kind::If(208));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn select_last(self,r:TrialDispatch,fs:Seq<Function>,id:usize)
+        requires last_code(fs,id),self.select_steps(r,fs,id),
+            !self.code.trial_start_taken(180),self.code.trial_start_taken(191),
+            self.code.at[192].active.vm.frame.pc == 192,self.code.at[192].active.slots.len() == 16,
+        ensures ({
+            let l = self.code.at[192].active.slots;
+            let b = l[2].value;
+            let v = if l[7].value & b != 0 || tail(l[4].value,b,15) {32768u64} else {0u64};
+            r.exit.active.vm.stack.last().value == l[0].value | v
+        }),
+    {
+        reveal(GeneralPrefix::select_steps);
+        reveal(last_code);
+        let c = self.code;
+        let z = c.at;
+        let l = z[192].active.slots;
+        let code = fs[id as int].code@;
+        c.general_op(fs,id,192);
+        c.general_op(fs,id,193);
+        c.general_op(fs,id,194);
+        assert(code[195].kind == Kind::If(201));
+        if c.trial_start_taken(195) {
+            c.general_op(fs,id,196);
+            c.general_op(fs,id,197);
+            c.general_op(fs,id,198);
+        } else {
+            c.general_op(fs,id,201);
+            c.general_op(fs,id,202);
+            c.general_op(fs,id,203);
+            let t = called_at(fs,called_at(fs,id,18),12);
+            assert(code[204].kind == Kind::Call(t));
+            let e = self.last.tail.at[0].active;
+            assert(e.slots[0] == l[4] && e.slots[1] == l[2]);
+            self.last.tail_result(fs,id,called_at(fs,id,18),t);
+            same_last(l[4].value,l[2].value);
+            assert(self.last.returned.callers.last() == z[204].active);
+            assert(z[205].active.vm.stack == self.last.returned.active.vm.stack);
+            c.general_op(fs,id,205);
+        }
+    }
+}
+
+proof fn same_last(p:u64,b:u64)
+    ensures tail(p,b,15) == super::single_missing::last_tail(p,b),
+    decreases p,
+{
+    if p >> 1 < p {same_last(p >> 1,b);}
+}
+
+#[verifier::spinoff_prover]
+proof fn last_answer(s:u64,p:u64,b:u64,x:u64,y:u64,slot:u64)
+    requires 8 <= slot < 16,slot_set(s,13),only_last(s),
+    ensures ({
+        let v = if x & b != 0 || tail(p,b,15) {32768u64} else {0u64};
+        slot_set(s | v,slot) ==
+            (slot_set(accum_bits(s,b,x,y),slot) || (tracked(slot) && tail(p,b,slot)))
+    }),
+{
+    let v = if x & b != 0 || tail(p,b,15) {32768u64} else {0u64};
+    let found = tail(p,b,15);
+    let here = tracked(slot) && tail(p,b,slot);
+    assert(slot_set(s | v,slot) == (slot_set(accum_bits(s,b,x,y),slot) || here)) by(bit_vector)
+        requires v == if x & b != 0 || found {32768u64} else {0u64},
+            8 <= slot < 16,slot_set(s,13),only_last(s),
+            !tracked(slot) ==> !here,slot == 15 ==> here == found;
+}
+
+impl GeneralPrefix {
+    #[verifier::spinoff_prover]
+    proof fn after_gap(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize,slot:u64)
+        requires last_code(fs,id),self.gap_steps(r,fs,id,slots,neg),self.remaining(r,slot),
+            !self.early(),!self.code.trial_start_taken(111),
+            !self.gap_return() ==> self.select_steps(r,fs,id),
+            neg_code(fs,neg),accum_code(fs,slots,neg),8 <= slot < 16,
+            fs[id as int].code@[158].kind == Kind::Call(accum_id(fs,slots)),
+            fs[id as int].code@[169].kind == Kind::Call(accum_id(fs,slots)),
+            ({
+                let v = self.code.at[119].active;
+                let l = v.slots;
+                &&& v.vm.frame.pc == 119 && l.len() == 16 && l[2].value > 0
+                &&& l[9].value == first_one(l[2].value)
+                &&& l[10].value == l[2].value.wrapping_add(l[9].value)
+                &&& l[9].value > 1 ==> slot_set(l[0].value,12)
+            }),
+        ensures slot_set(r.exit.active.vm.stack.last().value,slot) == goal(self.code.at[119].active.slots,slot),
+    {
+        reveal(last_code);
+        self.gap_result(r,fs,id,slots,neg,slot);
+        if self.gap_return() {return;}
+        self.select_route(r,fs,id);
+        let z = self.code.at;
+        let m = z[177].active.slots;
+        let s = m[0].value;
+        if s == 65280 {
+            full_slot(slot);
+            assert(slot_set(flags(m),slot)) by {
+                let b = m[2].value;
+                let x = m[7].value;
+                let y = m[8].value;
+                assert(slot_set(accum_bits(s,b,x,y),slot)) by(bit_vector) requires slot_set(s,slot);
+            }
+        } else if only_last(s) {
+            self.select_last(r,fs,id);
+            last_answer(s,m[4].value,m[2].value,m[7].value,m[8].value,slot);
+        } else {
+            assert(self.grouped());
+            reveal(GeneralPrefix::remaining);
+            assert(goal(z[208].active.slots,slot) == goal(m,slot));
+        }
+    }
+}
+
 impl GeneralPrefix {
     #[verifier::opaque]
     pub closed spec fn steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize) -> bool {
         &&& self.init_steps(r,fs,id) && self.guard_steps(r,fs,id,neg)
         &&& !self.early() ==> self.reduction(fs,id) && self.exit_steps(r,fs,id,slots)
+        &&& !self.early() && !self.code.trial_start_taken(111) ==> {
+            &&& self.gap_steps(r,fs,id,slots,neg)
+            &&& !self.gap_return() ==> self.select_steps(r,fs,id)
+        }
     }
 
-    // Only the still unproved suffix starting at PC 119 is conditional.
-    // Its positions begin after the reductions, with both masks retained.
+    // Only the grouped scans starting at PC 208 are still conditional.
     #[verifier::opaque]
     pub closed spec fn remaining(self,r:TrialDispatch,slot:u64) -> bool {
-        let m = self.code.at[119].active.slots;
-        let k = self.visits.len() as u64;
-        !self.early() && !self.code.trial_start_taken(111) ==>
-            slot_set(r.exit.active.vm.stack.last().value,slot) ==
-                (slot_set(flags(m),slot) || (tracked(slot) && scan_target(m[1].value,m[2].value,0,k,slot)))
+        !self.early() && !self.code.trial_start_taken(111) && !self.gap_return() && self.grouped() ==>
+            slot_set(r.exit.active.vm.stack.last().value,slot) == goal(self.code.at[208].active.slots,slot)
     }
 
     #[verifier::spinoff_prover]
     proof fn result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize,slot:u64)
         requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),neg_code(fs,neg),
             fs[id as int].code@[116].kind == Kind::Call(accum_id(fs,slots)),accum_code(fs,slots,neg),
+            last_code(fs,id),
+            fs[id as int].code@[158].kind == Kind::Call(accum_id(fs,slots)),
+            fs[id as int].code@[169].kind == Kind::Call(accum_id(fs,slots)),
             self.steps(r,fs,id,slots,neg),self.remaining(r,slot),8 <= slot < 16,
             r.entered.active.vm.frame.pc == 0,r.entered.active.slots.len() == 16,
             r.entered.active.slots[2].value > 0,r.entered.active.slots[7].value == 0,
@@ -28274,7 +28904,11 @@ impl GeneralPrefix {
                 }
             }
         } else {
-            reveal(GeneralPrefix::remaining);
+            assert(first_one(b) > 1 ==> slot_set(seeded(s,b),12)) by(bit_vector);
+            assert((a >> k) >> 1 < b) by(bit_vector)
+                requires b > 0,a >> k < (if b >> 63 == 0 {b << 1} else {u64::MAX});
+            if tracked(slot) {suffix_trial(a,b,k,slot);}
+            self.after_gap(r,fs,id,slots,neg,slot);
         }
     }
 
@@ -28330,11 +28964,11 @@ use super::*;
 verus! {
 // Slot 111 needs a trial one, a divisor one and an incoming borrow.
 // After reduction stops, every subsequent trial is just a right shift.
-spec fn last_hit(p:u64,b:u64) -> bool {
+pub(super) open spec fn last_hit(p:u64,b:u64) -> bool {
     p & b & p.wrapping_sub(b) != 0
 }
 
-spec fn last_tail(p:u64,b:u64) -> bool
+pub(super) open spec fn last_tail(p:u64,b:u64) -> bool
     decreases p,
 {
     if p >> 1 >= p {false} else {last_hit(p,b) || last_tail(p >> 1,b)}
@@ -28874,7 +29508,7 @@ impl LastCall {
 
 impl LastCall {
     #[verifier::opaque]
-    spec fn tail_steps(self,fs:Seq<Function>,t:usize) -> bool {
+    pub(super) closed spec fn tail_steps(self,fs:Seq<Function>,t:usize) -> bool {
         let c = self.tail;
         let z = c.at;
         let h = called_at(fs,t,6);
@@ -28893,7 +29527,7 @@ impl LastCall {
     }
 
     #[verifier::spinoff_prover]
-    proof fn tail_result(self,fs:Seq<Function>,hard:usize,id:usize,t:usize)
+    pub(super) proof fn tail_result(self,fs:Seq<Function>,hard:usize,id:usize,t:usize)
         requires last_code(fs,hard),id == called_at(fs,hard,18),t == called_at(fs,id,12),
             self.tail_steps(fs,t),self.tail.at[0].active.vm.frame.pc == 0,
             self.tail.at[0].active.slots.len() == 10,
