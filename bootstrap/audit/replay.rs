@@ -1226,6 +1226,62 @@ mod call_regressions {
     }
 
     #[test]
+    fn increment_selector_covers_the_actual_addition_columns() {
+        use omega64lang_core::control::Local;
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let clock = front_id(&fs,"fn clock_board ");
+        let count = front_id(&fs,"fn count_board ");
+        let inc = front_id(&fs,"fn increments ");
+        let checked = |fs:&[Function]| omega64lang_core::front_guard::check_increments(fs,inc);
+        assert!(checked(&fs));
+        let run = |fs:&[Function],caller:usize,sel:u64,n:u64,budget:usize| {
+            let mut vm = interpreter(fs,budget);
+            let mut stack = vec![literal(42),literal(sel),literal(n)];
+            let result = vm.call(caller,inc,ROOT_FRAME,&mut stack,|e| e);
+            if result.is_ok() {
+                assert_eq!(stack.len(),2);
+                assert_eq!(stack[0],literal(42));
+            }
+            (result,stack.last().unwrap().value,vm.stats.ticks)
+        };
+        // Derive the accumulated mask from the actual sum digits, including
+        // carry into the next column. All-zero padding is always required.
+        let mut mask = 1u64;
+        for n in 0..=255u64 {
+            if n > 0 {
+                let mut carry = 0;
+                for i in 0..64 {
+                    let a = ((n-1)>>i)&1;
+                    let b = u64::from(i==0);
+                    mask |= 1 << (4*a+2*b+carry);
+                    carry = (a+b+carry)/2;
+                }
+            }
+            let cost = 33+7*(n as usize).min(4);
+            for sel in [0,16,0xffff_ffff_ffff_ff00,0x5555_5555_5555_5555] {
+                let (ok,out,ticks) = run(&fs,if n==0 { count } else { clock },sel,n,cost);
+                ok.unwrap();
+                assert_eq!((out,ticks),(sel|mask,cost));
+            }
+            if n <= 4 {
+                let (err,_,ticks) = run(&fs,count,0,n,cost-1);
+                assert!(err.unwrap_err().contains("tick limit exceeded"));
+                assert_eq!(ticks,cost-1);
+            }
+        }
+        for (pc,n) in [(1,0),(7,1),(16,2),(25,3),(34,4)] {
+            let old = std::mem::replace(&mut fs[inc].code[pc].kind,Kind::Local(Local::Push(0)));
+            assert!(!checked(&fs));
+            let (ok,wrong,ticks) = run(&fs,count,0,n,TICK_LIMIT);
+            ok.unwrap();
+            fs[inc].code[pc].kind = old;
+            let (_,good,base) = run(&fs,count,0,n,TICK_LIMIT);
+            assert_ne!(wrong,good);
+            assert_eq!(ticks,base);
+        }
+    }
+
+    #[test]
     fn clock_count_appends_all_columns_before_the_board() {
         use omega64lang_core::control::Local;
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();

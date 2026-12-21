@@ -13714,6 +13714,195 @@ impl ColumnCall {
 
 }
 
+const INCREMENTS: [Kind;39] = {
+    use Kind::{Local as L,Op,If,End};
+    use Local::{Get,Push,Set};
+    [
+        L(Get(0)),L(Push(1)),Op(8),L(Set(0)),
+        L(Get(1)),If(11),L(Get(0)),L(Push(4)),Op(8),L(Set(0)),End(None),
+        L(Push(1)),L(Get(1)),Op(11),If(20),L(Get(0)),L(Push(66)),Op(8),L(Set(0)),End(None),
+        L(Push(2)),L(Get(1)),Op(11),If(29),L(Get(0)),L(Push(16)),Op(8),L(Set(0)),End(None),
+        L(Push(3)),L(Get(1)),Op(11),If(38),L(Get(0)),L(Push(32)),Op(8),L(Set(0)),End(None),
+        L(Get(0)),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn increments_code(fs:Seq<Function>,id:usize) -> bool {
+    let f = fs[id as int];
+    &&& id < fs.len() && f.args == 2 && f.slots == 2 && f.code@.len() == 40
+    &&& forall |i:int| 0 <= i < 39 ==> (#[trigger] f.code@[i]).kind == INCREMENTS@[i]
+    &&& f.code@[39].kind == Kind::Finish
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> increments_code(fs@,id),
+))]
+pub fn check_increments(fs:&[Function],id:usize) -> bool {
+    if id >= fs.len() { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    if f.args != 2 || f.slots != 2 || c.len() != 40 { return false; }
+    let mut p = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant p <= 39, c.len() == 40, c@ == fs@[id as int].code@,
+            forall |i:int| 0 <= i < p ==> (#[trigger] c@[i]).kind == INCREMENTS@[i],
+        decreases 39-p,
+    ))]
+    while p < 39 {
+        if !same_div_op(c[p].kind,INCREMENTS[p]) { return false; }
+        p += 1;
+    }
+    matches!(c[39].kind,Kind::Finish)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn increment_bits(sel:u64,n:u64) -> u64 {
+    let s = sel | 1u64;
+    let s = if n > 0 { s | 4u64 } else { s };
+    let s = if n > 1 { s | 66u64 } else { s };
+    let s = if n > 2 { s | 16u64 } else { s };
+    if n > 3 { s | 32u64 } else { s }
+}
+
+pub open spec fn increment_ticks(n:u64) -> int {
+    33 + (if n > 0 {7int} else {0int}) + (if n > 1 {7int} else {0int})
+       + (if n > 2 {7int} else {0int}) + (if n > 3 {7int} else {0int})
+}
+
+pub struct IncrementCall {
+    pub caller: RowPoint,
+    pub body: SumPart,
+    pub next: RowPoint,
+}
+
+impl IncrementCall {
+    #[verifier::opaque]
+    spec fn test(self,fs:Seq<Function>,id:usize,p:int) -> bool {
+        let x = self.body;
+        let a = x.at[p];
+        let b = x.at[if a.active.vm.stack.last().value != 0 {p+1} else {p+6}];
+        &&& b.active.id == id && b.active.slots == a.active.slots
+        &&& b.callers == a.callers && b.heaps == a.heaps
+        &&& step_result::<()>(fs,id as int,a.active.vm,b.active.vm,Ok(ReplayProgress::Moved))
+        &&& a.active.vm.stack.last().value != 0 ==> {
+            let u = x.at[p+5];
+            let v = x.at[p+6];
+            &&& x.steps(fs,id,p+1,p+5)
+            &&& v.active.id == id && v.active.slots == u.active.slots
+            &&& v.callers == u.callers && v.heaps == u.heaps
+            &&& step_result::<()>(fs,id as int,u.active.vm,v.active.vm,Ok(ReplayProgress::Moved))
+        }
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let x = self.body;
+        &&& self.caller.call(fs,x.at[0]) && x.at[0].active.id == id
+        &&& x.steps(fs,id,0,5) && self.test(fs,id,5)
+        &&& x.steps(fs,id,11,14) && self.test(fs,id,14)
+        &&& x.steps(fs,id,20,23) && self.test(fs,id,23)
+        &&& x.steps(fs,id,29,32) && self.test(fs,id,32)
+        &&& x.steps(fs,id,38,39) && x.at[39].resume(fs,self.next)
+    }
+
+    proof fn flag(self,fs:Seq<Function>,id:usize,p:int,mask:u64)
+        requires increments_code(fs,id), self.test(fs,id,p),
+            (p == 5 && mask == 4) || (p == 14 && mask == 66) ||
+            (p == 23 && mask == 16) || (p == 32 && mask == 32),
+            self.body.at.len() >= 40, ({
+                let a = self.body.at[p].active;
+                &&& a.id == id && a.vm.frame.pc == p && a.slots.len() == 2
+                &&& a.vm.stack.len() == a.vm.frame.base+1
+            }),
+        ensures ({
+            let a = self.body.at[p];
+            let b = self.body.at[p+6];
+            let m = b.active.slots;
+            let l = a.active.slots;
+            let set = a.active.vm.stack.last().value != 0;
+            &&& b.callers == a.callers && b.heaps == a.heaps && b.active.id == id
+            &&& b.active.vm.frame.pc == p+6 && b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.stack == a.active.vm.stack.drop_last()
+            &&& b.active.vm.fuel + (if set {8int} else {1int}) == a.active.vm.fuel
+            &&& m.len() == 2 && m[1] == l[1]
+            &&& m[0].value == if set { l[0].value | mask } else { l[0].value }
+        }),
+    {
+        reveal(IncrementCall::test);
+        let x = self.body;
+        let c = fs[id as int].code@;
+        assert(c[p].kind == Kind::If((p+6) as usize));
+        if x.at[p].active.vm.stack.last().value != 0 {
+            assert(c[p+1].kind == Kind::Local(Local::Get(0)));
+            assert(c[p+2].kind == Kind::Local(Local::Push(mask)));
+            assert(c[p+3].kind == Kind::Op(8));
+            assert(c[p+4].kind == Kind::Local(Local::Set(0)));
+            assert(c[p+5].kind == Kind::End(None));
+            x.execute(fs,id,p+1,Kind::Local(Local::Get(0)));
+            x.execute(fs,id,p+2,Kind::Local(Local::Push(mask)));
+            x.execute(fs,id,p+3,Kind::Op(8));
+            x.execute(fs,id,p+4,Kind::Local(Local::Set(0)));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn result(self,fs:Seq<Function>,id:usize)
+        requires increments_code(fs,id), self.steps(fs,id), self.caller.active.vm.stack.len() >= 2,
+        ensures ({
+            let a = self.caller.active;
+            let b = self.next.active;
+            let s = a.vm.stack;
+            let n = s.len()-2;
+            &&& b.vm.stack == s.take(n).push(b.vm.stack.last())
+            &&& b.vm.stack.last().value == increment_bits(s[n].value,s.last().value)
+            &&& b.id == a.id && b.slots == a.slots && b.vm.frame.pc == a.vm.frame.pc+1
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+            &&& self.next.heaps == self.caller.heaps && self.next.callers == self.caller.callers
+            &&& b.vm.fuel+increment_ticks(s.last().value) == a.vm.fuel
+        }),
+    {
+        reveal(IncrementCall::steps);
+        let a = self.caller.active;
+        let s = a.vm.stack;
+        let n = s.len()-2;
+        let x = self.body;
+        let v = x.at;
+        let count = s.last().value;
+        assert(v[0].active.slots[0] == s[n] && v[0].active.slots[1] == s.last());
+        x.execute(fs,id,0,INCREMENTS@[0]);
+        x.execute(fs,id,1,INCREMENTS@[1]);
+        x.execute(fs,id,2,INCREMENTS@[2]);
+        x.execute(fs,id,3,INCREMENTS@[3]);
+        x.execute(fs,id,4,INCREMENTS@[4]);
+        assert(v[5].active.vm.stack.last().value == count);
+        self.flag(fs,id,5,4);
+        x.execute(fs,id,11,INCREMENTS@[11]);
+        x.execute(fs,id,12,INCREMENTS@[12]);
+        x.execute(fs,id,13,INCREMENTS@[13]);
+        assert(v[14].active.vm.stack.last().value != 0 <==> count > 1);
+        self.flag(fs,id,14,66);
+        x.execute(fs,id,20,INCREMENTS@[20]);
+        x.execute(fs,id,21,INCREMENTS@[21]);
+        x.execute(fs,id,22,INCREMENTS@[22]);
+        assert(v[23].active.vm.stack.last().value != 0 <==> count > 2);
+        self.flag(fs,id,23,16);
+        x.execute(fs,id,29,INCREMENTS@[29]);
+        x.execute(fs,id,30,INCREMENTS@[30]);
+        x.execute(fs,id,31,INCREMENTS@[31]);
+        assert(v[32].active.vm.stack.last().value != 0 <==> count > 3);
+        self.flag(fs,id,32,32);
+        assert(v[38].active.slots[0].value == increment_bits(s[n].value,count));
+        x.execute(fs,id,38,INCREMENTS@[38]);
+        assert(v[39].callers.last() == a && v[39].callers.drop_last() == self.caller.callers);
+    }
+}
+}
+
 const CLOCK_SUM: [Kind;14] = {
     use Kind::{Local as L,Op};
     use Local::{Get,Push,Set};
