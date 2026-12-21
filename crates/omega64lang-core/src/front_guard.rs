@@ -13485,7 +13485,7 @@ impl SumLoop {
         let l = a.active.slots;
         let b = self.at(k as int);
         let keys = sum_keys(l[2].value,l[3].value,l[4].value,n);
-        &&& k <= n && sum_frame(a,b,0,80*k) && sum_start(b,id,0)
+        &&& k <= n && sum_frame(a,b,0,80int*k) && sum_start(b,id,0)
         &&& b.active.slots[6].value == 2*k
         &&& b.active.slots == l.update(6,b.active.slots[6])
         &&& cat_prefix(&a.heaps.last(),&b.heaps.last(),l[0].value,l[1].value,keys,k)
@@ -13542,7 +13542,7 @@ impl SumLoop {
             let l = a.active.slots;
             let b = self.exit;
             let keys = sum_keys(l[2].value,l[3].value,l[4].value,n);
-            &&& self.visits.len() == n && sum_frame(a,b,39,80*n+8) && sum_start(b,id,39)
+            &&& self.visits.len() == n && sum_frame(a,b,39,80int*n+8) && sum_start(b,id,39)
             &&& b.active.slots[6].value == 2*n && b.active.slots == l.update(6,b.active.slots[6])
             &&& cat_prefix(&a.heaps.last(),&b.heaps.last(),l[0].value,l[1].value,keys,n)
         }),
