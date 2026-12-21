@@ -1805,6 +1805,50 @@ mod call_regressions {
     }
 
     #[test]
+    fn mixed_scan_partitions_trial_and_difference_columns() {
+        use omega64lang_core::{control::Local,front_guard::check_slots_ones};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_slots ");
+        let neg=front_id(&fs,"fn not ");
+        let used=front_id(&fs,"fn div_used ");
+        let mixed=front_id(&fs,"fn clock_mixed ");
+        let check=|fs:&[Function]| check_slots_ones(fs,id,neg,used);
+        assert!(check(&fs));
+        let run=|fs:&[Function],a:u64,b:u64,seed:u64| {
+            let mut vm=interpreter(fs,29240);
+            let mut slots=[Word::default();64];
+            slots[..4].copy_from_slice(&[literal(seed),literal(a),literal(b),literal(0)]);
+            let mut stack=vec![literal(42)];
+            vm.function(id,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            stack[1].value
+        };
+        let mut cases=Vec::new();
+        for b in [5u64,7,9,11,13,14,18,33,65,129,257,(1<<62)+1,
+            (1<<63)+1,(1<<63)+5,(1<<63)+7,(1<<63)+9,u64::MAX-2,u64::MAX] {
+            for a in (0..128).chain([b,b.wrapping_mul(2),b.wrapping_mul(3),1<<63,
+                (1<<63)+7,0xaaaaaaaaaaaaaaaa,0xcccccccccccccccc,u64::MAX-1,u64::MAX]) {
+                let last=scalar_final(a,b,true).1;
+                let want=(1..64).fold(last,|m,k| m|scalar_final(a>>k,b,true).1);
+                assert_eq!(run(&fs,a,b,last),want,"{a}/{b} seed={last:x}");
+                cases.push((a,b,last,want));
+            }
+        }
+        let mut misses=Vec::new();
+        let mut examples=Vec::new();
+        for (f,pc) in [(id,926),(id,929),(mixed,23),(mixed,45),(mixed,56),(mixed,62),(mixed,139)] {
+            let old=std::mem::replace(&mut fs[f].code[pc].kind,Kind::Local(Local::Push(0)));
+            if check(&fs) {misses.push(pc);}
+            examples.push(cases.iter().find_map(|&(a,b,seed,want)| {
+                let got=run(&fs,a,b,seed);
+                (got!=want).then_some((pc,a,b,seed,want,got))
+            }));
+            fs[f].code[pc].kind=old;
+        }
+        assert!(misses.is_empty(),"undetected {misses:?}, first mismatches {examples:?}");
+    }
+
+    #[test]
     fn accumulated_trials_and_tail_use_the_actual_remaining_prefix() {
         use omega64lang_core::{control::Local,front_guard::check_slots_ones};
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
