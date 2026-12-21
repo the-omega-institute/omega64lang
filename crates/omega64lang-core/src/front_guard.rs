@@ -11622,6 +11622,7 @@ impl ColumnCall {
             let c = self.caller;
             let l = a.active.slots;
             let b = self.init.at[0];
+            &&& self.buffers.steps(fs,parent)
             &&& c.active.id == parent && c.active.slots == l && c.active.vm.frame.pc == 21
             &&& c.active.vm.frame.base == a.active.vm.frame.base
             &&& c.active.vm.frame.depth == a.active.vm.frame.depth
@@ -11659,6 +11660,7 @@ impl ColumnCall {
             let b = self.body.start;
             let n = a.heaps.last().words().len() as int;
             let h = b.heaps.last();
+            &&& 0 < n
             &&& c.active.id == parent && c.callers == a.callers && l == self.buffers.next.active.slots
             &&& c.active.vm.frame.pc == 21 && c.active.vm.frame.base == a.active.vm.frame.base
             &&& c.active.vm.frame.depth == a.active.vm.frame.depth
@@ -11677,12 +11679,12 @@ impl ColumnCall {
     {
         self.transfer(fs,parent,id,bytes);
         self.buffers.advance(fs,parent);
-        let a = self.buffers.next;
-        let c = self.caller;
-        let first = self.init.at[0];
         assert(self.init.steps(fs,id,bytes) && self.init.at[16] == self.body.start) by {
             reveal(ColumnCall::steps);
         }
+        let a = self.buffers.next;
+        let c = self.caller;
+        let first = self.init.at[0];
         self.init.finish(fs,parent,id,bytes);
         let n = self.buffers.start.heaps.last().words().len() as int;
         let h = self.body.start.heaps.last();
@@ -11781,6 +11783,7 @@ impl ColumnCall {
 
     /// On return, the parent has the original stack and saved locals.
     /// Read each published column through the parent's own handles.
+    #[verifier::spinoff_prover]
     pub proof fn finish(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>)
         requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
             self.buffers.start.active.slots.len() == 36,
@@ -11794,7 +11797,7 @@ impl ColumnCall {
             let u = l[26].value as int;
             let v = l[27].value as int;
             let n = a.heaps.last().words().len() as int;
-            &&& l[20].value == n && l[23].value == n+1 && l[24].value == n+2
+            &&& 0 < n && l[20].value == n && l[23].value == n+1 && l[24].value == n+2
             &&& t == n+3 && u == n+4 && v == n+5
             &&& forall |j:int| 0 <= j < n ==> #[trigger] h.words()[j] == a.heaps.last().words()[j]
             &&& forall |j:int| n <= j < n+3 ==> (#[trigger] h.words()[j])@.len() == 0
@@ -11985,6 +11988,7 @@ pub proof fn extend_columns(a: ReplayHeap, h: ReplayHeap, z: ReplayHeap, sums: u
 impl ColumnCall {
     /// The first sixteen records survive expansion, including all the
     /// strings behind the handles, not just the three arrays of numbers.
+    #[verifier::spinoff_prover]
     pub proof fn published(self, fs: Seq<Function>, parent: usize, id: usize,
         bytes: Seq<u8>, z: ReplayHeap)
         requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
@@ -12014,7 +12018,6 @@ impl ColumnCall {
         }),
     {
         self.finish(fs,parent,id,bytes);
-        reveal(ColumnCall::steps);
         let a = self.next.heaps.last();
         let l = self.next.active.slots;
         let t = l[25].value as int;
@@ -12804,6 +12807,22 @@ impl SumLoop {
             ==> #[trigger] b.active.slots[j] == a.active.slots[j]
     }
 
+    proof fn open_visit(self,fs:Seq<Function>,id:usize,pad:bool,i:nat)
+        requires self.steps(fs,id,pad), i < self.visits.len(),
+        ensures ({
+            let v = self.visits[i as int];
+            let lo = if pad {130int} else {65int};
+            let hi = if pad {135int} else {114int};
+            &&& v.head.steps(fs,id,v.start,v.part.at[lo])
+            &&& v.part.at[lo].active.vm.frame.pc == lo
+            &&& v.part.steps(fs,id,lo,hi)
+            &&& v.tail.steps(fs,id,v.part.at[hi],self.at(i+1int))
+        }),
+    {
+        reveal(SumLoop::steps);
+    }
+
+    #[verifier::spinoff_prover]
     proof fn pair_visit(self,fs:Seq<Function>,id:usize,i:nat)
         requires sum_code(fs,id), self.steps(fs,id,false), i < self.visits.len(),
             self.counter(id,false,i), i <= 64,
@@ -12816,7 +12835,7 @@ impl SumLoop {
                 new_entry(h,z,l[0].value,pair_string(i as u64))
             }),
     {
-        reveal(SumLoop::steps);
+        self.open_visit(fs,id,false,i);
         let v = self.visits[i as int];
         let b = self.at(i+1int);
         assert(v.start == self.at(i as int));
@@ -12843,7 +12862,7 @@ impl SumLoop {
                 cat_step(&h,&z,l[4].value,l[0].value,48)
             }),
     {
-        reveal(SumLoop::steps);
+        self.open_visit(fs,id,true,i);
         let v = self.visits[i as int];
         let b = self.at(i+1int);
         assert(v.start == self.at(i as int));
