@@ -9142,6 +9142,20 @@ impl SelDigitsCall {
         &&& self.exit.callers == self.stop.callers && self.exit.resume(fs,self.next)
     }
 
+    proof fn extend_digits(h: ReplayHeap, b: ReplayHeap, z: ReplayHeap, d: int, digits: Seq<u64>, i: int)
+        requires 0 < d < h.words().len(), 0 <= i < digits.len(),
+            h.edited(&b,d as usize,h.words()[d]@ + digits.take(i)), h.grew(&b,i),
+            b.edited(&z,d as usize,b.words()[d]@.push(digits[i])), b.grew(&z,1),
+        ensures h.edited(&z,d as usize,h.words()[d]@ + digits.take(i+1)), h.grew(&z,i+1),
+    {
+        assert(ext_equal(h.words()[d]@ + digits.take(i+1),
+            (h.words()[d]@ + digits.take(i)).push(digits[i])));
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(b.words()[j] == h.words()[j]);
+        }
+    }
+
     proof fn prefix(self, fs: Seq<Function>, id: usize, bit: usize, n: nat)
         requires sel_digits_code(fs,id,bit), self.steps(fs,id,bit), n <= self.visits.len(),
             self.caller.heaps.len() > 0, self.caller.heaps.last().valid(),
@@ -9183,13 +9197,8 @@ impl SelDigitsCall {
             let b = v.start.heaps.last();
             let z = p.heaps.last();
             assert(n <= digits.len());
-            assert(ext_equal(h.words()[d]@ + digits.take(n as int),
-                (h.words()[d]@ + digits.take(i as int)).push(digits[i as int])));
             assert(z.words()[d]@ == b.words()[d]@.push(digits[i as int]));
-            assert forall |j:int| 0 <= j < h.words().len() && j != d implies
-                #[trigger] z.words()[j] == h.words()[j] by {
-                assert(b.words()[j] == h.words()[j]);
-            }
+            Self::extend_digits(h,b,z,d,digits,i as int);
         }
     }
 
@@ -10165,6 +10174,49 @@ impl ColumnMath {
         assert(ext_equal(v.stack.take(n),a.vm.stack));
     }
 
+    proof fn publish_addresses(self, fs: Seq<Function>, id: usize, sums: ReplayState, pairs: ReplayState)
+        requires column_math_code(fs,id), self.uses(fs,id),
+            self.at[106].active.id == id, self.at[106].active.vm.frame.pc == 106,
+            self.at[106].active.slots.len() == 15, self.at[106].heaps.len() > 0,
+            self.at[106].heaps.last().valid(),
+            self.at[106].active.vm.stack.len() == self.at[106].active.vm.frame.base,
+            self.at[108].moved(fs,seq![],self.at[109],sums),
+            self.at[111].moved(fs,seq![],self.at[112],pairs),
+        ensures ({
+            let a = self.at[106];
+            let b = self.at[112];
+            let l = a.active.slots;
+            let h = a.heaps.last();
+            let x = self.at[109].heaps.last();
+            let y = b.heaps.last();
+            let t = l[0].value as int;
+            let u = l[1].value as int;
+            &&& init_frame(a,b,112,10) && b.active.slots == l && b.heaps == a.heaps.push(x).push(y)
+            &&& x.valid() && 0 < t < h.words().len() && 0 < u < x.words().len()
+            &&& h.edited(&x,t as usize,h.words()[t]@.push(l[12].value)) && h.grew(&x,1)
+            &&& x.edited(&y,u as usize,x.words()[u]@.push(l[13].value)) && x.grew(&y,1)
+        }),
+    {
+        let a = self.at[106].active;
+        let n = a.vm.frame.base as int;
+        let s = a.vm.stack;
+        let l = a.slots;
+        self.one(fs,id,57);
+        self.one(fs,id,58);
+        assert(fs[id as int].code@[column_pc(59)].kind == Kind::Op(16));
+        let first = self.at[108].active.vm.stack;
+        assert(first[n] == l[0] && first.last() == l[12]);
+        assert(ext_equal(first.take(n),s));
+        self.at[108].table_push(fs,self.at[109],sums);
+        self.one(fs,id,60);
+        self.one(fs,id,61);
+        assert(fs[id as int].code@[column_pc(62)].kind == Kind::Op(16));
+        let second = self.at[111].active.vm.stack;
+        assert(second[n] == l[1] && second.last() == l[13]);
+        assert(ext_equal(second.take(n),s));
+        self.at[111].table_push(fs,self.at[112],pairs);
+    }
+
     // The three pushes are ordered. Each edit refers to the heap produced
     // by the preceding one, without assuming the table handles are distinct.
     pub proof fn publish(self, fs: Seq<Function>, id: usize,
@@ -10210,20 +10262,7 @@ impl ColumnMath {
         let l = a.slots;
         assert(self.at[97].active.vm.frame.pc == 97);
         assert(s.len() == n);
-        self.one(fs,id,57);
-        self.one(fs,id,58);
-        assert(fs[id as int].code@[column_pc(59)].kind == Kind::Op(16));
-        let first = self.at[108].active.vm.stack;
-        assert(first[n] == l[0] && first.last() == l[12]);
-        assert(ext_equal(first.take(n),s));
-        self.at[108].table_push(fs,self.at[109],sums);
-        self.one(fs,id,60);
-        self.one(fs,id,61);
-        assert(fs[id as int].code@[column_pc(62)].kind == Kind::Op(16));
-        let second = self.at[111].active.vm.stack;
-        assert(second[n] == l[1] && second.last() == l[13]);
-        assert(ext_equal(second.take(n),s));
-        self.at[111].table_push(fs,self.at[112],pairs);
+        self.publish_addresses(fs,id,sums,pairs);
         assert(self.at[112].active.vm.frame.pc == 112);
         let third = self.at[118].active.vm.stack;
         assert(third[n] == l[2]);
@@ -10867,6 +10906,244 @@ impl SelPairCall {
         assert(c[10].kind == SEL_PAIR@[10]);
         assert(self.exit.active.vm.stack == s.push(arg(0)));
         assert(self.exit.callers.last() == a.active && self.exit.callers.drop_last() == a.callers);
+    }
+}
+
+/// Successful execution from PC 83 to PC 97, sharing all snapshots with
+/// the arithmetic and table writers. The two literals are allocated even
+/// though only one suffix is appended.
+pub struct ColumnStrings {
+    pub digits: ColumnDigits,
+    pub sum: ReplayState,
+    pub first: ReplayState,
+    pub zero: ReplayState,
+    pub one: ReplayState,
+    pub pair: SelPairCall,
+    pub dropped: ReplayState,
+    pub last: ReplayState,
+}
+
+spec fn pair_suffix(bit: u64) -> Seq<u64> {
+    ascii_column(if bit == 0 {ZERO_PAIR@} else {ONE_PAIR@})
+}
+
+pub closed spec fn column_witness(i: u64) -> Seq<u64> {
+    (ascii_column(SUM_TEXT@) + sel_digits(i,3)) + pair_suffix(column_bit(i))
+}
+
+pub closed spec fn column_proof(i: u64) -> Seq<u64> {
+    (column_operator(i) + sel_digits(i,3)) + arg_bytes(column_index(i) as int)
+}
+
+impl ColumnStrings {
+    #[verifier::opaque]
+    spec fn steps(self, fs: Seq<Function>, id: usize, bytes: Seq<u8>, m: ColumnMath) -> bool {
+        let t = m.at;
+        let r = t[93];
+        &&& t.len() > 97 && self.digits.steps(fs,id,bytes,m)
+        &&& t[83].moved(fs,bytes,t[84],self.sum)
+        &&& string_local(fs,id,t[84],t[85]) && string_local(fs,id,t[85],t[86])
+        &&& string_local(fs,id,t[86],t[87]) && t[87].moved(fs,seq![],t[88],self.first)
+        &&& m.edge(fs,id,88) && m.edge(fs,id,89)
+        &&& t[90].moved(fs,bytes,t[91],self.zero) && t[91].moved(fs,bytes,t[92],self.one)
+        &&& self.pair.steps(fs,t[92],r)
+        &&& r.moved(fs,seq![],t[94],self.dropped)
+        &&& crate::procedure::data_effect(r.active.kind(fs),PRIMITIVES@,r.active.vm.frame.base,
+            r.active.vm.stack,r.active.vm.fuel,self.dropped.stack,self.dropped.fuel)
+        &&& string_local(fs,id,t[94],t[95]) && string_local(fs,id,t[95],t[96])
+        &&& t[96].moved(fs,seq![],t[97],self.last)
+    }
+
+    proof fn witness(self, fs: Seq<Function>, id: usize, bytes: Seq<u8>, m: ColumnMath)
+        requires column_strings(fs,id,bytes), self.steps(fs,id,bytes,m),
+            m.at[83].active.id == id, m.at[83].active.vm.frame.pc == 83,
+            m.at[83].active.vm.stack.len() == m.at[83].active.vm.frame.base,
+            m.at[83].active.slots.len() == 15, m.at[83].heaps.len() > 0, m.at[83].heaps.last().valid(),
+            0 < m.at[83].active.slots[11].value < m.at[83].heaps.last().words().len(),
+        ensures ({
+            let a = m.at[83];
+            let b = m.at[88];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let n = h.words().len() as int;
+            let digits = h.words()[a.active.slots[11].value as int]@;
+            &&& init_frame(a,b,88,7) && b.active.slots == a.active.slots.update(12,arg(n as u64))
+            &&& n <= u64::MAX && z.words().len() == n+1
+            &&& z.words()[n]@ == ascii_column(SUM_TEXT@) + digits
+            &&& z.used() == h.used()+6+digits.len() && z.active() == h.active()+6+digits.len()
+            &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        reveal(ColumnStrings::steps);
+        reveal(column_strings);
+        let t = m.at;
+        let a = t[83];
+        let c = fs[id as int].code@;
+        let h = a.heaps.last();
+        let x = t[84].heaps.last();
+        let n = h.words().len() as int;
+        let s = a.active.vm.stack;
+        let d = a.active.slots[11];
+        crate::buffer_rules::replay_limits();
+        a.literal_bytes(fs,bytes,t[84],self.sum,SUM_TEXT@);
+        assert(n <= u64::MAX);
+        assert(c[string_pc(12)].kind == Kind::Local(Local::Set(12)));
+        assert(c[string_pc(13)].kind == Kind::Local(Local::Get(12)));
+        assert(c[string_pc(14)].kind == Kind::Local(Local::Get(11)));
+        assert(c[string_pc(15)].kind == Kind::Op(17));
+        assert(ext_equal(t[84].active.vm.stack.drop_last(),s));
+        assert(t[85].active.slots == a.active.slots.update(12,arg(n as u64)));
+        assert(t[87].active.vm.stack == s.push(arg(n as u64)).push(d));
+        assert(ext_equal(t[87].active.vm.stack.take(s.len() as int),s));
+        t[87].append_buffer(fs,t[88],self.first);
+        assert(x.words()[d.value as int] == h.words()[d.value as int]);
+        let z = t[88].heaps.last();
+        assert forall |j:int| 0 <= j < n implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == x.words()[j]);
+        }
+    }
+
+    proof fn select(self, fs: Seq<Function>, id: usize, bytes: Seq<u8>, m: ColumnMath)
+        requires column_math_code(fs,id), column_strings(fs,id,bytes), self.steps(fs,id,bytes,m),
+            m.at[88].active.id == id, m.at[88].active.vm.frame.pc == 88,
+            m.at[88].active.vm.stack.len() == m.at[88].active.vm.frame.base,
+            m.at[88].active.slots.len() == 15, m.at[88].heaps.len() > 0, m.at[88].heaps.last().valid(),
+            0 < m.at[88].active.slots[12].value < m.at[88].heaps.last().words().len(),
+        ensures ({
+            let a = m.at[88];
+            let b = m.at[94];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let n = h.words().len() as int;
+            let d = a.active.slots[12].value as int;
+            &&& init_frame(a,b,94,18) && b.active.slots == a.active.slots
+            &&& z.words().len() == n+2 && z.words()[d]@ == h.words()[d]@ + pair_suffix(a.active.slots[9].value)
+            &&& z.used() == h.used()+27 && z.active() == h.active()+27
+            &&& forall |j:int| 0 <= j < n && j != d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        reveal(ColumnStrings::steps);
+        reveal(column_strings);
+        let t = m.at;
+        let a = t[88];
+        let h = a.heaps.last();
+        let x = t[91].heaps.last();
+        let y = t[92].heaps.last();
+        let z = t[94].heaps.last();
+        let n = h.words().len() as int;
+        let s = a.active.vm.stack;
+        let l = a.active.slots;
+        let d = l[12].value as int;
+        m.one(fs,id,46);
+        m.one(fs,id,47);
+        assert(t[90].active.vm.stack == s.push(l[12]).push(l[9]));
+        t[90].literal_bytes(fs,bytes,t[91],self.zero,ZERO_PAIR@);
+        t[91].literal_bytes(fs,bytes,t[92],self.one,ONE_PAIR@);
+        crate::buffer_rules::replay_limits();
+        assert(n+2 <= u64::MAX);
+        let u = t[92].active.vm.stack;
+        let k = s.len() as int;
+        assert(u[k] == l[12] && u[k+1] == l[9] && u[k+2].value == n && u[k+3].value == n+1);
+        assert(ext_equal(u.take(k),s));
+        assert(y.words()[n] == x.words()[n]);
+        assert(x.words()[d] == h.words()[d] && y.words()[d] == x.words()[d]);
+        self.pair.advance(fs,id,bytes,t[92],t[93]);
+        assert(fs[id as int].code@[string_pc(17)].kind == Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(ext_equal(t[93].active.vm.stack.take(k),s));
+        assert(init_frame(a,t[94],94,18));
+        if l[9].value == 0 {
+            assert(y.words()[n]@ == pair_suffix(l[9].value));
+        } else {
+            assert(y.words()[n+1]@ == pair_suffix(l[9].value));
+        }
+        assert forall |j:int| 0 <= j < n && j != d implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(x.words()[j] == h.words()[j]);
+            assert(y.words()[j] == x.words()[j]);
+            assert(z.words()[j] == y.words()[j]);
+        }
+    }
+
+    proof fn sound(self, fs: Seq<Function>, id: usize, bytes: Seq<u8>, m: ColumnMath)
+        requires column_strings(fs,id,bytes), self.steps(fs,id,bytes,m),
+            m.at[94].active.id == id, m.at[94].active.vm.frame.pc == 94,
+            m.at[94].active.vm.stack.len() == m.at[94].active.vm.frame.base,
+            m.at[94].active.slots.len() == 15, m.at[94].heaps.len() > 0, m.at[94].heaps.last().valid(),
+        ensures ({
+            let a = m.at[94];
+            let b = m.at[97];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let l = a.active.slots;
+            let d = l[13].value as int;
+            let r = l[11].value as int;
+            &&& init_frame(a,b,97,5) && b.active.slots == l
+            &&& h.edited(&z,d as usize,h.words()[d]@ + h.words()[r]@)
+            &&& h.grew(&z,h.words()[r]@.len() as int)
+        }),
+    {
+        reveal(ColumnStrings::steps);
+        reveal(column_strings);
+        let t = m.at;
+        let c = fs[id as int].code@;
+        let l = t[94].active.slots;
+        let s = t[94].active.vm.stack;
+        assert(c[string_pc(18)].kind == Kind::Local(Local::Get(13)));
+        assert(c[string_pc(19)].kind == Kind::Local(Local::Get(11)));
+        assert(c[string_pc(20)].kind == Kind::Op(17));
+        assert(t[96].active.vm.stack == s.push(l[13]).push(l[11]));
+        assert(ext_equal(t[96].active.vm.stack.take(s.len() as int),s));
+        t[96].append_buffer(fs,t[97],self.last);
+    }
+
+    proof fn advance(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>, m: ColumnMath)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,id,bytes,m), m.steps(fs,id),
+            m.start.active.id == id, m.start.active.vm.frame.pc == 23,
+            m.start.active.slots.len() == 15, m.start.active.slots[3].value < 16,
+            m.start.active.vm.stack.len() == m.start.active.vm.frame.base,
+            m.start.heaps.len() > 0, m.start.heaps.last().valid(),
+            0 < m.start.active.slots[11].value < m.start.heaps.last().words().len(),
+        ensures ({
+            let i = m.start.active.slots[3].value;
+            let b = m.at[97];
+            let l = b.active.slots;
+            let h = m.start.heaps.last();
+            let z = b.heaps.last();
+            let n = h.words().len() as int;
+            let d = l[11].value as int;
+            &&& init_frame(m.next,b,97,171)
+            &&& m.at[88].active.slots == l && m.at[88].active.vm.frame.pc == 88
+            &&& m.at[88].active.vm.stack == m.next.active.vm.stack
+            &&& m.at[88].active.vm.frame.base == m.next.active.vm.frame.base && m.at[88].active.id == id
+            &&& l == m.next.active.slots.update(13,arg(n as u64)).update(12,arg((n+1) as u64))
+            &&& l[12].value == n+1 && l[13].value == n && d == m.start.active.slots[11].value
+            &&& z.words().len() == n+4 && z.words()[n]@ == column_operator(i) + sel_digits(i,3)
+            &&& z.words()[n+1]@ == column_witness(i) && z.words()[d]@ == sel_digits(i,3)
+            &&& z.used() == h.used()+48 && z.active()+h.words()[d]@.len() == h.active()+48
+            &&& forall |j:int| 0 <= j < n && j != d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        assert(m.at.len() > 97 && self.digits.steps(fs,id,bytes,m)) by { reveal(ColumnStrings::steps); }
+        m.advance(fs,id);
+        self.digits.advance(fs,parent,id,bytes,m);
+        self.witness(fs,id,bytes,m);
+        self.select(fs,id,bytes,m);
+        self.sound(fs,id,bytes,m);
+        let h = m.start.heaps.last();
+        let n = h.words().len() as int;
+        let d = m.start.active.slots[11].value as int;
+        let x = m.at[83].heaps.last();
+        let y = m.at[88].heaps.last();
+        let w = m.at[94].heaps.last();
+        let z = m.at[97].heaps.last();
+        assert(y.words()[d] == x.words()[d] && w.words()[d] == y.words()[d] && z.words()[d] == w.words()[d]);
+        assert(y.words()[n] == x.words()[n] && w.words()[n] == y.words()[n]);
+        assert(z.words()[n+1] == w.words()[n+1]);
+        assert forall |j:int| 0 <= j < n && j != d implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(y.words()[j] == x.words()[j]);
+            assert(w.words()[j] == y.words()[j]);
+            assert(z.words()[j] == w.words()[j]);
+        }
     }
 }
 
