@@ -2002,6 +2002,57 @@ mod call_regressions {
     }
 
     #[test]
+    fn wide_last_slot_pairs_zero_runs_and_limits_the_divisor_height() {
+        use omega64lang_core::{control::Local::Push,front_guard::check_trial_dispatch};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let trial=front_id(&fs,"fn clock_trials ");
+        let small=front_id(&fs,"fn clock_slots ");
+        let hard=front_id(&fs,"fn clock_hard ");
+        let tail=front_id(&fs,"fn clock_111 ");
+        let check=|fs:&[Function]| check_trial_dispatch(fs,trial,small,hard);
+        assert!(check(&fs));
+        // All accessible long endpoints, with and without a lower trial one.
+        // An upper divisor one above the endpoint cannot participate.
+        for t in 15..=62 {
+            let hi=1u64<<t;
+            for gap in 7..=t {
+                let lo=hi>>gap;
+                for p in [hi,hi|lo,hi|(lo>>1)] {
+                    for b in [hi|lo,hi|(lo>>1),(hi<<1)|lo] {
+                        assert_eq!(run_last_slot(&fs,hard,2*p,b),scalar_last_slot(2*p,b),"p={p} b={b}");
+                    }
+                }
+            }
+        }
+        for p in [0x0080_8080_8080_8080,0x4040_4040_4040_4000] {
+            for b in [p,p|1,p|(p>>1)] {
+                assert_eq!(run_last_slot(&fs,hard,2*p,b),scalar_last_slot(2*p,b));
+            }
+        }
+        let mut missed=Vec::new();
+        for (pc,p,b,kind) in [
+            (189,32768,32768,Kind::Local(Push(0))),
+            (194,32768,32769,Kind::Local(Push(0))),
+            (207,0x8080,0x8100,Kind::Local(Push(0))),
+            (218,32768,65538,Kind::Local(Push(u64::MAX))),
+            (223,32769,32769,Kind::Local(Push(1))),
+            (225,32768,32769,Kind::Op(7)),
+            (231,32768,32769,Kind::Local(Push(0))),
+            (235,0x8080,0x8080,Kind::Local(Push(0))),
+            (239,32768,32768,Kind::Local(Push(32768))),
+        ] {
+            let want=scalar_last_slot(2*p,b);
+            assert_eq!(run_last_slot(&fs,hard,2*p,b),want);
+            let old=std::mem::replace(&mut fs[tail].code[pc].kind,kind);
+            let bad=run_last_slot(&fs,hard,2*p,b);
+            assert_ne!(bad,want,"pc {pc}, p={p} b={b}");
+            if check(&fs) {missed.push((pc,p,b,want,bad));}
+            fs[tail].code[pc].kind=old;
+        }
+        assert!(missed.is_empty(),"undetected {missed:?}");
+    }
+
+    #[test]
     fn wide_last_slot_detects_every_near_distance_and_the_long_boundary() {
         use omega64lang_core::{control::Local,front_guard::check_trial_dispatch};
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
