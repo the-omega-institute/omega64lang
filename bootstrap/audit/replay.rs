@@ -1258,6 +1258,71 @@ mod call_regressions {
     }
 
     #[test]
+    fn final_trial_matches_scalar_borrows_and_exact_cost() {
+        use omega64lang_core::control::Local;
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let trial = front_id(&fs,"fn clock_trials ");
+        let used = front_id(&fs,"fn div_used ");
+        let checked = |fs:&[Function]| omega64lang_core::front_guard::check_clock_final(fs,trial,used);
+        assert!(checked(&fs),"{:?}",&fs[trial].code[52..116]);
+        let run = |fs:&[Function],a:u64,b:u64,short:bool,sel:u64| {
+            // Independent restoring division up to (but excluding) the final subtraction.
+            let mut n=0;
+            for i in (0..64).rev() {
+                n=(n<<1)|((a>>i)&1);
+                if i>0 && n>=b {n-=b;}
+            }
+            let mut borrow=0;
+            let mut flags=0u64;
+            for j in 0..64 {
+                let x=(n>>j)&1;
+                let y=(b>>j)&1;
+                let slot=8+4*x+2*y+borrow;
+                if short || matches!(slot,12|13|15) {flags|=1<<slot;}
+                borrow=u64::from(x<y+borrow);
+            }
+            let cost=36+7*flags.count_ones() as usize
+                + if short {6+139-5*((flags>>9)&1) as usize} else {37};
+            let mut vm=interpreter(fs,cost);
+            let mut slots=[Word::default();64];
+            slots[3]=literal(a);
+            slots[4]=literal(b);
+            slots[8]=literal(sel);
+            slots[10]=literal(u64::from(short));
+            let mut stack=vec![literal(42)];
+            let err=vm.function(trial,&mut slots,ReplayFrame{pc:52,depth:2,base:1},&mut stack)
+                .unwrap_err();
+            let pos=fs[trial].code[116].pos;
+            assert!(err.contains(&format!("fn {trial}, source byte {pos}: tick limit exceeded")),
+                "{a}/{b}, short={short}, flags={flags:x}, cost={cost}: {err}");
+            assert_eq!(vm.stats.ticks,cost);
+            assert_eq!(stack,[literal(42)]);
+            assert_eq!((slots[3].value,slots[4].value),(a,b));
+            assert_eq!((slots[6].value,slots[7].value),(n,n.wrapping_sub(b)));
+            (slots[8].value,sel|flags)
+        };
+        for (a,b) in (0..64).flat_map(|a|(1..32).map(move |b|(a,b))).chain([
+            (u64::MAX,1),(u64::MAX,1<<63),(1<<63,u64::MAX),(0,u64::MAX),
+            (13835058055282163714,9223372036854775809),(914,265),(203,895),
+        ]) {
+            for short in [false,true] {
+                for sel in [0,0xf700_0000_0000_4f03] {
+                    let (got,want)=run(&fs,a,b,short,sel);
+                    assert_eq!(got,want,"{a}/{b}, short={short}");
+                }
+            }
+        }
+        // Clearing a flag literal changes the output without changing the charge.
+        for (pc,a,b) in [(93,7,59),(102,2,5),(111,2,3)] {
+            let old=std::mem::replace(&mut fs[trial].code[pc].kind,Kind::Local(Local::Push(0)));
+            let (got,want)=run(&fs,a,b,false,0);
+            assert_ne!(got,want,"PC {pc}");
+            assert!(!checked(&fs));
+            fs[trial].code[pc].kind=old;
+        }
+    }
+
+    #[test]
     fn clock_selection_matches_every_restoring_and_nonzero_column() {
         use omega64lang_core::control::Local;
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();

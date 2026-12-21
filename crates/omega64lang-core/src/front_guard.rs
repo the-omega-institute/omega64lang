@@ -15259,6 +15259,60 @@ impl EuclidPrefix {
 
 }
 
+// clock_trials, from the last restoring trial to the test for all eight flags.
+const CLOCK_FINAL: [Kind;64] = {
+    use Kind::{Local as L,Op,If,Else,Call,End};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(3)),L(Push(1)),Op(6),L(Get(4)),Op(4),L(Push(1)),Op(5),
+        L(Get(3)),L(Push(1)),Op(7),Op(8),L(Set(6)),
+        L(Get(6)),L(Get(4)),Op(1),L(Set(7)),L(Get(10)),If(78),
+        L(Get(8)),L(Get(6)),L(Get(4)),L(Get(7)),L(Push(8)),Call(0),L(Set(8)),Else(116),
+        L(Get(6)),L(Get(4)),Op(7),L(Set(11)),
+        L(Get(6)),L(Get(11)),Op(9),L(Set(12)),
+        L(Get(12)),L(Get(7)),Op(7),L(Set(13)),
+        L(Get(13)),If(97),L(Get(8)),L(Push(4096)),Op(8),L(Set(8)),End(None),
+        L(Get(12)),L(Get(13)),Op(9),If(106),L(Get(8)),L(Push(8192)),Op(8),L(Set(8)),End(None),
+        L(Get(11)),L(Get(7)),Op(7),If(115),L(Get(8)),L(Push(32768)),Op(8),L(Set(8)),End(None),
+        End(None),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn clock_final_code(fs:Seq<Function>,id:usize,used:usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& used < id < fs.len() && used_code(fs,used)
+    &&& fs[id as int].args == 3 && fs[id as int].slots == 14 && c.len() > 116
+    &&& forall |p:int| 52 <= p < 116 ==> (#[trigger] c[p]).kind ==
+        (if p == 75 { Kind::Call(used) } else { CLOCK_FINAL@[p-52] })
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> clock_final_code(fs@,id,used),
+))]
+pub fn check_clock_final(fs:&[Function],id:usize,used:usize) -> bool {
+    if used >= id || id >= fs.len() || !check_div_used(fs,used)
+        || fs[id].args != 3 || fs[id].slots != 14
+    { return false; }
+    let c = &fs[id].code;
+    if c.len() <= 116 { return false; }
+    let mut p = 52usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 52 <= p <= 116, c.len() > 116, c@ == fs@[id as int].code@,
+            forall |i:int| 52 <= i < p ==> (#[trigger] c@[i]).kind ==
+                (if i == 75 { Kind::Call(used) } else { CLOCK_FINAL@[i-52] }),
+        decreases 116-p,
+    ))]
+    while p < 116 {
+        let op = if p == 75 {Kind::Call(used)} else {CLOCK_FINAL[p-52]};
+        if !same_div_op(c[p].kind,op) { return false; }
+        p += 1;
+    }
+    true
+}
+
 const CLOCK_SELECT: [Kind;46] = {
     use Kind::{Local as L,Op,If,Else,Call,End};
     use Local::{Get,Set,Push};
@@ -15884,6 +15938,296 @@ impl ColumnCall {
         assert(mid.words()[l[3].value as int] == h.words()[l[3].value as int]);
     }
 }
+impl SumPart {
+    proof fn final_op(self,fs:Seq<Function>,id:usize,used:usize,p:int)
+        requires clock_final_code(fs,id,used), 52 <= p < 116, p != 75,
+            self.edge(fs,id,p), self.at[p].active.vm.frame.pc == p,
+        ensures self.executed(fs,id,p,CLOCK_FINAL@[p-52]),
+    {
+        assert(fs[id as int].code@[p].kind == CLOCK_FINAL@[p-52]);
+        self.execute(fs,id,p,CLOCK_FINAL@[p-52]);
+    }
+}
+
+pub struct ClockFinal {
+    pub code: SumPart,
+    pub used: UsedCall,
+}
+
+pub open spec fn clock_final_ticks(n:u64,b:u64,short:bool) -> int {
+    let d = n.wrapping_sub(b);
+    let both = n & b;
+    let only = n ^ both;
+    let kept = only & d;
+    if short { 42 + used_ticks(n,b,d) } else {
+        73 + (if kept != 0 {7int} else {0int})
+            + (if only ^ kept != 0 {7int} else {0int})
+            + (if both & d != 0 {7int} else {0int})
+    }
+}
+
+impl ClockFinal {
+    pub open spec fn start(self) -> RowPoint { self.code.at[52] }
+    pub open spec fn end(self) -> RowPoint { self.code.at[116] }
+
+    #[verifier::opaque]
+    spec fn short_steps(self,fs:Seq<Function>,id:usize,used:usize) -> bool {
+        let x = self.code;
+        &&& x.steps(fs,id,70,75)
+        &&& self.used.caller == x.at[75] && self.used.steps(fs,used) && self.used.next == x.at[76]
+        &&& x.steps(fs,id,76,77) && string_dispatch(fs,id,x.at[77],x.at[116])
+    }
+
+    #[verifier::opaque]
+    spec fn write_steps(self,fs:Seq<Function>,id:usize,p:int) -> bool {
+        let x = self.code;
+        let z = x.at;
+        let take = z[p].active.vm.stack.last().value != 0;
+        &&& string_dispatch(fs,id,z[p],z[if take {p+1} else {p+6}])
+        &&& take ==> x.steps(fs,id,p+1,p+5) && string_dispatch(fs,id,z[p+5],z[p+6])
+    }
+
+    #[verifier::opaque]
+    spec fn long_steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let x = self.code;
+        &&& x.steps(fs,id,78,91) && self.write_steps(fs,id,91)
+        &&& x.steps(fs,id,97,100) && self.write_steps(fs,id,100)
+        &&& x.steps(fs,id,106,109) && self.write_steps(fs,id,109)
+        &&& string_dispatch(fs,id,x.at[115],x.at[116])
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,used:usize) -> bool {
+        let x = self.code;
+        let take = x.at[69].active.vm.stack.last().value != 0;
+        &&& x.at.len() > 116 && x.steps(fs,id,52,69)
+        &&& string_dispatch(fs,id,x.at[69],x.at[if take {70int} else {78int}])
+        &&& if take {self.short_steps(fs,id,used)} else {self.long_steps(fs,id)}
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn prepare(self,fs:Seq<Function>,id:usize,used:usize)
+        requires clock_final_code(fs,id,used), self.steps(fs,id,used),
+            self.start().active.vm.frame.pc == 52, self.start().active.slots.len() == 14,
+            self.start().active.slots[4].value > 0,
+        ensures ({
+            let a = self.start();
+            let l = a.active.slots;
+            let take = l[10].value != 0;
+            let q = if take {70int} else {78int};
+            let b = self.code.at[q];
+            let m = b.active.slots;
+            &&& a.active.id == id && sum_frame(a,b,q,36) && a.heaps == b.heaps
+            &&& m == l.update(6,m[6]).update(7,m[7])
+            &&& m[6].value == crate::division_proof::trial_word(l[3].value,l[4].value,0)
+            &&& m[7].value == m[6].value.wrapping_sub(l[4].value)
+            &&& (self.code.at[69].active.vm.stack.last().value != 0) == take
+        }),
+    {
+        reveal(ClockFinal::steps);
+        let x = self.code;
+        let z = x.at;
+        let l = self.start().active.slots;
+        let a = l[3].value;
+        let b = l[4].value;
+        let s = self.start().active.vm.stack;
+        x.final_op(fs,id,used,52);
+        x.final_op(fs,id,used,53);
+        x.final_op(fs,id,used,54);
+        x.final_op(fs,id,used,55);
+        x.final_op(fs,id,used,56);
+        x.final_op(fs,id,used,57);
+        x.final_op(fs,id,used,58);
+        x.final_op(fs,id,used,59);
+        x.final_op(fs,id,used,60);
+        x.final_op(fs,id,used,61);
+        x.final_op(fs,id,used,62);
+        x.final_op(fs,id,used,63);
+        assert(a >> 0u64 == a) by(bit_vector);
+        assert(z[64].active.slots[6].value == crate::division_proof::trial_word(a,b,0));
+        assert(ext_equal(z[64].active.vm.stack,s));
+        x.final_op(fs,id,used,64);
+        x.final_op(fs,id,used,65);
+        x.final_op(fs,id,used,66);
+        x.final_op(fs,id,used,67);
+        x.final_op(fs,id,used,68);
+        assert(z[69].active.vm.frame.pc == 69);
+        assert(fs[id as int].code@[69].kind == Kind::If(78));
+        assert(ext_equal(z[69].active.vm.stack.drop_last(),s));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn short(self,fs:Seq<Function>,id:usize,used:usize)
+        requires clock_final_code(fs,id,used), self.code.at.len() > 116, self.short_steps(fs,id,used),
+            self.code.at[70].active.vm.frame.pc == 70, self.code.at[70].active.slots.len() == 14,
+        ensures ({
+            let a = self.code.at[70];
+            let l = a.active.slots;
+            let b = self.end();
+            let m = b.active.slots;
+            &&& a.active.id == id && sum_frame(a,b,116,6+used_ticks(l[6].value,l[4].value,l[7].value))
+            &&& a.heaps == b.heaps && m == l.update(8,m[8])
+            &&& m[8].value == used_bits(l[8].value,l[6].value,l[4].value,l[7].value,8)
+        }),
+    {
+        reveal(ClockFinal::short_steps);
+        let x = self.code;
+        let z = x.at;
+        let s = z[70].active.vm.stack;
+        let l = z[70].active.slots;
+        x.final_op(fs,id,used,70);
+        x.final_op(fs,id,used,71);
+        x.final_op(fs,id,used,72);
+        x.final_op(fs,id,used,73);
+        x.final_op(fs,id,used,74);
+        let t = z[75].active.vm.stack;
+        let k = s.len() as int;
+        assert(t[k] == l[8] && t[k+1] == l[6] && t[k+2] == l[4] && t[k+3] == l[7] && t[k+4].value == 8);
+        assert(ext_equal(t.take(k),s));
+        self.used.advance(fs,used);
+        x.final_op(fs,id,used,76);
+        assert(ext_equal(z[77].active.vm.stack,s));
+        assert(fs[id as int].code@[77].kind == Kind::Else(116));
+    }
+}
+
+impl ClockFinal {
+    // All three updates have the same shape. The If consumes one word
+    // and the taken branch pays for Get, Push, Or and Set.
+    #[verifier::spinoff_prover]
+    proof fn write(self,fs:Seq<Function>,id:usize,used:usize,p:int,flag:u64)
+        requires clock_final_code(fs,id,used), self.code.at.len() > 116,
+            self.write_steps(fs,id,p), self.code.at[p].active.vm.frame.pc == p,
+            self.code.at[p].active.slots.len() == 14,
+            (p == 91 && flag == 4096) || (p == 100 && flag == 8192) || (p == 109 && flag == 32768),
+        ensures ({
+            let a = self.code.at[p];
+            let b = self.code.at[p+6];
+            let v = a.active.vm;
+            let w = b.active.vm;
+            let l = a.active.slots;
+            let m = b.active.slots;
+            let take = v.stack.last().value != 0;
+            &&& b.active.id == id && a.active.id == id && a.heaps == b.heaps && a.callers == b.callers
+            &&& w.frame.pc == p+6 && v.frame.depth == w.frame.depth && v.frame.base == w.frame.base
+            &&& w.stack == v.stack.drop_last() && w.fuel + (if take {8int} else {1int}) == v.fuel
+            &&& m == l.update(8,m[8]) && m[8].value == (if take {l[8].value | flag} else {l[8].value})
+        }),
+    {
+        reveal(ClockFinal::write_steps);
+        let x = self.code;
+        let z = x.at;
+        let s = z[p].active.vm.stack;
+        assert(fs[id as int].code@[p].kind == Kind::If((p+6) as usize));
+        if s.last().value != 0 {
+            assert(CLOCK_FINAL@[p+1-52] == Kind::Local(Local::Get(8)));
+            assert(CLOCK_FINAL@[p+2-52] == Kind::Local(Local::Push(flag)));
+            assert(CLOCK_FINAL@[p+3-52] == Kind::Op(8));
+            assert(CLOCK_FINAL@[p+4-52] == Kind::Local(Local::Set(8)));
+            x.final_op(fs,id,used,p+1);
+            x.final_op(fs,id,used,p+2);
+            x.final_op(fs,id,used,p+3);
+            x.final_op(fs,id,used,p+4);
+            assert(fs[id as int].code@[p+5].kind == Kind::End(None));
+            assert(ext_equal(z[p+5].active.vm.stack,s.drop_last()));
+        } else {
+            let l = z[p].active.slots;
+            assert(ext_equal(l.update(8,l[8]),l));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn long(self,fs:Seq<Function>,id:usize,used:usize)
+        requires clock_final_code(fs,id,used), self.code.at.len() > 116, self.long_steps(fs,id),
+            self.code.at[78].active.vm.frame.pc == 78, self.code.at[78].active.slots.len() == 14,
+            self.code.at[78].active.slots[7].value ==
+                self.code.at[78].active.slots[6].value.wrapping_sub(self.code.at[78].active.slots[4].value),
+        ensures ({
+            let a = self.code.at[78];
+            let l = a.active.slots;
+            let b = self.end();
+            let m = b.active.slots;
+            let common = l[6].value & l[4].value;
+            let only = l[6].value ^ common;
+            let kept = only & l[7].value;
+            let r = if kept != 0 {l[8].value | 4096u64} else {l[8].value};
+            let r = if only ^ kept != 0 {r | 8192u64} else {r};
+            &&& a.active.id == id && sum_frame(a,b,116,clock_final_ticks(l[6].value,l[4].value,false)-36)
+            &&& a.heaps == b.heaps && m == l.update(8,m[8]).update(11,m[11]).update(12,m[12]).update(13,m[13])
+            &&& m[8].value == if common & l[7].value != 0 {r | 32768u64} else {r}
+        }),
+    {
+        reveal(ClockFinal::long_steps);
+        let x = self.code;
+        let z = x.at;
+        let s = z[78].active.vm.stack;
+        let l = z[78].active.slots;
+        x.final_op(fs,id,used,78);
+        x.final_op(fs,id,used,79);
+        x.final_op(fs,id,used,80);
+        x.final_op(fs,id,used,81);
+        x.final_op(fs,id,used,82);
+        x.final_op(fs,id,used,83);
+        x.final_op(fs,id,used,84);
+        x.final_op(fs,id,used,85);
+        x.final_op(fs,id,used,86);
+        x.final_op(fs,id,used,87);
+        x.final_op(fs,id,used,88);
+        x.final_op(fs,id,used,89);
+        x.final_op(fs,id,used,90);
+        assert(ext_equal(z[91].active.vm.stack.drop_last(),s));
+        self.write(fs,id,used,91,4096);
+        x.final_op(fs,id,used,97);
+        x.final_op(fs,id,used,98);
+        x.final_op(fs,id,used,99);
+        assert(ext_equal(z[100].active.vm.stack.drop_last(),s));
+        self.write(fs,id,used,100,8192);
+        x.final_op(fs,id,used,106);
+        x.final_op(fs,id,used,107);
+        x.final_op(fs,id,used,108);
+        assert(ext_equal(z[109].active.vm.stack.drop_last(),s));
+        self.write(fs,id,used,109,32768);
+        assert(fs[id as int].code@[115].kind == Kind::End(None));
+        let m = z[115].active.slots;
+        assert(ext_equal(m,l.update(8,m[8]).update(11,m[11]).update(12,m[12]).update(13,m[13])));
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn advance(self,fs:Seq<Function>,id:usize,used:usize,slot:u64)
+        requires clock_final_code(fs,id,used), self.steps(fs,id,used), slot < 64, ({
+            let a = self.start().active;
+            &&& a.vm.frame.pc == 52 && a.slots.len() == 14 && a.slots[4].value > 0
+            &&& (a.slots[10].value != 0) == (a.slots[2].value < 4)
+        }),
+        ensures ({
+            let a = self.start();
+            let b = self.end();
+            let l = a.active.slots;
+            let m = b.active.slots;
+            let short = l[2].value < 4;
+            let n = m[6].value;
+            let y = l[4].value;
+            &&& a.active.id == id && sum_frame(a,b,116,clock_final_ticks(n,y,short))
+            &&& b.heaps == a.heaps && m.len() == 14
+            &&& forall |j:int| 0 <= j < 14 && j != 6 && j != 7 && j != 8 && (short || j < 11)
+                ==> (#[trigger] m[j]) == l[j]
+            &&& n == crate::division_proof::trial_word(l[3].value,y,0)
+            &&& m[7].value == n.wrapping_sub(y)
+            &&& (if n < y {n} else {m[7].value}) == l[3].value % y
+            &&& m[8].value == clock_final_bits(l[8].value,l[3].value,y,short)
+            &&& (m[8].value & (1u64 << slot) != 0) == (l[8].value & (1u64 << slot) != 0
+                || ((if short {8 <= slot < 16} else {slot == 12 || slot == 13 || slot == 15})
+                    && exists |j:u64| j < 64 && #[trigger] crate::division_proof::trial_column(n,y,j) == slot))
+        }),
+    {
+        reveal(ClockFinal::steps);
+        self.prepare(fs,id,used);
+        let l = self.start().active.slots;
+        clock_final_exact(l[8].value,l[3].value,l[4].value,l[2].value < 4,slot);
+        if l[2].value < 4 { self.short(fs,id,used); } else { self.long(fs,id,used); }
+    }
+}
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
