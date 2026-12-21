@@ -870,9 +870,19 @@ proof fn classification_preserves_row(
         assert(h.words()[l[1] as int]@[11*i + 8] == outputs[i]);
         assert(h.words()[l[1] as int]@[11*i + 9] == view_word(Some(views[i])));
     }
-    assert(r[9] < 3 && r[8] < (1u64 << r[9]));
-    assert(h.handle(r[1] as usize) && cells.len() == r[5] + 2 + r[9]);
-    assert(row_storage(h, r, outputs, views));
+    assert(row_storage(h,r,outputs,views)) by {
+        assert(r[9] < 3 && r[8] < (1u64 << r[9]));
+        assert(h.valid() && r[1] <= usize::MAX && h.handle(r[1] as usize));
+        assert(outputs.len() == views.len() < 4096 && r[5] == 11 * outputs.len());
+        assert(cells.len() == r[5] + 2 + r[9]);
+        assert forall |i:int| 0 <= i < outputs.len() implies {
+            let words = h.words()[r[1] as int]@;
+            &&& words[11*i+8] == #[trigger] outputs[i]
+            &&& words[11*i+9] == view_word(Some(views[i]))
+        } by {
+            assert(cells[11*i+8] == outputs[i]);
+        }
+    }
 }
 
 pub open spec fn get_word(
@@ -15488,6 +15498,7 @@ spec fn last_block(fs:Seq<Function>,id:usize,ops:Seq<Kind>,child:usize) -> bool 
         match ops[p] { Kind::Call(0) => Kind::Call(child), Kind::Call(_) => Kind::Call(called_at(fs,id,p)), k => k }
 }
 
+#[verifier::opaque]
 spec fn last_code(fs:Seq<Function>,hard:usize) -> bool {
     let last = called_at(fs,hard,18);
     let tail = called_at(fs,last,12);
@@ -15536,6 +15547,8 @@ fn check_last_block(fs:&[Function],id:usize,ops:&[Kind],child:usize) -> bool {
     ensures ok ==> last_code(fs@,hard),
 ))]
 fn check_last_code(fs:&[Function],hard:usize) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(last_code); }
     if hard >= fs.len() || fs[hard].code.len() <= 21 {return false;}
     let Kind::Call(last) = fs[hard].code[18].kind else {return false;};
     if last >= hard || fs[last].code.len() != 50 {return false;}
@@ -15576,7 +15589,7 @@ pub closed spec fn trial_dispatch_code(fs:Seq<Function>,id:usize,slots:usize,har
 pub fn check_trial_dispatch(fs:&[Function],id:usize,slots:usize,hard:usize) -> bool {
     if slots >= id || hard >= id || id >= fs.len()
         || fs[slots].args != 4 || fs[slots].slots < 4
-        || !check_last_code(fs,hard)
+        || fs[hard].args != 3 || fs[hard].slots < 3 || !check_last_code(fs,hard)
         || fs[id].args != 3 || fs[id].slots != 14 { return false; }
     let c = &fs[id].code;
     if c.len() <= 159 { return false; }
@@ -27539,6 +27552,7 @@ spec fn last_tail(p:u64,b:u64) -> bool
     if p >> 1 >= p {false} else {last_hit(p,b) || last_tail(p >> 1,b)}
 }
 
+#[verifier::spinoff_prover]
 proof fn last_trial(a:u64,b:u64,k:u64)
     requires b > 0,k < 64,
     ensures trial_seen(a,b,k,15) == last_hit(crate::division_proof::trial_word(a,b,k),b),
@@ -27552,18 +27566,22 @@ proof fn last_trial(a:u64,b:u64,k:u64)
     let d = n.wrapping_sub(b);
     let r = if x & d != 0 {4096u64} else {0u64};
     let s = if x ^ (x & d) != 0 {r | 8192u64} else {r};
+    assert(crate::division_proof::trial_word(p,b,0) == n);
+    assert(0u64 | 4096u64 == 4096u64) by(bit_vector);
     assert(slot_set(v,15) == last_hit(n,b)) by(bit_vector)
         requires r == 4096 || r == 0,s == r | 8192u64 || s == r,
             v == if n & b & n.wrapping_sub(b) != 0 {s | 32768u64} else {s};
     assert(!slot_set(0,15)) by(bit_vector);
 }
 
+#[verifier::spinoff_prover]
 proof fn last_shift(p:u64,b:u64)
     ensures last_tail(p,b) == (last_hit(p,b) || last_tail(p >> 1,b)),
 {
     assert((p >> 1 >= p) == (p == 0) && (p == 0 ==> p >> 1 == 0 && !last_hit(p,b))) by(bit_vector);
 }
 
+#[verifier::spinoff_prover]
 proof fn last_unreduced(a:u64,b:u64,k:u64)
     requires b > 0,1 <= k < 64,(a >> k) >> 1 < b,
     ensures last_tail(a >> k,b) == scan_target(a,b,0,k,15),
@@ -27633,9 +27651,19 @@ proof fn last_four(p:u64,b:u64)
     let x = packed_pair(p);
     assert((x == 0) == (p == 0) && packed_next(x) == packed_pair(p >> 4)) by(bit_vector)
         requires x == packed_pair(p),p < 32768;
-    assert(packed_hit(x,packed_b(b)) == (last_hit(p,b) || last_hit(p >> 1,b)
-        || last_hit(p >> 2,b) || last_hit(p >> 3,b))) by(bit_vector)
-        requires x == packed_pair(p),p < 32768;
+    let d = packed_b(b);
+    let y = x.wrapping_add(packed_bias(d)) & x & d;
+    assert((y >> 0) & 65535u64 == (p >> 0) & b & (p >> 0).wrapping_sub(b)) by(bit_vector)
+        requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & d;
+    assert((y >> 16) & 65535u64 == (p >> 1) & b & (p >> 1).wrapping_sub(b)) by(bit_vector)
+        requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & d;
+    assert((y >> 32) & 65535u64 == (p >> 2) & b & (p >> 2).wrapping_sub(b)) by(bit_vector)
+        requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & d;
+    assert((y >> 48) & 65535u64 == (p >> 3) & b & (p >> 3).wrapping_sub(b)) by(bit_vector)
+        requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & d;
+    assert((y != 0) == ((y >> 0) & 65535u64 != 0 || (y >> 16) & 65535u64 != 0
+        || (y >> 32) & 65535u64 != 0 || (y >> 48) & 65535u64 != 0)) by(bit_vector);
+    assert(p >> 0 == p) by(bit_vector);
     assert((p >> 1) >> 1 == p >> 2 && (p >> 2) >> 1 == p >> 3 && (p >> 3) >> 1 == p >> 4) by(bit_vector);
     last_shift(p,b);
     last_shift(p >> 1,b);
@@ -27754,6 +27782,128 @@ impl SumPart {
                 c.packed_op(fs,id,70);
                 assert(code[71].kind == Kind::End(Some(48)));
             }
+        }
+    }
+}
+
+
+impl PackedLast {
+    spec fn exit(self) -> RowPoint {
+        self.code.at[if self.code.trial_start_taken(3) {
+            if self.code.trial_start_taken(25) {27int} else {30int}
+        } else if self.hit {63int} else {73int}]
+    }
+
+    #[verifier::opaque]
+    spec fn steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let c = self.code;
+        &&& c.at.len() == 74 && c.steps(fs,id,0,3) && c.trial_start_if(fs,id,3,32)
+        &&& if c.trial_start_taken(3) {
+            &&& c.steps(fs,id,4,25) && c.trial_start_if(fs,id,25,29)
+            &&& if c.trial_start_taken(25) {c.steps(fs,id,26,27)} else {c.steps(fs,id,29,30)}
+        } else {
+            &&& c.steps(fs,id,32,48) && self.visits.len() > 0 && self.visits[0].at[48] == c.at[48]
+            &&& forall |i:int| 0 <= i < self.visits.len() ==> {
+                let done = i+1 == self.visits.len();
+                let end = if done {self.exit()} else {self.visits[i+1].at[48]};
+                (#[trigger] self.visits[i]).packed_steps(fs,id,end,done,self.hit)
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn scan(self,fs:Seq<Function>,id:usize,i:int,p:u64,b:u64)
+        requires last_block(fs,id,CLOCK_PACKED@,0),self.steps(fs,id),
+            !self.code.trial_start_taken(3),0 <= i < self.visits.len(),p < 32768,
+            ({
+                let v = self.visits[i].at[48].active;
+                let l = v.slots;
+                &&& v.vm.frame.pc == 48 && l.len() == 5 && l[2].value == packed_pair(p)
+                &&& l[3].value == packed_b(b) && l[4].value == packed_bias(packed_b(b))
+            }),
+        ensures self.exit().active.vm.stack.last().value == if last_tail(p,b) {32768u64} else {0u64},
+        decreases self.visits.len()-i,
+    {
+        reveal(PackedLast::steps);
+        let done = i+1 == self.visits.len();
+        let end = if done {self.exit()} else {self.visits[i+1].at[48]};
+        self.visits[i].packed_visit(fs,id,end,done,self.hit);
+        last_four(p,b);
+        if !done {
+            assert(p >> 4 < 32768) by(bit_vector) requires p < 32768;
+            self.scan(fs,id,i+1,p >> 4,b);
+        } else if p == 0 {
+            assert(p >> 4 == 0 && p >> 1 == 0) by(bit_vector) requires p == 0;
+            assert(!last_tail(0,b));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn result(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_PACKED@,0),self.steps(fs,id),
+            self.code.at[0].active.vm.frame.pc == 0,self.code.at[0].active.slots.len() == 5,
+            self.code.at[0].active.slots[0].value < 32768,
+        ensures ({
+            let l = self.code.at[0].active.slots;
+            self.exit().active.vm.stack.last().value == if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
+        }),
+    {
+        reveal(PackedLast::steps);
+        let c = self.code;
+        let z = c.at;
+        let p = z[0].active.slots[0].value;
+        let b = z[0].active.slots[1].value;
+        let code = fs[id as int].code@;
+        c.packed_op(fs,id,0);
+        c.packed_op(fs,id,1);
+        c.packed_op(fs,id,2);
+        assert(code[3].kind == Kind::If(32));
+        if c.trial_start_taken(3) {
+            c.packed_op(fs,id,4);
+            c.packed_op(fs,id,5);
+            c.packed_op(fs,id,6);
+            c.packed_op(fs,id,7);
+            c.packed_op(fs,id,8);
+            c.packed_op(fs,id,9);
+            c.packed_op(fs,id,10);
+            c.packed_op(fs,id,11);
+            c.packed_op(fs,id,12);
+            c.packed_op(fs,id,13);
+            c.packed_op(fs,id,14);
+            c.packed_op(fs,id,15);
+            assert(z[16].active.slots[2].value == byte_pair(p) && z[16].active.slots[3].value == byte_b(b));
+            c.packed_op(fs,id,16);
+            c.packed_op(fs,id,17);
+            c.packed_op(fs,id,18);
+            c.packed_op(fs,id,19);
+            c.packed_op(fs,id,20);
+            c.packed_op(fs,id,21);
+            c.packed_op(fs,id,22);
+            c.packed_op(fs,id,23);
+            c.packed_op(fs,id,24);
+            assert(code[25].kind == Kind::If(29));
+            assert(c.trial_start_taken(25) == byte_hit(byte_pair(p),byte_b(b)));
+            last_seven(p,b);
+            if c.trial_start_taken(25) {c.packed_op(fs,id,26);} else {c.packed_op(fs,id,29);}
+        } else {
+            c.packed_op(fs,id,32);
+            c.packed_op(fs,id,33);
+            c.packed_op(fs,id,34);
+            c.packed_op(fs,id,35);
+            c.packed_op(fs,id,36);
+            c.packed_op(fs,id,37);
+            c.packed_op(fs,id,38);
+            c.packed_op(fs,id,39);
+            c.packed_op(fs,id,40);
+            c.packed_op(fs,id,41);
+            c.packed_op(fs,id,42);
+            c.packed_op(fs,id,43);
+            c.packed_op(fs,id,44);
+            c.packed_op(fs,id,45);
+            c.packed_op(fs,id,46);
+            c.packed_op(fs,id,47);
+            assert(z[48].active.slots[2].value == packed_pair(p));
+            self.scan(fs,id,0,p,b);
         }
     }
 }
