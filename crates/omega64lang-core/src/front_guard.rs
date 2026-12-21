@@ -10144,14 +10144,33 @@ impl ColumnLoop {
         &&& parse_local(fs,id,x.active.vm,y.active.vm,x.active.slots,y.active.slots)
     }
 
+    spec fn matches_column(self, a: RowPoint, j: int) -> bool {
+        let l = self.visits[j].math.at[97].active.slots;
+        &&& column_words(a,0)[j] == l[12].value && column_words(a,1)[j] == l[13].value
+        &&& column_words(a,2)[j] == column_index(j as u64)
+    }
+
     pub closed spec fn contents(self, a: RowPoint, k: nat) -> bool {
         &&& column_frame(self.start,a) && column_tables(a) && a.active.slots[3].value == k
         &&& column_words(a,0).len() == k && column_words(a,1).len() == k && column_words(a,2).len() == k
-        &&& forall |j:int| 0 <= j < k ==> ({
-            let l = (#[trigger] self.visits[j]).math.at[97].active.slots;
-            &&& column_words(a,0)[j] == l[12].value && column_words(a,1)[j] == l[13].value
-            &&& column_words(a,2)[j] == column_index(j as u64)
-        })
+        &&& forall |j:int| 0 <= j < k ==> #[trigger] self.matches_column(a,j)
+    }
+
+    proof fn extend(self, a: RowPoint, b: RowPoint, k: nat)
+        requires self.contents(a,k), k < self.visits.len(),
+            column_frame(a,b), column_tables(b), b.active.slots[3].value == k+1,
+            column_words(b,0) == column_words(a,0).push(self.visits[k as int].math.at[97].active.slots[12].value),
+            column_words(b,1) == column_words(a,1).push(self.visits[k as int].math.at[97].active.slots[13].value),
+            column_words(b,2) == column_words(a,2).push(column_index(k as u64)),
+        ensures self.contents(b,k+1),
+    {
+        assert forall |j:int| 0 <= j < k+1 implies #[trigger] self.matches_column(b,j) by {
+            if j < k {
+                assert(self.matches_column(a,j));
+            } else {
+                assert(j == k);
+            }
+        }
     }
 
     proof fn prefix(self, fs: Seq<Function>, id: usize, k: nat)
@@ -10165,15 +10184,7 @@ impl ColumnLoop {
             let b = self.at(k as int);
             assert(v.steps(fs,id,b));
             v.advance(fs,id,b,(k-1) as nat);
-            assert forall |j:int| 0 <= j < k implies ({
-                let l = (#[trigger] self.visits[j]).math.at[97].active.slots;
-                &&& column_words(b,0)[j] == l[12].value && column_words(b,1)[j] == l[13].value
-                &&& column_words(b,2)[j] == column_index(j as u64)
-            }) by {
-                if j < k-1 {
-                    assert(column_words(v.start,2)[j] == column_index(j as u64));
-                }
-            }
+            self.extend(v.start,b,(k-1) as nat);
         }
     }
 
