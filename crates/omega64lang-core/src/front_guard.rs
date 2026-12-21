@@ -12771,6 +12771,7 @@ impl SumLoop {
         if i < self.visits.len() { self.visits[i].start } else { self.stop }
     }
 
+    #[verifier::opaque]
     pub closed spec fn steps(self, fs: Seq<Function>, id: usize, pad:bool) -> bool {
         let lo = if pad {130int} else {65int};
         let hi = if pad {135int} else {114int};
@@ -12801,6 +12802,47 @@ impl SumLoop {
             ==> #[trigger] b.active.slots[j] == a.active.slots[j]
     }
 
+    proof fn visit(self,fs:Seq<Function>,id:usize,pad:bool,i:nat)
+        requires sum_code(fs,id), self.steps(fs,id,pad), i < self.visits.len(),
+            self.counter(id,pad,i), i <= (if pad {28int} else {64int}),
+            pad || singles(self.at(i as int).heaps.last(),self.at(0).active.slots[0].value),
+        ensures self.counter(id,pad,i+1), i < (if pad {28int} else {64int}),
+            ({
+                let l = self.at(0).active.slots;
+                let h = self.at(i as int).heaps.last();
+                let z = self.at(i+1).heaps.last();
+                if pad {cat_step(&h,&z,l[4].value,l[0].value,48)}
+                else {new_entry(h,z,l[0].value,pair_string(i as u64))}
+            }),
+    {
+        reveal(SumLoop::steps);
+        let v = self.visits[i as int];
+        let b = self.at(i+1);
+        let t = self.at(0).active.slots[0].value;
+        assert(v.start == self.at(i as int) && v.start.active.slots[0].value == t);
+        if pad {
+            let x = v.part.at[130];
+            let y = v.part.at[135];
+            v.head.test(fs,id,123,135,3,28,v.start,x);
+            assert(i < 28);
+            v.part.append(fs,id,55);
+            v.tail.increment(fs,id,123,135,3,28,y,b);
+            assert(b.active.slots[0] == v.start.active.slots[0]);
+            assert(b.active.slots[4] == v.start.active.slots[4]);
+        } else {
+            let x = v.part.at[65];
+            let y = v.part.at[114];
+            v.head.test(fs,id,58,114,3,64,v.start,x);
+            assert(i < 64);
+            v.part.pair(fs,id);
+            assert(y.active.slots[3].value == i);
+            v.tail.increment(fs,id,58,114,3,64,y,b);
+            assert forall |j:int| 0 <= j < 3 implies #[trigger] b.active.slots[j] == self.at(0).active.slots[j] by {
+                assert(y.active.slots[j] == v.start.active.slots[j]);
+            }
+        }
+    }
+
     proof fn pairs(self,fs:Seq<Function>,id:usize,k:nat)
         requires sum_code(fs,id), self.entry(id,false), self.steps(fs,id,false), k <= self.visits.len(),
             ({
@@ -12815,19 +12857,9 @@ impl SumLoop {
         if k > 0 {
             let i = (k-1) as nat;
             self.pairs(fs,id,i);
-            let v = self.visits[k-1];
-            let b = self.at(k as int);
-            let x = v.part.at[65];
-            let y = v.part.at[114];
-            let t = self.at(0).active.slots[0].value;
-            assert(v.head.steps(fs,id,v.start,x));
-            v.head.test(fs,id,58,114,3,64,v.start,x);
-            assert(i < 64 && x.active.slots[0].value == t);
-            v.part.pair(fs,id);
-            assert(y.active.slots[3].value == i);
-            v.tail.increment(fs,id,58,114,3,64,y,b);
-            assert(self.counter(id,false,k));
-            pair_grow(self.at(0).heaps.last(),v.start.heaps.last(),b.heaps.last(),t,i);
+            self.visit(fs,id,false,i);
+            pair_grow(self.at(0).heaps.last(),self.at(i as int).heaps.last(),
+                self.at(k as int).heaps.last(),self.at(0).active.slots[0].value,i);
         }
     }
 
@@ -12838,6 +12870,7 @@ impl SumLoop {
             self.exit.active.slots == self.stop.active.slots, self.exit.heaps == self.stop.heaps,
             sum_frame(self.at(0),self.exit,if pad {140int} else {119int},if pad {708int} else {7816int}),
     {
+        reveal(SumLoop::steps);
         if pad { self.last.test(fs,id,123,135,3,28,self.stop,self.exit); }
         else { self.last.test(fs,id,58,114,3,64,self.stop,self.exit); }
     }
@@ -12857,11 +12890,14 @@ proof fn pad_size(k:nat)
         pad_size((k-1) as nat);
         let prior = padding((k-1) as nat);
         let w = column_witness(0);
-        assert(forall |j:u64| #[trigger] sum_cell(0,0,0,j) == 0) by {
-            assert forall |j:u64| #[trigger] sum_cell(0,0,0,j) == 0 by {
-                assert(0u64 >> j == 0u64) by(bit_vector);
-            }
+        assert forall |j:u64| #[trigger] sum_cell(0,0,0,j) == 0 by {
+            assert((((0u64 >> j) & 1u64) << 2u64 | (((0u64 >> j) & 1u64) << 1u64)
+                | ((0u64 >> j) & 1u64)) == 0u64) by(bit_vector);
         }
+        pair_selectors(0,0,0,0);
+        assert((((0u64 >> 0u64) & 3u64) << 4u64 | (((0u64 >> 0u64) & 3u64) << 2u64)
+            | ((0u64 >> 0u64) & 3u64)) == 0u64) by(bit_vector);
+        assert(pair_key(0,0,0,0) == 0u64);
         assert(pair_low(0) == 0 && pair_high(0) == 0);
         assert(sum_text(0,0,0,(2*k-1) as nat) == prior+w);
         assert(sum_text(0,0,0,2*k) == (prior+w)+w);
@@ -12899,18 +12935,9 @@ impl SumLoop {
         if k > 0 {
             let i = (k-1) as nat;
             self.pads(fs,id,i);
-            let v = self.visits[k-1];
-            let b = self.at(k as int);
-            let x = v.part.at[130];
-            let y = v.part.at[135];
-            let mid = x.heaps.last();
-            let z = b.heaps.last();
-            assert(v.head.steps(fs,id,v.start,x));
-            v.head.test(fs,id,123,135,3,28,v.start,x);
-            assert(i < 28 && x.active.slots[0].value == t && x.active.slots[4].value == d);
-            v.part.append(fs,id,55);
-            v.tail.increment(fs,id,123,135,3,28,y,b);
-            assert(self.counter(id,true,k));
+            self.visit(fs,id,true,i);
+            let mid = self.at(i as int).heaps.last();
+            let z = self.at(k as int).heaps.last();
             assert(mid.words()[t as int] == h.words()[t as int]);
             assert(mid.words()[src as int] == h.words()[src as int]);
             assert(pair_string(0).len() == 36);
@@ -12918,6 +12945,169 @@ impl SumLoop {
                 #[trigger] z.words()[j] == h.words()[j] by {
                 assert(mid.words()[j] == h.words()[j]);
             }
+        }
+    }
+}
+
+
+pub struct SumSuffix {
+    pub reset: SumPart,
+    pub pairs: SumLoop,
+    pub init: SumPart,
+    pub pads: SumLoop,
+    pub output: SumPart,
+}
+
+impl SumSuffix {
+    pub open spec fn start(self) -> RowPoint { self.reset.at[56] }
+    pub open spec fn exit(self) -> RowPoint { self.output.at[144] }
+
+    pub closed spec fn steps(self, fs:Seq<Function>, id:usize) -> bool {
+        &&& self.reset.steps(fs,id,56,58) && self.reset.at[58] == self.pairs.at(0)
+        &&& self.pairs.steps(fs,id,false) && self.pairs.exit == self.init.at[119]
+        &&& self.init.steps(fs,id,119,123) && self.init.at[123] == self.pads.at(0)
+        &&& self.pads.steps(fs,id,true) && self.pads.exit == self.output.at[140]
+        &&& self.output.steps(fs,id,140,144)
+    }
+
+    proof fn first(self,fs:Seq<Function>,id:usize)
+        requires sum_code(fs,id), self.steps(fs,id), sum_start(self.start(),id,56),
+            ({
+                let a = self.start();
+                let t = a.active.slots[0].value;
+                &&& singles(a.heaps.last(),t) && a.heaps.last().words()[t as int]@.len() == 48
+            }),
+        ensures ({
+            let a = self.start();
+            let b = self.pairs.exit;
+            &&& self.pairs.visits.len() == 64 && sum_frame(a,b,119,7818) && sum_start(b,id,119)
+            &&& b.active.slots[0] == a.active.slots[0]
+            &&& pair_prefix(a.heaps.last(),b.heaps.last(),a.active.slots[0].value,64)
+        }),
+    {
+        let a = self.start();
+        let b = self.pairs.at(0);
+        self.reset.op(fs,id,0);
+        self.reset.op(fs,id,1);
+        assert(ext_equal(b.active.vm.stack,a.active.vm.stack));
+        assert(self.pairs.entry(id,false));
+        self.pairs.pairs(fs,id,self.pairs.visits.len());
+        self.pairs.finish(fs,id,false);
+        assert(self.pairs.stop.active.slots[0] == b.active.slots[0]);
+    }
+
+    proof fn second(self,fs:Seq<Function>,id:usize)
+        requires sum_code(fs,id), self.steps(fs,id), sum_start(self.pairs.exit,id,119),
+            ({
+                let a = self.pairs.exit;
+                let t = a.active.slots[0].value;
+                let h = a.heaps.last();
+                let src = h.words()[t as int]@[48];
+                &&& 0 < t < src < h.words().len()
+                &&& h.words()[t as int]@.len() == 112 && h.words()[src as int]@ == pair_string(0)
+            }),
+        ensures ({
+            let a = self.pairs.exit;
+            let b = self.output.at[143];
+            &&& self.pads.visits.len() == 28 && sum_frame(a,b,143,718) && sum_start(b,id,143)
+            &&& b.active.slots[0] == a.active.slots[0]
+            &&& new_entry(a.heaps.last(),b.heaps.last(),a.active.slots[0].value,padding(28))
+        }),
+    {
+        let a = self.pairs.exit;
+        let d = self.pads.at(0);
+        let h = a.heaps.last();
+        let x = d.heaps.last();
+        let t = a.active.slots[0].value;
+        let src = h.words()[t as int]@[48];
+        let n = h.words().len() as int;
+        self.init.fresh(fs,id,51);
+        self.init.op(fs,id,53);
+        self.init.op(fs,id,54);
+        assert(ext_equal(d.active.vm.stack,a.active.vm.stack));
+        assert(self.pads.entry(id,true));
+        assert(x.words()[t as int] == h.words()[t as int]);
+        assert(x.words()[src as int] == h.words()[src as int]);
+        self.pads.pads(fs,id,self.pads.visits.len());
+        self.pads.finish(fs,id,true);
+        assert(self.pads.stop.active.slots[4] == d.active.slots[4]);
+        assert(self.pads.stop.active.slots[0] == d.active.slots[0]);
+        let y = self.pads.exit.heaps.last();
+        let z = self.output.at[143].heaps.last();
+        assert(y.words()[t as int] == x.words()[t as int]);
+        self.output.push(fs,id,60);
+        assert(z.words()[n] == y.words()[n]);
+        pad_size(28);
+        assert forall |j:int| 0 <= j < n && j != t implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(x.words()[j] == h.words()[j]);
+            assert(y.words()[j] == x.words()[j]);
+        }
+    }
+}
+
+spec fn built_pairs(h:ReplayHeap,z:ReplayHeap,t:u64) -> bool {
+    let n = h.words().len();
+    let tbl = z.words()[t as int]@;
+    &&& z.valid() && z.words().len() == n+65 && tbl.len() == 113
+    &&& z.used() == h.used()+3377 && z.active() == h.active()+3377
+    &&& sum_pairs(z,t)
+    &&& tbl[112] == n+64 && z.words()[n+64]@ == sum_text(0,0,0,56)
+    &&& forall |j:int| 0 <= j < n && j != t ==> #[trigger] z.words()[j] == h.words()[j]
+    &&& forall |j:int| 0 <= j < 48 ==> #[trigger] tbl[j] == h.words()[t as int]@[j]
+    &&& forall |j:int| 48 <= j < 113 ==> #[trigger] tbl[j] == n+j-48
+}
+
+impl SumSuffix {
+    /// End at Finish, before the control return. Both loop lengths
+    /// follow from the final break, not a supplied count.
+    pub proof fn finish(self, fs:Seq<Function>, id:usize)
+        requires sum_code(fs,id), self.steps(fs,id), sum_start(self.start(),id,56), ({
+            let a = self.start();
+            let t = a.active.slots[0].value;
+            &&& singles(a.heaps.last(),t) && a.heaps.last().words()[t as int]@.len() == 48
+        }),
+        ensures ({
+            let a = self.start();
+            let b = self.exit();
+            let t = a.active.slots[0].value;
+            &&& self.pairs.visits.len() == 64 && self.pads.visits.len() == 28
+            &&& b.active.id == id && b.active.vm.frame.pc == 144 && b.active.kind(fs) == Kind::Finish
+            &&& b.active.vm.frame.base == a.active.vm.frame.base && b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& a.callers == b.callers && b.active.vm.stack == a.active.vm.stack.push(arg(0))
+            &&& b.active.vm.fuel+8537 == a.active.vm.fuel
+            &&& built_pairs(a.heaps.last(),b.heaps.last(),t)
+        }),
+    {
+        self.first(fs,id);
+        let a = self.start();
+        let t = a.active.slots[0].value;
+        let h = a.heaps.last();
+        let n = h.words().len() as int;
+        let u = self.pairs.exit.heaps.last();
+        assert(u.words()[t as int]@[48] == n && u.words()[n]@ == pair_string(0));
+        self.second(fs,id);
+        self.output.op(fs,id,63);
+        let z = self.exit().heaps.last();
+        let tbl = z.words()[t as int]@;
+        pad_size(28);
+        assert forall |j:int| 0 <= j < n && j != t implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == u.words()[j]);
+        }
+        assert forall |j:int| 0 <= j < 48 implies #[trigger] tbl[j] == h.words()[t as int]@[j] by {
+            assert(tbl[j] == u.words()[t as int]@[j]);
+        }
+        assert forall |j:int| 48 <= j < 113 implies #[trigger] tbl[j] == n+j-48 by {
+            if j < 112 {
+                assert(u.words()[t as int]@[48+(j-48)] == n+(j-48));
+            }
+        }
+        assert forall |k:u64| k < 64 implies {
+            let src = #[trigger] tbl[48+k];
+            z.words()[src as int]@ == column_witness(pair_low(k)) + column_witness(pair_high(k))
+        } by {
+            assert(u.words()[t as int]@[48+k] == n+k);
+            assert(u.words()[n+k]@ == pair_string(k));
+            assert(z.words()[n+k] == u.words()[n+k]);
         }
     }
 }
