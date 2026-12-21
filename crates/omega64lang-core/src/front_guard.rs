@@ -16817,7 +16817,7 @@ impl EuclidGuard {
         p:int,slot:usize,stop:int)
         requires id < fs.len(), neg_code(fs,neg), self.scan_steps(fs,id,neg,to,last,p),
             self.head.active.vm.frame.pc == p,self.head.active.slots.len() == 14,slot < 14,
-            0 <= p && 0 <= stop && ({
+            0 <= p && p+6 <= usize::MAX && 0 <= stop <= usize::MAX && ({
                 let c = fs[id as int].code@;
                 &&& p+6 < c.len() && stop < c.len()
                 &&& c[p].kind == Kind::Loop && c[p+1].kind == Kind::Local(Local::Get(slot))
@@ -17148,6 +17148,208 @@ impl TrialDispatch {
             assert(ext_equal(z[173].active.vm.stack,s));
             let m = z[173].active.slots;
             assert(ext_equal(m,l.update(0,l[1]).update(1,m[5]).update(5,m[5])));
+        }
+    }
+}
+
+// A successful prefix scan starts from the saved dividend and divisor.
+// Its actual child calls determine the accumulated mask and the body charge.
+pub struct ProperScan {
+    pub visits: Seq<EuclidGuard>,
+    pub rounds: Seq<TrialDispatch>,
+    pub returned: RowPoint,
+    pub exit: RowPoint,
+    pub full: bool,
+}
+
+impl ProperScan {
+    pub open spec fn start(self) -> RowPoint { self.visits[0].head }
+
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize,slots:usize,hard:usize) -> bool {
+        let n = self.rounds.len() as int;
+        &&& if self.full { n > 0 && self.visits.len() == n } else {
+            self.visits.len() == n+1 && self.visits[n].scan_steps(fs,id,neg,self.returned,true,132)
+        }
+        &&& forall |i:int| 0 <= i < n ==> {
+            let r = #[trigger] self.rounds[i];
+            let done = self.full && i+1 == n;
+            let to = if done {self.returned} else {self.visits[i+1].head};
+            &&& self.visits[i].scan_steps(fs,id,neg,r.start(),false,132)
+            &&& r.steps(fs,id,slots,hard)
+            &&& r.tail_steps(fs,id,to,done)
+        }
+        &&& string_local(fs,id,self.returned,self.exit)
+    }
+
+    pub open spec fn charge(self,i:int) -> int
+        decreases self.rounds.len()-i,
+    {
+        if i >= self.rounds.len() { 10 } else {
+            10 + self.rounds[i].cost() +
+                if self.full && i+1 == self.rounds.len() {7int} else {18+self.charge(i+1)}
+        }
+    }
+
+    pub open spec fn aligned(self,i:int,slots:usize,hard:usize,count:u64) -> bool {
+        let h = self.visits[i].head.active.slots;
+        let r = self.rounds[i];
+        let e = r.entered.active;
+        let v = r.exit.active.vm.stack.last();
+        let t = self.full && i+1 == self.rounds.len();
+        let u = if t {self.returned} else {self.visits[i+1].head};
+        &&& e.id == (if count < 4 {slots} else {hard})
+        &&& e.slots[0] == h[8] && e.slots[1] == h[0] && e.slots[2] == h[1]
+        &&& count < 4 ==> e.slots[3].value == i
+        &&& h[1].value > 0 && h[2].value == count
+        &&& i + crate::native_k5::divisions(h[0].value,h[1].value) == count
+        &&& (v.value == 65280) == t && u.active.slots[8] == v
+        &&& !t ==> u.active.slots[0] == h[1] && u.active.slots[1].value == h[0].value % h[1].value
+    }
+
+    pub open spec fn outcome(self,i:int) -> bool {
+        let a = self.visits[i].head;
+        let l = a.active.slots;
+        let n = self.rounds.len() as int;
+        let m = self.returned.active.slots;
+        &&& self.returned.heaps == a.heaps && m.len() == 14 && m[2] == l[2]
+        &&& self.returned.active.vm.frame.pc == 174
+        &&& self.returned.active.vm.stack == a.active.vm.stack
+        &&& self.returned.active.vm.fuel + self.charge(i) == a.active.vm.fuel
+        &&& self.returned.active.vm.frame.base == a.active.vm.frame.base
+        &&& self.returned.active.vm.frame.depth == a.active.vm.frame.depth
+        &&& self.returned.callers == a.callers
+        &&& n <= l[2].value
+        &&& if self.full {m[8].value == 65280} else {n == l[2].value && m[1].value == 0}
+        &&& m[8] == if i < n { self.rounds[n-1].exit.active.vm.stack.last() } else {l[8]}
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn suffix(self,fs:Seq<Function>,id:usize,neg:usize,slots:usize,hard:usize,
+        count:u64,i:int)
+        requires proper_scan_code(fs,id,neg),trial_dispatch_code(fs,id,slots,hard),
+            self.steps(fs,id,neg,slots,hard), 0 <= i < self.visits.len(), count < 28, ({
+                let a = self.visits[i].head.active;
+                let l = a.slots;
+                &&& a.vm.frame.pc == 132 && l.len() == 14 && l[2].value == count
+                &&& i + crate::native_k5::divisions(l[0].value,l[1].value) == count
+                &&& l[9].value == if count < 4 {i} else {0int}
+            }),
+        ensures self.outcome(i), self.visits[i].head.active.id == id, self.returned.active.id == id,
+            forall |j:int| i <= j < self.rounds.len() ==> #[trigger] self.aligned(j,slots,hard,count),
+        decreases self.visits.len()-i,
+    {
+        let g = self.visits[i];
+        let l = g.head.active.slots;
+        let a = l[0].value;
+        let b = l[1].value;
+        let n = self.rounds.len() as int;
+        if i == n {
+            g.scan_test(fs,id,neg,self.returned,true,132,1,174);
+            assert(b == 0);
+            assert(crate::native_k5::divisions(a,b) == 0);
+        } else {
+            let r = self.rounds[i];
+            let done = self.full && i+1 == n;
+            let to = if done {self.returned} else {self.visits[i+1].head};
+            g.scan_test(fs,id,neg,r.start(),false,132,1,174);
+            assert(b > 0);
+            remainder_length(b,(a%b) as u64);
+            assert(i + 1 + crate::native_k5::divisions(b,(a%b) as u64) == count);
+            assert(i < count);
+            r.advance(fs,id,slots,hard);
+            let t = r.end().active.slots;
+            assert(t[0] == l[0] && t[1] == l[1] && t[2] == l[2]);
+            if count < 4 {
+                assert(l[9].value.wrapping_add(1) == i+1);
+            }
+            assert(t[9].value == if count < 4 {i+1} else {0int});
+            r.tail(fs,id,neg,to,done);
+            assert(self.aligned(i,slots,hard,count));
+            if !done {
+                let u = to.active.slots;
+                assert(u[0].value == b && u[1].value == a%b && u[8] == t[8] && u[9] == t[9]);
+                self.suffix(fs,id,neg,slots,hard,count,i+1);
+                assert(self.charge(i) == 28 + r.cost() + self.charge(i+1));
+            }
+            assert forall |j:int| i <= j < n implies #[trigger] self.aligned(j,slots,hard,count) by {
+                if j > i { assert(!done); }
+            }
+        }
+    }
+
+    // PC 174 loads the last accumulated word. Finish itself is free.
+    #[verifier::spinoff_prover]
+    pub proof fn finish(self,fs:Seq<Function>,id:usize,neg:usize,slots:usize,hard:usize,
+        count:u64)
+        requires proper_scan_code(fs,id,neg),trial_dispatch_code(fs,id,slots,hard),
+            self.steps(fs,id,neg,slots,hard), count < 28, ({
+                let a = self.start().active;
+                let l = a.slots;
+                &&& a.vm.frame.pc == 132 && l.len() == 14 && l[2].value == count
+                &&& crate::native_k5::divisions(l[0].value,l[1].value) == count && l[9].value == 0
+            }),
+        ensures self.outcome(0),
+            forall |j:int| 0 <= j < self.rounds.len() ==> #[trigger] self.aligned(j,slots,hard,count),
+            ({
+                let a = self.start();
+                let b = self.exit;
+                let v = a.active.vm;
+                let w = b.active.vm;
+                &&& b.active.id == id && w.frame.pc == 175
+                &&& w.frame.base == v.frame.base && w.frame.depth == v.frame.depth
+                &&& b.callers == a.callers && b.heaps == a.heaps
+                &&& w.fuel + self.charge(0) + 1 == v.fuel
+                &&& w.stack == v.stack.push(self.returned.active.slots[8])
+            }),
+    {
+        assert(self.visits.len() > 0);
+        self.suffix(fs,id,neg,slots,hard,count,0);
+        let a = self.returned.active;
+        assert(fs[id as int].code@[174].kind == Kind::Local(Local::Get(8)));
+        assert(self.exit.active.vm.stack == a.vm.stack.push(a.slots[8]));
+    }
+}
+
+impl FinalScan {
+    // Combine the successful scans. This does not assume that a child has
+    // returned the mathematically correct flags for its input pair.
+    #[verifier::spinoff_prover]
+    pub proof fn composed(self,fs:Seq<Function>,board:usize,id:usize,guard:usize,
+        neg:usize,used:usize,slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,
+        scan:ProperScan)
+        requires select_clock_code(fs,board,id,guard,neg),select.trial_steps(fs,board,id),
+            select.start().active.vm.frame.pc == 47,select.start().active.slots.len() == 15,
+            select.start().active.slots[11].value < 28,select.entered == prefix.start(),
+            select.start().active.slots[11].value == crate::native_k5::divisions(
+                select.start().active.slots[0].value,select.start().active.slots[1].value),
+            trial_start_code(fs,id,neg),prefix.steps(fs,id,neg),
+            final_scan_code(fs,id,neg,used),self.steps(fs,id,neg,used),self.start() == prefix.end(),
+            proper_scan_code(fs,id,neg),trial_dispatch_code(fs,id,slots,hard),
+            if self.returns {self.exit == select.exit} else {
+                scan.steps(fs,id,neg,slots,hard) && scan.start() == self.exit && scan.exit == select.exit
+            },
+        ensures ({
+            let l = select.start().active.slots;
+            let x = l[0].value;
+            let y = l[1].value;
+            let count = l[11].value;
+            let r = last_trials(x,y,trial_start_mask(x,y,count),count < 4);
+            &&& self.returns == r.2
+            &&& select.trial_cost() == 14 + trial_start_cost(x,y,count) + r.1
+                + if r.2 {0int} else {scan.charge(0)+1}
+            &&& if r.2 {select.trial_mask() == 65280} else {
+                &&& scan.outcome(0) && scan.start() == self.exit
+                &&& scan.start().active.slots[0] == l[0] && scan.start().active.slots[1] == l[1]
+                &&& scan.start().active.slots[8].value == r.0
+                &&& select.trial_mask() == scan.returned.active.slots[8].value
+                &&& forall |j:int| 0 <= j < scan.rounds.len() ==>
+                    #[trigger] scan.aligned(j,slots,hard,count)
+            }
+        }),
+    {
+        self.selected(fs,board,id,guard,neg,used,prefix,select);
+        if !self.returns {
+            scan.finish(fs,id,neg,slots,hard,select.start().active.slots[11].value);
         }
     }
 }
