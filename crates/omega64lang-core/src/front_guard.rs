@@ -16223,8 +16223,38 @@ const SLOTS_ONES: [Kind;59] = {
     ]
 };
 
+const SLOTS_SHIFTED: [Kind;109] = {
+    use Kind::{Local as L,Op,Call,If,End,Return};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(13)),L(Get(5)),Op(11),L(Get(0)),L(Push(20224)),Op(7),L(Push(20224)),Op(10),Op(7),If(501),
+        L(Get(13)),L(Push(0)),L(Get(13)),Op(1),Op(7),L(Set(7)),
+        L(Get(13)),L(Get(13)),L(Get(7)),Op(0),Op(7),Call(0),If(500),
+        L(Get(4)),L(Get(7)),Op(11),Call(0),If(446),
+        L(Get(2)),L(Get(4)),Op(0),L(Set(15)),
+        L(Get(15)),L(Push(0)),L(Get(15)),Op(1),Op(7),L(Set(15)),
+        L(Get(15)),If(443),L(Get(13)),L(Get(15)),Op(11),Call(0),If(442),
+        L(Get(0)),L(Push(4096)),Op(8),L(Set(0)),End(None),End(None),
+        L(Get(0)),Return,End(None),
+        L(Get(0)),L(Push(4096)),Op(7),If(499),
+        L(Get(13)),L(Get(2)),Op(1),L(Set(6)),
+        L(Get(13)),L(Get(2)),Op(9),L(Get(6)),Op(9),L(Get(13)),Op(7),L(Set(11)),
+        L(Get(7)),L(Push(1)),Op(5),L(Push(1)),Op(1),L(Get(4)),L(Push(1)),Op(5),L(Push(1)),Op(1),
+        Op(9),L(Get(11)),Op(8),L(Set(11)),
+        L(Get(11)),L(Get(2)),Op(7),If(485),L(Get(0)),L(Push(32768)),Op(8),L(Set(0)),End(None),
+        L(Get(11)),L(Get(2)),Op(8),L(Get(2)),Op(9),If(496),
+        L(Get(0)),L(Push(8192)),Op(8),L(Set(0)),End(None),L(Get(0)),
+        Return,End(None),End(None),End(None),
+    ]
+};
+
 #[cfg(verus_keep_ghost)]
 verus! {
+spec fn shifted_op(p:int,neg:usize) -> Kind {
+    if p == 413 || p == 418 || p == 435 { Kind::Call(neg) }
+    else { SLOTS_SHIFTED@[p-392] }
+}
+
 spec fn ones_op(p:int,neg:usize,used:usize) -> Kind {
     if p == 339 || p == 344 { Kind::Call(neg) }
     else if p == 354 || p == 363 { Kind::Call(used) }
@@ -16233,8 +16263,9 @@ spec fn ones_op(p:int,neg:usize,used:usize) -> Kind {
 
 pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
     &&& slots_early_code(fs,id,neg,used)
-    &&& fs[id as int].code@.len() > 392
+    &&& fs[id as int].code@.len() > 501
     &&& fs[id as int].code@[390].kind == Kind::Return
+    &&& forall |p:int| 392 <= p < 501 ==> (#[trigger] fs[id as int].code@[p]).kind == shifted_op(p,neg)
     &&& forall |p:int| 331 <= p < 390 ==> (#[trigger] fs[id as int].code@[p]).kind == ones_op(p,neg,used)
 }
 }
@@ -16243,11 +16274,11 @@ pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usiz
     ensures ok ==> slots_ones_code(fs@,id,neg,used),
 ))]
 pub fn check_slots_ones(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
-    if !check_slots_early(fs,id,neg,used) || fs[id].code.len() <= 392 { return false; }
+    if !check_slots_early(fs,id,neg,used) || fs[id].code.len() <= 501 { return false; }
     let c = &fs[id].code;
     let mut p = 331usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant 331 <= p <= 390, c.len() > 392, c@ == fs@[id as int].code@,
+        invariant 331 <= p <= 390, c.len() > 501, c@ == fs@[id as int].code@,
             forall |i:int| 331 <= i < p ==> (#[trigger] c@[i]).kind == ones_op(i,neg,used),
         decreases 390-p,
     ))]
@@ -16260,7 +16291,25 @@ pub fn check_slots_ones(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
         if !same_div_op(c[p].kind,op) { return false; }
         p += 1;
     }
-    matches!(c[390].kind,Kind::Return)
+    if !matches!(c[390].kind,Kind::Return) { return false; }
+    p = 392;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 392 <= p <= 501, c.len() > 501, c@ == fs@[id as int].code@,
+            forall |i:int| 392 <= i < p ==> (#[trigger] c@[i]).kind == shifted_op(i,neg),
+        decreases 501-p,
+    ))]
+    while p < 501 {
+        let op = match p {
+            413|418|435 => Kind::Call(neg),
+            _ => SLOTS_SHIFTED[p-392],
+        };
+        if !match op {
+            Kind::Return => matches!(c[p].kind,Kind::Return),
+            _ => same_div_op(c[p].kind,op),
+        } { return false; }
+        p += 1;
+    }
+    true
 }
 
 const TRIAL_START: [Kind;46] = {
@@ -21069,6 +21118,8 @@ impl SlotsLateTrace {
         if trial_seen(a,b,0,slot) && !slot_set(mask,slot) { return; }
         assert(zero_covered(mask,a,b,slot) && b >> 63 == 0) by(bit_vector)
             requires mask == old | late_bits(b),8 <= slot < 16,0 < b < 9223372036854775808u64;
+        assert(b & 0u64.wrapping_sub(b) != 1 ==> slot_set(mask,12)) by(bit_vector)
+            requires mask == old | late_bits(b);
         assert(short_ready(z[322].active.slots,slot));
         self.code.short_return(r,fs,slots,neg,used,slot);
     }
@@ -21545,6 +21596,11 @@ impl SlotsEarlyTrace {
         early_head_sound(s,a,b,low,slot);
         if trial_seen(a,b,0,slot) && !slot_set(sel,slot) { return; }
         early_zero_covered(s,a,b,low,slot);
+        if a != 0 && low != 1 {
+            assert(slot_set(s,12)) by(bit_vector)
+                requires s == early_reach(sel,a,low),a != 0,low != 1;
+            early_head_sound(s,a,b,low,12);
+        }
         assert(short_ready(m,slot));
         self.code.short_return(r,fs,slots,neg,used,slot);
     }
@@ -21702,14 +21758,17 @@ proof fn early_zero_covered(s:u64,a:u64,b:u64,low:u64,slot:u64)
         requires 8 <= slot < 16,b > 0,low == b & 0u64.wrapping_sub(b),low != b;
 }
 
-// Successful instructions after the saturation check. Only a jump
-// to PC 392 leaves a separate obligation about later scans.
+// Successful instructions after the saturation check. A jump to PC
+// 501 leaves a separate obligation about the later scans.
 pub struct SlotsOnesTrace {
     pub code: SumPart,
     pub run: NegCall,
     pub nonzero: NegCall,
     pub wide: UsedCall,
     pub one: UsedCall,
+    pub contiguous: NegCall,
+    pub ordered: NegCall,
+    pub reached: NegCall,
 }
 
 impl SlotsOnesTrace {
@@ -21748,7 +21807,8 @@ impl SlotsOnesTrace {
     #[verifier::opaque]
     pub closed spec fn steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
         let c = self.code;
-        &&& c.at.len() > 392 && self.guard_steps(fs,id,neg)
+        &&& c.at.len() > 501 && self.guard_steps(fs,id,neg)
+        &&& !c.trial_start_taken(346) ==> self.shifted_steps(r,fs,id,neg)
         &&& c.trial_start_taken(346) ==> {
             &&& self.endpoint_steps(fs,id,used,347,self.wide)
             &&& self.endpoint_steps(fs,id,used,356,self.one)
@@ -21758,12 +21818,17 @@ impl SlotsOnesTrace {
 
     proof fn op(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,p:int)
         requires slots_ones_code(fs,id,neg,used),self.code.edge(fs,id,p),
-            self.code.at[p].active.vm.frame.pc == p,331 <= p < 390,
-            p != 339,p != 344,p != 354,p != 363,
-        ensures self.code.executed(fs,id,p,SLOTS_ONES@[p-331]),
+            self.code.at[p].active.vm.frame.pc == p,331 <= p < 390 || 392 <= p < 501,
+            p != 339,p != 344,p != 354,p != 363,p != 413,p != 418,p != 435,
+        ensures self.code.executed(fs,id,p,if p < 390 {SLOTS_ONES@[p-331]} else {SLOTS_SHIFTED@[p-392]}),
     {
-        assert(fs[id as int].code@[p].kind == ones_op(p,neg,used));
-        self.code.execute(fs,id,p,SLOTS_ONES@[p-331]);
+        if p < 390 {
+            assert(fs[id as int].code@[p].kind == ones_op(p,neg,used));
+            self.code.execute(fs,id,p,SLOTS_ONES@[p-331]);
+        } else {
+            assert(fs[id as int].code@[p].kind == shifted_op(p,neg));
+            self.code.execute(fs,id,p,SLOTS_SHIFTED@[p-392]);
+        }
     }
 
     #[verifier::spinoff_prover]
@@ -21842,7 +21907,8 @@ impl SlotsOnesTrace {
     #[verifier::spinoff_prover]
     proof fn flag(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,p:int,mask:u64)
         requires slots_ones_code(fs,id,neg,used),self.flag_steps(fs,id,p),
-            (p == 372 && mask == 1024) || (p == 383 && mask == 256),
+            (p == 372 && mask == 1024) || (p == 383 && mask == 256)
+                || (p == 436 && mask == 4096) || (p == 479 && mask == 32768) || (p == 490 && mask == 8192),
             self.code.at[p].active.vm.frame.pc == p,self.code.at[p].active.slots.len() == 19,
         ensures ({
             let a = self.code.at[p].active;
@@ -21861,7 +21927,11 @@ impl SlotsOnesTrace {
             self.op(fs,id,neg,used,p+2);
             self.op(fs,id,neg,used,p+3);
             self.op(fs,id,neg,used,p+4);
-            assert(SLOTS_ONES@[p+2-331] == Kind::Local(Local::Push(mask)));
+            if p < 390 {
+                assert(SLOTS_ONES@[p+2-331] == Kind::Local(Local::Push(mask)));
+            } else {
+                assert(SLOTS_SHIFTED@[p+2-392] == Kind::Local(Local::Push(mask)));
+            }
             assert(c[p+5].kind == Kind::End(None));
             assert(ext_equal(z[p+5].active.vm.stack,z[p].active.vm.stack.drop_last()));
         }
@@ -21903,8 +21973,8 @@ impl SlotsOnesTrace {
     }
 
     pub closed spec fn remaining(self,r:TrialDispatch,slot:u64) -> bool {
-        let l = self.code.at[392].active.slots;
-        !self.code.trial_start_taken(346) ==> (
+        let l = self.code.at[501].active.slots;
+        !self.code.trial_start_taken(346) && self.scans_more() ==> (
             (trial_seen(l[1].value,l[2].value,0,slot) ==> slot_set(l[0].value,slot)) ==>
             slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot)))
@@ -21935,6 +22005,8 @@ impl SlotsOnesTrace {
             self.finish(r,fs,id,neg,used);
             assert(r.exit.active.vm.stack.last().value == ones_result(l[0].value,l[13].value,l[2].value));
             ones_exact(l[0].value,l[1].value,l[2].value,slot);
+        } else {
+            self.shifted_result(r,fs,id,neg,used,slot);
         }
     }
 }
@@ -21943,9 +22015,520 @@ spec fn short_ready(l:Seq<ReplayWord>,slot:u64) -> bool {
     let a = l[1].value;
     let b = l[2].value;
     &&& b > 0 && l[13].value == a >> 1
+    &&& l[4].value == b & 0u64.wrapping_sub(b)
+    &&& a != 0 && l[4].value != 1 ==> slot_set(l[0].value,12)
     &&& l[5].value == if b >> 63 == 0 { b << 1 } else { u64::MAX }
     &&& trial_seen(a,b,0,slot) ==> slot_set(l[0].value,slot)
     &&& zero_covered(l[0].value,a,b,slot)
+}
+
+// A single run shifted up from bit zero. Borrowing trial ones above c
+// are visible in p itself. Shifting its first one down witnesses every
+// column strictly above low and at or below c.
+spec fn first_one(v:u64) -> u64 { v & 0u64.wrapping_sub(v) }
+
+spec fn shifted_borrows(p:u64,b:u64,c:u64,low:u64) -> u64 {
+    ((c << 1).wrapping_sub(1) ^ (low << 1).wrapping_sub(1))
+        | ((p ^ b ^ p.wrapping_sub(b)) & p)
+}
+
+spec fn shifted_flags(s:u64,b:u64,m:u64) -> u64 {
+    let t = if m & b != 0 {s | 32768u64} else {s};
+    if (m | b) ^ b != 0 {t | 8192u64} else {t}
+}
+
+proof fn shifted_column(p:u64,b:u64,n:u64,j:u64)
+    requires j < 64, p & p.wrapping_add(first_one(p)) == 0,
+        n & n.wrapping_add(first_one(n)) == 0, first_one(n) <= first_one(p),n <= p,
+    ensures ({
+        let w = 1u64 << j;
+        let c = first_one(p);
+        let low = first_one(b);
+        let col = crate::division_proof::trial_column(n,b,j);
+        col == 13 || col == 15 ==> low < w &&
+            (w <= c || col == crate::division_proof::trial_column(p,b,j))
+    }),
+{
+    use crate::division_proof::trial_column;
+    let w = 1u64 << j;
+    let c = first_one(p);
+    let d = first_one(n);
+    let mask = w.wrapping_sub(1);
+    assert(n & w != 0 && c < w ==> p & w != 0 && p & mask <= n & mask) by(bit_vector)
+        requires w == 1u64 << j,mask == w.wrapping_sub(1),j < 64,
+            c == first_one(p),p & p.wrapping_add(c) == 0,
+            d == first_one(n),n & n.wrapping_add(d) == 0,d <= c,n <= p;
+    assert((trial_column(n,b,j) == 13 || trial_column(n,b,j) == 15) ==>
+        first_one(b) < w && (w <= c || trial_column(n,b,j) == trial_column(p,b,j)))
+        by(bit_vector) requires j < 64,w == 1u64 << j,mask == w.wrapping_sub(1),
+            n & w != 0 && c < w ==> p & w != 0 && p & mask <= n & mask;
+}
+
+// The set bit in the lower part of the mask is the lowest one of a
+// shifted prefix. Choose the shift from the two one-hot positions.
+proof fn shifted_witness(a:u64,b:u64,j:u64,slot:u64)
+    requires j < 64, b > 0, (a >> 1) >> 1 < b, ({
+        let p = a >> 1;
+        let w = 1u64 << j;
+        &&& first_one(b) < w <= first_one(p)
+        &&& slot == if b & w != 0 {15u64} else {13u64}
+    }),
+    ensures pair_seen(a,b,slot),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let p = a >> 1;
+    let c = first_one(p);
+    assert(c > 0) by(bit_vector) requires j < 64,1u64 << j <= c;
+    let h = eleven_high(c);
+    let k = h.wrapping_sub(j).wrapping_add(1);
+    assert(1 <= k < 64 && first_one(a >> k) == 1u64 << j) by(bit_vector)
+        requires p == a >> 1,c == first_one(p),c >> h == 1,h < 64,
+            j < 64,1u64 << j <= c,k == h.wrapping_sub(j).wrapping_add(1);
+    let n = a >> k;
+    assert(trial_column(n,b,j) == slot) by(bit_vector)
+        requires j < 64, first_one(n) == 1u64 << j, 0 < b, first_one(b) < 1u64 << j,
+            slot == if b & (1u64 << j) != 0 {15u64} else {13u64};
+    ones_unreduced(a,b,k);
+    assert(trial_column(trial_word(a,b,k),b,j) == slot);
+    assert(trial_seen(a,b,k,slot));
+}
+
+proof fn shifted_cover(p:u64,b:u64,n:u64,j:u64)
+    requires p & p.wrapping_add(first_one(p)) == 0, first_one(b) < first_one(p),
+        n & n.wrapping_add(first_one(n)) == 0, first_one(n) <= first_one(p),n <= p,j < 64,
+    ensures ({
+        let m = shifted_borrows(p,b,first_one(p),first_one(b));
+        let col = crate::division_proof::trial_column(n,b,j);
+        &&& col == 15 ==> m & b != 0
+        &&& col == 13 ==> (m | b) ^ b != 0
+    }),
+{
+    use crate::division_proof::{trial_borrow,trial_column};
+    shifted_column(p,b,n,j);
+    trial_borrow(p,b,j);
+    let col = trial_column(n,b,j);
+    let c = first_one(p);
+    let low = first_one(b);
+    let w = 1u64 << j;
+    let mask = w.wrapping_sub(1);
+    let m = shifted_borrows(p,b,c,low);
+    if col == 13 || col == 15 {
+        assert(m & w != 0) by(bit_vector)
+            requires j < 64,w == 1u64 << j,mask == w.wrapping_sub(1),
+                low < w, m == shifted_borrows(p,b,c,low),
+                w <= c || trial_column(p,b,j) == 13 || trial_column(p,b,j) == 15,
+                ((p ^ b ^ p.wrapping_sub(b)) & w != 0) == (p & mask < b & mask);
+        assert((col == 15 ==> m & b != 0) && (col == 13 ==> (m | b) ^ b != 0))
+            by(bit_vector) requires col == trial_column(n,b,j),w == 1u64 << j,m & w != 0,j < 64;
+    }
+}
+
+proof fn shifted_sound(a:u64,b:u64,slot:u64)
+    requires b > 0,(a >> 1) >> 1 < b,({
+        let p = a >> 1;
+        let m = shifted_borrows(p,b,first_one(p),first_one(b));
+        &&& first_one(b) < first_one(p)
+        &&& slot == 15 && m & b != 0 || slot == 13 && (m | b) ^ b != 0
+    }),
+    ensures pair_seen(a,b,slot),
+{
+    use crate::division_proof::{trial_borrow,trial_word,trial_column};
+    let p = a >> 1;
+    let c = first_one(p);
+    let low = first_one(b);
+    let m = shifted_borrows(p,b,c,low);
+    let bits = if slot == 15 {m & b} else {(m | b) ^ b};
+    let j = eleven_high(bits);
+    let w = 1u64 << j;
+    assert(m & w != 0 && slot == if b & w != 0 {15u64} else {13u64}) by(bit_vector)
+        requires j < 64,bits >> j == 1,w == 1u64 << j,slot == 13 || slot == 15,
+            bits == if slot == 15 {m & b} else {(m | b) ^ b};
+    let band = (c << 1).wrapping_sub(1) ^ (low << 1).wrapping_sub(1);
+    if band & w != 0 {
+        assert(low < w <= c) by(bit_vector)
+            requires j < 64,w == 1u64 << j,c == first_one(p),low == first_one(b),low < c,
+                band == (c << 1).wrapping_sub(1) ^ (low << 1).wrapping_sub(1),band & w != 0;
+        shifted_witness(a,b,j,slot);
+    } else {
+        trial_borrow(p,b,j);
+        let mask = w.wrapping_sub(1);
+        assert(trial_column(p,b,j) == slot) by(bit_vector)
+            requires j < 64,w == 1u64 << j,mask == w.wrapping_sub(1),
+                band == (c << 1).wrapping_sub(1) ^ (low << 1).wrapping_sub(1),
+                band & w == 0,m == shifted_borrows(p,b,c,low),m & w != 0,
+                slot == if b & w != 0 {15u64} else {13u64},
+                ((p ^ b ^ p.wrapping_sub(b)) & w != 0) == (p & mask < b & mask);
+        ones_unreduced(a,b,1);
+        assert(trial_column(trial_word(a,b,1),b,j) == slot);
+        assert(trial_seen(a,b,1,slot));
+    }
+}
+
+proof fn shifted_exact(s:u64,a:u64,b:u64,slot:u64)
+    requires b > 0,8 <= slot < 16,(a >> 1) >> 1 < b,
+        s & 24320u64 == 24320u64,trial_seen(a,b,0,slot) ==> slot_set(s,slot),
+        (a >> 1) & (a >> 1).wrapping_add(first_one(a >> 1)) == 0,
+        first_one(b) < first_one(a >> 1),
+    ensures ({
+        let m = shifted_borrows(a >> 1,b,first_one(a >> 1),first_one(b));
+        slot_set(shifted_flags(s,b,m),slot) == (slot_set(s,slot) || pair_seen(a,b,slot))
+    }),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let p = a >> 1;
+    let m = shifted_borrows(p,b,first_one(p),first_one(b));
+    let extra = slot == 15 && m & b != 0 || slot == 13 && (m | b) ^ b != 0;
+    assert(slot_set(shifted_flags(s,b,m),slot) == (slot_set(s,slot) || extra)
+        && (!slot_set(s,slot) ==> slot == 13 || slot == 15)) by(bit_vector)
+        requires 8 <= slot < 16,s & 24320u64 == 24320u64,
+            extra == (slot == 15 && m & b != 0 || slot == 13 && (m | b) ^ b != 0);
+    if extra {
+        shifted_sound(a,b,slot);
+    }
+    if !slot_set(s,slot) && pair_seen(a,b,slot) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot);
+        assert(1 <= k);
+        ones_unreduced(a,b,k);
+        let j = choose |j:u64| j < 64 && #[trigger] trial_column(trial_word(a,b,k),b,j) == slot;
+        let n = a >> k;
+        assert(n <= p && first_one(n) <= first_one(p) && n & n.wrapping_add(first_one(n)) == 0)
+            by(bit_vector) requires 1 <= k < 64,n == a >> k,p == a >> 1,
+                p & p.wrapping_add(first_one(p)) == 0;
+        shifted_cover(p,b,n,j);
+    }
+}
+
+// At PC 419 a nonzero run cannot start at one: it would already
+// have returned at 390. Hence low >= c forces an even divisor, for
+// which the early and late presets both supply 100. A zero prefix
+// never reaches a nonzero gap.
+proof fn shifted_gap(s:u64,a:u64,b:u64,slot:u64)
+    requires b > 0,8 <= slot < 16,(a >> 1) >> 1 < b,
+        s & 20224u64 == 20224u64,trial_seen(a,b,0,slot) ==> slot_set(s,slot),
+        a != 0 && first_one(b) != 1 ==> slot_set(s,12),
+        a >> 1 != 0 ==> (a >> 1) & (a >> 1).wrapping_add(1) != 0,
+        (a >> 1) & (a >> 1).wrapping_add(first_one(a >> 1)) == 0,
+        first_one(a >> 1) <= first_one(b),
+    ensures ({
+        let gap = first_one(b.wrapping_add(first_one(b)));
+        let out = if gap != 0 && gap <= a >> 1 {s | 4096u64} else {s};
+        slot_set(out,slot) == (slot_set(s,slot) || pair_seen(a,b,slot))
+    }),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let p = a >> 1;
+    let gap = first_one(b.wrapping_add(first_one(b)));
+    assert(p == 0 || slot_set(s,12)) by(bit_vector)
+        requires p == a >> 1,p != 0 ==> p & p.wrapping_add(1) != 0,
+            p & p.wrapping_add(first_one(p)) == 0,first_one(p) <= first_one(b),
+            a != 0 && first_one(b) != 1 ==> slot_set(s,12);
+    assert((gap != 0 && gap <= p ==> s | 4096u64 == s)
+        && (!slot_set(s,slot) ==> slot == 13 || slot == 15 || (slot == 12 && p == 0)))
+        by(bit_vector) requires 8 <= slot < 16,s & 20224u64 == 20224u64,p == 0 || slot_set(s,12);
+    if !slot_set(s,slot) && pair_seen(a,b,slot) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot);
+        assert(1 <= k);
+        ones_unreduced(a,b,k);
+        let j = choose |j:u64| j < 64 && #[trigger] trial_column(trial_word(a,b,k),b,j) == slot;
+        let n = a >> k;
+        assert(n <= p && first_one(n) <= first_one(b) && n & n.wrapping_add(first_one(n)) == 0)
+            by(bit_vector) requires 1 <= k < 64,n == a >> k,p == a >> 1,
+                p & p.wrapping_add(first_one(p)) == 0,first_one(p) <= first_one(b);
+        assert(trial_column(n,b,j) != slot) by(bit_vector)
+            requires j < 64,n <= p,first_one(n) <= first_one(b),n & n.wrapping_add(first_one(n)) == 0,
+                slot == 13 || slot == 15 || (slot == 12 && p == 0);
+    }
+}
+
+impl SlotsOnesTrace {
+    spec fn scans_more(self) -> bool {
+        let c = self.code;
+        !c.trial_start_taken(401) || !c.trial_start_taken(414)
+            || (!c.trial_start_taken(419) && !c.trial_start_taken(449))
+    }
+
+    spec fn gap_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& c.steps(fs,id,420,431) && c.trial_start_if(fs,id,431,443)
+        &&& c.trial_start_taken(431) ==> {
+            &&& c.steps(fs,id,432,435)
+            &&& self.reached.caller == z[435] && self.reached.steps(fs,neg) && self.reached.next == z[436]
+            &&& self.flag_steps(fs,id,436) && string_dispatch(fs,id,z[442],z[443])
+        }
+        &&& string_local(fs,id,z[443],r.exit)
+    }
+
+    spec fn borrow_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize) -> bool {
+        let c = self.code;
+        &&& c.steps(fs,id,450,479) && self.flag_steps(fs,id,479)
+        &&& c.steps(fs,id,485,490) && self.flag_steps(fs,id,490)
+        &&& string_local(fs,id,c.at[496],r.exit)
+    }
+
+    #[verifier::opaque]
+    spec fn shifted_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& c.steps(fs,id,392,401) && c.trial_start_if(fs,id,401,501)
+        &&& c.trial_start_taken(401) ==> {
+            &&& c.steps(fs,id,402,413)
+            &&& self.contiguous.caller == z[413] && self.contiguous.steps(fs,neg) && self.contiguous.next == z[414]
+            &&& c.trial_start_if(fs,id,414,500)
+            &&& c.trial_start_taken(414) ==> {
+                &&& c.steps(fs,id,415,418)
+                &&& self.ordered.caller == z[418] && self.ordered.steps(fs,neg) && self.ordered.next == z[419]
+                &&& c.trial_start_if(fs,id,419,446)
+                &&& if c.trial_start_taken(419) {
+                    self.gap_steps(r,fs,id,neg)
+                } else {
+                    &&& c.steps(fs,id,446,449) && c.trial_start_if(fs,id,449,499)
+                    &&& if c.trial_start_taken(449) { self.borrow_steps(r,fs,id) }
+                        else { string_dispatch(fs,id,z[499],z[500]) }
+                }
+            }
+            &&& self.scans_more() ==> string_dispatch(fs,id,z[500],z[501])
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn shifted_guard(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_ones_code(fs,id,neg,used),self.shifted_steps(r,fs,id,neg),
+            self.code.at[392].active.vm.frame.pc == 392,self.code.at[392].active.slots.len() == 19,
+        ensures ({
+            let c = self.code;
+            let v = c.at[392].active;
+            let l = v.slots;
+            let p = l[13].value;
+            let lo = first_one(p);
+            let pc = if self.scans_more() {501int} else if c.trial_start_taken(419) {420int} else {450int};
+            let w = c.at[pc].active;
+            &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack
+            &&& if self.scans_more() {
+                w.slots == l || w.slots == l.update(7,w.slots[7])
+            } else {
+                &&& w.slots == l.update(7,w.slots[7]) && w.slots[7].value == lo
+                &&& p < l[5].value && l[0].value & 20224u64 == 20224u64
+                &&& p & p.wrapping_add(lo) == 0
+                &&& c.trial_start_taken(419) == (lo <= l[4].value)
+                &&& !c.trial_start_taken(419) ==> slot_set(l[0].value,12)
+            }
+        }),
+    {
+        reveal(SlotsOnesTrace::shifted_steps);
+        let c = self.code;
+        let z = c.at;
+        let s = z[392].active.vm.stack;
+        let l = z[392].active.slots;
+        let p = l[13].value;
+        let d = l[5].value;
+        let seed = l[0].value;
+        let code = fs[id as int].code@;
+        self.op(fs,id,neg,used,392);
+        self.op(fs,id,neg,used,393);
+        self.op(fs,id,neg,used,394);
+        self.op(fs,id,neg,used,395);
+        self.op(fs,id,neg,used,396);
+        self.op(fs,id,neg,used,397);
+        self.op(fs,id,neg,used,398);
+        self.op(fs,id,neg,used,399);
+        self.op(fs,id,neg,used,400);
+        assert(code[401].kind == Kind::If(501));
+        assert(ext_equal(z[401].active.vm.stack.drop_last(),s));
+        if !c.trial_start_taken(401) { return; }
+        assert(p < d && seed & 20224u64 == 20224u64) by(bit_vector)
+            requires ((p < d) as u64 & ((seed & 20224u64 == 20224u64) as u64)) != 0;
+        self.op(fs,id,neg,used,402);
+        self.op(fs,id,neg,used,403);
+        self.op(fs,id,neg,used,404);
+        self.op(fs,id,neg,used,405);
+        self.op(fs,id,neg,used,406);
+        self.op(fs,id,neg,used,407);
+        assert(ext_equal(z[408].active.vm.stack,s));
+        self.op(fs,id,neg,used,408);
+        self.op(fs,id,neg,used,409);
+        self.op(fs,id,neg,used,410);
+        self.op(fs,id,neg,used,411);
+        self.op(fs,id,neg,used,412);
+        self.contiguous.advance(fs,neg);
+        assert(code[414].kind == Kind::If(500));
+        assert(ext_equal(z[414].active.vm.stack.drop_last(),s));
+        if c.trial_start_taken(414) {
+            self.op(fs,id,neg,used,415);
+            self.op(fs,id,neg,used,416);
+            self.op(fs,id,neg,used,417);
+            self.ordered.advance(fs,neg);
+            assert(code[419].kind == Kind::If(446));
+            assert(ext_equal(z[419].active.vm.stack.drop_last(),s));
+            if c.trial_start_taken(419) { return; }
+            self.op(fs,id,neg,used,446);
+            self.op(fs,id,neg,used,447);
+            self.op(fs,id,neg,used,448);
+            assert(code[449].kind == Kind::If(499));
+            assert(ext_equal(z[449].active.vm.stack.drop_last(),s));
+            if c.trial_start_taken(449) {
+                assert(slot_set(seed,12)) by(bit_vector) requires seed & 4096u64 != 0;
+                return;
+            }
+            assert(code[499].kind == Kind::End(None));
+        }
+        assert(code[500].kind == Kind::End(None));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn gap_result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_ones_code(fs,id,neg,used),self.gap_steps(r,fs,id,neg),
+            self.code.at[420].active.vm.frame.pc == 420,self.code.at[420].active.slots.len() == 19,
+        ensures ({
+            let l = self.code.at[420].active.slots;
+            let gap = first_one(l[2].value.wrapping_add(l[4].value));
+            r.exit.active.vm.stack.last().value == if gap != 0 && gap <= l[13].value {
+                l[0].value | 4096u64
+            } else {l[0].value}
+        }),
+    {
+        let z = self.code.at;
+        let s = z[420].active.vm.stack;
+        let code = fs[id as int].code@;
+        self.op(fs,id,neg,used,420);
+        self.op(fs,id,neg,used,421);
+        self.op(fs,id,neg,used,422);
+        self.op(fs,id,neg,used,423);
+        assert(ext_equal(z[424].active.vm.stack,s));
+        self.op(fs,id,neg,used,424);
+        self.op(fs,id,neg,used,425);
+        self.op(fs,id,neg,used,426);
+        self.op(fs,id,neg,used,427);
+        self.op(fs,id,neg,used,428);
+        self.op(fs,id,neg,used,429);
+        self.op(fs,id,neg,used,430);
+        assert(ext_equal(z[431].active.vm.stack.drop_last(),s));
+        assert(code[431].kind == Kind::If(443));
+        if self.code.trial_start_taken(431) {
+            self.op(fs,id,neg,used,432);
+            self.op(fs,id,neg,used,433);
+            self.op(fs,id,neg,used,434);
+            self.reached.advance(fs,neg);
+            assert(ext_equal(z[436].active.vm.stack.drop_last(),s));
+            self.flag(fs,id,neg,used,436,4096);
+            assert(code[442].kind == Kind::End(None));
+        }
+        assert(code[443].kind == Kind::Local(Local::Get(0)));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn borrow_mask(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_ones_code(fs,id,neg,used),self.code.steps(fs,id,450,476),
+            self.code.at[450].active.vm.frame.pc == 450,self.code.at[450].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[450].active;
+            let l = v.slots;
+            let w = self.code.at[476].active;
+            let m = w.slots;
+            &&& w.vm.frame.pc == 476 && w.vm.stack == v.vm.stack
+            &&& m == l.update(6,m[6]).update(11,m[11])
+            &&& m[11].value == shifted_borrows(l[13].value,l[2].value,l[7].value,l[4].value)
+        }),
+    {
+        let z = self.code.at;
+        let s = z[450].active.vm.stack;
+        self.op(fs,id,neg,used,450);
+        self.op(fs,id,neg,used,451);
+        self.op(fs,id,neg,used,452);
+        self.op(fs,id,neg,used,453);
+        assert(ext_equal(z[454].active.vm.stack,s));
+        self.op(fs,id,neg,used,454);
+        self.op(fs,id,neg,used,455);
+        self.op(fs,id,neg,used,456);
+        self.op(fs,id,neg,used,457);
+        self.op(fs,id,neg,used,458);
+        self.op(fs,id,neg,used,459);
+        self.op(fs,id,neg,used,460);
+        self.op(fs,id,neg,used,461);
+        assert(ext_equal(z[462].active.vm.stack,s));
+        self.op(fs,id,neg,used,462);
+        self.op(fs,id,neg,used,463);
+        self.op(fs,id,neg,used,464);
+        self.op(fs,id,neg,used,465);
+        self.op(fs,id,neg,used,466);
+        self.op(fs,id,neg,used,467);
+        self.op(fs,id,neg,used,468);
+        self.op(fs,id,neg,used,469);
+        self.op(fs,id,neg,used,470);
+        self.op(fs,id,neg,used,471);
+        assert(ext_equal(z[472].active.vm.stack.drop_last(),z[467].active.vm.stack));
+        self.op(fs,id,neg,used,472);
+        self.op(fs,id,neg,used,473);
+        self.op(fs,id,neg,used,474);
+        self.op(fs,id,neg,used,475);
+        assert(ext_equal(z[476].active.vm.stack,s));
+        let m = z[476].active.slots;
+        assert(ext_equal(m,z[450].active.slots.update(6,m[6]).update(11,m[11])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn borrow_result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_ones_code(fs,id,neg,used),self.borrow_steps(r,fs,id),
+            self.code.at[450].active.vm.frame.pc == 450,self.code.at[450].active.slots.len() == 19,
+        ensures ({
+            let l = self.code.at[450].active.slots;
+            let m = shifted_borrows(l[13].value,l[2].value,l[7].value,l[4].value);
+            r.exit.active.vm.stack.last().value == shifted_flags(l[0].value,l[2].value,m)
+        }),
+    {
+        let z = self.code.at;
+        let s = z[450].active.vm.stack;
+        self.borrow_mask(fs,id,neg,used);
+        self.op(fs,id,neg,used,476);
+        self.op(fs,id,neg,used,477);
+        self.op(fs,id,neg,used,478);
+        self.flag(fs,id,neg,used,479,32768);
+        assert(ext_equal(z[485].active.vm.stack,s));
+        self.op(fs,id,neg,used,485);
+        self.op(fs,id,neg,used,486);
+        self.op(fs,id,neg,used,487);
+        self.op(fs,id,neg,used,488);
+        self.op(fs,id,neg,used,489);
+        self.flag(fs,id,neg,used,490,8192);
+        assert(ext_equal(z[496].active.vm.stack,s));
+        assert(fs[id as int].code@[496].kind == Kind::Local(Local::Get(0)));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn shifted_result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize,slot:u64)
+        requires slots_ones_code(fs,id,neg,used),self.shifted_steps(r,fs,id,neg),
+            self.code.at[392].active.vm.frame.pc == 392,self.code.at[392].active.slots.len() == 19,
+            !self.code.trial_start_taken(346),self.remaining(r,slot),8 <= slot < 16,
+            ({let l = self.code.at[392].active.slots;
+                short_ready(l,slot) && !ones_guard(l[13].value,l[5].value)}),
+        ensures ({
+            let l = self.code.at[392].active.slots;
+            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+                (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+        }),
+    {
+        self.shifted_guard(r,fs,id,neg,used);
+        reveal(SlotsOnesTrace::shifted_steps);
+        if self.scans_more() { return; }
+        let c = self.code;
+        let l = c.at[392].active.slots;
+        let s = l[0].value;
+        let a = l[1].value;
+        let p = l[13].value;
+        let b = l[2].value;
+        let d = l[5].value;
+        assert(p >> 1 < b) by(bit_vector)
+            requires p < d,d == if b >> 63 == 0 { b << 1 } else {u64::MAX};
+        if c.trial_start_taken(419) {
+            self.gap_result(r,fs,id,neg,used);
+            shifted_gap(s,a,b,slot);
+        } else {
+            assert(s & 24320u64 == 24320u64) by(bit_vector)
+                requires s & 20224u64 == 20224u64,slot_set(s,12);
+            self.borrow_result(r,fs,id,neg,used);
+            shifted_exact(s,a,b,slot);
+        }
+    }
 }
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
