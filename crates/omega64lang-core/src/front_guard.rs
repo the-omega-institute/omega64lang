@@ -14881,6 +14881,7 @@ pub fn check_board_suffix(h:&crate::buffer_rules::ReplayHeap,u:u64) -> bool {
 verus! {
 /// Protect the buffer behind a published reference. When a push would
 /// publish this index for the first time, inspect the referenced text.
+#[verifier::opaque]
 spec fn guard_item(h:&ReplayHeap,u:u64,k:u64,kind:Kind,s:Seq<ReplayWord>,base:usize) -> bool {
     let a = h.words()[u as int]@;
     let src = a[k as int];
@@ -14906,6 +14907,8 @@ pub closed spec fn guard_six(h:&ReplayHeap,u:u64,kind:Kind,s:Seq<ReplayWord>,bas
 ))]
 fn check_publication(h:&crate::buffer_rules::ReplayHeap,u:u64,k:u64,kind:Kind,
     s:&[ReplayWord],base:usize) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(guard_item); }
     let a = &h.buffers()[u as usize];
     if k < a.len() as u64 {
         let src = a[k as usize];
@@ -14951,6 +14954,7 @@ proof fn after_publication(h:ReplayHeap,u:u64,k:u64,bytes:Seq<u8>,e:ColumnEffect
         k < h.words()[u as int]@.len() ==> suffix_item(&h,u,k),
     ensures k < e.next.words()[u as int]@.len() ==> suffix_item(&e.next,u,k),
 {
+    reveal(guard_item);
     let a = h.words()[u as int]@;
     let z = e.next;
     let b = z.words()[u as int]@;
@@ -14982,6 +14986,15 @@ proof fn after_publication(h:ReplayHeap,u:u64,k:u64,bytes:Seq<u8>,e:ColumnEffect
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn select_publication(h:&ReplayHeap,u:u64,k:u64,e:ColumnEffect)
+    requires 16 <= k, div_key(k,true), guard_six(h,u,e.kind,e.stack,e.base),
+    ensures guard_item(h,u,k,e.kind,e.stack,e.base),
+{
+    assert(k == 24 || k == 26 || k == 28 || k == 30 || k == 40 || k == 41);
+}
+
+#[verifier::spinoff_prover]
 proof fn published_item(a:ReplayHeap,bytes:Seq<u8>,t:u64,u:u64,k:u64,log:Seq<ColumnEffect>,n:nat)
     requires a.valid(), 0 < t && t+2 < a.words().len(), t+1 == u,
         a.words()[u as int]@.len() == 16, 16 <= k, div_key(k,true),
@@ -15000,8 +15013,11 @@ proof fn published_item(a:ReplayHeap,bytes:Seq<u8>,t:u64,u:u64,k:u64,log:Seq<Col
         keep_columns(a,bytes,t,log,i);
         assert(e.checked(bytes,t,a.words().len(),h));
         assert(guard_six(&h,u,e.kind,e.stack,e.base));
-        assert(k == 24 || k == 26 || k == 28 || k == 30 || k == 40 || k == 41);
+        select_publication(&h,u,k,e);
+        assert(h.valid() && a.words().len() <= h.words().len());
+        assert(k < h.words()[u as int]@.len() ==> suffix_item(&h,u,k));
         after_publication(h,u,k,bytes,e,t,a.words().len());
+        assert(extended_heap(a,log,n) == e.next);
     }
 }
 
