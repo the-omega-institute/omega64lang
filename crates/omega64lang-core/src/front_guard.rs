@@ -16913,7 +16913,7 @@ impl ClockSelect {
 }
 impl ColumnCall {
     /// For a successful clock_board trace, without assuming the count
-    /// or either guard mask. clock_trials still owes its subtraction mask.
+    /// or either guard mask. Below 28 divisions the mask uses clock_trials.
     #[verifier::spinoff_prover]
     pub proof fn clock_trace(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
         log:Seq<ColumnEffect>,extra:usize,tail:SumSuffix,clock:usize,reader:usize,board:usize,
@@ -16956,6 +16956,8 @@ impl ColumnCall {
             &&& m < 28 ==> q.entered.active.slots[0] == l[0]
                 && q.entered.active.slots[1] == l[1] && q.entered.active.slots[2].value == m
             &&& m >= 28 ==> q.trial_mask() == 65280 && q.trial_cost() == 9
+            &&& m >= 28 ==> forall |slot:u64| 8 <= slot < 16 ==>
+                slot_set(q.trial_mask(),slot) == #[trigger] chain_seen(x,y,slot)
             &&& w.start().active.slots[8].value == sel
             &&& e.words()[dst]@ == h.words()[dst]@ + euclid_text(x,y)
             &&& e.words()[g]@ == h.words()[g]@ + sum_text(n,1,n ^ 1u64 ^ m,64)
@@ -16978,6 +16980,15 @@ impl ColumnCall {
         let b = q.start().active.slots;
         assert(b[0] == l[0] && b[1] == l[1]);
         q.selected(fs,clock,trial,guard,neg);
+        if l[6].value >= 28 {
+            let x = l[0].value;
+            let y = l[1].value;
+            assert forall |slot:u64| 8 <= slot < 16 implies
+                slot_set(q.trial_mask(),slot) == #[trigger] chain_seen(x,y,slot) by {
+                saturated_trials(x,y,slot);
+                full_slot(slot);
+            }
+        }
         let v = w.before_increment();
         let r = v.active.slots;
         assert(r[0] == b[0] && r[1] == b[1] && r[11] == b[11]);
@@ -19280,6 +19291,401 @@ pub proof fn trial_preset_exact(x:u64,y:u64,count:u64,slot:u64)
             preset_four(x,y,slot);
         }
     }
+}
+
+// A smaller aligned prefix borrows into its top column (111).
+// The next prefix is still unreduced and borrows into the next column (101).
+proof fn missing_high_drop(a:u64,b:u64,slot:u64,ha:u64,hb:u64)
+    requires 0 < b <= a, slot == 13 || slot == 15, !pair_seen(a,b,slot),
+        hb <= ha < 64, a >> ha == 1, b >> hb == 1,
+    ensures a >> ((ha-hb) as u64) >= b,
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let d = (ha-hb) as u64;
+    let p = a >> d;
+    if p >= b { return; }
+    assert(d > 0 && p >> hb == 1) by(bit_vector)
+        requires hb <= ha < 64,a >> ha == 1,d == ha.wrapping_sub(hb),p == a >> d,p < b,b <= a;
+    let k = if slot == 15 {d} else {(d-1) as u64};
+    let j = if slot == 15 {hb} else {(hb+1) as u64};
+    let w = a >> k;
+    if slot == 15 {
+        assert(w >> 1 <= w && trial_column(w,b,hb) == 15) by(bit_vector)
+            requires hb < 64,w >> hb == 1,b >> hb == 1,w < b;
+    } else {
+        assert(w >> 1 == p) by(bit_vector)
+            requires 0 < d < 64,k == d.wrapping_sub(1),w == a >> k,p == a >> d;
+        assert(trial_column(w,b,j) == 13) by(bit_vector)
+            requires hb < 63,j == hb.wrapping_add(1),b >> hb == 1,
+                (w >> 1) >> hb == 1,w >> 1 < b;
+    }
+    let h = (w >> 1) as int;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(h,b as int,0,h);
+    assert(((w >> 1) << 1) | (w & 1) == w) by(bit_vector);
+    assert(trial_word(a,b,k) == w);
+    assert(trial_column(trial_word(a,b,k),b,j) == slot);
+    assert(trial_seen(a,b,k,slot));
+    assert(pair_seen(a,b,slot));
+}
+
+use vstd::arithmetic::power2::{pow2,lemma_pow2_adds,lemma_pow2_pos};
+
+// Normalize in mathematical integers. Every nonzero word lands in [U,2U).
+spec fn high_unit() -> int { 9223372036854775808int }
+spec fn high_scale(a:u64,h:u64) -> int {
+    a as int * pow2((63-h) as nat) as int
+}
+
+proof fn high_range(a:u64,h:u64)
+    requires h < 64, a >> h == 1,
+    ensures high_unit() <= high_scale(a,h) < 2*high_unit(), a > 1 ==> h >= 1,
+{
+    let k = (63-h) as nat;
+    vstd::bits::lemma_u64_shr_is_div(a,h);
+    lemma_pow2_pos(h as nat);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a as int,pow2(h as nat) as int);
+    vstd::arithmetic::div_mod::lemma_mod_bound(a as int,pow2(h as nat) as int);
+    lemma_pow2_adds(h as nat,k);
+    lemma_pow2_pos(k);
+    reveal(vstd::arithmetic::power::pow);
+    assert(pow2(63) == 9223372036854775808int) by(compute_only);
+    let m = pow2(h as nat) as int;
+    let l = pow2(k) as int;
+    assert(m*l <= a*l < 2*(m*l)) by(nonlinear_arith) requires m <= a < 2*m, l > 0;
+    if h == 0 { assert(a >> 0u64 == a) by(bit_vector); }
+}
+
+// If a full pair misses 101 or 111, its quotient covers the leading
+// shift. Keep the remainder term as well as the leading contribution.
+proof fn high_step(a:u64,b:u64,ha:u64,hb:u64,slot:u64) -> (hc:u64)
+    requires 0 < b <= a, slot == 13 || slot == 15, !chain_seen(a,b,slot),
+        ha < 64, hb < 64, a >> ha == 1, b >> hb == 1,
+        crate::native_k5::divisions(a,b) >= 2,
+    ensures ({
+        let c = (a%b) as u64;
+        &&& 0 < c < b
+        &&& hc <= hb <= ha
+        &&& c >> hc == 1
+        &&& high_scale(c,hc) <= pow2((ha-hc) as nat) * (high_scale(a,ha)-high_scale(b,hb))
+    }),
+{
+    use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod,lemma_mod_bound};
+    let c = (a%b) as u64;
+    reveal_with_fuel(crate::native_k5::divisions,2);
+    assert(0 < c < b);
+    let hc = eleven_high(c);
+    assert(hc <= hb <= ha) by(bit_vector)
+        requires ha < 64,hb < 64,hc < 64,c < b <= a,a >> ha == 1,b >> hb == 1,c >> hc == 1;
+    missing_high_drop(a,b,slot,ha,hb);
+    let d = (ha-hb) as u64;
+    let m = pow2(d as nat) as int;
+    let q = (a/b) as int;
+    vstd::bits::lemma_u64_shr_is_div(a,d);
+    lemma_pow2_pos(d as nat);
+    lemma_fundamental_div_mod(a as int,m);
+    lemma_mod_bound(a as int,m);
+    lemma_fundamental_div_mod(a as int,b as int);
+    assert(m*b <= a) by(nonlinear_arith)
+        requires b <= a as int/m, m > 0, (a as int/m)*m <= a;
+    assert(q >= m) by(nonlinear_arith)
+        requires b > 0,c < b,m*b <= a,a as int == q*b+c;
+    let r = pow2((63-ha) as nat) as int;
+    let t = pow2((ha-hc) as nat) as int;
+    lemma_pow2_pos((63-ha) as nat);
+    lemma_pow2_pos((ha-hc) as nat);
+    lemma_pow2_adds(d as nat,(63-ha) as nat);
+    lemma_pow2_adds((ha-hc) as nat,(63-ha) as nat);
+    assert(c*r <= a*r - b*(m*r)) by(nonlinear_arith)
+        requires a as int == q*b+c,q >= m,b > 0,r > 0;
+    assert(c*(t*r) <= t*(a*r - b*(m*r))) by(nonlinear_arith)
+        requires c*r <= a*r - b*(m*r),t > 0;
+    hc
+}
+
+// For integer t, (12-t) * 2^t <= 2048 and (6-t) * 2^t <= 32.
+// The second inequality follows from the first at t+6.
+proof fn high_tangent(t:nat)
+    ensures (12-t)*pow2(t) <= 2048,
+    decreases 12-t,
+{
+    if t >= 12 {
+        lemma_pow2_pos(t);
+        vstd::arithmetic::mul::lemma_mul_inequality(12-t,0,pow2(t) as int);
+    } else if t == 11 {
+        reveal(vstd::arithmetic::power::pow);
+        assert(pow2(11) == 2048) by(compute_only);
+    } else {
+        high_tangent(t+1);
+        vstd::arithmetic::power2::lemma_pow2_unfold(t+1);
+        let m = pow2(t) as int;
+        assert((12-t)*m <= (11-t)*(2*m)) by(nonlinear_arith) requires t <= 10,m >= 0;
+    }
+}
+
+// Linear contributions over n nonterminal pairs. Reserve two divisions
+// at the end, so both surviving operands exceed one. With e = ha-hc,
+// the remaining sum of drops is bounded by (ha+hb-2)-e = hb+hc-2.
+// The offset also lets an earlier pair weight this whole suffix.
+proof fn high_linear(a:u64,b:u64,ha:u64,hb:u64,slot:u64,n:nat,offset:nat)
+    requires 0 < b <= a, slot == 13 || slot == 15, !chain_seen(a,b,slot),
+        ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,
+        crate::native_k5::divisions(a,b) >= n+2,
+    ensures 2048*(high_scale(a,ha)-high_unit()) >=
+        pow2(offset)*((12-offset)*n-(ha+hb-2))*high_unit(),
+    decreases n,
+{
+    reveal_with_fuel(crate::native_k5::divisions,2);
+    high_range(a,ha);
+    high_range(b,hb);
+    let z = pow2(offset) as int;
+    lemma_pow2_pos(offset);
+    if n == 0 {
+        if b == 1 { assert(a%1 == 0); }
+        assert(z*((12-offset)*n-(ha+hb-2)) <= 0) by(nonlinear_arith)
+            requires ha >= 1,hb >= 1,z > 0,n == 0;
+        return;
+    }
+    let c = (a%b) as u64;
+    let hc = high_step(a,b,ha,hb,slot);
+    high_range(c,hc);
+    let e = (ha-hc) as nat;
+    let m = pow2(e) as int;
+    let delta = high_scale(a,ha)-high_scale(b,hb);
+    high_tangent(e+offset);
+    lemma_pow2_adds(e,offset);
+    lemma_pow2_pos(e);
+    let w = 12-e-offset;
+    assert(w*(m*z) <= 2048);
+    assert(2048*delta >= z*w*9223372036854775808int) by(nonlinear_arith)
+        requires m > 0, w*(m*z) <= 2048, m*delta >= 9223372036854775808int;
+    high_linear(b,c,hb,hc,slot,(n-1) as nat,offset);
+    assert(z*((12-offset)*n-(ha+hb-2)) ==
+        z*((12-offset)*(n-1)-(hb+hc-2)) + z*w) by(nonlinear_arith)
+        requires w == 12-(ha-hc)-offset;
+}
+
+// In units of U/2048, the n single terms provide 64*(6*n-d).
+// There are (n-1)*(n-2)/2 nonadjacent pairs. Each drop contributes
+// to at most n-2 of them. Here d bounds the sum of all two-step drops.
+spec fn high_bound(n:nat,d:int) -> int {
+    64*(6*n-d) + if n <= 2 { 0int } else { (n-2)*(6*(n-1)-d) }
+}
+
+proof fn high_join(n:nat,d:int,e:nat)
+    requires n > 0, d >= e,
+    ensures high_bound(n,d) == high_bound((n-1) as nat,d-e) +
+        64*(6-e) + if n <= 2 {0int} else {(12-e)*(n-2)-(d-e)},
+{
+    if n > 2 {
+        assert((n-2)*(6*(n-1)-d) == (n-3)*(6*(n-2)-(d-e)) + (12-e)*(n-2)-(d-e))
+            by(nonlinear_arith);
+        if n == 3 { assert((n-3)*(6*(n-2)-(d-e)) == 0) by(nonlinear_arith) requires n == 3; }
+    }
+}
+
+proof fn high_pairs(a:u64,b:u64,ha:u64,hb:u64,slot:u64,n:nat)
+    requires 0 < b <= a, slot == 13 || slot == 15, !chain_seen(a,b,slot),
+        ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,
+        crate::native_k5::divisions(a,b) >= n+2,
+    ensures 2048*(high_scale(a,ha)-high_unit()) >= high_bound(n,ha+hb-2)*high_unit(),
+    decreases n,
+{
+    use crate::native_k5::divisions;
+    reveal_with_fuel(divisions,3);
+    reveal_with_fuel(chain_seen,2);
+    high_range(a,ha);
+    high_range(b,hb);
+    if b == 1 { assert(a%1 == 0); }
+    if n == 0 { return; }
+    let c = (a%b) as u64;
+    let hc = high_step(a,b,ha,hb,slot);
+    high_range(c,hc);
+    assert(divisions(b,c) >= n+1);
+    if c == 1 { assert(b%1 == 0); }
+    assert(c > 1);
+    let e = (ha-hc) as nat;
+    let m = pow2(e) as int;
+    let d = ha+hb-2;
+    let more = if n <= 2 {0int} else {(12-e)*(n-2)-(d-e)};
+    let u = high_unit();
+    let extra = 2048*(high_scale(c,hc)-u);
+    lemma_pow2_pos(e);
+    if n > 2 {
+        let r = (b%c) as u64;
+        let hr = high_step(b,c,hb,hc,slot);
+        high_linear(c,r,hc,hr,slot,(n-2) as nat,e);
+        assert(m*more <= m*((12-e)*(n-2)-(hc+hr-2))) by(nonlinear_arith)
+            requires m > 0, more == (12-e)*(n-2)-(d-e),hc+hr-2 <= d-e;
+    }
+    assert(extra >= m*more*u);
+    high_tangent(e+6);
+    lemma_pow2_adds(e,6);
+    reveal(vstd::arithmetic::power::pow);
+    assert(pow2(6) == 64) by(compute_only);
+    assert((6-e)*(m*64) <= 2048);
+    let delta = high_scale(a,ha)-high_scale(b,hb);
+    assert(2048*delta >= (64*(6-e)+more)*u) by(nonlinear_arith)
+        requires m > 0, u > 0, (6-e)*(m*64) <= 2048,
+            2048*(m*delta-u) >= m*more*u;
+    high_pairs(b,c,hb,hc,slot,(n-1) as nat);
+    high_join(n,d,e);
+}
+
+// Drop the first pair, which may be inverted. Of the remaining 27
+// divisions use 25 for the drop bound and reserve two at the end.
+proof fn saturated_high(x:u64,y:u64,slot:u64)
+    requires crate::native_k5::divisions(x,y) >= 28,slot == 13 || slot == 15,
+    ensures chain_seen(x,y,slot),
+{
+    use crate::native_k5::divisions;
+    if chain_seen(x,y,slot) { return; }
+    reveal_with_fuel(divisions,2);
+    let b = (x%y) as u64;
+    assert(y > b > 0 && divisions(y,b) >= 27);
+    let ha = eleven_high(y);
+    let hb = eleven_high(b);
+    high_range(y,ha);
+    high_pairs(y,b,ha,hb,slot,25);
+    assert(high_bound(25,ha+hb-2) == 64*(150-(ha+hb-2)) + 23*(144-(ha+hb-2)));
+    assert(high_bound(25,ha+hb-2) >= 2124);
+}
+
+// A missing 100 forces every divisor to be odd (use the prefix 1).
+// On odd words, the first unequal low bit orders the final remainder
+// below the divisor. The weights 7,3,1 also pay for a smaller quotient.
+spec fn low_rank(a:u64) -> u64 {
+    (if a & 2 != 0 {7u64} else {0u64})
+        .wrapping_add(if a & 4 != 0 {3u64} else {0u64})
+        .wrapping_add(if a & 8 != 0 {1u64} else {0u64})
+}
+
+proof fn low_odd(a:u64,b:u64)
+    requires a > 0, b > 0, !pair_seen(a,b,12),
+    ensures b & 1 == 1,
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let k = eleven_high(a);
+    if b & 1 != 1 {
+        assert((1u64 >> 1) == 0 && 1u64 & 1 == 1 && trial_column(1,b,0) == 12)
+            by(bit_vector) requires b & 1 != 1;
+        vstd::arithmetic::div_mod::lemma_small_mod(0,b as nat);
+        assert(((0u64 << 1) | 1u64) == 1) by(bit_vector);
+        assert(trial_word(a,b,k) == 1);
+        assert(trial_seen(a,b,k,12));
+        assert(pair_seen(a,b,12));
+    }
+}
+
+proof fn low_order(a:u64,b:u64)
+    requires a > 0,b > 0,a & 1 == 1,!chain_seen(a,b,12),
+        crate::native_k5::divisions(a,b) >= 2,
+    ensures ({
+        let c = (a%b) as u64;
+        &&& 0 < c < b
+        &&& c & 1 == 1 && b & 1 == 1
+        &&& low_rank(c) <= low_rank(b)
+    }),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    reveal_with_fuel(chain_seen,2);
+    reveal_with_fuel(crate::native_k5::divisions,2);
+    let c = (a%b) as u64;
+    assert(c > 0);
+    low_odd(a,b);
+    low_odd(b,c);
+    let t = trial_word(a,b,0);
+    clock_final_exact(0,a,b,false,12);
+    assert(t == c) by(bit_vector)
+        requires t == ((((a>>1u64)%b)<<1u64)|(a&1u64)),
+            c == (if t < b { t } else { t.wrapping_sub(b) }),
+            a & 1 == 1,c & 1 == 1,b & 1 == 1;
+    assert(!trial_seen(a,b,0,12));
+    assert(trial_column(c,b,1) != 12 && trial_column(c,b,2) != 12 && trial_column(c,b,3) != 12);
+    assert(low_rank(c) <= low_rank(b)) by(bit_vector)
+        requires c & 1 == 1, b & 1 == 1,
+            trial_column(c,b,1) != 12, trial_column(c,b,2) != 12, trial_column(c,b,3) != 12;
+}
+
+proof fn low_width(a:u64,b:u64,c:u64,ha:u64,hb:u64)
+    requires 0 < c < b <= a, c == a%b, a & 1 == 1, b & 1 == 1, c & 1 == 1,
+        low_rank(c) <= low_rank(a),ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,
+    ensures ha+low_rank(a) >= hb+low_rank(c)+4,
+{
+    let q = (a/b) as u64;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a as int,b as int);
+    vstd::arithmetic::div_mod::lemma_div_pos_is_pos(a as int,b as int);
+    let t = a as int / b as int;
+    assert(0 < t <= a) by(nonlinear_arith)
+        requires t >= 0, a as int == b*t+c, c < b <= a, c > 0;
+    assert(q > 0 && q*b+c == a) by(nonlinear_arith)
+        requires q == t,t > 0,a as int == b*t+c;
+    let delta = low_rank(a).wrapping_sub(low_rank(c));
+    assert(delta == low_rank(a)-low_rank(c));
+    assert(q.wrapping_mul(b).wrapping_add(c) == a);
+    assert(q >= 2 && (delta < 3 ==> q >= 4) && (delta < 2 ==> q >= 8)
+        && (delta < 1 ==> q >= 16)) by(bit_vector)
+        requires q > 0,q.wrapping_mul(b).wrapping_add(c) == a,
+            a & 1 == 1, b & 1 == 1, c & 1 == 1,
+            delta == low_rank(a).wrapping_sub(low_rank(c));
+    assert(2*b <= a && (delta < 3 ==> 4*b <= a) && (delta < 2 ==> 8*b <= a)
+        && (delta < 1 ==> 16*b <= a)) by(nonlinear_arith)
+        requires q >= 2, q*b+c == a, b > 0, c > 0,(delta < 3 ==> q >= 4),
+            (delta < 2 ==> q >= 8),(delta < 1 ==> q >= 16);
+    assert(delta < 12) by(bit_vector) requires low_rank(a) >= low_rank(c),
+        delta == low_rank(a).wrapping_sub(low_rank(c));
+    assert(ha.wrapping_add(delta) == ha+delta && hb.wrapping_add(4) == hb+4);
+    assert(ha.wrapping_add(delta) >= hb.wrapping_add(4)) by(bit_vector)
+        requires ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,delta < 12,
+            2*(b as u128) <= a, (delta < 3 ==> 4*(b as u128) <= a),
+            (delta < 2 ==> 8*(b as u128) <= a),(delta < 1 ==> 16*(b as u128) <= a);
+}
+
+// Each nonterminal ordered division lowers h(a)+rank(a)+rank(b)
+// by at least four. The initial value is at most 63+11+11.
+proof fn low_descent(a:u64,b:u64,ha:u64)
+    requires 0 < b <= a, a & 1 == 1,low_rank(b) <= low_rank(a),
+        ha < 64,a >> ha == 1,!chain_seen(a,b,12),
+    ensures 4*(crate::native_k5::divisions(a,b)-1) <= ha+low_rank(a)+low_rank(b),
+    decreases b,
+{
+    use crate::native_k5::divisions;
+    if divisions(a,b) < 2 { return; }
+    let c = (a%b) as u64;
+    low_order(a,b);
+    let hb = eleven_high(b);
+    low_width(a,b,c,ha,hb);
+    low_descent(b,c,hb);
+}
+
+proof fn saturated_low(x:u64,y:u64)
+    requires crate::native_k5::divisions(x,y) >= 28,
+    ensures chain_seen(x,y,12),
+{
+    use crate::native_k5::divisions;
+    if chain_seen(x,y,12) { return; }
+    reveal_with_fuel(divisions,3);
+    reveal_with_fuel(chain_seen,2);
+    let a = (x%y) as u64;
+    let b = (y%a) as u64;
+    assert(y > a > b > 0 && divisions(a,b) >= 26);
+    if x == 0 { vstd::arithmetic::div_mod::lemma_small_mod(0,y as nat); }
+    low_odd(x,y);
+    low_order(y,a);
+    let ha = eleven_high(a);
+    low_descent(a,b,ha);
+    assert(low_rank(a) <= 11 && low_rank(b) <= 11) by(bit_vector);
+}
+
+pub proof fn saturated_trials(x:u64,y:u64,slot:u64)
+    requires crate::native_k5::divisions(x,y) >= 28,8 <= slot < 16,
+    ensures chain_seen(x,y,slot),
+{
+    if slot == 12 { saturated_low(x,y); }
+    else if slot == 13 || slot == 15 { saturated_high(x,y,slot); }
+    else if slot == 11 {
+        if trial_start_exception(x,y) { eleven_exception(x,y); }
+        preset_eleven(x,y);
+    } else { preset_four(x,y,slot); }
 }
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.

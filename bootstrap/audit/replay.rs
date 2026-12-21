@@ -1748,6 +1748,24 @@ mod call_regressions {
         }
         for (x,y) in [(0,1<<63),(1,u64::MAX),(203,895),(7,5),(3,5),(22,5),
             (13835058055282163714,9223372036854775809)] { check(&fs,x,y); }
+        // Both orders at the 27/28 boundary. Removing one of the three
+        // hard columns must affect only the full-mask path, never the log.
+        for (x,y,count) in [(514229,317811,27),(196418,317811,27),
+            (832040,514229,28),(317811,514229,28)] {
+            let (n,delta) = check(&fs,x,y);
+            assert_eq!(n,count);
+            let (good,bytes) = run(&fs,x,y,n,delta);
+            assert_eq!(good & 0xff00,0xff00);
+            for bit in [0x1000,0x2000,0x8000] {
+                let old = std::mem::replace(&mut fs[clock].code[57].kind,
+                    Kind::Local(Local::Push(0xff00 ^ bit)));
+                assert!(!checked(&fs));
+                let (bad,unchanged) = run(&fs,x,y,n,delta);
+                assert_eq!(bad ^ good,if n == 28 {bit} else {0});
+                assert_eq!(bytes,unchanged);
+                fs[clock].code[57].kind = old;
+            }
+        }
         for (pc,x,y) in [(57,317811,514229),(81,3,5),(88,22,5)] {
             let (n,delta) = check(&fs,x,y);
             let (good,bytes) = run(&fs,x,y,n,delta);
