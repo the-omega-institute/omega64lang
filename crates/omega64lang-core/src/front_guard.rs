@@ -14885,7 +14885,7 @@ spec fn guard_item(h:&ReplayHeap,u:u64,k:u64,kind:Kind,s:Seq<ReplayWord>,base:us
     let a = h.words()[u as int]@;
     let src = a[k as int];
     let fresh = s.last().value;
-    &&& k < a.len() ==> outside_fields(kind,s,base,src,src+1)
+    &&& k < a.len() ==> outside_fields(kind,s,base,src,(src+1) as nat)
     &&& k == a.len() && kind == Kind::Op(16) && base+2 <= s.len() &&
         s[s.len()-2].value == u ==> {
             &&& u < fresh < h.words().len()
@@ -14975,8 +14975,8 @@ proof fn after_publication(h:ReplayHeap,u:u64,k:u64,bytes:Seq<u8>,e:ColumnEffect
     }
     if k < a.len() {
         let src = a[k as int];
-        assert(outside_fields(e.kind,s,e.base,src,src+1));
-        keep_transition(e.kind,bytes,&h,&z,e.base,s,e.post,e.fuel,e.left,e.out,src,src+1);
+        assert(outside_fields(e.kind,s,e.base,src,(src+1) as nat));
+        keep_transition(e.kind,bytes,&h,&z,e.base,s,e.post,e.fuel,e.left,e.out,src,(src+1) as nat);
         assert(z.words()[src as int] == h.words()[src as int]);
         assert(b[k as int] == src);
     }
