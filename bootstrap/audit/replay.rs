@@ -1416,6 +1416,69 @@ mod call_regressions {
     }
 
     #[test]
+    fn single_bit_divisors_reuse_the_final_trial() {
+        use omega64lang_core::control::Local;
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_slots ");
+        let neg=front_id(&fs,"fn not ");
+        let check=|fs:&[Function]| omega64lang_core::front_guard::check_slots_power(fs,id,neg);
+        assert!(check(&fs),"{:?}",&fs[id].code[103..186]);
+        let run=|fs:&[Function],a:u64,b:u64,seed:u64| {
+            let p=a>>1;
+            let ticks=41 + 7*usize::from(p!=0) + if b==1 {
+                16 + 7*usize::from(a!=u64::MAX)
+            } else {
+                68 + 7*usize::from(b!=2 || a!=u64::MAX)
+                    + 7*usize::from(p>=b) + 7*usize::from(b>>63==0)
+            };
+            let mut got=0;
+            for budget in [ticks,ticks-1] {
+                let mut vm=interpreter(fs,budget);
+                let mut slots=[Word::default();64];
+                slots[..4].copy_from_slice(&[literal(seed),literal(a),literal(b),literal(0)]);
+                let mut stack=vec![literal(42)];
+                let res=vm.function(id,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack);
+                if budget==ticks {
+                    res.unwrap();
+                    assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+                    got=stack[1].value;
+                } else {
+                    let pos=fs[id].code[182].pos;
+                    let err=res.unwrap_err();
+                    assert!(err.contains(&format!("fn {id}, source byte {pos}: tick limit exceeded")),
+                        "{a}/{b} at {budget}: {err}");
+                    assert_eq!(stack,[literal(42)]);
+                }
+                assert_eq!(slots[4].value,b);
+                assert_eq!(vm.stats.ticks,budget);
+            }
+            got
+        };
+        for i in 0..64 {
+            let b=1u64<<i;
+            let twice=b.wrapping_mul(2);
+            for a in [0,1,2,b-1,b,b+1,twice.wrapping_sub(1),twice,twice+1,
+                1<<63,u64::MAX-1,u64::MAX,0xaaaa_aaaa_aaaa_aaaa,0x5555_5555_5555_5555] {
+                let last=scalar_final(a,b,true).1;
+                let all=(1..64).fold(last,|w,k| w|scalar_final(a>>k,b,true).1);
+                for extra in [0,0x8000_0000_0000_8107] {
+                    assert_eq!(run(&fs,a,b,last|extra),all|extra,"{a}/{b}");
+                }
+            }
+        }
+        for (pc,a,b) in [(120,2,1),(130,1,1),(136,2,2),(142,2,2),
+            (157,2,2),(157,1,2),(167,4,2),(177,2,2)] {
+            let seed=scalar_final(a,b,true).1;
+            let good=run(&fs,a,b,seed);
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
+            assert!(!check(&fs));
+            let changed=run(&fs,a,b,seed);
+            if pc==157 && a==2 {assert_eq!(changed,good);} else {assert_ne!(changed,good,"pc {pc}");}
+            fs[id].code[pc].kind=old;
+        }
+    }
+
+    #[test]
     fn three_dispatch_preserves_last_trial_and_rejects_filled_seed() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();

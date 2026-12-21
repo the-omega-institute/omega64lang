@@ -16020,6 +16020,64 @@ pub fn check_slots_run(fs:&[Function],id:usize,neg:usize) -> bool {
     true
 }
 
+const SLOTS_POWER: [Kind;81] = {
+    use Kind::{Local as L,Call,Op,If,End,Else,Return};
+    use Local::{Get,Push,Set};
+    [
+        L(Get(2)),L(Push(0)),L(Get(2)),Op(1),Op(7),L(Set(4)),
+        L(Get(2)),L(Get(4)),Op(10),If(185),
+        L(Get(4)),L(Push(1)),Op(10),If(135),
+        L(Get(13)),If(124),L(Get(0)),L(Push(16640)),Op(8),L(Set(0)),End(None),
+        L(Get(1)),L(Push(u64::MAX)),Op(10),Call(0),If(134),
+        L(Get(0)),L(Push(1536)),Op(8),L(Set(0)),End(None),Else(182),
+        L(Get(0)),L(Push(1024)),Op(8),L(Set(0)),
+        L(Get(13)),If(146),L(Get(0)),L(Push(4096)),Op(8),L(Set(0)),End(None),
+        L(Get(4)),L(Push(2)),Op(10),Call(0),L(Get(1)),L(Push(u64::MAX)),Op(10),Call(0),
+        Op(8),If(161),L(Get(0)),L(Push(256)),Op(8),L(Set(0)),End(None),
+        L(Get(13)),L(Get(4)),Op(11),Call(0),If(171),
+        L(Get(0)),L(Push(16640)),Op(8),L(Set(0)),End(None),
+        L(Get(4)),L(Push(63)),Op(6),Call(0),If(181),
+        L(Get(0)),L(Push(512)),Op(8),L(Set(0)),End(None),
+        End(None),L(Get(0)),Return,
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn slots_power_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& slots_three_code(fs,id,neg) && c.len() > 184
+    &&& forall |p:int| 103 <= p < 184 ==> (#[trigger] c[p]).kind ==
+        (if p == 127 || p == 149 || p == 153 || p == 164 || p == 174 {
+            Kind::Call(neg)
+        } else { SLOTS_POWER@[p-103] })
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> slots_power_code(fs@,id,neg),
+))]
+pub fn check_slots_power(fs:&[Function],id:usize,neg:usize) -> bool {
+    if !check_slots_three(fs,id,neg) { return false; }
+    let c = &fs[id].code;
+    if c.len() <= 184 || !matches!(c[183].kind,Kind::Return) { return false; }
+    let mut p = 103usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 103 <= p <= 183, c.len() > 184, c@ == fs@[id as int].code@,
+            forall |i:int| 103 <= i < p ==> (#[trigger] c@[i]).kind ==
+                (if i == 127 || i == 149 || i == 153 || i == 164 || i == 174 {
+                    Kind::Call(neg)
+                } else { SLOTS_POWER@[i-103] }),
+        decreases 183-p,
+    ))]
+    while p < 183 {
+        let op = if matches!(p,127|149|153|164|174) {Kind::Call(neg)} else {SLOTS_POWER[p-103]};
+        if !same_div_op(c[p].kind,op) { return false; }
+        p += 1;
+    }
+    true
+}
+
 const TRIAL_START: [Kind;46] = {
     use Kind::{Local as L,Op,Call,If,End};
     use Local::{Get,Set,Push};
@@ -18445,6 +18503,293 @@ impl SlotsRun {
         assert(ext_equal(m,l.update(0,m[0])));
         assert(m[0].value == slots_three_run(l[0].value,p));
         slots_three_run_exact(l[0].value,p);
+    }
+}
+
+pub open spec fn slots_power(sel:u64,a:u64,b:u64) -> u64 {
+    let p = a >> 1;
+    let low = b & 0u64.wrapping_sub(b);
+    if low == 1 {
+        let s = if p != 0 { sel | 16640u64 } else { sel };
+        if a != u64::MAX { s | 1536u64 } else { s }
+    } else {
+        let s = sel | 1024u64;
+        let t = if p != 0 { s | 4096u64 } else { s };
+        let u = if low != 2 || a != u64::MAX { t | 256u64 } else { t };
+        let v = if p >= low { u | 16640u64 } else { u };
+        if low >> 63 == 0 { v | 512u64 } else { v }
+    }
+}
+pub open spec fn power_ticks(a:u64,b:u64) -> int {
+    let p = a >> 1;
+    41 + (if p != 0 {7int} else {0int}) + if b == 1 {
+        16 + (if a != u64::MAX {7int} else {0int})
+    } else {
+        68 + (if b != 2 || a != u64::MAX {7int} else {0int})
+            + (if p >= b {7int} else {0int}) + (if b >> 63 == 0 {7int} else {0int})
+    }
+}
+
+pub struct SlotsPower {
+    pub code: SumPart,
+    pub max_one: NegCall,
+    pub two: NegCall,
+    pub max_many: NegCall,
+    pub reaches: NegCall,
+    pub high: NegCall,
+}
+
+impl SlotsPower {
+    pub open spec fn start(self) -> RowPoint { self.code.at[103] }
+    pub open spec fn end(self) -> RowPoint { self.code.at[183] }
+
+    spec fn neg_steps(self,fs:Seq<Function>,neg:usize,i:int,n:NegCall) -> bool {
+        n.caller == self.code.at[i] && n.steps(fs,neg) && n.next == self.code.at[i+1]
+    }
+
+    spec fn or_steps(self,fs:Seq<Function>,id:usize,i:int) -> bool {
+        let x = self.code;
+        &&& x.trial_start_if(fs,id,i,i+6)
+        &&& x.trial_start_taken(i) ==> x.steps(fs,id,i+1,i+5)
+            && string_dispatch(fs,id,x.at[i+5],x.at[i+6])
+    }
+
+    spec fn one_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let x = self.code;
+        &&& x.steps(fs,id,117,118) && self.or_steps(fs,id,118)
+        &&& x.steps(fs,id,124,127) && self.neg_steps(fs,neg,127,self.max_one)
+        &&& self.or_steps(fs,id,128) && string_dispatch(fs,id,x.at[134],x.at[182])
+    }
+
+    spec fn many_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let x = self.code;
+        &&& x.steps(fs,id,135,140) && self.or_steps(fs,id,140)
+        &&& x.steps(fs,id,146,149) && self.neg_steps(fs,neg,149,self.two)
+        &&& x.steps(fs,id,150,153) && self.neg_steps(fs,neg,153,self.max_many)
+        &&& x.steps(fs,id,154,155) && self.or_steps(fs,id,155)
+        &&& x.steps(fs,id,161,164) && self.neg_steps(fs,neg,164,self.reaches)
+        &&& self.or_steps(fs,id,165)
+        &&& x.steps(fs,id,171,174) && self.neg_steps(fs,neg,174,self.high)
+        &&& self.or_steps(fs,id,175) && string_dispatch(fs,id,x.at[181],x.at[182])
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let x = self.code;
+        &&& x.at.len() > 183 && x.steps(fs,id,103,112)
+        &&& string_dispatch(fs,id,x.at[112],x.at[113])
+        &&& x.steps(fs,id,113,116) && x.trial_start_if(fs,id,116,135)
+        &&& if x.trial_start_taken(116) { self.one_steps(fs,id,neg) }
+            else { self.many_steps(fs,id,neg) }
+        &&& string_local(fs,id,x.at[182],x.at[183])
+    }
+
+    proof fn op(self,fs:Seq<Function>,id:usize,neg:usize,i:int)
+        requires slots_power_code(fs,id,neg),103 <= i < 183,
+            i != 127,i != 149,i != 153,i != 164,i != 174,
+            self.code.edge(fs,id,i),self.code.at[i].active.vm.frame.pc == i,
+        ensures self.code.executed(fs,id,i,SLOTS_POWER@[i-103]),
+    {
+        assert(fs[id as int].code@[i].kind == SLOTS_POWER@[i-103]);
+        self.code.execute(fs,id,i,SLOTS_POWER@[i-103]);
+    }
+
+
+    // Each conditional OR consumes the condition and leaves the previous
+    // stack intact. No other local changes, even on a skipped update.
+    #[verifier::spinoff_prover]
+    proof fn flag(self,fs:Seq<Function>,id:usize,neg:usize,i:int,val:u64)
+        requires slots_power_code(fs,id,neg),self.or_steps(fs,id,i),
+            (i == 118 && val == 16640) || (i == 128 && val == 1536)
+            || (i == 140 && val == 4096) || (i == 155 && val == 256)
+            || (i == 165 && val == 16640) || (i == 175 && val == 512),
+            self.code.at[i].active.vm.frame.pc == i,self.code.at[i].active.slots.len() == 19,
+        ensures ({
+            let a = self.code.at[i];
+            let b = self.code.at[i+6];
+            let v = a.active.vm;
+            let w = b.active.vm;
+            let take = v.stack.last().value != 0;
+            let l = a.active.slots;
+            let m = b.active.slots;
+            &&& b.active.id == a.active.id && a.callers == b.callers && a.heaps == b.heaps
+            &&& w.frame.pc == i+6 && w.frame.base == v.frame.base && w.frame.depth == v.frame.depth
+            &&& w.stack == v.stack.drop_last() && w.fuel + (if take {8int} else {1int}) == v.fuel
+            &&& m == l.update(0,m[0]) && m[0].value == if take {l[0].value | val} else {l[0].value}
+        }),
+    {
+        let z = self.code.at;
+        assert(fs[id as int].code@[i].kind == Kind::If((i+6) as usize));
+        if self.code.trial_start_taken(i) {
+            self.op(fs,id,neg,i+1);
+            self.op(fs,id,neg,i+2);
+            self.op(fs,id,neg,i+3);
+            self.op(fs,id,neg,i+4);
+            assert(SLOTS_POWER@[i+1-103] == Kind::Local(Local::Get(0)));
+            assert(SLOTS_POWER@[i+2-103] == Kind::Local(Local::Push(val)));
+            assert(SLOTS_POWER@[i+3-103] == Kind::Op(8));
+            assert(SLOTS_POWER@[i+4-103] == Kind::Local(Local::Set(0)));
+            assert(ext_equal(z[i+5].active.vm.stack,z[i].active.vm.stack.drop_last()));
+            assert(fs[id as int].code@[i+5].kind == Kind::End(None));
+        }
+        let m = z[i+6].active.slots;
+        assert(ext_equal(m,z[i].active.slots.update(0,m[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn one(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_power_code(fs,id,neg), self.one_steps(fs,id,neg),
+            self.code.at[117].active.vm.frame.pc == 117,self.code.at[117].active.slots.len() == 19,
+        ensures ({
+            let a = self.code.at[117];
+            let b = self.code.at[182];
+            let l = a.active.slots;
+            let m = b.active.slots;
+            let p = l[13].value;
+            let s = if p != 0 {l[0].value | 16640u64} else {l[0].value};
+            &&& sum_frame(a,b,182,16 + (if p != 0 {7int} else {0int})
+                + (if l[1].value != u64::MAX {7int} else {0int})) && a.heaps == b.heaps
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == if l[1].value != u64::MAX {s | 1536u64} else {s}
+        }),
+    {
+        let z = self.code.at;
+        let s = z[117].active.vm.stack;
+        self.op(fs,id,neg,117);
+        self.flag(fs,id,neg,118,16640);
+        assert(ext_equal(z[124].active.vm.stack,s));
+        self.op(fs,id,neg,124);
+        self.op(fs,id,neg,125);
+        self.op(fs,id,neg,126);
+        self.max_one.advance(fs,neg);
+        assert(ext_equal(z[127].active.vm.stack.take(s.len() as int),s));
+        self.flag(fs,id,neg,128,1536);
+        assert(ext_equal(z[134].active.vm.stack,s));
+        assert(fs[id as int].code@[134].kind == Kind::Else(182));
+        let m = z[182].active.slots;
+        assert(ext_equal(m,z[117].active.slots.update(0,m[0])));
+    }
+
+
+    #[verifier::spinoff_prover]
+    proof fn many(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_power_code(fs,id,neg),self.many_steps(fs,id,neg),
+            self.code.at[135].active.vm.frame.pc == 135,self.code.at[135].active.slots.len() == 19,
+        ensures ({
+            let a = self.code.at[135];
+            let b = self.code.at[182];
+            let l = a.active.slots;
+            let m = b.active.slots;
+            let p = l[13].value;
+            let low = l[4].value;
+            let v = l[0].value | 1024u64;
+            let t = if p != 0 {v | 4096u64} else {v};
+            let u = if low != 2 || l[1].value != u64::MAX {t | 256u64} else {t};
+            let r = if p >= low {u | 16640u64} else {u};
+            &&& sum_frame(a,b,182,68 + (if p != 0 {7int} else {0int})
+                + (if low != 2 || l[1].value != u64::MAX {7int} else {0int})
+                + (if p >= low {7int} else {0int}) + (if low >> 63 == 0 {7int} else {0int}))
+            &&& a.heaps == b.heaps && m == l.update(0,m[0])
+            &&& m[0].value == if low >> 63 == 0 {r | 512u64} else {r}
+        }),
+    {
+        let z = self.code.at;
+        let s = z[135].active.vm.stack;
+        self.op(fs,id,neg,135);
+        self.op(fs,id,neg,136);
+        self.op(fs,id,neg,137);
+        self.op(fs,id,neg,138);
+        assert(ext_equal(z[139].active.vm.stack,s));
+        self.op(fs,id,neg,139);
+        self.flag(fs,id,neg,140,4096);
+        assert(ext_equal(z[146].active.vm.stack,s));
+        self.op(fs,id,neg,146);
+        self.op(fs,id,neg,147);
+        self.op(fs,id,neg,148);
+        self.two.advance(fs,neg);
+        assert(ext_equal(z[149].active.vm.stack.take(s.len() as int),s));
+        self.op(fs,id,neg,150);
+        self.op(fs,id,neg,151);
+        self.op(fs,id,neg,152);
+        self.max_many.advance(fs,neg);
+        assert(ext_equal(z[153].active.vm.stack.take(s.len() as int+1),z[150].active.vm.stack));
+        self.op(fs,id,neg,154);
+        let x = z[150].active.vm.stack.last().value;
+        let y = z[154].active.vm.stack.last().value;
+        assert((x | y != 0) == (x != 0 || y != 0)) by(bit_vector);
+        self.flag(fs,id,neg,155,256);
+        assert(ext_equal(z[161].active.vm.stack,s));
+        self.op(fs,id,neg,161);
+        self.op(fs,id,neg,162);
+        self.op(fs,id,neg,163);
+        self.reaches.advance(fs,neg);
+        assert(ext_equal(z[164].active.vm.stack.take(s.len() as int),s));
+        self.flag(fs,id,neg,165,16640);
+        assert(ext_equal(z[171].active.vm.stack,s));
+        self.op(fs,id,neg,171);
+        self.op(fs,id,neg,172);
+        self.op(fs,id,neg,173);
+        self.high.advance(fs,neg);
+        assert(ext_equal(z[174].active.vm.stack.take(s.len() as int),s));
+        self.flag(fs,id,neg,175,512);
+        assert(ext_equal(z[181].active.vm.stack,s));
+        assert(fs[id as int].code@[181].kind == Kind::End(None));
+        let m = z[182].active.slots;
+        assert(ext_equal(m,z[135].active.slots.update(0,m[0])));
+    }
+
+
+    #[verifier::spinoff_prover]
+    proof fn advance(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_power_code(fs,id,neg),self.steps(fs,id,neg),
+            self.start().active.vm.frame.pc == 103,self.start().active.slots.len() == 19,
+            ({
+                let l = self.start().active.slots;
+                let b = l[2].value;
+                b > 0 && b == b & 0u64.wrapping_sub(b) && l[13].value == l[1].value >> 1
+            }),
+        ensures ({
+            let a = self.start();
+            let b = self.end();
+            let v = a.active.vm;
+            let w = b.active.vm;
+            let l = a.active.slots;
+            &&& a.active.id == id && b.active.id == id && b.callers == a.callers && b.heaps == a.heaps
+            &&& w.frame.pc == 183 && w.frame.base == v.frame.base && w.frame.depth == v.frame.depth
+            &&& w.stack == v.stack.push(w.stack.last())
+            &&& w.stack.last().value == slots_power(l[0].value,l[1].value,l[2].value)
+            &&& w.fuel + power_ticks(l[1].value,l[2].value) == v.fuel+14
+        }),
+    {
+        reveal(SlotsPower::steps);
+        let z = self.code.at;
+        let l = z[103].active.slots;
+        let s = z[103].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.op(fs,id,neg,103);
+        self.op(fs,id,neg,104);
+        self.op(fs,id,neg,105);
+        self.op(fs,id,neg,106);
+        self.op(fs,id,neg,107);
+        self.op(fs,id,neg,108);
+        assert(z[109].active.slots[4].value == l[2].value);
+        assert(ext_equal(z[109].active.vm.stack,s));
+        self.op(fs,id,neg,109);
+        self.op(fs,id,neg,110);
+        self.op(fs,id,neg,111);
+        assert(c[112].kind == Kind::If(185));
+        assert(ext_equal(z[112].active.vm.stack.drop_last(),s));
+        self.op(fs,id,neg,113);
+        self.op(fs,id,neg,114);
+        self.op(fs,id,neg,115);
+        assert(c[116].kind == Kind::If(135));
+        assert(ext_equal(z[116].active.vm.stack.drop_last(),s));
+        if l[2].value == 1 {
+            self.one(fs,id,neg);
+        } else {
+            self.many(fs,id,neg);
+        }
+        assert(c[182].kind == Kind::Local(Local::Get(0)));
     }
 }
 
