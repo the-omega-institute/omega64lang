@@ -18205,6 +18205,8 @@ impl ClockSelect {
         } else {
             saturated_trials(x,y,slot);
             full_slot(slot);
+            assert(self.trial_mask() == 65280u64);
+            assert(65280u64 & 65280u64 == 65280u64) by(bit_vector);
         }
         trial_key(x,y,self.trial_mask(),l[11].value,slot);
     }

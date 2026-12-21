@@ -2484,7 +2484,7 @@ mod call_regressions {
             assert_eq!((stack.len(),stack[0],vm.stats.ticks),(2,literal(42),6));
             stack[1].value
         };
-        for byte in 0..256 {
+        for byte in 0..256u64 {
             let clean=byte<<8;
             assert_eq!(finish(&fs,clean | !0xff00u64),clean);
         }
