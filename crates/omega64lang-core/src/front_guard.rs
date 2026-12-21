@@ -15450,16 +15450,30 @@ const CLOCK_ZERO: [Kind;192] = {
     ]
 };
 
-// Call(0) selects clock_last. Call(1) selects clock_100, whose body
-// is checked separately at the target of instruction 7.
-const HARD_LAST: [Kind;22] = {
-    use Kind::{Local as L,Op,If,End,Return,Call};
-    use Local::{Get,Push};
+// Call(0) selects clock_last. The other calls bind to the checked
+// clock_100, not and clock_ones bodies at 7, 60 and 116 respectively.
+const HARD_LAST: [Kind;119] = {
+    use Kind::{Local as L,Op,If,Else,End,Return,Loop,Break,Call};
+    use Local::{Get,Push,Set};
     [
         L(Get(0)),L(Push(61184)),Op(10),If(11),L(Get(0)),L(Get(1)),L(Get(2)),
         Call(1),Op(8),Return,End(None),L(Get(0)),L(Push(32512)),Op(10),
         If(22),L(Get(0)),L(Get(1)),L(Get(2)),Call(0),Op(8),Return,
         End(None),
+        L(Get(2)),L(Push(63)),Op(6),If(29),L(Push(18446744073709551615)),L(Set(3)),Else(34),
+        L(Get(2)),L(Push(1)),Op(5),L(Set(3)),End(None),L(Get(2)),L(Push(0)),
+        L(Get(2)),Op(1),Op(7),L(Set(9)),L(Push(1)),L(Get(9)),Op(11),
+        If(49),L(Get(0)),L(Push(4096)),Op(8),L(Set(0)),End(None),L(Get(1)),
+        L(Push(1)),Op(6),L(Set(4)),L(Get(2)),L(Get(9)),Op(0),L(Set(10)),
+        L(Get(2)),L(Get(10)),Op(7),Call(1),If(74),L(Get(4)),L(Get(4)),
+        L(Get(9)),Op(0),Op(7),L(Get(9)),Op(11),If(73),L(Get(0)),
+        Return,End(None),End(None),Loop,L(Get(4)),L(Get(3)),Op(11),
+        If(81),Break(108),End(None),L(Get(4)),L(Get(3)),Op(4),L(Set(5)),
+        L(Get(5)),L(Get(2)),Op(1),L(Set(6)),L(Get(7)),L(Get(5)),L(Get(6)),
+        Op(7),Op(8),L(Set(7)),L(Get(8)),L(Get(5)),L(Get(6)),Op(8),
+        L(Get(6)),Op(9),Op(8),L(Set(8)),L(Get(4)),L(Push(1)),Op(6),
+        L(Set(4)),End(Some(74)),L(Get(4)),L(Get(9)),Op(11),If(119),L(Get(0)),
+        L(Get(2)),L(Get(7)),L(Get(8)),Call(1),Return,End(None),
     ]
 };
 
@@ -15632,6 +15646,9 @@ verus! {
 pub closed spec fn trial_dispatch_code(fs:Seq<Function>,id:usize,slots:usize,hard:usize) -> bool {
     let f = fs[id as int];
     &&& last_code(fs,hard)
+    &&& fs[slots as int].code@.len() > 971
+    &&& fs[hard as int].code@[60].kind == Kind::Call(called_at(fs,id,5))
+    &&& fs[hard as int].code@[116].kind == Kind::Call(accum_id(fs,slots))
     &&& slots < id < fs.len() && hard < id
     &&& fs[slots as int].args == 4 && fs[slots as int].slots >= 4
     &&& fs[hard as int].args == 3 && fs[hard as int].slots >= 3
@@ -15651,7 +15668,13 @@ pub fn check_trial_dispatch(fs:&[Function],id:usize,slots:usize,hard:usize) -> b
         || fs[hard].args != 3 || fs[hard].slots < 3 || !check_last_code(fs,hard)
         || fs[id].args != 3 || fs[id].slots != 14 { return false; }
     let c = &fs[id].code;
-    if c.len() <= 159 { return false; }
+    if c.len() <= 159 || fs[slots].code.len() <= 971 { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(last_code); }
+    let Kind::Call(neg) = c[5].kind else {return false;};
+    let Kind::Call(ones) = fs[slots].code[971].kind else {return false;};
+    if !matches!(fs[hard].code[60].kind,Kind::Call(t) if t == neg)
+        || !matches!(fs[hard].code[116].kind,Kind::Call(t) if t == ones) {return false;}
     let mut p = 138usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant 138 <= p <= 159, c.len() > 159, c@ == fs@[id as int].code@,
@@ -18880,11 +18903,13 @@ proof fn last_trials_sound(a:u64,b:u64,sel:u64,short:bool,slot:u64)
 
 impl TrialDispatch {
     // This condition is established by the first pass and propagated by
-    // read_slot. The child need not scan k=0 again on the short path.
+    // read_slot. The long path gets the five other columns from its
+    // presets, including the four-division exception that never uses 011.
     pub open spec fn prefix_contract(self,slot:u64,count:u64) -> bool {
         let e = self.entered.active.slots;
         let recorded = count < 4 || slot == 12 || slot == 13 || slot == 15;
-        (recorded && trial_seen(e[1].value,e[2].value,0,slot) ==> slot_set(e[0].value,slot))
+        ((if recorded {trial_seen(e[1].value,e[2].value,0,slot)}
+            else {pair_seen(e[1].value,e[2].value,slot)}) ==> slot_set(e[0].value,slot))
             ==> self.covers(slot)
     }
 
@@ -18901,8 +18926,9 @@ impl ProperScan {
         requires 8 <= slot < 16,0 <= i < self.visits.len(),self.outcome(0),
             ({
                 let l = self.visits[i].head.active.slots;
-                (count < 4 || slot == 12 || slot == 13 || slot == 15)
-                    && last_seen(l[0].value,l[1].value,slot) ==> slot_set(l[8].value,slot)
+                (if count < 4 || slot == 12 || slot == 13 || slot == 15 {
+                    last_seen(l[0].value,l[1].value,slot)
+                } else {chain_seen(l[0].value,l[1].value,slot)}) ==> slot_set(l[8].value,slot)
             }),
             forall |j:int| i <= j < self.rounds.len() ==> #[trigger] self.aligned(j,slots,hard,count),
             forall |j:int| i <= j < self.rounds.len() ==> (#[trigger] self.rounds[j]).prefix_contract(slot,count),
@@ -18973,7 +18999,10 @@ impl FinalScan {
                     exists |t:HardLast| #[trigger] t.steps(r,fs,hard)
                 } else if r.entered.active.slots[0].value == 61184 {
                     exists |t:HardZero| #[trigger] t.steps(r,fs,hard)
-                } else { r.prefix_contract(slot,count) }
+                } else {
+                    exists |t:GeneralPrefix| #[trigger] t.steps(r,fs,hard,slots,neg)
+                        && t.remaining(r,slot)
+                }
             },
         ensures ({
             let l = select.start().active.slots;
@@ -19032,7 +19061,27 @@ impl FinalScan {
                     let t = choose |t:HardZero| #[trigger] t.steps(r,fs,hard);
                     assert(r.steps(fs,id,slots,hard));
                     t.covers(r,fs,id,slots,hard,slot);
+                } else {
+                    let t = choose |t:GeneralPrefix| #[trigger] t.steps(r,fs,hard,slots,neg)
+                        && t.remaining(r,slot);
+                    assert(r.steps(fs,id,slots,hard));
+                    if j > 0 {
+                        assert(scan.aligned(j-1,slots,hard,count));
+                    } else if r.start().active.slots[0].value == 0 {
+                        reveal_with_fuel(crate::native_k5::divisions,2);
+                        vstd::arithmetic::div_mod::lemma_small_mod(0,b as nat);
+                        assert(false);
+                    }
+                    t.covers(r,fs,id,slots,hard,neg,used,slot);
                 }
+            }
+            if count >= 4 && slot != 12 && slot != 13 && slot != 15 && chain_seen(x,y,slot) {
+                let exc = trial_start_exception(x,y);
+                assert(slot_set(sel,slot)) by(bit_vector)
+                    requires count >= 4,8 <= slot < 16,slot != 12,slot != 13,slot != 15,
+                        slot == 11 ==> !exc,
+                        sel == if count == 4 && exc {18176u64} else if count > 21 {57088u64}
+                            else if count > 18 {24320u64} else {20224u64};
             }
             scan.read_slot(0,slot,slots,hard,count);
         }
@@ -26074,7 +26123,7 @@ spec fn accum_bits(s:u64,b:u64,kept:u64,changed:u64) -> u64 {
 
 #[verifier::spinoff_prover]
 proof fn accum_trial(s:u64,a:u64,b:u64,k:u64,kept:u64,changed:u64,slot:u64)
-    requires 8 <= slot < 16,b > 0,k < 64,s & 20224u64 == 20224u64,
+    requires 8 <= slot < 16,b > 0,k < 64,s & 20224u64 == 20224u64 || slot == 12 || slot == 13 || slot == 15,
     ensures ({
         let n = crate::division_proof::trial_word(a,b,k);
         let mask = n & n.wrapping_sub(b);
@@ -26103,7 +26152,8 @@ proof fn accum_trial(s:u64,a:u64,b:u64,k:u64,kept:u64,changed:u64,slot:u64)
             y == if only ^ (only & d) != 0 {x | 8192u64} else {x};
     assert(next == clock_final_bits(old,p,b,false));
     assert(slot_set(old,slot) || slot == 12 || slot == 13 || slot == 15) by(bit_vector)
-        requires old == accum_bits(s,b,kept,changed),8 <= slot < 16,s & 20224u64 == 20224u64;
+        requires old == accum_bits(s,b,kept,changed),8 <= slot < 16,
+            s & 20224u64 == 20224u64 || slot == 12 || slot == 13 || slot == 15;
 }
 
 spec fn accum_state(l:Seq<ReplayWord>) -> u64 {
@@ -27611,6 +27661,634 @@ impl SingleScan {
     }
 }
 
+}
+
+#[cfg(verus_keep_ghost)]
+pub use general_prefix::GeneralPrefix;
+
+#[cfg(verus_keep_ghost)]
+mod general_prefix {
+use super::*;
+
+verus! {
+// Only these three columns are collected after the count-based presets.
+spec fn tracked(slot:u64) -> bool {slot == 12 || slot == 13 || slot == 15}
+
+spec fn seeded(s:u64,b:u64) -> u64 {
+    if first_one(b) > 1 {s | 4096u64} else {s}
+}
+
+spec fn run(x:u64,low:u64) -> bool { x & x.wrapping_add(low) < low }
+
+// Bits below low are arbitrary. Above them the prefix is a run of ones.
+// The restoring step removes at most one copy of the aligned divisor.
+#[verifier::spinoff_prover]
+proof fn restore(x:u64,b:u64)
+    requires b > 0,b & b.wrapping_add(first_one(b)) == 0,run(x,first_one(b)),
+    ensures run(crate::division_proof::trial_word(x,b,0),first_one(b)),
+        crate::division_proof::trial_word(x,b,0) & first_one(b).wrapping_sub(1) == x & first_one(b).wrapping_sub(1),
+    decreases x,
+{
+    use crate::division_proof::trial_word;
+    let low = first_one(b);
+    if x == 0 {
+        assert(0u64 >> 0 == 0) by(bit_vector);
+        crate::division_proof::trial_exact(x,b,0);
+        vstd::arithmetic::div_mod::lemma_small_mod(0,(2*b) as nat);
+        return;
+    }
+    let h = x >> 1;
+    assert(h < x && run(h,low)) by(bit_vector)
+        requires x > 0,h == x >> 1,low == first_one(b),run(x,low);
+    restore(h,b);
+    band_remainder(h,b);
+    let prev = trial_word(h,b,0);
+    let r = (h%b) as u64;
+    assert(run(r,low)) by(bit_vector)
+        requires low == first_one(b),run(prev,low),b & b.wrapping_add(low) == 0,
+            (prev as u128) < 2u128 * b as u128,r == if prev < b {prev} else {prev.wrapping_sub(b)};
+    let tail = low.wrapping_sub(1);
+    assert(r & tail == h & tail) by(bit_vector)
+        requires low == first_one(b),tail == low.wrapping_sub(1),prev & tail == h & tail,
+            r == if prev < b {prev} else {prev.wrapping_sub(b)};
+    let t = trial_word(x,b,0);
+    assert(x >> 0u64 == x) by(bit_vector);
+    assert(run(t,low) && t & low.wrapping_sub(1) == x & low.wrapping_sub(1)) by(bit_vector)
+        requires low == first_one(b),run(x,low),h == x >> 1,run(r,low),
+            t == (r << 1) | (x & 1u64),r & low.wrapping_sub(1) == h & low.wrapping_sub(1);
+}
+
+proof fn skip(a:u64,b:u64,s:u64,slot:u64)
+    requires b > 0,b & b.wrapping_add(first_one(b)) == 0,run(a >> 1,first_one(b)),
+        tracked(slot),scan_target(a,b,0,1,slot),
+    ensures slot_set(seeded(s,b),slot),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let k = choose |k:u64| 1 <= k < 64 && 0 <= a >> k && #[trigger] trial_seen(a,b,k,slot);
+    let t = trial_word(a,b,k);
+    let j = choose |j:u64| j < 64 && #[trigger] trial_column(t,b,j) == slot;
+    let x = a >> k;
+    assert(run(x,first_one(b)) && x >> 0u64 == x) by(bit_vector)
+        requires run(a >> 1,first_one(b)),x == a >> k,1 <= k < 64;
+    restore(x,b);
+    band_remainder(x,b);
+    assert(t == trial_word(x,b,0));
+    assert(slot_set(seeded(s,b),slot)) by(bit_vector)
+        requires tracked(slot),j < 64,trial_column(t,b,j) == slot,b > 0,
+            b & b.wrapping_add(first_one(b)) == 0,run(t,first_one(b)),(t as u128) < 2u128 * b as u128;
+}
+
+proof fn small(a:u64,b:u64,k:u64,s:u64,slot:u64)
+    requires b > 0,1 <= k < 64,a >> k < first_one(b),tracked(slot),scan_target(a,b,0,k,slot),
+    ensures slot_set(seeded(s,b),slot),
+{
+    use crate::division_proof::{trial_word,trial_column,trial_exact};
+    let u = choose |u:u64| k <= u < 64 && 0 <= a >> u && #[trigger] trial_seen(a,b,u,slot);
+    let x = a >> u;
+    assert(x < first_one(b) && first_one(b) <= b) by(bit_vector)
+        requires x == a >> u,k <= u < 64,a >> k < first_one(b);
+    trial_exact(a,b,u);
+    vstd::arithmetic::div_mod::lemma_small_mod(x as nat,(2*b) as nat);
+    assert(trial_word(a,b,u) == x);
+    let j = choose |j:u64| j < 64 && #[trigger] trial_column(x,b,j) == slot;
+    assert(slot_set(seeded(s,b),slot)) by(bit_vector)
+        requires tracked(slot),j < 64,trial_column(x,b,j) == slot,x < first_one(b);
+}
+
+pub struct GeneralPrefix {
+    pub code: SumPart,
+    pub neg: NegCall,
+    pub visits: Seq<SumPart>,
+    pub ones: SumPart,
+}
+
+impl SumPart {
+    proof fn general_op(self,fs:Seq<Function>,id:usize,p:int)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),
+            0 <= p < 119,p != 7,p != 18,p != 60,p != 116,
+            self.edge(fs,id,p),self.at[p].active.vm.frame.pc == p,
+        ensures self.executed(fs,id,p,HARD_LAST@[p]),
+    {
+        assert(match HARD_LAST@[p] {Kind::Call(_) => false,_ => true});
+        self.execute(fs,id,p,HARD_LAST@[p]);
+    }
+}
+
+// Successful VM edges for the general branch of clock_hard.
+impl GeneralPrefix {
+    #[verifier::opaque]
+    spec fn init_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& z.len() > 119 && z[0] == r.entered
+        &&& c.steps(fs,id,0,3) && c.trial_start_if(fs,id,3,11) && !c.trial_start_taken(3)
+        &&& c.steps(fs,id,11,14) && c.trial_start_if(fs,id,14,22) && !c.trial_start_taken(14)
+        &&& c.steps(fs,id,22,25) && c.trial_start_if(fs,id,25,29)
+        &&& if c.trial_start_taken(25) {
+            c.steps(fs,id,26,28) && string_dispatch(fs,id,z[28],z[34])
+        } else {
+            c.steps(fs,id,29,33) && string_dispatch(fs,id,z[33],z[34])
+        }
+        &&& c.steps(fs,id,34,43) && c.trial_start_if(fs,id,43,49)
+        &&& c.trial_start_taken(43) ==> c.steps(fs,id,44,48) && string_dispatch(fs,id,z[48],z[49])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn init(self,r:TrialDispatch,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.init_steps(r,fs,id),
+            r.entered.active.vm.frame.pc == 0,r.entered.active.slots.len() == 16,
+        ensures ({
+            let l = r.entered.active.slots;
+            let b = l[2].value;
+            let v = self.code.at[49].active;
+            let m = v.slots;
+            &&& v.vm.frame.pc == 49 && m.len() == 16
+            &&& m[0].value == seeded(l[0].value,b) && m[1] == l[1] && m[2] == l[2]
+            &&& m[3].value == (if b >> 63 == 0 {b << 1} else {u64::MAX})
+            &&& m[7] == l[7] && m[8] == l[8] && m[9].value == first_one(b)
+        }),
+    {
+        reveal(GeneralPrefix::init_steps);
+        let c = self.code;
+        let z = c.at;
+        let code = fs[id as int].code@;
+        c.general_op(fs,id,0);
+        c.general_op(fs,id,1);
+        c.general_op(fs,id,2);
+        assert(code[3].kind == Kind::If(11));
+        c.general_op(fs,id,11);
+        c.general_op(fs,id,12);
+        c.general_op(fs,id,13);
+        assert(code[14].kind == Kind::If(22));
+        c.general_op(fs,id,22);
+        c.general_op(fs,id,23);
+        c.general_op(fs,id,24);
+        assert(code[25].kind == Kind::If(29));
+        if c.trial_start_taken(25) {
+            c.general_op(fs,id,26);
+            c.general_op(fs,id,27);
+            assert(code[28].kind == Kind::Else(34));
+        } else {
+            c.general_op(fs,id,29);
+            c.general_op(fs,id,30);
+            c.general_op(fs,id,31);
+            c.general_op(fs,id,32);
+            assert(code[33].kind == Kind::End(None));
+        }
+        assert(z[34].active.vm.frame.pc == 34);
+        c.general_op(fs,id,34);
+        c.general_op(fs,id,35);
+        c.general_op(fs,id,36);
+        c.general_op(fs,id,37);
+        c.general_op(fs,id,38);
+        c.general_op(fs,id,39);
+        c.general_op(fs,id,40);
+        c.general_op(fs,id,41);
+        c.general_op(fs,id,42);
+        assert(code[43].kind == Kind::If(49));
+        if c.trial_start_taken(43) {
+            c.general_op(fs,id,44);
+            c.general_op(fs,id,45);
+            c.general_op(fs,id,46);
+            c.general_op(fs,id,47);
+            assert(code[48].kind == Kind::End(None));
+        }
+    }
+
+    spec fn early(self) -> bool {
+        self.code.trial_start_taken(61) && self.code.trial_start_taken(69)
+    }
+
+    #[verifier::opaque]
+    spec fn guard_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& z.len() > 119 && c.steps(fs,id,49,60)
+        &&& self.neg.caller == z[60] && self.neg.steps(fs,neg) && self.neg.next == z[61]
+        &&& c.trial_start_if(fs,id,61,74)
+        &&& c.trial_start_taken(61) ==> {
+            &&& c.steps(fs,id,62,69) && c.trial_start_if(fs,id,69,73)
+            &&& if c.trial_start_taken(69) {c.steps(fs,id,70,71) && r.exit == z[71]}
+                else {string_dispatch(fs,id,z[73],z[74])}
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn guard(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),neg_code(fs,neg),
+            self.guard_steps(r,fs,id,neg),self.code.at[49].active.vm.frame.pc == 49,
+            self.code.at[49].active.slots.len() == 16,
+        ensures ({
+            let l = self.code.at[49].active.slots;
+            let b = l[2].value;
+            let low = l[9].value;
+            let v = self.code.at[74].active;
+            &&& self.early() == (b & b.wrapping_add(low) == 0 && run(l[1].value >> 1,low))
+            &&& if self.early() {
+                r.exit.active.vm.stack.last() == l[0] && r.exit.active.vm.frame.pc == 71
+            } else {
+                &&& v.vm.frame.pc == 74 && v.slots == l.update(4,v.slots[4]).update(10,v.slots[10])
+                &&& v.slots[4].value == l[1].value >> 1
+            }
+        }),
+    {
+        reveal(GeneralPrefix::guard_steps);
+        let c = self.code;
+        let z = c.at;
+        let code = fs[id as int].code@;
+        c.general_op(fs,id,49);
+        c.general_op(fs,id,50);
+        c.general_op(fs,id,51);
+        c.general_op(fs,id,52);
+        c.general_op(fs,id,53);
+        c.general_op(fs,id,54);
+        c.general_op(fs,id,55);
+        c.general_op(fs,id,56);
+        c.general_op(fs,id,57);
+        c.general_op(fs,id,58);
+        c.general_op(fs,id,59);
+        self.neg.advance(fs,neg);
+        assert(code[61].kind == Kind::If(74));
+        if c.trial_start_taken(61) {
+            c.general_op(fs,id,62);
+            c.general_op(fs,id,63);
+            c.general_op(fs,id,64);
+            c.general_op(fs,id,65);
+            c.general_op(fs,id,66);
+            c.general_op(fs,id,67);
+            c.general_op(fs,id,68);
+            assert(code[69].kind == Kind::If(73));
+            if c.trial_start_taken(69) {
+                c.general_op(fs,id,70);
+            } else {
+                assert(code[73].kind == Kind::End(None));
+            }
+        }
+        if !self.early() {
+            let l = z[49].active.slots;
+            let m = z[74].active.slots;
+            assert(ext_equal(m,l.update(4,m[4]).update(10,m[10])));
+        }
+    }
+}
+
+spec fn flags(l:Seq<ReplayWord>) -> u64 {
+    accum_bits(l[0].value,l[2].value,l[7].value,l[8].value)
+}
+
+spec fn stable(l:Seq<ReplayWord>,m:Seq<ReplayWord>) -> bool {
+    &&& m.len() == 16 && m[0] == l[0] && m[1] == l[1] && m[2] == l[2]
+    &&& m[3] == l[3] && m[9] == l[9] && m[10] == l[10]
+}
+
+impl SumPart {
+    #[verifier::opaque]
+    spec fn reduce_steps(self,fs:Seq<Function>,id:usize,end:RowPoint,last:bool) -> bool {
+        let z = self.at;
+        &&& z.len() > 107 && string_dispatch(fs,id,z[74],z[75])
+        &&& self.steps(fs,id,75,78) && self.trial_start_if(fs,id,78,81)
+        &&& self.trial_start_taken(78) == last
+        &&& if last {string_dispatch(fs,id,z[79],end)}
+            else {self.steps(fs,id,81,107) && string_dispatch(fs,id,z[107],end)}
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reduce_kept(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),
+            self.steps(fs,id,81,95),self.at[81].active.vm.frame.pc == 81,
+            self.at[81].active.slots.len() == 16,
+        ensures ({
+            let l = self.at[81].active.slots;
+            let m = self.at[95].active.slots;
+            let n = (l[4].value % l[3].value) as u64;
+            let d = n.wrapping_sub(l[2].value);
+            &&& self.at[95].active.vm.frame.pc == 95 && stable(l,m)
+            &&& m[4] == l[4] && m[5].value == n && m[6].value == d
+            &&& m[7].value == l[7].value | (n & d) && m[8] == l[8]
+        }),
+    {
+        let c = self;
+        c.general_op(fs,id,81);
+        c.general_op(fs,id,82);
+        c.general_op(fs,id,83);
+        c.general_op(fs,id,84);
+        c.general_op(fs,id,85);
+        c.general_op(fs,id,86);
+        c.general_op(fs,id,87);
+        c.general_op(fs,id,88);
+        c.general_op(fs,id,89);
+        c.general_op(fs,id,90);
+        c.general_op(fs,id,91);
+        c.general_op(fs,id,92);
+        c.general_op(fs,id,93);
+        c.general_op(fs,id,94);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reduce_changed(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),
+            self.steps(fs,id,95,107),self.at[95].active.vm.frame.pc == 95,
+            self.at[95].active.slots.len() == 16,
+        ensures ({
+            let l = self.at[95].active.slots;
+            let m = self.at[107].active.slots;
+            let n = l[5].value;
+            let d = l[6].value;
+            &&& self.at[107].active.vm.frame.pc == 107 && stable(l,m)
+            &&& m[4].value == l[4].value >> 1 && m[7] == l[7]
+            &&& m[8].value == l[8].value | (n ^ (n & d))
+        }),
+    {
+        let c = self;
+        c.general_op(fs,id,95);
+        c.general_op(fs,id,96);
+        c.general_op(fs,id,97);
+        c.general_op(fs,id,98);
+        c.general_op(fs,id,99);
+        c.general_op(fs,id,100);
+        c.general_op(fs,id,101);
+        c.general_op(fs,id,102);
+        c.general_op(fs,id,103);
+        c.general_op(fs,id,104);
+        c.general_op(fs,id,105);
+        c.general_op(fs,id,106);
+        let n = self.at[95].active.slots[5].value;
+        let d = self.at[95].active.slots[6].value;
+        assert((n | d) ^ d == n ^ (n & d)) by(bit_vector);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reduce_visit(self,fs:Seq<Function>,id:usize,end:RowPoint,last:bool)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),
+            self.reduce_steps(fs,id,end,last),self.at[74].active.vm.frame.pc == 74,
+            self.at[74].active.slots.len() == 16,
+        ensures ({
+            let l = self.at[74].active.slots;
+            let m = end.active.slots;
+            let n = (l[4].value % l[3].value) as u64;
+            let mask = n & n.wrapping_sub(l[2].value);
+            &&& stable(l,m) && last == (l[4].value < l[3].value)
+            &&& if last {end.active.vm.frame.pc == 108 && m == l} else {
+                &&& end.active.vm.frame.pc == 74 && m[4].value == l[4].value >> 1
+                &&& m[7].value == l[7].value | mask && m[8].value == l[8].value | (n ^ mask)
+            }
+        }),
+    {
+        reveal(SumPart::reduce_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        assert(code[74].kind == Kind::Loop);
+        c.general_op(fs,id,75);
+        c.general_op(fs,id,76);
+        c.general_op(fs,id,77);
+        assert(code[78].kind == Kind::If(81));
+        if last {
+            assert(code[79].kind == Kind::Break(108));
+        } else {
+            self.reduce_kept(fs,id);
+            self.reduce_changed(fs,id);
+            assert(code[107].kind == Kind::End(Some(74)));
+        }
+    }
+}
+
+impl GeneralPrefix {
+    #[verifier::opaque]
+    spec fn reduction(self,fs:Seq<Function>,id:usize) -> bool {
+        &&& self.visits.len() > 0 && self.visits[0].at[74] == self.code.at[74]
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> {
+            let last = i+1 == self.visits.len();
+            let end = if last {self.code.at[108]} else {self.visits[i+1].at[74]};
+            (#[trigger] self.visits[i]).reduce_steps(fs,id,end,last)
+        }
+    }
+
+    // The final visit tests the bound without consuming a prefix. Its
+    // index plus one is the first k still to be checked by the suffix.
+    #[verifier::spinoff_prover]
+    proof fn reduce(self,fs:Seq<Function>,id:usize,i:int,slot:u64)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),
+            self.reduction(fs,id),0 <= i < self.visits.len(),i < 63,8 <= slot < 16,
+            ({
+                let v = self.visits[i].at[74].active;
+                let l = v.slots;
+                let b = l[2].value;
+                &&& v.vm.frame.pc == 74 && l.len() == 16 && b > 0
+                &&& l[4].value == l[1].value >> ((i+1) as u64)
+                &&& l[3].value == if b >> 63 == 0 {b << 1} else {u64::MAX}
+            }),
+        ensures ({
+            let l = self.visits[i].at[74].active.slots;
+            let a = l[1].value;
+            let b = l[2].value;
+            let v = self.code.at[108].active;
+            let m = v.slots;
+            let k = self.visits.len() as u64;
+            &&& 1 <= self.visits.len() < 64 && v.vm.frame.pc == 108 && stable(l,m)
+            &&& m[4].value == a >> k && m[4].value < m[3].value
+            &&& (slot_set(flags(m),slot) || (tracked(slot) && scan_target(a,b,0,k,slot)))
+                == (slot_set(flags(l),slot) || (tracked(slot) && scan_target(a,b,0,(i+1) as u64,slot)))
+        }),
+        decreases self.visits.len()-i,
+    {
+        reveal(GeneralPrefix::reduction);
+        let last = i+1 == self.visits.len();
+        let end = if last {self.code.at[108]} else {self.visits[i+1].at[74]};
+        let l = self.visits[i].at[74].active.slots;
+        let a = l[1].value;
+        let b = l[2].value;
+        let twice = l[3].value;
+        let k = (i+1) as u64;
+        self.visits[i].reduce_visit(fs,id,end,last);
+        if last {return;}
+        let m = end.active.slots;
+        assert(k < 63 && (a >> k) >> 1 == a >> ((k+1) as u64)) by(bit_vector)
+            requires k < 64,b > 0,a >> k >= twice,twice == if b >> 63 == 0 {b << 1} else {u64::MAX};
+        if tracked(slot) {
+            scan_trial(a,b,k,twice);
+            accum_trial(l[0].value,a,b,k,l[7].value,l[8].value,slot);
+            scan_next(a,b,k,slot,0);
+            assert(slot_set(flags(m),slot) == (slot_set(flags(l),slot) || trial_seen(a,b,k,slot)));
+        } else {
+            unchanged(l,slot);
+            unchanged(m,slot);
+        }
+        self.reduce(fs,id,i+1,slot);
+    }
+
+    #[verifier::opaque]
+    spec fn exit_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        let t = accum_id(fs,slots);
+        let y = self.ones.at;
+        &&& z.len() > 119 && c.steps(fs,id,108,111) && c.trial_start_if(fs,id,111,119)
+        &&& c.trial_start_taken(111) ==> {
+            &&& c.steps(fs,id,112,116) && z[116].call(fs,y[0]) && y[0].active.id == t
+            &&& self.ones.ones_steps(fs,t) && y[32].active.id == t
+            &&& y[32].callers == y[0].callers && y[32].heaps == y[0].heaps
+            &&& y[32].resume(fs,z[117]) && r.exit == z[117]
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn finish(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),
+            fs[id as int].code@[116].kind == Kind::Call(accum_id(fs,slots)),
+            accum_code(fs,slots,neg),self.exit_steps(r,fs,id,slots),
+            self.code.at[108].active.vm.frame.pc == 108,self.code.at[108].active.slots.len() == 16,
+        ensures ({
+            let l = self.code.at[108].active.slots;
+            let v = self.code.at[119].active;
+            &&& self.code.trial_start_taken(111) == (l[4].value < l[9].value)
+            &&& if self.code.trial_start_taken(111) {
+                r.exit.active.vm.stack.last().value == flags(l) && r.exit.active.vm.frame.pc == 117
+            } else {v.vm.frame.pc == 119 && v.slots == l}
+        }),
+    {
+        reveal(GeneralPrefix::exit_steps);
+        let c = self.code;
+        let z = c.at;
+        let l = z[108].active.slots;
+        let y = self.ones.at;
+        c.general_op(fs,id,108);
+        c.general_op(fs,id,109);
+        c.general_op(fs,id,110);
+        assert(fs[id as int].code@[111].kind == Kind::If(119));
+        if c.trial_start_taken(111) {
+            c.general_op(fs,id,112);
+            c.general_op(fs,id,113);
+            c.general_op(fs,id,114);
+            c.general_op(fs,id,115);
+            let e = y[0].active.slots;
+            assert(e[0] == l[0] && e[1] == l[2] && e[2] == l[7] && e[3] == l[8]);
+            self.ones.ones_result(fs,slots,neg);
+            assert(y[32].callers.last() == z[116].active);
+            assert(z[117].active.vm.stack == y[32].active.vm.stack);
+        }
+    }
+}
+
+proof fn unchanged(l:Seq<ReplayWord>,slot:u64)
+    requires 8 <= slot < 16,!tracked(slot),
+    ensures slot_set(flags(l),slot) == slot_set(l[0].value,slot),
+{
+    let s = l[0].value;
+    let b = l[2].value;
+    let x = l[7].value;
+    let y = l[8].value;
+    assert(slot_set(accum_bits(s,b,x,y),slot) == slot_set(s,slot)) by(bit_vector)
+        requires 8 <= slot < 16,!tracked(slot);
+}
+
+impl GeneralPrefix {
+    #[verifier::opaque]
+    pub closed spec fn steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize) -> bool {
+        &&& self.init_steps(r,fs,id) && self.guard_steps(r,fs,id,neg)
+        &&& !self.early() ==> self.reduction(fs,id) && self.exit_steps(r,fs,id,slots)
+    }
+
+    // Only the still unproved suffix starting at PC 119 is conditional.
+    // Its positions begin after the reductions, with both masks retained.
+    #[verifier::opaque]
+    pub closed spec fn remaining(self,r:TrialDispatch,slot:u64) -> bool {
+        let m = self.code.at[119].active.slots;
+        let k = self.visits.len() as u64;
+        !self.early() && !self.code.trial_start_taken(111) ==>
+            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+                (slot_set(flags(m),slot) || (tracked(slot) && scan_target(m[1].value,m[2].value,0,k,slot)))
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize,slot:u64)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),neg_code(fs,neg),
+            fs[id as int].code@[116].kind == Kind::Call(accum_id(fs,slots)),accum_code(fs,slots,neg),
+            self.steps(r,fs,id,slots,neg),self.remaining(r,slot),8 <= slot < 16,
+            r.entered.active.vm.frame.pc == 0,r.entered.active.slots.len() == 16,
+            r.entered.active.slots[2].value > 0,r.entered.active.slots[7].value == 0,
+            r.entered.active.slots[8].value == 0,
+        ensures ({
+            let l = r.entered.active.slots;
+            let a = l[1].value;
+            let b = l[2].value;
+            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+                (slot_set(seeded(l[0].value,b),slot) || (tracked(slot) && scan_target(a,b,0,1,slot)))
+        }),
+    {
+        reveal(GeneralPrefix::steps);
+        let z = self.code.at;
+        let l = r.entered.active.slots;
+        let a = l[1].value;
+        let b = l[2].value;
+        let s = l[0].value;
+        self.init(r,fs,id);
+        self.guard(r,fs,id,neg);
+        if self.early() {
+            if tracked(slot) && scan_target(a,b,0,1,slot) {skip(a,b,s,slot);}
+            return;
+        }
+        reveal(GeneralPrefix::reduction);
+        let n = z[74].active.slots;
+        assert(n[7].value == 0 && n[8].value == 0);
+        assert(accum_bits(seeded(s,b),b,0,0) == seeded(s,b)) by(bit_vector);
+        assert(flags(n) == seeded(s,b));
+        self.reduce(fs,id,0,slot);
+        self.finish(r,fs,id,slots,neg);
+        let m = z[108].active.slots;
+        let k = self.visits.len() as u64;
+        if self.code.trial_start_taken(111) {
+            if tracked(slot) && scan_target(a,b,0,k,slot) {
+                small(a,b,k,s,slot);
+                assert(slot_set(flags(m),slot)) by {
+                    let x = m[7].value;
+                    let y = m[8].value;
+                    assert(slot_set(accum_bits(seeded(s,b),b,x,y),slot)) by(bit_vector)
+                        requires slot_set(seeded(s,b),slot);
+                }
+            }
+        } else {
+            reveal(GeneralPrefix::remaining);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    pub(super) proof fn covers(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,hard:usize,
+        neg:usize,used:usize,slot:u64)
+        requires trial_dispatch_code(fs,id,slots,hard),r.steps(fs,id,slots,hard),
+            trial_start_code(fs,id,neg),slots_ones_code(fs,slots,neg,used),
+            r.start().active.vm.frame.pc == 138,r.start().active.slots.len() == 14,
+            r.start().active.slots[2].value >= 4,r.start().active.slots[1].value > 0,
+            r.start().active.slots[0].value > 0,
+            self.steps(r,fs,hard,slots,neg),self.remaining(r,slot),8 <= slot < 16,
+        ensures r.prefix_contract(slot,r.start().active.slots[2].value),
+    {
+        r.advance(fs,id,slots,hard);
+        let l = r.entered.active.slots;
+        let a = l[1].value;
+        let b = l[2].value;
+        let s = l[0].value;
+        assert(r.code.at[156].call(fs,r.entered));
+        reveal(last_code);
+        assert(l[7].value == 0 && l[8].value == 0);
+        self.result(r,fs,hard,slots,neg,slot);
+        assert(slot_set(seeded(s,b),slot) == (slot_set(s,slot) || (slot == 12 && b & 1u64 == 0)))
+            by(bit_vector) requires 8 <= slot < 16,b > 0;
+        if slot == 12 && b & 1u64 == 0 {
+            let k = eleven_high(a);
+            assert(slot_set(used_bits(0,1,b,1u64.wrapping_sub(b),8),12) && 1u64 >> 1 == 0)
+                by(bit_vector) requires b & 1u64 == 0;
+            unreduced_prefix(a,b,k,slot);
+        }
+        if pair_seen(a,b,slot) {
+            let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot);
+            if k > 0 {assert(scan_target(a,b,0,1,slot));}
+        } else if scan_target(a,b,0,1,slot) {
+            let k = choose |k:u64| 1 <= k < 64 && 0 <= a >> k && #[trigger] trial_seen(a,b,k,slot);
+            assert(pair_seen(a,b,slot));
+        }
+    }
+}
+}
 }
 
 #[cfg(verus_keep_ghost)]
