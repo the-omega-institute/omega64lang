@@ -28220,7 +28220,7 @@ pub struct HardLast {
 
 impl HardLast {
     #[verifier::opaque]
-    spec fn steps(self,r:TrialDispatch,fs:Seq<Function>,hard:usize) -> bool {
+    pub closed spec fn steps(self,r:TrialDispatch,fs:Seq<Function>,hard:usize) -> bool {
         let c = self.code;
         let z = c.at;
         let id = called_at(fs,hard,18);
