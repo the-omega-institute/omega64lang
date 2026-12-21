@@ -13973,6 +13973,9 @@ impl EuclidRound {
         &&& x.at.len() > 38
         &&& x.steps(fs,id,18,28) && self.writer.steps(fs,word,x.at[28],x.at[29])
         &&& x.steps(fs,id,29,38) && string_dispatch(fs,id,x.at[38],b)
+        &&& crate::procedure::data_effect(x.at[29].active.kind(fs),PRIMITIVES@,
+            x.at[29].active.vm.frame.base,x.at[29].active.vm.stack,x.at[29].active.vm.fuel,
+            x.ready[29].stack,x.ready[29].fuel)
     }
 
     #[verifier::spinoff_prover]
@@ -14046,7 +14049,7 @@ impl EuclidRound {
         self.remainder(fs,id,neg,word);
         self.writer.append(fs,word,v[28],v[29]);
         assert(ext_equal(v[28].active.vm.stack.take(s.len() as int),s));
-        x.execute(fs,id,29,Kind::Op(22));
+        x.clock_op(fs,id,neg,word,29);
         crate::audit_rules::drop_row();
         assert(v[29].active.vm.frame.pc == 29);
         assert(v[29].active.kind(fs) == Kind::Op(22));
@@ -15007,7 +15010,7 @@ impl EuclidPrefix {
 
     #[verifier::spinoff_prover]
     proof fn initialize(self,fs:Seq<Function>,id:usize,neg:usize,word:usize)
-        requires euclid_code(fs,id,neg,word), self.steps(fs,id,neg,word), ({
+        requires euclid_code(fs,id,neg,word), self.steps(fs,id,neg,word),self.start.at.len()>12, ({
             let a = self.start.at[0].active;
             &&& a.vm.frame.pc == 0 && a.slots.len() == 15 && a.slots[1].value != 0
         }),
@@ -15035,6 +15038,12 @@ impl EuclidPrefix {
         x.execute(fs,id,9,Kind::Local(Local::Set(14)));
         x.execute(fs,id,10,Kind::Local(Local::Push(1)));
         x.execute(fs,id,11,Kind::Local(Local::Set(12)));
+        let l = a.active.slots;
+        assert(ext_equal(x.at[8].active.vm.stack,s));
+        assert(ext_equal(x.at[10].active.vm.stack,s));
+        assert(ext_equal(x.at[12].active.vm.stack,s));
+        assert(x.at[12].active.slots == l.update(13,l[0]).update(14,l[1]).update(12,arg(1)));
+        assert(sum_frame(a,x.at[12],12,15));
     }
 
     #[verifier::spinoff_prover]

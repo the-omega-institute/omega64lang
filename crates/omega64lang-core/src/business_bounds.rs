@@ -316,7 +316,7 @@ proof fn decimal_word(word: u64)
 }
 
 // This recurrence counts space plus decimal for every remainder appended by
-// render.o64::clock_steps. It includes the final zero.
+// selectors.o64::clock_board. It includes the final zero.
 pub open spec fn clock_bytes(a: u64, b: u64) -> nat
     decreases b,
 {

@@ -1242,6 +1242,7 @@ mod call_regressions {
             let mut slots = [Word::default();64];
             slots[0] = literal(x);
             slots[1] = literal(y);
+            if stop == 47 { slots[6] = literal(((budget-39)/52) as u64); }
             slots[7] = nodes;
             let start = vm.stats.ticks;
             vm.fuel = budget;
@@ -1253,7 +1254,7 @@ mod call_regressions {
             assert!(err.contains(&format!("fn {id}, source byte {pos}: tick limit exceeded")), "{err}");
             assert_eq!(vm.stats.ticks-start,budget);
             assert_eq!(vm.bytes(other.value).unwrap(),b"unchanged");
-            if stop == 39 { assert_eq!(stack,[literal(42)]); }
+            if matches!(stop,39|47) { assert_eq!(stack,[literal(42)]); }
             (vm.bytes(nodes.value).unwrap(),slots[11].value,slots[12].value,slots[13].value,slots[14].value)
         };
         let check = |x:u64,y:u64| {
@@ -1267,6 +1268,7 @@ mod call_regressions {
             }
             assert!(count <= 92 && text.len()-1 <= 2048);
             let got = run(&fs,x,y,25+52*count,39);
+            assert_eq!(run(&fs,x,y,39+52*count,47),got);
             assert_eq!(got,(text.into_bytes(),count as u64,odd,a,0));
         };
         for (a,b) in [(0,1),(8,8),(22,5),(203,895),(u64::MAX-1,u64::MAX),(u64::MAX,3)] {
