@@ -16193,7 +16193,7 @@ impl ClockFinal {
     }
 
     #[verifier::spinoff_prover]
-    pub proof fn advance(self,fs:Seq<Function>,id:usize,used:usize,slot:u64)
+    proof fn advance(self,fs:Seq<Function>,id:usize,used:usize,slot:u64)
         requires clock_final_code(fs,id,used), self.steps(fs,id,used), slot < 64, ({
             let a = self.start().active;
             &&& a.vm.frame.pc == 52 && a.slots.len() == 14 && a.slots[4].value > 0
