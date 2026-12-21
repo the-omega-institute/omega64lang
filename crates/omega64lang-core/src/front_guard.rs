@@ -28732,6 +28732,63 @@ impl SumPart {
     }
 
     #[verifier::spinoff_prover]
+    proof fn zero_wide_pair(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.steps(fs,id,104,129),
+            self.at[104].active.vm.frame.pc == 104,zero_aligned(self.at[104].active.slots),
+        ensures ({
+            let l = self.at[104].active.slots;
+            let p = l[2].value;
+            let b = l[1].value;
+            let mask = l[5].value;
+            let w = self.at[115].active;
+            &&& w.vm.frame.pc == 115 && w.slots == l && w.vm.stack.len() > 0
+            &&& w.vm.stack.last().value == ((p.wrapping_sub(b) & mask) | (p.wrapping_sub(b << 1) & (mask << 1)))
+        }),
+    {
+        let c = self;
+        c.zero_op(fs,id,104);
+        c.zero_op(fs,id,105);
+        c.zero_op(fs,id,106);
+        c.zero_op(fs,id,107);
+        c.zero_op(fs,id,108);
+        c.zero_op(fs,id,109);
+        c.zero_op(fs,id,110);
+        c.zero_op(fs,id,111);
+        c.zero_op(fs,id,112);
+        c.zero_op(fs,id,113);
+        c.zero_op(fs,id,114);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn zero_wide_test(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.steps(fs,id,104,129),
+            self.at[104].active.vm.frame.pc == 104,zero_aligned(self.at[104].active.slots),
+        ensures ({
+            let l = self.at[104].active.slots;
+            let w = self.at[129].active;
+            &&& w.vm.frame.pc == 129 && w.slots == l
+            &&& self.trial_start_taken(129) == zero_wide(l[2].value,l[1].value)
+        }),
+    {
+        let c = self;
+        c.zero_wide_pair(fs,id);
+        c.zero_op(fs,id,115);
+        c.zero_op(fs,id,116);
+        c.zero_op(fs,id,117);
+        c.zero_op(fs,id,118);
+        c.zero_op(fs,id,119);
+        c.zero_op(fs,id,120);
+        c.zero_op(fs,id,121);
+        c.zero_op(fs,id,122);
+        c.zero_op(fs,id,123);
+        c.zero_op(fs,id,124);
+        c.zero_op(fs,id,125);
+        c.zero_op(fs,id,126);
+        c.zero_op(fs,id,127);
+        c.zero_op(fs,id,128);
+    }
+
+    #[verifier::spinoff_prover]
     proof fn zero_wide_visit(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool)
         requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_wide_steps(fs,id,end,done,hit),
             self.at[97].active.vm.frame.pc == 97,zero_aligned(self.at[97].active.slots),
@@ -28757,34 +28814,8 @@ impl SumPart {
         if done && !hit {
             assert(code[102].kind == Kind::Break(138));
         } else {
-            c.zero_op(fs,id,104);
-            c.zero_op(fs,id,105);
-            c.zero_op(fs,id,106);
-            c.zero_op(fs,id,107);
-            c.zero_op(fs,id,108);
-            c.zero_op(fs,id,109);
-            c.zero_op(fs,id,110);
-            c.zero_op(fs,id,111);
-            c.zero_op(fs,id,112);
-            c.zero_op(fs,id,113);
-            c.zero_op(fs,id,114);
-            c.zero_op(fs,id,115);
-            c.zero_op(fs,id,116);
-            c.zero_op(fs,id,117);
-            c.zero_op(fs,id,118);
-            c.zero_op(fs,id,119);
-            c.zero_op(fs,id,120);
-            c.zero_op(fs,id,121);
-            c.zero_op(fs,id,122);
-            c.zero_op(fs,id,123);
-            c.zero_op(fs,id,124);
-            c.zero_op(fs,id,125);
-            c.zero_op(fs,id,126);
-            c.zero_op(fs,id,127);
-            c.zero_op(fs,id,128);
+            c.zero_wide_test(fs,id);
             assert(code[129].kind == Kind::If(133));
-            let l = c.at[97].active.slots;
-            assert(c.trial_start_taken(129) == zero_wide(l[2].value,l[1].value));
             if done {c.zero_op(fs,id,130);} else {
                 c.zero_op(fs,id,133);
                 c.zero_op(fs,id,134);
