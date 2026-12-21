@@ -1479,6 +1479,60 @@ mod call_regressions {
     }
 
     #[test]
+    fn early_pair_preset_is_a_subset_of_real_trial_columns() {
+        use omega64lang_core::control::Local;
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_slots ");
+        let neg=front_id(&fs,"fn not ");
+        let used=front_id(&fs,"fn div_used ");
+        let check=|fs:&[Function]| omega64lang_core::front_guard::check_slots_early(fs,id,neg,used);
+        assert!(check(&fs));
+        let run=|fs:&[Function],a:u64,b:u64,seed:u64,pos:u64| {
+            let mut vm=interpreter(fs,29240);
+            let mut slots=[Word::default();64];
+            slots[..4].copy_from_slice(&[literal(seed),literal(a),literal(b),literal(pos)]);
+            let mut stack=vec![literal(42)];
+            vm.function(id,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            assert_eq!(slots[4].value,b & b.wrapping_neg());
+            assert_eq!(slots[5].value,b.saturating_mul(2));
+            stack[1].value
+        };
+        // Observe sel before the saturation test, after its original Get(0).
+        let mut prefix=source::parse(COMPILER.as_bytes()).unwrap();
+        prefix[id].code[323].kind=Kind::Return;
+        assert!(!check(&prefix));
+        let top=1u64<<63;
+        for b in [5u64,6,7,9,10,12,24,33,255,257,top-1,top+1,top+2,top+4,u64::MAX-1,u64::MAX] {
+            let low=b & b.wrapping_neg();
+            for a in [0,1,2,low*2-1,low*2,b-1,b,b.wrapping_add(1),top-1,top,top+1,
+                u64::MAX-2,u64::MAX-1,u64::MAX] {
+                let last=scalar_final(a,b,true).1;
+                let all=(1..64).fold(last,|mask,k| mask|scalar_final(a>>k,b,true).1);
+                for pos in 0..2 {
+                    for extra in [0,0x4f00,0xfe00] {
+                        let seed=last|extra;
+                        let first=run(&prefix,a,b,seed,pos);
+                        assert_eq!(first & seed,seed);
+                        assert_eq!(first & !(all|extra),0,"{a}/{b} pos={pos}");
+                        assert_eq!(run(&fs,a,b,seed,pos),all|extra,"{a}/{b} pos={pos}");
+                    }
+                }
+            }
+        }
+        for (pc,a,b,mask) in [(224,1,6,4096),(234,1,6,256),(245,7,6,16384),
+            (260,1,6,1024),(264,1,6,2048),(277,1,6,512),(297,1,12,256)] {
+            let seed=scalar_final(a,b,true).1;
+            let before=run(&fs,a,b,seed,0);
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(mask|32768)));
+            assert!(!check(&fs));
+            assert_eq!(before&32768,0);
+            assert_eq!(run(&fs,a,b,seed,0),before|32768,"pc {pc}");
+            fs[id].code[pc].kind=old;
+        }
+    }
+
+    #[test]
     fn last_short_pair_uses_the_whole_chain_for_the_preset() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();

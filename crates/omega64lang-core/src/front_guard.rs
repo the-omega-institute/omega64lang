@@ -16145,6 +16145,70 @@ pub fn check_slots_late(fs:&[Function],id:usize,neg:usize) -> bool {
         && matches!(c[329].kind,Kind::Return)
 }
 
+const SLOTS_EARLY: [Kind;106] = {
+    use Kind::{Local as L,Call,Op,If,End,Else};
+    use Local::{Get,Push,Set};
+    [
+        L(Get(4)),L(Push(1)),Op(10),Call(0),If(239),
+        L(Get(1)),If(228),L(Get(0)),L(Push(4096)),Op(8),L(Set(0)),End(None),
+        L(Get(13)),L(Push(9223372036854775807)),Op(10),Call(0),If(238),
+        L(Get(0)),L(Push(256)),Op(8),L(Set(0)),End(None),End(None),
+        L(Get(13)),L(Get(4)),Op(11),Call(0),If(249),
+        L(Get(0)),L(Push(16384)),Op(8),L(Set(0)),End(None),
+        L(Get(1)),L(Push(63)),Op(6),Call(0),
+        L(Get(4)),L(Push(1)),Op(10),Call(0),Op(8),If(303),
+        L(Get(0)),L(Push(1024)),Op(8),L(Set(0)),
+        L(Get(0)),L(Push(2048)),Op(8),L(Set(0)),
+        L(Get(2)),L(Get(2)),L(Push(1)),Op(1),Op(8),L(Push(u64::MAX)),Op(10),Call(0),If(281),
+        L(Get(0)),L(Push(512)),Op(8),L(Set(0)),End(None),
+        L(Get(4)),L(Push(2)),Op(11),Call(0),If(302),
+        L(Get(4)),L(Push(2)),Op(10),Call(0),L(Get(1)),L(Push(63)),Op(6),Call(0),Op(8),If(301),
+        L(Get(0)),L(Push(256)),Op(8),L(Set(0)),End(None),End(None),Else(321),
+        L(Get(0)),L(Push(20224)),Op(7),L(Push(20224)),Op(10),Call(0),If(320),
+        L(Get(0)),L(Push(1)),L(Get(2)),L(Push(1)),L(Get(2)),Op(1),L(Push(8)),Call(0),
+        L(Set(0)),End(None),End(None),End(None),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn early_op(p:int,neg:usize,used:usize) -> Kind {
+    if p == 219 || p == 231 || p == 242 || p == 252 || p == 256
+        || p == 274 || p == 284 || p == 289 || p == 293 || p == 308 { Kind::Call(neg) }
+    else if p == 317 { Kind::Call(used) }
+    else { SLOTS_EARLY@[p-216] }
+}
+
+pub closed spec fn slots_early_code(fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
+    &&& slots_late_code(fs,id,neg) && used_code(fs,used)
+    &&& forall |p:int| 216 <= p < 322 ==> (#[trigger] fs[id as int].code@[p]).kind == early_op(p,neg,used)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> slots_early_code(fs@,id,neg,used),
+))]
+pub fn check_slots_early(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
+    if !check_slots_late(fs,id,neg) || !check_div_used(fs,used) { return false; }
+    let c = &fs[id].code;
+    let mut p = 216usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 216 <= p <= 322, c.len() > 329, c@ == fs@[id as int].code@,
+            forall |i:int| 216 <= i < p ==> (#[trigger] c@[i]).kind == early_op(i,neg,used),
+        decreases 322-p,
+    ))]
+    while p < 322 {
+        let op = match p {
+            219|231|242|252|256|274|284|289|293|308 => Kind::Call(neg),
+            317 => Kind::Call(used),
+            _ => SLOTS_EARLY[p-216],
+        };
+        if !same_div_op(c[p].kind,op) { return false; }
+        p += 1;
+    }
+    true
+}
+
 const TRIAL_START: [Kind;46] = {
     use Kind::{Local as L,Op,Call,If,End};
     use Local::{Get,Set,Push};
@@ -18076,7 +18140,7 @@ impl FinalScan {
             if self.returns {self.exit == select.exit} else {
                 scan.steps(fs,id,neg,slots,hard) && scan.start() == self.exit && scan.exit == select.exit
             },
-            slots_run_code(fs,slots,neg),slots_late_code(fs,slots,neg),
+            slots_run_code(fs,slots,neg),slots_early_code(fs,slots,neg,used),
             !self.returns ==> forall |j:int| 0 <= j < scan.rounds.len() ==> {
                 let r = #[trigger] scan.rounds[j];
                 let count = select.start().active.slots[11].value;
@@ -18086,7 +18150,10 @@ impl FinalScan {
                 } else if count < 4 && b == b & 0u64.wrapping_sub(b) {
                     exists |t:SlotsPowerTrace| #[trigger] t.steps(r,fs,slots,neg)
                 } else if r.late(count,j) {
-                    exists |t:SlotsLateTrace| #[trigger] t.steps(r,fs,slots,neg) && t.remaining(r,slot)
+                    exists |t:SlotsLateTrace| #[trigger] t.steps(r,fs,slots,neg) && t.code.short_remaining(r,slot)
+                } else if count < 4 {
+                    exists |t:SlotsEarlyTrace| #[trigger] t.steps(r,fs,slots,neg,used)
+                        && t.code.short_remaining(r,slot)
                 } else { r.prefix_contract(slot,count) }
             },
         ensures ({
@@ -18131,6 +18198,13 @@ impl FinalScan {
                     r.power(fs,id,slots,hard,neg,trace,slot);
                 } else if r.late(count,j) {
                     assert(scan.rounds.len() == 3 && j == 2);
+                } else if count < 4 {
+                    let t = choose |t:SlotsEarlyTrace| #[trigger] t.steps(r,fs,slots,neg,used)
+                        && t.code.short_remaining(r,slot);
+                    assert(scan.rounds.len() <= count);
+                    assert(r.entered.active.slots[3].value < 2);
+                    assert(r.steps(fs,id,slots,hard));
+                    t.result(r,fs,id,slots,neg,hard,used,slot);
                 }
             }
             scan.read_slot(0,slot,slots,hard,count);
@@ -20617,6 +20691,142 @@ proof fn late_preset(x:u64,y:u64,a:u64,b:u64,slot:u64)
     }
 }
 
+
+// Early pairs may add columns from three different prefixes. The tests
+// below have the same order as the writes to sel at PCs 223 through 318.
+pub open spec fn early_parity(sel:u64,a:u64,low:u64) -> u64 {
+    if low == 1 { sel } else {
+        let s = if a != 0 {sel | 4096u64} else {sel};
+        if a >> 1 != 9223372036854775807u64 {s | 256u64} else {s}
+    }
+}
+
+pub open spec fn early_reach(sel:u64,a:u64,low:u64) -> u64 {
+    let s = early_parity(sel,a,low);
+    if a >> 1 >= low { s | 16384u64 } else {s}
+}
+
+pub open spec fn early_head(s:u64,a:u64,b:u64,low:u64) -> u64 {
+    if a >> 63 == 0 || low != 1 {
+        let t = (s | 1024u64) | 2048u64;
+        let u = if b | b.wrapping_sub(1) != u64::MAX {t | 512u64} else {t};
+        if low >= 2 && (low != 2 || a >> 63 == 0) {u | 256u64} else {u}
+    } else if s & 20224u64 != 20224u64 {
+        used_bits(s,1,b,1u64.wrapping_sub(b),8)
+    } else {s}
+}
+
+proof fn even_prefix(a:u64,b:u64)
+    requires b > 0,b & 1u64 == 0,a >> 1 != 9223372036854775807u64,
+    ensures pair_seen(a,b,8),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let zeros = (a ^ u64::MAX) & 0xfffffffffffffffeu64;
+    assert(zeros > 0) by(bit_vector)
+        requires zeros == (a ^ u64::MAX) & 0xfffffffffffffffeu64,a >> 1 != 9223372036854775807u64;
+    let k = eleven_high(zeros);
+    assert(a >> k & 1u64 == 0) by(bit_vector)
+        requires k < 64, zeros >> k == 1, zeros == (a ^ u64::MAX) & 0xfffffffffffffffeu64;
+    let q = (((a >> k) >> 1) % b) as u64;
+    assert(trial_column((q << 1u64) | ((a >> k) & 1u64),b,0) == 8) by(bit_vector)
+        requires b & 1u64 == 0, a >> k & 1u64 == 0;
+    assert(trial_column(trial_word(a,b,k),b,0) == 8);
+    assert(trial_seen(a,b,k,8));
+}
+
+proof fn early_reach_sound(sel:u64,a:u64,b:u64,low:u64,slot:u64)
+    requires b > 0, low == b & 0u64.wrapping_sub(b), 8 <= slot < 16,
+    ensures slot_set(sel,slot) ==> slot_set(early_reach(sel,a,low),slot),
+        slot_set(early_reach(sel,a,low),slot) ==> slot_set(sel,slot) || pair_seen(a,b,slot),
+{
+    let s = early_reach(sel,a,low);
+    assert(0 < low <= b && (slot_set(sel,slot) ==> slot_set(s,slot))
+        && (slot_set(s,slot) && !slot_set(sel,slot) ==>
+            (slot == 12 && a != 0 && b & 1u64 == 0)
+            || (slot == 8 && a >> 1 != 9223372036854775807u64 && b & 1u64 == 0)
+            || (slot == 14 && a >> 1 >= low))) by(bit_vector)
+        requires s == early_reach(sel,a,low),b > 0,low == b & 0u64.wrapping_sub(b),8 <= slot < 16;
+    if slot_set(s,slot) && !slot_set(sel,slot) {
+        if slot == 8 {
+            even_prefix(a,b);
+        } else if slot == 12 {
+            let k = eleven_high(a);
+            assert(slot_set(used_bits(0,1,b,1u64.wrapping_sub(b),8),12) && 1u64 >> 1 == 0)
+                by(bit_vector) requires b & 1u64 == 0;
+            unreduced_prefix(a,b,k,slot);
+        } else {
+            assert(a >= low) by(bit_vector) requires a >> 1 >= low;
+            let k = reaching_prefix(a,low);
+            let w = a >> k;
+            assert(slot_set(used_bits(0,w,b,w.wrapping_sub(b),8),14)) by(bit_vector)
+                requires low == b & 0u64.wrapping_sub(b), low <= w, w >> 1 < low;
+            unreduced_prefix(a,b,k,slot);
+        }
+    }
+}
+
+proof fn early_head_sound(s:u64,a:u64,b:u64,low:u64,slot:u64)
+    requires b > 0, low == b & 0u64.wrapping_sub(b), low != b, 8 <= slot < 16,
+    ensures slot_set(s,slot) ==> slot_set(early_head(s,a,b,low),slot),
+        slot_set(early_head(s,a,b,low),slot) ==> slot_set(s,slot) || pair_seen(a,b,slot),
+{
+    let m = early_head(s,a,b,low);
+    let w = a >> 63u64;
+    assert(w >> 1 == 0 && (slot_set(s,slot) ==> slot_set(m,slot))
+        && (slot_set(m,slot) && !slot_set(s,slot) ==>
+            slot_set(used_bits(0,w,b,w.wrapping_sub(b),8),slot))) by(bit_vector)
+        requires w == a >> 63u64,m == early_head(s,a,b,low),b > 0,
+            low == b & 0u64.wrapping_sub(b),low != b,8 <= slot < 16;
+    if slot_set(m,slot) && !slot_set(s,slot) {
+        unreduced_prefix(a,b,63,slot);
+    }
+}
+
+impl SumPart {
+    spec fn short_return_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize) -> bool {
+        &&& self.at.len() > 331
+        &&& self.steps(fs,id,322,327) && self.trial_start_if(fs,id,327,331)
+        &&& self.trial_start_taken(327) ==> string_local(fs,id,self.at[328],r.exit)
+    }
+
+    pub closed spec fn short_remaining(self,r:TrialDispatch,slot:u64) -> bool {
+        let l = self.at[331].active.slots;
+        let out = r.exit.active.vm.stack.last().value;
+        !self.trial_start_taken(327) ==> slot_set(out,slot) ==
+            (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn short_return(self,r:TrialDispatch,fs:Seq<Function>,slots:usize,neg:usize,slot:u64)
+        requires slots_late_code(fs,slots,neg),self.short_return_steps(r,fs,slots),
+            self.short_remaining(r,slot),8 <= slot < 16,
+            self.at[322].active.vm.frame.pc == 322,self.at[322].active.slots.len() == 19,
+        ensures ({
+            let l = self.at[322].active.slots;
+            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+                (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+        }),
+    {
+        let z = self.at;
+        let s = z[322].active.vm.stack;
+        let mask = z[322].active.slots[0].value;
+        self.execute(fs,slots,322,Kind::Local(Local::Get(0)));
+        self.execute(fs,slots,323,Kind::Local(Local::Push(65280)));
+        self.execute(fs,slots,324,Kind::Op(7));
+        self.execute(fs,slots,325,Kind::Local(Local::Push(65280)));
+        self.execute(fs,slots,326,Kind::Op(10));
+        assert(ext_equal(z[327].active.vm.stack.drop_last(),s));
+        if self.trial_start_taken(327) {
+            assert(mask & 65280u64 == 65280u64);
+            assert(slot_set(mask,slot)) by(bit_vector)
+                requires 8 <= slot < 16,mask & 65280u64 == 65280u64;
+            assert(r.exit.active.vm.stack.last().value == mask);
+        } else {
+            assert(z[331].active.slots == z[322].active.slots);
+        }
+    }
+}
+
 // Only the last short pair uses this path. Preserve the outgoing
 // mask on a saturated return. Leave the remaining scan at PC 331
 // as a separate obligation, with the actual mask after the preset.
@@ -20642,15 +20852,7 @@ impl SlotsLateTrace {
         &&& c.trial_start_if(fs,id,209,215)
         &&& c.trial_start_taken(209) ==> c.steps(fs,id,210,214) && string_dispatch(fs,id,z[214],z[215])
         &&& string_dispatch(fs,id,z[215],z[322])
-        &&& c.steps(fs,id,322,327) && c.trial_start_if(fs,id,327,331)
-        &&& c.trial_start_taken(327) ==> string_local(fs,id,z[328],r.exit)
-    }
-
-    pub closed spec fn remaining(self,r:TrialDispatch,slot:u64) -> bool {
-        let l = self.code.at[331].active.slots;
-        let out = r.exit.active.vm.stack.last().value;
-        !self.code.trial_start_taken(327) ==> slot_set(out,slot) ==
-            (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+        &&& c.short_return_steps(r,fs,id)
     }
 
     proof fn op(self,fs:Seq<Function>,id:usize,neg:usize,i:int)
@@ -20751,7 +20953,7 @@ impl SlotsLateTrace {
 
     #[verifier::spinoff_prover]
     proof fn result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize,hard:usize,slot:u64)
-        requires slots_late_code(fs,slots,neg),self.steps(r,fs,slots,neg),self.remaining(r,slot),
+        requires slots_late_code(fs,slots,neg),self.steps(r,fs,slots,neg),self.code.short_remaining(r,slot),
             trial_dispatch_code(fs,id,slots,hard),r.steps(fs,id,slots,hard),
             r.start().active.vm.frame.pc == 138,r.start().active.slots.len() == 14,
             r.start().active.slots[2].value == 3,r.entered.active.slots[3].value == 2,
@@ -20771,27 +20973,13 @@ impl SlotsLateTrace {
         self.entry.advance(fs,slots,neg,r.code.at[146]);
         self.prepare(r,fs,slots,neg);
         let z = self.code.at;
-        let s = z[322].active.vm.stack;
         let e = r.entered.active.slots;
         let mask = z[322].active.slots[0].value;
         let old = e[0].value;
         let bits = late_bits(e[2].value);
         assert(slot_set(mask,slot) == (slot_set(old,slot) || slot_set(bits,slot))) by(bit_vector)
             requires mask == old | bits;
-        self.code.execute(fs,slots,322,Kind::Local(Local::Get(0)));
-        self.code.execute(fs,slots,323,Kind::Local(Local::Push(65280)));
-        self.code.execute(fs,slots,324,Kind::Op(7));
-        self.code.execute(fs,slots,325,Kind::Local(Local::Push(65280)));
-        self.code.execute(fs,slots,326,Kind::Op(10));
-        assert(ext_equal(z[327].active.vm.stack.drop_last(),s));
-        if self.code.trial_start_taken(327) {
-            assert(mask & 65280u64 == 65280u64);
-            assert(slot_set(mask,slot)) by(bit_vector)
-                requires 8 <= slot < 16,mask & 65280u64 == 65280u64;
-            assert(r.exit.active.vm.stack.last().value == mask);
-        } else {
-            assert(z[331].active.slots == z[322].active.slots);
-        }
+        self.code.short_return(r,fs,slots,neg,slot);
     }
 }
 
@@ -20810,7 +20998,7 @@ impl ProperScan {
             self.rounds[2].late(3,2),
             forall |i:int| 0 <= i < 3 ==> #[trigger] self.aligned(i,slots,hard,3),
             exists |t:SlotsLateTrace| #[trigger] t.steps(self.rounds[2],fs,slots,neg)
-                && t.remaining(self.rounds[2],slot),
+                && t.code.short_remaining(self.rounds[2],slot),
         ensures ({
             let l = self.start().active.slots;
             let r = self.rounds[2];
@@ -20840,12 +21028,447 @@ impl ProperScan {
         assert(a%b == 0);
         assert(slot_set(late_bits(b),8)) by(bit_vector);
         late_preset(x,y,a,b,8);
-        let t = choose |t:SlotsLateTrace| #[trigger] t.steps(r,fs,slots,neg) && t.remaining(r,slot);
+        let t = choose |t:SlotsLateTrace| #[trigger] t.steps(r,fs,slots,neg) && t.code.short_remaining(r,slot);
         assert(r.steps(fs,id,slots,hard));
         t.result(r,fs,id,slots,neg,hard,slot);
         if slot_set(late_bits(b),slot) {
             late_preset(x,y,a,b,slot);
         }
+    }
+}
+
+
+// Reuse the checked caller, Boolean negations and div_used. Only
+// instructions on the path selected by each real stack test are needed.
+pub struct SlotsEarlyTrace {
+    pub entry: SlotsThreeStart,
+    pub code: SumPart,
+    pub inv: Seq<NegCall>,
+    pub used_call: UsedCall,
+}
+
+impl SlotsEarlyTrace {
+    spec fn neg_step(self,fs:Seq<Function>,neg:usize,p:int) -> bool {
+        let z = self.code.at;
+        let t = self.inv[p];
+        self.inv.len() > p && t.caller == z[p] && t.steps(fs,neg) && t.next == z[p+1]
+    }
+
+    spec fn write_if(self,fs:Seq<Function>,id:usize,p:int) -> bool {
+        let c = self.code;
+        &&& c.trial_start_if(fs,id,p,p+6)
+        &&& c.trial_start_taken(p) ==> c.steps(fs,id,p+1,p+5)
+            && string_dispatch(fs,id,c.at[p+5],c.at[p+6])
+    }
+
+    spec fn reach_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& c.steps(fs,id,216,219) && self.neg_step(fs,neg,219)
+        &&& c.trial_start_if(fs,id,220,239)
+        &&& c.trial_start_taken(220) ==> {
+            &&& c.steps(fs,id,221,222) && self.write_if(fs,id,222)
+            &&& c.steps(fs,id,228,231) && self.neg_step(fs,neg,231)
+            &&& self.write_if(fs,id,232) && string_dispatch(fs,id,z[238],z[239])
+        }
+        &&& c.steps(fs,id,239,242) && self.neg_step(fs,neg,242) && self.write_if(fs,id,243)
+        &&& c.steps(fs,id,249,252) && self.neg_step(fs,neg,252)
+        &&& c.steps(fs,id,253,256) && self.neg_step(fs,neg,256)
+        &&& c.steps(fs,id,257,258) && c.trial_start_if(fs,id,258,303)
+    }
+
+    spec fn low_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& c.steps(fs,id,259,274) && self.neg_step(fs,neg,274) && self.write_if(fs,id,275)
+        &&& c.steps(fs,id,281,284) && self.neg_step(fs,neg,284) && c.trial_start_if(fs,id,285,302)
+        &&& c.trial_start_taken(285) ==> {
+            &&& c.steps(fs,id,286,289) && self.neg_step(fs,neg,289)
+            &&& c.steps(fs,id,290,293) && self.neg_step(fs,neg,293)
+            &&& c.steps(fs,id,294,295) && self.write_if(fs,id,295)
+            &&& string_dispatch(fs,id,z[301],z[302])
+        }
+        &&& string_dispatch(fs,id,z[302],z[321])
+    }
+
+    spec fn high_steps(self,fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        let u = self.used_call;
+        &&& c.steps(fs,id,303,308) && self.neg_step(fs,neg,308) && c.trial_start_if(fs,id,309,320)
+        &&& c.trial_start_taken(309) ==> {
+            &&& c.steps(fs,id,310,317) && u.caller == z[317] && u.steps(fs,used) && u.next == z[318]
+            &&& string_local(fs,id,z[318],z[319]) && string_dispatch(fs,id,z[319],z[320])
+        }
+        &&& string_dispatch(fs,id,z[320],z[321])
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& self.entry.steps(fs,id) && self.entry.start() == r.entered && self.entry.end == z[103]
+        &&& c.steps(fs,id,103,112) && string_dispatch(fs,id,z[112],z[185])
+        &&& c.steps(fs,id,185,188) && c.trial_start_if(fs,id,188,192)
+        &&& if c.trial_start_taken(188) {
+            c.steps(fs,id,189,191) && string_dispatch(fs,id,z[191],z[197])
+        } else { c.steps(fs,id,192,196) && string_dispatch(fs,id,z[196],z[197]) }
+        &&& c.steps(fs,id,197,200) && string_dispatch(fs,id,z[200],z[216])
+        &&& self.reach_steps(fs,id,neg)
+        &&& if c.trial_start_taken(258) { self.low_steps(fs,id,neg) } else { self.high_steps(fs,id,neg,used) }
+        &&& string_dispatch(fs,id,z[321],z[322])
+        &&& c.short_return_steps(r,fs,id)
+    }
+
+    proof fn op(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,p:int)
+        requires slots_early_code(fs,id,neg,used),self.code.edge(fs,id,p),
+            self.code.at[p].active.vm.frame.pc == p,
+            103 <= p < 112 || 185 <= p < 200 || 216 <= p < 322 &&
+                p != 219 && p != 231 && p != 242 && p != 252 && p != 256 && p != 274 &&
+                p != 284 && p != 289 && p != 293 && p != 308 && p != 317,
+        ensures self.code.executed(fs,id,p,if p < 112 {SLOTS_POWER@[p-103]}
+            else if p < 216 {SLOTS_LATE@[p-185]} else {SLOTS_EARLY@[p-216]}),
+    {
+        let c = fs[id as int].code@;
+        if p < 112 {
+            assert(c[p].kind == SLOTS_POWER@[p-103]);
+        } else if p < 216 {
+            assert(c[p].kind == SLOTS_LATE@[p-185]);
+        } else {
+            assert(c[p].kind == early_op(p,neg,used));
+        }
+        self.code.execute(fs,id,p,c[p].kind);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn flag(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,p:int,mask:u64)
+        requires slots_early_code(fs,id,neg,used),self.write_if(fs,id,p),
+            (p == 222 && mask == 4096) || (p == 232 && mask == 256) ||
+            (p == 243 && mask == 16384) || (p == 275 && mask == 512) || (p == 295 && mask == 256),
+            self.code.at[p].active.vm.frame.pc == p,self.code.at[p].active.slots.len() == 19,
+        ensures ({
+            let a = self.code.at[p].active;
+            let b = self.code.at[p+6].active;
+            &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == if self.code.trial_start_taken(p) {a.slots[0].value | mask}
+                else {a.slots[0].value}
+        }),
+    {
+        let c = fs[id as int].code@;
+        let z = self.code.at;
+        assert(c[p].kind == Kind::If((p+6) as usize));
+        if self.code.trial_start_taken(p) {
+            self.op(fs,id,neg,used,p+1);
+            self.op(fs,id,neg,used,p+2);
+            self.op(fs,id,neg,used,p+3);
+            self.op(fs,id,neg,used,p+4);
+            assert(SLOTS_EARLY@[p+1-216] == Kind::Local(Local::Get(0)));
+            assert(SLOTS_EARLY@[p+2-216] == Kind::Local(Local::Push(mask)));
+            assert(SLOTS_EARLY@[p+3-216] == Kind::Op(8));
+            assert(SLOTS_EARLY@[p+4-216] == Kind::Local(Local::Set(0)));
+            assert(c[p+5].kind == Kind::End(None));
+            assert(ext_equal(z[p+5].active.vm.stack,z[p].active.vm.stack.drop_last()));
+        }
+        let m = z[p+6].active.slots;
+        assert(ext_equal(m,z[p].active.slots.update(0,m[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn setup(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.steps(r,fs,id,neg,used),
+            self.entry.end.active.vm.frame.pc == 103,self.entry.end.active.slots.len() == 19,
+            ({
+                let l = self.entry.end.active.slots;
+                let b = l[2].value;
+                b != b & 0u64.wrapping_sub(b) && l[3].value < 2
+            }),
+        ensures ({
+            let a = self.entry.end;
+            let l = a.active.slots;
+            let b = l[2].value;
+            let z = self.code.at[216].active;
+            let m = z.slots;
+            &&& z.vm.frame.pc == 216 && z.vm.stack == a.active.vm.stack
+            &&& m == l.update(4,m[4]).update(5,m[5])
+            &&& m[4].value == b & 0u64.wrapping_sub(b)
+            &&& m[5].value == if b >> 63 == 0 {b << 1} else {u64::MAX}
+        }),
+    {
+        reveal(SlotsEarlyTrace::steps);
+        let z = self.code.at;
+        let l = z[103].active.slots;
+        let s = z[103].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.op(fs,id,neg,used,103);
+        self.op(fs,id,neg,used,104);
+        self.op(fs,id,neg,used,105);
+        self.op(fs,id,neg,used,106);
+        self.op(fs,id,neg,used,107);
+        self.op(fs,id,neg,used,108);
+        self.op(fs,id,neg,used,109);
+        self.op(fs,id,neg,used,110);
+        self.op(fs,id,neg,used,111);
+        assert(c[112].kind == Kind::If(185));
+        assert(ext_equal(z[112].active.vm.stack.drop_last(),s));
+        self.op(fs,id,neg,used,185);
+        self.op(fs,id,neg,used,186);
+        self.op(fs,id,neg,used,187);
+        assert(c[188].kind == Kind::If(192));
+        assert(ext_equal(z[188].active.vm.stack.drop_last(),s));
+        if self.code.trial_start_taken(188) {
+            self.op(fs,id,neg,used,189);
+            self.op(fs,id,neg,used,190);
+            assert(c[191].kind == Kind::Else(197));
+            assert(ext_equal(z[191].active.vm.stack,s));
+        } else {
+            self.op(fs,id,neg,used,192);
+            self.op(fs,id,neg,used,193);
+            self.op(fs,id,neg,used,194);
+            self.op(fs,id,neg,used,195);
+            assert(c[196].kind == Kind::End(None));
+            assert(ext_equal(z[196].active.vm.stack,s));
+        }
+        self.op(fs,id,neg,used,197);
+        self.op(fs,id,neg,used,198);
+        self.op(fs,id,neg,used,199);
+        assert(c[200].kind == Kind::If(216));
+        assert(ext_equal(z[200].active.vm.stack.drop_last(),s));
+        let m = z[216].active.slots;
+        assert(ext_equal(m,l.update(4,m[4]).update(5,m[5])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reach(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.reach_steps(fs,id,neg),
+            self.code.at[216].active.vm.frame.pc == 216,self.code.at[216].active.slots.len() == 19,
+            self.code.at[216].active.slots[13].value == self.code.at[216].active.slots[1].value >> 1,
+        ensures ({
+            let v = self.code.at[216].active;
+            let l = v.slots;
+            let a = l[1].value;
+            let low = l[4].value;
+            let pc = if a >> 63 == 0 || low != 1 {259int} else {303int};
+            let u = self.code.at[pc].active;
+            let m = u.slots;
+            &&& self.code.trial_start_taken(258) == (pc == 259)
+            &&& u.vm.frame.pc == pc && u.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0]) && m[0].value == early_reach(l[0].value,a,low)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[216].active.slots;
+        let s = z[216].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.op(fs,id,neg,used,216);
+        self.op(fs,id,neg,used,217);
+        self.op(fs,id,neg,used,218);
+        self.inv[219].advance(fs,neg);
+        assert(ext_equal(z[219].active.vm.stack.take(s.len() as int),s));
+        assert(c[220].kind == Kind::If(239));
+        assert(ext_equal(z[220].active.vm.stack.drop_last(),s));
+        if self.code.trial_start_taken(220) {
+            self.op(fs,id,neg,used,221);
+            self.flag(fs,id,neg,used,222,4096);
+            assert(ext_equal(z[228].active.vm.stack,s));
+            self.op(fs,id,neg,used,228);
+            self.op(fs,id,neg,used,229);
+            self.op(fs,id,neg,used,230);
+            self.inv[231].advance(fs,neg);
+            assert(ext_equal(z[231].active.vm.stack.take(s.len() as int),s));
+            self.flag(fs,id,neg,used,232,256);
+            assert(ext_equal(z[238].active.vm.stack,s));
+            assert(c[238].kind == Kind::End(None));
+        }
+        let m = z[239].active.slots;
+        assert(ext_equal(m,l.update(0,m[0])));
+        assert(m[0].value == early_parity(l[0].value,l[1].value,l[4].value));
+        self.op(fs,id,neg,used,239);
+        self.op(fs,id,neg,used,240);
+        self.op(fs,id,neg,used,241);
+        self.inv[242].advance(fs,neg);
+        assert(ext_equal(z[242].active.vm.stack.take(s.len() as int),s));
+        self.flag(fs,id,neg,used,243,16384);
+        assert(ext_equal(z[249].active.vm.stack,s));
+        let n = z[249].active.slots;
+        assert(ext_equal(n,l.update(0,n[0])));
+        self.op(fs,id,neg,used,249);
+        self.op(fs,id,neg,used,250);
+        self.op(fs,id,neg,used,251);
+        self.inv[252].advance(fs,neg);
+        assert(ext_equal(z[252].active.vm.stack.take(s.len() as int),s));
+        self.op(fs,id,neg,used,253);
+        self.op(fs,id,neg,used,254);
+        self.op(fs,id,neg,used,255);
+        self.inv[256].advance(fs,neg);
+        assert(ext_equal(z[256].active.vm.stack.take(s.len()+1),z[253].active.vm.stack));
+        self.op(fs,id,neg,used,257);
+        assert(c[258].kind == Kind::If(303));
+        assert(ext_equal(z[258].active.vm.stack.drop_last(),s));
+        let h = z[252].active.vm.stack.last().value;
+        let d = z[256].active.vm.stack.last().value;
+        assert((((h == 0) as u64) | ((d == 0) as u64) != 0) == (h == 0 || d == 0)) by(bit_vector);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn low(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.low_steps(fs,id,neg),
+            self.code.at[259].active.vm.frame.pc == 259,self.code.at[259].active.slots.len() == 19,
+            self.code.at[259].active.slots[1].value >> 63 == 0 || self.code.at[259].active.slots[4].value != 1,
+        ensures ({
+            let v = self.code.at[259].active;
+            let l = v.slots;
+            let u = self.code.at[321].active;
+            let m = u.slots;
+            &&& u.vm.frame.pc == 321 && u.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == early_head(l[0].value,l[1].value,l[2].value,l[4].value)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[259].active.slots;
+        let s = z[259].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.op(fs,id,neg,used,259);
+        self.op(fs,id,neg,used,260);
+        self.op(fs,id,neg,used,261);
+        self.op(fs,id,neg,used,262);
+        assert(ext_equal(z[263].active.vm.stack,s));
+        self.op(fs,id,neg,used,263);
+        self.op(fs,id,neg,used,264);
+        self.op(fs,id,neg,used,265);
+        self.op(fs,id,neg,used,266);
+        assert(ext_equal(z[267].active.vm.stack,s));
+        self.op(fs,id,neg,used,267);
+        self.op(fs,id,neg,used,268);
+        self.op(fs,id,neg,used,269);
+        self.op(fs,id,neg,used,270);
+        self.op(fs,id,neg,used,271);
+        self.op(fs,id,neg,used,272);
+        self.op(fs,id,neg,used,273);
+        self.inv[274].advance(fs,neg);
+        assert(ext_equal(z[274].active.vm.stack.take(s.len() as int),s));
+        self.flag(fs,id,neg,used,275,512);
+        assert(ext_equal(z[281].active.vm.stack,s));
+        let n = z[281].active.slots;
+        assert(ext_equal(n,l.update(0,n[0])));
+        self.op(fs,id,neg,used,281);
+        self.op(fs,id,neg,used,282);
+        self.op(fs,id,neg,used,283);
+        self.inv[284].advance(fs,neg);
+        assert(ext_equal(z[284].active.vm.stack.take(s.len() as int),s));
+        assert(c[285].kind == Kind::If(302));
+        assert(ext_equal(z[285].active.vm.stack.drop_last(),s));
+        if self.code.trial_start_taken(285) {
+            self.op(fs,id,neg,used,286);
+            self.op(fs,id,neg,used,287);
+            self.op(fs,id,neg,used,288);
+            self.inv[289].advance(fs,neg);
+            assert(ext_equal(z[289].active.vm.stack.take(s.len() as int),s));
+            self.op(fs,id,neg,used,290);
+            self.op(fs,id,neg,used,291);
+            self.op(fs,id,neg,used,292);
+            self.inv[293].advance(fs,neg);
+            assert(ext_equal(z[293].active.vm.stack.take(s.len()+1),z[290].active.vm.stack));
+            self.op(fs,id,neg,used,294);
+            let h = z[289].active.vm.stack.last().value;
+            let d = z[293].active.vm.stack.last().value;
+            assert((((h == 0) as u64) | ((d == 0) as u64) != 0) == (h == 0 || d == 0)) by(bit_vector);
+            self.flag(fs,id,neg,used,295,256);
+            assert(ext_equal(z[301].active.vm.stack,s));
+            assert(c[301].kind == Kind::End(None));
+        }
+        assert(c[302].kind == Kind::Else(321));
+        let m = z[321].active.slots;
+        assert(ext_equal(m,l.update(0,m[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn high(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.high_steps(fs,id,neg,used),
+            self.code.at[303].active.vm.frame.pc == 303,self.code.at[303].active.slots.len() == 19,
+            self.code.at[303].active.slots[1].value >> 63 != 0,self.code.at[303].active.slots[4].value == 1,
+        ensures ({
+            let v = self.code.at[303].active;
+            let l = v.slots;
+            let u = self.code.at[321].active;
+            let m = u.slots;
+            &&& u.vm.frame.pc == 321 && u.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == early_head(l[0].value,l[1].value,l[2].value,l[4].value)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[303].active.slots;
+        let s = z[303].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.op(fs,id,neg,used,303);
+        self.op(fs,id,neg,used,304);
+        self.op(fs,id,neg,used,305);
+        self.op(fs,id,neg,used,306);
+        self.op(fs,id,neg,used,307);
+        self.inv[308].advance(fs,neg);
+        assert(ext_equal(z[308].active.vm.stack.take(s.len() as int),s));
+        assert(c[309].kind == Kind::If(320));
+        assert(ext_equal(z[309].active.vm.stack.drop_last(),s));
+        if self.code.trial_start_taken(309) {
+            self.op(fs,id,neg,used,310);
+            self.op(fs,id,neg,used,311);
+            self.op(fs,id,neg,used,312);
+            self.op(fs,id,neg,used,313);
+            self.op(fs,id,neg,used,314);
+            self.op(fs,id,neg,used,315);
+            self.op(fs,id,neg,used,316);
+            self.used_call.advance(fs,used);
+            let stack = z[317].active.vm.stack;
+            assert(stack.len() == s.len()+5);
+            assert(ext_equal(stack.take(s.len() as int),s));
+            assert(c[318].kind == Kind::Local(Local::Set(0)));
+            assert(ext_equal(z[319].active.vm.stack,s));
+            assert(c[319].kind == Kind::End(None));
+        }
+        assert(c[320].kind == Kind::End(None));
+        let m = z[321].active.slots;
+        assert(ext_equal(m,l.update(0,m[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize,
+        hard:usize,used:usize,slot:u64)
+        requires slots_early_code(fs,slots,neg,used),self.steps(r,fs,slots,neg,used),
+            self.code.short_remaining(r,slot),trial_dispatch_code(fs,id,slots,hard),
+            r.steps(fs,id,slots,hard),r.start().active.vm.frame.pc == 138,r.start().active.slots.len() == 14,
+            r.start().active.slots[2].value < 4,r.entered.active.slots[3].value < 2,8 <= slot < 16,
+            ({
+                let b = r.entered.active.slots[2].value;
+                b > 0 && b != 3 && b != b & 0u64.wrapping_sub(b)
+            }),
+        ensures r.covers(slot),
+    {
+        r.advance(fs,id,slots,hard);
+        reveal(SlotsEarlyTrace::steps);
+        self.entry.advance(fs,slots,neg,r.code.at[146]);
+        self.setup(r,fs,slots,neg,used);
+        let z = self.code.at;
+        let e = r.entered.active.slots;
+        let a = e[1].value;
+        let b = e[2].value;
+        let low = b & 0u64.wrapping_sub(b);
+        let sel = e[0].value;
+        self.reach(fs,slots,neg,used);
+        if self.code.trial_start_taken(258) {
+            self.low(fs,slots,neg,used);
+        } else {
+            self.high(fs,slots,neg,used);
+        }
+        assert(fs[slots as int].code@[321].kind == Kind::End(None));
+        let m = z[322].active.slots;
+        let s = early_reach(sel,a,low);
+        assert(m[0].value == early_head(s,a,b,low));
+        assert(m[1] == e[1] && m[2] == e[2]);
+        early_reach_sound(sel,a,b,low,slot);
+        early_head_sound(s,a,b,low,slot);
+        self.code.short_return(r,fs,slots,neg,slot);
     }
 }
 
