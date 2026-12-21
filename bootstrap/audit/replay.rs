@@ -2096,8 +2096,8 @@ mod call_regressions {
         let check=|fs:&[Function]| check_trial_dispatch(fs,trial,small,hard);
         assert!(check(&fs));
         let mut missed=Vec::new();
-        // These are direct helper inputs. For b=2^j+1 the only 111
-        // comes from the lane where the shifted prefix equals 2^j.
+        // These are direct helper inputs. Keep b high enough to avoid
+        // reduction. The only 111 comes from the lane where the shifted prefix equals 2^j.
         let mut probe=|pc:usize,seed:u64,p:u64,b:u64| {
             let a=p<<1;
             let good=(1..64).fold(seed,|m,k| m|scalar_final(a>>k,b,false).1);
@@ -2110,7 +2110,8 @@ mod call_regressions {
         };
         for (pc,j,lane) in [(228,31,0),(233,31,1),(233,61,1),
             (307,15,0),(310,15,1),(310,29,1),(371,6,0),(372,6,1),(365,6,2),(365,6,3)] {
-            probe(pc,0x6f00,1<<(j+lane),(1<<j)+1);
+            let high = if lane >= 2 {16 << j} else {0};
+            probe(pc,0x6f00,1<<(j+lane),high+(1<<j)+1);
         }
         // Removing the guard lets the preceding lane borrow from
         // an otherwise equal low part of the next subtraction.
