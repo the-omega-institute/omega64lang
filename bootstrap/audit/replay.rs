@@ -967,6 +967,68 @@ mod call_regressions {
     }
 
     #[test]
+    fn extra_tables_builds_pairs_then_clock_padding() {
+        use omega64lang_core::control::Local;
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs,"fn extra_tables ");
+        let accepted = |fs:&[Function]| omega64lang_core::front_guard::check_sum_code(fs,id);
+        assert!(accepted(&fs));
+        let ticks = 2 + 64*122 + 8 + 5 + 28*25 + 8 + 5 + 1;
+        let run = |fs:&[Function], budget| {
+            let mut vm = interpreter(fs,budget);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[0] = vm.allocate(&[]).unwrap();
+            slots[3] = literal(8);
+            let mut stack = vec![literal(42)];
+            for i in 0..48u8 {
+                stack.push(slots[0]);
+                stack.push(vm.allocate(&[b'A'+i]).unwrap());
+                vm.step(Kind::Op(16),1,&mut [],&mut stack).unwrap();
+            }
+            let before = vm.heap.buffers().len();
+            let at = vm.stats.ticks;
+            vm.fuel = budget;
+            let result = vm.function(id,&mut slots,ReplayFrame { pc:56, depth:2, base:1 },&mut stack);
+            assert_eq!(vm.stats.ticks-at,budget);
+            if budget < ticks {
+                assert!(result.unwrap_err().contains("tick limit exceeded"));
+            } else {
+                result.unwrap();
+                assert_eq!(stack,[literal(42),literal(0)]);
+            }
+            assert_eq!(vm.stats.loop_visits[&fs[id].code[58].pos],65);
+            assert_eq!(vm.stats.loop_visits[&fs[id].code[123].pos],29);
+            let table = &vm.heap.buffers()[slots[0].value as usize];
+            assert_eq!(vm.heap.buffers().len(),before+65);
+            for (i,h) in table.iter().skip(48).enumerate() {
+                assert_eq!(*h as usize,before+i);
+            }
+            table.iter().map(|&h| vm.bytes(h).unwrap()).collect::<Vec<_>>()
+        };
+        let good = run(&fs,ticks);
+        assert_eq!(good.len(),113);
+        for k in 0..64 {
+            for j in 0..2 {
+                let select = |n| ((k >> n) % 2usize) as u8;
+                let digit = 4*select(4+j)+2*select(2+j)+select(j);
+                assert_eq!(good[48+k][j],b'A'+digit);
+            }
+        }
+        assert_eq!(good[112],vec![b'A';56]);
+        assert_eq!(run(&fs,ticks-2),good[..112]);
+        for (pc,op,bad) in [(103,Local::Get(6),49),(108,Local::Get(5),49),(132,Local::Push(49),112)] {
+            let saved = fs[id].code[pc].kind;
+            fs[id].code[pc].kind = Kind::Local(op);
+            assert!(!accepted(&fs));
+            let wrong = run(&fs,ticks);
+            assert_eq!(wrong.len(),113);
+            assert_eq!(wrong.iter().zip(&good).position(|(x,y)| x != y),Some(bad));
+            fs[id].code[pc].kind = saved;
+        }
+    }
+
+    #[test]
     fn table_extension_checks_writes_before_they_reach_the_heap() {
         let anchor = "pairs ` ok` push buf >term";
         for (write,op) in [

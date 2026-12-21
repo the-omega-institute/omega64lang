@@ -12249,6 +12249,333 @@ impl ColumnCall {
     }
 }
 
+}
+
+const SUM_OPS: [Kind;64] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Push,Set};
+    [
+        L(Push(0)), L(Set(3)),
+        L(Get(3)), L(Push(2)), Op(6), L(Push(4)), Op(7),
+        L(Get(3)), L(Push(1)), Op(6), L(Push(2)), Op(7), Op(8),
+        L(Get(3)), L(Push(1)), Op(7), Op(8), L(Set(5)),
+        L(Get(3)), L(Push(3)), Op(6), L(Push(4)), Op(7),
+        L(Get(3)), L(Push(2)), Op(6), L(Push(2)), Op(7), Op(8),
+        L(Get(3)), L(Push(1)), Op(6), L(Push(1)), Op(7), Op(8), L(Set(6)),
+        Op(12), L(Set(4)),
+        L(Get(4)), L(Get(0)), L(Get(5)), Op(14), Op(17),
+        L(Get(4)), L(Get(0)), L(Get(6)), Op(14), Op(17),
+        L(Get(0)), L(Get(4)), Op(16),
+        Op(12), L(Set(4)), L(Push(0)), L(Set(3)),
+        L(Get(4)), L(Get(0)), L(Push(48)), Op(14), Op(17),
+        L(Get(0)), L(Get(4)), Op(16), L(Push(0)),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn sum_pc(i:int) -> int {
+    if i < 2 { i+56 } else if i < 51 { i+63 } else if i < 55 { i+68 }
+    else if i < 60 { i+75 } else { i+80 }
+}
+
+pub closed spec fn sum_code(fs: Seq<Function>, id: usize) -> bool {
+    let f = fs[id as int];
+    &&& id < fs.len() && f.args == 3 && f.slots == 7 && f.code@.len() == 145
+    &&& counted_loop(fs,id,58,114,3,64) && counted_loop(fs,id,123,135,3,28)
+    &&& forall |i:int| 0 <= i < 64 ==> (#[trigger] f.code@[sum_pc(i)]).kind == SUM_OPS@[i]
+    &&& f.code@[144].kind == Kind::Finish
+}
+}
+
+/// Match the two loops and their exit in extra_tables, from the reset
+/// after the eight borrow entries through the return of zero.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> sum_code(fs@,id)))]
+pub fn check_sum_code(fs: &[Function], id: usize) -> bool {
+    if !check_counted_loop(fs,id,58,114,3,64) || !check_counted_loop(fs,id,123,135,3,28) {
+        return false;
+    }
+    let f = &fs[id];
+    let c = &f.code;
+    if f.args != 3 || f.slots != 7 || c.len() != 145 || !matches!(c[144].kind,Kind::Finish) {
+        return false;
+    }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 64, c.len() == 145, c@ == fs@[id as int].code@,
+            forall |j:int| 0 <= j < i ==> (#[trigger] c@[sum_pc(j)]).kind == SUM_OPS@[j],
+        decreases 64-i,
+    ))]
+    while i < 64 {
+        let pc = if i < 2 { i+56 } else if i < 51 { i+63 } else if i < 55 { i+68 }
+            else if i < 60 { i+75 } else { i+80 };
+        if !same_div_op(c[pc].kind,SUM_OPS[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// A straight piece of the two loops. Slot/operand steps use the
+/// numeric and local contracts. Heap steps retain the pre-dispatch state.
+pub struct SumPart {
+    pub at: Seq<RowPoint>,
+    pub ready: Seq<ReplayState>,
+}
+
+impl SumPart {
+    #[verifier::opaque]
+    spec fn edge(self, fs: Seq<Function>, id: usize, p: int) -> bool {
+        let a = self.at[p];
+        let b = self.at[p+1];
+        &&& a.active.id == id && b.active.id == id
+        &&& match a.active.kind(fs) {
+            Kind::Local(_) => string_local(fs,id,a,b),
+            Kind::Op(n) => if n < 12 {
+                &&& a.heaps == b.heaps && a.callers == b.callers && a.active.slots == b.active.slots
+                &&& blank_op(fs,id,a.active.vm,b.active.vm)
+            } else { a.moved(fs,seq![],b,self.ready[p]) },
+            _ => false,
+        }
+    }
+
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize, lo: int, hi: int) -> bool {
+        &&& 0 <= lo <= hi < self.at.len() && hi <= self.ready.len()
+        &&& forall |p:int| lo <= p < hi ==> #[trigger] self.edge(fs,id,p)
+    }
+
+    proof fn op(self, fs: Seq<Function>, id: usize, i: int)
+        requires sum_code(fs,id), 0 <= i < 64, self.edge(fs,id,sum_pc(i)),
+            self.at[sum_pc(i)].active.vm.frame.pc == sum_pc(i),
+        ensures ({
+            let p = sum_pc(i);
+            let a = self.at[p];
+            let b = self.at[p+1];
+            let x = a.active.vm;
+            let y = b.active.vm;
+            let l = a.active.slots;
+            let m = b.active.slots;
+            &&& a.active.id == id && b.active.id == id && a.active.kind(fs) == SUM_OPS@[i]
+            &&& match SUM_OPS@[i] {
+                Kind::Local(op) => string_local(fs,id,a,b)
+                    && y.frame.pc == p+1 && y.frame.base == x.frame.base && y.frame.depth == x.frame.depth
+                    && y.fuel+1 == x.fuel && y.stack == crate::control::local_stack(op,x.stack,l)
+                    && m == crate::control::local_slots(op,x.stack,l),
+                Kind::Op(n) => if n < 12 {
+                    &&& a.heaps == b.heaps && a.callers == b.callers && l == m
+                    &&& y.frame.pc == p+1 && y.frame.base == x.frame.base && y.frame.depth == x.frame.depth
+                    &&& y.fuel+4 == x.fuel && y.stack == x.stack.drop_last().drop_last().push(y.stack.last())
+                    &&& crate::audit_rules::word_result(n,x.stack[x.stack.len()-2].value,
+                        x.stack.last().value,y.stack.last().value)
+                } else { a.moved(fs,seq![],b,self.ready[p]) },
+                _ => false,
+            }
+        }),
+    {
+        reveal(SumPart::edge);
+        assert(fs[id as int].code@[sum_pc(i)].kind == SUM_OPS@[i]);
+        let p = sum_pc(i);
+        let a = self.at[p].active.vm;
+        let b = self.at[p+1].active.vm;
+        if let Kind::Op(n) = SUM_OPS@[i] {
+            if n < 12 {
+                reveal(blank_op);
+                crate::audit_rules::numeric_row(n);
+                blank_prefix(n,a,b);
+                assert(ext_equal(a.stack.drop_last().drop_last(),a.stack.take(a.stack.len()-2)));
+            }
+        }
+    }
+}
+
+/// The boundary of a straight segment leaves caller operands in place.
+spec fn sum_frame(a: RowPoint, b: RowPoint, pc: int, cost: int) -> bool {
+    let v = a.active.vm;
+    let w = b.active.vm;
+    &&& b.active.id == a.active.id && a.callers == b.callers
+    &&& w.frame.pc == pc && w.frame.base == v.frame.base && w.frame.depth == v.frame.depth
+    &&& w.fuel + cost == v.fuel && w.stack == v.stack
+}
+
+impl SumPart {
+    proof fn low(self, fs: Seq<Function>, id: usize)
+        requires sum_code(fs,id), self.steps(fs,id,65,114),
+            self.at[65].active.vm.frame.pc == 65, self.at[65].active.slots.len() == 7,
+        ensures ({
+            let a = self.at[65];
+            let b = self.at[81];
+            &&& sum_frame(a,b,81,37) && a.heaps == b.heaps && b.active.id == id
+            &&& b.active.slots == a.active.slots.update(5,b.active.slots[5])
+            &&& b.active.slots[5].value == pair_low(a.active.slots[3].value)
+        }),
+    {
+        self.op(fs,id,2);
+        self.op(fs,id,3);
+        self.op(fs,id,4);
+        self.op(fs,id,5);
+        self.op(fs,id,6);
+        self.op(fs,id,7);
+        self.op(fs,id,8);
+        self.op(fs,id,9);
+        self.op(fs,id,10);
+        self.op(fs,id,11);
+        self.op(fs,id,12);
+        self.op(fs,id,13);
+        self.op(fs,id,14);
+        self.op(fs,id,15);
+        self.op(fs,id,16);
+        self.op(fs,id,17);
+        assert(self.at[80].active.vm.stack.last().value == pair_low(self.at[65].active.slots[3].value));
+    }
+
+    proof fn high(self, fs: Seq<Function>, id: usize)
+        requires sum_code(fs,id), self.steps(fs,id,65,114),
+            self.at[81].active.vm.frame.pc == 81, self.at[81].active.slots.len() == 7,
+        ensures ({
+            let a = self.at[81];
+            let b = self.at[99];
+            &&& sum_frame(a,b,99,42) && a.heaps == b.heaps && b.active.id == id
+            &&& b.active.slots == a.active.slots.update(6,b.active.slots[6])
+            &&& b.active.slots[6].value == pair_high(a.active.slots[3].value)
+        }),
+    {
+        self.op(fs,id,18);
+        self.op(fs,id,19);
+        self.op(fs,id,20);
+        self.op(fs,id,21);
+        self.op(fs,id,22);
+        self.op(fs,id,23);
+        self.op(fs,id,24);
+        self.op(fs,id,25);
+        self.op(fs,id,26);
+        self.op(fs,id,27);
+        self.op(fs,id,28);
+        self.op(fs,id,29);
+        self.op(fs,id,30);
+        self.op(fs,id,31);
+        self.op(fs,id,32);
+        self.op(fs,id,33);
+        self.op(fs,id,34);
+        self.op(fs,id,35);
+        assert(self.at[98].active.vm.stack.last().value == pair_high(self.at[81].active.slots[3].value));
+    }
+}
+
+impl SumPart {
+    proof fn fresh(self, fs: Seq<Function>, id: usize, r: int)
+        requires sum_code(fs,id),
+            r == 36 && self.steps(fs,id,65,114) || r == 51 && self.steps(fs,id,119,123),
+            ({
+                let a = self.at[sum_pc(r)];
+                &&& a.active.vm.frame.pc == sum_pc(r) && a.active.slots.len() == 7
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let p = sum_pc(r);
+            let a = self.at[p];
+            let b = self.at[p+2];
+            let h = a.heaps.last();
+            &&& sum_frame(a,b,p+2,3) && b.active.id == id
+            &&& b.active.slots == a.active.slots.update(4,arg(h.words().len() as u64))
+            &&& b.heaps.len() > 0 && b.heaps.last().valid() && h.added(&b.heaps.last(),seq![])
+            &&& b.active.slots[4].value == h.words().len()
+        }),
+    {
+        let p = sum_pc(r);
+        let a = self.at[p];
+        let mid = self.at[p+1];
+        self.op(fs,id,r);
+        assert(a.active.kind(fs) == Kind::Op(12));
+        a.allocate_word(fs,seq![],mid,self.ready[p]);
+        self.op(fs,id,r+1);
+        assert(SUM_OPS@[r+1] == Kind::Local(Local::Set(4)));
+        assert(ext_equal(mid.active.vm.stack.drop_last(),a.active.vm.stack));
+    }
+
+    proof fn append(self, fs: Seq<Function>, id: usize, r: int)
+        requires sum_code(fs,id),
+            (r == 38 || r == 43) && self.steps(fs,id,65,114) || r == 55 && self.steps(fs,id,130,135),
+            ({
+                let a = self.at[sum_pc(r)];
+                &&& a.active.vm.frame.pc == sum_pc(r) && a.active.slots.len() == 7
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let p = sum_pc(r);
+            let a = self.at[p];
+            let b = self.at[p+5];
+            let l = a.active.slots;
+            let k = if r == 55 {48u64} else if r == 38 {l[5].value} else {l[6].value};
+            &&& sum_frame(a,b,p+5,10) && b.active.id == id && b.active.slots == l
+            &&& b.heaps.len() > 0 && cat_step(&a.heaps.last(),&b.heaps.last(),l[4].value,l[0].value,k)
+        }),
+    {
+        let p = sum_pc(r);
+        let a = self.at[p];
+        let l = a.active.slots;
+        let s = a.active.vm.stack;
+        let top = if r == 55 {arg(48)} else if r == 38 {l[5]} else {l[6]};
+        self.op(fs,id,r);
+        self.op(fs,id,r+1);
+        self.op(fs,id,r+2);
+        assert(self.at[p+3].active.vm.stack == s.push(l[4]).push(l[0]).push(top));
+        self.op(fs,id,r+3);
+        assert(self.at[p+3].active.kind(fs) == Kind::Op(14));
+        let g = BoardCat { start:self.at[p+3], read:self.ready[p+3], cat:self.at[p+4],
+                           write:self.ready[p+4], next:self.at[p+5] };
+        reveal(SumPart::edge);
+        reveal(BoardCat::steps);
+        assert(self.edge(fs,id,p+4));
+        assert(fs[id as int].code@[sum_pc(r+4)].kind == SUM_OPS@[r+4]);
+        assert(fs[id as int].code@[p+4].kind == Kind::Op(17));
+        assert(g.cat.active.vm.frame.pc == p+4);
+        g.advance(fs,id);
+        let n = s.len() as int;
+        assert(g.start.active.vm.stack[n] == l[4] && g.start.active.vm.stack[n+1] == l[0]
+            && g.start.active.vm.stack[n+2] == top);
+        assert(ext_equal(g.start.active.vm.stack.take(n),s));
+    }
+
+    proof fn push(self, fs: Seq<Function>, id: usize, r: int)
+        requires sum_code(fs,id),
+            r == 48 && self.steps(fs,id,65,114) || r == 60 && self.steps(fs,id,140,144),
+            ({
+                let a = self.at[sum_pc(r)];
+                &&& a.active.vm.frame.pc == sum_pc(r) && a.active.slots.len() == 7
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let p = sum_pc(r);
+            let a = self.at[p];
+            let b = self.at[p+3];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let l = a.active.slots;
+            let t = l[0].value;
+            &&& sum_frame(a,b,p+3,5) && b.active.id == id && b.active.slots == l
+            &&& b.heaps.len() > 0 && z.valid() && 0 < t < h.words().len()
+            &&& h.edited(&z,t as usize,h.words()[t as int]@.push(l[4].value))
+            &&& h.grew(&z,1)
+        }),
+    {
+        let p = sum_pc(r);
+        let a = self.at[p];
+        let l = a.active.slots;
+        let s = a.active.vm.stack;
+        let g = self.at[p+2];
+        self.op(fs,id,r);
+        self.op(fs,id,r+1);
+        self.op(fs,id,r+2);
+        assert(g.active.vm.stack == s.push(l[0]).push(l[4]));
+        g.table_push(fs,self.at[p+3],self.ready[p+2]);
+        assert(g.active.vm.stack[s.len() as int] == l[0] && g.active.vm.stack.last() == l[4]);
+        assert(ext_equal(g.active.vm.stack.take(s.len() as int),s));
+    }
+}
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
