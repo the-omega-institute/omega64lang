@@ -2412,7 +2412,7 @@ mod call_regressions {
                     (u,v)=(v,u%v);
                 }
                 paths |= 1 << (2*usize::from(count<4)+usize::from(v!=0));
-                ticks+=1;
+                ticks+=6;
                 for budget in [ticks,ticks-1] {
                     let mut vm=interpreter(fs,budget);
                     let mut slots=[Word::default();64];
@@ -2424,7 +2424,7 @@ mod call_regressions {
                         assert_eq!((stack.len(),stack[0],stack[1].value),(2,literal(42),sel));
                     } else {
                         let err=res.unwrap_err();
-                        let pc=fs[trial].code[174].pos;
+                        let pc=fs[trial].code[176].pos;
                         assert!(err.contains(&format!("fn {trial}, source byte {pc}: tick limit exceeded")),
                             "{x}/{y} at {budget}: {err}");
                         assert_eq!(stack,[literal(42)]);
@@ -2467,11 +2467,31 @@ mod call_regressions {
             (145,Kind::Local(Local::Get(8))),(146,Kind::Call(hard)),
             (149,Kind::Local(Local::Push(0))),(156,Kind::Call(small)),
             (163,Kind::Break(175)),(172,Kind::Local(Local::Set(0))),
-            (174,Kind::Local(Local::Get(5)))] {
+            (174,Kind::Local(Local::Get(5))),(175,Kind::Local(Local::Push(u64::MAX))),
+            (176,Kind::Op(8))] {
             let old=std::mem::replace(&mut fs[trial].code[pc].kind,kind);
             assert!(!checked(&fs));
             fs[trial].code[pc].kind=old;
         }
+        // Drive the real return sequence with all 256 subtraction masks.
+        // A stray flag on either side must not reach the caller.
+        let finish = |fs:&[Function],sel:u64| {
+            let mut vm=interpreter(fs,6);
+            let mut slots=[Word::default();64];
+            slots[8]=literal(sel);
+            let mut stack=vec![literal(42)];
+            vm.function(trial,&mut slots,ReplayFrame{pc:174,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0],vm.stats.ticks),(2,literal(42),6));
+            stack[1].value
+        };
+        for byte in 0..256 {
+            let clean=byte<<8;
+            assert_eq!(finish(&fs,clean | !0xff00u64),clean);
+        }
+        let save=std::mem::replace(&mut fs[trial].code[175].kind,Kind::Local(Local::Push(u64::MAX)));
+        assert_eq!(finish(&fs,0x14f80),0x14f80);
+        fs[trial].code[175].kind=save;
+        assert_eq!(finish(&fs,0x14f80),0x4f00);
     }
 
     #[test]
@@ -2799,11 +2819,25 @@ mod call_regressions {
         let guard = front_id(&fs,"fn guard_set ");
         let x = 13835058055282163714u64;
         let y = 9223372036854775809u64;
+        // The last field is the slot that must change, except on the
+        // 27-round control input where the edited branch is not taken.
         for (a,b,n,id,pc,wrong,slot) in [
             (y,4611686018427387905,3,trial,1,3,11),
             (x,y,4,trial,37,0x4f00,11),
             (514229,317811,27,clock,57,0x7f00,15),
             (832040,514229,28,clock,57,0x7f00,15),
+            (1,1,1,inc,1,0,0),
+            (1,1,1,inc,7,0,2),
+            (3,2,2,inc,16,64,1),
+            (3,2,2,inc,16,2,6),
+            (5,3,3,inc,25,0,4),
+            (8,5,4,inc,34,0,5),
+            (2,2,1,guard,32,0,16),
+            (1,1,1,guard,23,0,17),
+            (1,1,1,guard,42,0,18),
+            (3,3,1,guard,49,0,19),
+            (5,3,3,clock,88,0,16),
+            (5,3,3,clock,81,0x60000,19),
         ] {
             let (g,s,r,_,result) = run(&fs,n,TICK_LIMIT,Some((a,b)));
             result.unwrap();
@@ -2813,16 +2847,17 @@ mod call_regressions {
             let (g2,s2,r2,_,result) = run(&fs,n,TICK_LIMIT,Some((a,b)));
             result.unwrap();
             assert_eq!((g2,r2),(g,r));
-            if n < 27 {
+            if id == trial {
                 assert_eq!(columns[slot],"ok");
                 columns[slot] = crate::meter::tick_columns(8,6,2).1[slot].clone();
-            } else if n == 28 {
+            } else if n != 27 {
                 assert_ne!(columns[slot],"ok");
                 columns[slot] = "ok".into();
             }
             assert_eq!(s2,format!("S {}",columns.join(" ")).into_bytes(),"{a}/{b}");
             assert_eq!(s == s2,n == 27);
-            assert!(!omega64lang_core::front_guard::check_clock_select(&fs,clock,trial,guard,neg)
+            assert!(!checked(&fs)
+                || !omega64lang_core::front_guard::check_clock_select(&fs,clock,trial,guard,neg)
                 || !omega64lang_core::front_guard::check_trial_start(&fs,trial,neg));
             fs[id].code[pc].kind = save;
         }

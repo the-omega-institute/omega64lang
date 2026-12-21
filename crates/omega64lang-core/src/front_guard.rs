@@ -15368,7 +15368,7 @@ pub closed spec fn proper_scan_code(fs:Seq<Function>,id:usize,neg:usize) -> bool
     let f = fs[id as int];
     let c = f.code@;
     &&& neg < id < fs.len() && neg_code(fs,neg)
-    &&& f.args == 3 && f.slots == 14 && c.len() == 176
+    &&& f.args == 3 && f.slots == 14 && c.len() == 178
     &&& c[132].kind == Kind::Loop && c[133].kind == Kind::Local(Local::Get(1))
     &&& c[134].kind == Kind::Call(neg) && c[135].kind == Kind::If(138)
     &&& c[136].kind == Kind::Break(174) && c[137].kind == Kind::End(None)
@@ -15380,7 +15380,8 @@ pub closed spec fn proper_scan_code(fs:Seq<Function>,id:usize,neg:usize) -> bool
     &&& c[169].kind == Kind::Local(Local::Get(1)) && c[170].kind == Kind::Local(Local::Set(0))
     &&& c[171].kind == Kind::Local(Local::Get(5)) && c[172].kind == Kind::Local(Local::Set(1))
     &&& c[173].kind == Kind::End(Some(132)) && c[174].kind == Kind::Local(Local::Get(8))
-    &&& c[175].kind == Kind::Finish
+    &&& c[175].kind == Kind::Local(Local::Push(65280)) && c[176].kind == Kind::Op(7)
+    &&& c[177].kind == Kind::Finish
 }
 }
 
@@ -15393,7 +15394,7 @@ pub fn check_proper_scan(fs:&[Function],id:usize,neg:usize) -> bool {
     if neg >= id || id >= fs.len() || !check_neg_call(fs,neg) { return false; }
     let f = &fs[id];
     let c = &f.code;
-    f.args == 3 && f.slots == 14 && c.len() == 176
+    f.args == 3 && f.slots == 14 && c.len() == 178
         && matches!(c[132].kind,Loop) && matches!(c[133].kind,L(Get(1)))
         && matches!(c[134].kind,Call(j) if j == neg) && matches!(c[135].kind,If(138))
         && matches!(c[136].kind,Break(174)) && matches!(c[137].kind,End(None))
@@ -15405,7 +15406,8 @@ pub fn check_proper_scan(fs:&[Function],id:usize,neg:usize) -> bool {
         && matches!(c[169].kind,L(Get(1))) && matches!(c[170].kind,L(Set(0)))
         && matches!(c[171].kind,L(Get(5))) && matches!(c[172].kind,L(Set(1)))
         && matches!(c[173].kind,End(Some(132))) && matches!(c[174].kind,L(Get(8)))
-        && matches!(c[175].kind,Finish)
+        && matches!(c[175].kind,L(Push(65280))) && matches!(c[176].kind,Op(7))
+        && matches!(c[177].kind,Finish)
 }
 
 const TRIAL_DISPATCH: [Kind;21] = {
@@ -17989,6 +17991,140 @@ impl ClockSelect {
         }
     }
 }
+// The nonzero test folds OR from the low end. At column j, the
+// accumulator is one iff one of the lower j digits was set.
+pub open spec fn guard_column(y:u64,j:u64) -> u64 {
+    let bit = 1u64 << j;
+    16u64 | (if y & bit.wrapping_sub(1) != 0 {2u64} else {0u64})
+          | (if y & bit != 0 {1u64} else {0u64})
+}
+
+pub open spec fn guard_seen(y:u64,slot:u64) -> bool {
+    exists |j:u64| j < 64 && #[trigger] guard_column(y,j) == slot
+}
+
+pub open spec fn guard_chain(x:u64,y:u64,slot:u64) -> bool
+    decreases y,
+{
+    y != 0 && (guard_seen(y,slot) || guard_chain(y,(x%y) as u64,slot))
+}
+
+// The four sets are the zeros before the first one, the first one,
+// the remaining zeros and the remaining ones, respectively.
+spec fn guard_positions(y:u64,slot:u64) -> u64 {
+    let first = y & 0u64.wrapping_sub(y);
+    let rest = y ^ first;
+    let upper = 0u64.wrapping_sub(first << 1u64);
+    if slot == 16 {first.wrapping_sub(1)} else if slot == 17 {first}
+    else if slot == 18 {upper ^ rest} else {rest}
+}
+
+proof fn guard_position(y:u64,slot:u64,j:u64)
+    requires y > 0, 16 <= slot < 20, j < 64,
+    ensures slot_set(guard_positions(y,slot),j) == (guard_column(y,j) == slot),
+{
+    assert(slot_set(guard_positions(y,slot),j) == (guard_column(y,j) == slot))
+        by(bit_vector) requires y > 0,16 <= slot < 20,j < 64;
+}
+
+#[verifier::spinoff_prover]
+proof fn guard_exact(sel:u64,y:u64,slot:u64)
+    requires y > 0,slot < 20,slot < 8 || slot >= 16,
+    ensures slot_set(guard_bits(sel,y),slot) ==
+        (slot_set(sel,slot) || (slot >= 16 && guard_seen(y,slot))),
+{
+    if slot < 8 {
+        assert(slot_set(guard_bits(sel,y),slot) == slot_set(sel,slot))
+            by(bit_vector) requires slot < 8;
+        return;
+    }
+    let positions = guard_positions(y,slot);
+    assert(slot_set(guard_bits(sel,y),slot) == (slot_set(sel,slot) || positions != 0))
+        by(bit_vector) requires y > 0,16 <= slot < 20,positions == guard_positions(y,slot);
+    if positions != 0 {
+        let j = eleven_high(positions);
+        assert(slot_set(positions,j)) by(bit_vector) requires j < 64,positions >> j == 1;
+        guard_position(y,slot,j);
+        assert(guard_seen(y,slot));
+    } else if guard_seen(y,slot) {
+        let j = choose |j:u64| j < 64 && #[trigger] guard_column(y,j) == slot;
+        guard_position(y,slot,j);
+        assert(!slot_set(0,j)) by(bit_vector);
+    }
+}
+
+proof fn guard_chain_exact(x:u64,y:u64,mask:u64,slot:u64)
+    requires slot < 20,slot < 8 || slot >= 16,
+    ensures slot_set(clock_guards(x,y,mask),slot) ==
+        (slot_set(mask,slot) || (slot >= 16 && guard_chain(x,y,slot))),
+    decreases y,
+{
+    if y > 0 {
+        guard_exact(mask,y,slot);
+        guard_chain_exact(y,(x%y) as u64,guard_bits(mask,y),slot);
+    }
+}
+
+// Expected table references from the original operands, independent
+// of the VM's mask, branches, and table packing. 40 is "ok"; 41 pads
+// the 44 unused entries in a 64-column board.
+pub open spec fn expected_clock_keys(x:u64,y:u64) -> Seq<u64> {
+    let count = crate::native_k5::divisions(x,y);
+    Seq::new(21, |i:int| {
+        let k = i as u64;
+        if i == 20 {41u64} else if i < 8 {
+            if increment_seen(count as u64,k) {k} else {40u64}
+        } else if i < 16 {
+            if chain_seen(x,y,k) {k} else {40u64}
+        } else if guard_chain(x,y,k) {(24+2*(i-16)) as u64} else {40u64}
+    })
+}
+
+#[verifier::spinoff_prover]
+proof fn other_keys(x:u64,y:u64,mask:u64,count:u64,k:u64)
+    requires count > 0,count == crate::native_k5::divisions(x,y),
+        mask == mask & 65280u64,k < 20,k < 8 || k >= 16,
+    ensures board_flags(increment_bits(clock_guards(x,y,mask),count))[k as int]
+        == expected_clock_keys(x,y)[k as int],
+{
+    let g = clock_guards(x,y,mask);
+    let sel = increment_bits(g,count);
+    guard_chain_exact(x,y,mask,k);
+    increment_exact(g,count,k);
+    assert(!slot_set(mask,k) && (slot_set(g,k) == ((g >> k) & 1u64 != 0)))
+        by(bit_vector) requires mask == mask & 65280u64,k < 20,k < 8 || k >= 16;
+    if k == 0 {
+        assert(increment_column(0,1) == 0) by(compute_only);
+        assert(increment_seen(count,0));
+    }
+    if k >= 16 && increment_seen(count,k) {
+        let (old,j) = choose |old:u64,j:u64| old < count && j < 64 && #[trigger] increment_column(old,j) == k;
+        increment_digit(old,j);
+    }
+    assert(board_flags(sel)[k as int] == board_index(sel,k));
+}
+
+#[verifier::spinoff_prover]
+proof fn clock_keys_exact(x:u64,y:u64,mask:u64,count:u64)
+    requires count > 0,count == crate::native_k5::divisions(x,y),
+        mask == mask & 65280u64,
+        forall |k:u64| 8 <= k < 16 ==> board_flags(increment_bits(clock_guards(x,y,mask),count))[k as int]
+            == if #[trigger] chain_seen(x,y,k) {k} else {40u64},
+    ensures board_flags(increment_bits(clock_guards(x,y,mask),count)) == expected_clock_keys(x,y),
+{
+    let sel = increment_bits(clock_guards(x,y,mask),count);
+    assert forall |i:int| 0 <= i < 21 implies
+        (#[trigger] board_flags(sel)[i]) == expected_clock_keys(x,y)[i] by {
+        let k = i as u64;
+        if 8 <= i < 16 {
+            assert(board_flags(sel)[i] == if chain_seen(x,y,k) {k} else {40u64});
+        } else if i < 20 {
+            other_keys(x,y,mask,count,k);
+        }
+    }
+    assert(ext_equal(board_flags(sel),expected_clock_keys(x,y)));
+}
+
 // The guard and increment columns share the selector word with the
 // subtraction columns. Neither may change a subtraction table key.
 proof fn guard_preserves_trial(x:u64,y:u64,sel:u64,slot:u64)
@@ -18048,6 +18184,7 @@ impl ClockSelect {
             let x = l[0].value;
             let y = l[1].value;
             let sel = increment_bits(clock_guards(x,y,self.trial_mask()),l[11].value);
+            &&& self.trial_mask() == self.trial_mask() & 65280u64
             &&& slot_set(self.trial_mask(),slot) == chain_seen(x,y,slot)
             &&& slot_set(sel,slot) == chain_seen(x,y,slot)
             &&& board_flags(sel)[slot as int] == if chain_seen(x,y,slot) {slot} else {40u64}
@@ -18075,7 +18212,7 @@ impl ClockSelect {
 
 impl ColumnCall {
     /// For a successful clock_board trace, without assuming the count
-    /// or either guard mask. The emitted trial keys are exact given the
+    /// or either guard mask. All emitted keys are exact given the
     /// executed child paths below 28 divisions, unconditionally above.
     #[verifier::spinoff_prover]
     pub proof fn clock_trace(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
@@ -18119,6 +18256,10 @@ impl ColumnCall {
             &&& m < 28 ==> q.entered.active.slots[0] == l[0]
                 && q.entered.active.slots[1] == l[1] && q.entered.active.slots[2].value == m
             &&& m >= 28 ==> q.trial_mask() == 65280 && q.trial_cost() == 9
+            &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> {
+                &&& board_flags(sel) == expected_clock_keys(x,y)
+                &&& e.words()[s]@ == h.words()[s]@ + cat_words(&z,l[5].value,expected_clock_keys(x,y),21)
+            }
             &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> forall |slot:u64| 8 <= slot < 16 ==> {
                 let seen = chain_seen(x,y,slot);
                 &&& slot_set(q.trial_mask(),slot) == #[trigger] chain_seen(x,y,slot)
@@ -18152,6 +18293,7 @@ impl ColumnCall {
             let x = l[0].value;
             let y = l[1].value;
             let sel = increment_bits(clock_guards(x,y,q.trial_mask()),l[6].value);
+            q.emitted_trial(fs,clock,trial,guard,neg,8);
             assert forall |slot:u64| 8 <= slot < 16 implies {
                 let seen = chain_seen(x,y,slot);
                 &&& slot_set(q.trial_mask(),slot) == #[trigger] chain_seen(x,y,slot)
@@ -18160,6 +18302,7 @@ impl ColumnCall {
             } by {
                 q.emitted_trial(fs,clock,trial,guard,neg,slot);
             }
+            clock_keys_exact(x,y,q.trial_mask(),l[6].value);
         }
         let v = w.before_increment();
         let r = v.active.slots;
@@ -18825,6 +18968,7 @@ pub struct ProperScan {
     pub visits: Seq<EuclidGuard>,
     pub rounds: Seq<TrialDispatch>,
     pub returned: RowPoint,
+    pub output: SumPart,
     pub exit: RowPoint,
     pub full: bool,
 }
@@ -18845,7 +18989,8 @@ impl ProperScan {
             &&& r.steps(fs,id,slots,hard)
             &&& r.tail_steps(fs,id,to,done)
         }
-        &&& string_local(fs,id,self.returned,self.exit)
+        &&& self.output.steps(fs,id,174,177)
+        &&& self.output.at[174] == self.returned && self.output.at[177] == self.exit
     }
 
     pub open spec fn charge(self,i:int) -> int
@@ -18947,7 +19092,7 @@ impl ProperScan {
         }
     }
 
-    // PC 174 loads the last accumulated word. Finish itself is free.
+    // Read, mask and return only the eight trial columns. Finish is free.
     #[verifier::spinoff_prover]
     pub proof fn finish(self,fs:Seq<Function>,id:usize,neg:usize,slots:usize,hard:usize,
         count:u64)
@@ -18965,18 +19110,24 @@ impl ProperScan {
                 let b = self.exit;
                 let v = a.active.vm;
                 let w = b.active.vm;
-                &&& b.active.id == id && w.frame.pc == 175
+                &&& b.active.id == id && w.frame.pc == 177
                 &&& w.frame.base == v.frame.base && w.frame.depth == v.frame.depth
                 &&& b.callers == a.callers && b.heaps == a.heaps
-                &&& w.fuel + self.charge(0) + 1 == v.fuel
-                &&& w.stack == v.stack.push(self.returned.active.slots[8])
+                &&& w.fuel + self.charge(0) + 6 == v.fuel
+                &&& w.stack == v.stack.push(w.stack.last())
+                &&& w.stack.last().value == self.returned.active.slots[8].value & 65280u64
             }),
     {
         assert(self.visits.len() > 0);
         self.suffix(fs,id,neg,slots,hard,count,0);
+        let t = self.output;
+        t.execute(fs,id,174,Kind::Local(Local::Get(8)));
+        t.execute(fs,id,175,Kind::Local(Local::Push(65280)));
+        t.execute(fs,id,176,Kind::Op(7));
         let a = self.returned.active;
-        assert(fs[id as int].code@[174].kind == Kind::Local(Local::Get(8)));
-        assert(self.exit.active.vm.stack == a.vm.stack.push(a.slots[8]));
+        let s = t.at[176].active.vm.stack;
+        assert(s[s.len()-2] == a.slots[8] && s.last().value == 65280);
+        assert(ext_equal(s.drop_last().drop_last(),a.vm.stack));
     }
 }
 
@@ -19004,14 +19155,15 @@ impl FinalScan {
             let y = l[1].value;
             let count = l[11].value;
             let r = last_trials(x,y,trial_start_mask(x,y,count),count < 4);
+            &&& select.trial_mask() == select.trial_mask() & 65280u64
             &&& self.returns == r.2
             &&& select.trial_cost() == 14 + trial_start_cost(x,y,count) + r.1
-                + if r.2 {0int} else {scan.charge(0)+1}
+                + if r.2 {0int} else {scan.charge(0)+6}
             &&& if r.2 {select.trial_mask() == 65280} else {
                 &&& scan.outcome(0) && scan.start() == self.exit
                 &&& scan.start().active.slots[0] == l[0] && scan.start().active.slots[1] == l[1]
                 &&& scan.start().active.slots[8].value == r.0
-                &&& select.trial_mask() == scan.returned.active.slots[8].value
+                &&& select.trial_mask() == scan.returned.active.slots[8].value & 65280u64
                 &&& forall |j:int| 0 <= j < scan.rounds.len() ==>
                     #[trigger] scan.aligned(j,slots,hard,count)
             }
@@ -19021,6 +19173,9 @@ impl FinalScan {
         if !self.returns {
             scan.finish(fs,id,neg,slots,hard,select.start().active.slots[11].value);
         }
+        let v = scan.returned.active.slots[8].value;
+        assert((v & 65280u64) & 65280u64 == v & 65280u64 && 65280u64 & 65280u64 == 65280u64)
+            by(bit_vector);
     }
 }
 
@@ -19220,7 +19375,8 @@ impl FinalScan {
             let l = select.start().active.slots;
             let x = l[0].value;
             let y = l[1].value;
-            slot_set(select.trial_mask(),slot) == chain_seen(x,y,slot)
+            &&& select.trial_mask() == select.trial_mask() & 65280u64
+            &&& slot_set(select.trial_mask(),slot) == chain_seen(x,y,slot)
         }),
     {
         reveal(FinalScan::trial_path);
@@ -19235,6 +19391,9 @@ impl FinalScan {
         if self.returns {
             full_slot(slot);
         } else {
+            let before = scan.returned.active.slots[8].value;
+            assert(slot_set(before & 65280u64,slot) == slot_set(before,slot))
+                by(bit_vector) requires 8 <= slot < 16;
             assert(scan.visits.len() > 0);
             if scan.rounds.len() > 0 {
                 assert(scan.aligned(0,slots,hard,count));
