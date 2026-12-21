@@ -33742,6 +33742,7 @@ impl FieldReturn {
                     &&& s.subrange(q,h) == source_field(s,p,0) && self.load.vm.fuel <= y.vm.fuel
                     &&& y.vm.fuel + 3 + 86*(h-q) + (if h == run.stop {7int} else {78})
                         == x.active.vm.fuel
+                    &&& y.vm.fuel + first_scan_cost(s,p) == x.active.vm.fuel
                 }
             }),
             run.entry.first.fuel + 4 == self.entered.active.vm.fuel,
