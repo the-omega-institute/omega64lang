@@ -28804,6 +28804,330 @@ proof fn gap_equivalent(b:u64,e:u64,t:u64)
     }
 }
 
+// Split off the highest one x. The lower word r is empty or has
+// highest one y/2. Thus the zero run below x starts at y (both
+// endpoints are one-bit masks and y=1 includes the low boundary).
+spec fn run_top(p:u64,r:u64,x:u64,y:u64) -> bool {
+    &&& x != 0 && first_one(x) == x
+    &&& y != 0 && first_one(y) == y && y <= x
+    &&& r < y && (y == 1 || r & (y >> 1) != 0)
+    &&& p == x | r
+}
+
+spec fn run_borrow(b:u64,x:u64,y:u64) -> bool {
+    b & x != 0 && b & x.wrapping_sub(y) != 0
+}
+
+// A borrow from below the run must have passed the highest one
+// of r. In that case there was already a hit at or below that one.
+#[verifier::spinoff_prover]
+proof fn run_trial(p:u64,r:u64,b:u64,x:u64,y:u64)
+    requires run_top(p,r,x,y),
+    ensures last_hit(p,b) == (last_hit(r,b) || run_borrow(b,x,y)),
+{
+    assert(last_hit(p,b) == (last_hit(r,b) || run_borrow(b,x,y))) by(bit_vector)
+        requires run_top(p,r,x,y);
+}
+
+// Short runs at the top are included in the existing six masks.
+#[verifier::spinoff_prover]
+proof fn run_short(p:u64,r:u64,b:u64,x:u64,y:u64)
+    requires run_top(p,r,x,y),x >> 7 < y,run_borrow(b,x,y),
+    ensures aligned(p,b,6),
+{
+    let z = p ^ u64::MAX;
+    let a = p & (z << 1);
+    let c = a & (z << 2);
+    let d = c & (z << 3);
+    let f = d & (z << 4);
+    let g = f & (z << 5);
+    let h = g & (z << 6);
+    reveal_with_fuel(near_edges,7);
+    reveal_with_fuel(aligned,7);
+    let hit = aligned(p,b,6);
+    assert(hit == (a & b & (b << 1) != 0 || c & b & (b << 2) != 0
+        || d & b & (b << 3) != 0 || f & b & (b << 4) != 0
+        || g & b & (b << 5) != 0 || h & b & (b << 6) != 0));
+    assert(hit) by(bit_vector)
+        requires run_top(p,r,x,y),x >> 7 < y,run_borrow(b,x,y),
+            z == p ^ u64::MAX,a == p & (z << 1),c == a & (z << 2),
+            d == c & (z << 3),f == d & (z << 4),g == f & (z << 5),h == g & (z << 6),
+            hit == (a & b & (b << 1) != 0 || c & b & (b << 2) != 0
+                || d & b & (b << 3) != 0 || f & b & (b << 4) != 0
+                || g & b & (b << 5) != 0 || h & b & (b << 6) != 0);
+}
+
+spec fn run_pairs(b:u64,x:u64,l:u64) -> bool {
+    gap_found(b & sparse_mask(x),sparse_mask(x) >> l)
+}
+
+// Shifting the trial one position lower removes precisely the
+// divisor pairs whose upper bit was at x. At the low boundary the
+// maximum allowed distance shrinks by one as well.
+#[verifier::spinoff_prover]
+proof fn run_pair_step(b:u64,x:u64,y:u64,l:u64,k:u64,i:u64)
+    requires x > 1,first_one(x) == x,y <= x,y == 1u64 << l,l < 64,
+        k == (if l == 0 {0u64} else {(l-1) as u64}),i < 64,
+    ensures gap_pair(b & sparse_mask(x),sparse_mask(x) >> l,i)
+        == (gap_pair(b & sparse_mask(x >> 1),sparse_mask(x >> 1) >> k,i)
+            || (b & x != 0 && slot_set(b & x.wrapping_sub(y),i))),
+{
+    let a = sparse_mask(x);
+    let c = sparse_mask(x >> 1);
+    let m = a >> l;
+    let n = c >> k;
+    assert(c == x.wrapping_sub(1) && a == (c | x)) by(bit_vector)
+        requires x > 1,first_one(x) == x,a == sparse_mask(x),c == sparse_mask(x >> 1);
+    assert((l == 0 ==> n == c && m == a) && (l > 0 ==> m == n)) by(bit_vector)
+        requires l < 64,k == (if l == 0 {0u64} else {(l-1) as u64}),
+            a == sparse_mask(x),c == sparse_mask(x >> 1),m == a >> l,n == c >> k,
+            x > 1,first_one(x) == x;
+    assert((c & ((m ^ 1u64) << i)) == (c & ((n ^ 1u64) << i))) by(bit_vector)
+        requires i < 64,x > 1,first_one(x) == x,c == x.wrapping_sub(1),
+            a == (c | x),m == n || (n == c && m == a);
+    assert((x & ((m ^ 1u64) << i) != 0) == slot_set(x.wrapping_sub(y),i)) by(bit_vector)
+        requires i < 64,l < 64,y == 1u64 << l,x > 1,first_one(x) == x,
+            y <= x,m == sparse_mask(x) >> l;
+    assert(gap_pair(b & a,m,i) == (gap_pair(b & c,n,i)
+        || (b & x != 0 && slot_set(b & x.wrapping_sub(y),i)))) by(bit_vector)
+        requires i < 64,x > 1,first_one(x) == x,c == x.wrapping_sub(1),a == (c | x),
+            y > 0,y <= x,
+            (c & ((m ^ 1u64) << i)) == (c & ((n ^ 1u64) << i)),
+            (x & ((m ^ 1u64) << i) != 0) == slot_set(x.wrapping_sub(y),i);
+}
+
+// Lift the per-bit identity to existence of a pair in the window.
+#[verifier::spinoff_prover]
+proof fn run_pair_split(b:u64,x:u64,y:u64,l:u64,k:u64)
+    requires x > 1,first_one(x) == x,y <= x,y == 1u64 << l,l < 64,
+        k == (if l == 0 {0u64} else {(l-1) as u64}),
+    ensures run_pairs(b,x,l) == (run_pairs(b,x >> 1,k) || run_borrow(b,x,y)),
+{
+    let a = b & sparse_mask(x);
+    let m = sparse_mask(x) >> l;
+    let c = b & sparse_mask(x >> 1);
+    let n = sparse_mask(x >> 1) >> k;
+    if gap_found(a,m) {
+        let i = choose |i:u64| gap_pair(a,m,i);
+        run_pair_step(b,x,y,l,k,i);
+        if slot_set(b & x.wrapping_sub(y),i) {
+            assert(b & x.wrapping_sub(y) != 0) by(bit_vector)
+                requires slot_set(b & x.wrapping_sub(y),i);
+        }
+    }
+    if gap_found(c,n) {
+        let i = choose |i:u64| gap_pair(c,n,i);
+        run_pair_step(b,x,y,l,k,i);
+        assert(gap_pair(a,m,i));
+    }
+    if run_borrow(b,x,y) {
+        let z = b & x.wrapping_sub(y);
+        let i = eleven_high(z);
+        assert(slot_set(z,i)) by(bit_vector) requires i < 64,z >> i == 1;
+        run_pair_step(b,x,y,l,k,i);
+        assert(gap_pair(a,m,i));
+    }
+}
+
+// Every shift either aligns this endpoint with a divisor one or
+// still has to test the endpoint one position lower. Keep the short
+// masks in the induction so a run shorter than seven cannot be lost.
+#[verifier::spinoff_prover]
+proof fn run_coverage(p:u64,r:u64,b:u64,x:u64,y:u64,l:u64)
+    requires run_top(p,r,x,y),l < 64,y == 1u64 << l,!near_found(p,b,6),
+    ensures last_tail(p,b) == (last_tail(r,b) || run_pairs(b,x,l)),
+        x >> 7 < y ==> !run_pairs(b,x,l),
+    decreases x,
+{
+    last_shift(p,b);
+    last_shift(r,b);
+    run_trial(p,r,b,x,y);
+    near_shift(p,b,6);
+    if x >> 7 < y && run_borrow(b,x,y) {
+        run_short(p,r,b,x,y);
+        assert(false);
+    }
+    if x == 1 {
+        assert(y == 1 && p >> 1 == r >> 1 && !run_borrow(b,x,y) && x >> 7 < y && l == 0)
+            by(bit_vector) requires x == 1,run_top(p,r,x,y),l < 64,y == 1u64 << l;
+        let a = b & sparse_mask(x);
+        let m = sparse_mask(x) >> l;
+        assert forall |i:u64| #[trigger] gap_pair(a,m,i) implies false by {
+            assert(!gap_pair(a,m,i)) by(bit_vector) requires x == 1,a == b & sparse_mask(x),l == 0,m == sparse_mask(x) >> l;
+        }
+        assert(!run_pairs(b,x,l));
+    } else {
+        let k = if l == 0 {0u64} else {(l-1) as u64};
+        let v = 1u64 << k;
+        assert(run_top(p >> 1,r >> 1,x >> 1,v) && (x >> 1) < x
+            && (x >> 7 < y ==> (x >> 1) >> 7 < v)) by(bit_vector)
+            requires run_top(p,r,x,y),x > 1,l < 64,y == 1u64 << l,
+                k == (if l == 0 {0u64} else {(l-1) as u64}),v == 1u64 << k;
+        run_coverage(p >> 1,r >> 1,b,x >> 1,v,k);
+        run_pair_split(b,x,y,l,k);
+    }
+}
+
+// Stripping the top bit only discards witnesses of the short checks.
+#[verifier::spinoff_prover]
+proof fn run_lower(p:u64,r:u64,x:u64,b:u64,d:u64)
+    requires d <= 7,x > 0,first_one(x) == x,r == p & x.wrapping_sub(1),
+    ensures near_edges(r,d) == near_edges(p,d) & x.wrapping_sub(1),
+        near_found(r,b,d) ==> near_found(p,b,d),
+    decreases d,
+{
+    if d > 0 {
+        let j = (d-1) as u64;
+        run_lower(p,r,x,b,j);
+        let a = near_edges(p,j);
+        let e = near_edges(p,d);
+        let f = near_edges(r,d);
+        assert(f == e & x.wrapping_sub(1)) by(bit_vector)
+            requires x > 0,first_one(x) == x,r == p & x.wrapping_sub(1),d <= 7,
+                e == a & ((p ^ u64::MAX) << d),
+                f == (a & x.wrapping_sub(1)) & ((r ^ u64::MAX) << d);
+        assert(near_match(f,b,d) ==> near_match(e,b,d)) by(bit_vector)
+            requires f == e & x.wrapping_sub(1);
+    }
+}
+
+spec fn run_edges(p:u64) -> u64 {
+    let z = p ^ u64::MAX;
+    p & (z << 1) & (z << 2) & (z << 3) & (z << 4) & (z << 5) & (z << 6) & (z << 7)
+}
+
+// Keep the start bits only through the highest endpoint. No bit
+// beyond it can begin a closed run. The open tail is handled outside.
+#[verifier::spinoff_prover]
+proof fn run_masks(p:u64,r:u64,x:u64,y:u64)
+    requires run_top(p,r,x,y),
+    ensures near_edges(p,7) == (near_edges(r,7) | (if x >> 7 >= y {x} else {0u64})),
+        sparse_starts(p) & sparse_mask(x) ==
+            ((sparse_starts(r) & y.wrapping_sub(1)) | (if x >> 7 >= y {y} else {0u64})),
+{
+    reveal_with_fuel(near_edges,8);
+    assert(near_edges(p,7) == run_edges(p));
+    assert(near_edges(r,7) == run_edges(r));
+    assert(run_edges(p) == (run_edges(r) | (if x >> 7 >= y {x} else {0u64}))) by(bit_vector)
+        requires run_top(p,r,x,y);
+    assert((sparse_starts(p) & y.wrapping_sub(1)) == (sparse_starts(r) & y.wrapping_sub(1)))
+        by(bit_vector) requires run_top(p,r,x,y);
+    assert(sparse_starts(p) & sparse_mask(x) ==
+        ((sparse_starts(p) & y.wrapping_sub(1)) | (if x >> 7 >= y {y} else {0u64})))
+        by(bit_vector) requires run_top(p,r,x,y);
+}
+
+spec fn run_through(x:u64) -> u64 {
+    if x == 0 {0u64} else {sparse_mask(x)}
+}
+
+spec fn run_high(p:u64,x:u64) -> bool {
+    if x == 0 {p == 0} else {first_one(x) == x && x <= p <= sparse_mask(x)}
+}
+
+proof fn run_high_bit(p:u64) -> (x:u64)
+    ensures run_high(p,x),
+{
+    if p == 0 {0u64}
+    else {
+        let j = eleven_high(p);
+        let x = 1u64 << j;
+        assert(run_high(p,x)) by(bit_vector) requires j < 64,p >> j == 1,x == 1u64 << j;
+        x
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn run_append(b:u64,x:u64,y:u64,e:u64,t:u64)
+    requires first_one(x) == x,first_one(y) == y,0 < y <= x,
+        sparse_mask(x) & e == 0,sparse_mask(x) & t == 0,
+    ensures gap_scan(b,e | x,t | y) == (gap_found(b & sparse_mask(x),sparse_mask(x) / y)
+        || gap_scan(b,e,t)),
+{
+    let a = e | x;
+    let c = t | y;
+    assert(a & a.wrapping_sub(1) == e && e < a && first_one(c) == y && c ^ y == t
+        && sparse_mask(a) == sparse_mask(x) && y <= sparse_mask(x)) by(bit_vector)
+        requires a == e | x,c == t | y,first_one(x) == x,first_one(y) == y,0 < y <= x,
+            sparse_mask(x) & e == 0,sparse_mask(x) & t == 0;
+}
+
+// The VM consumes low endpoints first. Prove the statement with an
+// arbitrary higher suffix so the induction can remove the highest one.
+// The two remaining masks then begin at exactly the next window.
+#[verifier::spinoff_prover]
+proof fn run_scan(p:u64,b:u64,x:u64,e:u64,t:u64)
+    requires run_high(p,x),!near_found(p,b,6),run_through(x) & e == 0,run_through(x) & t == 0,
+    ensures gap_scan(b,near_edges(p,7) | e,(sparse_starts(p) & run_through(x)) | t)
+        == (last_tail(p,b) || gap_scan(b,e,t)),
+    decreases p,
+{
+    if x == 0 {
+        near_shift(p,b,7);
+        assert(p == 0 && p >> 1 >= p && (0u64 | e) == e
+            && ((sparse_starts(p) & run_through(x)) | t) == t) by(bit_vector)
+            requires x == 0,run_high(p,x);
+        assert(!last_tail(p,b));
+        return;
+    }
+    let r = p & x.wrapping_sub(1);
+    let h = run_high_bit(r);
+    let y = if h == 0 {1u64} else {h << 1};
+    assert(run_top(p,r,x,y) && r < p && run_through(h) == y.wrapping_sub(1)) by(bit_vector)
+        requires run_high(p,x),x != 0,r == p & x.wrapping_sub(1),run_high(r,h),
+            y == (if h == 0 {1u64} else {h << 1});
+    let l = eleven_high(y);
+    assert(y == 1u64 << l) by(bit_vector) requires first_one(y) == y,l < 64,y >> l == 1;
+    run_coverage(p,r,b,x,y,l);
+    run_masks(p,r,x,y);
+    run_lower(p,r,x,b,6);
+    let long = x >> 7 >= y;
+    let ne = e | (if long {x} else {0u64});
+    let nt = t | (if long {y} else {0u64});
+    assert(run_through(h) & ne == 0 && run_through(h) & nt == 0) by(bit_vector)
+        requires run_through(h) == y.wrapping_sub(1),run_top(p,r,x,y),
+            sparse_mask(x) & e == 0,sparse_mask(x) & t == 0,
+            ne == e | (if long {x} else {0u64}),nt == t | (if long {y} else {0u64});
+    run_scan(r,b,h,ne,nt);
+    let a = near_edges(r,7);
+    let v = sparse_starts(r) & run_through(h);
+    assert((near_edges(p,7) | e) == (a | ne) &&
+        ((sparse_starts(p) & run_through(x)) | t) == (v | nt)) by {
+        let f = near_edges(p,7);
+        let g = sparse_starts(p) & run_through(x);
+        assert((f | e) == (a | ne) && (g | t) == (v | nt)) by(bit_vector)
+            requires f == a | (if long {x} else {0u64}),g == v | (if long {y} else {0u64}),
+                ne == e | (if long {x} else {0u64}),nt == t | (if long {y} else {0u64});
+    }
+    if long {
+        run_append(b,x,y,e,t);
+        vstd::bits::lemma_u64_pow2_no_overflow(l as nat);
+        vstd::bits::lemma_u64_shl_is_mul(1,l);
+        vstd::bits::lemma_u64_shr_is_div(sparse_mask(x),l);
+        assert(y == pow2(l as nat));
+        assert(gap_scan(b,ne,nt) == (run_pairs(b,x,l) || gap_scan(b,e,t)));
+    } else {
+        assert(ne == e && nt == t) by(bit_vector) requires ne == e | 0u64,nt == t | 0u64;
+    }
+}
+
+proof fn run_exact(p:u64,b:u64)
+    requires !near_found(p,b,6),
+    ensures sparse_scan(b,near_edges(p,7),sparse_starts(p)) == last_tail(p,b),
+{
+    let x = run_high_bit(p);
+    let a = run_through(x);
+    let t = sparse_starts(p) & (a ^ u64::MAX);
+    assert(a & 0u64 == 0 && a & t == 0 &&
+        ((sparse_starts(p) & a) | t) == sparse_starts(p)) by(bit_vector)
+        requires t == sparse_starts(p) & (a ^ u64::MAX);
+    run_scan(p,b,x,0,t);
+    let e = near_edges(p,7);
+    assert(e | 0u64 == e) by(bit_vector);
+    assert(!gap_scan(b,0,t));
+    gap_equivalent(b,e,sparse_starts(p));
+}
+
 pub struct SparseLast {
     pub visits: Seq<SumPart>,
     pub hit: bool,
@@ -29050,12 +29374,8 @@ impl SumPart {
         } else {
             &&& self.steps(fs,id,153,162) && self.trial_start_if(fs,id,162,164)
             &&& if self.trial_start_taken(162) {
-                let l = z[167].active.slots;
                 &&& string_dispatch(fs,id,z[163],z[167])
                 &&& scan.steps(self,fs,id,end)
-                // Remaining correspondence: pairing the windows and covering all borrows.
-                &&& gap_scan(l[1].value,l[2].value,sparse_starts(l[0].value))
-                    == last_tail(l[0].value,l[1].value)
             } else {self.steps(fs,id,164,165) && end == z[165]}
         }
     }
@@ -29101,7 +29421,7 @@ impl SumPart {
             assert(c.at[167].active.vm.frame.pc == 167);
             assert(c.at[167].active.slots[2].value == near_edges(p,7));
             scan.result(c,fs,id,end);
-            gap_equivalent(b,near_edges(p,7),sparse_starts(p));
+            run_exact(p,b);
         } else {
             c.near_op(fs,id,164);
             near_exact(p,b);
