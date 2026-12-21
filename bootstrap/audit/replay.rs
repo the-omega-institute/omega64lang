@@ -1674,13 +1674,13 @@ mod call_regressions {
             stack[1].value
         };
         let mut probe=source::parse(COMPILER.as_bytes()).unwrap();
-        for pc in [390,443,600,609,638,644] {
+        for pc in [389,443,600,609,638,644] {
             probe[id].code[pc].kind=Kind::Local(Local::Push(pc as u64));
             probe[id].code[pc+1].kind=Kind::Return;
         }
         for (a,b,s,pc) in [(11,7,0x4f00,600),(10,14,0x4f00,600),(18,7,0xef00,609),
             (30,7,0x4f00,638),(28,14,0x4f00,443),(18,7,0x4f00,644),(10,13,0x4f00,644),
-            (u64::MAX,u64::MAX-1,0x4f00,390)] {
+            (u64::MAX,u64::MAX-1,0x4f00,389)] {
             assert_eq!(run(&probe,a,b,s,0),pc,"{a}/{b} seed={s:#x}");
         }
         // Two or more consecutive ones with both wrapped and non-wrapped ends.
