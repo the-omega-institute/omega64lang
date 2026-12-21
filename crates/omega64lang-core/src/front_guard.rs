@@ -10201,6 +10201,13 @@ impl ColumnInit {
         assert(a.active.kind(fs) == Kind::Op(12));
         a.allocate_word(fs,seq![],b,self.ready[p]);
         assert(b.active.vm.frame.pc == p+1);
+        let c = self.at[p+2];
+        let j = if p == 0 {14int} else {11int};
+        assert(b.active.kind(fs) == Kind::Local(Local::Set(j as usize)));
+        assert(b.active.vm.stack.last() == arg(a.heaps.last().words().len() as u64));
+        assert(ext_equal(b.active.vm.stack.drop_last(),a.active.vm.stack));
+        assert(c.active.slots == a.active.slots.update(j,b.active.vm.stack.last()));
+        assert(init_frame(a,c,p+2,3));
     }
 
     proof fn string(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>, i: int)
@@ -10270,6 +10277,86 @@ impl ColumnInit {
         assert(b.heaps.last().words()[n as int] == x.words()[n as int]);
     }
 
+    proof fn prefix(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>, i: nat)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,id,bytes), i <= 4,
+            self.at[0].active.id == id, self.at[0].active.vm.frame.pc == 0,
+            self.at[0].active.vm.stack.len() == self.at[0].active.vm.frame.base,
+            self.at[0].active.slots.len() == 15,
+            self.at[0].heaps.len() > 0, self.at[0].heaps.last().valid(),
+        ensures ({
+            let a = self.at[0];
+            let b = self.at[2+3*i];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let n = h.words().len() as int;
+            &&& init_frame(a,b,2+3*i,3+5*i)
+            &&& b.active.slots == a.active.slots.update(14,arg(n as u64))
+            &&& z.words().len() == n+1+i && z.words()[n]@.len() == i
+            &&& z.used() == h.used()+18*i && z.active() == h.active()+18*i
+            &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
+            &&& forall |j:int| 0 <= j < i ==> (#[trigger] z.words()[n+1+j])@ == arg_bytes(j)
+                && z.words()[n]@[j] == n+1+j
+        }),
+        decreases i,
+    {
+        if i == 0 {
+            self.buffer(fs,parent,id,bytes,0);
+        } else {
+            self.prefix(fs,parent,id,bytes,(i-1) as nat);
+            let n = self.at[0].heaps.last().words().len() as int;
+            let p = 2+3*(i-1);
+            let h = self.at[p].heaps.last();
+            let x = self.at[p+2].heaps.last();
+            let z = self.at[p+3].heaps.last();
+            crate::buffer_rules::replay_limits();
+            assert(n+i <= u64::MAX);
+            self.string(fs,parent,id,bytes,i-1);
+            assert forall |j:int| 0 <= j < n implies #[trigger] z.words()[j] == self.at[0].heaps.last().words()[j] by {
+                assert(z.words()[j] == x.words()[j] && x.words()[j] == h.words()[j]);
+            }
+            assert forall |j:int| 0 <= j < i implies (#[trigger] z.words()[n+1+j])@ == arg_bytes(j)
+                && z.words()[n]@[j] == n+1+j by {
+                if j < i-1 {
+                    let t = n+1+j;
+                    assert(z.words()[t] == x.words()[t] && x.words()[t] == h.words()[t]);
+                    assert(h.words()[n+1+j]@ == arg_bytes(j));
+                }
+            }
+        }
+    }
+
+    proof fn finish(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,id,bytes),
+            self.at[0].active.id == id, self.at[0].active.vm.frame.pc == 0,
+            self.at[0].active.vm.stack.len() == self.at[0].active.vm.frame.base,
+            self.at[0].active.slots.len() == 15, self.at[0].heaps.len() > 0, self.at[0].heaps.last().valid(),
+        ensures ({
+            let a = self.at[0];
+            let b = self.at[16];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let n = h.words().len() as int;
+            &&& init_frame(a,b,16,26)
+            &&& b.active.slots == a.active.slots.update(14,arg(n as u64)).update(11,arg((n+5) as u64))
+            &&& z.words().len() == n+6 && z.words()[n+5]@.len() == 0
+            &&& z.used() == h.used()+72 && z.active() == h.active()+72
+            &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
+            &&& z.words()[n]@.len() == 4
+            &&& forall |j:int| 0 <= j < 4 ==> (#[trigger] z.words()[n+1+j])@ == arg_bytes(j)
+                && z.words()[n]@[j] == n+1+j
+        }),
+    {
+        self.prefix(fs,parent,id,bytes,4);
+        self.buffer(fs,parent,id,bytes,14);
+        let n = self.at[0].heaps.last().words().len() as int;
+        let x = self.at[14].heaps.last();
+        let z = self.at[16].heaps.last();
+        assert(z.words()[n] == x.words()[n]);
+        assert forall |j:int| 0 <= j < 4 implies (#[trigger] z.words()[n+1+j])@ == arg_bytes(j)
+            && z.words()[n]@[j] == n+1+j by {
+            assert(z.words()[n+1+j] == x.words()[n+1+j]);
+        }
+    }
 }
 
 /// A successful loop iteration. The string builder between arithmetic and
