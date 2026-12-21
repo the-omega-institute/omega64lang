@@ -16223,6 +16223,111 @@ const SLOTS_ONES: [Kind;59] = {
     ]
 };
 
+const SLOTS_TOP: [Kind;39] = {
+    use Kind::{Local as L,Op,Call,If,End,Else,Return};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(4)),L(Set(17)),L(Get(2)),L(Get(4)),Op(9),L(Set(14)),
+        L(Get(4)),L(Push(1)),Op(10),L(Get(14)),L(Push(2)),Op(11),Call(0),Op(7),
+        L(Get(14)),L(Get(14)),L(Push(1)),Op(1),Op(7),Call(0),Op(7),If(537),
+        L(Get(14)),L(Set(17)),L(Get(13)),L(Get(17)),Op(11),If(536),
+        L(Get(0)),L(Get(1)),L(Get(14)),L(Get(13)),Call(0),Return,End(None),
+        Else(540),L(Push(0)),L(Set(14)),End(None),
+    ]
+};
+
+const CLOCK_TAIL: [Kind;63] = {
+    use Kind::{Local as L,Op,Call,If,End};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(0)),L(Push(1024)),Op(8),L(Set(0)),L(Get(1)),L(Push(63)),Op(6),Call(0),
+        If(14),L(Get(0)),L(Push(2048)),Op(8),L(Set(0)),End(None),
+        L(Get(3)),If(43),L(Get(0)),L(Push(16640)),Op(8),L(Set(0)),
+        L(Get(3)),L(Get(3)),L(Push(1)),Op(1),Op(7),
+        If(31),L(Get(0)),L(Push(4096)),Op(8),L(Set(0)),End(None),
+        L(Get(3)),L(Get(3)),L(Push(1)),Op(0),Op(7),
+        If(42),L(Get(0)),L(Push(8192)),Op(8),L(Set(0)),End(None),End(None),
+        L(Get(2)),L(Push(63)),Op(6),Call(0),
+        L(Get(3)),L(Get(3)),L(Push(1)),Op(6),Op(8),L(Push(9223372036854775807)),Op(10),Call(0),Op(8),
+        If(62),L(Get(0)),L(Push(512)),Op(8),L(Set(0)),End(None),L(Get(0)),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn tail_op(p:int,neg:usize) -> Kind {
+    if p == 7 || p == 46 || p == 54 {Kind::Call(neg)} else {CLOCK_TAIL@[p]}
+}
+
+spec fn top_op(p:int,neg:usize,tail:usize) -> Kind {
+    if p == 513 || p == 520 {Kind::Call(neg)}
+    else if p == 533 {Kind::Call(tail)}
+    else {SLOTS_TOP@[p-501]}
+}
+
+spec fn tail_id(fs:Seq<Function>,id:usize) -> usize {
+    match fs[id as int].code@[533].kind { Kind::Call(t) => t, _ => 0 }
+}
+
+spec fn tail_code(fs:Seq<Function>,tail:usize,neg:usize) -> bool {
+    let f = fs[tail as int];
+    &&& neg < tail < fs.len() && f.args == 4 && f.slots == 4
+    &&& f.code@.len() == 64 && f.code@[63].kind == Kind::Finish
+    &&& forall |p:int| 0 <= p < 63 ==> (#[trigger] f.code@[p]).kind == tail_op(p,neg)
+}
+
+spec fn slots_top_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    let t = tail_id(fs,id);
+    &&& id < fs.len() && fs[id as int].code@.len() > 540
+    &&& t < id && tail_code(fs,t,neg)
+    &&& forall |p:int| 501 <= p < 540 ==> (#[trigger] fs[id as int].code@[p]).kind == top_op(p,neg,t)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> slots_top_code(fs@,id,neg),
+))]
+fn check_slots_top(fs:&[Function],id:usize,neg:usize) -> bool {
+    if id >= fs.len() || fs[id].code.len() <= 540 { return false; }
+    let c = &fs[id].code;
+    let Kind::Call(t) = c[533].kind else {return false;};
+    if t >= id || t <= neg {return false;}
+    let f = &fs[t];
+    if f.args != 4 || f.slots != 4 || f.code.len() != 64 || !matches!(f.code[63].kind,Kind::Finish) {
+        return false;
+    }
+    let mut p = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 0 <= p <= 63, f.code.len() == 64,
+            forall |i:int| 0 <= i < p ==> (#[trigger] f.code@[i]).kind == tail_op(i,neg),
+        decreases 63-p,
+    ))]
+    while p < 63 {
+        let op = if matches!(p,7|46|54) {Kind::Call(neg)} else {CLOCK_TAIL[p]};
+        if !same_div_op(f.code[p].kind,op) {return false;}
+        p += 1;
+    }
+    p = 501;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 501 <= p <= 540, c.len() > 540,
+            forall |i:int| 501 <= i < p ==> (#[trigger] c@[i]).kind == top_op(i,neg,t),
+        decreases 540-p,
+    ))]
+    while p < 540 {
+        let op = match p {
+            513|520 => Kind::Call(neg),
+            533 => Kind::Call(t),
+            _ => SLOTS_TOP[p-501],
+        };
+        if !match op {
+            Kind::Return => matches!(c[p].kind,Kind::Return),
+            _ => same_div_op(c[p].kind,op),
+        } {return false;}
+        p += 1;
+    }
+    true
+}
+
 const SLOTS_SHIFTED: [Kind;109] = {
     use Kind::{Local as L,Op,Call,If,End,Return};
     use Local::{Get,Set,Push};
@@ -16263,7 +16368,7 @@ spec fn ones_op(p:int,neg:usize,used:usize) -> Kind {
 
 pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
     &&& slots_early_code(fs,id,neg,used)
-    &&& fs[id as int].code@.len() > 501
+    &&& slots_top_code(fs,id,neg)
     &&& fs[id as int].code@[390].kind == Kind::Return
     &&& forall |p:int| 392 <= p < 501 ==> (#[trigger] fs[id as int].code@[p]).kind == shifted_op(p,neg)
     &&& forall |p:int| 331 <= p < 390 ==> (#[trigger] fs[id as int].code@[p]).kind == ones_op(p,neg,used)
@@ -16274,7 +16379,7 @@ pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usiz
     ensures ok ==> slots_ones_code(fs@,id,neg,used),
 ))]
 pub fn check_slots_ones(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
-    if !check_slots_early(fs,id,neg,used) || fs[id].code.len() <= 501 { return false; }
+    if !check_slots_early(fs,id,neg,used) || !check_slots_top(fs,id,neg) { return false; }
     let c = &fs[id].code;
     let mut p = 331usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -22014,7 +22119,7 @@ impl SlotsOnesTrace {
 spec fn short_ready(l:Seq<ReplayWord>,slot:u64) -> bool {
     let a = l[1].value;
     let b = l[2].value;
-    &&& b > 0 && l[13].value == a >> 1
+    &&& b > 0 && b != 3 && l[13].value == a >> 1
     &&& l[4].value == b & 0u64.wrapping_sub(b)
     &&& a != 0 && l[4].value != 1 ==> slot_set(l[0].value,12)
     &&& l[5].value == if b >> 63 == 0 { b << 1 } else { u64::MAX }
@@ -22600,6 +22705,177 @@ impl SlotsOnesTrace {
             self.borrow_result(r,fs,id,neg,used);
             shifted_exact(s,a,b,slot);
         }
+    }
+}
+
+// The direct clock_tail call sees every proper prefix, starting at a>>1.
+// For b = top + 1 they are all below top. Only bit 0 and bit h of b
+// are set. At h a borrow occurs exactly for the zero prefix.
+spec fn tail_first(s:u64,a:u64) -> u64 {
+    if a >> 63 == 0 { (s | 1024u64) | 2048u64 } else {s | 1024u64}
+}
+
+spec fn tail_middle(s:u64,p:u64) -> u64 {
+    if p == 0 {s} else {
+        let t = s | 16640u64;
+        let u = if p & p.wrapping_sub(1) != 0 { t | 4096u64 } else {t};
+        if p & p.wrapping_add(1) != 0 {u | 8192u64} else {u}
+    }
+}
+
+spec fn tail_word(s:u64,a:u64,top:u64,p:u64) -> u64 {
+    let t = tail_middle(tail_first(s,a),p);
+    if top >> 63 == 0 || (p | (p >> 1)) != 9223372036854775807u64 {t | 512u64} else {t}
+}
+
+spec fn tail_hit(a:u64,top:u64,slot:u64) -> bool {
+    let p = a >> 1;
+    ||| slot == 8 && p != 0
+    ||| slot == 9 && (top >> 63 == 0 || (p | (p >> 1)) != 9223372036854775807u64)
+    ||| slot == 10
+    ||| slot == 11 && a >> 63 == 0
+    ||| slot == 12 && p & p.wrapping_sub(1) != 0
+    ||| slot == 13 && p & p.wrapping_add(1) != 0
+    ||| slot == 14 && p != 0
+}
+
+spec fn direct_tail(a:u64,b:u64,top:u64) -> bool {
+    top >= 4 && top & top.wrapping_sub(1) == 0 && b == top | 1u64 && a >> 1 < top
+}
+
+proof fn tail_shape(a:u64,b:u64,top:u64)
+    requires direct_tail(a,b,top),
+    ensures b > 0,(a >> 1) >> 1 < b, top <= 9223372036854775808u64,
+{
+    assert(b > 0 && (a >> 1) >> 1 < b && top <= 9223372036854775808u64)
+        by(bit_vector) requires direct_tail(a,b,top);
+}
+
+proof fn tail_witness(a:u64,b:u64,top:u64,slot:u64,k:u64,j:u64)
+    requires direct_tail(a,b,top), 1 <= k < 64, j < 64,
+        crate::division_proof::trial_column(a >> k,b,j) == slot,
+    ensures pair_seen(a,b,slot),
+{
+    tail_shape(a,b,top);
+    ones_unreduced(a,b,k);
+    assert(crate::division_proof::trial_column(crate::division_proof::trial_word(a,b,k),b,j) == slot);
+    assert(trial_seen(a,b,k,slot));
+}
+
+#[verifier::spinoff_prover]
+proof fn tail_set_witness(a:u64,b:u64,top:u64,slot:u64)
+    requires direct_tail(a,b,top),tail_hit(a,top,slot),slot == 12 || slot == 13,
+    ensures pair_seen(a,b,slot),
+{
+    use crate::division_proof::trial_column;
+    let p = a >> 1;
+    if slot == 12 {
+        // The highest one has a lower one, so no borrow reaches it.
+        assert(p & p.wrapping_sub(1) != 0 && p > 0) by(bit_vector)
+            requires p == a >> 1,tail_hit(a,top,12);
+        let j = eleven_high(p);
+        assert(trial_column(p,b,j) == 12) by(bit_vector)
+            requires j < 64,p >> j == 1,p & p.wrapping_sub(1) != 0,
+                direct_tail(a,b,top),p == a >> 1;
+        tail_witness(a,b,top,slot,1,j);
+    } else {
+        // Move an adjacent 10 to the low two bits. Bit 1 borrows.
+        let rises = (p & (!(p << 1))) & 0xfffffffffffffffeu64;
+        assert(rises != 0) by(bit_vector) requires p == a >> 1,tail_hit(a,top,13),
+            rises == (p & (!(p << 1))) & 0xfffffffffffffffeu64;
+        let k = eleven_high(rises);
+        assert(k >= 1 && (a >> k) & 3u64 == 2) by(bit_vector)
+            requires k < 64,rises >> k == 1,p == a >> 1,
+                rises == (p & (!(p << 1))) & 0xfffffffffffffffeu64;
+        assert(trial_column(a >> k,b,1) == 13) by(bit_vector)
+            requires (a >> k) & 3u64 == 2,direct_tail(a,b,top);
+        tail_witness(a,b,top,slot,k,1);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn tail_sound(a:u64,b:u64,top:u64,slot:u64)
+    requires direct_tail(a,b,top),tail_hit(a,top,slot),
+    ensures pair_seen(a,b,slot),
+{
+    use crate::division_proof::trial_column;
+    let p = a >> 1;
+    if slot == 12 || slot == 13 { tail_set_witness(a,b,top,slot); }
+    else if slot == 9 && top >> 63 != 0 {
+        // With no column above h, the borrow at a divisor zero
+        // must come from a prefix ending in at least two zeroes.
+        let zeros = (p | (p >> 1)) ^ 9223372036854775807u64;
+        assert(zeros != 0) by(bit_vector)
+            requires tail_hit(a,top,9),top >> 63 != 0,p == a >> 1,
+                zeros == (p | (p >> 1)) ^ 9223372036854775807u64;
+        let i = eleven_high(zeros);
+        let k = i.wrapping_add(1);
+        assert(1 <= k < 64 && (a >> k) & 3u64 == 0) by(bit_vector)
+            requires k == i.wrapping_add(1),i < 64,zeros >> i == 1,
+                p == a >> 1,zeros == (p | (p >> 1)) ^ 9223372036854775807u64;
+        assert(trial_column(a >> k,b,1) == 9) by(bit_vector)
+            requires (a >> k) & 3u64 == 0,direct_tail(a,b,top);
+        tail_witness(a,b,top,slot,k,1);
+    } else if slot == 8 || slot == 14 {
+        assert(a >= 2) by(bit_vector) requires tail_hit(a,top,slot),slot == 8 || slot == 14;
+        let k = eleven_high(a);
+        let j = if slot == 8 {1u64} else {0u64};
+        assert(k >= 1 && trial_column(a >> k,b,j) == slot) by(bit_vector)
+            requires k < 64,a >> k == 1,a >= 2,direct_tail(a,b,top),
+                j == if slot == 8 {1u64} else {0u64},slot == 8 || slot == 14;
+        tail_witness(a,b,top,slot,k,j);
+    } else {
+        let h = eleven_high(top);
+        let j = if slot == 9 {63u64} else if slot == 10 && a >> 63 == 0 {0u64} else {h};
+        assert(trial_column(a >> 63,b,j) == slot) by(bit_vector)
+            requires direct_tail(a,b,top),h < 64,top >> h == 1,
+                j == if slot == 9 {63u64} else if slot == 10 && a >> 63 == 0 {0u64} else {h},
+                tail_hit(a,top,slot),slot != 8,slot != 14,slot != 12,slot != 13,
+                slot == 9 ==> top >> 63 == 0;
+        tail_witness(a,b,top,slot,63,j);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn tail_complete(a:u64,b:u64,top:u64,k:u64,j:u64)
+    requires direct_tail(a,b,top),1 <= k < 64,j < 64,
+    ensures tail_hit(a,top,crate::division_proof::trial_column(a >> k,b,j)),
+{
+    use crate::division_proof::trial_column;
+    let p = a >> 1;
+    let n = a >> k;
+    let col = trial_column(n,b,j);
+    assert(n < top && (n == 0 ==> a >> 63 == 0)
+        && (n != 0 ==> p != 0)
+        && (p & p.wrapping_sub(1) == 0 ==> n & n.wrapping_sub(1) == 0)
+        && (p & p.wrapping_add(1) == 0 ==> n & n.wrapping_add(1) == 0))
+        by(bit_vector) requires n == a >> k,p == a >> 1,1 <= k < 64,p < top;
+    assert((8 <= col <= 14) && (col == 8 || col == 14 ==> n != 0)
+        && (col == 11 ==> n == 0) && (col == 12 ==> n & n.wrapping_sub(1) != 0)
+        && (col == 13 ==> n & n.wrapping_add(1) != 0)
+        && (col == 9 && top >> 63 != 0 ==> n & 3u64 == 0))
+        by(bit_vector) requires direct_tail(a,b,top),n < top,j < 64,col == trial_column(n,b,j);
+    if col == 9 && top >> 63 != 0 {
+        assert((p | (p >> 1)) != 9223372036854775807u64) by(bit_vector)
+            requires p == a >> 1,1 <= k < 64,(a >> k) & 3u64 == 0;
+    }
+}
+
+proof fn tail_exact(s:u64,a:u64,b:u64,top:u64,slot:u64)
+    requires direct_tail(a,b,top),8 <= slot < 16,trial_seen(a,b,0,slot) ==> slot_set(s,slot),
+    ensures slot_set(tail_word(s,a,top,a >> 1),slot) == (slot_set(s,slot) || pair_seen(a,b,slot)),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    assert(slot_set(tail_word(s,a,top,a >> 1),slot) == (slot_set(s,slot) || tail_hit(a,top,slot)))
+        by(bit_vector) requires 8 <= slot < 16;
+    if tail_hit(a,top,slot) {tail_sound(a,b,top,slot);}
+    if pair_seen(a,b,slot) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot);
+        if k == 0 {return;}
+        let j = choose |j:u64| j < 64 && #[trigger] trial_column(trial_word(a,b,k),b,j) == slot;
+        tail_shape(a,b,top);
+        ones_unreduced(a,b,k);
+        tail_complete(a,b,top,k,j);
     }
 }
 
