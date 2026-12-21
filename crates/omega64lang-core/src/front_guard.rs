@@ -15446,8 +15446,8 @@ const CLOCK_LAST: [Kind;49] = {
     ]
 };
 
-const LAST_PREFIX: [Kind;167] = {
-    use Kind::{Local as L,Op,If,End,Return,Else,Call};
+const LAST_PREFIX: [Kind;240] = {
+    use Kind::{Local as L,Op,If,End,Return,Loop,Break,Else,Call};
     use Local::{Get,Push,Set};
     [
         L(Get(0)),L(Push(32768)),Op(11),If(9),L(Get(0)),L(Get(1)),Call(0),
@@ -15473,7 +15473,18 @@ const LAST_PREFIX: [Kind;167] = {
         Op(7),L(Set(4)),L(Get(2)),L(Get(4)),L(Push(0)),L(Get(4)),Op(1),
         Op(8),Op(7),If(153),L(Push(32768)),Return,End(None),L(Get(2)),
         L(Get(3)),L(Push(7)),Op(5),Op(7),L(Push(18446744073709551488)),Op(7),L(Set(2)),
-        L(Get(2)),If(164),Else(167),L(Push(0)),Return,End(None),
+        L(Get(2)),If(164),Else(167),L(Push(0)),Return,End(None),L(Get(3)),
+        L(Get(3)),L(Push(1)),Op(6),Op(7),L(Set(5)),L(Get(5)),L(Get(5)),
+        L(Push(2)),Op(6),Op(7),L(Set(5)),L(Get(5)),L(Get(5)),L(Push(3)),
+        Op(6),Op(7),L(Set(5)),L(Get(5)),L(Get(0)),L(Push(1)),Op(5),
+        L(Push(1)),Op(8),Op(7),L(Set(5)),Loop,L(Get(2)),If(197),
+        Else(199),Break(239),End(None),L(Get(2)),L(Push(1)),Op(1),L(Set(6)),
+        L(Get(2)),L(Get(6)),Op(9),L(Set(8)),L(Get(2)),L(Get(6)),Op(7),
+        L(Set(2)),L(Get(5)),L(Push(0)),L(Get(5)),Op(1),Op(7),L(Set(7)),
+        L(Get(1)),L(Get(8)),Op(7),L(Set(9)),L(Get(9)),L(Get(8)),L(Get(7)),
+        Op(3),Op(2),L(Get(9)),Op(7),L(Get(9)),Op(11),If(234),
+        L(Push(32768)),Return,End(None),L(Get(5)),L(Get(7)),Op(9),L(Set(5)),
+        End(Some(193)),L(Push(0)),
     ]
 };
 
@@ -15519,7 +15530,7 @@ spec fn last_code(fs:Seq<Function>,hard:usize) -> bool {
     &&& fs[packed as int].args == 2 && fs[packed as int].slots == 5
     &&& last_block(fs,hard,HARD_LAST@,last)
     &&& last_block(fs,last,CLOCK_LAST@,tail) && fs[last as int].code@[49].kind == Kind::Finish
-    &&& last_block(fs,tail,LAST_PREFIX@,packed)
+    &&& last_block(fs,tail,LAST_PREFIX@,packed) && fs[tail as int].code@[240].kind == Kind::Finish
     &&& last_block(fs,packed,CLOCK_PACKED@,0) && fs[packed as int].code@[73].kind == Kind::Finish
 }
 }
@@ -15562,7 +15573,7 @@ fn check_last_code(fs:&[Function],hard:usize) -> bool {
     let Kind::Call(last) = fs[hard].code[18].kind else {return false;};
     if last >= hard || fs[last].code.len() != 50 {return false;}
     let Kind::Call(tail) = fs[last].code[12].kind else {return false;};
-    if tail >= last || fs[tail].code.len() <= 8 {return false;}
+    if tail >= last || fs[tail].code.len() != 241 {return false;}
     let Kind::Call(packed) = fs[tail].code[6].kind else {return false;};
     packed < tail && fs[packed].code.len() == 74
         && fs[hard].args == 3 && fs[hard].slots == 16
@@ -15572,6 +15583,7 @@ fn check_last_code(fs:&[Function],hard:usize) -> bool {
         && check_last_block(fs,hard,&HARD_LAST,last)
         && check_last_block(fs,last,&CLOCK_LAST,tail)
         && check_last_block(fs,tail,&LAST_PREFIX,packed)
+        && matches!(fs[tail].code[240].kind,Kind::Finish)
         && check_last_block(fs,packed,&CLOCK_PACKED,0)
         && matches!(fs[last].code[49].kind,Kind::Finish)
         && matches!(fs[packed].code[73].kind,Kind::Finish)
@@ -28028,6 +28040,7 @@ pub struct LastCall {
     pub hit: bool,
     pub tail: SumPart,
     pub packed: PackedLast,
+    pub sparse: SparseLast,
     pub returned: RowPoint,
 }
 
@@ -28114,7 +28127,7 @@ impl LastCall {
             &&& p.exit().resume(fs,z[7]) && self.returned == z[7]
         } else {
             &&& c.steps(fs,t,9,15)
-            &&& c.near_steps(fs,t,1,self.returned)
+            &&& c.near_steps(self.sparse,fs,t,1,self.returned)
         }
     }
 
@@ -28151,7 +28164,7 @@ impl LastCall {
             assert(p.exit().callers.last() == z[6].active);
             assert(z[7].active.vm.stack == p.exit().active.vm.stack);
         } else {
-            c.wide_result(fs,t,self.returned);
+            c.wide_result(self.sparse,fs,t,self.returned);
         }
     }
 
@@ -28509,7 +28522,7 @@ proof fn near_layout_exact(d:u64)
 
 impl SumPart {
     proof fn near_op(self,fs:Seq<Function>,id:usize,p:int)
-        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),9 <= p < 167,
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),9 <= p < 240,
             self.edge(fs,id,p),self.at[p].active.vm.frame.pc == p,
             match LAST_PREFIX@[p] {Kind::Call(_) => false,_ => true},
         ensures self.executed(fs,id,p,LAST_PREFIX@[p]),
@@ -28575,6 +28588,221 @@ impl SumPart {
     }
 }
 
+// The sparse scan pairs the lowest remaining endpoint with the lowest
+// start. An open run after the final endpoint must not trigger division.
+spec fn sparse_starts(p:u64) -> u64 {
+    let z = p ^ u64::MAX;
+    let two = z & (z >> 1);
+    let four = two & (two >> 2);
+    four & (four >> 3) & ((p << 1) | 1u64)
+}
+
+spec fn sparse_mask(e:u64) -> u64 {e ^ e.wrapping_sub(1)}
+
+spec fn sparse_hit(b:u64,e:u64,t:u64) -> bool {
+    let m = sparse_mask(e);
+    let c = b & m;
+    let s = first_one(t);
+    s != 0 && (c.wrapping_mul(m / s) & c) < c
+}
+
+spec fn sparse_scan(b:u64,e:u64,t:u64) -> bool
+    decreases e,
+{
+    let next = e & e.wrapping_sub(1);
+    next < e && (sparse_hit(b,e,t) || sparse_scan(b,next,t ^ first_one(t)))
+}
+
+pub struct SparseLast {
+    pub visits: Seq<SumPart>,
+    pub hit: bool,
+}
+
+impl SumPart {
+    #[verifier::opaque]
+    spec fn sparse_steps(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool) -> bool {
+        let z = self.at;
+        &&& z.len() == 241 && string_dispatch(fs,id,z[193],z[194])
+        &&& self.steps(fs,id,194,195) && self.trial_start_if(fs,id,195,197)
+        &&& if done && !hit {
+            &&& !self.trial_start_taken(195) && string_dispatch(fs,id,z[197],z[239])
+            &&& self.steps(fs,id,239,240) && end == z[240]
+        } else {
+            &&& self.trial_start_taken(195) && string_dispatch(fs,id,z[196],z[199])
+            &&& self.steps(fs,id,199,230) && self.trial_start_if(fs,id,230,234)
+            &&& done == self.trial_start_taken(230)
+            &&& if done {self.steps(fs,id,231,232) && end == z[232]}
+                else {self.steps(fs,id,234,238) && string_dispatch(fs,id,z[238],end)}
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn sparse_visit(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
+            self.sparse_steps(fs,id,end,done,hit),
+            self.at[193].active.vm.frame.pc == 193,self.at[193].active.slots.len() == 10,
+        ensures ({
+            let l = self.at[193].active.slots;
+            let v = end.active;
+            let e = l[2].value;
+            let t = l[5].value;
+            let found = sparse_hit(l[1].value,e,t);
+            &&& e != 0 ==> first_one(t) != 0
+            &&& done == (e == 0 || found)
+            &&& if done {
+                &&& hit == (e != 0 && found)
+                &&& v.vm.frame.pc == if hit {232int} else {240int}
+                &&& v.vm.stack.last().value == if hit {32768u64} else {0u64}
+            } else {
+                &&& v.vm.frame.pc == 193 && v.slots.len() == 10
+                &&& v.slots[1] == l[1] && v.slots[2].value == e & e.wrapping_sub(1)
+                &&& v.slots[5].value == t ^ first_one(t)
+            }
+        }),
+    {
+        reveal(SumPart::sparse_steps);
+        let c = self;
+        let l = c.at[193].active.slots;
+        let code = fs[id as int].code@;
+        assert(code[193].kind == Kind::Loop);
+        c.near_op(fs,id,194);
+        assert(code[195].kind == Kind::If(197));
+        if done && !hit {
+            assert(code[197].kind == Kind::Break(239));
+            c.near_op(fs,id,239);
+        } else {
+            assert(code[196].kind == Kind::Else(199));
+            c.near_op(fs,id,199);
+            c.near_op(fs,id,200);
+            c.near_op(fs,id,201);
+            c.near_op(fs,id,202);
+            c.near_op(fs,id,203);
+            c.near_op(fs,id,204);
+            c.near_op(fs,id,205);
+            c.near_op(fs,id,206);
+            c.near_op(fs,id,207);
+            c.near_op(fs,id,208);
+            c.near_op(fs,id,209);
+            c.near_op(fs,id,210);
+            c.near_op(fs,id,211);
+            c.near_op(fs,id,212);
+            c.near_op(fs,id,213);
+            c.near_op(fs,id,214);
+            c.near_op(fs,id,215);
+            c.near_op(fs,id,216);
+            c.near_op(fs,id,217);
+            c.near_op(fs,id,218);
+            c.near_op(fs,id,219);
+            c.near_op(fs,id,220);
+            let v = c.at[221].active.slots;
+            assert(v[7].value == first_one(l[5].value));
+            assert(v[8].value == sparse_mask(l[2].value));
+            assert(v[9].value == l[1].value & v[8].value);
+            c.near_op(fs,id,221);
+            c.near_op(fs,id,222);
+            c.near_op(fs,id,223);
+            c.near_op(fs,id,224);
+            c.near_op(fs,id,225);
+            c.near_op(fs,id,226);
+            c.near_op(fs,id,227);
+            c.near_op(fs,id,228);
+            c.near_op(fs,id,229);
+            assert(code[230].kind == Kind::If(234));
+            assert(c.trial_start_taken(230) == sparse_hit(l[1].value,l[2].value,l[5].value));
+            if done {
+                c.near_op(fs,id,231);
+            } else {
+                c.near_op(fs,id,234);
+                c.near_op(fs,id,235);
+                c.near_op(fs,id,236);
+                c.near_op(fs,id,237);
+                assert(code[238].kind == Kind::End(Some(193)));
+            }
+        }
+    }
+}
+
+impl SparseLast {
+    #[verifier::opaque]
+    spec fn steps(self,c:SumPart,fs:Seq<Function>,id:usize,end:RowPoint) -> bool {
+        &&& c.steps(fs,id,167,193)
+        &&& self.visits.len() > 0 && self.visits[0].at[193] == c.at[193]
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> {
+            let last = i+1 == self.visits.len();
+            let out = if last {end} else {self.visits[i+1].at[193]};
+            (#[trigger] self.visits[i]).sparse_steps(fs,id,out,last,self.hit)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn scan(self,c:SumPart,fs:Seq<Function>,id:usize,end:RowPoint,i:int)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
+            self.steps(c,fs,id,end),0 <= i < self.visits.len(),
+            self.visits[i].at[193].active.vm.frame.pc == 193,
+            self.visits[i].at[193].active.slots.len() == 10,
+        ensures ({
+            let l = self.visits[i].at[193].active.slots;
+            &&& self.hit == sparse_scan(l[1].value,l[2].value,l[5].value)
+            &&& end.active.vm.stack.last().value == if self.hit {32768u64} else {0u64}
+        }),
+        decreases self.visits.len()-i,
+    {
+        reveal(SparseLast::steps);
+        let part = self.visits[i];
+        let last = i+1 == self.visits.len();
+        let out = if last {end} else {self.visits[i+1].at[193]};
+        part.sparse_visit(fs,id,out,last,self.hit);
+        let l = part.at[193].active.slots;
+        let e = l[2].value;
+        assert((e & e.wrapping_sub(1) < e) == (e != 0)) by(bit_vector);
+        if !last {self.scan(c,fs,id,end,i+1);}
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn result(self,c:SumPart,fs:Seq<Function>,id:usize,end:RowPoint)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
+            self.steps(c,fs,id,end),c.at[167].active.vm.frame.pc == 167,
+            c.at[167].active.slots.len() == 10,
+            c.at[167].active.slots[3].value == c.at[167].active.slots[0].value ^ u64::MAX,
+        ensures ({
+            let l = c.at[167].active.slots;
+            end.active.vm.stack.last().value ==
+                if sparse_scan(l[1].value,l[2].value,sparse_starts(l[0].value)) {32768u64} else {0u64}
+        }),
+    {
+        reveal(SparseLast::steps);
+        c.near_op(fs,id,167);
+        c.near_op(fs,id,168);
+        c.near_op(fs,id,169);
+        c.near_op(fs,id,170);
+        c.near_op(fs,id,171);
+        c.near_op(fs,id,172);
+        c.near_op(fs,id,173);
+        c.near_op(fs,id,174);
+        c.near_op(fs,id,175);
+        c.near_op(fs,id,176);
+        c.near_op(fs,id,177);
+        c.near_op(fs,id,178);
+        c.near_op(fs,id,179);
+        c.near_op(fs,id,180);
+        c.near_op(fs,id,181);
+        c.near_op(fs,id,182);
+        c.near_op(fs,id,183);
+        c.near_op(fs,id,184);
+        c.near_op(fs,id,185);
+        c.near_op(fs,id,186);
+        c.near_op(fs,id,187);
+        c.near_op(fs,id,188);
+        c.near_op(fs,id,189);
+        c.near_op(fs,id,190);
+        c.near_op(fs,id,191);
+        c.near_op(fs,id,192);
+        let l = c.at[167].active.slots;
+        assert(c.at[193].active.slots[5].value == sparse_starts(l[0].value));
+        self.scan(c,fs,id,end,0);
+    }
+}
+
 proof fn near_monotone(p:u64,b:u64,d:u64)
     requires 1 <= d <= 6,near_found(p,b,d),
     ensures near_found(p,b,6),
@@ -28584,10 +28812,9 @@ proof fn near_monotone(p:u64,b:u64,d:u64)
 }
 
 impl SumPart {
-    // d=7 is the transition to the sparse scan. Only the nonempty
-    // continuation still needs a separate result proof from PC 167.
+    // d=7 transfers a nonempty set of endpoints to the sparse loop.
     #[verifier::opaque]
-    spec fn near_steps(self,fs:Seq<Function>,id:usize,d:u64,end:RowPoint) -> bool
+    spec fn near_steps(self,scan:SparseLast,fs:Seq<Function>,id:usize,d:u64,end:RowPoint) -> bool
         decreases 7-d,
     {
         let a = near_pc(d);
@@ -28596,21 +28823,23 @@ impl SumPart {
         &&& if d < 7 {
             &&& self.near_visit(fs,id,d)
             &&& if self.trial_start_taken(a+19) {end == z[a+21]}
-                else {self.near_steps(fs,id,(d+1) as u64,end)}
+                else {self.near_steps(scan,fs,id,(d+1) as u64,end)}
         } else {
             &&& self.steps(fs,id,153,162) && self.trial_start_if(fs,id,162,164)
             &&& if self.trial_start_taken(162) {
                 let l = z[167].active.slots;
                 &&& string_dispatch(fs,id,z[163],z[167])
-                &&& end.active.vm.stack.last().value ==
-                    if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
+                &&& scan.steps(self,fs,id,end)
+                // Mathematical correspondence only. The VM return follows from its steps.
+                &&& sparse_scan(l[1].value,l[2].value,sparse_starts(l[0].value))
+                    == last_tail(l[0].value,l[1].value)
             } else {self.steps(fs,id,164,165) && end == z[165]}
         }
     }
 
     #[verifier::spinoff_prover]
-    proof fn near_end(self,fs:Seq<Function>,id:usize,end:RowPoint)
-        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),self.near_steps(fs,id,7,end),
+    proof fn near_end(self,scan:SparseLast,fs:Seq<Function>,id:usize,end:RowPoint)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),self.near_steps(scan,fs,id,7,end),
             self.at[153].active.vm.frame.pc == 153,self.at[153].active.slots.len() == 10,
             ({
                 let l = self.at[153].active.slots;
@@ -28648,6 +28877,7 @@ impl SumPart {
             assert(code[163].kind == Kind::Else(167));
             assert(c.at[167].active.vm.frame.pc == 167);
             assert(c.at[167].active.slots[2].value == near_edges(p,7));
+            scan.result(c,fs,id,end);
         } else {
             c.near_op(fs,id,164);
             near_exact(p,b);
@@ -28656,9 +28886,9 @@ impl SumPart {
     }
 
     #[verifier::spinoff_prover]
-    proof fn near_result(self,fs:Seq<Function>,id:usize,d:u64,end:RowPoint)
+    proof fn near_result(self,scan:SparseLast,fs:Seq<Function>,id:usize,d:u64,end:RowPoint)
         requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),1 <= d <= 7,
-            self.near_steps(fs,id,d,end),self.at[near_pc(d)].active.vm.frame.pc == near_pc(d),
+            self.near_steps(scan,fs,id,d,end),self.at[near_pc(d)].active.vm.frame.pc == near_pc(d),
             self.at[near_pc(d)].active.slots.len() == 10,
             ({
                 let l = self.at[near_pc(d)].active.slots;
@@ -28673,7 +28903,7 @@ impl SumPart {
         }),
         decreases 7-d,
     {
-        if d == 7 {self.near_end(fs,id,end);return;}
+        if d == 7 {self.near_end(scan,fs,id,end);return;}
         reveal(SumPart::near_steps);
         let a = near_pc(d);
         let l = self.at[a].active.slots;
@@ -28685,14 +28915,14 @@ impl SumPart {
             near_monotone(p,b,d);
             near_exact(p,b);
         } else {
-            self.near_result(fs,id,(d+1) as u64,end);
+            self.near_result(scan,fs,id,(d+1) as u64,end);
         }
     }
 
     #[verifier::spinoff_prover]
-    proof fn wide_result(self,fs:Seq<Function>,id:usize,end:RowPoint)
+    proof fn wide_result(self,scan:SparseLast,fs:Seq<Function>,id:usize,end:RowPoint)
         requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
-            self.steps(fs,id,9,15),self.near_steps(fs,id,1,end),
+            self.steps(fs,id,9,15),self.near_steps(scan,fs,id,1,end),
             self.at[9].active.vm.frame.pc == 9,self.at[9].active.slots.len() == 10,
         ensures ({
             let l = self.at[9].active.slots;
@@ -28707,7 +28937,7 @@ impl SumPart {
         c.near_op(fs,id,12);
         c.near_op(fs,id,13);
         c.near_op(fs,id,14);
-        self.near_result(fs,id,1,end);
+        self.near_result(scan,fs,id,1,end);
     }
 }
 
