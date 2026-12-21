@@ -1538,6 +1538,66 @@ mod call_regressions {
     }
 
     #[test]
+    fn shifted_runs_preserve_real_borrows_or_continue_scanning() {
+        use omega64lang_core::{control::Local,front_guard::check_slots_ones};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_slots ");
+        let neg=front_id(&fs,"fn not ");
+        let used=front_id(&fs,"fn div_used ");
+        let check=|fs:&[Function]| check_slots_ones(fs,id,neg,used);
+        assert!(check(&fs),"{:?}",&fs[id].code[392..501]);
+        let run=|fs:&[Function],a:u64,b:u64,seed:u64,pos:u64| {
+            let mut vm=interpreter(fs,29240);
+            let mut slots=[Word::default();64];
+            slots[..4].copy_from_slice(&[literal(seed),literal(a),literal(b),literal(pos)]);
+            let mut stack=vec![literal(42)];
+            vm.function(id,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            stack[1].value
+        };
+        let mut probe=source::parse(COMPILER.as_bytes()).unwrap();
+        for pc in [443,496,501] {
+            probe[id].code[pc].kind=Kind::Local(Local::Push(pc as u64));
+            probe[id].code[pc+1].kind=Kind::Return;
+        }
+        // Exercise both returns, the missing 100 guard, a split run,
+        // the reduction boundary, saturated doubling and a wrapped gap.
+        for (a,b,sel,path) in [(12u64,10u64,0x4f00,443),(12,12,0x4f00,443),
+            (12,u64::MAX-1,0x4f00,443),(0,5,0x4f00,443),(4,5,0x5f00,496),
+            (8,5,0x5f00,496),(8,5,0x4f00,501),(20,9,0x5f00,501),
+            (24,6,0x5f00,501),(1<<63,u64::MAX,0x5f00,496)] {
+            assert_eq!(run(&probe,a,b,sel,0),path,"{a}/{b}");
+        }
+        for h in 1..=62 {
+            let one=1u64<<h;
+            for p in [one,one+one/2,one+2,2*one-2] {
+                for b in [5u64,6,one+1,one+one/2,one/2+1,u64::MAX-1,u64::MAX] {
+                    if b==3 || b.is_power_of_two() {continue;}
+                    for a in [p<<1,(p<<1)|1] {
+                        let last=scalar_final(a,b,true).1;
+                        let all=(1..64).fold(last,|w,k| w|scalar_final(a>>k,b,true).1);
+                        for pos in 0..=2 {
+                            for seed in [0x4f00,0x5f00] {
+                                let extra=if pos==2 && b%2==0 {seed|4096} else {seed};
+                                assert_eq!(run(&fs,a,b,last|extra,pos),all|extra,"{a}/{b} pos={pos}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (pc,a,flag) in [(481,8,32768),(492,4,8192)] {
+            let seed=scalar_final(a,5,true).1|0x5f00;
+            let good=run(&fs,a,5,seed,0);
+            assert_eq!(good&flag,flag);
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
+            assert_eq!(run(&fs,a,5,seed,0),good^flag);
+            assert!(!check(&fs));
+            fs[id].code[pc].kind=old;
+        }
+    }
+
+    #[test]
     fn early_pair_preset_is_a_subset_of_real_trial_columns() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
