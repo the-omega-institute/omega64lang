@@ -12246,6 +12246,7 @@ impl ColumnCall {
     /// Recover the division consumer's lookup preconditions from the actual
     /// first sixteen records and checked extension writes. Only the minimum
     /// lengths needed by each reader are required of the new suffixes.
+    #[verifier::spinoff_prover]
     pub proof fn readers(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>,
         z: ReplayHeap, keys: Seq<u64>)
         requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
@@ -12382,6 +12383,7 @@ pub open spec fn sum_pairs(z: ReplayHeap, t: u64) -> bool {
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn pair_text(z: ReplayHeap, t: u64, a: u64, b: u64, c: u64, n: nat, j: nat)
     requires sum_pairs(z,t), j <= n <= 32,
     ensures cat_words(&z,t,sum_keys(a,b,c,n),j) == sum_text(a,b,c,2*j),
@@ -14303,6 +14305,7 @@ impl IncrementCall {
         &&& x.steps(fs,id,38,39) && x.at[39].resume(fs,self.next)
     }
 
+    #[verifier::spinoff_prover]
     proof fn flag(self,fs:Seq<Function>,id:usize,p:int,mask:u64)
         requires increments_code(fs,id), self.test(fs,id,p),
             (p == 5 && mask == 4) || (p == 14 && mask == 66) ||
@@ -18105,6 +18108,10 @@ impl FinalScan {
             full_slot(slot);
         } else {
             assert(scan.visits.len() > 0);
+            if scan.rounds.len() > 0 {
+                assert(scan.aligned(0,slots,hard,count));
+                assert(scan.rounds.len() <= count);
+            }
             if count == 3 && scan.rounds.len() == 3 && scan.rounds[2].late(count,2) {
                 scan.last_short(fs,id,slots,neg,hard,slot);
                 if slot_set(late_bits(scan.rounds[2].entered.active.slots[2].value),slot) { return; }
@@ -20824,6 +20831,12 @@ impl ProperScan {
         assert(a == x%y && b == y%a);
         reveal_with_fuel(crate::native_k5::divisions,2);
         assert(crate::native_k5::divisions(a,b) == 1);
+        let rem = (a%b) as u64;
+        assert(crate::native_k5::divisions(b,rem) == 0);
+        if rem != 0 {
+            remainder_length(rem,(b%rem) as u64);
+            assert(false);
+        }
         assert(a%b == 0);
         assert(slot_set(late_bits(b),8)) by(bit_vector);
         late_preset(x,y,a,b,8);
@@ -22815,6 +22828,7 @@ impl FieldAppend {
             + 18 + 30*(run.stop-p) + (if run.stop == s.len() { 11int } else { 23int })
     }
 
+    #[verifier::spinoff_prover]
     pub proof fn load_status(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
         row: usize, frame: Seq<u64>, run: FieldTrace, t: u64, before: &ReplayHeap, s: Seq<u8>,
         src: u64, p: int, ret: FieldReturn, lead: FieldLead, body: FieldBody,
