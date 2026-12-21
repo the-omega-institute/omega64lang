@@ -12702,6 +12702,226 @@ impl SumPart {
     }
 }
 
+
+/// After the first eight single sums the machine has already built
+/// the remaining scalar records. Only these eight sums are read here.
+spec fn pair_prefix(h: ReplayHeap, z: ReplayHeap, t: u64, k:nat) -> bool {
+    let n = h.words().len() as int;
+    let tbl = z.words()[t as int]@;
+    &&& z.valid() && singles(z,t) && tbl.len() == 48+k && z.words().len() == n+k
+    &&& z.used() == h.used()+37*k && z.active() == h.active()+37*k
+    &&& forall |j:int| 0 <= j < n && j != t ==> #[trigger] z.words()[j] == h.words()[j]
+    &&& forall |j:int| 0 <= j < 48 ==> #[trigger] tbl[j] == h.words()[t as int]@[j]
+    &&& forall |j:int| 0 <= j < k ==> {
+        let p = #[trigger] tbl[48+j];
+        &&& p == n+j && z.words()[p as int]@ == pair_string(j as u64)
+    }
+}
+
+proof fn pair_grow(h:ReplayHeap, b:ReplayHeap, z:ReplayHeap, t:u64, k:nat)
+    requires h.valid(), singles(h,t), pair_prefix(h,b,t,k), k < 64, z.valid(),
+        new_entry(b,z,t,pair_string(k as u64)),
+    ensures pair_prefix(h,z,t,k+1),
+{
+    let n = h.words().len() as int;
+    let tbl = z.words()[t as int]@;
+    assert(pair_string(k as u64).len() == 36);
+    assert forall |j:int| 0 <= j < n && j != t implies #[trigger] z.words()[j] == h.words()[j] by {
+        assert(z.words()[j] == b.words()[j]);
+    }
+    assert forall |j:int| 0 <= j < 48 implies #[trigger] tbl[j] == h.words()[t as int]@[j] by {
+        assert(tbl[j] == b.words()[t as int]@[j]);
+    }
+    assert forall |j:int| 0 <= j < 8 implies {
+        let src = #[trigger] tbl[j];
+        &&& t < src < z.words().len()
+        &&& z.words()[src as int]@ == column_witness(j as u64)
+    } by {
+        let src = h.words()[t as int]@[j];
+        assert(tbl[j] == src && t < src < n);
+        assert(z.words()[src as int] == h.words()[src as int]);
+    }
+    assert forall |j:int| 0 <= j < k+1 implies {
+        let p = #[trigger] tbl[48+j];
+        &&& p == n+j && z.words()[p as int]@ == pair_string(j as u64)
+    } by {
+        if j < k {
+            assert(tbl[48+j] == b.words()[t as int]@[48+j]);
+            assert(z.words()[n+j] == b.words()[n+j]);
+        } else { assert(j == k); }
+    }
+}
+
+pub struct SumVisit {
+    pub start: RowPoint,
+    pub head: DivHead,
+    pub part: SumPart,
+    pub tail: DivTail,
+}
+
+pub struct SumLoop {
+    pub visits: Seq<SumVisit>,
+    pub stop: RowPoint,
+    pub last: DivHead,
+    pub exit: RowPoint,
+}
+
+impl SumLoop {
+    pub open spec fn at(self, i:int) -> RowPoint {
+        if i < self.visits.len() { self.visits[i].start } else { self.stop }
+    }
+
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize, pad:bool) -> bool {
+        let lo = if pad {130int} else {65int};
+        let hi = if pad {135int} else {114int};
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> {
+            let v = #[trigger] self.visits[i];
+            &&& v.head.steps(fs,id,v.start,v.part.at[lo])
+            &&& v.part.at[lo].active.vm.frame.pc == lo
+            &&& v.part.steps(fs,id,lo,hi)
+            &&& v.tail.steps(fs,id,v.part.at[hi],self.at(i+1))
+        }
+        &&& self.last.steps(fs,id,self.stop,self.exit)
+        &&& self.exit.active.vm.frame.pc == hi+5
+    }
+
+    spec fn entry(self, id:usize, pad:bool) -> bool {
+        let a = self.at(0);
+        &&& sum_start(a,id,if pad {123int} else {58int})
+        &&& a.active.slots[3].value == 0
+    }
+
+    spec fn counter(self,id:usize,pad:bool,k:nat) -> bool {
+        let a = self.at(0);
+        let b = self.at(k as int);
+        let p = if pad {123int} else {58int};
+        &&& sum_start(b,id,p) && sum_frame(a,b,p,if pad {25*k} else {122*k})
+        &&& b.active.slots[3].value == k
+        &&& forall |j:int| 0 <= j < (if pad {5int} else {3int}) && j != 3
+            ==> #[trigger] b.active.slots[j] == a.active.slots[j]
+    }
+
+    proof fn pairs(self,fs:Seq<Function>,id:usize,k:nat)
+        requires sum_code(fs,id), self.entry(id,false), self.steps(fs,id,false), k <= self.visits.len(),
+            ({
+                let a = self.at(0);
+                let t = a.active.slots[0].value;
+                &&& singles(a.heaps.last(),t) && a.heaps.last().words()[t as int]@.len() == 48
+            }),
+        ensures k <= 64, self.counter(id,false,k),
+            pair_prefix(self.at(0).heaps.last(),self.at(k as int).heaps.last(),self.at(0).active.slots[0].value,k),
+        decreases k,
+    {
+        if k > 0 {
+            let i = (k-1) as nat;
+            self.pairs(fs,id,i);
+            let v = self.visits[k-1];
+            let b = self.at(k as int);
+            let x = v.part.at[65];
+            let y = v.part.at[114];
+            let t = self.at(0).active.slots[0].value;
+            assert(v.head.steps(fs,id,v.start,x));
+            v.head.test(fs,id,58,114,3,64,v.start,x);
+            assert(i < 64 && x.active.slots[0].value == t);
+            v.part.pair(fs,id);
+            assert(y.active.slots[3].value == i);
+            v.tail.increment(fs,id,58,114,3,64,y,b);
+            assert(self.counter(id,false,k));
+            pair_grow(self.at(0).heaps.last(),v.start.heaps.last(),b.heaps.last(),t,i);
+        }
+    }
+
+    proof fn finish(self,fs:Seq<Function>,id:usize,pad:bool)
+        requires sum_code(fs,id), self.steps(fs,id,pad), self.counter(id,pad,self.visits.len()),
+        ensures self.visits.len() == (if pad {28int} else {64int}),
+            sum_start(self.exit,id,if pad {140int} else {119int}),
+            self.exit.active.slots == self.stop.active.slots, self.exit.heaps == self.stop.heaps,
+            sum_frame(self.at(0),self.exit,if pad {140int} else {119int},if pad {708int} else {7816int}),
+    {
+        if pad { self.last.test(fs,id,123,135,3,28,self.stop,self.exit); }
+        else { self.last.test(fs,id,58,114,3,64,self.stop,self.exit); }
+    }
+}
+
+pub closed spec fn padding(k:nat) -> Seq<u64>
+    decreases k,
+{
+    if k == 0 { seq![] } else { padding((k-1) as nat) + pair_string(0) }
+}
+
+proof fn pad_size(k:nat)
+    ensures padding(k).len() == 36*k, padding(k) == sum_text(0,0,0,2*k),
+    decreases k,
+{
+    if k > 0 {
+        pad_size((k-1) as nat);
+        let prior = padding((k-1) as nat);
+        let w = column_witness(0);
+        assert(forall |j:u64| #[trigger] sum_cell(0,0,0,j) == 0) by {
+            assert forall |j:u64| #[trigger] sum_cell(0,0,0,j) == 0 by {
+                assert(0u64 >> j == 0u64) by(bit_vector);
+            }
+        }
+        assert(pair_low(0) == 0 && pair_high(0) == 0);
+        assert(sum_text(0,0,0,(2*k-1) as nat) == prior+w);
+        assert(sum_text(0,0,0,2*k) == (prior+w)+w);
+        assert(ext_equal((prior+w)+w,prior+(w+w)));
+    }
+}
+
+impl SumLoop {
+    proof fn pads(self,fs:Seq<Function>,id:usize,k:nat)
+        requires sum_code(fs,id), self.entry(id,true), self.steps(fs,id,true), k <= self.visits.len(),
+            ({
+                let a = self.at(0);
+                let h = a.heaps.last();
+                let t = a.active.slots[0].value;
+                let d = a.active.slots[4].value;
+                let src = h.words()[t as int]@[48];
+                &&& 0 < t < src < d < h.words().len()
+                &&& h.words()[t as int]@.len() == 112 && h.words()[d as int]@ == seq![]
+                &&& h.words()[src as int]@ == pair_string(0)
+            }),
+        ensures k <= 28, self.counter(id,true,k), ({
+            let a = self.at(0);
+            let h = a.heaps.last();
+            let z = self.at(k as int).heaps.last();
+            &&& h.edited(&z,a.active.slots[4].value as usize,padding(k))
+            &&& h.grew(&z,36*k)
+        }),
+        decreases k,
+    {
+        let a = self.at(0);
+        let h = a.heaps.last();
+        let t = a.active.slots[0].value;
+        let d = a.active.slots[4].value;
+        let src = h.words()[t as int]@[48];
+        if k > 0 {
+            let i = (k-1) as nat;
+            self.pads(fs,id,i);
+            let v = self.visits[k-1];
+            let b = self.at(k as int);
+            let x = v.part.at[130];
+            let y = v.part.at[135];
+            let mid = x.heaps.last();
+            let z = b.heaps.last();
+            assert(v.head.steps(fs,id,v.start,x));
+            v.head.test(fs,id,123,135,3,28,v.start,x);
+            assert(i < 28 && x.active.slots[0].value == t && x.active.slots[4].value == d);
+            v.part.append(fs,id,55);
+            v.tail.increment(fs,id,123,135,3,28,y,b);
+            assert(self.counter(id,true,k));
+            assert(mid.words()[t as int] == h.words()[t as int]);
+            assert(mid.words()[src as int] == h.words()[src as int]);
+            assert(pair_string(0).len() == 36);
+            assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+                #[trigger] z.words()[j] == h.words()[j] by {
+                assert(mid.words()[j] == h.words()[j]);
+            }
+        }
+    }
+}
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
