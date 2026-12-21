@@ -13361,8 +13361,12 @@ impl ColumnCall {
         let l = self.next.active.slots;
         let t = l[25].value;
         let z = tail.exit().heaps.last();
-        &&& t < tail.start().heaps.last().words().len()
+        &&& t < l[26].value < tail.start().heaps.last().words().len()
         &&& built_pairs(tail.start().heaps.last(),z,t)
+        &&& forall |i:int| 0 <= i < 16 ==> {
+            let witness = #[trigger] z.words()[t as int]@[i];
+            column_value(z,i,witness,z.words()[l[26].value as int]@[i])
+        }
         &&& division_tables(&z,l[23].value,l[24].value,t,l[26].value)
         &&& 0 < l[23].value < l[24].value < t < l[26].value < z.words().len()
         &&& forall |j:int| 0 <= j < z.words()[l[26].value as int]@.len() ==>
@@ -13395,6 +13399,7 @@ impl ColumnCall {
         let z = tail.exit().heaps.last();
         keep_columns(h,bytes,t,log,log.len());
         self.published(fs,parent,id,bytes,x);
+        assert(t < l[26].value < x.words().len());
         assert forall |j:int| 0 <= j < 8 implies {
             let src = #[trigger] x.words()[t as int]@[j];
             &&& t < src < x.words().len()
@@ -14880,35 +14885,41 @@ spec fn board_entry(z:ReplayHeap,u:u64,k:u64) -> bool {
     &&& 0 < src < z.words().len() && z.words()[src as int]@ == board_fragment(k)
 }
 
+proof fn kept_suffix_item(h:ReplayHeap,z:ReplayHeap,t:u64,u:u64,k:u64)
+    requires built_pairs(h,z,t), t < u < h.words().len(),
+        16 <= k, div_key(k,true), board_suffix(&h,u),
+    ensures board_entry(z,u,k),
+{
+    assert(k == 24 || k == 26 || k == 28 || k == 30 || k == 40 || k == 41);
+    assert(suffix_item(&h,u,k));
+    assert(z.words()[u as int] == h.words()[u as int]);
+    let src = h.words()[u as int]@[k as int] as int;
+    assert(u < src < h.words().len());
+    assert(z.words()[src] == h.words()[src]);
+}
+
 impl ColumnCall {
     #[verifier::spinoff_prover]
-    proof fn proof_entries(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
-        log:Seq<ColumnEffect>,extra:usize,tail:SumSuffix)
-        requires self.sum_steps(fs,parent,id,bytes,log,extra,tail),
+    proof fn proof_entries(self,tail:SumSuffix)
+        requires self.clock_tables(tail),
             board_suffix(&tail.start().heaps.last(),self.next.active.slots[26].value),
         ensures forall |k:u64| div_key(k,true) ==> #[trigger] board_entry(tail.exit().heaps.last(),
             self.next.active.slots[26].value,k),
     {
-        self.finish(fs,parent,id,bytes);
         let l = self.next.active.slots;
         let t = l[25].value;
         let u = l[26].value;
-        let a = self.next.heaps.last();
         let h = tail.start().heaps.last();
         let z = tail.exit().heaps.last();
-        keep_columns(a,bytes,t,log,log.len());
-        self.sum_output(fs,parent,id,bytes,log,extra,tail,0,0,0,0);
-        keep_built(a,h,z,t);
-        self.published(fs,parent,id,bytes,z);
-        assert(z.words()[u as int] == h.words()[u as int]);
         assert forall |k:u64| div_key(k,true) implies #[trigger] board_entry(z,u,k) by {
             if k < 16 {
-                assert(self.published_column(z,k as int));
+                assert(div_table(&z,u,l[23].value,l[24].value,true));
+                assert(k < z.words()[u as int]@.len());
+                let witness = z.words()[t as int]@[k as int];
+                let src = z.words()[u as int]@[k as int];
+                assert(column_value(z,k as int,witness,src));
             } else {
-                assert(k == 24 || k == 26 || k == 28 || k == 30 || k == 40 || k == 41);
-                assert(suffix_item(&h,u,k));
-                let src = h.words()[u as int]@[k as int] as int;
-                assert(u < src < h.words().len() && z.words()[src] == h.words()[src]);
+                kept_suffix_item(h,z,t,u,k);
             }
         }
     }
@@ -15004,6 +15015,7 @@ impl ColumnCall {
             let s = r[3].value as int;
             let sel = increment_bits(r[8].value,m);
             let out = cat_words(&a,r[5].value,board_flags(sel),21);
+            &&& self.clock_tables(tail)
             &&& w.start().active.slots[8].value == sel
             &&& w.board.bodies.len() == 20 && w.digits.body.visits.len() == 4
             &&& w.code.at[118].active.vm.fuel+373+increment_ticks(m) == p.active.vm.fuel
@@ -18538,7 +18550,7 @@ impl ColumnCall {
         let e = w.next.heaps.last();
         if (l[6].value >= 28 || q.recorded(fs,trial,neg))
             && board_suffix(&tail.start().heaps.last(),l[5].value) {
-            self.proof_entries(fs,parent,id,bytes,log,extra,tail);
+            self.proof_entries(tail);
             let x = l[0].value;
             let y = l[1].value;
             let sel = increment_bits(clock_guards(x,y,q.trial_mask()),l[6].value);
