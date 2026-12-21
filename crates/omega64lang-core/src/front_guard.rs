@@ -28637,6 +28637,71 @@ impl SumPart {
     }
 
     #[verifier::spinoff_prover]
+    proof fn sparse_extract(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
+            self.steps(fs,id,199,230),self.at[199].active.vm.frame.pc == 199,
+            self.at[199].active.slots.len() == 10,
+        ensures ({
+            let l = self.at[199].active.slots;
+            let v = self.at[221].active.slots;
+            &&& self.at[221].active.vm.frame.pc == 221 && v.len() == 10
+            &&& v[1] == l[1] && v[5] == l[5] && v[2].value == l[2].value & l[2].value.wrapping_sub(1)
+            &&& v[7].value == first_one(l[5].value) && v[8].value == sparse_mask(l[2].value)
+            &&& v[9].value == l[1].value & v[8].value
+        }),
+    {
+        let c = self;
+        c.near_op(fs,id,199);
+        c.near_op(fs,id,200);
+        c.near_op(fs,id,201);
+        c.near_op(fs,id,202);
+        c.near_op(fs,id,203);
+        c.near_op(fs,id,204);
+        c.near_op(fs,id,205);
+        c.near_op(fs,id,206);
+        c.near_op(fs,id,207);
+        c.near_op(fs,id,208);
+        c.near_op(fs,id,209);
+        c.near_op(fs,id,210);
+        c.near_op(fs,id,211);
+        c.near_op(fs,id,212);
+        c.near_op(fs,id,213);
+        c.near_op(fs,id,214);
+        c.near_op(fs,id,215);
+        c.near_op(fs,id,216);
+        c.near_op(fs,id,217);
+        c.near_op(fs,id,218);
+        c.near_op(fs,id,219);
+        c.near_op(fs,id,220);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn sparse_product(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
+            self.steps(fs,id,199,230),self.at[221].active.vm.frame.pc == 221,
+            self.at[221].active.slots.len() == 10,
+        ensures ({
+            let l = self.at[221].active.slots;
+            let c = l[9].value;
+            &&& self.at[230].active.vm.frame.pc == 230
+            &&& self.at[230].active.slots == l && l[7].value != 0
+            &&& self.trial_start_taken(230) ==
+                ((c.wrapping_mul(l[8].value / l[7].value) & c) < c)
+        }),
+    {
+        let c = self;
+        c.near_op(fs,id,221);
+        c.near_op(fs,id,222);
+        c.near_op(fs,id,223);
+        c.near_op(fs,id,224);
+        c.near_op(fs,id,225);
+        c.near_op(fs,id,226);
+        c.near_op(fs,id,227);
+        c.near_op(fs,id,228);
+        c.near_op(fs,id,229);
+    }
+
+    #[verifier::spinoff_prover]
     proof fn sparse_visit(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool)
         requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
             self.sparse_steps(fs,id,end,done,hit),
@@ -28672,41 +28737,8 @@ impl SumPart {
             c.near_op(fs,id,239);
         } else {
             assert(code[196].kind == Kind::Else(199));
-            c.near_op(fs,id,199);
-            c.near_op(fs,id,200);
-            c.near_op(fs,id,201);
-            c.near_op(fs,id,202);
-            c.near_op(fs,id,203);
-            c.near_op(fs,id,204);
-            c.near_op(fs,id,205);
-            c.near_op(fs,id,206);
-            c.near_op(fs,id,207);
-            c.near_op(fs,id,208);
-            c.near_op(fs,id,209);
-            c.near_op(fs,id,210);
-            c.near_op(fs,id,211);
-            c.near_op(fs,id,212);
-            c.near_op(fs,id,213);
-            c.near_op(fs,id,214);
-            c.near_op(fs,id,215);
-            c.near_op(fs,id,216);
-            c.near_op(fs,id,217);
-            c.near_op(fs,id,218);
-            c.near_op(fs,id,219);
-            c.near_op(fs,id,220);
-            let v = c.at[221].active.slots;
-            assert(v[7].value == first_one(l[5].value));
-            assert(v[8].value == sparse_mask(l[2].value));
-            assert(v[9].value == l[1].value & v[8].value);
-            c.near_op(fs,id,221);
-            c.near_op(fs,id,222);
-            c.near_op(fs,id,223);
-            c.near_op(fs,id,224);
-            c.near_op(fs,id,225);
-            c.near_op(fs,id,226);
-            c.near_op(fs,id,227);
-            c.near_op(fs,id,228);
-            c.near_op(fs,id,229);
+            c.sparse_extract(fs,id);
+            c.sparse_product(fs,id);
             assert(code[230].kind == Kind::If(234));
             assert(c.trial_start_taken(230) == sparse_hit(l[1].value,l[2].value,l[5].value));
             if done {
