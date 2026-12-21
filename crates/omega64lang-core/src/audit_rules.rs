@@ -247,6 +247,10 @@ pub proof fn numeric_row(i: usize)
     assert(0 <= i < 12);
 }
 
+pub proof fn drop_row()
+    ensures PRIMITIVES@.len() == 28, PRIMITIVES@[22].1 == 1 && PRIMITIVES@[22].2 == 0,
+{}
+
 pub proof fn raw_rows()
     ensures
         PRIMITIVES@.len() == 28,

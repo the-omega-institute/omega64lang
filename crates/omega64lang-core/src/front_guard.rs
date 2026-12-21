@@ -10277,30 +10277,36 @@ impl ColumnInit {
         assert(b.heaps.last().words()[n as int] == x.words()[n as int]);
     }
 
+    spec fn initialized(self, i: nat) -> bool {
+        let a = self.at[0];
+        let b = self.at[2+3*(i as int)];
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let n = h.words().len() as int;
+        &&& init_frame(a,b,2+3*(i as int),3+5*(i as int))
+        &&& b.active.slots == a.active.slots.update(14,arg(n as u64))
+        &&& z.words().len() == n+1+i && z.words()[n]@.len() == i
+        &&& z.used() == h.used()+18*i && z.active() == h.active()+18*i
+        &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
+        &&& forall |j:int| 0 <= j < i ==> (#[trigger] z.words()[n+1+j])@ == arg_bytes(j)
+            && z.words()[n]@[j] == n+1+j
+    }
+
     proof fn prefix(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>, i: nat)
         requires column_call_code(fs,parent,id,bytes), self.steps(fs,id,bytes), i <= 4,
             self.at[0].active.id == id, self.at[0].active.vm.frame.pc == 0,
             self.at[0].active.vm.stack.len() == self.at[0].active.vm.frame.base,
             self.at[0].active.slots.len() == 15,
             self.at[0].heaps.len() > 0, self.at[0].heaps.last().valid(),
-        ensures ({
-            let a = self.at[0];
-            let b = self.at[2+3*(i as int)];
-            let h = a.heaps.last();
-            let z = b.heaps.last();
-            let n = h.words().len() as int;
-            &&& init_frame(a,b,2+3*(i as int),3+5*(i as int))
-            &&& b.active.slots == a.active.slots.update(14,arg(n as u64))
-            &&& z.words().len() == n+1+i && z.words()[n]@.len() == i
-            &&& z.used() == h.used()+18*i && z.active() == h.active()+18*i
-            &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
-            &&& forall |j:int| 0 <= j < i ==> (#[trigger] z.words()[n+1+j])@ == arg_bytes(j)
-                && z.words()[n]@[j] == n+1+j
-        }),
+        ensures self.initialized(i),
         decreases i,
     {
         if i == 0 {
             self.buffer(fs,parent,id,bytes,0);
+            let h = self.at[0].heaps.last();
+            let z = self.at[2].heaps.last();
+            assert(z.words()[h.words().len() as int]@.len() == 0);
+            assert(self.initialized(0));
         } else {
             self.prefix(fs,parent,id,bytes,(i-1) as nat);
             let n = self.at[0].heaps.last().words().len() as int;
@@ -10328,6 +10334,7 @@ impl ColumnInit {
                     assert(h.words()[n+1+j]@ == arg_bytes(j));
                 }
             }
+            assert(self.initialized(i));
         }
     }
 
@@ -10693,7 +10700,7 @@ impl ColumnCall {
         assert(e.callers.last() == c.active && e.callers.drop_last() == a.callers);
         assert(r.active.vm.frame.pc == 22 && r.active.vm.stack == s.push(arg(0)));
         assert(r.active.kind(fs) == Kind::Op(22));
-        assert(PRIMITIVES@[22].1 == 1 && PRIMITIVES@[22].2 == 0);
+        crate::audit_rules::drop_row();
         assert(ext_equal(r.active.vm.stack.take(s.len() as int),s));
         let l = b.active.slots;
         let t = l[25].value as int;
