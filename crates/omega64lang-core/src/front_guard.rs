@@ -12780,7 +12780,7 @@ impl SumLoop {
             &&& v.head.steps(fs,id,v.start,v.part.at[lo])
             &&& v.part.at[lo].active.vm.frame.pc == lo
             &&& v.part.steps(fs,id,lo,hi)
-            &&& v.tail.steps(fs,id,v.part.at[hi],self.at(i+1))
+            &&& v.tail.steps(fs,id,v.part.at[hi],self.at(i+1int))
         }
         &&& self.last.steps(fs,id,self.stop,self.exit)
         &&& self.exit.active.vm.frame.pc == hi+5
@@ -12810,14 +12810,14 @@ impl SumLoop {
             ({
                 let l = self.at(0).active.slots;
                 let h = self.at(i as int).heaps.last();
-                let z = self.at(i+1).heaps.last();
+                let z = self.at(i+1int).heaps.last();
                 if pad {cat_step(&h,&z,l[4].value,l[0].value,48)}
                 else {new_entry(h,z,l[0].value,pair_string(i as u64))}
             }),
     {
         reveal(SumLoop::steps);
         let v = self.visits[i as int];
-        let b = self.at(i+1);
+        let b = self.at(i+1int);
         let t = self.at(0).active.slots[0].value;
         assert(v.start == self.at(i as int) && v.start.active.slots[0].value == t);
         if pad {
@@ -13046,7 +13046,7 @@ impl SumSuffix {
 }
 
 spec fn built_pairs(h:ReplayHeap,z:ReplayHeap,t:u64) -> bool {
-    let n = h.words().len();
+    let n = h.words().len() as int;
     let tbl = z.words()[t as int]@;
     &&& z.valid() && z.words().len() == n+65 && tbl.len() == 113
     &&& z.used() == h.used()+3377 && z.active() == h.active()+3377
