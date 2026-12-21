@@ -1416,6 +1416,38 @@ mod call_regressions {
     }
 
     #[test]
+    fn three_dispatch_preserves_last_trial_and_rejects_filled_seed() {
+        use omega64lang_core::control::Local;
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let trial=front_id(&fs,"fn clock_trials ");
+        let small=front_id(&fs,"fn clock_slots ");
+        let hard=front_id(&fs,"fn clock_hard ");
+        let check=|fs:&[Function]| omega64lang_core::front_guard::check_trial_dispatch(fs,trial,small,hard);
+        let run=|fs:&[Function],a:u64,count:u64| {
+            let mut vm=interpreter(fs,TICK_LIMIT);
+            let mut slots=[Word::default();64];
+            slots[..3].copy_from_slice(&[literal(a),literal(3),literal(count)]);
+            let mut stack=vec![literal(42)];
+            vm.function(trial,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            (stack[1].value,slots[9].value)
+        };
+        assert!(check(&fs));
+        let final_flags=scalar_final(3,3,true).1;
+        let prefixes=(1..64).fold(0,|w,k| w|scalar_final(3u64>>k,3,true).1);
+        assert_eq!((final_flags & !prefixes,prefixes),(0x0100,0x4e00));
+        assert_eq!(run(&fs,3,1),(0x4f00,1));
+        // The first proper-prefix call saturates 5/3 before the other two.
+        assert_eq!(run(&fs,5,3),(0xff00,1));
+        for (seed,first,second) in [(0,(0x4e00,1),(0x4700,3)),(0xff00,(0xff00,1),(0xff00,1))] {
+            fs[trial].code[142].kind=Kind::Local(Local::Push(seed));
+            assert!(!check(&fs));
+            assert_eq!(run(&fs,3,1),first);
+            assert_eq!(run(&fs,5,3),second);
+        }
+    }
+
+    #[test]
     fn final_scan_stops_at_return_or_prefix_loop() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
