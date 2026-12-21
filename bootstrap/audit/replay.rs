@@ -1762,6 +1762,49 @@ mod call_regressions {
     }
 
     #[test]
+    fn single_slot_scans_match_the_restoring_subtraction() {
+        use omega64lang_core::{control::Local,front_guard::check_slots_ones};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_slots ");
+        let neg=front_id(&fs,"fn not ");
+        let used=front_id(&fs,"fn div_used ");
+        let check=|fs:&[Function]| check_slots_ones(fs,id,neg,used);
+        assert!(check(&fs),"{:?}",&fs[id].code[805..909]);
+        let run=|fs:&[Function],a:u64,b:u64,seed:u64,pos:u64| {
+            let mut vm=interpreter(fs,29240);
+            let mut slots=[Word::default();64];
+            slots[..4].copy_from_slice(&[literal(seed),literal(a),literal(b),literal(pos)]);
+            let mut stack=vec![literal(42)];
+            vm.function(id,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            stack[1].value
+        };
+        // Preload all but one column, including the actual final subtraction.
+        for b in [5u64,7,13,18,25,73,129,(1<<63)+1,(1<<63)+7,u64::MAX-2] {
+            for a in [0,1,10,18,22,52,57,114,b.wrapping_mul(4),u64::MAX-1,u64::MAX] {
+                let last=scalar_final(a,b,true).1;
+                let all=(1..64).fold(last,|w,k| w|scalar_final(a>>k,b,true).1);
+                for bit in 8..16 {
+                    let seed=(0xff00^(1<<bit))|last;
+                    assert_eq!(run(&fs,a,b,seed,0),seed|all,"{a}/{b} slot={bit}");
+                }
+            }
+        }
+        // Both loops must use the divisor mask. 52/13 needs a later prefix.
+        let mut missed=Vec::new();
+        for (a,pc,slot) in [(22,856,12),(18,856,15),(52,888,13)] {
+            let seed=0xff00^(1<<slot);
+            assert_eq!(seed|scalar_final(a,13,true).1,seed);
+            assert_eq!(run(&fs,a,13,seed,0),0xff00);
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
+            assert_eq!(run(&fs,a,13,seed,0),seed,"{a}/13 pc {pc}");
+            if check(&fs) {missed.push((a,pc));}
+            fs[id].code[pc].kind=old;
+        }
+        assert!(missed.is_empty(),"accepted changed masks {missed:?}");
+    }
+
+    #[test]
     fn early_pair_preset_is_a_subset_of_real_trial_columns() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
