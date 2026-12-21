@@ -20402,6 +20402,21 @@ proof fn eleven_exception(x:u64,y:u64)
     reveal_with_fuel(crate::native_k5::divisions,5);
 }
 
+} // verus!
+
+pub use trial_presets::{check_preset_100, check_preset_111};
+#[cfg(verus_keep_ghost)]
+pub use trial_presets::{low_checked, top_checked, saturated_trials, trial_preset_exact};
+
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::power2::pow2;
+
+// Preset certificates are independent of the VM paths consuming the mask.
+mod trial_presets {
+use super::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
 // A preset is not itself evidence. Account for 100 and 111 separately.
 pub proof fn trial_preset_exact(x:u64,y:u64,count:u64,slot:u64)
     requires count == crate::native_k5::divisions(x,y),8 <= slot < 16,
@@ -21604,6 +21619,7 @@ pub fn check_preset_111(t:&[[u8;20]]) -> bool {
     }
     true
 }
+} // trial_presets
 
 #[cfg(verus_keep_ghost)]
 verus! {
