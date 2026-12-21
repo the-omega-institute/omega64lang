@@ -1736,7 +1736,7 @@ mod call_regressions {
             stack[1].value
         };
         for b in [7u64,9,13,18,19,25,73,129,(1<<63)+5,u64::MAX-2,u64::MAX] {
-            for a in [0,1,10,18,23,37,52,63,b,b.wrapping_mul(2),b.wrapping_mul(4),
+            for a in [0,1,10,18,22,23,37,52,63,b,b.wrapping_mul(2),b.wrapping_mul(4),
                 0xaaaaaaaaaaaaaaaa,u64::MAX-1,u64::MAX] {
                 let last=scalar_final(a,b,true).1;
                 let all=(1..64).fold(last,|w,k| w|scalar_final(a>>k,b,true).1);
@@ -1749,9 +1749,11 @@ mod call_regressions {
             }
         }
         // Zeroing either threshold discards a real witness and returns too early.
-        for (a,pc,seed,missing) in [(10,735,0xef00,4096),(18,764,0x7f00,32768)] {
+        for (a,pc,seed,missing) in [(22,735,0xef00,4096),(18,764,0x7f00,32768)] {
             let seed=seed|scalar_final(a,13,true).1;
-            assert_eq!(run(&fs,a,13,seed,0),0xff00);
+            let expected=(1..64).fold(seed,|w,k| w|scalar_final(a>>k,13,true).1);
+            assert_eq!(expected,0xff00,"{a}/13");
+            assert_eq!(run(&fs,a,13,seed,0),expected);
             let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
             assert_eq!(run(&fs,a,13,seed,0),0xff00^missing,"{a}/13 pc {pc}");
             assert!(!check(&fs),"{a}/13 pc {pc}");

@@ -16223,6 +16223,73 @@ const SLOTS_ONES: [Kind;59] = {
     ]
 };
 
+const SLOTS_PROBE: [Kind;161] = {
+    use Kind::{Local as L,Op,Call,If,Else,End,Return};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(0)),L(Push(65280)),Op(7),L(Push(65280)),Op(9),L(Set(10)),L(Get(14)),
+        Call(0),L(Get(0)),L(Push(20224)),Op(7),L(Push(20224)),Op(10),Op(7),
+        If(805),L(Get(10)),L(Get(10)),L(Push(1)),Op(1),Op(7),If(719),
+        L(Get(13)),L(Get(5)),Op(4),L(Set(6)),L(Get(6)),L(Get(2)),Op(1),
+        L(Set(7)),L(Get(6)),L(Get(2)),Op(8),L(Get(2)),Op(9),L(Set(11)),
+        L(Get(11)),L(Get(7)),Op(7),If(688),L(Get(0)),L(Push(4096)),Op(8),
+        L(Set(0)),End(None),L(Get(11)),L(Get(7)),Op(8),L(Get(7)),Op(9),
+        If(699),L(Get(0)),L(Push(8192)),Op(8),L(Set(0)),End(None),L(Get(6)),
+        L(Get(2)),Op(7),L(Get(7)),Op(7),If(710),L(Get(0)),L(Push(32768)),
+        Op(8),L(Set(0)),End(None),L(Push(0)),L(Set(11)),L(Get(0)),L(Push(65280)),
+        Op(7),L(Push(65280)),Op(9),L(Set(10)),End(None),L(Push(0)),L(Set(15)),
+        L(Get(10)),L(Push(12288)),Op(7),If(750),L(Get(2)),L(Get(4)),Op(0),
+        L(Set(15)),L(Get(15)),L(Push(0)),L(Get(15)),Op(1),Op(7),L(Set(15)),
+        L(Get(15)),Call(0),L(Get(13)),L(Get(15)),Op(11),Op(8),If(749),
+        L(Get(10)),L(Push(52992)),Op(7),L(Set(10)),L(Push(0)),L(Set(15)),End(None),
+        End(None),L(Get(10)),L(Push(32768)),Op(7),If(779),L(Get(2)),L(Get(4)),
+        Op(9),L(Set(16)),L(Get(16)),L(Push(0)),L(Get(16)),Op(1),Op(7),
+        L(Set(16)),L(Get(16)),Call(0),L(Get(13)),L(Get(16)),Op(11),Op(8),
+        If(778),L(Get(10)),L(Push(32512)),Op(7),L(Set(10)),L(Push(0)),L(Set(16)),
+        End(None),End(None),L(Get(10)),Call(0),If(785),L(Get(0)),Return,
+        End(None),L(Get(15)),Call(0),If(791),L(Get(16)),L(Set(15)),Else(802),
+        L(Get(16)),If(801),L(Get(16)),L(Get(15)),Op(11),If(800),L(Get(16)),
+        L(Set(15)),End(None),End(None),End(None),L(Get(15)),L(Set(17)),End(None),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn probe_op(p:int,neg:usize) -> Kind {
+    if p == 651 || p == 736 || p == 765 || p == 780 || p == 786 {Kind::Call(neg)}
+    else {SLOTS_PROBE@[p-644]}
+}
+
+spec fn slots_probe_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    &&& id < fs.len() && fs[id as int].code@.len() > 805
+    &&& forall |p:int| 644 <= p < 805 ==> (#[trigger] fs[id as int].code@[p]).kind == probe_op(p,neg)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> slots_probe_code(fs@,id,neg),
+))]
+fn check_slots_probe(fs:&[Function],id:usize,neg:usize) -> bool {
+    if id >= fs.len() || fs[id].code.len() <= 805 {return false;}
+    let c = &fs[id].code;
+    let mut p = 644usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 644 <= p <= 805, c.len() > 805, c@ == fs@[id as int].code@,
+            forall |i:int| 644 <= i < p ==> (#[trigger] c@[i]).kind == probe_op(i,neg),
+        decreases 805-p,
+    ))]
+    while p < 805 {
+        let op = if matches!(p,651|736|765|780|786) {Kind::Call(neg)} else {SLOTS_PROBE[p-644]};
+        if !match op {
+            Kind::Return => matches!(c[p].kind,Kind::Return),
+            _ => same_div_op(c[p].kind,op),
+        } {return false;}
+        p += 1;
+    }
+    true
+}
+
+
 const SLOTS_BAND: [Kind;104] = {
     use Kind::{Local as L,Op,Call,If,End,Return};
     use Local::{Get,Set,Push};
@@ -16426,7 +16493,7 @@ spec fn ones_op(p:int,neg:usize,used:usize) -> Kind {
 
 pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
     &&& slots_early_code(fs,id,neg,used)
-    &&& slots_top_code(fs,id,neg) && slots_band_code(fs,id,neg)
+    &&& slots_top_code(fs,id,neg) && slots_band_code(fs,id,neg) && slots_probe_code(fs,id,neg)
     &&& fs[id as int].code@[390].kind == Kind::Return
     &&& forall |p:int| 392 <= p < 501 ==> (#[trigger] fs[id as int].code@[p]).kind == shifted_op(p,neg)
     &&& forall |p:int| 331 <= p < 390 ==> (#[trigger] fs[id as int].code@[p]).kind == ones_op(p,neg,used)
@@ -16438,7 +16505,7 @@ pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usiz
 ))]
 pub fn check_slots_ones(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
     if !check_slots_early(fs,id,neg,used) || !check_slots_top(fs,id,neg)
-        || !check_slots_band(fs,id,neg) { return false; }
+        || !check_slots_band(fs,id,neg) || !check_slots_probe(fs,id,neg) { return false; }
     let c = &fs[id].code;
     let mut p = 331usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -21942,6 +22009,11 @@ pub struct SlotsOnesTrace {
     pub not_max: NegCall,
     pub within: NegCall,
     pub solid: NegCall,
+    pub no_top: NegCall,
+    pub no_gap: NegCall,
+    pub no_second: NegCall,
+    pub done: NegCall,
+    pub gap_empty: NegCall,
 }
 
 impl SlotsOnesTrace {
@@ -24060,6 +24132,546 @@ impl SlotsOnesTrace {
         }
         let m = self.code.at[644].active.slots;
         assert(m[0] == l[0] && m[1] == l[1] && m[2] == l[2]);
+    }
+}
+
+// The widest proper prefix uses the same restoring trial as a final
+// subtraction on a >> 1. A saturated divisor cannot reduce this prefix.
+proof fn probe_trial(a:u64,b:u64,twice:u64)
+    requires b > 0,twice == if b >> 63 == 0 {b << 1} else {u64::MAX},
+    ensures twice != 0, (a >> 1) % twice == crate::division_proof::trial_word(a,b,1),
+        crate::division_proof::trial_word(a,b,1) == crate::division_proof::trial_word(a >> 1,b,0),
+{
+    use crate::division_proof::trial_exact;
+    trial_exact(a,b,1);
+    let p = a >> 1;
+    assert(p >> 0 == p) by(bit_vector);
+    if b >> 63 == 0 {
+        assert((twice as u128) == 2u128 * b as u128) by(bit_vector)
+            requires b >> 63 == 0,twice == b << 1;
+    } else {
+        assert(p < u64::MAX && p < b) by(bit_vector)
+            requires p == a >> 1,b >> 63 != 0;
+        vstd::arithmetic::div_mod::lemma_small_mod(p as nat,twice as nat);
+        vstd::arithmetic::div_mod::lemma_small_mod(p as nat,(2*b) as nat);
+    }
+}
+
+spec fn outstanding(s:u64) -> u64 { (s & 65280u64) ^ 65280u64 }
+
+spec fn probe_bits(s:u64,n:u64,b:u64) -> u64 {
+    let d = n.wrapping_sub(b);
+    let mask = (n | b) ^ b;
+    let r = if mask & d != 0 {s | 4096u64} else {s};
+    let r = if (mask | d) ^ d != 0 {r | 8192u64} else {r};
+    if n & b & d != 0 {r | 32768u64} else {r}
+}
+
+impl SlotsOnesTrace {
+    spec fn past_band(self) -> bool {
+        !self.code.trial_start_taken(346) && self.scans_more() && !self.direct() && self.band_more()
+    }
+
+    spec fn probe_more(self) -> bool {
+        !self.code.trial_start_taken(658) || !self.code.trial_start_taken(781)
+    }
+
+    #[verifier::opaque]
+    spec fn probe_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& z.len() > 805 && c.steps(fs,id,644,651)
+        &&& self.no_top.caller == z[651] && self.no_top.steps(fs,neg) && self.no_top.next == z[652]
+        &&& c.steps(fs,id,652,658) && c.trial_start_if(fs,id,658,805)
+        &&& c.trial_start_taken(658) ==> {
+            &&& c.steps(fs,id,659,664) && c.trial_start_if(fs,id,664,719)
+            &&& c.trial_start_taken(664) ==> {
+                &&& c.steps(fs,id,665,682) && self.flag_steps(fs,id,682)
+                &&& c.steps(fs,id,688,693) && self.flag_steps(fs,id,693)
+                &&& c.steps(fs,id,699,704) && self.flag_steps(fs,id,704)
+                &&& c.steps(fs,id,710,718) && string_dispatch(fs,id,z[718],z[719])
+            }
+            &&& self.filter_steps(fs,id,neg,724,self.no_gap)
+            &&& self.filter_steps(fs,id,neg,753,self.no_second)
+            &&& c.steps(fs,id,779,780)
+            &&& self.done.caller == z[780] && self.done.steps(fs,neg) && self.done.next == z[781]
+            &&& c.trial_start_if(fs,id,781,785)
+            &&& if c.trial_start_taken(781) {string_local(fs,id,z[782],r.exit)}
+                else {self.stop_steps(fs,id,neg)}
+        }
+    }
+
+    spec fn filter_steps(self,fs:Seq<Function>,id:usize,neg:usize,p:int,test:NegCall) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& c.steps(fs,id,if p == 724 {719int} else {750int},p)
+        &&& c.trial_start_if(fs,id,p,p+26)
+        &&& c.trial_start_taken(p) ==> {
+            &&& c.steps(fs,id,p+1,p+12)
+            &&& test.caller == z[p+12] && test.steps(fs,neg) && test.next == z[p+13]
+            &&& c.steps(fs,id,p+13,p+17) && c.trial_start_if(fs,id,p+17,p+25)
+            &&& c.trial_start_taken(p+17) ==> c.steps(fs,id,p+18,p+24)
+                && string_dispatch(fs,id,z[p+24],z[p+25])
+            &&& string_dispatch(fs,id,z[p+25],z[p+26])
+        }
+    }
+
+    #[verifier::opaque]
+    spec fn stop_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& c.steps(fs,id,785,786)
+        &&& self.gap_empty.caller == z[786] && self.gap_empty.steps(fs,neg) && self.gap_empty.next == z[787]
+        &&& c.trial_start_if(fs,id,787,791)
+        &&& if c.trial_start_taken(787) {
+            c.steps(fs,id,788,790) && string_dispatch(fs,id,z[790],z[802])
+        } else {
+            &&& c.steps(fs,id,791,792) && c.trial_start_if(fs,id,792,801)
+            &&& c.trial_start_taken(792) ==> {
+                &&& c.steps(fs,id,793,796) && c.trial_start_if(fs,id,796,800)
+                &&& c.trial_start_taken(796) ==> c.steps(fs,id,797,799) && string_dispatch(fs,id,z[799],z[800])
+                &&& string_dispatch(fs,id,z[800],z[801])
+            }
+            &&& string_dispatch(fs,id,z[801],z[802])
+        }
+        &&& c.steps(fs,id,802,804) && string_dispatch(fs,id,z[804],z[805])
+    }
+
+    proof fn probe_op(self,fs:Seq<Function>,id:usize,neg:usize,p:int)
+        requires slots_probe_code(fs,id,neg),self.code.edge(fs,id,p),
+            self.code.at[p].active.vm.frame.pc == p,644 <= p < 805,
+            p != 651,p != 736,p != 765,p != 780,p != 786,
+        ensures self.code.executed(fs,id,p,SLOTS_PROBE@[p-644]),
+    {
+        assert(fs[id as int].code@[p].kind == probe_op(p,neg));
+        self.code.execute(fs,id,p,SLOTS_PROBE@[p-644]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn probe_flag(self,fs:Seq<Function>,id:usize,neg:usize,p:int,mask:u64)
+        requires slots_probe_code(fs,id,neg),self.flag_steps(fs,id,p),
+            (p == 682 && mask == 4096) || (p == 693 && mask == 8192) || (p == 704 && mask == 32768),
+            self.code.at[p].active.vm.frame.pc == p,self.code.at[p].active.slots.len() == 19,
+        ensures ({
+            let a = self.code.at[p].active;
+            let b = self.code.at[p+6].active;
+            &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == if self.code.trial_start_taken(p) {a.slots[0].value | mask}
+                else {a.slots[0].value}
+        }),
+    {
+        let c = fs[id as int].code@;
+        let z = self.code.at;
+        assert(c[p].kind == Kind::If((p+6) as usize));
+        if self.code.trial_start_taken(p) {
+            self.probe_op(fs,id,neg,p+1);
+            self.probe_op(fs,id,neg,p+2);
+            self.probe_op(fs,id,neg,p+3);
+            self.probe_op(fs,id,neg,p+4);
+            assert(SLOTS_PROBE@[p+2-644] == Kind::Local(Local::Push(mask)));
+            assert(c[p+5].kind == Kind::End(None));
+            assert(ext_equal(z[p+5].active.vm.stack,z[p].active.vm.stack.drop_last()));
+        }
+        let m = z[p+6].active.slots;
+        assert(ext_equal(m,z[p].active.slots.update(0,m[0])));
+    }
+
+
+    #[verifier::spinoff_prover]
+    proof fn probe_route(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_probe_code(fs,id,neg),neg_code(fs,neg),self.probe_steps(r,fs,id,neg),
+            self.code.at[644].active.vm.frame.pc == 644,self.code.at[644].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[644].active;
+            let l = v.slots;
+            let c = self.code;
+            let m = outstanding(l[0].value);
+            let pc = if !c.trial_start_taken(658) {805int}
+                else if c.trial_start_taken(664) {665int} else {719int};
+            let w = c.at[pc].active;
+            &&& c.trial_start_taken(658) == (l[14].value == 0 && l[0].value & 20224u64 == 20224u64)
+            &&& c.trial_start_taken(658) ==> c.trial_start_taken(664) == (m & m.wrapping_sub(1) != 0)
+            &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack
+            &&& w.slots == l.update(10,w.slots[10]) && w.slots[10].value == m
+        }),
+    {
+        reveal(SlotsOnesTrace::probe_steps);
+        let c = self.code;
+        let z = c.at;
+        let l = z[644].active.slots;
+        let s = z[644].active.vm.stack;
+        self.probe_op(fs,id,neg,644);
+        self.probe_op(fs,id,neg,645);
+        self.probe_op(fs,id,neg,646);
+        self.probe_op(fs,id,neg,647);
+        self.probe_op(fs,id,neg,648);
+        self.probe_op(fs,id,neg,649);
+        self.probe_op(fs,id,neg,650);
+        self.no_top.advance(fs,neg);
+        self.probe_op(fs,id,neg,652);
+        self.probe_op(fs,id,neg,653);
+        self.probe_op(fs,id,neg,654);
+        self.probe_op(fs,id,neg,655);
+        self.probe_op(fs,id,neg,656);
+        self.probe_op(fs,id,neg,657);
+        let x = z[658].active.vm.stack.last().value;
+        let a = l[14].value;
+        let b = l[0].value;
+        assert(x == ((a == 0) as u64) & ((b & 20224u64 == 20224u64) as u64));
+        assert((x != 0) == (a == 0 && b & 20224u64 == 20224u64)) by(bit_vector)
+            requires x == ((a == 0) as u64) & ((b & 20224u64 == 20224u64) as u64);
+        assert(fs[id as int].code@[658].kind == Kind::If(805));
+        assert(ext_equal(z[658].active.vm.stack.drop_last(),s));
+        if c.trial_start_taken(658) {
+            self.probe_op(fs,id,neg,659);
+            self.probe_op(fs,id,neg,660);
+            self.probe_op(fs,id,neg,661);
+            self.probe_op(fs,id,neg,662);
+            self.probe_op(fs,id,neg,663);
+            assert(fs[id as int].code@[664].kind == Kind::If(719));
+            assert(ext_equal(z[664].active.vm.stack.drop_last(),s));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn probe_mask(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_probe_code(fs,id,neg),self.code.steps(fs,id,665,682),
+            self.code.at[665].active.vm.frame.pc == 665,self.code.at[665].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[665].active;
+            let l = v.slots;
+            let w = self.code.at[679].active;
+            let m = w.slots;
+            let n = (l[13].value % l[5].value) as u64;
+            &&& w.vm.frame.pc == 679 && w.vm.stack == v.vm.stack
+            &&& m == l.update(6,m[6]).update(7,m[7]).update(11,m[11])
+            &&& m[6].value == n && m[7].value == n.wrapping_sub(l[2].value)
+            &&& m[11].value == (n | l[2].value) ^ l[2].value
+        }),
+    {
+        let z = self.code.at;
+        self.probe_op(fs,id,neg,665);
+        self.probe_op(fs,id,neg,666);
+        self.probe_op(fs,id,neg,667);
+        self.probe_op(fs,id,neg,668);
+        self.probe_op(fs,id,neg,669);
+        self.probe_op(fs,id,neg,670);
+        self.probe_op(fs,id,neg,671);
+        self.probe_op(fs,id,neg,672);
+        self.probe_op(fs,id,neg,673);
+        self.probe_op(fs,id,neg,674);
+        self.probe_op(fs,id,neg,675);
+        self.probe_op(fs,id,neg,676);
+        self.probe_op(fs,id,neg,677);
+        self.probe_op(fs,id,neg,678);
+        assert(ext_equal(z[679].active.vm.stack,z[665].active.vm.stack));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn probe_flags(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_probe_code(fs,id,neg),self.probe_steps(r,fs,id,neg),
+            self.code.trial_start_taken(658),self.code.trial_start_taken(664),
+            self.code.at[679].active.vm.frame.pc == 679,self.code.at[679].active.slots.len() == 19,
+            ({let l = self.code.at[679].active.slots;
+                l[7].value == l[6].value.wrapping_sub(l[2].value)
+                && l[11].value == (l[6].value | l[2].value) ^ l[2].value}),
+        ensures ({
+            let v = self.code.at[679].active;
+            let l = v.slots;
+            let w = self.code.at[710].active;
+            &&& w.vm.frame.pc == 710 && w.vm.stack == v.vm.stack
+            &&& w.slots == l.update(0,w.slots[0])
+            &&& w.slots[0].value == probe_bits(l[0].value,l[6].value,l[2].value)
+        }),
+    {
+        reveal(SlotsOnesTrace::probe_steps);
+        let z = self.code.at;
+        let s = z[679].active.vm.stack;
+        self.probe_op(fs,id,neg,679);
+        self.probe_op(fs,id,neg,680);
+        self.probe_op(fs,id,neg,681);
+        self.probe_flag(fs,id,neg,682,4096);
+        assert(ext_equal(z[688].active.vm.stack,s));
+        self.probe_op(fs,id,neg,688);
+        self.probe_op(fs,id,neg,689);
+        self.probe_op(fs,id,neg,690);
+        self.probe_op(fs,id,neg,691);
+        self.probe_op(fs,id,neg,692);
+        self.probe_flag(fs,id,neg,693,8192);
+        assert(ext_equal(z[699].active.vm.stack,s));
+        self.probe_op(fs,id,neg,699);
+        self.probe_op(fs,id,neg,700);
+        self.probe_op(fs,id,neg,701);
+        self.probe_op(fs,id,neg,702);
+        self.probe_op(fs,id,neg,703);
+        self.probe_flag(fs,id,neg,704,32768);
+        assert(ext_equal(z[710].active.vm.stack,s));
+        assert(ext_equal(z[710].active.slots,z[679].active.slots.update(0,z[710].active.slots[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn probe_widest(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,slot:u64)
+        requires slots_probe_code(fs,id,neg),self.probe_steps(r,fs,id,neg),
+            self.code.trial_start_taken(658),self.code.trial_start_taken(664),
+            self.code.at[665].active.vm.frame.pc == 665,self.code.at[665].active.slots.len() == 19,
+            short_ready(self.code.at[665].active.slots,slot),8 <= slot < 16,
+        ensures ({
+            let v = self.code.at[665].active;
+            let l = v.slots;
+            let w = self.code.at[719].active;
+            let m = w.slots;
+            &&& w.vm.frame.pc == 719 && w.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0]).update(6,m[6]).update(7,m[7]).update(10,m[10]).update(11,m[11])
+            &&& m[11].value == 0 && m[10].value == outstanding(m[0].value)
+            &&& m[0].value == clock_final_bits(l[0].value,l[13].value,l[2].value,false)
+            &&& l[0].value & 20224u64 == 20224u64 ==> m[0].value & 20224u64 == 20224u64
+            &&& short_ready(m,slot)
+            &&& (slot_set(m[0].value,slot) || pair_seen(l[1].value,l[2].value,slot)) ==
+                (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+        }),
+    {
+        reveal(SlotsOnesTrace::probe_steps);
+        let z = self.code.at;
+        let l = z[665].active.slots;
+        let s = l[0].value;
+        let a = l[1].value;
+        let b = l[2].value;
+        let p = l[13].value;
+        self.probe_mask(fs,id,neg);
+        self.probe_flags(r,fs,id,neg);
+        self.probe_op(fs,id,neg,710);
+        self.probe_op(fs,id,neg,711);
+        self.probe_op(fs,id,neg,712);
+        self.probe_op(fs,id,neg,713);
+        self.probe_op(fs,id,neg,714);
+        self.probe_op(fs,id,neg,715);
+        self.probe_op(fs,id,neg,716);
+        self.probe_op(fs,id,neg,717);
+        assert(fs[id as int].code@[718].kind == Kind::End(None));
+        assert(ext_equal(z[718].active.vm.stack,z[665].active.vm.stack));
+        let m = z[719].active.slots;
+        assert(ext_equal(m,l.update(0,m[0]).update(6,m[6]).update(7,m[7]).update(10,m[10]).update(11,m[11])));
+        probe_trial(a,b,l[5].value);
+        let n = crate::division_proof::trial_word(p,b,0);
+        let d = n.wrapping_sub(b);
+        let mask = (n | b) ^ b;
+        assert(mask == n ^ (n & b) && (mask | d) ^ d == mask ^ (mask & d))
+            by(bit_vector) requires mask == (n | b) ^ b;
+        assert(m[0].value == probe_bits(s,n,b));
+        assert(m[0].value == clock_final_bits(s,p,b,false));
+        clock_final_exact(s,p,b,false,slot);
+        if slot_set(m[0].value,slot) && !slot_set(s,slot) {
+            assert(trial_seen(a,b,1,slot));
+            assert(pair_seen(a,b,slot));
+        }
+        let out = m[0].value;
+        assert((slot_set(s,8) ==> slot_set(out,8)) && (slot_set(s,12) ==> slot_set(out,12))
+            && (s & 20224u64 == 20224u64 ==> out & 20224u64 == 20224u64))
+            by(bit_vector) requires out == probe_bits(s,n,b);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn gap_filter(self,fs:Seq<Function>,id:usize,neg:usize,test:NegCall)
+        requires slots_probe_code(fs,id,neg),neg_code(fs,neg),self.filter_steps(fs,id,neg,724,test),
+            self.code.at[719].active.vm.frame.pc == 719,self.code.at[719].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[719].active;
+            let l = v.slots;
+            let w = self.code.at[750].active;
+            let m = w.slots;
+            let t = first_one(l[2].value.wrapping_add(l[4].value));
+            let x = l[10].value;
+            let live = x & 12288u64 != 0;
+            let skip = t == 0 || l[13].value < t;
+            &&& w.vm.frame.pc == 750 && w.vm.stack == v.vm.stack
+            &&& m == l.update(10,m[10]).update(15,m[15])
+            &&& m[10].value == if live && skip {x & 52992u64} else {x}
+            &&& m[15].value == if !live {0u64} else if skip {0u64} else {t}
+        }),
+    {
+        let z = self.code.at;
+        let v = z[719].active;
+        let l = v.slots;
+        let s = v.vm.stack;
+        let code = fs[id as int].code@;
+        self.probe_op(fs,id,neg,719);
+        self.probe_op(fs,id,neg,720);
+        self.probe_op(fs,id,neg,721);
+        self.probe_op(fs,id,neg,722);
+        self.probe_op(fs,id,neg,723);
+        assert(code[724].kind == Kind::If(750));
+        assert(ext_equal(z[724].active.vm.stack.drop_last(),s));
+        if self.code.trial_start_taken(724) {
+            self.probe_op(fs,id,neg,725);
+            self.probe_op(fs,id,neg,726);
+            self.probe_op(fs,id,neg,727);
+            self.probe_op(fs,id,neg,728);
+            self.probe_op(fs,id,neg,729);
+            self.probe_op(fs,id,neg,730);
+            self.probe_op(fs,id,neg,731);
+            self.probe_op(fs,id,neg,732);
+            self.probe_op(fs,id,neg,733);
+            self.probe_op(fs,id,neg,734);
+            self.probe_op(fs,id,neg,735);
+            let t = first_one(l[2].value.wrapping_add(l[4].value));
+            assert(z[736].active.slots[15].value == t);
+            test.advance(fs,neg);
+            self.probe_op(fs,id,neg,737);
+            self.probe_op(fs,id,neg,738);
+            self.probe_op(fs,id,neg,739);
+            self.probe_op(fs,id,neg,740);
+            let u = z[741].active.vm.stack.last().value;
+            let h = l[13].value;
+            assert(u == ((t == 0) as u64) | ((h < t) as u64));
+            assert((u != 0) == (t == 0 || h < t)) by(bit_vector)
+                requires u == ((t == 0) as u64) | ((h < t) as u64);
+            assert(code[741].kind == Kind::If(749));
+            assert(ext_equal(z[741].active.vm.stack.drop_last(),s));
+            if self.code.trial_start_taken(741) {
+                self.probe_op(fs,id,neg,742);
+                self.probe_op(fs,id,neg,743);
+                self.probe_op(fs,id,neg,744);
+                self.probe_op(fs,id,neg,745);
+                self.probe_op(fs,id,neg,746);
+                self.probe_op(fs,id,neg,747);
+                assert(code[748].kind == Kind::End(None));
+                assert(ext_equal(z[748].active.vm.stack,s));
+            }
+            assert(code[749].kind == Kind::End(None));
+        }
+        let m = z[750].active.slots;
+        assert(ext_equal(m,l.update(10,m[10]).update(15,m[15])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn second_filter(self,fs:Seq<Function>,id:usize,neg:usize,test:NegCall)
+        requires slots_probe_code(fs,id,neg),neg_code(fs,neg),self.filter_steps(fs,id,neg,753,test),
+            self.code.at[750].active.vm.frame.pc == 750,self.code.at[750].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[750].active;
+            let l = v.slots;
+            let w = self.code.at[779].active;
+            let m = w.slots;
+            let t = first_one(l[2].value ^ l[4].value);
+            let x = l[10].value;
+            let live = x & 32768u64 != 0;
+            let skip = t == 0 || l[13].value < t;
+            &&& w.vm.frame.pc == 779 && w.vm.stack == v.vm.stack
+            &&& m == l.update(10,m[10]).update(16,m[16])
+            &&& m[10].value == if live && skip {x & 32512u64} else {x}
+            &&& m[16].value == if !live {l[16].value} else if skip {0u64} else {t}
+        }),
+    {
+        let z = self.code.at;
+        let v = z[750].active;
+        let l = v.slots;
+        let s = v.vm.stack;
+        let code = fs[id as int].code@;
+        self.probe_op(fs,id,neg,750);
+        self.probe_op(fs,id,neg,751);
+        self.probe_op(fs,id,neg,752);
+        assert(code[753].kind == Kind::If(779));
+        assert(ext_equal(z[753].active.vm.stack.drop_last(),s));
+        if self.code.trial_start_taken(753) {
+            self.probe_op(fs,id,neg,754);
+            self.probe_op(fs,id,neg,755);
+            self.probe_op(fs,id,neg,756);
+            self.probe_op(fs,id,neg,757);
+            self.probe_op(fs,id,neg,758);
+            self.probe_op(fs,id,neg,759);
+            self.probe_op(fs,id,neg,760);
+            self.probe_op(fs,id,neg,761);
+            self.probe_op(fs,id,neg,762);
+            self.probe_op(fs,id,neg,763);
+            self.probe_op(fs,id,neg,764);
+            let t = first_one(l[2].value ^ l[4].value);
+            assert(z[765].active.slots[16].value == t);
+            test.advance(fs,neg);
+            self.probe_op(fs,id,neg,766);
+            self.probe_op(fs,id,neg,767);
+            self.probe_op(fs,id,neg,768);
+            self.probe_op(fs,id,neg,769);
+            let u = z[770].active.vm.stack.last().value;
+            let h = l[13].value;
+            assert(u == ((t == 0) as u64) | ((h < t) as u64));
+            assert((u != 0) == (t == 0 || h < t)) by(bit_vector)
+                requires u == ((t == 0) as u64) | ((h < t) as u64);
+            assert(code[770].kind == Kind::If(778));
+            assert(ext_equal(z[770].active.vm.stack.drop_last(),s));
+            if self.code.trial_start_taken(770) {
+                self.probe_op(fs,id,neg,771);
+                self.probe_op(fs,id,neg,772);
+                self.probe_op(fs,id,neg,773);
+                self.probe_op(fs,id,neg,774);
+                self.probe_op(fs,id,neg,775);
+                self.probe_op(fs,id,neg,776);
+                assert(code[777].kind == Kind::End(None));
+                assert(ext_equal(z[777].active.vm.stack,s));
+            }
+            assert(code[778].kind == Kind::End(None));
+        }
+        let m = z[779].active.slots;
+        assert(ext_equal(m,l.update(10,m[10]).update(16,m[16])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn select_stop(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_probe_code(fs,id,neg),neg_code(fs,neg),self.stop_steps(fs,id,neg),
+            self.code.at[785].active.vm.frame.pc == 785,self.code.at[785].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[785].active;
+            let l = v.slots;
+            let w = self.code.at[805].active;
+            let m = w.slots;
+            let x = l[15].value;
+            let y = l[16].value;
+            &&& w.vm.frame.pc == 805 && w.vm.stack == v.vm.stack
+            &&& m == l.update(15,m[15]).update(17,m[17])
+            &&& m[17].value == if x == 0 || (y != 0 && y < x) {y} else {x}
+        }),
+    {
+        reveal(SlotsOnesTrace::stop_steps);
+        let c = self.code;
+        let z = c.at;
+        let l = z[785].active.slots;
+        let s = z[785].active.vm.stack;
+        let code = fs[id as int].code@;
+        self.probe_op(fs,id,neg,785);
+        self.gap_empty.advance(fs,neg);
+        assert(code[787].kind == Kind::If(791));
+        assert(ext_equal(z[787].active.vm.stack.drop_last(),s));
+        if c.trial_start_taken(787) {
+            self.probe_op(fs,id,neg,788);
+            self.probe_op(fs,id,neg,789);
+            assert(code[790].kind == Kind::Else(802));
+            assert(ext_equal(z[790].active.vm.stack,s));
+        } else {
+            self.probe_op(fs,id,neg,791);
+            assert(code[792].kind == Kind::If(801));
+            assert(ext_equal(z[792].active.vm.stack.drop_last(),s));
+            if c.trial_start_taken(792) {
+                self.probe_op(fs,id,neg,793);
+                self.probe_op(fs,id,neg,794);
+                self.probe_op(fs,id,neg,795);
+                assert(code[796].kind == Kind::If(800));
+                assert(ext_equal(z[796].active.vm.stack.drop_last(),s));
+                if c.trial_start_taken(796) {
+                    self.probe_op(fs,id,neg,797);
+                    self.probe_op(fs,id,neg,798);
+                    assert(code[799].kind == Kind::End(None));
+                    assert(ext_equal(z[799].active.vm.stack,s));
+                }
+                assert(code[800].kind == Kind::End(None));
+            }
+            assert(code[801].kind == Kind::End(None));
+        }
+        self.probe_op(fs,id,neg,802);
+        self.probe_op(fs,id,neg,803);
+        assert(code[804].kind == Kind::End(None));
+        assert(ext_equal(z[804].active.vm.stack,s));
+        let m = z[805].active.slots;
+        assert(ext_equal(m,l.update(15,m[15]).update(17,m[17])));
     }
 }
 
