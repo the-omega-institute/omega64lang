@@ -21284,6 +21284,7 @@ impl SlotsLateTrace {
             requires mask == old | late_bits(b),8 <= slot < 16,0 < b < 9223372036854775808u64;
         assert(b & 0u64.wrapping_sub(b) != 1 ==> slot_set(mask,12)) by(bit_vector)
             requires mask == old | late_bits(b);
+        assert(slot_set(mask,8)) by(bit_vector) requires mask == old | late_bits(b);
         assert(short_ready(z[322].active.slots,slot));
         self.code.short_return(r,fs,slots,neg,used,slot);
     }
@@ -21765,6 +21766,7 @@ impl SlotsEarlyTrace {
                 requires s == early_reach(sel,a,low),a != 0,low != 1;
             early_head_sound(s,a,b,low,12);
         }
+        assert(low >= 4 ==> slot_set(early_head(s,a,b,low),8)) by(bit_vector);
         assert(short_ready(m,slot));
         self.code.short_return(r,fs,slots,neg,used,slot);
     }
@@ -22182,8 +22184,9 @@ impl SlotsOnesTrace {
 spec fn short_ready(l:Seq<ReplayWord>,slot:u64) -> bool {
     let a = l[1].value;
     let b = l[2].value;
-    &&& b > 0 && b != 3 && l[13].value == a >> 1
+    &&& b > 0 && b != 3 && b != first_one(b) && l[13].value == a >> 1
     &&& l[4].value == b & 0u64.wrapping_sub(b)
+    &&& l[4].value >= 4 ==> slot_set(l[0].value,8)
     &&& a != 0 && l[4].value != 1 ==> slot_set(l[0].value,12)
     &&& l[5].value == if b >> 63 == 0 { b << 1 } else { u64::MAX }
     &&& trial_seen(a,b,0,slot) ==> slot_set(l[0].value,slot)
@@ -23394,6 +23397,8 @@ proof fn band_restore(x:u64,b:u64)
     use crate::division_proof::trial_word;
     assert(x >> 0u64 == x) by(bit_vector);
     if x == 0 {
+        crate::division_proof::trial_exact(x,b,0);
+        vstd::arithmetic::div_mod::lemma_small_mod(0,(2*b) as nat);
         assert(trial_word(x,b,0) == 0);
         assert(0u64 & 0u64.wrapping_add(first_one(0)) == 0) by(bit_vector);
         return;
@@ -23445,6 +23450,150 @@ proof fn band_skip(s:u64,a:u64,b:u64,slot:u64)
     assert(trial_column(t,b,j) != slot) by(bit_vector)
         requires j < 64,t & t.wrapping_add(first_one(t)) == 0,first_one(t) <= first_one(b),
             slot == 13 || slot == 15;
+}
+
+// For p < b the restoring trials are the prefixes themselves.
+// A 111 occurs exactly when p has a one above a zero within the band.
+spec fn band_flags(s:u64,a:u64,b:u64,q:u64) -> u64 {
+    let l = first_one(b);
+    let m = s | 3072u64;
+    let n = if q != 0 {m | 16384u64} else {m};
+    let t = if q & q.wrapping_add(1) != 0 {n | 32768u64} else {n};
+    let u = if b.wrapping_add(l) != 0 {t | 512u64} else {t};
+    if l == 2 && a != u64::MAX {u | 256u64} else {u}
+}
+
+spec fn band_hit(a:u64,b:u64,q:u64,slot:u64) -> bool {
+    ||| slot == 8 && first_one(b) == 2 && a != u64::MAX
+    ||| slot == 9 && b.wrapping_add(first_one(b)) != 0
+    ||| slot == 10 || slot == 11
+    ||| slot == 14 && q != 0
+    ||| slot == 15 && q & q.wrapping_add(1) != 0
+}
+
+proof fn band_shift(p:u64,b:u64) -> (d:u64)
+    requires band(b),
+    ensures d < 63,first_one(b) == 1u64 << d,p / first_one(b) == p >> d,
+{
+    let l = first_one(b);
+    assert(l > 0) by(bit_vector) requires band(b),l == first_one(b);
+    let d = eleven_high(l);
+    assert(d < 63 && l == 1u64 << d) by(bit_vector)
+        requires band(b),l == first_one(b),d < 64,l >> d == 1;
+    vstd::arithmetic::power2::lemma_pow2_strictly_increases(d as nat,63);
+    reveal(vstd::arithmetic::power::pow);
+    assert(pow2(63) == 9223372036854775808int) by(compute_only);
+    vstd::bits::lemma_u64_shl_is_mul(1,d);
+    vstd::bits::lemma_u64_shr_is_div(p,d);
+    assert(l == pow2(d as nat));
+    d
+}
+
+#[verifier::spinoff_prover]
+proof fn band_sound(a:u64,b:u64,d:u64,slot:u64)
+    requires band(b),a >> 1 < b,d < 63,first_one(b) == 1u64 << d,
+        band_hit(a,b,(a >> 1) >> d,slot),
+    ensures pair_seen(a,b,slot),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let p = a >> 1;
+    let l = first_one(b);
+    if slot == 8 {
+        if p != 9223372036854775807u64 {
+            assert(b & 1u64 == 0) by(bit_vector) requires first_one(b) == 2;
+            even_prefix(a,b);
+        } else {
+            assert(a & 1u64 == 0 && b & 1u64 == 0) by(bit_vector)
+                requires a >> 1 == 9223372036854775807u64,a != u64::MAX,first_one(b) == 2;
+            let n = trial_word(a,b,0);
+            let r = (((a >> 0u64) >> 1) % b) as u64;
+            assert(n & 1u64 == 0) by(bit_vector)
+                requires n == (r << 1) | ((a >> 0u64) & 1u64),a & 1u64 == 0;
+            assert(trial_column(n,b,0) == 8) by(bit_vector) requires n & 1u64 == 0,b & 1u64 == 0;
+            assert(trial_seen(a,b,0,8));
+        }
+    } else if slot == 14 {
+        assert(0 < l <= a && p >= l) by(bit_vector)
+            requires d < 63,l == 1u64 << d,p == a >> 1,p >> d != 0;
+        let k = reaching_prefix(a,l);
+        assert(k >= 1 && trial_column(a >> k,b,d) == 14) by(bit_vector)
+            requires d < 63,l == 1u64 << d,l == first_one(b),
+                p >= l,p == a >> 1,k < 64,l <= a >> k,(a >> k) >> 1 < l;
+        ones_unreduced(a,b,k);
+        assert(trial_column(trial_word(a,b,k),b,d) == 14);
+        assert(trial_seen(a,b,k,14));
+    } else if slot == 15 {
+        assert(p > 0) by(bit_vector) requires (p >> d) & (p >> d).wrapping_add(1) != 0;
+        let j = eleven_high(p);
+        assert(trial_column(p,b,j) == 15) by(bit_vector)
+            requires p < b,band(b),d < 63,first_one(b) == 1u64 << d,
+                (p >> d) & (p >> d).wrapping_add(1) != 0,j < 64,p >> j == 1;
+        ones_unreduced(a,b,1);
+        assert(trial_column(trial_word(a,b,1),b,j) == 15);
+        assert(trial_seen(a,b,1,15));
+    } else {
+        // At most one lowest column is already occupied by the
+        // shortest prefix. For an odd band, b != 3 leaves two more.
+        let start = if l == 1 && a >> 63 != 0 {1u64} else {d};
+        let j = if slot == 9 {63u64} else if slot == 10 {start} else {start.wrapping_add(1)};
+        assert(j < 64 && trial_column(a >> 63,b,j) == slot) by(bit_vector)
+            requires band(b),d < 63,l == 1u64 << d,l == first_one(b),
+                start == if l == 1 && a >> 63 != 0 {1u64} else {d},
+                j == if slot == 9 {63u64} else if slot == 10 {start} else {start.wrapping_add(1)},
+                slot == 10 || slot == 11 || (slot == 9 && b.wrapping_add(l) != 0);
+        ones_unreduced(a,b,63);
+        assert(trial_column(trial_word(a,b,63),b,j) == slot);
+        assert(trial_seen(a,b,63,slot));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn band_complete(a:u64,b:u64,d:u64,k:u64,j:u64)
+    requires band(b),a >> 1 < b,d < 63,first_one(b) == 1u64 << d,1 <= k < 64,j < 64,
+    ensures ({
+        let col = crate::division_proof::trial_column(a >> k,b,j);
+        ||| band_hit(a,b,(a >> 1) >> d,col)
+        ||| col == 12 && a != 0 && first_one(b) != 1
+        ||| col == 8 && first_one(b) >= 4
+    }),
+{
+    use crate::division_proof::trial_column;
+    let p = a >> 1;
+    let n = a >> k;
+    let col = trial_column(n,b,j);
+    assert(n <= p && (a == u64::MAX ==> n & 1u64 != 0)
+        && (a == 0 ==> n == 0) && (n >> d != 0 ==> p >> d != 0)) by(bit_vector)
+        requires n == a >> k,p == a >> 1,1 <= k < 64,d < 63;
+    assert((n >> d) & (n >> d).wrapping_add(1) != 0 ==> (p >> d) & (p >> d).wrapping_add(1) != 0)
+        by(bit_vector) requires n == a >> k,p == a >> 1,1 <= k < 64,d < 63;
+    assert((8 <= col <= 15) && col != 13 && (col == 12 ==> first_one(b) != 1 && n != 0)
+        && (col == 8 ==> first_one(b) >= 4 || first_one(b) == 2 && n & 1u64 == 0)
+        && (col == 9 ==> b.wrapping_add(first_one(b)) != 0)
+        && (col == 14 ==> n >> d != 0)
+        && (col == 15 ==> (n >> d) & (n >> d).wrapping_add(1) != 0)) by(bit_vector)
+        requires n < b,band(b),d < 63,first_one(b) == 1u64 << d,j < 64,col == trial_column(n,b,j);
+}
+
+proof fn band_exact(s:u64,a:u64,b:u64,slot:u64)
+    requires band(b),a >> 1 < b,8 <= slot < 16,trial_seen(a,b,0,slot) ==> slot_set(s,slot),
+        first_one(b) >= 4 ==> slot_set(s,8),
+        a != 0 && first_one(b) != 1 ==> slot_set(s,12),
+    ensures slot_set(band_flags(s,a,b,((a >> 1)/first_one(b)) as u64),slot)
+        == (slot_set(s,slot) || pair_seen(a,b,slot)),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let d = band_shift(a >> 1,b);
+    let q = (a >> 1) >> d;
+    assert(slot_set(band_flags(s,a,b,q),slot) == (slot_set(s,slot) || band_hit(a,b,q,slot)))
+        by(bit_vector) requires 8 <= slot < 16;
+    if band_hit(a,b,q,slot) {band_sound(a,b,d,slot);}
+    if pair_seen(a,b,slot) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot);
+        if k == 0 {return;}
+        let j = choose |j:u64| j < 64 && #[trigger] trial_column(trial_word(a,b,k),b,j) == slot;
+        ones_unreduced(a,b,k);
+        band_complete(a,b,d,k,j);
+    }
 }
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
