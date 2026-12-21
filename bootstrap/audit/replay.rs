@@ -1987,14 +1987,65 @@ mod call_regressions {
         }
     }
 
-    fn run_last_slot(fs:&[Function],hard:usize,a:u64,b:u64) -> u64 {
+    fn run_hard_slot(fs:&[Function],hard:usize,seed:u64,a:u64,b:u64) -> u64 {
         let mut vm=interpreter(fs,29240);
         let mut slots=[Word::default();64];
-        slots[..3].copy_from_slice(&[literal(0x7f00),literal(a),literal(b)]);
+        slots[..3].copy_from_slice(&[literal(seed),literal(a),literal(b)]);
         let mut stack=vec![literal(42)];
         vm.function(hard,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
         assert_eq!((stack.len(),stack[0]),(2,literal(42)));
         stack[1].value
+    }
+
+    fn run_last_slot(fs:&[Function],hard:usize,a:u64,b:u64) -> u64 {
+        run_hard_slot(fs,hard,0x7f00,a,b)
+    }
+
+    #[test]
+    fn only_100_checks_the_selected_function_reduction_and_all_four_fields() {
+        use omega64lang_core::{control::Local::Push,front_guard::check_trial_dispatch};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let trial=front_id(&fs,"fn clock_trials ");
+        let small=front_id(&fs,"fn clock_slots ");
+        let hard=front_id(&fs,"fn clock_hard ");
+        let one=front_id(&fs,"fn clock_100 ");
+        let last=front_id(&fs,"fn clock_last ");
+        let check=|fs:&[Function]| check_trial_dispatch(fs,trial,small,hard);
+        let run=|fs:&[Function],a,b| run_hard_slot(fs,hard,0xef00,a,b);
+        let want=|a:u64,b:u64| (1..64).fold(0xef00,|s,k| s|scalar_final(a>>k,b,true).1);
+        assert!(check(&fs));
+        for b in [1u64,2,3,5,7,9,11,127,128,129,247,32767,32768,32769,65535,65537,
+            (1<<62)-1,1<<62,(1<<63)-1,1<<63,(1<<63)+1,u64::MAX] {
+            let limit=b.wrapping_mul(4);
+            for a in (0..128).chain([b,limit.wrapping_sub(1),limit,limit.wrapping_add(1),
+                480,65534,65535,65536,65537,1<<63,u64::MAX]) {
+                assert_eq!(run(&fs,a,b),want(a,b),"{a}/{b}");
+            }
+        }
+        let mut missed=Vec::new();
+        let divisor=(1u64<<63)-1-(1<<55);
+        let wide=[107,112,118,124].into_iter().enumerate().map(|(j,pc)| {
+            let a=2*((1u64<<62)|(((1u64<<56)-1)<<j));
+            (one,pc,a,divisor,Kind::Local(Push(0)))
+        });
+        for (f,pc,a,b,op) in wide.chain([
+            (hard,7,2,2,Kind::Call(last)),
+            (one,9,2,1,Kind::Local(Push(4096))),
+            (one,41,22,5,Kind::Local(Push(3))),
+            (one,147,2,2,Kind::Local(Push(1))),
+            (one,176,2,2,Kind::Local(Push(0))),
+            (one,187,32,9,Kind::Local(Push(u64::MAX))),
+            (one,184,480,247,Kind::Local(Push(0))),
+        ]) {
+            let before=want(a,b);
+            assert_eq!(run(&fs,a,b),before);
+            let old=std::mem::replace(&mut fs[f].code[pc].kind,op);
+            let bad=run(&fs,a,b);
+            assert_ne!(bad,before,"{f} pc {pc} {a}/{b}");
+            if check(&fs) {missed.push((f,pc,a,b,before,bad));}
+            fs[f].code[pc].kind=old;
+        }
+        assert!(missed.is_empty(),"undetected {missed:?}");
     }
 
     fn scalar_last_slot(a:u64,b:u64) -> u64 {
