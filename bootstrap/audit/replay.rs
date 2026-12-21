@@ -2881,6 +2881,106 @@ mod call_regressions {
     }
 
     #[test]
+    fn clock_extension_bytes_survive_pair_generation_and_reach_the_board() {
+        use omega64lang_core::front_guard::{check_board_suffix,check_division_tables};
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let extra = front_id(&fs,"fn extra_tables ");
+        let clock = front_id(&fs,"fn clock_board ");
+        let mut vm = interpreter(&fs,TICK_LIMIT);
+        vm.bytes = COMPILER.as_bytes();
+        let nodes = vm.allocate(b"N").unwrap();
+        let goal = vm.allocate(b"G").unwrap();
+        let sound = vm.allocate(b"S").unwrap();
+        let sums = vm.allocate(&[]).unwrap();
+        let pairs = vm.allocate(&[]).unwrap();
+        let flags = vm.allocate(&[]).unwrap();
+        for name in ["fn sel_column_tables ", "fn sel_logic_tables "] {
+            let mut stack = vec![sums,pairs,flags];
+            vm.call(parent,front_id(&fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            assert!(!check_board_suffix(&vm.heap,pairs.value));
+        }
+        // Stop before the first reset after the eight borrow entries.
+        let mut slots = [Word::default();64];
+        slots[..3].copy_from_slice(&[sums,pairs,flags]);
+        let mut stack = vec![literal(42)];
+        let mut measure = interpreter(&fs,TICK_LIMIT);
+        measure.bytes = COMPILER.as_bytes();
+        let mut t = [Word::default();64];
+        for slot in &mut t[..3] { *slot = measure.allocate(&[]).unwrap(); }
+        for name in ["fn sel_column_tables ", "fn sel_logic_tables "] {
+            let mut args = t[..3].to_vec();
+            measure.call(parent,front_id(&fs,name),ROOT_FRAME,&mut args,|e| e).unwrap();
+        }
+        let before = measure.stats.ticks;
+        measure.function(extra,&mut t,ReplayFrame{pc:0,depth:2,base:1},&mut vec![literal(42)]).unwrap();
+        vm.fuel = measure.stats.ticks-before-8537;
+        let err = vm.function(extra,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap_err();
+        assert!(err.contains(&format!("source byte {}: tick limit exceeded",fs[extra].code[56].pos)),
+            "{err}");
+        assert_eq!(stack,[literal(42)]);
+        assert!(check_board_suffix(&vm.heap,pairs.value));
+        let table = pairs.value as usize;
+        let saved = vm.heap.buffers()[table].clone();
+        vm.fuel = 8537;
+        vm.function(extra,&mut slots,ReplayFrame{pc:56,depth:2,base:1},&mut stack).unwrap();
+        assert_eq!(stack,[literal(42),literal(0)]);
+        assert_eq!(vm.fuel,0);
+        assert_eq!(vm.heap.buffers()[table],saved);
+        assert!(check_board_suffix(&vm.heap,pairs.value));
+        assert!(!check_board_suffix(&vm.heap,0));
+        assert!(!check_board_suffix(&vm.heap,u64::MAX));
+        let run = |vm:&mut Interpreter<'_>| {
+            vm.fuel = TICK_LIMIT;
+            let mut stack = vec![literal(5),literal(3),goal,sound,sums,pairs,literal(3),nodes];
+            vm.call(parent,clock,ROOT_FRAME,&mut stack,|e| e).unwrap();
+            let outputs = (vm.bytes(goal.value).unwrap(),vm.bytes(sound.value).unwrap(),
+                           vm.bytes(nodes.value).unwrap(),TICK_LIMIT-vm.fuel);
+            for dst in [goal,sound,nodes] { assert!(vm.heap.cut(dst.value as usize,1)); }
+            outputs
+        };
+        let good = run(&mut vm);
+        let (_,cols) = crate::meter::tick_columns(5,3,3);
+        assert_eq!(good.1,format!("S {}",cols.join(" ")).as_bytes());
+        // Both union01 and union10 have the same length and truth value.
+        // Substitution preserves references' validity and VM cost.
+        assert!(vm.heap.cut(table,26));
+        for &h in &saved[26..] { assert!(vm.heap.push(table,if h==saved[26] {saved[28]} else {h})); }
+        assert!(check_division_tables(&vm.heap,goal.value,sound.value,sums.value,pairs.value));
+        assert!(!check_board_suffix(&vm.heap,pairs.value));
+        let bad = run(&mut vm);
+        assert_eq!((&bad.0,&bad.2,bad.3),(&good.0,&good.2,good.3));
+        assert_ne!(good.1,bad.1);
+        assert_eq!(bad.1,String::from_utf8(good.1).unwrap().replace("union01","union10").as_bytes());
+        assert!(vm.heap.cut(table,26));
+        for &h in &saved[26..] { assert!(vm.heap.push(table,h)); }
+        for key in [24,26,28,30,40,41] {
+            let src = saved[key] as usize;
+            let data = vm.heap.buffers()[src].clone();
+            for (i,&byte) in data.iter().enumerate() {
+                assert!(vm.heap.cut(src,i));
+                assert!(vm.heap.push(src,byte+256));
+                for &b in &data[i+1..] { assert!(vm.heap.push(src,b)); }
+                assert!(!check_board_suffix(&vm.heap,pairs.value),"{key} at {i}");
+                assert!(vm.heap.cut(src,i));
+                for &b in &data[i..] { assert!(vm.heap.push(src,b)); }
+                assert!(check_board_suffix(&vm.heap,pairs.value));
+            }
+            assert!(vm.heap.cut(src,data.len()-1));
+            assert!(!check_board_suffix(&vm.heap,pairs.value));
+            assert!(vm.heap.push(src,*data.last().unwrap()));
+            assert!(check_board_suffix(&vm.heap,pairs.value));
+        }
+        assert!(vm.heap.cut(table,41));
+        assert!(!check_board_suffix(&vm.heap,pairs.value));
+        for invalid in [0,u64::MAX] {
+            assert!(vm.heap.push(table,invalid));
+            assert!(!check_board_suffix(&vm.heap,pairs.value));
+            assert!(vm.heap.cut(table,41));
+        }
+    }
+
+    #[test]
     fn division_board_uses_real_tables_and_the_sound_destination() {
         use omega64lang_core::{control::Local, front_guard::*};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();

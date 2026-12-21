@@ -14736,6 +14736,219 @@ impl ClockColumns {
 }
 
 
+}
+
+// div_board reads sixteen arithmetic entries built by sel_column_tables,
+// four union entries from sel_logic_tables, and two from extra_tables.
+const UNION_TEXT: &[u8;8] = b" ( union";
+const BOARD_OK: &[u8;3] = b" ok";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn board_fragment(k:u64) -> Seq<u64> {
+    if k < 16 { column_proof(k) }
+    else if k < 40 {
+        let j = ((k-24)/2) as u64;
+        (ascii_column(UNION_TEXT@) + sel_digits(j,2)) + pair_suffix(if j == 0 {0} else {1})
+    } else {
+        Seq::new(if k == 40 {3nat} else {132nat},|i:int| BOARD_OK@[i%3] as u64)
+    }
+}
+
+spec fn suffix_item(h:&ReplayHeap,u:u64,k:u64) -> bool {
+    let src = h.words()[u as int]@[k as int];
+    &&& 0 < u < h.words().len() && k < h.words()[u as int]@.len()
+    &&& u < src < h.words().len()
+    &&& h.words()[src as int]@ == board_fragment(k)
+}
+
+pub closed spec fn board_suffix(h:&ReplayHeap,u:u64) -> bool {
+    &&& suffix_item(h,u,24) && suffix_item(h,u,26)
+    &&& suffix_item(h,u,28) && suffix_item(h,u,30)
+    &&& suffix_item(h,u,40) && suffix_item(h,u,41)
+}
+}
+
+// Compare full VM words. Truncating u64 to u8 could accept non-bytes.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires j < 4,
+    ensures ok ==> w@ == board_fragment((24+2*j) as u64),
+))]
+fn check_union_word(w:&[u64],j:u64) -> bool {
+    if w.len() != 19 { return false; }
+    let suffix = if j == 0 { ZERO_PAIR } else { ONE_PAIR };
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 19, w.len() == 19, j < 4,
+            suffix@ == if j == 0 {ZERO_PAIR@} else {ONE_PAIR@},
+            forall |p:int| 0 <= p < i ==> #[trigger] w@[p] == board_fragment((24+2*j) as u64)[p],
+        decreases 19-i,
+    ))]
+    while i < 19 {
+        let want = if i < 8 { UNION_TEXT[i] as u64 }
+            else if i < 10 { if (j >> ((9-i) as u64)) & 1 != 0 {49u64} else {48u64} }
+            else { suffix[i-10] as u64 };
+        if w[i] != want { return false; }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let key = (24+2*j) as u64;
+            let left = ascii_column(UNION_TEXT@) + sel_digits(j,2);
+            let right = pair_suffix(if j == 0 {0} else {1});
+            assert((key-24)/2 == j);
+            assert(board_fragment(key) == left + right);
+            if i < 8 {
+                assert(left[i as int] == UNION_TEXT@[i as int] as u64);
+            } else if i < 10 {
+                assert(left[i as int] == sel_digits(j,2)[i-8]);
+            } else {
+                assert(right[i-10] == suffix@[i-10] as u64);
+            }
+            assert(board_fragment(key)[i as int] == want);
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(ext_equal(w@,board_fragment((24+2*j) as u64)));
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires 16 <= k, div_key(k,true),
+    ensures ok ==> suffix_item(h,u,k),
+))]
+fn check_suffix_item(h:&crate::buffer_rules::ReplayHeap,u:u64,k:u64) -> bool {
+    let rows = h.buffers();
+    if u == 0 || u >= rows.len() as u64 { return false; }
+    let entries = &rows[u as usize];
+    if k >= entries.len() as u64 { return false; }
+    let src = entries[k as usize];
+    if src <= u || src >= rows.len() as u64 { return false; }
+    let w = &rows[src as usize];
+    if k < 40 {
+        let j = (k-24)/2;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(k == 24+2*j); }
+        return check_union_word(w,j);
+    }
+    let len = if k == 40 {3usize} else {132};
+    if w.len() != len { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= len, w.len() == len, 40 <= k <= 41,
+            len == if k == 40 {3usize} else {132usize},
+            forall |p:int| 0 <= p < i ==> #[trigger] w@[p] == BOARD_OK@[p%3] as u64,
+        decreases len-i,
+    ))]
+    while i < len {
+        if w[i] != BOARD_OK[i%3] as u64 { return false; }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |p:int| 0 <= p < len implies #[trigger] w@[p] == board_fragment(k)[p] by {}
+        assert(ext_equal(w@,board_fragment(k)));
+    }
+    true
+}
+
+/// The first sixteen entries already follow from ColumnCall::published.
+/// Check only the other entries used by div_board, at extra_tables PC 56.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> board_suffix(h,u),
+))]
+pub fn check_board_suffix(h:&crate::buffer_rules::ReplayHeap,u:u64) -> bool {
+    check_suffix_item(h,u,24) && check_suffix_item(h,u,26) &&
+    check_suffix_item(h,u,28) && check_suffix_item(h,u,30) &&
+    check_suffix_item(h,u,40) && check_suffix_item(h,u,41)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Text expected independently of the mutable table and its handles.
+pub open spec fn board_text(keys:Seq<u64>,n:nat) -> Seq<u64>
+    decreases n,
+{
+    if n == 0 {seq![]} else {board_text(keys,(n-1) as nat) + board_fragment(keys[n-1])}
+}
+
+spec fn board_entry(z:ReplayHeap,u:u64,k:u64) -> bool {
+    let src = z.words()[u as int]@[k as int];
+    &&& 0 < u < z.words().len() && k < z.words()[u as int]@.len()
+    &&& 0 < src < z.words().len() && z.words()[src as int]@ == board_fragment(k)
+}
+
+impl ColumnCall {
+    #[verifier::spinoff_prover]
+    proof fn proof_entries(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        log:Seq<ColumnEffect>,extra:usize,tail:SumSuffix)
+        requires self.sum_steps(fs,parent,id,bytes,log,extra,tail),
+            board_suffix(&tail.start().heaps.last(),self.next.active.slots[26].value),
+        ensures forall |k:u64| div_key(k,true) ==> #[trigger] board_entry(tail.exit().heaps.last(),
+            self.next.active.slots[26].value,k),
+    {
+        self.finish(fs,parent,id,bytes);
+        let l = self.next.active.slots;
+        let t = l[25].value;
+        let u = l[26].value;
+        let a = self.next.heaps.last();
+        let h = tail.start().heaps.last();
+        let z = tail.exit().heaps.last();
+        keep_columns(a,bytes,t,log,log.len());
+        self.sum_output(fs,parent,id,bytes,log,extra,tail,0,0,0,0);
+        keep_built(a,h,z,t);
+        self.published(fs,parent,id,bytes,z);
+        assert(z.words()[u as int] == h.words()[u as int]);
+        assert forall |k:u64| div_key(k,true) implies #[trigger] board_entry(z,u,k) by {
+            if k < 16 {
+                assert(self.published_column(z,k as int));
+            } else {
+                assert(k == 24 || k == 26 || k == 28 || k == 30 || k == 40 || k == 41);
+                assert(suffix_item(&h,u,k));
+                let src = h.words()[u as int]@[k as int] as int;
+                assert(u < src < h.words().len() && z.words()[src] == h.words()[src]);
+            }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn proof_text(z:ReplayHeap,u:u64,sel:u64,n:nat)
+    requires n <= 21, forall |k:u64| div_key(k,true) ==> #[trigger] board_entry(z,u,k),
+    ensures ({
+        let keys = board_flags(sel);
+        let out = board_text(keys,n);
+        &&& cat_words(&z,u,keys,n) == out
+        &&& out.len() <= (if n <= 16 {26*n} else if n <= 20 {416+19*(n-16)} else {624})
+    }),
+    decreases n,
+{
+    if n > 0 {
+        let keys = board_flags(sel);
+        let k = keys[n-1];
+        proof_text(z,u,sel,(n-1) as nat);
+        clock_keys(sel);
+        assert(div_key(k,true));
+        assert(board_entry(z,u,k));
+        if n <= 20 {
+            assert(k == board_index(sel,(n-1) as u64));
+            if n <= 16 {
+                assert(k < 16 || k == 40);
+                if k < 16 { column_truth(k); }
+                assert(board_fragment(k).len() <= 26);
+            } else {
+                assert(24 <= k <= 30 || k == 40);
+                assert(board_fragment(k).len() <= 19);
+            }
+        } else {
+            assert(k == 41 && board_fragment(k).len() == 132);
+        }
+        assert(board_text(keys,n).len() == board_text(keys,(n-1) as nat).len()+board_fragment(k).len());
+    }
+}
+
 /// A retained range protects the table as well as all the proof
 /// strings referenced by the mask. Append-only growth is allowed.
 proof fn clock_board_words(a:ReplayHeap,z:ReplayHeap,t:u64,u:u64,g:u64,s:u64,sel:u64)
@@ -18261,6 +18474,12 @@ impl ColumnCall {
             &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> {
                 &&& board_flags(sel) == expected_clock_keys(x,y)
                 &&& e.words()[s]@ == h.words()[s]@ + cat_words(&z,l[5].value,expected_clock_keys(x,y),21)
+                &&& board_suffix(&tail.start().heaps.last(),l[5].value) ==> {
+                    let proof_bytes = board_text(expected_clock_keys(x,y),21);
+                    &&& e.words()[s]@ == h.words()[s]@ + proof_bytes
+                    &&& proof_bytes.len() <= 624
+                    &&& e.used() <= h.used()+3824 && e.active() <= h.active()+3824
+                }
             }
             &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> forall |slot:u64| 8 <= slot < 16 ==> {
                 let seen = chain_seen(x,y,slot);
@@ -18317,6 +18536,17 @@ impl ColumnCall {
             (#[trigger] mid.words()[j]) == z.words()[j] by { assert(mid.words()[j] == h.words()[j]); }
         self.clock_output(fs,parent,id,bytes,log,extra,tail,clock,reader,board,inc,d,w);
         let e = w.next.heaps.last();
+        if (l[6].value >= 28 || q.recorded(fs,trial,neg))
+            && board_suffix(&tail.start().heaps.last(),l[5].value) {
+            self.proof_entries(fs,parent,id,bytes,log,extra,tail);
+            let x = l[0].value;
+            let y = l[1].value;
+            let sel = increment_bits(clock_guards(x,y,q.trial_mask()),l[6].value);
+            proof_text(z,l[5].value,sel,21);
+            crate::business_bounds::ordinary_clock_bound(x,y);
+            assert(e.words()[l[3].value as int]@ == h.words()[l[3].value as int]@
+                + board_text(expected_clock_keys(x,y),21));
+        }
         assert(e.words()[l[7].value as int] == mid.words()[l[7].value as int]);
         assert(mid.words()[l[2].value as int] == h.words()[l[2].value as int]);
         assert(mid.words()[l[3].value as int] == h.words()[l[3].value as int]);
