@@ -6983,6 +6983,110 @@ pub open spec fn used_bits(sel: u64, a: u64, b: u64, result: u64, offset: u64) -
     sel | (if offset < 64 { mask << offset } else { 0u64 })
 }
 
+/// The last subtraction records every column for short chains. Longer
+/// chains use this step only for slots 100, 101 and 111.
+pub open spec fn clock_final_bits(sel:u64,a:u64,b:u64,short:bool)->u64 {
+    let n=crate::division_proof::trial_word(a,b,0);
+    let d=n.wrapping_sub(b);
+    if short {
+        used_bits(sel,n,b,d,8)
+    } else {
+        let common=n&b;
+        let only=n^common;
+        let kept=only&d;
+        let r=if kept!=0 {sel|4096u64} else {sel};
+        let r=if only^kept!=0 {r|8192u64} else {r};
+        if common&d!=0 {r|32768u64} else {r}
+    }
+}
+
+pub proof fn clock_final_exact(sel:u64,a:u64,b:u64,short:bool,slot:u64)
+    requires b>0,slot<64,
+    ensures ({
+        let n=crate::division_proof::trial_word(a,b,0);
+        &&& n==((((a>>1u64)%b)<<1u64)|(a&1u64))
+        &&& (if n<b {n} else {n.wrapping_sub(b)})==a%b
+        &&& (clock_final_bits(sel,a,b,short)&(1u64<<slot)!=0)==
+            (sel&(1u64<<slot)!=0 || ((if short {8<=slot<16}
+                else {slot==12 || slot==13 || slot==15})
+                && exists |j:u64| j<64 && #[trigger] crate::division_proof::trial_column(n,b,j)==slot))
+    }),
+{
+    use crate::division_proof::{trial_word,division_trial_slots,trial_hit_exact,trial_hits,trial_mask,trial_group,trial_column};
+    let n=trial_word(a,b,0);
+    assert(a>>0u64==a) by(bit_vector);
+    division_trial_slots(30,a,b,0,sel,slot);
+    if n>=b {assert(n.wrapping_sub(b)==n-b) by(bit_vector) requires n>=b;}
+    let g=if slot==8 || slot==10 {8u64} else if slot==9 || slot==11 {9u64}
+        else if slot==12 || slot==14 {12u64} else {13u64};
+    let mask=trial_group(n,b,g);
+    if 8<=slot<16 {
+        trial_hit_exact(a,b,1,g,slot);
+        reveal_with_fuel(trial_mask,2);
+        assert(0u64|mask==mask) by(bit_vector);
+        assert(trial_mask(a,b,g,1)==mask);
+        assert(trial_hits(mask,b,g,slot)==(exists |j:u64| j<64 && #[trigger] trial_column(n,b,j)==slot)) by {
+            if trial_hits(mask,b,g,slot) {
+                let (k,j)=choose |k:u64,j:u64| k<1 && j<64 && #[trigger] trial_column(trial_word(a,b,k),b,j)==slot;
+                assert(k==0);
+            } else if exists |j:u64| j<64 && #[trigger] trial_column(n,b,j)==slot {
+                let j=choose |j:u64| j<64 && #[trigger] trial_column(n,b,j)==slot;
+                assert(trial_column(trial_word(a,b,0),b,j)==slot);
+            }
+        }
+    }
+    clock_final_partition(sel,a,b,short,slot,g);
+}
+
+proof fn clock_final_partition(sel:u64,a:u64,b:u64,short:bool,slot:u64,g:u64)
+    requires b>0,slot<64,
+        g==if slot==8 || slot==10 {8u64} else if slot==9 || slot==11 {9u64}
+            else if slot==12 || slot==14 {12u64} else {13u64},
+    ensures ({
+        let n=crate::division_proof::trial_word(a,b,0);
+        let mask=crate::division_proof::trial_group(n,b,g);
+        &&& (clock_final_bits(sel,a,b,short)&(1u64<<slot)!=0)==
+            (sel&(1u64<<slot)!=0 || ((if short {8<=slot<16}
+                else {slot==12 || slot==13 || slot==15})
+                && crate::division_proof::trial_hits(mask,b,g,slot)))
+    }),
+{
+    let n=crate::division_proof::trial_word(a,b,0);
+    let d=n.wrapping_sub(b);
+    let c=n^b^d;
+    let mask=crate::division_proof::trial_group(n,b,g);
+    let out=clock_final_bits(sel,a,b,short);
+    let w=(n|b)^u64::MAX;
+    let u=(n^b)&n;
+    let v=(n^b)&b;
+    let t=n&b;
+    let only=n^t;
+    let kept=only&d;
+    let r=if kept!=0 {sel|4096u64} else {sel};
+    let r=if only^kept!=0 {r|8192u64} else {r};
+    assert forall |x:u64| #[trigger] (x|0u64)==x by {assert(x|0u64==x) by(bit_vector);}
+    assert((out&(1u64<<slot)!=0)==(sel&(1u64<<slot)!=0 ||
+        ((if short {8<=slot && slot<16} else {slot==12 || slot==13 || slot==15})
+        && ((slot==g && (mask|b)^b!=0) || (slot==g.wrapping_add(2) && mask&b!=0)))))
+        by(bit_vector)
+        requires slot<64, g==if slot==8 || slot==10 {8u64} else if slot==9 || slot==11 {9u64}
+                else if slot==12 || slot==14 {12u64} else {13u64},
+            mask==if g==8 {(n|c)^u64::MAX} else if g==9 {(n|c)^n}
+                else if g==12 {(n|c)^c} else {n&c},
+            c==n^b^d,w==(n|b)^u64::MAX,u==(n^b)&n,v==(n^b)&b,t==n&b,
+            only==n^t,kept==only&d,
+            r==sel|(if kept!=0 {4096u64}else{0u64})|(if only^kept!=0 {8192u64}else{0u64}),
+            out==if short {sel|(((if w&c!=0 {2u64} else {0u64})
+                |(if (w|c)^c!=0 {1u64} else {0u64})
+                |(if t&c!=0 {128u64} else {0u64})
+                |(if (t|c)^c!=0 {64u64} else {0u64})
+                |(if u&c!=0 {32u64} else {0u64})
+                |(if (u|c)^c!=0 {16u64} else {0u64})
+                |(if v&c!=0 {8u64} else {0u64})
+                |(if (v|c)^c!=0 {4u64} else {0u64}))<<8u64)}
+                else if t&d!=0 {r|32768u64} else {r};
+}
+
 /// Five arguments, 33 setup ticks, four pairs of 7 and 12, two
 /// 7-tick group changes, and 11 for the return expression, plus hits.
 pub open spec fn used_ticks(a: u64, b: u64, result: u64) -> int {
