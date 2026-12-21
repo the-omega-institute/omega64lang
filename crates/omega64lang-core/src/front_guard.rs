@@ -15629,7 +15629,7 @@ impl ClockSelect {
     }
 
     #[verifier::spinoff_prover]
-    pub proof fn selected(self,fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize)
+    proof fn selected(self,fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize)
         requires select_clock_code(fs,id,trial,guard,neg), self.steps(fs,id,trial,guard,neg), ({
             let a = self.start().active;
             let l = a.slots;
