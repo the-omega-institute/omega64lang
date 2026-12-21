@@ -13839,10 +13839,95 @@ impl ClockColumns {
         let v = self.digits.caller.active.vm.stack;
         assert(x.at[101].active.slots[10].value == l[11].value-1);
         assert(ext_equal(v.take(s.len() as int),s));
-        assert(v[s.len() as int] == l[2] && v[s.len()+1] == l[4]);
-        assert(v[s.len()+2].value == l[11].value-1 && v[s.len()+3] == arg(1));
-        assert(v[s.len()+4].value == x.at[101].active.slots[10].value ^ 1u64 ^ l[11].value);
-        assert(v[s.len()+5] == arg(8));
+        let base = s.len() as int;
+        assert(v[base] == l[2] && v[base+1] == l[4]);
+        assert(v[base+2].value == l[11].value-1 && v[base+3] == arg(1));
+        assert(v[base+4].value == x.at[101].active.slots[10].value ^ 1u64 ^ l[11].value);
+        assert(v[base+5] == arg(8));
+    }
+}
+
+
+/// The XOR carry into each position is zero beyond the low byte.
+/// Prove the emitted suffix matches the ordinary 64-column expansion.
+proof fn clock_zero(a:u64,c:u64,i:u64)
+    requires a < 256, c < 256, 8 <= i < 64,
+    ensures sum_cell(a,1,c,i) == sum_cell(0,0,0,(i-8) as u64),
+{
+    assert(a >> i == 0u64 && c >> i == 0u64 && 1u64 >> i == 0u64
+        && 0u64 >> (i.wrapping_sub(8)) == 0u64) by(bit_vector)
+        requires a < 256, c < 256, 8 <= i < 64;
+}
+
+proof fn clock_text(a:u64,c:u64,n:nat)
+    requires a < 256, c < 256, n <= 56,
+    ensures sum_text(a,1,c,8+n) == sum_text(a,1,c,8)+sum_text(0,0,0,n),
+    decreases n,
+{
+    if n == 0 {
+        assert(ext_equal(sum_text(a,1,c,8)+seq![],sum_text(a,1,c,8)));
+    } else {
+        clock_text(a,c,(n-1) as nat);
+        let i = (7+n) as u64;
+        clock_zero(a,c,i);
+        let x = sum_text(a,1,c,8);
+        let y = sum_text(0,0,0,(n-1) as nat);
+        let z = column_witness(sum_cell(0,0,0,(n-1) as u64));
+        assert(sum_text(a,1,c,8+n) == (x+y)+z);
+        assert(ext_equal((x+y)+z,x+(y+z)));
+    }
+}
+
+impl ClockColumns {
+    /// Charge drop, the three operands and the get/cat pair. At the
+    /// next call site the proof arguments must still use sound and pairs.
+    #[verifier::spinoff_prover]
+    proof fn pad(self,fs:Seq<Function>,id:usize,reader:usize,board:usize)
+        requires clock_sum_code(fs,id,reader,board), self.steps(fs,id,reader,board),
+            self.entry(id), self.digits.returned(4), self.digits.resumed.heaps.last().valid(),
+        ensures ({
+            let x = self.code;
+            let a = self.start();
+            let l = a.active.slots;
+            let b = x.at[121];
+            let v = b.active.vm;
+            &&& b.active.id == id && v.frame.pc == 121 && b.active.slots == self.digits.caller.active.slots
+            &&& b.callers == a.callers && b.heaps.len() > 0
+            &&& v.frame.base == a.active.vm.frame.base && v.frame.depth == a.active.vm.frame.depth
+            &&& v.fuel+373 == a.active.vm.fuel && x.at[118].active.vm.fuel+370 == a.active.vm.fuel
+            &&& v.stack == a.active.vm.stack.push(l[3]).push(l[8]).push(l[5])
+            &&& cat_step(&self.digits.resumed.heaps.last(),&b.heaps.last(),l[2].value,l[4].value,112)
+        }),
+    {
+        self.prepare(fs,id,reader,board);
+        reveal(ClockColumns::steps);
+        let x = self.code;
+        let l = self.start().active.slots;
+        let s = self.start().active.vm.stack;
+        let v = x.at[112].active.vm;
+        let m = s.len() as int;
+        assert(v.stack == s.push(arg(0)));
+        x.execute(fs,id,112,CLOCK_PAD@[0]);
+        crate::audit_rules::drop_row();
+        assert(ext_equal(v.stack.take(m),s));
+        assert(x.at[113].active.vm.frame.pc == 113 && x.at[113].active.vm.stack == s);
+        x.execute(fs,id,113,CLOCK_PAD@[1]);
+        x.execute(fs,id,114,CLOCK_PAD@[2]);
+        x.execute(fs,id,115,CLOCK_PAD@[3]);
+        x.execute(fs,id,116,CLOCK_PAD@[4]);
+        assert(x.at[117].active.vm.frame.pc == 117);
+        x.execute(fs,id,117,CLOCK_PAD@[5]);
+        let g = BoardCat { start:x.at[116], read:x.ready[116], cat:x.at[117],
+                           write:x.ready[117], next:x.at[118] };
+        reveal(BoardCat::steps);
+        assert(g.steps(fs,id));
+        g.advance(fs,id);
+        let w = g.start.active.vm.stack;
+        assert(w[m] == l[2] && w[m+1] == l[4] && w[m+2] == arg(112));
+        assert(ext_equal(w.take(m),s));
+        x.execute(fs,id,118,CLOCK_PAD@[6]);
+        x.execute(fs,id,119,CLOCK_PAD@[7]);
+        x.execute(fs,id,120,CLOCK_PAD@[8]);
     }
 }
 
