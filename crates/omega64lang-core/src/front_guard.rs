@@ -10557,7 +10557,12 @@ impl ColumnInit {
         }),
     {
         self.prefix(fs,parent,id,bytes,4);
+        assert(self.initialized(4));
         self.buffer(fs,parent,id,bytes,14);
+        assert(init_frame(self.at[0],self.at[16],16,26));
+        let size = self.at[0].heaps.last().words().len() as int;
+        assert(self.at[16].active.slots == self.at[0].active.slots.update(14,arg(size as u64))
+            .update(11,arg((size+5) as u64)));
         let n = self.at[0].heaps.last().words().len() as int;
         let x = self.at[14].heaps.last();
         let z = self.at[16].heaps.last();
@@ -13233,6 +13238,7 @@ impl ColumnCall {
     /// The checked prefix of expansion now ends at extra_tables PC 56.
     /// The VM suffix proves all 64 pairs and the padding from the
     /// retained single columns, without assuming their final contents.
+    #[verifier::spinoff_prover]
     pub proof fn sum_output(self, fs:Seq<Function>, parent:usize, id:usize, bytes:Seq<u8>,
         log:Seq<ColumnEffect>, extra:usize, tail:SumSuffix, a:u64, b:u64, c:u64, n:nat)
         requires self.sum_steps(fs,parent,id,bytes,log,extra,tail), n <= 32,
@@ -13860,6 +13866,197 @@ impl AppendWordCall {
             (#[trigger] z.words()[j]) == h.words()[j] by {
             assert(z.words()[j] == v[3].heaps.last().words()[j]);
         }
+    }
+}
+}
+
+const EUCLID_BODY: [Kind;20] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(12)),L(Get(14)),Op(7),L(Set(12)),
+        L(Get(13)),L(Get(14)),Op(4),L(Set(9)),
+        L(Get(7)),L(Get(9)),Kind::Call(0),Op(22),
+        L(Get(11)),L(Push(1)),Op(0),L(Set(11)),
+        L(Get(14)),L(Set(13)),L(Get(9)),L(Set(14)),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// Bind the two successful guards and the loop. Error text and failure
+// dispatch in the two skipped arms need their own rejection proof.
+pub closed spec fn euclid_code(fs:Seq<Function>,id:usize,neg:usize,word:usize) -> bool {
+    let f = fs[id as int];
+    let c = f.code@;
+    &&& id < fs.len() && neg_code(fs,neg) && append_code(fs,word)
+    &&& f.args == 8 && f.slots == 15 && c.len() > 47
+    &&& c[0].kind == Kind::Local(Local::Get(1)) && c[1].kind == Kind::Call(neg)
+    &&& c[2].kind == Kind::If(6)
+    &&& c[6].kind == Kind::Local(Local::Get(0)) && c[7].kind == Kind::Local(Local::Set(13))
+    &&& c[8].kind == Kind::Local(Local::Get(1)) && c[9].kind == Kind::Local(Local::Set(14))
+    &&& c[10].kind == Kind::Local(Local::Push(1)) && c[11].kind == Kind::Local(Local::Set(12))
+    &&& c[12].kind == Kind::Loop && c[13].kind == Kind::Local(Local::Get(14))
+    &&& c[14].kind == Kind::Call(neg) && c[15].kind == Kind::If(18)
+    &&& c[16].kind == Kind::Break(39)
+    &&& forall |j:int| 0 <= j < 20 ==> (#[trigger] c[18+j]).kind ==
+        (if j == 10 { Kind::Call(word) } else { EUCLID_BODY@[j] })
+    &&& c[38].kind == Kind::End(Some(12))
+    &&& c[39].kind == Kind::Local(Local::Get(11)) && c[40].kind == Kind::Local(Local::Get(6))
+    &&& c[41].kind == Kind::Op(10) && c[42].kind == Kind::Call(neg) && c[43].kind == Kind::If(47)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> euclid_code(fs@,id,neg,word),
+))]
+pub fn check_clock_prefix(fs:&[Function],id:usize,neg:usize,word:usize) -> bool {
+    use Kind::{Local as L,Op,Loop,If,End,Break,Call};
+    use Local::{Get,Set,Push};
+    if id >= fs.len() || !check_neg_call(fs,neg) || !check_append_word(fs,word) { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    if f.args != 8 || f.slots != 15 || c.len() <= 47 { return false; }
+    let mut j = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant j <= 20, c.len() > 47, c@ == fs@[id as int].code@,
+            forall |i:int| 0 <= i < j ==> (#[trigger] c@[18+i]).kind ==
+                (if i == 10 { Kind::Call(word) } else { EUCLID_BODY@[i] }),
+        decreases 20-j,
+    ))]
+    while j < 20 {
+        let op = if j == 10 { Call(word) } else { EUCLID_BODY[j] };
+        if !same_div_op(c[18+j].kind,op) { return false; }
+        j += 1;
+    }
+    matches!(c[0].kind,L(Get(1))) && matches!(c[1].kind,Call(k) if k == neg)
+        && matches!(c[2].kind,If(6))
+        && matches!(c[6].kind,L(Get(0))) && matches!(c[7].kind,L(Set(13)))
+        && matches!(c[8].kind,L(Get(1))) && matches!(c[9].kind,L(Set(14)))
+        && matches!(c[10].kind,L(Push(1))) && matches!(c[11].kind,L(Set(12)))
+        && matches!(c[12].kind,Loop) && matches!(c[13].kind,L(Get(14)))
+        && matches!(c[14].kind,Call(k) if k == neg) && matches!(c[15].kind,If(18))
+        && matches!(c[16].kind,Break(39)) && matches!(c[38].kind,End(Some(12)))
+        && matches!(c[39].kind,L(Get(11))) && matches!(c[40].kind,L(Get(6)))
+        && matches!(c[41].kind,Op(10)) && matches!(c[42].kind,Call(k) if k == neg)
+        && matches!(c[43].kind,If(47))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl SumPart {
+    proof fn clock_op(self,fs:Seq<Function>,id:usize,neg:usize,word:usize,p:int)
+        requires euclid_code(fs,id,neg,word),18 <= p < 38, p != 28,
+            self.edge(fs,id,p), self.at[p].active.vm.frame.pc == p,
+        ensures self.executed(fs,id,p,EUCLID_BODY@[p-18]),
+    {
+        assert(fs[id as int].code@[18+(p-18)].kind == EUCLID_BODY@[p-18]);
+        self.execute(fs,id,p,EUCLID_BODY@[p-18]);
+    }
+}
+
+pub struct EuclidRound {
+    pub code: SumPart,
+    pub writer: AppendWordCall,
+}
+
+impl EuclidRound {
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,word:usize,b:RowPoint) -> bool {
+        let x = self.code;
+        &&& x.steps(fs,id,18,28) && self.writer.steps(fs,word,x.at[28],x.at[29])
+        &&& x.steps(fs,id,29,38) && string_dispatch(fs,id,x.at[38],b)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn remainder(self,fs:Seq<Function>,id:usize,neg:usize,word:usize)
+        requires euclid_code(fs,id,neg,word), self.code.steps(fs,id,18,28),
+            self.code.at[18].active.vm.frame.pc == 18,
+            self.code.at[18].active.slots.len() == 15,
+        ensures ({
+            let a = self.code.at[18];
+            let b = self.code.at[28];
+            let l = a.active.slots;
+            let m = b.active.slots;
+            let s = a.active.vm.stack;
+            &&& b.active.vm.frame.pc == 28 && b.active.id == id
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.callers == a.callers && b.heaps == a.heaps
+            &&& l[14].value != 0 && m == l.update(12,m[12]).update(9,m[9])
+            &&& m[9].value == l[13].value % l[14].value && m[12].value == l[12].value & l[14].value
+            &&& b.active.vm.stack == s.push(l[7]).push(m[9])
+            &&& b.active.vm.fuel+16 == a.active.vm.fuel
+        }),
+    {
+        let x = self.code;
+        let v = x.at;
+        let l = v[18].active.slots;
+        let s = v[18].active.vm.stack;
+        x.clock_op(fs,id,neg,word,18);
+        x.clock_op(fs,id,neg,word,19);
+        x.clock_op(fs,id,neg,word,20);
+        assert(ext_equal(v[21].active.vm.stack.drop_last(),s));
+        x.clock_op(fs,id,neg,word,21);
+        x.clock_op(fs,id,neg,word,22);
+        x.clock_op(fs,id,neg,word,23);
+        x.clock_op(fs,id,neg,word,24);
+        assert(ext_equal(v[25].active.vm.stack.drop_last(),s));
+        x.clock_op(fs,id,neg,word,25);
+        x.clock_op(fs,id,neg,word,26);
+        x.clock_op(fs,id,neg,word,27);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn advance(self,fs:Seq<Function>,id:usize,neg:usize,word:usize,b:RowPoint)
+        requires euclid_code(fs,id,neg,word),self.steps(fs,id,word,b), ({
+            let a = self.code.at[18];
+            &&& a.active.vm.frame.pc == 18 && a.active.slots.len() == 15
+            &&& a.active.slots[11].value < 92 && a.heaps.len()>0 && a.heaps.last().valid()
+        }),
+        ensures ({
+            let a = self.code.at[18];
+            let l = a.active.slots;
+            let m = b.active.slots;
+            let d = l[7].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let text = remainder_text(m[14].value);
+            &&& sum_frame(a,b,12,42) && b.active.id == id
+            &&& l[14].value != 0 && m.len() == 15 && m[13] == l[14]
+            &&& m[14].value == l[13].value % l[14].value && m[9] == m[14]
+            &&& m[11].value == l[11].value+1 && m[12].value == l[12].value & l[14].value
+            &&& forall |j:int| 0 <= j < 11 && j != 9 ==> (#[trigger] m[j]) == l[j]
+            &&& b.heaps.len() == a.heaps.len()+2 && z.valid() && 0 < d < h.words().len()
+            &&& h.edited(&z,d as usize,h.words()[d]@+text) && h.grew(&z,text.len() as int)
+        }),
+    {
+        reveal(EuclidRound::steps);
+        let x = self.code;
+        let v = x.at;
+        let l = v[18].active.slots;
+        let s = v[18].active.vm.stack;
+        self.remainder(fs,id,neg,word);
+        self.writer.append(fs,word,v[28],v[29]);
+        assert(ext_equal(v[28].active.vm.stack.take(s.len() as int),s));
+        x.clock_op(fs,id,neg,word,29);
+        crate::audit_rules::drop_row();
+        assert(ext_equal(v[30].active.vm.stack,s));
+        x.clock_op(fs,id,neg,word,30);
+        x.clock_op(fs,id,neg,word,31);
+        x.clock_op(fs,id,neg,word,32);
+        vstd::arithmetic::div_mod::lemma_small_mod((l[11].value+1) as nat,18446744073709551616nat);
+        assert(v[33].active.vm.stack.last().value == l[11].value+1);
+        assert(ext_equal(v[33].active.vm.stack.drop_last(),s));
+        x.clock_op(fs,id,neg,word,33);
+        x.clock_op(fs,id,neg,word,34);
+        x.clock_op(fs,id,neg,word,35);
+        x.clock_op(fs,id,neg,word,36);
+        x.clock_op(fs,id,neg,word,37);
+        assert(v[38].active.vm.frame.pc == 38);
+        assert(ext_equal(v[38].active.vm.stack,s));
+        assert(b.active.vm.frame.pc == 12);
+        assert(sum_frame(v[18],b,12,42));
     }
 }
 }

@@ -1231,7 +1231,9 @@ mod call_regressions {
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
         let clock = front_id(&fs,"fn clock_board ");
         let word = front_id(&fs,"fn append_word ");
-        assert!(omega64lang_core::front_guard::check_append_word(&fs,word));
+        let neg = front_id(&fs,"fn not ");
+        let checked = |fs:&[Function]| omega64lang_core::front_guard::check_clock_prefix(fs,clock,neg,word);
+        assert!(checked(&fs));
         let run = |fs:&[Function],x:u64,y:u64,budget:usize,stop:usize| {
             let mut vm = interpreter(fs,TICK_LIMIT);
             vm.bytes = COMPILER.as_bytes();
@@ -1283,7 +1285,7 @@ mod call_regressions {
         for (id,pc,op) in [(clock,27,Local::Get(14)),(word,1,Local::Push(33)),
                             (word,4,Local::Push(0))] {
             let old = std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(op));
-            if id == word { assert!(!omega64lang_core::front_guard::check_append_word(&fs,word)); }
+            assert!(!checked(&fs));
             let wrong = run(&fs,22,5,181,39);
             assert_ne!(wrong.0,good.0);
             assert_eq!(wrong.1,good.1);
