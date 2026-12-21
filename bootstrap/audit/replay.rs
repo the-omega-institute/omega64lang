@@ -1257,6 +1257,27 @@ mod call_regressions {
         (n,first+last,text.into_bytes(),columns)
     }
 
+    fn scalar_final(a:u64,b:u64,short:bool) -> (u64,u64,usize) {
+        // Independent restoring division up to (but excluding) the final subtraction.
+        let mut n=0;
+        for i in (0..64).rev() {
+            n=(n<<1)|((a>>i)&1);
+            if i>0 && n>=b {n-=b;}
+        }
+        let mut borrow=0;
+        let mut flags=0u64;
+        for j in 0..64 {
+            let x=(n>>j)&1;
+            let y=(b>>j)&1;
+            let slot=8+4*x+2*y+borrow;
+            if short || matches!(slot,12|13|15) {flags|=1<<slot;}
+            borrow=u64::from(x<y+borrow);
+        }
+        let cost=36+7*flags.count_ones() as usize
+            + if short {6+139-5*((flags>>9)&1) as usize} else {37};
+        (n,flags,cost)
+    }
+
     #[test]
     fn final_trial_matches_scalar_borrows_and_exact_cost() {
         use omega64lang_core::control::Local;
@@ -1266,23 +1287,7 @@ mod call_regressions {
         let checked = |fs:&[Function]| omega64lang_core::front_guard::check_clock_final(fs,trial,used);
         assert!(checked(&fs),"{:?}",&fs[trial].code[52..116]);
         let run = |fs:&[Function],a:u64,b:u64,short:bool,sel:u64| {
-            // Independent restoring division up to (but excluding) the final subtraction.
-            let mut n=0;
-            for i in (0..64).rev() {
-                n=(n<<1)|((a>>i)&1);
-                if i>0 && n>=b {n-=b;}
-            }
-            let mut borrow=0;
-            let mut flags=0u64;
-            for j in 0..64 {
-                let x=(n>>j)&1;
-                let y=(b>>j)&1;
-                let slot=8+4*x+2*y+borrow;
-                if short || matches!(slot,12|13|15) {flags|=1<<slot;}
-                borrow=u64::from(x<y+borrow);
-            }
-            let cost=36+7*flags.count_ones() as usize
-                + if short {6+139-5*((flags>>9)&1) as usize} else {37};
+            let (n,flags,cost)=scalar_final(a,b,short);
             let mut vm=interpreter(fs,cost);
             let mut slots=[Word::default();64];
             slots[3]=literal(a);
@@ -1317,6 +1322,68 @@ mod call_regressions {
             let old=std::mem::replace(&mut fs[trial].code[pc].kind,Kind::Local(Local::Push(0)));
             let (got,want)=run(&fs,a,b,false,0);
             assert_ne!(got,want,"PC {pc}");
+            assert!(!checked(&fs));
+            fs[trial].code[pc].kind=old;
+        }
+    }
+
+    #[test]
+    fn final_scan_stops_at_return_or_prefix_loop() {
+        use omega64lang_core::control::Local;
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let trial=front_id(&fs,"fn clock_trials ");
+        let used=front_id(&fs,"fn div_used ");
+        let neg=front_id(&fs,"fn not ");
+        let checked=|fs:&[Function]| omega64lang_core::front_guard::check_final_scan(fs,trial,neg,used);
+        assert!(checked(&fs),"{:?}",&fs[trial].code[116..133]);
+        let run=|fs:&[Function],x:u64,y:u64,count:u64,initial:u64| {
+            let (mut a,mut b,mut sel,mut ticks)=(x,y,initial,0);
+            loop {
+                ticks+=10;
+                if b==0 {break;}
+                let (_,flags,cost)=scalar_final(a,b,count<4);
+                sel|=flags;
+                ticks+=cost;
+                if sel==65280 {ticks+=8;break;}
+                ticks+=18;
+                (a,b)=(b,a%b);
+            }
+            let mut vm=interpreter(fs,ticks);
+            let mut slots=[Word::default();64];
+            for (j,v) in [(0,x),(1,y),(2,count),(3,x),(4,y),(8,initial),(10,u64::from(count<4))] {
+                slots[j]=literal(v);
+            }
+            let mut stack=vec![literal(42)];
+            let res=vm.function(trial,&mut slots,ReplayFrame{pc:46,depth:2,base:1},&mut stack);
+            if b==0 {
+                let pos=fs[trial].code[132].pos;
+                let err=res.unwrap_err();
+                assert!(err.contains(&format!("fn {trial}, source byte {pos}: tick limit exceeded")),
+                    "{x}/{y} cost {ticks}: {err}");
+                assert_eq!(stack,[literal(42)]);
+            } else {
+                res.unwrap();
+                assert_eq!(stack.len(),2);
+                assert_eq!((stack[0],stack[1].value),(literal(42),65280));
+            }
+            assert_eq!(vm.stats.ticks,ticks);
+            assert_eq!((slots[0].value,slots[1].value,slots[2].value),(x,y,count));
+            assert_eq!((slots[3].value,slots[4].value,slots[8].value),(a,b,sel));
+            b!=0
+        };
+        let mut early=0;
+        for x in 0..64 {
+            for y in 1..64 {
+                let (mut a,mut b,mut count)=(x,y,0);
+                while b!=0 { (a,b)=(b,a%b);count+=1; }
+                early+=usize::from(run(&fs,x,y,count,if count<4 {0} else {0x4f00}));
+            }
+        }
+        assert!(early>0 && early<64*63);
+        assert!(!run(&fs,13835058055282163714,9223372036854775809,4,0x4700));
+        for (pc,kind) in [(117,Kind::Local(Local::Push(0x7f00))),
+            (129,Kind::Local(Local::Get(3))),(131,Kind::End(Some(132)))] {
+            let old=std::mem::replace(&mut fs[trial].code[pc].kind,kind);
             assert!(!checked(&fs));
             fs[trial].code[pc].kind=old;
         }

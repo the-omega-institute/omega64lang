@@ -15313,6 +15313,51 @@ pub fn check_clock_final(fs:&[Function],id:usize,used:usize) -> bool {
     true
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn final_scan_code(fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& clock_final_code(fs,id,used) && neg_code(fs,neg) && neg < id && c.len() > 132
+    &&& c[46].kind == Kind::Loop && c[47].kind == Kind::Local(Local::Get(4))
+    &&& c[48].kind == Kind::Call(neg) && c[49].kind == Kind::If(52)
+    &&& c[50].kind == Kind::Break(132) && c[51].kind == Kind::End(None)
+    &&& c[116].kind == Kind::Local(Local::Get(8)) && c[117].kind == Kind::Local(Local::Push(65280))
+    &&& c[118].kind == Kind::Op(10) && c[119].kind == Kind::If(123)
+    &&& c[120].kind == Kind::Local(Local::Get(8)) && c[121].kind == Kind::Return
+    &&& c[122].kind == Kind::End(None)
+    &&& c[123].kind == Kind::Local(Local::Get(3)) && c[124].kind == Kind::Local(Local::Get(4))
+    &&& c[125].kind == Kind::Op(4) && c[126].kind == Kind::Local(Local::Set(5))
+    &&& c[127].kind == Kind::Local(Local::Get(4)) && c[128].kind == Kind::Local(Local::Set(3))
+    &&& c[129].kind == Kind::Local(Local::Get(5)) && c[130].kind == Kind::Local(Local::Set(4))
+    &&& c[131].kind == Kind::End(Some(46)) && c[132].kind == Kind::Loop
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> final_scan_code(fs@,id,neg,used),
+))]
+pub fn check_final_scan(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
+    use Kind::{Local as L,Op,Loop,If,End,Break,Call,Return};
+    use Local::{Get,Set,Push};
+    if !check_clock_final(fs,id,used) || neg >= id || !check_neg_call(fs,neg) || id >= fs.len() {
+        return false;
+    }
+    let c = &fs[id].code;
+    c.len() > 132
+        && matches!(c[46].kind,Loop) && matches!(c[47].kind,L(Get(4)))
+        && matches!(c[48].kind,Call(j) if j == neg) && matches!(c[49].kind,If(52))
+        && matches!(c[50].kind,Break(132)) && matches!(c[51].kind,End(None))
+        && matches!(c[116].kind,L(Get(8))) && matches!(c[117].kind,L(Push(65280)))
+        && matches!(c[118].kind,Op(10)) && matches!(c[119].kind,If(123))
+        && matches!(c[120].kind,L(Get(8))) && matches!(c[121].kind,Return)
+        && matches!(c[122].kind,End(None))
+        && matches!(c[123].kind,L(Get(3))) && matches!(c[124].kind,L(Get(4)))
+        && matches!(c[125].kind,Op(4)) && matches!(c[126].kind,L(Set(5)))
+        && matches!(c[127].kind,L(Get(4))) && matches!(c[128].kind,L(Set(3)))
+        && matches!(c[129].kind,L(Get(5))) && matches!(c[130].kind,L(Set(4)))
+        && matches!(c[131].kind,End(Some(46))) && matches!(c[132].kind,Loop)
+}
+
 const CLOCK_SELECT: [Kind;46] = {
     use Kind::{Local as L,Op,If,Else,Call,End};
     use Local::{Get,Set,Push};
@@ -16225,6 +16270,217 @@ impl ClockFinal {
         let l = self.start().active.slots;
         clock_final_exact(l[8].value,l[3].value,l[4].value,l[2].value < 4,slot);
         if l[2].value < 4 { self.short(fs,id,used); } else { self.long(fs,id,used); }
+    }
+}
+
+// PC 46 tests the current divisor. Only the zero edge skips the trial.
+impl EuclidGuard {
+    #[verifier::opaque]
+    pub closed spec fn scan_steps(self,fs:Seq<Function>,id:usize,neg:usize,to:RowPoint,last:bool) -> bool {
+        &&& string_dispatch(fs,id,self.head,self.load)
+        &&& string_local(fs,id,self.load,self.negation.caller)
+        &&& self.negation.steps(fs,neg)
+        &&& string_dispatch(fs,id,self.negation.next,self.branch)
+        &&& if last { self.branch.active.vm.frame.pc == 50 && string_dispatch(fs,id,self.branch,to) }
+            else { self.branch.active.vm.frame.pc == 52 && self.branch == to }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn scan_test(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,to:RowPoint,last:bool)
+        requires final_scan_code(fs,id,neg,used),self.scan_steps(fs,id,neg,to,last),
+            self.head.active.vm.frame.pc == 46,self.head.active.slots.len() == 14,
+        ensures ({
+            let a = self.head;
+            &&& a.active.id == id && to.active.id == id
+            &&& sum_frame(a,to,if last {132int} else {52int},10)
+            &&& to.active.slots == a.active.slots && to.heaps == a.heaps
+            &&& last == (a.active.slots[4].value == 0)
+        }),
+    {
+        reveal(EuclidGuard::scan_steps);
+        let a = self.head;
+        let s = a.active.vm.stack;
+        let n = self.negation;
+        assert(self.load.active.vm.frame.pc == 47);
+        assert(n.caller.active.vm.stack == s.push(a.active.slots[4]));
+        n.advance(fs,neg);
+        assert(ext_equal(n.caller.active.vm.stack.take(s.len() as int),s));
+        assert(n.next.active.vm.frame.pc == 49);
+        assert(self.branch.active.vm.frame.pc == if a.active.slots[4].value == 0 {50int} else {52int});
+        assert(ext_equal(self.branch.active.vm.stack,s));
+    }
+}
+
+impl ClockFinal {
+    #[verifier::opaque]
+    pub closed spec fn tail_steps(self,fs:Seq<Function>,id:usize,to:RowPoint,full:bool) -> bool {
+        let x = self.code;
+        let z = x.at;
+        &&& z.len() > 131 && x.steps(fs,id,116,119)
+        &&& string_dispatch(fs,id,z[119],z[if full {120int} else {123int}])
+        &&& if full {
+            &&& z[120].active.vm.frame.pc == 120 && x.steps(fs,id,120,121)
+            &&& to == z[121]
+        } else {
+            &&& z[123].active.vm.frame.pc == 123 && x.steps(fs,id,123,131)
+            &&& string_dispatch(fs,id,z[131],to)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn tail(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,to:RowPoint,full:bool)
+        requires final_scan_code(fs,id,neg,used), self.tail_steps(fs,id,to,full),
+            self.end().active.vm.frame.pc == 116, self.end().active.slots.len() == 14,
+            self.end().active.slots[4].value > 0,
+        ensures ({
+            let a = self.end();
+            let l = a.active.slots;
+            let m = to.active.slots;
+            let v = a.active.vm;
+            let w = to.active.vm;
+            &&& a.active.id == id && to.active.id == id && to.heaps == a.heaps
+            &&& full == (l[8].value == 65280)
+            &&& if full {
+                &&& w.stack == v.stack.push(l[8]) && w.frame.pc == 121 && m == l
+                &&& w.frame.base == v.frame.base && w.frame.depth == v.frame.depth
+                &&& w.fuel+8 == v.fuel && to.callers == a.callers
+            } else {
+                &&& sum_frame(a,to,46,18) && m.len() == 14
+                &&& m == l.update(3,l[4]).update(4,m[5]).update(5,m[5])
+                &&& m[5].value == l[3].value % l[4].value
+            }
+        }),
+    {
+        reveal(ClockFinal::tail_steps);
+        let x = self.code;
+        let z = x.at;
+        let s = self.end().active.vm.stack;
+        let l = self.end().active.slots;
+        x.execute(fs,id,116,Kind::Local(Local::Get(8)));
+        x.execute(fs,id,117,Kind::Local(Local::Push(65280)));
+        x.execute(fs,id,118,Kind::Op(10));
+        assert(ext_equal(z[119].active.vm.stack.drop_last(),s));
+        if full {
+            x.execute(fs,id,120,Kind::Local(Local::Get(8)));
+        } else {
+            x.execute(fs,id,123,Kind::Local(Local::Get(3)));
+            x.execute(fs,id,124,Kind::Local(Local::Get(4)));
+            x.execute(fs,id,125,Kind::Op(4));
+            x.execute(fs,id,126,Kind::Local(Local::Set(5)));
+            x.execute(fs,id,127,Kind::Local(Local::Get(4)));
+            x.execute(fs,id,128,Kind::Local(Local::Set(3)));
+            x.execute(fs,id,129,Kind::Local(Local::Get(5)));
+            x.execute(fs,id,130,Kind::Local(Local::Set(4)));
+            assert(ext_equal(z[131].active.vm.stack,s));
+            let m = z[131].active.slots;
+            assert(ext_equal(m,l.update(3,l[4]).update(4,m[5]).update(5,m[5])));
+        }
+    }
+}
+
+// A full mask returns immediately. An exhausted divisor transfers the
+// accumulated mask and the original x,y to the proper-prefix scan.
+pub open spec fn last_trials(a:u64,b:u64,sel:u64,short:bool) -> (u64,int,bool)
+    decreases b,
+{
+    if b == 0 { (sel,10int,false) } else {
+        let n = crate::division_proof::trial_word(a,b,0);
+        let out = clock_final_bits(sel,a,b,short);
+        let ticks = 10 + clock_final_ticks(n,b,short);
+        if out == 65280 { (out,ticks+8,true) } else {
+            let r = last_trials(b,(a%b) as u64,out,short);
+            (r.0,ticks+18+r.1,r.2)
+        }
+    }
+}
+
+pub struct FinalScan {
+    pub visits: Seq<EuclidGuard>,
+    pub rounds: Seq<ClockFinal>,
+    pub exit: RowPoint,
+    pub returns: bool,
+}
+
+impl FinalScan {
+    pub open spec fn start(self) -> RowPoint { self.visits[0].head }
+
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
+        let n = self.rounds.len() as int;
+        &&& if self.returns { n > 0 && self.visits.len() == n } else {
+            self.visits.len() == n+1 && self.visits[n].scan_steps(fs,id,neg,self.exit,true)
+        }
+        &&& forall |i:int| 0 <= i < n ==> {
+            let r = #[trigger] self.rounds[i];
+            let full = self.returns && i+1 == n;
+            let to = if full {self.exit} else {self.visits[i+1].head};
+            &&& self.visits[i].scan_steps(fs,id,neg,r.start(),false)
+            &&& r.steps(fs,id,used)
+            &&& r.tail_steps(fs,id,to,full)
+        }
+    }
+
+    pub open spec fn outcome(self,i:int) -> bool {
+        let a = self.visits[i].head;
+        let l = a.active.slots;
+        let b = self.exit;
+        let m = b.active.slots;
+        let v = a.active.vm;
+        let w = b.active.vm;
+        let r = last_trials(l[3].value,l[4].value,l[8].value,l[2].value < 4);
+        &&& self.returns == r.2 && m.len() == 14 && m[8].value == r.0
+        &&& b.active.id == a.active.id && b.heaps == a.heaps && b.callers == a.callers
+        &&& w.frame.base == v.frame.base && w.frame.depth == v.frame.depth && w.fuel + r.1 == v.fuel
+        &&& m[0] == l[0] && m[1] == l[1] && m[2] == l[2] && m[9] == l[9] && m[10] == l[10]
+        &&& if self.returns {
+            w.frame.pc == 121 && w.stack == v.stack.push(m[8]) && r.0 == 65280
+        } else {
+            w.frame.pc == 132 && w.stack == v.stack && m[4].value == 0
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn suffix(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,i:int)
+        requires final_scan_code(fs,id,neg,used), self.steps(fs,id,neg,used),
+            0 <= i < self.visits.len(), ({
+                let a = self.visits[i].head.active;
+                &&& a.vm.frame.pc == 46 && a.slots.len() == 14
+                &&& (a.slots[10].value != 0) == (a.slots[2].value < 4)
+            }),
+        ensures self.outcome(i), self.visits[i].head.active.id == id,
+        decreases self.visits.len()-i,
+    {
+        let g = self.visits[i];
+        let l = g.head.active.slots;
+        let a = l[3].value;
+        let b = l[4].value;
+        let sel = l[8].value;
+        let short = l[2].value < 4;
+        let n = self.rounds.len() as int;
+        if i == n {
+            g.scan_test(fs,id,neg,used,self.exit,true);
+            assert(b == 0);
+        } else {
+            let r = self.rounds[i];
+            let full = self.returns && i+1 == n;
+            let to = if full {self.exit} else {self.visits[i+1].head};
+            g.scan_test(fs,id,neg,used,r.start(),false);
+            assert(b > 0);
+            r.advance(fs,id,used,0);
+            let t = r.end().active.slots;
+            assert(t[0] == l[0] && t[1] == l[1] && t[2] == l[2]);
+            assert(t[3] == l[3] && t[4] == l[4] && t[9] == l[9] && t[10] == l[10]);
+            r.tail(fs,id,neg,used,to,full);
+            let out = clock_final_bits(sel,a,b,short);
+            assert(full == (out == 65280));
+            if !full {
+                let u = to.active.slots;
+                assert(u[3].value == b && u[4].value == a%b && u[8].value == out);
+                self.suffix(fs,id,neg,used,i+1);
+                let rest = last_trials(b,(a%b) as u64,out,short);
+                assert(last_trials(a,b,sel,short).1 == 28
+                    + clock_final_ticks(t[6].value,b,short) + rest.1);
+            }
+        }
     }
 }
 
