@@ -13221,6 +13221,7 @@ impl ColumnCall {
             let z = tail.exit().heaps.last();
             let keys = sum_keys(a,b,c,n);
             let t = l[25].value;
+            &&& t < tail.start().heaps.last().words().len()
             &&& built_pairs(tail.start().heaps.last(),z,t)
             &&& division_tables(&z,l[23].value,l[24].value,t,l[26].value)
             &&& cat_ready(&z,l[23].value,t,keys)
@@ -13654,6 +13655,7 @@ proof fn keep_digit_input(h:ReplayHeap,z:ReplayHeap,dst:u64,t:u64,keys:Seq<u64>,
 impl ColumnCall {
     /// Compose the column and pair producers with an actual sum_digits
     /// call. The separate padding read in clock_board is outside this call.
+    #[verifier::spinoff_prover]
     pub proof fn read_sum_output(self, fs:Seq<Function>, parent:usize, id:usize, bytes:Seq<u8>,
         log:Seq<ColumnEffect>, extra:usize, tail:SumSuffix, a:u64, b:u64, c:u64, n:nat,
         reader:usize, d:SumDigitCall)
