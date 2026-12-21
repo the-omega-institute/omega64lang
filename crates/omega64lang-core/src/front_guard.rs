@@ -14081,7 +14081,7 @@ impl ColumnCall {
             &&& w.code.at[121].active.vm.fuel+373 == w.start().active.vm.fuel
             &&& w.next.active.id == clock && w.next.active.kind(fs) == Kind::Finish
             &&& w.next.active.vm.frame.pc == 122 && w.next.callers == w.start().callers
-            &&& w.next.active.vm.stack == w.start().active.vm.stack.push(arg(0))
+            &&& w.next.active.vm.stack == w.start().active.vm.stack.push(ReplayWord { value: 0, origin: None })
             &&& e.words()[g]@ == h.words()[g]@ + sum_text(n,1,n ^ 1u64 ^ m,64)
             &&& e.words()[s]@ == h.words()[s]@ + out
             &&& h.grew(&e,1152+out.len() as int) && retains(&a,&e,r[4].value,a.words().len())
