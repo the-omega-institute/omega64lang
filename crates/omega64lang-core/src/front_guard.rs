@@ -28613,6 +28613,193 @@ spec fn sparse_scan(b:u64,e:u64,t:u64) -> bool
     next < e && (sparse_hit(b,e,t) || sparse_scan(b,next,t ^ first_one(t)))
 }
 
+// A multiplier of k+1 low ones expands every set bit into a block.
+// The test detects a pair of divisor bits at distance 1 through k.
+// Only the low 64 bits of the product are available to the VM.
+spec fn gap_pair(c:u64,m:u64,i:u64) -> bool {
+    i < 64 && slot_set(c,i) && c & ((m ^ 1u64) << i) != 0
+}
+
+spec fn gap_found(c:u64,m:u64) -> bool {
+    exists |i:u64| #[trigger] gap_pair(c,m,i)
+}
+
+proof fn gap_distribute(x:u64,r:u64,m:u64)
+    requires x+r <= u64::MAX,
+    ensures ((x+r) as u64).wrapping_mul(m) == x.wrapping_mul(m).wrapping_add(r.wrapping_mul(m)),
+{
+    let n = 18446744073709551616int;
+    let a = x.wrapping_mul(m);
+    let b = r.wrapping_mul(m);
+    vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(m as int,x as int,r as int);
+    vstd::arithmetic::div_mod::lemma_mod_bound(x as int*m,n);
+    vstd::arithmetic::div_mod::lemma_mod_bound(r as int*m,n);
+    vstd::arithmetic::div_mod::lemma_mod_bound((x+r)*m,n);
+    vstd::arithmetic::div_mod::lemma_add_mod_noop(x as int*m,r as int*m,n);
+    if a+b >= n {
+        vstd::arithmetic::div_mod::lemma_mod_add_multiples_vanish(a+b-n,n);
+        vstd::arithmetic::div_mod::lemma_small_mod((a+b-n) as nat,n as nat);
+    } else {
+        vstd::arithmetic::div_mod::lemma_small_mod((a+b) as nat,n as nat);
+    }
+}
+
+proof fn gap_shift(m:u64,i:u64)
+    requires i < 64,
+    ensures (1u64 << i).wrapping_mul(m) == m << i,
+    decreases i,
+{
+    if i == 0 {
+        assert((1u64 << 0).wrapping_mul(m) == m << 0) by(bit_vector);
+    } else {
+        let j = (i-1) as u64;
+        let h = 1u64 << j;
+        gap_shift(m,j);
+        assert(h <= 0x4000000000000000u64 && h.wrapping_add(h) == 1u64 << i &&
+            (m << j).wrapping_add(m << j) == m << i) by(bit_vector)
+            requires i < 64,j < 63,j == i-1,h == 1u64 << j;
+        gap_distribute(h,h,m);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn gap_remove(c:u64,m:u64,i:u64,r:u64)
+    requires i < 64,first_one(c) == 1u64 << i,r == c & c.wrapping_sub(1),m & 1 == 1,
+    ensures gap_found(c,m) == (r & (m << i) != 0 || gap_found(r,m)),
+{
+    assert(gap_pair(c,m,i) == (r & (m << i) != 0)) by(bit_vector)
+        requires i < 64,first_one(c) == 1u64 << i,r == c & c.wrapping_sub(1),m & 1 == 1;
+    if gap_found(c,m) {
+        let j = choose |j:u64| gap_pair(c,m,j);
+        if j != i {
+            assert(gap_pair(r,m,j)) by(bit_vector)
+                requires i < 64,first_one(c) == 1u64 << i,r == c & c.wrapping_sub(1),
+                    j != i,gap_pair(c,m,j);
+        }
+    }
+    if gap_found(r,m) {
+        let j = choose |j:u64| gap_pair(r,m,j);
+        assert(gap_pair(c,m,j)) by(bit_vector)
+            requires r == c & c.wrapping_sub(1),gap_pair(r,m,j);
+    }
+}
+
+// Removing the lowest bit leaves a product with the same lowest bit
+// as the remainder r. At an overlap that bit cancels. Without overlap
+// adding the lower block cannot affect any of the remaining bits.
+#[verifier::spinoff_prover]
+proof fn gap_block(c:u64,r:u64,z:u64,v:u64)
+    requires c != 0,r == c & c.wrapping_sub(1),first_one(v) == first_one(r),
+        first_one(z) == first_one(c),z & z.wrapping_add(first_one(z)) == 0,
+    ensures first_one(z.wrapping_add(v)) == first_one(c),
+        (z.wrapping_add(v) & c < c) == (r & z != 0 || v & r < r),
+{
+    assert(first_one(z.wrapping_add(v)) == first_one(c)) by(bit_vector)
+        requires c != 0,r == c & c.wrapping_sub(1),first_one(v) == first_one(r),
+            first_one(z) == first_one(c);
+    if r & z != 0 {
+        let x = first_one(r);
+        assert(x != 0 && x & c == x && x & z == x) by(bit_vector)
+            requires c != 0,r == c & c.wrapping_sub(1),first_one(z) == first_one(c),
+                z & z.wrapping_add(first_one(z)) == 0,r & z != 0,x == first_one(r);
+        assert(z.wrapping_add(v) & x == 0) by(bit_vector)
+            requires x == first_one(v),x & z == x;
+        assert(z.wrapping_add(v) & c < c) by(bit_vector)
+            requires x != 0,x & c == x,z.wrapping_add(v) & x == 0;
+    } else {
+        assert(z & v == 0) by(bit_vector)
+            requires c != 0,r == c & c.wrapping_sub(1),first_one(v) == first_one(r),
+                first_one(z) == first_one(c),z & z.wrapping_add(first_one(z)) == 0,r & z == 0;
+        assert((z.wrapping_add(v) & c < c) == (v & r < r)) by(bit_vector)
+            requires r == c & c.wrapping_sub(1),first_one(z) == first_one(c),
+                z & v == 0,r & z == 0;
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn gap_product(c:u64,m:u64)
+    requires m != 0,m & m.wrapping_add(1) == 0,
+    ensures first_one(c.wrapping_mul(m)) == first_one(c),
+        (c.wrapping_mul(m) & c < c) == gap_found(c,m),
+    decreases c,
+{
+    if c == 0 {
+        assert(0u64.wrapping_mul(m) == 0) by(bit_vector);
+        assert forall |j:u64| #[trigger] gap_pair(0,m,j) ==> false by {
+            assert(!gap_pair(0,m,j)) by(bit_vector);
+        }
+        return;
+    }
+    let x = first_one(c);
+    let r = c & c.wrapping_sub(1);
+    assert(r < c && x > 0 && x.wrapping_add(r) == c && x <= c && m & 1 == 1) by(bit_vector)
+        requires c > 0,r == c & c.wrapping_sub(1),x == first_one(c),
+            m != 0,m & m.wrapping_add(1) == 0;
+    let i = eleven_high(x);
+    assert(x == 1u64 << i) by(bit_vector)
+        requires x == first_one(c),i < 64,x >> i == 1;
+    let z = m << i;
+    assert(first_one(z) == x && z & z.wrapping_add(first_one(z)) == 0) by(bit_vector)
+        requires m & 1 == 1,m & m.wrapping_add(1) == 0,z == m << i,x == 1u64 << i,i < 64;
+    gap_product(r,m);
+    gap_shift(m,i);
+    gap_distribute(x,r,m);
+    gap_block(c,r,z,r.wrapping_mul(m));
+    gap_remove(c,m,i,r);
+}
+
+// The two masks are independent inputs here. Nonempty endpoints
+// require a matching start at or below the endpoint. A trailing
+// start without an endpoint contributes nothing.
+spec fn gap_scan(b:u64,e:u64,t:u64) -> bool
+    decreases e,
+{
+    let next = e & e.wrapping_sub(1);
+    let m = sparse_mask(e);
+    let s = first_one(t);
+    next < e && ((s > 0 && (if s <= m {gap_found(b & m,m / s)} else {b & m != 0}))
+        || gap_scan(b,next,t ^ s))
+}
+
+#[verifier::spinoff_prover]
+proof fn gap_multiplier(m:u64,s:u64)
+    requires 0 < s <= m,first_one(s) == s,m & m.wrapping_add(1) == 0,
+    ensures m / s != 0,(m / s) & (m / s).wrapping_add(1) == 0,
+{
+    let i = eleven_high(s);
+    assert(s == 1u64 << i) by(bit_vector)
+        requires i < 64,s >> i == 1,first_one(s) == s;
+    vstd::bits::lemma_u64_pow2_no_overflow(i as nat);
+    vstd::bits::lemma_u64_shl_is_mul(1,i);
+    vstd::bits::lemma_u64_shr_is_div(m,i);
+    assert(s == pow2(i as nat));
+    assert(m >> i != 0 && (m >> i) & (m >> i).wrapping_add(1) == 0) by(bit_vector)
+        requires i < 64,1u64 << i <= m,m & m.wrapping_add(1) == 0;
+}
+
+#[verifier::spinoff_prover]
+proof fn gap_equivalent(b:u64,e:u64,t:u64)
+    ensures sparse_scan(b,e,t) == gap_scan(b,e,t),
+    decreases e,
+{
+    let next = e & e.wrapping_sub(1);
+    if next < e {
+        let m = sparse_mask(e);
+        let s = first_one(t);
+        gap_equivalent(b,next,t ^ s);
+        assert(first_one(s) == s && m & m.wrapping_add(1) == 0) by(bit_vector)
+            requires s == first_one(t),m == sparse_mask(e);
+        if 0 < s <= m {
+            gap_multiplier(m,s);
+            gap_product(b & m,m / s);
+        } else if m < s {
+            vstd::arithmetic::div_mod::lemma_basic_div(m as int,s as int);
+            let c = b & m;
+            assert((c.wrapping_mul(0) & c < c) == (c != 0)) by(bit_vector);
+        }
+    }
+}
+
 pub struct SparseLast {
     pub visits: Seq<SumPart>,
     pub hit: bool,
@@ -28862,8 +29049,8 @@ impl SumPart {
                 let l = z[167].active.slots;
                 &&& string_dispatch(fs,id,z[163],z[167])
                 &&& scan.steps(self,fs,id,end)
-                // Mathematical correspondence only. The VM return follows from its steps.
-                &&& sparse_scan(l[1].value,l[2].value,sparse_starts(l[0].value))
+                // Remaining correspondence: pairing the windows and covering all borrows.
+                &&& gap_scan(l[1].value,l[2].value,sparse_starts(l[0].value))
                     == last_tail(l[0].value,l[1].value)
             } else {self.steps(fs,id,164,165) && end == z[165]}
         }
@@ -28910,6 +29097,7 @@ impl SumPart {
             assert(c.at[167].active.vm.frame.pc == 167);
             assert(c.at[167].active.slots[2].value == near_edges(p,7));
             scan.result(c,fs,id,end);
+            gap_equivalent(b,near_edges(p,7),sparse_starts(p));
         } else {
             c.near_op(fs,id,164);
             near_exact(p,b);
