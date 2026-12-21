@@ -13795,7 +13795,8 @@ impl RowPoint {
 }
 
 pub open spec fn remainder_text(r:u64) -> Seq<u64> {
-    seq![32u64] + ascii_column(crate::business_render::decimal(r))
+    let digits = crate::business_render::decimal(r);
+    seq![32u64] + Seq::new(digits.len(),|i:int| digits[i] as u64)
 }
 
 pub struct AppendWordCall {
@@ -13811,7 +13812,7 @@ impl AppendWordCall {
     }
 
     #[verifier::spinoff_prover]
-    pub proof fn append(self,fs:Seq<Function>,word:usize,a:RowPoint,b:RowPoint)
+    proof fn append(self,fs:Seq<Function>,word:usize,a:RowPoint,b:RowPoint)
         requires append_code(fs,word), self.steps(fs,word,a,b),
             a.active.vm.stack.len() >= 2, a.heaps.len()>0, a.heaps.last().valid(),
         ensures ({
