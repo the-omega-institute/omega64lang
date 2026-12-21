@@ -28407,8 +28407,8 @@ proof fn zero_below_bit(p:u64,b:u64,l:u64)
 
 spec fn zero_wide(p:u64,b:u64) -> bool {
     let mask = b ^ u64::MAX;
-    p & ((p.wrapping_sub(b) & mask) | (p.wrapping_sub(b << 1) & (mask << 1))
-        | (p.wrapping_sub(b << 2) & (mask << 2)) | (p.wrapping_sub(b << 3) & (mask << 3))) != 0
+    ((p.wrapping_sub(b) & mask) | (p.wrapping_sub(b << 1) & (mask << 1))
+        | (p.wrapping_sub(b << 2) & (mask << 2)) | (p.wrapping_sub(b << 3) & (mask << 3))) & p != 0
 }
 
 spec fn zero_packed(x:u64,d:u64) -> bool {
@@ -28431,14 +28431,34 @@ proof fn zero_four(p:u64,b:u64)
         let x = packed_pair(p);
         let d = packed_b(b);
         let y = x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX);
+        let z = x.wrapping_add(packed_bias(d));
+        let guard = 9223512776490647552u64;
+        assert(x & guard == 0 && d & guard == 0) by(bit_vector)
+            requires p < 32768,x == packed_pair(p),d == packed_b(b),guard == 9223512776490647552u64;
+        assert((x >> 0) & 32767u64 == p >> 0 && (d >> 0) & 32767u64 == b & 32767u64) by(bit_vector)
+            requires p < 32768,x == packed_pair(p),d == packed_b(b);
         assert((y >> 0) & 65535u64 == (p >> 0) & (b ^ u64::MAX) & (p >> 0).wrapping_sub(b)) by(bit_vector)
-            requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX);
+            requires x & 9223512776490647552u64 == 0,d & 9223512776490647552u64 == 0,
+                (x >> 0) & 32767u64 == p >> 0,(d >> 0) & 32767u64 == b & 32767u64,
+                y == z & x & (d ^ u64::MAX),z == x.wrapping_add(packed_bias(d));
+        assert((x >> 16) & 32767u64 == p >> 1 && (d >> 16) & 32767u64 == b & 32767u64) by(bit_vector)
+            requires p < 32768,x == packed_pair(p),d == packed_b(b);
         assert((y >> 16) & 65535u64 == (p >> 1) & (b ^ u64::MAX) & (p >> 1).wrapping_sub(b)) by(bit_vector)
-            requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX);
+            requires x & 9223512776490647552u64 == 0,d & 9223512776490647552u64 == 0,
+                (x >> 16) & 32767u64 == p >> 1,(d >> 16) & 32767u64 == b & 32767u64,
+                y == z & x & (d ^ u64::MAX),z == x.wrapping_add(packed_bias(d));
+        assert((x >> 32) & 32767u64 == p >> 2 && (d >> 32) & 32767u64 == b & 32767u64) by(bit_vector)
+            requires p < 32768,x == packed_pair(p),d == packed_b(b);
         assert((y >> 32) & 65535u64 == (p >> 2) & (b ^ u64::MAX) & (p >> 2).wrapping_sub(b)) by(bit_vector)
-            requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX);
+            requires x & 9223512776490647552u64 == 0,d & 9223512776490647552u64 == 0,
+                (x >> 32) & 32767u64 == p >> 2,(d >> 32) & 32767u64 == b & 32767u64,
+                y == z & x & (d ^ u64::MAX),z == x.wrapping_add(packed_bias(d));
+        assert((x >> 48) & 32767u64 == p >> 3 && (d >> 48) & 32767u64 == b & 32767u64) by(bit_vector)
+            requires p < 32768,x == packed_pair(p),d == packed_b(b);
         assert((y >> 48) & 65535u64 == (p >> 3) & (b ^ u64::MAX) & (p >> 3).wrapping_sub(b)) by(bit_vector)
-            requires p < 32768,x == packed_pair(p),d == packed_b(b),y == x.wrapping_add(packed_bias(d)) & x & (d ^ u64::MAX);
+            requires x & 9223512776490647552u64 == 0,d & 9223512776490647552u64 == 0,
+                (x >> 48) & 32767u64 == p >> 3,(d >> 48) & 32767u64 == b & 32767u64,
+                y == z & x & (d ^ u64::MAX),z == x.wrapping_add(packed_bias(d));
         assert((y != 0) == ((y >> 0) & 65535u64 != 0 || (y >> 16) & 65535u64 != 0
             || (y >> 32) & 65535u64 != 0 || (y >> 48) & 65535u64 != 0)) by(bit_vector);
         assert(p >> 0 == p) by(bit_vector);
@@ -28634,12 +28654,13 @@ impl SumPart {
     }
 
     #[verifier::spinoff_prover]
-    proof fn zero_align(self,fs:Seq<Function>,id:usize)
+    proof fn zero_limit_setup(self,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_align_steps(fs,id),
             self.at[66].active.vm.frame.pc == 66,zero_setup(self.at[66].active.slots),
         ensures ({
-            let v = self.at[97].active;
-            &&& v.vm.frame.pc == 97 && zero_aligned(v.slots)
+            let v = self.at[77].active;
+            &&& v.vm.frame.pc == 77 && zero_setup(v.slots)
+            &&& v.slots[17].value == zero_limit(v.slots[1].value)
             &&& v.slots[1] == self.at[66].active.slots[1] && v.slots[2] == self.at[66].active.slots[2]
         }),
     {
@@ -28659,8 +28680,21 @@ impl SumPart {
             c.zero_op(fs,id,75);
             assert(code[76].kind == Kind::End(None));
         }
-        let l = c.at[77].active.slots;
-        assert(l[17].value == zero_limit(l[1].value));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn zero_align(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_align_steps(fs,id),
+            self.at[66].active.vm.frame.pc == 66,zero_setup(self.at[66].active.slots),
+        ensures ({
+            let v = self.at[97].active;
+            &&& v.vm.frame.pc == 97 && zero_aligned(v.slots)
+            &&& v.slots[1] == self.at[66].active.slots[1] && v.slots[2] == self.at[66].active.slots[2]
+        }),
+    {
+        reveal(SumPart::zero_align_steps);
+        let c = self;
+        c.zero_limit_setup(fs,id);
         c.zero_op(fs,id,77);
         c.zero_op(fs,id,78);
         c.zero_op(fs,id,79);
@@ -28901,6 +28935,35 @@ impl SumPart {
     }
 
     #[verifier::spinoff_prover]
+    proof fn zero_remainder(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.steps(fs,id,41,52),
+            self.at[41].active.vm.frame.pc == 41,zero_setup(self.at[41].active.slots),
+        ensures ({
+            let l = self.at[41].active.slots;
+            let w = self.at[52].active;
+            &&& w.vm.frame.pc == 52 && w.slots == l.update(3,w.slots[3])
+            &&& self.trial_start_taken(52) == zero_hit((l[2].value % l[4].value) as u64,l[1].value)
+        }),
+    {
+        let c = self;
+        c.zero_op(fs,id,41);
+        c.zero_op(fs,id,42);
+        c.zero_op(fs,id,43);
+        c.zero_op(fs,id,44);
+        c.zero_op(fs,id,45);
+        c.zero_op(fs,id,46);
+        c.zero_op(fs,id,47);
+        c.zero_op(fs,id,48);
+        c.zero_op(fs,id,49);
+        c.zero_op(fs,id,50);
+        c.zero_op(fs,id,51);
+        let l = c.at[41].active.slots;
+        let n = c.at[45].active.slots[3].value;
+        let b = l[1].value;
+        assert((n & n.wrapping_sub(b) & (b ^ u64::MAX) != 0) == zero_hit(n,b)) by(bit_vector);
+    }
+
+    #[verifier::spinoff_prover]
     proof fn zero_reduce(self,fs:Seq<Function>,id:usize,end:RowPoint,done:bool,hit:bool)
         requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_reduce_steps(fs,id,end,done,hit),
             self.at[34].active.vm.frame.pc == 34,zero_setup(self.at[34].active.slots),
@@ -28931,22 +28994,8 @@ impl SumPart {
         if done && !hit {
             assert(code[39].kind == Kind::Break(61));
         } else {
-            c.zero_op(fs,id,41);
-            c.zero_op(fs,id,42);
-            c.zero_op(fs,id,43);
-            c.zero_op(fs,id,44);
-            c.zero_op(fs,id,45);
-            c.zero_op(fs,id,46);
-            c.zero_op(fs,id,47);
-            c.zero_op(fs,id,48);
-            c.zero_op(fs,id,49);
-            c.zero_op(fs,id,50);
-            c.zero_op(fs,id,51);
+            c.zero_remainder(fs,id);
             assert(code[52].kind == Kind::If(56));
-            let l = c.at[34].active.slots;
-            let n = c.at[45].active.slots[3].value;
-            let b = l[1].value;
-            assert((n & n.wrapping_sub(b) & (b ^ u64::MAX) != 0) == zero_hit(n,b)) by(bit_vector);
             if done {c.zero_op(fs,id,53);} else {
                 c.zero_op(fs,id,56);
                 c.zero_op(fs,id,57);
