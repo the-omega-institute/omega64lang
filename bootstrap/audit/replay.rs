@@ -890,6 +890,57 @@ mod call_regressions {
     }
 
     #[test]
+    fn expanded_tables_keep_columns_and_feed_sum_digits() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs, "fn sel_column_proofs ");
+        let mut vm = interpreter(&fs,TICK_LIMIT);
+        vm.bytes = COMPILER.as_bytes();
+        let goal = vm.allocate(b"G").unwrap();
+        let tables = [vm.allocate(&[]).unwrap(),vm.allocate(&[]).unwrap(),vm.allocate(&[]).unwrap()];
+        let mut first = Vec::new();
+        for (name,lengths) in [("fn sel_column_tables ",[16,16,16]),
+                               ("fn sel_logic_tables ",[40,40,40]),
+                               ("fn extra_tables ",[113,42,40])] {
+            let mut stack = tables.to_vec();
+            vm.call(parent,front_id(&fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            assert_eq!(stack,[literal(0)]);
+            let heap = vm.heap.buffers();
+            let [sums,pairs,flags] = tables.map(|h| &heap[h.value as usize]);
+            assert_eq!([sums.len(),pairs.len(),flags.len()],lengths);
+            let before = (0..16).map(|i| {
+                (sums[i],pairs[i],flags[i],vm.bytes(sums[i]).unwrap(),vm.bytes(pairs[i]).unwrap())
+            }).collect::<Vec<_>>();
+            if first.is_empty() { first = before; } else { assert_eq!(first,before,"{name}"); }
+            assert_eq!(vm.bytes(goal.value).unwrap(),b"G");
+        }
+
+        // Build the literal for one digit directly from the three input bits.
+        let digit = |a:u64,b:u64,c:u64,i:u32| {
+            let (x,y,z) = ((a>>i)&1,(b>>i)&1,(c>>i)&1);
+            let args = if (x+y+z)%2 == 0 { "ok bad" } else { "bad ok" };
+            format!(" ( sum{x}{y}{z} {args} )")
+        };
+        let sums = tables[0];
+        let read = |i:usize| vm.bytes(vm.heap.buffers()[sums.value as usize][i]).unwrap();
+        for key in 0..64u64 {
+            let (a,b,c) = (key>>4,(key>>2)&3,key&3);
+            let want = digit(a,b,c,0)+&digit(a,b,c,1);
+            assert_eq!(read(48+key as usize),want.as_bytes(),"pair {key}");
+        }
+        assert_eq!(read(112),digit(0,0,0,0).repeat(56).as_bytes());
+        for (caller,a,b,c,width) in [("fn clock_board ",91,1,91^1^92,8u32),
+                                     ("fn sum_word ",1u64<<63,u64::MAX,0x5555_aaaa_5555_aaaa,64)] {
+            let mut stack = vec![goal,sums,literal(a),literal(b),literal(c),literal(width as u64)];
+            vm.call(front_id(&fs,caller),front_id(&fs,"fn sum_digits "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            assert_eq!(stack,[literal(0)]);
+            let mut want = String::from("G");
+            for i in 0..width { want.push_str(&digit(a,b,c,i)); }
+            assert_eq!(vm.bytes(goal.value).unwrap(),want.as_bytes());
+            assert!(vm.heap.cut(goal.value as usize,1));
+        }
+    }
+
+    #[test]
     fn column_call_checks_emitted_digits_operator_and_result() {
         use omega64lang_core::{control::Local, front_guard::check_column_call};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();

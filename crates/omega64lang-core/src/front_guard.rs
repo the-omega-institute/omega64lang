@@ -11270,7 +11270,7 @@ spec fn column_preserved(a: RowPoint, b: RowPoint) -> bool {
     let n = a.heaps.last().words().len();
     &&& column_frame(a,b) && b.heaps.len() > 0 && b.heaps.last().valid()
     &&& b.heaps.last().words().len() == n+4
-    &&& forall |j:int| l[2].value < j < n && j != l[11].value ==>
+    &&& forall |j:int| 0 <= j < n && (j < l[0].value || j > l[2].value) && j != l[11].value ==>
         #[trigger] column_kept(a,b,j)
 }
 
@@ -11447,13 +11447,13 @@ impl ColumnVisit {
         assert(y.words()[t] == x.words()[t] && y.words()[v] == x.words()[v]);
         assert(z.words()[t] == y.words()[t] && z.words()[u] == y.words()[u]);
         self.tail.increment(fs,id,16,119,3,16,m.at[119],b);
-        assert forall |j:int| v < j < n+4 implies #[trigger] column_kept(p,b,j) by {
+        assert forall |j:int| 0 <= j < n+4 && (j < t || j > v) implies #[trigger] column_kept(p,b,j) by {
             assert(x.words()[j] == h.words()[j]);
             assert(y.words()[j] == x.words()[j]);
             assert(z.words()[j] == y.words()[j]);
         }
         assert(column_kept(p,b,n) && column_kept(p,b,n+1) && column_kept(p,b,d));
-        assert forall |j:int| v < j < n && j != d implies #[trigger] column_kept(a,b,j) by {
+        assert forall |j:int| 0 <= j < n && (j < t || j > v) && j != d implies #[trigger] column_kept(a,b,j) by {
             assert(column_kept(a,p,j) && column_kept(p,b,j));
         }
         assert(column_preserved(a,b));
@@ -11496,6 +11496,8 @@ impl ColumnLoop {
 
     spec fn matches_column(self, a: RowPoint, j: int) -> bool {
         let l = self.visits[j].math.at[97].active.slots;
+        let p = self.start.heaps.last().words().len()+4*j;
+        &&& l[13].value == p && l[12].value == p+1
         &&& column_words(a,0)[j] == l[12].value && column_words(a,1)[j] == l[13].value
         &&& column_words(a,2)[j] == column_index(j as u64)
         &&& a.active.slots[11].value < l[13].value
@@ -11517,12 +11519,14 @@ impl ColumnLoop {
         &&& column_frame(self.start,a) && column_tables(a) && a.active.slots[3].value == k
         &&& column_words(a,0).len() == k && column_words(a,1).len() == k && column_words(a,2).len() == k
         &&& forall |j:int| 0 <= j < k ==> #[trigger] self.matches_column(a,j)
+        &&& forall |j:int| 0 <= j < self.start.active.slots[0].value ==> #[trigger] column_kept(self.start,a,j)
     }
 
     proof fn extend(self, a: RowPoint, b: RowPoint, k: nat)
         requires self.contents(a,k), k < self.visits.len(),
             column_preserved(a,b), column_tables(b), b.active.slots[3].value == k+1, column_growth(a,b,k),
             self.visits[k as int].math.at[97].active.slots[13].value == a.heaps.last().words().len(),
+            self.visits[k as int].math.at[97].active.slots[12].value == a.heaps.last().words().len()+1,
             column_value(b.heaps.last(),k as int,self.visits[k as int].math.at[97].active.slots[12].value,
                 self.visits[k as int].math.at[97].active.slots[13].value),
             column_words(b,0) == column_words(a,0).push(self.visits[k as int].math.at[97].active.slots[12].value),
@@ -11530,6 +11534,10 @@ impl ColumnLoop {
             column_words(b,2) == column_words(a,2).push(column_index(k as u64)),
         ensures self.contents(b,k+1),
     {
+        assert forall |j:int| 0 <= j < self.start.active.slots[0].value implies
+            #[trigger] column_kept(self.start,b,j) by {
+            assert(column_kept(self.start,a,j) && column_kept(a,b,j));
+        }
         assert forall |j:int| 0 <= j < k+1 implies #[trigger] self.matches_column(b,j) by {
             if j < k {
                 assert(self.matches_column(a,j));
@@ -11626,6 +11634,8 @@ impl ColumnCall {
             &&& b.active.slots[14].value == n+6 && b.active.slots[11].value == n+11
             &&& h.words().len() == n+12 && h.words()[n+11]@.len() == 0
             &&& h.words()[n+6]@.len() == 4 && h.used() == a.heaps.last().used()+72
+            &&& h.active() == a.heaps.last().active()+72
+            &&& forall |j:int| 0 <= j < n+3 ==> #[trigger] column_kept(self.buffers.next,b,j)
             &&& forall |j:int| 0 <= j < 4 ==> (#[trigger] h.words()[n+7+j])@ == arg_bytes(j)
                 && h.words()[n+6]@[j] == n+7+j
         }),
@@ -11652,6 +11662,9 @@ impl ColumnCall {
         assert(h.words()[n+3] == a.heaps.last().words()[n+3]);
         assert(h.words()[n+4] == a.heaps.last().words()[n+4]);
         assert(h.words()[n+5] == a.heaps.last().words()[n+5]);
+        assert forall |j:int| 0 <= j < n+3 implies #[trigger] column_kept(a,self.body.start,j) by {
+            assert(h.words()[j] == first.heaps.last().words()[j]);
+        }
         assert forall |i:int| 0 <= i < 4 implies #[trigger] ColumnInit::argument(h,n+6,i) by {
             let q = first.heaps.last().words().len() as int;
             assert(q == n+6);
@@ -11707,6 +11720,36 @@ impl ColumnCall {
         assert(ext_equal(r.active.vm.stack.take(s.len() as int),s));
     }
 
+    proof fn saved_buffers(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
+            self.buffers.start.active.slots.len() == 36,
+            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
+            self.body.contents(self.body.stop,16), self.next.heaps == self.body.stop.heaps,
+            self.next.active.slots == self.buffers.next.active.slots,
+        ensures ({
+            let a = self.buffers.start.heaps.last();
+            let z = self.next.heaps.last();
+            let n = a.words().len() as int;
+            let l = self.next.active.slots;
+            &&& l[20].value == n && l[23].value == n+1 && l[24].value == n+2
+            &&& l[25].value == n+3 && l[26].value == n+4 && l[27].value == n+5
+            &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == a.words()[j]
+            &&& forall |j:int| n <= j < n+3 ==> (#[trigger] z.words()[j])@.len() == 0
+        }),
+    {
+        self.prepare(fs,parent,id,bytes);
+        assert(self.buffers.steps(fs,parent)) by { reveal(ColumnCall::steps); }
+        self.buffers.advance(fs,parent);
+        let a = self.buffers.start.heaps.last();
+        let z = self.next.heaps.last();
+        let n = a.words().len() as int;
+        let h = self.buffers.next.heaps.last();
+        assert forall |j:int| 0 <= j < n+3 implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(column_kept(self.buffers.next,self.body.start,j));
+            assert(column_kept(self.body.start,self.body.stop,j));
+        }
+    }
+
     /// On return, the parent has the original stack and saved locals.
     /// Read each published column through the parent's own handles.
     pub proof fn finish(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>)
@@ -11721,6 +11764,11 @@ impl ColumnCall {
             let t = l[25].value as int;
             let u = l[26].value as int;
             let v = l[27].value as int;
+            let n = a.heaps.last().words().len() as int;
+            &&& l[20].value == n && l[23].value == n+1 && l[24].value == n+2
+            &&& t == n+3 && u == n+4 && v == n+5
+            &&& forall |j:int| 0 <= j < n ==> #[trigger] h.words()[j] == a.heaps.last().words()[j]
+            &&& forall |j:int| n <= j < n+3 ==> (#[trigger] h.words()[j])@.len() == 0
             &&& b.callers == a.callers && b.active.id == parent && b.active.vm.frame.pc == 23
             &&& b.active.vm.stack == a.active.vm.stack && b.active.slots == self.buffers.next.active.slots
             &&& b.active.vm.frame.base == a.active.vm.frame.base && b.active.vm.frame.depth == a.active.vm.frame.depth
@@ -11729,11 +11777,13 @@ impl ColumnCall {
             &&& b.active.vm.fuel+5101 == a.active.vm.fuel
             &&& h.used() == a.heaps.last().used()+1160 && h.words().len() == a.heaps.last().words().len()+76
             &&& h.active() == self.body.start.heaps.last().active()+1043
+            &&& h.active() == a.heaps.last().active()+1115
             &&& b.heaps == self.body.stop.heaps && b.heaps.len() > 0 && h.valid()
             &&& self.body.visits.len() == 16 && l.len() == 36 && 0 < t < u < v < h.words().len()
             &&& h.words()[t]@.len() == 16 && h.words()[u]@.len() == 16 && h.words()[v]@.len() == 16
             &&& forall |j:int| 0 <= j < 16 ==> ({
                 let m = (#[trigger] self.body.visits[j]).math.at[97].active.slots;
+                &&& h.words()[u]@[j] == n+12+4*j && h.words()[t]@[j] == n+13+4*j
                 &&& h.words()[t]@[j] == m[12].value && h.words()[u]@[j] == m[13].value
                 &&& h.words()[v]@[j] == column_index(j as u64)
                 &&& column_value(h,j,h.words()[t]@[j],h.words()[u]@[j])
@@ -11744,6 +11794,8 @@ impl ColumnCall {
         assert(self.body.steps(fs,id,bytes)) by { reveal(ColumnCall::steps); }
         self.body.finish(fs,parent,id,bytes);
         self.restore(fs,parent,id,bytes);
+        self.saved_buffers(fs,parent,id,bytes);
+        let n = self.buffers.start.heaps.last().words().len() as int;
         let b = self.next;
         let l = b.active.slots;
         let t = l[25].value as int;
@@ -11752,6 +11804,7 @@ impl ColumnCall {
         let h = b.heaps.last();
         assert forall |j:int| 0 <= j < 16 implies ({
             let m = (#[trigger] self.body.visits[j]).math.at[97].active.slots;
+            &&& h.words()[u]@[j] == n+12+4*j && h.words()[t]@[j] == n+13+4*j
             &&& h.words()[t]@[j] == m[12].value && h.words()[u]@[j] == m[13].value
             &&& h.words()[v]@[j] == column_index(j as u64)
             &&& column_value(h,j,h.words()[t]@[j],h.words()[u]@[j])
