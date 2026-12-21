@@ -15358,6 +15358,243 @@ pub fn check_final_scan(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
         && matches!(c[131].kind,End(Some(46))) && matches!(c[132].kind,Loop)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn proper_scan_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    let f = fs[id as int];
+    let c = f.code@;
+    &&& neg < id < fs.len() && neg_code(fs,neg)
+    &&& f.args == 3 && f.slots == 14 && c.len() == 176
+    &&& c[132].kind == Kind::Loop && c[133].kind == Kind::Local(Local::Get(1))
+    &&& c[134].kind == Kind::Call(neg) && c[135].kind == Kind::If(138)
+    &&& c[136].kind == Kind::Break(174) && c[137].kind == Kind::End(None)
+    &&& c[159].kind == Kind::Local(Local::Get(8)) && c[160].kind == Kind::Local(Local::Push(65280))
+    &&& c[161].kind == Kind::Op(10) && c[162].kind == Kind::If(165)
+    &&& c[163].kind == Kind::Break(174) && c[164].kind == Kind::End(None)
+    &&& c[165].kind == Kind::Local(Local::Get(0)) && c[166].kind == Kind::Local(Local::Get(1))
+    &&& c[167].kind == Kind::Op(4) && c[168].kind == Kind::Local(Local::Set(5))
+    &&& c[169].kind == Kind::Local(Local::Get(1)) && c[170].kind == Kind::Local(Local::Set(0))
+    &&& c[171].kind == Kind::Local(Local::Get(5)) && c[172].kind == Kind::Local(Local::Set(1))
+    &&& c[173].kind == Kind::End(Some(132)) && c[174].kind == Kind::Local(Local::Get(8))
+    &&& c[175].kind == Kind::Finish
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> proper_scan_code(fs@,id,neg),
+))]
+pub fn check_proper_scan(fs:&[Function],id:usize,neg:usize) -> bool {
+    use Kind::{Local as L,Op,Loop,If,End,Break,Call,Finish};
+    use Local::{Get,Set,Push};
+    if neg >= id || id >= fs.len() || !check_neg_call(fs,neg) { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    f.args == 3 && f.slots == 14 && c.len() == 176
+        && matches!(c[132].kind,Loop) && matches!(c[133].kind,L(Get(1)))
+        && matches!(c[134].kind,Call(j) if j == neg) && matches!(c[135].kind,If(138))
+        && matches!(c[136].kind,Break(174)) && matches!(c[137].kind,End(None))
+        && matches!(c[159].kind,L(Get(8))) && matches!(c[160].kind,L(Push(65280)))
+        && matches!(c[161].kind,Op(10)) && matches!(c[162].kind,If(165))
+        && matches!(c[163].kind,Break(174)) && matches!(c[164].kind,End(None))
+        && matches!(c[165].kind,L(Get(0))) && matches!(c[166].kind,L(Get(1)))
+        && matches!(c[167].kind,Op(4)) && matches!(c[168].kind,L(Set(5)))
+        && matches!(c[169].kind,L(Get(1))) && matches!(c[170].kind,L(Set(0)))
+        && matches!(c[171].kind,L(Get(5))) && matches!(c[172].kind,L(Set(1)))
+        && matches!(c[173].kind,End(Some(132))) && matches!(c[174].kind,L(Get(8)))
+        && matches!(c[175].kind,Finish)
+}
+
+const TRIAL_DISPATCH: [Kind;21] = {
+    use Kind::{Local as L,Op,Call,If,Else,End};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(2)),L(Push(4)),Op(11),If(153),
+        L(Get(8)),L(Get(0)),L(Get(1)),L(Get(9)),Call(0),L(Set(8)),
+        L(Get(9)),L(Push(1)),Op(0),L(Set(9)),Else(159),
+        L(Get(8)),L(Get(0)),L(Get(1)),Call(0),L(Set(8)),End(None),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn trial_dispatch_code(fs:Seq<Function>,id:usize,slots:usize,hard:usize) -> bool {
+    let f = fs[id as int];
+    &&& slots < id < fs.len() && hard < id
+    &&& fs[slots as int].args == 4 && fs[slots as int].slots >= 4
+    &&& fs[hard as int].args == 3 && fs[hard as int].slots >= 3
+    &&& f.args == 3 && f.slots == 14 && f.code@.len() > 159
+    &&& forall |p:int| 138 <= p < 159 ==> (#[trigger] f.code@[p]).kind ==
+        (if p == 146 { Kind::Call(slots) } else if p == 156 { Kind::Call(hard) }
+         else { TRIAL_DISPATCH@[p-138] })
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> trial_dispatch_code(fs@,id,slots,hard),
+))]
+pub fn check_trial_dispatch(fs:&[Function],id:usize,slots:usize,hard:usize) -> bool {
+    if slots >= id || hard >= id || id >= fs.len()
+        || fs[slots].args != 4 || fs[slots].slots < 4
+        || fs[hard].args != 3 || fs[hard].slots < 3
+        || fs[id].args != 3 || fs[id].slots != 14 { return false; }
+    let c = &fs[id].code;
+    if c.len() <= 159 { return false; }
+    let mut p = 138usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 138 <= p <= 159, c.len() > 159, c@ == fs@[id as int].code@,
+            forall |i:int| 138 <= i < p ==> (#[trigger] c@[i]).kind ==
+                (if i == 146 { Kind::Call(slots) } else if i == 156 { Kind::Call(hard) }
+                 else { TRIAL_DISPATCH@[i-138] }),
+        decreases 159-p,
+    ))]
+    while p < 159 {
+        let op = match p {
+            146 => Kind::Call(slots),
+            156 => Kind::Call(hard),
+            _ => TRIAL_DISPATCH[p-138],
+        };
+        if !same_div_op(c[p].kind,op) { return false; }
+        p += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub struct TrialDispatch {
+    pub code: SumPart,
+    pub entered: RowPoint,
+    pub exit: RowPoint,
+}
+
+impl TrialDispatch {
+    pub open spec fn start(self) -> RowPoint { self.code.at[138] }
+    pub open spec fn end(self) -> RowPoint { self.code.at[159] }
+
+    pub open spec fn cost(self) -> int {
+        (if self.start().active.slots[2].value < 4 {23int} else {14int})
+            + self.entered.active.vm.fuel - self.exit.active.vm.fuel
+    }
+
+    /// The selected child preserves the caller's stack prefix and returns one word.
+    /// Its value and the number of ticks in the body are left to the child proof.
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,slots:usize,hard:usize) -> bool {
+        let c = self.code;
+        let t = c.at;
+        let short = t[141].active.vm.stack.last().value != 0;
+        let a = self.entered;
+        let b = self.exit;
+        let v = a.active.vm;
+        let w = b.active.vm;
+        &&& t.len() > 159 && c.steps(fs,id,138,141)
+        &&& string_dispatch(fs,id,t[141],t[if short {142int} else {153int}])
+        &&& a.active.id == b.active.id && (b.active.id == slots || b.active.id == hard)
+        &&& a.heaps == b.heaps && a.callers == b.callers
+        &&& w.frame.base == v.frame.base && w.frame.depth == v.frame.depth
+        &&& w.stack == v.stack.push(w.stack.last()) && w.fuel <= v.fuel
+        &&& if short {
+            &&& c.steps(fs,id,142,146) && t[146].call(fs,a) && b.resume(fs,t[147])
+            &&& c.steps(fs,id,147,152) && string_dispatch(fs,id,t[152],t[159])
+        } else {
+            &&& c.steps(fs,id,153,156) && t[156].call(fs,a) && b.resume(fs,t[157])
+            &&& c.steps(fs,id,157,158) && string_dispatch(fs,id,t[158],t[159])
+        }
+    }
+
+    proof fn op(self,fs:Seq<Function>,id:usize,slots:usize,hard:usize,p:int)
+        requires trial_dispatch_code(fs,id,slots,hard),138 <= p < 159,p != 146,p != 156,
+            self.code.edge(fs,id,p),self.code.at[p].active.vm.frame.pc == p,
+        ensures self.code.executed(fs,id,p,TRIAL_DISPATCH@[p-138]),
+    {
+        assert(fs[id as int].code@[p].kind == TRIAL_DISPATCH@[p-138]);
+        self.code.execute(fs,id,p,TRIAL_DISPATCH@[p-138]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn advance(self,fs:Seq<Function>,id:usize,slots:usize,hard:usize)
+        requires trial_dispatch_code(fs,id,slots,hard),self.steps(fs,id,slots,hard),
+            self.start().active.vm.frame.pc == 138,self.start().active.slots.len() == 14,
+        ensures ({
+            let a = self.start();
+            let b = self.end();
+            let l = a.active.slots;
+            let r = b.active.slots;
+            let short = l[2].value < 4;
+            let e = self.entered.active;
+            let z = self.exit.active;
+            &&& a.active.id == id && sum_frame(a,b,159,self.cost()) && a.heaps == b.heaps
+            &&& e.id == (if short {slots} else {hard}) && z.id == e.id
+            &&& e.vm.stack == a.active.vm.stack && self.entered.heaps == a.heaps
+            &&& z.vm.fuel <= e.vm.fuel && z.vm.stack == e.vm.stack.push(r[8])
+            &&& e.slots[0] == l[8] && e.slots[1] == l[0] && e.slots[2] == l[1]
+            &&& r[8] == z.vm.stack.last()
+            &&& if short {
+                &&& self.code.at[146].call(fs,self.entered) && self.exit.resume(fs,self.code.at[147])
+                &&& e.slots[3] == l[9]
+                &&& r == l.update(8,r[8]).update(9,r[9])
+                &&& r[9].value == l[9].value.wrapping_add(1)
+            } else {
+                &&& self.code.at[156].call(fs,self.entered) && self.exit.resume(fs,self.code.at[157])
+                &&& r == l.update(8,r[8])
+            }
+        }),
+    {
+        reveal(TrialDispatch::steps);
+        let t = self.code.at;
+        let s = t[138].active.vm.stack;
+        let l = t[138].active.slots;
+        let e = self.entered.active;
+        let z = self.exit;
+        let n = s.len() as int;
+        self.op(fs,id,slots,hard,138);
+        self.op(fs,id,slots,hard,139);
+        self.op(fs,id,slots,hard,140);
+        assert(fs[id as int].code@[141].kind == Kind::If(153));
+        assert(ext_equal(t[141].active.vm.stack.drop_last(),s));
+        assert((t[141].active.vm.stack.last().value != 0) == (l[2].value < 4));
+        if l[2].value < 4 {
+            self.op(fs,id,slots,hard,142);
+            self.op(fs,id,slots,hard,143);
+            self.op(fs,id,slots,hard,144);
+            self.op(fs,id,slots,hard,145);
+            let q = t[146].active;
+            assert(q.vm.frame.pc == 146 && fs[id as int].code@[146].kind == Kind::Call(slots));
+            assert(e.id == slots && e.vm.frame.base == n);
+            assert(e.slots[0] == q.vm.stack[n] && e.slots[1] == q.vm.stack[n+1]);
+            assert(e.slots[2] == q.vm.stack[n+2] && e.slots[3] == q.vm.stack[n+3]);
+            assert(ext_equal(e.vm.stack,s));
+            assert(z.callers.last() == q && ext_equal(z.callers.drop_last(),t[146].callers));
+            assert(t[147].active.vm.frame.pc == 147);
+            self.op(fs,id,slots,hard,147);
+            assert(ext_equal(t[148].active.vm.stack,s));
+            self.op(fs,id,slots,hard,148);
+            self.op(fs,id,slots,hard,149);
+            self.op(fs,id,slots,hard,150);
+            assert(t[151].active.vm.stack.last().value == l[9].value.wrapping_add(1));
+            self.op(fs,id,slots,hard,151);
+            assert(fs[id as int].code@[152].kind == Kind::Else(159));
+            assert(ext_equal(t[152].active.vm.stack,s));
+        } else {
+            self.op(fs,id,slots,hard,153);
+            self.op(fs,id,slots,hard,154);
+            self.op(fs,id,slots,hard,155);
+            let q = t[156].active;
+            assert(q.vm.frame.pc == 156 && fs[id as int].code@[156].kind == Kind::Call(hard));
+            assert(e.id == hard && e.vm.frame.base == n);
+            assert(e.slots[0] == q.vm.stack[n] && e.slots[1] == q.vm.stack[n+1]);
+            assert(e.slots[2] == q.vm.stack[n+2]);
+            assert(ext_equal(e.vm.stack,s));
+            assert(z.callers.last() == q && ext_equal(z.callers.drop_last(),t[156].callers));
+            assert(t[157].active.vm.frame.pc == 157);
+            self.op(fs,id,slots,hard,157);
+            assert(fs[id as int].code@[158].kind == Kind::End(None));
+            assert(ext_equal(t[158].active.vm.stack,s));
+        }
+    }
+}
+}
+
 const TRIAL_START: [Kind;46] = {
     use Kind::{Local as L,Op,Call,If,End};
     use Local::{Get,Set,Push};
@@ -16563,40 +16800,48 @@ impl ClockFinal {
     }
 }
 
-// PC 46 tests the current divisor. Only the zero edge skips the trial.
+// Both scans test a divisor at the loop head and skip the body on zero.
 impl EuclidGuard {
     #[verifier::opaque]
-    pub closed spec fn scan_steps(self,fs:Seq<Function>,id:usize,neg:usize,to:RowPoint,last:bool) -> bool {
+    pub closed spec fn scan_steps(self,fs:Seq<Function>,id:usize,neg:usize,to:RowPoint,last:bool,p:int) -> bool {
         &&& string_dispatch(fs,id,self.head,self.load)
         &&& string_local(fs,id,self.load,self.negation.caller)
         &&& self.negation.steps(fs,neg)
         &&& string_dispatch(fs,id,self.negation.next,self.branch)
-        &&& if last { self.branch.active.vm.frame.pc == 50 && string_dispatch(fs,id,self.branch,to) }
-            else { self.branch.active.vm.frame.pc == 52 && self.branch == to }
+        &&& if last { self.branch.active.vm.frame.pc == p+4 && string_dispatch(fs,id,self.branch,to) }
+            else { self.branch.active.vm.frame.pc == p+6 && self.branch == to }
     }
 
     #[verifier::spinoff_prover]
-    proof fn scan_test(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,to:RowPoint,last:bool)
-        requires final_scan_code(fs,id,neg,used),self.scan_steps(fs,id,neg,to,last),
-            self.head.active.vm.frame.pc == 46,self.head.active.slots.len() == 14,
+    proof fn scan_test(self,fs:Seq<Function>,id:usize,neg:usize,to:RowPoint,last:bool,
+        p:int,slot:usize,stop:int)
+        requires id < fs.len(), neg_code(fs,neg), self.scan_steps(fs,id,neg,to,last,p),
+            self.head.active.vm.frame.pc == p,self.head.active.slots.len() == 14,slot < 14,
+            0 <= p && 0 <= stop && ({
+                let c = fs[id as int].code@;
+                &&& p+6 < c.len() && stop < c.len()
+                &&& c[p].kind == Kind::Loop && c[p+1].kind == Kind::Local(Local::Get(slot))
+                &&& c[p+2].kind == Kind::Call(neg) && c[p+3].kind == Kind::If((p+6) as usize)
+                &&& c[p+4].kind == Kind::Break(stop as usize)
+            }),
         ensures ({
             let a = self.head;
             &&& a.active.id == id && to.active.id == id
-            &&& sum_frame(a,to,if last {132int} else {52int},10)
+            &&& sum_frame(a,to,if last {stop} else {p+6},10)
             &&& to.active.slots == a.active.slots && to.heaps == a.heaps
-            &&& last == (a.active.slots[4].value == 0)
+            &&& last == (a.active.slots[slot as int].value == 0)
         }),
     {
         reveal(EuclidGuard::scan_steps);
         let a = self.head;
         let s = a.active.vm.stack;
         let n = self.negation;
-        assert(self.load.active.vm.frame.pc == 47);
-        assert(n.caller.active.vm.stack == s.push(a.active.slots[4]));
+        assert(self.load.active.vm.frame.pc == p+1);
+        assert(n.caller.active.vm.stack == s.push(a.active.slots[slot as int]));
         n.advance(fs,neg);
         assert(ext_equal(n.caller.active.vm.stack.take(s.len() as int),s));
-        assert(n.next.active.vm.frame.pc == 49);
-        assert(self.branch.active.vm.frame.pc == if a.active.slots[4].value == 0 {50int} else {52int});
+        assert(n.next.active.vm.frame.pc == p+3);
+        assert(self.branch.active.vm.frame.pc == if a.active.slots[slot as int].value == 0 {p+4} else {p+6});
         assert(ext_equal(self.branch.active.vm.stack,s));
     }
 }
@@ -16697,13 +16942,13 @@ impl FinalScan {
     pub closed spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
         let n = self.rounds.len() as int;
         &&& if self.returns { n > 0 && self.visits.len() == n } else {
-            self.visits.len() == n+1 && self.visits[n].scan_steps(fs,id,neg,self.exit,true)
+            self.visits.len() == n+1 && self.visits[n].scan_steps(fs,id,neg,self.exit,true,46)
         }
         &&& forall |i:int| 0 <= i < n ==> {
             let r = #[trigger] self.rounds[i];
             let full = self.returns && i+1 == n;
             let to = if full {self.exit} else {self.visits[i+1].head};
-            &&& self.visits[i].scan_steps(fs,id,neg,r.start(),false)
+            &&& self.visits[i].scan_steps(fs,id,neg,r.start(),false,46)
             &&& r.steps(fs,id,used)
             &&& r.tail_steps(fs,id,to,full)
         }
@@ -16772,6 +17017,7 @@ impl FinalScan {
             } else {
                 let t = self.exit.active;
                 &&& t.vm.frame.pc == 132 && t.slots[0] == l[0] && t.slots[1] == l[1]
+                &&& t.slots.len() == 14 && t.slots[2] == l[11]
                 &&& t.slots[8].value == r.0 && t.slots[9].value == 0
                 &&& select.trial_cost() == cost + t.vm.fuel - select.exit.active.vm.fuel
             }
@@ -16819,13 +17065,13 @@ impl FinalScan {
         let short = l[2].value < 4;
         let n = self.rounds.len() as int;
         if i == n {
-            g.scan_test(fs,id,neg,used,self.exit,true);
+            g.scan_test(fs,id,neg,self.exit,true,46,4,132);
             assert(b == 0);
         } else {
             let r = self.rounds[i];
             let full = self.returns && i+1 == n;
             let to = if full {self.exit} else {self.visits[i+1].head};
-            g.scan_test(fs,id,neg,used,r.start(),false);
+            g.scan_test(fs,id,neg,r.start(),false,46,4,132);
             assert(b > 0);
             r.advance(fs,id,used,0);
             let t = r.end().active.slots;
@@ -16842,6 +17088,66 @@ impl FinalScan {
                 assert(last_trials(a,b,sel,short).1 == 28
                     + clock_final_ticks(t[6].value,b,short) + rest.1);
             }
+        }
+    }
+}
+
+impl TrialDispatch {
+    #[verifier::opaque]
+    pub closed spec fn tail_steps(self,fs:Seq<Function>,id:usize,to:RowPoint,full:bool) -> bool {
+        let x = self.code;
+        let z = x.at;
+        &&& z.len() > 173 && x.steps(fs,id,159,162)
+        &&& string_dispatch(fs,id,z[162],z[if full {163int} else {165int}])
+        &&& if full {
+            z[163].active.vm.frame.pc == 163 && string_dispatch(fs,id,z[163],to)
+        } else {
+            &&& z[165].active.vm.frame.pc == 165 && x.steps(fs,id,165,173)
+            &&& string_dispatch(fs,id,z[173],to)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn tail(self,fs:Seq<Function>,id:usize,neg:usize,to:RowPoint,full:bool)
+        requires proper_scan_code(fs,id,neg), self.tail_steps(fs,id,to,full),
+            self.end().active.vm.frame.pc == 159, self.end().active.slots.len() == 14,
+            self.end().active.slots[1].value > 0,
+        ensures ({
+            let a = self.end();
+            let l = a.active.slots;
+            let m = to.active.slots;
+            &&& a.active.id == id && to.active.id == id && to.heaps == a.heaps
+            &&& full == (l[8].value == 65280)
+            &&& if full {
+                sum_frame(a,to,174,7) && m == l
+            } else {
+                &&& sum_frame(a,to,132,18) && m.len() == 14
+                &&& m == l.update(0,l[1]).update(1,m[5]).update(5,m[5])
+                &&& m[5].value == l[0].value % l[1].value
+            }
+        }),
+    {
+        reveal(TrialDispatch::tail_steps);
+        let x = self.code;
+        let z = x.at;
+        let s = self.end().active.vm.stack;
+        let l = self.end().active.slots;
+        x.execute(fs,id,159,Kind::Local(Local::Get(8)));
+        x.execute(fs,id,160,Kind::Local(Local::Push(65280)));
+        x.execute(fs,id,161,Kind::Op(10));
+        assert(ext_equal(z[162].active.vm.stack.drop_last(),s));
+        if !full {
+            x.execute(fs,id,165,Kind::Local(Local::Get(0)));
+            x.execute(fs,id,166,Kind::Local(Local::Get(1)));
+            x.execute(fs,id,167,Kind::Op(4));
+            x.execute(fs,id,168,Kind::Local(Local::Set(5)));
+            x.execute(fs,id,169,Kind::Local(Local::Get(1)));
+            x.execute(fs,id,170,Kind::Local(Local::Set(0)));
+            x.execute(fs,id,171,Kind::Local(Local::Get(5)));
+            x.execute(fs,id,172,Kind::Local(Local::Set(1)));
+            assert(ext_equal(z[173].active.vm.stack,s));
+            let m = z[173].active.slots;
+            assert(ext_equal(m,l.update(0,l[1]).update(1,m[5]).update(5,m[5])));
         }
     }
 }

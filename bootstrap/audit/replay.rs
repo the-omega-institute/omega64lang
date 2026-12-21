@@ -1334,10 +1334,15 @@ mod call_regressions {
         let trial=front_id(&fs,"fn clock_trials ");
         let used=front_id(&fs,"fn div_used ");
         let neg=front_id(&fs,"fn not ");
+        let small=front_id(&fs,"fn clock_slots ");
+        let hard=front_id(&fs,"fn clock_hard ");
         let checked=|fs:&[Function]| omega64lang_core::front_guard::check_final_scan(fs,trial,neg,used)
-            && omega64lang_core::front_guard::check_trial_start(fs,trial,neg);
-        assert!(checked(&fs),"{:?}",&fs[trial].code[116..133]);
-        let run=|fs:&[Function],x:u64,y:u64,count:u64| {
+            && omega64lang_core::front_guard::check_trial_start(fs,trial,neg)
+            && omega64lang_core::front_guard::check_proper_scan(fs,trial,neg)
+            && omega64lang_core::front_guard::check_trial_dispatch(fs,trial,small,hard);
+        assert!(checked(&fs),"{:?}",&fs[trial].code[132..]);
+        let mut paths=0;
+        let mut run=|fs:&[Function],x:u64,y:u64,count:u64| {
             let (mut sel,mut ticks)=match count {
                 0..=3 => (0,20),
                 4 if (x,y)==(13835058055282163714,9223372036854775809) => (0x4700,67),
@@ -1378,6 +1383,59 @@ mod call_regressions {
             assert_eq!(vm.stats.ticks,ticks);
             assert_eq!((slots[0].value,slots[1].value,slots[2].value),(x,y,count));
             assert_eq!((slots[3].value,slots[4].value,slots[8].value),(a,b,sel));
+            // Continue from the original three inputs and check both loop exits.
+            if b==0 {
+                let (mut u,mut v,mut pos,mut visits)=(x,y,0,0);
+                loop {
+                    visits+=1;
+                    ticks+=10;
+                    if v==0 {break;}
+                    let mut argv=vec![literal(sel),literal(u),literal(v)];
+                    let child=if count<4 {
+                        argv.push(literal(pos));
+                        pos+=1;
+                        small
+                    } else {hard};
+                    let mut sub=interpreter(fs,TICK_LIMIT);
+                    sub.call(trial,child,ROOT_FRAME,&mut argv,|e|e).unwrap();
+                    // Count the nested call including its argument charge.
+                    ticks+=sub.stats.ticks+if count<4 {19} else {11};
+                    for k in 1..64 {
+                        sel|=scalar_final(u>>k,v,true).1;
+                    }
+                    assert_eq!(argv.len(),1);
+                    assert_eq!(argv[0].value,sel,"{x}/{y} at {u}/{v}");
+                    if sel==65280 {ticks+=7;break;}
+                    ticks+=18;
+                    (u,v)=(v,u%v);
+                }
+                paths |= 1 << (2*usize::from(count<4)+usize::from(v!=0));
+                ticks+=1;
+                for budget in [ticks,ticks-1] {
+                    let mut vm=interpreter(fs,budget);
+                    let mut slots=[Word::default();64];
+                    slots[..3].copy_from_slice(&[literal(x),literal(y),literal(count)]);
+                    let mut stack=vec![literal(42)];
+                    let res=vm.function(trial,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack);
+                    if budget==ticks {
+                        res.unwrap();
+                        assert_eq!((stack.len(),stack[0],stack[1].value),(2,literal(42),sel));
+                    } else {
+                        let err=res.unwrap_err();
+                        let pc=fs[trial].code[174].pos;
+                        assert!(err.contains(&format!("fn {trial}, source byte {pc}: tick limit exceeded")),
+                            "{x}/{y} at {budget}: {err}");
+                        assert_eq!(stack,[literal(42)]);
+                    }
+                    assert_eq!(vm.stats.ticks,budget);
+                    assert_eq!(vm.stats.loop_visits[&fs[trial].code[132].pos],visits);
+                    assert_eq!((slots[0].value,slots[1].value,slots[9].value),(u,v,pos));
+                    assert_eq!((slots[2].value,slots[8].value),(count,sel));
+                }
+            }
+            let (_,columns)=crate::meter::tick_columns(x,y,count);
+            let want=(8..16).fold(0,|w,i| w | (u64::from(columns[i]!="ok") << i));
+            assert_eq!(sel,want,"{x}/{y} over the entire chain");
             b!=0
         };
         let mut early=0;
@@ -1389,16 +1447,25 @@ mod call_regressions {
             }
         }
         assert!(early>0 && early<64*63);
+        for (x,y,n) in [(203,895,6),(21,50,7),(u64::MAX,3,1),(0,1<<63,1)] {
+            run(&fs,x,y,n);
+        }
         assert!(!run(&fs,13835058055282163714,9223372036854775809,4));
         let (mut x,mut y)=(1,1);
         for count in 1..28 {
             run(&fs,x,y,count);
             (x,y)=(y,x+y);
         }
+        assert_eq!(paths,15,"both exit paths in both branches");
         for (pc,kind) in [(9,Kind::Local(Local::Push(17))),
             (16,Kind::Local(Local::Push(20))),(37,Kind::Local(Local::Push(0x4f00))),
             (117,Kind::Local(Local::Push(0x7f00))),
-            (129,Kind::Local(Local::Get(3))),(131,Kind::End(Some(132)))] {
+            (129,Kind::Local(Local::Get(3))),(131,Kind::End(Some(132))),
+            (133,Kind::Local(Local::Get(0))),(136,Kind::Break(175)),
+            (145,Kind::Local(Local::Get(8))),(146,Kind::Call(hard)),
+            (149,Kind::Local(Local::Push(0))),(156,Kind::Call(small)),
+            (163,Kind::Break(175)),(172,Kind::Local(Local::Set(0))),
+            (174,Kind::Local(Local::Get(5)))] {
             let old=std::mem::replace(&mut fs[trial].code[pc].kind,kind);
             assert!(!checked(&fs));
             fs[trial].code[pc].kind=old;
