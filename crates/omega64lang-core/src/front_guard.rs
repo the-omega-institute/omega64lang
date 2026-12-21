@@ -21301,7 +21301,7 @@ impl SlotsEarlyTrace {
         self.op(fs,id,neg,used,254);
         self.op(fs,id,neg,used,255);
         self.inv[256].advance(fs,neg);
-        assert(ext_equal(z[256].active.vm.stack.take(s.len()+1),z[253].active.vm.stack));
+        assert(ext_equal(z[256].active.vm.stack.take(s.len() as int+1),z[253].active.vm.stack));
         self.op(fs,id,neg,used,257);
         assert(c[258].kind == Kind::If(303));
         assert(ext_equal(z[258].active.vm.stack.drop_last(),s));
@@ -21369,7 +21369,7 @@ impl SlotsEarlyTrace {
             self.op(fs,id,neg,used,291);
             self.op(fs,id,neg,used,292);
             self.inv[293].advance(fs,neg);
-            assert(ext_equal(z[293].active.vm.stack.take(s.len()+1),z[290].active.vm.stack));
+            assert(ext_equal(z[293].active.vm.stack.take(s.len() as int+1),z[290].active.vm.stack));
             self.op(fs,id,neg,used,294);
             let h = z[289].active.vm.stack.last().value;
             let d = z[293].active.vm.stack.last().value;
