@@ -27713,8 +27713,13 @@ proof fn restore(x:u64,b:u64)
             r == if prev < b {prev} else {prev.wrapping_sub(b)};
     let t = trial_word(x,b,0);
     assert(x >> 0u64 == x) by(bit_vector);
+    assert(low <= b) by(bit_vector) requires low == first_one(b);
+    if h < low {
+        vstd::arithmetic::div_mod::lemma_small_mod(h as nat,b as nat);
+        assert(r == h);
+    }
     assert(run(t,low) && t & low.wrapping_sub(1) == x & low.wrapping_sub(1)) by(bit_vector)
-        requires low == first_one(b),run(x,low),h == x >> 1,run(r,low),
+        requires low == first_one(b),b > 0,h < low ==> r == h,run(x,low),h == x >> 1,run(r,low),
             t == (r << 1) | (x & 1u64),r & low.wrapping_sub(1) == h & low.wrapping_sub(1);
 }
 
@@ -27794,18 +27799,16 @@ impl GeneralPrefix {
     }
 
     #[verifier::spinoff_prover]
-    proof fn init(self,r:TrialDispatch,fs:Seq<Function>,id:usize)
+    proof fn init_twice(self,r:TrialDispatch,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.init_steps(r,fs,id),
             r.entered.active.vm.frame.pc == 0,r.entered.active.slots.len() == 16,
         ensures ({
             let l = r.entered.active.slots;
             let b = l[2].value;
-            let v = self.code.at[49].active;
+            let v = self.code.at[34].active;
             let m = v.slots;
-            &&& v.vm.frame.pc == 49 && m.len() == 16
-            &&& m[0].value == seeded(l[0].value,b) && m[1] == l[1] && m[2] == l[2]
+            &&& v.vm.frame.pc == 34 && m == l.update(3,m[3])
             &&& m[3].value == (if b >> 63 == 0 {b << 1} else {u64::MAX})
-            &&& m[7] == l[7] && m[8] == l[8] && m[9].value == first_one(b)
         }),
     {
         reveal(GeneralPrefix::init_steps);
@@ -27835,6 +27838,35 @@ impl GeneralPrefix {
             c.general_op(fs,id,32);
             assert(code[33].kind == Kind::End(None));
         }
+        let m = z[34].active.slots;
+        assert(ext_equal(m,r.entered.active.slots.update(3,m[3])));
+    }
+
+        }
+        &&& c.steps(fs,id,34,43) && c.trial_start_if(fs,id,43,49)
+        &&& c.trial_start_taken(43) ==> c.steps(fs,id,44,48) && string_dispatch(fs,id,z[48],z[49])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn init(self,r:TrialDispatch,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.init_steps(r,fs,id),
+            r.entered.active.vm.frame.pc == 0,r.entered.active.slots.len() == 16,
+        ensures ({
+            let l = r.entered.active.slots;
+            let b = l[2].value;
+            let v = self.code.at[49].active;
+            let m = v.slots;
+            &&& v.vm.frame.pc == 49 && m.len() == 16
+            &&& m[0].value == seeded(l[0].value,b) && m[1] == l[1] && m[2] == l[2]
+            &&& m[3].value == (if b >> 63 == 0 {b << 1} else {u64::MAX})
+            &&& m[7] == l[7] && m[8] == l[8] && m[9].value == first_one(b)
+        }),
+    {
+        reveal(GeneralPrefix::init_steps);
+        let c = self.code;
+        let z = c.at;
+        let code = fs[id as int].code@;
+        self.init_twice(r,fs,id);
         assert(z[34].active.vm.frame.pc == 34);
         c.general_op(fs,id,34);
         c.general_op(fs,id,35);
