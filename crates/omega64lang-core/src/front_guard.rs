@@ -12024,6 +12024,16 @@ impl ColumnCall {
         let u = l[26].value as int;
         let v = l[27].value as int;
         let n = self.buffers.start.heaps.last().words().len() as int;
+        assert(0 < n && n+76 <= z.words().len() && z.valid());
+        assert(z.words()[n+1] == a.words()[n+1] && z.words()[n+2] == a.words()[n+2]);
+        assert(z.words()[n+1]@.len() == 0 && z.words()[n+2]@.len() == 0);
+        assert(extended_table(a,z,t,false) && extended_table(a,z,u,false)
+            && extended_table(a,z,v,true));
+        assert(a.words()[v]@.len() == 16);
+        assert forall |j:int| 16 <= j < z.words()[v]@.len() implies
+            #[trigger] z.words()[v]@[j] < 4 by {
+            assert(a.words()[v]@.len() <= j);
+        }
         assert forall |j:int| 0 <= j < 16 implies {
             let sum = #[trigger] z.words()[t]@[j];
             let sound = z.words()[u]@[j];
