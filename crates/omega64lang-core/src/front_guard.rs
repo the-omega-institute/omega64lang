@@ -12011,7 +12011,7 @@ impl ColumnCall {
         forall |j:int| 0 <= j < 16 ==> ({
             let n = self.buffers.start.heaps.last().words().len() as int;
             let l = self.next.active.slots;
-            let sum = #[trigger] z.words()[l[25].value as int]@[j];
+            let sum = #[trigger] z.words()[self.next.active.slots[25].value as int]@[j];
             let sound = z.words()[l[26].value as int]@[j];
             &&& sound == n+12+4*j && sum == n+13+4*j
             &&& z.words()[l[27].value as int]@[j] == column_index(j as u64)
@@ -12043,7 +12043,7 @@ impl ColumnCall {
         assert forall |j:int| 0 <= j < 16 implies ({
             let n = self.buffers.start.heaps.last().words().len() as int;
             let l = self.next.active.slots;
-            let sum = #[trigger] z.words()[l[25].value as int]@[j];
+            let sum = #[trigger] z.words()[self.next.active.slots[25].value as int]@[j];
             let sound = z.words()[l[26].value as int]@[j];
             &&& sound == n+12+4*j && sum == n+13+4*j
             &&& z.words()[l[27].value as int]@[j] == column_index(j as u64)
