@@ -16267,7 +16267,7 @@ spec fn mixed_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
     &&& id < fs.len() && c.len() == 985 && neg < t < id && tail_id(fs,id) < t
     &&& c[916].kind == Kind::Local(Local::Push(1)) && c[917].kind == Kind::Local(Local::Get(3))
     &&& c[918].kind == Kind::Op(11) && c[919].kind == Kind::If(923)
-    &&& matches!(c[920].kind,Kind::Text{..}) && c[921].kind == Kind::Op(23)
+    &&& (match c[920].kind {Kind::Text{..} => true,_ => false}) && c[921].kind == Kind::Op(23)
     &&& c[922].kind == Kind::End(None)
     &&& c[923].kind == Kind::Local(Local::Get(0)) && c[924].kind == Kind::Local(Local::Get(1))
     &&& c[925].kind == Kind::Local(Local::Get(2)) && c[926].kind == Kind::Local(Local::Get(13))
@@ -26715,6 +26715,78 @@ proof fn mixed_head_exact(s:u64,a:u64,b:u64,slot:u64)
             requires t == mixed_head(s,p,b),b >> 63 != 0,b & 3u64 == 1,
                 (p | (p >> 1)) != 9223372036854775807u64;
     }
+}
+
+
+// The split is by (trial,difference), then by the divisor bit.
+// Split 01 is accounted for by the caller and the high-divisor test.
+spec fn mixed_pair(s:u64,b:u64,x:u64,lo:u64,hi:u64) -> u64 {
+    let y = if (x | b) ^ b != 0 {s | lo} else {s};
+    if x & b != 0 {y | hi} else {y}
+}
+
+spec fn mixed_bits(s:u64,b:u64,zero:u64,fall:u64,both:u64) -> u64 {
+    let z = mixed_pair(s,b,zero ^ u64::MAX,256,2048);
+    let f = mixed_pair(z,b,fall,8192,16384);
+    mixed_pair(f,b,both,4096,32768)
+}
+
+spec fn mixed_state(l:Seq<ReplayWord>) -> u64 {
+    mixed_bits(l[0].value,l[2].value,l[10].value,l[11].value,l[12].value)
+}
+
+#[verifier::spinoff_prover]
+proof fn mixed_union(s:u64,b:u64,zero:u64,fall:u64,both:u64,n:u64)
+    ensures ({
+        let d = n.wrapping_sub(b);
+        let retained = n & d;
+        let t = mixed_bits(s,b,zero,fall,both);
+        mixed_bits(s,b,zero & (n | d),fall | (n ^ retained),both | retained)
+            == t | (used_bits(0,n,b,d,8) & 0xf900u64)
+    }),
+{
+    let d = n.wrapping_sub(b);
+    let r = n & d;
+    let v = mixed_bits(0,b,n | d,n ^ r,r);
+    assert(v == used_bits(0,n,b,d,8) & 0xf900u64) by(bit_vector)
+        requires v == mixed_bits(0,b,n | d,n ^ r,r),r == n & d;
+    assert(mixed_bits(s,b,zero & (n | d),fall | (n ^ r),both | r)
+        == mixed_bits(s,b,zero,fall,both) | v) by(bit_vector)
+        requires v == mixed_bits(0,b,n | d,n ^ r,r);
+}
+
+proof fn mixed_trial(l:Seq<ReplayWord>,m:Seq<ReplayWord>,k:u64,slot:u64)
+    requires 1 <= k < 64,8 <= slot < 16,l.len() == 13,m.len() == 13,
+        ({
+            let b = l[2].value;
+            let n = crate::division_proof::trial_word(l[1].value,b,k);
+            let d = n.wrapping_sub(b);
+            &&& b > 0 && m[0] == l[0] && m[2] == l[2]
+            &&& m[10].value == l[10].value & (n | d)
+            &&& m[11].value == l[11].value | (n ^ (n & d))
+            &&& m[12].value == l[12].value | (n & d)
+        }),
+    ensures slot_set(mixed_state(m),slot) == (slot_set(mixed_state(l),slot)
+        || (slot != 9 && slot != 10 && trial_seen(l[1].value,l[2].value,k,slot))),
+{
+    let a = l[1].value;
+    let b = l[2].value;
+    let n = crate::division_proof::trial_word(a,b,k);
+    let p = a >> k;
+    let t = mixed_state(l);
+    let x = used_bits(0,n,b,n.wrapping_sub(b),8);
+    mixed_union(l[0].value,b,l[10].value,l[11].value,l[12].value,n);
+    assert(mixed_state(m) == t | (x & 0xf900u64));
+    assert(p >> 0 == p && !slot_set(0,slot)) by(bit_vector);
+    clock_final_exact(0,p,b,true,slot);
+    assert(slot_set(x,slot) == trial_seen(a,b,k,slot));
+    assert(slot_set(t | (x & 0xf900u64),slot) == (slot_set(t,slot)
+        || (slot != 9 && slot != 10 && slot_set(x,slot)))) by(bit_vector) requires 8 <= slot < 16;
+}
+
+spec fn mixed_preserved(l:Seq<ReplayWord>,m:Seq<ReplayWord>) -> bool {
+    &&& m.len() == 13 && m[0] == l[0] && m[1] == l[1] && m[2] == l[2]
+    &&& m[4] == l[4] && m[5] == l[5] && m[6] == l[6]
 }
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
