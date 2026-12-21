@@ -15358,6 +15358,295 @@ pub fn check_final_scan(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
         && matches!(c[131].kind,End(Some(46))) && matches!(c[132].kind,Loop)
 }
 
+const TRIAL_START: [Kind;46] = {
+    use Kind::{Local as L,Op,Call,If,End};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(2)),L(Push(4)),Op(11),L(Set(10)),L(Get(10)),Call(0),If(42),
+        L(Push(20224)),L(Set(8)),
+        L(Push(18)),L(Get(2)),Op(11),If(16),L(Push(24320)),L(Set(8)),End(None),
+        L(Push(21)),L(Get(2)),Op(11),If(23),L(Push(57088)),L(Set(8)),End(None),
+        L(Get(2)),L(Push(4)),Op(10),If(41),
+        L(Get(1)),L(Push(9223372036854775809)),Op(10),
+        L(Get(0)),L(Get(1)),Op(1),L(Push(4611686018427387905)),Op(10),Op(7),If(40),
+        L(Push(18176)),L(Set(8)),End(None),End(None),End(None),
+        L(Get(0)),L(Set(3)),L(Get(1)),L(Set(4)),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn trial_start_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    let f = fs[id as int];
+    &&& neg < id < fs.len() && neg_code(fs,neg)
+    &&& f.args == 3 && f.slots == 14 && f.code@.len() > 46
+    &&& f.code@[46].kind == Kind::Loop
+    &&& forall |p:int| 0 <= p < 46 ==> (#[trigger] f.code@[p]).kind ==
+        (if p == 5 { Kind::Call(neg) } else { TRIAL_START@[p] })
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> trial_start_code(fs@,id,neg),
+))]
+pub fn check_trial_start(fs:&[Function],id:usize,neg:usize) -> bool {
+    if neg >= id || id >= fs.len() || !check_neg_call(fs,neg) { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    if f.args != 3 || f.slots != 14 || c.len() <= 46 || !matches!(c[46].kind,Kind::Loop) {
+        return false;
+    }
+    let mut p = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant p <= 46, c.len() > 46, c@ == fs@[id as int].code@,
+            forall |i:int| 0 <= i < p ==> (#[trigger] c@[i]).kind ==
+                (if i == 5 { Kind::Call(neg) } else { TRIAL_START@[i] }),
+        decreases 46-p,
+    ))]
+    while p < 46 {
+        let op = if p == 5 { Kind::Call(neg) } else { TRIAL_START[p] };
+        if !same_div_op(c[p].kind,op) { return false; }
+        p += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn trial_start_exception(x:u64,y:u64) -> bool {
+    y == 9223372036854775809 && x.wrapping_sub(y) == 4611686018427387905
+}
+
+pub open spec fn trial_start_mask(x:u64,y:u64,count:u64) -> u64 {
+    if count < 4 { 0 }
+    else if count == 4 && trial_start_exception(x,y) { 18176 }
+    else if count > 21 { 57088 }
+    else if count > 18 { 24320 }
+    else { 20224 }
+}
+
+/// From the entered frame to the first Loop, excluding the caller's argument charge.
+pub open spec fn trial_start_cost(x:u64,y:u64,count:u64) -> int {
+    if count < 4 { 20 }
+    else if count == 4 { if trial_start_exception(x,y) { 67 } else { 65 } }
+    else if count > 21 { 47 }
+    else if count > 18 { 45 }
+    else { 43 }
+}
+
+impl SumPart {
+    proof fn trial_start_op(self,fs:Seq<Function>,id:usize,neg:usize,p:int)
+        requires trial_start_code(fs,id,neg),0 <= p < 46,p != 5,
+            self.edge(fs,id,p),self.at[p].active.vm.frame.pc == p,
+        ensures self.executed(fs,id,p,TRIAL_START@[p]),
+    {
+        assert(fs[id as int].code@[p].kind == TRIAL_START@[p]);
+        self.execute(fs,id,p,TRIAL_START@[p]);
+    }
+
+    spec fn trial_start_taken(self,p:int) -> bool {
+        self.at[p].active.vm.stack.last().value != 0
+    }
+
+    spec fn trial_start_if(self,fs:Seq<Function>,id:usize,p:int,skip:int) -> bool {
+        string_dispatch(fs,id,self.at[p],self.at[if self.trial_start_taken(p) {p+1} else {skip}])
+    }
+
+    spec fn trial_start_write(self,fs:Seq<Function>,id:usize,p:int) -> bool {
+        &&& p+3 < self.at.len()
+        &&& self.steps(fs,id,p,p+2)
+        &&& string_dispatch(fs,id,self.at[p+2],self.at[p+3])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn trial_start_store(self,fs:Seq<Function>,id:usize,neg:usize,p:int,val:u64)
+        requires trial_start_code(fs,id,neg),self.trial_start_write(fs,id,p),
+            (p == 13 && val == 24320) || (p == 20 && val == 57088) || (p == 37 && val == 18176),
+            self.at[p].active.vm.frame.pc == p,self.at[p].active.slots.len() == 14,
+        ensures ({
+            let a = self.at[p];
+            let b = self.at[p+3];
+            &&& sum_frame(a,b,p+3,2) && a.heaps == b.heaps
+            &&& b.active.slots == a.active.slots.update(8,arg(val))
+        }),
+    {
+        self.trial_start_op(fs,id,neg,p);
+        self.trial_start_op(fs,id,neg,p+1);
+        assert(TRIAL_START@[p] == Kind::Local(Local::Push(val)));
+        assert(TRIAL_START@[p+1] == Kind::Local(Local::Set(8)));
+        assert(fs[id as int].code@[p+2].kind == Kind::End(None));
+        assert(ext_equal(self.at[p+2].active.vm.stack,self.at[p].active.vm.stack));
+    }
+
+    spec fn trial_start_threshold(self,fs:Seq<Function>,id:usize,p:int) -> bool {
+        &&& self.steps(fs,id,p,p+3)
+        &&& self.trial_start_if(fs,id,p+3,p+7)
+        &&& self.trial_start_taken(p+3) ==> self.trial_start_write(fs,id,p+4)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn trial_start_limit(self,fs:Seq<Function>,id:usize,neg:usize,p:int,limit:u64,val:u64)
+        requires trial_start_code(fs,id,neg),self.trial_start_threshold(fs,id,p),
+            (p == 9 && limit == 18 && val == 24320) || (p == 16 && limit == 21 && val == 57088),
+            self.at[p].active.vm.frame.pc == p,self.at[p].active.slots.len() == 14,
+        ensures ({
+            let a = self.at[p];
+            let b = self.at[p+7];
+            let take = a.active.slots[2].value > limit;
+            &&& sum_frame(a,b,p+7,if take {9} else {7}) && a.heaps == b.heaps
+            &&& b.active.slots == if take { a.active.slots.update(8,arg(val)) } else { a.active.slots }
+        }),
+    {
+        self.trial_start_op(fs,id,neg,p);
+        self.trial_start_op(fs,id,neg,p+1);
+        self.trial_start_op(fs,id,neg,p+2);
+        assert(TRIAL_START@[p] == Kind::Local(Local::Push(limit)));
+        assert(TRIAL_START@[p+1] == Kind::Local(Local::Get(2)));
+        assert(TRIAL_START@[p+2] == Kind::Op(11));
+        assert(fs[id as int].code@[p+3].kind == Kind::If((p+7) as usize));
+        assert(ext_equal(self.at[p+3].active.vm.stack.drop_last(),self.at[p].active.vm.stack));
+        if self.trial_start_taken(p+3) {
+            self.trial_start_store(fs,id,neg,p+4,val);
+        }
+    }
+
+    spec fn trial_start_four(self,fs:Seq<Function>,id:usize) -> bool {
+        &&& self.at.len() > 41
+        &&& self.steps(fs,id,27,36) && self.trial_start_if(fs,id,36,40)
+        &&& self.trial_start_taken(36) ==> self.trial_start_write(fs,id,37)
+        &&& string_dispatch(fs,id,self.at[40],self.at[41])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn trial_start_special(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires trial_start_code(fs,id,neg),self.trial_start_four(fs,id),
+            self.at[27].active.vm.frame.pc == 27,self.at[27].active.slots.len() == 14,
+        ensures ({
+            let a = self.at[27];
+            let b = self.at[41];
+            let take = trial_start_exception(a.active.slots[0].value,a.active.slots[1].value);
+            &&& sum_frame(a,b,41,if take {24} else {22}) && a.heaps == b.heaps
+            &&& b.active.slots == if take { a.active.slots.update(8,arg(18176)) } else { a.active.slots }
+        }),
+    {
+        let t = self.at;
+        let s = t[27].active.vm.stack;
+        let x = t[27].active.slots[0].value;
+        let y = t[27].active.slots[1].value;
+        self.trial_start_op(fs,id,neg,27);
+        self.trial_start_op(fs,id,neg,28);
+        self.trial_start_op(fs,id,neg,29);
+        assert(ext_equal(t[30].active.vm.stack.drop_last(),s));
+        self.trial_start_op(fs,id,neg,30);
+        self.trial_start_op(fs,id,neg,31);
+        self.trial_start_op(fs,id,neg,32);
+        assert(t[33].active.vm.stack.last().value == x.wrapping_sub(y));
+        self.trial_start_op(fs,id,neg,33);
+        self.trial_start_op(fs,id,neg,34);
+        self.trial_start_op(fs,id,neg,35);
+        assert(ext_equal(t[36].active.vm.stack.drop_last(),s));
+        let i = t[30].active.vm.stack.last().value;
+        let j = t[35].active.vm.stack.last().value;
+        assert(i <= 1 && j <= 1);
+        assert((i & j != 0) == (i != 0 && j != 0)) by (bit_vector)
+            requires i <= 1, j <= 1;
+        assert(fs[id as int].code@[36].kind == Kind::If(40));
+        assert(fs[id as int].code@[40].kind == Kind::End(None));
+        assert(self.trial_start_taken(36) == trial_start_exception(x,y));
+        if self.trial_start_taken(36) {
+            self.trial_start_store(fs,id,neg,37,18176);
+        }
+    }
+}
+
+pub struct TrialStart {
+    pub code: SumPart,
+    pub negation: NegCall,
+}
+
+impl TrialStart {
+    pub open spec fn start(self) -> RowPoint { self.code.at[0] }
+    pub open spec fn end(self) -> RowPoint { self.code.at[46] }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        &&& c.steps(fs,id,0,5)
+        &&& self.negation.caller == c.at[5] && self.negation.next == c.at[6]
+        &&& self.negation.steps(fs,neg) && c.trial_start_if(fs,id,6,42)
+        &&& c.trial_start_taken(6) ==> {
+            &&& c.steps(fs,id,7,9)
+            &&& c.trial_start_threshold(fs,id,9) && c.trial_start_threshold(fs,id,16)
+            &&& c.steps(fs,id,23,26) && c.trial_start_if(fs,id,26,41)
+            &&& c.trial_start_taken(26) ==> c.trial_start_four(fs,id)
+            &&& string_dispatch(fs,id,c.at[41],c.at[42])
+        }
+        &&& c.steps(fs,id,42,46)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn advance(self,fs:Seq<Function>,id:usize,neg:usize,caller:RowPoint)
+        requires trial_start_code(fs,id,neg),self.steps(fs,id,neg),caller.call(fs,self.start()),
+        ensures ({
+            let a = self.start();
+            let b = self.end();
+            let l = a.active.slots;
+            let r = b.active.slots;
+            let x = l[0].value;
+            let y = l[1].value;
+            let count = l[2].value;
+            &&& a.active.id == id && a.active.vm.frame.pc == 0 && a.active.vm.fuel+3 == caller.active.vm.fuel
+            &&& l.len() == 14 && forall |i:int| 3 <= i < 14 ==> (#[trigger] l[i]) == arg(0)
+            &&& sum_frame(a,b,46,trial_start_cost(x,y,count)) && b.heaps == a.heaps
+            &&& r == l.update(3,l[0]).update(4,l[1]).update(8,r[8]).update(10,r[10])
+            &&& r[8].value == trial_start_mask(x,y,count) && r[10].value == (count < 4) as u64
+        }),
+    {
+        reveal(TrialStart::steps);
+        let c = self.code;
+        let t = c.at;
+        let l = t[0].active.slots;
+        let s = t[0].active.vm.stack;
+        c.trial_start_op(fs,id,neg,0);
+        let count = l[2].value;
+        c.trial_start_op(fs,id,neg,1);
+        c.trial_start_op(fs,id,neg,2);
+        c.trial_start_op(fs,id,neg,3);
+        c.trial_start_op(fs,id,neg,4);
+        assert(ext_equal(t[5].active.vm.stack.drop_last(),s));
+        self.negation.advance(fs,neg);
+        assert(ext_equal(t[6].active.vm.stack.drop_last(),s));
+        assert(fs[id as int].code@[6].kind == Kind::If(42));
+        assert(c.trial_start_taken(6) == (count >= 4));
+        assert(l[8] == arg(0));
+        if count >= 4 {
+            c.trial_start_op(fs,id,neg,7);
+            c.trial_start_op(fs,id,neg,8);
+            assert(ext_equal(t[9].active.vm.stack,s));
+            c.trial_start_limit(fs,id,neg,9,18,24320);
+            c.trial_start_limit(fs,id,neg,16,21,57088);
+            c.trial_start_op(fs,id,neg,23);
+            c.trial_start_op(fs,id,neg,24);
+            c.trial_start_op(fs,id,neg,25);
+            assert(ext_equal(t[26].active.vm.stack.drop_last(),s));
+            assert(fs[id as int].code@[26].kind == Kind::If(41));
+            assert(c.trial_start_taken(26) == (count == 4));
+            if count == 4 { c.trial_start_special(fs,id,neg); }
+            assert(fs[id as int].code@[41].kind == Kind::End(None));
+        }
+        c.trial_start_op(fs,id,neg,42);
+        c.trial_start_op(fs,id,neg,43);
+        c.trial_start_op(fs,id,neg,44);
+        c.trial_start_op(fs,id,neg,45);
+        assert(ext_equal(t[46].active.vm.stack,s));
+        let r = t[46].active.slots;
+        assert(r[8].value == trial_start_mask(l[0].value,l[1].value,count));
+        assert(sum_frame(t[0],t[46],46,trial_start_cost(l[0].value,l[1].value,count)));
+        assert(ext_equal(r,l.update(3,l[0]).update(4,l[1]).update(8,r[8]).update(10,r[10])));
+    }
+}
+}
+
 const CLOCK_SELECT: [Kind;46] = {
     use Kind::{Local as L,Op,If,Else,Call,End};
     use Local::{Get,Set,Push};
@@ -15523,6 +15812,7 @@ impl ClockSelect {
             &&& r == l.update(8,r[8]) && r[8].value == self.trial_mask()
             &&& l[11].value < 28 ==> t[0] == l[0] && t[1] == l[1] && t[2] == l[11]
                 && self.trial_cost() == 14 + self.entered.active.vm.fuel - self.exit.active.vm.fuel
+                && self.code.at[54].call(fs,self.entered)
         }),
     {
         reveal(ClockSelect::trial_steps);
@@ -16417,6 +16707,78 @@ impl FinalScan {
             &&& r.steps(fs,id,used)
             &&& r.tail_steps(fs,id,to,full)
         }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn from_entry(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
+        prefix:TrialStart,caller:RowPoint)
+        requires trial_start_code(fs,id,neg), prefix.steps(fs,id,neg), caller.call(fs,prefix.start()),
+            final_scan_code(fs,id,neg,used), self.steps(fs,id,neg,used), self.start() == prefix.end(),
+        ensures ({
+            let a = prefix.start();
+            let b = self.exit;
+            let l = a.active.slots;
+            let m = b.active.slots;
+            let v = a.active.vm;
+            let w = b.active.vm;
+            let x = l[0].value;
+            let y = l[1].value;
+            let count = l[2].value;
+            let r = last_trials(x,y,trial_start_mask(x,y,count),count < 4);
+            &&& a.active.id == id && v.frame.pc == 0 && l.len() == 14
+            &&& b.active.id == id && b.heaps == a.heaps && b.callers == a.callers
+            &&& w.frame.base == v.frame.base && w.frame.depth == v.frame.depth
+            &&& w.fuel + trial_start_cost(x,y,count) + r.1 == v.fuel
+            &&& m.len() == 14 && m[0] == l[0] && m[1] == l[1] && m[2] == l[2]
+            &&& m[8].value == r.0 && m[9].value == 0 && m[10].value == (count < 4) as u64
+            &&& self.returns == r.2
+            &&& if self.returns {
+                w.frame.pc == 121 && w.stack == v.stack.push(m[8]) && r.0 == 65280
+            } else {
+                w.frame.pc == 132 && w.stack == v.stack && m[4].value == 0
+            }
+        }),
+    {
+        prefix.advance(fs,id,neg,caller);
+        let l = prefix.start().active.slots;
+        let m = self.start().active.slots;
+        assert(self.visits.len() > 0);
+        assert(l[9] == arg(0));
+        assert(m[3] == l[0] && m[4] == l[1] && m[9] == l[9]);
+        self.suffix(fs,id,neg,used,0);
+    }
+
+    // A completed mask discharges the caller's result and charge directly.
+    // Otherwise this witness ends at the next loop, before the remaining trials.
+    #[verifier::spinoff_prover]
+    pub proof fn selected(self,fs:Seq<Function>,board:usize,id:usize,guard:usize,
+        neg:usize,used:usize,prefix:TrialStart,select:ClockSelect)
+        requires select_clock_code(fs,board,id,guard,neg), select.trial_steps(fs,board,id),
+            select.start().active.vm.frame.pc == 47, select.start().active.slots.len() == 15,
+            select.start().active.slots[11].value < 28, select.entered == prefix.start(),
+            trial_start_code(fs,id,neg), prefix.steps(fs,id,neg),
+            final_scan_code(fs,id,neg,used), self.steps(fs,id,neg,used), self.start() == prefix.end(),
+            self.returns ==> self.exit == select.exit,
+        ensures ({
+            let l = select.start().active.slots;
+            let x = l[0].value;
+            let y = l[1].value;
+            let count = l[11].value;
+            let r = last_trials(x,y,trial_start_mask(x,y,count),count < 4);
+            let cost = 14 + trial_start_cost(x,y,count) + r.1;
+            &&& self.returns == r.2
+            &&& if r.2 {
+                select.trial_mask() == 65280 && select.trial_cost() == cost
+            } else {
+                let t = self.exit.active;
+                &&& t.vm.frame.pc == 132 && t.slots[0] == l[0] && t.slots[1] == l[1]
+                &&& t.slots[8].value == r.0 && t.slots[9].value == 0
+                &&& select.trial_cost() == cost + t.vm.fuel - select.exit.active.vm.fuel
+            }
+        }),
+    {
+        select.trials(fs,board,id,guard,neg);
+        self.from_entry(fs,id,neg,used,prefix,select.code.at[54]);
     }
 
     pub open spec fn outcome(self,i:int) -> bool {

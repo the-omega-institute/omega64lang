@@ -1334,10 +1334,19 @@ mod call_regressions {
         let trial=front_id(&fs,"fn clock_trials ");
         let used=front_id(&fs,"fn div_used ");
         let neg=front_id(&fs,"fn not ");
-        let checked=|fs:&[Function]| omega64lang_core::front_guard::check_final_scan(fs,trial,neg,used);
+        let checked=|fs:&[Function]| omega64lang_core::front_guard::check_final_scan(fs,trial,neg,used)
+            && omega64lang_core::front_guard::check_trial_start(fs,trial,neg);
         assert!(checked(&fs),"{:?}",&fs[trial].code[116..133]);
-        let run=|fs:&[Function],x:u64,y:u64,count:u64,initial:u64| {
-            let (mut a,mut b,mut sel,mut ticks)=(x,y,initial,0);
+        let run=|fs:&[Function],x:u64,y:u64,count:u64| {
+            let (mut sel,mut ticks)=match count {
+                0..=3 => (0,20),
+                4 if (x,y)==(13835058055282163714,9223372036854775809) => (0x4700,67),
+                4 => (0x4f00,65),
+                5..=18 => (0x4f00,43),
+                19..=21 => (0x5f00,45),
+                _ => (0xdf00,47),
+            };
+            let (mut a,mut b)=(x,y);
             loop {
                 ticks+=10;
                 if b==0 {break;}
@@ -1350,11 +1359,11 @@ mod call_regressions {
             }
             let mut vm=interpreter(fs,ticks);
             let mut slots=[Word::default();64];
-            for (j,v) in [(0,x),(1,y),(2,count),(3,x),(4,y),(8,initial),(10,u64::from(count<4))] {
+            for (j,v) in [(0,x),(1,y),(2,count)] {
                 slots[j]=literal(v);
             }
             let mut stack=vec![literal(42)];
-            let res=vm.function(trial,&mut slots,ReplayFrame{pc:46,depth:2,base:1},&mut stack);
+            let res=vm.function(trial,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack);
             if b==0 {
                 let pos=fs[trial].code[132].pos;
                 let err=res.unwrap_err();
@@ -1376,12 +1385,19 @@ mod call_regressions {
             for y in 1..64 {
                 let (mut a,mut b,mut count)=(x,y,0);
                 while b!=0 { (a,b)=(b,a%b);count+=1; }
-                early+=usize::from(run(&fs,x,y,count,if count<4 {0} else {0x4f00}));
+                early+=usize::from(run(&fs,x,y,count));
             }
         }
         assert!(early>0 && early<64*63);
-        assert!(!run(&fs,13835058055282163714,9223372036854775809,4,0x4700));
-        for (pc,kind) in [(117,Kind::Local(Local::Push(0x7f00))),
+        assert!(!run(&fs,13835058055282163714,9223372036854775809,4));
+        let (mut x,mut y)=(1,1);
+        for count in 1..28 {
+            run(&fs,x,y,count);
+            (x,y)=(y,x+y);
+        }
+        for (pc,kind) in [(9,Kind::Local(Local::Push(17))),
+            (16,Kind::Local(Local::Push(20))),(37,Kind::Local(Local::Push(0x4f00))),
+            (117,Kind::Local(Local::Push(0x7f00))),
             (129,Kind::Local(Local::Get(3))),(131,Kind::End(Some(132)))] {
             let old=std::mem::replace(&mut fs[trial].code[pc].kind,kind);
             assert!(!checked(&fs));
