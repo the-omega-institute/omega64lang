@@ -1226,6 +1226,96 @@ mod call_regressions {
     }
 
     #[test]
+    fn clock_count_appends_all_columns_before_the_board() {
+        use omega64lang_core::control::Local;
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let clock = front_id(&fs,"fn clock_board ");
+        let reader = front_id(&fs,"fn sum_digits ");
+        let board = front_id(&fs,"fn div_board ");
+        let checked = |fs:&[Function]| omega64lang_core::front_guard::check_clock_sum(fs,clock,reader,board);
+        assert!(checked(&fs));
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let want = |count:u64| {
+            let mut text = String::from("G");
+            let mut carry = 0;
+            for i in 0..64 {
+                let a = ((count-1)>>i)&1;
+                let b = u64::from(i==0);
+                let flag = if (count>>i)&1 == 0 { "ok bad" } else { "bad ok" };
+                text.push_str(&format!(" ( sum{a}{b}{carry} {flag} )"));
+                carry = (a+b+carry)/2;
+            }
+            text.into_bytes()
+        };
+        let run = |fs:&[Function],count:u64,budget:usize,full:Option<(u64,u64)>| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let goal = vm.allocate(b"G").unwrap();
+            let sound = vm.allocate(b"S").unwrap();
+            let sums = vm.allocate(&[]).unwrap();
+            let pairs = vm.allocate(&[]).unwrap();
+            let flags = vm.allocate(&[]).unwrap();
+            for name in ["fn sel_column_tables ", "fn sel_logic_tables ", "fn extra_tables "] {
+                let mut stack = vec![sums,pairs,flags];
+                vm.call(parent,front_id(fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            }
+            let nodes = vm.allocate(&[]).unwrap();
+            let mut stack = vec![literal(42)];
+            let start = vm.stats.ticks;
+            vm.fuel = budget;
+            let result = if let Some((x,y)) = full {
+                stack.extend([literal(x),literal(y),goal,sound,sums,pairs,literal(count),nodes]);
+                vm.call(parent,clock,ROOT_FRAME,&mut stack,|e| e)
+            } else {
+                let mut slots = [Word::default();64];
+                slots[2..6].copy_from_slice(&[goal,sound,sums,pairs]);
+                slots[8] = literal(1);
+                slots[11] = literal(count);
+                vm.function(clock,&mut slots,ReplayFrame{pc:97,depth:2,base:1},&mut stack)
+            };
+            if result.is_ok() { assert_eq!(stack,[literal(42),literal(0)]); }
+            (vm.bytes(goal.value).unwrap(),vm.bytes(sound.value).unwrap(),vm.stats.ticks-start,result)
+        };
+        let mut x = 1u64;
+        let mut y = 1u64;
+        for n in 1..=92 {
+            let (text,sound,_,result) = run(&fs,n,TICK_LIMIT,Some((x,y)));
+            result.unwrap();
+            assert_eq!(text,want(n));
+            assert!(sound.len()>1);
+            if n < 92 { (x,y) = (y,x+y); }
+        }
+        for (a,b,n,why) in [(1,0,0,"zero divisor"),(1,1,2,"tick count")] {
+            let (text,sound,_,result) = run(&fs,n,TICK_LIMIT,Some((a,b)));
+            assert!(result.unwrap_err().contains(why));
+            assert_eq!((text,sound),(b"G".to_vec(),b"S".to_vec()));
+        }
+        let check = |budget:usize,pc:usize,len:usize| {
+            let (text,sound,ticks,result) = run(&fs,92,budget,None);
+            let pos = fs[clock].code[pc].pos;
+            assert!(result.unwrap_err().contains(&format!("source byte {pos}: tick limit exceeded")));
+            assert_eq!(ticks,budget);
+            assert_eq!(text,&want(92)[..len]);
+            assert_eq!(sound,b"S");
+        };
+        check(369,117,1+8*18);
+        check(370,118,1+64*18);
+        let (good,sound,ticks,result) = run(&fs,92,TICK_LIMIT,None);
+        result.unwrap();
+        assert_eq!(good,want(92));
+        for (pc,op) in [(103,Local::Get(11)),(108,Local::Get(10)),(115,Local::Push(111))] {
+            let save = fs[clock].code[pc].kind;
+            fs[clock].code[pc].kind = Kind::Local(op);
+            assert!(!checked(&fs));
+            let (wrong,proof,cost,result) = run(&fs,92,TICK_LIMIT,None);
+            result.unwrap();
+            assert_eq!((cost,&proof),(ticks,&sound));
+            assert_ne!(wrong,good);
+            fs[clock].code[pc].kind = save;
+        }
+    }
+
+    #[test]
     fn division_board_uses_real_tables_and_the_sound_destination() {
         use omega64lang_core::{control::Local, front_guard::*};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();

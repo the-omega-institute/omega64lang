@@ -13707,6 +13707,145 @@ impl ColumnCall {
     }
 }
 
+}
+
+const CLOCK_SUM: [Kind;14] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Push,Set};
+    [L(Get(11)),L(Push(1)),Op(1),L(Set(10)),L(Get(2)),L(Get(4)),L(Get(10)),
+     L(Push(1)),L(Get(10)),L(Push(1)),Op(9),L(Get(11)),Op(9),L(Push(8))]
+};
+
+const CLOCK_PAD: [Kind;9] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Push};
+    [Op(22),L(Get(2)),L(Get(4)),L(Push(112)),Op(14),Op(17),L(Get(3)),L(Get(8)),L(Get(5))]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn clock_sum_code(fs:Seq<Function>,id:usize,reader:usize,board:usize) -> bool {
+    let f = fs[id as int];
+    let c = f.code@;
+    &&& id < fs.len() && f.args == 8 && f.slots == 15 && c.len() == 123
+    &&& forall |i:int| 97 <= i < 111 ==> (#[trigger] c[i]).kind == CLOCK_SUM@[i-97]
+    &&& c[111].kind == Kind::Call(reader)
+    &&& forall |i:int| 112 <= i < 121 ==> (#[trigger] c[i]).kind == CLOCK_PAD@[i-112]
+    &&& c[121].kind == Kind::Call(board) && c[122].kind == Kind::Finish
+    &&& digit_code(fs,reader) && board_edges_code(fs,board) && board_body_code(fs,board)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> clock_sum_code(fs@,id,reader,board),
+))]
+pub fn check_clock_sum(fs:&[Function],id:usize,reader:usize,board:usize) -> bool {
+    if id >= fs.len() || !check_digit_code(fs,reader)
+        || !check_board_edges(fs,board) || !check_board_body(fs,board) { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    if f.args != 8 || f.slots != 15 || c.len() != 123 { return false; }
+    let mut p = 97usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 97 <= p <= 111, c.len() == 123, c@ == fs@[id as int].code@,
+            forall |i:int| 97 <= i < p ==> (#[trigger] c@[i]).kind == CLOCK_SUM@[i-97],
+        decreases 111-p,
+    ))]
+    while p < 111 {
+        if !same_div_op(c[p].kind,CLOCK_SUM[p-97]) { return false; }
+        p += 1;
+    }
+    p = 112;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 112 <= p <= 121, c.len() == 123, c@ == fs@[id as int].code@,
+            forall |i:int| 112 <= i < p ==> (#[trigger] c@[i]).kind == CLOCK_PAD@[i-112],
+        decreases 121-p,
+    ))]
+    while p < 121 {
+        if !same_div_op(c[p].kind,CLOCK_PAD[p-112]) { return false; }
+        p += 1;
+    }
+    matches!(c[111].kind,Kind::Call(k) if k == reader)
+        && matches!(c[121].kind,Kind::Call(k) if k == board) && matches!(c[122].kind,Kind::Finish)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The suffix starts after the increment selector has been saved.
+/// The low byte is computed and the other 56 columns come from sums[112].
+pub struct ClockColumns {
+    pub code: SumPart,
+    pub digits: SumDigitCall,
+    pub board: BoardLoop,
+    pub next: RowPoint,
+}
+
+impl ClockColumns {
+    pub open spec fn start(self) -> RowPoint { self.code.at[97] }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,reader:usize,board:usize) -> bool {
+        let x = self.code;
+        &&& x.steps(fs,id,97,111) && self.digits.caller == x.at[111]
+        &&& self.digits.steps(fs,reader) && self.digits.resumed == x.at[112]
+        &&& x.steps(fs,id,112,121) && x.at[121].call(fs,self.board.start)
+        &&& self.board.steps(fs,board) && self.board.end.next.resume(fs,self.next)
+    }
+
+    pub open spec fn entry(self,id:usize) -> bool {
+        let a = self.start();
+        &&& a.active.id == id && a.active.vm.frame.pc == 97 && a.active.slots.len() == 15
+        &&& a.active.vm.stack.len() == a.active.vm.frame.base
+        &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        &&& 1 <= a.active.slots[11].value < 256
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn prepare(self,fs:Seq<Function>,id:usize,reader:usize,board:usize)
+        requires clock_sum_code(fs,id,reader,board), self.steps(fs,id,reader,board), self.entry(id),
+        ensures self.digits.steps(fs,reader), ({
+            let a = self.start();
+            let l = a.active.slots;
+            let m = l[11].value;
+            let n = (m-1) as u64;
+            let b = self.digits.caller;
+            let s = a.active.vm.stack;
+            &&& b.active.id == id && b.active.vm.frame.pc == 111 && b.active.vm.fuel+23 == a.active.vm.fuel
+            &&& a.heaps == b.heaps && a.callers == b.callers
+            &&& b.active.vm.frame.base == a.active.vm.frame.base && b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.slots == l.update(10,b.active.slots[10]) && b.active.slots[10].value == n
+            &&& self.digits.arguments(l[2].value,l[4].value,n,1,n ^ 1u64 ^ m,4)
+            &&& b.active.vm.stack.len() == s.len()+6 && b.active.vm.stack.take(s.len() as int) == s
+        }),
+    {
+        reveal(ClockColumns::steps);
+        let x = self.code;
+        x.execute(fs,id,97,CLOCK_SUM@[0]);
+        x.execute(fs,id,98,CLOCK_SUM@[1]);
+        x.execute(fs,id,99,CLOCK_SUM@[2]);
+        x.execute(fs,id,100,CLOCK_SUM@[3]);
+        x.execute(fs,id,101,CLOCK_SUM@[4]);
+        x.execute(fs,id,102,CLOCK_SUM@[5]);
+        x.execute(fs,id,103,CLOCK_SUM@[6]);
+        x.execute(fs,id,104,CLOCK_SUM@[7]);
+        x.execute(fs,id,105,CLOCK_SUM@[8]);
+        x.execute(fs,id,106,CLOCK_SUM@[9]);
+        x.execute(fs,id,107,CLOCK_SUM@[10]);
+        x.execute(fs,id,108,CLOCK_SUM@[11]);
+        x.execute(fs,id,109,CLOCK_SUM@[12]);
+        x.execute(fs,id,110,CLOCK_SUM@[13]);
+        let l = self.start().active.slots;
+        let s = self.start().active.vm.stack;
+        let v = self.digits.caller.active.vm.stack;
+        assert(x.at[101].active.slots[10].value == l[11].value-1);
+        assert(ext_equal(v.take(s.len() as int),s));
+        assert(v[s.len() as int] == l[2] && v[s.len()+1] == l[4]);
+        assert(v[s.len()+2].value == l[11].value-1 && v[s.len()+3] == arg(1));
+        assert(v[s.len()+4].value == x.at[101].active.slots[10].value ^ 1u64 ^ l[11].value);
+        assert(v[s.len()+5] == arg(8));
+    }
+}
+
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
 pub struct FieldSpace {
     pub call: RowPoint,
