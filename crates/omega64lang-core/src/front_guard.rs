@@ -17991,7 +17991,7 @@ impl ProperScan {
 }
 
 impl FinalScan {
-    // Only the two long-chain presets still need separate witnesses.
+    // The two long-chain presets use independently checked meter tables.
     // As in composed, the child calls require successful execution traces.
     #[verifier::spinoff_prover]
     pub proof fn exact_slot(self,fs:Seq<Function>,board:usize,id:usize,guard:usize,
@@ -17999,6 +17999,7 @@ impl FinalScan {
         scan:ProperScan,slot:u64)
         requires 8 <= slot < 16, select_clock_code(fs,board,id,guard,neg),select.trial_steps(fs,board,id),
             slot == 12 && select.start().active.slots[11].value >= 19 ==> low_checked(),
+            slot == 15 && select.start().active.slots[11].value >= 22 ==> top_checked(),
             select.start().active.vm.frame.pc == 47,select.start().active.slots.len() == 15,
             select.start().active.slots[11].value < 28,select.entered == prefix.start(),
             select.start().active.slots[11].value == crate::native_k5::divisions(
@@ -18024,9 +18025,7 @@ impl FinalScan {
             let l = select.start().active.slots;
             let x = l[0].value;
             let y = l[1].value;
-            let count = l[11].value;
-            slot_set(select.trial_mask(),slot) ==
-                (chain_seen(x,y,slot) || (count >= 22 && slot == 15))
+            slot_set(select.trial_mask(),slot) == chain_seen(x,y,slot)
         }),
     {
         self.composed(fs,board,id,guard,neg,used,slots,hard,prefix,select,scan);
@@ -19271,9 +19270,10 @@ proof fn eleven_exception(x:u64,y:u64)
 pub proof fn trial_preset_exact(x:u64,y:u64,count:u64,slot:u64)
     requires count == crate::native_k5::divisions(x,y),8 <= slot < 16,
         slot == 12 && count >= 19 ==> low_checked(),
+        slot == 15 && count >= 22 ==> top_checked(),
     ensures ({
         let set = slot_set(trial_start_mask(x,y,count),slot);
-        &&& (set || chain_seen(x,y,slot)) == (chain_seen(x,y,slot) || (count >= 22 && slot == 15))
+        &&& set ==> chain_seen(x,y,slot)
         &&& count >= 4 && slot == 11 ==> chain_seen(x,y,slot) == !trial_start_exception(x,y)
     }),
 {
@@ -19282,6 +19282,7 @@ pub proof fn trial_preset_exact(x:u64,y:u64,count:u64,slot:u64)
         low_certificate(t);
         assert(chain_seen(x,y,12));
     }
+    if slot == 15 && count >= 22 { preset_111(x,y); }
     let exc = trial_start_exception(x,y);
     let sel = trial_start_mask(x,y,count);
     assert(slot_set(sel,slot) == ((count >= 4 && (slot == 8 || slot == 9 || slot == 10
@@ -19982,6 +19983,486 @@ pub fn check_preset_100(t:&[Vec<(u128,u128)>]) -> bool {
         assert forall |v:u64,w:u64| #[trigger] low_all(t@,v,w) by {}
         assert(low_valid(t@));
         assert(low_checked());
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// Retain the leading eleven bits, padding a short word on the right.
+spec fn head11(a:u64,h:u64) -> u64 {
+    (a << 63u64.wrapping_sub(h)) >> 53u64
+}
+
+proof fn head11_range(a:u64,h:u64)
+    requires h < 64,a >> h == 1,
+    ensures 1024 <= head11(a,h) < 2048,
+        head11(a,h)*9007199254740992 <= high_scale(a,h) < (head11(a,h)+1)*9007199254740992,
+{
+    let k = 63u64.wrapping_sub(h);
+    let w = a << k;
+    assert(w >> k == a && w >> 63u64 == 1) by(bit_vector)
+        requires h < 64,a >> h == 1,k == 63u64.wrapping_sub(h),w == a << k;
+    assert(1024 <= w >> 53u64 < 2048) by(bit_vector) requires w >> 63u64 == 1;
+    high_range(a,h);
+    vstd::bits::lemma_u64_shl_is_mul(a,k);
+    vstd::bits::lemma_u64_shr_is_div(w,53);
+    reveal(vstd::arithmetic::power::pow);
+    assert(pow2(53) == 9007199254740992int) by(compute_only);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(w as int,9007199254740992);
+    vstd::arithmetic::div_mod::lemma_mod_bound(w as int,9007199254740992);
+}
+
+proof fn head11_column(a:u64,b:u64,ha:u64,hb:u64,k:u64)
+    requires hb <= ha < 64, a >> ha == 1,b >> hb == 1,!pair_seen(a,b,15),k < 11,
+    ensures ({
+        let n = head11(a,ha) >> k;
+        let y = head11(b,hb);
+        n & y & n.wrapping_sub(y) == 0
+    }),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let n = head11(a,ha) >> k;
+    let y = head11(b,hb);
+    let mask = n & y & n.wrapping_sub(y);
+    if mask == 0 { return; }
+    let j = eleven_high(mask);
+    head11_range(b,hb);
+    assert(j <= 10 && trial_column(n,y,j) == 15) by(bit_vector)
+        requires j < 64, (n & y & n.wrapping_sub(y)) >> j == 1, y < 2048;
+    let r = ha.wrapping_sub(hb).wrapping_add(k);
+    let w = a >> r;
+    let i = j.wrapping_add(hb).wrapping_sub(10);
+    assert(k <= hb && r <= ha && i <= hb) by(bit_vector)
+        requires hb <= ha < 64,k < 11,j <= 10,
+            r == ha.wrapping_sub(hb).wrapping_add(k),i == j.wrapping_add(hb).wrapping_sub(10),
+            n == head11(a,ha) >> k,y == head11(b,hb),trial_column(n,y,j) == 15;
+    assert((w >> 1) < b) by(bit_vector)
+        requires hb <= ha < 64,a >> ha == 1,b >> hb == 1, k <= hb,
+            w == a >> ha.wrapping_sub(hb).wrapping_add(k);
+    let h = (w >> 1) as int;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(h,b as int,0,h);
+    assert(((w >> 1) << 1) | (w & 1) == w) by(bit_vector);
+    assert(trial_word(a,b,r) == w);
+    if hb >= 10 {
+        let d = hb.wrapping_sub(10);
+        let q = ha.wrapping_sub(10);
+        assert(head11(a,ha) == a >> q && y == b >> d) by(bit_vector)
+            requires 10 <= hb <= ha < 64,a >> ha == 1,b >> hb == 1,
+                d == hb.wrapping_sub(10),q == ha.wrapping_sub(10),y == head11(b,hb);
+        assert(w >> d == a >> r.wrapping_add(d)) by(bit_vector)
+            requires w == a >> r,r <= 63,d <= 53;
+        assert(n == a >> q.wrapping_add(k)) by(bit_vector)
+            requires n == (a >> q) >> k,q <= 53,k <= 10;
+        assert(w >> d == n);
+        assert(trial_column(w,b,i) == 15) by(bit_vector)
+            requires d <= 53,j <= 10,i == j.wrapping_add(d),trial_column(w >> d,b >> d,j) == 15;
+    } else {
+        let d = 10u64.wrapping_sub(hb);
+        assert(n >> d == w && b << d == y) by(bit_vector)
+            requires hb < 10,hb <= ha < 64,k <= hb,a >> ha == 1,b >> hb == 1,
+                w == a >> ha.wrapping_sub(hb).wrapping_add(k),d == 10u64.wrapping_sub(hb),
+                n == head11(a,ha) >> k,y == head11(b,hb);
+        assert(trial_column(w,b,i) == 15) by(bit_vector)
+            requires d <= 10,j <= 10,i == j.wrapping_sub(d),
+                w == n >> d,trial_column(n,b << d,j) == 15;
+    }
+    assert(trial_column(trial_word(a,b,r),b,i) == 15);
+    assert(trial_seen(a,b,r,15));
+    assert(pair_seen(a,b,15));
+}
+
+// Index by the two normalized operands. Row n bounds the loss of
+// h(a)+h(b) over n+1 nonterminal divisions, where h is floor(log2).
+spec fn top_index(a:u64,b:u64) -> int {
+    (a-1024)*1024 + (b-1024)
+}
+
+spec fn top_clear(a:u64,b:u64,k:u64) -> bool {
+    let n = a >> k;
+    n & b & n.wrapping_sub(b) == 0
+}
+
+spec fn top_pair(a:u64,b:u64) -> bool {
+    1024 <= b <= a < 2048 && forall |k:u64| k < 11 ==> #[trigger] top_clear(a,b,k)
+}
+
+spec fn top_drop(a:u64,b:u64,c:u64,z:int) -> bool {
+    let m = ((a+1)*z-c-1)/b as int;
+    m >= z && a*z < m*(b+1)+c+1
+}
+
+spec fn top_cost(a:u64,b:u64,c:u64,d:u64) -> bool {
+    d <= 11 && forall |e:nat| e < d ==> !(#[trigger] top_drop(a,b,c,pow2(e) as int))
+}
+
+spec fn top_step(t:Seq<[u8;20]>,a:u64,b:u64,c:u64) -> bool {
+    let x = t[top_index(a,b)];
+    let y = t[top_index(b,c)];
+    exists |d:u64| #[trigger] top_cost(a,b,c,d) && forall |i:int| 1 <= i < 20 ==>
+        #[trigger] x[i] <= d + y[i-1]
+}
+
+spec fn top_ready(t:Seq<[u8;20]>,a:u64,b:u64) -> bool {
+    let x = t[top_index(a,b)];
+    0 < x[0] <= 11 && x[19] > 126 &&
+        forall |e:nat| e < x[0] ==> (a-b+1)*(#[trigger] pow2(e)) <= 1024
+}
+
+spec fn top_all(t:Seq<[u8;20]>,a:u64,b:u64) -> bool {
+    top_pair(a,b) ==> (top_ready(t,a,b) &&
+        forall |c:u64| top_pair(b,c) ==> #[trigger] top_step(t,a,b,c))
+}
+
+spec fn top_valid(t:Seq<[u8;20]>) -> bool {
+    t.len() == 1048576 && forall |a:u64,b:u64| #[trigger] top_all(t,a,b)
+}
+
+pub closed spec fn top_checked() -> bool {
+    exists |t:Seq<[u8;20]>| top_valid(t)
+}
+
+proof fn top_head(a:u64,b:u64,ha:u64,hb:u64)
+    requires hb <= ha < 64,a >> ha == 1,b >> hb == 1,0 < b <= a,!pair_seen(a,b,15),
+    ensures top_pair(head11(a,ha),head11(b,hb)),
+{
+    let x = head11(a,ha);
+    let y = head11(b,hb);
+    head11_range(a,ha);
+    head11_range(b,hb);
+    assert forall |k:u64| k < 11 implies #[trigger] top_clear(x,y,k) by {
+        head11_column(a,b,ha,hb,k);
+    }
+    assert(top_clear(x,y,0));
+    assert(x >> 0u64 == x) by(bit_vector);
+    assert(y <= x) by(bit_vector)
+        requires 1024 <= x < 2048,1024 <= y < 2048,x & y & x.wrapping_sub(y) == 0;
+}
+
+// A true quotient gives an admissible integer multiplier. The largest
+// multiplier allowed by the strict upper bound still clears the lower one.
+proof fn top_multiplier(x:u64,y:u64,w:u64,z:int,m:int,u:int,v:int,r:int)
+    requires 1024 <= y <= x < 2048,1024 <= w < 2048,0 < z <= m,
+        x*9007199254740992 <= u < (x+1)*9007199254740992,
+        y*9007199254740992 <= v < (y+1)*9007199254740992,
+        w*9007199254740992 <= r < (w+1)*9007199254740992,
+        z*u == m*v + r,
+    ensures top_drop(x,y,w,z),
+{
+    assert(m*y+w < (x+1)*z && x*z < m*(y+1)+w+1) by(nonlinear_arith)
+        requires 0 < z <= m,z*u == m*v+r,
+            x*9007199254740992 <= u < (x+1)*9007199254740992,
+            y*9007199254740992 <= v < (y+1)*9007199254740992,
+            w*9007199254740992 <= r < (w+1)*9007199254740992;
+    let l = (x+1)*z-w-1;
+    let p = l/y as int;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(l,y as int);
+    vstd::arithmetic::div_mod::lemma_mod_bound(l,y as int);
+    assert(p >= m && x*z < p*(y+1)+w+1) by(nonlinear_arith)
+        requires 0 < y,m*y <= l,l < p*y+y,x*z < m*(y+1)+w+1;
+}
+
+proof fn top_real(a:u64,b:u64,c:u64,ha:u64,hb:u64,hc:u64)
+    requires hc <= hb <= ha < 64,a >> ha == 1,b >> hb == 1,c >> hc == 1,
+        0 < c < b <= a, c == a%b,!pair_seen(a,b,15),
+    ensures top_drop(head11(a,ha),head11(b,hb),head11(c,hc),pow2((ha-hc) as nat) as int),
+{
+    use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod,lemma_mod_bound};
+    head11_range(a,ha);
+    head11_range(b,hb);
+    head11_range(c,hc);
+    top_head(a,b,ha,hb);
+    missing_high_drop(a,b,15,ha,hb);
+    let d = (ha-hb) as u64;
+    let q = (a/b) as int;
+    let p = pow2(d as nat) as int;
+    let l = pow2((hb-hc) as nat) as int;
+    let z = pow2((ha-hc) as nat) as int;
+    let m = q*l;
+    vstd::bits::lemma_u64_shr_is_div(a,d);
+    lemma_pow2_pos(d as nat);
+    lemma_pow2_pos((hb-hc) as nat);
+    lemma_pow2_pos((ha-hc) as nat);
+    lemma_fundamental_div_mod(a as int,p);
+    lemma_mod_bound(a as int,p);
+    lemma_fundamental_div_mod(a as int,b as int);
+    assert(p*b <= a) by(nonlinear_arith)
+        requires b <= a as int/p,p > 0,(a as int/p)*p <= a;
+    assert(q >= p) by(nonlinear_arith)
+        requires b > 0,c < b,p*b <= a,a as int == q*b+c;
+    lemma_pow2_adds(d as nat,(hb-hc) as nat);
+    assert(m >= z) by(nonlinear_arith) requires z == p*l,m == q*l,q >= p,l > 0;
+    lemma_pow2_adds((ha-hc) as nat,(63-ha) as nat);
+    lemma_pow2_adds((hb-hc) as nat,(63-hb) as nat);
+    let ra = pow2((63-ha) as nat) as int;
+    let rb = pow2((63-hb) as nat) as int;
+    let rc = pow2((63-hc) as nat) as int;
+    assert(z*(a*ra) == m*(b*rb) + c*rc) by(nonlinear_arith)
+        requires z*ra == rc,l*rb == rc,m == q*l,a as int == q*b+c;
+    top_multiplier(head11(a,ha),head11(b,hb),head11(c,hc),z,m,
+        high_scale(a,ha),high_scale(b,hb),high_scale(c,hc));
+}
+
+// Cover n consecutive nonterminal pairs. Each actual two-step height
+// drop pays for the transition plus the certified suffix, by telescoping.
+proof fn top_chain(t:Seq<[u8;20]>,a:u64,b:u64,ha:u64,hb:u64,n:nat)
+    requires top_valid(t),0 < b <= a,hb <= ha < 64,a >> ha == 1,b >> hb == 1,
+        !chain_seen(a,b,15),1 <= n <= 20,crate::native_k5::divisions(a,b) > n,
+    ensures t[top_index(head11(a,ha),head11(b,hb))][n-1] <= ha+hb,
+    decreases n,
+{
+    reveal_with_fuel(crate::native_k5::divisions,2);
+    reveal_with_fuel(chain_seen,2);
+    let c = (a%b) as u64;
+    let hc = high_step(a,b,ha,hb,15);
+    let x = head11(a,ha);
+    let y = head11(b,hb);
+    let w = head11(c,hc);
+    top_head(a,b,ha,hb);
+    assert(top_all(t,x,y));
+    let row = t[top_index(x,y)];
+    let e = (ha-hc) as nat;
+    let z = pow2(e) as int;
+    if n == 1 {
+        if e < row[0] {
+            head11_range(a,ha);
+            head11_range(b,hb);
+            high_range(c,hc);
+            lemma_pow2_pos(e);
+            let diff = high_scale(a,ha)-high_scale(b,hb);
+            assert((x-y+1)*z <= 1024);
+            assert(z*diff < 9223372036854775808int) by(nonlinear_arith)
+                requires z > 0,diff < (x-y+1)*9007199254740992,(x-y+1)*z <= 1024;
+            assert(false);
+        }
+    } else {
+        top_head(b,c,hb,hc);
+        top_chain(t,b,c,hb,hc,(n-1) as nat);
+        assert(top_step(t,x,y,w));
+        let child = t[top_index(y,w)];
+        let d = choose |d:u64| top_cost(x,y,w,d) && forall |i:int| 1 <= i < 20 ==>
+            #[trigger] row[i] <= d + child[i-1];
+        assert(row[n-1] <= d + child[n-2]);
+        if e < d {
+            top_real(a,b,c,ha,hb,hc);
+            assert(top_drop(x,y,w,z));
+            assert(false);
+        }
+    }
+}
+
+proof fn preset_111(x:u64,y:u64)
+    requires top_checked(),crate::native_k5::divisions(x,y) >= 22,
+    ensures chain_seen(x,y,15),
+{
+    if chain_seen(x,y,15) { return; }
+    reveal_with_fuel(crate::native_k5::divisions,2);
+    reveal_with_fuel(chain_seen,2);
+    let b = (x%y) as u64;
+    assert(0 < b < y);
+    let ha = eleven_high(y);
+    let hb = eleven_high(b);
+    assert(hb <= ha) by(bit_vector) requires y > b,ha < 64,hb < 64,y >> ha == 1,b >> hb == 1;
+    let t = choose |t:Seq<[u8;20]>| top_valid(t);
+    top_head(y,b,ha,hb);
+    assert(top_all(t,head11(y,ha),head11(b,hb)));
+    top_chain(t,y,b,ha,hb,20);
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(yes =>
+    requires 1024 <= b <= a < 2048,
+    ensures yes == top_pair(a,b),
+))]
+fn top_admits(a:u64,b:u64) -> bool {
+    let mut k = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 1024 <= b <= a < 2048,k <= 11,
+            forall |j:u64| j < k ==> #[trigger] top_clear(a,b,j),
+        decreases 11-k,
+    ))]
+    while k < 11 {
+        let n = a >> k;
+        if n & b & n.wrapping_sub(b) != 0 {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(!top_clear(a,b,k)); }
+            return false;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(top_clear(a,b,k)); }
+        k += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(i =>
+    requires 1024 <= b <= a < 2048,
+    ensures i == top_index(a,b),i < 1048576,
+))]
+fn top_offset(a:u64,b:u64) -> usize {
+    ((a-1024)*1024 + (b-1024)) as usize
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(yes =>
+    requires 1024 <= c <= b <= a < 2048,1 <= z <= 1024,
+    ensures yes == top_drop(a,b,c,z as int),
+))]
+fn top_possible(a:u64,b:u64,c:u64,z:u64) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(c+1 <= (a+1)*z <= 2097152 && a*z < 2097152) by(nonlinear_arith)
+            requires 1024 <= c <= b <= a < 2048,1 <= z <= 1024;
+    }
+    let m = ((a+1)*z-c-1)/b;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::arithmetic::div_mod::lemma_div_is_ordered((a+1)*z-c-1,2097152,b as int);
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(2097152,b as int);
+        vstd::arithmetic::div_mod::lemma_mod_bound(2097152,b as int);
+        assert(m*(b+1) <= 4194304) by(nonlinear_arith)
+            requires m <= 2097152int/(b as int),1024 <= b < 2048,(2097152int/(b as int))*b <= 2097152;
+    }
+    m >= z && a*z < m*(b+1)+c+1
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(d =>
+    requires 1024 <= c <= b <= a < 2048,
+    ensures top_cost(a,b,c,d),
+))]
+fn top_minimum(a:u64,b:u64,c:u64) -> u64 {
+    let mut z = 1u64;
+    let mut d = 0u64;
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(vstd::arithmetic::power::pow); assert(pow2(0) == 1) by(compute_only); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 1024 <= c <= b <= a < 2048,d <= 11,z == pow2(d as nat),
+            top_cost(a,b,c,d),
+        decreases 11-d,
+    ))]
+    while d < 11 {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reveal(vstd::arithmetic::power::pow);
+            lemma_pow2_pos(d as nat);
+            vstd::arithmetic::power2::lemma_pow2_unfold((d+1) as nat);
+            if d == 10 { assert(pow2(10) == 1024) by(compute_only); }
+            else { vstd::arithmetic::power2::lemma_pow2_strictly_increases(d as nat,10);
+                assert(pow2(10) == 1024) by(compute_only); }
+        }
+        if top_possible(a,b,c,z) { return d; }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall |e:nat| e < d+1 implies !(#[trigger] top_drop(a,b,c,pow2(e) as int))
+                by { if e == d { assert(!top_drop(a,b,c,z as int)); } }
+        }
+        d += 1;
+        z *= 2;
+    }
+    d
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(yes =>
+    requires t.len() == 1048576,top_pair(a,b),top_pair(b,c),
+    ensures yes ==> top_step(t@,a,b,c),
+))]
+fn top_check_step(t:&[[u8;20]],a:u64,b:u64,c:u64) -> bool {
+    let d = top_minimum(a,b,c);
+    let row = &t[top_offset(a,b)];
+    let child = &t[top_offset(b,c)];
+    let mut i = 1usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 1 <= i <= 20,top_cost(a,b,c,d),
+            forall |j:int| 1 <= j < i ==> #[trigger] row[j] <= d + child[j-1],
+        decreases 20-i,
+    ))]
+    while i < 20 {
+        if row[i] as u64 > d + child[i-1] as u64 { return false; }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(top_step(t@,a,b,c)); }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(yes =>
+    requires t.len() == 1048576,1024 <= b <= a < 2048,
+    ensures yes ==> top_all(t@,a,b),
+))]
+fn top_check_pair(t:&[[u8;20]],a:u64,b:u64) -> bool {
+    if !top_admits(a,b) { return true; }
+    let row = &t[top_offset(a,b)];
+    if row[19] <= 126 || row[0] == 0 || row[0] > 11 { return false; }
+    let e = (row[0]-1) as u64;
+    let power = 1u64 << e;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(vstd::arithmetic::power::pow);
+        vstd::arithmetic::power2::lemma_pow2_strictly_increases(e as nat,11);
+        assert(pow2(11) == 2048) by(compute_only);
+        vstd::bits::lemma_u64_shl_is_mul(1,e);
+        assert(power == pow2(e as nat));
+        assert(power <= 1024) by(bit_vector) requires e <= 10,power == 1u64 << e;
+        assert((a-b+1)*power <= 1048576) by(nonlinear_arith)
+            requires 1024 <= b <= a < 2048,power <= 1024;
+    }
+    if (a-b+1)*power > 1024 { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |j:nat| j < row[0] implies (a-b+1)*(#[trigger] pow2(j)) <= 1024 by {
+            if j < e { vstd::arithmetic::power2::lemma_pow2_strictly_increases(j,e as nat); }
+            assert(pow2(j) <= power);
+            assert((a-b+1)*pow2(j) <= 1024) by(nonlinear_arith)
+                requires a >= b,pow2(j) <= power,(a-b+1)*power <= 1024;
+        }
+        assert(top_ready(t@,a,b));
+    }
+    let mut c = 1024u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant top_pair(a,b),t.len() == 1048576,1024 <= c <= b+1,
+            forall |v:u64| v < c && top_pair(b,v) ==> #[trigger] top_step(t@,a,b,v),
+        decreases b+1-c,
+    ))]
+    while c <= b {
+        if top_admits(b,c) && !top_check_step(t,a,b,c) { return false; }
+        c += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert forall |v:u64| top_pair(b,v) implies #[trigger] top_step(t@,a,b,v) by {} }
+    true
+}
+
+/// Check all possible transitions independently of the meter's compact
+/// pair list. Reject anything short of a contradiction at twenty drops.
+#[cfg_attr(verus_keep_ghost, verus_spec(yes =>
+    ensures yes ==> top_checked(),
+))]
+pub fn check_preset_111(t:&[[u8;20]]) -> bool {
+    if t.len() != 1048576 { return false; }
+    let mut a = 1024u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant t.len() == 1048576,1024 <= a <= 2048,
+            forall |x:u64,y:u64| x < a ==> #[trigger] top_all(t@,x,y),
+        decreases 2048-a,
+    ))]
+    while a < 2048 {
+        let mut b = 1024u64;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant t.len() == 1048576,1024 <= a < 2048,1024 <= b <= a+1,
+                forall |y:u64| y < b ==> #[trigger] top_all(t@,a,y),
+            decreases a+1-b,
+        ))]
+        while b <= a {
+            if !top_check_pair(t,a,b) { return false; }
+            b += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert forall |y:u64| #[trigger] top_all(t@,a,y) by {} }
+        a += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |x:u64,y:u64| #[trigger] top_all(t@,x,y) by {}
+        assert(top_valid(t@));
+        assert(top_checked());
     }
     true
 }

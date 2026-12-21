@@ -1016,6 +1016,12 @@ fn missing_111_drops() -> [usize; 28] {
 }
 
 fn calculate_111_drops() -> [usize; 28] {
+    let (drops, certificate) = top_drop_certificate();
+    assert!(omega64lang_core::front_guard::check_preset_111(&certificate));
+    drops
+}
+
+fn top_drop_certificate() -> ([usize; 28], Vec<[u8; 20]>) {
     const BITS: usize = 11;
     const ONE: usize = 1 << (BITS - 1);
     let mut pairs = Vec::new();
@@ -1051,14 +1057,36 @@ fn calculate_111_drops() -> [usize; 28] {
         }).collect()
     }).collect();
     let mut drops = [0; 28];
-    drops[1] = *loss.iter().min().unwrap();
-    for bound in &mut drops[2..] {
-        loss = edges.iter().map(|row| {
-            row.iter().map(|&(next, drop)| drop + loss[next]).min().unwrap()
-        }).collect();
+    let mut certificate = vec![[0u8; 20]; ONE * ONE];
+    for (step, bound) in drops[1..].iter_mut().enumerate() {
+        if step > 0 {
+            loss = edges.iter().map(|row| {
+                row.iter().map(|&(next, drop)| drop + loss[next]).min().unwrap()
+            }).collect();
+        }
         *bound = *loss.iter().min().unwrap();
+        if step < 20 {
+            for (&(a, b), &cost) in pairs.iter().zip(&loss) {
+                certificate[(a - ONE) * ONE + b - ONE][step] = u8::try_from(cost).unwrap();
+            }
+        }
     }
-    drops
+    (drops, certificate)
+}
+
+#[test]
+fn preset_111_rejects_invalid_drop_bounds() {
+    use omega64lang_core::front_guard::check_preset_111;
+    let (drops, mut table) = top_drop_certificate();
+    assert_eq!(drops[20], 128);
+    assert!(check_preset_111(&table));
+    // The normalized pair (1024, 1024) survives the no-111 filter.
+    for (step, bad) in [(0, 12), (9, 255), (19, 126)] {
+        let old = table[0][step];
+        table[0][step] = bad;
+        assert!(!check_preset_111(&table), "step {step}");
+        table[0][step] = old;
+    }
 }
 
 #[test]
