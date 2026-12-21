@@ -1823,7 +1823,6 @@ mod call_regressions {
             assert_eq!((stack.len(),stack[0]),(2,literal(42)));
             stack[1].value
         };
-        let mut cases=Vec::new();
         for b in [5u64,7,9,11,13,14,18,33,65,129,257,(1<<62)+1,
             (1<<63)+1,(1<<63)+5,(1<<63)+7,(1<<63)+9,u64::MAX-2,u64::MAX] {
             for a in (0..128).chain([b,b.wrapping_mul(2),b.wrapping_mul(3),1<<63,
@@ -1831,21 +1830,20 @@ mod call_regressions {
                 let last=scalar_final(a,b,true).1;
                 let want=(1..64).fold(last,|m,k| m|scalar_final(a>>k,b,true).1);
                 assert_eq!(run(&fs,a,b,last),want,"{a}/{b} seed={last:x}");
-                cases.push((a,b,last,want));
             }
         }
-        let mut misses=Vec::new();
-        let mut examples=Vec::new();
-        for (f,pc) in [(id,926),(id,929),(mixed,23),(mixed,45),(mixed,56),(mixed,62),(mixed,139)] {
+        for (f,pc,a,b,bad) in [(id,926,10,5,0x4e00),(id,929,10,5,0x4f00),
+            (mixed,23,(1<<63)+7,u64::MAX-2,0xfd00),(mixed,45,u64::MAX-1,5,0xdf00),
+            (mixed,56,13,5,0x5f00),(mixed,62,32,5,0x6f00),(mixed,139,10,5,0x4f00)] {
+            let seed=scalar_final(a,b,true).1;
+            let want=(1..64).fold(seed,|m,k| m|scalar_final(a>>k,b,true).1);
+            assert_ne!(want,bad);
+            assert_eq!(run(&fs,a,b,seed),want);
             let old=std::mem::replace(&mut fs[f].code[pc].kind,Kind::Local(Local::Push(0)));
-            if check(&fs) {misses.push(pc);}
-            examples.push(cases.iter().find_map(|&(a,b,seed,want)| {
-                let got=run(&fs,a,b,seed);
-                (got!=want).then_some((pc,a,b,seed,want,got))
-            }));
+            assert_eq!(run(&fs,a,b,seed),bad,"pc {pc}");
+            assert!(!check(&fs),"pc {pc}");
             fs[f].code[pc].kind=old;
         }
-        assert!(misses.is_empty(),"undetected {misses:?}, first mismatches {examples:?}");
     }
 
     #[test]

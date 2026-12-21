@@ -16223,6 +16223,106 @@ const SLOTS_ONES: [Kind;59] = {
     ]
 };
 
+const CLOCK_MIXED: [Kind;144] = {
+    use Kind::{Local as L,Op,Loop,Break,If,End,Call,Return};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(2)),L(Push(63)),Op(6),L(Get(2)),L(Push(1)),Op(7),Op(7),L(Get(2)),
+        L(Push(2)),Op(7),Call(0),Op(7),If(28),L(Get(3)),L(Get(3)),L(Push(1)),
+        Op(6),Op(8),L(Push(9223372036854775807)),Op(10),Call(0),If(27),L(Get(0)),L(Push(512)),
+        Op(8),L(Set(0)),End(None),End(None),L(Push(18446744073709551615)),L(Set(10)),Loop,L(Get(3)),
+        L(Get(4)),Op(11),If(37),Break(70),End(None),L(Get(3)),L(Get(5)),Op(4),
+        L(Set(7)),L(Get(7)),L(Get(2)),Op(1),L(Set(8)),L(Get(10)),L(Get(7)),L(Get(8)),
+        Op(8),Op(7),L(Set(10)),L(Get(7)),L(Get(8)),Op(7),L(Set(9)),L(Get(11)),
+        L(Get(7)),L(Get(9)),Op(9),Op(8),L(Set(11)),L(Get(12)),L(Get(9)),Op(8),
+        L(Set(12)),L(Get(3)),L(Push(1)),Op(6),L(Set(3)),End(Some(30)),L(Get(10)),L(Push(18446744073709551615)),
+        Op(9),L(Set(10)),L(Get(10)),L(Get(2)),Op(8),L(Get(2)),Op(9),If(85),
+        L(Get(0)),L(Push(256)),Op(8),L(Set(0)),End(None),L(Get(10)),L(Get(2)),Op(7),
+        If(94),L(Get(0)),L(Push(2048)),Op(8),L(Set(0)),End(None),L(Get(11)),L(Get(2)),
+        Op(8),L(Get(2)),Op(9),If(105),L(Get(0)),L(Push(8192)),Op(8),L(Set(0)),
+        End(None),L(Get(11)),L(Get(2)),Op(7),If(114),L(Get(0)),L(Push(16384)),Op(8),
+        L(Set(0)),End(None),L(Get(12)),L(Get(2)),Op(8),L(Get(2)),Op(9),If(125),
+        L(Get(0)),L(Push(4096)),Op(8),L(Set(0)),End(None),L(Get(12)),L(Get(2)),Op(7),
+        If(134),L(Get(0)),L(Push(32768)),Op(8),L(Set(0)),End(None),L(Get(6)),If(143),
+        L(Get(0)),L(Get(1)),L(Get(6)),L(Get(3)),Call(0),Return,End(None),L(Get(0)),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn mixed_id(fs:Seq<Function>,id:usize) -> usize {
+    match fs[id as int].code@[930].kind {Kind::Call(t) => t,_ => 0}
+}
+
+spec fn mixed_op(p:int,neg:usize,tail:usize) -> Kind {
+    if p == 10 || p == 20 {Kind::Call(neg)}
+    else if p == 140 {Kind::Call(tail)}
+    else {CLOCK_MIXED@[p]}
+}
+
+spec fn mixed_code(fs:Seq<Function>,id:usize,neg:usize) -> bool {
+    let c = fs[id as int].code@;
+    let t = mixed_id(fs,id);
+    let f = fs[t as int];
+    &&& id < fs.len() && c.len() == 985 && neg < t < id && tail_id(fs,id) < t
+    &&& c[916].kind == Kind::Local(Local::Push(1)) && c[917].kind == Kind::Local(Local::Get(3))
+    &&& c[918].kind == Kind::Op(11) && c[919].kind == Kind::If(923)
+    &&& matches!(c[920].kind,Kind::Text{..}) && c[921].kind == Kind::Op(23)
+    &&& c[922].kind == Kind::End(None)
+    &&& c[923].kind == Kind::Local(Local::Get(0)) && c[924].kind == Kind::Local(Local::Get(1))
+    &&& c[925].kind == Kind::Local(Local::Get(2)) && c[926].kind == Kind::Local(Local::Get(13))
+    &&& c[927].kind == Kind::Local(Local::Get(17)) && c[928].kind == Kind::Local(Local::Get(5))
+    &&& c[929].kind == Kind::Local(Local::Get(14)) && c[930].kind == Kind::Call(t)
+    &&& c[931].kind == Kind::Return && c[932].kind == Kind::End(None)
+    &&& f.args == 7 && f.slots == 13 && f.code@.len() == 145 && f.code@[144].kind == Kind::Finish
+    &&& forall |p:int| 0 <= p < 144 ==> (#[trigger] f.code@[p]).kind == mixed_op(p,neg,tail_id(fs,id))
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> mixed_code(fs@,id,neg),
+))]
+fn check_slots_mixed(fs:&[Function],id:usize,neg:usize) -> bool {
+    if id >= fs.len() || fs[id].code.len() != 985 {return false;}
+    let c = &fs[id].code;
+    let Kind::Call(t) = c[930].kind else {return false;};
+    let Kind::Call(tail) = c[533].kind else {return false;};
+    if t >= id || neg >= t || tail >= t {return false;}
+    let f = &fs[t];
+    if f.args != 7 || f.slots != 13 || f.code.len() != 145 {return false;}
+    let mut p = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant p <= 144,f.code.len() == 145,
+            forall |i:int| 0 <= i < p ==> (#[trigger] f.code@[i]).kind == mixed_op(i,neg,tail),
+        decreases 144-p,
+    ))]
+    while p < 144 {
+        let op = match p {
+            10|20 => Kind::Call(neg),
+            140 => Kind::Call(tail),
+            _ => CLOCK_MIXED[p],
+        };
+        if !match op {
+            Kind::Loop => matches!(f.code[p].kind,Kind::Loop),
+            Kind::Break(dst) => matches!(f.code[p].kind,Kind::Break(other) if other == dst),
+            Kind::End(Some(dst)) => matches!(f.code[p].kind,Kind::End(Some(other)) if other == dst),
+            Kind::Return => matches!(f.code[p].kind,Kind::Return),
+            _ => same_div_op(f.code[p].kind,op),
+        } {return false;}
+        p += 1;
+    }
+    matches!(f.code[144].kind,Kind::Finish)
+        && matches!(c[916].kind,Kind::Local(Local::Push(1))) && matches!(c[917].kind,Kind::Local(Local::Get(3)))
+        && matches!(c[918].kind,Kind::Op(11)) && matches!(c[919].kind,Kind::If(923))
+        && matches!(c[920].kind,Kind::Text{..}) && matches!(c[921].kind,Kind::Op(23))
+        && matches!(c[922].kind,Kind::End(None))
+        && matches!(c[923].kind,Kind::Local(Local::Get(0))) && matches!(c[924].kind,Kind::Local(Local::Get(1)))
+        && matches!(c[925].kind,Kind::Local(Local::Get(2))) && matches!(c[926].kind,Kind::Local(Local::Get(13)))
+        && matches!(c[927].kind,Kind::Local(Local::Get(17))) && matches!(c[928].kind,Kind::Local(Local::Get(5)))
+        && matches!(c[929].kind,Kind::Local(Local::Get(14))) && matches!(c[931].kind,Kind::Return)
+        && matches!(c[932].kind,Kind::End(None))
+}
+
 const SLOTS_ACCUM: [Kind;38] = {
     use Kind::{Local as L,Op,Loop,Break,If,End};
     use Local::{Get,Set,Push};
@@ -16663,7 +16763,7 @@ spec fn ones_op(p:int,neg:usize,used:usize) -> Kind {
 pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usize) -> bool {
     &&& slots_early_code(fs,id,neg,used)
     &&& slots_top_code(fs,id,neg) && slots_band_code(fs,id,neg) && slots_probe_code(fs,id,neg)
-    &&& slots_single_code(fs,id,neg) && accum_code(fs,id,neg)
+    &&& slots_single_code(fs,id,neg) && accum_code(fs,id,neg) && mixed_code(fs,id,neg)
     &&& fs[id as int].code@[390].kind == Kind::Return
     &&& forall |p:int| 392 <= p < 501 ==> (#[trigger] fs[id as int].code@[p]).kind == shifted_op(p,neg)
     &&& forall |p:int| 331 <= p < 390 ==> (#[trigger] fs[id as int].code@[p]).kind == ones_op(p,neg,used)
@@ -16676,7 +16776,8 @@ pub closed spec fn slots_ones_code(fs:Seq<Function>,id:usize,neg:usize,used:usiz
 pub fn check_slots_ones(fs:&[Function],id:usize,neg:usize,used:usize) -> bool {
     if !check_slots_early(fs,id,neg,used) || !check_slots_top(fs,id,neg)
         || !check_slots_band(fs,id,neg) || !check_slots_probe(fs,id,neg)
-        || !check_slots_single(fs,id,neg) || !check_slots_accum(fs,id,neg) { return false; }
+        || !check_slots_single(fs,id,neg) || !check_slots_accum(fs,id,neg)
+        || !check_slots_mixed(fs,id,neg) { return false; }
     let c = &fs[id].code;
     let mut p = 331usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -21526,6 +21627,7 @@ impl SlotsLateTrace {
             requires mask == old | late_bits(b);
         assert(slot_set(mask,8)) by(bit_vector) requires mask == old | late_bits(b);
         assert(low_ready(mask,a,b)) by(bit_vector) requires mask == old | late_bits(b);
+        assert(mask & 20224u64 == 20224u64) by(bit_vector) requires mask == old | late_bits(b);
         assert(short_ready(z[322].active.slots,slot));
         self.code.short_return(r,fs,slots,neg,used,slot);
     }
@@ -22010,6 +22112,8 @@ impl SlotsEarlyTrace {
         assert(low >= 4 ==> slot_set(early_head(s,a,b,low),8)) by(bit_vector);
         assert(low_ready(early_head(s,a,b,low),a,b)) by(bit_vector)
             requires low == first_one(b),b > 0;
+        assert(early_head(s,a,b,low) & 20224u64 != 20224u64 ==> mixed_ready(early_head(s,a,b,low),b))
+            by(bit_vector) requires low == first_one(b),b > 0,b != low;
         assert(short_ready(m,slot));
         self.code.short_return(r,fs,slots,neg,used,slot);
     }
@@ -22442,6 +22546,7 @@ spec fn short_ready(l:Seq<ReplayWord>,slot:u64) -> bool {
     &&& l[5].value == if b >> 63 == 0 { b << 1 } else { u64::MAX }
     &&& trial_seen(a,b,0,slot) ==> slot_set(l[0].value,slot)
     &&& zero_covered(l[0].value,a,b,slot) && low_ready(l[0].value,a,b)
+    &&& l[0].value & 20224u64 != 20224u64 ==> l[3].value < 2 && mixed_ready(l[0].value,b)
     &&& l[8].value == 0 && l[9].value == 0
     &&& l[12].value == 0 && l[18].value == 0
 }
@@ -26540,6 +26645,75 @@ impl ClockTailTrace {
         self.result(fs,t,neg);
         assert(y[63].callers.last() == z[980].active);
         assert(r.exit.active.vm.stack == y[63].active.vm.stack);
+    }
+}
+
+
+// A mixed call classifies six slots in its loop. The shortest trial
+// covers 010, and 001 either has a head witness or needs two low zeroes.
+spec fn mixed_ready(s:u64,b:u64) -> bool {
+    &&& slot_set(s,10)
+    &&& slot_set(s,9) || b | b.wrapping_sub(1) == u64::MAX ||
+        (b >> 63 != 0 && b & 3u64 == 1 && !slot_set(used_bits(0,1,b,1u64.wrapping_sub(b),8),9))
+}
+
+spec fn mixed_head(s:u64,p:u64,b:u64) -> u64 {
+    if b >> 63 != 0 && b & 3u64 == 1 && (p | (p >> 1)) != 9223372036854775807u64 {
+        s | 512u64
+    } else {s}
+}
+
+#[verifier::spinoff_prover]
+proof fn mixed_head_exact(s:u64,a:u64,b:u64,slot:u64)
+    requires b > 0,mixed_ready(s,b),8 <= slot < 16,
+        trial_seen(a,b,0,slot) ==> slot_set(s,slot),
+    ensures ({
+        let t = mixed_head(s,a >> 1,b);
+        &&& slot_set(s,slot) ==> slot_set(t,slot)
+        &&& slot_set(t,slot) ==> slot_set(s,slot) || pair_seen(a,b,slot)
+        &&& (slot == 9 || slot == 10) && pair_seen(a,b,slot) ==> slot_set(t,slot)
+    }),
+{
+    use crate::division_proof::{trial_column,trial_word};
+    let p = a >> 1;
+    let t = mixed_head(s,p,b);
+    assert((slot_set(s,slot) ==> slot_set(t,slot))
+        && (slot_set(t,slot) && !slot_set(s,slot) ==> slot == 9 && b >> 63 != 0
+            && b & 3u64 == 1 && (p | (p >> 1)) != 9223372036854775807u64))
+        by(bit_vector) requires t == mixed_head(s,p,b),8 <= slot < 16;
+    if slot_set(t,slot) && !slot_set(s,slot) {
+        let zeros = (p | (p >> 1)) ^ 9223372036854775807u64;
+        assert(zeros != 0 && (a >> 1) >> 1 < b) by(bit_vector)
+            requires (p | (p >> 1)) != 9223372036854775807u64,b >> 63 != 0,
+                zeros == (p | (p >> 1)) ^ 9223372036854775807u64;
+        let i = eleven_high(zeros);
+        let k = i.wrapping_add(1);
+        assert(1 <= k < 64 && (a >> k) & 3u64 == 0) by(bit_vector)
+            requires k == i.wrapping_add(1),i < 64,zeros >> i == 1,
+                p == a >> 1,zeros == (p | (p >> 1)) ^ 9223372036854775807u64;
+        ones_unreduced(a,b,k);
+        assert(trial_column(a >> k,b,1) == 9) by(bit_vector)
+            requires (a >> k) & 3u64 == 0,b & 3u64 == 1;
+        assert(trial_column(trial_word(a,b,k),b,1) == slot);
+        assert(trial_seen(a,b,k,slot));
+    }
+    if slot == 9 && pair_seen(a,b,9) && !slot_set(s,9) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,9);
+        assert(1 <= k);
+        let n = trial_word(a,b,k);
+        let j = choose |j:u64| j < 64 && #[trigger] trial_column(n,b,j) == 9;
+        assert(b | b.wrapping_sub(1) != u64::MAX) by(bit_vector)
+            requires j < 64,trial_column(n,b,j) == 9;
+        assert(n & 3u64 == 0) by(bit_vector)
+            requires j < 64,trial_column(n,b,j) == 9,b & 3u64 == 1,
+                !slot_set(used_bits(0,1,b,1u64.wrapping_sub(b),8),9);
+        assert((a >> 1) >> 1 < b) by(bit_vector) requires b >> 63 != 0;
+        ones_unreduced(a,b,k);
+        assert((p | (p >> 1)) != 9223372036854775807u64) by(bit_vector)
+            requires p == a >> 1,1 <= k < 64,(a >> k) & 3u64 == 0;
+        assert(slot_set(t,9)) by(bit_vector)
+            requires t == mixed_head(s,p,b),b >> 63 != 0,b & 3u64 == 1,
+                (p | (p >> 1)) != 9223372036854775807u64;
     }
 }
 
