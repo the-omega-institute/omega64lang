@@ -1805,6 +1805,52 @@ mod call_regressions {
     }
 
     #[test]
+    fn accumulated_trials_and_tail_use_the_actual_remaining_prefix() {
+        use omega64lang_core::{control::Local,front_guard::check_slots_ones};
+        let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let id=front_id(&fs,"fn clock_slots ");
+        let neg=front_id(&fs,"fn not ");
+        let used=front_id(&fs,"fn div_used ");
+        let check=|fs:&[Function]| check_slots_ones(fs,id,neg,used);
+        assert!(check(&fs));
+        let run=|fs:&[Function],a:u64,b:u64,seed:u64| {
+            let mut vm=interpreter(fs,29240);
+            let mut slots=[Word::default();64];
+            slots[..4].copy_from_slice(&[literal(seed),literal(a),literal(b),literal(0)]);
+            let mut stack=vec![literal(42)];
+            vm.function(id,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
+            assert_eq!((stack.len(),stack[0]),(2,literal(42)));
+            stack[1].value
+        };
+        let mut witnesses=[None;4];
+        let mut missed=Vec::new();
+        for b in [5u64,9,13,17,18,25,33,73,129,257,(1<<62)+1,(1<<63)+1] {
+            for a in (0..128).chain([b.wrapping_mul(2),b.wrapping_mul(3),1<<63,u64::MAX-1,u64::MAX]) {
+                let last=scalar_final(a,b,true).1;
+                let all=(1..64).fold(last,|m,k| m|scalar_final(a>>k,b,true).1);
+                for extra in [0x4f00,0x6f00,0x7f00,0xaf00,0xcf00,0xdf00,0xef00,0xf700] {
+                    let seed=last|extra;
+                    let want=all|extra;
+                    assert_eq!(run(&fs,a,b,seed),want,"{a}/{b} seed={seed:x}");
+                    // Suppress each accumulated input or tail operand at its call site.
+                    for (seen,pc) in witnesses.iter_mut().zip([969,970,977,979]) {
+                        if seen.is_some() {continue;}
+                        let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
+                        let bad=run(&fs,a,b,seed);
+                        if bad!=want {
+                            *seen=Some((pc,a,b,seed,want,bad));
+                            if check(&fs) {missed.push(pc);}
+                        }
+                        fs[id].code[pc].kind=old;
+                    }
+                }
+            }
+        }
+        assert!(witnesses.iter().all(Option::is_some) && missed.is_empty(),
+            "undetected {missed:?}, first mismatches {witnesses:?}");
+    }
+
+    #[test]
     fn early_pair_preset_is_a_subset_of_real_trial_columns() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
