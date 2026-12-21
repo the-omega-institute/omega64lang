@@ -24820,6 +24820,7 @@ impl SlotsOnesTrace {
         }
         let out = m[0].value;
         assert(low_ready(s,a,b) ==> low_ready(out,a,b)) by(bit_vector) requires out == probe_bits(s,n,b);
+        assert(mixed_ready(s,b) ==> mixed_ready(out,b)) by(bit_vector) requires out == probe_bits(s,n,b);
         assert((slot_set(s,8) ==> slot_set(out,8)) && (slot_set(s,12) ==> slot_set(out,12))
             && (s & 20224u64 == 20224u64 ==> out & 20224u64 == 20224u64))
             by(bit_vector) requires out == probe_bits(s,n,b);
@@ -26787,6 +26788,358 @@ proof fn mixed_trial(l:Seq<ReplayWord>,m:Seq<ReplayWord>,k:u64,slot:u64)
 spec fn mixed_preserved(l:Seq<ReplayWord>,m:Seq<ReplayWord>) -> bool {
     &&& m.len() == 13 && m[0] == l[0] && m[1] == l[1] && m[2] == l[2]
     &&& m[4] == l[4] && m[5] == l[5] && m[6] == l[6]
+}
+
+
+pub struct MixedScan {
+    pub code: SumPart,
+    pub high: NegCall,
+    pub zeros: NegCall,
+    pub visits: Seq<SumPart>,
+    pub tail: ClockTailTrace,
+}
+
+impl SumPart {
+    proof fn mix_op(self,fs:Seq<Function>,id:usize,neg:usize,p:int)
+        requires mixed_code(fs,id,neg),self.edge(fs,mixed_id(fs,id),p),
+            self.at[p].active.vm.frame.pc == p,0 <= p < 144,p != 10,p != 20,p != 140,
+        ensures self.executed(fs,mixed_id(fs,id),p,CLOCK_MIXED@[p]),
+    {
+        let t = mixed_id(fs,id);
+        assert(fs[t as int].code@[p].kind == mixed_op(p,neg,tail_id(fs,id)));
+        self.execute(fs,t,p,CLOCK_MIXED@[p]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn mix_flag(self,fs:Seq<Function>,id:usize,neg:usize,p:int,mask:u64)
+        requires mixed_code(fs,id,neg),self.ones_flag_steps(fs,mixed_id(fs,id),p),
+            (p == 21 && mask == 512) || (p == 79 && mask == 256) || (p == 88 && mask == 2048)
+                || (p == 99 && mask == 8192) || (p == 108 && mask == 16384)
+                || (p == 119 && mask == 4096) || (p == 128 && mask == 32768),
+            self.at[p].active.vm.frame.pc == p,self.at[p].active.slots.len() == 13,
+        ensures ({
+            let a = self.at[p].active;
+            let b = self.at[p+6].active;
+            &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == if self.trial_start_taken(p) {a.slots[0].value | mask}
+                else {a.slots[0].value}
+        }),
+    {
+        let t = mixed_id(fs,id);
+        let c = fs[t as int].code@;
+        let z = self.at;
+        assert(c[p].kind == Kind::If((p+6) as usize));
+        if self.trial_start_taken(p) {
+            self.mix_op(fs,id,neg,p+1);
+            self.mix_op(fs,id,neg,p+2);
+            self.mix_op(fs,id,neg,p+3);
+            self.mix_op(fs,id,neg,p+4);
+            assert(CLOCK_MIXED@[p+2] == Kind::Local(Local::Push(mask)));
+            assert(c[p+5].kind == Kind::End(None));
+            assert(ext_equal(z[p+5].active.vm.stack,z[p].active.vm.stack.drop_last()));
+        }
+        let m = z[p+6].active.slots;
+        assert(ext_equal(m,z[p].active.slots.update(0,m[0])));
+    }
+}
+
+impl MixedScan {
+    #[verifier::opaque]
+    spec fn head_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let t = mixed_id(fs,id);
+        let c = self.code;
+        let z = c.at;
+        &&& z.len() == 145 && c.steps(fs,t,0,10)
+        &&& self.high.caller == z[10] && self.high.steps(fs,neg) && self.high.next == z[11]
+        &&& c.steps(fs,t,11,12) && c.trial_start_if(fs,t,12,28)
+        &&& c.trial_start_taken(12) ==> {
+            &&& c.steps(fs,t,13,20)
+            &&& self.zeros.caller == z[20] && self.zeros.steps(fs,neg) && self.zeros.next == z[21]
+            &&& c.ones_flag_steps(fs,t,21) && string_dispatch(fs,t,z[27],z[28])
+        }
+        &&& c.steps(fs,t,28,30)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn high_test(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires mixed_code(fs,id,neg),neg_code(fs,neg),self.head_steps(fs,id,neg),
+            self.code.at[0].active.vm.frame.pc == 0,self.code.at[0].active.slots.len() == 13,
+        ensures ({
+            let c = self.code;
+            let v = c.at[0].active;
+            let b = v.slots[2].value;
+            let take = c.trial_start_taken(12);
+            let pc = if take {13int} else {28int};
+            let w = c.at[pc].active;
+            &&& take == (b >> 63 != 0 && b & 3u64 == 1)
+            &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack && w.slots == v.slots
+        }),
+    {
+        reveal(MixedScan::head_steps);
+        let c = self.code;
+        let z = c.at;
+        let b = z[0].active.slots[2].value;
+        c.mix_op(fs,id,neg,0);
+        c.mix_op(fs,id,neg,1);
+        c.mix_op(fs,id,neg,2);
+        c.mix_op(fs,id,neg,3);
+        c.mix_op(fs,id,neg,4);
+        c.mix_op(fs,id,neg,5);
+        c.mix_op(fs,id,neg,6);
+        c.mix_op(fs,id,neg,7);
+        c.mix_op(fs,id,neg,8);
+        c.mix_op(fs,id,neg,9);
+        self.high.advance(fs,neg);
+        c.mix_op(fs,id,neg,11);
+        let x = z[12].active.vm.stack.last().value;
+        assert(x == (b >> 63) & (b & 1u64) & ((b & 2u64 == 0) as u64));
+        assert((x != 0) == (b >> 63 != 0 && b & 3u64 == 1)) by(bit_vector)
+            requires x == (b >> 63) & (b & 1u64) & ((b & 2u64 == 0) as u64);
+        assert(fs[mixed_id(fs,id) as int].code@[12].kind == Kind::If(28));
+        assert(ext_equal(z[12].active.vm.stack.drop_last(),z[0].active.vm.stack));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn head(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires mixed_code(fs,id,neg),neg_code(fs,neg),self.head_steps(fs,id,neg),
+            self.code.at[0].active.vm.frame.pc == 0,self.code.at[0].active.slots.len() == 13,
+        ensures ({
+            let v = self.code.at[0].active;
+            let l = v.slots;
+            let w = self.code.at[30].active;
+            let m = w.slots;
+            &&& w.vm.frame.pc == 30 && w.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0]).update(10,m[10]) && m[10].value == u64::MAX
+            &&& m[0].value == mixed_head(l[0].value,l[3].value,l[2].value)
+        }),
+    {
+        reveal(MixedScan::head_steps);
+        let c = self.code;
+        let z = c.at;
+        let l = z[0].active.slots;
+        self.high_test(fs,id,neg);
+        if c.trial_start_taken(12) {
+            c.mix_op(fs,id,neg,13);
+            c.mix_op(fs,id,neg,14);
+            c.mix_op(fs,id,neg,15);
+            c.mix_op(fs,id,neg,16);
+            c.mix_op(fs,id,neg,17);
+            c.mix_op(fs,id,neg,18);
+            c.mix_op(fs,id,neg,19);
+            self.zeros.advance(fs,neg);
+            c.mix_flag(fs,id,neg,21,512);
+            assert(fs[mixed_id(fs,id) as int].code@[27].kind == Kind::End(None));
+            assert(ext_equal(z[27].active.vm.stack,z[0].active.vm.stack));
+        }
+        c.mix_op(fs,id,neg,28);
+        c.mix_op(fs,id,neg,29);
+        let m = z[30].active.slots;
+        assert(ext_equal(m,l.update(0,m[0]).update(10,m[10])));
+        assert(ext_equal(z[30].active.vm.stack,z[0].active.vm.stack));
+    }
+}
+
+impl SumPart {
+    #[verifier::opaque]
+    spec fn mix_steps(self,fs:Seq<Function>,t:usize,end:RowPoint,last:bool) -> bool {
+        let z = self.at;
+        &&& z.len() > 69 && string_dispatch(fs,t,z[30],z[31])
+        &&& self.steps(fs,t,31,34) && self.trial_start_if(fs,t,34,37)
+        &&& last == self.trial_start_taken(34)
+        &&& if last {string_dispatch(fs,t,z[35],end)}
+            else {self.steps(fs,t,37,69) && string_dispatch(fs,t,z[69],end)}
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn mix_difference(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires mixed_code(fs,id,neg),self.steps(fs,mixed_id(fs,id),37,51),
+            self.at[37].active.vm.frame.pc == 37,self.at[37].active.slots.len() == 13,
+        ensures ({
+            let v = self.at[37].active;
+            let l = v.slots;
+            let w = self.at[51].active;
+            let m = w.slots;
+            let n = (l[3].value % l[5].value) as u64;
+            &&& w.vm.frame.pc == 51 && w.vm.stack == v.vm.stack
+            &&& m == l.update(7,m[7]).update(8,m[8]).update(10,m[10])
+            &&& m[7].value == n && m[8].value == n.wrapping_sub(l[2].value)
+            &&& m[10].value == l[10].value & (n | m[8].value)
+        }),
+    {
+        let z = self.at;
+        let s = z[37].active.vm.stack;
+        self.mix_op(fs,id,neg,37);
+        self.mix_op(fs,id,neg,38);
+        self.mix_op(fs,id,neg,39);
+        self.mix_op(fs,id,neg,40);
+        assert(ext_equal(z[41].active.vm.stack,s));
+        self.mix_op(fs,id,neg,41);
+        self.mix_op(fs,id,neg,42);
+        self.mix_op(fs,id,neg,43);
+        self.mix_op(fs,id,neg,44);
+        assert(ext_equal(z[45].active.vm.stack,s));
+        self.mix_op(fs,id,neg,45);
+        self.mix_op(fs,id,neg,46);
+        self.mix_op(fs,id,neg,47);
+        self.mix_op(fs,id,neg,48);
+        self.mix_op(fs,id,neg,49);
+        self.mix_op(fs,id,neg,50);
+        assert(ext_equal(z[51].active.vm.stack,s));
+        let m = z[51].active.slots;
+        assert(ext_equal(m,z[37].active.slots.update(7,m[7]).update(8,m[8]).update(10,m[10])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn mix_ones(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires mixed_code(fs,id,neg),self.steps(fs,mixed_id(fs,id),51,65),
+            self.at[51].active.vm.frame.pc == 51,self.at[51].active.slots.len() == 13,
+        ensures ({
+            let v = self.at[51].active;
+            let l = v.slots;
+            let w = self.at[65].active;
+            let m = w.slots;
+            let x = l[7].value & l[8].value;
+            &&& w.vm.frame.pc == 65 && w.vm.stack == v.vm.stack
+            &&& m == l.update(9,m[9]).update(11,m[11]).update(12,m[12])
+            &&& m[11].value == l[11].value | (l[7].value ^ x)
+            &&& m[12].value == l[12].value | x
+        }),
+    {
+        let z = self.at;
+        let s = z[51].active.vm.stack;
+        self.mix_op(fs,id,neg,51);
+        self.mix_op(fs,id,neg,52);
+        self.mix_op(fs,id,neg,53);
+        self.mix_op(fs,id,neg,54);
+        assert(ext_equal(z[55].active.vm.stack,s));
+        self.mix_op(fs,id,neg,55);
+        self.mix_op(fs,id,neg,56);
+        self.mix_op(fs,id,neg,57);
+        self.mix_op(fs,id,neg,58);
+        self.mix_op(fs,id,neg,59);
+        self.mix_op(fs,id,neg,60);
+        assert(ext_equal(z[61].active.vm.stack,s));
+        self.mix_op(fs,id,neg,61);
+        self.mix_op(fs,id,neg,62);
+        self.mix_op(fs,id,neg,63);
+        self.mix_op(fs,id,neg,64);
+        assert(ext_equal(z[65].active.vm.stack,s));
+        let m = z[65].active.slots;
+        assert(ext_equal(m,z[51].active.slots.update(9,m[9]).update(11,m[11]).update(12,m[12])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn mix_visit(self,fs:Seq<Function>,id:usize,neg:usize,end:RowPoint,last:bool)
+        requires mixed_code(fs,id,neg),self.mix_steps(fs,mixed_id(fs,id),end,last),
+            self.at[30].active.vm.frame.pc == 30,self.at[30].active.slots.len() == 13,
+        ensures ({
+            let v = self.at[30].active;
+            let l = v.slots;
+            let m = end.active.slots;
+            let n = (l[3].value % l[5].value) as u64;
+            let d = n.wrapping_sub(l[2].value);
+            &&& last == (l[3].value < l[4].value) && end.active.vm.stack == v.vm.stack
+            &&& if last {end.active.vm.frame.pc == 70 && m == l} else {
+                &&& end.active.vm.frame.pc == 30 && mixed_preserved(l,m)
+                &&& m[10].value == l[10].value & (n | d)
+                &&& m[11].value == l[11].value | (n ^ (n & d))
+                &&& m[12].value == l[12].value | (n & d)
+                &&& m[3].value == l[3].value >> 1
+            }
+        }),
+    {
+        reveal(SumPart::mix_steps);
+        let z = self.at;
+        let code = fs[mixed_id(fs,id) as int].code@;
+        assert(code[30].kind == Kind::Loop);
+        self.mix_op(fs,id,neg,31);
+        self.mix_op(fs,id,neg,32);
+        self.mix_op(fs,id,neg,33);
+        assert(code[34].kind == Kind::If(37));
+        assert(ext_equal(z[34].active.vm.stack.drop_last(),z[30].active.vm.stack));
+        if last {
+            assert(code[35].kind == Kind::Break(70));
+        } else {
+            self.mix_difference(fs,id,neg);
+            self.mix_ones(fs,id,neg);
+            self.mix_op(fs,id,neg,65);
+            self.mix_op(fs,id,neg,66);
+            self.mix_op(fs,id,neg,67);
+            self.mix_op(fs,id,neg,68);
+            assert(ext_equal(z[69].active.vm.stack,z[30].active.vm.stack));
+            assert(code[69].kind == Kind::End(Some(30)));
+        }
+    }
+}
+
+
+impl MixedScan {
+    #[verifier::opaque]
+    spec fn loop_steps(self,fs:Seq<Function>,id:usize) -> bool {
+        &&& self.visits.len() > 0 && self.visits[0].at[30] == self.code.at[30]
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> {
+            let last = i+1 == self.visits.len();
+            let end = if last {self.code.at[70]} else {self.visits[i+1].at[30]};
+            (#[trigger] self.visits[i]).mix_steps(fs,mixed_id(fs,id),end,last)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn suffix(self,fs:Seq<Function>,id:usize,neg:usize,i:int,k:u64,slot:u64)
+        requires mixed_code(fs,id,neg),self.loop_steps(fs,id),
+            0 <= i < self.visits.len(),1 <= k <= 64,8 <= slot < 16,
+            ({
+                let v = self.visits[i].at[30].active;
+                let l = v.slots;
+                let b = l[2].value;
+                &&& v.vm.frame.pc == 30 && l.len() == 13
+                &&& k > 1 ==> l[4].value <= l[1].value >> k.wrapping_sub(1)
+                &&& l[4].value > 0 && b > 0
+                &&& l[3].value == if k < 64 {l[1].value >> k} else {0u64}
+                &&& l[5].value == if b >> 63 == 0 {b << 1} else {u64::MAX}
+            }),
+        ensures ({
+            let v = self.visits[i].at[30].active;
+            let l = v.slots;
+            let w = self.code.at[70].active;
+            let m = w.slots;
+            &&& self.visits.len()-i <= 65-k
+            &&& slot_set(mixed_state(m),slot) == (slot_set(mixed_state(l),slot)
+                    || (slot != 9 && slot != 10 && scan_target(l[1].value,l[2].value,l[4].value,k,slot)))
+            &&& stopped_at(l[1].value,l[4].value,k,m[3].value) && m[3].value < l[4].value
+            &&& w.vm.frame.pc == 70 && w.vm.stack == v.vm.stack && mixed_preserved(l,m)
+        }),
+        decreases self.visits.len()-i,
+    {
+        reveal(MixedScan::loop_steps);
+        let last = i+1 == self.visits.len();
+        let end = if last {self.code.at[70]} else {self.visits[i+1].at[30]};
+        let l = self.visits[i].at[30].active.slots;
+        let a = l[1].value;
+        let b = l[2].value;
+        let stop = l[4].value;
+        self.visits[i].mix_visit(fs,id,neg,end,last);
+        if last {
+            if scan_target(a,b,stop,k,slot) {
+                let u = choose |u:u64| k <= u < 64 && stop <= a >> u && #[trigger] trial_seen(a,b,u,slot);
+                assert(a >> u <= a >> k) by(bit_vector) requires k <= u < 64;
+                assert(false);
+            }
+            stop_here(a,stop,k,l[3].value);
+            return;
+        }
+        assert(k < 64);
+        scan_trial(a,b,k,l[5].value);
+        mixed_trial(l,end.active.slots,k,slot);
+        scan_next(a,b,k,slot,stop);
+        let t = (k+1) as u64;
+        assert((a >> k) >> 1 == if t < 64 {a >> t} else {0u64}) by(bit_vector)
+            requires k < 64,t == k+1;
+        assert(t.wrapping_sub(1) == k) by(bit_vector) requires t == k+1;
+        self.suffix(fs,id,neg,i+1,t,slot);
+        stop_back(a,stop,k,self.code.at[70].active.slots[3].value);
+    }
 }
 
 /// Shared space call and form-feed test, starting at PC 21 or PC 46.
