@@ -21864,7 +21864,7 @@ proof fn early_zero_covered(s:u64,a:u64,b:u64,low:u64,slot:u64)
 }
 
 // Successful instructions after the saturation check. A jump to PC
-// 501 leaves a separate obligation about the later scans.
+// 540 leaves a separate obligation about the later scans.
 pub struct SlotsOnesTrace {
     pub code: SumPart,
     pub run: NegCall,
@@ -21874,6 +21874,9 @@ pub struct SlotsOnesTrace {
     pub contiguous: NegCall,
     pub ordered: NegCall,
     pub reached: NegCall,
+    pub large: NegCall,
+    pub power: NegCall,
+    pub tail: ClockTailTrace,
 }
 
 impl SlotsOnesTrace {
@@ -21914,6 +21917,7 @@ impl SlotsOnesTrace {
         let c = self.code;
         &&& c.at.len() > 501 && self.guard_steps(fs,id,neg)
         &&& !c.trial_start_taken(346) ==> self.shifted_steps(r,fs,id,neg)
+        &&& !c.trial_start_taken(346) && self.scans_more() ==> self.top_steps(r,fs,id,neg)
         &&& c.trial_start_taken(346) ==> {
             &&& self.endpoint_steps(fs,id,used,347,self.wide)
             &&& self.endpoint_steps(fs,id,used,356,self.one)
@@ -22078,8 +22082,8 @@ impl SlotsOnesTrace {
     }
 
     pub closed spec fn remaining(self,r:TrialDispatch,slot:u64) -> bool {
-        let l = self.code.at[501].active.slots;
-        !self.code.trial_start_taken(346) && self.scans_more() ==> (
+        let l = self.code.at[540].active.slots;
+        !self.code.trial_start_taken(346) && self.scans_more() && !self.direct() ==> (
             (trial_seen(l[1].value,l[2].value,0,slot) ==> slot_set(l[0].value,slot)) ==>
             slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot)))
@@ -22676,6 +22680,7 @@ impl SlotsOnesTrace {
         requires slots_ones_code(fs,id,neg,used),self.shifted_steps(r,fs,id,neg),
             self.code.at[392].active.vm.frame.pc == 392,self.code.at[392].active.slots.len() == 19,
             !self.code.trial_start_taken(346),self.remaining(r,slot),8 <= slot < 16,
+            self.scans_more() ==> self.top_steps(r,fs,id,neg),
             ({let l = self.code.at[392].active.slots;
                 short_ready(l,slot) && !ones_guard(l[13].value,l[5].value)}),
         ensures ({
@@ -22686,7 +22691,11 @@ impl SlotsOnesTrace {
     {
         self.shifted_guard(r,fs,id,neg,used);
         reveal(SlotsOnesTrace::shifted_steps);
-        if self.scans_more() { return; }
+        if self.scans_more() {
+            assert(short_ready(self.code.at[501].active.slots,slot));
+            self.top_result(r,fs,id,neg,slot);
+            return;
+        }
         let c = self.code;
         let l = c.at[392].active.slots;
         let s = l[0].value;
@@ -22876,6 +22885,391 @@ proof fn tail_exact(s:u64,a:u64,b:u64,top:u64,slot:u64)
         tail_shape(a,b,top);
         ones_unreduced(a,b,k);
         tail_complete(a,b,top,k,j);
+    }
+}
+
+// This helper is also called after the general scans. Its VM semantics
+// only depend on its four incoming words, independently of their source.
+pub struct ClockTailTrace {
+    pub code: SumPart,
+    pub short: NegCall,
+    pub high: NegCall,
+    pub holes: NegCall,
+}
+
+impl ClockTailTrace {
+    spec fn flag_steps(self,fs:Seq<Function>,t:usize,p:int) -> bool {
+        let c = self.code;
+        &&& c.trial_start_if(fs,t,p,p+6)
+        &&& c.trial_start_taken(p) ==> c.steps(fs,t,p+1,p+5)
+            && string_dispatch(fs,t,c.at[p+5],c.at[p+6])
+    }
+
+    #[verifier::opaque]
+    spec fn steps(self,fs:Seq<Function>,t:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& z.len() == 64 && c.steps(fs,t,0,7)
+        &&& self.short.caller == z[7] && self.short.steps(fs,neg) && self.short.next == z[8]
+        &&& self.flag_steps(fs,t,8) && c.steps(fs,t,14,15) && c.trial_start_if(fs,t,15,43)
+        &&& c.trial_start_taken(15) ==> {
+            &&& c.steps(fs,t,16,25) && self.flag_steps(fs,t,25)
+            &&& c.steps(fs,t,31,36) && self.flag_steps(fs,t,36)
+            &&& string_dispatch(fs,t,z[42],z[43])
+        }
+        &&& c.steps(fs,t,43,46)
+        &&& self.high.caller == z[46] && self.high.steps(fs,neg) && self.high.next == z[47]
+        &&& c.steps(fs,t,47,54)
+        &&& self.holes.caller == z[54] && self.holes.steps(fs,neg) && self.holes.next == z[55]
+        &&& c.steps(fs,t,55,56) && self.flag_steps(fs,t,56) && c.steps(fs,t,62,63)
+    }
+
+    proof fn op(self,fs:Seq<Function>,t:usize,neg:usize,p:int)
+        requires tail_code(fs,t,neg),self.code.edge(fs,t,p),
+            self.code.at[p].active.vm.frame.pc == p,0 <= p < 63,p != 7,p != 46,p != 54,
+        ensures self.code.executed(fs,t,p,CLOCK_TAIL@[p]),
+    {
+        assert(fs[t as int].code@[p].kind == tail_op(p,neg));
+        self.code.execute(fs,t,p,CLOCK_TAIL@[p]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn flag(self,fs:Seq<Function>,t:usize,neg:usize,p:int,mask:u64)
+        requires tail_code(fs,t,neg),self.flag_steps(fs,t,p),
+            (p == 8 && mask == 2048) || (p == 25 && mask == 4096)
+                || (p == 36 && mask == 8192) || (p == 56 && mask == 512),
+            self.code.at[p].active.vm.frame.pc == p,self.code.at[p].active.slots.len() == 4,
+        ensures ({
+            let a = self.code.at[p].active;
+            let b = self.code.at[p+6].active;
+            &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == if self.code.trial_start_taken(p) {a.slots[0].value | mask}
+                else {a.slots[0].value}
+        }),
+    {
+        let c = fs[t as int].code@;
+        let z = self.code.at;
+        assert(c[p].kind == Kind::If((p+6) as usize));
+        if self.code.trial_start_taken(p) {
+            self.op(fs,t,neg,p+1);
+            self.op(fs,t,neg,p+2);
+            self.op(fs,t,neg,p+3);
+            self.op(fs,t,neg,p+4);
+            assert(CLOCK_TAIL@[p+2] == Kind::Local(Local::Push(mask)));
+            assert(c[p+5].kind == Kind::End(None));
+            assert(ext_equal(z[p+5].active.vm.stack,z[p].active.vm.stack.drop_last()));
+        }
+        let m = z[p+6].active.slots;
+        assert(ext_equal(m,z[p].active.slots.update(0,m[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn start(self,fs:Seq<Function>,t:usize,neg:usize)
+        requires tail_code(fs,t,neg),neg_code(fs,neg),self.steps(fs,t,neg),
+            self.code.at[0].active.vm.frame.pc == 0,self.code.at[0].active.slots.len() == 4,
+        ensures ({
+            let a = self.code.at[0].active;
+            let b = self.code.at[14].active;
+            &&& b.vm.frame.pc == 14 && b.vm.stack == a.vm.stack
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == tail_first(a.slots[0].value,a.slots[1].value)
+        }),
+    {
+        reveal(ClockTailTrace::steps);
+        let z = self.code.at;
+        self.op(fs,t,neg,0);
+        self.op(fs,t,neg,1);
+        self.op(fs,t,neg,2);
+        self.op(fs,t,neg,3);
+        self.op(fs,t,neg,4);
+        self.op(fs,t,neg,5);
+        self.op(fs,t,neg,6);
+        self.short.advance(fs,neg);
+        self.flag(fs,t,neg,8,2048);
+        assert(ext_equal(z[14].active.vm.stack,z[0].active.vm.stack));
+        assert(ext_equal(z[14].active.slots,z[0].active.slots.update(0,z[14].active.slots[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn middle(self,fs:Seq<Function>,t:usize,neg:usize)
+        requires tail_code(fs,t,neg),self.steps(fs,t,neg),
+            self.code.at[14].active.vm.frame.pc == 14,self.code.at[14].active.slots.len() == 4,
+        ensures ({
+            let a = self.code.at[14].active;
+            let b = self.code.at[43].active;
+            &&& b.vm.frame.pc == 43 && b.vm.stack == a.vm.stack
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == tail_middle(a.slots[0].value,a.slots[3].value)
+        }),
+    {
+        reveal(ClockTailTrace::steps);
+        let c = self.code;
+        let z = c.at;
+        let s = z[14].active.vm.stack;
+        self.op(fs,t,neg,14);
+        assert(fs[t as int].code@[15].kind == Kind::If(43));
+        assert(ext_equal(z[15].active.vm.stack.drop_last(),s));
+        if c.trial_start_taken(15) {
+            self.op(fs,t,neg,16);
+            self.op(fs,t,neg,17);
+            self.op(fs,t,neg,18);
+            self.op(fs,t,neg,19);
+            self.op(fs,t,neg,20);
+            self.op(fs,t,neg,21);
+            self.op(fs,t,neg,22);
+            self.op(fs,t,neg,23);
+            self.op(fs,t,neg,24);
+            self.flag(fs,t,neg,25,4096);
+            assert(ext_equal(z[31].active.vm.stack,s));
+            self.op(fs,t,neg,31);
+            self.op(fs,t,neg,32);
+            self.op(fs,t,neg,33);
+            self.op(fs,t,neg,34);
+            self.op(fs,t,neg,35);
+            self.flag(fs,t,neg,36,8192);
+            assert(ext_equal(z[42].active.vm.stack,s));
+            assert(fs[t as int].code@[42].kind == Kind::End(None));
+        }
+        assert(ext_equal(z[43].active.slots,z[14].active.slots.update(0,z[43].active.slots[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn result(self,fs:Seq<Function>,t:usize,neg:usize)
+        requires tail_code(fs,t,neg),neg_code(fs,neg),self.steps(fs,t,neg),
+            self.code.at[0].active.vm.frame.pc == 0,self.code.at[0].active.slots.len() == 4,
+        ensures ({
+            let l = self.code.at[0].active.slots;
+            let v = self.code.at[63].active;
+            &&& v.vm.frame.pc == 63
+            &&& v.vm.stack.last().value == tail_word(l[0].value,l[1].value,l[2].value,l[3].value)
+        }),
+    {
+        reveal(ClockTailTrace::steps);
+        let z = self.code.at;
+        let l = z[0].active.slots;
+        self.start(fs,t,neg);
+        self.middle(fs,t,neg);
+        self.op(fs,t,neg,43);
+        self.op(fs,t,neg,44);
+        self.op(fs,t,neg,45);
+        self.high.advance(fs,neg);
+        self.op(fs,t,neg,47);
+        self.op(fs,t,neg,48);
+        self.op(fs,t,neg,49);
+        self.op(fs,t,neg,50);
+        self.op(fs,t,neg,51);
+        self.op(fs,t,neg,52);
+        self.op(fs,t,neg,53);
+        self.holes.advance(fs,neg);
+        self.op(fs,t,neg,55);
+        let top = l[2].value;
+        let p = l[3].value;
+        let w = (p | (p >> 1)) != 9223372036854775807u64;
+        let val = z[56].active.vm.stack.last().value;
+        assert((val != 0) == (top >> 63 == 0 || w)) by(bit_vector)
+            requires val == (((top >> 63 == 0) as u64) | (w as u64));
+        self.flag(fs,t,neg,56,512);
+        self.op(fs,t,neg,62);
+    }
+}
+
+spec fn top_special(b:u64) -> bool {
+    let x = b ^ 1u64;
+    b & 1u64 != 0 && x >= 4 && x & x.wrapping_sub(1) == 0
+}
+
+impl SlotsOnesTrace {
+    spec fn direct(self) -> bool {
+        self.code.trial_start_taken(522) && self.code.trial_start_taken(528)
+    }
+
+    #[verifier::opaque]
+    spec fn top_steps(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        let t = tail_id(fs,id);
+        let y = self.tail.code.at;
+        &&& z.len() > 540 && c.steps(fs,id,501,513)
+        &&& self.large.caller == z[513] && self.large.steps(fs,neg) && self.large.next == z[514]
+        &&& c.steps(fs,id,514,520)
+        &&& self.power.caller == z[520] && self.power.steps(fs,neg) && self.power.next == z[521]
+        &&& c.steps(fs,id,521,522) && c.trial_start_if(fs,id,522,537)
+        &&& if c.trial_start_taken(522) {
+            &&& c.steps(fs,id,523,528) && c.trial_start_if(fs,id,528,536)
+            &&& if c.trial_start_taken(528) {
+                &&& c.steps(fs,id,529,533)
+                &&& z[533].call(fs,y[0]) && y[0].active.id == t
+                &&& self.tail.steps(fs,t,neg) && y[63].active.id == t
+                &&& y[63].callers == y[0].callers && y[63].heaps == y[0].heaps
+                &&& y[63].resume(fs,r.exit)
+            } else { string_dispatch(fs,id,z[536],z[540]) }
+        } else {
+            &&& c.steps(fs,id,537,539) && string_dispatch(fs,id,z[539],z[540])
+        }
+    }
+
+    proof fn top_op(self,fs:Seq<Function>,id:usize,neg:usize,p:int)
+        requires slots_top_code(fs,id,neg),self.code.edge(fs,id,p),
+            self.code.at[p].active.vm.frame.pc == p,501 <= p < 540,
+            p != 513,p != 520,p != 533,
+        ensures self.code.executed(fs,id,p,SLOTS_TOP@[p-501]),
+    {
+        assert(fs[id as int].code@[p].kind == top_op(p,neg,tail_id(fs,id)));
+        self.code.execute(fs,id,p,SLOTS_TOP@[p-501]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn top_test(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_top_code(fs,id,neg),neg_code(fs,neg),self.top_steps(r,fs,id,neg),
+            self.code.at[501].active.vm.frame.pc == 501,self.code.at[501].active.slots.len() == 19,
+            ({let l = self.code.at[501].active.slots;
+                l[2].value != 3 && l[4].value == first_one(l[2].value)}),
+        ensures ({
+            let v = self.code.at[501].active;
+            let l = v.slots;
+            let ok = top_special(l[2].value);
+            let pc = if ok {523int} else {537int};
+            let w = self.code.at[pc].active;
+            &&& self.code.trial_start_taken(522) == ok
+            &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack
+            &&& w.slots == l.update(17,l[4]).update(14,w.slots[14])
+            &&& w.slots[14].value == l[2].value ^ l[4].value
+            &&& ok ==> l[4].value == 1
+        }),
+    {
+        reveal(SlotsOnesTrace::top_steps);
+        let z = self.code.at;
+        let l = z[501].active.slots;
+        let b = l[2].value;
+        let low = l[4].value;
+        let top = b ^ low;
+        self.top_op(fs,id,neg,501);
+        self.top_op(fs,id,neg,502);
+        self.top_op(fs,id,neg,503);
+        self.top_op(fs,id,neg,504);
+        self.top_op(fs,id,neg,505);
+        self.top_op(fs,id,neg,506);
+        self.top_op(fs,id,neg,507);
+        self.top_op(fs,id,neg,508);
+        self.top_op(fs,id,neg,509);
+        self.top_op(fs,id,neg,510);
+        self.top_op(fs,id,neg,511);
+        self.top_op(fs,id,neg,512);
+        self.large.advance(fs,neg);
+        self.top_op(fs,id,neg,514);
+        self.top_op(fs,id,neg,515);
+        self.top_op(fs,id,neg,516);
+        self.top_op(fs,id,neg,517);
+        self.top_op(fs,id,neg,518);
+        self.top_op(fs,id,neg,519);
+        self.power.advance(fs,neg);
+        self.top_op(fs,id,neg,521);
+        let val = z[522].active.vm.stack.last().value;
+        assert((val != 0) == top_special(b) && (top_special(b) ==> low == 1)) by(bit_vector)
+            requires top == b ^ low,b != 3,low == first_one(b),
+                val == (((low == 1) as u64) & (((top < 2) as u64 == 0) as u64)
+                    & ((top & top.wrapping_sub(1) == 0) as u64));
+        assert(fs[id as int].code@[522].kind == Kind::If(537));
+        assert(ext_equal(z[522].active.vm.stack.drop_last(),z[501].active.vm.stack));
+        assert(ext_equal(z[522].active.slots,l.update(17,l[4]).update(14,z[522].active.slots[14])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn route(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,slot:u64)
+        requires slots_top_code(fs,id,neg),neg_code(fs,neg),self.top_steps(r,fs,id,neg),
+            self.code.at[501].active.vm.frame.pc == 501,self.code.at[501].active.slots.len() == 19,
+            short_ready(self.code.at[501].active.slots,slot),
+        ensures ({
+            let c = self.code;
+            let v = c.at[501].active;
+            let l = v.slots;
+            let b = l[2].value;
+            let pc = if self.direct() {529int} else {540int};
+            let w = c.at[pc].active;
+            let m = w.slots;
+            &&& self.direct() == direct_tail(l[1].value,b,b ^ 1u64)
+            &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack
+            &&& m == l.update(17,m[17]).update(14,m[14])
+            &&& m[14].value == if top_special(b) {b ^ 1u64} else {0u64}
+            &&& m[17].value == if top_special(b) {b ^ 1u64} else {l[4].value}
+            &&& self.direct() ==> top_special(b)
+        }),
+    {
+        reveal(SlotsOnesTrace::top_steps);
+        self.top_test(r,fs,id,neg);
+        let c = self.code;
+        let z = c.at;
+        let l = z[501].active.slots;
+        let a = l[1].value;
+        let b = l[2].value;
+        let code = fs[id as int].code@;
+        if c.trial_start_taken(522) {
+            self.top_op(fs,id,neg,523);
+            self.top_op(fs,id,neg,524);
+            self.top_op(fs,id,neg,525);
+            self.top_op(fs,id,neg,526);
+            self.top_op(fs,id,neg,527);
+            assert(code[528].kind == Kind::If(536));
+            assert(ext_equal(z[528].active.vm.stack.drop_last(),z[501].active.vm.stack));
+            assert(c.trial_start_taken(528) == (a >> 1 < (b ^ 1u64)));
+            if !c.trial_start_taken(528) {assert(code[536].kind == Kind::Else(540));}
+        } else {
+            self.top_op(fs,id,neg,537);
+            self.top_op(fs,id,neg,538);
+            assert(code[539].kind == Kind::End(None));
+        }
+        let m = z[if self.direct() {529int} else {540int}].active.slots;
+        assert(ext_equal(m,l.update(17,m[17]).update(14,m[14])));
+        assert(direct_tail(a,b,b ^ 1u64) == (top_special(b) && a >> 1 < (b ^ 1u64))) by(bit_vector);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn direct_result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize)
+        requires slots_top_code(fs,id,neg),neg_code(fs,neg),self.top_steps(r,fs,id,neg),
+            self.direct(),self.code.at[529].active.vm.frame.pc == 529,
+            self.code.at[529].active.slots.len() == 19,
+        ensures ({
+            let l = self.code.at[529].active.slots;
+            &&& r.exit.active.vm.frame.pc == 534
+            &&& r.exit.active.vm.stack.last().value == tail_word(l[0].value,l[1].value,l[14].value,l[13].value)
+        }),
+    {
+        reveal(SlotsOnesTrace::top_steps);
+        let z = self.code.at;
+        let t = tail_id(fs,id);
+        let y = self.tail.code.at;
+        let l = z[529].active.slots;
+        self.top_op(fs,id,neg,529);
+        self.top_op(fs,id,neg,530);
+        self.top_op(fs,id,neg,531);
+        self.top_op(fs,id,neg,532);
+        assert(fs[id as int].code@[533].kind == Kind::Call(t));
+        let e = y[0].active.slots;
+        assert(e[0] == l[0] && e[1] == l[1] && e[2] == l[14] && e[3] == l[13]);
+        self.tail.result(fs,t,neg);
+        assert(y[63].callers.last() == z[533].active);
+        assert(r.exit.active.vm.stack == y[63].active.vm.stack);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn top_result(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,slot:u64)
+        requires slots_top_code(fs,id,neg),neg_code(fs,neg),self.top_steps(r,fs,id,neg),
+            self.code.at[501].active.vm.frame.pc == 501,self.code.at[501].active.slots.len() == 19,
+            short_ready(self.code.at[501].active.slots,slot),8 <= slot < 16,
+            self.remaining(r,slot),!self.code.trial_start_taken(346),self.scans_more(),
+        ensures ({
+            let l = self.code.at[501].active.slots;
+            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+                (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+        }),
+    {
+        self.route(r,fs,id,neg,slot);
+        let l = self.code.at[501].active.slots;
+        if self.direct() {
+            self.direct_result(r,fs,id,neg);
+            tail_exact(l[0].value,l[1].value,l[2].value,l[2].value ^ 1u64,slot);
+        }
     }
 }
 
