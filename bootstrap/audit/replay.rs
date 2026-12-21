@@ -1328,17 +1328,24 @@ mod call_regressions {
     }
 
     #[test]
-    fn three_table_includes_only_actual_proper_prefixes() {
+    fn three_paths_include_only_actual_proper_prefixes() {
         use omega64lang_core::control::Local;
         let mut fs=source::parse(COMPILER.as_bytes()).unwrap();
         let id=front_id(&fs,"fn clock_slots ");
         let neg=front_id(&fs,"fn not ");
-        let checked=|fs:&[Function]| omega64lang_core::front_guard::check_slots_three_return(fs,id,neg);
+        let checked=|fs:&[Function]| omega64lang_core::front_guard::check_slots_run(fs,id,neg);
         assert!(checked(&fs),"{:?}",&fs[id].code[..103]);
         let run=|fs:&[Function],a:u64,seed:u64| {
             let p=a>>1;
             let count=(64-p.leading_zeros()) as usize;
-            let ticks=38+44*count+10+15+7*usize::from(a>>63==0);
+            let sparse=(p & !(p>>1)).count_ones()>=2;
+            let low=p & p.wrapping_neg();
+            let middle=if sparse { 44*count+10 } else {
+                // Three tests (including the not call), then zero or more stores.
+                23 + 7*usize::from(p!=0) + 7*usize::from(p!=low)
+                    + if low<=1 {0} else if p%6==0 {14} else {21+7*usize::from(low>2)}
+            };
+            let ticks=38+middle+15+7*usize::from(a>>63==0);
             let mut want=seed;
             for j in 1..64 {want|=scalar_final(a>>j,3,true).1;}
             let mut got=0;
@@ -1360,8 +1367,8 @@ mod call_regressions {
                     assert_eq!(stack,[literal(42)]);
                 }
                 assert_eq!(vm.stats.ticks,budget);
-                assert_eq!(vm.stats.loop_visits[&fs[id].code[20].pos],count+1);
-                assert_eq!(slots[13].value,0);
+                assert_eq!(vm.stats.loop_visits.get(&fs[id].code[20].pos).copied(),sparse.then_some(count+1));
+                assert_eq!(slots[13].value,if sparse {0} else {p});
             }
             (got,want)
         };
@@ -1376,6 +1383,24 @@ mod call_regressions {
             }
         }
         assert_eq!(residues,63);
+        // p is zero or one of the 63*64/2 contiguous runs in a>>1.
+        let runs=(1..=63).flat_map(|n| (0..=63-n).map(move |lo| ((1u64<<n)-1)<<lo));
+        for p in std::iter::once(0).chain(runs) {
+            for a in [p<<1,(p<<1)|1] {
+                for seed in [0,0x8000_0000_0000_8107] {
+                    let (got,want)=run(&fs,a,seed);
+                    assert_eq!(got,want,"run {a} with seed {seed:#x}");
+                }
+            }
+        }
+        for (pc,a) in [(47,2),(57,6),(70,4),(78,8),(84,12),(84,3u64<<62)] {
+            let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
+            assert!(!checked(&fs));
+            let (got,want)=run(&fs,a,0);
+            // For 12 the zero-prefix epilogue masks the loss at PC 84.
+            if a==12 {assert_eq!(got,want);} else {assert_ne!(got,want,"pc {pc}");}
+            fs[id].code[pc].kind=old;
+        }
         for (pc,kind) in [(5,Kind::Local(Local::Push(4))),(21,Kind::Local(Local::Get(1))),
             (27,Kind::Local(Local::Push(0))),(29,Kind::Local(Local::Push(5))),
             (39,Kind::Local(Local::Push(2))),(91,Kind::Local(Local::Push(62))),
