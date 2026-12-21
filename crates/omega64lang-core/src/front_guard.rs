@@ -10140,6 +10140,138 @@ impl ColumnMath {
     }
 }
 
+/// Successful initialization of the four argument strings and digit
+/// buffer, indexed by the program counter before each instruction.
+pub struct ColumnInit {
+    pub at: Seq<RowPoint>,
+    pub ready: Seq<ReplayState>,
+}
+
+spec fn init_frame(a: RowPoint, b: RowPoint, pc: int, cost: int) -> bool {
+    &&& b.callers == a.callers && b.active.id == a.active.id
+    &&& b.active.vm.frame.pc == pc && b.active.vm.frame.base == a.active.vm.frame.base
+    &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+    &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.fuel + cost == a.active.vm.fuel
+    &&& b.heaps.len() > 0 && b.heaps.last().valid()
+}
+
+spec fn arg_bytes(i: int) -> Seq<u64> {
+    Seq::new(17,|j:int| COLUMN_ARGS@[i]@[j] as u64)
+}
+
+impl ColumnInit {
+    #[verifier::opaque]
+    spec fn edge(self, fs: Seq<Function>, id: usize, bytes: Seq<u8>, p: int) -> bool {
+        let a = self.at[p];
+        let b = self.at[p+1];
+        &&& a.active.id == id && b.active.id == id
+        &&& if p == 1 || p == 15 || p == 2 || p == 5 || p == 8 || p == 11 {
+            &&& parse_local(fs,id,a.active.vm,b.active.vm,a.active.slots,b.active.slots)
+            &&& b.heaps == a.heaps && b.callers == a.callers
+        } else if p == 0 || p == 14 || p == 4 || p == 7 || p == 10 || p == 13 {
+            a.moved(fs,seq![],b,self.ready[p])
+        } else {
+            a.moved(fs,bytes,b,self.ready[p])
+        }
+    }
+
+    pub closed spec fn steps(self, fs: Seq<Function>, id: usize, bytes: Seq<u8>) -> bool {
+        &&& self.at.len() == 17 && self.ready.len() == 16
+        &&& forall |p:int| 0 <= p < 16 ==> #[trigger] self.edge(fs,id,bytes,p)
+    }
+
+    proof fn buffer(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>, p: int)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,id,bytes), p == 0 || p == 14,
+            self.at[p].active.vm.frame.pc == p, self.at[p].active.slots.len() == 15,
+            self.at[p].heaps.len() > 0, self.at[p].heaps.last().valid(),
+        ensures ({
+            let a = self.at[p];
+            let b = self.at[p+2];
+            let h = a.heaps.last();
+            let j = if p == 0 {14int} else {11int};
+            &&& init_frame(a,b,p+2,3) && h.added(&b.heaps.last(),seq![])
+            &&& b.active.slots == a.active.slots.update(j,arg(h.words().len() as u64))
+        }),
+    {
+        reveal(ColumnInit::edge);
+        let a = self.at[p];
+        let b = self.at[p+1];
+        assert(self.edge(fs,id,bytes,p));
+        assert(self.edge(fs,id,bytes,p+1));
+        assert(a.active.kind(fs) == Kind::Op(12));
+        a.allocate_word(fs,seq![],b,self.ready[p]);
+        assert(b.active.vm.frame.pc == p+1);
+    }
+
+    proof fn string(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>, i: int)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,id,bytes), 0 <= i < 4,
+            ({
+                let p = 2+3*i;
+                let a = self.at[p];
+                &&& a.active.vm.frame.pc == p && a.active.slots.len() == 15
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+                &&& 0 < a.active.slots[14].value < a.heaps.last().words().len()
+            }),
+        ensures ({
+            let p = 2+3*i;
+            let a = self.at[p];
+            let b = self.at[p+3];
+            let h = a.heaps.last();
+            let x = self.at[p+2].heaps.last();
+            let z = b.heaps.last();
+            let n = h.words().len();
+            let t = a.active.slots[14].value as int;
+            &&& init_frame(a,b,p+3,5) && b.active.slots == a.active.slots
+            &&& h.added(&x,arg_bytes(i)) && x.edited(&z,t as usize,h.words()[t]@.push(n as u64))
+            &&& x.grew(&z,1) && z.words()[n as int]@ == arg_bytes(i)
+        }),
+    {
+        reveal(ColumnInit::edge);
+        let p = 2+3*i;
+        let a = self.at[p];
+        let read = self.at[p+1];
+        let write = self.at[p+2];
+        let b = self.at[p+3];
+        let h = a.heaps.last();
+        let n = h.words().len();
+        let s = a.active.vm.stack;
+        let t = a.active.slots[14];
+        assert(column_arg(fs[id as int].code@,bytes,i));
+        assert(self.edge(fs,id,bytes,p));
+        assert(self.edge(fs,id,bytes,p+1));
+        assert(self.edge(fs,id,bytes,p+2));
+        assert(i == 0 || i == 1 || i == 2 || i == 3);
+        assert(read.active.vm.frame.pc == p+1 && read.active.vm.stack == s.push(t));
+        assert(read.active.kind(fs) is Text);
+        read.allocate_word(fs,bytes,write,self.ready[p+1]);
+        match read.active.kind(fs) {
+            Kind::Text { start, end } => {
+                assert(bytes.subrange(start as int,end as int) == COLUMN_ARGS@[i]@);
+                assert(end-start == 17);
+                assert(ext_equal(Seq::new(17,|j:int| bytes[start+j] as u64),arg_bytes(i))) by {
+                    assert forall |j:int| 0 <= j < 17 implies
+                        #[trigger] bytes[start+j] == COLUMN_ARGS@[i]@[j] by {
+                        assert(bytes.subrange(start as int,end as int)[j] == bytes[start+j]);
+                    }
+                }
+            }
+            _ => {},
+        }
+        let x = write.heaps.last();
+        assert(h.added(&x,arg_bytes(i)));
+        assert(write.active.vm.stack == s.push(t).push(arg(n as u64)));
+        assert(write.active.kind(fs) == Kind::Op(16));
+        write.table_push(fs,b,self.ready[p+2]);
+        let m = s.len() as int;
+        assert(write.active.vm.stack[m] == t && write.active.vm.stack.last() == arg(n as u64));
+        assert(ext_equal(write.active.vm.stack.take(m),s));
+        assert(x.words()[t.value as int] == h.words()[t.value as int]);
+        assert(b.heaps.last().words()[n as int] == x.words()[n as int]);
+    }
+
+}
+
 /// A successful loop iteration. The string builder between arithmetic and
 /// PC 97 must preserve the caller, counter and three existing output tables.
 pub struct ColumnVisit {
