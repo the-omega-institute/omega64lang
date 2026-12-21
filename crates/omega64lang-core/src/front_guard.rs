@@ -22442,6 +22442,7 @@ spec fn short_ready(l:Seq<ReplayWord>,slot:u64) -> bool {
     &&& l[5].value == if b >> 63 == 0 { b << 1 } else { u64::MAX }
     &&& trial_seen(a,b,0,slot) ==> slot_set(l[0].value,slot)
     &&& zero_covered(l[0].value,a,b,slot) && low_ready(l[0].value,a,b)
+    &&& l[8].value == 0 && l[9].value == 0
     &&& l[12].value == 0 && l[18].value == 0
 }
 
@@ -25209,6 +25210,8 @@ impl SumPart {
 pub struct SingleScan {
     pub code: SumPart,
     pub few: NegCall,
+    pub easy: NegCall,
+    pub ones: SumPart,
     pub tail: ClockTailTrace,
     pub digit: NegCall,
     pub flip: NegCall,
@@ -25731,30 +25734,532 @@ proof fn single_needed(l:Seq<ReplayWord>,slot:u64)
     }
 }
 
+
+// The five easy slots are already present on the aggregate route.
+// A trial one either survives subtraction (kept) or changes (changed).
+spec fn accum_bits(s:u64,b:u64,kept:u64,changed:u64) -> u64 {
+    let common = kept & b;
+    let x = if kept ^ common != 0 {s | 4096u64} else {s};
+    let y = if common != 0 {x | 32768u64} else {x};
+    if (changed | b) ^ b != 0 {y | 8192u64} else {y}
+}
+
+#[verifier::spinoff_prover]
+proof fn accum_trial(s:u64,a:u64,b:u64,k:u64,kept:u64,changed:u64,slot:u64)
+    requires 8 <= slot < 16,b > 0,k < 64,s & 20224u64 == 20224u64,
+    ensures ({
+        let n = crate::division_proof::trial_word(a,b,k);
+        let mask = n & n.wrapping_sub(b);
+        slot_set(accum_bits(s,b,kept | mask,changed | (n ^ mask)),slot)
+            == (slot_set(accum_bits(s,b,kept,changed),slot) || trial_seen(a,b,k,slot))
+    }),
+{
+    let p = a >> k;
+    let n = crate::division_proof::trial_word(a,b,k);
+    let m = n & n.wrapping_sub(b);
+    let old = accum_bits(s,b,kept,changed);
+    let next = accum_bits(s,b,kept | m,changed | (n ^ m));
+    assert(p >> 0 == p) by(bit_vector);
+    clock_final_exact(old,p,b,false,slot);
+    assert(next == probe_bits(old,n,b)) by(bit_vector)
+        requires m == n & n.wrapping_sub(b),old == accum_bits(s,b,kept,changed),
+            next == accum_bits(s,b,kept | m,changed | (n ^ m));
+    let common = n & b;
+    let only = n ^ common;
+    let d = n.wrapping_sub(b);
+    let x = if only & d != 0 {old | 4096u64} else {old};
+    let y = if only ^ (only & d) != 0 {x | 8192u64} else {x};
+    assert(probe_bits(old,n,b) == if common & d != 0 {y | 32768u64} else {y}) by(bit_vector)
+        requires common == n & b,only == n ^ common,d == n.wrapping_sub(b),
+            x == if only & d != 0 {old | 4096u64} else {old},
+            y == if only ^ (only & d) != 0 {x | 8192u64} else {x};
+    assert(next == clock_final_bits(old,p,b,false));
+    assert(slot_set(old,slot) || slot == 12 || slot == 13 || slot == 15) by(bit_vector)
+        requires old == accum_bits(s,b,kept,changed),8 <= slot < 16,s & 20224u64 == 20224u64;
+}
+
+spec fn accum_state(l:Seq<ReplayWord>) -> u64 {
+    accum_bits(l[0].value,l[2].value,l[8].value,l[9].value)
+}
+
+spec fn accum_preserved(l:Seq<ReplayWord>,m:Seq<ReplayWord>) -> bool {
+    &&& m.len() == 19 && m[0] == l[0] && m[1] == l[1] && m[2] == l[2]
+    &&& m[5] == l[5] && m[14] == l[14] && m[17] == l[17]
+}
+
+impl SumPart {
+    proof fn accum_op(self,fs:Seq<Function>,id:usize,neg:usize,p:int)
+        requires accum_code(fs,id,neg),self.edge(fs,id,p),
+            self.at[p].active.vm.frame.pc == p,933 <= p < 971,
+        ensures self.executed(fs,id,p,SLOTS_ACCUM@[p-933]),
+    {
+        self.execute(fs,id,p,SLOTS_ACCUM@[p-933]);
+    }
+
+    #[verifier::opaque]
+    spec fn accum_steps(self,fs:Seq<Function>,id:usize,end:RowPoint,last:bool) -> bool {
+        let z = self.at;
+        &&& z.len() > 966 && string_dispatch(fs,id,z[933],z[934])
+        &&& self.steps(fs,id,934,937) && self.trial_start_if(fs,id,937,940)
+        &&& last == self.trial_start_taken(937)
+        &&& if last {string_dispatch(fs,id,z[938],end)}
+            else {self.steps(fs,id,940,966) && string_dispatch(fs,id,z[966],end)}
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn accum_mask(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires accum_code(fs,id,neg),self.steps(fs,id,940,952),
+            self.at[940].active.vm.frame.pc == 940,self.at[940].active.slots.len() == 19,
+        ensures ({
+            let v = self.at[940].active;
+            let l = v.slots;
+            let w = self.at[952].active;
+            let m = w.slots;
+            let n = (l[13].value % l[5].value) as u64;
+            &&& w.vm.frame.pc == 952 && w.vm.stack == v.vm.stack
+            &&& m == l.update(6,m[6]).update(7,m[7]).update(11,m[11])
+            &&& m[6].value == n && m[11].value == n & n.wrapping_sub(l[2].value)
+        }),
+    {
+        let z = self.at;
+        let s = z[940].active.vm.stack;
+        self.accum_op(fs,id,neg,940);
+        self.accum_op(fs,id,neg,941);
+        self.accum_op(fs,id,neg,942);
+        self.accum_op(fs,id,neg,943);
+        assert(ext_equal(z[944].active.vm.stack,s));
+        self.accum_op(fs,id,neg,944);
+        self.accum_op(fs,id,neg,945);
+        self.accum_op(fs,id,neg,946);
+        self.accum_op(fs,id,neg,947);
+        assert(ext_equal(z[948].active.vm.stack,s));
+        self.accum_op(fs,id,neg,948);
+        self.accum_op(fs,id,neg,949);
+        self.accum_op(fs,id,neg,950);
+        self.accum_op(fs,id,neg,951);
+        assert(ext_equal(z[952].active.vm.stack,s));
+        let m = z[952].active.slots;
+        assert(ext_equal(m,z[940].active.slots.update(6,m[6]).update(7,m[7]).update(11,m[11])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn accum_store(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires accum_code(fs,id,neg),self.steps(fs,id,952,966),
+            self.at[952].active.vm.frame.pc == 952,self.at[952].active.slots.len() == 19,
+        ensures ({
+            let v = self.at[952].active;
+            let l = v.slots;
+            let w = self.at[966].active;
+            let m = w.slots;
+            &&& w.vm.frame.pc == 966 && w.vm.stack == v.vm.stack
+            &&& m == l.update(8,m[8]).update(9,m[9]).update(13,m[13])
+            &&& m[8].value == l[8].value | l[11].value
+            &&& m[9].value == l[9].value | (l[6].value ^ l[11].value)
+            &&& m[13].value == l[13].value >> 1
+        }),
+    {
+        let z = self.at;
+        let s = z[952].active.vm.stack;
+        self.accum_op(fs,id,neg,952);
+        self.accum_op(fs,id,neg,953);
+        self.accum_op(fs,id,neg,954);
+        self.accum_op(fs,id,neg,955);
+        assert(ext_equal(z[956].active.vm.stack,s));
+        self.accum_op(fs,id,neg,956);
+        self.accum_op(fs,id,neg,957);
+        self.accum_op(fs,id,neg,958);
+        self.accum_op(fs,id,neg,959);
+        self.accum_op(fs,id,neg,960);
+        self.accum_op(fs,id,neg,961);
+        assert(ext_equal(z[962].active.vm.stack,s));
+        self.accum_op(fs,id,neg,962);
+        self.accum_op(fs,id,neg,963);
+        self.accum_op(fs,id,neg,964);
+        self.accum_op(fs,id,neg,965);
+        assert(ext_equal(z[966].active.vm.stack,s));
+        let m = z[966].active.slots;
+        assert(ext_equal(m,z[952].active.slots.update(8,m[8]).update(9,m[9]).update(13,m[13])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn accum_visit(self,fs:Seq<Function>,id:usize,neg:usize,end:RowPoint,last:bool)
+        requires accum_code(fs,id,neg),self.accum_steps(fs,id,end,last),
+            self.at[933].active.vm.frame.pc == 933,self.at[933].active.slots.len() == 19,
+        ensures ({
+            let v = self.at[933].active;
+            let l = v.slots;
+            let m = end.active.slots;
+            let n = (l[13].value % l[5].value) as u64;
+            let mask = n & n.wrapping_sub(l[2].value);
+            &&& last == (l[13].value < l[17].value)
+            &&& end.active.vm.stack == v.vm.stack
+            &&& if last {end.active.vm.frame.pc == 967 && m == l} else {
+                &&& end.active.vm.frame.pc == 933 && accum_preserved(l,m)
+                &&& m[8].value == l[8].value | mask
+                &&& m[9].value == l[9].value | (n ^ mask)
+                &&& m[13].value == l[13].value >> 1
+            }
+        }),
+    {
+        reveal(SumPart::accum_steps);
+        let z = self.at;
+        let code = fs[id as int].code@;
+        assert(code[933].kind == Kind::Loop);
+        self.accum_op(fs,id,neg,934);
+        self.accum_op(fs,id,neg,935);
+        self.accum_op(fs,id,neg,936);
+        assert(code[937].kind == Kind::If(940));
+        assert(ext_equal(z[937].active.vm.stack.drop_last(),z[933].active.vm.stack));
+        if last {
+            assert(code[938].kind == Kind::Break(967));
+        } else {
+            self.accum_mask(fs,id,neg);
+            self.accum_store(fs,id,neg);
+            assert(code[966].kind == Kind::End(Some(933)));
+        }
+    }
+}
+
+impl SingleScan {
+    #[verifier::opaque]
+    spec fn many_steps(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& z.len() > 983 && c.steps(fs,id,909,914)
+        &&& self.easy.caller == z[914] && self.easy.steps(fs,neg) && self.easy.next == z[915]
+        &&& c.trial_start_if(fs,id,915,933)
+        &&& !c.trial_start_taken(915) ==> {
+            &&& self.aggregate_steps(fs,id)
+            &&& self.combine_steps(fs,id)
+            &&& self.finish_steps(fs,id,neg,r)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn many_route(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch)
+        requires accum_code(fs,id,neg),neg_code(fs,neg),self.many_steps(fs,id,neg,r),
+            self.code.at[909].active.vm.frame.pc == 909,self.code.at[909].active.slots.len() == 19,
+        ensures ({
+            let c = self.code;
+            let v = c.at[909].active;
+            let s = v.slots[0].value;
+            let mixed = c.trial_start_taken(915);
+            let pc = if mixed {916int} else {933int};
+            let w = c.at[pc].active;
+            &&& mixed == (s & 20224u64 != 20224u64)
+            &&& w.vm.frame.pc == pc && w.slots == v.slots && w.vm.stack == v.vm.stack
+        }),
+    {
+        reveal(SingleScan::many_steps);
+        let c = self.code;
+        c.execute(fs,id,909,Kind::Local(Local::Get(0)));
+        c.execute(fs,id,910,Kind::Local(Local::Push(20224)));
+        c.execute(fs,id,911,Kind::Op(7));
+        c.execute(fs,id,912,Kind::Local(Local::Push(20224)));
+        c.execute(fs,id,913,Kind::Op(10));
+        self.easy.advance(fs,neg);
+        assert(fs[id as int].code@[915].kind == Kind::If(933));
+        assert(ext_equal(c.at[915].active.vm.stack.drop_last(),c.at[909].active.vm.stack));
+    }
+
+    #[verifier::opaque]
+    spec fn aggregate_steps(self,fs:Seq<Function>,id:usize) -> bool {
+        &&& self.visits.len() > 0 && self.visits[0].at[933] == self.code.at[933]
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> {
+            let last = i+1 == self.visits.len();
+            let end = if last {self.code.at[967]} else {self.visits[i+1].at[933]};
+            (#[trigger] self.visits[i]).accum_steps(fs,id,end,last)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn aggregate(self,fs:Seq<Function>,id:usize,neg:usize,i:int,k:u64,slot:u64)
+        requires accum_code(fs,id,neg),self.aggregate_steps(fs,id),
+            0 <= i < self.visits.len(),1 <= k <= 64,8 <= slot < 16,
+            ({
+                let v = self.visits[i].at[933].active;
+                let l = v.slots;
+                let b = l[2].value;
+                &&& v.vm.frame.pc == 933 && l.len() == 19
+                &&& l[0].value & 20224u64 == 20224u64
+                &&& k > 1 ==> l[17].value <= l[1].value >> k.wrapping_sub(1)
+                &&& l[17].value > 0 && b > 0
+                &&& l[13].value == if k < 64 {l[1].value >> k} else {0u64}
+                &&& l[5].value == if b >> 63 == 0 {b << 1} else {u64::MAX}
+            }),
+        ensures ({
+            let v = self.visits[i].at[933].active;
+            let l = v.slots;
+            let w = self.code.at[967].active;
+            let m = w.slots;
+            &&& self.visits.len()-i <= 65-k
+            &&& slot_set(accum_state(m),slot) == (slot_set(accum_state(l),slot)
+                    || scan_target(l[1].value,l[2].value,l[17].value,k,slot))
+            &&& stopped_at(l[1].value,l[17].value,k,m[13].value) && m[13].value < l[17].value
+            &&& w.vm.frame.pc == 967 && w.vm.stack == v.vm.stack && accum_preserved(l,m)
+        }),
+        decreases self.visits.len()-i,
+    {
+        reveal(SingleScan::aggregate_steps);
+        let last = i+1 == self.visits.len();
+        let end = if last {self.code.at[967]} else {self.visits[i+1].at[933]};
+        let l = self.visits[i].at[933].active.slots;
+        let a = l[1].value;
+        let b = l[2].value;
+        let stop = l[17].value;
+        self.visits[i].accum_visit(fs,id,neg,end,last);
+        if last {
+            if scan_target(a,b,stop,k,slot) {
+                let u = choose |u:u64| k <= u < 64 && stop <= a >> u && #[trigger] trial_seen(a,b,u,slot);
+                assert(a >> u <= a >> k) by(bit_vector) requires k <= u < 64;
+                assert(false);
+            }
+            stop_here(a,stop,k,l[13].value);
+            return;
+        }
+        assert(k < 64);
+        scan_trial(a,b,k,l[5].value);
+        accum_trial(l[0].value,a,b,k,l[8].value,l[9].value,slot);
+        scan_next(a,b,k,slot,stop);
+        let t = (k+1) as u64;
+        assert((a >> k) >> 1 == if t < 64 {a >> t} else {0u64}) by(bit_vector)
+            requires k < 64,t == k+1;
+        assert(t.wrapping_sub(1) == k) by(bit_vector) requires t == k+1;
+        self.aggregate(fs,id,neg,i+1,t,slot);
+        stop_back(a,stop,k,self.code.at[967].active.slots[13].value);
+    }
+}
+
+impl SumPart {
+    spec fn ones_flag_steps(self,fs:Seq<Function>,t:usize,p:int) -> bool {
+        &&& self.trial_start_if(fs,t,p,p+6)
+        &&& self.trial_start_taken(p) ==> self.steps(fs,t,p+1,p+5)
+            && string_dispatch(fs,t,self.at[p+5],self.at[p+6])
+    }
+
+    #[verifier::opaque]
+    spec fn ones_steps(self,fs:Seq<Function>,t:usize) -> bool {
+        &&& self.at.len() == 33 && self.steps(fs,t,0,7) && self.ones_flag_steps(fs,t,7)
+        &&& self.steps(fs,t,13,14) && self.ones_flag_steps(fs,t,14)
+        &&& self.steps(fs,t,20,25) && self.ones_flag_steps(fs,t,25)
+        &&& self.steps(fs,t,31,32)
+    }
+
+    proof fn ones_op(self,fs:Seq<Function>,id:usize,neg:usize,p:int)
+        requires accum_code(fs,id,neg),self.edge(fs,accum_id(fs,id),p),
+            self.at[p].active.vm.frame.pc == p,0 <= p < 32,
+        ensures self.executed(fs,accum_id(fs,id),p,CLOCK_ONES@[p]),
+    {
+        self.execute(fs,accum_id(fs,id),p,CLOCK_ONES@[p]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ones_flag(self,fs:Seq<Function>,id:usize,neg:usize,p:int,mask:u64)
+        requires accum_code(fs,id,neg),self.ones_flag_steps(fs,accum_id(fs,id),p),
+            (p == 7 && mask == 4096) || (p == 14 && mask == 32768) || (p == 25 && mask == 8192),
+            self.at[p].active.vm.frame.pc == p,self.at[p].active.slots.len() == 5,
+        ensures ({
+            let a = self.at[p].active;
+            let b = self.at[p+6].active;
+            &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == if self.trial_start_taken(p) {a.slots[0].value | mask}
+                else {a.slots[0].value}
+        }),
+    {
+        let t = accum_id(fs,id);
+        let c = fs[t as int].code@;
+        let z = self.at;
+        assert(c[p].kind == Kind::If((p+6) as usize));
+        if self.trial_start_taken(p) {
+            self.ones_op(fs,id,neg,p+1);
+            self.ones_op(fs,id,neg,p+2);
+            self.ones_op(fs,id,neg,p+3);
+            self.ones_op(fs,id,neg,p+4);
+            assert(CLOCK_ONES@[p+2] == Kind::Local(Local::Push(mask)));
+            assert(c[p+5].kind == Kind::End(None));
+            assert(ext_equal(z[p+5].active.vm.stack,z[p].active.vm.stack.drop_last()));
+        }
+        let m = z[p+6].active.slots;
+        assert(ext_equal(m,z[p].active.slots.update(0,m[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ones_result(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires accum_code(fs,id,neg),self.ones_steps(fs,accum_id(fs,id)),
+            self.at[0].active.vm.frame.pc == 0,self.at[0].active.slots.len() == 5,
+        ensures ({
+            let l = self.at[0].active.slots;
+            let v = self.at[32].active;
+            &&& v.vm.frame.pc == 32
+            &&& v.vm.stack.last().value == accum_bits(l[0].value,l[1].value,l[2].value,l[3].value)
+        }),
+    {
+        reveal(SumPart::ones_steps);
+        let z = self.at;
+        let s = z[0].active.vm.stack;
+        self.ones_op(fs,id,neg,0);
+        self.ones_op(fs,id,neg,1);
+        self.ones_op(fs,id,neg,2);
+        self.ones_op(fs,id,neg,3);
+        assert(ext_equal(z[4].active.vm.stack,s));
+        self.ones_op(fs,id,neg,4);
+        self.ones_op(fs,id,neg,5);
+        self.ones_op(fs,id,neg,6);
+        self.ones_flag(fs,id,neg,7,4096);
+        self.ones_op(fs,id,neg,13);
+        self.ones_flag(fs,id,neg,14,32768);
+        self.ones_op(fs,id,neg,20);
+        self.ones_op(fs,id,neg,21);
+        self.ones_op(fs,id,neg,22);
+        self.ones_op(fs,id,neg,23);
+        self.ones_op(fs,id,neg,24);
+        self.ones_flag(fs,id,neg,25,8192);
+        self.ones_op(fs,id,neg,31);
+    }
+}
+
+impl SingleScan {
+    #[verifier::opaque]
+    spec fn combine_steps(self,fs:Seq<Function>,id:usize) -> bool {
+        let c = self.code;
+        let z = c.at;
+        let t = accum_id(fs,id);
+        let y = self.ones.at;
+        &&& c.steps(fs,id,967,971)
+        &&& z[971].call(fs,y[0]) && y[0].active.id == t
+        &&& self.ones.ones_steps(fs,t) && y[32].active.id == t
+        &&& y[32].callers == y[0].callers && y[32].heaps == y[0].heaps
+        &&& y[32].resume(fs,z[972]) && c.steps(fs,id,972,973)
+        &&& string_dispatch(fs,id,z[973],z[974])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn combine(self,fs:Seq<Function>,id:usize,neg:usize)
+        requires accum_code(fs,id,neg),self.combine_steps(fs,id),
+            self.code.at[967].active.vm.frame.pc == 967,self.code.at[967].active.slots.len() == 19,
+        ensures ({
+            let l = self.code.at[967].active.slots;
+            let w = self.code.at[974].active;
+            &&& w.vm.frame.pc == 974 && w.slots == l.update(0,w.slots[0])
+            &&& w.slots[0].value == accum_state(l)
+        }),
+    {
+        reveal(SingleScan::combine_steps);
+        let c = self.code;
+        let z = c.at;
+        let y = self.ones.at;
+        let l = z[967].active.slots;
+        c.accum_op(fs,id,neg,967);
+        c.accum_op(fs,id,neg,968);
+        c.accum_op(fs,id,neg,969);
+        c.accum_op(fs,id,neg,970);
+        assert(fs[id as int].code@[971].kind == Kind::Call(accum_id(fs,id)));
+        let e = y[0].active.slots;
+        assert(e[0] == l[0] && e[1] == l[2] && e[2] == l[8] && e[3] == l[9]);
+        self.ones.ones_result(fs,id,neg);
+        assert(y[32].callers.last() == z[971].active);
+        assert(z[972].active.vm.stack == y[32].active.vm.stack);
+        c.execute(fs,id,972,Kind::Local(Local::Set(0)));
+        assert(fs[id as int].code@[973].kind == Kind::End(None));
+    }
+}
+impl SingleScan {
+    spec fn finish_steps(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch) -> bool {
+        let c = self.code;
+        let z = c.at;
+        &&& z.len() > 983 && c.steps(fs,id,974,975) && c.trial_start_if(fs,id,975,983)
+        &&& c.trial_start_taken(975) ==> self.tail.after_steps(c,fs,id,neg,r)
+        &&& !c.trial_start_taken(975) ==> string_local(fs,id,z[983],r.exit)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn finish(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch)
+        requires slots_single_code(fs,id,neg),neg_code(fs,neg),self.finish_steps(fs,id,neg,r),
+            accum_code(fs,id,neg),slots_top_code(fs,id,neg),
+            self.code.at[974].active.vm.frame.pc == 974,self.code.at[974].active.slots.len() == 19,
+        ensures ({
+            let m = self.code.at[974].active.slots;
+            let s = m[0].value;
+            r.exit.active.vm.stack.last().value == if m[14].value != 0 {
+                tail_word(s,m[1].value,m[14].value,m[13].value)
+            } else {s}
+        }),
+    {
+        let c = self.code;
+        let z = c.at;
+        let m = z[974].active.slots;
+        c.execute(fs,id,974,Kind::Local(Local::Get(14)));
+        assert(fs[id as int].code@[975].kind == Kind::If(983));
+        if c.trial_start_taken(975) {
+            assert(z[976].active.vm.frame.pc == 976 && z[976].active.slots == m);
+            self.tail.after_result(c,fs,id,neg,r);
+        } else {
+            assert(z[983].active.vm.frame.pc == 983 && z[983].active.slots == m);
+            assert(fs[id as int].code@[983].kind == Kind::Local(Local::Get(0)));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn many_result(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch,slot:u64)
+        requires slots_single_code(fs,id,neg),neg_code(fs,neg),self.many_steps(fs,id,neg,r),
+            accum_code(fs,id,neg),slots_top_code(fs,id,neg),8 <= slot < 16,
+            self.code.at[933].active.vm.frame.pc == 933,self.code.at[933].active.slots.len() == 19,
+            !self.code.trial_start_taken(915),probe_ready(self.code.at[933].active.slots,slot),
+            self.code.at[933].active.slots[0].value & 20224u64 == 20224u64,
+        ensures ({
+            let l = self.code.at[933].active.slots;
+            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+                (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+        }),
+    {
+        reveal(SingleScan::many_steps);
+        reveal(SingleScan::aggregate_steps);
+        let z = self.code.at;
+        let l = z[933].active.slots;
+        let a = l[1].value;
+        let b = l[2].value;
+        let stop = l[17].value;
+        let s = l[0].value;
+        single_needed(l,slot);
+        assert(accum_bits(s,b,0,0) == s) by(bit_vector);
+        assert(accum_state(l) == s);
+        self.aggregate(fs,id,neg,0,1,slot);
+        self.combine(fs,id,neg);
+        let m = z[974].active.slots;
+        let v = m[0].value;
+        assert(slot_set(v,slot) == (slot_set(s,slot) || scan_target(a,b,stop,1,slot)));
+        if scan_target(a,b,stop,1,slot) {
+            let k = choose |k:u64| 1 <= k < 64 && stop <= a >> k && #[trigger] trial_seen(a,b,k,slot);
+            assert(pair_seen(a,b,slot));
+        }
+        self.finish(fs,id,neg,r);
+        if l[14].value != 0 {
+            assert(stop == l[14].value);
+            scanned_tail(v,a,b,stop,m[13].value,slot);
+        }
+    }
+}
+
 impl SingleScan {
     spec fn steps(self,fs:Seq<Function>,id:usize,neg:usize,r:TrialDispatch) -> bool {
         let c = self.code;
         let z = c.at;
         &&& self.setup_steps(fs,id,neg)
-        &&& c.trial_start_taken(811) ==> {
+        &&& if c.trial_start_taken(811) {
             &&& self.loop_steps(fs,id,r)
-            &&& !self.hit ==> {
-                &&& z.len() > 983 && z[974] == self.after
-                &&& c.steps(fs,id,974,975) && c.trial_start_if(fs,id,975,983)
-                &&& c.trial_start_taken(975) ==> self.tail.after_steps(c,fs,id,neg,r)
-                &&& !c.trial_start_taken(975) ==> string_local(fs,id,z[983],r.exit)
-            }
-        }
+            &&& !self.hit ==> z[974] == self.after && self.finish_steps(fs,id,neg,r)
+        } else {self.many_steps(fs,id,neg,r)}
     }
 
-    // The multi-slot branch begins at PC 909.
+    // Only an incomplete easy mask can enter the mixed scan.
     spec fn pending(self,r:TrialDispatch,slot:u64) -> bool {
         let c = self.code;
         let out = r.exit.active.vm.stack.last().value;
-        if !c.trial_start_taken(811) {
-            let v = c.at[909].active;
+        if !c.trial_start_taken(811) && c.trial_start_taken(915) {
+            let v = c.at[916].active;
             let l = v.slots;
-            v.vm.frame.pc == 909 && l.len() == 19 && probe_ready(l,slot) ==>
+            v.vm.frame.pc == 916 && l.len() == 19 && probe_ready(l,slot) && l[0].value & 20224u64 != 20224u64 ==>
                 slot_set(out,slot) == (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
         } else {true}
     }
@@ -25780,7 +26285,13 @@ impl SingleScan {
         let x = l[10].value;
         let stop = l[17].value;
         self.divisor_mask(fs,id,neg);
-        if !c.trial_start_taken(811) { return; }
+        if !c.trial_start_taken(811) {
+            self.many_route(fs,id,neg,r);
+            if !c.trial_start_taken(915) {
+                self.many_result(fs,id,neg,r,slot);
+            }
+            return;
+        }
         single_needed(l,slot);
         self.polarity(fs,id,neg);
         reveal(SingleScan::loop_steps);
@@ -25796,12 +26307,9 @@ impl SingleScan {
         }
         let m = z[974].active.slots;
         assert(m.len() == 19 && m[0].value == s && m[14] == l[14]);
-        c.execute(fs,id,974,Kind::Local(Local::Get(14)));
-        assert(fs[id as int].code@[975].kind == Kind::If(983));
-        if c.trial_start_taken(975) {
-            assert(l[14].value != 0 && stop == l[14].value);
-            assert(z[976].active.vm.frame.pc == 976 && z[976].active.slots == m);
-            self.tail.after_result(c,fs,id,neg,r);
+        self.finish(fs,id,neg,r);
+        if l[14].value != 0 {
+            assert(stop == l[14].value);
             assert(scan_target(a,b,stop,1,slot) ==> slot_set(s,slot)) by {
                 if scan_target(a,b,stop,1,slot) {
                     let k = choose |k:u64| 1 <= k < 64 && stop <= a >> k && #[trigger] trial_seen(a,b,k,slot);
@@ -25809,11 +26317,6 @@ impl SingleScan {
                 }
             }
             scanned_tail(s,a,b,stop,m[13].value,slot);
-        } else {
-            assert(l[14].value == 0);
-            assert(z[983].active.vm.frame.pc == 983 && z[983].active.slots == m);
-            assert(fs[id as int].code@[983].kind == Kind::Local(Local::Get(0)));
-            assert(r.exit.active.vm.stack.last().value == s);
         }
     }
 }
