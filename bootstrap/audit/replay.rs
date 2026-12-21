@@ -1226,6 +1226,72 @@ mod call_regressions {
     }
 
     #[test]
+    fn clock_remainder_prefix_writes_the_exact_euclidean_trace() {
+        use omega64lang_core::control::Local;
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let clock = front_id(&fs,"fn clock_board ");
+        let word = front_id(&fs,"fn append_word ");
+        assert!(omega64lang_core::front_guard::check_append_word(&fs,word));
+        let run = |fs:&[Function],x:u64,y:u64,budget:usize,stop:usize| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let nodes = vm.allocate(b"N").unwrap();
+            let other = vm.allocate(b"unchanged").unwrap();
+            let mut slots = [Word::default();64];
+            slots[0] = literal(x);
+            slots[1] = literal(y);
+            slots[7] = nodes;
+            let start = vm.stats.ticks;
+            vm.fuel = budget;
+            let mut stack = vec![literal(42)];
+            let err = vm.function(clock,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack)
+                .unwrap_err();
+            let (id,pc) = if stop < 8 { (word,stop) } else { (clock,stop) };
+            let pos = fs[id].code[pc].pos;
+            assert!(err.contains(&format!("fn {id}, source byte {pos}: tick limit exceeded")), "{err}");
+            assert_eq!(vm.stats.ticks-start,budget);
+            assert_eq!(vm.bytes(other.value).unwrap(),b"unchanged");
+            if stop == 39 { assert_eq!(stack,[literal(42)]); }
+            (vm.bytes(nodes.value).unwrap(),slots[11].value,slots[12].value,slots[13].value,slots[14].value)
+        };
+        let check = |x:u64,y:u64| {
+            let (mut a,mut b,mut odd,mut count) = (x,y,1,0usize);
+            let mut text = String::from("N");
+            while b != 0 {
+                odd &= b;
+                (a,b) = (b,a%b);
+                count += 1;
+                text.push_str(&format!(" {b}"));
+            }
+            assert!(count <= 92 && text.len()-1 <= 2048);
+            let got = run(&fs,x,y,25+52*count,39);
+            assert_eq!(got,(text.into_bytes(),count as u64,odd,a,0));
+        };
+        for (a,b) in [(0,1),(8,8),(22,5),(203,895),(u64::MAX-1,u64::MAX),(u64::MAX,3)] {
+            check(a,b);
+        }
+        let (mut x,mut y) = (1u64,1u64);
+        for count in 1..=92 {
+            check(x,y);
+            if count < 92 { (x,y) = (y,x+y); }
+        }
+        // A depleted call can have written the separator or even the digits.
+        for (budget,pc,want) in [(48,3,"N "),(53,6,"N 2")] {
+            assert_eq!(run(&fs,22,5,budget,pc).0,want.as_bytes());
+        }
+        let good = run(&fs,22,5,181,39);
+        for (id,pc,op) in [(clock,27,Local::Get(14)),(word,1,Local::Push(33)),
+                            (word,4,Local::Push(0))] {
+            let old = std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(op));
+            if id == word { assert!(!omega64lang_core::front_guard::check_append_word(&fs,word)); }
+            let wrong = run(&fs,22,5,181,39);
+            assert_ne!(wrong.0,good.0);
+            assert_eq!(wrong.1,good.1);
+            fs[id].code[pc].kind = old;
+        }
+    }
+
+    #[test]
     fn increment_selector_covers_the_actual_addition_columns() {
         use omega64lang_core::control::Local;
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();

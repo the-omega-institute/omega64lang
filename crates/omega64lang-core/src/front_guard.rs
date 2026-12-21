@@ -13714,6 +13714,155 @@ impl ColumnCall {
 
 }
 
+const APPEND_WORD: [Kind;7] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Push};
+    [L(Get(0)),L(Push(32)),Op(16),L(Get(0)),L(Get(1)),Op(21),L(Push(0))]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn append_code(fs:Seq<Function>,word:usize) -> bool {
+    let f = fs[word as int];
+    &&& word < fs.len() && f.args == 2 && f.slots == 2 && f.code@.len() == 8
+    &&& forall |i:int| 0 <= i < 7 ==> (#[trigger] f.code@[i]).kind == APPEND_WORD@[i]
+    &&& f.code@[7].kind == Kind::Finish
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> append_code(fs@,word),
+))]
+pub fn check_append_word(fs:&[Function],word:usize) -> bool {
+    if word >= fs.len() { return false; }
+    let f = &fs[word];
+    let c = &f.code;
+    if f.args != 2 || f.slots != 2 || c.len() != 8 { return false; }
+    let mut p = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant p <= 7, c.len() == 8, c@ == fs@[word as int].code@,
+            forall |i:int| 0 <= i < p ==> (#[trigger] c@[i]).kind == APPEND_WORD@[i],
+        decreases 7-p,
+    ))]
+    while p < 7 {
+        if !same_div_op(c[p].kind,APPEND_WORD[p]) { return false; }
+        p += 1;
+    }
+    matches!(c[7].kind,Kind::Finish)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl RowPoint {
+    proof fn put_decimal(self, fs:Seq<Function>, b:RowPoint, ready:ReplayState)
+        requires self.moved(fs,seq![],b,ready),
+            self.active.id < fs.len(),
+            self.active.vm.frame.pc+1 < fs[self.active.id as int].code@.len(),
+            self.active.kind(fs) == Kind::Op(21),
+            self.active.vm.stack.len() == self.active.vm.frame.base+2,
+            self.heaps.len() > 0 && self.heaps.last().valid(),
+        ensures ({
+            let a = self.active;
+            let u = a.vm;
+            let v = b.active.vm;
+            let h = self.heaps.last();
+            let z = b.heaps.last();
+            let n = u.frame.base as int;
+            let dst = u.stack[n].value as int;
+            let digits = crate::business_render::decimal(u.stack.last().value);
+            &&& b.heaps == self.heaps.push(z) && z.valid() && 0 < dst < h.words().len()
+            &&& h.edited(&z,dst as usize,h.words()[dst]@+ascii_column(digits))
+            &&& h.grew(&z,digits.len() as int)
+            &&& b.callers == self.callers && b.active.id == a.id && b.active.slots == a.slots
+            &&& v.frame.pc == u.frame.pc+1 && v.frame.depth == u.frame.depth
+            &&& v.frame.base == n && v.stack == u.stack.take(n) && v.fuel+3 == u.fuel
+        }),
+    {
+        let h = &self.heaps.last();
+        let z = &b.heaps.last();
+        let u = self.active.vm;
+        let n = u.frame.base as int;
+        let k = Kind::Op(21);
+        buffer_arity(k);
+        let out = choose |r| #[trigger] buffer_completion(k,seq![],h,z,u.stack,ready.stack,
+            u.fuel,ready.fuel,r,Ok(()));
+        let args = u.stack.subrange(n,n+2);
+        assert(buffer_effect(k,seq![],h,z,args,out));
+        assert(args[0] == u.stack[n] && args[1] == u.stack.last());
+        assert(out == Ok(None));
+        assert(h.decimal_effect(z,args[0].value as usize,args[1].value,true));
+    }
+}
+
+pub open spec fn remainder_text(r:u64) -> Seq<u64> {
+    seq![32u64] + ascii_column(crate::business_render::decimal(r))
+}
+
+pub struct AppendWordCall {
+    pub body: SumPart,
+}
+
+impl AppendWordCall {
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,word:usize,a:RowPoint,b:RowPoint) -> bool {
+        let x = self.body;
+        &&& a.call(fs,x.at[0]) && x.at[0].active.id == word
+        &&& x.steps(fs,word,0,7) && x.at[7].resume(fs,b)
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn append(self,fs:Seq<Function>,word:usize,a:RowPoint,b:RowPoint)
+        requires append_code(fs,word), self.steps(fs,word,a,b),
+            a.active.vm.stack.len() >= 2, a.heaps.len()>0, a.heaps.last().valid(),
+        ensures ({
+            let u = a.active;
+            let v = b.active;
+            let s = u.vm.stack;
+            let n = s.len()-2;
+            let dst = s[n].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let text = remainder_text(s.last().value);
+            &&& b.heaps.len() == a.heaps.len()+2 && z.valid() && 0 < dst < h.words().len()
+            &&& h.edited(&z,dst as usize,h.words()[dst]@+text)
+            &&& h.grew(&z,text.len() as int)
+            &&& v.vm.stack == s.take(n).push(arg(0))
+            &&& v.id == u.id && v.slots == u.slots && v.vm.frame.pc == u.vm.frame.pc+1
+            &&& v.vm.frame.base == u.vm.frame.base && v.vm.frame.depth == u.vm.frame.depth
+            &&& b.callers == a.callers && v.vm.fuel+13 == u.vm.fuel
+        }),
+    {
+        reveal(AppendWordCall::steps);
+        let x = self.body;
+        let v = x.at;
+        let s = a.active.vm.stack;
+        let n = s.len()-2;
+        let d = s[n].value as int;
+        assert(v[0].active.slots[0] == s[n] && v[0].active.slots[1] == s.last());
+        x.execute(fs,word,0,APPEND_WORD@[0]);
+        x.execute(fs,word,1,APPEND_WORD@[1]);
+        x.execute(fs,word,2,APPEND_WORD@[2]);
+        v[2].table_push(fs,v[3],x.ready[2]);
+        assert(ext_equal(v[3].active.vm.stack,s.take(n)));
+        x.execute(fs,word,3,APPEND_WORD@[3]);
+        x.execute(fs,word,4,APPEND_WORD@[4]);
+        x.execute(fs,word,5,APPEND_WORD@[5]);
+        v[5].put_decimal(fs,v[6],x.ready[5]);
+        assert(ext_equal(v[6].active.vm.stack,s.take(n)));
+        x.execute(fs,word,6,APPEND_WORD@[6]);
+        assert(v[7].callers.last() == a.active && v[7].callers.drop_last() == a.callers);
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let text = remainder_text(s.last().value);
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+text));
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            (#[trigger] z.words()[j]) == h.words()[j] by {
+            assert(z.words()[j] == v[3].heaps.last().words()[j]);
+        }
+    }
+}
+}
+
 const INCREMENTS: [Kind;39] = {
     use Kind::{Local as L,Op,If,End};
     use Local::{Get,Push,Set};
