@@ -498,6 +498,15 @@ use crate::buffer_rules::ReplayHeap;
 use crate::procedure::Instruction;
 use crate::Layout;
 
+// Classification changes local temporaries, while the same handle still
+// points to the same completed rows.
+pub open spec fn stored_rows(cells:Seq<u64>,outputs:Seq<u64>,views:Seq<Layout>) -> bool {
+    forall |i:int| 0 <= i < outputs.len() ==> {
+        &&& cells[11*i + 8] == #[trigger] outputs[i]
+        &&& cells[11*i + 9] == view_word(Some(views[i]))
+    }
+}
+
 /// Slots 8 and 9 are the result and its view in each completed row.
 /// The current row already contains op, the reserved flag word and k raw words.
 pub open spec fn row_storage(
@@ -508,11 +517,7 @@ pub open spec fn row_storage(
     &&& h.valid() && l[1] <= usize::MAX && h.handle(l[1] as usize)
     &&& outputs.len() == views.len() < 4096 && l[5] == 11 * outputs.len()
     &&& h.words()[l[1] as int]@.len() == l[5] + 2 + l[9]
-    &&& forall |i: int| 0 <= i < outputs.len() ==> {
-        let cells = h.words()[l[1] as int]@;
-        &&& cells[11*i + 8] == #[trigger] outputs[i]
-        &&& cells[11*i + 9] == view_word(Some(views[i]))
-    }
+    &&& stored_rows(h.words()[l[1] as int]@,outputs,views)
 }
 
 pub open spec fn row_prefix(
@@ -863,26 +868,7 @@ proof fn classification_preserves_row(
     assert(r.len() == 24 && r[1] == l[1] && r[5] == l[5]);
     assert(r[8] == l[8] && r[9] == l[9]);
     assert(r[13] == crate::operand_prefix(s).0 as u64);
-    let cells = h.words()[r[1] as int]@;
-    assert forall |i: int| 0 <= i < outputs.len() implies
-        cells[11*i + 8] == #[trigger] outputs[i]
-        && cells[11*i + 9] == view_word(Some(views[i])) by {
-        assert(h.words()[l[1] as int]@[11*i + 8] == outputs[i]);
-        assert(h.words()[l[1] as int]@[11*i + 9] == view_word(Some(views[i])));
-    }
-    assert(row_storage(h,r,outputs,views)) by {
-        assert(r[9] < 3 && r[8] < (1u64 << r[9]));
-        assert(h.valid() && r[1] <= usize::MAX && h.handle(r[1] as usize));
-        assert(outputs.len() == views.len() < 4096 && r[5] == 11 * outputs.len());
-        assert(cells.len() == r[5] + 2 + r[9]);
-        assert forall |i:int| 0 <= i < outputs.len() implies {
-            let words = h.words()[r[1] as int]@;
-            &&& words[11*i+8] == #[trigger] outputs[i]
-            &&& words[11*i+9] == view_word(Some(views[i]))
-        } by {
-            assert(cells[11*i+8] == outputs[i]);
-        }
-    }
+    assert(row_storage(h,r,outputs,views));
 }
 
 pub open spec fn get_word(
@@ -5426,6 +5412,7 @@ impl TrialPair {
         &&& self.next.active.id == id && self.next.heaps == e.heaps && self.next.callers == e.callers
     }
 
+    #[verifier::spinoff_prover]
     proof fn advance(self, fs: Seq<Function>, id: usize, child: usize, p: int, mask: int, g: u64)
         requires trial_code(fs,child), trial_pair_code(fs,id,child,p,mask,g),
             self.steps(fs,id,child), self.start.active.id == id, self.start.active.slots.len() == 27,
@@ -27839,6 +27826,50 @@ impl PackedLast {
     }
 
     #[verifier::spinoff_prover]
+    proof fn bytes(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_PACKED@,0),self.steps(fs,id),self.code.trial_start_taken(3),
+            self.code.at[4].active.vm.frame.pc == 4,self.code.at[4].active.slots.len() == 5,
+            self.code.at[4].active.slots[0].value < 128,
+        ensures ({
+            let l = self.code.at[4].active.slots;
+            self.exit().active.vm.stack.last().value == if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
+        }),
+    {
+        reveal(PackedLast::steps);
+        let c = self.code;
+        let z = c.at;
+        let p = z[4].active.slots[0].value;
+        let b = z[4].active.slots[1].value;
+        let code = fs[id as int].code@;
+        c.packed_op(fs,id,4);
+        c.packed_op(fs,id,5);
+        c.packed_op(fs,id,6);
+        c.packed_op(fs,id,7);
+        c.packed_op(fs,id,8);
+        c.packed_op(fs,id,9);
+        c.packed_op(fs,id,10);
+        c.packed_op(fs,id,11);
+        c.packed_op(fs,id,12);
+        c.packed_op(fs,id,13);
+        c.packed_op(fs,id,14);
+        c.packed_op(fs,id,15);
+        assert(z[16].active.slots[2].value == byte_pair(p) && z[16].active.slots[3].value == byte_b(b));
+        c.packed_op(fs,id,16);
+        c.packed_op(fs,id,17);
+        c.packed_op(fs,id,18);
+        c.packed_op(fs,id,19);
+        c.packed_op(fs,id,20);
+        c.packed_op(fs,id,21);
+        c.packed_op(fs,id,22);
+        c.packed_op(fs,id,23);
+        c.packed_op(fs,id,24);
+        assert(code[25].kind == Kind::If(29));
+        assert(c.trial_start_taken(25) == byte_hit(byte_pair(p),byte_b(b)));
+        last_seven(p,b);
+        if c.trial_start_taken(25) {c.packed_op(fs,id,26);} else {c.packed_op(fs,id,29);}
+    }
+
+    #[verifier::spinoff_prover]
     proof fn result(self,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,CLOCK_PACKED@,0),self.steps(fs,id),
             self.code.at[0].active.vm.frame.pc == 0,self.code.at[0].active.slots.len() == 5,
@@ -27859,32 +27890,7 @@ impl PackedLast {
         c.packed_op(fs,id,2);
         assert(code[3].kind == Kind::If(32));
         if c.trial_start_taken(3) {
-            c.packed_op(fs,id,4);
-            c.packed_op(fs,id,5);
-            c.packed_op(fs,id,6);
-            c.packed_op(fs,id,7);
-            c.packed_op(fs,id,8);
-            c.packed_op(fs,id,9);
-            c.packed_op(fs,id,10);
-            c.packed_op(fs,id,11);
-            c.packed_op(fs,id,12);
-            c.packed_op(fs,id,13);
-            c.packed_op(fs,id,14);
-            c.packed_op(fs,id,15);
-            assert(z[16].active.slots[2].value == byte_pair(p) && z[16].active.slots[3].value == byte_b(b));
-            c.packed_op(fs,id,16);
-            c.packed_op(fs,id,17);
-            c.packed_op(fs,id,18);
-            c.packed_op(fs,id,19);
-            c.packed_op(fs,id,20);
-            c.packed_op(fs,id,21);
-            c.packed_op(fs,id,22);
-            c.packed_op(fs,id,23);
-            c.packed_op(fs,id,24);
-            assert(code[25].kind == Kind::If(29));
-            assert(c.trial_start_taken(25) == byte_hit(byte_pair(p),byte_b(b)));
-            last_seven(p,b);
-            if c.trial_start_taken(25) {c.packed_op(fs,id,26);} else {c.packed_op(fs,id,29);}
+            self.bytes(fs,id);
         } else {
             c.packed_op(fs,id,32);
             c.packed_op(fs,id,33);
