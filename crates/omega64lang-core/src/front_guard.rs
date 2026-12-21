@@ -15038,6 +15038,200 @@ proof fn published_suffix(a:ReplayHeap,bytes:Seq<u8>,t:u64,u:u64,log:Seq<ColumnE
 }
 }
 
+pub type ColumnDispatch = Result<Option<Result<(),crate::procedure::DataFault<crate::procedure::BufferFault>>>,()>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The outer error is a pre-dispatch rejection. None delegates the
+/// instruction. A handled instruction may fail after changing the heap.
+pub struct ColumnStep {
+    pub kind: Kind,
+    pub base: usize,
+    pub stack: Seq<ReplayWord>,
+    pub post: Seq<ReplayWord>,
+    pub fuel: usize,
+    pub left: usize,
+    pub result: ColumnDispatch,
+    pub next: ReplayHeap,
+}
+
+impl ColumnStep {
+    pub open spec fn proceeds(self) -> bool {
+        self.result == Ok(None) || self.result == Ok(Some(Ok(())))
+    }
+
+    pub closed spec fn dispatch(self,h:ReplayHeap,bytes:Seq<u8>,t:u64,limit:nat) -> bool {
+        let unchanged = h == self.next && self.stack == self.post && self.fuel == self.left;
+        &&& self.next.valid() && self.left <= self.fuel
+        &&& match self.result {
+            Err(()) => unchanged,
+            Ok(r) => {
+                &&& t+1 < h.words().len()
+                &&& column_destination(self.kind,self.stack,self.base,t,limit,h.words().len())
+                &&& guard_six(&h,(t+1) as u64,self.kind,self.stack,self.base)
+                &&& r.is_some() == buffer_kind(self.kind)
+                &&& match r {
+                    None => unchanged,
+                    Some(out) => buffer_transition(self.kind,bytes,&h,&self.next,self.base,
+                        self.stack,self.post,self.fuel,self.left,out),
+                }
+            },
+        }
+    }
+
+    spec fn effect(self) -> ColumnEffect {
+        ColumnEffect { kind:self.kind, base:self.base, stack:self.stack, post:self.post,
+            fuel:self.fuel, left:self.left, out:self.result.unwrap().unwrap(), next:self.next }
+    }
+
+    spec fn append(self,log:Seq<ColumnEffect>) -> Seq<ColumnEffect> {
+        match self.result {
+            Ok(Some(_)) => log.push(self.effect()),
+            _ => log,
+        }
+    }
+}
+}
+
+/// The checker and buffer_step see the same pre-state. The host handles
+/// the delegated instruction only on Ok(None).
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(h).valid(),
+    ensures ({
+        let e = ColumnStep { kind, base, stack:old(s)@, post:final(s)@, fuel:*old(fuel),
+            left:*final(fuel), result:r, next:*final(h) };
+        e.dispatch(*old(h),bytes@,t,limit as nat)
+    }),
+))]
+pub fn column_buffer_step(kind:Kind,bytes:&[u8],h:&mut crate::buffer_rules::ReplayHeap,
+    s:&mut Vec<ReplayWord>,base:usize,fuel:&mut usize,t:u64,limit:usize) -> ColumnDispatch {
+    if !check_column_extension(kind,s,base,t,limit,h) { return Err(()); }
+    Ok(crate::procedure::buffer_step(kind,bytes,h,s,base,fuel))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn column_heap(a:ReplayHeap,path:Seq<ColumnStep>,n:nat) -> ReplayHeap {
+    if n == 0 { a } else { path[n-1].next }
+}
+
+/// Only successful dispatches may have a successor. A final rejected
+/// write or VM fault is retained in the path, including the remaining fuel.
+pub open spec fn column_path(a:ReplayHeap,bytes:Seq<u8>,t:u64,path:Seq<ColumnStep>) -> bool {
+    forall |i:int| 0 <= i < path.len() ==> {
+        let s = #[trigger] path[i];
+        &&& s.dispatch(column_heap(a,path,i as nat),bytes,t,a.words().len())
+        &&& i+1 < path.len() ==> s.proceeds()
+    }
+}
+
+pub closed spec fn column_log(path:Seq<ColumnStep>,n:nat) -> Seq<ColumnEffect>
+    decreases n,
+{
+    if n == 0 { seq![] } else { path[n-1].append(column_log(path,(n-1) as nat)) }
+}
+
+spec fn completed_writes(log:Seq<ColumnEffect>) -> bool {
+    forall |j:int| 0 <= j < log.len() ==> (#[trigger] log[j]).out.is_ok()
+}
+
+#[verifier::spinoff_prover]
+proof fn append_column(a:ReplayHeap,bytes:Seq<u8>,t:u64,log:Seq<ColumnEffect>,s:ColumnStep)
+    requires extensions(a,bytes,t,log), completed_writes(log),
+        watched_writes(a,log,(t+1) as u64),
+        s.dispatch(extended_heap(a,log,log.len()),bytes,t,a.words().len()),
+    ensures ({
+        let next = s.append(log);
+        &&& extensions(a,bytes,t,next) && watched_writes(a,next,(t+1) as u64)
+        &&& extended_heap(a,next,next.len()) == s.next
+        &&& s.proceeds() ==> completed_writes(next)
+        &&& next.len() == log.len() + (if s.result matches Ok(Some(_)) {1int} else {0int})
+        &&& (s.result matches Ok(Some(Err(_)))) ==> next.len() > 0 && next.last().out.is_err()
+    }),
+{
+    let next = s.append(log);
+    if let Ok(Some(r)) = s.result {
+        let e = s.effect();
+        let h = extended_heap(a,log,log.len());
+        assert(e.checked(bytes,t,a.words().len(),h));
+        assert(next == log.push(e));
+        assert forall |i:int| 0 <= i < next.len() implies {
+            let b = #[trigger] next[i];
+            &&& b.checked(bytes,t,a.words().len(),extended_heap(a,next,i as nat))
+            &&& i+1 < next.len() ==> b.out.is_ok()
+        } by {
+            assert(extended_heap(a,next,i as nat) == extended_heap(a,log,i as nat));
+            if i < log.len() {
+                assert(next[i] == log[i]);
+                assert(log[i].checked(bytes,t,a.words().len(),extended_heap(a,log,i as nat)));
+                assert(log[i].out.is_ok());
+            } else { assert(next[i] == e); }
+        }
+        assert forall |i:int| 0 <= i < next.len() implies {
+            let b = #[trigger] next[i];
+            guard_six(&extended_heap(a,next,i as nat),(t+1) as u64,b.kind,b.stack,b.base)
+        } by {
+            assert(extended_heap(a,next,i as nat) == extended_heap(a,log,i as nat));
+            if i < log.len() {
+                let old = log[i];
+                assert(guard_six(&extended_heap(a,log,i as nat),(t+1) as u64,
+                    old.kind,old.stack,old.base));
+            } else { assert(next[i] == e); }
+        }
+        if s.proceeds() {
+            assert forall |j:int| 0 <= j < next.len() implies (#[trigger] next[j]).out.is_ok() by {
+                if j < log.len() { assert(log[j].out.is_ok()); }
+                else { assert(next[j].out == r); }
+            }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+pub proof fn record_columns(a:ReplayHeap,bytes:Seq<u8>,t:u64,path:Seq<ColumnStep>,n:nat)
+    requires column_path(a,bytes,t,path), n <= path.len(),
+    ensures ({
+        let log = column_log(path,n);
+        &&& extensions(a,bytes,t,log) && watched_writes(a,log,(t+1) as u64)
+        &&& extended_heap(a,log,log.len()) == column_heap(a,path,n)
+        &&& log.len() <= n
+        &&& (n == 0 || path[n-1].proceeds()) ==>
+            forall |j:int| 0 <= j < log.len() ==> (#[trigger] log[j]).out.is_ok()
+        &&& n > 0 && (path[n-1].result matches Ok(Some(Err(_)))) ==>
+            log.len() > 0 && log.last().out.is_err()
+    }),
+    decreases n,
+{
+    if n > 0 {
+        let i = (n-1) as nat;
+        record_columns(a,bytes,t,path,i);
+        let s = path[i as int];
+        let log = column_log(path,i);
+        if i > 0 { assert(path[i-1].proceeds()); }
+        assert(completed_writes(log));
+        assert(s.dispatch(column_heap(a,path,i),bytes,t,a.words().len()));
+        append_column(a,bytes,t,log,s);
+    }
+}
+
+pub proof fn column_path_suffix(a:ReplayHeap,bytes:Seq<u8>,t:u64,u:u64,path:Seq<ColumnStep>)
+    requires a.valid(), 0 < t && t+2 < a.words().len(), t+1 == u,
+        a.words()[u as int]@.len() == 16,
+        column_path(a,bytes,t,path), path.len() > 0, path.last().proceeds(),
+        path.last().next.words()[u as int]@.len() == 42,
+    ensures ({
+        let log = column_log(path,path.len());
+        &&& extensions(a,bytes,t,log) && watched_writes(a,log,u)
+        &&& extended_heap(a,log,log.len()) == path.last().next
+        &&& forall |j:int| 0 <= j < log.len() ==> (#[trigger] log[j]).out.is_ok()
+        &&& board_suffix(&path.last().next,u)
+    }),
+{
+    record_columns(a,bytes,t,path,path.len());
+    published_suffix(a,bytes,t,u,column_log(path,path.len()));
+}
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 

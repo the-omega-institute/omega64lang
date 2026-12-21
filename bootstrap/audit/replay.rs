@@ -215,7 +215,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary ad898e213db59a2c0cd143462b8151a36a7be3e4083bbcd67bd4cd685428d92d 文本和缓冲区、数值、显式 K5、其余数据步骤分别由已证入口执行。宿主累计计费并翻译诊断。测试在执行前核对字段、扩表写入及已发布的证明文字。
+    // verus-boundary 011e0669c18fc4212983345b6df485651c22d34800c2599854ae99f959b641c5 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5 或宿主步骤。累计实耗并翻译拒绝和执行错误。
     fn step(
         &mut self,
         kind: Kind,
@@ -231,14 +231,17 @@ impl Interpreter<'_> {
             }
         }
         #[cfg(test)]
-        if let Some((sums, limit)) = self.stats.columns {
-            if !omega64lang_core::front_guard::check_column_extension(
-                kind, stack, prefix, sums, limit, &self.heap,
-            ) {
-                return Err(format!("invalid table extension by {kind:?}"));
-            }
-        }
-        let result = match buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left) {
+        let watch = self.stats.columns;
+        #[cfg(not(test))]
+        let watch = None;
+        let dispatched = if let Some((sums, limit)) = watch {
+            omega64lang_core::front_guard::column_buffer_step(
+                kind, self.bytes, &mut self.heap, stack, prefix, &mut left, sums, limit,
+            ).map_err(|()| format!("invalid table extension by {kind:?}"))?
+        } else {
+            buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left)
+        };
+        let result = match dispatched {
             Some(out) => out.map_err(|e| data_error(e, buffer_error)),
             None => if let Some(result) = self.trace.arithmetic(kind, stack, prefix, &mut left) {
                 result.map_err(|e| data_error(e, |f| self.trace.numeric_error(f)))
@@ -1098,6 +1101,76 @@ mod call_regressions {
             assert_eq!(wrong.iter().zip(&good).position(|(x,y)| x != y),Some(bad));
             fs[id].code[pc].kind = saved;
         }
+    }
+
+    #[test]
+    fn guarded_buffer_dispatch_distinguishes_rejection_delegation_and_output_fault() {
+        use omega64lang_core::front_guard::column_buffer_step;
+        let mut vm = interpreter(&[],TICK_LIMIT);
+        let t = vm.allocate(&[]).unwrap();
+        let u = vm.allocate(&[]).unwrap();
+        vm.allocate(&[]).unwrap();
+        let limit = vm.heap.buffers().len();
+        let mut stack = vec![literal(42),u,t];
+        let mut fuel = 3;
+        let before = vm.heap.buffers().to_vec();
+        let dispatch = |kind,vm:&mut Interpreter<'_>,stack:&mut Vec<Word>,fuel:&mut usize|
+            column_buffer_step(kind,b"xy",&mut vm.heap,stack,1,fuel,t.value,limit);
+        assert_eq!(dispatch(Kind::Op(16),&mut vm,&mut stack,&mut fuel),Err(()));
+        assert_eq!(dispatch(Kind::Op(0),&mut vm,&mut stack,&mut fuel),Ok(None));
+        assert_eq!(vm.heap.buffers(),before);
+        assert_eq!(stack,[literal(42),u,t]);
+        assert_eq!(fuel,3);
+        stack.truncate(1);
+        let text = Kind::Text { start:0,end:2 };
+        assert_eq!(dispatch(text,&mut vm,&mut stack,&mut fuel),Ok(Some(Ok(()))));
+        assert_eq!(stack,[literal(42),literal(limit as u64)]);
+        assert_eq!(fuel,2);
+        let mut exhausted = 0;
+        assert_eq!(dispatch(text,&mut vm,&mut stack,&mut exhausted),
+                   Ok(Some(Err(DataFault::Output(Fault::Fuel)))));
+        assert_eq!(&vm.heap.buffers()[limit..],&[vec![120,121],vec![120,121]]);
+        assert_eq!(stack,[literal(42),literal(limit as u64)]);
+        assert_eq!(exhausted,0);
+    }
+
+    #[test]
+    fn parent_runs_both_table_extensions_under_one_watch() {
+        use omega64lang_core::front_guard::check_board_suffix;
+        let run = |src:&str,watch:bool,fault:bool| {
+            let fs = source::parse(src.as_bytes()).unwrap();
+            let find = |name:&str| fs.iter().position(|f| src[f.pos..].starts_with(name)).unwrap();
+            let parent = find("fn sel_column_proofs ");
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = src.as_bytes();
+            let mut slots = [Word::default();64];
+            for word in &mut slots[..5] { *word = vm.allocate(&[]).unwrap(); }
+            for word in &mut slots[22..28] { *word = vm.allocate(&[]).unwrap(); }
+            let mut stack = vec![literal(42)];
+            stack.extend_from_slice(&slots[25..28]);
+            let frame = ReplayFrame { pc:21,base:1,depth:2 };
+            vm.call(parent,find("fn sel_column_tables "),frame,&mut stack,|e| e).unwrap();
+            assert_eq!(stack.pop(),Some(literal(0)));
+            let u = slots[26].value;
+            if watch { vm.stats.columns = Some((slots[25].value,vm.heap.buffers().len())); }
+            let result = vm.function(parent,&mut slots,ReplayFrame { pc:23,..frame },&mut stack);
+            if fault {
+                let err = result.unwrap_err();
+                assert!(err.ends_with("invalid table extension by Op(15)"),"{err}");
+                assert_eq!(vm.heap.buffers()[u as usize].len(),40);
+            } else {
+                result.unwrap();
+                assert_eq!(stack,[literal(42),literal(0)]);
+                assert_eq!(slots[25..28].iter().map(|w| vm.heap.buffers()[w.value as usize].len())
+                    .collect::<Vec<_>>(),[113,42,40]);
+                assert!(check_board_suffix(&vm.heap,u));
+            }
+            (vm.heap.buffers().to_vec(),vm.heap.counters(),vm.stats.ticks,vm.fuel,stack,slots)
+        };
+        assert_eq!(run(COMPILER,true,false),run(COMPILER,false,false));
+        let bad = COMPILER.replacen("pairs ` ok` push buf >term",
+            "pairs 26 get 8 49 put pairs ` ok` push buf >term",1);
+        run(&bad,true,true);
     }
 
     #[test]
