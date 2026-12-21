@@ -850,6 +850,57 @@ mod call_regressions {
     }
 
     #[test]
+    fn column_call_checks_emitted_digits_operator_and_result() {
+        use omega64lang_core::{control::Local, front_guard::check_column_call};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs, "fn sel_column_proofs ");
+        let tables = front_id(&fs, "fn sel_column_tables ");
+        let pair = front_id(&fs, "fn sel_pair ");
+        let run = |fs: &[Function]| {
+            let mut vm = interpreter(fs, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let mut stack = vec![vm.allocate(&[]).unwrap(), vm.allocate(&[]).unwrap(),
+                                 vm.allocate(&[]).unwrap()];
+            let handles = stack.clone();
+            vm.call(parent,tables,ROOT_FRAME,&mut stack,|e| e).unwrap();
+            let read = |table: usize, i: usize| {
+                let h = vm.heap.buffers()[handles[table].value as usize][i];
+                String::from_utf8(vm.bytes(h).unwrap()).unwrap()
+            };
+            (0..16).map(|i| (read(0,i),read(1,i))).collect::<Vec<_>>()
+        };
+        let accepted = |fs: &[Function]| check_column_call(fs,parent,tables,COMPILER.as_bytes());
+        let original = run(&fs);
+        for (i,(witness,sound)) in original.iter().enumerate() {
+            let (a,b,c) = (((i>>2)&1) as i32, ((i>>1)&1) as i32, (i&1) as i32);
+            let (name,n) = if i < 8 { ("add",a+b+c) } else { ("sub",a-b-c) };
+            let bit = n.rem_euclid(2) as usize;
+            let mut args = ["bad";4];
+            args[2*bit + usize::from(!(0..2).contains(&n))] = "ok";
+            let digits = i%8;
+            assert_eq!(witness, &format!(" ( sum{digits:03b} {} )",["ok bad","bad ok"][bit]));
+            assert_eq!(sound, &format!(" ( {name}{digits:03b} {} )",args.join(" ")));
+        }
+        assert!(accepted(&fs));
+        let mut missed = Vec::new();
+        for (id,pc,kind,row) in [
+            (tables,80,Kind::Local(Local::Push(2)),0),
+            (tables,75,Kind::Local(Local::Get(13)),1),
+            (tables,61,fs[tables].code[72].kind,8),
+            (tables,90,fs[tables].code[91].kind,0),
+            (tables,95,Kind::Local(Local::Get(12)),0),
+            (pair,7,Kind::Local(Local::Get(3)),0),
+        ] {
+            let old = std::mem::replace(&mut fs[id].code[pc].kind,kind);
+            let changed = run(&fs);
+            assert_ne!(changed[row],original[row],"unchanged row {row} at {id}/{pc}");
+            if accepted(&fs) { missed.push((id,pc,changed[row].clone())); }
+            fs[id].code[pc].kind = old;
+        }
+        assert!(missed.is_empty(),"accepted changed strings {missed:?}");
+    }
+
+    #[test]
     fn column_loop_checks_count_order_and_return() {
         use omega64lang_core::{control::Local, front_guard::check_column_math};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
