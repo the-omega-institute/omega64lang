@@ -5250,7 +5250,25 @@ impl TrialCall {
         &&& self.exit.heaps == self.entered.heaps && self.exit.callers == self.entered.callers
         &&& self.exit.resume(fs,self.next)
     }
+    proof fn pad_fragment(k:nat)
+        requires k < 44,
+        ensures board_fragment(41).take(3int*k) + board_fragment(40)
+            == board_fragment(41).take(3int*(k+1)),
+    {
+        let w = board_fragment(41);
+        assert(ext_equal(w.take(3int*k) + board_fragment(40),w.take(3int*(k+1)))) by {
+            assert forall |j:int| 0 <= j < 3*(k+1) implies
+                (#[trigger] (w.take(3int*k) + board_fragment(40))[j]) == w.take(3int*(k+1))[j] by {
+                if j >= 3*k {
+                    assert((j-3*k)%3 == j%3);
+                    assert(board_fragment(40)[j-3*k] == w[j]);
+                }
+            }
+        }
+    }
 
+
+    #[verifier::spinoff_prover]
     proof fn written(self, fs: Seq<Function>, id: usize, high: bool)
         requires trial_code(fs,id), self.write(fs,id,high), self.at.len() == 28,
             ({
@@ -16790,16 +16808,7 @@ impl RowTrace {
         assert(z.words()[u as int] == m.words()[u as int]);
         assert(z.words()[src as int] == m.words()[src as int]);
         assert(z.words()[dst as int]@ == m.words()[dst as int]@ + board_fragment(40));
-        let w = board_fragment(41);
-        assert(ext_equal(w.take(3int*k) + board_fragment(40),w.take(3int*(k+1)))) by {
-            assert forall |j:int| 0 <= j < 3*(k+1) implies
-                (#[trigger] (w.take(3int*k) + board_fragment(40))[j]) == w.take(3int*(k+1))[j] by {
-                if j >= 3*k {
-                    assert((j-3*k)%3 == j%3);
-                    assert(board_fragment(40)[j-3*k] == w[j]);
-                }
-            }
-        }
+        Self::pad_fragment(k);
         assert(sum_frame(x,b,5,10));
         assert(sum_frame(self.points[a],b,5,8+21int*(k+1)));
         assert(sum_start(b,id,5));
@@ -17821,6 +17830,42 @@ impl ColumnCall {
         sum_size(l[17].value,l[18].value,l[26].value,64);
     }
 
+    #[verifier::spinoff_prover]
+    proof fn division_input(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        run:RowTrace,extra:usize,tail:SumSuffix,path:RowTrace,div:usize,prefix:DivPrefix,
+        parsed:ParsedColumns,p:int,op:u64,x:u64,y:u64,out:u64)
+        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+            parsed.selected(fs,bytes,parent,self.buffers.start,path,p), parsed.row(op,x,y,out),
+            path.division_scope(fs,parent,div,p),
+            path.points[0] == tail.exit(), path.points.last() == prefix.caller,
+            tail.exit().heaps.len() > 0,
+            path.table_path(fs,bytes,self.next.active.slots[25].value),
+        ensures ({
+            let h = prefix.caller.heaps.last();
+            let l = self.next.active.slots;
+            let z = tail.exit().heaps.last();
+            let s = prefix.caller.active.vm.stack;
+            let n = s.len() as int;
+            &&& prefix.args(op,x,y,out) && prefix.caller.active.id == parent
+            &&& prefix.caller.active.kind(fs) == Kind::Call(div)
+            &&& prefix.caller.heaps.len() > 0 && h.valid()
+            &&& s[n-5] == l[23] && s[n-4] == l[24] && s[n-3] == l[25] && s[n-2] == l[26]
+            &&& path.points[p].active.slots[6].value == parsed.advances.len()
+            &&& path.points[p].active.slots[5].value == 11*parsed.advances.len()
+            &&& h.words()[parsed.rows() as int]@ == parsed.cells()
+            &&& self.clock_tables(tail)
+            &&& retains(&z,&h,l[25].value,z.words().len())
+        }),
+    {
+        self.from_expansion(fs,parent,id,bytes,run,extra,tail);
+        self.sum_output(fs,parent,id,bytes,run.column_effects(fs),extra,tail,0,0,0,0);
+        let t = self.next.active.slots[25].value;
+        parsed.to_input(fs,bytes,parent,self.buffers.start,path,p,t,op,x,y,out);
+        path.division_arguments(fs,bytes,parent,div,self.next.active.slots,prefix,p,op,x,y,out);
+        path.table_prefix(fs,bytes,t,tail.exit().heaps.last().words().len(),path.ready.len());
+        assert(path.points[path.ready.len() as int] == prefix.caller);
+    }
+
     /// A rejected remainder stops before the loop. A rejected quotient
     /// has already emitted all 64 target columns at its comparison.
     #[verifier::spinoff_prover]
@@ -17862,13 +17907,8 @@ impl ColumnCall {
             }
         }),
     {
-        self.from_expansion(fs,parent,id,bytes,run,extra,tail);
-        self.sum_output(fs,parent,id,bytes,run.column_effects(fs),extra,tail,0,0,0,0);
+        self.division_input(fs,parent,id,bytes,run,extra,tail,path,div,prefix,parsed,p,op,x,y,out);
         let t = self.next.active.slots[25].value;
-        parsed.to_input(fs,bytes,parent,self.buffers.start,path,p,t,op,x,y,out);
-        path.division_arguments(fs,bytes,parent,div,self.next.active.slots,prefix,p,op,x,y,out);
-        path.table_prefix(fs,bytes,t,tail.exit().heaps.last().words().len(),path.ready.len());
-        assert(path.points[path.ready.len() as int] == prefix.caller);
         prefix.prepare(fs,div,trials.start,op,x,y,out);
         let q = op == 11 || op == 30;
         if q || out == dv::division_remainder(op,x,y) {
