@@ -37,6 +37,8 @@ pub struct Stats {
     #[cfg(test)]
     columns: Option<(u64, usize)>,
     #[cfg(test)]
+    column_pushes: Vec<u64>,
+    #[cfg(test)]
     watched_rows: usize,
 }
 
@@ -215,7 +217,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary 011e0669c18fc4212983345b6df485651c22d34800c2599854ae99f959b641c5 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5 或宿主步骤。累计实耗并翻译拒绝和执行错误。
+    // verus-boundary b4c0be143067310a5762f201a19c7444efe885bcab2bcbcb4279715228fa8e46 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5 或宿主步骤。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号。
     fn step(
         &mut self,
         kind: Kind,
@@ -234,6 +236,11 @@ impl Interpreter<'_> {
         let watch = self.stats.columns;
         #[cfg(not(test))]
         let watch = None;
+        #[cfg(test)]
+        let table_push = watch.and_then(|(t,_)| {
+            if !matches!(kind,Kind::Op(16)) || stack.len() < prefix+2 { return None; }
+            stack[stack.len()-2].value.checked_sub(t).filter(|&i| i < 3)
+        });
         let dispatched = if let Some((sums, limit)) = watch {
             omega64lang_core::front_guard::column_buffer_step(
                 kind, self.bytes, &mut self.heap, stack, prefix, &mut left, sums, limit,
@@ -241,6 +248,10 @@ impl Interpreter<'_> {
         } else {
             buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left)
         };
+        #[cfg(test)]
+        if let (Some(i),Some(Ok(()))) = (table_push,&dispatched) {
+            self.stats.column_pushes.push(i);
+        }
         let result = match dispatched {
             Some(out) => out.map_err(|e| data_error(e, buffer_error)),
             None => if let Some(result) = self.trace.arithmetic(kind, stack, prefix, &mut left) {
@@ -1141,16 +1152,16 @@ mod call_regressions {
         let parent = front_id(&fs,"fn sel_column_proofs ");
         let extra = front_id(&fs,"fn extra_tables ");
         let frame = ReplayFrame {pc:6,base:1,depth:2};
-        let setup = || {
-            let mut vm = interpreter(&fs,TICK_LIMIT);
+        fn setup(fs:&[Function]) -> (Interpreter<'_>,[Word;64],Vec<Word>) {
+            let mut vm = interpreter(fs,TICK_LIMIT);
             vm.bytes = COMPILER.as_bytes();
             let mut slots = [Word::default();64];
             for word in &mut slots[..5] { *word = vm.allocate(&[]).unwrap(); }
             (vm,slots,vec![literal(42)])
-        };
+        }
         // Independently measure the two helpers, excluding the verified
         // 8537 ticks from the first reset through the end of extra_tables.
-        let (mut parts,mut args,mut stack) = setup();
+        let (mut parts,mut args,mut stack) = setup(&fs);
         for w in &mut args[22..28] { *w = parts.allocate(&[]).unwrap(); }
         let mut spent = 0;
         for name in ["fn sel_column_tables ","fn sel_logic_tables ","fn extra_tables "] {
@@ -1163,8 +1174,8 @@ mod call_regressions {
         // PC 6..23 costs 5101. Two triples of local reads and one drop
         // remain in the parent. Each call already accounts for its arguments.
         let cost = 5101 + 6 + 2 + spent - 8537;
-        let run = |split:bool| {
-            let (mut vm,mut slots,mut stack) = setup();
+        let run = |fs:&[Function],split:bool| {
+            let (mut vm,mut slots,mut stack) = setup(fs);
             let mut start = frame;
             vm.fuel = cost;
             if split {
@@ -1187,9 +1198,27 @@ mod call_regressions {
             assert_eq!(slots[25..28].iter().map(|w| vm.heap.buffers()[w.value as usize].len())
                 .collect::<Vec<_>>(),[48,42,40]);
             assert!(check_board_suffix(&vm.heap,slots[26].value));
-            (vm.heap.buffers().to_vec(),vm.heap.counters(),slots,stack)
+            ((vm.heap.buffers().to_vec(),vm.heap.counters(),slots,stack),vm.stats.column_pushes)
         };
-        assert_eq!(run(false),run(true));
+        let (state,route) = run(&fs,true);
+        assert_eq!(state,run(&fs,false).0);
+        let mut want = [0,0,1,1,2,2].repeat(12);
+        want.extend([1,1]);
+        want.extend([0;8]);
+        assert_eq!(route,want);
+
+        // sel_logic_tables pushes the same word twice into both tables.
+        // Swapping its arguments changes the route but neither table.
+        let mut swapped = source::parse(COMPILER.as_bytes()).unwrap();
+        let code = &mut swapped[parent].code;
+        let first = code[23].kind;
+        code[23].kind = code[24].kind;
+        code[24].kind = first;
+        let (same,other) = run(&swapped,true);
+        assert_eq!(state,same);
+        assert_eq!(&other[..6],&[1,1,0,0,2,2]);
+        assert_eq!(&other[72..],&route[72..]);
+        assert_ne!(route,other);
     }
 
     #[test]

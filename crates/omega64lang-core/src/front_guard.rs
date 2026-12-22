@@ -15357,24 +15357,274 @@ impl RowTrace {
     }
 }
 
+impl RowTrace {
+    /// Follow one local through calls, including arbitrary nesting. At
+    /// greater depth the owning frame is suspended, not the active one.
+    spec fn owner(self,i:int,d:nat) -> RowFrame {
+        let a = self.points[i];
+        if a.callers.len() == d { a.active } else { a.callers[d as int] }
+    }
+
+    pub open spec fn live_slot(self,fs:Seq<Function>,start:int,end:int,d:nat,k:usize) -> bool {
+        &&& 0 <= start <= end <= self.ready.len()
+        &&& forall |i:int| start <= i < end ==> {
+            let a = #[trigger] self.points[i];
+            &&& d <= a.callers.len()
+            &&& a.callers.len() == d ==> {
+                &&& match a.active.kind(fs) {
+                    Kind::Local(Local::Set(j)) => j != k && j < a.active.slots.len(),
+                    _ => true,
+                }
+                &&& !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn saved_slot(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,start:int,end:int,d:nat,k:usize,i:int)
+        requires self.column_edges(fs,bytes,t), self.live_slot(fs,start,end,d,k),
+            self.points[start].callers.len() == d, start <= i <= end,
+            k < self.points[start].active.slots.len(),
+        ensures d <= self.points[i].callers.len(),
+            self.owner(i,d).slots.len() == self.points[start].active.slots.len(),
+            self.owner(i,d).slots[k as int] == self.points[start].active.slots[k as int],
+            self.owner(i,d).id == self.points[start].active.id,
+        decreases i-start,
+    {
+        if i > start {
+            self.saved_slot(fs,bytes,t,start,end,d,k,i-1);
+            let a = self.points[i-1];
+            let b = self.points[i];
+            let p = self.owner(i-1,d);
+            let q = self.owner(i,d);
+            assert(self.edge(fs,bytes,i-1));
+            if a.call(fs,b) {
+                assert(b.callers[d as int] == p);
+            } else if a.resume(fs,b) {
+                assert(d < a.callers.len());
+                if b.callers.len() == d {
+                    assert(a.callers.last() == p);
+                } else { assert(q == p); }
+            } else {
+                assert(a.moved(fs,bytes,b,self.ready[i-1]));
+                if a.callers.len() == d {
+                    if let Kind::Local(op) = a.active.kind(fs) {
+                        assert(op != Local::Set(k));
+                        match op {
+                            Local::Set(j) => {
+                                assert(q.slots == p.slots.update(j as int,p.vm.stack.last()));
+                                assert(q.slots[k as int] == p.slots[k as int]);
+                            }
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The second triple of loads starts at PC 28, immediately after
+    /// dropping sel_logic_tables' result. j indexes the trace, not the PC.
+    pub open spec fn extra_entry(self,fs:Seq<Function>,parent:usize,extra:usize,j:int) -> bool {
+        let d = self.points[0].callers.len();
+        let c = fs[parent as int].code@;
+        &&& parent < fs.len() && c.len() > 31 && 0 <= j && j+4 <= self.ready.len()
+        &&& self.points[j].callers.len() == d && self.points[j].active.vm.frame.pc == 28
+        &&& c[28].kind == Kind::Local(Local::Get(25))
+        &&& c[29].kind == Kind::Local(Local::Get(26))
+        &&& c[30].kind == Kind::Local(Local::Get(27)) && c[31].kind == Kind::Call(extra)
+        &&& self.points.last().callers.len() == d+1
+        &&& forall |k:usize| k < 3 ==> {
+            &&& self.live_slot(fs,0,j,d,(25+k) as usize)
+            &&& #[trigger] self.live_slot(fs,j+4,self.ready.len() as int,(d+1) as nat,k)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn read_table(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,k:usize)
+        requires self.column_edges(fs,bytes,t), 0 <= i < self.ready.len(),
+            self.points[i].active.kind(fs) == Kind::Local(Local::Get(k)),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[i+1];
+            &&& b.callers == a.callers && b.active.id == a.active.id
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
+            &&& b.active.slots == a.active.slots
+            &&& b.active.vm.stack == a.active.vm.stack.push(a.active.slots[k as int])
+        }),
+    {
+        let a = self.points[i];
+        let b = self.points[i+1];
+        assert(self.edge(fs,bytes,i));
+        assert(a.moved(fs,bytes,b,self.ready[i]));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn arguments(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,extra:usize,j:int,k:usize)
+        requires self.column_edges(fs,bytes,t), self.extra_entry(fs,parent,extra,j),
+            self.points[0].active.id == parent, self.points[0].active.slots.len() == 36,
+            sum_code(fs,extra), k < 3,
+        ensures self.points.last().active.slots[k as int] == self.points[0].active.slots[25+k],
+    {
+        let d = self.points[0].callers.len();
+        let a = self.points[j];
+        let l = a.active.slots;
+        let s = a.active.vm.stack;
+        let at = self.points[j+3];
+        let child = self.points[j+4];
+        assert(self.live_slot(fs,j+4,self.ready.len() as int,(d+1) as nat,k));
+        self.saved_slot(fs,bytes,t,0,j,d,(25+k) as usize,j);
+        assert(a.active.id == parent);
+        self.read_table(fs,bytes,t,j,25);
+        self.read_table(fs,bytes,t,j+1,26);
+        self.read_table(fs,bytes,t,j+2,27);
+        assert(at.active.kind(fs) == Kind::Call(extra));
+        assert(self.edge(fs,bytes,j+3));
+        assert(at.call(fs,child));
+        assert(child.active.id == extra && child.callers.len() == d+1);
+        assert(child.active.vm.frame.base == s.len());
+        assert(at.active.vm.stack == s.push(l[25]).push(l[26]).push(l[27]));
+        assert(at.active.vm.stack[s.len()+k] == l[25+k]) by {
+            if k != 0 && k != 1 { assert(k == 2); }
+        }
+        assert(child.active.slots[k as int] == l[25+k]);
+        self.saved_slot(fs,bytes,t,j+4,self.ready.len() as int,(d+1) as nat,k,self.ready.len() as int);
+        assert(self.points.last() == self.points[self.ready.len() as int]);
+    }
+}
+
+/// Each two-bit result emits two entries in each table. Padding then
+/// adds two proof entries and the borrow loop adds eight sum entries.
+pub open spec fn column_route(i:nat) -> int {
+    if i < 72 { (i%6)/2 } else if i < 74 { 1 } else { 0 }
+}
+
+spec fn issued_columns(i:nat,r:int) -> int {
+    if i < 72 {
+        2*(i/6) + if i%6 <= 2*r {0int} else if i%6 == 2*r+1 {1int} else {2int}
+    } else if r == 0 { 24 + if i > 74 { i-74 } else { 0int } }
+    else if r == 1 { 24 + if i < 74 { i-72 } else { 2int } }
+    else { 24int }
+}
+
+proof fn route_increment(i:nat,r:int)
+    requires 0 <= r < 3,
+    ensures issued_columns(i+1,r) == issued_columns(i,r) +
+        (if r == column_route(i) {1int} else {0int}),
+{
+    if i < 72 {
+        assert(i == (i/6)*6 + i%6);
+        if i%6 == 5 {
+            assert((i+1)%6 == 0 && (i+1)/6 == i/6+1);
+        } else {
+            assert((i+1)%6 == i%6+1 && (i+1)/6 == i/6);
+        }
+    }
+}
+
+impl ColumnStep {
+    spec fn destination(self,t:u64) -> int {
+        let d = self.stack[self.stack.len()-2].value;
+        if self.kind == Kind::Op(16) && self.base+2 <= self.stack.len() && t <= d <= t+2 {
+            d-t
+        } else { -1 }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn sizes(self,bytes:Seq<u8>,t:u64,limit:nat,h:ReplayHeap,r:int)
+        requires h.valid(), 0 < t && t+2 < limit <= h.words().len(), 0 <= r < 3,
+            self.dispatch(h,bytes,t,limit), self.proceeds(),
+        ensures self.next.words()[t+r]@.len() == h.words()[t+r]@.len() +
+            (if self.destination(t) == r {1int} else {0int}),
+    {
+        let k = self.kind;
+        let s = self.stack;
+        let z = self.next;
+        if buffer_kind(k) {
+            assert(self.result == Ok(Some(Ok(()))));
+            if outside_fields(k,s,self.base,0,limit) {
+                keep_transition(k,bytes,&h,&z,self.base,s,self.post,self.fuel,self.left,Ok(()),0,limit);
+                assert(z.words()[t+r] == h.words()[t+r]);
+            } else {
+                assert(k == Kind::Op(16) && s.len() >= self.base+2);
+                let n = s.len() as int;
+                let d = s[n-2].value;
+                buffer_arity(k);
+                let out = choose |o| #[trigger] buffer_completion(k,bytes,&h,&z,s,self.post,
+                    self.fuel,self.left,o,Ok(()));
+                let args = s.subrange(n-2,n);
+                assert(buffer_effect(k,bytes,&h,&z,args,out));
+                assert(args[0] == s[n-2] && args[1] == s.last());
+                assert(out == Ok(None));
+                assert(h.edited(&z,d as usize,h.words()[d as int]@.push(s.last().value)));
+                if t+r != d { assert(z.words()[t+r] == h.words()[t+r]); }
+            }
+        }
+    }
+}
+
+impl RowTrace {
+    pub closed spec fn pushes(self,fs:Seq<Function>,t:u64,n:nat) -> nat
+        decreases n,
+    {
+        if n == 0 { 0 } else {
+            self.pushes(fs,t,(n-1) as nat) +
+                (if self.column_edge(fs,n-1).destination(t) >= 0 {1nat} else {0nat})
+        }
+    }
+
+    pub closed spec fn route(self,fs:Seq<Function>,t:u64) -> bool {
+        &&& self.pushes(fs,t,self.ready.len()) == 82
+        &&& forall |i:int| 0 <= i < self.ready.len() ==> {
+            let d = (#[trigger] self.column_edge(fs,i)).destination(t);
+            d >= 0 ==> d == column_route(self.pushes(fs,t,i as nat))
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lengths(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,n:nat,r:int)
+        requires self.column_edges(fs,bytes,t), self.route(fs,t), n <= self.ready.len(), 0 <= r < 3,
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            0 < t && t+2 < self.points[0].heaps.last().words().len(),
+        ensures self.points[n as int].heaps.last().words()[t+r]@.len() ==
+            self.points[0].heaps.last().words()[t+r]@.len()+issued_columns(self.pushes(fs,t,n),r),
+        decreases n,
+    {
+        if n > 0 {
+            let i = n-1;
+            let h = self.points[i].heaps.last();
+            let first = self.points[0].heaps.last();
+            self.lengths(fs,bytes,t,i as nat,r);
+            self.projection_prefix(fs,bytes,t,i as nat);
+            self.projected_edge(fs,bytes,t,i);
+            let step = self.column_edge(fs,i);
+            step.sizes(bytes,t,first.words().len(),h,r);
+            let count = self.pushes(fs,t,i as nat);
+            if step.destination(t) >= 0 {
+                assert(step.destination(t) == column_route(count));
+                assert(self.pushes(fs,t,n) == count+1);
+                route_increment(count,r);
+            } else { assert(self.pushes(fs,t,n) == count); }
+        }
+    }
+}
+
 impl ColumnCall {
     /// The interpreter segment starts on return to the parent at PC 23
     /// and ends in extra_tables at PC 56. No separate log or suffix
-    /// snapshot is supplied. The two sizes and slot binding are still
-    /// obligations of the table-building code.
+    /// snapshot is supplied. Derive sizes and argument bindings from the
+    /// route of successful pushes and the call site's local reads.
     pub open spec fn expansion(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
         run:RowTrace,extra:usize,tail:SumSuffix) -> bool {
         let l = self.next.active.slots;
-        let h = tail.start().heaps.last();
         &&& column_call_code(fs,parent,id,bytes) && self.steps(fs,parent,id,bytes)
         &&& self.buffers.start.active.slots.len() == 36
         &&& self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base
         &&& run.points[0] == self.next && run.points.last() == tail.start()
         &&& run.column_edges(fs,bytes,l[25].value)
         &&& sum_code(fs,extra) && tail.steps(fs,extra) && sum_start(tail.start(),extra,56)
-        &&& tail.start().active.slots[0] == l[25]
-        &&& h.words()[l[25].value as int]@.len() == 48
-        &&& h.words()[l[26].value as int]@.len() == 42
+        &&& run.route(fs,l[25].value)
+        &&& exists |j:int| #[trigger] run.extra_entry(fs,parent,extra,j)
     }
 
     #[verifier::spinoff_prover]
@@ -15387,6 +15637,9 @@ impl ColumnCall {
             &&& self.sum_steps(fs,parent,id,bytes,log,extra,tail)
             &&& watched_writes(self.next.heaps.last(),log,u)
             &&& board_suffix(&tail.start().heaps.last(),u)
+            &&& tail.start().active.slots[1] == self.next.active.slots[26]
+            &&& tail.start().active.slots[2] == self.next.active.slots[27]
+            &&& tail.start().heaps.last().words()[self.next.active.slots[27].value as int]@.len() == 40
             &&& tail.start().heaps.len() == self.next.heaps.len()+log.len()
         }),
     {
@@ -15398,7 +15651,19 @@ impl ColumnCall {
         let path = run.projection(fs);
         let n = run.ready.len();
         assert(run.points[n as int] == tail.start());
+        let j = choose |j:int| #[trigger] run.extra_entry(fs,parent,extra,j);
+        run.arguments(fs,bytes,t,parent,extra,j,0);
+        run.arguments(fs,bytes,t,parent,extra,j,1);
+        run.arguments(fs,bytes,t,parent,extra,j,2);
         assert(n > 0);
+        run.lengths(fs,bytes,t,n,0);
+        run.lengths(fs,bytes,t,n,1);
+        run.lengths(fs,bytes,t,n,2);
+        assert(run.pushes(fs,t,n) == 82);
+        let z = tail.start().heaps.last();
+        assert(z.words()[t as int]@.len() == 48);
+        assert(z.words()[u as int]@.len() == 42);
+        assert(z.words()[l[27].value as int]@.len() == 40);
         run.projection_prefix(fs,bytes,t,n);
         assert forall |i:int| 0 <= i < path.len() implies {
             let s = #[trigger] path[i];
