@@ -17853,6 +17853,7 @@ impl ColumnCall {
             &&& path.points[p].active.slots[5].value == 11*parsed.advances.len()
             &&& h.words()[parsed.rows() as int]@ == parsed.cells()
             &&& self.clock_tables(tail)
+            &&& borrow_rows(tail.start().heaps.last(),l[25].value,8)
             &&& retains(&z,&h,l[25].value,z.words().len())
         }),
     {
