@@ -5250,24 +5250,6 @@ impl TrialCall {
         &&& self.exit.heaps == self.entered.heaps && self.exit.callers == self.entered.callers
         &&& self.exit.resume(fs,self.next)
     }
-    proof fn pad_fragment(k:nat)
-        requires k < 44,
-        ensures board_fragment(41).take(3int*k) + board_fragment(40)
-            == board_fragment(41).take(3int*(k+1)),
-    {
-        let w = board_fragment(41);
-        assert(ext_equal(w.take(3int*k) + board_fragment(40),w.take(3int*(k+1)))) by {
-            assert forall |j:int| 0 <= j < 3*(k+1) implies
-                (#[trigger] (w.take(3int*k) + board_fragment(40))[j]) == w.take(3int*(k+1))[j] by {
-                if j >= 3*k {
-                    assert((j-3*k)%3 == j%3);
-                    assert(board_fragment(40)[j-3*k] == w[j]);
-                }
-            }
-        }
-    }
-
-
     #[verifier::spinoff_prover]
     proof fn written(self, fs: Seq<Function>, id: usize, high: bool)
         requires trial_code(fs,id), self.write(fs,id,high), self.at.len() == 28,
@@ -16755,6 +16737,23 @@ impl RowTrace {
         assert forall |j:int| i <= j < i+6 implies #[trigger] self.checked_at(fs,t,j) by {
             if j == i {} else if j == i+1 {} else if j == i+2 {} else if j == i+3 {}
             else if j == i+4 {} else { assert(j == i+5); }
+        }
+    }
+
+    proof fn pad_fragment(k:nat)
+        requires k < 44,
+        ensures board_fragment(41).take(3int*k) + board_fragment(40)
+            == board_fragment(41).take(3int*(k+1)),
+    {
+        let w = board_fragment(41);
+        assert(ext_equal(w.take(3int*k) + board_fragment(40),w.take(3int*(k+1)))) by {
+            assert forall |j:int| 0 <= j < 3*(k+1) implies
+                (#[trigger] (w.take(3int*k) + board_fragment(40))[j]) == w.take(3int*(k+1))[j] by {
+                if j >= 3*k {
+                    assert((j-3*k)%3 == j%3);
+                    assert(board_fragment(40)[j-3*k] == w[j]);
+                }
+            }
         }
     }
 
