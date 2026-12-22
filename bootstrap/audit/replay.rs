@@ -1053,6 +1053,60 @@ mod call_regressions {
     }
 
     #[test]
+    fn logic_tables_distinguish_loop_bounds_and_equal_size_routes() {
+        use omega64lang_core::control::Local;
+        use omega64lang_core::front_guard::check_logic_code;
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let id = front_id(&fs,"fn sel_logic_tables ");
+        let run = |fs:&[Function],families:usize,pairs:usize,watch:bool| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let tables = [vm.allocate(&[]).unwrap(),vm.allocate(&[]).unwrap(),vm.allocate(&[]).unwrap()];
+            let mut stack = tables.to_vec();
+            vm.call(parent,front_id(fs,"fn sel_column_tables "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            assert_eq!(stack,[literal(0)]);
+            if watch { vm.stats.columns = Some((tables[0].value,vm.heap.buffers().len())); }
+            let mut stack = tables.to_vec();
+            vm.call(parent,id,ROOT_FRAME,&mut stack,|e| e).unwrap();
+            assert_eq!(stack,[literal(0)]);
+            assert_eq!(vm.stats.loop_visits[&fs[id].code[2].pos],families+1);
+            assert_eq!(vm.stats.loop_visits[&fs[id].code[29].pos],families*(pairs+1));
+            let heap = vm.heap.buffers();
+            for h in tables { assert_eq!(heap[h.value as usize].len(),16+2*families*pairs); }
+            let forms = heap[tables[0].value as usize].iter().skip(16)
+                .map(|&h| vm.bytes(h).unwrap()).collect::<Vec<_>>();
+            (forms,heap.to_vec(),vm.stats.column_pushes)
+        };
+        assert!(check_logic_code(&fs,parent,id));
+        let (forms,heap,route) = run(&fs,3,4,true);
+        assert_eq!(route,[0,0,1,1,2,2].repeat(12));
+        for (pc,limit,families,pairs) in [(4,2,2,4),(31,3,3,3),(27,1,3,3)] {
+            let saved = fs[id].code[pc].kind;
+            fs[id].code[pc].kind = Kind::Local(Local::Push(limit));
+            assert!(!check_logic_code(&fs,parent,id));
+            run(&fs,families,pairs,false);
+            fs[id].code[pc].kind = saved;
+        }
+        // Both writes use the identical handle. Even the full heap agrees.
+        fs[id].code[90].kind = Kind::Local(Local::Get(1));
+        fs[id].code[96].kind = Kind::Local(Local::Get(0));
+        assert!(!check_logic_code(&fs,parent,id));
+        let (_,same,other) = run(&fs,3,4,true);
+        assert_eq!(same,heap);
+        assert_eq!(other,[1,0,0,1,2,2].repeat(12));
+        fs[id].code[90].kind = Kind::Local(Local::Get(0));
+        fs[id].code[96].kind = Kind::Local(Local::Get(1));
+        // Observe the raw VM before the independent publication guard.
+        fs[id].code[4].kind = Kind::Local(Local::Push(4));
+        fs[id].code[31].kind = Kind::Local(Local::Push(3));
+        assert!(!check_logic_code(&fs,parent,id));
+        let (wrong,_,_) = run(&fs,4,3,false);
+        assert_eq!(wrong.len(),forms.len());
+        assert_eq!(wrong.iter().zip(&forms).position(|(a,b)| a != b),Some(6));
+    }
+
+    #[test]
     fn borrow_entries_follow_the_guard_and_reach_the_sum_table() {
         use omega64lang_core::control::Local;
         use omega64lang_core::front_guard::check_borrow_code;
