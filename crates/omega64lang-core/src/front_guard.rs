@@ -15617,8 +15617,9 @@ impl RowTrace {
 /// sum-pair loop. Pin the three publication sites and both loop edges.
 pub closed spec fn borrow_code(fs:Seq<Function>,id:usize) -> bool {
     let c = fs[id as int].code@;
+    let literal = c[1].kind;
     &&& counted_loop(fs,id,22,51,3,8)
-    &&& c[0].kind == Kind::Local(Local::Get(1)) && matches!(c[1].kind,Kind::Text { .. })
+    &&& c[0].kind == Kind::Local(Local::Get(1)) && matches!(literal,Kind::Text { .. })
     &&& c[2].kind == Kind::Op(16)
     &&& c[19].kind == Kind::Local(Local::Get(1)) && c[20].kind == Kind::Local(Local::Get(4))
     &&& c[21].kind == Kind::Op(16)
