@@ -3597,6 +3597,60 @@ mod call_regressions {
     }
 
     #[test]
+    fn quotient_consumes_generated_borrow_text() {
+        use omega64lang_core::control::Local;
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let div = front_id(&fs,"fn long_div ");
+        let extra = front_id(&fs,"fn extra_tables ");
+        let run = |fs:&[Function],op:u64,x:u64,y:u64| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let goal = vm.allocate(b"G").unwrap();
+            let sound = vm.allocate(b"S").unwrap();
+            let sums = vm.allocate(&[]).unwrap();
+            let pairs = vm.allocate(&[]).unwrap();
+            let flags = vm.allocate(&[]).unwrap();
+            for name in ["fn sel_column_tables ","fn sel_logic_tables ","fn extra_tables "] {
+                let mut stack = vec![sums,pairs,flags];
+                vm.call(parent,front_id(fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            }
+            let a = x-u64::from(op == 11);
+            let mut stack = vec![literal(op),literal(x),literal(y),goal,sound,sums,pairs,literal(a/y)];
+            vm.call(parent,div,ROOT_FRAME,&mut stack,|e| e).unwrap();
+            let mut expected = String::from("G");
+            let mut seen = 0u8;
+            for k in 0..64 {
+                let n = ((a as u128 >> k) % (2*y as u128)) as u64;
+                let low = (1u64 << 63)-1;
+                let incoming = u64::from((n & low) < (y & low));
+                let key = 4*(n >> 63)+2*(y >> 63)+incoming;
+                seen |= 1 << key;
+                let suffix = if n < y {"bad ok"} else {"ok bad"};
+                expected.push_str(&format!(" ( borrow{key:03b} {suffix} )"));
+            }
+            (vm.bytes(goal.value).unwrap(),expected.into_bytes(),seen)
+        };
+        let half = 1u64 << 63;
+        for op in [11,30] {
+            let mut seen = 0;
+            for (x,y) in [(64,8),(half+1,half-1),(half,half),(1,half+2),
+                          (half+1,half+2),(half+3,half+2),(u64::MAX,u64::MAX)] {
+                let (actual,expected,hit) = run(&fs,op,x,y);
+                assert_eq!(actual,expected);
+                seen |= hit;
+            }
+            // 100 would require n >= 2^63 + y while y < 2^63 and n < 2*y.
+            assert_eq!(seen,0xef);
+        }
+        fs[extra].code[39].kind = Kind::Local(Local::Push(9));
+        let (wrong,expected,_) = run(&fs,30,64,8);
+        assert_eq!(wrong.len(),expected.len());
+        assert!(wrong.starts_with(b"G ( borrow000 bad ok )"));
+        assert!(expected.starts_with(b"G ( borrow000 ok bad )"));
+    }
+
+    #[test]
     fn long_div_emits_the_selected_column_before_advancing() {
         use omega64lang_core::{control::Local, front_guard::check_trial_loop};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
