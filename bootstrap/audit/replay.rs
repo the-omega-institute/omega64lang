@@ -4620,6 +4620,62 @@ mod call_regressions {
         }
     }
 
+    // Only source bytes and the actual VM buffer enter this check.
+    fn bound_parse(src: &[u8], rows: &[u64]) -> bool {
+        use omega64lang_core::business_graph::{RawNode, Observation};
+        let mut nodes = Vec::new();
+        let mut obs = Vec::new();
+        for r in rows.chunks_exact(11) {
+            nodes.push(RawNode { op:r[0], refs:r[1], x:r[2], y:r[3], z:r[4] });
+            obs.push(Observation { op:r[0], x:r[5], y:r[6], z:r[7], out:r[8] });
+        }
+        omega64lang_core::business_input::bind_parsed_rows(src, rows, &nodes, &obs).is_some()
+    }
+
+    #[test]
+    fn parse_preserves_physical_lines_and_equal_valued_edges() {
+        let src = b"# heading\nplus 3 5 0\n\n\tdiv 0x10 2 0# eight\r\nmod $1 8 0";
+        let parse = |compiler: &str| {
+            let fs = source::parse(compiler.as_bytes()).unwrap();
+            let mut vm = interpreter(&fs, TICK_LIMIT);
+            vm.bytes = compiler.as_bytes();
+            let caller = fs.len()-1;
+            let mut stack = vec![vm.allocate(src).unwrap()];
+            vm.call(caller, front_id(&fs,"fn op_names "), ROOT_FRAME, &mut stack, |e| e).unwrap();
+            vm.call(caller, front_id(&fs,"fn parse "), ROOT_FRAME, &mut stack, |e| e).unwrap();
+            vm.heap.buffers()[stack[0].value as usize].clone()
+        };
+        let rows = parse(COMPILER);
+        assert_eq!(rows, [
+            22,0,3,5,0,3,5,0,8,0,2,
+            30,0,16,2,0,16,2,0,8,0,4,
+            31,1,1,8,0,8,8,0,0,0,5,
+        ]);
+        assert!(bound_parse(src, &rows));
+        for i in 0..rows.len() {
+            let mut bad = rows.clone();
+            bad[i] ^= 1;
+            assert!(!bound_parse(src, &bad), "word {i}");
+        }
+        assert!(!bound_parse(src, &rows[..32]));
+        assert!(!bound_parse(src, &rows[..22]));
+        let mut extra = rows.clone();
+        extra.push(0);
+        assert!(!bound_parse(src, &extra));
+        assert!(!bound_parse(&src[10..], &rows));
+
+        // Change only the stored reference, leaving both input values and
+        // the result intact. It belongs to the program with $0 instead.
+        let changed = parse(&COMPILER.replacen("rows raw push", "rows raw edge minus push", 1));
+        let mut wrong = rows.clone();
+        wrong[24] = 0;
+        assert_eq!(changed, wrong);
+        assert!(!bound_parse(src, &changed));
+        let other = std::str::from_utf8(src).unwrap().replace("$1", "$0");
+        assert!(bound_parse(other.as_bytes(), &changed));
+        assert!(!bound_parse(other.as_bytes(), &rows));
+    }
+
     #[test]
     fn front_references_use_prior_values_views_and_row_bounds() {
         let functions = source::parse(COMPILER.as_bytes()).unwrap();
@@ -4658,6 +4714,7 @@ mod call_regressions {
                 result.unwrap();
                 let rows = &vm.heap.buffers()[stack[0].value as usize];
                 assert_eq!(&rows[4095 * 11..], &[22, 3, 4094, 4093, 0, 63, 5, 0, 68, 0, 4096]);
+                assert!(bound_parse(text.as_bytes(), rows));
             }
         }
     }

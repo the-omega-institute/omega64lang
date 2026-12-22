@@ -1027,3 +1027,167 @@ pub fn bind_inputs(
         && check_file(source, names, nodes, goals, false)
         && check_file(expected, names, nodes, goals, true)
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+// The VM records one-based physical lines even though references count only
+// statements. Blank and comment lines advance just the physical counter.
+#[verifier::opaque]
+spec fn lines(s: Seq<u8>, cells: Seq<u64>, p: int, i: int, line: int) -> bool
+    decreases s.len() - p,
+{
+    if p >= s.len() { p == s.len() && 11*i == cells.len() }
+    else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let skip = stop(s, p, end, Scan::Blank) == end;
+        &&& p < next <= s.len()
+        &&& skip || (0 <= 11*i && 11*i+10 < cells.len() && cells[11*i+10] == line+1)
+        &&& lines(s, cells, next, if skip { i } else { i+1 }, line+1)
+    }
+}
+
+pub open spec fn packed_row(
+    cells: Seq<u64>, i: int, n: RawNode, g: Observation, v: crate::Layout,
+) -> bool {
+    let b = 11*i;
+    &&& 0 <= b && b+11 <= cells.len()
+    &&& cells[b] == n.op && cells[b+1] == n.refs
+    &&& cells[b+2] == n.x && cells[b+3] == n.y && cells[b+4] == n.z
+    &&& cells[b+5] == g.x && cells[b+6] == g.y && cells[b+7] == g.z
+    &&& cells[b+8] == g.out && cells[b+9] == crate::front_guard::view_word(Some(v))
+}
+
+pub closed spec fn bound_rows(
+    s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>,
+) -> bool {
+    &&& s.len() <= 524288 && cells.len() == 11*nodes.len()
+    &&& remaining(s, crate::business_verdict::names(), nodes, obs, false, 0, 0)
+    &&& lines(s, cells, 0, 0, 0)
+    &&& crate::business_graph::closed(nodes, obs)
+    &&& views.len() == nodes.len() && crate::business_graph::view_prefix(nodes, views)
+    &&& forall |i:int| 0 <= i < nodes.len() ==>
+        #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])
+}
+
+pub proof fn bound_row(
+    s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>, i: int,
+)
+    requires bound_rows(s, cells, nodes, obs, views), 0 <= i < nodes.len(),
+    ensures crate::business_graph::closed(nodes, obs), views.len() == nodes.len(),
+        cells.len() == 11*nodes.len(), nodes[i].op == obs[i].op,
+        packed_row(cells, i, nodes[i], obs[i], views[i]),
+{
+    assert(crate::business_graph::closed_row(nodes, obs, i));
+}
+
+// A separately accepted source/goal pair cannot select a different graph,
+// even when two source rows evaluate to the same word.
+pub proof fn same_source_graph(
+    s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>, expected: Seq<u8>, other: Seq<RawNode>, goals: Seq<Observation>,
+)
+    requires bound_rows(s, cells, nodes, obs, views),
+        inputs(s, expected, other, goals, crate::business_verdict::names()),
+    ensures nodes == other,
+{
+    same_remaining(s, crate::business_verdict::names(), nodes, obs, other, goals, false, 0, 0);
+    vstd::assert_seqs_equal!(nodes, other);
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires s.len() <= 524288, cells.len() <= 45056,
+    ensures ok == lines(s@, cells@, 0, 0, 0),
+))]
+fn check_lines(s: &[u8], cells: &[u64]) -> bool {
+    let mut p = 0usize;
+    let mut i = 0usize;
+    let mut line = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant line <= p <= s.len() <= 524288, 11*i <= cells.len() <= 45056,
+            lines(s@, cells@, 0, 0, 0) == lines(s@, cells@, p as int, i as int, line as int),
+        decreases s.len() - p,
+    ))]
+    while p < s.len() {
+        let lf = scan(s, p, s.len(), Scan::Line);
+        let end = scan(s, p, lf, Scan::Content);
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal(lines); }
+        line += 1;
+        if scan(s, p, end, Scan::Blank) != end {
+            if 11*i+10 >= cells.len() || cells[11*i+10] != line as u64 {
+                return false;
+            }
+            i += 1;
+        }
+        p = if lf < s.len() { lf+1 } else { lf };
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(lines); }
+    11*i == cells.len()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires i < 4096, 11*i+11 <= cells.len(),
+    ensures ok == packed_row(cells@, i as int, n, g, v),
+))]
+fn check_packed(cells: &[u64], i: usize, n: RawNode, g: Observation, v: crate::Layout) -> bool {
+    let b = 11*i;
+    let tag: u64 = match v {
+        crate::Layout::Word => 0,
+        crate::Layout::Matrix => 1,
+        crate::Layout::Board => 2,
+        crate::Layout::Cell => 3,
+        crate::Layout::Prime => 4,
+        crate::Layout::Bool => 5,
+        crate::Layout::Signed => 6,
+        crate::Layout::Slots => 7,
+    };
+    cells[b] == n.op && cells[b+1] == n.refs
+        && cells[b+2] == n.x && cells[b+3] == n.y && cells[b+4] == n.z
+        && cells[b+5] == g.x && cells[b+6] == g.y && cells[b+7] == g.z
+        && cells[b+8] == g.out && cells[b+9] == tag
+}
+
+/// Validate the VM parse buffer against the original source. Both projections
+/// may come from the untrusted buffer. No independent goal file is required.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_some() ==> bound_rows(source@, cells@, nodes@, obs@, r.unwrap()@),
+))]
+pub fn bind_parsed_rows(
+    source: &[u8], cells: &[u64], nodes: &[RawNode], obs: &[Observation],
+) -> Option<Vec<crate::Layout>> {
+    if source.len() > 524288 || nodes.is_empty() || nodes.len() > 4096
+        || obs.len() != nodes.len() || cells.len() != 11*nodes.len() {
+        return None;
+    }
+    let names = crate::business_verdict::receiver_labels();
+    if !check_file(source, &names, nodes, obs, false) || !check_lines(source, cells)
+        || crate::business_graph::check_observations(nodes, obs).is_err() {
+        return None;
+    }
+    let views = match crate::business_graph::graph_views(nodes) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= nodes.len() <= 4096, cells.len() == 11*nodes.len(),
+            obs.len() == nodes.len() == views.len(),
+            forall |j:int| 0 <= j < i ==>
+                #[trigger] packed_row(cells@, j, nodes@[j], obs@[j], views@[j]),
+        decreases nodes.len() - i,
+    ))]
+    while i < nodes.len() {
+        if !check_packed(cells, i, nodes[i], obs[i], views[i]) {
+            return None;
+        }
+        i += 1;
+    }
+    Some(views)
+}

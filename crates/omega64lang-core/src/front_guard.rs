@@ -17866,6 +17866,48 @@ impl ColumnCall {
         assert(path.points[path.ready.len() as int] == prefix.caller);
     }
 
+    /// Once the returned table passes the independent source check, the
+    /// operands and result come from the source graph, including its edges.
+    #[verifier::spinoff_prover]
+    pub proof fn source_division_output(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        run:RowTrace,extra:usize,tail:SumSuffix,path:RowTrace,div:usize,neg:usize,
+        prefix:DivPrefix,trials:TrialLoop,end:RowPoint,parsed:ParsedColumns,p:int,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int)
+        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+            div_prefix_code(fs,div), trial_loop_code(fs,div,neg),
+            parsed.selected(fs,bytes,parent,self.buffers.start,path,p),
+            crate::business_input::bound_rows(source,parsed.cells(),nodes,obs,views),
+            i == parsed.advances.len(), i < nodes.len(),
+            nodes[i].op == 11 || nodes[i].op == 12 || nodes[i].op == 30 || nodes[i].op == 31,
+            path.division_scope(fs,parent,div,p), prefix.steps(fs,div,trials.start),
+            trials.steps(fs,div,end),
+            path.points[0] == tail.exit(), path.points.last() == prefix.caller,
+            tail.exit().heaps.len() > 0,
+            path.table_path(fs,bytes,self.next.active.slots[25].value),
+        ensures ({
+            let g = obs[i];
+            let h = prefix.caller.heaps.last();
+            let e = end.heaps.last();
+            let dst = self.next.active.slots[23].value as usize;
+            &&& crate::business_graph::closed_row(nodes,obs,i)
+            &&& crate::business_input::packed_row(parsed.cells(),i,nodes[i],g,views[i])
+            &&& prefix.args(g.op,g.x,g.y,g.out) && prefix.caller.active.id == parent
+            &&& path.points[p].active.slots[6].value == i
+            &&& path.points[p].active.slots[5].value == 11*i
+            &&& h.words()[parsed.rows() as int]@ == parsed.cells()
+            &&& trials.visits.len() == 64 && end.active.vm.frame.pc == 245
+            &&& h.edited(&e,dst,h.words()[dst as int]@ + division_target_text(g.op,g.x,g.y))
+        }),
+    {
+        crate::business_input::bound_row(source,parsed.cells(),nodes,obs,views,i);
+        crate::business_graph::closed_division(nodes,obs,i);
+        let g = obs[i];
+        assert(parsed.row(g.op,g.x,g.y,g.out));
+        self.division_output(fs,parent,id,bytes,run,extra,tail,path,div,neg,prefix,trials,end,
+            parsed,p,g.op,g.x,g.y,g.out);
+    }
+
     /// A rejected remainder stops before the loop. A rejected quotient
     /// has already emitted all 64 target columns at its comparison.
     #[verifier::spinoff_prover]

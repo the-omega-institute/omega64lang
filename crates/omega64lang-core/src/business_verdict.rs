@@ -171,15 +171,10 @@ pub open spec fn verified(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
 }
 }
 
-/// The caller checks UTF-8, chooses the trusted reference and validates its runtime.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures
-        result.is_ok() <==> admissible(source@, expected@, rust@, reference@),
-        result.is_ok() ==> verified(source@, expected@, rust@, reference@, result.unwrap()@),
+    ensures render::catalogue(result@) == names(),
 ))]
-pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8])
-    -> Result<&'a [u8], Error>
-{
+pub(crate) fn receiver_labels() -> Vec<&'static [u8]> {
     let mut table: Vec<&[u8]> = Vec::new();
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -191,9 +186,22 @@ pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8
         table.push(NAMES[i].as_bytes());
         i += 1;
     }
-    let labels = table.as_slice();
     #[cfg(verus_keep_ghost)]
-    proof! { vstd::assert_seqs_equal!(render::catalogue(labels@), names()); }
+    proof! { vstd::assert_seqs_equal!(render::catalogue(table@), names()); }
+    table
+}
+
+/// The caller checks UTF-8, chooses the trusted reference and validates its runtime.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_ok() <==> admissible(source@, expected@, rust@, reference@),
+        result.is_ok() ==> verified(source@, expected@, rust@, reference@, result.unwrap()@),
+))]
+pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8])
+    -> Result<&'a [u8], Error>
+{
+    let table = receiver_labels();
+    let labels = table.as_slice();
     #[cfg(verus_keep_ghost)]
     vstd::prelude::proof_decl! {
         let ghost (ns, gs, vs, split) = choose |ns: Seq<graph::RawNode>, gs: Seq<graph::Observation>,
