@@ -5649,6 +5649,43 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_exact_double_segment_finishes_with_a_separate_stop_part() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs,"fn ordered ");
+        let names = front_id(&fs,"fn op_names ");
+        let mut vm = interpreter(&fs,TICK_LIMIT);
+        vm.bytes = COMPILER.as_bytes();
+        vm.stats.host_mode = Some(2);
+        let mut slots = [Word::default(); 64];
+        slots[0] = vm.allocate(b"256\n0 1").unwrap();
+        for _ in 2..=5 { vm.allocate(&[]).unwrap(); }
+        let mut stack = Vec::new();
+        vm.call(fs.len()-1,names,ROOT_FRAME,&mut stack,|e| e).unwrap();
+        slots[1] = stack.pop().unwrap();
+        slots[2] = vm.allocate(&[]).unwrap();
+        let error = vm.function(id,&mut slots,
+            ReplayFrame { pc: 0, depth: 2, base: 0 }, &mut stack).unwrap_err();
+        assert!(error.ends_with("column proofs require the MM0 column genesis"), "{error}");
+        let parts = &vm.heap.buffers()[slots[23].value as usize];
+        assert_eq!(parts.len(), 3);
+        let first = vm.bytes(parts[0]).unwrap();
+        let second = vm.bytes(parts[1]).unwrap();
+        let stop = vm.bytes(parts[2]).unwrap();
+        assert!(first.starts_with(b"hit 256 0 1\nstep 256 0 1\n"));
+        // The second complete segment restarts its source operand at the
+        // segment's state. It does not continue the first segment's text.
+        assert!(second.starts_with(b"hit 128 0 1\nstep 128 0 1\n"));
+        assert_eq!(stop, b"hit 0 0 1\n");
+        let index = vm.bytes(slots[7].value).unwrap();
+        let lines = index.split(|c| *c == b'\n').filter(|line| !line.is_empty()).collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ends_with(b"continue"));
+        assert!(lines[1].ends_with(b"continue"));
+        assert!(lines[2].ends_with(b"halt"));
+        assert!(crate::check_compiler_entry(COMPILER.as_bytes()).is_ok());
+    }
+
+    #[test]
     // The caller has a live value below its working stack.
     fn ordered_transition_emits_one_line_and_charges_the_callers_drop() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();

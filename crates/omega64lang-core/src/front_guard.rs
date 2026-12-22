@@ -26676,6 +26676,8 @@ impl OrderedScan {
         let n = m[8].value-l[8].value;
         let rank = h.words()[t]@.len();
         &&& p.result() && p.stopped() == last && (!last ==> b == self.at(i+1) && Self::ready(b))
+        &&& OrderedSegment::seeded(p.begin()) && p.begin().active.slots[5] == l[5]
+        &&& p.begin().active.slots[6] == l[6] && p.begin().heaps.last().words()[r] == h.words()[r]
         &&& init_frame(a,b,if last {244int} else {49int},p.run.ticks()+169)
         &&& m.len() == 24 && m[6] == l[6] && m[7] == l[7] && m[23] == l[23]
         &&& m[11] == l[5] && m[12] == l[8] && m[13] == l[9]
@@ -26902,6 +26904,242 @@ impl OrderedScan {
             self.ordered_chain_prefix(fs,bytes,main,names,id,render,i);
             self.ordered_chain_one(fs,bytes,main,names,id,render,i as int);
             self.ordered_chain_advance(i);
+        }
+    }
+}
+
+impl OrderedScan {
+    // Later parts may grow the heap and extend the index and parts
+    // buffers. They must never overwrite an earlier part's source.
+    spec fn kept(self,i:int,n:nat) -> bool {
+        let a = self.at(0);
+        let l = a.active.slots;
+        let z = self.after(n).heaps.last();
+        let src = self.at(i).heaps.last().words().len() as int;
+        let end = self.parts[i].run.sweeps.last().end;
+        &&& l[23].value < src < z.words().len()
+        &&& z.words()[l[23].value as int]@[i] == src
+        &&& z.words()[src] == end.heaps.last().words()[src]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_chain_keep_step(self,i:int,n:nat)
+        requires 0 <= i <= n < self.parts.len(), self.initial(), self.prefix(n),
+            self.effect(n as int), i < n ==> self.kept(i,n),
+        ensures self.kept(i,n+1),
+    {
+        let a = self.at(n as int);
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let b = self.parts[n as int].end();
+        let z = b.heaps.last();
+        let t = l[23].value as int;
+        let src = self.at(i).heaps.last().words().len() as int;
+        assert(b == self.after(n+1));
+        assert(z.words()[t]@ == h.words()[t]@.push(b.active.slots[14].value));
+        if i == n {
+            assert(z.words()[t]@[i] == b.active.slots[14].value);
+            assert(self.parts[i].begin().active.slots[14] == b.active.slots[14]);
+        } else {
+            assert(z.words()[t]@[i] == h.words()[t]@[i]);
+            assert(z.words()[src] == h.words()[src]);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_chain_keep(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,i:int,n:nat)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+            self.initial(), 0 <= i < n <= self.parts.len(),
+        ensures self.kept(i,n),
+        decreases n,
+    {
+        let j = (n-1) as nat;
+        if i < j { self.ordered_chain_keep(fs,bytes,main,names,id,render,i,j); }
+        self.ordered_chain_prefix(fs,bytes,main,names,id,render,j);
+        self.ordered_chain_one(fs,bytes,main,names,id,render,j as int);
+        self.ordered_chain_keep_step(i,j);
+    }
+}
+
+impl OrderedScan {
+    // Link each emitted index row and the stored handle to the same
+    // segment. Handles are heap indices, not consecutive part numbers.
+    pub closed spec fn entry(self,i:int) -> bool {
+        let a = self.at(i);
+        let b = self.after((i+1) as nat);
+        let z = self.after(self.parts.len()).heaps.last();
+        let t = self.at(0).active.slots[23].value as int;
+        let p = self.parts[i];
+        let src = a.heaps.last().words().len() as int;
+        let l = a.active.slots;
+        let m = b.active.slots;
+        let k = m[9].value-l[9].value;
+        let n = m[8].value-l[8].value;
+        let last = i+1 == self.parts.len();
+        &&& p.result() && p.stopped() == last && p.end() == b
+        &&& OrderedSegment::seeded(p.begin()) && p.begin().active.slots[5] == l[5]
+        &&& p.begin().active.slots[6] == l[6] && l[6] == self.at(0).active.slots[6]
+        &&& p.begin().heaps.last().words()[l[6].value as int] == self.at(0).heaps.last().words()[l[6].value as int]
+        &&& l[9].value == 128*i && n >= 2*k && n > 0 && 0 <= k <= 128
+        &&& if last { k < 128 && n >= 2*k+1 } else { k == 128 && b == self.at(i+1) }
+        &&& p.row() == OrderedIndex::text(i as u64,l[8].value,n as u64,l[9].value,k as u64,
+            l[5].value,m[5].value)+OrderedExit::suffix(last)
+        &&& t < src < z.words().len() && z.words()[t]@[i] == src
+        &&& p.begin().active.slots[14].value == src
+        &&& z.words()[src] == p.run.sweeps.last().end.heaps.last().words()[src]
+        &&& i+1 < self.parts.len() ==> src < self.at(i+1).heaps.last().words().len()
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_chain_entry(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,i:int)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+            self.initial(), 0 <= i < self.parts.len(),
+        ensures self.entry(i),
+    {
+        self.ordered_chain_prefix(fs,bytes,main,names,id,render,i as nat);
+        self.ordered_chain_one(fs,bytes,main,names,id,render,i);
+        self.ordered_chain_keep(fs,bytes,main,names,id,render,i,self.parts.len());
+        let a = self.at(i);
+        let p = self.parts[i];
+        assert(a.heaps.last().words()[a.active.slots[23].value as int]@.len() == i);
+        assert(p.begin().active.slots[14] == p.end().active.slots[14]);
+        assert(p.end() == self.after((i+1) as nat));
+    }
+
+    // The final sweep is a failed test of every rule, even after an
+    // exact multiple of 128 successful steps.
+    #[verifier::spinoff_prover]
+    proof fn ordered_chain_stop(self)
+        requires self.parts.len() > 0, self.prefix(self.parts.len()), self.initial(),
+            self.prefix((self.parts.len()-1) as nat), self.effect(self.parts.len()-1),
+        ensures ({
+            let n = self.parts.len();
+            let b = self.after(n);
+            let a = self.at(0);
+            let w = a.heaps.last().words()[a.active.slots[6].value as int]@;
+            let m = b.active.slots;
+            &&& b.active.vm.frame.pc == 244 && m[22].value == 1
+            &&& 0 < n <= 16 && m[9].value / 128 == n-1 && m[9].value <= 2047
+            &&& forall |j:int| 0 <= 2*j < w.len() ==> #[trigger] OrderedSweep::missed(m[5].value,w,j)
+        }),
+    {
+        let n = self.parts.len();
+        let p = self.parts[n-1];
+        let b = self.after(n);
+        let x = p.begin();
+        let a = self.at(0);
+        let w = a.heaps.last().words()[a.active.slots[6].value as int]@;
+        let m = b.active.slots;
+        assert(p.end() == b && p.stopped());
+        let r = p.run.sweeps.last();
+        assert(m == r.end.active.slots);
+        assert(x.heaps.last().words()[x.active.slots[6].value as int]@ == w);
+        assert(2*r.attempts.len() == w.len());
+        assert forall |j:int| 0 <= 2*j < w.len() implies #[trigger] OrderedSweep::missed(m[5].value,w,j) by {
+            assert(OrderedSweep::missed(p.run.head(p.run.sweeps.len()-1).active.slots[5].value,w,j));
+        }
+        assert(m[9].value / 128 == n-1);
+    }
+}
+
+impl OrderedScan {
+    /// A contiguous successful execution through the first render test.
+    /// The original byte stream supplies both the initial state and the
+    /// complete rule table. No counts or outputs are supplied separately.
+    pub closed spec fn from_input(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList) -> bool {
+        &&& ordered_render_code(fs,bytes,main,names,id,render) && self.recorded(fs,bytes,id)
+        &&& start.main_ordered_steps(fs,bytes,main,names,dict,self.heads[0].at[0])
+        &&& token_bytes(&start.points[0].heaps.last(),1,s)
+        &&& self.heads[0].ordered_initial_steps(fs,bytes,id,r)
+        &&& self.heads[0].rule_list_edges(fs,bytes,id,s,list)
+    }
+
+    pub closed spec fn complete(self,s:Seq<u8>,start:RowTrace,r:InitialState,list:RuleList) -> bool {
+        let n = self.parts.len();
+        let a = self.at(0);
+        let b = self.after(n);
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let l = a.active.slots;
+        let m = b.active.slots;
+        let p = line_limit(s,0)+1;
+        let w = h.words()[l[6].value as int]@;
+        let rows = m[8].value as int;
+        let steps = m[9].value as int;
+        &&& p < s.len() && number_outcome(s.subrange(0,ordered_initial_size(s)),0,10,Ok(l[5].value))
+        &&& l[8].value == 0 && l[9].value == 0
+        &&& 0 < list.rows.len() <= 4096 && w.len() == 2*list.rows.len()
+        &&& forall |i:int| 0 <= i < list.rows.len() ==> #[trigger] rule_list_item(s,p,w,i)
+        &&& b.active.vm.frame.pc == 244 && m[22].value == 1
+        &&& b.heaps.len() > 0 && z.valid() && m.len() == 24
+        &&& 0 < m[6].value < m[7].value < m[23].value < z.words().len()
+        &&& z.words()[m[6].value as int]@ == w
+        &&& z.words()[m[7].value as int]@ == self.index(n)
+        &&& z.words()[m[23].value as int]@.len() == n
+        &&& 0 < n <= 16 && steps / 128 == n-1 && 0 <= steps <= 2047
+        &&& 2*steps+1 <= rows <= 4096
+        &&& forall |j:int| 0 <= j < list.rows.len() ==> #[trigger] OrderedSweep::missed(m[5].value,w,j)
+        &&& forall |i:int| 0 <= i < n ==> #[trigger] self.entry(i)
+        &&& b.active.vm.fuel+191+r.ticks(s)+list.total(s,p,list.rows.len())+48
+            +Self::cost(rows,steps,n as int,true) == start.points[0].active.vm.fuel
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_chain_complete(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList)
+        requires self.from_input(fs,bytes,main,names,id,render,s,start,dict,r,list),
+        ensures self.complete(s,start,r,list),
+    {
+        self.ordered_chain_start(fs,bytes,main,names,id,render,s,start,dict,r,list);
+        let n = self.parts.len();
+        self.ordered_chain_prefix(fs,bytes,main,names,id,render,n);
+        self.ordered_chain_prefix(fs,bytes,main,names,id,render,(n-1) as nat);
+        self.ordered_chain_one(fs,bytes,main,names,id,render,n-1);
+        self.ordered_chain_stop();
+        assert forall |i:int| 0 <= i < n implies #[trigger] self.entry(i) by {
+            self.ordered_chain_entry(fs,bytes,main,names,id,render,i);
+        }
+    }
+
+    /// Connect the table built by the scan to the actual render calls.
+    /// Link both observations at PC244, not just by their lengths.
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_chain_render(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList,
+        out:OrderedParts)
+        requires self.from_input(fs,bytes,main,names,id,render,s,start,dict,r,list),
+            out.observed(fs,bytes,id), out.start.points[0] == self.heads[0].at[0],
+            out.start.points.last() == self.after(self.parts.len()),
+        ensures self.complete(s,start,r,list), out.reads.len() == self.parts.len(),
+            out.exit.active.slots[10].value == self.parts.len(),
+            forall |i:int| 0 <= i < self.parts.len() ==> {
+                let v = #[trigger] out.reads[i];
+                let stack = v.scan.request.active.vm.stack;
+                let src = self.at(i).heaps.last().words().len() as int;
+                &&& v.request.points[0].active.slots[10].value == i
+                &&& stack.len() >= 4 && stack[stack.len()-4].value == src
+            },
+    {
+        self.ordered_chain_complete(fs,bytes,main,names,id,render,s,start,dict,r,list);
+        assert(out.at(0) == self.after(self.parts.len()));
+        out.ordered_index_coverage(fs,bytes,main,names,id,render,start,dict,s);
+        let n = self.parts.len();
+        let b = self.after(n);
+        self.ordered_chain_start(fs,bytes,main,names,id,render,s,start,dict,r,list);
+        self.ordered_chain_prefix(fs,bytes,main,names,id,render,n);
+        assert(out.handles() == b.heaps.last().words()[self.at(0).active.slots[23].value as int]@);
+        assert forall |i:int| 0 <= i < n implies {
+            let v = #[trigger] out.reads[i];
+            let stack = v.scan.request.active.vm.stack;
+            let src = self.at(i).heaps.last().words().len() as int;
+            &&& v.request.points[0].active.slots[10].value == i
+            &&& stack.len() >= 4 && stack[stack.len()-4].value == src
+        } by {
+            assert(self.entry(i));
+            assert(out.handles()[i] == self.at(i).heaps.last().words().len());
         }
     }
 }
