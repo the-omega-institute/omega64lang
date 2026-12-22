@@ -4772,6 +4772,57 @@ mod call_regressions {
     }
 
     #[test]
+    fn render_passes_source_and_names_into_the_parser() {
+        use omega64lang_core::{control::Local, front_guard::check_render_rows};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs,"fn parse ");
+        let render = front_id(&fs,"fn render ");
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let site = fs[render].code.iter().position(|c| c.kind == Kind::Call(parent)).unwrap();
+        let guarded = |fs:&[Function]| check_render_rows(fs,parse,render,parent,site);
+        let src = b"mod 11 8 0";
+        let prefix = b"mod 15 8 0";
+        // Give the prefix a second valid program. Buffer 2 deliberately
+        // fails render's genesis-size check immediately after parse.
+        let run = |fs:&[Function]| {
+            omega64lang_core::procedure::check_program(fs,&PRIMITIVES).unwrap();
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let caller = fs.len()-1;
+            let mut stack = vec![vm.allocate(src).unwrap(),vm.allocate(prefix).unwrap()];
+            vm.call(caller,front_id(fs,"fn op_names "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            stack.push(vm.allocate(&[]).unwrap());
+            let table = vm.heap.buffers().len();
+            let err = vm.call(caller,render,ROOT_FRAME,&mut stack,|e| e).unwrap_err();
+            let cells = vm.heap.buffers()[table].clone();
+            (err,cells)
+        };
+        assert!(guarded(&fs));
+        let (err,original) = run(&fs);
+        assert!(err.ends_with("column proofs require the MM0 column genesis"));
+        assert!(bound_parse(src,&original));
+        fs[render].code[0].kind = Kind::Local(Local::Get(1));
+        let (other,wrong) = run(&fs);
+        assert_eq!(err,other);
+        assert!(bound_parse(prefix,&wrong) && !bound_parse(src,&wrong));
+        assert_eq!((original[8],wrong[8]),(3,7));
+        let wrong_source = guarded(&fs);
+        fs[render].code[0].kind = Kind::Local(Local::Get(0));
+        fs[render].code[1].kind = Kind::Local(Local::Get(3));
+        let (missing,empty) = run(&fs);
+        assert!(missing.ends_with("invalid get offset") && empty.is_empty());
+        let wrong_names = guarded(&fs);
+        fs[render].code[1].kind = Kind::Local(Local::Get(2));
+        let wrong_arity = [parse,render].map(|id| {
+            fs[id].args -= 1;
+            let ok = guarded(&fs);
+            fs[id].args += 1;
+            ok
+        });
+        assert_eq!((wrong_source,wrong_names,wrong_arity),(false,false,[false,false]));
+    }
+
+    #[test]
     fn parse_line_counter_and_field_dispatch_follow_physical_lines() {
         let src = b"# head\nplus 3 5 0\n\n\tdiv 0x10 2 0# eight\r\nmod $1 8 0";
         let (rows,trace,true,true) = observe_parse(COMPILER,src) else { panic!("original"); };
