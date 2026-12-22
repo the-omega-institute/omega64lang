@@ -5500,6 +5500,46 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_index_charges_digits_before_publishing_the_source() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs,"fn ordered ");
+        // A prior part occupies slot zero. The render cursor still says
+        // zero, but the stored part count makes the new rank one.
+        let old = b"0 0 383 0 128 1280 129 continue\n";
+        let fields = b"1 383 384 128 128 129 1";
+        for (ticks,pc) in [(120,228),(125,231)] {
+            let mut vm = interpreter(&fs,ticks);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default();64];
+            let prev = vm.allocate(b"first source").unwrap();
+            slots[7] = vm.allocate(old).unwrap();
+            slots[23] = vm.allocate(&[]).unwrap();
+            let table = slots[23].value as usize;
+            assert!(vm.heap.push(table,prev.value));
+            slots[14] = vm.allocate(b"second source").unwrap();
+            for (i,n) in [(5,1),(8,767),(9,256),(11,129),(12,383),(13,128)] {
+                slots[i] = literal(n);
+            }
+            let before = slots;
+            let heap = vm.heap.buffers().to_vec();
+            let (live,_,charged) = vm.heap.counters();
+            let mut stack = vec![literal(99)];
+            let error = vm.function(id,&mut slots,ReplayFrame {pc:196,depth:2,base:1},&mut stack).unwrap_err();
+            assert_eq!(error,format!("fn {id}, source byte {}: tick limit exceeded",fs[id].code[pc].pos));
+            assert_eq!((vm.stats.ticks,vm.fuel),(ticks,0));
+            assert_eq!(slots,before);
+            assert_eq!(stack,[literal(99)]);
+            let mut expected = heap;
+            expected[slots[7].value as usize].extend(fields.iter().copied().map(u64::from));
+            if pc == 231 { expected[table].push(slots[14].value); }
+            assert_eq!(vm.heap.buffers(),expected);
+            let added = fields.len()+usize::from(pc==231);
+            assert_eq!(vm.heap.counters(),(live+added,live+added,charged+added));
+            assert!(vm.files.is_empty());
+        }
+    }
+
+    #[test]
     fn ordered_index_binds_end_state_and_segment_exit_text() {
         let run = |code:&str, initial:u64| {
             let fs = source::parse(code.as_bytes()).unwrap();

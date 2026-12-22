@@ -24607,6 +24607,7 @@ impl SumPart {
         let prefix = h.words()[dst]@ + OrderedTransition::line(false,h.words()[src]@,y,d);
         &&& init_frame(a,to,if halt || split {196int} else {65int},cost)
         &&& m.len() == 24 && k+1 < h.words()[t]@.len()
+        &&& m[23] == l[23]
         &&& m[17].value == y && m[18].value == d && m[19].value == (!miss) as u64
         &&& crate::business_graph::transition_lanes(g)
         &&& m[22].value == halt as u64 && m[8].value <= 4096
@@ -24659,6 +24660,7 @@ impl SumPart {
         assert(crate::business_graph::transition_lanes(g));
         assert(q[19].value <= 1);
         assert(q[6] == l[6] && q[14] == l[14] && q[15] == l[15] && q[16] == l[16]);
+        assert(q[23] == l[23]);
         assert(b.heaps.last().words()[t] == h.words()[t]);
         assert(q[9] == l[9] && q[13] == l[13] && q[12] == l[12] && q[5] == l[5] && q[22] == l[22]);
         if miss {
@@ -24770,6 +24772,7 @@ impl SumPart {
             &&& y.stack == x.stack.drop_last() && y.fuel+7 == x.fuel
             &&& b.active.slots == l.update(6,x.stack.last()).update(7,arg(t as u64)).update(23,arg((t+1) as u64))
             &&& b.heaps.len() > 0 && z.valid() && z.words().len() == t+2
+            &&& z.words()[t]@.len() == 0 && z.words()[t+1]@.len() == 0
             &&& forall |j:int| 0 <= j < t ==> #[trigger] z.words()[j] == a.heaps.last().words()[j]
         }),
     {
@@ -24783,6 +24786,8 @@ impl SumPart {
         self.execute(fs,id,47,Kind::Op(12));
         v[47].allocate_word(fs,seq![],v[48],self.ready[47]);
         self.execute(fs,id,48,Kind::Local(Local::Set(23)));
+        let t = v[44].heaps.last().words().len() as int;
+        assert(v[49].heaps.last().words()[t] == v[47].heaps.last().words()[t]);
         assert(ext_equal(v[48].active.vm.stack.drop_last(),s));
         assert forall |j:int| 0 <= j < v[44].heaps.last().words().len() implies
             #[trigger] v[49].heaps.last().words()[j] == v[44].heaps.last().words()[j] by {
@@ -24812,6 +24817,7 @@ impl SumPart {
             &&& b.active.slots[22] == a.active.slots[22]
             &&& b.active.slots[7].value == t+1+4*n && b.active.slots[23].value == t+2+4*n
             &&& b.heaps.len() > 0 && z.valid() && z.words().len() == t+3+4*n
+            &&& z.words()[t+1+4*n]@.len() == 0 && z.words()[t+2+4*n]@.len() == 0
             &&& b.active.vm.stack == a.active.vm.stack.drop_last()
             &&& b.active.vm.fuel + list.total(s,p,n)+48 == a.active.vm.fuel
             &&& forall |j:int| 0 <= j < n ==> #[trigger] rule_list_item(s,p,w,j)
@@ -25319,6 +25325,29 @@ impl SumPart {
     }
 }
 
+// The two buffers preceding the new source are live throughout a
+// segment. Every trial appends only to the source or fresh buffers.
+spec fn ordered_kept(a:RowPoint,b:RowPoint) -> bool {
+    let l = a.active.slots;
+    let m = b.active.slots;
+    let h = a.heaps.last();
+    let z = b.heaps.last();
+    &&& m[7] == l[7] && m[23] == l[23] && m[14] == l[14]
+    &&& retains(&h,&z,0,l[14].value as nat)
+}
+
+proof fn ordered_kept_join(a:RowPoint,b:RowPoint,c:RowPoint)
+    requires ordered_kept(a,b), ordered_kept(b,c),
+    ensures ordered_kept(a,c),
+{
+    let h = a.heaps.last();
+    let z = c.heaps.last();
+    assert forall |j:int| 0 <= j < a.active.slots[14].value implies
+        #[trigger] z.words()[j] == h.words()[j] by {
+        assert(b.heaps.last().words()[j] == h.words()[j]);
+    }
+}
+
 // A sweep starts with rule zero and ends at the first actual restart or
 // part exit. Delimit it by the observed next PC and cursor, never by a
 // supplied list of hits, a final state or a desired number of rows.
@@ -25386,6 +25415,7 @@ impl OrderedSweep {
         ensures ({
             let b = self.point(i+1);
             &&& SumPart::ordered_round_result(self.point(i),b)
+            &&& ordered_kept(self.point(i),b)
             &&& (i+1 == self.attempts.len()) == (b.active.vm.frame.pc == 196 || b.active.slots[16].value == 0)
         }),
     {
@@ -25393,6 +25423,10 @@ impl OrderedSweep {
         assert(self.visit(fs,bytes,id,i));
         let p = self.attempts[i];
         p.run.ordered_round(fs,bytes,main,names,id,render,p.test,p.hit,p.apply,p.step,self.point(i+1));
+        let u = self.point(i);
+        let v = self.point(i+1);
+        assert(v.active.slots[7] == u.active.slots[7]);
+        assert(ordered_kept(u,v));
     }
 
     spec fn prefix(self,n:nat) -> bool {
@@ -25407,6 +25441,7 @@ impl OrderedSweep {
         let dst = l[14].value as int;
         let w = h.words()[t]@;
         &&& SumPart::ordered_round_entry(b) && init_frame(a,b,65,171int*n)
+        &&& ordered_kept(a,b)
         &&& m[5] == l[5] && m[6] == l[6] && m[9].value == l[9].value && m[12] == l[12] && m[13] == l[13]
         &&& m[11] == l[11]
         &&& m[14] == l[14] && m[15] == l[15] && m[16].value == 2*n && m[8].value == l[8].value+n
@@ -25445,6 +25480,7 @@ impl OrderedSweep {
             let b = self.point(n as int);
             let m = b.active.slots;
             self.ordered_sweep_step(fs,bytes,main,names,id,render,i);
+            ordered_kept_join(a,c,b);
             assert(b.active.vm.frame.pc != 196 && m[16].value != 0);
             assert(m[19].value == 0);
             assert(m[6] == s[6] && m[12] == s[12] && m[13] == s[13] && m[14] == s[14]);
@@ -25485,6 +25521,7 @@ impl OrderedSweep {
         let cost = 171*i + (if halt {173int} else if split {295int} else {297int});
         &&& 0 < n && 2*n <= w.len() && m.len() == 24 && m[22].value <= 1
         &&& init_frame(a,self.end,if halt || split {196int} else {65int},cost)
+        &&& ordered_kept(a,self.end)
         &&& m[6] == l[6] && z.words()[m[6].value as int]@ == w && m[14] == l[14]
         &&& m[11] == l[11] && m[12] == l[12] && m[13] == l[13]
         &&& m[8].value == l[8].value+n+(if halt {0int} else {1int}) && m[8].value <= 4096
@@ -25526,6 +25563,7 @@ impl OrderedSweep {
         let s = c.active.slots;
         let m = self.end.active.slots;
         self.ordered_sweep_step(fs,bytes,main,names,id,render,i);
+        ordered_kept_join(a,c,self.end);
         assert(m[6] == s[6] && m[14] == s[14]);
         assert(m[11] == s[11] && m[12] == s[12] && m[13] == s[13]);
         assert(self.end.heaps.last().words()[t] == c.heaps.last().words()[t]);
@@ -25569,6 +25607,9 @@ impl SumPart {
             &&& number_outcome(r.token,0,10,Ok(l[5].value))
             &&& 0 < list.rows.len() <= 4096 && w.len() == 2*list.rows.len()
             &&& h.words()[l[14].value as int]@.len() == 0
+            &&& 0 < l[7].value < l[23].value < l[14].value
+            &&& h.words()[l[7].value as int]@.len() == 0 && h.words()[l[23].value as int]@.len() == 0
+            &&& l[6].value < l[7].value
             &&& h.words()[l[15].value as int]@ == Seq::new(digits.len(),|j:int| digits[j] as u64)
             &&& a.active.vm.fuel+191+r.ticks(s)+list.total(s,p+1,list.rows.len())+68
                 == start.points[0].active.vm.fuel
@@ -25584,6 +25625,9 @@ impl SumPart {
         let z = self.at[65].heaps.last();
         assert(z.words()[t] == h.words()[t]);
         assert(rule_list_item(s,line_limit(s,0)+1,h.words()[t]@,0));
+        let k = self.at[49].active.slots;
+        assert(z.words()[k[7].value as int] == h.words()[k[7].value as int]);
+        assert(z.words()[k[23].value as int] == h.words()[k[23].value as int]);
         assert(0 < t);
         assert(Self::ordered_round_entry(self.at[65]));
     }
@@ -25706,7 +25750,8 @@ impl OrderedSegment {
         let x = l[5].value;
         &&& n < 128 && n <= self.trials(n)
         &&& SumPart::ordered_round_entry(b) && m[16].value == 0
-        &&& b.active.vm.fuel+171*self.trials(n)+126*n == a.active.vm.fuel
+        &&& init_frame(a,b,65,171int*self.trials(n)+126*n) && ordered_kept(a,b)
+        &&& b.active.vm.stack.len() == b.active.vm.frame.base
         &&& m[6] == l[6] && m[14] == l[14] && z.words()[m[6].value as int]@ == w
         &&& m[11] == l[11] && m[12] == l[12] && m[13] == l[13]
         &&& m[8].value == l[8].value+self.trials(n)+n && m[9].value == l[9].value+n
@@ -25745,6 +25790,12 @@ impl OrderedSegment {
         let x = l[5].value;
         if n == 0 {
             assert(ext_equal(a.heaps.last().words()[l[14].value as int]@,Seq::<u64>::empty()));
+            reveal(OrderedSegment::link);
+            assert(self.link(fs,bytes,id,0));
+            let first = self.sweeps[0];
+            reveal(OrderedSweep::visit);
+            assert(first.visit(fs,bytes,id,0));
+            assert(a.active.vm.frame.pc == 65);
             assert(self.prefix(n));
         } else {
             let i = n-1;
@@ -25757,6 +25808,7 @@ impl OrderedSegment {
             let m = b.active.slots;
             assert(r.end == b && b.active.vm.frame.pc != 196);
             assert(m[22].value == 0 && s[9].value+1 != s[13].value+128);
+            ordered_kept_join(a,self.head(i),b);
             assert(self.trials(n) == self.trials(j)+r.attempts.len());
             assert(m[8].value-m[12].value-1 == self.trials(n)+n-1);
             let prior = self.before(x,w,j);
@@ -25797,10 +25849,12 @@ impl OrderedSegment {
         let k = if halt {i} else {n as int};
         &&& 0 < n <= 128 && n <= self.trials(n)
         &&& b.active.vm.frame.pc == 196 && m.len() == 24 && m[22].value <= 1
+        &&& init_frame(a,b,196,self.ticks()) && ordered_kept(a,b)
+        &&& b.active.vm.stack.len() == b.active.vm.frame.base
         &&& m[11] == l[5] && m[12] == l[8] && m[13] == l[9]
         &&& m[6] == l[6] && m[14] == l[14] && z.words()[m[6].value as int]@ == w
         &&& m[8].value == l[8].value+self.trials(n)+k && m[8].value <= 4096
-        &&& m[9].value == l[9].value+k && b.active.vm.fuel+self.ticks() == a.active.vm.fuel
+        &&& m[9].value == l[9].value+k
         &&& z.words()[m[14].value as int]@ ==
             self.before(x,w,i as nat)+self.lines(x,w,i as nat,!halt)
         &&& if halt {
@@ -25831,6 +25885,7 @@ impl OrderedSegment {
         let t = r.attempts.len();
         let s = self.head(i).active.slots;
         let m = r.end.active.slots;
+        ordered_kept_join(a,self.head(i),r.end);
         assert(self.trials(n) == self.trials(i as nat)+t);
         let prior = self.before(x,w,i as nat);
         let op = self.operand(x,i as nat);
@@ -25902,12 +25957,339 @@ impl SumPart {
                 == start.points[0].active.vm.fuel
             &&& m[12].value == 0 && m[13].value == 0 && m[8].value == run.trials(n)+m[9].value
             &&& m[8].value <= 4096 && (m[9].value == 128) == (m[22].value == 0)
+            &&& m[6].value < m[7].value
+            &&& 0 < m[7].value < m[23].value < m[14].value
+            &&& b.heaps.last().words()[m[7].value as int]@.len() == 0
+            &&& b.heaps.last().words()[m[23].value as int]@.len() == 0
+            &&& b.active.vm.stack.len() == b.active.vm.frame.base && b.active.id == id
         }),
     {
         self.ordered_sweep_input(fs,bytes,main,names,id,render,s,start,dict,r,list);
         self.ordered_head_seed(fs,bytes,id);
         assert(OrderedSegment::seeded(run.head(0)));
         run.ordered_segment(fs,bytes,main,names,id,render);
+        let a = self.at[65];
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let b = run.sweeps.last().end;
+        let z = b.heaps.last();
+        assert(z.words()[l[7].value as int] == h.words()[l[7].value as int]);
+        assert(z.words()[l[23].value as int] == h.words()[l[23].value as int]);
+    }
+}
+
+// The first number is the length of parts *before* the push. Six calls
+// then append space-prefixed decimal words. A call record contains VM
+// points, not the number, destination or expected text.
+pub struct OrderedIndex {
+    pub code: SumPart,
+    pub calls: Seq<AppendWordCall>,
+}
+
+impl OrderedIndex {
+    spec fn field(self,fs:Seq<Function>,id:usize,i:int,p:int,q:int) -> bool {
+        let x = self.code;
+        let v = x.at;
+        &&& x.steps(fs,id,p,q)
+        &&& self.calls[i].steps(fs,7,v[q],v[q+1])
+        &&& x.steps(fs,id,q+1,q+2)
+        &&& OrderedTransition::discard(v[q+1],fs,x.ready[q+1])
+    }
+
+    pub closed spec fn recorded(self,fs:Seq<Function>,id:usize) -> bool {
+        &&& self.code.steps(fs,id,196,200) && self.calls.len() == 6
+        &&& self.field(fs,id,0,200,202) && self.field(fs,id,1,204,208)
+        &&& self.field(fs,id,2,210,212) && self.field(fs,id,3,214,218)
+        &&& self.field(fs,id,4,220,222) && self.field(fs,id,5,224,226)
+    }
+
+    pub closed spec fn written(a:RowPoint,b:RowPoint,pc:int,cost:int,text:Seq<u64>) -> bool {
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let d = l[7].value as int;
+        &&& init_frame(a,b,pc,cost) && b.active.slots == l
+        &&& 0 < d < h.words().len()
+        &&& h.edited(&z,d as usize,h.words()[d]@+text) && h.grew(&z,text.len() as int)
+    }
+
+    proof fn ordered_fields_join(a:RowPoint,b:RowPoint,c:RowPoint,p:int,q:int,
+        m:int,n:int,s:Seq<u64>,t:Seq<u64>)
+        requires Self::written(a,b,p,m,s), Self::written(b,c,q,n,t),
+        ensures Self::written(a,c,q,m+n,s+t),
+    {
+        let h = a.heaps.last();
+        let z = c.heaps.last();
+        let d = a.active.slots[7].value as int;
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+(s+t)));
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(b.heaps.last().words()[j] == h.words()[j]);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_fields_rank(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize)
+        requires ordered_index_code(fs,bytes,id), self.recorded(fs,id),
+            self.code.ordered_resume_entry(id,196),
+        ensures ({
+            let a = self.code.at[196];
+            let h = a.heaps.last();
+            let t = a.active.slots[23].value as int;
+            let n = h.words()[t]@.len();
+            &&& 0 < t < h.words().len() && n <= u64::MAX
+            &&& Self::written(a,self.code.at[200],200,8,ascii_column(crate::business_render::decimal(n as u64)))
+        }),
+    {
+        let x = self.code;
+        let v = x.at;
+        let s = v[196].active.vm.stack;
+        let l = v[196].active.slots;
+        x.execute(fs,id,196,INDEX_FIELDS@[0]);
+        x.execute(fs,id,197,INDEX_FIELDS@[1]);
+        assert(v[198].active.vm.stack == s.push(l[7]).push(l[23]));
+        x.execute(fs,id,198,INDEX_FIELDS@[2]);
+        v[198].rule_guard_length(fs,v[199],x.ready[198]);
+        assert(ext_equal(v[198].active.vm.stack.drop_last(),s.push(l[7])));
+        assert(v[199].active.vm.stack[s.len() as int] == l[7]);
+        x.execute(fs,id,199,INDEX_FIELDS@[3]);
+        v[199].put_decimal(fs,v[200],x.ready[199]);
+        assert(ext_equal(v[200].active.vm.stack,s));
+    }
+
+    // Only row count and step count are differences. The lower bounds
+    // rule out wraparound in each of the two actual VM subtractions.
+    #[verifier::spinoff_prover]
+    proof fn ordered_fields_number(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,
+        i:int,p:int,q:int,k:usize,base:usize)
+        requires ordered_index_code(fs,bytes,id), append_code(fs,7), self.recorded(fs,id),
+            self.code.ordered_resume_entry(id,p),
+            q == (if base == 0 { p+2 } else { p+4 }),
+            (i,p,k,base) == (0int,200int,12usize,0usize)
+            || (i,p,k,base) == (1int,204int,8usize,12usize)
+            || (i,p,k,base) == (2int,210int,13usize,0usize)
+            || (i,p,k,base) == (3int,214int,9usize,13usize)
+            || (i,p,k,base) == (4int,220int,11usize,0usize)
+            || (i,p,k,base) == (5int,224int,5usize,0usize),
+            base != 0 ==> self.code.at[p].active.slots[base as int].value <= self.code.at[p].active.slots[k as int].value,
+        ensures ({
+            let l = self.code.at[p].active.slots;
+            let value = l[k as int].value - (if base == 0 {0int} else {l[base as int].value as int});
+            &&& Self::written(self.code.at[p],self.code.at[q+2],q+2,
+                if base == 0 {17int} else {22int},remainder_text(value as u64))
+        }),
+    {
+        let x = self.code;
+        let v = x.at;
+        let s = v[p].active.vm.stack;
+        let l = v[p].active.slots;
+        assert(self.field(fs,id,i,p,q));
+        x.execute(fs,id,p,Kind::Local(Local::Get(7)));
+        x.execute(fs,id,p+1,Kind::Local(Local::Get(k)));
+        assert(v[p+2].active.vm.stack == s.push(l[7]).push(l[k as int]));
+        if base != 0 {
+            x.execute(fs,id,p+2,Kind::Local(Local::Get(base)));
+            let operands = v[p+3].active.vm.stack;
+            assert(operands[operands.len()-2] == l[k as int]);
+            assert(ext_equal(operands.drop_last().drop_last(),s.push(l[7])));
+            x.execute(fs,id,p+3,Kind::Op(1));
+            assert(v[q].active.vm.stack.last().value == l[k as int].value-l[base as int].value);
+        }
+        let args = v[q].active.vm.stack;
+        assert(args[args.len()-2] == l[7]);
+        assert(ext_equal(args.take(s.len() as int),s));
+        self.calls[i].append(fs,7,v[q],v[q+1]);
+        x.execute(fs,id,q+1,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(v[q+1].moved(fs,seq![],v[q+2],x.ready[q+1]));
+        assert(ext_equal(v[q+2].active.vm.stack,s));
+    }
+}
+
+impl OrderedIndex {
+    pub closed spec fn text(rank:u64,first:u64,rows:u64,base:u64,steps:u64,start:u64,end:u64) -> Seq<u64> {
+        ascii_column(crate::business_render::decimal(rank)) + remainder_text(first) +
+            remainder_text(rows) + remainder_text(base) + remainder_text(steps) +
+            remainder_text(start) + remainder_text(end)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_fields_write(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize)
+        requires ordered_index_code(fs,bytes,id), append_code(fs,7), self.recorded(fs,id),
+            self.code.ordered_resume_entry(id,196), ({
+                let l = self.code.at[196].active.slots;
+                &&& l[12].value <= l[8].value && l[13].value <= l[9].value
+            }),
+        ensures ({
+            let a = self.code.at[196];
+            let l = a.active.slots;
+            let h = a.heaps.last();
+            let t = l[23].value as int;
+            let rank = h.words()[t]@.len();
+            let text = Self::text(rank as u64,l[12].value,(l[8].value-l[12].value) as u64,
+                l[13].value,(l[9].value-l[13].value) as u64,l[11].value,l[5].value);
+            &&& 0 < t < h.words().len() && rank <= u64::MAX
+            &&& Self::written(a,self.code.at[228],228,120,text)
+        }),
+    {
+        let v = self.code.at;
+        let a = v[196];
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let n = h.words()[l[23].value as int]@.len();
+        let rank = ascii_column(crate::business_render::decimal(n as u64));
+        let first = remainder_text(l[12].value);
+        let rows = remainder_text((l[8].value-l[12].value) as u64);
+        let base = remainder_text(l[13].value);
+        let steps = remainder_text((l[9].value-l[13].value) as u64);
+        let start = remainder_text(l[11].value);
+        let end = remainder_text(l[5].value);
+        self.ordered_fields_rank(fs,bytes,id);
+        self.ordered_fields_number(fs,bytes,id,0,200,202,12,0);
+        Self::ordered_fields_join(a,v[200],v[204],200,204,8,17,rank,first);
+        self.ordered_fields_number(fs,bytes,id,1,204,208,8,12);
+        Self::ordered_fields_join(a,v[204],v[210],204,210,25,22,rank+first,rows);
+        self.ordered_fields_number(fs,bytes,id,2,210,212,13,0);
+        Self::ordered_fields_join(a,v[210],v[214],210,214,47,17,rank+first+rows,base);
+        self.ordered_fields_number(fs,bytes,id,3,214,218,9,13);
+        Self::ordered_fields_join(a,v[214],v[220],214,220,64,22,rank+first+rows+base,steps);
+        self.ordered_fields_number(fs,bytes,id,4,220,222,11,0);
+        let prefix = rank+first+rows+base+steps;
+        Self::ordered_fields_join(a,v[220],v[224],220,224,86,17,prefix,start);
+        self.ordered_fields_number(fs,bytes,id,5,224,226,5,0);
+        Self::ordered_fields_join(a,v[224],v[228],224,228,103,17,prefix+start,end);
+    }
+}
+
+impl OrderedIndex {
+    // The last, unsuccessful sweep of a halted part emitted no step.
+    pub closed spec fn numbers(run:OrderedSegment) -> Seq<u64> {
+        let a = run.head(0);
+        let l = a.active.slots;
+        let m = run.sweeps.last().end.active.slots;
+        let n = run.sweeps.len();
+        let steps = if m[22].value == 1 { n-1 } else { n as int };
+        let rank = a.heaps.last().words()[l[23].value as int]@.len();
+        Self::text(rank as u64,l[8].value,(run.trials(n)+steps) as u64,l[9].value,
+            steps as u64,l[5].value,m[5].value)
+    }
+
+    /// Join a complete sequence of rule attempts to the numbers written
+    /// for that same source, then the publication of its handle. The
+    /// prior index and rank come from the heap before the first attempt.
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_fields_segment(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,run:OrderedSegment,push:RowTrace)
+        requires ordered_render_code(fs,bytes,main,names,id,render),
+            run.result(), OrderedSegment::seeded(run.head(0)),
+            self.code.at[196] == run.sweeps.last().end, self.recorded(fs,id),
+            push.points[0] == self.code.at[228], push.ordered_part_push_steps(fs,id), ({
+                let l = run.head(0).active.slots;
+                &&& 0 < l[7].value < l[23].value < l[14].value
+            }),
+        ensures ({
+            let a = run.head(0);
+            let h = a.heaps.last();
+            let l = a.active.slots;
+            let b = run.sweeps.last().end;
+            let u = self.code.at[228];
+            let c = push.points[3];
+            let z = c.heaps.last();
+            let d = l[7].value as int;
+            let t = l[23].value as int;
+            let src = l[14].value as int;
+            let text = Self::numbers(run);
+            &&& h.words()[t]@.len() <= u64::MAX
+            &&& Self::written(b,u,228,120,text)
+            &&& init_frame(a,c,231,run.ticks()+125) && c.active.slots == b.active.slots
+            &&& z.words()[d]@ == h.words()[d]@+text
+            &&& z.words()[t]@ == h.words()[t]@.push(l[14].value)
+            &&& z.words()[src] == b.heaps.last().words()[src]
+            &&& b.heaps.last().grew(&z,text.len() as int+1)
+        }),
+    {
+        let a = run.head(0);
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let b = self.code.at[196];
+        let m = b.active.slots;
+        let x = b.heaps.last();
+        let d = l[7].value as int;
+        let t = l[23].value as int;
+        let src = l[14].value as int;
+        assert(x.words()[t] == h.words()[t] && x.words()[d] == h.words()[d]);
+        reveal(SumPart::edge);
+        assert(self.code.edge(fs,id,196));
+        assert(self.code.ordered_resume_entry(id,196));
+        self.ordered_fields_write(fs,bytes,id);
+        let n = run.sweeps.len();
+        let k = if m[22].value == 1 { n-1 } else { n as int };
+        assert(m[9].value-m[13].value == k && m[8].value-m[12].value == run.trials(n)+k);
+        let u = self.code.at[228];
+        let y = u.heaps.last();
+        assert(Self::written(b,u,228,120,Self::numbers(run)));
+        push.ordered_part_push(fs,bytes,main,names,id,render);
+        let z = push.points[3].heaps.last();
+        assert(y.words()[t] == x.words()[t]);
+        assert(y.words()[src] == x.words()[src] && z.words()[src] == y.words()[src]);
+        assert(z.words()[d] == y.words()[d]);
+    }
+}
+
+impl SumPart {
+    /// For the first part both buffers are fresh. Derive the rank,
+    /// starting counters and first operand from the actual main call.
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_fields_first(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList,
+        run:OrderedSegment,index:OrderedIndex,push:RowTrace)
+        requires ordered_render_code(fs,bytes,main,names,id,render),
+            start.main_ordered_steps(fs,bytes,main,names,dict,self.at[0]),
+            token_bytes(&start.points[0].heaps.last(),1,s),
+            self.ordered_initial_steps(fs,bytes,id,r), self.rule_list_edges(fs,bytes,id,s,list),
+            self.ordered_head_start(fs,id,49), self.steps(fs,id,50,65),
+            run.recorded(fs,bytes,id), run.head(0) == self.at[65],
+            index.code.at[196] == run.sweeps.last().end, index.recorded(fs,id),
+            push.points[0] == index.code.at[228], push.ordered_part_push_steps(fs,id),
+        ensures run.result(), ({
+            let b = run.sweeps.last().end;
+            let c = push.points[3];
+            let m = c.active.slots;
+            let z = c.heaps.last();
+            let p = line_limit(s,0)+1;
+            let w = z.words()[m[6].value as int]@;
+            &&& c.active.vm.frame.pc == 231 && m == b.active.slots
+            &&& p < s.len() && number_outcome(s.subrange(0,ordered_initial_size(s)),0,10,Ok(m[11].value))
+            &&& 0 < list.rows.len() <= 4096 && w.len() == 2*list.rows.len()
+            &&& forall |i:int| 0 <= i < list.rows.len() ==> #[trigger] rule_list_item(s,p,w,i)
+            &&& z.words()[m[7].value as int]@ == OrderedIndex::text(0,0,m[8].value,0,m[9].value,m[11].value,m[5].value)
+            &&& z.words()[m[23].value as int]@ == seq![m[14].value]
+            &&& z.words()[m[14].value as int] == b.heaps.last().words()[m[14].value as int]
+            &&& c.active.vm.fuel+191+r.ticks(s)+list.total(s,p,list.rows.len())+68+run.ticks()+125
+                == start.points[0].active.vm.fuel
+        }),
+    {
+        self.ordered_segment_first(fs,bytes,main,names,id,render,s,start,dict,r,list,run);
+        index.ordered_fields_segment(fs,bytes,main,names,id,render,run,push);
+        let a = run.head(0);
+        let h = a.heaps.last();
+        let b = run.sweeps.last().end;
+        let x = b.heaps.last();
+        let m = b.active.slots;
+        let d = m[7].value as int;
+        let t = m[23].value as int;
+        let rules = m[6].value as int;
+        let y = push.points[0].heaps.last();
+        let z = push.points[3].heaps.last();
+        let n = run.sweeps.len();
+        assert(x.words()[d] == h.words()[d] && x.words()[t] == h.words()[t]);
+        assert(m[9].value == if m[22].value == 1 { n-1 } else { n as int });
+        assert(ext_equal(z.words()[d]@,OrderedIndex::numbers(run)));
+        assert(ext_equal(z.words()[t]@,seq![m[14].value]));
+        assert(rules < d);
+        assert(y.words()[rules] == x.words()[rules]);
+        push.ordered_part_push(fs,bytes,main,names,id,render);
+        assert(z.words()[rules] == y.words()[rules]);
     }
 }
 
@@ -26090,6 +26472,7 @@ impl RowTrace {
             let z = b.heaps.last();
             let t = a.active.slots[23].value as int;
             &&& init_frame(a,b,231,5) && b.active.slots == a.active.slots
+            &&& h.grew(&z,1)
             &&& 0 < t < h.words().len() && h.edited(&z,t as usize,h.words()[t]@.push(a.active.slots[14].value))
         }),
     {
