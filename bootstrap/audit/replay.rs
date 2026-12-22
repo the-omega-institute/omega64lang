@@ -1137,13 +1137,66 @@ mod call_regressions {
             expected[dest as usize] += count;
             assert_eq!(sizes(&vm),expected);
         };
-        assert!(check_borrow_code(&fs,id));
+        assert!(check_borrow_code(&fs,id,COMPILER.as_bytes()));
         run(&fs,8,0);
+
+        // Observe the raw VM at the first borrow guard. An independent
+        // budget distinguishes the final append from the following push.
+        let observe = |fs:&[Function],bytes:&[u8],budget:usize,pc:usize| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = bytes;
+            let mut slots = [Word::default();64];
+            for h in &mut slots[..3] { *h = vm.allocate(&[]).unwrap(); }
+            for name in ["fn sel_column_tables ","fn sel_logic_tables "] {
+                let mut stack = slots[..3].to_vec();
+                vm.call(parent,front_id(fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
+                assert_eq!(stack,[literal(0)]);
+            }
+            let input = slots;
+            let n = vm.heap.buffers().len();
+            let mut stack = vec![literal(42)];
+            let frame = ReplayFrame { pc:0,depth:2,base:1 };
+            let start = vm.stats.instructions;
+            let before = vm.stats.ticks;
+            vm.fuel = budget;
+            let err = vm.function(id,&mut slots,frame,&mut stack).unwrap_err();
+            let reason = if pc == 16 { "invalid get offset" } else { "tick limit exceeded" };
+            assert_eq!(err,format!("fn {id}, source byte {}: {reason}",fs[id].code[pc].pos));
+            assert_eq!(slots[..4],input[..4]);
+            assert_eq!(slots[4],literal((n+1) as u64));
+            let pairs = &vm.heap.buffers()[slots[1].value as usize];
+            assert_eq!(pairs[40],n as u64);
+            if pc == 22 {
+                assert_eq!(pairs[41],(n+1) as u64);
+                assert_eq!(stack,[literal(42)]);
+                assert_eq!(vm.stats.ticks-before,budget);
+                if budget == 948 { assert_eq!(vm.stats.instructions-start,543+1); }
+            } else { assert_eq!(pairs.len(),41); }
+            vm.bytes(slots[4].value).unwrap()
+        };
+        let bytes = COMPILER.as_bytes();
+        assert_eq!(observe(&fs,bytes,947,21),b" ok".repeat(44));
+        assert_eq!(observe(&fs,bytes,948,22),b" ok".repeat(44));
+        let Kind::Text { start, .. } = fs[id].code[1].kind else { panic!() };
+        let mut changed = bytes.to_vec();
+        changed[start+2] = b'x';
+        assert!(!check_borrow_code(&fs,id,&changed));
+        assert_eq!(observe(&fs,&changed,948,22),b" ox".repeat(44));
+        for (size,reps) in [(129,43),(135,45)] {
+            fs[id].code[8].kind = Kind::Local(Local::Push(size));
+            assert!(!check_borrow_code(&fs,id,bytes));
+            assert_eq!(observe(&fs,bytes,24+21*reps,22),b" ok".repeat(reps));
+        }
+        fs[id].code[8].kind = Kind::Local(Local::Push(132));
+        fs[id].code[15].kind = Kind::Local(Local::Push(41));
+        assert!(!check_borrow_code(&fs,id,bytes));
+        assert!(observe(&fs,bytes,948,16).is_empty());
+        fs[id].code[15].kind = Kind::Local(Local::Push(40));
         for (pc,op,count,dest) in [(24,Local::Push(7),7,0),(24,Local::Push(9),9,0),
                                     (48,Local::Get(1),8,1)] {
             let saved = fs[id].code[pc].kind;
             fs[id].code[pc].kind = Kind::Local(op);
-            assert!(!check_borrow_code(&fs,id));
+            assert!(!check_borrow_code(&fs,id,COMPILER.as_bytes()));
             run(&fs,count,dest);
             fs[id].code[pc].kind = saved;
         }

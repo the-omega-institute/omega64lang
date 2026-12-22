@@ -15259,9 +15259,9 @@ impl RowTrace {
         column_log(self.projection(fs),self.ready.len())
     }
 
-    /// Use the destination and publication checks only at instructions
-    /// that can edit an existing buffer. Allocation and reads are free of
-    /// this premise, including reads of a previously published reference.
+    /// Check destinations on mutating instructions. Content checks
+    /// are required separately, so a producer can derive them from its
+    /// own trace before projecting the checked prefix.
     pub open spec fn column_edges(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64) -> bool {
         let limit = self.points[0].heaps.last().words().len();
         &&& self.points.len() == self.ready.len()+1
@@ -15274,14 +15274,23 @@ impl RowTrace {
             &&& #[trigger] self.edge(fs,bytes,i)
             &&& matches!(k,Kind::Op(15 | 16 | 17 | 18 | 21)) ==> {
                 &&& column_destination(k,f.vm.stack,f.vm.frame.base,t,limit,h.words().len())
-                &&& guard_six(&h,(t+1) as u64,k,f.vm.stack,f.vm.frame.base)
             }
         }
     }
 
+    spec fn checked_at(self,fs:Seq<Function>,t:u64,i:int) -> bool {
+        let a = self.points[i];
+        let v = a.active.vm;
+        guard_six(&a.heaps.last(),(t+1) as u64,a.active.kind(fs),v.stack,v.frame.base)
+    }
+
+    spec fn watched_to(self,fs:Seq<Function>,t:u64,n:int) -> bool {
+        forall |i:int| 0 <= i < n ==> #[trigger] self.checked_at(fs,t,i)
+    }
+
     #[verifier::spinoff_prover]
     proof fn projected_edge(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
-        requires self.column_edges(fs,bytes,t), 0 <= i < self.ready.len(),
+        requires self.column_edges(fs,bytes,t), 0 <= i < self.ready.len(), self.checked_at(fs,t,i),
             self.points[i].heaps.len() > 0, self.points[i].heaps.last().valid(),
             t+1 < self.points[i].heaps.last().words().len(),
         ensures ({
@@ -15299,10 +15308,6 @@ impl RowTrace {
         let k = f.kind(fs);
         let s = self.column_edge(fs,i);
         assert(self.edge(fs,bytes,i));
-        if !matches!(k,Kind::Op(15 | 16 | 17 | 18 | 21)) {
-            reveal(guard_item);
-            assert(guard_six(&a.heaps.last(),(t+1) as u64,k,f.vm.stack,f.vm.frame.base));
-        }
         if buffer_kind(k) {
             assert(!a.call(fs,b) && !a.resume(fs,b));
             assert(a.moved(fs,bytes,b,self.ready[i]));
@@ -15318,7 +15323,7 @@ impl RowTrace {
     /// is read-only or returns the same value. Such steps still count.
     #[verifier::spinoff_prover]
     proof fn projection_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,n:nat)
-        requires self.column_edges(fs,bytes,t), n <= self.ready.len(),
+        requires self.column_edges(fs,bytes,t), n <= self.ready.len(), self.watched_to(fs,t,n as int),
             self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
             0 < t && t+2 < self.points[0].heaps.last().words().len(),
         ensures ({
@@ -15341,6 +15346,7 @@ impl RowTrace {
             self.projection_prefix(fs,bytes,t,i as nat);
             let h = self.points[i].heaps.last();
             assert(extended_columns(first.last(),h,t));
+            assert(self.checked_at(fs,t,i));
             self.projected_edge(fs,bytes,t,i);
             let s = path[i];
             assert(s == self.column_edge(fs,i));
@@ -15620,7 +15626,8 @@ impl RowTrace {
 
     #[verifier::spinoff_prover]
     proof fn lengths(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,n:nat,r:int)
-        requires self.column_edges(fs,bytes,t), self.route(fs,t), n <= self.ready.len(), 0 <= r < 3,
+        requires self.column_edges(fs,bytes,t), n <= self.ready.len(), 0 <= r < 3,
+            self.watched_to(fs,t,n as int), self.routed(fs,t,n as int,self.pushes(fs,t,n)),
             self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
             0 < t && t+2 < self.points[0].heaps.last().words().len(),
         ensures self.points[n as int].heaps.last().words()[t+r]@.len() ==
@@ -15631,6 +15638,8 @@ impl RowTrace {
             let i = n-1;
             let h = self.points[i].heaps.last();
             let first = self.points[0].heaps.last();
+            assert(self.routed(fs,t,i,self.pushes(fs,t,i as nat)));
+            assert(self.checked_at(fs,t,i));
             self.lengths(fs,bytes,t,i as nat,r);
             self.projection_prefix(fs,bytes,t,i as nat);
             self.projected_edge(fs,bytes,t,i);
@@ -15654,6 +15663,14 @@ pub closed spec fn borrow_code(fs:Seq<Function>,id:usize) -> bool {
     &&& counted_loop(fs,id,22,51,3,8)
     &&& c[0].kind == Kind::Local(Local::Get(1)) && matches!(literal,Kind::Text { .. })
     &&& c[2].kind == Kind::Op(16)
+    &&& c[3].kind == Kind::Op(12) && c[4].kind == Kind::Local(Local::Set(4))
+    &&& c[5].kind == Kind::Loop && c[6].kind == Kind::Local(Local::Get(4))
+    &&& c[7].kind == Kind::Op(13) && c[8].kind == Kind::Local(Local::Push(132))
+    &&& c[9].kind == Kind::Op(10) && c[10].kind == Kind::If(13)
+    &&& c[11].kind == Kind::Break(19) && c[12].kind == Kind::End(None)
+    &&& c[13].kind == Kind::Local(Local::Get(4)) && c[14].kind == Kind::Local(Local::Get(1))
+    &&& c[15].kind == Kind::Local(Local::Push(40)) && c[16].kind == Kind::Op(14)
+    &&& c[17].kind == Kind::Op(17) && c[18].kind == Kind::End(Some(5))
     &&& c[19].kind == Kind::Local(Local::Get(1)) && c[20].kind == Kind::Local(Local::Get(4))
     &&& c[21].kind == Kind::Op(16)
     &&& c[48].kind == Kind::Local(Local::Get(0)) && c[49].kind == Kind::Local(Local::Get(4))
@@ -15661,13 +15678,22 @@ pub closed spec fn borrow_code(fs:Seq<Function>,id:usize) -> bool {
 }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> borrow_code(fs@,id)))]
-pub fn check_borrow_code(fs:&[Function],id:usize) -> bool {
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> borrow_code(fs@,id)
+    && column_text(fs@[id as int].code@[1].kind,bytes@,BOARD_OK@)))]
+pub fn check_borrow_code(fs:&[Function],id:usize,bytes:&[u8]) -> bool {
     use Local::Get;
     if !check_counted_loop(fs,id,22,51,3,8) { return false; }
     let c = &fs[id].code;
-    matches!(c[0].kind,Kind::Local(Get(1))) && matches!(c[1].kind,Kind::Text { .. })
+    matches!(c[0].kind,Kind::Local(Get(1))) && check_column_text(c[1].kind,bytes,BOARD_OK)
         && matches!(c[2].kind,Kind::Op(16))
+        && matches!(c[3].kind,Kind::Op(12)) && matches!(c[4].kind,Kind::Local(Local::Set(4)))
+        && matches!(c[5].kind,Kind::Loop) && matches!(c[6].kind,Kind::Local(Get(4)))
+        && matches!(c[7].kind,Kind::Op(13)) && matches!(c[8].kind,Kind::Local(Local::Push(132)))
+        && matches!(c[9].kind,Kind::Op(10)) && matches!(c[10].kind,Kind::If(13))
+        && matches!(c[11].kind,Kind::Break(19)) && matches!(c[12].kind,Kind::End(None))
+        && matches!(c[13].kind,Kind::Local(Get(4))) && matches!(c[14].kind,Kind::Local(Get(1)))
+        && matches!(c[15].kind,Kind::Local(Local::Push(40))) && matches!(c[16].kind,Kind::Op(14))
+        && matches!(c[17].kind,Kind::Op(17)) && matches!(c[18].kind,Kind::End(Some(5)))
         && matches!(c[19].kind,Kind::Local(Get(1))) && matches!(c[20].kind,Kind::Local(Get(4)))
         && matches!(c[21].kind,Kind::Op(16))
         && matches!(c[48].kind,Kind::Local(Get(0))) && matches!(c[49].kind,Kind::Local(Get(4)))
@@ -16336,11 +16362,448 @@ impl LogicTrace {
     }
 }
 
+/// The padding producer is responsible for both new entries. Only
+/// require publication checks outside its interval. Equality uses
+/// the same numeric replay event as the other loop guards.
+impl RowTrace {
+    spec fn pad_input(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,a:int,end:int) -> bool {
+        let d = self.points[a].callers.len();
+        &&& self.column_edges(fs,bytes,t) && borrow_code(fs,id)
+        &&& column_text(fs[id as int].code@[1].kind,bytes,BOARD_OK@)
+        &&& 0 <= a <= end <= self.ready.len() && self.visits(id,end,22,d)
+        &&& forall |i:int| 0 <= i < self.ready.len() ==> {
+            let b = #[trigger] self.points[i];
+            let k = b.active.kind(fs);
+            &&& (i < a || end <= i) && matches!(k,Kind::Op(15|16|17|18|21)) ==>
+                self.checked_at(fs,t,i)
+            &&& a <= i < end ==> {
+                &&& !self.visits(id,i,22,d)
+                &&& b.active.id == id && b.active.vm.frame.pc == 9 ==>
+                    blank_op(fs,id,b.active.vm,self.points[i+1].active.vm)
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn before_pad(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,a:int,end:int)
+        requires self.pad_input(fs,bytes,t,id,a,end),
+        ensures self.watched_to(fs,t,a),
+    {
+        reveal(guard_item);
+        assert forall |i:int| 0 <= i < a implies #[trigger] self.checked_at(fs,t,i) by {
+            let k = self.points[i].active.kind(fs);
+            if matches!(k,Kind::Op(15|16|17|18|21)) { assert(self.checked_at(fs,t,i)); }
+        }
+    }
+
+    /// Reads, concatenation and pushes do not consult the source byte slice.
+    #[verifier::spinoff_prover]
+    proof fn table_op(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.column_edges(fs,bytes,t), 0 <= i < self.ready.len(),
+            matches!(self.points[i].active.kind(fs),Kind::Op(14|16|17)),
+        ensures self.points[i].moved(fs,seq![],self.points[i+1],self.ready[i]),
+    {
+        let a = self.points[i];
+        let b = self.points[i+1];
+        let k = a.active.kind(fs);
+        let h = &a.heaps.last();
+        let z = &b.heaps.last();
+        let x = a.active.vm;
+        let r = self.ready[i];
+        assert(self.edge(fs,bytes,i));
+        assert(a.moved(fs,bytes,b,r));
+        let out = choose |o| #[trigger] buffer_completion(k,bytes,h,z,x.stack,r.stack,
+            x.fuel,r.fuel,o,Ok(()));
+        assert(buffer_completion(k,seq![],h,z,x.stack,r.stack,x.fuel,r.fuel,out,Ok(())));
+        assert(buffer_transition(k,seq![],h,z,x.frame.base,x.stack,r.stack,x.fuel,r.fuel,Ok(())));
+    }
+
+    /// The index of the destination buffer must differ from every
+    /// published reference. Its contents must match the next board entry.
+    #[verifier::spinoff_prover]
+    proof fn pad_publish(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,k:u64)
+        requires self.column_edges(fs,bytes,t), 0 <= i < self.ready.len(), k == 40 || k == 41, ({
+            let a = self.points[i];
+            let h = a.heaps.last();
+            let v = a.active.vm;
+            let u = (t+1) as u64;
+            let src = v.stack.last().value;
+            &&& a.active.kind(fs) == Kind::Op(16)
+            &&& v.stack.len() == v.frame.base+2 && v.stack[v.frame.base as int].value == u
+            &&& h.words()[u as int]@.len() == k && u < src < h.words().len()
+            &&& h.words()[src as int]@ == board_fragment(k)
+            &&& forall |j:int| 24 <= j < k ==> (#[trigger] h.words()[u as int]@[j]) > u
+        }),
+        ensures self.checked_at(fs,t,i),
+    {
+        reveal(guard_item);
+        let a = self.points[i];
+        let u = (t+1) as u64;
+        let w = a.heaps.last().words()[u as int]@;
+        assert(w[24] > u && w[26] > u && w[28] > u && w[30] > u);
+        if k == 41 { assert(w[40] > u); }
+    }
+
+    /// Opening the literal and allocating the scratch buffer fixes both
+    /// handles independently of any check on the text being published.
+    #[verifier::spinoff_prover]
+    proof fn pad_open(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,a:int,end:int)
+        requires self.pad_input(fs,bytes,t,id,a,end), self.visits(id,a,0,self.points[a].callers.len()),
+            self.points[a].active.slots[1].value == t+1, self.routed(fs,t,a,72),
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            0 < t && t+2 < self.points[0].heaps.last().words().len(),
+            self.points[0].heaps.last().words()[t+1]@.len() == 16,
+        ensures self.pad_state(fs,t,id,a,end,0), self.routed(fs,t,a+5,73),
+            self.watched_to(fs,t,a+5),
+    {
+        self.before_pad(fs,bytes,t,id,a,end);
+        self.lengths(fs,bytes,t,a as nat,1);
+        self.projection_prefix(fs,bytes,t,a as nat);
+        let x = self.points[a];
+        let v = x.active.vm;
+        let s = v.stack;
+        let l = x.active.slots;
+        let u = l[1].value;
+        let h = x.heaps.last();
+        let n = h.words().len();
+        assert(h.words()[u as int]@.len() == 40);
+        assert(a < end);
+        assert(n < u64::MAX);
+        self.read_table(fs,bytes,t,a,1);
+        let q = self.points[a+1];
+        let w = self.points[a+2];
+        let z = self.points[a+3];
+        let y = self.points[a+4];
+        let b = self.points[a+5];
+        assert(a+1 < end);
+        assert(self.edge(fs,bytes,a+1));
+        assert(q.moved(fs,bytes,w,self.ready[a+1]));
+        q.literal_bytes(fs,bytes,w,self.ready[a+1],BOARD_OK@);
+        let g = w.heaps.last();
+        assert(ext_equal(ascii_column(BOARD_OK@),board_fragment(40))) by {
+            assert forall |j:int| 0 <= j < 3 implies
+                (#[trigger] ascii_column(BOARD_OK@)[j]) == board_fragment(40)[j] by {
+                assert(j%3 == j);
+            }
+        }
+        assert(w.active.vm.stack == s.push(l[1]).push(arg(n as u64)));
+        assert(w.active.vm.stack[s.len() as int] == l[1]);
+        assert(g.words()[u as int] == h.words()[u as int]);
+        assert forall |j:int| 24 <= j < 40 implies (#[trigger] g.words()[u as int]@[j]) > u by {
+            assert(self.points[0].heaps.last().words().len() <= h.words()[u as int]@[j]);
+        }
+        assert(a+2 < end);
+        self.pad_publish(fs,bytes,t,a+2,40);
+        self.table_op(fs,bytes,t,a+2);
+        w.table_push(fs,z,self.ready[a+2]);
+        assert(ext_equal(w.active.vm.stack.take(s.len() as int),s));
+        let m = z.heaps.last();
+        assert(m.words()[n as int] == g.words()[n as int]);
+        assert(m.words()[u as int]@ == h.words()[u as int]@.push(n as u64));
+        assert(a+3 < end);
+        self.ordinary(fs,bytes,t,a+3);
+        z.allocate_word(fs,bytes,y,self.ready[a+3]);
+        assert(a+4 < end);
+        self.ordinary(fs,bytes,t,a+4);
+        assert(ext_equal(y.active.vm.stack.drop_last(),s));
+        assert(b.active.slots == l.update(4,arg((n+1) as u64)));
+        let last = b.heaps.last();
+        assert(last.words()[n as int] == m.words()[n as int]);
+        assert(last.words()[u as int] == m.words()[u as int]);
+        assert forall |j:int| 24 <= j < 41 implies (#[trigger] last.words()[u as int]@[j]) > u by {
+            if j < 40 { assert(last.words()[u as int]@[j] == g.words()[u as int]@[j]); }
+        }
+        assert(b.active.vm.frame.pc == 5 && a+5 < end);
+        assert(ext_equal(board_fragment(41).take(0),seq![]));
+        assert(self.pad_state(fs,t,id,a,end,0));
+        self.through_private(fs,t,a,a+2,72);
+        self.publish(fs,t,a+2,72);
+        self.through_private(fs,t,a+3,a+5,73);
+        reveal(guard_item);
+        assert forall |i:int| 0 <= i < a+5 implies #[trigger] self.checked_at(fs,t,i) by {
+            if i < a { assert(self.checked_at(fs,t,i)); }
+            else if i == a {} else if i == a+1 {} else if i == a+2 { assert(self.checked_at(fs,t,i)); }
+            else if i == a+3 {} else { assert(i == a+4); }
+        }
+    }
+
+    spec fn pad_state(self,fs:Seq<Function>,t:u64,id:usize,a:int,end:int,k:nat) -> bool {
+        let x = self.points[a];
+        let i = a+5+12*k;
+        let b = self.points[i];
+        let l = b.active.slots;
+        let h = b.heaps.last();
+        let u = l[1].value;
+        let dst = l[4].value;
+        let n = x.heaps.last().words().len();
+        &&& k <= 44 && i < end && x.active.slots.len() == 7 && x.active.vm.stack.len() == x.active.vm.frame.base && sum_frame(x,b,5,8+21*k)
+        &&& sum_start(b,id,5) && l == x.active.slots.update(4,arg(dst))
+        &&& u == t+1 && 0 < u < n && dst == n+1 && h.words().len() == n+2
+        &&& h.words()[u as int]@.len() == 41 && h.words()[u as int]@[40] == n
+        &&& h.words()[n as int]@ == board_fragment(40)
+        &&& h.words()[dst as int]@ == board_fragment(41).take(3*k)
+        &&& forall |j:int| 24 <= j < 41 ==> u < (#[trigger] h.words()[u as int]@[j]) < dst
+    }
+
+    /// Get the actual length, including the read-only heap transition.
+    #[verifier::spinoff_prover]
+    proof fn pad_len(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.column_edges(fs,bytes,t), 0 <= i < self.ready.len(), ({
+            let a = self.points[i];
+            &&& a.active.kind(fs) == Kind::Op(13)
+            &&& a.active.vm.frame.base+1 == a.active.vm.stack.len()
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        }),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[i+1];
+            let x = a.active.vm;
+            let y = b.active.vm;
+            let h = a.heaps.last();
+            &&& a.active.id == b.active.id && a.active.slots == b.active.slots
+            &&& a.callers == b.callers && b.heaps.last() == h && b.heaps.len() > 0
+            &&& y.frame.base == x.frame.base && y.frame.depth == x.frame.depth
+            &&& y.frame.pc == x.frame.pc+1 && y.fuel+3 == x.fuel
+            &&& y.stack == x.stack.drop_last().push(arg(h.words()[x.stack.last().value as int]@.len() as u64))
+        }),
+    {
+        let a = self.points[i];
+        let b = self.points[i+1];
+        let x = a.active.vm;
+        let r = self.ready[i];
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let k = Kind::Op(13);
+        self.ordinary(fs,bytes,t,i);
+        buffer_arity(k);
+        let out = choose |o| #[trigger] buffer_completion(k,bytes,&h,&z,x.stack,r.stack,
+            x.fuel,r.fuel,o,Ok(()));
+        let args = x.stack.subrange(x.stack.len()-1,x.stack.len() as int);
+        assert(args[0] == x.stack.last());
+        assert(buffer_effect(k,bytes,&h,&z,args,out));
+        assert(out == returned(h.words()[x.stack.last().value as int]@.len() as u64));
+    }
+
+    /// The first comparison that succeeds goes to break. All preceding
+    /// comparisons skip the break and reach the body at PC 13.
+    #[verifier::spinoff_prover]
+    proof fn pad_test(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,a:int,end:int,k:nat)
+        requires self.pad_input(fs,bytes,t,id,a,end), self.pad_state(fs,t,id,a,end,k),
+        ensures ({
+            let i = a+5+12*k;
+            let b = self.points[i+6];
+            &&& i+6 < end && sum_frame(self.points[i],b,if k == 44 {11int} else {13int},11)
+            &&& sum_start(b,id,if k == 44 {11int} else {13int})
+            &&& b.active.slots == self.points[i].active.slots
+            &&& b.heaps.last() == self.points[i].heaps.last()
+            &&& self.private_steps(fs,t,i,i+6)
+            &&& forall |j:int| i <= j < i+6 ==> #[trigger] self.checked_at(fs,t,j)
+        }),
+    {
+        let i = a+5+12*k;
+        let x = self.points[i];
+        let s = x.active.vm.stack;
+        let h = x.heaps.last();
+        let dst = x.active.slots[4].value;
+        assert(board_fragment(41).len() == 132);
+        assert(h.words()[dst as int]@.len() == 3*k);
+        self.ordinary(fs,bytes,t,i);
+        assert(i+1 < end);
+        self.read_table(fs,bytes,t,i+1,4);
+        assert(i+2 < end);
+        self.pad_len(fs,bytes,t,i+2);
+        assert(ext_equal(self.points[i+2].active.vm.stack.drop_last(),s));
+        assert(i+3 < end);
+        self.ordinary(fs,bytes,t,i+3);
+        let m = self.points[i+4];
+        let q = self.points[i+5];
+        let b = self.points[i+6];
+        assert(i+4 < end && m.active.vm.frame.pc == 9);
+        assert(m.active.vm.stack == s.push(arg((3*k) as u64)).push(arg(132)));
+        assert(blank_op(fs,id,m.active.vm,q.active.vm));
+        self.ordinary(fs,bytes,t,i+4);
+        blank_binary(fs,id,m.active.vm,q.active.vm,s,arg((3*k) as u64),arg(132),10);
+        assert(i+5 < end && q.active.kind(fs) == Kind::If(13));
+        assert(self.edge(fs,bytes,i+5));
+        assert(q.moved(fs,bytes,b,self.ready[i+5]));
+        assert(ext_equal(q.active.vm.stack.drop_last(),s));
+        assert(b.active.vm.frame.pc == if k == 44 {11int} else {13int});
+        assert(i+6 < end);
+        reveal(guard_item);
+        assert forall |j:int| i <= j < i+6 implies
+            (#[trigger] self.column_edge(fs,j)).destination(t) < 0 by {
+            if j == i {} else if j == i+1 {} else if j == i+2 {} else if j == i+3 {}
+            else if j == i+4 {} else { assert(j == i+5); }
+        }
+        assert forall |j:int| i <= j < i+6 implies #[trigger] self.checked_at(fs,t,j) by {
+            if j == i {} else if j == i+1 {} else if j == i+2 {} else if j == i+3 {}
+            else if j == i+4 {} else { assert(j == i+5); }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn pad_copy(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,a:int,end:int,k:nat)
+        requires self.pad_input(fs,bytes,t,id,a,end), self.pad_state(fs,t,id,a,end,k), k < 44,
+            self.routed(fs,t,a+5+12*k,73), self.watched_to(fs,t,a+5+12*k),
+        ensures self.pad_state(fs,t,id,a,end,k+1), self.routed(fs,t,a+5+12*(k+1),73),
+            self.watched_to(fs,t,a+5+12*(k+1)),
+    {
+        self.pad_test(fs,bytes,t,id,a,end,k);
+        let h = a+5+12*k;
+        let i = h+6;
+        let x = self.points[i];
+        let s = x.active.vm.stack;
+        let l = x.active.slots;
+        let u = l[1].value;
+        let dst = l[4].value;
+        let m = x.heaps.last();
+        self.read_table(fs,bytes,t,i,4);
+        assert(i+1 < end);
+        self.read_table(fs,bytes,t,i+1,1);
+        assert(i+2 < end);
+        self.ordinary(fs,bytes,t,i+2);
+        let g = BoardCat { start:self.points[i+3], read:self.ready[i+3], cat:self.points[i+4],
+            write:self.ready[i+4], next:self.points[i+5] };
+        let v = g.start.active.vm;
+        assert(v.stack == s.push(l[4]).push(l[1]).push(arg(40)));
+        assert(i+3 < end);
+        self.table_op(fs,bytes,t,i+3);
+        assert(g.cat.active.vm.frame.pc == 17 && i+4 < end);
+        self.table_op(fs,bytes,t,i+4);
+        assert(g.steps(fs,id)) by { reveal(BoardCat::steps); }
+        g.advance(fs,id);
+        let n = s.len() as int;
+        assert(v.stack[n] == l[4] && v.stack[n+1] == l[1] && v.stack[n+2] == arg(40));
+        assert(ext_equal(v.stack.take(n),s));
+        assert(g.next.active.vm.frame.pc == 18 && i+5 < end);
+        assert(self.edge(fs,bytes,i+5));
+        let b = self.points[i+6];
+        assert(g.next.moved(fs,bytes,b,self.ready[i+5]));
+        assert(b.active.vm.frame.pc == 5 && i+6 < end);
+        let z = b.heaps.last();
+        assert(z.words()[u as int] == m.words()[u as int]);
+        let src = m.words()[u as int]@[40];
+        assert(z.words()[src as int] == m.words()[src as int]);
+        assert(z.words()[dst as int]@ == m.words()[dst as int]@ + board_fragment(40));
+        let w = board_fragment(41);
+        assert(ext_equal(w.take(3*k) + board_fragment(40),w.take(3*(k+1)))) by {
+            assert forall |j:int| 0 <= j < 3*(k+1) implies
+                (#[trigger] (w.take(3*k) + board_fragment(40))[j]) == w.take(3*(k+1))[j] by {
+                if j >= 3*k {
+                    assert((j-3*k)%3 == j%3);
+                    assert(board_fragment(40)[j-3*k] == w[j]);
+                }
+            }
+        }
+        assert(self.pad_state(fs,t,id,a,end,k+1));
+        reveal(guard_item);
+        assert forall |j:int| i <= j < i+6 implies
+            (#[trigger] self.column_edge(fs,j)).destination(t) < 0 by {
+            if j == i {} else if j == i+1 {} else if j == i+2 {} else if j == i+3 {}
+            else if j == i+4 {} else { assert(j == i+5); }
+        }
+        assert forall |j:int| 0 <= j < i+6 implies #[trigger] self.checked_at(fs,t,j) by {
+            if j < i { assert(self.checked_at(fs,t,j)); }
+            else if j == i {} else if j == i+1 {} else if j == i+2 {} else if j == i+3 {}
+            else if j == i+4 {
+                assert(g.cat.active.kind(fs) == Kind::Op(17));
+                let stack = g.cat.active.vm.stack;
+                assert(stack[stack.len()-2].value == dst);
+                assert(g.cat.heaps.last() == m);
+                assert(m.words()[u as int]@[24] < dst && m.words()[u as int]@[26] < dst
+                    && m.words()[u as int]@[28] < dst && m.words()[u as int]@[30] < dst);
+            } else { assert(j == i+5); }
+        }
+        self.through_private(fs,t,h,i,73);
+        self.through_private(fs,t,i,i+6,73);
+    }
+
+    proof fn pad_repeat(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,a:int,end:int,k:nat)
+        requires self.pad_input(fs,bytes,t,id,a,end), self.pad_state(fs,t,id,a,end,0), k <= 44,
+            self.routed(fs,t,a+5,73), self.watched_to(fs,t,a+5),
+        ensures self.pad_state(fs,t,id,a,end,k), self.routed(fs,t,a+5+12*k,73),
+            self.watched_to(fs,t,a+5+12*k),
+        decreases k,
+    {
+        if k > 0 {
+            self.pad_repeat(fs,bytes,t,id,a,end,(k-1) as nat);
+            self.pad_copy(fs,bytes,t,id,a,end,(k-1) as nat);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn pad_close(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,a:int,end:int)
+        requires self.pad_input(fs,bytes,t,id,a,end), self.pad_state(fs,t,id,a,end,44),
+            self.routed(fs,t,a+533,73), self.watched_to(fs,t,a+533),
+        ensures end == a+543, self.routed(fs,t,end,74), self.watched_to(fs,t,self.ready.len() as int),
+            sum_frame(self.points[a],self.points[end],22,948),
+            self.points[end].active.slots == self.points[a].active.slots.update(4,self.points[end].active.slots[4]),
+            suffix_item(&self.points[end].heaps.last(),(t+1) as u64,40),
+            suffix_item(&self.points[end].heaps.last(),(t+1) as u64,41),
+    {
+        self.pad_test(fs,bytes,t,id,a,end,44);
+        let i = a+533;
+        let x = self.points[i];
+        let l = x.active.slots;
+        let u = l[1].value;
+        let dst = l[4].value;
+        let h = x.heaps.last();
+        let s = x.active.vm.stack;
+        let br = self.points[i+6];
+        let p = self.points[i+7];
+        let w = self.points[i+9];
+        let b = self.points[i+10];
+        assert(self.edge(fs,bytes,i+6));
+        assert(br.active.kind(fs) == Kind::Break(19));
+        assert(br.moved(fs,bytes,p,self.ready[i+6]));
+        assert(p.active.vm.frame.pc == 19 && i+7 < end);
+        self.read_table(fs,bytes,t,i+7,1);
+        assert(i+8 < end);
+        self.read_table(fs,bytes,t,i+8,4);
+        assert(i+9 < end);
+        assert(w.active.vm.stack == s.push(l[1]).push(l[4]));
+        assert(w.active.vm.stack[s.len() as int] == l[1] && w.active.vm.stack.last() == l[4]);
+        assert(ext_equal(board_fragment(41).take(132),board_fragment(41)));
+        assert(h.words()[dst as int]@ == board_fragment(41));
+        self.pad_publish(fs,bytes,t,i+9,41);
+        self.table_op(fs,bytes,t,i+9);
+        w.table_push(fs,b,self.ready[i+9]);
+        assert(ext_equal(w.active.vm.stack.take(s.len() as int),s));
+        assert(self.visits(id,i+10,22,self.points[a].callers.len()));
+        if i+10 < end { assert(!self.visits(id,i+10,22,self.points[a].callers.len())); }
+        assert(i+10 == end);
+        let z = b.heaps.last();
+        let src = h.words()[u as int]@[40];
+        assert(z.words()[u as int]@ == h.words()[u as int]@.push(dst));
+        assert(z.words()[src as int] == h.words()[src as int]);
+        assert(z.words()[dst as int] == h.words()[dst as int]);
+        assert(suffix_item(&z,u,40) && suffix_item(&z,u,41));
+        assert(self.private_steps(fs,t,i+6,i+9)) by {
+            assert forall |j:int| i+6 <= j < i+9 implies
+                (#[trigger] self.column_edge(fs,j)).destination(t) < 0 by {
+                if j == i+6 {} else if j == i+7 {} else { assert(j == i+8); }
+            }
+        }
+        self.through_private(fs,t,i,i+6,73);
+        self.through_private(fs,t,i+6,i+9,73);
+        self.publish(fs,t,i+9,73);
+        reveal(guard_item);
+        assert forall |j:int| 0 <= j < self.ready.len() implies #[trigger] self.checked_at(fs,t,j) by {
+            if j < i+6 { assert(self.checked_at(fs,t,j)); }
+            else if j == i+6 {} else if j == i+7 {} else if j == i+8 {}
+            else if j == i+9 { assert(self.checked_at(fs,t,j)); }
+            else {
+                let k = self.points[j].active.kind(fs);
+                if matches!(k,Kind::Op(15|16|17|18|21)) { assert(self.checked_at(fs,t,j)); }
+            }
+        }
+    }
+}
+
 /// Trace indices, with no fixed number of successful visits. Each pair
 /// identifies the first instruction of the guard and the two loads at 48.
 pub struct BorrowTrace {
     pub logic: LogicTrace,
-    pub padding: int,
     pub heads: Seq<int>,
     pub loads: Seq<int>,
 }
@@ -16360,18 +16823,15 @@ impl BorrowTrace {
         &&& r.private_steps(fs,t,h+5,p)
     }
 
-    pub closed spec fn steps(self,r:RowTrace,fs:Seq<Function>,t:u64,parent:usize,id:usize) -> bool {
+    pub closed spec fn steps(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize) -> bool {
         let j = self.parent_reads();
         let start = j+4;
         let d = r.points[start].callers.len();
-        let p = self.padding;
         let end = self.heads.last();
         &&& borrow_code(fs,id) && r.extra_scope(fs,parent,id,j)
         &&& self.logic.steps(r,fs,t,parent,start)
-        &&& r.visits(id,p,19,d)
-        &&& r.private_steps(fs,t,start+3,p)
-        &&& self.heads.len() == self.loads.len()+1 && self.heads[0] == p+3
-        &&& r.live_slot(fs,start,p+3,d,3)
+        &&& self.heads.len() == self.loads.len()+1
+        &&& r.pad_input(fs,bytes,t,id,start,self.heads[0])
         &&& forall |i:int| 0 <= i < self.loads.len() ==> #[trigger] self.visit(r,fs,t,id,d,i)
         &&& r.visits(id,end,22,d) && end+6 == r.ready.len()
         &&& r.guard_at(end).steps(fs,id,r.points[end],r.points.last())
@@ -16399,7 +16859,10 @@ impl RowTrace {
 impl BorrowTrace {
     spec fn bound(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize) -> bool {
         let a = r.points[0].active;
-        &&& self.steps(r,fs,t,parent,id) && r.column_edges(fs,bytes,t) && sum_code(fs,id)
+        &&& self.steps(r,fs,bytes,t,parent,id) && sum_code(fs,id)
+        &&& r.points[0].heaps.len() > 0 && r.points[0].heaps.last().valid()
+        &&& 0 < t && t+2 < r.points[0].heaps.last().words().len()
+        &&& r.points[0].heaps.last().words()[t+1]@.len() == 16
         &&& a.id == parent && a.slots.len() == 36
         &&& a.vm.frame.pc == 23 && a.slots[25].value == t
         &&& a.slots[26].value == t+1 && a.slots[27].value == t+2
@@ -16440,28 +16903,20 @@ impl BorrowTrace {
     proof fn initial(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize)
         requires self.bound(r,fs,bytes,t,parent,id),
         ensures r.routed(fs,t,self.heads[0],74), r.points[self.heads[0]].active.slots[3].value == 0,
+            r.watched_to(fs,t,r.ready.len() as int),
+            self.heads[0] == self.parent_reads()+4+543,
+            sum_frame(r.points[self.parent_reads()+4],r.points[self.heads[0]],22,948),
+            suffix_item(&r.points[self.heads[0]].heaps.last(),(t+1) as u64,40),
+            suffix_item(&r.points[self.heads[0]].heaps.last(),(t+1) as u64,41),
     {
         let j = self.parent_reads();
         let a = j+4;
-        let p = self.padding;
-        let d = r.points[a].callers.len();
-        if self.loads.len() == 0 {
-            assert(self.heads[0] == self.heads.last());
-        } else {
-            assert(self.visit(r,fs,t,id,d,0));
-        }
-        assert(r.visits(id,p+3,22,d));
+        let end = self.heads[0];
         self.connect(r,fs,bytes,t,parent,id);
         r.extra_slot(fs,bytes,t,parent,id,j,a,1);
-        r.site(fs,bytes,t,id,a,0,d,1);
-        r.through_private(fs,t,a,a+2,72);
-        r.publish(fs,t,a+2,72);
-        r.through_private(fs,t,a+3,p,73);
-        r.extra_slot(fs,bytes,t,parent,id,j,p,1);
-        r.site(fs,bytes,t,id,p,19,d,1);
-        r.through_private(fs,t,p,p+2,73);
-        r.publish(fs,t,p+2,73);
-        r.saved_slot(fs,bytes,t,a,p+3,d,3,p+3);
+        r.pad_open(fs,bytes,t,id,a,end);
+        r.pad_repeat(fs,bytes,t,id,a,end,44);
+        r.pad_close(fs,bytes,t,id,a,end);
     }
 
     #[verifier::spinoff_prover]
@@ -16505,9 +16960,11 @@ impl BorrowTrace {
     #[verifier::spinoff_prover]
     proof fn complete(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize)
         requires self.bound(r,fs,bytes,t,parent,id),
-        ensures r.extra_entry(fs,parent,id,self.parent_reads()), r.route(fs,t), self.loads.len() == 8, self.heads.len() == 9,
+        ensures r.extra_entry(fs,parent,id,self.parent_reads()), r.route(fs,t), self.loads.len() == 8,
+            self.heads.len() == 9, r.watched_to(fs,t,r.ready.len() as int),
     {
         let end = self.heads.last();
+        self.initial(r,fs,bytes,t,parent,id);
         self.connect(r,fs,bytes,t,parent,id);
         self.prefix(r,fs,bytes,t,parent,id,self.loads.len());
         assert(end == self.heads[self.loads.len() as int]);
@@ -16533,7 +16990,7 @@ impl ColumnCall {
         &&& run.points[0] == self.next && run.points.last() == tail.start()
         &&& run.column_edges(fs,bytes,l[25].value)
         &&& sum_code(fs,extra) && tail.steps(fs,extra) && sum_start(tail.start(),extra,56)
-        &&& exists |b:BorrowTrace| #[trigger] b.steps(run,fs,l[25].value,parent,extra)
+        &&& exists |b:BorrowTrace| #[trigger] b.steps(run,fs,bytes,l[25].value,parent,extra)
     }
 
     #[verifier::spinoff_prover]
@@ -16560,7 +17017,7 @@ impl ColumnCall {
         let path = run.projection(fs);
         let n = run.ready.len();
         assert(run.points[n as int] == tail.start());
-        let b = choose |b:BorrowTrace| #[trigger] b.steps(run,fs,t,parent,extra);
+        let b = choose |b:BorrowTrace| #[trigger] b.steps(run,fs,bytes,t,parent,extra);
         assert(b.bound(run,fs,bytes,t,parent,extra));
         b.complete(run,fs,bytes,t,parent,extra);
         let j = b.parent_reads();
@@ -16568,6 +17025,7 @@ impl ColumnCall {
         run.arguments(fs,bytes,t,parent,extra,j,1);
         run.arguments(fs,bytes,t,parent,extra,j,2);
         assert(n > 0);
+        assert(run.routed(fs,t,n as int,82));
         run.lengths(fs,bytes,t,n,0);
         run.lengths(fs,bytes,t,n,1);
         run.lengths(fs,bytes,t,n,2);
@@ -16582,6 +17040,7 @@ impl ColumnCall {
             &&& s.dispatch(column_heap(first,path,i as nat),bytes,t,first.words().len())
             &&& i+1 < path.len() ==> s.proceeds()
         } by {
+            assert(run.watched_to(fs,t,i+1));
             run.projection_prefix(fs,bytes,t,(i+1) as nat);
         }
         assert(column_path(first,bytes,t,path));
