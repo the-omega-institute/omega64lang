@@ -17873,11 +17873,15 @@ impl ColumnCall {
         run:RowTrace,extra:usize,tail:SumSuffix,path:RowTrace,div:usize,neg:usize,
         prefix:DivPrefix,trials:TrialLoop,end:RowPoint,parsed:ParsedColumns,p:int,
         source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
-        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int)
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int,
+        writes:RowTrace,expected:Seq<u64>)
         requires self.expansion(fs,parent,id,bytes,run,extra,tail),
             div_prefix_code(fs,div), trial_loop_code(fs,div,neg),
             parsed.selected(fs,bytes,parent,self.buffers.start,path,p),
-            crate::business_input::bound_rows(source,parsed.cells(),nodes,obs,views),
+            writes.parse_steps(fs,bytes,parsed.rows()),
+            writes.points.last() == parsed.trace.points[0],
+            row_schedule(writes.row_edits(fs,parsed.rows(),writes.ready.len()),expected),
+            crate::business_input::bound_rows(source,expected,nodes,obs,views),
             i == parsed.advances.len(), i < nodes.len(),
             nodes[i].op == 11 || nodes[i].op == 12 || nodes[i].op == 30 || nodes[i].op == 31,
             path.division_scope(fs,parent,div,p), prefix.steps(fs,div,trials.start),
@@ -17900,6 +17904,8 @@ impl ColumnCall {
             &&& h.edited(&e,dst,h.words()[dst as int]@ + division_target_text(g.op,g.x,g.y))
         }),
     {
+        writes.written_rows(fs,bytes,parsed.rows(),expected);
+        assert(parsed.cells() == expected);
         crate::business_input::bound_row(source,parsed.cells(),nodes,obs,views,i);
         crate::business_graph::closed_division(nodes,obs,i);
         let g = obs[i];
@@ -18310,6 +18316,261 @@ impl RowTrace {
     }
 }
 
+}
+
+/// Only effects on the parse table count. A different kind of mutation
+/// (including a no-op cut) must not disappear from the write history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowEdit {
+    Append(u64),
+    Replace(u64, u64),
+    Other,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn row_edit(k: Kind, s: Seq<ReplayWord>, base: usize, t: u64) -> Option<RowEdit> {
+    let n = s.len();
+    if outside_fields(k,s,base,t,t as nat+1) { None }
+    else if k == Kind::Op(16) { Some(RowEdit::Append(s[n-1].value)) }
+    else if k == Kind::Op(15) { Some(RowEdit::Replace(s[n-2].value,s[n-1].value)) }
+    else { Some(RowEdit::Other) }
+}
+
+// Five appends reserve the flag and store all three source operands.
+// The only update fills that flag, then six appends finish the row.
+spec fn next_edit(c: Seq<u64>, n: int) -> RowEdit {
+    let b = 11*(n/12);
+    let j = n%12;
+    if j == 5 { RowEdit::Replace((b+1) as u64,c[b+1]) }
+    else if j == 1 { RowEdit::Append(0) }
+    else { RowEdit::Append(c[b + if j < 5 {j} else {j-1}]) }
+}
+
+pub closed spec fn row_schedule(log: Seq<RowEdit>, c: Seq<u64>) -> bool {
+    &&& 0 < c.len() <= 45056 && c.len()%11 == 0
+    &&& log.len() == 12*(c.len() / 11)
+    &&& forall |i:int| 0 <= i < log.len() ==> (#[trigger] log[i]) == next_edit(c,i)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == row_edit(k, s@, base, t),
+))]
+pub fn parse_edit(k: Kind, s: &[ReplayWord], base: usize, t: u64) -> Option<RowEdit> {
+    let take = match k {
+        Kind::Op(15) => 3usize,
+        Kind::Op(16 | 17 | 18 | 21) => 2usize,
+        _ => return None,
+    };
+    let n = s.len();
+    if n < take || n-take < base || s[n-take].value != t { return None; }
+    Some(match k {
+        Kind::Op(16) => RowEdit::Append(s[n-1].value),
+        Kind::Op(15) => RowEdit::Replace(s[n-2].value, s[n-1].value),
+        _ => RowEdit::Other,
+    })
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == row_schedule(log@, cells@),
+))]
+pub fn check_parse_edits(log: &[RowEdit], cells: &[u64]) -> bool {
+    if cells.is_empty() || cells.len() > 45056 || cells.len()%11 != 0
+        || log.len() != 12*(cells.len()/11) {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 0 < cells.len() <= 45056, cells.len()%11 == 0,
+            i <= log.len() == 12*(cells.len()/11),
+            forall |p:int| 0 <= p < i ==> (#[trigger] log@[p]) == next_edit(cells@,p),
+        decreases log.len() - i,
+    ))]
+    while i < log.len() {
+        let b = 11*(i/12);
+        let j = i%12;
+        let ok = match log[i] {
+            RowEdit::Replace(at, v) => j == 5 && at == (b+1) as u64 && v == cells[b+1],
+            RowEdit::Append(v) => j != 5 && v == if j == 1 { 0 }
+                else { cells[b + if j < 5 { j } else { j-1 }] },
+            RowEdit::Other => false,
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(ok == (log@[i as int] == next_edit(cells@,i as int))); }
+        if !ok { return false; }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The prefix between the reservation and the single backpatch carries
+/// zero instead of the final reference mask. Older rows are immutable.
+spec fn row_image(c: Seq<u64>, n: int) -> Seq<u64> {
+    let b = 11*(n/12);
+    let j = n%12;
+    let cells = c.take(b + if j <= 5 {j} else {j-1});
+    if 2 <= j <= 5 { cells.update(b+1,0u64) } else { cells }
+}
+
+proof fn row_image_step(c: Seq<u64>, n: int)
+    requires c.len() <= 45056, 0 <= n < 12*(c.len()/11),
+    ensures ({
+        let a = row_image(c,n);
+        let z = row_image(c,n+1);
+        match next_edit(c,n) {
+            RowEdit::Append(v) => z == a.push(v),
+            RowEdit::Replace(at,v) => at < a.len() && z == a.update(at as int,v),
+            RowEdit::Other => false,
+        }
+    }),
+{
+    let b = 11*(n/12);
+    let j = n%12;
+    let a = row_image(c,n);
+    let z = row_image(c,n+1);
+    assert(b+11 <= c.len());
+    if j == 5 {
+        assert((b+1) as u64 == b+1);
+        vstd::assert_seqs_equal!(z,a.update(b+1,c[b+1]));
+    } else {
+        let v = if j == 1 {0u64} else {c[b + if j < 5 {j} else {j-1}]};
+        assert(z.len() == a.len()+1);
+        assert(z[a.len() as int] == v);
+        vstd::assert_seqs_equal!(z,a.push(v));
+    }
+}
+
+impl RowTrace {
+    spec fn edit_at(self,fs:Seq<Function>,t:u64,i:int) -> Option<RowEdit> {
+        let a = self.points[i].active;
+        row_edit(a.kind(fs),a.vm.stack,a.vm.frame.base,t)
+    }
+
+    pub closed spec fn row_edits(self,fs:Seq<Function>,t:u64,n:nat) -> Seq<RowEdit>
+        decreases n,
+    {
+        if n == 0 { seq![] } else {
+            let prev = self.row_edits(fs,t,(n-1) as nat);
+            match self.edit_at(fs,t,n-1) {
+                Some(e) => prev.push(e),
+                None => prev,
+            }
+        }
+    }
+
+    pub open spec fn parse_steps(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64) -> bool {
+        let a = self.points[0].heaps;
+        &&& self.points.len() == self.ready.len()+1
+        &&& a.len() > 0 && a.last().valid() && 0 < t < a.last().words().len()
+        &&& a.last().words()[t as int]@.len() == 0
+        &&& forall |i:int| 0 <= i < self.ready.len() ==> #[trigger] self.edge(fs,bytes,i)
+    }
+
+    /// A successful edge that does not address the row table preserves
+    /// it, even across calls, returns, allocations and diagnostic writes.
+    #[verifier::spinoff_prover]
+    proof fn edit_step(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.parse_steps(fs,bytes,t), 0 <= i < self.ready.len(),
+            self.points[i].heaps.len() > 0, self.points[i].heaps.last().valid(),
+            t < self.points[i].heaps.last().words().len(),
+        ensures ({
+            let h = self.points[i].heaps.last();
+            let p = self.points[i+1].heaps;
+            let x = h.words()[t as int]@;
+            let y = p.last().words()[t as int]@;
+            &&& p.len() > 0 && p.last().valid() && t < p.last().words().len()
+            &&& match self.edit_at(fs,t,i) {
+                None => x == y,
+                Some(RowEdit::Append(v)) => y == x.push(v),
+                Some(RowEdit::Replace(at,v)) => at < x.len() && y == x.update(at as int,v),
+                Some(RowEdit::Other) => true,
+            }
+        }),
+    {
+        let a = self.points[i];
+        let b = self.points[i+1];
+        let h = &a.heaps.last();
+        let z = &b.heaps.last();
+        let k = a.active.kind(fs);
+        let vm = a.active.vm;
+        let w = self.ready[i];
+        let s = vm.stack;
+        let n = s.len() as int;
+        assert(self.edge(fs,bytes,i));
+        if buffer_kind(k) {
+            assert(a.moved(fs,bytes,b,w));
+            keep_transition(k,bytes,h,z,vm.frame.base,s,w.stack,vm.fuel,w.fuel,Ok(()),0,0);
+            if outside_fields(k,s,vm.frame.base,t,t as nat+1) {
+                keep_transition(k,bytes,h,z,vm.frame.base,s,w.stack,vm.fuel,w.fuel,Ok(()),t,t as nat+1);
+                assert(z.words()[t as int] == h.words()[t as int]);
+            } else if k == Kind::Op(15) || k == Kind::Op(16) {
+                buffer_arity(k);
+                let out = choose |o| #[trigger] buffer_completion(k,bytes,h,z,s,w.stack,vm.fuel,w.fuel,o,Ok(()));
+                let start = n - if k == Kind::Op(15) {3int} else {2int};
+                let args = s.subrange(start,n);
+                assert(buffer_effect(k,bytes,h,z,args,out));
+                assert(args[0] == s[start] && args[0].value == t);
+                assert(args[1] == s[start+1]);
+                if k == Kind::Op(15) { assert(args[2] == s[n-1]); }
+                assert(out == Ok(None));
+            }
+        } else {
+            assert(a.heaps == b.heaps);
+            assert(self.edit_at(fs,t,i) == None);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,c:Seq<u64>,n:nat)
+        requires self.parse_steps(fs,bytes,t), n <= self.ready.len(),
+            0 < c.len() <= 45056, c.len()%11 == 0,
+            self.row_edits(fs,t,n).len() <= 12*(c.len()/11),
+            forall |j:int| 0 <= j < self.row_edits(fs,t,n).len() ==>
+                (#[trigger] self.row_edits(fs,t,n)[j]) == next_edit(c,j),
+        ensures ({
+            let p = self.points[n as int].heaps;
+            &&& p.len() > 0 && p.last().valid() && t < p.last().words().len()
+            &&& p.last().words()[t as int]@ == row_image(c,self.row_edits(fs,t,n).len() as int)
+        }),
+        decreases n,
+    {
+        reveal(RowTrace::row_edits);
+        if n == 0 {
+            assert(ext_equal(self.points[0].heaps.last().words()[t as int]@,row_image(c,0)));
+        } else {
+            let i = (n-1) as nat;
+            let old = self.row_edits(fs,t,i);
+            let log = self.row_edits(fs,t,n);
+            assert forall |j:int| 0 <= j < old.len() implies (#[trigger] old[j]) == next_edit(c,j) by {
+                assert(log[j] == old[j]);
+            }
+            self.parse_prefix(fs,bytes,t,c,i);
+            self.edit_step(fs,bytes,t,i as int);
+            if let Some(e) = self.edit_at(fs,t,i as int) {
+                let j = old.len() as int;
+                assert(log[j] == e && log[j] == next_edit(c,j));
+                row_image_step(c,j);
+            }
+        }
+    }
+
+    /// The expected table can be supplied independently. No intermediate
+    /// snapshots or final heap words are assumed equal to that table.
+    pub proof fn written_rows(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,c:Seq<u64>)
+        requires self.parse_steps(fs,bytes,t),
+            row_schedule(self.row_edits(fs,t,self.ready.len()),c),
+        ensures self.points.last().heaps.last().words()[t as int]@ == c,
+    {
+        reveal(row_schedule);
+        let n = self.ready.len();
+        self.parse_prefix(fs,bytes,t,c,n);
+        assert(self.points.last() == self.points[n as int]);
+        assert(ext_equal(row_image(c,12*(c.len()/11)),c));
+    }
+}
 }
 
 /// Check the producer return, render's saved row handle, and the call

@@ -39,6 +39,10 @@ pub struct Stats {
     #[cfg(test)]
     column_pushes: Vec<u64>,
     #[cfg(test)]
+    parse_table: Option<u64>,
+    #[cfg(test)]
+    parse_edits: Vec<omega64lang_core::front_guard::RowEdit>,
+    #[cfg(test)]
     watched_rows: usize,
 }
 
@@ -233,6 +237,9 @@ impl Interpreter<'_> {
             }
         }
         #[cfg(test)]
+        let edit = self.stats.parse_table.and_then(|t|
+            omega64lang_core::front_guard::parse_edit(kind,stack,prefix,t));
+        #[cfg(test)]
         let watch = self.stats.columns;
         #[cfg(not(test))]
         let watch = None;
@@ -248,6 +255,10 @@ impl Interpreter<'_> {
         } else {
             buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left)
         };
+        #[cfg(test)]
+        if let (Some(e),Some(Ok(()))) = (edit,&dispatched) {
+            self.stats.parse_edits.push(e);
+        }
         #[cfg(test)]
         if let (Some(i),Some(Ok(()))) = (table_push,&dispatched) {
             self.stats.column_pushes.push(i);
@@ -4643,15 +4654,48 @@ mod call_regressions {
             let caller = fs.len()-1;
             let mut stack = vec![vm.allocate(src).unwrap()];
             vm.call(caller, id("fn op_names "), ROOT_FRAME, &mut stack, |e| e).unwrap();
+            vm.stats.parse_table = Some(vm.heap.buffers().len() as u64);
             vm.call(caller, id("fn parse "), ROOT_FRAME, &mut stack, |e| e).unwrap();
-            vm.heap.buffers()[stack[0].value as usize].clone()
+            assert_eq!(vm.stats.parse_table, Some(stack[0].value));
+            (vm.heap.buffers()[stack[0].value as usize].clone(), vm.stats.parse_edits)
         };
-        let rows = parse(COMPILER);
-        assert_eq!(rows, [
+        use omega64lang_core::front_guard::{check_parse_edits, RowEdit::*};
+        let (rows, log) = parse(COMPILER);
+        let expected = [
             22,0,3,5,0,3,5,0,8,0,2,
             30,0,16,2,0,16,2,0,8,0,4,
             31,1,1,8,0,8,8,0,0,0,5,
-        ]);
+        ];
+        assert_eq!(rows, expected);
+        assert_eq!(&log[24..], &[Append(31),Append(0),Append(1),Append(8),Append(0),
+            Replace(23,1),Append(8),Append(8),Append(0),Append(0),Append(0),Append(5)]);
+        assert!(check_parse_edits(&log, &expected));
+        for i in 0..log.len() {
+            let mut bad = log.clone();
+            bad[i] = match bad[i] {
+                Append(v) => Append(v^1),
+                Replace(p,v) => Replace(p-1,v),
+                Other => unreachable!(),
+            };
+            assert!(!check_parse_edits(&bad, &expected), "edit {i}");
+            assert!(!check_parse_edits(&log[..i], &expected));
+        }
+
+        // The final buffer conceals an intervening overwrite of row zero.
+        let (restored, extra_writes) = parse(&COMPILER.replacen("rows at 1 plus refs put",
+            "at if rows 0 31 put rows 0 22 put end rows at 1 plus refs put", 1));
+        assert_eq!(restored, rows);
+        assert!(bound_parse(src, &restored));
+        assert_eq!(&extra_writes[17..19], &[Replace(0,31),Replace(0,22)]);
+        assert!(!check_parse_edits(&extra_writes, &expected));
+
+        // A nonzero placeholder is corrected by put. Even the total number
+        // of writes and their destinations remain unchanged.
+        let (restored, wrong_reserve) = parse(&COMPILER.replacen("rows 0 push buf >views",
+            "rows 1 push buf >views", 1));
+        assert_eq!(restored, rows);
+        assert_eq!(wrong_reserve.len(),log.len());
+        assert!(!check_parse_edits(&wrong_reserve, &expected));
         assert!(bound_parse(src, &rows));
         for i in 0..rows.len() {
             let mut bad = rows.clone();
@@ -4667,7 +4711,8 @@ mod call_regressions {
 
         // Change only the stored reference, leaving both input values and
         // the result intact. It belongs to the program with $0 instead.
-        let changed = parse(&COMPILER.replacen("rows raw push", "rows raw edge minus push", 1));
+        let (changed, wrong_edge) = parse(&COMPILER.replacen("rows raw push", "rows raw edge minus push", 1));
+        assert!(!check_parse_edits(&wrong_edge, &expected));
         let mut wrong = rows.clone();
         wrong[24] = 0;
         assert_eq!(changed, wrong);
@@ -4705,6 +4750,7 @@ mod call_regressions {
             let caller = functions.len() - 1;
             let mut stack = vec![vm.allocate(text.as_bytes()).unwrap()];
             vm.call(caller, names, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            vm.stats.parse_table = Some(vm.heap.buffers().len() as u64);
             let result = vm.call(caller, parse, ROOT_FRAME, &mut stack, |e| e);
             assert_eq!(vm.stats.watched_rows, prior + last.lines().count());
             assert_eq!(vm.stats.fields, None);
@@ -4716,6 +4762,9 @@ mod call_regressions {
                 let rows = &vm.heap.buffers()[stack[0].value as usize];
                 assert_eq!(&rows[4095 * 11..], &[22, 3, 4094, 4093, 0, 63, 5, 0, 68, 0, 4096]);
                 assert!(bound_parse(text.as_bytes(), rows));
+                assert_eq!(vm.stats.parse_table, Some(stack[0].value));
+                assert_eq!(vm.stats.parse_edits.len(), 12*4096);
+                assert!(omega64lang_core::front_guard::check_parse_edits(&vm.stats.parse_edits, rows));
             }
         }
     }
