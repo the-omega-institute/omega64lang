@@ -15491,8 +15491,7 @@ impl RowTrace {
             &&& b.callers == a.callers && b.active.id == a.active.id
             &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
             &&& b.active.vm.frame.base == a.active.vm.frame.base
-            &&& b.heaps == a.heaps && b.active.vm.fuel+1 == a.active.vm.fuel
-            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.heaps == a.heaps && b.active.vm.frame.depth == a.active.vm.frame.depth
             &&& b.active.slots == a.active.slots
             &&& b.active.vm.stack == a.active.vm.stack.push(a.active.slots[k as int])
         }),
@@ -16384,9 +16383,29 @@ impl RowTrace {
                 self.checked_at(fs,t,i)
             &&& a <= i < end ==> {
                 &&& !self.visits(id,i,22,d)
+                &&& matches!(k,Kind::Local(_)) ==> parse_local(fs,b.active.id,b.active.vm,
+                    self.points[i+1].active.vm,b.active.slots,self.points[i+1].active.slots)
                 &&& b.active.id == id && b.active.vm.frame.pc == 9 ==>
                     blank_op(fs,id,b.active.vm,self.points[i+1].active.vm)
             }
+        }
+    }
+
+    /// A structural edge only bounds the remaining fuel. Use the
+    /// interpreter's data effect for each actual local instruction.
+    proof fn pad_local(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,a:int,end:int,i:int)
+        requires self.pad_input(fs,bytes,t,id,a,end), a <= i < end,
+            matches!(self.points[i].active.kind(fs),Kind::Local(_)),
+        ensures self.points[i+1].active.vm.fuel+1 == self.points[i].active.vm.fuel,
+    {
+        let x = self.points[i].active;
+        let y = self.points[i+1].active;
+        assert(self.edge(fs,bytes,i));
+        assert(parse_local(fs,x.id,x.vm,y.vm,x.slots,y.slots));
+        match x.kind(fs) {
+            Kind::Local(Local::Set(_)) => {},
+            Kind::Local(_) => {},
+            _ => {},
         }
     }
 
@@ -16477,6 +16496,7 @@ impl RowTrace {
         crate::buffer_rules::replay_limits();
         assert(x.heaps.len() > 0 && h.valid() && n <= 2000001);
         assert(n < u64::MAX);
+        self.pad_local(fs,bytes,t,id,a,end,a);
         self.read_table(fs,bytes,t,a,1);
         let q = self.points[a+1];
         assert(a+1 < end && q.heaps == x.heaps);
@@ -16511,6 +16531,7 @@ impl RowTrace {
         let y = self.points[a+4];
         z.allocate_word(fs,bytes,y,self.ready[a+3]);
         assert(a+4 < end);
+        self.pad_local(fs,bytes,t,id,a,end,a+4);
         self.ordinary(fs,bytes,t,a+4);
         let b = self.points[a+5];
         assert(ext_equal(y.active.vm.stack.drop_last(),s));
@@ -16524,6 +16545,8 @@ impl RowTrace {
         }
         assert(b.active.vm.frame.pc == 5 && a+5 < end);
         assert(ext_equal(board_fragment(41).take(0),seq![]));
+        assert(sum_frame(x,b,5,8));
+        assert(sum_start(b,id,5));
         assert(self.pad_state(fs,t,id,a,end,0));
         assert forall |j:int| a <= j < a+2 implies
             (#[trigger] self.column_edge(fs,j)).destination(t) < 0 by {
@@ -16627,11 +16650,13 @@ impl RowTrace {
         assert(h.words()[dst as int]@.len() == 3*k);
         self.ordinary(fs,bytes,t,i);
         assert(i+1 < end);
+        self.pad_local(fs,bytes,t,id,a,end,i+1);
         self.read_table(fs,bytes,t,i+1,4);
         assert(i+2 < end);
         self.pad_len(fs,bytes,t,i+2);
         assert(ext_equal(self.points[i+2].active.vm.stack.drop_last(),s));
         assert(i+3 < end);
+        self.pad_local(fs,bytes,t,id,a,end,i+3);
         self.ordinary(fs,bytes,t,i+3);
         let m = self.points[i+4];
         assert(i+4 < end && m.active.vm.frame.pc == 9);
@@ -16647,6 +16672,8 @@ impl RowTrace {
         assert(ext_equal(q.active.vm.stack.drop_last(),s));
         assert(b.active.vm.frame.pc == if k == 44 {11int} else {13int});
         assert(i+6 < end);
+        assert(sum_frame(x,b,if k == 44 {11int} else {13int},11));
+        assert(sum_start(b,id,if k == 44 {11int} else {13int}));
         reveal(guard_item);
         assert forall |j:int| i <= j < i+6 implies
             (#[trigger] self.column_edge(fs,j)).destination(t) < 0 by {
@@ -16675,10 +16702,13 @@ impl RowTrace {
         let u = l[1].value;
         let dst = l[4].value;
         let m = x.heaps.last();
+        self.pad_local(fs,bytes,t,id,a,end,i);
         self.read_table(fs,bytes,t,i,4);
         assert(i+1 < end);
+        self.pad_local(fs,bytes,t,id,a,end,i+1);
         self.read_table(fs,bytes,t,i+1,1);
         assert(i+2 < end);
+        self.pad_local(fs,bytes,t,id,a,end,i+2);
         self.ordinary(fs,bytes,t,i+2);
         assert(i+3 < end);
         self.table_op(fs,bytes,t,i+3);
@@ -16716,6 +16746,9 @@ impl RowTrace {
                 }
             }
         }
+        assert(sum_frame(x,b,5,10));
+        assert(sum_frame(self.points[a],b,5,8+21int*(k+1)));
+        assert(sum_start(b,id,5));
         assert(self.pad_state(fs,t,id,a,end,k+1));
         reveal(guard_item);
         assert forall |j:int| i <= j < i+6 implies
@@ -16776,8 +16809,10 @@ impl RowTrace {
         assert(br.active.kind(fs) == Kind::Break(19));
         assert(br.moved(fs,bytes,p,self.ready[i+6]));
         assert(p.active.vm.frame.pc == 19 && i+7 < end);
+        self.pad_local(fs,bytes,t,id,a,end,i+7);
         self.read_table(fs,bytes,t,i+7,1);
         assert(i+8 < end);
+        self.pad_local(fs,bytes,t,id,a,end,i+8);
         self.read_table(fs,bytes,t,i+8,4);
         assert(i+9 < end);
         let w = self.points[i+9];
