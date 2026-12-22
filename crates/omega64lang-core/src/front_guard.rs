@@ -17578,7 +17578,6 @@ proof fn quotient_words(h:ReplayHeap,l:Seq<ReplayWord>,n:nat)
 impl ColumnCall {
     /// Follow the eight new handles across the sum-pair suffix and
     /// the retained tables up to the first trial in long_div.
-    #[verifier::spinoff_prover]
     proof fn borrow_ready(self,tail:SumSuffix,h:ReplayHeap,t:u64)
         requires self.clock_tables(tail), t == self.next.active.slots[25].value,
             borrow_rows(tail.start().heaps.last(),t,8), ({
@@ -17598,10 +17597,10 @@ impl ColumnCall {
         }
     }
 
-    #[verifier::spinoff_prover]
-    pub proof fn quotient_output(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
-        run:RowTrace,extra:usize,tail:SumSuffix,div:usize,neg:usize,trials:TrialLoop,end:RowPoint)
-        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+    proof fn quotient_output(self,tail:SumSuffix,fs:Seq<Function>,div:usize,neg:usize,
+        trials:TrialLoop,end:RowPoint)
+        requires self.clock_tables(tail),
+            borrow_rows(tail.start().heaps.last(),self.next.active.slots[25].value,8),
             trial_loop_code(fs,div,neg), trials.entry(div), trials.steps(fs,div,end), ({
                 let a = trials.start;
                 let l = a.active.slots;
@@ -17622,8 +17621,6 @@ impl ColumnCall {
             &&& h.grew(&z,1344) && z.valid()
         }),
     {
-        self.from_expansion(fs,parent,id,bytes,run,extra,tail);
-        self.sum_output(fs,parent,id,bytes,run.column_effects(fs),extra,tail,0,0,0,0);
         let l = trials.start.active.slots;
         let h = trials.start.heaps.last();
         let t = l[5].value;
@@ -17850,7 +17847,7 @@ impl ColumnCall {
             assert(trials.entry(div));
             trials.finish(fs,div,neg,end);
             if q {
-                self.quotient_output(fs,parent,id,bytes,run,extra,tail,div,neg,trials,end);
+                self.quotient_output(tail,fs,div,neg,trials,end);
             } else {
                 self.remainder_output(tail,fs,div,neg,trials,end);
             }
