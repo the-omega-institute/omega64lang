@@ -154,7 +154,7 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary 9f91802a9a391c18f92446b9197a149920c008d587b83753a1ee64bfc79acf57 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。
+    // verus-boundary a88ac6d5637b3d2663f0e554ce09f1e8c386bf37dc207ea5e53255d3744bfd24 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -175,7 +175,7 @@ impl Interpreter<'_> {
                 return Err(position(format!("expected stack depth {}, got {local}", instruction.depth)));
             }
             #[cfg(test)]
-            if self.stats.watch_parse == Some(id) && matches!(frame.pc,13 | 26 | 30 | 38) {
+            if self.stats.watch_parse == Some(id) && matches!(frame.pc,4 | 13 | 26 | 30 | 38 | 43) {
                 let fields = (frame.pc == 26).then(|| {
                     let table = stack.last().unwrap().value;
                     self.heap.buffers()[table as usize].len()
@@ -4732,8 +4732,8 @@ mod call_regressions {
 
     // Verify the caller and callee separately. A program under test
     // may compute the right numbers even when a source is wrong.
-    fn run_parse_trace(compiler:&str,src:&[u8]) -> (Vec<u64>,Stats,bool,bool) {
-        use omega64lang_core::front_guard::{check_fields,check_parse_edits,check_parse_writes};
+    fn parse_outcome(compiler:&str,src:&[u8]) -> (Result<()>,Vec<u64>,Stats,bool,bool) {
+        use omega64lang_core::front_guard::{check_fields,check_parse_writes};
         let fs = source::parse(compiler.as_bytes()).unwrap();
         omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
         let id = |prefix: &str| fs.iter().position(|f| compiler[f.pos..].starts_with(prefix)).unwrap();
@@ -4746,13 +4746,23 @@ mod call_regressions {
         let caller = fs.len()-1;
         let mut stack = vec![vm.allocate(src).unwrap()];
         vm.call(caller,id("fn op_names "),ROOT_FRAME,&mut stack,|e| e).unwrap();
-        vm.stats.parse_table = Some(vm.heap.buffers().len() as u64);
-        vm.call(caller,parse,ROOT_FRAME,&mut stack,|e| e).unwrap();
-        assert_eq!(vm.stats.parse_table,Some(stack[0].value));
-        let cells = vm.heap.buffers()[stack[0].value as usize].clone();
-        assert!(check_parse_edits(&vm.stats.parse_edits,&cells));
+        let table = vm.heap.buffers().len();
+        vm.stats.parse_table = Some(table as u64);
+        let result = vm.call(caller,parse,ROOT_FRAME,&mut stack,|e| e);
+        if result.is_ok() {
+            assert_eq!(stack.len(),1);
+            assert_eq!(stack[0].value,table as u64);
+        }
+        let cells = vm.heap.buffers()[table].clone();
         let args = check_fields(&fs,parse,id("fn line_end "),id("fn fields_of "),row);
-        (cells,vm.stats,args,check_parse_writes(&fs,row))
+        (result,cells,vm.stats,args,check_parse_writes(&fs,row))
+    }
+
+    fn run_parse_trace(compiler:&str,src:&[u8]) -> (Vec<u64>,Stats,bool,bool) {
+        let (result,cells,stats,args,writes) = parse_outcome(compiler,src);
+        result.unwrap();
+        assert!(omega64lang_core::front_guard::check_parse_edits(&stats.parse_edits,&cells));
+        (cells,stats,args,writes)
     }
 
     fn observe_parse(compiler:&str,src:&[u8]) -> (Vec<u64>,Stats,bool,bool) {
@@ -4767,11 +4777,14 @@ mod call_regressions {
         let (rows,trace,true,true) = observe_parse(COMPILER,src) else { panic!("original"); };
         let mut expected = Vec::new();
         for (line,pos,count) in [(1,0,0),(2,7,4),(3,18,0),(4,19,4),(5,41,4)] {
+            expected.push((4,line-1,pos,None));
             expected.push((13,line-1,pos,None));
             expected.push((26,line,pos,Some(count)));
             if count > 0 { expected.push((30,line,pos,None)); }
             expected.push((38,line,pos,None));
         }
+        expected.push((4,5,src.len() as u64+1,None));
+        expected.push((43,5,src.len() as u64+1,None));
         assert_eq!(trace.physical,expected);
         assert_eq!([rows[10],rows[21],rows[32]],[2,4,5]);
 
@@ -4790,6 +4803,47 @@ mod call_regressions {
         let (bad,_,false,true) = run_parse_trace(&changed,next) else { panic!("offset"); };
         assert_eq!((good[10],bad[10]),(2,8));
         assert!(!bound_parse(next,&bad));
+    }
+
+    #[test]
+    fn parse_line_cursor_uses_the_scanner_return_even_when_the_table_agrees() {
+        for src in [b"plus 0 0 0".as_slice(), b"plus 0 0 0\n"] {
+            let (words,good,true,true) = observe_parse(COMPILER,src) else { panic!("original"); };
+            assert_eq!(good.physical,[(4,0,0,None),(13,0,0,None),(26,1,0,Some(4)),
+                (30,1,0,None),(38,1,0,None),(4,1,11,None),(43,1,11,None)]);
+            let changed = COMPILER.replacen("stop 1 plus >i","stop 2 plus >i",1);
+            let (other,trace,ok,true) = observe_parse(&changed,src) else { panic!("changed"); };
+            assert_eq!(words,other);
+            assert_eq!(trace.physical.last(),Some(&(43,1,12,None)));
+            assert!(!ok,"advancing past the successor byte must fail the caller check");
+        }
+        let src = b"plus 0 0 0\n#plus 3 4 0";
+        let (words,_,true,true) = observe_parse(COMPILER,src) else { panic!("comment"); };
+        let changed = COMPILER.replacen("stop 1 plus >i","stop 2 plus >i",1);
+        let (other,_,false,true) = run_parse_trace(&changed,src) else { panic!("skipped #"); };
+        assert_eq!((words.len(),other.len(),other[21]),(11,22,2));
+        assert!(!bound_parse(src,&other));
+    }
+
+    #[test]
+    fn parse_line_exit_tests_the_table_even_when_the_source_is_nonempty() {
+        let from = "rows len not if `empty program` fail end rows";
+        assert_eq!(COMPILER.matches(from).count(),1);
+        let changed = COMPILER.replacen(from,"src len not if `empty program` fail end rows",1);
+        for src in [b"".as_slice(), b"#", b"plus 0 0 0"] {
+            let (a,words,_,true,true) = parse_outcome(COMPILER,src) else { panic!("original"); };
+            let (b,other,_,false,true) = parse_outcome(&changed,src) else { panic!("changed"); };
+            assert_eq!(words,other);
+            if src.starts_with(b"plus") {
+                a.unwrap();
+                b.unwrap();
+                assert_eq!(words.len(),11);
+            } else {
+                assert!(words.is_empty());
+                assert!(a.unwrap_err().contains("empty program"));
+                assert_eq!(b.is_ok(),src == b"#");
+            }
+        }
     }
 
     #[test]
@@ -5003,11 +5057,13 @@ mod call_regressions {
                 assert_eq!(vm.stats.parse_table, Some(stack[0].value));
                 assert_eq!(vm.stats.parse_edits.len(), 12*4096);
                 assert_eq!(vm.stats.parse_visits.len(),5*4096);
-                assert_eq!(vm.stats.physical.len(),4*4096);
-                for (index,steps) in vm.stats.physical.chunks_exact(4).enumerate() {
+                assert_eq!(vm.stats.physical.len(),5*4096+2);
+                let end = text.len() as u64+1;
+                assert_eq!(&vm.stats.physical[5*4096..],&[(4,4096,end,None),(43,4096,end,None)]);
+                for (index,steps) in vm.stats.physical[..5*4096].chunks_exact(5).enumerate() {
                     let line = index as u64+1;
-                    let pos = steps[0].2;
-                    assert_eq!(steps,[(13,line-1,pos,None),(26,line,pos,Some(4)),
+                    let pos = if line <= 4095 {11*(line-1)} else {11*4094+13};
+                    assert_eq!(steps,[(4,line-1,pos,None),(13,line-1,pos,None),(26,line,pos,Some(4)),
                         (30,line,pos,None),(38,line,pos,None)]);
                 }
                 assert!(visits_match(&vm.stats,rows));
