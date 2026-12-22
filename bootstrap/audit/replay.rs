@@ -4637,12 +4637,13 @@ mod call_regressions {
         let src = b"# heading\nplus 3 5 0\n\n\tdiv 0x10 2 0# eight\r\nmod $1 8 0";
         let parse = |compiler: &str| {
             let fs = source::parse(compiler.as_bytes()).unwrap();
+            let id = |prefix: &str| fs.iter().position(|f| compiler[f.pos..].starts_with(prefix)).unwrap();
             let mut vm = interpreter(&fs, TICK_LIMIT);
             vm.bytes = compiler.as_bytes();
             let caller = fs.len()-1;
             let mut stack = vec![vm.allocate(src).unwrap()];
-            vm.call(caller, front_id(&fs,"fn op_names "), ROOT_FRAME, &mut stack, |e| e).unwrap();
-            vm.call(caller, front_id(&fs,"fn parse "), ROOT_FRAME, &mut stack, |e| e).unwrap();
+            vm.call(caller, id("fn op_names "), ROOT_FRAME, &mut stack, |e| e).unwrap();
+            vm.call(caller, id("fn parse "), ROOT_FRAME, &mut stack, |e| e).unwrap();
             vm.heap.buffers()[stack[0].value as usize].clone()
         };
         let rows = parse(COMPILER);
