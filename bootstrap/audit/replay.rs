@@ -4978,6 +4978,251 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_attempt_charges_one_test_and_only_a_successful_step() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs,"fn ordered ");
+        // The second rule succeeds without changing the state. A hit must
+        // still restart the scan, unless it is the last step in the part.
+        for (state,cursor,steps,total,fuel,pc,rows,next_operand,next_cursor,halt) in [
+            (1,0,128,256,171,65,"hit 1 0 2\n","1",2,0),
+            (0,2,128,256,173,196,"hit 0 1 1\n","0",4,1),
+            (1,2,128,257,297,65,"hit 1 1 1\nstep 1 1 1\n","$2",0,0),
+            (1,2,255,510,295,196,"hit $253 1 1\nstep $253 1 1\n","$255",2,0),
+        ] {
+            let mut vm = interpreter(&fs,fuel);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[5] = literal(state);
+            slots[6] = vm.allocate(&[0,2,1,1]).unwrap();
+            slots[8] = literal(total);
+            slots[9] = literal(steps);
+            slots[12] = literal(256);
+            slots[13] = literal(128);
+            slots[14] = vm.allocate(b"prior\n").unwrap();
+            let old = if steps == 255 { "$253".to_string() } else { state.to_string() };
+            slots[15] = vm.allocate(old.as_bytes()).unwrap();
+            slots[16] = literal(cursor);
+            let before = slots;
+            let mut stack = vec![literal(42)];
+            let err = vm.function(id,&mut slots,ReplayFrame {pc:65,depth:2,base:1},&mut stack).unwrap_err();
+            assert_eq!(err,format!("fn {id}, source byte {}: tick limit exceeded",fs[id].code[pc].pos));
+            assert_eq!((vm.stats.ticks,vm.fuel),(fuel,0));
+            assert_eq!(stack,[literal(42)]);
+            let hit = u64::from(state == 1 && cursor == 2);
+            assert_eq!((slots[5].value,slots[19].value,slots[22].value),(state,hit,halt));
+            assert_eq!(slots[5].origin.is_some(),hit != 0);
+            assert_eq!((slots[8].value,slots[9].value,slots[16].value),(total+1+hit,steps+hit,next_cursor));
+            assert_eq!(&slots[10..15],&before[10..15]);
+            assert_eq!(vm.bytes(slots[14].value).unwrap(),format!("prior\n{rows}").as_bytes());
+            assert_eq!(vm.bytes(slots[15].value).unwrap(),next_operand.as_bytes());
+            assert_eq!(vm.bytes(before[15].value).unwrap(),old.as_bytes());
+            assert_eq!(slots[15] != before[15],hit != 0);
+        }
+        for (from,to) in [
+            ("input stop 1 plus rules_of","input stop 2 plus rules_of"),
+            ("input stop 1 plus rules_of","input i 1 plus rules_of"),
+            ("rules_of >rules buf >index","rules_of >index buf >rules"),
+            ("operand total first minus num","operand total stepbase minus num"),
+            ("steps stepbase minus 128 eq","steps stepbase minus 127 eq"),
+            ("rule 2 plus >rule","rule 1 plus >rule"),
+            ("rule rules len eq","first rules len eq"),
+            ("7 state a d eval >state","7 state d a eval >state"),
+            ("hit if\n        total","state if\n        total"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(),1,"{from}");
+            assert!(crate::check_compiler_entry(COMPILER.replacen(from,to,1).as_bytes()).is_err(),"{to}");
+        }
+    }
+
+    #[test]
+    fn ordered_reference_preserves_the_step_not_a_literal() {
+        let original = b"hit 1 0 1\nstep 1 0 1\nhit $1 0 1\n";
+        for mark in ["$", "0", "!"] {
+            let text = COMPILER.replacen("`$` >operand", &format!("`{mark}` >operand"), 1);
+            let bytes = text.as_bytes();
+            let fs = source::parse(bytes).unwrap();
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = bytes;
+            vm.stats.host_mode = Some(2);
+            vm.stats.watch_parse = fs.iter().position(|f| text[f.pos..].starts_with("fn parse "));
+            vm.allocate(b"1\n0 1").unwrap();
+            for _ in 2..=5 { vm.allocate(&[]).unwrap(); }
+            let err = vm.function(fs.len()-1,&mut [Word::default();64],ROOT_FRAME,&mut vec![]).unwrap_err();
+            let (_,src,_) = vm.stats.parse_start.unwrap();
+            let actual = vm.bytes(src.value).unwrap();
+            assert_eq!(actual,format!("hit 1 0 1\nstep 1 0 1\nhit {mark}1 0 1\n").as_bytes());
+            if mark == "!" {
+                assert!(err.ends_with("invalid operand 1 on line 3"),"{err}");
+            } else {
+                assert!(err.ends_with("column proofs require the MM0 column genesis"),"{err}");
+                let rows = &vm.heap.buffers()[vm.stats.parse_args[0].table as usize];
+                assert_eq!(rows.len(),33);
+                assert_eq!((rows[23],rows[27],rows[30]), if mark == "$" { (1,0,0) } else { (0,1,1) });
+                assert!(bound_parse(&actual,rows));
+                assert_eq!(bound_parse(original,rows),mark == "$");
+            }
+            assert_eq!(crate::check_compiler_entry(bytes).is_ok(),mark == "$","{mark}");
+        }
+    }
+
+    #[test]
+    fn ordered_rules_of_binds_both_fields_and_visits_the_last_line() {
+        // Inspect the rows at parse entry, before the short genesis rejects
+        // rendering. Both mutants still halt at state zero on these inputs.
+        let (before,tail) = COMPILER.split_once("fn rules_of ").unwrap();
+        let (body,after) = tail.split_once("fn transition ").unwrap();
+        let mut admitted = Vec::new();
+        for (from,to,input,rows) in [
+            ("","","0\n0 1","hit 0 0 1\n"),
+            ("fields 0 get","fields 1 get","0\n0 1","hit 0 1 1\n"),
+            ("","","0\n0 1\n0 2","hit 0 0 1\nhit 0 0 2\n"),
+            ("stop 1 plus","stop 4 plus","0\n0 1\n0 2","hit 0 0 1\n"),
+            ("","","0\r\n0 1\r\n2\t3\n","hit 0 0 1\nhit 0 2 3\n"),
+        ] {
+            let changed = body.replacen(from,to,1);
+            let text = format!("{before}fn rules_of {changed}fn transition {after}");
+            let bytes = text.as_bytes();
+            let fs = source::parse(bytes).unwrap();
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = bytes;
+            vm.stats.host_mode = Some(2);
+            vm.stats.watch_parse = fs.iter().position(|f| text[f.pos..].starts_with("fn parse "));
+            vm.allocate(input.as_bytes()).unwrap();
+            for _ in 2..=5 { vm.allocate(&[]).unwrap(); }
+            let err = vm.function(fs.len()-1,&mut [Word::default();64],ROOT_FRAME,&mut vec![]).unwrap_err();
+            assert!(err.ends_with("column proofs require the MM0 column genesis"),"{err}");
+            let (_,src,_) = vm.stats.parse_start.unwrap();
+            assert_eq!(vm.bytes(src.value).unwrap(),rows.as_bytes());
+            assert!(bound_parse(rows.as_bytes(),&vm.heap.buffers()[vm.stats.parse_args[0].table as usize]));
+            admitted.push(crate::check_compiler_entry(bytes).is_ok());
+        }
+        assert_eq!(admitted,[true,false,true,false,true]);
+        for (from,to) in [
+            ("fields 1 get","fields 0 get"), ("0 10 err number","0 16 err number"),
+            ("stop 0 fields_of","stop 1 fields_of"), ("8192 eq","8194 eq"),
+            ("fields len 2 eq","fields len 3 eq"), ("rules len not","src len not"),
+            ("invalid rule ","invalid rule"), ("empty rules","bad rules"),
+        ] {
+            assert!(body.contains(from));
+            let changed = body.replacen(from,to,1);
+            let text = format!("{before}fn rules_of {changed}fn transition {after}");
+            assert!(crate::check_compiler_entry(text.as_bytes()).is_err(),"{to}");
+        }
+    }
+
+    #[test]
+    fn ordered_rules_of_returns_pairs_in_order_or_fails_at_the_first_bad_rule() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs,"fn rules_of ");
+        let check = |input:&str,expected:&[u64],error:Option<&str>| {
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[0] = vm.allocate(input.as_bytes()).unwrap();
+            slots[1] = literal(2);
+            let mut stack = vec![literal(42)];
+            let result = vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:1},&mut stack);
+            if let Some(reason) = error {
+                let err = result.unwrap_err();
+                assert!(err.ends_with(reason),"{err}");
+            } else {
+                result.unwrap();
+                assert_eq!(stack,[literal(42),slots[2]]);
+                assert_eq!(slots[1].value,input.len() as u64 + u64::from(!input.ends_with('\n')));
+                assert_eq!(vm.heap.buffers()[stack[1].value as usize],expected);
+                assert_eq!(vm.stats.loop_visits[&fs[id].code[2].pos],expected.len()/2+1);
+            }
+        };
+        check("0\n2 3\r\n18446744073709551615\t10",&[2,3,u64::MAX,10],None);
+        check("0\n0 1\n0 2\n",&[0,1,0,2],None);
+        check("0\n",&[],Some("empty rules"));
+        check("0\n2 3\n4 5 #\n6",&[],Some("invalid rule 1"));
+        check("0\n2 3\n4 18446744073709551616",&[],Some("invalid rule 1"));
+        let limit = format!("0\n{}","0 1\n".repeat(4096));
+        check(&limit,&[0,1].repeat(4096),None);
+        check(&format!("{limit}2 3"),&[],Some("invalid rule 4096"));
+    }
+
+    #[test]
+    fn ordered_head_preserves_operand_and_fetches_rule_before_hit() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs,"fn ordered ");
+        for (start,fuel,state,rule,operand,a,d,hit) in [
+            (49,98,129,0,"129",0,1,1),
+            (65,78,0,2,"$1",0,2,0),
+        ] {
+            let mut vm = interpreter(&fs,fuel);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[5] = literal(state);
+            slots[6] = vm.allocate(&[0,1,0,2]).unwrap();
+            slots[8] = literal(256);
+            slots[9] = literal(128);
+            slots[12] = literal(252);
+            slots[14] = vm.allocate(b"earlier\n").unwrap();
+            slots[15] = vm.allocate(b"$1").unwrap();
+            slots[16] = literal(2);
+            let prior = slots;
+            let n = vm.heap.buffers().len();
+            let mut stack = vec![literal(42)];
+            let err = vm.function(id,&mut slots,ReplayFrame {pc:start,depth:2,base:1},&mut stack).unwrap_err();
+            assert_eq!(err,format!("fn {id}, source byte {}: tick limit exceeded",fs[id].code[112].pos));
+            assert_eq!(stack,[literal(42)]);
+            assert_eq!((vm.stats.ticks,vm.fuel),(fuel,0));
+            assert_eq!(&slots[..11],&prior[..11]);
+            if start == 49 {
+                assert_eq!(slots[11..14],[prior[5],prior[8],prior[9]]);
+                assert_eq!(slots[14..16],[literal(n as u64),literal(n as u64+1)]);
+            } else {
+                assert_eq!(slots[11..16],prior[11..16]);
+            }
+            assert_eq!(vm.bytes(slots[14].value).unwrap(),if start == 49 {b"".as_slice()} else {b"earlier\n"});
+            assert_eq!(vm.bytes(slots[15].value).unwrap(),operand.as_bytes());
+            assert_eq!(slots[16..19],[literal(rule),literal(a),literal(d)]);
+            assert_eq!(slots[19].value,hit);
+            assert_eq!(vm.heap.buffers().len(),n+if start == 49 {4} else {2});
+            assert_eq!(vm.bytes(slots[20].value).unwrap(),
+                format!("invalid transition at step 128 rule {}",rule/2).as_bytes());
+        }
+    }
+
+    #[test]
+    fn ordered_head_rejects_wrong_first_operand_or_rule_source() {
+        for (from,to,expected) in [
+            ("operand state num","operand state num","hit 1 0 1\nstep 1 0 1\nhit $1 0 1\n"),
+            ("operand state num","operand first num","hit 0 0 1\nstep 0 0 1\nhit $1 0 1\n"),
+            ("err steps num","operand steps num","hit 10 0 1\nstep 10 0 1\nhit $11 0 1\n"),
+            ("rules rule get >a","rules first get >a","hit 1 0 1\nstep 1 0 1\nhit $1 0 1\n"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(),1);
+            let text = COMPILER.replacen(from,to,1);
+            let bytes = text.as_bytes();
+            let fs = source::parse(bytes).unwrap();
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = bytes;
+            vm.stats.host_mode = Some(2);
+            vm.stats.watch_parse = fs.iter().position(|f| text[f.pos..].starts_with("fn parse "));
+            vm.allocate(b"1\n0 1").unwrap();
+            for _ in 2..=5 { vm.allocate(&[]).unwrap(); }
+            vm.function(fs.len()-1,&mut [Word::default();64],ROOT_FRAME,&mut vec![]).unwrap_err();
+            let (_,src,_) = vm.stats.parse_start.unwrap();
+            assert_eq!(vm.bytes(src.value).unwrap(),expected.as_bytes());
+            assert_eq!(crate::check_compiler_entry(bytes).is_ok(),from == to,"{to}");
+        }
+        for (from,to) in [
+            ("total >first","steps >first"), ("rules rule 1 plus","rules rule 2 plus"),
+            ("8 state a d valid","8 start a d valid"), ("8 state a d eval","8 state d a eval"),
+            ("total 4096 eq if","steps 4096 eq if"), ("0 >rule","1 >rule"),
+        ] {
+            let text = COMPILER.replacen(from,to,1);
+            assert!(crate::check_compiler_entry(text.as_bytes()).is_err(),"{to}");
+        }
+    }
+
+    #[test]
     fn ordered_restarts_references_at_the_part_row_offset() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let mut vm = interpreter(&fs, TICK_LIMIT);

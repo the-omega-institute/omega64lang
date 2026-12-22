@@ -142,7 +142,7 @@ pub proof fn replay_limits()
     ensures MEMORY_BYTES / WORD_BYTES == 32_000_000, HANDLE_LIMIT == 2_000_000,
 {}
 
-proof fn buffer_bound(h: Seq<Vec<u64>>, i: int, n: nat)
+pub(crate) proof fn buffer_bound(h: Seq<Vec<u64>>, i: int, n: nat)
     requires 0 <= i < n <= h.len(),
     ensures h[i]@.len() <= cell_sum(h, n),
     decreases n,
