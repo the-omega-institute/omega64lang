@@ -5006,6 +5006,59 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_transition_binds_labels_operands_and_writer() {
+        let original = "hit 1 0 1\nstep 1 0 1\nhit $1 0 1\n";
+        let hit = "src `hit ` operand a d transition";
+        let step = "src `step ` operand a d transition";
+        let (before, rest) = COMPILER.split_once(hit).unwrap();
+        let (between, after) = rest.split_once(step).unwrap();
+        // Run each decoded program independently of its admission check.
+        // Some wrong sources emit identical rows on this particular input.
+        for (h,s,expected) in [
+            (hit,step,original),
+            ("src `hit ` operand d a transition",step,"hit 1 1 0\nstep 1 0 1\nhit $1 1 0\n"),
+            (hit,"src `step ` operand d a transition","hit 1 0 1\nstep 1 1 0\nhit $1 0 1\n"),
+            (step,hit,"step 1 0 1\nhit 1 0 1\nstep $1 0 1\n"),
+            ("src `hit ` operand 0 d transition",step,original),
+            (hit,"src `step ` operand state d transition",original),
+        ] {
+            let text = format!("{before}{h}{between}{s}{after}");
+            let bytes = text.as_bytes();
+            let fs = source::parse(bytes).unwrap();
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = bytes;
+            vm.stats.host_mode = Some(2);
+            vm.stats.watch_parse = fs.iter().position(|f| text[f.pos..].starts_with("fn parse "));
+            vm.allocate(b"1\n0 1").unwrap();
+            for _ in 2..=5 { vm.allocate(&[]).unwrap(); }
+            let err = vm.function(fs.len()-1,&mut [Word::default();64],ROOT_FRAME,&mut vec![]).unwrap_err();
+            let (_,src,_) = vm.stats.parse_start.unwrap();
+            assert_eq!(vm.bytes(src.value).unwrap(),expected.as_bytes());
+            if h == step {
+                assert!(err.ends_with("incompatible layout at operand 1 on line 3"),"{err}");
+            } else {
+                assert!(err.ends_with("column proofs require the MM0 column genesis"),"{err}");
+                let rows = &vm.heap.buffers()[vm.stats.parse_args[0].table as usize];
+                assert!(bound_parse(expected.as_bytes(),rows));
+                assert_eq!(bound_parse(original.as_bytes(),rows),expected == original);
+            }
+            assert_eq!(crate::check_compiler_entry(bytes).is_ok(),text == COMPILER,"{h} / {s}");
+        }
+        for (from,to) in [
+            (hit,step), (step,hit), (hit,"src `hit` operand a d transition"),
+            (step,"src `step ` src a d transition"),
+            ("src op cat src operand cat","src operand cat src op cat"),
+            ("src a append_word drop src d append_word","src d append_word drop src a append_word"),
+            ("b 32 push b n num","b 33 push b n num"), ("b 10 push 0 ;","b 13 push 0 ;"),
+        ] {
+            let text = COMPILER.replacen(from,to,1);
+            let error = crate::check_compiler_entry(text.as_bytes()).unwrap_err();
+            assert_eq!(error,"compiler source: invalid main or ordered render arguments","{to}");
+        }
+    }
+
+    #[test]
     fn ordered_parts_allocates_its_own_table() {
         use omega64lang_core::{control::Local::{Get,Set},front_guard::check_ordered_render};
         let run = |txt:&str| {

@@ -20267,6 +20267,90 @@ pub fn check_main_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,rende
 }
 
 const PART_PREFIX: &[u8;4] = b"part";
+const HIT_PREFIX: &[u8;4] = b"hit ";
+const STEP_PREFIX: &[u8;5] = b"step ";
+
+const NL_CODE: [Kind;4] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Push};
+    [L(Get(0)),L(Push(10)),Op(16),L(Push(0))]
+};
+
+const ORDERED_TRANSITION: [Kind;18] = {
+    use Kind::{Local as L,Op,Call};
+    use Local::{Get,Push};
+    [L(Get(0)),L(Get(1)),Op(17),L(Get(0)),L(Get(2)),Op(17),
+     L(Get(0)),L(Get(3)),Call(7),Op(22),L(Get(0)),L(Get(4)),
+     Call(7),Op(22),L(Get(0)),Call(5),Op(22),L(Push(0))]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn ordered_call(d:Seq<Instruction>,bytes:Seq<u8>,p:int,transition:usize,tag:Seq<u8>) -> bool {
+    &&& 0 <= p && p+6 < d.len()
+    &&& d[p].kind == Kind::Local(Local::Get(14))
+    &&& column_text(d[p+1].kind,bytes,tag)
+    &&& d[p+2].kind == Kind::Local(Local::Get(15))
+    &&& d[p+3].kind == Kind::Local(Local::Get(17))
+    &&& d[p+4].kind == Kind::Local(Local::Get(18))
+    &&& d[p+5].kind == Kind::Call(transition) && d[p+6].kind == Kind::Op(22)
+}
+
+pub closed spec fn ordered_transition_code(fs:Seq<Function>,bytes:Seq<u8>,ordered:usize) -> bool {
+    let d = fs[ordered as int].code@;
+    let t = fs[ordered-1];
+    let nl = fs[5];
+    &&& 8 < ordered < fs.len()
+    &&& ordered_call(d,bytes,112,(ordered-1) as usize,HIT_PREFIX@)
+    &&& ordered_call(d,bytes,148,(ordered-1) as usize,STEP_PREFIX@)
+    &&& t.args == 5 && t.slots == 5 && t.code@.len() == 19 && t.code@[18].kind == Kind::Finish
+    &&& forall |i:int| 0 <= i < 18 ==> (#[trigger] t.code@[i]).kind == ORDERED_TRANSITION@[i]
+    &&& append_code(fs,7)
+    &&& nl.args == 1 && nl.slots == 1 && nl.code@.len() == 5 && nl.code@[4].kind == Kind::Finish
+    &&& forall |i:int| 0 <= i < 4 ==> (#[trigger] nl.code@[i]).kind == NL_CODE@[i]
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> ordered_call(f.code@,bytes@,p as int,transition,tag@),
+))]
+fn check_ordered_call(f:&Function,bytes:&[u8],p:usize,transition:usize,tag:&[u8]) -> bool {
+    use Local::Get;
+    let d = &f.code;
+    p < d.len() && d.len()-p > 6
+        && matches!(d[p].kind,Kind::Local(Get(14))) && check_column_text(d[p+1].kind,bytes,tag)
+        && matches!(d[p+2].kind,Kind::Local(Get(15))) && matches!(d[p+3].kind,Kind::Local(Get(17)))
+        && matches!(d[p+4].kind,Kind::Local(Get(18))) && matches!(d[p+5].kind,Kind::Call(k) if k == transition)
+        && matches!(d[p+6].kind,Kind::Op(22))
+}
+
+// Bind the actual writer and its two helpers, including both separators and the final LF.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> ordered_transition_code(fs@,bytes@,ordered),
+))]
+fn check_ordered_transition(fs:&[Function],bytes:&[u8],ordered:usize) -> bool {
+    if ordered <= 8 || ordered >= fs.len() || !check_append_word(fs,7) { return false; }
+    let t = &fs[ordered-1];
+    let nl = &fs[5];
+    if t.args != 5 || t.slots != 5 || t.code.len() != 19 || !matches!(t.code[18].kind,Kind::Finish)
+        || nl.args != 1 || nl.slots != 1 || nl.code.len() != 5 || !matches!(nl.code[4].kind,Kind::Finish) {
+        return false;
+    }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 18, t.code.len() == 19, nl.code.len() == 5,
+            forall |j:int| 0 <= j < i ==> (#[trigger] t.code@[j]).kind == ORDERED_TRANSITION@[j],
+            forall |j:int| 0 <= j < i && j < 4 ==> (#[trigger] nl.code@[j]).kind == NL_CODE@[j],
+        decreases 18-i,
+    ))]
+    while i < 18 {
+        if !same_div_op(t.code[i].kind,ORDERED_TRANSITION[i]) { return false; }
+        if i < 4 && !same_div_op(nl.code[i].kind,NL_CODE[i]) { return false; }
+        i += 1;
+    }
+    check_ordered_call(&fs[ordered],bytes,112,ordered-1,HIT_PREFIX)
+        && check_ordered_call(&fs[ordered],bytes,148,ordered-1,STEP_PREFIX)
+}
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -20276,6 +20360,7 @@ pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize
     let d = fs[ordered as int].code@;
     &&& main_render_code(fs,bytes,main,names,render)
     &&& render < ordered < main
+    &&& ordered_transition_code(fs,bytes,ordered)
     &&& fs[ordered as int].args == 3 && fs[ordered as int].slots == 24 && d.len() == 282
     &&& c[12].kind == Kind::Local(Local::Push(1)) && c[13].kind == Kind::Call(names)
     &&& c[14].kind == Kind::Op(12) && c[15].kind == Kind::Call(ordered)
@@ -20305,7 +20390,8 @@ pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize
 pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
     ordered:usize,render:usize) -> bool {
     use Local::{Get,Set,Push};
-    if !check_main_render(fs,bytes,main,names,render) || ordered >= main || render >= ordered {
+    if !check_main_render(fs,bytes,main,names,render) || ordered >= main || render >= ordered
+        || !check_ordered_transition(fs,bytes,ordered) {
         return false;
     }
     let c = &fs[main].code;
