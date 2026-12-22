@@ -18568,7 +18568,7 @@ impl RowTrace {
         let n = self.ready.len();
         self.parse_prefix(fs,bytes,t,c,n);
         assert(self.points.last() == self.points[n as int]);
-        assert(ext_equal(row_image(c,12*(c.len()/11)),c));
+        assert(ext_equal(row_image(c,12*(c.len() as int/11)),c));
     }
 }
 }

@@ -221,7 +221,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary b4c0be143067310a5762f201a19c7444efe885bcab2bcbcb4279715228fa8e46 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5 或宿主步骤。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号。
+    // verus-boundary d28d931cbfc138f150ced3b3d6b0f74d7535c5699e082dec7a8f1e9647627624 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5 或宿主步骤。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
     fn step(
         &mut self,
         kind: Kind,
