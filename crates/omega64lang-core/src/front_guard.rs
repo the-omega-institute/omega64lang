@@ -16400,7 +16400,7 @@ impl RowTrace {
     #[verifier::spinoff_prover]
     proof fn table_op(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
         requires self.column_edges(fs,bytes,t), 0 <= i < self.ready.len(),
-            matches!(self.points[i].active.kind(fs),Kind::Op(14|16|17)),
+            ({ let op = self.points[i].active.kind(fs); matches!(op,Kind::Op(14|16|17)) }),
         ensures self.points[i].moved(fs,seq![],self.points[i+1],self.ready[i]),
     {
         let a = self.points[i];
@@ -16536,12 +16536,13 @@ impl RowTrace {
         let u = l[1].value;
         let dst = l[4].value;
         let n = x.heaps.last().words().len();
-        &&& k <= 44 && i < end && x.active.slots.len() == 7 && x.active.vm.stack.len() == x.active.vm.frame.base && sum_frame(x,b,5,8+21*k)
+        &&& k <= 44 && i < end && x.active.slots.len() == 7 && x.active.vm.stack.len() == x.active.vm.frame.base
+        &&& sum_frame(x,b,5,8+21int*k)
         &&& sum_start(b,id,5) && l == x.active.slots.update(4,arg(dst))
         &&& u == t+1 && 0 < u < n && dst == n+1 && h.words().len() == n+2
         &&& h.words()[u as int]@.len() == 41 && h.words()[u as int]@[40] == n
         &&& h.words()[n as int]@ == board_fragment(40)
-        &&& h.words()[dst as int]@ == board_fragment(41).take(3*k)
+        &&& h.words()[dst as int]@ == board_fragment(41).take(3int*k)
         &&& forall |j:int| 24 <= j < 41 ==> u < (#[trigger] h.words()[u as int]@[j]) < dst
     }
 
@@ -16686,9 +16687,9 @@ impl RowTrace {
         assert(z.words()[src as int] == m.words()[src as int]);
         assert(z.words()[dst as int]@ == m.words()[dst as int]@ + board_fragment(40));
         let w = board_fragment(41);
-        assert(ext_equal(w.take(3*k) + board_fragment(40),w.take(3*(k+1)))) by {
+        assert(ext_equal(w.take(3int*k) + board_fragment(40),w.take(3int*(k+1)))) by {
             assert forall |j:int| 0 <= j < 3*(k+1) implies
-                (#[trigger] (w.take(3*k) + board_fragment(40))[j]) == w.take(3*(k+1))[j] by {
+                (#[trigger] (w.take(3int*k) + board_fragment(40))[j]) == w.take(3int*(k+1))[j] by {
                 if j >= 3*k {
                     assert((j-3*k)%3 == j%3);
                     assert(board_fragment(40)[j-3*k] == w[j]);
