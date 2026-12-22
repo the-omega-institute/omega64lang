@@ -1244,7 +1244,8 @@ mod call_regressions {
 
     #[test]
     fn expansion_reaches_sum_suffix_through_real_parent_and_nested_calls() {
-        use omega64lang_core::front_guard::check_board_suffix;
+        use omega64lang_core::control::Local;
+        use omega64lang_core::front_guard::{check_board_suffix,check_extra_call,check_logic_code};
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let parent = front_id(&fs,"fn sel_column_proofs ");
         let extra = front_id(&fs,"fn extra_tables ");
@@ -1260,17 +1261,38 @@ mod call_regressions {
         // 8537 ticks from the first reset through the end of extra_tables.
         let (mut parts,mut args,mut stack) = setup(&fs);
         for w in &mut args[22..28] { *w = parts.allocate(&[]).unwrap(); }
+        let logic = front_id(&fs,"fn sel_logic_tables ");
+        let mut logic_cost = 0;
         let mut spent = 0;
         for name in ["fn sel_column_tables ","fn sel_logic_tables ","fn extra_tables "] {
             stack.extend_from_slice(&args[25..28]);
             let before = parts.stats.ticks;
             parts.call(parent,front_id(&fs,name),frame,&mut stack,|e| e).unwrap();
             assert_eq!(stack.pop(),Some(literal(0)));
+            if name == "fn sel_logic_tables " { logic_cost = parts.stats.ticks-before; }
             if name != "fn sel_column_tables " { spent += parts.stats.ticks-before; }
         }
         // PC 6..23 costs 5101. Two triples of local reads and one drop
         // remain in the parent. Each call already accounts for its arguments.
         let cost = 5101 + 6 + 2 + spent - 8537;
+        let pause = |fs:&[Function],after:usize,id:usize,pc:usize,expected:&[Word]| {
+            let (mut vm,mut slots,mut stack) = setup(fs);
+            let budget = 5101+3+logic_cost+after;
+            vm.fuel = budget;
+            let err = vm.function(parent,&mut slots,frame,&mut stack).unwrap_err();
+            let why = if pc == 31 { "tick limit exceeded while entering function" }
+                      else { "tick limit exceeded" };
+            assert_eq!(err,format!("fn {id}, source byte {}: {why}",fs[id].code[pc].pos));
+            assert_eq!((vm.fuel,vm.stats.ticks),(0,budget));
+            assert_eq!(stack,expected);
+            assert_eq!(slots[25..28],args[25..28]);
+            for h in &args[25..28] { assert_eq!(vm.heap.buffers()[h.value as usize].len(),40); }
+        };
+        assert!(check_extra_call(&fs,parent,extra));
+        pause(&fs,0,parent,27,&[literal(42),literal(0)]);
+        pause(&fs,2,parent,28,&[literal(42)]);
+        pause(&fs,5,parent,31,&[literal(42),args[25],args[26],args[27]]);
+        pause(&fs,8,extra,0,&[literal(42)]);
         let run = |fs:&[Function],split:bool| {
             let (mut vm,mut slots,mut stack) = setup(fs);
             let mut start = frame;
@@ -1303,6 +1325,17 @@ mod call_regressions {
         want.extend([1,1]);
         want.extend([0;8]);
         assert_eq!(route,want);
+
+        // The parent drops this word, so the final heap cannot detect it.
+        let mut altered = source::parse(COMPILER.as_bytes()).unwrap();
+        altered[logic].code[122].kind = Kind::Local(Local::Push(1));
+        assert!(!check_logic_code(&altered,parent,logic));
+        pause(&altered,0,parent,27,&[literal(42),literal(1)]);
+        assert_eq!(state,run(&altered,false).0);
+        altered[logic].code[122].kind = Kind::Local(Local::Push(0));
+        altered[parent].code[28].kind = Kind::Local(Local::Get(26));
+        assert!(!check_extra_call(&altered,parent,extra));
+        pause(&altered,5,parent,31,&[literal(42),args[26],args[26],args[27]]);
 
         // sel_logic_tables pushes the same word twice into both tables.
         // Swapping its arguments changes the route but neither table.

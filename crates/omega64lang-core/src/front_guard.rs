@@ -15423,21 +15423,54 @@ impl RowTrace {
         }
     }
 
-    /// The second triple of loads starts at PC 28, immediately after
-    /// dropping sel_logic_tables' result. j indexes the trace, not the PC.
-    pub open spec fn extra_entry(self,fs:Seq<Function>,parent:usize,extra:usize,j:int) -> bool {
-        let d = self.points[0].callers.len();
-        let c = fs[parent as int].code@;
-        &&& parent < fs.len() && c.len() > 31 && 0 <= j && j+4 <= self.ready.len()
-        &&& self.points[j].callers.len() == d && self.points[j].active.vm.frame.pc == 28
-        &&& c[28].kind == Kind::Local(Local::Get(25))
-        &&& c[29].kind == Kind::Local(Local::Get(26))
-        &&& c[30].kind == Kind::Local(Local::Get(27)) && c[31].kind == Kind::Call(extra)
-        &&& self.points.last().callers.len() == d+1
-        &&& forall |k:usize| k < 3 ==> {
-            &&& self.live_slot(fs,0,j,d,(25+k) as usize)
-            &&& #[trigger] self.live_slot(fs,j+4,self.ready.len() as int,(d+1) as nat,k)
+    /// The first d suspended frames survive any number of nested calls
+    /// as long as the trace has not returned from their callee.
+    #[verifier::spinoff_prover]
+    proof fn suspended(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,start:int,end:int,d:nat,i:int)
+        requires self.column_edges(fs,bytes,t), self.live_slot(fs,start,end,d,0),
+            self.points[start].callers.len() == d, self.points[start].active.slots.len() > 0,
+            start <= i <= end,
+        ensures d <= self.points[i].callers.len(),
+            self.points[i].callers.take(d as int) == self.points[start].callers,
+        decreases i-start,
+    {
+        let original = self.points[start].callers;
+        let z = self.points[i];
+        if i == start {
+            assert(ext_equal(original.take(d as int),original));
+        } else {
+            self.suspended(fs,bytes,t,start,end,d,i-1);
+            self.saved_slot(fs,bytes,t,start,end,d,0,i);
+            let a = self.points[i-1];
+            assert(self.edge(fs,bytes,i-1));
+            assert forall |k:int| 0 <= k < d implies
+                (#[trigger] z.callers[k]) == original[k] by {
+                assert(a.callers[k] == a.callers.take(d as int)[k]);
+                if a.call(fs,z) {
+                    assert(z.callers == a.callers.push(a.active));
+                } else if a.resume(fs,z) {
+                    assert(z.callers == a.callers.drop_last());
+                } else { assert(a.callers == z.callers); }
+            }
+            assert(ext_equal(z.callers.take(d as int),original));
         }
+    }
+
+    spec fn extra_scope(self,fs:Seq<Function>,parent:usize,extra:usize,j:int) -> bool {
+        let d = self.points[0].callers.len();
+        &&& extra_code(fs,parent,extra) && 0 <= j && j+4 <= self.ready.len()
+        &&& self.points.last().callers.len() == d+1
+        &&& forall |k:usize| k < 3 ==>
+            #[trigger] self.live_slot(fs,j+4,self.ready.len() as int,(d+1) as nat,k)
+    }
+
+    /// Returning from sel_logic_tables and dropping its result must
+    /// restore the same caller and locals for the second table builder.
+    spec fn extra_entry(self,fs:Seq<Function>,parent:usize,extra:usize,j:int) -> bool {
+        &&& self.extra_scope(fs,parent,extra,j)
+        &&& self.points[j].callers == self.points[0].callers
+        &&& self.points[j].active.vm.frame.pc == 28 && self.points[j].active.id == parent
+        &&& self.points[j].active.slots == self.points[0].active.slots
     }
 
     #[verifier::spinoff_prover]
@@ -15478,7 +15511,6 @@ impl RowTrace {
         let at = self.points[j+3];
         let child = self.points[j+4];
         assert(self.live_slot(fs,j+4,self.ready.len() as int,(d+1) as nat,k));
-        self.saved_slot(fs,bytes,t,0,j,d,(25+k) as usize,j);
         assert(a.active.id == parent);
         self.read_table(fs,bytes,t,j,25);
         self.read_table(fs,bytes,t,j+1,26);
@@ -15660,6 +15692,75 @@ impl RowTrace {
         &&& forall |i:int| lo <= i < hi ==> (#[trigger] self.column_edge(fs,i)).destination(t) < 0
     }
 
+    /// Straight instructions advance in this frame. Only push (op 16)
+    /// can append to one of the tracked tables.
+    #[verifier::spinoff_prover]
+    proof fn ordinary(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.column_edges(fs,bytes,t), 0 <= i < self.ready.len(), ({
+            let k = self.points[i].active.kind(fs);
+            match k {
+                Kind::Local(_) | Kind::Loop => true,
+                Kind::Op(n) => n != 16,
+                _ => false,
+            }
+        }),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[i+1];
+            &&& a.moved(fs,bytes,b,self.ready[i])
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
+            &&& self.column_edge(fs,i).destination(t) < 0
+        }),
+    {
+        let a = self.points[i];
+        let b = self.points[i+1];
+        assert(self.edge(fs,bytes,i));
+        assert(a.moved(fs,bytes,b,self.ready[i]));
+        match a.active.kind(fs) {
+            Kind::Local(_) | Kind::Loop | Kind::Op(_) => {},
+            _ => {},
+        }
+    }
+
+    /// Check the actual guard/exit or increment/back-edge interval.
+    #[verifier::spinoff_prover]
+    proof fn quiet_counter(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        head:int,tail:int,k:usize,limit:u64,i:int,inc:bool,exit:bool)
+        requires self.column_edges(fs,bytes,t), counted_loop(fs,id,head,tail,k,limit),
+            0 <= i && i+5 <= self.ready.len(), self.points[i].active.id == id,
+            self.points[i].active.vm.frame.pc == (if inc {tail} else {head}),
+            exit ==> !inc && i+6 <= self.ready.len()
+                && self.guard_at(i).steps(fs,id,self.points[i],self.points[i+6])
+                && self.points[i+6].active.vm.frame.pc == tail+5,
+        ensures self.private_steps(fs,t,i,if exit {i+6} else {i+5}),
+    {
+        self.ordinary(fs,bytes,t,i);
+        self.ordinary(fs,bytes,t,i+1);
+        self.ordinary(fs,bytes,t,i+2);
+        self.ordinary(fs,bytes,t,i+3);
+        let a = self.points[i+4].active;
+        if inc {
+            assert(a.kind(fs) == Kind::End(Some(head as usize)));
+        } else {
+            assert(a.kind(fs) == Kind::If((head+7) as usize));
+        }
+        if exit {
+            let v = self.guard_at(i).at;
+            assert(v[4] == a.vm && v[5] == self.points[i+5].active.vm);
+            assert(v[4].stack.last().value != 0);
+            assert(self.edge(fs,bytes,i+4));
+            assert(self.points[i+4].moved(fs,bytes,self.points[i+5],self.ready[i+4]));
+            assert(self.points[i+5].active.vm.frame.pc == head+5);
+            assert(self.points[i+5].active.kind(fs) == Kind::Break((tail+5) as usize));
+        }
+        assert forall |j:int| i <= j < (if exit {i+6} else {i+5}) implies
+            (#[trigger] self.column_edge(fs,j)).destination(t) < 0 by {
+            if j == i {} else if j == i+1 {} else if j == i+2 {} else if j == i+3 {}
+            else if j == i+4 {} else { assert(j == i+5); }
+        }
+    }
+
     proof fn through_private(self,fs:Seq<Function>,t:u64,lo:int,hi:int,m:nat)
         requires self.routed(fs,t,lo,m), self.private_steps(fs,t,lo,hi),
         ensures self.routed(fs,t,hi,m),
@@ -15761,6 +15862,10 @@ pub closed spec fn logic_code(fs:Seq<Function>,parent:usize,id:usize) -> bool {
     &&& c[23].kind == Kind::Local(Local::Get(25))
     &&& c[24].kind == Kind::Local(Local::Get(26))
     &&& c[25].kind == Kind::Local(Local::Get(27)) && c[26].kind == Kind::Call(id)
+    &&& c[27].kind == Kind::Op(22)
+    &&& f.code@.len() == 124 && f.code@[0].kind == Kind::Op(12)
+    &&& f.code@[1].kind == Kind::Local(Local::Set(8))
+    &&& f.code@[122].kind == Kind::Local(Local::Push(0)) && f.code@[123].kind == Kind::Finish
     &&& counted_loop(fs,id,2,117,3,3) && counted_loop(fs,id,29,112,4,4)
     &&& f.args == 3 && f.slots == 11
     &&& f.code@[27].kind == Kind::Local(Local::Push(0)) && f.code@[28].kind == Kind::Local(Local::Set(4))
@@ -15768,6 +15873,23 @@ pub closed spec fn logic_code(fs:Seq<Function>,parent:usize,id:usize) -> bool {
     &&& logic_write(fs,id,96,1) && logic_write(fs,id,99,1)
     &&& logic_write(fs,id,102,2) && logic_write(fs,id,107,2)
 }
+pub closed spec fn extra_code(fs:Seq<Function>,parent:usize,id:usize) -> bool {
+    let c = fs[parent as int].code@;
+    &&& parent < fs.len() && c.len() > 31
+    &&& c[28].kind == Kind::Local(Local::Get(25))
+    &&& c[29].kind == Kind::Local(Local::Get(26))
+    &&& c[30].kind == Kind::Local(Local::Get(27)) && c[31].kind == Kind::Call(id)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> extra_code(fs@,parent,id)))]
+pub fn check_extra_call(fs:&[Function],parent:usize,id:usize) -> bool {
+    if parent >= fs.len() { return false; }
+    let c = &fs[parent].code;
+    c.len() > 31 && matches!(c[28].kind,Kind::Local(Local::Get(25)))
+        && matches!(c[29].kind,Kind::Local(Local::Get(26)))
+        && matches!(c[30].kind,Kind::Local(Local::Get(27)))
+        && matches!(c[31].kind,Kind::Call(i) if i == id)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
@@ -15795,6 +15917,10 @@ pub fn check_logic_code(fs:&[Function],parent:usize,id:usize) -> bool {
     c.len() > 27 && matches!(c[23].kind,Kind::Local(Get(25)))
         && matches!(c[24].kind,Kind::Local(Get(26))) && matches!(c[25].kind,Kind::Local(Get(27)))
         && matches!(c[26].kind,Kind::Call(i) if i == id) && f.args == 3 && f.slots == 11
+        && matches!(c[27].kind,Kind::Op(22))
+        && f.code.len() == 124 && matches!(f.code[0].kind,Kind::Op(12))
+        && matches!(f.code[1].kind,Kind::Local(Set(8)))
+        && matches!(f.code[122].kind,Kind::Local(Push(0))) && matches!(f.code[123].kind,Kind::Finish)
         && matches!(f.code[27].kind,Kind::Local(Push(0))) && matches!(f.code[28].kind,Kind::Local(Set(4)))
         && check_logic_write(fs,id,90,0) && check_logic_write(fs,id,93,0)
         && check_logic_write(fs,id,96,1) && check_logic_write(fs,id,99,1)
@@ -15999,8 +16125,7 @@ impl LogicTrace {
         let p = l.tails[j];
         &&& l.heads[j]+5 <= p-22
         &&& r.logic_at(self.id,p-22,90)
-        &&& r.private_steps(fs,t,l.heads[j],p-22)
-        &&& r.private_steps(fs,t,p,l.heads[j+1])
+        &&& r.private_steps(fs,t,l.heads[j]+5,p-22)
     }
 
     spec fn family(self,r:RowTrace,fs:Seq<Function>,t:u64,f:int) -> bool {
@@ -16009,9 +16134,9 @@ impl LogicTrace {
         let p = self.outer.tails[f];
         &&& l.steps(r,fs,self.id,29,112,4)
         &&& h+5 <= l.first()-2 && r.logic_at(self.id,l.first()-2,27)
-        &&& r.private_steps(fs,t,h,l.first())
+        &&& r.private_steps(fs,t,h+5,l.first())
         &&& forall |j:int| 0 <= j < l.tails.len() ==> #[trigger] self.pair(r,fs,t,f,j)
-        &&& l.last()+6 == p && r.private_steps(fs,t,l.last(),self.outer.heads[f+1])
+        &&& l.last()+6 == p
     }
 
     spec fn steps(self,r:RowTrace,fs:Seq<Function>,t:u64,parent:usize,end:int) -> bool {
@@ -16020,8 +16145,7 @@ impl LogicTrace {
         &&& self.outer.steps(r,fs,self.id,2,117,3) && self.outer.first() == 6
         &&& self.inner.len() == self.outer.tails.len()
         &&& forall |f:int| 0 <= f < self.inner.len() ==> #[trigger] self.family(r,fs,t,f)
-        &&& r.private_steps(fs,t,0,6) && r.private_steps(fs,t,self.outer.last(),end)
-        &&& r.live_slot(fs,4,6,d,3)
+        &&& end == self.outer.last()+13 && end <= r.ready.len()
         &&& forall |k:usize| k < 3 ==> #[trigger] r.live_slot(fs,4,self.outer.last(),d,k)
     }
 
@@ -16036,6 +16160,9 @@ impl LogicTrace {
     proof fn entry(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,end:int)
         requires self.bound(r,fs,bytes,t,parent,end),
         ensures r.points[4].callers.len() == r.points[0].callers.len()+1,
+            r.points[4].callers == r.points[0].callers.push(r.points[3].active),
+            r.points[3].active.id == parent, r.points[3].active.vm.frame.pc == 26,
+            r.points[3].active.slots == r.points[0].active.slots,
             r.points[4].active.slots.len() == 11,
             r.points[6].active.slots[3].value == 0, r.routed(fs,t,6,0),
             r.points[4].active.slots[0].value == t, r.points[4].active.slots[1].value == t+1,
@@ -16056,7 +16183,14 @@ impl LogicTrace {
         assert(b.active.id == self.id && b.active.vm.frame.base == s.len());
         assert(b.active.slots[0] == l[25] && b.active.slots[1] == l[26] && b.active.slots[2] == l[27]);
         assert(b.active.slots[3].value == 0);
-        r.saved_slot(fs,bytes,t,4,6,b.callers.len(),3,6);
+        r.ordinary(fs,bytes,t,4);
+        assert(r.points[5].active.kind(fs) == Kind::Local(Local::Set(8)));
+        r.ordinary(fs,bytes,t,5);
+        assert(r.points[6].active.slots == b.active.slots.update(8,r.points[5].active.vm.stack.last()));
+        assert forall |i:int| 0 <= i < 6 implies (#[trigger] r.column_edge(fs,i)).destination(t) < 0 by {
+            if i == 0 {} else if i == 1 {} else if i == 2 {} else if i == 3 {}
+            else if i == 4 {} else { assert(i == 5); }
+        }
         assert(r.routed(fs,t,0,0));
         r.through_private(fs,t,0,6,0);
     }
@@ -16095,7 +16229,11 @@ impl LogicTrace {
             assert(self.outer.visit(r,fs,self.id,2,117,3,f));
             self.outer.ordered(r,fs,self.id,2,117,3,f+1);
             assert(p < l.last() && l.last() < self.outer.last());
-            r.through_private(fs,t,l.heads[j],p-22,6*n);
+            let h = l.heads[j];
+            r.quiet_counter(fs,bytes,t,self.id,29,112,4,4,h,false,false);
+            r.through_private(fs,t,h,h+5,6*n);
+            r.through_private(fs,t,h+5,p-22,6*n);
+            r.quiet_counter(fs,bytes,t,self.id,29,112,4,4,p,true,false);
             self.triple(r,fs,bytes,t,parent,end,p-22);
             r.six_writes(fs,bytes,t,parent,self.id,p-22,n);
             r.through_private(fs,t,p,l.heads[k as int],6*n+6);
@@ -16117,30 +16255,90 @@ impl LogicTrace {
             let l = self.inner[f];
             r.reset_pair(fs,bytes,t,parent,self.id,l.first()-2);
             l.count(r,fs,bytes,t,self.id,29,112,4,4);
-            r.through_private(fs,t,self.outer.heads[f],l.first(),(24*f) as nat);
+            assert(self.outer.visit(r,fs,self.id,2,117,3,f));
+            let h = self.outer.heads[f];
+            let p = self.outer.tails[f];
+            r.quiet_counter(fs,bytes,t,self.id,2,117,3,3,h,false,false);
+            r.through_private(fs,t,h,h+5,(24*f) as nat);
+            r.through_private(fs,t,h+5,l.first(),(24*f) as nat);
             self.pairs(r,fs,bytes,t,parent,end,f,4);
             assert(l.heads[4] == l.last());
-            r.through_private(fs,t,l.last(),self.outer.heads[k as int],24*k);
+            r.quiet_counter(fs,bytes,t,self.id,29,112,4,4,l.last(),false,true);
+            r.through_private(fs,t,l.last(),p,24*k);
+            r.quiet_counter(fs,bytes,t,self.id,2,117,3,3,p,true,false);
+            r.through_private(fs,t,p,self.outer.heads[k as int],24*k);
+        }
+    }
+
+    /// Return the zero word from the closing loop and resume the
+    /// suspended parent. PC 27 consumes just that result.
+    #[verifier::spinoff_prover]
+    proof fn restore(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,end:int)
+        requires self.bound(r,fs,bytes,t,parent,end),
+        ensures ({
+            let a = r.points[0];
+            let b = r.points[end-4];
+            &&& b.active.id == parent && b.active.vm.frame.pc == 28
+            &&& b.callers == a.callers && b.active.slots == a.active.slots
+            &&& r.private_steps(fs,t,self.outer.last()+6,end-4)
+        }),
+    {
+        self.entry(r,fs,bytes,t,parent,end);
+        let h = self.outer.last();
+        let d = r.points[4].callers.len();
+        let p = r.points[3].active;
+        let a = r.points[h+6];
+        let b = r.points[h+7];
+        let c = r.points[h+8];
+        let z = r.points[h+9];
+        assert(r.live_slot(fs,4,h,d,0));
+        r.suspended(fs,bytes,t,4,h,d,h);
+        assert(r.points[h].callers.len() == d);
+        assert(ext_equal(r.points[h].callers.take(d as int),r.points[h].callers));
+        assert(a.callers == r.points[4].callers);
+        assert(a.active.kind(fs) == Kind::Local(Local::Push(0)));
+        r.ordinary(fs,bytes,t,h+6);
+        assert(b.active.vm.stack == a.active.vm.stack.push(arg(0)));
+        assert(b.active.kind(fs) == Kind::Finish);
+        assert(r.edge(fs,bytes,h+7));
+        assert(b.resume(fs,c));
+        assert(b.callers.last() == p && b.callers.drop_last() == r.points[0].callers);
+        assert(c.active.id == parent && c.active.vm.frame.pc == 27);
+        assert(c.active.vm.stack == b.active.vm.stack);
+        assert(c.active.kind(fs) == Kind::Op(22));
+        r.ordinary(fs,bytes,t,h+8);
+        crate::audit_rules::drop_row();
+        let s = a.active.vm.stack;
+        assert(ext_equal(c.active.vm.stack.take(s.len() as int),s));
+        assert(z.active.vm.stack == s);
+        assert forall |j:int| h+6 <= j < h+9 implies (#[trigger] r.column_edge(fs,j)).destination(t) < 0 by {
+            if j == h+6 {} else if j == h+7 {} else { assert(j == h+8); }
         }
     }
 
     #[verifier::spinoff_prover]
     proof fn complete(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,end:int)
         requires self.bound(r,fs,bytes,t,parent,end),
-        ensures r.routed(fs,t,end,72), self.inner.len() == 3,
+        ensures r.routed(fs,t,end-4,72), self.inner.len() == 3,
+            r.points[end-4].active.id == parent, r.points[end-4].active.vm.frame.pc == 28,
+            r.points[end-4].active.slots == r.points[0].active.slots,
+            r.points[end-4].callers == r.points[0].callers,
     {
         self.entry(r,fs,bytes,t,parent,end);
         self.outer.count(r,fs,bytes,t,self.id,2,117,3,3);
         self.families(r,fs,bytes,t,parent,end,3);
         assert(self.outer.heads[3] == self.outer.last());
-        r.through_private(fs,t,self.outer.last(),end,72);
+        let h = self.outer.last();
+        self.restore(r,fs,bytes,t,parent,end);
+        r.quiet_counter(fs,bytes,t,self.id,2,117,3,3,h,false,true);
+        r.through_private(fs,t,h,h+6,72);
+        r.through_private(fs,t,h+6,end-4,72);
     }
 }
 
 /// Trace indices, with no fixed number of successful visits. Each pair
 /// identifies the first instruction of the guard and the two loads at 48.
 pub struct BorrowTrace {
-    pub parent_reads: int,
     pub logic: LogicTrace,
     pub padding: int,
     pub heads: Seq<int>,
@@ -16159,25 +16357,24 @@ impl BorrowTrace {
         &&& r.visits(id,p,48,d) && r.visits(id,p+3,51,d)
         &&& r.live_slot(fs,h+5,p+3,d,3)
         &&& r.tail_at(p+3).steps(fs,id,r.points[p+3],r.points[next])
-        &&& r.private_steps(fs,t,h,p) && r.private_steps(fs,t,p+3,next)
+        &&& r.private_steps(fs,t,h+5,p)
     }
 
     pub closed spec fn steps(self,r:RowTrace,fs:Seq<Function>,t:u64,parent:usize,id:usize) -> bool {
-        let j = self.parent_reads;
+        let j = self.parent_reads();
         let start = j+4;
         let d = r.points[start].callers.len();
         let p = self.padding;
         let end = self.heads.last();
-        &&& borrow_code(fs,id) && r.extra_entry(fs,parent,id,j)
+        &&& borrow_code(fs,id) && r.extra_scope(fs,parent,id,j)
         &&& self.logic.steps(r,fs,t,parent,start)
-        &&& r.visits(id,start,0,d) && r.visits(id,p,19,d)
+        &&& r.visits(id,p,19,d)
         &&& r.private_steps(fs,t,start+3,p)
         &&& self.heads.len() == self.loads.len()+1 && self.heads[0] == p+3
         &&& r.live_slot(fs,start,p+3,d,3)
         &&& forall |i:int| 0 <= i < self.loads.len() ==> #[trigger] self.visit(r,fs,t,id,d,i)
         &&& r.visits(id,end,22,d) && end+6 == r.ready.len()
         &&& r.guard_at(end).steps(fs,id,r.points[end],r.points.last())
-        &&& r.private_steps(fs,t,end,end+6)
     }
 }
 
@@ -16209,12 +16406,42 @@ impl BorrowTrace {
         &&& r.points.last().active.vm.frame.pc == 56
     }
 
+    /// PC 122 loads zero, PC 123 returns, then the parent's drop is
+    /// followed by its three reads. Indexing starts at the last guard.
+    spec fn parent_reads(self) -> int { self.logic.outer.last()+9 }
+
+    #[verifier::spinoff_prover]
+    proof fn connect(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize)
+        requires self.bound(r,fs,bytes,t,parent,id),
+        ensures r.extra_entry(fs,parent,id,self.parent_reads()),
+            r.routed(fs,t,self.parent_reads()+4,72),
+            r.visits(id,self.parent_reads()+4,0,r.points[self.parent_reads()+4].callers.len()),
+    {
+        let j = self.parent_reads();
+        let start = j+4;
+        let a = r.points[j];
+        let b = r.points[start];
+        self.logic.complete(r,fs,bytes,t,parent,start);
+        assert(r.extra_entry(fs,parent,id,j));
+        r.read_table(fs,bytes,t,j,25);
+        r.read_table(fs,bytes,t,j+1,26);
+        r.read_table(fs,bytes,t,j+2,27);
+        assert(r.points[j+3].active.kind(fs) == Kind::Call(id));
+        assert(r.edge(fs,bytes,j+3));
+        assert(r.points[j+3].call(fs,b));
+        assert(b.active.id == id && b.active.vm.frame.base == a.active.vm.stack.len());
+        assert forall |i:int| j <= i < start implies (#[trigger] r.column_edge(fs,i)).destination(t) < 0 by {
+            if i == j {} else if i == j+1 {} else if i == j+2 {} else { assert(i == j+3); }
+        }
+        r.through_private(fs,t,j,start,72);
+    }
+
     #[verifier::spinoff_prover]
     proof fn initial(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize)
         requires self.bound(r,fs,bytes,t,parent,id),
         ensures r.routed(fs,t,self.heads[0],74), r.points[self.heads[0]].active.slots[3].value == 0,
     {
-        let j = self.parent_reads;
+        let j = self.parent_reads();
         let a = j+4;
         let p = self.padding;
         let d = r.points[a].callers.len();
@@ -16224,7 +16451,7 @@ impl BorrowTrace {
             assert(self.visit(r,fs,t,id,d,0));
         }
         assert(r.visits(id,p+3,22,d));
-        self.logic.complete(r,fs,bytes,t,parent,a);
+        self.connect(r,fs,bytes,t,parent,id);
         r.extra_slot(fs,bytes,t,parent,id,j,a,1);
         r.site(fs,bytes,t,id,a,0,d,1);
         r.through_private(fs,t,a,a+2,72);
@@ -16241,7 +16468,7 @@ impl BorrowTrace {
     proof fn prefix(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize,k:nat)
         requires self.bound(r,fs,bytes,t,parent,id), k <= self.loads.len(),
         ensures r.routed(fs,t,self.heads[k as int],74+k),
-            self.parent_reads+4 <= self.heads[k as int],
+            self.parent_reads()+4 <= self.heads[k as int],
             r.points[self.heads[k as int]].active.slots[3].value == k, k <= 8,
         decreases k,
     {
@@ -16250,7 +16477,7 @@ impl BorrowTrace {
         } else {
             let i = k-1;
             self.prefix(r,fs,bytes,t,parent,id,i as nat);
-            let j = self.parent_reads;
+            let j = self.parent_reads();
             let d = r.points[j+4].callers.len();
             assert(self.visit(r,fs,t,id,d,i));
             let h = self.heads[i];
@@ -16262,9 +16489,13 @@ impl BorrowTrace {
             r.saved_slot(fs,bytes,t,h+5,p+3,d,3,p+3);
             assert(r.points[p+3].active.slots[3].value == i);
             r.tail_at(p+3).increment(fs,id,22,51,3,8,r.points[p+3],r.points[next]);
+            self.connect(r,fs,bytes,t,parent,id);
             r.extra_slot(fs,bytes,t,parent,id,j,p,0);
             r.site(fs,bytes,t,id,p,48,d,0);
-            r.through_private(fs,t,h,p,(74+i) as nat);
+            r.quiet_counter(fs,bytes,t,id,22,51,3,8,h,false,false);
+            r.through_private(fs,t,h,h+5,(74+i) as nat);
+            r.through_private(fs,t,h+5,p,(74+i) as nat);
+            r.quiet_counter(fs,bytes,t,id,22,51,3,8,p+3,true,false);
             r.through_private(fs,t,p,p+2,(74+i) as nat);
             r.publish(fs,t,p+2,(74+i) as nat);
             r.through_private(fs,t,p+3,next,74+k);
@@ -16274,13 +16505,16 @@ impl BorrowTrace {
     #[verifier::spinoff_prover]
     proof fn complete(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize)
         requires self.bound(r,fs,bytes,t,parent,id),
-        ensures r.route(fs,t), self.loads.len() == 8, self.heads.len() == 9,
+        ensures r.extra_entry(fs,parent,id,self.parent_reads()), r.route(fs,t), self.loads.len() == 8, self.heads.len() == 9,
     {
         let end = self.heads.last();
+        self.connect(r,fs,bytes,t,parent,id);
         self.prefix(r,fs,bytes,t,parent,id,self.loads.len());
         assert(end == self.heads[self.loads.len() as int]);
         r.guard_at(end).test(fs,id,22,51,3,8,r.points[end],r.points.last());
         assert(self.loads.len() == 8);
+        assert(r.points[end+6] == r.points.last());
+        r.quiet_counter(fs,bytes,t,id,22,51,3,8,end,false,true);
         r.through_private(fs,t,end,end+6,82);
     }
 }
@@ -16329,7 +16563,7 @@ impl ColumnCall {
         let b = choose |b:BorrowTrace| #[trigger] b.steps(run,fs,t,parent,extra);
         assert(b.bound(run,fs,bytes,t,parent,extra));
         b.complete(run,fs,bytes,t,parent,extra);
-        let j = b.parent_reads;
+        let j = b.parent_reads();
         run.arguments(fs,bytes,t,parent,extra,j,0);
         run.arguments(fs,bytes,t,parent,extra,j,1);
         run.arguments(fs,bytes,t,parent,extra,j,2);
