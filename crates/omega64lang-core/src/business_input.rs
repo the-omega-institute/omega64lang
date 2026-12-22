@@ -1034,7 +1034,7 @@ verus! {
 // The VM records one-based physical lines even though references count only
 // statements. Blank and comment lines advance just the physical counter.
 #[verifier::opaque]
-spec fn lines(s: Seq<u8>, cells: Seq<u64>, p: int, i: int, line: int) -> bool
+pub(crate) closed spec fn lines(s: Seq<u8>, cells: Seq<u64>, p: int, i: int, line: int) -> bool
     decreases s.len() - p,
 {
     if p >= s.len() { p == s.len() && 11*i == cells.len() }
@@ -1047,6 +1047,24 @@ spec fn lines(s: Seq<u8>, cells: Seq<u64>, p: int, i: int, line: int) -> bool
         &&& skip || (0 <= 11*i && 11*i+10 < cells.len() && cells[11*i+10] == line+1)
         &&& lines(s, cells, next, if skip { i } else { i+1 }, line+1)
     }
+}
+
+// Expose one physical source line to the VM dispatch proof. Keep the
+// recursive definition and byte grammar here with the independent reader.
+pub(crate) proof fn advance_line(s:Seq<u8>,cells:Seq<u64>,p:int,i:int,line:int)
+    requires lines(s,cells,p,i,line),
+    ensures if p >= s.len() { p == s.len() && 11*i == cells.len() }
+    else {
+        let lf = stop(s,p,s.len() as int,Scan::Line);
+        let next = if lf < s.len() { lf+1 } else { lf };
+        let end = stop(s,p,lf,Scan::Content);
+        let skip = stop(s,p,end,Scan::Blank) == end;
+        &&& p < next <= s.len()
+        &&& !skip ==> 0 <= 11*i && 11*i+10 < cells.len() && cells[11*i+10] == line+1
+        &&& lines(s,cells,next,if skip {i} else {i+1},line+1)
+    },
+{
+    reveal(lines);
 }
 
 pub open spec fn packed_row(
@@ -1072,6 +1090,12 @@ pub closed spec fn bound_rows(
     &&& forall |i:int| 0 <= i < nodes.len() ==>
         #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])
 }
+
+pub(crate) proof fn bound_lines(s:Seq<u8>, cells:Seq<u64>, nodes:Seq<RawNode>,
+    obs:Seq<Observation>, views:Seq<crate::Layout>)
+    requires bound_rows(s,cells,nodes,obs,views),
+    ensures s.len() <= 524288, lines(s,cells,0,0,0),
+{}
 
 pub proof fn bound_row(
     s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
