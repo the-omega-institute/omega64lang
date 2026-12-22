@@ -26765,6 +26765,147 @@ impl OrderedScan {
     }
 }
 
+impl OrderedScan {
+    // One hit emits two rows, of which just one is a step. A miss
+    // emits only the test. Breaking after a hit saves two ticks while
+    // exhausting the rules costs two extra ticks, once, at the end.
+    pub open spec fn cost(rows:int,steps:int,parts:int,halt:bool) -> int {
+        171*rows - 45*steps + 167*parts + if halt {4int} else {0int}
+    }
+
+    pub closed spec fn after(self,n:nat) -> RowPoint {
+        if n == 0 {self.at(0)} else {self.parts[n-1].end()}
+    }
+
+    pub closed spec fn index(self,n:nat) -> Seq<u64>
+        decreases n,
+    {
+        if n == 0 {Seq::empty()} else {self.index((n-1) as nat)+self.parts[n-1].row()}
+    }
+
+    spec fn initial(self) -> bool {
+        let a = self.at(0);
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        &&& Self::ready(a) && l[8].value == 0 && l[9].value == 0
+        &&& h.words()[l[7].value as int]@.len() == 0 && h.words()[l[23].value as int]@.len() == 0
+    }
+
+    // Bind the scan to the source supplied at main, including the
+    // initial state and every rule, before assigning a part number.
+    #[verifier::spinoff_prover]
+    proof fn ordered_chain_start(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+            start.main_ordered_steps(fs,bytes,main,names,dict,self.heads[0].at[0]),
+            token_bytes(&start.points[0].heaps.last(),1,s),
+            self.heads[0].ordered_initial_steps(fs,bytes,id,r),
+            self.heads[0].rule_list_edges(fs,bytes,id,s,list),
+        ensures self.initial(), ({
+            let a = self.at(0);
+            let p = line_limit(s,0)+1;
+            let w = a.heaps.last().words()[a.active.slots[6].value as int]@;
+            &&& p < s.len() && number_outcome(s.subrange(0,ordered_initial_size(s)),0,10,Ok(a.active.slots[5].value))
+            &&& 0 < list.rows.len() <= 4096 && w.len() == 2*list.rows.len()
+            &&& forall |i:int| 0 <= i < list.rows.len() ==> #[trigger] rule_list_item(s,p,w,i)
+            &&& a.active.vm.fuel + 191+r.ticks(s)+list.total(s,p,list.rows.len())+48
+                == start.points[0].active.vm.fuel
+        }),
+    {
+        let u = self.heads[0];
+        reveal(OrderedScan::observed);
+        assert(self.observed(fs,bytes,id,0));
+        start.main_ordered_input(fs,bytes,main,names,id,render,dict,u.at[0],s);
+        u.ordered_initial_value(fs,bytes,id,s,r);
+        u.rule_list_table(fs,bytes,main,names,id,render,s,list);
+        let t = u.at[38].heaps.last().words().len() as int;
+        assert(0 < t);
+        assert(rule_list_item(s,line_limit(s,0)+1,self.at(0).heaps.last().words()[t]@,0));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_chain_charge(self,i:int)
+        requires 0 <= i < self.parts.len(),self.effect(i),
+        ensures ({
+            let a = self.at(i);
+            let b = self.parts[i].end();
+            let n = b.active.slots[8].value-a.active.slots[8].value;
+            let k = b.active.slots[9].value-a.active.slots[9].value;
+            &&& b.active.vm.fuel+Self::cost(n,k,1,i+1 == self.parts.len()) == a.active.vm.fuel
+        }),
+    {
+        let p = self.parts[i];
+        let a = self.at(i);
+        let b = p.end();
+        let m = b.active.slots;
+        let l = a.active.slots;
+        let n = p.run.sweeps.len();
+        let k = if p.stopped() {n-1} else {n as int};
+        assert(m[9].value == l[9].value+k);
+        assert(m[8].value == l[8].value+k+p.run.trials(n));
+    }
+}
+
+impl OrderedScan {
+    spec fn prefix(self,n:nat) -> bool {
+        let a = self.at(0);
+        let b = self.after(n);
+        let l = a.active.slots;
+        let m = b.active.slots;
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let last = n == self.parts.len();
+        &&& !last ==> b == self.at(n as int) && Self::ready(b) && m[9].value == 128*n
+        &&& last ==> 128*(n-1) <= m[9].value < 128*n
+        &&& m.len() == 24 && m[6] == l[6] && m[7] == l[7] && m[23] == l[23]
+        &&& z.words()[l[6].value as int] == h.words()[l[6].value as int]
+        &&& z.words()[l[7].value as int]@ == self.index(n)
+        &&& z.words()[l[23].value as int]@.len() == n
+        &&& 2*m[9].value+(if last {1int} else {0int}) <= m[8].value <= 4096
+        &&& b.active.vm.fuel+Self::cost(m[8].value as int,m[9].value as int,n as int,last)
+            == a.active.vm.fuel
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_chain_advance(self,n:nat)
+        requires self.initial(), n < self.parts.len(), self.prefix(n), self.effect(n as int),
+        ensures self.prefix(n+1),
+    {
+        self.ordered_chain_charge(n as int);
+        let p = self.parts[n as int];
+        let a = self.after(n);
+        let b = self.after(n+1);
+        let d = a.active.slots[7].value as int;
+        let t = a.active.slots[23].value as int;
+        assert(b == p.end());
+        assert(b.heaps.last().words()[d]@ == self.index(n)+p.row());
+        assert(b.heaps.last().words()[t]@.len() == n+1);
+        if n+1 < self.parts.len() {
+            assert(b == self.at(n+1int) && Self::ready(b));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_chain_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,n:nat)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+            self.initial(), n <= self.parts.len(),
+        ensures self.prefix(n),
+        decreases n,
+    {
+        if n == 0 {
+            let a = self.at(0);
+            let d = a.active.slots[7].value as int;
+            assert(ext_equal(a.heaps.last().words()[d]@,self.index(0)));
+        } else {
+            let i = (n-1) as nat;
+            self.ordered_chain_prefix(fs,bytes,main,names,id,render,i);
+            self.ordered_chain_one(fs,bytes,main,names,id,render,i as int);
+            self.ordered_chain_advance(i);
+        }
+    }
+}
+
 /// The success path from the first instruction of a segment dispatch
 /// through the render call. Index 7 is the actual parts[part] lookup.
 impl RowTrace {
