@@ -3632,6 +3632,62 @@ mod call_regressions {
             let text = |w:Word| String::from_utf8(vm.bytes(w.value).unwrap()).unwrap();
             (status,before,text(spec),text(proof),text(nodes))
         };
+        use omega64lang_core::front_guard::{check_render_rows,check_cursor};
+        let parse = front_id(&fs,"fn parse ");
+        let render = front_id(&fs,"fn render ");
+        let site = fs[render].code.iter().position(|c| matches!(c.kind,Kind::Call(id) if id == parent)).unwrap();
+        assert!(check_render_rows(&fs,parse,render,parent,site));
+        assert!(!check_render_rows(&fs,parse,render,parent,usize::MAX));
+        for (id,i) in [(parse,fs[parse].code.len()-2),(render,3),(render,site-5)] {
+            let old = fs[id].code[i].kind;
+            fs[id].code[i].kind = Kind::Local(Local::Get(1));
+            assert!(!check_render_rows(&fs,parse,render,parent,site));
+            fs[id].code[i].kind = old;
+        }
+        let advance = fs[parent].code.iter().position(|c| matches!(c.kind,Kind::Local(Local::Set(6)))).unwrap()-3;
+        assert!(check_cursor(&fs,parent,advance));
+        assert!(!check_cursor(&fs,parent,usize::MAX));
+        for i in advance..advance+9 {
+            let old = fs[parent].code[i].kind;
+            fs[parent].code[i].kind = Kind::Local(Local::Get(35));
+            assert!(!check_cursor(&fs,parent,advance));
+            fs[parent].code[i].kind = old;
+        }
+
+        // The four remainders agree. Skipping a row silently pairs the
+        // second name with the third witness despite an unchanged table.
+        let data = "mod 8 8 0\nmod 16 8 0\nmod 24 8 0\nmod 32 8 0";
+        let (ok,base,spec,_,nodes) = run(&fs,data);
+        ok.unwrap();
+        assert_eq!((base.len(),spec.lines().count(),nodes.lines().count()),(44,8,4));
+        for (i,row) in base.chunks_exact(11).enumerate() {
+            let n = i as u64+1;
+            assert_eq!((row[0],row[5],row[6],row[8],row[10]),(31,8*n,8,0,n));
+        }
+        let goals = |s:&str| s.lines().filter(|l| l.contains("_witness: "))
+            .map(|l| l.split_once(" > ").unwrap().1.to_owned()).collect::<Vec<_>>();
+        let orig = goals(&spec);
+        assert_ne!(orig[1],orig[2]);
+        fs[parent].code[advance+5].kind = Kind::Local(Local::Push(22));
+        assert!(!check_cursor(&fs,parent,advance));
+        let (ok,wrong,short,_,bad) = run(&fs,data);
+        ok.unwrap();
+        assert_eq!(base,wrong);
+        assert_eq!((short.lines().count(),bad.lines().count()),(4,2));
+        assert!(short.contains("theorem row1op31ref0x16y8z0_witness: "));
+        assert_eq!(goals(&short),[orig[0].clone(),orig[2].clone()]);
+        fs[parent].code[advance+5].kind = Kind::Local(Local::Push(11));
+
+        // Conversely, holding the name index fixed preserves all four witnesses.
+        fs[parent].code[advance+1].kind = Kind::Local(Local::Push(0));
+        assert!(!check_cursor(&fs,parent,advance));
+        let (ok,wrong,repeated,_,_) = run(&fs,data);
+        ok.unwrap();
+        assert_eq!(base,wrong);
+        assert_eq!(goals(&repeated),orig);
+        assert_eq!(repeated.matches("theorem row0op31ref0x8y8z0_witness: ").count(),4);
+        fs[parent].code[advance+1].kind = Kind::Local(Local::Push(1));
+
         for (name,op,out) in [("quot",11,7),("rem",12,8),("div",30,8),("mod",31,0)] {
             let (ok,a,spec,proof,nodes) = run(&fs,&format!("div 128 2 0\n{name} $0 8 0"));
             ok.unwrap();

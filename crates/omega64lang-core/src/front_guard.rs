@@ -11909,6 +11909,8 @@ impl ColumnCall {
             let l = self.next.active.slots;
             &&& l[20].value == n && l[23].value == n+1 && l[24].value == n+2
             &&& l[25].value == n+3 && l[26].value == n+4 && l[27].value == n+5
+            &&& l[0] == self.buffers.start.active.slots[0] && l[5] == self.buffers.start.active.slots[5]
+            &&& l[6] == self.buffers.start.active.slots[6]
             &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == a.words()[j]
             &&& forall |j:int| n <= j < n+3 ==> (#[trigger] z.words()[j])@.len() == 0
         }),
@@ -11944,6 +11946,7 @@ impl ColumnCall {
             let n = a.heaps.last().words().len() as int;
             &&& 0 < n && l[20].value == n && l[23].value == n+1 && l[24].value == n+2
             &&& t == n+3 && u == n+4 && v == n+5
+            &&& l[0] == a.active.slots[0] && l[5] == a.active.slots[5] && l[6] == a.active.slots[6]
             &&& forall |j:int| 0 <= j < n ==> #[trigger] h.words()[j] == a.heaps.last().words()[j]
             &&& forall |j:int| n <= j < n+3 ==> (#[trigger] h.words()[j])@.len() == 0
             &&& b.callers == a.callers && b.active.id == parent && b.active.vm.frame.pc == 23
@@ -13394,6 +13397,9 @@ impl ColumnCall {
             let keys = sum_keys(a,b,c,n);
             let t = l[25].value;
             &&& self.clock_tables(tail)
+            &&& l[0] == self.buffers.start.active.slots[0]
+            &&& l[5] == self.buffers.start.active.slots[5] && l[6] == self.buffers.start.active.slots[6]
+            &&& retains(&self.buffers.start.heaps.last(),&z,0,self.buffers.start.heaps.last().words().len())
             &&& cat_ready(&z,l[23].value,t,keys)
             &&& cat_words(&z,t,keys,n) == sum_text(a,b,c,2*n)
             &&& tail.exit().callers == tail.start().callers && tail.exit().active.kind(fs) == Kind::Finish
@@ -13418,6 +13424,10 @@ impl ColumnCall {
         }
         tail.finish(fs,extra);
         keep_built(h,x,z,t);
+        let first = self.buffers.start.heaps.last();
+        assert forall |i:int| 0 <= i < first.words().len() implies #[trigger] z.words()[i] == first.words()[i] by {
+            assert(z.words()[i] == h.words()[i]);
+        }
         pair_text(z,t,a,b,c,n,n);
         self.readers(fs,parent,id,bytes,z,sum_keys(a,b,c,n));
     }
@@ -15398,7 +15408,8 @@ impl RowTrace {
 
     #[verifier::spinoff_prover]
     proof fn saved_slot(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,start:int,end:int,d:nat,k:usize,i:int)
-        requires self.column_edges(fs,bytes,t) || self.table_path(fs,bytes,t),
+        requires self.column_edges(fs,bytes,t) || self.table_path(fs,bytes,t)
+                || self.kept_path(fs,bytes,t,t as nat+1),
             self.live_slot(fs,start,end,d,k),
             self.points[start].callers.len() == d, start <= i <= end,
             k < self.points[start].active.slots.len(),
@@ -15492,7 +15503,8 @@ impl RowTrace {
 
     #[verifier::spinoff_prover]
     proof fn read_table(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,k:usize)
-        requires self.column_edges(fs,bytes,t) || self.table_path(fs,bytes,t),
+        requires self.column_edges(fs,bytes,t) || self.table_path(fs,bytes,t)
+                || self.kept_path(fs,bytes,t,t as nat+1),
             0 <= i < self.ready.len(),
             self.points[i].active.kind(fs) == Kind::Local(Local::Get(k)),
         ensures ({
@@ -17701,7 +17713,11 @@ impl RowTrace {
     /// From return out of extra_tables up to the long_div call. Other
     /// buffers can grow, but no write may address a published table item.
     pub open spec fn table_path(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64) -> bool {
-        let limit = self.points[0].heaps.last().words().len();
+        self.kept_path(fs,bytes,t,self.points[0].heaps.last().words().len())
+    }
+
+    pub open spec fn kept_path(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,limit:nat) -> bool {
+        &&& limit <= self.points[0].heaps.last().words().len()
         &&& self.points.len() == self.ready.len()+1
         &&& forall |i:int| 0 <= i < self.ready.len() ==> {
             let a = self.points[i].active;
@@ -17710,22 +17726,21 @@ impl RowTrace {
         }
     }
 
-    proof fn table_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,n:nat)
-        requires self.table_path(fs,bytes,t), n <= self.ready.len(),
+    proof fn table_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,limit:nat,n:nat)
+        requires self.kept_path(fs,bytes,t,limit), n <= self.ready.len(),
             self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
         ensures ({
             let first = self.points[0].heaps.last();
             let p = self.points[n as int].heaps;
             &&& p.len() > 0 && p.last().valid()
-            &&& retains(&first,&p.last(),t,first.words().len())
+            &&& retains(&first,&p.last(),t,limit)
         }),
         decreases n,
     {
         if n > 0 {
             let i = n-1;
-            self.table_prefix(fs,bytes,t,i as nat);
+            self.table_prefix(fs,bytes,t,limit,i as nat);
             let first = self.points[0].heaps.last();
-            let limit = first.words().len();
             let a = self.points[i];
             let b = self.points[i+1];
             let h = a.heaps.last();
@@ -17811,10 +17826,11 @@ impl ColumnCall {
     #[verifier::spinoff_prover]
     pub proof fn division_output(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
         run:RowTrace,extra:usize,tail:SumSuffix,path:RowTrace,div:usize,neg:usize,
-        prefix:DivPrefix,trials:TrialLoop,end:RowPoint,p:int,op:u64,x:u64,y:u64,out:u64)
+        prefix:DivPrefix,trials:TrialLoop,end:RowPoint,parsed:ParsedColumns,p:int,op:u64,x:u64,y:u64,out:u64)
         requires self.expansion(fs,parent,id,bytes,run,extra,tail),
             div_prefix_code(fs,div), trial_loop_code(fs,div,neg),
-            dv::division_domain(op,x,y,0), path.division_scope(fs,parent,div,p,op,x,y,out),
+            parsed.selected(fs,bytes,parent,self.buffers.start,path,p), parsed.row(op,x,y,out),
+            dv::division_domain(op,x,y,0), path.division_scope(fs,parent,div,p),
             prefix.steps(fs,div,trials.start),
             (op == 11 || op == 30 || out == dv::division_remainder(op,x,y)) ==>
                 trials.steps(fs,div,end),
@@ -17829,6 +17845,9 @@ impl ColumnCall {
             let dst = l[23].value as usize;
             let z = tail.exit().heaps.last();
             &&& prefix.args(op,x,y,out) && prefix.caller.active.id == parent
+            &&& path.points[p].active.slots[6].value == parsed.advances.len()
+            &&& path.points[p].active.slots[5].value == 11*parsed.advances.len()
+            &&& h.words()[parsed.rows() as int]@ == parsed.cells()
             &&& self.clock_tables(tail)
             &&& retains(&z,&h,l[25].value,z.words().len())
             &&& trials.start.heaps == prefix.caller.heaps
@@ -17845,9 +17864,10 @@ impl ColumnCall {
     {
         self.from_expansion(fs,parent,id,bytes,run,extra,tail);
         self.sum_output(fs,parent,id,bytes,run.column_effects(fs),extra,tail,0,0,0,0);
-        path.division_arguments(fs,bytes,parent,div,self.next.active.slots,prefix,p,op,x,y,out);
         let t = self.next.active.slots[25].value;
-        path.table_prefix(fs,bytes,t,path.ready.len());
+        parsed.to_input(fs,bytes,parent,self.buffers.start,path,p,t,op,x,y,out);
+        path.division_arguments(fs,bytes,parent,div,self.next.active.slots,prefix,p,op,x,y,out);
+        path.table_prefix(fs,bytes,t,tail.exit().heaps.last().words().len(),path.ready.len());
         assert(path.points[path.ready.len() as int] == prefix.caller);
         prefix.prepare(fs,div,trials.start,op,x,y,out);
         let q = op == 11 || op == 30;
@@ -17964,7 +17984,7 @@ impl RowTrace {
 
     /// The VM trace constrains ordinary edges by stack shape. For the
     /// index addition also require its recorded scalar instruction.
-    spec fn column_add(self,fs:Seq<Function>,parent:usize,i:int) -> bool {
+    pub closed spec fn column_add(self,fs:Seq<Function>,parent:usize,i:int) -> bool {
         blank_op(fs,parent,self.points[i].active.vm,self.points[i+1].active.vm)
     }
 
@@ -18064,12 +18084,17 @@ impl RowTrace {
         let r = m[0].value as int;
         let at = m[5].value as int;
         let cells = h.words()[r]@;
-        let j = self.ready.len()-8;
-        let d = self.points[1].callers.len();
-        &&& 1 <= p && p+22 <= j && a.callers.len() == d
+        &&& self.load_site(fs,parent,p)
         &&& a.heaps.len() > 0 && 0 < r < h.words().len() && m.len() == 36
         &&& at == 11*m[6].value && at+11 <= cells.len() <= 45056
         &&& op == cells[at] && x == cells[at+5] && y == cells[at+6] && out == cells[at+8]
+    }
+
+    pub open spec fn load_site(self,fs:Seq<Function>,parent:usize,p:int) -> bool {
+        let a = self.points[p];
+        let j = self.ready.len()-8;
+        let d = self.points[1].callers.len();
+        &&& 1 <= p && p+22 <= j && a.callers.len() == d
         &&& self.live_slot(fs,1,p,d,0)
         &&& column_reads(fs,parent,a.active.vm.frame.pc as int)
         &&& self.column_add(fs,parent,p+7) && self.column_add(fs,parent,p+13)
@@ -18150,8 +18175,7 @@ impl RowTrace {
     /// From extra_tables' Finish through the reads immediately before long_div.
     /// The table and output handles survive from the builder. The four
     /// row fields must survive from the last load through the dispatch.
-    pub open spec fn division_scope(self,fs:Seq<Function>,parent:usize,div:usize,
-        p:int,op:u64,x:u64,y:u64,out:u64) -> bool {
+    pub open spec fn division_scope(self,fs:Seq<Function>,parent:usize,div:usize,p:int) -> bool {
         let j = self.ready.len()-8;
         let a = self.points[j].active;
         let d = self.points[1].callers.len();
@@ -18160,13 +18184,13 @@ impl RowTrace {
         &&& self.live_slot(fs,1,j,d,23) && self.live_slot(fs,1,j,d,24)
         &&& self.live_slot(fs,1,j,d,25) && self.live_slot(fs,1,j,d,26)
         &&& division_site(fs,parent,div,a.vm.frame.pc+8)
-        &&& self.column_input(fs,parent,p,op,x,y,out)
+        &&& self.load_site(fs,parent,p)
     }
 
     #[verifier::spinoff_prover]
     proof fn division_arguments(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,div:usize,
         l:Seq<ReplayWord>,prefix:DivPrefix,p:int,op:u64,x:u64,y:u64,out:u64)
-        requires self.division_scope(fs,parent,div,p,op,x,y,out),
+        requires self.division_scope(fs,parent,div,p), self.column_input(fs,parent,p,op,x,y,out),
             self.table_path(fs,bytes,l[25].value), l.len() == 36,
             self.points.last() == prefix.caller, self.points[0].callers.len() > 0,
             self.points[0].callers.last().id == parent, self.points[0].callers.last().slots == l,
@@ -18204,6 +18228,313 @@ impl RowTrace {
     }
 }
 
+}
+
+/// Check the producer return, render's saved row handle, and the call
+/// that transfers it to the first argument of sel_column_proofs.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> render_rows(fs@,parse,render,parent,pc as int),
+))]
+pub fn check_render_rows(fs:&[Function],parse:usize,render:usize,parent:usize,pc:usize) -> bool {
+    use Local::{Get,Set};
+    if render >= fs.len() || parse >= render || parent >= render { return false; }
+    let p = &fs[parse].code;
+    let c = &fs[render].code;
+    if p.len() < 2 || pc < 9 || pc >= c.len() { return false; }
+    let call = c[pc].kind;
+    let parser = c[2].kind;
+    fs[parse].slots == 8 && fs[render].slots == 12 && fs[parent].args == 5 && fs[parent].slots == 36
+        && matches!(p[p.len()-2].kind,Kind::Local(Get(2)))
+        && matches!(p[p.len()-1].kind,Kind::Finish)
+        && matches!(parser,Kind::Call(id) if id == parse)
+        && matches!(c[3].kind,Kind::Local(Set(4)))
+        && matches!(c[pc-5].kind,Kind::Local(Get(4)))
+        && matches!(c[pc-4].kind,Kind::Local(Get(7)))
+        && matches!(c[pc-3].kind,Kind::Local(Get(8)))
+        && matches!(c[pc-2].kind,Kind::Local(Get(5)))
+        && matches!(c[pc-1].kind,Kind::Local(Get(2)))
+        && matches!(call,Kind::Call(id) if id == parent)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> cursor_code(fs@,parent,pc as int)))]
+pub fn check_cursor(fs:&[Function],parent:usize,pc:usize) -> bool {
+    use Local::{Get,Push,Set};
+    if parent >= fs.len() { return false; }
+    let c = &fs[parent].code;
+    pc <= c.len() && 9 <= c.len()-pc
+        && matches!(c[pc].kind,Kind::Local(Get(6)))
+        && matches!(c[pc+1].kind,Kind::Local(Push(1)))
+        && matches!(c[pc+2].kind,Kind::Op(0))
+        && matches!(c[pc+3].kind,Kind::Local(Set(6)))
+        && matches!(c[pc+4].kind,Kind::Local(Get(5)))
+        && matches!(c[pc+5].kind,Kind::Local(Push(11)))
+        && matches!(c[pc+6].kind,Kind::Op(0))
+        && matches!(c[pc+7].kind,Kind::Local(Set(5)))
+        && matches!(c[pc+8].kind,Kind::End(Some(_)))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+pub closed spec fn render_rows(fs:Seq<Function>,parse:usize,render:usize,parent:usize,pc:int) -> bool {
+    let p = fs[parse as int].code@;
+    let c = fs[render as int].code@;
+    &&& render < fs.len() && parse < render && parent < render
+    &&& p.len() >= 2 && 9 <= pc < c.len()
+    &&& fs[parse as int].slots == 8 && fs[render as int].slots == 12
+    &&& fs[parent as int].args == 5 && fs[parent as int].slots == 36
+    &&& p[p.len()-2].kind == Kind::Local(Local::Get(2)) && p.last().kind == Kind::Finish
+    &&& c[2].kind == Kind::Call(parse) && c[3].kind == Kind::Local(Local::Set(4))
+    &&& c[pc-5].kind == Kind::Local(Local::Get(4)) && c[pc-4].kind == Kind::Local(Local::Get(7))
+    &&& c[pc-3].kind == Kind::Local(Local::Get(8)) && c[pc-2].kind == Kind::Local(Local::Get(5))
+    &&& c[pc-1].kind == Kind::Local(Local::Get(2)) && c[pc].kind == Kind::Call(parent)
+}
+
+spec fn counter(c:Seq<Instruction>,pc:int,k:usize,delta:u64) -> bool {
+    &&& c[pc].kind == Kind::Local(Local::Get(k))
+    &&& c[pc+1].kind == Kind::Local(Local::Push(delta))
+    &&& c[pc+2].kind == Kind::Op(0)
+    &&& c[pc+3].kind == Kind::Local(Local::Set(k))
+}
+
+pub closed spec fn cursor_code(fs:Seq<Function>,parent:usize,pc:int) -> bool {
+    let c = fs[parent as int].code@;
+    &&& parent < fs.len() && 0 <= pc && pc+9 <= c.len()
+    &&& counter(c,pc,6,1) && counter(c,pc+4,5,11)
+    &&& matches!(c[pc+8].kind,Kind::End(Some(_)))
+}
+
+/// Trace from parse's last Get up to PC 6 in sel_column_proofs.
+/// The intervening Rust renderer may write other buffers.
+pub struct ParsedColumns {
+    pub trace:RowTrace,
+    pub parse:usize,
+    pub render:usize,
+    pub call:int,
+    pub advances:Seq<int>,
+}
+
+impl ParsedColumns {
+    pub open spec fn rows(self) -> u64 { self.trace.points[0].active.slots[2].value }
+    pub open spec fn cells(self) -> Seq<u64> {
+        self.trace.points[0].heaps.last().words()[self.rows() as int]@
+    }
+
+    pub closed spec fn transfer(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,b:RowPoint) -> bool {
+        let t = self.trace;
+        let a = t.points[0];
+        let r = self.rows();
+        let i = self.call;
+        let d = a.callers.len();
+        &&& a.active.id == self.parse && a.active.slots.len() == 8
+        &&& a.active.vm.frame.pc+2 == fs[self.parse as int].code@.len()
+        &&& a.heaps.len() > 0 && a.heaps.last().valid() && 0 < r < a.heaps.last().words().len()
+        &&& d > 0 && a.callers.last().id == self.render && a.callers.last().vm.frame.pc == 2
+        &&& a.callers.last().slots.len() == 12
+        &&& t.kept_path(fs,bytes,r,r as nat+1)
+        &&& 8 <= i < t.ready.len() && t.points[1].resume(fs,t.points[2])
+        &&& t.live_slot(fs,3,i-5,(d-1) as nat,4)
+        &&& t.points[i-5].callers.len()+1 == d
+        &&& render_rows(fs,self.parse,self.render,parent,t.points[i-5].active.vm.frame.pc+5)
+        &&& t.points[i].call(fs,t.points[i+1])
+        &&& t.live_slot(fs,i+1,t.ready.len() as int,d,0)
+        &&& t.live_slot(fs,i+1,t.ready.len() as int,d,5)
+        &&& t.live_slot(fs,i+1,t.ready.len() as int,d,6)
+        &&& b == t.points.last() && b.callers.len() == d
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn delivered(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,b:RowPoint)
+        requires self.transfer(fs,bytes,parent,b),
+        ensures ({
+            let r = self.rows();
+            let m = b.active.slots;
+            &&& b.heaps.len() > 0 && 0 < r < b.heaps.last().words().len()
+            &&& b.heaps.last().words()[r as int]@ == self.cells()
+            &&& m.len() == 36 && m[0].value == r && m[5].value == 0 && m[6].value == 0
+        }),
+    {
+        reveal(ParsedColumns::transfer);
+        reveal(render_rows);
+        let t = self.trace;
+        let a = t.points[0];
+        let r = self.rows();
+        let n = t.ready.len();
+        let i = self.call;
+        let d = a.callers.len();
+        t.table_prefix(fs,bytes,r,r as nat+1,n);
+        assert(b == t.points[n as int]);
+        assert(b.heaps.last().words()[r as int] == a.heaps.last().words()[r as int]);
+        assert(a.active.kind(fs) == Kind::Local(Local::Get(2)));
+        t.read_table(fs,bytes,r,0,2);
+        let set = t.points[2];
+        assert(set.active.kind(fs) == Kind::Local(Local::Set(4)));
+        assert(t.edge(fs,bytes,2));
+        assert(set.moved(fs,bytes,t.points[3],t.ready[2]));
+        assert(t.points[3].active.slots[4] == a.active.slots[2]);
+        t.saved_slot(fs,bytes,r,3,i-5,(d-1) as nat,4,i-5);
+        let v = t.points[i-5].active;
+        let l = v.slots;
+        assert(v.id == self.render && l[4].value == r);
+        t.read_table(fs,bytes,r,i-5,4);
+        t.read_table(fs,bytes,r,i-4,7);
+        t.read_table(fs,bytes,r,i-3,8);
+        t.read_table(fs,bytes,r,i-2,5);
+        t.read_table(fs,bytes,r,i-1,2);
+        let call = t.points[i].active;
+        let child = t.points[i+1];
+        assert(call.kind(fs) == Kind::Call(parent));
+        assert(child.active.id == parent && child.callers.len() == d);
+        assert(call.vm.stack == v.vm.stack.push(l[4]).push(l[7]).push(l[8]).push(l[5]).push(l[2]));
+        assert(child.active.vm.frame.base == v.vm.stack.len());
+        assert(child.active.slots[0] == l[4] && child.active.slots[5] == arg(0)
+            && child.active.slots[6] == arg(0));
+        t.saved_slot(fs,bytes,r,i+1,n as int,d,0,n as int);
+        t.saved_slot(fs,bytes,r,i+1,n as int,d,5,n as int);
+        t.saved_slot(fs,bytes,r,i+1,n as int,d,6,n as int);
+    }
+}
+
+impl RowTrace {
+    /// Each recorded update starts at the pair of increments before
+    /// the back edge. Between updates neither counter may be assigned.
+    spec fn cursor_start(v:Seq<int>,n:nat) -> int {
+        if n == 0 {1int} else {v[n-1]+8}
+    }
+
+    spec fn counters_live(self,fs:Seq<Function>,a:int,b:int) -> bool {
+        let d = self.points[1].callers.len();
+        &&& self.points[a].callers.len() == d && self.points[b].callers.len() == d
+        &&& self.live_slot(fs,a,b,d,5) && self.live_slot(fs,a,b,d,6)
+    }
+
+    spec fn advance_at(self,fs:Seq<Function>,parent:usize,v:Seq<int>,n:int) -> bool {
+        let i = v[n];
+        &&& self.counters_live(fs,Self::cursor_start(v,n as nat),i)
+        &&& i+8 <= self.ready.len()
+        &&& cursor_code(fs,parent,self.points[i].active.vm.frame.pc as int)
+        &&& self.column_add(fs,parent,i+2) && self.column_add(fs,parent,i+6)
+    }
+
+    proof fn increment_counter(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,k:usize,delta:u64)
+        requires self.table_path(fs,bytes,t), 0 <= i && i+4 <= self.ready.len(), ({
+            let f = self.points[i].active;
+            &&& k < f.slots.len() && f.slots[k as int].value+delta <= u64::MAX
+            &&& counter(fs[f.id as int].code@,f.vm.frame.pc as int,k,delta)
+            &&& self.column_add(fs,f.id,i+2)
+        }),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[i+4];
+            let m = b.active.slots;
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+4
+            &&& m == a.active.slots.update(k as int,m[k as int])
+            &&& m[k as int].value == a.active.slots[k as int].value+delta
+        }),
+    {
+        let a = self.points[i].active;
+        self.read_table(fs,bytes,t,i,k);
+        self.column_offset(fs,bytes,t,i+1,a.vm.stack,a.slots[k as int],delta);
+        let store = self.points[i+3];
+        assert(store.active.kind(fs) == Kind::Local(Local::Set(k)));
+        assert(self.edge(fs,bytes,i+3));
+        assert(store.moved(fs,bytes,self.points[i+4],self.ready[i+3]));
+        assert(self.points[i+4].active.slots[k as int] == store.active.vm.stack.last());
+    }
+
+    proof fn cursor_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,v:Seq<int>,n:nat)
+        requires self.table_path(fs,bytes,t), self.ready.len() >= 1, n <= v.len() < 4096,
+            self.points[1].active.id == parent, self.points[1].active.slots.len() == 36,
+            self.points[1].active.slots[5].value == 0 && self.points[1].active.slots[6].value == 0,
+            forall |k:int| 0 <= k < v.len() ==> #[trigger] self.advance_at(fs,parent,v,k),
+        ensures ({
+            let i = Self::cursor_start(v,n);
+            let a = self.points[i];
+            &&& 1 <= i <= self.ready.len() && a.callers.len() == self.points[1].callers.len()
+            &&& a.active.id == parent && a.active.slots.len() == 36
+            &&& a.active.slots[5].value == 11*n && a.active.slots[6].value == n
+        }),
+        decreases n,
+    {
+        if n > 0 {
+            let prev = (n-1) as nat;
+            self.cursor_prefix(fs,bytes,t,parent,v,prev);
+            assert(self.advance_at(fs,parent,v,n-1));
+            let j = Self::cursor_start(v,prev);
+            let i = v[n-1];
+            let d = self.points[1].callers.len();
+            self.saved_slot(fs,bytes,t,j,i,d,5,i);
+            self.saved_slot(fs,bytes,t,j,i,d,6,i);
+            assert(self.points[i].active.id == parent);
+            reveal(cursor_code);
+            self.increment_counter(fs,bytes,t,i,6,1);
+            assert(self.points[i+4].active.slots[5].value == 11*prev);
+            self.increment_counter(fs,bytes,t,i+4,5,11);
+            assert(self.points[i+8].active.slots[6].value == n);
+        }
+    }
+}
+
+impl ParsedColumns {
+    pub open spec fn row(self,op:u64,x:u64,y:u64,out:u64) -> bool {
+        let at = 11*self.advances.len();
+        let cells = self.cells();
+        &&& at+11 <= cells.len() <= 45056
+        &&& op == cells[at] && x == cells[at+5] && y == cells[at+6] && out == cells[at+8]
+    }
+
+    pub closed spec fn selected(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,
+        start:RowPoint,path:RowTrace,p:int) -> bool {
+        let v = self.advances;
+        &&& self.transfer(fs,bytes,parent,start)
+        &&& path.kept_path(fs,bytes,self.rows(),self.rows() as nat+1)
+        &&& forall |k:int| 0 <= k < v.len() ==> #[trigger] path.advance_at(fs,parent,v,k)
+        &&& path.counters_live(fs,RowTrace::cursor_start(v,v.len()),p)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn to_input(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,start:RowPoint,
+        path:RowTrace,p:int,t:u64,op:u64,x:u64,y:u64,out:u64)
+        requires self.selected(fs,bytes,parent,start,path,p), self.row(op,x,y,out),
+            path.table_path(fs,bytes,t), path.load_site(fs,parent,p),
+            path.points[0].heaps.len() > 0 && path.points[0].heaps.last().valid(),
+            retains(&start.heaps.last(),&path.points[0].heaps.last(),0,start.heaps.last().words().len()),
+            path.points[1].active.id == parent,
+            path.points[1].active.slots.len() == 36,
+            path.points[1].active.slots[0] == start.active.slots[0],
+            path.points[1].active.slots[5] == start.active.slots[5],
+            path.points[1].active.slots[6] == start.active.slots[6],
+        ensures path.column_input(fs,parent,p,op,x,y,out),
+            path.points[p].active.slots[6].value == self.advances.len(),
+            path.points[p].active.slots[5].value == 11*self.advances.len(),
+            path.points[p].heaps.last().words()[self.rows() as int]@ == self.cells(),
+            path.points.last().heaps.last().words()[self.rows() as int]@ == self.cells(),
+    {
+        reveal(ParsedColumns::selected);
+        reveal(RowTrace::column_input);
+        self.delivered(fs,bytes,parent,start);
+        let v = self.advances;
+        let r = self.rows();
+        let i = RowTrace::cursor_start(v,v.len());
+        let d = path.points[1].callers.len();
+        path.cursor_prefix(fs,bytes,t,parent,v,v.len());
+        path.saved_slot(fs,bytes,t,i,p,d,5,p);
+        path.saved_slot(fs,bytes,t,i,p,d,6,p);
+        path.saved_slot(fs,bytes,t,1,p,d,0,p);
+        let h = path.points[0].heaps.last();
+        assert(h.words()[r as int] == start.heaps.last().words()[r as int]);
+        path.table_prefix(fs,bytes,r,r as nat+1,p as nat);
+        path.table_prefix(fs,bytes,r,r as nat+1,path.ready.len());
+        assert(path.points[p].heaps.last().words()[r as int] == h.words()[r as int]);
+        assert(path.points.last() == path.points[path.ready.len() as int]);
+        assert(path.points.last().heaps.last().words()[r as int] == h.words()[r as int]);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 /// Text expected independently of the mutable table and its handles.
 pub open spec fn board_text(keys:Seq<u64>,n:nat) -> Seq<u64>
     decreases n,
