@@ -22876,6 +22876,259 @@ impl SumPart {
 }
 
 
+// A successful rules_of traversal. Record the instruction spans and
+// subcalls only. In particular the cursor sequence, capacity, table
+// contents, number of allocations and final stop are conclusions.
+pub struct RuleRow {
+    pub path: SumPart,
+    pub more: NegCall,
+    pub scan: RuleScan,
+    pub reject: NegCall,
+    pub left: RuleNumber,
+    pub right: RuleNumber,
+    pub a: Seq<u8>,
+    pub d: Seq<u8>,
+}
+
+pub struct RuleList {
+    pub start: SumPart,
+    pub rows: Seq<RuleRow>,
+    pub stop: SumPart,
+    pub done: NegCall,
+    pub empty: NegCall,
+}
+
+// Source-only cursor. A final unterminated row advances to len+1.
+pub closed spec fn rule_cursor(s:Seq<u8>,p:int,n:nat) -> int
+    decreases n,
+{
+    if n == 0 { p } else { line_limit(s,rule_cursor(s,p,(n-1) as nat))+1 }
+}
+
+pub closed spec fn rule_list_item(s:Seq<u8>,p:int,w:Seq<u64>,j:int) -> bool {
+    let i = rule_cursor(s,p,j as nat);
+    &&& 0 <= i < s.len() && rule_has_pair(s,i)
+    &&& number_outcome(rules_of_token(s,i,0),0,10,Ok(w[2*j]))
+    &&& number_outcome(rules_of_token(s,i,1),0,10,Ok(w[2*j+1]))
+}
+
+impl RuleRow {
+    #[verifier::opaque]
+    spec fn recorded(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>,next:RowPoint) -> bool {
+        let r = self.path;
+        &&& r.rules_of_test_steps(fs,id,self.more,r.at[11])
+        &&& r.rule_scan_steps(fs,id,s,self.scan)
+        &&& r.rule_guard_path(fs,bytes,id,self.reject,r.at[43])
+        &&& r.pair_calls(fs,id,self.left,self.right,self.a,self.d,next)
+    }
+
+    spec fn ticks(self,p:int,len:nat) -> int {
+        18 + rule_scan_ticks(self.scan.run,p,len) + 86
+            + self.left.entry.active.vm.fuel - self.left.exit.active.vm.fuel
+            + self.right.entry.active.vm.fuel - self.right.exit.active.vm.fuel
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn rule_list_step(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>,n:nat,next:RowPoint)
+        requires rules_of_code(fs,bytes,id),self.recorded(fs,bytes,id,s,next),({
+            let b = self.path.at[2];
+            let h = b.heaps.last();
+            let l = b.active.slots;
+            &&& n <= 4096 && s.len() < u64::MAX && token_bytes(&h,l[0].value,s)
+            &&& l[0].value < l[2].value < h.words().len()
+            &&& h.words()[l[2].value as int]@.len() == 2*n
+        }),
+        ensures ({
+            let b = self.path.at[2];
+            let l = b.active.slots;
+            let p = l[1].value as int;
+            let h = b.heaps.last();
+            let z = next.heaps.last();
+            let t = l[2].value as int;
+            let x = self.left.exit.active.vm.stack.last().value;
+            let y = self.right.exit.active.vm.stack.last().value;
+            &&& n < 4096 && p < s.len() && p <= line_limit(s,p) <= s.len() && rule_has_pair(s,p)
+            &&& init_frame(b,next,2,self.ticks(p,s.len()))
+            &&& next.active.slots[0] == l[0] && next.active.slots[2] == l[2]
+            &&& next.active.slots[1].value == line_limit(s,p)+1
+            &&& number_outcome(rules_of_token(s,p,0),0,10,Ok(x))
+            &&& number_outcome(rules_of_token(s,p,1),0,10,Ok(y))
+            &&& z.words()[t]@ == h.words()[t]@.push(x).push(y)
+            &&& token_bytes(&z,l[0].value,s) && z.words().len() == h.words().len()+4
+            &&& forall |j:int| 0 <= j < h.words().len() && j != t ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        reveal(RuleRow::recorded);
+        reveal(SumPart::rule_scan_steps);
+        reveal(SumPart::rule_scan_path);
+        let r = self.path;
+        let m = r.at[11];
+        let p = m.active.slots[1].value as int;
+        r.rules_of_test(fs,bytes,id,self.more,m);
+        assert(p < s.len());
+        extent(s,p,s.len() as int,Scan::Line);
+        assert(r.rule_scan_pair_steps(fs,bytes,id,s,self.scan,n,self.reject,self.left,self.right,self.a,self.d,next));
+        r.rule_scan_pair(fs,bytes,id,s,self.scan,n,self.reject,self.left,self.right,self.a,self.d,next);
+    }
+}
+
+impl RuleList {
+    spec fn point(self,j:int) -> RowPoint {
+        if j == self.rows.len() { self.stop.at[2] } else { self.rows[j].path.at[2] }
+    }
+
+    pub closed spec fn total(self,s:Seq<u8>,p:int,n:nat) -> int
+        decreases n,
+    {
+        if n == 0 { 3 } else {
+            let k = (n-1) as nat;
+            self.total(s,p,k) + self.rows[k as int].ticks(rule_cursor(s,p,k),s.len())
+        }
+    }
+
+    spec fn visit(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>,j:int) -> bool {
+        self.rows[j].recorded(fs,bytes,id,s,self.point(j+1))
+    }
+
+    spec fn path(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>) -> bool {
+        let a = self.start.at[0];
+        &&& self.start.rule_guard_start(fs,id) && self.start.at[2] == self.point(0)
+        &&& token_bytes(&a.heaps.last(),a.active.slots[0].value,s) && s.len() < u64::MAX
+        &&& a.active.slots[1].value <= s.len()+1
+        &&& forall |j:int| 0 <= j < self.rows.len() ==> #[trigger] self.visit(fs,bytes,id,s,j)
+    }
+
+    spec fn prefix(self,s:Seq<u8>,n:nat) -> bool {
+        let a = self.start.at[0];
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let p = l[1].value as int;
+        let t = h.words().len() as int;
+        let b = self.point(n as int);
+        let z = b.heaps.last();
+        let w = z.words()[t]@;
+        &&& n <= 4096 && init_frame(a,b,2,self.total(s,p,n))
+        &&& b.active.slots[0] == l[0] && b.active.slots[2] == arg(t as u64) && b.active.slots[2].value == t
+        &&& b.active.slots[1].value == rule_cursor(s,p,n) <= s.len()+1
+        &&& token_bytes(&z,l[0].value,s) && z.words().len() == t+1+4*n && w.len() == 2*n
+        &&& forall |i:int| 0 <= i < t ==> #[trigger] z.words()[i] == h.words()[i]
+        &&& forall |j:int| 0 <= j < n ==> #[trigger] rule_list_item(s,p,w,j)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn rule_list_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>,n:nat)
+        requires rules_of_code(fs,bytes,id),self.path(fs,bytes,id,s),n <= self.rows.len(),
+        ensures self.prefix(s,n),
+        decreases n,
+    {
+        let a = self.start.at[0];
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let p = l[1].value as int;
+        let t = h.words().len() as int;
+        let b = self.point(n as int);
+        let z = b.heaps.last();
+        let w = z.words()[t]@;
+        if n == 0 {
+            self.start.rule_guard_init(fs,bytes,id);
+            assert(h.added(&z,seq![]));
+            assert(z.words()[l[0].value as int] == h.words()[l[0].value as int]);
+            assert(token_bytes(&z,l[0].value,s));
+        } else {
+            let k = (n-1) as nat;
+            self.rule_list_prefix(fs,bytes,id,s,k);
+            let m = self.point(k as int);
+            let g = m.heaps.last();
+            let prev = g.words()[t]@;
+            let r = self.rows[k as int];
+            assert(self.visit(fs,bytes,id,s,k as int));
+            assert(m == r.path.at[2]);
+            r.rule_list_step(fs,bytes,id,s,k,b);
+            assert forall |i:int| 0 <= i < t implies #[trigger] z.words()[i] == h.words()[i] by {
+                assert(z.words()[i] == g.words()[i]);
+            }
+            assert forall |j:int| 0 <= j < n implies #[trigger] rule_list_item(s,p,w,j) by {
+                if j < k {
+                    assert(rule_list_item(s,p,prev,j));
+                    assert(w[2*j] == prev[2*j] && w[2*j+1] == prev[2*j+1]);
+                } else {
+                    assert(j == k);
+                    assert(w[2*j] == r.left.exit.active.vm.stack.last().value);
+                    assert(w[2*j+1] == r.right.exit.active.vm.stack.last().value);
+                }
+            }
+        }
+    }
+}
+
+impl RuleList {
+    pub closed spec fn recorded(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>) -> bool {
+        let r = self.stop;
+        &&& self.path(fs,bytes,id,s)
+        &&& r.rules_of_test_steps(fs,id,self.done,r.at[9])
+        &&& string_dispatch(fs,id,r.at[9],r.at[66])
+        &&& r.rule_guard_end(fs,id,self.empty,r.at[73])
+        &&& r.steps(fs,id,73,74)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn rule_list_finish(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>)
+        requires rules_of_code(fs,bytes,id),self.recorded(fs,bytes,id,s),
+        ensures ({
+            let a = self.start.at[0];
+            let l = a.active.slots;
+            let h = a.heaps.last();
+            let p = l[1].value as int;
+            let n = self.rows.len();
+            let e = self.stop.at[74];
+            let z = e.heaps.last();
+            let t = h.words().len() as int;
+            let w = z.words()[t]@;
+            &&& 0 < n <= 4096 && e.active.id == id && e.active.vm.frame.pc == 74
+            &&& e.active.vm.frame.base == a.active.vm.frame.base && e.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& e.active.vm.stack == a.active.vm.stack.push(arg(t as u64)) && e.callers == a.callers
+            &&& e.active.vm.fuel + self.total(s,p,n)+31 == a.active.vm.fuel
+            &&& e.active.slots[1].value == rule_cursor(s,p,n) && s.len() <= rule_cursor(s,p,n) <= s.len()+1
+            &&& e.heaps.len() > 0 && z.valid() && token_bytes(&z,l[0].value,s)
+            &&& z.words().len() == t+1+4*n && w.len() == 2*n
+            &&& forall |i:int| 0 <= i < t ==> #[trigger] z.words()[i] == h.words()[i]
+            &&& forall |j:int| 0 <= j < n ==> #[trigger] rule_list_item(s,p,w,j)
+        }),
+    {
+        let a = self.start.at[0];
+        let n = self.rows.len();
+        let t = a.heaps.last().words().len() as int;
+        self.rule_list_prefix(fs,bytes,id,s,n);
+        let r = self.stop;
+        let v = r.at;
+        let b = v[2];
+        let e = v[74];
+        assert(b == self.point(n as int));
+        r.rules_of_test(fs,bytes,id,self.done,v[9]);
+        r.rule_guard_finish(fs,bytes,id,self.empty,v[73]);
+        // A real break reaches 66, whereas entering the body at 11
+        // would dispatch the next local instruction to 12.
+        assert(fs[id as int].code@[11].kind == Kind::Local(Local::Get(0)));
+        assert(fs[id as int].code@[9].kind == Kind::Break(66));
+        assert(v[9].active.vm.frame.pc == 9);
+        assert(v[66].active.slots == b.active.slots);
+        assert(v[66].heaps.last() == b.heaps.last());
+        assert(v[66].heaps.last().words()[t]@.len() == 2*n);
+        if n == 0 {
+            reveal(SumPart::edge);
+            assert(v[73].active.vm.frame.pc == 70);
+            let k = v[73].active.kind(fs);
+            assert(matches!(k,Kind::Text {..}));
+            assert(r.edge(fs,id,73));
+            assert(false);
+        }
+        r.rule_guard_nonempty(fs,bytes,id,self.empty);
+        assert(e.heaps.last() == b.heaps.last());
+        assert(b.active.slots[2] == arg(t as u64));
+        assert(e.active.vm.stack == a.active.vm.stack.push(arg(t as u64)));
+    }
+}
+
 impl SumPart {
     // The outer loop is entered once per part. Every subsequent rule
     // attempt enters the inner loop at 65, after this initialization.
@@ -24330,6 +24583,9 @@ impl SumPart {
             &&& e.slots[0] == a.active.slots[0] && e.slots[1].value == a.active.slots[4].value+1
             &&& e.vm.fuel+10 == a.active.vm.fuel && entry.heaps == a.heaps
             &&& entry.callers == a.callers.push(self.at[43].active)
+            &&& self.at[43].active.id == id && self.at[43].active.vm.frame.pc == 43
+            &&& self.at[43].active.vm.frame.base == a.active.vm.frame.base
+            &&& self.at[43].active.vm.frame.depth == a.active.vm.frame.depth
             &&& self.at[43].active.slots == a.active.slots.update(5,a.active.vm.stack.last())
         }),
     {
@@ -24347,6 +24603,151 @@ impl SumPart {
         assert(ext_equal(v.stack.take(s.len() as int),s));
         assert(e.id+2 == id && e.slots[0] == v.stack[s.len() as int]);
         assert(e.slots[1] == v.stack[s.len() as int+1]);
+    }
+}
+
+impl SumPart {
+    pub closed spec fn rule_list_call(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,
+        s:Seq<u8>,list:RuleList) -> bool {
+        let a = self.at[38].active;
+        &&& self.steps(fs,id,38,43) && self.at[43].call(fs,list.start.at[0])
+        &&& a.vm.frame.pc == 38 && a.vm.stack.len() == a.vm.frame.base+1 && a.slots.len() == 24
+        &&& a.slots[4].value == line_limit(s,0)
+        &&& list.recorded(fs,bytes,(id-2) as usize,s)
+        &&& list.stop.at[74].resume(fs,self.at[44]) && self.steps(fs,id,44,49)
+    }
+
+    // The new index and parts buffers are allocated after the table has
+    // returned. Neither can be mistaken for the table by the outer loop.
+    #[verifier::spinoff_prover]
+    proof fn rule_list_load(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize)
+        requires ordered_rules_call(fs[id as int].code@,id),id < fs.len(),
+            fs[id as int].code@[47].kind == Kind::Op(12),
+            fs[id as int].code@[48].kind == Kind::Local(Local::Set(23)),
+            self.steps(fs,id,44,49),({
+                let a = self.at[44];
+                &&& a.active.vm.frame.pc == 44 && a.active.slots.len() == 24
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base+1
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = self.at[44];
+            let b = self.at[49];
+            let l = a.active.slots;
+            let t = a.heaps.last().words().len() as int;
+            let x = a.active.vm;
+            let y = b.active.vm;
+            let z = b.heaps.last();
+            &&& b.callers == a.callers && b.active.id == id && y.frame.pc == 49
+            &&& y.frame.base == x.frame.base && y.frame.depth == x.frame.depth
+            &&& y.stack == x.stack.drop_last() && y.fuel+7 == x.fuel
+            &&& b.active.slots == l.update(6,x.stack.last()).update(7,arg(t as u64)).update(23,arg((t+1) as u64))
+            &&& b.heaps.len() > 0 && z.valid() && z.words().len() == t+2
+            &&& forall |j:int| 0 <= j < t ==> #[trigger] z.words()[j] == a.heaps.last().words()[j]
+        }),
+    {
+        let v = self.at;
+        let s = v[44].active.vm.stack.drop_last();
+        self.execute(fs,id,44,Kind::Local(Local::Set(6)));
+        self.execute(fs,id,45,Kind::Op(12));
+        v[45].allocate_word(fs,seq![],v[46],self.ready[45]);
+        self.execute(fs,id,46,Kind::Local(Local::Set(7)));
+        assert(ext_equal(v[46].active.vm.stack.drop_last(),s));
+        self.execute(fs,id,47,Kind::Op(12));
+        v[47].allocate_word(fs,seq![],v[48],self.ready[47]);
+        self.execute(fs,id,48,Kind::Local(Local::Set(23)));
+        assert(ext_equal(v[48].active.vm.stack.drop_last(),s));
+        assert forall |j:int| 0 <= j < v[44].heaps.last().words().len() implies
+            #[trigger] v[49].heaps.last().words()[j] == v[44].heaps.last().words()[j] by {
+            assert(v[46].heaps.last().words()[j] == v[44].heaps.last().words()[j]);
+            assert(v[48].heaps.last().words()[j] == v[47].heaps.last().words()[j]);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn rule_list_table(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,list:RuleList)
+        requires ordered_render_code(fs,bytes,main,names,id,render),
+            self.rule_list_call(fs,bytes,id,s,list),
+        ensures ({
+            let a = self.at[38];
+            let b = self.at[49];
+            let h = a.heaps.last();
+            let t = h.words().len() as int;
+            let z = b.heaps.last();
+            let n = list.rows.len();
+            let p = line_limit(s,0)+1;
+            let w = z.words()[t]@;
+            &&& a.heaps.len() > 0 && token_bytes(&h,a.active.slots[0].value,s)
+            &&& 0 < n <= 4096 && w.len() == 2*n && s.len() <= rule_cursor(s,p,n) <= s.len()+1
+            &&& b.active.slots[5] == a.active.vm.stack.last() && b.active.slots[6].value == t
+            &&& b.active.slots[7].value == t+1+4*n && b.active.slots[23].value == t+2+4*n
+            &&& b.heaps.len() > 0 && z.valid() && z.words().len() == t+3+4*n
+            &&& b.active.vm.stack == a.active.vm.stack.drop_last()
+            &&& b.active.vm.fuel + list.total(s,p,n)+48 == a.active.vm.fuel
+            &&& forall |j:int| 0 <= j < n ==> #[trigger] rule_list_item(s,p,w,j)
+            &&& forall |i:int| 0 <= i < t ==> #[trigger] z.words()[i] == h.words()[i]
+        }),
+    {
+        let v = self.at;
+        let a = v[38];
+        let c = list.start.at[0];
+        let r = (id-2) as usize;
+        let e = list.stop.at[74];
+        extent(s,0,s.len() as int,Scan::Line);
+        assert(rules_of_code(fs,bytes,r));
+        self.ordered_rules_input(fs,bytes,main,names,id,render,c);
+        let t = a.heaps.last().words().len() as int;
+        list.rule_list_finish(fs,bytes,r,s);
+        assert(v[43].active.vm.frame.pc == 43);
+        assert(e.callers.last() == v[43].active);
+        assert(v[44].active.vm.frame.pc == 44);
+        assert(v[44].active.vm.stack == a.active.vm.stack.drop_last().push(arg(t as u64)));
+        self.rule_list_load(fs,bytes,id);
+        crate::buffer_rules::replay_limits();
+        assert(v[49].heaps.last().words()[t] == e.heaps.last().words()[t]);
+        assert forall |i:int| 0 <= i < t implies #[trigger] v[49].heaps.last().words()[i]
+            == a.heaps.last().words()[i] by {
+            assert(e.heaps.last().words()[i] == a.heaps.last().words()[i]);
+        }
+    }
+}
+
+impl SumPart {
+    // Bind the two words actually tested, not just the address or
+    // length of a buffer held at the end of parsing.
+    #[verifier::spinoff_prover]
+    pub proof fn rule_list_first(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,list:RuleList,neg:NegCall)
+        requires ordered_render_code(fs,bytes,main,names,id,render),
+            self.rule_list_call(fs,bytes,id,s,list),self.ordered_head_start(fs,id,49),
+            self.steps(fs,id,50,65),self.ordered_head_attempt(fs,bytes,id,neg),
+        ensures ({
+            let a = self.at[38];
+            let b = self.at[112];
+            let t = a.heaps.last().words().len() as int;
+            let j = line_limit(s,0)+1;
+            let x = b.active.slots[17].value;
+            let y = b.active.slots[18].value;
+            let state = a.active.vm.stack.last();
+            let w = b.heaps.last().words()[t]@;
+            &&& 0 < list.rows.len() <= 4096 && w.len() == 2*list.rows.len()
+            &&& b.active.slots[5] == state && b.active.slots[16].value == 0
+            &&& x == w[0] && y == w[1] && j < s.len() && rule_has_pair(s,j)
+            &&& number_outcome(rules_of_token(s,j,0),0,10,Ok(x))
+            &&& number_outcome(rules_of_token(s,j,1),0,10,Ok(y))
+            &&& crate::business_graph::replay_accepts(8,state.value,x,y,b.active.slots[19].value)
+            &&& b.active.vm.fuel + list.total(s,j,list.rows.len())+146 == a.active.vm.fuel
+            &&& forall |i:int| 0 <= i < list.rows.len() ==> #[trigger] rule_list_item(s,j,w,i)
+        }),
+    {
+        self.rule_list_table(fs,bytes,main,names,id,render,s,list);
+        self.ordered_head_first(fs,bytes,id,neg);
+        let t = self.at[38].heaps.last().words().len() as int;
+        let h = self.at[49].heaps.last();
+        let z = self.at[112].heaps.last();
+        assert(z.words()[t] == h.words()[t]);
+        assert(rule_list_item(s,line_limit(s,0)+1,h.words()[t]@,0));
     }
 }
 

@@ -5236,6 +5236,50 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_rule_list_reaches_the_first_test_from_source() {
+        // Start when the state parse returns. A one-digit pair costs
+        // 18 for the loop test, 692 for the scan and 86 + 2*141 for
+        // dispatch, decimal conversion and the back edge. EOF saves 12.
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let run = front_id(&fs, "fn ordered ");
+        let read = front_id(&fs, "fn rules_of ");
+        for (input, table, hit) in [
+            ("1\n0 1\n", &[0, 1][..], 1),
+            ("1\n0 1\n0 2", &[0, 1, 0, 2], 1),
+            ("1\r\n0 2\n0 1\n", &[0, 2, 0, 1], 0),
+            ("1\n0 2\n0 2\n0 1", &[0, 2, 0, 2, 0, 1], 0),
+        ] {
+            let count = table.len()/2;
+            let ticks = 3 + count*1078 + 146 - if input.ends_with('\n') { 0 } else { 12 };
+            let mut vm = interpreter(&fs, ticks);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default(); 64];
+            slots[0] = vm.allocate(input.as_bytes()).unwrap();
+            slots[3] = literal(1);
+            slots[4] = literal(input.find('\n').unwrap() as u64);
+            let old = vm.heap.buffers().to_vec();
+            let n = old.len();
+            let mut stack = vec![literal(42),literal(1)];
+            let start = ReplayFrame { pc:38, depth:2, base:1 };
+            let err = vm.function(run, &mut slots, start, &mut stack).unwrap_err();
+            assert_eq!(err, format!("fn {run}, source byte {}: tick limit exceeded", fs[run].code[112].pos), "{input:?}");
+            assert_eq!((vm.stats.ticks,vm.fuel),(ticks,0));
+            assert_eq!(stack, [literal(42)]);
+            assert_eq!(vm.stats.loop_visits[&fs[read].code[2].pos], count+1);
+            assert_eq!(slots[5], literal(1));
+            assert_eq!(slots[6], literal(n as u64));
+            assert_eq!(slots[7], literal((n+1+4*count) as u64));
+            assert_eq!(slots[23], literal((n+2+4*count) as u64));
+            let heap = vm.heap.buffers();
+            assert_eq!(&heap[..n],old);
+            assert_eq!(heap.len(),n+7+4*count);
+            assert_eq!(heap[n],table);
+            assert_eq!(slots[16..19], [literal(0),literal(table[0]),literal(table[1])]);
+            assert_eq!(slots[19].value,hit);
+        }
+    }
+
+    #[test]
     fn ordered_head_preserves_operand_and_fetches_rule_before_hit() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let id = front_id(&fs,"fn ordered ");
