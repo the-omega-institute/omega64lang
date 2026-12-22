@@ -15449,6 +15449,7 @@ impl RowTrace {
             let b = self.points[i+1];
             &&& b.callers == a.callers && b.active.id == a.active.id
             &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
             &&& b.active.slots == a.active.slots
             &&& b.active.vm.stack == a.active.vm.stack.push(a.active.slots[k as int])
         }),
@@ -15726,9 +15727,13 @@ impl RowTrace {
         } else {
             self.read_table(fs,bytes,t,i+1,4);
         }
+        assert(c.active.vm.frame.base == s.len());
         assert(c.active.vm.stack.len() == s.len()+2);
         assert(c.active.vm.stack[s.len() as int] == a.active.slots[k as int]);
         assert(c.active.kind(fs) == Kind::Op(16));
+        let step = self.column_edge(fs,i+2);
+        assert(step.stack[step.stack.len()-2].value == t+k);
+        assert(step.destination(t) == k);
         assert forall |j:int| i <= j < i+2 implies (#[trigger] self.column_edge(fs,j)).destination(t) < 0 by {
             if j == i {} else { assert(j == i+1); }
         }
@@ -15836,6 +15841,7 @@ impl BorrowTrace {
     proof fn prefix(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize,k:nat)
         requires self.bound(r,fs,bytes,t,parent,id), k <= self.loads.len(),
         ensures r.routed(fs,t,self.heads[k as int],74+k),
+            self.parent_reads+4 <= self.heads[k as int],
             r.points[self.heads[k as int]].active.slots[3].value == k, k <= 8,
         decreases k,
     {
@@ -15850,6 +15856,7 @@ impl BorrowTrace {
             let h = self.heads[i];
             let p = self.loads[i];
             let next = self.heads[k as int];
+            assert(j+4 <= h && h+5 <= p && next == p+8);
             r.guard_at(h).test(fs,id,22,51,3,8,r.points[h],r.points[h+5]);
             assert(i < 8);
             r.saved_slot(fs,bytes,t,h+5,p+3,d,3,p+3);
