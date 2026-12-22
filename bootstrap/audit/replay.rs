@@ -1163,8 +1163,22 @@ mod call_regressions {
             let reason = if pc == 16 { "invalid get offset" } else { "tick limit exceeded" };
             assert_eq!(err,format!("fn {id}, source byte {}: {reason}",fs[id].code[pc].pos));
             assert_eq!(slots[..4],input[..4]);
-            assert_eq!(slots[4],literal((n+1) as u64));
             let pairs = &vm.heap.buffers()[slots[1].value as usize];
+            if pc == 48 {
+                assert_eq!(vm.stats.ticks-before,budget);
+                assert_eq!(slots[4],literal((n+2) as u64));
+                assert_eq!(stack,[literal(42)]);
+                let sums = &vm.heap.buffers()[slots[0].value as usize];
+                let digits_in_sums = fs[id].code[31].kind == Kind::Local(Local::Get(0));
+                let suffix_in_pairs = fs[id].code[36].kind == Kind::Local(Local::Get(1));
+                assert_eq!(&sums[40..],if digits_in_sums { &[48u64;3][..] } else { &[] });
+                assert_eq!(&pairs[42..],if suffix_in_pairs {
+                    b" ok bad )".map(u64::from).to_vec()
+                } else { vec![] });
+                assert_eq!(vm.heap.buffers()[slots[2].value as usize].len(),40);
+                return vm.bytes(slots[4].value).unwrap();
+            }
+            assert_eq!(slots[4],literal((n+1) as u64));
             assert_eq!(pairs[40],n as u64);
             if pc == 22 {
                 assert_eq!(pairs[41],(n+1) as u64);
@@ -1177,6 +1191,21 @@ mod call_regressions {
         let bytes = COMPILER.as_bytes();
         assert_eq!(observe(&fs,bytes,947,21),b" ok".repeat(44));
         assert_eq!(observe(&fs,bytes,948,22),b" ok".repeat(44));
+        // Stop before either load of the first publication. The VM runs
+        // without the column guard so misdirected writes remain visible.
+        let at_load = 948+8+5+129+2+17+2+12+2;
+        assert_eq!(observe(&fs,bytes,at_load,48),b" ( borrow000 ok bad )");
+        for (pc,op,wrong) in [
+            (31,Local::Get(0),&b" ( borrow ok bad )"[..]),
+            (36,Local::Get(1),b" ( borrow000"),
+            (39,Local::Push(9),b" ( borrow000 bad ok )"),
+        ] {
+            let saved = fs[id].code[pc].kind;
+            fs[id].code[pc].kind = Kind::Local(op);
+            assert!(!check_borrow_code(&fs,id,bytes));
+            assert_eq!(observe(&fs,bytes,at_load,48),wrong);
+            fs[id].code[pc].kind = saved;
+        }
         let Kind::Text { start, .. } = fs[id].code[1].kind else { panic!() };
         let mut changed = bytes.to_vec();
         changed[start+2] = b'x';

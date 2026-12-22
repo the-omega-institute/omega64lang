@@ -9686,14 +9686,18 @@ spec fn string_pc(i: int) -> int {
     if i < 2 { i+62 } else if i < 12 { i+71 } else if i < 16 { i+72 } else { i+76 }
 }
 
-#[verifier::opaque]
-spec fn column_strings(fs: Seq<Function>, id: usize, bytes: Seq<u8>) -> bool {
-    let c = fs[id as int].code@;
+spec fn column_helpers(fs: Seq<Function>) -> bool {
     let pair = fs[55];
-    &&& 56 < id < fs.len() && c.len() == 126 && sel_digits_code(fs,56,53)
+    &&& 56 < fs.len() && sel_digits_code(fs,56,53)
     &&& pair.slots == 4 && pair.args == 4 && pair.code@.len() == 12
     &&& pair.code@[11].kind == Kind::Finish
     &&& forall |j:int| 0 <= j < 11 ==> (#[trigger] pair.code@[j]).kind == SEL_PAIR@[j]
+}
+
+#[verifier::opaque]
+spec fn column_strings(fs: Seq<Function>, id: usize, bytes: Seq<u8>) -> bool {
+    let c = fs[id as int].code@;
+    &&& 56 < id < fs.len() && c.len() == 126 && column_helpers(fs)
     &&& forall |i:int| 0 <= i < 21 ==> (#[trigger] c[string_pc(i)]).kind == COLUMN_STRINGS@[i]
     &&& column_text(c[61].kind,bytes,SUB_TEXT@) && column_text(c[72].kind,bytes,ADD_TEXT@)
     &&& column_text(c[83].kind,bytes,SUM_TEXT@) && column_text(c[90].kind,bytes,ZERO_PAIR@)
@@ -11065,9 +11069,10 @@ impl SelPairCall {
         &&& self.exit.resume(fs,b)
     }
 
-    proof fn advance(self, fs: Seq<Function>, id: usize, bytes: Seq<u8>, a: RowPoint, b: RowPoint)
-        requires column_strings(fs,id,bytes), self.steps(fs,a,b),
-            a.active.id == id, a.active.vm.frame.pc == 92,
+    proof fn advance(self, fs: Seq<Function>, id: usize, a: RowPoint, b: RowPoint)
+        requires column_helpers(fs), self.steps(fs,a,b),
+            a.active.id == id, id < fs.len(), a.active.vm.frame.pc < fs[id as int].code@.len(),
+            a.active.kind(fs) == Kind::Call(55),
             a.active.vm.stack.len() == a.active.vm.frame.base+4,
             a.heaps.len() > 0, a.heaps.last().valid(),
         ensures ({
@@ -11079,7 +11084,7 @@ impl SelPairCall {
             let j = if v.stack[n+1].value == 0 {n+2} else {n+3};
             let r = v.stack[j].value as int;
             &&& b.active.id == id && b.active.slots == a.active.slots && b.callers == a.callers
-            &&& b.active.vm.frame.pc == 93 && b.active.vm.frame.depth == v.frame.depth
+            &&& b.active.vm.frame.pc == v.frame.pc+1 && b.active.vm.frame.depth == v.frame.depth
             &&& b.active.vm.frame.base == n && b.active.vm.fuel+12 == v.fuel
             &&& b.active.vm.stack == v.stack.take(n).push(arg(0))
             &&& b.heaps == a.heaps.push(z) && z.valid()
@@ -11089,7 +11094,6 @@ impl SelPairCall {
         }),
     {
         reveal(SelPairCall::steps);
-        reveal(column_strings);
         let v = a.active.vm;
         let n = v.frame.base as int;
         let s = v.stack.take(n);
@@ -11257,7 +11261,8 @@ impl ColumnStrings {
         assert(ext_equal(u.take(k),s));
         assert(y.words()[n] == x.words()[n]);
         assert(x.words()[d] == h.words()[d] && y.words()[d] == x.words()[d]);
-        self.pair.advance(fs,id,bytes,t[92],t[93]);
+        assert(fs[id as int].code@[string_pc(16)].kind == Kind::Call(55));
+        self.pair.advance(fs,id,t[92],t[93]);
         assert(fs[id as int].code@[string_pc(17)].kind == Kind::Op(22));
         crate::audit_rules::drop_row();
         assert(ext_equal(t[93].active.vm.stack.take(k),s));
@@ -14749,6 +14754,7 @@ impl ClockColumns {
 // four union entries from sel_logic_tables, and two from extra_tables.
 const UNION_TEXT: &[u8;8] = b" ( union";
 const BOARD_OK: &[u8;3] = b" ok";
+const BORROW_TEXT: &[u8;9] = b" ( borrow";
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -15681,7 +15687,20 @@ pub closed spec fn borrow_code(fs:Seq<Function>,id:usize) -> bool {
 }
 
 pub closed spec fn borrow_source(fs:Seq<Function>,id:usize,bytes:Seq<u8>) -> bool {
-    borrow_code(fs,id) && column_text(fs[id as int].code@[1].kind,bytes,BOARD_OK@)
+    let c = fs[id as int].code@;
+    &&& borrow_code(fs,id) && column_text(c[1].kind,bytes,BOARD_OK@)
+    &&& column_text(c[29].kind,bytes,BORROW_TEXT@)
+    &&& column_text(c[44].kind,bytes,ZERO_PAIR@)
+    &&& column_text(c[45].kind,bytes,ONE_PAIR@)
+    &&& c[30].kind == Kind::Local(Local::Set(4))
+    &&& c[31].kind == Kind::Local(Local::Get(4)) && c[32].kind == Kind::Local(Local::Get(3))
+    &&& c[33].kind == Kind::Local(Local::Push(3)) && c[34].kind == Kind::Call(56)
+    &&& c[35].kind == Kind::Op(22) && c[36].kind == Kind::Local(Local::Get(4))
+    &&& c[37].kind == Kind::Local(Local::Get(2)) && c[38].kind == Kind::Local(Local::Get(3))
+    &&& c[39].kind == Kind::Local(Local::Push(8)) && c[40].kind == Kind::Op(0)
+    &&& c[41].kind == Kind::Op(14) && c[42].kind == Kind::Local(Local::Push(1))
+    &&& c[43].kind == Kind::Op(7) && c[46].kind == Kind::Call(55)
+    &&& c[47].kind == Kind::Op(22)
 }
 }
 
@@ -15702,6 +15721,18 @@ pub fn check_borrow_code(fs:&[Function],id:usize,bytes:&[u8]) -> bool {
         && matches!(c[17].kind,Kind::Op(17)) && matches!(c[18].kind,Kind::End(Some(5)))
         && matches!(c[19].kind,Kind::Local(Get(1))) && matches!(c[20].kind,Kind::Local(Get(4)))
         && matches!(c[21].kind,Kind::Op(16))
+        && check_column_text(c[29].kind,bytes,BORROW_TEXT)
+        && check_column_text(c[44].kind,bytes,ZERO_PAIR)
+        && check_column_text(c[45].kind,bytes,ONE_PAIR)
+        && matches!(c[30].kind,Kind::Local(Local::Set(4)))
+        && matches!(c[31].kind,Kind::Local(Local::Get(4))) && matches!(c[32].kind,Kind::Local(Local::Get(3)))
+        && matches!(c[33].kind,Kind::Local(Local::Push(3))) && matches!(c[34].kind,Kind::Call(56))
+        && matches!(c[35].kind,Kind::Op(22)) && matches!(c[36].kind,Kind::Local(Local::Get(4)))
+        && matches!(c[37].kind,Kind::Local(Local::Get(2))) && matches!(c[38].kind,Kind::Local(Local::Get(3)))
+        && matches!(c[39].kind,Kind::Local(Local::Push(8))) && matches!(c[40].kind,Kind::Op(0))
+        && matches!(c[41].kind,Kind::Op(14)) && matches!(c[42].kind,Kind::Local(Local::Push(1)))
+        && matches!(c[43].kind,Kind::Op(7)) && matches!(c[46].kind,Kind::Call(55))
+        && matches!(c[47].kind,Kind::Op(22))
         && matches!(c[48].kind,Kind::Local(Get(0))) && matches!(c[49].kind,Kind::Local(Get(4)))
         && matches!(c[50].kind,Kind::Op(16))
 }
@@ -16856,27 +16887,258 @@ impl RowTrace {
     }
 }
 
-/// Trace indices, with no fixed number of successful visits. Each pair
-/// identifies the first instruction of the guard and the two loads at 48.
+impl RowTrace {
+    // In a checked trace a public push adds exactly one cell and no
+    // operation can undo it. Equal endpoint lengths rule out hidden pushes.
+    #[verifier::spinoff_prover]
+    proof fn table_growth(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,lo:int,hi:int,r:int)
+        requires self.column_edges(fs,bytes,t), 0 <= lo <= hi <= self.ready.len(),
+            self.watched_to(fs,t,hi), 0 <= r < 3,
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            0 < t && t+2 < self.points[0].heaps.last().words().len(),
+        ensures ({
+            let a = self.points[lo].heaps.last().words()[t+r]@.len();
+            let b = self.points[hi].heaps.last().words()[t+r]@.len();
+            &&& a <= b
+            &&& a == b ==> forall |j:int| lo <= j < hi ==>
+                (#[trigger] self.column_edge(fs,j)).destination(t) != r
+        }),
+        decreases hi-lo,
+    {
+        if lo < hi {
+            let i = hi-1;
+            self.table_growth(fs,bytes,t,lo,i,r);
+            assert(self.checked_at(fs,t,i));
+            self.projection_prefix(fs,bytes,t,i as nat);
+            self.projected_edge(fs,bytes,t,i);
+            let step = self.column_edge(fs,i);
+            step.sizes(bytes,t,self.points[0].heaps.last().words().len(),self.points[i].heaps.last(),r);
+            if self.points[lo].heaps.last().words()[t+r]@.len() ==
+                self.points[hi].heaps.last().words()[t+r]@.len() {
+                assert(step.destination(t) != r);
+                assert forall |j:int| lo <= j < hi implies
+                    (#[trigger] self.column_edge(fs,j)).destination(t) != r by {
+                    if j < i { assert(self.column_edge(fs,j).destination(t) != r); }
+                    else { assert(j == i); }
+                }
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn borrow_digits(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,d:nat,
+        a:int,q:int,call:SelDigitsCall)
+        requires self.column_edges(fs,bytes,t), borrow_source(fs,id,bytes), column_helpers(fs),
+            self.visits(id,a,29,d), a+5 < q <= self.ready.len(),
+            self.points[a].heaps.len() > 0, self.points[a].heaps.last().valid(),
+            call.caller == self.points[a+5], call.next == self.points[q], call.steps(fs,56,53),
+        ensures ({
+            let x = self.points[a];
+            let h = x.heaps.last();
+            let y = self.points[q];
+            let z = y.heaps.last();
+            let n = h.words().len() as int;
+            &&& y.active.id == id && y.active.vm.frame.pc == 35
+            &&& y.active.vm.frame.base == x.active.vm.frame.base
+            &&& y.active.vm.stack == x.active.vm.stack.push(arg(0))
+            &&& y.active.slots == x.active.slots.update(4,arg(n as u64))
+            &&& y.heaps.len() > 0 && z.valid() && z.words().len() == n+1
+            &&& z.words()[n]@ == ascii_column(BORROW_TEXT@) + sel_digits(x.active.slots[3].value,3)
+            &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        let x = self.points[a];
+        let s = x.active.vm.stack;
+        let h = x.heaps.last();
+        let n = h.words().len() as int;
+        let y = self.points[a+1];
+        let m = y.heaps.last();
+        let z = self.points[q].heaps.last();
+        crate::buffer_rules::replay_limits();
+        assert(n < u64::MAX);
+        assert(self.edge(fs,bytes,a));
+        assert(x.moved(fs,bytes,y,self.ready[a]));
+        x.literal_bytes(fs,bytes,y,self.ready[a],BORROW_TEXT@);
+        self.ordinary(fs,bytes,t,a+1);
+        assert(ext_equal(y.active.vm.stack.drop_last(),s));
+        let l = x.active.slots.update(4,arg(n as u64));
+        assert(self.points[a+2].active.slots == l);
+        self.read_table(fs,bytes,t,a+2,4);
+        self.read_table(fs,bytes,t,a+3,3);
+        self.ordinary(fs,bytes,t,a+4);
+        let v = call.caller.active.vm;
+        assert(v.stack == s.push(l[4]).push(l[3]).push(arg(3)));
+        assert(v.stack[s.len() as int].value == n);
+        assert(v.stack[s.len()+1] == x.active.slots[3]);
+        assert(ext_equal(v.stack.take(s.len() as int),s));
+        call.advance(fs,56,53);
+        assert forall |j:int| 0 <= j < n implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == m.words()[j] && m.words()[j] == h.words()[j]);
+        }
+    }
+
+    // At PC 35 the digits have returned. Load flags[8+i], select the
+    // suffix and append it to the same fresh word, not to a public table.
+    #[verifier::spinoff_prover]
+    proof fn borrow_args(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,q:int)
+        requires self.column_edges(fs,bytes,t), borrow_source(fs,id,bytes),
+            0 <= q && q+11 < self.ready.len(), ({
+                let a = self.points[q].active;
+                &&& a.id == id && a.vm.frame.pc == 35 && a.slots.len() == 7
+                &&& a.vm.stack.len() == a.vm.frame.base+1
+            }),
+        ensures ({
+            let a = self.points[q];
+            let b = self.points[q+9];
+            let n = a.active.vm.frame.base as int;
+            &&& b.active.id == id && b.active.vm.frame.pc == 44 && b.active.vm.frame.base == n
+            &&& b.active.slots == a.active.slots && b.heaps.last() == a.heaps.last()
+            &&& b.active.vm.stack.len() == n+2 && b.active.vm.stack[n] == a.active.slots[4]
+        }),
+    {
+        let a = self.points[q];
+        let n = a.active.vm.frame.base as int;
+        let s = a.active.vm.stack.take(n);
+        let l = a.active.slots;
+        crate::audit_rules::drop_row();
+        self.ordinary(fs,bytes,t,q);
+        assert(self.points[q+1].active.vm.stack == s);
+        self.read_table(fs,bytes,t,q+1,4);
+        self.read_table(fs,bytes,t,q+2,2);
+        self.read_table(fs,bytes,t,q+3,3);
+        self.ordinary(fs,bytes,t,q+4);
+        self.ordinary(fs,bytes,t,q+5);
+        crate::audit_rules::numeric_row(0);
+        let u = self.points[q+5].active.vm.stack;
+        assert(ext_equal(u.take(n+2),s.push(l[4]).push(l[2])));
+        let x = self.points[q+6];
+        let y = self.points[q+7];
+        let v = x.active.vm;
+        assert(v.stack.len() == n+3 && v.stack[n] == l[4]);
+        self.ordinary(fs,bytes,t,q+6);
+        let op = Kind::Op(14);
+        let h = x.heaps.last();
+        let z = y.heaps.last();
+        let ready = self.ready[q+6];
+        buffer_arity(op);
+        let out = choose |o| #[trigger] buffer_completion(op,bytes,&h,&z,v.stack,ready.stack,
+            v.fuel,ready.fuel,o,Ok(()));
+        assert(z == h);
+        assert(ready.stack == v.stack.take(n+1).push(out.unwrap().unwrap()));
+        assert(y.active.vm.stack[n] == l[4]);
+        self.ordinary(fs,bytes,t,q+7);
+        self.ordinary(fs,bytes,t,q+8);
+        crate::audit_rules::numeric_row(7);
+        assert(self.points[q+8].active.vm.stack.take(n+1)[n] == l[4]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn borrow_pair(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,q:int,p:int,
+        pair:SelPairCall)
+        requires self.column_edges(fs,bytes,t), borrow_source(fs,id,bytes), column_helpers(fs),
+            0 <= q && q+11 < p-1 && p <= self.ready.len(),
+            pair.steps(fs,self.points[q+11],self.points[p-1]), ({
+                let a = self.points[q].active;
+                let h = self.points[q].heaps.last();
+                &&& a.id == id && a.vm.frame.pc == 35 && a.slots.len() == 7
+                &&& a.vm.stack.len() == a.vm.frame.base+1
+                &&& h.valid() && a.slots[4].value+1 == h.words().len()
+            }),
+        ensures self.points[p].active.slots == self.points[q].active.slots,
+            forall |j:int| 0 <= j < self.points[q].active.slots[4].value ==>
+                (#[trigger] self.points[p].heaps.last().words()[j]) == self.points[q].heaps.last().words()[j],
+    {
+        self.borrow_args(fs,bytes,t,id,q);
+        let a = self.points[q+9];
+        let b = self.points[q+10];
+        let c = self.points[q+11];
+        let y = self.points[p-1];
+        let h = a.heaps.last();
+        let m = b.heaps.last();
+        let v = c.heaps.last();
+        let z = y.heaps.last();
+        assert(self.edge(fs,bytes,q+9));
+        assert(a.moved(fs,bytes,b,self.ready[q+9]));
+        a.literal_bytes(fs,bytes,b,self.ready[q+9],ZERO_PAIR@);
+        assert(self.edge(fs,bytes,q+10));
+        assert(b.moved(fs,bytes,c,self.ready[q+10]));
+        b.literal_bytes(fs,bytes,c,self.ready[q+10],ONE_PAIR@);
+        let n = a.active.vm.frame.base as int;
+        assert(c.active.vm.stack[n] == a.active.slots[4]);
+        pair.advance(fs,id,c,y);
+        self.ordinary(fs,bytes,t,p-1);
+        assert forall |j:int| 0 <= j < a.active.slots[4].value implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == v.words()[j]);
+            assert(v.words()[j] == m.words()[j] && m.words()[j] == h.words()[j]);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn borrow_body(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,d:nat,
+        a:int,q:int,p:int)
+        requires self.column_edges(fs,bytes,t), borrow_source(fs,id,bytes), column_helpers(fs),
+            self.visits(id,a,29,d), a+5 < q && q+11 < p-1 && p+3 <= self.ready.len(),
+            self.visits(id,p,48,d), self.watched_to(fs,t,self.ready.len() as int),
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            0 < t && t+2 < self.points[0].heaps.last().words().len(),
+            exists |call:SelDigitsCall| call.caller == self.points[a+5] && call.next == self.points[q]
+                && #[trigger] call.steps(fs,56,53),
+            exists |pair:SelPairCall| #[trigger] pair.steps(fs,self.points[q+11],self.points[p-1]),
+        ensures self.private_steps(fs,t,a,p),
+            self.points[p+3].active.slots[3] == self.points[a].active.slots[3],
+    {
+        let call = choose |call:SelDigitsCall| call.caller == self.points[a+5] && call.next == self.points[q]
+            && #[trigger] call.steps(fs,56,53);
+        let pair = choose |pair:SelPairCall| #[trigger] pair.steps(fs,self.points[q+11],self.points[p-1]);
+        self.projection_prefix(fs,bytes,t,a as nat);
+        self.borrow_digits(fs,bytes,t,id,d,a,q,call);
+        self.borrow_pair(fs,bytes,t,id,q,p,pair);
+        let h = self.points[a].heaps.last();
+        let m = self.points[q].heaps.last();
+        let z = self.points[p].heaps.last();
+        assert forall |j:int| t <= j <= t+2 implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == m.words()[j] && m.words()[j] == h.words()[j]);
+        }
+        self.table_growth(fs,bytes,t,a,p,0);
+        self.table_growth(fs,bytes,t,a,p,1);
+        self.table_growth(fs,bytes,t,a,p,2);
+        assert(z.words()[t as int] == h.words()[t as int]);
+        assert(z.words()[t+1] == h.words()[t+1]);
+        assert(z.words()[t+2] == h.words()[t+2]);
+        assert forall |j:int| a <= j < p implies (#[trigger] self.column_edge(fs,j)).destination(t) < 0 by {
+            let dest = self.column_edge(fs,j).destination(t);
+            assert(dest != 0 && dest != 1 && dest != 2);
+        }
+        self.read_table(fs,bytes,t,p,0);
+        self.read_table(fs,bytes,t,p+1,4);
+        self.table_op(fs,bytes,t,p+2);
+    }
+}
+
+/// Trace indices, with no fixed number of successful visits. Each entry
+/// identifies a guard, a return from sel_digits and the loads at 48.
 pub struct BorrowTrace {
     pub logic: LogicTrace,
     pub heads: Seq<int>,
+    pub returns: Seq<int>,
     pub loads: Seq<int>,
 }
 
 impl BorrowTrace {
-    spec fn visit(self,r:RowTrace,fs:Seq<Function>,t:u64,id:usize,d:nat,i:int) -> bool {
+    spec fn visit(self,r:RowTrace,fs:Seq<Function>,id:usize,d:nat,i:int) -> bool {
         let h = self.heads[i];
         let p = self.loads[i];
         let a = r.points[h];
         let next = self.heads[i+1];
-        &&& h+5 <= p && next == p+8
+        let q = self.returns[i];
+        &&& h+10 < q && q+11 < p-1 && next == p+8
         &&& r.visits(id,h,22,d) && r.visits(id,h+5,29,d)
         &&& r.guard_at(h).steps(fs,id,a,r.points[h+5])
         &&& r.visits(id,p,48,d) && r.visits(id,p+3,51,d)
-        &&& r.live_slot(fs,h+5,p+3,d,3)
+        &&& exists |call:SelDigitsCall| call.caller == r.points[h+10] && call.next == r.points[q]
+            && #[trigger] call.steps(fs,56,53)
+        &&& exists |pair:SelPairCall| #[trigger] pair.steps(fs,r.points[q+11],r.points[p-1])
         &&& r.tail_at(p+3).steps(fs,id,r.points[p+3],r.points[next])
-        &&& r.private_steps(fs,t,h+5,p)
     }
 
     pub closed spec fn steps(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize) -> bool {
@@ -16886,9 +17148,9 @@ impl BorrowTrace {
         let end = self.heads.last();
         &&& borrow_code(fs,id) && r.extra_scope(fs,parent,id,j)
         &&& self.logic.steps(r,fs,t,parent,start)
-        &&& self.heads.len() == self.loads.len()+1
+        &&& self.heads.len() == self.loads.len()+1 && self.returns.len() == self.loads.len()
         &&& r.pad_input(fs,bytes,t,id,start,self.heads[0])
-        &&& forall |i:int| 0 <= i < self.loads.len() ==> #[trigger] self.visit(r,fs,t,id,d,i)
+        &&& forall |i:int| 0 <= i < self.loads.len() ==> #[trigger] self.visit(r,fs,id,d,i)
         &&& r.visits(id,end,22,d) && end+6 == r.ready.len()
         &&& r.guard_at(end).steps(fs,id,r.points[end],r.points.last())
     }
@@ -16915,7 +17177,7 @@ impl RowTrace {
 impl BorrowTrace {
     spec fn bound(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize) -> bool {
         let a = r.points[0].active;
-        &&& self.steps(r,fs,bytes,t,parent,id) && sum_code(fs,id)
+        &&& self.steps(r,fs,bytes,t,parent,id) && sum_code(fs,id) && column_helpers(fs)
         &&& r.points[0].heaps.len() > 0 && r.points[0].heaps.last().valid()
         &&& 0 < t && t+2 < r.points[0].heaps.last().words().len()
         &&& r.points[0].heaps.last().words()[t+1]@.len() == 16
@@ -16990,14 +17252,15 @@ impl BorrowTrace {
             self.prefix(r,fs,bytes,t,parent,id,i as nat);
             let j = self.parent_reads();
             let d = r.points[j+4].callers.len();
-            assert(self.visit(r,fs,t,id,d,i));
+            assert(self.visit(r,fs,id,d,i));
             let h = self.heads[i];
             let p = self.loads[i];
             let next = self.heads[k as int];
             assert(j+4 <= h && h+5 <= p && next == p+8);
             r.guard_at(h).test(fs,id,22,51,3,8,r.points[h],r.points[h+5]);
             assert(i < 8);
-            r.saved_slot(fs,bytes,t,h+5,p+3,d,3,p+3);
+            self.initial(r,fs,bytes,t,parent,id);
+            r.borrow_body(fs,bytes,t,id,d,h+5,self.returns[i],p);
             assert(r.points[p+3].active.slots[3].value == i);
             r.tail_at(p+3).increment(fs,id,22,51,3,8,r.points[p+3],r.points[next]);
             self.connect(r,fs,bytes,t,parent,id);
@@ -17074,6 +17337,7 @@ impl ColumnCall {
         let n = run.ready.len();
         assert(run.points[n as int] == tail.start());
         let b = choose |b:BorrowTrace| #[trigger] b.steps(run,fs,bytes,t,parent,extra);
+        reveal(column_strings);
         assert(b.bound(run,fs,bytes,t,parent,extra));
         b.complete(run,fs,bytes,t,parent,extra);
         let j = b.parent_reads();
