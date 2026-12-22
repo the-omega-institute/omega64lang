@@ -21,7 +21,7 @@
       ":default"
     ],
     "branch_creation_base_ref": ":default",
-    "timeout_minutes": 45,
+    "timeout_minutes": 65,
     "bootstrap": [
       "sh",
       ".chrono-harness/ci/bootstrap.sh"
@@ -40,7 +40,7 @@
     "rust-proof-policy": {
       "name": "Verify omega64lang and registered Rust project policy",
       "runs_on": "ubuntu-24.04",
-      "timeout_minutes": 45,
+      "timeout_minutes": 65,
       "bootstrap": [
         "sh",
         ".chrono-harness/ci/bootstrap.sh"
