@@ -6,14 +6,14 @@ Run `sh verify.sh --bootstrap /absolute/new/directory` with Rust 1.100.1.
 From the resulting directory use `C/compiler` with the ordinary arguments below,
 or `C/compiler --self compiler.o64 next` to regenerate program.rs and program.nodes.
 [The build](bootstrap/build.sh) assembles compiler.o64 from twelve .o64 files.
-The Rust seed interprets this source once. After A exits and is removed,
+Before the seed runs, `omega64-audit --compiler-source` checks the assembled
+source. The Rust seed interprets it once. After A exits and is removed,
 B compiles the same source into C, and C into D. Each generation is compiled
 in its own directory with only program.rs and Rust 2021. Publication requires
 byte equality of the Rust, node tables and executables. B and C are delivered.
 The bootstrap receipt records the compiler source digest, seed digest and
-rustc version. Production builds and bootstrap require no kernel checkout.
-The full verification command also runs [historical comparisons](tests/oracle/Cargo.toml)
-in a separate Cargo workspace with its own lockfile and the pinned 0.1.0 dependency.
+rustc version. Builds, bootstrap and [differential tests](tests/oracle/Cargo.toml)
+use only local Cargo packages. The tests have their own workspace and lockfile.
 
 [Native lowering](bootstrap/native.o64) compiles postfix functions from
 [runtime.o64](bootstrap/runtime.o64) for stack, buffers, quotas, files and
@@ -94,8 +94,9 @@ and checks that the proof's rejection guard is the one in the actual row.
 For all 33 opcodes and all three u64 arguments, the proof covers
 [operand validity](crates/omega64lang-core/src/native_laws.rs), the raw
 zero on invalid input and the [frozen result relation](crates/omega64lang-core/src/native_k5.rs)
-on valid input. The latter file contains the verbatim definitions from
-omega64mm0 0.1.0. The K5 relation for resolved operands has no reference flags.
+on valid input. The file preserves the K5 definitions from omega64mm0 0.1.0
+as local specifications. The build does not fetch or run that release.
+The K5 relation for resolved operands has no reference flags.
 The independent graph check retains the actual flags and original references.
 A failed guard reaches the Rust assertion before evaluation. The mathematical
 [division relation](crates/omega64lang-core/src/division_proof.rs) distinguishes
@@ -142,7 +143,7 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 
 For a program using any of the 33 operations, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
-[64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0).
+[64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/45f8edcf77a1ade242903f86f3bad69b035b5fed/spec/genesis.mm0).
 The ordinary and `--selectors` entries share this path. Its four outputs are
 `program.rs`, `program.nodes`, `program.mm0` and `program.mm1`. Compile MM1
 with `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb`.
@@ -226,7 +227,7 @@ as `column-genesis.mm0` and run C with a fresh output path.
 target/release/omega64lang-cli tests/example.o64 column-genesis.mm0 target/example
 ```
 
-Each nonempty line is one mnemonic from the [kernel](https://github.com/the-omega-institute/omega64mm0)
+Each nonempty line is one mnemonic from the [kernel operation table](https://github.com/the-omega-institute/omega64mm0/blob/45f8edcf77a1ade242903f86f3bad69b035b5fed/spec/judgments.md#primitive-relations)
 and three operands. Use unsigned decimal, 0x hex or $N to refer to a previous
 zero-based row. A hash starts a comment. Maximum 4096 instructions and 512 KiB.
 The compiler rejects undefined instructions. Generated Rust
@@ -278,12 +279,12 @@ perform both permutations explicitly with masks, shifts and unions for all
 Decode these fields first to preserve the original matrix coordinates.
 
 [Science replay](https://github.com/the-omega-institute/omega64mmX) supplies
-independent expectations. The reference and emitted program share the K0
-contract, source graph, Rust toolchain and machine integer operations. The
-reference uses packed lanes and explicit Hamilton formulas. Generated code
-uses guarded lanes and multiplies quaternion basis vectors. The separate
-[Rust test oracle](crates/omega64lang-core/src/execute.rs) checks individual
-lanes. Its differential tests report accepted and rejected calls per operation.
+independent expectations. The [differential tests](tests/oracle/differential.rs)
+check row values and the first failure against [individual word operations](crates/omega64lang-core/src/execute.rs).
+They also check source and goal syntax against explicit expected cases.
+The CLI tests compare those word operations with [replay_value](crates/omega64lang-core/src/business_graph.rs)
+and report accepted and rejected calls for each operation. Both sides share K0,
+Rust and machine integer semantics.
 Verus covers digit accumulation, prefix lookups, selected slot domains,
 board provenance through bit operations and bit change masks.
 The arithmetic proof covers bounds and selected contracts of the Rust oracle.
