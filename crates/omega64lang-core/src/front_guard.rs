@@ -4157,7 +4157,13 @@ pub fn check_trial_pair(fs: &[Function], id: usize, child: usize, p: usize, mask
 
 #[cfg(verus_keep_ghost)]
 verus! {
-/// Both long_div and sel_column_tables count from the Loop to the final increment.
+/// A unit counter can use a literal bound or a heap length as its limit.
+spec fn counter_back(fs:Seq<Function>,id:usize,head:int,tail:int,k:usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& id < fs.len() && 0 <= head < tail && tail+5 < c.len() <= usize::MAX
+    &&& counter(c,tail,k,1) && c[tail+4].kind == Kind::End(Some(head as usize))
+}
+
 spec fn counted_loop(fs: Seq<Function>, id: usize, head: int, tail: int, slot: usize, limit: u64) -> bool {
     let c = fs[id as int].code@;
     &&& id < fs.len()
@@ -4169,11 +4175,7 @@ spec fn counted_loop(fs: Seq<Function>, id: usize, head: int, tail: int, slot: u
     &&& c[head+4].kind == Kind::If((head+7) as usize)
     &&& c[head+5].kind == Kind::Break((tail+5) as usize)
     &&& c[head+6].kind == Kind::End(None)
-    &&& c[tail].kind == Kind::Local(Local::Get(slot))
-    &&& c[tail+1].kind == Kind::Local(Local::Push(1))
-    &&& c[tail+2].kind == Kind::Op(0)
-    &&& c[tail+3].kind == Kind::Local(Local::Set(slot))
-    &&& c[tail+4].kind == Kind::End(Some(head as usize))
+    &&& counter_back(fs,id,head,tail,slot)
 }
 
 pub closed spec fn div_loop_code(fs: Seq<Function>, id: usize, head: int, tail: int) -> bool {
@@ -4278,7 +4280,7 @@ impl DivTail {
 
     proof fn increment(self, fs: Seq<Function>, id: usize, head: int, tail: int,
         slot: usize, limit: u64, a: RowPoint, b: RowPoint)
-        requires counted_loop(fs,id,head,tail,slot,limit), self.steps(fs,id,a,b),
+        requires counter_back(fs,id,head,tail,slot), self.steps(fs,id,a,b),
             a.active.id == id, slot < a.active.slots.len(), a.active.slots[slot as int].value < limit,
             a.active.vm.frame.pc == tail, a.active.vm.stack.len() == a.active.vm.frame.base,
         ensures b.callers == a.callers, b.heaps == a.heaps, b.active.id == id,
@@ -20279,6 +20281,10 @@ pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize
     &&& c[14].kind == Kind::Op(12) && c[15].kind == Kind::Call(ordered)
     &&& d[228].kind == Kind::Local(Local::Get(23)) && d[229].kind == Kind::Local(Local::Get(14))
     &&& d[230].kind == Kind::Op(16)
+    &&& d[244].kind == Kind::Loop && d[245].kind == Kind::Local(Local::Get(10))
+    &&& d[246].kind == Kind::Local(Local::Get(23)) && d[247].kind == Kind::Op(13)
+    &&& d[248].kind == Kind::Op(10) && d[249].kind == Kind::If(252)
+    &&& d[250].kind == Kind::Break(277) && counter_back(fs,ordered,244,272,10)
     &&& column_text(d[252].kind,bytes,PART_PREFIX@) && d[253].kind == Kind::Local(Local::Set(21))
     &&& d[254].kind == Kind::Local(Local::Get(21)) && d[255].kind == Kind::Local(Local::Get(10))
     &&& d[256].kind == Kind::Op(21)
@@ -20308,6 +20314,13 @@ pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
         && matches!(c[14].kind,Kind::Op(12)) && matches!(c[15].kind,Kind::Call(k) if k == ordered)
         && matches!(d[228].kind,Kind::Local(Get(23))) && matches!(d[229].kind,Kind::Local(Get(14)))
         && matches!(d[230].kind,Kind::Op(16))
+        && matches!(d[244].kind,Kind::Loop) && matches!(d[245].kind,Kind::Local(Get(10)))
+        && matches!(d[246].kind,Kind::Local(Get(23))) && matches!(d[247].kind,Kind::Op(13))
+        && matches!(d[248].kind,Kind::Op(10)) && matches!(d[249].kind,Kind::If(252))
+        && matches!(d[250].kind,Kind::Break(277))
+        && matches!(d[272].kind,Kind::Local(Get(10))) && matches!(d[273].kind,Kind::Local(Push(1)))
+        && matches!(d[274].kind,Kind::Op(0)) && matches!(d[275].kind,Kind::Local(Set(10)))
+        && matches!(d[276].kind,Kind::End(Some(244)))
         && check_column_text(d[252].kind,bytes,PART_PREFIX) && matches!(d[253].kind,Kind::Local(Set(21)))
         && matches!(d[254].kind,Kind::Local(Get(21))) && matches!(d[255].kind,Kind::Local(Get(10)))
         && matches!(d[256].kind,Kind::Op(21))
@@ -20741,6 +20754,7 @@ impl RowTrace {
             &&& e.slots[0].value == 1 && e.slots[0].origin.is_none() && token_bytes(&z,1,source)
             &&& e.slots[1].value == n && e.slots[1].origin.is_none() && op_names_table(z,n)
             &&& e.slots[2].value == n+34 && e.slots[2].origin.is_none() && z.words()[n+34]@.len() == 0
+            &&& e.slots[10].value == 0 && e.slots[10].origin.is_none()
             &&& z.words().len() == n+35
             &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
         }),
@@ -20765,6 +20779,7 @@ impl RowTrace {
         assert(e.id == ordered && e.vm.frame.base == 0);
         assert(e.slots[0] == q.active.vm.stack[0] && e.slots[1] == q.active.vm.stack[1]);
         assert(e.slots[2] == q.active.vm.stack[2]);
+        assert(e.slots[10] == arg(0));
         crate::buffer_rules::replay_limits();
         assert forall |j:int| 0 <= j < n implies #[trigger] z.words()[j] == h.words()[j] by {
             assert(z.words()[j] == y.words()[j] && y.words()[j] == h.words()[j]);
@@ -20813,6 +20828,338 @@ impl RowTrace {
 }
 
 pub closed spec fn main_prefix() -> Seq<u8> { PROGRAM_PREFIX@ }
+
+/// PC244..249 take the table length from the VM heap. A true
+/// comparison executes Break at 250, a false one starts a request.
+impl RowTrace {
+    spec fn ordered_index_test(self,fs:Seq<Function>,id:usize,to:RowPoint) -> bool {
+        let q = self.points;
+        &&& q.len() == 7 && self.ready.len() == 6
+        &&& string_dispatch(fs,id,q[0],q[1])
+        &&& string_local(fs,id,q[1],q[2]) && string_local(fs,id,q[2],q[3])
+        &&& q[3].moved(fs,seq![],q[4],self.ready[3])
+        &&& q[4].active.slots == q[5].active.slots && q[4].callers == q[5].callers
+        &&& q[4].heaps == q[5].heaps && blank_op(fs,id,q[4].active.vm,q[5].active.vm)
+        &&& string_dispatch(fs,id,q[5],q[6])
+        &&& if q[5].active.vm.stack.last().value == 0 { q[6] == to }
+            else { string_dispatch(fs,id,q[6],to) }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_index_branch(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,to:RowPoint)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.ordered_index_test(fs,id,to),
+            ({
+                let a = self.points[0];
+                &&& a.active.vm.frame.pc == 244 && a.active.slots.len() == 24
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = self.points[0];
+            let h = a.heaps.last();
+            let t = a.active.slots[23].value as int;
+            let n = h.words()[t]@.len();
+            &&& 0 < t < h.words().len() && n <= u64::MAX
+            &&& to.active.slots == a.active.slots && to.heaps.last() == h
+            &&& init_frame(a,to,if a.active.slots[10].value == n {277int} else {252int},11)
+        }),
+    {
+        let q = self.points;
+        let a = q[0];
+        let s = a.active.vm.stack;
+        let l = a.active.slots;
+        let t = l[23].value as int;
+        let h = a.heaps.last();
+        let x = q[3].active.vm;
+        let z = q[4].heaps.last();
+        let y = q[4].active.vm;
+        let r = self.ready[3];
+        let k = Kind::Op(13);
+        let n = h.words()[t]@.len();
+        assert(q[1].active.vm.frame.pc == 245);
+        assert(q[2].active.vm.stack == s.push(l[10]));
+        assert(q[3].active.kind(fs) == k && x.stack == s.push(l[10]).push(l[23]));
+        buffer_arity(k);
+        let out = choose |o| #[trigger] buffer_completion(k,seq![],&h,&z,x.stack,r.stack,
+            x.fuel,r.fuel,o,Ok(()));
+        let args = x.stack.subrange(x.stack.len()-1,x.stack.len() as int);
+        assert(args[0] == l[23]);
+        assert(buffer_effect(k,seq![],&h,&z,args,out));
+        assert(out == returned(n as u64) && h == z);
+        assert(n == h.words()[t].len());
+        assert(y.stack == s.push(l[10]).push(arg(n as u64)));
+        blank_binary(fs,id,y,q[5].active.vm,s,l[10],arg(n as u64),10);
+        assert(q[6].active.vm.stack == s);
+        if l[10].value == n {
+            assert(q[6].active.vm.frame.pc == 250);
+        }
+    }
+}
+
+/// One observed visit. The body includes render and publish, starting
+/// at the request and stopping just before the counter increment.
+pub struct OrderedRead {
+    pub test:RowTrace,
+    pub request:RowTrace,
+    pub scan:ParseLines,
+    pub body:RowTrace,
+    pub back:DivTail,
+}
+
+pub struct OrderedParts {
+    pub start:RowTrace,
+    pub reads:Seq<OrderedRead>,
+    pub stop:RowTrace,
+    pub exit:RowPoint,
+}
+
+impl OrderedParts {
+    spec fn at(self,i:int) -> RowPoint {
+        if i == self.reads.len() { self.stop.points[0] } else { self.reads[i].test.points[0] }
+    }
+
+    spec fn table(self) -> u64 { self.at(0).active.slots[23].value }
+    pub closed spec fn handles(self) -> Seq<u64> {
+        self.at(0).heaps.last().words()[self.table() as int]@
+    }
+
+    spec fn visit(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,i:int) -> bool {
+        let v = self.reads[i];
+        let u = v.body;
+        let t = self.table();
+        let d = v.scan.request.callers.len();
+        &&& v.test.ordered_index_test(fs,id,v.request.points[0])
+        &&& v.request.ordered_part_steps(fs,bytes,id,v.scan)
+        &&& v.scan.render_steps(fs) && v.scan.caller.call(fs,v.scan.entry)
+        &&& u.kept_path(fs,bytes,t,t as nat+1) && u.ready.len() >= 4
+        &&& u.points[0] == v.scan.request && u.points[1] == v.scan.render
+        &&& u.points[3] == v.scan.caller && u.points[4] == v.scan.entry
+        &&& u.live_slot(fs,0,u.ready.len() as int,d,10) && u.live_slot(fs,0,u.ready.len() as int,d,23)
+        &&& u.points.last().callers.len() == d && u.points.last().active.vm.frame.pc == 272
+        &&& u.points.last().active.vm.frame.base == u.points.last().active.vm.stack.len()
+        &&& v.back.steps(fs,id,u.points.last(),self.at(i+1))
+    }
+
+    /// Trace boundaries are observations. No visit count, table length,
+    /// initial part value, chosen subscript or arithmetic result is supplied.
+    pub closed spec fn observed(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+        let r = self.start;
+        let d = r.points[0].callers.len();
+        &&& r.kept_path(fs,bytes,0,1)
+        &&& r.live_slot(fs,0,r.ready.len() as int,d,10)
+        &&& r.points.last() == self.at(0) && self.at(0).callers.len() == d
+        &&& self.at(0).active.vm.frame.pc == 244
+        &&& self.at(0).active.vm.stack.len() == self.at(0).active.vm.frame.base
+        &&& forall |i:int| 0 <= i < self.reads.len() ==> #[trigger] self.visit(fs,bytes,id,i)
+        &&& self.stop.ordered_index_test(fs,id,self.exit) && self.exit.active.vm.frame.pc == 277
+    }
+
+    spec fn position(self,id:usize,i:nat) -> bool {
+        let a = self.at(i as int);
+        let t = self.table();
+        let h = a.heaps.last();
+        &&& a.active.id == id && a.active.vm.frame.pc == 244 && a.active.slots.len() == 24
+        &&& a.active.vm.stack.len() == a.active.vm.frame.base
+        &&& a.active.slots[10].value == i <= self.handles().len() && a.active.slots[23].value == t
+        &&& a.heaps.len() > 0 && h.valid() && 0 < t < h.words().len()
+        &&& h.words()[t as int]@ == self.handles()
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_index_start(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,launch:RowTrace,table:RowTrace,input:Seq<u8>)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            launch.main_ordered_steps(fs,bytes,main,names,table,self.start.points[0]),
+            token_bytes(&launch.points[0].heaps.last(),1,input),
+        ensures self.position(id,0),
+    {
+        let r = self.start;
+        let a = r.points[0];
+        launch.main_ordered_input(fs,bytes,main,names,id,render,table,a,input);
+        let k = r.ready.len();
+        r.saved_slot(fs,bytes,0,0,k as int,a.callers.len(),10,k as int);
+        r.table_prefix(fs,bytes,0,1,k);
+        assert(r.points[k as int] == self.at(0));
+        assert(self.at(0).active.slots[10].value == 0);
+        assert(self.at(0).heaps.last().valid());
+        if self.reads.len() == 0 {
+            self.stop.ordered_index_branch(fs,bytes,main,names,id,render,self.exit);
+        } else {
+            assert(self.visit(fs,bytes,id,0));
+            let v = self.reads[0];
+            v.test.ordered_index_branch(fs,bytes,main,names,id,render,v.request.points[0]);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_index_next(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,i:nat)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            i < self.reads.len(), self.position(id,i),
+        ensures self.position(id,i+1), ({
+            let v = self.reads[i as int];
+            let a = v.request.points[0];
+            let s = v.scan.request.active.vm.stack;
+            &&& a.active.slots[10].value == i && i < self.handles().len()
+            &&& s.len() >= 4 && s[s.len()-4].value == self.handles()[i as int]
+            &&& v.scan.request.active.vm.fuel+29 == self.at(i as int).active.vm.fuel
+            &&& self.at(i+1int).active.vm.fuel+7 == v.body.points.last().active.vm.fuel
+        }),
+    {
+        let v = self.reads[i as int];
+        let a = v.request.points[0];
+        let t = self.table();
+        assert(self.visit(fs,bytes,id,i as int));
+        assert(self.at(i as int) == v.test.points[0]);
+        v.test.ordered_index_branch(fs,bytes,main,names,id,render,a);
+        assert(i < self.handles().len() <= u64::MAX);
+        v.request.ordered_part_request(fs,bytes,main,names,id,render,v.scan);
+        let p = v.scan.request;
+        let s = p.active.vm.stack;
+        let u = v.body;
+        let k = u.ready.len();
+        let h = p.heaps.last();
+        assert(h.words()[t as int] == a.heaps.last().words()[t as int]);
+        assert(s[s.len()-4].value == self.handles()[i as int]);
+        let d = p.callers.len();
+        u.saved_slot(fs,bytes,t,0,k as int,d,10,k as int);
+        u.saved_slot(fs,bytes,t,0,k as int,d,23,k as int);
+        u.table_prefix(fs,bytes,t,t as nat+1,k);
+        let b = u.points.last();
+        assert(u.points[k as int] == b && b.heaps.last().words()[t as int] == h.words()[t as int]);
+        v.back.increment(fs,id,244,272,10,u64::MAX,b,self.at(i+1int));
+    }
+
+    proof fn ordered_index_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,k:nat)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            self.position(id,0), k <= self.reads.len(),
+        ensures self.position(id,k),
+        decreases k,
+    {
+        if k > 0 {
+            self.ordered_index_prefix(fs,bytes,main,names,id,render,(k-1) as nat);
+            self.ordered_index_next(fs,bytes,main,names,id,render,(k-1) as nat);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_index_coverage(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,launch:RowTrace,table:RowTrace,input:Seq<u8>)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            launch.main_ordered_steps(fs,bytes,main,names,table,self.start.points[0]),
+            token_bytes(&launch.points[0].heaps.last(),1,input),
+        ensures self.reads.len() == self.handles().len(),
+            self.exit.active.slots[10].value == self.reads.len(),
+            forall |i:int| 0 <= i < self.reads.len() ==> {
+                let v = #[trigger] self.reads[i];
+                let s = v.scan.request.active.vm.stack;
+                &&& v.request.points[0].active.slots[10].value == i
+                &&& s.len() >= 4 && s[s.len()-4].value == self.handles()[i]
+            },
+    {
+        self.ordered_index_start(fs,bytes,main,names,id,render,launch,table,input);
+        let k = self.reads.len();
+        self.ordered_index_prefix(fs,bytes,main,names,id,render,k);
+        assert(self.at(k as int) == self.stop.points[0]);
+        self.stop.ordered_index_branch(fs,bytes,main,names,id,render,self.exit);
+        assert forall |i:int| 0 <= i < self.reads.len() implies {
+            let v = #[trigger] self.reads[i];
+            let s = v.scan.request.active.vm.stack;
+            &&& v.request.points[0].active.slots[10].value == i
+            &&& s.len() >= 4 && s[s.len()-4].value == self.handles()[i]
+        } by {
+            self.ordered_index_prefix(fs,bytes,main,names,id,render,i as nat);
+            self.ordered_index_next(fs,bytes,main,names,id,render,i as nat);
+        }
+    }
+}
+
+impl OrderedParts {
+    pub closed spec fn assembled(self,fs:Seq<Function>,bytes:Seq<u8>,n:int,
+        push:RowTrace,after:RowTrace) -> bool {
+        let t = push.points[0].active.slots[23].value;
+        &&& after.points[0] == push.points[3] && after.points.last() == self.at(0)
+        &&& after.ordered_part_span(fs,bytes,n)
+        &&& after.live_slot(fs,0,after.ready.len() as int,after.points[0].callers.len(),23)
+        &&& forall |i:int| #![trigger after.edit_at(fs,t,i)] 0 <= i < after.ready.len() ==>
+            matches!(after.edit_at(fs,t,i),None | Some(RowEdit::Append(_)))
+    }
+
+    /// Select by the append event, never by a local supplied by the caller.
+    pub open spec fn index(push:RowTrace) -> int {
+        let a = push.points[0];
+        a.heaps.last().words()[a.active.slots[23].value as int]@.len() as int
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_index_input(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,launch:RowTrace,table:RowTrace,input:Seq<u8>,prior:RowTrace,
+        push:RowTrace,after:RowTrace,between:RowTrace,s:Seq<u8>,parse:usize,parent:usize,pc:int)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            launch.main_ordered_steps(fs,bytes,main,names,table,self.start.points[0]),
+            token_bytes(&launch.points[0].heaps.last(),1,input), render_rows(fs,parse,render,parent,pc),
+            prior.points[0] == self.start.points[0] && prior.points.last() == push.points[0],
+            push.ordered_part_push_steps(fs,id),
+            ({
+                let n = launch.points[0].heaps.last().words().len() as int;
+                let a = push.points[0];
+                let l = a.active.slots;
+                let t = l[23].value;
+                &&& prior.ordered_part_span(fs,bytes,n)
+                &&& token_bytes(&a.heaps.last(),l[14].value,s)
+                &&& t != l[14].value && n+34 <= t
+                &&& self.assembled(fs,bytes,n,push,after)
+                &&& Self::index(push) < self.reads.len() ==> between.ordered_part_path(fs,bytes,n,
+                    push,self.reads[Self::index(push)].request)
+            }),
+        ensures ({
+            let j = Self::index(push);
+            let v = self.reads[j];
+            let e = v.scan.entry;
+            let n = launch.points[0].heaps.last().words().len() as int;
+            &&& 0 <= j < self.reads.len() == self.handles().len()
+            &&& v.request.points[0].active.slots[10].value == j
+            &&& self.handles()[j] == push.points[0].active.slots[14].value
+            &&& v.scan.render_input(fs,render,parse,s)
+            &&& e.active.slots[0].value == self.handles()[j]
+            &&& token_bytes(&e.heaps.last(),e.active.slots[0].value,s)
+            &&& e.active.slots[1].value == n && op_names_table(e.heaps.last(),n)
+            &&& e.heaps.last().words()[v.scan.render.active.slots[1].value as int]@ == ordered_prefix(j as u64)
+        }),
+    {
+        self.ordered_index_coverage(fs,bytes,main,names,id,render,launch,table,input);
+        launch.main_ordered_input(fs,bytes,main,names,id,render,table,prior.points[0],input);
+        let n = launch.points[0].heaps.last().words().len() as int;
+        prior.ordered_part_saved(fs,bytes,n,1);
+        push.ordered_part_push(fs,bytes,main,names,id,render);
+        let a = push.points[0];
+        let t = a.active.slots[23].value;
+        let h = a.heaps.last();
+        let z = after.points[0].heaps.last();
+        let j = Self::index(push);
+        assert(h.edited(&z,t as usize,h.words()[t as int]@.push(a.active.slots[14].value)));
+        assert(z.words()[t as int]@[j] == a.active.slots[14].value);
+        assert(retains(&h,&z,n as u64,(n+34) as nat));
+        main_names_preserve(h,z,n);
+        after.ordered_part_saved(fs,bytes,n,23);
+        assert(t == self.table());
+        assert forall |i:int| 0 <= i < after.ready.len() implies #[trigger] after.edge(fs,bytes,i)
+            && matches!(after.edit_at(fs,t,i),None | Some(RowEdit::Append(_))) by {
+            assert(matches!(after.edit_at(fs,t,i),None | Some(RowEdit::Append(_))));
+        }
+        after.ordered_part_retained(fs,bytes,t,j,after.ready.len());
+        assert(after.points[after.ready.len() as int] == self.at(0));
+        assert(j < self.handles().len() && j < self.reads.len());
+        let v = self.reads[j];
+        assert(v.request.points[0].active.slots[10].value == j);
+        assert(self.visit(fs,bytes,id,j));
+        assert(between.ordered_part_interval(fs,bytes,n,push,v.request));
+        launch.ordered_part_input(fs,bytes,main,names,id,render,table,prior,push,between,
+            v.request,v.scan,parse,parent,pc,input,s);
+    }
+}
 
 /// The success path from the first instruction of a segment dispatch
 /// through the render call. Index 7 is the actual parts[part] lookup.
@@ -20898,6 +21245,7 @@ impl RowTrace {
             let z = q.heaps.last();
             &&& 0 < t && part < h.words()[t]@.len()
             &&& q.active.id == ordered && q.active.vm.frame.pc == 265
+            &&& q.active.slots.len() == 24 && q.active.slots[10] == l[10] && q.active.slots[23] == l[23]
             &&& q.active.kind(fs) == Kind::Call(render) && q.active.vm.fuel + 18 == a.active.vm.fuel
             &&& q.active.vm.stack == a.active.vm.stack.push(arg(h.words()[t]@[part]))
                 .push(arg(n as u64)).push(l[1]).push(l[2])
@@ -21053,7 +21401,7 @@ impl RowTrace {
         &&& self.live_slot(fs,0,p,d,1) && self.live_slot(fs,0,p,d,2)
     }
 
-    pub closed spec fn ordered_part_interval(self,fs:Seq<Function>,bytes:Seq<u8>,n:int,
+    pub closed spec fn ordered_part_path(self,fs:Seq<Function>,bytes:Seq<u8>,n:int,
         push:RowTrace,tail:RowTrace) -> bool {
         let p = push.points[0];
         let src = p.active.slots[14].value;
@@ -21064,7 +21412,13 @@ impl RowTrace {
         &&& self.kept_path(fs,bytes,src,src as nat+1)
         &&& forall |i:int| #![trigger self.edit_at(fs,t,i)] 0 <= i < self.ready.len() ==>
             matches!(self.edit_at(fs,t,i),None | Some(RowEdit::Append(_)))
-        &&& tail.points[0].active.slots[10].value == p.heaps.last().words()[t as int]@.len()
+    }
+
+    pub closed spec fn ordered_part_interval(self,fs:Seq<Function>,bytes:Seq<u8>,n:int,
+        push:RowTrace,tail:RowTrace) -> bool {
+        let p = push.points[0];
+        &&& self.ordered_part_path(fs,bytes,n,push,tail)
+        &&& tail.points[0].active.slots[10].value == p.heaps.last().words()[p.active.slots[23].value as int]@.len()
     }
 
     #[verifier::spinoff_prover]
