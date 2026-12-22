@@ -1053,6 +1053,49 @@ mod call_regressions {
     }
 
     #[test]
+    fn borrow_entries_follow_the_guard_and_reach_the_sum_table() {
+        use omega64lang_core::control::Local;
+        use omega64lang_core::front_guard::check_borrow_code;
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let id = front_id(&fs,"fn extra_tables ");
+        let run = |fs:&[Function],count:usize,dest:u64| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let tables = [vm.allocate(&[]).unwrap(),vm.allocate(&[]).unwrap(),vm.allocate(&[]).unwrap()];
+            for name in ["fn sel_column_tables ","fn sel_logic_tables "] {
+                let mut stack = tables.to_vec();
+                vm.call(parent,front_id(fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
+                assert_eq!(stack,[literal(0)]);
+            }
+            let sizes = |vm:&Interpreter<'_>| tables.map(|w| vm.heap.buffers()[w.value as usize].len());
+            assert_eq!(sizes(&vm),[40,40,40]);
+            vm.stats.columns = Some((tables[0].value,vm.heap.buffers().len()));
+            let mut stack = tables.to_vec();
+            vm.call(parent,id,ROOT_FRAME,&mut stack,|e| e).unwrap();
+            assert_eq!(stack,[literal(0)]);
+            assert_eq!(vm.stats.loop_visits[&fs[id].code[22].pos],count+1);
+            let mut route = vec![1,1];
+            route.extend(vec![dest;count]);
+            route.extend([0;65]);
+            assert_eq!(vm.stats.column_pushes,route);
+            let mut expected = [105,42,40];
+            expected[dest as usize] += count;
+            assert_eq!(sizes(&vm),expected);
+        };
+        assert!(check_borrow_code(&fs,id));
+        run(&fs,8,0);
+        for (pc,op,count,dest) in [(24,Local::Push(7),7,0),(24,Local::Push(9),9,0),
+                                    (48,Local::Get(1),8,1)] {
+            let saved = fs[id].code[pc].kind;
+            fs[id].code[pc].kind = Kind::Local(op);
+            assert!(!check_borrow_code(&fs,id));
+            run(&fs,count,dest);
+            fs[id].code[pc].kind = saved;
+        }
+    }
+
+    #[test]
     fn extra_tables_builds_pairs_then_clock_padding() {
         use omega64lang_core::control::Local;
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
