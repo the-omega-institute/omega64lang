@@ -17879,12 +17879,14 @@ fn check_column_field(c:&[crate::procedure::Instruction],pc:usize,offset:u64,slo
     use Local::{Get,Push,Set};
     let len = if offset == 0 {4} else {6};
     if pc > c.len() || c.len()-pc < len { return false; }
+    let push = c[pc+2].kind;
+    let store = c[pc+len-1].kind;
     matches!(c[pc].kind,Kind::Local(Get(0)))
         && matches!(c[pc+1].kind,Kind::Local(Get(5)))
-        && (offset == 0 || (matches!(c[pc+2].kind,Kind::Local(Push(n)) if n == offset)
+        && (offset == 0 || (matches!(push,Kind::Local(Push(n)) if n == offset)
             && matches!(c[pc+3].kind,Kind::Op(0))))
         && matches!(c[pc+len-2].kind,Kind::Op(14))
-        && matches!(c[pc+len-1].kind,Kind::Local(Set(k)) if k == slot)
+        && matches!(store,Kind::Local(Set(k)) if k == slot)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
