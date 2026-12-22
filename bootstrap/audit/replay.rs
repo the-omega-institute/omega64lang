@@ -53,6 +53,10 @@ pub struct Stats {
     #[cfg(test)]
     watch_parse: Option<usize>,
     #[cfg(test)]
+    host_mode: Option<u64>,
+    #[cfg(test)]
+    parse_start: Option<(usize, Word, Word)>,
+    #[cfg(test)]
     physical: Vec<(usize,u64,u64,Option<usize>)>,
     #[cfg(test)]
     parse_args: Vec<ParseArgs>,
@@ -154,7 +158,7 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary a88ac6d5637b3d2663f0e554ce09f1e8c386bf37dc207ea5e53255d3744bfd24 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。
+    // verus-boundary 07354aaff84a6b9c6d92d4f82d1f6c4b1760db53f5ed6b4ea9a5650556399ef4 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -173,6 +177,10 @@ impl Interpreter<'_> {
                 |reason: String| format!("fn {id}, source byte {}: {reason}", instruction.pos);
             if !stack_matches(local, instruction.depth) {
                 return Err(position(format!("expected stack depth {}, got {local}", instruction.depth)));
+            }
+            #[cfg(test)]
+            if self.stats.watch_parse == Some(id) && frame.pc == 0 {
+                self.stats.parse_start = Some((self.stats.ticks, slots[0], slots[1]));
             }
             #[cfg(test)]
             if self.stats.watch_parse == Some(id) && matches!(frame.pc,4 | 13 | 26 | 30 | 38 | 43) {
@@ -332,7 +340,7 @@ impl Interpreter<'_> {
         result
     }
 
-    // verus-boundary 1aa9efe0b58bf3175e88222617986fd6432f969e66698a1766c94f5c36152378 处理丢弃、报错、文件暂存与模式读取。
+    // verus-boundary d6c40da0fda370c795db94dace24868fc2896141c5e108099447b7ce3c8842cf 处理丢弃、报错、文件暂存与模式读取。生产重放固定模式 3，仅在测试中注入宿主的其他模式。
     fn operation(&mut self, op: usize, args: &[Word]) -> Result<Option<Word>> {
         let word = |slot: usize| args[slot].value;
         let out = match op {
@@ -347,6 +355,9 @@ impl Interpreter<'_> {
                 self.save(word(0), word(1))?;
                 return Ok(None);
             }
+            #[cfg(test)]
+            27 => literal(self.stats.host_mode.unwrap_or(3)),
+            #[cfg(not(test))]
             27 => literal(3),
             _ => return Err(format!("unknown primitive {op}")),
         };
@@ -4772,6 +4783,75 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordinary_main_passes_render_arguments() {
+        use omega64lang_core::front_guard::check_main_render;
+        let src = b"mod 11 8 0";
+        let other = b"mod 15 8 0";
+        let run = |code:&str, mode| {
+            let fs = source::parse(code.as_bytes()).unwrap();
+            let main = fs.len()-1;
+            let id = |s:&str| fs.iter().position(|f| code[f.pos..].starts_with(s)).unwrap();
+            let (names,render,parse) = (id("fn op_names "),id("fn render "),id("fn parse "));
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            let accepted = check_main_render(&fs,code.as_bytes(),main,names,render);
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.stats.host_mode = Some(mode);
+            vm.bytes = code.as_bytes();
+            vm.stats.watch_parse = Some(parse);
+            vm.allocate(src).unwrap();
+            // A second valid source in place of genesis exposes wrong
+            // routing while stopping render immediately after parse.
+            vm.allocate(other).unwrap();
+            for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
+            let err = vm.function(main,&mut [Word::default();64],ROOT_FRAME,&mut Vec::new()).unwrap_err();
+            let table = vm.stats.parse_args.first().map(|a| a.table);
+            let cells = table.map(|t| vm.heap.buffers()[t as usize].clone()).unwrap_or_default();
+            if accepted {
+                assert_eq!(vm.stats.parse_start, Some((197, literal(1), literal(7))));
+                for (i,name) in omega64lang_core::business_input::NAMES.iter().enumerate() {
+                    let handle = vm.heap.buffers()[7][i];
+                    assert_eq!(handle as usize,8+i);
+                    assert_eq!(vm.bytes(handle).unwrap(),name.as_bytes());
+                }
+            }
+            (accepted,err,table,cells,vm.bytes(6).unwrap())
+        };
+        let plain = run(COMPILER,0);
+        assert_eq!(plain,run(COMPILER,1));
+        let (ok,err,table,cells,prefix) = plain;
+        assert!(ok && err.ends_with("column proofs require the MM0 column genesis"));
+        assert_eq!(prefix,b"program");
+        assert!(bound_parse(src,&cells));
+        let change = |from:&str,to:&str| {
+            let (ok,error,rows,data,first) = run(&COMPILER.replacen(from,to,1),0);
+            assert!(!ok,"accepted {to}");
+            (error,rows,data,first)
+        };
+        let (wrong,rows,data,_) = change("1 `program`","2 `program`");
+        assert_eq!((&wrong,rows),(&err,table));
+        assert!(bound_parse(other,&data) && !bound_parse(src,&data));
+        assert_eq!((cells[8],data[8]),(3,7));
+        let (wrong,_,data,prefix) = change("1 `program`","1 `pr0gram`");
+        assert_eq!((&wrong,&data),(&err,&cells));
+        assert_eq!(prefix,b"pr0gram");
+        let (wrong,rows,data,_) = change("op_names buf render","op_names 1 render");
+        assert_eq!((&wrong,&data),(&err,&cells));
+        assert_eq!(rows.unwrap()+1,table.unwrap());
+        for (from,to,why) in [
+            ("1 `program`","operation_index `program`","unknown operation on line 1"),
+            ("op_names buf render","operation_index buf render","invalid buffer handle 48"),
+            ("op_names buf render","buf op_names render","invalid get offset"),
+            ("t `mod` push","t `m0d` push","unknown operation on line 1"),
+            ("mode 3 eq if 1 compile_self","mode 0 eq if 1 compile_self","invalid source at byte 0"),
+            ("mode 2 eq if 1 op_names","mode 0 eq if 1 op_names","invalid initial state"),
+        ] {
+            let (wrong,rows,data,_) = change(from,to);
+            assert!(wrong.ends_with(why) && data.is_empty(),"{to} gave {wrong}");
+            assert_eq!(rows.is_none(),from.starts_with("mode "));
+        }
+    }
+
+    #[test]
     fn render_passes_source_and_names_into_the_parser() {
         use omega64lang_core::{control::Local, front_guard::check_render_rows};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
@@ -4894,6 +4974,50 @@ mod call_regressions {
                 assert!(a.unwrap_err().contains("empty program"));
                 assert_eq!(b.is_ok(),src == b"#");
             }
+        }
+    }
+
+    #[test]
+    fn ordered_render_binds_part_source_and_arguments() {
+        use omega64lang_core::front_guard::{check_ordered_render,check_render_rows};
+        let run = |txt:&str| {
+            let fs = source::parse(txt.as_bytes()).unwrap();
+            let id = |s:&str| fs.iter().position(|f| txt[f.pos..].starts_with(s)).unwrap();
+            let (main,names,ordered,render,parse,parent) = (fs.len()-1,id("fn op_names "),id("fn ordered "),
+                id("fn render "),id("fn parse "),id("fn sel_column_proofs "));
+            let site = fs[render].code.iter().position(|c| c.kind==Kind::Call(parent)).unwrap();
+            assert!(check_render_rows(&fs,parse,render,parent,site));
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            let bound = check_ordered_render(&fs,txt.as_bytes(),main,names,ordered,render);
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.stats.host_mode = Some(2);
+            vm.bytes = txt.as_bytes();
+            vm.stats.watch_parse = Some(parse);
+            // A second valid ordered input as buffer 2 lets both runs
+            // finish parsing and reject the same short genesis.
+            for bytes in [b"0\n0 2".as_slice(),b"1\n0 2",b"",b"",b""] {
+                vm.allocate(bytes).unwrap();
+            }
+            let err = vm.function(main,&mut [Word::default();64],ROOT_FRAME,&mut vec![]).unwrap_err();
+            let arg = &vm.stats.parse_args[0];
+            (bound,err,vm.heap.buffers()[arg.table as usize].clone())
+        };
+        let (ok,err,rows) = run(COMPILER);
+        assert!(ok && err.ends_with("column proofs require the MM0 column genesis"));
+        assert!(bound_parse(b"hit 0 0 2\n",&rows));
+        let changed = COMPILER.replacen("1 op_names buf ordered","2 op_names buf ordered",1);
+        let (ok,other,wrong) = run(&changed);
+        assert_eq!(err,other);
+        assert!(!ok && bound_parse(b"hit 1 0 2\n",&wrong) && rows != wrong);
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let (names,ordered,render) = (front_id(&fs,"fn op_names "),front_id(&fs,"fn ordered "),front_id(&fs,"fn render "));
+        for (from,to) in [("parts part get >src","parts part get >prefix"),
+            ("src prefix names runtime render","src prefix runtime names render"),
+            ("src prefix names runtime render","input prefix names runtime render"),
+            ("src prefix names runtime render","src prefix names input render")] {
+            let txt = COMPILER.replacen(from,to,1);
+            let fs = source::parse(txt.as_bytes()).unwrap();
+            assert!(!check_ordered_render(&fs,txt.as_bytes(),fs.len()-1,names,ordered,render),"{to}");
         }
     }
 

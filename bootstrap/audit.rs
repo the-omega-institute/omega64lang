@@ -125,6 +125,34 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+// Check the staged compiler once, before the seed runs. Generic mode-3
+// replay still accepts other programs. The parser rejects duplicate names.
+// verus-boundary ece3bdcce1b9ac1b862a0ccbca59cfb791381fb20312be8f643b950cac8c8057 从同一份编译器源码解析函数名和唯一的列证明调用位置，交给已证入口和行参数检查器，返回首项协议错误。
+fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
+    use omega64lang_core::front_guard::{check_ordered_render, check_render_rows};
+    let program = source::parse(input)?;
+    let names = program.iter()
+        .map(|function| source::function_name(input, function))
+        .collect::<Result<Vec<_>, _>>()?;
+    let id = |name: &str| names.iter().position(|&n| n == name)
+        .ok_or_else(|| format!("compiler source: missing function {name}"));
+    let render = id("render")?;
+    if !check_ordered_render(&program, input, id("main")?, id("op_names")?, id("ordered")?, render) {
+        return Err("compiler source: invalid main or ordered render arguments".into());
+    }
+    let parent = id("sel_column_proofs")?;
+    let mut sites = program[render].code.iter().enumerate().filter_map(|(pc, ins)| {
+        (ins.kind == source::Kind::Call(parent)).then_some(pc)
+    });
+    let Some(pc) = sites.next() else {
+        return Err("compiler source: render must call sel_column_proofs".into());
+    };
+    if sites.next().is_some() || !check_render_rows(&program, id("parse")?, render, parent, pc) {
+        return Err("compiler source: invalid parse or column proof arguments".into());
+    }
+    Ok(())
+}
+
 // verus-boundary d1a4aa9825edbe4ef699a13340f3acbe8a24d0818c77522d8b740e46bf6aba46 读取有界自举输入和产物，调用重放并报告统计和单调时钟耗时。
 fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
     let started = Instant::now();
@@ -166,7 +194,7 @@ fn run_business(source: &Path, goal: &Path, rust: &Path, trusted: &Path) -> Resu
     Ok(())
 }
 
-// verus-boundary eafbf593208d4e720e2fc3ac5aef142cf794ca387c309efc02b5dd3cb66fbb9e 从 OS 取得路径参数并分派自举或闭合业务审计。
+// verus-boundary 145fc3079746064525e6add892befe42a7d4521bfb1594791f29cf45135e4eb4 从 OS 取得路径参数，分派编译器源码检查、自举重放和闭合业务审计。
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().collect();
     match args.as_slice() {
@@ -176,10 +204,13 @@ fn run() -> Result<(), String> {
             Path::new(rust),
             Path::new(trusted),
         ),
+        [_, mode, input] if mode == "--compiler-source" => {
+            check_compiler_entry(&read(Path::new(input), source::SOURCE_LIMIT)?)
+        }
         [_, input, expected_dir] if input != "--business" => {
             run_self(Path::new(input), Path::new(expected_dir))
         }
-        _ => Err("usage: audit COMPILER.o64 EXPECTED_DIR | audit --business SOURCE GOAL PROGRAM.rs TRUSTED_PROGRAM.rs".into()),
+        _ => Err("usage: audit COMPILER.o64 EXPECTED_DIR | audit --compiler-source COMPILER.o64 | audit --business SOURCE GOAL PROGRAM.rs TRUSTED_PROGRAM.rs".into()),
     }
 }
 

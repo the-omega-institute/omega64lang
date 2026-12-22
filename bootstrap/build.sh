@@ -29,6 +29,7 @@ source_file=$stage/compiler.o64
         bootstrap/front.o64 bootstrap/selectors.o64 bootstrap/render.o64 bootstrap/ordered.o64
 } > "$source_file"
 source_hash=$(digest "$source_file")
+"$audit" --compiler-source "$source_file"
 seed_hash=$(digest "$scratch/A")
 printf 'source %s\nseed %s\nrustc %s\n' \
     "$source_hash" "$seed_hash" "$version" > "$stage/provenance"
