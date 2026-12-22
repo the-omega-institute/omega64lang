@@ -18,6 +18,14 @@ const ROOT_FRAME: ReplayFrame = ReplayFrame { pc: 0, depth: 1, base: 0 };
 
 type Result<T> = std::result::Result<T, String>;
 
+#[cfg(test)]
+struct ParseVisit {
+    pc: usize,
+    height: usize,
+    edits: usize,
+    slots: [u64;24],
+}
+
 #[derive(Default)]
 pub struct Stats {
     pub instructions: u64,
@@ -42,6 +50,8 @@ pub struct Stats {
     parse_table: Option<u64>,
     #[cfg(test)]
     parse_edits: Vec<omega64lang_core::front_guard::RowEdit>,
+    #[cfg(test)]
+    parse_visits: Vec<ParseVisit>,
     #[cfg(test)]
     watched_rows: usize,
 }
@@ -128,7 +138,7 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary e6530e240273e6706165e746d100016b28ebe1144a9b7c16398bea7899d5296a 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。
+    // verus-boundary 75f7b34a5c1b7f5a11d6ea4fe605a0564a7bbf760b6560adc3d217f6d2641b10 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时在解析写入区入口记录局部值、栈高和写入次数。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -147,6 +157,14 @@ impl Interpreter<'_> {
                 |reason: String| format!("fn {id}, source byte {}: {reason}", instruction.pos);
             if !stack_matches(local, instruction.depth) {
                 return Err(position(format!("expected stack depth {}, got {local}", instruction.depth)));
+            }
+            #[cfg(test)]
+            if self.stats.watch_row == Some(id) && self.stats.parse_table.is_some()
+                && matches!(frame.pc,30 | 154 | 228) {
+                self.stats.parse_visits.push(ParseVisit {
+                    pc: frame.pc, height: local, edits: self.stats.parse_edits.len(),
+                    slots: std::array::from_fn(|i| slots[i].value),
+                });
             }
             let invalid = match instruction.kind {
                 Kind::Call(callee) => {
@@ -4643,6 +4661,76 @@ mod call_regressions {
         omega64lang_core::business_input::bind_parsed_rows(src, rows, &nodes, &obs).is_some()
     }
 
+    // Capture directly at dispatch, before any load in the write block.
+    // Count actual edits, not just matching PCs or changes in the heap.
+    fn visits_match(stats: &Stats, cells: &[u64]) -> bool {
+        let Some(table) = stats.parse_table else { return false; };
+        if cells.is_empty() || cells.len()%11 != 0 || stats.parse_visits.len() != 5*(cells.len()/11) {
+            return false;
+        }
+        for (i, (group, row)) in stats.parse_visits.chunks_exact(5).zip(cells.chunks_exact(11)).enumerate() {
+            let start = 12*i;
+            let at = 11*i;
+            let head = &group[0];
+            let tail = &group[4];
+            for (j, &(pc, edits)) in [(30,0), (154,2), (154,3), (154,4), (228,5)].iter().enumerate() {
+                let v = &group[j];
+                if v.pc != pc || v.edits != start+edits || v.slots[1] != table || v.height != 0 {
+                    return false;
+                }
+            }
+            for k in 0..3 {
+                let operand = &group[k+1];
+                if operand.slots[9] != k as u64 || operand.slots[16] != row[k+2] { return false; }
+            }
+            let s = &tail.slots;
+            if head.slots[6] != row[0] || s[5] != at as u64 || s[8] != row[1] ||
+                s[6] != row[0] || s[21..24] != row[5..8] || s[19] != row[9] || s[4] != row[10] {
+                return false;
+            }
+        }
+        stats.parse_edits.len() == 12*(cells.len()/11)
+    }
+
+    #[test]
+    fn parse_visits_distinguish_three_equal_operands() {
+        use omega64lang_core::front_guard::{check_parse_edits,check_parse_writes};
+        let src = b"plus 0 0 0";
+        let observe = |compiler: &str| {
+            let fs = source::parse(compiler.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            let id = |prefix: &str| fs.iter().position(|f| compiler[f.pos..].starts_with(prefix)).unwrap();
+            let row = id("fn parse_row ");
+            assert!(check_parse_writes(&fs,row));
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = compiler.as_bytes();
+            vm.stats.watch_row = Some(row);
+            let caller = fs.len()-1;
+            let mut stack = vec![vm.allocate(src).unwrap()];
+            vm.call(caller,id("fn op_names "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            vm.stats.parse_table = Some(vm.heap.buffers().len() as u64);
+            vm.call(caller,id("fn parse "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            let cells = vm.heap.buffers()[stack[0].value as usize].clone();
+            assert!(bound_parse(src,&cells));
+            assert!(check_parse_edits(&vm.stats.parse_edits,&cells));
+            (cells,vm.stats)
+        };
+        let (cells,mut good) = observe(COMPILER);
+        assert!(visits_match(&good,&cells));
+        good.parse_visits.swap(1,2);
+        assert!(!visits_match(&good,&cells));
+
+        // Keep all PCs and the increment via the saved operand. Resetting
+        // k after that save makes all three loads claim the first slot.
+        let compiler = COMPILER.replacen("err operand num err line on_line drop",
+            "err operand num 0 >k 0 drop",1);
+        let (same,changed) = observe(&compiler);
+        assert_eq!(same,cells);
+        assert_eq!(changed.parse_edits,good.parse_edits);
+        assert_eq!(changed.parse_visits[1..4].iter().map(|v| v.slots[9]).collect::<Vec<_>>(),[0,0,0]);
+        assert!(!visits_match(&changed,&cells));
+    }
+
     #[test]
     fn parse_preserves_physical_lines_and_equal_valued_edges() {
         let src = b"# heading\nplus 3 5 0\n\n\tdiv 0x10 2 0# eight\r\nmod $1 8 0";
@@ -4794,6 +4882,8 @@ mod call_regressions {
                 assert!(bound_parse(text.as_bytes(), rows));
                 assert_eq!(vm.stats.parse_table, Some(stack[0].value));
                 assert_eq!(vm.stats.parse_edits.len(), 12*4096);
+                assert_eq!(vm.stats.parse_visits.len(),5*4096);
+                assert!(visits_match(&vm.stats,rows));
                 assert!(omega64lang_core::front_guard::check_parse_edits(&vm.stats.parse_edits, rows));
             }
         }

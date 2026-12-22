@@ -17874,13 +17874,13 @@ impl ColumnCall {
         prefix:DivPrefix,trials:TrialLoop,end:RowPoint,parsed:ParsedColumns,p:int,
         source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int,
-        writes:RowTrace,expected:Seq<u64>,writer:usize,sites:Seq<int>)
+        writes:RowTrace,expected:Seq<u64>,writer:usize,visits:Seq<ParseVisits>)
         requires self.expansion(fs,parent,id,bytes,run,extra,tail),
             div_prefix_code(fs,div), trial_loop_code(fs,div,neg),
             parsed.selected(fs,bytes,parent,self.buffers.start,path,p),
             writes.parse_steps(fs,bytes,parsed.rows()),
             writes.points.last() == parsed.trace.points[0],
-            writes.parse_write_run(fs,parsed.rows(),writer,sites,expected),
+            writes.parse_write_run(fs,parsed.rows(),writer,visits,expected),
             crate::business_input::bound_rows(source,expected,nodes,obs,views),
             i == parsed.advances.len(), i < nodes.len(),
             nodes[i].op == 11 || nodes[i].op == 12 || nodes[i].op == 30 || nodes[i].op == 31,
@@ -17904,7 +17904,7 @@ impl ColumnCall {
             &&& h.edited(&e,dst,h.words()[dst as int]@ + division_target_text(g.op,g.x,g.y))
         }),
     {
-        writes.parse_write_schedule(fs,bytes,parsed.rows(),writer,sites,expected,source,nodes,obs,views,i);
+        writes.parse_write_schedule(fs,bytes,parsed.rows(),writer,visits,expected,source,nodes,obs,views,i);
         writes.written_rows(fs,bytes,parsed.rows(),expected);
         assert(parsed.cells() == expected);
         crate::business_input::bound_row(source,parsed.cells(),nodes,obs,views,i);
@@ -18391,8 +18391,34 @@ spec fn parse_write_slot(j:int) -> usize {
     else if j == 7 { 22 } else if j == 8 { 23 } else if j == 10 { 19 } else { 4 }
 }
 
-spec fn parse_write_end(sites:Seq<int>,n:int) -> int {
-    if n == 0 { 0 } else { sites[n-1]+parse_write_width((n-1)%12)+1 }
+// Three straight-line regions. The middle one runs for each of the
+// three operands. Record only their entries in the full trace, including
+// calls. Every other PC and local snapshot in these regions is derived.
+pub struct ParseVisits {
+    pub header: int,
+    pub x: int,
+    pub y: int,
+    pub z: int,
+    pub finish: int,
+}
+
+impl ParseVisits {
+    spec fn entry(self,j:int) -> int {
+        if j <= 1 {self.header} else if j == 2 {self.x} else if j == 3 {self.y}
+        else if j == 4 {self.z} else {self.finish}
+    }
+
+    spec fn site(self,j:int) -> int {
+        let pc = if j <= 1 {30int} else if j <= 4 {154int} else {228int};
+        self.entry(j)+parse_write_start(j)-pc
+    }
+}
+
+spec fn parse_write_end(rows:Seq<ParseVisits>,n:int) -> int {
+    if n == 0 { 0 } else {
+        let j = (n-1)%12;
+        rows[(n-1)/12].site(j)+parse_write_width(j)+1
+    }
 }
 
 // A trace edge alone specifies only the stack shape for eval. Use the
@@ -18439,37 +18465,76 @@ impl RowTrace {
         &&& forall |i:int| lo <= i < hi ==> (#[trigger] self.edit_at(fs,t,i)).is_none()
     }
 
-    spec fn parse_write_site(self,fs:Seq<Function>,t:u64,id:usize,sites:Seq<int>,c:Seq<u64>,m:int) -> bool {
-        let i = sites[m];
-        let j = m%12;
-        let base = 11*(m/12);
+    spec fn parse_write_entry(self,id:usize,t:u64,i:int,pc:int) -> bool {
         let a = self.points[i].active;
-        let s = a.slots;
-        &&& parse_write_end(sites,m) <= i
-        &&& i+parse_write_width(j) < self.ready.len()
-        &&& self.parse_write_gap(fs,t,parse_write_end(sites,m),i)
-        &&& a.id == id && a.vm.frame.pc == parse_write_start(j)
-        &&& a.vm.frame.base == a.vm.stack.len() && s.len() == 24 && s[1].value == t
-        &&& 2 <= j < 5 ==> s[9].value == j-2
-        &&& if j == 5 {
-            &&& s[5].value == base && s[8].value == c[base+1]
-            &&& self.column_add(fs,id,i+3)
-        } else if j == 9 {
-            &&& s[6].value == c[base] && s[21].value == c[base+5]
-            &&& s[22].value == c[base+6] && s[23].value == c[base+7]
-            &&& parse_write_event(self.points[i+5].active.vm,self.ready[i+5])
-        } else {
-            j != 1 ==> s[parse_write_slot(j) as int].value == c[base+if j < 5 {j} else {j-1}]
-        }
+        &&& a.id == id && a.vm.frame.pc == pc
+        &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 24 && a.slots[1].value == t
     }
 
-    pub closed spec fn parse_write_run(self,fs:Seq<Function>,t:u64,id:usize,sites:Seq<int>,c:Seq<u64>) -> bool {
+    spec fn parse_write_operand(self,id:usize,t:u64,i:int,k:int,raw:u64) -> bool {
+        let s = self.points[i].active.slots;
+        &&& self.parse_write_entry(id,t,i,154)
+        &&& s[9].value == k && s[16].value == raw
+    }
+
+    spec fn parse_write_row(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
+        c:Seq<u64>,k:int) -> bool {
+        let v = rows[k];
+        let b = 11*k;
+        let start = if k == 0 {0int} else {rows[k-1].finish+28};
+        let s = self.points[v.finish].active.slots;
+        &&& self.parse_write_gap(fs,t,start,v.header)
+        &&& self.parse_write_gap(fs,t,v.header+6,v.x)
+        &&& self.parse_write_gap(fs,t,v.x+3,v.y)
+        &&& self.parse_write_gap(fs,t,v.y+3,v.z)
+        &&& self.parse_write_gap(fs,t,v.z+3,v.finish)
+        &&& v.finish+28 <= self.ready.len()
+        &&& self.parse_write_entry(id,t,v.header,30)
+        &&& self.points[v.header].active.slots[6].value == c[b]
+        &&& self.parse_write_operand(id,t,v.x,0,c[b+2])
+        &&& self.parse_write_operand(id,t,v.y,1,c[b+3])
+        &&& self.parse_write_operand(id,t,v.z,2,c[b+4])
+        &&& self.parse_write_entry(id,t,v.finish,228)
+        &&& s[5].value == b && s[8].value == c[b+1] && s[6].value == c[b]
+        &&& s[21].value == c[b+5] && s[22].value == c[b+6] && s[23].value == c[b+7]
+        &&& s[19].value == c[b+9] && s[4].value == c[b+10]
+        &&& self.column_add(fs,id,v.finish+3)
+        &&& parse_write_event(self.points[v.finish+20].active.vm,self.ready[v.finish+20])
+    }
+
+    pub closed spec fn parse_write_run(self,fs:Seq<Function>,t:u64,id:usize,
+        rows:Seq<ParseVisits>,c:Seq<u64>) -> bool {
         &&& parse_write_code(fs,id)
-        &&& 0 < c.len() <= 45056 && c.len()%11 == 0
-        &&& sites.len() == 12*(c.len()/11)
-        &&& forall |m:int| 0 <= m < sites.len() ==>
-            #[trigger] self.parse_write_site(fs,t,id,sites,c,m)
-        &&& self.parse_write_gap(fs,t,parse_write_end(sites,sites.len() as int),self.ready.len() as int)
+        &&& 0 < rows.len() <= 4096 && c.len() == 11*rows.len()
+        &&& forall |k:int| 0 <= k < rows.len() ==>
+            #[trigger] self.parse_write_row(fs,t,id,rows,c,k)
+        &&& self.parse_write_gap(fs,t,rows.last().finish+28,self.ready.len() as int)
+    }
+
+    // A push or put consumes exactly the words above the caller's stack.
+    // This also rules out leaving a different local binding for a later
+    // read of op, x, y, z or the destination handle in the same block.
+    spec fn parse_write_next(self,i:int,end:int) -> bool {
+        let a = self.points[i].active;
+        let b = self.points[end].active;
+        &&& b.id == a.id && b.slots == a.slots
+        &&& b.vm.frame.pc == a.vm.frame.pc + (end-i)
+        &&& b.vm.frame.base == a.vm.frame.base
+        &&& b.vm.stack.len() == b.vm.frame.base
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_write_store(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.parse_steps(fs,bytes,t), 0 <= i < self.ready.len(), ({
+            let a = self.points[i].active;
+            &&& a.kind(fs) == Kind::Op(15) || a.kind(fs) == Kind::Op(16)
+            &&& a.vm.stack.len() == a.vm.frame.base + (if a.kind(fs) == Kind::Op(15) {3int} else {2int})
+        }),
+        ensures self.parse_write_next(i,i+1),
+    {
+        crate::audit_rules::buffer_rows();
+        assert(self.edge(fs,bytes,i));
+        assert(self.points[i].moved(fs,bytes,self.points[i+1],self.ready[i]));
     }
 
     #[verifier::spinoff_prover]
@@ -18480,7 +18545,7 @@ impl RowTrace {
                 &&& a.id == id && a.vm.frame.pc == parse_write_start(j)
                 &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 24 && a.slots[1].value == t
             }),
-        ensures self.parse_write_gap(fs,t,i,i+2),
+        ensures self.parse_write_next(i,i+3), self.parse_write_gap(fs,t,i,i+2),
             self.edit_at(fs,t,i+2) == Some(RowEdit::Append(if j == 1 {0u64}
             else { self.points[i].active.slots[parse_write_slot(j) as int].value })),
     {
@@ -18506,6 +18571,7 @@ impl RowTrace {
             self.read_table(fs,bytes,t,i+1,k);
         }
         assert(self.points[i+2].active.kind(fs) == Kind::Op(16));
+        self.parse_write_store(fs,bytes,t,i+2);
         assert forall |h:int| i <= h < i+2 implies (#[trigger] self.edit_at(fs,t,h)).is_none() by {
             if h != i { assert(h == i+1); }
         }
@@ -18520,7 +18586,7 @@ impl RowTrace {
                 &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 24
                 &&& a.slots[1].value == t && a.slots[5].value < 45056
             }),
-        ensures self.parse_write_gap(fs,t,i,i+5), ({
+        ensures self.parse_write_next(i,i+6), self.parse_write_gap(fs,t,i,i+5), ({
             let s = self.points[i].active.slots;
             self.edit_at(fs,t,i+5) == Some(RowEdit::Replace((s[5].value+1) as u64,s[8].value))
         }),
@@ -18538,6 +18604,7 @@ impl RowTrace {
         self.column_offset(fs,bytes,t,i+2,a.vm.stack.push(a.slots[1]),a.slots[5],1);
         self.read_table(fs,bytes,t,i+4,8);
         assert(self.points[i+5].active.kind(fs) == Kind::Op(15));
+        self.parse_write_store(fs,bytes,t,i+5);
         assert(self.edge(fs,bytes,i+2));
         assert(self.points[i+2].moved(fs,bytes,self.points[i+3],self.ready[i+2]));
         assert forall |h:int| i <= h < i+5 implies (#[trigger] self.edit_at(fs,t,h)).is_none() by {
@@ -18558,7 +18625,7 @@ impl RowTrace {
                 &&& s[6].value == g.op && s[21].value == g.x
                 &&& s[22].value == g.y && s[23].value == g.z
             }),
-        ensures self.parse_write_gap(fs,t,i,i+6),
+        ensures self.parse_write_next(i,i+7), self.parse_write_gap(fs,t,i,i+6),
             self.edit_at(fs,t,i+6) == Some(RowEdit::Append(g.out)),
     {
         let c = fs[id as int].code@;
@@ -18585,6 +18652,7 @@ impl RowTrace {
         assert(ext_equal(a.active.vm.stack.take(keep.len() as int),keep));
         assert(b.active.vm.stack == self.ready[i+5].stack);
         assert(b.active.kind(fs) == Kind::Op(16));
+        self.parse_write_store(fs,bytes,t,i+6);
         assert forall |h:int| i <= h < i+6 implies (#[trigger] self.edit_at(fs,t,h)).is_none() by {
             if h == i {} else if h == i+1 {} else if h == i+2 {}
             else if h == i+3 {} else if h == i+4 {} else { assert(h == i+5); }
@@ -18602,15 +18670,75 @@ impl RowTrace {
         }
     }
 
+    // After the reservation's first push and within the final block, the
+    // next write follows immediately in the very same parse_row frame.
+    spec fn parse_write_continuation(self,rows:Seq<ParseVisits>,n:int) -> bool {
+        let j = n%12;
+        let v = rows[n/12];
+        j == 1 || 6 <= j ==> self.parse_write_next(v.entry(j),parse_write_end(rows,n))
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_write_input(self,fs:Seq<Function>,t:u64,id:usize,
+        rows:Seq<ParseVisits>,c:Seq<u64>,m:int)
+        requires self.parse_write_run(fs,t,id,rows,c), 0 <= m < 12*rows.len(),
+            self.parse_write_continuation(rows,m),
+        ensures ({
+            let k = m/12;
+            let j = m%12;
+            let v = rows[k];
+            let i = v.site(j);
+            let s = self.points[i].active.slots;
+            let b = 11*k;
+            &&& 0 <= i && i+parse_write_width(j) < self.ready.len()
+            &&& self.parse_write_gap(fs,t,parse_write_end(rows,m),i)
+            &&& self.parse_write_entry(id,t,i,parse_write_start(j))
+            &&& s == self.points[v.entry(j)].active.slots
+            &&& 2 <= j < 5 ==> s[9].value == j-2
+            &&& if j == 5 {
+                &&& s[5].value == b && s[8].value == c[b+1] && self.column_add(fs,id,i+3)
+            } else if j == 9 {
+                &&& s[6].value == c[b] && s[21].value == c[b+5]
+                &&& s[22].value == c[b+6] && s[23].value == c[b+7]
+                &&& parse_write_event(self.points[i+5].active.vm,self.ready[i+5])
+            } else {
+                j != 1 ==> s[parse_write_slot(j) as int].value == c[b+if j < 5 {j} else {j-1}]
+            }
+        }),
+    {
+        let k = m/12;
+        let j = m%12;
+        let v = rows[k];
+        let i = v.site(j);
+        assert(self.parse_write_row(fs,t,id,rows,c,k));
+        if j == 0 {
+            if k > 0 {
+                assert((m-1)/12 == k-1 && (m-1)%12 == 11);
+                assert(parse_write_end(rows,m) == rows[k-1].finish+28);
+            }
+        } else {
+            assert((m-1)/12 == k && (m-1)%12 == j-1);
+            if j == 1 || j >= 6 {
+                assert(i == parse_write_end(rows,m)) by {
+                    if j == 1 {} else if j == 6 {} else if j < 10 {} else if j == 10 {} else {}
+                }
+                assert(self.parse_write_next(v.entry(j),i));
+            }
+        }
+        if j == 0 {} else if j == 1 {} else if j == 2 {} else if j == 3 {}
+        else if j == 4 {} else if j == 5 {} else if j == 6 {} else if j == 7 {}
+        else if j == 8 {} else if j == 9 {} else if j == 10 {} else { assert(j == 11); }
+    }
+
     #[verifier::spinoff_prover]
     proof fn parse_write_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
-        sites:Seq<int>,c:Seq<u64>,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        rows:Seq<ParseVisits>,c:Seq<u64>,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,n:nat)
-        requires self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,id,sites,c),
+        requires self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,id,rows,c),
             crate::business_input::bound_rows(source,c,nodes,obs,views),
-            c.len() == 11*nodes.len(), n <= sites.len(),
-        ensures ({
-            let log = self.row_edits(fs,t,parse_write_end(sites,n as int) as nat);
+            c.len() == 11*nodes.len(), n <= 12*rows.len(),
+        ensures self.parse_write_continuation(rows,n as int), ({
+            let log = self.row_edits(fs,t,parse_write_end(rows,n as int) as nat);
             &&& log.len() == n
             &&& forall |m:int| 0 <= m < n ==> (#[trigger] log[m]) == next_edit(c,m)
         }),
@@ -18620,11 +18748,12 @@ impl RowTrace {
         let m = n-1;
         let j = m%12;
         let k = m/12;
-        let i = sites[m];
+        let v = rows[k];
+        let i = v.site(j);
         let at = i+parse_write_width(j);
-        self.parse_write_prefix(fs,bytes,t,id,sites,c,source,nodes,obs,views,m as nat);
-        assert(self.parse_write_site(fs,t,id,sites,c,m));
-        self.parse_write_skip(fs,t,parse_write_end(sites,m),i);
+        self.parse_write_prefix(fs,bytes,t,id,rows,c,source,nodes,obs,views,m as nat);
+        self.parse_write_input(fs,t,id,rows,c,m);
+        self.parse_write_skip(fs,t,parse_write_end(rows,m),i);
         crate::business_input::bound_row(source,c,nodes,obs,views,k);
         assert(crate::business_graph::closed_row(nodes,obs,k));
         if j == 5 {
@@ -18633,6 +18762,16 @@ impl RowTrace {
             self.parse_write_eval(fs,bytes,t,id,i,obs[k],nodes[k].refs);
         } else {
             self.parse_write_append(fs,bytes,t,id,i,j);
+        }
+        assert(self.parse_write_next(i,at+1));
+        if n%12 == 1 || 6 <= n%12 {
+            assert(n/12 == k && n%12 == j+1);
+            assert(v.entry(j+1) == v.entry(j));
+            if i != v.entry(j) {
+                assert(j >= 6);
+                assert(self.parse_write_next(v.entry(j),i));
+            }
+            assert(self.parse_write_next(v.entry(j),at+1));
         }
         self.parse_write_skip(fs,t,i,at);
         assert(self.edit_at(fs,t,at) == Some(next_edit(c,m)));
@@ -18645,15 +18784,18 @@ impl RowTrace {
     }
 
     proof fn parse_write_schedule(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
-        sites:Seq<int>,c:Seq<u64>,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        rows:Seq<ParseVisits>,c:Seq<u64>,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int)
-        requires self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,id,sites,c),
+        requires self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,id,rows,c),
             crate::business_input::bound_rows(source,c,nodes,obs,views), 0 <= i < nodes.len(),
         ensures row_schedule(self.row_edits(fs,t,self.ready.len()),c),
     {
         crate::business_input::bound_row(source,c,nodes,obs,views,i);
-        self.parse_write_prefix(fs,bytes,t,id,sites,c,source,nodes,obs,views,sites.len());
-        self.parse_write_skip(fs,t,parse_write_end(sites,sites.len() as int),self.ready.len() as int);
+        let n = 12*rows.len();
+        self.parse_write_prefix(fs,bytes,t,id,rows,c,source,nodes,obs,views,n);
+        assert((n-1)/12 == rows.len()-1 && (n-1)%12 == 11);
+        assert(parse_write_end(rows,n as int) == rows.last().finish+28);
+        self.parse_write_skip(fs,t,parse_write_end(rows,n as int),self.ready.len() as int);
     }
 }
 }
