@@ -3597,13 +3597,13 @@ mod call_regressions {
     }
 
     #[test]
-    fn quotient_consumes_generated_borrow_text() {
+    fn division_consumes_generated_target_text() {
         use omega64lang_core::control::Local;
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
         let parent = front_id(&fs,"fn sel_column_proofs ");
         let div = front_id(&fs,"fn long_div ");
         let extra = front_id(&fs,"fn extra_tables ");
-        let run = |fs:&[Function],op:u64,x:u64,y:u64| {
+        let run = |fs:&[Function],op:u64,x:u64,y:u64,miswire:bool| {
             let mut vm = interpreter(fs,TICK_LIMIT);
             vm.bytes = COMPILER.as_bytes();
             let goal = vm.allocate(b"G").unwrap();
@@ -3615,11 +3615,34 @@ mod call_regressions {
                 let mut stack = vec![sums,pairs,flags];
                 vm.call(parent,front_id(fs,name),ROOT_FRAME,&mut stack,|e| e).unwrap();
             }
-            let a = x-u64::from(op == 11);
-            let mut stack = vec![literal(op),literal(x),literal(y),goal,sound,sums,pairs,literal(a/y)];
+            if miswire {
+                let other = vm.heap.buffers()[sums.value as usize][5];
+                assert!(vm.heap.put(sums.value as usize,6,other));
+            }
+            let positive = op == 11 || op == 12;
+            let quotient = op == 11 || op == 30;
+            let a = x-u64::from(positive);
+            let out = if quotient {a/y} else {a%y + u64::from(positive)};
+            let mut stack = vec![literal(op),literal(x),literal(y),goal,sound,sums,pairs,literal(out)];
             vm.call(parent,div,ROOT_FRAME,&mut stack,|e| e).unwrap();
             let mut expected = String::from("G");
             let mut seen = 0u8;
+            if !quotient {
+                // Reconstruct the incoming carry or borrow serially, without the VM's XOR.
+                let trial = (a as u128 % (2*y as u128)) as u64;
+                let (left,right) = if positive {(a%y,1)} else {(trial,if trial < y {0} else {y})};
+                let mut incoming = 0u64;
+                for k in 0..64 {
+                    let (p,r) = ((left >> k)&1, (right >> k)&1);
+                    let key = 4*p + 2*r + incoming;
+                    let bit = (p+r+incoming)%2;
+                    assert_eq!(bit,(out >> k)&1);
+                    let suffix = if bit == 1 {"bad ok"} else {"ok bad"};
+                    expected.push_str(&format!(" ( sum{key:03b} {suffix} )"));
+                    incoming = u64::from(if positive {p+r+incoming >= 2} else {p < r+incoming});
+                }
+                return (vm.bytes(goal.value).unwrap(),expected.into_bytes(),seen);
+            }
             for k in 0..64 {
                 let n = ((a as u128 >> k) % (2*y as u128)) as u64;
                 let low = (1u64 << 63)-1;
@@ -3636,15 +3659,31 @@ mod call_regressions {
             let mut seen = 0;
             for (x,y) in [(64,8),(half+1,half-1),(half,half),(1,half+2),
                           (half+1,half+2),(half+3,half+2),(u64::MAX,u64::MAX)] {
-                let (actual,expected,hit) = run(&fs,op,x,y);
+                let (actual,expected,hit) = run(&fs,op,x,y,false);
                 assert_eq!(actual,expected);
                 seen |= hit;
             }
             // 100 would require n >= 2^63 + y while y < 2^63 and n < 2*y.
             assert_eq!(seen,0xef);
         }
+        for op in [12,31] {
+            for (x,y) in [(0,1),(1,1),(8,8),(64,8),(65,8),(1,half+2),
+                          (half,half-1),(u64::MAX,half+1),(u64::MAX,u64::MAX)] {
+                if op == 12 && x == 0 { continue; }
+                let (actual,expected,_) = run(&fs,op,x,y,false);
+                assert_eq!(actual,expected,"op={op} x={x} y={y}");
+            }
+        }
+        // Trial 8 minus 8 selects 110 only at bit 3. 101 has the same
+        // result bit and byte count, but cites different operands.
+        let (miswired,mut correct,_) = run(&fs,31,8,8,true);
+        let size = b" ( sum110 ok bad )".len();
+        let column = &mut correct[1+3*size..1+4*size];
+        assert_eq!(column,b" ( sum110 ok bad )");
+        column.copy_from_slice(b" ( sum101 ok bad )");
+        assert_eq!(miswired,correct);
         fs[extra].code[39].kind = Kind::Local(Local::Push(9));
-        let (wrong,expected,_) = run(&fs,30,64,8);
+        let (wrong,expected,_) = run(&fs,30,64,8,false);
         assert_eq!(wrong.len(),expected.len());
         // For 64/8 the trials are 0, 0, 0, 8, 4, 2, 1, 0, ...
         // Only trial 8 selects 000. The other 63 read 001, whose

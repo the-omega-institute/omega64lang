@@ -6633,6 +6633,7 @@ impl DivPrefix {
             let b = end.active;
             let l = b.slots;
             let q = op == 11 || op == 30;
+            &&& end.heaps == self.caller.heaps
             &&& b.id == id && b.vm.stack.len() == b.vm.frame.base && l.len() == 27
             &&& l[0].value == op && l[1].value == x as int - dv::division_offset(op)
             &&& l[2].value == y && l[7].value == out && l[8].value == dv::division_offset(op)
@@ -17560,6 +17561,7 @@ proof fn quotient_key(l:Seq<ReplayWord>,k:u64)
 proof fn quotient_words(h:ReplayHeap,l:Seq<ReplayWord>,n:nat)
     requires l.len() == 27, l[9].value != 0, n <= 64, borrow_rows(h,l[5].value,8),
     ensures cat_words(&h,l[5].value,trial_flags(l),n) == quotient_text(l[1].value,l[2].value,n),
+        quotient_text(l[1].value,l[2].value,n).len() == 21*n,
     decreases n,
 {
     if n > 0 {
@@ -17567,6 +17569,7 @@ proof fn quotient_words(h:ReplayHeap,l:Seq<ReplayWord>,n:nat)
         let k = (n-1) as u64;
         let i = borrow_key(l[1].value,l[2].value,k);
         quotient_key(l,k);
+        assert(borrow_text(i).len() == 21);
         assert(trial_flags(l)[n-1] == trial_column(l,k));
         assert(borrow_entry(h,l[5].value,i as int));
     }
@@ -17612,9 +17615,11 @@ impl ColumnCall {
             let l = trials.start.active.slots;
             let h = trials.start.heaps.last();
             let z = end.heaps.last();
-            let dst = l[3].value as int;
+            let dst = l[3].value as usize;
+            let text = quotient_text(l[1].value,l[2].value,64);
             &&& trials.visits.len() == 64
-            &&& z.words()[dst]@ == h.words()[dst]@ + quotient_text(l[1].value,l[2].value,64)
+            &&& h.edited(&z,dst,h.words()[dst as int]@ + text)
+            &&& h.grew(&z,1344) && z.valid()
         }),
     {
         self.from_expansion(fs,parent,id,bytes,run,extra,tail);
@@ -17637,6 +17642,225 @@ impl ColumnCall {
         }
         trials.target(fs,div,neg,end);
         quotient_words(h,l,64);
+    }
+}
+
+/// Ordinary remainder restores a final trial. Positive remainder adds
+/// one to the remainder of x-1. Neither definition reads the VM table.
+pub open spec fn division_target_text(op:u64,x:u64,y:u64) -> Seq<u64> {
+    let input = (x as int-dv::division_offset(op)) as u64;
+    if op == 11 || op == 30 { quotient_text(input,y,64) }
+    else {
+        let result = dv::division_remainder(op,x,y) as u64;
+        let w = dv::trial_word(input,y,0);
+        let a = if op == 12 { result.wrapping_sub(1) } else { w };
+        let b = if op == 12 { 1u64 } else if w < y { 0u64 } else { y };
+        sum_text(a,b,a ^ b ^ result,64)
+    }
+}
+
+proof fn remainder_key(l:Seq<ReplayWord>,k:u64)
+    requires l.len() == 27, l[9].value == 0, k < 64,
+    ensures trial_column(l,k) < 8,
+        trial_column(l,k) == sum_cell(l[17].value,l[18].value,l[26].value,k),
+{
+    let a = l[17].value >> k;
+    let b = l[18].value >> k;
+    let c = l[26].value >> k;
+    assert((((a & 1u64) << 2u64) | ((b & 1u64) << 1u64) | (c & 1u64)) < 8) by(bit_vector);
+}
+
+proof fn remainder_words(h:ReplayHeap,l:Seq<ReplayWord>,n:nat)
+    requires l.len() == 27, l[9].value == 0, n <= 64, singles(h,l[5].value),
+    ensures cat_words(&h,l[5].value,trial_flags(l),n)
+        == sum_text(l[17].value,l[18].value,l[26].value,n),
+    decreases n,
+{
+    if n > 0 {
+        remainder_words(h,l,(n-1) as nat);
+        let k = (n-1) as u64;
+        remainder_key(l,k);
+        let i = trial_flags(l)[n-1];
+        assert(i == trial_column(l,k));
+        let src = h.words()[l[5].value as int]@[i as int];
+        assert(h.words()[src as int]@ == column_witness(i));
+    }
+}
+
+impl RowTrace {
+    /// From return out of extra_tables up to the long_div call. Other
+    /// buffers can grow, but no write may address a published table item.
+    pub open spec fn table_path(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64) -> bool {
+        let limit = self.points[0].heaps.last().words().len();
+        &&& self.points.len() == self.ready.len()+1
+        &&& forall |i:int| 0 <= i < self.ready.len() ==> {
+            let a = self.points[i].active;
+            &&& #[trigger] self.edge(fs,bytes,i)
+            &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,t,limit)
+        }
+    }
+
+    proof fn table_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,n:nat)
+        requires self.table_path(fs,bytes,t), n <= self.ready.len(),
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+        ensures ({
+            let first = self.points[0].heaps.last();
+            let p = self.points[n as int].heaps;
+            &&& p.len() > 0 && p.last().valid()
+            &&& retains(&first,&p.last(),t,first.words().len())
+        }),
+        decreases n,
+    {
+        if n > 0 {
+            let i = n-1;
+            self.table_prefix(fs,bytes,t,i as nat);
+            let first = self.points[0].heaps.last();
+            let limit = first.words().len();
+            let a = self.points[i];
+            let b = self.points[i+1];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let v = a.active.vm;
+            let ready = self.ready[i];
+            let k = a.active.kind(fs);
+            assert(self.edge(fs,bytes,i));
+            if a.heaps != b.heaps {
+                assert(a.moved(fs,bytes,b,ready) && buffer_kind(k));
+                keep_transition(k,bytes,&h,&z,v.frame.base,v.stack,ready.stack,
+                    v.fuel,ready.fuel,Ok(()),t,limit);
+                assert forall |j:int| t <= j < limit implies #[trigger] z.words()[j] == first.words()[j] by {
+                    assert(z.words()[j] == h.words()[j]);
+                }
+            }
+        }
+    }
+}
+
+impl ColumnCall {
+    #[verifier::spinoff_prover]
+    proof fn remainder_output(self,tail:SumSuffix,fs:Seq<Function>,div:usize,neg:usize,
+        trials:TrialLoop,end:RowPoint)
+        requires self.clock_tables(tail),
+            trial_loop_code(fs,div,neg), trials.entry(div), trials.steps(fs,div,end), ({
+                let a = trials.start;
+                let l = a.active.slots;
+                let h = a.heaps.last();
+                let z = tail.exit().heaps.last();
+                &&& a.heaps.len() > 0 && h.valid() && l[9].value == 0
+                &&& 0 < l[3].value < l[5].value && l[5].value == self.next.active.slots[25].value
+                &&& retains(&z,&h,l[5].value,z.words().len())
+            }),
+        ensures ({
+            let l = trials.start.active.slots;
+            let h = trials.start.heaps.last();
+            let e = end.heaps.last();
+            let dst = l[3].value as usize;
+            let text = sum_text(l[17].value,l[18].value,l[26].value,64);
+            &&& h.edited(&e,dst,h.words()[dst as int]@ + text)
+            &&& h.grew(&e,1152) && e.valid()
+        }),
+    {
+        let l = trials.start.active.slots;
+        let h = trials.start.heaps.last();
+        let t = l[5].value;
+        let u = self.next.active.slots[26].value;
+        let z = tail.exit().heaps.last();
+        assert(h.words()[t as int] == z.words()[t as int]);
+        assert forall |j:int| 0 <= j < 8 implies {
+            let src = #[trigger] h.words()[t as int]@[j];
+            &&& t < src < h.words().len()
+            &&& h.words()[src as int]@ == column_witness(j as u64)
+        } by {
+            assert(div_key(j as u64,true));
+            assert(j < z.words()[u as int]@.len());
+            let sum = z.words()[t as int]@[j];
+            let sound = z.words()[u as int]@[j];
+            assert(column_value(z,j,sum,sound));
+            assert(u < sound < sum);
+            assert(h.words()[sum as int] == z.words()[sum as int]);
+        }
+        assert(singles(h,t));
+        let flags = trial_flags(l);
+        assert forall |j:int| 0 <= j < flags.len() implies {
+            let f = #[trigger] flags[j];
+            &&& f < h.words()[t as int]@.len()
+            &&& 0 < h.words()[t as int]@[f as int] < h.words().len()
+            &&& h.words()[t as int]@[f as int] != l[3].value
+        } by {
+            remainder_key(l,j as u64);
+            assert(flags[j] == trial_column(l,j as u64));
+            assert(t < h.words()[t as int]@[flags[j] as int] < h.words().len());
+        }
+        trials.target(fs,div,neg,end);
+        remainder_words(h,l,64);
+        sum_size(l[17].value,l[18].value,l[26].value,64);
+    }
+
+    /// A rejected remainder stops before the loop. A rejected quotient
+    /// has already emitted all 64 target columns at its comparison.
+    #[verifier::spinoff_prover]
+    pub proof fn division_output(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        run:RowTrace,extra:usize,tail:SumSuffix,path:RowTrace,div:usize,neg:usize,
+        prefix:DivPrefix,trials:TrialLoop,end:RowPoint,op:u64,x:u64,y:u64,out:u64)
+        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+            div_prefix_code(fs,div), trial_loop_code(fs,div,neg),
+            dv::division_domain(op,x,y,0), prefix.args(op,x,y,out),
+            prefix.steps(fs,div,trials.start),
+            (op == 11 || op == 30 || out == dv::division_remainder(op,x,y)) ==>
+                trials.steps(fs,div,end),
+            path.points[0] == tail.exit(), path.points.last() == prefix.caller,
+            tail.exit().heaps.len() > 0,
+            path.table_path(fs,bytes,self.next.active.slots[25].value), ({
+                let s = prefix.caller.active.vm.stack;
+                let n = s.len() as int;
+                let l = self.next.active.slots;
+                &&& s[n-5] == l[23] && s[n-4] == l[24]
+                &&& s[n-3] == l[25] && s[n-2] == l[26]
+            }),
+        ensures ({
+            let q = op == 11 || op == 30;
+            let h = prefix.caller.heaps.last();
+            let e = end.heaps.last();
+            let l = self.next.active.slots;
+            let dst = l[23].value as usize;
+            let z = tail.exit().heaps.last();
+            &&& self.clock_tables(tail)
+            &&& retains(&z,&h,l[25].value,z.words().len())
+            &&& trials.start.heaps == prefix.caller.heaps
+            &&& if !q && out != dv::division_remainder(op,x,y) {
+                trials.start.active.vm.frame.pc == 105
+            } else {
+                &&& trials.start.active.vm.frame.pc == 115 && trials.visits.len() == 64
+                &&& end.active.vm.frame.pc == if q && out != dv::division_quotient(op,x,y) {241int} else {245int}
+                &&& h.edited(&e,dst,h.words()[dst as int]@ + division_target_text(op,x,y))
+                &&& e.valid() && h.grew(&e,if q {1344int} else {1152int})
+                &&& retains(&z,&e,l[25].value,z.words().len())
+            }
+        }),
+    {
+        self.from_expansion(fs,parent,id,bytes,run,extra,tail);
+        self.sum_output(fs,parent,id,bytes,run.column_effects(fs),extra,tail,0,0,0,0);
+        let t = self.next.active.slots[25].value;
+        path.table_prefix(fs,bytes,t,path.ready.len());
+        assert(path.points[path.ready.len() as int] == prefix.caller);
+        prefix.prepare(fs,div,trials.start,op,x,y,out);
+        let q = op == 11 || op == 30;
+        if q || out == dv::division_remainder(op,x,y) {
+            dv::canonical_division_pair(op,x,y,0);
+            assert(trials.entry(div));
+            trials.finish(fs,div,neg,end);
+            if q {
+                self.quotient_output(fs,parent,id,bytes,run,extra,tail,div,neg,trials,end);
+            } else {
+                self.remainder_output(tail,fs,div,neg,trials,end);
+            }
+            let z = tail.exit().heaps.last();
+            let h = prefix.caller.heaps.last();
+            let e = end.heaps.last();
+            assert forall |j:int| t <= j < z.words().len() implies #[trigger] e.words()[j] == z.words()[j] by {
+                assert(e.words()[j] == h.words()[j]);
+            }
+        }
     }
 }
 
