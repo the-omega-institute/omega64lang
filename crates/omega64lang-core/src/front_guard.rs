@@ -20267,8 +20267,8 @@ pub fn check_main_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,rende
 }
 
 const PART_PREFIX: &[u8;4] = b"part";
-const HIT_PREFIX: &[u8;4] = b"hit ";
-const STEP_PREFIX: &[u8;5] = b"step ";
+const HIT_PREFIX: &[u8;4] = &[b'h',b'i',b't',b' '];
+const STEP_PREFIX: &[u8;5] = &[b's',b't',b'e',b'p',b' '];
 
 const NL_CODE: [Kind;4] = {
     use Kind::{Local as L,Op};
@@ -21502,6 +21502,366 @@ impl OrderedParts {
         assert(between.ordered_part_interval(fs,bytes,n,push,v.request));
         launch.ordered_part_input(fs,bytes,main,names,id,render,table,prior,push,between,
             v.request,v.scan,parse,parent,pc,input,s);
+    }
+}
+
+/// The two calls in ordered pass the same four slots. Preserve ReplayWord
+/// origins as well as values, including when different slots happen to agree.
+impl RowTrace {
+    closed spec fn ordered_transition_steps(self,fs:Seq<Function>,bytes:Seq<u8>,
+        ordered:usize,step:bool,entry:RowPoint) -> bool {
+        let q = self.points;
+        &&& q.len() == 6 && self.ready.len() == 5
+        &&& q[0].active.id == ordered && q[0].active.vm.frame.pc == (if step {148usize} else {112usize})
+        &&& q[0].active.vm.stack.len() == q[0].active.vm.frame.base
+        &&& string_local(fs,ordered,q[0],q[1])
+        &&& q[1].moved(fs,bytes,q[2],self.ready[1])
+        &&& string_local(fs,ordered,q[2],q[3]) && string_local(fs,ordered,q[3],q[4])
+        &&& string_local(fs,ordered,q[4],q[5]) && q[5].call(fs,entry)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_transition_input(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,
+        names:usize,ordered:usize,render:usize,step:bool,entry:RowPoint)
+        requires ordered_render_code(fs,bytes,main,names,ordered,render),
+            self.ordered_transition_steps(fs,bytes,ordered,step,entry),
+            self.points[0].active.slots.len() == 24, self.points[0].heaps.len() > 0,
+            self.points[0].heaps.last().valid(),
+        ensures ({
+            let a = self.points[0];
+            let h = a.heaps.last();
+            let n = h.words().len() as int;
+            let l = a.active.slots;
+            let q = self.points[5];
+            let e = entry.active;
+            let z = entry.heaps.last();
+            &&& q.active.id == ordered && q.active.vm.frame.pc == (if step {153usize} else {117usize})
+            &&& q.active.slots == l && q.active.vm.frame.base == a.active.vm.frame.base
+            &&& q.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& q.active.vm.stack == a.active.vm.stack.push(l[14]).push(arg(n as u64))
+                .push(l[15]).push(l[17]).push(l[18])
+            &&& e.id+1 == ordered && e.vm.frame.pc == 0 && e.vm.stack == a.active.vm.stack
+            &&& e.vm.frame.base == a.active.vm.frame.base && e.vm.frame.depth == a.active.vm.frame.depth+1
+            &&& e.vm.fuel+10 == a.active.vm.fuel
+            &&& e.slots == seq![l[14],arg(n as u64),l[15],l[17],l[18]]
+            &&& entry.callers == a.callers.push(q.active)
+            &&& entry.heaps == a.heaps.push(z) && entry.heaps.len() > 0 && z.valid()
+            &&& h.added(&z,ascii_column(if step { STEP_PREFIX@ } else { HIT_PREFIX@ }))
+        }),
+    {
+        let q = self.points;
+        let a = q[0];
+        let l = a.active.slots;
+        let s = a.active.vm.stack;
+        let h = a.heaps.last();
+        let n = h.words().len() as int;
+        let tag = if step { STEP_PREFIX@ } else { HIT_PREFIX@ };
+        let pc = if step { 148int } else { 112int };
+        let d = fs[ordered as int].code@;
+        assert(ordered_call(d,bytes,pc,(ordered-1) as usize,tag));
+        assert(q[1].active.vm.stack == s.push(l[14]));
+        q[1].literal_bytes(fs,bytes,q[2],self.ready[1],tag);
+        let v = q[5].active.vm;
+        assert(v.frame.pc == pc+5);
+        assert(v.stack == s.push(l[14]).push(arg(n as u64)).push(l[15]).push(l[17]).push(l[18]));
+        let e = entry.active;
+        assert(e.id+1 == ordered);
+        assert(ext_equal(v.stack.take(s.len() as int),s));
+        assert(e.slots[0] == v.stack[s.len() as int]);
+        assert(e.slots[1] == v.stack[s.len() as int+1]);
+        assert(e.slots[2] == v.stack[s.len() as int+2]);
+        assert(e.slots[3] == v.stack[s.len() as int+3]);
+        assert(e.slots[4] == v.stack[s.len() as int+4]);
+        assert(ext_equal(e.slots,seq![l[14],arg(n as u64),l[15],l[17],l[18]]));
+    }
+}
+
+/// One invocation of bootstrap/ordered.o64's transition. The trace uses
+/// the same nested calls as the VM, including append_word's space and nl.
+pub struct OrderedTransition {
+    pub body: SumPart,
+    pub numerator: AppendWordCall,
+    pub denominator: AppendWordCall,
+    pub newline: SumPart,
+}
+
+impl OrderedTransition {
+    // A moved non-buffer instruction only bounds the remaining fuel.
+    // Include the VM data effect for each actual drop, as in EuclidRound.
+    spec fn discard(a:RowPoint,fs:Seq<Function>,ready:ReplayState) -> bool {
+        let v = a.active.vm;
+        crate::procedure::data_effect(a.active.kind(fs),PRIMITIVES@,v.frame.base,
+            v.stack,v.fuel,ready.stack,ready.fuel)
+    }
+
+    pub closed spec fn steps(self,fs:Seq<Function>,id:usize,to:RowPoint) -> bool {
+        let x = self.body;
+        let v = x.at;
+        let y = self.newline;
+        &&& x.steps(fs,id,0,8) && self.numerator.steps(fs,7,v[8],v[9])
+        &&& x.steps(fs,id,9,12) && self.denominator.steps(fs,7,v[12],v[13])
+        &&& x.steps(fs,id,13,15) && v[15].call(fs,y.at[0])
+        &&& y.steps(fs,5,0,4) && y.at[4].resume(fs,v[16])
+        &&& x.steps(fs,id,16,18) && v[18].resume(fs,to)
+        &&& Self::discard(v[9],fs,x.ready[9]) && Self::discard(v[13],fs,x.ready[13])
+        &&& Self::discard(v[16],fs,x.ready[16])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_transition_newline(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,to:RowPoint)
+        requires ordered_transition_code(fs,bytes,ordered),
+            self.steps(fs,(ordered-1) as usize,to), ({
+                let a = self.body.at[15];
+                &&& a.active.vm.frame.pc == 15 && a.active.vm.stack.len() == a.active.vm.frame.base+1
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = self.body.at[15];
+            let b = self.body.at[16];
+            let u = a.active;
+            let v = b.active;
+            let s = u.vm.stack;
+            let d = s.last().value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            &&& b.heaps.len() == a.heaps.len()+1 && z.valid() && 0 < d < h.words().len()
+            &&& h.edited(&z,d as usize,h.words()[d]@.push(10)) && h.grew(&z,1)
+            &&& v.vm.stack == s.drop_last().push(arg(0))
+            &&& v.id == u.id && v.slots == u.slots && v.vm.frame.pc == 16
+            &&& v.vm.frame.base == u.vm.frame.base && v.vm.frame.depth == u.vm.frame.depth
+            &&& b.callers == a.callers && v.vm.fuel+7 == u.vm.fuel
+        }),
+    {
+        let a = self.body.at[15];
+        let x = self.newline;
+        let v = x.at;
+        let s = a.active.vm.stack;
+        x.execute(fs,5,0,NL_CODE@[0]);
+        assert(v[0].active.id == 5);
+        assert(v[0].active.slots[0] == s.last());
+        x.execute(fs,5,1,NL_CODE@[1]);
+        x.execute(fs,5,2,NL_CODE@[2]);
+        v[2].table_push(fs,v[3],x.ready[2]);
+        assert(ext_equal(v[3].active.vm.stack,s.drop_last()));
+        x.execute(fs,5,3,NL_CODE@[3]);
+        assert(v[4].callers.last() == a.active && v[4].callers.drop_last() == a.callers);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_transition_text(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,to:RowPoint)
+        requires ordered_transition_code(fs,bytes,ordered),
+            self.steps(fs,(ordered-1) as usize,to), ({
+                let a = self.body.at[0];
+                &&& a.active.vm.frame.pc == 0 && a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.active.slots.len() == 5 && a.active.slots[0].value != a.active.slots[2].value
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = self.body.at[0];
+            let b = self.body.at[6];
+            let l = a.active.slots;
+            let d = l[0].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let text = h.words()[l[1].value as int]@ + h.words()[l[2].value as int]@;
+            &&& init_frame(a,b,6,10) && b.active.slots == l
+            &&& b.heaps.len() == a.heaps.len()+2 && 0 < d < h.words().len()
+            &&& h.edited(&z,d as usize,h.words()[d]@+text) && h.grew(&z,text.len() as int)
+        }),
+    {
+        let x = self.body;
+        let v = x.at;
+        let id = (ordered-1) as usize;
+        let l = v[0].active.slots;
+        let s = v[0].active.vm.stack;
+        let d = l[0].value as int;
+        x.execute(fs,id,0,ORDERED_TRANSITION@[0]);
+        x.execute(fs,id,1,ORDERED_TRANSITION@[1]);
+        x.execute(fs,id,2,ORDERED_TRANSITION@[2]);
+        v[2].append_buffer(fs,v[3],x.ready[2]);
+        assert(ext_equal(v[3].active.vm.stack,s));
+        x.execute(fs,id,3,ORDERED_TRANSITION@[3]);
+        x.execute(fs,id,4,ORDERED_TRANSITION@[4]);
+        x.execute(fs,id,5,ORDERED_TRANSITION@[5]);
+        v[5].append_buffer(fs,v[6],x.ready[5]);
+        assert(ext_equal(v[6].active.vm.stack,s));
+        let h = v[0].heaps.last();
+        let y = v[3].heaps.last();
+        let z = v[6].heaps.last();
+        assert(y.words()[l[2].value as int] == h.words()[l[2].value as int]);
+        let text = h.words()[l[1].value as int]@ + h.words()[l[2].value as int]@;
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+text));
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            (#[trigger] z.words()[j]) == h.words()[j] by {
+            assert(z.words()[j] == y.words()[j]);
+        }
+    }
+
+    /// append_word consumes (destination, numeric value), then its zero
+    /// return value is dropped. The two calls use different source slots.
+    #[verifier::spinoff_prover]
+    proof fn ordered_transition_number(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,to:RowPoint,
+        p:int,slot:int)
+        requires ordered_transition_code(fs,bytes,ordered),
+            self.steps(fs,(ordered-1) as usize,to),
+            (p == 6 && slot == 3) || (p == 10 && slot == 4), ({
+                let a = self.body.at[p];
+                &&& a.active.vm.frame.pc == p && a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.active.slots.len() == 5 && a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = self.body.at[p];
+            let b = self.body.at[p+4];
+            let l = a.active.slots;
+            let d = l[0].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let text = remainder_text(l[slot].value);
+            &&& init_frame(a,b,p+4,17) && b.active.slots == l
+            &&& b.heaps.len() == a.heaps.len()+2 && 0 < d < h.words().len()
+            &&& h.edited(&z,d as usize,h.words()[d]@+text) && h.grew(&z,text.len() as int)
+        }),
+    {
+        let x = self.body;
+        let v = x.at;
+        let id = (ordered-1) as usize;
+        let s = v[p].active.vm.stack;
+        let l = v[p].active.slots;
+        let writer = if p == 6 { self.numerator } else { self.denominator };
+        x.execute(fs,id,p,Kind::Local(Local::Get(0)));
+        x.execute(fs,id,p+1,Kind::Local(Local::Get(slot as usize)));
+        assert(v[p+2].active.vm.stack == s.push(l[0]).push(l[slot]));
+        writer.append(fs,7,v[p+2],v[p+3]);
+        assert(ext_equal(v[p+2].active.vm.stack.take(s.len() as int),s));
+        x.execute(fs,id,p+3,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(v[p+3].moved(fs,seq![],v[p+4],x.ready[p+3]));
+        assert(ext_equal(v[p+4].active.vm.stack,s));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_transition_finish(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,to:RowPoint)
+        requires ordered_transition_code(fs,bytes,ordered),
+            self.steps(fs,(ordered-1) as usize,to), ({
+                let a = self.body.at[14];
+                &&& a.callers.len() > 0 && a.callers.last().kind(fs) == Kind::Call((ordered-1) as usize)
+                &&& a.active.vm.frame.pc == 14 && a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.active.slots.len() == 5 && a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = self.body.at[14];
+            let u = a.active;
+            let d = u.slots[0].value as int;
+            let h = a.heaps.last();
+            let z = to.heaps.last();
+            let caller = a.callers.last();
+            &&& to.heaps.len() == a.heaps.len()+1 && z.valid() && 0 < d < h.words().len()
+            &&& h.edited(&z,d as usize,h.words()[d]@.push(10)) && h.grew(&z,1)
+            &&& to.active.vm.stack == u.vm.stack.push(arg(0)) && to.active.vm.fuel+11 == u.vm.fuel
+            &&& a.callers.len() > 0 && to.callers == a.callers.drop_last()
+            &&& to.active.id == caller.id && to.active.slots == caller.slots
+            &&& to.active.vm.frame.pc == caller.vm.frame.pc+1
+            &&& to.active.vm.frame.base == caller.vm.frame.base
+            &&& to.active.vm.frame.depth == caller.vm.frame.depth
+        }),
+    {
+        let x = self.body;
+        let v = x.at;
+        let id = (ordered-1) as usize;
+        let s = v[14].active.vm.stack;
+        x.execute(fs,id,14,ORDERED_TRANSITION@[14]);
+        self.ordered_transition_newline(fs,bytes,ordered,to);
+        assert(ext_equal(v[15].active.vm.stack.drop_last(),s));
+        x.execute(fs,id,16,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(v[16].moved(fs,seq![],v[17],x.ready[16]));
+        assert(ext_equal(v[17].active.vm.stack,s));
+        x.execute(fs,id,17,ORDERED_TRANSITION@[17]);
+    }
+
+    /// Includes the caller's drop. The label is freshly allocated, while
+    /// the source and operand must name distinct pre-existing buffers.
+    pub closed spec fn observed(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,step:bool,
+        args:RowTrace,ret:RowPoint,ready:ReplayState,to:RowPoint) -> bool {
+        &&& args.ordered_transition_steps(fs,bytes,ordered,step,self.body.at[0])
+        &&& self.steps(fs,(ordered-1) as usize,ret)
+        &&& ret.moved(fs,seq![],to,ready) && Self::discard(ret,fs,ready)
+    }
+
+    pub closed spec fn line(step:bool,operand:Seq<u64>,a:u64,d:u64) -> Seq<u64> {
+        let label = if step { seq![115u64,116,101,112,32] } else { seq![104u64,105,116,32] };
+        (label + operand + remainder_text(a) + remainder_text(d)).push(10)
+    }
+
+    /// From the first Get at 112/148 through the caller's drop. No
+    /// generated row, parsed operand or claimed byte count is a premise.
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_transition_row(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,
+        names:usize,ordered:usize,render:usize,step:bool,args:RowTrace,ret:RowPoint,
+        ready:ReplayState,to:RowPoint)
+        requires ordered_render_code(fs,bytes,main,names,ordered,render),
+            self.observed(fs,bytes,ordered,step,args,ret,ready,to), ({
+                let a = args.points[0];
+                let h = a.heaps.last();
+                let l = a.active.slots;
+                &&& a.heaps.len() > 0 && h.valid() && l.len() == 24
+                &&& 0 < l[14].value < h.words().len() && 0 < l[15].value < h.words().len()
+                &&& l[14].value != l[15].value
+            }),
+        ensures ({
+            let a = args.points[0];
+            let h = a.heaps.last();
+            let l = a.active.slots;
+            let dst = l[14].value as int;
+            let z = to.heaps.last();
+            let n = h.words().len() as int;
+            let row = Self::line(step,h.words()[l[15].value as int]@,l[17].value,l[18].value);
+            &&& init_frame(a,to,if step {155int} else {119int},67) && to.active.slots == l
+            &&& to.heaps.len() == a.heaps.len()+8 && z.words().len() == n+1
+            &&& z.words()[dst]@ == h.words()[dst]@ + row
+            &&& z.words()[n]@ == (if step { seq![115u64,116,101,112,32] } else { seq![104u64,105,116,32] })
+            &&& h.grew(&z,row.len() + (if step {5int} else {4int}))
+            &&& forall |j:int| 0 <= j < n && j != dst ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        let a = args.points[0];
+        let h = a.heaps.last();
+        let n = h.words().len() as int;
+        let l = a.active.slots;
+        let dst = l[14].value as int;
+        let src = l[15].value as int;
+        let v = self.body.at;
+        let q = args.points[5].active;
+        args.ordered_transition_input(fs,bytes,main,names,ordered,render,step,v[0]);
+        let label = if step { seq![115u64,116,101,112,32] } else { seq![104u64,105,116,32] };
+        if step {
+            assert(STEP_PREFIX@[0] == 115);
+            assert(ext_equal(ascii_column(STEP_PREFIX@),label));
+        } else {
+            assert(HIT_PREFIX@[0] == 104);
+            assert(ext_equal(ascii_column(HIT_PREFIX@),label));
+        }
+        let t = v[0].heaps.last();
+        crate::buffer_rules::replay_limits();
+        assert(n as u64 == n);
+        assert(t.words()[n]@ == label && t.words()[src] == h.words()[src]);
+        assert(t.words()[dst] == h.words()[dst]);
+        self.ordered_transition_text(fs,bytes,ordered,ret);
+        self.ordered_transition_number(fs,bytes,ordered,ret,6,3);
+        self.ordered_transition_number(fs,bytes,ordered,ret,10,4);
+        assert(v[14].callers.last() == q && v[14].callers.drop_last() == a.callers);
+        self.ordered_transition_finish(fs,bytes,ordered,ret);
+        crate::audit_rules::drop_row();
+        assert(ret.active.kind(fs) == Kind::Op(22));
+        assert(ext_equal(to.active.vm.stack,a.active.vm.stack));
+        let z = to.heaps.last();
+        let row = Self::line(step,h.words()[src]@,l[17].value,l[18].value);
+        assert(ext_equal(z.words()[dst]@,h.words()[dst]@ + row));
+        assert forall |j:int| 0 <= j <= n && j != dst implies #[trigger] z.words()[j] == t.words()[j] by {
+            assert(z.words()[j] == v[14].heaps.last().words()[j]);
+            assert(v[14].heaps.last().words()[j] == v[10].heaps.last().words()[j]);
+            assert(v[10].heaps.last().words()[j] == v[6].heaps.last().words()[j]);
+        }
     }
 }
 

@@ -5006,6 +5006,52 @@ mod call_regressions {
     }
 
     #[test]
+    // The caller has a live value below its working stack.
+    fn ordered_transition_emits_one_line_and_charges_the_callers_drop() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs,"fn ordered ");
+        // Stop on the final drop or the very next instruction in the
+        // real caller. Both traces have already returned from transition.
+        for (start,label,operand,a,d) in [
+            (112,"hit ","$128",0,u64::MAX),
+            (148,"step ","18446744073709551615",u64::MAX,1),
+        ] {
+            let row = format!("{label}{operand} {a} {d}\n");
+            for fuel in [66,67] {
+                let mut vm = interpreter(&fs,fuel);
+                vm.bytes = COMPILER.as_bytes();
+                let mut slots = [Word::default();64];
+                slots[14] = vm.allocate(b"older\n").unwrap();
+                slots[15] = vm.allocate(operand.as_bytes()).unwrap();
+                slots[17] = literal(a);
+                slots[18] = literal(d);
+                let before = slots;
+                let n = vm.heap.buffers().len();
+                let cells = vm.heap.counters().2;
+                let mut stack = vec![literal(42)];
+                let frame = ReplayFrame { pc:start,depth:2,base:1 };
+                let err = vm.function(id,&mut slots,frame,&mut stack).unwrap_err();
+                let stop = start + if fuel == 66 {6} else {7};
+                assert_eq!(err,format!("fn {id}, source byte {}: tick limit exceeded",fs[id].code[stop].pos));
+                assert_eq!(slots,before);
+                assert_eq!(vm.bytes(slots[14].value).unwrap(),format!("older\n{row}").as_bytes());
+                assert_eq!(vm.bytes(slots[15].value).unwrap(),operand.as_bytes());
+                // PC 155 allocates "$" before charging for the push.
+                // At zero remaining fuel this allocation is still visible.
+                let extra = usize::from(start == 148 && fuel == 67);
+                if extra == 1 { assert_eq!(vm.bytes((n+1) as u64).unwrap(),b"$"); }
+                assert_eq!(vm.heap.buffers().len(),n+1+extra);
+                assert_eq!(vm.bytes(n as u64).unwrap(),label.as_bytes());
+                assert_eq!(vm.heap.counters().2,cells+row.len()+label.len()+extra);
+                if fuel == 67 {
+                    assert_eq!((vm.stats.ticks,vm.fuel),(67,0));
+                    assert_eq!(stack,[literal(42)]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ordered_transition_binds_labels_operands_and_writer() {
         let original = "hit 1 0 1\nstep 1 0 1\nhit $1 0 1\n";
         let hit = "src `hit ` operand a d transition";
