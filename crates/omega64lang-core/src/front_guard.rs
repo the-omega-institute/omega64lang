@@ -16036,6 +16036,7 @@ impl LogicTrace {
     proof fn entry(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,end:int)
         requires self.bound(r,fs,bytes,t,parent,end),
         ensures r.points[4].callers.len() == r.points[0].callers.len()+1,
+            r.points[4].active.slots.len() == 11,
             r.points[6].active.slots[3].value == 0, r.routed(fs,t,6,0),
             r.points[4].active.slots[0].value == t, r.points[4].active.slots[1].value == t+1,
             r.points[4].active.slots[2].value == t+2,
