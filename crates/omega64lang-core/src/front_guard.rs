@@ -20706,7 +20706,14 @@ verus! {
 pub closed spec fn publish_code(fs:Seq<Function>,id:usize) -> bool {
     let f = fs[id as int];
     &&& id < fs.len() && f.args == 3 && f.slots == 4 && f.code@.len() == 16
-    &&& forall |i:int| 0 <= i < 15 ==> (#[trigger] f.code@[i]).kind == PUBLISH_BODY@[i]
+    &&& f.code@[0].kind == Kind::Op(12) && f.code@[1].kind == Kind::Local(Local::Set(3))
+    &&& f.code@[2].kind == Kind::Local(Local::Get(3)) && f.code@[3].kind == Kind::Local(Local::Get(0))
+    &&& f.code@[4].kind == Kind::Op(17) && f.code@[5].kind == Kind::Local(Local::Get(3))
+    &&& f.code@[6].kind == Kind::Local(Local::Get(1)) && f.code@[7].kind == Kind::Op(17)
+    &&& f.code@[8].kind == Kind::Local(Local::Get(3)) && f.code@[9].kind == Kind::Local(Local::Get(2))
+    &&& f.code@[10].kind == Kind::Op(24) && f.code@[11].kind == Kind::Local(Local::Get(2))
+    &&& f.code@[12].kind == Kind::Local(Local::Push(0)) && f.code@[13].kind == Kind::Op(18)
+    &&& f.code@[14].kind == Kind::Local(Local::Push(0))
     &&& f.code@[15].kind == Kind::Finish
 }
 }
@@ -20763,6 +20770,15 @@ pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize
     &&& d[261].kind == Kind::Local(Local::Get(14)) && d[262].kind == Kind::Local(Local::Get(21))
     &&& d[263].kind == Kind::Local(Local::Get(1)) && d[264].kind == Kind::Local(Local::Get(2))
     &&& d[265].kind == Kind::Call(render)
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn ordered_publication_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+    ordered:usize,render:usize) -> bool {
+    let d = fs[ordered as int].code@;
+    &&& ordered_render_code(fs,bytes,main,names,ordered,render)
     &&& d[266].kind == Kind::Op(22) && d[267].kind == Kind::Local(Local::Get(21))
     &&& column_text(d[268].kind,bytes,PART_EXTENSION@) && d[269].kind == Kind::Local(Local::Get(14))
     &&& match d[270].kind {
@@ -20776,7 +20792,7 @@ pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize
 /// Additional sites in ordered mode. The part source comes from parts[part],
 /// not the input holding the initial state and transition rules.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> ordered_render_code(fs@,bytes@,main,names,ordered,render),
+    ensures ok ==> ordered_publication_code(fs@,bytes@,main,names,ordered,render),
 ))]
 pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
     ordered:usize,render:usize) -> bool {
