@@ -5113,6 +5113,37 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_rule_guard_keeps_the_input_and_reports_the_first_bad_rule() {
+        // Stop immediately after the branch. Neither branch has consumed
+        // an operand yet, so a final error string alone cannot mask a bad jump.
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs,"fn rules_of ");
+        for (prior,fields,pc) in [(0,0,40),(9,1,40),(10,2,43),(100,3,40),
+                                  (4095,2,43),(4096,2,40),(4096,3,40)] {
+            let mut vm = interpreter(&fs,45);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[0] = vm.allocate(b"7 8 #").unwrap();
+            slots[2] = vm.allocate(&[2,3].repeat(prior)).unwrap();
+            slots[4] = vm.allocate(&[]).unwrap();
+            for &byte in &b"78#"[..fields] {
+                let token = vm.allocate(&[byte]).unwrap();
+                assert!(vm.heap.push(slots[4].value as usize,token.value));
+            }
+            let original = vm.heap.buffers().to_vec();
+            let mut stack = vec![literal(42)];
+            let frame = ReplayFrame {pc:21,depth:2,base:1};
+            let err = vm.function(id,&mut slots,frame,&mut stack).unwrap_err();
+            assert_eq!(err,format!("fn {id}, source byte {}: tick limit exceeded",fs[id].code[pc].pos));
+            assert_eq!((vm.stats.ticks,vm.fuel),(45,0));
+            assert_eq!(stack,[literal(42)]);
+            assert_eq!(&vm.heap.buffers()[..original.len()],original);
+            assert_eq!(slots[5],literal(original.len() as u64));
+            assert_eq!(vm.bytes(slots[5].value).unwrap(),format!("invalid rule {prior}").as_bytes());
+        }
+    }
+
+    #[test]
     fn ordered_rules_of_returns_pairs_in_order_or_fails_at_the_first_bad_rule() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let id = front_id(&fs,"fn rules_of ");
@@ -5138,6 +5169,8 @@ mod call_regressions {
         check("0\n2 3\r\n18446744073709551615\t10",&[2,3,u64::MAX,10],None);
         check("0\n0 1\n0 2\n",&[0,1,0,2],None);
         check("0\n",&[],Some("empty rules"));
+        check("0\n\n0 1",&[],Some("invalid rule 0"));
+        check("0\n1 2#ignored",&[],Some("invalid rule 0"));
         check("0\n2 3\n4 5 #\n6",&[],Some("invalid rule 1"));
         check("0\n2 3\n4 18446744073709551616",&[],Some("invalid rule 1"));
         let limit = format!("0\n{}","0 1\n".repeat(4096));
