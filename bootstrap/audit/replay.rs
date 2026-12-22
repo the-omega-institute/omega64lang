@@ -3656,7 +3656,34 @@ mod call_regressions {
         let src = "div 128 2 0\ndiv $0 8 0";
         let read = fs[parent].code.iter().position(|c| matches!(c.kind,Kind::Local(Local::Set(8)))).unwrap()-3;
         assert!(matches!(fs[parent].code[read].kind,Kind::Local(Local::Push(5))));
+        let start = read-6;
+        let reads = |fs:&[Function],p| omega64lang_core::front_guard::check_column_reads(fs,parent,p);
+        assert!(reads(&fs,start));
+        assert!(!reads(&fs,usize::MAX));
+        assert!(!reads(&fs,fs[parent].code.len()-21));
+        for i in start..start+22 {
+            let saved = fs[parent].code[i].kind;
+            fs[parent].code[i].kind = Kind::Local(Local::Get(35));
+            assert!(!reads(&fs,start),"accepted wrong field instruction at {i}");
+            fs[parent].code[i].kind = saved;
+        }
+
+        // 8 mod 8 and 0 mod 8 agree. The trial for bit 3 differs.
+        let same = "div 16 2 0\nmod $0 8 0";
+        let (ok,rows,target,_,nodes) = run(&fs,same);
+        ok.unwrap();
+        assert_eq!(&rows[11..20],&[31,1,0,8,0,8,8,0,0]);
         fs[parent].code[read].kind = Kind::Local(Local::Push(2));
+        assert!(!reads(&fs,start));
+        assert!(check_division_site(&fs,parent,div,pc));
+        let (ok,wrong_rows,wrong,_,wrong_nodes) = run(&fs,same);
+        ok.unwrap();
+        assert_eq!((wrong_rows,wrong_nodes),(rows,nodes));
+        let witness = |s:&str| s.lines().find(|l| l.starts_with("theorem row1op31ref1x0y8z0_witness: "))
+            .unwrap().split_once(" > ").unwrap().1.to_owned();
+        let before = witness(&target);
+        assert_eq!(before.matches(" ( sum110 ok bad )").count(),1);
+        assert_eq!(witness(&wrong),before.replace(" ( sum110 ok bad )"," ( sum000 ok bad )"));
         assert_eq!(run(&fs,src).0.unwrap_err(),
             format!("fn {div}, source byte {}: fail: bad quotient",fs[div].code[242].pos));
         fs[parent].code[read].kind = Kind::Local(Local::Push(5));
