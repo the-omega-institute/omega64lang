@@ -15504,7 +15504,7 @@ impl RowTrace {
     #[verifier::spinoff_prover]
     proof fn read_table(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,k:usize)
         requires self.column_edges(fs,bytes,t) || self.table_path(fs,bytes,t)
-                || self.kept_path(fs,bytes,t,t as nat+1),
+                || self.kept_path(fs,bytes,t,t as nat+1) || self.parse_steps(fs,bytes,t),
             0 <= i < self.ready.len(),
             self.points[i].active.kind(fs) == Kind::Local(Local::Get(k)),
         ensures ({
@@ -17866,21 +17866,21 @@ impl ColumnCall {
         assert(path.points[path.ready.len() as int] == prefix.caller);
     }
 
-    /// Once the returned table passes the independent source check, the
-    /// operands and result come from the source graph, including its edges.
+    /// Given the producer's visits and source-bound locals, derive its
+    /// writes, the returned table and the division arguments in order.
     #[verifier::spinoff_prover]
     pub proof fn source_division_output(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
         run:RowTrace,extra:usize,tail:SumSuffix,path:RowTrace,div:usize,neg:usize,
         prefix:DivPrefix,trials:TrialLoop,end:RowPoint,parsed:ParsedColumns,p:int,
         source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int,
-        writes:RowTrace,expected:Seq<u64>)
+        writes:RowTrace,expected:Seq<u64>,writer:usize,sites:Seq<int>)
         requires self.expansion(fs,parent,id,bytes,run,extra,tail),
             div_prefix_code(fs,div), trial_loop_code(fs,div,neg),
             parsed.selected(fs,bytes,parent,self.buffers.start,path,p),
             writes.parse_steps(fs,bytes,parsed.rows()),
             writes.points.last() == parsed.trace.points[0],
-            row_schedule(writes.row_edits(fs,parsed.rows(),writes.ready.len()),expected),
+            writes.parse_write_run(fs,parsed.rows(),writer,sites,expected),
             crate::business_input::bound_rows(source,expected,nodes,obs,views),
             i == parsed.advances.len(), i < nodes.len(),
             nodes[i].op == 11 || nodes[i].op == 12 || nodes[i].op == 30 || nodes[i].op == 31,
@@ -17904,6 +17904,7 @@ impl ColumnCall {
             &&& h.edited(&e,dst,h.words()[dst as int]@ + division_target_text(g.op,g.x,g.y))
         }),
     {
+        writes.parse_write_schedule(fs,bytes,parsed.rows(),writer,sites,expected,source,nodes,obs,views,i);
         writes.written_rows(fs,bytes,parsed.rows(),expected);
         assert(parsed.cells() == expected);
         crate::business_input::bound_row(source,parsed.cells(),nodes,obs,views,i);
@@ -18078,7 +18079,8 @@ impl RowTrace {
 
     proof fn column_offset(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,
         stack:Seq<ReplayWord>,base:ReplayWord,offset:u64)
-        requires self.table_path(fs,bytes,t), 0 <= i && i+2 <= self.ready.len(),
+        requires self.table_path(fs,bytes,t) || self.parse_steps(fs,bytes,t),
+            0 <= i && i+2 <= self.ready.len(),
             base.value+offset <= u64::MAX, ({
                 let a = self.points[i].active;
                 &&& a.vm.stack == stack.push(base)
@@ -18092,6 +18094,7 @@ impl RowTrace {
             &&& b.heaps == a.heaps && b.callers == a.callers
             &&& b.active.id == a.active.id && b.active.slots == a.active.slots
             &&& b.active.vm.frame.pc == a.active.vm.frame.pc+2
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
             &&& b.active.vm.stack == stack.push(b.active.vm.stack.last())
             &&& b.active.vm.stack.last().value == base.value+offset
         }),
@@ -18316,6 +18319,343 @@ impl RowTrace {
     }
 }
 
+}
+
+// Only the three write regions in parse_row. The operand region is
+// visited three times. Check the instructions, not only the words written:
+// a reference number can happen to equal the value it designates.
+const ROW_STORES: [Kind;37] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Push};
+    [
+        L(Get(1)), L(Get(6)), Op(16), L(Get(1)), L(Push(0)), Op(16),
+        L(Get(1)), L(Get(16)), Op(16),
+        L(Get(1)), L(Get(5)), L(Push(1)), Op(0), L(Get(8)), Op(15),
+        L(Get(1)), L(Get(21)), Op(16), L(Get(1)), L(Get(22)), Op(16),
+        L(Get(1)), L(Get(23)), Op(16),
+        L(Get(1)), L(Get(6)), L(Get(21)), L(Get(22)), L(Get(23)), Op(25), Op(16),
+        L(Get(1)), L(Get(19)), Op(16), L(Get(1)), L(Get(4)), Op(16),
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn parse_write_pc(j:int) -> int {
+    if j < 6 { 30+j } else if j < 9 { 148+j } else { 219+j }
+}
+
+pub closed spec fn parse_write_code(fs:Seq<Function>,id:usize) -> bool {
+    let f = fs[id as int];
+    &&& id < fs.len() && f.args == 5 && f.slots == 24 && f.code@.len() >= 256
+    &&& forall |j:int| 0 <= j < 37 ==>
+        f.code@[parse_write_pc(j)].kind == (#[trigger] ROW_STORES@[j])
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> parse_write_code(fs@,id),
+))]
+pub fn check_parse_writes(fs:&[Function],id:usize) -> bool {
+    if id >= fs.len() { return false; }
+    let f = &fs[id];
+    let c = &f.code;
+    if f.args != 5 || f.slots != 24 || c.len() < 256 { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 37, c.len() >= 256, c@ == fs@[id as int].code@,
+            forall |j:int| 0 <= j < i ==>
+                c@[parse_write_pc(j)].kind == (#[trigger] ROW_STORES@[j]),
+        decreases 37-i,
+    ))]
+    while i < 37 {
+        let pc = if i < 6 { 30+i } else if i < 9 { 148+i } else { 219+i };
+        if !same_div_op(c[pc].kind,ROW_STORES[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn parse_write_start(j:int) -> int {
+    if j == 0 { 30 } else if j == 1 { 33 } else if j < 5 { 154 }
+    else if j == 5 { 228 } else if j <= 9 { 234+3*(j-6) } else { 250+3*(j-10) }
+}
+
+spec fn parse_write_width(j:int) -> int {
+    if j == 5 { 5 } else if j == 9 { 6 } else { 2 }
+}
+
+spec fn parse_write_slot(j:int) -> usize {
+    if j == 0 { 6 } else if j < 5 { 16 } else if j == 6 { 21 }
+    else if j == 7 { 22 } else if j == 8 { 23 } else if j == 10 { 19 } else { 4 }
+}
+
+spec fn parse_write_end(sites:Seq<int>,n:int) -> int {
+    if n == 0 { 0 } else { sites[n-1]+parse_write_width((n-1)%12)+1 }
+}
+
+// A trace edge alone specifies only the stack shape for eval. Use the
+// recorded VM instruction, including the domain and the returned word.
+spec fn parse_write_event(a:ReplayState,b:ReplayState) -> bool {
+    exists |p:&crate::scalar_closure::ReplaySegment,q:&crate::scalar_closure::ReplaySegment,
+            out:crate::procedure::RawStatus|
+        out.0.is_ok() && #[trigger] crate::procedure::raw_instruction(Kind::Op(25),
+            p,q,a.frame.base,a.stack,b.stack,a.fuel,b.fuel,out)
+}
+
+#[verifier::spinoff_prover]
+proof fn parse_write_result(a:ReplayState,b:ReplayState,g:crate::business_graph::Observation,refs:u64)
+    requires parse_write_event(a,b), crate::native_k5::arity(g,refs),
+        crate::native_k5::meaning(g), a.stack.len() >= 4, ({
+            let n = a.stack.len()-4;
+            &&& a.stack[n].value == g.op && a.stack[n+1].value == g.x
+            &&& a.stack[n+2].value == g.y && a.stack[n+3].value == g.z
+        }),
+    ensures b.stack == a.stack.take(a.stack.len()-4).push(b.stack.last()),
+        b.stack.last().value == g.out,
+{
+    let (p,q,out) = choose |p:&crate::scalar_closure::ReplaySegment,
+        q:&crate::scalar_closure::ReplaySegment,out:crate::procedure::RawStatus|
+        out.0.is_ok() && #[trigger] crate::procedure::raw_instruction(Kind::Op(25),
+            p,q,a.frame.base,a.stack,b.stack,a.fuel,b.fuel,out);
+    let r = choose |r| #[trigger] crate::procedure::raw_completion(Kind::Op(25),p,q,
+        a.stack,b.stack,a.fuel,b.fuel,r,out);
+    crate::business_graph::checked_domain(g,refs);
+    match r {
+        Ok((_,crate::scalar_closure::RawEvent::Recorded { .. })) => {
+            crate::business_graph::result_unique(g,q.goals().last());
+        },
+        _ => { assert(false); },
+    }
+}
+
+impl RowTrace {
+    // Only the intervening steps need a frame condition. None of the
+    // twelve write values, addresses on the operand stack or post-heaps
+    // are supplied by the schedule witness.
+    spec fn parse_write_gap(self,fs:Seq<Function>,t:u64,lo:int,hi:int) -> bool {
+        &&& 0 <= lo <= hi <= self.ready.len()
+        &&& forall |i:int| lo <= i < hi ==> (#[trigger] self.edit_at(fs,t,i)).is_none()
+    }
+
+    spec fn parse_write_site(self,fs:Seq<Function>,t:u64,id:usize,sites:Seq<int>,c:Seq<u64>,m:int) -> bool {
+        let i = sites[m];
+        let j = m%12;
+        let base = 11*(m/12);
+        let a = self.points[i].active;
+        let s = a.slots;
+        &&& parse_write_end(sites,m) <= i
+        &&& i+parse_write_width(j) < self.ready.len()
+        &&& self.parse_write_gap(fs,t,parse_write_end(sites,m),i)
+        &&& a.id == id && a.vm.frame.pc == parse_write_start(j)
+        &&& a.vm.frame.base == a.vm.stack.len() && s.len() == 24 && s[1].value == t
+        &&& 2 <= j < 5 ==> s[9].value == j-2
+        &&& if j == 5 {
+            &&& s[5].value == base && s[8].value == c[base+1]
+            &&& self.column_add(fs,id,i+3)
+        } else if j == 9 {
+            &&& s[6].value == c[base] && s[21].value == c[base+5]
+            &&& s[22].value == c[base+6] && s[23].value == c[base+7]
+            &&& parse_write_event(self.points[i+5].active.vm,self.ready[i+5])
+        } else {
+            j != 1 ==> s[parse_write_slot(j) as int].value == c[base+if j < 5 {j} else {j-1}]
+        }
+    }
+
+    pub closed spec fn parse_write_run(self,fs:Seq<Function>,t:u64,id:usize,sites:Seq<int>,c:Seq<u64>) -> bool {
+        &&& parse_write_code(fs,id)
+        &&& 0 < c.len() <= 45056 && c.len()%11 == 0
+        &&& sites.len() == 12*(c.len()/11)
+        &&& forall |m:int| 0 <= m < sites.len() ==>
+            #[trigger] self.parse_write_site(fs,t,id,sites,c,m)
+        &&& self.parse_write_gap(fs,t,parse_write_end(sites,sites.len() as int),self.ready.len() as int)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_write_append(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int,j:int)
+        requires self.parse_steps(fs,bytes,t), parse_write_code(fs,id),
+            0 <= i && i+2 < self.ready.len(), 0 <= j < 12, j != 5, j != 9, ({
+                let a = self.points[i].active;
+                &&& a.id == id && a.vm.frame.pc == parse_write_start(j)
+                &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 24 && a.slots[1].value == t
+            }),
+        ensures self.parse_write_gap(fs,t,i,i+2),
+            self.edit_at(fs,t,i+2) == Some(RowEdit::Append(if j == 1 {0u64}
+            else { self.points[i].active.slots[parse_write_slot(j) as int].value })),
+    {
+        let c = fs[id as int].code@;
+        let pc = parse_write_start(j);
+        let k = parse_write_slot(j);
+        assert(c[pc].kind == Kind::Local(Local::Get(1))
+            && c[pc+1].kind == (if j == 1 {Kind::Local(Local::Push(0))} else {Kind::Local(Local::Get(k))})
+            && c[pc+2].kind == Kind::Op(16)) by {
+            let n = if j < 2 { 3*j } else if j < 5 { 6int }
+                else if j < 9 { 15+3*(j-6) } else { 31+3*(j-10) };
+            assert(c[pc].kind == ROW_STORES@[n]);
+            assert(c[pc+1].kind == ROW_STORES@[n+1]);
+            assert(c[pc+2].kind == ROW_STORES@[n+2]);
+            if j == 0 {} else if j == 1 {} else if j < 5 {} else if j == 6 {}
+            else if j == 7 {} else if j == 8 {} else if j == 10 {} else {}
+        }
+        self.read_table(fs,bytes,t,i,1);
+        if j == 1 {
+            assert(self.edge(fs,bytes,i+1));
+            assert(self.points[i+1].moved(fs,bytes,self.points[i+2],self.ready[i+1]));
+        } else {
+            self.read_table(fs,bytes,t,i+1,k);
+        }
+        assert(self.points[i+2].active.kind(fs) == Kind::Op(16));
+        assert forall |h:int| i <= h < i+2 implies (#[trigger] self.edit_at(fs,t,h)).is_none() by {
+            if h != i { assert(h == i+1); }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_write_patch(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int)
+        requires self.parse_steps(fs,bytes,t), parse_write_code(fs,id),
+            0 <= i && i+5 < self.ready.len(), self.column_add(fs,id,i+3), ({
+                let a = self.points[i].active;
+                &&& a.id == id && a.vm.frame.pc == 228
+                &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 24
+                &&& a.slots[1].value == t && a.slots[5].value < 45056
+            }),
+        ensures self.parse_write_gap(fs,t,i,i+5), ({
+            let s = self.points[i].active.slots;
+            self.edit_at(fs,t,i+5) == Some(RowEdit::Replace((s[5].value+1) as u64,s[8].value))
+        }),
+    {
+        let c = fs[id as int].code@;
+        let a = self.points[i].active;
+        assert(c[228].kind == ROW_STORES@[9]);
+        assert(c[229].kind == ROW_STORES@[10]);
+        assert(c[230].kind == ROW_STORES@[11]);
+        assert(c[231].kind == ROW_STORES@[12]);
+        assert(c[232].kind == ROW_STORES@[13]);
+        assert(c[233].kind == ROW_STORES@[14]);
+        self.read_table(fs,bytes,t,i,1);
+        self.read_table(fs,bytes,t,i+1,5);
+        self.column_offset(fs,bytes,t,i+2,a.vm.stack.push(a.slots[1]),a.slots[5],1);
+        self.read_table(fs,bytes,t,i+4,8);
+        assert(self.points[i+5].active.kind(fs) == Kind::Op(15));
+        assert(self.edge(fs,bytes,i+2));
+        assert(self.points[i+2].moved(fs,bytes,self.points[i+3],self.ready[i+2]));
+        assert forall |h:int| i <= h < i+5 implies (#[trigger] self.edit_at(fs,t,h)).is_none() by {
+            if h == i {} else if h == i+1 {} else if h == i+2 {} else if h == i+3 {} else { assert(h == i+4); }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_write_eval(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int,
+        g:crate::business_graph::Observation,refs:u64)
+        requires self.parse_steps(fs,bytes,t), parse_write_code(fs,id),
+            0 <= i && i+6 < self.ready.len(), crate::native_k5::arity(g,refs),
+            crate::native_k5::meaning(g), parse_write_event(self.points[i+5].active.vm,self.ready[i+5]), ({
+                let a = self.points[i].active;
+                let s = a.slots;
+                &&& a.id == id && a.vm.frame.pc == 243
+                &&& a.vm.frame.base == a.vm.stack.len() && s.len() == 24 && s[1].value == t
+                &&& s[6].value == g.op && s[21].value == g.x
+                &&& s[22].value == g.y && s[23].value == g.z
+            }),
+        ensures self.parse_write_gap(fs,t,i,i+6),
+            self.edit_at(fs,t,i+6) == Some(RowEdit::Append(g.out)),
+    {
+        let c = fs[id as int].code@;
+        assert(c[243].kind == ROW_STORES@[24]);
+        assert(c[244].kind == ROW_STORES@[25]);
+        assert(c[245].kind == ROW_STORES@[26]);
+        assert(c[246].kind == ROW_STORES@[27]);
+        assert(c[247].kind == ROW_STORES@[28]);
+        assert(c[248].kind == ROW_STORES@[29]);
+        assert(c[249].kind == ROW_STORES@[30]);
+        self.read_table(fs,bytes,t,i,1);
+        self.read_table(fs,bytes,t,i+1,6);
+        self.read_table(fs,bytes,t,i+2,21);
+        self.read_table(fs,bytes,t,i+3,22);
+        self.read_table(fs,bytes,t,i+4,23);
+        let a = self.points[i+5];
+        let b = self.points[i+6];
+        assert(a.active.kind(fs) == Kind::Op(25));
+        assert(self.edge(fs,bytes,i+5));
+        assert(a.moved(fs,bytes,b,self.ready[i+5]));
+        parse_write_result(a.active.vm,self.ready[i+5],g,refs);
+        let s = self.points[i].active;
+        let keep = s.vm.stack.push(s.slots[1]);
+        assert(ext_equal(a.active.vm.stack.take(keep.len() as int),keep));
+        assert(b.active.vm.stack == self.ready[i+5].stack);
+        assert(b.active.kind(fs) == Kind::Op(16));
+        assert forall |h:int| i <= h < i+6 implies (#[trigger] self.edit_at(fs,t,h)).is_none() by {
+            if h == i {} else if h == i+1 {} else if h == i+2 {}
+            else if h == i+3 {} else if h == i+4 {} else { assert(h == i+5); }
+        }
+    }
+
+    proof fn parse_write_skip(self,fs:Seq<Function>,t:u64,lo:int,hi:int)
+        requires self.parse_write_gap(fs,t,lo,hi),
+        ensures self.row_edits(fs,t,lo as nat) == self.row_edits(fs,t,hi as nat),
+        decreases hi-lo,
+    {
+        if lo < hi {
+            assert(self.edit_at(fs,t,hi-1).is_none());
+            self.parse_write_skip(fs,t,lo,hi-1);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_write_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        sites:Seq<int>,c:Seq<u64>,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,n:nat)
+        requires self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,id,sites,c),
+            crate::business_input::bound_rows(source,c,nodes,obs,views),
+            c.len() == 11*nodes.len(), n <= sites.len(),
+        ensures ({
+            let log = self.row_edits(fs,t,parse_write_end(sites,n as int) as nat);
+            &&& log.len() == n
+            &&& forall |m:int| 0 <= m < n ==> (#[trigger] log[m]) == next_edit(c,m)
+        }),
+        decreases n,
+    {
+        if n == 0 { return; }
+        let m = n-1;
+        let j = m%12;
+        let k = m/12;
+        let i = sites[m];
+        let at = i+parse_write_width(j);
+        self.parse_write_prefix(fs,bytes,t,id,sites,c,source,nodes,obs,views,m as nat);
+        assert(self.parse_write_site(fs,t,id,sites,c,m));
+        self.parse_write_skip(fs,t,parse_write_end(sites,m),i);
+        crate::business_input::bound_row(source,c,nodes,obs,views,k);
+        assert(crate::business_graph::closed_row(nodes,obs,k));
+        if j == 5 {
+            self.parse_write_patch(fs,bytes,t,id,i);
+        } else if j == 9 {
+            self.parse_write_eval(fs,bytes,t,id,i,obs[k],nodes[k].refs);
+        } else {
+            self.parse_write_append(fs,bytes,t,id,i,j);
+        }
+        self.parse_write_skip(fs,t,i,at);
+        assert(self.edit_at(fs,t,at) == Some(next_edit(c,m)));
+        let prev = self.row_edits(fs,t,at as nat);
+        let log = self.row_edits(fs,t,(at+1) as nat);
+        assert(log == prev.push(next_edit(c,m)));
+        assert forall |h:int| 0 <= h < n implies (#[trigger] log[h]) == next_edit(c,h) by {
+            if h < m { assert(prev[h] == next_edit(c,h)); }
+        }
+    }
+
+    proof fn parse_write_schedule(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        sites:Seq<int>,c:Seq<u64>,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,id,sites,c),
+            crate::business_input::bound_rows(source,c,nodes,obs,views), 0 <= i < nodes.len(),
+        ensures row_schedule(self.row_edits(fs,t,self.ready.len()),c),
+    {
+        crate::business_input::bound_row(source,c,nodes,obs,views,i);
+        self.parse_write_prefix(fs,bytes,t,id,sites,c,source,nodes,obs,views,sites.len());
+        self.parse_write_skip(fs,t,parse_write_end(sites,sites.len() as int),self.ready.len() as int);
+    }
+}
 }
 
 /// Only effects on the parse table count. A different kind of mutation

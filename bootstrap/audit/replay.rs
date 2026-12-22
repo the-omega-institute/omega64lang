@@ -4646,7 +4646,7 @@ mod call_regressions {
     #[test]
     fn parse_preserves_physical_lines_and_equal_valued_edges() {
         let src = b"# heading\nplus 3 5 0\n\n\tdiv 0x10 2 0# eight\r\nmod $1 8 0";
-        let parse = |compiler: &str| {
+        let parse_source = |compiler: &str, src: &[u8]| {
             let fs = source::parse(compiler.as_bytes()).unwrap();
             let id = |prefix: &str| fs.iter().position(|f| compiler[f.pos..].starts_with(prefix)).unwrap();
             let mut vm = interpreter(&fs, TICK_LIMIT);
@@ -4659,7 +4659,35 @@ mod call_regressions {
             assert_eq!(vm.stats.parse_table, Some(stack[0].value));
             (vm.heap.buffers()[stack[0].value as usize].clone(), vm.stats.parse_edits)
         };
-        use omega64lang_core::front_guard::{check_parse_edits, RowEdit::*};
+        let parse = |compiler: &str| parse_source(compiler,src);
+        use omega64lang_core::front_guard::{check_parse_edits, check_parse_writes, RowEdit::*};
+        let writes = |compiler: &str| {
+            let fs = source::parse(compiler.as_bytes()).unwrap();
+            let row = fs.iter().position(|f| compiler[f.pos..].starts_with("fn parse_row ")).unwrap();
+            check_parse_writes(&fs,row)
+        };
+        assert!(writes(COMPILER));
+        // The value of row 1 is itself 1. Replacing the literal reference
+        // with its value preserves even the entire sequence of edits.
+        let equal = b"plus 2 3 0\nplus 1 0 0\nplus $1 2 0";
+        let baseline = parse_source(COMPILER,equal);
+        assert!(bound_parse(equal,&baseline.0));
+        for (from,to) in [
+            ("rows raw push","rows v push"),
+            ("rows op x y z eval push","rows op y x z eval push"),
+        ] {
+            let changed = COMPILER.replacen(from,to,1);
+            let observed = parse_source(&changed,equal);
+            assert_eq!(observed,baseline);
+            assert!(check_parse_edits(&observed.1,&baseline.0));
+            assert!(!writes(&changed),"{to}");
+        }
+        let patched = COMPILER.replacen("rows at 1 plus refs put","rows at 0 plus refs put",1);
+        let broken = parse_source(&patched,equal);
+        assert_eq!(broken.0[0],0);
+        assert!(!check_parse_edits(&broken.1,&baseline.0));
+        assert!(!writes(&patched));
+        assert!(!writes(&COMPILER.replacen("rows 0 push buf >views","rows 1 push buf >views",1)));
         let (rows, log) = parse(COMPILER);
         let expected = [
             22,0,3,5,0,3,5,0,8,0,2,
@@ -4727,6 +4755,8 @@ mod call_regressions {
         let functions = source::parse(COMPILER.as_bytes()).unwrap();
         let parse = front_id(&functions, "fn parse ");
         let row = front_id(&functions, "fn parse_row ");
+        assert!(omega64lang_core::front_guard::check_parse_writes(&functions,row));
+        assert!(!omega64lang_core::front_guard::check_parse_writes(&functions,functions.len()));
         let names = front_id(&functions, "fn op_names ");
         for (prior, last, error) in [
             (0, "plus $0 0 0", Some("invalid operand 1 on line 1")),
