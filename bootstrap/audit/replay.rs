@@ -19,7 +19,17 @@ const ROOT_FRAME: ReplayFrame = ReplayFrame { pc: 0, depth: 1, base: 0 };
 type Result<T> = std::result::Result<T, String>;
 
 #[cfg(test)]
+struct ParseArgs {
+    table: u64,
+    line: u64,
+    words: usize,
+    edits: usize,
+    depth: usize,
+}
+
+#[cfg(test)]
 struct ParseVisit {
+    depth: usize,
     pc: usize,
     height: usize,
     edits: usize,
@@ -40,6 +50,10 @@ pub struct Stats {
     pub loop_visits: BTreeMap<usize, usize>,
     #[cfg(test)]
     watch_row: Option<usize>,
+    #[cfg(test)]
+    watch_parse: Option<usize>,
+    #[cfg(test)]
+    parse_args: Vec<ParseArgs>,
     #[cfg(test)]
     fields: Option<(u64, usize)>,
     #[cfg(test)]
@@ -138,7 +152,7 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary 75f7b34a5c1b7f5a11d6ea4fe605a0564a7bbf760b6560adc3d217f6d2641b10 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时在解析写入区入口记录局部值、栈高和写入次数。
+    // verus-boundary 67f315e923c2db3be192bf6cbbb7c3fec5810b74df4f0e7c7753079dc866461c 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -159,10 +173,18 @@ impl Interpreter<'_> {
                 return Err(position(format!("expected stack depth {}, got {local}", instruction.depth)));
             }
             #[cfg(test)]
+            if self.stats.watch_parse == Some(id) && frame.pc == 30 {
+                let table = slots[2].value;
+                self.stats.parse_args.push(ParseArgs {
+                    table, line: slots[4].value, words: self.heap.buffers()[table as usize].len(),
+                    edits: self.stats.parse_edits.len(), depth: frame.depth,
+                });
+            }
+            #[cfg(test)]
             if self.stats.watch_row == Some(id) && self.stats.parse_table.is_some()
                 && matches!(frame.pc,30 | 154 | 228) {
                 self.stats.parse_visits.push(ParseVisit {
-                    pc: frame.pc, height: local, edits: self.stats.parse_edits.len(),
+                    depth: frame.depth, pc: frame.pc, height: local, edits: self.stats.parse_edits.len(),
                     slots: std::array::from_fn(|i| slots[i].value),
                 });
             }
@@ -4665,17 +4687,23 @@ mod call_regressions {
     // Count actual edits, not just matching PCs or changes in the heap.
     fn visits_match(stats: &Stats, cells: &[u64]) -> bool {
         let Some(table) = stats.parse_table else { return false; };
-        if cells.is_empty() || cells.len()%11 != 0 || stats.parse_visits.len() != 5*(cells.len()/11) {
+        if cells.is_empty() || cells.len()%11 != 0 || stats.parse_args.len() != cells.len()/11
+            || stats.parse_visits.len() != 5*(cells.len()/11) {
             return false;
         }
         for (i, (group, row)) in stats.parse_visits.chunks_exact(5).zip(cells.chunks_exact(11)).enumerate() {
             let start = 12*i;
             let at = 11*i;
+            let args = &stats.parse_args[i];
+            if args.table != table || args.line != row[10] || args.words != at || args.edits != start {
+                return false;
+            }
             let head = &group[0];
             let tail = &group[4];
             for (j, &(pc, edits)) in [(30,0), (154,2), (154,3), (154,4), (228,5)].iter().enumerate() {
                 let v = &group[j];
-                if v.pc != pc || v.edits != start+edits || v.slots[1] != table || v.height != 0 {
+                if v.pc != pc || v.edits != start+edits || v.slots[1] != table || v.height != 0
+                    || v.depth != args.depth+1 || v.slots[4] != args.line || v.slots[5] != at as u64 {
                     return false;
                 }
             }
@@ -4684,36 +4712,81 @@ mod call_regressions {
                 if operand.slots[9] != k as u64 || operand.slots[16] != row[k+2] { return false; }
             }
             let s = &tail.slots;
-            if head.slots[6] != row[0] || s[5] != at as u64 || s[8] != row[1] ||
-                s[6] != row[0] || s[21..24] != row[5..8] || s[19] != row[9] || s[4] != row[10] {
+            if head.slots[6] != row[0] || s[8] != row[1] ||
+                s[6] != row[0] || s[21..24] != row[5..8] || s[19] != row[9] {
                 return false;
             }
         }
         stats.parse_edits.len() == 12*(cells.len()/11)
     }
 
+    // Verify the caller and callee separately. A program under test
+    // may compute the right numbers even when a source is wrong.
+    fn observe_parse(compiler:&str,src:&[u8]) -> (Vec<u64>,Stats,bool,bool) {
+        use omega64lang_core::front_guard::{check_fields,check_parse_edits,check_parse_writes};
+        let fs = source::parse(compiler.as_bytes()).unwrap();
+        omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+        let id = |prefix: &str| fs.iter().position(|f| compiler[f.pos..].starts_with(prefix)).unwrap();
+        let row = id("fn parse_row ");
+        let parse = id("fn parse ");
+        let mut vm = interpreter(&fs,TICK_LIMIT);
+        vm.bytes = compiler.as_bytes();
+        vm.stats.watch_row = Some(row);
+        vm.stats.watch_parse = Some(parse);
+        let caller = fs.len()-1;
+        let mut stack = vec![vm.allocate(src).unwrap()];
+        vm.call(caller,id("fn op_names "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+        vm.stats.parse_table = Some(vm.heap.buffers().len() as u64);
+        vm.call(caller,parse,ROOT_FRAME,&mut stack,|e| e).unwrap();
+        assert_eq!(vm.stats.parse_table,Some(stack[0].value));
+        let cells = vm.heap.buffers()[stack[0].value as usize].clone();
+        assert!(bound_parse(src,&cells));
+        assert!(check_parse_edits(&vm.stats.parse_edits,&cells));
+        let args = check_fields(&fs,parse,id("fn line_end "),id("fn fields_of "),row);
+        (cells,vm.stats,args,check_parse_writes(&fs,row))
+    }
+
+    #[test]
+    fn parse_row_base_comes_from_the_live_table() {
+        let first = b"plus 0 0 0";
+        let (cells,good,true,true) = observe_parse(COMPILER,first) else { panic!("original"); };
+        assert!(visits_match(&good,&cells));
+        // The first row has base zero. All these changes keep the same
+        // observable table and write sequence, including the backpatch.
+        for (from,to,caller_ok) in [
+            ("rows len >at","rows len >raw",true),
+            ("err operand num err line on_line drop","err operand num at >at 0 drop",true),
+            ("err operand num err line on_line drop","err operand num rows >rows 0 drop",true),
+            ("err operand num err line on_line drop","err operand num line >line 0 drop",true),
+            ("err operand num err line on_line drop","err operand num op >op 0 drop",true),
+            ("fields rows names index line parse_row","fields rows names index 1 parse_row",false),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(),1);
+            let changed = COMPILER.replacen(from,to,1);
+            let (same,trace,caller,writer) = observe_parse(&changed,first);
+            assert_eq!(same,cells,"{to}");
+            assert_eq!(trace.parse_edits,good.parse_edits,"{to}");
+            assert!(visits_match(&trace,&same),"{to}");
+            assert_eq!((caller,writer),(caller_ok,!caller_ok),"{to}");
+        }
+        let src = b"# heading\nplus 3 5 0\n\n\tdiv 0x10 2 0# eight\r\nmod $1 8 0";
+        let (rows,mut trace,true,true) = observe_parse(COMPILER,src) else { panic!("multi"); };
+        assert!(visits_match(&trace,&rows));
+        assert_eq!(trace.parse_args.iter().map(|a| (a.line,a.words)).collect::<Vec<_>>(),
+            [(2,0),(4,11),(5,22)]);
+        trace.parse_args[1].words = 12;
+        assert!(!visits_match(&trace,&rows));
+        trace.parse_args[1].words = 11;
+        trace.parse_args[2].line = 3;
+        assert!(!visits_match(&trace,&rows));
+    }
+
     #[test]
     fn parse_visits_distinguish_three_equal_operands() {
-        use omega64lang_core::front_guard::{check_parse_edits,check_parse_writes};
-        let src = b"plus 0 0 0";
         let observe = |compiler: &str| {
-            let fs = source::parse(compiler.as_bytes()).unwrap();
-            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
-            let id = |prefix: &str| fs.iter().position(|f| compiler[f.pos..].starts_with(prefix)).unwrap();
-            let row = id("fn parse_row ");
-            assert!(check_parse_writes(&fs,row));
-            let mut vm = interpreter(&fs,TICK_LIMIT);
-            vm.bytes = compiler.as_bytes();
-            vm.stats.watch_row = Some(row);
-            let caller = fs.len()-1;
-            let mut stack = vec![vm.allocate(src).unwrap()];
-            vm.call(caller,id("fn op_names "),ROOT_FRAME,&mut stack,|e| e).unwrap();
-            vm.stats.parse_table = Some(vm.heap.buffers().len() as u64);
-            vm.call(caller,id("fn parse "),ROOT_FRAME,&mut stack,|e| e).unwrap();
-            let cells = vm.heap.buffers()[stack[0].value as usize].clone();
-            assert!(bound_parse(src,&cells));
-            assert!(check_parse_edits(&vm.stats.parse_edits,&cells));
-            (cells,vm.stats)
+            let (cells,stats,true,true) = observe_parse(compiler,b"plus 0 0 0")
+                else { panic!("write path"); };
+            (cells,stats)
         };
         let (cells,mut good) = observe(COMPILER);
         assert!(visits_match(&good,&cells));
@@ -4864,6 +4937,7 @@ mod call_regressions {
             let text = "plus 2 3 0\n".repeat(prior) + last;
             let mut vm = interpreter(&functions, TICK_LIMIT);
             vm.stats.watch_row = Some(row);
+            vm.stats.watch_parse = Some(parse);
             vm.bytes = COMPILER.as_bytes();
             let caller = functions.len() - 1;
             let mut stack = vec![vm.allocate(text.as_bytes()).unwrap()];
