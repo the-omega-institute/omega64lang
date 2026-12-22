@@ -13396,6 +13396,7 @@ impl ColumnCall {
             &&& self.clock_tables(tail)
             &&& cat_ready(&z,l[23].value,t,keys)
             &&& cat_words(&z,t,keys,n) == sum_text(a,b,c,2*n)
+            &&& tail.exit().callers == tail.start().callers && tail.exit().active.kind(fs) == Kind::Finish
             &&& tail.exit().active.vm.fuel+8537 == tail.start().active.vm.fuel
         }),
     {
@@ -15397,7 +15398,8 @@ impl RowTrace {
 
     #[verifier::spinoff_prover]
     proof fn saved_slot(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,start:int,end:int,d:nat,k:usize,i:int)
-        requires self.column_edges(fs,bytes,t), self.live_slot(fs,start,end,d,k),
+        requires self.column_edges(fs,bytes,t) || self.table_path(fs,bytes,t),
+            self.live_slot(fs,start,end,d,k),
             self.points[start].callers.len() == d, start <= i <= end,
             k < self.points[start].active.slots.len(),
         ensures d <= self.points[i].callers.len(),
@@ -15490,7 +15492,8 @@ impl RowTrace {
 
     #[verifier::spinoff_prover]
     proof fn read_table(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,k:usize)
-        requires self.column_edges(fs,bytes,t), 0 <= i < self.ready.len(),
+        requires self.column_edges(fs,bytes,t) || self.table_path(fs,bytes,t),
+            0 <= i < self.ready.len(),
             self.points[i].active.kind(fs) == Kind::Local(Local::Get(k)),
         ensures ({
             let a = self.points[i];
@@ -15515,6 +15518,9 @@ impl RowTrace {
             self.points[0].active.id == parent, self.points[0].active.slots.len() == 36,
             sum_code(fs,extra), k < 3,
         ensures self.points.last().active.slots[k as int] == self.points[0].active.slots[25+k],
+            self.points.last().callers.len() == self.points[0].callers.len()+1,
+            self.points.last().callers.last().id == parent,
+            self.points.last().callers.last().slots == self.points[0].active.slots,
             self.points[j+4].callers.len() == self.points[0].callers.len()+1,
             self.points[j+4].active.slots.len() == 7,
             self.points[j+4].active.slots[k as int] == self.points[0].active.slots[25+k],
@@ -15543,6 +15549,10 @@ impl RowTrace {
         assert(child.active.slots[k as int] == l[25+k]);
         self.saved_slot(fs,bytes,t,j+4,self.ready.len() as int,(d+1) as nat,k,self.ready.len() as int);
         assert(self.points.last() == self.points[self.ready.len() as int]);
+        self.suspended(fs,bytes,t,j+4,self.ready.len() as int,(d+1) as nat,self.ready.len() as int);
+        assert(ext_equal(self.points.last().callers.take((d+1) as int),self.points.last().callers));
+        assert(self.points.last().callers == child.callers);
+        assert(child.callers == at.callers.push(at.active));
     }
 }
 
@@ -17474,6 +17484,9 @@ impl ColumnCall {
             &&& board_suffix(&tail.start().heaps.last(),u)
             &&& tail.start().active.slots[1] == self.next.active.slots[26]
             &&& tail.start().active.slots[2] == self.next.active.slots[27]
+            &&& tail.start().callers.len() == self.next.callers.len()+1
+            &&& tail.start().callers.last().id == parent
+            &&& tail.start().callers.last().slots == self.next.active.slots && self.next.active.slots.len() == 36
             &&& tail.start().heaps.last().words()[self.next.active.slots[27].value as int]@.len() == 40
             &&& tail.start().heaps.len() == self.next.heaps.len()+log.len()
         }),
@@ -17801,19 +17814,13 @@ impl ColumnCall {
         prefix:DivPrefix,trials:TrialLoop,end:RowPoint,op:u64,x:u64,y:u64,out:u64)
         requires self.expansion(fs,parent,id,bytes,run,extra,tail),
             div_prefix_code(fs,div), trial_loop_code(fs,div,neg),
-            dv::division_domain(op,x,y,0), prefix.args(op,x,y,out),
+            dv::division_domain(op,x,y,0), path.division_scope(fs,parent,div,op,x,y,out),
             prefix.steps(fs,div,trials.start),
             (op == 11 || op == 30 || out == dv::division_remainder(op,x,y)) ==>
                 trials.steps(fs,div,end),
             path.points[0] == tail.exit(), path.points.last() == prefix.caller,
             tail.exit().heaps.len() > 0,
-            path.table_path(fs,bytes,self.next.active.slots[25].value), ({
-                let s = prefix.caller.active.vm.stack;
-                let n = s.len() as int;
-                let l = self.next.active.slots;
-                &&& s[n-5] == l[23] && s[n-4] == l[24]
-                &&& s[n-3] == l[25] && s[n-2] == l[26]
-            }),
+            path.table_path(fs,bytes,self.next.active.slots[25].value),
         ensures ({
             let q = op == 11 || op == 30;
             let h = prefix.caller.heaps.last();
@@ -17821,6 +17828,7 @@ impl ColumnCall {
             let l = self.next.active.slots;
             let dst = l[23].value as usize;
             let z = tail.exit().heaps.last();
+            &&& prefix.args(op,x,y,out) && prefix.caller.active.id == parent
             &&& self.clock_tables(tail)
             &&& retains(&z,&h,l[25].value,z.words().len())
             &&& trials.start.heaps == prefix.caller.heaps
@@ -17837,6 +17845,7 @@ impl ColumnCall {
     {
         self.from_expansion(fs,parent,id,bytes,run,extra,tail);
         self.sum_output(fs,parent,id,bytes,run.column_effects(fs),extra,tail,0,0,0,0);
+        path.division_arguments(fs,bytes,parent,div,self.next.active.slots,prefix,op,x,y,out);
         let t = self.next.active.slots[25].value;
         path.table_prefix(fs,bytes,t,path.ready.len());
         assert(path.points[path.ready.len() as int] == prefix.caller);
@@ -17858,6 +17867,98 @@ impl ColumnCall {
                 assert(e.words()[j] == h.words()[j]);
             }
         }
+    }
+}
+
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> division_site(fs@,parent,div,pc as int)))]
+pub fn check_division_site(fs:&[Function],parent:usize,div:usize,pc:usize) -> bool {
+    if parent >= fs.len() || div >= parent || pc < 8 { return false; }
+    let c = &fs[parent].code;
+    pc < c.len() && matches!(c[pc].kind,Kind::Call(id) if id == div)
+        && matches!(c[pc-8].kind,Kind::Local(Local::Get(7)))
+        && matches!(c[pc-7].kind,Kind::Local(Local::Get(8)))
+        && matches!(c[pc-6].kind,Kind::Local(Local::Get(9)))
+        && matches!(c[pc-5].kind,Kind::Local(Local::Get(23)))
+        && matches!(c[pc-4].kind,Kind::Local(Local::Get(24)))
+        && matches!(c[pc-3].kind,Kind::Local(Local::Get(25)))
+        && matches!(c[pc-2].kind,Kind::Local(Local::Get(26)))
+        && matches!(c[pc-1].kind,Kind::Local(Local::Get(28)))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+pub open spec fn division_site(fs:Seq<Function>,parent:usize,div:usize,pc:int) -> bool {
+    let c = fs[parent as int].code@;
+    &&& div < parent < fs.len() && 8 <= pc < c.len()
+    &&& c[pc].kind == Kind::Call(div)
+    &&& c[pc-8].kind == Kind::Local(Local::Get(7))
+    &&& c[pc-7].kind == Kind::Local(Local::Get(8))
+    &&& c[pc-6].kind == Kind::Local(Local::Get(9))
+    &&& c[pc-5].kind == Kind::Local(Local::Get(23))
+    &&& c[pc-4].kind == Kind::Local(Local::Get(24))
+    &&& c[pc-3].kind == Kind::Local(Local::Get(25))
+    &&& c[pc-2].kind == Kind::Local(Local::Get(26))
+    &&& c[pc-1].kind == Kind::Local(Local::Get(28))
+}
+
+impl RowTrace {
+    /// From extra_tables' Finish through the reads immediately before long_div.
+    /// The row values are inputs here. Only the four table and output handles
+    /// must survive the intervening work in the caller.
+    pub open spec fn division_scope(self,fs:Seq<Function>,parent:usize,div:usize,
+        op:u64,x:u64,y:u64,out:u64) -> bool {
+        let j = self.ready.len()-8;
+        let a = self.points[j].active;
+        let d = self.points[1].callers.len();
+        &&& j >= 1 && self.points[0].resume(fs,self.points[1])
+        &&& self.points[j].callers.len() == d
+        &&& self.live_slot(fs,1,j,d,23) && self.live_slot(fs,1,j,d,24)
+        &&& self.live_slot(fs,1,j,d,25) && self.live_slot(fs,1,j,d,26)
+        &&& division_site(fs,parent,div,a.vm.frame.pc+8)
+        &&& a.slots[7].value == op && a.slots[8].value == x
+        &&& a.slots[9].value == y && a.slots[28].value == out
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn division_arguments(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,div:usize,
+        l:Seq<ReplayWord>,prefix:DivPrefix,op:u64,x:u64,y:u64,out:u64)
+        requires self.division_scope(fs,parent,div,op,x,y,out),
+            self.table_path(fs,bytes,l[25].value), l.len() == 36,
+            self.points.last() == prefix.caller, self.points[0].callers.len() > 0,
+            self.points[0].callers.last().id == parent, self.points[0].callers.last().slots == l,
+        ensures prefix.args(op,x,y,out), prefix.caller.active.id == parent,
+            prefix.caller.active.kind(fs) == Kind::Call(div), ({
+                let s = prefix.caller.active.vm.stack;
+                let n = s.len() as int;
+                &&& s[n-5] == l[23] && s[n-4] == l[24]
+                &&& s[n-3] == l[25] && s[n-2] == l[26]
+            }),
+    {
+        let j = self.ready.len()-8;
+        let a = self.points[j];
+        let d = self.points[1].callers.len();
+        let m = a.active.slots;
+        let stack = a.active.vm.stack;
+        let t = l[25].value;
+        self.saved_slot(fs,bytes,t,1,j,d,23,j);
+        self.saved_slot(fs,bytes,t,1,j,d,24,j);
+        self.saved_slot(fs,bytes,t,1,j,d,25,j);
+        self.saved_slot(fs,bytes,t,1,j,d,26,j);
+        assert(a.active.id == parent && m.len() == 36);
+        self.read_table(fs,bytes,t,j+0,7);
+        self.read_table(fs,bytes,t,j+1,8);
+        self.read_table(fs,bytes,t,j+2,9);
+        self.read_table(fs,bytes,t,j+3,23);
+        self.read_table(fs,bytes,t,j+4,24);
+        self.read_table(fs,bytes,t,j+5,25);
+        self.read_table(fs,bytes,t,j+6,26);
+        self.read_table(fs,bytes,t,j+7,28);
+        assert(self.points.last() == self.points[j+8]);
+        assert(prefix.caller.active.vm.stack == stack.push(m[7]).push(m[8]).push(m[9])
+            .push(m[23]).push(m[24]).push(m[25]).push(m[26]).push(m[28]));
     }
 }
 

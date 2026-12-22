@@ -3597,6 +3597,86 @@ mod call_regressions {
     }
 
     #[test]
+    fn division_reads_resolved_operands_and_writes_distinct_boards() {
+        use omega64lang_core::{control::Local, front_guard::check_division_site};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let div = front_id(&fs,"fn long_div ");
+        let pc = fs[parent].code.iter().position(|c| matches!(c.kind,Kind::Call(i) if i == div)).unwrap();
+        assert!(check_division_site(&fs,parent,div,pc));
+        for bad in [7,pc-1,usize::MAX] {
+            assert!(!check_division_site(&fs,parent,div,bad));
+        }
+        for i in pc-8..pc {
+            let saved = fs[parent].code[i].kind;
+            fs[parent].code[i].kind = Kind::Local(Local::Get(0));
+            assert!(!check_division_site(&fs,parent,div,pc));
+            fs[parent].code[i].kind = saved;
+        }
+        let run = |fs:&[Function],src:&str| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let caller = fs.len()-1;
+            let mut stack = vec![vm.allocate(src.as_bytes()).unwrap()];
+            vm.call(caller,front_id(fs,"fn op_names "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            let names = stack[1];
+            vm.call(caller,front_id(fs,"fn parse "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+            let rows = stack[0].value as usize;
+            let before = vm.heap.buffers()[rows].clone();
+            let spec = vm.allocate(&[]).unwrap();
+            let proof = vm.allocate(&[]).unwrap();
+            let nodes = vm.allocate(&[]).unwrap();
+            stack.extend([spec,proof,nodes,names]);
+            let status = vm.call(caller,parent,ROOT_FRAME,&mut stack,|e| e);
+            assert_eq!(vm.heap.buffers()[rows],before);
+            let text = |w:Word| String::from_utf8(vm.bytes(w.value).unwrap()).unwrap();
+            (status,before,text(spec),text(proof),text(nodes))
+        };
+        for (name,op,out) in [("quot",11,7),("rem",12,8),("div",30,8),("mod",31,0)] {
+            let (ok,a,spec,proof,nodes) = run(&fs,&format!("div 128 2 0\n{name} $0 8 0"));
+            ok.unwrap();
+            let (ok,b,s2,p2,n2) = run(&fs,&format!("div 128 2 0\n{name} 64 8 0"));
+            ok.unwrap();
+            assert_eq!(&a[11..20],&[op,1,0,8,0,64,8,0,out]);
+            assert_eq!(&b[11..20],&[op,0,64,8,0,64,8,0,out]);
+            assert_ne!(nodes,n2);
+            let reference = format!("row1op{op}ref1x0y8z0");
+            let literal = format!("row1op{op}ref0x64y8z0");
+            for text in [&spec,&proof] {
+                assert!(text.contains(&format!("{reference}_witness")));
+                assert!(text.contains(&format!("{reference}_sound")));
+            }
+            assert_eq!(spec.replace(&reference,&literal),s2);
+            assert_eq!(proof.replace(&reference,&literal),p2);
+            let line = spec.lines().find(|l| l.starts_with(&format!("theorem {reference}_witness: "))).unwrap();
+            let column = if op == 11 || op == 30 {" ( borrow"} else {" ( sum"};
+            assert_eq!(line.matches(column).count(),64);
+        }
+
+        let src = "div 128 2 0\ndiv $0 8 0";
+        let read = fs[parent].code.iter().position(|c| matches!(c.kind,Kind::Local(Local::Set(8)))).unwrap()-3;
+        assert!(matches!(fs[parent].code[read].kind,Kind::Local(Local::Push(5))));
+        fs[parent].code[read].kind = Kind::Local(Local::Push(2));
+        assert_eq!(run(&fs,src).0.unwrap_err(),
+            format!("fn {div}, source byte {}: fail: bad quotient",fs[div].code[242].pos));
+        fs[parent].code[read].kind = Kind::Local(Local::Push(5));
+
+        // Both destinations are valid handles. Swapping them still returns success.
+        let (_,_,correct,_,_) = run(&fs,src);
+        fs[parent].code[pc-5].kind = Kind::Local(Local::Get(24));
+        fs[parent].code[pc-4].kind = Kind::Local(Local::Get(23));
+        assert!(!check_division_site(&fs,parent,div,pc));
+        let (status,_,swapped,_,_) = run(&fs,src);
+        status.unwrap();
+        let goals = |text:&str| text.lines().filter(|l| l.starts_with("theorem row1"))
+            .map(|l| l.split_once(" > ").unwrap().1.to_owned()).collect::<Vec<_>>();
+        let pair = goals(&correct);
+        assert_eq!(pair.len(),2);
+        assert_ne!(pair[0],pair[1]);
+        assert_eq!(goals(&swapped),[pair[1].clone(),pair[0].clone()]);
+    }
+
+    #[test]
     fn division_consumes_generated_target_text() {
         use omega64lang_core::control::Local;
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
