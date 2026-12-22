@@ -5113,6 +5113,63 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_rule_scan_binds_raw_bytes_and_exact_dispatch_before_number() {
+        // Unlike parse, rules_of calls fields_of with comments off. Check
+        // the two exits before a bad decimal and a bad field count can
+        // produce the same final message.
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs, "fn rules_of ");
+        for (line, words, pc) in [
+            ("\n7 8", vec![], 40),
+            ("\t \r\n", vec![], 40),
+            ("\x0c#2", vec!["#2"], 40),
+            ("1 #", vec!["1", "#"], 43),
+            ("1\t2#end\r\n9 8", vec!["1", "2#end"], 43),
+            (" 12\x0c34 \t", vec!["12", "34"], 43),
+            ("1 2 #", vec!["1", "2", "#"], 40),
+            ("1 2 3 4 5 6\n", vec!["1", "2", "3", "4", "5"], 40),
+        ] {
+            let source = format!("0\n{line}");
+            let row = line.split('\n').next().unwrap();
+            let mut ticks = 20 + 30 * row.len() + if row.len() == line.len() { 11 } else { 23 };
+            let mut cursor = 0;
+            for (index, word) in words.iter().enumerate() {
+                let blanks = row[cursor..].find(word).unwrap();
+                cursor += blanks + word.len();
+                ticks += 83 * blanks + 75 + 3 + 86 * word.len()
+                    + if cursor == row.len() { 7 } else { 78 }
+                    + 17 + if index == 4 { 10 } else { 11 };
+            }
+            if words.len() < 5 { ticks += 83 * (row.len() - cursor) + 7; }
+            ticks += 45;
+            let mut vm = interpreter(&fs, ticks);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default(); 64];
+            slots[0] = vm.allocate(source.as_bytes()).unwrap();
+            slots[1] = literal(2);
+            slots[2] = vm.allocate(&[7, 9]).unwrap();
+            let old = vm.heap.buffers().to_vec();
+            let mut stack = vec![literal(42)];
+            let at_line = ReplayFrame { pc: 11, depth: 2, base: 1 };
+            let err = vm.function(id, &mut slots, at_line, &mut stack).unwrap_err();
+            assert_eq!(err, format!("fn {id}, source byte {}: tick limit exceeded", fs[id].code[pc].pos), "{line:?}");
+            assert_eq!((vm.stats.ticks, vm.fuel), (ticks, 0));
+            assert_eq!(stack, [literal(42)]);
+            assert_eq!(slots[1], literal(2));
+            assert_eq!(slots[3].value, (row.len() + 2) as u64);
+            assert_eq!(slots[4], literal(old.len() as u64));
+            let heap = vm.heap.buffers();
+            assert_eq!(&heap[..old.len()], old);
+            assert_eq!(heap.len(), old.len() + 2 + words.len());
+            assert_eq!(heap[old.len()].len(), words.len());
+            for (&token, word) in heap[old.len()].iter().zip(words) {
+                assert_eq!(vm.bytes(token).unwrap(), word.as_bytes());
+            }
+            assert_eq!(vm.bytes(slots[5].value).unwrap(), b"invalid rule 1");
+        }
+    }
+
+    #[test]
     fn ordered_rule_guard_keeps_the_input_and_reports_the_first_bad_rule() {
         // Stop immediately after the branch. Neither branch has consumed
         // an operand yet, so a final error string alone cannot mask a bad jump.
