@@ -5500,6 +5500,48 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_index_binds_end_state_and_segment_exit_text() {
+        let run = |code:&str, initial:u64| {
+            let fs = source::parse(code.as_bytes()).unwrap();
+            let id = fs.iter().position(|f|code[f.pos..].starts_with("fn ordered ")).unwrap();
+            let names = fs.iter().position(|f|code[f.pos..].starts_with("fn op_names ")).unwrap();
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = code.as_bytes();
+            vm.stats.host_mode = Some(2);
+            let mut slots = [Word::default();64];
+            slots[0] = vm.allocate(format!("{initial}\n0 1\n").as_bytes()).unwrap();
+            for _ in 2..=5 { vm.allocate(&[]).unwrap(); }
+            let mut stack = Vec::new();
+            vm.call(fs.len()-1,names,ROOT_FRAME,&mut stack,|e| e).unwrap();
+            slots[1] = stack.pop().unwrap();
+            slots[2] = vm.allocate(&[]).unwrap();
+            let error = vm.function(id,&mut slots,
+                ReplayFrame { pc: 0, depth: 2, base: 0 }, &mut stack).unwrap_err();
+            assert!(error.ends_with("column proofs require the MM0 column genesis"), "{error}");
+            let parts = &vm.heap.buffers()[slots[23].value as usize];
+            let sources = parts.iter().map(|&i| vm.bytes(i).unwrap().to_vec()).collect::<Vec<_>>();
+            (vm.bytes(slots[7].value).unwrap().to_vec(),sources,vm.stats.ticks)
+        };
+        let mut accepted = Vec::new();
+        for (n,from,to,correct,bad) in [
+            (4,"index state append_word","index start append_word","0 0 9 0 4 4 0 halt\n","0 0 9 0 4 4 4 halt\n"),
+            (128,"` continue` output_line","` halt` output_line",
+                "0 0 256 0 128 128 0 continue\n1 256 1 128 0 0 0 halt\n",
+                "0 0 256 0 128 128 0 halt\n1 256 1 128 0 0 0 halt\n"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(),1);
+            let changed = COMPILER.replacen(from,to,1);
+            let (index,parts,ticks) = run(COMPILER,n);
+            let (other,other_parts,cost) = run(&changed,n);
+            assert_eq!(index,correct.as_bytes());
+            assert_eq!(other,bad.as_bytes());
+            assert_eq!((parts,ticks),(other_parts,cost));
+            if crate::check_compiler_entry(changed.as_bytes()).is_ok() { accepted.push(to); }
+        }
+        assert!(accepted.is_empty(),"wrong trajectory accepted: {accepted:?}");
+    }
+
+    #[test]
     fn ordered_restarts_references_at_the_part_row_offset() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let mut vm = interpreter(&fs, TICK_LIMIT);

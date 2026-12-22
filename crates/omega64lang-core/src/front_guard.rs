@@ -20421,6 +20421,87 @@ fn check_ordered_head(fs:&[Function],bytes:&[u8],id:usize) -> bool {
 }
 
 
+// The receiver checks this eight-field trajectory line before accepting
+// each part. The source rows alone do not determine what the writer saved.
+const INDEX_FIELDS: [Kind;32] = {
+    use Kind::{Local as L,Op,Call};
+    use Local::Get;
+    [
+        L(Get(7)),L(Get(23)),Op(13),Op(21),
+        L(Get(7)),L(Get(12)),Call(7),Op(22),
+        L(Get(7)),L(Get(8)),L(Get(12)),Op(1),Call(7),Op(22),
+        L(Get(7)),L(Get(13)),Call(7),Op(22),
+        L(Get(7)),L(Get(9)),L(Get(13)),Op(1),Call(7),Op(22),
+        L(Get(7)),L(Get(11)),Call(7),Op(22),
+        L(Get(7)),L(Get(5)),Call(7),Op(22),
+    ]
+};
+const INDEX_LINE: [Kind;7] = {
+    use Kind::{Local as L,Op,Call};
+    use Local::{Get,Push};
+    [L(Get(0)),L(Get(1)),Op(17),L(Get(0)),Call(5),Op(22),L(Push(0))]
+};
+const INDEX_HALT: &[u8;5] = b" halt";
+const INDEX_CONTINUE: &[u8;9] = b" continue";
+const INDEX_NAME: &[u8;10] = b"trajectory";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn ordered_index_code(fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+    let d = fs[id as int].code@;
+    let line = fs[13];
+    &&& 13 < id < fs.len() && d.len() == 282
+    &&& line.args == 2 && line.slots == 2 && line.code@.len() == 8
+    &&& forall |j:int| 0 <= j < 7 ==> (#[trigger] line.code@[j]).kind == INDEX_LINE@[j]
+    &&& line.code@[7].kind == Kind::Finish
+    &&& forall |j:int| 196 <= j < 228 ==> (#[trigger] d[j]).kind == INDEX_FIELDS@[j-196]
+    &&& d[231].kind == Kind::Local(Local::Get(22)) && d[232].kind == Kind::If(239)
+    &&& d[233].kind == Kind::Local(Local::Get(7)) && column_text(d[234].kind,bytes,INDEX_HALT@)
+    &&& d[235].kind == Kind::Call(13) && d[236].kind == Kind::Op(22)
+    &&& d[237].kind == Kind::Break(244) && d[238].kind == Kind::End(None)
+    &&& d[239].kind == Kind::Local(Local::Get(7)) && column_text(d[240].kind,bytes,INDEX_CONTINUE@)
+    &&& d[241].kind == Kind::Call(13) && d[242].kind == Kind::Op(22)
+    &&& d[243].kind == Kind::End(Some(49))
+    &&& column_text(d[277].kind,bytes,INDEX_NAME@) && d[278].kind == Kind::Local(Local::Get(7))
+    &&& d[279].kind == Kind::Op(24) && d[280].kind == Kind::Local(Local::Push(0))
+    &&& d[281].kind == Kind::Finish
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> ordered_index_code(fs@,bytes@,id),
+))]
+fn check_ordered_index(fs:&[Function],bytes:&[u8],id:usize) -> bool {
+    use Local::{Get,Push};
+    if id <= 13 || id >= fs.len() { return false; }
+    let d = &fs[id].code;
+    let line = &fs[13];
+    if d.len() != 282 || line.args != 2 || line.slots != 2 || line.code.len() != 8
+        || !matches!(line.code[7].kind,Kind::Finish) { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 32, d.len() == 282, d@ == fs@[id as int].code@, line.code.len() == 8,
+            forall |j:int| 196 <= j < 196+i ==> (#[trigger] d@[j]).kind == INDEX_FIELDS@[j-196],
+            forall |j:int| 0 <= j < i && j < 7 ==> (#[trigger] line.code@[j]).kind == INDEX_LINE@[j],
+        decreases 32-i,
+    ))]
+    while i < 32 {
+        if !same_div_op(d[196+i].kind,INDEX_FIELDS[i]) { return false; }
+        if i < 7 && !same_div_op(line.code[i].kind,INDEX_LINE[i]) { return false; }
+        i += 1;
+    }
+    matches!(d[231].kind,Kind::Local(Get(22))) && matches!(d[232].kind,Kind::If(239))
+        && matches!(d[233].kind,Kind::Local(Get(7))) && check_column_text(d[234].kind,bytes,INDEX_HALT)
+        && matches!(d[235].kind,Kind::Call(13)) && matches!(d[236].kind,Kind::Op(22))
+        && matches!(d[237].kind,Kind::Break(244)) && matches!(d[238].kind,Kind::End(None))
+        && matches!(d[239].kind,Kind::Local(Get(7))) && check_column_text(d[240].kind,bytes,INDEX_CONTINUE)
+        && matches!(d[241].kind,Kind::Call(13)) && matches!(d[242].kind,Kind::Op(22))
+        && matches!(d[243].kind,Kind::End(Some(49)))
+        && check_column_text(d[277].kind,bytes,INDEX_NAME) && matches!(d[278].kind,Kind::Local(Get(7)))
+        && matches!(d[279].kind,Kind::Op(24)) && matches!(d[280].kind,Kind::Local(Push(0)))
+        && matches!(d[281].kind,Kind::Finish)
+}
+
 const PART_PREFIX: &[u8;4] = b"part";
 const HIT_PREFIX: &[u8;4] = &[b'h',b'i',b't',b' '];
 const STEP_PREFIX: &[u8;5] = &[b's',b't',b'e',b'p',b' '];
@@ -20618,6 +20699,7 @@ pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize
     &&& main_render_code(fs,bytes,main,names,render)
     &&& render < ordered < main
     &&& ordered_transition_code(fs,bytes,ordered)
+    &&& ordered_index_code(fs,bytes,ordered)
     &&& ordered_initial_code(d,bytes)
     &&& ordered_head_code(fs,bytes,ordered)
     &&& rules_of_code(fs,bytes,(ordered-2) as usize)
@@ -20652,6 +20734,7 @@ pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
     use Local::{Get,Set,Push};
     if !check_main_render(fs,bytes,main,names,render) || ordered >= main || render >= ordered
         || !check_ordered_transition(fs,bytes,ordered) || !check_ordered_head(fs,bytes,ordered)
+        || !check_ordered_index(fs,bytes,ordered)
         || !check_rules_of(fs,bytes,ordered-2) || !check_ordered_initial(&fs[ordered].code,bytes) {
         return false;
     }
