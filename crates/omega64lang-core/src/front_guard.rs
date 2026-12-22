@@ -16395,7 +16395,7 @@ impl RowTrace {
     /// interpreter's data effect for each actual local instruction.
     proof fn pad_local(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,a:int,end:int,i:int)
         requires self.pad_input(fs,bytes,t,id,a,end), a <= i < end,
-            matches!(self.points[i].active.kind(fs),Kind::Local(_)),
+            ({ let op = self.points[i].active.kind(fs); matches!(op,Kind::Local(_)) }),
         ensures self.points[i+1].active.vm.fuel+1 == self.points[i].active.vm.fuel,
     {
         let x = self.points[i].active;
