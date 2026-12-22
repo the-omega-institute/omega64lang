@@ -16899,7 +16899,7 @@ spec fn borrow_entry(h:ReplayHeap,t:u64,i:int) -> bool {
     &&& t < src < h.words().len() && h.words()[src as int]@ == borrow_text(i as u64)
 }
 
-spec fn borrow_rows(h:ReplayHeap,t:u64,n:nat) -> bool {
+pub closed spec fn borrow_rows(h:ReplayHeap,t:u64,n:nat) -> bool {
     forall |i:int| 0 <= i < n ==> #[trigger] borrow_entry(h,t,i)
 }
 
