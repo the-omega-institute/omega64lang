@@ -65,7 +65,7 @@
             "--no-cheating",
             "--no-external-by-default",
             "--num-threads",
-            "2",
+            "4",
             "--output-json",
             "--compile",
             "--emit=link={operation_state}/verify.omega-core.rlib,dep-info={operation_state}/verify.omega-core.rlib.d",
