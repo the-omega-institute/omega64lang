@@ -20265,6 +20265,43 @@ pub fn check_main_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,rende
     }
     true
 }
+const INVALID_STATE: &[u8;21] = b"invalid initial state";
+const ORDERED_INITIAL: [Kind;38] = {
+    use Kind::{Call,End,If,Local as L,Op,Text};
+    use Local::{Get,Push,Set};
+    [L(Get(0)),L(Push(0)),Call(50),L(Set(4)),L(Get(4)),L(Set(3)),
+     L(Get(3)),L(Get(0)),Op(13),Op(11),L(Get(3)),L(Push(0)),Op(10),Call(0),Op(7),If(30),
+     L(Get(0)),L(Get(3)),L(Push(1)),Op(1),Op(14),L(Push(13)),Op(10),If(29),
+     L(Get(3)),L(Push(1)),Op(1),L(Set(3)),End(None),End(None),
+     L(Get(0)),L(Push(0)),L(Get(3)),Op(19),L(Push(0)),L(Push(10)),Text{start:0,end:0},Call(3)]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn ordered_initial_code(c:Seq<Instruction>,bytes:Seq<u8>) -> bool {
+    &&& c.len() > 38 && column_text(c[36].kind,bytes,INVALID_STATE@)
+    &&& forall |i:int| 0 <= i < 38 && i != 36 ==> (#[trigger] c[i]).kind == ORDERED_INITIAL@[i]
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> ordered_initial_code(c@,bytes@),
+))]
+fn check_ordered_initial(c:&[crate::procedure::Instruction],bytes:&[u8]) -> bool {
+    if c.len() <= 38 || !check_column_text(c[36].kind,bytes,INVALID_STATE) { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 38, c.len() > 38,
+            forall |j:int| 0 <= j < i && j != 36 ==> (#[trigger] c@[j]).kind == ORDERED_INITIAL@[j],
+        decreases 38-i,
+    ))]
+    while i < 38 {
+        if i != 36 && !same_div_op(c[i].kind,ORDERED_INITIAL[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
 const BAD_RULE: &[u8;13] = b"invalid rule ";
 const NO_RULES: &[u8;11] = b"empty rules";
 const RULES_OF: [Kind;75] = {
@@ -20581,6 +20618,7 @@ pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize
     &&& main_render_code(fs,bytes,main,names,render)
     &&& render < ordered < main
     &&& ordered_transition_code(fs,bytes,ordered)
+    &&& ordered_initial_code(d,bytes)
     &&& ordered_head_code(fs,bytes,ordered)
     &&& rules_of_code(fs,bytes,(ordered-2) as usize)
     &&& fs[ordered as int].args == 3 && fs[ordered as int].slots == 24 && d.len() == 282
@@ -20614,7 +20652,7 @@ pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
     use Local::{Get,Set,Push};
     if !check_main_render(fs,bytes,main,names,render) || ordered >= main || render >= ordered
         || !check_ordered_transition(fs,bytes,ordered) || !check_ordered_head(fs,bytes,ordered)
-        || !check_rules_of(fs,bytes,ordered-2) {
+        || !check_rules_of(fs,bytes,ordered-2) || !check_ordered_initial(&fs[ordered].code,bytes) {
         return false;
     }
     let c = &fs[main].code;
@@ -24607,14 +24645,19 @@ impl SumPart {
 }
 
 impl SumPart {
+    pub closed spec fn rule_list_edges(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,
+        s:Seq<u8>,list:RuleList) -> bool {
+        &&& self.steps(fs,id,38,43) && self.at[43].call(fs,list.start.at[0])
+        &&& list.recorded(fs,bytes,(id-2) as usize,s)
+        &&& list.stop.at[74].resume(fs,self.at[44]) && self.steps(fs,id,44,49)
+    }
+
     pub closed spec fn rule_list_call(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,
         s:Seq<u8>,list:RuleList) -> bool {
         let a = self.at[38].active;
-        &&& self.steps(fs,id,38,43) && self.at[43].call(fs,list.start.at[0])
+        &&& self.rule_list_edges(fs,bytes,id,s,list)
         &&& a.vm.frame.pc == 38 && a.vm.stack.len() == a.vm.frame.base+1 && a.slots.len() == 24
         &&& a.slots[4].value == line_limit(s,0)
-        &&& list.recorded(fs,bytes,(id-2) as usize,s)
-        &&& list.stop.at[74].resume(fs,self.at[44]) && self.steps(fs,id,44,49)
     }
 
     // The new index and parts buffers are allocated after the table has
@@ -24748,6 +24791,442 @@ impl SumPart {
         let z = self.at[112].heaps.last();
         assert(z.words()[t] == h.words()[t]);
         assert(rule_list_item(s,line_limit(s,0)+1,h.words()[t]@,0));
+    }
+}
+
+// The first LF fixes the start of the rule table. Only the numeral's
+// slice can lose a trailing CR, and only if that LF is actually present.
+pub closed spec fn ordered_initial_size(s:Seq<u8>) -> int {
+    let p = line_limit(s,0);
+    if 0 < p < s.len() && s[p-1] == 13 {p-1} else {p}
+}
+
+spec fn ordered_initial_program(fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+    &&& 51 < id < fs.len() && ordered_initial_code(fs[id as int].code@,bytes)
+    &&& rules_of_code(fs,bytes,(id-2) as usize)
+}
+
+impl SumPart {
+    #[verifier::opaque]
+    spec fn initial_scan(self,fs:Seq<Function>,id:usize,run:RuleLine) -> bool {
+        let v = self.at;
+        let a = v[0];
+        let src = a.active.slots[0].value;
+        let h = a.heaps.last();
+        let stop = run.line.end.slots[1].value;
+        let z = run.exit.active;
+        &&& self.steps(fs,id,0,2) && self.steps(fs,id,3,6)
+        &&& v[2].call(fs,run.entry) && run.entry.active == run.line.start
+        &&& run.line.steps(fs,50,&h,src,0,run.line.passes.len(),stop)
+        &&& run.exit.callers == run.entry.callers && run.exit.heaps == run.entry.heaps
+        &&& z.id == 50 && parse_local(fs,50,run.line.end.vm,z.vm,run.line.end.slots,z.slots)
+        &&& run.exit.resume(fs,v[3])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_initial_line(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>,run:RuleLine)
+        requires ordered_initial_program(fs,bytes,id), self.initial_scan(fs,id,run), ({
+            let a = self.at[0];
+            &&& a.active.vm.frame.pc == 0 && a.active.slots.len() == 24
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
+        }),
+        ensures ({
+            let a = self.at[0];
+            let b = self.at[6];
+            let p = line_limit(s,0);
+            let out = run.line.end.slots[1];
+            &&& 0 <= p <= s.len() && out.value == p && run.line.passes.len() == p+1
+            &&& p < s.len() ==> s[p] == 10
+            &&& a.active.id == id && b.heaps == a.heaps
+            &&& b.active.slots == a.active.slots.update(4,out).update(3,out)
+            &&& init_frame(a,b,6,8+30*p+(if p == s.len() {11int} else {23int}))
+        }),
+    {
+        reveal(SumPart::initial_scan);
+        let v = self.at;
+        let a = v[0];
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let stack = a.active.vm.stack;
+        self.execute(fs,id,0,ORDERED_INITIAL@[0]);
+        self.execute(fs,id,1,ORDERED_INITIAL@[1]);
+        let b = run.entry.active;
+        assert(fs[id as int].code@[2].kind == Kind::Call(50));
+        assert(v[2].active.vm.stack == stack.push(l[0]).push(arg(0)));
+        assert(b.vm.frame.base == stack.len());
+        assert(ext_equal(b.vm.stack,stack));
+        assert(b.slots[0] == l[0] && b.slots[1] == arg(0));
+        let out = run.line.end.slots[1];
+        run.line.finish(fs,50,&h,s,l[0].value,0,run.line.passes.len(),out.value);
+        extent(s,0,s.len() as int,Scan::Line);
+        assert(run.exit.active.vm.stack == stack.push(out));
+        assert(run.exit.callers.last() == v[2].active && run.exit.callers.drop_last() == a.callers);
+        assert(v[3].active.vm.frame.pc == 3 && v[3].active.vm.stack == stack.push(out));
+        self.execute(fs,id,3,ORDERED_INITIAL@[3]);
+        assert(v[4].active.vm.stack == stack && v[4].active.slots == l.update(4,out));
+        self.execute(fs,id,4,ORDERED_INITIAL@[4]);
+        self.execute(fs,id,5,ORDERED_INITIAL@[5]);
+        assert(v[6].active.vm.stack == stack);
+    }
+}
+
+impl SumPart {
+    #[verifier::spinoff_prover]
+    proof fn ordered_initial_test(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>,
+        neg:NegCall,to:RowPoint)
+        requires ordered_initial_program(fs,bytes,id), self.steps(fs,id,6,13), self.steps(fs,id,14,15),
+            neg.caller == self.at[13], neg.next == self.at[14], neg.steps(fs,0),
+            string_dispatch(fs,id,self.at[15],to), ({
+                let a = self.at[6];
+                &&& a.active.id == id && a.active.vm.frame.pc == 6 && a.active.slots.len() == 24
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
+            }),
+        ensures ({
+            let a = self.at[6];
+            let p = a.active.slots[3].value;
+            &&& init_frame(a,to,if 0 < p < s.len() {16int} else {30int},27)
+            &&& to.active.slots == a.active.slots && to.heaps == a.heaps.push(a.heaps.last())
+        }),
+    {
+        let v = self.at;
+        let w = v[6].active.vm.stack;
+        let l = v[6].active.slots;
+        let p = l[3].value;
+        reveal(SumPart::edge);
+        self.execute(fs,id,6,ORDERED_INITIAL@[6]);
+        self.execute(fs,id,7,ORDERED_INITIAL@[7]);
+        self.execute(fs,id,8,ORDERED_INITIAL@[8]);
+        v[8].rule_guard_length(fs,v[9],self.ready[8]);
+        assert(ext_equal(v[8].active.vm.stack.drop_last(),w.push(l[3])));
+        self.execute(fs,id,9,ORDERED_INITIAL@[9]);
+        let t = v[9].active.vm.stack;
+        assert(t[w.len() as int] == l[3] && t.last().value == s.len());
+        assert(ext_equal(t.drop_last().drop_last(),w));
+        let y = v[10].active.vm.stack;
+        assert(y.last().value == (p < s.len()) as u64);
+        self.execute(fs,id,10,ORDERED_INITIAL@[10]);
+        self.execute(fs,id,11,ORDERED_INITIAL@[11]);
+        self.execute(fs,id,12,ORDERED_INITIAL@[12]);
+        blank_binary(fs,id,v[12].active.vm,v[13].active.vm,y,l[3],arg(0),10);
+        neg.advance(fs,0);
+        assert(ext_equal(v[13].active.vm.stack.take(y.len() as int),y));
+        let nz = v[14].active.vm.stack.last();
+        assert(nz.value == (p > 0) as u64);
+        self.execute(fs,id,14,ORDERED_INITIAL@[14]);
+        let r = v[14].active.vm.stack;
+        assert(r == w.push(y.last()).push(nz) && r[w.len() as int] == y.last());
+        assert(ext_equal(r.drop_last().drop_last(),w));
+        assert(v[15].active.vm.stack.last().value == (y.last().value & nz.value));
+        let cond = p < s.len();
+        let positive = p > 0;
+        assert(((cond as u64) & (positive as u64)) == (cond && positive) as u64) by(bit_vector);
+        assert(fs[id as int].code@[15].kind == Kind::If(30));
+        assert(ext_equal(v[15].active.vm.stack.drop_last(),w));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_initial_cr(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>,to:RowPoint)
+        requires ordered_initial_program(fs,bytes,id), self.steps(fs,id,16,23),
+            string_dispatch(fs,id,self.at[23],to), ({
+                let a = self.at[16];
+                &&& a.active.id == id && a.active.vm.frame.pc == 16 && a.active.slots.len() == 24
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
+                &&& 0 < a.active.slots[3].value < s.len()
+            }),
+        ensures ({
+            let a = self.at[16];
+            let p = a.active.slots[3].value;
+            &&& init_frame(a,to,if s[p-1] == 13 {24int} else {29int},17)
+            &&& to.active.slots == a.active.slots && to.heaps.last() == a.heaps.last()
+        }),
+    {
+        let v = self.at;
+        let w = v[16].active.vm.stack;
+        let l = v[16].active.slots;
+        let p = l[3].value;
+        let h = v[16].heaps.last();
+        self.execute(fs,id,16,ORDERED_INITIAL@[16]);
+        self.execute(fs,id,17,ORDERED_INITIAL@[17]);
+        self.execute(fs,id,18,ORDERED_INITIAL@[18]);
+        self.execute(fs,id,19,ORDERED_INITIAL@[19]);
+        let t = v[19].active.vm.stack;
+        assert(t[t.len()-2] == l[3] && t.last().value == 1);
+        assert(ext_equal(t.drop_last().drop_last(),w.push(l[0])));
+        let j = v[20].active.vm.stack.last();
+        assert(j.value == p-1);
+        self.execute(fs,id,20,ORDERED_INITIAL@[20]);
+        let g = RowTrace{points:seq![v[20],v[21]],ready:seq![self.ready[20]]};
+        assert(g.edge(fs,seq![],0));
+        g.column_get(fs,seq![],0,w,l[0],j);
+        assert(h.words()[l[0].value as int]@[p-1] == s[p-1] as u64);
+        self.execute(fs,id,21,ORDERED_INITIAL@[21]);
+        self.execute(fs,id,22,ORDERED_INITIAL@[22]);
+        reveal(SumPart::edge);
+        blank_binary(fs,id,v[22].active.vm,v[23].active.vm,w,arg(s[p-1] as u64),arg(13),10);
+        assert(fs[id as int].code@[23].kind == Kind::If(29));
+        assert(ext_equal(v[23].active.vm.stack.drop_last(),w));
+    }
+}
+
+pub closed spec fn ordered_initial_prefix(s:Seq<u8>) -> int {
+    let p = line_limit(s,0);
+    8+30*p+(if p == s.len() {11int} else {23int})+27
+        +(if 0 < p < s.len() {17int} else {0int})+(if ordered_initial_size(s) < p {7int} else {0int})
+}
+
+impl SumPart {
+    // Both tests have a real taken and fall-through edge. Do not choose
+    // the edge from the source bytes until the operand has been derived.
+    #[verifier::opaque]
+    spec fn initial_branch(self,fs:Seq<Function>,id:usize,neg:NegCall) -> bool {
+        let v = self.at;
+        &&& self.steps(fs,id,6,13) && self.steps(fs,id,14,15)
+        &&& neg.caller == v[13] && neg.next == v[14] && neg.steps(fs,0)
+        &&& string_dispatch(fs,id,v[15],v[30]) || {
+            &&& v[16].active.vm.frame.pc == 16 && v[29].active.vm.frame.pc == 29
+            &&& string_dispatch(fs,id,v[15],v[16])
+            &&& self.steps(fs,id,16,23) && string_dispatch(fs,id,v[29],v[30])
+            &&& string_dispatch(fs,id,v[23],v[29]) || {
+                &&& v[24].active.vm.frame.pc == 24
+                &&& string_dispatch(fs,id,v[23],v[24]) && self.steps(fs,id,24,28)
+                &&& string_dispatch(fs,id,v[28],v[29])
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_initial_bounds(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>,
+        run:RuleLine,neg:NegCall)
+        requires ordered_initial_program(fs,bytes,id),self.initial_scan(fs,id,run),
+            self.initial_branch(fs,id,neg), ({
+                let a = self.at[0];
+                &&& a.active.vm.frame.pc == 0 && a.active.slots.len() == 24
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
+                &&& self.at[30].active.vm.frame.pc == 30
+            }),
+        ensures ({
+            let a = self.at[0];
+            let b = self.at[30];
+            let p = line_limit(s,0);
+            let l = b.active.slots;
+            &&& 0 <= ordered_initial_size(s) <= p <= s.len()
+            &&& p < s.len() ==> s[p] == 10
+            &&& a.active.id == id && init_frame(a,b,30,ordered_initial_prefix(s))
+            &&& b.heaps.last() == a.heaps.last() && l.len() == 24 && l[0] == a.active.slots[0]
+            &&& l[3].value == ordered_initial_size(s) && l[4].value == p
+        }),
+    {
+        reveal(SumPart::initial_branch);
+        self.ordered_initial_line(fs,bytes,id,s,run);
+        let v = self.at;
+        let p = line_limit(s,0);
+        if string_dispatch(fs,id,v[15],v[30]) {
+            self.ordered_initial_test(fs,bytes,id,s,neg,v[30]);
+        } else {
+            self.ordered_initial_test(fs,bytes,id,s,neg,v[16]);
+            assert(fs[id as int].code@[29].kind == Kind::End(None));
+            assert(v[29].active.vm.frame.pc == 29);
+            if string_dispatch(fs,id,v[23],v[29]) {
+                self.ordered_initial_cr(fs,bytes,id,s,v[29]);
+            } else {
+                self.ordered_initial_cr(fs,bytes,id,s,v[24]);
+                let w = v[24].active.vm.stack;
+                self.execute(fs,id,24,ORDERED_INITIAL@[24]);
+                self.execute(fs,id,25,ORDERED_INITIAL@[25]);
+                self.execute(fs,id,26,ORDERED_INITIAL@[26]);
+                let t = v[26].active.vm.stack;
+                assert(t[t.len()-2].value == p && t.last().value == 1);
+                assert(ext_equal(t.drop_last().drop_last(),w));
+                assert(v[27].active.vm.stack.last().value == p-1);
+                self.execute(fs,id,27,ORDERED_INITIAL@[27]);
+                assert(ext_equal(v[27].active.vm.stack.drop_last(),w));
+                assert(fs[id as int].code@[28].kind == Kind::End(None));
+            }
+        }
+    }
+}
+
+impl SumPart {
+    #[verifier::spinoff_prover]
+    proof fn ordered_initial_token(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>)
+        requires ordered_initial_program(fs,bytes,id), self.steps(fs,id,30,36),
+            self.at[36].moved(fs,bytes,self.at[37],self.ready[36]), ({
+                let a = self.at[30];
+                let l = a.active.slots;
+                &&& a.active.id == id && a.active.vm.frame.pc == 30 && l.len() == 24
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),l[0].value,s)
+                &&& l[3].value == ordered_initial_size(s) <= s.len()
+            }),
+        ensures ({
+            let a = self.at[30];
+            let b = self.at[37];
+            let t = a.heaps.last().words().len() as int;
+            let z = b.heaps.last();
+            &&& b.active.id == id && b.active.vm.frame.pc == 37 && b.active.slots == a.active.slots
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth && b.callers == a.callers
+            &&& b.active.vm.frame.base == a.active.vm.frame.base && b.active.vm.fuel+11 == a.active.vm.fuel
+            &&& b.active.vm.stack == a.active.vm.stack.push(arg(t as u64)).push(arg(0))
+                .push(arg(10)).push(arg((t+1) as u64))
+            &&& token_bytes(&z,t as u64,s.subrange(0,ordered_initial_size(s)))
+            &&& z.words().len() == t+2 && z.words()[t+1]@ == ascii_column(INVALID_STATE@)
+            &&& forall |j:int| 0 <= j < t ==> #[trigger] z.words()[j] == a.heaps.last().words()[j]
+        }),
+    {
+        let v = self.at;
+        let a = v[30];
+        let h = a.heaps.last();
+        let src = a.active.slots[0].value;
+        let n = a.active.slots[3].value;
+        let w = a.active.vm.stack;
+        self.execute(fs,id,30,ORDERED_INITIAL@[30]);
+        self.execute(fs,id,31,ORDERED_INITIAL@[31]);
+        self.execute(fs,id,32,ORDERED_INITIAL@[32]);
+        self.execute(fs,id,33,ORDERED_INITIAL@[33]);
+        let k = Kind::Op(19);
+        let x = v[33].active.vm;
+        let r = self.ready[33];
+        let copy = v[34].heaps.last();
+        buffer_arity(k);
+        let out = choose |o| #[trigger] buffer_completion(k,seq![],&h,&copy,x.stack,r.stack,x.fuel,r.fuel,o,Ok(()));
+        let args = x.stack.subrange(x.stack.len()-3,x.stack.len() as int);
+        assert(buffer_effect(k,seq![],&h,&copy,args,out));
+        assert(args[0].value == src && args[1].value == 0 && args[2].value == n);
+        let result = choose |u| #[trigger] crate::procedure::issued(u) == out
+            && h.slice_effect(&copy,src as usize,0,n,u);
+        assert(result is Ok);
+        let t = h.words().len() as int;
+        crate::buffer_rules::replay_limits();
+        assert(out == returned(t as u64));
+        assert(ext_equal(x.stack.take(x.stack.len()-3),w));
+        assert(v[34].active.vm.stack == w.push(arg(t as u64)));
+        self.execute(fs,id,34,ORDERED_INITIAL@[34]);
+        self.execute(fs,id,35,ORDERED_INITIAL@[35]);
+        v[36].literal_bytes(fs,bytes,v[37],self.ready[36],INVALID_STATE@);
+        let z = v[37].heaps.last();
+        assert(z.words()[t] == copy.words()[t]);
+        let token = s.subrange(0,n as int);
+        assert forall |i:int| 0 <= i < token.len() implies z.words()[t]@[i] == (#[trigger] token[i]) as u64 by {
+            assert(h.words()[src as int]@[i] == s[i] as u64);
+        }
+        assert forall |j:int| 0 <= j < t implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == copy.words()[j]);
+        }
+    }
+}
+
+// Keep the recorded number call independent of the expected slice.
+// Its argument and return value are both checked against the caller.
+pub struct InitialState {
+    pub line: RuleLine,
+    pub neg: NegCall,
+    pub number: RuleNumber,
+    pub token: Seq<u8>,
+}
+
+impl InitialState {
+    pub closed spec fn ticks(self,s:Seq<u8>) -> int {
+        ordered_initial_prefix(s)+15+self.number.entry.active.vm.fuel-self.number.exit.active.vm.fuel
+    }
+}
+
+impl SumPart {
+    #[verifier::opaque]
+    pub closed spec fn ordered_initial_steps(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,
+        r:InitialState) -> bool {
+        let v = self.at;
+        &&& self.initial_scan(fs,id,r.line) && self.initial_branch(fs,id,r.neg)
+        &&& v[30].active.vm.frame.pc == 30 && self.steps(fs,id,30,36)
+        &&& 38 < v.len() && 36 < self.ready.len()
+        &&& v[36].moved(fs,bytes,v[37],self.ready[36])
+        &&& r.number.rules_of_return(fs,v[37],v[38],r.token)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_initial_value(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,s:Seq<u8>,r:InitialState)
+        requires ordered_initial_program(fs,bytes,id),self.ordered_initial_steps(fs,bytes,id,r), ({
+            let a = self.at[0];
+            &&& a.active.vm.frame.pc == 0 && a.active.slots.len() == 24
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
+        }),
+        ensures ({
+            let a = self.at[0];
+            let b = self.at[38];
+            let n = ordered_initial_size(s);
+            let p = line_limit(s,0);
+            let v = b.active.vm;
+            &&& 0 < n <= p <= s.len() && r.token == s.subrange(0,n)
+            &&& p < s.len() ==> s[p] == 10
+            &&& number_outcome(r.token,0,10,Ok(v.stack.last().value))
+            &&& b.active.id == id && v.frame.pc == 38 && v.frame.base == a.active.vm.frame.base
+            &&& v.stack.len() == v.frame.base+1 && b.active.slots.len() == 24
+            &&& b.active.slots[0] == a.active.slots[0] && b.active.slots[4].value == p
+            &&& v.fuel+r.ticks(s) == a.active.vm.fuel
+        }),
+    {
+        reveal(SumPart::ordered_initial_steps);
+        self.ordered_initial_bounds(fs,bytes,id,s,r.line,r.neg);
+        self.ordered_initial_token(fs,bytes,id,s);
+        let v = self.at;
+        let w = v[0].active.vm.stack;
+        let t = v[0].heaps.last().words().len() as u64;
+        let h = v[37].heaps.last();
+        let c = v[37].active;
+        let call = r.number;
+        let e = call.entry.active;
+        assert(c.kind(fs) == Kind::Call(3));
+        assert(e.vm.frame.base == w.len());
+        assert(ext_equal(e.vm.stack,w));
+        let args = crate::control::values(e.slots);
+        assert(ext_equal(args,seq![t,0u64,10u64,(t+1) as u64,0u64,0u64]));
+        let x = call.exit.active.vm.stack.last();
+        assert(number_path(fs,3,&h,args,r.token,Ok(x.value)));
+        rules_of_same(&h,&h,t,s.subrange(0,ordered_initial_size(s)),r.token);
+        rules_of_decimal(fs,&h,args,r.token,r.token.len(),x.value);
+        assert(number_outcome(r.token,0,10,Ok(x.value)));
+        assert(call.exit.callers.last() == c && call.exit.callers.drop_last() == v[0].callers);
+        assert(v[38].active.vm.stack == w.push(x));
+    }
+
+    // Main's source handle also supplies the first number and the rule
+    // table. No entry state, table offset or first operands are assumed.
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_initial_first(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList,neg:NegCall)
+        requires ordered_render_code(fs,bytes,main,names,id,render),
+            start.main_ordered_steps(fs,bytes,main,names,dict,self.at[0]),
+            token_bytes(&start.points[0].heaps.last(),1,s),
+            self.ordered_initial_steps(fs,bytes,id,r),
+            self.rule_list_edges(fs,bytes,id,s,list),self.ordered_head_start(fs,id,49),
+            self.steps(fs,id,50,65),self.ordered_head_attempt(fs,bytes,id,neg),
+        ensures ({
+            let b = self.at[112];
+            let p = line_limit(s,0);
+            let n = ordered_initial_size(s);
+            let x = b.active.slots[17].value;
+            let y = b.active.slots[18].value;
+            let state = b.active.slots[5].value;
+            let w = b.heaps.last().words()[self.at[38].heaps.last().words().len() as int]@;
+            &&& 0 < n <= p && p+1 < s.len() && s[p] == 10
+            &&& r.token == s.subrange(0,n) && number_outcome(r.token,0,10,Ok(state))
+            &&& 0 < list.rows.len() <= 4096 && w.len() == 2*list.rows.len()
+            &&& b.active.slots[16].value == 0 && x == w[0] && y == w[1] && rule_has_pair(s,p+1)
+            &&& number_outcome(rules_of_token(s,p+1,0),0,10,Ok(x))
+            &&& number_outcome(rules_of_token(s,p+1,1),0,10,Ok(y))
+            &&& crate::business_graph::replay_accepts(8,state,x,y,b.active.slots[19].value)
+            &&& b.active.vm.fuel+191+r.ticks(s)+list.total(s,p+1,list.rows.len())+146
+                == start.points[0].active.vm.fuel
+            &&& forall |i:int| 0 <= i < list.rows.len() ==> #[trigger] rule_list_item(s,p+1,w,i)
+        }),
+    {
+        start.main_ordered_input(fs,bytes,main,names,id,render,dict,self.at[0],s);
+        self.ordered_initial_value(fs,bytes,id,s,r);
+        self.rule_list_first(fs,bytes,main,names,id,render,s,list,neg);
     }
 }
 

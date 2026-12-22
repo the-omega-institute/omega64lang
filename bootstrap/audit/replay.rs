@@ -5236,6 +5236,61 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_initial_state_binds_untrimmed_rule_start_and_numeric_token() {
+        // The guard must reject semantic changes before any ordered input
+        // is processed, even if a particular first line still reads as 1.
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs,"fn ordered ");
+        let read = front_id(&fs,"fn rules_of ");
+        let run = |compiler: &str, input: &str, ticks: usize| {
+            let program = source::parse(compiler.as_bytes()).unwrap();
+            let mut vm = interpreter(&program,ticks);
+            vm.bytes = compiler.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[0] = vm.allocate(input.as_bytes()).unwrap();
+            slots[1] = vm.allocate(&[]).unwrap();
+            slots[2] = vm.allocate(&[]).unwrap();
+            let mut stack = vec![literal(42)];
+            let error = vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:1},&mut stack).unwrap_err();
+            assert_eq!(vm.bytes(slots[0].value).unwrap(),input.as_bytes());
+            assert!(vm.files.is_empty());
+            (error, slots, vm.stats.ticks)
+        };
+        let error = |func:usize, pc:usize, reason:&str| {
+            format!("fn {func}, source byte {}: {reason}",fs[func].code[pc].pos)
+        };
+        let lf = "1\n0 1\n";
+        let crlf = "1\r\n0 1\n";
+        let (err,l,t) = run(COMPILER,lf,261+1227);
+        let (other,r,fee) = run(COMPILER,crlf,298+1227);
+        assert_eq!(other,error(id,112,"tick limit exceeded"));
+        assert_eq!((r[3].value,r[4].value,r[5].value,r[19].value,fee),(1,2,1,1,1525));
+        assert_eq!(err,error(id,112,"tick limit exceeded"));
+        assert_eq!((l[3].value,l[4].value,l[5].value,l[19].value,t),(1,1,1,1,1488));
+        assert_eq!(run(COMPILER,"1",TICK_LIMIT).0,error(read,71,"fail: empty rules"));
+        for bad in ["\n0 1","1\r","1\r\r\n0 1"," 1\n0 1","18446744073709551616\n0 1"] {
+            assert!(run(COMPILER,bad,TICK_LIMIT).0.ends_with("fail: invalid initial state"),"{bad:?}");
+        }
+        let mutate = |from:&str,to:&str| {
+            let (before,tail) = COMPILER.split_once("fn ordered ").unwrap();
+            assert_eq!(tail.matches(from).count(),1);
+            format!("{before}fn ordered {}",tail.replacen(from,to,1))
+        };
+        let changed = mutate("get 13 eq if i","get 12 eq if i");
+        assert!(run(&changed,crlf,TICK_LIMIT).0.ends_with("fail: invalid initial state"));
+        for (from,to) in [
+            ("input 0 line_end","input 1 line_end"),
+            ("i input len lt","i input len eq"),
+            ("get 13 eq if i","get 12 eq if i"),
+            ("input 0 i slice","input 0 stop slice"),
+            ("slice 0 10 `invalid initial state`","slice 0 16 `invalid initial state`"),
+            ("`invalid initial state`","`invalid state`"),
+        ] {
+            assert!(crate::check_compiler_entry(mutate(from,to).as_bytes()).is_err(),"{to}");
+        }
+    }
+
+    #[test]
     fn ordered_rule_list_reaches_the_first_test_from_source() {
         // Start when the state parse returns. A one-digit pair costs
         // 18 for the loop test, 692 for the scan and 86 + 2*141 for
