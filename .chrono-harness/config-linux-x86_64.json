@@ -50,7 +50,7 @@
   },
   "protocol": {
     "id": "chrono-judge/v1",
-    "timeout_seconds": 2400,
+    "timeout_seconds": 3600,
     "stdout_limit_bytes": 67108864,
     "encoding": "UTF-8"
   },
