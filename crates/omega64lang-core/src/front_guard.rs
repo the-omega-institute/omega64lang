@@ -15496,7 +15496,7 @@ impl RowTrace {
 /// Each two-bit result emits two entries in each table. Padding then
 /// adds two proof entries and the borrow loop adds eight sum entries.
 pub open spec fn column_route(i:nat) -> int {
-    if i < 72 { (i%6)/2 } else if i < 74 { 1 } else { 0 }
+    if i < 72 { ((i%6)/2) as int } else if i < 74 { 1 } else { 0 }
 }
 
 spec fn issued_columns(i:nat,r:int) -> int {
