@@ -5649,6 +5649,79 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_publish_binds_source_slot_and_clears_only_saved_data() {
+        // Stop immediately before calling publish. The self-replay host
+        // accepts only program.rs and program.nodes, not partN.o64.
+        for (from,to,data,ext) in [
+            ("src publish drop part","src publish drop part",b"hit 0 0 1\n".as_slice(),".o64"),
+            ("src publish drop part","index publish drop part",b"trajectory row\n",".o64"),
+            ("`.o64` src publish","`.o65` src publish",b"hit 0 0 1\n",".o65"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(),1);
+            let text = COMPILER.replacen(from,to,1);
+            let fs = source::parse(text.as_bytes()).unwrap();
+            let id = fs.iter().position(|f| text[f.pos..].starts_with("fn ordered ")).unwrap();
+            let mut vm = interpreter(&fs,5);
+            vm.bytes = text.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[7] = vm.allocate(b"trajectory row\n").unwrap();
+            slots[14] = vm.allocate(b"hit 0 0 1\n").unwrap();
+            slots[21] = vm.allocate(b"part2").unwrap();
+            let mut stack = vec![literal(99),literal(0)];
+            let error = vm.function(id,&mut slots,
+                ReplayFrame {pc:266,depth:2,base:1},&mut stack).unwrap_err();
+            assert_eq!(error,format!("fn {id}, source byte {}: tick limit exceeded while entering function",fs[id].code[270].pos));
+            assert_eq!(stack.len(),4);
+            assert_eq!(stack[..2],[literal(99),slots[21]]);
+            assert_eq!(vm.bytes(stack[2].value).unwrap(),ext.as_bytes());
+            assert_eq!(vm.bytes(stack[3].value).unwrap(),data);
+            assert_eq!(crate::check_compiler_entry(text.as_bytes()).is_ok(),from == to,"{to}");
+        }
+
+        // Exercise the shared writer with a name admitted by this host.
+        // The saved bytes must be captured before the destructive cut.
+        let original = "name data save data 0 cut";
+        assert_eq!(COMPILER.matches(original).count(),1);
+        for (to,saved,prefix,data) in [
+            (original,b"source".as_slice(),b"program".as_slice(),b"".as_slice()),
+            ("name prefix save data 0 cut",b"program",b"program",b""),
+            ("name data save prefix 0 cut",b"source",b"",b"source"),
+            ("name data save data 1 cut",b"source",b"program",b"s"),
+        ] {
+            let text = COMPILER.replacen(original,to,1);
+            let fs = source::parse(text.as_bytes()).unwrap();
+            let id = fs.iter().position(|f|text[f.pos..].starts_with("fn publish ")).unwrap();
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = text.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[0] = vm.allocate(b"program").unwrap();
+            slots[1] = vm.allocate(b".rs").unwrap();
+            slots[2] = vm.allocate(b"source").unwrap();
+            let later = vm.allocate(b"unread").unwrap();
+            vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:0},&mut Vec::new()).unwrap();
+            assert_eq!(vm.files["program.rs"],saved);
+            assert_eq!(vm.bytes(slots[0].value).unwrap(),prefix);
+            assert_eq!(vm.bytes(slots[1].value).unwrap(),b".rs");
+            assert_eq!(vm.bytes(slots[2].value).unwrap(),data);
+            assert_eq!(vm.bytes(later.value).unwrap(),b"unread");
+            assert_eq!(crate::check_compiler_entry(text.as_bytes()).is_ok(),to == original,"{to}");
+        }
+        // Even another valid three-argument function isn't the part writer.
+        for (from,to) in [
+            ("src publish drop part","src suffix drop part"),
+            ("name ext cat name data save","name prefix cat name data save"),
+            ("render drop prefix `.o64`","render drop index `.o64`"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(),1);
+            let text = COMPILER.replacen(from,to,1);
+            let fs = source::parse(text.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            assert_eq!(crate::check_compiler_entry(text.as_bytes()).unwrap_err(),
+                "compiler source: invalid main or ordered render arguments","{to}");
+        }
+    }
+
+    #[test]
     fn ordered_exact_double_segment_finishes_with_a_separate_stop_part() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let id = front_id(&fs,"fn ordered ");

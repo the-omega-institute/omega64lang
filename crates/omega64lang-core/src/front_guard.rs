@@ -20503,6 +20503,7 @@ fn check_ordered_index(fs:&[Function],bytes:&[u8],id:usize) -> bool {
 }
 
 const PART_PREFIX: &[u8;4] = b"part";
+const PART_EXTENSION: &[u8;4] = b".o64";
 const HIT_PREFIX: &[u8;4] = &[b'h',b'i',b't',b' '];
 const STEP_PREFIX: &[u8;5] = &[b's',b't',b'e',b'p',b' '];
 
@@ -20690,6 +20691,47 @@ fn check_ordered_transition(fs:&[Function],bytes:&[u8],ordered:usize) -> bool {
         && check_ordered_rules_call(&fs[ordered].code,ordered)
 }
 
+// Allocate a fresh name, concatenate prefix and extension, save data,
+// then truncate that same buffer. Check the actual callee of the part
+// writer rather than inferring its identity from declaration order.
+const PUBLISH_BODY: [Kind;15] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Set,Push};
+    [Op(12),L(Set(3)),L(Get(3)),L(Get(0)),Op(17),L(Get(3)),L(Get(1)),Op(17),
+     L(Get(3)),L(Get(2)),Op(24),L(Get(2)),L(Push(0)),Op(18),L(Push(0))]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn publish_code(fs:Seq<Function>,id:usize) -> bool {
+    let f = fs[id as int];
+    &&& id < fs.len() && f.args == 3 && f.slots == 4 && f.code@.len() == 16
+    &&& forall |i:int| 0 <= i < 15 ==> (#[trigger] f.code@[i]).kind == PUBLISH_BODY@[i]
+    &&& f.code@[15].kind == Kind::Finish
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> publish_code(fs@,id),
+))]
+fn check_publish(fs:&[Function],id:usize) -> bool {
+    if id >= fs.len() { return false; }
+    let f = &fs[id];
+    if f.args != 3 || f.slots != 4 || f.code.len() != 16
+        || !matches!(f.code[15].kind,Kind::Finish) { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 15, f.code.len() == 16,
+            forall |j:int| 0 <= j < i ==> (#[trigger] f.code@[j]).kind == PUBLISH_BODY@[j],
+        decreases 15-i,
+    ))]
+    while i < 15 {
+        if !same_div_op(f.code[i].kind,PUBLISH_BODY[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
@@ -20721,6 +20763,13 @@ pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize
     &&& d[261].kind == Kind::Local(Local::Get(14)) && d[262].kind == Kind::Local(Local::Get(21))
     &&& d[263].kind == Kind::Local(Local::Get(1)) && d[264].kind == Kind::Local(Local::Get(2))
     &&& d[265].kind == Kind::Call(render)
+    &&& d[266].kind == Kind::Op(22) && d[267].kind == Kind::Local(Local::Get(21))
+    &&& column_text(d[268].kind,bytes,PART_EXTENSION@) && d[269].kind == Kind::Local(Local::Get(14))
+    &&& match d[270].kind {
+        Kind::Call(k) => k < ordered && publish_code(fs,k),
+        _ => false,
+    }
+    &&& d[271].kind == Kind::Op(22)
 }
 }
 
@@ -20761,6 +20810,11 @@ pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
         && matches!(d[261].kind,Kind::Local(Get(14))) && matches!(d[262].kind,Kind::Local(Get(21)))
         && matches!(d[263].kind,Kind::Local(Get(1))) && matches!(d[264].kind,Kind::Local(Get(2)))
         && matches!(d[265].kind,Kind::Call(k) if k == render)
+        && matches!(d[266].kind,Kind::Op(22)) && matches!(d[267].kind,Kind::Local(Get(21)))
+        && check_column_text(d[268].kind,bytes,PART_EXTENSION)
+        && matches!(d[269].kind,Kind::Local(Get(14)))
+        && matches!(d[270].kind,Kind::Call(k) if k < ordered && check_publish(fs,k))
+        && matches!(d[271].kind,Kind::Op(22))
 }
 
 #[cfg(verus_keep_ghost)]
