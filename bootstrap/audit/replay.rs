@@ -3646,8 +3646,15 @@ mod call_regressions {
         fs[extra].code[39].kind = Kind::Local(Local::Push(9));
         let (wrong,expected,_) = run(&fs,30,64,8);
         assert_eq!(wrong.len(),expected.len());
-        assert!(wrong.starts_with(b"G ( borrow000 bad ok )"));
-        assert!(expected.starts_with(b"G ( borrow000 ok bad )"));
+        // For 64/8 the trials are 0, 0, 0, 8, 4, 2, 1, 0, ...
+        // Only trial 8 selects 000. The other 63 read 001, whose
+        // outgoing borrow agrees with 010 even after the index change.
+        let mut changed = expected.clone();
+        let width = b" ( borrow001 bad ok )".len();
+        let start = 1+3*width;
+        assert_eq!(&expected[start..start+width],b" ( borrow000 ok bad )");
+        changed[start..start+width].copy_from_slice(b" ( borrow000 bad ok )");
+        assert_eq!(wrong,changed);
     }
 
     #[test]
