@@ -8185,6 +8185,8 @@ impl BoardCat {
             &&& a.id == id && self.start.heaps.len() > 0 && h.valid()
             &&& 0 < dst < h.words().len() && 0 < tab < h.words().len()
             &&& k < h.words()[tab]@.len() && 0 < src < h.words().len()
+            &&& self.cat.heaps.last() == h && self.cat.active.vm.stack.len() == n+2
+            &&& self.cat.active.vm.stack[n] == a.vm.stack[n]
             &&& z.valid() && self.next.heaps == self.start.heaps.push(h).push(z)
             &&& h.edited(&z,dst as usize,h.words()[dst]@ + h.words()[src]@)
             &&& h.grew(&z,h.words()[src]@.len() as int)
@@ -15489,6 +15491,8 @@ impl RowTrace {
             &&& b.callers == a.callers && b.active.id == a.active.id
             &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
             &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.heaps == a.heaps && b.active.vm.fuel+1 == a.active.vm.fuel
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
             &&& b.active.slots == a.active.slots
             &&& b.active.vm.stack == a.active.vm.stack.push(a.active.slots[k as int])
         }),
@@ -16470,14 +16474,13 @@ impl RowTrace {
         let n = h.words().len();
         assert(h.words()[u as int]@.len() == 40);
         assert(a < end);
+        crate::buffer_rules::replay_limits();
+        assert(x.heaps.len() > 0 && h.valid() && n <= 2000001);
         assert(n < u64::MAX);
         self.read_table(fs,bytes,t,a,1);
         let q = self.points[a+1];
+        assert(a+1 < end && q.heaps == x.heaps);
         let w = self.points[a+2];
-        let z = self.points[a+3];
-        let y = self.points[a+4];
-        let b = self.points[a+5];
-        assert(a+1 < end);
         assert(self.edge(fs,bytes,a+1));
         assert(q.moved(fs,bytes,w,self.ready[a+1]));
         q.literal_bytes(fs,bytes,w,self.ready[a+1],BOARD_OK@);
@@ -16491,12 +16494,13 @@ impl RowTrace {
         assert(w.active.vm.stack == s.push(l[1]).push(arg(n as u64)));
         assert(w.active.vm.stack[s.len() as int] == l[1]);
         assert(g.words()[u as int] == h.words()[u as int]);
-        assert forall |j:int| 24 <= j < 40 implies (#[trigger] g.words()[u as int]@[j]) > u by {
+        assert forall |j:int| 24 <= j < 40 implies u < (#[trigger] g.words()[u as int]@[j]) < n by {
             assert(self.points[0].heaps.last().words().len() <= h.words()[u as int]@[j]);
         }
         assert(a+2 < end);
         self.pad_publish(fs,bytes,t,a+2,40);
         self.table_op(fs,bytes,t,a+2);
+        let z = self.points[a+3];
         w.table_push(fs,z,self.ready[a+2]);
         assert(ext_equal(w.active.vm.stack.take(s.len() as int),s));
         let m = z.heaps.last();
@@ -16504,20 +16508,31 @@ impl RowTrace {
         assert(m.words()[u as int]@ == h.words()[u as int]@.push(n as u64));
         assert(a+3 < end);
         self.ordinary(fs,bytes,t,a+3);
+        let y = self.points[a+4];
         z.allocate_word(fs,bytes,y,self.ready[a+3]);
         assert(a+4 < end);
         self.ordinary(fs,bytes,t,a+4);
+        let b = self.points[a+5];
         assert(ext_equal(y.active.vm.stack.drop_last(),s));
         assert(b.active.slots == l.update(4,arg((n+1) as u64)));
         let last = b.heaps.last();
         assert(last.words()[n as int] == m.words()[n as int]);
         assert(last.words()[u as int] == m.words()[u as int]);
-        assert forall |j:int| 24 <= j < 41 implies (#[trigger] last.words()[u as int]@[j]) > u by {
+        assert forall |j:int| 24 <= j < 41 implies u < (#[trigger] last.words()[u as int]@[j]) < n+1 by {
             if j < 40 { assert(last.words()[u as int]@[j] == g.words()[u as int]@[j]); }
+            else { assert(last.words()[u as int]@[j] == n); }
         }
         assert(b.active.vm.frame.pc == 5 && a+5 < end);
         assert(ext_equal(board_fragment(41).take(0),seq![]));
         assert(self.pad_state(fs,t,id,a,end,0));
+        assert forall |j:int| a <= j < a+2 implies
+            (#[trigger] self.column_edge(fs,j)).destination(t) < 0 by {
+            if j != a { assert(j == a+1); }
+        }
+        assert forall |j:int| a+3 <= j < a+5 implies
+            (#[trigger] self.column_edge(fs,j)).destination(t) < 0 by {
+            if j != a+3 { assert(j == a+4); }
+        }
         self.through_private(fs,t,a,a+2,72);
         self.publish(fs,t,a+2,72);
         self.through_private(fs,t,a+3,a+5,73);
@@ -16619,14 +16634,14 @@ impl RowTrace {
         assert(i+3 < end);
         self.ordinary(fs,bytes,t,i+3);
         let m = self.points[i+4];
-        let q = self.points[i+5];
-        let b = self.points[i+6];
         assert(i+4 < end && m.active.vm.frame.pc == 9);
+        let q = self.points[i+5];
         assert(m.active.vm.stack == s.push(arg((3*k) as u64)).push(arg(132)));
         assert(blank_op(fs,id,m.active.vm,q.active.vm));
         self.ordinary(fs,bytes,t,i+4);
         blank_binary(fs,id,m.active.vm,q.active.vm,s,arg((3*k) as u64),arg(132),10);
         assert(i+5 < end && q.active.kind(fs) == Kind::If(13));
+        let b = self.points[i+6];
         assert(self.edge(fs,bytes,i+5));
         assert(q.moved(fs,bytes,b,self.ready[i+5]));
         assert(ext_equal(q.active.vm.stack.drop_last(),s));
@@ -16665,16 +16680,17 @@ impl RowTrace {
         self.read_table(fs,bytes,t,i+1,1);
         assert(i+2 < end);
         self.ordinary(fs,bytes,t,i+2);
+        assert(i+3 < end);
+        self.table_op(fs,bytes,t,i+3);
+        assert(self.points[i+4].active.vm.frame.pc == 17 && i+4 < end);
         let g = BoardCat { start:self.points[i+3], read:self.ready[i+3], cat:self.points[i+4],
             write:self.ready[i+4], next:self.points[i+5] };
         let v = g.start.active.vm;
         assert(v.stack == s.push(l[4]).push(l[1]).push(arg(40)));
-        assert(i+3 < end);
-        self.table_op(fs,bytes,t,i+3);
-        assert(g.cat.active.vm.frame.pc == 17 && i+4 < end);
         self.table_op(fs,bytes,t,i+4);
         assert(g.steps(fs,id)) by { reveal(BoardCat::steps); }
         g.advance(fs,id);
+        assert(g.start.heaps == x.heaps && g.cat.heaps.last() == m);
         let n = s.len() as int;
         assert(v.stack[n] == l[4] && v.stack[n+1] == l[1] && v.stack[n+2] == arg(40));
         assert(ext_equal(v.stack.take(n),s));
@@ -16684,8 +16700,10 @@ impl RowTrace {
         assert(g.next.moved(fs,bytes,b,self.ready[i+5]));
         assert(b.active.vm.frame.pc == 5 && i+6 < end);
         let z = b.heaps.last();
-        assert(z.words()[u as int] == m.words()[u as int]);
         let src = m.words()[u as int]@[40];
+        assert(u < src < dst);
+        assert(m.edited(&z,dst as usize,m.words()[dst as int]@ + m.words()[src as int]@));
+        assert(z.words()[u as int] == m.words()[u as int]);
         assert(z.words()[src as int] == m.words()[src as int]);
         assert(z.words()[dst as int]@ == m.words()[dst as int]@ + board_fragment(40));
         let w = board_fragment(41);
@@ -16754,8 +16772,6 @@ impl RowTrace {
         let s = x.active.vm.stack;
         let br = self.points[i+6];
         let p = self.points[i+7];
-        let w = self.points[i+9];
-        let b = self.points[i+10];
         assert(self.edge(fs,bytes,i+6));
         assert(br.active.kind(fs) == Kind::Break(19));
         assert(br.moved(fs,bytes,p,self.ready[i+6]));
@@ -16764,6 +16780,8 @@ impl RowTrace {
         assert(i+8 < end);
         self.read_table(fs,bytes,t,i+8,4);
         assert(i+9 < end);
+        let w = self.points[i+9];
+        let b = self.points[i+10];
         assert(w.active.vm.stack == s.push(l[1]).push(l[4]));
         assert(w.active.vm.stack[s.len() as int] == l[1] && w.active.vm.stack.last() == l[4]);
         assert(ext_equal(board_fragment(41).take(132),board_fragment(41)));
