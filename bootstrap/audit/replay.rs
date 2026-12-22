@@ -4978,6 +4978,34 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_restarts_references_at_the_part_row_offset() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let mut vm = interpreter(&fs, TICK_LIMIT);
+        vm.bytes = COMPILER.as_bytes();
+        vm.stats.host_mode = Some(2);
+        let mut slots = [Word::default(); 64];
+        slots[0] = vm.allocate(b"129\n0 1").unwrap();
+        for _ in 2..=5 { vm.allocate(&[]).unwrap(); }
+        let mut stack = Vec::new();
+        vm.call(fs.len()-1, front_id(&fs,"fn op_names "), ROOT_FRAME, &mut stack, |e| e).unwrap();
+        slots[1] = stack.pop().unwrap();
+        slots[2] = vm.allocate(&[]).unwrap();
+        // All parts are built before the first render checks the short genesis.
+        let error = vm.function(front_id(&fs,"fn ordered "), &mut slots,
+            ReplayFrame { pc: 0, depth: 2, base: 0 }, &mut stack).unwrap_err();
+        assert!(error.ends_with("column proofs require the MM0 column genesis"), "{error}");
+        let parts = &vm.heap.buffers()[slots[23].value as usize];
+        assert_eq!(parts.len(), 2);
+        assert_eq!(vm.bytes(slots[7].value).unwrap(),
+            b"0 0 256 0 128 129 1 continue\n1 256 3 128 1 1 0 halt\n");
+        // Row 257 is row 1 within part 1, even though only 128 steps preceded it.
+        let second = vm.bytes(parts[1]).unwrap();
+        assert_eq!(second, b"hit 1 0 1\nstep 1 0 1\nhit $1 0 1\n");
+        let (rows, _, true, true) = observe_parse(COMPILER, &second) else { panic!("part 1") };
+        assert_eq!(rows.len(), 3 * 11);
+    }
+
+    #[test]
     fn ordered_render_binds_part_source_and_arguments() {
         use omega64lang_core::front_guard::{check_ordered_render,check_render_rows};
         let run = |txt:&str| {
