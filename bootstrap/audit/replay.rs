@@ -5035,6 +5035,55 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_segment_accounts_for_every_reference_and_the_final_exit() {
+        // PC0 of ordered to the first arrival at PC196, before the index
+        // is written. The countdown fires once per unit and misses at 0.
+        let run = |code:&str, initial:usize, seed:usize, final_attempt:usize| {
+            let fs = source::parse(code.as_bytes()).unwrap();
+            let id = fs.iter().position(|f|code[f.pos..].starts_with("fn ordered ")).unwrap();
+            let split = initial == 128;
+            let ticks = seed + (initial-usize::from(split))*297 + final_attempt;
+            let mut vm = interpreter(&fs,ticks);
+            vm.bytes = code.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[0] = vm.allocate(format!("{initial}\n0 1\n").as_bytes()).unwrap();
+            slots[1] = vm.allocate(&[]).unwrap();
+            slots[2] = vm.allocate(&[]).unwrap();
+            let e = vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:0},&mut Vec::new()).unwrap_err();
+            assert_eq!(e,format!("fn {id}, source byte {}: tick limit exceeded",fs[id].code[196].pos));
+            assert_eq!((vm.stats.ticks,vm.fuel),(ticks,0));
+            let steps = initial as u64;
+            let halt = u64::from(!split);
+            assert_eq!((slots[5].value,slots[8].value,slots[9].value),(0,2*steps+halt,steps));
+            assert_eq!((slots[11].value,slots[12].value,slots[13].value,slots[22].value),(steps,0,0,halt));
+            assert!(vm.files.is_empty());
+            vm.bytes(slots[14].value).unwrap().to_vec()
+        };
+        let mut original = Vec::new();
+        for n in [4,127,128] {
+            let rows = run(COMPILER,n,if n==4 {1410} else {1694},if n==128 {295} else {173});
+            let mut expected = String::new();
+            let mut operand = n.to_string();
+            for step in 0..n {
+                expected.push_str(&format!("hit {operand} 0 1\nstep {operand} 0 1\n"));
+                operand = format!("${}",2*step+1);
+            }
+            if n < 128 { expected.push_str(&format!("hit {operand} 0 1\n")); }
+            assert_eq!(rows,expected.as_bytes());
+            if n == 4 {original = rows;}
+        }
+        // Same row count, fuel and byte length. The first wrong operand
+        // is a reference to a hit instead of the value of the last step.
+        let wrong = COMPILER.replacen("operand total first minus","operand total steps minus",1);
+        let changed = run(&wrong,4,1410,173);
+        assert_eq!((original.len(),changed.len()),(101,101));
+        let fifth = |s:&[u8]| s.split(|c|*c==b'\n').nth(4).unwrap().to_vec();
+        assert_eq!(fifth(&original),b"hit $3 0 1");
+        assert_eq!(fifth(&changed),b"hit $2 0 1");
+        assert!(crate::check_compiler_entry(wrong.as_bytes()).is_err());
+    }
+
+    #[test]
     fn ordered_sweep_keeps_repeated_misses_and_restarts_after_an_unchanged_hit() {
         // All cases start at ordered PC0. The bytes after the repeated
         // miss and the terminal cursor distinguish a halt from a restart.
