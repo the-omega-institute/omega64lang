@@ -16992,7 +16992,8 @@ impl RowTrace {
             let b = self.points[q+9];
             let n = a.active.vm.frame.base as int;
             &&& b.active.id == id && b.active.vm.frame.pc == 44 && b.active.vm.frame.base == n
-            &&& b.active.slots == a.active.slots && b.heaps.last() == a.heaps.last()
+            &&& b.active.slots == a.active.slots && b.heaps.len() > 0
+            &&& b.heaps.last() == a.heaps.last()
             &&& b.active.vm.stack.len() == n+2 && b.active.vm.stack[n] == a.active.slots[4]
         }),
     {
@@ -17037,6 +17038,7 @@ impl RowTrace {
         pair:SelPairCall)
         requires self.column_edges(fs,bytes,t), borrow_source(fs,id,bytes), column_helpers(fs),
             0 <= q && q+11 < p-1 && p <= self.ready.len(),
+            self.points[q].heaps.len() > 0,
             pair.steps(fs,self.points[q+11],self.points[p-1]), ({
                 let a = self.points[q].active;
                 let h = self.points[q].heaps.last();
