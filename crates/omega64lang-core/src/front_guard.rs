@@ -16969,7 +16969,7 @@ impl RowTrace {
         let v = call.caller.active.vm;
         assert(v.stack == s.push(l[4]).push(l[3]).push(arg(3)));
         assert(v.stack[s.len() as int].value == n);
-        assert(v.stack[s.len()+1] == x.active.slots[3]);
+        assert(v.stack[s.len() as int+1] == x.active.slots[3]);
         assert(ext_equal(v.stack.take(s.len() as int),s));
         call.advance(fs,56,53);
         assert forall |j:int| 0 <= j < n implies #[trigger] z.words()[j] == h.words()[j] by {
