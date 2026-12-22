@@ -5035,6 +5035,45 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_sweep_keeps_repeated_misses_and_restarts_after_an_unchanged_hit() {
+        // All cases start at ordered PC0. The bytes after the repeated
+        // miss and the terminal cursor distinguish a halt from a restart.
+        let run = |code:&str, input:&[u8], cost:usize, pc:usize, rows:&[u8],
+                   count:u64, cursor:u64, halted:u64, operand:&[u8]| {
+            let fs = source::parse(code.as_bytes()).unwrap();
+            let id = fs.iter().position(|f|code[f.pos..].starts_with("fn ordered ")).unwrap();
+            let mut vm = interpreter(&fs,cost);
+            vm.bytes = code.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[0] = vm.allocate(input).unwrap();
+            slots[1] = vm.allocate(&[]).unwrap();
+            slots[2] = vm.allocate(&[]).unwrap();
+            let error = vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:0},&mut Vec::new()).unwrap_err();
+            assert_eq!(error,format!("fn {id}, source byte {}: tick limit exceeded",fs[id].code[pc].pos));
+            assert_eq!((vm.stats.ticks,vm.fuel),(cost,0));
+            assert_eq!((slots[5].value,slots[8].value,slots[9].value),(1,count,1-halted));
+            assert_eq!((slots[16].value,slots[22].value),(cursor,halted));
+            assert_eq!(vm.bytes(slots[14].value).unwrap(),rows);
+            assert_eq!(vm.bytes(slots[15].value).unwrap(),operand);
+            assert!(vm.files.is_empty());
+        };
+        let restart = b"1\n0 2\n0 2\n1 1\n";
+        let seed = 261 + 3 + 3*1078 + 48 + 20;
+        run(COMPILER,restart,seed+2*171+297,65,
+            b"hit 1 0 2\nhit 1 0 2\nhit 1 1 1\nstep 1 1 1\n",4,0,0,b"$3");
+        run(COMPILER,b"1\n0 2\n0 2\n0 3\n",seed+2*171+173,196,
+            b"hit 1 0 2\nhit 1 0 2\nhit 1 0 3\n",3,6,1,b"1");
+        run(COMPILER,b"1\n0 2\n1 1\n0 1\n",seed+171+297,65,
+            b"hit 1 0 2\nhit 1 1 1\nstep 1 1 1\n",3,0,0,b"$2");
+
+        // Advancing by two pairs preserves the value and decision but
+        // omits a real miss and changes the emitted reference.
+        let wrong = COMPILER.replacen("rule 2 plus >rule","rule 4 plus >rule",1);
+        run(&wrong,restart,seed+171+297,65,b"hit 1 0 2\nhit 1 1 1\nstep 1 1 1\n",3,0,0,b"$2");
+        assert!(crate::check_compiler_entry(wrong.as_bytes()).is_err());
+    }
+
+    #[test]
     fn ordered_reference_preserves_the_step_not_a_literal() {
         let original = b"hit 1 0 1\nstep 1 0 1\nhit $1 0 1\n";
         for mark in ["$", "0", "!"] {

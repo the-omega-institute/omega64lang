@@ -21103,6 +21103,7 @@ impl RowTrace {
             &&& e.slots[0].value == 1 && e.slots[0].origin.is_none() && token_bytes(&z,1,source)
             &&& e.slots[1].value == n && e.slots[1].origin.is_none() && op_names_table(z,n)
             &&& e.slots[2].value == n+34 && e.slots[2].origin.is_none() && z.words()[n+34]@.len() == 0
+            &&& e.slots[8].value == 0 && e.slots[9].value == 0 && e.slots[22].value == 0
             &&& e.slots[10].value == 0 && e.slots[10].origin.is_none()
             &&& z.words().len() == n+35
             &&& forall |j:int| 0 <= j < n ==> #[trigger] z.words()[j] == h.words()[j]
@@ -24724,6 +24725,8 @@ impl SumPart {
             &&& a.heaps.len() > 0 && token_bytes(&h,a.active.slots[0].value,s)
             &&& 0 < n <= 4096 && w.len() == 2*n && s.len() <= rule_cursor(s,p,n) <= s.len()+1
             &&& b.active.slots[5] == a.active.vm.stack.last() && b.active.slots[6].value == t
+            &&& b.active.slots[8] == a.active.slots[8] && b.active.slots[9] == a.active.slots[9]
+            &&& b.active.slots[22] == a.active.slots[22]
             &&& b.active.slots[7].value == t+1+4*n && b.active.slots[23].value == t+2+4*n
             &&& b.heaps.len() > 0 && z.valid() && z.words().len() == t+3+4*n
             &&& b.active.vm.stack == a.active.vm.stack.drop_last()
@@ -25018,6 +25021,7 @@ impl SumPart {
             &&& a.active.id == id && init_frame(a,b,30,ordered_initial_prefix(s))
             &&& b.heaps.last() == a.heaps.last() && l.len() == 24 && l[0] == a.active.slots[0]
             &&& l[3].value == ordered_initial_size(s) && l[4].value == p
+            &&& l[8] == a.active.slots[8] && l[9] == a.active.slots[9] && l[22] == a.active.slots[22]
         }),
     {
         reveal(SumPart::initial_branch);
@@ -25166,6 +25170,8 @@ impl SumPart {
             &&& b.active.id == id && v.frame.pc == 38 && v.frame.base == a.active.vm.frame.base
             &&& v.stack.len() == v.frame.base+1 && b.active.slots.len() == 24
             &&& b.active.slots[0] == a.active.slots[0] && b.active.slots[4].value == p
+            &&& b.active.slots[8] == a.active.slots[8] && b.active.slots[9] == a.active.slots[9]
+            &&& b.active.slots[22] == a.active.slots[22]
             &&& v.fuel+r.ticks(s) == a.active.vm.fuel
         }),
     {
@@ -25227,6 +25233,304 @@ impl SumPart {
         start.main_ordered_input(fs,bytes,main,names,id,render,dict,self.at[0],s);
         self.ordered_initial_value(fs,bytes,id,s,r);
         self.rule_list_first(fs,bytes,main,names,id,render,s,list,neg);
+    }
+}
+
+// A sweep starts with rule zero and ends at the first actual restart or
+// part exit. Delimit it by the observed next PC and cursor, never by a
+// supplied list of hits, a final state or a desired number of rows.
+pub struct OrderedAttempt {
+    pub run: SumPart,
+    pub test: NegCall,
+    pub hit: OrderedWrite,
+    pub apply: NegCall,
+    pub step: OrderedWrite,
+}
+
+pub struct OrderedSweep {
+    pub attempts: Seq<OrderedAttempt>,
+    pub end: RowPoint,
+}
+
+impl OrderedSweep {
+    pub closed spec fn point(self,i:int) -> RowPoint {
+        if i == self.attempts.len() {self.end} else {self.attempts[i].run.at[65]}
+    }
+
+    #[verifier::opaque]
+    spec fn visit(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,i:int) -> bool {
+        let a = self.attempts[i];
+        let b = self.point(i+1);
+        &&& a.run.at.len() > 125
+        &&& a.run.ordered_round_path(fs,bytes,id,a.test,a.hit,a.apply,a.step,b)
+        &&& (i+1 == self.attempts.len()) == (b.active.vm.frame.pc == 196 || b.active.slots[16].value == 0)
+    }
+
+    pub closed spec fn recorded(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+        &&& self.attempts.len() > 0
+        &&& forall |i:int| 0 <= i < self.attempts.len() ==> #[trigger] self.visit(fs,bytes,id,i)
+    }
+
+    // Reconstruct the emitted bytes from the original operand and the
+    // ordered table. Equal pairs at different offsets each get a row.
+    pub closed spec fn tests(w:Seq<u64>,operand:Seq<u64>,n:nat) -> Seq<u64>
+        decreases n,
+    {
+        if n == 0 { Seq::empty() } else {
+            let j = 2*(n as int-1);
+            Self::tests(w,operand,(n-1) as nat)+OrderedTransition::line(false,operand,w[j],w[j+1])
+        }
+    }
+
+    pub closed spec fn missed(x:u64,w:Seq<u64>,i:int) -> bool {
+        let y = w[2*i];
+        let d = w[2*i+1];
+        &&& crate::business_graph::row_domain(8,x,y,d)
+        &&& crate::business_graph::replay_accepts(8,x,y,d,0)
+        &&& crate::business_graph::transition_lanes(crate::business_graph::io(8,x,y,d,0))
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_sweep_step(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,i:int)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+            SumPart::ordered_round_entry(self.point(i)), 0 <= i < self.attempts.len(),
+        ensures ({
+            let b = self.point(i+1);
+            &&& SumPart::ordered_round_result(self.point(i),b)
+            &&& (i+1 == self.attempts.len()) == (b.active.vm.frame.pc == 196 || b.active.slots[16].value == 0)
+        }),
+    {
+        reveal(OrderedSweep::visit);
+        assert(self.visit(fs,bytes,id,i));
+        let p = self.attempts[i];
+        p.run.ordered_round(fs,bytes,main,names,id,render,p.test,p.hit,p.apply,p.step,self.point(i+1));
+    }
+
+    spec fn prefix(self,n:nat) -> bool {
+        let a = self.point(0);
+        let b = self.point(n as int);
+        let l = a.active.slots;
+        let m = b.active.slots;
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let t = l[6].value as int;
+        let src = l[15].value as int;
+        let dst = l[14].value as int;
+        let w = h.words()[t]@;
+        &&& SumPart::ordered_round_entry(b) && init_frame(a,b,65,171int*n)
+        &&& m[5] == l[5] && m[6] == l[6] && m[9].value == l[9].value && m[12] == l[12] && m[13] == l[13]
+        &&& m[14] == l[14] && m[15] == l[15] && m[16].value == 2*n && m[8].value == l[8].value+n
+        &&& z.words()[t]@ == w && z.words()[src] == h.words()[src]
+        &&& z.words()[dst]@ == h.words()[dst]@ + Self::tests(w,h.words()[src]@,n)
+        &&& forall |i:int| 0 <= i < n ==> #[trigger] Self::missed(l[5].value,w,i)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_sweep_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,n:nat)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+            SumPart::ordered_round_entry(self.point(0)), self.point(0).active.slots[16].value == 0,
+            n < self.attempts.len(),
+        ensures self.prefix(n),
+        decreases n,
+    {
+        let a = self.point(0);
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let dst = l[14].value as int;
+        let src = l[15].value as int;
+        let t = l[6].value as int;
+        let w = h.words()[t]@;
+        if n == 0 {
+            reveal(OrderedSweep::visit);
+            assert(self.visit(fs,bytes,id,0));
+            assert(a.active.vm.frame.pc == 65);
+            assert(ext_equal(h.words()[dst]@ + Seq::<u64>::empty(),h.words()[dst]@));
+            assert(self.prefix(n));
+        } else {
+            let i = n-1;
+            self.ordered_sweep_prefix(fs,bytes,main,names,id,render,i as nat);
+            let c = self.point(i);
+            let s = c.active.slots;
+            let b = self.point(n as int);
+            let m = b.active.slots;
+            self.ordered_sweep_step(fs,bytes,main,names,id,render,i);
+            assert(b.active.vm.frame.pc != 196 && m[16].value != 0);
+            assert(m[19].value == 0);
+            assert(m[6] == s[6] && m[12] == s[12] && m[13] == s[13] && m[14] == s[14]);
+            assert(b.heaps.last().words()[t] == c.heaps.last().words()[t]);
+            assert(b.heaps.last().words()[src] == c.heaps.last().words()[src]);
+            assert(Self::missed(l[5].value,w,i));
+            assert forall |j:int| 0 <= j < n implies #[trigger] Self::missed(l[5].value,w,j) by {
+                if j != i { assert(j < i); }
+            }
+            let prior = Self::tests(w,h.words()[src]@,i as nat);
+            let line = OrderedTransition::line(false,h.words()[src]@,w[2*i],w[2*i+1]);
+            assert(Self::tests(w,h.words()[src]@,n) == prior+line);
+            assert(ext_equal((h.words()[dst]@+prior)+line,h.words()[dst]@+(prior+line)));
+            assert(self.prefix(n));
+        }
+    }
+}
+
+impl OrderedSweep {
+    pub closed spec fn result(self) -> bool {
+        let a = self.point(0);
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let m = self.end.active.slots;
+        let z = self.end.heaps.last();
+        let dst = l[14].value as int;
+        let operand = h.words()[l[15].value as int]@;
+        let w = h.words()[l[6].value as int]@;
+        let n = self.attempts.len();
+        let i = n-1;
+        let y = w[2*i];
+        let d = w[2*i+1];
+        let x = l[5].value;
+        let halt = m[22].value == 1;
+        let split = !halt && l[9].value+1 == l[13].value+128;
+        let rows = h.words()[dst]@ + Self::tests(w,operand,n);
+        let cost = 171*i + (if halt {173int} else if split {295int} else {297int});
+        &&& 0 < n && 2*n <= w.len() && m.len() == 24 && m[22].value <= 1
+        &&& init_frame(a,self.end,if halt || split {196int} else {65int},cost)
+        &&& m[6] == l[6] && z.words()[m[6].value as int]@ == w && m[14] == l[14]
+        &&& m[8].value == l[8].value+n+(if halt {0int} else {1int}) && m[8].value <= 4096
+        &&& m[9].value == l[9].value+(if halt {0int} else {1int})
+        &&& m[17].value == y && m[18].value == d && m[19].value == (!halt) as u64
+        &&& forall |j:int| 0 <= j < i ==> #[trigger] Self::missed(x,w,j)
+        &&& if halt {
+            &&& 2*n == w.len() && Self::missed(x,w,i)
+            &&& m[5] == l[5] && m[16].value == w.len() && z.words()[dst]@ == rows
+        } else {
+            &&& crate::business_graph::transition_lanes(crate::business_graph::io(8,x,y,d,1))
+            &&& crate::business_graph::replay_accepts(8,x,y,d,1)
+            &&& crate::business_graph::replay_accepts(7,x,y,d,m[5].value)
+            &&& z.words()[dst]@ == rows + OrderedTransition::line(true,operand,y,d)
+            &&& !split ==> m[16].value == 0 && SumPart::ordered_round_entry(self.end)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_sweep(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+            SumPart::ordered_round_entry(self.point(0)), self.point(0).active.slots[16].value == 0,
+        ensures self.result(),
+    {
+        let a = self.point(0);
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let t = l[6].value as int;
+        let dst = l[14].value as int;
+        let operand = h.words()[l[15].value as int]@;
+        let w = h.words()[t]@;
+        let n = self.attempts.len();
+        let i = n-1;
+        self.ordered_sweep_prefix(fs,bytes,main,names,id,render,i as nat);
+        let c = self.point(i);
+        let s = c.active.slots;
+        let m = self.end.active.slots;
+        self.ordered_sweep_step(fs,bytes,main,names,id,render,i);
+        assert(m[6] == s[6] && m[14] == s[14]);
+        assert(self.end.heaps.last().words()[t] == c.heaps.last().words()[t]);
+        let prior = Self::tests(w,operand,i as nat);
+        let line = OrderedTransition::line(false,operand,w[2*i],w[2*i+1]);
+        assert(Self::tests(w,operand,n) == prior+line);
+        assert(ext_equal((h.words()[dst]@+prior)+line,h.words()[dst]@+(prior+line)));
+        if m[19].value == 0 {
+            assert(m[16].value == 2*n);
+            assert(self.end.active.vm.frame.pc == 196);
+            assert(m[22].value == 1 && Self::missed(l[5].value,w,i));
+        } else {
+            assert(m[22].value == 0 && m[19].value == 1);
+        }
+    }
+}
+
+impl SumPart {
+    /// The first sweep is seeded from main's original input, including
+    /// the rule cursor, both counters, halt flag and decimal operand.
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_sweep_input(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList)
+        requires ordered_render_code(fs,bytes,main,names,id,render),
+            start.main_ordered_steps(fs,bytes,main,names,dict,self.at[0]),
+            token_bytes(&start.points[0].heaps.last(),1,s),
+            self.ordered_initial_steps(fs,bytes,id,r), self.rule_list_edges(fs,bytes,id,s,list),
+            self.ordered_head_start(fs,id,49),self.steps(fs,id,50,65),
+        ensures ({
+            let a = self.at[65];
+            let l = a.active.slots;
+            let h = a.heaps.last();
+            let p = line_limit(s,0);
+            let w = h.words()[l[6].value as int]@;
+            let digits = crate::business_render::decimal(l[5].value);
+            &&& Self::ordered_round_entry(a) && l[16].value == 0 && l[8].value == 0 && l[9].value == 0
+            &&& s[p] == 10 && p+1 < s.len() && r.token == s.subrange(0,ordered_initial_size(s))
+            &&& number_outcome(r.token,0,10,Ok(l[5].value))
+            &&& 0 < list.rows.len() <= 4096 && w.len() == 2*list.rows.len()
+            &&& h.words()[l[14].value as int]@.len() == 0
+            &&& h.words()[l[15].value as int]@ == Seq::new(digits.len(),|j:int| digits[j] as u64)
+            &&& a.active.vm.fuel+191+r.ticks(s)+list.total(s,p+1,list.rows.len())+68
+                == start.points[0].active.vm.fuel
+            &&& forall |i:int| 0 <= i < list.rows.len() ==> #[trigger] rule_list_item(s,p+1,w,i)
+        }),
+    {
+        start.main_ordered_input(fs,bytes,main,names,id,render,dict,self.at[0],s);
+        self.ordered_initial_value(fs,bytes,id,s,r);
+        self.rule_list_table(fs,bytes,main,names,id,render,s,list);
+        self.ordered_head_seed(fs,bytes,id);
+        let t = self.at[38].heaps.last().words().len() as int;
+        let h = self.at[49].heaps.last();
+        let z = self.at[65].heaps.last();
+        assert(z.words()[t] == h.words()[t]);
+        assert(rule_list_item(s,line_limit(s,0)+1,h.words()[t]@,0));
+        assert(0 < t);
+        assert(Self::ordered_round_entry(self.at[65]));
+    }
+
+    /// A halt consumes the whole table. A hit leaves the first rule
+    /// selected for the next sweep, even for an unchanged state.
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_sweep_first(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList,
+        run:OrderedSweep)
+        requires ordered_render_code(fs,bytes,main,names,id,render),
+            start.main_ordered_steps(fs,bytes,main,names,dict,self.at[0]),
+            token_bytes(&start.points[0].heaps.last(),1,s),
+            self.ordered_initial_steps(fs,bytes,id,r), self.rule_list_edges(fs,bytes,id,s,list),
+            self.ordered_head_start(fs,id,49), self.steps(fs,id,50,65),
+            run.point(0) == self.at[65], run.recorded(fs,bytes,id),
+        ensures ({
+            let a = self.at[65];
+            let l = a.active.slots;
+            let b = run.end;
+            let m = b.active.slots;
+            let p = line_limit(s,0)+1;
+            let w = b.heaps.last().words()[m[6].value as int]@;
+            let n = run.attempts.len();
+            let halt = m[22].value == 1;
+            let cost = 171*(n-1)+(if halt {173int} else {297int});
+            &&& run.result() && p < s.len() && number_outcome(s.subrange(0,ordered_initial_size(s)),0,10,Ok(l[5].value))
+            &&& 0 < n <= list.rows.len() <= 4096 && w.len() == 2*list.rows.len()
+            &&& forall |i:int| 0 <= i < list.rows.len() ==> #[trigger] rule_list_item(s,p,w,i)
+            &&& forall |j:int| 0 <= j < n-1 ==> #[trigger] OrderedSweep::missed(l[5].value,w,j)
+            &&& b.active.vm.fuel+191+r.ticks(s)+list.total(s,p,list.rows.len())+68+cost
+                == start.points[0].active.vm.fuel
+            &&& if halt {
+                &&& n == list.rows.len() && b.active.vm.frame.pc == 196 && m[8].value == n && m[9].value == 0
+                &&& m[5] == l[5] && OrderedSweep::missed(l[5].value,w,n-1)
+            } else {
+                &&& b.active.vm.frame.pc == 65 && m[16].value == 0 && m[8].value == n+1 && m[9].value == 1
+                &&& crate::business_graph::replay_accepts(8,l[5].value,w[2*n-2],w[2*n-1],1)
+                &&& crate::business_graph::replay_accepts(7,l[5].value,w[2*n-2],w[2*n-1],m[5].value)
+            }
+        }),
+    {
+        self.ordered_sweep_input(fs,bytes,main,names,id,render,s,start,dict,r,list);
+        run.ordered_sweep(fs,bytes,main,names,id,render);
     }
 }
 
