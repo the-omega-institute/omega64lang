@@ -15676,10 +15676,13 @@ pub closed spec fn borrow_code(fs:Seq<Function>,id:usize) -> bool {
     &&& c[48].kind == Kind::Local(Local::Get(0)) && c[49].kind == Kind::Local(Local::Get(4))
     &&& c[50].kind == Kind::Op(16)
 }
+
+pub closed spec fn borrow_source(fs:Seq<Function>,id:usize,bytes:Seq<u8>) -> bool {
+    borrow_code(fs,id) && column_text(fs[id as int].code@[1].kind,bytes,BOARD_OK@)
+}
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> borrow_code(fs@,id)
-    && column_text(fs@[id as int].code@[1].kind,bytes@,BOARD_OK@)))]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> borrow_source(fs@,id,bytes@)))]
 pub fn check_borrow_code(fs:&[Function],id:usize,bytes:&[u8]) -> bool {
     use Local::Get;
     if !check_counted_loop(fs,id,22,51,3,8) { return false; }
@@ -16368,8 +16371,7 @@ impl LogicTrace {
 impl RowTrace {
     spec fn pad_input(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,a:int,end:int) -> bool {
         let d = self.points[a].callers.len();
-        &&& self.column_edges(fs,bytes,t) && borrow_code(fs,id)
-        &&& column_text(fs[id as int].code@[1].kind,bytes,BOARD_OK@)
+        &&& self.column_edges(fs,bytes,t) && borrow_source(fs,id,bytes)
         &&& 0 <= a <= end <= self.ready.len() && self.visits(id,end,22,d)
         &&& forall |i:int| 0 <= i < self.ready.len() ==> {
             let b = #[trigger] self.points[i];
