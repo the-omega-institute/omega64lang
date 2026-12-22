@@ -5500,6 +5500,45 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_exit_writes_the_index_before_dropping_the_line_result() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs,"fn ordered ");
+        let partial = b"0 0 383 0 128 1280 129 continue\n1 383 384 128 128 129 1";
+        for (halted,label,drop_pc,target) in [(0,b" continue".as_slice(),242,49),(1,b" halt",236,244)] {
+            for (ticks,pc) in [(23,drop_pc),(24,target)] {
+                let mut vm = interpreter(&fs,ticks);
+                vm.bytes = COMPILER.as_bytes();
+                let mut slots = [Word::default();64];
+                slots[7] = vm.allocate(partial).unwrap();
+                slots[14] = vm.allocate(b"preserve this source").unwrap();
+                slots[22] = literal(halted);
+                slots[23] = vm.allocate(&[]).unwrap();
+                assert!(vm.heap.push(slots[23].value as usize,slots[14].value));
+                let before = slots;
+                let mut expected = vm.heap.buffers().to_vec();
+                let (live,_,charged) = vm.heap.counters();
+                let mut stack = vec![literal(99)];
+                let error = vm.function(id,&mut slots,ReplayFrame {pc:231,depth:2,base:1},&mut stack).unwrap_err();
+                assert_eq!(error,format!("fn {id}, source byte {}: tick limit exceeded",fs[id].code[pc].pos));
+                assert_eq!(slots,before);
+                assert_eq!(stack[0],literal(99));
+                if pc == target {
+                    assert_eq!((vm.stats.ticks,vm.fuel),(24,0));
+                    assert_eq!(stack,[literal(99)]);
+                }
+                let text: Vec<u64> = label.iter().copied().map(u64::from).collect();
+                expected[slots[7].value as usize].extend(&text);
+                expected[slots[7].value as usize].push(10);
+                expected.push(text);
+                assert_eq!(vm.heap.buffers(),expected);
+                let growth = 2*label.len()+1;
+                assert_eq!(vm.heap.counters(),(live+growth,live+growth,charged+growth));
+                assert!(vm.files.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn ordered_index_charges_digits_before_publishing_the_source() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let id = front_id(&fs,"fn ordered ");

@@ -20441,8 +20441,8 @@ const INDEX_LINE: [Kind;7] = {
     use Local::{Get,Push};
     [L(Get(0)),L(Get(1)),Op(17),L(Get(0)),Call(5),Op(22),L(Push(0))]
 };
-const INDEX_HALT: &[u8;5] = b" halt";
-const INDEX_CONTINUE: &[u8;9] = b" continue";
+const INDEX_HALT: &[u8;5] = &[b' ',b'h',b'a',b'l',b't'];
+const INDEX_CONTINUE: &[u8;9] = &[b' ',b'c',b'o',b'n',b't',b'i',b'n',b'u',b'e'];
 const INDEX_NAME: &[u8;10] = b"trajectory";
 
 #[cfg(verus_keep_ghost)]
@@ -23743,16 +23743,15 @@ impl OrderedTransition {
     }
 
     #[verifier::spinoff_prover]
-    proof fn ordered_transition_newline(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,to:RowPoint)
+    proof fn ordered_transition_newline(x:SumPart,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,
+        a:RowPoint,b:RowPoint)
         requires ordered_transition_code(fs,bytes,ordered),
-            self.steps(fs,(ordered-1) as usize,to), ({
-                let a = self.body.at[15];
-                &&& a.active.vm.frame.pc == 15 && a.active.vm.stack.len() == a.active.vm.frame.base+1
-                &&& a.heaps.len() > 0 && a.heaps.last().valid()
-            }),
+            a.active.id < fs.len(), a.active.vm.frame.pc+1 < fs[a.active.id as int].code@.len(),
+            a.active.kind(fs) == Kind::Call(5), a.call(fs,x.at[0]),
+            x.steps(fs,5,0,4), x.at[4].resume(fs,b),
+            a.active.vm.stack.len() == a.active.vm.frame.base+1,
+            a.heaps.len() > 0, a.heaps.last().valid(),
         ensures ({
-            let a = self.body.at[15];
-            let b = self.body.at[16];
             let u = a.active;
             let v = b.active;
             let s = u.vm.stack;
@@ -23762,13 +23761,11 @@ impl OrderedTransition {
             &&& b.heaps.len() == a.heaps.len()+1 && z.valid() && 0 < d < h.words().len()
             &&& h.edited(&z,d as usize,h.words()[d]@.push(10)) && h.grew(&z,1)
             &&& v.vm.stack == s.drop_last().push(arg(0))
-            &&& v.id == u.id && v.slots == u.slots && v.vm.frame.pc == 16
+            &&& v.id == u.id && v.slots == u.slots && v.vm.frame.pc == u.vm.frame.pc+1
             &&& v.vm.frame.base == u.vm.frame.base && v.vm.frame.depth == u.vm.frame.depth
             &&& b.callers == a.callers && v.vm.fuel+7 == u.vm.fuel
         }),
     {
-        let a = self.body.at[15];
-        let x = self.newline;
         let v = x.at;
         let s = a.active.vm.stack;
         x.execute(fs,5,0,NL_CODE@[0]);
@@ -23905,7 +23902,7 @@ impl OrderedTransition {
         let id = (ordered-1) as usize;
         let s = v[14].active.vm.stack;
         x.execute(fs,id,14,ORDERED_TRANSITION@[14]);
-        self.ordered_transition_newline(fs,bytes,ordered,to);
+        Self::ordered_transition_newline(self.newline,fs,bytes,ordered,v[15],v[16]);
         assert(ext_equal(v[15].active.vm.stack.drop_last(),s));
         x.execute(fs,id,16,Kind::Op(22));
         crate::audit_rules::drop_row();
@@ -26290,6 +26287,481 @@ impl SumPart {
         assert(y.words()[rules] == x.words()[rules]);
         push.ordered_part_push(fs,bytes,main,names,id,render);
         assert(z.words()[rules] == y.words()[rules]);
+    }
+}
+
+/// Both exits of the ordered scan make one output_line call. Trace
+/// positions 2..6 follow the VM dispatch, with no supplied branch flag.
+pub struct OrderedExit {
+    pub branch: RowTrace,
+    pub line: SumPart,
+    pub newline: SumPart,
+}
+
+impl OrderedExit {
+    pub closed spec fn recorded(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+        let v = self.branch.points;
+        let r = self.branch.ready;
+        let x = self.line;
+        let u = x.at;
+        let y = self.newline;
+        &&& v.len() == 8 && r.len() == 7
+        &&& string_local(fs,id,v[0],v[1]) && string_dispatch(fs,id,v[1],v[2])
+        &&& string_local(fs,id,v[2],v[3]) && v[3].moved(fs,bytes,v[4],r[3])
+        &&& v[4].call(fs,u[0]) && x.steps(fs,13,0,4)
+        &&& u[4].call(fs,y.at[0]) && y.steps(fs,5,0,4) && y.at[4].resume(fs,u[5])
+        &&& x.steps(fs,13,5,7) && OrderedTransition::discard(u[5],fs,x.ready[5])
+        &&& u[7].resume(fs,v[5]) && v[5].moved(fs,seq![],v[6],r[5])
+        &&& OrderedTransition::discard(v[5],fs,r[5]) && string_dispatch(fs,id,v[6],v[7])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_exit_line(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize)
+        requires ordered_index_code(fs,bytes,id), ordered_transition_code(fs,bytes,id),
+            self.recorded(fs,bytes,id), ({
+                let a = self.branch.points[4];
+                let p = a.active.vm.frame.pc;
+                &&& a.active.id == id && (p == 235 || p == 241)
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base+2
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = self.branch.points[4];
+            let b = self.branch.points[5];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let u = a.active.vm;
+            let w = b.active.vm;
+            let k = u.frame.base as int;
+            let d = u.stack[k].value as int;
+            let text = h.words()[u.stack[k+1].value as int]@;
+            &&& b.heaps.len() == a.heaps.len()+2 && z.valid() && 0 < d < h.words().len()
+            &&& h.edited(&z,d as usize,(h.words()[d]@+text).push(10)) && h.grew(&z,text.len() as int+1)
+            &&& b.active.id == id && b.active.slots == a.active.slots && b.callers == a.callers
+            &&& w.stack == u.stack.take(k).push(arg(0)) && w.fuel+18 == u.fuel
+            &&& w.frame.base == k && w.frame.depth == u.frame.depth && w.frame.pc == u.frame.pc+1
+        }),
+    {
+        let x = self.line;
+        let u = x.at;
+        let a = self.branch.points[4];
+        let b = self.branch.points[5];
+        let k = a.active.vm.frame.base as int;
+        let s = a.active.vm.stack;
+        let d = s[k].value as int;
+        assert(a.active.kind(fs) == Kind::Call(13));
+        assert(u[0].active.slots[0] == s[k] && u[0].active.slots[1] == s[k+1]);
+        x.execute(fs,13,0,INDEX_LINE@[0]);
+        x.execute(fs,13,1,INDEX_LINE@[1]);
+        x.execute(fs,13,2,INDEX_LINE@[2]);
+        assert(ext_equal(u[2].active.vm.stack,s));
+        u[2].append_buffer(fs,u[3],x.ready[2]);
+        x.execute(fs,13,3,INDEX_LINE@[3]);
+        assert(fs[13].code@[4].kind == INDEX_LINE@[4]);
+        OrderedTransition::ordered_transition_newline(self.newline,fs,bytes,id,u[4],u[5]);
+        assert(ext_equal(u[4].active.vm.stack.drop_last(),s.take(k)));
+        x.execute(fs,13,5,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(u[5].moved(fs,seq![],u[6],x.ready[5]));
+        assert(ext_equal(u[6].active.vm.stack,s.take(k)));
+        x.execute(fs,13,6,INDEX_LINE@[6]);
+        assert(u[7].callers.last() == a.active && u[7].callers.drop_last() == a.callers);
+        let h = a.heaps.last();
+        let y = u[3].heaps.last();
+        let z = b.heaps.last();
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == y.words()[j]);
+        }
+    }
+}
+
+impl OrderedExit {
+    /// Byte-level contract shared with the consumer of the trajectory.
+    pub closed spec fn suffix(halt:bool) -> Seq<u64> {
+        if halt { seq![32u64,104,97,108,116,10] }
+        else { seq![32u64,99,111,110,116,105,110,117,101,10] }
+    }
+
+    spec fn start(self) -> bool {
+        let a = self.branch.points[0];
+        let l = a.active.slots;
+        &&& a.active.vm.frame.pc == 231 && a.active.vm.stack.len() == a.active.vm.frame.base
+        &&& l.len() == 24 && l[22].value <= 1 && a.heaps.len() > 0 && a.heaps.last().valid()
+        &&& 0 < l[7].value < a.heaps.last().words().len()
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_exit_arguments(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize)
+        requires ordered_index_code(fs,bytes,id), self.recorded(fs,bytes,id), self.start(),
+        ensures ({
+            let a = self.branch.points[0];
+            let b = self.branch.points[4];
+            let l = a.active.slots;
+            let h = a.heaps.last();
+            let n = h.words().len() as int;
+            let z = b.heaps.last();
+            let halt = l[22].value == 1;
+            let x = a.active.vm;
+            let y = b.active.vm;
+            &&& b.active.id == id && b.active.slots == l && b.callers == a.callers
+            &&& y.frame.base == x.frame.base && y.frame.depth == x.frame.depth
+            &&& y.frame.pc == (if halt {235usize} else {241usize}) && y.fuel+4 == x.fuel
+            &&& y.stack == x.stack.push(l[7]).push(arg(n as u64)) && n <= u64::MAX
+            &&& b.heaps == a.heaps.push(z) && z.valid()
+            &&& h.added(&z,Self::suffix(halt).drop_last())
+        }),
+    {
+        let v = self.branch.points;
+        let l = v[0].active.slots;
+        let s = v[0].active.vm.stack;
+        let halt = l[22].value == 1;
+        let text = if halt { INDEX_HALT@ } else { INDEX_CONTINUE@ };
+        assert(v[1].active.vm.stack == s.push(l[22]));
+        assert(ext_equal(v[2].active.vm.stack,s));
+        assert(v[2].active.vm.frame.pc == if halt {233usize} else {239usize});
+        assert(v[3].active.vm.stack == s.push(l[7]));
+        v[3].literal_bytes(fs,bytes,v[4],self.branch.ready[3],text);
+        crate::buffer_rules::replay_limits();
+        if halt {
+            assert(INDEX_HALT@[0] == 32);
+            assert(ext_equal(ascii_column(text),Self::suffix(true).drop_last()));
+        } else {
+            assert(INDEX_CONTINUE@[0] == 32);
+            assert(ext_equal(ascii_column(text),Self::suffix(false).drop_last()));
+        }
+    }
+
+    spec fn appended(a:RowPoint,b:RowPoint) -> bool {
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let n = h.words().len() as int;
+        let d = l[7].value as int;
+        let halt = l[22].value == 1;
+        let text = Self::suffix(halt);
+        &&& init_frame(a,b,if halt {244int} else {49int},24) && b.active.slots == l
+        &&& b.heaps.len() == a.heaps.len()+3 && z.words().len() == n+1
+        &&& z.words()[d]@ == h.words()[d]@+text && z.words()[n]@ == text.drop_last()
+        &&& h.grew(&z,2*text.len()-1)
+        &&& forall |j:int| 0 <= j < n && j != d ==> #[trigger] z.words()[j] == h.words()[j]
+    }
+
+    /// The caller's drop costs two ticks. Break and the End back edge
+    /// cost zero. The label has its own handle even after cat and nl.
+    #[verifier::spinoff_prover]
+    proof fn ordered_exit_suffix(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize)
+        requires ordered_index_code(fs,bytes,id), ordered_transition_code(fs,bytes,id),
+            self.recorded(fs,bytes,id), self.start(),
+        ensures Self::appended(self.branch.points[0],self.branch.points[7]),
+    {
+        let v = self.branch.points;
+        let a = v[0];
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let y = v[4].heaps.last();
+        let z = v[7].heaps.last();
+        let n = h.words().len() as int;
+        let s = a.active.vm.stack;
+        let k = s.len() as int;
+        let d = l[7].value as int;
+        let text = Self::suffix(l[22].value == 1);
+        self.ordered_exit_arguments(fs,bytes,id);
+        let args = v[4].active.vm.stack;
+        assert(args[k] == l[7] && args[k+1].value == n);
+        assert(ext_equal(args.take(k),s));
+        self.ordered_exit_line(fs,bytes,id);
+        assert(v[5].active.kind(fs) == Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(ext_equal(v[6].active.vm.stack,s));
+        assert(y.words()[d] == h.words()[d] && z.words()[n] == y.words()[n]);
+        assert(ext_equal(text.drop_last().push(10),text));
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+text));
+        assert forall |j:int| 0 <= j < n && j != d implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == y.words()[j]);
+        }
+    }
+}
+
+/// A segment includes its source, seven numeric fields, publication in
+/// parts and the status selected by the observed rule search.
+pub struct OrderedPart {
+    pub run: OrderedSegment,
+    pub index: OrderedIndex,
+    pub push: RowTrace,
+    pub exit: OrderedExit,
+}
+
+impl OrderedPart {
+    pub closed spec fn begin(self) -> RowPoint { self.run.head(0) }
+    pub closed spec fn end(self) -> RowPoint { self.exit.branch.points[7] }
+
+    pub closed spec fn recorded(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+        &&& self.run.recorded(fs,bytes,id) && self.index.recorded(fs,id)
+        &&& self.index.code.at[196] == self.run.sweeps.last().end
+        &&& self.push.ordered_part_push_steps(fs,id) && self.push.points[0] == self.index.code.at[228]
+        &&& self.exit.recorded(fs,bytes,id) && self.exit.branch.points[0] == self.push.points[3]
+    }
+
+    pub closed spec fn stopped(self) -> bool {
+        self.run.sweeps.last().end.active.slots[22].value == 1
+    }
+
+    pub closed spec fn row(self) -> Seq<u64> {
+        OrderedIndex::numbers(self.run)+OrderedExit::suffix(self.stopped())
+    }
+
+    pub closed spec fn result(self) -> bool {
+        let a = self.begin();
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let b = self.run.sweeps.last().end;
+        let m = b.active.slots;
+        let c = self.end();
+        let z = c.heaps.last();
+        let d = l[7].value as int;
+        let t = l[23].value as int;
+        let src = l[14].value as int;
+        let halt = self.stopped();
+        &&& self.run.result() && c.active.slots == m
+        &&& init_frame(a,c,if halt {244int} else {49int},self.run.ticks()+149)
+        &&& (c.active.vm.frame.pc == 49) == (m[9].value == l[9].value+128)
+        &&& h.words()[t]@.len() <= u64::MAX && h.words().len() < z.words().len()
+        &&& z.words()[d]@ == h.words()[d]@+self.row()
+        &&& z.words()[t]@ == h.words()[t]@.push(l[14].value)
+        &&& z.words()[src] == b.heaps.last().words()[src]
+        &&& b.heaps.last().grew(&z,self.row().len() as int+OrderedExit::suffix(halt).len())
+        &&& forall |j:int| 0 <= j < src && j != d && j != t ==> #[trigger] z.words()[j] == h.words()[j]
+    }
+
+    // Everything needed about PC231, independent of the instruction
+    // sequence inside output_line.
+    spec fn published(self) -> bool {
+        let a = self.begin();
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let b = self.run.sweeps.last().end;
+        let q = self.exit.branch.points[0];
+        let y = q.heaps.last();
+        let d = l[7].value as int;
+        let t = l[23].value as int;
+        let src = l[14].value as int;
+        let text = OrderedIndex::numbers(self.run);
+        &&& self.run.result() && q.active.slots == b.active.slots
+        &&& 0 < d < t < src < h.words().len() <= y.words().len()
+        &&& self.exit.start() && init_frame(a,q,231,self.run.ticks()+125)
+        &&& h.words()[t]@.len() <= u64::MAX
+        &&& y.words()[d]@ == h.words()[d]@+text
+        &&& y.words()[t]@ == h.words()[t]@.push(l[14].value)
+        &&& y.words()[src] == b.heaps.last().words()[src]
+        &&& b.heaps.last().grew(&y,text.len() as int+1)
+        &&& forall |j:int| 0 <= j < src && j != d && j != t ==> #[trigger] y.words()[j] == h.words()[j]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_exit_publish(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+            OrderedSegment::seeded(self.begin()), self.run.result(), ({
+                let l = self.begin().active.slots;
+                &&& 0 < l[7].value < l[23].value < l[14].value
+            }),
+        ensures self.published(),
+    {
+        let a = self.begin();
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let x = self.run.sweeps.last().end.heaps.last();
+        let u = self.push.points[0].heaps.last();
+        let y = self.push.points[3].heaps.last();
+        let d = l[7].value as int;
+        let t = l[23].value as int;
+        let src = l[14].value as int;
+        self.index.ordered_fields_segment(fs,bytes,main,names,id,render,self.run,self.push);
+        self.push.ordered_part_push(fs,bytes,main,names,id,render);
+        assert(x.words().len() == u.words().len() && u.words().len() == y.words().len());
+        assert(self.exit.start());
+        assert forall |j:int| 0 <= j < src && j != d && j != t implies
+            #[trigger] y.words()[j] == h.words()[j] by {
+            assert(y.words()[j] == u.words()[j] && u.words()[j] == x.words()[j]);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_exit_join(self)
+        requires self.published(), OrderedExit::appended(self.exit.branch.points[0],self.end()),
+        ensures self.result(),
+    {
+        let a = self.begin();
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let d = l[7].value as int;
+        let t = l[23].value as int;
+        let src = l[14].value as int;
+        let y = self.exit.branch.points[0].heaps.last();
+        let z = self.end().heaps.last();
+        assert(z.words()[src] == y.words()[src] && z.words()[t] == y.words()[t]);
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+self.row()));
+        assert forall |j:int| 0 <= j < src && j != d && j != t implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == y.words()[j]);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_exit_segment(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+            OrderedSegment::seeded(self.begin()), ({
+                let l = self.begin().active.slots;
+                &&& 0 < l[7].value < l[23].value < l[14].value
+            }),
+        ensures self.result(),
+    {
+        self.run.ordered_segment(fs,bytes,main,names,id,render);
+        self.ordered_exit_publish(fs,bytes,main,names,id,render);
+        self.exit.ordered_exit_suffix(fs,bytes,id);
+        self.ordered_exit_join();
+    }
+}
+
+/// The scan starts with the two empty buffers allocated by rules_of's
+/// caller. Only the final return to the render loop terminates this path.
+pub struct OrderedScan {
+    pub heads: Seq<SumPart>,
+    pub parts: Seq<OrderedPart>,
+}
+
+impl OrderedScan {
+    pub closed spec fn at(self,i:int) -> RowPoint { self.heads[i].at[49] }
+
+    #[verifier::opaque]
+    spec fn observed(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,i:int) -> bool {
+        let header = self.heads[i];
+        let p = self.parts[i];
+        let last = i+1 == self.parts.len();
+        &&& header.ordered_head_start(fs,id,49) && header.steps(fs,id,50,65)
+        &&& p.recorded(fs,bytes,id) && p.begin() == header.at[65]
+        &&& if last { p.end().active.vm.frame.pc == 244 } else { p.end() == self.at(i+1) }
+    }
+
+    pub closed spec fn recorded(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+        &&& 0 < self.parts.len() == self.heads.len()
+        &&& forall |i:int| 0 <= i < self.parts.len() ==> #[trigger] self.observed(fs,bytes,id,i)
+    }
+
+    spec fn ready(a:RowPoint) -> bool {
+        let l = a.active.slots;
+        &&& l.len() == 24 && a.heaps.len() > 0 && a.heaps.last().valid()
+        &&& 0 < l[6].value < l[7].value < l[23].value < a.heaps.last().words().len()
+        &&& l[22].value == 0 && l[9].value <= l[8].value <= 4096
+    }
+
+    // The successful segment ending at PC49 must have used exactly
+    // 128 steps and at least one hit row for each of those steps.
+    spec fn effect(self,i:int) -> bool {
+        let a = self.at(i);
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let p = self.parts[i];
+        let b = p.end();
+        let m = b.active.slots;
+        let z = b.heaps.last();
+        let t = l[23].value as int;
+        let d = l[7].value as int;
+        let r = l[6].value as int;
+        let src = h.words().len() as int;
+        let last = i+1 == self.parts.len();
+        let k = m[9].value-l[9].value;
+        let n = m[8].value-l[8].value;
+        let rank = h.words()[t]@.len();
+        &&& p.result() && p.stopped() == last && (!last ==> b == self.at(i+1) && Self::ready(b))
+        &&& init_frame(a,b,if last {244int} else {49int},p.run.ticks()+169)
+        &&& m.len() == 24 && m[6] == l[6] && m[7] == l[7] && m[23] == l[23]
+        &&& m[11] == l[5] && m[12] == l[8] && m[13] == l[9]
+        &&& m[9].value <= m[8].value <= 4096 && n >= 2*k && n > 0 && 0 <= k <= 128
+        &&& if last { k < 128 && n >= 2*k+1 } else { k == 128 }
+        &&& m[14].value == src && src < z.words().len() && rank <= u64::MAX
+        &&& z.words()[t]@ == h.words()[t]@.push(m[14].value)
+        &&& z.words()[d]@ == h.words()[d]@+p.row()
+        &&& p.row() == OrderedIndex::text(rank as u64,l[8].value,n as u64,l[9].value,k as u64,
+            l[5].value,m[5].value)+OrderedExit::suffix(last)
+        &&& z.words()[r] == h.words()[r]
+        &&& forall |j:int| 0 <= j < src && j != d && j != t ==> #[trigger] z.words()[j] == h.words()[j]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_chain_one(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,i:int)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+            0 <= i < self.parts.len(), Self::ready(self.at(i)),
+        ensures self.effect(i),
+    {
+        reveal(OrderedScan::observed);
+        assert(self.observed(fs,bytes,id,i));
+        let p = self.parts[i];
+        self.heads[i].ordered_head_seed(fs,bytes,id);
+        crate::buffer_rules::replay_limits();
+        let src = self.at(i).heaps.last().words().len() as int;
+        assert(src+1 <= u64::MAX);
+        assert(p.begin().active.slots[14].value == src);
+        assert(OrderedSegment::seeded(p.begin()));
+        p.ordered_exit_segment(fs,bytes,main,names,id,render);
+        if i+1 < self.parts.len() {
+            assert(self.observed(fs,bytes,id,i+1));
+            assert(p.end().active.vm.frame.pc == 49);
+        }
+        self.ordered_chain_effect(i);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_chain_effect(self,i:int)
+        requires 0 <= i < self.parts.len(), Self::ready(self.at(i)), ({
+            let p = self.parts[i];
+            let a = self.at(i);
+            let x = p.begin();
+            let l = a.active.slots;
+            let u = x.active.slots;
+            let h = a.heaps.last();
+            &&& p.result() && OrderedSegment::seeded(x)
+            &&& init_frame(a,x,65,20) && retains(&h,&x.heaps.last(),0,h.words().len())
+            &&& u[5] == l[5] && u[6] == l[6] && u[7] == l[7] && u[23] == l[23]
+            &&& u[8] == l[8] && u[9] == l[9] && u[14].value == h.words().len()
+            &&& if i+1 == self.parts.len() { p.end().active.vm.frame.pc == 244 }
+                else { p.end().active.vm.frame.pc == 49 && p.end() == self.at(i+1) }
+        }),
+        ensures self.effect(i),
+    {
+        let a = self.at(i);
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let p = self.parts[i];
+        let b = p.end();
+        let x = p.begin();
+        let g = x.heaps.last();
+        let m = b.active.slots;
+        let z = b.heaps.last();
+        let r = l[6].value as int;
+        let d = l[7].value as int;
+        let t = l[23].value as int;
+        let src = h.words().len() as int;
+        if i+1 < self.parts.len() {
+            assert(b.active.vm.frame.pc == 49);
+            assert(!p.stopped());
+            assert(Self::ready(b));
+        } else {
+            assert(p.stopped());
+        }
+        assert(z.words()[r] == g.words()[r] && g.words()[r] == h.words()[r]);
+        assert(g.words()[t] == h.words()[t] && g.words()[d] == h.words()[d]);
+        let count = p.run.sweeps.len();
+        let k = if p.stopped() { count-1 } else { count as int };
+        assert(m[9].value == l[9].value+k);
+        assert(m[8].value == l[8].value+p.run.trials(count)+k);
+        assert forall |j:int| 0 <= j < src && j != d && j != t implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(g.words()[j] == h.words()[j]);
+        }
     }
 }
 
