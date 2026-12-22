@@ -18301,7 +18301,10 @@ pub closed spec fn cursor_code(fs:Seq<Function>,parent:usize,pc:int) -> bool {
     let c = fs[parent as int].code@;
     &&& parent < fs.len() && 0 <= pc && pc+9 <= c.len()
     &&& counter(c,pc,6,1) && counter(c,pc+4,5,11)
-    &&& matches!(c[pc+8].kind,Kind::End(Some(_)))
+    &&& match c[pc+8].kind {
+        Kind::End(Some(_)) => true,
+        _ => false,
+    }
 }
 
 /// Trace from parse's last Get up to PC 6 in sel_column_proofs.
@@ -18478,7 +18481,7 @@ impl RowTrace {
 
 impl ParsedColumns {
     pub open spec fn row(self,op:u64,x:u64,y:u64,out:u64) -> bool {
-        let at = 11*self.advances.len();
+        let at = 11*(self.advances.len() as int);
         let cells = self.cells();
         &&& at+11 <= cells.len() <= 45056
         &&& op == cells[at] && x == cells[at+5] && y == cells[at+6] && out == cells[at+8]
