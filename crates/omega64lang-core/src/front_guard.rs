@@ -11846,6 +11846,9 @@ impl ColumnCall {
             && first.active.slots[2] == l[27] && first.active.slots[3].value == 0);
     }
 
+    // Keep this quantified caller/heap proof independent of the earlier
+    // scanner and dispatch queries in the full front_guard context.
+    #[verifier::spinoff_prover]
     proof fn prepare(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>)
         requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
             self.buffers.start.active.slots.len() == 36,
