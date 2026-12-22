@@ -20279,6 +20279,7 @@ pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize
     &&& fs[ordered as int].args == 3 && fs[ordered as int].slots == 24 && d.len() == 282
     &&& c[12].kind == Kind::Local(Local::Push(1)) && c[13].kind == Kind::Call(names)
     &&& c[14].kind == Kind::Op(12) && c[15].kind == Kind::Call(ordered)
+    &&& d[47].kind == Kind::Op(12) && d[48].kind == Kind::Local(Local::Set(23))
     &&& d[228].kind == Kind::Local(Local::Get(23)) && d[229].kind == Kind::Local(Local::Get(14))
     &&& d[230].kind == Kind::Op(16)
     &&& d[244].kind == Kind::Loop && d[245].kind == Kind::Local(Local::Get(10))
@@ -20312,6 +20313,7 @@ pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
     fs[ordered].args == 3 && fs[ordered].slots == 24 && d.len() == 282
         && matches!(c[12].kind,Kind::Local(Push(1))) && matches!(c[13].kind,Kind::Call(k) if k == names)
         && matches!(c[14].kind,Kind::Op(12)) && matches!(c[15].kind,Kind::Call(k) if k == ordered)
+        && matches!(d[47].kind,Kind::Op(12)) && matches!(d[48].kind,Kind::Local(Set(23)))
         && matches!(d[228].kind,Kind::Local(Get(23))) && matches!(d[229].kind,Kind::Local(Get(14)))
         && matches!(d[230].kind,Kind::Op(16))
         && matches!(d[244].kind,Kind::Loop) && matches!(d[245].kind,Kind::Local(Get(10)))
@@ -20828,6 +20830,262 @@ impl RowTrace {
 }
 
 pub closed spec fn main_prefix() -> Seq<u8> { PROGRAM_PREFIX@ }
+
+impl OrderedParts {
+    /// p is the trace offset of buf, i the offset of the final Op(16)
+    /// in a publication. Neither is a part number or a bytecode PC.
+    spec fn fresh_parts(self,p:int) -> u64 {
+        self.start.points[p].heaps.last().words().len() as u64
+    }
+
+    pub open spec fn publication(self,i:int) -> RowTrace {
+        RowTrace { points:self.start.points.subrange(i-2,i+2),
+            ready:self.start.ready.subrange(i-2,i+1) }
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn writes_parts(self,fs:Seq<Function>,p:int,i:int) -> bool {
+        &&& p+2 <= i < self.start.ready.len()
+        &&& self.start.edit_at(fs,self.fresh_parts(p),i).is_some()
+    }
+
+    /// Observe the allocation site and the frame of every instruction
+    /// targeting that buffer. Do not supply the writes, ranks or count.
+    pub closed spec fn publications(self,fs:Seq<Function>,id:usize,p:int) -> bool {
+        let r = self.start;
+        let a = r.points[p];
+        let d = r.points[0].callers.len();
+        &&& 0 <= p && p+2 <= r.ready.len()
+        &&& a.callers.len() == d && a.active.vm.frame.pc == 47
+        &&& a.active.vm.stack.len() == a.active.vm.frame.base
+        &&& string_local(fs,id,r.points[p+1],r.points[p+2])
+        &&& r.live_slot(fs,p+2,r.ready.len() as int,d,23)
+        &&& forall |i:int| #[trigger] self.writes_parts(fs,p,i) ==> {
+            &&& p+4 <= i && r.points[i-2].callers.len() == d
+            &&& self.publication(i).ordered_part_push_steps(fs,id)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_publication_start(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,launch:RowTrace,table:RowTrace,input:Seq<u8>,p:int)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            launch.main_ordered_steps(fs,bytes,main,names,table,self.start.points[0]),
+            token_bytes(&launch.points[0].heaps.last(),1,input), self.publications(fs,id,p),
+        ensures self.table() == self.fresh_parts(p), self.allocated(p),
+            self.start.points[0].heaps.len() > 0, self.start.points[0].heaps.last().valid(),
+            init_frame(self.start.points[p],self.start.points[p+2],49,3),
+    {
+        let r = self.start;
+        let k = r.ready.len();
+        let d = r.points[0].callers.len();
+        launch.main_ordered_input(fs,bytes,main,names,id,render,table,r.points[0],input);
+        r.saved_slot(fs,bytes,0,0,k as int,d,10,p);
+        r.table_prefix(fs,bytes,0,1,p as nat);
+        let a = r.points[p];
+        let m = r.points[p+1];
+        let b = r.points[p+2];
+        assert(a.active.id == id && a.active.kind(fs) == Kind::Op(12));
+        assert(r.edge(fs,bytes,p));
+        a.allocate_word(fs,bytes,m,r.ready[p]);
+        assert(m.active.kind(fs) == Kind::Local(Local::Set(23)));
+        assert(ext_equal(m.active.vm.stack.drop_last(),a.active.vm.stack));
+        let t = self.fresh_parts(p);
+        assert(b.active.slots == a.active.slots.update(23,arg(t)));
+        crate::buffer_rules::replay_limits();
+        assert(t == a.heaps.last().words().len());
+        assert(b.heaps.last().words()[t as int]@ == seq![]);
+        r.saved_slot(fs,bytes,0,p+2,k as int,d,23,k as int);
+        assert(r.points[k as int] == self.at(0));
+    }
+
+    spec fn count_at(self,p:int,i:int) -> int { self.contents(p,i).len() as int }
+
+    spec fn allocated(self,p:int) -> bool {
+        let b = self.start.points[p+2];
+        let t = self.fresh_parts(p);
+        &&& b.callers.len() == self.start.points[0].callers.len()
+        &&& b.active.slots.len() == 24 && b.active.slots[23].value == t
+        &&& b.heaps.len() > 0 && b.heaps.last().valid()
+        &&& 0 < t < b.heaps.last().words().len() && b.heaps.last().words()[t as int]@ == seq![]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_publication_step(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,p:int,i:int)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            self.publications(fs,id,p), self.allocated(p), p+2 <= i < self.start.ready.len(),
+            self.start.points[0].heaps.len() > 0, self.start.points[0].heaps.last().valid(),
+            self.present(p,i),
+        ensures self.present(p,i+1), if self.writes_parts(fs,p,i) {
+            &&& Self::index(self.publication(i)) == self.count_at(p,i)
+            &&& self.contents(p,i+1) == self.contents(p,i).push(self.publication(i).points[0].active.slots[14].value)
+        } else { self.contents(p,i+1) == self.contents(p,i) },
+    {
+        let r = self.start;
+        let d = r.points[0].callers.len();
+        let t = self.fresh_parts(p);
+        let k = r.ready.len() as int;
+        reveal(OrderedParts::writes_parts);
+        reveal(OrderedParts::contents);
+        if self.writes_parts(fs,p,i) {
+            assert(p+4 <= i && r.points[i-2].callers.len() == d);
+            r.saved_slot(fs,bytes,0,p+2,k,d,23,i-2);
+            r.table_prefix(fs,bytes,0,1,(i-2) as nat);
+            let u = self.publication(i);
+            assert(u.points[0] == r.points[i-2] && u.points[2] == r.points[i] && u.points[3] == r.points[i+1]);
+            assert(u.ordered_part_push_steps(fs,id));
+            u.ordered_part_push(fs,bytes,main,names,id,render);
+            let x = u.points[0];
+            assert(x.active.slots[23].value == t && x.heaps == u.points[2].heaps);
+            assert(r.points[i+1].heaps.last().words()[t as int]@
+                == x.heaps.last().words()[t as int]@.push(x.active.slots[14].value));
+        } else {
+            assert(r.edge(fs,bytes,i));
+            assert(r.edit_at(fs,t,i).is_none());
+            r.edit_step(fs,bytes,t,i);
+        }
+    }
+
+    spec fn present(self,p:int,i:int) -> bool {
+        let h = self.start.points[i].heaps;
+        &&& h.len() > 0 && h.last().valid()
+        &&& 0 < self.fresh_parts(p) < h.last().words().len()
+    }
+
+    #[verifier::opaque]
+    spec fn contents(self,p:int,i:int) -> Seq<u64> {
+        self.start.points[i].heaps.last().words()[self.fresh_parts(p) as int]@
+    }
+
+    spec fn unique_source(self,fs:Seq<Function>,p:int,k:int,j:int,i:int) -> bool {
+        &&& self.writes_parts(fs,p,i) && i < k && Self::index(self.publication(i)) == j
+        &&& self.contents(p,k)[j] == self.publication(i).points[0].active.slots[14].value
+        &&& forall |h:int| #[trigger] self.writes_parts(fs,p,h) && h < k
+            && Self::index(self.publication(h)) == j ==> h == i
+    }
+
+    spec fn published(self,fs:Seq<Function>,p:int,k:int) -> bool {
+        &&& self.present(p,k)
+        &&& forall |i:int| #[trigger] self.writes_parts(fs,p,i) && i < k ==>
+            0 <= Self::index(self.publication(i)) < self.count_at(p,k)
+        &&& forall |j:int| 0 <= j < self.count_at(p,k) ==> #[trigger] self.covered(fs,p,k,j)
+    }
+
+    spec fn covered(self,fs:Seq<Function>,p:int,k:int,j:int) -> bool {
+        exists |i:int| #[trigger] self.unique_source(fs,p,k,j,i)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_publication_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,p:int,k:int)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            self.publications(fs,id,p), self.allocated(p), p+2 <= k <= self.start.ready.len(),
+            self.start.points[0].heaps.len() > 0, self.start.points[0].heaps.last().valid(),
+        ensures self.published(fs,p,k),
+        decreases k,
+    {
+        if k > p+2 {
+            let i = k-1;
+            self.ordered_publication_prefix(fs,bytes,main,names,id,render,p,i);
+            self.ordered_publication_step(fs,bytes,main,names,id,render,p,i);
+            self.ordered_publication_extend(fs,p,i);
+        } else {
+            reveal(OrderedParts::writes_parts);
+            reveal(OrderedParts::contents);
+            assert(self.count_at(p,k) == 0);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_publication_extend(self,fs:Seq<Function>,p:int,i:int)
+        requires self.published(fs,p,i), self.present(p,i+1),
+            if self.writes_parts(fs,p,i) {
+                &&& Self::index(self.publication(i)) == self.count_at(p,i)
+                &&& self.contents(p,i+1) == self.contents(p,i).push(self.publication(i).points[0].active.slots[14].value)
+            } else { self.contents(p,i+1) == self.contents(p,i) },
+        ensures self.published(fs,p,i+1),
+    {
+        let k = i+1;
+        {
+            let n = self.count_at(p,i);
+            assert forall |h:int| #[trigger] self.writes_parts(fs,p,h) && h < k implies
+                0 <= Self::index(self.publication(h)) < self.count_at(p,k) by {
+                if h < i { assert(Self::index(self.publication(h)) < n); }
+            }
+            assert forall |j:int| 0 <= j < self.count_at(p,k) implies #[trigger] self.covered(fs,p,k,j) by {
+                if j < n {
+                    assert(self.covered(fs,p,i,j));
+                    let a = choose |a:int| #[trigger] self.unique_source(fs,p,i,j,a);
+                    assert(self.contents(p,k)[j] == self.contents(p,i)[j]);
+                    assert(self.unique_source(fs,p,k,j,a));
+                } else {
+                    assert(self.writes_parts(fs,p,i) && j == n);
+                    assert(self.unique_source(fs,p,k,j,i));
+                }
+            }
+        }
+    }
+
+    /// The publication of read j is unique by trace position, even
+    /// if a later publication deliberately repeats the same handle.
+    pub closed spec fn publication_offset(self,fs:Seq<Function>,p:int,j:int) -> int {
+        let k = self.start.ready.len() as int;
+        choose |i:int| #[trigger] self.unique_source(fs,p,k,j,i)
+    }
+
+    pub open spec fn published_read(self,fs:Seq<Function>,p:int,j:int,i:int) -> bool {
+        let v = self.reads[j];
+        let s = v.scan.request.active.vm.stack;
+        &&& self.writes_parts(fs,p,i) && Self::index(self.publication(i)) == j
+        &&& v.request.points[0].active.slots[10].value == j
+        &&& s.len() >= 4 && s[s.len()-4].value == self.handles()[j]
+        &&& self.handles()[j] == self.publication(i).points[0].active.slots[14].value
+        &&& forall |h:int| #[trigger] self.writes_parts(fs,p,h)
+            && Self::index(self.publication(h)) == j ==> h == i
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_publication_coverage(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,
+        names:usize,id:usize,render:usize,launch:RowTrace,table:RowTrace,input:Seq<u8>,p:int)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            launch.main_ordered_steps(fs,bytes,main,names,table,self.start.points[0]),
+            token_bytes(&launch.points[0].heaps.last(),1,input), self.publications(fs,id,p),
+        ensures self.reads.len() == self.handles().len(),
+            forall |i:int| #[trigger] self.writes_parts(fs,p,i) ==> {
+                let j = Self::index(self.publication(i));
+                &&& 0 <= j < self.reads.len() && self.published_read(fs,p,j,i)
+            },
+            forall |j:int| 0 <= j < self.reads.len() ==>
+                self.published_read(fs,p,j,#[trigger] self.publication_offset(fs,p,j)),
+    {
+        self.ordered_publication_start(fs,bytes,main,names,id,render,launch,table,input,p);
+        let k = self.start.ready.len() as int;
+        self.ordered_publication_prefix(fs,bytes,main,names,id,render,p,k);
+        self.ordered_index_coverage(fs,bytes,main,names,id,render,launch,table,input);
+        reveal(OrderedParts::contents);
+        reveal(OrderedParts::writes_parts);
+        assert(self.start.points[k] == self.at(0));
+        assert(self.contents(p,k) == self.handles());
+        assert forall |j:int| 0 <= j < self.reads.len() implies
+            self.published_read(fs,p,j,#[trigger] self.publication_offset(fs,p,j)) by {
+            assert(self.covered(fs,p,k,j));
+            let i = choose |i:int| #[trigger] self.unique_source(fs,p,k,j,i);
+            assert(self.reads[j].request.points[0].active.slots[10].value == j);
+            assert(self.published_read(fs,p,j,i));
+        }
+        assert forall |i:int| #[trigger] self.writes_parts(fs,p,i) implies {
+            let j = Self::index(self.publication(i));
+            &&& 0 <= j < self.reads.len() && self.published_read(fs,p,j,i)
+        } by {
+            let j = Self::index(self.publication(i));
+            assert(0 <= j < self.reads.len());
+            let h = self.publication_offset(fs,p,j);
+            assert(self.published_read(fs,p,j,h));
+            assert(h == i);
+        }
+    }
+}
 
 /// PC244..249 take the table length from the VM heap. A true
 /// comparison executes Break at 250, a false one starts a request.

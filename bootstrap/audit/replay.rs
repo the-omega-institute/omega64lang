@@ -5006,6 +5006,38 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_parts_allocates_its_own_table() {
+        use omega64lang_core::{control::Local::{Get,Set},front_guard::check_ordered_render};
+        let run = |txt:&str| {
+            let fs = source::parse(txt.as_bytes()).unwrap();
+            let id = |s:&str| fs.iter().position(|f|txt[f.pos..].starts_with(s)).unwrap();
+            let ordered = id("fn ordered ");
+            let main = fs.len()-1;
+            let code = &fs[ordered].code;
+            let allowed = check_ordered_render(&fs,txt.as_bytes(),main,id("fn op_names "),ordered,id("fn render "));
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = txt.as_bytes();
+            vm.stats.host_mode = Some(2);
+            vm.stats.watch_parse = Some(id("fn parse "));
+            vm.allocate(b"0\n0 2").unwrap();
+            for _ in 2..=5 { vm.allocate(&[]).unwrap(); }
+            let err = vm.function(main,&mut [Word::default();64],ROOT_FRAME,&mut vec![]).unwrap_err();
+            (allowed,code[47].kind,code[48].kind,err)
+        };
+        let base = run(COMPILER);
+        let a = run(&COMPILER.replacen("buf >index buf >parts","buf >index index >parts",1));
+        let b = run(&COMPILER.replacen("buf >index buf >parts","buf >index buf >index",1));
+        assert!(base.3.ends_with("column proofs require the MM0 column genesis"));
+        assert!(a.3.ends_with("unknown operation on line 1"));
+        assert!(b.3.ends_with("invalid buffer handle 0"));
+        assert_eq!((base.1,base.2),(Kind::Op(12),Kind::Local(Set(23))));
+        assert_eq!((a.1,a.2),(Kind::Local(Get(7)),Kind::Local(Set(23))));
+        assert_eq!((b.1,b.2),(Kind::Op(12),Kind::Local(Set(7))));
+        assert_eq!((base.0,a.0,b.0),(true,false,false));
+    }
+
+    #[test]
     fn ordered_render_binds_part_source_and_arguments() {
         use omega64lang_core::front_guard::{check_ordered_render,check_render_rows};
         let run = |txt:&str| {
