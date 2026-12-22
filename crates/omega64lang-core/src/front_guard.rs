@@ -32719,7 +32719,6 @@ proof fn suffix_trial(a:u64,b:u64,k:u64,slot:u64)
 
 // Below the gap there is no outside column above low. A broken
 // run supplies 111 and an even b has already supplied 100.
-#[verifier::spinoff_prover]
 proof fn before_gap(p:u64,b:u64,slot:u64)
     requires b > 0,!reaches(p,b),tracked(slot),
     ensures slot == 12 && first_one(b) == 1 ==> !tail(p,b,slot),
@@ -32741,7 +32740,6 @@ proof fn before_gap(p:u64,b:u64,slot:u64)
 
 // With a reachable gap the first broken run witnesses 101. Otherwise
 // the first trial reaching the gap witnesses 100 and no borrow survives.
-#[verifier::spinoff_prover]
 proof fn at_gap(p:u64,b:u64,slot:u64)
     requires b > 0,reaches(p,b),tracked(slot),
     ensures solid(p,b) ==> tail(p,b,slot) == (slot == 12),
@@ -32856,7 +32854,6 @@ impl GeneralPrefix {
         }
     }
 
-    #[verifier::spinoff_prover]
     proof fn first_gap(self,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.code.steps(fs,id,125,144),
             self.code.at[125].active.vm.frame.pc == 125,self.code.at[125].active.slots.len() == 16,
@@ -32876,7 +32873,6 @@ impl GeneralPrefix {
         c.general_op(fs,id,130);
     }
 
-    #[verifier::spinoff_prover]
     proof fn test_run(self,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),self.code.steps(fs,id,125,144),
             self.code.at[131].active.vm.frame.pc == 131,self.code.at[131].active.slots.len() == 16,
@@ -33226,7 +33222,6 @@ proof fn same_last(p:u64,b:u64)
     if p >> 1 < p {same_last(p >> 1,b);}
 }
 
-#[verifier::spinoff_prover]
 proof fn last_answer(s:u64,p:u64,b:u64,x:u64,y:u64,slot:u64)
     requires 8 <= slot < 16,slot_set(s,13),only_last(s),
     ensures ({
@@ -33416,7 +33411,6 @@ spec fn done(s:u64,p:u64,b:u64,x:u64,y:u64,slot:u64) -> bool {
     slot_set(accum_bits(s,b,x,y),slot) || (tracked(slot) && tail(p,b,slot))
 }
 
-#[verifier::spinoff_prover]
 proof fn advance_one(s:u64,p:u64,b:u64,x:u64,y:u64,slot:u64)
     requires 8 <= slot < 16,slot_set(s,13),
     ensures done(s,p,b,x,y,slot) == done(s,p >> 1,b,x | kept(p,b),y,slot),
@@ -33430,7 +33424,6 @@ proof fn advance_one(s:u64,p:u64,b:u64,x:u64,y:u64,slot:u64)
         requires slot_set(s,13),8 <= slot < 16;
 }
 
-#[verifier::spinoff_prover]
 proof fn below(s:u64,p:u64,b:u64,x:u64,y:u64,slot:u64)
     requires 8 <= slot < 16,b > 0,p < first_one(b),slot_set(s,13),
         first_one(b) > 1 ==> slot_set(s,12),
@@ -33580,7 +33573,6 @@ spec fn updated(l:Seq<ReplayWord>,m:Seq<ReplayWord>,f:int) -> bool {
     }
 }
 
-#[verifier::spinoff_prover]
 proof fn advance_two(s:u64,p:u64,b:u64,x:u64,y:u64,slot:u64)
     requires 8 <= slot < 16,slot_set(s,13),
     ensures done(s,p,b,x,y,slot) == done(s,p >> 2,b,x | two(p,b),y,slot),
@@ -33632,7 +33624,6 @@ impl SumPart {
         self.execute(fs,id,p,HARD_GROUP@[p-208]);
     }
 
-    #[verifier::spinoff_prover]
     proof fn wide_half(self,fs:Seq<Function>,id:usize)
         requires checked(fs,id),self.steps(fs,id,224,228),
             self.at[224].active.vm.frame.pc == 224,self.at[224].active.slots.len() == 16,
@@ -33679,7 +33670,6 @@ impl SumPart {
         c.group_op(fs,id,241);
     }
 
-    #[verifier::spinoff_prover]
     proof fn wide_next(self,fs:Seq<Function>,id:usize)
         requires checked(fs,id),self.steps(fs,id,242,246),
             self.at[242].active.vm.frame.pc == 242,self.at[242].active.slots.len() == 16,
@@ -33697,7 +33687,6 @@ impl SumPart {
         c.group_op(fs,id,245);
     }
 
-    #[verifier::spinoff_prover]
     proof fn paired_copies(self,fs:Seq<Function>,id:usize)
         requires checked(fs,id),self.steps(fs,id,285,291),
             self.at[285].active.vm.frame.pc == 285,self.at[285].active.slots.len() == 16,
@@ -33742,7 +33731,6 @@ impl SumPart {
         c.group_op(fs,id,300);
     }
 
-    #[verifier::spinoff_prover]
     proof fn paired_next(self,fs:Seq<Function>,id:usize)
         requires checked(fs,id),self.steps(fs,id,301,305),
             self.at[301].active.vm.frame.pc == 301,self.at[301].active.slots.len() == 16,
@@ -33760,7 +33748,6 @@ impl SumPart {
         c.group_op(fs,id,304);
     }
 
-    #[verifier::spinoff_prover]
     proof fn narrow_copies(self,fs:Seq<Function>,id:usize)
         requires checked(fs,id),self.steps(fs,id,343,349),
             self.at[343].active.vm.frame.pc == 343,self.at[343].active.slots.len() == 16,
@@ -33805,7 +33792,6 @@ impl SumPart {
         c.group_op(fs,id,358);
     }
 
-    #[verifier::spinoff_prover]
     proof fn narrow_next(self,fs:Seq<Function>,id:usize)
         requires checked(fs,id),self.steps(fs,id,359,363),
             self.at[359].active.vm.frame.pc == 359,self.at[359].active.slots.len() == 16,
@@ -34022,7 +34008,6 @@ impl GeneralPrefix {
 
 impl SumPart {
 
-    #[verifier::spinoff_prover]
     proof fn setup_pair(self,fs:Seq<Function>,id:usize)
         requires checked(fs,id),self.steps(fs,id,272,278),
             self.at[272].active.vm.frame.pc == 272,self.at[272].active.slots.len() == 16,
@@ -34089,7 +34074,6 @@ impl SumPart {
         c.group_op(fs,id,335);
     }
 
-    #[verifier::spinoff_prover]
     proof fn fold_high(self,fs:Seq<Function>,id:usize)
         requires checked(fs,id),self.steps(fs,id,364,370),
             self.at[364].active.vm.frame.pc == 364,self.at[364].active.slots.len() == 16,
@@ -36265,7 +36249,6 @@ proof fn near_column(p:u64,b:u64)
             );
 }
 
-#[verifier::spinoff_prover]
 proof fn near_exact(p:u64,b:u64)
     ensures near_found(p,b,6) ==> last_tail(p,b),
         last_tail(p,b) ==> near_found(p,b,6) || near_edges(p,7) != 0,
@@ -36315,7 +36298,6 @@ spec fn near_layout(a:int,d:u64) -> bool {
     &&& k[a+21] == Return
 }
 
-#[verifier::spinoff_prover]
 proof fn near_layout_exact(d:u64)
     requires 1 <= d <= 6,
     ensures near_layout(near_pc(d),d),
@@ -36471,7 +36453,6 @@ proof fn gap_shift(m:u64,i:u64)
     }
 }
 
-#[verifier::spinoff_prover]
 proof fn gap_remove(c:u64,m:u64,i:u64,r:u64)
     requires i < 64,first_one(c) == 1u64 << i,r == c & c.wrapping_sub(1),m & 1 == 1,
     ensures gap_found(c,m) == (r & (m << i) != 0 || gap_found(r,m)),
@@ -36571,7 +36552,6 @@ spec fn gap_scan(b:u64,e:u64,t:u64) -> bool
         || gap_scan(b,next,t ^ s))
 }
 
-#[verifier::spinoff_prover]
 proof fn gap_multiplier(m:u64,s:u64)
     requires 0 < s <= m,first_one(s) == s,m & m.wrapping_add(1) == 0,
     ensures m / s != 0,(m / s) & (m / s).wrapping_add(1) == 0,
@@ -36628,7 +36608,6 @@ spec fn run_borrow(b:u64,x:u64,y:u64) -> bool {
 
 // A borrow from below the run must have passed the highest one
 // of r. In that case there was already a hit at or below that one.
-#[verifier::spinoff_prover]
 proof fn run_trial(p:u64,r:u64,b:u64,x:u64,y:u64)
     requires run_top(p,r,x,y),
     ensures last_hit(p,b) == (last_hit(r,b) || run_borrow(b,x,y)),
@@ -36778,7 +36757,6 @@ proof fn run_coverage(p:u64,r:u64,b:u64,x:u64,y:u64,l:u64)
 }
 
 // Stripping the top bit only discards witnesses of the short checks.
-#[verifier::spinoff_prover]
 proof fn run_lower(p:u64,r:u64,x:u64,b:u64,d:u64)
     requires d <= 7,x > 0,first_one(x) == x,r == p & x.wrapping_sub(1),
     ensures near_edges(r,d) == near_edges(p,d) & x.wrapping_sub(1),
@@ -36807,7 +36785,6 @@ spec fn run_edges(p:u64) -> u64 {
 
 // Keep the start bits only through the highest endpoint. No bit
 // beyond it can begin a closed run. The open tail is handled outside.
-#[verifier::spinoff_prover]
 proof fn run_masks(p:u64,r:u64,x:u64,y:u64)
     requires run_top(p,r,x,y),
     ensures near_edges(p,7) == (near_edges(r,7) | (if x >> 7 >= y {x} else {0u64})),
@@ -36846,7 +36823,6 @@ proof fn run_high_bit(p:u64) -> (x:u64)
     }
 }
 
-#[verifier::spinoff_prover]
 proof fn run_append(b:u64,x:u64,y:u64,e:u64,t:u64)
     requires first_one(x) == x,first_one(y) == y,0 < y <= x,
         sparse_mask(x) & e == 0,sparse_mask(x) & t == 0,
