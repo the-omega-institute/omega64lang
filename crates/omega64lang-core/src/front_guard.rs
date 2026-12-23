@@ -22088,6 +22088,21 @@ impl RowTrace {
         &&& self.points.len() == self.ready.len()+1
         &&& forall |j:int| 0 <= j < self.ready.len() ==> #[trigger] self.edge(fs,bytes,j)
     }
+
+    // Only the original caller depth marks a visit boundary. A nested
+    // call may run the same program counter at a different depth.
+    spec fn first_counter(self) -> bool {
+        forall |j:int| 0 <= j < self.ready.len() ==> {
+            let a = #[trigger] self.points[j];
+            a.callers.len() == self.points[0].callers.len() ==> a.active.vm.frame.pc != 272
+        }
+    }
+
+    spec fn visit_slots(self,fs:Seq<Function>) -> bool {
+        let d = self.points[0].callers.len();
+        &&& self.live_slot(fs,0,self.ready.len() as int,d,10)
+        &&& self.live_slot(fs,0,self.ready.len() as int,d,23)
+    }
 }
 
 impl OrderedParts {
@@ -22100,7 +22115,7 @@ impl OrderedParts {
         self.at(0).heaps.last().words()[self.table() as int]@
     }
 
-    spec fn recorded_visit(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,i:int) -> bool {
+    spec fn visit_edges(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,i:int) -> bool {
         let v = self.reads[i];
         let u = v.body;
         let d = v.scan.request.callers.len();
@@ -22110,15 +22125,15 @@ impl OrderedParts {
         &&& u.ordered_edges(fs,bytes) && u.ready.len() >= 4
         &&& u.points[0] == v.scan.request && u.points[1] == v.scan.render
         &&& u.points[3] == v.scan.caller && u.points[4] == v.scan.entry
-        &&& u.live_slot(fs,0,u.ready.len() as int,d,10) && u.live_slot(fs,0,u.ready.len() as int,d,23)
         &&& u.points.last().callers.len() == d && u.points.last().active.vm.frame.pc == 272
         &&& u.points.last().active.vm.frame.base == u.points.last().active.vm.stack.len()
         &&& v.back.steps(fs,id,u.points.last(),self.at(i+1))
     }
 
     pub closed spec fn visit(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,i:int) -> bool {
-        self.recorded_visit(fs,bytes,id,i)
-            && self.reads[i].body.kept_path(fs,bytes,self.table(),self.table() as nat+1)
+        &&& self.visit_edges(fs,bytes,id,i)
+        &&& self.reads[i].body.visit_slots(fs)
+        &&& self.reads[i].body.kept_path(fs,bytes,self.table(),self.table() as nat+1)
     }
 
     // The request, the two local loads and the following call are
@@ -22145,8 +22160,7 @@ impl OrderedParts {
         assert(p[3].call(fs,p[4]));
     }
 
-    /// The visit boundaries and edges do not constrain write destinations.
-    pub closed spec fn recorded(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+    spec fn boundaries(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
         let r = self.start;
         let d = r.points[0].callers.len();
         &&& r.ordered_edges(fs,bytes)
@@ -22154,8 +22168,21 @@ impl OrderedParts {
         &&& r.points.last() == self.at(0) && self.at(0).callers.len() == d
         &&& self.at(0).active.vm.frame.pc == 244
         &&& self.at(0).active.vm.stack.len() == self.at(0).active.vm.frame.base
-        &&& forall |i:int| 0 <= i < self.reads.len() ==> #[trigger] self.recorded_visit(fs,bytes,id,i)
+        &&& forall |i:int| 0 <= i < self.reads.len() ==> #[trigger] self.visit_edges(fs,bytes,id,i)
         &&& self.stop.ordered_index_test(fs,id,self.exit) && self.exit.active.vm.frame.pc == 277
+    }
+
+    /// A segment stops on the first return to the counter at PC272.
+    pub closed spec fn segmented(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+        &&& self.boundaries(fs,bytes,id)
+        &&& forall |i:int| 0 <= i < self.reads.len() ==> (#[trigger] self.reads[i]).body.first_counter()
+    }
+
+    /// Existing records can instead identify the visit by the lifetimes
+    /// of the index and table slots in the ordered frame.
+    pub closed spec fn recorded(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+        &&& self.boundaries(fs,bytes,id)
+        &&& forall |i:int| 0 <= i < self.reads.len() ==> (#[trigger] self.reads[i]).body.visit_slots(fs)
     }
 
     /// Without the full publication code, the independent index proof
@@ -22180,7 +22207,7 @@ impl OrderedParts {
     #[verifier::spinoff_prover]
     proof fn ordered_index_start(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         id:usize,render:usize,launch:RowTrace,table:RowTrace,input:Seq<u8>)
-        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.boundaries(fs,bytes,id),
             launch.main_ordered_steps(fs,bytes,main,names,table,self.start.points[0]),
             token_bytes(&launch.points[0].heaps.last(),1,input),
         ensures self.position(id,0), self.start.kept_path(fs,bytes,0,1),
@@ -22198,7 +22225,7 @@ impl OrderedParts {
         if self.reads.len() == 0 {
             self.stop.ordered_index_branch(fs,bytes,main,names,id,render,self.exit);
         } else {
-            assert(self.recorded_visit(fs,bytes,id,0));
+            assert(self.visit_edges(fs,bytes,id,0));
             let v = self.reads[0];
             v.test.ordered_index_branch(fs,bytes,main,names,id,render,v.request.points[0]);
         }
@@ -27824,7 +27851,7 @@ impl OrderedParts {
     #[verifier::spinoff_prover]
     proof fn ordered_unread_request(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         id:usize,render:usize,i:nat)
-        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.boundaries(fs,bytes,id),
             i < self.reads.len(), self.position(id,i),
         ensures i < self.handles().len(), ({
             let v = self.reads[i as int];
@@ -27843,7 +27870,7 @@ impl OrderedParts {
     {
         let v = self.reads[i as int];
         let a = v.request.points[0];
-        assert(self.recorded_visit(fs,bytes,id,i as int));
+        assert(self.visit_edges(fs,bytes,id,i as int));
         assert(self.at(i as int) == v.test.points[0]);
         v.test.ordered_index_branch(fs,bytes,main,names,id,render,a);
         v.request.ordered_part_request(fs,bytes,main,names,id,render,v.scan);
@@ -27971,7 +27998,8 @@ impl OrderedScan {
         id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList,
         out:OrderedParts,parse:usize,parent:usize,pc:int)
         requires self.from_input(fs,bytes,main,names,id,render,s,start,dict,r,list),
-            out.recorded(fs,bytes,id), out.start.points[0] == self.heads[0].at[0],
+            out.segmented(fs,bytes,id) || out.recorded(fs,bytes,id),
+            out.start.points[0] == self.heads[0].at[0],
             out.start.points.last() == self.after(self.parts.len()),
             render_rows(fs,parse,render,parent,pc), valid_program(fs,PRIMITIVES@),
             render_writes(fs,render), fs[render as int].code@.len() <= usize::MAX,
@@ -28888,12 +28916,17 @@ impl RowTrace {
             forall |j:int| i <= j <= i+4 ==> (#[trigger] self.points[j]).callers.len()
                 == self.points[0].callers.len(),
         ensures forall |j:int| i <= j < self.ready.len() ==> !(#[trigger] self.publish_waiting(j)),
+            forall |j:int| i+5 <= j < i+21 ==> (#[trigger] self.points[j]).callers.len()
+                > self.points[0].callers.len(),
     {
         let p = self.points;
         self.table_prefix(fs,bytes,t,t as nat+1,(i+5) as nat);
+        assert forall |j:int| i+5 <= j < i+21 implies
+            (#[trigger] p[j]).callers == p[i+5].callers by {
+            self.publish_pc(fs,bytes,t,i+5,j-(i+5));
+        }
         assert forall |j:int| i <= j < self.ready.len() implies !(#[trigger] self.publish_waiting(j)) by {
             if i+5 <= j < i+21 {
-                self.publish_pc(fs,bytes,t,i+5,j-(i+5));
                 assert(p[j].callers[p[0].callers.len() as int] == p[i+4].active);
             }
         }
@@ -29083,8 +29116,8 @@ impl RowTrace {
             self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
             self.points.last().callers.len() == self.points[0].callers.len(),
             self.points.last().active.vm.frame.pc == 272,
-            self.live_slot(fs,0,self.ready.len() as int,self.points[0].callers.len(),10),
-        ensures self.publish_returned(),
+            self.first_counter() || self.live_slot(fs,0,self.ready.len() as int,self.points[0].callers.len(),10),
+        ensures self.publish_returned(), self.visit_slots(fs),
     {
         let p = self.points;
         assert(self.edge(fs,bytes,0));
@@ -29099,11 +29132,39 @@ impl RowTrace {
         assert(p[r+4].call(fs,p[r+5]));
         self.publish_finish(fs,bytes,t,r+5);
         self.publish_next(fs,bytes,t,r+21);
-        self.publish_counter(fs,bytes,t,r+22);
+        if self.first_counter() {
+            assert(p[r+22].active.vm.frame.pc == 272);
+            assert(r+22 == self.ready.len());
+        } else {
+            self.publish_counter(fs,bytes,t,r+22);
+        }
         assert forall |j:int| r <= j <= r+4 implies (#[trigger] p[j]).callers.len() == p[0].callers.len() by {
             if j == r || j == r+1 || j == r+2 || j == r+3 {}
         }
         self.scope_suffix(fs,bytes,t,r);
+        // Only the outer instructions at 265 through 271 execute in
+        // this frame. Both suspensions may write their own local slots.
+        let d = p[0].callers.len();
+        assert forall |j:int| 0 <= j < self.ready.len() implies {
+            let a = #[trigger] p[j];
+            &&& d <= a.callers.len()
+            &&& a.callers.len() == d ==> {
+                &&& !matches!(a.active.kind(fs),Kind::Local(Local::Set(_)))
+                &&& !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+            }
+        } by {
+            if j == 0 {
+                assert(p[j].active.kind(fs) == Kind::Call(render));
+            } else if j < r {
+                assert(self.publish_waiting(j));
+            } else if j < r+5 {
+                if j == r || j == r+1 || j == r+2 || j == r+3 {}
+            } else if j < r+21 {
+                assert(d < p[j].callers.len());
+            } else {
+                assert(p[j].active.kind(fs) == Kind::Op(22));
+            }
+        }
     }
 
     #[verifier::spinoff_prover]
@@ -51449,7 +51510,7 @@ impl OrderedParts {
     #[verifier::spinoff_prover]
     proof fn ordered_runtime_request(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         id:usize,render:usize,i:nat)
-        requires ordered_render_code(fs,bytes,main,names,id,render), self.recorded(fs,bytes,id),
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.boundaries(fs,bytes,id),
             i < self.reads.len(), self.position(id,i),
         ensures ({
             let q = self.reads[i as int].scan.request;
@@ -51460,7 +51521,7 @@ impl OrderedParts {
     {
         let v = self.reads[i as int];
         let p = v.request.points;
-        assert(self.recorded_visit(fs,bytes,id,i as int));
+        assert(self.visit_edges(fs,bytes,id,i as int));
         assert(self.at(i as int) == v.test.points[0]);
         v.test.ordered_index_branch(fs,bytes,main,names,id,render,p[0]);
         v.request.ordered_part_request(fs,bytes,main,names,id,render,v.scan);
@@ -51480,7 +51541,8 @@ impl OrderedParts {
         id:usize,render:usize,m:Seq<RenderMask>,i:nat)
         requires ordered_publication_code(fs,bytes,main,names,id,render),
             valid_program(fs,PRIMITIVES@), render_writes(fs,render), render_masks(fs,m,render),
-            self.recorded(fs,bytes,id), i < self.reads.len(), self.position(id,i),
+            self.segmented(fs,bytes,id) || self.recorded(fs,bytes,id),
+            i < self.reads.len(), self.position(id,i),
             self.at(i as int).active.slots[2].value < self.table(), 5 < self.table(),
             self.at(0).heaps.last().words().len() <= self.at(i as int).heaps.last().words().len(),
             forall |j:int| 0 <= j < self.handles().len() ==>
@@ -51499,7 +51561,7 @@ impl OrderedParts {
         let v = self.reads[i as int];
         let end = self.at(0).heaps.last().words().len();
         let src = self.handles()[i as int];
-        assert(self.recorded_visit(fs,bytes,id,i as int));
+        assert(self.visit_edges(fs,bytes,id,i as int));
         assert(self.table() < src < end);
         crate::buffer_rules::replay_limits();
         v.body.ordered_table_body(fs,bytes,main,names,id,render,m,self.table(),src,end);
@@ -51515,7 +51577,7 @@ impl OrderedParts {
         id:usize,render:usize,m:Seq<RenderMask>,k:nat)
         requires ordered_publication_code(fs,bytes,main,names,id,render),
             valid_program(fs,PRIMITIVES@), render_writes(fs,render), render_masks(fs,m,render),
-            self.recorded(fs,bytes,id), self.position(id,0),
+            self.segmented(fs,bytes,id) || self.recorded(fs,bytes,id), self.position(id,0),
             self.at(0).active.slots[2].value < self.table(), 5 < self.table(),
             forall |j:int| 0 <= j < self.handles().len() ==>
                 self.table() < (#[trigger] self.handles()[j]) < self.at(0).heaps.last().words().len(),
@@ -51532,6 +51594,7 @@ impl OrderedParts {
     {
         hide(OrderedParts::visit);
         hide(OrderedParts::recorded);
+        hide(OrderedParts::segmented);
         hide(RowTrace::publish_helpers);
         hide(OrderedParts::position);
         hide(OrderedParts::at);
@@ -51561,7 +51624,8 @@ impl OrderedScan {
         id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList,
         out:OrderedParts,m:Seq<RenderMask>)
         requires self.from_input(fs,bytes,main,names,id,render,s,start,dict,r,list),
-            out.recorded(fs,bytes,id), out.start.points[0] == self.heads[0].at[0],
+            out.segmented(fs,bytes,id) || out.recorded(fs,bytes,id),
+            out.start.points[0] == self.heads[0].at[0],
             out.start.points.last() == self.after(self.parts.len()),
             valid_program(fs,PRIMITIVES@), render_writes(fs,render), render_masks(fs,m,render),
             ordered_publication_code(fs,bytes,main,names,id,render),
@@ -51584,6 +51648,10 @@ impl OrderedScan {
         out.ordered_index_start(fs,bytes,main,names,id,render,start,dict,s);
         out.start.ordered_runtime_saved(fs,bytes,main,names,id,render,0);
         out.ordered_table_prefix(fs,bytes,main,names,id,render,m,out.reads.len());
+        assert forall |i:int| 0 <= i < out.reads.len() implies
+            (#[trigger] out.reads[i]).body.visit_slots(fs) by {
+            assert(out.visit(fs,bytes,id,i));
+        }
     }
 }
 }
@@ -51827,7 +51895,7 @@ impl RowTrace {
         requires ordered_publication_code(fs,bytes,main,names,id,render),
             valid_program(fs,PRIMITIVES@), render_writes(fs,render), render_masks(fs,m,render),
             self.ordered_edges(fs,bytes), self.ready.len() > 0,
-            self.live_slot(fs,0,self.ready.len() as int,self.points[0].callers.len(),10),
+            self.first_counter() || self.live_slot(fs,0,self.ready.len() as int,self.points[0].callers.len(),10),
             self.points.last().callers.len() == self.points[0].callers.len(),
             self.points.last().active.vm.frame.pc == 272,
             ({
@@ -51840,7 +51908,8 @@ impl RowTrace {
                 &&& t < q.active.slots[21].value < q.heaps.last().words().len()
                 &&& q.active.vm.stack.last().value < t
             }),
-        ensures self.kept_path(fs,bytes,t,t as nat+1), self.publish_helpers(fs,render,src,end),
+        ensures self.visit_slots(fs), self.kept_path(fs,bytes,t,t as nat+1),
+            self.publish_helpers(fs,render,src,end),
     {
         self.ordered_table_zero(fs,bytes);
         self.publish_suffix(fs,bytes,main,names,id,render,0);

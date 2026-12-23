@@ -5806,27 +5806,31 @@ mod call_regressions {
 
     #[test]
     fn ordered_first_return_spans_the_whole_publication_before_counting() {
+        use omega64lang_core::control::Local;
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let ordered = front_id(&fs,"fn ordered ");
         let render = front_id(&fs,"fn render ");
         let publish = front_id(&fs,"fn publish ");
-        // Observe these three frames only. Delegate every other call to
+        let columns = front_id(&fs,"fn sel_column_proofs ");
+        // Observe these four frames only. Delegate every other call to
         // the replay VM. Its self-host file policy stays unchanged.
-        type Point = (usize,usize,usize,u64,usize); // function, depth, PC, slot 10, fuel
-        fn visit(vm:&mut Interpreter<'_>, ids:[usize;3], id:usize, mut frame:ReplayFrame,
-            slots:&mut [Word;64], stack:&mut Vec<Word>, points:&mut Vec<Point>) -> Result<()> {
+        type Point = (usize,usize,usize,u64,usize,u64); // function, depth, PC, index, fuel, table
+        fn visit(vm:&mut Interpreter<'_>, ids:[usize;4], id:usize, mut frame:ReplayFrame,
+            slots:&mut [Word;64], stack:&mut Vec<Word>, points:&mut Vec<Point>, parts:u64) -> Result<()> {
             let code = &vm.functions[id].code;
             loop {
                 let row = code[frame.pc];
                 assert!(stack_matches(stack.len()-frame.base,row.depth));
-                points.push((id,frame.depth,frame.pc,slots[10].value,vm.fuel));
-                if id == ids[0] && frame.pc == 276 { return Ok(()); }
+                points.push((id,frame.depth,frame.pc,
+                    if vm.functions[id].slots>10 {slots[10].value} else {0},vm.fuel,
+                    if vm.functions[id].slots>23 {slots[23].value} else {0}));
+                if id == ids[0] && frame.pc == 276 && slots[10].value == parts { return Ok(()); }
                 match row.kind {
                     Kind::Call(child) if ids.contains(&child) => {
                         let mut local = [Word::default();64];
                         let entry = enter_function(vm.functions,id,child,frame,stack,&mut local,&mut vm.fuel)
                             .unwrap().unwrap();
-                        visit(vm,ids,child,entry,&mut local,stack,points)?;
+                        visit(vm,ids,child,entry,&mut local,stack,points,parts)?;
                     }
                     Kind::Call(child) => vm.call(id,child,frame,stack,|e|e)?,
                     Kind::Op(24) => {
@@ -5840,8 +5844,8 @@ mod call_regressions {
                             }).unwrap();
                         let (name,data) = saved.unwrap();
                         let name = String::from_utf8(vm.bytes(name)?).unwrap();
-                        assert!(matches!(name.as_str(),"part0.rs" | "part0.nodes" | "part0.mm0" |
-                            "part0.mm1" | "part0.o64"));
+                        assert!((0..parts).any(|i| ["rs","nodes","mm0","mm1","o64"].iter()
+                            .any(|ext|name==format!("part{i}.{ext}"))));
                         assert!(vm.files.insert(name,vm.bytes(data)?).is_none());
                     }
                     k @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
@@ -5855,12 +5859,12 @@ mod call_regressions {
                 }
             }
         }
-        let run = |fuel| {
+        let run = |fuel,parts| {
             let mut vm = interpreter(&fs,TICK_LIMIT);
             vm.bytes = COMPILER.as_bytes();
             vm.stats.host_mode = Some(2);
             let mut slots = [Word::default();64];
-            slots[0] = vm.allocate(b"0\n0 1").unwrap();
+            slots[0] = vm.allocate(if parts==1 {b"0\n0 1"} else {b"128\n0 1"}).unwrap();
             // Render tests the length alone. This fixture is not an MM0 acceptance.
             vm.allocate(&[b' ';25993]).unwrap();
             for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
@@ -5870,14 +5874,15 @@ mod call_regressions {
             slots[2] = vm.allocate(&[]).unwrap();
             let mut points = vec![];
             vm.fuel = fuel;
-            let result = visit(&mut vm,[ordered,render,publish],ordered,ReplayFrame {depth:2,..ROOT_FRAME},
-                &mut slots,&mut stack,&mut points);
-            assert_eq!(vm.files["part0.o64"],b"hit 0 0 1\n");
-            assert_eq!(vm.files.len(),5);
+            let result = visit(&mut vm,[ordered,render,publish,columns],ordered,ReplayFrame {depth:2,..ROOT_FRAME},
+                &mut slots,&mut stack,&mut points,parts);
+            if parts==2 { assert!(vm.files["part0.o64"].starts_with(b"hit 128 0 1\n")); }
+            assert_eq!(vm.files[&format!("part{}.o64",parts-1)],b"hit 0 0 1\n");
+            assert_eq!(vm.files.len(),5*parts as usize);
             assert!(vm.bytes(slots[14].value).unwrap().is_empty());
             (points,result)
         };
-        let (points,result) = run(TICK_LIMIT);
+        let (points,result) = run(TICK_LIMIT,1);
         result.unwrap();
         let call = points.iter().position(|p| (p.0,p.2) == (ordered,265)).unwrap();
         let r = call+1+points[call+1..].iter().position(|p|p.1 == 2).unwrap();
@@ -5895,13 +5900,41 @@ mod call_regressions {
         // Stop before the writer's final push, before the caller's
         // drop, then exactly at the first counter load (PC272).
         for end in [r+19,r+21,r+22] {
-            let (short,error) = run(TICK_LIMIT-points[end].4);
+            let (short,error) = run(TICK_LIMIT-points[end].4,1);
             assert_eq!(error.unwrap_err(),"tick limit exceeded");
             assert_eq!(short.len(),end+1);
             let last = short.last().unwrap();
             assert_eq!(last.4,0);
             assert_eq!((last.0,last.1,last.2) == (ordered,2,272),end == r+22);
-            assert!(short.iter().zip(&points).all(|(a,b)|(a.0,a.1,a.2,a.3) == (b.0,b.1,b.2,b.3)));
+            assert!(short.iter().zip(&points).all(|(a,b)|(a.0,a.1,a.2,a.3,a.5) == (b.0,b.1,b.2,b.3,b.5)));
+        }
+        // A later PC272 at the same depth can still refer to the same table.
+        let (trace,done) = run(TICK_LIMIT,2);
+        done.unwrap();
+        let pcs = |pc| trace.iter().enumerate().filter_map(|(n,p)|
+            ((p.0,p.1,p.2)==(ordered,2,pc)).then_some(n)).collect::<Vec<_>>();
+        let (begin,end) = (pcs(265),pcs(272));
+        assert_eq!((begin.len(),end.len()),(2,2));
+        let table = trace[begin[0]].5;
+        assert!(table>5 && end[0]<begin[1]);
+        let first = |i:usize,j:usize| trace[i..j].iter().all(|p|(p.1,p.2)!=(2,272));
+        assert!(!first(begin[0],end[1]));
+        for i in 0..2 {
+            let (a,b) = (begin[i],end[i]);
+            assert!(a<b && first(a,b));
+            assert!(trace[a..b].iter().filter(|p|p.1==2).all(|p|
+                !matches!(fs[p.0].code[p.2].kind, Kind::Local(Local::Set(10|23))
+                    | Kind::Return | Kind::Finish)));
+            assert!(trace[a..=b].iter().all(|p|p.1>2 ||
+                (p.0,p.1,p.3,p.5)==(ordered,2,i as u64,table)));
+            assert!(trace[a..b].iter().any(|p| (p.0,p.1)==(render,3) &&
+                fs[render].code[p.2].kind == Kind::Local(Local::Set(10))));
+            assert!(trace[a..b].windows(2).any(|w| (w[0].0,w[0].1)==(columns,4) &&
+                fs[columns].code[w[0].2].kind == Kind::Local(Local::Set(23)) &&
+                w[1].0==columns && w[1].5>table));
+            assert_eq!((trace[b-22].0,trace[b-22].1,trace[b-22].2),(ordered,2,266));
+            assert_eq!((trace[b+3].2,trace[b+3].3,trace[b+3].5),(275,i as u64,table));
+            assert_eq!((trace[b+4].2,trace[b+4].3,trace[b+4].5),(276,i as u64+1,table));
         }
     }
 
