@@ -6088,7 +6088,7 @@ mod call_regressions {
 
     #[test]
     fn ordered_render_cannot_edit_the_next_input_after_parsing() {
-        use omega64lang_core::front_guard::RowEdit::Replace;
+        use omega64lang_core::front_guard::RowEdit::{Append,Replace};
         // Let ordered allocate its own part table. Observe the second
         // source even on failure, before its first parser invocation.
         let run = |text:&str, watch:Option<u64>| {
@@ -6111,11 +6111,12 @@ mod call_regressions {
             assert!(error.ends_with("column proofs require the MM0 column genesis"),"{error}");
             let parts = &vm.heap.buffers()[slots[23].value as usize];
             assert_eq!(parts.len(),3);
-            if let Some(handle) = watch { assert_eq!(handle,parts[1]); }
-            (parts[1]-parts[0],parts[1],vm.bytes(parts[1]).unwrap(),vm.stats.parse_edits)
+            if let Some(handle)=watch { assert!(handle==parts[1] || handle==slots[23].value); }
+            (parts[1]-parts[0],slots[23].value,parts.clone(),vm.bytes(parts[1]).unwrap(),vm.stats.parse_edits)
         };
-        let (gap,handle,next,_) = run(COMPILER,None);
-        let (_,_,_,original) = run(COMPILER,Some(handle));
+        let (gap,table,parts,next,_) = run(COMPILER,None);
+        let handle=parts[1];
+        let (_,_,_,_,original) = run(COMPILER,Some(handle));
         assert!(next.starts_with(b"hit 128 0 1\n"));
         assert!(crate::check_compiler_entry(COMPILER.as_bytes()).is_ok());
         let after = "src names parse >rows";
@@ -6127,13 +6128,32 @@ mod call_regressions {
             (format!("src {gap} plus >rust rust 6 57 put"),b'9'),
         ] {
             let changed = COMPILER.replacen(after,&format!("{after} {write}"),1);
-            let (actual_gap,_,bytes,edits) = run(&changed,Some(handle));
+            let (actual_gap,_,actual_parts,bytes,edits) = run(&changed,Some(handle));
+            assert_eq!(actual_parts,parts);
             // A same-value put is visible only in the successful write log.
             assert_eq!(edits.strip_prefix(original.as_slice()).unwrap(), &[Replace(6,digit as u64)]);
             let mut expected = next.clone();
             expected[6] = digit;
             assert_eq!(gap,actual_gap);
             assert_eq!(bytes,expected);
+            if crate::check_compiler_entry(changed.as_bytes()).is_ok() { accepted.push(write); }
+        }
+        // The table is allocated before any source. A same-value
+        // replacement preserves every handle but still counts as a write.
+        let offset=parts[0]-table;
+        let (_,seen,saved,_,log)=run(COMPILER,Some(table));
+        assert_eq!(seen,table);
+        assert_eq!(saved,parts);
+        assert_eq!(log,parts.iter().copied().map(Append).collect::<Vec<_>>());
+        for (word,expected) in [(format!("src {offset} minus 1 get"),parts[1]),("src".into(),parts[0])] {
+            let write=format!("src {offset} minus 1 {word} put");
+            let changed=COMPILER.replacen(after,&format!("{after} {write}"),1);
+            let (_,t,actual,_,edits)=run(&changed,Some(table));
+            assert_eq!(t,table);
+            let mut wanted=parts.clone();
+            wanted[1]=expected;
+            assert_eq!(actual,wanted);
+            assert_eq!(edits.strip_prefix(log.as_slice()).unwrap(),&[Replace(1,expected)]);
             if crate::check_compiler_entry(changed.as_bytes()).is_ok() { accepted.push(write); }
         }
         assert!(accepted.is_empty(),"unchecked writes {accepted:?}");
