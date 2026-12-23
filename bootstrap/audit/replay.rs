@@ -2969,7 +2969,12 @@ mod call_regressions {
                     sub.call(trial,child,ROOT_FRAME,&mut argv,|e|e).unwrap();
                     // Count the nested call including its argument charge.
                     ticks+=sub.stats.ticks+if count<4 {19} else {11};
-                    body_ticks+=sub.stats.ticks-fs[child].args;
+                    let body=sub.stats.ticks-fs[child].args;
+                    if count<4 && y<=4 {
+                        // Only the first pair can give the sparse branch a large dividend.
+                        assert!(body <= if pos==1 {2842} else {137},"{x}/{y} visit {pos}: {body}");
+                    }
+                    body_ticks+=body;
                     for k in 1..64 {
                         sel|=scalar_final(u>>k,v,true).1;
                     }
@@ -2984,6 +2989,14 @@ mod call_regressions {
                 let limit=10+(if count<4 {51} else {42})*count as usize;
                 assert!(ticks-scan_start <= limit+body_ticks,"prefix scan {x}/{y} at {ticks}");
                 ticks+=6;
+                // Exclude the caller's 14 ticks. The body excludes the four arguments.
+                match (x,y) {
+                    (4,2) => assert_eq!((pos,body_ticks,ticks),(1,137,459)),
+                    (9223372036854775812,3) => assert_eq!((pos,body_ticks,ticks),(1,2835,3157)),
+                    (5,3) => assert_eq!((count,pos,sel),(3,1,65280)),
+                    (7,4) => assert_eq!((count,pos,sel),(3,2,65280)),
+                    _ => {}
+                }
                 for budget in [ticks,ticks-1] {
                     let mut vm=interpreter(fs,budget);
                     let mut slots=[Word::default();64];
@@ -3016,10 +3029,13 @@ mod call_regressions {
             for y in 1..64 {
                 let (mut a,mut b,mut count)=(x,y,0);
                 while b!=0 { (a,b)=(b,a%b);count+=1; }
-                early+=usize::from(run(&fs,x,y,count));
+                let full=run(&fs,x,y,count);
+                if matches!((x,y),(4,2)|(5,3)|(7,4)) { assert!(!full); }
+                early+=usize::from(full);
             }
         }
         assert!(early>0 && early<64*63);
+        assert!(!run(&fs,(1<<63)+4,3,1));
         for (x,y,n) in [(203,895,6),(21,50,7),(u64::MAX,3,1),(0,1<<63,1)] {
             run(&fs,x,y,n);
         }
@@ -3339,6 +3355,7 @@ mod call_regressions {
             assert_eq!(used,exact,"{x}/{y} n={n}");
             // Long chains skip clock_trials. The 92-step pair in the loop below reaches the bound.
             if n >= 28 { assert!(used <= 6335,"rounds={n}, ticks={used}"); }
+            if n < 4 && y <= 4 { assert!(used <= 5814,"{x}/{y}: {used}"); }
             assert_eq!(goal,want(n as u64));
             assert_eq!(sound,proof);
             assert_eq!(nodes,node_text);
@@ -3355,7 +3372,8 @@ mod call_regressions {
             assert_eq!(check_full(x,y),n);
             if n < 92 { (x,y) = (y,x+y); }
         }
-        for (x,y) in [(0,1<<63),(1,u64::MAX),(203,895),(7,5),(3,5),(22,5),
+        for (x,y) in [(4,2),((1<<63)+4,3),(5,3),(7,4),(10,5),
+            (0,1<<63),(1,u64::MAX),(203,895),(7,5),(3,5),(22,5),
             (13835058055282163714,9223372036854775809)] { check_full(x,y); }
         for (a,b,n,why) in [(1,0,0,"zero divisor"),(1,1,2,"tick count")] {
             let (text,sound,_,_,result) = run(&fs,n,TICK_LIMIT,Some((a,b)));

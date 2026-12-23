@@ -33392,6 +33392,7 @@ impl ClockSelect {
             let y = l[1].value;
             let sel = increment_bits(clock_guards(x,y,self.trial_mask()),l[11].value);
             &&& self.trial_mask() == self.trial_mask() & 65280u64
+            &&& 1 <= l[11].value < 4 && 0 < y <= 4 ==> self.trial_cost() <= 2765+448*l[11].value
             &&& slot_set(self.trial_mask(),slot) == chain_seen(x,y,slot)
             &&& slot_set(sel,slot) == chain_seen(x,y,slot)
             &&& board_flags(sel)[slot as int] == if chain_seen(x,y,slot) {slot} else {40u64}
@@ -33409,6 +33410,9 @@ impl ClockSelect {
             let (p,t,s) = choose |p:TrialStart,t:FinalScan,s:ProperScan|
                 #[trigger] t.trial_path(fs,trial,neg,used,slots,hard,p,self,s);
             t.exact_slot(fs,clock,trial,guard,neg,used,slots,hard,p,self,s,slot);
+            if 1 <= l[11].value < 4 && 0 < y <= 4 {
+                t.small_clock_trial(fs,clock,trial,guard,neg,used,slots,hard,p,self,s);
+            }
         } else {
             saturated_trials(x,y,slot);
             full_slot(slot);
@@ -33416,6 +33420,23 @@ impl ClockSelect {
             assert(65280u64 & 65280u64 == 65280u64) by(bit_vector);
         }
         trial_key(x,y,self.trial_mask(),l[11].value,slot);
+    }
+
+    // Below three divisions the caller invokes up to two guard tests.
+    // At three it reads the divisor parity accumulated by the loop.
+    proof fn small_clock_ticks(self)
+        requires 1 <= self.start().active.slots[11].value < 4,
+            self.trial_cost() <= 2765+448*self.start().active.slots[11].value,
+        ensures ({
+            let m = self.start().active.slots[11].value;
+            445+52*m+self.trial_cost()+self.guard_cost()+increment_ticks(m)+1020 <= 5814
+        }),
+    {
+        if self.start().active.slots[11].value < 3 {
+            assert(self.guard_cost() <= 224);
+        } else {
+            assert(self.guard_cost() <= 30);
+        }
     }
 }
 
@@ -33467,6 +33488,8 @@ impl ColumnCall {
             let text = board_text(expected_clock_keys(l[0].value,l[1].value),21);
             &&& crate::native_k5::divisions(l[0].value,l[1].value) >= 28 ==>
                 caller.active.vm.fuel <= w.next.active.vm.fuel+6335
+            &&& 1 <= crate::native_k5::divisions(l[0].value,l[1].value) < 4 && 0 < l[1].value <= 4
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+5814
             &&& e.words()[dst]@ == h.words()[dst]@ + text
             &&& text.len() <= 624
             &&& e.used() <= h.used()+3824 && e.active() <= h.active()+3824
@@ -33523,6 +33546,8 @@ impl ColumnCall {
                 && q.entered.active.slots[1] == l[1] && q.entered.active.slots[2].value == m
             &&& m >= 28 ==> q.trial_mask() == 65280 && q.trial_cost() == 9
             &&& m >= 28 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+6335
+            &&& 1 <= m < 4 && 0 < y <= 4 && q.recorded(fs,trial,neg)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+5814
             &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> {
                 &&& board_flags(sel) == expected_clock_keys(x,y)
                 &&& e.words()[s]@ == h.words()[s]@ + cat_words(&z,l[5].value,expected_clock_keys(x,y),21)
@@ -33570,6 +33595,7 @@ impl ColumnCall {
             let y = l[1].value;
             let sel = increment_bits(clock_guards(x,y,q.trial_mask()),l[6].value);
             q.emitted_trial(fs,clock,trial,guard,neg,8);
+            if 1 <= l[6].value < 4 && 0 < y <= 4 { q.small_clock_ticks(); }
             assert forall |slot:u64| 8 <= slot < 16 implies {
                 let seen = chain_seen(x,y,slot);
                 &&& slot_set(q.trial_mask(),slot) == #[trigger] chain_seen(x,y,slot)
@@ -34710,6 +34736,82 @@ impl FinalScan {
                 exists |t:GeneralPrefix| #[trigger] t.steps(r,fs,hard,slots,neg)
             }
         }
+    }
+
+    // Only the first dividend may have a long sparse prefix. Each
+    // subsequent dividend is the previous divisor, at most four.
+    #[verifier::spinoff_prover]
+    proof fn small_clock_bodies(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
+        slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan,i:int)
+        requires self.trial_path(fs,id,neg,used,slots,hard,prefix,select,scan), !self.returns,
+            select.start().active.slots[11].value < 4, 0 <= i < scan.rounds.len(),
+            forall |j:int| 0 <= j < scan.rounds.len() ==>
+                #[trigger] scan.aligned(j,slots,hard,select.start().active.slots[11].value),
+            scan.visits[i].head.active.slots[1].value <= 4,
+            i > 0 ==> scan.visits[i].head.active.slots[0].value <= 4,
+        ensures scan.body_ticks(i) <= (if i == 0 {2842int-137} else {0int})
+            + 137*(scan.rounds.len()-i),
+        decreases scan.rounds.len()-i,
+    {
+        reveal(FinalScan::trial_path);
+        let count = select.start().active.slots[11].value;
+        let r = scan.rounds[i];
+        let l = scan.visits[i].head.active.slots;
+        let a = l[0].value;
+        let b = l[1].value;
+        assert(scan.aligned(i,slots,hard,count));
+        assert(r.steps(fs,id,slots,hard));
+        assert(r.entered.active.slots[2].value == b);
+        if b == 3 {
+            let trace = choose |t:SlotsThreeTrace| #[trigger] t.steps(r,fs,slots,neg);
+            r.three(fs,id,slots,hard,neg,trace,8);
+            if i > 0 {
+                assert(!slots_three_sparse(a >> 1)) by(bit_vector) requires a <= 4;
+            }
+        } else {
+            assert(b == b & 0u64.wrapping_sub(b)) by(bit_vector)
+                requires 0 < b <= 4, b != 3;
+            let trace = choose |t:SlotsPowerTrace| #[trigger] t.steps(r,fs,slots,neg);
+            r.power(fs,id,slots,hard,neg,trace,8);
+        }
+        // The 23 dispatch ticks already include the four arguments.
+        assert(r.cost() == 23 + r.entered.active.vm.fuel - r.exit.active.vm.fuel);
+        if i+1 < scan.rounds.len() {
+            let next = scan.visits[i+1].head.active.slots;
+            assert(next[0].value == b && next[1].value == a%b < b);
+            self.small_clock_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1);
+        } else {
+            assert(scan.body_ticks(i+1) == 0);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn small_clock_trial(self,fs:Seq<Function>,board:usize,id:usize,guard:usize,
+        neg:usize,used:usize,slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,
+        scan:ProperScan)
+        requires select_clock_code(fs,board,id,guard,neg), select.trial_steps(fs,board,id),
+            select.start().active.vm.frame.pc == 47, select.start().active.slots.len() == 15,
+            1 <= select.start().active.slots[11].value < 4,
+            0 < select.start().active.slots[1].value <= 4,
+            select.start().active.slots[11].value == crate::native_k5::divisions(
+                select.start().active.slots[0].value,select.start().active.slots[1].value),
+            self.trial_path(fs,id,neg,used,slots,hard,prefix,select,scan),
+        ensures select.trial_cost() <= 2765 + 448*select.start().active.slots[11].value,
+    {
+        reveal(FinalScan::trial_path);
+        self.composed(fs,board,id,guard,neg,used,slots,hard,prefix,select,scan);
+        let m = select.start().active.slots[11].value;
+        if !self.returns {
+            if scan.rounds.len() > 0 {
+                assert(scan.aligned(0,slots,hard,m));
+                self.small_clock_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0);
+            }
+            assert(scan.rounds.len() <= m);
+            assert(scan.body_ticks(0) <= 2842+137*(m-1));
+        }
+        // Call 14 + setup 20 + final loop check 10. The scans add at most
+        // 260*m and 16+51*m plus the child bodies.
+        assert(24+20+260*m+16+51*m+2842+137*(m-1) == 2765+448*m);
     }
 
     // The two long-chain presets use independently checked meter tables.
