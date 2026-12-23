@@ -2538,14 +2538,19 @@ mod call_regressions {
         }
     }
 
-    fn run_hard_slot(fs:&[Function],hard:usize,seed:u64,a:u64,b:u64) -> u64 {
+    fn measure_hard_slot(fs:&[Function],hard:usize,seed:u64,a:u64,b:u64) -> (u64,usize,usize) {
         let mut vm=interpreter(fs,29240);
         let mut slots=[Word::default();64];
         slots[..3].copy_from_slice(&[literal(seed),literal(a),literal(b)]);
         let mut stack=vec![literal(42)];
         vm.function(hard,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack).unwrap();
         assert_eq!((stack.len(),stack[0]),(2,literal(42)));
-        stack[1].value
+        let visits=vm.stats.loop_visits.get(&fs[hard].code[74].pos).copied().unwrap_or(0);
+        (stack[1].value,vm.stats.ticks,visits)
+    }
+
+    fn run_hard_slot(fs:&[Function],hard:usize,seed:u64,a:u64,b:u64) -> u64 {
+        measure_hard_slot(fs,hard,seed,a,b).0
     }
 
     fn run_last_slot(fs:&[Function],hard:usize,a:u64,b:u64) -> u64 {
@@ -2618,7 +2623,21 @@ mod call_regressions {
                     // It has already been recorded when clock_hard is called.
                     let seed=if a==1 {seed|scalar_final(a,b,false).1} else {seed};
                     let good=seed|flags;
-                    assert_eq!(run_hard_slot(&fs,hard,seed,a,b),good,"{seed:x} {a}/{b}");
+                    let (mask,ticks,visits)=measure_hard_slot(&fs,hard,seed,a,b);
+                    assert_eq!(mask,good,"{seed:x} {a}/{b}");
+                    // Direct clock_hard calls omit the caller's three argument ticks.
+                    if seed==0xdf00 {
+                        let shifts=a.ilog2().saturating_sub(b.ilog2()+1) as usize;
+                        assert!(visits<=1+shifts,"{a}/{b} visits={visits}");
+                        assert!(ticks<=248+58*shifts,"{a}/{b} mask={mask} ticks={ticks}");
+                        match (a,b) {
+                            (2,u64::MAX) => assert_eq!((mask,ticks,visits),(57088,88,0)),
+                            (4,1) => assert_eq!((mask,ticks,visits),(57088,271,2)),
+                            (9223372036854775808,1) => assert_eq!(visits,63),
+                            (19,7) => assert_eq!(mask,65280), // prefix 9 supplies 8192
+                            _ => {}
+                        }
+                    }
                     cases.push((seed,a,b,good));
                 }
             }
@@ -2950,6 +2969,7 @@ mod call_regressions {
             assert_eq!(vm.stats.ticks,ticks);
             assert_eq!((slots[0].value,slots[1].value,slots[2].value),(x,y,count));
             assert_eq!((slots[3].value,slots[4].value,slots[8].value),(a,b,sel));
+            if (x,y)==(19,7) { assert_eq!((count,b,sel),(4,0,57088)); }
             // Continue from the original three inputs and check both loop exits.
             if b==0 {
                 let (mut u,mut v,mut pos,mut visits)=(x,y,0,0);
@@ -3042,7 +3062,8 @@ mod call_regressions {
         assert!(!run(&fs,13835058055282163714,9223372036854775809,4));
         let (mut x,mut y)=(1,1);
         for count in 1..28 {
-            run(&fs,x,y,count);
+            let full=run(&fs,x,y,count);
+            if count>=22 {assert!(full,"first scan for {x}/{y}");}
             (x,y)=(y,x+y);
         }
         assert_eq!(paths,15,"both exit paths in both branches");
@@ -3296,6 +3317,7 @@ mod call_regressions {
         let clock = front_id(&fs,"fn clock_board ");
         let reader = front_id(&fs,"fn sum_digits ");
         let board = front_id(&fs,"fn div_board ");
+        let trial = front_id(&fs,"fn clock_trials ");
         let inc = front_id(&fs,"fn increments ");
         let checked = |fs:&[Function]| omega64lang_core::front_guard::check_clock_sum(fs,clock,reader,board)
             && omega64lang_core::front_guard::check_clock_increment(fs,clock,inc);
@@ -3339,7 +3361,17 @@ mod call_regressions {
                 slots[11] = literal(count);
                 vm.function(clock,&mut slots,ReplayFrame{pc:97,depth:2,base:1},&mut stack)
             };
-            if result.is_ok() { assert_eq!(stack,[literal(42),literal(0)]); }
+            if result.is_ok() {
+                assert_eq!(stack,[literal(42),literal(0)]);
+                if full.is_some() {
+                    let used=vm.stats.ticks-start;
+                    let visited=|pc:usize| vm.stats.loop_visits.contains_key(&fs[trial].code[pc].pos);
+                    // PC46 starts the first scan. PC132 starts the proper-prefix scan.
+                    assert_eq!(visited(46),count<28);
+                    if visited(46) && !visited(132) { assert!(used<=6400,"rounds={count}, ticks={used}"); }
+                    if (22..28).contains(&count) { assert!(used<=17100,"rounds={count}, ticks={used}"); }
+                }
+            }
             (vm.bytes(goal.value).unwrap(),vm.bytes(sound.value).unwrap(),vm.bytes(nodes.value).unwrap(),
                 vm.stats.ticks-start,result)
         };
@@ -3372,7 +3404,9 @@ mod call_regressions {
             assert_eq!(check_full(x,y),n);
             if n < 92 { (x,y) = (y,x+y); }
         }
-        for (x,y) in [(4,2),((1<<63)+4,3),(5,3),(7,4),(10,5),
+        assert_eq!(check_full(46368,28657),22);
+        assert_eq!(check_full(514229,317811),27);
+        for (x,y) in [(4,2),(19,7),((1<<63)+4,3),(5,3),(7,4),(10,5),
             (0,1<<63),(1,u64::MAX),(203,895),(7,5),(3,5),(22,5),
             (13835058055282163714,9223372036854775809)] { check_full(x,y); }
         for (a,b,n,why) in [(1,0,0,"zero divisor"),(1,1,2,"tick count")] {
@@ -3405,7 +3439,6 @@ mod call_regressions {
         }
         // A wrong trial slot can change just the proof, with the same
         // count, goal and remainder stream. Check the final table bytes.
-        let trial = front_id(&fs,"fn clock_trials ");
         let neg = front_id(&fs,"fn not ");
         let guard = front_id(&fs,"fn guard_set ");
         let x = 13835058055282163714u64;
