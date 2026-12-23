@@ -6161,6 +6161,65 @@ mod call_regressions {
         }
     }
 
+    #[test]
+    fn render_argument_call_selects_the_current_name_and_advances_one_row() {
+        let src = b"plus 0 0 0\nplus $0 0 0\ntimes $0 0 0\n";
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let op_names = front_id(&fs, "fn op_names ");
+        let parse = front_id(&fs, "fn parse ");
+        // The last two rows have equal operands and results, but distinct names.
+        for (i, op, name, line) in [
+            (1, 22, "plus", "old:let v1=m_row(\"plus\",1,22,v0,0u64,0u64);\n"),
+            (2, 23, "times", "old:let v2=m_row(\"times\",2,23,v0,0u64,0u64);\n"),
+        ] {
+            // Start at PC39. Stop just before the call, after it returns,
+            // or on the next loop test. Neither End nor a failed tick costs fuel.
+            let setup = 7 + 17 + 5; // index, two lookups, arguments
+            for (pc, ticks) in [(56, setup), (57, setup+297), (31, setup+297+2+7)] {
+                let mut vm = interpreter(&fs, TICK_LIMIT);
+                vm.bytes = COMPILER.as_bytes();
+                let mut stack = vec![vm.allocate(src).unwrap()];
+                vm.call(fs.len()-1, op_names, ROOT_FRAME, &mut stack, |e| e).unwrap();
+                let names = stack[1];
+                vm.call(render, parse, ROOT_FRAME, &mut stack, |e| e).unwrap();
+                let rows = stack.pop().unwrap();
+                let prior = vm.heap.buffers().to_vec();
+                assert!(bound_parse(src, &prior[rows.value as usize]));
+                let dst = vm.allocate(b"old:").unwrap();
+                let mut slots = [Word::default(); 64];
+                slots[2] = names;
+                slots[4] = rows;
+                slots[6] = dst;
+                slots[9] = literal(11*i);
+                let saved = Word { value: 7, origin: Some((1, 0)) };
+                stack.push(saved);
+                let start = vm.stats.ticks;
+                vm.fuel = ticks;
+                let frame = ReplayFrame { pc: 39, base: 1, depth: 2 };
+                let err = vm.function(render, &mut slots, frame, &mut stack).unwrap_err();
+                let why = if pc == 56 { "tick limit exceeded while entering function" }
+                          else { "tick limit exceeded" };
+                assert_eq!(err, format!("fn {render}, source byte {}: {why}", fs[render].code[pc].pos));
+                assert_eq!((vm.stats.ticks-start, vm.fuel), (ticks, 0));
+                assert_eq!((slots[2], slots[4], slots[6]), (names, rows, dst));
+                assert_eq!((slots[10].value, slots[10].origin.is_some()), (i, true));
+                assert_eq!(slots[11], literal(names.value+op));
+                assert_eq!(vm.bytes(slots[11].value).unwrap(), name.as_bytes());
+                assert_eq!((slots[9].value, slots[9].origin.is_some()),
+                    if pc == 31 { (11*i+11, true) } else { (11*i, false) });
+                match pc {
+                    56 => assert_eq!(stack, [saved, dst, slots[10], slots[11], rows, literal(11*i)]),
+                    57 => assert_eq!(stack, [saved, literal(0)]),
+                    31 => assert_eq!(stack, [saved]),
+                    _ => unreachable!(),
+                }
+                assert_eq!(vm.heap.buffers()[..prior.len()], prior);
+                assert_eq!(vm.bytes(dst.value).unwrap(), if pc == 56 { b"old:" } else { line.as_bytes() });
+            }
+        }
+    }
+
     fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
         let fs = source::parse(code.as_bytes()).unwrap();
         let id = |name: &str| fs.iter().position(|f| code[f.pos..].starts_with(name)).unwrap();
@@ -6281,6 +6340,17 @@ mod call_regressions {
         let line = 1 + rust[..at].iter().filter(|&&b| b == b'\n').count();
         assert_eq!(err, format!("business Rust row 4: line {line}, byte {at}: expected 0x30, got 0x31"));
         println!("{err}");
+        // Reading row zero's opcode works for all four plus rows. Only
+        // the first crt row reveals the stale name in the generated Rust.
+        let stale = COMPILER.replacen(">i names rows at get", ">i names rows 0 get", 1);
+        let (bad, same_nodes, same_rows) = saved_render(&stale, src.as_bytes());
+        assert_eq!((&nodes, &rows), (&same_nodes, &same_rows));
+        let err = check(&src, &bad).unwrap_err();
+        let at = rust.iter().zip(&bad).position(|(a, b)| a != b).unwrap();
+        assert_eq!(err, format!("business Rust row 4: line {line}, byte {at}: expected 0x63, got 0x70"));
+        println!("{err}");
+        assert_eq!(crate::check_compiler_entry(stale.as_bytes()).unwrap_err(),
+            "compiler source: invalid main or ordered render arguments");
     }
 
     #[test]
@@ -6289,6 +6359,31 @@ mod call_regressions {
         let mut mismatches = Vec::new();
         for (from, to) in [
             ("rust i name rows at rust_row", "0 drop rust i name rows at rust_row"),
+            // render PCs 39..50 compute the row number and select the opcode's name.
+            ("at 11 div >i", "i 11 div >i"),
+            ("at 11 div >i", "at 12 div >i"),
+            ("at 11 div >i", "at 11 rem >i"),
+            ("at 11 div >i", "at 11 div >at"),
+            (">i names rows at get", ">i rows rows at get"),
+            (">i names rows at get", ">i names names at get"),
+            (">i names rows at get", ">i names rows at plus"),
+            ("1 minus get >name", "0 minus get >name"),
+            ("1 minus get >name", "1 plus get >name"),
+            ("1 minus get >name", "1 minus plus >name"),
+            ("1 minus get >name", "1 minus get >i"),
+            // PCs 51..55 push the five arguments for the call at PC56.
+            ("rust i name rows at rust_row", "1 i name rows at rust_row"),
+            ("rust i name rows at rust_row", "rust 0 name rows at rust_row"),
+            ("rust i name rows at rust_row", "rust i names rows at rust_row"),
+            ("rust i name rows at rust_row", "rust i name names at rust_row"),
+            ("rust i name rows at rust_row", "rust i name rows i rust_row"),
+            // PCs 57..62 discard the result and step to the next row.
+            ("rust_row drop at", "rust_row >at at"),
+            ("rust_row drop at", "rust_row drop i"),
+            ("rust_row drop at 11", "rust_row drop at 12"),
+            ("rust_row drop at 11 plus", "rust_row drop at 11 minus"),
+            ("rust_row drop at 11 plus >at", "rust_row drop at 11 plus >i"),
+            ("rust_row drop at 11 plus >at", "rust_row drop at 11 plus >at break"),
             ("rust refs k rows", "0 drop rust refs k rows"),
             ("rows at rust_row drop", "rows at sel_tag drop"),
             ("get argument drop", "get number drop"),

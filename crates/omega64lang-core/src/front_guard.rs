@@ -21471,6 +21471,16 @@ const RUST_ROW_ARGS: [Kind;13] = {
      L(Get(3)),L(Get(4)),L(Push(2)),Op(0),L(Get(6)),Op(0),Op(14)]
 };
 
+// render computes i = at / 11 and name = names[rows[at] - 1], then
+// pushes rust, i, name, rows and at for the call at PC 56.
+const RENDER_ROW_ARGS: [Kind;17] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Push,Set};
+    [L(Get(9)),L(Push(11)),Op(3),L(Set(10)),
+     L(Get(2)),L(Get(4)),L(Get(9)),Op(14),L(Push(1)),Op(1),Op(14),L(Set(11)),
+     L(Get(6)),L(Get(10)),L(Get(11)),L(Get(4)),L(Get(9))]
+};
+
 #[cfg(verus_keep_ghost)]
 verus! {
 pub closed spec fn rust_operand_code(fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
@@ -21503,10 +21513,18 @@ pub closed spec fn rust_row_text_code(fs:Seq<Function>,bytes:Seq<u8>,row:usize) 
     &&& c[63].kind == Kind::Local(Local::Push(0)) && c[64].kind == Kind::Finish
 }
 
+pub closed spec fn render_row_args_code(fs:Seq<Function>,render:usize) -> bool {
+    let c = fs[render as int].code@;
+    &&& render < fs.len() && 62 < c.len() <= usize::MAX
+    &&& forall |p:int| 39 <= p < 56 ==> (#[trigger] c[p]).kind == RENDER_ROW_ARGS@[p-39]
+    &&& c[57].kind == Kind::Op(22) && counter(c,58,9,11)
+    &&& c[62].kind == Kind::End(Some(31))
+}
+
 pub closed spec fn render_rust_operand_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
     let row = called_at(fs,render,56);
     let id = called_at(fs,row,52);
-    &&& render < fs.len() && 56 < fs[render as int].code@.len()
+    &&& render_row_args_code(fs,render)
     &&& fs[render as int].code@[56].kind == Kind::Call(row) && row < render
     &&& rust_row_load_code(fs,row)
     &&& rust_row_text_code(fs,bytes,row)
@@ -21590,13 +21608,37 @@ fn check_rust_row_text(fs:&[Function],bytes:&[u8],row:usize) -> bool {
         && matches!(c[63].kind,Kind::Local(Local::Push(0))) && matches!(c[64].kind,Kind::Finish)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> render_row_args_code(fs@,render),
+))]
+fn check_render_row_args(fs:&[Function],render:usize) -> bool {
+    use Local::{Get,Push,Set};
+    if render >= fs.len() { return false; }
+    let c = &fs[render].code;
+    if c.len() <= 62 { return false; }
+    let mut p = 39usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 39 <= p <= 56, c.len() > 62,
+            forall |j:int| 39 <= j < p ==> (#[trigger] c@[j]).kind == RENDER_ROW_ARGS@[j-39],
+        decreases 56-p,
+    ))]
+    while p < 56 {
+        if !same_div_op(c[p].kind,RENDER_ROW_ARGS[p-39]) { return false; }
+        p += 1;
+    }
+    matches!(c[57].kind,Kind::Op(22))
+        && matches!(c[58].kind,Kind::Local(Get(9))) && matches!(c[59].kind,Kind::Local(Push(11)))
+        && matches!(c[60].kind,Kind::Op(0)) && matches!(c[61].kind,Kind::Local(Set(9)))
+        && matches!(c[62].kind,Kind::End(Some(31)))
+}
+
 // Both main and ordered call this render. Follow its actual call into
 // rust_row and then argument, even when other helpers have the same arity.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> render_rust_operand_code(fs@,bytes@,render),
 ))]
 fn check_render_rust_operand(fs:&[Function],bytes:&[u8],render:usize) -> bool {
-    if render >= fs.len() || fs[render].code.len() <= 56 { return false; }
+    if !check_render_row_args(fs,render) { return false; }
     let Kind::Call(row) = fs[render].code[56].kind else { return false; };
     if row >= render || !check_rust_row_load(fs,row) || !check_rust_row_text(fs,bytes,row) {
         return false;
@@ -21849,7 +21891,8 @@ impl SumPart {
     // The row writer and column proof generator read the same table.
     proof fn rust_row_get(self,fs:Seq<Function>,row:usize,p:int,t:Seq<ReplayWord>,
         table:ReplayWord,index:ReplayWord)
-        requires rust_row_load_code(fs,row), p == 4 || p == 51,
+        requires row < fs.len(), 0 <= p < fs[row as int].code@.len(),
+            fs[row as int].code@[p].kind == Kind::Op(14),
             self.edge(fs,row,p), self.at[p].active.vm.frame.pc == p,
             self.at[p].heaps.len() > 0, self.at[p].active.vm.stack == t.push(table).push(index),
         ensures ({
@@ -21868,7 +21911,7 @@ impl SumPart {
             &&& b.active.vm.stack == t.push(arg(h.words()[tab]@[k]))
         }),
     {
-        self.rust_row_op(fs,row,p);
+        self.execute(fs,row,p,Kind::Op(14));
         let a = self.at[p];
         let b = self.at[p+1];
         assert(a.active.kind(fs) == Kind::Op(14));
@@ -22290,6 +22333,276 @@ impl RustRowLoop {
         let y = crate::business_render::operand_bytes(r.y);
         let z = crate::business_render::operand_bytes(r.z);
         assert(ext_equal(Self::fields(r,3),ascii_column(seq![44u8]+x+seq![44u8]+y+seq![44u8]+z)));
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The caller's persistent state at a row boundary. The output buffer
+/// is separate from the input table, name table and all 33 spellings.
+pub closed spec fn render_row_state(a:RowPoint,render:usize,p:int,source:Seq<u8>,
+    nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+    views:Seq<Layout>,i:int) -> bool {
+    let h = a.heaps.last();
+    let l = a.active.slots;
+    let n = l[2].value as int;
+    let tab = l[4].value as int;
+    let d = l[6].value as int;
+    &&& a.active.id == render && a.active.vm.frame.pc == p && l.len() == 12
+    &&& a.active.vm.stack.len() == a.active.vm.frame.base
+    &&& a.heaps.len() > 0 && op_names_table(h,n)
+    &&& 0 < tab < h.words().len() && 0 < d < h.words().len()
+    &&& d != tab && (d < n || d >= n+34)
+    &&& 0 <= i <= nodes.len() && l[9].value == 11*i
+    &&& crate::business_input::bound_rows(source,h.words()[tab]@,nodes,obs,views)
+}
+
+impl SumPart {
+    proof fn render_arg_op(self,fs:Seq<Function>,render:usize,p:int)
+        requires render_row_args_code(fs,render), 39 <= p < 56,
+            self.edge(fs,render,p), self.at[p].active.vm.frame.pc == p,
+        ensures self.executed(fs,render,p,RENDER_ROW_ARGS@[p-39]),
+    {
+        self.execute(fs,render,p,RENDER_ROW_ARGS@[p-39]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_arg_index(self,fs:Seq<Function>,render:usize,i:int)
+        requires render_row_args_code(fs,render), self.steps(fs,render,39,43), ({
+            let a = self.at[39];
+            &&& a.active.vm.frame.pc == 39 && a.active.slots.len() == 12
+            &&& a.active.slots[9].value == 11*i
+        }),
+        ensures ({
+            let a = self.at[39];
+            let b = self.at[43];
+            let j = b.active.slots[10];
+            &&& sum_frame(a,b,43,7) && b.heaps == a.heaps
+            &&& b.active.slots == a.active.slots.update(10,j) && j.value == i
+        }),
+    {
+        let v = self.at;
+        let s = v[39].active.vm.stack;
+        let l = v[39].active.slots;
+        self.render_arg_op(fs,render,39);
+        self.render_arg_op(fs,render,40);
+        self.render_arg_op(fs,render,41);
+        let x = v[41].active.vm.stack;
+        assert(x[x.len()-2] == l[9] && x.last() == arg(11));
+        assert(ext_equal(x.drop_last().drop_last(),s));
+        let y = v[42].active.vm.stack;
+        assert(y.last().value == l[9].value / 11);
+        assert((11*i) / 11 == i) by (nonlinear_arith);
+        assert(y.last().value == i);
+        self.render_arg_op(fs,render,42);
+        assert(ext_equal(v[43].active.vm.stack,s));
+    }
+
+    // The second read has to use a valid table index. Together with
+    // the wrapping subtraction this also rules out opcode zero.
+    #[verifier::spinoff_prover]
+    proof fn render_arg_name(self,fs:Seq<Function>,render:usize)
+        requires render_row_args_code(fs,render), self.steps(fs,render,43,51), ({
+            let a = self.at[43];
+            &&& a.active.vm.frame.pc == 43 && a.active.slots.len() == 12
+            &&& a.heaps.len() > 0 && op_names_table(a.heaps.last(),a.active.slots[2].value as int)
+        }),
+        ensures ({
+            let a = self.at[43];
+            let b = self.at[51];
+            let h = a.heaps.last();
+            let l = a.active.slots;
+            let n = l[2].value as int;
+            let op = h.words()[l[4].value as int]@[l[9].value as int];
+            let name = b.active.slots[11];
+            &&& sum_frame(a,b,51,17) && b.heaps == a.heaps.push(h).push(h)
+            &&& b.active.slots == l.update(11,name)
+            &&& 0 < op <= 33 && name.value == n+op
+            &&& token_bytes(&h,name.value,crate::business_verdict::names()[op-1])
+        }),
+    {
+        let v = self.at;
+        let l = v[43].active.slots;
+        let s = v[43].active.vm.stack;
+        let h = v[43].heaps.last();
+        let n = l[2].value as int;
+        let op = h.words()[l[4].value as int]@[l[9].value as int];
+        self.render_arg_op(fs,render,43);
+        self.render_arg_op(fs,render,44);
+        self.render_arg_op(fs,render,45);
+        self.rust_row_get(fs,render,46,s.push(l[2]),l[4],l[9]);
+        self.render_arg_op(fs,render,47);
+        self.render_arg_op(fs,render,48);
+        let x = v[48].active.vm.stack;
+        assert(x[x.len()-2].value == op && x.last().value == 1);
+        assert(ext_equal(x.drop_last().drop_last(),s.push(l[2])));
+        let ix = v[49].active.vm.stack.last();
+        self.rust_row_get(fs,render,49,s,l[2],ix);
+        assert(ix.value < 33);
+        assert(0 < op <= 33 && ix.value == op-1);
+        assert(h.words()[n]@[op-1] == n+op);
+        self.render_arg_op(fs,render,50);
+        assert(v[51].active.slots[11].value == n+op);
+        assert(ext_equal(v[51].active.vm.stack,s));
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl SumPart {
+    #[verifier::spinoff_prover]
+    proof fn render_arg_pass(self,fs:Seq<Function>,render:usize,source:Seq<u8>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,i:int)
+        requires render_row_args_code(fs,render),self.steps(fs,render,39,56),
+            render_row_state(self.at[39],render,39,source,nodes,obs,views,i), i < nodes.len(),
+        ensures rust_row_inputs(self.at[56],render,source,nodes,obs,views,i), ({
+            let a = self.at[39];
+            let b = self.at[56];
+            let l = a.active.slots;
+            let m = b.active.slots;
+            let s = b.active.vm.stack;
+            &&& b.heaps.len() == a.heaps.len()+2 && b.heaps.last() == a.heaps.last()
+            &&& m.len() == 12 && m.take(10) == l.take(10) && s[s.len()-5] == l[6]
+            &&& m[10].value == i && m[11].value == l[2].value+nodes[i].op
+            &&& b.callers == a.callers && b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& s.take(s.len()-5) == a.active.vm.stack && b.active.vm.fuel+29 == a.active.vm.fuel
+        }),
+    {
+        let v = self.at;
+        let l = v[39].active.slots;
+        let h = v[39].heaps.last();
+        let n = l[2].value as int;
+        let tab = l[4].value as int;
+        crate::business_input::bound_row(source,h.words()[tab]@,nodes,obs,views,i);
+        self.render_arg_index(fs,render,i);
+        self.render_arg_name(fs,render);
+        self.render_arg_op(fs,render,51);
+        self.render_arg_op(fs,render,52);
+        self.render_arg_op(fs,render,53);
+        self.render_arg_op(fs,render,54);
+        self.render_arg_op(fs,render,55);
+        let s = v[56].active.vm.stack;
+        let k = s.len()-5;
+        let m = v[56].active.slots;
+        assert(ext_equal(m.take(10),l.take(10)));
+        assert(s[k] == l[6] && s[k+1].value == i && s[k+2] == m[11]);
+        assert(s[k+3] == l[4] && s[k+4] == l[9]);
+        assert(ext_equal(s.take(k),v[39].active.vm.stack));
+        assert(m[11].value == n+nodes[i].op);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub struct RenderRowCall {
+    pub visit: SumPart,
+    pub line: RustRowLoop,
+    pub end: RustRowEnd,
+}
+
+impl RenderRowCall {
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,
+        a:RowPoint,b:RowPoint) -> bool {
+        let x = self.visit;
+        let v = x.at;
+        &&& v[39] == a && x.steps(fs,render,39,56)
+        &&& self.line.rust_line_trace(fs,bytes,called_at(fs,render,56),v[56],self.end,v[57])
+        &&& x.steps(fs,render,57,62) && OrderedTransition::discard(v[57],fs,x.ready[57])
+        &&& string_dispatch(fs,render,v[62],b)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_arg_advance(self,fs:Seq<Function>,render:usize,b:RowPoint)
+        requires render_row_args_code(fs,render), self.visit.steps(fs,render,57,62),
+            OrderedTransition::discard(self.visit.at[57],fs,self.visit.ready[57]),
+            string_dispatch(fs,render,self.visit.at[62],b), ({
+                let a = self.visit.at[57];
+                &&& a.active.vm.frame.pc == 57 && a.active.slots.len() == 12
+                &&& a.active.slots[9].value+11 <= u64::MAX
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base+1
+            }),
+        ensures ({
+            let a = self.visit.at[57];
+            let l = a.active.slots;
+            let m = b.active.slots;
+            &&& b.heaps == a.heaps && b.callers == a.callers && b.active.id == render
+            &&& b.active.vm.frame.pc == 31 && b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.stack == a.active.vm.stack.drop_last()
+            &&& b.active.vm.fuel+9 == a.active.vm.fuel
+            &&& m.len() == 12 && m == l.update(9,m[9]) && m[9].value == l[9].value+11
+        }),
+    {
+        let v = self.visit.at;
+        self.visit.execute(fs,render,57,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(v[57].moved(fs,seq![],v[58],self.visit.ready[57]));
+        assert(ext_equal(v[58].active.vm.stack,v[57].active.vm.stack.drop_last()));
+        self.visit.ordered_resume_increment(fs,render,58,9,11);
+    }
+
+    /// From the first offset read to the next loop test. Includes the
+    /// entire callee, its return dispatch and the caller's discard.
+    #[verifier::spinoff_prover]
+    pub proof fn render_arg_row(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        a:RowPoint,b:RowPoint,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int)
+        requires render_rust_operand_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered), self.steps(fs,bytes,render,a,b),
+            render_row_state(a,render,39,source,nodes,obs,views,i), i < nodes.len(),
+        ensures render_row_state(b,render,31,source,nodes,obs,views,i+1), ({
+            let l = a.active.slots;
+            let d = l[6].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let r = crate::business_graph::statement(nodes[i],i);
+            let name = crate::business_verdict::names()[r.op-1];
+            let text = crate::business_render::statement_bytes(r,name);
+            let literals = z.words().len()-h.words().len()-4;
+            &&& init_frame(a,b,31,335) && b.active.slots.take(9) == l.take(9)
+            &&& b.active.slots[9].value == l[9].value+11
+            &&& b.active.slots[10].value == i && b.active.slots[11].value == l[2].value+r.op
+            &&& 0 <= literals <= 3 && h.grew(&z,text.len()+17+3*literals)
+            &&& z.words()[d]@ == h.words()[d]@+Seq::new(text.len(),|j:int| text[j] as u64)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
+                #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        reveal(RenderRowCall::steps);
+        let v = self.visit.at;
+        let l = a.active.slots;
+        let n = l[2].value as int;
+        let tab = l[4].value as int;
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let row = called_at(fs,render,56);
+        let table = h.words()[tab]@;
+        crate::business_input::bound_row(source,table,nodes,obs,views,i);
+        assert(table.len() <= u64::MAX);
+        self.visit.render_arg_pass(fs,render,source,nodes,obs,views,i);
+        self.line.rust_line_bytes(fs,bytes,ordered,render,row,v[56],self.end,v[57],
+            source,nodes,obs,views,i);
+        assert(v[56].active.slots[9] == v[56].active.slots.take(10)[9]);
+        assert(l[9] == l.take(10)[9]);
+        self.render_arg_advance(fs,render,b);
+        assert(ext_equal(b.active.vm.stack,a.active.vm.stack));
+        assert(ext_equal(b.active.slots.take(9),l.take(9)));
+        assert(z.words()[tab] == h.words()[tab]);
+        assert forall |j:int| n <= j < n+34 implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(j != l[6].value);
+        }
+        main_names_preserve(h,z,n);
+        let m = b.active.slots;
+        assert forall |j:int| 0 <= j < 9 implies #[trigger] m[j] == l[j] by {
+            assert(m.take(9)[j] == m[j] && l.take(9)[j] == l[j]);
+        }
+        assert(m[2] == l[2] && m[4] == l[4] && m[6] == l[6]);
     }
 }
 }
