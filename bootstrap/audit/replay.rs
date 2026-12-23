@@ -6288,16 +6288,17 @@ mod call_regressions {
         assert!(admitted.is_empty(),"unchecked appends {admitted:?}");
     }
 
-    #[test]
-    fn ordered_exact_double_segment_finishes_with_a_separate_stop_part() {
-        let fs = source::parse(COMPILER.as_bytes()).unwrap();
-        let id = front_id(&fs,"fn ordered ");
-        let names = front_id(&fs,"fn op_names ");
-        let mut vm = interpreter(&fs,TICK_LIMIT);
+    // An empty genesis stops the first render before publication.
+    fn ordered_scan<'a>(fs: &'a [Function], input: &[u8])
+        -> (Interpreter<'a>, [Word; 64], String)
+    {
+        let id = front_id(fs, "fn ordered ");
+        let names = front_id(fs, "fn op_names ");
+        let mut vm = interpreter(fs, TICK_LIMIT);
         vm.bytes = COMPILER.as_bytes();
         vm.stats.host_mode = Some(2);
         let mut slots = [Word::default(); 64];
-        slots[0] = vm.allocate(b"256\n0 1").unwrap();
+        slots[0] = vm.allocate(input).unwrap();
         for _ in 2..=5 { vm.allocate(&[]).unwrap(); }
         let mut stack = Vec::new();
         vm.call(fs.len()-1,names,ROOT_FRAME,&mut stack,|e| e).unwrap();
@@ -6305,6 +6306,63 @@ mod call_regressions {
         slots[2] = vm.allocate(&[]).unwrap();
         let error = vm.function(id,&mut slots,
             ReplayFrame { pc: 0, depth: 2, base: 0 }, &mut stack).unwrap_err();
+        assert!(vm.files.is_empty());
+        (vm, slots, error)
+    }
+
+    #[test]
+    fn ordered_row_limit_includes_the_final_failed_scan() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let id = front_id(&fs, "fn ordered ");
+        let render = fs[id].code[244].pos;
+        // 4537 = 4 * 1024 + 441. Rule 2 fires four times, each after
+        // a miss, adding 400 units. Both guards must still fail at zero.
+        let (vm, slots, error) = ordered_scan(&fs, b"4537\n0 1\n400 1024\n");
+        let parts = &vm.heap.buffers()[slots[23].value as usize];
+        assert_eq!(parts.len(), 16);
+        let mut rows = 0;
+        let mut bytes = 0;
+        for (i, &handle) in parts.iter().enumerate() {
+            let src = vm.bytes(handle).unwrap();
+            let expected = match i {
+                3 | 6 | 9 | 12 => (257, 3369),
+                13 | 14 => (256, 3344),
+                15 => (252, 3294),
+                _ => (256, 3346),
+            };
+            let mut count = 0;
+            for line in src.split_inclusive(|&b| b == b'\n') {
+                assert!(line.ends_with(b"\n") && line.len() <= 69);
+                count += 1;
+            }
+            assert_eq!((count, src.len()), expected, "part {i}");
+            rows += count;
+            bytes += src.len();
+        }
+        assert_eq!((rows, bytes), (4096, 53572));
+        assert_eq!((slots[8].value, slots[9].value), (4096, 2045));
+        assert!(vm.bytes(parts[15]).unwrap().ends_with(b"hit $249 0 1\nhit $249 400 1024\n"));
+        let index = vm.bytes(slots[7].value).unwrap();
+        let records: Vec<_> = index.split_inclusive(|&b| b == b'\n').collect();
+        assert_eq!((records.len(), index.len()), (16, 601));
+        assert!(records[..15].iter().all(|line| line.ends_with(b" continue\n") && line.len() <= 80));
+        assert_eq!(records[15], b"15 3844 252 1920 125 125 0 halt\n");
+        assert!(error.ends_with("column proofs require the MM0 column genesis"), "{error}");
+        assert_eq!(vm.stats.loop_visits.get(&render), Some(&1));
+
+        // One more successful step leaves no space for the final scan.
+        let (vm, slots, error) = ordered_scan(&fs, b"4538\n0 1\n400 1024\n");
+        assert_eq!(error, format!("fn {id}, source byte {}: fail: row limit before halt",
+            fs[id].code[104].pos));
+        assert_eq!((slots[8].value, slots[9].value), (4096, 2046));
+        assert!(!vm.stats.loop_visits.contains_key(&render));
+        assert_eq!(vm.heap.buffers()[slots[23].value as usize].len(), 15);
+    }
+
+    #[test]
+    fn ordered_exact_double_segment_finishes_with_a_separate_stop_part() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let (vm, slots, error) = ordered_scan(&fs, b"256\n0 1");
         assert!(error.ends_with("column proofs require the MM0 column genesis"), "{error}");
         let parts = &vm.heap.buffers()[slots[23].value as usize];
         assert_eq!(parts.len(), 3);

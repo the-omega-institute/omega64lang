@@ -290,7 +290,7 @@ proof fn no_line_feeds(source: Seq<u8>, start: nat, end: nat)
     }
 }
 
-proof fn decimal_bound(word: u64, digits: nat)
+pub(crate) proof fn decimal_bound(word: u64, digits: nat)
     requires 0 < digits, word < pow(10, digits),
     ensures decimal(word).len() <= digits,
     decreases digits,
@@ -308,7 +308,7 @@ proof fn decimal_bound(word: u64, digits: nat)
     }
 }
 
-proof fn decimal_word(word: u64)
+pub(crate) proof fn decimal_word(word: u64)
     ensures decimal(word).len() <= 20,
 {
     assert(pow(10, 20) == 100000000000000000000int) by(compute_only);

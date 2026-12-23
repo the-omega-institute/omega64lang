@@ -27581,6 +27581,7 @@ impl OrderedScan {
         &&& p.begin().active.slots[6] == l[6] && l[6] == self.at(0).active.slots[6]
         &&& p.begin().heaps.last().words()[l[6].value as int] == self.at(0).heaps.last().words()[l[6].value as int]
         &&& l[9].value == 128*i && n >= 2*k && n > 0 && 0 <= k <= 128
+        &&& m[12] == l[8]
         &&& if last { k < 128 && n >= 2*k+1 } else { k == 128 && b == self.at(i+1) }
         &&& p.row() == OrderedIndex::text(i as u64,l[8].value,n as u64,l[9].value,k as u64,
             l[5].value,m[5].value)+OrderedExit::suffix(last)
@@ -27588,6 +27589,27 @@ impl OrderedScan {
         &&& p.begin().active.slots[14].value == src
         &&& z.words()[src] == p.run.sweeps.last().end.heaps.last().words()[src]
         &&& i+1 < self.parts.len() ==> src < self.at(i+1).heaps.last().words().len()
+    }
+
+    proof fn ordered_size_index(self,i:int)
+        requires 0 <= i < self.parts.len(), self.parts.len() <= 16, self.entry(i),
+            self.at(i).active.slots[8].value <= 4096,
+            self.after((i+1) as nat).active.slots[8].value <= 4096,
+        ensures self.parts[i].row().len() <= 80,
+    {
+        // Five counters fit four digits each. The two states are full
+        // words. Include six spaces and the complete status through LF.
+        let l = self.at(i).active.slots;
+        let m = self.after((i+1) as nat).active.slots;
+        assert(vstd::arithmetic::power::pow(10,4) == 10000) by(compute_only);
+        crate::business_bounds::decimal_bound(i as u64,4);
+        crate::business_bounds::decimal_bound(l[8].value,4);
+        crate::business_bounds::decimal_bound((m[8].value-l[8].value) as u64,4);
+        crate::business_bounds::decimal_bound(l[9].value,4);
+        crate::business_bounds::decimal_bound((m[9].value-l[9].value) as u64,4);
+        crate::business_bounds::decimal_word(l[5].value);
+        crate::business_bounds::decimal_word(m[5].value);
+        assert(OrderedExit::suffix(i+1 == self.parts.len()).len() <= 10);
     }
 
     #[verifier::spinoff_prover]
@@ -27690,7 +27712,7 @@ impl OrderedScan {
     pub proof fn ordered_chain_complete(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList)
         requires self.from_input(fs,bytes,main,names,id,render,s,start,dict,r,list),
-        ensures self.complete(s,start,r,list),
+        ensures self.complete(s,start,r,list), self.ordered_sizes(self.parts.len()),
     {
         self.ordered_chain_start(fs,bytes,main,names,id,render,s,start,dict,r,list);
         let n = self.parts.len();
@@ -27701,6 +27723,7 @@ impl OrderedScan {
         assert forall |i:int| 0 <= i < n implies #[trigger] self.entry(i) by {
             self.ordered_chain_entry(fs,bytes,main,names,id,render,i);
         }
+        self.ordered_size_prefix(n);
     }
 
     /// Connect the table built by the scan to the actual render calls.
@@ -27712,7 +27735,8 @@ impl OrderedScan {
         requires self.from_input(fs,bytes,main,names,id,render,s,start,dict,r,list),
             out.observed(fs,bytes,id), out.start.points[0] == self.heads[0].at[0],
             out.start.points.last() == self.after(self.parts.len()),
-        ensures self.complete(s,start,r,list), out.reads.len() == self.parts.len(),
+        ensures self.complete(s,start,r,list), self.ordered_sizes(self.parts.len()),
+            out.reads.len() == self.parts.len(),
             out.exit.active.slots[10].value == self.parts.len(),
             forall |i:int| 0 <= i < self.parts.len() ==> {
                 let v = #[trigger] out.reads[i];
@@ -27759,14 +27783,18 @@ proof fn ordered_bytes_join(a:Seq<u64>,b:Seq<u64>)
 }
 
 proof fn ordered_bytes_word(x:u64)
-    ensures ordered_byte_string(remainder_text(x)),
+    ensures ordered_byte_string(remainder_text(x)), remainder_text(x).len() <= 21,
 {
+    crate::business_bounds::decimal_word(x);
     ordered_bytes_join(seq![32u64],ascii_column(crate::business_render::decimal(x)));
 }
 
+// At most five bytes for the tag and space, two space-prefixed
+// decimal words of at most 21 bytes each, and the final LF.
 proof fn ordered_bytes_line(hit:bool,operand:Seq<u64>,a:u64,d:u64)
     requires ordered_byte_string(operand),
     ensures ordered_byte_string(OrderedTransition::line(hit,operand,a,d)),
+        OrderedTransition::line(hit,operand,a,d).len() <= operand.len()+48,
 {
     let tag = if hit {seq![115u64,116,101,112,32]} else {seq![104u64,105,116,32]};
     assert forall |j:int| 0 <= j < tag.len() implies #[trigger] tag[j] <= u8::MAX by {
@@ -27785,6 +27813,7 @@ proof fn ordered_bytes_line(hit:bool,operand:Seq<u64>,a:u64,d:u64)
 proof fn ordered_bytes_tests(w:Seq<u64>,operand:Seq<u64>,n:nat)
     requires ordered_byte_string(operand),
     ensures ordered_byte_string(OrderedSweep::tests(w,operand,n)),
+        operand.len() <= 21 ==> OrderedSweep::tests(w,operand,n).len() <= 69*n,
     decreases n,
 {
     if n > 0 {
@@ -27800,13 +27829,19 @@ proof fn ordered_bytes_tests(w:Seq<u64>,operand:Seq<u64>,n:nat)
 impl OrderedSegment {
     proof fn ordered_bytes_lines(self,x:u64,w:Seq<u64>,i:nat,hit:bool)
         ensures ordered_byte_string(self.lines(x,w,i,hit)),
+            self.lines(x,w,i,hit).len() <= 69*(self.sweeps[i as int].attempts.len()
+                + if hit {1int} else {0int}),
     {
         let operand = self.operand(x,i);
         let n = self.sweeps[i as int].attempts.len();
         if i > 0 {
             let offset = (self.trials(i)+i-1) as u64;
+            crate::business_bounds::decimal_word(offset);
             ordered_bytes_join(seq![36u64],ascii_column(crate::business_render::decimal(offset)));
+        } else {
+            crate::business_bounds::decimal_word(x);
         }
+        assert(operand.len() <= 21);
         ordered_bytes_tests(w,operand,n);
         if hit {
             ordered_bytes_line(true,operand,w[2*n-2],w[2*n-1]);
@@ -27817,12 +27852,15 @@ impl OrderedSegment {
 
     proof fn ordered_bytes_before(self,x:u64,w:Seq<u64>,n:nat)
         ensures ordered_byte_string(self.before(x,w,n)),
+            self.before(x,w,n).len() <= 69*(self.trials(n)+n),
         decreases n,
     {
         if n > 0 {
             let i = (n-1) as nat;
             self.ordered_bytes_before(x,w,i);
             self.ordered_bytes_lines(x,w,i,true);
+            assert(self.trials(n) == self.trials(i)+self.sweeps[i as int].attempts.len());
+            assert(self.before(x,w,n) == self.before(x,w,i)+self.lines(x,w,i,true));
             ordered_bytes_join(self.before(x,w,i),self.lines(x,w,i,true));
         }
     }
@@ -27836,6 +27874,59 @@ impl OrderedScan {
         let p = self.parts[i];
         let n = (p.run.sweeps.len()-1) as nat;
         p.run.before(x,w,n)+p.run.lines(x,w,n,!p.stopped())
+    }
+
+    /// Source files remain separate. Count their actual lengths, including
+    /// the final failed sweep, without constructing a concatenated buffer.
+    pub closed spec fn source_total(self,n:nat) -> nat
+        decreases n,
+    {
+        if n == 0 {0} else {self.source_total((n-1) as nat)+self.source_bytes(n-1).len()}
+    }
+
+    pub closed spec fn ordered_size_at(self,i:int) -> bool {
+        let rows = self.after((i+1) as nat).active.slots[8].value-self.at(i).active.slots[8].value;
+        &&& self.source_bytes(i).len() <= 69*rows
+        &&& self.parts[i].row().len() <= 80
+    }
+
+    pub closed spec fn ordered_sizes(self,n:nat) -> bool {
+        &&& self.source_total(n) <= 69*self.after(n).active.slots[8].value
+        &&& self.index(n).len() <= 80*n
+        &&& forall |i:int| 0 <= i < n ==> #[trigger] self.ordered_size_at(i)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_size_one(self,i:int)
+        requires 0 <= i < self.parts.len() <= 16, self.entry(i),
+            i > 0 ==> self.entry(i-1),
+            self.after((i+1) as nat).active.slots[8].value <= 4096,
+        ensures self.ordered_size_at(i),
+            self.after(i as nat) == self.at(i),
+            self.after(i as nat).active.slots[8].value <= 4096,
+    {
+        self.ordered_bytes_segment(i);
+        self.ordered_size_index(i);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_size_prefix(self,n:nat)
+        requires n <= self.parts.len() <= 16, self.at(0).active.slots[8].value == 0,
+            self.after(n).active.slots[8].value <= 4096,
+            forall |j:int| 0 <= j < self.parts.len() ==> #[trigger] self.entry(j),
+        ensures self.ordered_sizes(n),
+        decreases n,
+    {
+        if n > 0 {
+            let i = n-1;
+            self.ordered_size_one(i);
+            self.ordered_size_prefix(i as nat);
+            assert(self.source_total(n) == self.source_total(i as nat)+self.source_bytes(i).len());
+            assert(self.index(n) == self.index(i as nat)+self.parts[i].row());
+            assert forall |j:int| 0 <= j < n implies #[trigger] self.ordered_size_at(j) by {
+                if j < i { assert(self.ordered_size_at(j)); }
+            }
+        }
     }
 
     pub closed spec fn source_bytes(self,i:int) -> Seq<u8> {
@@ -27852,6 +27943,7 @@ impl OrderedScan {
             &&& 0 < src < h.words().len()
             &&& h.words()[src]@ == self.source_words(i)
             &&& ordered_byte_string(self.source_words(i))
+            &&& self.source_bytes(i).len() <= 69*(self.after((i+1) as nat).active.slots[8].value-self.at(i).active.slots[8].value)
         }),
     {
         let a = self.at(0);
@@ -27869,6 +27961,7 @@ impl OrderedScan {
         assert(b.heaps.last().words()[l[14].value as int]@ == self.source_words(i));
         r.ordered_bytes_before(x,w,n);
         r.ordered_bytes_lines(x,w,n,!p.stopped());
+        assert(r.trials(r.sweeps.len()) == r.trials(n)+r.sweeps[n as int].attempts.len());
         ordered_bytes_join(r.before(x,w,n),r.lines(x,w,n,!p.stopped()));
     }
 }
@@ -28048,7 +28141,8 @@ impl OrderedScan {
             ordered_publication_code(fs,bytes,main,names,id,render),
             exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
         ensures out.observed(fs,bytes,id), out.ordered_write_range(fs),
-            self.complete(s,start,r,list), out.reads.len() == self.parts.len(),
+            self.complete(s,start,r,list), self.ordered_sizes(self.parts.len()),
+            out.reads.len() == self.parts.len(),
             out.exit.active.slots[10].value == self.parts.len(),
             forall |i:int| 0 <= i < self.parts.len() ==> {
                 let v = #[trigger] out.reads[i];
