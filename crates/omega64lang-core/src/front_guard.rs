@@ -21278,6 +21278,7 @@ impl RowTrace {
 
     // Get(0) and Text leave the table handle and the new word's index
     // on the stack. Only the following Op(16) edits the table.
+    #[verifier::spinoff_prover]
     proof fn op_names_load(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,i:int)
         requires self.op_names_steps(fs,bytes,id), 0 <= i < 33, id < fs.len(),
             fs[id as int].code@.len() == 103, main_name(fs[id as int].code@,bytes,i),
@@ -21312,6 +21313,7 @@ impl RowTrace {
         read.literal_bytes(fs,bytes,self.points[p+2],self.ready[p+1],crate::business_verdict::names()[i]);
     }
 
+    #[verifier::spinoff_prover]
     proof fn op_names_item(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,i:int)
         requires main_render_code(fs,bytes,main,id,render), self.op_names_steps(fs,bytes,id),
             0 <= i < 33, ({
@@ -21589,6 +21591,7 @@ impl RowTrace {
 }
 
 /// The 33 names survive any successful segment which does not edit them.
+#[verifier::spinoff_prover]
 proof fn main_names_preserve(h:ReplayHeap,z:ReplayHeap,n:int)
     requires op_names_table(h,n), retains(&h,&z,n as u64,(n+34) as nat), z.valid(),
     ensures op_names_table(z,n),
@@ -21596,11 +21599,14 @@ proof fn main_names_preserve(h:ReplayHeap,z:ReplayHeap,n:int)
     crate::buffer_rules::replay_limits();
     assert(n as u64 == n);
     assert(z.words()[n] == h.words()[n]);
+    assert(0 < n && n+34 <= z.words().len() && z.words()[n]@.len() == 33);
     assert forall |i:int| 0 <= i < 33 implies (#[trigger] z.words()[n]@[i]) == n+1+i
         && token_bytes(&z,(n+1+i) as u64,crate::business_verdict::names()[i]) by {
         assert(h.words()[n]@[i] == n+1+i);
+        assert((n+1+i) as u64 == n+1+i);
+        assert(token_bytes(&h,(n+1+i) as u64,crate::business_verdict::names()[i]));
         assert(z.words()[n+1+i] == h.words()[n+1+i]);
-        crate::buffer_rules::replay_limits();
+        assert(token_bytes(&z,(n+1+i) as u64,crate::business_verdict::names()[i]));
     }
 }
 
