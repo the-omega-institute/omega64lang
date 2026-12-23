@@ -574,13 +574,14 @@ pub(super) fn write(rows: &[Row], spec: &mut String, proof: &mut String) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use crate::{compile, parse, render};
+    use crate::{parse, render};
     #[test]
     fn same_nodes_for_rust_and_mm0() {
         let src = "plane 1 0 0\nplane 2 2 0\nmeet $0 $1 0\nno11 0 0 0\nor $2 $3 0";
-        let a = compile(src, "").unwrap();
-        let b = render(&parse(src).unwrap(), "", true).unwrap();
-        assert_eq!((a.rust, a.words, a.nodes), (b.rust, b.words, b.nodes));
+        let b = render(&parse(src).unwrap(), "").unwrap();
+        assert_eq!(b.words[2][..5], [21, 3, 0, 1, 0]);
+        assert!(b.rust.contains("execute(21,v0,v1,0u64)"));
+        assert!(b.nodes.lines().nth(2).unwrap().starts_with("2 3 meet board64 3 0 1 0 "));
         assert!(b.spec.contains("row2op21ref3x0y1z0:"));
         assert!(b
             .spec
@@ -593,7 +594,7 @@ mod tests {
     #[test]
     fn literal_pairs_fit_at_capacity_and_edges_stay_bound() {
         let full = parse(&"meet 1 2 0\n".repeat(4096)).unwrap();
-        let f = render(&full, "", true).unwrap();
+        let f = render(&full, "").unwrap();
         assert_eq!(f.spec.matches("theorem ").count(), 4096);
         assert_eq!(
             f.proof
@@ -603,7 +604,7 @@ mod tests {
         );
         let edges =
             parse("step 2 0 0\nstep $0 0 1\nhit $1 $0 $1\nmeet 3 6 0\nmeet $3 2 0").unwrap();
-        let b = render(&edges, "", true).unwrap();
+        let b = render(&edges, "").unwrap();
         for edge in ["link1s0r0", "link2s0r1", "link2s1r0", "link2s2r1"] {
             assert!(b.spec.contains(edge));
         }
@@ -618,9 +619,9 @@ mod tests {
             rows.iter().map(|r| r.out).collect::<Vec<_>>(),
             [2, 0, 2, 0, 511, 1]
         );
-        let a = render(&rows, "", true).unwrap();
+        let a = render(&rows, "").unwrap();
         rows[1].out = 1;
-        let b = render(&rows, "", true).unwrap();
+        let b = render(&rows, "").unwrap();
         assert_eq!(
             a.spec.split_once("theorem ").unwrap().0,
             b.spec.split_once("theorem ").unwrap().0
@@ -637,9 +638,9 @@ mod tests {
             rows.iter().map(|r| r.out).collect::<Vec<_>>(),
             [64, 30, (1 << 63) + 63, 42, 47, 2, 8, u64::MAX]
         );
-        let a = render(&rows, "", true).unwrap();
+        let a = render(&rows, "").unwrap();
         rows[0].out ^= 64;
-        let b = render(&rows, "", true).unwrap();
+        let b = render(&rows, "").unwrap();
         assert_eq!(
             a.spec.split_once("theorem ").unwrap().0,
             b.spec.split_once("theorem ").unwrap().0
@@ -649,24 +650,24 @@ mod tests {
     #[test]
     fn composed_carries_preserve_source_and_proof_budget() {
         let src = "plus 18446744073709551615 1 0\nminus $0 1 0";
-        let a = compile(src, "").unwrap();
         let rows = parse(src).unwrap();
         assert_eq!((rows[0].out, rows[1].out), (0, u64::MAX));
-        let b = render(&rows, "", true).unwrap();
-        assert_eq!((a.rust, a.words, a.nodes), (b.rust, b.words, b.nodes));
+        let b = render(&rows, "").unwrap();
+        assert_eq!(b.words[1][..5], [24, 1, 0, 1, 0]);
+        assert!(b.rust.contains("execute(24,v0,1u64,0u64)"));
         assert!(b.spec.contains("row1op24ref1x0y1z0:"));
         assert!(!b.spec.contains("have "));
         assert!(b.proof.contains("(have 'a63"));
         assert!(b.proof.contains(" ( r0w0 ok bad )"));
         let many = format!("{src}{}", "\nminus $0 1 0".repeat(6));
-        assert!(render(&parse(&many).unwrap(), "", true).is_err());
+        assert!(render(&parse(&many).unwrap(), "").is_err());
     }
     #[test]
     fn corrupt_output_does_not_rewire_computation() {
         let mut rows = parse("plus 0 0 0").unwrap();
-        let ok = render(&rows, "", true).unwrap();
+        let ok = render(&rows, "").unwrap();
         rows[0].out = 1;
-        let wrong = render(&rows, "", true).unwrap();
+        let wrong = render(&rows, "").unwrap();
         let (lhs, rhs) = ok.spec.split_once(" > ").unwrap();
         let (bad_lhs, bad_rhs) = wrong.spec.split_once(" > ").unwrap();
         assert_eq!(lhs, bad_lhs);
@@ -674,7 +675,7 @@ mod tests {
         assert!(rhs.contains("( r0w0 ok bad )"));
         assert!(bad_rhs.contains("( r0w0 bad ok )"));
         let refs = parse("plus 0 1 0\nshl 1 $0 0\nplane $1 $1 0\nshr $2 $0 0").unwrap();
-        let linked = render(&refs, "", true).unwrap();
+        let linked = render(&refs, "").unwrap();
         assert!(linked.spec.contains("link1s1r0"));
         assert!(linked.spec.contains("link2s0r1"));
         assert!(linked.spec.contains("link3s1r0"));
@@ -689,8 +690,8 @@ mod tests {
             rows.iter().map(|r| r.out).collect::<Vec<_>>(),
             [7, 8, 56, 64, 55, 8]
         );
-        let a = render(&rows, "", true).unwrap();
-        assert_eq!(a.rust, compile(src, "").unwrap().rust);
+        let a = render(&rows, "").unwrap();
+        assert!(a.rust.contains("execute(23,v0,8u64,0u64)"));
         assert!(a.spec.contains("row2op23ref1x0y8z0"));
         assert!(a.spec.matches("theorem ").count() > rows.len());
         assert!(a.spec.contains("sub001"));

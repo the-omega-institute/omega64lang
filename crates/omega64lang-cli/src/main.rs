@@ -6,8 +6,13 @@ mod selector;
 use omega64lang_core::{
     admissible, bind, changes, charge, decide, layout, number, operand_number, Decision, Layout,
 };
-use omega64mm0_core::{eval, Node, CLOSED, OPS};
+use omega64lang_core::business_graph::{replay_value, RawNode as Node};
+use omega64lang_core::business_input::NAMES as OPS;
 use std::{fs, path::Path};
+
+fn eval(op: u64, x: u64, y: u64, z: u64) -> Option<u64> {
+    replay_value(op, x, y, z).map(|(out, _)| out)
+}
 
 struct Row {
     line: usize,
@@ -17,7 +22,7 @@ struct Row {
     out: u64,
 }
 
-// verus-boundary d78de952f520b8c08075a8420f3d2daed257437ef36dbb1773b8f8a1e8754d41 Converts UTF-8 lines to nodes via checked digits, prefix lookup, slot validation and the pinned evaluator. The source map and forwarding of typed references remain external.
+// verus-boundary d78de952f520b8c08075a8420f3d2daed257437ef36dbb1773b8f8a1e8754d41 Converts UTF-8 lines to nodes via checked digits, prefix lookup, slot validation and the local replay evaluator. The source map and forwarding of typed references remain external.
 fn parse(src: &str) -> Result<Vec<Row>, String> {
     if src.len() > 524288 {
         return Err("input exceeds 512 KiB".into());
@@ -78,46 +83,26 @@ fn parse(src: &str) -> Result<Vec<Row>, String> {
     Ok(rows)
 }
 
-// verus-boundary b91ca60ee51f640a0eea945bbcf73582c0aa9e329c2042b7c2af8b5a2458cad4 Renders the standard MM0 term syntax for the external reference checker.
-fn term(v: u64, d: Option<u64>) -> String {
-    let mut t = String::from("nil");
-    for i in (0..64).rev() {
-        let bit = (v >> i) & 1;
-        let head = match d {
-            Some(m) => format!("d{bit}{}", (m >> i) & 1),
-            None => {
-                if bit == 0 {
-                    "lo".into()
-                } else {
-                    "hi".into()
-                }
-            }
-        };
-        t = format!("{head} ( {t} )");
-    }
-    format!("( {t} )")
-}
-
 struct Files {
     spec: String,
     proof: String,
     nodes: String,
-    words: Vec<u64>,
+    words: Vec<[u64; 6]>,
     rust: String,
 }
 
-// verus-boundary 6982a460b88f8ebd3d6e24332dcdd8798adca47c7fcbb4cc24af553973831d75 Parses source and serializes the original conditional profile.
+// Parse the test input once for both word replay and selector checks.
 fn compile(src: &str, genesis: &str) -> Result<Files, String> {
-    render(&parse(src)?, genesis, false)
+    render(&parse(src)?, genesis)
 }
 
-// verus-boundary 65bd35a6822475b2d3bab5659eaa79261d7877514a2d92ec507dae392f505848 Renders source maps, Rust, native witnesses and the requested MM0 profile.
-fn render(rows: &[Row], genesis: &str, selectors: bool) -> Result<Files, String> {
+// This test oracle emits selector claims. Production MM0 pairs come from bootstrap/selectors.o64.
+fn render(rows: &[Row], genesis: &str) -> Result<Files, String> {
     let mut f = Files {
         spec: genesis.into(),
         proof: genesis.into(),
         nodes: String::new(),
-        words: vec![CLOSED, rows.len() as u64],
+        words: Vec::with_capacity(rows.len()),
         rust: String::from("fn main(){\n"),
     };
     for (i, row) in rows.iter().enumerate() {
@@ -134,7 +119,7 @@ fn render(rows: &[Row], genesis: &str, selectors: bool) -> Result<Files, String>
                 format!("{u}u64")
             }
         });
-        f.words.extend([op, n.refs, n.x, n.y, n.z, mask]);
+        f.words.push([op, n.refs, n.x, n.y, n.z, mask]);
         let view = match row.view {
             Layout::Matrix => "matrix64",
             Layout::Board => "board64",
@@ -157,25 +142,10 @@ fn render(rows: &[Row], genesis: &str, selectors: bool) -> Result<Files, String>
             }
         }
         f.nodes.push('\n');
-        if !selectors {
-            let obs = format!(
-                "observe {} {} {} {}",
-                term(op, None),
-                term(x, None),
-                term(y, None),
-                term(z, None)
-            );
-            let hyp = format!("$ {obs} {} $", term(out, None));
-            let goal = format!("$ {obs} {} $", term(x, Some(mask)));
-            f.spec += &format!("theorem row{i}: {hyp} > {goal};\n");
-            f.proof += &format!("pub theorem row{i} (h: {hyp}): {goal} = 'h;\n");
-        }
         f.rust+=&format!("let v{i}=execute({op},{a},{b},{c}).expect(\"row {i} {name}\");\nprintln!(\"{name} {{}} {{}} {{}} {{}}\",{a},{b},{c},v{i});\n");
     }
     f.rust += "}\n";
-    if selectors {
-        selector::write(rows, &mut f.spec, &mut f.proof)?;
-    }
+    selector::write(rows, &mut f.spec, &mut f.proof)?;
     Ok(f)
 }
 
@@ -267,13 +237,9 @@ fn expand(input: &str) -> Result<Vec<Segment>, String> {
     }
 }
 
-// verus-boundary 3dc9f5079a244e84e55eb59b3392367eedf8abaeb94eceb4c6b37297182f6978 Flattens native little-endian words and the four textual products under a literal prefix.
+// verus-boundary 3dc9f5079a244e84e55eb59b3392367eedf8abaeb94eceb4c6b37297182f6978 Collects the four textual products under a literal prefix.
 fn serialize(name: &str, f: Files, result: &mut Package) {
     result.extend([
-        (
-            format!("{name}.o64p"),
-            f.words.into_iter().flat_map(u64::to_le_bytes).collect(),
-        ),
         (format!("{name}.nodes"), f.nodes.into_bytes()),
         (format!("{name}.rs"), f.rust.into_bytes()),
         (format!("{name}.mm0"), f.spec.into_bytes()),
@@ -588,7 +554,8 @@ mod tests {
 
     #[test]
     fn native_targets_are_independent_of_emission() {
-        use omega64mm0_core::{check_closed, Failure, Goal};
+        use omega64lang_core::business_graph::Observation as Goal;
+        use omega64lang_core::scalar_closure::{check_all, Failure};
         // Columns: operation name, three literal arguments, result.
         // Include every rule and several pairs with equal final values.
         let max = u64::MAX;
@@ -657,13 +624,27 @@ mod tests {
             z: 0,
             out: 1,
         });
+        // Check the independent target before comparing any emitted graph or change mask.
+        check_all(&program, &goals).unwrap();
         let verify = |text: &str| {
             let files = compile(text, "").unwrap();
-            check_closed(&program, &goals, &files.words)
+            if files.words.len() != program.len() {
+                return Err(Failure::Shape);
+            }
+            for (i, (row, n)) in files.words.iter().zip(&program).enumerate() {
+                if row[..5] != [n.op, n.refs, n.x, n.y, n.z] {
+                    return Err(Failure::Graph(i));
+                }
+                if goals[i].x ^ row[5] != goals[i].out {
+                    return Err(Failure::Rule(i));
+                }
+            }
+            Ok(())
         };
         assert_eq!(verify(&src), Ok(()));
         assert_eq!(verify(&src.replace("plane 63 42", "plane 63 0x2a")), Ok(()));
         for (before, after, why) in [
+            ("dot 1 1 0\nspin 1 1 0", "spin 1 1 0\ndot 1 1 0", Failure::Graph(8)),
             ("meet 3 6", "and 3 6", Failure::Graph(20)),
             ("or 3 6", "or 6 3", Failure::Graph(25)),
             ("count $14", "count 4398046511104", Failure::Graph(33)),
@@ -735,7 +716,7 @@ mod tests {
             get("part1.o64"),
             b"hit 1 0 1024\nhit 1 0 1\nstep 1 0 1\nhit $2 0 1024\nhit $2 0 1\nhit $2 0 2\n"
         );
-        assert_eq!(get("part1.o64p").len(), (2 + 6 * 6) * 8);
+        assert_eq!(std::str::from_utf8(get("part1.nodes")).unwrap().lines().count(), 6);
         let exact = expand("128\n0 1").unwrap();
         assert_eq!(exact.len(), 2);
         assert_eq!(exact[1].steps, 0);
@@ -817,7 +798,11 @@ mod tests {
         let c = compile("transpose 128 0 0\ntranspose 72057594037927936 0 0", "").unwrap();
         assert_eq!(a.words, b.words);
         assert_ne!(a.nodes, b.nodes);
-        assert_eq!(a.spec, c.spec);
+        assert_eq!(a.spec, b.spec);
+        assert_eq!(a.proof, b.proof);
+        assert_eq!(a.words[1][5], c.words[1][5]);
+        assert_ne!(a.spec, c.spec);
+        assert_ne!(a.proof, c.proof);
         assert_ne!(a.words, c.words);
         assert_ne!(a.rust, c.rust);
         assert!(parse("").is_err());
@@ -850,20 +835,8 @@ mod tests {
         assert_eq!(
             f.words,
             vec![
-                CLOSED,
-                2,
-                3,
-                0,
-                128,
-                0,
-                0,
-                128 ^ (1 << 56),
-                3,
-                1,
-                0,
-                0,
-                0,
-                128 ^ (1 << 56)
+                [3, 0, 128, 0, 0, 128 ^ (1 << 56)],
+                [3, 1, 0, 0, 0, 128 ^ (1 << 56)],
             ]
         );
         for (i, line) in include_str!("../../../tests/example.goal")
@@ -875,7 +848,7 @@ mod tests {
                 .skip(1)
                 .map(|s| s.parse().unwrap())
                 .collect();
-            assert_eq!(fields[0] ^ f.words[7 + 6 * i], fields[3]);
+            assert_eq!(fields[0] ^ f.words[i][5], fields[3]);
         }
         for bad in [
             "",
