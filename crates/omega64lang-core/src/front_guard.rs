@@ -20828,10 +20828,8 @@ pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
         && matches!(d[265].kind,Kind::Call(k) if k == render)
 }
 
-/// Check the publication tail separately. Keeping this proof boundary apart
-/// from the historical render check prevents the extra producer predicate from
-/// entering the large op_names proof while the public compiler gate still
-/// requires both checks.
+/// Each rendered part must be published from the same source buffer
+/// under its own prefix and the literal .o64 extension.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> ordered_publication_code(fs@,bytes@,main,names,ordered,render),
 ))]

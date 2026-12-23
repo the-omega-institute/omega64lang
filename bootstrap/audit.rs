@@ -127,7 +127,7 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
 
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary ece3bdcce1b9ac1b862a0ccbca59cfb791381fb20312be8f643b950cac8c8057 从同一份编译器源码解析函数名和唯一的列证明调用位置，交给已证入口和行参数检查器，返回首项协议错误。
+// verus-boundary 355c7d4d7266e39ff8ce3b6c76133b71c5d1ccf9171e4055f706726e70689d41 从同一份源码解析函数名和列证明调用位置，交给已证的分段发布和行参数检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     use omega64lang_core::front_guard::{check_ordered_publication, check_render_rows};
     let program = source::parse(input)?;
