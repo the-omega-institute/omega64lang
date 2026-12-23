@@ -5917,6 +5917,23 @@ mod call_regressions {
         assert_eq!((begin.len(),end.len()),(2,2));
         let table = trace[begin[0]].5;
         assert!(table>5 && end[0]<begin[1]);
+        // PC237 exits the scan. PC276 returns to the very same header
+        // after the first publication, with the same table and a new index.
+        let index = pcs(244);
+        assert_eq!(index.len(),2);
+        let (first_head,second_head) = (index[0],index[1]);
+        assert!(first_head<begin[0] && end[0]<second_head && second_head<begin[1]);
+        assert_eq!((trace[first_head-1].2,trace[second_head-1].2),(237,276));
+        assert_eq!((trace[first_head].3,trace[first_head].5),(0,table));
+        assert_eq!((trace[second_head].3,trace[second_head].5),(1,table));
+        let startup = &trace[..first_head];
+        assert!(startup.windows(2).any(|w| (w[0].1,w[0].2,w[1].1,w[1].2)==(2,243,2,49)));
+        assert!(startup.iter().any(|p| (p.0,p.1,p.2)==(ordered,2,48)
+            && fs[p.0].code[p.2].kind == Kind::Local(Local::Set(23))));
+        assert!(startup.iter().filter(|p|p.1==2).all(|p|
+            p.0==ordered && p.2<244 && p.3==0 &&
+            !matches!(fs[p.0].code[p.2].kind, Kind::Local(Local::Set(10))
+                | Kind::Return | Kind::Finish)));
         let first = |i:usize,j:usize| trace[i..j].iter().all(|p|(p.1,p.2)!=(2,272));
         assert!(!first(begin[0],end[1]));
         for i in 0..2 {

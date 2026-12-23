@@ -22091,16 +22091,20 @@ impl RowTrace {
 
     // Only the original caller depth marks a visit boundary. A nested
     // call may run the same program counter at a different depth.
-    spec fn first_counter(self) -> bool {
+    spec fn first_at(self,pc:usize) -> bool {
         forall |j:int| 0 <= j < self.ready.len() ==> {
             let a = #[trigger] self.points[j];
-            a.callers.len() == self.points[0].callers.len() ==> a.active.vm.frame.pc != 272
+            a.callers.len() == self.points[0].callers.len() ==> a.active.vm.frame.pc != pc
         }
+    }
+
+    spec fn index_live(self,fs:Seq<Function>) -> bool {
+        self.live_slot(fs,0,self.ready.len() as int,self.points[0].callers.len(),10)
     }
 
     spec fn visit_slots(self,fs:Seq<Function>) -> bool {
         let d = self.points[0].callers.len();
-        &&& self.live_slot(fs,0,self.ready.len() as int,d,10)
+        &&& self.index_live(fs)
         &&& self.live_slot(fs,0,self.ready.len() as int,d,23)
     }
 }
@@ -22164,7 +22168,6 @@ impl OrderedParts {
         let r = self.start;
         let d = r.points[0].callers.len();
         &&& r.ordered_edges(fs,bytes)
-        &&& r.live_slot(fs,0,r.ready.len() as int,d,10)
         &&& r.points.last() == self.at(0) && self.at(0).callers.len() == d
         &&& self.at(0).active.vm.frame.pc == 244
         &&& self.at(0).active.vm.stack.len() == self.at(0).active.vm.frame.base
@@ -22172,16 +22175,20 @@ impl OrderedParts {
         &&& self.stop.ordered_index_test(fs,id,self.exit) && self.exit.active.vm.frame.pc == 277
     }
 
+    /// The first index test can be identified by its location alone.
+    /// Earlier callers can still supply the lifetime directly.
     /// A segment stops on the first return to the counter at PC272.
     pub closed spec fn segmented(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
         &&& self.boundaries(fs,bytes,id)
-        &&& forall |i:int| 0 <= i < self.reads.len() ==> (#[trigger] self.reads[i]).body.first_counter()
+        &&& self.start.first_at(244) || self.start.index_live(fs)
+        &&& forall |i:int| 0 <= i < self.reads.len() ==> (#[trigger] self.reads[i]).body.first_at(272)
     }
 
     /// Existing records can instead identify the visit by the lifetimes
     /// of the index and table slots in the ordered frame.
     pub closed spec fn recorded(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
         &&& self.boundaries(fs,bytes,id)
+        &&& self.start.index_live(fs)
         &&& forall |i:int| 0 <= i < self.reads.len() ==> (#[trigger] self.reads[i]).body.visit_slots(fs)
     }
 
@@ -22208,15 +22215,19 @@ impl OrderedParts {
     proof fn ordered_index_start(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         id:usize,render:usize,launch:RowTrace,table:RowTrace,input:Seq<u8>)
         requires ordered_render_code(fs,bytes,main,names,id,render), self.boundaries(fs,bytes,id),
+            self.start.first_at(244) || self.start.index_live(fs),
             launch.main_ordered_steps(fs,bytes,main,names,table,self.start.points[0]),
             token_bytes(&launch.points[0].heaps.last(),1,input),
-        ensures self.position(id,0), self.start.kept_path(fs,bytes,0,1),
+        ensures self.position(id,0), self.start.kept_path(fs,bytes,0,1), self.start.index_live(fs),
     {
         let r = self.start;
         let a = r.points[0];
         launch.main_ordered_input(fs,bytes,main,names,id,render,table,a,input);
         r.ordered_table_zero(fs,bytes);
         let k = r.ready.len();
+        if !r.index_live(fs) {
+            r.ordered_start_prefix(fs,bytes,main,names,id,render,k as int);
+        }
         r.saved_slot(fs,bytes,0,0,k as int,a.callers.len(),10,k as int);
         r.table_prefix(fs,bytes,0,1,k);
         assert(r.points[k as int] == self.at(0));
@@ -29116,7 +29127,7 @@ impl RowTrace {
             self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
             self.points.last().callers.len() == self.points[0].callers.len(),
             self.points.last().active.vm.frame.pc == 272,
-            self.first_counter() || self.live_slot(fs,0,self.ready.len() as int,self.points[0].callers.len(),10),
+            self.first_at(272) || self.index_live(fs),
         ensures self.publish_returned(), self.visit_slots(fs),
     {
         let p = self.points;
@@ -29132,7 +29143,7 @@ impl RowTrace {
         assert(p[r+4].call(fs,p[r+5]));
         self.publish_finish(fs,bytes,t,r+5);
         self.publish_next(fs,bytes,t,r+21);
-        if self.first_counter() {
+        if self.first_at(272) {
             assert(p[r+22].active.vm.frame.pc == 272);
             assert(r+22 == self.ready.len());
         } else {
@@ -51412,15 +51423,18 @@ impl TableBranch {
 #[cfg(verus_keep_ghost)]
 verus! {
 impl OrderedScan {
-    // The ordered procedure never assigns its third argument. PC251
-    // closes the conditional at PC249. That branch targets PC252,
-    // so its preceding delimiter cannot be an assignment.
+    // The scanner can write the table handle (PC48), but the segment
+    // counter is only assigned after entering the reader loop at PC244.
     #[verifier::spinoff_prover]
-    proof fn ordered_runtime_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+    proof fn ordered_start_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         id:usize,render:usize,p:int)
-        requires ordered_publication_code(fs,bytes,main,names,id,render),
-            valid_program(fs,PRIMITIVES@), 0 <= p < fs[id as int].code@.len(),
-        ensures fs[id as int].code@[p].kind != Kind::Local(Local::Set(2)),
+        requires ordered_render_code(fs,bytes,main,names,id,render), 0 <= p < 244,
+        ensures match fs[id as int].code@[p].kind {
+            Kind::Local(Local::Set(k)) => k < 24 && k != 10 && k != 2,
+            Kind::Return | Kind::Finish => false,
+            Kind::If(q) | Kind::Else(q) | Kind::Break(q) | Kind::End(Some(q)) => q <= 244,
+            _ => true,
+        },
     {
         let c = fs[id as int].code@;
         if p < 38 {
@@ -51435,6 +51449,22 @@ impl OrderedScan {
         } else if p < 156 {
         } else if p < 196 { assert(c[p].kind == ORDERED_RESUME@[p-156]);
         } else if p < 228 { assert(c[p].kind == INDEX_FIELDS@[p-196]);
+        }
+    }
+
+    // The ordered procedure never assigns its third argument. PC251
+    // closes the conditional at PC249. That branch targets PC252,
+    // so its preceding delimiter cannot be an assignment.
+    #[verifier::spinoff_prover]
+    proof fn ordered_runtime_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,p:int)
+        requires ordered_publication_code(fs,bytes,main,names,id,render),
+            valid_program(fs,PRIMITIVES@), 0 <= p < fs[id as int].code@.len(),
+        ensures fs[id as int].code@[p].kind != Kind::Local(Local::Set(2)),
+    {
+        let c = fs[id as int].code@;
+        if p < 244 {
+            Self::ordered_start_code(fs,bytes,main,names,id,render,p);
         } else if p == 251 {
             render_successor(fs,id,249,false);
             assert(!render_boundary(c,252));
@@ -51447,6 +51477,69 @@ impl OrderedScan {
 }
 
 impl RowTrace {
+    // Follow the original ordered frame through the scan. At greater
+    // depth the suspended instruction must itself be the recorded call.
+    #[verifier::spinoff_prover]
+    proof fn ordered_start_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,end:int)
+        requires ordered_render_code(fs,bytes,main,names,id,render),
+            self.kept_path(fs,bytes,0,1), self.first_at(244), 0 <= end <= self.ready.len(),
+            self.points[0].active.id == id, self.points[0].active.vm.frame.pc == 0,
+            self.points[0].active.slots.len() == 24,
+        ensures ({
+            let d = self.points[0].callers.len();
+            let p = self.owner(end,d);
+            &&& self.live_slot(fs,0,end,d,10)
+            &&& p.vm.frame.pc <= 244
+            &&& self.points[end].callers.len() > d ==> p.kind(fs) is Call && p.vm.frame.pc < 244
+        }),
+        decreases end,
+    {
+        if end == 0 { return; }
+        let d = self.points[0].callers.len();
+        let i = end-1;
+        self.ordered_start_prefix(fs,bytes,main,names,id,render,i);
+        self.saved_slot(fs,bytes,0,0,i,d,10,i);
+        let a = self.points[i];
+        let b = self.points[end];
+        let p = self.owner(i,d);
+        let q = self.owner(end,d);
+        let pc = p.vm.frame.pc;
+        assert(self.edge(fs,bytes,i));
+        assert(pc < 244);
+        OrderedScan::ordered_start_code(fs,bytes,main,names,id,render,pc as int);
+        if a.call(fs,b) {
+            assert(q == p);
+            if a.callers.len() == d { assert(p.kind(fs) == Kind::Call(b.active.id)); }
+        } else if a.resume(fs,b) {
+            assert(a.callers.len() > d);
+            if b.callers.len() == d {
+                assert(a.callers.last() == p);
+                assert(q.vm.frame.pc == pc+1);
+            } else { assert(q == p); }
+        } else {
+            assert(a.moved(fs,bytes,b,self.ready[i]));
+            if a.callers.len() == d {
+                match p.kind(fs) {
+                    Kind::End(Some(_)) | Kind::If(_) | Kind::Else(_) | Kind::Break(_) => {},
+                    _ => {},
+                }
+                assert(q.vm.frame.pc <= 244);
+            } else { assert(q == p); }
+        }
+        assert forall |j:int| 0 <= j < end implies {
+            let f = #[trigger] self.points[j];
+            &&& d <= f.callers.len()
+            &&& f.callers.len() == d ==> {
+                &&& match f.active.kind(fs) {
+                    Kind::Local(Local::Set(x)) => x != 10 && x < f.active.slots.len(),
+                    _ => true,
+                }
+                &&& !matches!(f.active.kind(fs),Kind::Return | Kind::Finish)
+            }
+        } by { if j == i {} else { assert(j < i); } }
+    }
+
     // The existing counter lifetime identifies the ordered frame even
     // during nested calls. Transfer that lifetime to the runtime slot.
     #[verifier::spinoff_prover]
@@ -51895,7 +51988,7 @@ impl RowTrace {
         requires ordered_publication_code(fs,bytes,main,names,id,render),
             valid_program(fs,PRIMITIVES@), render_writes(fs,render), render_masks(fs,m,render),
             self.ordered_edges(fs,bytes), self.ready.len() > 0,
-            self.first_counter() || self.live_slot(fs,0,self.ready.len() as int,self.points[0].callers.len(),10),
+            self.first_at(272) || self.index_live(fs),
             self.points.last().callers.len() == self.points[0].callers.len(),
             self.points.last().active.vm.frame.pc == 272,
             ({
