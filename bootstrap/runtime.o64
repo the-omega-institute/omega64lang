@@ -197,7 +197,7 @@ fn launch | src table :
     is_ordered if 2 write_mode 2 >src 3 >table end
   end
   src 0 eq if
-    `usage: omega64lang-cli [--ordered] INPUT genesis.mm0 NEW_DIR | --selectors INPUT selectors.mm0 NEW_DIR`
+    `usage: omega64lang-cli [--ordered] INPUT genesis.mm0 NEW_DIR | --selectors INPUT genesis.mm0 NEW_DIR`
     exit_error
   end
   src fresh read_into drop fresh drop table if table 2 read_into drop end fresh drop
