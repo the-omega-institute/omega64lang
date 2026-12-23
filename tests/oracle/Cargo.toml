@@ -20,4 +20,3 @@ path = "differential.rs"
 
 [dev-dependencies]
 omega64lang-core = { path = "../../crates/omega64lang-core" }
-omega64mm0-core = { git = "https://github.com/the-omega-institute/omega64mm0", rev = "beb259655fe3ecd7259184fc938723ee43d8bd7c" }

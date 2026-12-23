@@ -3,7 +3,7 @@
 ## 自举
 
 在仓库根目录运行 `sh verify.sh --bootstrap /绝对路径/新目录`。使用固定工具链 Rust 1.100.1。
-生产构建和自举无需旧内核。自举记录包含编译器源码摘要、种子摘要及 rustc 版本。完整验证另行执行[历史对照测试](tests/oracle/Cargo.toml)，由独立 Cargo 工作区和锁文件固定 0.1.0 依赖。
+自举记录包含编译器源码摘要、种子摘要及 rustc 版本。构建、自举和[差分测试](tests/oracle/Cargo.toml)的 Cargo 依赖均来自本仓。测试使用单独的工作区和锁文件。
 
 从交付目录调用 `C/compiler` 或 `B/compiler`。普通程序和各选项的参数见下文。用
 `C/compiler --self compiler.o64 新目录` 重新生成 Rust 与接线记录。
@@ -14,7 +14,7 @@
           移除 A -> B(S) -> C/program.rs -> rustc -> C/compiler
                           C(S) -> D/program.rs -> rustc -> D/compiler
 S + 每代 .rs 和 .nodes -> 独立审计器 -> 分段闭合核验 -> 逐字节检查
-B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> omega64mmX
+B 或 C + 业务程序 -> 行图 -> program.rs、program.nodes、program.mm0、program.mm1 -> omega64mmX
 ```
 
 | 模块 | 输入、职责与产物 |
@@ -29,7 +29,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 | [self](bootstrap/self.o64) | 自编译词法、原语表与函数声明输出 |
 | [front](bootstrap/front.o64) | 33 种业务操作、三槽引用与布局，每行保存原始参数、解析值、结果和来源 |
 | [selectors](bootstrap/selectors.o64) | 同一行图的选择器证明与计算表 |
-| [render](bootstrap/render.o64) | 生成普通程序 Rust、原生闭合见证、来源、MM0 与 MM1 |
+| [render](bootstrap/render.o64) | 生成普通程序 Rust、节点表、MM0 与 MM1 |
 | [ordered](bootstrap/ordered.o64) | 顺序规则和分段状态，按模式调度编译 |
 
 自编译模式使用单字栈语言，格式为 `fn 名 参数 | 局部变量 : 指令 ;`。局部变量初值为零。
@@ -70,7 +70,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 [机器原语审计](bootstrap/audit/machine.rs)独立解析谓词、机器过程和行包装，核对原语模板，重建并比较 Rust 前缀。解析器与重编码器属于受审查的 Rust。四种除法的证明覆盖全部 u64 参数下原语运算与生成分支的关系。
 审计器也从[登记的 Verus 模块](crates/omega64lang-core/src/native_proof.rs)逐字节还原运行时。候选和参考程序被一起改错时，独立的模块仍能拒绝。模块在生成代码上插入规格和证明。打印语句只检查原文。审计器还核对证明中拒绝条件的计算和实际行断言前的计算。
 
-33 个操作码的证明覆盖全部三个 u64 实参、[有效性](crates/omega64lang-core/src/native_laws.rs)、非法输入的原始零返回和有效输入的[冻结 K5 结果关系](crates/omega64lang-core/src/native_k5.rs)。K5 规格逐字摘自 0.1.0。对已解析的实参检查字面量元数，独立图检查保留原始引用标志和行号。实际行的断言在非法输入进入求值之前触发。独立关系闭合核验后，接收端用生成程序的元数、域检查和求值函数[复验原图与目标投影](crates/omega64lang-core/src/business_graph.rs)。证明覆盖复验成功与闭合图的双向等价，包括未使用槽的引用位。形状正确的图在失败时定位首个错误行。复验和入口字节核对共同提供逐行执行的前提。`emit_checked_row` 调用已验证的实际行函数，证明返回值与独立目标相等，并维持所有前行相等。[入口核对证明](crates/omega64lang-core/src/business_render.rs)从解析后的节点开始，证明比较成功时，整个主函数的实际字节逐行对应规范语句，包括十进制数值、引用标记和文件末尾。[输入检查](crates/omega64lang-core/src/business_input.rs)重新读取原始源码和目标字节。给定同一张助记符表，两次检查成功必然得到相同的节点和观测，能区分对第零行的引用和字面零。执行证明使用这组唯一的节点和观测。读取器证明符合这份字节语法的输入对均能读出，非空且等长的成功结果满足同一语法。两份原文及助记符表确定首个解析错误。与历史解析器的全域等价性及编译器接受全部有效源仍待证明。
+33 个操作码的证明覆盖全部三个 u64 实参、[有效性](crates/omega64lang-core/src/native_laws.rs)、非法输入的原始零返回和有效输入的[本地 K5 结果关系](crates/omega64lang-core/src/native_k5.rs)。构建与测试均无需引入外部内核包。对已解析的实参检查字面量元数，独立图检查保留原始引用标志和行号。实际行的断言在非法输入进入求值之前触发。独立关系闭合核验后，接收端用生成程序的元数、域检查和求值函数[复验原图与目标投影](crates/omega64lang-core/src/business_graph.rs)。证明覆盖复验成功与闭合图的双向等价，包括未使用槽的引用位。形状正确的图在失败时定位首个错误行。复验和入口字节核对共同提供逐行执行的前提。`emit_checked_row` 调用已验证的实际行函数，证明返回值与独立目标相等，并维持所有前行相等。[入口核对证明](crates/omega64lang-core/src/business_render.rs)从解析后的节点开始，证明比较成功时，整个主函数的实际字节逐行对应规范语句，包括十进制数值、引用标记和文件末尾。[输入检查](crates/omega64lang-core/src/business_input.rs)重新读取原始源码和目标字节。给定同一张助记符表，两次检查成功必然得到相同的节点和观测，能区分对第零行的引用和字面零。执行证明使用这组唯一的节点和观测。读取器证明符合这份字节语法的输入对均能读出，非空且等长的成功结果满足同一语法。两份原文及助记符表确定首个解析错误。与历史解析器的全域等价性及编译器接受全部有效源仍待证明。
 
 命令行把四份实际字节交给[已证判决函数](crates/omega64lang-core/src/business_verdict.rs)。成功时，固定助记符表下的原图和目标序列唯一，候选 Rust 恰由选定的前缀和规范入口组成。在规定的语句语义下，存在一条完整正常轨迹，且解码入口的每条完整正常轨迹都逐行符合目标及输出。
 
@@ -82,7 +82,7 @@ B 或 C + 业务程序 -> 行图 -> Rust 执行、原生见证、MM0 与 MM1 -> 
 
 ## 按列证明
 
-用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/3bcac26806520f308c066571bb79f2cefd9d4b52/spec/genesis.mm0)
+用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/dff407b0dd02a31917eb22912208b707689fd3e5/spec/genesis.mm0)
 编译使用 33 条指令中任意指令的程序。普通入口和 `--selectors` 都走这条路径。
 输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
 用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
@@ -129,7 +129,7 @@ target/release/omega64lang-cli tests/example.o64 column-genesis.mm0 target/examp
 
 每行一条指令，助记符后跟三个操作数。支持十进制、0x 十六进制和从零编号的前行引用，例如 `$0`。井号开始注释。程序限制 512 KiB 和 4096 条指令。输出目录必须尚不存在，失败时不使用任何残留产物。
 
-编译器一次解析所有节点。输入不可为空。空白、注释、前导零和同值十六进制字面量不影响原生证书。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/beb259655fe3ecd7259184fc938723ee43d8bd7c/spec/judgments.md#primitive-relations)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，所有产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
+编译器一次解析所有节点。输入不可为空。前导零和同值十六进制写法表示相同的数值。插入空行或注释行会改变后续节点记录的源行号和诊断位置。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/dff407b0dd02a31917eb22912208b707689fd3e5/spec/judgments.md#primitive-relations)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，所有产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
 
 ## 有序轨迹
 
@@ -141,7 +141,7 @@ Verus 检查单次守卫的分支与剩余字节扣减。复验方须从自己�
 
 ## 读取节点
 
-`program.nodes` 按输出顺序每行前十二列，依次为零基序号、从 1 开始的源行号、操作名、结果视图、引用位图、三个原始槽、三个已解析值、结果。只有 `tick` 还按步追加普通余数。以已解析的前两个操作数为初值，每步要求 b>0 且 r=a mod b，然后把 (a,b) 更新为 (b,r)。步数必须与结果相同，最后一个余数必须为零。例如 (55,34) 追加 `21 13 8 5 3 2 1 0`。整数用十进制无符号字，signed64 按补码解释。位图的最低三位依次标明三个槽，置位指向原始序号，未置位为字面量。例如 `transpose $0 0 0` 的位图为 1，第一个槽为 0。序号同步标识 Rust 变量、MM0 和 MM1 行以及原生证书的第 i 条记录。
+`program.nodes` 按输出顺序每行前十二列，依次为零基序号、从 1 开始的源行号、操作名、结果视图、引用位图、三个原始槽、三个已解析值、结果。只有 `tick` 还按步追加普通余数。以已解析的前两个操作数为初值，每步要求 b>0 且 r=a mod b，然后把 (a,b) 更新为 (b,r)。步数必须与结果相同，最后一个余数必须为零。例如 (55,34) 追加 `21 13 8 5 3 2 1 0`。整数用十进制无符号字，signed64 按补码解释。位图的最低三位依次标明三个槽，置位指向原始序号，未置位为字面量。例如 `transpose $0 0 0` 的位图为 1，第一个槽为 0。序号对应 Rust 变量及 MM0、MM1 中该行的两条定理。
 
 ## 布局和位序
 
@@ -165,6 +165,6 @@ and、or、xor 的两个引用须同类，移位量引用须为普通字。位�
 
 ## 执行核对
 
-两边共享 K0、源图、Rust 工具链和机器整数语义。参考实现使用打包并行运算和展开的四元数公式。[Rust 测试对照](crates/omega64lang-core/src/execute.rs) 逐槽处理。生成程序使用并行保护位，按基向量的异或下标和方向计算四元数积，先拓宽有符号分量，最后再取模字。除数、溢出和未用实参也参与核对。编译成功只表明可以运行，结果仍需与独立目标逐行比较。
+[差分测试](tests/oracle/differential.rs)用[逐槽字运算](crates/omega64lang-core/src/execute.rs)核对逐行结果和首个错误，用独立样例表检查源码和目标语法。命令行测试将同一组逐槽运算与 [replay_value](crates/omega64lang-core/src/business_graph.rs) 对照。两边共享 K0、Rust 工具链和机器整数语义。科研接收端另行提供独立目标。
 
 检查输出为每条指令列出有效和拒绝的调用次数，含重复边界。穷举六位平面掩码和值、三位坐标、六位地址、CRT 余数和各自越界一格。逐槽遍历 0 到 1023，并检查未命中和进位同时发生的情形。宽域使用固定位型、移位量 0 到 65、分量索引 0 到 4 和交叉输入。测试区分 i×j 和 j×i，也区分状态字相同的命中和未命中。Verus 在 Rust 对照和审计组件中覆盖数位、行号范围、引用解析、部分域约束、变化掩码、运行时中间位宽和部分结果界。两套运算的全域等价性仍靠差分提供有限证据。Verus 还检查矩阵、谓词与 cell 的部分引用前提以及位运算无法从标量凭空产生位板。语法解析、具体位置对应、引用视图转交与文件发布还依赖外部检查。

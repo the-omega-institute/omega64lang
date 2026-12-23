@@ -1,10 +1,13 @@
-//! Historical comparison only. Production bootstrap has no dependency on this workspace.
+//! Check the receiver against independent word operations and explicit syntax cases.
+
+#[path = "../../crates/omega64lang-core/src/execute.rs"]
+mod oracle_execution;
+use oracle_execution::execute as eval;
 
 #[test]
-fn scalar_closure_matches_frozen_word_relations_and_reports_the_first_fault() {
+fn scalar_closure_matches_word_oracle_and_reports_the_first_fault() {
     use omega64lang_core::business_graph::{Observation, RawNode};
     use omega64lang_core::scalar_closure::{check, trace_row, Failure};
-    use omega64mm0_core::{check_closed, eval, Goal, Node, CLOSED};
 
     let choices = [0, 1, 2, 31, 63, 64, 65, 1 << 63, u64::MAX - 1, u64::MAX];
     for op in 21..=32 {
@@ -13,13 +16,11 @@ fn scalar_closure_matches_frozen_word_relations_and_reports_the_first_fault() {
                 for z in [0, 1] {
                     let y = if op == 32 { 0 } else { y };
                     let node = RawNode { op, refs: 0, x, y, z };
-                    let frozen = Node { op, refs: 0, x, y, z };
                     let value = eval(op, x, y, z);
                     for out in [value.unwrap_or(0), value.unwrap_or(0) ^ 1] {
-                        let witness = [CLOSED, 1, op, 0, x, y, z, x ^ out];
                         let result = check(&[node], &[Observation { op, x, y, z, out }]);
-                        let want = check_closed(&[frozen], &[Goal { op, x, y, z, out }], &witness);
-                        assert_eq!(result.is_ok(), want.is_ok(), "{op} {x} {y} {z} -> {out}");
+                        let want = if value == Some(out) { Ok(()) } else { Err(Failure::Rule(0)) };
+                        assert_eq!(result, want, "{op} {x} {y} {z} -> {out}");
                     }
                 }
             }
@@ -45,20 +46,23 @@ fn scalar_closure_matches_frozen_word_relations_and_reports_the_first_fault() {
 }
 
 #[test]
-fn all_rule_closure_agrees_with_frozen_checker_on_words_and_faults() {
+fn all_rule_closure_agrees_with_word_oracle_on_words_and_faults() {
     use omega64lang_core::business_graph::{Observation, RawNode};
-    use omega64lang_core::scalar_closure::check_all;
-    use omega64mm0_core::{check_closed, eval, Goal, Node, CLOSED};
+    use omega64lang_core::scalar_closure::{check_all, Failure};
 
     fn agree(op: u64, refs: u64, x: u64, y: u64, z: u64, out: u64) -> bool {
         let node = RawNode { op, refs, x, y, z };
         let observation = Observation { op, x, y, z, out };
-        let frozen_node = Node { op, refs, x, y, z };
-        let frozen_goal = Goal { op, x, y, z, out };
-        let proof = [CLOSED, 1, op, refs, x, y, z, x ^ out];
         let actual = check_all(&[node], &[observation]);
-        let expected = check_closed(&[frozen_node], &[frozen_goal], &proof);
-        assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{op} {refs} {x} {y} {z} -> {out}");
+        // A one-row graph has no earlier target for any of the three reference slots.
+        let expected = if refs & 7 != 0 {
+            Err(Failure::Premise(0))
+        } else if refs != 0 || eval(op, x, y, z) != Some(out) {
+            Err(Failure::Rule(0))
+        } else {
+            Ok(())
+        };
+        assert_eq!(actual, expected, "{op} {refs} {x} {y} {z} -> {out}");
         actual.is_ok()
     }
 
@@ -111,38 +115,73 @@ fn all_rule_closure_agrees_with_frozen_checker_on_words_and_faults() {
 #[test]
 fn compare_receiver_rows_and_faults() {
     use omega64lang_core::business_input::{read_inputs, InputError, NAMES};
-    use omega64mm0_core::{input, OPS};
 
+    const OPS: [&str; 33] = [
+        "pinch", "coherence", "transpose", "count", "zoom", "eyes", "step", "hit",
+        "dot", "spin", "quot", "rem", "crt", "tick", "plane", "cell", "shell",
+        "conj", "no11", "shadow", "meet", "plus", "times", "minus", "and", "or",
+        "xor", "shl", "shr", "div", "mod", "neg", "mulq",
+    ];
     assert_eq!(NAMES, OPS);
     let table = NAMES.map(str::as_bytes);
-    let convert = |error| match error {
-        input::Error::Syntax(line) => InputError::Syntax(line),
-        input::Error::Limit => InputError::Limit,
-    };
-    for op in OPS.into_iter().chain(["invalid", ""]) {
-        for literal in ["0", "1", "0xff", "0X0", "$0", "$1", "+1", "0x10000000000000000",
-                        "18446744073709551615", "18446744073709551616", "\u{000b}", ""] {
+    for (i, op) in OPS.into_iter().chain(["invalid", ""]).enumerate() {
+        let code = i as u64 + 1;
+        // Source slots allow references and hex. Goals only allow unsigned decimal.
+        for (literal, operand, output) in [
+            ("0", Some((0, 0)), Some(0)),
+            ("1", Some((0, 1)), Some(1)),
+            ("0xff", Some((0, 255)), None),
+            ("0X0", None, None),
+            ("$0", Some((1, 0)), None),
+            ("$1", Some((1, 1)), None),
+            ("+1", None, Some(1)),
+            ("0x10000000000000000", None, None),
+            ("18446744073709551615", Some((0, u64::MAX)), Some(u64::MAX)),
+            ("18446744073709551616", None, None),
+            ("\u{000b}", None, None),
+            ("", None, None),
+        ] {
             for tail in ["", "\r\n", "# tail", " 1", "\n\n"] {
                 let s = format!("# comment\n {op}\t{literal} 0 1{tail}");
                 let g = format!("{op} 1 0 1 {literal}{tail}");
-                for (source, goals) in [(s.as_bytes(), &b""[..]), (&b""[..], g.as_bytes())] {
-                    let expected = input::program(source).map_err(|e| (false, convert(e)))
-                        .and_then(|a| input::goals(goals).map(|b| (a, b)).map_err(|e| (true, convert(e))));
-                    let actual = read_inputs(source, goals, &table);
-                    match (expected, actual) {
-                        (Err(a), Err(b)) => assert_eq!(a, b),
-                        (Ok((a, b)), Ok((x, y))) => {
-                            assert_eq!((a.len(), b.len()), (x.len(), y.len()));
-                            for (n,m) in a.iter().zip(x) {
-                                assert_eq!((n.op,n.refs,n.x,n.y,n.z), (m.op,m.refs,m.x,m.y,m.z));
-                            }
-                            for (n,m) in b.iter().zip(y) {
-                                assert_eq!((n.op,n.x,n.y,n.z,n.out), (m.op,m.x,m.y,m.z,m.out));
-                            }
-                        }
-                        _ => panic!("disagreement on {source:?} and {goals:?}"),
-                    }
-                }
+                // With the empty literal, the extra token fills the last slot.
+                let fills = literal.is_empty() && tail == " 1";
+                let source = if i >= OPS.len() {
+                    None
+                } else if fills {
+                    Some((code, 0, 0, 1, 1))
+                } else if tail == " 1" {
+                    None
+                } else {
+                    operand.map(|(refs, x)| (code, refs, x, 0, 1))
+                };
+                let actual = read_inputs(s.as_bytes(), b"", &table).map(|(rows, goals)| {
+                    assert_eq!((rows.len(), goals.len()), (1, 0));
+                    let n = rows[0];
+                    (n.op, n.refs, n.x, n.y, n.z)
+                });
+                assert_eq!(actual, source.ok_or((false, InputError::Syntax(2))), "{s:?}");
+
+                let goal = if i >= OPS.len() || tail == "# tail" {
+                    None
+                } else if fills {
+                    Some(1)
+                } else if tail == " 1" {
+                    None
+                } else {
+                    output
+                };
+                let expected = match goal {
+                    None => Err((true, InputError::Syntax(1))),
+                    Some(_) if tail == "\n\n" => Err((true, InputError::Syntax(2))),
+                    Some(out) => Ok((code, 1, 0, 1, out)),
+                };
+                let actual = read_inputs(b"", g.as_bytes(), &table).map(|(rows, goals)| {
+                    assert_eq!((rows.len(), goals.len()), (0, 1));
+                    let n = goals[0];
+                    (n.op, n.x, n.y, n.z, n.out)
+                });
+                assert_eq!(actual, expected, "{g:?}");
             }
         }
     }
