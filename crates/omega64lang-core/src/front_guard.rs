@@ -12261,6 +12261,35 @@ impl ColumnCall {
             r.active.vm.stack,r.active.vm.fuel,self.dropped.stack,self.dropped.fuel)
     }
 
+    // Derive the three Get effects before instantiating the callee's
+    // quantified slot layout. Only this step needs the allocation history.
+    proof fn pushed(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>)
+        requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
+            self.buffers.start.active.slots.len() == 36,
+            self.buffers.start.active.vm.stack.len() == self.buffers.start.active.vm.frame.base,
+        ensures ({
+            let a = self.buffers.next;
+            let c = self.caller;
+            let l = a.active.slots;
+            &&& self.buffers.steps(fs,parent) && c.call(fs,self.init.at[0])
+            &&& c.active.id == parent && c.active.slots == l && c.active.vm.frame.pc == 21
+            &&& c.active.vm.frame.base == a.active.vm.frame.base
+            &&& c.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& c.callers == a.callers && c.heaps == a.heaps
+            &&& c.active.vm.stack == a.active.vm.stack.push(l[25]).push(l[26]).push(l[27])
+            &&& c.active.vm.fuel+3 == a.active.vm.fuel
+        }),
+    {
+        reveal(ColumnCall::steps);
+        self.buffers.advance(fs,parent);
+        let a = self.buffers.next;
+        let l = a.active.slots;
+        assert(self.read[0].frame.pc == 19 && self.read[0].stack == a.active.vm.stack.push(l[25]));
+        assert(self.read[1].frame.pc == 20 && self.read[1].stack == self.read[0].stack.push(l[26]));
+        assert(self.caller.active.vm.frame.pc == 21 &&
+            self.caller.active.vm.stack == self.read[1].stack.push(l[27]));
+    }
+
     proof fn transfer(self, fs: Seq<Function>, parent: usize, id: usize, bytes: Seq<u8>)
         requires column_call_code(fs,parent,id,bytes), self.steps(fs,parent,id,bytes),
             self.buffers.start.active.slots.len() == 36,
@@ -12281,16 +12310,12 @@ impl ColumnCall {
             &&& b.active.slots[3].value == 0 && b.heaps == a.heaps && b.active.vm.fuel+6 == a.active.vm.fuel
         }),
     {
-        reveal(ColumnCall::steps);
-        self.buffers.advance(fs,parent);
+        self.pushed(fs,parent,id,bytes);
         let a = self.buffers.next;
         let c = self.caller;
         let s = a.active.vm.stack;
         let l = a.active.slots;
         let first = self.init.at[0];
-        assert(self.read[0].frame.pc == 19 && self.read[0].stack == s.push(l[25]));
-        assert(self.read[1].frame.pc == 20 && self.read[1].stack == self.read[0].stack.push(l[26]));
-        assert(c.active.vm.frame.pc == 21 && c.active.vm.stack == self.read[1].stack.push(l[27]));
         assert(first.active.id == id && first.active.vm.frame.base == s.len());
         assert(ext_equal(c.active.vm.stack.take(s.len() as int),s));
         assert(first.active.slots[0] == l[25] && first.active.slots[1] == l[26]
@@ -18743,6 +18768,20 @@ impl RowTrace {
 }
 }
 
+/// The ten local instructions, equality and branch preceding Call.
+/// The eight argument pops are already in the callee's charge.
+pub const CLOCK_DISPATCH_FUEL:u64 = 15;
+/// A proved ceiling for clock_row_covered, also checked against the
+/// ordinary meter's independently priced selector arm. The full dynamic
+/// call price and the other arms still participate in the row check.
+pub const CLOCK_COVERED_FUEL:u64 = 23_933;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == clock_row_space(rest)))]
+pub fn check_clock_row(rest:u64) -> bool {
+    rest as u128 + CLOCK_DISPATCH_FUEL as u128 + CLOCK_COVERED_FUEL as u128
+        <= crate::business_bounds::FUEL_PER_ROW as u128
+}
+
 /// The tick arm must test the operation and read the resolved operands,
 /// preserving the four table handles, the row result and the nodes handle.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> clock_site(fs@,parent,clock,pc as int)))]
@@ -18768,6 +18807,48 @@ pub fn check_clock_site(fs:&[Function],parent:usize,clock:usize,pc:usize) -> boo
         && matches!(c[pc+2].kind,Kind::Else(dst) if pc+3 < dst && dst < c.len())
 }
 
+/// Check the outer loop and the straight-line segment between the four
+/// field loads and the tick arm. No local may replace the nodes handle.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==>
+    clock_dispatch(fs@,parent,clock,head as int,end as int,read as int,call as int)))]
+pub fn check_clock_dispatch(fs:&[Function],parent:usize,clock:usize,
+    head:usize,end:usize,read:usize,call:usize) -> bool {
+    if parent >= fs.len() || !check_clock_site(fs,parent,clock,call)
+        || !check_column_buffers(fs,parent) || head < 18
+        || !check_column_reads(fs,parent,read) || head >= read || call >= end
+        || call < 34 || read > call-34 { return false; }
+    let c = &fs[parent].code;
+    if end >= c.len() || !matches!(c[head].kind,Kind::Loop)
+        || !matches!(c[end].kind,Kind::End(Some(i)) if i==head) { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant c@ == fs@[parent as int].code@, parent < fs.len(), call < end < c.len(),
+            i <= c.len(), 18 <= head < read, read+22 <= call-12,
+            forall |j:int| 0 <= j < i ==> #[trigger] clock_live(c@[j].kind,j,head as int,read as int,call as int),
+        decreases c.len()-i,
+    ))]
+    while i < c.len() {
+        let op = c[i].kind;
+        // Stores on the back edge would also corrupt the next row.
+        if matches!(op,Kind::Local(Local::Set(0|3)))
+            || (i >= 18 && matches!(op,Kind::Local(Local::Set(23|24|25|26))))
+            || (head < i && i < call && matches!(op,Kind::Loop)) {
+            return false;
+        }
+        if read+22 <= i && i < call-12 {
+            match op {
+                Kind::Local(Local::Set(7|8|9|28)) => return false,
+                Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } | Kind::Call(_) => {},
+                _ => return false,
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(clock_live(c@[i as int].kind,i as int,head as int,read as int,call as int)); }
+        i += 1;
+    }
+    true
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> division_site(fs@,parent,div,pc as int)))]
 pub fn check_division_site(fs:&[Function],parent:usize,div:usize,pc:usize) -> bool {
     if parent >= fs.len() || div >= parent || pc < 8 { return false; }
@@ -18786,6 +18867,10 @@ pub fn check_division_site(fs:&[Function],parent:usize,div:usize,pc:usize) -> bo
 #[cfg(verus_keep_ghost)]
 verus! {
 
+pub open spec fn clock_row_space(rest:u64) -> bool {
+    rest + CLOCK_DISPATCH_FUEL + CLOCK_COVERED_FUEL <= crate::business_bounds::FUEL_PER_ROW
+}
+
 pub open spec fn clock_site(fs:Seq<Function>,parent:usize,clock:usize,pc:int) -> bool {
     let c = fs[parent as int].code@;
     &&& clock < parent < fs.len() && 12 <= pc && pc+3 < c.len()
@@ -18802,6 +18887,26 @@ pub open spec fn clock_site(fs:Seq<Function>,parent:usize,clock:usize,pc:int) ->
     &&& c[pc-1].kind == Kind::Local(Local::Get(3))
     &&& c[pc].kind == Kind::Call(clock) && c[pc+1].kind == Kind::Op(22)
     &&& match c[pc+2].kind { Kind::Else(dst) => pc+3 < dst && dst < c.len(), _ => false }
+}
+
+pub open spec fn clock_live(op:Kind,i:int,head:int,read:int,call:int) -> bool {
+    &&& op != Kind::Local(Local::Set(0)) && op != Kind::Local(Local::Set(3))
+    &&& i >= 18 ==> !matches!(op,Kind::Local(Local::Set(23|24|25|26)))
+    &&& head < i < call ==> op != Kind::Loop
+    &&& read+22 <= i < call-12 ==> match op {
+        Kind::Local(Local::Set(k)) => k != 7 && k != 8 && k != 9 && k != 28,
+        Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } | Kind::Call(_) => true,
+        _ => false,
+    }
+}
+
+pub open spec fn clock_dispatch(fs:Seq<Function>,parent:usize,clock:usize,
+    head:int,end:int,read:int,call:int) -> bool {
+    let c = fs[parent as int].code@;
+    &&& clock_site(fs,parent,clock,call) && column_reads(fs,parent,read)
+    &&& column_buffers_code(fs,parent) && 18 <= head < read && read+22 <= call-12 && call < end < c.len()
+    &&& c[head].kind == Kind::Loop && c[end].kind == Kind::End(Some(head as usize))
+    &&& forall |i:int| 0 <= i < c.len() ==> #[trigger] clock_live(c[i].kind,i,head,read,call)
 }
 
 pub open spec fn division_site(fs:Seq<Function>,parent:usize,div:usize,pc:int) -> bool {
@@ -35517,8 +35622,13 @@ impl ColumnCall {
             &&& e.words()[s]@ == h.words()[s]@ + text && text.len() <= 624
             &&& e.used() <= h.used()+3824 && e.active() <= h.active()+3824
             &&& w.board.bodies.len() == 20 && w.next.active.kind(fs) == Kind::Finish
-            &&& start == c.active.vm.fuel+15 && start == a.vm.fuel+23
+            &&& start == c.active.vm.fuel+CLOCK_DISPATCH_FUEL && start == a.vm.fuel+23
             &&& start == left+460+52*m+q.trial_cost()+q.guard_cost()+increment_ticks(m)+board_ticks(sel,20)
+            &&& clock_row_covered(g.x,g.y,m) ==> {
+                &&& c.active.vm.fuel <= left+CLOCK_COVERED_FUEL
+                &&& forall |rest:u64| #[trigger] clock_row_space(rest) ==>
+                    start+rest <= left+crate::business_bounds::FUEL_PER_ROW
+            }
             &&& m < 4 ==> start <= left+15+19055
             &&& 4 <= m < 28 ==> start <= left+15+clock_terminal_bound(g.x,g.y,m)
             &&& 4 <= m < 28 && (bounded_groups(g.y,m) || double_absent(g.x,g.y) || m >= 22)
@@ -35548,6 +35658,9 @@ impl ColumnCall {
             g.x,g.y,g.out);
         self.generated_clock(fs,parent,id,bytes,run,extra,tail,clock,reader,board,inc,d,w,neg,
             word,trial,guard,path.points.last(),p,q);
+        if clock_row_covered(g.x,g.y,g.out) {
+            clock_row_price(g.x,g.y,g.out,path.points.last().active.vm.fuel,w.next.active.vm.fuel);
+        }
     }
 
     /// Link the continuous expansion trace to the actual appended bytes.
@@ -36517,6 +36630,49 @@ pub open spec fn clock_111_bound(x:u64,y:u64,m:u64) -> int {
     445+52*m+30+61+1020
         +24+trial_start_cost(x,y,m)+122*m+16+42*m
         +(if y <= 16384 {222*m} else {955*m})+20*128
+}
+
+/// Select by the original pair and the proved division count. Even when
+/// the coarse width class does not fit, a completed first sweep or an
+/// early hit on the last missing slot can bound the second sweep.
+pub open spec fn clock_row_covered(x:u64,y:u64,m:u64) -> bool {
+    ||| m <= 9 || m >= 22 || y <= 16384 || y <= 1073741824 && m <= 14
+    ||| clock_group_bound(x,y,m) <= CLOCK_COVERED_FUEL
+    ||| first_sweep_full(x,y,m) || first_sweep_needs_101(x,y,m)
+    ||| first_sweep_needs_111(x,y,m)
+        && (m <= 16 || clock_single_bound(x,y,m,15) <= CLOCK_COVERED_FUEL)
+    ||| first_sweep_needs_100(x,y,m)
+        && (m <= 13 || clock_single_bound(x,y,m,12) <= CLOCK_COVERED_FUEL)
+    ||| first_sweep_needs_both(x,y,m)
+        && (m <= 15 || clock_mixed_bound(x,y,m) <= CLOCK_COVERED_FUEL)
+}
+
+#[verifier::spinoff_prover]
+proof fn clock_row_price(x:u64,y:u64,m:u64,before:usize,after:usize)
+    requires 1 <= m <= 92, m == crate::native_k5::divisions(x,y), clock_row_covered(x,y,m),
+        m < 4 ==> before <= after+19055,
+        4 <= m < 28 ==> before <= after+clock_group_bound(x,y,m),
+        4 <= m < 28 ==> before <= after+clock_terminal_bound(x,y,m),
+        22 <= m < 28 ==> before <= after+17100,
+        m >= 28 ==> before <= after+6335,
+        1 <= m < 28 && first_sweep_full(x,y,m) ==> before <= after+6400,
+        first_sweep_needs_101(x,y,m) ==> before <= after+clock_101_bound(x,y,m),
+        first_sweep_needs_111(x,y,m) ==> before <= after+clock_single_bound(x,y,m,15),
+        first_sweep_needs_100(x,y,m) ==> before <= after+clock_single_bound(x,y,m,12),
+        first_sweep_needs_both(x,y,m) ==> before <= after+clock_mixed_bound(x,y,m),
+    ensures before <= after+CLOCK_COVERED_FUEL,
+{
+    if 4 <= m < 22 {
+        if m <= 9 || y <= 16384 || y <= 1073741824 && m <= 14 {
+            assert(clock_terminal_bound(x,y,m) <= CLOCK_COVERED_FUEL);
+        } else if first_sweep_needs_111(x,y,m) {
+            single_cost_limit(x,y,15);
+        } else if first_sweep_needs_100(x,y,m) {
+            single_cost_limit(x,y,12);
+        } else if first_sweep_needs_both(x,y,m) {
+            mixed_cost_limit(x,y);
+        }
+    }
 }
 
 // The last trial of a pair includes a call to div_used only below four

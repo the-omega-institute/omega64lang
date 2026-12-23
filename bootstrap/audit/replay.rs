@@ -3220,6 +3220,15 @@ mod call_regressions {
         (11809,16383,16,16472,17060),
         (11823,16384,16,16325,17060),
         (12098,16385,16,16619,25907),
+        // Same quotients at adjacent round counts. Price the entire
+        // chain as well as the initial divisor class, even on early exits.
+        (73014444032,118111600640,9,24350,22980),
+        (118111600640,191126044672,10,26461,25091),
+        (395313152,639631360,14,23845,23265),
+        (639631360,1034944512,15,25166,24586),
+        (6765,10946,20,19291,20026),
+        (10946,17711,21,20032,32514),
+        (17711,28657,22,20775,33837),
     ];
 
     const DOUBLE_ABSENCE_SLOTS: u64 = (1<<12) | (1<<15);
@@ -4101,6 +4110,8 @@ mod call_regressions {
             let (goal,sound,nodes,used,result) = run(&fs,n as u64,exact,Some((x,y)));
             result.unwrap_or_else(|err| panic!("{x}/{y} n={n} exact={exact}: {err}"));
             assert_eq!(used,exact,"{x}/{y} n={n}");
+            let covered=omega64lang_core::front_guard::CLOCK_COVERED_FUEL as usize;
+            assert!(used<=covered,"{x}/{y} actual call {used}");
             if (x,y)==(10,15) {
                 // Counting 0->1->2->3 uses 000, 001, 010, 100 and 110.
                 assert_eq!((delta,increments,board_fee,used),(2614,54,999,4268));
@@ -4172,6 +4183,9 @@ mod call_regressions {
                 let (rate,tail)=width_credit_rates(y);
                 let credit_limit=1596+start+216*n+29*128+rate*(n-1)+tail;
                 assert!(used<=credit_limit,"{x}/{y}: {used} > {credit_limit}");
+                if n<=9 || n<=14 && y<=1073741824 || n<=21 && y<=16384 {
+                    assert!(credit_limit<=covered,"{x}/{y}: {credit_limit}");
+                }
                 if n<=6 || n<=9 && y<=1073741824 || n<=16 && y<=16384 {
                     assert!(credit_limit<=17100,"{x}/{y}: {credit_limit}");
                     assert!(used<=17100,"{x}/{y}: {used}");
@@ -4189,6 +4203,7 @@ mod call_regressions {
                     assert!(n<22);
                     let limit=6222+start+216*n+mixed_prefix_cost(x,y);
                     assert!(used<=limit,"{x}/{y}: {used}");
+                    if n<=15 { assert!(limit<=covered); }
                     if n<=9 || y<=16384 { assert!(limit<=17100); }
                 } else if mask==57088 {
                     let limit=5308+start+435*n;
@@ -4198,6 +4213,7 @@ mod call_regressions {
                     assert!(n<22);
                     let cost=if y<=16384 {438} else {1171};
                     let old_limit=4156+start+cost*n;
+                    if n<=16 { assert!(old_limit<=covered); }
                     let (calls,fees,hit)=single_prefix_cost(x,y,mask);
                     let limit=4156+start+216*n+fees;
                     assert!(limit<=old_limit,"{x}/{y}: {limit} > {old_limit}");
@@ -4222,6 +4238,7 @@ mod call_regressions {
                     let (calls,fees,hit)=single_prefix_cost(x,y,mask);
                     let limit=4156+start+216*n+fees;
                     assert!(used<=limit,"{x}/{y}: {used}");
+                    if n<=13 { assert!(limit<=covered); }
                     if y<=16384 || n<=9 { assert!(limit<=17100); }
                     match (x,y) {
                         (38,27) => assert_eq!((calls,fees,hit,limit),(4,686,false,5771)),
@@ -6163,6 +6180,37 @@ mod call_regressions {
         let rows = vm.heap.buffers()[vm.stats.parse_args[0].table as usize].clone();
         assert!(bound_parse(src, &rows));
         (vm.files.remove("program.rs").unwrap(), vm.files.remove("program.nodes").unwrap(), rows)
+    }
+
+    #[test]
+    fn clock_row_reaches_the_saved_nodes_through_render() {
+        let src = b"tick 10 5 0\ntick 9 9 0\n";
+        let good = saved_render(COMPILER,src);
+        assert_eq!(good.1,b"0 1 tick word64 0 10 5 0 10 5 0 1 0\n1 2 tick word64 0 9 9 0 9 9 0 1 0\n");
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+        let call = "x y witness sound sums pairs out nodes clock_board";
+        let wrong = COMPILER.replacen(call,"y y witness sound sums pairs out nodes clock_board",1);
+        assert_ne!(wrong,COMPILER);
+        assert_eq!(saved_render(&wrong,src),good);
+        for (from,to) in [
+            (call,"y y witness sound sums pairs out nodes clock_board"),
+            (call,"x y witness sound sums pairs out witness clock_board"),
+            (call,"x y witness sound sums pairs out nodes long_div"),
+            ("rows at 5 plus get >x","rows at 2 plus get >x"),
+            ("sound board cat\n    op 14","sound board cat y >x\n    op 14"),
+            ("sound board cat\n    op 14","sound board cat witness >nodes\n    op 14"),
+            ("sound board cat\n    op 14","sound board cat sound >witness\n    op 14"),
+            ("nodes nl drop\n    witness close cat","nodes nl drop witness >nodes\n    witness close cat"),
+            ("nodes nl drop\n    witness close cat","nodes nl drop sums >pairs\n    witness close cat"),
+        ] {
+            let changed = COMPILER.replacen(from,to,1);
+            assert_ne!(changed,COMPILER);
+            assert!(crate::check_compiler_entry(changed.as_bytes()).is_err(),"{to}");
+        }
+        let bad_dst = COMPILER.replacen(call,"x y witness sound sums pairs out witness clock_board",1);
+        let bad = saved_render(&bad_dst,src);
+        assert_eq!((bad.0,bad.2),(good.0,good.2));
+        assert_eq!(bad.1,b"0 1 tick word64 0 10 5 0 10 5 0 1\n1 2 tick word64 0 9 9 0 9 9 0 1\n");
     }
 
     #[test]

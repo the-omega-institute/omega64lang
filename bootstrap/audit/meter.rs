@@ -4,6 +4,9 @@ use omega64lang_core::business_bounds::{
     COMPILER_FUEL, FUEL_FIXED, FUEL_PER_PHYSICAL_LINE, FUEL_PER_ROW, FUEL_PER_SOURCE_BYTE,
     MACHINE_FUEL_BOUND, ordinary_front_line_visits,
 };
+use omega64lang_core::front_guard::{
+    check_clock_row, CLOCK_COVERED_FUEL, CLOCK_DISPATCH_FUEL,
+};
 use std::collections::BTreeMap;
 
 // Source units and their order are the same as in bootstrap/build.sh.
@@ -75,7 +78,13 @@ impl<'a> Meter<'a> {
     // Bounds include the closing guard. Each loop bound here applies per
     // invocation, so a conditional can take the larger arm on every visit.
     fn cost(&self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>) -> u64 {
-        self.weighted_cost(name, loops, calls, false, |parent, visits| parent * visits)
+        self.cost_on(name, loops, calls, None)
+    }
+
+    fn cost_on(
+        &self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>, branch: Option<(usize, bool)>,
+    ) -> u64 {
+        self.weighted_cost(name, loops, calls, false, |parent, visits| parent * visits, branch)
     }
 
     // Use this only for whole calls with fixed visit limits. A difference
@@ -266,12 +275,12 @@ impl<'a> Meter<'a> {
     // Here each bound counts visits across the full call, including
     // visits from every invocation by its enclosing loops.
     fn aggregate_cost(&self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>) -> u64 {
-        self.weighted_cost(name, loops, calls, true, |_, visits| visits)
+        self.weighted_cost(name, loops, calls, true, |_, visits| visits, None)
     }
 
     fn weighted_cost(
         &self, name: &str, loops: &[u64], calls: &BTreeMap<usize, u64>,
-        aggregate: bool, loop_weight: impl Fn(u64, u64) -> u64,
+        aggregate: bool, loop_weight: impl Fn(u64, u64) -> u64, branch: Option<(usize, bool)>,
     ) -> u64 {
         let f = &self.functions[self.indices[name]];
         let mut cost = f.args as u64;
@@ -292,20 +301,29 @@ impl<'a> Meter<'a> {
                     0
                 }
                 Kind::If(_) => {
-                    branches.push((cost + weight, 0));
+                    branches.push((pc, cost + weight, None));
                     cost = 0;
                     0
                 }
                 Kind::Else(_) => {
-                    branches.last_mut().unwrap().1 = cost;
+                    branches.last_mut().unwrap().2 = Some(cost);
                     cost = 0;
                     0
                 }
                 Kind::End(None) => {
-                    let (prefix, other) = branches.pop().unwrap();
+                    let (site, prefix, then_arm) = branches.pop().unwrap();
+                    let (then_arm, else_arm) = match then_arm {
+                        Some(then_arm) => (then_arm, cost),
+                        None => (cost, 0),
+                    };
                     // Aggregate bounds can cover different visits of the
                     // two arms. Both totals must then be charged.
-                    cost = prefix + if aggregate { cost + other } else { cost.max(other) };
+                    cost = prefix + match branch {
+                        Some((pc, true)) if pc == site => then_arm,
+                        Some((pc, false)) if pc == site => else_arm,
+                        _ if aggregate => then_arm + else_arm,
+                        _ => then_arm.max(else_arm),
+                    };
                     0
                 }
                 Kind::Break(_) | Kind::Return | Kind::Finish => 0,
@@ -2003,8 +2021,18 @@ fn parse_row_cost(meter: &Meter<'_>, calls: &BTreeMap<usize, u64>) -> u64 {
 
 #[test]
 fn ordinary_meter_is_derived_from_compiler_instructions() {
-    let meter = Meter::new();
-    let calls = compiler_calls(&meter);
+    ordinary_meter(&Meter::new());
+}
+
+fn ordinary_meter(meter: &Meter<'_>) -> u64 {
+    let parent = meter.indices["sel_column_proofs"];
+    let clock = meter.indices["clock_board"];
+    let code = &meter.functions[parent].code;
+    let call = super::clock_call(&meter.functions, parent, clock).unwrap();
+    let dispatch = call - 12;
+    let branch = call - 9;
+
+    let calls = compiler_calls(meter);
     let line_end = |n| meter.cost("line_end", &[n], &calls);
     let fields_of = |outer, inner| meter.cost("fields_of", &[outer, inner], &calls);
     let parse = |n| meter.cost("parse", &[n], &calls);
@@ -2014,7 +2042,7 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     for name in ["sum_word","div_used","guard_set","div_board","dictionary","long_div","clock_slots","clock_board","crt_board","lane_board","component_board","count_board"] {
         println!("{name} {}",calls[&meter.indices[name]]);
     }
-    let boards = |n, table| meter.cost("sel_column_proofs", &[n, 65], table);
+    let boards = |n, selected| meter.cost_on("sel_column_proofs", &[n, 65], &calls, selected);
 
     let line_scan = line_end(1) - line_end(0);
     let fields_outer = fields_of(1, 0) - fields_of(0, 0);
@@ -2022,7 +2050,8 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     let parse_line = parse(1) - parse(0);
     let number_digit = number(1) - number(0);
     let number_end = number(0) + meter.closing_guard("number", "i", "token").unwrap();
-    let board_row = boards(1, &calls) - boards(0, &calls);
+    let board_setup = boards(0, None);
+    let board_row = boards(1, None) - board_setup;
     let render_row = render(1) - render(0);
 
     // ordinary_front_line_visits bounds line_end and the outer fields
@@ -2032,30 +2061,115 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     // per row. The two render loops each have one final guard visit.
     let per_byte = line_scan + fields_outer + fields_inner + number_digit;
     let per_line = line_end(0) + line_scan + fields_of(0, 0) + fields_outer + parse_line;
-    let per_row = 4 * fields_inner
+    let row_outside_boards = 4 * fields_inner
         + 3 * number_end
-        + parse_row_cost(&meter, &calls)
-        + board_row
+        + parse_row_cost(meter, &calls)
         + render_row;
+    let per_row = row_outside_boards + board_row;
     let fixed = 3
         + meter.cost("main", &[], &calls)
         + parse(1)
         + render(0) + meter.closing_guard("render", "at", "rows").unwrap()
-        + boards(0, &calls) + meter.closing_guard("sel_column_proofs", "at", "rows").unwrap();
+        + board_setup + meter.closing_guard("sel_column_proofs", "at", "rows").unwrap();
     assert!(per_byte <= FUEL_PER_SOURCE_BYTE);
     assert!(per_line <= FUEL_PER_PHYSICAL_LINE);
     println!("per_byte {per_byte} lines {per_line} per_row {per_row} fixed {fixed}, board_row {board_row}, render {render_row}");
-    println!("front {line_scan} {fields_outer} {fields_inner} {number_digit} board setup {}", boards(0, &calls));
+    println!("front {line_scan} {fields_outer} {fields_inner} {number_digit} board setup {board_setup}");
     assert!(fixed <= FUEL_FIXED);
-    // Isolate the competing paths so that a large clock bound cannot
-    // conceal a second overrun. The full check below always includes it.
-    let mut others = calls.clone();
-    others.insert(meter.indices["clock_board"], 0);
-    let non_clock = per_row - board_row + (boards(1, &others) - boards(0, &others));
-    println!("row excluding clock_board work {non_clock}");
+
+    let non_clock = row_outside_boards + (boards(1, Some((branch, false))) - board_setup);
+    let clock_row = row_outside_boards + (boards(1, Some((branch, true))) - board_setup);
+    let dispatch_ticks = code[dispatch..call].iter().map(|ins| match ins.kind {
+        Kind::If(_) => 1,
+        kind => instruction_ticks(kind, &calls),
+    }).sum::<u64>();
+    assert_eq!(dispatch_ticks, CLOCK_DISPATCH_FUEL);
+    // The child bound already includes its argument pops on entry.
+    let rest = clock_row.checked_sub(dispatch_ticks + calls[&clock])
+        .expect("clock row must include its dispatch and child");
+    let covered_row = u128::from(rest) + u128::from(CLOCK_DISPATCH_FUEL) + u128::from(CLOCK_COVERED_FUEL);
+    println!("non-clock row {non_clock}, clock row {clock_row}, rest {rest}, covered row {covered_row}");
+    assert!(check_clock_row(rest), "checked clock row exceeds FUEL_PER_ROW");
     assert!(non_clock <= FUEL_PER_ROW);
     assert!(per_row <= FUEL_PER_ROW);
     println!("source byte {per_byte}, physical line {per_line}, row {per_row}, fixed {fixed}");
+    rest
+}
+
+#[test]
+#[should_panic(expected = "clock_board must use the checked tick dispatch")]
+fn clock_row_rejects_a_same_cost_read_of_the_raw_reference() {
+    let changed = COMPILER.replace("rows at 5 plus get >x", "rows at 2 plus get >x");
+    assert_ne!(changed, COMPILER);
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "expected one clock_board call in sel_column_proofs")]
+fn clock_row_rejects_another_call_target_of_the_same_arity() {
+    let changed = COMPILER.replace("out nodes clock_board drop", "out nodes long_div drop");
+    assert_ne!(changed, COMPILER);
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "expected one clock_board call in sel_column_proofs")]
+fn clock_row_rejects_an_extra_call() {
+    let changed = COMPILER.replace("else\n      op 1 eq if 9241421688590303745 >y end",
+        "else\n      x y witness sound sums pairs out nodes clock_board drop\n      op 1 eq if 9241421688590303745 >y end");
+    assert_ne!(changed, COMPILER);
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock_board must use the checked tick dispatch")]
+fn clock_row_rejects_a_same_cost_dispatch_to_the_wrong_operation() {
+    let changed = COMPILER.replace("op 14 eq if\n      x y witness sound sums pairs out nodes clock_board",
+        "op 22 eq if\n      x y witness sound sums pairs out nodes clock_board");
+    assert_ne!(changed, COMPILER);
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock_board must use the checked tick dispatch")]
+fn clock_row_rejects_substituting_the_second_operand_for_the_first() {
+    let changed = COMPILER.replace("x y witness sound sums pairs out nodes clock_board",
+        "y y witness sound sums pairs out nodes clock_board");
+    assert_ne!(changed, COMPILER);
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+fn clock_row_measures_the_tick_arm_and_excludes_work_in_the_other_arm() {
+    let rest = ordinary_meter(&Meter::new());
+    assert_eq!(rest, 5152);
+    let changed = COMPILER.replace("else\n      op 1 eq if 9241421688590303745 >y end",
+        "else\n      0 drop op 1 eq if 9241421688590303745 >y end");
+    assert_ne!(changed, COMPILER);
+    assert_eq!(ordinary_meter(&Meter::parse(&changed)), rest);
+}
+
+fn clock_row_with_added_work(work: &str) -> String {
+    let at = "nodes nl drop\n    witness close cat";
+    let changed = COMPILER.replace(at, &format!("{work}{at}"));
+    assert_ne!(changed, COMPILER);
+    changed
+}
+
+#[test]
+fn clock_row_accepts_the_exact_row_limit_with_added_work() {
+    assert!(!omega64lang_core::front_guard::check_clock_row(u64::MAX));
+    // A literal and drop cost 3. Reading and restoring x costs 2.
+    let changed = clock_row_with_added_work(&format!("{}x >x ", "0 drop ".repeat(46)));
+    let rest = ordinary_meter(&Meter::parse(&changed));
+    assert_eq!(rest, 5152 + 140);
+}
+
+#[test]
+#[should_panic(expected = "checked clock row exceeds FUEL_PER_ROW")]
+fn clock_row_rejects_one_tick_over_the_row_limit_with_added_work() {
+    let changed = clock_row_with_added_work(&"0 drop ".repeat(47));
+    ordinary_meter(&Meter::parse(&changed));
 }
 
 #[test]

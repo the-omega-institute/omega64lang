@@ -125,9 +125,31 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+// verus-boundary 61f1f9c6acaed84278300d0bf8735510fa2697f8b286c42af71b519790b03e44 在已解析函数图上定位唯一调用、外层循环与读行位置，交给经验证的分派检查器并报告源码错误。
+fn clock_call(program:&[source::Function],parent:usize,clock:usize) -> Result<usize, &'static str> {
+    use omega64lang_core::{control::Local,front_guard::check_clock_dispatch};
+    use source::Kind;
+    let unique = "expected one clock_board call in sel_column_proofs";
+    let invalid = "clock_board must use the checked tick dispatch and resolved row fields";
+    let mut sites = program.iter().enumerate().flat_map(|(id, f)| {
+        f.code.iter().enumerate().filter_map(move |(pc, ins)| {
+            (ins.kind == Kind::Call(clock)).then_some((id, pc))
+        })
+    });
+    let (caller,call) = sites.next().ok_or(unique)?;
+    if caller != parent || sites.next().is_some() { return Err(unique); }
+    let c = &program[caller].code;
+    let head = c.iter().position(|ins| ins.kind == Kind::Loop).ok_or(invalid)?;
+    let end = c.iter().position(|ins| ins.kind == Kind::End(Some(head))).ok_or(invalid)?;
+    let read = c.iter().position(|ins| ins.kind == Kind::Local(Local::Set(7)))
+        .and_then(|store| store.checked_sub(3)).ok_or(invalid)?;
+    if !check_clock_dispatch(program,parent,clock,head,end,read,call) { return Err(invalid); }
+    Ok(call)
+}
+
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary 355c7d4d7266e39ff8ce3b6c76133b71c5d1ccf9171e4055f706726e70689d41 从同一份源码解析函数名和列证明调用位置，交给已证的分段发布和行参数检查器，返回首项协议错误。
+// verus-boundary 7b8e3e4c116987885b7eedb1e7166dbb9309cd5d96eafcc01e3d498d44444b88 从同一份源码解析函数名和列证明调用位置，交给分段发布、行参数与 tick 分派检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     use omega64lang_core::front_guard::{check_ordered_publication, check_render_rows};
     let program = source::parse(input)?;
@@ -150,6 +172,7 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     if sites.next().is_some() || !check_render_rows(&program, id("parse")?, render, parent, pc) {
         return Err("compiler source: invalid parse or column proof arguments".into());
     }
+    clock_call(&program,parent,id("clock_board")?).map_err(|e| format!("compiler source: {e}"))?;
     Ok(())
 }
 
