@@ -21135,6 +21135,298 @@ fn check_publish(fs:&[Function],id:usize) -> bool {
     true
 }
 
+// PC 17 carries a source span. Compare the bytes it selects, not its
+// position in the compiler source.
+const RUST_OPERAND: [Kind;21] = {
+    use Kind::{Local as L,Op,If,Else,End};
+    use Local::{Get,Push};
+    [L(Get(1)),L(Push(1)),L(Get(2)),Op(5),Op(7),If(13),
+     L(Get(0)),L(Push(118)),Op(16),L(Get(0)),L(Get(3)),Op(21),Else(20),
+     L(Get(0)),L(Get(3)),Op(21),L(Get(0)),Kind::Text{start:0,end:0},Op(17),End(None),L(Push(0))]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn rust_operand_code(fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
+    let f = fs[id as int];
+    &&& id < fs.len() && f.args == 4 && f.slots == 4 && f.code@.len() == 22
+    &&& forall |j:int| 0 <= j < 21 && j != 17 ==> (#[trigger] f.code@[j]).kind == RUST_OPERAND@[j]
+    &&& column_text(f.code@[17].kind,bytes,crate::business_render::WORD_SUFFIX@)
+    &&& f.code@[21].kind == Kind::Finish
+}
+
+pub closed spec fn render_rust_operand_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
+    let row = called_at(fs,render,56);
+    let id = called_at(fs,row,52);
+    &&& render < fs.len() && 56 < fs[render as int].code@.len()
+    &&& fs[render as int].code@[56].kind == Kind::Call(row) && row < render
+    &&& fs[row as int].args == 5 && fs[row as int].slots == 7 && 52 < fs[row as int].code@.len()
+    &&& fs[row as int].code@[52].kind == Kind::Call(id) && id < row
+    &&& rust_operand_code(fs,bytes,id)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> rust_operand_code(fs@,bytes@,id),
+))]
+fn check_rust_operand(fs:&[Function],bytes:&[u8],id:usize) -> bool {
+    if id >= fs.len() { return false; }
+    let f = &fs[id];
+    if f.args != 4 || f.slots != 4 || f.code.len() != 22
+        || !matches!(f.code[21].kind,Kind::Finish) { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 21, f.code.len() == 22,
+            forall |j:int| 0 <= j < i && j != 17 ==> (#[trigger] f.code@[j]).kind == RUST_OPERAND@[j],
+        decreases 21-i,
+    ))]
+    while i < 21 {
+        if i != 17 && !same_div_op(f.code[i].kind,RUST_OPERAND[i]) { return false; }
+        i += 1;
+    }
+    check_column_text(f.code[17].kind,bytes,crate::business_render::WORD_SUFFIX)
+}
+
+// Both main and ordered call this render. Follow its actual call into
+// rust_row and then argument, even when other helpers have the same arity.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> render_rust_operand_code(fs@,bytes@,render),
+))]
+fn check_render_rust_operand(fs:&[Function],bytes:&[u8],render:usize) -> bool {
+    if render >= fs.len() || fs[render].code.len() <= 56 { return false; }
+    let Kind::Call(row) = fs[render].code[56].kind else { return false; };
+    if row >= render || fs[row].args != 5 || fs[row].slots != 7
+        || fs[row].code.len() <= 52 { return false; }
+    let Kind::Call(id) = fs[row].code[52].kind else { return false; };
+    id < row && check_rust_operand(fs,bytes,id)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl SumPart {
+    // PC-indexed trace. Only the arm actually entered needs witnesses.
+    // No condition on the input bits or on the bytes being written.
+    #[verifier::opaque]
+    pub closed spec fn rust_operand_steps(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,
+        a:RowPoint,b:RowPoint) -> bool {
+        let v = self.at;
+        &&& self.steps(fs,id,0,5) && self.steps(fs,id,20,21)
+        &&& a.call(fs,v[0]) && v[0].active.id == id && v[21].resume(fs,b)
+        &&& ({
+            &&& string_dispatch(fs,id,v[5],v[6]) && v[6].active.vm.frame.pc == 6
+            &&& self.steps(fs,id,6,12) && string_dispatch(fs,id,v[12],v[20])
+        }) || ({
+            &&& string_dispatch(fs,id,v[5],v[13]) && v[13].active.vm.frame.pc == 13
+            &&& self.steps(fs,id,13,17) && v[17].moved(fs,bytes,v[18],self.ready[17])
+            &&& self.edge(fs,id,18) && string_dispatch(fs,id,v[19],v[20])
+        })
+    }
+
+    proof fn rust_operand_op(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,p:int)
+        requires rust_operand_code(fs,bytes,id), 0 <= p < 21, p != 17,
+            self.edge(fs,id,p), self.at[p].active.vm.frame.pc == p,
+        ensures self.executed(fs,id,p,RUST_OPERAND@[p]),
+    {
+        assert(fs[id as int].code@[p].kind == RUST_OPERAND@[p]);
+        self.execute(fs,id,p,RUST_OPERAND@[p]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn rust_operand_bit(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,a:RowPoint,b:RowPoint)
+        requires rust_operand_code(fs,bytes,id), self.rust_operand_steps(fs,bytes,id,a,b),
+            a.active.vm.stack.len() >= 4, a.active.vm.stack[a.active.vm.stack.len()-2].value < 3,
+        ensures ({
+            let s = a.active.vm.stack;
+            let n = s.len()-4;
+            let u = self.at[0];
+            let prior = crate::business_graph::reference_at(s[n+1].value,s[n+2].value as int);
+            let p = if prior {6int} else {13int};
+            &&& u.active.slots.len() == 4 && u.active.slots[0] == s[n]
+            &&& u.active.slots[3] == s[n+3] && u.active.vm.frame.base == n
+            &&& u.active.vm.stack == s.take(n) && u.active.vm.fuel+4 == a.active.vm.fuel
+            &&& sum_frame(u,self.at[p],p,12) && self.at[p].heaps == a.heaps
+            &&& if prior {
+                self.steps(fs,id,6,12) && string_dispatch(fs,id,self.at[12],self.at[20])
+            } else {
+                self.steps(fs,id,13,17) && self.at[17].moved(fs,bytes,self.at[18],self.ready[17])
+                    && self.edge(fs,id,18) && string_dispatch(fs,id,self.at[19],self.at[20])
+            }
+            &&& self.at[p].active.slots == u.active.slots && u.callers == a.callers.push(a.active)
+        }),
+    {
+        reveal(SumPart::rust_operand_steps);
+        let v = self.at;
+        let s = a.active.vm.stack;
+        let n = s.len()-4;
+        let l = v[0].active.slots;
+        let t = s.take(n);
+        assert(l[0] == s[n] && l[1] == s[n+1] && l[2] == s[n+2] && l[3] == s[n+3]);
+        let k = l[2].value;
+        assert((1u64 << k) == (if k == 0 {1u64} else if k == 1 {2u64} else {4u64}))
+            by(bit_vector) requires k < 3;
+        self.rust_operand_op(fs,bytes,id,0);
+        self.rust_operand_op(fs,bytes,id,1);
+        self.rust_operand_op(fs,bytes,id,2);
+        self.rust_operand_op(fs,bytes,id,3);
+        assert(v[3].active.vm.stack == t.push(l[1]).push(arg(1)).push(l[2]));
+        assert(v[4].active.vm.stack.last().value == 1u64 << k);
+        assert(ext_equal(v[4].active.vm.stack.drop_last(),t.push(l[1])));
+        self.rust_operand_op(fs,bytes,id,4);
+        assert(ext_equal(v[5].active.vm.stack.drop_last(),t));
+        assert(v[5].active.vm.stack.last().value == l[1].value & (1u64 << k));
+        assert(fs[id as int].code@[5].kind == Kind::If(13));
+        assert((v[5].active.vm.stack.last().value != 0)
+            == crate::business_graph::reference_at(l[1].value,k as int));
+    }
+
+    spec fn rust_operand_effect(self,p:int,prior:bool) -> bool {
+        let u = self.at[p];
+        let b = self.at[20];
+        let h = u.heaps.last();
+        let z = b.heaps.last();
+        let d = u.active.slots[0].value as int;
+        let raw = u.active.slots[3].value;
+        let op = if prior {crate::business_graph::Operand::Prior(raw)}
+            else {crate::business_graph::Operand::Literal(raw)};
+        let text = crate::business_render::operand_bytes(op);
+        &&& sum_frame(u,b,20,10) && b.active.slots == u.active.slots
+        &&& z.valid() && 0 < d < h.words().len()
+        &&& z.words()[d]@ == h.words()[d]@ + ascii_column(text)
+        &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
+            #[trigger] z.words()[j] == h.words()[j]
+        &&& z.words().len() == h.words().len() + if prior {0int} else {1int}
+        &&& h.grew(&z,text.len() + if prior {0int} else {3int})
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn rust_operand_prior(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize)
+        requires rust_operand_code(fs,bytes,id), self.steps(fs,id,6,12), string_dispatch(fs,id,self.at[12],self.at[20]),
+            self.at[6].active.vm.frame.pc == 6, self.at[6].active.slots.len() == 4,
+            self.at[6].active.vm.stack.len() == self.at[6].active.vm.frame.base,
+            self.at[6].heaps.len() > 0, self.at[6].heaps.last().valid(),
+        ensures self.rust_operand_effect(6,true),
+    {
+        let v = self.at;
+        let t = v[6].active.vm.stack;
+        let d = v[6].active.slots[0].value as int;
+        let raw = v[6].active.slots[3].value;
+        let digits = crate::business_render::decimal(raw);
+        let h = v[6].heaps.last();
+        let z = v[20].heaps.last();
+        let c = fs[id as int].code@;
+        let text = crate::business_render::operand_bytes(crate::business_graph::Operand::Prior(raw));
+        self.rust_operand_op(fs,bytes,id,6);
+        self.rust_operand_op(fs,bytes,id,7);
+        self.rust_operand_op(fs,bytes,id,8);
+        v[8].table_push(fs,v[9],self.ready[8]);
+        assert(ext_equal(v[9].active.vm.stack,t));
+        self.rust_operand_op(fs,bytes,id,9);
+        self.rust_operand_op(fs,bytes,id,10);
+        self.rust_operand_op(fs,bytes,id,11);
+        v[11].put_decimal(fs,v[12],self.ready[11]);
+        assert(ext_equal(v[12].active.vm.stack,t));
+        assert(c[12].kind == Kind::Else(20));
+        assert(text == seq![b'v'] + digits);
+        assert(ext_equal(ascii_column(text),seq![118u64]+ascii_column(digits)));
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+ascii_column(text)));
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(v[9].heaps.last().words()[j] == h.words()[j]);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn rust_operand_literal(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize)
+        requires rust_operand_code(fs,bytes,id), self.steps(fs,id,13,17), self.at[17].moved(fs,bytes,self.at[18],self.ready[17]),
+            self.edge(fs,id,18), string_dispatch(fs,id,self.at[19],self.at[20]),
+            self.at[13].active.vm.frame.pc == 13, self.at[13].active.slots.len() == 4,
+            self.at[13].active.vm.stack.len() == self.at[13].active.vm.frame.base,
+            self.at[13].heaps.len() > 0, self.at[13].heaps.last().valid(),
+        ensures self.rust_operand_effect(13,false),
+    {
+        let v = self.at;
+        let t = v[13].active.vm.stack;
+        let d = v[13].active.slots[0].value as int;
+        let raw = v[13].active.slots[3].value;
+        let digits = crate::business_render::decimal(raw);
+        let h = v[13].heaps.last();
+        let z = v[20].heaps.last();
+        let c = fs[id as int].code@;
+        let text = crate::business_render::operand_bytes(crate::business_graph::Operand::Literal(raw));
+        self.rust_operand_op(fs,bytes,id,13);
+        self.rust_operand_op(fs,bytes,id,14);
+        self.rust_operand_op(fs,bytes,id,15);
+        v[15].put_decimal(fs,v[16],self.ready[15]);
+        assert(ext_equal(v[16].active.vm.stack,t));
+        self.rust_operand_op(fs,bytes,id,16);
+        let suffix = crate::business_render::WORD_SUFFIX@;
+        v[17].literal_bytes(fs,bytes,v[18],self.ready[17],suffix);
+        self.rust_operand_op(fs,bytes,id,18);
+        v[18].append_buffer(fs,v[19],self.ready[18]);
+        assert(ext_equal(v[19].active.vm.stack,t));
+        assert(c[19].kind == Kind::End(None));
+        assert(v[18].heaps.last().words()[d] == v[16].heaps.last().words()[d]);
+        assert(text == digits+suffix);
+        assert(ext_equal(ascii_column(text),ascii_column(digits)+ascii_column(suffix)));
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+ascii_column(text)));
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(v[16].heaps.last().words()[j] == h.words()[j]);
+            assert(v[18].heaps.last().words()[j] == h.words()[j]);
+        }
+    }
+
+    /// Decode the branch from the VM stack and append exactly the operand
+    /// selected by the original reference bit, retaining the caller prefix.
+    #[verifier::spinoff_prover]
+    pub proof fn rust_operand_bytes(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,id:usize,a:RowPoint,b:RowPoint)
+        requires render_rust_operand_code(fs,bytes,render),
+            fs[render as int].code@[56].kind == Kind::Call(a.active.id),
+            a.active.vm.frame.pc == 52, self.rust_operand_steps(fs,bytes,id,a,b),
+            a.active.vm.stack.len() >= 4, a.active.vm.stack[a.active.vm.stack.len()-2].value < 3,
+            a.heaps.len() > 0, a.heaps.last().valid(),
+        ensures ({
+            let s = a.active.vm.stack;
+            let n = s.len()-4;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let d = s[n].value as int;
+            let k = s[n+2].value as int;
+            let op = crate::business_graph::operand(s[n+1].value,k,s[n+3].value);
+            let text = crate::business_render::operand_bytes(op);
+            let prior = crate::business_graph::reference_at(s[n+1].value,k);
+            &&& z.valid() && 0 < d < h.words().len()
+            &&& z.words()[d]@ == h.words()[d]@ + Seq::new(text.len(),|i:int| text[i] as u64)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
+                #[trigger] z.words()[j] == h.words()[j]
+            &&& z.words().len() == h.words().len() + if prior {0int} else {1int}
+            &&& h.grew(&z,text.len() + if prior {0int} else {3int})
+            &&& b.callers == a.callers && b.active.slots == a.active.slots && b.active.id == a.active.id
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.stack == s.take(n).push(ReplayWord { value:0, origin:None })
+            &&& b.active.vm.fuel+27 == a.active.vm.fuel
+        }),
+    {
+        reveal(SumPart::rust_operand_steps);
+        assert(a.active.id == called_at(fs,render,56));
+        assert(id == called_at(fs,a.active.id,52));
+        self.rust_operand_bit(fs,bytes,id,a,b);
+        let v = self.at;
+        let s = a.active.vm.stack;
+        let n = s.len()-4;
+        if crate::business_graph::reference_at(s[n+1].value,s[n+2].value as int) {
+            self.rust_operand_prior(fs,bytes,id);
+        } else {
+            self.rust_operand_literal(fs,bytes,id);
+        }
+        self.rust_operand_op(fs,bytes,id,20);
+        assert(v[21].callers.last() == a.active && v[21].callers.drop_last() == a.callers);
+    }
+}
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
@@ -21228,6 +21520,7 @@ pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
 /// under its own prefix and the literal .o64 extension.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> ordered_publication_code(fs@,bytes@,main,names,ordered,render),
+        ok ==> render_rust_operand_code(fs@,bytes@,render),
 ))]
 pub fn check_ordered_publication(fs:&[Function],bytes:&[u8],main:usize,names:usize,
     ordered:usize,render:usize) -> bool {
@@ -21241,6 +21534,7 @@ pub fn check_ordered_publication(fs:&[Function],bytes:&[u8],main:usize,names:usi
         && matches!(d[269].kind,Kind::Local(Get(14)))
         && matches!(d[270].kind,Kind::Call(k) if k < ordered && check_publish(fs,k))
         && matches!(d[271].kind,Kind::Op(22))
+        && check_render_rust_operand(fs,bytes,render)
 }
 
 #[cfg(verus_keep_ghost)]

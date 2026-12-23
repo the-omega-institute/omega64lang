@@ -4995,6 +4995,118 @@ mod call_regressions {
     }
 
     #[test]
+    fn render_argument_preserves_prefix_stack_and_exact_cost() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let row = front_id(&fs, "fn rust_row ");
+        let arg = front_id(&fs, "fn argument ");
+        assert_eq!(fs[render].code[56].kind, Kind::Call(row));
+        assert_eq!(fs[row].code[52].kind, Kind::Call(arg));
+        assert_eq!(fs[arg].code.len(), 22);
+        // Four arguments, three reads/constants, two arithmetic operations,
+        // the branch, two writes with their inputs, and the zero return.
+        let ticks = 4 + 3 + 2 * 4 + 1 + 2 * (2 + 3) + 1;
+        for refs in 0..8 {
+            for slot in 0..3 {
+                for raw in [0, u64::MAX] {
+                    let mut vm = interpreter(&fs, ticks);
+                    vm.bytes = COMPILER.as_bytes();
+                    vm.allocate(b"prior").unwrap();
+                    let dst = vm.allocate(b"old:").unwrap();
+                    vm.allocate(&[0, 255]).unwrap();
+                    let saved = [Word { value: 7, origin: Some((1, 0)) },
+                                 Word { value: 7, origin: Some((1, 1)) }];
+                    let mut stack = saved.to_vec();
+                    stack.extend([dst, literal(refs), literal(slot), literal(raw)]);
+                    let caller = ReplayFrame { pc: 52, base: saved.len(), depth: 3 };
+                    vm.call(row, arg, caller, &mut stack, |e| e).unwrap();
+                    assert_eq!(stack, [saved[0], saved[1], literal(0)]);
+                    assert_eq!((vm.stats.ticks, vm.fuel, vm.stats.instructions), (ticks, 0, 15));
+                    let reference = (refs >> slot) & 1 == 1;
+                    let result = if reference { format!("old:v{raw}") } else { format!("old:{raw}u64") };
+                    assert_eq!(vm.bytes(dst.value).unwrap(), result.as_bytes());
+                    assert_eq!(vm.bytes(1).unwrap(), b"prior");
+                    assert_eq!(vm.bytes(3).unwrap(), [0, 255]);
+                    assert_eq!(vm.heap.buffers().len(), if reference { 4 } else { 5 });
+                    if !reference { assert_eq!(vm.bytes(4).unwrap(), b"u64"); }
+                    let cells = 5 + result.len() + 2 + if reference { 0 } else { 3 };
+                    assert_eq!(vm.heap.counters(), (cells, cells, cells));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_argument_distinguishes_zero_reference_in_saved_rust() {
+        use crate::business::check_business;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let run = |src: &[u8]| {
+            let mut vm = interpreter(&fs, TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            vm.stats.host_mode = Some(0);
+            vm.allocate(src).unwrap();
+            // Render checks only the genesis length here. Observe its saved
+            // Rust before the self-replay host stops at the MM0 filename.
+            vm.allocate(&[b' '; 25993]).unwrap();
+            for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
+            let err = vm.function(fs.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut vec![]).unwrap_err();
+            let publish = front_id(&fs, "fn publish ");
+            assert_eq!(err, format!("fn {publish}, source byte {}: unexpected self output name",
+                fs[publish].code[10].pos));
+            vm.files.remove("program.rs").unwrap()
+        };
+        let by_ref = b"plus 0 0 0\nplus $0 1 0\n";
+        let direct = b"plus 0 0 0\nplus 0 1 0\n";
+        let goals = b"plus 0 0 0 0\nplus 0 1 0 1\n";
+        let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+        let trusted = format!("{prefix}fn main(){{\n}}\n");
+        let left = run(by_ref);
+        let right = run(direct);
+        for (src, rust, operand) in [(by_ref.as_slice(), &left, "v0"), (direct.as_slice(), &right, "0u64")] {
+            assert_eq!(check_business(src, goals, rust, trusted.as_bytes()).unwrap(), prefix.as_bytes());
+            let text = std::str::from_utf8(rust).unwrap();
+            assert!(text.ends_with(&format!("let v1=m_row(\"plus\",1,22,{operand},1u64,0u64);\n}}\n")));
+        }
+        let at = left.iter().zip(&right).position(|(a, b)| a != b).unwrap();
+        let line = 1 + left[..at].iter().filter(|&&b| b == b'\n').count();
+        for (src, other, mismatch) in [
+            (by_ref.as_slice(), &right, "expected 0x76, got 0x30"),
+            (direct.as_slice(), &left, "expected 0x30, got 0x76"),
+        ] {
+            let err = check_business(src, goals, other, trusted.as_bytes()).unwrap_err();
+            assert_eq!(err, format!("business Rust row 1: line {line}, byte {at}: {mismatch}"));
+            println!("{err}");
+        }
+    }
+
+    #[test]
+    fn render_argument_entry_rejects_wrong_calls_mask_and_spelling() {
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+        let mut mismatches = Vec::new();
+        for (from, to) in [
+            ("rust i name rows at rust_row", "0 drop rust i name rows at rust_row"),
+            ("rust refs k rows", "0 drop rust refs k rows"),
+            ("rows at rust_row drop", "rows at sel_tag drop"),
+            ("get argument drop", "get number drop"),
+            ("refs 1 slot shl meet", "refs 2 slot shl meet"),
+            ("refs 1 slot shl meet", "refs 1 slot shr meet"),
+            ("dst 118 push dst n num", "dst 119 push dst n num"),
+            ("dst `u64` cat end 0", "dst `u65` cat end 0"),
+            ("dst `u64` cat end 0", "dst `u64` cat end 1"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(), 1);
+            let code = COMPILER.replacen(from, to, 1);
+            let fs = source::parse(code.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            let result = crate::check_compiler_entry(code.as_bytes());
+            if !matches!(&result, Err(e) if e == "compiler source: invalid main or ordered render arguments") {
+                mismatches.push((to, result));
+            }
+        }
+        assert!(mismatches.is_empty(), "unexpected entry verdicts {mismatches:?}");
+    }
+
+    #[test]
     fn render_passes_source_and_names_into_the_parser() {
         use omega64lang_core::{control::Local, front_guard::check_render_rows};
         let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
