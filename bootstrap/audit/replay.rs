@@ -5778,9 +5778,10 @@ mod call_regressions {
 
     #[test]
     fn ordered_render_cannot_edit_the_next_input_after_parsing() {
+        use omega64lang_core::front_guard::RowEdit::Replace;
         // Let ordered allocate its own part table. Observe the second
         // source even on failure, before its first parser invocation.
-        let run = |text:&str| {
+        let run = |text:&str, watch:Option<u64>| {
             let fs = source::parse(text.as_bytes()).unwrap();
             omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
             let id = |s:&str| fs.iter().position(|f|text[f.pos..].starts_with(s)).unwrap();
@@ -5794,14 +5795,17 @@ mod call_regressions {
             vm.call(fs.len()-1,id("fn op_names "),ROOT_FRAME,&mut stack,|e|e).unwrap();
             slots[1] = stack.pop().unwrap();
             slots[2] = vm.allocate(&[]).unwrap();
+            vm.stats.parse_table = watch;
             let error = vm.function(id("fn ordered "),&mut slots,
                 ReplayFrame {pc:0,depth:2,base:0},&mut stack).unwrap_err();
             assert!(error.ends_with("column proofs require the MM0 column genesis"),"{error}");
             let parts = &vm.heap.buffers()[slots[23].value as usize];
             assert_eq!(parts.len(),3);
-            (parts[1]-parts[0],vm.bytes(parts[1]).unwrap())
+            if let Some(handle) = watch { assert_eq!(handle,parts[1]); }
+            (parts[1]-parts[0],parts[1],vm.bytes(parts[1]).unwrap(),vm.stats.parse_edits)
         };
-        let (gap,next) = run(COMPILER);
+        let (gap,handle,next,_) = run(COMPILER,None);
+        let (_,_,_,original) = run(COMPILER,Some(handle));
         assert!(next.starts_with(b"hit 128 0 1\n"));
         assert!(crate::check_compiler_entry(COMPILER.as_bytes()).is_ok());
         let after = "src names parse >rows";
@@ -5813,7 +5817,9 @@ mod call_regressions {
             (format!("src {gap} plus >rust rust 6 57 put"),b'9'),
         ] {
             let changed = COMPILER.replacen(after,&format!("{after} {write}"),1);
-            let (actual_gap,bytes) = run(&changed);
+            let (actual_gap,_,bytes,edits) = run(&changed,Some(handle));
+            // A same-value put is visible only in the successful write log.
+            assert_eq!(edits.strip_prefix(original.as_slice()).unwrap(), &[Replace(6,digit as u64)]);
             let mut expected = next.clone();
             expected[6] = digit;
             assert_eq!(gap,actual_gap);
@@ -5834,6 +5840,7 @@ mod call_regressions {
             (rust,"src >rust rust runtime cat"),
             (rust,"buf >rust src runtime cat"),
             (rust,"buf >rust rust src cat"),
+            (rust,"src >runtime buf >rust rust runtime cat"),
             (spec,"5 >spec spec 2 cat"),
             (proof,"5 >proof proof 1 cat"),
             (proof,spec),

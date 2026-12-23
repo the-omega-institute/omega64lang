@@ -27966,7 +27966,7 @@ spec fn render_appends(c:Seq<Instruction>,n:int) -> nat
 
 // The renderer appends the runtime to a fresh Rust buffer and the
 // genesis to the two fixed MM0/MM1 output buffers. Check the producer
-// of each destination as well as the local read at the append.
+// of each destination and keep the runtime argument live across calls.
 spec fn render_write_site(c:Seq<Instruction>,i:int) -> bool {
     use Local::{Get,Set,Push};
     match c[i].kind {
@@ -27980,7 +27980,7 @@ spec fn render_write_site(c:Seq<Instruction>,i:int) -> bool {
                     || (render_appends(c,i) == 2 && c[i-4].kind == Kind::Local(Push(5)) && c[i-3].kind == Kind::Local(Set(8))
                         && c[i-2].kind == Kind::Local(Get(8)))))
         },
-        Kind::Op(15 | 16 | 18 | 21) => false,
+        Kind::Local(Set(3)) | Kind::Op(15 | 16 | 18 | 21) => false,
         _ => true,
     }
 }
@@ -27988,6 +27988,7 @@ spec fn render_write_site(c:Seq<Instruction>,i:int) -> bool {
 pub closed spec fn render_writes(fs:Seq<Function>,render:usize) -> bool {
     let c = fs[render as int].code@;
     &&& render < fs.len() && fs[render as int].slots == 12
+    &&& fs[render as int].args == 4
     &&& render_appends(c,c.len() as int) == 3
     &&& forall |i:int| 0 <= i < c.len() ==> #[trigger] render_write_site(c,i)
 }
@@ -28018,7 +28019,7 @@ fn check_render_writes(c:&[crate::procedure::Instruction]) -> bool {
                 }
                 count += 1;
             },
-            Kind::Op(15 | 16 | 18 | 21) => return false,
+            Kind::Local(Set(3)) | Kind::Op(15 | 16 | 18 | 21) => return false,
             _ => {},
         }
         #[cfg(verus_keep_ghost)]
@@ -28198,11 +28199,14 @@ impl RowTrace {
         let a = self.points[i];
         let c = fs[render as int].code@;
         let q = a.active.vm.frame.pc as int;
+        let d = self.points[0].callers.len();
         &&& a.active.id == render ==> q < c.len() && a.active.slots.len() == 12
+            && d < a.callers.len() && a.active.slots[3] == a.callers.last().vm.stack.last()
         &&& forall |k:int| self.points[0].callers.len() <= k < a.callers.len() ==> {
             let p = #[trigger] a.callers[k];
             &&& p.id == render ==> p.vm.frame.pc+1 < c.len()
                 && p.slots.len() == 12 && p.kind(fs) is Call
+                && d < k && p.slots[3] == a.callers[k-1].vm.stack.last()
         }
     }
 
@@ -28232,12 +28236,16 @@ impl RowTrace {
                 if p.id == render { render_successor(fs,render,p.vm.frame.pc,false); }
                 assert(crate::procedure::valid_function(fs,PRIMITIVES@,render as int));
                 assert(b.active.vm.frame.pc == 0);
+                if b.active.id == render {
+                    assert(b.active.slots[3] == p.vm.stack[b.active.vm.frame.base+3]);
+                }
             } else if a.resume(fs,b) {
                 assert(b.callers.len() >= d);
                 let x = a.callers.last();
                 assert(x == a.callers[a.callers.len()-1]);
                 if x.id == render {
                     assert(x.kind(fs) is Call);
+                    assert(b.callers.last() == a.callers[a.callers.len()-2]);
                     assert(q == x.vm.frame.pc+1);
                     assert(!render_boundary(c,q));
                 }
@@ -28248,8 +28256,9 @@ impl RowTrace {
                     let k = p.kind(fs);
                     assert(!matches!(k,Kind::Return | Kind::Finish));
                     render_successor(fs,render,p.vm.frame.pc,r.stack.len() > 0 && r.stack.last().value != 0);
+                    assert(render_write_site(c,p.vm.frame.pc as int));
                     if let Kind::Local(op) = k {
-                        match op { Local::Set(j) => {}, _ => {} }
+                        match op { Local::Set(j) => { assert(j != 3); }, _ => {} }
                     }
                 }
             }
@@ -28257,9 +28266,12 @@ impl RowTrace {
                 let x = #[trigger] b.callers[k];
                 &&& x.id == render ==> x.vm.frame.pc+1 < c.len()
                     && x.slots.len() == 12 && x.kind(fs) is Call
+                    && d < k && x.slots[3] == b.callers[k-1].vm.stack.last()
             } by {
+                let x = b.callers[k];
                 if k < a.callers.len() { assert(b.callers[k] == a.callers[k]); }
                 else { assert(b.callers[k] == p); }
+                if x.id == render { assert(b.callers[k-1] == a.callers[k-1]); }
             }
         }
     }
@@ -28275,6 +28287,10 @@ impl RowTrace {
             self.points[i].active.id == render, self.points[i].active.kind(fs) == Kind::Op(17),
         ensures i >= 4, render_write_site(fs[render as int].code@,self.points[i].active.vm.frame.pc as int),
             self.points[i-3].active.slots.len() == 12,
+            self.points[i].active.vm.stack.last() ==
+                (if self.points[i-4].active.kind(fs) == Kind::Op(12) {
+                    self.points[i].callers.last().vm.stack.last()
+                } else { ReplayWord {value:2,origin:None} }),
             forall |j:int| i-4 <= j < i ==> {
                 let a = #[trigger] self.points[j];
                 &&& a.active.id == render
@@ -28293,6 +28309,13 @@ impl RowTrace {
         assert(render_boundary(c,p-2));
         self.render_arrival(fs,bytes,render,t,i-3);
         assert(render_boundary(c,p-3));
+        let r = self.points[i-1];
+        assert(r.moved(fs,bytes,self.points[i],self.ready[i-1]));
+        if c[p-4].kind == Kind::Op(12) {
+            assert(r.active.kind(fs) == Kind::Local(Local::Get(3)));
+        } else {
+            assert(r.active.kind(fs) == Kind::Local(Local::Push(2)));
+        }
         assert forall |j:int| i-4 <= j < i implies {
             let a = #[trigger] self.points[j];
             &&& a.active.id == render
@@ -28343,6 +28366,30 @@ impl RowTrace {
             assert(e.vm.stack[e.vm.stack.len()-2] == w);
         }
     }
+
+    #[verifier::spinoff_prover]
+    proof fn render_trace_range(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,t:u64,src:u64,end:nat)
+        requires self.render_path(fs,bytes,render,t),
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            5 <= src < u64::MAX, end <= self.points[0].heaps.last().words().len(),
+            forall |j:int| 0 <= j < self.ready.len() ==> {
+                let a = (#[trigger] self.points[j]).active;
+                a.id != render ==> outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(src+1) as u64,end)
+            },
+        ensures forall |j:int| 0 <= j < self.ready.len() ==> {
+            let a = (#[trigger] self.points[j]).active;
+            outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(src+1) as u64,end)
+        },
+    {
+        assert forall |j:int| 0 <= j < self.ready.len() implies {
+            let a = (#[trigger] self.points[j]).active;
+            outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(src+1) as u64,end)
+        } by {
+            if self.points[j].active.id == render {
+                self.render_destination(fs,bytes,render,t,j,src,end);
+            }
+        }
+    }
 }
 
 impl OrderedParts {
@@ -28390,14 +28437,7 @@ impl OrderedParts {
             assert(self.visit(fs,bytes,id,i));
             assert(u.points[0].active.id == id);
             assert(u.render_path(fs,bytes,render,self.table()));
-            assert forall |j:int| 0 <= j < u.ready.len() implies {
-                let a = (#[trigger] u.points[j]).active;
-                outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(src+1) as u64,end)
-            } by {
-                if u.points[j].active.id == render {
-                    u.render_destination(fs,bytes,render,self.table(),j,src,end);
-                }
-            }
+            u.render_trace_range(fs,bytes,render,self.table(),src,end);
         }
     }
 }
