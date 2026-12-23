@@ -35030,6 +35030,7 @@ impl ClockSelect {
                 &&& first_sweep_needs_111(x,y,m) ==> ticks <= clock_111_bound(x,y,m)
                 &&& first_sweep_needs_111(x,y,m) ==> ticks <= clock_single_bound(x,y,m,15)
                 &&& first_sweep_needs_100(x,y,m) ==> ticks <= clock_single_bound(x,y,m,12)
+                &&& first_sweep_needs_both(x,y,m) ==> ticks <= clock_mixed_bound(x,y,m)
                 &&& m >= 22 ==> ticks <= 17100
             }
             &&& slot_set(self.trial_mask(),slot) == chain_seen(x,y,slot)
@@ -35164,6 +35165,11 @@ impl ColumnCall {
                 <= clock_111_bound(l[0].value,l[1].value,l[6].value)
             &&& 4 <= l[6].value < 19 && (l[6].value <= 9 || l[1].value <= 16384)
                 ==> clock_single_bound(l[0].value,l[1].value,l[6].value,12) <= 17100
+            &&& first_sweep_needs_both(l[0].value,l[1].value,l[6].value)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel
+                    + clock_mixed_bound(l[0].value,l[1].value,l[6].value)
+            &&& 4 <= l[6].value < 22 && (l[6].value <= 9 || l[1].value <= 16384)
+                ==> clock_mixed_bound(l[0].value,l[1].value,l[6].value) <= 17100
             &&& e.words()[dst]@ == h.words()[dst]@ + text
             &&& text.len() <= 624
             &&& e.used() <= h.used()+3824 && e.active() <= h.active()+3824
@@ -35244,6 +35250,9 @@ impl ColumnCall {
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+clock_single_bound(x,y,m,12)
             &&& 4 <= m < 22 ==> clock_single_bound(x,y,m,15) <= clock_111_bound(x,y,m)
             &&& 4 <= m < 19 && (m <= 9 || y <= 16384) ==> clock_single_bound(x,y,m,12) <= 17100
+            &&& first_sweep_needs_both(x,y,m) && q.recorded(fs,trial,neg)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+clock_mixed_bound(x,y,m)
+            &&& 4 <= m < 22 && (m <= 9 || y <= 16384) ==> clock_mixed_bound(x,y,m) <= 17100
             &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> {
                 &&& board_flags(sel) == expected_clock_keys(x,y)
                 &&& e.words()[s]@ == h.words()[s]@ + cat_words(&z,l[5].value,expected_clock_keys(x,y),21)
@@ -35287,6 +35296,7 @@ impl ColumnCall {
         if 4 <= l[6].value < 22 {
             single_cost_limit(l[0].value,l[1].value,15);
             single_cost_limit(l[0].value,l[1].value,12);
+            mixed_cost_limit(l[0].value,l[1].value);
         }
         q.selected(fs,clock,trial,guard,neg);
         if l[6].value >= 28 || q.recorded(fs,trial,neg) {
@@ -35805,6 +35815,10 @@ pub open spec fn first_sweep_needs_100(x:u64,y:u64,m:u64) -> bool {
     4 <= m < 19 && last_trials(x,y,trial_start_mask(x,y,m),false).0 == 61184
 }
 
+pub open spec fn first_sweep_needs_both(x:u64,y:u64,m:u64) -> bool {
+    4 <= m < 22 && last_trials(x,y,trial_start_mask(x,y,m),false).0 == 24320
+}
+
 // The hard dispatcher and the non-shift part of clock_100. A divisor
 // of low ones returns before setup. Otherwise the unreduced prefix
 // is bounded by a/2 and is strictly smaller than twice the divisor.
@@ -35842,6 +35856,45 @@ pub open spec fn clock_single_bound(x:u64,y:u64,m:u64,slot:u64) -> int {
     445+52*m+30+61+1020
         +24+trial_start_cost(x,y,m)+122*m+16+42*m
         +single_cost(x,y,slot)+20*128
+}
+
+// While both 101 and 111 are missing, each pair runs the general
+// dispatcher. The first hit either ends the scan or leaves just one
+// target. Determine that transition from the original proper prefixes.
+pub open spec fn mixed_cost(a:u64,b:u64) -> int
+    decreases b,
+{
+    if b == 0 {0} else {
+        let r = (a%b) as u64;
+        let gap = scan_target(a,b,0,1,13);
+        let last = scan_target(a,b,0,1,15);
+        219 + if gap {
+            if last {0int} else {single_cost(b,r,15)}
+        } else if last {219*crate::native_k5::divisions(b,r)}
+        else {mixed_cost(b,r)}
+    }
+}
+
+proof fn mixed_cost_limit(a:u64,b:u64)
+    ensures ({
+        let m = crate::native_k5::divisions(a,b);
+        &&& m >= 0 && 0 <= mixed_cost(a,b)
+        &&& mixed_cost(a,b) <= if b <= 16384 {222*m} else {955*m}
+    }),
+    decreases b,
+{
+    if b > 0 {
+        mixed_cost_limit(b,(a%b) as u64);
+        single_cost_limit(b,(a%b) as u64,15);
+    }
+}
+
+pub open spec fn clock_mixed_bound(x:u64,y:u64,m:u64) -> int {
+    // The embedded last-tail call is possible only on the transition
+    // that sets 101. Its 914 ticks are reserved once for the whole scan.
+    445+52*m+30+61+1020
+        +24+trial_start_cost(x,y,m)+122*m+16+42*m
+        +mixed_cost(x,y)+29*128+914
 }
 
 pub open spec fn clock_111_bound(x:u64,y:u64,m:u64) -> int {
@@ -36566,17 +36619,18 @@ impl FinalScan {
             4 <= select.start().active.slots[11].value < 28,0 <= i < scan.rounds.len(),
             forall |j:int| 0 <= j < scan.rounds.len() ==>
                 #[trigger] scan.aligned(j,slots,hard,select.start().active.slots[11].value),
-            mask == 57088 || mask == 32512 || mask == 61184,
+            mask == 57088 || mask == 32512 || mask == 61184 || mask == 24320,
             scan.visits[i].head.active.slots[8].value == mask,
             ha < 64,scan.visits[i].head.active.slots[0].value >> ha == 1,
             scan.visits[i].head.active.slots[0].value > 0,
             i > 0 ==> scan.visits[i].head.active.slots[0].value >= scan.visits[i].head.active.slots[1].value,
         ensures ({
-            let n = scan.rounds.len()-i;
             let l = scan.visits[i].head.active.slots;
+            let n = crate::native_k5::divisions(l[0].value,l[1].value);
             let u = Self::medium_units(i,ha,l[1].value);
             let slot = if mask == 61184 {12u64} else {15u64};
             scan.body_ticks(i) <= if mask == 57088 {219*n+29*u}
+                else if mask == 24320 {mixed_cost(l[0].value,l[1].value)+29*u+914}
                 else {single_cost(l[0].value,l[1].value,slot)+20*u}
         }),
         decreases scan.rounds.len()-i,
@@ -36591,7 +36645,7 @@ impl FinalScan {
         assert(r.steps(fs,id,slots,hard));
         let hb = eleven_high(b);
         Self::medium_drop(i,a,b,ha,hb);
-        if mask == 57088 {
+        if mask == 57088 || mask == 24320 {
             let t = choose |t:GeneralPrefix| #[trigger] t.steps(r,fs,hard,slots,neg);
             t.medium_call(r,fs,id,slots,hard,neg,used,ha,hb);
         } else if mask == 61184 {
@@ -36603,12 +36657,15 @@ impl FinalScan {
         }
         if i+1 < scan.rounds.len() {
             let next = scan.visits[i+1].head.active.slots;
-            assert(next[8].value == mask);
+            assert(next[8].value == r.exit.active.vm.stack.last().value && next[8].value != 65280);
             assert(next[0].value == b && next[1].value == a%b < b);
-            self.medium_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1,hb,mask);
+            self.medium_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1,hb,next[8].value);
         } else {
             assert(scan.body_ticks(i+1) == 0);
-            if mask != 57088 {
+            if mask == 24320 || mask == 57088 {
+                mixed_cost_limit(b,(a%b) as u64);
+                if mask == 24320 { single_cost_limit(b,(a%b) as u64,15); }
+            } else {
                 let slot = if mask == 61184 {12u64} else {15u64};
                 single_cost_limit(b,(a%b) as u64,slot);
             }
@@ -36653,6 +36710,8 @@ impl FinalScan {
                 ticks <= clock_single_bound(l[0].value,l[1].value,m,15)
             &&& first_sweep_needs_100(l[0].value,l[1].value,m) ==>
                 ticks <= clock_single_bound(l[0].value,l[1].value,m,12)
+            &&& first_sweep_needs_both(l[0].value,l[1].value,m) ==>
+                ticks <= clock_mixed_bound(l[0].value,l[1].value,m)
             &&& m >= 22 ==> ticks <= 17100
         }),
     {
@@ -36671,11 +36730,12 @@ impl FinalScan {
         }
         if first_sweep_needs_100(x,y,m) {single_cost_limit(x,y,12);}
         if first_sweep_needs_111(x,y,m) {single_cost_limit(x,y,15);}
+        if first_sweep_needs_both(x,y,m) {mixed_cost_limit(x,y);}
         if !self.returns && (m >= 22 || first_sweep_needs_101(x,y,m) ||
-            first_sweep_needs_111(x,y,m) || first_sweep_needs_100(x,y,m)) {
+            first_sweep_needs_111(x,y,m) || first_sweep_needs_100(x,y,m) || first_sweep_needs_both(x,y,m)) {
             if m >= 22 { Self::medium_final(x,y); }
             let mask = scan.start().active.slots[8].value;
-            assert(mask == 57088 || mask == 32512 || mask == 61184);
+            assert(mask == 57088 || mask == 32512 || mask == 61184 || mask == 24320);
             if scan.rounds.len() > 0 {
                 assert(scan.aligned(0,slots,hard,m));
                 if x == 0 {
@@ -36687,6 +36747,7 @@ impl FinalScan {
                 self.medium_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0,ha,mask);
             }
             if mask == 57088 { assert(scan.body_ticks(0) <= 219*m+29*128); }
+            else if mask == 24320 { assert(scan.body_ticks(0) <= mixed_cost(x,y)+29*128+914); }
             else {
                 let slot = if mask == 61184 {12u64} else {15u64};
                 assert(scan.body_ticks(0) <= single_cost(x,y,slot)+20*128);
@@ -46268,18 +46329,18 @@ impl GeneralPrefix {
             r.entered.active.vm.frame.pc == 0,r.entered.active.slots.len() == 16,
             ha < 64,hb < 64,({
                 let l = r.entered.active.slots;
-                &&& l[0].value == 57088 && l[2].value > 0
+                &&& (l[0].value == 57088 || l[0].value == 24320) && l[2].value > 0
                 &&& l[7].value == 0 && l[8].value == 0 && l[14].value == 0
                 &&& l[1].value >> ha == 1 && l[2].value >> hb == 1
             }),
         ensures if self.early() {
-            r.exit.active.vm.stack.last().value == 57088 &&
+            r.exit.active.vm.stack.last().value == r.entered.active.slots[0].value &&
             r.entered.active.vm.fuel <= r.exit.active.vm.fuel+100
         } else {
             let b = r.entered.active.slots[2].value;
             let v = self.code.at[108].active;
             &&& v.vm.frame.pc == 108 && v.slots.len() == 16
-            &&& v.slots[0].value == 57088 && v.slots[2].value == b
+            &&& v.slots[0].value == r.entered.active.slots[0].value && v.slots[2].value == b
             &&& v.slots[9].value == first_one(b) && v.slots[10].value == b.wrapping_add(first_one(b))
             &&& r.entered.active.vm.fuel <= v.vm.fuel+107+58*(if ha > hb {ha-hb-1} else {0int})
         },
@@ -46287,7 +46348,8 @@ impl GeneralPrefix {
         reveal(GeneralPrefix::steps);
         self.init(r,fs,id);
         self.guard(r,fs,id,neg);
-        assert(57088u64 | 4096u64 == 57088u64) by(bit_vector);
+        let s = r.entered.active.slots[0].value;
+        assert(s | 4096u64 == s) by(bit_vector) requires s == 57088 || s == 24320;
         if self.early() {return;}
         reveal(GeneralPrefix::reduction);
         self.reduce(fs,id,0,12);
@@ -46871,6 +46933,7 @@ impl GeneralPrefix {
                 &&& if only_last(s) {
                     &&& z[192].active.vm.frame.pc == 192
                     &&& z[192].active.slots == l.update(15,l[9])
+                    &&& z[177].active.vm.fuel == z[192].active.vm.fuel + 21
                 } else {
                     &&& w.vm.frame.pc == 208 && w.slots == l.update(15,l[9])
                 }
@@ -46907,7 +46970,8 @@ impl GeneralPrefix {
             let l = self.code.at[192].active.slots;
             let b = l[2].value;
             let v = if l[7].value & b != 0 || tail(l[4].value,b,15) {32768u64} else {0u64};
-            r.exit.active.vm.stack.last().value == l[0].value | v
+            &&& r.exit.active.vm.stack.last().value == l[0].value | v
+            &&& self.code.at[192].active.vm.fuel <= r.exit.active.vm.fuel + 930
         }),
     {
         reveal(GeneralPrefix::select_steps);
@@ -46932,10 +46996,12 @@ impl GeneralPrefix {
             assert(code[204].kind == Kind::Call(t));
             let e = self.last.tail.at[0].active;
             assert(e.slots[0] == l[4] && e.slots[1] == l[2]);
+            assert(e.vm.fuel+2 == z[204].active.vm.fuel);
             self.last.tail_result(fs,id,called_at(fs,id,18),t);
             same_last(l[4].value,l[2].value);
             assert(self.last.returned.callers.last() == z[204].active);
             assert(z[205].active.vm.stack == self.last.returned.active.vm.stack);
+            assert(z[205].active.vm.fuel == self.last.returned.active.vm.fuel);
             c.general_op(fs,id,205);
         }
     }
@@ -47025,8 +47091,8 @@ impl GeneralPrefix {
         }
     }
 
-    // Only 101 is missing on entry. The first return may keep that
-    // mask, and taking the non-returning gap path must fill it.
+    // 101 is missing on entry; 111 may also be missing. The non-returning
+    // gap path fills 101 and only then may need the single-column tail.
     #[verifier::spinoff_prover]
     proof fn medium_tail(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,neg:usize)
         requires last_block(fs,id,HARD_LAST@,called_at(fs,id,18)),neg_code(fs,neg),
@@ -47039,34 +47105,64 @@ impl GeneralPrefix {
             ({
                 let v = self.code.at[108].active;
                 let l = v.slots;
-                &&& v.vm.frame.pc == 108 && l.len() == 16 && l[0].value == 57088
+                &&& v.vm.frame.pc == 108 && l.len() == 16
+                &&& (l[0].value == 57088 || l[0].value == 24320)
                 &&& l[2].value > 0 && l[9].value == first_one(l[2].value)
                 &&& l[10].value == l[2].value.wrapping_add(l[9].value)
             }),
-        ensures self.code.at[108].active.vm.fuel <= r.exit.active.vm.fuel+141,
-            r.exit.active.vm.stack.last().value == 57088 || r.exit.active.vm.stack.last().value == 65280,
+        ensures ({
+            let s = self.code.at[108].active.slots[0].value;
+            let v = r.exit.active.vm.stack.last().value;
+            &&& s == 57088 ==> (v == 57088 || v == 65280)
+            &&& s == 24320 ==> (v == 24320 || v == 32512 || v == 57088 || v == 65280)
+            &&& self.code.at[108].active.vm.fuel <= r.exit.active.vm.fuel+141
+                + if s == 24320 && (v == 32512 || v == 65280) {914int} else {0int}
+        }),
     {
         reveal(GeneralPrefix::steps);
         self.finish(r,fs,id,slots,neg);
         let c = self.code;
         let z = c.at;
         let l = z[108].active.slots;
+        let s = l[0].value;
         let b = l[2].value;
         let x = l[7].value;
         let y = l[8].value;
-        assert(accum_bits(57088,b,x,y) == 57088 || accum_bits(57088,b,x,y) == 65280) by(bit_vector);
+        let a = accum_bits(s,b,x,y);
+        assert((s == 57088 ==> (a == 57088 || a == 65280))
+            && (s == 24320 ==> (a == 24320 || a == 32512 || a == 57088 || a == 65280))) by(bit_vector)
+            requires a == accum_bits(s,b,x,y);
         if c.trial_start_taken(111) {return;}
         self.detect(r,fs,id,slots,neg);
-        assert(needs_gap(57088) && 57088u64 | 32768u64 == 57088u64
-            && 57088u64 | 4096u64 == 57088u64 && 57088u64 | 8192u64 == 65280u64) by(bit_vector);
+        assert(needs_gap(s) && s | 4096u64 == s) by(bit_vector) requires s == 57088 || s == 24320;
         self.decide_gap(r,fs,id,slots,neg);
         if self.gap_return() {
             // The longer path visits the second not and the optional
             // mask update. Its bound is 7 + 41 + 35 + 58 ticks.
             self.gap_ones(r,fs,id,slots,neg);
+            let early = c.trial_start_taken(145);
+            let m = z[if early {154int} else {163int}].active.slots;
+            let u = if early {m[0].value} else {m[0].value | 4096u64};
+            assert(u == s || u == s | 32768u64);
+            assert(m[2] == l[2] && m[7] == l[7] && m[8] == l[8]);
+            let v = r.exit.active.vm.stack.last().value;
+            assert((s == 57088 ==> (v == 57088 || v == 65280))
+                && (s == 24320 ==> (v == 24320 || v == 32512 || v == 57088 || v == 65280))) by(bit_vector)
+                requires u == s || u == s | 32768u64,v == accum_bits(u,b,x,y);
         } else {
-            assert(z[177].active.slots[0].value == 65280);
+            let m = z[177].active.slots[0].value;
+            assert(m == s | 8192u64);
+            assert(if s == 57088 {m == 65280} else {m == 32512 && only_last(m)}) by(bit_vector)
+                requires s == 57088 || s == 24320,m == s | 8192u64;
             self.select_route(r,fs,id);
+            if s == 24320 {
+                self.select_last(r,fs,id);
+                let v = r.exit.active.vm.stack.last().value;
+                let n = z[192].active.slots;
+                let add = if n[7].value & n[2].value != 0 || tail(n[4].value,n[2].value,15) {32768u64} else {0u64};
+                assert(v == 32512 || v == 65280) by(bit_vector)
+                    requires v == 32512u64 | add,add == 0 || add == 32768;
+            }
         }
     }
 
@@ -47130,7 +47226,7 @@ impl GeneralPrefix {
         }
     }
 
-    // When only 101 is missing, the next dispatch needs the whole
+    // When 101 is missing and 100 known, the next dispatch needs the whole
     // returned word, beyond the single slot checked by prefix_contract.
     #[verifier::spinoff_prover]
     pub(super) proof fn medium_call(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,
@@ -47141,10 +47237,21 @@ impl GeneralPrefix {
             r.start().active.slots[2].value >= 4,r.start().active.slots[1].value > 0,
             r.start().active.slots[0].value > 0,
             self.steps(r,fs,hard,slots,neg),ha < 64,hb < 64,
-            r.entered.active.slots[0].value == 57088,
+            r.entered.active.slots[0].value == 57088 || r.entered.active.slots[0].value == 24320,
             r.entered.active.slots[1].value >> ha == 1,r.entered.active.slots[2].value >> hb == 1,
-        ensures r.exit.active.vm.stack.last().value == 57088 || r.exit.active.vm.stack.last().value == 65280,
-            r.entered.active.vm.fuel <= r.exit.active.vm.fuel+248+58*(if ha > hb {ha-hb-1} else {0int}),
+        ensures ({
+            let l = r.entered.active.slots;
+            let s = l[0].value;
+            let v = r.exit.active.vm.stack.last().value;
+            &&& s == 57088 ==> (v == 57088 || v == 65280)
+            &&& s == 24320 ==> {
+                &&& v == 24320 || v == 32512 || v == 57088 || v == 65280
+                &&& (v == 32512 || v == 65280) == scan_target(l[1].value,l[2].value,0,1,13)
+                &&& (v == 57088 || v == 65280) == scan_target(l[1].value,l[2].value,0,1,15)
+            }
+            &&& r.entered.active.vm.fuel <= r.exit.active.vm.fuel+248+58*(if ha > hb {ha-hb-1} else {0int})
+                + if s == 24320 && (v == 32512 || v == 65280) {914int} else {0int}
+        }),
     {
         r.advance(fs,id,slots,hard);
         let l = r.entered.active.slots;
@@ -47153,6 +47260,18 @@ impl GeneralPrefix {
         assert(l[7].value == 0 && l[8].value == 0 && l[14].value == 0);
         self.medium_head(r,fs,hard,slots,neg,ha,hb);
         if !self.early() { self.medium_tail(r,fs,hard,slots,neg); }
+        if l[0].value == 24320 {
+            self.result(r,fs,hard,slots,neg,13);
+            self.result(r,fs,hard,slots,neg,15);
+            let s = l[0].value;
+            let b = l[2].value;
+            let v = r.exit.active.vm.stack.last().value;
+            assert(!slot_set(seeded(s,b),13) && !slot_set(seeded(s,b),15)) by(bit_vector)
+                requires s == 24320;
+            assert(slot_set(v,13) == (v == 32512 || v == 65280)
+                && slot_set(v,15) == (v == 57088 || v == 65280)) by(bit_vector)
+                requires v == 24320 || v == 32512 || v == 57088 || v == 65280;
+        }
     }
 
     #[verifier::spinoff_prover]
