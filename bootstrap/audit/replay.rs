@@ -5722,6 +5722,61 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_unread_write_guard_catches_equal_length_changes_before_parse() {
+        // Exercise the real writer with an output name accepted by the
+        // replay host. Put the next source immediately after this one.
+        let original = "name data save data 0 cut";
+        let next = b"hit 128 0 1\n";
+        for (tail,expected) in [
+            ("",next.as_slice()),
+            (" data 1 plus 6 57 put",b"hit 129 0 1\n"),
+            (" data 1 plus 6 56 put",next),
+            (" data 1 plus 0 cut",b""),
+        ] {
+            let text = COMPILER.replacen(original,&format!("{original}{tail}"),1);
+            let fs = source::parse(text.as_bytes()).unwrap();
+            let id = |s:&str| fs.iter().position(|f|text[f.pos..].starts_with(s)).unwrap();
+            let main = fs.len()-1;
+            let publish = id("fn publish ");
+            let parse = id("fn parse ");
+            assert_eq!(crate::check_compiler_entry(text.as_bytes()).is_ok(),tail.is_empty());
+            for guard in [false,true] {
+                let mut vm = interpreter(&fs,TICK_LIMIT);
+                vm.bytes = text.as_bytes();
+                let mut stack = Vec::new();
+                vm.call(main,id("fn op_names "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+                let names = stack.pop().unwrap();
+                let prefix = vm.allocate(b"program").unwrap();
+                let ext = vm.allocate(b".rs").unwrap();
+                let src = vm.allocate(b"hit 256 0 1\n").unwrap();
+                let later = vm.allocate(next).unwrap();
+                let end = vm.heap.buffers().len();
+                assert_eq!(later.value,src.value+1);
+                vm.stats.fields = guard.then_some((src.value+1,end));
+                stack.extend([prefix,ext,src]);
+                let result = vm.call(main,publish,ROOT_FRAME,&mut stack,|e| e);
+                assert_eq!(vm.files["program.rs"],b"hit 256 0 1\n");
+                assert!(vm.bytes(src.value).unwrap().is_empty());
+                if guard && !tail.is_empty() {
+                    let error = result.unwrap_err();
+                    assert!(error.contains(&format!("write to fields [{}, {end})",later.value)),"{error}");
+                    assert_eq!(vm.bytes(later.value).unwrap(),next);
+                    continue;
+                }
+                result.unwrap();
+                assert_eq!(vm.bytes(later.value).unwrap(),expected);
+                if expected.is_empty() { continue; }
+                assert_eq!(expected.len(),next.len());
+                let mut args = vec![later,names];
+                vm.call(main,parse,ROOT_FRAME,&mut args,|e| e).unwrap();
+                let rows = &vm.heap.buffers()[args[0].value as usize];
+                assert!(bound_parse(expected,rows));
+                assert_eq!(bound_parse(next,rows),expected == next);
+            }
+        }
+    }
+
+    #[test]
     fn ordered_exact_double_segment_finishes_with_a_separate_stop_part() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let id = front_id(&fs,"fn ordered ");

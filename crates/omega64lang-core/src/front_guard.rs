@@ -27358,6 +27358,207 @@ impl OrderedScan {
     }
 }
 
+impl OrderedParts {
+    /// Observed operands of writes during render and publish. The current
+    /// source may be cleared. Scratch space allocated during rendering
+    /// starts beyond the heap at the first index test.
+    pub closed spec fn ordered_write_range(self,fs:Seq<Function>) -> bool {
+        let end = self.at(0).heaps.last().words().len();
+        forall |i:int| 0 <= i < self.reads.len() ==> {
+            let v = #[trigger] self.reads[i];
+            let args = v.scan.request.active.vm.stack;
+            let src = args[args.len()-4].value;
+            forall |j:int| 0 <= j < v.body.ready.len() ==> {
+                let a = (#[trigger] v.body.points[j]).active;
+                outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(src+1) as u64,end)
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_unread_request(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,i:nat)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            i < self.reads.len(), self.position(id,i),
+        ensures ({
+            let v = self.reads[i as int];
+            let q = v.scan.request;
+            let h = self.at(i as int).heaps.last();
+            let z = q.heaps.last();
+            let args = q.active.vm.stack;
+            &&& args.len() >= 4 && args[args.len()-4].value == self.handles()[i as int]
+            &&& q.active.kind(fs) == Kind::Call(render)
+            &&& q.heaps.len() > 0 && z.valid() && retains(&h,&z,0,h.words().len())
+            &&& args[args.len()-3].value == h.words().len()
+            &&& z.words()[h.words().len() as int]@ == ordered_prefix(i as u64)
+        }),
+    {
+        let v = self.reads[i as int];
+        let a = v.request.points[0];
+        assert(self.visit(fs,bytes,id,i as int));
+        assert(self.at(i as int) == v.test.points[0]);
+        v.test.ordered_index_branch(fs,bytes,main,names,id,render,a);
+        v.request.ordered_part_request(fs,bytes,main,names,id,render,v.scan);
+    }
+
+    /// Follow a single future handle through k completed visits. Neither
+    /// the bytes nor the length at an intermediate test are premises.
+    #[verifier::spinoff_prover]
+    proof fn ordered_unread_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,k:nat,t:u64)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            self.ordered_write_range(fs), self.position(id,0), k <= self.reads.len(),
+            0 < t < self.at(0).heaps.last().words().len(),
+            forall |j:int| 0 <= j < k ==> (#[trigger] self.handles()[j]) < t,
+        ensures self.position(id,k), ({
+            let h = self.at(k as int).heaps.last();
+            &&& t < h.words().len() && h.words()[t as int] == self.at(0).heaps.last().words()[t as int]
+        }),
+        decreases k,
+    {
+        if k > 0 {
+            let i = (k-1) as nat;
+            self.ordered_unread_prefix(fs,bytes,main,names,id,render,i,t);
+            self.ordered_index_next(fs,bytes,main,names,id,render,i);
+            self.ordered_unread_request(fs,bytes,main,names,id,render,i);
+            let v = self.reads[i as int];
+            let u = v.body;
+            let q = v.scan.request;
+            let h = q.heaps.last();
+            let limit = t as nat+1;
+            let stack = q.active.vm.stack;
+            let src = stack[stack.len()-4].value;
+            let end = self.at(0).heaps.last().words().len();
+            assert(self.visit(fs,bytes,id,i as int));
+            assert(src == self.handles()[i as int] < t);
+            assert(h.words()[t as int] == self.at(i as int).heaps.last().words()[t as int]);
+            assert forall |j:int| 0 <= j < u.ready.len() implies {
+                let a = u.points[j].active;
+                &&& #[trigger] u.edge(fs,bytes,j)
+                &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,t,limit)
+            } by {
+                let a = u.points[j].active;
+                assert(outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(src+1) as u64,end));
+            }
+            u.table_prefix(fs,bytes,t,limit,u.ready.len());
+            assert(u.points[u.ready.len() as int] == u.points.last());
+            assert(u.points.last().heaps.last().words()[t as int] == h.words()[t as int]);
+        }
+    }
+}
+
+impl OrderedScan {
+    proof fn ordered_unread_before(self,i:int,j:int)
+        requires 0 <= i < j < self.parts.len(),
+            forall |k:int| 0 <= k < self.parts.len() ==> #[trigger] self.entry(k),
+        ensures self.at(i).heaps.last().words().len() < self.at(j).heaps.last().words().len(),
+        decreases j-i,
+    {
+        assert(self.entry(i));
+        if i+1 < j { self.ordered_unread_before(i+1,j); }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_unread_token(self,i:int,h:ReplayHeap,t:u64)
+        requires h.valid(), 0 < t < h.words().len(),
+            h.words()[t as int]@ == self.source_words(i), ordered_byte_string(self.source_words(i)),
+        ensures token_bytes(&h,t,self.source_bytes(i)),
+    {
+        let text = self.source_bytes(i);
+        assert(h.words()[t as int]@.len() == h.words()[t as int].len());
+        assert forall |j:int| 0 <= j < text.len() implies
+            h.words()[t as int]@[j] == (#[trigger] text[j]) as u64 by {
+            assert(self.source_words(i)[j] <= u8::MAX);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_unread_one(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,out:OrderedParts,parse:usize,parent:usize,pc:int,i:int)
+        requires ordered_render_code(fs,bytes,main,names,id,render), out.observed(fs,bytes,id),
+            out.ordered_write_range(fs), render_rows(fs,parse,render,parent,pc),
+            out.at(0) == self.after(self.parts.len()), out.position(id,0),
+            0 <= i < self.parts.len() == out.reads.len(), self.entry(i),
+            out.handles()[i] == self.at(i).heaps.last().words().len(),
+            forall |j:int| 0 <= j < i ==> (#[trigger] out.handles()[j]) < out.handles()[i],
+        ensures ({
+            let v = out.reads[i];
+            let e = v.scan.entry;
+            let t = e.active.slots[0].value;
+            let p = v.scan.render.active.slots[1].value;
+            &&& v.scan.render_input(fs,render,parse,self.source_bytes(i))
+            &&& t == self.at(i).heaps.last().words().len()
+            &&& token_bytes(&e.heaps.last(),t,self.source_bytes(i))
+            &&& e.heaps.last().words()[p as int]@ == ordered_prefix(i as u64)
+        }),
+    {
+        let v = out.reads[i];
+        let t = out.handles()[i];
+        let q = v.scan.request;
+        let h = q.heaps.last();
+        let args = q.active.vm.stack;
+        assert(out.visit(fs,bytes,id,i));
+        self.ordered_bytes_segment(i);
+        out.ordered_unread_prefix(fs,bytes,main,names,id,render,i as nat,t);
+        out.ordered_unread_request(fs,bytes,main,names,id,render,i as nat);
+        assert(h.words()[t as int] == out.at(i).heaps.last().words()[t as int]);
+        assert(h.words()[t as int]@ == self.source_words(i));
+        self.ordered_unread_token(i,h,t);
+        RowTrace::parse_render_calls(fs,v.scan,parse,render,parent,pc,self.source_bytes(i));
+        let mid = v.scan.render.active;
+        assert(mid.slots[1] == args[args.len()-3]);
+    }
+
+    /// Bind every parser entry, including the separate halt segment, to
+    /// the text derived from the ordered input and its actual progress.
+    #[verifier::spinoff_prover]
+    pub proof fn ordered_unread_render(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList,
+        out:OrderedParts,parse:usize,parent:usize,pc:int)
+        requires self.from_input(fs,bytes,main,names,id,render,s,start,dict,r,list),
+            out.observed(fs,bytes,id), out.start.points[0] == self.heads[0].at[0],
+            out.start.points.last() == self.after(self.parts.len()),
+            out.ordered_write_range(fs), render_rows(fs,parse,render,parent,pc),
+        ensures self.complete(s,start,r,list), out.reads.len() == self.parts.len(),
+            out.exit.active.slots[10].value == self.parts.len(),
+            forall |i:int| 0 <= i < self.parts.len() ==> {
+                let v = #[trigger] out.reads[i];
+                let e = v.scan.entry;
+                let t = e.active.slots[0].value;
+                let p = v.scan.render.active.slots[1].value;
+                &&& v.scan.render_input(fs,render,parse,self.source_bytes(i))
+                &&& t == self.at(i).heaps.last().words().len()
+                &&& token_bytes(&e.heaps.last(),t,self.source_bytes(i))
+                &&& e.heaps.last().words()[p as int]@ == ordered_prefix(i as u64)
+            },
+    {
+        self.ordered_chain_render(fs,bytes,main,names,id,render,s,start,dict,r,list,out);
+        out.ordered_index_start(fs,bytes,main,names,id,render,start,dict,s);
+        out.ordered_index_coverage(fs,bytes,main,names,id,render,start,dict,s);
+        assert(out.at(0) == self.after(self.parts.len()));
+        assert forall |i:int| 0 <= i < self.parts.len() implies {
+            let v = #[trigger] out.reads[i];
+            let e = v.scan.entry;
+            let t = e.active.slots[0].value;
+            let p = v.scan.render.active.slots[1].value;
+            &&& v.scan.render_input(fs,render,parse,self.source_bytes(i))
+            &&& t == self.at(i).heaps.last().words().len()
+            &&& token_bytes(&e.heaps.last(),t,self.source_bytes(i))
+            &&& e.heaps.last().words()[p as int]@ == ordered_prefix(i as u64)
+        } by {
+            let t = out.handles()[i];
+            assert(t == self.at(i).heaps.last().words().len());
+            assert(self.entry(i));
+            assert forall |j:int| 0 <= j < i implies (#[trigger] out.handles()[j]) < t by {
+                self.ordered_unread_before(j,i);
+                let prev = out.reads[j].scan.request.active.vm.stack;
+                assert(prev[prev.len()-4].value == out.handles()[j]);
+            }
+            self.ordered_unread_one(fs,bytes,main,names,id,render,out,parse,parent,pc,i);
+        }
+    }
+}
+
 /// The success path from the first instruction of a segment dispatch
 /// through the render call. Index 7 is the actual parts[part] lookup.
 impl RowTrace {
