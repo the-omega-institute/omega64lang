@@ -5690,6 +5690,107 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_first_return_spans_the_whole_publication_before_counting() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let ordered = front_id(&fs,"fn ordered ");
+        let render = front_id(&fs,"fn render ");
+        let publish = front_id(&fs,"fn publish ");
+        // Observe these three frames only. Delegate every other call to
+        // the replay VM. Its self-host file policy stays unchanged.
+        type Point = (usize,usize,usize,u64,usize); // function, depth, PC, slot 10, fuel
+        fn visit(vm:&mut Interpreter<'_>, ids:[usize;3], id:usize, mut frame:ReplayFrame,
+            slots:&mut [Word;64], stack:&mut Vec<Word>, points:&mut Vec<Point>) -> Result<()> {
+            let code = &vm.functions[id].code;
+            loop {
+                let row = code[frame.pc];
+                assert!(stack_matches(stack.len()-frame.base,row.depth));
+                points.push((id,frame.depth,frame.pc,slots[10].value,vm.fuel));
+                if id == ids[0] && frame.pc == 276 { return Ok(()); }
+                match row.kind {
+                    Kind::Call(child) if ids.contains(&child) => {
+                        let mut local = [Word::default();64];
+                        let entry = enter_function(vm.functions,id,child,frame,stack,&mut local,&mut vm.fuel)
+                            .unwrap().unwrap();
+                        visit(vm,ids,child,entry,&mut local,stack,points)?;
+                    }
+                    Kind::Call(child) => vm.call(id,child,frame,stack,|e|e)?,
+                    Kind::Op(24) => {
+                        assert_eq!(id,ids[2]);
+                        let mut saved = None;
+                        data_step(row.kind,&PRIMITIVES,vm.heap.buffers().len(),stack,slots,frame.base,
+                            &mut vm.fuel,|args,n| {
+                                assert_eq!(n,2);
+                                saved = Some((args[0].value,args[1].value));
+                                Ok::<_,()>(None)
+                            }).unwrap();
+                        let (name,data) = saved.unwrap();
+                        let name = String::from_utf8(vm.bytes(name)?).unwrap();
+                        assert!(matches!(name.as_str(),"part0.rs" | "part0.nodes" | "part0.mm0" |
+                            "part0.mm1" | "part0.o64"));
+                        assert!(vm.files.insert(name,vm.bytes(data)?).is_none());
+                    }
+                    k @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
+                        vm.step(k,frame.base,&mut slots[..vm.functions[id].slots],stack)?,
+                    _ => {}
+                }
+                match dispatch(stack,&mut frame,code.len(),&mut vm.fuel,row.kind,|w|vm.trace.condition(w))? {
+                    ReplayProgress::Moved => {}
+                    ReplayProgress::Returned => return Ok(()),
+                    _ => panic!("unexpected control at {id} {}",frame.pc),
+                }
+            }
+        }
+        let run = |fuel| {
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            vm.stats.host_mode = Some(2);
+            let mut slots = [Word::default();64];
+            slots[0] = vm.allocate(b"0\n0 1").unwrap();
+            // Render tests the length alone. This fixture is not an MM0 acceptance.
+            vm.allocate(&[b' ';25993]).unwrap();
+            for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
+            let mut stack = vec![];
+            vm.call(fs.len()-1,front_id(&fs,"fn op_names "),ROOT_FRAME,&mut stack,|e|e).unwrap();
+            slots[1] = stack.pop().unwrap();
+            slots[2] = vm.allocate(&[]).unwrap();
+            let mut points = vec![];
+            vm.fuel = fuel;
+            let result = visit(&mut vm,[ordered,render,publish],ordered,ReplayFrame {depth:2,..ROOT_FRAME},
+                &mut slots,&mut stack,&mut points);
+            assert_eq!(vm.files["part0.o64"],b"hit 0 0 1\n");
+            assert_eq!(vm.files.len(),5);
+            assert!(vm.bytes(slots[14].value).unwrap().is_empty());
+            (points,result)
+        };
+        let (points,result) = run(TICK_LIMIT);
+        result.unwrap();
+        let call = points.iter().position(|p| (p.0,p.2) == (ordered,265)).unwrap();
+        let r = call+1+points[call+1..].iter().position(|p|p.1 == 2).unwrap();
+        assert_eq!((points[r].0,points[r].2),(ordered,266));
+        assert!(points[call+1..r].iter().all(|p|p.1 > 2));
+        assert_eq!(points[call+1..r].windows(2).filter(|w|
+            (w[0].0,w[0].1,w[0].2,w[1].0,w[1].1) == (publish,4,15,render,3)).count(),4);
+        let tail:Vec<_> = points[r..].iter().map(|p|(p.0,p.1,p.2)).collect();
+        let expected:Vec<_> = (266..=270).map(|pc|(ordered,2,pc))
+            .chain((0..16).map(|pc|(publish,3,pc))).chain((271..=276).map(|pc|(ordered,2,pc))).collect();
+        assert_eq!(tail,expected);
+        assert_eq!(points[r+22].2,272);
+        assert!(points[r..=r+25].iter().all(|p|p.3 == 0));
+        assert_eq!(points[r+26].3,1);
+        // Stop before the writer's final push, before the caller's
+        // drop, then exactly at the first counter load (PC272).
+        for end in [r+19,r+21,r+22] {
+            let (short,error) = run(TICK_LIMIT-points[end].4);
+            assert_eq!(error.unwrap_err(),"tick limit exceeded");
+            assert_eq!(short.len(),end+1);
+            let last = short.last().unwrap();
+            assert_eq!(last.4,0);
+            assert_eq!((last.0,last.1,last.2) == (ordered,2,272),end == r+22);
+            assert!(short.iter().zip(&points).all(|(a,b)|(a.0,a.1,a.2,a.3) == (b.0,b.1,b.2,b.3)));
+        }
+    }
+
+    #[test]
     fn ordered_publish_binds_source_slot_and_clears_only_saved_data() {
         // Stop immediately before calling publish. The self-replay host
         // accepts only program.rs and program.nodes, not partN.o64.

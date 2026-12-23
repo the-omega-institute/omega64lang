@@ -28386,51 +28386,52 @@ impl RowTrace {
 }
 
 impl RowTrace {
-    // Observe the first return to ordered after PC265. Count only the
-    // executed suffix: four instructions, call, 16 writer steps and drop.
-    spec fn publish_returned(self) -> bool {
-        let r = self.ready.len()-22;
-        let d = self.points[0].callers.len();
-        &&& r >= 2 && self.points[r].callers.len() == d
-        &&& forall |i:int| 0 < i < r ==> (#[trigger] self.points[i]).callers.len() > d
+    // While render owns this call, the suspended frame at depth d is
+    // ordered at PC265. A nested return can pop a deeper frame only.
+    spec fn publish_waiting(self,i:int) -> bool {
+        let d = self.points[0].callers.len() as int;
+        let a = self.points[i];
+        d < a.callers.len() && a.callers[d] == self.points[0].active
     }
 
     #[verifier::spinoff_prover]
-    proof fn publish_suspended(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
-        requires self.kept_path(fs,bytes,t,t as nat+1), self.publish_returned(),
-            0 < i < self.ready.len()-22,
-        ensures self.points[i].callers[self.points[0].callers.len() as int] == self.points[0].active,
-        decreases i,
+    proof fn publish_first_return(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int) -> (r:int)
+        requires self.kept_path(fs,bytes,t,t as nat+1), 0 < i <= self.ready.len(),
+            self.points.last().callers.len() == self.points[0].callers.len(),
+            self.points[0].active.vm.frame.pc == 265, self.points[0].active.kind(fs) is Call,
+            self.publish_waiting(i),
+        ensures i < r <= self.ready.len(),
+            forall |j:int| i <= j < r ==> #[trigger] self.publish_waiting(j),
+            self.points[r].callers.len() == self.points[0].callers.len(),
+            self.points[r].active.id == self.points[0].active.id,
+            self.points[r].active.slots == self.points[0].active.slots,
+            self.points[r].active.vm.frame.pc == 266,
+        decreases self.ready.len()-i,
     {
         let d = self.points[0].callers.len() as int;
-        let a = self.points[i-1];
-        let b = self.points[i];
-        assert(self.edge(fs,bytes,i-1));
-        if i == 1 {
-            assert(a.call(fs,b));
-        } else {
-            self.publish_suspended(fs,bytes,t,i-1);
+        let a = self.points[i];
+        let b = self.points[i+1];
+        assert(i < self.ready.len());
+        assert(self.edge(fs,bytes,i));
+        if b.callers.len() > d {
             assert(b.callers[d] == a.callers[d]);
+            self.publish_first_return(fs,bytes,t,i+1)
+        } else {
+            assert(a.resume(fs,b));
+            assert(a.callers.last() == self.points[0].active);
+            i+1
         }
     }
 
-    #[verifier::spinoff_prover]
-    proof fn publish_return(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64)
-        requires self.kept_path(fs,bytes,t,t as nat+1), self.publish_returned(),
-            self.points[0].active.vm.frame.pc == 265, self.points[0].active.kind(fs) is Call,
-        ensures ({
-            let a = self.points[0].active;
-            let b = self.points[self.ready.len()-22].active;
-            &&& b.slots == a.slots && b.id == a.id && b.vm.frame.pc == 266
-        }),
-    {
-        let i = self.ready.len()-22;
-        self.publish_suspended(fs,bytes,t,i-1);
-        let a = self.points[i-1];
-        let b = self.points[i];
-        assert(self.edge(fs,bytes,i-1));
-        assert(a.resume(fs,b));
-        assert(a.callers.last() == self.points[0].active);
+    // The position of the return is derived from the observed endpoint,
+    // not supplied by the caller or by the write-destination checks.
+    spec fn publish_returned(self) -> bool {
+        let r = self.ready.len()-22;
+        &&& r >= 2 && self.points[r].callers.len() == self.points[0].callers.len()
+        &&& forall |j:int| 0 < j < r ==> #[trigger] self.publish_waiting(j)
+        &&& self.points[r].active.id == self.points[0].active.id
+        &&& self.points[r].active.slots == self.points[0].active.slots
+        &&& self.points[r].active.vm.frame.pc == 266
     }
 
     // A data instruction in the publication suffix cannot call or
@@ -28482,7 +28483,6 @@ impl RowTrace {
     {
         let i = self.ready.len()-22;
         let p = self.points;
-        self.publish_return(fs,bytes,t);
         self.publish_next(fs,bytes,t,i);
         self.publish_next(fs,bytes,t,i+1);
         self.publish_next(fs,bytes,t,i+2);
@@ -28509,7 +28509,7 @@ impl RowTrace {
     // by one. Its two cat operations both use the allocation at PC0.
     #[verifier::spinoff_prover]
     proof fn publish_pc(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,k:int)
-        requires self.kept_path(fs,bytes,t,t as nat+1), 0 <= i && i+16 < self.ready.len(),
+        requires self.kept_path(fs,bytes,t,t as nat+1), 0 <= i && i+k <= self.ready.len(),
             publish_code(fs,self.points[i].active.id), self.points[i].active.vm.frame.pc == 0,
             self.points[i].active.slots.len() == 4,
             self.points[i].heaps.len() > 0, self.points[i].heaps.last().valid(), 0 <= k <= 15,
@@ -28543,6 +28543,86 @@ impl RowTrace {
                 }
             }
         }
+    }
+
+    // At PC270 the caller enters a straight-line writer. Even a prefix
+    // ending on Finish still has an extra suspended caller. The observed
+    // endpoint at the original depth must therefore follow the resume.
+    #[verifier::spinoff_prover]
+    proof fn publish_finish(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.kept_path(fs,bytes,t,t as nat+1), 0 < i <= self.ready.len(),
+            self.points[i-1].call(fs,self.points[i]), publish_code(fs,self.points[i].active.id),
+            self.points[i-1].active.vm.frame.pc == 270,
+            self.points.last().callers.len() == self.points[i-1].callers.len(),
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+        ensures i+16 <= self.ready.len(),
+            self.points[i+16].callers.len() == self.points[i-1].callers.len(),
+            self.points[i+16].active.id == self.points[i-1].active.id,
+            self.points[i+16].active.vm.frame.pc == 271,
+    {
+        let p = self.points;
+        let n = self.ready.len() as int;
+        self.table_prefix(fs,bytes,t,t as nat+1,i as nat);
+        if n <= i+15 {
+            self.publish_pc(fs,bytes,t,i,n-i);
+            assert(p[n].callers == p[i].callers);
+            assert(false);
+        }
+        self.publish_pc(fs,bytes,t,i,15);
+        assert(self.edge(fs,bytes,i+15));
+        assert(p[i+15].resume(fs,p[i+16]));
+        assert(p[i+15].callers.last() == p[i-1].active);
+    }
+
+    // A second visit to PC272 would have to pass through Set(10) at
+    // PC275, which ends the lifetime of the observed segment index.
+    #[verifier::spinoff_prover]
+    proof fn publish_counter(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.kept_path(fs,bytes,t,t as nat+1), 0 <= i <= self.ready.len(),
+            self.live_slot(fs,0,self.ready.len() as int,self.points[i].callers.len(),10),
+            self.points.last().active.vm.frame.pc == 272,
+            self.points[i].active.vm.frame.pc == 272,
+            counter_back(fs,self.points[i].active.id,244,272,10),
+        ensures i == self.ready.len(),
+    {
+        if i < self.ready.len() {
+            self.publish_next(fs,bytes,t,i);
+            self.publish_next(fs,bytes,t,i+1);
+            self.publish_next(fs,bytes,t,i+2);
+            let a = self.points[i+3];
+            assert(i+3 < self.ready.len());
+            assert(a.callers.len() == self.points[i].callers.len());
+            assert(a.active.kind(fs) == Kind::Local(Local::Set(10)));
+            assert(false);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn publish_suffix(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,t:u64)
+        requires ordered_publication_code(fs,bytes,main,names,id,render),
+            self.kept_path(fs,bytes,t,t as nat+1), self.ready.len() > 0,
+            self.points[0].active.id == id, self.points[0].active.vm.frame.pc == 265,
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            self.points.last().callers.len() == self.points[0].callers.len(),
+            self.points.last().active.vm.frame.pc == 272,
+            self.live_slot(fs,0,self.ready.len() as int,self.points[0].callers.len(),10),
+        ensures self.publish_returned(),
+    {
+        let p = self.points;
+        assert(self.edge(fs,bytes,0));
+        assert(p[0].call(fs,p[1]));
+        let r = self.publish_first_return(fs,bytes,t,1);
+        self.publish_next(fs,bytes,t,r);
+        self.publish_next(fs,bytes,t,r+1);
+        self.publish_next(fs,bytes,t,r+2);
+        self.publish_next(fs,bytes,t,r+3);
+        assert(r+4 < self.ready.len());
+        assert(self.edge(fs,bytes,r+4));
+        assert(p[r+4].call(fs,p[r+5]));
+        self.publish_finish(fs,bytes,t,r+5);
+        self.publish_next(fs,bytes,t,r+21);
+        self.publish_counter(fs,bytes,t,r+22);
     }
 
     #[verifier::spinoff_prover]
@@ -28748,15 +28828,14 @@ impl RowTrace {
 }
 
 impl RowTrace {
-    // Only nested helpers during render retain a destination obligation.
-    // The name prefix was allocated after the part table and its
-    // sources. Protect its own handle without freezing intermediate work.
+    // The caller supplies only destinations of nested helper writes
+    // while the original ordered call is suspended. The independently
+    // allocated name prefix also needs protection.
     spec fn publish_helpers(self,fs:Seq<Function>,render:usize,src:u64,end:nat) -> bool {
         let prefix = self.points[0].active.slots[21].value;
-        &&& self.publish_returned()
-        &&& forall |j:int| 0 < j < self.ready.len()-22 ==> {
+        forall |j:int| 0 < j < self.ready.len() ==> {
             let a = (#[trigger] self.points[j]).active;
-            a.id != render ==> {
+            self.publish_waiting(j) && a.id != render ==> {
                 &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,src,end)
                 &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,prefix,prefix as nat+1)
             }
@@ -28774,7 +28853,7 @@ impl RowTrace {
     #[verifier::spinoff_prover]
     proof fn publish_part_name(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         id:usize,render:usize,t:u64,src:u64,end:nat,part:u64)
-        requires ordered_publication_code(fs,bytes,main,names,id,render),
+        requires ordered_publication_code(fs,bytes,main,names,id,render), self.publish_returned(),
             self.render_path(fs,bytes,render,t), self.publish_helpers(fs,render,src,end),
             self.points[0].active.id == id, self.points[0].active.vm.frame.pc == 265,
             self.points[0].active.slots.len() == 24,
@@ -28802,6 +28881,7 @@ impl RowTrace {
             } else if a.id == render {
                 self.render_destination(fs,bytes,render,t,j,prefix,prefix as nat+1);
             } else if j == 0 { assert(a.kind(fs) == Kind::Call(render)); }
+            else { assert(self.publish_waiting(j)); }
         }
         self.publish_before(fs,bytes,t,prefix,i);
         self.table_prefix(fs,bytes,t,t as nat+1,i as nat);
@@ -28855,7 +28935,7 @@ impl RowTrace {
     #[verifier::spinoff_prover]
     proof fn publish_source(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,id:usize,
         render:usize,t:u64,src:u64,end:nat)
-        requires ordered_publication_code(fs,bytes,main,names,id,render),
+        requires ordered_publication_code(fs,bytes,main,names,id,render), self.publish_returned(),
             self.render_path(fs,bytes,render,t), self.publish_helpers(fs,render,src,end),
             self.points[0].active.id == id, self.points[0].active.vm.frame.pc == 265,
             self.points[0].active.slots.len() == 24, self.points[0].active.slots[14].value == src,
@@ -28881,6 +28961,7 @@ impl RowTrace {
                 if a.id == render {
                     self.render_destination(fs,bytes,render,t,j,src,end);
                 } else if j == 0 { assert(a.kind(fs) == Kind::Call(render)); }
+                else { assert(self.publish_waiting(j)); }
             }
         }
         assert forall |j:int| 0 <= j < self.ready.len()-7 implies {
@@ -28904,8 +28985,8 @@ impl RowTrace {
 }
 
 impl OrderedParts {
-    // The observed return boundary and writes by nested render helpers
-    // are external. PC266 through PC271 are discharged by publish_source.
+    // Only nested helper destinations are external. The outer return
+    // and subsequent publication follow from the visited instruction path.
     pub closed spec fn ordered_helper_writes(self,fs:Seq<Function>,render:usize) -> bool {
         let end = self.at(0).heaps.last().words().len();
         forall |i:int| 0 <= i < self.reads.len() ==> {
@@ -28914,6 +28995,38 @@ impl OrderedParts {
             let src = s[s.len()-4].value;
             v.body.publish_helpers(fs,render,src,end)
         }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_render_boundary(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,i:int)
+        requires ordered_publication_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            valid_program(fs,PRIMITIVES@), render_writes(fs,render),
+            fs[render as int].code@.len() <= usize::MAX, self.position(id,0),
+            0 <= i < self.reads.len(), 5 < self.handles()[i] < self.at(0).heaps.last().words().len(),
+        ensures ({
+            let v = self.reads[i];
+            let u = v.body;
+            let q = u.points[0];
+            let s = v.scan.request.active.vm.stack;
+            let src = s[s.len()-4].value;
+            let h = q.heaps.last();
+            let n = q.active.slots[21].value;
+            &&& u.render_path(fs,bytes,render,self.table()) && u.publish_returned()
+            &&& q.active.id == id && q.active.vm.frame.pc == 265 && q.active.slots.len() == 24
+            &&& q.active.slots[14].value == src && src == self.handles()[i] && src < u64::MAX
+            &&& q.heaps.len() > 0 && h.valid() && self.at(0).heaps.last().words().len() <= h.words().len()
+            &&& 5 < n < h.words().len() && h.words()[n as int]@ == ordered_prefix(i as u64)
+        }),
+    {
+        self.ordered_index_prefix(fs,bytes,main,names,id,render,i as nat);
+        self.ordered_unread_request(fs,bytes,main,names,id,render,i as nat);
+        let u = self.reads[i].body;
+        assert(self.visit(fs,bytes,id,i));
+        assert(u.points[0].active.id == id);
+        assert(u.render_path(fs,bytes,render,self.table()));
+        crate::buffer_rules::replay_limits();
+        u.publish_suffix(fs,bytes,main,names,id,render,self.table());
     }
 
     #[verifier::spinoff_prover]
@@ -28941,13 +29054,7 @@ impl OrderedParts {
         let u = v.body;
         let s = v.scan.request.active.vm.stack;
         let src = s[s.len()-4].value;
-        self.ordered_index_prefix(fs,bytes,main,names,id,render,i as nat);
-        self.ordered_unread_request(fs,bytes,main,names,id,render,i as nat);
-        assert(self.visit(fs,bytes,id,i));
-        assert(u.points[0].active.id == id);
-        assert(u.render_path(fs,bytes,render,self.table()));
-        crate::buffer_rules::replay_limits();
-        assert(src == self.handles()[i]);
+        self.ordered_render_boundary(fs,bytes,main,names,id,render,i);
         u.publish_source(fs,bytes,main,names,id,render,self.table(),src,end);
         u.publish_part_name(fs,bytes,main,names,id,render,self.table(),src,end,i as u64);
     }
