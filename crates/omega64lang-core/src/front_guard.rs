@@ -21276,6 +21276,42 @@ impl RowTrace {
         &&& forall |p:int| 0 <= p < 102 ==> #[trigger] self.op_names_edge(fs,bytes,p)
     }
 
+    // Get(0) and Text leave the table handle and the new word's index
+    // on the stack. Only the following Op(16) edits the table.
+    proof fn op_names_load(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,i:int)
+        requires self.op_names_steps(fs,bytes,id), 0 <= i < 33, id < fs.len(),
+            fs[id as int].code@.len() == 103, main_name(fs[id as int].code@,bytes,i),
+            ({
+                let p = 2+3*i;
+                let a = self.points[p];
+                &&& a.active.id == id && a.active.vm.frame.pc == p && a.active.slots.len() == 1
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let p = 2+3*i;
+            let a = self.points[p];
+            let w = self.points[p+2];
+            let h = a.heaps.last();
+            &&& w.callers == a.callers && w.active.id == id && w.active.slots == a.active.slots
+            &&& w.active.vm.frame.pc == p+2 && w.active.vm.fuel+2 == a.active.vm.fuel
+            &&& w.active.vm.frame.base == a.active.vm.frame.base
+            &&& w.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& w.active.vm.stack == a.active.vm.stack.push(a.active.slots[0]).push(arg(h.words().len() as u64))
+            &&& w.heaps.len() > 0 && w.heaps.last().valid()
+            &&& h.added(&w.heaps.last(),ascii_column(crate::business_verdict::names()[i]))
+        }),
+    {
+        reveal(RowTrace::op_names_edge);
+        let p = 2+3*i;
+        let a = self.points[p];
+        let read = self.points[p+1];
+        assert(self.op_names_edge(fs,bytes,p));
+        assert(self.op_names_edge(fs,bytes,p+1));
+        assert((p-2)%3 == 0 && (p-1)%3 == 1);
+        assert(read.active.vm.frame.pc == p+1 && read.active.vm.stack == a.active.vm.stack.push(a.active.slots[0]));
+        read.literal_bytes(fs,bytes,self.points[p+2],self.ready[p+1],crate::business_verdict::names()[i]);
+    }
+
     proof fn op_names_item(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,i:int)
         requires main_render_code(fs,bytes,main,id,render), self.op_names_steps(fs,bytes,id),
             0 <= i < 33, ({
@@ -21304,7 +21340,6 @@ impl RowTrace {
         reveal(RowTrace::op_names_edge);
         let p = 2+3*i;
         let a = self.points[p];
-        let read = self.points[p+1];
         let write = self.points[p+2];
         let b = self.points[p+3];
         let h = a.heaps.last();
@@ -21312,13 +21347,9 @@ impl RowTrace {
         let s = a.active.vm.stack;
         let t = a.active.slots[0];
         assert(main_name(fs[id as int].code@,bytes,i));
-        assert(self.op_names_edge(fs,bytes,p));
-        assert(self.op_names_edge(fs,bytes,p+1));
+        self.op_names_load(fs,bytes,id,i);
         assert(self.op_names_edge(fs,bytes,p+2));
-        assert((p-2)%3 == 0 && (p-1)%3 == 1 && p%3 == 2);
-        assert(read.active.vm.frame.pc == p+1 && read.active.vm.stack == s.push(t));
-        read.literal_bytes(fs,bytes,write,self.ready[p+1],crate::business_verdict::names()[i]);
-        assert(write.active.vm.stack == s.push(t).push(arg(n as u64)));
+        assert(p%3 == 2);
         assert(write.active.kind(fs) == Kind::Op(16));
         write.table_push(fs,b,self.ready[p+2]);
         let m = s.len() as int;
