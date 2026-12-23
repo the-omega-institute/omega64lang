@@ -5067,6 +5067,64 @@ mod call_regressions {
         }
     }
 
+    #[test]
+    fn render_argument_loop_visits_each_raw_slot_and_exits_after_the_third_return() {
+        let src = b"plus 1 0 0\nplus 2 0 0\nplus 2 0 0\ncrt $0 1 $2\ncrt 2 $1 4\n";
+        let (rows, _, true, true) = observe_parse(COMPILER, src) else { panic!("parse"); };
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let row = front_id(&fs, "fn rust_row ");
+        for (i, refs, operands) in [
+            (3, 5, [(0,"v0"), (1,"1u64"), (2,"v2")]),
+            (4, 2, [(2,"2u64"), (1,"v1"), (4,"4u64")]),
+        ] {
+            // Replay from row entry each time. At zero fuel the next call,
+            // drop or local read cannot consume a word.
+            let pause = |pc: usize, ticks, k: usize, text: &str| {
+                let mut vm = interpreter(&fs, ticks);
+                vm.bytes = COMPILER.as_bytes();
+                let dst = vm.allocate(b"old:").unwrap();
+                let name = vm.allocate(b"crt").unwrap();
+                let table = vm.allocate(&[]).unwrap();
+                for &cell in &rows { assert!(vm.heap.push(table.value as usize, cell)); }
+                let args = [dst, literal(i), name, table, literal(11*i)];
+                let mut slots = [Word::default(); 64];
+                slots[..5].copy_from_slice(&args);
+                let saved = Word { value: 7, origin: Some((1, 0)) };
+                let mut stack = vec![saved];
+                let frame = ReplayFrame { pc: 0, base: 1, depth: 3 };
+                let err = vm.function(row, &mut slots, frame, &mut stack).unwrap_err();
+                let why = if pc == 52 { "tick limit exceeded while entering function" }
+                          else { "tick limit exceeded" };
+                assert_eq!(err, format!("fn {row}, source byte {}: {why}", fs[row].code[pc].pos));
+                assert_eq!((vm.stats.ticks, vm.fuel), (ticks, 0));
+                assert_eq!(vm.stats.loop_visits[&fs[row].code[32].pos], k+1);
+                assert_eq!(&slots[..5], &args);
+                assert_eq!(slots[5], literal(refs));
+                assert_eq!((slots[6].value, slots[6].origin.is_some()), (k as u64, k != 0));
+                match pc {
+                    52 => assert_eq!(stack, [saved, dst, literal(refs), slots[6], literal(operands[k].0)]),
+                    53 => assert_eq!(stack, [saved, literal(0)]),
+                    59 => assert_eq!(stack, [saved]),
+                    _ => unreachable!(),
+                }
+                assert_eq!(vm.heap.buffers()[table.value as usize], rows);
+                assert_eq!(vm.bytes(dst.value).unwrap(), text.as_bytes());
+            };
+            let mut text = format!("old:let v{i}=m_row(\"crt\",{i},13");
+            let mut ticks = 12 + 45; // mask and row prefix
+            for (k, (_, spelling)) in operands.iter().enumerate() {
+                text.push(',');
+                ticks += 8 + 24; // guard, comma and four arguments
+                pause(52, ticks, k, &text);
+                text.push_str(spelling);
+                ticks += 27; // call through return
+                pause(53, ticks, k, &text);
+                ticks += 2 + 7; // drop, increment and jump back
+            }
+            pause(59, ticks+8, 3, &text);
+        }
+    }
+
     fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
         let fs = source::parse(code.as_bytes()).unwrap();
         let id = |name: &str| fs.iter().position(|f| code[f.pos..].starts_with(name)).unwrap();
@@ -5183,6 +5241,17 @@ mod call_regressions {
             ("rows at 2 plus k plus", "rows at 2 plus i plus"),
             ("rows at 2 plus k plus", "rows at 2 plus k minus"),
             ("k plus get argument drop", "k plus plus argument drop"),
+            // A valid call can still omit or repeat an operand.
+            ("loop k 3 eq if break end", "loop k 2 eq if break end"),
+            ("loop k 3 eq if break end", "loop i 3 eq if break end"),
+            ("loop k 3 eq if break end", "loop k 3 plus if break end"),
+            ("loop k 3 eq if break end", "loop k 3 eq if end break"),
+            ("get argument drop", "get argument >refs"),
+            ("argument drop\n    k 1 plus >k", "argument drop i 1 plus >k"),
+            ("argument drop\n    k 1 plus >k", "argument drop k 2 plus >k"),
+            ("argument drop\n    k 1 plus >k", "argument drop k 1 minus >k"),
+            ("argument drop\n    k 1 plus >k", "argument drop k 1 plus >i"),
+            ("argument drop\n    k 1 plus >k", "argument drop k 1 plus >k break"),
         ] {
             assert_eq!(COMPILER.matches(from).count(), 1);
             let code = COMPILER.replacen(from, to, 1);

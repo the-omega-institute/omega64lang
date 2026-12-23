@@ -21172,7 +21172,8 @@ pub closed spec fn rust_operand_code(fs:Seq<Function>,bytes:Seq<u8>,id:usize) ->
 
 pub closed spec fn rust_row_load_code(fs:Seq<Function>,row:usize) -> bool {
     let f = fs[row as int];
-    &&& row < fs.len() && f.args == 5 && f.slots == 7 && 52 < f.code@.len()
+    &&& counted_loop(fs,row,32,54,6,3)
+    &&& f.args == 5 && f.slots == 7 && f.code@[53].kind == Kind::Op(22)
     &&& forall |j:int| 0 <= j < 6 ==> (#[trigger] f.code@[j]).kind == RUST_ROW_LOAD@[j]
     &&& forall |j:int| 39 <= j < 52 ==> (#[trigger] f.code@[j]).kind == RUST_ROW_ARGS@[j-39]
 }
@@ -21213,12 +21214,12 @@ fn check_rust_operand(fs:&[Function],bytes:&[u8],id:usize) -> bool {
     ensures ok ==> rust_row_load_code(fs@,row),
 ))]
 fn check_rust_row_load(fs:&[Function],row:usize) -> bool {
-    if row >= fs.len() { return false; }
+    if !check_counted_loop(fs,row,32,54,6,3) { return false; }
     let f = &fs[row];
-    if f.args != 5 || f.slots != 7 || f.code.len() <= 52 { return false; }
+    if f.args != 5 || f.slots != 7 || !matches!(f.code[53].kind,Kind::Op(22)) { return false; }
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= 13, f.code.len() > 52,
+        invariant i <= 13, f.code.len() > 59,
             forall |j:int| 0 <= j < i && j < 6 ==> (#[trigger] f.code@[j]).kind == RUST_ROW_LOAD@[j],
             forall |j:int| 39 <= j < 39+i ==> (#[trigger] f.code@[j]).kind == RUST_ROW_ARGS@[j-39],
         decreases 13-i,
@@ -21333,7 +21334,7 @@ impl SumPart {
             else {crate::business_graph::Operand::Literal(raw)};
         let text = crate::business_render::operand_bytes(op);
         &&& sum_frame(u,b,20,10) && b.active.slots == u.active.slots
-        &&& z.valid() && 0 < d < h.words().len()
+        &&& b.heaps.len() > 0 && z.valid() && 0 < d < h.words().len()
         &&& z.words()[d]@ == h.words()[d]@ + ascii_column(text)
         &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
             #[trigger] z.words()[j] == h.words()[j]
@@ -21438,7 +21439,7 @@ impl SumPart {
             let op = crate::business_graph::operand(s[n+1].value,k,s[n+3].value);
             let text = crate::business_render::operand_bytes(op);
             let prior = crate::business_graph::reference_at(s[n+1].value,k);
-            &&& z.valid() && 0 < d < h.words().len()
+            &&& b.heaps.len() > 0 && z.valid() && 0 < d < h.words().len()
             &&& z.words()[d]@ == h.words()[d]@ + Seq::new(text.len(),|i:int| text[i] as u64)
             &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
                 #[trigger] z.words()[j] == h.words()[j]
@@ -21616,14 +21617,14 @@ impl SumPart {
     /// The caller supplies the table binding, not the four call operands.
     #[verifier::spinoff_prover]
     pub proof fn rust_row_operand(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,row:usize,
-        id:usize,call:SumPart,b:RowPoint,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        id:usize,load:SumPart,call:SumPart,b:RowPoint,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int)
         requires render_rust_operand_code(fs,bytes,render),
             fs[render as int].code@[56].kind == Kind::Call(row),
-            self.steps(fs,row,0,6), self.steps(fs,row,39,52),
+            load.steps(fs,row,0,6), self.steps(fs,row,39,52),
             call.rust_operand_steps(fs,bytes,id,self.at[52],b),
             0 <= i < nodes.len(), ({
-                let u = self.at[0];
+                let u = load.at[0];
                 let a = self.at[39];
                 let l = a.active.slots;
                 let tab = u.active.slots[3].value as int;
@@ -21637,7 +21638,7 @@ impl SumPart {
                 &&& a.heaps.len() > 0 && a.heaps.last().valid()
                 &&& a.heaps.last().words()[tab] == h.words()[tab]
                 &&& l.len() == 7 && l[6].value < 3 && l[0].value != tab
-                &&& l.take(6) == self.at[6].active.slots.take(6)
+                &&& l.take(6) == load.at[6].active.slots.take(6)
             }),
         ensures ({
             let a = self.at[39];
@@ -21649,7 +21650,7 @@ impl SumPart {
             let r = crate::business_graph::statement(nodes[i],i);
             let op = if k == 0 {r.x} else if k == 1 {r.y} else {r.z};
             let text = crate::business_render::operand_bytes(op);
-            &&& z.valid() && 0 < d < h.words().len()
+            &&& b.heaps.len() > 0 && z.valid() && 0 < d < h.words().len()
             &&& 0 < l[3].value < h.words().len() <= z.words().len()
             &&& z.words().len() == h.words().len() + if op is Prior {0int} else {1int}
             &&& h.grew(&z,text.len() + if op is Prior {1int} else {4int})
@@ -21664,16 +21665,16 @@ impl SumPart {
             &&& b.active.vm.fuel+51 == a.active.vm.fuel
         }),
     {
-        let u = self.at[0];
+        let u = load.at[0];
         let tab = u.active.slots[3].value as int;
         let cells = u.heaps.last().words()[tab]@;
         crate::business_input::bound_row(source,cells,nodes,obs,views,i);
         assert(cells.len() <= u64::MAX);
         assert(row == called_at(fs,render,56));
-        self.rust_row_mask(fs,row);
+        load.rust_row_mask(fs,row);
         let a = self.at[39];
         let l = a.active.slots;
-        let loaded = self.at[6].active.slots;
+        let loaded = load.at[6].active.slots;
         assert forall |j:int| 0 <= j < 6 implies #[trigger] l[j] == loaded[j] by {
             assert(l.take(6)[j] == l[j] && loaded.take(6)[j] == loaded[j]);
         }
@@ -21696,6 +21697,239 @@ impl SumPart {
             #[trigger] z.words()[j] == h.words()[j] by {
             assert(x.heaps.last().words()[j] == h.words()[j]);
         }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// One successful visit that reaches the comma. The head and the tail
+/// use the same counted-loop semantics as division and ordered replay.
+pub struct RustRowPass {
+    pub head: DivHead,
+    pub body: SumPart,
+    pub call: SumPart,
+    pub tail: DivTail,
+}
+
+impl RustRowPass {
+    #[verifier::opaque]
+    spec fn steps(self,fs:Seq<Function>,bytes:Seq<u8>,row:usize,a:RowPoint,b:RowPoint) -> bool {
+        let x = self.body;
+        let v = x.at;
+        &&& self.head.steps(fs,row,a,v[39]) && v[39].active.vm.frame.pc == 39
+        &&& x.steps(fs,row,39,52)
+        &&& self.call.rust_operand_steps(fs,bytes,called_at(fs,row,52),v[52],v[53])
+        &&& x.steps(fs,row,53,54) && OrderedTransition::discard(v[53],fs,x.ready[53])
+        &&& self.tail.steps(fs,row,v[54],b)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn rust_row_advance(self,fs:Seq<Function>,row:usize,b:RowPoint)
+        requires rust_row_load_code(fs,row), self.body.steps(fs,row,53,54),
+            OrderedTransition::discard(self.body.at[53],fs,self.body.ready[53]),
+            self.tail.steps(fs,row,self.body.at[54],b), ({
+                let a = self.body.at[53];
+                &&& a.active.vm.frame.pc == 53 && a.active.slots.len() == 7
+                &&& a.active.slots[6].value < 3
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base+1
+            }),
+        ensures ({
+            let a = self.body.at[53];
+            let l = a.active.slots;
+            let m = b.active.slots;
+            &&& b.heaps == a.heaps && b.callers == a.callers && b.active.id == row
+            &&& b.active.vm.frame.pc == 32 && b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.stack == a.active.vm.stack.drop_last()
+            &&& b.active.vm.fuel+9 == a.active.vm.fuel
+            &&& m.len() == 7 && m.take(6) == l.take(6) && m[6].value == l[6].value+1
+        }),
+    {
+        let v = self.body.at;
+        self.body.execute(fs,row,53,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(v[53].moved(fs,seq![],v[54],self.body.ready[53]));
+        assert(ext_equal(v[54].active.vm.stack,v[53].active.vm.stack.drop_last()));
+        self.tail.increment(fs,row,32,54,6,3,v[54],b);
+        assert(ext_equal(b.active.slots.take(6),v[53].active.slots.take(6)));
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The first and last heads are included even for a trace with no body.
+/// A complete trace ends on a head that does not enter the comma block.
+pub struct RustRowLoop {
+    pub load: SumPart,
+    pub points: Seq<RowPoint>,
+    pub passes: Seq<RustRowPass>,
+    pub exit: DivHead,
+}
+
+impl RustRowLoop {
+    pub closed spec fn steps(self,fs:Seq<Function>,bytes:Seq<u8>,row:usize,b:RowPoint) -> bool {
+        let v = self.points;
+        &&& self.load.steps(fs,row,0,6) && v.len() == self.passes.len()+1
+        &&& forall |j:int| 0 <= j < self.passes.len() ==>
+            #[trigger] self.passes[j].steps(fs,bytes,row,v[j],v[j+1])
+        &&& self.exit.steps(fs,row,v.last(),b) && b.active.vm.frame.pc != 39
+    }
+
+    // The caller still supplies the link across the Rust row prefix.
+    // No assumption about the row table after any iteration.
+    pub closed spec fn entry(self,row:usize,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int) -> bool {
+        let u = self.load.at[0];
+        let h = u.heaps.last();
+        let tab = u.active.slots[3].value as int;
+        let a = self.points[0];
+        let l = a.active.slots;
+        let w = a.heaps.last().words();
+        &&& 0 <= i < nodes.len()
+        &&& u.active.vm.frame.pc == 0 && u.active.slots.len() == 7
+        &&& u.active.vm.stack.len() == u.active.vm.frame.base
+        &&& u.heaps.len() > 0 && h.valid() && 0 < tab < h.words().len()
+        &&& u.active.slots[4].value == 11*i
+        &&& crate::business_input::bound_rows(source,h.words()[tab]@,nodes,obs,views)
+        &&& a.active.id == row && a.active.vm.frame.pc == 32
+        &&& a.active.vm.stack.len() == a.active.vm.frame.base
+        &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        &&& tab < w.len() && w[tab] == h.words()[tab]
+        &&& l.len() == 7 && l[6].value == 0 && l[0].value != tab && 0 < l[0].value < w.len()
+        &&& l.take(6) == self.load.at[6].active.slots.take(6)
+    }
+
+    spec fn fields(r:crate::business_graph::Statement,n:int) -> Seq<u64> {
+        let x = ascii_column(crate::business_render::operand_bytes(r.x));
+        let y = ascii_column(crate::business_render::operand_bytes(r.y));
+        let z = ascii_column(crate::business_render::operand_bytes(r.z));
+        let p = seq![44u64]+x;
+        let q = p.push(44)+y;
+        if n == 0 {seq![]} else if n == 1 {p} else if n == 2 {q} else {q.push(44)+z}
+    }
+
+    // Each literal allocates its own three-byte suffix. A prior allocates
+    // no extra buffer. Count these allocations separately from the text.
+    spec fn prefix(self,r:crate::business_graph::Statement,n:int) -> bool {
+        let a = self.points[0];
+        let b = self.points[n];
+        let l = a.active.slots;
+        let m = b.active.slots;
+        let d = l[0].value as int;
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        let extra = z.words().len()-h.words().len();
+        let text = Self::fields(r,n);
+        &&& 0 <= n <= 3 && init_frame(a,b,32,68*n)
+        &&& m.len() == 7 && m.take(6) == l.take(6) && m[6].value == n
+        &&& 0 <= extra <= n && h.grew(&z,text.len()+3*extra)
+        &&& z.words()[d]@ == h.words()[d]@+text
+        &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
+            #[trigger] z.words()[j] == h.words()[j]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn rust_row_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,row:usize,b:RowPoint,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int,n:int)
+        requires render_rust_operand_code(fs,bytes,render),
+            fs[render as int].code@[56].kind == Kind::Call(row),
+            self.steps(fs,bytes,row,b), self.entry(row,source,nodes,obs,views,i),
+            0 <= n <= self.passes.len(),
+        ensures self.prefix(crate::business_graph::statement(nodes[i],i),n),
+        decreases n,
+    {
+        let r = crate::business_graph::statement(nodes[i],i);
+        let start = self.points[0];
+        let h = start.heaps.last();
+        let d = start.active.slots[0].value as int;
+        if n == 0 {
+            assert(ext_equal(h.words()[d]@,h.words()[d]@+Self::fields(r,0)));
+            return;
+        }
+        self.rust_row_prefix(fs,bytes,render,row,b,source,nodes,obs,views,i,n-1);
+        let a = self.points[n-1];
+        let c = self.points[n];
+        let pass = self.passes[n-1];
+        let v = pass.body.at;
+        reveal(RustRowPass::steps);
+        assert(self.passes[n-1].steps(fs,bytes,row,self.points[n-1],self.points[(n-1)+1]));
+        assert(row == called_at(fs,render,56));
+        pass.head.test(fs,row,32,54,6,3,a,v[39]);
+        assert(n-1 < 3);
+        let tab = self.load.at[0].active.slots[3].value as int;
+        let w = a.heaps.last();
+        assert(w.words()[tab] == h.words()[tab]);
+        assert(a.active.slots[0] == a.active.slots.take(6)[0]);
+        assert(start.active.slots[0] == start.active.slots.take(6)[0]);
+        pass.body.rust_row_operand(fs,bytes,render,row,called_at(fs,row,52),
+            self.load,pass.call,v[53],source,nodes,obs,views,i);
+        pass.rust_row_advance(fs,row,c);
+        let z = c.heaps.last();
+        let op = if n == 1 {r.x} else if n == 2 {r.y} else {r.z};
+        let text = ascii_column(crate::business_render::operand_bytes(op));
+        assert(z.words()[d]@ == w.words()[d]@.push(44)+text);
+        assert(ext_equal(Self::fields(r,n),Self::fields(r,n-1).push(44)+text));
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+Self::fields(r,n)));
+        assert(ext_equal(c.active.vm.stack,a.active.vm.stack));
+        assert(init_frame(start,c,32,68*n));
+        assert(c.active.slots[6].value == n);
+        assert(h.grew(&z,Self::fields(r,n).len()+3*(z.words().len()-h.words().len())));
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(w.words()[j] == h.words()[j]);
+            assert(z.words()[j] == w.words()[j]);
+        }
+    }
+
+    /// Three visits follow from the input counter and the first exit.
+    /// A visit costs 8 (test), 51 (comma, load and call), 2 (drop)
+    /// and 7 (increment). The last test costs another 8.
+    #[verifier::spinoff_prover]
+    pub proof fn rust_row_fields(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,row:usize,b:RowPoint,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int)
+        requires render_rust_operand_code(fs,bytes,render),
+            fs[render as int].code@[56].kind == Kind::Call(row),
+            self.steps(fs,bytes,row,b), self.entry(row,source,nodes,obs,views,i),
+        ensures ({
+            let a = self.points[0];
+            let l = a.active.slots;
+            let d = l[0].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let r = crate::business_graph::statement(nodes[i],i);
+            let text = seq![44u8]+crate::business_render::operand_bytes(r.x)
+                +seq![44u8]+crate::business_render::operand_bytes(r.y)
+                +seq![44u8]+crate::business_render::operand_bytes(r.z);
+            let extra = z.words().len()-h.words().len();
+            &&& self.passes.len() == 3 && self.points.len() == 4
+            &&& forall |j:int| 0 <= j <= 3 ==> (#[trigger] self.points[j]).active.slots[6].value == j
+            &&& init_frame(a,b,59,212) && b.active.slots.len() == 7
+            &&& b.active.slots.take(6) == l.take(6) && b.active.slots[6].value == 3
+            &&& 0 <= extra <= 3 && h.grew(&z,text.len()+3*extra)
+            &&& z.words()[d]@ == h.words()[d]@+Seq::new(text.len(),|j:int| text[j] as u64)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
+                #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        let n = self.passes.len();
+        let q = self.points.last();
+        let r = crate::business_graph::statement(nodes[i],i);
+        assert(row == called_at(fs,render,56));
+        self.rust_row_prefix(fs,bytes,render,row,b,source,nodes,obs,views,i,n as int);
+        self.exit.test(fs,row,32,54,6,3,q,b);
+        assert(n == 3);
+        assert forall |j:int| 0 <= j <= 3 implies
+            (#[trigger] self.points[j]).active.slots[6].value == j by {
+            self.rust_row_prefix(fs,bytes,render,row,b,source,nodes,obs,views,i,j);
+        }
+        let x = crate::business_render::operand_bytes(r.x);
+        let y = crate::business_render::operand_bytes(r.y);
+        let z = crate::business_render::operand_bytes(r.z);
+        assert(ext_equal(Self::fields(r,3),ascii_column(seq![44u8]+x+seq![44u8]+y+seq![44u8]+z)));
     }
 }
 }
