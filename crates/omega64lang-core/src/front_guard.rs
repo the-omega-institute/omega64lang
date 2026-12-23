@@ -35024,6 +35024,7 @@ impl ClockSelect {
             &&& 1 <= l[11].value < 28 ==> {
                 let m = l[11].value;
                 let ticks = 445+52*m+self.trial_cost()+self.guard_cost()+increment_ticks(m)+1020;
+                &&& m < 4 ==> ticks <= 19055
                 &&& first_sweep_full(x,y,m) ==> ticks <= 6400
                 &&& first_sweep_needs_101(x,y,m) ==> ticks <= clock_101_bound(x,y,m)
                 &&& first_sweep_needs_111(x,y,m) ==> ticks <= clock_111_bound(x,y,m)
@@ -35138,6 +35139,7 @@ impl ColumnCall {
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+5814
             &&& 1 <= l[6].value < 4 && short_divisors(l[0].value,l[1].value)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+5814
+            &&& 1 <= l[6].value < 4 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+19055
             &&& 1 <= l[6].value < 4 && short_divisors(l[0].value,l[1].value) && l[1].value != 3
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+3109
             &&& 1 <= l[6].value < 28 && first_sweep_full(l[0].value,l[1].value,l[6].value)
@@ -35226,6 +35228,8 @@ impl ColumnCall {
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+3109
             &&& m < 28 && q.recorded(fs,trial,neg) && first_sweep_full(x,y,m)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+6400
+            &&& 1 <= m < 4 && q.recorded(fs,trial,neg)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+19055
             &&& 22 <= m < 28 && q.recorded(fs,trial,neg)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+17100
             &&& first_sweep_needs_101(x,y,m) && q.recorded(fs,trial,neg)
@@ -36639,6 +36643,7 @@ impl FinalScan {
             let m = l[11].value;
             let full = first_sweep_full(l[0].value,l[1].value,m);
             let ticks = 445+52*m+select.trial_cost()+select.guard_cost()+increment_ticks(m)+1020;
+            &&& m < 4 ==> ticks <= 19055
             &&& full ==> ticks <= 6400
             &&& first_sweep_needs_101(l[0].value,l[1].value,m) ==>
                 ticks <= clock_101_bound(l[0].value,l[1].value,m)
@@ -36659,6 +36664,11 @@ impl FinalScan {
         let m = l[11].value;
         if m < 3 { assert(select.guard_cost() <= 224); }
         else { assert(select.guard_cost() <= 30); }
+        if m < 4 && !self.returns && scan.rounds.len() > 0 {
+            assert(scan.aligned(0,slots,hard,m));
+            last_trials_sound(x,y,trial_start_mask(x,y,m),true,8);
+            self.short_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0);
+        }
         if first_sweep_needs_100(x,y,m) {single_cost_limit(x,y,12);}
         if first_sweep_needs_111(x,y,m) {single_cost_limit(x,y,15);}
         if !self.returns && (m >= 22 || first_sweep_needs_101(x,y,m) ||
@@ -36681,6 +36691,56 @@ impl FinalScan {
                 let slot = if mask == 61184 {12u64} else {15u64};
                 assert(scan.body_ticks(0) <= single_cost(x,y,slot)+20*128);
             }
+        }
+    }
+
+    // Preserve the final-trial fact for one column to follow the
+    // semantic path through the short dispatcher. The third position
+    // cannot call clock_mixed. Dispatch already paid for the arguments.
+    #[verifier::spinoff_prover]
+    proof fn short_bodies(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
+        slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan,i:int)
+        requires self.trial_path(fs,id,neg,used,slots,hard,prefix,select,scan),!self.returns,
+            scan.outcome(0),0 <= i < scan.rounds.len() <= select.start().active.slots[11].value < 4,
+            forall |j:int| 0 <= j < scan.rounds.len() ==>
+                #[trigger] scan.aligned(j,slots,hard,select.start().active.slots[11].value),
+            ({
+                let l = scan.visits[i].head.active.slots;
+                last_seen(l[0].value,l[1].value,8) ==> slot_set(l[8].value,8)
+            }),
+        ensures scan.body_ticks(i) <= 5690*(scan.rounds.len()-i)
+            - if scan.rounds.len() == 3 {920int} else {0int},
+        decreases scan.rounds.len()-i,
+    {
+        reveal(FinalScan::trial_path);
+        let count = select.start().active.slots[11].value;
+        let r = scan.rounds[i];
+        let l = scan.visits[i].head.active.slots;
+        let a = l[0].value;
+        let b = l[1].value;
+        assert(scan.aligned(i,slots,hard,count));
+        assert(r.steps(fs,id,slots,hard));
+        assert(trial_seen(a,b,0,8) ==> slot_set(l[8].value,8));
+        if b == 3 {
+            let t = choose |t:SlotsThreeTrace| #[trigger] t.steps(r,fs,slots,neg);
+            r.three(fs,id,slots,hard,neg,t,8);
+        } else if b == b & 0u64.wrapping_sub(b) {
+            let t = choose |t:SlotsPowerTrace| #[trigger] t.steps(r,fs,slots,neg);
+            r.power(fs,id,slots,hard,neg,t,8);
+        } else if i == 2 {
+            assert(r.late(count,i));
+            scan.last_short(fs,id,slots,neg,hard,used,8);
+        } else {
+            let t = choose |t:SlotsEarlyTrace| #[trigger] t.steps(r,fs,slots,neg,used)
+                && t.code.short_remaining(r,fs,slots,neg,used);
+            t.result(r,fs,id,slots,neg,hard,used,8);
+        }
+        if i+1 < scan.rounds.len() {
+            assert(r.covers(8));
+            assert(last_seen(b,(a%b) as u64,8) ==> slot_set(r.exit.active.vm.stack.last().value,8));
+            self.short_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1);
+        } else {
+            assert(scan.body_ticks(i+1) == 0);
         }
     }
 
@@ -39474,6 +39534,7 @@ impl SumPart {
             let v = self.at[103].active;
             let b = v.slots[2].value;
             let w = self.at[188].active;
+            &&& v.vm.fuel == w.vm.fuel+25
             &&& w.vm.frame.pc == 188 && w.vm.stack.drop_last() == v.vm.stack
             &&& w.vm.stack.last().value == b >> 63
             &&& w.slots == v.slots.update(4,w.slots[4])
@@ -39523,7 +39584,9 @@ impl SumPart {
             self.at[322].active.vm.frame.pc == 322,self.at[322].active.slots.len() == 19,
         ensures ({
             let l = self.at[322].active.slots;
-            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+            &&& self.at[322].active.vm.fuel <= r.exit.active.vm.fuel+
+                (if l[3].value < 2 {5282int} else {4392int})
+            &&& slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
         }),
     {
@@ -39602,6 +39665,7 @@ impl SlotsLateTrace {
             let b = l[2].value;
             let z = self.code.at[322];
             let m = z.active.slots;
+            &&& a.active.vm.fuel <= z.active.vm.fuel+75
             &&& z.active.id == id && z.active.vm.frame.pc == 322 && z.active.vm.stack == a.active.vm.stack
             &&& m == l.update(0,m[0]).update(4,m[4]).update(5,m[5])
             &&& m[4].value == b & 0u64.wrapping_sub(b) && m[5].value == b << 1
@@ -39669,7 +39733,8 @@ impl SlotsLateTrace {
         ensures ({
             let e = r.entered.active.slots;
             let out = r.exit.active.vm.stack.last().value;
-            (trial_seen(e[1].value,e[2].value,0,slot) ==>
+            &&& slot == 8 ==> r.entered.active.vm.fuel <= r.exit.active.vm.fuel+4770
+            &&& (trial_seen(e[1].value,e[2].value,0,slot) ==>
                 slot_set(e[0].value,slot) || slot_set(late_bits(e[2].value),slot)) ==>
                 slot_set(out,slot) == (slot_set(e[0].value,slot) || slot_set(late_bits(e[2].value),slot)
                     || pair_seen(e[1].value,e[2].value,slot))
@@ -39688,6 +39753,7 @@ impl SlotsLateTrace {
             requires mask == old | bits;
         let a = e[1].value;
         let b = e[2].value;
+        assert(slot_set(bits,8)) by(bit_vector) requires bits == late_bits(b);
         if trial_seen(a,b,0,slot) && !slot_set(mask,slot) { return; }
         assert(zero_covered(mask,a,b,slot) && b >> 63 == 0) by(bit_vector)
             requires mask == old | late_bits(b),8 <= slot < 16,0 < b < 9223372036854775808u64;
@@ -39720,7 +39786,8 @@ impl ProperScan {
         ensures ({
             let l = self.start().active.slots;
             let r = self.rounds[2];
-            if slot_set(late_bits(r.entered.active.slots[2].value),slot) {
+            &&& slot == 8 ==> r.entered.active.vm.fuel <= r.exit.active.vm.fuel+4770
+            &&& if slot_set(late_bits(r.entered.active.slots[2].value),slot) {
                 chain_seen(l[0].value,l[1].value,slot) && slot_set(self.returned.active.slots[8].value,slot)
             } else { r.prefix_contract(slot,3) }
         }),
@@ -39864,6 +39931,7 @@ impl SlotsEarlyTrace {
         ensures ({
             let a = self.code.at[p].active;
             let b = self.code.at[p+6].active;
+            &&& a.vm.fuel <= b.vm.fuel+8
             &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
             &&& b.slots == a.slots.update(0,b.slots[0])
             &&& b.slots[0].value == if self.code.trial_start_taken(p) {a.slots[0].value | mask}
@@ -39904,6 +39972,7 @@ impl SlotsEarlyTrace {
             let b = l[2].value;
             let z = self.code.at[216].active;
             let m = z.slots;
+            &&& a.active.vm.fuel <= z.vm.fuel+40
             &&& z.vm.frame.pc == 216 && z.vm.stack == a.active.vm.stack
             &&& m == l.update(4,m[4]).update(5,m[5])
             &&& m[4].value == b & 0u64.wrapping_sub(b)
@@ -39954,6 +40023,7 @@ impl SlotsEarlyTrace {
             let u = self.code.at[pc].active;
             let m = u.slots;
             &&& self.code.trial_start_taken(258) == (pc == 259)
+            &&& v.vm.fuel <= u.vm.fuel+96
             &&& u.vm.frame.pc == pc && u.vm.stack == v.vm.stack
             &&& m == l.update(0,m[0]) && m[0].value == early_reach(l[0].value,a,low)
         }),
@@ -40022,6 +40092,7 @@ impl SlotsEarlyTrace {
             let l = v.slots;
             let u = self.code.at[321].active;
             let m = u.slots;
+            &&& v.vm.fuel <= u.vm.fuel+100
             &&& u.vm.frame.pc == 321 && u.vm.stack == v.vm.stack
             &&& m == l.update(0,m[0])
             &&& m[0].value == early_head(l[0].value,l[1].value,l[2].value,l[4].value)
@@ -40095,6 +40166,7 @@ impl SlotsEarlyTrace {
             let l = v.slots;
             let u = self.code.at[321].active;
             let m = u.slots;
+            &&& v.vm.fuel <= u.vm.fuel+225
             &&& u.vm.frame.pc == 321 && u.vm.stack == v.vm.stack
             &&& m == l.update(0,m[0])
             &&& m[0].value == early_head(l[0].value,l[1].value,l[2].value,l[4].value)
@@ -40146,6 +40218,11 @@ impl SlotsEarlyTrace {
                 b > 0 && b != 3 && b != b & 0u64.wrapping_sub(b)
             }),
         ensures r.prefix_contract(slot,r.start().active.slots[2].value),
+            ({
+                let l = r.entered.active.slots;
+                (trial_seen(l[1].value,l[2].value,0,slot) ==> slot_set(l[0].value,slot))
+                    ==> r.entered.active.vm.fuel <= r.exit.active.vm.fuel+5690
+            }),
     {
         r.advance(fs,id,slots,hard);
         reveal(SlotsEarlyTrace::steps);
@@ -40438,6 +40515,7 @@ impl SlotsOnesTrace {
             let w = self.code.at[p].active;
             &&& self.code.trial_start_taken(346) == ok
             &&& w.vm.frame.pc == p && w.slots == v.slots && w.vm.stack == v.vm.stack
+            &&& w.vm.fuel + 46 == v.vm.fuel
         }),
     {
         let z = self.code.at;
@@ -40481,6 +40559,7 @@ impl SlotsOnesTrace {
             &&& t.vm.frame.pc == p+9 && t.vm.stack == a.vm.stack
             &&& t.slots == l.update(0,t.slots[0])
             &&& t.slots[0].value == used_bits(l[0].value,n,l[2].value,n.wrapping_sub(l[2].value),8)
+            &&& a.vm.fuel <= t.vm.fuel + 201
         }),
     {
         let z = self.code.at;
@@ -40496,6 +40575,8 @@ impl SlotsOnesTrace {
         let stack = z[p+7].active.vm.stack;
         assert(stack.len() == s.len()+5);
         assert(ext_equal(stack.take(s.len() as int),s));
+        let i = stack.len()-5;
+        assert(used_ticks(stack[i+1].value,stack[i+2].value,stack[i+3].value) <= 190);
         assert(fs[id as int].code@[p+8].kind == Kind::Local(Local::Set(0)));
         assert(ext_equal(z[p+9].active.vm.stack,s));
     }
@@ -40513,6 +40594,7 @@ impl SlotsOnesTrace {
             &&& b.slots == a.slots.update(0,b.slots[0])
             &&& b.slots[0].value == if self.code.trial_start_taken(p) {a.slots[0].value | mask}
                 else {a.slots[0].value}
+            &&& b.vm.fuel + (if self.code.trial_start_taken(p) {8int} else {1int}) == a.vm.fuel
         }),
     {
         let c = fs[id as int].code@;
@@ -40544,7 +40626,8 @@ impl SlotsOnesTrace {
             let m = l[13].value << 1;
             let b = l[2].value;
             let t = if m & b != 0 {l[0].value | 1024u64} else {l[0].value};
-            r.exit.active.vm.stack.last().value == if (m | b) ^ b != 0 {t | 256u64} else {t}
+            &&& r.exit.active.vm.stack.last().value == if (m | b) ^ b != 0 {t | 256u64} else {t}
+            &&& self.code.at[365].active.vm.fuel <= r.exit.active.vm.fuel + 41
         }),
     {
         let z = self.code.at;
@@ -40583,9 +40666,11 @@ impl SlotsOnesTrace {
                 short_ready(l,slot)
             }),
         ensures ({
-            let l = self.code.at[331].active.slots;
-            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+            let v = self.code.at[331].active;
+            let l = v.slots;
+            &&& slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+            &&& v.vm.fuel <= r.exit.active.vm.fuel + (if l[3].value < 2 {5270int} else {4380int})
         }),
     {
         reveal(SlotsOnesTrace::steps);
@@ -40902,6 +40987,7 @@ impl SlotsOnesTrace {
             let w = c.at[pc].active;
             &&& c.trial_start_taken(401) == ok
             &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack && w.slots == l
+            &&& w.vm.fuel + 22 == v.vm.fuel
         }),
     {
         reveal(SlotsOnesTrace::shifted_steps);
@@ -40938,6 +41024,7 @@ impl SlotsOnesTrace {
             &&& w.vm.frame.pc == 408 && w.vm.stack == v.vm.stack
             &&& w.slots == v.slots.update(7,w.slots[7])
             &&& w.slots[7].value == first_one(v.slots[13].value)
+            &&& w.vm.fuel + 12 == v.vm.fuel
         }),
     {
         let z = self.code.at;
@@ -40967,6 +41054,7 @@ impl SlotsOnesTrace {
             &&& c.trial_start_taken(414) == (p & p.wrapping_add(lo) == 0)
             &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack
             &&& w.slots == l.update(7,w.slots[7]) && w.slots[7].value == lo
+            &&& w.vm.fuel + 31 == v.vm.fuel
         }),
     {
         reveal(SlotsOnesTrace::shifted_steps);
@@ -40996,7 +41084,11 @@ impl SlotsOnesTrace {
             let lo = first_one(p);
             let pc = if self.scans_more() {501int} else if c.trial_start_taken(419) {420int} else {450int};
             let w = c.at[pc].active;
+            let ticks = if !c.trial_start_taken(401) {22int}
+                else if !c.trial_start_taken(414) {53int}
+                else if c.trial_start_taken(419) {67int} else {74int};
             &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack
+            &&& w.vm.fuel + ticks == v.vm.fuel
             &&& if self.scans_more() {
                 w.slots == l || w.slots == l.update(7,w.slots[7])
             } else {
@@ -41053,6 +41145,7 @@ impl SlotsOnesTrace {
             &&& w.vm.stack.last().value == gap
             &&& w.slots == l.update(15,w.slots[15])
             &&& w.slots[15].value == gap
+            &&& w.vm.fuel + 20 == v.vm.fuel
         }),
     {
         let z = self.code.at;
@@ -41080,9 +41173,10 @@ impl SlotsOnesTrace {
         ensures ({
             let l = self.code.at[420].active.slots;
             let gap = first_one(l[2].value.wrapping_add(l[4].value));
-            r.exit.active.vm.stack.last().value == if gap != 0 && gap <= l[13].value {
+            &&& r.exit.active.vm.stack.last().value == if gap != 0 && gap <= l[13].value {
                 l[0].value | 4096u64
             } else {l[0].value}
+            &&& self.code.at[420].active.vm.fuel <= r.exit.active.vm.fuel + 43
         }),
     {
         let z = self.code.at;
@@ -41115,6 +41209,7 @@ impl SlotsOnesTrace {
             &&& w.vm.frame.pc == 454 && w.vm.stack == v.vm.stack
             &&& m == l.update(6,m[6])
             &&& m[6].value == l[13].value.wrapping_sub(l[2].value)
+            &&& w.vm.fuel + 7 == v.vm.fuel
         }),
     {
         let z = self.code.at;
@@ -41139,6 +41234,7 @@ impl SlotsOnesTrace {
             &&& w.vm.frame.pc == 462 && w.vm.stack == v.vm.stack
             &&& m == l.update(6,m[6]).update(11,m[11])
             &&& m[11].value == (l[13].value ^ l[2].value ^ l[13].value.wrapping_sub(l[2].value)) & l[13].value
+            &&& w.vm.fuel + 24 == v.vm.fuel
         }),
     {
         let z = self.code.at;
@@ -41169,6 +41265,7 @@ impl SlotsOnesTrace {
             &&& w.drop_last().drop_last() == a.vm.stack && w.len() == a.vm.stack.len()+2
             &&& w[w.len()-2].value == (a.slots[7].value << 1).wrapping_sub(1)
             &&& w.last().value == (a.slots[4].value << 1).wrapping_sub(1)
+            &&& b.vm.fuel + 22 == a.vm.fuel
         }),
     {
         let z = self.code.at;
@@ -41198,6 +41295,7 @@ impl SlotsOnesTrace {
             &&& w.vm.frame.pc == 476 && w.vm.stack == v.vm.stack
             &&& m == l.update(6,m[6]).update(11,m[11])
             &&& m[11].value == shifted_borrows(l[13].value,l[2].value,l[7].value,l[4].value)
+            &&& w.vm.fuel + 56 == v.vm.fuel
         }),
     {
         let z = self.code.at;
@@ -41220,7 +41318,8 @@ impl SlotsOnesTrace {
         ensures ({
             let l = self.code.at[450].active.slots;
             let m = shifted_borrows(l[13].value,l[2].value,l[7].value,l[4].value);
-            r.exit.active.vm.stack.last().value == shifted_flags(l[0].value,l[2].value,m)
+            &&& r.exit.active.vm.stack.last().value == shifted_flags(l[0].value,l[2].value,m)
+            &&& self.code.at[450].active.vm.fuel <= r.exit.active.vm.fuel + 90
         }),
     {
         let z = self.code.at;
@@ -41252,20 +41351,24 @@ impl SlotsOnesTrace {
             ({let l = self.code.at[392].active.slots;
                 short_ready(l,slot) && !ones_guard(l[13].value,l[5].value)}),
         ensures ({
-            let l = self.code.at[392].active.slots;
-            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+            let v = self.code.at[392].active;
+            let l = v.slots;
+            &&& slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+            &&& v.vm.fuel <= r.exit.active.vm.fuel + (if l[3].value < 2 {5194int} else {4304int})
         }),
     {
         self.shifted_guard(r,fs,id,neg,used);
         reveal(SlotsOnesTrace::shifted_steps);
+        let c = self.code;
+        let l = c.at[392].active.slots;
         if self.scans_more() {
-            assert(short_ready(self.code.at[501].active.slots,slot));
+            let top = c.at[501].active.slots;
+            assert(top[3] == l[3]);
+            assert(short_ready(top,slot));
             self.top_result(r,fs,id,neg,slot);
             return;
         }
-        let c = self.code;
-        let l = c.at[392].active.slots;
         let s = l[0].value;
         let a = l[1].value;
         let p = l[13].value;
@@ -41511,6 +41614,7 @@ impl ClockTailTrace {
             let a = self.code.at[p].active;
             let b = self.code.at[p+6].active;
             &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
+            &&& a.vm.fuel <= b.vm.fuel+8
             &&& b.slots == a.slots.update(0,b.slots[0])
             &&& b.slots[0].value == if self.code.trial_start_taken(p) {a.slots[0].value | mask}
                 else {a.slots[0].value}
@@ -41527,6 +41631,9 @@ impl ClockTailTrace {
             assert(CLOCK_TAIL@[p+2] == Kind::Local(Local::Push(mask)));
             assert(c[p+5].kind == Kind::End(None));
             assert(ext_equal(z[p+5].active.vm.stack,z[p].active.vm.stack.drop_last()));
+            assert(z[p].active.vm.fuel <= z[p+6].active.vm.fuel+8);
+        } else {
+            assert(z[p].active.vm.fuel <= z[p+6].active.vm.fuel+1);
         }
         let m = z[p+6].active.slots;
         assert(ext_equal(m,z[p].active.slots.update(0,m[0])));
@@ -41540,6 +41647,7 @@ impl ClockTailTrace {
             let a = self.code.at[0].active;
             let b = self.code.at[14].active;
             &&& b.vm.frame.pc == 14 && b.vm.stack == a.vm.stack
+            &&& a.vm.fuel <= b.vm.fuel+28
             &&& b.slots == a.slots.update(0,b.slots[0])
             &&& b.slots[0].value == tail_first(a.slots[0].value,a.slots[1].value)
         }),
@@ -41554,9 +41662,41 @@ impl ClockTailTrace {
         self.op(fs,t,neg,5);
         self.op(fs,t,neg,6);
         self.short.advance(fs,neg);
+        assert(z[0].active.vm.fuel <= z[8].active.vm.fuel+20);
         self.flag(fs,t,neg,8,2048);
         assert(ext_equal(z[14].active.vm.stack,z[0].active.vm.stack));
         assert(ext_equal(z[14].active.slots,z[0].active.slots.update(0,z[14].active.slots[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn middle_first(self,fs:Seq<Function>,t:usize,neg:usize)
+        requires tail_code(fs,t,neg),self.steps(fs,t,neg),self.code.trial_start_taken(15),
+            self.code.at[16].active.vm.frame.pc == 16,self.code.at[16].active.slots.len() == 4,
+        ensures ({
+            let a = self.code.at[16].active;
+            let b = self.code.at[31].active;
+            let p = a.slots[3].value;
+            let m = a.slots[0].value | 16640u64;
+            &&& b.vm.frame.pc == 31 && b.vm.stack == a.vm.stack
+            &&& a.vm.fuel <= b.vm.fuel+26
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == if p & p.wrapping_sub(1) != 0 {m | 4096u64} else {m}
+        }),
+    {
+        reveal(ClockTailTrace::steps);
+        let z = self.code.at;
+        self.op(fs,t,neg,16);
+        self.op(fs,t,neg,17);
+        self.op(fs,t,neg,18);
+        self.op(fs,t,neg,19);
+        self.op(fs,t,neg,20);
+        self.op(fs,t,neg,21);
+        self.op(fs,t,neg,22);
+        self.op(fs,t,neg,23);
+        self.op(fs,t,neg,24);
+        self.flag(fs,t,neg,25,4096);
+        assert(ext_equal(z[31].active.vm.stack,z[16].active.vm.stack));
+        assert(ext_equal(z[31].active.slots,z[16].active.slots.update(0,z[31].active.slots[0])));
     }
 
     #[verifier::spinoff_prover]
@@ -41567,6 +41707,7 @@ impl ClockTailTrace {
             let a = self.code.at[14].active;
             let b = self.code.at[43].active;
             &&& b.vm.frame.pc == 43 && b.vm.stack == a.vm.stack
+            &&& a.vm.fuel <= b.vm.fuel+47
             &&& b.slots == a.slots.update(0,b.slots[0])
             &&& b.slots[0].value == tail_middle(a.slots[0].value,a.slots[3].value)
         }),
@@ -41579,17 +41720,7 @@ impl ClockTailTrace {
         assert(fs[t as int].code@[15].kind == Kind::If(43));
         assert(ext_equal(z[15].active.vm.stack.drop_last(),s));
         if c.trial_start_taken(15) {
-            self.op(fs,t,neg,16);
-            self.op(fs,t,neg,17);
-            self.op(fs,t,neg,18);
-            self.op(fs,t,neg,19);
-            self.op(fs,t,neg,20);
-            self.op(fs,t,neg,21);
-            self.op(fs,t,neg,22);
-            self.op(fs,t,neg,23);
-            self.op(fs,t,neg,24);
-            self.flag(fs,t,neg,25,4096);
-            assert(ext_equal(z[31].active.vm.stack,s));
+            self.middle_first(fs,t,neg);
             self.op(fs,t,neg,31);
             self.op(fs,t,neg,32);
             self.op(fs,t,neg,33);
@@ -41598,6 +41729,9 @@ impl ClockTailTrace {
             self.flag(fs,t,neg,36,8192);
             assert(ext_equal(z[42].active.vm.stack,s));
             assert(fs[t as int].code@[42].kind == Kind::End(None));
+            assert(z[14].active.vm.fuel <= z[43].active.vm.fuel+47);
+        } else {
+            assert(z[14].active.vm.fuel <= z[43].active.vm.fuel+2);
         }
         assert(ext_equal(z[43].active.slots,z[14].active.slots.update(0,z[43].active.slots[0])));
     }
@@ -41610,6 +41744,7 @@ impl ClockTailTrace {
             let l = self.code.at[0].active.slots;
             let v = self.code.at[63].active;
             &&& v.vm.frame.pc == 63
+            &&& self.code.at[0].active.vm.fuel <= v.vm.fuel+124
             &&& v.vm.stack.last().value == tail_word(l[0].value,l[1].value,l[2].value,l[3].value)
         }),
     {
@@ -41631,6 +41766,7 @@ impl ClockTailTrace {
         self.op(fs,t,neg,53);
         self.holes.advance(fs,neg);
         self.op(fs,t,neg,55);
+        assert(z[43].active.vm.fuel <= z[56].active.vm.fuel+40);
         let top = l[2].value;
         let p = l[3].value;
         let w = (p | (p >> 1)) != 9223372036854775807u64;
@@ -41639,6 +41775,7 @@ impl ClockTailTrace {
             requires val == (((top >> 63 == 0) as u64) | (w as u64));
         self.flag(fs,t,neg,56,512);
         self.op(fs,t,neg,62);
+        assert(z[43].active.vm.fuel <= z[63].active.vm.fuel+49);
     }
 }
 
@@ -41697,6 +41834,7 @@ impl SlotsOnesTrace {
             let w = self.code.at[515].active;
             let top = l[2].value ^ l[4].value;
             &&& w.vm.frame.pc == 515 && w.vm.stack.len() == v.vm.stack.len()+1
+            &&& v.vm.fuel <= w.vm.fuel+32
             &&& w.vm.stack == v.vm.stack.push(w.vm.stack.last())
             &&& w.slots == l.update(17,l[4]).update(14,w.slots[14])
             &&& w.slots[14].value == top
@@ -41740,6 +41878,7 @@ impl SlotsOnesTrace {
             let w = self.code.at[pc].active;
             &&& self.code.trial_start_taken(522) == ok
             &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel <= w.vm.fuel+55
             &&& w.slots == l.update(17,l[4]).update(14,w.slots[14])
             &&& w.slots[14].value == l[2].value ^ l[4].value
             &&& ok ==> l[4].value == 1
@@ -41766,6 +41905,7 @@ impl SlotsOnesTrace {
                 val == (((low == 1) as u64) & (((top < 2) as u64 == 0) as u64)
                     & ((top & top.wrapping_sub(1) == 0) as u64));
         assert(fs[id as int].code@[522].kind == Kind::If(537));
+        assert(z[501].active.vm.fuel <= z[522].active.vm.fuel+54);
         assert(ext_equal(z[522].active.vm.stack.drop_last(),z[501].active.vm.stack));
         assert(ext_equal(z[522].active.slots,l.update(17,l[4]).update(14,z[522].active.slots[14])));
     }
@@ -41785,6 +41925,7 @@ impl SlotsOnesTrace {
             let m = w.slots;
             &&& self.direct() == direct_tail(l[1].value,b,b ^ 1u64)
             &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel <= w.vm.fuel+64
             &&& m == l.update(17,m[17]).update(14,m[14])
             &&& m[14].value == if top_special(b) {b ^ 1u64} else {0u64}
             &&& m[17].value == if top_special(b) {b ^ 1u64} else {l[4].value}
@@ -41808,11 +41949,17 @@ impl SlotsOnesTrace {
             assert(code[528].kind == Kind::If(536));
             assert(ext_equal(z[528].active.vm.stack.drop_last(),z[501].active.vm.stack));
             assert(c.trial_start_taken(528) == (a >> 1 < (b ^ 1u64)));
-            if !c.trial_start_taken(528) {assert(code[536].kind == Kind::Else(540));}
+            if c.trial_start_taken(528) {
+                assert(z[523].active.vm.fuel <= z[529].active.vm.fuel+9);
+            } else {
+                assert(code[536].kind == Kind::Else(540));
+                assert(z[523].active.vm.fuel <= z[540].active.vm.fuel+9);
+            }
         } else {
             self.top_op(fs,id,neg,537);
             self.top_op(fs,id,neg,538);
             assert(code[539].kind == Kind::End(None));
+            assert(z[537].active.vm.fuel <= z[540].active.vm.fuel+2);
         }
         let m = z[if self.direct() {529int} else {540int}].active.slots;
         assert(ext_equal(m,l.update(17,m[17]).update(14,m[14])));
@@ -41827,6 +41974,7 @@ impl SlotsOnesTrace {
         ensures ({
             let l = self.code.at[529].active.slots;
             &&& r.exit.active.vm.frame.pc == 534
+            &&& self.code.at[529].active.vm.fuel <= r.exit.active.vm.fuel+132
             &&& r.exit.active.vm.stack.last().value == tail_word(l[0].value,l[1].value,l[14].value,l[13].value)
         }),
     {
@@ -41845,6 +41993,8 @@ impl SlotsOnesTrace {
         self.tail.result(fs,t,neg);
         assert(y[63].callers.last() == z[533].active);
         assert(r.exit.active.vm.stack == y[63].active.vm.stack);
+        assert(z[533].active.vm.fuel == y[0].active.vm.fuel+4);
+        assert(r.exit.active.vm.fuel == y[63].active.vm.fuel);
     }
 
     #[verifier::spinoff_prover]
@@ -41861,6 +42011,8 @@ impl SlotsOnesTrace {
             slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
         }),
+        self.code.at[501].active.vm.fuel <= r.exit.active.vm.fuel
+            + (if self.code.at[501].active.slots[3].value < 2 {5120int} else {4230int}),
     {
         self.route(r,fs,id,neg,slot);
         let l = self.code.at[501].active.slots;
@@ -41869,6 +42021,7 @@ impl SlotsOnesTrace {
             tail_exact(l[0].value,l[1].value,l[2].value,l[2].value ^ 1u64,slot);
         } else {
             assert(short_ready(self.code.at[540].active.slots,slot));
+            assert(self.code.at[540].active.slots[3] == l[3]);
             let a = l[1].value;
             let b = l[2].value;
             assert(top_special(b) ==> a >> 1 >= (b ^ 1u64)) by(bit_vector)
@@ -42224,6 +42377,7 @@ impl SlotsOnesTrace {
             &&& self.code.trial_start_taken(546) == band(b)
             &&& band(b) ==> self.code.trial_start_taken(550) == (p < b)
             &&& w.vm.frame.pc == pc && w.slots == l && w.vm.stack == self.code.at[540].active.vm.stack
+            &&& self.code.at[540].active.vm.fuel <= w.vm.fuel+26
         }),
     {
         reveal(SlotsOnesTrace::band_steps);
@@ -42237,6 +42391,7 @@ impl SlotsOnesTrace {
         self.band_op(fs,id,neg,544);
         self.band_test.advance(fs,neg);
         assert(fs[id as int].code@[546].kind == Kind::If(644));
+        assert(z[540].active.vm.fuel <= z[546].active.vm.fuel+18);
         assert(ext_equal(z[546].active.vm.stack.drop_last(),s));
         if c.trial_start_taken(546) {
             self.band_op(fs,id,neg,547);
@@ -42258,6 +42413,7 @@ impl SlotsOnesTrace {
             let a = self.code.at[p].active;
             let b = self.code.at[p+6].active;
             &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
+            &&& a.vm.fuel <= b.vm.fuel+8
             &&& b.slots == a.slots.update(0,b.slots[0])
             &&& b.slots[0].value == if self.code.trial_start_taken(p) {a.slots[0].value | mask}
                 else {a.slots[0].value}
@@ -42274,6 +42430,9 @@ impl SlotsOnesTrace {
             assert(SLOTS_BAND@[p+2-540] == Kind::Local(Local::Push(mask)));
             assert(c[p+5].kind == Kind::End(None));
             assert(ext_equal(z[p+5].active.vm.stack,z[p].active.vm.stack.drop_last()));
+            assert(z[p].active.vm.fuel <= z[p+6].active.vm.fuel+8);
+        } else {
+            assert(z[p].active.vm.fuel <= z[p+6].active.vm.fuel+1);
         }
         let m = z[p+6].active.slots;
         assert(ext_equal(m,z[p].active.slots.update(0,m[0])));
@@ -42291,6 +42450,7 @@ impl SlotsOnesTrace {
             let q = (l[13].value/l[4].value) as u64;
             let t = l[0].value | 3072u64;
             &&& w.vm.frame.pc == 566 && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel <= w.vm.fuel+23
             &&& m == l.update(0,m[0]).update(6,m[6]) && m[6].value == q
             &&& m[0].value == if q != 0 {t | 16384u64} else {t}
         }),
@@ -42324,6 +42484,7 @@ impl SlotsOnesTrace {
             let q = l[6].value;
             let t = if q & q.wrapping_add(1) != 0 {l[0].value | 32768u64} else {l[0].value};
             &&& w.vm.frame.pc == 586 && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel <= w.vm.fuel+33
             &&& w.slots == l.update(0,w.slots[0])
             &&& w.slots[0].value == if l[2].value.wrapping_add(l[4].value) != 0 {t | 512u64} else {t}
         }),
@@ -42357,6 +42518,7 @@ impl SlotsOnesTrace {
             r.exit.active.vm.stack.last().value ==
                 band_flags(l[0].value,l[1].value,l[2].value,(l[13].value/l[4].value) as u64)
         }),
+        self.code.at[551].active.vm.fuel <= r.exit.active.vm.fuel+88,
     {
         let z = self.code.at;
         let s = z[551].active.vm.stack;
@@ -42380,6 +42542,7 @@ impl SlotsOnesTrace {
         self.band_flag(fs,id,neg,594,256);
         assert(ext_equal(z[600].active.vm.stack,s));
         assert(fs[id as int].code@[600].kind == Kind::Local(Local::Get(0)));
+        assert(z[586].active.vm.fuel <= r.exit.active.vm.fuel+32);
     }
 
     #[verifier::spinoff_prover]
@@ -42395,6 +42558,7 @@ impl SlotsOnesTrace {
             let w = self.code.at[k].active;
             let m = w.slots;
             &&& w.vm.frame.pc == k && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel <= w.vm.fuel+28
             &&& m == l.update(6,m[6]).update(7,m[7])
             &&& m[6].value == p && m[7].value == first_one(p)
             &&& self.code.trial_start_taken(630) == (first_one(p) <= l[4].value)
@@ -42436,6 +42600,7 @@ impl SlotsOnesTrace {
             let w = self.code.at[k].active;
             let p = v.slots[6].value;
             &&& w.vm.frame.pc == k && w.vm.stack == v.vm.stack && w.slots == v.slots
+            &&& v.vm.fuel <= w.vm.fuel+19
             &&& self.code.trial_start_taken(637) == (p & p.wrapping_add(v.slots[7].value) == 0)
         }),
     {
@@ -42474,6 +42639,9 @@ impl SlotsOnesTrace {
                     (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
             }
         }),
+        self.code.at[603].active.vm.fuel <=
+            (if self.band_more() {self.code.at[644].active.vm.fuel+71}
+                else {r.exit.active.vm.fuel+72}),
     {
         reveal(SlotsOnesTrace::wide_band_steps);
         let c = self.code;
@@ -42494,6 +42662,7 @@ impl SlotsOnesTrace {
         assert(ext_equal(z[608].active.vm.stack.drop_last(),s));
         if c.trial_start_taken(608) {
             assert(code[609].kind == Kind::Local(Local::Get(0)));
+            assert(z[603].active.vm.fuel <= r.exit.active.vm.fuel+13);
             band_skip(l[0].value,a,b,slot);
             return;
         }
@@ -42504,12 +42673,14 @@ impl SlotsOnesTrace {
         self.band_op(fs,id,neg,616);
         assert(code[617].kind == Kind::If(643));
         assert(ext_equal(z[617].active.vm.stack.drop_last(),s));
+        assert(z[603].active.vm.fuel <= z[617].active.vm.fuel+23);
         if c.trial_start_taken(617) {
             self.band_low(r,fs,id,neg);
             if c.trial_start_taken(630) {
                 self.band_solid(r,fs,id,neg);
                 if c.trial_start_taken(637) {
                     assert(code[638].kind == Kind::Local(Local::Get(0)));
+                    assert(z[603].active.vm.fuel <= r.exit.active.vm.fuel+72);
                     band_skip(l[0].value,a,b,slot);
                     return;
                 }
@@ -42536,6 +42707,8 @@ impl SlotsOnesTrace {
             slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
         }),
+        self.code.at[540].active.vm.fuel <= r.exit.active.vm.fuel
+            + (if self.code.at[540].active.slots[3].value < 2 {5030int} else {4140int}),
     {
         reveal(SlotsOnesTrace::band_steps);
         self.band_route(r,fs,id,neg,slot);
@@ -42550,7 +42723,8 @@ impl SlotsOnesTrace {
             if !self.band_more() {return;}
         }
         let m = self.code.at[644].active.slots;
-        assert(m[0] == l[0] && m[1] == l[1] && m[2] == l[2]);
+        assert(m[0] == l[0] && m[1] == l[1] && m[2] == l[2] && m[3] == l[3]);
+        assert(self.code.at[540].active.vm.fuel <= self.code.at[644].active.vm.fuel+97);
         assert(short_ready(m,slot));
         self.probe_result(r,fs,id,neg,slot);
     }
@@ -42677,6 +42851,7 @@ impl SlotsOnesTrace {
             let a = self.code.at[p].active;
             let b = self.code.at[p+6].active;
             &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
+            &&& a.vm.fuel - b.vm.fuel == if self.code.trial_start_taken(p) {8int} else {1int}
             &&& b.slots == a.slots.update(0,b.slots[0])
             &&& b.slots[0].value == if self.code.trial_start_taken(p) {a.slots[0].value | mask}
                 else {a.slots[0].value}
@@ -42690,7 +42865,10 @@ impl SlotsOnesTrace {
             self.probe_op(fs,id,neg,p+2);
             self.probe_op(fs,id,neg,p+3);
             self.probe_op(fs,id,neg,p+4);
+            assert(SLOTS_PROBE@[p+1-644] == Kind::Local(Local::Get(0)));
             assert(SLOTS_PROBE@[p+2-644] == Kind::Local(Local::Push(mask)));
+            assert(SLOTS_PROBE@[p+3-644] == Kind::Op(8));
+            assert(SLOTS_PROBE@[p+4-644] == Kind::Local(Local::Set(0)));
             assert(c[p+5].kind == Kind::End(None));
             assert(ext_equal(z[p+5].active.vm.stack,z[p].active.vm.stack.drop_last()));
         }
@@ -42714,6 +42892,7 @@ impl SlotsOnesTrace {
             &&& c.trial_start_taken(658) == (l[14].value == 0 && l[0].value & 20224u64 == 20224u64)
             &&& c.trial_start_taken(658) ==> c.trial_start_taken(664) == (m & m.wrapping_sub(1) != 0)
             &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel - w.vm.fuel == if c.trial_start_taken(658) {48int} else {36int}
             &&& w.slots == l.update(10,w.slots[10]) && w.slots[10].value == m
         }),
     {
@@ -42744,6 +42923,7 @@ impl SlotsOnesTrace {
             requires x == ((a == 0) as u64) & ((b & 20224u64 == 20224u64) as u64);
         assert(fs[id as int].code@[658].kind == Kind::If(805));
         assert(ext_equal(z[658].active.vm.stack.drop_last(),s));
+        assert(z[644].active.vm.fuel - z[658].active.vm.fuel == 35);
         if c.trial_start_taken(658) {
             self.probe_op(fs,id,neg,659);
             self.probe_op(fs,id,neg,660);
@@ -42752,6 +42932,7 @@ impl SlotsOnesTrace {
             self.probe_op(fs,id,neg,663);
             assert(fs[id as int].code@[664].kind == Kind::If(719));
             assert(ext_equal(z[664].active.vm.stack.drop_last(),s));
+            assert(z[659].active.vm.fuel - z[664].active.vm.fuel == 11);
         }
     }
 
@@ -42766,6 +42947,7 @@ impl SlotsOnesTrace {
             let m = w.slots;
             let n = (l[13].value % l[5].value) as u64;
             &&& w.vm.frame.pc == 679 && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel - w.vm.fuel == 26
             &&& m == l.update(6,m[6]).update(7,m[7]).update(11,m[11])
             &&& m[6].value == n && m[7].value == n.wrapping_sub(l[2].value)
             &&& m[11].value == (n | l[2].value) ^ l[2].value
@@ -42802,6 +42984,7 @@ impl SlotsOnesTrace {
             let l = v.slots;
             let w = self.code.at[710].active;
             &&& w.vm.frame.pc == 710 && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel - w.vm.fuel <= 52
             &&& w.slots == l.update(0,w.slots[0])
             &&& w.slots[0].value == probe_bits(l[0].value,l[6].value,l[2].value)
         }),
@@ -42843,6 +43026,7 @@ impl SlotsOnesTrace {
             let w = self.code.at[719].active;
             let m = w.slots;
             &&& w.vm.frame.pc == 719 && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel - w.vm.fuel <= 92
             &&& m == l.update(0,m[0]).update(6,m[6]).update(7,m[7]).update(10,m[10]).update(11,m[11])
             &&& m[11].value == 0 && m[10].value == outstanding(m[0].value)
             &&& m[0].value == clock_final_bits(l[0].value,l[13].value,l[2].value,false)
@@ -42871,6 +43055,7 @@ impl SlotsOnesTrace {
         self.probe_op(fs,id,neg,717);
         assert(fs[id as int].code@[718].kind == Kind::End(None));
         assert(ext_equal(z[718].active.vm.stack,z[665].active.vm.stack));
+        assert(z[710].active.vm.fuel - z[719].active.vm.fuel == 14);
         let m = z[719].active.slots;
         assert(ext_equal(m,l.update(0,m[0]).update(6,m[6]).update(7,m[7]).update(10,m[10]).update(11,m[11])));
         probe_trial(a,b,l[5].value);
@@ -42908,6 +43093,7 @@ impl SlotsOnesTrace {
             let live = x & 12288u64 != 0;
             let skip = t == 0 || l[13].value < t;
             &&& w.vm.frame.pc == 750 && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel - w.vm.fuel <= 56
             &&& m == l.update(10,m[10]).update(15,m[15])
             &&& m[10].value == if live && skip {x & 52992u64} else {x}
             &&& m[15].value == if !live {0u64} else if skip {0u64} else {t}
@@ -42925,6 +43111,7 @@ impl SlotsOnesTrace {
         self.probe_op(fs,id,neg,723);
         assert(code[724].kind == Kind::If(750));
         assert(ext_equal(z[724].active.vm.stack.drop_last(),s));
+        assert(z[719].active.vm.fuel - z[724].active.vm.fuel == 8);
         if self.code.trial_start_taken(724) {
             self.probe_op(fs,id,neg,725);
             self.probe_op(fs,id,neg,726);
@@ -42951,6 +43138,7 @@ impl SlotsOnesTrace {
                 requires u == ((t == 0) as u64) | ((h < t) as u64);
             assert(code[741].kind == Kind::If(749));
             assert(ext_equal(z[741].active.vm.stack.drop_last(),s));
+            assert(z[725].active.vm.fuel - z[741].active.vm.fuel == 37);
             if self.code.trial_start_taken(741) {
                 self.probe_op(fs,id,neg,742);
                 self.probe_op(fs,id,neg,743);
@@ -42960,6 +43148,7 @@ impl SlotsOnesTrace {
                 self.probe_op(fs,id,neg,747);
                 assert(code[748].kind == Kind::End(None));
                 assert(ext_equal(z[748].active.vm.stack,s));
+                assert(z[742].active.vm.fuel - z[749].active.vm.fuel == 9);
             }
             assert(code[749].kind == Kind::End(None));
         }
@@ -42981,6 +43170,7 @@ impl SlotsOnesTrace {
             let live = x & 32768u64 != 0;
             let skip = t == 0 || l[13].value < t;
             &&& w.vm.frame.pc == 779 && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel - w.vm.fuel <= 54
             &&& m == l.update(10,m[10]).update(16,m[16])
             &&& m[10].value == if live && skip {x & 32512u64} else {x}
             &&& m[16].value == if !live {l[16].value} else if skip {0u64} else {t}
@@ -42996,6 +43186,7 @@ impl SlotsOnesTrace {
         self.probe_op(fs,id,neg,752);
         assert(code[753].kind == Kind::If(779));
         assert(ext_equal(z[753].active.vm.stack.drop_last(),s));
+        assert(z[750].active.vm.fuel - z[753].active.vm.fuel == 6);
         if self.code.trial_start_taken(753) {
             self.probe_op(fs,id,neg,754);
             self.probe_op(fs,id,neg,755);
@@ -43022,6 +43213,7 @@ impl SlotsOnesTrace {
                 requires u == ((t == 0) as u64) | ((h < t) as u64);
             assert(code[770].kind == Kind::If(778));
             assert(ext_equal(z[770].active.vm.stack.drop_last(),s));
+            assert(z[754].active.vm.fuel - z[770].active.vm.fuel == 37);
             if self.code.trial_start_taken(770) {
                 self.probe_op(fs,id,neg,771);
                 self.probe_op(fs,id,neg,772);
@@ -43031,6 +43223,7 @@ impl SlotsOnesTrace {
                 self.probe_op(fs,id,neg,776);
                 assert(code[777].kind == Kind::End(None));
                 assert(ext_equal(z[777].active.vm.stack,s));
+                assert(z[771].active.vm.fuel - z[778].active.vm.fuel == 9);
             }
             assert(code[778].kind == Kind::End(None));
         }
@@ -43050,6 +43243,7 @@ impl SlotsOnesTrace {
             let x = l[15].value;
             let y = l[16].value;
             &&& w.vm.frame.pc == 805 && w.vm.stack == v.vm.stack
+            &&& v.vm.fuel - w.vm.fuel <= 22
             &&& m == l.update(15,m[15]).update(17,m[17])
             &&& m[17].value == if x == 0 || (y != 0 && y < x) {y} else {x}
         }),
@@ -43260,9 +43454,12 @@ impl SlotsOnesTrace {
             if self.probe_more() {
                 &&& w.vm.frame.pc == 805 && w.slots.len() == 19 && probe_ready(w.slots,slot)
                 &&& w.slots[0] == l[0] && w.slots[1] == l[1] && w.slots[2] == l[2]
+                &&& w.slots[3] == l[3]
+                &&& self.code.at[719].active.vm.fuel - w.vm.fuel <= 141
             } else {
-                slot_set(r.exit.active.vm.stack.last().value,slot) ==
+                &&& slot_set(r.exit.active.vm.stack.last().value,slot) ==
                     (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+                &&& self.code.at[719].active.vm.fuel - r.exit.active.vm.fuel <= 120
             }
         }),
     {
@@ -43273,6 +43470,7 @@ impl SlotsOnesTrace {
         self.gap_filter(fs,id,neg,self.no_gap);
         self.second_filter(fs,id,neg,self.no_second);
         let m = z[779].active.slots;
+        assert(z[719].active.vm.fuel - z[779].active.vm.fuel <= 110);
         assert(probe_filtered(l,m));
         probe_sound(l,m,slot);
         self.probe_op(fs,id,neg,779);
@@ -43281,10 +43479,13 @@ impl SlotsOnesTrace {
         if c.trial_start_taken(781) {
             assert(m[10].value == 0);
             assert(fs[id as int].code@[782].kind == Kind::Local(Local::Get(0)));
+            assert(z[779].active.vm.fuel - r.exit.active.vm.fuel == 10);
             assert(r.exit.active.vm.stack.last().value == l[0].value);
         } else {
             self.select_stop(fs,id,neg);
+            assert(z[779].active.vm.fuel - z[785].active.vm.fuel == 9);
             let out = z[805].active.slots;
+            assert(out[3] == l[3]);
             assert(out[17].value == lower_stop(m[15].value,m[16].value));
             assert(short_ready(out,slot));
             assert(probe_ready(out,slot));
@@ -43301,8 +43502,10 @@ impl SlotsOnesTrace {
             self.remaining(r,fs,id,neg),self.past_band(),
         ensures ({
             let l = self.code.at[644].active.slots;
-            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+            &&& slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
+            &&& self.code.at[644].active.vm.fuel - r.exit.active.vm.fuel
+                <= if l[3].value < 2 {4930int} else {4040int}
         }),
     {
         reveal(SlotsOnesTrace::probe_steps);
@@ -43311,6 +43514,7 @@ impl SlotsOnesTrace {
         let z = c.at;
         let l = z[644].active.slots;
         if !c.trial_start_taken(658) {
+            assert(z[805].active.slots[3] == l[3]);
             assert(probe_ready(z[805].active.slots,slot));
             self.scan_result(r,fs,id,neg,slot);
             return;
@@ -43319,9 +43523,17 @@ impl SlotsOnesTrace {
             self.probe_widest(r,fs,id,neg,slot);
         }
         let m = z[719].active.slots;
+        assert(m[3] == l[3]);
+        assert(z[644].active.vm.fuel - z[719].active.vm.fuel <= 140);
         assert(short_ready(m,slot));
         self.probe_finish(r,fs,id,neg,slot);
-        if self.probe_more() {self.scan_result(r,fs,id,neg,slot);}
+        if self.probe_more() {
+            assert(z[805].active.slots[3] == l[3]);
+            assert(z[644].active.vm.fuel - z[805].active.vm.fuel <= 281);
+            self.scan_result(r,fs,id,neg,slot);
+        } else {
+            assert(z[644].active.vm.fuel - r.exit.active.vm.fuel <= 260);
+        }
     }
 }
 
@@ -43432,6 +43644,7 @@ impl SingleScan {
             let x = l[10].value;
             let take = self.code.trial_start_taken(811);
             let w = self.code.at[if take {824int} else {909int}].active;
+            &&& v.vm.fuel <= w.vm.fuel + (if take {33int} else {19int})
             &&& take == (x & x.wrapping_sub(1) == 0)
             &&& w.vm.stack == v.vm.stack && w.vm.frame.pc == if take {824int} else {909int}
             &&& if take {w.slots == l.update(11,w.slots[11])
@@ -43451,6 +43664,8 @@ impl SingleScan {
         self.few.advance(fs,neg);
         assert(code[811].kind == Kind::If(909));
         assert(ext_equal(z[811].active.vm.stack.drop_last(),s));
+        let next = if c.trial_start_taken(811) {812int} else {909int};
+        assert(z[805].active.vm.fuel <= z[next].active.vm.fuel + 19);
         if !c.trial_start_taken(811) {return;}
         c.single_op(fs,id,neg,812);
         c.single_op(fs,id,neg,813);
@@ -43483,6 +43698,7 @@ impl SingleScan {
             let v = self.code.at[824].active;
             let p = if self.fast() {844int} else {874int};
             let w = self.code.at[p].active;
+            &&& v.vm.fuel <= w.vm.fuel + 39
             &&& w.vm.stack == v.vm.stack && w.vm.frame.pc == p
             &&& w.slots == v.slots.update(12,w.slots[12]).update(18,w.slots[18])
             &&& single_config(w.slots,self.fast())
@@ -43505,6 +43721,7 @@ impl SingleScan {
             assert(code[831].kind == Kind::End(None));
             assert(ext_equal(z[831].active.vm.stack,s));
         }
+        assert(z[824].active.vm.fuel <= z[832].active.vm.fuel + 16);
         c.single_op(fs,id,neg,832);
         c.single_op(fs,id,neg,833);
         c.single_op(fs,id,neg,834);
@@ -43517,6 +43734,7 @@ impl SingleScan {
             assert(code[839].kind == Kind::End(None));
             assert(ext_equal(z[839].active.vm.stack,s));
         }
+        assert(z[832].active.vm.fuel <= z[840].active.vm.fuel + 16);
         c.single_op(fs,id,neg,840);
         c.single_op(fs,id,neg,841);
         c.single_op(fs,id,neg,842);
@@ -43564,6 +43782,7 @@ impl SumPart {
             let l = v.slots;
             let done = self.trial_start_taken(p+4);
             let w = if done {end.active} else {self.at[p+7].active};
+            &&& v.vm.fuel <= w.vm.fuel + 8
             &&& done == (l[13].value < l[17].value)
             &&& w.slots == l && w.vm.stack == v.vm.stack
             &&& w.vm.frame.pc == if done {974int} else {p+7}
@@ -43579,6 +43798,8 @@ impl SumPart {
         c.single_op(fs,id,neg,p+3);
         assert(code[p+4].kind == Kind::If((p+7) as usize));
         assert(ext_equal(c.at[p+4].active.vm.stack.drop_last(),c.at[p].active.vm.stack));
+        let next = if c.trial_start_taken(p+4) {p+5} else {p+7};
+        assert(c.at[p].active.vm.fuel <= c.at[next].active.vm.fuel + 8);
         if c.trial_start_taken(p+4) {
             let q = if fast {873int} else {907int};
             assert(code[p+5].kind == Kind::Break(q as usize));
@@ -43597,6 +43818,7 @@ impl SumPart {
             let l = v.slots;
             let w = self.at[862].active;
             let n = (l[13].value % l[5].value) as u64;
+            &&& v.vm.fuel <= w.vm.fuel + 23
             &&& w.vm.frame.pc == 862 && w.vm.stack.drop_last() == v.vm.stack
             &&& w.slots == l.update(6,w.slots[6])
             &&& w.vm.stack.last().value == single_hits(l[10].value,n,l[2].value)
@@ -43629,6 +43851,7 @@ impl SumPart {
             let l = v.slots;
             let w = self.at[896].active;
             let n = (l[13].value % l[5].value) as u64;
+            &&& v.vm.fuel <= w.vm.fuel + 33
             &&& w.vm.frame.pc == 896 && w.vm.stack.drop_last() == v.vm.stack
             &&& w.slots == l.update(6,w.slots[6])
             &&& w.vm.stack.last().value == single_hits(l[10].value,n,l[2].value)
@@ -43668,6 +43891,7 @@ impl SumPart {
             let m = end.active.slots;
             let n = (l[13].value % l[5].value) as u64;
             let found = l[13].value >= l[17].value && single_hits(l[10].value,n,l[2].value) != 0;
+            &&& v.vm.fuel <= end.active.vm.fuel + (if last && !hit {8int} else {55int})
             &&& last == (l[13].value < l[17].value || found)
             &&& last ==> hit == found
             &&& if last && hit {
@@ -43690,12 +43914,14 @@ impl SumPart {
         self.single_guard(fs,id,neg,fast,end,last,hit);
         if c.trial_start_taken(p+4) {return;}
         if fast {c.single_plain(fs,id,neg);} else {c.single_flipped(fs,id,neg);}
+        assert(c.at[p+7].active.vm.fuel <= c.at[q].active.vm.fuel + 33);
         assert(code[q].kind == Kind::If((q+6) as usize));
         if c.trial_start_taken(q) {
             c.single_op(fs,id,neg,q+1);
             c.single_op(fs,id,neg,q+2);
             c.single_op(fs,id,neg,q+3);
             assert(code[q+4].kind == Kind::Return);
+            assert(c.at[q].active.vm.fuel <= end.active.vm.fuel + 7);
         } else {
             c.single_op(fs,id,neg,q+6);
             c.single_op(fs,id,neg,q+7);
@@ -43703,6 +43929,7 @@ impl SumPart {
             c.single_op(fs,id,neg,q+9);
             assert(ext_equal(c.at[q+10].active.vm.stack,s));
             assert(code[q+10].kind == Kind::End(Some(p as usize)));
+            assert(c.at[q].active.vm.fuel <= end.active.vm.fuel + 8);
         }
     }
 }
@@ -43771,6 +43998,9 @@ impl SingleScan {
             let x = l[10].value;
             let w = self.after.active;
             let m = w.slots;
+            let fuel_end = if self.hit {r.exit.active.vm.fuel} else {w.vm.fuel};
+            // A hit uses a trial with k < 64. The stopping guard costs eight ticks.
+            &&& v.vm.fuel <= fuel_end + 55*(64-(k as int)) + 8
             &&& self.visits.len()-i <= 65-k
             &&& slot_set(x,slot) ==> self.hit == scan_target(l[1].value,l[2].value,l[17].value,k,slot)
             &&& if self.hit { r.exit.active.vm.stack.last().value == l[0].value | x }
@@ -43794,6 +44024,7 @@ impl SingleScan {
         self.visits[i].single_advance(fs,id,neg,self.fast(),end,last,self.hit);
         let m = self.after.active.slots;
         if l[13].value < stop {
+            assert(last && !self.hit && v.vm.fuel <= self.after.active.vm.fuel + 8);
             if scan_target(a,b,stop,k,slot) {
                 let u = choose |u:u64| k <= u < 64 && stop <= a >> u && #[trigger] trial_seen(a,b,u,slot);
                 assert(a >> u <= a >> k) by(bit_vector) requires k <= u < 64;
@@ -43816,6 +44047,8 @@ impl SingleScan {
             assert(single_config(end.active.slots,self.fast()));
             assert(t.wrapping_sub(1) == k) by(bit_vector) requires t == k+1;
             self.suffix(fs,id,neg,r,i+1,t,slot);
+            assert(v.vm.fuel <= (if self.hit {r.exit.active.vm.fuel} else {self.after.active.vm.fuel})
+                + 55*(64-(k as int)) + 8);
             if !self.hit {
                 stop_back(a,stop,k,m[13].value);
                 assert(ext_equal(m,l.update(6,m[6]).update(13,m[13])));
@@ -43992,6 +44225,7 @@ impl SumPart {
             let w = self.at[952].active;
             let m = w.slots;
             let n = (l[13].value % l[5].value) as u64;
+            &&& v.vm.fuel <= w.vm.fuel + 21
             &&& w.vm.frame.pc == 952 && w.vm.stack == v.vm.stack
             &&& m == l.update(6,m[6]).update(7,m[7]).update(11,m[11])
             &&& m[6].value == n && m[11].value == n & n.wrapping_sub(l[2].value)
@@ -44027,6 +44261,7 @@ impl SumPart {
             let l = v.slots;
             let w = self.at[966].active;
             let m = w.slots;
+            &&& v.vm.fuel <= w.vm.fuel + 26
             &&& w.vm.frame.pc == 966 && w.vm.stack == v.vm.stack
             &&& m == l.update(8,m[8]).update(9,m[9]).update(13,m[13])
             &&& m[8].value == l[8].value | l[11].value
@@ -44067,6 +44302,7 @@ impl SumPart {
             let m = end.active.slots;
             let n = (l[13].value % l[5].value) as u64;
             let mask = n & n.wrapping_sub(l[2].value);
+            &&& v.vm.fuel <= end.active.vm.fuel + (if last {8int} else {55int})
             &&& last == (l[13].value < l[17].value)
             &&& end.active.vm.stack == v.vm.stack
             &&& if last {end.active.vm.frame.pc == 967 && m == l} else {
@@ -44122,6 +44358,7 @@ impl SingleScan {
             let mixed = c.trial_start_taken(915);
             let pc = if mixed {916int} else {933int};
             let w = c.at[pc].active;
+            &&& v.vm.fuel <= w.vm.fuel + 19
             &&& mixed == (s & 20224u64 != 20224u64)
             &&& w.vm.frame.pc == pc && w.slots == v.slots && w.vm.stack == v.vm.stack
         }),
@@ -44168,6 +44405,7 @@ impl SingleScan {
             let l = v.slots;
             let w = self.code.at[967].active;
             let m = w.slots;
+            &&& v.vm.fuel <= w.vm.fuel + 55*(64-(k as int)) + 8
             &&& self.visits.len()-i <= 65-k
             &&& slot_set(accum_state(m),slot) == (slot_set(accum_state(l),slot)
                     || scan_target(l[1].value,l[2].value,l[17].value,k,slot))
@@ -44202,6 +44440,8 @@ impl SingleScan {
             requires k < 64,t == k+1;
         assert(t.wrapping_sub(1) == k) by(bit_vector) requires t == k+1;
         self.aggregate(fs,id,neg,i+1,t,slot);
+        assert(self.visits[i].at[933].active.vm.fuel <= self.code.at[967].active.vm.fuel
+            + 55*(64-(k as int)) + 8);
         stop_back(a,stop,k,self.code.at[967].active.slots[13].value);
     }
 }
@@ -44319,6 +44559,7 @@ impl SingleScan {
         ensures ({
             let l = self.code.at[967].active.slots;
             let w = self.code.at[974].active;
+            &&& self.code.at[967].active.vm.fuel <= w.vm.fuel + 59
             &&& w.vm.frame.pc == 974 && w.slots == l.update(0,w.slots[0])
             &&& w.slots[0].value == accum_state(l)
         }),
@@ -44337,6 +44578,8 @@ impl SingleScan {
         assert(e[0] == l[0] && e[1] == l[2] && e[2] == l[8] && e[3] == l[9]);
         self.ones.ones_result(fs,id,neg);
         assert(y[32].callers.last() == z[971].active);
+        assert(z[971].active.vm.fuel == y[0].active.vm.fuel + 4);
+        assert(z[972].active.vm.fuel == y[32].active.vm.fuel);
         assert(z[972].active.vm.stack == y[32].active.vm.stack);
         c.execute(fs,id,972,Kind::Local(Local::Set(0)));
         assert(fs[id as int].code@[973].kind == Kind::End(None));
@@ -44359,7 +44602,8 @@ impl SingleScan {
         ensures ({
             let m = self.code.at[974].active.slots;
             let s = m[0].value;
-            r.exit.active.vm.stack.last().value == if m[14].value != 0 {
+            &&& self.code.at[974].active.vm.fuel <= r.exit.active.vm.fuel + 136
+            &&& r.exit.active.vm.stack.last().value == if m[14].value != 0 {
                 tail_word(s,m[1].value,m[14].value,m[13].value)
             } else {s}
         }),
@@ -44375,6 +44619,7 @@ impl SingleScan {
         } else {
             assert(z[983].active.vm.frame.pc == 983 && z[983].active.slots == m);
             assert(fs[id as int].code@[983].kind == Kind::Local(Local::Get(0)));
+            assert(z[983].active.vm.fuel == r.exit.active.vm.fuel + 1);
         }
     }
 
@@ -44387,7 +44632,8 @@ impl SingleScan {
             self.code.at[933].active.slots[0].value & 20224u64 == 20224u64,
         ensures ({
             let l = self.code.at[933].active.slots;
-            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+            &&& self.code.at[933].active.vm.fuel <= r.exit.active.vm.fuel + 3668
+            &&& slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
         }),
     {
@@ -44412,6 +44658,7 @@ impl SingleScan {
             assert(pair_seen(a,b,slot));
         }
         self.finish(fs,id,neg,r);
+        assert(z[933].active.vm.fuel <= r.exit.active.vm.fuel + 3668);
         if l[14].value != 0 {
             assert(stop == l[14].value);
             scanned_tail(v,a,b,stop,m[13].value,slot);
@@ -44441,7 +44688,9 @@ impl SingleScan {
             probe_ready(self.code.at[805].active.slots,slot),
         ensures ({
             let l = self.code.at[805].active.slots;
-            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+            &&& self.code.at[805].active.vm.fuel <= r.exit.active.vm.fuel
+                + (if l[3].value < 2 {4630int} else {3740int})
+            &&& slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
         }),
     {
@@ -44457,9 +44706,12 @@ impl SingleScan {
         if !c.trial_start_taken(811) {
             self.many_route(fs,id,neg,r);
             if c.trial_start_taken(915) {
+                assert(l[3].value < 2);
                 self.mixed_call(fs,id,neg,r,slot);
+                assert(z[805].active.vm.fuel <= r.exit.active.vm.fuel + 4608);
             } else {
                 self.many_result(fs,id,neg,r,slot);
+                assert(z[805].active.vm.fuel <= r.exit.active.vm.fuel + 3706);
             }
             return;
         }
@@ -44469,6 +44721,7 @@ impl SingleScan {
         assert(self.point(0) == z[self.head()]);
         self.suffix(fs,id,neg,r,0,1,slot);
         if self.hit {
+            assert(z[805].active.vm.fuel <= r.exit.active.vm.fuel + 3545);
             assert(slot_set(s | x,slot) == (slot_set(s,slot) || slot_set(x,slot))) by(bit_vector);
             if slot_set(x,slot) {
                 let k = choose |k:u64| 1 <= k < 64 && stop <= a >> k && #[trigger] trial_seen(a,b,k,slot);
@@ -44479,6 +44732,7 @@ impl SingleScan {
         let m = z[974].active.slots;
         assert(m.len() == 19 && m[0].value == s && m[14] == l[14]);
         self.finish(fs,id,neg,r);
+        assert(z[805].active.vm.fuel <= r.exit.active.vm.fuel + 3681);
         if l[14].value != 0 {
             assert(stop == l[14].value);
             assert(scan_target(a,b,stop,1,slot) ==> slot_set(s,slot)) by {
@@ -44501,7 +44755,9 @@ impl SlotsOnesTrace {
             probe_ready(self.code.at[805].active.slots,slot),
         ensures ({
             let l = self.code.at[805].active.slots;
-            slot_set(r.exit.active.vm.stack.last().value,slot) ==
+            &&& self.code.at[805].active.vm.fuel <= r.exit.active.vm.fuel
+                + (if l[3].value < 2 {4630int} else {3740int})
+            &&& slot_set(r.exit.active.vm.stack.last().value,slot) ==
                 (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
         }),
     {
@@ -44694,6 +44950,7 @@ impl ClockTailTrace {
         ensures ({
             let l = c.at[976].active.slots;
             &&& r.exit.active.vm.frame.pc == 981
+            &&& c.at[976].active.vm.fuel <= r.exit.active.vm.fuel+134
             &&& r.exit.active.vm.stack.last().value == tail_word(l[0].value,l[1].value,l[14].value,l[13].value)
         }),
     {
@@ -44711,6 +44968,8 @@ impl ClockTailTrace {
         self.result(fs,t,neg);
         assert(y[63].callers.last() == z[980].active);
         assert(r.exit.active.vm.stack == y[63].active.vm.stack);
+        assert(z[980].active.vm.fuel == y[0].active.vm.fuel+4);
+        assert(r.exit.active.vm.fuel == y[63].active.vm.fuel);
     }
 }
 
@@ -44895,6 +45154,7 @@ impl SumPart {
         ensures ({
             let a = self.at[p].active;
             let b = self.at[p+6].active;
+            &&& a.vm.fuel <= b.vm.fuel + 8
             &&& b.vm.frame.pc == p+6 && b.vm.stack == a.vm.stack.drop_last()
             &&& b.slots == a.slots.update(0,b.slots[0])
             &&& b.slots[0].value == if self.trial_start_taken(p) {a.slots[0].value | mask}
@@ -44947,6 +45207,7 @@ impl MixedScan {
             let take = c.trial_start_taken(12);
             let pc = if take {13int} else {28int};
             let w = c.at[pc].active;
+            &&& v.vm.fuel == w.vm.fuel + 34
             &&& take == (b >> 63 != 0 && b & 3u64 == 1)
             &&& w.vm.frame.pc == pc && w.vm.stack == v.vm.stack && w.slots == v.slots
         }),
@@ -44984,6 +45245,7 @@ impl MixedScan {
             let l = v.slots;
             let w = self.code.at[30].active;
             let m = w.slots;
+            &&& v.vm.fuel <= w.vm.fuel + 67
             &&& w.vm.frame.pc == 30 && w.vm.stack == v.vm.stack
             &&& m == l.update(0,m[0]).update(10,m[10]) && m[10].value == u64::MAX
             &&& m[0].value == mixed_head(l[0].value,l[3].value,l[2].value)
@@ -45006,6 +45268,7 @@ impl MixedScan {
             c.mix_flag(fs,id,neg,21,512);
             assert(fs[mixed_id(fs,id) as int].code@[27].kind == Kind::End(None));
             assert(ext_equal(z[27].active.vm.stack,z[0].active.vm.stack));
+            assert(z[13].active.vm.fuel <= z[28].active.vm.fuel + 31);
         }
         c.mix_op(fs,id,neg,28);
         c.mix_op(fs,id,neg,29);
@@ -45036,6 +45299,7 @@ impl SumPart {
             let w = self.at[51].active;
             let m = w.slots;
             let n = (l[3].value % l[5].value) as u64;
+            &&& v.vm.fuel == w.vm.fuel + 26
             &&& w.vm.frame.pc == 51 && w.vm.stack == v.vm.stack
             &&& m == l.update(7,m[7]).update(8,m[8]).update(10,m[10])
             &&& m[7].value == n && m[8].value == n.wrapping_sub(l[2].value)
@@ -45075,6 +45339,7 @@ impl SumPart {
             let w = self.at[65].active;
             let m = w.slots;
             let x = l[7].value & l[8].value;
+            &&& v.vm.fuel == w.vm.fuel + 26
             &&& w.vm.frame.pc == 65 && w.vm.stack == v.vm.stack
             &&& m == l.update(9,m[9]).update(11,m[11]).update(12,m[12])
             &&& m[11].value == l[11].value | (l[7].value ^ x)
@@ -45114,6 +45379,7 @@ impl SumPart {
             let m = end.active.slots;
             let n = (l[3].value % l[5].value) as u64;
             let d = n.wrapping_sub(l[2].value);
+            &&& v.vm.fuel == end.active.vm.fuel + (if last {8int} else {67int})
             &&& last == (l[3].value < l[4].value) && end.active.vm.stack == v.vm.stack
             &&& if last {end.active.vm.frame.pc == 70 && m == l} else {
                 &&& end.active.vm.frame.pc == 30 && mixed_preserved(l,m)
@@ -45135,7 +45401,9 @@ impl SumPart {
         assert(ext_equal(z[34].active.vm.stack.drop_last(),z[30].active.vm.stack));
         if last {
             assert(code[35].kind == Kind::Break(70));
+            assert(z[30].active.vm.fuel == end.active.vm.fuel + 8);
         } else {
+            assert(z[30].active.vm.fuel == z[37].active.vm.fuel + 8);
             self.mix_difference(fs,id,neg);
             self.mix_ones(fs,id,neg);
             self.mix_op(fs,id,neg,65);
@@ -45180,6 +45448,7 @@ impl MixedScan {
             let w = self.code.at[70].active;
             let m = w.slots;
             &&& self.visits.len()-i <= 65-k
+            &&& v.vm.fuel == w.vm.fuel + 8 + 67*(self.visits.len()-i-1)
             &&& slot_set(mixed_state(m),slot) == (slot_set(mixed_state(l),slot)
                     || (slot != 9 && slot != 10 && scan_target(l[1].value,l[2].value,l[4].value,k,slot)))
             &&& stopped_at(l[1].value,l[4].value,k,m[3].value) && m[3].value < l[4].value
@@ -45242,6 +45511,7 @@ impl MixedScan {
             let v = self.code.at[74+20*i].active;
             let l = v.slots;
             let w = self.code.at[94+20*i].active;
+            &&& v.vm.fuel <= w.vm.fuel + 33
             &&& w.vm.frame.pc == 94+20*i && w.vm.stack == v.vm.stack
             &&& w.slots == l.update(0,w.slots[0])
             &&& w.slots[0].value == mixed_pair(l[0].value,l[2].value,l[10+i].value,lo,hi)
@@ -45258,12 +45528,14 @@ impl MixedScan {
         c.mix_op(fs,id,neg,p+2);
         c.mix_op(fs,id,neg,p+3);
         c.mix_op(fs,id,neg,p+4);
+        assert(z[p].active.vm.fuel == z[p+5].active.vm.fuel + 11);
         assert(CLOCK_MIXED@[p] == Kind::Local(Local::Get((10+i) as usize)));
         c.mix_flag(fs,id,neg,p+5,lo);
         assert(ext_equal(z[p+11].active.vm.stack,s));
         c.mix_op(fs,id,neg,p+11);
         c.mix_op(fs,id,neg,p+12);
         c.mix_op(fs,id,neg,p+13);
+        assert(z[p+11].active.vm.fuel == z[p+14].active.vm.fuel + 6);
         assert(CLOCK_MIXED@[p+11] == Kind::Local(Local::Get((10+i) as usize)));
         c.mix_flag(fs,id,neg,p+14,hi);
         let w = z[p+20].active;
@@ -45278,6 +45550,7 @@ impl MixedScan {
         ensures ({
             let l = self.code.at[70].active.slots;
             let w = self.code.at[134].active;
+            &&& self.code.at[70].active.vm.fuel <= w.vm.fuel + 106
             &&& w.vm.frame.pc == 134 && w.slots == l.update(0,w.slots[0]).update(10,w.slots[10])
             &&& w.slots[3] == l[3] && w.slots[0].value == mixed_state(l)
         }),
@@ -45327,6 +45600,7 @@ impl MixedScan {
             let l = self.code.at[134].active.slots;
             let s = l[0].value;
             let w = self.exit().active;
+            &&& self.code.at[134].active.vm.fuel <= w.vm.fuel + 134
             &&& w.vm.frame.pc == if l[6].value != 0 {141int} else {144int}
             &&& w.vm.stack.last().value == if l[6].value != 0 {
                 tail_word(s,l[1].value,l[6].value,l[3].value)
@@ -45348,11 +45622,13 @@ impl MixedScan {
             c.mix_op(fs,id,neg,138);
             c.mix_op(fs,id,neg,139);
             assert(fs[t as int].code@[140].kind == Kind::Call(h));
+            assert(z[134].active.vm.fuel == y[0].active.vm.fuel + 10);
             let e = y[0].active.slots;
             assert(e[0] == l[0] && e[1] == l[1] && e[2] == l[6] && e[3] == l[3]);
             self.tail.result(fs,h,neg);
             assert(y[63].callers.last() == z[140].active);
             assert(z[141].active.vm.stack == y[63].active.vm.stack);
+            assert(z[141].active.vm.fuel == y[63].active.vm.fuel);
         } else {
             c.mix_op(fs,id,neg,143);
         }
@@ -45377,6 +45653,7 @@ impl MixedScan {
             }),
         ensures slot_set(self.exit().active.vm.stack.last().value,slot)
             == (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot)),
+            self.code.at[0].active.vm.fuel <= self.exit().active.vm.fuel + 4536,
     {
         reveal(MixedScan::loop_steps);
         let z = self.code.at;
@@ -45392,6 +45669,7 @@ impl MixedScan {
         assert(mixed_state(start) == h);
         single_needed(l,slot);
         self.suffix(fs,id,neg,0,1,slot);
+        assert(z[30].active.vm.fuel <= z[70].active.vm.fuel + 4229);
         self.split(fs,id,neg);
         let m = z[134].active.slots;
         let v = m[0].value;
@@ -45438,6 +45716,7 @@ impl SingleScan {
             self.code.at[916].active.slots[0].value & 20224u64 != 20224u64,
         ensures ({
             let l = self.code.at[916].active.slots;
+            &&& self.code.at[916].active.vm.fuel <= r.exit.active.vm.fuel + 4570
             &&& !self.code.trial_start_taken(919) && r.exit.active.vm.frame.pc == 931
             &&& slot_set(r.exit.active.vm.stack.last().value,slot)
                 == (slot_set(l[0].value,slot) || pair_seen(l[1].value,l[2].value,slot))
@@ -45461,6 +45740,7 @@ impl SingleScan {
         c.execute(fs,id,929,Kind::Local(Local::Get(14)));
         assert(fs[id as int].code@[930].kind == Kind::Call(mixed_id(fs,id)));
         let m = self.mixed;
+        assert(z[916].active.vm.fuel == m.code.at[0].active.vm.fuel + 21);
         let e = m.code.at[0].active.slots;
         assert(e[0] == l[0] && e[1] == l[1] && e[2] == l[2] && e[3] == l[13]);
         assert(e[4] == l[17] && e[5] == l[5] && e[6] == l[14]);
@@ -45468,6 +45748,7 @@ impl SingleScan {
         m.result(fs,id,neg,slot,l);
         assert(m.exit().callers.last() == z[930].active);
         assert(r.exit.active.vm.stack == m.exit().active.vm.stack);
+        assert(r.exit.active.vm.fuel == m.exit().active.vm.fuel);
     }
 }
 

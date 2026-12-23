@@ -3015,6 +3015,13 @@ mod call_regressions {
         (4989716410237,2489838451071,11),
     ];
 
+    struct ShortClockChild {
+        args: (u64, u64, u64),
+        mask: u64,
+        single_visits: usize,
+        mixed_visits: usize,
+    }
+
     #[test]
     fn final_scan_stops_at_return_or_prefix_loop() {
         use omega64lang_core::control::Local;
@@ -3023,6 +3030,7 @@ mod call_regressions {
         let used=front_id(&fs,"fn div_used ");
         let neg=front_id(&fs,"fn not ");
         let small=front_id(&fs,"fn clock_slots ");
+        let mixed=front_id(&fs,"fn clock_mixed ");
         let hard=front_id(&fs,"fn clock_hard ");
         let one=front_id(&fs,"fn clock_100 ");
         let last=front_id(&fs,"fn clock_last ");
@@ -3035,6 +3043,29 @@ mod call_regressions {
         assert!(checked(&fs),"{:?}",&fs[trial].code[132..]);
         let mut paths=0;
         let mut run=|fs:&[Function],x:u64,y:u64,count:u64| {
+            let (short_first, short_children): (_, &[ShortClockChild]) = match (x,y) {
+                (0,5) => ((0x0e00,255), &[
+                    ShortClockChild { args: (0,5,0x0e00), mask: 0x0e00, single_visits: 0, mixed_visits: 0 },
+                ]),
+                (5,5) => ((0x4100,253), &[
+                    ShortClockChild { args: (5,5,0x4100), mask: 0x6f00, single_visits: 0, mixed_visits: 0 },
+                ]),
+                (10,5) => ((0x0e00,255), &[
+                    ShortClockChild { args: (10,5,0x0e00), mask: 0x6f00, single_visits: 0, mixed_visits: 2 },
+                ]),
+                (10,15) => ((0xdf00,717), &[
+                    ShortClockChild { args: (10,15,0xdf00), mask: 0xdf00, single_visits: 0, mixed_visits: 0 },
+                    ShortClockChild { args: (15,10,0xdf00), mask: 0xdf00, single_visits: 0, mixed_visits: 0 },
+                    ShortClockChild { args: (10,5,0xdf00), mask: 0xff00, single_visits: 2, mixed_visits: 0 },
+                ]),
+                (0,9223372036854775809) => ((0x0e00,255), &[
+                    ShortClockChild { args: (0,9223372036854775809,0x0e00), mask: 0x0e00, single_visits: 0, mixed_visits: 0 },
+                ]),
+                _ => ((0,0), &[]),
+            };
+            let loop_visits = |stats: &Stats, id: usize, pc: usize| {
+                stats.loop_visits.get(&fs[id].code[pc].pos).copied().unwrap_or(0)
+            };
             let (mut sel,mut ticks)=trial_preset(x,y,count);
             let (mut a,mut b)=(x,y);
             let trial_start=ticks;
@@ -3049,6 +3080,9 @@ mod call_regressions {
                 if sel==65280 {ticks+=8;break;}
                 ticks+=18;
                 (a,b)=(b,a%b);
+            }
+            if !short_children.is_empty() {
+                assert_eq!((sel,ticks,b),(short_first.0,short_first.1,0),"{x}/{y} first scan");
             }
             let scan_limit=trial_start+10+(if count<4 {260} else {122})*count as usize;
             assert!(ticks <= scan_limit,"final scan {x}/{y} at {ticks}");
@@ -3066,7 +3100,7 @@ mod call_regressions {
                     "{x}/{y} cost {ticks}: {err}");
                 assert_eq!(stack,[literal(42)]);
                 assert_eq!(first_visits,count as usize+1);
-                if count>=4 && matches!(sel,32512|61184) {
+                if !short_children.is_empty() || (count>=4 && matches!(sel,32512|61184)) {
                     let mut short=interpreter(fs,ticks-1);
                     let mut state=[Word::default();64];
                     state[..3].copy_from_slice(&[literal(x),literal(y),literal(count)]);
@@ -3077,6 +3111,9 @@ mod call_regressions {
                     assert_eq!(err,format!("fn {trial}, source byte {pc}: tick limit exceeded"));
                     assert_eq!(short.stats.ticks,ticks-1);
                     assert_eq!(short.stats.loop_visits[&fs[trial].code[46].pos],first_visits);
+                    // The last zero test produced a traced word, not a pushed constant.
+                    assert_eq!((stack.len(),stack[0],stack[1].value),(2,literal(42),1));
+                    assert!(stack[1].origin.is_some());
                 }
             } else {
                 res.unwrap();
@@ -3203,6 +3240,42 @@ mod call_regressions {
                         }
                     }
                     if count<4 {
+                        let position=pos-1;
+                        let limit=if position<2 {5690} else {4770};
+                        assert!(body<=limit,"{x}/{y} at {u}/{v}, position {position}: {body}");
+                        if position==2 {
+                            assert_eq!(loop_visits(&sub.stats,mixed,30),0,"{x}/{y} third pair");
+                        }
+                        if !short_children.is_empty() {
+                            let expected=&short_children[position as usize];
+                            assert_eq!((u,v,sel),expected.args,"{x}/{y} position {position}");
+                            assert_eq!(argv[0].value,expected.mask,"{x}/{y} position {position}");
+                            assert_eq!(loop_visits(&sub.stats,small,874),expected.single_visits);
+                            assert_eq!(loop_visits(&sub.stats,mixed,30),expected.mixed_visits);
+                            for pc in [20,844,933] {
+                                assert_eq!(loop_visits(&sub.stats,small,pc),0,"{x}/{y} position {position}");
+                            }
+                            // Stop the original trial just after the returned mask,
+                            // before >sel and the seven ticks that advance position.
+                            let budget=ticks-8;
+                            let mut actual=interpreter(fs,budget);
+                            let mut state=[Word::default();64];
+                            state[..3].copy_from_slice(&[literal(x),literal(y),literal(count)]);
+                            let mut stack=vec![literal(42)];
+                            let err=actual.function(trial,&mut state,ReplayFrame{pc:0,depth:2,base:1},&mut stack)
+                                .unwrap_err();
+                            let pc=fs[trial].code[147].pos;
+                            assert_eq!(err,format!("fn {trial}, source byte {pc}: tick limit exceeded"));
+                            assert_eq!(actual.stats.ticks,budget);
+                            assert_eq!((state[0].value,state[1].value,state[8].value,state[9].value),
+                                (u,v,sel,position));
+                            assert_eq!((stack.len(),stack[0],stack[1].value),(2,literal(42),expected.mask));
+                            let through=&short_children[..=position as usize];
+                            assert_eq!(loop_visits(&actual.stats,small,874),
+                                through.iter().map(|step| step.single_visits).sum::<usize>());
+                            assert_eq!(loop_visits(&actual.stats,mixed,30),
+                                through.iter().map(|step| step.mixed_visits).sum::<usize>());
+                        }
                         if v.is_power_of_two() {
                             assert!(body<=137,"{x}/{y} visit {pos}: {body}");
                         } else if v==3 {
@@ -3225,6 +3298,9 @@ mod call_regressions {
                     if sel==65280 {ticks+=7;break;}
                     ticks+=18;
                     (u,v)=(v,u%v);
+                }
+                if !short_children.is_empty() {
+                    assert_eq!(pos as usize,short_children.len(),"{x}/{y} child calls");
                 }
                 paths |= 1 << (2*usize::from(count<4)+usize::from(v!=0));
                 // Only the bodies remain outside the per-round bound.
@@ -3275,6 +3351,12 @@ mod call_regressions {
                     }
                     assert_eq!(vm.stats.ticks,budget);
                     assert_eq!(vm.stats.loop_visits[&fs[trial].code[132].pos],visits);
+                    if !short_children.is_empty() {
+                        let single_total=short_children.iter().map(|step| step.single_visits).sum::<usize>();
+                        let mixed_total=short_children.iter().map(|step| step.mixed_visits).sum::<usize>();
+                        assert_eq!(loop_visits(&vm.stats,small,874),single_total,"{x}/{y}");
+                        assert_eq!(loop_visits(&vm.stats,mixed,30),mixed_total,"{x}/{y}");
+                    }
                     assert_eq!((slots[0].value,slots[1].value,slots[9].value),(u,v,pos));
                     assert_eq!((slots[2].value,slots[8].value),(count,sel));
                 }
@@ -3296,6 +3378,7 @@ mod call_regressions {
         }
         assert!(early>0 && early<64*63);
         assert!(!run(&fs,(1<<63)+4,3,1));
+        assert!(!run(&fs,0,(1<<63)+1,1));
         assert!(!run(&fs,3,1<<62,3));
         assert!(!run(&fs,3,(1<<62)+2,2));
         for &(x,y,n,_,_,_,_,_,_) in &LAST_SCAN_CASES {
@@ -3642,6 +3725,7 @@ mod call_regressions {
             if n >= 28 { assert!(used <= 6335,"rounds={n}, ticks={used}"); }
             if n < 4 && y <= 4 { assert!(used <= 5814,"{x}/{y}: {used}"); }
             if n < 4 {
+                assert!(used<=19055,"{x}/{y}: {used}");
                 let (mut a,mut b)=(x,y);
                 let mut covered=true;
                 let mut has_three=false;
@@ -3738,7 +3822,8 @@ mod call_regressions {
             assert_eq!(check_full(x,y),n as usize);
         }
         assert_eq!(check_full(3,(1<<62)+2),2);
-        for (x,y) in [(4,2),(19,7),(3,8),(7,19),(11,30),(27,73),(63,178),((1<<63)+4,3),(5,3),(7,4),(10,5),
+        for (x,y) in [(4,2),(19,7),(3,8),(7,19),(11,30),(27,73),(63,178),((1<<63)+4,3),(5,3),(7,4),
+            (0,5),(5,5),(10,5),(10,15),(0,(1<<63)+1),
             (0,8),(3,16),(5,16),(3,1<<62),(1<<62,1<<63),(u64::MAX,1<<63),
             (0,1<<63),(1,u64::MAX),(203,895),(7,5),(22,5),
             (13835058055282163714,9223372036854775809)] { check_full(x,y); }
