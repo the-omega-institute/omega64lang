@@ -29,7 +29,7 @@ B 或 C + 业务程序 -> 行图 -> program.rs、program.nodes、program.mm0、p
 | [self](bootstrap/self.o64) | 自编译词法、原语表与函数声明输出 |
 | [front](bootstrap/front.o64) | 33 种业务操作、三槽引用与布局，每行保存原始参数、解析值、结果和来源 |
 | [selectors](bootstrap/selectors.o64) | 同一行图的选择器证明与计算表 |
-| [render](bootstrap/render.o64) | 生成普通程序 Rust、原生闭合见证、来源、MM0 与 MM1 |
+| [render](bootstrap/render.o64) | 生成普通程序 Rust、节点表、MM0 与 MM1 |
 | [ordered](bootstrap/ordered.o64) | 顺序规则和分段状态，按模式调度编译 |
 
 自编译模式使用单字栈语言，格式为 `fn 名 参数 | 局部变量 : 指令 ;`。局部变量初值为零。
@@ -70,7 +70,7 @@ B 或 C + 业务程序 -> 行图 -> program.rs、program.nodes、program.mm0、p
 [机器原语审计](bootstrap/audit/machine.rs)独立解析谓词、机器过程和行包装，核对原语模板，重建并比较 Rust 前缀。解析器与重编码器属于受审查的 Rust。四种除法的证明覆盖全部 u64 参数下原语运算与生成分支的关系。
 审计器也从[登记的 Verus 模块](crates/omega64lang-core/src/native_proof.rs)逐字节还原运行时。候选和参考程序被一起改错时，独立的模块仍能拒绝。模块在生成代码上插入规格和证明。打印语句只检查原文。审计器还核对证明中拒绝条件的计算和实际行断言前的计算。
 
-33 个操作码的证明覆盖全部三个 u64 实参、[有效性](crates/omega64lang-core/src/native_laws.rs)、非法输入的原始零返回和有效输入的[冻结 K5 结果关系](crates/omega64lang-core/src/native_k5.rs)。本地 K5 规格保留了 omega64mm0 0.1.0 的定义。构建无需获取或执行该版本。对已解析的实参检查字面量元数，独立图检查保留原始引用标志和行号。实际行的断言在非法输入进入求值之前触发。独立关系闭合核验后，接收端用生成程序的元数、域检查和求值函数[复验原图与目标投影](crates/omega64lang-core/src/business_graph.rs)。证明覆盖复验成功与闭合图的双向等价，包括未使用槽的引用位。形状正确的图在失败时定位首个错误行。复验和入口字节核对共同提供逐行执行的前提。`emit_checked_row` 调用已验证的实际行函数，证明返回值与独立目标相等，并维持所有前行相等。[入口核对证明](crates/omega64lang-core/src/business_render.rs)从解析后的节点开始，证明比较成功时，整个主函数的实际字节逐行对应规范语句，包括十进制数值、引用标记和文件末尾。[输入检查](crates/omega64lang-core/src/business_input.rs)重新读取原始源码和目标字节。给定同一张助记符表，两次检查成功必然得到相同的节点和观测，能区分对第零行的引用和字面零。执行证明使用这组唯一的节点和观测。读取器证明符合这份字节语法的输入对均能读出，非空且等长的成功结果满足同一语法。两份原文及助记符表确定首个解析错误。与历史解析器的全域等价性及编译器接受全部有效源仍待证明。
+33 个操作码的证明覆盖全部三个 u64 实参、[有效性](crates/omega64lang-core/src/native_laws.rs)、非法输入的原始零返回和有效输入的[本地 K5 结果关系](crates/omega64lang-core/src/native_k5.rs)。构建与测试均无需引入外部内核包。对已解析的实参检查字面量元数，独立图检查保留原始引用标志和行号。实际行的断言在非法输入进入求值之前触发。独立关系闭合核验后，接收端用生成程序的元数、域检查和求值函数[复验原图与目标投影](crates/omega64lang-core/src/business_graph.rs)。证明覆盖复验成功与闭合图的双向等价，包括未使用槽的引用位。形状正确的图在失败时定位首个错误行。复验和入口字节核对共同提供逐行执行的前提。`emit_checked_row` 调用已验证的实际行函数，证明返回值与独立目标相等，并维持所有前行相等。[入口核对证明](crates/omega64lang-core/src/business_render.rs)从解析后的节点开始，证明比较成功时，整个主函数的实际字节逐行对应规范语句，包括十进制数值、引用标记和文件末尾。[输入检查](crates/omega64lang-core/src/business_input.rs)重新读取原始源码和目标字节。给定同一张助记符表，两次检查成功必然得到相同的节点和观测，能区分对第零行的引用和字面零。执行证明使用这组唯一的节点和观测。读取器证明符合这份字节语法的输入对均能读出，非空且等长的成功结果满足同一语法。两份原文及助记符表确定首个解析错误。与历史解析器的全域等价性及编译器接受全部有效源仍待证明。
 
 命令行把四份实际字节交给[已证判决函数](crates/omega64lang-core/src/business_verdict.rs)。成功时，固定助记符表下的原图和目标序列唯一，候选 Rust 恰由选定的前缀和规范入口组成。在规定的语句语义下，存在一条完整正常轨迹，且解码入口的每条完整正常轨迹都逐行符合目标及输出。
 
@@ -83,7 +83,7 @@ B 或 C + 业务程序 -> 行图 -> program.rs、program.nodes、program.mm0、p
 ## 按列证明
 
 用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/dff407b0dd02a31917eb22912208b707689fd3e5/spec/genesis.mm0)
-编译使用 33 条指令中任意指令的程序。普通入口和 `--selectors` 都走这条路径。
+编译使用 33 条指令中任意指令的程序。普通入口和 `--selectors INPUT genesis.mm0 NEW_DIR` 使用同一份规格。
 输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
 用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
 

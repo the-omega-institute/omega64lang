@@ -93,9 +93,9 @@ and checks that the proof's rejection guard is the one in the actual row.
 
 For all 33 opcodes and all three u64 arguments, the proof covers
 [operand validity](crates/omega64lang-core/src/native_laws.rs), the raw
-zero on invalid input and the [frozen result relation](crates/omega64lang-core/src/native_k5.rs)
-on valid input. The file preserves the K5 definitions from omega64mm0 0.1.0
-as local specifications. The build does not fetch or run that release.
+zero on invalid input and the [local K5 result relation](crates/omega64lang-core/src/native_k5.rs)
+on valid input. These specifications are local to the proof. The build and
+tests use no external kernel crate.
 The K5 relation for resolved operands has no reference flags.
 The independent graph check retains the actual flags and original references.
 A failed guard reaches the Rust assertion before evaluation. The mathematical
@@ -144,7 +144,8 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 For a program using any of the 33 operations, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
 [64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/dff407b0dd02a31917eb22912208b707689fd3e5/spec/genesis.mm0).
-The ordinary and `--selectors` entries share this path. Its four outputs are
+The ordinary entry and `--selectors INPUT genesis.mm0 NEW_DIR` use the same
+specification. Both produce
 `program.rs`, `program.nodes`, `program.mm0` and `program.mm1`. Compile MM1
 with `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb`.
 
