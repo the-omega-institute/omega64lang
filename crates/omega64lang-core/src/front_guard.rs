@@ -18826,8 +18826,8 @@ fn check_length_loop(c:&[crate::procedure::Instruction],head:usize,index:usize,t
         && matches!(leave,Kind::Break(k) if k == exit)
 }
 
-/// Check the outer loop and the straight-line segment between the four
-/// field loads and the tick arm. No local may replace the nodes handle.
+/// Only the length check may leave the outer loop. Nested column
+/// branches must rejoin before the cursor advances.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==>
     clock_dispatch(fs@,parent,clock,head as int,end as int,read as int,call as int)))]
 pub fn check_clock_dispatch(fs:&[Function],parent:usize,clock:usize,
@@ -18843,7 +18843,7 @@ pub fn check_clock_dispatch(fs:&[Function],parent:usize,clock:usize,
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant c@ == fs@[parent as int].code@, parent < fs.len(), call < end < c.len(),
-            i <= c.len(), 18 <= head < read, read+22 <= call-12,
+            i <= c.len(), 18 <= head, head+8 <= read, read+22 <= call-12, call < end-8,
             forall |j:int| 0 <= j < i ==> #[trigger] clock_live(c@[j].kind,j,head as int,read as int,call as int,end as int),
         decreases c.len()-i,
     ))]
@@ -18857,11 +18857,29 @@ pub fn check_clock_dispatch(fs:&[Function],parent:usize,clock:usize,
             || (head < i && i < call && matches!(op,Kind::Loop)) {
             return false;
         }
+        if i < head || (head+8 <= i && i < read) {
+            match op {
+                Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } | Kind::Call(_) => {},
+                _ => return false,
+            }
+        }
         if read+22 <= i && i < call-12 {
             match op {
                 Kind::Local(Local::Set(7|8|9|28)) => return false,
                 Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } | Kind::Call(_) => {},
                 _ => return false,
+            }
+        }
+        if call < i && i < end-8 {
+            match op {
+                Kind::Return | Kind::Finish => return false,
+                Kind::If(j) | Kind::Else(j) | Kind::Break(j) => {
+                    if j <= i || j > end-8 { return false; }
+                }
+                Kind::End(Some(j)) => {
+                    if j <= call || j >= i { return false; }
+                }
+                _ => {},
             }
         }
         #[cfg(verus_keep_ghost)]
@@ -18927,6 +18945,14 @@ pub open spec fn clock_live(op:Kind,i:int,head:int,read:int,call:int,end:int) ->
     &&& op == Kind::Local(Local::Set(6)) ==> i == end-5
     &&& i >= 18 ==> !matches!(op,Kind::Local(Local::Set(23|24|25|26)))
     &&& head < i < call ==> op != Kind::Loop
+    &&& (i < head || head+8 <= i < read) ==> matches!(op,
+        Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } | Kind::Call(_))
+    &&& call < i < end-8 ==> match op {
+        Kind::Return | Kind::Finish => false,
+        Kind::If(j) | Kind::Else(j) | Kind::Break(j) => i < j <= end-8,
+        Kind::End(Some(j)) => call < j < i,
+        _ => true,
+    }
     &&& read+22 <= i < call-12 ==> match op {
         Kind::Local(Local::Set(k)) => k != 7 && k != 8 && k != 9 && k != 28,
         Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } | Kind::Call(_) => true,

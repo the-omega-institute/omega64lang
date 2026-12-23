@@ -6586,6 +6586,12 @@ mod call_regressions {
         crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
         let render = "compiler source: invalid main or ordered render arguments";
         let columns = "compiler source: clock_board must use the checked tick dispatch and resolved row fields";
+        let fields = "nodes names views rows row at node_fields drop";
+        let bypass = "break nodes names views rows row at node_fields drop";
+        let src = b"tick 10 5 0\n";
+        let (rust, nodes, rows) = saved_render(COMPILER,src);
+        assert!(!nodes.is_empty());
+        assert_eq!(saved_render(&COMPILER.replacen(fields,bypass,1),src),(rust,vec![],rows));
         let mut wrong = Vec::new();
         for (from,to,expected) in [
             ("loop at rows len eq", "loop i rows len eq", render),
@@ -6594,6 +6600,12 @@ mod call_regressions {
             ("loop\n    at rows len eq", "loop\n    row rows len eq", columns),
             ("loop\n    at rows len eq", "loop\n    at names len eq", columns),
             ("loop\n    at rows len eq", "loop\n    at rows len lt", columns),
+            ("loop\n    at rows len eq", "0 return loop\n    at rows len eq", columns),
+            (fields,bypass,columns),
+            (fields,"0 return nodes names views rows row at node_fields drop",columns),
+            (fields,"0 if nodes names views rows row at node_fields drop end",columns),
+            ("nodes nl drop\n    witness close cat", "nodes nl drop break\n    witness close cat", columns),
+            ("nodes nl drop\n    witness close cat", "nodes nl drop 0 return\n    witness close cat", columns),
             ("row 1 plus >row at 11", "row 2 plus >row at 11", columns),
             ("row 1 plus >row at 11", "row 1 plus >row at 12", columns),
             ("row 1 plus >row at 11", "row 1 plus >row row 11", columns),
