@@ -5690,6 +5690,81 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_nested_writes_bind_actual_arguments_even_when_the_bytes_match() {
+        use omega64lang_core::front_guard::RowEdit::{Other,Replace};
+        // The normal self-replay host admits program.rs and program.nodes.
+        // Stop at its first unsupported name, after observing the actual
+        // write by parse, a deeper helper or publish.
+        let source = b"hit 0 0 1\n".as_slice();
+        let prefix = b"program".as_slice();
+        let fields = "fn fields_of src i stop comments | fields b start :";
+        let parse = "buf >rows operation_index >index";
+        let save = "prefix `.rs` rust publish drop";
+        let mut accepted = Vec::new();
+        for (from,to,watch_prefix,edit,expected) in [
+            (fields,fields,false,None,source),
+            (fields,fields,true,None,prefix),
+            (parse,"src 4 src 4 get put buf >rows operation_index >index",
+                false,Some(Replace(4,48)),source),
+            (parse,"src 4 49 put buf >rows operation_index >index",
+                false,Some(Replace(4,49)),b"hit 1 0 1\n"),
+            (parse,"src rewrite drop buf >rows operation_index >index",
+                false,Some(Replace(4,48)),source),
+            (save,"prefix rewrite drop prefix `.rs` rust publish drop",
+                true,Some(Replace(4,114)),prefix),
+            (fields,"fn fields_of src i stop comments | fields b start : src 4 48 put",
+                false,Some(Replace(4,48)),source),
+            (fields,"fn fields_of src i stop comments | fields b start : src 4 49 put",
+                false,Some(Replace(4,49)),b"hit 1 0 1\n"),
+            (save,"prefix `.rs` src publish drop",false,Some(Other),b""),
+            (save,"prefix `.rs` prefix publish drop",true,Some(Other),b""),
+            (save,"src >rust prefix `.rs` rust publish drop",false,Some(Other),b""),
+            (save,"src len if prefix >rust end prefix `.rs` rust publish drop",true,Some(Other),b""),
+            (save,"prefix `.rs` src relay publish drop",false,Some(Other),b""),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(),1);
+            let mut text = COMPILER.replacen(from,to,1);
+            if to.contains("rewrite") {
+                text = text.replacen("fn parse src","fn rewrite x | : x 4 x 4 get put 0 ;\nfn parse src",1);
+            } else if to.contains("relay") {
+                text = text.replacen("fn parse src","fn relay x | : x ;\nfn parse src",1);
+            }
+            let fs = source::parse(text.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            let id = |s:&str| fs.iter().position(|f|text[f.pos..].starts_with(s)).unwrap();
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = text.as_bytes();
+            vm.stats.host_mode = Some(2);
+            // Only the size is consumed here. No MM0 proof is accepted.
+            vm.allocate(&[]).unwrap();
+            vm.allocate(&[b' ';25993]).unwrap();
+            for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
+            let mut stack = Vec::new();
+            vm.call(fs.len()-1,id("fn op_names "),ROOT_FRAME,&mut stack,|e|e).unwrap();
+            let names = stack.pop().unwrap();
+            let src = vm.allocate(source).unwrap();
+            let stem = vm.allocate(prefix).unwrap();
+            let runtime = vm.allocate(b"runtime").unwrap();
+            let target = if watch_prefix { stem } else { src };
+            vm.stats.parse_table = Some(target.value);
+            stack.extend([src,stem,names,runtime]);
+            let err = vm.call(id("fn ordered "),id("fn render "),ROOT_FRAME,&mut stack,|e|e).unwrap_err();
+            let writer = id("fn publish ");
+            assert_eq!(err,format!("fn {writer}, source byte {}: unexpected self output name",
+                fs[writer].code[10].pos),"{to}");
+            assert_eq!(vm.stats.parse_edits,edit.as_slice(),"{to}");
+            assert_eq!(vm.bytes(target.value).unwrap(),expected,"{to}");
+            if edit == Some(Other) {
+                assert_eq!(vm.files["program.rs"],if watch_prefix { prefix } else { source },"{to}");
+            }
+            let checked = crate::check_compiler_entry(text.as_bytes());
+            if edit.is_none() { checked.unwrap(); }
+            else if checked.is_ok() { accepted.push(to); }
+        }
+        assert!(accepted.is_empty(),"unchecked nested writes {accepted:?}");
+    }
+
+    #[test]
     fn ordered_first_return_spans_the_whole_publication_before_counting() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let ordered = front_id(&fs,"fn ordered ");

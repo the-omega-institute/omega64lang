@@ -3284,6 +3284,397 @@ pub proof fn record_buffer_step(
 }
 }
 
+// A marked slot may supply a write destination. It must hold either
+// a fixed output, a fresh buffer or a handle passed under this contract.
+#[derive(Clone,Copy)]
+pub struct RenderMask {
+    slots: [bool;64],
+    returns: bool,
+    ok: bool,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn writable_push(m:Seq<RenderMask>,id:usize,k:Kind) -> bool {
+    match k {
+        Kind::Text { .. } | Kind::Op(12) => true,
+        Kind::Local(Local::Push(v)) => v <= 5,
+        Kind::Local(Local::Get(i)) => m[id as int].slots@[i as int],
+        Kind::Call(c) => m[c as int].returns,
+        _ => false,
+    }
+}
+
+// Stack positions are relative to this frame. Branches always arrive
+// with an empty stack. Calls preserve words below their arguments.
+spec fn writable_at(fs:Seq<Function>,m:Seq<RenderMask>,id:usize,pc:int,j:int) -> bool
+    decreases pc,
+{
+    if pc <= 0 { false } else {
+        let f = fs[id as int];
+        let ins = f.code@[pc-1];
+        match effect(ins.kind,id as int,f.slots,fs,PRIMITIVES@) {
+            Some((take,give)) => if j < ins.depth-take { writable_at(fs,m,id,pc-1,j) }
+                else { j == ins.depth-take && give == 1 && writable_push(m,id,ins.kind) },
+            None => false,
+        }
+    }
+}
+
+spec fn writable_row(fs:Seq<Function>,m:Seq<RenderMask>,id:usize,pc:int) -> bool {
+    let ins = fs[id as int].code@[pc];
+    let d = ins.depth as int;
+    match ins.kind {
+        Kind::Op(15) => writable_at(fs,m,id,pc,d-3),
+        Kind::Op(16 | 17 | 18 | 21) => writable_at(fs,m,id,pc,d-2),
+        Kind::Local(Local::Set(i)) => m[id as int].slots@[i as int] ==> writable_at(fs,m,id,pc,d-1),
+        Kind::Return | Kind::Finish => m[id as int].returns ==> writable_at(fs,m,id,pc,d-1),
+        Kind::Call(c) => c < id && m[c as int].ok && (forall |i:int| 0 <= i < fs[c as int].args
+            && (#[trigger] m[c as int].slots@[i]) ==> writable_at(fs,m,id,pc,d-fs[c as int].args+i)),
+        _ => true,
+    }
+}
+
+pub closed spec fn render_masks(fs:Seq<Function>,m:Seq<RenderMask>,render:usize) -> bool {
+    &&& render < fs.len() && render < m.len() && m[render as int].ok
+    &&& forall |i:int| 0 <= i <= render ==> (#[trigger] fs[i].code@).len() <= usize::MAX
+    &&& !m[render as int].slots@[0] && !m[render as int].slots@[1] && !m[render as int].slots@[2]
+    &&& forall |id:usize,pc:int| id <= render && m[id as int].ok && 0 <= pc < fs[id as int].code@.len()
+        ==> #[trigger] writable_row(fs,m,id,pc)
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// From entry to the first return of render we can protect the entire
+// interval [min(source, prefix), heap length at entry), including the name prefix.
+struct RenderScope {
+    fs: Seq<Function>,
+    masks: Seq<RenderMask>,
+    root: usize,
+    lo: u64,
+    hi: nat,
+    depth: nat,
+}
+
+impl RenderScope {
+    spec fn checked(self) -> bool {
+        &&& valid_program(self.fs,PRIMITIVES@) && render_masks(self.fs,self.masks,self.root)
+        &&& self.lo > 5
+    }
+
+    spec fn frame(self,a:RowFrame) -> bool {
+        let f = self.fs[a.id as int];
+        let pc = a.vm.frame.pc as int;
+        let base = a.vm.frame.base as int;
+        &&& a.id <= self.root && self.masks[a.id as int].ok
+        &&& pc < f.code@.len() && a.slots.len() == f.slots
+        &&& a.vm.stack.len() == base+f.code@[pc].depth
+        &&& forall |i:int| 0 <= i < a.slots.len() && self.masks[a.id as int].slots@[i]
+            ==> other(#[trigger] a.slots[i],self.lo,self.hi)
+        &&& forall |j:int| 0 <= j < f.code@[pc].depth && #[trigger] writable_at(self.fs,self.masks,a.id,pc,j)
+            ==> other(a.vm.stack[base+j],self.lo,self.hi)
+    }
+
+    // A suspended caller has transferred exactly the declared argument
+    // suffix. The callee must preserve every lower word until it returns.
+    spec fn saved(self,a:RowFrame,parents:Seq<RowFrame>) -> bool
+        decreases parents.len(),
+    {
+        if parents.len() <= self.depth {
+            parents.len() == self.depth && a.id == self.root
+        } else {
+            let p = parents.last();
+            let base = a.vm.frame.base;
+            &&& self.frame(p) && p.kind(self.fs) == Kind::Call(a.id)
+            &&& base + self.fs[a.id as int].args == p.vm.stack.len()
+            &&& p.vm.frame.base <= base && a.vm.frame.depth == p.vm.frame.depth+1
+            &&& a.vm.fuel <= p.vm.fuel && frame_prefix(p.vm.stack,a.vm.stack,base as nat)
+            &&& self.saved(p,parents.drop_last())
+        }
+    }
+
+    spec fn live(self,p:RowPoint) -> bool {
+        self.frame(p.active) && self.saved(p.active,p.callers)
+    }
+
+    proof fn helper_depth(self,a:RowFrame)
+        requires self.checked(), self.frame(a),
+        ensures arrived(self.fs,PRIMITIVES@,a.id as int,point(a.vm)),
+            writable_row(self.fs,self.masks,a.id,a.vm.frame.pc as int),
+            self.fs[a.id as int].code@.len() <= usize::MAX,
+    {
+        let id = a.id as int;
+        assert(crate::procedure::valid_function(self.fs,PRIMITIVES@,id));
+        assert(crate::procedure::valid_row(self.fs,PRIMITIVES@,id,a.vm.frame.pc as int));
+        match a.kind(self.fs) { Kind::Return | Kind::Finish => {}, _ => {} }
+    }
+
+    proof fn helper_destination(self,a:RowFrame)
+        requires self.checked(), self.frame(a),
+        ensures outside_fields(a.kind(self.fs),a.vm.stack,a.vm.frame.base,self.lo,self.hi),
+    {
+        self.helper_depth(a);
+        let pc = a.vm.frame.pc as int;
+        let d = self.fs[a.id as int].code@[pc].depth as int;
+        match a.kind(self.fs) {
+            Kind::Op(15) => { assert(writable_at(self.fs,self.masks,a.id,pc,d-3)); }
+            Kind::Op(16 | 17 | 18 | 21) => { assert(writable_at(self.fs,self.masks,a.id,pc,d-2)); }
+            _ => {}
+        }
+    }
+
+    proof fn helper_entry(self,a:RowFrame)
+        requires self.checked(), a.id <= self.root, self.masks[a.id as int].ok,
+            a.vm.frame.pc == 0, a.vm.stack.len() == a.vm.frame.base,
+            a.slots.len() == self.fs[a.id as int].slots,
+            forall |i:int| 0 <= i < a.slots.len() && self.masks[a.id as int].slots@[i]
+                ==> other(#[trigger] a.slots[i],self.lo,self.hi),
+        ensures self.frame(a),
+    {
+        assert(crate::procedure::valid_function(self.fs,PRIMITIVES@,a.id as int));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn helper_call(self,a:RowPoint,b:RowPoint)
+        requires self.checked(), self.live(a), a.call(self.fs,b),
+        ensures self.live(b),
+    {
+        let p = a.active;
+        let c = b.active;
+        let base = c.vm.frame.base as int;
+        let args = self.fs[c.id as int].args as int;
+        self.helper_depth(p);
+        assert(p.kind(self.fs) == Kind::Call(c.id));
+        assert forall |i:int| 0 <= i < c.slots.len() && self.masks[c.id as int].slots@[i]
+            implies other(#[trigger] c.slots[i],self.lo,self.hi) by {
+            if i < args {
+                assert(c.slots[i] == p.vm.stack[base+i]);
+                assert(writable_at(self.fs,self.masks,p.id,p.vm.frame.pc as int,base-p.vm.frame.base+i));
+            }
+        }
+        self.helper_entry(c);
+        assert(ext_equal(c.vm.stack.take(base),c.vm.stack));
+        assert(ext_equal(b.callers.drop_last(),a.callers));
+        assert(b.callers.last() == p);
+        assert(b.callers.len() > self.depth) by {
+            if a.callers.len() <= self.depth { assert(a.callers.len() == self.depth); }
+        }
+        assert(self.saved(c,b.callers));
+    }
+}
+}
+
+// Infer the slots used as destinations, processing callees first. Only a
+// direct load carries a slot number. A fresh buffer needs no caller slot.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires id < fs.len(),
+))]
+fn check_render_helper_slots(fs:&[Function], prior:&[RenderMask], id:usize) -> RenderMask {
+    let f = &fs[id];
+    let mut slots = [false;64];
+    let mut source = [64usize;VALUE_LIMIT];
+    let mut pc = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant id < fs.len(), pc <= f.code.len(),
+        decreases f.code.len()-pc,
+    ))]
+    while pc < f.code.len() {
+        let ins = f.code[pc];
+        let Some((take,give)) = crate::procedure::stack_effect(ins.kind,id,f.slots,fs,
+            &crate::procedure::PRIMITIVES) else { break; };
+        if take > ins.depth || ins.depth > source.len() { break; }
+        let base = ins.depth-take;
+        match ins.kind {
+            Kind::Op(15 | 16 | 17 | 18 | 21) => {
+                if base < source.len() && source[base] < 64 { slots[source[base]] = true; }
+            }
+            Kind::Call(c) => {
+                if c >= prior.len() || take > 64 { break; }
+                let mut i = 0;
+                #[cfg_attr(verus_keep_ghost, verus_spec(
+                    invariant i <= take <= 64, c < prior.len(), base+take <= source.len(),
+                    decreases take-i,
+                ))]
+                while i < take {
+                    let s = source[base+i];
+                    if prior[c].slots[i] && s < 64 { slots[s] = true; }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        if give == 1 && base < source.len() {
+            source[base] = match ins.kind { Kind::Local(Local::Get(i)) => i, _ => 64 };
+        }
+        pc += 1;
+    }
+    let returns = f.code.len()==2 && matches!(f.code[0].kind,Kind::Text { .. });
+    RenderMask { slots, returns, ok:false }
+}
+
+// Only render and its transitive callees need to satisfy the contract.
+// Check all call sites in them, including either branch of a conditional.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires render < fs.len(),
+))]
+fn check_render_helper_calls(fs:&[Function], render:usize) -> Vec<RenderMask> {
+    let mut m = Vec::new();
+    let mut id = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant render < fs.len(), id <= render+1,
+        decreases render+1-id,
+    ))]
+    while id <= render {
+        let mut mask = check_render_helper_slots(fs,&m,id);
+        mask.ok = id==render;
+        m.push(mask);
+        id += 1;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant id <= fs.len(),
+        decreases id,
+    ))]
+    while id > 0 {
+        id -= 1;
+        if id < m.len() && m[id].ok {
+            let f = &fs[id];
+            let mut pc = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant pc <= f.code.len(),
+                decreases f.code.len()-pc,
+            ))]
+            while pc < f.code.len() {
+                if let Kind::Call(c) = f.code[pc].kind {
+                    if c < m.len() { m[c].ok = true; }
+                }
+                pc += 1;
+            }
+        }
+    }
+    m
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires id < m.len(),
+    ensures ok ==> writable_push(m@,id,k),
+))]
+fn check_render_helper_push(m:&[RenderMask], id:usize, k:Kind) -> bool {
+    match k {
+        Kind::Text { .. } | Kind::Op(12) => true,
+        Kind::Local(Local::Push(v)) => v <= 5,
+        Kind::Local(Local::Get(i)) => i < 64 && m[id].slots[i],
+        Kind::Call(c) => c < m.len() && m[c].returns,
+        _ => false,
+    }
+}
+
+// Validate the inferred mask independently. A mark on the stack tracks
+// the precise producer of that word, even across nested invocations.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires id < fs.len(), id < m.len(),
+    ensures ok ==> forall |pc:int| 0 <= pc < fs@[id as int].code@.len()
+        ==> #[trigger] writable_row(fs@,m@,id,pc),
+))]
+fn check_render_helper_rows(fs:&[Function], m:&[RenderMask], id:usize) -> bool {
+    let f = &fs[id];
+    let mut safe = [false;VALUE_LIMIT];
+    let mut height = 0;
+    let mut pc = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            id < fs.len(), id < m.len(), f == &fs@[id as int], pc <= f.code.len(),
+            height <= safe.len(),
+            forall |i:int| 0 <= i < height && (#[trigger] safe@[i])
+                ==> writable_at(fs@,m@,id,pc as int,i),
+            forall |p:int| 0 <= p < pc ==> #[trigger] writable_row(fs@,m@,id,p),
+        decreases f.code.len()-pc,
+    ))]
+    while pc < f.code.len() {
+        let ins = f.code[pc];
+        let d = ins.depth;
+        let Some((take,give)) = crate::procedure::stack_effect(ins.kind,id,f.slots,fs,
+            &crate::procedure::PRIMITIVES) else { return false; };
+        if d > height || take > d || give > 1 { return false; }
+        let base = d-take;
+        match ins.kind {
+            Kind::Op(15) => if d < 3 || !safe[d-3] { return false; },
+            Kind::Op(16 | 17 | 18 | 21) => if d < 2 || !safe[d-2] { return false; },
+            Kind::Local(Local::Set(i)) => {
+                if i >= 64 || (m[id].slots[i] && (d == 0 || !safe[d-1])) { return false; }
+            }
+            Kind::Return | Kind::Finish => {
+                if m[id].returns && (d == 0 || !safe[d-1]) { return false; }
+            }
+            Kind::Call(c) => {
+                if c >= id || !m[c].ok || take > 64 { return false; }
+                let mut i = 0;
+                #[cfg_attr(verus_keep_ghost, verus_spec(
+                    invariant i <= take <= 64, c < id < m.len(), base+take <= height <= safe.len(),
+                        forall |j:int| 0 <= j < height && (#[trigger] safe@[j])
+                            ==> writable_at(fs@,m@,id,pc as int,j),
+                        forall |j:int| 0 <= j < i && (#[trigger] m@[c as int].slots@[j])
+                            ==> writable_at(fs@,m@,id,pc as int,base+j),
+                    decreases take-i,
+                ))]
+                while i < take {
+                    if m[c].slots[i] && !safe[base+i] { return false; }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(writable_row(fs@,m@,id,pc as int)); }
+        if give == 1 {
+            if base >= safe.len() { return false; }
+            safe[base] = check_render_helper_push(m,id,ins.kind);
+        }
+        height = base+give;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall |i:int| 0 <= i < height && (#[trigger] safe@[i])
+                implies writable_at(fs@,m@,id,pc+1,i) by {
+                if i < base { assert(writable_at(fs@,m@,id,pc as int,i)); }
+            }
+        }
+        pc += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> exists |m:Seq<RenderMask>| #[trigger] render_masks(fs@,m,render),
+))]
+fn check_render_helpers(fs:&[Function],render:usize) -> bool {
+    if render >= fs.len() { return false; }
+    let m = check_render_helper_calls(fs,render);
+    if render >= m.len() || !m[render].ok || m[render].slots[0] || m[render].slots[1]
+        || m[render].slots[2] { return false; }
+    let mut id = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            render < fs.len(), render < m.len(), id <= render+1,
+            forall |i:int| 0 <= i < id ==> (#[trigger] fs@[i].code@).len() <= usize::MAX,
+            forall |k:usize,pc:int| k < id && m@[k as int].ok && 0 <= pc < fs@[k as int].code@.len()
+                ==> #[trigger] writable_row(fs@,m@,k,pc),
+        decreases render+1-id,
+    ))]
+    while id <= render {
+        let _ = fs[id].code.len();
+        if m[id].ok && !check_render_helper_rows(fs,&m,id) { return false; }
+        id += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(render_masks(fs@,m@,render)); }
+    true
+}
+// End of render helper checks.
 /// Only these local slots may supply a write destination. In parse_row
 /// these are rows, err and views. In layout only err is writable. The
 /// on_line helper receives its destination as its first argument.
@@ -27531,7 +27922,8 @@ impl OrderedScan {
             out.start.points.last() == self.after(self.parts.len()),
             render_rows(fs,parse,render,parent,pc), valid_program(fs,PRIMITIVES@),
             render_writes(fs,render), fs[render as int].code@.len() <= usize::MAX,
-            ordered_publication_code(fs,bytes,main,names,id,render), out.ordered_helper_writes(fs,render),
+            ordered_publication_code(fs,bytes,main,names,id,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
         ensures out.ordered_write_range(fs), self.complete(s,start,r,list), out.reads.len() == self.parts.len(),
             out.exit.active.slots[10].value == self.parts.len(),
             forall |i:int| 0 <= i < self.parts.len() ==> {
@@ -27559,6 +27951,8 @@ impl OrderedScan {
             assert(stack[stack.len()-4].value == self.at(i).heaps.last().words().len());
             crate::buffer_rules::replay_limits();
         }
+        self.ordered_runtime_separate(fs,bytes,main,names,id,render,s,start,dict,r,list,out,parse,parent,pc);
+        out.scope_parts(fs,bytes,main,names,id,render);
         out.ordered_render_range(fs,bytes,main,names,id,render);
         assert forall |i:int| 0 <= i < self.parts.len() implies {
             let v = #[trigger] out.reads[i];
@@ -28053,6 +28447,7 @@ fn check_render_writes(c:&[crate::procedure::Instruction]) -> bool {
 /// row handle, its transfer to sel_column_proofs and all direct writes.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> render_rows(fs@,parse,render,parent,pc as int),
+        ok ==> exists |m:Seq<RenderMask>| #[trigger] render_masks(fs@,m,render),
         ok ==> render_writes(fs@,render),
 ))]
 pub fn check_render_rows(fs:&[Function],parse:usize,render:usize,parent:usize,pc:usize) -> bool {
@@ -28078,6 +28473,7 @@ pub fn check_render_rows(fs:&[Function],parse:usize,render:usize,parent:usize,pc
         && matches!(c[pc-1].kind,Kind::Local(Get(2)))
         && matches!(call,Kind::Call(id) if id == parent)
         && check_render_writes(c)
+        && check_render_helpers(fs,render)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> cursor_code(fs@,parent,pc as int)))]
@@ -28423,12 +28819,39 @@ impl RowTrace {
         }
     }
 
+    // After resuming at PC266, the only other suspension of ordered
+    // is at PC270. It must not be attributed to the render call.
+    #[verifier::spinoff_prover]
+    proof fn scope_suffix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.kept_path(fs,bytes,t,t as nat+1), i >= 2, i+22 == self.ready.len(),
+            self.points[0].active.vm.frame.pc == 265,
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            self.points[i+5].callers == self.points[i+4].callers.push(self.points[i+4].active),
+            self.points[i+4].active.vm.frame.pc == 270,
+            self.points[i+5].active.vm.frame.pc == 0, self.points[i+5].active.slots.len() == 4,
+            publish_code(fs,self.points[i+5].active.id),
+            self.points[i+21].callers.len() == self.points[0].callers.len(),
+            forall |j:int| i <= j <= i+4 ==> (#[trigger] self.points[j]).callers.len()
+                == self.points[0].callers.len(),
+        ensures forall |j:int| i <= j < self.ready.len() ==> !(#[trigger] self.publish_waiting(j)),
+    {
+        let p = self.points;
+        self.table_prefix(fs,bytes,t,t as nat+1,(i+5) as nat);
+        assert forall |j:int| i <= j < self.ready.len() implies !(#[trigger] self.publish_waiting(j)) by {
+            if i+5 <= j < i+21 {
+                self.publish_pc(fs,bytes,t,i+5,j-(i+5));
+                assert(p[j].callers[p[0].callers.len() as int] == p[i+4].active);
+            }
+        }
+    }
+
     // The position of the return is derived from the observed endpoint,
     // not supplied by the caller or by the write-destination checks.
     spec fn publish_returned(self) -> bool {
         let r = self.ready.len()-22;
         &&& r >= 2 && self.points[r].callers.len() == self.points[0].callers.len()
         &&& forall |j:int| 0 < j < r ==> #[trigger] self.publish_waiting(j)
+        &&& forall |j:int| r <= j < self.ready.len() ==> !(#[trigger] self.publish_waiting(j))
         &&& self.points[r].active.id == self.points[0].active.id
         &&& self.points[r].active.slots == self.points[0].active.slots
         &&& self.points[r].active.vm.frame.pc == 266
@@ -28623,6 +29046,10 @@ impl RowTrace {
         self.publish_finish(fs,bytes,t,r+5);
         self.publish_next(fs,bytes,t,r+21);
         self.publish_counter(fs,bytes,t,r+22);
+        assert forall |j:int| r <= j <= r+4 implies (#[trigger] p[j]).callers.len() == p[0].callers.len() by {
+            if j == r || j == r+1 || j == r+2 || j == r+3 {}
+        }
+        self.scope_suffix(fs,bytes,t,r);
     }
 
     #[verifier::spinoff_prover]
@@ -28828,7 +29255,7 @@ impl RowTrace {
 }
 
 impl RowTrace {
-    // The caller supplies only destinations of nested helper writes
+    // The execution proof constrains destinations of nested writes
     // while the original ordered call is suspended. The independently
     // allocated name prefix also needs protection.
     spec fn publish_helpers(self,fs:Seq<Function>,render:usize,src:u64,end:nat) -> bool {
@@ -28985,7 +29412,7 @@ impl RowTrace {
 }
 
 impl OrderedParts {
-    // Only nested helper destinations are external. The outer return
+    // Nested destinations follow from the checked argument flow. The outer return
     // and subsequent publication follow from the visited instruction path.
     pub closed spec fn ordered_helper_writes(self,fs:Seq<Function>,render:usize) -> bool {
         let end = self.at(0).heaps.last().words().len();
@@ -50682,3 +51109,473 @@ impl TableBranch {
 }
 }
 } // field_scan
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl OrderedScan {
+    // The ordered procedure never assigns its third argument. PC251
+    // closes the conditional at PC249. That branch targets PC252,
+    // so its preceding delimiter cannot be an assignment.
+    #[verifier::spinoff_prover]
+    proof fn ordered_runtime_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,p:int)
+        requires ordered_publication_code(fs,bytes,main,names,id,render),
+            valid_program(fs,PRIMITIVES@), 0 <= p < fs[id as int].code@.len(),
+        ensures fs[id as int].code@[p].kind != Kind::Local(Local::Set(2)),
+    {
+        let c = fs[id as int].code@;
+        if p < 38 {
+            if p != 36 { assert(c[p].kind == ORDERED_INITIAL@[p]); }
+        } else if p < 49 {
+        } else if p < 112 {
+            if p != 76 && p != 82 && p != 103 { assert(c[p].kind == ORDERED_HEAD@[p-49]); }
+        } else if p < 119 {
+        } else if p < 125 { assert(c[p].kind == ORDERED_TEST@[p-119]);
+        } else if p < 148 {
+            if p != 129 { assert(c[p].kind == ORDERED_APPLY@[p-125]); }
+        } else if p < 156 {
+        } else if p < 196 { assert(c[p].kind == ORDERED_RESUME@[p-156]);
+        } else if p < 228 { assert(c[p].kind == INDEX_FIELDS@[p-196]);
+        } else if p == 251 {
+            render_successor(fs,id,249,false);
+            assert(!render_boundary(c,252));
+        } else if p < 251 {
+        } else if p < 266 {
+        } else if p < 272 {
+        } else if p < 277 {
+        }
+    }
+}
+
+impl RowTrace {
+    // The existing counter lifetime identifies the ordered frame even
+    // during nested calls. Transfer that lifetime to the runtime slot.
+    #[verifier::spinoff_prover]
+    proof fn ordered_runtime_saved(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,t:u64)
+        requires ordered_publication_code(fs,bytes,main,names,id,render),
+            valid_program(fs,PRIMITIVES@), self.kept_path(fs,bytes,t,t as nat+1),
+            self.live_slot(fs,0,self.ready.len() as int,self.points[0].callers.len(),10),
+            self.points[0].active.id == id, self.points[0].active.slots.len() == 24,
+            self.points.last().callers.len() == self.points[0].callers.len(),
+        ensures self.points.last().active.id == id, self.points.last().active.slots.len() == 24,
+            self.points.last().active.slots[2] == self.points[0].active.slots[2],
+    {
+        let d = self.points[0].callers.len();
+        let n = self.ready.len() as int;
+        assert forall |i:int| 0 <= i < n implies {
+            let a = #[trigger] self.points[i];
+            &&& d <= a.callers.len()
+            &&& a.callers.len() == d ==> {
+                &&& match a.active.kind(fs) {
+                    Kind::Local(Local::Set(j)) => j != 2 && j < a.active.slots.len(),
+                    _ => true,
+                }
+                &&& !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+            }
+        } by {
+            let a = self.points[i];
+            if a.callers.len() == d && a.active.kind(fs) == Kind::Local(Local::Set(2)) {
+                self.saved_slot(fs,bytes,t,0,n,d,10,i);
+                assert(self.edge(fs,bytes,i));
+                assert(a.moved(fs,bytes,self.points[i+1],self.ready[i]));
+                OrderedScan::ordered_runtime_code(fs,bytes,main,names,id,render,a.active.vm.frame.pc as int);
+            }
+        }
+        self.saved_slot(fs,bytes,t,0,n,d,2,n);
+    }
+}
+
+impl OrderedScan {
+    // main appends the runtime before parsing the initial number. The
+    // rule list and its part table are allocated after that number.
+    #[verifier::spinoff_prover]
+    proof fn ordered_runtime_first(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList)
+        requires self.from_input(fs,bytes,main,names,id,render,s,start,dict,r,list),
+        ensures self.heads[0].at[0].active.slots[2].value < self.at(0).active.slots[23].value,
+    {
+        let u = self.heads[0];
+        let a = u.at[0];
+        start.main_ordered_input(fs,bytes,main,names,id,render,dict,a,s);
+        reveal(SumPart::ordered_initial_steps);
+        u.ordered_initial_bounds(fs,bytes,id,s,r.line,r.neg);
+        u.ordered_initial_token(fs,bytes,id,s);
+        assert(u.at[38].heaps.last() == u.at[37].heaps.last());
+        u.ordered_initial_value(fs,bytes,id,s,r);
+        u.rule_list_table(fs,bytes,main,names,id,render,s,list);
+    }
+}
+
+impl OrderedParts {
+    #[verifier::spinoff_prover]
+    proof fn ordered_runtime_request(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,i:nat)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            i < self.reads.len(), self.position(id,i),
+        ensures ({
+            let q = self.reads[i as int].scan.request;
+            &&& q.active.id == id && q.active.slots.len() == 24
+            &&& q.active.slots[2] == self.at(i as int).active.slots[2]
+            &&& q.active.vm.stack.last() == q.active.slots[2]
+        }),
+    {
+        let v = self.reads[i as int];
+        let p = v.request.points;
+        assert(self.visit(fs,bytes,id,i as int));
+        assert(self.at(i as int) == v.test.points[0]);
+        v.test.ordered_index_branch(fs,bytes,main,names,id,render,p[0]);
+        v.request.ordered_part_request(fs,bytes,main,names,id,render,v.scan);
+        v.request.ordered_part_prefix(fs,bytes,main,names,id,render,v.scan);
+        assert(p[7].active.vm.frame.pc == 259);
+        assert(p[8].active.vm.frame.pc == 260);
+        assert(p[9].active.slots == p[5].active.slots.update(14,p[8].active.vm.stack.last()));
+        assert(p[13].active.slots == p[9].active.slots);
+        assert(p[13].active.slots[2] == p[0].active.slots[2]);
+        assert(v.scan.request.active.vm.stack.last() == p[0].active.slots[2]);
+    }
+}
+
+impl OrderedParts {
+    // Each completed iteration updates the segment index, leaving
+    // the value passed to render unchanged for the next iteration.
+    #[verifier::spinoff_prover]
+    proof fn ordered_runtime_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,k:nat)
+        requires ordered_publication_code(fs,bytes,main,names,id,render),
+            valid_program(fs,PRIMITIVES@), self.observed(fs,bytes,id), self.position(id,0),
+            k <= self.reads.len(),
+        ensures self.at(k as int).active.slots[2] == self.at(0).active.slots[2],
+        decreases k,
+    {
+        if k > 0 {
+            let i = (k-1) as nat;
+            self.ordered_runtime_prefix(fs,bytes,main,names,id,render,i);
+            self.ordered_index_prefix(fs,bytes,main,names,id,render,i);
+            self.ordered_runtime_request(fs,bytes,main,names,id,render,i);
+            let v = self.reads[i as int];
+            let a = v.body.points[0];
+            let b = v.body.points.last();
+            let d = a.callers.len();
+            let n = v.body.ready.len() as int;
+            assert(self.visit(fs,bytes,id,i as int));
+            v.body.ordered_runtime_saved(fs,bytes,main,names,id,render,self.table());
+            v.body.saved_slot(fs,bytes,self.table(),0,n,d,10,n);
+            crate::buffer_rules::replay_limits();
+            self.ordered_index_next(fs,bytes,main,names,id,render,i);
+            v.test.ordered_index_branch(fs,bytes,main,names,id,render,v.request.points[0]);
+            v.request.ordered_part_request(fs,bytes,main,names,id,render,v.scan);
+            assert(b.active.slots[10].value == i);
+            v.back.increment(fs,id,244,272,10,u64::MAX,b,self.at(k as int));
+        }
+    }
+}
+
+impl OrderedScan {
+    #[verifier::spinoff_prover]
+    proof fn ordered_runtime_separate(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize,s:Seq<u8>,start:RowTrace,dict:RowTrace,r:InitialState,list:RuleList,
+        out:OrderedParts,parse:usize,parent:usize,pc:int)
+        requires self.from_input(fs,bytes,main,names,id,render,s,start,dict,r,list),
+            out.observed(fs,bytes,id), out.start.points[0] == self.heads[0].at[0],
+            out.start.points.last() == self.after(self.parts.len()),
+            render_rows(fs,parse,render,parent,pc), valid_program(fs,PRIMITIVES@),
+            render_writes(fs,render), fs[render as int].code@.len() <= usize::MAX,
+            ordered_publication_code(fs,bytes,main,names,id,render),
+        ensures forall |i:int| 0 <= i < out.reads.len() ==> {
+            let v = #[trigger] out.reads[i];
+            let s = v.scan.request.active.vm.stack;
+            &&& s.len() >= 4
+            &&& s.last().value < s[s.len()-4].value
+            &&& s.last().value < v.scan.request.active.slots[21].value
+        },
+    {
+        self.ordered_chain_render(fs,bytes,main,names,id,render,s,start,dict,r,list,out);
+        self.ordered_runtime_first(fs,bytes,main,names,id,render,s,start,dict,r,list);
+        start.main_ordered_input(fs,bytes,main,names,id,render,dict,out.start.points[0],s);
+        out.start.ordered_runtime_saved(fs,bytes,main,names,id,render,0);
+        out.ordered_index_start(fs,bytes,main,names,id,render,start,dict,s);
+        assert forall |i:int| 0 <= i < out.reads.len() implies {
+            let v = #[trigger] out.reads[i];
+            let s = v.scan.request.active.vm.stack;
+            &&& s.len() >= 4
+            &&& s.last().value < s[s.len()-4].value
+            &&& s.last().value < v.scan.request.active.slots[21].value
+        } by {
+            assert(self.entry(i));
+            out.ordered_runtime_prefix(fs,bytes,main,names,id,render,i as nat);
+            out.ordered_index_prefix(fs,bytes,main,names,id,render,i as nat);
+            out.ordered_runtime_request(fs,bytes,main,names,id,render,i as nat);
+            out.ordered_unread_request(fs,bytes,main,names,id,render,i as nat);
+        }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl RenderScope {
+    // A completed call and an ordinary instruction preserve the stack
+    // below their operands. A marked result comes from the actual producer.
+    #[verifier::spinoff_prover]
+    proof fn helper_advance(self,p:RowFrame,b:RowPoint,take:usize,give:usize)
+        requires self.checked(), self.frame(p), self.saved(p,b.callers),
+            p.id == b.active.id, p.vm.frame.base == b.active.vm.frame.base,
+            p.vm.frame.depth == b.active.vm.frame.depth, b.active.vm.fuel <= p.vm.fuel,
+            p.vm.frame.base <= b.active.vm.stack.len(),
+            transition(self.fs,PRIMITIVES@,p.id as int,point(p.vm),point(b.active.vm)),
+            effect(p.kind(self.fs),p.id as int,p.slots.len() as usize,self.fs,PRIMITIVES@)
+                == Some((take,give)),
+            frame_prefix(p.vm.stack,b.active.vm.stack,(p.vm.stack.len()-take) as nat),
+            match p.kind(self.fs) {
+                Kind::Local(op) => b.active.slots == crate::control::local_slots(op,p.vm.stack,p.slots),
+                _ => b.active.slots == p.slots,
+            },
+            give == 1 && writable_push(self.masks,p.id,p.kind(self.fs))
+                ==> other(b.active.vm.stack.last(),self.lo,self.hi),
+        ensures self.live(b),
+    {
+        let q = b.active;
+        let id = p.id as int;
+        let pc = p.vm.frame.pc as int;
+        let base = p.vm.frame.base as int;
+        let code = self.fs[id].code@;
+        let d = code[pc].depth as int;
+        let n = p.vm.stack.len()-take;
+        let k = p.kind(self.fs);
+        self.helper_depth(p);
+        crate::procedure::next_depth(self.fs,PRIMITIVES@,id,p.vm.frame.pc,point(p.vm).truth,take,give);
+        shorter_prefix(p.vm.stack,q.vm.stack,n as nat,base as nat);
+        assert(self.saved(q,b.callers));
+        assert forall |i:int| 0 <= i < q.slots.len() && self.masks[id].slots@[i]
+            implies other(#[trigger] q.slots[i],self.lo,self.hi) by {
+            if k == Kind::Local(Local::Set(i as usize)) {
+                assert(writable_at(self.fs,self.masks,p.id,pc,d-1));
+                assert(q.slots[i] == p.vm.stack.last());
+            } else {
+                assert(q.slots[i] == p.slots[i]);
+            }
+        }
+        if q.vm.stack.len() > base {
+            match k {
+                Kind::If(_) | Kind::Loop | Kind::Else(_) | Kind::Break(_) | Kind::End(_)
+                    | Kind::Return | Kind::Finish => { assert(false); }
+                _ => {}
+            }
+            assert(q.vm.frame.pc == pc+1);
+            assert forall |j:int| 0 <= j < code[pc+1].depth
+                && #[trigger] writable_at(self.fs,self.masks,p.id,pc+1,j)
+                implies other(q.vm.stack[base+j],self.lo,self.hi) by {
+                if j < d-take {
+                    assert(p.vm.stack.take(n)[base+j] == p.vm.stack[base+j]);
+                    assert(q.vm.stack.take(n)[base+j] == q.vm.stack[base+j]);
+                    assert(writable_at(self.fs,self.masks,p.id,pc,j));
+                } else {
+                    assert(writable_push(self.masks,p.id,k));
+                    assert(q.vm.stack[base+j] == q.vm.stack.last());
+                }
+            }
+        }
+        assert(self.frame(q));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn helper_move(self,a:RowPoint,b:RowPoint,bytes:Seq<u8>,ready:ReplayState)
+        requires self.checked(), self.live(a), a.moved(self.fs,bytes,b,ready),
+            a.heaps.len() > 0, a.heaps.last().valid(), self.hi <= a.heaps.last().words().len(),
+        ensures self.live(b),
+    {
+        let p = a.active;
+        let q = b.active;
+        let k = p.kind(self.fs);
+        let id = p.id as int;
+        let pre = p.vm.stack;
+        let post = q.vm.stack;
+        self.helper_depth(p);
+        dispatch_step::<()>(self.fs,PRIMITIVES@,id,p.vm,ready,q.vm,Ok(ReplayProgress::Moved));
+        let (take,give) = effect(k,id,self.fs[id].slots,self.fs,PRIMITIVES@).unwrap();
+        let n = pre.len()-take;
+        if buffer_kind(k) {
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let r = choose |r| #[trigger] buffer_completion(k,bytes,&h,&z,pre,
+                ready.stack,p.vm.fuel,ready.fuel,r,Ok(()));
+            assert(crate::procedure::data_cost(k,PRIMITIVES@).unwrap().0 == take);
+            assert(post == ready.stack);
+            assert(ext_equal(post.take(n),pre.take(n)));
+            if matches!(k,Kind::Text { .. } | Kind::Op(12)) {
+                Writers::fresh(k,bytes,&h,&z,p.vm.frame.base,pre,ready.stack,p.vm.fuel,ready.fuel);
+            }
+        } else {
+            match k {
+                Kind::Local(op) => {
+                    assert(post == ready.stack);
+                    match op {
+                        Local::Get(i) => { assert(post.last() == p.slots[i as int]); }
+                        Local::Push(v) => { assert(post.last().value == v); }
+                        Local::Set(_) => {}
+                    }
+                }
+                Kind::Op(_) => { assert(post == ready.stack); }
+                Kind::If(_) => { assert(post == pre.drop_last()); }
+                _ => { assert(post == pre); }
+            }
+            assert(ext_equal(post.take(n),pre.take(n)));
+        }
+        self.helper_advance(p,b,take,give);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn helper_resume(self,a:RowPoint,b:RowPoint)
+        requires self.checked(), self.live(a), a.resume(self.fs,b), a.callers.len() > self.depth,
+        ensures self.live(b),
+    {
+        let c = a.active;
+        let p = a.callers.last();
+        let q = b.active;
+        self.helper_depth(c);
+        dispatch_step::<()>(self.fs,PRIMITIVES@,c.id as int,c.vm,c.vm,c.vm,Ok(ReplayProgress::Returned));
+        assert(self.frame(p));
+        self.helper_depth(p);
+        let ready = ReplayState { frame:p.vm.frame, ..c.vm };
+        assert(p.kind(self.fs) == Kind::Call(c.id));
+        assert(crate::procedure::prepared(self.fs,PRIMITIVES@,p.id as int,p.vm,ready));
+        dispatch_step::<()>(self.fs,PRIMITIVES@,p.id as int,p.vm,ready,q.vm,Ok(ReplayProgress::Moved));
+        assert(q.vm.stack == c.vm.stack);
+        if self.masks[c.id as int].returns {
+            assert(writable_at(self.fs,self.masks,c.id,c.vm.frame.pc as int,0));
+            assert(other(c.vm.stack.last(),self.lo,self.hi));
+        }
+        self.helper_advance(p,b,self.fs[c.id as int].args,1);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl RenderScope {
+    // Root arguments are source, filename prefix, names and runtime.
+    // Only the last one may supply a destination. Other locals start at 0.
+    #[verifier::spinoff_prover]
+    proof fn scope_root(self,q:RowPoint,p:RowPoint)
+        requires self.checked(), q.call(self.fs,p), q.active.kind(self.fs) == Kind::Call(self.root),
+            self.fs[self.root as int].args == 4, q.active.vm.stack.last().value < self.lo,
+            self.depth == q.callers.len()+1,
+        ensures self.live(p),
+    {
+        let a = p.active;
+        let base = a.vm.frame.base as int;
+        assert(a.id == self.root);
+        assert forall |i:int| 0 <= i < a.slots.len() && self.masks[a.id as int].slots@[i]
+            implies other(#[trigger] a.slots[i],self.lo,self.hi) by {
+            if i < 4 {
+                assert(i == 3);
+                assert(a.slots[i] == q.active.vm.stack[base+i]);
+            }
+        }
+        self.helper_entry(a);
+        assert(self.saved(a,p.callers));
+    }
+}
+
+impl RowTrace {
+    // The heap can grow while rendering. Values returned by allocations
+    // start at or above the same cut, including in nested calls.
+    #[verifier::spinoff_prover]
+    proof fn scope_prefix(self,s:RenderScope,bytes:Seq<u8>,t:u64,j:int)
+        requires s.checked(), self.kept_path(s.fs,bytes,t,t as nat+1), self.publish_returned(),
+            s.depth == self.points[0].callers.len()+1, s.live(self.points[1]),
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            s.hi == self.points[0].heaps.last().words().len(), 0 < j < self.ready.len()-22,
+        ensures s.live(self.points[j]),
+        decreases j,
+    {
+        if j > 1 {
+            self.scope_prefix(s,bytes,t,j-1);
+            let a = self.points[j-1];
+            let b = self.points[j];
+            assert(self.edge(s.fs,bytes,j-1));
+            if a.call(s.fs,b) {
+                s.helper_call(a,b);
+            } else if a.resume(s.fs,b) {
+                assert(self.publish_waiting(j));
+                s.helper_resume(a,b);
+            } else {
+                self.table_prefix(s.fs,bytes,t,t as nat+1,(j-1) as nat);
+                s.helper_move(a,b,bytes,self.ready[j-1]);
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn scope_writes(self,fs:Seq<Function>,m:Seq<RenderMask>,bytes:Seq<u8>,render:usize,
+        t:u64,src:u64,end:nat)
+        requires self.render_path(fs,bytes,render,t), render_masks(fs,m,render),
+            self.publish_returned(), self.points[0].active.kind(fs) == Kind::Call(render),
+            ({
+                let q = self.points[0];
+                let n = q.active.slots[21].value;
+                &&& q.heaps.len() > 0 && q.heaps.last().valid()
+                &&& 5 < src < end <= q.heaps.last().words().len()
+                &&& 5 < n < q.heaps.last().words().len()
+                &&& q.active.vm.stack.last().value < src && q.active.vm.stack.last().value < n
+            }),
+        ensures self.publish_helpers(fs,render,src,end),
+    {
+        let q = self.points[0];
+        let n = q.active.slots[21].value;
+        let s = RenderScope { fs, masks:m, root:render, lo:if src < n { src } else { n },
+            hi:q.heaps.last().words().len(), depth:q.callers.len()+1 };
+        assert(self.edge(fs,bytes,0));
+        assert(q.call(fs,self.points[1]));
+        s.scope_root(q,self.points[1]);
+        assert forall |j:int| 0 < j < self.ready.len() implies {
+            let a = (#[trigger] self.points[j]).active;
+            self.publish_waiting(j) && a.id != render ==> {
+                &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,src,end)
+                &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,n,n as nat+1)
+            }
+        } by {
+            if self.publish_waiting(j) {
+                assert(j < self.ready.len()-22);
+                self.scope_prefix(s,bytes,t,j);
+                s.helper_destination(self.points[j].active);
+            }
+        }
+    }
+}
+
+impl OrderedParts {
+    #[verifier::spinoff_prover]
+    proof fn scope_parts(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize)
+        requires ordered_publication_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            valid_program(fs,PRIMITIVES@), render_writes(fs,render), self.position(id,0),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            forall |i:int| 0 <= i < self.reads.len() ==> 5 < (#[trigger] self.handles()[i]) < self.at(0).heaps.last().words().len(),
+            forall |i:int| 0 <= i < self.reads.len() ==> {
+                let v = #[trigger] self.reads[i];
+                let s = v.scan.request.active.vm.stack;
+                &&& s.len() >= 4
+                &&& s.last().value < s[s.len()-4].value
+                &&& s.last().value < v.scan.request.active.slots[21].value
+            },
+        ensures self.ordered_helper_writes(fs,render),
+    {
+        let m = choose |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render);
+        let end = self.at(0).heaps.last().words().len();
+        assert forall |i:int| 0 <= i < self.reads.len() implies {
+            let v = #[trigger] self.reads[i];
+            let s = v.scan.request.active.vm.stack;
+            v.body.publish_helpers(fs,render,s[s.len()-4].value,end)
+        } by {
+            let v = self.reads[i];
+            assert(self.visit(fs,bytes,id,i));
+            self.ordered_render_boundary(fs,bytes,main,names,id,render,i);
+            self.ordered_index_prefix(fs,bytes,main,names,id,render,i as nat);
+            self.ordered_unread_request(fs,bytes,main,names,id,render,i as nat);
+            v.body.scope_writes(fs,m,bytes,render,self.table(),self.handles()[i],end);
+        }
+    }
+}
+}
