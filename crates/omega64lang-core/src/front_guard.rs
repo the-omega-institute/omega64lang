@@ -33708,6 +33708,7 @@ impl ClockSelect {
                 let m = l[11].value;
                 let ticks = 445+52*m+self.trial_cost()+self.guard_cost()+increment_ticks(m)+1020;
                 &&& first_sweep_full(x,y,m) ==> ticks <= 6400
+                &&& first_sweep_needs_101(x,y,m) ==> ticks <= clock_101_bound(x,y,m)
                 &&& m >= 22 ==> ticks <= 17100
             }
             &&& slot_set(self.trial_mask(),slot) == chain_seen(x,y,slot)
@@ -33813,6 +33814,10 @@ impl ColumnCall {
             &&& 1 <= l[6].value < 28 && first_sweep_full(l[0].value,l[1].value,l[6].value)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+6400
             &&& 22 <= l[6].value < 28 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+17100
+            &&& first_sweep_needs_101(l[0].value,l[1].value,l[6].value)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel
+                    + clock_101_bound(l[0].value,l[1].value,l[6].value)
+            &&& 4 <= l[6].value < 22 ==> clock_101_bound(l[0].value,l[1].value,l[6].value) <= 14488
             &&& e.words()[dst]@ == h.words()[dst]@ + text
             &&& text.len() <= 624
             &&& e.used() <= h.used()+3824 && e.active() <= h.active()+3824
@@ -33875,6 +33880,9 @@ impl ColumnCall {
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+6400
             &&& 22 <= m < 28 && q.recorded(fs,trial,neg)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+17100
+            &&& first_sweep_needs_101(x,y,m) && q.recorded(fs,trial,neg)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+clock_101_bound(x,y,m)
+            &&& 4 <= m < 22 ==> clock_101_bound(x,y,m) <= 14488
             &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> {
                 &&& board_flags(sel) == expected_clock_keys(x,y)
                 &&& e.words()[s]@ == h.words()[s]@ + cat_words(&z,l[5].value,expected_clock_keys(x,y),21)
@@ -34386,6 +34394,20 @@ pub open spec fn last_trials(a:u64,b:u64,sel:u64,short:bool) -> (u64,int,bool)
 
 pub open spec fn first_sweep_full(x:u64,y:u64,m:u64) -> bool {
     last_trials(x,y,trial_start_mask(x,y,m),m < 4).2
+}
+
+// The first pass can leave just 101 missing even before the 22-round
+// preset applies. The second pass may fill it, so use the first result.
+pub open spec fn first_sweep_needs_101(x:u64,y:u64,m:u64) -> bool {
+    4 <= m < 28 && last_trials(x,y,trial_start_mask(x,y,m),false).0 == 57088
+}
+
+pub open spec fn clock_101_bound(x:u64,y:u64,m:u64) -> int {
+    // The caller, guard, increments and 20 columns, then the two scans
+    // and the child bodies with their shared 128 units of shift credit.
+    445+52*m+30+61+1020
+        +24+trial_start_cost(x,y,m)+122*m+16+42*m
+        +219*m+29*128
 }
 
 // The last trial of a pair includes a call to div_used only below four
@@ -35098,7 +35120,7 @@ impl FinalScan {
     proof fn medium_bodies(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
         slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan,i:int,ha:u64)
         requires self.trial_path(fs,id,neg,used,slots,hard,prefix,select,scan),!self.returns,
-            22 <= select.start().active.slots[11].value < 28,0 <= i < scan.rounds.len(),
+            4 <= select.start().active.slots[11].value < 28,0 <= i < scan.rounds.len(),
             forall |j:int| 0 <= j < scan.rounds.len() ==>
                 #[trigger] scan.aligned(j,slots,hard,select.start().active.slots[11].value),
             scan.visits[i].head.active.slots[8].value == 57088,
@@ -35160,6 +35182,8 @@ impl FinalScan {
             let full = first_sweep_full(l[0].value,l[1].value,m);
             let ticks = 445+52*m+select.trial_cost()+select.guard_cost()+increment_ticks(m)+1020;
             &&& full ==> ticks <= 6400
+            &&& first_sweep_needs_101(l[0].value,l[1].value,m) ==>
+                ticks <= clock_101_bound(l[0].value,l[1].value,m)
             &&& m >= 22 ==> ticks <= 17100
         }),
     {
@@ -35171,8 +35195,9 @@ impl FinalScan {
         let m = l[11].value;
         if m < 3 { assert(select.guard_cost() <= 224); }
         else { assert(select.guard_cost() <= 30); }
-        if !self.returns && m >= 22 {
-            Self::medium_final(x,y);
+        if !self.returns && (m >= 22 || first_sweep_needs_101(x,y,m)) {
+            if m >= 22 { Self::medium_final(x,y); }
+            assert(scan.start().active.slots[8].value == 57088);
             if scan.rounds.len() > 0 {
                 assert(scan.aligned(0,slots,hard,m));
                 if x == 0 {
@@ -45344,8 +45369,8 @@ impl GeneralPrefix {
         }
     }
 
-    // The only missing column on a 22..27 round scan is 101. Unlike
-    // prefix_contract, the next dispatch needs the entire returned word.
+    // When only 101 is missing, the next dispatch needs the whole
+    // returned word, beyond the single slot checked by prefix_contract.
     #[verifier::spinoff_prover]
     pub(super) proof fn medium_call(self,r:TrialDispatch,fs:Seq<Function>,id:usize,slots:usize,
         hard:usize,neg:usize,used:usize,ha:u64,hb:u64)

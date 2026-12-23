@@ -2899,6 +2899,17 @@ mod call_regressions {
         }
     }
 
+    fn trial_preset(x:u64,y:u64,count:u64) -> (u64,usize) {
+        match count {
+            0..=3 => (0,20),
+            4 if (x,y)==(13835058055282163714,9223372036854775809) => (0x4700,67),
+            4 => (0x4f00,65),
+            5..=18 => (0x4f00,43),
+            19..=21 => (0x5f00,45),
+            _ => (0xdf00,47),
+        }
+    }
+
     #[test]
     fn final_scan_stops_at_return_or_prefix_loop() {
         use omega64lang_core::control::Local;
@@ -2915,14 +2926,7 @@ mod call_regressions {
         assert!(checked(&fs),"{:?}",&fs[trial].code[132..]);
         let mut paths=0;
         let mut run=|fs:&[Function],x:u64,y:u64,count:u64| {
-            let (mut sel,mut ticks)=match count {
-                0..=3 => (0,20),
-                4 if (x,y)==(13835058055282163714,9223372036854775809) => (0x4700,67),
-                4 => (0x4f00,65),
-                5..=18 => (0x4f00,43),
-                19..=21 => (0x5f00,45),
-                _ => (0xdf00,47),
-            };
+            let (mut sel,mut ticks)=trial_preset(x,y,count);
             let (mut a,mut b)=(x,y);
             let trial_start=ticks;
             loop {
@@ -2969,9 +2973,17 @@ mod call_regressions {
             assert_eq!(vm.stats.ticks,ticks);
             assert_eq!((slots[0].value,slots[1].value,slots[2].value),(x,y,count));
             assert_eq!((slots[3].value,slots[4].value,slots[8].value),(a,b,sel));
-            if (x,y)==(19,7) { assert_eq!((count,b,sel),(4,0,57088)); }
+            // At the same four-round count, 19/7 needs 101 and 3/5 needs
+            // 111. Only the first mask qualifies for the 101 body bound.
+            match (x,y) {
+                (19,7) | (3,8) => assert_eq!((count,b,sel),(4,0,57088)),
+                (3,5) => assert_eq!((count,b,sel),(4,0,32512)),
+                (8,13) => assert_eq!((count,sel),(6,65280)),
+                _ => {}
+            }
             // Continue from the original three inputs and check both loop exits.
             if b==0 {
+                let needs_101=count>=4 && sel==57088;
                 let (mut u,mut v,mut pos,mut visits)=(x,y,0,0);
                 let mut body_ticks=0;
                 let scan_start=ticks;
@@ -3008,6 +3020,10 @@ mod call_regressions {
                 // Only the bodies remain outside the per-round bound.
                 let limit=10+(if count<4 {51} else {42})*count as usize;
                 assert!(ticks-scan_start <= limit+body_ticks,"prefix scan {x}/{y} at {ticks}");
+                if needs_101 {
+                    assert!(body_ticks<=219*count as usize+29*128,"{x}/{y}: {body_ticks}");
+                    if (x,y)==(19,7) {assert_eq!((visits,sel),(1,65280));}
+                }
                 ticks+=6;
                 // Exclude the caller's 14 ticks. The body excludes the four arguments.
                 match (x,y) {
@@ -3388,6 +3404,19 @@ mod call_regressions {
             // Long chains skip clock_trials. The 92-step pair in the loop below reaches the bound.
             if n >= 28 { assert!(used <= 6335,"rounds={n}, ticks={used}"); }
             if n < 4 && y <= 4 { assert!(used <= 5814,"{x}/{y}: {used}"); }
+            if (4..28).contains(&n) {
+                let (mut a,mut b)=(x,y);
+                let (mut mask,start)=trial_preset(x,y,n as u64);
+                while b!=0 && mask!=65280 {
+                    mask|=scalar_final(a,b,false).1;
+                    (a,b)=(b,a%b);
+                }
+                if mask==57088 {
+                    let limit=5308+start+435*n;
+                    assert!(used<=limit,"{x}/{y}: {used}");
+                    if n<22 { assert!(limit<=14488); }
+                }
+            }
             assert_eq!(goal,want(n as u64));
             assert_eq!(sound,proof);
             assert_eq!(nodes,node_text);
@@ -3406,7 +3435,7 @@ mod call_regressions {
         }
         assert_eq!(check_full(46368,28657),22);
         assert_eq!(check_full(514229,317811),27);
-        for (x,y) in [(4,2),(19,7),((1<<63)+4,3),(5,3),(7,4),(10,5),
+        for (x,y) in [(4,2),(19,7),(3,8),(7,19),(11,30),(27,73),(63,178),((1<<63)+4,3),(5,3),(7,4),(10,5),
             (0,1<<63),(1,u64::MAX),(203,895),(7,5),(3,5),(22,5),
             (13835058055282163714,9223372036854775809)] { check_full(x,y); }
         for (a,b,n,why) in [(1,0,0,"zero divisor"),(1,1,2,"tick count")] {
