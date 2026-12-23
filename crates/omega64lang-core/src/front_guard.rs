@@ -18719,7 +18719,7 @@ impl RowTrace {
             let m = self.points[self.ready.len()-8].active.slots;
             &&& a.active.slots[0] == self.points[1].active.slots[0]
             &&& b.heaps.last() == a.heaps.last() && b.active.vm.stack == a.active.vm.stack
-            &&& m[7].value == op && m[8].value == x && m[9].value == y && m[28].value == out
+            &&& m[7] == arg(op) && m[8] == arg(x) && m[9] == arg(y) && m[28] == arg(out)
         }),
     {
         reveal(RowTrace::column_input);
@@ -18743,6 +18743,31 @@ impl RowTrace {
 }
 }
 
+/// The tick arm must test the operation and read the resolved operands,
+/// preserving the four table handles, the row result and the nodes handle.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> clock_site(fs@,parent,clock,pc as int)))]
+pub fn check_clock_site(fs:&[Function],parent:usize,clock:usize,pc:usize) -> bool {
+    if parent >= fs.len() || clock >= parent || pc < 12 { return false; }
+    let c = &fs[parent].code;
+    use Local::{Get,Push};
+    pc < c.len() && c.len()-pc > 3
+        && matches!(c[pc-12].kind,Kind::Local(Get(7)))
+        && matches!(c[pc-11].kind,Kind::Local(Push(14)))
+        && matches!(c[pc-10].kind,Kind::Op(10))
+        && matches!(c[pc-9].kind,Kind::If(j) if j == pc+3)
+        && matches!(c[pc-8].kind,Kind::Local(Get(8)))
+        && matches!(c[pc-7].kind,Kind::Local(Get(9)))
+        && matches!(c[pc-6].kind,Kind::Local(Get(23)))
+        && matches!(c[pc-5].kind,Kind::Local(Get(24)))
+        && matches!(c[pc-4].kind,Kind::Local(Get(25)))
+        && matches!(c[pc-3].kind,Kind::Local(Get(26)))
+        && matches!(c[pc-2].kind,Kind::Local(Get(28)))
+        && matches!(c[pc-1].kind,Kind::Local(Get(3)))
+        && matches!(c[pc].kind,Kind::Call(id) if id == clock)
+        && matches!(c[pc+1].kind,Kind::Op(22))
+        && matches!(c[pc+2].kind,Kind::Else(dst) if pc+3 < dst && dst < c.len())
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> division_site(fs@,parent,div,pc as int)))]
 pub fn check_division_site(fs:&[Function],parent:usize,div:usize,pc:usize) -> bool {
     if parent >= fs.len() || div >= parent || pc < 8 { return false; }
@@ -18761,6 +18786,24 @@ pub fn check_division_site(fs:&[Function],parent:usize,div:usize,pc:usize) -> bo
 #[cfg(verus_keep_ghost)]
 verus! {
 
+pub open spec fn clock_site(fs:Seq<Function>,parent:usize,clock:usize,pc:int) -> bool {
+    let c = fs[parent as int].code@;
+    &&& clock < parent < fs.len() && 12 <= pc && pc+3 < c.len()
+    &&& c[pc-12].kind == Kind::Local(Local::Get(7))
+    &&& c[pc-11].kind == Kind::Local(Local::Push(14))
+    &&& c[pc-10].kind == Kind::Op(10) && c[pc-9].kind == Kind::If((pc+3) as usize)
+    &&& c[pc-8].kind == Kind::Local(Local::Get(8))
+    &&& c[pc-7].kind == Kind::Local(Local::Get(9))
+    &&& c[pc-6].kind == Kind::Local(Local::Get(23))
+    &&& c[pc-5].kind == Kind::Local(Local::Get(24))
+    &&& c[pc-4].kind == Kind::Local(Local::Get(25))
+    &&& c[pc-3].kind == Kind::Local(Local::Get(26))
+    &&& c[pc-2].kind == Kind::Local(Local::Get(28))
+    &&& c[pc-1].kind == Kind::Local(Local::Get(3))
+    &&& c[pc].kind == Kind::Call(clock) && c[pc+1].kind == Kind::Op(22)
+    &&& match c[pc+2].kind { Kind::Else(dst) => pc+3 < dst && dst < c.len(), _ => false }
+}
+
 pub open spec fn division_site(fs:Seq<Function>,parent:usize,div:usize,pc:int) -> bool {
     let c = fs[parent as int].code@;
     &&& div < parent < fs.len() && 8 <= pc < c.len()
@@ -18776,6 +18819,140 @@ pub open spec fn division_site(fs:Seq<Function>,parent:usize,div:usize,pc:int) -
 }
 
 impl RowTrace {
+    /// The suffix begins at the op test, twelve instructions before Call.
+    /// General edges constrain stack shape. Use the VM's scalar and local
+    /// instruction records as well, so fuel and the equality are determined.
+    pub open spec fn clock_scope(self,fs:Seq<Function>,parent:usize,clock:usize,p:int) -> bool {
+        let j = self.ready.len()-8;
+        let r = j-4;
+        let d = self.points[1].callers.len();
+        &&& self.points[0].resume(fs,self.points[1]) && self.load_site(fs,parent,p)
+        &&& p+22 <= r && self.points[r].callers.len() == d
+        &&& self.points[j].callers.len() == d
+        &&& self.live_slot(fs,1,j,d,3)
+        &&& self.live_slot(fs,1,j,d,23) && self.live_slot(fs,1,j,d,24)
+        &&& self.live_slot(fs,1,j,d,25) && self.live_slot(fs,1,j,d,26)
+        &&& clock_site(fs,parent,clock,self.points[r].active.vm.frame.pc+12)
+        &&& blank_op(fs,parent,self.points[r+2].active.vm,self.points[r+3].active.vm)
+        &&& forall |i:int| r <= i < r+2 || j <= i < j+8 ==> {
+            let a = (#[trigger] self.points[i]).active;
+            let b = self.points[i+1].active;
+            parse_local(fs,parent,a.vm,b.vm,a.slots,b.slots)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn clock_arm(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
+        requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t),
+            self.points[self.ready.len()-8].active.slots[7].value == 14,
+            self.points[1].active.id == parent, self.points[1].active.slots.len() == 36,
+        ensures ({
+            let r = self.ready.len()-12;
+            let a = self.points[r];
+            let b = self.points[r+4];
+            &&& b.active.id == parent && b.callers.len() == self.points[1].callers.len()
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+4
+            &&& b.active.vm.fuel+7 == a.active.vm.fuel
+            &&& b.active.vm.stack == a.active.vm.stack && b.heaps == a.heaps
+            &&& b.active.slots == a.active.slots && b.active.slots[7].value == 14
+        }),
+    {
+        let r = self.ready.len()-12;
+        let a = self.points[r];
+        let b = self.points[r+1];
+        let c = self.points[r+2];
+        let e = self.points[r+3];
+        let z = self.points[r+4];
+        let s = a.active.vm.stack;
+        let l = a.active.slots;
+        self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
+        assert(a.active.id == parent && l.len() == 36);
+        self.read_table(fs,bytes,t,r,7);
+        assert(self.edge(fs,bytes,r+1));
+        assert(b.moved(fs,bytes,c,self.ready[r+1]));
+        assert(c.active.vm.stack == s.push(l[7]).push(arg(14)));
+        assert(self.edge(fs,bytes,r+2));
+        assert(c.moved(fs,bytes,e,self.ready[r+2]));
+        blank_binary(fs,parent,c.active.vm,e.active.vm,s,l[7],arg(14),10);
+        assert(self.edge(fs,bytes,r+3));
+        assert(e.moved(fs,bytes,z,self.ready[r+3]));
+        assert(l[7].value == 14);
+        assert(e.active.vm.stack.last().value == 1);
+        assert(ext_equal(e.active.vm.stack.drop_last(),s));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn clock_pushes(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
+        requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t), ({
+            let j = self.ready.len()-8;
+            let a = self.points[j].active;
+            &&& a.id == parent && a.slots.len() == 36
+            &&& a.vm.frame.pc == self.points[j-4].active.vm.frame.pc+4
+        }),
+        ensures ({
+            let a = self.points[self.ready.len()-8].active;
+            let m = a.slots;
+            let b = self.points.last().active;
+            &&& b.id == parent && b.kind(fs) == Kind::Call(clock)
+            &&& b.vm.frame.pc == a.vm.frame.pc+8 && b.vm.fuel+8 == a.vm.fuel
+            &&& b.vm.stack == a.vm.stack.push(m[8]).push(m[9]).push(m[23]).push(m[24])
+                .push(m[25]).push(m[26]).push(m[28]).push(m[3])
+        }),
+    {
+        let j = self.ready.len()-8;
+        self.read_table(fs,bytes,t,j,8);
+        self.read_table(fs,bytes,t,j+1,9);
+        self.read_table(fs,bytes,t,j+2,23);
+        self.read_table(fs,bytes,t,j+3,24);
+        self.read_table(fs,bytes,t,j+4,25);
+        self.read_table(fs,bytes,t,j+5,26);
+        self.read_table(fs,bytes,t,j+6,28);
+        self.read_table(fs,bytes,t,j+7,3);
+        assert(self.points.last() == self.points[j+8]);
+    }
+
+    /// Capture the actual stack and the origin of each word. The cost already
+    /// charged by entered belongs to the child bound, not the parent reads.
+    #[verifier::spinoff_prover]
+    proof fn clock_arguments(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,clock:usize,
+        l:Seq<ReplayWord>,child:RowPoint,p:int,x:u64,y:u64,out:u64)
+        requires self.clock_scope(fs,parent,clock,p), self.column_input(fs,parent,p,14,x,y,out),
+            l.len() == 36, self.table_path(fs,bytes,l[25].value),
+            self.points[0].callers.last().id == parent, self.points[0].callers.last().slots == l,
+            self.points.last().call(fs,child), fs[clock as int].args == 8, fs[clock as int].slots == 15,
+        ensures ({
+            let a = self.points[self.ready.len()-12].active;
+            let b = self.points.last().active;
+            let m = child.active.slots;
+            &&& b.id == parent && b.kind(fs) == Kind::Call(clock)
+            &&& b.vm.frame.pc == a.vm.frame.pc+12 && b.vm.fuel+15 == a.vm.fuel
+            &&& child.active.id == clock && child.active.vm.fuel+8 == b.vm.fuel
+            &&& child.active.vm.stack == a.vm.stack && m.len() == 15
+            &&& m[0] == arg(x) && m[1] == arg(y) && m[2] == l[23] && m[3] == l[24]
+            &&& m[4] == l[25] && m[5] == l[26] && m[6] == arg(out) && m[7] == l[3]
+        }),
+    {
+        let j = self.ready.len()-8;
+        let a = self.points[j].active;
+        let d = self.points[1].callers.len();
+        let m = a.slots;
+        let s = a.vm.stack;
+        let t = l[25].value;
+        self.column_values(fs,bytes,t,parent,p,14,x,y,out);
+        self.clock_arm(fs,bytes,t,parent,clock,p);
+        self.saved_slot(fs,bytes,t,1,j,d,3,j);
+        self.saved_slot(fs,bytes,t,1,j,d,23,j);
+        self.saved_slot(fs,bytes,t,1,j,d,24,j);
+        self.saved_slot(fs,bytes,t,1,j,d,25,j);
+        self.saved_slot(fs,bytes,t,1,j,d,26,j);
+        self.clock_pushes(fs,bytes,t,parent,clock,p);
+        let b = self.points.last().active;
+        assert(b.vm.stack == s.push(m[8]).push(m[9]).push(m[23]).push(m[24])
+            .push(m[25]).push(m[26]).push(m[28]).push(m[3]));
+        assert(child.active.vm.frame.base == s.len());
+        assert(ext_equal(b.vm.stack.take(s.len() as int),s));
+    }
+
     /// From extra_tables' Finish through the reads immediately before long_div.
     /// The table and output handles survive from the builder. The four
     /// row fields must survive from the last load through the dispatch.
@@ -31314,6 +31491,13 @@ impl ParsedColumns {
             &&& b.heaps.len() > 0 && 0 < r < b.heaps.last().words().len()
             &&& b.heaps.last().words()[r as int]@ == self.cells()
             &&& m.len() == 36 && m[0].value == r && m[5].value == 0 && m[6].value == 0
+            &&& self.trace.points[self.call+1].active.slots[3] ==
+                self.trace.points[self.call-5].active.slots[5]
+            &&& self.trace.points[3].callers.len()+1 == self.trace.points[0].callers.len()
+            &&& self.trace.points[3].active.id == self.render
+            &&& self.trace.points[3].active.slots.len() == 12
+            &&& self.trace.points[self.call+1].callers.len() == self.trace.points[0].callers.len()
+            &&& self.trace.points[self.call+1].active.slots.len() == 36
         }),
     {
         reveal(ParsedColumns::transfer);
@@ -31354,6 +31538,69 @@ impl ParsedColumns {
         t.saved_slot(fs,bytes,r,i+1,n as int,d,0,n as int);
         t.saved_slot(fs,bytes,r,i+1,n as int,d,5,n as int);
         t.saved_slot(fs,bytes,r,i+1,n as int,d,6,n as int);
+    }
+
+    /// Locate render's buf >nodes on the same path that supplied the rows.
+    /// Only the lifetime of the decoded slot is required after each store.
+    pub open spec fn nodes_site(self,fs:Seq<Function>,k:int) -> bool {
+        let t = self.trace;
+        let a = t.points[k];
+        let pc = a.active.vm.frame.pc;
+        let c = fs[self.render as int].code@;
+        let d = t.points[0].callers.len();
+        &&& 3 <= k && k+2 <= self.call-5 && a.callers.len()+1 == d
+        &&& pc+1 < c.len() && c[pc as int].kind == Kind::Op(12)
+        &&& c[pc+1].kind == Kind::Local(Local::Set(5))
+        &&& t.live_slot(fs,k+2,self.call-5,(d-1) as nat,5)
+        &&& t.live_slot(fs,self.call+1,t.ready.len() as int,d,3)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn clock_nodes(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,b:RowPoint,k:int)
+        requires self.transfer(fs,bytes,parent,b), self.nodes_site(fs,k),
+        ensures ({
+            let m = b.active.slots;
+            let n = self.trace.points[k].heaps.last().words().len();
+            &&& m[3] == arg(n as u64) && 0 < n < b.heaps.last().words().len()
+        }),
+    {
+        self.delivered(fs,bytes,parent,b);
+        reveal(ParsedColumns::transfer);
+        reveal(render_rows);
+        let t = self.trace;
+        let a = t.points[k];
+        let u = t.points[k+1];
+        let h = a.heaps.last();
+        let d = t.points[0].callers.len();
+        let r = self.rows();
+        let n = t.ready.len();
+        t.table_prefix(fs,bytes,r,r as nat+1,k as nat);
+        t.saved_slot(fs,bytes,r,3,self.call-5,(d-1) as nat,4,k);
+        assert(a.active.id == self.render && a.active.slots.len() == 12);
+        assert(t.edge(fs,bytes,k));
+        assert(a.moved(fs,bytes,u,t.ready[k]));
+        a.allocate_word(fs,bytes,u,t.ready[k]);
+        crate::buffer_rules::replay_limits();
+        assert(h.words().len() <= u64::MAX);
+        assert(u.active.kind(fs) == Kind::Local(Local::Set(5)));
+        assert(t.edge(fs,bytes,k+1));
+        assert(u.moved(fs,bytes,t.points[k+2],t.ready[k+1]));
+        assert(t.points[k+2].active.slots[5] == arg(h.words().len() as u64));
+        t.saved_slot(fs,bytes,r,k+2,self.call-5,(d-1) as nat,5,self.call-5);
+        t.saved_slot(fs,bytes,r,self.call+1,n as int,d,3,n as int);
+        assert(b == t.points[n as int]);
+        let tail = RowTrace {
+            points:t.points.skip(k+1),
+            ready:t.ready.skip(k+1),
+        };
+        assert forall |j:int| 0 <= j < tail.ready.len() implies {
+            let a = tail.points[j].active;
+            &&& #[trigger] tail.edge(fs,bytes,j)
+            &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,r,r as nat+1)
+        } by { assert(t.edge(fs,bytes,k+1+j)); }
+        assert(tail.points[0] == u);
+        tail.table_prefix(fs,bytes,r,r as nat+1,tail.ready.len());
+        assert(tail.points[tail.ready.len() as int] == b);
     }
 }
 
@@ -35124,6 +35371,185 @@ proof fn saturated_clock_ticks(x:u64,y:u64,m:u64)
 }
 
 impl ColumnCall {
+    #[verifier::spinoff_prover]
+    proof fn clock_buffers(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        run:RowTrace,extra:usize,tail:SumSuffix,path:RowTrace,parsed:ParsedColumns,k:int,pos:int)
+        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+            parsed.selected(fs,bytes,parent,self.buffers.start,path,pos), parsed.nodes_site(fs,k),
+            path.points[0] == tail.exit(), tail.exit().heaps.len() > 0,
+            path.points[0].resume(fs,path.points[1]),
+            path.table_path(fs,bytes,self.next.active.slots[25].value),
+        ensures ({
+            let s = self.buffers.start;
+            let l = self.next.active.slots;
+            let z = tail.exit().heaps.last();
+            let c = path.points.last();
+            let h = c.heaps.last();
+            &&& l.len() == 36 && path.points[0].callers.last().slots == l
+            &&& path.points[0].callers.last().id == parent
+            &&& l[3].value == parsed.trace.points[k].heaps.last().words().len()
+            &&& l[3].origin.is_none()
+            &&& 0 < l[3].value < l[23].value < l[24].value < l[25].value < l[26].value < h.words().len()
+            &&& path.points[1].active.id == parent && path.points[1].active.slots.len() == 36
+            &&& path.points[1].active.slots[0] == s.active.slots[0]
+            &&& path.points[1].active.slots[5] == s.active.slots[5]
+            &&& path.points[1].active.slots[6] == s.active.slots[6]
+            &&& z.valid() && retains(&s.heaps.last(),&z,0,s.heaps.last().words().len())
+            &&& c.heaps.len() > 0 && h.valid() && retains(&z,&h,l[25].value,z.words().len())
+        }),
+    {
+        self.from_expansion(fs,parent,id,bytes,run,extra,tail);
+        self.sum_output(fs,parent,id,bytes,run.column_effects(fs),extra,tail,0,0,0,0);
+        let l = self.next.active.slots;
+        let s = self.buffers.start;
+        let n = parsed.trace.points[k].heaps.last().words().len();
+        assert(s.active.slots[3] == arg(n as u64) && 0 < n < s.heaps.last().words().len()) by {
+            reveal(ParsedColumns::selected);
+            parsed.clock_nodes(fs,bytes,parent,s,k);
+        }
+        assert(l[3] == s.active.slots[3] && l[23].value == s.heaps.last().words().len()+1) by {
+            self.finish(fs,parent,id,bytes);
+            reveal(ColumnCall::steps);
+            self.buffers.advance(fs,parent);
+        }
+        crate::buffer_rules::replay_limits();
+        assert(n <= u64::MAX);
+        assert(0 < l[3].value < l[23].value);
+        path.table_prefix(fs,bytes,l[25].value,tail.exit().heaps.last().words().len(),path.ready.len());
+        assert(path.points[path.ready.len() as int] == path.points.last());
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn clock_input(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        run:RowTrace,extra:usize,tail:SumSuffix,path:RowTrace,clock:usize,
+        child:RowPoint,parsed:ParsedColumns,k:int,pos:int,x:u64,y:u64,out:u64)
+        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+            parsed.selected(fs,bytes,parent,self.buffers.start,path,pos), parsed.row(14,x,y,out),
+            parsed.nodes_site(fs,k), path.clock_scope(fs,parent,clock,pos),
+            path.points[0] == tail.exit(), tail.exit().heaps.len() > 0,
+            path.table_path(fs,bytes,self.next.active.slots[25].value),
+            path.points.last().call(fs,child), fs[clock as int].args == 8, fs[clock as int].slots == 15,
+        ensures ({
+            let c = path.points.last();
+            let h = c.heaps.last();
+            let l = self.next.active.slots;
+            let a = child.active.slots;
+            let z = tail.exit().heaps.last();
+            &&& c.active.id == parent && c.active.kind(fs) == Kind::Call(clock)
+            &&& c.active.vm.fuel+15 == path.points[path.ready.len()-12].active.vm.fuel
+            &&& child.active.id == clock && child.active.vm.fuel+8 == c.active.vm.fuel
+            &&& a.len() == 15 && a[0] == arg(x) && a[1] == arg(y) && a[6] == arg(out)
+            &&& a[2] == l[23] && a[3] == l[24] && a[4] == l[25] && a[5] == l[26]
+            &&& a[7].value == parsed.trace.points[k].heaps.last().words().len()
+            &&& a[7].origin.is_none()
+            &&& 0 < a[7].value < a[2].value < a[3].value < a[4].value < a[5].value < h.words().len()
+            &&& path.points[pos].active.slots[6].value == parsed.advances.len()
+            &&& path.points[pos].active.slots[5].value == 11*parsed.advances.len()
+            &&& c.heaps.len() > 0 && h.valid() && h.words()[parsed.rows() as int]@ == parsed.cells()
+            &&& retains(&z,&h,a[4].value,z.words().len())
+        }),
+    {
+        self.clock_buffers(fs,parent,id,bytes,run,extra,tail,path,parsed,k,pos);
+        let l = self.next.active.slots;
+        parsed.to_input(fs,bytes,parent,self.buffers.start,path,pos,l[25].value,14,x,y,out);
+        path.clock_arguments(fs,bytes,parent,clock,l,child,pos,x,y,out);
+    }
+
+    /// From the selected source row through the actual tick arm to Finish.
+    /// The dispatch starts before Get(op). Its 15 ticks do not include
+    /// entered's eight pops, which clock_trace already counts.
+    #[verifier::spinoff_prover]
+    pub proof fn source_clock_output(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
+        run:RowTrace,extra:usize,tail:SumSuffix,path:RowTrace,clock:usize,reader:usize,board:usize,
+        inc:usize,d:IncrementCall,w:ClockColumns,neg:usize,word:usize,trial:usize,guard:usize,
+        p:EuclidPrefix,q:ClockSelect,parsed:ParsedColumns,k:int,pos:int,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int,
+        writes:RowTrace,expected:Seq<u64>,writer:usize,visits:Seq<ParseVisits>,scan:ParseLines)
+        requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+            parsed.selected(fs,bytes,parent,self.buffers.start,path,pos),
+            writes.points.last() == parsed.trace.points[0],
+            writes.parse_write_shape(fs,parsed.rows(),writer,visits,expected),
+            writes.parse_line_input(fs,bytes,parsed.rows(),writer,source,visits,scan),
+            crate::business_input::bound_rows(source,expected,nodes,obs,views),
+            i == parsed.advances.len(), i < nodes.len(), nodes[i].op == 14,
+            parsed.nodes_site(fs,k), path.clock_scope(fs,parent,clock,pos),
+            path.points[0] == tail.exit(), tail.exit().heaps.len() > 0,
+            path.table_path(fs,bytes,self.next.active.slots[25].value),
+            p.start.at.len() > 12, path.points.last().call(fs,p.start.at[0]),
+            euclid_code(fs,clock,neg,word), p.steps(fs,clock,neg,word),
+            select_clock_code(fs,clock,trial,guard,neg), q.steps(fs,clock,trial,guard,neg),
+            p.next == q.start(), q.end() == w.before_increment(),
+            clock_increment_code(fs,clock,inc), w.increment_steps(fs,clock,inc,d),
+            clock_sum_code(fs,clock,reader,board), w.steps(fs,clock,reader,board),
+            obs[i].out < 28 ==> q.recorded(fs,trial,neg),
+        ensures ({
+            let g = obs[i];
+            let m = g.out;
+            let l = self.next.active.slots;
+            let a = p.start.at[0].active;
+            let c = path.points.last();
+            let h = c.heaps.last();
+            let e = w.next.heaps.last();
+            let dst = parsed.trace.points[k].heaps.last().words().len() as int;
+            let s = l[24].value as int;
+            let text = board_text(expected_clock_keys(g.x,g.y),21);
+            let sel = increment_bits(clock_guards(g.x,g.y,q.trial_mask()),m);
+            let start = path.points[path.ready.len()-12].active.vm.fuel;
+            let left = w.next.active.vm.fuel;
+            &&& scan.render_input(fs,parsed.render,parsed.parse,source)
+            &&& visits.len() == nodes.len() && parsed.cells() == expected
+            &&& writes.row_arguments(writer,parsed.rows(),visits[i],scan,parsed.cells()[11*i+10])
+            &&& crate::business_graph::closed_row(nodes,obs,i)
+            &&& crate::business_input::packed_row(parsed.cells(),i,nodes[i],g,views[i])
+            &&& path.points[pos].active.slots[6].value == i
+            &&& path.points[pos].active.slots[5].value == 11*i
+            &&& h.words()[parsed.rows() as int]@ == parsed.cells()
+            &&& g.op == 14 && g.y > 0 && 1 <= m <= 92 && m == crate::native_k5::divisions(g.x,g.y)
+            &&& c.active.id == parent && c.active.kind(fs) == Kind::Call(clock)
+            &&& a.id == clock && a.slots[0].value == g.x && a.slots[1].value == g.y
+            &&& a.slots[0].origin.is_none() && a.slots[1].origin.is_none()
+            &&& a.slots[2] == l[23] && a.slots[3] == l[24] && a.slots[4] == l[25]
+            &&& a.slots[5] == l[26] && a.slots[6].value == m && a.slots[7].value == dst
+            &&& a.slots[6].origin.is_none() && a.slots[7].origin.is_none()
+            &&& 0 < dst < l[23].value < s < l[25].value < l[26].value < h.words().len()
+            &&& e.words()[dst]@ == h.words()[dst]@ + euclid_text(g.x,g.y)
+            &&& e.words()[s]@ == h.words()[s]@ + text && text.len() <= 624
+            &&& e.used() <= h.used()+3824 && e.active() <= h.active()+3824
+            &&& w.board.bodies.len() == 20 && w.next.active.kind(fs) == Kind::Finish
+            &&& start == c.active.vm.fuel+15 && start == a.vm.fuel+23
+            &&& start == left+460+52*m+q.trial_cost()+q.guard_cost()+increment_ticks(m)+board_ticks(sel,20)
+            &&& m < 4 ==> start <= left+15+19055
+            &&& 4 <= m < 28 ==> start <= left+15+clock_terminal_bound(g.x,g.y,m)
+            &&& 4 <= m < 28 && (bounded_groups(g.y,m) || double_absent(g.x,g.y) || m >= 22)
+                ==> start <= left+15+17100
+            &&& 4 <= m < 22 && first_sweep_needs_101(g.x,g.y,m) ==> start <= left+15+14488
+            &&& 1 <= m < 28 && first_sweep_full(g.x,g.y,m) ==> start <= left+15+6400
+            &&& m >= 28 ==> start <= left+15+6335
+        }),
+    {
+        let g = obs[i];
+        assert({
+            &&& scan.render_input(fs,parsed.render,parsed.parse,source)
+            &&& visits.len() == nodes.len() && parsed.cells() == expected
+            &&& writes.row_arguments(writer,parsed.rows(),visits[i],scan,parsed.cells()[11*i+10])
+            &&& crate::business_graph::closed_row(nodes,obs,i)
+            &&& crate::business_input::packed_row(parsed.cells(),i,nodes[i],g,views[i])
+            &&& g.op == 14 && g.y > 0 && parsed.row(14,g.x,g.y,g.out)
+        }) by {
+            parsed.source_rows(fs,bytes,parent,self.buffers.start,path,pos,source,nodes,obs,views,
+                i,writes,expected,writer,visits,scan);
+            crate::business_input::bound_row(source,parsed.cells(),nodes,obs,views,i);
+            assert(crate::business_graph::closed_row(nodes,obs,i));
+            crate::business_graph::checked_domain(g,nodes[i].refs);
+        }
+        assert(fs[clock as int].args == 8 && fs[clock as int].slots == 15) by { reveal(euclid_code); }
+        self.clock_input(fs,parent,id,bytes,run,extra,tail,path,clock,p.start.at[0],parsed,k,pos,
+            g.x,g.y,g.out);
+        self.generated_clock(fs,parent,id,bytes,run,extra,tail,clock,reader,board,inc,d,w,neg,
+            word,trial,guard,path.points.last(),p,q);
+    }
+
     /// Link the continuous expansion trace to the actual appended bytes.
     /// Below saturation the selector must still supply the trial evidence.
     #[verifier::spinoff_prover]
@@ -35156,6 +35582,14 @@ impl ColumnCall {
             let e = w.next.heaps.last();
             let dst = l[3].value as int;
             let text = board_text(expected_clock_keys(l[0].value,l[1].value),21);
+            let m = l[6].value;
+            let sel = increment_bits(clock_guards(l[0].value,l[1].value,q.trial_mask()),m);
+            let nodes = l[7].value as int;
+            &&& 1 <= m <= 92 && m == crate::native_k5::divisions(l[0].value,l[1].value)
+            &&& e.words()[nodes]@ == h.words()[nodes]@ + euclid_text(l[0].value,l[1].value)
+            &&& w.next.active.vm.fuel+445+52*m+q.trial_cost()+q.guard_cost()
+                +increment_ticks(m)+board_ticks(sel,20) == caller.active.vm.fuel
+            &&& w.board.bodies.len() == 20 && w.next.active.kind(fs) == Kind::Finish
             &&& crate::native_k5::divisions(l[0].value,l[1].value) >= 28 ==>
                 caller.active.vm.fuel <= w.next.active.vm.fuel+6335
             &&& 1 <= crate::native_k5::divisions(l[0].value,l[1].value) < 4 && 0 < l[1].value <= 4
@@ -35321,6 +35755,7 @@ impl ColumnCall {
             &&& w.next.active.vm.fuel+445+52*m+q.trial_cost()+q.guard_cost()
                 +increment_ticks(m)+board_ticks(sel,20) == caller.active.vm.fuel
             &&& 820 <= board_ticks(sel,20) <= 1020
+            &&& w.board.bodies.len() == 20
             &&& w.next.active.id == clock && w.next.active.kind(fs) == Kind::Finish
             &&& w.next.active.vm.frame.pc == 122 && w.next.callers == a.callers
             &&& w.next.active.vm.stack == a.active.vm.stack.push(ReplayWord { value: 0, origin: None })

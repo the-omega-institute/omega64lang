@@ -2802,6 +2802,8 @@ mod call_regressions {
         // The loop visits include the final guard. With the exceptional
         // seed, the all-one prefix can reach the groups without a gap test.
         for (seed,a,b,expected) in [
+            (0xf700,31,9,[1,0,2]),
+            (0xf700,32,9,[1,0,3]),
             (0xf700,65534,32769,[1,0,5]),
             (0x6f00,65536,32769,[1,2,5]),
             (0x6f00,65538,32769,[1,2,5]),
@@ -4652,6 +4654,210 @@ mod call_regressions {
         }
     }
 
+    fn column_artifacts(fs:&[Function],src:&str) -> (Result<()>,Vec<u64>,String,String,String) {
+        let parent = front_id(fs,"fn sel_column_proofs ");
+        let mut vm = interpreter(fs,TICK_LIMIT);
+        vm.bytes = COMPILER.as_bytes();
+        let caller = fs.len()-1;
+        let mut stack = vec![vm.allocate(src.as_bytes()).unwrap()];
+        vm.call(caller,front_id(fs,"fn op_names "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+        let names = stack[1];
+        vm.call(caller,front_id(fs,"fn parse "),ROOT_FRAME,&mut stack,|e| e).unwrap();
+        let rows = stack[0].value as usize;
+        let before = vm.heap.buffers()[rows].clone();
+        let spec = vm.allocate(&[]).unwrap();
+        let proof = vm.allocate(&[]).unwrap();
+        let nodes = vm.allocate(&[]).unwrap();
+        stack.extend([spec,proof,nodes,names]);
+        let status = vm.call(caller,parent,ROOT_FRAME,&mut stack,|e| e);
+        assert_eq!(vm.heap.buffers()[rows],before);
+        let text = |w:Word| String::from_utf8(vm.bytes(w.value).unwrap()).unwrap();
+        (status,before,text(spec),text(proof),text(nodes))
+    }
+
+    fn clock_row_boards(spec:&str,proof:&str,stem:&str) -> (String,String) {
+        let hyp = format!("$ board{} $", " ok".repeat(64));
+        let goal = |suffix:&str| {
+            let name = format!("{stem}_{suffix}");
+            let start = format!("theorem {name}: {hyp} > ");
+            let text = spec.lines().find_map(|line| line.strip_prefix(start.as_str())).unwrap()
+                .strip_suffix(';').unwrap();
+            let expected = format!("pub theorem {name} (h: {hyp}): {text} = 'h;");
+            assert!(proof.lines().any(|line| line == expected));
+            text.to_owned()
+        };
+        (goal("witness"),goal("sound"))
+    }
+
+    #[test]
+    fn clock_site_checks_the_decoded_tick_arm() {
+        use omega64lang_core::{control::Local::{Get,Push},front_guard::check_clock_site};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let clock = front_id(&fs,"fn clock_board ");
+        let div = front_id(&fs,"fn long_div ");
+        let pc = fs[parent].code.iter().position(|c| c.kind == Kind::Call(clock)).unwrap();
+        omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+        assert!(check_clock_site(&fs,parent,clock,pc));
+        for bad in [11,pc-1,fs[parent].code.len(),usize::MAX] {
+            assert!(!check_clock_site(&fs,parent,clock,bad));
+        }
+        assert!(!check_clock_site(&fs,usize::MAX,clock,pc));
+        assert!(!check_clock_site(&fs,parent,parent,pc));
+        assert!(!check_clock_site(&fs,parent,div,pc));
+        for (i,wrong) in [(pc-12,Kind::Local(Get(28))), (pc-11,Kind::Local(Push(22))),
+            (pc-10,Kind::Op(11)), (pc-9,Kind::If(pc)), (pc-9,Kind::If(pc+4)),
+            (pc,Kind::Call(div)), (pc+1,Kind::Op(23)), (pc+2,Kind::Else(pc+3))] {
+            let saved = std::mem::replace(&mut fs[parent].code[i].kind,wrong);
+            assert!(!check_clock_site(&fs,parent,clock,pc),"accepted {wrong:?} at PC {i}");
+            fs[parent].code[i].kind = saved;
+        }
+        for i in pc-8..pc {
+            let saved = std::mem::replace(&mut fs[parent].code[i].kind,Kind::Local(Get(0)));
+            assert!(!check_clock_site(&fs,parent,clock,pc),"accepted wrong argument at PC {i}");
+            fs[parent].code[i].kind = saved;
+        }
+    }
+
+    #[test]
+    fn clock_references_bind_the_original_row_even_when_the_count_agrees() {
+        use omega64lang_core::{control::Local::{Push,Set,Get},front_guard::{check_clock_site,check_column_reads}};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let clock = front_id(&fs,"fn clock_board ");
+        let pc = fs[parent].code.iter().position(|c| c.kind == Kind::Call(clock)).unwrap();
+        let read = fs[parent].code.iter().position(|c| c.kind == Kind::Local(Set(8))).unwrap()-3;
+        let start = read-6;
+        assert!(check_clock_site(&fs,parent,clock,pc) && check_column_reads(&fs,parent,start));
+        let src = "plus 10 0 0\nplus 5 0 0\ntick $0 $1 0";
+        let (ok,rows,spec,proof,nodes) = column_artifacts(&fs,src);
+        ok.unwrap();
+        assert!(bound_parse(src.as_bytes(),&rows));
+        assert_eq!(&rows[22..],&[14,3,0,1,0,10,5,0,1,0,3]);
+        assert_eq!(nodes.lines().last().unwrap(),"2 3 tick word64 3 0 1 0 10 5 0 1 0");
+        let (ok,literals,s2,p2,n2) = column_artifacts(&fs,"plus 10 0 0\nplus 5 0 0\ntick 10 5 0");
+        ok.unwrap();
+        assert_eq!(&literals[22..],&[14,0,10,5,0,10,5,0,1,0,3]);
+        assert_eq!(n2.lines().last().unwrap(),"2 3 tick word64 0 10 5 0 10 5 0 1 0");
+        let stem = "row2op14ref3x0y1z0";
+        assert_eq!(spec.replace(stem,"row2op14ref0x10y5z0"),s2);
+        assert_eq!(proof.replace(stem,"row2op14ref0x10y5z0"),p2);
+        let want = |x,y| {
+            let (witness,sound) = crate::meter::tick_columns(x,y,1);
+            (format!("$ board {} $",witness.join(" ")),format!("$ board {} $",sound.join(" ")))
+        };
+        let good = clock_row_boards(&spec,&proof,stem);
+        assert_eq!(good,want(10,5));
+
+        let boundary = "plus 0 0 0\nplus 18446744073709551615 0 0\ntick $0 $1 0";
+        let (ok,table,s,p,n) = column_artifacts(&fs,boundary);
+        ok.unwrap();
+        assert!(bound_parse(boundary.as_bytes(),&table));
+        assert_eq!(&table[22..],&[14,3,0,1,0,0,u64::MAX,0,1,0,3]);
+        assert_eq!(n.lines().last().unwrap(),"2 3 tick word64 3 0 1 0 0 18446744073709551615 0 1 0");
+        assert_eq!(clock_row_boards(&s,&p,stem),want(0,u64::MAX));
+
+        // Reading the raw reference index leaves the row and both the count
+        // and remainder unchanged, but selects a different sound board.
+        for (i,raw,x,y) in [(read,2,0,5),(read+6,3,10,1)] {
+            let saved = std::mem::replace(&mut fs[parent].code[i].kind,Kind::Local(Push(raw)));
+            assert!(!check_column_reads(&fs,parent,start));
+            assert!(check_clock_site(&fs,parent,clock,pc));
+            let (status,table,bad_spec,bad_proof,bad_nodes) = column_artifacts(&fs,src);
+            status.unwrap();
+            assert_eq!((&table,&bad_nodes),(&rows,&nodes));
+            let wrong = clock_row_boards(&bad_spec,&bad_proof,stem);
+            assert_eq!(wrong,want(x,y));
+            assert_eq!(wrong.0,good.0);
+            assert_ne!(wrong.1,good.1);
+            fs[parent].code[i].kind = saved;
+        }
+
+        // 10/5, 5/5 and 9/9 all use the same board and append one zero.
+        // This also exercises equal-valued x and y on the second row.
+        let input = "tick 10 5 0\ntick 9 9 0";
+        let good = column_artifacts(&fs,input);
+        assert!(good.0.is_ok());
+        assert_eq!(want(10,5),want(5,5));
+        assert_eq!(want(10,5),want(9,9));
+        fs[parent].code[pc-8].kind = Kind::Local(Get(9));
+        assert!(!check_clock_site(&fs,parent,clock,pc));
+        omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+        assert_eq!(column_artifacts(&fs,input),good);
+    }
+
+    #[test]
+    fn clock_dispatch_and_faults_reach_the_real_row_consumer() {
+        use omega64lang_core::{control::Local::{Get,Push},front_guard::check_clock_site};
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let clock = front_id(&fs,"fn clock_board ");
+        let pc = fs[parent].code.iter().position(|c| c.kind == Kind::Call(clock)).unwrap();
+        let input = "tick 0 1 0\nplus 0 1 0";
+        let (ok,rows,_,_,nodes) = column_artifacts(&fs,input);
+        ok.unwrap();
+        assert_eq!(nodes,"0 1 tick word64 0 0 1 0 0 1 0 1 0\n1 2 plus word64 0 0 1 0 0 1 0 1\n");
+        fs[parent].code[pc-11].kind = Kind::Local(Push(22));
+        assert!(!check_clock_site(&fs,parent,clock,pc));
+        omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+        let (ok,table,_,_,bad_nodes) = column_artifacts(&fs,input);
+        ok.unwrap();
+        assert_eq!(rows,table);
+        assert_eq!(bad_nodes,"0 1 tick word64 0 0 1 0 0 1 0 1\n1 2 plus word64 0 0 1 0 0 1 0 1 0\n");
+        fs[parent].code[pc-11].kind = Kind::Local(Push(14));
+
+        let input = "tick 10 5 0";
+        let (ok,rows,_,_,nodes) = column_artifacts(&fs,input);
+        ok.unwrap();
+        assert_eq!(nodes,"0 1 tick word64 0 10 5 0 10 5 0 1 0\n");
+        for (i,slot,failed,reason,partial) in [
+            (pc-7,6,4,"zero divisor","0 1 tick word64 0 10 5 0 10 5 0 1"),
+            (pc-2,9,45,"tick count","0 1 tick word64 0 10 5 0 10 5 0 1 0"),
+        ] {
+            let saved = std::mem::replace(&mut fs[parent].code[i].kind,Kind::Local(Get(slot)));
+            assert!(!check_clock_site(&fs,parent,clock,pc));
+            let (status,table,spec,proof,nodes) = column_artifacts(&fs,input);
+            assert_eq!(status.unwrap_err(),format!("fn {clock}, source byte {}: fail: {reason}",fs[clock].code[failed].pos));
+            assert_eq!(table,rows);
+            assert_eq!(nodes,partial);
+            assert!(spec.is_empty() && proof.is_empty());
+            fs[parent].code[i].kind = saved;
+        }
+    }
+
+    #[test]
+    fn clock_dispatch_pays_for_the_eight_reads_and_call_entry() {
+        use omega64lang_core::front_guard::check_clock_site;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parent = front_id(&fs,"fn sel_column_proofs ");
+        let clock = front_id(&fs,"fn clock_board ");
+        let pc = fs[parent].code.iter().position(|c| c.kind == Kind::Call(clock)).unwrap();
+        assert!(check_clock_site(&fs,parent,clock,pc));
+        // get, push, eq (dispatch, two pops and one push), if, eight gets, eight pops.
+        for (budget,id,stop,remaining,reason) in [
+            (13,parent,pc-2,6,"tick limit exceeded"),
+            (14,parent,pc-1,7,"tick limit exceeded"),
+            (15,parent,pc,8,"tick limit exceeded while entering function"),
+            (22,parent,pc,1,"tick limit exceeded while entering function"),
+            (23,clock,0,0,"tick limit exceeded"),
+        ] {
+            let mut vm = interpreter(&fs,budget);
+            vm.bytes = COMPILER.as_bytes();
+            let mut slots = [Word::default();64];
+            slots[7] = literal(14);
+            slots[8] = literal(10);
+            slots[9] = literal(5);
+            slots[28] = literal(1);
+            for i in [23,24,25,26,3] { slots[i] = vm.allocate(&[]).unwrap(); }
+            let ordered = [8,9,23,24,25,26,28,3].map(|i| slots[i]);
+            let mut stack = vec![literal(42)];
+            let error = vm.function(parent,&mut slots,ReplayFrame {pc:pc-12,depth:2,base:1},&mut stack).unwrap_err();
+            assert_eq!(error,format!("fn {id}, source byte {}: {reason}",fs[id].code[stop].pos));
+            assert_eq!((vm.stats.ticks,vm.fuel),(budget,0));
+            assert_eq!(stack,[&[literal(42)][..],&ordered[..remaining]].concat());
+        }
+    }
+
     #[test]
     fn division_reads_resolved_operands_and_writes_distinct_boards() {
         use omega64lang_core::{control::Local, front_guard::check_division_site};
@@ -4669,25 +4875,7 @@ mod call_regressions {
             assert!(!check_division_site(&fs,parent,div,pc));
             fs[parent].code[i].kind = saved;
         }
-        let run = |fs:&[Function],src:&str| {
-            let mut vm = interpreter(fs,TICK_LIMIT);
-            vm.bytes = COMPILER.as_bytes();
-            let caller = fs.len()-1;
-            let mut stack = vec![vm.allocate(src.as_bytes()).unwrap()];
-            vm.call(caller,front_id(fs,"fn op_names "),ROOT_FRAME,&mut stack,|e| e).unwrap();
-            let names = stack[1];
-            vm.call(caller,front_id(fs,"fn parse "),ROOT_FRAME,&mut stack,|e| e).unwrap();
-            let rows = stack[0].value as usize;
-            let before = vm.heap.buffers()[rows].clone();
-            let spec = vm.allocate(&[]).unwrap();
-            let proof = vm.allocate(&[]).unwrap();
-            let nodes = vm.allocate(&[]).unwrap();
-            stack.extend([spec,proof,nodes,names]);
-            let status = vm.call(caller,parent,ROOT_FRAME,&mut stack,|e| e);
-            assert_eq!(vm.heap.buffers()[rows],before);
-            let text = |w:Word| String::from_utf8(vm.bytes(w.value).unwrap()).unwrap();
-            (status,before,text(spec),text(proof),text(nodes))
-        };
+        let run = column_artifacts;
         use omega64lang_core::front_guard::{check_render_rows,check_cursor};
         let parse = front_id(&fs,"fn parse ");
         let render = front_id(&fs,"fn render ");
