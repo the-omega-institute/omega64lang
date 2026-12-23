@@ -35045,7 +35045,7 @@ impl ClockSelect {
                 let ticks = 445+52*m+self.trial_cost()+self.guard_cost()+increment_ticks(m)+1020;
                 &&& m < 4 ==> ticks <= 19055
                 &&& m >= 4 ==> ticks <= clock_group_bound(x,y,m)
-                &&& 4 <= m <= 5 || 4 <= m <= 15 && y <= 16384 ==> ticks <= 17100
+                &&& bounded_groups(y,m) ==> ticks <= 17100
                 &&& first_sweep_full(x,y,m) ==> ticks <= 6400
                 &&& first_sweep_needs_101(x,y,m) ==> ticks <= clock_101_bound(x,y,m)
                 &&& first_sweep_needs_111(x,y,m) ==> ticks <= clock_111_bound(x,y,m)
@@ -35164,7 +35164,9 @@ impl ColumnCall {
             &&& 1 <= l[6].value < 4 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+19055
             &&& 4 <= l[6].value < 28 ==> caller.active.vm.fuel <= w.next.active.vm.fuel
                 + clock_group_bound(l[0].value,l[1].value,l[6].value)
-            &&& 4 <= l[6].value <= 5 || 4 <= l[6].value <= 15 && l[1].value <= 16384
+            &&& 4 <= l[6].value < 28 && double_absent(l[0].value,l[1].value)
+                ==> l[6].value <= 9 && caller.active.vm.fuel <= w.next.active.vm.fuel+17100
+            &&& bounded_groups(l[1].value,l[6].value)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+17100
             &&& 1 <= l[6].value < 4 && short_divisors(l[0].value,l[1].value) && l[1].value != 3
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+3109
@@ -35263,7 +35265,9 @@ impl ColumnCall {
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+19055
             &&& 4 <= m < 28 && q.recorded(fs,trial,neg)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+clock_group_bound(x,y,m)
-            &&& (4 <= m <= 5 || 4 <= m <= 15 && y <= 16384) && q.recorded(fs,trial,neg)
+            &&& 4 <= m < 28 && double_absent(x,y) && q.recorded(fs,trial,neg)
+                ==> m <= 9 && caller.active.vm.fuel <= w.next.active.vm.fuel+17100
+            &&& bounded_groups(y,m) && q.recorded(fs,trial,neg)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+17100
             &&& 22 <= m < 28 && q.recorded(fs,trial,neg)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+17100
@@ -35334,6 +35338,9 @@ impl ColumnCall {
             let y = l[1].value;
             let sel = increment_bits(clock_guards(x,y,q.trial_mask()),l[6].value);
             q.emitted_trial(fs,clock,trial,guard,neg,8);
+            if 4 <= l[6].value < 28 && double_absent(x,y) {
+                double_limit(x,y,l[6].value);
+            }
             if 1 <= l[6].value < 4 && (y <= 4 || short_divisors(x,y)) {
                 q.small_clock_ticks();
             }
@@ -35929,7 +35936,9 @@ pub open spec fn clock_mixed_bound(x:u64,y:u64,m:u64) -> int {
 // The three grouped loops are also possible when 011 was excluded
 // by the four-round exception. No preset or eventual hit is needed.
 pub open spec fn group_body(a:u64,b:u64) -> int {
-    if a < 65536 || b <= 16384 {554} else {1924}
+    if a < 65536 || b <= 16384 {554}
+    else if a < 4294967296 || b <= 1073741824 {1235}
+    else {1924}
 }
 
 pub open spec fn group_cost(a:u64,b:u64) -> int
@@ -35938,8 +35947,15 @@ pub open spec fn group_cost(a:u64,b:u64) -> int
     if b == 0 {0} else {group_body(a,b)-29+group_cost(b,(a%b) as u64)}
 }
 
+// Subsequent divisors strictly decrease, so the first divisor alone
+// bounds each rate even when the dividend has all 64 bits set.
+pub open spec fn bounded_groups(y:u64,m:u64) -> bool {
+    4 <= m && (m <= 5 || m <= 8 && y <= 1073741824 || m <= 15 && y <= 16384)
+}
+
 proof fn group_cost_limit(a:u64,b:u64)
-    ensures 0 <= group_cost(a,b) <= (if b <= 16384 {525int} else {1895int})
+    ensures 0 <= group_cost(a,b) <= (if b <= 16384 {525int}
+        else if b <= 1073741824 {1206int} else {1895int})
         * crate::native_k5::divisions(a,b),
     decreases b,
 {
@@ -35950,6 +35966,71 @@ pub open spec fn clock_group_bound(x:u64,y:u64,m:u64) -> int {
     445+52*m+30+61+1020
         +24+trial_start_cost(x,y,m)+122*m+16+42*m
         +group_cost(x,y)+29*128
+}
+
+// The first scan alone cannot justify pruning: a proper prefix may
+// still supply either column, including on the last call.
+pub open spec fn double_absent(a:u64,b:u64) -> bool {
+    !chain_seen(a,b,12) && !chain_seen(a,b,15)
+}
+
+// Heights are zero-based. In a strictly ordered suffix each positive
+// remainder costs at least its width in the preceding dividend. Count
+// the excess over the narrow rate: 681 for a medium pair, 1370 for a
+// wide one. An excess above 2051 needs heights at least (48,31), so
+// no preceding 64-bit dividend can pay for another such suffix.
+spec fn double_shape(ha:u64,hb:u64,n:int,e:int) -> bool {
+    &&& 1 <= n <= 8 && ha > hb
+    &&& n >= 2 ==> ha >= 2 && hb >= 1
+    &&& n >= 3 ==> ha >= 4 && hb >= 2
+    &&& n >= 4 ==> ha >= 7 && hb >= 4
+    &&& n >= 5 ==> ha >= 12 && hb >= 7
+    &&& n >= 6 ==> ha >= 20 && hb >= 12
+    &&& n >= 7 ==> ha >= 33 && hb >= 20
+    &&& n >= 8 ==> ha >= 54 && hb >= 33
+    &&& e > 0 ==> ha >= 16 && hb >= 14
+    &&& e > 681 ==> ha >= 31 && hb >= 16
+    &&& e > 2051 ==> ha >= 48 && hb >= 31
+    &&& e <= 3421
+}
+
+#[verifier::spinoff_prover]
+proof fn double_suffix(a:u64,b:u64,ha:u64,hb:u64)
+    requires 0 < b < a,ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,double_absent(a,b),
+    ensures ({
+        let n = crate::native_k5::divisions(a,b);
+        double_shape(ha,hb,n,group_cost(a,b)-525*n)
+    }),
+    decreases b,
+{
+    trial_presets::double_drop(a,b,ha,hb);
+    assert((a >= 65536 ==> ha >= 16) && (a >= 4294967296 ==> ha >= 32)) by(bit_vector)
+        requires ha < 64,a >> ha == 1;
+    assert((b > 16384 ==> hb >= 14) && (b > 1073741824 ==> hb >= 30)) by(bit_vector)
+        requires hb < 64,b >> hb == 1;
+    let c = (a%b) as u64;
+    if c > 0 {
+        let hc = eleven_high(c);
+        let d = (ha-hb) as u64;
+        assert(hc < d) by(bit_vector) requires hc < 64,d < 64,c >> hc == 1,c >> d == 0;
+        double_suffix(b,c,hb,hc);
+    } else {
+        assert(crate::native_k5::divisions(b,0) == 0 && group_cost(b,0) == 0);
+    }
+}
+
+// The initial pair may be inverted. Charge it in full and begin the
+// strict width recurrence only after its remainder has been taken.
+proof fn double_limit(x:u64,y:u64,m:u64)
+    requires 4 <= m < 28,m == crate::native_k5::divisions(x,y),double_absent(x,y),
+    ensures m <= 9,clock_group_bound(x,y,m) <= 17100,
+{
+    let c = (x%y) as u64;
+    if c == 0 {assert(crate::native_k5::divisions(y,0) == 0);}
+    let hy = eleven_high(y);
+    let hc = eleven_high(c);
+    double_suffix(y,c,hy,hc);
+    assert(group_cost(x,y) <= 525*m+3421+1370);
 }
 
 pub open spec fn clock_111_bound(x:u64,y:u64,m:u64) -> int {
@@ -36761,7 +36842,7 @@ impl FinalScan {
             let ticks = 445+52*m+select.trial_cost()+select.guard_cost()+increment_ticks(m)+1020;
             &&& m < 4 ==> ticks <= 19055
             &&& m >= 4 ==> ticks <= clock_group_bound(l[0].value,l[1].value,m)
-            &&& 4 <= m <= 5 || 4 <= m <= 15 && l[1].value <= 16384 ==> ticks <= 17100
+            &&& bounded_groups(l[1].value,m) ==> ticks <= 17100
             &&& full ==> ticks <= 6400
             &&& first_sweep_needs_101(l[0].value,l[1].value,m) ==>
                 ticks <= clock_101_bound(l[0].value,l[1].value,m)
@@ -38339,6 +38420,88 @@ proof fn missing_high_drop(a:u64,b:u64,slot:u64,ha:u64,hb:u64)
     assert(trial_column(trial_word(a,b,k),b,j) == slot);
     assert(trial_seen(a,b,k,slot));
     assert(pair_seen(a,b,slot));
+}
+
+pub(super) proof fn double_drop(a:u64,b:u64,ha:u64,hb:u64)
+    requires 0 < b < a, ha < 64, hb < 64, a >> ha == 1, b >> hb == 1,
+        !pair_seen(a,b,12), !pair_seen(a,b,15),
+    ensures hb < ha, ((a%b) as u64) >> ((ha-hb) as u64) == 0,
+{
+    use crate::division_proof::trial_word;
+    use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod,
+        lemma_fundamental_div_mod_converse, lemma_mod_bound, lemma_mod_decreases,
+        lemma_mod_multiples_vanish, lemma_small_mod};
+
+    assert(hb <= ha) by(bit_vector)
+        requires b < a, ha < 64, hb < 64, a >> ha == 1, b >> hb == 1;
+    missing_high_drop(a,b,15,ha,hb);
+    let d = (ha-hb) as u64;
+    assert(d < 64 && d == ha.wrapping_sub(hb));
+    let p = a >> d;
+    let t = p >> 1u64;
+    assert(p >> hb == 1) by(bit_vector)
+        requires hb <= ha < 64, a >> ha == 1, d == ha.wrapping_sub(hb), p == a >> d;
+    assert(t < b) by(bit_vector)
+        requires hb < 64, p >> hb == 1, b >> hb == 1, t == p >> 1u64;
+
+    // At the preceding prefix, any common 1 in t and the difference
+    // would witness 100 or 111 according to the corresponding bit of b.
+    let delta = t.wrapping_sub(b);
+    if t != 0 {
+        assert(d < 63) by(bit_vector)
+            requires d < 64, p == a >> d, t == p >> 1u64, t != 0;
+        let k = (d+1) as u64;
+        assert(k < 64 && k == d.wrapping_add(1));
+        let h = t >> 1u64;
+        assert(a >> k == t && h < b) by(bit_vector)
+            requires d < 63, k == d.wrapping_add(1), p == a >> d,
+                t == p >> 1u64, h == t >> 1u64, t < b;
+        lemma_small_mod(h as nat,b as nat);
+        assert((h << 1u64) | (t & 1u64) == t) by(bit_vector)
+            requires h == t >> 1u64;
+        assert(trial_word(a,b,k) == t);
+        absent100_word(a,b,k);
+        if t & b & delta != 0 {
+            assert(slot_set(used_bits(0,t,b,delta,8),15)) by(bit_vector)
+                requires t & b & delta != 0;
+            unreduced_prefix(a,b,k,15);
+        }
+        assert(t & delta == 0) by(bit_vector)
+            requires t & (b ^ u64::MAX) & delta == 0, t & b & delta == 0;
+    } else {
+        assert(t & delta == 0) by(bit_vector) requires t == 0;
+    }
+
+    // Since t < b, the complement of the wrapped difference is b-t-1.
+    let available = delta ^ u64::MAX;
+    assert(t <= available) by(bit_vector)
+        requires t & delta == 0, available == delta ^ u64::MAX;
+    assert(available as u128 + t as u128 + 1u128 == b as u128) by(bit_vector)
+        requires t < b, delta == t.wrapping_sub(b), available == delta ^ u64::MAX;
+    assert(p as u128 <= 2u128 * (t as u128) + 1u128) by(bit_vector)
+        requires t == p >> 1u64;
+    assert(p == b);
+    if d == 0 {
+        assert(p == a) by(bit_vector) requires d == 0, p == a >> d;
+    }
+    assert(hb < ha);
+
+    let m = pow2(d as nat) as int;
+    let low = a as int % m;
+    lemma_pow2_pos(d as nat);
+    vstd::bits::lemma_u64_shr_is_div(a,d);
+    assert(a as int / m == b as int);
+    lemma_fundamental_div_mod(a as int,m);
+    lemma_mod_bound(a as int,m);
+    vstd::arithmetic::mul::lemma_mul_is_commutative(m,b as int);
+    assert(a as int == b as int * m + low);
+    lemma_mod_multiples_vanish(m,low,b as int);
+    lemma_mod_decreases(low as nat,b as nat);
+    let c = (a%b) as u64;
+    assert(c as int == low % b as int);
+    assert(0 <= c < m);
+    lemma_fundamental_div_mod_converse(c as int,m,0,c as int);
+    vstd::bits::lemma_u64_shr_is_div(c,d);
 }
 
 use vstd::arithmetic::power2::{pow2,lemma_pow2_adds,lemma_pow2_pos};
@@ -46404,6 +46567,8 @@ impl GeneralPrefix {
             &&& v.slots[0].value == seeded(r.entered.active.slots[0].value,b) && v.slots[2].value == b
             &&& v.slots[14].value == 0
             &&& r.entered.active.slots[1].value < 65536 || b <= 16384 ==> v.slots[4].value < 32768
+            &&& r.entered.active.slots[1].value < 4294967296 || b <= 1073741824
+                ==> v.slots[4].value < 2147483648
             &&& v.slots[9].value == first_one(b) && v.slots[10].value == b.wrapping_add(first_one(b))
             &&& r.entered.active.vm.fuel <= v.vm.fuel+107+58*(if ha > hb {ha-hb-1} else {0int})
         },
@@ -46422,6 +46587,8 @@ impl GeneralPrefix {
         let p = self.code.at[108].active.slots[4].value;
         let n = self.visits.len() as u64;
         assert(a < 65536 || b <= 16384 ==> p < 32768) by(bit_vector)
+            requires 1 <= n < 64,p == a >> n,p < (if b >> 63 == 0 {b << 1} else {u64::MAX});
+        assert(a < 4294967296 || b <= 1073741824 ==> p < 2147483648) by(bit_vector)
             requires 1 <= n < 64,p == a >> n,p < (if b >> 63 == 0 {b << 1} else {u64::MAX});
     }
 
@@ -47126,7 +47293,9 @@ impl GeneralPrefix {
             }),
         ensures slot_set(r.exit.active.vm.stack.last().value,slot) == goal(self.code.at[119].active.slots,slot),
             self.code.at[119].active.vm.fuel <= r.exit.active.vm.fuel
-                + if self.code.at[119].active.slots[4].value < 32768 {440int} else {1810int},
+                + (if self.code.at[119].active.slots[4].value < 32768 {440int}
+                    else if self.code.at[119].active.slots[4].value < 2147483648 {1020int}
+                    else {1810int}),
     {
         reveal(last_code);
         self.gap_result(r,fs,id,slots,neg,slot);
@@ -47148,6 +47317,9 @@ impl GeneralPrefix {
         } else if only_last(s) {
             assert(z[192].active.slots[4] == p);
             self.select_last(r,fs,id);
+            // The single-column tail is charged separately from the grouped loops.
+            assert(z[119].active.vm.fuel <= r.exit.active.vm.fuel
+                + if p.value < 32768 {287int} else {1020int});
             last_answer(s,m[4].value,m[2].value,m[7].value,m[8].value,slot);
         } else {
             assert(self.grouped());
@@ -48041,15 +48213,15 @@ proof fn scan(v:Seq<SumPart>,fs:Seq<Function>,id:usize,f:int,entry:RowPoint,end:
         &&& m[4].value <= l[4].value
         &&& v[i].at[head(f)].active.vm.fuel == end.active.vm.fuel + 8 + paid_cost(f,v.len()-i-1)
         &&& v[i].at[head(f)].active.vm.fuel <= end.active.vm.fuel + 8 +
-            (if f == 0 {if l[4].value < 32768 {0int} else {918int}} else if f == 1 {392int} else {196int})
+            (if f == 0 {if l[4].value < 2147483648 {0int} else {918int}} else if f == 1 {392int} else {196int})
         &&& f == 0 ==> m[14] == l[14]
     }),
 {
     let p = v[i].at[head(f)].active.slots[4].value;
-    let groups = if f == 0 {if p < 32768 {0int} else {17int}} else if f == 1 {8int} else {4int};
+    let groups = if f == 0 {if p < 2147483648 {0int} else {17int}} else if f == 1 {8int} else {4int};
     if f == 0 {
-        if p < 32768 {
-            assert((p >> 31) >> 0 == 0) by(bit_vector) requires p < 32768;
+        if p < 2147483648 {
+            assert((p >> 31) >> 0 == 0) by(bit_vector) requires p < 2147483648;
         } else {
             assert((p >> 31) >> 34 == 0) by(bit_vector);
         }
@@ -48255,7 +48427,7 @@ impl GeneralPrefix {
             &&& valid(m) && goal(m,slot) == goal(c.at[208].active.slots,slot)
             &&& m[14].value == 0
             &&& m[4].value <= a.slots[4].value
-            &&& a.vm.fuel <= v.vm.fuel + 26 + (if a.slots[4].value < 32768 {0int} else {918int})
+            &&& a.vm.fuel <= v.vm.fuel + 26 + (if a.slots[4].value < 2147483648 {0int} else {918int})
             &&& if c.trial_start_taken(250) {v.vm.frame.pc == 251 && m[4].value < m[15].value}
                 else {v.vm.frame.pc == 258 && m[4].value < 2147483648}
         }),
@@ -48464,7 +48636,9 @@ impl GeneralPrefix {
             }),
         ensures slot_set(r.exit.active.vm.stack.last().value,slot) == goal(self.code.at[208].active.slots,slot),
             self.code.at[208].active.vm.fuel <= r.exit.active.vm.fuel
-                + (if self.code.at[208].active.slots[4].value < 32768 {350int} else {1720int}),
+                + (if self.code.at[208].active.slots[4].value < 32768 {350int}
+                    else if self.code.at[208].active.slots[4].value < 2147483648 {802int}
+                    else {1720int}),
     {
         reveal(GeneralPrefix::group_steps);
         self.wide_pass(fs,id,slot);

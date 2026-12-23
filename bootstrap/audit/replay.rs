@@ -2762,7 +2762,9 @@ mod call_regressions {
     }
 
     fn group_base(a:u64,b:u64) -> usize {
-        if b<=16384 || a<65536 {554} else {1924}
+        if a<65536 || b<=16384 {554}
+        else if a<4294967296 || b<=1073741824 {1235}
+        else {1924}
     }
 
     fn group_body_limit(a:u64,b:u64) -> usize {
@@ -2813,6 +2815,21 @@ mod call_regressions {
                     assert_eq!(stack,[literal(42)]);
                 }
             }
+        }
+        for (a,b,base) in [
+            (65535,32769,554),(65536,32769,1235),(65537,32769,1235),
+            (131074,16383,554),(131074,16384,554),(131074,16385,1235),
+            ((1<<32)-1,(1<<31)+1,1235),(1<<32,(1<<31)+1,1924),
+            ((1<<32)+1,(1<<31)+1,1924),
+            ((1<<32)+2,(1<<30)-1,1235),((1<<32)+2,1<<30,1235),
+            ((1<<32)+2,(1<<30)+1,1924),
+        ] {
+            assert_eq!(group_base(a,b),base,"{a}/{b}");
+            let seed=0xf700;
+            let want=(1..64).fold(seed,|mask,k| mask|scalar_final(a>>k,b,false).1);
+            let (value,body,_)=measure_hard_slot(&fs,hard,seed,a,b);
+            assert_eq!(value,want,"{a}/{b}");
+            assert!(body<=group_body_limit(a,b),"{a}/{b}: {body}");
         }
     }
 
@@ -3118,35 +3135,61 @@ mod call_regressions {
         y:u64,
         remainders:&'static [u64],
         first:(u64,usize),
-        // Returned mask, exact body ticks when recorded, and the three
+        // Returned mask, exact body ticks, and the three
         // group loop visits including any terminating check.
-        children:&'static [(u64,Option<usize>,[usize;3])],
-        trial_ticks:Option<usize>,
+        children:&'static [(u64,usize,[usize;3])],
+        trial_ticks:usize,
     }
 
     const GROUP_SCAN_CASES: &[GroupClockCase] = &[
         GroupClockCase {x:11,y:27,remainders:&[11,5,1,0],first:(0x6f00,486),
-            children:&[(0xef00,None,[1,0,2]),(0xef00,None,[0,0,0]),
-                (0xef00,None,[0,0,0]),(0xef00,Some(31),[0,0,0])],trial_ticks:None},
+            children:&[(0xef00,369,[1,0,2]),(0xef00,149,[0,0,0]),
+                (0xef00,149,[0,0,0]),(0xef00,31,[0,0,0])],trial_ticks:1368},
         GroupClockCase {x:7,y:31,remainders:&[7,3,1,0],first:(0x4f00,479),
-            children:&[(0x4f00,Some(93),[0,0,0]);4],trial_ticks:Some(1035)},
+            children:&[(0x4f00,93,[0,0,0]);4],trial_ticks:1035},
         GroupClockCase {x:4294967489,y:2147483739,remainders:&[11,5,1,0],first:(0x6f00,486),
-            children:&[(0xef00,Some(1022),[2,9,5]),(0xef00,Some(1195),[0,0,0]),
-                (0xef00,Some(149),[0,0,0]),(0xef00,Some(31),[0,0,0])],trial_ticks:Some(3067)},
+            children:&[(0xef00,1022,[2,9,5]),(0xef00,1195,[0,0,0]),
+                (0xef00,149,[0,0,0]),(0xef00,31,[0,0,0])],trial_ticks:3067},
         GroupClockCase {x:22,y:54,remainders:&[22,10,2,0],first:(0x6f00,486),
-            children:&[(0xff00,Some(211),[0,0,0])],trial_ticks:Some(734)},
+            children:&[(0xff00,211,[0,0,0])],trial_ticks:734},
         GroupClockCase {x:13835058055282163714,y:9223372036854775809,
             remainders:&[4611686018427387905,4611686018427387904,1,0],first:(0x7700,509),
-            children:&[(0x7700,Some(544),[0,0,0]),(0xf700,Some(539),[0,0,0]),
-                (0xf700,Some(100),[0,0,0]),(0xf700,Some(3860),[1,0,2])],trial_ticks:Some(5736)},
+            children:&[(0x7700,544,[0,0,0]),(0xf700,539,[0,0,0]),
+                (0xf700,100,[0,0,0]),(0xf700,3860,[1,0,2])],trial_ticks:5736},
     ];
 
-    // Medium chains with multiple gaps, including a large first dividend
-    // above a small divisor and a wider packed-prefix input.
-    const GROUP_MEDIUM_CASES: [(u64,u64,u64);5] = [
-        (169,420,6),(u64::MAX-32,27,6),(5275648,27557888,6),
-        (1597,987,15),(2584,1597,16),
+    // For the #127 controls, pin the subtraction mask over all original pairs.
+    const GROUP_MEDIUM_CASES: &[(u64,u64,u64,Option<u64>)] = &[
+        (169,420,6,None),(u64::MAX-32,27,6,None),(5275648,27557888,6,None),
+        (1597,987,15,None),(2584,1597,16,None),
+        (255,8191,6,Some(0x4f00)),(2097151,8191,6,Some(0x4f00)),
+        (7936,7681,6,Some(0xff00)),
+        // (2^p-1) % (2^q-1) = 2^(p%q)-1.
+        (8191,2097151,7,Some(0x4f00)),((1<<34)-1,2097151,7,Some(0x4f00)),
+        (2097151,(1<<34)-1,8,Some(0x4f00)),((1<<55)-1,(1<<34)-1,8,Some(0x4f00)),
+        ((1<<39)-1,u64::MAX,8,Some(0x4f00)),
+        ((1<<34)-1,(1<<55)-1,9,Some(0x4f00)),
     ];
+
+    const DOUBLE_ABSENCE_SLOTS: u64 = (1<<12) | (1<<15);
+
+    fn restoring_pair(a:u64,b:u64) -> (u64,u64) {
+        // Observe each trial before restoring it, including trials that borrow.
+        let (mut remainder,mut mask)=(0,0);
+        for i in (0..64).rev() {
+            let trial=(remainder<<1)|((a>>i)&1);
+            let (mut difference,mut borrow)=(0,0);
+            for j in 0..64 {
+                let x=(trial>>j)&1;
+                let y=(b>>j)&1;
+                mask|=1<<(8+4*x+2*y+borrow);
+                difference|=(x^y^borrow)<<j;
+                borrow=u64::from(x<y+borrow);
+            }
+            remainder=if borrow==0 {difference} else {trial};
+        }
+        (remainder,mask)
+    }
 
     fn mixed_prefix_cost(mut a:u64,mut b:u64) -> usize {
         let mut cost=0;
@@ -3191,6 +3234,8 @@ mod call_regressions {
         assert!(checked(&fs),"{:?}",&fs[trial].code[132..]);
         let mut paths=0;
         let mut run=|fs:&[Function],x:u64,y:u64,count:u64| {
+            let original_mask=GROUP_MEDIUM_CASES.iter()
+                .find(|case| (case.0,case.1)==(x,y)).and_then(|case| case.3);
             let group_case=GROUP_SCAN_CASES.iter().find(|case| (case.x,case.y)==(x,y));
             let (short_first, short_children): (_, &[ShortClockChild]) = match (x,y) {
                 (0,5) => ((0x0e00,255), &[
@@ -3236,6 +3281,11 @@ mod call_regressions {
             if let Some(case)=group_case {
                 assert_eq!((sel,ticks,b),(case.first.0,case.first.1,0),"{x}/{y} first scan");
             }
+            if let Some(mask)=original_mask {
+                let first=if mask & DOUBLE_ABSENCE_SLOTS==0 {0x4f00} else {0x6f00};
+                let fee=53+101*count as usize+7*usize::from(first==0x6f00);
+                assert_eq!((sel,ticks,b),(first,fee,0),"{x}/{y} first scan");
+            }
             let scan_limit=trial_start+10+(if count<4 {260} else {122})*count as usize;
             assert!(ticks <= scan_limit,"final scan {x}/{y} at {ticks}");
             let mut vm=interpreter(fs,ticks);
@@ -3252,7 +3302,7 @@ mod call_regressions {
                     "{x}/{y} cost {ticks}: {err}");
                 assert_eq!(stack,[literal(42)]);
                 assert_eq!(first_visits,count as usize+1);
-                if !short_children.is_empty() || group_case.is_some()
+                if !short_children.is_empty() || group_case.is_some() || original_mask.is_some()
                     || (count>=4 && matches!(sel,24320|32512|61184)) {
                     let mut short=interpreter(fs,ticks-1);
                     let mut state=[Word::default();64];
@@ -3473,11 +3523,22 @@ mod call_regressions {
                     }
                     assert_eq!(argv.len(),1);
                     assert_eq!(argv[0].value,sel,"{x}/{y} at {u}/{v}");
+                    if original_mask.is_some() {
+                        let (remainder,mask)=restoring_pair(u,v);
+                        assert_eq!(remainder,u%v,"{x}/{y} at {u}/{v}");
+                        assert_eq!(argv[0].value,seed|mask,"{x}/{y} at {u}/{v}");
+                        if (u,v)==(7936,7681) {
+                            assert_eq!((remainder,mask & DOUBLE_ABSENCE_SLOTS),(255,0x1000));
+                        }
+                    }
                     if let Some(case)=group_case {
                         let (mask,fee,groups)=case.children[visits-1];
                         assert_eq!(sel,mask,"{x}/{y} at {u}/{v}");
-                        if let Some(fee)=fee { assert_eq!(body,fee,"{u}/{v}"); }
+                        assert_eq!(body,fee,"{u}/{v}");
                         assert_eq!(grouped_visits(fs,hard,&sub.stats),groups,"{u}/{v}");
+                    }
+                    if group_case.is_some() || original_mask.is_some() {
+                        let groups=grouped_visits(fs,hard,&sub.stats);
                         for j in 0..3 { group_total[j]+=groups[j]; }
                         // The real caller has the result on its stack before >sel.
                         let budget=ticks-1;
@@ -3497,7 +3558,7 @@ mod call_regressions {
                     if let Some(case)=mix_case {
                         assert_eq!(Some(&(sel,body)),case.6.get(visits-1),"{x}/{y} at {u}/{v}");
                     }
-                    if mix_case.is_some() || group_case.is_some() {
+                    if mix_case.is_some() || group_case.is_some() || original_mask.is_some() {
                         for budget in [body,body-1] {
                             let mut exact=interpreter(fs,budget);
                             let mut slots=[Word::default();64];
@@ -3548,7 +3609,15 @@ mod call_regressions {
                 }
                 if let Some(case)=group_case {
                     assert_eq!(visits,case.children.len()+usize::from(v==0),"{x}/{y}");
-                    if let Some(fee)=case.trial_ticks { assert_eq!(ticks,fee,"{x}/{y}"); }
+                    assert_eq!(ticks,case.trial_ticks,"{x}/{y}");
+                }
+                if let Some(mask)=original_mask {
+                    let expected=if mask & DOUBLE_ABSENCE_SLOTS==0 {
+                        (count as usize+1,0,mask)
+                    } else {
+                        (2,255,mask)
+                    };
+                    assert_eq!((visits,v,sel),expected,"{x}/{y} proper scan");
                 }
                 // Exclude the caller's 14 ticks. The body excludes the four arguments.
                 match (x,y) {
@@ -3584,7 +3653,7 @@ mod call_regressions {
                     }
                     assert_eq!(vm.stats.ticks,budget);
                     assert_eq!(vm.stats.loop_visits[&fs[trial].code[132].pos],visits);
-                    if group_case.is_some() {
+                    if group_case.is_some() || original_mask.is_some() {
                         assert_eq!(grouped_visits(fs,hard,&vm.stats),group_total,"{x}/{y}");
                     }
                     if !short_children.is_empty() {
@@ -3633,7 +3702,7 @@ mod call_regressions {
         for case in GROUP_SCAN_CASES {
             assert!(!run(&fs,case.x,case.y,case.remainders.len() as u64));
         }
-        for (x,y,n) in GROUP_MEDIUM_CASES { run(&fs,x,y,n); }
+        for &(x,y,n,_) in GROUP_MEDIUM_CASES { run(&fs,x,y,n); }
         let (mut x,mut y)=(1,1);
         for count in 1..28 {
             let full=run(&fs,x,y,count);
@@ -4004,15 +4073,39 @@ mod call_regressions {
                 let (mut a,mut b)=(x,y);
                 let (mut mask,start)=trial_preset(x,y,n as u64);
                 let mut group_fees=0;
+                let (mut original_mask,mut bad_width)=(0,None);
                 while b!=0 {
+                    let (r,pair_mask)=restoring_pair(a,b);
+                    assert_eq!(r,a%b,"{x}/{y} at {a}/{b}");
+                    original_mask|=pair_mask;
+                    if a>b {
+                        let width=|word:u64| u64::BITS-word.leading_zeros();
+                        if width(a)<width(b)+width(r) || width(a)<=width(b) {
+                            bad_width.get_or_insert((a,b,r));
+                        }
+                    }
                     group_fees+=group_base(a,b)-29;
-                    (a,b)=(b,a%b);
+                    (a,b)=(b,r);
                 }
                 let group_limit=1596+start+216*n+29*128+group_fees;
                 assert!(used<=group_limit,"{x}/{y}: {used} > {group_limit}");
+                let board_mask=(8..16).fold(0,|s,i| s|(u64::from(columns[i]!="ok")<<i));
+                assert_eq!(original_mask,board_mask,"{x}/{y} original trials");
+                if original_mask & DOUBLE_ABSENCE_SLOTS==0 {
+                    assert!(n<=9,"{x}/{y}: {n} double-absence rounds");
+                    assert_eq!(bad_width,None,"{x}/{y} double-absence widths");
+                    assert!(group_limit<=17100,"{x}/{y}: {group_limit}");
+                }
+                if (x,y)==(7936,7681) {
+                    assert_eq!(original_mask & DOUBLE_ABSENCE_SLOTS,DOUBLE_ABSENCE_SLOTS);
+                    assert_eq!(bad_width,Some((7936,7681,255)));
+                }
+                if (x,y)==((1<<34)-1,(1<<55)-1) {
+                    assert_eq!(group_limit,15441);
+                }
                 if (x,y)==(1597,987) { assert_eq!(group_limit,16466); }
                 if (x,y)==(2584,1597) { assert_eq!(group_limit,17207); }
-                if n<=5 || n<=15 && y<=16384 {
+                if n<=5 || n<=8 && y<=1073741824 || n<=15 && y<=16384 {
                     assert!(group_limit<=17100,"{x}/{y}: {group_limit}");
                     assert!(used<=17100,"{x}/{y}: {used}");
                 }
@@ -4076,14 +4169,12 @@ mod call_regressions {
                 assert_eq!(nodes,remainders.as_bytes(),"{x}/{y}");
                 let mask=(8..16).fold(0,|s,i| s|(u64::from(columns[i]!="ok")<<i));
                 assert_eq!(mask,case.children.last().unwrap().0,"{x}/{y}");
-                if let Some(fee)=case.trial_ticks {
-                    // For these four-round samples the guard contributes three
-                    // nonzero columns, plus one when any divisor is even.
-                    let even=matches!((x,y),(22,54)|(13835058055282163714,9223372036854775809));
-                    let board_fee=20*41+7*(6+mask.count_ones() as usize)+22*(3+usize::from(even));
-                    let expected=445+52*n+14+fee+23+7*usize::from(even)+61+board_fee;
-                    assert_eq!(used,expected,"{x}/{y}");
-                }
+                // For these four-round samples the guard contributes three
+                // nonzero columns, plus one when any divisor is even.
+                let even=matches!((x,y),(22,54)|(13835058055282163714,9223372036854775809));
+                let board_fee=20*41+7*(6+mask.count_ones() as usize)+22*(3+usize::from(even));
+                let expected=445+52*n+14+case.trial_ticks+23+7*usize::from(even)+61+board_fee;
+                assert_eq!(used,expected,"{x}/{y}");
             }
             // The last instruction pushes zero after all output has been appended.
             let (g,s,r,used,result) = run(&fs,n as u64,exact-1,Some((x,y)));
@@ -4117,7 +4208,7 @@ mod call_regressions {
         for case in GROUP_SCAN_CASES {
             assert_eq!(check_full(case.x,case.y),case.remainders.len());
         }
-        for (x,y,n) in GROUP_MEDIUM_CASES { assert_eq!(check_full(x,y),n as usize); }
+        for &(x,y,n,_) in GROUP_MEDIUM_CASES { assert_eq!(check_full(x,y),n as usize); }
         for (a,b,n,why) in [(1,0,0,"zero divisor"),(1,1,2,"tick count")] {
             let (text,sound,_,_,result) = run(&fs,n,TICK_LIMIT,Some((a,b)));
             assert!(result.unwrap_err().contains(why));
