@@ -129,7 +129,7 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
 // replay still accepts other programs. The parser rejects duplicate names.
 // verus-boundary ece3bdcce1b9ac1b862a0ccbca59cfb791381fb20312be8f643b950cac8c8057 从同一份编译器源码解析函数名和唯一的列证明调用位置，交给已证入口和行参数检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
-    use omega64lang_core::front_guard::{check_ordered_render, check_render_rows};
+    use omega64lang_core::front_guard::{check_ordered_publication, check_render_rows};
     let program = source::parse(input)?;
     let names = program.iter()
         .map(|function| source::function_name(input, function))
@@ -137,7 +137,7 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     let id = |name: &str| names.iter().position(|&n| n == name)
         .ok_or_else(|| format!("compiler source: missing function {name}"));
     let render = id("render")?;
-    if !check_ordered_render(&program, input, id("main")?, id("op_names")?, id("ordered")?, render) {
+    if !check_ordered_publication(&program, input, id("main")?, id("op_names")?, id("ordered")?, render) {
         return Err("compiler source: invalid main or ordered render arguments".into());
     }
     let parent = id("sel_column_proofs")?;

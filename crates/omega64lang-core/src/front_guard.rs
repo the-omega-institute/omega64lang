@@ -20792,7 +20792,7 @@ pub closed spec fn ordered_publication_code(fs:Seq<Function>,bytes:Seq<u8>,main:
 /// Additional sites in ordered mode. The part source comes from parts[part],
 /// not the input holding the initial state and transition rules.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> ordered_publication_code(fs@,bytes@,main,names,ordered,render),
+    ensures ok ==> ordered_render_code(fs@,bytes@,main,names,ordered,render),
 ))]
 pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
     ordered:usize,render:usize) -> bool {
@@ -20826,7 +20826,23 @@ pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
         && matches!(d[261].kind,Kind::Local(Get(14))) && matches!(d[262].kind,Kind::Local(Get(21)))
         && matches!(d[263].kind,Kind::Local(Get(1))) && matches!(d[264].kind,Kind::Local(Get(2)))
         && matches!(d[265].kind,Kind::Call(k) if k == render)
-        && matches!(d[266].kind,Kind::Op(22)) && matches!(d[267].kind,Kind::Local(Get(21)))
+}
+
+/// Check the publication tail separately. Keeping this proof boundary apart
+/// from the historical render check prevents the extra producer predicate from
+/// entering the large op_names proof while the public compiler gate still
+/// requires both checks.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> ordered_publication_code(fs@,bytes@,main,names,ordered,render),
+))]
+pub fn check_ordered_publication(fs:&[Function],bytes:&[u8],main:usize,names:usize,
+    ordered:usize,render:usize) -> bool {
+    use Local::Get;
+    if !check_ordered_render(fs,bytes,main,names,ordered,render) {
+        return false;
+    }
+    let d = &fs[ordered].code;
+    matches!(d[266].kind,Kind::Op(22)) && matches!(d[267].kind,Kind::Local(Get(21)))
         && check_column_text(d[268].kind,bytes,PART_EXTENSION)
         && matches!(d[269].kind,Kind::Local(Get(14)))
         && matches!(d[270].kind,Kind::Call(k) if k < ordered && check_publish(fs,k))
