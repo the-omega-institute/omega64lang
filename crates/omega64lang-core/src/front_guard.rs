@@ -22100,7 +22100,7 @@ impl OrderedParts {
         let d = v.scan.request.callers.len();
         &&& v.test.ordered_index_test(fs,id,v.request.points[0])
         &&& v.request.ordered_part_steps(fs,bytes,id,v.scan)
-        &&& v.scan.render_steps(fs) && v.scan.caller.call(fs,v.scan.entry)
+        &&& v.scan.render_steps(fs)
         &&& u.kept_path(fs,bytes,t,t as nat+1) && u.ready.len() >= 4
         &&& u.points[0] == v.scan.request && u.points[1] == v.scan.render
         &&& u.points[3] == v.scan.caller && u.points[4] == v.scan.entry
@@ -22108,6 +22108,30 @@ impl OrderedParts {
         &&& u.points.last().callers.len() == d && u.points.last().active.vm.frame.pc == 272
         &&& u.points.last().active.vm.frame.base == u.points.last().active.vm.stack.len()
         &&& v.back.steps(fs,id,u.points.last(),self.at(i+1))
+    }
+
+    // The request, the two local loads and the following call are
+    // adjacent in this visit. A successful Call cannot move or resume.
+    #[verifier::spinoff_prover]
+    proof fn ordered_parse_call(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,
+        parse:usize,render:usize,parent:usize,pc:int,i:int)
+        requires 0 <= i < self.reads.len(), self.visit(fs,bytes,id,i),
+            render_rows(fs,parse,render,parent,pc),
+            self.reads[i].scan.request.active.kind(fs) == Kind::Call(render),
+        ensures self.reads[i].scan.caller.call(fs,self.reads[i].scan.entry),
+    {
+        reveal(render_rows);
+        let u = self.reads[i].body;
+        let p = u.points;
+        assert(p[1].active.id == render && p[1].active.vm.frame.pc == 0);
+        assert(u.edge(fs,bytes,1));
+        assert(p[1].moved(fs,bytes,p[2],u.ready[1]));
+        assert(p[2].active.vm.frame.pc == 1);
+        assert(u.edge(fs,bytes,2));
+        assert(p[2].moved(fs,bytes,p[3],u.ready[2]));
+        assert(p[3].active.kind(fs) == Kind::Call(parse));
+        assert(u.edge(fs,bytes,3));
+        assert(p[3].call(fs,p[4]));
     }
 
     /// Trace boundaries are observations. No visit count, table length,
@@ -22327,6 +22351,10 @@ impl OrderedParts {
         assert(v.request.points[0].active.slots[10].value == j);
         assert(self.visit(fs,bytes,id,j));
         assert(between.ordered_part_interval(fs,bytes,n,push,v.request));
+        self.ordered_index_start(fs,bytes,main,names,id,render,launch,table,input);
+        self.ordered_index_prefix(fs,bytes,main,names,id,render,j as nat);
+        self.ordered_unread_request(fs,bytes,main,names,id,render,j as nat);
+        self.ordered_parse_call(fs,bytes,id,parse,render,parent,pc,j);
         launch.ordered_part_input(fs,bytes,main,names,id,render,table,prior,push,between,
             v.request,v.scan,parse,parent,pc,input,s);
     }
@@ -27911,6 +27939,7 @@ impl OrderedScan {
         let save = v.body.points[v.body.ready.len()-7].heaps.last();
         assert(save.words()[t as int] == h.words()[t as int]);
         self.ordered_unread_token(i,save,t);
+        out.ordered_parse_call(fs,bytes,id,parse,render,parent,pc,i);
         RowTrace::parse_render_calls(fs,v.scan,parse,render,parent,pc,self.source_bytes(i));
         let mid = v.scan.render.active;
         assert(mid.slots[1] == args[args.len()-3]);
@@ -33368,6 +33397,19 @@ impl ClockSelect {
     }
 }
 
+/// With all trial slots known, parity selects one of two board costs.
+proof fn saturated_clock_ticks(x:u64,y:u64,m:u64)
+    requires m >= 28, m == crate::native_k5::divisions(x,y),
+    ensures board_ticks(increment_bits(clock_guards(x,y,65280),m),20)
+        == (if divisor_mask(x,y,1) == 0 {1006int} else {984int}),
+{
+    clock_guard_mask(x,y,65280);
+    // All four increments apply. Bits 3 and 7 stay clear, and bit 16
+    // alone depends on whether the chain contained an even divisor.
+    assert(board_ticks(increment_bits(65280u64|917504u64|65536u64,4),20) == 1006) by(compute_only);
+    assert(board_ticks(increment_bits(65280u64|917504u64|0u64,4),20) == 984) by(compute_only);
+}
+
 impl ColumnCall {
     /// Link the continuous expansion trace to the actual appended bytes.
     /// Below saturation the selector must still supply the trial evidence.
@@ -33401,6 +33443,8 @@ impl ColumnCall {
             let e = w.next.heaps.last();
             let dst = l[3].value as int;
             let text = board_text(expected_clock_keys(l[0].value,l[1].value),21);
+            &&& crate::native_k5::divisions(l[0].value,l[1].value) >= 28 ==>
+                caller.active.vm.fuel <= w.next.active.vm.fuel+6335
             &&& e.words()[dst]@ == h.words()[dst]@ + text
             &&& text.len() <= 624
             &&& e.used() <= h.used()+3824 && e.active() <= h.active()+3824
@@ -33456,6 +33500,7 @@ impl ColumnCall {
             &&& m < 28 ==> q.entered.active.slots[0] == l[0]
                 && q.entered.active.slots[1] == l[1] && q.entered.active.slots[2].value == m
             &&& m >= 28 ==> q.trial_mask() == 65280 && q.trial_cost() == 9
+            &&& m >= 28 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+6335
             &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> {
                 &&& board_flags(sel) == expected_clock_keys(x,y)
                 &&& e.words()[s]@ == h.words()[s]@ + cat_words(&z,l[5].value,expected_clock_keys(x,y),21)
@@ -33512,6 +33557,7 @@ impl ColumnCall {
                 q.emitted_trial(fs,clock,trial,guard,neg,slot);
             }
             clock_keys_exact(x,y,q.trial_mask(),l[6].value);
+            if l[6].value >= 28 { saturated_clock_ticks(x,y,l[6].value); }
         }
         let v = w.before_increment();
         let r = v.active.slots;
@@ -33963,6 +34009,25 @@ pub open spec fn last_trials(a:u64,b:u64,sel:u64,short:bool) -> (u64,int,bool)
     }
 }
 
+// The last trial of a pair includes a call to div_used only below four
+// divisions. A completed mask skips both the advance and the final test.
+proof fn final_trial_ticks(a:u64,b:u64,mask:u64,short:bool)
+    ensures 0 <= crate::native_k5::divisions(a,b),
+        last_trials(a,b,mask,short).1 <= 10 +
+        (if short { 260 * crate::native_k5::divisions(a,b) }
+         else { 122 * crate::native_k5::divisions(a,b) }),
+    decreases b,
+{
+    if b != 0 {
+        let n = crate::division_proof::trial_word(a,b,0);
+        let out = clock_final_bits(mask,a,b,short);
+        let r = (a%b) as u64;
+        final_trial_ticks(b,r,out,short);
+        assert(crate::native_k5::divisions(a,b) == 1+crate::native_k5::divisions(b,r));
+        assert(clock_final_ticks(n,b,short) <= if short {232int} else {94int});
+    }
+}
+
 pub struct FinalScan {
     pub visits: Seq<EuclidGuard>,
     pub rounds: Seq<ClockFinal>,
@@ -34226,6 +34291,37 @@ impl ProperScan {
         }
     }
 
+    // Count only the time between child entry and exit. Argument
+    // transfer is already part of the 23 or 14 ticks in cost().
+    pub open spec fn body_ticks(self,i:int) -> int
+        decreases self.rounds.len()-i,
+    {
+        if i >= self.rounds.len() { 0 } else {
+            let r = self.rounds[i];
+            r.entered.active.vm.fuel - r.exit.active.vm.fuel + self.body_ticks(i+1)
+        }
+    }
+
+    proof fn dispatch_ticks(self,i:int,slots:usize,hard:usize,count:u64)
+        requires 0 <= i <= self.rounds.len(),
+            forall |j:int| i <= j < self.rounds.len() ==> #[trigger] self.aligned(j,slots,hard,count),
+        ensures self.charge(i) <= self.body_ticks(i) + 10 +
+            (if count < 4 { 51 * (self.rounds.len()-i) }
+             else { 42 * (self.rounds.len()-i) }),
+        decreases self.rounds.len()-i,
+    {
+        if i < self.rounds.len() {
+            assert(self.aligned(i,slots,hard,count));
+            let r = self.rounds[i];
+            assert(r.start().active.slots[2].value == count);
+            if self.full && i+1 == self.rounds.len() {
+                assert(self.body_ticks(i+1) == 0);
+            } else {
+                self.dispatch_ticks(i+1,slots,hard,count);
+            }
+        }
+    }
+
     pub open spec fn aligned(self,i:int,slots:usize,hard:usize,count:u64) -> bool {
         let h = self.visits[i].head.active.slots;
         let r = self.rounds[i];
@@ -34383,6 +34479,14 @@ impl FinalScan {
             &&& self.returns == r.2
             &&& select.trial_cost() == 14 + trial_start_cost(x,y,count) + r.1
                 + if r.2 {0int} else {scan.charge(0)+6}
+            // The first scan needs at most 260 or 122 ticks per pair.
+            // Only a non-full mask enters the second loop. Charge each
+            // child body once, separately from its argument transfer.
+            &&& select.trial_cost() <= 24 + trial_start_cost(x,y,count)
+                + (if count < 4 {260 * count} else {122 * count})
+                + if r.2 {0int} else {
+                    16 + (if count < 4 {51 * count} else {42 * count}) + scan.body_ticks(0)
+                }
             &&& if r.2 {select.trial_mask() == 65280} else {
                 &&& scan.outcome(0) && scan.start() == self.exit
                 &&& scan.start().active.slots[0] == l[0] && scan.start().active.slots[1] == l[1]
@@ -34394,8 +34498,13 @@ impl FinalScan {
         }),
     {
         self.selected(fs,board,id,guard,neg,used,prefix,select);
+        let l = select.start().active.slots;
+        let count = l[11].value;
+        final_trial_ticks(l[0].value,l[1].value,
+            trial_start_mask(l[0].value,l[1].value,count),count < 4);
         if !self.returns {
             scan.finish(fs,id,neg,slots,hard,select.start().active.slots[11].value);
+            scan.dispatch_ticks(0,slots,hard,count);
         }
         let v = scan.returned.active.slots[8].value;
         assert((v & 65280u64) & 65280u64 == v & 65280u64 && 65280u64 & 65280u64 == 65280u64)

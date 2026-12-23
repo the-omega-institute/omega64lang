@@ -2905,6 +2905,7 @@ mod call_regressions {
                 _ => (0xdf00,47),
             };
             let (mut a,mut b)=(x,y);
+            let trial_start=ticks;
             loop {
                 ticks+=10;
                 if b==0 {break;}
@@ -2915,6 +2916,8 @@ mod call_regressions {
                 ticks+=18;
                 (a,b)=(b,a%b);
             }
+            let scan_limit=trial_start+10+(if count<4 {260} else {122})*count as usize;
+            assert!(ticks <= scan_limit,"final scan {x}/{y} at {ticks}");
             let mut vm=interpreter(fs,ticks);
             let mut slots=[Word::default();64];
             for (j,v) in [(0,x),(1,y),(2,count)] {
@@ -2932,6 +2935,17 @@ mod call_regressions {
                 res.unwrap();
                 assert_eq!(stack.len(),2);
                 assert_eq!((stack[0],stack[1].value),(literal(42),65280));
+                // Return itself is free. With one fewer tick the Get
+                // immediately before it cannot load the completed mask.
+                let mut short=interpreter(fs,ticks-1);
+                let mut state=[Word::default();64];
+                state[..3].copy_from_slice(&[literal(x),literal(y),literal(count)]);
+                let mut stack=vec![literal(42)];
+                let err=short.function(trial,&mut state,ReplayFrame{pc:0,depth:2,base:1},&mut stack)
+                    .unwrap_err();
+                let pc=fs[trial].code[120].pos;
+                assert_eq!(err,format!("fn {trial}, source byte {pc}: tick limit exceeded"));
+                assert_eq!((short.stats.ticks,stack),(ticks-1,vec![literal(42)]));
             }
             assert_eq!(vm.stats.ticks,ticks);
             assert_eq!((slots[0].value,slots[1].value,slots[2].value),(x,y,count));
@@ -2939,6 +2953,8 @@ mod call_regressions {
             // Continue from the original three inputs and check both loop exits.
             if b==0 {
                 let (mut u,mut v,mut pos,mut visits)=(x,y,0,0);
+                let mut body_ticks=0;
+                let scan_start=ticks;
                 loop {
                     visits+=1;
                     ticks+=10;
@@ -2953,6 +2969,7 @@ mod call_regressions {
                     sub.call(trial,child,ROOT_FRAME,&mut argv,|e|e).unwrap();
                     // Count the nested call including its argument charge.
                     ticks+=sub.stats.ticks+if count<4 {19} else {11};
+                    body_ticks+=sub.stats.ticks-fs[child].args;
                     for k in 1..64 {
                         sel|=scalar_final(u>>k,v,true).1;
                     }
@@ -2963,6 +2980,9 @@ mod call_regressions {
                     (u,v)=(v,u%v);
                 }
                 paths |= 1 << (2*usize::from(count<4)+usize::from(v!=0));
+                // Only the bodies remain outside the per-round bound.
+                let limit=10+(if count<4 {51} else {42})*count as usize;
+                assert!(ticks-scan_start <= limit+body_ticks,"prefix scan {x}/{y} at {ticks}");
                 ticks+=6;
                 for budget in [ticks,ticks-1] {
                     let mut vm=interpreter(fs,budget);
@@ -3317,6 +3337,8 @@ mod call_regressions {
             let (goal,sound,nodes,used,result) = run(&fs,n as u64,exact,Some((x,y)));
             result.unwrap_or_else(|err| panic!("{x}/{y} n={n} exact={exact}: {err}"));
             assert_eq!(used,exact,"{x}/{y} n={n}");
+            // Long chains skip clock_trials. The 92-step pair in the loop below reaches the bound.
+            if n >= 28 { assert!(used <= 6335,"rounds={n}, ticks={used}"); }
             assert_eq!(goal,want(n as u64));
             assert_eq!(sound,proof);
             assert_eq!(nodes,node_text);
@@ -6311,6 +6333,36 @@ mod call_regressions {
         assert_eq!((a.1,a.2),(Kind::Local(Get(7)),Kind::Local(Set(23))));
         assert_eq!((b.1,b.2),(Kind::Op(12),Kind::Local(Set(7))));
         assert_eq!((base.0,a.0,b.0),(true,false,false));
+    }
+
+    #[test]
+    fn ordered_render_enters_parse_with_the_original_words_at_eight_ticks() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let ordered = front_id(&fs,"fn ordered ");
+        let render = front_id(&fs,"fn render ");
+        let parse = front_id(&fs,"fn parse ");
+        assert_eq!(fs[ordered].code[265].kind,Kind::Call(render));
+        assert_eq!(fs[render].code[2].kind,Kind::Call(parse));
+        // Starting just before the render call, loading four arguments,
+        // two locals and two parse arguments costs 4 + 2 + 2. At eight
+        // ticks parse can start, but cannot execute its first instruction.
+        for budget in [7,8] {
+            let mut vm = interpreter(&fs,budget);
+            vm.bytes = COMPILER.as_bytes();
+            vm.stats.watch_parse = Some(parse);
+            let src = Word { value: 48, origin: Some((3,0)) };
+            let names = Word { value: 4, origin: Some((1,2)) };
+            let mut stack = vec![src,literal(54),names,literal(38)];
+            let error = vm.call(ordered,render,ROOT_FRAME,&mut stack,|e| e).unwrap_err();
+            let (id,pc,reason,entry) = if budget == 7 {
+                (render,2,"tick limit exceeded while entering function",None)
+            } else {
+                (parse,0,"tick limit exceeded",Some((8,src,names)))
+            };
+            assert_eq!(error,format!("fn {id}, source byte {}: {reason}",fs[id].code[pc].pos));
+            assert_eq!(vm.stats.parse_start,entry);
+            assert_eq!((vm.stats.ticks,vm.fuel),(budget,0));
+        }
     }
 
     #[test]
