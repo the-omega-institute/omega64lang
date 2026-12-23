@@ -3468,8 +3468,11 @@ impl RenderScope {
 // Infer the slots used as destinations, processing callees first. Only a
 // direct load carries a slot number. A fresh buffer needs no caller slot.
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
-#[cfg_attr(verus_keep_ghost, verus_spec(
+#[cfg_attr(verus_keep_ghost, verus_spec(mask =>
     requires id < fs.len(),
+    ensures !mask.ok,
+        mask.returns == (fs@[id as int].code@.len() == 2
+            && fs@[id as int].code@[0].kind is Text),
 ))]
 fn check_render_helper_slots(fs:&[Function], prior:&[RenderMask], id:usize) -> RenderMask {
     let f = &fs[id];
@@ -3477,7 +3480,7 @@ fn check_render_helper_slots(fs:&[Function], prior:&[RenderMask], id:usize) -> R
     let mut source = [64usize;VALUE_LIMIT];
     let mut pc = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant id < fs.len(), pc <= f.code.len(),
+        invariant id < fs.len(), f == &fs@[id as int], pc <= f.code.len(),
         decreases f.code.len()-pc,
     ))]
     while pc < f.code.len() {
@@ -3517,14 +3520,16 @@ fn check_render_helper_slots(fs:&[Function], prior:&[RenderMask], id:usize) -> R
 // Only render and its transitive callees need to satisfy the contract.
 // Check all call sites in them, including either branch of a conditional.
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
-#[cfg_attr(verus_keep_ghost, verus_spec(
+#[cfg_attr(verus_keep_ghost, verus_spec(masks =>
     requires render < fs.len(),
+    ensures masks@.len() == render+1, masks@[render as int].ok,
 ))]
 fn check_render_helper_calls(fs:&[Function], render:usize) -> Vec<RenderMask> {
     let mut m = Vec::new();
     let mut id = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant render < fs.len(), id <= render+1,
+        invariant render < fs.len(), id <= render+1, m.len() == id,
+            id > render ==> m@[render as int].ok,
         decreases render+1-id,
     ))]
     while id <= render {
@@ -3534,7 +3539,7 @@ fn check_render_helper_calls(fs:&[Function], render:usize) -> Vec<RenderMask> {
         id += 1;
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant id <= fs.len(),
+        invariant id <= fs.len(), m.len() == render+1, m@[render as int].ok,
         decreases id,
     ))]
     while id > 0 {
@@ -3543,7 +3548,7 @@ fn check_render_helper_calls(fs:&[Function], render:usize) -> Vec<RenderMask> {
             let f = &fs[id];
             let mut pc = 0;
             #[cfg_attr(verus_keep_ghost, verus_spec(
-                invariant pc <= f.code.len(),
+                invariant pc <= f.code.len(), m.len() == render+1, m@[render as int].ok,
                 decreases f.code.len()-pc,
             ))]
             while pc < f.code.len() {
@@ -3654,7 +3659,7 @@ fn check_render_helper_rows(fs:&[Function], m:&[RenderMask], id:usize) -> bool {
 fn check_render_helpers(fs:&[Function],render:usize) -> bool {
     if render >= fs.len() { return false; }
     let m = check_render_helper_calls(fs,render);
-    if render >= m.len() || !m[render].ok || m[render].slots[0] || m[render].slots[1]
+    if m[render].slots[0] || m[render].slots[1]
         || m[render].slots[2] { return false; }
     let mut id = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
