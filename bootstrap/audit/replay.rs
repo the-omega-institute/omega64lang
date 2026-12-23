@@ -5722,6 +5722,48 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_publish_stops_at_the_first_write_or_host_error() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let publish = front_id(&fs,"fn publish ");
+        let data = b"hit 128 0 1\n";
+        // Stop on the fresh name, reject a duplicate at save, stop at
+        // the destructive cut, or protect only the following source.
+        for stop in [4,10,13,16] {
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let prefix = vm.allocate(b"program").unwrap();
+            let ext = vm.allocate(b".rs").unwrap();
+            let src = vm.allocate(data).unwrap();
+            let next = vm.allocate(b"hit 129 0 1\n").unwrap();
+            let name = vm.heap.buffers().len();
+            if stop == 10 { vm.files.insert("program.rs".into(),b"prior".to_vec()); }
+            let range = match stop {
+                4 => (name as u64,name+1),
+                13 => (src.value,name),
+                _ => (next.value,name),
+            };
+            vm.stats.fields = Some(range);
+            let mut stack = vec![literal(99),prefix,ext,src];
+            let result = vm.call(fs.len()-1,publish,ROOT_FRAME,&mut stack,|e| e);
+            if stop < 16 {
+                let at = &fs[publish].code[stop];
+                let reason = if stop == 10 { "duplicate self output program.rs".to_string() }
+                    else { format!("write to fields [{}, {}) by {:?}",range.0,range.1,at.kind) };
+                assert_eq!(result.unwrap_err(),format!("fn {publish}, source byte {}: {reason}",at.pos));
+            } else {
+                result.unwrap();
+                assert_eq!(stack,[literal(99),literal(0)]);
+            }
+            assert_eq!(vm.bytes(name as u64).unwrap(),if stop == 4 { b"".as_slice() } else { b"program.rs" });
+            assert_eq!(vm.files.get("program.rs").map(Vec::as_slice),match stop {
+                4 => None, 10 => Some(b"prior".as_slice()), _ => Some(data.as_slice()),
+            });
+            assert_eq!(vm.bytes(src.value).unwrap(),if stop == 16 { b"".as_slice() } else { data });
+            assert_eq!(vm.bytes(next.value).unwrap(),b"hit 129 0 1\n");
+        }
+    }
+
+    #[test]
     fn ordered_unread_write_guard_catches_equal_length_changes_before_parse() {
         // Exercise the real writer with an output name accepted by the
         // replay host. Put the next source immediately after this one.
