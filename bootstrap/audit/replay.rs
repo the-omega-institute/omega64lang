@@ -5849,25 +5849,34 @@ mod call_regressions {
         // the replay VM. Its self-host file policy stays unchanged.
         type Point = (usize,usize,usize,u64,usize,u64); // function, depth, PC, index, fuel, table
         fn visit(vm:&mut Interpreter<'_>, ids:[usize;4], id:usize, mut frame:ReplayFrame,
-            slots:&mut [Word;64], stack:&mut Vec<Word>, points:&mut Vec<Point>, parts:u64) -> Result<()> {
+            slots:&mut [Word;64], stack:&mut Vec<Word>, points:&mut Vec<Point>, parts:u64,
+            save_slot:usize) -> Result<()> {
             let code = &vm.functions[id].code;
+            let mut index = None;
             loop {
                 let row = code[frame.pc];
                 assert!(stack_matches(stack.len()-frame.base,row.depth));
                 points.push((id,frame.depth,frame.pc,
                     if vm.functions[id].slots>10 {slots[10].value} else {0},vm.fuel,
                     if vm.functions[id].slots>23 {slots[23].value} else {0}));
-                if id == ids[0] && frame.pc == 276 && slots[10].value == parts { return Ok(()); }
+                if id == ids[0] && matches!(frame.pc,244|266|271|279) {
+                    let scan = (slots[7].value,vm.bytes(slots[7].value)?);
+                    if index.is_none() {
+                        assert_eq!(frame.pc,244);
+                        index = Some(scan);
+                    } else {
+                        assert_eq!(index,Some(scan));
+                    }
+                }
                 match row.kind {
                     Kind::Call(child) if ids.contains(&child) => {
                         let mut local = [Word::default();64];
                         let entry = enter_function(vm.functions,id,child,frame,stack,&mut local,&mut vm.fuel)
                             .unwrap().unwrap();
-                        visit(vm,ids,child,entry,&mut local,stack,points,parts)?;
+                        visit(vm,ids,child,entry,&mut local,stack,points,parts,save_slot)?;
                     }
                     Kind::Call(child) => vm.call(id,child,frame,stack,|e|e)?,
                     Kind::Op(24) => {
-                        assert_eq!(id,ids[2]);
                         let mut saved = None;
                         data_step(row.kind,&PRIMITIVES,vm.heap.buffers().len(),stack,slots,frame.base,
                             &mut vm.fuel,|args,n| {
@@ -5875,10 +5884,20 @@ mod call_regressions {
                                 saved = Some((args[0].value,args[1].value));
                                 Ok::<_,()>(None)
                             }).unwrap();
-                        let (name,data) = saved.unwrap();
-                        let name = String::from_utf8(vm.bytes(name)?).unwrap();
-                        assert!((0..parts).any(|i| ["rs","nodes","mm0","mm1","o64"].iter()
-                            .any(|ext|name==format!("part{i}.{ext}"))));
+                        let (filename,data) = saved.unwrap();
+                        let name = String::from_utf8(vm.bytes(filename)?).unwrap();
+                        if id == ids[0] {
+                            assert_eq!(frame.pc,279);
+                            assert_eq!(name,"trajectory");
+                            assert_eq!(vm.files.len(),5*parts as usize);
+                            assert_eq!(data,slots[save_slot].value);
+                            assert_eq!(data == slots[7].value,save_slot == 7);
+                        } else {
+                            assert_eq!(id,ids[2]);
+                            assert_eq!((filename,data),(slots[3].value,slots[2].value));
+                            assert!((0..parts).any(|i| ["rs","nodes","mm0","mm1","o64"].iter()
+                                .any(|ext|name==format!("part{i}.{ext}"))));
+                        }
                         assert!(vm.files.insert(name,vm.bytes(data)?).is_none());
                     }
                     k @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
@@ -5892,9 +5911,9 @@ mod call_regressions {
                 }
             }
         }
-        let run = |fuel,parts| {
-            let mut vm = interpreter(&fs,TICK_LIMIT);
-            vm.bytes = COMPILER.as_bytes();
+        let run = |fuel,parts,fs:&[Function],bytes:&[u8],save_slot| {
+            let mut vm = interpreter(fs,TICK_LIMIT);
+            vm.bytes = bytes;
             vm.stats.host_mode = Some(2);
             let mut slots = [Word::default();64];
             slots[0] = vm.allocate(if parts==1 {b"0\n0 1"} else {b"128\n0 1"}).unwrap();
@@ -5902,21 +5921,23 @@ mod call_regressions {
             vm.allocate(&[b' ';25993]).unwrap();
             for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
             let mut stack = vec![];
-            vm.call(fs.len()-1,front_id(&fs,"fn op_names "),ROOT_FRAME,&mut stack,|e|e).unwrap();
+            vm.call(fs.len()-1,front_id(fs,"fn op_names "),ROOT_FRAME,&mut stack,|e|e).unwrap();
             slots[1] = stack.pop().unwrap();
             slots[2] = vm.allocate(&[]).unwrap();
             let mut points = vec![];
             vm.fuel = fuel;
             let result = visit(&mut vm,[ordered,render,publish,columns],ordered,ReplayFrame {depth:2,..ROOT_FRAME},
-                &mut slots,&mut stack,&mut points,parts);
+                &mut slots,&mut stack,&mut points,parts,save_slot);
             if parts==2 { assert!(vm.files["part0.o64"].starts_with(b"hit 128 0 1\n")); }
             assert_eq!(vm.files[&format!("part{}.o64",parts-1)],b"hit 0 0 1\n");
-            assert_eq!(vm.files.len(),5*parts as usize);
+            assert_eq!(vm.files.len(),5*parts as usize + usize::from(result.is_ok()));
             assert!(vm.bytes(slots[14].value).unwrap().is_empty());
-            (points,result)
+            (points,result,vm.files)
         };
-        let (points,result) = run(TICK_LIMIT,1);
+        let original = |fuel,parts| run(fuel,parts,&fs,COMPILER.as_bytes(),7);
+        let (points,result,one) = original(TICK_LIMIT,1);
         result.unwrap();
+        assert_eq!(one["trajectory"],b"0 0 1 0 0 0 0 halt\n");
         let call = points.iter().position(|p| (p.0,p.2) == (ordered,265)).unwrap();
         let r = call+1+points[call+1..].iter().position(|p|p.1 == 2).unwrap();
         assert_eq!((points[r].0,points[r].2),(ordered,266));
@@ -5925,7 +5946,8 @@ mod call_regressions {
             (w[0].0,w[0].1,w[0].2,w[1].0,w[1].1) == (publish,4,15,render,3)).count(),4);
         let tail:Vec<_> = points[r..].iter().map(|p|(p.0,p.1,p.2)).collect();
         let expected:Vec<_> = (266..=270).map(|pc|(ordered,2,pc))
-            .chain((0..16).map(|pc|(publish,3,pc))).chain((271..=276).map(|pc|(ordered,2,pc))).collect();
+            .chain((0..16).map(|pc|(publish,3,pc)))
+            .chain((271..=276).chain(244..=250).chain(277..=281).map(|pc|(ordered,2,pc))).collect();
         assert_eq!(tail,expected);
         assert_eq!(points[r+22].2,272);
         assert!(points[r..=r+25].iter().all(|p|p.3 == 0));
@@ -5933,7 +5955,7 @@ mod call_regressions {
         // Stop before the writer's final push, before the caller's
         // drop, then exactly at the first counter load (PC272).
         for end in [r+19,r+21,r+22] {
-            let (short,error) = run(TICK_LIMIT-points[end].4,1);
+            let (short,error,_) = original(TICK_LIMIT-points[end].4,1);
             assert_eq!(error.unwrap_err(),"tick limit exceeded");
             assert_eq!(short.len(),end+1);
             let last = short.last().unwrap();
@@ -5942,7 +5964,7 @@ mod call_regressions {
             assert!(short.iter().zip(&points).all(|(a,b)|(a.0,a.1,a.2,a.3,a.5) == (b.0,b.1,b.2,b.3,b.5)));
         }
         // A later PC272 at the same depth can still refer to the same table.
-        let (trace,done) = run(TICK_LIMIT,2);
+        let (trace,done,mut files) = original(TICK_LIMIT,2);
         done.unwrap();
         let pcs = |pc| trace.iter().enumerate().filter_map(|(n,p)|
             ((p.0,p.1,p.2)==(ordered,2,pc)).then_some(n)).collect::<Vec<_>>();
@@ -5953,7 +5975,8 @@ mod call_regressions {
         // PC237 exits the scan. PC276 returns to the very same header
         // after the first publication, with the same table and a new index.
         let index = pcs(244);
-        assert_eq!(index.len(),2);
+        assert_eq!(index.len(),3);
+        assert_eq!((trace[index[2]].3,trace[index[2]].5),(2,table));
         let (first_head,second_head) = (index[0],index[1]);
         assert!(first_head<begin[0] && end[0]<second_head && second_head<begin[1]);
         assert_eq!((trace[first_head-1].2,trace[second_head-1].2),(237,276));
@@ -5986,6 +6009,23 @@ mod call_regressions {
             assert_eq!((trace[b+3].2,trace[b+3].3,trace[b+3].5),(275,i as u64,table));
             assert_eq!((trace[b+4].2,trace[b+4].3,trace[b+4].5),(276,i as u64+1,table));
         }
+        // Change only PC278. The input is another valid buffer, so the VM
+        // can finish all ten part saves and still deliver the wrong bytes.
+        let from = "`trajectory` index save";
+        assert_eq!(COMPILER.matches(from).count(),1);
+        let changed = COMPILER.replacen(from,"`trajectory` input save",1);
+        let other = source::parse(changed.as_bytes()).unwrap();
+        let (_,result,mut altered) = run(TICK_LIMIT,2,&other,changed.as_bytes(),0);
+        result.unwrap();
+        let good = files.remove("trajectory").unwrap();
+        let bad = altered.remove("trajectory").unwrap();
+        assert_eq!(files,altered);
+        assert_eq!(good,b"0 0 256 0 128 128 0 continue\n1 256 1 128 0 0 0 halt\n");
+        assert_eq!(bad,b"128\n0 1");
+        assert_eq!(good.iter().zip(&bad).position(|(a,b)|a!=b),Some(0));
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+        assert_eq!(crate::check_compiler_entry(changed.as_bytes()).unwrap_err(),
+            "compiler source: invalid main or ordered render arguments");
     }
 
     #[test]
