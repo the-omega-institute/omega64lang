@@ -857,6 +857,47 @@ mod buffer_regressions {
     }
 
     #[test]
+    fn ordered_publish_preserves_a_partial_extension_on_the_first_error() {
+        use crate::meter::COMPILER;
+        let fs = crate::source::parse(COMPILER.as_bytes()).unwrap();
+        let id = fs.iter().position(|f|COMPILER[f.pos..].starts_with("fn publish ")).unwrap();
+        // The replay host accepts program.rs, but rejects part0.o64 at
+        // save. A short append must fail earlier, while copying the suffix.
+        for (prefix,ext) in [(b"part0".as_slice(),b".o64".as_slice()),(b"program",b".rs")] {
+            for free in 0..=ext.len() {
+                let mut vm = Interpreter {
+                    functions:&fs, bytes:COMPILER.as_bytes(),
+                    ..near_limit(TICK_LIMIT,2*prefix.len()+ext.len()+free)
+                };
+                let pre = vm.allocate(prefix).unwrap();
+                let suffix = vm.allocate(ext).unwrap();
+                let name = vm.heap.buffers().len() as u64;
+                vm.stats.fields = Some((2,3));
+                let mut stack = vec![pre,suffix,literal(1)];
+                let result = vm.call(fs.len()-1,id,ROOT_FRAME,&mut stack,|e|e);
+                let full = free == ext.len();
+                if full && ext == b".rs" {
+                    result.unwrap();
+                    assert_eq!(vm.files["program.rs"],b"AB");
+                    assert_eq!(stack,[literal(0)]);
+                    assert!(vm.bytes(1).unwrap().is_empty());
+                } else {
+                    let (pc,reason) = if full { (10,"unexpected self output name") }
+                        else { (7,"buffer cell limit exceeded") };
+                    assert_eq!(result.unwrap_err(),format!("fn {id}, source byte {}: {reason}",fs[id].code[pc].pos));
+                    assert!(vm.files.is_empty());
+                    assert_eq!(vm.bytes(1).unwrap(),b"AB");
+                }
+                assert_eq!(vm.bytes(name).unwrap(),[prefix,&ext[..free]].concat());
+                assert_eq!(vm.bytes(pre.value).unwrap(),prefix);
+                assert_eq!(vm.bytes(suffix.value).unwrap(),ext);
+                assert_eq!(vm.bytes(2).unwrap(),b"Z");
+                assert_eq!(vm.heap.counters().2,CELL_LIMIT);
+            }
+        }
+    }
+
+    #[test]
     fn buffer_replay_range_and_return_tick_fail_in_order() {
         let mut vm = near_limit(4, 1);
         let mut stack = vec![literal(1), literal(1), literal(1)];
@@ -5718,6 +5759,35 @@ mod call_regressions {
             omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
             assert_eq!(crate::check_compiler_entry(text.as_bytes()).unwrap_err(),
                 "compiler source: invalid main or ordered render arguments","{to}");
+        }
+    }
+
+    #[test]
+    fn ordered_publish_name_needs_its_own_write_range() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let publish = front_id(&fs,"fn publish ");
+        for protect in [false,true] {
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = COMPILER.as_bytes();
+            let src = vm.allocate(b"hit 0 0 1\n").unwrap();
+            let end = vm.heap.buffers().len();
+            let prefix = vm.allocate(b"part0").unwrap();
+            assert_eq!(prefix.value as usize,end);
+            let limit = if protect { end+1 } else { end };
+            vm.stats.fields = Some((src.value,limit));
+            let mut edit = vec![prefix,literal(0),literal(b'x' as u64)];
+            let result = vm.step(Kind::Op(15),0,&mut [],&mut edit);
+            if protect {
+                assert_eq!(result.unwrap_err(),format!("write to fields [{}, {limit}) by Op(15)",src.value));
+            } else { result.unwrap(); }
+            let ext = vm.allocate(b".o64").unwrap();
+            let name = vm.heap.buffers().len() as u64;
+            let mut args = vec![prefix,ext,src];
+            let err = vm.call(fs.len()-1,publish,ROOT_FRAME,&mut args,|e|e).unwrap_err();
+            assert!(err.ends_with("unexpected self output name"),"{err}");
+            assert_eq!(vm.bytes(name).unwrap(),if protect { b"part0.o64" } else { b"xart0.o64" });
+            assert_eq!(vm.bytes(src.value).unwrap(),b"hit 0 0 1\n");
+            assert!(vm.files.is_empty());
         }
     }
 
