@@ -3002,9 +3002,16 @@ mod call_regressions {
                     // Count the nested call including its argument charge.
                     ticks+=sub.stats.ticks+if count<4 {19} else {11};
                     let body=sub.stats.ticks-fs[child].args;
-                    if count<4 && y<=4 {
-                        // Only the first pair can give the sparse branch a large dividend.
-                        assert!(body <= if pos==1 {2842} else {137},"{x}/{y} visit {pos}: {body}");
+                    if count<4 {
+                        if v.is_power_of_two() {
+                            assert!(body<=137,"{x}/{y} visit {pos}: {body}");
+                        } else if v==3 {
+                            assert!(body<=2842,"{x}/{y} visit {pos}: {body}");
+                            if pos>1 && (y<=4 || u.is_power_of_two()) { assert!(body<=137); }
+                        }
+                        if x==3 && (y==16 || y==1<<62) && pos==2 {
+                            assert_eq!((u,v,body),(y,3,118));
+                        }
                     }
                     body_ticks+=body;
                     for k in 1..64 {
@@ -3028,6 +3035,7 @@ mod call_regressions {
                 // Exclude the caller's 14 ticks. The body excludes the four arguments.
                 match (x,y) {
                     (4,2) => assert_eq!((pos,body_ticks,ticks),(1,137,459)),
+                    (3,16) | (3,4611686018427387904) => assert_eq!((pos,body_ticks),(2,248)),
                     (9223372036854775812,3) => assert_eq!((pos,body_ticks,ticks),(1,2835,3157)),
                     (5,3) => assert_eq!((count,pos,sel),(3,1,65280)),
                     (7,4) => assert_eq!((count,pos,sel),(3,2,65280)),
@@ -3072,7 +3080,9 @@ mod call_regressions {
         }
         assert!(early>0 && early<64*63);
         assert!(!run(&fs,(1<<63)+4,3,1));
-        for (x,y,n) in [(203,895,6),(21,50,7),(u64::MAX,3,1),(0,1<<63,1)] {
+        assert!(!run(&fs,3,1<<62,3));
+        for (x,y,n) in [(203,895,6),(21,50,7),(u64::MAX,3,1),(0,1<<63,1),
+            (1<<62,1<<63,2),(u64::MAX,1<<63,3)] {
             run(&fs,x,y,n);
         }
         assert!(!run(&fs,13835058055282163714,9223372036854775809,4));
@@ -3404,6 +3414,26 @@ mod call_regressions {
             // Long chains skip clock_trials. The 92-step pair in the loop below reaches the bound.
             if n >= 28 { assert!(used <= 6335,"rounds={n}, ticks={used}"); }
             if n < 4 && y <= 4 { assert!(used <= 5814,"{x}/{y}: {used}"); }
+            if n < 4 {
+                let (mut a,mut b)=(x,y);
+                let mut covered=true;
+                let mut has_three=false;
+                while b!=0 {
+                    covered &= b==3 || b.is_power_of_two();
+                    if b==3 { assert!(!has_three); has_three=true; }
+                    (a,b)=(b,a%b);
+                }
+                if covered {
+                    let limit=if y==3 {5814} else {3109};
+                    assert!(used<=limit,"{x}/{y}: {used}");
+                }
+                match (x,y) {
+                    (0,8) | (0,9223372036854775808) => assert_eq!((n,covered,has_three),(1,true,false)),
+                    (3,16) | (3,4611686018427387904) => assert_eq!((n,covered,has_three),(3,true,true)),
+                    (5,16) => assert_eq!((n,covered,has_three),(3,false,false)),
+                    _ => {}
+                }
+            }
             if (4..28).contains(&n) {
                 let (mut a,mut b)=(x,y);
                 let (mut mask,start)=trial_preset(x,y,n as u64);
@@ -3436,6 +3466,7 @@ mod call_regressions {
         assert_eq!(check_full(46368,28657),22);
         assert_eq!(check_full(514229,317811),27);
         for (x,y) in [(4,2),(19,7),(3,8),(7,19),(11,30),(27,73),(63,178),((1<<63)+4,3),(5,3),(7,4),(10,5),
+            (0,8),(3,16),(5,16),(3,1<<62),(1<<62,1<<63),(u64::MAX,1<<63),
             (0,1<<63),(1,u64::MAX),(203,895),(7,5),(3,5),(22,5),
             (13835058055282163714,9223372036854775809)] { check_full(x,y); }
         for (a,b,n,why) in [(1,0,0,"zero divisor"),(1,1,2,"tick count")] {
