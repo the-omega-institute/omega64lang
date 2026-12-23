@@ -2910,6 +2910,36 @@ mod call_regressions {
         }
     }
 
+    // Each chain finishes its first scan with exactly 111 missing.
+    // x, y, rounds, first-scan ticks, trial ticks (without arguments),
+    // board ticks, second-scan visits (including zero check), mask, child bodies.
+    const LAST_SCAN_CASES: [(u64,u64,u64,usize,usize,usize,usize,u64,usize); 24] = [
+        (3,5,4,500,801,2565,2,65280,222),
+        (3,17,4,500,772,2536,2,65280,193),
+        (3,23,4,493,848,2612,2,65280,276),
+        (5,12,4,500,1128,2885,5,32512,444),
+        (65536,32769,4,500,983,2747,1,65280,446),
+        (32769,65540,4,507,2118,3875,5,32512,1427),
+        (65634,65568,4,493,1471,3235,2,65280,899),
+        (5,8,5,586,887,2703,2,65280,222),
+        (8,21,6,694,842,2710,1,65280,111),
+        (13,21,7,802,1103,3023,2,65280,222),
+        (21,34,8,917,1218,3190,2,65280,222),
+        (34,89,9,1025,1173,3197,1,65280,111),
+        (55,199,10,1126,1274,3350,1,65280,111),
+        (32809,65554,11,1241,1458,3586,1,65280,180),
+        (33033,65554,12,1349,1502,3682,1,65280,116),
+        (131074,65801,13,1450,1673,3905,1,65280,186),
+        (65801,131074,14,1565,2286,4570,2,65280,642),
+        (8589934613,4294971405,15,1708,1849,4185,1,65280,104),
+        (17179869200,8589942793,16,1774,1997,4385,1,65280,186),
+        (8589942793,17179869200,17,1889,2682,5122,2,65280,714),
+        (21451,205609,18,2011,2164,4656,1,65280,116),
+        (36133,275459,19,2142,2295,4839,1,65280,116),
+        (203193,1458484,20,2257,2398,4994,1,65280,104),
+        (291529,2222356,21,2400,2541,5189,1,65280,104),
+    ];
+
     #[test]
     fn final_scan_stops_at_return_or_prefix_loop() {
         use omega64lang_core::control::Local;
@@ -2919,6 +2949,9 @@ mod call_regressions {
         let neg=front_id(&fs,"fn not ");
         let small=front_id(&fs,"fn clock_slots ");
         let hard=front_id(&fs,"fn clock_hard ");
+        let last=front_id(&fs,"fn clock_last ");
+        let tail=front_id(&fs,"fn clock_111 ");
+        let packed=front_id(&fs,"fn clock_111_small ");
         let checked=|fs:&[Function]| omega64lang_core::front_guard::check_final_scan(fs,trial,neg,used)
             && omega64lang_core::front_guard::check_trial_start(fs,trial,neg)
             && omega64lang_core::front_guard::check_proper_scan(fs,trial,neg)
@@ -2977,13 +3010,18 @@ mod call_regressions {
             // 111. Only the first mask qualifies for the 101 body bound.
             match (x,y) {
                 (19,7) | (3,8) => assert_eq!((count,b,sel),(4,0,57088)),
-                (3,5) => assert_eq!((count,b,sel),(4,0,32512)),
+                (3,4611686018427387906) => assert_eq!((count,b,sel),(2,0,0x5f00)),
                 (8,13) => assert_eq!((count,sel),(6,65280)),
                 _ => {}
+            }
+            let last_case=LAST_SCAN_CASES.iter().find(|c| (c.0,c.1)==(x,y));
+            if let Some(&(_,_,n,first,_,_,_,_,_))=last_case {
+                assert_eq!((count,b,sel,ticks),(n,0,32512,first),"{x}/{y}");
             }
             // Continue from the original three inputs and check both loop exits.
             if b==0 {
                 let needs_101=count>=4 && sel==57088;
+                let needs_111=(4..22).contains(&count) && sel==32512;
                 let (mut u,mut v,mut pos,mut visits)=(x,y,0,0);
                 let mut body_ticks=0;
                 let scan_start=ticks;
@@ -3002,6 +3040,36 @@ mod call_regressions {
                     // Count the nested call including its argument charge.
                     ticks+=sub.stats.ticks+if count<4 {19} else {11};
                     let body=sub.stats.ticks-fs[child].args;
+                    if needs_111 {
+                        let shifts=(v.leading_zeros() as usize)
+                            .saturating_sub(u.leading_zeros() as usize+1);
+                        let base=if v<=16384 {242} else {975};
+                        assert!(body<=base+40*shifts,"{x}/{y} at {u}/{v}: {body}");
+                    }
+                    if last_case.is_some() {
+                        let loop_count=|id:usize,pc:usize| sub.stats.loop_visits
+                            .get(&fs[id].code[pc].pos).copied().unwrap_or(0);
+                        // Check the reached loops and body fees on actual
+                        // dispatches, including the terminating loop check.
+                        let observed=(body,loop_count(last,19),loop_count(packed,48),
+                            loop_count(tail,193));
+                        let expected=match (u,v) {
+                            (3,5) | (5,3) => Some((111,0,0,0)),
+                            (17,3) => Some((82,1,0,0)),
+                            (23,3) => Some((165,2,0,0)),
+                            (65536,32769) => Some((446,0,0,1)),
+                            (32769,65540) => Some((227,0,5,0)),
+                            (65540,32769) => Some((456,0,0,2)),
+                            (32769,2) => Some((633,14,0,0)),
+                            (65568,66) => Some((443,9,1,0)),
+                            (32809,65554) => Some((180,0,3,0)),
+                            (131074,65801) => Some((186,0,0,0)),
+                            _ => None,
+                        };
+                        if let Some(expected)=expected {
+                            assert_eq!(observed,expected,"{x}/{y} at {u}/{v}");
+                        }
+                    }
                     if count<4 {
                         if v.is_power_of_two() {
                             assert!(body<=137,"{x}/{y} visit {pos}: {body}");
@@ -3011,6 +3079,9 @@ mod call_regressions {
                         }
                         if x==3 && (y==16 || y==1<<62) && pos==2 {
                             assert_eq!((u,v,body),(y,3,118));
+                        }
+                        if (x,y)==(3,(1<<62)+2) {
+                            assert_eq!((v,body),if pos==1 {(y,678)} else {(3,2798)});
                         }
                     }
                     body_ticks+=body;
@@ -3031,7 +3102,15 @@ mod call_regressions {
                     assert!(body_ticks<=219*count as usize+29*128,"{x}/{y}: {body_ticks}");
                     if (x,y)==(19,7) {assert_eq!((visits,sel),(1,65280));}
                 }
+                if needs_111 {
+                    let cost=if y<=16384 {222} else {955};
+                    assert!(body_ticks<=cost*count as usize+20*128,"{x}/{y}: {body_ticks}");
+                }
                 ticks+=6;
+                if let Some(&(_,_,_,_,trial_ticks,_,rounds,mask,bodies))=last_case {
+                    assert_eq!((ticks,visits,sel,body_ticks),(trial_ticks,rounds,mask,bodies),
+                        "{x}/{y}");
+                }
                 // Exclude the caller's 14 ticks. The body excludes the four arguments.
                 match (x,y) {
                     (4,2) => assert_eq!((pos,body_ticks,ticks),(1,137,459)),
@@ -3039,6 +3118,8 @@ mod call_regressions {
                     (9223372036854775812,3) => assert_eq!((pos,body_ticks,ticks),(1,2835,3157)),
                     (5,3) => assert_eq!((count,pos,sel),(3,1,65280)),
                     (7,4) => assert_eq!((count,pos,sel),(3,2,65280)),
+                    (3,4611686018427387906) =>
+                        assert_eq!((pos,body_ticks,ticks,sel),(2,3476,4067,65280)),
                     _ => {}
                 }
                 for budget in [ticks,ticks-1] {
@@ -3081,6 +3162,10 @@ mod call_regressions {
         assert!(early>0 && early<64*63);
         assert!(!run(&fs,(1<<63)+4,3,1));
         assert!(!run(&fs,3,1<<62,3));
+        assert!(!run(&fs,3,(1<<62)+2,2));
+        for &(x,y,n,_,_,_,_,_,_) in &LAST_SCAN_CASES {
+            assert!(!run(&fs,x,y,n));
+        }
         for (x,y,n) in [(203,895,6),(21,50,7),(u64::MAX,3,1),(0,1<<63,1),
             (1<<62,1<<63,2),(u64::MAX,1<<63,3)] {
             run(&fs,x,y,n);
@@ -3408,6 +3493,10 @@ mod call_regressions {
                 if c == "ok" {41} else if j < 16 {48} else {63}).sum();
             let increments = 33 + 7*n.min(4);
             let exact = 445 + 52*n + delta + increments + board_fee;
+            if let Some(&(_,_,rounds,_,_,cost,_,_,_))=
+                LAST_SCAN_CASES.iter().find(|c| (c.0,c.1)==(x,y)) {
+                assert_eq!((n as u64,exact),(rounds,cost),"{x}/{y}");
+            }
             let (goal,sound,nodes,used,result) = run(&fs,n as u64,exact,Some((x,y)));
             result.unwrap_or_else(|err| panic!("{x}/{y} n={n} exact={exact}: {err}"));
             assert_eq!(used,exact,"{x}/{y} n={n}");
@@ -3431,6 +3520,10 @@ mod call_regressions {
                     (0,8) | (0,9223372036854775808) => assert_eq!((n,covered,has_three),(1,true,false)),
                     (3,16) | (3,4611686018427387904) => assert_eq!((n,covered,has_three),(3,true,true)),
                     (5,16) => assert_eq!((n,covered,has_three),(3,false,false)),
+                    (3,4611686018427387906) => {
+                        assert_eq!((n,covered,has_three,used),(2,false,true,5886));
+                        assert!(used>5814);
+                    }
                     _ => {}
                 }
             }
@@ -3445,6 +3538,12 @@ mod call_regressions {
                     let limit=5308+start+435*n;
                     assert!(used<=limit,"{x}/{y}: {used}");
                     if n<22 { assert!(limit<=14488); }
+                } else if mask==32512 {
+                    assert!(n<22);
+                    let cost=if y<=16384 {438} else {1171};
+                    let limit=4156+start+cost*n;
+                    assert!(used<=limit,"{x}/{y}: {used}");
+                    if n<=11 || y<=16384 { assert!(limit<=17100); }
                 }
             }
             assert_eq!(goal,want(n as u64));
@@ -3465,9 +3564,13 @@ mod call_regressions {
         }
         assert_eq!(check_full(46368,28657),22);
         assert_eq!(check_full(514229,317811),27);
+        for &(x,y,n,_,_,_,_,_,_) in &LAST_SCAN_CASES {
+            assert_eq!(check_full(x,y),n as usize);
+        }
+        assert_eq!(check_full(3,(1<<62)+2),2);
         for (x,y) in [(4,2),(19,7),(3,8),(7,19),(11,30),(27,73),(63,178),((1<<63)+4,3),(5,3),(7,4),(10,5),
             (0,8),(3,16),(5,16),(3,1<<62),(1<<62,1<<63),(u64::MAX,1<<63),
-            (0,1<<63),(1,u64::MAX),(203,895),(7,5),(3,5),(22,5),
+            (0,1<<63),(1,u64::MAX),(203,895),(7,5),(22,5),
             (13835058055282163714,9223372036854775809)] { check_full(x,y); }
         for (a,b,n,why) in [(1,0,0,"zero divisor"),(1,1,2,"tick count")] {
             let (text,sound,_,_,result) = run(&fs,n,TICK_LIMIT,Some((a,b)));
