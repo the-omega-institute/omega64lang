@@ -5036,32 +5036,37 @@ mod call_regressions {
         }
     }
 
+    fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
+        let fs = source::parse(code.as_bytes()).unwrap();
+        let id = |name: &str| fs.iter().position(|f| code[f.pos..].starts_with(name)).unwrap();
+        let mut vm = interpreter(&fs, TICK_LIMIT);
+        vm.bytes = code.as_bytes();
+        vm.stats.host_mode = Some(0);
+        vm.stats.watch_parse = Some(id("fn parse "));
+        vm.allocate(src).unwrap();
+        // Render checks only the genesis length here. Observe the saved
+        // files before the self-replay host stops at the MM0 filename.
+        vm.allocate(&[b' '; 25993]).unwrap();
+        for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
+        let err = vm.function(fs.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut vec![]).unwrap_err();
+        let publish = id("fn publish ");
+        assert_eq!(err, format!("fn {publish}, source byte {}: unexpected self output name",
+            fs[publish].code[10].pos));
+        let rows = vm.heap.buffers()[vm.stats.parse_args[0].table as usize].clone();
+        assert!(bound_parse(src, &rows));
+        (vm.files.remove("program.rs").unwrap(), vm.files.remove("program.nodes").unwrap(), rows)
+    }
+
     #[test]
     fn render_argument_distinguishes_zero_reference_in_saved_rust() {
         use crate::business::check_business;
-        let fs = source::parse(COMPILER.as_bytes()).unwrap();
-        let run = |src: &[u8]| {
-            let mut vm = interpreter(&fs, TICK_LIMIT);
-            vm.bytes = COMPILER.as_bytes();
-            vm.stats.host_mode = Some(0);
-            vm.allocate(src).unwrap();
-            // Render checks only the genesis length here. Observe its saved
-            // Rust before the self-replay host stops at the MM0 filename.
-            vm.allocate(&[b' '; 25993]).unwrap();
-            for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
-            let err = vm.function(fs.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut vec![]).unwrap_err();
-            let publish = front_id(&fs, "fn publish ");
-            assert_eq!(err, format!("fn {publish}, source byte {}: unexpected self output name",
-                fs[publish].code[10].pos));
-            vm.files.remove("program.rs").unwrap()
-        };
         let by_ref = b"plus 0 0 0\nplus $0 1 0\n";
         let direct = b"plus 0 0 0\nplus 0 1 0\n";
         let goals = b"plus 0 0 0 0\nplus 0 1 0 1\n";
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
         let trusted = format!("{prefix}fn main(){{\n}}\n");
-        let left = run(by_ref);
-        let right = run(direct);
+        let left = saved_render(COMPILER, by_ref).0;
+        let right = saved_render(COMPILER, direct).0;
         for (src, rust, operand) in [(by_ref.as_slice(), &left, "v0"), (direct.as_slice(), &right, "0u64")] {
             assert_eq!(check_business(src, goals, rust, trusted.as_bytes()).unwrap(), prefix.as_bytes());
             let text = std::str::from_utf8(rust).unwrap();
@@ -5080,6 +5085,39 @@ mod call_regressions {
     }
 
     #[test]
+    fn render_argument_reads_raw_slots_even_when_the_resolved_indices_are_equivalent() {
+        use crate::business::check_business;
+        // Rows 0 and 1 both give 1. Rows 2 and 3 both give 2. Replacing
+        // referenced indices with the values they denote changes the graph
+        // while leaving every operand value and result unchanged.
+        let head = "plus 1 0 0\nplus 1 0 0\nplus 2 0 0\nplus 2 0 0\n";
+        let src = format!("{head}crt $0 1 $3\ncrt 2 $3 4\n");
+        let other = format!("{head}crt $1 1 $2\ncrt 2 $2 4\n");
+        let goals = b"plus 1 0 0 1\nplus 1 0 0 1\nplus 2 0 0 2\nplus 2 0 0 2\ncrt 1 1 2 37\ncrt 2 2 4 14\n";
+        let (before, _, true, true) = observe_parse(COMPILER, src.as_bytes()) else { panic!("parse"); };
+        assert_eq!(&before[44..55], &[13, 5, 0, 1, 3, 1, 1, 2, 37, 0, 5]);
+        assert_eq!(&before[55..66], &[13, 2, 2, 3, 4, 2, 2, 4, 14, 0, 6]);
+        let changed = COMPILER.replacen("rows at 2 plus k plus", "rows at 5 plus k plus", 1);
+        let (rust, nodes, rows) = saved_render(COMPILER, src.as_bytes());
+        let (wrong, same_nodes, same_rows) = saved_render(&changed, src.as_bytes());
+        assert_eq!(before, rows);
+        assert_eq!(rows, same_rows);
+        assert_eq!(nodes, same_nodes);
+        let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+        let trusted = format!("{prefix}fn main(){{\n}}\n");
+        let check = |source: &str, bytes: &[u8]| {
+            check_business(source.as_bytes(), goals, bytes, trusted.as_bytes()).map(|_| ())
+        };
+        check(&src, &rust).unwrap();
+        check(&other, &wrong).unwrap();
+        let err = check(&src, &wrong).unwrap_err();
+        let at = rust.iter().zip(&wrong).position(|(a, b)| a != b).unwrap();
+        let line = 1 + rust[..at].iter().filter(|&&b| b == b'\n').count();
+        assert_eq!(err, format!("business Rust row 4: line {line}, byte {at}: expected 0x30, got 0x31"));
+        println!("{err}");
+    }
+
+    #[test]
     fn render_argument_entry_rejects_wrong_calls_mask_and_spelling() {
         crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
         let mut mismatches = Vec::new();
@@ -5093,6 +5131,27 @@ mod call_regressions {
             ("dst 118 push dst n num", "dst 119 push dst n num"),
             ("dst `u64` cat end 0", "dst `u65` cat end 0"),
             ("dst `u64` cat end 0", "dst `u64` cat end 1"),
+            // rust_row PCs 0..5 load the selected row's reference mask.
+            ("rows at 1 plus get >refs", "name at 1 plus get >refs"),
+            ("rows at 1 plus get >refs", "rows i 1 plus get >refs"),
+            ("rows at 1 plus get >refs", "rows at 2 plus get >refs"),
+            ("rows at 1 plus get >refs", "rows at 1 minus get >refs"),
+            ("rows at 1 plus get >refs", "rows at 1 plus plus >refs"),
+            ("rows at 1 plus get >refs", "rows at 1 plus get >k"),
+            // PCs 39..51 write the separator and load the four arguments.
+            ("rust 44 push rust refs", "name 44 push rust refs"),
+            ("rust 44 push rust refs", "rust 45 push rust refs"),
+            ("rust 44 push rust refs", "rust 44 num rust refs"),
+            ("rust refs k rows", "name refs k rows"),
+            ("rust refs k rows", "rust i k rows"),
+            ("rust refs k rows", "rust refs i rows"),
+            ("rust refs k rows", "rust refs k name"),
+            ("rows at 2 plus k plus", "rows i 2 plus k plus"),
+            ("rows at 2 plus k plus", "rows at 5 plus k plus"),
+            ("rows at 2 plus k plus", "rows at 2 minus k plus"),
+            ("rows at 2 plus k plus", "rows at 2 plus i plus"),
+            ("rows at 2 plus k plus", "rows at 2 plus k minus"),
+            ("k plus get argument drop", "k plus plus argument drop"),
         ] {
             assert_eq!(COMPILER.matches(from).count(), 1);
             let code = COMPILER.replacen(from, to, 1);

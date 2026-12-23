@@ -21145,6 +21145,21 @@ const RUST_OPERAND: [Kind;21] = {
      L(Get(0)),L(Get(3)),Op(21),L(Get(0)),Kind::Text{start:0,end:0},Op(17),End(None),L(Push(0))]
 };
 
+// Each row stores the reference mask at offset 1. The three raw words
+// start at offset 2 and the evaluated words start at offset 5.
+const RUST_ROW_LOAD: [Kind;6] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Set,Push};
+    [L(Get(3)),L(Get(4)),L(Push(1)),Op(0),Op(14),L(Set(5))]
+};
+
+const RUST_ROW_ARGS: [Kind;13] = {
+    use Kind::{Local as L,Op};
+    use Local::{Get,Push};
+    [L(Get(0)),L(Push(44)),Op(16),L(Get(0)),L(Get(5)),L(Get(6)),
+     L(Get(3)),L(Get(4)),L(Push(2)),Op(0),L(Get(6)),Op(0),Op(14)]
+};
+
 #[cfg(verus_keep_ghost)]
 verus! {
 pub closed spec fn rust_operand_code(fs:Seq<Function>,bytes:Seq<u8>,id:usize) -> bool {
@@ -21155,12 +21170,19 @@ pub closed spec fn rust_operand_code(fs:Seq<Function>,bytes:Seq<u8>,id:usize) ->
     &&& f.code@[21].kind == Kind::Finish
 }
 
+pub closed spec fn rust_row_load_code(fs:Seq<Function>,row:usize) -> bool {
+    let f = fs[row as int];
+    &&& row < fs.len() && f.args == 5 && f.slots == 7 && 52 < f.code@.len()
+    &&& forall |j:int| 0 <= j < 6 ==> (#[trigger] f.code@[j]).kind == RUST_ROW_LOAD@[j]
+    &&& forall |j:int| 39 <= j < 52 ==> (#[trigger] f.code@[j]).kind == RUST_ROW_ARGS@[j-39]
+}
+
 pub closed spec fn render_rust_operand_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
     let row = called_at(fs,render,56);
     let id = called_at(fs,row,52);
     &&& render < fs.len() && 56 < fs[render as int].code@.len()
     &&& fs[render as int].code@[56].kind == Kind::Call(row) && row < render
-    &&& fs[row as int].args == 5 && fs[row as int].slots == 7 && 52 < fs[row as int].code@.len()
+    &&& rust_row_load_code(fs,row)
     &&& fs[row as int].code@[52].kind == Kind::Call(id) && id < row
     &&& rust_operand_code(fs,bytes,id)
 }
@@ -21187,6 +21209,28 @@ fn check_rust_operand(fs:&[Function],bytes:&[u8],id:usize) -> bool {
     check_column_text(f.code[17].kind,bytes,crate::business_render::WORD_SUFFIX)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> rust_row_load_code(fs@,row),
+))]
+fn check_rust_row_load(fs:&[Function],row:usize) -> bool {
+    if row >= fs.len() { return false; }
+    let f = &fs[row];
+    if f.args != 5 || f.slots != 7 || f.code.len() <= 52 { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 13, f.code.len() > 52,
+            forall |j:int| 0 <= j < i && j < 6 ==> (#[trigger] f.code@[j]).kind == RUST_ROW_LOAD@[j],
+            forall |j:int| 39 <= j < 39+i ==> (#[trigger] f.code@[j]).kind == RUST_ROW_ARGS@[j-39],
+        decreases 13-i,
+    ))]
+    while i < 13 {
+        if i < 6 && !same_div_op(f.code[i].kind,RUST_ROW_LOAD[i]) { return false; }
+        if !same_div_op(f.code[39+i].kind,RUST_ROW_ARGS[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
 // Both main and ordered call this render. Follow its actual call into
 // rust_row and then argument, even when other helpers have the same arity.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
@@ -21195,8 +21239,7 @@ fn check_rust_operand(fs:&[Function],bytes:&[u8],id:usize) -> bool {
 fn check_render_rust_operand(fs:&[Function],bytes:&[u8],render:usize) -> bool {
     if render >= fs.len() || fs[render].code.len() <= 56 { return false; }
     let Kind::Call(row) = fs[render].code[56].kind else { return false; };
-    if row >= render || fs[row].args != 5 || fs[row].slots != 7
-        || fs[row].code.len() <= 52 { return false; }
+    if row >= render || !check_rust_row_load(fs,row) { return false; }
     let Kind::Call(id) = fs[row].code[52].kind else { return false; };
     id < row && check_rust_operand(fs,bytes,id)
 }
@@ -21423,6 +21466,236 @@ impl SumPart {
         }
         self.rust_operand_op(fs,bytes,id,20);
         assert(v[21].callers.last() == a.active && v[21].callers.drop_last() == a.callers);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl SumPart {
+    proof fn rust_row_op(self,fs:Seq<Function>,row:usize,p:int)
+        requires rust_row_load_code(fs,row), 0 <= p < 6 || 39 <= p < 52,
+            self.edge(fs,row,p), self.at[p].active.vm.frame.pc == p,
+        ensures self.executed(fs,row,p,if p < 6 {RUST_ROW_LOAD@[p]} else {RUST_ROW_ARGS@[p-39]}),
+    {
+        if p < 6 {
+            self.execute(fs,row,p,RUST_ROW_LOAD@[p]);
+        } else {
+            self.execute(fs,row,p,RUST_ROW_ARGS@[p-39]);
+        }
+    }
+
+    // The row writer and column proof generator read the same table.
+    proof fn rust_row_get(self,fs:Seq<Function>,row:usize,p:int,t:Seq<ReplayWord>,
+        table:ReplayWord,index:ReplayWord)
+        requires rust_row_load_code(fs,row), p == 4 || p == 51,
+            self.edge(fs,row,p), self.at[p].active.vm.frame.pc == p,
+            self.at[p].heaps.len() > 0, self.at[p].active.vm.stack == t.push(table).push(index),
+        ensures ({
+            let a = self.at[p];
+            let b = self.at[p+1];
+            let h = a.heaps.last();
+            let tab = table.value as int;
+            let k = index.value as int;
+            &&& 0 < tab < h.words().len() && k < h.words()[tab]@.len()
+            &&& b.heaps == a.heaps.push(h) && b.callers == a.callers
+            &&& b.active.vm.fuel+4 == a.active.vm.fuel
+            &&& b.active.id == row && b.active.slots == a.active.slots
+            &&& b.active.vm.frame.pc == p+1
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.stack == t.push(arg(h.words()[tab]@[k]))
+        }),
+    {
+        self.rust_row_op(fs,row,p);
+        let a = self.at[p];
+        let b = self.at[p+1];
+        assert(a.active.kind(fs) == Kind::Op(14));
+        let w = RowTrace {points:seq![a,b],ready:seq![self.ready[p]]};
+        assert(w.edge(fs,seq![],0));
+        w.column_get(fs,seq![],0,t,table,index);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn rust_row_mask(self,fs:Seq<Function>,row:usize)
+        requires rust_row_load_code(fs,row),self.steps(fs,row,0,6), ({
+            let a = self.at[0];
+            &&& a.active.vm.frame.pc == 0 && a.active.slots.len() == 7
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && a.active.slots[4].value+1 <= u64::MAX
+        }),
+        ensures ({
+            let a = self.at[0];
+            let l = a.active.slots;
+            let h = a.heaps.last();
+            let tab = l[3].value as int;
+            let k = l[4].value+1;
+            let b = self.at[6];
+            &&& 0 < tab < h.words().len() && k < h.words()[tab]@.len()
+            &&& b.heaps == a.heaps.push(h) && sum_frame(a,b,6,12)
+            &&& b.active.slots == l.update(5,arg(h.words()[tab]@[k]))
+        }),
+    {
+        let v = self.at;
+        let t = v[0].active.vm.stack;
+        let l = v[0].active.slots;
+        self.rust_row_op(fs,row,0);
+        self.rust_row_op(fs,row,1);
+        self.rust_row_op(fs,row,2);
+        self.rust_row_op(fs,row,3);
+        let ix = v[4].active.vm.stack.last();
+        assert(ix.value == l[4].value+1);
+        assert(ext_equal(v[4].active.vm.stack,t.push(l[3]).push(ix)));
+        self.rust_row_get(fs,row,4,t,l[3],ix);
+        self.rust_row_op(fs,row,5);
+        assert(ext_equal(v[6].active.vm.stack,t));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn rust_row_args(self,fs:Seq<Function>,row:usize)
+        requires rust_row_load_code(fs,row),self.steps(fs,row,39,52), ({
+            let a = self.at[39];
+            let l = a.active.slots;
+            &&& a.active.vm.frame.pc == 39 && l.len() == 7
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            &&& l[0].value != l[3].value && l[4].value+4 <= u64::MAX && l[6].value < 3
+        }),
+        ensures ({
+            let a = self.at[39];
+            let l = a.active.slots;
+            let h = a.heaps.last();
+            let d = l[0].value as int;
+            let tab = l[3].value as int;
+            let k = l[4].value+2+l[6].value;
+            let b = self.at[52];
+            let z = b.heaps.last();
+            &&& 0 < tab < h.words().len() && k < h.words()[tab]@.len()
+            &&& b.heaps.len() > 0 && z.valid() && 0 < d < h.words().len()
+            &&& h.edited(&z,d as usize,h.words()[d]@.push(44)) && h.grew(&z,1)
+            &&& b.active.id == row && b.active.slots == l && b.callers == a.callers
+            &&& b.active.vm.frame.pc == 52 && b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.frame.base == a.active.vm.frame.base && b.active.vm.fuel+24 == a.active.vm.fuel
+            &&& b.active.vm.stack == a.active.vm.stack.push(l[0]).push(l[5]).push(l[6])
+                .push(arg(h.words()[tab]@[k]))
+        }),
+    {
+        let v = self.at;
+        let l = v[39].active.slots;
+        let t = v[39].active.vm.stack;
+        self.rust_row_op(fs,row,39);
+        self.rust_row_op(fs,row,40);
+        self.rust_row_op(fs,row,41);
+        v[41].table_push(fs,v[42],self.ready[41]);
+        assert(ext_equal(v[42].active.vm.stack,t));
+        let tab = l[3].value as int;
+        let h = v[39].heaps.last();
+        let z = v[42].heaps.last();
+        let args = t.push(l[0]).push(l[5]).push(l[6]);
+        self.rust_row_op(fs,row,42);
+        self.rust_row_op(fs,row,43);
+        self.rust_row_op(fs,row,44);
+        self.rust_row_op(fs,row,45);
+        self.rust_row_op(fs,row,46);
+        self.rust_row_op(fs,row,47);
+        self.rust_row_op(fs,row,48);
+        let base = v[49].active.vm.stack.last();
+        assert(base.value == l[4].value+2);
+        assert(ext_equal(v[49].active.vm.stack,args.push(l[3]).push(base)));
+        self.rust_row_op(fs,row,49);
+        self.rust_row_op(fs,row,50);
+        let ix = v[51].active.vm.stack.last();
+        assert(ix.value == l[4].value+2+l[6].value);
+        assert(ext_equal(v[51].active.vm.stack,args.push(l[3]).push(ix)));
+        self.rust_row_get(fs,row,51,args,l[3],ix);
+        assert(z.words()[tab] == h.words()[tab]);
+    }
+
+    /// One iteration, from the comma up to the return of argument. The
+    /// loop retains the original row table, arguments and loaded mask.
+    /// The caller supplies the table binding, not the four call operands.
+    #[verifier::spinoff_prover]
+    pub proof fn rust_row_operand(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,row:usize,
+        id:usize,call:SumPart,b:RowPoint,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int)
+        requires render_rust_operand_code(fs,bytes,render),
+            fs[render as int].code@[56].kind == Kind::Call(row),
+            self.steps(fs,row,0,6), self.steps(fs,row,39,52),
+            call.rust_operand_steps(fs,bytes,id,self.at[52],b),
+            0 <= i < nodes.len(), ({
+                let u = self.at[0];
+                let a = self.at[39];
+                let l = a.active.slots;
+                let tab = u.active.slots[3].value as int;
+                let h = u.heaps.last();
+                &&& u.active.vm.frame.pc == 0 && u.active.slots.len() == 7
+                &&& u.active.vm.stack.len() == u.active.vm.frame.base
+                &&& u.heaps.len() > 0 && h.valid() && 0 < tab < h.words().len()
+                &&& u.active.slots[4].value == 11*i
+                &&& crate::business_input::bound_rows(source,h.words()[tab]@,nodes,obs,views)
+                &&& a.active.vm.frame.pc == 39 && a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+                &&& a.heaps.last().words()[tab] == h.words()[tab]
+                &&& l.len() == 7 && l[6].value < 3 && l[0].value != tab
+                &&& l.take(6) == self.at[6].active.slots.take(6)
+            }),
+        ensures ({
+            let a = self.at[39];
+            let l = a.active.slots;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let d = l[0].value as int;
+            let k = l[6].value;
+            let r = crate::business_graph::statement(nodes[i],i);
+            let op = if k == 0 {r.x} else if k == 1 {r.y} else {r.z};
+            let text = crate::business_render::operand_bytes(op);
+            &&& z.valid() && 0 < d < h.words().len()
+            &&& 0 < l[3].value < h.words().len() <= z.words().len()
+            &&& z.words().len() == h.words().len() + if op is Prior {0int} else {1int}
+            &&& h.grew(&z,text.len() + if op is Prior {1int} else {4int})
+            &&& z.words()[d]@ == h.words()[d]@.push(44) + Seq::new(text.len(),|j:int| text[j] as u64)
+            &&& z.words()[l[3].value as int] == h.words()[l[3].value as int]
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
+                #[trigger] z.words()[j] == h.words()[j]
+            &&& b.callers == a.callers && b.active.slots == l && b.active.id == row
+            &&& b.active.vm.frame.pc == 53 && b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.stack == a.active.vm.stack.push(ReplayWord { value:0, origin:None })
+            &&& b.active.vm.fuel+51 == a.active.vm.fuel
+        }),
+    {
+        let u = self.at[0];
+        let tab = u.active.slots[3].value as int;
+        let cells = u.heaps.last().words()[tab]@;
+        crate::business_input::bound_row(source,cells,nodes,obs,views,i);
+        assert(cells.len() <= u64::MAX);
+        assert(row == called_at(fs,render,56));
+        self.rust_row_mask(fs,row);
+        let a = self.at[39];
+        let l = a.active.slots;
+        let loaded = self.at[6].active.slots;
+        assert forall |j:int| 0 <= j < 6 implies #[trigger] l[j] == loaded[j] by {
+            assert(l.take(6)[j] == l[j] && loaded.take(6)[j] == loaded[j]);
+        }
+        assert(l[3].value == tab && l[4].value == 11*i && l[5].value == nodes[i].refs);
+        self.rust_row_args(fs,row);
+        let x = self.at[52];
+        let s = x.active.vm.stack;
+        let n = s.len()-4;
+        let k = l[6].value;
+        assert(s[n] == l[0] && s[n+1] == l[5] && s[n+2] == l[6]);
+        assert(s[n+3].value == cells[11*i+2+k]);
+        assert(ext_equal(s.take(n),a.active.vm.stack));
+        call.rust_operand_bytes(fs,bytes,render,id,x,b);
+        let r = crate::business_graph::statement(nodes[i],i);
+        assert(crate::business_graph::operand(s[n+1].value,k as int,s[n+3].value)
+            == if k == 0 {r.x} else if k == 1 {r.y} else {r.z});
+        let h = a.heaps.last();
+        let z = b.heaps.last();
+        assert forall |j:int| 0 <= j < h.words().len() && j != l[0].value implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(x.heaps.last().words()[j] == h.words()[j]);
+        }
     }
 }
 }
