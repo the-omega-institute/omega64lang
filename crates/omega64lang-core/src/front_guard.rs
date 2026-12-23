@@ -27227,6 +27227,136 @@ impl OrderedScan {
         }
     }
 }
+// A source is reconstructed from the segment's own start, rule table
+// and attempt counts. No byte string supplied by the renderer is trusted.
+spec fn ordered_byte_string(w:Seq<u64>) -> bool {
+    forall |j:int| 0 <= j < w.len() ==> #[trigger] w[j] <= u8::MAX
+}
+
+proof fn ordered_bytes_join(a:Seq<u64>,b:Seq<u64>)
+    requires ordered_byte_string(a), ordered_byte_string(b),
+    ensures ordered_byte_string(a+b),
+{
+    assert forall |j:int| 0 <= j < (a+b).len() implies #[trigger] (a+b)[j] <= u8::MAX by {
+        if j < a.len() { assert((a+b)[j] == a[j]); }
+        else { assert((a+b)[j] == b[j-a.len()]); }
+    }
+}
+
+proof fn ordered_bytes_word(x:u64)
+    ensures ordered_byte_string(remainder_text(x)),
+{
+    ordered_bytes_join(seq![32u64],ascii_column(crate::business_render::decimal(x)));
+}
+
+proof fn ordered_bytes_line(hit:bool,operand:Seq<u64>,a:u64,d:u64)
+    requires ordered_byte_string(operand),
+    ensures ordered_byte_string(OrderedTransition::line(hit,operand,a,d)),
+{
+    let tag = if hit {seq![115u64,116,101,112,32]} else {seq![104u64,105,116,32]};
+    assert forall |j:int| 0 <= j < tag.len() implies #[trigger] tag[j] <= u8::MAX by {
+        if j == 0 {} else if j == 1 {} else if j == 2 {} else if j == 3 {} else {}
+    }
+    ordered_bytes_word(a);
+    ordered_bytes_word(d);
+    ordered_bytes_join(tag,operand);
+    ordered_bytes_join(tag+operand,remainder_text(a));
+    ordered_bytes_join(tag+operand+remainder_text(a),remainder_text(d));
+    let head = tag+operand+remainder_text(a)+remainder_text(d);
+    assert(ext_equal(head.push(10),head+seq![10u64]));
+    ordered_bytes_join(head,seq![10u64]);
+}
+
+proof fn ordered_bytes_tests(w:Seq<u64>,operand:Seq<u64>,n:nat)
+    requires ordered_byte_string(operand),
+    ensures ordered_byte_string(OrderedSweep::tests(w,operand,n)),
+    decreases n,
+{
+    if n > 0 {
+        let i = (n-1) as nat;
+        let j = 2*(i as int);
+        ordered_bytes_tests(w,operand,i);
+        ordered_bytes_line(false,operand,w[j],w[j+1]);
+        ordered_bytes_join(OrderedSweep::tests(w,operand,i),
+            OrderedTransition::line(false,operand,w[j],w[j+1]));
+    }
+}
+
+impl OrderedSegment {
+    proof fn ordered_bytes_lines(self,x:u64,w:Seq<u64>,i:nat,hit:bool)
+        ensures ordered_byte_string(self.lines(x,w,i,hit)),
+    {
+        let operand = self.operand(x,i);
+        let n = self.sweeps[i as int].attempts.len();
+        if i > 0 {
+            let offset = (self.trials(i)+i-1) as u64;
+            ordered_bytes_join(seq![36u64],ascii_column(crate::business_render::decimal(offset)));
+        }
+        ordered_bytes_tests(w,operand,n);
+        if hit {
+            ordered_bytes_line(true,operand,w[2*n-2],w[2*n-1]);
+            ordered_bytes_join(OrderedSweep::tests(w,operand,n),
+                OrderedTransition::line(true,operand,w[2*n-2],w[2*n-1]));
+        }
+    }
+
+    proof fn ordered_bytes_before(self,x:u64,w:Seq<u64>,n:nat)
+        ensures ordered_byte_string(self.before(x,w,n)),
+        decreases n,
+    {
+        if n > 0 {
+            let i = (n-1) as nat;
+            self.ordered_bytes_before(x,w,i);
+            self.ordered_bytes_lines(x,w,i,true);
+            ordered_bytes_join(self.before(x,w,i),self.lines(x,w,i,true));
+        }
+    }
+}
+
+impl OrderedScan {
+    pub closed spec fn source_words(self,i:int) -> Seq<u64> {
+        let a = self.at(0);
+        let w = a.heaps.last().words()[a.active.slots[6].value as int]@;
+        let x = self.at(i).active.slots[5].value;
+        let p = self.parts[i];
+        let n = (p.run.sweeps.len()-1) as nat;
+        p.run.before(x,w,n)+p.run.lines(x,w,n,!p.stopped())
+    }
+
+    pub closed spec fn source_bytes(self,i:int) -> Seq<u8> {
+        let w = self.source_words(i);
+        Seq::new(w.len(),|j:int| w[j] as u8)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_bytes_segment(self,i:int)
+        requires 0 <= i < self.parts.len(), self.entry(i),
+        ensures ({
+            let src = self.at(i).heaps.last().words().len() as int;
+            let h = self.after(self.parts.len()).heaps.last();
+            &&& 0 < src < h.words().len()
+            &&& h.words()[src]@ == self.source_words(i)
+            &&& ordered_byte_string(self.source_words(i))
+        }),
+    {
+        let a = self.at(0);
+        let w = a.heaps.last().words()[a.active.slots[6].value as int]@;
+        let x = self.at(i).active.slots[5].value;
+        let p = self.parts[i];
+        let r = p.run;
+        let n = (r.sweeps.len()-1) as nat;
+        let l = p.begin().active.slots;
+        let b = r.sweeps.last().end;
+        assert(r.result());
+        assert(l[6] == a.active.slots[6] && l[5].value == x);
+        assert(p.begin().heaps.last().words()[l[6].value as int]@ == w);
+        assert(b.active.slots[14] == l[14]);
+        assert(b.heaps.last().words()[l[14].value as int]@ == self.source_words(i));
+        r.ordered_bytes_before(x,w,n);
+        r.ordered_bytes_lines(x,w,n,!p.stopped());
+        ordered_bytes_join(r.before(x,w,n),r.lines(x,w,n,!p.stopped()));
+    }
+}
 
 /// The success path from the first instruction of a segment dispatch
 /// through the render call. Index 7 is the actual parts[part] lookup.
