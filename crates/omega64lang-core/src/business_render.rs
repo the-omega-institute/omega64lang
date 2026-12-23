@@ -45,6 +45,11 @@ pub enum BodyError {
 #[cfg(verus_keep_ghost)]
 verus! {
 
+// output_line emits the final byte separately from the row punctuation.
+pub(crate) proof fn finish_row_lf()
+    ensures FINISH_ROW@[2] == b'\n',
+{}
+
 pub open spec fn letter_or_digit(c: u8) -> bool {
     b'a' <= c <= b'z' || b'0' <= c <= b'9'
 }
