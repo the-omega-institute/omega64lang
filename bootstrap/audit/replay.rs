@@ -5180,19 +5180,23 @@ mod call_regressions {
             (3, 5, [(0,"v0"), (1,"1u64"), (2,"v2")]),
             (4, 2, [(2,"2u64"), (1,"v1"), (4,"4u64")]),
         ] {
-            // Replay from row entry each time. At zero fuel the next call,
-            // drop or local read cannot consume a word.
-            let pause = |pc: usize, ticks, k: usize, text: &str| {
+            let saved = Word { value: 7, origin: Some((1, 0)) };
+            let prepare = |ticks| {
                 let mut vm = interpreter(&fs, ticks);
                 vm.bytes = COMPILER.as_bytes();
                 let dst = vm.allocate(b"old:").unwrap();
                 let name = vm.allocate(b"crt").unwrap();
                 let table = vm.allocate(&[]).unwrap();
                 for &cell in &rows { assert!(vm.heap.push(table.value as usize, cell)); }
-                let args = [dst, literal(i), name, table, literal(11*i)];
+                (vm, [dst, literal(i), name, table, literal(11*i)])
+            };
+            // Replay from row entry each time. At zero fuel the next call,
+            // drop or local read cannot consume a word.
+            let pause = |pc: usize, ticks, k: usize, text: &str| {
+                let (mut vm, args) = prepare(ticks);
+                let [dst, _, _, table, _] = args;
                 let mut slots = [Word::default(); 64];
                 slots[..5].copy_from_slice(&args);
-                let saved = Word { value: 7, origin: Some((1, 0)) };
                 let mut stack = vec![saved];
                 let frame = ReplayFrame { pc: 0, base: 1, depth: 3 };
                 let err = vm.function(row, &mut slots, frame, &mut stack).unwrap_err();
@@ -5207,7 +5211,7 @@ mod call_regressions {
                 match pc {
                     52 => assert_eq!(stack, [saved, dst, literal(refs), slots[6], literal(operands[k].0)]),
                     53 => assert_eq!(stack, [saved, literal(0)]),
-                    59 => assert_eq!(stack, [saved]),
+                    32 | 59 | 63 => assert_eq!(stack, [saved]),
                     _ => unreachable!(),
                 }
                 assert_eq!(vm.heap.buffers()[table.value as usize], rows);
@@ -5215,6 +5219,7 @@ mod call_regressions {
             };
             let mut text = format!("old:let v{i}=m_row(\"crt\",{i},13");
             let mut ticks = 12 + 45; // mask and row prefix
+            pause(32, ticks, 0, &text);
             for (k, (_, spelling)) in operands.iter().enumerate() {
                 text.push(',');
                 ticks += 8 + 24; // guard, comma and four arguments
@@ -5224,7 +5229,23 @@ mod call_regressions {
                 pause(53, ticks, k, &text);
                 ticks += 2 + 7; // drop, increment and jump back
             }
-            pause(59, ticks+8, 3, &text);
+            ticks += 8;
+            pause(59, ticks, 3, &text);
+            text.push_str(");\n");
+            ticks += 2 + 18 + 2; // destination and text, output_line (including nl), drop
+            pause(63, ticks, 3, &text);
+            ticks += 1; // return zero
+            let render = front_id(&fs, "fn render ");
+            let caller = ReplayFrame { pc: 56, base: 1, depth: 2 };
+            let (mut vm, args) = prepare(5 + ticks);
+            let mut stack = vec![saved];
+            stack.extend(args);
+            vm.call(render, row, caller, &mut stack, |e| e).unwrap();
+            assert_eq!((vm.stats.ticks, vm.fuel), (5 + ticks, 0));
+            assert_eq!(stack, [saved, literal(0)]);
+            assert_eq!(vm.bytes(args[0].value).unwrap(), text.as_bytes());
+            assert_eq!(vm.bytes(args[2].value).unwrap(), b"crt");
+            assert_eq!(vm.heap.buffers()[args[3].value as usize], rows);
         }
     }
 
@@ -5259,6 +5280,16 @@ mod call_regressions {
         let trusted = format!("{prefix}fn main(){{\n}}\n");
         let left = saved_render(COMPILER, by_ref).0;
         let right = saved_render(COMPILER, direct).0;
+        // Both reference masks equal their row numbers in by_ref. The same
+        // wrong slot becomes visible on row 1 when its mask is zero.
+        let wrong = COMPILER.replacen("rust i num rust 44", "rust refs num rust 44", 1);
+        assert_eq!(saved_render(&wrong, by_ref).0, left);
+        let bad = saved_render(&wrong, direct).0;
+        assert!(bad.ends_with(b"let v1=m_row(\"plus\",0,22,0u64,1u64,0u64);\n}\n"));
+        let err = check_business(direct, goals, &bad, trusted.as_bytes()).unwrap_err();
+        assert!(err.starts_with("business Rust row 1:") && err.ends_with("expected 0x31, got 0x30"));
+        assert_eq!(crate::check_compiler_entry(wrong.as_bytes()).unwrap_err(),
+            "compiler source: invalid main or ordered render arguments");
         for (src, rust, operand) in [(by_ref.as_slice(), &left, "v0"), (direct.as_slice(), &right, "0u64")] {
             assert_eq!(check_business(src, goals, rust, trusted.as_bytes()).unwrap(), prefix.as_bytes());
             let text = std::str::from_utf8(rust).unwrap();
@@ -5330,6 +5361,19 @@ mod call_regressions {
             ("rows at 1 plus get >refs", "rows at 1 minus get >refs"),
             ("rows at 1 plus get >refs", "rows at 1 plus plus >refs"),
             ("rows at 1 plus get >refs", "rows at 1 plus get >k"),
+            // PCs 6..31 must emit the destination, name, row and opcode.
+            ("rust `let v` cat", "1 `let v` cat"),
+            ("rust `let v` cat", "rust `let w` cat"),
+            ("rust i num rust `=m_row", "rust at num rust `=m_row"),
+            ("`=m_row(\"` cat", "`=n_row(\"` cat"),
+            ("rust name cat rust", "rust rows cat rust"),
+            ("rust `\",` cat", "rust `\".` cat"),
+            ("rust 44 push rust rows", "rust 45 push rust rows"),
+            ("rust rows at get num", "rust rows i get num"),
+            ("rust rows at get num", "rust rows at plus num"),
+            ("rust rows at get num", "rust rows at get push"),
+            // Still five instructions. Starting k at one skips the first operand.
+            ("rust rows at get num", "1 >k rust i num"),
             // PCs 39..51 write the separator and load the four arguments.
             ("rust 44 push rust refs", "name 44 push rust refs"),
             ("rust 44 push rust refs", "rust 45 push rust refs"),
@@ -5355,6 +5399,13 @@ mod call_regressions {
             ("argument drop\n    k 1 plus >k", "argument drop k 1 minus >k"),
             ("argument drop\n    k 1 plus >k", "argument drop k 1 plus >i"),
             ("argument drop\n    k 1 plus >k", "argument drop k 1 plus >k break"),
+            // PCs 59..64 close the statement, append the newline and return.
+            ("rust `);` output_line", "1 `);` output_line"),
+            ("rust `);` output_line", "rust `),` output_line"),
+            ("rust `);` output_line", "rust `);` append_word"),
+            ("rust `);` output_line drop 0", "rust `);` output_line >k 0"),
+            ("rust `);` output_line drop 0", "rust `);` output_line drop 1"),
+            ("rust `);` output_line drop 0", "rust `);` output_line drop 0 drop 1"),
         ] {
             assert_eq!(COMPILER.matches(from).count(), 1);
             let code = COMPILER.replacen(from, to, 1);
