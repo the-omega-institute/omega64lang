@@ -83,7 +83,7 @@ B 或 C + 业务程序 -> 行图 -> program.rs、program.nodes、program.mm0、p
 ## 按列证明
 
 用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/dff407b0dd02a31917eb22912208b707689fd3e5/spec/genesis.mm0)
-编译使用 33 条指令中任意指令的程序。普通入口和 `--selectors` 都走这条路径。
+编译使用 33 条指令中任意指令的程序。普通入口和 `--selectors INPUT genesis.mm0 NEW_DIR` 使用同一份规格。
 输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
 用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
 

@@ -83,26 +83,6 @@ fn parse(src: &str) -> Result<Vec<Row>, String> {
     Ok(rows)
 }
 
-// verus-boundary b91ca60ee51f640a0eea945bbcf73582c0aa9e329c2042b7c2af8b5a2458cad4 Renders the standard MM0 term syntax for the external reference checker.
-fn term(v: u64, d: Option<u64>) -> String {
-    let mut t = String::from("nil");
-    for i in (0..64).rev() {
-        let bit = (v >> i) & 1;
-        let head = match d {
-            Some(m) => format!("d{bit}{}", (m >> i) & 1),
-            None => {
-                if bit == 0 {
-                    "lo".into()
-                } else {
-                    "hi".into()
-                }
-            }
-        };
-        t = format!("{head} ( {t} )");
-    }
-    format!("( {t} )")
-}
-
 struct Files {
     spec: String,
     proof: String,
@@ -111,13 +91,13 @@ struct Files {
     rust: String,
 }
 
-// verus-boundary 6982a460b88f8ebd3d6e24332dcdd8798adca47c7fcbb4cc24af553973831d75 Parses source and serializes the original conditional profile.
+// Parse the test input once for both word replay and selector checks.
 fn compile(src: &str, genesis: &str) -> Result<Files, String> {
-    render(&parse(src)?, genesis, false)
+    render(&parse(src)?, genesis)
 }
 
-// verus-boundary 65bd35a6822475b2d3bab5659eaa79261d7877514a2d92ec507dae392f505848 Renders source maps, Rust, per-row change masks and the requested MM0 profile.
-fn render(rows: &[Row], genesis: &str, selectors: bool) -> Result<Files, String> {
+// This test oracle emits selector claims. Production MM0 pairs come from bootstrap/selectors.o64.
+fn render(rows: &[Row], genesis: &str) -> Result<Files, String> {
     let mut f = Files {
         spec: genesis.into(),
         proof: genesis.into(),
@@ -162,25 +142,10 @@ fn render(rows: &[Row], genesis: &str, selectors: bool) -> Result<Files, String>
             }
         }
         f.nodes.push('\n');
-        if !selectors {
-            let obs = format!(
-                "observe {} {} {} {}",
-                term(op, None),
-                term(x, None),
-                term(y, None),
-                term(z, None)
-            );
-            let hyp = format!("$ {obs} {} $", term(out, None));
-            let goal = format!("$ {obs} {} $", term(x, Some(mask)));
-            f.spec += &format!("theorem row{i}: {hyp} > {goal};\n");
-            f.proof += &format!("pub theorem row{i} (h: {hyp}): {goal} = 'h;\n");
-        }
         f.rust+=&format!("let v{i}=execute({op},{a},{b},{c}).expect(\"row {i} {name}\");\nprintln!(\"{name} {{}} {{}} {{}} {{}}\",{a},{b},{c},v{i});\n");
     }
     f.rust += "}\n";
-    if selectors {
-        selector::write(rows, &mut f.spec, &mut f.proof)?;
-    }
+    selector::write(rows, &mut f.spec, &mut f.proof)?;
     Ok(f)
 }
 
@@ -679,6 +644,7 @@ mod tests {
         assert_eq!(verify(&src), Ok(()));
         assert_eq!(verify(&src.replace("plane 63 42", "plane 63 0x2a")), Ok(()));
         for (before, after, why) in [
+            ("dot 1 1 0\nspin 1 1 0", "spin 1 1 0\ndot 1 1 0", Failure::Graph(8)),
             ("meet 3 6", "and 3 6", Failure::Graph(20)),
             ("or 3 6", "or 6 3", Failure::Graph(25)),
             ("count $14", "count 4398046511104", Failure::Graph(33)),
@@ -832,7 +798,11 @@ mod tests {
         let c = compile("transpose 128 0 0\ntranspose 72057594037927936 0 0", "").unwrap();
         assert_eq!(a.words, b.words);
         assert_ne!(a.nodes, b.nodes);
-        assert_eq!(a.spec, c.spec);
+        assert_eq!(a.spec, b.spec);
+        assert_eq!(a.proof, b.proof);
+        assert_eq!(a.words[1][5], c.words[1][5]);
+        assert_ne!(a.spec, c.spec);
+        assert_ne!(a.proof, c.proof);
         assert_ne!(a.words, c.words);
         assert_ne!(a.rust, c.rust);
         assert!(parse("").is_err());
