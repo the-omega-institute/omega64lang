@@ -21774,6 +21774,7 @@ impl OrderedParts {
             let v = self.reads[i as int];
             let a = v.request.points[0];
             let s = v.scan.request.active.vm.stack;
+            &&& self.at(i as int).heaps.last().words().len() <= self.at(i+1int).heaps.last().words().len()
             &&& a.active.slots[10].value == i && i < self.handles().len()
             &&& s.len() >= 4 && s[s.len()-4].value == self.handles()[i as int]
             &&& v.scan.request.active.vm.fuel+29 == self.at(i as int).active.vm.fuel
@@ -21809,6 +21810,7 @@ impl OrderedParts {
         requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
             self.position(id,0), k <= self.reads.len(),
         ensures self.position(id,k),
+            self.at(0).heaps.last().words().len() <= self.at(k as int).heaps.last().words().len(),
         decreases k,
     {
         if k > 0 {
@@ -26891,6 +26893,7 @@ impl OrderedScan {
             let a = self.at(0);
             let p = line_limit(s,0)+1;
             let w = a.heaps.last().words()[a.active.slots[6].value as int]@;
+            &&& 5 < a.active.slots[23].value
             &&& p < s.len() && number_outcome(s.subrange(0,ordered_initial_size(s)),0,10,Ok(a.active.slots[5].value))
             &&& 0 < list.rows.len() <= 4096 && w.len() == 2*list.rows.len()
             &&& forall |i:int| 0 <= i < list.rows.len() ==> #[trigger] rule_list_item(s,p,w,i)
@@ -27518,8 +27521,10 @@ impl OrderedScan {
         requires self.from_input(fs,bytes,main,names,id,render,s,start,dict,r,list),
             out.observed(fs,bytes,id), out.start.points[0] == self.heads[0].at[0],
             out.start.points.last() == self.after(self.parts.len()),
-            out.ordered_write_range(fs), render_rows(fs,parse,render,parent,pc),
-        ensures self.complete(s,start,r,list), out.reads.len() == self.parts.len(),
+            render_rows(fs,parse,render,parent,pc), valid_program(fs,PRIMITIVES@),
+            render_writes(fs,render), fs[render as int].code@.len() <= usize::MAX,
+            out.ordered_other_writes(fs,render),
+        ensures out.ordered_write_range(fs), self.complete(s,start,r,list), out.reads.len() == self.parts.len(),
             out.exit.active.slots[10].value == self.parts.len(),
             forall |i:int| 0 <= i < self.parts.len() ==> {
                 let v = #[trigger] out.reads[i];
@@ -27533,9 +27538,18 @@ impl OrderedScan {
             },
     {
         self.ordered_chain_render(fs,bytes,main,names,id,render,s,start,dict,r,list,out);
+        self.ordered_chain_start(fs,bytes,main,names,id,render,s,start,dict,r,list);
         out.ordered_index_start(fs,bytes,main,names,id,render,start,dict,s);
         out.ordered_index_coverage(fs,bytes,main,names,id,render,start,dict,s);
         assert(out.at(0) == self.after(self.parts.len()));
+        assert forall |i:int| 0 <= i < out.reads.len() implies
+            5 <= (#[trigger] out.handles()[i]) < u64::MAX by {
+            assert(self.entry(i));
+            let stack = out.reads[i].scan.request.active.vm.stack;
+            assert(stack[stack.len()-4].value == self.at(i).heaps.last().words().len());
+            crate::buffer_rules::replay_limits();
+        }
+        out.ordered_render_range(fs,bytes,main,names,id,render);
         assert forall |i:int| 0 <= i < self.parts.len() implies {
             let v = #[trigger] out.reads[i];
             let e = v.scan.entry;
@@ -27940,10 +27954,88 @@ impl RowTrace {
 }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn render_appends(c:Seq<Instruction>,n:int) -> nat
+    decreases n,
+{
+    if n <= 0 { 0 } else {
+        render_appends(c,n-1) + if c[n-1].kind == Kind::Op(17) {1nat} else {0nat}
+    }
+}
+
+// The renderer appends the runtime to a fresh Rust buffer and the
+// genesis to the two fixed MM0/MM1 output buffers. Check the producer
+// of each destination as well as the local read at the append.
+spec fn render_write_site(c:Seq<Instruction>,i:int) -> bool {
+    use Local::{Get,Set,Push};
+    match c[i].kind {
+        Kind::Op(17) => {
+            &&& i >= 4
+            &&& (render_appends(c,i) == 0 && c[i-4].kind == Kind::Op(12) && c[i-3].kind == Kind::Local(Set(6))
+                && c[i-2].kind == Kind::Local(Get(6)) && c[i-1].kind == Kind::Local(Get(3)))
+                || (c[i-1].kind == Kind::Local(Push(2)) && (
+                    (render_appends(c,i) == 1 && c[i-4].kind == Kind::Local(Push(4)) && c[i-3].kind == Kind::Local(Set(7))
+                        && c[i-2].kind == Kind::Local(Get(7)))
+                    || (render_appends(c,i) == 2 && c[i-4].kind == Kind::Local(Push(5)) && c[i-3].kind == Kind::Local(Set(8))
+                        && c[i-2].kind == Kind::Local(Get(8)))))
+        },
+        Kind::Op(15 | 16 | 18 | 21) => false,
+        _ => true,
+    }
+}
+
+pub closed spec fn render_writes(fs:Seq<Function>,render:usize) -> bool {
+    let c = fs[render as int].code@;
+    &&& render < fs.len() && fs[render as int].slots == 12
+    &&& render_appends(c,c.len() as int) == 3
+    &&& forall |i:int| 0 <= i < c.len() ==> #[trigger] render_write_site(c,i)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> forall |i:int| 0 <= i < c.len() ==> #[trigger] render_write_site(c@,i),
+        ok ==> render_appends(c@,c.len() as int) == 3,
+))]
+fn check_render_writes(c:&[crate::procedure::Instruction]) -> bool {
+    use Local::{Get,Set,Push};
+    let mut count = 0usize;
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= c.len(), count == render_appends(c@,i as int),
+            forall |j:int| 0 <= j < i ==> #[trigger] render_write_site(c@,j),
+        decreases c.len() - i,
+    ))]
+    while i < c.len() {
+        match c[i].kind {
+            Kind::Op(17) => {
+                if i < 4 { return false; }
+                match (count,c[i-4].kind,c[i-3].kind,c[i-2].kind,c[i-1].kind) {
+                    (0,Kind::Op(12),Kind::Local(Set(6)),Kind::Local(Get(6)),Kind::Local(Get(3)))
+                    | (1,Kind::Local(Push(4)),Kind::Local(Set(7)),Kind::Local(Get(7)),Kind::Local(Push(2)))
+                    | (2,Kind::Local(Push(5)),Kind::Local(Set(8)),Kind::Local(Get(8)),Kind::Local(Push(2))) => {},
+                    _ => return false,
+                }
+                count += 1;
+            },
+            Kind::Op(15 | 16 | 18 | 21) => return false,
+            _ => {},
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(render_write_site(c@,i as int));
+            assert(count == render_appends(c@,i+1));
+        }
+        i += 1;
+    }
+    count == 3
+}
+
 /// Check render's source and names arguments to parse, the returned
-/// row handle, and its transfer to sel_column_proofs.
+/// row handle, its transfer to sel_column_proofs and all direct writes.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> render_rows(fs@,parse,render,parent,pc as int),
+        ok ==> render_writes(fs@,render),
 ))]
 pub fn check_render_rows(fs:&[Function],parse:usize,render:usize,parent:usize,pc:usize) -> bool {
     use Local::{Get,Set};
@@ -27967,6 +28059,7 @@ pub fn check_render_rows(fs:&[Function],parse:usize,render:usize,parent:usize,pc
         && matches!(c[pc-2].kind,Kind::Local(Get(5)))
         && matches!(c[pc-1].kind,Kind::Local(Get(2)))
         && matches!(call,Kind::Call(id) if id == parent)
+        && check_render_writes(c)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> cursor_code(fs@,parent,pc as int)))]
@@ -28003,6 +28096,310 @@ pub closed spec fn render_rows(fs:Seq<Function>,parse:usize,render:usize,parent:
     &&& c[pc-5].kind == Kind::Local(Local::Get(4)) && c[pc-4].kind == Kind::Local(Local::Get(7))
     &&& c[pc-3].kind == Kind::Local(Local::Get(8)) && c[pc-2].kind == Kind::Local(Local::Get(5))
     &&& c[pc-1].kind == Kind::Local(Local::Get(2)) && c[pc].kind == Kind::Call(parent)
+}
+
+// A forward branch lands after a delimiter. A loop back-edge lands
+// on Loop. Neither can enter the middle of a direct append sequence.
+spec fn render_boundary(c:Seq<Instruction>,q:int) -> bool {
+    &&& 0 < q < c.len() && c[q].kind != Kind::Loop
+    &&& c[q-1].kind is Local || c[q-1].kind is Op
+}
+
+proof fn render_delimiter(fs:Seq<Function>,render:usize,p:int,j:int,q:int)
+    requires valid_program(fs,PRIMITIVES@), render < fs.len(), ({
+        let c = fs[render as int].code@;
+        &&& 0 <= p <= c.len() <= usize::MAX && render_boundary(c,q)
+        &&& 0 <= j < crate::procedure::delimiters(c,p).len()
+    }),
+    ensures match crate::procedure::delimiters(fs[render as int].code@,p)[j] {
+        crate::procedure::Closing::End(k) | crate::procedure::Closing::Else(k)
+            | crate::procedure::Closing::Loop(k) => k+1 != q,
+    },
+    decreases fs[render as int].code@.len()-p,
+{
+    use crate::procedure::{delimiters,valid_function,valid_row};
+    let c = fs[render as int].code@;
+    let d = delimiters(c,p);
+    let t = delimiters(c,p+1);
+    assert(p < c.len());
+    assert(valid_function(fs,PRIMITIVES@,render as int));
+    assert(valid_row(fs,PRIMITIVES@,render as int,p));
+    match c[p].kind {
+        Kind::Else(_) if j+1 == d.len() => { assert(p+1 != q); },
+        Kind::End(_) if j+1 == d.len() => { assert(p+1 != q); },
+        _ => {
+            assert(j < t.len() && d[j] == t[j]);
+            render_delimiter(fs,render,p+1,j,q);
+        }
+    }
+}
+
+proof fn render_break(t:Seq<crate::procedure::Closing>,k:usize)
+    requires crate::procedure::nearest_loop(t) == Some(k),
+    ensures exists |j:int| 0 <= j < t.len() && #[trigger] t[j] == crate::procedure::Closing::Loop(k),
+    decreases t.len(),
+{
+    use crate::procedure::Closing;
+    if let Closing::Loop(_) = t.last() {
+        assert(t[t.len()-1] == Closing::Loop(k));
+    } else {
+        render_break(t.drop_last(),k);
+        let j = choose |j:int| 0 <= j < t.drop_last().len() && #[trigger] t.drop_last()[j] == Closing::Loop(k);
+        assert(t[j] == Closing::Loop(k));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn render_successor(fs:Seq<Function>,render:usize,p:usize,truth:bool)
+    requires valid_program(fs,PRIMITIVES@), render < fs.len(),
+        p < fs[render as int].code@.len() <= usize::MAX,
+        ({ let k = fs[render as int].code@[p as int].kind; !matches!(k,Kind::Finish | Kind::Return) }),
+    ensures ({
+        let c = fs[render as int].code@;
+        let q = crate::control::selected_pc(p,crate::procedure::chosen(c[p as int].kind,truth));
+        &&& 0 <= q < c.len()
+        &&& render_boundary(c,q) ==> q == p+1
+    }),
+{
+    use crate::procedure::{delimiters,valid_function,valid_row,chosen};
+    let c = fs[render as int].code@;
+    let k = c[p as int].kind;
+    let q = crate::control::selected_pc(p,chosen(k,truth));
+    assert(valid_function(fs,PRIMITIVES@,render as int));
+    assert(valid_row(fs,PRIMITIVES@,render as int,p as int));
+    if render_boundary(c,q) && q != p+1 {
+        let t = delimiters(c,p+1);
+        if t.len() > 0 { render_delimiter(fs,render,p+1,t.len()-1,q); }
+        if k is Break {
+            let end = crate::procedure::nearest_loop(t).unwrap();
+            render_break(t,end);
+            let j = choose |j:int| 0 <= j < t.len() && #[trigger] t[j] == crate::procedure::Closing::Loop(end);
+            render_delimiter(fs,render,p+1,j,q);
+        }
+    }
+    match k {
+        Kind::If(_) | Kind::Else(_) | Kind::Break(_) | Kind::End(Some(_)) => {},
+        _ => {},
+    }
+}
+
+impl RowTrace {
+    // The caller is ordered. Retain just the frame facts needed to
+    // trace a render operand back through actual dispatches.
+    spec fn render_path(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,t:u64) -> bool {
+        &&& valid_program(fs,PRIMITIVES@) && render_writes(fs,render)
+        &&& fs[render as int].code@.len() <= usize::MAX
+        &&& self.kept_path(fs,bytes,t,t as nat+1)
+        &&& self.live_slot(fs,0,self.ready.len() as int,self.points[0].callers.len(),10)
+        &&& self.points[0].active.id != render
+    }
+
+    spec fn render_frame(self,fs:Seq<Function>,render:usize,i:int) -> bool {
+        let a = self.points[i];
+        let c = fs[render as int].code@;
+        let q = a.active.vm.frame.pc as int;
+        &&& a.active.id == render ==> q < c.len() && a.active.slots.len() == 12
+        &&& forall |k:int| self.points[0].callers.len() <= k < a.callers.len() ==> {
+            let p = #[trigger] a.callers[k];
+            &&& p.id == render ==> p.vm.frame.pc+1 < c.len()
+                && p.slots.len() == 12 && p.kind(fs) is Call
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_arrival(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,t:u64,i:int)
+        requires self.render_path(fs,bytes,render,t), 0 <= i < self.ready.len(),
+        ensures self.render_frame(fs,render,i), ({
+            let a = self.points[i].active;
+            let q = a.vm.frame.pc as int;
+            a.id == render && render_boundary(fs[render as int].code@,q) ==> {
+                &&& i > 0 && self.points[i-1].active.vm.frame.pc+1 == q
+                &&& self.points[i-1].moved(fs,bytes,self.points[i],self.ready[i-1])
+            }
+        }),
+        decreases i,
+    {
+        let c = fs[render as int].code@;
+        let d = self.points[0].callers.len();
+        if i > 0 {
+            self.render_arrival(fs,bytes,render,t,i-1);
+            let a = self.points[i-1];
+            let b = self.points[i];
+            let p = a.active;
+            let q = b.active.vm.frame.pc as int;
+            assert(self.edge(fs,bytes,i-1));
+            if a.call(fs,b) {
+                if p.id == render { render_successor(fs,render,p.vm.frame.pc,false); }
+                assert(crate::procedure::valid_function(fs,PRIMITIVES@,render as int));
+                assert(b.active.vm.frame.pc == 0);
+            } else if a.resume(fs,b) {
+                assert(b.callers.len() >= d);
+                let x = a.callers.last();
+                assert(x == a.callers[a.callers.len()-1]);
+                if x.id == render {
+                    assert(x.kind(fs) is Call);
+                    assert(q == x.vm.frame.pc+1);
+                    assert(!render_boundary(c,q));
+                }
+            } else {
+                assert(a.moved(fs,bytes,b,self.ready[i-1]));
+                if p.id == render {
+                    let r = self.ready[i-1];
+                    let k = p.kind(fs);
+                    assert(!matches!(k,Kind::Return | Kind::Finish));
+                    render_successor(fs,render,p.vm.frame.pc,r.stack.len() > 0 && r.stack.last().value != 0);
+                    if let Kind::Local(op) = k {
+                        match op { Local::Set(j) => {}, _ => {} }
+                    }
+                }
+            }
+            assert forall |k:int| d <= k < b.callers.len() implies {
+                let x = #[trigger] b.callers[k];
+                &&& x.id == render ==> x.vm.frame.pc+1 < c.len()
+                    && x.slots.len() == 12 && x.kind(fs) is Call
+            } by {
+                if k < a.callers.len() { assert(b.callers[k] == a.callers[k]); }
+                else { assert(b.callers[k] == p); }
+            }
+        }
+    }
+}
+
+impl RowTrace {
+    // Four predecessor instructions produce both operands of cat.
+    // Recover their trace offsets from the actual PC, including after
+    // nested calls and conditional branches.
+    #[verifier::spinoff_prover]
+    proof fn render_origin(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,t:u64,i:int)
+        requires self.render_path(fs,bytes,render,t), 0 <= i < self.ready.len(),
+            self.points[i].active.id == render, self.points[i].active.kind(fs) == Kind::Op(17),
+        ensures i >= 4, render_write_site(fs[render as int].code@,self.points[i].active.vm.frame.pc as int),
+            self.points[i-3].active.slots.len() == 12,
+            forall |j:int| i-4 <= j < i ==> {
+                let a = #[trigger] self.points[j];
+                &&& a.active.id == render
+                &&& a.active.vm.frame.pc+i == self.points[i].active.vm.frame.pc+j
+                &&& a.moved(fs,bytes,self.points[j+1],self.ready[j])
+            },
+    {
+        let c = fs[render as int].code@;
+        let p = self.points[i].active.vm.frame.pc as int;
+        self.render_arrival(fs,bytes,render,t,i);
+        assert(render_write_site(c,p));
+        assert(render_boundary(c,p));
+        self.render_arrival(fs,bytes,render,t,i-1);
+        assert(render_boundary(c,p-1));
+        self.render_arrival(fs,bytes,render,t,i-2);
+        assert(render_boundary(c,p-2));
+        self.render_arrival(fs,bytes,render,t,i-3);
+        assert(render_boundary(c,p-3));
+        assert forall |j:int| i-4 <= j < i implies {
+            let a = #[trigger] self.points[j];
+            &&& a.active.id == render
+            &&& a.active.vm.frame.pc+i == p+j
+            &&& a.moved(fs,bytes,self.points[j+1],self.ready[j])
+        } by {
+            assert(j == i-4 || j == i-3 || j == i-2 || j == i-1);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_destination(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,t:u64,i:int,
+        src:u64,end:nat)
+        requires self.render_path(fs,bytes,render,t), 0 <= i < self.ready.len(),
+            self.points[i].active.id == render,
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            5 <= src < u64::MAX, end <= self.points[0].heaps.last().words().len(),
+        ensures ({
+            let a = self.points[i].active;
+            outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(src+1) as u64,end)
+        }),
+    {
+        let e = self.points[i].active;
+        let c = fs[render as int].code@;
+        let p = e.vm.frame.pc as int;
+        self.render_arrival(fs,bytes,render,t,i);
+        assert(render_write_site(c,p));
+        if e.kind(fs) == Kind::Op(17) {
+            self.render_origin(fs,bytes,render,t,i);
+            let a = self.points[i-4];
+            let b = self.points[i-3];
+            let g = self.points[i-2];
+            let r = self.points[i-1];
+            let slot = if a.active.kind(fs) == Kind::Op(12) {6int}
+                else if a.active.kind(fs) == Kind::Local(Local::Push(4)) {7int} else {8int};
+            assert(b.active.kind(fs) == Kind::Local(Local::Set(slot as usize)));
+            assert(g.active.kind(fs) == Kind::Local(Local::Get(slot as usize)));
+            let w = b.active.vm.stack.last();
+            if slot == 6 {
+                self.table_prefix(fs,bytes,t,t as nat+1,(i-4) as nat);
+                a.allocate_word(fs,bytes,b,self.ready[i-4]);
+                assert(w.value == a.heaps.last().words().len());
+            } else {
+                assert(w.value == 4 || w.value == 5);
+            }
+            assert(g.active.slots[slot] == w);
+            assert(r.active.vm.stack == g.active.vm.stack.push(w));
+            assert(e.vm.stack[e.vm.stack.len()-2] == w);
+        }
+    }
+}
+
+impl OrderedParts {
+    // Nested helpers and the caller have their own effects. Their
+    // destination checks remain separate obligations.
+    pub closed spec fn ordered_other_writes(self,fs:Seq<Function>,render:usize) -> bool {
+        let end = self.at(0).heaps.last().words().len();
+        forall |i:int| 0 <= i < self.reads.len() ==> {
+            let v = #[trigger] self.reads[i];
+            let s = v.scan.request.active.vm.stack;
+            let src = s[s.len()-4].value;
+            forall |j:int| 0 <= j < v.body.ready.len() ==> {
+                let a = (#[trigger] v.body.points[j]).active;
+                a.id != render ==> outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(src+1) as u64,end)
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordered_render_range(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        id:usize,render:usize)
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.observed(fs,bytes,id),
+            valid_program(fs,PRIMITIVES@), render_writes(fs,render),
+            fs[render as int].code@.len() <= usize::MAX, self.position(id,0),
+            self.ordered_other_writes(fs,render),
+            forall |i:int| 0 <= i < self.reads.len() ==> 5 <= (#[trigger] self.handles()[i]) < u64::MAX,
+        ensures self.ordered_write_range(fs),
+    {
+        let end = self.at(0).heaps.last().words().len();
+        assert forall |i:int| 0 <= i < self.reads.len() implies {
+            let v = #[trigger] self.reads[i];
+            let s = v.scan.request.active.vm.stack;
+            let src = s[s.len()-4].value;
+            forall |j:int| 0 <= j < v.body.ready.len() ==> {
+                let a = (#[trigger] v.body.points[j]).active;
+                outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(src+1) as u64,end)
+            }
+        } by {
+            let v = self.reads[i];
+            let u = v.body;
+            let s = v.scan.request.active.vm.stack;
+            let src = s[s.len()-4].value;
+            self.ordered_index_prefix(fs,bytes,main,names,id,render,i as nat);
+            self.ordered_unread_request(fs,bytes,main,names,id,render,i as nat);
+            assert(self.visit(fs,bytes,id,i));
+            assert(u.points[0].active.id == id);
+            assert(u.render_path(fs,bytes,render,self.table()));
+            assert forall |j:int| 0 <= j < u.ready.len() implies {
+                let a = (#[trigger] u.points[j]).active;
+                outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(src+1) as u64,end)
+            } by {
+                if u.points[j].active.id == render {
+                    u.render_destination(fs,bytes,render,self.table(),j,src,end);
+                }
+            }
+        }
+    }
 }
 
 spec fn counter(c:Seq<Instruction>,pc:int,k:usize,delta:u64) -> bool {

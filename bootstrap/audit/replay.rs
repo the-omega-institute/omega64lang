@@ -5777,6 +5777,80 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordered_render_cannot_edit_the_next_input_after_parsing() {
+        // Let ordered allocate its own part table. Observe the second
+        // source even on failure, before its first parser invocation.
+        let run = |text:&str| {
+            let fs = source::parse(text.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            let id = |s:&str| fs.iter().position(|f|text[f.pos..].starts_with(s)).unwrap();
+            let mut vm = interpreter(&fs,TICK_LIMIT);
+            vm.bytes = text.as_bytes();
+            vm.stats.host_mode = Some(2);
+            let mut slots = [Word::default();64];
+            slots[0] = vm.allocate(b"256\n0 1").unwrap();
+            for _ in 2..=5 { vm.allocate(&[]).unwrap(); }
+            let mut stack = Vec::new();
+            vm.call(fs.len()-1,id("fn op_names "),ROOT_FRAME,&mut stack,|e|e).unwrap();
+            slots[1] = stack.pop().unwrap();
+            slots[2] = vm.allocate(&[]).unwrap();
+            let error = vm.function(id("fn ordered "),&mut slots,
+                ReplayFrame {pc:0,depth:2,base:0},&mut stack).unwrap_err();
+            assert!(error.ends_with("column proofs require the MM0 column genesis"),"{error}");
+            let parts = &vm.heap.buffers()[slots[23].value as usize];
+            assert_eq!(parts.len(),3);
+            (parts[1]-parts[0],vm.bytes(parts[1]).unwrap())
+        };
+        let (gap,next) = run(COMPILER);
+        assert!(next.starts_with(b"hit 128 0 1\n"));
+        assert!(crate::check_compiler_entry(COMPILER.as_bytes()).is_ok());
+        let after = "src names parse >rows";
+        assert_eq!(COMPILER.matches(after).count(),1);
+        let mut accepted = Vec::new();
+        for (write, digit) in [
+            (format!("src {gap} plus 6 57 put"),b'9'),
+            (format!("src {gap} plus 6 56 put"),b'8'),
+            (format!("src {gap} plus >rust rust 6 57 put"),b'9'),
+        ] {
+            let changed = COMPILER.replacen(after,&format!("{after} {write}"),1);
+            let (actual_gap,bytes) = run(&changed);
+            let mut expected = next.clone();
+            expected[6] = digit;
+            assert_eq!(gap,actual_gap);
+            assert_eq!(bytes,expected);
+            if crate::check_compiler_entry(changed.as_bytes()).is_ok() { accepted.push(write); }
+        }
+        assert!(accepted.is_empty(),"unchecked writes {accepted:?}");
+    }
+
+    #[test]
+    fn ordered_render_binds_the_three_output_appends_in_order() {
+        let rust = "buf >rust rust runtime cat";
+        let spec = "4 >spec spec 2 cat";
+        let proof = "5 >proof proof 2 cat";
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+        let mut admitted = Vec::new();
+        for (from,to) in [
+            (rust,"src >rust rust runtime cat"),
+            (rust,"buf >rust src runtime cat"),
+            (rust,"buf >rust rust src cat"),
+            (spec,"5 >spec spec 2 cat"),
+            (proof,"5 >proof proof 1 cat"),
+            (proof,spec),
+            (spec,"4 >spec"),
+            (proof,"5 >proof proof 2 cat 5 >proof proof 2 cat"),
+            ("4 >spec spec 2 cat 5 >proof proof 2 cat","5 >proof proof 2 cat 4 >spec spec 2 cat"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(),1);
+            let text = COMPILER.replacen(from,to,1);
+            let fs = source::parse(text.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            if crate::check_compiler_entry(text.as_bytes()).is_ok() { admitted.push(to); }
+        }
+        assert!(admitted.is_empty(),"unchecked appends {admitted:?}");
+    }
+
+    #[test]
     fn ordered_exact_double_segment_finishes_with_a_separate_stop_part() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let id = front_id(&fs,"fn ordered ");
