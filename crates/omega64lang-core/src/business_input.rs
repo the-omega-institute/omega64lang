@@ -1094,7 +1094,7 @@ pub closed spec fn bound_rows(
 pub(crate) proof fn bound_lines(s:Seq<u8>, cells:Seq<u64>, nodes:Seq<RawNode>,
     obs:Seq<Observation>, views:Seq<crate::Layout>)
     requires bound_rows(s,cells,nodes,obs,views),
-    ensures s.len() <= 524288, lines(s,cells,0,0,0),
+    ensures s.len() <= 524288, lines(s,cells,0,0,0), cells.len() == 11*nodes.len(),
 {}
 
 pub proof fn bound_row(

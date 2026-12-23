@@ -6220,6 +6220,130 @@ mod call_regressions {
         }
     }
 
+    #[test]
+    fn render_loop_vm_visits_rows_and_charges_final_check() {
+        use omega64lang_core::business_input::NAMES;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let parse = front_id(&fs, "fn parse ");
+        let op_names = front_id(&fs, "fn op_names ");
+        let examples = [
+            ("plus 1 0 0\n", 22, "let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\n"),
+            ("times $0 2 0\n", 23, "let v1=m_row(\"times\",1,23,v0,2u64,0u64);\n"),
+            ("plus 2 0 0\n", 22, "let v2=m_row(\"plus\",2,22,2u64,0u64,0u64);\n"),
+            ("crt $0 1 $2\n", 13, "let v3=m_row(\"crt\",3,13,v0,1u64,v2);\n"),
+            ("crt 2 $1 4\n", 13, "let v4=m_row(\"crt\",4,13,2u64,v1,4u64);\n"),
+        ];
+        let intro = "old:\nfn main(){\n";
+        let saved = [Word { value: 7, origin: Some((1, 0)) }, literal(99)];
+        let length_ticks = 1 + 2 + 3; // Loop, two local reads, len
+        let compare_ticks = length_ticks + 4; // eq
+        let guard_ticks = compare_ticks + 1; // If
+        let args_ticks = 29;
+        let call_ticks = 297;
+        let row_ticks = guard_ticks + args_ticks + call_ticks + 2 + 7; // drop, advance, End
+        for n in [1, examples.len()] {
+            let src: String = examples[..n].iter().map(|r| r.0).collect();
+            // Each sample runs all the way from the first guard with the
+            // real name and parse tables. Limit fuel to expose a boundary.
+            let pause = |pc: usize, ticks: usize, i: usize| {
+                let mut vm = interpreter(&fs, TICK_LIMIT);
+                vm.bytes = COMPILER.as_bytes();
+                let source = vm.allocate(src.as_bytes()).unwrap();
+                let prefix = vm.allocate(b"program").unwrap();
+                let runtime = vm.allocate(intro.as_bytes()).unwrap();
+                let mut args = vec![source];
+                vm.call(fs.len()-1, op_names, ROOT_FRAME, &mut args, |e| e).unwrap();
+                let names = args[1];
+                vm.call(render, parse, ROOT_FRAME, &mut args, |e| e).unwrap();
+                let [rows] = args.as_slice() else { panic!("parse return stack {args:?}"); };
+                let rows = *rows;
+                let prior = vm.heap.buffers().to_vec();
+                assert_eq!(prior[rows.value as usize].len(), 11*n);
+                assert!(bound_parse(src.as_bytes(), &prior[rows.value as usize]));
+                assert_eq!(prior[names.value as usize].len(), NAMES.len());
+                for (j, name) in NAMES.iter().enumerate() {
+                    let handle = prior[names.value as usize][j];
+                    assert_eq!(handle, names.value+1+j as u64);
+                    assert_eq!(vm.bytes(handle).unwrap(), name.as_bytes());
+                }
+                let rust = vm.allocate(intro.as_bytes()).unwrap();
+                let mut slots = [Word::default(); 64];
+                slots[..4].copy_from_slice(&[source, prefix, names, runtime]);
+                slots[4] = rows;
+                slots[6] = rust;
+                let initial = slots;
+                let mut stack = saved.to_vec();
+                let start = vm.stats.ticks;
+                vm.fuel = ticks;
+                let frame = ReplayFrame { pc: 31, base: saved.len(), depth: 2 };
+                let err = vm.function(render, &mut slots, frame, &mut stack).unwrap_err();
+                let why = if pc == 56 { "tick limit exceeded while entering function" }
+                          else { "tick limit exceeded" };
+                assert_eq!(err, format!("fn {render}, source byte {}: {why}", fs[render].code[pc].pos),
+                    "N={n}, row={i}, ticks={ticks}");
+                assert_eq!((vm.stats.ticks-start, vm.fuel), (ticks, 0));
+                // Loop visits are counted on arrival, including a guard
+                // whose first tick fails. At PC36 the comparison is on stack.
+                assert_eq!(vm.stats.loop_visits[&fs[render].code[31].pos], i+1);
+                assert_eq!(&slots[..9], &initial[..9]);
+                assert_eq!((slots[9].value, slots[9].origin.is_some()), (11*i as u64, i != 0));
+                let selected = if matches!(pc, 56 | 57) { Some(i) } else { i.checked_sub(1) };
+                if let Some(j) = selected {
+                    let op = examples[j].1;
+                    assert_eq!((slots[10].value, slots[10].origin.is_some()), (j as u64, true));
+                    assert_eq!(slots[11], literal(names.value+op));
+                    assert_eq!(vm.bytes(slots[11].value).unwrap(), NAMES[op as usize-1].as_bytes());
+                } else {
+                    assert_eq!(&slots[10..12], &initial[10..12]);
+                }
+                assert_eq!(&stack[..saved.len()], &saved);
+                let active = &stack[saved.len()..];
+                match pc {
+                    35 => assert_eq!(active, [slots[9], literal((11*n) as u64)]),
+                    36 => {
+                        assert_eq!(active.len(), 1);
+                        assert_eq!((active[0].value, active[0].origin.is_some()), (u64::from(i == n), true));
+                    }
+                    56 => assert_eq!(active, [rust, slots[10], slots[11], rows, slots[9]]),
+                    57 => assert_eq!(active, [literal(0)]),
+                    31 | 39 | 63 | 67 => assert!(active.is_empty()),
+                    _ => unreachable!(),
+                }
+                let written = i+usize::from(pc == 57);
+                let mut expected = intro.to_string();
+                for row in &examples[..written] { expected.push_str(row.2); }
+                if pc == 67 { expected.push_str("}\n"); }
+                let actual = vm.bytes(rust.value).unwrap();
+                assert_eq!(actual, expected.as_bytes());
+                assert_eq!(vm.heap.buffers()[..prior.len()], prior);
+                assert!(vm.files.is_empty());
+                eprintln!("N={n}, PC={pc}, ticks={}, visits={}, at={}, i={}, active={active:?}, text bytes={}, {err}",
+                    vm.stats.ticks-start, vm.stats.loop_visits[&fs[render].code[31].pos],
+                    slots[9].value, slots[10].value, actual.len());
+                if pc == 67 {
+                    eprintln!("N={n}, before publish: stack={stack:?}, text={:?}",
+                        String::from_utf8(actual).unwrap());
+                }
+            };
+            for i in 0..n {
+                let spent = row_ticks*i;
+                pause(31, spent, i); // immediately after the previous back edge
+                pause(35, spent+length_ticks, i); // offset and table length
+                pause(36, spent+compare_ticks, i); // false comparison, one tick before If
+                pause(39, spent+guard_ticks, i); // false branch enters the next row
+                pause(56, spent+guard_ticks+args_ticks, i); // all five call arguments
+                pause(57, spent+guard_ticks+args_ticks+call_ticks, i); // row text appended, zero returned
+            }
+            let spent = row_ticks*n;
+            pause(31, spent, n);
+            pause(35, spent+length_ticks, n);
+            pause(36, spent+compare_ticks, n); // true comparison remains, final If lacks fuel
+            pause(63, 346*n+11, n); // normal exit, before the closing brace
+            pause(67, spent+guard_ticks+22, n); // closing line complete, before publication
+        }
+    }
+
     fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
         let fs = source::parse(code.as_bytes()).unwrap();
         let id = |name: &str| fs.iter().position(|f| code[f.pos..].starts_with(name)).unwrap();
@@ -6455,6 +6579,36 @@ mod call_regressions {
             }
         }
         assert!(mismatches.is_empty(), "unexpected entry verdicts {mismatches:?}");
+    }
+
+    #[test]
+    fn render_loop_checks_both_table_lengths_and_column_stride() {
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+        let render = "compiler source: invalid main or ordered render arguments";
+        let columns = "compiler source: clock_board must use the checked tick dispatch and resolved row fields";
+        let mut wrong = Vec::new();
+        for (from,to,expected) in [
+            ("loop at rows len eq", "loop i rows len eq", render),
+            ("loop at rows len eq", "loop at names len eq", render),
+            ("loop at rows len eq", "loop at rows len lt", render),
+            ("loop\n    at rows len eq", "loop\n    row rows len eq", columns),
+            ("loop\n    at rows len eq", "loop\n    at names len eq", columns),
+            ("loop\n    at rows len eq", "loop\n    at rows len lt", columns),
+            ("row 1 plus >row at 11", "row 2 plus >row at 11", columns),
+            ("row 1 plus >row at 11", "row 1 plus >row at 12", columns),
+            ("row 1 plus >row at 11", "row 1 plus >row row 11", columns),
+            ("nodes nl drop\n    witness close cat", "nodes nl drop row >at\n    witness close cat", columns),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(),1);
+            let code = COMPILER.replacen(from,to,1);
+            let fs = source::parse(code.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            let result = crate::check_compiler_entry(code.as_bytes());
+            if result.as_ref().err().map(String::as_str) != Some(expected) {
+                wrong.push((to,result));
+            }
+        }
+        assert!(wrong.is_empty(),"{wrong:?}");
     }
 
     #[test]

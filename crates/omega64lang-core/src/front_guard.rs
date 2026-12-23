@@ -18807,6 +18807,25 @@ pub fn check_clock_site(fs:&[Function],parent:usize,clock:usize,pc:usize) -> boo
         && matches!(c[pc+2].kind,Kind::Else(dst) if pc+3 < dst && dst < c.len())
 }
 
+// render, sel_column_proofs and ordered all compare a cursor against
+// a heap buffer's length. Only the slots and jump targets differ.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==>
+    length_loop_code(c@,head as int,index,table,exit as int)))]
+fn check_length_loop(c:&[crate::procedure::Instruction],head:usize,index:usize,table:usize,exit:usize) -> bool {
+    if exit >= c.len() || head >= exit || exit-head <= 8 { return false; }
+    let cur = c[head+1].kind;
+    let buf = c[head+2].kind;
+    let branch = c[head+5].kind;
+    let leave = c[head+6].kind;
+    matches!(c[head].kind,Kind::Loop)
+        && matches!(cur,Kind::Local(Local::Get(k)) if k == index)
+        && matches!(buf,Kind::Local(Local::Get(k)) if k == table)
+        && matches!(c[head+3].kind,Kind::Op(13))
+        && matches!(c[head+4].kind,Kind::Op(10))
+        && matches!(branch,Kind::If(k) if k == head+8)
+        && matches!(leave,Kind::Break(k) if k == exit)
+}
+
 /// Check the outer loop and the straight-line segment between the four
 /// field loads and the tick arm. No local may replace the nodes handle.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==>
@@ -18818,19 +18837,22 @@ pub fn check_clock_dispatch(fs:&[Function],parent:usize,clock:usize,
         || !check_column_reads(fs,parent,read) || head >= read || call >= end
         || call < 34 || read > call-34 { return false; }
     let c = &fs[parent].code;
-    if end >= c.len() || !matches!(c[head].kind,Kind::Loop)
+    if end >= c.len() || end < 8 || call >= end-8 || !check_cursor(fs,parent,end-8)
+        || !check_length_loop(c,head,5,0,end+1) || head+8 > read
         || !matches!(c[end].kind,Kind::End(Some(i)) if i==head) { return false; }
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant c@ == fs@[parent as int].code@, parent < fs.len(), call < end < c.len(),
             i <= c.len(), 18 <= head < read, read+22 <= call-12,
-            forall |j:int| 0 <= j < i ==> #[trigger] clock_live(c@[j].kind,j,head as int,read as int,call as int),
+            forall |j:int| 0 <= j < i ==> #[trigger] clock_live(c@[j].kind,j,head as int,read as int,call as int,end as int),
         decreases c.len()-i,
     ))]
     while i < c.len() {
         let op = c[i].kind;
         // Stores on the back edge would also corrupt the next row.
         if matches!(op,Kind::Local(Local::Set(0|3)))
+            || (i != end-1 && matches!(op,Kind::Local(Local::Set(5))))
+            || (i != end-5 && matches!(op,Kind::Local(Local::Set(6))))
             || (i >= 18 && matches!(op,Kind::Local(Local::Set(23|24|25|26))))
             || (head < i && i < call && matches!(op,Kind::Loop)) {
             return false;
@@ -18843,7 +18865,7 @@ pub fn check_clock_dispatch(fs:&[Function],parent:usize,clock:usize,
             }
         }
         #[cfg(verus_keep_ghost)]
-        proof! { assert(clock_live(c@[i as int].kind,i as int,head as int,read as int,call as int)); }
+        proof! { assert(clock_live(c@[i as int].kind,i as int,head as int,read as int,call as int,end as int)); }
         i += 1;
     }
     true
@@ -18889,8 +18911,20 @@ pub open spec fn clock_site(fs:Seq<Function>,parent:usize,clock:usize,pc:int) ->
     &&& match c[pc+2].kind { Kind::Else(dst) => pc+3 < dst && dst < c.len(), _ => false }
 }
 
-pub open spec fn clock_live(op:Kind,i:int,head:int,read:int,call:int) -> bool {
+pub open spec fn length_loop_code(c:Seq<Instruction>,head:int,index:usize,table:usize,exit:int) -> bool {
+    &&& 0 <= head && head+8 < exit < c.len() <= usize::MAX
+    &&& c[head].kind == Kind::Loop
+    &&& c[head+1].kind == Kind::Local(Local::Get(index))
+    &&& c[head+2].kind == Kind::Local(Local::Get(table))
+    &&& c[head+3].kind == Kind::Op(13) && c[head+4].kind == Kind::Op(10)
+    &&& c[head+5].kind == Kind::If((head+8) as usize)
+    &&& c[head+6].kind == Kind::Break(exit as usize)
+}
+
+pub open spec fn clock_live(op:Kind,i:int,head:int,read:int,call:int,end:int) -> bool {
     &&& op != Kind::Local(Local::Set(0)) && op != Kind::Local(Local::Set(3))
+    &&& op == Kind::Local(Local::Set(5)) ==> i == end-1
+    &&& op == Kind::Local(Local::Set(6)) ==> i == end-5
     &&& i >= 18 ==> !matches!(op,Kind::Local(Local::Set(23|24|25|26)))
     &&& head < i < call ==> op != Kind::Loop
     &&& read+22 <= i < call-12 ==> match op {
@@ -18905,8 +18939,9 @@ pub open spec fn clock_dispatch(fs:Seq<Function>,parent:usize,clock:usize,
     let c = fs[parent as int].code@;
     &&& clock_site(fs,parent,clock,call) && column_reads(fs,parent,read)
     &&& column_buffers_code(fs,parent) && 18 <= head < read && read+22 <= call-12 && call < end < c.len()
-    &&& c[head].kind == Kind::Loop && c[end].kind == Kind::End(Some(head as usize))
-    &&& forall |i:int| 0 <= i < c.len() ==> #[trigger] clock_live(c[i].kind,i,head,read,call)
+    &&& length_loop_code(c,head,5,0,end+1) && head+8 <= read && call < end-8
+    &&& cursor_code(fs,parent,end-8) && c[end].kind == Kind::End(Some(head as usize))
+    &&& forall |i:int| 0 <= i < c.len() ==> #[trigger] clock_live(c[i].kind,i,head,read,call,end)
 }
 
 pub open spec fn division_site(fs:Seq<Function>,parent:usize,div:usize,pc:int) -> bool {
@@ -21515,7 +21550,7 @@ pub closed spec fn rust_row_text_code(fs:Seq<Function>,bytes:Seq<u8>,row:usize) 
 
 pub closed spec fn render_row_args_code(fs:Seq<Function>,render:usize) -> bool {
     let c = fs[render as int].code@;
-    &&& render < fs.len() && 62 < c.len() <= usize::MAX
+    &&& render < fs.len() && length_loop_code(c,31,9,4,63)
     &&& forall |p:int| 39 <= p < 56 ==> (#[trigger] c[p]).kind == RENDER_ROW_ARGS@[p-39]
     &&& c[57].kind == Kind::Op(22) && counter(c,58,9,11)
     &&& c[62].kind == Kind::End(Some(31))
@@ -21615,7 +21650,7 @@ fn check_render_row_args(fs:&[Function],render:usize) -> bool {
     use Local::{Get,Push,Set};
     if render >= fs.len() { return false; }
     let c = &fs[render].code;
-    if c.len() <= 62 { return false; }
+    if !check_length_loop(c,31,9,4,63) { return false; }
     let mut p = 39usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant 39 <= p <= 56, c.len() > 62,
@@ -22996,10 +23031,7 @@ pub closed spec fn ordered_render_code(fs:Seq<Function>,bytes:Seq<u8>,main:usize
     &&& d[47].kind == Kind::Op(12) && d[48].kind == Kind::Local(Local::Set(23))
     &&& d[228].kind == Kind::Local(Local::Get(23)) && d[229].kind == Kind::Local(Local::Get(14))
     &&& d[230].kind == Kind::Op(16)
-    &&& d[244].kind == Kind::Loop && d[245].kind == Kind::Local(Local::Get(10))
-    &&& d[246].kind == Kind::Local(Local::Get(23)) && d[247].kind == Kind::Op(13)
-    &&& d[248].kind == Kind::Op(10) && d[249].kind == Kind::If(252)
-    &&& d[250].kind == Kind::Break(277) && counter_back(fs,ordered,244,272,10)
+    &&& length_loop_code(d,244,10,23,277) && counter_back(fs,ordered,244,272,10)
     &&& column_text(d[252].kind,bytes,PART_PREFIX@) && d[253].kind == Kind::Local(Local::Set(21))
     &&& d[254].kind == Kind::Local(Local::Get(21)) && d[255].kind == Kind::Local(Local::Get(10))
     &&& d[256].kind == Kind::Op(21)
@@ -23049,10 +23081,7 @@ pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
         && matches!(d[47].kind,Kind::Op(12)) && matches!(d[48].kind,Kind::Local(Set(23)))
         && matches!(d[228].kind,Kind::Local(Get(23))) && matches!(d[229].kind,Kind::Local(Get(14)))
         && matches!(d[230].kind,Kind::Op(16))
-        && matches!(d[244].kind,Kind::Loop) && matches!(d[245].kind,Kind::Local(Get(10)))
-        && matches!(d[246].kind,Kind::Local(Get(23))) && matches!(d[247].kind,Kind::Op(13))
-        && matches!(d[248].kind,Kind::Op(10)) && matches!(d[249].kind,Kind::If(252))
-        && matches!(d[250].kind,Kind::Break(277))
+        && check_length_loop(d,244,10,23,277)
         && matches!(d[272].kind,Kind::Local(Get(10))) && matches!(d[273].kind,Kind::Local(Push(1)))
         && matches!(d[274].kind,Kind::Op(0)) && matches!(d[275].kind,Kind::Local(Set(10)))
         && matches!(d[276].kind,Kind::End(Some(244)))
@@ -23879,10 +23908,10 @@ impl OrderedParts {
     }
 }
 
-/// PC244..249 take the table length from the VM heap. A true
-/// comparison executes Break at 250, a false one starts a request.
+/// A successful length test reads the buffer from the current heap.
+/// On equality there is a Break after the If. Neither branch is assumed.
 impl RowTrace {
-    spec fn ordered_index_test(self,fs:Seq<Function>,id:usize,to:RowPoint) -> bool {
+    spec fn length_test_steps(self,fs:Seq<Function>,id:usize,to:RowPoint) -> bool {
         let q = self.points;
         &&& q.len() == 7 && self.ready.len() == 6
         &&& string_dispatch(fs,id,q[0],q[1])
@@ -23896,9 +23925,52 @@ impl RowTrace {
     }
 
     #[verifier::spinoff_prover]
+    proof fn length_test_branch(self,fs:Seq<Function>,id:usize,head:int,index:usize,table:usize,
+        exit:int,to:RowPoint)
+        requires id < fs.len(), length_loop_code(fs[id as int].code@,head,index,table,exit),
+            self.length_test_steps(fs,id,to),
+            ({
+                let a = self.points[0];
+                &&& a.active.vm.frame.pc == head
+                &&& index < a.active.slots.len() && table < a.active.slots.len()
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let a = self.points[0];
+            let h = a.heaps.last();
+            let t = a.active.slots[table as int].value as int;
+            let n = h.words()[t]@.len();
+            &&& 0 < t < h.words().len() && n <= u64::MAX
+            &&& to.active.slots == a.active.slots && to.heaps.last() == h
+            &&& init_frame(a,to,if a.active.slots[index as int].value == n {exit} else {head+8},11)
+        }),
+    {
+        let q = self.points;
+        let a = q[0];
+        let s = a.active.vm.stack;
+        let l = a.active.slots;
+        let t = l[table as int].value as int;
+        let h = a.heaps.last();
+        let y = q[4].active.vm;
+        let n = h.words()[t]@.len();
+        let cursor = l[index as int];
+        assert(q[1].active.vm.frame.pc == head+1);
+        assert(q[2].active.vm.stack == s.push(cursor));
+        assert(q[3].active.vm.stack == s.push(cursor).push(l[table as int]));
+        q[3].rule_guard_length(fs,q[4],self.ready[3]);
+        assert(ext_equal(q[3].active.vm.stack.drop_last(),s.push(cursor)));
+        assert(y.stack == s.push(cursor).push(arg(n as u64)));
+        blank_binary(fs,id,y,q[5].active.vm,s,cursor,arg(n as u64),10);
+        assert(q[6].active.vm.stack == s);
+        if cursor.value == n {
+            assert(q[6].active.vm.frame.pc == head+6);
+        }
+    }
+
     proof fn ordered_index_branch(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         id:usize,render:usize,to:RowPoint)
-        requires ordered_render_code(fs,bytes,main,names,id,render), self.ordered_index_test(fs,id,to),
+        requires ordered_render_code(fs,bytes,main,names,id,render), self.length_test_steps(fs,id,to),
             ({
                 let a = self.points[0];
                 &&& a.active.vm.frame.pc == 244 && a.active.slots.len() == 24
@@ -23915,35 +23987,180 @@ impl RowTrace {
             &&& init_frame(a,to,if a.active.slots[10].value == n {277int} else {252int},11)
         }),
     {
-        let q = self.points;
-        let a = q[0];
-        let s = a.active.vm.stack;
-        let l = a.active.slots;
-        let t = l[23].value as int;
+        self.length_test_branch(fs,id,244,10,23,277,to);
+    }
+}
+
+/// Each completed row starts at a length test. The last test has no
+/// body. Neither the number of visits nor the condition is an input.
+pub struct RenderVisit {
+    pub test: RowTrace,
+    pub body: RenderRowCall,
+}
+
+pub struct RenderLoop {
+    pub visits: Seq<RenderVisit>,
+    pub stop: RowTrace,
+    pub exit: RowPoint,
+}
+
+impl RowTrace {
+    proof fn render_loop_test(self,fs:Seq<Function>,render:usize,to:RowPoint,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int)
+        requires render_row_args_code(fs,render), self.length_test_steps(fs,render,to),
+            render_row_state(self.points[0],render,31,source,nodes,obs,views,i),
+        ensures ({
+            let a = self.points[0];
+            let pc = if i == nodes.len() {63int} else {39int};
+            &&& 0 <= i <= nodes.len()
+            &&& render_row_state(to,render,pc,source,nodes,obs,views,i)
+            &&& init_frame(a,to,pc,11) && to.active.slots == a.active.slots
+            &&& to.heaps.last() == a.heaps.last()
+        }),
+    {
+        let a = self.points[0];
+        let t = a.active.slots[4].value as int;
+        crate::business_input::bound_lines(source,a.heaps.last().words()[t]@,nodes,obs,views);
+        self.length_test_branch(fs,render,31,9,4,63,to);
+    }
+}
+
+impl RenderLoop {
+    pub open spec fn at(self,i:int) -> RowPoint {
+        if i == self.visits.len() { self.stop.points[0] } else { self.visits[i].test.points[0] }
+    }
+
+    spec fn visit(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,i:int) -> bool {
+        let v = self.visits[i];
+        let body = v.body.visit.at[39];
+        &&& v.test.length_test_steps(fs,render,body) && body.active.vm.frame.pc == 39
+        &&& v.body.steps(fs,bytes,render,body,self.at(i+1))
+    }
+
+    pub closed spec fn steps(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
+        &&& forall |i:int| 0 <= i < self.visits.len() ==> #[trigger] self.visit(fs,bytes,render,i)
+        &&& self.stop.length_test_steps(fs,render,self.exit) && self.exit.active.vm.frame.pc == 63
+    }
+
+    // The runtime has already been copied when PC31 first runs. Only
+    // the suffix after ENTRY is emitted by these visits.
+    pub open spec fn text(nodes:Seq<crate::business_graph::RawNode>,k:nat) -> Seq<u8> {
+        crate::business_render::entries(crate::business_render::canonical_statements(nodes),
+            crate::business_verdict::names(),k)
+    }
+
+    pub open spec fn output(self,b:RowPoint,pc:int,nodes:Seq<crate::business_graph::RawNode>,
+        k:nat,cost:int) -> bool {
+        let a = self.at(0);
+        let d = a.active.slots[6].value as int;
         let h = a.heaps.last();
-        let x = q[3].active.vm;
-        let z = q[4].heaps.last();
-        let y = q[4].active.vm;
-        let r = self.ready[3];
-        let k = Kind::Op(13);
-        let n = h.words()[t]@.len();
-        assert(q[1].active.vm.frame.pc == 245);
-        assert(q[2].active.vm.stack == s.push(l[10]));
-        assert(q[3].active.kind(fs) == k && x.stack == s.push(l[10]).push(l[23]));
-        buffer_arity(k);
-        let out = choose |o| #[trigger] buffer_completion(k,seq![],&h,&z,x.stack,r.stack,
-            x.fuel,r.fuel,o,Ok(()));
-        let args = x.stack.subrange(x.stack.len()-1,x.stack.len() as int);
-        assert(args[0] == l[23]);
-        assert(buffer_effect(k,seq![],&h,&z,args,out));
-        assert(out == returned(n as u64) && h == z);
-        assert(n == h.words()[t].len());
-        assert(y.stack == s.push(l[10]).push(arg(n as u64)));
-        blank_binary(fs,id,y,q[5].active.vm,s,l[10],arg(n as u64),10);
-        assert(q[6].active.vm.stack == s);
-        if l[10].value == n {
-            assert(q[6].active.vm.frame.pc == 250);
+        let z = b.heaps.last();
+        let n = crate::business_render::ENTRY@.len() as int;
+        let text = Self::text(nodes,k);
+        let suffix = text.skip(n);
+        &&& init_frame(a,b,pc,cost) && b.active.slots.take(9) == a.active.slots.take(9)
+        &&& h.words().len() <= z.words().len() && n <= text.len()
+        &&& z.words()[d]@ == h.words()[d]@ + Seq::new(suffix.len(),|j:int| suffix[j] as u64)
+        &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
+            #[trigger] z.words()[j] == h.words()[j]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_loop_extend(self,a:RowPoint,b:RowPoint,nodes:Seq<crate::business_graph::RawNode>,k:nat)
+        requires k < nodes.len(), self.output(a,31,nodes,k,346int*k), ({
+            let d = a.active.slots[6].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let r = crate::business_graph::statement(nodes[k as int],k as int);
+            let name = crate::business_verdict::names()[r.op-1];
+            let line = crate::business_render::statement_bytes(r,name);
+            &&& self.at(0).active.slots.len() == 12 && a.active.slots.len() == 12
+            &&& init_frame(a,b,31,346) && b.active.slots.take(9) == a.active.slots.take(9)
+            &&& h.words().len() <= z.words().len() && z.words()[d]@ == h.words()[d]@+ascii_column(line)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
+                #[trigger] z.words()[j] == h.words()[j]
+        }),
+        ensures self.output(b,31,nodes,k+1,346int*(k+1)),
+    {
+        let first = self.at(0);
+        assert(a.active.slots[6] == a.active.slots.take(9)[6]);
+        assert(first.active.slots[6] == first.active.slots.take(9)[6]);
+        let r = crate::business_graph::statement(nodes[k as int],k as int);
+        let line = crate::business_render::statement_bytes(r,crate::business_verdict::names()[r.op-1]);
+        let before = Self::text(nodes,k);
+        let after = Self::text(nodes,k+1);
+        let n = crate::business_render::ENTRY@.len() as int;
+        assert(after == before+line);
+        assert(ext_equal(after.skip(n),before.skip(n)+line));
+        assert(ext_equal(ascii_column(after.skip(n)),ascii_column(before.skip(n))+ascii_column(line)));
+        let d = a.active.slots[6].value as int;
+        let h = first.heaps.last();
+        let z = b.heaps.last();
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+ascii_column(after.skip(n))));
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(a.heaps.last().words()[j] == h.words()[j]);
         }
+    }
+}
+
+impl RenderLoop {
+    #[verifier::spinoff_prover]
+    proof fn render_loop_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,k:nat)
+        requires render_rust_operand_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered), self.steps(fs,bytes,render),
+            render_row_state(self.at(0),render,31,source,nodes,obs,views,0), k <= self.visits.len(),
+        ensures k <= nodes.len(),
+            render_row_state(self.at(k as int),render,31,source,nodes,obs,views,k as int),
+            self.output(self.at(k as int),31,nodes,k,346int*k),
+        decreases k,
+    {
+        if k == 0 {
+            let a = self.at(0);
+            let n = crate::business_render::ENTRY@.len() as int;
+            assert(Self::text(nodes,0) == crate::business_render::ENTRY@);
+            assert(ext_equal(ascii_column(Self::text(nodes,0).skip(n)),Seq::<u64>::empty()));
+            let h = a.heaps.last();
+            let d = a.active.slots[6].value as int;
+            assert(ext_equal(h.words()[d]@+Seq::<u64>::empty(),h.words()[d]@));
+        } else {
+            let i = k-1;
+            self.render_loop_prefix(fs,bytes,ordered,render,source,nodes,obs,views,i as nat);
+            let v = self.visits[i];
+            let a = self.at(i);
+            let b = self.at(k as int);
+            let body = v.body.visit.at[39];
+            assert(self.visit(fs,bytes,render,i));
+            assert(a == v.test.points[0]);
+            v.test.render_loop_test(fs,render,body,source,nodes,obs,views,i);
+            assert(i < nodes.len());
+            v.body.render_arg_row(fs,bytes,ordered,render,body,b,source,nodes,obs,views,i);
+            self.render_loop_extend(a,b,nodes,i as nat);
+        }
+    }
+
+    /// PC31 through PC63. The stop test pays the same 11 ticks as each
+    /// successful visit; the body and back edge together pay 335 more.
+    #[verifier::spinoff_prover]
+    pub proof fn render_loop_finish(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
+        requires render_rust_operand_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered), self.steps(fs,bytes,render),
+            render_row_state(self.at(0),render,31,source,nodes,obs,views,0),
+        ensures self.visits.len() == nodes.len(),
+            render_row_state(self.exit,render,63,source,nodes,obs,views,nodes.len() as int),
+            self.output(self.exit,63,nodes,nodes.len(),346int*nodes.len()+11),
+            self.exit.active.slots[9].value == 11*nodes.len(),
+    {
+        let k = self.visits.len();
+        self.render_loop_prefix(fs,bytes,ordered,render,source,nodes,obs,views,k);
+        assert(self.at(k as int) == self.stop.points[0]);
+        self.stop.render_loop_test(fs,render,self.exit,source,nodes,obs,views,k as int);
+        assert(k == nodes.len());
     }
 }
 
@@ -24004,7 +24221,7 @@ impl OrderedParts {
         let v = self.reads[i];
         let u = v.body;
         let d = v.scan.request.callers.len();
-        &&& v.test.ordered_index_test(fs,id,v.request.points[0])
+        &&& v.test.length_test_steps(fs,id,v.request.points[0])
         &&& v.request.ordered_part_steps(fs,bytes,id,v.scan)
         &&& v.scan.render_steps(fs)
         &&& u.ordered_edges(fs,bytes) && u.ready.len() >= 4
@@ -24053,7 +24270,7 @@ impl OrderedParts {
         &&& self.at(0).active.vm.frame.pc == 244
         &&& self.at(0).active.vm.stack.len() == self.at(0).active.vm.frame.base
         &&& forall |i:int| 0 <= i < self.reads.len() ==> #[trigger] self.visit_edges(fs,bytes,id,i)
-        &&& self.stop.ordered_index_test(fs,id,self.exit) && self.exit.active.vm.frame.pc == 277
+        &&& self.stop.length_test_steps(fs,id,self.exit) && self.exit.active.vm.frame.pc == 277
     }
 
     /// The first index test can be identified by its location alone.
