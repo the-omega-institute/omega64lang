@@ -199,12 +199,10 @@ impl Interpreter<'_> {
         Ok(index)
     }
 
-    // verus-boundary 39522b534201c0f9d8b8ea7fbbf99fbe369fc77def58f3582d9715a13e1a9dd6 将有效 VM 缓冲区的 u64 单元按次序转换成宿主字节，任何超过 255 的单元都会导致转换失败。
+    // verus-boundary e0b96b4bd6d038c347de8dfb38e9778ad5cf26258be5502bc3ec7e7247e14049 将有效 VM 缓冲区的 u64 单元按次序转换成宿主字节，任何超过 255 的单元都会导致转换失败。
     fn bytes(&self, handle: u64) -> Result<Vec<u8>> {
-        self.heap.buffers()[self.handle(handle)?]
-            .iter()
-            .map(|&word| u8::try_from(word).map_err(|_| "non-byte cell in text buffer".into()))
-            .collect()
+        omega64lang_core::procedure::replay_bytes(&self.heap.buffers()[self.handle(handle)?])
+            .ok_or_else(|| "non-byte cell in text buffer".into())
     }
 
     // verus-boundary 2256c89f3c2d0b63c0744b671cf6d78b0f75ac8f0bb6a0207bc7cac92004b432 转换取指诊断并保留深度错误的计数。将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
@@ -349,7 +347,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary 8d1073da1ccdf0f140b587cc7c7d26edf9848bbb871aff196571d18fde74e459 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5、必停的 fail 或宿主步骤。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
+    // verus-boundary e0c2d4b5e05290f8175542b4808d79c729d22b750729762de6d8b3ec5c7cb968 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5、保存、必停的 fail 或宿主步骤。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
     fn step(
         &mut self,
         kind: Kind,
@@ -397,6 +395,8 @@ impl Interpreter<'_> {
                 result.map_err(|e| data_error(e, |f| self.trace.numeric_error(f)))
             } else if let Some(out) = self.trace.explicit(kind, stack, prefix, &mut left) {
                 out.map_err(|e| data_error(e, |fault| self.trace.diagnostic(fault)))
+            } else if let Kind::Op(24) = kind {
+                self.save(stack, prefix, &mut left)
             } else if let Kind::Op(23) = kind {
                 let fault = omega64lang_core::procedure::fail_step(stack, prefix, &mut left);
                 Err(data_error(fault, |word| match self.bytes(word.value) {
@@ -408,8 +408,8 @@ impl Interpreter<'_> {
                 }))
             } else {
                 data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
-                    |args, count| match kind {
-                        Kind::Op(op) => self.operation(op, &args[..count]),
+                    |_, _| match kind {
+                        Kind::Op(op) => self.operation(op),
                         _ => unreachable!("only remaining primitives call the host"),
                     }).map_err(|e| data_error(e, |message| message))
             },
@@ -419,15 +419,10 @@ impl Interpreter<'_> {
         result
     }
 
-    // verus-boundary 9eb15aa453d16bf0645759ddcf2fc7031a63736e89252bf7f092ee02e277d4e9 处理丢弃、文件暂存与模式读取。生产重放固定模式 3，仅在测试中注入宿主的其他模式。
-    fn operation(&mut self, op: usize, args: &[Word]) -> Result<Option<Word>> {
-        let word = |slot: usize| args[slot].value;
+    // verus-boundary 62d5d627bbcc9d22dae08ea444fc6f736cf95c69fe201072e4090ffcea21c061 处理丢弃与模式读取。生产重放固定模式 3，仅在测试中注入宿主的其他模式。
+    fn operation(&self, op: usize) -> Result<Option<Word>> {
         let out = match op {
             22 => return Ok(None),
-            24 => {
-                self.save(word(0), word(1))?;
-                return Ok(None);
-            }
             #[cfg(test)]
             27 => literal(self.stats.host_mode.unwrap_or(3)),
             #[cfg(not(test))]
@@ -437,21 +432,19 @@ impl Interpreter<'_> {
         Ok(Some(out))
     }
 
-    // verus-boundary 3083bf025d78235cd000add8e0e6ca04e1d49c1442ab470006c430acf90ee458 按数据句柄、文件名、大小及重复名先后核对 self 的两份内存产物，再检查数据字节。
-    fn save(&mut self, name_handle: u64, data_handle: u64) -> Result<()> {
-        let data = self.handle(data_handle)?;
-        let name = match self.bytes(name_handle)?.as_slice() {
-            b"program.rs" => "program.rs",
-            b"program.nodes" => "program.nodes",
-            _ => return Err("unexpected self output name".into()),
-        };
-        if self.heap.buffers()[data].len() > ARTIFACT_LIMIT {
-            return Err(format!("{name} exceeds artifact size limit"));
-        }
-        if self.files.contains_key(name) {
-            return Err(format!("duplicate self output {name}"));
-        }
-        self.files.insert(name.into(), self.bytes(data_handle)?);
+    // verus-boundary 7fbe37a3ec073e837c6c70ec3e6c5a05f071a47c0b15afd197cd2b64f81ba5d9 传递两项实际占用状态和大小限制，翻译首错，仅在已证保存成功后按原名写入快照。
+    fn save(&mut self, stack: &mut Vec<Word>, base: usize, fuel: &mut usize) -> Result<()> {
+        use omega64lang_core::procedure::{save_step, SaveFault};
+        let name = |nodes| if nodes { "program.nodes" } else { "program.rs" };
+        let present = (self.files.contains_key(name(false)), self.files.contains_key(name(true)));
+        let file = save_step(&self.heap, stack, base, fuel, ARTIFACT_LIMIT, present)
+            .map_err(|e| data_error(e, |fault| match fault {
+                SaveFault::Name => "unexpected self output name".into(),
+                SaveFault::NonByte => "non-byte cell in text buffer".into(),
+                SaveFault::TooLarge(n) => format!("{} exceeds artifact size limit", name(n)),
+                SaveFault::Duplicate(n) => format!("duplicate self output {}", name(n)),
+            }))?;
+        self.files.insert(name(file.nodes).into(), file.bytes);
         Ok(())
     }
 }
@@ -958,6 +951,155 @@ mod buffer_regressions {
         assert_eq!(err, "operand stack underflow");
         assert_eq!(vm.fuel, 0);
         assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn save_step_charges_only_the_completed_operand_prefix() {
+        let caller = Word { value: 99, origin: Some((0, 7)) };
+        let mut vm = machine(0);
+        let name = vm.allocate(b"program.rs").unwrap();
+        let data = literal(1);
+        let invalid_left = literal(90);
+        let invalid_right = literal(91);
+        for (fuel, operands, spent, remaining, message) in [
+            (0, &[name, data][..], 0, 2, "tick limit exceeded"),
+            (1, &[name, data][..], 1, 2, "tick limit exceeded"),
+            (2, &[invalid_left, data][..], 2, 1, "tick limit exceeded"),
+            (2, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
+            (5, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
+            (5, &[data][..], 3, 0, "operand stack underflow"),
+            (5, &[invalid_left, data][..], 3, 0, "invalid buffer handle 90"),
+        ] {
+            vm.fuel = fuel;
+            vm.stats.ticks = 0;
+            let mut stack = vec![caller];
+            stack.extend_from_slice(operands);
+            let expected_stack = stack[..1 + remaining].to_vec();
+            let mut slots = [caller];
+            let error = vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap_err();
+            assert_eq!(error, message, "fuel {fuel}, operands {operands:?}");
+            assert_eq!((vm.stats.ticks, vm.fuel), (spent, fuel - spent));
+            assert_eq!(stack, expected_stack);
+            assert_eq!(slots, [caller]);
+            assert!(vm.files.is_empty());
+        }
+    }
+
+    #[test]
+    fn save_step_snapshots_both_names_including_an_aliased_operand() {
+        let caller = Word { value: 99, origin: Some((0, 7)) };
+        let mut vm = machine(6);
+        let rust = vm.allocate(b"program.rs").unwrap();
+        let nodes = vm.allocate(b"program.nodes").unwrap();
+        let data = vm.allocate(&[0, 255, b'A']).unwrap();
+        let heap_before = vm.heap.buffers().to_vec();
+        for (name, content, spent) in [(rust, data, 3), (nodes, nodes, 6)] {
+            let mut stack = vec![caller, name, content];
+            let mut slots = [caller];
+            vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap();
+            assert_eq!((vm.stats.ticks, vm.fuel), (spent, 6 - spent));
+            assert_eq!(stack, [caller]);
+            assert_eq!(slots, [caller]);
+            assert_eq!(vm.heap.buffers(), heap_before);
+        }
+        assert_eq!(vm.files.len(), 2);
+        assert!(vm.heap.put(data.value as usize, 1, 1));
+        assert!(vm.heap.cut(nodes.value as usize, 0));
+        assert_eq!(vm.bytes(data.value).unwrap(), [0, 1, b'A']);
+        assert!(vm.bytes(nodes.value).unwrap().is_empty());
+        assert_eq!(vm.files["program.rs"], [0, 255, b'A']);
+        assert_eq!(vm.files["program.nodes"], b"program.nodes");
+    }
+
+    #[test]
+    fn save_step_preserves_original_files_across_host_errors() {
+        let caller = Word { value: 99, origin: Some((0, 7)) };
+        let mut vm = machine(3);
+        let rust = vm.allocate(b"program.rs").unwrap();
+        let nodes = vm.allocate(b"program.nodes").unwrap();
+        let unexpected = vm.allocate(b"program.rs\0").unwrap();
+        let bad_name = vm.allocate(b"program.rs").unwrap();
+        let bad_data = vm.allocate(b"abc").unwrap();
+        assert!(vm.heap.push(bad_name.value as usize, 256));
+        assert!(vm.heap.put(bad_data.value as usize, 1, 256));
+        run(&mut vm, 24, &[rust, literal(1)]).unwrap();
+        let original = BTreeMap::from([("program.rs".to_owned(), b"AB".to_vec())]);
+        assert_eq!(vm.files, original);
+        for (name, data, message) in [
+            (bad_name, literal(2), "non-byte cell in text buffer"),
+            (unexpected, bad_data, "unexpected self output name"),
+            (nodes, bad_data, "non-byte cell in text buffer"),
+            (rust, bad_data, "duplicate self output program.rs"),
+            (rust, literal(2), "duplicate self output program.rs"),
+        ] {
+            vm.fuel = 5;
+            vm.stats.ticks = 0;
+            let mut stack = vec![caller, name, data];
+            let mut slots = [caller];
+            let error = vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap_err();
+            assert_eq!(error, message, "name {name:?}, data {data:?}");
+            assert_eq!((vm.stats.ticks, vm.fuel), (3, 2));
+            assert_eq!(stack, [caller]);
+            assert_eq!(slots, [caller]);
+            assert_eq!(vm.files, original);
+        }
+    }
+
+    #[test]
+    fn save_step_host_failure_stops_before_the_next_instruction() {
+        let bad = b"fn main | : `program.xx` `x` save 0 ;";
+        let good = b"fn main | : `program.rs` `x` save 0 ;";
+        let bad_functions = crate::source::parse(bad).unwrap();
+        let good_functions = crate::source::parse(good).unwrap();
+        assert_eq!(
+            replay(&bad_functions, bad, 8).err().unwrap(),
+            "fn 0, source byte 29: unexpected self output name"
+        );
+        assert_eq!(
+            replay(&good_functions, good, 8).err().unwrap(),
+            "fn 0, source byte 34: tick limit exceeded"
+        );
+        let run = replay(&good_functions, good, 9).unwrap();
+        assert_eq!(run.stats.ticks, 9);
+        assert_eq!(run.files, BTreeMap::from([("program.rs".to_owned(), b"x".to_vec())]));
+    }
+
+    #[test]
+    fn save_step_checks_size_before_duplicate_and_content_bytes() {
+        use omega64lang_core::procedure::{save_step, SaveFault};
+
+        let caller = Word { value: 99, origin: Some((0, 7)) };
+        let mut vm = machine(0);
+        let rust = vm.allocate(b"program.rs").unwrap();
+        let nodes = vm.allocate(b"program.nodes").unwrap();
+        let unexpected = vm.allocate(b"program.xx").unwrap();
+        let data = vm.allocate(&[0, 255]).unwrap();
+        let bad_data = vm.allocate(&[0, 0]).unwrap();
+        assert!(vm.heap.put(bad_data.value as usize, 1, 256));
+        let empty = vm.allocate(b"").unwrap();
+        let heap_before = vm.heap.buffers().to_vec();
+        for (name, is_nodes) in [(rust, false), (nodes, true)] {
+            let same_name_present = (!is_nodes, is_nodes);
+            let other_name_present = (is_nodes, !is_nodes);
+            for (name, data, limit, present, expected) in [
+                (unexpected, bad_data, 1, same_name_present, Err(SaveFault::Name)),
+                (name, bad_data, 1, same_name_present, Err(SaveFault::TooLarge(is_nodes))),
+                (name, bad_data, 2, same_name_present, Err(SaveFault::Duplicate(is_nodes))),
+                (name, bad_data, 2, other_name_present, Err(SaveFault::NonByte)),
+                (name, data, 2, other_name_present, Ok((is_nodes, vec![0, 255]))),
+                (name, empty, 0, other_name_present, Ok((is_nodes, vec![]))),
+            ] {
+                let mut stack = vec![caller, name, data];
+                let mut fuel = 4;
+                let actual = save_step(&vm.heap, &mut stack, 1, &mut fuel, limit, present)
+                    .map(|file| (file.nodes, file.bytes));
+                assert_eq!(actual, expected.map_err(DataFault::Host),
+                    "name {name:?}, data {data:?}, limit {limit}, present {present:?}");
+                assert_eq!(stack, [caller]);
+                assert_eq!(fuel, 1);
+                assert_eq!(vm.heap.buffers(), heap_before);
+            }
+        }
     }
 
     #[test]

@@ -1849,6 +1849,110 @@ pub fn numeric_step(kind: Kind, seg: &mut ReplaySegment,
     Some(out)
 }
 
+pub const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
+pub const RUST_NAME: &[u8; 10] = b"program.rs";
+pub const NODES_NAME: &[u8; 13] = b"program.nodes";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveFault {
+    Name,
+    NonByte,
+    TooLarge(bool),
+    Duplicate(bool),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SavedFile {
+    pub nodes: bool,
+    pub bytes: Vec<u8>,
+}
+
+pub type SaveResult = Result<SavedFile, DataFault<SaveFault>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The data handle has already passed the guard on the first pop.
+pub open spec fn save_plan(h: &ReplayHeap, name: u64, data: u64, limit: usize,
+    present: (bool, bool)) -> Result<(bool, Seq<u8>), DataFault<SaveFault>>
+    recommends 0 < data < h.words().len(),
+{
+    let n = if 0 < name < h.words().len() { h.words()[name as int]@ } else { Seq::empty() };
+    let d = h.words()[data as int]@;
+    let nodes = byte_values(n) == NODES_NAME@;
+    if name > usize::MAX { Err(DataFault::Index) }
+    else if !(0 < name < h.words().len()) { Err(DataFault::Handle(name)) }
+    else if !byte_cells(n) { Err(DataFault::Host(SaveFault::NonByte)) }
+    else if !nodes && byte_values(n) != RUST_NAME@ { Err(DataFault::Host(SaveFault::Name)) }
+    else if d.len() > limit { Err(DataFault::Host(SaveFault::TooLarge(nodes))) }
+    else if (if nodes { present.1 } else { present.0 }) {
+        Err(DataFault::Host(SaveFault::Duplicate(nodes)))
+    }
+    else if !byte_cells(d) { Err(DataFault::Host(SaveFault::NonByte)) }
+    else { Ok((nodes, byte_values(d))) }
+}
+
+pub open spec fn save_transition(h: &ReplayHeap, base: usize, before: Seq<ReplayWord>,
+    fuel: usize, limit: usize, present: (bool, bool), after: Seq<ReplayWord>, left: usize,
+    result: SaveResult) -> bool {
+    if base > before.len() {
+        result == Err(DataFault::Frame) && after == before && left == fuel
+    } else {
+        let status = argument_status::<SaveFault>(24, 2, h.words().len() as usize, base, before, fuel);
+        &&& after == before.take(before.len() - status.1)
+        &&& left + status.2 == fuel
+        &&& match status.0 {
+            Err(e) => result == Err(e),
+            Ok(()) => {
+                let data = before.last().value;
+                &&& base + 2 <= before.len() && 0 < data < h.words().len()
+                &&& after == before.take(before.len()-2) && left + 3 == fuel
+                &&& save_plan(h, before[before.len()-2].value, data, limit, present)
+                    == match result {
+                        Ok(file) => Ok((file.nodes, file.bytes@)),
+                        Err(e) => Err(e),
+                    }
+            },
+        }
+    }
+}
+}
+
+/// Check and snapshot the file. Only the host owns the destination map.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures save_transition(h, base, old(stack)@, *old(fuel), limit, present,
+            final(stack)@, *final(fuel), out),
+        *final(fuel) <= *old(fuel),
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+))]
+pub fn save_step(h: &ReplayHeap, stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize,
+    limit: usize, present: (bool, bool)) -> SaveResult
+{
+    if base > stack.len() { return Err(DataFault::Frame); }
+    let buffers = h.buffers();
+    let mut args = [literal(0); 4];
+    arguments(24, 2, buffers.len(), stack, &mut args, base, fuel)?;
+    let name = args[0].value;
+    if name > usize::MAX as u64 { return Err(DataFault::Index); }
+    if !crate::audit_rules::valid_handle(name as usize, buffers.len()) {
+        return Err(DataFault::Handle(name));
+    }
+    let Some(label) = replay_bytes(&buffers[name as usize]) else {
+        return Err(DataFault::Host(SaveFault::NonByte));
+    };
+    let nodes = crate::audit_rules::first_difference(NODES_NAME, &label).is_none();
+    if !nodes && crate::audit_rules::first_difference(RUST_NAME, &label).is_some() {
+        return Err(DataFault::Host(SaveFault::Name));
+    }
+    let data = &buffers[args[1].value as usize];
+    if data.len() > limit { return Err(DataFault::Host(SaveFault::TooLarge(nodes))); }
+    let exists = if nodes { present.1 } else { present.0 };
+    if exists { return Err(DataFault::Host(SaveFault::Duplicate(nodes))); }
+    match replay_bytes(data) {
+        Some(bytes) => Ok(SavedFile { nodes, bytes }),
+        None => Err(DataFault::Host(SaveFault::NonByte)),
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 /// A fail instruction either stops while taking its argument or supplies
@@ -1886,6 +1990,51 @@ pub fn fail_step(stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize)
         Err(fault) => fault,
         Ok(()) => DataFault::Host(args[0]),
     }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn byte_cells(cells: Seq<u64>) -> bool {
+    forall |i: int| 0 <= i < cells.len() ==> #[trigger] cells[i] <= 255
+}
+
+pub open spec fn byte_values(cells: Seq<u64>) -> Seq<u8> {
+    Seq::new(cells.len(), |i: int| cells[i] as u8)
+}
+}
+
+/// Decode buffer cells in order, rejecting any cell outside the byte range.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() <==> byte_cells(cells@),
+        out.is_some() ==> out.unwrap()@ == byte_values(cells@),
+))]
+pub fn replay_bytes(cells: &[u64]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= cells.len(),
+            forall |j: int| 0 <= j < i ==> #[trigger] cells@[j] <= 255,
+            bytes@ == Seq::new(i as nat, |j: int| cells@[j] as u8),
+        decreases cells.len() - i,
+    ))]
+    while i < cells.len() {
+        let cell = cells[i];
+        if cell > 255 {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(cells@[i as int] > 255);
+                assert(!byte_cells(cells@));
+            }
+            return None;
+        }
+        bytes.push(cell as u8);
+        i += 1;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(ext_equal(bytes@, Seq::new(i as nat, |j: int| cells@[j] as u8)));
+        }
+    }
+    Some(bytes)
 }
 
 #[cfg(verus_keep_ghost)]

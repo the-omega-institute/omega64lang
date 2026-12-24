@@ -4100,10 +4100,33 @@ pub struct RowFrame {
     pub slots: Seq<ReplayWord>,
 }
 
+/// The two entries of the host's in-memory map, as observed at an
+/// instruction boundary. These snapshots are erased from the executable.
+pub struct ReplayFiles {
+    pub rust: Option<Seq<u8>>,
+    pub nodes: Option<Seq<u8>>,
+}
+
+impl ReplayFiles {
+    pub open spec fn at(self, nodes: bool) -> Option<Seq<u8>> {
+        if nodes { self.nodes } else { self.rust }
+    }
+
+    pub open spec fn present(self) -> (bool, bool) {
+        (self.rust.is_some(), self.nodes.is_some())
+    }
+
+    pub open spec fn insert(self, file: crate::procedure::SavedFile) -> Self {
+        if file.nodes { Self { nodes: Some(file.bytes@), ..self } }
+        else { Self { rust: Some(file.bytes@), ..self } }
+    }
+}
+
 pub struct RowPoint {
     pub active: RowFrame,
     pub callers: Seq<RowFrame>,
     pub heaps: Seq<ReplayHeap>,
+    pub files: ReplayFiles,
 }
 
 impl RowFrame {
@@ -4856,8 +4879,18 @@ impl RowPoint {
         }
     }
 
-    // Common successful postconditions of buffer_step, numeric_step,
-    // raw_step and data_step. Buffer operations also record a heap version.
+    pub open spec fn saved_file(self, next: RowPoint, file: crate::procedure::SavedFile) -> bool {
+        let a = self.active.vm;
+        let b = next.active.vm;
+        &&& self.heaps.len() > 0
+        &&& crate::procedure::save_transition(&self.heaps.last(), a.frame.base,
+            a.stack, a.fuel, crate::procedure::ARTIFACT_LIMIT, self.files.present(),
+            b.stack, b.fuel, Ok(file))
+        &&& next.files == self.files.insert(file)
+    }
+
+    // Common successful postconditions of the actual data instructions.
+    // Buffer operations also record a heap version.
     pub open spec fn data_done(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint,
         ready: ReplayState) -> bool {
         let a = self.active;
@@ -4883,6 +4916,8 @@ impl RowPoint {
                 Kind::Op(i) if i <= 11 => b.slots == a.slots
                     && crate::audit_rules::word_result(i, pre[pre.len()-2].value,
                         pre.last().value, post.last().value),
+                Kind::Op(24) => b.slots == a.slots && exists |file: crate::procedure::SavedFile|
+                    #[trigger] self.saved_file(next, file),
                 _ => b.slots == a.slots,
             }
         }
@@ -4894,7 +4929,8 @@ impl RowPoint {
         let a = self.active;
         let b = next.active;
         let k = a.kind(fs);
-        match k {
+        &&& k != Kind::Op(24) ==> self.files == next.files
+        &&& match k {
             Kind::Call(_) => self.call(fs, next),
             Kind::Return | Kind::Finish => self.resume(fs, next),
             // Interpreter::step returns the fault from fail_step before dispatch.
@@ -4971,6 +5007,7 @@ impl RowPoint {
                 let r = self.dispatch_input(fs, next);
                 &&& self.callers == next.callers && a.id == b.id
                 &&& self.heaps == next.heaps && a.slots == b.slots
+                &&& self.files == next.files
                 &&& record_result(k, a.vm, r, s, t)
                 &&& step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved))
             },
@@ -5049,6 +5086,81 @@ pub open spec fn vm_entry(fs: Seq<Function>, v: Seq<RowPoint>) -> bool {
 pub open spec fn vm_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>) -> bool {
     &&& vm_entry(fs, v)
     &&& forall |i:int| 0 <= i < v.len()-1 ==> #[trigger] v[i].vm_step(fs, bytes, v[i+1])
+}
+
+/// The content is a snapshot at save time, even if the data buffer is
+/// edited later, or the name and data handles refer to the same buffer.
+pub open spec fn file_source(fs: Seq<Function>, v: Seq<RowPoint>, i: int,
+    nodes: bool, contents: Seq<u8>) -> bool {
+    let p = v[i];
+    let a = p.active.vm;
+    let h = p.heaps.last();
+    let name = a.stack[a.stack.len()-2].value as int;
+    let data = a.stack.last().value as int;
+    &&& 0 <= i < v.len()-1 && p.active.kind(fs) == Kind::Op(24)
+    &&& p.files.at(nodes).is_none() && v[i+1].files.at(nodes) == Some(contents)
+    &&& a.frame.base + 2 <= a.stack.len() && 0 < name < h.words().len()
+    &&& 0 < data < h.words().len() && contents.len() <= crate::procedure::ARTIFACT_LIMIT
+    &&& crate::procedure::byte_cells(h.words()[name]@)
+    &&& crate::procedure::byte_values(h.words()[name]@)
+        == if nodes { crate::procedure::NODES_NAME@ } else { crate::procedure::RUST_NAME@ }
+    &&& crate::procedure::byte_cells(h.words()[data]@)
+    &&& contents == crate::procedure::byte_values(h.words()[data]@)
+}
+
+impl RowPoint {
+    #[verifier::spinoff_prover]
+    proof fn accepted_save(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint)
+        requires self.vm_step(fs, bytes, next), self.active.kind(fs) == Kind::Op(24),
+        ensures exists |f: crate::procedure::SavedFile| #[trigger] self.saved_file(next, f),
+    {
+        let a = self.active;
+        let ready = choose |r: ReplayState| #[trigger] self.data_done(fs, bytes, next, r)
+            && step_result::<()>(fs, a.id as int, r, next.active.vm, Ok(ReplayProgress::Moved));
+        assert(self.data_done(fs, bytes, next, ready));
+    }
+}
+
+pub open spec fn file_history(fs: Seq<Function>, v: Seq<RowPoint>, n: int, nodes: bool) -> bool {
+    let out = v[n].files.at(nodes);
+    &&& forall |i:int| 0 <= i < n && (#[trigger] v[i].files.at(nodes)).is_some()
+        ==> v[i].files.at(nodes) == out
+    &&& out.is_some() ==> exists |i:int| 0 <= i < n
+        && #[trigger] file_source(fs, v, i, nodes, out.unwrap())
+}
+
+#[verifier::spinoff_prover]
+proof fn history_save(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: int, nodes: bool)
+    requires vm_prefix(fs, bytes, v), v[0].files.at(nodes).is_none(), 0 <= n < v.len(),
+    ensures file_history(fs, v, n, nodes),
+    decreases n,
+{
+    if n == 0 { return; }
+    let i = n-1;
+    let p = v[i];
+    let q = v[n];
+    history_save(fs, bytes, v, i, nodes);
+    assert(v[i].vm_step(fs, bytes, v[i+1]));
+    if p.files.at(nodes) != q.files.at(nodes) {
+        p.accepted_save(fs, bytes, q);
+        let f = choose |f: crate::procedure::SavedFile| #[trigger] p.saved_file(q, f);
+        assert(f.nodes == nodes);
+        assert(p.files.at(nodes).is_none());
+        assert(file_source(fs, v, i, nodes, f.bytes@));
+        assert(file_source(fs, v, i, nodes, q.files.at(nodes).unwrap()));
+    } else if q.files.at(nodes).is_some() {
+        let j = choose |j:int| 0 <= j < i
+            && #[trigger] file_source(fs, v, j, nodes, p.files.at(nodes).unwrap());
+        assert(file_source(fs, v, j, nodes, q.files.at(nodes).unwrap()));
+    }
+    assert forall |k:int| 0 <= k < n && (#[trigger] v[k].files.at(nodes)).is_some()
+        implies v[k].files.at(nodes) == q.files.at(nodes) by {
+        if k < i { assert(v[k].files.at(nodes) == p.files.at(nodes)); }
+    }
+    if q.files.at(nodes).is_some() {
+        assert(exists |j:int| 0 <= j < n
+            && #[trigger] file_source(fs, v, j, nodes, q.files.at(nodes).unwrap()));
+    }
 }
 
 pub open spec fn vm_spent(fs: Seq<Function>, v: Seq<RowPoint>, n: nat) -> nat
@@ -5553,6 +5665,7 @@ impl crate::procedure::ReplayStart {
             },
             callers: Seq::empty(),
             heaps: seq![self.heap],
+            files: ReplayFiles { rust: None, nodes: None },
         }
     }
 
@@ -5691,6 +5804,7 @@ impl crate::procedure::ReplayStart {
             &&& p.id == self.id && matches!(p.kind(fs), Kind::Return | Kind::Finish)
             &&& after == p.vm && after.frame.depth == 1 && after.frame.base == 0
             &&& after.stack.len() == 1
+            &&& file_history(fs, v, v.len()-1, false) && file_history(fs, v, v.len()-1, true)
             &&& 3 + vm_spent(fs, v, (v.len()-1) as nat) + after.fuel == budget
             &&& seg[0].number() == 0 && seg[0].nodes().len() == 0
             &&& forall |i:int| 0 <= i < seg.len()-1 ==> #[trigger] segment_step(&seg[i], &seg[i+1])
@@ -5706,6 +5820,8 @@ impl crate::procedure::ReplayStart {
     {
         self.root_prefix(fs, bytes, budget, v, seg);
         record_segments(fs, bytes, v, seg);
+        history_save(fs, bytes, v, v.len()-1, false);
+        history_save(fs, bytes, v, v.len()-1, true);
         let n = (v.len()-1) as nat;
         vm_project(fs, bytes, v, n);
         let r = vm_trace(fs, v, n);
@@ -5735,6 +5851,43 @@ impl crate::procedure::ReplayStart {
         if out.is_ok() {
             assert forall |i:int| 0 <= i < seg.len() implies #[trigger] checked_snapshot(seg, i) by {
                 checked_suffix(seg, i);
+            }
+        }
+    }
+
+    /// A failed real save has no successful dispatch with the same inputs.
+    /// Partial charges and pops are determined by the guarded argument order.
+    #[verifier::spinoff_prover]
+    pub proof fn rejected_save(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>, stack: Seq<ReplayWord>, left: usize,
+        fault: crate::procedure::DataFault<crate::procedure::SaveFault>)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg), v.last().active.kind(fs) == Kind::Op(24),
+            ({
+                let p = v.last();
+                let a = p.active.vm;
+                crate::procedure::save_transition(&p.heaps.last(), a.frame.base, a.stack, a.fuel,
+                    crate::procedure::ARTIFACT_LIMIT, p.files.present(), stack, left, Err(fault))
+            }),
+        ensures forall |next:RowPoint| !(#[trigger] v.last().vm_step(fs, bytes, next)),
+            ({
+                let p = v.last();
+                let a = p.active.vm;
+                let status = crate::procedure::argument_status::<crate::procedure::SaveFault>(
+                    24, 2, p.heaps.last().words().len() as usize, a.frame.base, a.stack, a.fuel);
+                &&& stack == a.stack.take(a.stack.len() - status.1)
+                &&& 3 + vm_spent(fs, v, (v.len()-1) as nat) + status.2 + left == budget
+            }),
+    {
+        self.root_prefix(fs, bytes, budget, v, seg);
+        let p = v.last();
+        vm_project(fs, bytes, v, (v.len()-1) as nat);
+        assert(p.active.vm.frame.base <= p.active.vm.stack.len());
+        assert forall |next:RowPoint| !(#[trigger] p.vm_step(fs, bytes, next)) by {
+            if p.vm_step(fs, bytes, next) {
+                p.accepted_save(fs, bytes, next);
+                let f = choose |f: crate::procedure::SavedFile| #[trigger] p.saved_file(next, f);
+                assert(false);
             }
         }
     }
@@ -27942,12 +28095,12 @@ impl RuleScan {
     spec fn first(self) -> RowPoint {
         RowPoint {
             active:RowFrame {vm:self.run.entry.first,..self.run.entry.head},
-            heaps:seq![self.run.heap[0]], callers:self.entered.callers,
+            heaps:seq![self.run.heap[0]], ..self.entered
         }
     }
 
     spec fn last(self) -> RowPoint {
-        RowPoint {active:self.load, heaps:self.run.heap, callers:self.entered.callers}
+        RowPoint {active:self.load, heaps:self.run.heap, ..self.entered}
     }
 }
 
@@ -60577,7 +60730,7 @@ impl FieldReturn {
         RowPoint {
             active: RowFrame { vm: run.entry.first, ..run.entry.head },
             heaps: seq![run.heap[0]],
-            callers: self.entered.callers,
+            ..self.entered
         }
     }
 
@@ -60730,7 +60883,7 @@ impl FieldReturn {
         let c = self.exit.active;
         &&& self.called(fs, parse, line, fields, frame, run, before)
         &&& self.scan.steps(fs, fields, self.begin(run), RowPoint {
-            active: b, heaps: run.heap, callers: self.entered.callers,
+            active: b, heaps: run.heap, ..self.entered
         }, run)
         &&& self.exit.callers == self.entered.callers && self.exit.heaps == run.heap
         &&& c.id == fields && parse_local(fs, fields, b.vm, c.vm, b.slots, c.slots)
@@ -60884,7 +61037,7 @@ impl FieldReturn {
         let c = self.exit.active;
         let init = self.begin(run);
         let pos = frame[3] as int;
-        let end = RowPoint { active: b, heaps: run.heap, callers: self.entered.callers };
+        let end = RowPoint { active: b, heaps: run.heap, ..self.entered };
         self.scan.finish(fs,fields,init,end,run,s,pos,src,t,before);
         reveal(FieldRound::steps);
         reveal(FieldLead::steps);
