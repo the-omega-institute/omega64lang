@@ -35819,15 +35819,43 @@ impl RenderLoop {
         assert(v[i].active.vm.stack.len() == 0);
     }
 
+    // The buffer handle comes from buf, the contents from just before
+    // Get(2) and Finish. An incomplete snapshot yields no bindable rows.
+    #[verifier::opaque]
+    pub closed spec fn ordinary_table(v:Seq<RowPoint>) -> Seq<u64> {
+        let k = 120+RowTrace::ordinary_span(v,120,2) as int;
+        if k >= v.len() || v[120].active.vm.stack.len() == 0 || v[k].heaps.len() == 0 {
+            seq![]
+        } else {
+            let t = v[120].active.vm.stack.last().value;
+            let h = v[k].heaps.last();
+            if 0 < t < h.words().len() { h.words()[t as int]@ } else { seq![] }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_table_read(v:Seq<RowPoint>)
+        requires Self::ordinary_table(v).len() > 0,
+        ensures ({
+            let k = 120+RowTrace::ordinary_span(v,120,2) as int;
+            let t = v[120].active.vm.stack.last().value;
+            let h = v[k].heaps.last();
+            &&& 120 <= k < v.len() && v[120].active.vm.stack.len() > 0
+            &&& v[k].heaps.len() > 0 && 0 < t < h.words().len()
+            &&& Self::ordinary_table(v) == h.words()[t as int]@
+        }),
+    {
+        reveal(RenderLoop::ordinary_table);
+    }
+
     /// Follow the preloaded ordinary path to the save instruction. The
     /// VM prefix supplies both calls and the first rows allocation.
     /// The rows are reconstructed from VM slices and numeric receipts.
-    /// The bound row count selects the last length comparison.
+    /// Check the observed table against the source before using its row count.
     #[verifier::spinoff_prover]
     pub proof fn ordinary_save_rust(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,row:usize,
-        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
-        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,
+        source:Seq<u8>,runtime:Seq<u8>,
         line:usize,fields:usize,walk:Seq<ParseLine>,rows:Seq<ParseVisits>,v:Seq<RowPoint>)
         requires vm_prefix(fs,bytes,v), 120 < v.len(), v[0].files.rust.is_none(),
             RowTrace::launch_vm_observed(main,v), ({
@@ -35839,10 +35867,20 @@ impl RenderLoop {
             exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
             render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
             render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
-            crate::business_input::bound_rows(source,cells,nodes,obs,views),
-            Self::ordinary_frame_observations(fs,v,parse,row,source,cells,runtime,nodes.len(),line,fields,walk,rows),
+            crate::business_input::binding(source,Self::ordinary_table(v)), ({
+                let cells = Self::ordinary_table(v);
+                Self::ordinary_frame_observations(fs,v,parse,row,source,cells,runtime,cells.len()/11,line,fields,walk,rows)
+            }),
         ensures ({
+            let cells = Self::ordinary_table(v);
+            let (nodes,obs,views) = crate::business_input::projection(source,cells);
             let (run,init) = Self::ordinary_frames(fs,v,line,fields,walk,rows);
+            let k = 120+run.writes.ready.len() as int;
+            let t = v[120].active.vm.stack.last().value;
+            &&& crate::business_input::bound_rows(source,cells,nodes,obs,views)
+            &&& 120 <= k < v.len() && v[k].heaps.len() > 0
+            &&& 0 < t < v[k].heaps.last().words().len()
+            &&& cells == v[k].heaps.last().words()[t as int]@ && cells.len() == 11*nodes.len()
             &&& run.writes.ready.len() == RowTrace::ordinary_span(v,120,2)
             &&& init.machine.ready.len() == RowTrace::ordinary_span(v,144+run.writes.ready.len() as int,1)
             &&& run.scan.render_input(fs,render,parse,source) && init.first()
@@ -35889,10 +35927,16 @@ impl RenderLoop {
             })
         }),
     {
+        let cells = Self::ordinary_table(v);
+        let (nodes,obs,views) = crate::business_input::projection(source,cells);
+        crate::business_input::project_bound(source,cells);
+        crate::business_input::bound_lines(source,cells,nodes,obs,views);
+        assert(cells.len()/11 == nodes.len());
         Self::ordinary_make_frames(fs,bytes,v,parse,render,row,source,cells,runtime,nodes.len(),line,fields,walk,rows);
         let (run,init) = Self::ordinary_frames(fs,v,line,fields,walk,rows);
         Self::ordinary_save_to_writer(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,
             source,cells,nodes,obs,views,runtime,run,init,v);
+        Self::ordinary_table_read(v);
         let i = Self::ordinary_start(run,init)+207*nodes.len()+28;
         let rust = runtime + crate::business_render::statement_body(
             crate::business_render::canonical_statements(nodes),crate::business_verdict::names());

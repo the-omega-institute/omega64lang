@@ -1091,6 +1091,66 @@ pub closed spec fn bound_rows(
         #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])
 }
 
+/// A physical row table admits a binding only if it matches the original source.
+pub closed spec fn binding(s: Seq<u8>, c: Seq<u64>) -> bool {
+    exists |n: Seq<RawNode>, g: Seq<Observation>, v: Seq<crate::Layout>|
+        #[trigger] bound_rows(s, c, n, g, v)
+}
+
+pub closed spec fn projection(s: Seq<u8>, c: Seq<u64>) ->
+    (Seq<RawNode>, Seq<Observation>, Seq<crate::Layout>) {
+    choose |n: Seq<RawNode>, g: Seq<Observation>, v: Seq<crate::Layout>|
+        #[trigger] bound_rows(s, c, n, g, v)
+}
+
+pub(crate) proof fn project_bound(s: Seq<u8>, c: Seq<u64>)
+    requires binding(s, c),
+    ensures ({
+        let (n, g, v) = projection(s, c);
+        bound_rows(s, c, n, g, v)
+    }),
+{}
+
+// The operation belongs to both projections. The raw operands retain the
+// original wiring even when two earlier rows have equal outputs.
+spec fn unpack(c: Seq<u64>, i: int) -> (RawNode, Observation) {
+    let b = 11*i;
+    (RawNode { op: c[b], refs: c[b+1], x: c[b+2], y: c[b+3], z: c[b+4] },
+     Observation { op: c[b], x: c[b+5], y: c[b+6], z: c[b+7], out: c[b+8] })
+}
+
+proof fn project_data(s: Seq<u8>, c: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>)
+    requires binding(s, c), c.len() == 11*nodes.len(), nodes.len() == obs.len(),
+        forall |i: int| 0 <= i < nodes.len() ==>
+            ((#[trigger] nodes[i]), obs[i]) == unpack(c, i),
+    ensures nodes == projection(s, c).0, obs == projection(s, c).1,
+{
+    project_bound(s, c);
+    let (n, g, v) = projection(s, c);
+    assert forall |i: int| #![trigger n[i]] #![trigger g[i]]
+        0 <= i < nodes.len() implies n[i] == nodes[i] && g[i] == obs[i] by {
+        bound_row(s, c, n, g, v, i);
+    }
+    assert(nodes =~= n);
+    assert(obs =~= g);
+}
+
+pub proof fn project_unique(s: Seq<u8>, c: Seq<u64>, nodes: Seq<RawNode>,
+    obs: Seq<Observation>, views: Seq<crate::Layout>)
+    requires bound_rows(s, c, nodes, obs, views),
+    ensures binding(s, c), projection(s, c) == (nodes, obs, views),
+{
+    assert forall |i: int| 0 <= i < nodes.len() implies
+        ((#[trigger] nodes[i]), obs[i]) == unpack(c, i) by {
+        bound_row(s, c, nodes, obs, views, i);
+    }
+    project_data(s, c, nodes, obs);
+    project_bound(s, c);
+    let v = projection(s, c).2;
+    crate::business_graph::view_prefixes_agree(nodes, views, v, nodes.len() as int);
+    assert(views =~= v);
+}
+
 /// A receiver supplies its own goal file. The source half is already
 /// available from the packed rows of this run.
 pub closed spec fn matches_target(expected:Seq<u8>,nodes:Seq<RawNode>,goals:Seq<Observation>) -> bool {
@@ -1173,12 +1233,10 @@ fn check_lines(s: &[u8], cells: &[u64]) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    requires i < 4096, 11*i+11 <= cells.len(),
-    ensures ok == packed_row(cells@, i as int, n, g, v),
+    ensures ok == (tag == crate::front_guard::view_word(Some(v))),
 ))]
-fn check_packed(cells: &[u64], i: usize, n: RawNode, g: Observation, v: crate::Layout) -> bool {
-    let b = 11*i;
-    let tag: u64 = match v {
+fn check_view(tag: u64, v: crate::Layout) -> bool {
+    tag == match v {
         crate::Layout::Word => 0,
         crate::Layout::Matrix => 1,
         crate::Layout::Board => 2,
@@ -1187,47 +1245,97 @@ fn check_packed(cells: &[u64], i: usize, n: RawNode, g: Observation, v: crate::L
         crate::Layout::Bool => 5,
         crate::Layout::Signed => 6,
         crate::Layout::Slots => 7,
-    };
-    cells[b] == n.op && cells[b+1] == n.refs
-        && cells[b+2] == n.x && cells[b+3] == n.y && cells[b+4] == n.z
-        && cells[b+5] == g.x && cells[b+6] == g.y && cells[b+7] == g.z
-        && cells[b+8] == g.out && cells[b+9] == tag
+    }
 }
 
-/// Validate the VM parse buffer against the original source. Both projections
-/// may come from the untrusted buffer. No independent goal file is required.
+/// Check the original source against the VM table, including physical line
+/// numbers. The table supplies the untrusted inputs and outputs of each row.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r.is_some() ==> bound_rows(source@, cells@, nodes@, obs@, r.unwrap()@),
+    ensures
+        r.is_some() <==> binding(source@, cells@),
+        r.is_some() ==> r.unwrap()@ == projection(source@, cells@).2,
 ))]
-pub fn bind_parsed_rows(
-    source: &[u8], cells: &[u64], nodes: &[RawNode], obs: &[Observation],
-) -> Option<Vec<crate::Layout>> {
-    if source.len() > 524288 || nodes.is_empty() || nodes.len() > 4096
-        || obs.len() != nodes.len() || cells.len() != 11*nodes.len() {
+pub fn bind_parsed_rows(source: &[u8], cells: &[u64]) -> Option<Vec<crate::Layout>> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if binding(source@, cells@) { project_bound(source@, cells@); }
+    }
+    if source.len() > 524288 || cells.is_empty() || cells.len() > 45056 || cells.len() % 11 != 0 {
         return None;
     }
-    let names = crate::business_verdict::receiver_labels();
-    if !check_file(source, &names, nodes, obs, false) || !check_lines(source, cells)
-        || crate::business_graph::check_observations(nodes, obs).is_err() {
-        return None;
-    }
-    let views = match crate::business_graph::graph_views(nodes) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
+    let count = cells.len() / 11;
+    let mut nodes = Vec::with_capacity(count);
+    let mut obs = Vec::with_capacity(count);
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= nodes.len() <= 4096, cells.len() == 11*nodes.len(),
-            obs.len() == nodes.len() == views.len(),
-            forall |j:int| 0 <= j < i ==>
-                #[trigger] packed_row(cells@, j, nodes@[j], obs@[j], views@[j]),
-        decreases nodes.len() - i,
+        invariant i <= count <= 4096, cells.len() == 11*count,
+            nodes.len() == i, obs.len() == i,
+            forall |j: int| 0 <= j < i ==>
+                ((#[trigger] nodes@[j]), obs@[j]) == unpack(cells@, j),
+        decreases count - i,
     ))]
-    while i < nodes.len() {
-        if !check_packed(cells, i, nodes[i], obs[i], views[i]) {
-            return None;
-        }
+    while i < count {
+        let b = 11*i;
+        let op = cells[b];
+        nodes.push(RawNode { op, refs: cells[b+1], x: cells[b+2], y: cells[b+3], z: cells[b+4] });
+        obs.push(Observation { op, x: cells[b+5], y: cells[b+6], z: cells[b+7], out: cells[b+8] });
         i += 1;
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if binding(source@, cells@) {
+            project_data(source@, cells@, nodes@, obs@);
+        }
+    }
+    let names = crate::business_verdict::receiver_labels();
+    if !check_file(source, &names, &nodes, &obs, false) || !check_lines(source, cells)
+        || crate::business_graph::check_observations(&nodes, &obs).is_err() {
+        return None;
+    }
+    let views = match crate::business_graph::graph_views(&nodes) {
+        Ok(v) => v,
+        Err(_error) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if binding(source@, cells@) {
+                    crate::business_graph::valid_views_exclude_error(nodes@, projection(source@, cells@).2, _error);
+                }
+            }
+            return None;
+        }
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if binding(source@, cells@) {
+            let v = projection(source@, cells@).2;
+            crate::business_graph::view_prefixes_agree(nodes@, views@, v, count as int);
+            assert(views@ =~= v);
+        }
+    }
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant j <= count <= 4096, cells.len() == 11*count,
+            nodes.len() == count, obs.len() == count, views.len() == count,
+            forall |k: int| 0 <= k < count ==>
+                ((#[trigger] nodes@[k]), obs@[k]) == unpack(cells@, k),
+            forall |k: int| 0 <= k < j ==>
+                #[trigger] packed_row(cells@, k, nodes@[k], obs@[k], views@[k]),
+            binding(source@, cells@) ==> bound_rows(source@, cells@, nodes@, obs@, views@),
+        decreases count - j,
+    ))]
+    while j < count {
+        if !check_view(cells[11*j+9], views[j]) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if binding(source@, cells@) {
+                    bound_row(source@, cells@, nodes@, obs@, views@, j as int);
+                }
+            }
+            return None;
+        }
+        j += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { project_unique(source@, cells@, nodes@, obs@, views@); }
     Some(views)
 }
