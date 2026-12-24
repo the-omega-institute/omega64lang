@@ -22666,6 +22666,7 @@ pub closed spec fn layout_counter(fs:Seq<Function>,layout:usize) -> bool {
     layout < fs.len() && exists |init:int,head:int|
         #[trigger] layout_init(fs[layout as int].code@,init,head)
         && slot_tail_code(fs[layout as int].code@,head,slot_target(fs[layout as int].code@,head) as int)
+        && pair_path(fs,layout,slot_target(fs[layout as int].code@,head)+13)
 }
 
 spec fn layout_local(k:Kind) -> bool {
@@ -22685,6 +22686,86 @@ spec fn layout_prelude(fs:Seq<Function>,layout:usize) -> bool {
 }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn pair_work(fs:Seq<Function>,layout:usize,exit:int,pc:int) -> bool {
+    let c = fs[layout as int].code@;
+    match c[pc].kind {
+        Kind::Call(child) => exit < pc && child < layout && exists |v:u64,out:u64|
+            c[pc-1].kind == Kind::Local(Local::Push(v))
+            && #[trigger] frame_result(fs,child,0,seq![v],seq![],out,PATH_LIMIT as nat),
+        k => layout_local(k),
+    }
+}
+
+#[verifier::opaque]
+spec fn pair_path(fs:Seq<Function>,layout:usize,exit:int) -> bool {
+    let c = fs[layout as int].code@;
+    &&& 0 <= exit && layout < fs.len() && fs[layout as int].slots >= 6
+    &&& exists |p:int| exit <= p && #[trigger] pair_get_code(c,p)
+        && forall |i:int| exit <= i < p ==> #[trigger] pair_work(fs,layout,exit,i)
+}
+}
+
+// Local work may precede the pair reads. For a helper with a literal
+// argument, replay that actual call under the existing scalar bound.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> pair_path(fs@,layout,exit as int),
+))]
+fn check_pair_path(fs:&[Function],layout:usize,exit:usize) -> bool {
+    use Kind::Local as L;
+    use Local::{Get,Push,Set};
+    if layout >= fs.len() || fs[layout].slots < 6 { return false; }
+    let c = &fs[layout].code;
+    if exit >= c.len() { return false; }
+    let mut i = exit;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant layout < fs.len(), fs@[layout as int].slots >= 6,
+            c@ == fs@[layout as int].code@, exit <= i <= c.len(),
+            forall |p:int| exit <= p < i ==> #[trigger] pair_work(fs@,layout,exit as int,p),
+        decreases c.len()-i,
+    ))]
+    while i < c.len() {
+        match c[i].kind {
+            Kind::Op(14) => { break; },
+            L(Set(n)) if n < 3 => return false,
+            L(_) | Kind::Op(0..=11 | 22) => {},
+            Kind::Call(child) => {
+                if i == exit || child >= layout { return false; }
+                let L(Push(v)) = c[i-1].kind else { return false; };
+                let args = [known(v)];
+                let Some(_out) = run(fs,child,0,&args,Vec::new(),PATH_LIMIT) else { return false; };
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(frame_result(fs@,child,0,values(args@,64),values(seq![],64),_out.at(64),PATH_LIMIT as nat));
+                    assert(ext_equal(values(args@,64),seq![v]));
+                    assert(ext_equal(values(seq![],64),seq![]));
+                    assert(frame_result(fs@,child,0,seq![v],seq![],_out.at(64),PATH_LIMIT as nat));
+                }
+            },
+            _ => return false,
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(pair_work(fs@,layout,exit as int,i as int)); }
+        i += 1;
+    }
+    if i-exit < 2 || c.len()-i <= 6 { return false; }
+    if !matches!(c[i-2].kind,L(Get(1))) || !matches!(c[i-1].kind,L(Push(0)))
+        || !matches!(c[i].kind,Kind::Op(14)) || !matches!(c[i+1].kind,L(Set(4)))
+        || !matches!(c[i+2].kind,L(Get(1))) || !matches!(c[i+3].kind,L(Push(1)))
+        || !matches!(c[i+4].kind,Kind::Op(14)) || !matches!(c[i+5].kind,L(Set(5))) {
+        return false;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(pair_path);
+        assert(pair_get_code(c@,i-2));
+        assert(pair_path(fs@,layout,exit as int));
+    }
+    true
+}
+
 // layout starts at slot 2 and visits 2, 0, 1. Check the loop control
 // before using the meter's three visits. Its helpers cannot write k.
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
@@ -22695,6 +22776,7 @@ spec fn layout_prelude(fs:Seq<Function>,layout:usize) -> bool {
         let end = out.unwrap().1 as int;
         &&& layout_init(c@,init,head)
         &&& slot_tail_code(c@,head,slot_target(c@,head) as int)
+        &&& end == slot_target(c@,head)+12
         &&& head+13 <= end < c.len()
         &&& c@[end-8].kind == Kind::Break((end+1) as usize)
         &&& c@[end-1].kind == Kind::Local(Local::Set(3))
@@ -23053,6 +23135,7 @@ pub fn outside_row_charges(fs:&[Function],fields:usize,number:usize,row:usize,
     let Kind::Call(writer) = fs[render].code[56].kind else { return None; };
     if writer >= render || writer <= row { return None; }
     let (head,end,_init) = outside_layout_tail(&fs[layout].code)?;
+    if !check_pair_path(fs,layout,end+1) { return None; }
     #[cfg(verus_keep_ghost)]
     proof! {
         reveal(layout_counter);
@@ -27059,6 +27142,7 @@ impl RowTrace {
             self.points[end].resume(fs,self.points[end+1]),
         ensures start+head <= end, 0 <= head < fs[layout as int].code@.len(),
             slot_tail_code(fs[layout as int].code@,head,slot_target(fs[layout as int].code@,head) as int),
+            pair_path(fs,layout,slot_target(fs[layout as int].code@,head)+13),
             fs[layout as int].code@[head].kind == Kind::Loop,
             forall |p:int| 0 <= p < head ==> (#[trigger] fs[layout as int].code@[p]).kind != Kind::Loop, ({
                 let a = self.points[start];
@@ -27074,7 +27158,8 @@ impl RowTrace {
         reveal(layout_prelude);
         let c = fs[layout as int].code@;
         let (init,head) = choose |init:int,head:int| #[trigger] layout_init(c,init,head)
-            && slot_tail_code(c,head,slot_target(c,head) as int);
+            && slot_tail_code(c,head,slot_target(c,head) as int)
+            && pair_path(fs,layout,slot_target(c,head)+13);
         let h = choose |h:int| 0 <= h < c.len() && (#[trigger] c[h]).kind == Kind::Loop
             && forall |p:int| 0 <= p < h ==> layout_local((#[trigger] c[p]).kind);
         assert(h == head) by {
@@ -27420,6 +27505,178 @@ impl RowTrace {
     }
 }
 
+spec fn pair_get_code(c:Seq<Instruction>,p:int) -> bool {
+    &&& 0 <= p && p+8 < c.len()
+    &&& c[p].kind == Kind::Local(Local::Get(1))
+    &&& c[p+1].kind == Kind::Local(Local::Push(0))
+    &&& c[p+2].kind == Kind::Op(14)
+    &&& c[p+3].kind == Kind::Local(Local::Set(4))
+    &&& c[p+4].kind == Kind::Local(Local::Get(1))
+    &&& c[p+5].kind == Kind::Local(Local::Push(1))
+    &&& c[p+6].kind == Kind::Op(14)
+    &&& c[p+7].kind == Kind::Local(Local::Set(5))
+}
+
+impl RowTrace {
+    #[verifier::spinoff_prover]
+    proof fn pair_get(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,layout:usize,p:int,i:int,end:int)
+        requires self.parse_steps(fs,bytes,t), layout < fs.len(),
+            pair_get_code(fs[layout as int].code@,p), 0 <= i <= end < self.ready.len(),
+            self.points[end].resume(fs,self.points[end+1]), ({
+                let a = self.points[i];
+                &&& a.active.id == layout && a.active.vm.frame.pc == p
+                &&& a.active.slots.len() >= 6 && a.heaps.len() > 0
+                &&& a.active.slots[1].value < a.heaps.last().words().len()
+                &&& a.heaps.last().words()[a.active.slots[1].value as int]@.len() == 3
+            }),
+        ensures i+8 <= end, ({
+            let a = self.points[i];
+            let b = self.points[i+8];
+            let table = a.heaps.last().words()[a.active.slots[1].value as int]@;
+            &&& b.active.id == layout && b.active.vm.frame.pc == p+8
+            &&& b.callers == a.callers && b.active.vm.stack == a.active.vm.stack
+            &&& b.heaps.len() > 0 && b.heaps.last() == a.heaps.last()
+            &&& b.active.slots.len() == a.active.slots.len()
+            &&& b.active.slots[0] == a.active.slots[0]
+            &&& b.active.slots[1] == a.active.slots[1]
+            &&& b.active.slots[2] == a.active.slots[2]
+            &&& b.active.slots[4] == arg(table[0])
+            &&& b.active.slots[5] == arg(table[1])
+        }),
+    {
+        let q = self.points;
+        let s = q[i].active.vm.stack;
+        let h = q[i].active.slots[1];
+        self.read_table(fs,bytes,t,i,1);
+        self.ordinary(fs,bytes,t,i+1);
+        assert(self.edge(fs,bytes,i+2));
+        self.column_get(fs,bytes,i+2,s,h,arg(0));
+        self.ordinary(fs,bytes,t,i+3);
+        assert(ext_equal(q[i+4].active.vm.stack,s));
+        assert(q[i+4].active.slots[1] == h);
+        assert(q[i+4].heaps.last() == q[i].heaps.last());
+        self.read_table(fs,bytes,t,i+4,1);
+        self.ordinary(fs,bytes,t,i+5);
+        assert(self.edge(fs,bytes,i+6));
+        self.column_get(fs,bytes,i+6,s,h,arg(1));
+        self.ordinary(fs,bytes,t,i+7);
+        assert(ext_equal(q[i+8].active.vm.stack,s));
+    }
+}
+
+impl RowTrace {
+    // Count instructions in layout only. A child may need many real
+    // steps, and can itself call further scalar functions.
+    #[verifier::spinoff_prover]
+    proof fn pair_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,layout:usize,
+        exit:int,p:int,start:int,end:int) -> (j:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            layout < fs.len(), 0 <= exit <= p < fs[layout as int].code@.len(),
+            forall |u:int| exit <= u < p ==> #[trigger] pair_work(fs,layout,exit,u),
+            0 <= start <= end < self.ready.len(), self.points[end].resume(fs,self.points[end+1]),
+            self.points[start].active.id == layout, self.points[start].active.vm.frame.pc == exit,
+            self.points[start].active.slots.len() >= 6,
+            self.points[start].callers == self.points[end].callers,
+        ensures start <= j <= end, ({
+            let a = self.points[start];
+            let b = self.points[j];
+            let c = fs[layout as int].code@;
+            &&& b.active.id == layout && b.active.vm.frame.pc == p
+            &&& b.callers == a.callers && b.heaps == a.heaps
+            &&& b.active.slots.len() == a.active.slots.len()
+            &&& b.active.slots[0] == a.active.slots[0] && b.active.slots[1] == a.active.slots[1]
+            &&& b.active.slots[2] == a.active.slots[2]
+            &&& p > exit ==> match c[p-1].kind {
+                Kind::Local(Local::Push(v)) => b.active.vm.stack.len() > 0 && b.active.vm.stack.last().value == v,
+                _ => true,
+            }
+        }),
+        decreases p-exit,
+    {
+        if p == exit { return start; }
+        let i = self.pair_prefix(fs,bytes,t,layout,exit,p-1,start,end);
+        let c = fs[layout as int].code@;
+        let q = self.points;
+        let a = q[i].active;
+        assert(pair_work(fs,layout,exit,p-1));
+        assert(i < end);
+        if let Kind::Call(child) = c[p-1].kind {
+            let (v,out) = choose |v:u64,out:u64|
+                c[p-2].kind == Kind::Local(Local::Push(v))
+                && #[trigger] frame_result(fs,child,0,seq![v],seq![],out,PATH_LIMIT as nat);
+            assert(a.vm.stack.last().value == v);
+            self.raw_first(fs,bytes,t,i,end);
+            let r = self.raw_exit(i);
+            let stack = crate::control::values(a.vm.stack);
+            assert(fs[child as int].args == 1);
+            assert(ext_equal(stack.skip(stack.len()-1),seq![v]));
+            self.scalar_entry(fs,i,out,PATH_LIMIT as nat);
+            self.scalar_run(fs,bytes,t,i+1,r,out,PATH_LIMIT as nat);
+            r+1
+        } else {
+            assert(layout_local(c[p-1].kind));
+            self.ordinary(fs,bytes,t,i);
+            if let Kind::Local(Local::Set(n)) = c[p-1].kind { assert(n >= 3); }
+            i+1
+        }
+    }
+}
+
+impl RowTrace {
+    #[verifier::opaque]
+    spec fn pair_loaded(self,fs:Seq<Function>,layout:usize,start:int,end:int,
+        x:Option<Layout>,y:Option<Layout>) -> bool {
+        let a = self.points[start];
+        exists |i:int| {
+            let b = #[trigger] self.points[i];
+            let r = self.points[i+8];
+            let p = b.active.vm.frame.pc as int;
+            let tab = a.active.slots[1].value as int;
+            &&& 0 <= start <= i && i+8 <= end < self.ready.len()
+            &&& pair_get_code(fs[layout as int].code@,p)
+            &&& b.active.id == layout && b.callers == a.callers && b.heaps == a.heaps
+            &&& b.active.slots[1] == a.active.slots[1]
+            &&& b.heaps.last().words()[tab]@[0] == view_word(x)
+            &&& b.heaps.last().words()[tab]@[1] == view_word(y)
+            &&& r.active.id == layout && r.active.vm.frame.pc == p+8
+            &&& r.callers == a.callers && r.active.vm.stack == b.active.vm.stack
+            &&& r.heaps.len() > 0 && r.heaps.last() == a.heaps.last()
+            &&& r.active.slots.len() == a.active.slots.len()
+            &&& r.active.slots[0] == a.active.slots[0] && r.active.slots[1] == a.active.slots[1]
+            &&& r.active.slots[2] == a.active.slots[2]
+            &&& r.active.slots[4] == arg(view_word(x)) && r.active.slots[5] == arg(view_word(y))
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn pair_load(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,layout:usize,
+        start:int,end:int,x:Option<Layout>,y:Option<Layout>)
+        requires self.parse_steps(fs,bytes,t),self.parse_line_numbers(fs),
+            0 <= start <= end < self.ready.len(),self.points[end].resume(fs,self.points[end+1]),
+            self.points[start].callers == self.points[end].callers, ({
+                let a = self.points[start];
+                let tab = a.active.slots[1].value as int;
+                &&& a.active.id == layout && a.active.slots.len() >= 6
+                &&& pair_path(fs,layout,a.active.vm.frame.pc as int)
+                &&& a.heaps.len() > 0 && tab < a.heaps.last().words().len()
+                &&& a.heaps.last().words()[tab]@.len() == 3
+                &&& a.heaps.last().words()[tab]@[0] == view_word(x)
+                &&& a.heaps.last().words()[tab]@[1] == view_word(y)
+            }),
+        ensures self.pair_loaded(fs,layout,start,end,x,y),
+    {
+        reveal(RowTrace::pair_loaded);
+        reveal(pair_path);
+        let c = fs[layout as int].code@;
+        let exit = self.points[start].active.vm.frame.pc as int;
+        let p = choose |p:int| exit <= p && #[trigger] pair_get_code(c,p)
+            && forall |i:int| exit <= i < p ==> #[trigger] pair_work(fs,layout,exit,i);
+        let i = self.pair_prefix(fs,bytes,t,layout,exit,p,start,end);
+        self.pair_get(fs,bytes,t,layout,p,i,end);
+        assert(self.pair_loaded(fs,layout,start,end,x,y));
+    }
+}
+
 impl RowTrace {
     // Three successful visits to this layout, up to the instruction
     // reached by Break. No call or visit indices are supplied by the host.
@@ -27445,6 +27702,7 @@ impl RowTrace {
             &&& #[trigger] self.slot_visit(fs,layout,head,j,end,op,0,x,k)
             &&& #[trigger] self.slot_visit(fs,layout,head,k,end,op,1,y,exit)
             &&& slot_tail_code(c,head,slot_target(c,head) as int)
+            &&& self.pair_loaded(fs,layout,exit,end,x,y)
             &&& r.active.id == layout && r.active.vm.frame.pc == slot_target(c,head)+13
             &&& r.callers == a.callers && r.heaps.len() > 0 && r.heaps.last() == a.heaps.last()
             &&& r.active.slots[0] == a.active.slots[0] && r.active.slots[1] == a.active.slots[1]
@@ -27484,6 +27742,9 @@ impl RowTrace {
         let j = self.slot_round(fs,bytes,t,layout,head,i,end,op,2,z);
         let k = self.slot_round(fs,bytes,t,layout,head,j,end,op,0,x);
         let exit = self.slot_round(fs,bytes,t,layout,head,k,end,op,1,y);
+        reveal(pair_path);
+        assert(a.active.slots.len() == fs[layout as int].slots);
+        self.pair_load(fs,bytes,t,layout,exit,end,x,y);
         assert(self.row_slot_cycle(fs,start,op,x,y,z));
     }
 }
