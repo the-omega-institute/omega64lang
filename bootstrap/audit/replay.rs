@@ -10973,6 +10973,46 @@ mod call_regressions {
     }
 
     #[test]
+    fn record_failure_keeps_the_last_segment_and_the_source_position() {
+        use omega64lang_core::audit_rules::K5_ROWS;
+        let rejected = "scalar segment 1: Rule(0)";
+        for (body, pc, spent, bad, message) in [
+            ("1 0 div", 2, 5, false, "division by zero"),
+            ("1 0 rem", 2, 5, false, "remainder by zero"),
+            ("1 0 div", 2, 5, true, rejected),
+            ("1 if 0 drop end 1", 1, 2, true, rejected),
+            ("22 2 3 0 eval", 4, 9, true, rejected),
+        ] {
+            let src = format!("fn main | : {body} ;");
+            let functions = source::parse(src.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
+            let mut vm = traced_interpreter(&functions, spent + 1);
+            for row in 0..K5_ROWS {
+                vm.trace.row(22, [literal(0); 3], u64::from(bad && row == 0));
+            }
+            let mut stack = Vec::new();
+            let err = vm.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+            assert_eq!(err, format!("fn 0, source byte {}: {message}", functions[0].code[pc].pos));
+            assert_eq!((vm.stats.ticks, vm.fuel), (spent, 1));
+            assert!(stack.is_empty());
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            assert_eq!(steps.len(), pc + 1);
+            assert_eq!(steps[pc].frame.pc, pc);
+            assert!(steps[pc].after.is_none());
+            if bad {
+                assert_eq!(vm.trace.finish().unwrap_err(), rejected);
+            } else {
+                // This fixture appends directly, without reserving another
+                // segment. Only an already completed seal makes room here.
+                let first = vm.trace.row(22, [literal(0); 3], 0);
+                assert_eq!(first.origin, Some((1, 0)));
+                let stats = vm.trace.finish().unwrap();
+                assert_eq!((stats.rows, stats.segments), (K5_ROWS as u64 + 1, 2));
+            }
+        }
+    }
+
+    #[test]
     fn explicit_row_and_host_mode_have_exact_committed_charges() {
         let src = b"fn main | : 22 2 3 0 valid drop 22 2 3 0 eval mode drop ;";
         let functions = source::parse(src).unwrap();

@@ -4721,6 +4721,8 @@ impl RowTrace {
 verus! {
 use crate::scalar_closure::ReplaySegment;
 use crate::scalar_closure::expansion::{self, Expansion};
+use crate::procedure::DataFault;
+use crate::control::Fault;
 
 /// Each new arithmetic word comes from the last emitted row. A valid
 /// test and an invalid explicit row instead return untagged literals.
@@ -5126,16 +5128,21 @@ impl RowPoint {
     }
 }
 
+pub open spec fn record_run(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>) -> bool {
+    &&& vm_entry(fs, v) && seg.len() == v.len()
+    &&& forall |i:int| 0 <= i < seg.len() ==> #[trigger] seg[i].shaped()
+    &&& forall |i:int| 0 <= i < v.len()-1 ==>
+        #[trigger] v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1])
+}
+
 /// The outer host provides consecutive instruction boundaries and segment
 /// snapshots. An error supplies no successful record_step; the last segment
 /// here is therefore the one *before* any failing attempt.
 #[verifier::spinoff_prover]
 pub proof fn record_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
     seg: Seq<ReplaySegment>)
-    requires vm_entry(fs, v), seg.len() == v.len(),
-        forall |i:int| 0 <= i < seg.len() ==> #[trigger] seg[i].shaped(),
-        forall |i:int| 0 <= i < v.len()-1 ==>
-            #[trigger] v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1]),
+    requires record_run(fs, bytes, v, seg),
     ensures vm_prefix(fs, bytes, v),
         forall |i:int| 0 <= i < v.len()-1 ==>
             #[trigger] v[i].record_answer(fs, v[i+1], &seg[i], &seg[i+1]),
@@ -5155,6 +5162,173 @@ pub proof fn record_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
         v[i].record_move(fs, bytes, v[i+1], &seg[i], &seg[i+1]);
     }
     vm_project(fs, bytes, v, (v.len()-1) as nat);
+}
+
+/// Keep the actual instruction result, including events that precede
+/// a failed output push. The caller maps the original fault to text.
+pub enum RecordFault {
+    Numeric(crate::procedure::NumericStatus),
+    Explicit(crate::procedure::RawStatus),
+    Condition(Result<ReplayProgress<ReplayWord>, crate::scalar_closure::SealFault>),
+}
+
+impl RecordFault {
+    pub open spec fn attempt(self, fs: Seq<Function>, p: RowFrame, s: &ReplaySegment,
+        t: &ReplaySegment, b: ReplayState) -> bool {
+        let a = p.vm;
+        let k = p.kind(fs);
+        match self {
+            Self::Numeric(out) => match k {
+                Kind::Op(i) if i <= 11 => out.0.is_err() && b.frame == a.frame
+                    && crate::procedure::numeric_instruction(i, s, t, a.frame.base,
+                        a.stack, b.stack, a.fuel, b.fuel, out),
+                _ => false,
+            },
+            Self::Explicit(out) => matches!(k, Kind::Op(25 | 26))
+                && out.0.is_err() && b.frame == a.frame
+                && crate::procedure::raw_instruction(k, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out),
+            Self::Condition(out) => {
+                &&& k is If && out != Ok(ReplayProgress::Moved)
+                &&& step_result(fs, p.id as int, a, b, out)
+                &&& match out {
+                    Err(e) => expansion::transition(s, t, Expansion::Condition(a.stack.last()), Err(e)),
+                    Ok(ReplayProgress::Fuel) => *s == *t,
+                    _ => true,
+                }
+            },
+        }
+    }
+
+    pub open spec fn spent(self, a: ReplayState) -> int {
+        let local = a.stack.len() - a.frame.base;
+        match self {
+            Self::Numeric(out) => crate::control::operand_ticks(local, 2, a.fuel, true)
+                + if out.0 == Err(DataFault::Output(Fault::Stack)) { 1int } else { 0int },
+            Self::Explicit(out) => crate::control::operand_ticks(local, 4, a.fuel, true)
+                + if out.0 == Err(DataFault::Output(Fault::Stack)) { 1int } else { 0int },
+            Self::Condition(_) => if a.fuel > 0 { 1int } else { 0int },
+        }
+    }
+
+    pub open spec fn popped(self, a: ReplayState) -> nat {
+        let local = a.stack.len() - a.frame.base;
+        match self {
+            Self::Numeric(_) => crate::control::paid_pops(local, 2, a.fuel, true),
+            Self::Explicit(_) => crate::control::paid_pops(local, 4, a.fuel, true),
+            Self::Condition(_) => if a.fuel > 0 { 1nat } else { 0nat },
+        }
+    }
+
+    /// A domain error can follow a seal. A failed push can follow a
+    /// complete write. Neither implies that execution reached the next PC.
+    pub open spec fn retained(self, k: Kind, a: ReplayState, s: &ReplaySegment, t: &ReplaySegment) -> bool {
+        match self {
+            Self::Numeric(out) => match out.1 {
+                None => *t == *s,
+                Some((seal, edges)) => match k {
+                    Kind::Op(i) => {
+                        let e = crate::procedure::operands(i, a.stack);
+                        if out.0 == Err(DataFault::Host(crate::procedure::NumericFault::Undefined(i))) {
+                            &&& edges == 0 && (i == 3 || i == 4) && a.stack.last().value == 0
+                            &&& expansion::ready(s, t, expansion::cost(e), Ok(seal))
+                        } else {
+                            &&& out.0 is Err && out.0.unwrap_err() is Output
+                            &&& t.nodes().len() > 0
+                            &&& expansion::answer(e, t.goals().last().out)
+                            &&& edges == expansion::edge_count(t.number(), e)
+                        }
+                    },
+                    _ => false,
+                },
+            },
+            Self::Explicit(out) => match out.1 {
+                None => *t == *s,
+                Some(crate::scalar_closure::RawEvent::Invalid) => *t == *s,
+                Some(crate::scalar_closure::RawEvent::Recorded { sealed, refs }) => {
+                    &&& out.0 is Err && out.0.unwrap_err() is Output
+                    &&& t.nodes().len() > 0 && t.nodes().last().refs == refs
+                    &&& if sealed.is_some() {
+                        t.number() == s.number() + 1 && t.nodes().len() == 1
+                    } else {
+                        t.number() == s.number() && t.nodes().len() == s.nodes().len() + 1
+                    }
+                },
+            },
+            Self::Condition(out) => *t == *s && (out.is_err() || out == Ok(ReplayProgress::Fuel)),
+        }
+    }
+}
+
+/// Use the same last instruction boundary and segment as record_prefix.
+/// Data faults return before dispatch, while a condition may already
+/// have been popped when its recorder reports an error.
+#[verifier::spinoff_prover]
+pub proof fn record_stop(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>, fault: RecordFault, after: ReplayState, t: &ReplaySegment)
+    requires record_run(fs, bytes, v, seg), t.shaped(),
+        fault.attempt(fs, v.last().active, &seg.last(), t, after),
+    ensures vm_prefix(fs, bytes, v), ({
+        let p = v.last().active;
+        let a = p.vm;
+        let n = (v.len()-1) as nat;
+        &&& p.id < fs.len() && after.frame == a.frame
+        &&& after.frame.pc < fs[p.id as int].code@.len()
+        &&& n <= vm_trace(fs, v, n).edge_limit(fs)
+        &&& 0 <= fault.spent(a) <= a.fuel
+        &&& after.fuel + fault.spent(a) + vm_spent(fs, v, n) == v[0].active.vm.fuel
+        &&& after.stack == a.stack.take(a.stack.len() - fault.popped(a))
+        &&& a.frame.base <= after.stack.len()
+        &&& fault.retained(p.kind(fs), a, &seg.last(), t)
+    }),
+{
+    record_prefix(fs, bytes, v, seg);
+    let n = (v.len()-1) as nat;
+    let trace = vm_trace(fs, v, n);
+    assert(ext_equal(trace.points, v));
+    trace.nested_progress(fs, bytes, n);
+    let p = v.last().active;
+    assert(p.linked(fs, v.last().callers, v[0].active));
+    let a = p.vm;
+    let k = p.kind(fs);
+    let s = &seg.last();
+    assert(seg.last().shaped());
+    match fault {
+        RecordFault::Numeric(out) => {
+            let i = match k { Kind::Op(i) => i, _ => 0usize };
+            assert(i <= 11);
+            crate::audit_rules::numeric_row(i);
+            if crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel) {
+                let r = choose |r: expansion::Receipt| #[trigger] crate::procedure::numeric_completion(
+                    i, s, t, a.stack, after.stack, a.fuel, after.fuel, r, out);
+                let e = crate::procedure::operands(i, a.stack);
+                if let Ok((seal, Some(w))) = r {
+                    let start = choose |start: ReplaySegment|
+                        #[trigger] expansion::ready(s, &start, expansion::cost(e), Ok(seal))
+                        && start.shaped() && expansion::emitted(&start, t, e, w);
+                    assert(t.goals().last().out == w.0.value);
+                }
+            }
+        },
+        RecordFault::Explicit(out) => {
+            crate::audit_rules::raw_rows();
+            if crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel) {
+                let r = choose |r| #[trigger] crate::procedure::raw_completion(
+                    k, s, t, a.stack, after.stack, a.fuel, after.fuel, r, out);
+                if let Err(f) = r {
+                    assert(s.sealed(t, Err(f)));
+                    match f {
+                        crate::scalar_closure::SealFault::Rejected(_, _) => {},
+                        crate::scalar_closure::SealFault::Ordinal => {},
+                    }
+                }
+            }
+        },
+        RecordFault::Condition(out) => {
+            dispatch_step(fs, PRIMITIVES@, p.id as int, a, a, after, out);
+            assert(ext_equal(a.stack.take(a.stack.len() as int), a.stack));
+        },
+    }
 }
 
 /// A fail instruction has no heap argument and no successful successor.
