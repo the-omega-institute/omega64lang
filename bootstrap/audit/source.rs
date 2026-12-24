@@ -498,6 +498,25 @@ pub fn machine_row(bytes: &[u8]) -> Result<&[u8]> {
     wrapper.ok_or_else(|| "no m_row literal in native.o64".into())
 }
 
+/// Use the audit lexer twice: the runtime is an embedded program, and its
+/// diagnostics must remain single tokens when substituting host operations.
+#[cfg(test)]
+pub(super) fn runtime_words(bytes: &[u8]) -> Vec<&str> {
+    let mut outer = Lexer { bytes, pos: 0 };
+    for word in ["fn", "system_source", "|", ":"] {
+        assert_eq!(outer.require().unwrap().word, word);
+    }
+    let text = outer.require().unwrap().word.strip_prefix('@').unwrap().strip_suffix('@').unwrap();
+    assert_eq!(outer.require().unwrap().word, ";");
+    assert!(outer.next().unwrap().is_none());
+    let mut inner = Lexer { bytes: text.as_bytes(), pos: 0 };
+    let mut words = Vec::new();
+    while let Some(token) = inner.next().unwrap() {
+        words.push(token.word);
+    }
+    words
+}
+
 /// Check the declarations used by native.o64's stack-to-scalar templates.
 // verus-boundary ebd2bd6ac9a9f0cbf024863a5ace9a5eca3edbd48ef594b1711a97281d4cc10d 比较降级原语声明的名字、参数个数、结果个数及 Rust 表达式载荷。
 pub fn native_rules(bytes: &[u8], expected: &[(&str, &str, &str, &str)]) -> Result<()> {

@@ -62,7 +62,8 @@ fn system_words n t | :
   # Linux AT_FDCWD = -100, RENAME_NOREPLACE = 1. Both C strings live through the call.
   n t `rename_failed` 0 1 `u64::from(unsafe{renameat2(-100,CString::new(self.stage.as_os_str().as_bytes()).unwrap().as_ptr(),-100,CString::new(self.dest.as_os_str().as_bytes()).unwrap().as_ptr(),1)}!=0)` binding drop
   n t `capture_error` 0 0 `self.io=Err(std::io::Error::last_os_error())` binding drop
-  n t `remove_stage` 0 0 `drop(std::fs::remove_dir_all(&self.stage))` binding drop
+  # An unreadable empty stage can still be removed from its parent.
+  n t `remove_stage` 0 0 `drop(std::fs::remove_dir_all(&self.stage).or_else(|_|std::fs::remove_dir(&self.stage)))` binding drop
   n t `io_failed` 0 1 `u64::from(self.io.is_err())` binding drop
   n t `report_io` 0 0 `eprintln!("{}",self.io.as_ref().unwrap_err())` binding drop
   n t `report_bytes` 0 0 `eprintln!("{}",String::from_utf8_lossy(&self.pending))` binding drop

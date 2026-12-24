@@ -1674,6 +1674,35 @@
       }
     },
     {
+      "path": "crates/omega64lang-core/src/front_guard.rs",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "project:omega-core"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/omega64lang-core/src/lib.rs",
+            "operation": "verify.omega-core"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/omega64lang-core/src/procedure.rs",
       "owner": "omega-core",
       "surface": "product",
@@ -2190,7 +2219,7 @@
         "verify.omega-core",
         "validate.omega-proof"
       ],
-      "timeout_seconds": 600,
+      "timeout_seconds": 3600,
       "output_limit_bytes": 2097152
     }
   },

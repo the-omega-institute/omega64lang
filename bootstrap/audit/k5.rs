@@ -1,8 +1,8 @@
 use omega64lang_core::audit_rules::K5_ROWS as ROWS;
-use omega64lang_core::scalar_closure::expansion::Expansion;
-use omega64lang_core::procedure::{numeric_step, raw_step, DataFault, Kind, NumericFault};
+use omega64lang_core::control::{ReplayFrame, ReplayProgress};
+use omega64lang_core::procedure::{dispatch, numeric_step, raw_step, DataFault, Kind, NumericFault};
 pub use omega64lang_core::control::ReplayWord as Word;
-use omega64lang_core::scalar_closure::{empty_segment, RawEvent, ReplaySegment, Seal, SealFault};
+use omega64lang_core::scalar_closure::{RawEvent, ReplaySegment, Seal, SealFault};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -23,10 +23,15 @@ pub struct Trace {
 }
 
 impl Trace {
-    // verus-boundary c21f6d6ea5248b0cf4b075b3cc2926f2f9ddb7293ab44d8ad944ba613e148cb6 初始化实际节点及观测缓冲区。
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::from_segment(omega64lang_core::scalar_closure::empty_segment())
+    }
+
+    // verus-boundary cac4d6d872a831353080fc0256480c8d30be6c146c0ba0338a5a48f820f15615 将启动时已核验的段移入宿主计时和统计对象。
+    pub(super) fn from_segment(segment: ReplaySegment) -> Self {
         Self {
-            segment: empty_segment(),
+            segment,
             stats: Stats::default(),
         }
     }
@@ -47,13 +52,28 @@ impl Trace {
         self.stats.edges += edges;
     }
 
-    // verus-boundary edc78f2b84b23c9a8285d829c346000184788f842be9a6cc2a12cd8555ef8677 将分支弹出的字交给三行非零检查，控制步骤单独决定跳转。
+    // verus-boundary 7ccd3ee0d1fbb695265744fae5164d44076b9497c26d4085301907249c66e881 将活动段交给已核验的控制分派，累计其实际封段与引用，翻译原始错误。
+    #[inline]
+    pub fn dispatch(&mut self, stack: &mut Vec<Word>, frame: &mut ReplayFrame, len: usize,
+        fuel: &mut usize, kind: Kind) -> Result<ReplayProgress<Word>, String>
+    {
+        let began = (matches!(kind, Kind::If(_)) && self.segment.rows() > ROWS - 3)
+            .then(Instant::now);
+        let (out, event) = dispatch(stack, frame, len, fuel, kind, &mut self.segment);
+        if let Some((sealed, (_, edges))) = event {
+            self.charge(sealed, edges, began);
+        }
+        out.map_err(|e| self.diagnostic(e))
+    }
+
+    #[cfg(test)]
     pub fn condition(&mut self, word: Word) -> Result<(), String> {
-        let began = (self.segment.rows() > ROWS - 3).then(Instant::now);
-        let (sealed, written) = self.segment.expand(Expansion::Condition(word))
-            .map_err(|e| self.diagnostic(e))?;
-        let (_, edges) = written.ok_or("missing K5 condition")?;
-        self.charge(sealed, edges, began);
+        let mut stack = vec![word];
+        let mut frame = ReplayFrame { pc: 0, base: 0, depth: 1 };
+        let mut fuel = 1;
+        let out = self.dispatch(&mut stack, &mut frame, 3, &mut fuel, Kind::If(2))?;
+        assert!(matches!(out, ReplayProgress::Moved));
+        assert_eq!((frame.pc, fuel, stack.len()), (if word.value == 0 { 2 } else { 1 }, 0, 0));
         Ok(())
     }
 
@@ -134,18 +154,22 @@ impl Trace {
         }
     }
 
-    // verus-boundary 2ff5d0e41a727338ffa21fbdfc4f6300a6fc429e1fa9dad02fcb8305e2213e1d 非空段由实际 seal 入口核验，核验成功后接收收据。
-    fn check(&mut self) -> Result<(), String> {
-        if self.segment.rows() == 0 { return Ok(()); }
+    // verus-boundary a4e2b2ba47d307e7e5797cec9034558226926f22b75cf735510ba3014c147124 由已证入口核对主栈、零值及末段，翻译首错，只按成功的封段收据计时与累计。
+    pub fn finish_main(mut self, stack: &[Word]) -> Result<Stats, String> {
+        use omega64lang_core::procedure::{finish_replay, FinishFault};
         let began = Instant::now();
-        let seal = self.segment.seal().map_err(|e| self.diagnostic(e))?;
-        self.account(seal, began);
-        Ok(())
+        match finish_replay(stack, &mut self.segment) {
+            Ok(Some(receipt)) => self.account(receipt, began),
+            Ok(None) => {}
+            Err(FinishFault::Stack) => return Err("invalid main return stack".into()),
+            Err(FinishFault::Nonzero(n)) => return Err(format!("main returned {n}, expected 0")),
+            Err(FinishFault::Seal(e)) => return Err(self.diagnostic(e)),
+        }
+        Ok(self.stats)
     }
 
-    // verus-boundary 6762a2be5b33b8091b41381a1cb7950093ed59055555c2e33f5d84a18c12b5fb 在返回核验统计前检查末段，并将拒绝结果传回调用者。
-    pub fn finish(mut self) -> Result<Stats, String> {
-        self.check()?;
-        Ok(self.stats)
+    #[cfg(test)]
+    pub fn finish(self) -> Result<Stats, String> {
+        self.finish_main(&[Word::default()])
     }
 }
