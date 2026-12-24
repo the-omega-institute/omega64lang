@@ -12679,6 +12679,40 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordinary_subtraction_and_mode_keep_the_suspended_prefix() {
+        for (left, right, answer, total) in [(6, 3, 3, 80), (3, 6, u64::MAX-2, 74)] {
+            let src = format!("fn leaf | : {left} {right} minus mode drop ; fn main | : 77 leaf plus ;");
+            let fs = source::parse(src.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            // Three literals, then four ticks for minus, two for mode,
+            // two to drop the mode and four for the caller's addition.
+            for (budget, stop, expected) in [
+                (5, Some(2), &[77, left][..]), (6, Some(2), &[77][..]),
+                (7, Some(3), &[77, answer][..]), (8, Some(3), &[77, answer][..]),
+                (9, Some(4), &[77, answer, 0][..]), (15, None, &[total][..]),
+            ] {
+                let mut vm = traced_interpreter(&fs, budget);
+                vm.stats.host_mode = Some(0);
+                vm.bytes = src.as_bytes();
+                let mut stack = vec![];
+                let status = vm.function(1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack);
+                if let Some(pc) = stop {
+                    assert_eq!(status.unwrap_err(),
+                        format!("fn 0, source byte {}: tick limit exceeded", fs[0].code[pc].pos));
+                    let last = vm.stats.selector.as_ref().unwrap().steps.last().unwrap();
+                    assert_eq!(last.frame, ReplayFrame { pc, depth: 2, base: 1 });
+                    assert!(last.after.is_none());
+                } else {
+                    status.unwrap();
+                }
+                assert_eq!((vm.stats.ticks, vm.fuel), (budget, 0));
+                assert_eq!(stack.iter().map(|w| w.value).collect::<Vec<_>>(), expected, "{src}, {budget}");
+                eprintln!("{left} {right} minus, ticks={budget}, stop={stop:?}, stack={stack:?}");
+            }
+        }
+    }
+
+    #[test]
     fn mode_reads_preserve_the_caller_prefix_across_calls_and_branches() {
         let src = b"fn read_mode | : mode ; fn route | : read_mode if 9 return end 7 ; \
             fn main | : 22 2 3 0 eval read_mode route plus plus ;";
