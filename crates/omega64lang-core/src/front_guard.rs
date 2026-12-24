@@ -35396,17 +35396,15 @@ impl RowTrace {
 impl RenderLoop {
     /// Follow the preloaded ordinary path to the save instruction. The
     /// VM prefix supplies both calls and the first rows allocation.
-    /// The row bodies and the publication tail remain separate evidence.
-    /// The VM supplies each length test, including the zero-cost Break.
+    /// The row bodies remain separate evidence. A depth observation
+    /// locates the final test. The writer is projected from the VM.
     #[verifier::spinoff_prover]
     pub proof fn ordinary_save_rust(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,row:usize,
         source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,
-        run:RenderParse,init:RenderRuntime,copy:SumPart,tail:RenderPublish,
-        v:Seq<RowPoint>,i:int,positions:Seq<int>)
-        requires vm_prefix(fs,bytes,v), 120 < i && i+10 < v.len(),
-            v[0].files.rust.is_none(), v[i] == tail.writer,
+        run:RenderParse,init:RenderRuntime,copy:SumPart,v:Seq<RowPoint>,positions:Seq<int>)
+        requires vm_prefix(fs,bytes,v), 120 < v.len(), v[0].files.rust.is_none(),
             RowTrace::launch_vm_observed(main,v), ({
                 let h = v[0].heaps.last();
                 &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
@@ -35422,7 +35420,7 @@ impl RenderLoop {
             copy.ordinary_piece_at(fs,v,164+run.writes.ready.len() as int+init.machine.ready.len() as int,26,31),
             self.ordinary_loop_at(fs,bytes,render,v,positions,
                 169+run.writes.ready.len() as int+init.machine.ready.len() as int),
-            tail.steps(fs,bytes,render,self.exit),
+            RenderPublish::ordinary_tail_observed(v,positions),
         ensures run.scan.render_input(fs,render,parse,source), init.first(),
             0 < nodes.len() == self.visits.len() && run.parse_cost() >= 0,
             v[115].active.vm.fuel+189 == v[0].active.vm.fuel, ({
@@ -35437,12 +35435,12 @@ impl RenderLoop {
                 let first = 169+run.writes.ready.len() as int+init.machine.ready.len() as int;
                 &&& positions[0] == first && first+6 < v.len()
                 &&& v[first+6] == self.visits[0].test.points[6] && v[first+6].active.vm.frame.pc == 39
-                &&& positions.last()+7 < i
+                &&& first < positions.last()+7
             }),
-            169+run.writes.ready.len()+init.machine.ready.len() < i, ({
+            RenderPublish::ordinary_writer(fs,v,positions.last()+7,render), ({
             let rust = runtime + crate::business_render::statement_body(
                 crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
-            let j = i+10;
+            let j = positions.last()+38;
             let a = v[j];
             let s = a.active.vm.stack;
             let h = a.heaps.last();
@@ -35466,29 +35464,18 @@ impl RenderLoop {
         init.ordinary_copy(fs,v,bytes,run,render,cells,runtime,copy);
         let done = 169+run.writes.ready.len() as int+init.machine.ready.len() as int;
         self.ordinary_loop_join(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,source,cells,
-            nodes,obs,views,runtime,run,init,copy,tail,v,positions,done);
+            nodes,obs,views,runtime,run,init,copy,v,positions,done);
+        let last = positions.last()+7;
+        let i = last+21;
+        let tail = RenderPublish::ordinary_tail(fs,v,last);
+        RenderPublish::ordinary_tail_call(fs,bytes,ordered,render,v,last);
         self.render_parse_publish(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,t,row,
             source,cells,nodes,obs,views,runtime,main_prefix(),run,init,copy,tail);
-        let last = positions.last()+7;
-        if i <= last {
-            RowTrace::ordinary_parse_fuel(fs,bytes,v,i,last);
-            assert(false);
-        }
-        let w = v[i];
-        let l = w.active.slots;
-        let z = w.heaps.last();
-        let a = v[i+10];
-        let args = a.active.vm.stack;
-        let h = a.heaps.last();
+        assert(v[i].active.vm.fuel+28 == v[last].active.vm.fuel);
         let rust = runtime + crate::business_render::statement_body(
             crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
-        assert(w.active.vm.stack.len() == 0);
-        RowTrace::ordinary_save_inputs(fs,bytes,v,i);
-        RowTrace::ordinary_save_name();
-        assert(args[0].value == z.words().len() && args[1] == l[2]);
-        assert(h.words()[args[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@));
-        assert(h.words()[args[1].value as int]@ == ascii_column(rust));
-        if i+11 < v.len() { RowTrace::ordinary_save_file(fs,bytes,v,i+10,rust); }
+        assert(v[i].active.vm.stack.len() == 0);
+        RowTrace::ordinary_save_from_writer(fs,bytes,v,i,rust);
     }
 }
 
@@ -36974,38 +36961,39 @@ impl RenderLoop {
         &&& self.exit == v[positions[n]+7]
     }
 
-    // If the final test had continued, the claimed exit would be at
-    // PC40. Two instructions later PC42 is Set, not the output_line call.
+    // The observed growth of the caller stack excludes continuation.
+    // On that arm the VM would have executed Set at PC42 instead.
     #[verifier::spinoff_prover]
     proof fn ordinary_loop_stop(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,
-        v:Seq<RowPoint>,p:int,tail:RenderPublish)
+        v:Seq<RowPoint>,p:int)
         requires vm_prefix(fs,bytes,v), render_row_args_code(fs,render),
             self.stop.ordinary_loop_at(fs,v,p), self.exit == v[p+7],
             v[p].active.id == render, v[p].active.vm.frame.pc == 31,
-            tail.steps(fs,bytes,render,self.exit),
+            p+10 < v.len(), v[p+9].callers.len() < v[p+10].callers.len(),
         ensures self.stop.length_test_steps(fs,render,self.exit), self.exit.active.vm.frame.pc == 63,
+            self.exit.active.id == render,
             v[p+6].active.kind(fs) == Kind::Break(63) && v[p+6].active.vm.frame.pc == 37,
             v[p+6].active.vm.fuel == self.exit.active.vm.fuel,
             v[p+5].active.vm.stack.last().value != 0,
     {
         self.stop.ordinary_loop_guard(fs,bytes,render,v,p);
         if v[p+5].active.vm.stack.last().value == 0 {
-            reveal(SumPart::edge);
-            reveal(SumPart::output_line_steps);
-            let x = tail.body;
-            let a = x.at;
             let c = fs[render as int].code@;
             assert(c[39].kind == Kind::Local(Local::Get(9)));
             RowTrace::launch_vm_step(fs,bytes,v,p+6);
             v[p+6].launch_vm_data(fs,bytes,v[p+7]);
-            assert(a[63].active.vm.frame.pc == 40);
+            assert(v[p+7].active.vm.frame.pc == 40);
             assert(c[40].kind == Kind::Local(Local::Push(11)));
-            assert(x.edge(fs,render,63));
-            assert(a[64].active.vm.frame.pc == 41);
+            RowTrace::launch_vm_step(fs,bytes,v,p+7);
+            v[p+7].launch_vm_data(fs,bytes,v[p+8]);
+            assert(v[p+8].active.vm.frame.pc == 41);
             assert(c[41].kind == Kind::Op(3));
-            assert(a[65].active.vm.frame.pc == 42);
+            RowTrace::launch_vm_step(fs,bytes,v,p+8);
+            v[p+8].launch_vm_data(fs,bytes,v[p+9]);
+            assert(v[p+9].active.vm.frame.pc == 42);
             assert(c[42].kind == Kind::Local(Local::Set(10)));
-            assert(a[65].active.kind(fs) is Call);
+            RowTrace::launch_vm_step(fs,bytes,v,p+9);
+            assert(v[p+9].callers == v[p+10].callers);
             assert(false);
         }
     }
@@ -37138,13 +37126,14 @@ impl RenderLoop {
     proof fn ordinary_loop(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
         source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,
-        v:Seq<RowPoint>,positions:Seq<int>,start:int,tail:RenderPublish)
+        v:Seq<RowPoint>,positions:Seq<int>,start:int)
         requires vm_prefix(fs,bytes,v), self.ordinary_loop_at(fs,bytes,render,v,positions,start),
             render_rust_operand_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
-            ordered_transition_code(fs,bytes,ordered), tail.steps(fs,bytes,render,self.exit),
+            ordered_transition_code(fs,bytes,ordered), RenderPublish::ordinary_tail_observed(v,positions),
             render_row_state(self.at(0),render,31,source,nodes,obs,views,0),
         ensures self.steps(fs,bytes,render), self.ordinary_loop_result(fs,v,positions),
-            positions[0] == start, start <= positions.last()+7 < v.len(), self.exit == v[positions.last()+7],
+            self.exit.active.id == render, self.exit.active.vm.frame.pc == 63,
+            positions[0] == start, start < positions.last()+7 < v.len(), self.exit == v[positions.last()+7],
             self.visits.len() > 0 ==> (start+6 < v.len() && v[start+6] == self.visits[0].test.points[6]
                 && v[start+6].active.vm.frame.pc == 39),
     {
@@ -37153,7 +37142,7 @@ impl RenderLoop {
         let end = positions[n as int];
         self.ordinary_loop_prefix(fs,bytes,ordered,render,source,nodes,obs,views,v,positions,start,n);
         assert(self.at(n as int) == self.stop.points[0] && self.stop.points[0] == v[end]);
-        self.ordinary_loop_stop(fs,bytes,render,v,end,tail);
+        self.ordinary_loop_stop(fs,bytes,render,v,end);
         self.stop.render_loop_test(fs,render,self.exit,source,nodes,obs,views,n as int);
         reveal(RenderLoop::ordinary_loop_result);
         assert(self.steps(fs,bytes,render));
@@ -37168,7 +37157,7 @@ impl RenderLoop {
         ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,row:usize,
         source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,
-        run:RenderParse,init:RenderRuntime,copy:SumPart,tail:RenderPublish,
+        run:RenderParse,init:RenderRuntime,copy:SumPart,
         v:Seq<RowPoint>,positions:Seq<int>,done:int)
         requires vm_prefix(fs,bytes,v), valid_program(fs,PRIMITIVES@),
             ordered_publication_code(fs,bytes,main,names,ordered,render),
@@ -37181,10 +37170,11 @@ impl RenderLoop {
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
             run.guard(fs,render,init.body.at[13]), init.steps(fs,bytes,render,runtime),
             init.body.at[26] == copy.at[26], copy.steps(fs,render,26,31), copy.at[31] == v[done],
-            self.ordinary_loop_at(fs,bytes,render,v,positions,done), tail.steps(fs,bytes,render,self.exit),
+            self.ordinary_loop_at(fs,bytes,render,v,positions,done), RenderPublish::ordinary_tail_observed(v,positions),
         ensures self.steps(fs,bytes,render), copy.at[31] == self.at(0),
             self.ordinary_loop_result(fs,v,positions), positions[0] == done,
-            done <= positions.last()+7 < v.len(),
+            done < positions.last()+7 < v.len(), self.exit == v[positions.last()+7],
+            self.exit.active.id == render && self.exit.active.vm.frame.pc == 63,
             v[positions.last()+7].active.vm.fuel+346int*nodes.len()+11 == v[done].active.vm.fuel,
             done+6 < v.len() && v[done+6] == self.visits[0].test.points[6] && v[done+6].active.vm.frame.pc == 39,
     {
@@ -37194,8 +37184,193 @@ impl RenderLoop {
         init.render_runtime_prepare(fs,bytes,ordered,render,machine,source,nodes,obs,views,runtime,main_prefix());
         self.ordinary_loop_head(fs,bytes,render,v,positions,done,0);
         self.render_copy_start(fs,render,source,nodes,obs,views,runtime,main_prefix(),copy);
-        self.ordinary_loop(fs,bytes,ordered,render,source,nodes,obs,views,v,positions,done,tail);
+        self.ordinary_loop(fs,bytes,ordered,render,source,nodes,obs,views,v,positions,done);
         self.render_loop_finish(fs,bytes,ordered,render,source,nodes,obs,views);
+    }
+}
+
+impl SumPart {
+    // A caller's PC advances by one while the VM visits a nested call.
+    // Project only its own steps. Entries before lo are unused.
+    spec fn ordinary_projection(fs:Seq<Function>,v:Seq<RowPoint>,p:int,lo:int,hi:int,
+        call:int,gap:int) -> SumPart {
+        let index = |k:int| if k < lo {p} else if k <= call {p+k-lo} else {p+k-lo+gap};
+        SumPart {
+            at: Seq::new((hi+1) as nat,|k:int| v[index(k)]),
+            ready: Seq::new(hi as nat,|k:int| v[index(k)].dispatch_input(fs,v[index(k)+1])),
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_projection_piece(fs:Seq<Function>,v:Seq<RowPoint>,p:int,lo:int,hi:int,
+        call:int,gap:int,a:int,b:int)
+        requires 0 <= p, 0 <= lo <= call <= hi, 0 <= gap, p+hi-lo+gap < v.len(),
+            lo <= a <= b <= hi, b <= call || call < a,
+        ensures Self::ordinary_projection(fs,v,p,lo,hi,call,gap).ordinary_piece_at(
+            fs,v,if b <= call {p+a-lo} else {p+a-lo+gap},a,b),
+    {
+        let x = Self::ordinary_projection(fs,v,p,lo,hi,call,gap);
+        let offset = if b <= call {p-lo} else {p-lo+gap};
+        assert forall |k:int| a <= k <= b implies #[trigger] x.at[k] == v[offset+k] by {}
+        assert forall |k:int| a <= k < b implies
+            #[trigger] x.ready[k] == v[offset+k].dispatch_input(fs,v[offset+k+1]) by {}
+    }
+}
+
+impl RenderPublish {
+    // The call at PC65 resumes after fourteen edges, including Finish.
+    // The nested nl call resumes after six. PC70 enters the writer.
+    #[verifier::opaque]
+    spec fn ordinary_tail(fs:Seq<Function>,v:Seq<RowPoint>,p:int) -> RenderPublish {
+        RenderPublish {
+            body: SumPart::ordinary_projection(fs,v,p,63,70,65,13),
+            line: SumPart::ordinary_projection(fs,v,p+3,0,7,4,5),
+            newline: SumPart::ordinary_projection(fs,v,p+8,0,4,4,0),
+            writer: v[p+21],
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_tail_line(fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), 0 <= p && p+21 < v.len(),
+            render_publish_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered),
+            v[p].active.id == render, v[p].active.vm.frame.pc == 63,
+        ensures ({
+            let t = Self::ordinary_tail(fs,v,p);
+            let x = t.body;
+            &&& x.steps(fs,render,63,64) && x.at[63] == v[p]
+            &&& x.at[64].moved(fs,bytes,x.at[65],x.ready[64])
+            &&& t.line.output_line_steps(fs,t.newline,x.at[65],x.at[66])
+            &&& v[p+3].active.id == 13 && v[p+3].active.vm.frame.pc == 0
+            &&& v[p+13].active.id == 13 && v[p+13].active.vm.frame.pc == 5
+            &&& v[p+16].active.id == render && v[p+16].active.vm.frame.pc == 66
+        }),
+    {
+        reveal(RenderPublish::ordinary_tail);
+        let t = Self::ordinary_tail(fs,v,p);
+        let x = t.body;
+        SumPart::ordinary_projection_piece(fs,v,p,63,70,65,13,63,64);
+        x.ordinary_piece(fs,bytes,v,p,render,63,64);
+        assert(x.at[64] == v[p+1] && x.at[65] == v[p+2]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+1);
+        v[p+1].launch_vm_data(fs,bytes,v[p+2]);
+        assert(v[p+1].moved(fs,bytes,v[p+2],x.ready[64]));
+        assert(v[p+2].active.kind(fs) == Kind::Call(13));
+        SumPart::ordinary_projection_piece(fs,v,p+3,0,7,4,5,0,4);
+        SumPart::ordinary_projection_piece(fs,v,p+3,0,7,4,5,5,7);
+        SumPart::ordinary_projection_piece(fs,v,p+8,0,4,4,0,0,4);
+        t.line.ordinary_output(fs,bytes,v,p+2,ordered,t.newline);
+        assert(x.at[66] == v[p+16]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+2);
+        assert(v[p+2].call(fs,v[p+3]));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_tail_call(fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), 0 <= p && p+21 < v.len(),
+            render_publish_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered),
+            v[p].active.id == render, v[p].active.vm.frame.pc == 63,
+        ensures Self::ordinary_tail(fs,v,p).steps(fs,bytes,render,v[p]),
+            Self::ordinary_tail(fs,v,p).writer == v[p+21],
+            v[p+3].active.id == 13 && v[p+3].active.vm.frame.pc == 0,
+            v[p+13].active.id == 13 && v[p+13].active.vm.frame.pc == 5,
+            v[p+16].active.id == render && v[p+16].active.vm.frame.pc == 66,
+            v[p+20].active.id == render && v[p+20].active.vm.frame.pc == 70,
+            v[p+20].call(fs,v[p+21]) && v[p+21].active.vm.frame.pc == 0,
+    {
+        reveal(RenderPublish::ordinary_tail);
+        let t = Self::ordinary_tail(fs,v,p);
+        let x = t.body;
+        Self::ordinary_tail_line(fs,bytes,ordered,render,v,p);
+        SumPart::ordinary_projection_piece(fs,v,p,63,70,65,13,66,68);
+        x.ordinary_piece(fs,bytes,v,p+16,render,66,68);
+        assert(OrderedTransition::discard(x.at[66],fs,x.ready[66]));
+        assert(x.at[68] == v[p+18] && x.at[69] == v[p+19]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+18);
+        v[p+18].launch_vm_data(fs,bytes,v[p+19]);
+        assert(v[p+18].moved(fs,bytes,v[p+19],x.ready[68]));
+        SumPart::ordinary_projection_piece(fs,v,p,63,70,65,13,69,70);
+        x.ordinary_piece(fs,bytes,v,p+19,render,69,70);
+        assert(x.at[70] == v[p+20]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+20);
+        assert(v[p+20].call(fs,v[p+21]));
+    }
+}
+
+impl RenderPublish {
+    // The first nested call after the last guard increases the depth.
+    // Retain this observation and coverage up to the save request.
+    pub open spec fn ordinary_tail_observed(v:Seq<RowPoint>,positions:Seq<int>) -> bool {
+        let end = positions.last();
+        &&& positions.len() > 0 && 0 <= end && end+38 < v.len()
+        &&& v[end+9].callers.len() < v[end+10].callers.len()
+    }
+
+    pub open spec fn ordinary_writer(fs:Seq<Function>,v:Seq<RowPoint>,p:int,render:usize) -> bool {
+        let w = v[p+21];
+        &&& 0 <= p && p+31 < v.len()
+        &&& v[p].active.id == render && v[p].active.vm.frame.pc == 63
+        &&& v[p+3].active.id == 13 && v[p+3].active.vm.frame.pc == 0
+        &&& v[p+13].active.id == 13 && v[p+13].active.vm.frame.pc == 5
+        &&& v[p+16].active.id == render && v[p+16].active.vm.frame.pc == 66
+        &&& v[p+20].active.id == render && v[p+20].active.vm.frame.pc == 70
+        &&& v[p+20].call(fs,w) && w.active.vm.frame.pc == 0 && publish_code(fs,w.active.id)
+        &&& w.active.vm.fuel+28 == v[p].active.vm.fuel
+        &&& v[p+31].active.vm.fuel+15 == w.active.vm.fuel
+    }
+}
+
+impl RowTrace {
+    // The writer must have been entered with the actual output, stem
+    // and extension. Only the successor of the request implies success.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_from_writer(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,rust:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), v[0].files.rust.is_none(), 0 <= i && i+10 < v.len(), ({
+            let w = v[i];
+            let z = w.heaps.last();
+            let l = w.active.slots;
+            &&& publish_code(fs,w.active.id) && w.active.vm.frame.pc == 0
+            &&& w.active.vm.frame.base == 0 && w.active.vm.stack.len() == 0
+            &&& w.heaps.len() > 0 && z.valid() && l.len() == 4
+            &&& 0 < l[0].value < l[2].value < l[1].value < z.words().len()
+            &&& z.words()[l[0].value as int]@ == ascii_column(main_prefix())
+            &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+            &&& z.words()[l[2].value as int]@ == ascii_column(rust)
+        }),
+        ensures ({
+            let j = i+10;
+            let a = v[j];
+            let s = a.active.vm.stack;
+            let h = a.heaps.last();
+            &&& a.active.kind(fs) == Kind::Op(24) && a.active.vm.frame.pc == 10 && s.len() == 2
+            &&& h.words()[s[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@)
+            &&& h.words()[s[1].value as int]@ == ascii_column(rust)
+            &&& a.active.vm.fuel+15 == v[i].active.vm.fuel
+            &&& j+1 < v.len() ==> {
+                &&& file_source(fs,v,j,false,rust)
+                &&& v[j+1].active.vm.frame.pc == 11 && v[j+1].active.vm.stack.len() == 0
+                &&& v[j+1].active.vm.fuel+18 == v[i].active.vm.fuel
+                &&& v[j+1].files.nodes == a.files.nodes
+                &&& forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust)
+            }
+        }),
+    {
+        let w = v[i];
+        let l = w.active.slots;
+        let z = w.heaps.last();
+        let a = v[i+10];
+        let args = a.active.vm.stack;
+        let h = a.heaps.last();
+        RowTrace::ordinary_save_inputs(fs,bytes,v,i);
+        RowTrace::ordinary_save_name();
+        assert(args[0].value == z.words().len() && args[1] == l[2]);
+        assert(h.words()[args[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@));
+        assert(h.words()[args[1].value as int]@ == ascii_column(rust));
+        if i+11 < v.len() { RowTrace::ordinary_save_file(fs,bytes,v,i+10,rust); }
     }
 }
 /// A segment includes its source, seven numeric fields, publication in

@@ -8204,13 +8204,28 @@ mod call_regressions {
         ordinary_render_copies_the_entry_only_after_the_newline(&fs, done, outer, text, &rows, &prefix);
     }
 
+    // Both the opening and closing lines resume output_line after nl, then render.
+    fn check_output_line_trace(fs: &[Function], steps: &[SelectorStep], call: usize, resume_pc: usize) {
+        let line = front_id(fs, "fn output_line ");
+        let nl = front_id(fs, "fn nl ");
+        let ticks = steps[call].ticks;
+        for (start, end, id, depth, enter, leave, pc) in [
+            (6, 11, nl, 4, 9, 15, 5), (1, 14, line, 3, 2, 18, resume_pc),
+        ] {
+            let frame = ReplayFrame { pc: 0, depth, base: 0 };
+            assert_eq!(checked_selector_frame(fs, steps, call+start, id, frame, ticks+enter),
+                Ok((call+end, ticks+leave)));
+            let after = steps[call+start-1].after.unwrap();
+            assert_eq!((after.end, after.next, after.ticks), (call+end, Some(pc), ticks+leave));
+        }
+    }
+
     // Reuse the measured PC20 boundary after its trace has been released.
     fn ordinary_render_copies_the_entry_only_after_the_newline(
         fs: &[Function], done: usize, outer: usize, text: usize, rows: &[u64], prefix: &str,
     ) {
         let render = front_id(fs, "fn render ");
         let line = front_id(fs, "fn output_line ");
-        let nl = front_id(fs, "fn nl ");
         let rust = text+1;
         let intro = format!("{prefix}fn main(){{\n");
         let (vm, stack) = ordinary_pause(fs, done+32, outer+24, render, 31);
@@ -8229,16 +8244,7 @@ mod call_regressions {
             assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
                 (render, 116, pc, done+ticks, height));
         }
-        // nl resumes output_line, which later resumes the original render.
-        for (start, end, id, depth, enter, leave, pc) in [
-            (9, 14, nl, 4, 13, 19, 5), (4, 17, line, 3, 6, 22, 24),
-        ] {
-            let frame = ReplayFrame { pc: 0, depth, base: 0 };
-            assert_eq!(checked_selector_frame(fs, steps, outer+start, id, frame, done+enter),
-                Ok((outer+end, done+leave)));
-            let after = steps[outer+start-1].after.unwrap();
-            assert_eq!((after.end, after.next, after.ticks), (outer+end, Some(pc), done+leave));
-        }
+        check_output_line_trace(fs, steps, outer+3, 24);
         assert_eq!(vm.heap.buffers().len(), rust+1);
         assert_eq!(vm.heap.buffers()[42], rows);
         assert_eq!(vm.bytes(text as u64).unwrap(), b"fn main(){");
@@ -9135,6 +9141,50 @@ mod call_regressions {
         "let v1=m_row(\"times\",1,23,v0,2u64,0u64);\n",
     );
 
+    fn ordinary_tail_through_first_save(
+        vm: &Interpreter<'_>, call: usize, args: &[Word], entry: usize, save: usize,
+    ) {
+        let fs = vm.functions;
+        let render = front_id(fs, "fn render ");
+        let publish = front_id(fs, "fn publish ");
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let head = steps.iter().rposition(|s| s.id == render && s.frame.pc == 31).unwrap();
+        let tail = head+7;
+        assert_eq!(tail+20, call);
+        let start = steps[head].ticks;
+        assert_eq!(start+11+28, entry); // final guard, then closing line and writer entry
+        for (offset, pc, elapsed, height) in [
+            (0,31,0,0), (5,36,10,1), (6,37,11,0), (7,63,11,0), (8,64,12,1), (9,65,13,2),
+            (23,66,31,1), (24,67,33,0), (25,68,34,1), (26,69,35,2), (27,70,36,3),
+        ] {
+            let s = &steps[head+offset];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
+                (render, 116, pc, start+elapsed, height));
+        }
+        let cut = |i: usize| steps[i].cut.as_ref().unwrap().stack.as_slice();
+        let test = cut(head+5)[0];
+        assert_eq!((test.value, test.origin.is_some()), (1, true));
+        let close = cut(tail+2);
+        assert_eq!(close[0], args[2]);
+        assert_eq!(vm.bytes(close[1].value).unwrap(), b"}");
+        check_output_line_trace(fs, steps, tail+2, 66);
+        assert_eq!(cut(tail+16), [literal(0)]);
+        assert_eq!(cut(call), args);
+        // The save has succeeded inside the call. The caller has not yet resumed.
+        assert!(steps[call].after.is_none());
+        for (pc, ticks, height) in [(0, entry, 0), (10, save, 2), (11, save+3, 0)] {
+            let s = &steps[call+1+pc];
+            assert_eq!((s.id, s.frame_start, s.frame, s.ticks, s.stack_len),
+                (publish, call+1, ReplayFrame { pc, depth: 3, base: 0 }, ticks, height));
+        }
+        let request = call+11;
+        assert_eq!(fs[publish].code[10].kind, Kind::Op(24));
+        let after = steps[request].after.unwrap();
+        assert_eq!((after.next, after.end, after.ticks), (Some(11), request+1, save+3));
+        assert!(steps[request+1].after.is_none() && steps.len() == request+2);
+        eprintln!("head={head} tail={tail} close={close:?} call={call} args={args:?} entry={entry} request={request} ticks={save}");
+    }
+
     #[test]
     fn ordinary_main_saves_rust_before_publish_returns() {
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
@@ -9160,17 +9210,28 @@ mod call_regressions {
             assert_eq!(vm.bytes(ext.value).unwrap(), b".rs");
             assert_eq!(vm.bytes(data.value).unwrap(), expected.as_bytes());
             assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
-            [stem, ext, data, literal(vm.heap.buffers().len() as u64)]
+            eprintln!("ticks={} args={args:?} content={} {err}", vm.stats.ticks, expected.len());
+            (vm.stats.instructions as usize-1, [stem, ext, data, literal(vm.heap.buffers().len() as u64)])
         };
         let inputs = before(&fs, COMPILER);
         assert_eq!(before(&bad, &reversed), inputs);
-        let [stem, ext, data, name] = inputs;
+        let (call, [stem, ext, data, name]) = inputs;
         for (extra, pc, depth, wrong) in [
             (0, 10, 2, false), (1, 10, 2, false), (2, 10, 1, false),
             (4, 10, 0, true), (3, 11, 0, false), (8, 14, 0, false),
         ] {
             let (program, code) = if wrong { (&bad, reversed.as_str()) } else { (&fs, COMPILER) };
-            let (vm, stack, err) = ordinary_render(interpreter(program, save+extra), code, PAIR_SOURCE);
+            let mut input = interpreter(program, save+extra);
+            if extra == 3 {
+                input.stats.selector = Some(SelectorTrace {
+                    parent: render, parent_frame_start: 116, cuts: [36, 65, 66, 70], steps: Vec::new(),
+                });
+            }
+            let (vm, stack, err) = ordinary_render(input, code, PAIR_SOURCE);
+            if extra == 3 {
+                ordinary_tail_through_first_save(&vm, call, &[stem, ext, data], entry, save);
+            }
+            assert_eq!(vm.stats.instructions as usize-1, call+1+pc);
             let why = if wrong { "unexpected self output name" } else { "tick limit exceeded" };
             assert_eq!(err, format!("fn {publish}, source byte {}: {why}", program[publish].code[pc].pos));
             let left = usize::from(wrong);
