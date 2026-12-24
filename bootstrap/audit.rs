@@ -163,11 +163,11 @@ fn clock_call(program:&[source::Function],parent:usize,clock:usize)
 
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary 1ec9d2f4e5046dac27f6f3de7fc3d8a8c315e8b47980474a42cc6b913d698167 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价、试减图、操作数读取与诊断检查器，返回首项协议错误。
+// verus-boundary efef56bcecfb854c0167ffeee347c287fafeccb0753e3802439eb54424cbcd65 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价与行预算、试减图、操作数读取与诊断检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     use omega64lang_core::front_guard::{
         check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows, check_render_runtime,
-        check_selector_prices,
+        check_selector_prices, SelectorPriceFault,
     };
     let program = source::parse(input)?;
     let names = program.iter()
@@ -196,8 +196,11 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     let clock = id("clock_board")?;
     let (head,call,end) = clock_call(&program,parent,clock)
         .map_err(|e| format!("compiler source: {e}"))?;
-    if !check_selector_prices(&program,parent,id("node_fields")?,head,call,end) {
-        return Err("compiler source: unpriced tick selector or invalid field loop".into());
+    if let Err(fault) = check_selector_prices(&program,parent,id("node_fields")?,head,call,end) {
+        return Err(match fault {
+            SelectorPriceFault::Unpriced => "compiler source: unpriced tick selector or invalid field loop",
+            SelectorPriceFault::OverBudget => "compiler source: tick selector exceeds row budget",
+        }.into());
     }
     if !check_clock_graph(&program,clock,id("not")?,id("append_word")?,id("clock_trials")?,
         id("guard_set")?,id("increments")?,id("sum_digits")?,id("div_board")?,

@@ -22003,6 +22003,18 @@ pub fn check_clock_row(rest:u64) -> bool {
         <= crate::business_bounds::FUEL_PER_ROW as u128
 }
 
+/// Return the charged remainder only if the two spans and the caller's
+/// additional work leave room for dispatch and the covered child.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() == selector_fits(before,after,outside),
+        out.is_some() ==> out.unwrap() == before+after+outside,
+))]
+pub fn clock_row_rest(before:u64,after:u64,outside:u64) -> Option<u64> {
+    let total = before as u128 + after as u128 + outside as u128;
+    if total > u64::MAX as u128 || !check_clock_row(total as u64) { return None; }
+    Some(total as u64)
+}
+
 /// The tick arm must test the operation and read the resolved operands,
 /// preserving the four table handles, the row result and the nodes handle.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> clock_site(fs@,parent,clock,pc as int)))]
@@ -22390,15 +22402,26 @@ pub fn clock_selector_cost(fs:&[Function],parent:usize,fields:usize,head:usize,c
     Some((before,after))
 }
 
+pub enum SelectorPriceFault {
+    Unpriced,
+    OverBudget,
+}
+
 /// The seed preflight has no independent meter quotes. Derive candidates
 /// in declaration order, then check the selected calls against the final
-/// table using the same decision as the ordinary meter.
-#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> exists |fees:Seq<u64>,before:u64,after:u64|
-        #[trigger] selector_prices(fs@,parent,fields,head as int,call as int,end as int,fees,before,after),
+/// table. Zero outside work gives a necessary condition only. The full
+/// meter supplies its independent charge for parsing and rendering.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_ok() ==> exists |fees:Seq<u64>,before:u64,after:u64|
+        #[trigger] selector_prices(fs@,parent,fields,head as int,call as int,end as int,fees,before,after)
+        && selector_fits(before,after,0),
+        out == Err(SelectorPriceFault::OverBudget) ==> exists |fees:Seq<u64>,before:u64,after:u64|
+            #[trigger] selector_prices(fs@,parent,fields,head as int,call as int,end as int,fees,before,after)
+            && forall |outside:u64| !#[trigger] selector_fits(before,after,outside),
 ))]
-pub fn check_selector_prices(fs:&[Function],parent:usize,fields:usize,head:usize,call:usize,end:usize) -> bool {
-    if parent >= fs.len() || fields >= parent { return false; }
+pub fn check_selector_prices(fs:&[Function],parent:usize,fields:usize,head:usize,call:usize,end:usize)
+    -> Result<(),SelectorPriceFault> {
+    if parent >= fs.len() || fields >= parent { return Err(SelectorPriceFault::Unpriced); }
     let mut fees = Vec::new();
     let mut id = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -22414,13 +22437,19 @@ pub fn check_selector_prices(fs:&[Function],parent:usize,fields:usize,head:usize
         id += 1;
     }
     let Some((before,after)) = clock_selector_cost(fs,parent,fields,head,call,end,&fees)
-        else { return false; };
+        else { return Err(SelectorPriceFault::Unpriced); };
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(selector_prices(fs@,parent,fields,head as int,call as int,end as int,fees@,before,after));
     }
-    let _ = (before,after);
-    true
+    if clock_row_rest(before,after,0).is_none() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall |outside:u64| !#[trigger] selector_fits(before,after,outside) by {}
+        }
+        return Err(SelectorPriceFault::OverBudget);
+    }
+    Ok(())
 }
 
 /// Only the length check may leave the outer loop. Nested column
@@ -22506,6 +22535,11 @@ verus! {
 
 pub open spec fn clock_row_space(rest:u64) -> bool {
     rest + CLOCK_DISPATCH_FUEL + CLOCK_COVERED_FUEL <= crate::business_bounds::FUEL_PER_ROW
+}
+
+pub open spec fn selector_fits(before:u64,after:u64,outside:u64) -> bool {
+    let rest = outside+before+after;
+    rest <= u64::MAX && clock_row_space(rest as u64)
 }
 
 impl RowTrace {
@@ -23087,8 +23121,7 @@ impl SelectorVisit {
     }
 
     pub open spec fn fits(self,outside:u64) -> bool {
-        let rest = outside+self.before+self.after;
-        rest <= u64::MAX && clock_row_space(rest as u64)
+        selector_fits(self.before,self.after,outside)
     }
 
     spec fn guard(self,path:RowTrace) -> RowTrace {
