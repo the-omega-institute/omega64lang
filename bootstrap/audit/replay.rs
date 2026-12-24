@@ -3508,27 +3508,47 @@ mod call_regressions {
         x: u64,
         y: u64,
         remainders: &'static [u64],
-        first_ticks: usize,
+        first: (u64, usize),
         returns: &'static [u64],
     }
 
+    const NINE_ROUND_REPUNIT: (u64, u64) = ((1 << 34) - 1, (1 << 55) - 1);
+
     const SUBSET_SCAN_CASES: &[SubsetClockCase] = &[
         // The first pair stays at cf00. The second adds 100; 101 never appears.
-        SubsetClockCase { x: 61, y: 127, remainders: &[61, 5, 1, 0], first_ticks: 486,
+        SubsetClockCase { x: 61, y: 127, remainders: &[61, 5, 1, 0], first: (0xcf00, 486),
             returns: &[0xcf00, 0xdf00, 0xdf00, 0xdf00] },
         // Ordered from the start. The next pair uses clock_100, then exhausts the chain.
-        SubsetClockCase { x: 329, y: 155, remainders: &[19, 3, 1, 0], first_ticks: 486,
+        SubsetClockCase { x: 329, y: 155, remainders: &[19, 3, 1, 0], first: (0xcf00, 486),
             returns: &[0xef00, 0xef00, 0xef00, 0xef00] },
         // A delayed switch to clock_100, with a full mask before the terminal pair.
-        SubsetClockCase { x: 191, y: 6143, remainders: &[191, 31, 5, 1, 0], first_ticks: 572,
+        SubsetClockCase { x: 191, y: 6143, remainders: &[191, 31, 5, 1, 0], first: (0xcf00, 572),
             returns: &[0xcf00, 0xef00, 0xef00, 0xff00] },
         // Doubling the ordered case keeps the first mask, but the even divisor
         // lets the first child supply 100 and finish immediately.
-        SubsetClockCase { x: 658, y: 310, remainders: &[38, 6, 2, 0], first_ticks: 486,
+        SubsetClockCase { x: 658, y: 310, remainders: &[38, 6, 2, 0], first: (0xcf00, 486),
             returns: &[0xff00] },
         // A full-width initial divisor, still with both slots missing on the first return.
-        SubsetClockCase { x: 31, y: u64::MAX - 320, remainders: &[31, 5, 1, 0], first_ticks: 486,
+        SubsetClockCase { x: 31, y: u64::MAX - 320, remainders: &[31, 5, 1, 0], first: (0xcf00, 486),
             returns: &[0xcf00, 0xef00, 0xff00] },
+        // The least maximum operand for a proper 100 hit is 62.
+        SubsetClockCase { x: 14, y: 62, remainders: &[14, 6, 2, 0], first: (0x4f00, 479),
+            returns: &[0x5f00; 4] },
+        // The least maximum operand for a proper 111 hit is 69. The same
+        // child supplies 101 and the remaining children use clock_100.
+        SubsetClockCase { x: 69, y: 31, remainders: &[7, 3, 1, 0], first: (0x4f00, 479),
+            returns: &[0xef00; 4] },
+        // Doubling 69/31 adds 100 in the first child and stops the proper scan.
+        SubsetClockCase { x: 138, y: 62, remainders: &[14, 6, 2, 0], first: (0x4f00, 479),
+            returns: &[0xff00] },
+        SubsetClockCase { x: NINE_ROUND_REPUNIT.0, y: NINE_ROUND_REPUNIT.1,
+            remainders: &[17179869183, 2097151, 8191, 255, 31, 7, 3, 1, 0],
+            first: (0x4f00, 962), returns: &[0x4f00; 9] },
+        // The largest power-of-two scale that fits gives a 64-bit divisor.
+        // It preserves the nine final trials' mask but exposes proper 100.
+        SubsetClockCase { x: NINE_ROUND_REPUNIT.0 << 9, y: NINE_ROUND_REPUNIT.1 << 9,
+            remainders: &[8796093021696, 1073741312, 4193792, 130560, 15872, 3584, 1536, 512, 0],
+            first: (0x4f00, 962), returns: &[0x5f00; 9] },
     ];
 
     // For the #127 controls, pin the subtraction mask over all original pairs.
@@ -3540,7 +3560,6 @@ mod call_regressions {
         (8191,2097151,7,Some(0x4f00)),((1<<34)-1,2097151,7,Some(0x4f00)),
         (2097151,(1<<34)-1,8,Some(0x4f00)),((1<<55)-1,(1<<34)-1,8,Some(0x4f00)),
         ((1<<39)-1,u64::MAX,8,Some(0x4f00)),
-        ((1<<34)-1,(1<<55)-1,9,Some(0x4f00)),
     ];
 
     // Original #128 overestimates and adjacent round counts, plus both
@@ -3675,10 +3694,18 @@ mod call_regressions {
                 let (_,flags,cost)=scalar_final(a,b,count<4);
                 if let Some(case)=subset_case {
                     let r=a%b;
-                    assert_eq!(flags&0x3000,0,"{x}/{y}: final trial at {a}/{b}");
+                    let absent=0xb000 & !case.first.0;
+                    assert_eq!(flags&absent,0,"{x}/{y}: final trial at {a}/{b}");
                     assert_eq!(r,case.remainders[first_visits-1],"{x}/{y}");
                     assert_eq!(r&b,r,"{x}/{y}: remainder subset at {a}/{b}");
                     assert_eq!(b.trailing_zeros(),y.trailing_zeros(),"{x}/{y} at {a}/{b}");
+                    if case.first.0==0x4f00 && r!=0 {
+                        assert!(r < 1u64 << (b-r).trailing_zeros(),"{x}/{y} at {a}/{b}");
+                        if first_visits>1 {
+                            let width=|w:u64| u64::BITS-w.leading_zeros()-y.trailing_zeros();
+                            assert!(width(a)>=width(b)+width(r),"{x}/{y} at {a}/{b}");
+                        }
+                    }
                 }
                 sel|=flags;
                 ticks+=cost;
@@ -3693,7 +3720,7 @@ mod call_regressions {
                 assert_eq!((sel,ticks,b),(case.first.0,case.first.1,0),"{x}/{y} first scan");
             }
             if let Some(case)=subset_case {
-                assert_eq!((sel,ticks,b),(0xcf00,case.first_ticks,0),"{x}/{y} first scan");
+                assert_eq!((sel,ticks,b),(case.first.0,case.first.1,0),"{x}/{y} first scan");
             }
             if let Some(mask)=original_mask {
                 let first=if mask & DOUBLE_ABSENCE_SLOTS==0 {0x4f00} else {0x6f00};
@@ -3974,19 +4001,22 @@ mod call_regressions {
                         let (r,mask)=restoring_pair(u,v);
                         assert_eq!((r,seed|mask),(case.remainders[visits-1],sel),"{x}/{y} at {u}/{v}");
                         assert_eq!(Some(&sel),case.returns.get(visits-1),"{x}/{y} at {u}/{v}");
-                        let shifts=(v.leading_zeros() as usize)
-                            .saturating_sub(u.leading_zeros() as usize+1);
-                        if sel&0x2000==0 {
-                            assert!(body<=248+58*shifts,"{u}/{v}: {body}");
-                            assert_eq!(grouped_visits(fs,hard,&sub.stats),[0;3],"{u}/{v}");
-                        }
-                        if seed==0xef00 {
-                            assert!(body<=zero_body(u,v)+40*shifts,"{u}/{v}: {body}");
-                            assert_eq!(grouped_visits(fs,hard,&sub.stats),[0;3],"{u}/{v}");
+                        if case.first.0==0xcf00 {
+                            let shifts=(v.leading_zeros() as usize)
+                                .saturating_sub(u.leading_zeros() as usize+1);
+                            if sel&0x2000==0 {
+                                assert!(body<=248+58*shifts,"{u}/{v}: {body}");
+                                assert_eq!(grouped_visits(fs,hard,&sub.stats),[0;3],"{u}/{v}");
+                            }
+                            if seed==0xef00 {
+                                assert!(body<=zero_body(u,v)+40*shifts,"{u}/{v}: {body}");
+                                assert_eq!(grouped_visits(fs,hard,&sub.stats),[0;3],"{u}/{v}");
+                            }
                         }
                         assert_eq!(loop_visits(&sub.stats,one,34)>0,
                             seed==0xef00 && v&v.wrapping_add(1)!=0,"{u}/{v}");
                     }
+                    if (x,y)==NINE_ROUND_REPUNIT { assert_eq!(body,93); }
                     if needs_100 {
                         let width=|word:u64| (u64::BITS-word.leading_zeros()) as usize;
                         let (a_width,b_width)=(width(u),width(v));
@@ -4096,7 +4126,6 @@ mod call_regressions {
                             assert_eq!((remainder,mask & DOUBLE_ABSENCE_SLOTS),(255,0x1000));
                         }
                         if (x,y)==(7936,7681) { assert_eq!(body,[467,82][visits-1]); }
-                        if (x,y)==((1<<34)-1,(1<<55)-1) { assert_eq!(body,93); }
                     }
                     if let Some(case)=group_case {
                         let (mask,fee,groups)=case.children[visits-1];
@@ -4199,6 +4228,7 @@ mod call_regressions {
                     assert_eq!(visits,case.returns.len()+usize::from(v==0),"{x}/{y}");
                     assert_eq!(Some(&sel),case.returns.last(),"{x}/{y}");
                 }
+                if (x,y)==NINE_ROUND_REPUNIT { assert_eq!(ticks,2193); }
                 if let Some(mask)=original_mask {
                     let expected=if mask & DOUBLE_ABSENCE_SLOTS==0 {
                         (count as usize+1,0,mask)
@@ -4207,7 +4237,6 @@ mod call_regressions {
                     };
                     assert_eq!((visits,v,sel),expected,"{x}/{y} proper scan");
                     if (x,y)==(7936,7681) { assert_eq!(ticks,1294); }
-                    if (x,y)==((1<<34)-1,(1<<55)-1) { assert_eq!(ticks,2193); }
                 }
                 // Exclude the caller's 14 ticks. The body excludes the four arguments.
                 match (x,y) {
@@ -4732,7 +4761,7 @@ mod call_regressions {
                     assert_eq!(original_mask & DOUBLE_ABSENCE_SLOTS,DOUBLE_ABSENCE_SLOTS);
                     assert_eq!(bad_width,Some((7936,7681,255)));
                 }
-                if (x,y)==((1<<34)-1,(1<<55)-1) {
+                if (x,y)==NINE_ROUND_REPUNIT {
                     assert_eq!((group_limit,used),(14899,4167));
                 }
                 let (rate,tail)=width_credit_rates(y);

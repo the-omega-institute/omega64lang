@@ -37369,6 +37369,7 @@ proof fn zero_height(a:u64,b:u64,c:u64,ha:u64,hb:u64)
 proof fn subset_remainder(a:u64,b:u64)
     requires b > 0,!last_seen(a,b,12),!last_seen(a,b,13),
     ensures ((a%b) as u64) & b == (a%b) as u64,
+        crate::division_proof::trial_word(a,b,0) & (b ^ u64::MAX) == 0,
 {
     use crate::division_proof::{trial_word,trial_column};
     let n = trial_word(a,b,0);
@@ -37850,6 +37851,152 @@ pub open spec fn clock_terminal_bound(x:u64,y:u64,m:u64) -> int {
     group_fixed(x,y,m)+group_visits(y,m as int)
 }
 
+// A final trial missing all three hard columns has no one outside
+// the divisor, and no one in common with the difference. Thus a
+// positive remainder is an entire low part of b, not just a subset.
+spec fn low_part(a:u64,b:u64) -> bool {
+    0 < b < a && first_one(a.wrapping_sub(b)) > b
+}
+
+proof fn blank_remainder(a:u64,b:u64)
+    requires b > 0,0 < a%b,!last_seen(a,b,12),!last_seen(a,b,13),!last_seen(a,b,15),
+    ensures low_part(b,(a%b) as u64),
+{
+    use crate::division_proof::{trial_word,trial_column};
+    let n = trial_word(a,b,0);
+    subset_remainder(a,b);
+    let w = n & n.wrapping_sub(b);
+    if w != 0 {
+        assert(1u64 == 1u64 & 0u64.wrapping_sub(1)) by(bit_vector);
+        let j = slots_power_find(w,1);
+        assert(trial_column(n,b,j) == 15) by(bit_vector)
+            requires n & (b ^ u64::MAX) == 0,w == n & n.wrapping_sub(b),j < 64,(w >> j) & 1 != 0;
+        assert(trial_seen(a,b,0,15));
+    }
+    clock_final_exact(0,a,b,false,12);
+    let c = (a%b) as u64;
+    assert(first_one(b.wrapping_sub(c)) > c) by(bit_vector)
+        requires c > 0,c == (if n < b {n} else {n.wrapping_sub(b)}),
+            n & (b ^ u64::MAX) == 0,n & n.wrapping_sub(b) == 0;
+}
+
+// Count factors of two without assuming the original divisor odd.
+proof fn blank_product(q:u64,b:u64,p:u64)
+    requires q > 0,b > 0,p == q*b,
+    ensures first_one(p) == first_one(q)*first_one(b),
+    decreases q as int+b,
+{
+    if q & 1 == 1 && b & 1 == 1 {
+        assert(q.wrapping_mul(b) == p);
+        assert(first_one(p) == 1 && first_one(q) == 1 && first_one(b) == 1)
+            by(bit_vector) requires q.wrapping_mul(b) == p,q & 1 == 1,b & 1 == 1;
+    } else {
+        let (x,y) = if q & 1 == 1 {(b,q)} else {(q,b)};
+        assert(x & 1 == 0) by(bit_vector) requires !(q & 1 == 1 && b & 1 == 1),
+            x == (if q & 1 == 1 {b} else {q});
+        let h = x >> 1;
+        assert(x == 2*(h as u128) && first_one(x) == 2*(first_one(h) as u128))
+            by(bit_vector) requires x & 1 == 0,h == x >> 1;
+        assert(q*b == b*q) by(nonlinear_arith);
+        assert(0 < h*y <= u64::MAX && p == 2*(h*y)) by(nonlinear_arith)
+            requires p == x*y,x == 2*h,x > 0,y > 0;
+        let r = (h*y) as u64;
+        blank_product(h,y,r);
+        assert(first_one(p) == 2*(first_one(r) as u128)) by(bit_vector)
+            requires p == 2*(r as u128);
+        assert(first_one(p) == first_one(x)*first_one(y)) by(nonlinear_arith)
+            requires first_one(p) == 2*first_one(r),first_one(r) == first_one(h)*first_one(y),
+                first_one(x) == 2*first_one(h);
+        assert(first_one(b)*first_one(q) == first_one(q)*first_one(b)) by(nonlinear_arith);
+    }
+}
+
+// Consecutive low parts force q times the common low bit above c.
+// The minimum dividend, measured in units of that bit, follows the
+// same width recurrence as double_shape, with 2^width - 1 as value.
+spec fn blank_min(n:int) -> int
+    decreases n,
+{
+    if n <= 0 {1} else if n == 1 {3}
+    else {(blank_min(n-2)+1)*blank_min(n-1)+blank_min(n-2)}
+}
+
+proof fn blank_step(a:u64,b:u64,c:u64,t:u64,n:int)
+    requires low_part(a,b),low_part(b,c),c == a%b,t == first_one(b),t > 0,
+        2 <= n <= 9,blank_min(n-1) > 0,blank_min(n-2) > 0,
+        b >= blank_min(n-1)*t,c >= blank_min(n-2)*t,
+    ensures a >= blank_min(n)*t,
+{
+    let q = (a/b) as u64;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a as int,b as int);
+    vstd::arithmetic::div_mod::lemma_div_pos_is_pos(a as int,b as int);
+    let h = a as int/b as int;
+    assert(0 < h <= a) by(nonlinear_arith)
+        requires h >= 0,a as int == b*h+c,0 < c < b < a;
+    let p = a.wrapping_sub(c);
+    assert(p == a-c);
+    assert(p == q*b) by(nonlinear_arith) requires p == a-c,q == h,a as int == b*h+c;
+    blank_product(q,b,p);
+    assert(first_one(p) > c && first_one(q) <= q) by(bit_vector)
+        requires first_one(a.wrapping_sub(b)) > b,first_one(b.wrapping_sub(c)) > c,
+            p == a.wrapping_sub(c),0 < c < b < a;
+    let u = blank_min(n-1);
+    let v = blank_min(n-2);
+    assert(q > v) by(nonlinear_arith)
+        requires first_one(q)*t > c,first_one(q) <= q,c >= v*t,t > 0;
+    assert(a >= ((v+1)*u+v)*t) by(nonlinear_arith)
+        requires q >= v+1,b >= u*t,c >= v*t,a == q*b+c,t > 0,u > 0,v > 0;
+}
+
+proof fn blank_suffix(a:u64,b:u64)
+    requires low_part(a,b),!last_seen(a,b,12),!last_seen(a,b,13),!last_seen(a,b,15),
+    ensures ({
+        let n = crate::native_k5::divisions(a,b);
+        let t = first_one(a);
+        &&& 1 <= n <= 8
+        &&& blank_min(n) > 0 && blank_min(n-1) > 0
+        &&& a >= blank_min(n)*t && b >= blank_min(n-1)*t
+    }),
+    decreases b,
+{
+    let c = (a%b) as u64;
+    let t = first_one(b);
+    assert(first_one(a) == t && 0 < t <= b && (a as u128) >= 3*(t as u128))
+        by(bit_vector) requires 0 < b < a,first_one(a.wrapping_sub(b)) > b,t == first_one(b);
+    let n = crate::native_k5::divisions(a,b);
+    if c > 0 {
+        blank_remainder(a,b);
+        blank_suffix(b,c);
+        blank_step(a,b,c,t,n);
+        if n == 9 {
+            assert(blank_min(9) > u64::MAX) by(compute_only);
+            assert(blank_min(9)*t > u64::MAX) by(nonlinear_arith)
+                requires blank_min(9) > u64::MAX,t >= 1;
+        }
+        let u = blank_min(n-1);
+        let v = blank_min(n-2);
+        assert((v+1)*u+v > 0) by(nonlinear_arith) requires v > 0,u > 0;
+    } else {
+        assert(crate::native_k5::divisions(b,0) == 0);
+        assert(blank_min(1) == 3 && blank_min(0) == 1) by(compute_only);
+    }
+}
+
+proof fn blank_limit(x:u64,y:u64,m:u64)
+    requires 4 <= m < 19,m == crate::native_k5::divisions(x,y),
+        last_trials(x,y,trial_start_mask(x,y,m),false).0 == 20224,
+    ensures m <= 9,
+{
+    let c = (x%y) as u64;
+    if c == 0 {assert(crate::native_k5::divisions(y,0) == 0);}
+    last_trials_sound(x,y,trial_start_mask(x,y,m),false,12);
+    last_trials_sound(x,y,trial_start_mask(x,y,m),false,13);
+    last_trials_sound(x,y,trial_start_mask(x,y,m),false,15);
+    assert(!slot_set(20224,12) && !slot_set(20224,13) && !slot_set(20224,15)) by(compute_only);
+    blank_remainder(x,y);
+    blank_suffix(y,c);
+}
+
 // The first scan alone cannot justify pruning: a proper prefix may
 // still supply either column, including on the last call.
 pub open spec fn double_absent(a:u64,b:u64) -> bool {
@@ -37955,6 +38102,7 @@ pub open spec fn clock_row_covered(x:u64,y:u64,m:u64) -> bool {
     ||| first_sweep_needs_100(x,y,m)
     ||| first_sweep_needs_both(x,y,m)
     ||| first_sweep_needs_100_101(x,y,m)
+    ||| 4 <= m < 19 && last_trials(x,y,trial_start_mask(x,y,m),false).0 == 20224
 }
 
 #[verifier::spinoff_prover]
@@ -37974,6 +38122,9 @@ proof fn clock_row_price(x:u64,y:u64,m:u64,before:usize,after:usize)
     ensures before <= after+CLOCK_COVERED_FUEL,
 {
     if 19 <= m < 22 { preset_outcomes(x,y,24320); }
+    if 4 <= m < 19 && last_trials(x,y,trial_start_mask(x,y,m),false).0 == 20224 {
+        blank_limit(x,y,m);
+    }
     if 4 <= m < 22 && (m <= 9 || y <= 16384 || y <= 1073741824 && m <= 14) {
         assert(clock_terminal_bound(x,y,m) <= CLOCK_COVERED_FUEL);
     }
