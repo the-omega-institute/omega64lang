@@ -2,28 +2,19 @@
 //! premise here. Each step ranges over every outcome that the contracts of
 //! the replay operations allow, faults included.
 use super::*;
-use crate::control::{local_slots, local_stack, local_status, replay_control_outcome, ReplayFrame};
-use crate::procedure::{committed, decoded, remaining, numeric_instruction, operands};
-use crate::procedure::{BufferFault, DataFault, NumericStatus};
+use crate::control::{local_stack, local_status, ReplayFrame};
+use crate::procedure::{recorded_dispatch, remaining, operands, REPLAY_MODE};
 use crate::scalar_closure::{ReplaySegment, SealFault};
 use crate::scalar_closure::expansion::{self, sound, sourced, supplied, Expansion, Receipt};
 
 verus! {
-/// Everything one instruction of a frame can read or change.
-pub struct LineState {
-    pub vm: ReplayState,
-    pub slots: Seq<ReplayWord>,
-    pub heap: ReplayHeap,
-    pub seg: ReplaySegment,
-}
-
 pub enum Answer { Moved, Returned, Stopped }
 
 /// The host leaves the function on a return and reports any other result
 /// except a move. It also stops when the frame outgrows its value limit.
-spec fn answer(r: Result<ReplayProgress<ReplayWord>, SealFault>, b: ReplayState) -> Answer {
-    match r {
-        Ok(ReplayProgress::Moved) => if b.stack.len() - b.frame.base <= VALUE_LIMIT {
+spec fn answer(r: DispatchStatus, b: ReplayState) -> Answer {
+    match r.0 {
+        Ok(ReplayProgress::Moved) => if 0 <= b.stack.len() - b.frame.base <= VALUE_LIMIT {
             Answer::Moved
         } else { Answer::Stopped },
         Ok(ReplayProgress::Returned) => Answer::Returned,
@@ -36,98 +27,48 @@ spec fn kept(prev: &ReplaySegment, next: &ReplaySegment) -> bool {
     forall |w: ReplayWord| #[trigger] sourced(prev, w) ==> sourced(next, w)
 }
 
-/// Contract of ReplaySegment::expand.
-spec fn recorded(prev: &ReplaySegment, next: &ReplaySegment, e: Expansion, r: Receipt) -> bool {
-    &&& next.shaped() && expansion::transition(prev, next, e, r)
-    &&& sound(prev) && supplied(prev, e) ==> sound(next)
-    &&& kept(prev, next)
+/// A control instruction changes the frame, the stack, the fuel and, for
+/// a condition, the K5 segment.
+spec fn controlled(kind: Kind, len: usize, a: DataBoundary, b: DataBoundary, r: DispatchStatus) -> bool {
+    &&& b.heap == a.heap && b.slots == a.slots && b.files == a.files && b.segment.shaped()
+    &&& recorded_dispatch(a.vm.stack, a.vm.frame, len, a.vm.fuel, kind,
+        b.vm.stack, b.vm.frame, b.vm.fuel, &a.segment, &b.segment, r)
 }
 
-/// Contract of dispatch when a branch word goes to the K5 segment first.
-spec fn settled(fs: Seq<Function>, id: usize, seg: &ReplaySegment, ready: ReplayState,
-    b: LineState, out: Answer) -> bool {
-    let code = fs[id as int].code@;
-    let kind = code[ready.frame.pc as int].kind;
-    let raw = replay_control_outcome(ready.stack, ready.frame, code.len() as usize,
-        ready.fuel, decoded(kind));
-    exists |r: Result<ReplayProgress<ReplayWord>, SealFault>| {
-        &&& #[trigger] step_result(fs, id as int, ready, b.vm, r)
-        &&& out == answer(r, b.vm)
-        &&& match raw {
-            ReplayProgress::Condition { word, .. } => exists |w: Receipt|
-                #[trigger] recorded(seg, &b.seg, Expansion::Condition(word), w)
-                    && r.is_err() == w.is_err(),
-            _ => b.seg == *seg,
-        }
-    }
-}
-
-/// Contract of buffer_step.
-spec fn buffered(kind: Kind, bytes: Seq<u8>, h: &ReplayHeap, next: &ReplayHeap,
-    a: ReplayState, ready: ReplayState, r: Result<(), DataFault<BufferFault>>) -> bool {
-    &&& ready.frame == a.frame && next.valid()
-    &&& buffer_transition(kind, bytes, h, next, a.frame.base, a.stack, ready.stack,
-        a.fuel, ready.fuel, r)
-}
-
-/// Contract of numeric_step.
-spec fn computed(n: usize, prev: &ReplaySegment, next: &ReplaySegment,
-    a: ReplayState, ready: ReplayState, r: NumericStatus) -> bool {
-    &&& ready.frame == a.frame && next.shaped()
-    &&& numeric_instruction(n, prev, next, a.frame.base, a.stack, ready.stack, a.fuel, ready.fuel, r)
-    &&& sound(prev) && a.stack.len() >= 2 && supplied(prev, operands(n, a.stack)) ==> sound(next)
-    &&& kept(prev, next)
-    &&& r.0.is_ok() ==> {
-        &&& expansion::answer(operands(n, a.stack), ready.stack.last().value)
-        &&& sourced(next, ready.stack.last())
-    }
-}
-
-/// One round of the host loop, from the depth check to the next pc. An
-/// instruction outside this function's code may do anything.
-spec fn step(fs: Seq<Function>, id: usize, bytes: Seq<u8>, a: LineState, b: LineState,
+/// One round of the host loop, from the depth check to the next pc. The
+/// two branches are the postconditions of advance_operation and dispatch.
+/// An instruction outside this function's code may do anything.
+spec fn step(fs: Seq<Function>, id: usize, bytes: Seq<u8>, a: DataBoundary, b: DataBoundary,
     out: Answer) -> bool {
     let code = fs[id as int].code@;
     let f = a.vm.frame;
+    let len = code.len() as usize;
     if f.pc >= code.len() || f.base > a.vm.stack.len()
         || a.vm.stack.len() - f.base != code[f.pc as int].depth {
         out == Answer::Stopped
     } else {
-        match code[f.pc as int].kind {
-            Kind::Local(op) => {
-                let r = local_status(op, a.slots.len(), f.base, a.vm.stack.len(), a.vm.fuel);
-                let ready = ReplayState { frame: f, stack: local_stack(op, a.vm.stack, a.slots),
-                    fuel: (a.vm.fuel - 1) as usize };
-                if r.is_err() { out == Answer::Stopped } else {
-                    &&& b.heap == a.heap && b.slots == local_slots(op, a.vm.stack, a.slots)
-                    &&& settled(fs, id, &a.seg, ready, b, out)
-                }
-            },
-            Kind::Op(n) if n <= 11 => exists |mid: ReplaySegment, ready: ReplayState, r: NumericStatus| {
-                &&& #[trigger] computed(n, &a.seg, &mid, a.vm, ready, r)
-                &&& if r.0.is_err() { out == Answer::Stopped } else {
-                    b.heap == a.heap && b.slots == a.slots && settled(fs, id, &mid, ready, b, out)
-                }
-            },
-            Kind::Op(13 | 14) => exists |ready: ReplayState, r: Result<(), DataFault<BufferFault>>| {
-                &&& #[trigger] buffered(code[f.pc as int].kind, bytes, &a.heap, &b.heap, a.vm, ready, r)
-                &&& if r.is_err() { out == Answer::Stopped } else {
-                    b.slots == a.slots && settled(fs, id, &a.seg, ready, b, out)
-                }
-            },
-            Kind::Op(_) | Kind::Text { .. } | Kind::Call(_) => true,
-            _ => b.heap == a.heap && b.slots == a.slots && settled(fs, id, &a.seg, a.vm, b, out),
+        let kind = code[f.pc as int].kind;
+        match kind {
+            Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) =>
+                exists |op: Operation, r: Option<DispatchStatus>| {
+                    &&& a.applied(kind, REPLAY_MODE, bytes, b, op)
+                    &&& #[trigger] a.control(kind, len, b, op, r)
+                    &&& out == match r { Some(s) => answer(s, b.vm), None => Answer::Stopped }
+                },
+            Kind::Call(_) => true,
+            _ => exists |r: DispatchStatus| #[trigger] controlled(kind, len, a, b, r)
+                && out == answer(r, b.vm),
         }
     }
 }
 
 /// Every run from this state returns within n more rounds, whichever
 /// allowed outcome each instruction takes. A single stop refutes it.
-spec fn finishes(fs: Seq<Function>, id: usize, bytes: Seq<u8>, a: LineState, n: nat,
-    goal: spec_fn(LineState) -> bool) -> bool
+spec fn finishes(fs: Seq<Function>, id: usize, bytes: Seq<u8>, a: DataBoundary, n: nat,
+    goal: spec_fn(DataBoundary) -> bool) -> bool
     decreases n,
 {
-    forall |b: LineState, out: Answer| #[trigger] step(fs, id, bytes, a, b, out) ==> match out {
+    forall |b: DataBoundary, out: Answer| #[trigger] step(fs, id, bytes, a, b, out) ==> match out {
         Answer::Returned => goal(b),
         Answer::Moved => n > 0 && finishes(fs, id, bytes, b, (n-1) as nat, goal),
         Answer::Stopped => false,
@@ -213,7 +154,7 @@ impl LineInput {
         &&& 0 <= self.spare
     }
 
-    spec fn on_path(self, fs: Seq<Function>, line: usize, a: LineState) -> bool {
+    spec fn on_path(self, fs: Seq<Function>, line: usize, a: DataBoundary) -> bool {
         let f = a.vm.frame;
         let i = a.slots[1].value;
         let n = self.outer.len() as int;
@@ -225,22 +166,22 @@ impl LineInput {
         &&& line_limit(self.s, i as int) == line_limit(self.s, self.start)
         &&& shape(self.s, self.src.value, i, f.pc, n, a.vm.stack)
         &&& a.vm.fuel == self.spare + left(self.s, f.pc as int, i as int)
-        &&& a.seg.shaped() && sound(&a.seg) && a.seg.number() + a.vm.fuel <= usize::MAX
-        &&& sourced(&a.seg, a.slots[0]) && sourced(&a.seg, a.slots[1])
-        &&& kept(&self.seg, &a.seg)
-        &&& forall |j: int| n <= j < a.vm.stack.len() ==> #[trigger] sourced(&a.seg, a.vm.stack[j])
+        &&& a.segment.shaped() && sound(&a.segment) && a.segment.number() + a.vm.fuel <= usize::MAX
+        &&& sourced(&a.segment, a.slots[0]) && sourced(&a.segment, a.slots[1])
+        &&& kept(&self.seg, &a.segment)
+        &&& forall |j: int| n <= j < a.vm.stack.len() ==> #[trigger] sourced(&a.segment, a.vm.stack[j])
     }
 
     /// The caller finds its own words, one new word and the exact change.
-    spec fn done(self, b: LineState) -> bool {
+    spec fn done(self, b: DataBoundary) -> bool {
         let n = self.outer.len() as int;
         &&& b.heap == self.heap && b.vm.fuel == self.spare
         &&& b.vm.frame.base == n && b.vm.frame.depth == self.depth
         &&& b.vm.stack.len() == n+1 && b.vm.stack.take(n) == self.outer
         &&& b.vm.stack[n].value == line_limit(self.s, self.start)
-        &&& b.seg.shaped() && sound(&b.seg) && b.seg.number() + b.vm.fuel <= usize::MAX
-        &&& sourced(&b.seg, b.vm.stack[n])
-        &&& kept(&self.seg, &b.seg)
+        &&& b.segment.shaped() && sound(&b.segment) && b.segment.number() + b.vm.fuel <= usize::MAX
+        &&& sourced(&b.segment, b.vm.stack[n])
+        &&& kept(&self.seg, &b.segment)
     }
 }
 
@@ -261,9 +202,10 @@ proof fn cost_bounds(s: Seq<u8>, i: int)
 /// A sound segment cannot be refused, and its number has room to grow
 /// because every expansion was paid for with at least one tick.
 proof fn accepted(prev: &ReplaySegment, next: &ReplaySegment, e: Expansion, r: Receipt)
-    requires prev.shaped(), sound(prev), prev.number() < usize::MAX,
-        expansion::defined(e), expansion::transition(prev, next, e, r),
+    requires prev.shaped(), next.shaped(), sound(prev), prev.number() < usize::MAX,
+        expansion::defined(e), supplied(prev, e), expansion::transition(prev, next, e, r),
     ensures r is Ok, r.unwrap().1 is Some, next.number() <= prev.number() + 1,
+        sound(next), kept(prev, next),
 {
     crate::audit_rules::k5_row_limit();
     match r {
@@ -283,73 +225,93 @@ proof fn accepted(prev: &ReplaySegment, next: &ReplaySegment, e: Expansion, r: R
         Ok((seal, Some(w))) => {
             let start = choose |start: ReplaySegment| #[trigger] expansion::ready(prev, &start,
                 expansion::cost(e), Ok(seal)) && start.shaped() && expansion::emitted(&start, next, e, w);
+            expansion::after_reserve(prev, &start, e, seal);
             assert(expansion::extends(&start, next, expansion::cost(e) as int));
+            assert forall |w: ReplayWord| #[trigger] sourced(prev, w) implies sourced(next, w) by {
+                assert(sourced(&start, w));
+                if w.origin.is_some() && w.origin.unwrap().0 == next.number() {
+                    let i = w.origin.unwrap().1 as int;
+                    assert(next.goals()[i] == start.goals()[i]);
+                }
+            }
         },
     }
 }
 
-/// After a data step has succeeded, the pc must move. The checked code
-/// supplies the target and depth, the sound segment accepts the branch.
-proof fn moves(fs: Seq<Function>, id: usize, a: ReplayState, seg: &ReplaySegment,
-    ready: ReplayState, b: LineState, out: Answer)
+/// After a data step has succeeded, the pc must move by one.
+proof fn shifts(fs: Seq<Function>, id: usize, a: DataBoundary, b: DataBoundary, op: Operation,
+    r: Option<DispatchStatus>)
     requires valid_program(fs, PRIMITIVES@), id < fs.len(), fs[id as int].code@.len() <= usize::MAX,
-        a.frame.base <= a.stack.len(), arrived(fs, PRIMITIVES@, id as int, point(a)),
-        crate::procedure::prepared(fs, PRIMITIVES@, id as int, a, ready),
-        settled(fs, id, seg, ready, b, out),
-        seg.shaped(), sound(seg),
+        a.vm.frame.base <= a.vm.stack.len(), arrived(fs, PRIMITIVES@, id as int, point(a.vm)),
+        op.completed(),
         ({
-            let kind = fs[id as int].code@[a.frame.pc as int].kind;
-            &&& decoded(kind) != crate::control::ReplayControl::Return
-            &&& kind is Loop ==> a.fuel > 0
-            &&& kind is If ==> a.fuel > 0 && a.stack.len() > a.frame.base
-                && sourced(seg, a.stack.last()) && seg.number() < usize::MAX
+            let kind = fs[id as int].code@[a.vm.frame.pc as int].kind;
+            &&& a.control(kind, fs[id as int].code@.len() as usize, b, op, r)
+            &&& crate::procedure::data_effect(kind, PRIMITIVES@, a.vm.frame.base,
+                a.vm.stack, a.vm.fuel, b.vm.stack, b.vm.fuel)
+        }),
+    ensures r is Some, answer(r.unwrap(), b.vm) == Answer::Moved,
+        arrived(fs, PRIMITIVES@, id as int, point(b.vm)),
+        b.vm.frame == (ReplayFrame { pc: b.vm.frame.pc, ..a.vm.frame }),
+        b.vm.frame.pc == a.vm.frame.pc + 1,
+        remaining(fs[id as int].code@, b.vm) < remaining(fs[id as int].code@, a.vm),
+{
+    let ready = ReplayState { frame: a.vm.frame, ..b.vm };
+    let s = r.unwrap().0;
+    assert(step_result(fs, id as int, ready, b.vm, s));
+    crate::procedure::data_transition(fs, PRIMITIVES@, id as int, a.vm, ready, b.vm, s);
+    crate::procedure::committed_progress::<SealFault>(fs, PRIMITIVES@, id as int, a.vm, ready, b.vm);
+    crate::procedure::arrived_height(fs, PRIMITIVES@, id as int, point(b.vm));
+}
+
+/// A control instruction other than a return must move. The checked code
+/// supplies the target and depth, the sound segment accepts the branch.
+proof fn moves(fs: Seq<Function>, id: usize, a: DataBoundary, b: DataBoundary, r: DispatchStatus)
+    requires valid_program(fs, PRIMITIVES@), id < fs.len(), fs[id as int].code@.len() <= usize::MAX,
+        a.vm.frame.base <= a.vm.stack.len(), arrived(fs, PRIMITIVES@, id as int, point(a.vm)),
+        a.segment.shaped(), sound(&a.segment),
+        ({
+            let kind = fs[id as int].code@[a.vm.frame.pc as int].kind;
+            &&& controlled(kind, fs[id as int].code@.len() as usize, a, b, r)
+            &&& kind is Loop || kind is If || kind is Else || kind is End || kind is Break
+            &&& kind is Loop ==> a.vm.fuel > 0
+            &&& kind is If ==> a.vm.fuel > 0 && a.vm.stack.len() > a.vm.frame.base
+                && sourced(&a.segment, a.vm.stack.last()) && a.segment.number() < usize::MAX
         }),
     ensures ({
-        let kind = fs[id as int].code@[a.frame.pc as int].kind;
+        let kind = fs[id as int].code@[a.vm.frame.pc as int].kind;
         let paid = if kind is Loop || kind is If { 1int } else { 0int };
-        let edge = crate::procedure::chosen(kind, ready.stack.len() > 0 && ready.stack.last().value != 0);
-        &&& out == Answer::Moved
+        let edge = crate::procedure::chosen(kind, a.vm.stack.len() > 0 && a.vm.stack.last().value != 0);
+        &&& answer(r, b.vm) == Answer::Moved
         &&& arrived(fs, PRIMITIVES@, id as int, point(b.vm))
-        &&& b.vm.frame.pc == crate::control::selected_pc(a.frame.pc, edge)
-        &&& b.vm.frame.base == a.frame.base && b.vm.frame.depth == a.frame.depth
-        &&& b.vm.fuel + paid == ready.fuel
-        &&& b.vm.stack == if kind is If { ready.stack.drop_last() } else { ready.stack }
-        &&& b.seg.shaped() && sound(&b.seg)
-        &&& b.seg.number() <= seg.number() + paid
-        &&& kept(seg, &b.seg)
-        &&& remaining(fs[id as int].code@, b.vm) < remaining(fs[id as int].code@, a)
+        &&& b.vm.frame.pc == crate::control::selected_pc(a.vm.frame.pc, edge)
+        &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+        &&& b.vm.fuel + paid == a.vm.fuel
+        &&& b.vm.stack == if kind is If { a.vm.stack.drop_last() } else { a.vm.stack }
+        &&& sound(&b.segment) && b.segment.number() <= a.segment.number() + paid
+        &&& kept(&a.segment, &b.segment)
+        &&& remaining(fs[id as int].code@, b.vm) < remaining(fs[id as int].code@, a.vm)
     }),
 {
-    let code = fs[id as int].code@;
-    let kind = code[a.frame.pc as int].kind;
-    let raw = replay_control_outcome(ready.stack, ready.frame, code.len() as usize,
-        ready.fuel, decoded(kind));
-    let r = choose |r: Result<ReplayProgress<ReplayWord>, SealFault>| {
-        &&& #[trigger] step_result(fs, id as int, ready, b.vm, r)
-        &&& out == answer(r, b.vm)
-        &&& match raw {
-            ReplayProgress::Condition { word, .. } => exists |w: Receipt|
-                #[trigger] recorded(seg, &b.seg, Expansion::Condition(word), w)
-                    && r.is_err() == w.is_err(),
-            _ => b.seg == *seg,
-        }
-    };
-    dispatch_step(fs, PRIMITIVES@, id as int, a, ready, b.vm, r);
+    let kind = fs[id as int].code@[a.vm.frame.pc as int].kind;
+    dispatch_step(fs, PRIMITIVES@, id as int, a.vm, a.vm, b.vm, r.0);
     if kind is If {
-        assert(raw is Condition);
-        let word = ready.stack.last();
-        let w = choose |w: Receipt| #[trigger] recorded(seg, &b.seg, Expansion::Condition(word), w)
-            && r.is_err() == w.is_err();
-        accepted(seg, &b.seg, Expansion::Condition(word), w);
+        let e = Expansion::Condition(a.vm.stack.last());
+        let w: Receipt = match r.0 {
+            Err(f) => Err(f),
+            Ok(_) => Ok((r.1.unwrap().0, Some(r.1.unwrap().1))),
+        };
+        assert(expansion::transition(&a.segment, &b.segment, e, w));
+        accepted(&a.segment, &b.segment, e, w);
     }
-    assert(r == Ok::<ReplayProgress<ReplayWord>, SealFault>(ReplayProgress::Moved));
-    assert(committed::<SealFault>(fs, PRIMITIVES@, id as int, a, ready, b.vm));
-    crate::procedure::committed_progress::<SealFault>(fs, PRIMITIVES@, id as int, a, ready, b.vm);
+    assert(r.0 == Ok::<ReplayProgress<ReplayWord>, SealFault>(ReplayProgress::Moved));
+    crate::procedure::committed_progress::<SealFault>(fs, PRIMITIVES@, id as int, a.vm, a.vm, b.vm);
+    crate::procedure::arrived_height(fs, PRIMITIVES@, id as int, point(b.vm));
 }
 
 impl LineInput {
-    proof fn local(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: LineState,
-        b: LineState, out: Answer)
+    proof fn local(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: DataBoundary,
+        b: DataBoundary, out: Answer)
         requires line_code(fs, line), self.valid(), self.on_path(fs, line, a),
             step(fs, line, bytes, a, b, out),
             fs[line as int].code@[a.vm.frame.pc as int].kind is Local,
@@ -362,23 +324,27 @@ impl LineInput {
         cost_bounds(self.s, i);
         if i < self.s.len() { cost_bounds(self.s, i+1); }
         let kind = fs[line as int].code@[a.vm.frame.pc as int].kind;
-        let op = match kind { Kind::Local(op) => op, _ => Local::Get(0) };
-        let ready = ReplayState { frame: a.vm.frame, stack: local_stack(op, x, a.slots),
-            fuel: (a.vm.fuel - 1) as usize };
-        assert(local_status(op, a.slots.len(), a.vm.frame.base, x.len(), a.vm.fuel).is_ok());
-        assert(crate::procedure::prepared(fs, PRIMITIVES@, line as int, a.vm, ready));
-        moves(fs, line, a.vm, &a.seg, ready, b, out);
+        let len = fs[line as int].code@.len() as usize;
+        let what = match kind { Kind::Local(op) => op, _ => Local::Get(0) };
+        let (op, r) = choose |op: Operation, r: Option<DispatchStatus>| {
+            &&& a.applied(kind, REPLAY_MODE, bytes, b, op)
+            &&& #[trigger] a.control(kind, len, b, op, r)
+            &&& out == match r { Some(s) => answer(s, b.vm), None => Answer::Stopped }
+        };
+        assert(local_status(what, a.slots.len(), a.vm.frame.base, x.len(), a.vm.fuel).is_ok());
+        assert(op is Intrinsic && op.completed());
+        assert(b.vm.stack == local_stack(what, x, a.slots));
+        shifts(fs, line, a, b, op, r);
         assert(ext_equal(b.vm.stack.take(n), x.take(n)));
-        assert(b.vm.frame.pc == a.vm.frame.pc + 1);
         assert forall |j: int| n <= j < b.vm.stack.len() implies
-            #[trigger] sourced(&b.seg, b.vm.stack[j]) by {
-            if j < x.len() { assert(sourced(&a.seg, x[j])); }
+            #[trigger] sourced(&b.segment, b.vm.stack[j]) by {
+            if j < x.len() { assert(sourced(&a.segment, x[j])); }
         }
-        if op is Set { assert(sourced(&a.seg, x[n])); }
+        if what is Set { assert(sourced(&a.segment, x[n])); }
     }
 
-    proof fn fetch(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: LineState,
-        b: LineState, out: Answer)
+    proof fn fetch(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: DataBoundary,
+        b: DataBoundary, out: Answer)
         requires line_code(fs, line), self.valid(), self.on_path(fs, line, a),
             step(fs, line, bytes, a, b, out),
             a.vm.frame.pc == 3 || a.vm.frame.pc == 10,
@@ -392,15 +358,17 @@ impl LineInput {
         cost_bounds(self.s, i);
         if i < self.s.len() { cost_bounds(self.s, i+1); }
         let kind = fs[line as int].code@[a.vm.frame.pc as int].kind;
+        let len = fs[line as int].code@.len() as usize;
         buffer_arity(kind);
-        let (ready, r) = choose |ready: ReplayState, r: Result<(), DataFault<BufferFault>>| {
-            &&& #[trigger] buffered(kind, bytes, &a.heap, &b.heap, a.vm, ready, r)
-            &&& if r.is_err() { out == Answer::Stopped } else {
-                b.slots == a.slots && settled(fs, line, &a.seg, ready, b, out)
-            }
+        let (op, r) = choose |op: Operation, r: Option<DispatchStatus>| {
+            &&& a.applied(kind, REPLAY_MODE, bytes, b, op)
+            &&& #[trigger] a.control(kind, len, b, op, r)
+            &&& out == match r { Some(s) => answer(s, b.vm), None => Answer::Stopped }
         };
+        let told = match op { Operation::Buffer(q) => q, _ => Ok(()) };
+        assert(op == Operation::Buffer(told));
         let v = choose |v| #[trigger] buffer_completion(kind, bytes, &a.heap, &b.heap,
-            x, ready.stack, a.vm.fuel, ready.fuel, v, r);
+            x, b.vm.stack, a.vm.fuel, b.vm.fuel, v, told);
         let take = if a.vm.frame.pc == 3 { 1int } else { 2int };
         let args = x.subrange(x.len() - take, x.len() as int);
         assert(args[0].value == self.src.value);
@@ -410,19 +378,18 @@ impl LineInput {
         }
         let word = if take == 1 { self.s.len() as u64 } else { self.s[i] as u64 };
         assert(b.heap == a.heap && v == returned(word));
-        assert(r.is_ok());
-        assert(ready.stack == x.take(x.len() - take).push(arg(word)));
-        assert(crate::procedure::prepared(fs, PRIMITIVES@, line as int, a.vm, ready));
-        moves(fs, line, a.vm, &a.seg, ready, b, out);
+        assert(op.completed());
+        assert(b.vm.stack == x.take(x.len() - take).push(arg(word)));
+        shifts(fs, line, a, b, op, r);
         assert(ext_equal(b.vm.stack.take(n), x.take(n)));
         assert forall |j: int| n <= j < b.vm.stack.len() implies
-            #[trigger] sourced(&b.seg, b.vm.stack[j]) by {
-            if j < x.len() - take { assert(sourced(&a.seg, x[j])); }
+            #[trigger] sourced(&b.segment, b.vm.stack[j]) by {
+            if j < x.len() - take { assert(sourced(&a.segment, x[j])); }
         }
     }
 
-    proof fn compute(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: LineState,
-        b: LineState, out: Answer)
+    proof fn compute(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: DataBoundary,
+        b: DataBoundary, out: Answer)
         requires line_code(fs, line), self.valid(), self.on_path(fs, line, a),
             step(fs, line, bytes, a, b, out),
             a.vm.frame.pc == 4 || a.vm.frame.pc == 12 || a.vm.frame.pc == 18,
@@ -434,31 +401,32 @@ impl LineInput {
         let x = a.vm.stack;
         cost_bounds(self.s, i);
         if i < self.s.len() { cost_bounds(self.s, i+1); }
-        let op = if a.vm.frame.pc == 18 { 0usize } else { 10usize };
-        crate::audit_rules::numeric_row(op);
-        assert(fs[line as int].code@[a.vm.frame.pc as int].kind == Kind::Op(op));
-        let (mid, ready, r) = choose |mid: ReplaySegment, ready: ReplayState, r: NumericStatus| {
-            &&& #[trigger] computed(op, &a.seg, &mid, a.vm, ready, r)
-            &&& if r.0.is_err() { out == Answer::Stopped } else {
-                b.heap == a.heap && b.slots == a.slots && settled(fs, line, &mid, ready, b, out)
-            }
+        let which = if a.vm.frame.pc == 18 { 0usize } else { 10usize };
+        crate::audit_rules::numeric_row(which);
+        let kind = fs[line as int].code@[a.vm.frame.pc as int].kind;
+        let len = fs[line as int].code@.len() as usize;
+        assert(kind == Kind::Op(which));
+        let (op, r) = choose |op: Operation, r: Option<DispatchStatus>| {
+            &&& a.applied(kind, REPLAY_MODE, bytes, b, op)
+            &&& #[trigger] a.control(kind, len, b, op, r)
+            &&& out == match r { Some(s) => answer(s, b.vm), None => Answer::Stopped }
         };
-        let e = operands(op, x);
-        assert(sourced(&a.seg, x[n]) && sourced(&a.seg, x[n+1]));
-        assert(supplied(&a.seg, e));
-        let w = choose |w: Receipt| #[trigger] crate::procedure::numeric_completion(op, &a.seg, &mid,
-            x, ready.stack, a.vm.fuel, ready.fuel, w, r);
-        accepted(&a.seg, &mid, e, w);
-        assert(r.0.is_ok());
+        let told = match op { Operation::Numeric(q) => q, _ => (Ok(()), None) };
+        assert(op == Operation::Numeric(told));
+        let e = operands(which, x);
+        assert(sourced(&a.segment, x[n]) && sourced(&a.segment, x[n+1]));
+        assert(supplied(&a.segment, e));
+        let w = choose |w: Receipt| #[trigger] crate::procedure::numeric_completion(which, &a.segment, &b.segment,
+            x, b.vm.stack, a.vm.fuel, b.vm.fuel, w, told);
+        accepted(&a.segment, &b.segment, e, w);
+        assert(op.completed());
         assert(ext_equal(x.take(x.len() - 2), x.take(n)));
-        assert(crate::procedure::prepared(fs, PRIMITIVES@, line as int, a.vm, ready));
-        moves(fs, line, a.vm, &mid, ready, b, out);
+        shifts(fs, line, a, b, op, r);
         assert(ext_equal(b.vm.stack.take(n), x.take(n)));
-        assert(b.vm.stack[n] == ready.stack.last());
     }
 
-    proof fn control(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: LineState,
-        b: LineState, out: Answer)
+    proof fn control(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: DataBoundary,
+        b: DataBoundary, out: Answer)
         requires line_code(fs, line), self.valid(), self.on_path(fs, line, a),
             step(fs, line, bytes, a, b, out),
             ({
@@ -474,14 +442,17 @@ impl LineInput {
         cost_bounds(self.s, i);
         if i < self.s.len() { cost_bounds(self.s, i+1); }
         let kind = fs[line as int].code@[a.vm.frame.pc as int].kind;
-        if kind is If { assert(sourced(&a.seg, x[n])); }
-        moves(fs, line, a.vm, &a.seg, a.vm, b, out);
+        let len = fs[line as int].code@.len() as usize;
+        if kind is If { assert(sourced(&a.segment, x[n])); }
+        let r = choose |r: DispatchStatus| #[trigger] controlled(kind, len, a, b, r)
+            && out == answer(r, b.vm);
+        moves(fs, line, a, b, r);
         assert(ext_equal(b.vm.stack.take(n), x.take(n)));
     }
 
     /// No allowed outcome of a reachable instruction is a fault.
-    proof fn advance(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: LineState,
-        b: LineState, out: Answer)
+    proof fn advance(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: DataBoundary,
+        b: DataBoundary, out: Answer)
         requires line_code(fs, line), self.valid(), self.on_path(fs, line, a),
             step(fs, line, bytes, a, b, out), a.vm.frame.pc != 22,
         ensures out == Answer::Moved, self.on_path(fs, line, b),
@@ -495,8 +466,8 @@ impl LineInput {
         }
     }
 
-    proof fn leave(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: LineState,
-        b: LineState, out: Answer)
+    proof fn leave(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: DataBoundary,
+        b: DataBoundary, out: Answer)
         requires line_code(fs, line), self.valid(), self.on_path(fs, line, a),
             step(fs, line, bytes, a, b, out), a.vm.frame.pc == 22,
         ensures out == Answer::Returned, self.done(b),
@@ -504,19 +475,19 @@ impl LineInput {
         let i = a.slots[1].value as int;
         let n = self.outer.len() as int;
         cost_bounds(self.s, i);
-        assert(sourced(&a.seg, a.vm.stack[n]));
+        assert(sourced(&a.segment, a.vm.stack[n]));
         assert(b.vm.stack[n] == a.vm.stack[n]);
     }
 
-    spec fn goal(self) -> spec_fn(LineState) -> bool { |b: LineState| self.done(b) }
+    spec fn goal(self) -> spec_fn(DataBoundary) -> bool { |b: DataBoundary| self.done(b) }
 
-    proof fn run(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: LineState, n: nat)
+    proof fn run(self, fs: Seq<Function>, line: usize, bytes: Seq<u8>, a: DataBoundary, n: nat)
         requires line_code(fs, line), self.valid(), self.on_path(fs, line, a),
             remaining(fs[line as int].code@, a.vm) <= n,
         ensures finishes(fs, line, bytes, a, n, self.goal()),
         decreases n,
     {
-        assert forall |b: LineState, out: Answer| #[trigger] step(fs, line, bytes, a, b, out)
+        assert forall |b: DataBoundary, out: Answer| #[trigger] step(fs, line, bytes, a, b, out)
             implies match out {
                 Answer::Returned => self.goal()(b),
                 Answer::Moved => n > 0 && finishes(fs, line, bytes, b, (n-1) as nat, self.goal()),
@@ -534,8 +505,8 @@ impl LineInput {
 
 verus! {
 /// Contract of enter_function. A refusal must name its own cause.
-spec fn entering(fs: Seq<Function>, caller: usize, callee: usize, a: LineState,
-    child: LineState, out: Option<Result<(), crate::control::Fault>>) -> bool {
+spec fn entering(fs: Seq<Function>, caller: usize, callee: usize, a: DataBoundary,
+    child: DataBoundary, out: Option<Result<(), crate::control::Fault>>) -> bool {
     let n = fs[callee as int].args;
     let f = a.vm.frame;
     &&& out.is_none() == (callee >= fs.len())
@@ -544,7 +515,7 @@ spec fn entering(fs: Seq<Function>, caller: usize, callee: usize, a: LineState,
         Some(Err(crate::control::Fault::Stack)) => !crate::control::shared_call_allowed(
             caller, callee, n, f.depth, f.base, a.vm.stack.len()),
         Some(Err(crate::control::Fault::Fuel)) => a.vm.fuel < n,
-        Some(Ok(())) => child.heap == a.heap && child.seg == a.seg
+        Some(Ok(())) => child.heap == a.heap && child.segment == a.segment
             && (fs[callee as int].slots <= 64 ==>
                 crate::procedure::entered(fs, caller, callee, a.vm, child.vm, child.slots)),
     }
@@ -552,7 +523,7 @@ spec fn entering(fs: Seq<Function>, caller: usize, callee: usize, a: LineState,
 
 /// A caller about to run Call(line_end) with a byte string and a cursor
 /// inside it. The fuel bound depends only on the input that is left.
-spec fn calling(fs: Seq<Function>, caller: usize, line: usize, a: LineState, s: Seq<u8>) -> bool {
+spec fn calling(fs: Seq<Function>, caller: usize, line: usize, a: DataBoundary, s: Seq<u8>) -> bool {
     let f = a.vm.frame;
     let x = a.vm.stack;
     let n = x.len();
@@ -560,25 +531,25 @@ spec fn calling(fs: Seq<Function>, caller: usize, line: usize, a: LineState, s: 
     &&& f.base <= n && arrived(fs, PRIMITIVES@, caller as int, point(a.vm))
     &&& fs[caller as int].code@[f.pc as int].kind == Kind::Call(line)
     &&& 1 <= f.depth < 128 && f.base <= (f.depth - 1) * 127
-    &&& a.seg.shaped() && sound(&a.seg) && a.seg.number() + a.vm.fuel <= usize::MAX
-    &&& n >= 2 && sourced(&a.seg, x[n-2]) && sourced(&a.seg, x[n-1])
+    &&& a.segment.shaped() && sound(&a.segment) && a.segment.number() + a.vm.fuel <= usize::MAX
+    &&& n >= 2 && sourced(&a.segment, x[n-2]) && sourced(&a.segment, x[n-1])
     &&& token_bytes(&a.heap, x[n-2].value, s) && x[n-1].value <= s.len()
     &&& a.vm.fuel >= 30 * (s.len() - x[n-1].value) + 14
 }
 
 /// Fixed words of the call. The spare fuel is what the bytes leave over.
-spec fn line_input(a: LineState, s: Seq<u8>) -> LineInput {
+spec fn line_input(a: DataBoundary, s: Seq<u8>) -> LineInput {
     let x = a.vm.stack;
     let n = x.len();
     LineInput {
-        s, src: x[n-2], start: x[n-1].value as int, heap: a.heap, seg: a.seg, outer: x.take(n-2),
+        s, src: x[n-2], start: x[n-1].value as int, heap: a.heap, seg: a.segment, outer: x.take(n-2),
         depth: (a.vm.frame.depth + 1) as usize,
         spare: a.vm.fuel - 2 - cost(s, x[n-1].value as int),
     }
 }
 
 /// The caller at its next instruction, with one word for the two arguments.
-spec fn came_back(a: LineState, s: Seq<u8>, b: LineState, next: ReplayState) -> bool {
+spec fn came_back(a: DataBoundary, s: Seq<u8>, b: DataBoundary, next: ReplayState) -> bool {
     let x = a.vm.stack;
     let n = x.len();
     let p = x[n-1].value as int;
@@ -589,13 +560,13 @@ spec fn came_back(a: LineState, s: Seq<u8>, b: LineState, next: ReplayState) -> 
     &&& next.stack.last().value == end && p <= end <= s.len()
     &&& next.fuel + 2 + 30 * (end - p) + (if end == s.len() { 12int } else { 24int }) == a.vm.fuel
     &&& next.fuel + 30 * (s.len() - p) + 14 >= a.vm.fuel
-    &&& b.heap == a.heap && b.seg.shaped() && sound(&b.seg)
-    &&& sourced(&b.seg, next.stack.last()) && b.seg.number() + next.fuel <= usize::MAX
-    &&& kept(&a.seg, &b.seg)
+    &&& b.heap == a.heap && b.segment.shaped() && sound(&b.segment)
+    &&& sourced(&b.segment, next.stack.last()) && b.segment.number() + next.fuel <= usize::MAX
+    &&& kept(&a.segment, &b.segment)
 }
 
-proof fn enters(fs: Seq<Function>, caller: usize, line: usize, a: LineState, s: Seq<u8>,
-    child: LineState, out: Option<Result<(), crate::control::Fault>>)
+proof fn enters(fs: Seq<Function>, caller: usize, line: usize, a: DataBoundary, s: Seq<u8>,
+    child: DataBoundary, out: Option<Result<(), crate::control::Fault>>)
     requires line_code(fs, line), calling(fs, caller, line, a, s),
         entering(fs, caller, line, a, child, out),
     ensures out == Some(Ok::<(), crate::control::Fault>(())),
@@ -629,8 +600,8 @@ proof fn enters(fs: Seq<Function>, caller: usize, line: usize, a: LineState, s: 
 }
 
 /// The child's return leaves the caller's own dispatch, which cannot fail.
-proof fn resumes(fs: Seq<Function>, caller: usize, line: usize, a: LineState, s: Seq<u8>,
-    b: LineState, next: ReplayState, r: Result<ReplayProgress<ReplayWord>, SealFault>)
+proof fn resumes(fs: Seq<Function>, caller: usize, line: usize, a: DataBoundary, s: Seq<u8>,
+    b: DataBoundary, next: ReplayState, r: Result<ReplayProgress<ReplayWord>, SealFault>)
     requires line_code(fs, line), calling(fs, caller, line, a, s), line_input(a, s).done(b),
         step_result(fs, caller as int, ReplayState { frame: a.vm.frame, ..b.vm }, next, r),
     ensures r == Ok::<ReplayProgress<ReplayWord>, SealFault>(ReplayProgress::Moved),
@@ -649,29 +620,29 @@ proof fn resumes(fs: Seq<Function>, caller: usize, line: usize, a: LineState, s:
 /// Every call of line_end on a byte string returns, by a bound read off
 /// the input. No step before, inside or after the callee can stop it.
 proof fn call_finishes(fs: Seq<Function>, caller: usize, line: usize, bytes: Seq<u8>,
-    a: LineState, s: Seq<u8>)
+    a: DataBoundary, s: Seq<u8>)
     requires line_code(fs, line), calling(fs, caller, line, a, s),
     ensures
-        forall |child: LineState, out: Option<Result<(), crate::control::Fault>>|
+        forall |child: DataBoundary, out: Option<Result<(), crate::control::Fault>>|
             #[trigger] entering(fs, caller, line, a, child, out) ==>
                 out == Some(Ok::<(), crate::control::Fault>(()))
                 && finishes(fs, line, bytes, child, remaining(fs[line as int].code@, child.vm),
                     line_input(a, s).goal()),
-        forall |b: LineState, next: ReplayState, r: Result<ReplayProgress<ReplayWord>, SealFault>|
+        forall |b: DataBoundary, next: ReplayState, r: Result<ReplayProgress<ReplayWord>, SealFault>|
             line_input(a, s).done(b) && #[trigger] step_result(fs, caller as int,
                 ReplayState { frame: a.vm.frame, ..b.vm }, next, r) ==>
                 r == Ok::<ReplayProgress<ReplayWord>, SealFault>(ReplayProgress::Moved)
                 && came_back(a, s, b, next) && arrived(fs, PRIMITIVES@, caller as int, point(next)),
 {
     let c = line_input(a, s);
-    assert forall |child: LineState, out: Option<Result<(), crate::control::Fault>>|
+    assert forall |child: DataBoundary, out: Option<Result<(), crate::control::Fault>>|
         #[trigger] entering(fs, caller, line, a, child, out) implies
             out == Some(Ok::<(), crate::control::Fault>(()))
             && finishes(fs, line, bytes, child, remaining(fs[line as int].code@, child.vm), c.goal()) by {
         enters(fs, caller, line, a, s, child, out);
         c.run(fs, line, bytes, child, remaining(fs[line as int].code@, child.vm));
     }
-    assert forall |b: LineState, next: ReplayState, r: Result<ReplayProgress<ReplayWord>, SealFault>|
+    assert forall |b: DataBoundary, next: ReplayState, r: Result<ReplayProgress<ReplayWord>, SealFault>|
         c.done(b) && #[trigger] step_result(fs, caller as int,
             ReplayState { frame: a.vm.frame, ..b.vm }, next, r) implies
             r == Ok::<ReplayProgress<ReplayWord>, SealFault>(ReplayProgress::Moved)
@@ -694,102 +665,50 @@ proof fn parse_call(fs: Seq<Function>, parse: usize, line: usize, fields: usize,
 
 verus! {
 spec fn now(frame: ReplayFrame, stack: Seq<ReplayWord>, fuel: usize, slots: Seq<ReplayWord>,
-    heap: ReplayHeap, seg: ReplaySegment) -> LineState {
-    LineState { vm: ReplayState { frame, stack, fuel }, slots, heap, seg }
+    heap: ReplayHeap, segment: ReplaySegment, files: ReplayFiles) -> DataBoundary {
+    DataBoundary { vm: ReplayState { frame, stack, fuel }, slots, heap, segment, files }
 }
 
-/// The host's round, built from the operations the host calls. The
+/// The host's round. It calls the two entries that the host calls. The
 /// postcondition shows that step leaves out none of their outcomes.
 fn round(fs: &[Function], id: usize, bytes: &[u8], heap: &mut ReplayHeap, seg: &mut ReplaySegment,
-    slots: &mut [ReplayWord], frame: &mut ReplayFrame, stack: &mut Vec<ReplayWord>, fuel: &mut usize)
-    -> (out: Answer)
+    files: &mut ReplayOutputs, slots: &mut [ReplayWord], frame: &mut ReplayFrame,
+    stack: &mut Vec<ReplayWord>, fuel: &mut usize) -> (out: Answer)
     requires id < fs@.len(), old(heap).valid(), old(seg).shaped(),
     ensures final(heap).valid(), final(seg).shaped(),
-        step(fs@, id, bytes@, now(*old(frame), old(stack)@, *old(fuel), old(slots)@, *old(heap), *old(seg)),
-            now(*final(frame), final(stack)@, *final(fuel), final(slots)@, *final(heap), *final(seg)), out),
+        step(fs@, id, bytes@, now(*old(frame), old(stack)@, *old(fuel), old(slots)@, *old(heap), *old(seg), old(files).view()),
+            now(*final(frame), final(stack)@, *final(fuel), final(slots)@, *final(heap), *final(seg), final(files).view()), out),
 {
-    let ghost a = now(*frame, stack@, *fuel, slots@, *heap, *seg);
+    let ghost a = now(*frame, stack@, *fuel, slots@, *heap, *seg, files.view());
     let code = &fs[id].code;
     if frame.pc >= code.len() || frame.base > stack.len()
         || !crate::audit_rules::stack_matches(stack.len() - frame.base, code[frame.pc].depth) {
         return Answer::Stopped;
     }
     let kind = code[frame.pc].kind;
-    let ghost mut paid: NumericStatus = (Ok(()), None);
-    match kind {
-        Kind::Local(_) => {
-            let count = heap.buffers().len();
-            let r = crate::procedure::data_step(kind, &PRIMITIVES, count, stack, slots, frame.base, fuel,
-                |x: [ReplayWord; 4], n: usize| -> (r: Result<Option<ReplayWord>, ()>) { Err(()) });
-            if r.is_err() { return Answer::Stopped; }
+    let status = match kind {
+        Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) => {
+            let (op, r) = advance_operation(kind, REPLAY_MODE, bytes, heap, seg, files, stack,
+                slots, frame, code.len(), fuel);
+            proof {
+                let b = now(*frame, stack@, *fuel, slots@, *heap, *seg, files.view());
+                assert(a.applied(kind, REPLAY_MODE, bytes@, b, op));
+                assert(a.control(kind, code@.len() as usize, b, op, r));
+            }
+            match r { Some(s) => s, None => return Answer::Stopped }
         },
-        Kind::Op(13 | 14) => match crate::procedure::buffer_step(kind, bytes, heap, stack, frame.base, fuel) {
-            Some(r) => {
-                proof {
-                    let t = ReplayState { frame: *frame, stack: stack@, fuel: *fuel };
-                    let h = *heap;
-                    assert(buffered(kind, bytes@, &a.heap, &h, a.vm, t, r));
-                }
-                if r.is_err() {
-                    proof {
-                        let t = ReplayState { frame: *frame, stack: stack@, fuel: *fuel };
-                        let b = now(*frame, stack@, *fuel, slots@, *heap, *seg);
-                        assert(b.heap == *heap);
-                        assert(buffered(fs@[id as int].code@[a.vm.frame.pc as int].kind, bytes@,
-                            &a.heap, &b.heap, a.vm, t, r));
-                        assert(step(fs@, id, bytes@, a, b, Answer::Stopped));
-                    }
-                    return Answer::Stopped;
-                }
-            },
-            None => return Answer::Stopped,
+        Kind::Call(_) => return Answer::Stopped,
+        _ => {
+            let r = crate::procedure::dispatch(stack, frame, code.len(), fuel, kind, seg);
+            proof {
+                let b = now(*frame, stack@, *fuel, slots@, *heap, *seg, files.view());
+                assert(controlled(kind, code@.len() as usize, a, b, r));
+            }
+            r
         },
-        Kind::Op(0..=11) => match crate::procedure::numeric_step(kind, seg, stack, frame.base, fuel) {
-            Some(r) => {
-                proof {
-                    paid = r;
-                    let t = ReplayState { frame: *frame, stack: stack@, fuel: *fuel };
-                    if let Kind::Op(n) = kind { assert(computed(n, &a.seg, seg, a.vm, t, r)); }
-                }
-                if r.0.is_err() { return Answer::Stopped; }
-            },
-            None => return Answer::Stopped,
-        },
-        Kind::Op(_) | Kind::Text { .. } | Kind::Call(_) => return Answer::Stopped,
-        _ => {},
-    }
-    let ghost ready = ReplayState { frame: *frame, stack: stack@, fuel: *fuel };
-    let ghost mid = *seg;
-    let mut row: Result<(), SealFault> = Ok(());
-    let ghost mut receipt: Receipt = Ok((None, None));
-    if let Kind::If(_) = kind {
-        if *fuel > 0 && frame.base < stack.len() {
-            let w = seg.expand(Expansion::Condition(stack[stack.len() - 1]));
-            proof { receipt = w; }
-            if let Err(e) = w { row = Err(e); }
-        }
-    }
-    let r = crate::procedure::dispatch(stack, frame, code.len(), fuel, kind,
-        |w: ReplayWord| -> (o: Result<(), SealFault>) ensures o == row { row });
-    let ghost b = now(*frame, stack@, *fuel, slots@, *heap, *seg);
-    proof {
-        assert(step_result(fs@, id as int, ready, b.vm, r));
-        let raw = replay_control_outcome(ready.stack, ready.frame, code@.len() as usize,
-            ready.fuel, decoded(kind));
-        if raw is Condition {
-            assert(recorded(&mid, &b.seg, Expansion::Condition(ready.stack.last()), receipt));
-        }
-        assert(settled(fs@, id, &mid, ready, b, answer(r, b.vm)));
-        match kind {
-            Kind::Op(n) if n <= 11 => { assert(computed(n, &a.seg, &mid, a.vm, ready, paid)); },
-            Kind::Op(13 | 14) => {
-                assert(buffered(kind, bytes@, &a.heap, &b.heap, a.vm, ready, Ok(())));
-            },
-            _ => {},
-        }
-    }
-    match r {
-        Ok(ReplayProgress::Moved) => if stack.len() - frame.base <= VALUE_LIMIT {
+    };
+    match status.0 {
+        Ok(ReplayProgress::Moved) => if frame.base <= stack.len() && stack.len() - frame.base <= VALUE_LIMIT {
             Answer::Moved
         } else { Answer::Stopped },
         Ok(ReplayProgress::Returned) => Answer::Returned,
@@ -801,24 +720,24 @@ fn round(fs: &[Function], id: usize, bytes: &[u8], heap: &mut ReplayHeap, seg: &
 /// result is the accepted path itself, so the statements above are not
 /// vacuous. Termination is checked, not assumed.
 fn call_line(fs: &[Function], caller: usize, line: usize, bytes: &[u8], heap: &mut ReplayHeap,
-    seg: &mut ReplaySegment, frame: &mut ReplayFrame, stack: &mut Vec<ReplayWord>, fuel: &mut usize,
-    Ghost(s): Ghost<Seq<u8>>) -> (out: Result<(), ()>)
+    seg: &mut ReplaySegment, files: &mut ReplayOutputs, frame: &mut ReplayFrame,
+    stack: &mut Vec<ReplayWord>, fuel: &mut usize, Ghost(s): Ghost<Seq<u8>>) -> (out: Result<(), ()>)
     requires line_code(fs@, line),
-        calling(fs@, caller, line, now(*old(frame), old(stack)@, *old(fuel), Seq::empty(), *old(heap), *old(seg)), s),
+        calling(fs@, caller, line, now(*old(frame), old(stack)@, *old(fuel), Seq::empty(), *old(heap), *old(seg), old(files).view()), s),
     ensures out.is_ok(),
-        came_back(now(*old(frame), old(stack)@, *old(fuel), Seq::empty(), *old(heap), *old(seg)), s,
-            now(*final(frame), final(stack)@, *final(fuel), Seq::empty(), *final(heap), *final(seg)),
+        came_back(now(*old(frame), old(stack)@, *old(fuel), Seq::empty(), *old(heap), *old(seg), old(files).view()), s,
+            now(*final(frame), final(stack)@, *final(fuel), Seq::empty(), *final(heap), *final(seg), final(files).view()),
             ReplayState { frame: *final(frame), stack: final(stack)@, fuel: *final(fuel) }),
         arrived(fs@, PRIMITIVES@, caller as int,
             point(ReplayState { frame: *final(frame), stack: final(stack)@, fuel: *final(fuel) })),
 {
-    let ghost a = now(*frame, stack@, *fuel, Seq::empty(), *heap, *seg);
+    let ghost a = now(*frame, stack@, *fuel, Seq::empty(), *heap, *seg, files.view());
     let ghost c = line_input(a, s);
     let mut array = [crate::control::literal(0); 64];
     let entry = crate::procedure::enter_function(fs, caller, line, *frame, stack, &mut array, fuel);
     proof {
         let child = match entry {
-            Some(Ok(f)) => now(f, stack@, *fuel, array@.take(2), *heap, *seg),
+            Some(Ok(f)) => now(f, stack@, *fuel, array@.take(2), *heap, *seg, files.view()),
             _ => a,
         };
         let out = match entry {
@@ -835,26 +754,26 @@ fn call_line(fs: &[Function], caller: usize, line: usize, bytes: &[u8], heap: &m
     assert(local@ =~= array@.take(2));
     while more
         invariant line_code(fs@, line), c.valid(), heap.valid(), seg.shaped(),
-            more ==> c.on_path(fs@, line, now(active, stack@, *fuel, local@, *heap, *seg)),
-            !more ==> c.done(now(active, stack@, *fuel, local@, *heap, *seg)),
+            more ==> c.on_path(fs@, line, now(active, stack@, *fuel, local@, *heap, *seg, files.view())),
+            !more ==> c.done(now(active, stack@, *fuel, local@, *heap, *seg, files.view())),
         decreases (if more { 1int } else { 0int }), remaining(fs@[line as int].code@,
             ReplayState { frame: active, stack: stack@, fuel: *fuel }),
     {
-        let ghost x = now(active, stack@, *fuel, local@, *heap, *seg);
-        let left = round(fs, line, bytes, heap, seg, &mut local, &mut active, stack, fuel);
+        let ghost x = now(active, stack@, *fuel, local@, *heap, *seg, files.view());
+        let left = round(fs, line, bytes, heap, seg, files, &mut local, &mut active, stack, fuel);
         proof {
-            let y = now(active, stack@, *fuel, local@, *heap, *seg);
+            let y = now(active, stack@, *fuel, local@, *heap, *seg, files.view());
             if x.vm.frame.pc == 22 { c.leave(fs@, line, bytes@, x, y, left); }
             else { c.advance(fs@, line, bytes@, x, y, left); }
         }
         more = matches!(left, Answer::Moved);
     }
-    let ghost b = now(active, stack@, *fuel, local@, *heap, *seg);
-    let r = crate::procedure::dispatch(stack, frame, fs[caller].code.len(), fuel, fs[caller].code[frame.pc].kind,
-        |w: ReplayWord| -> (o: Result<(), SealFault>) { Ok(()) });
+    let ghost b = now(active, stack@, *fuel, local@, *heap, *seg, files.view());
+    let kind = fs[caller].code[frame.pc].kind;
+    let r = crate::procedure::dispatch(stack, frame, fs[caller].code.len(), fuel, kind, seg);
     proof {
-        resumes(fs@, caller, line, a, s, b, ReplayState { frame: *frame, stack: stack@, fuel: *fuel }, r);
+        resumes(fs@, caller, line, a, s, b, ReplayState { frame: *frame, stack: stack@, fuel: *fuel }, r.0);
     }
-    match r { Ok(ReplayProgress::Moved) => Ok(()), _ => Err(()) }
+    match r.0 { Ok(ReplayProgress::Moved) => Ok(()), _ => Err(()) }
 }
 }
