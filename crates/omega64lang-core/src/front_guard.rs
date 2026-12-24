@@ -694,6 +694,19 @@ proof fn flags_at(previous: u64, k: u64, edge: bool)
 }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+// Reuse the instructions already checked between number and the raw
+// append. Resolving a reference updates the value, never the raw index.
+pub closed spec fn raw_slot_code(fs:Seq<Function>,row:usize,start:usize) -> bool {
+    let code = fs[row as int].code@;
+    &&& row < fs.len() && 40 <= start && start+11 < code.len()
+    &&& code[start-40].kind == Kind::Local(Local::Set(16))
+    &&& forall |p:int| start-40 < p < start+11 ==>
+        (#[trigger] code[p]).kind != Kind::Local(Local::Set(16))
+}
+}
+
 /// Bind the fragment to the number call and the same accepts site. Any
 /// unaccounted instruction between the sites invalidates the certificate.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
@@ -706,6 +719,7 @@ proof fn flags_at(previous: u64, k: u64, edge: bool)
             ==> i == w + 2)
         && fs@[caller as int].code@[start-41].kind == Kind::Call(number)
         && operand_load(fs@,caller,start-83,number)
+        && raw_slot_code(fs@,caller,start)
         && (forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
             selected_field(h, l, token, s)
             ==> #[trigger] prefix_path(fs@, caller, (start-41) as usize, number, h, l, token, s))
@@ -776,6 +790,12 @@ fn check_slot_path(
     { return false; }
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert forall |p:int| start-40 < p < start+11 implies
+            (#[trigger] code@[p]).kind != Kind::Local(Local::Set(16)) by {
+            if p >= start { assert(guard_site(fs@,caller,start,accepts,neg)); }
+            else if p >= base+30 {} else if p >= base+20 {} else if p >= base+10 {}
+        }
+        assert(raw_slot_code(fs@,caller,start));
         assert forall |h: &ReplayHeap, l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>, raw: u64|
             row_prefix(h, l, outputs, views, edge)
             && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
@@ -1527,6 +1547,7 @@ pub open spec fn covered(
             ==> i == w + 2)
         && fs@[caller as int].code@[start-41].kind == Kind::Call(number)
         && operand_load(fs@,caller,start-83,number)
+        && raw_slot_code(fs@,caller,start)
         && (forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
             selected_field(h, l, token, s)
             ==> #[trigger] prefix_path(fs@, caller, (start-41) as usize, number, h, l, token, s))
@@ -1549,6 +1570,7 @@ pub fn check_resolution(
                     ==> i == w + 2)
                 && fs@[caller as int].code@[start-41].kind == Kind::Call(number)
                 && operand_load(fs@,caller,start-83,number)
+                && raw_slot_code(fs@,caller,start)
                 && (forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
                     selected_field(h, l, token, s)
                     ==> #[trigger] prefix_path(fs@, caller, (start-41) as usize, number, h, l, token, s)),
@@ -23690,6 +23712,7 @@ fn check_operand_diagnostic(fs:&[Function],bytes:&[u8],row:usize,msg:usize) -> b
     ensures ok ==> field_sites(fs@,parse,line,fields,row) && operand_loop(fs@,row,number)
         && operand_diagnostic(fs@,bytes@,row,msg)
         && operand_load(fs@,row,60,number)
+        && raw_slot_code(fs@,row,143)
         && (Writers {row,layout,message:msg}).checked(fs@,row,fs@[row as int].code@.len() as int)
         && valid_program(fs@,PRIMITIVES@) && msg < layout < row
         && fs@[row as int].code@[102].kind == Kind::Call(number) && unique_reader(fs@,row,number)
@@ -24395,6 +24418,160 @@ impl OperandReads {
             q[#[trigger] v.entry(n+2)].active.slots[9].value == n by {
             assert(self.passes[n].store == v.entry(n+2));
         }
+    }
+}
+
+impl RowTrace {
+    // Until the first return to the parent, the number frame keeps
+    // its identity even while one of its own callees is active.
+    #[verifier::spinoff_prover]
+    proof fn raw_caller(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,m:int,i:int,d:nat)
+        requires self.parse_steps(fs,bytes,t), 0 <= m <= i < self.points.len(),
+            self.points[m].callers.len() == d,
+            forall |j:int| m <= j <= i ==> d <= (#[trigger] self.points[j]).callers.len(),
+        ensures self.points[i].callers.take(d as int) == self.points[m].callers,
+            self.owner(i,d).id == self.points[m].active.id,
+        decreases i-m,
+    {
+        let q = self.points;
+        if m == i {
+            assert(ext_equal(q[m].callers.take(d as int),q[m].callers));
+        } else {
+            self.raw_caller(fs,bytes,t,m,i-1,d);
+            let a = q[i-1];
+            let b = q[i];
+            assert(self.edge(fs,bytes,i-1));
+            if a.call(fs,b) {
+                assert(self.owner(i,d) == self.owner(i-1,d));
+            } else if a.resume(fs,b) {
+                if b.callers.len() == d { assert(a.callers.last() == a.callers[d as int]); }
+                else { assert(self.owner(i,d) == self.owner(i-1,d)); }
+            } else { assert(a.moved(fs,bytes,b,self.ready[i-1])); }
+            assert(ext_equal(a.callers.take(d as int),b.callers.take(d as int)));
+        }
+    }
+
+    spec fn raw_exit(self,read:int) -> int {
+        read+1+Self::ordinary_span(self.points,read+1,1)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn raw_first(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,read:int,store:int)
+        requires self.parse_steps(fs,bytes,t), 0 <= read < store < self.points.len(),
+            self.points[read].active.kind(fs) is Call,
+            self.points[read].active.vm.frame.pc == 102,
+            self.points[store].callers.len() == self.points[read].callers.len(),
+            self.points[store].active.vm.frame.pc == 154,
+        ensures ({
+            let q = self.points;
+            let i = self.raw_exit(read);
+            &&& read < i && i+1 < store
+            &&& q[read].call(fs,q[read+1]) && q[i].active.id == q[read+1].active.id
+            &&& q[i].callers == q[read+1].callers && q[i].resume(fs,q[i+1])
+            &&& q[i+1].callers == q[read].callers && q[i+1].active.vm.frame.pc == 103
+            &&& q[i+1].active.vm.stack == q[i].active.vm.stack
+            &&& forall |j:int| read < j <= i ==> q[read].callers.len() < (#[trigger] q[j]).callers.len()
+        }),
+    {
+        let q = self.points;
+        let m = read+1;
+        assert(self.edge(fs,bytes,read));
+        assert(q[read].call(fs,q[m]));
+        let d = q[m].callers.len();
+        let s = Self::ordinary_shallower(q,m);
+        assert(s[store-m]);
+        s.index_of_first_ensures(true);
+        let n = s.index_of_first(true).unwrap();
+        assert(!s[0]);
+        assert(0 < n <= store-m) by { if n > store-m { assert(!s[store-m]); } }
+        let i = m+n-1;
+        assert(self.raw_exit(read) == i);
+        assert forall |j:int| m <= j <= i implies d <= (#[trigger] q[j]).callers.len() by {
+            assert(!s[j-m]);
+        }
+        self.raw_caller(fs,bytes,t,m,i,d);
+        assert(self.edge(fs,bytes,i));
+        assert(q[i+1].callers.len() < d);
+        assert(q[i].resume(fs,q[i+1]));
+        assert(ext_equal(q[i].callers.take(d as int),q[i].callers));
+        assert(q[i].callers.last() == q[read].active);
+        assert(ext_equal(q[i+1].callers,q[read].callers));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn raw_to_store(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        number:usize,d:nat,lo:int,hi:int,read:int,store:int)
+        requires self.parse_steps(fs,bytes,t), operand_loop(fs,id,number), raw_slot_code(fs,id,143),
+            self.operand_section(id,d,lo,hi,43,181), lo <= read < store < hi,
+            self.points[read].callers.len() == d && self.points[read].active.vm.frame.pc == 102,
+            self.points[store].callers.len() == d && self.points[store].active.vm.frame.pc == 154,
+        ensures self.points[store].active.slots[16] ==
+            self.points[self.raw_exit(read)].active.vm.stack.last(),
+    {
+        let q = self.points;
+        let code = fs[id as int].code@;
+        assert(operand_instruction(code[102].kind,102,code.len() as int,number));
+        assert(q[read].active.kind(fs) == Kind::Call(number));
+        self.raw_first(fs,bytes,t,read,store);
+        let j = self.raw_exit(read)+1;
+        assert(q[j].active.kind(fs) == Kind::Local(Local::Set(16)));
+        self.ordinary(fs,bytes,t,j);
+        assert(q[j+1].active.slots[16] == q[j-1].active.vm.stack.last());
+        assert forall |i:int| j+1 <= i < store implies {
+            let a = #[trigger] q[i];
+            &&& d <= a.callers.len()
+            &&& a.callers.len() == d ==> {
+                &&& match a.active.kind(fs) {
+                    Kind::Local(Local::Set(k)) => k != 16 && k < a.active.slots.len(),
+                    _ => true,
+                }
+                &&& !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+            }
+        } by {
+            if q[i].callers.len() == d {
+                self.operand_forward(fs,bytes,t,id,number,d,lo,hi,j,i);
+                self.operand_forward(fs,bytes,t,id,number,d,lo,hi,i,store);
+                let p = q[i].active.vm.frame.pc as int;
+                assert(103 < p < 154);
+                assert(code[p].kind != Kind::Local(Local::Set(16)));
+                assert(operand_instruction(code[p].kind,p,code.len() as int,number));
+            }
+        }
+        self.saved_slot(fs,bytes,t,j+1,store,d,16,store);
+    }
+}
+
+impl OperandReads {
+    // The remaining value premise concerns the number result, before
+    // the caller resolves any reference or writes the original index.
+    spec fn raw_sites(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits,c:Seq<u64>,k:int) -> bool {
+        &&& self.sites(r,fs,id,v)
+        &&& forall |n:int| 0 <= n < 3 && n < self.passes.len() ==>
+            r.points[r.raw_exit((#[trigger] self.passes[n]).read)].active.vm.stack.last().value == c[11*k+2+n]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn raw_columns(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        v:ParseVisits,c:Seq<u64>,k:int)
+        requires r.parse_steps(fs,bytes,t), operand_loop(fs,id,called_at(fs,id,102)),
+            raw_slot_code(fs,id,143), self.steps(r,fs,id,v), self.raw_sites(r,fs,id,v,c,k),
+        ensures r.points[v.x].active.slots[16].value == c[11*k+2],
+            r.points[v.y].active.slots[16].value == c[11*k+3],
+            r.points[v.z].active.slots[16].value == c[11*k+4],
+    {
+        reveal(OperandReads::steps);
+        let d = r.points[v.load+6].callers.len();
+        let number = called_at(fs,id,102);
+        self.operand_prefix(r,fs,bytes,t,id,number,v,self.passes.len() as int);
+        assert(self.passes.len() == 3);
+        assert forall |b:int| 2 <= b <= 4 implies
+            r.points[#[trigger] v.entry(b)].active.slots[16].value == c[11*k+b] by {
+            let n = b-2;
+            let x = self.passes[n];
+            assert(self.pass(r,fs,id,v,n,d));
+            r.raw_to_store(fs,bytes,t,id,number,d,self.head(v,n)+5,x.tail,x.read,x.store);
+        }
+        assert(v.entry(2) == v.x && v.entry(3) == v.y && v.entry(4) == v.z);
     }
 }
 
@@ -25522,13 +25699,7 @@ impl RowTrace {
         &&& a.vm.frame.pc == pc && a.vm.frame.base == a.vm.stack.len()
     }
 
-    spec fn parse_write_operand(self,i:int,raw:u64) -> bool {
-        let s = self.points[i].active.slots;
-        &&& self.parse_write_position(i,154)
-        &&& s[16].value == raw
-    }
-
-    spec fn parse_write_layout(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
+    spec fn parse_write_positions(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
         c:Seq<u64>,k:int) -> bool {
         let v = rows[k];
         let b = 11*k;
@@ -25544,13 +25715,23 @@ impl RowTrace {
         &&& v.finish+28 <= self.ready.len()
         &&& self.parse_write_position(v.header,30)
         &&& self.points[v.header].active.slots[6].value == c[b]
-        &&& self.parse_write_operand(v.x,c[b+2])
-        &&& self.parse_write_operand(v.y,c[b+3])
-        &&& self.parse_write_operand(v.z,c[b+4])
+        &&& self.parse_write_position(v.x,154)
+        &&& self.parse_write_position(v.y,154)
+        &&& self.parse_write_position(v.z,154)
         &&& self.parse_write_position(v.finish,228)
         &&& s[8].value == c[b+1]
         &&& s[21].value == c[b+5] && s[22].value == c[b+6] && s[23].value == c[b+7]
         &&& s[19].value == c[b+9]
+    }
+
+    spec fn parse_write_layout(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
+        c:Seq<u64>,k:int) -> bool {
+        let v = rows[k];
+        let b = 11*k;
+        &&& self.parse_write_positions(fs,t,id,rows,c,k)
+        &&& self.points[v.x].active.slots[16].value == c[b+2]
+        &&& self.points[v.y].active.slots[16].value == c[b+3]
+        &&& self.points[v.z].active.slots[16].value == c[b+4]
     }
 
     spec fn parse_write_body(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
@@ -25579,13 +25760,14 @@ impl RowTrace {
 
     spec fn ordinary_read_sites(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
         c:Seq<u64>,k:int) -> bool {
-        &&& self.parse_write_layout(fs,t,id,rows,c,k)
-        &&& exists |a:OperandReads| #[trigger] a.sites(self,fs,id,rows[k])
+        &&& self.parse_write_positions(fs,t,id,rows,c,k)
+        &&& exists |a:OperandReads| #[trigger] a.raw_sites(self,fs,id,rows[k],c,k)
     }
 
     spec fn ordinary_write_layout(self,fs:Seq<Function>,t:u64,id:usize,
         rows:Seq<ParseVisits>,c:Seq<u64>) -> bool {
         &&& self.parse_write_bounds(fs,t,id,rows,c)
+        &&& raw_slot_code(fs,id,143)
         &&& forall |k:int| 0 <= k < rows.len() ==>
             #[trigger] self.ordinary_read_sites(fs,t,id,rows,c,k)
     }
@@ -36914,10 +37096,11 @@ impl RowTrace {
         assert forall |k:int| 0 <= k < rows.len() implies
             #[trigger] self.parse_write_body(fs,t,row,rows,c,k) by {
             assert(self.ordinary_read_sites(fs,t,row,rows,c,k));
-            assert(self.parse_write_layout(fs,t,row,rows,c,k));
+            assert(self.parse_write_positions(fs,t,row,rows,c,k));
             assert(self.parse_write_caller(t,row,rows[k],c[11*k+10]));
-            let a = choose |a:OperandReads| #[trigger] a.sites(self,fs,row,rows[k]);
+            let a = choose |a:OperandReads| #[trigger] a.raw_sites(self,fs,row,rows[k],c,k);
             a.ordinary_pass_steps(self,fs,bytes,t,row,rows[k],c[11*k+10],v);
+            a.raw_columns(self,fs,bytes,t,row,rows[k],c,k);
             self.ordinary_store_events(fs,bytes,v,t,row,rows[k],c[11*k+10]);
         }
     }

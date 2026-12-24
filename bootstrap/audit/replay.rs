@@ -58,6 +58,7 @@ struct ParseVisit {
 struct ParseStacks {
     row: usize,
     records: Vec<(usize, Vec<Word>)>,
+    operands: Vec<(usize, Word)>,
 }
 
 #[cfg(test)]
@@ -407,8 +408,13 @@ impl Interpreter<'_> {
                 trace.start(id, start, frame, self.stats.ticks, slots, stack)
             });
             if let (Some(step), Some(watch)) = (observed, &mut self.stats.parse_stacks) {
-                if id == watch.row && matches!(frame.pc, 231 | 232 | 248 | 249) {
-                    watch.records.push((step, stack.to_vec()));
+                if id == watch.row {
+                    match frame.pc {
+                        103 => watch.operands.push((step, *stack.last().unwrap())),
+                        154 => watch.operands.push((step, slots[16])),
+                        231 | 232 | 248 | 249 => watch.records.push((step, stack.to_vec())),
+                        _ => {}
+                    }
                 }
             }
             if let (Some((_, start)), Some(step)) = (row_body, observed) {
@@ -10121,7 +10127,7 @@ mod call_regressions {
         let budget = 197 + trace.ticks - trace.parse_start.unwrap().0;
         let mut input = interpreter(&fs, budget);
         let row = front_id(&fs, "fn parse_row ");
-        input.stats.parse_stacks = Some(ParseStacks { row, records: Vec::new() });
+        input.stats.parse_stacks = Some(ParseStacks { row, records: Vec::new(), operands: Vec::new() });
         input.stats.selector = Some(SelectorTrace {
             parent: parse, parent_frame_start: 119, cuts: vec![1, 29, 35, 44, 45, 51], steps: Vec::new(),
         });
@@ -10187,7 +10193,12 @@ mod call_regressions {
         let table = take(1)[0];
         assert_eq!(table, literal(42));
         assert_eq!(vm.heap.buffers()[table.value as usize], rows);
-        let records = &vm.stats.parse_stacks.as_ref().unwrap().records;
+        let number = front_id(&fs, "fn number ");
+        assert_eq!(fs[row].code[102].kind, Kind::Call(number));
+        assert_eq!(fs[row].code[103].kind, Kind::Local(Local::Set(16)));
+        let snapshots = vm.stats.parse_stacks.as_ref().unwrap();
+        let records = &snapshots.records;
+        let mut operands = snapshots.operands.iter().copied();
         assert_eq!(records.len(), 4*(rows.len()/11));
         let mut tails = steps.iter().enumerate().filter(|(_, s)| s.id == row && s.frame.pc == 228);
         let mut previous_eval = None;
@@ -10200,14 +10211,14 @@ mod call_regressions {
             // Nested calls can visit the same PCs. Keep only this parse_row frame.
             let frame = tail.frame_start;
             let mut visits = steps[frame..start].iter().enumerate().filter(|(_, s)|
-                s.frame_start == frame && matches!(s.frame.pc, 30 | 38 | 60 | 98 | 102 | 154 | 181 | 190));
+                s.frame_start == frame && matches!(s.frame.pc, 30 | 38 | 60 | 98 | 102 | 103 | 154 | 181 | 190));
             let mut at = |pc| {
                 let (offset, s) = visits.next().unwrap();
                 assert_eq!((s.id, s.frame.pc), (row, pc));
                 frame+offset
             };
             let mut head = at(30)+8;
-            for (branch, next) in [(189, 38), (189, 38), (187, 190)] {
+            for (k, (branch, next)) in [(189, 38), (189, 38), (187, 190)].into_iter().enumerate() {
                 assert_eq!(at(38), head);
                 numeric(head+3, row, frame, 41, 0);
                 let field = at(60);
@@ -10215,12 +10226,24 @@ mod call_regressions {
                 let read = at(102);
                 assert!(head+5 <= field && field+4 <= args);
                 assert_eq!(args+4, read);
+                // The first nested return still belongs to the number call.
+                let back = first_shallower(steps, read+1).unwrap();
+                let inner = (read+1..back).find(|&j| steps[j].after.unwrap().next.is_none()).unwrap();
+                assert!(inner+1 < back);
+                assert_eq!((steps[inner+1].id, steps[inner+1].frame_start), (number, read+1));
+                assert_eq!(back, at(103));
+                assert_eq!(steps[read].after.unwrap().end, back);
+                let (step, raw) = operands.next().unwrap();
+                assert_eq!(step, back);
                 let store = at(154);
+                assert_eq!(operands.next(), Some((store, raw)));
+                assert_eq!(raw.value, rows[base+2+k]);
                 let end = at(181);
                 assert_eq!(steps[end].stack_len, steps[end].frame.base);
                 numeric(end+4, row, frame, 185, 10);
-                eprintln!("row={i} head={head} read={read} store={store} end={end} via={} next={}",
-                    steps[end+6].frame.pc, steps[end+7].frame.pc);
+                eprintln!("row={i} head={head} read={read} inner={inner} back={back} store={store} \
+                    raw={} value={} end={end} via={} next={}",
+                    raw.value, rows[base+5+k], steps[end+6].frame.pc, steps[end+7].frame.pc);
                 assert_eq!(steps[end+5].after.unwrap().next, Some(branch));
                 assert_eq!(steps[end+6].after.unwrap().next, Some(next));
                 head = end+7;
@@ -10254,6 +10277,7 @@ mod call_regressions {
             }
         }
         assert!(tails.next().is_none());
+        assert!(operands.next().is_none());
         for &(_, line, _, count) in &trace.physical {
             let Some(n) = count else { continue; };
             assert_eq!(take(29), [literal(n as u64)]);
@@ -10306,6 +10330,7 @@ mod call_regressions {
         assert_eq!([rows[10],rows[21],rows[32]],[2,4,5]);
         // The sum and quotient agree. Their eval records must still be distinct.
         assert_eq!((rows[8], rows[19]), (8, 8));
+        assert_eq!((rows[24], rows[27]), (1, 8)); // $1 and its value
         check_parse_frame(src, &rows, &trace);
         // Row ordinals are valid only after removing the comment and blank line.
         let compact = [&src[7..18], &src[19..]].concat();
