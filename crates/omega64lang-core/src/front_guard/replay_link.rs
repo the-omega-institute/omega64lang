@@ -1067,3 +1067,5 @@ fn settle(fs: &[Function], bytes: &[u8], heap: &mut ReplayHeap, seg: &mut Replay
     Answer::Moved
 }
 }
+#[cfg(verus_keep_ghost)]
+pub(super) mod whole_step;
