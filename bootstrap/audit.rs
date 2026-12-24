@@ -163,7 +163,7 @@ fn clock_call(program:&[source::Function],parent:usize,clock:usize)
 
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary 1d3cc15295d7a452421d78094e9ff2019da83ed70587dbcdf5783c76fcd912d6 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价、试减图、操作数读取及整行预算检查器，返回首项协议错误。
+// verus-boundary d4829bede1f1124003ef399ce88463fdeceb5fb764bf32fffcffee5b7ebb9db9 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价、试减图、操作数读取及整行、扫描字节与物理行预算检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     use omega64lang_core::front_guard::{
         check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows, check_render_runtime,
@@ -227,9 +227,12 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
         compatible: outside_input_call(&program[layout].code,true).ok_or(unpriced)?.0,
         width, accepts,
     };
-    let charges = outside_row_charges(&program,fields,number,row,layout,render,paths)
+    let (charges,scan) = outside_row_charges(&program,fields,number,row,layout,render,paths,line_end,parse)
         .ok_or(unpriced)?;
     charges.checked_rest(before,after).ok_or("compiler source: tick row exceeds row budget")?;
+    let (byte,line) = scan.ok_or("compiler source: unpriced source scan")?.within_limits(charges);
+    if !byte { return Err("compiler source: scan exceeds source byte budget".into()); }
+    if !line { return Err("compiler source: scan exceeds physical line budget".into()); }
     Ok(())
 }
 

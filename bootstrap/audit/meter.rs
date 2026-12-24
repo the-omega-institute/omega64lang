@@ -2194,9 +2194,17 @@ fn ordinary_meter(meter: &Meter<'_>) -> (u64, u64, u64) {
     let paths = omega64lang_core::front_guard::RowPaths {
         operation:id("operation_id"),width:id("width"),accepts:id("accepts"),compatible:id("compatible"),
     };
-    assert_eq!(omega64lang_core::front_guard::outside_row_charges(
+    let (row_quote,scan_quote) = omega64lang_core::front_guard::outside_row_charges(
         &meter.functions,id("fields_of"),id("number"),id("parse_row"),id("layout"),id("render"),paths,
-    ), Some(measured));
+        id("line_end"),id("parse"),
+    ).unwrap();
+    assert_eq!(row_quote,measured);
+    let scan = scan_quote.unwrap();
+    assert_eq!(scan,omega64lang_core::front_guard::ScanCharges {
+        line:line_scan,outer:fields_outer,digit:number_digit,line_fixed:line_end(0),
+        fields_fixed:fields_of(0,0),parse_line,
+    });
+    assert_eq!(scan.totals(measured),(per_byte as u128,per_line as u128));
     let row_outside_boards = 4 * fields_inner + 3 * number_end + operand_row + render_row;
     println!("outside {row_outside_boards} = 4*{fields_inner} + 3*{number_end} + {operand_row} + {render_row}");
     let per_row = row_outside_boards + board_row;
@@ -2508,6 +2516,93 @@ fn clock_entry_prices_work_before_layout_initialization() {
     assert_eq!(super::check_compiler_entry(changed.as_bytes()),Ok(()));
     assert_eq!(super::check_compiler_entry(add(&"0 drop ".repeat(47)).as_bytes()).unwrap_err(),
         "compiler source: tick row exceeds row budget");
+}
+
+#[test]
+fn scan_price_totals_cover_both_limits_without_wrapping() {
+    use omega64lang_core::front_guard::{RowCharges,ScanCharges};
+    let row = RowCharges { field:86, number:36, parse:3328, render:406 };
+    let base = ScanCharges { line:30, outer:105, digit:205, line_fixed:3, fields_fixed:8, parse_line:52 };
+    assert_eq!(base.totals(row),(426,198));
+    let full = ScanCharges { digit:212, parse_line:58, ..base };
+    assert_eq!(full.totals(row),(433,204));
+    assert_eq!(full.within_limits(row),(true,true));
+    assert_eq!(ScanCharges { digit:213, ..full }.within_limits(row),(false,true));
+    assert_eq!(ScanCharges { parse_line:59, ..full }.within_limits(row),(true,false));
+    assert_eq!(ScanCharges { line:u64::MAX, ..base }.within_limits(row),(false,false));
+    assert_eq!(ScanCharges { fields_fixed:u64::MAX, ..base }.within_limits(row),(true,false));
+    assert_eq!(base.within_limits(RowCharges { field:u64::MAX, ..row }),(false,true));
+}
+
+#[test]
+fn scan_price_requires_a_real_fee_for_the_digit_call() {
+    use omega64lang_core::front_guard::{outside_row_charges,RowPaths};
+    let mut meter = Meter::new();
+    let id = |name: &str| meter.indices[name];
+    let paths = RowPaths { operation:id("operation_id"),width:id("width"),
+        accepts:id("accepts"),compatible:id("compatible") };
+    let quote = |functions:&[Function]| outside_row_charges(
+        functions,id("fields_of"),id("number"),id("parse_row"),id("layout"),id("render"),
+        paths,id("line_end"),id("parse"),
+    ).unwrap();
+    let prior = quote(&meter.functions);
+    let number = id("number");
+    let original = meter.functions[number].code[20].kind;
+    assert_eq!(original,Kind::Call(id("digit")));
+    // Isolate the fee check. A loop is not a priced scalar leaf.
+    meter.functions[number].code[20].kind = Kind::Call(id("line_end"));
+    assert_eq!(quote(&meter.functions),(prior.0,None));
+    meter.functions[number].code[20].kind = original;
+    assert_eq!(quote(&meter.functions),prior);
+}
+
+#[test]
+fn scan_price_preflight_keeps_the_byte_limit_and_first_error() {
+    let with_digit = |work: &str| COMPILER.replacen("b 48 minus return",work,1);
+    let cases = [
+        ("0 if end b 48 minus 0 plus return",433),
+        ("0 if 1 return end b 48 minus 0 plus return",434),
+        ("b 48 minus 0 plus 0 plus return",436),
+    ];
+    for (work,expected) in cases {
+        let changed = with_digit(work);
+        let meter = Meter::parse(&changed);
+        let calls = compiler_calls(&meter);
+        let price = |name, loops: &[u64]| meter.cost(name,loops,&calls);
+        let byte = price("line_end",&[1]) - price("line_end",&[0])
+            + price("fields_of",&[1,1]) - price("fields_of",&[0,0])
+            + price("number",&[1]) - price("number",&[0]);
+        assert_eq!(byte,expected);
+        let result = super::check_compiler_entry(changed.as_bytes());
+        if expected <= FUEL_PER_SOURCE_BYTE {
+            assert_eq!(result,Ok(()));
+            ordinary_meter(&meter);
+        } else {
+            assert_eq!(result.unwrap_err(),"compiler source: scan exceeds source byte budget");
+        }
+    }
+    let both = with_digit(cases[2].0).replace("line_end","line_end_old");
+    assert_eq!(super::check_compiler_entry(both.as_bytes()).unwrap_err(),
+        "compiler source: missing function line_end");
+    let renamed = COMPILER.replace("fn digit ","fn digix ").replace("get digit >d","get digix >d");
+    assert_ne!(renamed,COMPILER);
+    assert_eq!(super::check_compiler_entry(renamed.as_bytes()),Ok(()));
+    let both = clock_row_with_added_work(&"0 drop ".repeat(47))
+        .replacen("b 48 minus return",cases[2].0,1);
+    assert_eq!(super::check_compiler_entry(both.as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()),Ok(()));
+}
+
+#[test]
+#[should_panic(expected = "per_byte <= FUEL_PER_SOURCE_BYTE")]
+fn scan_price_meter_detects_more_digit_work_with_identical_output() {
+    // Keep the offsets in number's original failure report unchanged.
+    let changed = COMPILER.replacen("# Decimal and hexadecimal words.","# Base 10/16 nums.",1)
+        .replacen("b 48 minus return","b 48 minus 0 plus 0 plus return",1);
+    assert_eq!(changed.len(),COMPILER.len());
+    check_operand_scan_replay(&changed,["tick 3 2 0","tick 0000000000000003 2 0"]);
+    ordinary_meter(&Meter::parse(&changed));
 }
 
 #[test]
