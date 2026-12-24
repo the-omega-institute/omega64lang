@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crate::audit_rules::first_difference;
 use crate::business_graph::{Observation, RawNode, reference_slot};
 #[cfg(verus_keep_ghost)]
-use crate::business_graph::reference_at;
+use crate::business_graph::{operand_view, reference_at};
 #[cfg(verus_keep_ghost)]
 use crate::business_render::catalogue;
 #[cfg(verus_keep_ghost)]
@@ -1309,6 +1309,29 @@ pub proof fn bound_row(
         packed_row(cells, i, nodes[i], obs[i], views[i]),
 {
     assert(crate::business_graph::closed_row(nodes, obs, i));
+}
+
+// A literal is accepted in any slot. Keeping just one reference also
+// removes the pair check, so only the forward implication holds.
+pub(crate) proof fn bound_slots(
+    s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>, k: int,
+)
+    requires bound_rows(s, cells, nodes, obs, views), 0 <= k < nodes.len(),
+    ensures ({
+        let n = nodes[k];
+        let x = operand_view(n.refs, 0, n.x, views, k);
+        let y = operand_view(n.refs, 1, n.y, views, k);
+        let z = operand_view(n.refs, 2, n.z, views, k);
+        &&& x is Ok && y is Ok && z is Ok
+        &&& crate::layout_spec(n.op, x.unwrap(), y.unwrap(), z.unwrap()) == Ok(views[k])
+        &&& crate::layout_spec(n.op, x.unwrap(), None, None).is_ok()
+        &&& crate::layout_spec(n.op, None, y.unwrap(), None).is_ok()
+        &&& crate::layout_spec(n.op, None, None, z.unwrap()).is_ok()
+    }),
+{
+    assert(crate::business_graph::row_view(nodes[k], views, k) == Ok(views[k]));
+    reveal(crate::layout_spec);
 }
 
 // Follow exactly the skipped and occupied lines consumed by remaining.

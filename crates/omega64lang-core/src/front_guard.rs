@@ -24784,8 +24784,48 @@ spec fn compatible_loop(fs:Seq<Function>,layout:usize) -> bool {
         &&& 0 <= head && head+6 < c.len() && (#[trigger] c[head]).kind == Kind::Loop
         &&& forall |p:int| 0 <= p < head ==> (#[trigger] c[p]).kind != Kind::Loop
         &&& row_input_site(c,true,head+6,id) && id < layout && compatible_cases(fs,id)
+        &&& slot_branch_code(fs,layout,head)
     }
 }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn slot_target(c:Seq<Instruction>,head:int) -> usize {
+    match c[head+8].kind { Kind::If(dst) => dst, _ => 0 }
+}
+
+// Tie the negation and the conditional to the same loop as the operand
+// lookup. The destination is relative to the actual diagnostic block.
+spec fn slot_branch_code(fs:Seq<Function>,layout:usize,head:int) -> bool {
+    let c = fs[layout as int].code@;
+    let dst = slot_target(c,head) as int;
+    &&& layout < fs.len() && 0 <= head && head+8 < c.len()
+    &&& c[head+7].kind is Call && neg_code(fs,called_at(fs,layout,head+7))
+    &&& c[head+8].kind == Kind::If(slot_target(c,head))
+    &&& head+10 < dst && dst+3 < c.len()
+    &&& c[dst-2].kind == Kind::Op(23) && c[dst-1].kind == Kind::End(None)
+    &&& c[dst].kind == Kind::Local(Local::Get(3))
+    &&& c[dst+1].kind == Kind::Local(Local::Push(1))
+    &&& c[dst+2].kind == Kind::Op(10) && c[dst+3].kind is If
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> slot_branch_code(fs@,layout,head as int),
+))]
+fn check_slot_branch(fs:&[Function],layout:usize,head:usize) -> bool {
+    if layout >= fs.len() { return false; }
+    let c = &fs[layout].code;
+    if head >= c.len() || c.len()-head <= 8 { return false; }
+    let Kind::Call(neg) = c[head+7].kind else { return false; };
+    let Kind::If(dst) = c[head+8].kind else { return false; };
+    if dst >= c.len() || dst <= head || dst-head <= 10 || c.len()-dst <= 3 { return false; }
+    check_neg_call(fs,neg)
+        && matches!(c[dst-2].kind,Kind::Op(23)) && matches!(c[dst-1].kind,Kind::End(None))
+        && matches!(c[dst].kind,Kind::Local(Local::Get(3)))
+        && matches!(c[dst+1].kind,Kind::Local(Local::Push(1)))
+        && matches!(c[dst+2].kind,Kind::Op(10)) && matches!(c[dst+3].kind,Kind::If(_))
 }
 
 // Bind the priced call to the first layout loop, even when a prelude
@@ -24813,7 +24853,7 @@ fn check_compatible_loop(fs:&[Function],layout:usize) -> bool {
         }
         i += 1;
     }
-    if !check_compatible_cases(fs,id) { return false; }
+    if !check_slot_branch(fs,layout,pc-6) || !check_compatible_cases(fs,id) { return false; }
     #[cfg(verus_keep_ghost)]
     proof! {
         reveal(compatible_loop);
@@ -27065,6 +27105,7 @@ impl RowTrace {
             let id = called_at(fs,layout,head+6);
             let out = crate::layout_spec(op,None,None,z).is_ok() as u64;
             &&& i+6 < e < end
+            &&& slot_branch_code(fs,layout,head)
             &&& p.active.id == layout && p.active.vm.frame.pc == head+6
             &&& p.active.slots == l && p.callers == a.callers && p.call(fs,child)
             &&& p.active.kind(fs) == Kind::Call(id)
@@ -27091,6 +27132,7 @@ impl RowTrace {
             &&& 0 <= h && h+6 < c.len() && (#[trigger] c[h]).kind == Kind::Loop
             &&& forall |p:int| 0 <= p < h ==> (#[trigger] c[p]).kind != Kind::Loop
             &&& row_input_site(c,true,h+6,child) && child < layout && compatible_cases(fs,child)
+            &&& slot_branch_code(fs,layout,h)
         };
         assert(h == head) by {
             if h < head { assert(c[h].kind != Kind::Loop); }
@@ -27139,6 +27181,50 @@ impl RowTrace {
 }
 
 impl RowTrace {
+    spec fn slot_branch_done(self,fs:Seq<Function>,layout:usize,head:int,i:int) -> bool {
+        let q = self.points;
+        let a = q[i];
+        let b = q[i+5];
+        let r = q[i+6];
+        let dst = slot_target(fs[layout as int].code@,head);
+        &&& slot_branch_code(fs,layout,head)
+        &&& a.active.id == layout && a.active.vm.frame.pc == head+7
+        &&& a.active.vm.stack.last().value == 1
+        &&& b.active.id == layout && b.active.vm.frame.pc == head+8
+        &&& b.active.kind(fs) == Kind::If(dst) && b.active.vm.stack.last().value == 0
+        &&& b.callers == a.callers && b.heaps == a.heaps && b.active.slots == a.active.slots
+        &&& r.active.id == layout && r.active.vm.frame.pc == dst
+        &&& r.active.kind(fs) == Kind::Local(Local::Get(3))
+        &&& r.callers == a.callers && r.heaps == a.heaps && r.active.slots == a.active.slots
+        &&& r.active.vm.stack == a.active.vm.stack.drop_last()
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn slot_branch_pass(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
+        layout:usize,head:int,i:int,end:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            slot_branch_code(fs,layout,head), 0 <= i <= end < self.ready.len(),
+            self.points[end].resume(fs,self.points[end+1]),
+            self.points[i].callers == self.points[end].callers,
+            self.points[i].active.id == layout, self.points[i].active.vm.frame.pc == head+7,
+            self.points[i].active.vm.stack.last().value == 1,
+        ensures i+6 < end, self.slot_branch_done(fs,layout,head,i),
+    {
+        let q = self.points;
+        let neg = called_at(fs,layout,head+7);
+        assert(q[i].active.kind(fs) == Kind::Call(neg));
+        assert(i < end);
+        self.layout_compare_neg(fs,bytes,t,neg,i,end);
+        assert(q[i+5].active.kind(fs) == Kind::If(slot_target(fs[layout as int].code@,head)));
+        assert(i+5 < end);
+        assert(self.edge(fs,bytes,i+5));
+        assert(q[i+5].moved(fs,bytes,q[i+6],self.ready[i+5]));
+        assert(ext_equal(q[i+5].active.vm.stack.drop_last(),q[i].active.vm.stack.drop_last()));
+        assert(q[i+6].active.kind(fs) == Kind::Local(Local::Get(3)));
+    }
+}
+
+impl RowTrace {
     // The layout frame starts one step after the row's Call. Its own
     // return bounds the earlier return from the slot predicate.
     #[verifier::opaque]
@@ -27172,13 +27258,16 @@ impl RowTrace {
             &&& b.callers == a.callers && b.active.slots == h.active.slots
             &&& b.heaps.len() > 0 && b.heaps.last() == a.heaps.last()
             &&& b.active.vm.stack.last().value == out
+            &&& out == 1 && e+7 < end && self.slot_branch_done(fs,a.active.id,head,e+1)
+            &&& crate::control::values(q[e+7].active.vm.stack) == crate::control::values(h.active.vm.stack)
             &&& crate::control::values(b.active.vm.stack) == crate::control::values(h.active.vm.stack).push(out)
         }
     }
 
     #[verifier::spinoff_prover]
     proof fn first_slot_row(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,start:int,op:u64,z:Option<Layout>)
-        requires self.parse_steps(fs,bytes,t),self.parse_line_numbers(fs),1 <= op <= 33, ({
+        requires crate::layout_spec(op,None,None,z).is_ok(),
+            self.parse_steps(fs,bytes,t),self.parse_line_numbers(fs),1 <= op <= 33, ({
             let q = self.points;
             let a = q[start];
             let end = self.raw_exit(start-1);
@@ -27202,25 +27291,42 @@ impl RowTrace {
         let end = self.raw_exit(start-1);
         let head = self.first_slot_head(fs,bytes,t,layout,start,end);
         self.first_slot_call(fs,bytes,t,layout,head,start+head,end,op,z);
+        let e = self.raw_exit(start+head+6);
+        self.slot_branch_pass(fs,bytes,t,layout,head,e+1,end);
+        let before = crate::control::values(q[start+head].active.vm.stack);
+        let returned = q[e+1].active.vm.stack;
+        let after = q[e+7].active.vm.stack;
+        assert(after == returned.drop_last());
+        assert(crate::control::values(returned) == before.push(1));
+        assert(crate::control::values(returned).len() == returned.len());
+        assert(returned.len() == before.len()+1);
+        assert(after.len() == before.len());
+        assert forall |j:int| 0 <= j < before.len() implies
+            #[trigger] crate::control::values(after)[j] == before[j] by {
+            assert(after[j] == returned[j]);
+            assert(returned[j].value == crate::control::values(returned)[j]);
+        }
+        assert(ext_equal(crate::control::values(after),before));
         assert(q[start+head].active.kind(fs) == Kind::Loop);
         assert(self.row_first_slot(fs,start,op,z));
     }
 }
 
 impl RowTrace {
-    // The comparison inside negation belongs to this call. Its Finish
-    // resumes the suspended row at PC 195 with the returned word.
+    // Both the row and the layout loop negate one value. The child
+    // must finish before the enclosing frame reaches its endpoint.
     #[verifier::spinoff_prover]
     proof fn layout_compare_neg(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,neg:usize,i:int,end:int)
         requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs), neg_code(fs,neg),
-            0 <= i < end <= self.ready.len(), self.points[end].active.vm.frame.pc == 228,
-            self.points[i].active.vm.frame.pc == 194, self.points[i].active.kind(fs) == Kind::Call(neg),
-        ensures i+5 < end, ({
+            0 <= i < end <= self.ready.len(), self.points[i].callers.len() == self.points[end].callers.len(),
+            self.points[i].active.kind(fs) == Kind::Call(neg),
+        ensures i+5 <= end, ({
             let a = self.points[i];
             let b = self.points[i+5];
             &&& b.callers == a.callers && b.heaps == a.heaps
             &&& b.active.id == a.active.id && b.active.slots == a.active.slots
-            &&& b.active.vm.frame.pc == 195
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
+            &&& b.active.vm.stack == a.active.vm.stack.drop_last().push(b.active.vm.stack.last())
             &&& b.active.vm.stack.last().value == (a.active.vm.stack.last().value == 0) as u64
         }),
     {
@@ -27231,6 +27337,7 @@ impl RowTrace {
         assert(self.edge(fs,bytes,i));
         assert(a.call(fs,b));
         assert(b.active.slots[0] == a.active.vm.stack.last());
+        assert(ext_equal(b.active.vm.stack,a.active.vm.stack.drop_last()));
         self.read_table(fs,bytes,t,i+1,0);
         self.ordinary(fs,bytes,t,i+2);
         self.ordinary(fs,bytes,t,i+3);
@@ -27252,6 +27359,7 @@ impl RowTrace {
     proof fn layout_compare(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,layout:usize,i:int,end:int)
         requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
             layout_site(fs,id,layout),
+            self.points[i].callers.len() == self.points[end].callers.len(),
             0 <= i < end <= self.ready.len(), self.points[end].active.vm.frame.pc == 228, ({
                 let a = self.points[i];
                 &&& a.active.id == id && a.active.vm.frame.pc == 190 && a.active.slots.len() == 24
@@ -27501,6 +27609,7 @@ impl RowTrace {
             self.points[v.header].active.slots[6].value == op,
             self.points[i].heaps == self.points[v.z+6].heaps,
             self.view_contents(v),
+            crate::layout_spec(op,None,None,z).is_ok(),
             layout_counter(fs,layout),1 <= op <= 33,self.points[v.z].active.slots[19].value == view_word(z),
             self.points[v.load+6].callers.len() == self.points[v.header].callers.len(),
             self.points[i].callers.len() == self.points[v.header].callers.len(), ({
@@ -42096,6 +42205,7 @@ impl RowTrace {
         a.view_three(self,fs,bytes,v,t,row,number,w,rows[k]);
         crate::business_input::bound_row(s,c,nodes,obs,views,k);
         assert(crate::business_graph::closed_row(nodes,obs,k));
+        crate::business_input::bound_slots(s,c,nodes,obs,views,k);
         let z = operand_view(nodes[k].refs,2,nodes[k].z,views,k).unwrap();
         self.layout_input(fs,bytes,t,row,called_at(fs,row,204),rows[k],a.head(rows[k],3),nodes[k].op,v,z);
         self.layout_store(fs,bytes,t,row,rows,c,s,nodes,obs,views,k);

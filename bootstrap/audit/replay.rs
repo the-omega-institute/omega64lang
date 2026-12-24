@@ -12436,6 +12436,7 @@ mod call_regressions {
             change_operand_code(test, changed), moved.replacen(test, changed, 1), other,
             change_operand_code("2 >k\n  loop", "0 >op 2 >k\n  loop"),
             change_operand_code("2 >k\n  loop", "0 >views 2 >k\n  loop"),
+            change_operand_code("get compatible not if", "get compatible if"),
         ] {
             assert_eq!(crate::check_compiler_entry(wrong.as_bytes()).unwrap_err(),
                 "compiler source: invalid operand scan or row arguments");
