@@ -24612,6 +24612,20 @@ pub closed spec fn render_row_args_code(fs:Seq<Function>,render:usize) -> bool {
     &&& c[62].kind == Kind::End(Some(31))
 }
 
+pub closed spec fn render_runtime_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize,machine:usize) -> bool {
+    let c = fs[render as int].code@;
+    &&& machine < render < fs.len() && c.len() > 26
+    &&& fs[machine as int].args == 2 && fs[machine as int].slots >= 2
+    &&& c[13].kind == Kind::Local(Local::Get(3)) && c[14].kind == Kind::Op(13)
+    &&& c[15].kind == Kind::Call(0) && c[16].kind == Kind::If(26)
+    &&& c[17].kind == Kind::Local(Local::Get(3)) && c[18].kind == Kind::Local(Local::Push(1))
+    &&& c[19].kind == Kind::Call(machine) && c[20].kind == Kind::Op(22)
+    &&& c[21].kind == Kind::Local(Local::Get(3))
+    &&& column_text(c[22].kind,bytes,crate::business_render::ENTRY@.take(10))
+    &&& c[23].kind == Kind::Call(13) && c[24].kind == Kind::Op(22)
+    &&& c[25].kind == Kind::End(None)
+}
+
 pub closed spec fn render_publish_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
     let c = fs[render as int].code@;
     let writer = called_at(fs,render,70);
@@ -24753,6 +24767,27 @@ fn check_render_publish(fs:&[Function],bytes:&[u8],render:usize) -> bool {
         && check_column_text(c[68].kind,bytes,RUST_EXTENSION)
         && matches!(c[69].kind,Kind::Local(Local::Get(6)))
         && writer < render && check_publish(fs,writer) && matches!(c[71].kind,Kind::Op(22))
+}
+
+// The host resolves machine in the same parsed source. The ordered
+// publication check already binds not, output_line and its newline.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> render_runtime_code(fs@,bytes@,render,machine),
+))]
+pub fn check_render_runtime(fs:&[Function],bytes:&[u8],render:usize,machine:usize) -> bool {
+    use Local::{Get,Push};
+    if render >= fs.len() || machine >= render { return false; }
+    let c = &fs[render].code;
+    let entry: &[u8] = crate::business_render::ENTRY;
+    c.len() > 26 && fs[machine].args == 2 && fs[machine].slots >= 2
+        && matches!(c[13].kind,Kind::Local(Get(3))) && matches!(c[14].kind,Kind::Op(13))
+        && matches!(c[15].kind,Kind::Call(0)) && matches!(c[16].kind,Kind::If(26))
+        && matches!(c[17].kind,Kind::Local(Get(3))) && matches!(c[18].kind,Kind::Local(Push(1)))
+        && matches!(c[19].kind,Kind::Call(k) if k == machine) && matches!(c[20].kind,Kind::Op(22))
+        && matches!(c[21].kind,Kind::Local(Get(3)))
+        && check_column_text(c[22].kind,bytes,entry.split_at(10).0)
+        && matches!(c[23].kind,Kind::Call(13)) && matches!(c[24].kind,Kind::Op(22))
+        && matches!(c[25].kind,Kind::End(None))
 }
 
 // Both main and ordered call this render. Follow its actual call into
@@ -32663,6 +32698,448 @@ impl RenderLoop {
         assert forall |j:int| 0 <= j < h.words().len() implies #[trigger] z.words()[j] == h.words()[j] by {
             assert(z.words()[j] == m.words()[j]);
         }
+    }
+}
+
+/// The successful initializer has two paths. Only the path that
+/// enters machine needs witnesses for its body and the entry line.
+pub struct RenderRuntime {
+    pub body: SumPart,
+    pub neg: NegCall,
+    pub machine: RowTrace,
+    pub line: SumPart,
+    pub newline: SumPart,
+}
+
+impl RenderRuntime {
+    // A trace from entry of machine to its first return. The caller
+    // supplies the generated prefix and the write footprint, not the
+    // state of render after resumption, nor the bytes of its entry line.
+    #[verifier::opaque]
+    pub closed spec fn machine_steps(self,fs:Seq<Function>,bytes:Seq<u8>,runtime:Seq<u8>) -> bool {
+        let x = self.body;
+        let v = x.at;
+        let r = self.machine;
+        let a = r.points[0];
+        let b = r.points.last();
+        let d = a.active.slots[0].value;
+        &&& v[19].call(fs,a) && b.resume(fs,v[20])
+        &&& r.parse_write_inside(fs,0,r.ready.len() as int,a.callers.len())
+        &&& b.callers.len() == a.callers.len()
+        &&& r.kept_path(fs,bytes,0,d as nat)
+        &&& d < u64::MAX && r.kept_path(fs,bytes,(d+1) as u64,a.heaps.last().words().len())
+        &&& b.heaps.last().words()[d as int]@ == ascii_column(runtime)
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,runtime:Seq<u8>) -> bool {
+        let x = self.body;
+        let v = x.at;
+        &&& v.len() > 26 && x.steps(fs,render,13,15)
+        &&& self.neg.caller == v[15] && self.neg.next == v[16] && self.neg.steps(fs,0)
+        &&& if v[16].active.vm.stack.last().value == 0 {
+            string_dispatch(fs,render,v[16],v[26])
+        } else {
+            &&& string_dispatch(fs,render,v[16],v[17])
+            &&& x.steps(fs,render,17,19) && self.machine_steps(fs,bytes,runtime)
+            &&& x.steps(fs,render,20,22) && OrderedTransition::discard(v[20],fs,x.ready[20])
+            &&& v[22].moved(fs,bytes,v[23],x.ready[22])
+            &&& self.line.output_line_steps(fs,self.newline,v[23],v[24])
+            &&& x.steps(fs,render,24,25) && OrderedTransition::discard(v[24],fs,x.ready[24])
+            &&& string_dispatch(fs,render,v[25],v[26])
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_runtime_test(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,machine:usize,
+        runtime:Seq<u8>)
+        requires render_runtime_code(fs,bytes,render,machine), neg_code(fs,0),
+            self.steps(fs,bytes,render,runtime), ({
+                let a = self.body.at[13];
+                &&& a.active.vm.frame.pc == 13 && a.active.slots.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let v = self.body.at;
+            let a = v[13];
+            let d = a.active.slots[3].value as int;
+            let h = a.heaps.last();
+            let first = h.words()[d]@.len() == 0;
+            let p = if first {17int} else {26int};
+            &&& 0 < d < h.words().len()
+            &&& init_frame(a,v[p],p,12) && v[p].active.slots == a.active.slots
+            &&& v[p].heaps.last() == h
+            &&& first == (v[16].active.vm.stack.last().value != 0)
+        }),
+    {
+        reveal(RenderRuntime::steps);
+        let x = self.body;
+        let v = x.at;
+        let s = v[13].active.vm.stack;
+        let d = v[13].active.slots[3].value as int;
+        let h = v[13].heaps.last();
+        x.execute(fs,render,13,Kind::Local(Local::Get(3)));
+        x.execute(fs,render,14,Kind::Op(13));
+        v[14].rule_guard_length(fs,v[15],x.ready[14]);
+        assert(ext_equal(v[14].active.vm.stack.drop_last(),s));
+        assert(v[15].active.vm.stack == s.push(arg(h.words()[d]@.len() as u64)));
+        self.neg.advance(fs,0);
+        assert(ext_equal(v[15].active.vm.stack.take(s.len() as int),s));
+        assert(ext_equal(v[16].active.vm.stack.drop_last(),s));
+        assert(v[16].active.vm.stack.last().value == (h.words()[d]@.len() == 0) as u64);
+        if v[16].active.vm.stack.last().value == 0 {
+            assert(h.words()[d]@.len() != 0);
+        } else {
+            assert(v[17].active.vm.frame.pc == 17);
+            assert(h.words()[d]@.len() == 0);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_runtime_line(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        machine:usize,runtime:Seq<u8>)
+        requires render_runtime_code(fs,bytes,render,machine), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered), self.steps(fs,bytes,render,runtime),
+            self.body.at[16].active.vm.stack.last().value != 0, ({
+                let a = self.body.at[21];
+                let h = a.heaps.last();
+                &&& a.active.vm.frame.pc == 21 && a.active.slots.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && h.valid() && 0 < a.active.slots[3].value < h.words().len()
+            }),
+        ensures ({
+            let a = self.body.at[21];
+            let b = self.body.at[26];
+            let d = a.active.slots[3].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            &&& init_frame(a,b,26,22) && b.active.slots == a.active.slots
+            &&& z.words().len() == h.words().len()+1 && h.grew(&z,21)
+            &&& z.words()[d]@ == h.words()[d]@+ascii_column(crate::business_render::ENTRY@)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        reveal(RenderRuntime::steps);
+        let x = self.body;
+        let v = x.at;
+        let a = v[21];
+        let s = a.active.vm.stack;
+        let k = s.len() as int;
+        let h = a.heaps.last();
+        let n = h.words().len() as int;
+        let d = a.active.slots[3].value as int;
+        let entry = crate::business_render::ENTRY@;
+        x.execute(fs,render,21,Kind::Local(Local::Get(3)));
+        v[22].literal_bytes(fs,bytes,v[23],x.ready[22],entry.take(10));
+        crate::buffer_rules::replay_limits();
+        let args = v[23].active.vm.stack;
+        assert(args[k] == a.active.slots[3] && args[k+1].value == n);
+        assert(ext_equal(args.take(k),s));
+        self.line.output_line(fs,bytes,ordered,self.newline,v[23],v[24]);
+        x.execute(fs,render,24,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(v[24].moved(fs,seq![],v[25],x.ready[24]));
+        assert(ext_equal(v[25].active.vm.stack,s));
+        let y = v[23].heaps.last();
+        let z = v[26].heaps.last();
+        assert(y.words()[d] == h.words()[d]);
+        crate::business_render::finish_row_lf();
+        assert(ext_equal(ascii_column(entry.take(10)).push(10),ascii_column(entry)));
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+ascii_column(entry)));
+        assert forall |j:int| 0 <= j < n && j != d implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == y.words()[j]);
+        }
+    }
+}
+
+impl RowTrace {
+    // The mask proof tracks the complete suspended stack, including
+    // origins. Here no protected range is needed for stack restoration.
+    #[verifier::spinoff_prover]
+    proof fn render_runtime_frame(self,s:RenderScope,bytes:Seq<u8>,d:u64,j:nat)
+        requires s.checked(), self.kept_path(s.fs,bytes,0,d as nat),
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            s.live(self.points[0]), s.hi <= self.points[0].heaps.last().words().len(),
+            s.depth+1 == self.points[0].callers.len(), j <= self.ready.len(),
+            self.parse_write_inside(s.fs,0,self.ready.len() as int,self.points[0].callers.len()),
+        ensures s.live(self.points[j as int]),
+            self.points[j as int].active.vm.fuel <= self.points[0].active.vm.fuel,
+            self.points[j as int].callers.len() > s.depth,
+            self.points[j as int].callers.take(s.depth as int+1) == self.points[0].callers,
+        decreases j,
+    {
+        let q = self.points[j as int];
+        let k = s.depth as int+1;
+        if j == 0 {
+            assert(ext_equal(q.callers.take(k),q.callers));
+        } else {
+            let i = j-1;
+            self.render_runtime_frame(s,bytes,d,i as nat);
+            let p = self.points[i];
+            assert(self.edge(s.fs,bytes,i));
+            if p.call(s.fs,q) {
+                s.helper_call(p,q);
+            } else if p.resume(s.fs,q) {
+                assert(p.callers.len() > k);
+                s.helper_resume(p,q);
+            } else {
+                self.table_prefix(s.fs,bytes,0,d as nat,i as nat);
+                s.helper_move(p,q,bytes,self.ready[i]);
+            }
+            assert(q.active.vm.fuel <= p.active.vm.fuel);
+            assert(ext_equal(q.callers.take(k),p.callers.take(k)));
+        }
+    }
+}
+
+impl RenderRuntime {
+    // M includes the two argument transfers. It is measured between
+    // this call and its own return, not assigned a fixed test price.
+    pub closed spec fn machine_cost(self) -> int {
+        self.body.at[19].active.vm.fuel - self.machine.points.last().active.vm.fuel
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_runtime_resume(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,machine:usize,
+        runtime:Seq<u8>,m:Seq<RenderMask>)
+        requires render_runtime_code(fs,bytes,render,machine), render_masks(fs,m,render),
+            valid_program(fs,PRIMITIVES@), self.machine_steps(fs,bytes,runtime), ({
+                let p = self.body.at[19];
+                &&& p.active.id == render && p.active.vm.frame.pc == 19
+                &&& p.active.slots.len() == fs[render as int].slots
+                &&& p.active.vm.stack.len() == p.active.vm.frame.base+2
+                &&& p.heaps.len() > 0 && p.heaps.last().valid()
+                &&& 0 < p.active.vm.stack[p.active.vm.frame.base as int].value < p.heaps.last().words().len()
+            }),
+        ensures ({
+            let p = self.body.at[19];
+            let b = self.body.at[20];
+            let a = self.machine.points[0].active;
+            let h = p.heaps.last();
+            let z = b.heaps.last();
+            let k = p.active.vm.frame.base as int;
+            let d = p.active.vm.stack[k].value as int;
+            &&& a.id == machine && a.slots[0] == p.active.vm.stack[k] && a.slots[1] == p.active.vm.stack[k+1]
+            &&& b.callers == p.callers && b.active.id == render && b.active.vm.frame.pc == 20
+            &&& b.active.slots == p.active.slots && b.active.vm.frame.base == k
+            &&& b.active.vm.frame.depth == p.active.vm.frame.depth
+            &&& b.active.vm.stack.len() == k+1 && b.active.vm.stack.take(k) == p.active.vm.stack.take(k)
+            &&& b.active.vm.fuel+self.machine_cost() == p.active.vm.fuel && self.machine_cost() >= 2
+            &&& b.heaps.len() > 0 && z.valid() && h.words().len() <= z.words().len()
+            &&& z.words()[d]@ == ascii_column(runtime)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        reveal(RenderRuntime::machine_steps);
+        let r = self.machine;
+        let p = self.body.at[19];
+        let b = self.body.at[20];
+        let a = r.points[0];
+        let q = r.points.last();
+        let h = p.heaps.last();
+        let n = r.ready.len();
+        let k = p.active.vm.frame.base as int;
+        let d = a.active.slots[0].value;
+        assert(a.active.id == machine);
+        assert(a.active.slots[0] == p.active.vm.stack[k] && a.active.slots[1] == p.active.vm.stack[k+1]);
+        let cut = if h.words().len() > 5 {6nat} else {h.words().len()};
+        let s = RenderScope { fs, masks:m, root:render, lo:6, hi:cut, depth:p.callers.len() };
+        assert(crate::procedure::valid_function(fs,PRIMITIVES@,render as int));
+        assert(crate::procedure::valid_row(fs,PRIMITIVES@,render as int,16));
+        assert(crate::procedure::valid_row(fs,PRIMITIVES@,render as int,17));
+        assert(crate::procedure::valid_row(fs,PRIMITIVES@,render as int,18));
+        assert(fs[render as int].code@[19].depth == 2);
+        assert(s.live(p));
+        s.helper_call(p,a);
+        r.render_runtime_frame(s,bytes,d,n);
+        assert(ext_equal(q.callers.take(s.depth as int+1),q.callers));
+        assert(q.callers.last() == p.active && q.callers.drop_last() == p.callers);
+        assert(s.saved(q.active,q.callers));
+        assert(q.active.id == machine && q.active.vm.frame.base == k);
+        assert(b.active.vm.stack == q.active.vm.stack);
+        r.table_prefix(fs,bytes,0,d as nat,n);
+        r.table_prefix(fs,bytes,(d+1) as u64,h.words().len(),n);
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] b.heaps.last().words()[j] == h.words()[j] by {
+            assert(q.heaps.last().words()[j] == h.words()[j]);
+        }
+    }
+}
+
+impl RenderRuntime {
+    #[verifier::spinoff_prover]
+    proof fn render_runtime_start(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        machine:usize,runtime:Seq<u8>,m:Seq<RenderMask>)
+        requires render_runtime_code(fs,bytes,render,machine), render_masks(fs,m,render),
+            valid_program(fs,PRIMITIVES@), render_writes(fs,render),
+            ordered_index_code(fs,bytes,ordered), ordered_transition_code(fs,bytes,ordered),
+            self.steps(fs,bytes,render,runtime),
+            self.body.at[16].active.vm.stack.last().value != 0, ({
+                let a = self.body.at[17];
+                let d = a.active.slots[3].value;
+                &&& a.active.vm.frame.pc == 17 && a.active.slots.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid() && 0 < d < a.heaps.last().words().len()
+                &&& a.heaps.last().words()[d as int]@.len() == 0
+            }),
+        ensures ({
+            let a = self.body.at[17];
+            let b = self.body.at[26];
+            let d = a.active.slots[3].value as int;
+            let c = self.machine.points[0].active;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            &&& c.id == machine && c.slots[0] == a.active.slots[3] && c.slots[1] == arg(1)
+            &&& self.machine_cost() >= 2 && init_frame(a,b,26,self.machine_cost()+26)
+            &&& b.active.slots == a.active.slots && h.words().len() < z.words().len()
+            &&& z.words()[d]@ == ascii_column(runtime+crate::business_render::ENTRY@)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        reveal(RenderRuntime::steps);
+        let x = self.body;
+        let v = x.at;
+        let a = v[17];
+        let s = a.active.vm.stack;
+        let k = s.len() as int;
+        let d = a.active.slots[3].value as int;
+        let h = a.heaps.last();
+        x.execute(fs,render,17,Kind::Local(Local::Get(3)));
+        x.execute(fs,render,18,Kind::Local(Local::Push(1)));
+        let args = v[19].active.vm.stack;
+        assert(args[k] == a.active.slots[3] && args[k+1] == arg(1));
+        assert(ext_equal(args.take(k),s));
+        self.render_runtime_resume(fs,bytes,render,machine,runtime,m);
+        x.execute(fs,render,20,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(v[20].moved(fs,seq![],v[21],x.ready[20]));
+        assert(ext_equal(v[20].active.vm.stack.drop_last(),s));
+        assert(v[21].active.vm.stack == s);
+        self.render_runtime_line(fs,bytes,ordered,render,machine,runtime);
+        let y = v[21].heaps.last();
+        let z = v[26].heaps.last();
+        assert(y.words()[d]@ == ascii_column(runtime));
+        assert(ext_equal(z.words()[d]@,ascii_column(runtime+crate::business_render::ENTRY@)));
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == y.words()[j]);
+        }
+    }
+
+    pub open spec fn first(self) -> bool {
+        let a = self.body.at[13];
+        a.heaps.last().words()[a.active.slots[3].value as int]@.len() == 0
+    }
+
+    pub closed spec fn ticks(self) -> int {
+        if self.first() { 38+self.machine_cost() } else { 12 }
+    }
+
+    // The initial bytes are required only for reuse. For a new runtime,
+    // the writable handle must be distinct from all subsequent reads.
+    pub closed spec fn input(self,render:usize,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,prefix:Seq<u8>) -> bool {
+        let a = self.body.at[13];
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let d = l[3].value as int;
+        let n = l[2].value as int;
+        &&& a.active.id == render && a.active.vm.frame.pc == 13 && l.len() == 12
+        &&& a.active.vm.stack.len() == a.active.vm.frame.base && l[9].value == 0
+        &&& a.heaps.len() > 0 && op_names_table(h,n)
+        &&& 0 < l[1].value < h.words().len() && h.words()[l[1].value as int]@ == ascii_column(prefix)
+        &&& 0 < l[4].value < h.words().len()
+        &&& crate::business_input::bound_rows(source,h.words()[l[4].value as int]@,nodes,obs,views)
+        &&& 0 < d < h.words().len()
+        &&& if self.first() {
+            d != l[1].value && d != l[4].value && (d < n || n+34 <= d)
+        } else { h.words()[d]@ == ascii_column(runtime+crate::business_render::ENTRY@) }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn render_runtime_prepare(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        machine:usize,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,prefix:Seq<u8>)
+        requires render_runtime_code(fs,bytes,render,machine), valid_program(fs,PRIMITIVES@),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_writes(fs,render), neg_code(fs,0), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered), self.steps(fs,bytes,render,runtime),
+            self.input(render,source,nodes,obs,views,runtime,prefix),
+        ensures ({
+            let a = self.body.at[13];
+            let b = self.body.at[26];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let l = a.active.slots;
+            let c = self.machine.points[0].active;
+            &&& init_frame(a,b,26,self.ticks()) && b.active.slots == l
+            &&& op_names_table(z,l[2].value as int) && h.words().len() <= z.words().len()
+            &&& z.words()[l[1].value as int]@ == ascii_column(prefix)
+            &&& z.words()[l[3].value as int]@ == ascii_column(runtime+crate::business_render::ENTRY@)
+            &&& crate::business_input::bound_rows(source,z.words()[l[4].value as int]@,nodes,obs,views)
+            &&& if self.first() {
+                &&& c.id == machine && c.slots[0] == l[3] && c.slots[1].value == 1 && c.slots[1].origin.is_none()
+                &&& self.machine_cost() >= 2 && self.ticks() == 38+self.machine_cost()
+            } else { z == h && self.ticks() == 12 }
+        }),
+    {
+        let v = self.body.at;
+        let a = v[13];
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let z = v[26].heaps.last();
+        let n = l[2].value as int;
+        self.render_runtime_test(fs,bytes,render,machine,runtime);
+        if self.first() {
+            let m = choose |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render);
+            self.render_runtime_start(fs,bytes,ordered,render,machine,runtime,m);
+            assert(z.words()[l[1].value as int] == h.words()[l[1].value as int]);
+            assert(z.words()[l[4].value as int] == h.words()[l[4].value as int]);
+            assert(retains(&h,&z,l[2].value,(n+34) as nat));
+            main_names_preserve(h,z,n);
+        }
+    }
+}
+
+impl RenderLoop {
+    /// Start before the runtime test. Both arms must supply the same
+    /// bytes, operand handles and row cursor to the actual copy.
+    #[verifier::spinoff_prover]
+    pub proof fn render_runtime_publish(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        ordered:usize,render:usize,machine:usize,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,prefix:Seq<u8>,
+        init:RenderRuntime,copy:SumPart,tail:RenderPublish)
+        requires valid_program(fs,PRIMITIVES@), ordered_publication_code(fs,bytes,main,names,ordered,render),
+            render_runtime_code(fs,bytes,render,machine), render_writes(fs,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
+            init.input(render,source,nodes,obs,views,runtime,prefix),
+            init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
+            copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
+            self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
+        ensures self.visits.len() == nodes.len(), ({
+            let a = init.body.at[13];
+            let w = tail.writer;
+            let l = w.active.slots;
+            let z = w.heaps.last();
+            let body = crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            &&& fs[render as int].code@[70].kind == Kind::Call(w.active.id) && publish_code(fs,w.active.id)
+            &&& w.active.vm.frame.pc == 0 && w.active.vm.stack == a.active.vm.stack
+            &&& w.active.vm.frame.base == a.active.vm.frame.base
+            &&& w.active.vm.frame.depth == a.active.vm.frame.depth+1
+            &&& w.active.vm.fuel+346int*nodes.len()+
+                (if init.first() {85+init.machine_cost()} else {59int}) == a.active.vm.fuel
+            &&& w.heaps.len() > 0 && z.valid() && l.len() == 4 && l[0] == a.active.slots[1]
+            &&& 0 < l[0].value < l[2].value < l[1].value < z.words().len()
+            &&& z.words()[l[0].value as int]@ == ascii_column(prefix)
+            &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+            &&& z.words()[l[2].value as int]@ == ascii_column(runtime+body)
+        }),
+    {
+        init.render_runtime_prepare(fs,bytes,ordered,render,machine,source,nodes,obs,views,runtime,prefix);
+        self.render_copy_publish(fs,bytes,ordered,render,source,nodes,obs,views,runtime,prefix,copy,tail);
     }
 }
 

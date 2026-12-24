@@ -7851,13 +7851,147 @@ mod call_regressions {
     }
 
     #[test]
+    fn render_runtime_entry_checks_the_branch_machine_and_opening_line() {
+        let init = "runtime len not if runtime 1 machine drop runtime `fn main(){` output_line drop end";
+        assert_eq!(COMPILER.matches(init).count(), 1);
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+        let mut mismatches = Vec::new();
+        for (from, to) in [
+            ("runtime len", "prefix len"),
+            ("len not", "len len"),
+            ("runtime 1", "prefix 1"),
+            ("runtime 1", "runtime 0"),
+            ("machine drop", "append_word drop"),
+            ("machine drop", "machine >at"),
+            ("runtime `fn", "prefix `fn"),
+            ("fn main", "fn Main"),
+            ("output_line drop", "append_word drop"),
+            ("output_line drop", "output_line >at"),
+        ] {
+            assert_eq!(init.matches(from).count(), 1);
+            let code = COMPILER.replacen(init, &init.replacen(from, to, 1), 1);
+            let fs = source::parse(code.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            let verdict = crate::check_compiler_entry(code.as_bytes());
+            eprintln!("{from} -> {to}: {verdict:?}");
+            let expected = match to {
+                "prefix 1" | "prefix `fn" => "compiler source: invalid parse or column proof arguments",
+                _ => "compiler source: invalid render runtime initialization",
+            };
+            if verdict.as_ref().err().map(String::as_str) != Some(expected) {
+                mismatches.push((from, to, verdict));
+            }
+        }
+        assert!(mismatches.is_empty(), "unexpected runtime verdicts {mismatches:?}");
+    }
+
+    fn render_inputs<'a>(fs: &'a [Function], render: usize, src: &[u8], intro: &[u8])
+        -> (Interpreter<'a>, [Word; 64])
+    {
+        use omega64lang_core::business_input::NAMES;
+        let mut vm = interpreter(fs, TICK_LIMIT);
+        vm.bytes = COMPILER.as_bytes();
+        let source = vm.allocate(src).unwrap();
+        let prefix = vm.allocate(b"program").unwrap();
+        let mut args = vec![source];
+        vm.call(fs.len()-1, front_id(fs, "fn op_names "), ROOT_FRAME, &mut args, |e| e).unwrap();
+        let names = args[1];
+        // Both production modes allocate runtime immediately after the names.
+        let runtime = vm.allocate(intro).unwrap();
+        assert_eq!(runtime.value, names.value+34);
+        vm.call(render, front_id(fs, "fn parse "), ROOT_FRAME, &mut args, |e| e).unwrap();
+        let [rows] = args.as_slice() else { panic!("parse return stack {args:?}"); };
+        let prior = vm.heap.buffers();
+        assert!(bound_parse(src, &prior[rows.value as usize]));
+        assert_eq!(prior[names.value as usize].len(), NAMES.len());
+        for (j, name) in NAMES.iter().enumerate() {
+            let handle = prior[names.value as usize][j];
+            assert_eq!(handle, names.value+1+j as u64);
+            assert_eq!(vm.bytes(handle).unwrap(), name.as_bytes());
+        }
+        let mut slots = [Word::default(); 64];
+        slots[..5].copy_from_slice(&[source, prefix, names, runtime, *rows]);
+        (vm, slots)
+    }
+
+    #[test]
+    fn render_runtime_vm_appends_the_entry_once_and_reuses_it() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+        let intro = format!("{prefix}fn main(){{\n");
+        let saved = [Word { value: 7, origin: Some((1, 0)) }, literal(99)];
+        let guard = 1 + 3 + 7 + 1; // runtime, len, not, If
+        // Measured independently by actual_machine_body_replays_under_bound
+        // for this machine source, including the two argument transfers.
+        let machine = 1_330_004;
+        let line = guard + 2 + machine + 2 + 2; // arguments, machine, drop, output arguments
+        let first = line + 18 + 2; // output_line, drop, then the free End
+        let pause = |vm: &mut Interpreter<'_>, mut slots: [Word; 64], reuse: bool, ticks: usize, pc: usize| {
+            let runtime = slots[3];
+            let original = slots;
+            let prior = vm.heap.buffers().to_vec();
+            // Observe both sides of the runtime handle during the full machine
+            // call on successive boundaries. Reuse must not write any old word.
+            vm.stats.fields = Some(if reuse { (0, prior.len()) }
+                else if pc <= 23 { (0, runtime.value as usize) }
+                else { (runtime.value+1, prior.len()) });
+            let mut stack = saved.to_vec();
+            let start = vm.stats.ticks;
+            vm.fuel = ticks;
+            let frame = ReplayFrame { pc: 13, base: saved.len(), depth: 2 };
+            let err = vm.function(render, &mut slots, frame, &mut stack).unwrap_err();
+            let why = if matches!(pc, 19 | 23) { "tick limit exceeded while entering function" }
+                      else { "tick limit exceeded" };
+            assert_eq!(err, format!("fn {render}, source byte {}: {why}", fs[render].code[pc].pos));
+            assert_eq!((vm.stats.ticks-start, vm.fuel), (ticks, 0));
+            assert_eq!(slots, original);
+            assert_eq!(&stack[..saved.len()], &saved);
+            let active = &stack[saved.len()..];
+            match pc {
+                16 => {
+                    assert_eq!(active.len(), 1);
+                    assert_eq!((active[0].value, active[0].origin.is_some()), (u64::from(!reuse), true));
+                }
+                19 => assert_eq!(active, [runtime, literal(1)]),
+                23 => {
+                    assert_eq!(active.len(), 2);
+                    assert_eq!(active[0], runtime);
+                    assert_eq!(vm.bytes(active[1].value).unwrap(), b"fn main(){");
+                }
+                24 => assert_eq!(active, [literal(0)]),
+                26 => assert!(active.is_empty()),
+                _ => unreachable!(),
+            }
+            let text = vm.bytes(runtime.value).unwrap();
+            if reuse || pc < 23 {
+                assert_eq!(vm.heap.buffers(), prior);
+            } else {
+                assert_eq!(text, if pc == 23 { prefix.as_bytes() } else { intro.as_bytes() });
+                for (id, buffer) in prior.iter().enumerate() {
+                    if id != runtime.value as usize { assert_eq!(&vm.heap.buffers()[id], buffer); }
+                }
+            }
+            assert!(vm.files.is_empty());
+            eprintln!("reuse={reuse}, PC={pc}, ticks={ticks}, runtime bytes={}, active={active:?}", text.len());
+        };
+        for (ticks, pc) in [(guard-1, 16), (guard+2, 19), (line, 23), (first-1, 24), (first, 26)] {
+            let (mut vm, slots) = render_inputs(&fs, render, b"plus 1 0 0\n", b"");
+            pause(&mut vm, slots, false, ticks, pc);
+            if pc == 26 {
+                // Re-enter with the same heap and the handle filled by machine and output_line.
+                pause(&mut vm, slots, true, guard-1, 16);
+                pause(&mut vm, slots, true, guard, 26);
+            }
+        }
+    }
+
+    #[test]
     fn render_loop_vm_visits_rows_and_charges_final_check() {
         use omega64lang_core::business_input::NAMES;
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let render = front_id(&fs, "fn render ");
         let publish = front_id(&fs, "fn publish ");
-        let parse = front_id(&fs, "fn parse ");
-        let op_names = front_id(&fs, "fn op_names ");
         let examples = [
             ("plus 1 0 0\n", 22, "let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\n"),
             ("times $0 2 0\n", 23, "let v1=m_row(\"times\",1,23,v0,2u64,0u64);\n"),
@@ -7882,30 +8016,11 @@ mod call_regressions {
             // Each sample runs from the allocation at PC26 with the
             // real name and parse tables. Limit fuel to expose a boundary.
             let pause = |id: usize, pc: usize, ticks: usize, i: usize, transferred: usize| {
-                let mut vm = interpreter(&fs, TICK_LIMIT);
-                vm.bytes = COMPILER.as_bytes();
-                let source = vm.allocate(src.as_bytes()).unwrap();
-                let prefix = vm.allocate(b"program").unwrap();
-                let runtime = vm.allocate(intro.as_bytes()).unwrap();
-                let mut args = vec![source];
-                vm.call(fs.len()-1, op_names, ROOT_FRAME, &mut args, |e| e).unwrap();
-                let names = args[1];
-                vm.call(render, parse, ROOT_FRAME, &mut args, |e| e).unwrap();
-                let [rows] = args.as_slice() else { panic!("parse return stack {args:?}"); };
-                let rows = *rows;
+                let (mut vm, mut slots) = render_inputs(&fs, render, src.as_bytes(), intro.as_bytes());
+                let [_, prefix, names, runtime, rows, ..] = slots;
                 let prior = vm.heap.buffers().to_vec();
                 assert_eq!(prior[rows.value as usize].len(), 11*n);
-                assert!(bound_parse(src.as_bytes(), &prior[rows.value as usize]));
-                assert_eq!(prior[names.value as usize].len(), NAMES.len());
-                for (j, name) in NAMES.iter().enumerate() {
-                    let handle = prior[names.value as usize][j];
-                    assert_eq!(handle, names.value+1+j as u64);
-                    assert_eq!(vm.bytes(handle).unwrap(), name.as_bytes());
-                }
                 let rust = literal(prior.len() as u64);
-                let mut slots = [Word::default(); 64];
-                slots[..4].copy_from_slice(&[source, prefix, names, runtime]);
-                slots[4] = rows;
                 let mut expected_slots = slots;
                 let mut stack = saved.to_vec();
                 let start = vm.stats.ticks;
@@ -8085,37 +8200,43 @@ mod call_regressions {
         let goals = b"plus 1 0 0 1\ntimes 1 2 0 2\n";
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
         let trusted = format!("{prefix}fn main(){{\n}}\n");
-        let before_close = format!(concat!(
-            "{}fn main(){{\n",
+        let body = concat!(
             "let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\n",
             "let v1=m_row(\"times\",1,23,v0,2u64,0u64);\n",
-        ), prefix);
+        );
+        let before_close = format!("{prefix}fn main(){{\n{body}");
         let (rust, nodes, rows) = saved_render(COMPILER, src);
         assert_eq!(rust, format!("{before_close}}}\n").as_bytes());
         assert_eq!(check_business(src, goals, &rust, trusted.as_bytes()).unwrap(), prefix.as_bytes());
 
         let tail = "rust `}` output_line drop\n  prefix `.rs` rust publish drop";
-        assert_eq!(COMPILER.matches(tail).count(), 1);
         let line = 1 + before_close.bytes().filter(|&b| b == b'\n').count();
         let at = before_close.len();
-        for (to, bytes, error) in [
-            ("rust `]` output_line drop\n  prefix `.rs` rust publish drop",
+        for (from, to, bytes, error) in [
+            ("runtime `fn main(){` output_line", "runtime `fn Main(){` output_line",
+             format!("{prefix}fn Main(){{\n{body}}}\n"),
+             format!("business entry: line {}, byte {}: expected 0x6d, got 0x4d", line-3, prefix.len()+3)),
+            // The wrong length skips initialization because "program" is nonempty.
+            ("runtime len not if", "prefix len not if", format!("{body}}}\n"),
+             "trusted business prefix: line 1, byte 0: mismatch".to_owned()),
+            (tail, "rust `]` output_line drop\n  prefix `.rs` rust publish drop",
              format!("{before_close}]\n"),
              format!("business entry end: line {line}, byte {at}: expected 0x7d, got 0x5d")),
-            ("runtime `}` output_line drop\n  prefix `.rs` rust publish drop",
+            (tail, "runtime `}` output_line drop\n  prefix `.rs` rust publish drop",
              before_close.clone(),
              format!("business entry end: line {line}, byte {at}: expected 0x7d, got EOF")),
-            ("rust `}` output_line drop\n  prefix `.rs` runtime publish drop",
+            (tail, "rust `}` output_line drop\n  prefix `.rs` runtime publish drop",
              format!("{prefix}fn main(){{\n"),
              format!("business Rust row 0: line {}, byte {}: expected 0x6c, got EOF",
-                 line-2, at-"let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\nlet v1=m_row(\"times\",1,23,v0,2u64,0u64);\n".len())),
+                 line-2, at-body.len())),
         ] {
-            let changed = COMPILER.replacen(tail, to, 1);
+            assert_eq!(COMPILER.matches(from).count(), 1);
+            let changed = COMPILER.replacen(from, to, 1);
             let (bad, same_nodes, same_rows) = saved_render(&changed, src);
             assert_eq!((&same_nodes, &same_rows), (&nodes, &rows), "{to}");
             assert_eq!(bad, bytes.as_bytes(), "{to}");
             assert_eq!(check_business(src, goals, &bad, trusted.as_bytes()).unwrap_err(), error);
-            eprintln!("{to}: {error}");
+            eprintln!("{to}: {} bytes instead of {}, {error}", bad.len(), rust.len());
         }
     }
 
