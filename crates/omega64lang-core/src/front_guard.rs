@@ -31,6 +31,8 @@ mod parse_progress;
 mod legal_progress;
 #[cfg(verus_keep_ghost)]
 mod names_progress;
+#[cfg(verus_keep_ghost)]
+mod ordered_progress;
 mod fence;
 mod row_code;
 pub use fence::{check_names_fence, check_plan, fence_plan, Marks, Plan};
