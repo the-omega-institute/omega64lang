@@ -34378,6 +34378,13 @@ impl RenderRuntime {
         let x = self.body;
         let v = x.at;
         &&& x.steps(fs,render,20,22) && OrderedTransition::discard(v[20],fs,x.ready[20])
+        &&& self.after_drop(fs,bytes,render)
+    }
+
+    spec fn after_drop(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
+        let x = self.body;
+        let v = x.at;
+        &&& x.steps(fs,render,21,22)
         &&& v[22].moved(fs,bytes,v[23],x.ready[22])
         &&& self.line.output_line_steps(fs,self.newline,v[23],v[24])
         &&& x.steps(fs,render,24,25) && OrderedTransition::discard(v[24],fs,x.ready[24])
@@ -35353,7 +35360,9 @@ impl RenderLoop {
                 v[115].active.vm.stack == seq![expansion::lit(1),expansion::lit(n as u64),expansion::lit((n+1) as u64),expansion::lit((n+35) as u64)]
             }),
             RenderParse::ordinary_parse_result(v,parse), run.ordinary_parse_restored(v,parse,render,cells),
-            init.ordinary_machine(v,run,render,machine,cells), 144+run.writes.ready.len() < i, ({
+            init.ordinary_machine(v,run,render,machine,cells),
+            init.ordinary_returned(fs,v,run,render,cells,runtime),
+            146+run.writes.ready.len()+init.machine.ready.len() < i, ({
             let rust = runtime + crate::business_render::statement_body(
                 crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
             let j = i+10;
@@ -35379,7 +35388,7 @@ impl RenderLoop {
         init.ordinary_branches(fs,bytes,v,run,parse,render,machine,parent,pc,row,source,cells,nodes,obs,views,runtime);
         self.render_parse_publish(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,t,row,
             source,cells,nodes,obs,views,runtime,main_prefix(),run,init,copy,tail);
-        let done = 144+run.writes.ready.len() as int;
+        let done = 146+run.writes.ready.len() as int+init.machine.ready.len() as int;
         if i <= done {
             RowTrace::ordinary_parse_fuel(fs,bytes,v,i,done);
             assert(false);
@@ -36157,15 +36166,21 @@ impl RenderRuntime {
         &&& self.machine.points[0] == v[i+11]
     }
 
-    // This suffix starts *inside* machine. In particular it does not
-    // stipulate that the outer call has passed the right two operands.
+    // The machine segment and the drop are positions in this same VM.
+    // The independent output-line trace begins after the drop.
     #[verifier::opaque]
     pub closed spec fn ordinary_runtime_suffix(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
         run:RenderParse,render:usize,runtime:Seq<u8>) -> bool {
         let d = 123+run.writes.ready.len() as int;
         &&& run.ordinary_guard_at(fs,v,d)
         &&& self.ordinary_runtime_at(fs,v,d+10)
-        &&& self.machine_body(fs,bytes,runtime) && self.after_machine(fs,bytes,render)
+        &&& self.ordinary_machine_at(fs,v,d+21,runtime)
+        &&& self.after_drop(fs,bytes,render)
+        &&& ({
+            let q = d+22+self.machine.ready.len() as int;
+            &&& q+1 < v.len() && self.body.at[21] == v[q+1]
+            &&& self.body.ready[20] == v[q].dispatch_input(fs,v[q+1])
+        })
     }
 
     #[verifier::spinoff_prover]
@@ -36213,14 +36228,25 @@ impl RenderRuntime {
     proof fn ordinary_runtime_enter(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,
         render:usize,machine:usize,runtime:Seq<u8>)
         requires vm_prefix(fs,bytes,v), neg_code(fs,0), render_runtime_code(fs,bytes,render,machine),
-            self.ordinary_runtime_at(fs,v,i), self.machine_body(fs,bytes,runtime),
-            self.after_machine(fs,bytes,render), self.first(), ({
+            render_writes(fs,render), exists |mask:Seq<RenderMask>| #[trigger] render_masks(fs,mask,render),
+            self.ordinary_runtime_at(fs,v,i), self.ordinary_machine_at(fs,v,i+11,runtime),
+            self.after_drop(fs,bytes,render), ({
+                let q = i+12+self.machine.ready.len() as int;
+                &&& q+1 < v.len() && self.body.at[21] == v[q+1]
+                &&& self.body.ready[20] == v[q].dispatch_input(fs,v[q+1])
+            }), self.first(), ({
                 let a = v[i];
                 &&& a.active.id == render && a.active.vm.frame.pc == 13 && a.active.slots.len() == 12
                 &&& a.active.vm.stack.len() == a.active.vm.frame.base
                 &&& a.heaps.len() > 0 && a.heaps.last().valid()
+                &&& 0 < a.active.slots[3].value < a.heaps.last().words().len()
             }),
-        ensures self.steps(fs,bytes,render,runtime), ({
+        ensures self.steps(fs,bytes,render,runtime), self.ordinary_resumed(fs,v,i+11,render,runtime), ({
+            let q = i+12+self.machine.ready.len() as int;
+            &&& q+1 < v.len() && v[q+1].active.vm.frame.pc == 21
+            &&& v[q+1].active.vm.fuel+2 == v[q].active.vm.fuel
+            &&& v[q+1].active.vm.stack == v[q].active.vm.stack.drop_last()
+        }), ({
             let a = v[i];
             let c = v[i+11];
             &&& v[i+7].active.vm.stack.last().value == 1
@@ -36252,7 +36278,9 @@ impl RenderRuntime {
         assert(v[i+10].active.kind(fs) == Kind::Call(machine));
         RowTrace::launch_vm_step(fs,bytes,v,i+10);
         assert(v[i+10].call(fs,v[i+11]));
-        assert(self.machine_steps(fs,bytes,runtime));
+        reveal(render_writes);
+        self.ordinary_machine_resume(fs,bytes,v,i+11,render,machine,runtime);
+        self.ordinary_machine_drop(fs,bytes,v,i+12+self.machine.ready.len() as int,render,machine);
     }
 }
 
@@ -36286,7 +36314,7 @@ impl RenderRuntime {
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>)
         requires vm_prefix(fs,bytes,v), v.len() > 120, v[0].heaps.len() > 0,
             v[120].active.vm.stack.len() > 0, neg_code(fs,0), render_genesis_code(fs,bytes,render),
-            render_runtime_code(fs,bytes,render,machine), render_rows(fs,parse,render,parent,pc),
+            render_runtime_code(fs,bytes,render,machine), render_rows(fs,parse,render,parent,pc), render_writes(fs,render),
             exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
             run.parsing(fs,bytes,render,v[120].active.vm.stack.last().value,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
@@ -36299,6 +36327,7 @@ impl RenderRuntime {
             }),
         ensures run.guard(fs,render,self.body.at[13]), self.steps(fs,bytes,render,runtime),
             self.ordinary_machine(v,run,render,machine,cells),
+            self.ordinary_returned(fs,v,run,render,cells,runtime),
     {
         reveal(RenderRuntime::ordinary_runtime_suffix);
         let t = v[120].active.vm.stack.last().value;
@@ -36314,11 +36343,251 @@ impl RenderRuntime {
         assert(v[d+9].active.vm.stack.last().value == 0);
         assert(a.active.slots[3] == v[115].active.vm.stack[3]);
         assert(self.first());
+        assert(0 < a.active.slots[3].value < t);
         self.ordinary_runtime_enter(fs,bytes,v,d+10,render,machine,runtime);
+        let q = d+22+self.machine.ready.len() as int;
+        assert(v[d+20].heaps.last() == a.heaps.last());
+        assert(t != v[d+21].active.slots[0].value);
+        assert(v[q].heaps.last().words()[t as int] == v[d+20].heaps.last().words()[t as int]);
+        assert(v[d+20].active.vm.fuel+14 == a.active.vm.fuel);
         assert(v[d+21].heaps.last().words()[t as int]@ == cells);
         assert(v[d+21].active.vm.fuel+33 == v[d].active.vm.fuel);
     }
 }
+
+impl RowTrace {
+    // An inner return can have the very same value and price as an
+    // outer return. Search the caller depths, not the dispatched opcodes.
+    spec fn ordinary_shallower(v:Seq<RowPoint>,m:int) -> Seq<bool> {
+        Seq::new((v.len()-m) as nat,|j:int| v[m+j].callers.len() < v[m].callers.len())
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_first_shallow(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,m:int)
+        requires vm_prefix(fs,bytes,v), 0 <= m < v.len(),
+        ensures match Self::ordinary_shallower(v,m).index_of_first(true) {
+            None => forall |j:int| m <= j < v.len() ==>
+                v[m].callers.len() <= (#[trigger] v[j]).callers.len(),
+            Some(k) => {
+                let q = m+k;
+                &&& m < q < v.len()
+                &&& v[q-1].resume(fs,v[q])
+                &&& v[q].callers.len()+1 == v[q-1].callers.len() == v[m].callers.len()
+                &&& forall |j:int| m <= j < q ==> {
+                    let a = #[trigger] v[j];
+                    &&& v[m].callers.len() <= a.callers.len()
+                    &&& j < q-1 && a.callers.len() == v[m].callers.len() ==>
+                        !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+                }
+            }
+        },
+    {
+        let s = Self::ordinary_shallower(v,m);
+        s.index_of_first_ensures(true);
+        match s.index_of_first(true) {
+            None => {
+                assert forall |j:int| m <= j < v.len() implies
+                    v[m].callers.len() <= (#[trigger] v[j]).callers.len() by {
+                    assert(s[j-m] != true);
+                }
+            },
+            Some(k) => {
+                let q = m+k;
+                assert(!s[0]);
+                assert(v[q].callers.len() < v[m].callers.len());
+                assert(!s[k-1]);
+                Self::launch_vm_step(fs,bytes,v,q-1);
+                assert(v[q-1].resume(fs,v[q]));
+                assert forall |j:int| m <= j < q implies ({
+                    let a = #[trigger] v[j];
+                    &&& v[m].callers.len() <= a.callers.len()
+                    &&& j < q-1 && a.callers.len() == v[m].callers.len() ==>
+                        !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+                }) by {
+                    assert(!s[j-m]);
+                    if j < q-1 {
+                        assert(!s[j+1-m]);
+                        Self::launch_vm_step(fs,bytes,v,j);
+                    }
+                }
+            },
+        }
+    }
+
+    // The observed segment ends just before the first shallower state.
+    // The caller supplies the footprint and generated bytes separately.
+    spec fn ordinary_machine_slice(self,fs:Seq<Function>,v:Seq<RowPoint>,m:int) -> bool {
+        let n = self.ready.len();
+        let d = v[m].active.slots[0].value;
+        let limit = v[m].heaps.last().words().len();
+        &&& 0 <= m < v.len()
+        &&& Self::ordinary_shallower(v,m).index_of_first(true) == Some(n as int+1)
+        &&& self.points == v.subrange(m,m+n+1)
+        &&& self.ready == Seq::new(n,|j:int| v[m+j].dispatch_input(fs,v[m+j+1]))
+        &&& forall |j:int| 0 <= j < n ==> {
+            let a = (#[trigger] self.points[j]).active;
+            &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,0,d as nat)
+            &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(d+1) as u64,limit)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_machine_project(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,m:int)
+        requires vm_prefix(fs,bytes,v), self.ordinary_machine_slice(fs,v,m),
+            v[m].heaps.len() > 0, v[m].active.slots[0].value < v[m].heaps.last().words().len(),
+        ensures ({
+            let n = self.ready.len();
+            let q = m+n+1;
+            let a = v[m];
+            let d = a.active.slots[0].value;
+            &&& m < q < v.len() && self.points[0] == a && self.points.last() == v[q-1]
+            &&& v[q-1].resume(fs,v[q]) && v[q-1].callers.len() == a.callers.len()
+            &&& self.parse_write_inside(fs,0,n as int,a.callers.len())
+            &&& self.kept_path(fs,bytes,0,d as nat)
+            &&& self.kept_path(fs,bytes,(d+1) as u64,a.heaps.last().words().len())
+            &&& forall |j:int| m <= j < q ==> a.callers.len() <= (#[trigger] v[j]).callers.len()
+        }),
+    {
+        let n = self.ready.len();
+        let q = m+n+1;
+        let a = v[m];
+        Self::ordinary_first_shallow(fs,bytes,v,m);
+        assert(q < v.len());
+        let all = vm_trace(fs,v,(q-1) as nat);
+        vm_project(fs,bytes,v,(q-1) as nat);
+        assert forall |j:int| 0 <= j < n implies #[trigger] self.edge(fs,bytes,j) by {
+            assert(all.edge(fs,bytes,m+j));
+            assert(self.points[j] == all.points[m+j]);
+            assert(self.points[j+1] == all.points[m+j+1]);
+            assert(self.ready[j] == all.ready[m+j]);
+        }
+        assert forall |j:int| 0 <= j < n implies ({
+            let b = #[trigger] self.points[j];
+            &&& b.callers.len() >= a.callers.len()
+            &&& b.callers.len() == a.callers.len() ==> !matches!(b.active.kind(fs),Kind::Return | Kind::Finish)
+        }) by {
+            assert(self.points[j] == v[m+j]);
+        }
+        assert(self.points[0] == a && self.points.last() == v[q-1]);
+    }
+}
+
+impl RenderRuntime {
+    // PC20 is a position in the observation, not an assumption about
+    // its opcode, function, caller or price. No continuation is required
+    // in the proof that identifies the suspended frame.
+    spec fn ordinary_machine_at(self,fs:Seq<Function>,v:Seq<RowPoint>,m:int,runtime:Seq<u8>) -> bool {
+        let q = m+self.machine.ready.len()+1;
+        let d = v[m].active.slots[0].value;
+        &&& self.machine.ordinary_machine_slice(fs,v,m)
+        &&& self.body.at.len() > 20 && self.body.at[20] == v[q]
+        &&& self.machine.points.last().heaps.last().words()[d as int]@ == ascii_column(runtime)
+    }
+
+    pub open spec fn ordinary_resumed(self,fs:Seq<Function>,v:Seq<RowPoint>,m:int,
+        render:usize,runtime:Seq<u8>) -> bool {
+        let q = m+self.machine.ready.len()+1;
+        let p = v[m-1];
+        let b = v[q];
+        let d = v[m].active.slots[0].value as int;
+        &&& 0 < m < q < v.len()
+        &&& forall |j:int| m <= j < q ==> v[m].callers.len() <= (#[trigger] v[j]).callers.len()
+        &&& v[q-1].resume(fs,b) && v[q-1].callers.len() == v[m].callers.len()
+        &&& b == self.body.at[20] && b.active.id == render && b.active.vm.frame.pc == 20
+        &&& b.callers == p.callers && b.active.slots == p.active.slots
+        &&& b.active.vm.frame.base == p.active.vm.frame.base
+        &&& b.active.vm.stack.len() == p.active.vm.frame.base+1
+        &&& b.active.vm.fuel == v[q-1].active.vm.fuel
+        &&& b.active.vm.fuel+self.machine_cost() == p.active.vm.fuel && self.machine_cost() >= 2
+        &&& b.heaps.len() > 0 && b.heaps.last().valid()
+        &&& p.heaps.last().words().len() <= b.heaps.last().words().len()
+        &&& b.heaps.last().words()[d]@ == ascii_column(runtime)
+        &&& forall |j:int| 0 <= j < p.heaps.last().words().len() && j != d ==>
+            #[trigger] b.heaps.last().words()[j] == p.heaps.last().words()[j]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_machine_resume(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,m:int,
+        render:usize,machine:usize,runtime:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), render_runtime_code(fs,bytes,render,machine),
+            exists |mask:Seq<RenderMask>| #[trigger] render_masks(fs,mask,render),
+            self.ordinary_machine_at(fs,v,m,runtime), 0 < m < v.len(), ({
+                let p = v[m-1];
+                &&& p == self.body.at[19] && p.call(fs,v[m])
+                &&& p.active.id == render && p.active.vm.frame.pc == 19
+                &&& p.active.slots.len() == fs[render as int].slots
+                &&& p.active.vm.stack.len() == p.active.vm.frame.base+2
+                &&& p.heaps.len() > 0 && p.heaps.last().valid()
+                &&& 0 < p.active.vm.stack[p.active.vm.frame.base as int].value < p.heaps.last().words().len()
+            }),
+        ensures self.machine_steps(fs,bytes,runtime), self.ordinary_resumed(fs,v,m,render,runtime),
+    {
+        reveal(RenderRuntime::machine_steps);
+        let mask = choose |mask:Seq<RenderMask>| #[trigger] render_masks(fs,mask,render);
+        let p = v[m-1];
+        let d = v[m].active.slots[0].value;
+        assert(d == p.active.vm.stack[p.active.vm.frame.base as int].value);
+        crate::buffer_rules::replay_limits();
+        assert(d < u64::MAX);
+        self.machine.ordinary_machine_project(fs,bytes,v,m);
+        let q = m+self.machine.ready.len()+1;
+        assert(self.machine.points.last().resume(fs,self.body.at[20]));
+        assert(self.machine_body(fs,bytes,runtime));
+        self.render_runtime_resume(fs,bytes,render,machine,runtime,mask);
+        reveal(RenderRuntime::machine_cost);
+        assert(v[q].active.vm.fuel == v[q-1].active.vm.fuel);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_machine_drop(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,q:int,render:usize,
+        machine:usize)
+        requires vm_prefix(fs,bytes,v), render_runtime_code(fs,bytes,render,machine),
+            0 <= q && q+1 < v.len(), self.body.at[20] == v[q], self.body.at[21] == v[q+1],
+            self.body.ready[20] == v[q].dispatch_input(fs,v[q+1]),
+            self.after_drop(fs,bytes,render),
+            v[q].active.id == render, v[q].active.vm.frame.pc == 20,
+        ensures self.after_machine(fs,bytes,render),
+            v[q+1].active.vm.frame.pc == 21 && v[q+1].active.vm.fuel+2 == v[q].active.vm.fuel,
+            v[q+1].active.vm.stack == v[q].active.vm.stack.drop_last(),
+    {
+        reveal(SumPart::edge);
+        reveal(render_runtime_code);
+        let x = self.body;
+        let a = v[q];
+        let b = v[q+1];
+        crate::audit_rules::drop_row();
+        assert(a.active.kind(fs) == Kind::Op(22));
+        RowTrace::launch_vm_step(fs,bytes,v,q);
+        a.launch_vm_data(fs,bytes,b);
+        let r = vm_trace(fs,v,(q+1) as nat);
+        vm_project(fs,bytes,v,(q+1) as nat);
+        assert(r.edge(fs,bytes,q));
+        assert(r.points[q] == a && r.points[q+1] == b);
+        assert(r.ready[q] == x.ready[20]);
+        assert(a.moved(fs,bytes,b,x.ready[20]));
+        assert(a.moved(fs,seq![],b,x.ready[20]));
+        assert(x.edge(fs,render,20));
+        assert(x.steps(fs,render,20,22));
+        assert(OrderedTransition::discard(a,fs,x.ready[20]));
+        assert(ext_equal(b.active.vm.stack,a.active.vm.stack.drop_last()));
+    }
+}
+
+impl RenderRuntime {
+    pub open spec fn ordinary_returned(self,fs:Seq<Function>,v:Seq<RowPoint>,run:RenderParse,
+        render:usize,cells:Seq<u64>,runtime:Seq<u8>) -> bool {
+        let m = 144+run.writes.ready.len() as int;
+        let q = m+self.machine.ready.len()+1;
+        let t = v[120].active.vm.stack.last().value;
+        &&& self.ordinary_resumed(fs,v,m,render,runtime)
+        &&& t < v[q].heaps.last().words().len() && v[q].heaps.last().words()[t as int]@ == cells
+        &&& v[q].active.vm.fuel+run.parse_cost()+self.machine_cost()+230 == v[0].active.vm.fuel
+        &&& q+1 < v.len() && v[q+1].active.vm.frame.pc == 21
+        &&& v[q+1].active.vm.fuel+2 == v[q].active.vm.fuel
+        &&& v[q+1].active.vm.stack == v[q].active.vm.stack.drop_last()
+    }
+}
+
 /// A segment includes its source, seven numeric fields, publication in
 /// parts and the status selected by the observed rule search.
 pub struct OrderedPart {

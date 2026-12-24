@@ -8133,6 +8133,75 @@ mod call_regressions {
     }
 
     #[test]
+    fn ordinary_machine_resumes_render_only_after_its_helpers_return() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let machine = front_id(&fs, "fn machine ");
+        let arithmetic = front_id(&fs, "fn arithmetic ");
+        let (rows, returned, resume) = ordinary_parse_return();
+        let (at, call) = (returned+32, resume+21); // render PC19
+        let (prior, args) = ordinary_pause(&fs, at, call, render, 19);
+        assert_eq!(args, [literal(41), literal(1)]);
+        assert_eq!(prior.heap.buffers()[42], rows);
+        let done = at + MACHINE_TICKS;
+        let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+        // Keep a full instruction trace only for the return boundary.
+        let (vm, stack, err) = ordinary_render(traced_interpreter(&fs, done), COMPILER, PAIR_SOURCE);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        let outer = (call+1..steps.len()).find(|&i| steps[i].frame.depth < child.depth).unwrap();
+        let caller = &steps[call];
+        assert_eq!((caller.id, caller.frame.pc, caller.stack_len, caller.ticks), (render, 19, 2, at));
+        assert_eq!(checked_selector_frame(&fs, steps, call+1, machine, child, at+2), Ok((outer, done)));
+        let first = (call+1..outer).find(|&i| {
+            let s = &steps[i];
+            fs[s.id].code[s.frame.pc].kind == Kind::Finish
+        }).unwrap();
+        // Both calls return zero. At the first Finish the runtime is still empty.
+        assert_eq!(steps[first].id, front_id(&fs, "fn binding "));
+        assert_eq!((steps[first+1].id, steps[first+1].frame.depth), (arithmetic, 4));
+        let (short, early) = ordinary_pause(&fs, steps[first].ticks, first+1, arithmetic, 7);
+        assert_eq!(early, [literal(0)]);
+        assert!(short.heap.buffers()[41].is_empty());
+        assert_eq!(short.heap.buffers()[42], rows);
+        assert!(short.stats.selector.as_ref().unwrap().steps[call].after.is_none());
+        let end = caller.after.unwrap();
+        assert_eq!((end.end, end.next, end.ticks), (outer, Some(20), done));
+        let last = &steps[outer-1];
+        assert_eq!((last.id, last.frame_start, last.ticks), (machine, call+1, done));
+        assert_eq!(fs[machine].code[last.frame.pc].kind, Kind::Finish);
+        let back = &steps[outer];
+        assert_eq!((back.id, back.frame_start, back.frame), (render, 116, ReplayFrame { pc: 20, ..caller.frame }));
+        assert_eq!((back.ticks, back.stack_len, steps.len()), (done, 1, outer+1));
+        assert!(back.after.is_none());
+        assert_eq!(stack, early);
+        for (id, old) in prior.heap.buffers().iter().enumerate() {
+            if id != 41 { assert_eq!(&vm.heap.buffers()[id], old); }
+        }
+        let check = |vm: &Interpreter<'_>, err: &str, ticks: usize, id: usize, pc: usize| {
+            assert_eq!(err, format!("fn {id}, source byte {}: tick limit exceeded", fs[id].code[pc].pos));
+            assert_eq!((vm.stats.ticks, vm.fuel), (ticks, 0));
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+            assert_eq!(vm.bytes(41).unwrap(), prefix.as_bytes());
+            assert_eq!(vm.heap.buffers()[42], rows);
+            eprintln!("ticks={ticks}, step={}, PC={pc}, runtime={} bytes, {err}",
+                vm.stats.instructions-1, prefix.len());
+        };
+        check(&vm, &err, done, render, 20);
+        drop(vm);
+        // The bytes are complete before machine pushes zero. Drop consumes two ticks.
+        for (ticks, id, pc, index, height) in [
+            (done-1, machine, 43, outer-2, 0), (done+1, render, 20, outer, 1),
+            (done+2, render, 21, outer+1, 0),
+        ] {
+            let (vm, stack, err) = ordinary_render(interpreter(&fs, ticks), COMPILER, PAIR_SOURCE);
+            check(&vm, &err, ticks, id, pc);
+            assert_eq!(vm.stats.instructions as usize, index+1);
+            assert_eq!(stack, early[..height]);
+        }
+    }
+
+    #[test]
     fn ordinary_launch_detects_equal_length_swapped_names() {
         use omega64lang_core::business_input::NAMES;
         let changed = COMPILER.replacen("t `meet` push t `plus` push", "t `plus` push t `meet` push", 1);
