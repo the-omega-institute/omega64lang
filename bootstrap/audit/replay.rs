@@ -54,6 +54,7 @@ struct ParseVisit {
 #[cfg(test)]
 struct SelectorTrace {
     parent: usize,
+    parent_frame_start: usize,
     cuts: [usize; 4],
     steps: Vec<SelectorStep>,
 }
@@ -92,7 +93,7 @@ impl SelectorTrace {
         &mut self, id: usize, frame_start: usize, frame: ReplayFrame, ticks: usize,
         slots: &[Word], stack: &[Word],
     ) -> usize {
-        let cut = (frame_start == 0 && id == self.parent && self.cuts.contains(&frame.pc))
+        let cut = (frame_start == self.parent_frame_start && id == self.parent && self.cuts.contains(&frame.pc))
             .then(|| SelectorCut {
                 table: slots[0], at: slots[5], row: slots[6], op: slots[7], stack: stack.to_vec(),
             });
@@ -1360,7 +1361,7 @@ mod call_regressions {
     fn traced_interpreter(functions: &[Function], fuel: usize) -> Interpreter<'_> {
         let mut vm = interpreter(functions, fuel);
         vm.stats.selector = Some(SelectorTrace {
-            parent: functions.len() - 1, cuts: [usize::MAX; 4], steps: Vec::new(),
+            parent: functions.len() - 1, parent_frame_start: 0, cuts: [usize::MAX; 4], steps: Vec::new(),
         });
         vm
     }
@@ -6115,7 +6116,7 @@ mod call_regressions {
         stack.insert(0, prefix);
         let entry = vm.stats.ticks + fs[parent].args;
         vm.stats.selector = Some(SelectorTrace {
-            parent, cuts: [55, 105, 117, 118], steps: Vec::new(),
+            parent, parent_frame_start: 0, cuts: [55, 105, 117, 118], steps: Vec::new(),
         });
         vm.call(fs.len() - 1, parent, ROOT_FRAME, &mut stack, |err| err).unwrap();
         let mut trace = vm.stats.selector.unwrap();
@@ -6241,7 +6242,7 @@ mod call_regressions {
             let entry_ticks = vm.stats.ticks + graph[id].args;
             vm.fuel = budget - vm.stats.ticks;
             vm.stats.selector = Some(SelectorTrace {
-                parent: id, cuts: [a, b, call, resume], steps: Vec::new(),
+                parent: id, parent_frame_start: 0, cuts: [a, b, call, resume], steps: Vec::new(),
             });
             let status = vm.call(graph.len() - 1, id, ROOT_FRAME, &mut stack, |e| e);
             assert_eq!(vm.stats.ticks + vm.fuel, budget);
@@ -8268,6 +8269,83 @@ mod call_regressions {
             assert_eq!(runtime, &intro.as_bytes()[..len]);
             eprintln!("ticks={}, step={}, PC={pc}, runtime={len}, stack={stack:?}, {err}", done+cost, outer+index);
         }
+        ordinary_render_exits_only_after_break(fs, done+32, outer+24, rust, rows, &intro);
+    }
+
+    fn ordinary_render_exits_only_after_break(
+        fs: &[Function], start: usize, head: usize, rust: usize, rows: &[u64], intro: &str,
+    ) {
+        let render = front_id(fs, "fn render ");
+        let done = start + 346*2 + 11;
+        // Follow the same nested render in ordinary main through both rows and the exit test.
+        let mut input = interpreter(fs, done);
+        input.stats.selector = Some(SelectorTrace {
+            parent: render, parent_frame_start: 116, cuts: [34, 35, 36, 56], steps: Vec::new(),
+        });
+        let (vm, stack, err) = ordinary_render(input, COMPILER, PAIR_SOURCE);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(fs[render].code[35].kind, Kind::Op(10));
+        assert_eq!(fs[render].code[56].kind, Kind::Call(front_id(fs, "fn rust_row ")));
+        assert_eq!(rows.len(), 22);
+        let mut heads = steps.iter().enumerate().filter_map(|(i, s)| {
+            (s.id == render && s.frame_start == 116 && s.frame.pc == 31).then_some(i)
+        });
+        for row in 0..=2 {
+            let i = heads.next().unwrap();
+            if row == 0 {
+                assert_eq!(i, head);
+            } else {
+                let back = &steps[i-1];
+                assert_eq!((back.id, back.frame_start, fs[render].code[back.frame.pc].kind),
+                    (render, 116, Kind::End(Some(31))));
+            }
+            let t = start + 346*row;
+            let branch = if row == 2 { 37 } else { 39 };
+            for (offset, pc, cost, height) in [
+                (0,31,0,0), (1,32,1,0), (2,33,2,1), (3,34,3,2),
+                (4,35,6,2), (5,36,10,1), (6,branch,11,0),
+            ] {
+                let s = &steps[i+offset];
+                assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
+                    (render, 116, pc, t+cost, height));
+            }
+            let cut = |offset: usize| steps[i+offset].cut.as_ref().unwrap().stack.as_slice();
+            let cursor = cut(3)[0];
+            let result = cut(5)[0];
+            eprintln!("step={i} ticks={t} len={:?} eq={:?} result={result:?} next={branch}", cut(3), cut(4));
+            assert_eq!((cursor.value, cursor.origin.is_some()), (11*row as u64, row != 0));
+            assert_eq!(cut(3), [cursor, literal(42)]);
+            assert_eq!(cut(4), [cursor, literal(22)]);
+            assert_eq!((result.value, result.origin.is_some()), (u64::from(row == 2), true));
+            let after = steps[i+5].after.unwrap();
+            assert_eq!((after.next, after.end, after.ticks), (Some(branch), i+6, t+11));
+            if row < 2 {
+                let call = &steps[i+23];
+                assert_eq!((call.frame.pc, call.ticks), (56, t+11+29));
+                let args = cut(23);
+                let index = args[1];
+                assert_eq!((index.value, index.origin.is_some()), (row as u64, true));
+                let name = literal(7 + rows[11*row]); // table 7 stores names at opcode offset 1..33
+                assert_eq!(args, [literal(rust as u64), index, name, literal(42), cursor]);
+                eprintln!("step={} ticks={} rust_row={args:?}", i+23, call.ticks);
+            } else {
+                // Break has a distinct step even though it costs zero ticks.
+                assert_eq!(fs[render].code[37].kind, Kind::Break(63));
+                let exit = steps[i+6].after.unwrap();
+                assert_eq!((exit.next, exit.end, exit.ticks), (Some(63), i+7, done));
+                let tail = &steps[i+7];
+                assert_eq!((tail.id, tail.frame_start, tail.frame.pc, tail.ticks), (render, 116, 63, done));
+                assert!(tail.after.is_none() && steps.len() == i+8);
+            }
+        }
+        assert!(heads.next().is_none());
+        assert_eq!(err, format!("fn {render}, source byte {}: tick limit exceeded", fs[render].code[63].pos));
+        assert_eq!((vm.stats.ticks, vm.fuel), (done, 0));
+        assert!(stack.is_empty() && vm.files.rust.is_none() && vm.files.nodes.is_none());
+        assert_eq!(vm.heap.buffers()[42], rows);
+        assert_eq!(vm.bytes(41).unwrap(), intro.as_bytes());
+        assert_eq!(vm.bytes(rust as u64).unwrap(), format!("{intro}{PAIR_BODY}").as_bytes());
+        eprintln!("steps={} ticks={done} break=37 exit=63 {err}", steps.len());
     }
 
     #[test]
