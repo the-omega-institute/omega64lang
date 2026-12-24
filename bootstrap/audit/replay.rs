@@ -12432,7 +12432,11 @@ mod call_regressions {
         let other = change_operand_code("op k views k get compatible not",
             "op k views 0 get compatible not")
             .replacen("views 0 get >x", "op k views k get compatible drop views 0 get >x", 1);
-        for wrong in [change_operand_code(test, changed), moved.replacen(test, changed, 1), other] {
+        for wrong in [
+            change_operand_code(test, changed), moved.replacen(test, changed, 1), other,
+            change_operand_code("2 >k\n  loop", "0 >op 2 >k\n  loop"),
+            change_operand_code("2 >k\n  loop", "0 >views 2 >k\n  loop"),
+        ] {
             assert_eq!(crate::check_compiler_entry(wrong.as_bytes()).unwrap_err(),
                 "compiler source: invalid operand scan or row arguments");
         }
