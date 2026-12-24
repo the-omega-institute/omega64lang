@@ -12412,10 +12412,13 @@ mod call_regressions {
 
     #[test]
     fn operand_rate_entry_rejects_wrong_call_and_loop_paths() {
+        let layout = "op views line layout";
         let spaced = change_operand_code(
             OPERAND_NUMBER,
             "token  start\t radix\n    err # same operands\n    number >raw",
         );
+        crate::check_compiler_entry(spaced.as_bytes()).unwrap();
+        let spaced = change_operand_code(layout, "op\tviews # same arguments\n    line layout");
         crate::check_compiler_entry(spaced.as_bytes()).unwrap();
 
         let delegated = change_operand_code(
@@ -12434,6 +12437,11 @@ mod call_regressions {
             ("line value", change_operand_code("msg line num msg ;", "msg msg num msg ;")),
             ("field table", change_operand_code(OPERAND_TABLE, OPERAND_REBOUND)),
             ("field index", change_operand_code("fields operand get >token", "fields 1 get >token")),
+            ("layout field count", change_operand_code("fields len 4 eq not if", "fields len 5 eq not if")),
+            ("layout opcode", change_operand_code(layout, "arity views line layout")),
+            ("layout views", change_operand_code(layout, "op rows line layout")),
+            ("layout line", change_operand_code(layout, "op views k layout")),
+            ("layout target", change_operand_code(layout, "op views line compatible")),
             ("extra mask write", change_operand_code("op views line layout >view", "op views line layout >refs")),
             ("raw for resolved z", change_operand_code("k 2 eq if v >z", "k 2 eq if raw >z")),
             ("z into x", change_operand_code("k 2 eq if v >z", "k 2 eq if v >x")),
