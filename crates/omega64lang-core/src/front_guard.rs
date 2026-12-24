@@ -1412,6 +1412,11 @@ pub open spec fn number_accum_code(fs: Seq<Function>, id: usize) -> bool {
     let f = fs[id as int];
     &&& id < fs.len() && f.args == 4 && f.slots == 6
     &&& number_steps(fs, id) && number_update(f.code@)
+    &&& f.code@[21].kind == Kind::Local(Local::Set(5))
+    &&& match f.code@[20].kind {
+        Kind::Call(digit) => forall |b:u64| b < 256 ==> #[trigger] digit_result(fs,digit,b),
+        _ => false,
+    }
     &&& f.code@[52].kind == Kind::Local(Local::Get(4))
     &&& f.code@[53].kind == Kind::Finish
 }
@@ -24441,7 +24446,239 @@ impl OperandReads {
 }
 
 impl RowTrace {
-    // Until the first return to the parent, the number frame keeps
+    // The scalar stack contains only this frame's values. Replay keeps
+    // the caller's words below the base, including their origin metadata.
+    spec fn scalar_at(self,fs:Seq<Function>,i:int,out:u64,steps:nat) -> bool {
+        let a = self.points[i].active;
+        let s = crate::control::values(a.vm.stack);
+        &&& a.vm.frame.base <= s.len()
+        &&& frame_result(fs,a.id,a.vm.frame.pc,crate::control::values(a.slots),
+            s.skip(a.vm.frame.base as int),out,steps)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn scalar_next(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,out:u64,steps:nat)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs), 0 <= i < self.ready.len(),
+            self.scalar_at(fs,i,out,steps),
+            ({ let k = self.points[i].active.kind(fs); !matches!(k,Kind::Call(_) | Kind::Return | Kind::Finish) }),
+        ensures self.scalar_at(fs,i+1,out,(steps-1) as nat),
+            self.points[i+1].callers == self.points[i].callers,
+            self.points[i+1].active.vm.frame.base == self.points[i].active.vm.frame.base,
+            crate::control::values(self.points[i+1].active.vm.stack).take(self.points[i].active.vm.frame.base as int)
+                == crate::control::values(self.points[i].active.vm.stack).take(self.points[i].active.vm.frame.base as int),
+    {
+        let q = self.points;
+        let a = q[i].active;
+        let b = q[i+1].active;
+        let k = a.kind(fs);
+        let base = a.vm.frame.base as int;
+        let before = crate::control::values(a.vm.stack);
+        let after = crate::control::values(b.vm.stack);
+        let args = crate::control::values(a.slots);
+        let stack = before.skip(base);
+        let n = stack.len();
+        let pc = a.vm.frame.pc;
+        let next = (pc+1) as usize;
+        let rest = (steps-1) as nat;
+        assert(self.edge(fs,bytes,i));
+        assert(q[i].moved(fs,bytes,q[i+1],self.ready[i]));
+        assert(frame_result(fs,a.id,pc,args,stack,out,steps));
+        match k {
+            Kind::If(_) => {
+                assert(stack[0] == a.vm.stack.last().value);
+                assert(b.vm.stack == a.vm.stack.drop_last());
+                assert(ext_equal(after.skip(base),Seq::<u64>::empty()));
+            },
+            Kind::Local(Local::Push(v)) => {
+                assert(ext_equal(after.skip(base),stack.push(v)));
+            },
+            Kind::Local(Local::Get(j)) => {
+                assert(ext_equal(after.skip(base),stack.push(args[j as int])));
+            },
+            Kind::Op(op) => {
+                let value = choose |v:u64| #[trigger]
+                    crate::audit_rules::word_result(op,stack[n-2],stack[n-1],v)
+                    && frame_result(fs,a.id,next,args,stack.take(n-2).push(v),out,rest);
+                assert(op <= 11);
+                reveal(RowTrace::parse_line_numbers);
+                assert(self.column_add(fs,a.id,i));
+                reveal(blank_op);
+                crate::audit_rules::numeric_row(op);
+                blank_prefix(op,a.vm,b.vm);
+                assert(stack[n-2] == a.vm.stack[a.vm.stack.len()-2].value);
+                assert(stack[n-1] == a.vm.stack.last().value);
+                assert(crate::audit_rules::word_result(op,stack[n-2],stack[n-1],b.vm.stack.last().value));
+                assert(value == b.vm.stack.last().value);
+                assert(ext_equal(after.skip(base),stack.take(n-2).push(value)));
+            },
+            _ => { assert(false); },
+        }
+        assert(ext_equal(after.take(base),before.take(base)));
+    }
+}
+
+impl RowTrace {
+    // A call removes just the actual arguments. The outer stack may
+    // include values belonging to several enclosing invocations.
+    #[verifier::spinoff_prover]
+    proof fn scalar_entry(self,fs:Seq<Function>,i:int,x:u64,steps:nat)
+        requires self.points[i].call(fs,self.points[i+1]), ({
+            let a = self.points[i].active;
+            let b = self.points[i+1].active;
+            let s = crate::control::values(a.vm.stack);
+            let n = fs[b.id as int].args;
+            &&& a.vm.frame.base + n <= s.len()
+            &&& frame_result(fs,b.id,0,s.skip(s.len()-n),seq![],x,steps)
+        }),
+        ensures self.scalar_at(fs,i+1,x,steps), ({
+            let a = self.points[i].active;
+            let b = self.points[i+1].active;
+            let s = crate::control::values(a.vm.stack);
+            &&& crate::control::values(b.vm.stack) == s.take(b.vm.frame.base as int)
+            &&& b.vm.frame.base + fs[b.id as int].args == s.len()
+        }),
+    {
+        let a = self.points[i].active;
+        let b = self.points[i+1].active;
+        let s = crate::control::values(a.vm.stack);
+        let n = fs[b.id as int].args;
+        let k = b.vm.frame.base as int;
+        assert(ext_equal(crate::control::values(b.slots),s.skip(s.len()-n)));
+        assert(ext_equal(crate::control::values(b.vm.stack),s.take(k)));
+        assert(ext_equal(crate::control::values(b.vm.stack).skip(k),Seq::<u64>::empty()));
+    }
+
+    // The postcondition is in terms of the actual physical stack, so
+    // returning the right value while losing a caller word cannot satisfy it.
+    spec fn scalar_done(self,i:int,end:int,x:u64) -> bool {
+        let a = self.points[i].active.vm;
+        let s = crate::control::values(a.stack);
+        crate::control::values(self.points[end].active.vm.stack) == s.take(a.frame.base as int).push(x)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn scalar_nested(self,fs:Seq<Function>,i:int,out:u64,steps:nat) -> (x:u64)
+        requires self.scalar_at(fs,i,out,steps), self.points[i].call(fs,self.points[i+1]),
+        ensures self.scalar_at(fs,i+1,x,(steps-1) as nat), ({
+            let a = self.points[i].active;
+            let b = self.points[i+1].active;
+            let s = crate::control::values(a.vm.stack);
+            let base = a.vm.frame.base as int;
+            &&& base <= b.vm.frame.base
+            &&& frame_result(fs,a.id,(a.vm.frame.pc+1) as usize,crate::control::values(a.slots),
+                s.take(b.vm.frame.base as int).push(x).skip(base),out,(steps-1) as nat)
+        }),
+    {
+        let a = self.points[i].active;
+        let b = self.points[i+1].active;
+        let s = crate::control::values(a.vm.stack);
+        let base = a.vm.frame.base as int;
+        let local = s.skip(base);
+        let k = local.len()-fs[b.id as int].args;
+        let rest = (steps-1) as nat;
+        let x = choose |v:u64| frame_result(fs,b.id,0,local.skip(k),seq![],v,rest)
+            && frame_result(fs,a.id,(a.vm.frame.pc+1) as usize,crate::control::values(a.slots),
+                #[trigger] local.take(k).push(v),out,rest);
+        assert(ext_equal(local.skip(k),s.skip(b.vm.frame.base as int)));
+        self.scalar_entry(fs,i,x,rest);
+        assert(ext_equal(local.take(k).push(x),s.take(b.vm.frame.base as int).push(x).skip(base)));
+        x
+    }
+
+    // The last point is the actual return of this frame. A nested call
+    // has its own first return, strictly before the enclosing return.
+    #[verifier::spinoff_prover]
+    proof fn scalar_run(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,end:int,out:u64,steps:nat)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            0 <= i <= end < self.ready.len(), self.scalar_at(fs,i,out,steps),
+            self.points[end].resume(fs,self.points[end+1]),
+            self.points[i].callers.len() == self.points[end].callers.len(),
+            forall |j:int| i <= j <= end ==>
+                self.points[i].callers.len() <= (#[trigger] self.points[j]).callers.len(),
+        ensures self.scalar_done(i,end,out),
+        decreases steps,
+    {
+        let q = self.points;
+        let a = q[i].active;
+        let s = crate::control::values(a.vm.stack);
+        let base = a.vm.frame.base as int;
+        let rest = (steps-1) as nat;
+        assert(steps > 0);
+        if i == end {
+            assert(s.skip(base).len() == 1 && s.skip(base)[0] == out);
+            assert(ext_equal(s,s.take(base).push(out)));
+        } else {
+            assert(self.edge(fs,bytes,i));
+            assert(q[i].callers.len() <= q[i+1].callers.len());
+            assert(!q[i].resume(fs,q[i+1]));
+            if q[i].active.kind(fs) is Call {
+                self.raw_first(fs,bytes,t,i,end);
+                let j = self.raw_exit(i);
+                let x = self.scalar_nested(fs,i,out,steps);
+                self.scalar_run(fs,bytes,t,i+1,j,x,rest);
+                let k = q[i+1].active.vm.frame.base as int;
+                let stack = crate::control::values(q[j+1].active.vm.stack);
+                assert(ext_equal(crate::control::values(q[i+1].active.vm.stack),s.take(k)));
+                assert(ext_equal(stack,s.take(k).push(x)));
+                assert(ext_equal(stack.take(base),s.take(base)));
+                assert(self.scalar_at(fs,j+1,out,rest));
+                self.scalar_run(fs,bytes,t,j+1,end,out,rest);
+            } else {
+                assert(q[i].moved(fs,bytes,q[i+1],self.ready[i]));
+                self.scalar_next(fs,bytes,t,i,out,steps);
+                self.scalar_run(fs,bytes,t,i+1,end,out,rest);
+            }
+        }
+    }
+}
+
+impl RowTrace {
+    // Unlike a claimed decoded digit, the actual byte at the call site
+    // distinguishes, for instance, upper- and lower-case hex spellings.
+    spec fn raw_byte(self,fs:Seq<Function>,prev:int,k:int,d:nat,b:u64,p:int) -> bool {
+        let a = self.points[p];
+        &&& prev <= p < k && a.callers.len() == d && a.active.vm.frame.pc == 20
+        &&& a.active.vm.stack.last().value == b
+        &&& self.live_slot(fs,self.raw_exit(p)+2,k,d,5)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn raw_decode(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,prev:int,k:int,d:nat,b:u64,p:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs), b < 256,
+            self.raw_byte(fs,prev,k,d,b,p), self.live_slot(fs,prev,k,d,4),
+            self.points[prev].callers.len() == d && self.points[k].callers.len() == d,
+            self.points[prev].active.slots.len() == 6, number_accum_code(fs,self.points[prev].active.id),
+        ensures self.points[k].active.slots[5].value == ascii_digit(b),
+    {
+        let q = self.points;
+        let a = q[p].active;
+        self.saved_slot(fs,bytes,t,prev,k,d,4,p);
+        let id = a.id;
+        let child = called_at(fs,id,20);
+        assert(a.kind(fs) == Kind::Call(child));
+        assert(digit_result(fs,child,b));
+        let x = ascii_digit(b);
+        self.raw_first(fs,bytes,t,p,k);
+        let j = self.raw_exit(p);
+        let s = crate::control::values(a.vm.stack);
+        assert(fs[child as int].args == 1);
+        assert(ext_equal(s.skip(s.len()-1),seq![b]));
+        self.scalar_entry(fs,p,x,PATH_LIMIT as nat);
+        self.scalar_run(fs,bytes,t,p+1,j,x,PATH_LIMIT as nat);
+        let stack = q[j+1].active.vm.stack;
+        let v = crate::control::values(stack);
+        assert(v == crate::control::values(q[p+1].active.vm.stack).take(q[p+1].active.vm.frame.base as int).push(x));
+        assert(v[v.len()-1] == stack[stack.len()-1].value);
+        assert(q[j+1].active.vm.stack.last().value == x);
+        assert(q[j+1].active.kind(fs) == Kind::Local(Local::Set(5)));
+        self.ordinary(fs,bytes,t,j+1);
+        assert(q[j+2].active.slots[5].value == x);
+        self.saved_slot(fs,bytes,t,j+2,k,d,5,k);
+    }
+}
+
+impl RowTrace {
+    // Until the first return to the parent, the called frame keeps
     // its identity even while one of its own callees is active.
     #[verifier::spinoff_prover]
     proof fn raw_caller(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,m:int,i:int,d:nat)
@@ -24478,17 +24715,17 @@ impl RowTrace {
     proof fn raw_first(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,read:int,store:int)
         requires self.parse_steps(fs,bytes,t), 0 <= read < store < self.points.len(),
             self.points[read].active.kind(fs) is Call,
-            self.points[read].active.vm.frame.pc == 102,
             self.points[store].callers.len() == self.points[read].callers.len(),
-            self.points[store].active.vm.frame.pc == 154,
         ensures ({
             let q = self.points;
             let i = self.raw_exit(read);
-            &&& read < i && i+1 < store
+            &&& read < i && i+1 <= store
             &&& q[read].call(fs,q[read+1]) && q[i].active.id == q[read+1].active.id
             &&& q[i].callers == q[read+1].callers && q[i].resume(fs,q[i+1])
-            &&& q[i+1].callers == q[read].callers && q[i+1].active.vm.frame.pc == 103
+            &&& q[i+1].callers == q[read].callers && q[i+1].active.vm.frame.pc == q[read].active.vm.frame.pc+1
             &&& q[i+1].active.vm.stack == q[i].active.vm.stack
+            &&& q[i+1].active.slots == q[read].active.slots && q[i+1].active.id == q[read].active.id
+            &&& q[i+1].active.vm.frame.base == q[read].active.vm.frame.base
             &&& forall |j:int| read < j <= i ==> q[read].callers.len() < (#[trigger] q[j]).callers.len()
         }),
     {
@@ -24664,7 +24901,7 @@ impl RowTrace {
         &&& self.live_slot(fs,prev,i,d,4) && self.live_slot(fs,prev,i,d,2)
         &&& if j+1 < at.len() {
             &&& q[i].active.vm.frame.pc == 41
-            &&& q[i].active.slots[5].value == ascii_digit(w[start+j] as u64)
+            &&& exists |p:int| #[trigger] self.raw_byte(fs,prev,i,d,w[start+j] as u64,p)
         } else {
             q[i].active.vm.frame.pc == 52
         }
@@ -24686,6 +24923,7 @@ impl RowTrace {
             &&& a.callers.len() == e.callers.len() && a.active.id == e.active.id
             &&& a.active.slots.len() == 6 && a.active.slots[2].value == base
             &&& a.active.slots[4].value == numeral(w,start as int,start+j,base)
+            &&& j+1 < at.len() ==> a.active.slots[5].value == ascii_digit(w[start+j] as u64)
         }),
         decreases j,
     {
@@ -24708,6 +24946,11 @@ impl RowTrace {
         assert(q[prev].active.slots[4].value == numeral(w,start as int,start+j,base));
         self.saved_slot(fs,bytes,t,prev,i,d,4,i);
         self.saved_slot(fs,bytes,t,prev,i,d,2,i);
+        if j+1 < at.len() {
+            let b = w[start+j] as u64;
+            let p = choose |p:int| #[trigger] self.raw_byte(fs,prev,i,d,b,p);
+            self.raw_decode(fs,bytes,t,prev,i,d,b,p);
+        }
     }
 }
 
