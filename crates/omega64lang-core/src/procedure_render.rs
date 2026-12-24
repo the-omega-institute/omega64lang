@@ -436,7 +436,11 @@ pub fn check(program: &[Function], bytes: &[u8], limit: usize, rust: &[u8], node
     Ok(())
 }
 #[cfg(verus_keep_ghost)]
-use crate::front_guard::{DrivePath, RowFrame, RowPoint, drive_delivered, record_prefix, record_run, vm_trace};
+use crate::front_guard::{DrivePath, RowFrame, RowPoint, Stopped, drive_delivered, record_prefix, record_run, vm_trace};
+#[cfg(verus_keep_ghost)]
+use crate::control::{LocalFault, local_slot_ok, physical_local, values};
+#[cfg(verus_keep_ghost)]
+use crate::procedure::{DataFault, Operation};
 use crate::procedure::{ReplayStart, StartFault};
 use crate::front_guard::{DriveFault, ReplayObserver};
 use crate::scalar_closure::Seal;
@@ -451,11 +455,13 @@ spec fn visible(fs: Seq<Function>, bytes: Seq<u8>, files: Output, a: RowFrame) -
     &&& exists |p: Positions| #[trigger] p.located(fs, bytes, a.id, files) && p.at[pc].live
 }
 
-spec fn suspended(fs: Seq<Function>, bytes: Seq<u8>, files: Output, frames: Seq<RowFrame>) -> bool
+spec fn suspended(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    frames: Seq<RowFrame>, callee: usize) -> bool
     decreases frames.len(),
 {
     frames.len() == 0 || (visible(fs, bytes, files, frames.last())
-        && frames.last().kind(fs) is Call && suspended(fs, bytes, files, frames.drop_last()))
+        && frames.last().kind(fs) == Kind::Call(callee)
+        && suspended(fs, bytes, files, frames.drop_last(), frames.last().id))
 }
 
 proof fn entry_visible(fs: Seq<Function>, bytes: Seq<u8>, files: Output, a: RowFrame)
@@ -500,7 +506,7 @@ proof fn stack_visible(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     requires indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
         i < v.len(), vm_trace(fs, v, (v.len()-1) as nat).from_entry(fs, bytes),
     ensures visible(fs, bytes, files, v[i as int].active),
-        suspended(fs, bytes, files, v[i as int].callers),
+        suspended(fs, bytes, files, v[i as int].callers, v[i as int].active.id),
     decreases i,
 {
     let r = vm_trace(fs, v, (v.len()-1) as nat);
@@ -555,6 +561,90 @@ proof fn nonempty_statement(ins: Instruction, bytes: Seq<u8>)
     }
 }
 
+/// The user statements act on one physical stack. The source frame base
+/// is used only to prove that take never removes a caller's word.
+pub open spec fn local_effect(fs: Seq<Function>, q: RowPoint, r: RowPoint) -> bool {
+    let a = q.active;
+    let b = r.active;
+    let x = a.vm;
+    if let Kind::Local(op) = a.kind(fs) {
+        &&& local_slot_ok(op, a.slots.len())
+        &&& op is Set ==> x.frame.base < x.stack.len()
+        &&& b.vm.frame.pc == x.frame.pc + 1 && b.vm.fuel + 1 == x.fuel
+        &&& physical_local(op, values(x.stack), values(a.slots), x.fuel)
+            == (values(b.vm.stack), values(b.slots), Ok(()))
+        &&& r.heaps == q.heaps && r.files == q.files && r.callers == q.callers
+    } else { true }
+}
+
+#[verifier::spinoff_prover]
+proof fn prove_local(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, i: int)
+    requires 0 <= i < path.v.len()-1, path.seg.len() == path.v.len(),
+        path.v[i].active.id < fs.len(),
+        path.v[i].active.vm.frame.pc < fs[path.v[i].active.id as int].code@.len(),
+        path.v[i].record_step(fs, bytes, path.v[i+1], &path.seg[i], &path.seg[i+1]),
+    ensures local_effect(fs, path.v[i], path.v[i+1]),
+{
+    let q = path.v[i];
+    let r = path.v[i+1];
+    let a = q.active;
+    let b = r.active;
+    let x = a.vm;
+    if let Kind::Local(op) = a.kind(fs) {
+        let ready = q.dispatch_input(fs, r);
+        assert(crate::procedure::intrinsic_result(Kind::Local(op), crate::procedure::REPLAY_MODE,
+            x.frame.base, x.stack, a.slots, x.fuel, ready.stack, b.slots, ready.fuel, Ok(())));
+        assert(crate::control::local_status(op, a.slots.len(), x.frame.base,
+            x.stack.len(), x.fuel) == Ok(()));
+        crate::control::local_correspondence(op, op, x.stack, a.slots, x.frame.base, x.fuel);
+    }
+}
+
+/// A rejected local attempt in an actual frame stops at tick, before any
+/// mutation. There is no committed edge from that PC.
+pub open spec fn local_stop(fs: Seq<Function>, path: DrivePath, end: Stopped, fault: DriveFault) -> bool {
+    let q = path.v.last();
+    let a = q.active;
+    let x = a.vm;
+    if let Kind::Local(op) = a.kind(fs) {
+        &&& local_slot_ok(op, a.slots.len())
+        &&& x.fuel == 0 && end.fuel == 0
+        &&& end.stack == x.stack && end.heap == q.heaps.last()
+        &&& end.files == q.files && end.segment == path.seg.last()
+        &&& physical_local(op, values(x.stack), values(a.slots), x.fuel)
+            == (values(end.stack), values(a.slots), Err(LocalFault::Fuel))
+        &&& fault == DriveFault::Data(a.id, fs[a.id as int].code@[x.frame.pc as int].pos,
+            Operation::Intrinsic(Err(DataFault::Local(LocalFault::Fuel))))
+    } else { true }
+}
+
+#[verifier::spinoff_prover]
+proof fn prove_local_stop(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    end: Stopped, fault: DriveFault)
+    requires path.failed(fs, bytes, end, fault),
+    ensures local_stop(fs, path, end, fault),
+{
+    let q = path.v.last();
+    let a = q.active;
+    let x = a.vm;
+    let code = fs[a.id as int].code@;
+    let ins = code[x.frame.pc as int];
+    if let Kind::Local(op) = ins.kind {
+        assert(crate::procedure::fetched(code, x.frame, x.stack.len() as int, Ok((ins, ins.depth))));
+        path.start.active_fetch(fs, bytes, path.budget, path.v, path.seg, Ok((ins, ins.depth)));
+        assert(local_slot_ok(op, a.slots.len()));
+        match fault {
+            DriveFault::Data(_, _, Operation::Intrinsic(out)) => {
+                assert(out.is_err());
+                path.start.local_fetch(fs, bytes, path.budget, path.v, path.seg, ins,
+                    ins.depth, op, end.stack, a.slots, end.fuel, out);
+                assert(x.fuel == 0);
+            },
+            _ => { assert(false); },
+        }
+    }
+}
+
 /// Both the byte range and the control edge use the instruction actually
 /// fetched in this frame. Neither the caller nor the host supplies a PC.
 pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
@@ -564,6 +654,11 @@ pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     let code = fs[a.id as int].code@;
     &&& a.id < fs.len() && pc < code.len()
     &&& crate::procedure::targets(code, pc, crate::procedure::delimiters(code, pc+1))
+    &&& path.v[i].callers.len() > 0 ==> {
+        let caller = path.v[i].callers.last();
+        &&& caller.id < fs.len() && caller.vm.frame.pc < fs[caller.id as int].code@.len()
+        &&& caller.kind(fs) == Kind::Call(a.id)
+    }
     &&& exists |p: Positions| #[trigger] p.located(fs, bytes, a.id, files)
         && p.at[pc].live && p.emit[pc]
         && p.at[pc].out.rust.len() < p.at[pc+1].out.rust.len()
@@ -572,6 +667,8 @@ pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
         let q = path.v[i];
         let r = path.v[i+1];
         &&& q.vm_step(fs, bytes, r)
+        &&& local_effect(fs, q, r)
+        &&& flow::action(fs, q, r)
         &&& q.record_answer(fs, r, &path.seg[i], &path.seg[i+1])
         &&& match code[pc].kind {
             Kind::If(dst) => {
@@ -618,6 +715,8 @@ pub proof fn project(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Dri
         if i+1 < v.len() {
             assert(v[i].vm_step(fs, bytes, v[i+1]));
             assert(v[i].record_step(fs, bytes, v[i+1], &s[i], &s[i+1]));
+            prove_local(fs, bytes, path, i);
+            flow::prove_action(fs, bytes, v[i], v[i+1]);
             assert(v[i].record_answer(fs, v[i+1], &s[i], &s[i+1]));
         }
     }
@@ -674,6 +773,8 @@ pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, spli
                 && start.initial(fs, bytes, budget) && end.heap == heap && end.segment.number() == number
             &&& forall |path: DrivePath| #[trigger] record_run(fs, bytes, path.v, path.seg)
                 ==> projected(fs, bytes, files, path)
+            &&& forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs, bytes, end, fault)
+                ==> local_stop(fs, path, end, fault)
         },
         AuditError::Files(saved) => {
             &&& bound
@@ -722,6 +823,10 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
                     project(fs@, bytes@, files, path);
                 }
                 assert(crate::front_guard::drive_failed(&start, &root, fs@, bytes@, budget, e));
+                assert forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs@, bytes@, end, e)
+                    implies local_stop(fs@, path, end, e) by {
+                    prove_local_stop(fs@, bytes@, path, end, e);
+                }
             }
             return Err(AuditError::Drive(e, root.heap, root.segment.ordinal()));
         },

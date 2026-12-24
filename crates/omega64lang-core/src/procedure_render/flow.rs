@@ -515,3 +515,137 @@ pub fn advance(blocks: &mut Vec<Reach>, live: bool, kind: Kind) -> Option<(bool,
         Kind::Local(_) | Kind::Call(_) | Kind::Op(_) | Kind::Text { .. } => Some((live, live)),
     }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+use crate::control::{ReplayProgress, ReplayWord, values};
+use crate::front_guard::RowPoint;
+use crate::procedure::{ReplayState, step_result, valid_program};
+
+/// Physical value-stack effects of a successful adjacent control edge.
+pub open spec fn action(fs: Seq<Function>, q: RowPoint, r: RowPoint) -> bool {
+    let a = q.active;
+    let b = r.active;
+    let stack = values(a.vm.stack);
+    let after = values(b.vm.stack);
+    let pc = a.vm.frame.pc as int;
+    let kind = a.kind(fs);
+    match kind {
+        Kind::Call(id) => {
+            let f = fs[id as int];
+            let base = b.vm.frame.base as int;
+            let args = stack.skip(base);
+            &&& id < fs.len() && b.id == id && b.vm.frame.pc == 0
+            &&& r.callers == q.callers.push(a)
+            &&& a.vm.frame.base <= base && b.vm.frame.depth == a.vm.frame.depth + 1
+            &&& base + f.args == stack.len()
+            &&& after == stack.take(base)
+            &&& values(b.slots) == args + Seq::new((f.slots - f.args) as nat, |i: int| 0u64)
+            &&& b.vm.fuel + f.args == a.vm.fuel
+        },
+        Kind::Return | Kind::Finish => {
+            let p = q.callers.last();
+            &&& q.callers.len() > 0 && r.callers == q.callers.drop_last()
+            &&& stack.len() == a.vm.frame.base + 1
+            &&& b.id == p.id && values(b.slots) == values(p.slots)
+            &&& b.vm.frame.base == p.vm.frame.base && b.vm.frame.depth == p.vm.frame.depth
+            &&& (p.id < fs.len() && p.vm.frame.pc < fs[p.id as int].code@.len()
+                && p.kind(fs) is Call) ==> {
+                &&& b.vm.frame.pc == p.vm.frame.pc + 1
+                &&& after == stack
+                &&& b.vm.fuel == a.vm.fuel
+            }
+        },
+        Kind::If(_) | Kind::Loop | Kind::End(_) | Kind::Break(_) | Kind::Else(_) => {
+            &&& b.id == a.id && r.callers == q.callers
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+            &&& values(b.slots) == values(a.slots)
+            &&& match kind {
+                Kind::If(dst) => {
+                    &&& a.vm.frame.base < stack.len()
+                    &&& after == stack.drop_last()
+                    &&& b.vm.fuel + 1 == a.vm.fuel
+                    &&& b.vm.frame.pc as int == if stack.last() != 0 { pc + 1 } else { dst as int }
+                },
+                Kind::Loop => after == stack && b.vm.fuel + 1 == a.vm.fuel
+                    && b.vm.frame.pc as int == pc + 1,
+                Kind::End(None) => after == stack && b.vm.fuel == a.vm.fuel
+                    && b.vm.frame.pc as int == pc + 1,
+                Kind::End(Some(dst)) | Kind::Break(dst) | Kind::Else(dst) =>
+                    after == stack && b.vm.fuel == a.vm.fuel && b.vm.frame.pc == dst,
+                _ => false,
+            }
+        },
+        _ => true,
+    }
+}
+
+/// Extract the physical control action from the recorded successful VM edge.
+pub proof fn prove_action(fs: Seq<Function>, bytes: Seq<u8>, q: RowPoint, r: RowPoint)
+    requires
+        valid_program(fs, PRIMITIVES@),
+        q.active.id < fs.len(),
+        q.active.vm.frame.pc < fs[q.active.id as int].code@.len(),
+        q.vm_step(fs, bytes, r),
+    ensures action(fs, q, r),
+{
+    let a = q.active;
+    let b = r.active;
+    let stack = values(a.vm.stack);
+    let after = values(b.vm.stack);
+    let kind = a.kind(fs);
+    match kind {
+        Kind::Call(id) => {
+            let f = fs[id as int];
+            let base = b.vm.frame.base as int;
+            assert(q.call(fs, r));
+            assert(id == b.id);
+            assert(valid_function(fs, PRIMITIVES@, id as int));
+            assert(a.vm.frame.base <= base);
+            vstd::assert_seqs_equal!(after, stack.take(base));
+            let args = stack.skip(base);
+            let zeros = Seq::new((f.slots - f.args) as nat, |i: int| 0u64);
+            vstd::assert_seqs_equal!(values(b.slots), args + zeros, i => {
+                assert(b.slots[i] == if i < f.args {
+                    a.vm.stack[base + i]
+                } else {
+                    ReplayWord { value: 0, origin: None }
+                });
+            });
+        },
+        Kind::Return | Kind::Finish => {
+            let p = q.callers.last();
+            let ready = ReplayState { frame: p.vm.frame, ..a.vm };
+            assert(q.resume(fs, r));
+            assert(step_result::<()>(fs, a.id as int, a.vm, a.vm, Ok(ReplayProgress::Returned)));
+            assert(a.vm.stack.len() == a.vm.frame.base + 1);
+            assert(step_result::<()>(fs, p.id as int, ready, b.vm, Ok(ReplayProgress::Moved)));
+            if p.id < fs.len() && p.vm.frame.pc < fs[p.id as int].code@.len()
+                && p.kind(fs) is Call
+            {
+                assert(b.vm.frame.pc == p.vm.frame.pc + 1);
+                assert(b.vm.stack =~= a.vm.stack);
+            }
+        },
+        Kind::If(_) => {
+            assert(step_result::<()>(fs, a.id as int, a.vm, b.vm, Ok(ReplayProgress::Moved)));
+            assert(a.vm.fuel > 0 && a.vm.frame.base < a.vm.stack.len());
+            assert(b.vm.stack =~= a.vm.stack.drop_last());
+            vstd::assert_seqs_equal!(after, stack.drop_last());
+            assert(stack.last() == a.vm.stack.last().value);
+        },
+        Kind::Loop | Kind::End(_) | Kind::Break(_) | Kind::Else(_) => {
+            assert(step_result::<()>(fs, a.id as int, a.vm, b.vm, Ok(ReplayProgress::Moved)));
+            assert(b.vm.stack =~= a.vm.stack);
+            match kind {
+                Kind::Loop => { assert(a.vm.fuel > 0); },
+                Kind::End(_) | Kind::Break(_) | Kind::Else(_) => {},
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+}
