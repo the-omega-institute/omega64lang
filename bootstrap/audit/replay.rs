@@ -12421,6 +12421,23 @@ mod call_regressions {
         let spaced = change_operand_code(layout, "op\tviews # same arguments\n    line layout");
         crate::check_compiler_entry(spaced.as_bytes()).unwrap();
 
+        let test = "k 2 eq if v 0 eq return end";
+        let changed = "k 2 eq if v 1 eq return end";
+        let moved = change_operand_code("2 >k\n  loop", "2 >k 0 drop\n  loop")
+            .replacen("fn compatible ", "fn view_check ", 1)
+            .replacen("get compatible not", "get view_check not", 1);
+        crate::check_compiler_entry(moved.as_bytes()).unwrap();
+        // The two predicates have the same price. Separately check that a
+        // later call cannot stand in for a wrong argument in the loop.
+        let other = change_operand_code("op k views k get compatible not",
+            "op k views 0 get compatible not")
+            .replacen("views 0 get >x", "op k views k get compatible drop views 0 get >x", 1);
+        for wrong in [change_operand_code(test, changed), moved.replacen(test, changed, 1), other] {
+            assert_eq!(crate::check_compiler_entry(wrong.as_bytes()).unwrap_err(),
+                "compiler source: invalid operand scan or row arguments");
+        }
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+
         let delegated = change_operand_code(
             "fn parse_row fields",
             "fn operand_number token start radix err | : token start radix err number ;\nfn parse_row fields",
