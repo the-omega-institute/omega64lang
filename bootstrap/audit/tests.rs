@@ -207,6 +207,94 @@ fn unreachable_control_keeps_nodes_and_elides_rust_statements() {
 }
 
 #[test]
+fn binding_and_replay_cover_live_branches_and_loop_revisits() {
+    let input = b"fn choose flag | i : flag if 7 return 91 fail else \
+                  0 >i loop i 2 eq if break end i 1 plus >i end i return end 0 ;\n\
+                  fn main | : 1 choose 7 minus 0 choose 2 minus or ;\n";
+    let rust = "// runtime\n\
+                // o64 user functions\n\
+                fn f0(h:&mut H){\n\
+                let mut r=[0u64;2];\n\
+                r[0]=h.take();\n\
+                h.p(r[0]);\n\
+                if h.take()!=0{\n\
+                h.p(7);\n\
+                return;\n\
+                }else{\n\
+                h.p(0);\n\
+                r[1]=h.take();\n\
+                loop{h.tick();\n\
+                h.p(r[1]);\n\
+                h.p(2);\n\
+                h.op(10);\n\
+                if h.take()!=0{\n\
+                break;\n\
+                }\n\
+                h.p(r[1]);\n\
+                h.p(1);\n\
+                h.op(0);\n\
+                r[1]=h.take();\n\
+                }\n\
+                h.p(r[1]);\n\
+                return;\n\
+                }\n\
+                }\n\
+                fn f1(h:&mut H){\n\
+                let mut r=[0u64;0];\n\
+                h.p(1);\n\
+                f0(h);\n\
+                h.p(7);\n\
+                h.op(1);\n\
+                h.p(0);\n\
+                f0(h);\n\
+                h.p(2);\n\
+                h.op(1);\n\
+                h.op(8);\n\
+                }\n\
+                fn main(){run(f1);}\n";
+    let program = source::parse(input).unwrap();
+    let (_, nodes) = source::render(&program, input, 4096).unwrap();
+    let node_text = std::str::from_utf8(&nodes).unwrap();
+    assert!(node_text.lines().any(|line| line.ends_with(" push 91")));
+
+    super::check_binding(&program, input, rust.as_bytes(), &nodes).unwrap();
+    // Taking the dead path would fail the run. A zero result requires both
+    // calls to return their expected values. The loop is entered at 0, 1 and 2.
+    let run = super::replay::replay(&program, input, 128).unwrap();
+    let head = input.windows(5).position(|bytes| bytes == b"loop ").unwrap();
+    assert_eq!(run.stats.loop_visits, [(head, 3)].into());
+    assert_eq!(
+        audit(input, rust.as_bytes(), &nodes).err().as_deref(),
+        Some("replay did not save program.rs")
+    );
+
+    for (from, to, mismatch) in [
+        (
+            "h.p(1);\nh.op(0);\n",
+            "h.op(0);\n",
+            "line 20, byte 229: expected 0x70, got 0x6f",
+        ),
+        (
+            "return;\n}else{\n",
+            "return;\nh.p(91);\n}else{\n",
+            "line 9, byte 117: expected 0x7d, got 0x68",
+        ),
+        (
+            "h.p(2);\nh.op(10);\n",
+            "h.p(3);\nh.op(10);\n",
+            "line 14, byte 177: expected 0x32, got 0x33",
+        ),
+    ] {
+        assert_eq!(rust.matches(from).count(), 1);
+        let changed = rust.replacen(from, to, 1);
+        let error = audit(input, changed.as_bytes(), &nodes)
+            .err()
+            .expect("accepted changed Rust");
+        assert_eq!(error, format!("source -> program.rs user functions: {mismatch}"));
+    }
+}
+
+#[test]
 fn control_precedes_stack_fault_and_elides_unchosen_edges() {
     use omega64lang_core::control::{call_frame, control_meter, next_pc, Control, Fault};
 

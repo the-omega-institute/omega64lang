@@ -22,9 +22,10 @@ use omega64lang_core::front_guard::drive_replay;
 use omega64lang_core::procedure::{begin_replay, data_step, enter_function, fetch_instruction, REPLAY_MODE};
 #[cfg(test)]
 use omega64lang_core::front_guard::enter_call;
+#[cfg(test)]
+use omega64lang_core::procedure::ReplayOutputs;
 use omega64lang_core::procedure::{
-    BufferFault, DataFault, DispatchStatus, FetchFault, Operation, ReplayOutputs,
-    SaveFault, StartFault,
+    BufferFault, DataFault, DispatchStatus, FetchFault, Operation, SaveFault, StartFault,
 };
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -166,6 +167,7 @@ pub struct Stats {
 }
 
 pub struct Run {
+    #[cfg(test)]
     pub files: ReplayOutputs,
     pub stats: Stats,
     pub k5: k5::Stats,
@@ -270,7 +272,7 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     Ok(report(root, seal, fuel, observe))
 }
 
-// verus-boundary b1b03483738daa151974d765cc159b1478265bdd8e8dbe298043d0ce62a92f73 调用 core 的绑定与实跑审计，按首错类别报告诊断，失败文件按原顺序定位首差。
+// verus-boundary b1b03483738daa151974d765cc159b1478265bdd8e8dbe298043d0ce62a92f73 将同一份源与产物交给 core 绑定、重放并比较保存字节，将拒绝原因转成宿主首错诊断。
 pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: usize, nodes: &[u8])
     -> Result<Run>
 {
@@ -298,7 +300,7 @@ pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: us
     }
 }
 
-// verus-boundary 73e32e894186b16651d416c19d71ec7f4723b70d760b18292d6c1cc861296983 从实际返回的最终段、堆及燃料取得宿主统计与交付文件。
+// verus-boundary 737dd28b3d2452760f809abf6036a98c5d443d09944ad426b63308b8d4bcf0a1 从重放的最终段、堆及剩余燃料汇总宿主统计。仅测试返回重放保存的文件。
 fn report(root: omega64lang_core::procedure::ReplayStart,
     seal: Option<omega64lang_core::scalar_closure::Seal>, fuel: usize, mut observe: RunObserver) -> Run
 {
@@ -308,7 +310,12 @@ fn report(root: omega64lang_core::procedure::ReplayStart,
     observe.stats.peak_cells = peak;
     observe.stats.charged_cells = charged;
     observe.stats.buffers = root.heap.buffers().len() - 1;
-    Run { files: root.files, stats: observe.stats, k5 }
+    Run {
+        #[cfg(test)]
+        files: root.files,
+        stats: observe.stats,
+        k5,
+    }
 }
 
 // verus-boundary a94f94c1f8e8646c2645fae1c67ed70335dd008181814b53afddff7a89a7fc94 用故障位置、实际堆与段号翻译 core 驱动的首错。

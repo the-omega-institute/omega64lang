@@ -436,13 +436,125 @@ pub fn check(program: &[Function], bytes: &[u8], limit: usize, rust: &[u8], node
     Ok(())
 }
 #[cfg(verus_keep_ghost)]
-use crate::front_guard::{DrivePath, drive_delivered, record_prefix, record_run, vm_trace};
+use crate::front_guard::{DrivePath, RowFrame, RowPoint, drive_delivered, record_prefix, record_run, vm_trace};
 use crate::procedure::{ReplayStart, StartFault};
 use crate::front_guard::{DriveFault, ReplayObserver};
 use crate::scalar_closure::Seal;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// A suspended PC denotes the call itself, not its successor. Its
+/// visibility must survive each intervening step in the child.
+spec fn visible(fs: Seq<Function>, bytes: Seq<u8>, files: Output, a: RowFrame) -> bool {
+    let pc = a.vm.frame.pc as int;
+    &&& a.id < fs.len() && pc < fs[a.id as int].code@.len()
+    &&& exists |p: Positions| #[trigger] p.located(fs, bytes, a.id, files) && p.at[pc].live
+}
+
+spec fn suspended(fs: Seq<Function>, bytes: Seq<u8>, files: Output, frames: Seq<RowFrame>) -> bool
+    decreases frames.len(),
+{
+    frames.len() == 0 || (visible(fs, bytes, files, frames.last())
+        && frames.last().kind(fs) is Call && suspended(fs, bytes, files, frames.drop_last()))
+}
+
+proof fn entry_visible(fs: Seq<Function>, bytes: Seq<u8>, files: Output, a: RowFrame)
+    requires indexed(fs, bytes, files), a.id < fs.len(), a.vm.frame.pc == 0,
+        fs[a.id as int].code@.len() > 0,
+    ensures visible(fs, bytes, files, a),
+{
+    assert(has_positions(fs, bytes, files, a.id));
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, a.id, files);
+    assert(p.at[0].live);
+}
+
+#[verifier::spinoff_prover]
+proof fn advance_visible(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    a: RowFrame, ready: crate::procedure::ReplayState, b: RowFrame)
+    requires crate::procedure::valid_program(fs, crate::procedure::PRIMITIVES@),
+        visible(fs, bytes, files, a), a.id == b.id,
+        b.vm.frame.pc < fs[b.id as int].code@.len(),
+        ready.frame == a.vm.frame,
+        !matches!(a.kind(fs), Kind::Return | Kind::Finish),
+        crate::procedure::step_result::<()>(fs, a.id as int, ready, b.vm,
+            Ok(crate::control::ReplayProgress::Moved)),
+    ensures visible(fs, bytes, files, b),
+{
+    let id = a.id;
+    let pc = a.vm.frame.pc as int;
+    let dst = b.vm.frame.pc as int;
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files) && p.at[pc].live;
+    assert(crate::procedure::valid_function(fs, crate::procedure::PRIMITIVES@, id as int));
+    assert(flow::edge(a.kind(fs), pc, dst)) by {
+        match a.kind(fs) {
+            Kind::If(_) | Kind::Else(_) | Kind::Break(_) | Kind::End(Some(_)) => {},
+            _ => {},
+        }
+    }
+    flow::follow(p, fs, bytes, files, id, pc, dst);
+}
+
+#[verifier::spinoff_prover]
+proof fn stack_visible(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    v: Seq<RowPoint>, i: nat)
+    requires indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        i < v.len(), vm_trace(fs, v, (v.len()-1) as nat).from_entry(fs, bytes),
+    ensures visible(fs, bytes, files, v[i as int].active),
+        suspended(fs, bytes, files, v[i as int].callers),
+    decreases i,
+{
+    let r = vm_trace(fs, v, (v.len()-1) as nat);
+    let z = v[i as int];
+    let b = z.active;
+    assert(i < r.points.len());
+    r.bounded_execution(fs, bytes, i);
+    assert(r.points[i as int] == z);
+    assert(b.id < fs.len() && b.vm.frame.pc < fs[b.id as int].code@.len());
+    if i == 0 {
+        entry_visible(fs, bytes, files, b);
+        return;
+    }
+    stack_visible(fs, bytes, files, v, (i-1) as nat);
+    let j = i-1;
+    let q = v[j];
+    let a = q.active;
+    assert(v[j].vm_step(fs, bytes, v[j+1]));
+    assert(q.vm_step(fs, bytes, z));
+    match a.kind(fs) {
+        Kind::Call(_) => {
+            entry_visible(fs, bytes, files, b);
+            assert(ext_equal(z.callers.drop_last(), q.callers));
+            assert(z.callers.last() == a);
+        },
+        Kind::Return | Kind::Finish => {
+            let p = q.callers.last();
+            assert(visible(fs, bytes, files, p));
+            let ready = crate::procedure::ReplayState { frame: p.vm.frame, ..a.vm };
+            advance_visible(fs, bytes, files, p, ready, b);
+        },
+        Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) => {
+            let ready = choose |s: crate::procedure::ReplayState| #[trigger] q.data_done(fs, bytes, z, s)
+                && crate::procedure::step_result::<()>(fs, a.id as int, s, b.vm,
+                    Ok(crate::control::ReplayProgress::Moved));
+            advance_visible(fs, bytes, files, a, ready, b);
+        },
+        _ => advance_visible(fs, bytes, files, a, a.vm, b),
+    }
+}
+
+proof fn nonempty_statement(ins: Instruction, bytes: Seq<u8>)
+    ensures statement::rust_line(ins, bytes, true).len() > 0,
+{
+    match ins.kind {
+        Kind::Local(op) => { match op {
+            crate::control::Local::Get(_) => {},
+            crate::control::Local::Set(_) => {},
+            crate::control::Local::Push(_) => {},
+        } },
+        _ => {},
+    }
+}
+
 /// Both the byte range and the control edge use the instruction actually
 /// fetched in this frame. Neither the caller nor the host supplies a PC.
 pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
@@ -453,6 +565,8 @@ pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     &&& a.id < fs.len() && pc < code.len()
     &&& crate::procedure::targets(code, pc, crate::procedure::delimiters(code, pc+1))
     &&& exists |p: Positions| #[trigger] p.located(fs, bytes, a.id, files)
+        && p.at[pc].live && p.emit[pc]
+        && p.at[pc].out.rust.len() < p.at[pc+1].out.rust.len()
         && interval(p.at[pc], code[pc], bytes, p.emit[pc], p.at[pc+1], files)
     &&& i+1 < path.v.len() ==> {
         let q = path.v[i];
@@ -496,8 +610,10 @@ pub proof fn project(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Dri
         assert(id < fs.len() && 0 <= pc < code.len());
         assert(crate::procedure::valid_function(fs, crate::procedure::PRIMITIVES@, id as int));
         assert(crate::procedure::valid_row(fs, crate::procedure::PRIMITIVES@, id as int, pc));
-        assert(has_positions(fs, bytes, files, id));
-        let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files);
+        stack_visible(fs, bytes, files, v, i as nat);
+        let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files) && p.at[pc].live;
+        flow::emitted(p, fs, bytes, files, id, pc);
+        nonempty_statement(code[pc], bytes);
         assert(interval(p.at[pc], code[pc], bytes, p.emit[pc], p.at[pc+1], files));
         if i+1 < v.len() {
             assert(v[i].vm_step(fs, bytes, v[i+1]));

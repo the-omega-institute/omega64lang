@@ -6,10 +6,377 @@ use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use crate::control::fall_code;
 #[cfg(verus_keep_ghost)]
+use crate::procedure::{
+    Closing, Function, Instruction, PRIMITIVES, delimiters, nearest_loop, preceding, targets,
+    valid_function, valid_row,
+};
+#[cfg(verus_keep_ghost)]
+use super::{Cursor, Output, Positions, interval};
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+
+/// A static successor of an instruction within its procedure.
+pub open spec fn edge(k: Kind, pc: int, dst: int) -> bool {
+    match k {
+        Kind::If(d) => dst == pc + 1 || dst == d,
+        Kind::End(Some(d)) | Kind::Else(d) | Kind::Break(d) => dst == d,
+        Kind::Return | Kind::Finish => false,
+        _ => dst == pc + 1,
+    }
+}
+
+/// A static successor of a live instruction is live in the audit rendering.
+pub proof fn follow(
+    p: super::Positions, fs: Seq<crate::procedure::Function>, bytes: Seq<u8>,
+    files: super::Output, id: usize, pc: int, dst: int,
+)
+    requires
+        id < fs.len(),
+        crate::procedure::valid_function(fs, crate::procedure::PRIMITIVES@, id as int),
+        p.located(fs, bytes, id, files),
+        0 <= pc < fs[id as int].code.len(),
+        p.at[pc].live,
+        0 <= dst < fs[id as int].code.len(),
+        edge(fs[id as int].code[pc].kind, pc, dst),
+    ensures
+        p.at[dst].live,
+{
+    let code = fs[id as int].code@;
+    let before = p.at[pc];
+    let after = p.at[pc + 1];
+    let closing = delimiters(code, pc);
+    let tail = delimiters(code, pc + 1);
+    frames_through(p, fs, bytes, files, id, code.len() as int);
+    assert(aligned(code, p.at, pc));
+    assert(aligned(code, p.at, pc + 1));
+    render_step(p, code, bytes, files, pc);
+    assert(valid_row(fs, PRIMITIVES@, id as int, pc));
+    assert(targets(code, pc, tail));
+    assert(closing == preceding(code[pc].kind, pc as usize, tail));
+
+    match code[pc].kind {
+        Kind::If(d) => {
+            if dst != pc + 1 {
+                pending_from(p, fs, bytes, files, id, pc + 1);
+                let top = tail.len() - 1;
+                assert(tail[top] == tail.last() && after.blocks[top] == after.blocks.last());
+                assert(pending_frame(p.at, tail[top], after.blocks[top]));
+                assert(pending_frame(p.at, tail.last(), after.blocks.last()));
+                assert(dst == d);
+            }
+        }
+        Kind::Else(d) => {
+            pending_from(p, fs, bytes, files, id, pc + 1);
+            let top = tail.len() - 1;
+            assert(tail[top] == tail.last() && after.blocks[top] == after.blocks.last());
+            assert(pending_frame(p.at, tail[top], after.blocks[top]));
+            assert(pending_frame(p.at, tail.last(), after.blocks.last()));
+            assert(before.blocks[top] == before.blocks.last());
+            assert(before.blocks[top].entry);
+            assert(after.blocks.last().fallthrough);
+            assert(dst == d);
+        }
+        Kind::Break(d) => {
+            let i = choose |i: int| 0 <= i < before.blocks.len()
+                && (#[trigger] before.blocks[i]).kind == BlockKind::Loop
+                && no_loop_from(before.blocks, i + 1)
+                && after.blocks == before.blocks.update(i, Reach {
+                    kind: BlockKind::Loop, entry: before.blocks[i].entry, fallthrough: true,
+                });
+            assert forall |j: int| 0 <= j < tail.len() implies
+                ((#[trigger] tail[j]) is Loop) == (before.blocks[j].kind == BlockKind::Loop)
+            by {
+                assert(paired_frame(code, p.at, pc, tail[j], before.blocks[j]));
+            }
+            nearest_at(tail, before.blocks, i);
+            pending_from(p, fs, bytes, files, id, pc + 1);
+            assert(pending_frame(p.at, tail[i], after.blocks[i]));
+            assert(before.blocks[i].entry);
+            assert(after.blocks[i].fallthrough);
+            assert(dst == d);
+        }
+        Kind::End(Some(d)) => {
+            let top = closing.len() - 1;
+            assert(closing[top] == closing.last() && before.blocks[top] == before.blocks.last());
+            assert(paired_frame(code, p.at, pc, closing[top], before.blocks[top]));
+            assert(paired_frame(code, p.at, pc, closing.last(), before.blocks.last()));
+            assert(before.blocks[top].entry);
+            assert(dst == d);
+        }
+        Kind::End(None) => {
+            let top = closing.len() - 1;
+            assert(closing[top] == closing.last() && before.blocks[top] == before.blocks.last());
+            assert(paired_frame(code, p.at, pc, closing[top], before.blocks[top]));
+            assert(paired_frame(code, p.at, pc, closing.last(), before.blocks.last()));
+            assert(before.blocks[top].entry);
+        }
+        _ => {},
+    }
+}
+
+/// A live instruction emits a Rust line in the audit rendering.
+pub proof fn emitted(
+    p: super::Positions, fs: Seq<crate::procedure::Function>, bytes: Seq<u8>,
+    files: super::Output, id: usize, pc: int,
+)
+    requires
+        id < fs.len(),
+        crate::procedure::valid_function(fs, crate::procedure::PRIMITIVES@, id as int),
+        p.located(fs, bytes, id, files),
+        0 <= pc < fs[id as int].code.len(),
+        p.at[pc].live,
+    ensures
+        p.emit[pc],
+{
+    let code = fs[id as int].code@;
+    frames_through(p, fs, bytes, files, id, pc);
+    assert(aligned(code, p.at, pc));
+    render_step(p, code, bytes, files, pc);
+    let blocks = p.at[pc].blocks;
+    if blocks.len() > 0 {
+        assert(blocks[blocks.len() - 1] == blocks.last());
+        assert(blocks[blocks.len() - 1].entry);
+    }
+}
+
+/// Transfer the per-row rendering evidence to the reachability relation.
+proof fn render_step(p: Positions, code: Seq<Instruction>, bytes: Seq<u8>, files: Output, pc: int)
+    requires p.lines(code, bytes, code.len(), files), 0 <= pc < code.len(),
+    ensures step(p.at[pc].blocks, p.at[pc].live, code[pc].kind,
+        p.at[pc + 1].blocks, p.emit[pc], p.at[pc + 1].live),
+{
+    assert(interval(p.at[pc], code[pc], bytes, p.emit[pc], p.at[pc + 1], files));
+}
+
+/// Each renderer frame owns one remaining delimiter. A loop also records
+/// whether its corresponding head was live when the frame was opened.
+spec fn paired_frame(
+    code: Seq<Instruction>, at: Seq<Cursor>, pc: int, close: Closing, frame: Reach,
+) -> bool {
+    match close {
+        Closing::Else(_) => frame.kind == BlockKind::If,
+        Closing::End(_) => frame.kind == BlockKind::If || frame.kind == BlockKind::Else,
+        Closing::Loop(end) => frame.kind == BlockKind::Loop && end < code.len()
+            && match code[end as int].kind {
+                Kind::End(Some(head)) => head < pc && frame.entry == at[head as int].live,
+                _ => false,
+            },
+    }
+}
+
+spec fn aligned(code: Seq<Instruction>, at: Seq<Cursor>, pc: int) -> bool {
+    let blocks = at[pc].blocks;
+    let close = delimiters(code, pc);
+    &&& blocks.len() == close.len()
+    &&& forall |i: int| 0 <= i < blocks.len() ==>
+        #[trigger] paired_frame(code, at, pc, close[i], blocks[i])
+    &&& forall |i: int| 0 <= i < blocks.len() && at[pc].live ==> (#[trigger] blocks[i]).entry
+    &&& forall |i: int, j: int| #![trigger blocks[i], blocks[j]]
+        0 <= i < j < blocks.len() && blocks[j].entry ==> blocks[i].entry
+}
+
+#[verifier::spinoff_prover]
+proof fn align_next(code: Seq<Instruction>, at: Seq<Cursor>, pc: int, emit: bool)
+    requires 0 <= pc < code.len() <= usize::MAX, at.len() == code.len() + 1, aligned(code, at, pc),
+        targets(code, pc, delimiters(code, pc + 1)),
+        step(at[pc].blocks, at[pc].live, code[pc].kind, at[pc + 1].blocks, emit, at[pc + 1].live),
+    ensures aligned(code, at, pc + 1),
+{
+    let before = at[pc].blocks;
+    let after = at[pc + 1].blocks;
+    let close = delimiters(code, pc);
+    let tail = delimiters(code, pc + 1);
+    let kind = code[pc].kind;
+    assert(close == preceding(kind, pc as usize, tail));
+
+    let common = if matches!(kind, Kind::Else(_) | Kind::End(_)) {
+        before.len() - 1
+    } else {
+        before.len() as int
+    };
+    if matches!(kind, Kind::Break(_)) && at[pc].live {
+        let hit = choose |i: int| 0 <= i < before.len() && (#[trigger] before[i]).kind == BlockKind::Loop
+            && no_loop_from(before, i + 1)
+            && after == before.update(i, Reach {
+                kind: BlockKind::Loop, entry: before[i].entry, fallthrough: true,
+            });
+        assert forall |i: int| 0 <= i < before.len() implies
+            (#[trigger] after[i]).entry == before[i].entry && after[i].kind == before[i].kind by {
+            if i == hit {}
+        }
+    }
+
+    assert(after.len() == tail.len());
+    assert forall |i: int| 0 <= i < after.len() && i < before.len() implies
+        (#[trigger] after[i]).entry == before[i].entry by {
+        if matches!(kind, Kind::Else(_)) && i == common {
+            assert(before[i] == before.last());
+        }
+    }
+    assert forall |i: int| 0 <= i < after.len() implies
+        #[trigger] paired_frame(code, at, pc + 1, tail[i], after[i]) by {
+        if i < common {
+            assert(tail[i] == close[i]);
+            assert(paired_frame(code, at, pc, close[i], before[i]));
+            assert(after[i].kind == before[i].kind);
+        } else {
+            assert(tail[i] == tail.last());
+            assert(after[i] == after.last());
+        }
+    }
+    assert forall |i: int| 0 <= i < after.len() && at[pc + 1].live implies
+        (#[trigger] after[i]).entry by {
+        if matches!(kind, Kind::Else(_) | Kind::End(_)) {
+            let top = before.len() - 1;
+            assert(before[top] == before.last());
+            assert(before[top].entry);
+        }
+    }
+    assert forall |i: int, j: int| #![trigger after[i], after[j]]
+        0 <= i < j < after.len() && after[j].entry implies after[i].entry by {
+        if j < before.len() {
+            assert(before[j].entry);
+        } else {
+            assert(at[pc].live);
+        }
+    }
+}
+
+proof fn frames_through(p: Positions, fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize, pc: int)
+    requires id < fs.len(), valid_function(fs, PRIMITIVES@, id as int), p.located(fs, bytes, id, files),
+        0 <= pc <= fs[id as int].code@.len(),
+    ensures forall |i: int| 0 <= i <= pc ==> #[trigger] aligned(fs[id as int].code@, p.at, i),
+    decreases pc,
+{
+    let code = fs[id as int].code@;
+    assert(code.len() == fs[id as int].code.len());
+    if pc == 0 {
+        assert(aligned(code, p.at, 0));
+    } else {
+        frames_through(p, fs, bytes, files, id, pc - 1);
+        assert(valid_row(fs, PRIMITIVES@, id as int, pc - 1));
+        render_step(p, code, bytes, files, pc - 1);
+        align_next(code, p.at, pc - 1, p.emit[pc - 1]);
+    }
+    assert forall |i: int| 0 <= i <= pc implies #[trigger] aligned(code, p.at, i) by {
+        if i < pc {
+            assert(aligned(code, p.at, i));
+        }
+    }
+}
+
+/// The reverse scan's nearest loop and the renderer's innermost loop agree.
+proof fn nearest_at(close: Seq<Closing>, blocks: Seq<Reach>, hit: int)
+    requires close.len() == blocks.len(), 0 <= hit < blocks.len(),
+        blocks[hit].kind == BlockKind::Loop, no_loop_from(blocks, hit + 1),
+        forall |i: int| 0 <= i < close.len() ==>
+            ((#[trigger] close[i]) is Loop) == (blocks[i].kind == BlockKind::Loop),
+    ensures match close[hit] {
+        Closing::Loop(end) => nearest_loop(close) == Some(end),
+        _ => false,
+    },
+    decreases close.len(),
+{
+    let last = close.len() - 1;
+    assert(close[last] == close.last());
+    if hit < last {
+        assert(!(close[last] is Loop));
+        assert forall |i: int| 0 <= i < close.drop_last().len() implies
+            ((#[trigger] close.drop_last()[i]) is Loop)
+                == (blocks.drop_last()[i].kind == BlockKind::Loop) by {
+            assert(close.drop_last()[i] == close[i]);
+        }
+        assert(no_loop_from(blocks.drop_last(), hit + 1)) by {
+            assert forall |i: int| hit + 1 <= i < blocks.drop_last().len() implies
+                (#[trigger] blocks.drop_last()[i]).kind != BlockKind::Loop by {
+                assert(blocks.drop_last()[i] == blocks[i]);
+            }
+        }
+        nearest_at(close.drop_last(), blocks.drop_last(), hit);
+    }
+}
+
+/// An open frame with a live exit makes the row after its delimiter live.
+/// An if without an else always has its false path, even if its body returns.
+spec fn pending_frame(at: Seq<Cursor>, close: Closing, frame: Reach) -> bool {
+    match close {
+        Closing::Else(end) => frame.entry ==> at[end + 1].live,
+        Closing::End(end) => frame.entry && (frame.kind == BlockKind::If || frame.fallthrough)
+            ==> at[end + 1].live,
+        Closing::Loop(end) => frame.entry && frame.fallthrough ==> at[end + 1].live,
+    }
+}
+
+spec fn pending(code: Seq<Instruction>, at: Seq<Cursor>, pc: int) -> bool {
+    let close = delimiters(code, pc);
+    forall |i: int| 0 <= i < close.len() ==> #[trigger] pending_frame(at, close[i], at[pc].blocks[i])
+}
+
+#[verifier::spinoff_prover]
+proof fn pending_prev(code: Seq<Instruction>, at: Seq<Cursor>, pc: int, emit: bool)
+    requires 0 <= pc < code.len() <= usize::MAX, at.len() == code.len() + 1,
+        aligned(code, at, pc), aligned(code, at, pc + 1),
+        targets(code, pc, delimiters(code, pc + 1)),
+        step(at[pc].blocks, at[pc].live, code[pc].kind, at[pc + 1].blocks, emit, at[pc + 1].live),
+        pending(code, at, pc + 1),
+    ensures pending(code, at, pc),
+{
+    let before = at[pc].blocks;
+    let after = at[pc + 1].blocks;
+    let close = delimiters(code, pc);
+    let tail = delimiters(code, pc + 1);
+    let kind = code[pc].kind;
+    assert(close == preceding(kind, pc as usize, tail));
+
+    if matches!(kind, Kind::Break(_)) && at[pc].live {
+        let hit = choose |i: int| 0 <= i < before.len() && (#[trigger] before[i]).kind == BlockKind::Loop
+            && no_loop_from(before, i + 1)
+            && after == before.update(i, Reach {
+                kind: BlockKind::Loop, entry: before[i].entry, fallthrough: true,
+            });
+        assert forall |i: int| 0 <= i < before.len() implies
+            (#[trigger] after[i]).entry == before[i].entry && after[i].kind == before[i].kind
+                && (before[i].fallthrough ==> after[i].fallthrough) by {
+            if i == hit {}
+        }
+    }
+    assert forall |i: int| 0 <= i < close.len() implies #[trigger] pending_frame(at, close[i], before[i]) by {
+        if matches!(kind, Kind::Else(_) | Kind::End(_)) && i == close.len() - 1 {
+            assert(close[i] == close.last());
+            assert(before[i] == before.last());
+            assert(paired_frame(code, at, pc, close[i], before[i]));
+            assert(pending_frame(at, close[i], before[i]));
+        } else {
+            assert(i < tail.len() && close[i] == tail[i]);
+            assert(after[i].entry == before[i].entry);
+            assert(after[i].kind == before[i].kind);
+            assert(before[i].fallthrough ==> after[i].fallthrough);
+            assert(pending_frame(at, tail[i], after[i]));
+            assert(pending_frame(at, close[i], before[i]));
+        }
+    }
+}
+
+proof fn pending_from(p: Positions, fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize, pc: int)
+    requires id < fs.len(), valid_function(fs, PRIMITIVES@, id as int), p.located(fs, bytes, id, files),
+        0 <= pc <= fs[id as int].code@.len(),
+        forall |i: int| 0 <= i <= fs[id as int].code@.len() ==>
+            #[trigger] aligned(fs[id as int].code@, p.at, i),
+    ensures pending(fs[id as int].code@, p.at, pc),
+    decreases fs[id as int].code@.len() - pc,
+{
+    let code = fs[id as int].code@;
+    assert(code.len() == fs[id as int].code.len());
+    if pc < code.len() {
+        pending_from(p, fs, bytes, files, id, pc + 1);
+        assert(valid_row(fs, PRIMITIVES@, id as int, pc));
+        render_step(p, code, bytes, files, pc);
+        pending_prev(code, p.at, pc, p.emit[pc]);
+    }
+}
 
 /// No loop remains in the suffix starting at this stack index.
 pub open spec fn no_loop_from(blocks: Seq<Reach>, start: int) -> bool {
