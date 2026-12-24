@@ -7985,6 +7985,13 @@ mod call_regressions {
         (rows, returned, resume)
     }
 
+    // vm_project gives depth = root depth + caller count. A nested return
+    // can lower depth while still staying inside the selected frame.
+    fn first_shallower(steps: &[SelectorStep], start: usize) -> Option<usize> {
+        let depth = steps[start].frame.depth;
+        (start+1..steps.len()).find(|&i| steps[i].frame.depth < depth)
+    }
+
     #[test]
     fn ordinary_launch_tracks_the_nested_name_table_return() {
         use omega64lang_core::business_input::NAMES;
@@ -8060,6 +8067,7 @@ mod call_regressions {
             (front_id(&fs, "fn operation_index "), 4, 1));
         assert_eq!(fs[first.id].code[1].kind, Kind::Finish);
         assert_eq!((first.after.unwrap().next, steps[124].frame_start), (None, 119));
+        assert_eq!(first_shallower(steps, 120), None);
         assert!(steps[118].after.is_none() && vm.heap.buffers()[42].is_empty());
         assert_eq!(stack, [literal(43)]);
 
@@ -8175,7 +8183,7 @@ mod call_regressions {
         let (vm, stack, err) = ordinary_render(traced_interpreter(&fs, done), COMPILER, PAIR_SOURCE);
         let steps = &vm.stats.selector.as_ref().unwrap().steps;
         let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
-        let outer = (call+1..steps.len()).find(|&i| steps[i].frame.depth < child.depth).unwrap();
+        let outer = first_shallower(steps, call+1).unwrap();
         let caller = &steps[call];
         assert_eq!((caller.id, caller.frame.pc, caller.stack_len, caller.ticks), (render, 19, 2, at));
         assert_eq!(checked_selector_frame(&fs, steps, call+1, machine, child, at+2), Ok((outer, done)));
@@ -8190,7 +8198,9 @@ mod call_regressions {
         assert_eq!(early, [literal(0)]);
         assert!(short.heap.buffers()[41].is_empty());
         assert_eq!(short.heap.buffers()[42], rows);
-        assert!(short.stats.selector.as_ref().unwrap().steps[call].after.is_none());
+        let partial = &short.stats.selector.as_ref().unwrap().steps;
+        assert!(partial[call].after.is_none());
+        assert_eq!(first_shallower(partial, call+1), None);
         let end = caller.after.unwrap();
         assert_eq!((end.end, end.next, end.ticks), (outer, Some(20), done));
         let last = &steps[outer-1];
@@ -9325,22 +9335,45 @@ mod call_regressions {
         let render = front_id(fs, "fn render ");
         let publish = front_id(fs, "fn publish ");
         let steps = &vm.stats.selector.as_ref().unwrap().steps;
-        // Start from the independent parse and the observed machine return, not the writer.
-        let machine = &steps[resume+21];
+        // The ordinary root adds one to callers.len(). Step 120 follows the
+        // allocation at parse PC0, so its parent is still the original render.
+        assert_eq!(steps[0].frame, ROOT_FRAME);
+        let parse = front_id(fs, "fn parse ");
+        let p = first_shallower(steps, 120).unwrap();
+        let q = first_shallower(steps, p+22).unwrap();
+        assert_eq!(p, resume);
+        let runtime = front_id(fs, "fn machine ");
+        for (i, id, frame_start, depth, pc) in [
+            (119, parse, 119, 3, 0), (120, parse, 119, 3, 1), (p-2, parse, 119, 3, 50),
+            (p-1, parse, 119, 3, 51), (p, render, 116, 2, 3),
+            (p+22, runtime, p+22, 3, 0), (q, render, 116, 2, 20),
+        ] {
+            let s = &steps[i];
+            assert_eq!((s.id, s.frame_start, s.frame.depth, s.frame.pc), (id, frame_start, depth, pc));
+        }
+        for (end, id, start, pc) in [(p, parse, 119, 3), (q, runtime, p+22, 20)] {
+            let last = &steps[end-1];
+            assert_eq!((last.id, last.frame_start, fs[id].code[last.frame.pc].kind), (id, start, Kind::Finish));
+            let receipt = steps[start-1].after.unwrap();
+            assert_eq!((receipt.end, receipt.next, receipt.ticks), (end, Some(pc), steps[end].ticks));
+            eprintln!("entry={start} fn={id} depth={} finish={} resume={end} pc={pc} depth={} ticks={}",
+                steps[start].frame.depth, end-1, steps[end].frame.depth, steps[end].ticks);
+        }
+        let machine = &steps[p+21];
         assert_eq!((machine.id, machine.frame_start, machine.frame.pc), (render, 116, 19));
-        let returned = machine.after.unwrap();
-        assert_eq!((returned.next, returned.ticks), (Some(20), machine.ticks+MACHINE_TICKS));
-        let copy = &steps[returned.end+19];
+        let returned = steps[q].ticks;
+        assert_eq!(returned, machine.ticks+MACHINE_TICKS);
+        let copy = &steps[q+19];
         assert_eq!((copy.id, copy.frame_start, copy.frame.pc, copy.ticks),
-            (render, 116, 26, returned.ticks+24));
-        let first = returned.end+24;
+            (render, 116, 26, returned+24));
+        let first = q+24;
         let count = rows.len()/11;
         assert_eq!(vm.heap.buffers()[42], rows);
         for row in 0..=count {
             let i = first+ROW_STEPS*row;
             let s = &steps[i];
             assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks),
-                (render, 116, 31, returned.ticks+32+ROW_TICKS*row));
+                (render, 116, 31, returned+32+ROW_TICKS*row));
             assert_eq!(steps[i+6].frame.pc, if row == count { 37 } else { 39 });
         }
         let head = first+ROW_STEPS*count;
@@ -9379,8 +9412,7 @@ mod call_regressions {
         let after = steps[request].after.unwrap();
         assert_eq!((after.next, after.end, after.ticks), (Some(11), request+1, save+3));
         assert!(steps[request+1].after.is_none() && steps.len() == request+2);
-        eprintln!("parse={resume} PC20={} first={first} count={count} head={head} tail={tail} close={close:?}",
-            returned.end);
+        eprintln!("parse={p} PC20={q} first={first} count={count} head={head} tail={tail} close={close:?}");
         eprintln!("call={call} args={args:?} entry={entry} request={request} ticks={save} saved={}", after.end);
     }
 
