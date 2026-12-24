@@ -38302,6 +38302,8 @@ impl ColumnCall {
     /// From the selected source row through the actual tick arm to Finish.
     /// The dispatch starts before Get(op). Its 15 ticks do not include
     /// entered's eight pops, which clock_trace already counts.
+    /// Finish can be reached even when the caller has no fuel left. Only
+    /// the extra charge through the next head needs a completed visit.
     #[verifier::spinoff_prover]
     pub proof fn source_clock_output(self,fs:Seq<Function>,parent:usize,id:usize,bytes:Seq<u8>,
         run:RowTrace,extra:usize,tail:SumSuffix,path:RowTrace,clock:usize,reader:usize,board:usize,
@@ -38310,11 +38312,14 @@ impl ColumnCall {
         source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int,
         writes:RowTrace,expected:Seq<u64>,writer:usize,visits:Seq<ParseVisits>,scan:ParseLines,
-        visit:SelectorVisit)
+        completed:Option<SelectorVisit>)
         requires self.expansion(fs,parent,id,bytes,run,extra,tail),
-            visit.observed(fs,bytes,parent,path,w.next),
-            selector_prices(fs,parent,visit.fields,visit.head,path.points.last().active.vm.frame.pc as int,
-                visit.end,visit.fees,visit.before,visit.after),
+            match completed {
+                Some(v) => v.observed(fs,bytes,parent,path,w.next) &&
+                    selector_prices(fs,parent,v.fields,v.head,path.points.last().active.vm.frame.pc as int,
+                        v.end,v.fees,v.before,v.after),
+                None => true,
+            },
             parsed.selected(fs,bytes,parent,self.buffers.start,path,pos),
             writes.points.last() == parsed.trace.points[0],
             writes.parse_write_shape(fs,parsed.rows(),writer,visits,expected),
@@ -38372,12 +38377,17 @@ impl ColumnCall {
             &&& c.active.vm.fuel <= left+CLOCK_COVERED_FUEL
             &&& forall |rest:u64| #[trigger] clock_row_space(rest) ==>
                 start+rest <= left+crate::business_bounds::FUEL_PER_ROW
-            &&& visit.records(fs,bytes,parent,path,w.next)
-            &&& visit.start(path).active.vm.fuel <= visit.next().active.vm.fuel+visit.before
-                +CLOCK_DISPATCH_FUEL+CLOCK_COVERED_FUEL+visit.after
-            &&& forall |outside:u64| #[trigger] visit.fits(outside) ==>
-                visit.start(path).active.vm.fuel+outside <=
-                    visit.next().active.vm.fuel+crate::business_bounds::FUEL_PER_ROW
+            &&& match completed {
+                Some(v) => {
+                    &&& v.records(fs,bytes,parent,path,w.next)
+                    &&& v.start(path).active.vm.fuel <= v.next().active.vm.fuel+v.before
+                        +CLOCK_DISPATCH_FUEL+CLOCK_COVERED_FUEL+v.after
+                    &&& forall |outside:u64| #[trigger] v.fits(outside) ==>
+                        v.start(path).active.vm.fuel+outside <=
+                            v.next().active.vm.fuel+crate::business_bounds::FUEL_PER_ROW
+                },
+                None => true,
+            }
             &&& forall |v:SelectorVisit| #[trigger] v.records(fs,bytes,parent,path,w.next) ==> {
                 let a = v.start(path);
                 let next = v.next();
@@ -38423,7 +38433,9 @@ impl ColumnCall {
         self.generated_clock(fs,parent,id,bytes,run,extra,tail,clock,reader,board,inc,d,w,neg,
             word,trial,guard,path.points.last(),p,q);
         clock_row_price(g.x,g.y,g.out,path.points.last().active.vm.fuel,w.next.active.vm.fuel);
-        visit.record_visit(fs,bytes,parent,path,w.next);
+        if let Some(v) = completed {
+            v.record_visit(fs,bytes,parent,path,w.next);
+        }
         assert forall |v:SelectorVisit| #[trigger] v.records(fs,bytes,parent,path,w.next) implies {
             &&& v.next().active.vm.frame.pc == v.head && v.next().active.id == parent
             &&& v.next().callers == path.points.last().callers
