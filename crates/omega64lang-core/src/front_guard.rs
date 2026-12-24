@@ -34150,6 +34150,11 @@ impl RenderParse {
         let w = self.writes;
         &&& self.scan.caller.active.id == render
         &&& w.parse_line_input(fs,bytes,t,row,source,self.visits,self.scan)
+        &&& self.parse_writes(fs,bytes,t,row,cells)
+    }
+
+    spec fn parse_writes(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,cells:Seq<u64>) -> bool {
+        let w = self.writes;
         &&& w.parse_write_shape(fs,t,row,self.visits,cells)
         &&& w.parse_write_inside(fs,0,w.ready.len() as int,self.scan.entry.callers.len())
         &&& w.kept_path(fs,bytes,0,t as nat)
@@ -34543,7 +34548,11 @@ impl RowTrace {
                 let h = v[0].heaps.last();
                 &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
             }),
-        ensures run.input(runtime,main_prefix()), ({
+        ensures Self::launch_vm_main(fs,v).main_ordinary_steps(fs,bytes,main,names,
+                Self::launch_vm_names(fs,v),run.scan),
+            run.scan.request.active.id == main && run.scan.request.active.vm.frame.pc == 22
+                && run.scan.request.active.kind(fs) == Kind::Call(render),
+            run.input(runtime,main_prefix()), ({
             let p = run.scan.request;
             let h = v[0].heaps.last();
             let n = h.words().len() as int;
@@ -34581,16 +34590,17 @@ impl RowTrace {
 
 impl RenderLoop {
     /// Follow the preloaded ordinary path to the save instruction. The
-    /// VM prefix supplies the launch through the render request. The
-    /// parser and renderer share that request and the writer boundary.
+    /// VM prefix supplies both calls and the first rows allocation.
+    /// The remaining parser trace starts at that allocation and the
+    /// renderer shares the writer boundary with the same prefix.
     #[verifier::spinoff_prover]
     pub proof fn ordinary_save_rust(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
-        ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,t:u64,row:usize,
+        ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,row:usize,
         source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,
         run:RenderParse,init:RenderRuntime,copy:SumPart,tail:RenderPublish,
         v:Seq<RowPoint>,i:int)
-        requires vm_prefix(fs,bytes,v), 115 < i && i+10 < v.len(), v[115] == run.scan.request,
+        requires vm_prefix(fs,bytes,v), 120 < i && i+10 < v.len(),
             v[0].files.rust.is_none(), v[i] == tail.writer,
             RowTrace::launch_vm_observed(main,v), ({
                 let h = v[0].heaps.last();
@@ -34601,7 +34611,7 @@ impl RenderLoop {
             exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
             render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
             render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
-            run.parsing(fs,bytes,render,t,row,source,cells),
+            run.ordinary_parse_suffix(fs,bytes,v,parse,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
             run.returning(fs,parse,render), run.guard(fs,render,init.body.at[13]),
             init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
@@ -34613,7 +34623,7 @@ impl RenderLoop {
                 let n = v[0].heaps.last().words().len() as int;
                 v[115].active.vm.stack == seq![expansion::lit(1),expansion::lit(n as u64),expansion::lit((n+1) as u64),expansion::lit((n+35) as u64)]
             }),
-            t == v[0].heaps.last().words().len()+36, ({
+            RenderParse::ordinary_parse_result(v,parse), ({
             let rust = runtime + crate::business_render::statement_body(
                 crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
             let j = i+10;
@@ -34634,7 +34644,8 @@ impl RenderLoop {
             }
         }),
     {
-        RowTrace::ordinary_save_request(v,fs,bytes,main,names,render,run,source,runtime);
+        run.ordinary_parse_run(fs,bytes,v,main,names,parse,render,parent,pc,row,source,cells,runtime);
+        let t = v[120].active.vm.stack.last().value;
         self.render_parse_publish(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,t,row,
             source,cells,nodes,obs,views,runtime,main_prefix(),run,init,copy,tail);
         let w = v[i];
@@ -34914,6 +34925,165 @@ impl RowTrace {
         v[9].launch_vm_data(fs,bytes,v[10]);
         assert(v[9].moved(fs,bytes,v[10],r.ready[9]));
         Self::launch_vm_table(fs,bytes,main,id,render,v);
+    }
+}
+impl ParseLines {
+    // Retain only positions in the same VM. The intermediate Get(0)
+    // state, actual calls and frame boundaries follow from the code.
+    spec fn ordinary_parse_at(self,v:Seq<RowPoint>) -> bool {
+        &&& 120 < v.len() && self.request == v[115] && self.render == v[116]
+        &&& self.caller == v[118] && self.entry == v[119]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_calls(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        parse:usize,render:usize,parent:usize,pc:int)
+        requires vm_prefix(fs,bytes,v), self.ordinary_parse_at(v),
+            render_rows(fs,parse,render,parent,pc),
+            self.request.active.id < fs.len(),
+            self.request.active.vm.frame.pc < fs[self.request.active.id as int].code@.len(),
+            self.request.active.kind(fs) == Kind::Call(render),
+        ensures self.render_steps(fs), self.caller.active.id == render,
+            self.caller.call(fs,self.entry), self.entry.active.id == parse,
+            self.entry.active.vm.frame.pc == 0,
+    {
+        reveal(render_rows);
+        RowTrace::launch_vm_step(fs,bytes,v,115);
+        assert(self.request.call(fs,self.render));
+        assert(v[116].active.kind(fs) == Kind::Local(Local::Get(0)));
+        RowTrace::launch_vm_step(fs,bytes,v,116);
+        v[116].launch_vm_data(fs,bytes,v[117]);
+        assert(v[117].active.kind(fs) == Kind::Local(Local::Get(2)));
+        RowTrace::launch_vm_step(fs,bytes,v,117);
+        v[117].launch_vm_data(fs,bytes,v[118]);
+        assert(string_local(fs,render,self.render,v[117]));
+        assert(string_local(fs,render,v[117],self.caller));
+        assert(self.caller.active.kind(fs) == Kind::Call(parse));
+        RowTrace::launch_vm_step(fs,bytes,v,118);
+    }
+}
+
+impl RenderParse {
+    // PC 0 has consumed the arguments but has not yet created the rows
+    // table. The successful buf edge allocates first, then pushes its ID.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_buf(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        parse:usize,row:usize)
+        requires vm_prefix(fs,bytes,v), self.scan.ordinary_parse_at(v),
+            field_sites(fs,parse,self.scan.line,self.scan.fields,row),
+            self.scan.entry.active.id == parse, self.scan.entry.active.vm.frame.pc == 0,
+            self.scan.entry.heaps.len() > 0, self.scan.entry.heaps.last().valid(),
+            self.scan.caller.call(fs,self.scan.entry), ({
+                let w = self.writes;
+                &&& w.points.len() == w.ready.len()+1 && w.ready.len() >= 5
+                &&& w.points[0] == v[120] && w.points.last().active.id == parse
+            }),
+        ensures ({
+            let e = v[119];
+            let b = v[120];
+            let t = b.active.vm.stack.last().value;
+            &&& self.writes.parse_line_origin(fs,bytes,t,self.scan.caller,e)
+            &&& b.active.id == parse && b.active.vm.frame.pc == 1
+            &&& b.active.slots == e.active.slots && b.active.vm.fuel+2 == e.active.vm.fuel
+            &&& t == e.heaps.last().words().len()
+            &&& b.active.vm.stack == e.active.vm.stack.push(arg(t))
+            &&& 0 < t < b.heaps.last().words().len() && b.heaps.last().words()[t as int]@.len() == 0
+        }),
+    {
+        let e = v[119];
+        let b = v[120];
+        let t = b.active.vm.stack.last().value;
+        assert(e.active.kind(fs) == Kind::Op(12));
+        RowTrace::launch_vm_step(fs,bytes,v,119);
+        e.launch_vm_data(fs,bytes,b);
+        let ready = e.dispatch_input(fs,b);
+        assert(e.moved(fs,bytes,b,ready));
+        e.allocate_word(fs,bytes,b,ready);
+        assert(b.active.vm.stack.last() == arg(e.heaps.last().words().len() as u64));
+        assert(self.writes.parse_line_origin(fs,bytes,t,self.scan.caller,e));
+        self.writes.parse_line_enter(fs,bytes,t,self.scan.caller,e);
+    }
+}
+
+impl RenderParse {
+    // Only the suffix starting at the first stored parse point is still
+    // supplied by the caller. Its table handle is read from that point.
+    #[verifier::opaque]
+    pub closed spec fn ordinary_parse_suffix(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        parse:usize,row:usize,source:Seq<u8>,cells:Seq<u64>) -> bool {
+        let w = self.writes;
+        let t = v[120].active.vm.stack.last().value;
+        &&& self.scan.ordinary_parse_at(v) && w.points[0] == v[120]
+        &&& field_sites(fs,parse,self.scan.line,self.scan.fields,row)
+        &&& w.parse_line_walk(fs,source,self.visits,self.scan,0,0,0,5)
+        &&& self.parse_writes(fs,bytes,t,row,cells)
+    }
+
+    pub open spec fn ordinary_parse_result(v:Seq<RowPoint>,parse:usize) -> bool {
+        let a = v[119].active;
+        let b = v[120].active;
+        let h = v[120].heaps.last();
+        let n = v[0].heaps.last().words().len() as int;
+        let t = b.vm.stack.last().value;
+        &&& a.id == parse && a.vm.frame.pc == 0 && a.vm.stack.len() == 0
+        &&& a.vm.fuel+197 == v[0].active.vm.fuel
+        &&& a.slots[0] == expansion::lit(1) && a.slots[1] == expansion::lit((n+1) as u64)
+        &&& b.id == parse && b.vm.frame.pc == 1 && b.slots == a.slots
+        &&& b.vm.fuel+199 == v[0].active.vm.fuel && b.vm.stack == seq![expansion::lit(t)]
+        &&& t == n+36 && 0 < t < h.words().len() && h.words()[t as int]@.len() == 0
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_run(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        main:usize,names:usize,parse:usize,render:usize,parent:usize,pc:int,
+        row:usize,source:Seq<u8>,cells:Seq<u64>,runtime:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), RowTrace::launch_vm_observed(main,v),
+            main_render_code(fs,bytes,main,names,render), render_rows(fs,parse,render,parent,pc),
+            self.ordinary_parse_suffix(fs,bytes,v,parse,row,source,cells),
+            self.returning(fs,parse,render), ({
+                let h = v[0].heaps.last();
+                &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
+            }),
+        ensures self.input(runtime,main_prefix()), Self::ordinary_parse_result(v,parse),
+            self.parsing(fs,bytes,render,v[120].active.vm.stack.last().value,row,source,cells), ({
+                let n = v[0].heaps.last().words().len() as int;
+                &&& self.scan.request == v[115]
+                &&& v[115].heaps.last().words()[n+35]@.len() == 0
+                &&& v[115].active.vm.fuel+189 == v[0].active.vm.fuel
+                &&& v[115].active.vm.stack == seq![arg(1),arg(n as u64),arg((n+1) as u64),arg((n+35) as u64)]
+            }),
+    {
+        reveal(RenderParse::ordinary_parse_suffix);
+        reveal(RenderParse::parsing);
+        let scan = self.scan;
+        let w = self.writes;
+        RowTrace::ordinary_save_request(v,fs,bytes,main,names,render,self,source,runtime);
+        scan.ordinary_parse_calls(fs,bytes,v,parse,render,parent,pc);
+        let launch = RowTrace::launch_vm_main(fs,v);
+        let table = RowTrace::launch_vm_names(fs,v);
+        launch.main_ordinary_input(fs,bytes,main,names,render,table,scan,parse,parent,pc,source);
+        assert(w.points.last().active.id == parse);
+        assert(w.ready.len() >= 5) by { reveal(RowTrace::parse_line_walk); }
+        self.ordinary_parse_buf(fs,bytes,v,parse,row);
+        let t = v[120].active.vm.stack.last().value;
+        assert(v[119].active.vm.stack.len() == 0);
+        assert(v[120].active.vm.stack =~= seq![arg(t)]);
+        assert(Self::ordinary_parse_result(v,parse));
+        // The prior heap is preserved during the suffix. In particular,
+        // the remaining line walk cannot change the original source.
+        assert forall |i:int| 0 <= i < w.ready.len() implies ({
+            let a = w.points[i].active;
+            &&& #[trigger] w.edge(fs,bytes,i)
+            &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,1,2)
+        }) by {
+            let a = w.points[i].active;
+            assert(w.edge(fs,bytes,i));
+            assert(outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,0,t as nat));
+        }
+        assert(w.kept_path(fs,bytes,1,2));
+        let stack = scan.caller.active.vm.stack;
+        assert(stack[stack.len()-2] == arg(1));
+        assert(w.parse_line_input(fs,bytes,t,row,source,self.visits,scan));
     }
 }
 /// A segment includes its source, seven numeric fields, publication in

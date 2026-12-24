@@ -7853,17 +7853,20 @@ mod call_regressions {
         let main = fs.len()-1;
         let names = front_id(&fs, "fn op_names ");
         let render = front_id(&fs, "fn render ");
+        let parse = front_id(&fs, "fn parse ");
         let pause = |fuel, index: usize, id: usize, pc: usize| {
             let (vm, stack, err) = ordinary_render(traced_interpreter(&fs, fuel), COMPILER, PAIR_SOURCE);
-            let why = if id == main && pc == 22 { "tick limit exceeded while entering function" }
-                      else { "tick limit exceeded" };
+            let why = if (id == main && pc == 22) || (id == render && pc == 2) {
+                "tick limit exceeded while entering function"
+            } else { "tick limit exceeded" };
             assert_eq!(err, format!("fn {id}, source byte {}: {why}", fs[id].code[pc].pos));
             let steps = &vm.stats.selector.as_ref().unwrap().steps;
             assert_eq!((vm.stats.ticks, vm.fuel, steps.len()), (fuel, 0, index+1));
             let last = &steps[index];
             assert_eq!((last.id, last.frame.pc), (id, pc));
             assert!(last.after.is_none() && vm.files.rust.is_none() && vm.files.nodes.is_none());
-            eprintln!("ticks={fuel}, step={index}, fn={id}, PC={pc}, stack={stack:?}, buffers={}", vm.heap.buffers().len());
+            eprintln!("ticks={fuel}, step={index}, PC={pc}, stack={stack:?}, buffers={}, parse={:?}, {err}",
+                vm.heap.buffers().len(), vm.stats.parse_start);
             (vm, stack)
         };
         // The two host reads yield plain mode words. The two false comparisons
@@ -7876,19 +7879,38 @@ mod call_regressions {
             assert_eq!(stack, [Word { value: 0, origin }]);
         }
         let args = [literal(1), literal(6), literal(7), literal(41)];
-        for (fuel, index, id, pc, depth, buffers) in [
-            (18, 11, names, 0, 2, 7), (20, 12, names, 1, 3, 8),
-            (186, 112, names, 101, 2, 41), (187, 114, main, 21, 3, 41),
-            (188, 114, main, 21, 3, 42), (189, 115, main, 22, 4, 42),
-            (190, 115, main, 22, 3, 42), (191, 115, main, 22, 2, 42),
-            (192, 115, main, 22, 1, 42), (193, 116, render, 0, 0, 42),
+        let inputs = [literal(1), literal(7)];
+        for (fuel, index, id, pc, expected, buffers) in [
+            (18, 11, names, 0, &args[..2], 7), (20, 12, names, 1, &args[..3], 8),
+            (186, 112, names, 101, &args[..2], 41), (187, 114, main, 21, &args[..3], 41),
+            (188, 114, main, 21, &args[..3], 42), (189, 115, main, 22, &args[..], 42),
+            (190, 115, main, 22, &args[..3], 42), (191, 115, main, 22, &args[..2], 42),
+            (192, 115, main, 22, &args[..1], 42), (193, 116, render, 0, &[], 42),
+            (194, 117, render, 1, &inputs[..1], 42), (195, 118, render, 2, &inputs[..], 42),
+            (196, 118, render, 2, &inputs[..1], 42), (197, 119, parse, 0, &[], 42),
+            // buf allocates before charging the push of its handle.
+            (198, 119, parse, 0, &[], 43), (199, 120, parse, 1, &[literal(42)], 43),
         ] {
             let (vm, stack) = pause(fuel, index, id, pc);
-            assert_eq!(stack, args[..depth]);
-            assert_eq!(vm.heap.buffers().len(), buffers);
+            assert_eq!(stack, expected);
+            let heap = vm.heap.buffers();
+            assert_eq!(heap.len(), buffers);
             assert_eq!(vm.bytes(6).unwrap(), b"program");
             if buffers >= 41 { check_name_table(&vm, 7, &NAMES); }
-            if buffers == 42 { assert!(vm.bytes(41).unwrap().is_empty()); }
+            assert!(heap.iter().skip(41).all(Vec::is_empty));
+            assert_eq!(vm.stats.parse_start, (fuel >= 197).then_some((197, inputs[0], inputs[1])));
+            if fuel >= 193 {
+                let last = &vm.stats.selector.as_ref().unwrap().steps[index];
+                let (start, depth) = if id == render { (116, 2) } else { (119, 3) };
+                assert_eq!((last.frame_start, last.frame.depth, last.frame.base), (start, depth, 0));
+                // At 196 the first argument pop succeeded. At 198 the allocation succeeded.
+                assert_eq!(last.ticks, fuel - usize::from(matches!(fuel, 196 | 198)));
+                assert_eq!(last.stack_len, stack.len() + usize::from(fuel == 196));
+                assert!(heap[0].is_empty());
+                assert_eq!(vm.bytes(1).unwrap(), PAIR_SOURCE);
+                assert_eq!(vm.bytes(2).unwrap(), [b' '; 25993]);
+                assert!(heap[3..6].iter().all(Vec::is_empty));
+            }
             if fuel == 189 {
                 // Main's visits 11 and 12 follow 103 nested instruction visits.
                 let steps = &vm.stats.selector.as_ref().unwrap().steps;
@@ -7947,7 +7969,7 @@ mod call_regressions {
         use omega64lang_core::front_guard::check_main_render;
         let src = b"mod 11 8 0";
         let other = b"mod 15 8 0";
-        let run = |code:&str, mode| {
+        let run = |code:&str, mode, second:&[u8], source| {
             let fs = source::parse(code.as_bytes()).unwrap();
             let main = fs.len()-1;
             let id = |s:&str| fs.iter().position(|f| code[f.pos..].starts_with(s)).unwrap();
@@ -7961,25 +7983,37 @@ mod call_regressions {
             vm.allocate(src).unwrap();
             // A second valid source in place of genesis exposes wrong
             // routing while stopping render immediately after parse.
-            vm.allocate(other).unwrap();
+            vm.allocate(second).unwrap();
             for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
             let err = vm.function(main,&mut [Word::default();64],ROOT_FRAME,&mut Vec::new()).unwrap_err();
             let table = vm.stats.parse_args.first().map(|a| a.table);
             let cells = table.map(|t| vm.heap.buffers()[t as usize].clone()).unwrap_or_default();
             if accepted {
-                assert_eq!(vm.stats.parse_start, Some((197, literal(1), literal(7))));
+                assert_eq!(table, Some(42));
+                eprintln!("parse={:?}, table={table:?}, cells={cells:?}, {err}", vm.stats.parse_start);
+                assert_eq!(vm.stats.parse_start, Some((197, literal(source), literal(7))));
                 check_name_table(&vm, 7, &omega64lang_core::business_input::NAMES);
             }
             (accepted,err,table,cells,vm.bytes(6).unwrap())
         };
-        let plain = run(COMPILER,0);
-        assert_eq!(plain,run(COMPILER,1));
+        // Equal bytes hide a wrong handle even in the parsed row table.
+        // Keep byte positions unchanged so the later length error also agrees.
+        let changed = COMPILER.replacen("src names parse", "2   names parse", 1);
+        let plain = run(COMPILER,0,other,1);
+        assert_eq!(plain,run(COMPILER,1,other,1));
+        for (code, source) in [(changed.as_str(), 2), (COMPILER, 1)] {
+            assert_eq!(run(code,0,src,source), plain);
+            let verdict = crate::check_compiler_entry(code.as_bytes());
+            eprintln!("equal bytes, entry={verdict:?}");
+            if code == COMPILER { verdict.unwrap(); }
+            else { assert_eq!(verdict.unwrap_err(), "compiler source: invalid parse or column proof arguments"); }
+        }
         let (ok,err,table,cells,prefix) = plain;
         assert!(ok && err.ends_with("column proofs require the MM0 column genesis"));
         assert_eq!(prefix,b"program");
         assert!(bound_parse(src,&cells));
         let change = |from:&str,to:&str| {
-            let (ok,error,rows,data,first) = run(&COMPILER.replacen(from,to,1),0);
+            let (ok,error,rows,data,first) = run(&COMPILER.replacen(from,to,1),0,other,1);
             assert!(!ok,"accepted {to}");
             (error,rows,data,first)
         };
