@@ -60,6 +60,7 @@ pub(crate) proof fn mnemonic_at(k: int)
     requires 0 <= k < NAMES@.len(),
     ensures render::mnemonic(NAMES@[k].spec_bytes()), NAMES@[k].spec_bytes().len() <= 9,
 {
+    if k >= 24 { final_mnemonic(k); return; }
     if k >= 16 { later_mnemonic(k); return; }
     if k == 0 { reveal_strlit("pinch"); spelling(NAMES@[0]); }
     if k == 1 { reveal_strlit("coherence"); spelling(NAMES@[1]); }
@@ -80,7 +81,7 @@ pub(crate) proof fn mnemonic_at(k: int)
 }
 
 proof fn later_mnemonic(k: int)
-    requires 16 <= k < NAMES@.len(),
+    requires 16 <= k < 24,
     ensures render::mnemonic(NAMES@[k].spec_bytes()), NAMES@[k].spec_bytes().len() <= 9,
 {
     if k == 16 { reveal_strlit("shell"); spelling(NAMES@[16]); }
@@ -91,6 +92,12 @@ proof fn later_mnemonic(k: int)
     if k == 21 { reveal_strlit("plus"); spelling(NAMES@[21]); }
     if k == 22 { reveal_strlit("times"); spelling(NAMES@[22]); }
     if k == 23 { reveal_strlit("minus"); spelling(NAMES@[23]); }
+}
+
+proof fn final_mnemonic(k: int)
+    requires 24 <= k < NAMES@.len(),
+    ensures render::mnemonic(NAMES@[k].spec_bytes()), NAMES@[k].spec_bytes().len() <= 9,
+{
     if k == 24 { reveal_strlit("and"); spelling(NAMES@[24]); }
     if k == 25 { reveal_strlit("or"); spelling(NAMES@[25]); }
     if k == 26 { reveal_strlit("xor"); spelling(NAMES@[26]); }

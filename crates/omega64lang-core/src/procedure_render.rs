@@ -642,12 +642,56 @@ pub enum AuditError {
     Files(crate::procedure::ReplayOutputs),
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Projection applies to the actual prefix in drive_failed, including the
+/// last fetched instruction. A failed attempt does not append an edge.
+pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
+    nodes: Seq<u8>, budget: usize, error: AuditError) -> bool {
+    let files = Output { rust: rust.skip(split as int), nodes };
+    let bound = encoded(fs, bytes, files.rust, files.nodes) && indexed(fs, bytes, files);
+    &&& (error is Marker) == (split > rust.len())
+    &&& match error {
+        AuditError::Marker => true,
+        AuditError::Binding(e) => match e {
+            BindingFault::Nodes(expected) => expected@ != nodes,
+            BindingFault::Rust(expected) => expected@ != files.rust && encoded(fs, bytes, expected@, nodes),
+            BindingFault::Render(_) => true,
+        },
+        AuditError::Start(e) => bound && match e {
+            StartFault::Control(id, pc) => id < fs.len() && pc <= fs[id as int].code@.len(),
+            StartFault::Heap(fault) => crate::procedure::valid_program(fs, crate::procedure::PRIMITIVES@)
+                && fault == crate::buffer_rules::HeapFault::Cells
+                && bytes.len() > crate::buffer_rules::MEMORY_BYTES / crate::buffer_rules::WORD_BYTES,
+            StartFault::Fuel => crate::procedure::valid_program(fs, crate::procedure::PRIMITIVES@)
+                && budget < 3
+                && bytes.len() <= crate::buffer_rules::MEMORY_BYTES / crate::buffer_rules::WORD_BYTES,
+        },
+        AuditError::Drive(fault, heap, number) => {
+            &&& bound
+            &&& exists |start: ReplayStart, end: ReplayStart|
+                #[trigger] crate::front_guard::drive_failed(&start, &end, fs, bytes, budget, fault)
+                && start.initial(fs, bytes, budget) && end.heap == heap && end.segment.number() == number
+            &&& forall |path: DrivePath| #[trigger] record_run(fs, bytes, path.v, path.seg)
+                ==> projected(fs, bytes, files, path)
+        },
+        AuditError::Files(saved) => {
+            &&& bound
+            &&& saved.view().rust != Some(rust) || saved.view().nodes != Some(nodes)
+            &&& exists |path: DrivePath, end: ReplayStart, seal: Option<Seal>|
+                #[trigger] drive_delivered(path, &end, fs, bytes, seal)
+                && path.budget == budget && projected(fs, bytes, files, path) && end.files == saved
+        },
+    }
+}
+}
+
 /// Accept the original two artifacts only after the same decoded program
 /// has executed to completion and saved both files, including the prelude.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures match out {
         Ok((root, seal)) => audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal),
-        Err(_) => true,
+        Err(e) => rejected(fs@, bytes@, rust@, split, nodes@, budget, e),
     }
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
@@ -669,18 +713,28 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
     proof_decl! { let ghost start = root; }
     let seal = match crate::front_guard::drive_replay(fs, bytes, budget, &mut root, observe) {
         Ok(s) => s,
-        Err(e) => return Err(AuditError::Drive(e, root.heap, root.segment.ordinal())),
+        Err(e) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let files = Output { rust: user@, nodes: nodes@ };
+                assert forall |path: DrivePath| #[trigger] record_run(fs@, bytes@, path.v, path.seg)
+                    implies projected(fs@, bytes@, files, path) by {
+                    project(fs@, bytes@, files, path);
+                }
+                assert(crate::front_guard::drive_failed(&start, &root, fs@, bytes@, budget, e));
+            }
+            return Err(AuditError::Drive(e, root.heap, root.segment.ordinal()));
+        },
     };
-    let Some(ref r) = root.files.rust else { return Err(AuditError::Files(root.files)); };
-    if first_difference(r, rust).is_some() { return Err(AuditError::Files(root.files)); }
-    let Some(ref n) = root.files.nodes else { return Err(AuditError::Files(root.files)); };
-    if first_difference(n, nodes).is_some() { return Err(AuditError::Files(root.files)); }
     #[cfg(verus_keep_ghost)]
     proof! {
         let path = choose |path: DrivePath| #[trigger] drive_delivered(path, &root, fs@, bytes@, seal)
             && path.start == start && path.budget == budget;
         project(fs@, bytes@, Output { rust: user@, nodes: nodes@ }, path);
-        assert(audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal));
     }
+    let Some(ref r) = root.files.rust else { return Err(AuditError::Files(root.files)); };
+    if first_difference(r, rust).is_some() { return Err(AuditError::Files(root.files)); }
+    let Some(ref n) = root.files.nodes else { return Err(AuditError::Files(root.files)); };
+    if first_difference(n, nodes).is_some() { return Err(AuditError::Files(root.files)); }
     Ok((root, seal))
 }

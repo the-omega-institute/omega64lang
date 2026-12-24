@@ -1921,12 +1921,13 @@ fn replay_driver_rejects_a_nonzero_nested_result_after_saves() {
 
 mod replay_fault_stop {
     use super::source;
-    use omega64lang_core::control::{Fault, ReplayProgress, ReplayWord};
+    use omega64lang_core::control::{Fault, LocalFault, ReplayProgress, ReplayWord};
     use omega64lang_core::front_guard::{drive_replay, DriveFault, ReplayObserver};
     use omega64lang_core::procedure::{
         begin_replay, DataFault, DispatchStatus, FinishFault, Instruction, Kind, Operation,
-        ReplayStart,
+        ReplayStart, StartFault,
     };
+    use omega64lang_core::procedure_render::{self, AuditError};
     use omega64lang_core::scalar_closure::Seal;
 
     const INPUT: &str = "fn leaf left right | : left right plus ;
@@ -2016,8 +2017,84 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
     fn assert_saved_prefix(root: &ReplayStart, input: &str) {
         assert_eq!(root.files.rust.as_deref(), Some(b"saved".as_slice()));
         assert_eq!(root.files.nodes.as_deref(), Some(input.as_bytes()));
+        assert_saved_heap(&root.heap, input);
+    }
+
+    fn assert_saved_heap(heap: &omega64lang_core::buffer_rules::ReplayHeap, input: &str) {
         let cells = input.len() + b"program.rssavedprogram.nodes".len();
-        assert_eq!(root.heap.counters(), (cells, cells, cells));
+        assert_eq!(heap.counters(), (cells, cells, cells));
+    }
+
+    fn audit_run(
+        input: &str,
+        budget: usize,
+    ) -> (StopObserver, Result<(ReplayStart, Option<Seal>), AuditError>) {
+        let bytes = input.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+        let limit = super::super::ARTIFACT_LIMIT;
+        let (user, nodes) = source::render(&functions, bytes, limit).unwrap();
+        let prelude = b"// runtime\n";
+        let rust = [prelude.as_slice(), &user].concat();
+        let mut observer = StopObserver::default();
+        let result = procedure_render::audit(
+            &functions, bytes, limit, &rust, prelude.len(), &nodes, budget, &mut observer,
+        );
+        (observer, result)
+    }
+
+    #[test]
+    fn audit_boundary_preserves_the_childs_first_fault() {
+        // The saved bytes already differ from the rendered files, but the
+        // leaf's paid plus fails before replay can reach the file checks.
+        let (observer, result) = audit_run(INPUT, 33);
+        let plus = INPUT.find("plus").unwrap();
+        let Err(AuditError::Drive(DriveFault::Data(0, pos, Operation::Numeric(status)), heap, ordinal)) =
+            result
+        else {
+            panic!("audit must report the leaf's numeric fault at source byte {plus}");
+        };
+        assert_eq!(pos, plus);
+        assert_eq!(status, (Err(DataFault::Output(Fault::Fuel)), Some((None, 1))));
+        assert_eq!(ordinal, 0);
+        assert_saved_heap(&heap, INPUT);
+        assert_eq!(observer.last_fetch, Some((plus, 3, 2)));
+        assert_eq!(observer.numeric_push_fault, Some((ordinal, Some((None, 1)))));
+        assert_eq!(observer.control, CALLS);
+    }
+
+    #[test]
+    fn audit_boundary_preserves_nonzero_closure() {
+        let input = INPUT.replace("0 0 plus relay", "0 1 plus relay");
+        let (observer, result) = audit_run(&input, 41);
+        let Err(AuditError::Drive(DriveFault::Finish(FinishFault::Nonzero(1)), heap, ordinal)) =
+            result
+        else {
+            panic!("audit must report the nonzero root closure");
+        };
+        assert_eq!(ordinal, 0);
+        assert_saved_heap(&heap, &input);
+        assert_eq!(observer.last_fetch, Some((input.rfind(';').unwrap(), 1, 4)));
+        assert_eq!(observer.control.last(), Some(&ControlEvent::Finishing));
+    }
+
+    #[test]
+    fn audit_boundary_distinguishes_startup_budget_from_execution() {
+        let input = "fn main | : 0 ;";
+        let (observer, result) = audit_run(input, 2);
+        assert!(matches!(result, Err(AuditError::Start(StartFault::Fuel))));
+        assert_eq!(observer.last_fetch, None);
+
+        // Exactly three ticks allow startup and expose the first instruction.
+        let (observer, result) = audit_run(input, 3);
+        let first = input.find('0').unwrap();
+        assert_eq!(observer.last_fetch, Some((first, 1, 0)));
+        assert!(
+            matches!(result, Err(AuditError::Drive(
+                DriveFault::Data(0, pos, Operation::Intrinsic(Err(DataFault::Local(LocalFault::Fuel)))),
+                _, 0,
+            )) if pos == first),
+            "audit must report execution fuel exhaustion after startup",
+        );
     }
 
     #[test]
