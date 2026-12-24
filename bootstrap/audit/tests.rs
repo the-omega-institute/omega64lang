@@ -1691,3 +1691,72 @@ fn all_rule_closure_checks_the_third_reference_before_its_rule() {
     bad[1].z = 2;
     assert_eq!(check_all(&nodes, &bad), Err(Failure::Graph(1)));
 }
+
+#[test]
+fn replay_driver_counts_finish_in_each_nested_frame() {
+    let bytes = b"fn leaf | : 0 ; fn relay | : leaf ; fn wrap | : relay ; fn main | : wrap ;";
+    let functions = source::parse(bytes).unwrap();
+
+    // Three startup ticks and one literal. Three calls, the literal, and
+    // four finishes all count as instructions, including the free finishes.
+    let run = super::replay::replay(&functions, bytes, 4).unwrap();
+    assert_eq!(run.stats.instructions, 8);
+    assert_eq!((run.stats.ticks, run.stats.peak_calls), (4, 4));
+}
+
+const NESTED_REPLAY_OUTPUT: &str = "\
+fn leaf | : `program.rs` `replayed` save 0 0 plus ;
+fn relay | carry : leaf >carry carry ;
+fn choose | carry : relay >carry
+    loop carry if carry return end break end
+    carry
+;
+fn main | result : choose >result `program.nodes` 1 save result 0 plus ;
+";
+
+#[test]
+fn replay_driver_preserves_nested_origin_through_root_finish() {
+    let bytes = NESTED_REPLAY_OUTPUT.as_bytes();
+    let functions = source::parse(bytes).unwrap();
+    let run = super::replay::replay(&functions, bytes, 33).unwrap();
+
+    // The leaf's plus contributes one row. The condition contributes three
+    // more rows with four edges, including the edge to that plus. Main's plus
+    // adds a row that also references the word returned through the loop.
+    assert_eq!((run.k5.segments, run.k5.rows, run.k5.edges), (1, 5, 5));
+    // Leaf, relay, choose, and main execute 7 + 4 + 8 + 9 instructions.
+    assert_eq!((run.stats.ticks, run.stats.instructions, run.stats.peak_calls), (33, 28, 4));
+    assert_eq!(run.files.rust.as_deref(), Some(b"replayed".as_slice()));
+    assert_eq!(run.files.nodes.as_deref(), Some(bytes));
+}
+
+#[test]
+fn replay_driver_reports_first_fuel_fault_across_nested_frames() {
+    let bytes = NESTED_REPLAY_OUTPUT.as_bytes();
+    let functions = source::parse(bytes).unwrap();
+
+    // Startup costs 3, then leaf costs 11, relay 2, choose 5, and main 12.
+    // At 13 ticks the leaf has entered plus and cannot pay its output tick.
+    // Free child finishes expose the following parent slots at 14 and 16.
+    for (fuel, id, pos) in [(13, 0, 45), (14, 1, 76), (16, 2, 117), (19, 2, 139), (27, 3, 238), (32, 3, 247)] {
+        assert_eq!(
+            super::replay::replay(&functions, bytes, fuel).err(),
+            Some(format!("fn {id}, source byte {pos}: tick limit exceeded")),
+            "fuel {fuel}",
+        );
+    }
+}
+
+#[test]
+fn replay_driver_rejects_a_nonzero_nested_result_after_saves() {
+    let input = NESTED_REPLAY_OUTPUT.replace("0 0 plus", "0 1 plus");
+    let bytes = input.as_bytes();
+    let functions = source::parse(bytes).unwrap();
+
+    // The same budget completes both saves. The true branch relays the
+    // leaf's nonzero word via explicit return, then main rejects it.
+    assert_eq!(
+        super::replay::replay(&functions, bytes, 33).err().as_deref(),
+        Some("main returned 1, expected 0"),
+    );
+}

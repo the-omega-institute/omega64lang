@@ -6612,6 +6612,275 @@ pub fn advance_operation(
     (op, control)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub struct DrivePath {
+    pub start: crate::procedure::ReplayStart,
+    pub budget: usize,
+    pub v: Seq<RowPoint>,
+    pub seg: Seq<ReplaySegment>,
+}
+
+spec fn drive_boundary(frame: crate::control::ReplayFrame, stack: Seq<ReplayWord>,
+    fuel: usize, slots: Seq<ReplayWord>, heap: ReplayHeap, segment: ReplaySegment,
+    files: ReplayFiles) -> DataBoundary {
+    DataBoundary { vm: ReplayState { frame, stack, fuel }, slots, heap, segment, files }
+}
+
+impl DrivePath {
+    spec fn at(self, fs: Seq<Function>, bytes: Seq<u8>, id: usize, a: DataBoundary) -> bool {
+        &&& self.start.initial(fs, bytes, self.budget)
+        &&& self.start.starts(fs, self.v, self.seg)
+        &&& record_run(fs, bytes, self.v, self.seg)
+        &&& self.v.last().active.id == id && id < fs.len()
+        &&& a.matches_point(self.v.last(), self.seg.last())
+        &&& a.slots.len() == fs[id as int].slots
+        &&& a.heap.valid() && a.segment.shaped()
+    }
+
+    spec fn limit(self, fs: Seq<Function>) -> nat {
+        vm_trace(fs, self.v, (self.v.len()-1) as nat).edge_limit(fs)
+    }
+
+    spec fn follows(self, old_path: Self) -> bool {
+        &&& self.start == old_path.start && self.budget == old_path.budget
+        &&& self.v.len() >= old_path.v.len()
+        &&& self.seg.len() >= old_path.seg.len()
+        &&& self.v.take(old_path.v.len() as int) == old_path.v
+        &&& self.seg.take(old_path.seg.len() as int) == old_path.seg
+    }
+
+    spec fn same_frame(self, p: Self) -> bool {
+        &&& self.follows(p)
+        &&& self.v.last().callers == p.v.last().callers
+        &&& self.v.last().active.id == p.v.last().active.id
+    }
+
+    spec fn returned(self, p: Self, fs: Seq<Function>, bytes: Seq<u8>, a: DataBoundary) -> bool {
+        let id = p.v.last().active.id;
+        &&& self.at(fs, bytes, id, a) && self.same_frame(p)
+        &&& a.vm.frame.pc < fs[id as int].code@.len()
+        &&& matches!(self.v.last().active.kind(fs), Kind::Return | Kind::Finish)
+        &&& step_result::<()>(fs, id as int, a.vm, a.vm, Ok(ReplayProgress::Returned))
+    }
+
+    proof fn begin(start: crate::procedure::ReplayStart, fs: Seq<Function>, bytes: Seq<u8>,
+        budget: usize) -> (p: Self)
+        requires start.initial(fs, bytes, budget),
+        ensures p.start == start, p.budget == budget,
+            p.v == seq![start.first_point(fs)], p.seg == seq![start.segment],
+            p.at(fs, bytes, start.id, drive_boundary(start.frame, start.stack@, start.fuel,
+                start.slots@.take(fs[start.id as int].slots as int),
+                start.heap, start.segment, start.files.view())),
+            fs[start.id as int].slots <= 64,
+    {
+        start.first_fetch(fs, bytes, budget);
+        assert(crate::procedure::valid_function(fs, PRIMITIVES@, start.id as int));
+        Self { start, budget, v: seq![start.first_point(fs)], seg: seq![start.segment] }
+    }
+
+    proof fn bound(self, fs: Seq<Function>, bytes: Seq<u8>)
+        requires record_run(fs, bytes, self.v, self.seg),
+        ensures self.v.len() <= self.limit(fs) + 1, self.same_frame(self),
+    {
+        record_prefix(fs, bytes, self.v, self.seg);
+        assert(ext_equal(self.v.take(self.v.len() as int), self.v));
+        assert(ext_equal(self.seg.take(self.seg.len() as int), self.seg));
+    }
+
+    proof fn transitive(self, middle: Self, first: Self)
+        requires self.follows(middle), middle.follows(first),
+        ensures self.follows(first),
+    {
+        assert(ext_equal(self.v.take(middle.v.len() as int).take(first.v.len() as int),
+            self.v.take(first.v.len() as int)));
+        assert(ext_equal(self.seg.take(middle.seg.len() as int).take(first.seg.len() as int),
+            self.seg.take(first.seg.len() as int)));
+    }
+
+    spec fn push(self, q: RowPoint, t: ReplaySegment) -> Self {
+        Self { v: self.v.push(q), seg: self.seg.push(t), ..self }
+    }
+
+    proof fn next(self, fs: Seq<Function>, bytes: Seq<u8>, q: RowPoint, b: DataBoundary)
+        requires self.start.initial(fs, bytes, self.budget),
+            self.start.starts(fs, self.v, self.seg),
+            record_run(fs, bytes, self.v.push(q), self.seg.push(b.segment)),
+            q.active.id < fs.len(), b.slots.len() == fs[q.active.id as int].slots,
+            b.heap.valid(), b.segment.shaped(), b.matches_point(q, b.segment),
+        ensures ({
+            let next = self.push(q, b.segment);
+            &&& next.at(fs, bytes, q.active.id, b) && next.follows(self)
+            &&& next.v.len() == self.v.len()+1
+        }),
+    {
+        assert(ext_equal(self.v.push(q).take(self.v.len() as int), self.v));
+        assert(ext_equal(self.seg.push(b.segment).take(self.seg.len() as int), self.seg));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn drive_data(self, fs: Seq<Function>, bytes: Seq<u8>, id: usize, a: DataBoundary,
+        b: DataBoundary, kind: Kind, len: usize, op: Operation, status: Option<DispatchStatus>)
+        -> (p: Self)
+        requires self.at(fs, bytes, id, a),
+            a.vm.frame.pc < len == fs[id as int].code@.len(), kind == self.v.last().active.kind(fs),
+            matches!(kind, Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)),
+            a.control(kind, len, b, op, status), a.extends_run(kind, len, bytes, b, op, status),
+            status.is_some(), status.unwrap().0 == Ok(ReplayProgress::Moved),
+            b.heap.valid(), b.segment.shaped(), b.slots.len() == a.slots.len(),
+        ensures p.at(fs, bytes, id, b), p.same_frame(self), p.v.len() == self.v.len()+1,
+    {
+        assert(a.starts_step(fs, bytes, kind, len, self.v, self.seg));
+        assert(a.continues(fs, bytes, self.v, self.seg, b, op, status));
+        let q = choose |q: RowPoint| #[trigger] b.matches_point(q, b.segment)
+            && record_run(fs, bytes, self.v.push(q), self.seg.push(b.segment))
+            && self.v.last().record_answer(fs, q, &a.segment, &b.segment);
+        assert(self.v.push(q)[self.v.len() as int] == q);
+        let i = self.v.len()-1;
+        assert(record_run(fs, bytes, self.v.push(q), self.seg.push(b.segment)));
+        let v = self.v.push(q);
+        let s = self.seg.push(b.segment);
+        assert(v[i].record_step(fs, bytes, v[i+1], &s[i], &s[i+1]));
+        self.v.last().record_move(fs, bytes, q, &a.segment, &b.segment);
+        assert(q.active.id == id && q.callers == self.v.last().callers);
+        self.next(fs, bytes, q, b);
+        self.push(q, b.segment)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn drive_entry(self, fs: Seq<Function>, bytes: Seq<u8>, id: usize,
+        callee: usize, a: DataBoundary, b: DataBoundary) -> (p: Self)
+        requires self.at(fs, bytes, id, a),
+            a.vm.frame.pc < fs[id as int].code@.len(),
+            self.v.last().active.kind(fs) == Kind::Call(callee), callee < fs.len(),
+            b.heap == a.heap, b.segment == a.segment, b.files == a.files,
+            call_extends_run(fs, id, callee, a.vm, b.vm, b.slots),
+        ensures p.at(fs, bytes, callee, b), p.follows(self),
+            p.v.len() == self.v.len()+1, callee < id,
+            p.v.last().callers == self.v.last().callers.push(self.v.last().active),
+    {
+        assert(call_starts_run(fs, bytes, self.v, self.seg, id, callee, a.vm));
+        let q = call_entry_point(self.v.last(), callee, b.vm, b.slots);
+        assert(self.v.last().call(fs, q));
+        self.next(fs, bytes, q, b);
+        self.push(q, b.segment)
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl DrivePath {
+    #[verifier::spinoff_prover]
+    proof fn drive_control(self, fs: Seq<Function>, bytes: Seq<u8>, id: usize,
+        parent: Self, a: DataBoundary, ready: DataBoundary, b: DataBoundary,
+        kind: Kind, len: usize, status: DispatchStatus) -> (p: Self)
+        requires parent.at(fs, bytes, id, a),
+            a.vm.frame.pc < len == fs[id as int].code@.len(),
+            kind == parent.v.last().active.kind(fs),
+            !matches!(kind, Kind::Local(_) | Kind::Op(_) | Kind::Text { .. }),
+            ready.vm.frame == a.vm.frame, ready.slots == a.slots,
+            b.slots == a.slots, b.heap == ready.heap, b.files == ready.files,
+            b.segment.shaped(),
+            control_extends_run(ready.vm, b.vm, len, kind, ready.segment, b.segment, status),
+            matches!(status.0, Ok(ReplayProgress::Moved) | Ok(ReplayProgress::Returned)),
+            match kind {
+                Kind::Call(callee) => {
+                    let c = self.v.last().active;
+                    let child = DataBoundary { vm: c.vm, slots: c.slots, ..ready };
+                    &&& self.at(fs, bytes, callee, child)
+                    &&& self.follows(parent)
+                    &&& self.v.last().callers == parent.v.last().callers.push(parent.v.last().active)
+                    &&& child.vm.stack == ready.vm.stack && child.vm.fuel == ready.vm.fuel
+                    &&& child.vm.frame.pc < fs[callee as int].code@.len()
+                    &&& matches!(c.kind(fs), Kind::Return | Kind::Finish)
+                    &&& step_result::<()>(fs, callee as int, c.vm, c.vm, Ok(ReplayProgress::Returned))
+                },
+                _ => self == parent && ready == a,
+            },
+        ensures p.at(fs, bytes, id, b), p.same_frame(parent),
+            status.0 == Ok(ReplayProgress::Returned) ==> p.returned(parent, fs, bytes, b),
+            status.0 == Ok(ReplayProgress::Moved) ==> p.v.len() > parent.v.len(),
+    {
+        let point = self.v.last();
+        if kind is Call {
+            assert(point.callers.last() == parent.v.last().active);
+            assert(ext_equal(point.callers.drop_last(), parent.v.last().callers));
+        }
+        assert(control_starts_run(fs, bytes, self.v, self.seg, ready.vm, len, kind, ready.segment));
+        assert(control_continues(fs, bytes, self.v, self.seg, ready.vm, b.vm, kind, b.segment, status));
+        if status.0 == Ok(ReplayProgress::Returned) {
+            self.bound(fs, bytes);
+            assert(b == a);
+            self
+        } else {
+            let q = control_next(point, kind, b.vm);
+            self.next(fs, bytes, q, b);
+            let next = self.push(q, b.segment);
+            if kind is Call { next.transitive(self, parent); }
+            next
+        }
+    }
+
+    proof fn drive_back(self, entry: Self, parent: Self, fs: Seq<Function>,
+        bytes: Seq<u8>, callee: usize, a: DataBoundary)
+        requires self.returned(entry, fs, bytes, a),
+            entry.follows(parent), entry.v.last().active.id == callee,
+            entry.v.last().callers == parent.v.last().callers.push(parent.v.last().active),
+        ensures self.at(fs, bytes, callee, a), self.follows(parent),
+            self.v.last().callers == parent.v.last().callers.push(parent.v.last().active),
+            a.vm.frame.pc < fs[callee as int].code@.len(),
+            matches!(self.v.last().active.kind(fs), Kind::Return | Kind::Finish),
+            step_result::<()>(fs, callee as int, a.vm, a.vm, Ok(ReplayProgress::Returned)),
+    {
+        self.transitive(entry, parent);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn finish(self, first: Self, fs: Seq<Function>, bytes: Seq<u8>, a: DataBoundary,
+        end: crate::procedure::ReplayStart,
+        result: Result<Option<crate::scalar_closure::Seal>, crate::procedure::FinishFault>)
+        requires self.returned(first, fs, bytes, a), first.v.len() == 1,
+            first.v[0].callers.len() == 0, end.files.view() == a.files,
+            end.frame == a.vm.frame, end.stack@ == a.vm.stack, end.fuel == a.vm.fuel,
+            end.heap == a.heap, end.id == first.start.id,
+            crate::procedure::completed(a.vm.stack, &a.segment, &end.segment, result),
+        ensures result.is_ok() ==> drive_success(&first.start, &end, fs, bytes, first.budget, result.unwrap()),
+    {
+        self.start.root_finish(fs, bytes, self.budget, self.v, self.seg, a.vm, &end.segment, result);
+        if result.is_ok() {
+            assert(drive_delivered(self, &end, fs, bytes, result.unwrap()));
+        }
+    }
+}
+
+pub open spec fn drive_delivered(path: DrivePath, end: &crate::procedure::ReplayStart,
+    fs: Seq<Function>, bytes: Seq<u8>, seal: Option<crate::scalar_closure::Seal>) -> bool {
+    let v = path.v;
+    let seg = path.seg;
+    let p = v.last();
+    &&& path.start.initial(fs, bytes, path.budget) && path.start.starts(fs, v, seg)
+    &&& record_run(fs, bytes, v, seg) && p.callers.len() == 0
+    &&& p.active.id == end.id && end.id == path.start.id
+    &&& matches!(p.active.kind(fs), Kind::Return | Kind::Finish)
+    &&& p.active.vm.frame == end.frame && p.active.vm.stack == end.stack@
+    &&& end.stack@.len() == 1 && end.stack@[0].value == 0
+    &&& end.fuel == p.active.vm.fuel && 3 + vm_spent(fs, v, (v.len()-1) as nat) + end.fuel == path.budget
+    &&& p.files == end.files.view() && p.heaps.len() > 0 && p.heaps.last() == end.heap
+    &&& file_history(fs, v, v.len()-1, false) && file_history(fs, v, v.len()-1, true)
+    &&& crate::procedure::completed(end.stack@, &seg.last(), &end.segment, Ok(seal))
+    &&& end.segment.nodes().len() == 0 && end.segment.goals().len() == 0
+    &&& forall |i:int| 0 <= i < seg.len() ==> #[trigger] checked_snapshot(seg, i)
+}
+
+pub open spec fn drive_success(start: &crate::procedure::ReplayStart,
+    end: &crate::procedure::ReplayStart, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+    seal: Option<crate::scalar_closure::Seal>) -> bool {
+    exists |path: DrivePath| #[trigger] drive_delivered(path, end, fs, bytes, seal)
+        && path.start == *start && path.budget == budget
+}
+}
+
 /// Callbacks can count instructions and time seals. They cannot change VM
 /// state, choose an edge, or turn a failed instruction into a successful one.
 pub trait ReplayObserver {
@@ -6630,6 +6899,175 @@ pub enum DriveFault {
         crate::scalar_closure::SealFault>),
     Limit(usize, usize),
     Finish(crate::procedure::FinishFault),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(root).initial(fs@, bytes@, budget),
+    ensures match out { Ok(s) => drive_success(old(root), final(root), fs@, bytes@, budget, s), Err(_) => true },
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+pub fn drive_replay<O: ReplayObserver>(fs: &[Function], bytes: &[u8], budget: usize,
+    root: &mut crate::procedure::ReplayStart, observe: &mut O,
+) -> Result<Option<crate::scalar_closure::Seal>, DriveFault> {
+    let _ = budget;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost start = *root;
+        let ghost first = DrivePath::begin(start, fs@, bytes@, budget);
+    }
+    let n = fs[root.id].slots;
+    let mut frame = root.frame;
+    if let Err(e) = drive_frame(fs, bytes, root.id, &mut frame, &mut root.slots[..n],
+        &mut root.heap, &mut root.segment, &mut root.files, &mut root.stack,
+        &mut root.fuel, observe, #[cfg(verus_keep_ghost)] verus_exec_expr!(Ghost(first))) {
+        return Err(e);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost last = drive_boundary(frame, root.stack@, root.fuel, root.slots@.take(n as int),
+            root.heap, root.segment, root.files.view());
+        let ghost path = choose |p: DrivePath| p.returned(first, fs@, bytes@, last);
+    }
+    root.frame = frame;
+    observe.finishing();
+    let result = crate::procedure::finish_replay(&root.stack, &mut root.segment);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        path.finish(first, fs@, bytes@, last, *root, result);
+    }
+    match result {
+        Ok(seal) => Ok(seal),
+        Err(f) => Err(DriveFault::Finish(f)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires initial_path@.at(fs@, bytes@, id, drive_boundary(*old(frame), old(stack)@,
+        *old(fuel), old(slots)@, *old(heap), *old(segment), old(files).view())),
+    ensures out.is_ok() ==> exists |p: DrivePath|
+        #[trigger] p.returned(initial_path@, fs@, bytes@, drive_boundary(*final(frame),
+            final(stack)@, *final(fuel), final(slots)@, *final(heap), *final(segment), final(files).view())),
+    decreases id,
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
+    frame: &mut crate::control::ReplayFrame, slots: &mut [ReplayWord],
+    heap: &mut crate::buffer_rules::ReplayHeap, segment: &mut crate::scalar_closure::ReplaySegment,
+    files: &mut ReplayOutputs, stack: &mut Vec<ReplayWord>, fuel: &mut usize, observe: &mut O,
+    #[cfg(verus_keep_ghost)] initial_path: Ghost<DrivePath>,
+) -> Result<(), DriveFault> {
+    use crate::control::ReplayProgress;
+    let code = &fs[id].code;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost mut path = initial_path@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { path.bound(fs@, bytes@); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            code@ == fs@[id as int].code@,
+            path.at(fs@, bytes@, id, drive_boundary(*frame, stack@, *fuel, slots@,
+                *heap, *segment, files.view())),
+            path.same_frame(initial_path@),
+            path.v.len() <= initial_path@.limit(fs@)+1,
+            path.limit(fs@) == initial_path@.limit(fs@),
+        decreases initial_path@.limit(fs@) + 1 - path.v.len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = path;
+            let ghost a = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
+        }
+        let (ins, local) = match crate::procedure::fetch_instruction(code, *frame, stack.len()) {
+            Err(e) => return Err(DriveFault::Fetch(id, e)),
+            Ok(pair) => pair,
+        };
+        observe.instruction(ins.kind, frame.depth, segment.rows());
+        match ins.kind {
+            Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) => {
+                let (op, status) = advance_operation(ins.kind, crate::procedure::REPLAY_MODE, bytes,
+                    heap, segment, files, stack, slots, frame, code.len(), fuel);
+                observe.data(&op, segment.ordinal());
+                match status {
+                    None => return Err(DriveFault::Data(id, ins.pos, op)),
+                    Some((Ok(ReplayProgress::Moved), _)) => {},
+                    Some((other, _)) => return Err(DriveFault::Control(id, ins.pos, ins.kind, local, other)),
+                }
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let b = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
+                    path = before.drive_data(fs@, bytes@, id, a, b, ins.kind, code.len(), op, status);
+                }
+            },
+            _ => {
+                if let Kind::Call(callee) = ins.kind {
+                    let mut child_slots = [crate::control::literal(0); 64];
+                    let mut child = match enter_call(fs, id, callee, *frame, stack, &mut child_slots, fuel) {
+                        None => return Err(DriveFault::Enter(id, ins.pos, None)),
+                        Some(Err(e)) => return Err(DriveFault::Enter(id, ins.pos, Some(e))),
+                        Some(Ok(f)) => f,
+                    };
+                    let count = fs[callee].slots;
+                    #[cfg(verus_keep_ghost)]
+                    proof! { assert(crate::procedure::valid_function(fs@, PRIMITIVES@, callee as int)); }
+                    #[cfg(verus_keep_ghost)]
+                    proof_decl! {
+                        let ghost child_before = drive_boundary(child, stack@, *fuel,
+                            child_slots@.take(count as int), *heap, *segment, files.view());
+                        let ghost entry = before.drive_entry(fs@, bytes@, id, callee, a, child_before);
+                    }
+                    if let Err(e) = drive_frame(fs, bytes, callee, &mut child, &mut child_slots[..count],
+                        heap, segment, files, stack, fuel, observe,
+                        #[cfg(verus_keep_ghost)] verus_exec_expr!(Ghost(entry))) {
+                        return Err(e);
+                    }
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        let end = drive_boundary(child, stack@, *fuel, child_slots@.take(count as int),
+                            *heap, *segment, files.view());
+                        path = choose |p: DrivePath| p.returned(entry, fs@, bytes@, end);
+                        path.drive_back(entry, before, fs@, bytes@, callee, end);
+                    }
+                }
+                #[cfg(verus_keep_ghost)]
+                proof_decl! {
+                    let ghost ready = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
+                }
+                let status = advance_control(stack, frame, code.len(), fuel, ins.kind, segment);
+                observe.control(&status, segment.ordinal());
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    if matches!(status.0, Ok(ReplayProgress::Moved) | Ok(ReplayProgress::Returned)) {
+                        let b = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
+                        path = path.drive_control(fs@, bytes@, id, before, a, ready, b,
+                            ins.kind, code.len(), status);
+                        if status.0 == Ok(ReplayProgress::Returned) {
+                            path.transitive(before, initial_path@);
+                            assert(path.returned(initial_path@, fs@, bytes@, b));
+                        }
+                    }
+                }
+                match status.0 {
+                    Ok(ReplayProgress::Returned) => return Ok(()),
+                    Ok(ReplayProgress::Moved) => {},
+                    other => return Err(DriveFault::Control(id, ins.pos, ins.kind, local, other)),
+                }
+            },
+        }
+        let Some(height) = crate::charge(stack.len(), frame.base) else {
+            return Err(DriveFault::Fetch(id, crate::procedure::FetchFault::Frame));
+        };
+        observe.moved(height, stack.len());
+        if height > VALUE_LIMIT {
+            return Err(DriveFault::Limit(id, ins.pos));
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            path.transitive(before, initial_path@);
+            path.bound(fs@, bytes@);
+            assert(path.v[0] == before.v[0]);
+        }
+    }
 }
 
 const ROUND: [Kind;56] = {

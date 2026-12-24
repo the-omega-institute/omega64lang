@@ -1,25 +1,28 @@
-use super::k5::{self, Trace, Word};
-use super::source::{Function, Kind, VALUE_LIMIT};
+use super::k5::{self, TraceMeter, Word};
 #[cfg(test)]
-use super::source::PRIMITIVES;
+use super::k5::Trace;
+use super::source::{Function, Kind};
+#[cfg(test)]
+use super::source::{PRIMITIVES, VALUE_LIMIT};
 use omega64lang_core::audit_rules::valid_handle;
 #[cfg(test)]
 use omega64lang_core::audit_rules::stack_matches;
 use omega64lang_core::buffer_rules::{HeapFault, ReplayHeap};
 #[cfg(test)]
 use omega64lang_core::buffer_rules::empty_replay_heap;
+#[cfg(test)]
 use omega64lang_core::charge;
 #[cfg(test)]
-use omega64lang_core::control::literal;
-use omega64lang_core::control::{
-    Fault, LocalFault, ReplayFrame,
-    ReplayProgress,
-};
+use omega64lang_core::control::{literal, ReplayFrame};
+use omega64lang_core::control::{Fault, LocalFault, ReplayProgress};
+use omega64lang_core::front_guard::{drive_replay, DriveFault, ReplayObserver};
 #[cfg(test)]
-use omega64lang_core::procedure::{data_step, enter_function};
+use omega64lang_core::procedure::{data_step, enter_function, fetch_instruction, REPLAY_MODE};
+#[cfg(test)]
 use omega64lang_core::front_guard::enter_call;
 use omega64lang_core::procedure::{
-    BufferFault, DataFault, Operation, ReplayOutputs, SaveFault, REPLAY_MODE,
+    begin_replay, BufferFault, DataFault, DispatchStatus, FetchFault, Operation, ReplayOutputs,
+    SaveFault, StartFault,
 };
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -153,6 +156,73 @@ pub struct Run {
     pub k5: k5::Stats,
 }
 
+#[derive(Default)]
+struct RunObserver {
+    stats: Stats,
+    trace: TraceMeter,
+}
+
+impl ReplayObserver for RunObserver {
+    // verus-boundary b4cab928ae5b70fdb9696621222a076f18b551b630ca669fda77b41a50a49894 将成功取指通知转成宿主指令统计和封段计时。
+    #[inline]
+    fn instruction(&mut self, kind: Kind, depth: usize, rows: usize) {
+        self.stats.instruction(depth);
+        self.trace.instruction(kind, rows);
+    }
+
+    // verus-boundary 9bf186b756f66b2adece18abd24b8c9a503b609dc6bedcf894b8859a88bba625 将 core 数据收据与实际段号转交宿主计量。
+    #[inline]
+    fn data(&mut self, op: &Operation, ordinal: usize) {
+        self.trace.data(op, ordinal);
+    }
+
+    // verus-boundary 04e73a8df5bf2cb1bb77f4c3629ccabbc79c688fbd30ec2799e266a09017190a 将 core 控制收据与实际段号转交宿主计量。
+    #[inline]
+    fn control(&mut self, status: &DispatchStatus, ordinal: usize) {
+        self.trace.control(status, ordinal);
+    }
+
+    // verus-boundary 228caee488bc95db09bdc835e53e974be22cf4ac2b460c88573819aa151d7bf0 将已发生的步进所报告的栈高计入宿主峰值。
+    #[inline]
+    fn moved(&mut self, local: usize, combined: usize) {
+        self.stats.moved(local, combined);
+    }
+
+    // verus-boundary 6592ce3760b71ba0bd5fdbeed77e606119981176ed2bf18df505f6541dcff049 将 core 的收尾通知转成宿主末段计时。
+    fn finishing(&mut self) {
+        self.trace.finishing();
+    }
+}
+
+impl Stats {
+    // verus-boundary 367da6f708ca164539f4ec018bec96b9e723085b1cd24420dd785618ec8438ce 累计审计报告中的取指次数和调用深度峰值。
+    #[inline]
+    fn instruction(&mut self, depth: usize) {
+        self.instructions += 1;
+        self.peak_calls = self.peak_calls.max(depth);
+    }
+
+    // verus-boundary 61d2c62897613b7cc1ba8b64cfb3fce9145f8af5d96a04b4820dc63f83324fa3 累计审计报告中的本帧与物理栈高峰值。
+    #[inline]
+    fn moved(&mut self, local: usize, combined: usize) {
+        self.peak_stack = self.peak_stack.max(local);
+        self.peak_combined = self.peak_combined.max(combined);
+    }
+
+    // verus-boundary 280823aea05caf78f820973c58232b8a4653efd5f6d9af8a079037ff5197666d 翻译取指原始错误并计入已经到达的深度错误。
+    fn fetch_error(&mut self, id: usize, fault: FetchFault) -> String {
+        match fault {
+            FetchFault::Index => "invalid instruction index".into(),
+            FetchFault::Frame => "invalid active stack frame".into(),
+            FetchFault::Depth { pos, expected, actual } => {
+                self.instructions += 1;
+                at_instruction(id, pos, format!("expected stack depth {expected}, got {actual}"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 struct Interpreter<'a> {
     functions: &'a [Function],
     bytes: &'a [u8],
@@ -163,58 +233,92 @@ struct Interpreter<'a> {
     stats: Stats,
 }
 
-// verus-boundary b176722bd7168ffd8ad24234d80df6bbb68e62b4a8d4b48f3e0146fd2aad9bae 翻译启动错误，将已验证的初始堆、段、空输出、燃料与主帧交给宿主。主函数须返回零且末段核验成功才能交出内存产物与统计。
+// verus-boundary b97d7170d50ba1b14e180002e37150f62074f9386a18e6e083edf6e7bbe32932 将真实启动状态交给 core 驱动。翻译首错，或把同一次驱动的文件、燃料、堆计数与封段收据转成宿主审计结果。
 pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
-    use omega64lang_core::procedure::{begin_replay, StartFault};
     let mut root = begin_replay(functions, bytes, fuel).map_err(|e| match e {
         StartFault::Control(id, pc) => format!("fn {id}, instruction {pc}: invalid control graph"),
         StartFault::Heap(fault) => heap_error(fault),
         StartFault::Fuel => "tick limit exceeded".into(),
     })?;
-    let mut machine = Interpreter {
-        functions,
-        bytes,
-        heap: root.heap,
-        files: root.files,
-        fuel: root.fuel,
-        trace: Trace::from_segment(root.segment),
-        stats: Stats { ticks: fuel - root.fuel, ..Stats::default() },
-    };
-    machine.function(root.id, &mut root.slots, root.frame, &mut root.stack)?;
-    let k5 = machine.trace.finish_main(&root.stack)?;
-    let (_, peak, charged) = machine.heap.counters();
-    machine.stats.peak_cells = peak;
-    machine.stats.charged_cells = charged;
-    machine.stats.buffers = machine.heap.buffers().len() - 1;
+    let mut observe = RunObserver::default();
+    let seal = drive_replay(functions, bytes, fuel, &mut root, &mut observe);
+    let ordinal = root.segment.ordinal();
+    let k5 = observe.trace.finish(
+        seal.map_err(|fault| drive_error(fault, &root.heap, ordinal, &mut observe.stats))?,
+        ordinal,
+    );
+    let (_, peak, charged) = root.heap.counters();
+    observe.stats.ticks = fuel - root.fuel;
+    observe.stats.peak_cells = peak;
+    observe.stats.charged_cells = charged;
+    observe.stats.buffers = root.heap.buffers().len() - 1;
     Ok(Run {
-        files: machine.files,
-        stats: machine.stats,
+        files: root.files,
+        stats: observe.stats,
         k5,
     })
 }
 
+// verus-boundary a94f94c1f8e8646c2645fae1c67ed70335dd008181814b53afddff7a89a7fc94 用故障位置、实际堆与段号翻译 core 驱动的首错。
+fn drive_error(fault: DriveFault, heap: &ReplayHeap, ordinal: usize, stats: &mut Stats) -> String {
+    match fault {
+        DriveFault::Fetch(id, fault) => stats.fetch_error(id, fault),
+        DriveFault::Enter(id, pos, fault) => at_instruction(id, pos, enter_error(fault)),
+        DriveFault::Data(id, pos, op) => {
+            let error = operation_status(op, heap, ordinal).unwrap_err();
+            at_instruction(id, pos, error)
+        }
+        DriveFault::Control(id, pos, kind, local, result) => {
+            let error = result.map_err(|e| k5::diagnostic(e, ordinal))
+                .and_then(|progress| returned(progress, kind, local)).unwrap_err();
+            at_instruction(id, pos, error)
+        }
+        DriveFault::Limit(id, pos) => at_instruction(id, pos, "value stack limit exceeded".into()),
+        DriveFault::Finish(fault) => k5::finish_error(fault, ordinal),
+    }
+}
+
+// verus-boundary 3cf384c0224a0628f4f7168edf84a6c8fe76088f7077c5d4c673f528895edb7c 将函数号、源字节偏移和错误文本拼成宿主诊断。
+fn at_instruction(id: usize, pos: usize, reason: String) -> String {
+    format!("fn {id}, source byte {pos}: {reason}")
+}
+
+// verus-boundary 1c515b7ed0939b030fdcc074a3d8b9172a097469bf39ebe067edf6d9c7478c8f 翻译调用入口的索引、燃料与栈错误。
+fn enter_error(fault: Option<Fault>) -> String {
+    match fault {
+        None => "invalid callee",
+        Some(Fault::Fuel) => "tick limit exceeded while entering function",
+        Some(Fault::Stack) => "argument stack or call limit exceeded",
+    }.into()
+}
+
+// verus-boundary b40b6424af49585a85d032aa443212843f00e62cd23e51a6893902a4f153e86c 将 core 的控制进度转换为宿主诊断或返回状态。
+fn returned(progress: ReplayProgress<Word>, kind: Kind, local: usize) -> Result<bool> {
+    let reason = match progress {
+        ReplayProgress::Moved => return Ok(false),
+        ReplayProgress::Returned => return Ok(true),
+        ReplayProgress::Condition { .. } => "unfinished condition",
+        ReplayProgress::Fuel => "tick limit exceeded",
+        ReplayProgress::EmptyFrame => "operand stack underflow",
+        ReplayProgress::InvalidTarget => match kind {
+            Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) | Kind::Call(_) => "invalid instruction index",
+            _ => "invalid control target",
+        },
+        ReplayProgress::InvalidReturn => return Err(format!("return stack has {local} words")),
+    };
+    Err(reason.into())
+}
+
+#[cfg(test)]
 impl Interpreter<'_> {
-    #[cfg(test)]
     fn allocate(&mut self, bytes: &[u8]) -> Result<Word> {
         self.heap.allocate(bytes).map(|index| literal(index as u64)).map_err(heap_error)
     }
 
-    // verus-boundary 5b2998f4c1f23565f12c92f0d27484cedfe4446a321528faabcc2627700ab9e9 把 VM 字转换成宿主索引，调用 Verus 核验的句柄规则拒绝零和堆边界以外的索引。
-    fn handle(&self, word: u64) -> Result<usize> {
-        let index = index(word)?;
-        if !valid_handle(index, self.heap.buffers().len()) {
-            return Err(format!("invalid buffer handle {word}"));
-        }
-        Ok(index)
-    }
-
-    // verus-boundary e0b96b4bd6d038c347de8dfb38e9778ad5cf26258be5502bc3ec7e7247e14049 将有效 VM 缓冲区的 u64 单元按次序转换成宿主字节，任何超过 255 的单元都会导致转换失败。
     fn bytes(&self, handle: u64) -> Result<Vec<u8>> {
-        omega64lang_core::procedure::replay_bytes(&self.heap.buffers()[self.handle(handle)?])
-            .ok_or_else(|| "non-byte cell in text buffer".into())
+        buffer_bytes(&self.heap, handle)
     }
 
-    // verus-boundary d46e776a17cd21a05bfac499f17460804221bb19742f668689c33e6d5919fc3e 转换取指诊断并保留深度错误的计数。数据指令使用同一次数据推进返回的控制结果，其他指令走宿主调用和控制分派。累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -225,31 +329,18 @@ impl Interpreter<'_> {
         self.stats.peak_calls = self.stats.peak_calls.max(frame.depth);
         let function = self.functions.get(id).ok_or("invalid function index")?;
         let slots = slots.get_mut(..function.slots).ok_or("invalid local slot")?;
-        #[cfg(test)]
         let frame_start = self.stats.selector.as_ref().map(|trace| trace.steps.len());
         loop {
-            use omega64lang_core::procedure::{fetch_instruction, FetchFault};
-            let (instruction, local) = match fetch_instruction(&function.code, frame, stack.len()) {
-                Ok(pair) => pair,
-                Err(FetchFault::Index) => return Err("invalid instruction index".into()),
-                Err(FetchFault::Frame) => return Err("invalid active stack frame".into()),
-                Err(FetchFault::Depth { pos, expected, actual }) => {
-                    self.stats.instructions += 1;
-                    return Err(format!("fn {id}, source byte {pos}: expected stack depth {expected}, got {actual}"));
-                }
-            };
-            self.stats.instructions += 1;
-            let position =
-                |reason: String| format!("fn {id}, source byte {}: {reason}", instruction.pos);
-            #[cfg(test)]
+            let (instruction, local) = fetch_instruction(&function.code, frame, stack.len())
+                .map_err(|fault| self.stats.fetch_error(id, fault))?;
+            self.stats.instruction(frame.depth);
+            let position = |reason| at_instruction(id, instruction.pos, reason);
             let observed = frame_start.zip(self.stats.selector.as_mut()).map(|(start, trace)| {
                 trace.start(id, start, frame, self.stats.ticks, slots, stack)
             });
-            #[cfg(test)]
             if self.stats.watch_parse == Some(id) && frame.pc == 0 {
                 self.stats.parse_start = Some((self.stats.ticks, slots[0], slots[1]));
             }
-            #[cfg(test)]
             if self.stats.watch_parse == Some(id) && matches!(frame.pc,4 | 13 | 26 | 30 | 38 | 43) {
                 let fields = (frame.pc == 26).then(|| {
                     let table = stack.last().unwrap().value;
@@ -257,7 +348,6 @@ impl Interpreter<'_> {
                 });
                 self.stats.physical.push((frame.pc,slots[4].value,slots[3].value,fields));
             }
-            #[cfg(test)]
             if self.stats.watch_parse == Some(id) && frame.pc == 30 {
                 let table = slots[2].value;
                 self.stats.parse_args.push(ParseArgs {
@@ -265,7 +355,6 @@ impl Interpreter<'_> {
                     edits: self.stats.parse_edits.len(), depth: frame.depth,
                 });
             }
-            #[cfg(test)]
             if self.stats.watch_row == Some(id) && self.stats.parse_table.is_some()
                 && matches!(frame.pc,30 | 154 | 228) {
                 self.stats.parse_visits.push(ParseVisit {
@@ -273,79 +362,52 @@ impl Interpreter<'_> {
                     slots: std::array::from_fn(|i| slots[i].value),
                 });
             }
-            let (result, invalid) = match instruction.kind {
-                kind @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) => {
-                    let result = self.advance_data(kind, slots, stack, &mut frame, function.code.len());
-                    (result, "invalid instruction index")
-                }
+            let result = match instruction.kind {
+                kind @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
+                    self.advance_data(kind, slots, stack, &mut frame, function.code.len()),
                 kind => {
-                    let invalid = match kind {
-                        Kind::Call(callee) => {
-                            self.call(id, callee, frame, stack, position)?;
-                            "invalid instruction index"
-                        }
-                        #[cfg(test)]
+                    match kind {
+                        Kind::Call(callee) => self.call(id, callee, frame, stack, position)?,
                         Kind::Loop => {
                             *self.stats.loop_visits.entry(instruction.pos).or_default() += 1;
-                            "invalid control target"
                         }
-                        _ => "invalid control target",
-                    };
+                        _ => {}
+                    }
                     let before = self.fuel;
                     let result = self.trace.dispatch(
                         stack, &mut frame, function.code.len(), &mut self.fuel, kind,
                     );
                     self.stats.ticks += before - self.fuel;
-                    (result, invalid)
+                    result
                 }
             };
-            match result.map_err(position)? {
-                ReplayProgress::Moved => {}
-                ReplayProgress::Condition { .. } => return Err(position("unfinished condition".into())),
-                ReplayProgress::Returned => {
-                    #[cfg(test)]
-                    if let Some(step) = observed {
-                        self.stats.selector.as_mut().unwrap().complete(step, None, self.stats.ticks);
-                    }
-                    return Ok(());
+            if result.and_then(|progress| returned(progress, instruction.kind, local)).map_err(position)? {
+                if let Some(step) = observed {
+                    self.stats.selector.as_mut().unwrap().complete(step, None, self.stats.ticks);
                 }
-                ReplayProgress::Fuel => return Err(position("tick limit exceeded".into())),
-                ReplayProgress::EmptyFrame => return Err(position("operand stack underflow".into())),
-                ReplayProgress::InvalidTarget => return Err(position(invalid.into())),
-                ReplayProgress::InvalidReturn => {
-                    return Err(position(format!("return stack has {local} words")));
-                }
+                return Ok(());
             }
             let local = charge(stack.len(), frame.base).ok_or("invalid active stack frame")?;
-            self.stats.peak_stack = self.stats.peak_stack.max(local);
-            self.stats.peak_combined = self.stats.peak_combined.max(stack.len());
+            self.stats.moved(local, stack.len());
             if local > VALUE_LIMIT {
                 return Err(position("value stack limit exceeded".into()));
             }
-            #[cfg(test)]
             if let Some(step) = observed {
                 self.stats.selector.as_mut().unwrap().complete(step, Some(frame.pc), self.stats.ticks);
             }
         }
     }
 
-    // verus-boundary b1928793e8845db848f85d8c753c1684572c2229b26cd0c96363224de1c631bd 以挂起父帧和实际栈进入子帧，统计已提交的扣费并传播首次错误。
     fn call(
         &mut self, caller: usize, callee: usize, parent: ReplayFrame,
         stack: &mut Vec<Word>, position: impl Fn(String) -> String,
     ) -> Result<()> {
         let mut slots = [Word::default(); 64];
         let before = self.fuel;
-        let entry = enter_call(self.functions, caller, callee, parent, stack, &mut slots, &mut self.fuel)
-            .ok_or_else(|| position("invalid callee".into()))?;
+        let entry = enter_call(self.functions, caller, callee, parent, stack, &mut slots, &mut self.fuel);
         self.stats.ticks += before - self.fuel;
-        let child = entry.map_err(|fault| {
-            position(match fault {
-                Fault::Fuel => "tick limit exceeded while entering function".into(),
-                Fault::Stack => "argument stack or call limit exceeded".into(),
-            })
-        })?;
-        #[cfg(test)]
+        let child = entry.transpose().map_err(|fault| position(enter_error(Some(fault))))?
+            .ok_or_else(|| position(enter_error(None)))?;
         if self.stats.watch_row == Some(callee) {
             let table = slots[0].value;
             let limit = self.heap.buffers().len();
@@ -360,7 +422,6 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary d9c5de7b26e816b0bfab88fa43bcc7477b891d0c95f24487a8049738b8fc8677 将实际状态交给数据推进入口。测试的列观测已执行缓冲区操作时，成功只接控制分派，失败直接返回。生产模式固定为 3，测试可注入模式。累计实耗并翻译首错，测试记录成功的列追加和解析表写入。
     fn advance_data(
         &mut self,
         kind: Kind,
@@ -370,25 +431,19 @@ impl Interpreter<'_> {
         len: usize,
     ) -> Result<ReplayProgress<Word>> {
         let before = self.fuel;
-        #[cfg(test)]
         let prefix = frame.base;
-        #[cfg(test)]
         if let Some((table, limit)) = self.stats.fields {
             if !omega64lang_core::front_guard::check_destination(kind, stack, prefix, table, limit) {
                 return Err(format!("write to fields [{table}, {limit}) by {kind:?}"));
             }
         }
-        #[cfg(test)]
         let edit = self.stats.parse_table.and_then(|t|
             omega64lang_core::front_guard::parse_edit(kind,stack,prefix,t));
-        #[cfg(test)]
         let watch = self.stats.columns;
-        #[cfg(test)]
         let table_push = watch.and_then(|(t,_)| {
             if !matches!(kind,Kind::Op(16)) || stack.len() < prefix+2 { return None; }
             stack[stack.len()-2].value.checked_sub(t).filter(|&i| i < 3)
         });
-        #[cfg(test)]
         let guarded = if let Some((sums, limit)) = watch {
             omega64lang_core::front_guard::column_buffer_step(
                 kind, self.bytes, &mut self.heap, stack, prefix, &mut self.fuel, sums, limit,
@@ -396,11 +451,7 @@ impl Interpreter<'_> {
         } else {
             None
         };
-        #[cfg(not(test))]
-        let guarded: Option<std::result::Result<(), DataFault<BufferFault>>> = None;
-        let mode = REPLAY_MODE;
-        #[cfg(test)]
-        let mode = self.stats.host_mode.unwrap_or(mode);
+        let mode = self.stats.host_mode.unwrap_or(REPLAY_MODE);
         let (operation, progress) = match guarded {
             Some(out) => {
                 let progress = out.is_ok().then(||
@@ -410,7 +461,6 @@ impl Interpreter<'_> {
             None => self.trace.advance(kind, mode, self.bytes, &mut self.heap, &mut self.files,
                 stack, slots, frame, len, &mut self.fuel),
         };
-        #[cfg(test)]
         if matches!(operation, Operation::Buffer(Ok(()))) {
             if let Some(e) = edit {
                 self.stats.parse_edits.push(e);
@@ -419,33 +469,47 @@ impl Interpreter<'_> {
                 self.stats.column_pushes.push(i);
             }
         }
-        let result = match operation {
-            Operation::Buffer(out) => out.map_err(|e| data_error(e, buffer_error)),
-            Operation::Numeric((out, _)) => out.map_err(|e| data_error(e, |f| self.trace.numeric_error(f))),
-            Operation::Raw((out, _)) => out.map_err(|e| data_error(e, |f| self.trace.diagnostic(f))),
-            Operation::Save(out) => out.map_err(|e| data_error(e, save_error)),
-            Operation::Fail(fault) => Err(data_error(fault, |word| match self.bytes(word.value) {
-                Err(message) => message,
-                Ok(bytes) => match String::from_utf8(bytes) {
-                    Err(_) => "invalid fail text".into(),
-                    Ok(text) => format!("fail: {text}"),
-                },
-            })),
-            Operation::Intrinsic(out) =>
-                out.map_err(|e| data_error(e, |()| unreachable!("intrinsics have no host errors"))),
-        };
         self.stats.ticks += before - self.fuel;
-        result?;
+        operation_status(operation, &self.heap, self.trace.ordinal())?;
         progress.expect("successful data operation must dispatch")
     }
 
-    #[cfg(test)]
     fn step(
         &mut self, kind: Kind, base: usize, slots: &mut [Word], stack: &mut Vec<Word>,
     ) -> Result<()> {
         let mut frame = ReplayFrame { base, ..ROOT_FRAME };
         self.advance_data(kind, slots, stack, &mut frame, 2).map(|_| ())
     }
+}
+
+// verus-boundary cc2355e47458751ec9028aef944cc6fb6599c6d8f378081b1da190fa3b1ed668 翻译数据操作结果，用实际缓冲区解码 fail 消息。
+fn operation_status(operation: Operation, heap: &ReplayHeap, ordinal: usize) -> Result<()> {
+    match operation {
+        Operation::Buffer(out) => out.map_err(|e| data_error(e, buffer_error)),
+        Operation::Numeric((out, _)) => out.map_err(|e| data_error(e, |f| k5::numeric_error(f, ordinal))),
+        Operation::Raw((out, _)) => out.map_err(|e| data_error(e, |f| k5::diagnostic(f, ordinal))),
+        Operation::Save(out) => out.map_err(|e| data_error(e, save_error)),
+        Operation::Fail(fault) => Err(data_error(fault, |word| match buffer_bytes(heap, word.value) {
+            Err(message) => message,
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Err(_) => "invalid fail text".into(),
+                Ok(text) => format!("fail: {text}"),
+            },
+        })),
+        Operation::Intrinsic(out) =>
+            out.map_err(|e| data_error(e, |()| unreachable!("intrinsics have no host errors"))),
+    }
+}
+
+// verus-boundary cf03c7c4690ede2b1a41b1a5932deacf3c8b35b33467538f1c210bbdd2cbeb88 核对实际缓冲区句柄后将其单元转换为宿主诊断字节。
+fn buffer_bytes(heap: &ReplayHeap, word: u64) -> Result<Vec<u8>> {
+    let handle = index(word)?;
+    let buffers = heap.buffers();
+    if !valid_handle(handle, buffers.len()) {
+        return Err(format!("invalid buffer handle {word}"));
+    }
+    omega64lang_core::procedure::replay_bytes(&buffers[handle])
+        .ok_or_else(|| "non-byte cell in text buffer".into())
 }
 
 // verus-boundary 27511b7495dfd0e4d72023467ac3e01bf9169b58712357787871d743d79d6f96 将已核验的保存操作返回的首错翻译成宿主诊断。
@@ -1239,6 +1303,27 @@ pub(super) use call_regressions::native_vocabulary;
 mod call_regressions {
     use super::*;
     use crate::source::{self, Function};
+
+    #[test]
+    fn call_boundary_accounts_for_a_child_seal_and_the_parent_condition() {
+        use omega64lang_core::audit_rules::K5_ROWS;
+
+        let prefix = "0 0 plus drop ".repeat(K5_ROWS);
+        let src = format!(
+            "fn leaf | : {prefix}0 0 plus ; fn main | keep : 9 leaf >keep drop keep if 7 return end 0 ;"
+        );
+        let bytes = src.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+        // The child fills one segment, then seals it when producing its
+        // return word. The parent's condition consumes that word in segment 2.
+        let budget = 3 + 8 * K5_ROWS + 6 + 7;
+        let run = replay(&functions, bytes, budget).unwrap();
+        assert_eq!(run.stats.ticks, budget);
+        assert_eq!(run.stats.instructions, (4 * K5_ROWS + 12) as u64);
+        assert_eq!((run.stats.peak_stack, run.stats.peak_combined, run.stats.peak_calls), (2, 3, 2));
+        assert_eq!((run.k5.rows, run.k5.segments, run.k5.peak_rows), (K5_ROWS as u64 + 4, 2, K5_ROWS));
+        assert_eq!((run.k5.scalar_rows, run.k5.scalar_segments, run.k5.edges), (run.k5.rows, 2, 4));
+    }
 
     #[test]
     fn replay_start_uses_the_last_function_and_the_actual_input() {
