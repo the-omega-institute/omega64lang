@@ -10034,6 +10034,76 @@ mod call_regressions {
         assert_eq!((wrong_source,wrong_names,wrong_arity),(false,false,[false,false]));
     }
 
+    fn check_parse_frame(src: &[u8], rows: &[u64], trace: &Stats) {
+        use omega64lang_core::control::Local;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let Kind::Call(parse) = fs[render].code[2].kind else { panic!("parse call"); };
+        // Reuse the standalone scan to stop ordinary main at the first
+        // instruction after parse, or at the empty-program diagnostic.
+        let budget = 197 + trace.ticks - trace.parse_start.unwrap().0;
+        let mut input = interpreter(&fs, budget);
+        input.stats.selector = Some(SelectorTrace {
+            parent: parse, parent_frame_start: 119, cuts: vec![1, 29, 35, 44, 45, 51], steps: Vec::new(),
+        });
+        let (vm, stack, err) = ordinary_render(input, COMPILER, src);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!((steps[118].id, steps[118].frame.pc), (render, 2));
+        let child = ReplayFrame { pc: 0, base: 0, depth: 3 };
+        assert_eq!((steps[119].id, steps[119].frame), (parse, child));
+        assert_eq!(fs[parse].code[0].kind, Kind::Op(12));
+        let resume = first_shallower(steps, 120);
+        let end = resume.unwrap_or(steps.len());
+        for (i, s) in steps[..end].iter().enumerate().skip(119) {
+            if s.frame.depth != child.depth { continue; }
+            assert_eq!((s.id, s.frame_start), (parse, 119));
+            if s.frame.pc == 50 { assert_eq!(resume, Some(i+2)); }
+        }
+        assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+        assert_eq!(vm.stats.physical, trace.physical);
+        let mut cuts = steps.iter().filter_map(|s| s.cut.as_ref().map(|c| (s.frame.pc, c)));
+        let mut take = |pc| {
+            let (actual, cut) = cuts.next().unwrap();
+            assert_eq!(actual, pc);
+            cut.stack.as_slice()
+        };
+        let table = take(1)[0];
+        assert_eq!(table, literal(42));
+        assert_eq!(vm.heap.buffers()[table.value as usize], rows);
+        for &(_, line, _, count) in &trace.physical {
+            let Some(n) = count else { continue; };
+            assert_eq!(take(29), [literal(n as u64)]);
+            if n != 0 {
+                let args = take(35);
+                assert_eq!((args[1], args[4].value), (table, line));
+            }
+        }
+        assert_eq!(take(44), [table]);
+        assert_eq!(take(45), [literal(rows.len() as u64)]);
+        if rows.is_empty() {
+            assert_eq!(resume, None);
+            assert!(steps[118].after.is_none());
+            assert_eq!(steps.last().unwrap().frame.pc, 48);
+            assert_eq!(err, format!("fn {parse}, source byte {}: fail: empty program", fs[parse].code[48].pos));
+        } else {
+            let p = resume.unwrap();
+            // The first PC50 belongs to fields_of. Only the outer frame reads the row table.
+            let early = (120..p).find(|&i| steps[i].frame.pc == 50).unwrap();
+            assert_eq!((steps[early].id, steps[early].frame.depth), (front_id(&fs, "fn fields_of "), 4));
+            let read = &steps[p-2];
+            assert_eq!((read.id, read.frame_start, read.frame.pc), (parse, 119, 50));
+            assert_eq!(fs[read.id].code[read.frame.pc].kind, Kind::Local(Local::Get(2)));
+            assert_eq!(take(51), [table]);
+            assert_eq!(stack, [table]);
+            assert_eq!(checked_selector_frame(&fs, steps, 119, parse, child, 197), Ok((p, budget)));
+            assert_eq!((steps[p].id, steps[p].frame.pc, steps[118].after.unwrap().end), (render, 3, p));
+            assert_eq!(err, format!("fn {render}, source byte {}: tick limit exceeded", fs[render].code[3].pos));
+            eprintln!("nested PC50={early} outer PC50={} table={table:?}", p-2);
+        }
+        assert!(cuts.next().is_none());
+        eprintln!("parse={parse} words={} budget={budget} resume={resume:?} {err}", rows.len());
+    }
+
     #[test]
     fn parse_line_counter_and_field_dispatch_follow_physical_lines() {
         let src = b"# head\nplus 3 5 0\n\n\tdiv 0x10 2 0# eight\r\nmod $1 8 0";
@@ -10050,6 +10120,7 @@ mod call_regressions {
         expected.push((43,5,src.len() as u64+1,None));
         assert_eq!(trace.physical,expected);
         assert_eq!([rows[10],rows[21],rows[32]],[2,4,5]);
+        check_parse_frame(src, &rows, &trace);
 
         // i and line are both zero on the first line. The instruction
         // check must distinguish them even if every write agrees.
@@ -10094,7 +10165,7 @@ mod call_regressions {
         assert_eq!(COMPILER.matches(from).count(),1);
         let changed = COMPILER.replacen(from,"src len not if `empty program` fail end rows",1);
         for src in [b"".as_slice(), b"#", b"plus 0 0 0"] {
-            let (a,words,_,true,true) = parse_outcome(COMPILER,src) else { panic!("original"); };
+            let (a,words,trace,true,true) = parse_outcome(COMPILER,src) else { panic!("original"); };
             let (b,other,_,false,true) = parse_outcome(&changed,src) else { panic!("changed"); };
             assert_eq!(words,other);
             if src.starts_with(b"plus") {
@@ -10104,6 +10175,7 @@ mod call_regressions {
             } else {
                 assert!(words.is_empty());
                 assert!(a.unwrap_err().contains("empty program"));
+                check_parse_frame(src, &words, &trace);
                 assert_eq!(b.is_ok(),src == b"#");
             }
         }
