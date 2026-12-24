@@ -23806,19 +23806,209 @@ impl RowTrace {
 }
 
 impl OperandReads {
+    // A committed local move gives stack shape, but the full VM edge
+    // also fixes the cost. Use the same pre-dispatch state as the parser.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_pass_local(r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
+        all:Seq<RowPoint>,i:int)
+        requires vm_prefix(fs,bytes,all), r.ordinary_parse_slice(fs,all,t),
+            0 <= i < r.ready.len(), r.points[i].active.kind(fs) is Local,
+        ensures string_local(fs,r.points[i].active.id,r.points[i],r.points[i+1]),
+            r.points[i+1].active.vm.frame.pc == r.points[i].active.vm.frame.pc+1,
+    {
+        let j = 120+i;
+        RowTrace::launch_vm_step(fs,bytes,all,j);
+        assert(r.points[i] == all[j] && r.points[i+1] == all[j+1]);
+        all[j].launch_vm_data(fs,bytes,all[j+1]);
+    }
+
+    // After the loop the row function has no backward edge. Nested
+    // calls suspend its owner, so a later field read at PC 60 in this
+    // frame excludes a premature exit even across an intervening call.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_pass_past(r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,
+        t:u64,id:usize,d:nat,a:int,b:int)
+        requires r.parse_steps(fs,bytes,t), operand_loop(fs,id,called_at(fs,id,102)),
+            r.parse_write_inside(fs,a,b,d), r.points[a].callers.len() == d,
+            r.points[a].active.id == id, r.points[a].active.vm.frame.pc >= 190,
+        ensures r.owner(b,d).id == id, r.owner(b,d).vm.frame.pc >= 190,
+            r.points[b].callers.len() > d ==> r.owner(b,d).kind(fs) is Call,
+            r.points[b].callers.len() >= d,
+        decreases b-a,
+    {
+        if a == b { return; }
+        let i = b-1;
+        Self::ordinary_pass_past(r,fs,bytes,t,id,d,a,i);
+        let x = r.points[i];
+        let y = r.points[b];
+        let p = r.owner(i,d);
+        let q = r.owner(b,d);
+        let c = fs[id as int].code@;
+        let pc = p.vm.frame.pc as int;
+        assert(r.edge(fs,bytes,i));
+        if x.call(fs,y) {
+            assert(q == p);
+        } else if x.resume(fs,y) {
+            if y.callers.len() == d {
+                assert(x.callers.last() == p);
+                assert(p.kind(fs) is Call);
+                assert(q.vm.frame.pc == pc+1);
+            } else { assert(q == p); }
+        } else if x.callers.len() == d {
+            assert(x.moved(fs,bytes,y,r.ready[i]));
+            assert(operand_instruction(c[pc].kind,pc,c.len() as int,called_at(fs,id,102)));
+            match p.kind(fs) {
+                Kind::If(_) | Kind::Else(_) | Kind::End(_) => {},
+                _ => {},
+            }
+            assert(q.vm.frame.pc > pc);
+        } else { assert(q == p); }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_pass_edges(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,
+        t:u64,id:usize,v:ParseVisits,n:int,d:nat,all:Seq<RowPoint>)
+        requires r.parse_steps(fs,bytes,t), r.parse_line_numbers(fs), 0 <= n < self.passes.len(),
+            vm_prefix(fs,bytes,all), r.ordinary_parse_slice(fs,all,t),
+            operand_loop(fs,id,called_at(fs,id,102)), self.pass_sites(r,id,v,n,d), ({
+                let q = r.points;
+                &&& q[self.head(v,n)].active.vm.frame.pc == 38
+                &&& q[self.head(v,n)].active.id == id && q[self.passes[n].tail].active.id == id
+            }),
+        ensures self.pass(r,fs,id,v,n,d), ({
+            let a = r.points[self.head(v,n+1)];
+            &&& a.callers.len() == d && a.active.id == id
+            &&& a.active.vm.frame.pc == 38 || a.active.vm.frame.pc == 190
+        }),
+    {
+        let h = self.head(v,n);
+        let b = self.passes[n].tail;
+        let q = r.points;
+        let code = fs[id as int].code@;
+        let number = called_at(fs,id,102);
+        assert forall |j:int| 38 <= j < 43 implies
+            (#[trigger] code[j]).kind == OPERAND_HEAD@[j-38] by {
+            assert(operand_instruction(code[j].kind,j,code.len() as int,number));
+        }
+        assert forall |j:int| 181 <= j < 190 implies
+            (#[trigger] code[j]).kind == OPERAND_END@[j-181] by {
+            assert(operand_instruction(code[j].kind,j,code.len() as int,number));
+        }
+        reveal(RowTrace::parse_line_numbers);
+        r.ordinary(fs,bytes,t,h);
+        Self::ordinary_pass_local(r,fs,bytes,t,all,h+1);
+        Self::ordinary_pass_local(r,fs,bytes,t,all,h+2);
+        r.ordinary(fs,bytes,t,h+3);
+        Self::ordinary_pass_local(r,fs,bytes,t,all,h+4);
+        assert(r.column_add(fs,id,h+3));
+        Self::ordinary_pass_local(r,fs,bytes,t,all,b);
+        Self::ordinary_pass_local(r,fs,bytes,t,all,b+1);
+        Self::ordinary_pass_local(r,fs,bytes,t,all,b+2);
+        Self::ordinary_pass_local(r,fs,bytes,t,all,b+3);
+        r.ordinary(fs,bytes,t,b+4);
+        assert(r.column_add(fs,id,b+4));
+        assert(r.edge(fs,bytes,b+5));
+        assert(q[b+5].moved(fs,bytes,q[b+6],r.ready[b+5]));
+        assert(q[b+6].active.vm.frame.pc == 187 || q[b+6].active.vm.frame.pc == 189);
+        assert(r.edge(fs,bytes,b+6));
+        assert(q[b+6].moved(fs,bytes,q[b+7],r.ready[b+6]));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_pass_prefix(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,
+        t:u64,id:usize,v:ParseVisits,line:u64,all:Seq<RowPoint>,n:int)
+        requires r.parse_steps(fs,bytes,t), r.parse_line_numbers(fs),
+            vm_prefix(fs,bytes,all), r.ordinary_parse_slice(fs,all,t),
+            operand_loop(fs,id,called_at(fs,id,102)), self.sites(r,fs,id,v),
+            r.parse_write_caller(t,id,v,line), r.parse_write_extent(fs,v),
+            r.parse_write_position(v.finish,228), 0 <= n <= self.passes.len(),
+        ensures ({
+            let d = r.points[v.load+6].callers.len();
+            &&& forall |i:int| 0 <= i < n ==> #[trigger] self.pass(r,fs,id,v,i,d)
+            &&& r.points[self.head(v,n)].active.vm.frame.pc ==
+                if n < self.passes.len() {38usize} else {190usize}
+        }),
+        decreases n,
+    {
+        reveal(OperandReads::sites);
+        if n == 0 { return; }
+        let entry = v.load+6;
+        let q = r.points;
+        let d = q[entry].callers.len();
+        let h = self.head(v,n);
+        let k = n-1;
+        let len = self.passes.len() as int;
+        self.ordinary_pass_prefix(r,fs,bytes,t,id,v,line,all,k);
+        self.ordered_heads(r,fs,id,v,0,k);
+        self.ordered_heads(r,fs,id,v,n,len);
+        assert(self.pass_sites(r,id,v,k,d));
+        r.parse_write_live(fs,bytes,t,entry,v.finish,0,24,1);
+        r.saved_slot(fs,bytes,t,entry,v.finish,d,1,self.head(v,k));
+        r.saved_slot(fs,bytes,t,entry,v.finish,d,1,self.passes[k].tail);
+        self.ordinary_pass_edges(r,fs,bytes,t,id,v,k,d,all);
+        assert forall |i:int| 0 <= i < n implies #[trigger] self.pass(r,fs,id,v,i,d) by {
+            if i != k { assert(i < k); }
+        }
+        if n < len {
+            assert(self.pass_sites(r,id,v,n,d));
+            let field = self.passes[n].field;
+            self.ordered_heads(r,fs,id,v,n+1,len);
+            if q[h].active.vm.frame.pc == 190 {
+                Self::ordinary_pass_past(r,fs,bytes,t,id,d,h,field);
+                assert(false);
+            }
+        } else {
+            if q[h].active.vm.frame.pc == 38 {
+                assert(h < v.finish);
+                let c = fs[id as int].code@;
+                assert(operand_instruction(c[38].kind,38,c.len() as int,called_at(fs,id,102)));
+                r.ordinary(fs,bytes,t,h);
+                assert(q[h+1].active.vm.frame.pc == 39);
+                assert(false);
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_pass_steps(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,
+        t:u64,id:usize,v:ParseVisits,line:u64,all:Seq<RowPoint>)
+        requires r.parse_steps(fs,bytes,t), r.parse_line_numbers(fs),
+            vm_prefix(fs,bytes,all), r.ordinary_parse_slice(fs,all,t),
+            operand_loop(fs,id,called_at(fs,id,102)), self.sites(r,fs,id,v),
+            r.parse_write_caller(t,id,v,line), r.parse_write_extent(fs,v),
+            r.parse_write_position(v.finish,228),
+        ensures self.steps(r,fs,id,v),
+    {
+        reveal(OperandReads::sites);
+        reveal(OperandReads::steps);
+        let end = self.head(v,self.passes.len() as int);
+        let d = r.points[v.load+6].callers.len();
+        self.ordinary_pass_prefix(r,fs,bytes,t,id,v,line,all,self.passes.len() as int);
+        assert(self.pass(r,fs,id,v,self.passes.len()-1,d));
+        assert(r.points[end].active.vm.frame.pc == 190);
+        r.parse_write_live(fs,bytes,t,v.load+6,v.finish,0,24,1);
+        r.saved_slot(fs,bytes,t,v.load+6,v.finish,d,1,end);
+        let hi = fs[id as int].code@.len() as int;
+        assert forall |j:int| end <= j < v.finish implies ({
+            let p = #[trigger] r.points[j];
+            &&& d <= p.callers.len()
+            &&& p.callers.len() == d ==> p.active.id == id && p.active.slots.len() == 24
+                && 190 <= p.active.vm.frame.pc < hi
+        }) by { if j > end { assert(r.operand_section(id,d,end+1,v.finish,190,hi)); } }
+        assert(r.operand_section(id,d,end,v.finish,190,fs[id as int].code@.len() as int));
+    }
+
     spec fn head(self,v:ParseVisits,n:int) -> int {
         if n == 0 { v.header+8 } else { self.passes[n-1].tail+7 }
     }
 
-    spec fn pass(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits,n:int,d:nat) -> bool {
+    spec fn pass_sites(self,r:RowTrace,id:usize,v:ParseVisits,n:int,d:nat) -> bool {
         let q = r.points;
         let h = self.head(v,n);
         let x = self.passes[n];
         let b = x.tail;
         &&& 0 <= h && h+5 <= x.field && x.field+4 <= x.read-4 && x.read < x.store < b && b+7 <= r.ready.len()
-        &&& q[h].active.vm.frame.pc == 38 && q[h].callers.len() == d
-        &&& string_dispatch(fs,id,q[h],q[h+1]) && string_local(fs,id,q[h+1],q[h+2])
-        &&& r.column_add(fs,id,h+3) && string_local(fs,id,q[h+4],q[h+5])
+        &&& q[h].callers.len() == d
         &&& r.operand_section(id,d,h+5,b,43,181)
         &&& q[x.field].callers.len() == d && q[x.field].active.vm.frame.pc == 60
         &&& q[x.field].heaps.len() > 0
@@ -23828,25 +24018,55 @@ impl OperandReads {
         &&& n < 3 ==> x.store == v.entry(n+2)
         &&& q[b].active.vm.frame.pc == 181 && q[b].callers.len() == d
         &&& q[b].active.vm.stack.len() == q[b].active.vm.frame.base
+    }
+
+    spec fn pass(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits,n:int,d:nat) -> bool {
+        let q = r.points;
+        let h = self.head(v,n);
+        let b = self.passes[n].tail;
+        &&& self.pass_sites(r,id,v,n,d)
+        &&& q[h].active.vm.frame.pc == 38
+        &&& string_dispatch(fs,id,q[h],q[h+1]) && string_local(fs,id,q[h+1],q[h+2])
+        &&& r.column_add(fs,id,h+3) && string_local(fs,id,q[h+4],q[h+5])
         &&& string_local(fs,id,q[b],q[b+1]) && string_local(fs,id,q[b+1],q[b+2])
         &&& string_local(fs,id,q[b+2],q[b+3]) && string_local(fs,id,q[b+3],q[b+4])
         &&& blank_op(fs,id,q[b+4].active.vm,q[b+5].active.vm)
         &&& string_dispatch(fs,id,q[b+5],q[b+6]) && string_dispatch(fs,id,q[b+6],q[b+7])
     }
 
-    #[verifier::opaque]
-    spec fn steps(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits) -> bool {
+    spec fn bounds(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits) -> bool {
         let q = r.points;
         let entry = v.load+6;
         let d = q[entry].callers.len();
         let h = self.head(v,0);
-        let end = self.head(v,self.passes.len() as int);
         &&& 0 < entry && q[entry-1].call(fs,q[entry]) && q[entry].active.id == id
         &&& r.operand_section(id,d,entry,h,0,38)
         &&& 0 < self.passes.len()
+    }
+
+    #[verifier::opaque]
+    spec fn sites(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits) -> bool {
+        let d = r.points[v.load+6].callers.len();
+        &&& self.bounds(r,fs,id,v)
+        &&& r.points[self.head(v,0)].active.vm.frame.pc == 38
+        &&& ({
+            let end = self.head(v,self.passes.len() as int);
+            &&& end <= v.finish
+            &&& end < v.finish ==> r.operand_section(id,d,end+1,v.finish,190,fs[id as int].code@.len() as int)
+        })
+        &&& forall |n:int| 0 <= n < self.passes.len() ==> #[trigger] self.pass_sites(r,id,v,n,d)
+    }
+
+    #[verifier::opaque]
+    spec fn steps(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits) -> bool {
+        let d = r.points[v.load+6].callers.len();
+        &&& self.bounds(r,fs,id,v)
+        &&& ({
+            let end = self.head(v,self.passes.len() as int);
+            &&& r.points[end].active.vm.frame.pc == 190
+            &&& r.operand_section(id,d,end,v.finish,190,fs[id as int].code@.len() as int)
+        })
         &&& forall |n:int| 0 <= n < self.passes.len() ==> #[trigger] self.pass(r,fs,id,v,n,d)
-        &&& q[end].active.vm.frame.pc == 190
-        &&& r.operand_section(id,d,end,v.finish,190,fs[id as int].code@.len() as int)
     }
 }
 
@@ -24009,14 +24229,17 @@ impl RowTrace {
 
 impl OperandReads {
     proof fn ordered_heads(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits,a:int,b:int)
-        requires self.steps(r,fs,id,v), 0 <= a <= b <= self.passes.len(),
+        requires self.steps(r,fs,id,v) || self.sites(r,fs,id,v), 0 <= a <= b <= self.passes.len(),
         ensures self.head(v,a) <= self.head(v,b),
         decreases b-a,
     {
         if a < b {
             reveal(OperandReads::steps);
+            reveal(OperandReads::sites);
             self.ordered_heads(r,fs,id,v,a,b-1);
-            assert(self.pass(r,fs,id,v,b-1,r.points[v.load+6].callers.len()));
+            let d = r.points[v.load+6].callers.len();
+            if self.steps(r,fs,id,v) { assert(self.pass(r,fs,id,v,b-1,d)); }
+            assert(self.pass_sites(r,id,v,b-1,d));
         }
     }
 
@@ -25321,7 +25544,6 @@ impl RowTrace {
         &&& v.finish+28 <= self.ready.len()
         &&& self.parse_write_position(v.header,30)
         &&& self.points[v.header].active.slots[6].value == c[b]
-        &&& exists |a:OperandReads| #[trigger] a.steps(self,fs,id,v)
         &&& self.parse_write_operand(v.x,c[b+2])
         &&& self.parse_write_operand(v.y,c[b+3])
         &&& self.parse_write_operand(v.z,c[b+4])
@@ -25335,6 +25557,7 @@ impl RowTrace {
         c:Seq<u64>,k:int) -> bool {
         let v = rows[k];
         &&& self.parse_write_layout(fs,t,id,rows,c,k)
+        &&& exists |a:OperandReads| #[trigger] a.steps(self,fs,id,v)
         &&& self.column_add(fs,id,v.finish+3)
         &&& parse_write_event(self.points[v.finish+20].active.vm,self.ready[v.finish+20])
     }
@@ -25354,11 +25577,17 @@ impl RowTrace {
         &&& self.parse_write_gap(fs,t,rows.last().finish+28,self.ready.len() as int)
     }
 
+    spec fn ordinary_read_sites(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
+        c:Seq<u64>,k:int) -> bool {
+        &&& self.parse_write_layout(fs,t,id,rows,c,k)
+        &&& exists |a:OperandReads| #[trigger] a.sites(self,fs,id,rows[k])
+    }
+
     spec fn ordinary_write_layout(self,fs:Seq<Function>,t:u64,id:usize,
         rows:Seq<ParseVisits>,c:Seq<u64>) -> bool {
         &&& self.parse_write_bounds(fs,t,id,rows,c)
         &&& forall |k:int| 0 <= k < rows.len() ==>
-            #[trigger] self.parse_write_layout(fs,t,id,rows,c,k)
+            #[trigger] self.ordinary_read_sites(fs,t,id,rows,c,k)
     }
 
     pub closed spec fn parse_write_shape(self,fs:Seq<Function>,t:u64,id:usize,
@@ -36697,8 +36926,11 @@ impl RowTrace {
         self.parse_line_callers(fs,bytes,t,row,rows,c,s,nodes,obs,views,scan,false);
         assert forall |k:int| 0 <= k < rows.len() implies
             #[trigger] self.parse_write_body(fs,t,row,rows,c,k) by {
+            assert(self.ordinary_read_sites(fs,t,row,rows,c,k));
             assert(self.parse_write_layout(fs,t,row,rows,c,k));
             assert(self.parse_write_caller(t,row,rows[k],c[11*k+10]));
+            let a = choose |a:OperandReads| #[trigger] a.sites(self,fs,row,rows[k]);
+            a.ordinary_pass_steps(self,fs,bytes,t,row,rows[k],c[11*k+10],v);
             self.ordinary_store_events(fs,bytes,v,t,row,rows[k],c[11*k+10]);
         }
     }

@@ -10197,6 +10197,36 @@ mod call_regressions {
             let base = 11*i;
             assert_eq!((caller.id, caller.frame.pc, caller.cut.as_ref().unwrap().stack[4].value),
                 (parse, 35, rows[base+10]));
+            // Nested calls can visit the same PCs. Keep only this parse_row frame.
+            let frame = tail.frame_start;
+            let mut visits = steps[frame..start].iter().enumerate().filter(|(_, s)|
+                s.frame_start == frame && matches!(s.frame.pc, 30 | 38 | 60 | 98 | 102 | 154 | 181 | 190));
+            let mut at = |pc| {
+                let (offset, s) = visits.next().unwrap();
+                assert_eq!((s.id, s.frame.pc), (row, pc));
+                frame+offset
+            };
+            let mut head = at(30)+8;
+            for (branch, next) in [(189, 38), (189, 38), (187, 190)] {
+                assert_eq!(at(38), head);
+                numeric(head+3, row, frame, 41, 0);
+                let field = at(60);
+                let args = at(98);
+                let read = at(102);
+                assert!(head+5 <= field && field+4 <= args);
+                assert_eq!(args+4, read);
+                let store = at(154);
+                let end = at(181);
+                assert_eq!(steps[end].stack_len, steps[end].frame.base);
+                numeric(end+4, row, frame, 185, 10);
+                eprintln!("row={i} head={head} read={read} store={store} end={end} via={} next={}",
+                    steps[end+6].frame.pc, steps[end+7].frame.pc);
+                assert_eq!(steps[end+5].after.unwrap().next, Some(branch));
+                assert_eq!(steps[end+6].after.unwrap().next, Some(next));
+                head = end+7;
+            }
+            assert_eq!(at(190), head);
+            assert!(visits.next().is_none());
             for (k, offset, op, cost) in [(0, 3, 0, 4), (2, 20, 25, 6)] {
                 let j = start+offset;
                 let step = &steps[j];
