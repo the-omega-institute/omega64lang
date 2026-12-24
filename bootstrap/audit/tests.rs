@@ -447,6 +447,14 @@ fn local_equal_values_still_bind_live_slots_and_dead_nodes() {
 }
 
 #[test]
+fn nested_set_cannot_use_the_callers_only_word() {
+    let input = "fn leaf | saved : >saved 0 ;\nfn main | : 17 leaf drop ;";
+    let set = input.find(">saved").unwrap();
+    let error = format!("source byte {set}: stack underflow");
+    assert_eq!(source::parse(input.as_bytes()).err().as_deref(), Some(error.as_str()));
+}
+
+#[test]
 fn literal_encoding_keeps_source_offsets_and_matches_exact_limit() {
     let input = b"fn main | : `a #` drop 0 ;\n";
     let program = source::parse(input).unwrap();
@@ -1921,7 +1929,7 @@ fn replay_driver_rejects_a_nonzero_nested_result_after_saves() {
 
 mod replay_fault_stop {
     use super::source;
-    use omega64lang_core::control::{Fault, LocalFault, ReplayProgress, ReplayWord};
+    use omega64lang_core::control::{literal, Fault, LocalFault, ReplayProgress, ReplayWord};
     use omega64lang_core::front_guard::{drive_replay, DriveFault, ReplayObserver};
     use omega64lang_core::procedure::{
         begin_replay, DataFault, DispatchStatus, FinishFault, Instruction, Kind, Operation,
@@ -2095,6 +2103,31 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
             )) if pos == first),
             "audit must report execution fuel exhaustion after startup",
         );
+    }
+
+    #[test]
+    fn nested_local_get_uses_the_declared_slot_at_the_fuel_boundary() {
+        let input = "fn leaf arg | saved : saved ;\nfn main | : 9 leaf ;";
+        let load = input.find(": saved").unwrap() + 2;
+
+        // Startup, the caller's push, and the argument pop spend all five ticks.
+        let (root, observer, result) = run(input, 5);
+        assert!(matches!(
+            result,
+            Err(DriveFault::Data(0, pos, Operation::Intrinsic(Err(DataFault::Local(LocalFault::Fuel)))))
+                if pos == load
+        ));
+        assert_eq!(observer.last_fetch, Some((load, 2, 0)));
+        assert_eq!(observer.control, [ControlEvent::Call { callee: 0, depth: 1 }]);
+        assert_eq!(root.fuel, 0);
+        assert!(root.stack.is_empty());
+
+        // Slot 1 starts at zero. Reading slot 0 would return the argument 9.
+        let (root, observer, result) = run(input, 6);
+        assert_eq!(root.stack, [literal(0)]);
+        assert_eq!(root.fuel, 0);
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(observer.control.last(), Some(&ControlEvent::Finishing));
     }
 
     #[test]
