@@ -291,4 +291,4 @@ board provenance through bit operations and bit change masks.
 The arithmetic proof covers bounds and selected contracts of the Rust oracle.
 It does not establish equivalence of all .o64 and generated operations. Parsing the source lines,
 emitting files, compiling Rust and MM1 are outside that proof. Host setup
-uses the omegamm0 35e5fed template with digest checked tool downloads.
+downloads template tools from pinned releases and checks their digests.
