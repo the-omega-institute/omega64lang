@@ -24482,6 +24482,7 @@ impl OperandReads {
             }),
         ensures ({
             let a = r.points[self.head(v,n+1)].active;
+            &&& r.points[self.head(v,n+1)].heaps == r.points[self.passes[n].tail].heaps
             &&& a.slots[8] == r.points[self.passes[n].tail].active.slots[8]
             &&& forall |k:int| 20 <= k < 24 ==> (#[trigger] a.slots[k])
                 == r.points[self.passes[n].tail].active.slots[k]
@@ -24509,6 +24510,11 @@ impl OperandReads {
         assert(r.edge(fs,bytes,b+4));
         assert(p.moved(fs,bytes,s,r.ready[b+4]));
         assert(q[b+6].active.vm.frame.pc == if n+1 == 3 {187usize} else {189usize});
+        assert forall |j:int| b <= j < b+7 implies (#[trigger] q[j+1]).heaps == q[j].heaps by {
+            assert(r.edge(fs,bytes,j));
+            if j == b {} else if j == b+1 {} else if j == b+2 {} else if j == b+3 {}
+            else if j == b+4 {} else if j == b+5 {} else { assert(j == b+6); }
+        }
     }
 }
 
@@ -25945,6 +25951,8 @@ impl RowTrace {
             &&& 0 < table < guard.heaps.last().words().len()
             &&& guard.heaps.last().words()[table as int]@.len() == 4
             &&& b.heaps.len() > 0 && b.heaps.last() == guard.heaps.last()
+            &&& q[v.z+6].heaps == guard.heaps
+            &&& b.heaps.last() == q[v.z+6].heaps.last()
             &&& a.active.id == id && a.active.vm.frame.pc == 201
             &&& p.callers == a.callers && p.callers.len() == q[v.load+6].callers.len()
             &&& p.active.id == id && p.active.vm.frame.pc == 204 && p.call(fs,b)
@@ -25968,6 +25976,7 @@ impl RowTrace {
             self.parse_write_entry(id,t,v.load+6,0),self.parse_write_entry(id,t,v.header,30),
             self.parse_write_entry(id,t,v.finish,228),v.z+6 <= i <= v.finish,v.header <= i,
             self.points[v.header].active.slots[6].value == op,
+            self.points[i].heaps == self.points[v.z+6].heaps,
             self.points[v.load+6].callers.len() == self.points[v.header].callers.len(),
             self.points[i].callers.len() == self.points[v.header].callers.len(), ({
                 let a = self.points[i].active;
@@ -25999,6 +26008,7 @@ impl RowTrace {
 impl RowTrace {
     // Bind the append operands to the allocation on this very row.
     // Buffer contents between appends are a separate obligation.
+    #[verifier::opaque]
     pub open spec fn row_view_buffer(self,id:usize,v:ParseVisits) -> bool {
         let q = self.points;
         let a = q[v.header+6];
@@ -26067,6 +26077,7 @@ impl OperandReads {
                 &&& p.active.slots[20] == r.points[v.header+8].active.slots[20]
             }),
     {
+        reveal(RowTrace::row_view_buffer);
         reveal(OperandReads::steps);
         let d = r.points[v.load+6].callers.len();
         assert(self.pass(r,fs,id,v,0,d));
@@ -26170,6 +26181,7 @@ impl RowTrace {
             let a = self.points[i];
             let b = self.points[j];
             let l = a.active.slots;
+            &&& b.heaps == a.heaps
             &&& b.callers == a.callers && b.active.id == id && b.active.vm.frame.pc == 167+7*k
             &&& b.active.slots == if l[9].value == k {l.update(21+k,l[18])} else {l}
         }),
@@ -26224,6 +26236,7 @@ impl RowTrace {
             let a = self.points[i];
             let b = self.points[j];
             let l = a.active.slots;
+            &&& b.heaps == a.heaps
             &&& b.callers == a.callers && b.active.id == id && b.active.vm.frame.pc == 181
             &&& b.active.slots == l.update(21+l[9].value,l[18])
         }),
@@ -26252,6 +26265,7 @@ impl RowTrace {
             let a = self.points[i];
             let b = self.points[j];
             let l = a.active.slots;
+            &&& i+6 <= j && b.heaps == self.points[i+6].heaps
             &&& b.callers == a.callers && b.active.id == id && b.active.vm.frame.pc == 181
             &&& b.active.slots == l.update(21+l[9].value,l[18])
         }),
@@ -26271,6 +26285,7 @@ impl OperandReads {
         ensures ({
             let q = r.points;
             let slot = 21+k;
+            &&& r.points[self.head(v,n+1)].heaps == r.points[v.entry(n+2)+6].heaps
             &&& q[self.head(v,n+1)].callers.len() == q[v.load+6].callers.len()
             &&& q[self.head(v,n+1)].active.slots[slot] == if n == k {
                 q[v.entry(n+2)].active.slots[18]
@@ -26307,6 +26322,9 @@ impl OperandReads {
             r.parse_write_inside(fs,v.load+6,v.finish,r.points[v.load+6].callers.len()),
             r.points[v.finish].callers.len() == r.points[v.load+6].callers.len(),
         ensures r.points[v.finish].active.slots[21+k] == r.points[v.entry(k+2)].active.slots[18],
+            r.points[self.head(v,1)].heaps == r.points[v.x+6].heaps,
+            r.points[self.head(v,2)].heaps == r.points[v.y+6].heaps,
+            r.points[self.head(v,3)].heaps == r.points[v.z+6].heaps,
     {
         reveal(OperandReads::steps);
         let d = r.points[v.load+6].callers.len();
