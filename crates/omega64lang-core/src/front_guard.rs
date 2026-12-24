@@ -36210,6 +36210,7 @@ impl ClockSelect {
                 &&& first_sweep_needs_101(x,y,m) ==> ticks <= clock_101_bound(x,y,m)
                 &&& first_sweep_needs_111(x,y,m) ==> ticks <= clock_111_bound(x,y,m)
                 &&& first_sweep_needs_111(x,y,m) ==> ticks <= clock_single_bound(x,y,m,15)
+                &&& first_sweep_needs_111(x,y,m) ==> ticks <= 23776
                 &&& first_sweep_needs_100(x,y,m) ==> ticks <= clock_single_bound(x,y,m,12)
                 &&& first_sweep_needs_both(x,y,m) ==> ticks <= clock_mixed_bound(x,y,m)
                 &&& m >= 22 ==> ticks <= 17100
@@ -36542,6 +36543,8 @@ impl ColumnCall {
             &&& first_sweep_needs_111(l[0].value,l[1].value,l[6].value)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel
                     + clock_single_bound(l[0].value,l[1].value,l[6].value,15)
+            &&& first_sweep_needs_111(l[0].value,l[1].value,l[6].value)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+23776
             &&& first_sweep_needs_100(l[0].value,l[1].value,l[6].value)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel
                     + clock_single_bound(l[0].value,l[1].value,l[6].value,12)
@@ -36638,6 +36641,8 @@ impl ColumnCall {
             &&& 4 <= m < 22 && (m <= 11 || y <= 16384) ==> clock_111_bound(x,y,m) <= 17100
             &&& first_sweep_needs_111(x,y,m) && q.recorded(fs,trial,neg)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+clock_single_bound(x,y,m,15)
+            &&& first_sweep_needs_111(x,y,m) && q.recorded(fs,trial,neg)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+23776
             &&& first_sweep_needs_100(x,y,m) && q.recorded(fs,trial,neg)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+clock_single_bound(x,y,m,12)
             &&& 4 <= m < 22 ==> clock_single_bound(x,y,m,15) <= clock_111_bound(x,y,m)
@@ -37235,6 +37240,74 @@ pub open spec fn last_width_limit(b:u64,n:int) -> int {
     else {883*n}
 }
 
+// The last visit leaves no successor to pay for. Its unused height
+// covers the excess over clock_111_small's single-byte path.
+proof fn last_terminal(b:u64,hb:u64)
+    requires b > 0,hb < 64,b >> hb == 1,
+    ensures b > 64 ==> 20+last_width_limit(b,1) <= 126+40*hb,
+{
+    assert((b > 64 ==> hb >= 6) && (b > 16384 ==> hb >= 14)
+        && (b > 4194304 ==> hb >= 22)) by(bit_vector)
+        requires hb < 64,b >> hb == 1;
+}
+
+// Sum the nonterminal base prices up to visit 19, less one shift
+// per successor. Visit 20 can only be terminal. The remaining shift
+// allowance at the first visit is 63, even on an inverted first pair.
+spec fn last_balance(i:int) -> int {
+    if i < 8 { (8-i)*863+3*(791+719+647+575) }
+    else if i < 11 { (11-i)*791+3*(719+647+575) }
+    else if i < 14 { (14-i)*719+3*(647+575) }
+    else if i < 17 { (17-i)*647+3*575 }
+    else { (20-i)*575 }
+}
+
+spec fn shift_balance(i:int,ha:u64) -> int {
+    if i == 0 {63int} else {ha-1}
+}
+
+proof fn last_continue(i:int,b:u64,ha:u64,hb:u64)
+    requires 0 <= i < 20,b > 0,hb < 64,b >> hb == 1,
+        i > 0 ==> hb < ha && ha+hb+5*(i-1) <= 140,
+    ensures 20+last_width_limit(b,1)+last_balance(i+1) <= last_balance(i)+40,
+{
+    assert((hb <= 53 ==> b <= 18014398509481984)
+        && (hb <= 45 ==> b <= 70368744177664)
+        && (hb <= 37 ==> b <= 274877906944)
+        && (hb <= 29 ==> b <= 1073741824)) by(bit_vector)
+        requires hb < 64,b >> hb == 1;
+}
+
+// The first pair may be inverted. Thereafter each completed pair
+// missing 111 advances this scaled inequality by one visit.
+spec fn last_history(i:int,a:u64,ha:u64,hb:u64) -> bool {
+    let u = trial_presets::high_unit();
+    i == 0 || (hb < ha && (5*(i-1)+ha+hb-125)*u
+        < 16*(2*u-trial_presets::high_scale(a,ha)))
+}
+
+proof fn last_advance(i:int,a:u64,b:u64,ha:u64,hb:u64,hc:u64)
+    requires i >= 0,a > 0,b > 0,ha < 64,hb < 64,hc < 64,
+        a >> ha == 1,b >> hb == 1,0 < a%b,((a%b) as u64) >> hc == 1,
+        !last_seen(a,b,15),!scan_target(a,b,0,1,15),last_history(i,a,ha,hb),
+    ensures last_history(i+1,b,hb,hc),
+{
+    if pair_seen(a,b,15) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,15);
+        if k > 0 { assert(scan_target(a,b,0,1,15)); }
+        else { assert(trial_seen(a,b,0,15)); }
+    }
+    trial_presets::last_drop(a,b,hb);
+    let c = (a%b) as u64;
+    assert(hc < hb) by(bit_vector)
+        requires hc < 64,hb < 64,c >> hc == 1,c >> hb == 0;
+    trial_presets::high_range(b,hb);
+    if i > 0 {
+        assert(a >= b) by(bit_vector) requires ha < 64,hb < ha,a >> ha == 1,b >> hb == 1;
+        trial_presets::last_step(a,b,ha,hb,hc);
+    }
+}
+
 // Credit pays 20 per call and 40 per shift. Stop at the first hit
 // among the proper prefixes, even if the original chain is longer.
 pub open spec fn single_cost(a:u64,b:u64,slot:u64) -> int
@@ -37458,9 +37531,6 @@ pub open spec fn clock_row_covered(x:u64,y:u64,m:u64) -> bool {
     ||| clock_group_bound(x,y,m) <= CLOCK_COVERED_FUEL
     ||| first_sweep_full(x,y,m) || first_sweep_needs_101(x,y,m)
     ||| first_sweep_needs_111(x,y,m)
-        && (m <= 18 || y <= 274877906944 || y <= 70368744177664 && m <= 20
-            || y <= 18014398509481984 && m <= 19
-            || clock_single_bound(x,y,m,15) <= CLOCK_COVERED_FUEL)
     ||| first_sweep_needs_100(x,y,m)
         && (m <= 13 || clock_single_bound(x,y,m,12) <= CLOCK_COVERED_FUEL)
     ||| first_sweep_needs_both(x,y,m)
@@ -37479,7 +37549,7 @@ proof fn clock_row_price(x:u64,y:u64,m:u64,before:usize,after:usize)
         m >= 28 ==> before <= after+6335,
         1 <= m < 28 && first_sweep_full(x,y,m) ==> before <= after+6400,
         first_sweep_needs_101(x,y,m) ==> before <= after+clock_101_bound(x,y,m),
-        first_sweep_needs_111(x,y,m) ==> before <= after+clock_single_bound(x,y,m,15),
+        first_sweep_needs_111(x,y,m) ==> before <= after+23776,
         first_sweep_needs_100(x,y,m) ==> before <= after+clock_single_bound(x,y,m,12),
         first_sweep_needs_both(x,y,m) ==> before <= after+clock_mixed_bound(x,y,m),
     ensures before <= after+CLOCK_COVERED_FUEL,
@@ -37487,8 +37557,6 @@ proof fn clock_row_price(x:u64,y:u64,m:u64,before:usize,after:usize)
     if 4 <= m < 22 {
         if m <= 9 || y <= 16384 || y <= 1073741824 && m <= 14 {
             assert(clock_terminal_bound(x,y,m) <= CLOCK_COVERED_FUEL);
-        } else if first_sweep_needs_111(x,y,m) {
-            single_cost_limit(x,y,15);
         } else if first_sweep_needs_100(x,y,m) {
             single_cost_limit(x,y,12);
         } else if first_sweep_needs_both(x,y,m) {
@@ -38257,6 +38325,52 @@ impl FinalScan {
     }
 
     #[verifier::spinoff_prover]
+    proof fn last_bodies(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
+        slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan,
+        i:int,ha:u64,hb:u64)
+        requires self.trial_path(fs,id,neg,used,slots,hard,prefix,select,scan),!self.returns,
+            4 <= select.start().active.slots[11].value < 22,0 <= i < scan.rounds.len() <= 21,
+            forall |j:int| 0 <= j < scan.rounds.len() ==>
+                #[trigger] scan.aligned(j,slots,hard,select.start().active.slots[11].value),
+            ({
+                let l = scan.visits[i].head.active.slots;
+                &&& l[8].value == 32512 && ha < 64 && hb < 64
+                &&& l[0].value > 0 && l[0].value >> ha == 1 && l[1].value >> hb == 1
+                &&& !last_seen(l[0].value,l[1].value,15)
+                &&& last_history(i,l[0].value,ha,hb)
+            }),
+        ensures scan.body_ticks(i) <= 126+40*shift_balance(i,ha)+last_balance(i),
+        decreases scan.rounds.len()-i,
+    {
+        reveal(FinalScan::trial_path);
+        let m = select.start().active.slots[11].value;
+        let r = scan.rounds[i];
+        let l = scan.visits[i].head.active.slots;
+        let a = l[0].value;
+        let b = l[1].value;
+        assert(scan.aligned(i,slots,hard,m));
+        assert(r.steps(fs,id,slots,hard));
+        let t = choose |t:HardLast| #[trigger] t.steps(r,fs,hard);
+        t.last_call(r,fs,id,slots,hard,ha,hb);
+        let shift = if ha > hb {ha-hb-1} else {0int};
+        assert(shift+hb <= shift_balance(i,ha));
+        if i+1 < scan.rounds.len() {
+            assert(scan.aligned(i+1,slots,hard,m));
+            let next = scan.visits[i+1].head.active.slots;
+            assert(next[8].value == 32512);
+            assert(next[0].value == b && next[1].value == a%b);
+            let hc = eleven_high(next[1].value);
+            last_advance(i,a,b,ha,hb,hc);
+            if i > 0 { trial_presets::high_range(a,ha); }
+            last_continue(i,b,ha,hb);
+            self.last_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1,hb,hc);
+        } else {
+            assert(scan.body_ticks(i+1) == 0);
+            last_terminal(b,hb);
+        }
+    }
+
+    #[verifier::spinoff_prover]
     proof fn medium_bodies(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
         slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan,i:int,ha:u64,
         mask:u64)
@@ -38367,6 +38481,7 @@ impl FinalScan {
                 ticks <= clock_111_bound(l[0].value,l[1].value,m)
             &&& first_sweep_needs_111(l[0].value,l[1].value,m) ==>
                 ticks <= clock_single_bound(l[0].value,l[1].value,m,15)
+            &&& first_sweep_needs_111(l[0].value,l[1].value,m) ==> ticks <= 23776
             &&& first_sweep_needs_100(l[0].value,l[1].value,m) ==>
                 ticks <= clock_single_bound(l[0].value,l[1].value,m,12)
             &&& first_sweep_needs_both(l[0].value,l[1].value,m) ==>
@@ -38417,6 +38532,14 @@ impl FinalScan {
                 }
                 let ha = eleven_high(x);
                 self.medium_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0,ha,mask);
+                if mask == 32512 && m < 22 {
+                    last_trials_sound(x,y,trial_start_mask(x,y,m),false,15);
+                    assert(!slot_set(32512,15)) by(compute_only);
+                    assert(!last_seen(x,y,15));
+                    let hb = eleven_high(y);
+                    self.last_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0,ha,hb);
+                    assert(scan.body_ticks(0) <= 17746);
+                }
             }
             assert(scan.body_ticks(0) <= group_visits(y,m as int)+29*128);
             if mask == 57088 { assert(scan.body_ticks(0) <= 219*m+29*128); }
@@ -40036,15 +40159,68 @@ pub(super) proof fn double_drop(a:u64,b:u64,ha:u64,hb:u64)
     vstd::bits::lemma_u64_shr_is_div(c,d);
 }
 
+// At each prefix, the previous remainder is below the leading bit of b.
+// A trial with that bit set must subtract b or it would witness 111.
+#[verifier::spinoff_prover]
+proof fn last_drop_prefix(a:u64,b:u64,hb:u64,k:u64)
+    requires 0 < b, hb < 64, b >> hb == 1, !pair_seen(a,b,15), k < 64,
+    ensures ((((a >> k)%b) as u64) >> hb) == 0,
+    decreases 64-k,
+{
+    use crate::division_proof::{trial_column,trial_word};
+    let p = a >> k;
+    let h = p >> 1u64;
+    let r = (h%b) as u64;
+    if k == 63 {
+        assert(h == 0) by(bit_vector) requires p == a >> 63u64, h == p >> 1u64;
+        vstd::arithmetic::div_mod::lemma_small_mod(0,b as nat);
+        assert(r >> hb == 0) by(bit_vector) requires r == 0;
+    } else {
+        let next = (k+1) as u64;
+        assert(a >> next == h) by(bit_vector)
+            requires k < 63, next == k.wrapping_add(1), p == a >> k, h == p >> 1u64;
+        last_drop_prefix(a,b,hb,next);
+        assert(r >> hb == 0);
+    }
+
+    let n = trial_word(a,b,k);
+    assert(n == (r << 1u64) | (p & 1u64));
+    assert(n >> hb <= 1) by(bit_vector)
+        requires hb < 64, r >> hb == 0, n == (r << 1u64) | (p & 1u64);
+    if n < b && n >> hb == 1 {
+        assert(trial_column(n,b,hb) == 15) by(bit_vector)
+            requires hb < 64, n >> hb == 1, b >> hb == 1, n < b;
+        assert(trial_seen(a,b,k,15));
+        assert(pair_seen(a,b,15));
+        assert(false);
+    }
+    assert(n < b ==> n >> hb == 0);
+    assert(p >> 0u64 == p) by(bit_vector);
+    assert(trial_word(p,b,0) == n);
+    band_remainder(p,b);
+    let c = (p%b) as u64;
+    assert(c >> hb == 0) by(bit_vector)
+        requires hb < 64, b >> hb == 1, n >> hb <= 1, n < b ==> n >> hb == 0,
+            c == if n < b {n} else {n.wrapping_sub(b)};
+}
+
+pub(super) proof fn last_drop(a:u64,b:u64,hb:u64)
+    requires 0 < b, hb < 64, b >> hb == 1, !pair_seen(a,b,15),
+    ensures ((a%b) as u64) >> hb == 0,
+{
+    last_drop_prefix(a,b,hb,0);
+    assert(a >> 0u64 == a) by(bit_vector);
+}
+
 use vstd::arithmetic::power2::{pow2,lemma_pow2_adds,lemma_pow2_pos};
 
 // Normalize in mathematical integers. Every nonzero word lands in [U,2U).
-spec fn high_unit() -> int { 9223372036854775808int }
-spec fn high_scale(a:u64,h:u64) -> int {
+pub(super) open spec fn high_unit() -> int { 9223372036854775808int }
+pub(super) open spec fn high_scale(a:u64,h:u64) -> int {
     a as int * pow2((63-h) as nat) as int
 }
 
-proof fn high_range(a:u64,h:u64)
+pub(super) proof fn high_range(a:u64,h:u64)
     requires h < 64, a >> h == 1,
     ensures high_unit() <= high_scale(a,h) < 2*high_unit(), a > 1 ==> h >= 1,
 {
@@ -40066,7 +40242,7 @@ proof fn high_range(a:u64,h:u64)
 // If a full pair misses 101 or 111, its quotient covers the leading
 // shift. Keep the remainder term as well as the leading contribution.
 proof fn high_step(a:u64,b:u64,ha:u64,hb:u64,slot:u64) -> (hc:u64)
-    requires 0 < b <= a, slot == 13 || slot == 15, !chain_seen(a,b,slot),
+    requires 0 < b <= a, slot == 13 || slot == 15, !pair_seen(a,b,slot),
         ha < 64, hb < 64, a >> ha == 1, b >> hb == 1,
         crate::native_k5::divisions(a,b) >= 2,
     ensures ({
@@ -40134,6 +40310,39 @@ proof fn high_tangent(t:nat)
     }
 }
 
+pub(super) proof fn last_step(a:u64,b:u64,ha:u64,hb:u64,hc:u64)
+    requires 0 < b <= a, 0 < a%b, !pair_seen(a,b,15),
+        ha < 64, hb < 64, hc < 64, a >> ha == 1, b >> hb == 1,
+        ((a%b) as u64) >> hc == 1,
+    ensures 16*(high_scale(a,ha)-high_scale(b,hb)) >= (5-(ha-hc))*high_unit(),
+{
+    use crate::native_k5::divisions;
+    let c = (a%b) as u64;
+    remainder_length(c,(b%c) as u64);
+    reveal_with_fuel(divisions,3);
+    assert(divisions(a,b) == 2 + divisions(c,(b%c) as u64));
+
+    let h = high_step(a,b,ha,hb,15);
+    assert(h == hc) by(bit_vector) requires h < 64, hc < 64, c >> h == 1, c >> hc == 1;
+    high_range(c,hc);
+    let e = (ha-hc) as nat;
+    let m = pow2(e) as int;
+    let delta = high_scale(a,ha)-high_scale(b,hb);
+    let u = high_unit();
+    lemma_pow2_pos(e);
+    assert(m*delta >= u);
+
+    high_tangent(e+7);
+    lemma_pow2_adds(e,7);
+    reveal(vstd::arithmetic::power::pow);
+    assert(pow2(7) == 128) by(compute_only);
+    assert((5-e)*(m*128) <= 2048);
+    assert((5-e)*m <= 16) by(nonlinear_arith)
+        requires (5-e)*(m*128) <= 2048;
+    assert(16*delta >= (5-e)*u) by(nonlinear_arith)
+        requires m > 0, u > 0, m*delta >= u, (5-e)*m <= 16;
+}
+
 // Linear contributions over n nonterminal pairs. Reserve two divisions
 // at the end, so both surviving operands exceed one. With e = ha-hc,
 // the remaining sum of drops is bounded by (ha+hb-2)-e = hb+hc-2.
@@ -40147,6 +40356,7 @@ proof fn high_linear(a:u64,b:u64,ha:u64,hb:u64,slot:u64,n:nat,offset:nat)
     decreases n,
 {
     reveal_with_fuel(crate::native_k5::divisions,2);
+    reveal_with_fuel(chain_seen,2);
     high_range(a,ha);
     high_range(b,hb);
     let z = pow2(offset) as int;
@@ -40158,6 +40368,7 @@ proof fn high_linear(a:u64,b:u64,ha:u64,hb:u64,slot:u64,n:nat,offset:nat)
         return;
     }
     let c = (a%b) as u64;
+    assert(!pair_seen(a,b,slot));
     let hc = high_step(a,b,ha,hb,slot);
     high_range(c,hc);
     let e = (ha-hc) as nat;
@@ -40210,6 +40421,7 @@ proof fn high_pairs(a:u64,b:u64,ha:u64,hb:u64,slot:u64,n:nat)
     if b == 1 { assert(a%1 == 0); }
     if n == 0 { return; }
     let c = (a%b) as u64;
+    assert(!pair_seen(a,b,slot));
     let hc = high_step(a,b,ha,hb,slot);
     high_range(c,hc);
     assert(divisions(b,c) >= n+1);
@@ -40224,6 +40436,8 @@ proof fn high_pairs(a:u64,b:u64,ha:u64,hb:u64,slot:u64,n:nat)
     lemma_pow2_pos(e);
     if n > 2 {
         let r = (b%c) as u64;
+        assert(!chain_seen(b,c,slot));
+        assert(!pair_seen(b,c,slot));
         let hr = high_step(b,c,hb,hc,slot);
         high_linear(c,r,hc,hr,slot,(n-2) as nat,e);
         assert(m*more <= m*((12-e)*(n-2)-(hc+hr-2))) by(nonlinear_arith)
@@ -40917,6 +41131,7 @@ proof fn top_chain(t:Seq<[u8;20]>,a:u64,b:u64,ha:u64,hb:u64,n:nat)
     reveal_with_fuel(crate::native_k5::divisions,2);
     reveal_with_fuel(chain_seen,2);
     let c = (a%b) as u64;
+    assert(!pair_seen(a,b,15));
     let hc = high_step(a,b,ha,hb,15);
     let x = head11(a,ha);
     let y = head11(b,hb);
@@ -50579,6 +50794,8 @@ impl PackedLast {
             self.exit().active.vm.stack.last().value == if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
         }),
             self.code.at[0].active.vm.fuel <= self.exit().active.vm.fuel + 170,
+            self.code.at[0].active.slots[0].value < 128 ==>
+                self.code.at[0].active.vm.fuel <= self.exit().active.vm.fuel + 54,
     {
         reveal(PackedLast::steps);
         let c = self.code;
@@ -50819,6 +51036,8 @@ impl LastCall {
             let l = self.tail.at[0].active.slots;
             &&& self.tail.at[0].active.vm.fuel <= self.returned.active.vm.fuel
                 + if l[0].value < 32768 {181int} else {338int+72*sparse_groups(l[0].value)}
+            &&& l[0].value < 128 ==>
+                self.tail.at[0].active.vm.fuel <= self.returned.active.vm.fuel+65
             &&& self.returned.active.vm.stack.last().value ==
                 if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
         }),
@@ -50883,6 +51102,8 @@ impl LastCall {
                 +38+40*j+(if l[0].value < 65536 || l[1].value <= 16384 {181int} else {914int})
             &&& self.code.at[0].active.vm.fuel <= self.exit().active.vm.fuel
                 +38+40*j+last_width_limit(l[1].value,1)-41
+            &&& l[1].value <= 64 ==> self.code.at[0].active.vm.fuel <= self.exit().active.vm.fuel
+                +38+40*j+65
             &&& self.exit().active.vm.stack.last().value ==
                 if scan_target(l[0].value,l[1].value,0,1,15) {32768u64} else {0u64}
         }),
@@ -50932,6 +51153,7 @@ impl LastCall {
         }
         let p = e.slots[0].value;
         assert(p < 9223372036854775808 &&
+            (b <= 64 ==> p < 128) &&
             (b <= 4194304 ==> p < 8388608) &&
             (b <= 1073741824 ==> p < 2147483648) &&
             (b <= 274877906944 ==> p < 549755813888) &&
@@ -52123,6 +52345,7 @@ impl HardLast {
                 +40*j+(if l[1].value < 65536 || l[2].value <= 16384 {242int} else {975int})
             &&& r.entered.active.vm.fuel <= r.exit.active.vm.fuel
                 +40*j+20+last_width_limit(l[2].value,1)
+            &&& l[2].value <= 64 ==> r.entered.active.vm.fuel <= r.exit.active.vm.fuel+40*j+126
             &&& r.exit.active.vm.stack.last().value == if scan_target(l[1].value,l[2].value,0,1,15)
                 {65280u64} else {32512u64}
         }),
@@ -52177,6 +52400,9 @@ impl HardLast {
             r.entered.active.vm.fuel <= r.exit.active.vm.fuel
                 +20+last_width_limit(r.entered.active.slots[2].value,1)
                 +40*(if ha > hb {ha-hb-1} else {0int}),
+            r.entered.active.slots[2].value <= 64 ==>
+                r.entered.active.vm.fuel <= r.exit.active.vm.fuel
+                    +126+40*(if ha > hb {ha-hb-1} else {0int}),
     {
         r.advance(fs,id,slots,hard);
         let l = r.entered.active.slots;
