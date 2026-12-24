@@ -8145,7 +8145,7 @@ mod call_regressions {
         assert_eq!(prior.heap.buffers()[42], rows);
         let done = at + MACHINE_TICKS;
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
-        // Keep a full instruction trace only for the return boundary.
+        // Release this trace before the later PC31 observation.
         let (vm, stack, err) = ordinary_render(traced_interpreter(&fs, done), COMPILER, PAIR_SOURCE);
         let steps = &vm.stats.selector.as_ref().unwrap().steps;
         let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
@@ -8188,6 +8188,7 @@ mod call_regressions {
                 vm.stats.instructions-1, prefix.len());
         };
         check(&vm, &err, done, render, 20);
+        let text = vm.heap.buffers().len();
         drop(vm);
         // The bytes are complete before machine pushes zero. Drop consumes two ticks.
         for (ticks, id, pc, index, height) in [
@@ -8198,6 +8199,74 @@ mod call_regressions {
             check(&vm, &err, ticks, id, pc);
             assert_eq!(vm.stats.instructions as usize, index+1);
             assert_eq!(stack, early[..height]);
+        }
+        ordinary_render_copies_the_entry_only_after_the_newline(&fs, done, outer, text, &rows, &prefix);
+    }
+
+    // Reuse the measured PC20 boundary after its trace has been released.
+    fn ordinary_render_copies_the_entry_only_after_the_newline(
+        fs: &[Function], done: usize, outer: usize, text: usize, rows: &[u64], prefix: &str,
+    ) {
+        let render = front_id(fs, "fn render ");
+        let line = front_id(fs, "fn output_line ");
+        let nl = front_id(fs, "fn nl ");
+        let rust = text+1;
+        let intro = format!("{prefix}fn main(){{\n");
+        let (vm, stack) = ordinary_pause(fs, done+32, outer+24, render, 31);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let finish = &steps[outer-1];
+        assert_eq!((finish.id, fs[finish.id].code[finish.frame.pc].kind, finish.ticks),
+            (front_id(fs, "fn machine "), Kind::Finish, done));
+        let resumed = steps[finish.frame_start-1].after.unwrap();
+        assert_eq!((resumed.end, resumed.next, resumed.ticks), (outer, Some(20), done));
+        for (offset, pc, ticks, height) in [
+            (0,20,0,1), (1,21,2,0), (2,22,3,1), (3,23,4,2), (17,24,22,1),
+            (18,25,24,0), (19,26,24,0), (20,27,26,1), (21,28,27,0),
+            (22,29,28,1), (23,30,29,2), (24,31,32,0),
+        ] {
+            let s = &steps[outer+offset];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
+                (render, 116, pc, done+ticks, height));
+        }
+        // nl resumes output_line, which later resumes the original render.
+        for (start, end, id, depth, enter, leave, pc) in [
+            (9, 14, nl, 4, 13, 19, 5), (4, 17, line, 3, 6, 22, 24),
+        ] {
+            let frame = ReplayFrame { pc: 0, depth, base: 0 };
+            assert_eq!(checked_selector_frame(fs, steps, outer+start, id, frame, done+enter),
+                Ok((outer+end, done+leave)));
+            let after = steps[outer+start-1].after.unwrap();
+            assert_eq!((after.end, after.next, after.ticks), (outer+end, Some(pc), done+leave));
+        }
+        assert_eq!(vm.heap.buffers().len(), rust+1);
+        assert_eq!(vm.heap.buffers()[42], rows);
+        assert_eq!(vm.bytes(text as u64).unwrap(), b"fn main(){");
+        assert_eq!(vm.bytes(41).unwrap(), intro.as_bytes());
+        assert_eq!(vm.bytes(rust as u64).unwrap(), intro.as_bytes());
+        assert!(stack.is_empty());
+        eprintln!("runtime=41, text={text}, rust={rust}, copied={} bytes, rows={}", intro.len(), rows.len()/11);
+        drop(vm);
+
+        // Interrupt the same ordinary input before the LF, after both returns,
+        // before allocation and one tick before the final cat completes.
+        for (cost, index, id, pc, expected) in [
+            (11, 7, line, 3, &[][..]), (19, 14, line, 5, &[literal(0)]),
+            (22, 17, render, 24, &[literal(0)]), (24, 19, render, 26, &[]),
+            (31, 23, render, 30, &[literal(rust as u64)]),
+        ] {
+            let (vm, stack, err) = ordinary_render(interpreter(fs, done+cost), COMPILER, PAIR_SOURCE);
+            assert_eq!(err, format!("fn {id}, source byte {}: tick limit exceeded", fs[id].code[pc].pos));
+            assert_eq!((vm.stats.ticks, vm.fuel, vm.stats.instructions as usize),
+                (done+cost, 0, outer+index+1));
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+            assert_eq!(stack, expected);
+            assert_eq!(vm.heap.buffers()[42], rows);
+            assert_eq!(vm.heap.buffers().len(), rust+usize::from(cost > 24));
+            if cost > 24 { assert!(vm.heap.buffers()[rust].is_empty()); }
+            let runtime = vm.bytes(41).unwrap();
+            let len = intro.len()-usize::from(cost == 11);
+            assert_eq!(runtime, &intro.as_bytes()[..len]);
+            eprintln!("ticks={}, step={}, PC={pc}, runtime={len}, stack={stack:?}, {err}", done+cost, outer+index);
         }
     }
 
