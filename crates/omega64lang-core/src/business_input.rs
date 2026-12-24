@@ -1109,6 +1109,83 @@ pub proof fn bound_row(
     assert(crate::business_graph::closed_row(nodes, obs, i));
 }
 
+/// One operand word of the source, in the grammar that check_row reads.
+pub(crate) open spec fn source_word(word: Seq<u8>, edge: bool, value: u64) -> bool {
+    let (reference, start, radix) = crate::operand_prefix(word);
+    &&& reference == edge && crate::number_valid(word, start, radix)
+    &&& crate::numeral(word, start as int, word.len() as int, radix) == value
+}
+
+/// The source from byte p on spells the nodes from i on.
+pub(crate) closed spec fn source_rows(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, p: int, i: int)
+    -> bool {
+    remaining(s, crate::business_verdict::names(), nodes, obs, false, p, i)
+}
+
+/// The conditions of bound_rows on the text. The cells are left out, so
+/// nothing here speaks about a run of the compiler.
+pub(crate) open spec fn legal_source(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>) -> bool {
+    &&& s.len() <= 524288 && source_rows(s, nodes, obs, 0, 0)
+    &&& crate::business_graph::closed(nodes, obs)
+    &&& views.len() == nodes.len() && crate::business_graph::view_prefix(nodes, views)
+}
+
+/// With the packed rows and their lines this is bound_rows again.
+pub(crate) proof fn bound_source(s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>)
+    ensures bound_rows(s, cells, nodes, obs, views) == (legal_source(s, nodes, obs, views)
+        && cells.len() == 11*nodes.len() && lines(s, cells, 0, 0, 0)
+        && forall |i:int| 0 <= i < nodes.len() ==>
+            #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])),
+{
+}
+
+/// One line of the source: blank or comment, or the four fields of a row.
+pub(crate) proof fn next_source_row(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, p: int, i: int)
+    requires source_rows(s, nodes, obs, p, i),
+    ensures if p >= s.len() { p == s.len() && i == nodes.len() } else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let a = field(s, p, end);
+        let x = field(s, a.1, end);
+        let y = field(s, x.1, end);
+        let z = field(s, y.1, end);
+        let n = nodes[i];
+        &&& p < next <= s.len()
+        &&& if a.0 == end { a.1 == end && source_rows(s, nodes, obs, next, i) } else {
+            &&& 0 <= i < nodes.len() && a.0 < a.1 && n.refs < 8 && 1 <= n.op <= 33
+            &&& s.subrange(a.0, a.1) == crate::business_verdict::names()[n.op - 1]
+            &&& forall |k: int| 0 <= k < n.op - 1 ==>
+                s.subrange(a.0, a.1) != #[trigger] crate::business_verdict::names()[k]
+            &&& source_word(s.subrange(x.0, x.1), reference_at(n.refs, 0), n.x)
+            &&& source_word(s.subrange(y.0, y.1), reference_at(n.refs, 1), n.y)
+            &&& source_word(s.subrange(z.0, z.1), reference_at(n.refs, 2), n.z)
+            &&& field(s, z.1, end) == (end, end)
+            &&& source_rows(s, nodes, obs, next, i + 1)
+        }
+    },
+{
+    reveal(remaining);
+}
+
+/// The opposite direction of advance_line.
+pub(crate) proof fn extend_line(s: Seq<u8>, cells: Seq<u64>, p: int, i: int, line: int)
+    requires if p >= s.len() { p == s.len() && 11*i == cells.len() } else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let skip = stop(s, p, end, Scan::Blank) == end;
+        &&& p < next <= s.len()
+        &&& skip || (0 <= 11*i && 11*i+10 < cells.len() && cells[11*i+10] == line+1)
+        &&& lines(s, cells, next, if skip { i } else { i + 1 }, line + 1)
+    },
+    ensures lines(s, cells, p, i, line),
+{
+    reveal(lines);
+}
+
 // A separately accepted source/goal pair cannot select a different graph,
 // even when two source rows evaluate to the same word.
 pub proof fn same_source_graph(
