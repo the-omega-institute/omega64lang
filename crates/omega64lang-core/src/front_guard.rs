@@ -24637,6 +24637,141 @@ fn check_operand_diagnostic(fs:&[Function],bytes:&[u8],row:usize,msg:usize) -> b
         && matches!(m[6].kind,Kind::Local(Get(0))) && matches!(m[7].kind,Kind::Finish)
 }
 
+// Isolate a slot with literals in the other two positions. This tests
+// the unary rule, without applying the separate pair constraint.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn compatible_case(fs:Seq<Function>,id:usize,op:u64,k:u64,v:Option<Layout>) -> bool {
+    let want = match k {
+        0 => crate::layout_spec(op,v,None,None),
+        1 => crate::layout_spec(op,None,v,None),
+        _ => crate::layout_spec(op,None,None,v),
+    };
+    frame_result(fs,id,0,seq![op,k,view_word(v)],seq![],want.is_ok() as u64,PATH_LIMIT as nat)
+}
+
+#[verifier::opaque]
+spec fn compatible_cases(fs:Seq<Function>,id:usize) -> bool {
+    forall |op:u64,k:u64,v:Option<Layout>| 1 <= op <= 33 && k < 3 ==>
+        #[trigger] compatible_case(fs,id,op,k,v)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires 1 <= op <= 33, k < 3, tag <= 8,
+    ensures ok ==> forall |v:Option<Layout>| view_word(v) == tag ==>
+        #[trigger] compatible_case(fs@,id,op,k,v),
+))]
+fn check_compatible_case(fs:&[Function],id:usize,op:u64,k:u64,tag:u64) -> bool {
+    use crate::Layout::*;
+    let view = match tag {
+        0 => Some(Word), 1 => Some(Matrix), 2 => Some(Board), 3 => Some(Cell),
+        4 => Some(Prime), 5 => Some(Bool), 6 => Some(Signed), 7 => Some(Slots), _ => None,
+    };
+    let want = match k {
+        0 => crate::layout(op,view,None,None),
+        1 => crate::layout(op,None,view,None),
+        _ => crate::layout(op,None,None,view),
+    };
+    let args = [known(op),known(k),known(tag)];
+    let Some(out) = run(fs,id,0,&args,Vec::new(),PATH_LIMIT) else { return false; };
+    if out.symbolic || out.bits != want.is_ok() as u64 { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(frame_result(fs@,id,0,values(args@,64),values(seq![],64),out.at(64),PATH_LIMIT as nat));
+        assert(ext_equal(values(args@,64),seq![op,k,tag]));
+        assert(ext_equal(values(seq![],64),seq![]));
+        assert forall |v:Option<Layout>| view_word(v) == tag implies
+            #[trigger] compatible_case(fs@,id,op,k,v) by { assert(v == view); }
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> compatible_cases(fs@,id),
+))]
+fn check_compatible_cases(fs:&[Function],id:usize) -> bool {
+    let mut n = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant n <= 891,
+            forall |op:u64,k:u64,v:Option<Layout>| 1 <= op <= 33 && k < 3
+                && 27*(op-1)+9*k+view_word(v) < n ==> #[trigger] compatible_case(fs@,id,op,k,v),
+        decreases 891-n,
+    ))]
+    while n < 891 {
+        let op = n / 27 + 1;
+        let k = n / 9 % 3;
+        let tag = n % 9;
+        if !check_compatible_case(fs,id,op,k,tag) { return false; }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall |a:u64,b:u64,v:Option<Layout>| 1 <= a <= 33 && b < 3
+                && 27*(a-1)+9*b+view_word(v) <= n implies #[trigger] compatible_case(fs@,id,a,b,v)
+            by {
+                if 27*(a-1)+9*b+view_word(v) == n {
+                    assert(view_word(v) <= 8);
+                    assert(a == op && b == k && view_word(v) == tag);
+                }
+            }
+        }
+        n += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(compatible_cases);
+        assert forall |op:u64,k:u64,v:Option<Layout>| 1 <= op <= 33 && k < 3 implies
+            #[trigger] compatible_case(fs@,id,op,k,v) by {
+            assert(view_word(v) <= 8);
+            assert(27*(op-1)+9*k+view_word(v) < 891);
+        }
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+#[verifier::opaque]
+spec fn compatible_loop(fs:Seq<Function>,layout:usize) -> bool {
+    let c = fs[layout as int].code@;
+    layout < fs.len() && exists |head:int| {
+        let id = called_at(fs,layout,head+6);
+        &&& 0 <= head && head+6 < c.len() && (#[trigger] c[head]).kind == Kind::Loop
+        &&& forall |p:int| 0 <= p < head ==> (#[trigger] c[p]).kind != Kind::Loop
+        &&& row_input_site(c,true,head+6,id) && id < layout && compatible_cases(fs,id)
+    }
+}
+}
+
+// Bind the priced call to the first layout loop, even when a prelude
+// moves the loop head. A matching call elsewhere is insufficient.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> compatible_loop(fs@,layout),
+))]
+fn check_compatible_loop(fs:&[Function],layout:usize) -> bool {
+    if layout >= fs.len() { return false; }
+    let c = &fs[layout].code;
+    let Some((id,pc)) = outside_input_call(c,true) else { return false; };
+    if id >= layout || pc < 6 || !matches!(c[pc-6].kind,Kind::Loop) { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= pc-6, pc < c.len(),
+            forall |p:int| 0 <= p < i ==> (#[trigger] c@[p]).kind != Kind::Loop,
+        decreases pc-i,
+    ))]
+    while i < pc-6 {
+        if matches!(c[i].kind,Kind::Loop) { return false; }
+        i += 1;
+    }
+    if !check_compatible_cases(fs,id) { return false; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(compatible_loop);
+        assert(called_at(fs@,layout,pc as int) == id);
+        assert(compatible_loop(fs@,layout));
+    }
+    true
+}
+
 // The loop leaves at 190. The successful field-count branch joins the
 // three loads immediately before layout. Keep the diagnostic branch
 // inside this region so neither path can jump past the call.
@@ -24655,6 +24790,7 @@ pub closed spec fn layout_site(fs:Seq<Function>,id:usize,layout:usize) -> bool {
     &&& c[202].kind == Kind::Local(Local::Get(20))
     &&& c[203].kind == Kind::Local(Local::Get(4)) && c[204].kind == Kind::Call(layout)
     &&& c[205].kind == Kind::Local(Local::Set(19)) && parse_write_lock(c,206,24,19)
+    &&& compatible_loop(fs,layout)
 }
 }
 
@@ -24676,6 +24812,7 @@ fn check_layout_site(fs:&[Function],bytes:&[u8],id:usize,neg:usize,msg:usize,lay
         && matches!(c[201].kind,Kind::Local(Get(6))) && matches!(c[202].kind,Kind::Local(Get(20)))
         && matches!(c[203].kind,Kind::Local(Get(4))) && matches!(c[204].kind,Kind::Call(k) if k == layout)
         && matches!(c[205].kind,Kind::Local(Local::Set(19))) && check_parse_write_lock(c,206,24,19)
+        && check_compatible_loop(fs,layout)
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
