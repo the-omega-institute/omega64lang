@@ -5,6 +5,8 @@ use crate::control::{Local, ReplayWord};
 use crate::procedure::{Function, Kind, VALUE_LIMIT};
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
+mod line_progress;
+#[cfg(verus_keep_ghost)]
 use crate::business_graph::{accepts_slot, machine_arity};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
