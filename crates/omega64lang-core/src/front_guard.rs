@@ -4090,7 +4090,7 @@ impl Writers {
 #[cfg(verus_keep_ghost)]
 verus! {
 use crate::control::{frame_prefix, ReplayProgress};
-use crate::procedure::{ReplayState, point, arrived, dispatch_step, step_result, buffer_kind};
+use crate::procedure::{ReplayFiles, ReplayState, point, arrived, dispatch_step, step_result, buffer_kind};
 
 /// The host saves the caller's locals and PC. Its stack here is a ghost
 /// snapshot from before argument transfer, not a second physical stack.
@@ -4098,28 +4098,6 @@ pub struct RowFrame {
     pub id: usize,
     pub vm: ReplayState,
     pub slots: Seq<ReplayWord>,
-}
-
-/// The two entries of the host's in-memory map, as observed at an
-/// instruction boundary. These snapshots are erased from the executable.
-pub struct ReplayFiles {
-    pub rust: Option<Seq<u8>>,
-    pub nodes: Option<Seq<u8>>,
-}
-
-impl ReplayFiles {
-    pub open spec fn at(self, nodes: bool) -> Option<Seq<u8>> {
-        if nodes { self.nodes } else { self.rust }
-    }
-
-    pub open spec fn present(self) -> (bool, bool) {
-        (self.rust.is_some(), self.nodes.is_some())
-    }
-
-    pub open spec fn insert(self, file: crate::procedure::SavedFile) -> Self {
-        if file.nodes { Self { nodes: Some(file.bytes@), ..self } }
-        else { Self { rust: Some(file.bytes@), ..self } }
-    }
 }
 
 pub struct RowPoint {
@@ -4916,8 +4894,10 @@ impl RowPoint {
                 Kind::Op(i) if i <= 11 => b.slots == a.slots
                     && crate::audit_rules::word_result(i, pre[pre.len()-2].value,
                         pre.last().value, post.last().value),
-                Kind::Op(24) => b.slots == a.slots && exists |file: crate::procedure::SavedFile|
-                    #[trigger] self.saved_file(next, file),
+                Kind::Op(24) => b.slots == a.slots && self.heaps.len() > 0
+                    && crate::procedure::save_commit(&self.heaps.last(), a.vm.frame.base,
+                        pre, a.vm.fuel, crate::procedure::ARTIFACT_LIMIT, self.files,
+                        post, ready.fuel, next.files, Ok(())),
                 _ => b.slots == a.slots,
             }
         }
@@ -5176,6 +5156,12 @@ impl RowPoint {
         let ready = choose |r: ReplayState| #[trigger] self.data_done(fs, bytes, next, r)
             && step_result::<()>(fs, a.id as int, r, next.active.vm, Ok(ReplayProgress::Moved));
         assert(self.data_done(fs, bytes, next, ready));
+        let f = choose |f: crate::procedure::SavedFile|
+            #[trigger] crate::procedure::save_transition(&self.heaps.last(), a.vm.frame.base,
+                a.vm.stack, a.vm.fuel, crate::procedure::ARTIFACT_LIMIT, self.files.present(),
+                ready.stack, ready.fuel, Ok(f)) && self.files.at(f.nodes).is_none()
+                && next.files == self.files.insert(f);
+        assert(self.saved_file(next, f));
     }
 }
 
@@ -5718,7 +5704,7 @@ impl crate::procedure::ReplayStart {
             },
             callers: Seq::empty(),
             heaps: seq![self.heap],
-            files: ReplayFiles { rust: None, nodes: None },
+            files: self.files.view(),
         }
     }
 
@@ -5828,6 +5814,7 @@ impl crate::procedure::ReplayStart {
             record_edges(fs, bytes, v, seg),
         ensures record_run(fs, bytes, v, seg), vm_prefix(fs, bytes, v),
             seg[0].number() == 0, seg[0].nodes().len() == 0,
+            v[0].files == (ReplayFiles { rust: None, nodes: None }),
             forall |i:int| 0 <= i < v.len()-1 && #[trigger] v[i].active.kind(fs) == Kind::Op(27)
                 ==> v[i+1].active.vm.stack == v[i].active.vm.stack.push(
                         ReplayWord { value: 3, origin: None })
@@ -5923,16 +5910,17 @@ impl crate::procedure::ReplayStart {
     #[verifier::spinoff_prover]
     pub proof fn rejected_save(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
         v: Seq<RowPoint>, seg: Seq<ReplaySegment>, stack: Seq<ReplayWord>, left: usize,
-        fault: crate::procedure::DataFault<crate::procedure::SaveFault>)
+        files: ReplayFiles, fault: crate::procedure::DataFault<crate::procedure::SaveFault>)
         requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
             record_edges(fs, bytes, v, seg), v.last().active.kind(fs) == Kind::Op(24),
             ({
                 let p = v.last();
                 let a = p.active.vm;
-                crate::procedure::save_transition(&p.heaps.last(), a.frame.base, a.stack, a.fuel,
-                    crate::procedure::ARTIFACT_LIMIT, p.files.present(), stack, left, Err(fault))
+                crate::procedure::save_commit(&p.heaps.last(), a.frame.base, a.stack, a.fuel,
+                    crate::procedure::ARTIFACT_LIMIT, p.files, stack, left, files, Err(fault))
             }),
-        ensures forall |next:RowPoint| !(#[trigger] v.last().vm_step(fs, bytes, next)),
+        ensures files == v.last().files,
+            forall |next:RowPoint| !(#[trigger] v.last().vm_step(fs, bytes, next)),
             ({
                 let p = v.last();
                 let a = p.active.vm;

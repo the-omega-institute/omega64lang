@@ -19,8 +19,9 @@ use omega64lang_core::control::{
 #[cfg(test)]
 use omega64lang_core::procedure::data_step;
 use omega64lang_core::procedure::{
-    buffer_step, enter_function, intrinsic_step, BufferFault, DataFault, REPLAY_MODE,
+    buffer_step, enter_function, intrinsic_step, BufferFault, DataFault, ReplayOutputs, REPLAY_MODE,
 };
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
@@ -147,7 +148,7 @@ pub struct Stats {
 }
 
 pub struct Run {
-    pub files: BTreeMap<String, Vec<u8>>,
+    pub files: ReplayOutputs,
     pub stats: Stats,
     pub k5: k5::Stats,
 }
@@ -156,13 +157,13 @@ struct Interpreter<'a> {
     functions: &'a [Function],
     bytes: &'a [u8],
     heap: ReplayHeap,
-    files: BTreeMap<String, Vec<u8>>,
+    files: ReplayOutputs,
     fuel: usize,
     trace: Trace,
     stats: Stats,
 }
 
-// verus-boundary 44f605a0d3c0b55d7a5d74de6e9a80fc18a92087722ecc1bec2290e8ee241dd3 翻译启动错误，将已验证的初始堆、段、燃料与主帧交给宿主。主函数须返回零且末段核验成功才能交出内存产物与统计。
+// verus-boundary b176722bd7168ffd8ad24234d80df6bbb68e62b4a8d4b48f3e0146fd2aad9bae 翻译启动错误，将已验证的初始堆、段、空输出、燃料与主帧交给宿主。主函数须返回零且末段核验成功才能交出内存产物与统计。
 pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
     use omega64lang_core::procedure::{begin_replay, StartFault};
     let mut root = begin_replay(functions, bytes, fuel).map_err(|e| match e {
@@ -174,7 +175,7 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
         functions,
         bytes,
         heap: root.heap,
-        files: BTreeMap::new(),
+        files: root.files,
         fuel: root.fuel,
         trace: Trace::from_segment(root.segment),
         stats: Stats { ticks: fuel - root.fuel, ..Stats::default() },
@@ -426,20 +427,17 @@ impl Interpreter<'_> {
         result
     }
 
-    // verus-boundary 7fbe37a3ec073e837c6c70ec3e6c5a05f071a47c0b15afd197cd2b64f81ba5d9 传递两项实际占用状态和大小限制，翻译首错，仅在已证保存成功后按原名写入快照。
+    // verus-boundary 2a7e54503d9821d82c2a14f5cfaca2be1d75ac6b166966561b10053ddb606e52 将实际输出与大小限制交给已核验的保存步骤，将首错翻译成宿主诊断。
     fn save(&mut self, stack: &mut Vec<Word>, base: usize, fuel: &mut usize) -> Result<()> {
         use omega64lang_core::procedure::{save_step, SaveFault};
         let name = |nodes| if nodes { "program.nodes" } else { "program.rs" };
-        let present = (self.files.contains_key(name(false)), self.files.contains_key(name(true)));
-        let file = save_step(&self.heap, stack, base, fuel, ARTIFACT_LIMIT, present)
+        save_step(&self.heap, stack, base, fuel, ARTIFACT_LIMIT, &mut self.files)
             .map_err(|e| data_error(e, |fault| match fault {
                 SaveFault::Name => "unexpected self output name".into(),
                 SaveFault::NonByte => "non-byte cell in text buffer".into(),
                 SaveFault::TooLarge(n) => format!("{} exceeds artifact size limit", name(n)),
                 SaveFault::Duplicate(n) => format!("duplicate self output {}", name(n)),
-            }))?;
-        self.files.insert(name(file.nodes).into(), file.bytes);
-        Ok(())
+            }))
     }
 }
 
@@ -506,7 +504,7 @@ mod buffer_regressions {
             functions: &[],
             bytes: &[],
             heap,
-            files: BTreeMap::new(),
+            files: ReplayOutputs { rust: None, nodes: None },
             fuel,
             trace: Trace::new(),
             stats: Stats::default(),
@@ -955,54 +953,89 @@ mod buffer_regressions {
         let data = literal(1);
         let invalid_left = literal(90);
         let invalid_right = literal(91);
-        for (fuel, operands, spent, remaining, message) in [
-            (0, &[name, data][..], 0, 2, "tick limit exceeded"),
-            (1, &[name, data][..], 1, 2, "tick limit exceeded"),
-            (2, &[invalid_left, data][..], 2, 1, "tick limit exceeded"),
-            (2, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
-            (5, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
-            (5, &[data][..], 3, 0, "operand stack underflow"),
-            (5, &[invalid_left, data][..], 3, 0, "invalid buffer handle 90"),
+        for original in [
+            ReplayOutputs { rust: None, nodes: None },
+            ReplayOutputs { rust: Some(b"AB".to_vec()), nodes: Some(vec![]) },
         ] {
-            vm.fuel = fuel;
-            vm.stats.ticks = 0;
-            let mut stack = vec![caller];
-            stack.extend_from_slice(operands);
-            let expected_stack = stack[..1 + remaining].to_vec();
-            let mut slots = [caller];
-            let error = vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap_err();
-            assert_eq!(error, message, "fuel {fuel}, operands {operands:?}");
-            assert_eq!((vm.stats.ticks, vm.fuel), (spent, fuel - spent));
-            assert_eq!(stack, expected_stack);
-            assert_eq!(slots, [caller]);
-            assert!(vm.files.is_empty());
+            vm.files = ReplayOutputs {
+                rust: original.rust.clone(),
+                nodes: original.nodes.clone(),
+            };
+            for (fuel, operands, spent, remaining, message) in [
+                (0, &[name, data][..], 0, 2, "tick limit exceeded"),
+                (1, &[name, data][..], 1, 2, "tick limit exceeded"),
+                (2, &[invalid_left, data][..], 2, 1, "tick limit exceeded"),
+                (2, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
+                (5, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
+                (5, &[data][..], 3, 0, "operand stack underflow"),
+                (5, &[invalid_left, data][..], 3, 0, "invalid buffer handle 90"),
+            ] {
+                vm.fuel = fuel;
+                vm.stats.ticks = 0;
+                let mut stack = vec![caller];
+                stack.extend_from_slice(operands);
+                let expected_stack = stack[..1 + remaining].to_vec();
+                let mut slots = [caller];
+                let error = vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap_err();
+                assert_eq!(error, message, "fuel {fuel}, operands {operands:?}");
+                assert_eq!((vm.stats.ticks, vm.fuel), (spent, fuel - spent));
+                assert_eq!(stack, expected_stack);
+                assert_eq!(slots, [caller]);
+                assert_eq!(vm.files, original);
+            }
         }
     }
 
     #[test]
-    fn save_step_snapshots_both_names_including_an_aliased_operand() {
+    fn save_step_snapshots_both_names_in_either_order() {
         let caller = Word { value: 99, origin: Some((0, 7)) };
-        let mut vm = machine(6);
-        let rust = vm.allocate(b"program.rs").unwrap();
-        let nodes = vm.allocate(b"program.nodes").unwrap();
-        let data = vm.allocate(&[0, 255, b'A']).unwrap();
-        let heap_before = vm.heap.buffers().to_vec();
-        for (name, content, spent) in [(rust, data, 3), (nodes, nodes, 6)] {
-            let mut stack = vec![caller, name, content];
-            let mut slots = [caller];
-            vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap();
-            assert_eq!((vm.stats.ticks, vm.fuel), (spent, 6 - spent));
-            assert_eq!(stack, [caller]);
-            assert_eq!(slots, [caller]);
-            assert_eq!(vm.heap.buffers(), heap_before);
+        let rust_data: &[u8] = &[0, 255, b'A'];
+        let nodes_label: &[u8] = b"program.nodes";
+        for (nodes_first, rust_bytes, nodes_bytes) in [
+            (false, rust_data, nodes_label),
+            (true, rust_data, nodes_label),
+            (false, &[], nodes_label),
+            (true, &[], nodes_label),
+            (false, rust_data, &[]),
+            (true, rust_data, &[]),
+        ] {
+            let mut vm = machine(6);
+            let rust = vm.allocate(b"program.rs").unwrap();
+            let nodes = vm.allocate(nodes_label).unwrap();
+            let data = vm.allocate(rust_bytes).unwrap();
+            let nodes_data = if nodes_bytes.is_empty() { vm.allocate(b"").unwrap() } else { nodes };
+            let rust_save = (rust, data);
+            let nodes_save = (nodes, nodes_data);
+            let saves = if nodes_first { [nodes_save, rust_save] } else { [rust_save, nodes_save] };
+            let mut expected = ReplayOutputs { rust: None, nodes: None };
+            for ((name, content), spent) in saves.into_iter().zip([3, 6]) {
+                let heap_before = vm.heap.buffers().to_vec();
+                let mut stack = vec![caller, name, content];
+                let mut slots = [caller];
+                vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap();
+                assert_eq!((vm.stats.ticks, vm.fuel), (spent, 6 - spent));
+                assert_eq!(stack, [caller]);
+                assert_eq!(slots, [caller]);
+                assert_eq!(vm.heap.buffers(), heap_before);
+
+                let snapshot = if name == rust {
+                    expected.rust = Some(rust_bytes.to_vec());
+                    rust_bytes
+                } else {
+                    expected.nodes = Some(nodes_bytes.to_vec());
+                    nodes_bytes
+                };
+                assert_eq!(vm.files, expected);
+                if snapshot.is_empty() {
+                    assert!(vm.heap.push(content.value as usize, 1));
+                    assert_eq!(vm.bytes(content.value).unwrap(), [1]);
+                } else {
+                    assert!(vm.heap.cut(content.value as usize, 0));
+                    assert!(vm.bytes(content.value).unwrap().is_empty());
+                }
+                assert_eq!(vm.files, expected);
+            }
         }
-        assert_eq!(vm.files.len(), 2);
-        assert!(vm.heap.put(data.value as usize, 1, 1));
-        assert!(vm.heap.cut(nodes.value as usize, 0));
-        assert_eq!(vm.bytes(data.value).unwrap(), [0, 1, b'A']);
-        assert!(vm.bytes(nodes.value).unwrap().is_empty());
-        assert_eq!(vm.files["program.rs"], [0, 255, b'A']);
-        assert_eq!(vm.files["program.nodes"], b"program.nodes");
     }
 
     #[test]
@@ -1014,17 +1047,30 @@ mod buffer_regressions {
         let unexpected = vm.allocate(b"program.rs\0").unwrap();
         let bad_name = vm.allocate(b"program.rs").unwrap();
         let bad_data = vm.allocate(b"abc").unwrap();
+        let empty = vm.allocate(b"").unwrap();
         assert!(vm.heap.push(bad_name.value as usize, 256));
         assert!(vm.heap.put(bad_data.value as usize, 1, 256));
         run(&mut vm, 24, &[rust, literal(1)]).unwrap();
-        let original = BTreeMap::from([("program.rs".to_owned(), b"AB".to_vec())]);
+        let original = ReplayOutputs { rust: Some(b"AB".to_vec()), nodes: None };
+        assert_eq!(vm.files, original);
+        vm.fuel = 3;
+        assert_eq!(
+            run(&mut vm, 24, &[nodes, bad_data]).unwrap_err(),
+            "non-byte cell in text buffer",
+        );
+        assert_eq!((vm.stats.ticks, vm.fuel), (6, 0));
+        assert_eq!(vm.files, original);
+        vm.fuel = 3;
+        run(&mut vm, 24, &[nodes, empty]).unwrap();
+        let original = ReplayOutputs { rust: Some(b"AB".to_vec()), nodes: Some(vec![]) };
         assert_eq!(vm.files, original);
         for (name, data, message) in [
             (bad_name, literal(2), "non-byte cell in text buffer"),
             (unexpected, bad_data, "unexpected self output name"),
-            (nodes, bad_data, "non-byte cell in text buffer"),
             (rust, bad_data, "duplicate self output program.rs"),
             (rust, literal(2), "duplicate self output program.rs"),
+            (nodes, bad_data, "duplicate self output program.nodes"),
+            (nodes, literal(2), "duplicate self output program.nodes"),
         ] {
             vm.fuel = 5;
             vm.stats.ticks = 0;
@@ -1055,7 +1101,10 @@ mod buffer_regressions {
         );
         let run = replay(&good_functions, good, 9).unwrap();
         assert_eq!(run.stats.ticks, 9);
-        assert_eq!(run.files, BTreeMap::from([("program.rs".to_owned(), b"x".to_vec())]));
+        assert_eq!(
+            run.files,
+            ReplayOutputs { rust: Some(b"x".to_vec()), nodes: None },
+        );
     }
 
     #[test]
@@ -1073,22 +1122,34 @@ mod buffer_regressions {
         let empty = vm.allocate(b"").unwrap();
         let heap_before = vm.heap.buffers().to_vec();
         for (name, is_nodes) in [(rust, false), (nodes, true)] {
-            let same_name_present = (!is_nodes, is_nodes);
-            let other_name_present = (is_nodes, !is_nodes);
-            for (name, data, limit, present, expected) in [
-                (unexpected, bad_data, 1, same_name_present, Err(SaveFault::Name)),
-                (name, bad_data, 1, same_name_present, Err(SaveFault::TooLarge(is_nodes))),
-                (name, bad_data, 2, same_name_present, Err(SaveFault::Duplicate(is_nodes))),
-                (name, bad_data, 2, other_name_present, Err(SaveFault::NonByte)),
-                (name, data, 2, other_name_present, Ok((is_nodes, vec![0, 255]))),
-                (name, empty, 0, other_name_present, Ok((is_nodes, vec![]))),
+            let outputs = |target: Option<&[u8]>| {
+                let target = target.map(<[u8]>::to_vec);
+                let other = Some(b"AB".to_vec());
+                if is_nodes {
+                    ReplayOutputs { rust: other, nodes: target }
+                } else {
+                    ReplayOutputs { rust: target, nodes: other }
+                }
+            };
+            let occupied = Some(&[][..]);
+            for (name, data, limit, before, expected) in [
+                (unexpected, bad_data, 1, occupied, Err(SaveFault::Name)),
+                (name, bad_data, 1, occupied, Err(SaveFault::TooLarge(is_nodes))),
+                (name, bad_data, 2, occupied, Err(SaveFault::Duplicate(is_nodes))),
+                (name, empty, 0, occupied, Err(SaveFault::Duplicate(is_nodes))),
+                (name, data, 2, Some(&b"old"[..]), Err(SaveFault::Duplicate(is_nodes))),
+                (name, bad_data, 2, None, Err(SaveFault::NonByte)),
+                (name, data, 2, None, Ok(&[0, 255][..])),
+                (name, empty, 0, None, Ok(&[][..])),
             ] {
                 let mut stack = vec![caller, name, data];
                 let mut fuel = 4;
-                let actual = save_step(&vm.heap, &mut stack, 1, &mut fuel, limit, present)
-                    .map(|file| (file.nodes, file.bytes));
-                assert_eq!(actual, expected.map_err(DataFault::Host),
-                    "name {name:?}, data {data:?}, limit {limit}, present {present:?}");
+                vm.files = outputs(before);
+                let expected_files = outputs(expected.as_ref().ok().copied().or(before));
+                let result = save_step(&vm.heap, &mut stack, 1, &mut fuel, limit, &mut vm.files);
+                assert_eq!(result, expected.map(|_| ()).map_err(DataFault::Host),
+                    "name {name:?}, data {data:?}, limit {limit}, before {before:?}");
+                assert_eq!(vm.files, expected_files);
                 assert_eq!(stack, [caller]);
                 assert_eq!(fuel, 1);
                 assert_eq!(vm.heap.buffers(), heap_before);
@@ -1118,14 +1179,14 @@ mod buffer_regressions {
                 let full = free == ext.len();
                 if full && ext == b".rs" {
                     result.unwrap();
-                    assert_eq!(vm.files["program.rs"],b"AB");
+                    assert_eq!(vm.files.rust.as_deref().unwrap(),b"AB");
                     assert_eq!(stack,[literal(0)]);
                     assert!(vm.bytes(1).unwrap().is_empty());
                 } else {
                     let (pc,reason) = if full { (10,"unexpected self output name") }
                         else { (7,"buffer cell limit exceeded") };
                     assert_eq!(result.unwrap_err(),format!("fn {id}, source byte {}: {reason}",fs[id].code[pc].pos));
-                    assert!(vm.files.is_empty());
+                    assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
                     assert_eq!(vm.bytes(1).unwrap(),b"AB");
                 }
                 assert_eq!(vm.bytes(name).unwrap(),[prefix,&ext[..free]].concat());
@@ -1169,6 +1230,7 @@ mod call_regressions {
         assert!(matches!(begin_replay(&fs, &bytes, 2), Err(StartFault::Fuel)));
         for fuel in [3, 5, usize::MAX] {
             let root = begin_replay(&fs, &bytes, fuel).unwrap();
+            assert_eq!(root.files, ReplayOutputs { rust: None, nodes: None });
             assert_eq!(root.id, 1);
             assert_eq!(root.frame, ROOT_FRAME);
             assert!(root.stack.is_empty());
@@ -1185,7 +1247,7 @@ mod call_regressions {
             functions,
             bytes: b"",
             heap: empty_replay_heap(),
-            files: BTreeMap::new(),
+            files: ReplayOutputs { rust: None, nodes: None },
             fuel,
             trace: Trace::new(),
             stats: Stats::default(),
@@ -7402,9 +7464,27 @@ mod call_regressions {
             }
             let result = trace.dispatch(&mut at_if, &mut failed, code.len(), &mut left, code[29].kind);
             assert_eq!(result.err().as_deref(), Some("scalar segment 1: Rule(0)"));
-            assert_eq!(trace.finish().unwrap_err(), "scalar segment 1: Rule(0)");
             assert_eq!((failed.pc, left), (29, 0));
             assert_eq!(at_if, [caller]);
+
+            // The host sees the same first fault at the actual source byte.
+            // The rejected segment can be inspected again without losing prior outputs.
+            vm.trace = trace;
+            vm.files.rust = Some(b"prior".to_vec());
+            vm.files.nodes = Some(vec![]);
+            let before = (vm.stats.ticks, vm.stats.instructions);
+            vm.fuel = 1;
+            at_if.push(literal(n));
+            let mut slots = [Word::default(); 64];
+            slots[0] = src;
+            slots[6] = table;
+            let err = vm.function(parse, &mut slots, failed, &mut at_if).unwrap_err();
+            assert_eq!(err, format!("fn {parse}, source byte {}: scalar segment 1: Rule(0)", code[29].pos));
+            assert_eq!((vm.stats.ticks - before.0, vm.stats.instructions - before.1, vm.fuel), (1, 1, 0));
+            assert_eq!(at_if, [caller]);
+            assert_eq!(vm.files.rust.as_deref(), Some(b"prior".as_slice()));
+            assert_eq!(vm.files.nodes, Some(vec![]));
+            assert_eq!(vm.trace.finish().unwrap_err(), "scalar segment 1: Rule(0)");
         }
     }
 
@@ -8059,7 +8139,7 @@ mod call_regressions {
                     "N={n}, row={i}, ticks={ticks}, fn={id}, PC={pc}");
                 assert_eq!((vm.stats.ticks-start, vm.fuel), (ticks, 0));
                 assert_eq!(vm.heap.buffers()[..prior.len()], prior);
-                assert!(vm.files.is_empty());
+                assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
                 assert_eq!(&stack[..saved.len()], &saved);
                 let active = &stack[saved.len()..];
                 let visits = vm.stats.loop_visits.get(&fs[render].code[31].pos).copied().unwrap_or(0);
@@ -8214,7 +8294,7 @@ mod call_regressions {
             fs[publish].code[10].pos));
         let rows = vm.heap.buffers()[vm.stats.parse_args[0].table as usize].clone();
         assert!(bound_parse(src, &rows));
-        (vm.files.remove("program.rs").unwrap(), vm.files.remove("program.nodes").unwrap(), rows)
+        (vm.files.rust.unwrap(), vm.files.nodes.unwrap(), rows)
     }
 
     #[test]
@@ -8897,7 +8977,7 @@ mod call_regressions {
             let halt = u64::from(!split);
             assert_eq!((slots[5].value,slots[8].value,slots[9].value),(0,2*steps+halt,steps));
             assert_eq!((slots[11].value,slots[12].value,slots[13].value,slots[22].value),(steps,0,0,halt));
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             vm.bytes(slots[14].value).unwrap().to_vec()
         };
         let mut original = Vec::new();
@@ -8945,7 +9025,7 @@ mod call_regressions {
             assert_eq!((slots[16].value,slots[22].value),(cursor,halted));
             assert_eq!(vm.bytes(slots[14].value).unwrap(),rows);
             assert_eq!(vm.bytes(slots[15].value).unwrap(),operand);
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         };
         let restart = b"1\n0 2\n0 2\n1 1\n";
         let seed = 261 + 3 + 3*1078 + 48 + 20;
@@ -9182,7 +9262,7 @@ mod call_regressions {
             let mut stack = vec![literal(42)];
             let error = vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:1},&mut stack).unwrap_err();
             assert_eq!(vm.bytes(slots[0].value).unwrap(),input.as_bytes());
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             (error, slots, vm.stats.ticks)
         };
         let error = |func:usize, pc:usize, reason:&str| {
@@ -9374,7 +9454,7 @@ mod call_regressions {
                 assert_eq!(vm.heap.buffers(),expected);
                 let growth = 2*label.len()+1;
                 assert_eq!(vm.heap.counters(),(live+growth,live+growth,charged+growth));
-                assert!(vm.files.is_empty());
+                assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             }
         }
     }
@@ -9415,7 +9495,7 @@ mod call_regressions {
             assert_eq!(vm.heap.buffers(),expected);
             let added = fields.len()+usize::from(pc==231);
             assert_eq!(vm.heap.counters(),(live+added,live+added,charged+added));
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         }
     }
 
@@ -9555,7 +9635,7 @@ mod call_regressions {
             assert_eq!(vm.stats.parse_edits,edit.as_slice(),"{to}");
             assert_eq!(vm.bytes(target.value).unwrap(),expected,"{to}");
             if edit == Some(Other) {
-                assert_eq!(vm.files["program.rs"],if watch_prefix { prefix } else { source },"{to}");
+                assert_eq!(vm.files.rust.as_deref().unwrap(),if watch_prefix { prefix } else { source },"{to}");
             }
             let checked = crate::check_compiler_entry(text.as_bytes());
             if edit.is_none() { checked.unwrap(); }
@@ -9577,7 +9657,7 @@ mod call_regressions {
         type Point = (usize,usize,usize,u64,usize,u64); // function, depth, PC, index, fuel, table
         fn visit(vm:&mut Interpreter<'_>, ids:[usize;4], id:usize, mut frame:ReplayFrame,
             slots:&mut [Word;64], stack:&mut Vec<Word>, points:&mut Vec<Point>, parts:u64,
-            save_slot:usize) -> Result<()> {
+            save_slot:usize, files:&mut BTreeMap<String,Vec<u8>>) -> Result<()> {
             let code = &vm.functions[id].code;
             let mut index = None;
             loop {
@@ -9600,7 +9680,7 @@ mod call_regressions {
                         let mut local = [Word::default();64];
                         let entry = enter_function(vm.functions,id,child,frame,stack,&mut local,&mut vm.fuel)
                             .unwrap().unwrap();
-                        visit(vm,ids,child,entry,&mut local,stack,points,parts,save_slot)?;
+                        visit(vm,ids,child,entry,&mut local,stack,points,parts,save_slot,files)?;
                     }
                     Kind::Call(child) => vm.call(id,child,frame,stack,|e|e)?,
                     Kind::Op(24) => {
@@ -9616,7 +9696,7 @@ mod call_regressions {
                         if id == ids[0] {
                             assert_eq!(frame.pc,279);
                             assert_eq!(name,"trajectory");
-                            assert_eq!(vm.files.len(),5*parts as usize);
+                            assert_eq!(files.len(),5*parts as usize);
                             assert_eq!(data,slots[save_slot].value);
                             assert_eq!(data == slots[7].value,save_slot == 7);
                         } else {
@@ -9625,7 +9705,7 @@ mod call_regressions {
                             assert!((0..parts).any(|i| ["rs","nodes","mm0","mm1","o64"].iter()
                                 .any(|ext|name==format!("part{i}.{ext}"))));
                         }
-                        assert!(vm.files.insert(name,vm.bytes(data)?).is_none());
+                        assert!(files.insert(name,vm.bytes(data)?).is_none());
                     }
                     k @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
                         vm.step(k,frame.base,&mut slots[..vm.functions[id].slots],stack)?,
@@ -9653,13 +9733,15 @@ mod call_regressions {
             slots[2] = vm.allocate(&[]).unwrap();
             let mut points = vec![];
             vm.fuel = fuel;
+            let mut files = BTreeMap::new();
             let result = visit(&mut vm,[ordered,render,publish,columns],ordered,ReplayFrame {depth:2,..ROOT_FRAME},
-                &mut slots,&mut stack,&mut points,parts,save_slot);
-            if parts==2 { assert!(vm.files["part0.o64"].starts_with(b"hit 128 0 1\n")); }
-            assert_eq!(vm.files[&format!("part{}.o64",parts-1)],b"hit 0 0 1\n");
-            assert_eq!(vm.files.len(),5*parts as usize + usize::from(result.is_ok()));
+                &mut slots,&mut stack,&mut points,parts,save_slot,&mut files);
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
+            if parts==2 { assert!(files["part0.o64"].starts_with(b"hit 128 0 1\n")); }
+            assert_eq!(files[&format!("part{}.o64",parts-1)],b"hit 0 0 1\n");
+            assert_eq!(files.len(),5*parts as usize + usize::from(result.is_ok()));
             assert!(vm.bytes(slots[14].value).unwrap().is_empty());
-            (points,result,vm.files)
+            (points,result,files)
         };
         let original = |fuel,parts| run(fuel,parts,&fs,COMPILER.as_bytes(),7);
         let (points,result,one) = original(TICK_LIMIT,1);
@@ -9806,7 +9888,7 @@ mod call_regressions {
             slots[2] = vm.allocate(b"source").unwrap();
             let later = vm.allocate(b"unread").unwrap();
             vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:0},&mut Vec::new()).unwrap();
-            assert_eq!(vm.files["program.rs"],saved);
+            assert_eq!(vm.files.rust.as_deref().unwrap(),saved);
             assert_eq!(vm.bytes(slots[0].value).unwrap(),prefix);
             assert_eq!(vm.bytes(slots[1].value).unwrap(),b".rs");
             assert_eq!(vm.bytes(slots[2].value).unwrap(),data);
@@ -9853,7 +9935,7 @@ mod call_regressions {
             assert!(err.ends_with("unexpected self output name"),"{err}");
             assert_eq!(vm.bytes(name).unwrap(),if protect { b"part0.o64" } else { b"xart0.o64" });
             assert_eq!(vm.bytes(src.value).unwrap(),b"hit 0 0 1\n");
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         }
     }
 
@@ -9872,7 +9954,7 @@ mod call_regressions {
             let src = vm.allocate(data).unwrap();
             let next = vm.allocate(b"hit 129 0 1\n").unwrap();
             let name = vm.heap.buffers().len();
-            if stop == 10 { vm.files.insert("program.rs".into(),b"prior".to_vec()); }
+            if stop == 10 { vm.files.rust = Some(b"prior".to_vec()); }
             let range = match stop {
                 4 => (name as u64,name+1),
                 13 => (src.value,name),
@@ -9891,7 +9973,7 @@ mod call_regressions {
                 assert_eq!(stack,[literal(99),literal(0)]);
             }
             assert_eq!(vm.bytes(name as u64).unwrap(),if stop == 4 { b"".as_slice() } else { b"program.rs" });
-            assert_eq!(vm.files.get("program.rs").map(Vec::as_slice),match stop {
+            assert_eq!(vm.files.rust.as_deref(),match stop {
                 4 => None, 10 => Some(b"prior".as_slice()), _ => Some(data.as_slice()),
             });
             assert_eq!(vm.bytes(src.value).unwrap(),if stop == 16 { b"".as_slice() } else { data });
@@ -9933,7 +10015,7 @@ mod call_regressions {
                 vm.stats.fields = guard.then_some((src.value+1,end));
                 stack.extend([prefix,ext,src]);
                 let result = vm.call(main,publish,ROOT_FRAME,&mut stack,|e| e);
-                assert_eq!(vm.files["program.rs"],b"hit 256 0 1\n");
+                assert_eq!(vm.files.rust.as_deref().unwrap(),b"hit 256 0 1\n");
                 assert!(vm.bytes(src.value).unwrap().is_empty());
                 if guard && !tail.is_empty() {
                     let error = result.unwrap_err();
@@ -10098,7 +10180,7 @@ mod call_regressions {
         slots[2] = vm.allocate(&[]).unwrap();
         let error = vm.function(id,&mut slots,
             ReplayFrame { pc: 0, depth: 2, base: 0 }, &mut stack).unwrap_err();
-        assert!(vm.files.is_empty());
+        assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         (vm, slots, error)
     }
 
@@ -11078,7 +11160,7 @@ mod call_regressions {
             assert_eq!(failure, message);
             assert_eq!(root.stack, expected);
             assert_eq!((vm.stats.ticks, vm.fuel), (budget - 3, 0));
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             let steps = &vm.stats.selector.as_ref().unwrap().steps;
             let last = steps.last().unwrap();
             assert_eq!((last.id, last.frame), (0, frame));

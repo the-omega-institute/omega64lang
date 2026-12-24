@@ -157,6 +157,9 @@ fn control_precedes_stack_fault_and_elides_unchosen_edges() {
 fn replay_requires_self_outputs_and_zero_return() {
     for (input, expected) in [
         (SELF, "replay -> program.rs"),
+        (b"fn main | : `program.nodes` 1 save 0 ;", "replay did not save program.rs"),
+        (b"fn main | : `program.rs` buf save 0 ;",
+            "replay -> program.rs: line 1, byte 0: expected EOF, got 0x2f"),
         (b"fn main | : 7 ;".as_slice(), "main returned 7"),
         (
             b"fn main | : 0 ;".as_slice(),
@@ -568,8 +571,8 @@ fn main | index data copy :
 "#;
     let functions = source::parse(input).unwrap();
     let result = replay(&functions, input, 500_000_000).unwrap();
-    assert_eq!(result.files["program.rs"], b"AaCAB5");
-    assert_eq!(result.files["program.nodes"], input);
+    assert_eq!(result.files.rust.as_deref(), Some(b"AaCAB5".as_slice()));
+    assert_eq!(result.files.nodes.as_deref(), Some(input.as_slice()));
     assert!(result.k5.rows > 20);
     assert!(result.k5.edges > 10);
     assert_eq!(result.k5.raw_invalid, 1);
