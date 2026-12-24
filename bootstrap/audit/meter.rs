@@ -5,7 +5,7 @@ use omega64lang_core::business_bounds::{
     MACHINE_FUEL_BOUND, ordinary_front_line_visits,
 };
 use omega64lang_core::front_guard::{
-    check_clock_row, check_operand_graph, check_preset_111, clock_selector_cost, may_reach_111,
+    clock_row_rest, check_operand_graph, check_preset_111, clock_selector_cost, may_reach_111,
     CLOCK_COVERED_FUEL, CLOCK_DISPATCH_FUEL,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -2207,14 +2207,12 @@ fn ordinary_meter(meter: &Meter<'_>) -> (u64, u64, u64) {
         kind => instruction_ticks(kind, &calls),
     }).sum::<u64>();
     assert_eq!(dispatch_ticks, CLOCK_DISPATCH_FUEL);
-    let rest = row_outside_boards.checked_add(before)
-        .and_then(|ticks| ticks.checked_add(after))
-        .expect("clock row rest price overflow");
+    let rest = clock_row_rest(before, after, row_outside_boards)
+        .expect("checked clock row exceeds FUEL_PER_ROW");
     // The child bound already includes its argument pops on entry.
     let clock_row = u128::from(rest) + u128::from(dispatch_ticks) + u128::from(calls[&clock]);
     let covered_row = u128::from(rest) + u128::from(CLOCK_DISPATCH_FUEL) + u128::from(CLOCK_COVERED_FUEL);
     println!("non-clock row {non_clock}, clock row {clock_row}, rest {rest}, covered row {covered_row}, selector spans {before}/{after}");
-    assert!(check_clock_row(rest), "checked clock row exceeds FUEL_PER_ROW");
     assert!(non_clock <= FUEL_PER_ROW);
     assert!(per_row <= FUEL_PER_ROW);
     println!("source byte {per_byte}, physical line {per_line}, row {per_row}, fixed {fixed}");
@@ -2363,6 +2361,36 @@ fn clock_row_with_added_work(work: &str) -> String {
 }
 
 #[test]
+fn clock_entry_checks_the_two_priced_spans_before_the_seed() {
+    // 29,240 - 23,933 - 15 - 551 - 415 leaves 4,326 ticks before
+    // allocating any work outside the selector. A push/drop costs three.
+    let exact = clock_row_with_added_work(&"0 drop ".repeat(1442));
+    let over = clock_row_with_added_work(&format!("{}x >x x >x ", "0 drop ".repeat(1441)));
+    for (input, tail) in [(&exact, 415 + 4326), (&over, 415 + 4327)] {
+        let meter = Meter::parse(input);
+        let parent = meter.indices["sel_column_proofs"];
+        let clock = meter.indices["clock_board"];
+        let span = super::clock_call(&meter.functions, parent, clock).unwrap();
+        assert_eq!(clock_selector_spans(&meter, &compiler_calls(&meter), span), Some((551, tail)));
+    }
+    assert_eq!(super::check_compiler_entry(exact.as_bytes()), Ok(()));
+    assert_eq!(super::check_compiler_entry(over.as_bytes()).unwrap_err(),
+        "compiler source: tick selector exceeds row budget");
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()), Ok(()));
+}
+
+#[test]
+fn clock_row_includes_outside_work_without_wrapping() {
+    assert_eq!(clock_row_rest(551, 415, 4186), Some(5152));
+    assert_eq!(clock_row_rest(551, 415 + 140, 4186), Some(5292));
+    assert_eq!(clock_row_rest(551, 415 + 141, 0), Some(1107));
+    assert_eq!(clock_row_rest(551, 415 + 141, 4186), None);
+    assert_eq!(clock_row_rest(u64::MAX, 1, 0), None);
+    assert_eq!(clock_row_rest(1, u64::MAX, 0), None);
+    assert_eq!(clock_row_rest(551, 415, u64::MAX), None);
+}
+
+#[test]
 #[should_panic(expected = "clock selector spans must have valid per-call prices")]
 fn clock_row_rejects_an_unpriced_scan_in_the_shared_tail() {
     let changed = clock_row_with_added_work("nodes 0 line_end drop ");
@@ -2425,6 +2453,8 @@ fn clock_row_accepts_the_exact_row_limit_with_added_work() {
 #[should_panic(expected = "checked clock row exceeds FUEL_PER_ROW")]
 fn clock_row_rejects_one_tick_over_the_row_limit_with_added_work() {
     let changed = clock_row_with_added_work(&"0 drop ".repeat(47));
+    // Preflight has no outside quote. Only the full meter can reject this row.
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()), Ok(()));
     ordinary_meter(&Meter::parse(&changed));
 }
 
