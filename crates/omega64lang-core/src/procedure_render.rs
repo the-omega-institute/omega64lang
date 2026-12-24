@@ -471,7 +471,9 @@ use crate::front_guard::{DrivePath, RowFrame, RowPoint, Stopped, drive_delivered
 #[cfg(verus_keep_ghost)]
 use crate::control::{LocalFault, local_slot_ok, physical_local, values};
 #[cfg(verus_keep_ghost)]
-use crate::procedure::{DataFault, Operation};
+use crate::procedure::{self, DataFault, Operation, PRIMITIVES, ReplayState};
+#[cfg(verus_keep_ghost)]
+use crate::scalar_closure::ReplaySegment;
 use crate::procedure::{ReplayStart, StartFault};
 use crate::front_guard::{DriveFault, ReplayObserver};
 use crate::scalar_closure::Seal;
@@ -867,6 +869,257 @@ proof fn entry_stop_proof(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     }
 }
 
+/// A failed output push can spend a tick without publishing a word.
+/// A fuel refusal, unlike a full stack, does not pay for the push.
+pub open spec fn output_charged(op: Operation) -> bool {
+    match op {
+        Operation::Buffer(r) => r == Err(DataFault::Output(crate::control::Fault::Stack)),
+        Operation::Numeric(r) => r.0 == Err(DataFault::Output(crate::control::Fault::Stack)),
+        Operation::Raw(r) => r.0 == Err(DataFault::Output(crate::control::Fault::Stack)),
+        Operation::Intrinsic(r) => r == Err(DataFault::Output(crate::control::Fault::Stack)),
+        _ => false,
+    }
+}
+
+pub open spec fn paid_suffix(a: crate::procedure::ReplayState, end: Stopped,
+    dispatch: bool, output: bool) -> bool {
+    let removed = a.stack.len() - end.stack.len();
+    &&& a.frame.base <= end.stack.len() <= a.stack.len()
+    &&& end.stack == a.stack.take(end.stack.len() as int)
+    &&& end.fuel + removed + (if dispatch && a.fuel > 0 { 1int } else { 0int })
+        + (if output { 1int } else { 0int }) == a.fuel
+}
+
+/// A guarded right operand may reject before the left pop. Use the
+/// interpreter's actual status instead of assuming that every pop ran.
+#[verifier::spinoff_prover]
+proof fn stopped_args<E>(a: crate::procedure::ReplayState, end: Stopped,
+    i: usize, take: usize, buffers: usize, result: Result<(), DataFault<E>>)
+    requires
+        take <= 4, matches!(i, 17 | 20 | 24) ==> take == 2,
+        a.frame.base + take <= a.stack.len(),
+        ({
+            let status = crate::procedure::argument_status::<E>(i, take, buffers,
+                a.frame.base, a.stack, a.fuel);
+            &&& status.0.is_err() ==> result == status.0
+            &&& end.stack == a.stack.take(a.stack.len() - status.1)
+            &&& end.fuel + status.2 == a.fuel
+        }),
+    ensures paid_suffix(a, end, true, false),
+        crate::procedure::argument_status::<E>(i, take, buffers, a.frame.base,
+            a.stack, a.fuel).0.is_err() ==> result != Err(DataFault::Output(crate::control::Fault::Stack)),
+{
+    let status = crate::procedure::argument_status::<E>(i, take, buffers,
+        a.frame.base, a.stack, a.fuel);
+    assert(status.1 <= take);
+    assert(end.stack.len() + status.1 == a.stack.len());
+}
+
+#[verifier::spinoff_prover]
+proof fn stopped_before_host<E>(a: crate::procedure::ReplayState, end: Stopped,
+    i: usize, buffers: usize, result: Result<(), DataFault<E>>)
+    requires i < crate::procedure::PRIMITIVES@.len(),
+        crate::procedure::PRIMITIVES@[i as int].1 <= 4,
+        matches!(i, 17 | 20 | 24) ==> crate::procedure::PRIMITIVES@[i as int].1 == 2,
+        a.frame.base + crate::procedure::PRIMITIVES@[i as int].1 <= a.stack.len(),
+        crate::procedure::rejected(Kind::Op(i), crate::procedure::PRIMITIVES@,
+            buffers, a.frame.base, a.stack, a.fuel, result, end.stack, end.fuel),
+    ensures paid_suffix(a, end, true, false),
+        result != Err(DataFault::Output(crate::control::Fault::Stack)),
+{
+    stopped_args(a, end, i, crate::procedure::PRIMITIVES@[i as int].1, buffers, result);
+}
+
+/// For operations that produce a row, an output refusal is strictly
+/// later than argument collection and the production of its receipt.
+pub open spec fn event_stop<E, R>(fuel: usize, charge: int, end: Stopped,
+    seg: &ReplaySegment, result: Result<(), DataFault<E>>, receipt: Option<R>) -> bool {
+    &&& fuel < charge ==> end.segment == *seg && receipt.is_none()
+        && result == Err(DataFault::Take(crate::control::Fault::Fuel))
+    &&& result == Err(DataFault::Output(crate::control::Fault::Fuel)) ==>
+        fuel == charge && end.fuel == 0 && receipt.is_some()
+    &&& result == Err(DataFault::Output(crate::control::Fault::Stack)) ==>
+        fuel > charge && receipt.is_some()
+}
+
+#[verifier::spinoff_prover]
+proof fn stopped_numeric(a: ReplayState, end: Stopped, seg: &ReplaySegment,
+    i: usize, r: procedure::NumericStatus)
+    requires i <= 11, a.frame.base + 2 <= a.stack.len(), r.0.is_err(),
+        procedure::numeric_instruction(i, seg, &end.segment, a.frame.base, a.stack, end.stack,
+            a.fuel, end.fuel, r),
+    ensures paid_suffix(a, end, true, output_charged(Operation::Numeric(r))),
+        event_stop(a.fuel, 3, end, seg, r.0, r.1),
+{
+    crate::audit_rules::numeric_row(i);
+    if procedure::can_invoke(Kind::Op(i), PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel) {
+        let receipt = choose |x: crate::scalar_closure::expansion::Receipt|
+            #[trigger] procedure::numeric_completion(i, seg, &end.segment, a.stack,
+                end.stack, a.fuel, end.fuel, x, r);
+        assert(end.stack == a.stack.take(a.stack.len()-2));
+    } else {
+        stopped_before_host(a, end, i, 0, r.0);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn stopped_raw(a: ReplayState, end: Stopped, seg: &ReplaySegment,
+    i: usize, r: procedure::RawStatus)
+    requires matches!(i, 25 | 26), a.frame.base + 4 <= a.stack.len(), r.0.is_err(),
+        procedure::raw_instruction(Kind::Op(i), seg, &end.segment, a.frame.base,
+            a.stack, end.stack, a.fuel, end.fuel, r),
+    ensures paid_suffix(a, end, true, output_charged(Operation::Raw(r))),
+        event_stop(a.fuel, 5, end, seg, r.0, r.1),
+{
+    crate::audit_rules::raw_rows();
+    let kind = Kind::Op(i);
+    if procedure::can_invoke(kind, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel) {
+        let receipt = choose |x| #[trigger] procedure::raw_completion(kind, seg, &end.segment,
+            a.stack, end.stack, a.fuel, end.fuel, x, r);
+        assert(end.stack == a.stack.take(a.stack.len()-4));
+    } else {
+        stopped_before_host(a, end, i, 0, r.0);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn stopped_buffer(a: ReplayState, end: Stopped, kind: Kind, bytes: Seq<u8>,
+    h: &crate::buffer_rules::ReplayHeap, r: Result<(), DataFault<procedure::BufferFault>>)
+    requires procedure::buffer_kind(kind), r.is_err(),
+        a.frame.base + procedure::data_cost(kind, PRIMITIVES@).unwrap().0 <= a.stack.len(),
+        procedure::buffer_transition(kind, bytes, h, &end.heap, a.frame.base, a.stack, end.stack,
+            a.fuel, end.fuel, r),
+    ensures paid_suffix(a, end, kind is Op, output_charged(Operation::Buffer(r))),
+        !procedure::can_invoke(kind, PRIMITIVES@, h.words().len() as usize,
+            a.frame.base, a.stack, a.fuel) ==> end.heap == *h,
+{
+    procedure::buffer_arity(kind);
+    let count = h.words().len() as usize;
+    let cost = procedure::data_cost(kind, PRIMITIVES@).unwrap();
+    if procedure::can_invoke(kind, PRIMITIVES@, count, a.frame.base, a.stack, a.fuel) {
+        let result = choose |x: procedure::BufferResult| #[trigger]
+            procedure::buffer_completion(kind, bytes, h, &end.heap, a.stack, end.stack,
+                a.fuel, end.fuel, x, r);
+        assert(end.stack == a.stack.take(a.stack.len()-cost.0));
+        assert(cost.2 - cost.1 == cost.0 + (if kind is Op { 1int } else { 0int }));
+    } else if let Kind::Op(i) = kind {
+        crate::audit_rules::buffer_rows();
+        stopped_before_host(a, end, i, count, r);
+    }
+}
+
+/// No rejected primitive publishes a result or a file. A heap allocation
+/// or a recorded event may already exist when the output tick is refused.
+pub open spec fn primitive_stop(k: Kind, q: RowPoint, seg: &ReplaySegment,
+    end: Stopped, op: Operation) -> bool {
+    let a = q.active.vm;
+    let h = q.heaps.last();
+    &&& !op.completed()
+    &&& end.files == q.files
+    &&& paid_suffix(a, end, k is Op, output_charged(op))
+    &&& (!procedure::buffer_kind(k) || !procedure::can_invoke(k, PRIMITIVES@,
+        h.words().len() as usize, a.frame.base, a.stack, a.fuel)) ==> end.heap == h
+    &&& match op {
+        Operation::Numeric(r) => event_stop(a.fuel, 3, end, seg, r.0, r.1),
+        Operation::Raw(r) => event_stop(a.fuel, 5, end, seg, r.0, r.1),
+        _ => end.segment == *seg,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn stopped_data(k: Kind, q: RowPoint, bytes: Seq<u8>, seg: &ReplaySegment,
+    end: Stopped, op: Operation)
+    requires
+        matches!(k, Kind::Op(_) | Kind::Text { .. }), q.heaps.len() > 0,
+        !op.completed(),
+        procedure::data_cost(k, PRIMITIVES@).is_some(),
+        q.active.vm.frame.base + procedure::data_cost(k, PRIMITIVES@).unwrap().0
+            <= q.active.vm.stack.len(),
+        procedure::operation_result(k, procedure::REPLAY_MODE, bytes, q.active.vm.frame.base,
+            &q.heaps.last(), &end.heap, seg, &end.segment, q.files, end.files,
+            q.active.vm.stack, end.stack, q.active.slots, q.active.slots,
+            q.active.vm.fuel, end.fuel, op),
+    ensures primitive_stop(k, q, seg, end, op),
+{
+    let a = q.active.vm;
+    let h = q.heaps.last();
+    match op {
+        Operation::Buffer(r) => {
+            stopped_buffer(a, end, k, bytes, &h, r);
+        },
+        Operation::Numeric(r) => if let Kind::Op(i) = k {
+            crate::audit_rules::numeric_row(i);
+            stopped_numeric(a, end, seg, i, r);
+        },
+        Operation::Raw(r) => if let Kind::Op(i) = k {
+            crate::audit_rules::raw_rows();
+            stopped_raw(a, end, seg, i, r);
+        },
+        Operation::Save(r) => {
+            crate::audit_rules::save_row();
+            assert(end.files == q.files);
+            stopped_args(a, end, 24, 2, h.words().len() as usize, r);
+        },
+        Operation::Fail(e) => {
+            crate::audit_rules::fail_row();
+            stopped_args(a, end, 23, 1, 0, Err(e));
+        },
+        Operation::Intrinsic(r) => {
+            crate::audit_rules::drop_row();
+            crate::audit_rules::mode_row();
+            if k == Kind::Op(22) {
+                stopped_args(a, end, 22, 1, 0, r);
+                assert(!output_charged(op));
+            } else {
+                assert(k == Kind::Op(27));
+                assert_seqs_equal!(end.stack, a.stack);
+                assert_seqs_equal!(end.stack, a.stack.take(end.stack.len() as int));
+                assert(end.fuel + (if a.fuel > 0 { 1int } else { 0int })
+                    + (if output_charged(op) { 1int } else { 0int }) == a.fuel);
+            }
+        },
+    }
+    assert(end.files == q.files);
+    assert(paid_suffix(a, end, k is Op, output_charged(op)));
+}
+
+/// An unpaid If/Loop leaves the stack and active segment intact. A seal
+/// failure consumes the condition before the interpreter can move the PC.
+pub open spec fn branch_stop(k: Kind, a: ReplayState, seg: &ReplaySegment, end: Stopped,
+    result: Result<crate::control::ReplayProgress<crate::control::ReplayWord>,
+        crate::scalar_closure::SealFault>) -> bool {
+    &&& matches!(k, Kind::If(_) | Kind::Loop)
+    &&& if a.fuel == 0 {
+        &&& end.stack == a.stack && end.fuel == 0 && end.segment == *seg
+        &&& result == Ok(crate::control::ReplayProgress::Fuel)
+    } else {
+        &&& k is If && a.frame.base < a.stack.len() && end.stack == a.stack.drop_last()
+        &&& end.fuel + 1 == a.fuel
+        &&& match result {
+            Err(e) => crate::scalar_closure::expansion::transition(seg, &end.segment,
+                crate::scalar_closure::expansion::Expansion::Condition(a.stack.last()), Err(e)),
+            _ => false,
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn stopped_branch(k: Kind, a: ReplayState, seg: &ReplaySegment, end: Stopped, len: usize,
+    result: Result<crate::control::ReplayProgress<crate::control::ReplayWord>,
+        crate::scalar_closure::SealFault>)
+    requires matches!(k, Kind::If(_) | Kind::Loop),
+        result.is_err() || result == Ok(crate::control::ReplayProgress::Fuel),
+        procedure::recorded_dispatch(a.stack, a.frame, len, a.fuel, k, end.stack,
+            a.frame, end.fuel, seg, &end.segment, (result, None)),
+    ensures branch_stop(k, a, seg, end, result),
+{
+    if a.fuel > 0 {
+        assert(k is If);
+        assert(a.frame.base < a.stack.len());
+        assert(result.is_err());
+    }
+}
+
 /// Physical values for non-buffer primitives in bootstrap mode. Index 23
 /// always fails, so it cannot occur on a successful edge.
 pub open spec fn word_action(fs: Seq<Function>, q: RowPoint, r: RowPoint) -> bool {
@@ -1089,6 +1342,82 @@ pub proof fn project(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Dri
     }
 }
 
+/// Every rejection inside a frame refers to the last fetched, visible
+/// instruction of this exact trace. Root completion is handled separately
+/// by drive_failed because there is no failing instruction in that case.
+pub open spec fn instruction_stop(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, end: Stopped, fault: DriveFault) -> bool {
+    let q = path.v.last();
+    let a = q.active.vm;
+    let k = q.active.kind(fs);
+    let pos = fs[q.active.id as int].code@[a.frame.pc as int].pos;
+    let seg = path.seg.last();
+    &&& path.v.len() > 0 && visit(fs, bytes, files, path, path.v.len()-1)
+    &&& end.files == q.files
+    &&& local_stop(fs, path, end, fault)
+    &&& entry_stop(fs, bytes, files, path, end, fault)
+    &&& match fault {
+        DriveFault::Data(id, at, op) => {
+            &&& id == q.active.id && at == pos
+            &&& if k is Local {
+                paid_suffix(a, end, false, false)
+            } else {
+                &&& matches!(k, Kind::Op(_) | Kind::Text { .. })
+                &&& primitive_stop(k, q, &seg, end, op)
+            }
+        },
+        DriveFault::Control(id, at, kind, _, result) => {
+            &&& id == q.active.id && at == pos && kind == k
+            &&& end.heap == q.heaps.last()
+            &&& branch_stop(k, a, &seg, end, result)
+            &&& paid_suffix(a, end, false, false)
+        },
+        DriveFault::Enter(id, at, Some(_)) => {
+            &&& id == q.active.id && at == pos && k is Call
+            &&& paid_suffix(a, end, false, false)
+        },
+        _ => false,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn stopped_instruction(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, end: Stopped, fault: DriveFault)
+    requires indexed(fs, bytes, files), path.failed(fs, bytes, end, fault),
+        projected(fs, bytes, files, path),
+    ensures instruction_stop(fs, bytes, files, path, end, fault),
+{
+    let q = path.v.last();
+    let a = q.active.vm;
+    let id = q.active.id;
+    let code = fs[id as int].code@;
+    let pc = a.frame.pc as int;
+    let k = q.active.kind(fs);
+    assert(path.v.len() > 0);
+    assert(visit(fs, bytes, files, path, path.v.len()-1));
+    assert(procedure::valid_function(fs, PRIMITIVES@, id as int));
+    assert(procedure::valid_row(fs, PRIMITIVES@, id as int, pc));
+    prove_local_stop(fs, bytes, path, end, fault);
+    entry_stop_proof(fs, bytes, files, path, end, fault);
+    match fault {
+        DriveFault::Data(_, _, op) => {
+            if k is Local {
+                assert_seqs_equal!(end.stack, a.stack.take(end.stack.len() as int));
+            } else {
+                stopped_data(k, q, bytes, &path.seg.last(), end, op);
+            }
+        },
+        DriveFault::Control(_, _, _, _, result) => {
+            stopped_branch(k, a, &path.seg.last(), end, code.len() as usize, result);
+            assert_seqs_equal!(end.stack, a.stack.take(end.stack.len() as int));
+        },
+        DriveFault::Enter(_, _, Some(_)) => {
+            assert_seqs_equal!(end.stack, a.stack.take(end.stack.len() as int));
+        },
+        _ => { assert(false); },
+    }
+}
+
 pub open spec fn audited(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
     nodes: Seq<u8>, budget: usize, root: ReplayStart, seal: Option<Seal>) -> bool {
     let files = Output { rust: rust.skip(split as int), nodes };
@@ -1141,7 +1470,7 @@ pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, spli
             &&& forall |path: DrivePath| #[trigger] record_run(fs, bytes, path.v, path.seg)
                 ==> projected(fs, bytes, files, path)
             &&& forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs, bytes, end, fault)
-                ==> local_stop(fs, path, end, fault) && entry_stop(fs, bytes, files, path, end, fault)
+                ==> instruction_stop(fs, bytes, files, path, end, fault)
         },
         AuditError::Files(saved) => {
             &&& bound
@@ -1191,9 +1520,8 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
                 }
                 assert(crate::front_guard::drive_failed(&start, &root, fs@, bytes@, budget, e));
                 assert forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs@, bytes@, end, e)
-                    implies local_stop(fs@, path, end, e) && entry_stop(fs@, bytes@, files, path, end, e) by {
-                    prove_local_stop(fs@, bytes@, path, end, e);
-                    entry_stop_proof(fs@, bytes@, files, path, end, e);
+                    implies instruction_stop(fs@, bytes@, files, path, end, e) by {
+                    stopped_instruction(fs@, bytes@, files, path, end, e);
                 }
             }
             return Err(AuditError::Drive(e, root.heap, root.segment.ordinal()));
