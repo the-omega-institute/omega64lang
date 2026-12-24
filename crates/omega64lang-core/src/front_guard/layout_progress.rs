@@ -256,39 +256,58 @@ proof fn view_ends(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, a: u6
     q
 }
 
+/// Compare a slot with a literal or with another slot.
+proof fn compared(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, a: u64, b: u64) -> (q: Plain)
+    requires layout_code(fs, bytes, w), p.id == w.layout, p.l.len() == 7,
+        p.pc == 60 && a == p.l[5] && b == 8 || p.pc == 64 && a == p.l[4] && b == p.l[5],
+    ensures p.leads(fs, bytes, Turn::Go(q)), q == (Plain { pc: (p.pc + 3) as usize,
+        x: Words::Put(bit(a == b), Box::new(p.x)), paid: p.paid + 6, ..p }),
+{
+    let q = Plain { pc: (p.pc + 3) as usize, x: Words::Put(bit(a == b), Box::new(p.x)), paid: p.paid + 6, ..p };
+    assert(p.run(fs, bytes, 3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 4); }
+    q
+}
+
+/// The conjunction of both tests and its branch.
+proof fn pair_joined(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, d: Plain, a: bool, b: bool) -> (q: Plain)
+    requires layout_code(fs, bytes, w), d.id == w.layout, d.pc == 68, d.l.len() == 7,
+        d.x == Words::Put(bit(b), Box::new(Words::Put(bit(a), Box::new(Words::Empty)))),
+    ensures d.leads(fs, bytes, Turn::Go(q)),
+        q == (Plain { pc: if a && b { 70 } else { 76 }, x: Words::Empty, paid: d.paid + 5, ..d }),
+{
+    bits(a, b);
+    let g = Plain { pc: if a && b { 70 } else { 75 }, x: Words::Empty, paid: d.paid + 5, ..d };
+    assert(d.run(fs, bytes, 2) == Turn::Go(g)) by { reveal_with_fuel(Plain::run, 3); }
+    if a && b { return g; }
+    let q = Plain { pc: 76, ..g };
+    one_step(fs, bytes, g, q);
+    d.follow(fs, bytes, g, Turn::Go(q));
+    q
+}
+
 /// Both operands of a join have a view, and the views differ.
 proof fn pair_test(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
     requires helper_code(fs, bytes, w), layout_code(fs, bytes, w), seeing(p, w, 60),
     ensures p.leads(fs, bytes, Turn::Go(q)),
         q == went(p, if p.l[5] != 8 && p.l[4] != p.l[5] { 70 } else { 76 }, 31),
 {
+    hide(Plain::turn);
+    hide(Plain::run);
     hide(numeric);
     let e = Words::Empty;
     let x = p.l[4];
     let y = p.l[5];
-    assert(numeric(10, y, 8) == Some(bit(y == 8)) && numeric(10, x, y) == Some(bit(x == y))) by {
-        reveal(numeric);
-    }
-    let a = Plain { pc: 63, x: Words::Put(bit(y == 8), Box::new(e)), paid: p.paid + 6, ..p };
-    assert(p.run(fs, bytes, 3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 4); }
+    let a = compared(fs, bytes, w, p, y, 8);
     neg_call(fs, bytes, w, a, e, bit(y == 8));
     let b = gave(a, bit(y != 8), e, a.paid + 7);
     p.follow(fs, bytes, a, Turn::Go(b));
-    let c = Plain { pc: 67, x: Words::Put(bit(x == y), Box::new(b.x)), paid: b.paid + 6, ..b };
-    assert(b.run(fs, bytes, 3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 4); }
+    let c = compared(fs, bytes, w, b, x, y);
     p.follow(fs, bytes, b, Turn::Go(c));
     neg_call(fs, bytes, w, c, b.x, bit(x == y));
     let d = gave(c, bit(x != y), b.x, c.paid + 7);
     p.follow(fs, bytes, c, Turn::Go(d));
-    bits(y != 8, x != y);
-    let bad = y != 8 && x != y;
-    let g = went(p, if bad { 70 } else { 75 }, 31);
-    assert(d.run(fs, bytes, 2) == Turn::Go(g)) by { reveal_with_fuel(Plain::run, 3); }
-    p.follow(fs, bytes, d, Turn::Go(g));
-    if bad { return g; }
-    let q = went(p, 76, 31);
-    assert(g.run(fs, bytes, 1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 2); }
-    p.follow(fs, bytes, g, Turn::Go(q));
+    let q = pair_joined(fs, bytes, w, d, y != 8, x != y);
+    p.follow(fs, bytes, d, Turn::Go(q));
     q
 }
 
