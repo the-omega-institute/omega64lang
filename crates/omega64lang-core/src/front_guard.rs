@@ -4719,6 +4719,113 @@ impl RowTrace {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+use crate::scalar_closure::ReplaySegment;
+use crate::scalar_closure::expansion::{self, Expansion};
+
+/// Each new arithmetic word comes from the last emitted row. A valid
+/// test and an invalid explicit row instead return untagged literals.
+pub open spec fn recorded_value(kind: Kind, pre: Seq<ReplayWord>, word: ReplayWord,
+    seg: &ReplaySegment) -> bool {
+    let n = pre.len();
+    match kind {
+        Kind::Op(i) if i <= 11 => {
+            &&& n >= 2 && seg.nodes().len() > 0
+            &&& crate::audit_rules::word_result(i, pre[n-2].value, pre[n-1].value, word.value)
+            &&& word == expansion::tagged(seg.number(), seg.nodes().len()-1, word.value)
+        },
+        Kind::Op(25 | 26) => {
+            let op = pre[n-4].value;
+            let x = pre[n-3].value;
+            let y = pre[n-2].value;
+            let z = pre[n-1].value;
+            &&& n >= 4
+            &&& if !crate::business_graph::row_domain(op, x, y, z) {
+                word == ReplayWord { value: 0, origin: None }
+            } else if kind == Kind::Op(26) {
+                word == ReplayWord { value: 1, origin: None }
+            } else {
+                &&& seg.nodes().len() > 0
+                &&& crate::business_graph::replay_accepts(op, x, y, z, word.value)
+                &&& word == expansion::tagged(seg.number(), seg.nodes().len()-1, word.value)
+            }
+        },
+        _ => false,
+    }
+}
+
+/// The successful status uses the same before/after segments, stack and
+/// fuel as the interpreter. No arithmetic answer or stack shape is supplied.
+pub open spec fn record_result(k: Kind, a: ReplayState, b: ReplayState,
+    s: &ReplaySegment, t: &ReplaySegment) -> bool {
+    match k {
+        Kind::Op(i) if i <= 11 =>
+            exists |out: crate::procedure::NumericStatus|
+                #[trigger] crate::procedure::numeric_instruction(i, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok(),
+        Kind::Op(25 | 26) =>
+            exists |out: crate::procedure::RawStatus|
+                #[trigger] crate::procedure::raw_instruction(k, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok(),
+        _ => false,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn record_output(k: Kind, a: ReplayState, b: ReplayState, s: &ReplaySegment, t: &ReplaySegment)
+    requires s.shaped(), t.shaped(), record_result(k, a, b, s, t),
+    ensures
+        crate::procedure::data_effect(k, PRIMITIVES@, a.frame.base, a.stack, a.fuel, b.stack, b.fuel),
+        crate::procedure::result_stack(k, a.stack, b.stack),
+        recorded_value(k, a.stack, b.stack.last(), t),
+{
+    let n = a.stack.len();
+    match k {
+        Kind::Op(i) if i <= 11 => {
+            crate::audit_rules::numeric_row(i);
+            let out = choose |out: crate::procedure::NumericStatus|
+                #[trigger] crate::procedure::numeric_instruction(i, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok();
+            assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel));
+            let r = choose |r: expansion::Receipt| #[trigger] crate::procedure::numeric_completion(
+                i, s, t, a.stack, b.stack, a.fuel, b.fuel, r, out);
+            let w = r.unwrap().1.unwrap().0;
+            assert(b.stack == a.stack.take(n-2).push(w));
+            assert(b.stack.last() == w);
+            let e = crate::procedure::operands(i, a.stack);
+            assert(expansion::answer(e, w.value));
+            let start = choose |start: ReplaySegment|
+                #[trigger] expansion::ready(s, &start, expansion::cost(e), Ok(r.unwrap().0))
+                && start.shaped() && expansion::emitted(&start, t, e, r.unwrap().1.unwrap());
+            assert(t.nodes().len() >= 1);
+        },
+        Kind::Op(25 | 26) => {
+            crate::audit_rules::raw_rows();
+            let out = choose |out: crate::procedure::RawStatus|
+                #[trigger] crate::procedure::raw_instruction(k, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok();
+            assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel));
+            let r = choose |r| #[trigger] crate::procedure::raw_completion(
+                k, s, t, a.stack, b.stack, a.fuel, b.fuel, r, out);
+            let w = r.unwrap().0;
+            assert(b.stack == a.stack.take(n-4).push(w));
+            assert(b.stack.last() == w);
+            let op = a.stack[n-4].value;
+            let x = a.stack[n-3].value;
+            let y = a.stack[n-2].value;
+            let z = a.stack[n-1].value;
+            if crate::business_graph::row_domain(op, x, y, z) {
+                assert(r.unwrap().1 is Recorded);
+                assert(t.nodes().len() > 0);
+                if k == Kind::Op(25) {
+                    assert(w.value == t.goals().last().out);
+                    assert(crate::business_graph::replay_accepts(op, x, y, z, w.value));
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
 impl RowFrame {
     // Count argument transfer on entry. A child return and the restored
     // caller's dispatch run on the same stack and do not pay it again.
@@ -4771,6 +4878,9 @@ impl RowPoint {
             &&& match k {
                 Kind::Local(op) => post == crate::control::local_stack(op, pre, a.slots)
                     && b.slots == crate::control::local_slots(op, pre, a.slots),
+                Kind::Op(i) if i <= 11 => b.slots == a.slots
+                    && crate::audit_rules::word_result(i, pre[pre.len()-2].value,
+                        pre.last().value, post.last().value),
                 _ => b.slots == a.slots,
             }
         }
@@ -4845,15 +4955,97 @@ impl RowPoint {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+impl RowPoint {
+    /// For a recording instruction take the interpreter's own successful
+    /// operation result and its dispatch. Calls and returns transfer control
+    /// without writing rows. In particular a child shares its parent's segment.
+    pub open spec fn record_step(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint,
+        s: &ReplaySegment, t: &ReplaySegment) -> bool {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        match k {
+            Kind::Op(0..=11 | 25 | 26) => {
+                let r = self.dispatch_input(fs, next);
+                &&& self.callers == next.callers && a.id == b.id
+                &&& self.heaps == next.heaps && a.slots == b.slots
+                &&& record_result(k, a.vm, r, s, t)
+                &&& step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved))
+            },
+            Kind::If(_) => {
+                let e = Expansion::Condition(a.vm.stack.last());
+                &&& self.vm_step(fs, bytes, next)
+                &&& exists |r: expansion::Receipt| #[trigger] expansion::transition(s, t, e, r)
+                    && r.is_ok() && r.unwrap().1.is_some()
+            },
+            _ => *s == *t && self.vm_step(fs, bytes, next),
+        }
+    }
+
+    /// The returned value is tied to the new segment. For a branch, the
+    /// value emitted for the popped word agrees with the actual successor.
+    pub open spec fn record_answer(self, fs: Seq<Function>, next: RowPoint,
+        s: &ReplaySegment, t: &ReplaySegment) -> bool {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        match k {
+            Kind::Op(0..=11 | 25 | 26) => recorded_value(k, a.vm.stack, b.vm.stack.last(), t),
+            Kind::If(dst) => {
+                let taken = a.vm.stack.last().value != 0;
+                &&& a.vm.stack.len() > a.vm.frame.base
+                &&& b.vm.stack == a.vm.stack.drop_last()
+                &&& b.vm.frame.pc as int == if taken { a.vm.frame.pc + 1 } else { dst as int }
+                &&& t.goals().len() > 0
+                &&& t.goals().last().out == if taken { 1u64 } else { 0u64 }
+            },
+            _ => *s == *t,
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn record_move(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint,
+        s: &ReplaySegment, t: &ReplaySegment)
+        requires s.shaped(), t.shaped(), self.record_step(fs, bytes, next, s, t),
+        ensures self.vm_step(fs, bytes, next), self.record_answer(fs, next, s, t),
+    {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        match k {
+            Kind::Op(0..=11 | 25 | 26) => {
+                let r = self.dispatch_input(fs, next);
+                record_output(k, a.vm, r, s, t);
+                assert(self.data_done(fs, bytes, next, r));
+            },
+            Kind::If(_) => {
+                let e = Expansion::Condition(a.vm.stack.last());
+                let r = choose |r: expansion::Receipt| #[trigger] expansion::transition(s, t, e, r)
+                    && r.is_ok() && r.unwrap().1.is_some();
+                let start = choose |start: ReplaySegment|
+                    #[trigger] expansion::ready(s, &start, expansion::cost(e), Ok(r.unwrap().0))
+                    && start.shaped() && expansion::emitted(&start, t, e, r.unwrap().1.unwrap());
+                assert(t.goals().last().out == r.unwrap().1.unwrap().0.value);
+                assert(step_result::<()>(fs, a.id as int, a.vm, b.vm, Ok(ReplayProgress::Moved)));
+            },
+            _ => {},
+        }
+    }
+}
+
 /// Input to the projection is the host's sequence of instruction boundaries.
 /// The final attempted operation, and the root's return, are not edges.
-pub open spec fn vm_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>) -> bool {
+pub open spec fn vm_entry(fs: Seq<Function>, v: Seq<RowPoint>) -> bool {
     let a = v[0].active;
     &&& valid_program(fs, PRIMITIVES@)
     &&& forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX
     &&& v.len() > 0 && v[0].callers.len() == 0 && a.id < fs.len()
     &&& a.vm.frame.pc == 0 && a.vm.frame.base == a.vm.stack.len()
     &&& 1 <= a.vm.frame.depth <= 128
+}
+
+pub open spec fn vm_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>) -> bool {
+    &&& vm_entry(fs, v)
     &&& forall |i:int| 0 <= i < v.len()-1 ==> #[trigger] v[i].vm_step(fs, bytes, v[i+1])
 }
 
@@ -4886,6 +5078,8 @@ pub proof fn vm_project(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: 
         &&& b.frame.depth <= 128 && b.frame.base <= b.stack.len() <= b.frame.base + 128
         &&& b.fuel + vm_spent(fs, v, n) == v[0].active.vm.fuel
         &&& forall |i:int| 0 <= i < n ==> #[trigger] v[i].active.kind(fs) != Kind::Op(23)
+        &&& forall |i:int| 0 <= i < n && (#[trigger] v[i].active.kind(fs) == Kind::Op(3)
+                || v[i].active.kind(fs) == Kind::Op(4)) ==> v[i].active.vm.stack.last().value != 0
     }),
     decreases n,
 {
@@ -4897,6 +5091,10 @@ pub proof fn vm_project(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: 
         p.nested_progress(fs, bytes, i as nat);
         assert(v[i].vm_step(fs, bytes, v[n as int]));
         v[i].vm_edge(fs, bytes, v[n as int], v[0].active);
+        let k = v[i].active.kind(fs);
+        if k == Kind::Op(3) || k == Kind::Op(4) {
+            assert(v[i].active.vm.stack.last().value != 0);
+        }
         assert(v[i].active.kind(fs) != Kind::Op(23));
         assert forall |j:int| 0 <= j < n implies #[trigger] r.edge(fs, bytes, j) by {
             if j < i {
@@ -4926,6 +5124,37 @@ impl RowPoint {
                 a.vm.fuel, left, Err(e)),
         }
     }
+}
+
+/// The outer host provides consecutive instruction boundaries and segment
+/// snapshots. An error supplies no successful record_step; the last segment
+/// here is therefore the one *before* any failing attempt.
+#[verifier::spinoff_prover]
+pub proof fn record_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>)
+    requires vm_entry(fs, v), seg.len() == v.len(),
+        forall |i:int| 0 <= i < seg.len() ==> #[trigger] seg[i].shaped(),
+        forall |i:int| 0 <= i < v.len()-1 ==>
+            #[trigger] v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1]),
+    ensures vm_prefix(fs, bytes, v),
+        forall |i:int| 0 <= i < v.len()-1 ==>
+            #[trigger] v[i].record_answer(fs, v[i+1], &seg[i], &seg[i+1]),
+        ({
+            let n = (v.len()-1) as nat;
+            let r = vm_trace(fs, v, n);
+            &&& r.from_entry(fs, bytes)
+            &&& n <= r.edge_limit(fs)
+            &&& v.last().active.vm.fuel + vm_spent(fs, v, n) == v[0].active.vm.fuel
+        }),
+{
+    assert forall |i:int| #![trigger v[i].vm_step(fs, bytes, v[i+1])]
+        #![trigger v[i].record_answer(fs, v[i+1], &seg[i], &seg[i+1])]
+        0 <= i < v.len()-1 implies v[i].vm_step(fs, bytes, v[i+1])
+            && v[i].record_answer(fs, v[i+1], &seg[i], &seg[i+1]) by {
+        assert(v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1]));
+        v[i].record_move(fs, bytes, v[i+1], &seg[i], &seg[i+1]);
+    }
+    vm_project(fs, bytes, v, (v.len()-1) as nat);
 }
 
 /// A fail instruction has no heap argument and no successful successor.

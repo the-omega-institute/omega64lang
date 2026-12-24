@@ -10911,6 +10911,68 @@ mod call_regressions {
     }
 
     #[test]
+    fn recorded_numeric_prefix_commits_only_the_actual_result() {
+        for (op, zero_error, value) in [
+            ("div", "division by zero", 3),
+            ("rem", "remainder by zero", 1),
+        ] {
+            let result_word = [Word { value, origin: Some((0, 0)) }];
+            let left_operand = [literal(7)];
+            let fuel_error = Some("tick limit exceeded");
+            // The two literals cost two ticks. Arithmetic then charges one
+            // to start, one per operand, and one to publish the result.
+            for (lhs, rhs, budget, error, spent, words, rows) in [
+                (1, 0, 6, Some(zero_error), 5, &[][..], 0),
+                (7, 2, 4, fuel_error, 4, &left_operand[..], 0),
+                (7, 2, 5, fuel_error, 5, &[][..], 1),
+                (7, 2, 6, None, 6, &result_word[..], 1),
+            ] {
+                let src = format!("fn main | : {lhs} {rhs} {op} ;");
+                let functions = source::parse(src.as_bytes()).unwrap();
+                omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
+                let mut vm = traced_interpreter(&functions, budget);
+                vm.bytes = src.as_bytes();
+                let mut stack = Vec::new();
+                let status = vm.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut stack);
+                let context = format!("{src} with {budget} ticks");
+                assert_eq!(status.err(), error.map(|reason| format!("fn 0, source byte 16: {reason}")),
+                    "{context}: stack {stack:?}, {} spent, {} left", vm.stats.ticks, vm.fuel);
+                assert_eq!(stack, words, "{context}");
+
+                let steps = &vm.stats.selector.as_ref().unwrap().steps;
+                let attempts = if error.is_some() { 3 } else { 4 };
+                assert_eq!((steps.len(), vm.stats.instructions, vm.stats.ticks, vm.fuel),
+                    (attempts, attempts as u64, spent, budget - spent), "{context}");
+                for (pc, step) in steps.iter().enumerate() {
+                    assert_eq!((step.id, step.frame_start, step.frame),
+                        (0, 0, ReplayFrame { pc, ..ROOT_FRAME }), "{context}");
+                }
+                for (pc, step) in steps[..2].iter().enumerate() {
+                    let after = step.after.unwrap();
+                    assert_eq!((step.ticks, step.stack_len, after.next, after.ticks, after.end),
+                        (pc, pc, Some(pc + 1), pc + 1, pc + 1), "{context}");
+                }
+                let numeric = &steps[2];
+                assert_eq!((numeric.ticks, numeric.stack_len), (2, 2), "{context}");
+                if error.is_some() {
+                    assert!(numeric.after.is_none(), "{context}");
+                } else {
+                    let after = numeric.after.unwrap();
+                    assert_eq!((after.next, after.ticks, after.end), (Some(3), 6, 3), "{context}");
+                    let finish = &steps[3];
+                    let after = finish.after.unwrap();
+                    assert_eq!((finish.ticks, finish.stack_len, after.next, after.ticks, after.end),
+                        (6, 1, None, 6, 4), "{context}");
+                }
+
+                // With only the output tick missing, the K5 row still seals.
+                let k5 = vm.trace.finish().unwrap();
+                assert_eq!((k5.rows, k5.segments, k5.edges), (rows, rows as usize, 0), "{context}");
+            }
+        }
+    }
+
+    #[test]
     fn explicit_row_and_host_mode_have_exact_committed_charges() {
         let src = b"fn main | : 22 2 3 0 valid drop 22 2 3 0 eval mode drop ;";
         let functions = source::parse(src).unwrap();
