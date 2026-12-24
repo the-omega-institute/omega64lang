@@ -7850,6 +7850,7 @@ mod call_regressions {
     #[test]
     fn ordinary_launch_tracks_the_nested_name_table_return() {
         use omega64lang_core::business_input::NAMES;
+        use omega64lang_core::control::Local;
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let main = fs.len()-1;
         let names = front_id(&fs, "fn op_names ");
@@ -7924,6 +7925,57 @@ mod call_regressions {
                 let after = call.after.unwrap();
                 assert_eq!((after.end, after.next, after.ticks), (114, Some(21), 187));
                 assert_eq!(steps[114].frame, ReplayFrame { pc: 21, ..ROOT_FRAME });
+            }
+        }
+
+        // The first Finish inside parse returns the index, not the row table.
+        let (vm, stack) = pause(201, 124, parse, 3);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let first = &steps[123];
+        assert_eq!((first.id, first.frame.depth, first.frame.pc),
+            (front_id(&fs, "fn operation_index "), 4, 1));
+        assert_eq!(fs[first.id].code[1].kind, Kind::Finish);
+        assert_eq!((first.after.unwrap().next, steps[124].frame_start), (None, 119));
+        assert!(steps[118].after.is_none() && vm.heap.buffers()[42].is_empty());
+        assert_eq!(stack, [literal(43)]);
+
+        // The standalone observation runs op_names (103 visits) and parse.
+        let (rows, body, _, _) = observe_parse(COMPILER, PAIR_SOURCE);
+        let returned = 197 + body.ticks - body.parse_start.unwrap().0;
+        let resume = 119 + body.instructions as usize - 103;
+        let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        for (fuel, index, id, pc) in [
+            (returned-1, resume-2, parse, 50), (returned, resume, render, 3),
+            (returned+1, resume+1, render, 4),
+        ] {
+            let (vm, stack) = pause(fuel, index, id, pc);
+            assert_eq!(vm.heap.buffers()[42], rows);
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            let read = &steps[resume-2];
+            assert_eq!((read.id, read.frame.pc, read.ticks), (parse, 50, returned-1));
+            assert_eq!(fs[parse].code[50].kind, Kind::Local(Local::Get(2)));
+            if fuel < returned {
+                assert!(steps[118].after.is_none() && stack.is_empty());
+                continue;
+            }
+            assert_eq!(checked_selector_frame(&fs, steps, 119, parse, child, 197),
+                Ok((resume, returned)));
+            let finish = &steps[resume-1];
+            assert_eq!((finish.id, finish.frame.pc, finish.ticks), (parse, 51, returned));
+            assert_eq!(fs[parse].code[51].kind, Kind::Finish);
+            let after = steps[118].after.unwrap();
+            assert_eq!((after.end, after.next, after.ticks), (resume, Some(3), returned));
+            let store = &steps[resume];
+            assert_eq!((store.id, store.frame_start, store.frame.depth, store.frame.pc), (render, 116, 2, 3));
+            assert_eq!((store.ticks, store.stack_len), (returned, 1));
+            assert_eq!(fs[render].code[3].kind, Kind::Local(Local::Set(4)));
+            if pc == 3 {
+                assert_eq!(stack, [literal(42)]);
+            } else {
+                let done = store.after.unwrap();
+                assert_eq!((done.next, done.end, done.ticks), (Some(4), index, returned+1));
+                assert_eq!((steps[index].frame_start, steps[index].frame.depth), (116, 2));
+                assert!(stack.is_empty());
             }
         }
     }
