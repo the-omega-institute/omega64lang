@@ -5,6 +5,25 @@ const SELF: &[u8] = br#"fn main | : `program.rs` 1 save `program.nodes` 1 save 0
 "#;
 
 #[test]
+fn compiler_source_requires_entry_and_unique_column_call() {
+    use super::{check_compiler_entry, meter::COMPILER};
+    check_compiler_entry(COMPILER.as_bytes()).unwrap();
+    let call = "rows spec proof nodes names sel_column_proofs drop";
+    for (from, to, expected) in [
+        ("1 `program`", "2 `program`", "invalid main or ordered"),
+        ("1 op_names buf ordered", "2 op_names buf ordered", "invalid main or ordered"),
+        ("src names parse >rows", "prefix names parse >rows", "invalid parse"),
+        (call, "0 drop", "render must call"),
+        (call, "rows spec proof nodes names sel_column_proofs drop rows spec proof nodes names sel_column_proofs drop", "invalid parse"),
+    ] {
+        let changed = COMPILER.replacen(from, to, 1);
+        let error = check_compiler_entry(changed.as_bytes()).unwrap_err();
+        assert!(error.contains(expected), "{to} gave {error}");
+    }
+    assert_eq!(check_compiler_entry(SELF).unwrap_err(), "compiler source: missing function render");
+}
+
+#[test]
 fn same_depth_branch_must_match_the_structured_block() {
     let bytes = b"fn main | : 0 if 7 drop end 0 ;";
     let mut program = source::parse(bytes).unwrap();

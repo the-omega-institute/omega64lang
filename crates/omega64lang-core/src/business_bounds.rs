@@ -290,7 +290,7 @@ proof fn no_line_feeds(source: Seq<u8>, start: nat, end: nat)
     }
 }
 
-proof fn decimal_bound(word: u64, digits: nat)
+pub(crate) proof fn decimal_bound(word: u64, digits: nat)
     requires 0 < digits, word < pow(10, digits),
     ensures decimal(word).len() <= digits,
     decreases digits,
@@ -308,7 +308,7 @@ proof fn decimal_bound(word: u64, digits: nat)
     }
 }
 
-proof fn decimal_word(word: u64)
+pub(crate) proof fn decimal_word(word: u64)
     ensures decimal(word).len() <= 20,
 {
     assert(pow(10, 20) == 100000000000000000000int) by(compute_only);
@@ -316,7 +316,7 @@ proof fn decimal_word(word: u64)
 }
 
 // This recurrence counts space plus decimal for every remainder appended by
-// render.o64::clock_steps. It includes the final zero.
+// selectors.o64::clock_board. It includes the final zero.
 pub open spec fn clock_bytes(a: u64, b: u64) -> nat
     decreases b,
 {
@@ -547,17 +547,21 @@ pub proof fn ordinary_body_bound(rows: Seq<Statement>, names: Seq<Seq<u8>>)
 }
 
 // selectors.o64 emits one witness and one sound theorem in each file.
-// Each title has at most 86 bytes including the suffix. Every board has
-// 9 bytes of framing and 64 columns. Arithmetic takes at most 18 witness
-// and 26 sound bytes per column. Each logic column takes at most 19 bytes
-// in each theorem, so the same combined bound applies.
+// Each title includes its suffix and takes at most 86 bytes. Charge the
+// boards as a pair. A quotient witness uses 21 bytes per borrow column,
+// but div_board writes only 20 table entries and 44 padding tokens.
 pub open spec fn column_row_bound() -> int {
     let hyp = 9int + 64 * 3;
-    let witness = 9int + 64 * 18;
-    let sound = 9int + 64 * 26;
+    let arithmetic = 64int * (18 + 26);
+    let logic = 64int * (19 + 19);
+    let division = 64int * 21 + 16 * 26 + 4 * 19 + 44 * 3;
+    // dictionary emits 64 sum columns, 16 grouped terms and 48 padding tokens.
+    let product = 64int * 18 + 16 * 63 + 48 * 3;
+    let boards = 2 * 9 + vstd::math::max(
+        vstd::math::max(arithmetic, logic), vstd::math::max(division, product));
     let spec_frame = 8int + 2 + 3 + 2;
     let proof_frame = 12int + 5 + 3 + 3 + 4;
-    2 * (spec_frame + proof_frame + 2 * (86 + hyp) + witness + sound)
+    2 * (spec_frame + proof_frame + 2 * (86 + hyp) + boards)
 }
 
 // program.nodes has four short fields, refs, seven word fields, eleven

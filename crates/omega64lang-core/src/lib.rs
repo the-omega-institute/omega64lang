@@ -12,6 +12,7 @@ pub mod audit_rules;
 pub mod buffer_rules;
 pub mod control;
 pub mod procedure;
+pub mod front_guard;
 pub mod business_graph;
 pub mod business_input;
 pub mod business_bounds;
@@ -74,8 +75,21 @@ pub fn bind(prior: &[u64], line: usize, raw: u64, edge: bool) -> Option<u64> {
     Some(prior[raw as usize])
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == business_graph::machine_arity(op),
+))]
+fn slot_arity(op: u64) -> u64 {
+    match op {
+        19 => 0,
+        1..=4 | 6 | 17 | 18 | 20 | 32 => 1,
+        7 | 8 | 10 | 13 | 33 => 3,
+        _ => 2,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> 1<=op<=33 && slot<3,
+    ensures ok == business_graph::accepts_slot(op, slot, value, edge),
+        ok ==> 1<=op<=33 && slot<3,
         ok && op==19 ==> !edge && value==0,
         ok && (op==30 || op==31) && slot==1 ==> value>0,
 ))]
@@ -83,13 +97,7 @@ pub fn admissible(op: u64, slot: u64, value: u64, edge: bool) -> bool {
     if op == 0 || op > 33 || slot >= 3 {
         return false;
     }
-    let used = match op {
-        19 => 0,
-        1..=4 | 6 | 17 | 18 | 20 | 32 => 1,
-        7 | 8 | 10 | 13 | 33 => 3,
-        _ => 2,
-    };
-    if slot >= used {
+    if slot >= slot_arity(op) {
         return !edge && value == 0;
     }
     match op {

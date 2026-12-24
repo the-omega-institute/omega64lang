@@ -10,6 +10,20 @@ fn op_names | t :
   t `and` push t `or` push t `xor` push t `shl` push t `shr` push
   t `div` push t `mod` push t `neg` push t `mulq` push t
 ;
+# Mnemonics have distinct slots under (first + 12*len - 16*last) mod 64.
+# Each table byte is 48 plus its opcode, with 48 for an empty slot.
+fn operation_index | :
+  `G00:0I<=900D8QC03O0@000L0050?E040;P7060JN000100AF00B>00M0H00K002`
+;
+# Compare the full token, including when an unknown word has a known slot.
+fn operation_id names index word | size slot op :
+  word len >size
+  size 2 lt if 0 return end
+  word 0 get size 12 times plus word size 1 minus get 4 shl minus 63 meet >slot
+  index slot get 48 minus >op
+  op if names op 1 minus get word same if op return end end
+  0
+;
 fn view_names | t :
   buf >t
   t `word64` push t `matrix64` push t `board64` push t `cell6` push
@@ -21,8 +35,8 @@ fn width op | :
   op 7 8 between op 10 eq or op 13 eq or op 33 eq or if 3 return end
   2
 ;
-fn accepts op k x edge | :
-  k op width lt not if x edge or not return end
+fn accepts op arity k x edge | :
+  k arity lt not if x edge or not return end
   op 5 eq op 28 29 between or if k 1 eq not x 64 lt or return end
   op 10 eq op 33 eq or if k 2 eq not x 4 lt or return end
   op 11 12 between if x 0 eq not return end
@@ -74,17 +88,18 @@ fn layout op views line | k x y err :
     x 1 2 between if x return end op 21 eq if 2 return end
   end 0
 ;
-fn parse_row fields rows names line | at op refs k token err edge start radix raw v view views x y z :
+fn parse_row fields rows names index line | at op arity refs k operand token err edge start radix raw source_at v view views x y z :
   rows len >at
   at 45056 eq if `row limit` line on_line fail end
-  names fields 0 get find 1 plus >op
-  op 34 eq if `unknown operation` line on_line fail end
+  names index fields 0 get operation_id >op
+  op not if `unknown operation` line on_line fail end
+  op width >arity
   rows op push rows 0 push buf >views
   loop
-    k 3 eq if break end
-    `invalid operand ` >err err k 1 plus num err line on_line drop
-    k 1 plus fields len eq if err fail end
-    fields k 1 plus get >token
+    k 1 plus >operand
+    `invalid operand ` >err err operand num err line on_line drop
+    operand fields len eq if err fail end
+    fields operand get >token
     token 0 get 36 eq >edge edge >start 10 >radix
     token len 2 lt not if
       token 0 get 48 eq token 1 get 120 eq meet if 2 >start 16 >radix end
@@ -93,14 +108,15 @@ fn parse_row fields rows names line | at op refs k token err edge start radix ra
     raw >v 8 >view
     edge if
       raw at 11 div lt not if err fail end
-      rows raw 11 times 8 plus get >v
-      rows raw 11 times 9 plus get >view
+      raw 11 times >source_at
+      rows source_at 8 plus get >v
+      rows source_at 9 plus get >view
       refs 1 k shl or >refs
     end
-    op k v edge accepts not if err fail end
+    op arity k v edge accepts not if err fail end
     rows raw push views view push
     k 0 eq if v >x end k 1 eq if v >y end k 2 eq if v >z end
-    k 1 plus >k
+    operand >k k 3 eq if break end
   end
   fields len 4 eq not if `extra operand 4` line on_line fail end
   op views line layout >view
@@ -129,12 +145,12 @@ fn fields_of src i stop comments | fields b start :
     end
   end fields
 ;
-fn parse src names | rows i line stop fields :
-  buf >rows
+fn parse src names | rows i line stop fields index :
+  buf >rows operation_index >index
   loop i src len lt not if break end
     line 1 plus >line src i line_end >stop
     src i stop 1 fields_of >fields
-    fields len if fields rows names line parse_row drop end
+    fields len if fields rows names index line parse_row drop end
     stop 1 plus >i
   end
   rows len not if `empty program` fail end rows
