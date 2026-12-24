@@ -1,8 +1,9 @@
 use omega64lang_core::audit_rules::K5_ROWS as ROWS;
 use omega64lang_core::buffer_rules::ReplayHeap;
 use omega64lang_core::control::{ReplayFrame, ReplayProgress};
+use omega64lang_core::front_guard::advance_operation;
 use omega64lang_core::procedure::{
-    dispatch, replay_operation, Kind, NumericFault, Operation, ReplayOutputs,
+    dispatch, Kind, NumericFault, Operation, ReplayOutputs,
 };
 #[cfg(test)]
 use omega64lang_core::procedure::{DataFault, REPLAY_MODE};
@@ -82,21 +83,21 @@ impl Trace {
         Ok(())
     }
 
-    // verus-boundary 3a05b65aad36e2581bf6de66d1b7cf90e25df13368fe18a49a44cf13f63d5fb8 将活动段和数据状态交给已核验的操作入口。用操作前的段长决定计时，按实际收据统计封段、引用和无效调用，包括压栈失败的收据。
+    // verus-boundary 8473ce5295a9405fc07615bed25627017d46740cbb5c2c1917ae83bb2525c6f2 将活动帧、段和数据状态交给同一个数据推进入口。用调用前的段长决定计时，按实际操作收据统计封段、引用和无效调用，包括压栈失败留下的收据。翻译同一次调用返回的控制结果。
     #[inline]
-    pub(super) fn operation(
+    pub(super) fn advance(
         &mut self, kind: Kind, mode: u64, bytes: &[u8], heap: &mut ReplayHeap,
         files: &mut ReplayOutputs, stack: &mut Vec<Word>, slots: &mut [Word],
-        base: usize, fuel: &mut usize,
-    ) -> Operation {
+        frame: &mut ReplayFrame, len: usize, fuel: &mut usize,
+    ) -> (Operation, Option<Result<ReplayProgress<Word>, String>>) {
         let may_seal = match kind {
             Kind::Op(0..=11) => self.segment.rows() > ROWS - 8,
             Kind::Op(25 | 26) => self.segment.rows() == ROWS,
             _ => false,
         };
         let began = may_seal.then(Instant::now);
-        let out = replay_operation(kind, mode, bytes, heap, &mut self.segment, files,
-            stack, slots, base, fuel);
+        let (out, progress) = advance_operation(kind, mode, bytes, heap, &mut self.segment, files,
+            stack, slots, frame, len, fuel);
         match &out {
             Operation::Numeric((_, Some((sealed, edges)))) => self.charge(*sealed, *edges, began),
             Operation::Raw((_, Some(RawEvent::Invalid))) => self.stats.raw_invalid += 1,
@@ -105,7 +106,17 @@ impl Trace {
             }
             _ => {}
         }
-        out
+        (out, progress.map(|(out, _)| out.map_err(|e| self.diagnostic(e))))
+    }
+
+    #[cfg(test)]
+    pub(super) fn operation(
+        &mut self, kind: Kind, mode: u64, bytes: &[u8], heap: &mut ReplayHeap,
+        files: &mut ReplayOutputs, stack: &mut Vec<Word>, slots: &mut [Word],
+        base: usize, fuel: &mut usize,
+    ) -> Operation {
+        let mut frame = ReplayFrame { pc: 0, base, depth: 1 };
+        self.advance(kind, mode, bytes, heap, files, stack, slots, &mut frame, 2, fuel).0
     }
 
     // verus-boundary 2fcb57b6b57d5496274fac0fb3b76b4d4b1474742ac224f3b6a2a90fc877e181 按封段或算术错误翻译数值步骤的诊断。

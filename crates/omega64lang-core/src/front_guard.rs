@@ -6162,6 +6162,194 @@ pub proof fn vm_stopped(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
 }
 }
 
+use crate::procedure::{Operation, ReplayOutputs, DispatchStatus};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Physical state of a data step, with no history allocated by the VM.
+pub struct DataBoundary {
+    pub vm: ReplayState,
+    pub heap: ReplayHeap,
+    pub segment: ReplaySegment,
+    pub slots: Seq<ReplayWord>,
+    pub files: ReplayFiles,
+}
+
+impl DataBoundary {
+    pub open spec fn matches_point(self, p: RowPoint, s: ReplaySegment) -> bool {
+        &&& self.vm == p.active.vm && self.slots == p.active.slots
+        &&& p.heaps.len() > 0 && self.heap == p.heaps.last()
+        &&& self.files == p.files && self.segment == s
+    }
+
+    pub open spec fn starts_step(self, fs: Seq<Function>, bytes: Seq<u8>, kind: Kind,
+        len: usize, v: Seq<RowPoint>, seg: Seq<ReplaySegment>) -> bool {
+        let a = v.last().active;
+        &&& record_run(fs, bytes, v, seg)
+        &&& self.matches_point(v.last(), seg.last())
+        &&& a.id < fs.len() && self.vm.frame.pc < len == fs[a.id as int].code@.len()
+        &&& kind == a.kind(fs)
+    }
+
+    pub open spec fn applied(self, k: Kind, mode: u64, bytes: Seq<u8>,
+        b: DataBoundary, op: Operation) -> bool {
+        crate::procedure::operation_result(k, mode, bytes, self.vm.frame.base,
+            &self.heap, &b.heap, &self.segment, &b.segment, self.files, b.files,
+            self.vm.stack, b.vm.stack, self.slots, b.slots, self.vm.fuel, b.vm.fuel, op)
+    }
+
+    pub open spec fn control(self, k: Kind, len: usize, b: DataBoundary,
+        op: Operation, result: Option<DispatchStatus>) -> bool {
+        if op.completed() {
+            &&& result.is_some() && result.unwrap().1.is_none()
+            &&& crate::procedure::recorded_dispatch(b.vm.stack, self.vm.frame, len,
+                b.vm.fuel, k, b.vm.stack, b.vm.frame, b.vm.fuel, &b.segment, &b.segment,
+                result.unwrap())
+            &&& if self.vm.frame.pc + 1 < len {
+                result.unwrap().0 == Ok(ReplayProgress::Moved)
+                    && b.vm.frame.pc == self.vm.frame.pc + 1
+            } else {
+                result.unwrap().0 == Ok(ReplayProgress::InvalidTarget) && b.vm.frame == self.vm.frame
+            }
+        } else { result.is_none() && b.vm.frame == self.vm.frame }
+    }
+
+    /// Every prefix at this exact boundary can consume the result. The
+    /// prefix and all heap versions are proof-only values.
+    pub open spec fn continues(self, fs: Seq<Function>, bytes: Seq<u8>,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>, b: DataBoundary, op: Operation,
+        control: Option<DispatchStatus>) -> bool {
+        if !op.completed() {
+            &&& control.is_none() && self.vm.frame == b.vm.frame
+            &&& self.files == b.files && self.slots == b.slots
+            &&& vm_prefix(fs, bytes, v)
+            &&& v.last().stop_heap(fs, bytes, &b.heap, b.vm.stack, b.vm.fuel, match op {
+                Operation::Buffer(r) => Some(r.unwrap_err()),
+                _ => None,
+            })
+            &&& match op {
+                Operation::Numeric(r) => RecordFault::Numeric(r).retained(
+                    v.last().active.kind(fs), self.vm, &self.segment, &b.segment),
+                Operation::Raw(r) => RecordFault::Explicit(r).retained(
+                    v.last().active.kind(fs), self.vm, &self.segment, &b.segment),
+                _ => self.segment == b.segment,
+            }
+        } else if control.unwrap().0 == Ok(ReplayProgress::Moved) {
+            exists |next: RowPoint| #[trigger] b.matches_point(next, b.segment)
+                && record_run(fs, bytes, v.push(next), seg.push(b.segment))
+                && v.last().record_answer(fs, next, &self.segment, &b.segment)
+        } else {
+            control.unwrap().0 == Ok(ReplayProgress::InvalidTarget) && b.vm.frame == self.vm.frame
+        }
+    }
+
+    pub open spec fn extends_run(self, kind: Kind, len: usize, bytes: Seq<u8>,
+        b: DataBoundary, op: Operation, control: Option<DispatchStatus>) -> bool {
+        forall |fs: Seq<Function>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+            #[trigger] self.starts_step(fs, bytes, kind, len, v, seg) ==>
+                self.continues(fs, bytes, v, seg, b, op, control)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn commit(self, kind: Kind, len: usize, bytes: Seq<u8>,
+        b: DataBoundary, op: Operation, control: Option<DispatchStatus>)
+        requires matches!(kind, Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)),
+            self.segment.shaped(),
+            self.applied(kind, crate::procedure::REPLAY_MODE, bytes, b, op),
+            self.control(kind, len, b, op, control),
+        ensures self.extends_run(kind, len, bytes, b, op, control),
+    {
+        assert forall |fs: Seq<Function>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+            #[trigger] self.starts_step(fs, bytes, kind, len, v, seg)
+            implies self.continues(fs, bytes, v, seg, b, op, control) by {
+            if !op.completed() {
+                operation_stop(fs, bytes, v, seg, b.heap, b.files, b.slots, b.vm, &b.segment, op);
+            } else if control.unwrap().0 == Ok(ReplayProgress::Moved) {
+                let next = v.last().operation_edge(fs, bytes, b.heap, b.files, b.slots,
+                    b.vm.stack, b.vm.fuel, &self.segment, &b.segment, &b.segment,
+                    op, b.vm, control.unwrap());
+                assert(b.matches_point(next, b.segment));
+                let path = v.push(next);
+                let records = seg.push(b.segment);
+                assert forall |i:int| 0 < i < records.len()
+                    implies #[trigger] records[i].shaped() by {
+                    if i < seg.len() { assert(seg[i].shaped()); }
+                }
+                assert forall |i:int| 0 <= i < path.len()-1 implies
+                    #[trigger] path[i].record_step(fs, bytes, path[i+1], &records[i], &records[i+1]) by {
+                    if i < v.len()-1 {
+                        assert(v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1]));
+                    }
+                }
+                assert(record_run(fs, bytes, path, records));
+            }
+        }
+    }
+}
+}
+
+/// The PC only advances after the selected operation commits. Its receipt
+/// belongs to this attempt, including when the following PC is out of range.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(h).valid(), old(seg).shaped(),
+        matches!(kind, Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)),
+    ensures ({
+        let a = DataBoundary {
+            vm: ReplayState { frame: *old(frame), stack: old(stack)@, fuel: *old(fuel) },
+            heap: *old(h), segment: *old(seg), slots: old(slots)@, files: old(files).view(),
+        };
+        let b = DataBoundary {
+            vm: ReplayState { frame: *final(frame), stack: final(stack)@, fuel: *final(fuel) },
+            heap: *final(h), segment: *final(seg), slots: final(slots)@, files: final(files).view(),
+        };
+        &&& a.applied(kind, mode, bytes@, b, out.0)
+        &&& a.control(kind, len, b, out.0, out.1)
+        &&& mode == crate::procedure::REPLAY_MODE ==>
+            a.extends_run(kind, len, bytes@, b, out.0, out.1)
+    }),
+))]
+pub fn advance_operation(
+    kind: Kind, mode: u64, bytes: &[u8], h: &mut crate::buffer_rules::ReplayHeap,
+    seg: &mut crate::scalar_closure::ReplaySegment, files: &mut ReplayOutputs,
+    stack: &mut Vec<ReplayWord>, slots: &mut [ReplayWord],
+    frame: &mut crate::control::ReplayFrame, len: usize, fuel: &mut usize,
+) -> (Operation, Option<DispatchStatus>) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a = DataBoundary {
+            vm: ReplayState { frame: *frame, stack: stack@, fuel: *fuel },
+            heap: *h, segment: *seg, slots: slots@, files: files.view(),
+        };
+    }
+    let op = crate::procedure::replay_operation(kind, mode, bytes, h, seg, files,
+        stack, slots, frame.base, fuel);
+    let ok = match &op {
+        Operation::Buffer(r) => r.is_ok(),
+        Operation::Numeric(r) => r.0.is_ok(),
+        Operation::Raw(r) => r.0.is_ok(),
+        Operation::Save(r) => r.is_ok(),
+        Operation::Fail(_) => false,
+        Operation::Intrinsic(r) => r.is_ok(),
+    };
+    let control = if ok {
+        Some(crate::procedure::dispatch(stack, frame, len, fuel, kind, seg))
+    } else {
+        None
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if mode == crate::procedure::REPLAY_MODE {
+            let b = DataBoundary {
+                vm: ReplayState { frame: *frame, stack: stack@, fuel: *fuel },
+                heap: *h, segment: *seg, slots: slots@, files: files.view(),
+            };
+            a.commit(kind, len, bytes@, b, op, control);
+        }
+    }
+    (op, control)
+}
+
 const ROUND: [Kind;56] = {
     use Kind::{Local as L, Op};
     use Local::{Get,Push,Set};

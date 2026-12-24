@@ -213,7 +213,7 @@ impl Interpreter<'_> {
             .ok_or_else(|| "non-byte cell in text buffer".into())
     }
 
-    // verus-boundary bfb9898141300043b508bf8028fed6e37a17146814b3856467cafd13013d9336 转换取指诊断并保留深度错误的计数。将活动状态与段交给经核验的分派步骤，累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
+    // verus-boundary d46e776a17cd21a05bfac499f17460804221bb19742f668689c33e6d5919fc3e 转换取指诊断并保留深度错误的计数。数据指令使用同一次数据推进返回的控制结果，其他指令走宿主调用和控制分派。累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -272,27 +272,32 @@ impl Interpreter<'_> {
                     slots: std::array::from_fn(|i| slots[i].value),
                 });
             }
-            let invalid = match instruction.kind {
-                Kind::Call(callee) => {
-                    self.call(id, callee, frame, stack, position)?;
-                    "invalid instruction index"
-                }
+            let (result, invalid) = match instruction.kind {
                 kind @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) => {
-                    self.step(kind, frame.base, slots, stack).map_err(position)?;
-                    "invalid instruction index"
+                    let result = self.advance_data(kind, slots, stack, &mut frame, function.code.len());
+                    (result, "invalid instruction index")
                 }
-                #[cfg(test)]
-                Kind::Loop => {
-                    *self.stats.loop_visits.entry(instruction.pos).or_default() += 1;
-                    "invalid control target"
+                kind => {
+                    let invalid = match kind {
+                        Kind::Call(callee) => {
+                            self.call(id, callee, frame, stack, position)?;
+                            "invalid instruction index"
+                        }
+                        #[cfg(test)]
+                        Kind::Loop => {
+                            *self.stats.loop_visits.entry(instruction.pos).or_default() += 1;
+                            "invalid control target"
+                        }
+                        _ => "invalid control target",
+                    };
+                    let before = self.fuel;
+                    let result = self.trace.dispatch(
+                        stack, &mut frame, function.code.len(), &mut self.fuel, kind,
+                    );
+                    self.stats.ticks += before - self.fuel;
+                    (result, invalid)
                 }
-                _ => "invalid control target",
             };
-            let before = self.fuel;
-            let result = self.trace.dispatch(
-                stack, &mut frame, function.code.len(), &mut self.fuel, instruction.kind,
-            );
-            self.stats.ticks += before - self.fuel;
             match result.map_err(position)? {
                 ReplayProgress::Moved => {}
                 ReplayProgress::Condition { .. } => return Err(position("unfinished condition".into())),
@@ -354,15 +359,18 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary de8305a72e04a584800bb3076b5b27c8a6490859d06693aed06db8c433b4f5ff 将实际状态交给已核验的数据操作入口。列观测先检查并执行缓冲区操作，只委托未匹配的指令。生产模式固定为 3，测试可注入模式。累计实耗并翻译首错，测试记录成功的列追加和解析表写入。
-    fn step(
+    // verus-boundary b06c8302e2292d5c9c34c0d051d2c70c93d851f28173a5b2f57209a3d70db225 将实际状态交给数据推进入口。测试的列观测已执行缓冲区操作时，成功只接控制分派，失败直接返回。生产模式固定为 3，测试可注入模式。累计实耗并翻译首错，测试记录成功的列追加和解析表写入。
+    fn advance_data(
         &mut self,
         kind: Kind,
-        prefix: usize,
         slots: &mut [Word],
         stack: &mut Vec<Word>,
-    ) -> Result<()> {
-        let mut left = self.fuel;
+        frame: &mut ReplayFrame,
+        len: usize,
+    ) -> Result<ReplayProgress<Word>> {
+        let before = self.fuel;
+        #[cfg(test)]
+        let prefix = frame.base;
         #[cfg(test)]
         if let Some((table, limit)) = self.stats.fields {
             if !omega64lang_core::front_guard::check_destination(kind, stack, prefix, table, limit) {
@@ -382,7 +390,7 @@ impl Interpreter<'_> {
         #[cfg(test)]
         let guarded = if let Some((sums, limit)) = watch {
             omega64lang_core::front_guard::column_buffer_step(
-                kind, self.bytes, &mut self.heap, stack, prefix, &mut left, sums, limit,
+                kind, self.bytes, &mut self.heap, stack, prefix, &mut self.fuel, sums, limit,
             ).map_err(|()| format!("invalid table extension by {kind:?}"))?
         } else {
             None
@@ -392,10 +400,15 @@ impl Interpreter<'_> {
         let mode = REPLAY_MODE;
         #[cfg(test)]
         let mode = self.stats.host_mode.unwrap_or(mode);
-        let operation = guarded.map(Operation::Buffer).unwrap_or_else(|| {
-            self.trace.operation(kind, mode, self.bytes, &mut self.heap, &mut self.files,
-                stack, slots, prefix, &mut left)
-        });
+        let (operation, progress) = match guarded {
+            Some(out) => {
+                let progress = out.is_ok().then(||
+                    self.trace.dispatch(stack, frame, len, &mut self.fuel, kind));
+                (Operation::Buffer(out), progress)
+            }
+            None => self.trace.advance(kind, mode, self.bytes, &mut self.heap, &mut self.files,
+                stack, slots, frame, len, &mut self.fuel),
+        };
         #[cfg(test)]
         if matches!(operation, Operation::Buffer(Ok(()))) {
             if let Some(e) = edit {
@@ -420,9 +433,17 @@ impl Interpreter<'_> {
             Operation::Intrinsic(out) =>
                 out.map_err(|e| data_error(e, |()| unreachable!("intrinsics have no host errors"))),
         };
-        self.stats.ticks += self.fuel - left;
-        self.fuel = left;
-        result
+        self.stats.ticks += before - self.fuel;
+        result?;
+        progress.expect("successful data operation must dispatch")
+    }
+
+    #[cfg(test)]
+    fn step(
+        &mut self, kind: Kind, base: usize, slots: &mut [Word], stack: &mut Vec<Word>,
+    ) -> Result<()> {
+        let mut frame = ReplayFrame { base, ..ROOT_FRAME };
+        self.advance_data(kind, slots, stack, &mut frame, 2).map(|_| ())
     }
 }
 
@@ -10133,8 +10154,15 @@ mod call_regressions {
                         }
                         assert!(files.insert(name,vm.bytes(data)?).is_none());
                     }
-                    k @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
-                        vm.step(k,frame.base,&mut slots[..vm.functions[id].slots],stack)?,
+                    k @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) => {
+                        let progress = vm.advance_data(
+                            k, &mut slots[..vm.functions[id].slots], stack, &mut frame, code.len(),
+                        )?;
+                        match progress {
+                            ReplayProgress::Moved => continue,
+                            _ => panic!("unexpected control at {id} {}", frame.pc),
+                        }
+                    }
                     _ => {}
                 }
                 match vm.trace.dispatch(stack,&mut frame,code.len(),&mut vm.fuel,row.kind)? {

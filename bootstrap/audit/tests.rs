@@ -773,6 +773,107 @@ fn primitive_results_must_match_the_declared_arity_even_in_release() {
 }
 
 #[test]
+fn advancing_numeric_data_preserves_the_rollover_receipt_on_each_outcome() {
+    use omega64lang_core::audit_rules::K5_ROWS;
+    use omega64lang_core::buffer_rules::empty_replay_heap;
+    use omega64lang_core::control::{Fault, ReplayFrame, ReplayProgress, ReplayWord};
+    use omega64lang_core::front_guard::advance_operation;
+    use omega64lang_core::procedure::{DataFault, Kind, Operation, ReplayOutputs, REPLAY_MODE};
+    use omega64lang_core::scalar_closure::{empty_segment, Seal};
+
+    let initial = ReplayFrame { pc: 2, base: 1, depth: 2 };
+    let caller = literal(17);
+    let pushed = [caller, ReplayWord { value: 1, origin: Some((1, 4)) }];
+    let unpushed = [caller];
+    let push_fault = Err(DataFault::Output(Fault::Fuel));
+    let prefix_rows = K5_ROWS - 4;
+    let seal = Seal { rows: prefix_rows, scalar: true };
+
+    // One tick for eq, two for the operands, and one for the result.
+    // Changing len alone makes the same paid operation's successor invalid.
+    for (case, len, budget, status, progress, pc, words) in [
+        ("moves", 4, 4, Ok(()), Some(ReplayProgress::Moved), 3, &pushed[..]),
+        ("rejects successor", 3, 4, Ok(()), Some(ReplayProgress::InvalidTarget), 2, &pushed[..]),
+        ("push fuel exhausted", 4, 3, push_fault, None, 2, &unpushed[..]),
+        ("push fault precedes successor rejection", 3, 3,
+            Err(DataFault::Output(Fault::Fuel)), None, 2, &unpushed[..]),
+    ] {
+        let mut segment = empty_segment();
+        let (lhs, _) = segment.record(22, [literal(9), literal(0), literal(0)], 9).unwrap();
+        for _ in 1..prefix_rows {
+            segment.record(22, [literal(0); 3], 0).unwrap();
+        }
+        let mut heap = empty_replay_heap();
+        let mut files = ReplayOutputs { rust: None, nodes: None };
+        let mut stack = vec![caller, lhs, literal(9)];
+        let mut frame = initial;
+        let mut fuel = budget;
+        let (operation, control) = advance_operation(
+            Kind::Op(10), REPLAY_MODE, &[], &mut heap, &mut segment, &mut files,
+            &mut stack, &mut [], &mut frame, len, &mut fuel,
+        );
+        let Operation::Numeric(actual) = operation else { panic!("{case}: expected eq operation"); };
+        // All five references are internal after the old segment is sealed.
+        assert_eq!(actual, (status, Some((Some(seal), 5))), "{case}");
+        assert!(control == progress.map(|p| (Ok(p), None)), "{case}: wrong dispatch status");
+        assert_eq!(frame, ReplayFrame { pc, ..initial }, "{case}");
+        assert_eq!(fuel, 0, "{case}");
+        assert_eq!(stack, words, "{case}");
+        assert_eq!((segment.ordinal(), segment.rows()), (1, 5), "{case}");
+        assert_eq!(segment.seal(), Ok(Seal { rows: 5, scalar: true }), "{case}");
+    }
+}
+
+#[test]
+fn advancing_text_and_locals_uses_the_active_frame_base() {
+    use omega64lang_core::buffer_rules::empty_replay_heap;
+    use omega64lang_core::control::{Local, LocalFault, ReplayFrame, ReplayProgress};
+    use omega64lang_core::front_guard::advance_operation;
+    use omega64lang_core::procedure::{DataFault, Kind, Operation, ReplayOutputs, REPLAY_MODE};
+    use omega64lang_core::scalar_closure::empty_segment;
+
+    let initial = ReplayFrame { pc: 2, base: 1, depth: 2 };
+    let caller = literal(17);
+    let mut frame = initial;
+    let mut stack = vec![caller];
+    let mut slots = [literal(99)];
+    let mut heap = empty_replay_heap();
+    let mut segment = empty_segment();
+    let mut files = ReplayOutputs { rust: None, nodes: None };
+    let mut fuel = 4;
+    let bytes = b"`abc`";
+
+    let (operation, control) = advance_operation(
+        Kind::Text { start: 1, end: 4 }, REPLAY_MODE, bytes, &mut heap, &mut segment, &mut files,
+        &mut stack, &mut slots, &mut frame, 6, &mut fuel,
+    );
+    assert!(matches!(operation, Operation::Buffer(Ok(()))));
+    assert!(matches!(control, Some((Ok(ReplayProgress::Moved), None))));
+    assert_eq!(frame, ReplayFrame { pc: 3, ..initial });
+    assert_eq!((fuel, stack.as_slice(), slots), (3, &[caller, literal(1)][..], [literal(99)]));
+    assert_eq!(heap.buffers(), &[vec![], vec![97, 98, 99]]);
+    assert_eq!(heap.counters(), (3, 3, 3));
+
+    let (operation, control) = advance_operation(
+        Kind::Local(Local::Set(0)), REPLAY_MODE, bytes, &mut heap, &mut segment, &mut files,
+        &mut stack, &mut slots, &mut frame, 6, &mut fuel,
+    );
+    assert!(matches!(operation, Operation::Intrinsic(Ok(()))));
+    assert!(matches!(control, Some((Ok(ReplayProgress::Moved), None))));
+    assert_eq!(frame, ReplayFrame { pc: 4, ..initial });
+    assert_eq!((fuel, stack.as_slice(), slots), (2, &[caller][..], [literal(1)]));
+
+    let (operation, control) = advance_operation(
+        Kind::Local(Local::Set(0)), REPLAY_MODE, bytes, &mut heap, &mut segment, &mut files,
+        &mut stack, &mut slots, &mut frame, 6, &mut fuel,
+    );
+    assert!(matches!(operation, Operation::Intrinsic(Err(DataFault::Local(LocalFault::Underflow)))));
+    assert!(control.is_none());
+    assert_eq!(frame, ReplayFrame { pc: 4, ..initial });
+    assert_eq!((fuel, stack.as_slice(), slots), (1, &[caller][..], [literal(1)]));
+}
+
+#[test]
 fn condition_records_the_exact_popped_word_before_committing_the_edge() {
     use omega64lang_core::audit_rules::K5_ROWS;
     use omega64lang_core::control::{ReplayFrame, ReplayProgress};
