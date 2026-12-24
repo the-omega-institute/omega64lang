@@ -1091,6 +1091,22 @@ pub closed spec fn bound_rows(
         #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])
 }
 
+/// A receiver supplies its own goal file. The source half is already
+/// available from the packed rows of this run.
+pub closed spec fn matches_target(expected:Seq<u8>,nodes:Seq<RawNode>,goals:Seq<Observation>) -> bool {
+    expected.len() <= 524288
+        && remaining(expected,crate::business_verdict::names(),nodes,goals,true,0,0)
+}
+
+pub(crate) proof fn bound_graph(source:Seq<u8>,cells:Seq<u64>,nodes:Seq<RawNode>,
+    goals:Seq<Observation>,views:Seq<crate::Layout>)
+    requires bound_rows(source,cells,nodes,goals,views),
+    ensures crate::business_graph::closed(nodes,goals),
+        views.len() == nodes.len(), crate::business_graph::view_prefix(nodes,views),
+        forall |expected:Seq<u8>| #[trigger] matches_target(expected,nodes,goals)
+            ==> inputs(source,expected,nodes,goals,crate::business_verdict::names()),
+{}
+
 pub(crate) proof fn bound_lines(s:Seq<u8>, cells:Seq<u64>, nodes:Seq<RawNode>,
     obs:Seq<Observation>, views:Seq<crate::Layout>)
     requires bound_rows(s,cells,nodes,obs,views),

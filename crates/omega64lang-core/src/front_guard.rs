@@ -35693,16 +35693,61 @@ impl RowTrace {
 }
 
 impl RenderLoop {
+    // Grammar and row semantics concern the saved bytes. A goal file
+    // and reference prefix are needed only for the receiver's verdict.
+    #[verifier::opaque]
+    pub open spec fn ordinary_program(source:Seq<u8>,rust:Seq<u8>,head:Seq<u8>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>) -> bool {
+        let rows = crate::business_render::canonical_statements(nodes);
+        let entry = rust.skip(head.len() as int);
+        &&& crate::business_render::exact_entry(entry,nodes,crate::business_verdict::names())
+        &&& crate::business_graph::rendered(nodes,rows)
+        &&& crate::business_verdict::executions(entry,rows,obs)
+        &&& forall |i:int| 0 <= i < nodes.len() ==>
+            #[trigger] crate::business_graph::front_operands(obs[i],nodes[i].refs)
+        &&& forall |expected:Seq<u8>,reference:Seq<u8>|
+            #[trigger] crate::business_input::matches_target(expected,nodes,obs)
+            && #[trigger] crate::business_render::sole_entry(reference,head.len() as int)
+            && head == reference.take(head.len() as int) ==> {
+                &&& crate::business_verdict::admissible(source,expected,rust,reference)
+                &&& crate::business_verdict::translation(source,expected,rust,reference,head,nodes,obs)
+                &&& crate::business_verdict::verified(source,expected,rust,reference,head)
+            }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_saved_program(source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,head:Seq<u8>,rust:Seq<u8>)
+        requires crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            rust == head + crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names()),
+        ensures Self::ordinary_program(source,rust,head,nodes,obs),
+    {
+        reveal(RenderLoop::ordinary_program);
+        crate::business_input::bound_graph(source,cells,nodes,obs,views);
+        crate::business_verdict::saved_entry(rust,head,nodes,obs);
+        assert forall |expected:Seq<u8>,reference:Seq<u8>|
+            #[trigger] crate::business_input::matches_target(expected,nodes,obs)
+            && #[trigger] crate::business_render::sole_entry(reference,head.len() as int)
+            && head == reference.take(head.len() as int) implies {
+                &&& crate::business_verdict::admissible(source,expected,rust,reference)
+                &&& crate::business_verdict::translation(source,expected,rust,reference,head,nodes,obs)
+                &&& crate::business_verdict::verified(source,expected,rust,reference,head)
+            } by {
+            crate::business_verdict::saved_verdict(source,expected,rust,reference,head,nodes,obs,views);
+        }
+    }
+
     /// Follow the preloaded ordinary path to the save instruction. The
     /// VM prefix supplies both calls and the first rows allocation.
     /// The rows are reconstructed from VM slices and numeric receipts.
-    /// A depth observation locates the last test before publication.
+    /// The bound row count selects the last length comparison.
     #[verifier::spinoff_prover]
-    pub proof fn ordinary_save_rust(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+    pub proof fn ordinary_save_rust(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,row:usize,
         source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,
-        run:RenderParse,init:RenderRuntime,copy:SumPart,v:Seq<RowPoint>,positions:Seq<int>)
+        run:RenderParse,init:RenderRuntime,v:Seq<RowPoint>)
         requires vm_prefix(fs,bytes,v), 120 < v.len(), v[0].files.rust.is_none(),
             RowTrace::launch_vm_observed(main,v), ({
                 let h = v[0].heaps.last();
@@ -35716,12 +35761,9 @@ impl RenderLoop {
             run.ordinary_parse_suffix(fs,v,parse,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
             init.ordinary_runtime_suffix(fs,bytes,v,run,render,runtime),
-            copy.ordinary_piece_at(fs,v,164+run.writes.ready.len() as int+init.machine.ready.len() as int,26,31),
-            self.ordinary_loop_at(fs,v,positions,
-                169+run.writes.ready.len() as int+init.machine.ready.len() as int),
-            RenderPublish::ordinary_tail_observed(v,positions),
+            Self::ordinary_observations(v,Self::ordinary_start(run,init),nodes.len()),
         ensures run.scan.render_input(fs,render,parse,source), init.first(),
-            0 < nodes.len() == self.visits.len() && run.parse_cost() >= 0,
+            0 < nodes.len() && run.parse_cost() >= 0,
             v[115].active.vm.fuel+189 == v[0].active.vm.fuel, ({
                 let n = v[0].heaps.last().words().len() as int;
                 v[115].active.vm.stack == seq![expansion::lit(1),expansion::lit(n as u64),expansion::lit((n+1) as u64),expansion::lit((n+35) as u64)]
@@ -35729,17 +35771,19 @@ impl RenderLoop {
             RenderParse::ordinary_parse_result(v,parse), run.ordinary_parse_restored(v,parse,render,cells),
             init.ordinary_machine(v,run,render,machine,cells),
             init.ordinary_returned(fs,v,run,render,cells,runtime),
-            init.ordinary_copied(v,run,render,cells,runtime,copy),
-            self.ordinary_loop_result(fs,v,positions), ({
-                let first = 169+run.writes.ready.len() as int+init.machine.ready.len() as int;
+            init.ordinary_copied(v,run,render,cells,runtime,Self::ordinary_build_copy(fs,v,Self::ordinary_start(run,init))), ({
+                let first = Self::ordinary_start(run,init);
+                let positions = Self::ordinary_positions(first,nodes.len());
+                let rows = Self::ordinary_build_rows(fs,v,first,nodes.len());
+                &&& rows.visits.len() == nodes.len() && rows.ordinary_loop_result(fs,v,positions)
                 &&& positions[0] == first && first+6 < v.len()
-                &&& v[first+6] == self.visits[0].test.points[6] && v[first+6].active.vm.frame.pc == 39
+                &&& v[first+6] == rows.visits[0].test.points[6] && v[first+6].active.vm.frame.pc == 39
                 &&& first < positions.last()+7
             }),
-            RenderPublish::ordinary_writer(fs,v,positions.last()+7,render), ({
+            RenderPublish::ordinary_writer(fs,v,Self::ordinary_start(run,init)+207*nodes.len()+7,render), ({
             let rust = runtime + crate::business_render::statement_body(
                 crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
-            let j = positions.last()+38;
+            let j = Self::ordinary_start(run,init)+207*nodes.len()+38;
             let a = v[j];
             let s = a.active.vm.stack;
             let h = a.heaps.last();
@@ -35754,27 +35798,33 @@ impl RenderLoop {
                 &&& v[j+1].active.vm.fuel+cost+3 == v[0].active.vm.fuel
                 &&& v[j+1].files.nodes == a.files.nodes
                 &&& forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust)
+                &&& Self::ordinary_program(source,rust,runtime,nodes,obs)
             }
         }),
     {
+        let done = Self::ordinary_start(run,init);
+        Self::ordinary_build_loop(fs,v,done,nodes.len());
+        let copy = Self::ordinary_build_copy(fs,v,done);
+        let positions = Self::ordinary_positions(done,nodes.len());
+        let rows = Self::ordinary_build_rows(fs,v,done,nodes.len());
         run.ordinary_parse_run(fs,bytes,v,main,names,parse,render,parent,pc,row,source,cells,runtime,nodes,obs,views);
         let t = v[120].active.vm.stack.last().value;
         init.ordinary_branches(fs,bytes,v,run,ordered,parse,render,machine,parent,pc,row,source,cells,nodes,obs,views,runtime);
         init.ordinary_copy(fs,v,bytes,run,render,cells,runtime,copy);
-        let done = 169+run.writes.ready.len() as int+init.machine.ready.len() as int;
-        self.ordinary_loop_join(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,source,cells,
+        rows.ordinary_loop_join(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,source,cells,
             nodes,obs,views,runtime,run,init,copy,v,positions,done);
         let last = positions.last()+7;
         let i = last+21;
         let tail = RenderPublish::ordinary_tail(fs,v,last);
         RenderPublish::ordinary_tail_call(fs,bytes,ordered,render,v,last);
-        self.render_parse_publish(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,t,row,
+        rows.render_parse_publish(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,t,row,
             source,cells,nodes,obs,views,runtime,main_prefix(),run,init,copy,tail);
         assert(v[i].active.vm.fuel+28 == v[last].active.vm.fuel);
         let rust = runtime + crate::business_render::statement_body(
             crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
         assert(v[i].active.vm.stack.len() == 0);
         RowTrace::ordinary_save_from_writer(fs,bytes,v,i,rust);
+        Self::ordinary_saved_program(source,cells,nodes,obs,views,runtime,rust);
     }
 }
 
@@ -37857,83 +37907,6 @@ impl RenderLoop {
         &&& self.exit == v[positions[n]+7]
     }
 
-    // The observed growth of the caller stack excludes continuation.
-    // On that arm the VM would have executed Set at PC42 instead.
-    #[verifier::spinoff_prover]
-    proof fn ordinary_loop_stop(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,
-        v:Seq<RowPoint>,p:int)
-        requires vm_prefix(fs,bytes,v), render_row_args_code(fs,render),
-            self.stop.ordinary_loop_at(fs,v,p), self.exit == v[p+7],
-            v[p].active.id == render, v[p].active.vm.frame.pc == 31,
-            p+10 < v.len(), v[p+9].callers.len() < v[p+10].callers.len(),
-        ensures self.stop.length_test_steps(fs,render,self.exit), self.exit.active.vm.frame.pc == 63,
-            self.exit.active.id == render,
-            v[p+6].active.kind(fs) == Kind::Break(63) && v[p+6].active.vm.frame.pc == 37,
-            v[p+6].active.vm.fuel == self.exit.active.vm.fuel,
-            v[p+5].active.vm.stack.last().value != 0,
-    {
-        self.stop.ordinary_loop_guard(fs,bytes,render,v,p);
-        if v[p+5].active.vm.stack.last().value == 0 {
-            let c = fs[render as int].code@;
-            assert(c[39].kind == Kind::Local(Local::Get(9)));
-            RowTrace::launch_vm_step(fs,bytes,v,p+6);
-            v[p+6].launch_vm_data(fs,bytes,v[p+7]);
-            assert(v[p+7].active.vm.frame.pc == 40);
-            assert(c[40].kind == Kind::Local(Local::Push(11)));
-            RowTrace::launch_vm_step(fs,bytes,v,p+7);
-            v[p+7].launch_vm_data(fs,bytes,v[p+8]);
-            assert(v[p+8].active.vm.frame.pc == 41);
-            assert(c[41].kind == Kind::Op(3));
-            RowTrace::launch_vm_step(fs,bytes,v,p+8);
-            v[p+8].launch_vm_data(fs,bytes,v[p+9]);
-            assert(v[p+9].active.vm.frame.pc == 42);
-            assert(c[42].kind == Kind::Local(Local::Set(10)));
-            RowTrace::launch_vm_step(fs,bytes,v,p+9);
-            assert(v[p+9].callers == v[p+10].callers);
-            assert(false);
-        }
-    }
-}
-
-impl RenderLoop {
-    #[verifier::spinoff_prover]
-    proof fn ordinary_loop_visit(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
-        v:Seq<RowPoint>,positions:Seq<int>,j:int)
-        requires vm_prefix(fs,bytes,v), render_row_args_code(fs,render),
-            render_publish_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
-            ordered_transition_code(fs,bytes,ordered),
-            0 <= j < self.visits.len(), j+1 < positions.len(),
-            self.ordinary_loop_body(fs,v,positions,j),
-            self.at(j).active.id == render, self.at(j).active.vm.frame.pc == 31,
-        ensures ({
-            let p = positions[j];
-            &&& self.at(j) == v[p] && v[p+6].active.vm.frame.pc == 39
-            &&& self.visits[j].test.length_test_steps(fs,render,v[p+6]) && v[p+6].active.id == render
-            &&& self.visits[j].body.visit.at[39] == v[p+6]
-            &&& v[p+6] == self.visits[j].test.points[6]
-            &&& v[p+5].active.vm.stack.last().value == 0
-        }),
-    {
-        let r = self.visits[j];
-        let p = positions[j];
-        assert(self.at(j) == r.test.points[0] && r.test.points[0] == v[p]);
-        r.test.ordinary_loop_guard(fs,bytes,render,v,p);
-        assert(r.body.visit.at[39] == v[p+6]);
-        if v[p+5].active.vm.stack.last().value != 0 {
-            // After Break this edge would pass three arguments to the writer.
-            // The mask offset add at the same edge pops two and pushes one.
-            RenderPublish::ordinary_tail_call(fs,bytes,ordered,render,v,p+7);
-            let x = v[p+27].active.vm;
-            let y = v[p+28].active.vm;
-            assert(v[p+27].call(fs,v[p+28]));
-            assert(y.stack.len()+3 == x.stack.len());
-            RowTrace::ordinary_number_event(0,x,y);
-            blank_prefix(0,x,y);
-            assert(y.stack.len()+1 == x.stack.len());
-            assert(false);
-        }
-    }
-
     // Prove exactly the prefix already visited. Each next PC31 follows
     // from the previous row contract, including the consumed table cells.
     #[verifier::spinoff_prover]
@@ -37943,7 +37916,7 @@ impl RenderLoop {
         v:Seq<RowPoint>,positions:Seq<int>,start:int,k:nat)
         requires vm_prefix(fs,bytes,v), self.ordinary_loop_at(fs,v,positions,start),
             render_rust_operand_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
-            render_publish_code(fs,bytes,render),
+            self.visits.len() == nodes.len(),
             ordered_transition_code(fs,bytes,ordered),
             render_row_state(self.at(0),render,31,source,nodes,obs,views,0), k <= self.visits.len(),
         ensures forall |j:int| 0 <= j < k ==> #[trigger] self.visit(fs,bytes,render,j),
@@ -38017,7 +37990,7 @@ impl RenderLoop {
         v:Seq<RowPoint>,positions:Seq<int>,j:int)
         requires vm_prefix(fs,bytes,v), self.ordinary_loop_body(fs,v,positions,j),
             render_rust_operand_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
-            render_publish_code(fs,bytes,render),
+            j < nodes.len(),
             ordered_transition_code(fs,bytes,ordered), 0 <= j < self.visits.len(), j+1 < positions.len(),
             render_row_state(self.at(j),render,31,source,nodes,obs,views,j),
             0 <= positions[j+1] < v.len(), self.at(j+1) == v[positions[j+1]],
@@ -38026,10 +37999,15 @@ impl RenderLoop {
     {
         let r = self.visits[j];
         let b = r.body.visit.at[39];
-        self.ordinary_loop_visit(fs,bytes,ordered,render,v,positions,j);
-        assert(self.at(j) == r.test.points[0]);
+        let p = positions[j];
+        assert(self.at(j) == r.test.points[0] && r.test.points[0] == v[p]);
+        r.test.ordinary_loop_guard(fs,bytes,render,v,p);
+        if v[p+5].active.vm.stack.last().value != 0 {
+            r.test.render_loop_test(fs,render,v[p+7],source,nodes,obs,views,j);
+            assert(false);
+        }
+        assert(b == v[p+6]);
         r.test.render_loop_test(fs,render,b,source,nodes,obs,views,j);
-        assert(j < nodes.len());
         r.body.ordinary_args_body(fs,bytes,ordered,render,v,positions[j],positions[j+1],
             source,nodes,obs,views,j);
         assert(self.visit(fs,bytes,render,j));
@@ -38045,8 +38023,8 @@ impl RenderLoop {
         v:Seq<RowPoint>,positions:Seq<int>,start:int)
         requires vm_prefix(fs,bytes,v), self.ordinary_loop_at(fs,v,positions,start),
             render_rust_operand_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
-            render_publish_code(fs,bytes,render),
-            ordered_transition_code(fs,bytes,ordered), RenderPublish::ordinary_tail_observed(v,positions),
+            self.visits.len() == nodes.len(),
+            ordered_transition_code(fs,bytes,ordered),
             render_row_state(self.at(0),render,31,source,nodes,obs,views,0),
         ensures self.steps(fs,bytes,render), self.ordinary_loop_result(fs,v,positions),
             self.exit.active.id == render, self.exit.active.vm.frame.pc == 63,
@@ -38059,7 +38037,11 @@ impl RenderLoop {
         let end = positions[n as int];
         self.ordinary_loop_prefix(fs,bytes,ordered,render,source,nodes,obs,views,v,positions,start,n);
         assert(self.at(n as int) == self.stop.points[0] && self.stop.points[0] == v[end]);
-        self.ordinary_loop_stop(fs,bytes,render,v,end);
+        self.stop.ordinary_loop_guard(fs,bytes,render,v,end);
+        if v[end+5].active.vm.stack.last().value == 0 {
+            self.stop.render_loop_test(fs,render,v[end+6],source,nodes,obs,views,n as int);
+            assert(false);
+        }
         self.stop.render_loop_test(fs,render,self.exit,source,nodes,obs,views,n as int);
         reveal(RenderLoop::ordinary_loop_result);
         assert(self.steps(fs,bytes,render));
@@ -38087,7 +38069,7 @@ impl RenderLoop {
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
             run.guard(fs,render,init.body.at[13]), init.steps(fs,bytes,render,runtime),
             init.body.at[26] == copy.at[26], copy.steps(fs,render,26,31), copy.at[31] == v[done],
-            self.ordinary_loop_at(fs,v,positions,done), RenderPublish::ordinary_tail_observed(v,positions),
+            self.ordinary_loop_at(fs,v,positions,done), self.visits.len() == nodes.len(),
         ensures self.steps(fs,bytes,render), copy.at[31] == self.at(0),
             self.ordinary_loop_result(fs,v,positions), positions[0] == done,
             done < positions.last()+7 < v.len(), self.exit == v[positions.last()+7],
@@ -38131,6 +38113,171 @@ impl SumPart {
         assert forall |k:int| a <= k <= b implies #[trigger] x.at[k] == v[offset+k] by {}
         assert forall |k:int| a <= k < b implies
             #[trigger] x.ready[k] == v[offset+k].dispatch_input(fs,v[offset+k+1]) by {}
+    }
+}
+
+impl RustRowPass {
+    // PC52 resumes at PC53 after sixteen steps. Both operand arms
+    // use the same seven snapshots, indexed by PC6..12 and PC13..19.
+    spec fn ordinary_build_pass(fs:Seq<Function>,v:Seq<RowPoint>,p:int) -> RustRowPass {
+        RustRowPass {
+            head: DivHead { at: Seq::new(6,|k:int| v[p+k].active.vm) },
+            body: SumPart::ordinary_projection(fs,v,p+5,39,54,52,15),
+            call: SumPart::ordinary_projection(fs,v,p+19,0,21,12,-7),
+            tail: DivTail { at: Seq::new(5,|k:int| v[p+35+k].active.vm) },
+        }
+    }
+}
+
+impl RustRowLoop {
+    spec fn ordinary_receipts(v:Seq<RowPoint>,i:int) -> bool {
+        &&& forall |k:int| 0 <= k < 3 ==> ({
+            let p = i+40*k;
+            &&& #[trigger] RowTrace::ordinary_number(v,i+40*k+3,10)
+            &&& RowTrace::ordinary_number(v,p+14,0) && RowTrace::ordinary_number(v,p+16,0)
+            &&& RowTrace::ordinary_number(v,p+22,5) && RowTrace::ordinary_number(v,p+23,7)
+            &&& RowTrace::ordinary_number(v,p+37,0)
+        })
+        &&& RowTrace::ordinary_number(v,i+123,10)
+    }
+
+    spec fn ordinary_build_line(fs:Seq<Function>,v:Seq<RowPoint>,c:int) -> RustRowLoop {
+        let i = c+33;
+        RustRowLoop {
+            load: SumPart::ordinary_projection(fs,v,c+1,0,32,32,0),
+            points: Seq::new(4,|k:int| v[i+40*k]),
+            passes: Seq::new(3,|k:int| RustRowPass::ordinary_build_pass(fs,v,i+40*k)),
+            exit: DivHead { at: Seq::new(6,|k:int| v[i+120+k].active.vm) },
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_build_fields(fs:Seq<Function>,v:Seq<RowPoint>,c:int)
+        requires 0 <= c, c+159 < v.len(), Self::ordinary_receipts(v,c+33),
+        ensures Self::ordinary_build_line(fs,v,c).ordinary_fields_at(fs,v,c+33),
+            Self::ordinary_build_line(fs,v,c).load.ordinary_piece_at(fs,v,c+1,0,32),
+    {
+        let i = c+33;
+        let line = Self::ordinary_build_line(fs,v,c);
+        SumPart::ordinary_projection_piece(fs,v,c+1,0,32,32,0,0,32);
+        assert forall |k:int| 0 <= k < 3 implies
+            #[trigger] line.passes[k].ordinary_pass_at(fs,v,i+40*k) by {
+            let p = i+40*k;
+            let pass = line.passes[k];
+            assert(pass == RustRowPass::ordinary_build_pass(fs,v,p));
+            assert(RowTrace::ordinary_number(v,i+40*k+3,10));
+            SumPart::ordinary_projection_piece(fs,v,p+5,39,54,52,15,39,52);
+            SumPart::ordinary_projection_piece(fs,v,p+5,39,54,52,15,53,54);
+            assert(pass.call.ordinary_piece_at(fs,v,p+19,0,5));
+            assert(pass.call.ordinary_piece_at(fs,v,p+25,6,12));
+            assert(pass.call.ordinary_piece_at(fs,v,p+25,13,19));
+            assert(pass.call.ordinary_piece_at(fs,v,p+32,20,21));
+        }
+    }
+}
+
+impl RenderLoop {
+    // VM indices count dispatched instructions, not fuel. Each row has
+    // 24 steps into the row function, 32 to load, three passes of 40,
+    // 6 to leave the field loop, 19 to return, and 6 in the caller.
+    pub open spec fn ordinary_start(run:RenderParse,init:RenderRuntime) -> int {
+        169+run.writes.ready.len() as int+init.machine.ready.len() as int
+    }
+
+    #[verifier::opaque]
+    pub open spec fn ordinary_positions(start:int,n:nat) -> Seq<int> {
+        Seq::new(n+1,|j:int| start+207*j)
+    }
+
+    spec fn ordinary_row_receipts(v:Seq<RowPoint>,p:int) -> bool {
+        &&& RowTrace::ordinary_number(v,p+4,10)
+        &&& RowTrace::ordinary_number(v,p+8,3)
+        &&& RowTrace::ordinary_number(v,p+15,1)
+        &&& RowTrace::ordinary_number(v,p+27,0)
+        &&& RustRowLoop::ordinary_receipts(v,p+56)
+        &&& RowTrace::ordinary_number(v,p+204,0)
+    }
+
+    // Only coverage through the request and numeric events are observed.
+    // The loop decisions and the row/operand projections are proved below.
+    #[verifier::opaque]
+    pub closed spec fn ordinary_observations(v:Seq<RowPoint>,start:int,n:nat) -> bool {
+        &&& 5 <= start && start+207*n+38 < v.len()
+        &&& RowTrace::ordinary_number(v,start+207*n+4,10)
+        &&& forall |j:int| 0 <= j < n ==> #[trigger] Self::ordinary_row_receipts(v,start+207*j)
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn ordinary_build_copy(fs:Seq<Function>,v:Seq<RowPoint>,start:int) -> SumPart {
+        SumPart::ordinary_projection(fs,v,start-5,26,31,31,0)
+    }
+
+    spec fn ordinary_build_test(fs:Seq<Function>,v:Seq<RowPoint>,p:int) -> RowTrace {
+        RowTrace {
+            points: v.subrange(p,p+7),
+            ready: Seq::new(6,|k:int| v[p+k].dispatch_input(fs,v[p+k+1])),
+        }
+    }
+
+    spec fn ordinary_build_visit(fs:Seq<Function>,v:Seq<RowPoint>,p:int) -> RenderVisit {
+        RenderVisit {
+            test: Self::ordinary_build_test(fs,v,p),
+            body: RenderRowCall {
+                visit: SumPart::ordinary_projection(fs,v,p+6,39,62,56,177),
+                line: RustRowLoop::ordinary_build_line(fs,v,p+23),
+                end: RustRowEnd::ordinary_suffix(fs,v,p+182),
+            },
+        }
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn ordinary_build_rows(fs:Seq<Function>,v:Seq<RowPoint>,start:int,n:nat) -> RenderLoop {
+        RenderLoop {
+            visits: Seq::new(n,|j:int| Self::ordinary_build_visit(fs,v,start+207*j)),
+            stop: Self::ordinary_build_test(fs,v,start+207*n),
+            exit: v[start+207*n+7],
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_build_visit_at(fs:Seq<Function>,v:Seq<RowPoint>,p:int)
+        requires 0 <= p, p+207 < v.len(), Self::ordinary_row_receipts(v,p),
+        ensures Self::ordinary_build_visit(fs,v,p).test.ordinary_loop_at(fs,v,p),
+            Self::ordinary_build_visit(fs,v,p).body.ordinary_args_at(fs,v,p,p+207),
+    {
+        let body = Self::ordinary_build_visit(fs,v,p).body;
+        SumPart::ordinary_projection_piece(fs,v,p+6,39,62,56,177,39,56);
+        SumPart::ordinary_projection_piece(fs,v,p+6,39,62,56,177,57,62);
+        RustRowLoop::ordinary_build_fields(fs,v,p+23);
+        assert(body.line.points[3] == v[p+176]);
+        assert(body.ordinary_child_at(fs,v,p+23,p+182));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_build_loop(fs:Seq<Function>,v:Seq<RowPoint>,start:int,n:nat)
+        requires Self::ordinary_observations(v,start,n),
+        ensures Self::ordinary_build_copy(fs,v,start).ordinary_piece_at(fs,v,start-5,26,31),
+            Self::ordinary_build_rows(fs,v,start,n).visits.len() == n,
+            Self::ordinary_build_rows(fs,v,start,n).ordinary_loop_at(fs,v,Self::ordinary_positions(start,n),start),
+            Self::ordinary_positions(start,n).last() == start+207*n,
+            start+207*n+38 < v.len(),
+    {
+        reveal(RenderLoop::ordinary_observations);
+        reveal(RenderLoop::ordinary_build_copy);
+        reveal(RenderLoop::ordinary_positions);
+        reveal(RenderLoop::ordinary_build_rows);
+        let rows = Self::ordinary_build_rows(fs,v,start,n);
+        let positions = Self::ordinary_positions(start,n);
+        SumPart::ordinary_projection_piece(fs,v,start-5,26,31,31,0,26,31);
+        reveal(RenderLoop::ordinary_loop_at);
+        assert forall |j:int| 0 <= j < n implies
+            #[trigger] rows.ordinary_loop_body(fs,v,positions,j) by {
+            let p = start+207*j;
+            assert(Self::ordinary_row_receipts(v,start+207*j));
+            assert(positions[j] == p && positions[j+1] == p+207);
+            assert(rows.visits[j] == Self::ordinary_build_visit(fs,v,p));
+            Self::ordinary_build_visit_at(fs,v,p);
+        }
     }
 }
 
@@ -38219,14 +38366,6 @@ impl RenderPublish {
 }
 
 impl RenderPublish {
-    // The first nested call after the last guard increases the depth.
-    // Retain this observation and coverage up to the save request.
-    pub open spec fn ordinary_tail_observed(v:Seq<RowPoint>,positions:Seq<int>) -> bool {
-        let end = positions.last();
-        &&& positions.len() > 0 && 0 <= end && end+38 < v.len()
-        &&& v[end+9].callers.len() < v[end+10].callers.len()
-    }
-
     pub open spec fn ordinary_writer(fs:Seq<Function>,v:Seq<RowPoint>,p:int,render:usize) -> bool {
         let w = v[p+21];
         &&& 0 <= p && p+31 < v.len()

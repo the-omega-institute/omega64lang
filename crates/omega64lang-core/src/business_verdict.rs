@@ -170,6 +170,53 @@ pub open spec fn verified(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
         #[trigger] input::inputs(source, expected, nodes, goals, names())
         ==> translation(source, expected, rust, reference, head, nodes, goals)
 }
+
+/// The emitted entry has a unique decoding independently of any external prefix or goal file.
+pub(crate) proof fn saved_entry(
+    rust: Seq<u8>, head: Seq<u8>, nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>,
+)
+    requires
+        graph::closed(nodes, goals),
+        rust == head + render::statement_body(render::canonical_statements(nodes), names()),
+    ensures
+        render::exact_entry(rust.skip(head.len() as int), nodes, names()),
+        graph::rendered(nodes, render::canonical_statements(nodes)),
+        executions(rust.skip(head.len() as int), render::canonical_statements(nodes), goals),
+        forall |i: int| 0 <= i < nodes.len() ==>
+            #[trigger] graph::front_operands(goals[i], nodes[i].refs),
+{
+    canonical_rows(nodes, goals);
+    let rows = render::canonical_statements(nodes);
+    let entry = rust.skip(head.len() as int);
+    vstd::assert_seqs_equal!(entry, render::statement_body(rows, names()));
+    render::unique_entry(entry, nodes, names());
+    assert(graph::rendered(nodes, rows));
+    traces(nodes, goals, entry);
+}
+
+/// The receiver and the saved-file proof use the same independent candidate conditions.
+pub(crate) proof fn saved_verdict(
+    source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>, reference: Seq<u8>, head: Seq<u8>,
+    nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>, views: Seq<crate::Layout>,
+)
+    requires
+        candidate(source, expected, rust, reference, nodes, goals, views, head.len() as int),
+        head == reference.take(head.len() as int),
+    ensures
+        admissible(source, expected, rust, reference),
+        verified(source, expected, rust, reference, head),
+        translation(source, expected, rust, reference, head, nodes, goals),
+{
+    saved_entry(rust, head, nodes, goals);
+    assert(exists |v: Seq<crate::Layout>| #[trigger] v.len() == nodes.len()
+        && graph::view_prefix(nodes, v));
+    assert(translation(source, expected, rust, reference, head, nodes, goals));
+    assert forall |n: Seq<graph::RawNode>, g: Seq<graph::Observation>|
+        #[trigger] input::inputs(source, expected, n, g, names())
+        implies translation(source, expected, rust, reference, head, n, g) by {
+        input::unique_inputs(source, expected, names(), nodes, goals, n, g);
+    }
+}
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
@@ -284,22 +331,7 @@ pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8
         Ok(_views) => {
             #[cfg(verus_keep_ghost)]
             proof! {
-                assert(candidate(source@, expected@, rust@, reference@, nodes@, goals@,
-                    _views@, head@.len() as int));
-                assert(admissible(source@, expected@, rust@, reference@));
-                assert(graph::view_prefix(nodes@, _views@));
-                assert(exists |v: Seq<crate::Layout>| #[trigger] v.len() == nodes.len()
-                    && graph::view_prefix(nodes@, v));
-                traces(nodes@, goals@, rust@.skip(head@.len() as int));
-                assert(translation(source@, expected@, rust@, reference@, head@, nodes@, goals@));
-                assert forall |n: Seq<graph::RawNode>, g: Seq<graph::Observation>|
-                    #[trigger] input::inputs(source@, expected@, n, g, names())
-                    implies translation(source@, expected@, rust@, reference@, head@, n, g) by {
-                    input::unique_inputs(source@, expected@, names(), nodes@, goals@, n, g);
-                }
-                assert(exists |n: Seq<graph::RawNode>, g: Seq<graph::Observation>|
-                    #[trigger] translation(source@, expected@, rust@, reference@, head@, n, g));
-                assert(verified(source@, expected@, rust@, reference@, head@));
+                saved_verdict(source@, expected@, rust@, reference@, head@, nodes@, goals@, _views@);
             }
             return Ok(head);
         }

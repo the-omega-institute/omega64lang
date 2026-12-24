@@ -8349,6 +8349,7 @@ mod call_regressions {
             let back = take(53, start+59, k as u64, &text);
             assert_eq!(back.stack, [literal(0)]);
             let next = take(32, start+68, k as u64+1, &text);
+            assert_eq!(head.step, entry+32+40*k);
             assert_eq!((call.step, back.step, next.step), (head.step+18, call.step+16, head.step+40));
             let ticks = steps[head.step].ticks;
             for (offset, pc, elapsed) in [(4,36,7), (5,39,8), (17,51,28), (39,58,68)] {
@@ -8453,11 +8454,17 @@ mod call_regressions {
             stack(56));
     }
 
+    // 24 visits through the call, rust_row (three 40-step operands), six to resume the loop.
+    const ROW_STEPS: usize = 24 + (32 + 3*40 + 6 + 19) + 6; // 207
+    const ROW_TICKS: usize = 346;
+
     fn ordinary_render_exits_only_after_break(
         fs: &[Function], start: usize, head: usize, rust: usize, rows: &[u64], intro: &str,
     ) {
         let render = front_id(fs, "fn render ");
-        let done = start + 346*2 + 11;
+        assert_eq!(rows.len(), 22);
+        let count = rows.len()/11;
+        let done = start + ROW_TICKS*count + 11;
         // Follow the same nested render in ordinary main through both rows and the exit test.
         let mut input = interpreter(fs, done);
         input.stats.watch_rust_row = Some((front_id(fs, "fn rust_row "), intro.len()));
@@ -8470,21 +8477,19 @@ mod call_regressions {
         let steps = &vm.stats.selector.as_ref().unwrap().steps;
         assert_eq!(fs[render].code[35].kind, Kind::Op(10));
         assert_eq!(fs[render].code[56].kind, Kind::Call(front_id(fs, "fn rust_row ")));
-        assert_eq!(rows.len(), 22);
         let mut heads = steps.iter().enumerate().filter_map(|(i, s)| {
             (s.id == render && s.frame_start == 116 && s.frame.pc == 31).then_some(i)
-        }).peekable();
-        for row in 0..=2 {
-            let i = heads.next().unwrap();
-            if row == 0 {
-                assert_eq!(i, head);
-            } else {
+        });
+        for row in 0..=count {
+            let i = head+ROW_STEPS*row;
+            assert_eq!(heads.next(), Some(i));
+            if row > 0 {
                 let back = &steps[i-1];
                 assert_eq!((back.id, back.frame_start, fs[render].code[back.frame.pc].kind),
                     (render, 116, Kind::End(Some(31))));
             }
-            let t = start + 346*row;
-            let branch = if row == 2 { 37 } else { 39 };
+            let t = start + ROW_TICKS*row;
+            let branch = if row == count { 37 } else { 39 };
             for (offset, pc, cost, height) in [
                 (0,31,0,0), (1,32,1,0), (2,33,2,1), (3,34,3,2),
                 (4,35,6,2), (5,36,10,1), (6,branch,11,0),
@@ -8499,12 +8504,12 @@ mod call_regressions {
             eprintln!("step={i} ticks={t} len={:?} eq={:?} result={result:?} next={branch}", cut(3), cut(4));
             assert_eq!((cursor.value, cursor.origin.is_some()), (11*row as u64, row != 0));
             assert_eq!(cut(3), [cursor, literal(42)]);
-            assert_eq!(cut(4), [cursor, literal(22)]);
-            assert_eq!((result.value, result.origin.is_some()), (u64::from(row == 2), true));
+            assert_eq!(cut(4), [cursor, literal(rows.len() as u64)]);
+            assert_eq!((result.value, result.origin.is_some()), (u64::from(row == count), true));
             let after = steps[i+5].after.unwrap();
             assert_eq!((after.next, after.end, after.ticks), (Some(branch), i+6, t+11));
-            if row < 2 {
-                check_ordinary_row_call(&vm, i, *heads.peek().unwrap(), row, rows[11*row], rust, cursor);
+            if row < count {
+                check_ordinary_row_call(&vm, i, i+ROW_STEPS, row, rows[11*row], rust, cursor);
             } else {
                 // Break has a distinct step even though it costs zero ticks.
                 assert_eq!(fs[render].code[37].kind, Kind::Break(63));
@@ -8861,6 +8866,7 @@ mod call_regressions {
     }
 
     const PAIR_SOURCE: &[u8] = b"plus 1 0 0\ntimes $0 2 0\n";
+    const PAIR_GOALS: &[u8] = b"plus 1 0 0 1\ntimes 1 2 0 2\n";
 
     #[test]
     fn render_vm_keeps_the_parsed_table_and_checks_only_genesis_length() {
@@ -9313,13 +9319,32 @@ mod call_regressions {
     );
 
     fn ordinary_tail_through_first_save(
-        vm: &Interpreter<'_>, call: usize, args: &[Word], entry: usize, save: usize,
+        vm: &Interpreter<'_>, rows: &[u64], resume: usize, call: usize, args: &[Word], entry: usize, save: usize,
     ) {
         let fs = vm.functions;
         let render = front_id(fs, "fn render ");
         let publish = front_id(fs, "fn publish ");
         let steps = &vm.stats.selector.as_ref().unwrap().steps;
-        let head = steps.iter().rposition(|s| s.id == render && s.frame.pc == 31).unwrap();
+        // Start from the independent parse and the observed machine return, not the writer.
+        let machine = &steps[resume+21];
+        assert_eq!((machine.id, machine.frame_start, machine.frame.pc), (render, 116, 19));
+        let returned = machine.after.unwrap();
+        assert_eq!((returned.next, returned.ticks), (Some(20), machine.ticks+MACHINE_TICKS));
+        let copy = &steps[returned.end+19];
+        assert_eq!((copy.id, copy.frame_start, copy.frame.pc, copy.ticks),
+            (render, 116, 26, returned.ticks+24));
+        let first = returned.end+24;
+        let count = rows.len()/11;
+        assert_eq!(vm.heap.buffers()[42], rows);
+        for row in 0..=count {
+            let i = first+ROW_STEPS*row;
+            let s = &steps[i];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks),
+                (render, 116, 31, returned.ticks+32+ROW_TICKS*row));
+            assert_eq!(steps[i+6].frame.pc, if row == count { 37 } else { 39 });
+        }
+        let head = first+ROW_STEPS*count;
+        assert_eq!(steps.iter().rposition(|s| s.id == render && s.frame.pc == 31), Some(head));
         let tail = head+7;
         assert_eq!(tail+20, call);
         let start = steps[head].ticks;
@@ -9348,21 +9373,28 @@ mod call_regressions {
             assert_eq!((s.id, s.frame_start, s.frame, s.ticks, s.stack_len),
                 (publish, call+1, ReplayFrame { pc, depth: 3, base: 0 }, ticks, height));
         }
-        let request = call+11;
+        let request = head+38;
+        assert_eq!(request, call+11);
         assert_eq!(fs[publish].code[10].kind, Kind::Op(24));
         let after = steps[request].after.unwrap();
         assert_eq!((after.next, after.end, after.ticks), (Some(11), request+1, save+3));
         assert!(steps[request+1].after.is_none() && steps.len() == request+2);
-        eprintln!("head={head} tail={tail} close={close:?} call={call} args={args:?} entry={entry} request={request} ticks={save}");
+        eprintln!("parse={resume} PC20={} first={first} count={count} head={head} tail={tail} close={close:?}",
+            returned.end);
+        eprintln!("call={call} args={args:?} entry={entry} request={request} ticks={save} saved={}", after.end);
     }
 
     #[test]
     fn ordinary_main_saves_rust_before_publish_returns() {
+        use crate::business::check_business;
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
         let expected = format!("{prefix}fn main(){{\n{PAIR_BODY}}}\n");
-        let (_, parse, _, _) = observe_parse(COMPILER, PAIR_SOURCE);
-        let writes = parse.ticks - parse.parse_start.unwrap().0 - 1; // exclude the final Get
-        let entry = 189 + writes + 346*2 + 112 + MACHINE_TICKS;
+        let trusted = format!("{prefix}fn main(){{\n}}\n");
+        let at = expected.rfind(",v0,").unwrap()+1;
+        let line = 1 + expected[..at].bytes().filter(|&b| b == b'\n').count();
+        let (rows, returned, resume) = ordinary_parse_return();
+        let writes = returned - 197 - 1; // exclude the final Get
+        let entry = 189 + writes + ROW_TICKS*(rows.len()/11) + 112 + MACHINE_TICKS;
         let save = entry + 2 + 1 + 2*(2+3) + 2; // buf, store, two appends, two loads
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let render = front_id(&fs, "fn render ");
@@ -9400,7 +9432,7 @@ mod call_regressions {
             }
             let (vm, stack, err) = ordinary_render(input, code, PAIR_SOURCE);
             if extra == 3 {
-                ordinary_tail_through_first_save(&vm, call, &[stem, ext, data], entry, save);
+                ordinary_tail_through_first_save(&vm, &rows, resume, call, &[stem, ext, data], entry, save);
             }
             assert_eq!(vm.stats.instructions as usize-1, call+1+pc);
             let why = if wrong { "unexpected self output name" } else { "tick limit exceeded" };
@@ -9418,7 +9450,17 @@ mod call_regressions {
             if pc == 10 { assert!(vm.files.rust.is_none() && vm.files.nodes.is_none()); }
             else {
                 assert!(vm.files.nodes.is_none());
-                assert_eq!(vm.files.rust.as_deref().unwrap(), expected.as_bytes());
+                let saved = vm.files.rust.as_deref().unwrap();
+                assert_eq!(saved, expected.as_bytes());
+                // Keep the actual file fixed. The first result and the literal are both one.
+                let check = |source: &[u8], goals: &[u8]| check_business(source, goals, saved, trusted.as_bytes());
+                assert_eq!(check(PAIR_SOURCE, PAIR_GOALS).unwrap(), prefix.as_bytes());
+                let wiring = check(b"plus 1 0 0\ntimes 1 2 0\n", PAIR_GOALS).unwrap_err();
+                assert_eq!(wiring, format!("business Rust row 1: line {line}, byte {at}: expected 0x31, got 0x76"));
+                let goal = check(PAIR_SOURCE, b"plus 1 0 0 1\ntimes 1 2 0 3\n").unwrap_err();
+                assert_eq!(goal, "business goal row 1: K5 Rule(1)");
+                assert_eq!(check(PAIR_SOURCE, PAIR_GOALS).unwrap(), prefix.as_bytes());
+                eprintln!("PC={pc} saved={} buffer={} restored after {wiring} and {goal}", saved.len(), content.len());
             }
             eprintln!("W={writes}, PC={pc}, extra={extra}, ticks={}, left={left}, stack={stack:?}, name={}, data={}, rust_saved={}, {err}",
                 vm.stats.ticks, String::from_utf8(label).unwrap(), content.len(), vm.files.rust.is_some());
@@ -9432,7 +9474,7 @@ mod call_regressions {
     fn render_publish_saves_the_complete_program_and_exposes_bad_tail_bytes() {
         use crate::business::check_business;
         let src = PAIR_SOURCE;
-        let goals = b"plus 1 0 0 1\ntimes 1 2 0 2\n";
+        let goals = PAIR_GOALS;
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
         let trusted = format!("{prefix}fn main(){{\n}}\n");
         let body = PAIR_BODY;
