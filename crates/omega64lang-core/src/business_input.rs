@@ -1334,6 +1334,47 @@ proof fn source_row(
     }
 }
 
+// Moving over a blank physical line does not consume a logical row. All
+// later source positions must agree with the original scan from byte zero.
+pub(crate) closed spec fn line_cursor(s:Seq<u8>,p:int,k:int,n:int) -> bool {
+    forall |h:int| k <= h ==> #[trigger] source_line(s,p,k,n,h) == source_line(s,0,0,0,h)
+}
+
+pub(crate) proof fn line_cursor_start(s:Seq<u8>)
+    ensures line_cursor(s,0,0,0),
+{}
+
+pub(crate) proof fn line_cursor_step(s:Seq<u8>,p:int,k:int,n:int)
+    requires line_cursor(s,p,k,n),0 <= p < s.len(), ({
+        let lf = stop(s,p,s.len() as int,Scan::Line);
+        p < (if lf < s.len() {lf+1} else {lf}) <= s.len()
+    }),
+    ensures ({
+        let lf = stop(s,p,s.len() as int,Scan::Line);
+        let next = if lf < s.len() {lf+1} else {lf};
+        let end = stop(s,p,lf,Scan::Content);
+        let skip = stop(s,p,end,Scan::Blank) == end;
+        &&& line_cursor(s,next,if skip {k} else {k+1},n+1)
+        &&& !skip ==> forall |j:int| 0 <= j < 3 ==> {
+            let (a,b) = crate::front_guard::field_at(s,p,end,(j+1) as nat);
+            #[trigger] operand_text(s,k,j) == s.subrange(a,b)
+        }
+    }),
+{
+    let lf = stop(s,p,s.len() as int,Scan::Line);
+    let next = if lf < s.len() {lf+1} else {lf};
+    let end = stop(s,p,lf,Scan::Content);
+    let skip = stop(s,p,end,Scan::Blank) == end;
+    let r = if skip {k} else {k+1};
+    assert forall |h:int| r <= h implies
+        #[trigger] source_line(s,next,r,n+1,h) == source_line(s,0,0,0,h) by {
+        assert(source_line(s,p,k,n,h) == source_line(s,0,0,0,h));
+    }
+    if !skip {
+        assert(source_line(s,0,0,0,k) == source_line(s,p,k,n,k));
+    }
+}
+
 /// Operand zero follows the instruction name. Keep the original reference
 /// and radix prefixes in the returned slice.
 pub(crate) closed spec fn operand_text(s: Seq<u8>, k: int, n: int) -> Seq<u8> {
