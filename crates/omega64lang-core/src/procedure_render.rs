@@ -47,7 +47,38 @@ pub open spec fn pops(args: usize, n: nat) -> Seq<u8>
     decreases n,
 {
     if n == 0 { Seq::empty() }
-    else { pops(args, (n-1) as nat) + b"r["@ + decimal((args-n) as u64) + b"]=h.take();\n"@ }
+    else { pops(args, (n-1) as nat)
+        + crate::control::local_statement(crate::control::Local::Set((args-n) as usize)) }
+}
+
+/// k counts the completed takes, in execution order. Decimal slot
+/// numbers have variable width, so use the encoded prefix for the cut.
+#[verifier::spinoff_prover]
+proof fn take_span(args: usize, n: nat, k: nat)
+    requires k < n <= args,
+    ensures ({
+        let lo = pops(args, k).len() as int;
+        let hi = pops(args, k+1).len() as int;
+        &&& lo < hi <= pops(args, n).len()
+        &&& pops(args, n).subrange(lo, hi)
+            == crate::control::local_statement(crate::control::Local::Set((args-1-k) as usize))
+    }),
+    decreases n,
+{
+    let lo = pops(args, k).len() as int;
+    let hi = pops(args, k+1).len() as int;
+    let old = pops(args, (n-1) as nat);
+    let text = pops(args, n);
+    reveal(pops);
+    if n == k+1 {
+        let slot = (args-1-k) as usize;
+        let row = crate::control::local_statement(crate::control::Local::Set(slot));
+        assert(text == old + row);
+        assert_seqs_equal!(text.subrange(lo, hi), row);
+    } else {
+        take_span(args, (n-1) as nat, k);
+        assert_seqs_equal!(text.subrange(lo, hi), old.subrange(lo, hi));
+    }
 }
 
 pub open spec fn open_function(prev: Output, id: usize, f: Function) -> Cursor {
@@ -277,7 +308,7 @@ fn begin(rust: &mut Vec<u8>, nodes: &mut Vec<u8>, id: usize, f: &Function) {
     ))]
     while slot > 0 {
         slot -= 1;
-        append(rust, b"r[");
+        append(rust, crate::control::LOCAL_SET);
         write_decimal(rust, slot as u64);
         append(rust, b"]=h.take();\n");
     }
@@ -646,6 +677,196 @@ proof fn prove_local_stop(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
     }
 }
 
+/// At entry the local array is zeroed. After k successful takes only
+/// the last k argument slots have been written, from right to left.
+pub open spec fn entry_slots(f: Function, stack: Seq<u64>, k: nat) -> Seq<u64> {
+    Seq::new(f.slots as nat, |j: int|
+        if f.args-k <= j < f.args { stack[stack.len()-f.args+j] } else { 0u64 })
+}
+
+pub open spec fn entry_take(f: Function, stack: Seq<u64>, fuel: usize, k: nat,
+    rust: Seq<u8>, start: int) -> bool {
+    let slot = (f.args-1-k) as usize;
+    let op = crate::control::Local::Set(slot);
+    let lo = start + pops(f.args, k).len();
+    let hi = start + pops(f.args, k+1).len();
+    let s = stack.take(stack.len()-k);
+    let v = entry_slots(f, stack, k);
+    let left = (fuel-k) as usize;
+    &&& k < f.args && k <= fuel && k < stack.len()
+    &&& left+k == fuel && slot < f.slots
+    &&& 0 <= lo < hi <= rust.len()
+    &&& rust.subrange(lo, hi) == crate::control::local_statement(op)
+    &&& if k < fuel {
+        &&& entry_slots(f, stack, k+1)[slot as int] == stack[stack.len()-1-k]
+        &&& physical_local(op, s, v, left)
+            == (stack.take(stack.len()-1-k), entry_slots(f, stack, k+1), Ok(()))
+    } else {
+        physical_local(op, s, v, left) == (s, v, Err(LocalFault::Fuel))
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn entry_step(p: Positions, fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    id: usize, stack: Seq<u64>, fuel: usize, k: nat)
+    requires id < fs.len(), p.located(fs, bytes, id, files),
+        fs[id as int].args <= fs[id as int].slots, fs[id as int].args <= stack.len(),
+        k < fs[id as int].args, k <= fuel,
+    ensures entry_take(fs[id as int], stack, fuel, k, files.rust,
+        p.before.rust.len() + header(id, fs[id as int]).len() as int),
+{
+    let f = fs[id as int];
+    let all = pops(f.args, f.args as nat);
+    let before = p.before.rust;
+    let head = header(id, f);
+    let start = before.len() + head.len() as int;
+    let full = open_function(p.before, id, f).out.rust;
+    take_span(f.args, f.args as nat, k);
+    let lo = pops(f.args, k).len() as int;
+    let hi = pops(f.args, k+1).len() as int;
+    assert_seqs_equal!(files.rust.subrange(start+lo, start+hi), all.subrange(lo, hi), j => {
+        assert(files.rust.take(full.len() as int)[start+lo+j] == full[start+lo+j]);
+        assert(full[start+lo+j] == all[lo+j]);
+    });
+    let s = stack.take(stack.len()-k);
+    let slot = f.args-1-k;
+    if k < fuel {
+        assert(s.last() == stack[stack.len()-1-k]);
+        assert_seqs_equal!(s.drop_last(), stack.take(stack.len()-1-k));
+        assert_seqs_equal!(entry_slots(f, stack, k).update(slot, s.last()),
+            entry_slots(f, stack, k+1), j => {
+                if j == slot { assert(stack.len()-f.args+j == stack.len()-1-k); }
+            });
+    }
+}
+
+pub open spec fn entry_prefix(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    id: usize, a: crate::procedure::ReplayState) -> bool {
+    let f = fs[id as int];
+    let s = values(a.stack);
+    &&& a.frame.base + f.args <= s.len()
+    &&& entry_slots(f, s, 0) == Seq::new(f.slots as nat, |_: int| 0u64)
+    &&& exists |p: Positions| #[trigger] p.located(fs, bytes, id, files)
+        && forall |k:nat| k < f.args && k <= a.fuel ==>
+            #[trigger] entry_take(f, s, a.fuel, k, files.rust,
+                p.before.rust.len() + header(id, f).len() as int)
+}
+
+#[verifier::spinoff_prover]
+proof fn entry_prefix_proof(fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize,
+    a: crate::procedure::ReplayState)
+    requires indexed(fs, bytes, files), id < fs.len(), fs[id as int].args <= fs[id as int].slots,
+        a.frame.base + fs[id as int].args <= a.stack.len(),
+    ensures entry_prefix(fs, bytes, files, id, a),
+{
+    let f = fs[id as int];
+    let s = values(a.stack);
+    assert(has_positions(fs, bytes, files, id));
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files);
+    assert_seqs_equal!(entry_slots(f, s, 0), Seq::new(f.slots as nat, |_: int| 0u64));
+    assert forall |k:nat| k < f.args && k <= a.fuel implies
+        #[trigger] entry_take(f, s, a.fuel, k, files.rust,
+            p.before.rust.len() + header(id, f).len() as int) by {
+        entry_step(p, fs, bytes, files, id, s, a.fuel, k);
+    }
+}
+
+
+/// The successful call edge consumes exactly the paid prefix and initializes
+/// the callee slots from the caller stack.
+pub open spec fn entry_done(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    q: RowPoint, r: RowPoint) -> bool {
+    let a = q.active;
+    if let Kind::Call(id) = a.kind(fs) {
+        let f = fs[id as int];
+        let s = values(a.vm.stack);
+        &&& entry_prefix(fs, bytes, files, id, a.vm)
+        &&& r.active.id == id && r.active.vm.frame.pc == 0
+        &&& r.active.vm.fuel + f.args == a.vm.fuel
+        &&& values(r.active.vm.stack) == s.take(s.len()-f.args)
+        &&& values(r.active.slots) == entry_slots(f, s, f.args as nat)
+    } else { true }
+}
+
+#[verifier::spinoff_prover]
+proof fn entry_done_proof(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    q: RowPoint, r: RowPoint)
+    requires indexed(fs, bytes, files),
+        crate::procedure::valid_program(fs, crate::procedure::PRIMITIVES@),
+        flow::action(fs, q, r),
+    ensures entry_done(fs, bytes, files, q, r),
+{
+    let a = q.active;
+    if let Kind::Call(id) = a.kind(fs) {
+        let f = fs[id as int];
+        let s = values(a.vm.stack);
+        assert(id < fs.len());
+        assert(crate::procedure::valid_function(fs, crate::procedure::PRIMITIVES@, id as int));
+        assert(f.args <= f.slots);
+        assert(a.vm.frame.base + f.args <= a.vm.stack.len());
+        entry_prefix_proof(fs, bytes, files, id, a.vm);
+        let base = r.active.vm.frame.base as int;
+        assert(base + f.args == s.len());
+        let args = s.skip(base);
+        let zeros = Seq::new((f.slots-f.args) as nat, |_: int| 0u64);
+        assert(values(r.active.slots) == args + zeros);
+        assert_seqs_equal!(values(r.active.slots), entry_slots(f, s, f.args as nat), j => {
+            if j < f.args { assert((args+zeros)[j] == s[base+j]); }
+            else { assert((args+zeros)[j] == 0u64); }
+        });
+    }
+}
+
+/// Frame rejection precedes every take. Exhaustion stops exactly at k=fuel
+/// in the located prefix, before writing that slot or touching the caller.
+pub open spec fn entry_stop(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, end: Stopped, fault: DriveFault) -> bool {
+    let q = path.v.last();
+    let a = q.active.vm;
+    let s = values(a.stack);
+    if let Kind::Call(id) = q.active.kind(fs) {
+        let f = fs[id as int];
+        let pos = fs[q.active.id as int].code@[a.frame.pc as int].pos;
+        &&& end.heap == q.heaps.last() && end.files == q.files && end.segment == path.seg.last()
+        &&& if crate::control::shared_call_allowed(q.active.id, id, f.args,
+            a.frame.depth, a.frame.base, a.stack.len()) {
+            &&& fault == DriveFault::Enter(q.active.id, pos, Some(crate::control::Fault::Fuel))
+            &&& a.fuel < f.args && end.fuel == 0 && a.frame.base < end.stack.len()
+            &&& values(end.stack) == s.take(s.len()-a.fuel)
+            &&& entry_prefix(fs, bytes, files, id, a)
+        } else {
+            &&& fault == DriveFault::Enter(q.active.id, pos, Some(crate::control::Fault::Stack))
+            &&& end.stack == a.stack && end.fuel == a.fuel
+        }
+    } else { true }
+}
+
+#[verifier::spinoff_prover]
+proof fn entry_stop_proof(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, end: Stopped, fault: DriveFault)
+    requires indexed(fs, bytes, files), path.failed(fs, bytes, end, fault),
+    ensures entry_stop(fs, bytes, files, path, end, fault),
+{
+    let q = path.v.last();
+    let a = q.active.vm;
+    if let Kind::Call(id) = q.active.kind(fs) {
+        let f = fs[id as int];
+        match fault {
+            DriveFault::Enter(_, _, Some(crate::control::Fault::Fuel)) => {
+                assert(id < fs.len());
+                assert(crate::procedure::valid_function(fs, crate::procedure::PRIMITIVES@, id as int));
+                entry_prefix_proof(fs, bytes, files, id, a);
+                let s = values(a.stack);
+                assert_seqs_equal!(values(end.stack), s.take(s.len()-a.fuel));
+            },
+            DriveFault::Enter(_, _, Some(crate::control::Fault::Stack)) => {
+                assert_seqs_equal!(end.stack, a.stack);
+            },
+            _ => { assert(false); },
+        }
+    }
+}
+
 /// Physical values for non-buffer primitives in bootstrap mode. Index 23
 /// always fails, so it cannot occur on a successful edge.
 pub open spec fn word_action(fs: Seq<Function>, q: RowPoint, r: RowPoint) -> bool {
@@ -809,6 +1030,7 @@ pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
         &&& q.vm_step(fs, bytes, r)
         &&& local_effect(fs, q, r)
         &&& flow::action(fs, q, r)
+        &&& entry_done(fs, bytes, files, q, r)
         &&& primitive(fs, q, r)
         &&& statement::buffer_action(fs, bytes, q, r)
         &&& q.record_answer(fs, r, &path.seg[i], &path.seg[i+1])
@@ -859,6 +1081,7 @@ pub proof fn project(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Dri
             assert(v[i].record_step(fs, bytes, v[i+1], &s[i], &s[i+1]));
             prove_local(fs, bytes, path, i);
             flow::prove_action(fs, bytes, v[i], v[i+1]);
+            entry_done_proof(fs, bytes, files, v[i], v[i+1]);
             prove_primitive(fs, bytes, path, i);
             statement::prove_buffer(fs, bytes, v[i], v[i+1]);
             assert(v[i].record_answer(fs, v[i+1], &s[i], &s[i+1]));
@@ -918,7 +1141,7 @@ pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, spli
             &&& forall |path: DrivePath| #[trigger] record_run(fs, bytes, path.v, path.seg)
                 ==> projected(fs, bytes, files, path)
             &&& forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs, bytes, end, fault)
-                ==> local_stop(fs, path, end, fault)
+                ==> local_stop(fs, path, end, fault) && entry_stop(fs, bytes, files, path, end, fault)
         },
         AuditError::Files(saved) => {
             &&& bound
@@ -968,8 +1191,9 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
                 }
                 assert(crate::front_guard::drive_failed(&start, &root, fs@, bytes@, budget, e));
                 assert forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs@, bytes@, end, e)
-                    implies local_stop(fs@, path, end, e) by {
+                    implies local_stop(fs@, path, end, e) && entry_stop(fs@, bytes@, files, path, end, e) by {
                     prove_local_stop(fs@, bytes@, path, end, e);
+                    entry_stop_proof(fs@, bytes@, files, path, end, e);
                 }
             }
             return Err(AuditError::Drive(e, root.heap, root.segment.ordinal()));
