@@ -327,6 +327,8 @@ pub open spec fn valid_program(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires id < fs.len(),
     ensures out.is_ok() ==> valid_function(fs@, ops@, id as int),
+        out.is_ok() ==> fs@[id as int].code@.len() <= usize::MAX,
+        out.is_err() ==> out.unwrap_err() <= fs@[id as int].code@.len(),
 ))]
 fn check_function(fs: &[Function], ops: &[(&str, usize, usize)], id: usize) -> Result<(), usize> {
     let f = &fs[id];
@@ -368,6 +370,13 @@ fn check_function(fs: &[Function], ops: &[(&str, usize, usize)], id: usize) -> R
 /// not taken on this particular input. Errors identify a function and pc.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_ok() ==> valid_program(fs@, ops@),
+        out.is_ok() ==> forall |i: int| 0 <= i < fs.len() ==>
+            #[trigger] fs@[i].code@.len() <= usize::MAX,
+        out.is_err() ==> ({
+            let (id, pc) = out.unwrap_err();
+            if fs.len() == 0 { id == 0 && pc == 0 }
+            else { id < fs.len() && pc <= fs@[id as int].code@.len() }
+        }),
 ))]
 pub fn check_program(fs: &[Function], ops: &[(&str, usize, usize)]) -> Result<(), (usize, usize)> {
     if fs.is_empty() || fs[fs.len() - 1].args != 0 { return Err((0, 0)); }
@@ -375,6 +384,7 @@ pub fn check_program(fs: &[Function], ops: &[(&str, usize, usize)]) -> Result<()
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant id <= fs.len(), fs.len() > 0, fs@.last().args == 0,
             forall |i: int| 0 <= i < id ==> #[trigger] valid_function(fs@, ops@, i),
+            forall |i: int| 0 <= i < id ==> #[trigger] fs@[i].code@.len() <= usize::MAX,
         decreases fs.len() - id,
     ))]
     while id < fs.len() {
@@ -382,6 +392,81 @@ pub fn check_program(fs: &[Function], ops: &[(&str, usize, usize)]) -> Result<()
         id += 1;
     }
     Ok(())
+}
+
+/// Owned inputs to the first dispatch. Nothing from an earlier run is reused.
+pub struct ReplayStart {
+    pub id: usize,
+    pub frame: ReplayFrame,
+    pub slots: [ReplayWord; 64],
+    pub stack: Vec<ReplayWord>,
+    pub heap: ReplayHeap,
+    pub segment: ReplaySegment,
+    pub fuel: usize,
+}
+
+#[derive(Debug)]
+pub enum StartFault {
+    Control(usize, usize),
+    Heap(HeapFault),
+    Fuel,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl ReplayStart {
+    pub open spec fn initial(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize) -> bool {
+        &&& valid_program(fs, PRIMITIVES@)
+        &&& forall |i: int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX
+        &&& self.id + 1 == fs.len()
+        &&& self.frame == (ReplayFrame { pc: 0, base: 0, depth: 1 })
+        &&& self.stack@.len() == 0
+        &&& forall |i: int| 0 <= i < 64 ==>
+            #[trigger] self.slots@[i] == (ReplayWord { value: 0, origin: None })
+        &&& self.fuel + 3 == budget
+        &&& self.segment.shaped() && self.segment.number() == 0 && self.segment.nodes().len() == 0
+        &&& self.heap.valid() && self.heap.words().len() == 4
+        &&& self.heap.words()[1]@ == Seq::new(bytes.len(), |i: int| bytes[i] as u64)
+        &&& self.heap.words()[2]@.len() == 0 && self.heap.words()[3]@.len() == 0
+        &&& self.heap.active() == bytes.len() && self.heap.high() == bytes.len()
+        &&& self.heap.used() == bytes.len()
+    }
+}
+}
+
+/// Validate the graph before allocating or charging the root frame.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures match out {
+        Ok(root) => root.initial(fs@, bytes@, budget),
+        Err(StartFault::Control(id, pc)) => if fs.len() == 0 { id == 0 && pc == 0 }
+            else { id < fs.len() && pc <= fs@[id as int].code@.len() },
+        Err(StartFault::Heap(e)) => valid_program(fs@, PRIMITIVES@) && e == HeapFault::Cells
+            && bytes.len() > crate::buffer_rules::MEMORY_BYTES / crate::buffer_rules::WORD_BYTES,
+        Err(StartFault::Fuel) => valid_program(fs@, PRIMITIVES@) && budget < 3
+            && bytes.len() <= crate::buffer_rules::MEMORY_BYTES / crate::buffer_rules::WORD_BYTES,
+    },
+))]
+pub fn begin_replay(fs: &[Function], bytes: &[u8], budget: usize) -> Result<ReplayStart, StartFault> {
+    if let Err((id, pc)) = check_program(fs, &PRIMITIVES) {
+        return Err(StartFault::Control(id, pc));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { crate::buffer_rules::replay_limits(); }
+    let mut heap = crate::buffer_rules::empty_replay_heap();
+    if let Err(e) = heap.allocate(bytes) { return Err(StartFault::Heap(e)); }
+    if let Err(e) = heap.allocate(&[]) { return Err(StartFault::Heap(e)); }
+    if let Err(e) = heap.allocate(&[]) { return Err(StartFault::Heap(e)); }
+    let mut fuel = budget;
+    if !crate::control::debit_replay_ticks(&mut fuel, 3) { return Err(StartFault::Fuel); }
+    Ok(ReplayStart {
+        id: fs.len() - 1,
+        frame: ReplayFrame { pc: 0, depth: 1, base: 0 },
+        slots: [literal(0); 64],
+        stack: Vec::new(),
+        heap,
+        segment: crate::scalar_closure::empty_segment(),
+        fuel,
+    })
 }
 
 #[cfg(verus_keep_ghost)]

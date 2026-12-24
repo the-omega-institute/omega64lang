@@ -649,6 +649,50 @@ fn condition_records_the_exact_popped_word_before_committing_the_edge() {
 }
 
 #[test]
+fn replay_startup_checks_graph_then_source_quota_before_fuel() {
+    use super::replay::replay;
+
+    let oversized = vec![0; 32_000_001];
+    let mut functions = source::parse(b"fn spare | : 7 ; fn main | : 0 ;").unwrap();
+    assert_eq!(
+        replay(&[], &oversized, 0).err().as_deref(),
+        Some("fn 0, instruction 0: invalid control graph"),
+    );
+    assert_eq!(
+        replay(&functions, &oversized, 0).err().as_deref(),
+        Some("buffer cell limit exceeded"),
+    );
+    functions[1].code[1].kind = source::Kind::Loop;
+    assert_eq!(
+        replay(&functions, &oversized, 0).err().as_deref(),
+        Some("fn 1, instruction 1: invalid control graph"),
+    );
+}
+
+#[test]
+fn replay_startup_reaches_only_the_last_function_after_three_ticks() {
+    use super::replay::replay;
+
+    let bytes = b"fn spare | : 7 ; fn main | : 0 ;";
+    let functions = source::parse(bytes).unwrap();
+    for fuel in 0..3 {
+        assert_eq!(
+            replay(&functions, bytes, fuel).err().as_deref(),
+            Some("tick limit exceeded"),
+            "fuel {fuel}",
+        );
+    }
+    assert_eq!(
+        replay(&functions, bytes, 3).err().as_deref(),
+        Some("fn 1, source byte 29: tick limit exceeded"),
+    );
+    let run = replay(&functions, bytes, 4).unwrap();
+    assert_eq!((run.stats.ticks, run.stats.instructions), (4, 2));
+    assert_eq!(run.stats.buffers, 3);
+    assert_eq!((run.stats.peak_cells, run.stats.charged_cells), (32, 32));
+}
+
+#[test]
 fn replay_charges_each_loop_header_and_uses_the_full_condition_word() {
     for (value, yes, no) in [(0, 7, 0), (1u64 << 63, 0, 7), (u64::MAX, 0, 7)] {
         let input = format!("fn main | : loop {value} if {yes} return else {no} return end end 9 ;");

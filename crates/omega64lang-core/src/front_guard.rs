@@ -5128,12 +5128,18 @@ impl RowPoint {
     }
 }
 
-pub open spec fn record_run(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+pub open spec fn record_edges(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
     seg: Seq<ReplaySegment>) -> bool {
-    &&& vm_entry(fs, v) && seg.len() == v.len()
-    &&& forall |i:int| 0 <= i < seg.len() ==> #[trigger] seg[i].shaped()
+    &&& seg.len() == v.len()
+    &&& forall |i:int| 0 < i < seg.len() ==> #[trigger] seg[i].shaped()
     &&& forall |i:int| 0 <= i < v.len()-1 ==>
         #[trigger] v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1])
+}
+
+pub open spec fn record_run(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>) -> bool {
+    &&& vm_entry(fs, v) && record_edges(fs, bytes, v, seg)
+    &&& seg[0].shaped()
 }
 
 /// The outer host provides consecutive instruction boundaries and segment
@@ -5328,6 +5334,57 @@ pub proof fn record_stop(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
             dispatch_step(fs, PRIMITIVES@, p.id as int, a, a, after, out);
             assert(ext_equal(a.stack.take(a.stack.len() as int), a.stack));
         },
+    }
+}
+
+impl crate::procedure::ReplayStart {
+    /// The recursive host still supplies snapshots of its actual instruction
+    /// boundaries. At the root only the live prefix of the local array is visible.
+    pub open spec fn starts(&self, fs: Seq<Function>, v: Seq<RowPoint>,
+        seg: Seq<ReplaySegment>) -> bool {
+        &&& self.id < fs.len() && v.len() > 0 && seg.len() > 0
+        &&& seg[0] == self.segment
+        &&& v[0].heaps == seq![self.heap] && v[0].callers.len() == 0
+        &&& v[0].active.id == self.id
+        &&& v[0].active.slots == self.slots@.take(fs[self.id as int].slots as int)
+        &&& v[0].active.vm == (ReplayState {
+            frame: self.frame, stack: self.stack@, fuel: self.fuel,
+        })
+    }
+
+    pub proof fn root_prefix(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg),
+        ensures record_run(fs, bytes, v, seg), vm_prefix(fs, bytes, v),
+            seg[0].number() == 0, seg[0].nodes().len() == 0,
+            v[0].active.id + 1 == fs.len(), v[0].active.vm.frame.depth == 1,
+            v[0].heaps[0].words()[1]@ == Seq::new(bytes.len(), |i: int| bytes[i] as u64),
+            3 + vm_spent(fs, v, (v.len()-1) as nat) + v.last().active.vm.fuel == budget,
+            (v.len()-1) as nat <= vm_trace(fs, v, (v.len()-1) as nat).edge_limit(fs),
+    {
+        assert(vm_entry(fs, v));
+        record_prefix(fs, bytes, v, seg);
+    }
+
+    pub proof fn root_stop(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>, fault: RecordFault, after: ReplayState,
+        t: &ReplaySegment)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg), t.shaped(),
+            fault.attempt(fs, v.last().active, &seg.last(), t, after),
+        ensures ({
+            let p = v.last().active;
+            &&& seg[0].number() == 0 && seg[0].nodes().len() == 0
+            &&& p.id < fs.len() && after.frame == p.vm.frame
+            &&& after.frame.pc < fs[p.id as int].code@.len()
+            &&& 3 + vm_spent(fs, v, (v.len()-1) as nat) + fault.spent(p.vm) + after.fuel == budget
+            &&& after.stack == p.vm.stack.take(p.vm.stack.len() - fault.popped(p.vm))
+            &&& fault.retained(p.kind(fs), p.vm, &seg.last(), t)
+        }),
+    {
+        self.root_prefix(fs, bytes, budget, v, seg);
+        record_stop(fs, bytes, v, seg, fault, after, t);
     }
 }
 

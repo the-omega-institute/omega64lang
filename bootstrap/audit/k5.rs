@@ -2,7 +2,7 @@ use omega64lang_core::audit_rules::K5_ROWS as ROWS;
 use omega64lang_core::scalar_closure::expansion::Expansion;
 use omega64lang_core::procedure::{numeric_step, raw_step, DataFault, Kind, NumericFault};
 pub use omega64lang_core::control::ReplayWord as Word;
-use omega64lang_core::scalar_closure::{empty_segment, RawEvent, ReplaySegment, Seal, SealFault};
+use omega64lang_core::scalar_closure::{RawEvent, ReplaySegment, Seal, SealFault};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -23,10 +23,15 @@ pub struct Trace {
 }
 
 impl Trace {
-    // verus-boundary c21f6d6ea5248b0cf4b075b3cc2926f2f9ddb7293ab44d8ad944ba613e148cb6 初始化实际节点及观测缓冲区。
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::from_segment(omega64lang_core::scalar_closure::empty_segment())
+    }
+
+    // verus-boundary cac4d6d872a831353080fc0256480c8d30be6c146c0ba0338a5a48f820f15615 将启动时已核验的段移入宿主计时和统计对象。
+    pub(super) fn from_segment(segment: ReplaySegment) -> Self {
         Self {
-            segment: empty_segment(),
+            segment,
             stats: Stats::default(),
         }
     }

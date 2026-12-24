@@ -2,18 +2,19 @@ use super::k5::{self, Trace, Word};
 use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
 use super::ARTIFACT_LIMIT;
 use omega64lang_core::audit_rules::{stack_matches, valid_handle};
-use omega64lang_core::buffer_rules::{
-    empty_replay_heap, HeapFault, ReplayHeap,
-};
+use omega64lang_core::buffer_rules::{HeapFault, ReplayHeap};
+#[cfg(test)]
+use omega64lang_core::buffer_rules::empty_replay_heap;
 use omega64lang_core::charge;
 use omega64lang_core::control::{
-    debit_replay_ticks, literal, return_word, Fault, LocalFault, ReplayFrame,
+    literal, return_word, Fault, LocalFault, ReplayFrame,
     ReplayProgress,
 };
 use omega64lang_core::procedure::{buffer_step, data_step, dispatch, enter_function, BufferFault, DataFault};
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
+#[cfg(test)]
 const ROOT_FRAME: ReplayFrame = ReplayFrame { pc: 0, depth: 1, base: 0 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -151,26 +152,25 @@ struct Interpreter<'a> {
     stats: Stats,
 }
 
-// verus-boundary 40099b3c5f4c7cd5d38a71353184a6a8a48854232a95ad03c7f89b6d0c012ed4 将源码字节装入 VM 缓冲区 1，将缓冲区 2 和 3 置空，以 mode=3 解释源码函数图。主函数须返回零且末段核验成功才能交出内存产物与统计。
+// verus-boundary 1eae683cc9d40337caf19e6e46dfc1f3bb5c321dbf0208a5dffa14e84022ef6a 翻译启动错误，将已验证的初始堆、段、燃料与主帧交给宿主。主函数须返回零且末段核验成功才能交出内存产物与统计。
 pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
-    omega64lang_core::procedure::check_program(functions, &PRIMITIVES)
-        .map_err(|(id, pc)| format!("fn {id}, instruction {pc}: invalid control graph"))?;
+    use omega64lang_core::procedure::{begin_replay, StartFault};
+    let mut root = begin_replay(functions, bytes, fuel).map_err(|e| match e {
+        StartFault::Control(id, pc) => format!("fn {id}, instruction {pc}: invalid control graph"),
+        StartFault::Heap(fault) => heap_error(fault),
+        StartFault::Fuel => "tick limit exceeded".into(),
+    })?;
     let mut machine = Interpreter {
         functions,
         bytes,
-        heap: empty_replay_heap(),
+        heap: root.heap,
         files: BTreeMap::new(),
-        fuel,
-        trace: Trace::new(),
-        stats: Stats::default(),
+        fuel: root.fuel,
+        trace: Trace::from_segment(root.segment),
+        stats: Stats { ticks: fuel - root.fuel, ..Stats::default() },
     };
-    machine.allocate(bytes)?;
-    machine.allocate(&[])?;
-    machine.allocate(&[])?;
-    machine.tick(3)?;
-    let mut stack = Vec::new();
-    machine.function(functions.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack)?;
-    let result = return_word(&stack, 0).ok_or("invalid main return stack")?;
+    machine.function(root.id, &mut root.slots, root.frame, &mut root.stack)?;
+    let result = return_word(&root.stack, 0).ok_or("invalid main return stack")?;
     if result.value != 0 {
         return Err(format!("main returned {}, expected 0", result.value));
     }
@@ -186,16 +186,7 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
 }
 
 impl Interpreter<'_> {
-    // verus-boundary c0fa96291770fc2a9000bc3e04d1efcbd9642e6826889e91e285f66442effb50 将已证燃料扣减结果转换为失败诊断或更新统计。
-    fn tick(&mut self, count: usize) -> Result<()> {
-        if !debit_replay_ticks(&mut self.fuel, count) {
-            return Err("tick limit exceeded".into());
-        }
-        self.stats.ticks += count;
-        Ok(())
-    }
-
-    // verus-boundary 3cb4d686f5b9de404e2aff2a60241cb2f431f5ee53c93e734953c2ce7b45477c 将源码字节交给已证整堆分配，翻译配额诊断与返回句柄。
+    #[cfg(test)]
     fn allocate(&mut self, bytes: &[u8]) -> Result<Word> {
         self.heap.allocate(bytes).map(|index| literal(index as u64)).map_err(heap_error)
     }
@@ -1029,6 +1020,25 @@ pub(super) use call_regressions::native_vocabulary;
 mod call_regressions {
     use super::*;
     use crate::source::{self, Function};
+
+    #[test]
+    fn replay_start_uses_the_last_function_and_the_actual_input() {
+        use omega64lang_core::procedure::{begin_replay, StartFault};
+        let fs = source::parse(b"fn helper | : 9 ; fn main | : 0 ;").unwrap();
+        let bytes = [0, 255, 42];
+        assert!(matches!(begin_replay(&fs, &bytes, 2), Err(StartFault::Fuel)));
+        for fuel in [3, 5, usize::MAX] {
+            let root = begin_replay(&fs, &bytes, fuel).unwrap();
+            assert_eq!(root.id, 1);
+            assert_eq!(root.frame, ROOT_FRAME);
+            assert!(root.stack.is_empty());
+            assert_eq!(root.slots, [Word::default(); 64]);
+            assert_eq!(root.fuel, fuel - 3);
+            assert_eq!(root.heap.buffers(), &[vec![], vec![0, 255, 42], vec![], vec![]]);
+            assert_eq!(root.heap.counters(), (3, 3, 3));
+            assert_eq!((root.segment.ordinal(), root.segment.rows()), (0, 0));
+        }
+    }
 
     fn interpreter(functions: &[Function], fuel: usize) -> Interpreter<'_> {
         Interpreter {
