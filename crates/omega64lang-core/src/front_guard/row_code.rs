@@ -21,7 +21,12 @@ pub(super) const ON_LINE: &[u8; 9] = b" on line ";
 pub(super) const BAD_VIEW: &[u8; 31] = b"incompatible layout at operand ";
 pub(super) const BAD_PAIR: &[u8; 32] = b"incompatible layout at operand 2";
 pub(super) const NO_ROWS: &[u8; 13] = b"empty program";
-pub(super) const NAME_INDEX: &[u8; 64] = b"G00:0I<=900D8QC03O0@000L0050?E040;P7060JN000100AF00B>00M0H00K002";
+pub(super) const NAME_INDEX: &[u8; 64] = &[
+    b'G', b'0', b'0', b':', b'0', b'I', b'<', b'=', b'9', b'0', b'0', b'D', b'8', b'Q', b'C', b'0',
+    b'3', b'O', b'0', b'@', b'0', b'0', b'0', b'L', b'0', b'0', b'5', b'0', b'?', b'E', b'0', b'4',
+    b'0', b';', b'P', b'7', b'0', b'6', b'0', b'J', b'N', b'0', b'0', b'0', b'1', b'0', b'0', b'A',
+    b'F', b'0', b'0', b'B', b'>', b'0', b'0', b'M', b'0', b'H', b'0', b'0', b'K', b'0', b'0', b'2',
+];
 
 /// Function numbers of the parser in one compiled program.
 #[derive(Clone, Copy)]
@@ -45,6 +50,49 @@ pub struct Parser {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// Bytes a up to b of the index stand for numbers up to 33.
+spec fn small(s: Seq<u8>, a: int, b: int) -> bool
+    decreases b - a,
+{
+    a >= b || (48 <= s[a] <= 81 && small(s, a + 1, b))
+}
+
+proof fn small_at(s: Seq<u8>, a: int, b: int, j: int)
+    requires small(s, a, b), a <= j < b,
+    ensures 48 <= s[j] <= 81,
+    decreases b - a,
+{
+    if a < j { small_at(s, a + 1, b, j); }
+}
+
+pub(super) proof fn index_small(j: int)
+    requires 0 <= j < 64,
+    ensures 48 <= NAME_INDEX@[j] <= 81,
+{
+    let s = NAME_INDEX@;
+    if j < 16 {
+        assert(small(s, 0, 16)) by { reveal_with_fuel(small, 17); }
+        small_at(s, 0, 16, j);
+    } else if j < 32 {
+        assert(small(s, 16, 32)) by { reveal_with_fuel(small, 17); }
+        small_at(s, 16, 32, j);
+    } else if j < 48 {
+        assert(small(s, 32, 48)) by { reveal_with_fuel(small, 17); }
+        small_at(s, 32, 48, j);
+    } else {
+        assert(small(s, 48, 64)) by { reveal_with_fuel(small, 17); }
+        small_at(s, 48, 64, j);
+    }
+}
+
+/// The slot of name k holds k + 1, written from byte 48 on.
+pub(super) proof fn index_names(k: int)
+    requires 0 <= k < 33,
+    ensures 0 <= crate::business_input::name_slot(k) < 64,
+        NAME_INDEX@[crate::business_input::name_slot(k)] == 49 + k,
+{
+}
+
 /// not: 1 for zero, else 0.
 pub(super) open spec fn neg_code(c: Seq<Instruction>, bytes: Seq<u8>, w: Parser) -> bool {
     &&& c.len() >= 4

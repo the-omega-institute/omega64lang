@@ -1,0 +1,361 @@
+//! op_names builds the receiver's table of names, whatever ran before. From
+//! the call sites in main and ordered the table and the source text reach
+//! parse. No premise here speaks about a finished run.
+use super::*;
+use alloc::boxed::Box;
+use super::plain::*;
+use super::row_code::*;
+use super::helper_progress::*;
+use super::number_progress::named_at;
+use super::row_progress::Refusal;
+use super::parse_progress::*;
+use super::legal_progress::legal_text_parses;
+use super::replay_link::*;
+use crate::business_graph::RawNode;
+use crate::business_input::{bound_rows, indexed, index_sound, legal_source, lookup_agrees, mnemonic_at,
+    name_placed};
+use crate::business_verdict::names;
+use crate::native_k5::Goal;
+
+verus! {
+/// The lookup by index finds every word that the receiver's names contain
+/// and no other word.
+pub(super) proof fn index_agrees()
+    ensures forall |word: Seq<u8>| #[trigger] lookup_agrees(NAME_INDEX@, names(), word),
+{
+    let s = NAME_INDEX@;
+    assert forall |j: int| 0 <= j < 64 implies (#[trigger] s[j] as u64).wrapping_sub(48) <= 33 by {
+        index_small(j);
+    }
+    assert forall |i: int| 0 <= i < 33 implies #[trigger] indexed(s, names(), i) by {
+        name_placed(i);
+        index_names(i);
+    }
+    assert forall |word: Seq<u8>| #[trigger] lookup_agrees(s, names(), word) by {
+        index_sound(s, names(), word);
+    }
+}
+
+/// The instructions of op_names, as check_main_render reads them.
+pub(super) open spec fn names_code(fs: Seq<Function>, bytes: Seq<u8>, id: usize) -> bool {
+    let d = fs[id as int].code@;
+    &&& fs[id as int].args == 0 && fs[id as int].slots == 1 && d.len() == 103
+    &&& d[0].kind == Kind::Op(12) && d[1].kind == Kind::Local(Local::Set(0))
+    &&& d[101].kind == Kind::Local(Local::Get(0)) && d[102].kind == Kind::Finish
+    &&& forall |i: int| 0 <= i < 33 ==> #[trigger] main_name(d, bytes, i)
+}
+
+/// render hands its source and its names to parse first of all.
+pub(super) open spec fn render_opening(fs: Seq<Function>, render: usize, parse: usize) -> bool {
+    let d = fs[render as int].code@;
+    &&& parse < render && fs[render as int].args == 4 && fs[render as int].slots == 12
+    &&& d[0].kind == Kind::Local(Local::Get(0)) && d[1].kind == Kind::Local(Local::Get(2))
+    &&& d[2].kind == Kind::Call(parse)
+}
+
+/// main in the modes 0 and 1: the ordinary entry and --selectors.
+pub(super) open spec fn plain_entry(fs: Seq<Function>, bytes: Seq<u8>, main: usize, id: usize, render: usize)
+    -> bool {
+    let c = fs[main as int].code@;
+    &&& id < main && render < main
+    &&& c[18].kind == Kind::Local(Local::Push(1)) && column_text(c[19].kind, bytes, PROGRAM_PREFIX@)
+    &&& c[20].kind == Kind::Call(id) && c[21].kind == Kind::Op(12) && c[22].kind == Kind::Call(render)
+}
+
+/// main in mode 2 and the call of render for one part.
+pub(super) open spec fn ordered_entry(fs: Seq<Function>, main: usize, id: usize, ordered: usize, render: usize)
+    -> bool {
+    let c = fs[main as int].code@;
+    let d = fs[ordered as int].code@;
+    &&& id < main && render < ordered < main && fs[ordered as int].args == 3 && fs[ordered as int].slots == 24
+    &&& c[12].kind == Kind::Local(Local::Push(1)) && c[13].kind == Kind::Call(id)
+    &&& c[14].kind == Kind::Op(12) && c[15].kind == Kind::Call(ordered)
+    &&& d[261].kind == Kind::Local(Local::Get(14)) && d[262].kind == Kind::Local(Local::Get(21))
+    &&& d[263].kind == Kind::Local(Local::Get(1)) && d[264].kind == Kind::Local(Local::Get(2))
+    &&& d[265].kind == Kind::Call(render)
+}
+
+/// The audit of the compiler source already checks all of these sites.
+pub(super) proof fn entries_checked(fs: Seq<Function>, bytes: Seq<u8>, main: usize, id: usize, ordered: usize,
+    render: usize, parse: usize, parent: usize, pc: int)
+    requires ordered_publication_code(fs, bytes, main, id, ordered, render),
+        render_rows(fs, parse, render, parent, pc),
+    ensures names_code(fs, bytes, id), render_opening(fs, render, parse),
+        plain_entry(fs, bytes, main, id, render), ordered_entry(fs, main, id, ordered, render),
+{
+}
+
+/// The heap after i names, over the heap at the call.
+spec fn listed(old: Seq<Seq<u64>>, h: Seq<Seq<u64>>, i: int) -> bool {
+    let n = old.len() as int;
+    &&& h.len() == n + 1 + i && h[n].len() == i
+    &&& forall |j: int| 0 <= j < n ==> #[trigger] h[j] == old[j]
+    &&& forall |j: int| 0 <= j < i ==> (#[trigger] h[n][j]) == n + 1 + j && h[n + 1 + j] == cells(names()[j])
+}
+
+/// One name: a fresh buffer with its bytes, and its handle in the table.
+proof fn name_pushed(fs: Seq<Function>, bytes: Seq<u8>, id: usize, old: Seq<Seq<u64>>, p: Plain, i: int)
+    -> (q: Plain)
+    requires names_code(fs, bytes, id), p.id == id, 0 <= i < 33, p.pc == 2 + 3 * i, p.x == Words::Empty,
+        p.l == seq![old.len() as u64], listed(old, p.h, i), 0 < old.len(), old.len() + 34 <= u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(q)), listed(old, q.h, i + 1), q.used <= p.used + 10,
+        q == (Plain { pc: (p.pc + 3) as usize, h: q.h, used: q.used, paid: p.paid + 5, ..p }),
+{
+    let e = Words::Empty;
+    let n = old.len() as u64;
+    let v = p.h.len() as u64;
+    let word = names()[i];
+    mnemonic_at(i);
+    assert(main_name(fs[id as int].code@, bytes, i));
+    assert(cells(word).len() == word.len());
+    let a = Plain { pc: (p.pc + 2) as usize, x: Words::Put(v, Box::new(Words::Put(n, Box::new(e)))),
+        h: p.h.push(cells(word)), used: p.used + word.len(), paid: p.paid + 2, ..p };
+    assert(p.run(fs, bytes, 2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 3); }
+    let q = Plain { pc: (p.pc + 3) as usize, x: e, h: a.h.update(n as int, a.h[n as int].push(v)),
+        used: a.used + 1, paid: a.paid + 3, ..a };
+    one_step(fs, bytes, a, q);
+    p.follow(fs, bytes, a, Turn::Go(q));
+    let t = q.h[n as int];
+    assert(t == p.h[n as int].push(v));
+    assert forall |j: int| 0 <= j < i + 1 implies (#[trigger] t[j]) == n + 1 + j
+        && q.h[n + 1 + j] == cells(names()[j]) by {
+        if j < i { assert(p.h[n as int][j] == n + 1 + j); }
+    }
+    assert forall |j: int| 0 <= j < n implies #[trigger] q.h[j] == old[j] by { assert(p.h[j] == old[j]); }
+    q
+}
+
+proof fn names_pushed(fs: Seq<Function>, bytes: Seq<u8>, id: usize, old: Seq<Seq<u64>>, p: Plain, i: int)
+    -> (q: Plain)
+    requires names_code(fs, bytes, id), p.id == id, 0 <= i <= 33, p.pc == 2 + 3 * i, p.x == Words::Empty,
+        p.l == seq![old.len() as u64], listed(old, p.h, i), 0 < old.len(), old.len() + 34 <= u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(q)), listed(old, q.h, 33), q.used <= p.used + 10 * (33 - i),
+        q == (Plain { pc: 101, h: q.h, used: q.used, paid: p.paid + 5 * (33 - i), ..p }),
+    decreases 33 - i,
+{
+    if i == 33 {
+        assert(p.run(fs, bytes, 0) == Turn::Go(p));
+        p
+    } else {
+        let a = name_pushed(fs, bytes, id, old, p, i);
+        let q = names_pushed(fs, bytes, id, old, a, i + 1);
+        p.follow(fs, bytes, a, Turn::Go(q));
+        q
+    }
+}
+
+/// What a call of op_names leaves: the table on the stack, 34 new buffers,
+/// and every older buffer as it was.
+pub(super) open spec fn names_built(p: Plain, q: Plain) -> bool {
+    &&& q == gave(Plain { h: q.h, used: q.used, ..p }, p.h.len() as u64, p.x, p.paid + 169)
+    &&& q.h.len() == p.h.len() + 34 && q.used <= p.used + 330
+    &&& named_at(q.h, p.h.len() as u64, names())
+    &&& forall |j: int| 0 <= j < p.h.len() ==> #[trigger] q.h[j] == p.h[j]
+}
+
+/// Every call of op_names returns the table names(). There is no condition
+/// on the caller beyond room for the frame and the handles.
+pub(super) proof fn names_call(fs: Seq<Function>, bytes: Seq<u8>, id: usize, p: Plain) -> (q: Plain)
+    requires names_code(fs, bytes, id), calls(fs, p, id), 0 < p.h.len(), p.h.len() + 34 <= u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(q)), names_built(p, q),
+{
+    let e = Words::Empty;
+    let n = p.h.len() as u64;
+    let rest = Frames::Above { id: p.id, pc: p.pc, x: p.x, l: p.l, rest: Box::new(p.rest) };
+    let a = Plain { id, pc: 0, x: e, l: seq![0u64], rest, depth: p.depth + 1, ..p };
+    assert(p.run(fs, bytes, 1) == Turn::Go(a)) by {
+        reveal_with_fuel(top, 1);
+        reveal_with_fuel(Plain::run, 2);
+        assert(a.l =~= p.turn(fs, bytes)->Go_0.l);
+    }
+    let b = Plain { pc: 2, l: seq![n], h: p.h.push(seq![]), paid: a.paid + 3, ..a };
+    assert(a.run(fs, bytes, 2) == Turn::Go(b)) by {
+        reveal_with_fuel(Plain::run, 3);
+        assert(a.l.update(0, n) =~= b.l);
+    }
+    p.follow(fs, bytes, a, Turn::Go(b));
+    let c = names_pushed(fs, bytes, id, p.h, b, 0);
+    p.follow(fs, bytes, b, Turn::Go(c));
+    let q = gave(Plain { h: c.h, used: c.used, ..p }, n, p.x, p.paid + 169);
+    assert(c.run(fs, bytes, 2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 3); }
+    p.follow(fs, bytes, c, Turn::Go(q));
+    q
+}
+
+/// The same in the replayer: no outcome that its contracts allow differs.
+pub(super) proof fn names_always_return(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, id: usize,
+    p: Plain) -> (r: (nat, Plain))
+    requires names_code(fs, bytes, id), poised(fs, total, m, p), calls(fs, p, id), 0 < p.h.len(),
+        p.paid + 169 <= total, p.h.len() + 34 <= 2_000_001, p.used + 330 <= 32_000_000,
+    ensures surely(fs, bytes, total, m, r.0, Turn::Go(r.1)), names_built(p, r.1),
+{
+    let q = names_call(fs, bytes, id, p);
+    (carried(fs, bytes, total, m, p, Turn::Go(q)), q)
+}
+
+/// parse is about to run on the text s with the table names().
+pub(super) open spec fn at_parse(fs: Seq<Function>, q: Plain, parse: usize, c: File, s: Seq<u8>) -> bool {
+    &&& calls(fs, q, parse) && c.given() && c.old == q.h && c.s == s && c.table == names()
+    &&& q.x == Words::Put(c.names, Box::new(Words::Put(c.src, Box::new(Words::Empty))))
+}
+
+/// Both callers of render use this. The third operand is the table.
+pub(super) proof fn render_opens(fs: Seq<Function>, bytes: Seq<u8>, render: usize, parse: usize, p: Plain,
+    x: Words, src: u64, prefix: u64, table: u64, runtime: u64, s: Seq<u8>) -> (r: (Plain, File))
+    requires render_opening(fs, render, parse), calls(fs, p, render),
+        p.x == Words::Put(runtime, Box::new(Words::Put(table, Box::new(Words::Put(prefix,
+            Box::new(Words::Put(src, Box::new(x)))))))),
+        held(p.h, src), p.h[src as int] == cells(s), s.len() <= 524288, named_at(p.h, table, names()),
+        p.h.len() + 700_000 < u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(r.0)), at_parse(fs, r.0, parse, r.1, s), r.1.src == src,
+        r.1.names == table, r.0.h == p.h, r.0.used == p.used, r.0.paid == p.paid + 6,
+{
+    let e = Words::Empty;
+    let l = seq![src, prefix, table, runtime, 0u64, 0, 0, 0, 0, 0, 0, 0];
+    let a = Plain { id: render, pc: 0, x: e, l, depth: p.depth + 1, paid: p.paid + 4,
+        rest: Frames::Above { id: p.id, pc: p.pc, x, l: p.l, rest: Box::new(p.rest) }, ..p };
+    assert(p.run(fs, bytes, 1) == Turn::Go(a)) by {
+        reveal_with_fuel(top, 5);
+        reveal_with_fuel(Plain::run, 2);
+        assert(a.l =~= p.turn(fs, bytes)->Go_0.l);
+    }
+    let q = Plain { pc: 2, x: Words::Put(table, Box::new(Words::Put(src, Box::new(e)))), paid: a.paid + 2, ..a };
+    assert(a.run(fs, bytes, 2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 3); }
+    p.follow(fs, bytes, a, Turn::Go(q));
+    index_agrees();
+    (q, File { s, src, names: table, table: names(), old: q.h })
+}
+
+/// Resources from main to the call of parse.
+pub(super) spec const ENTRY_TICKS: int = 179;
+pub(super) spec const ENTRY_HANDLES: int = 36;
+pub(super) spec const ENTRY_CELLS: int = 337;
+
+/// The ordinary entry and --selectors, from the first instruction after the
+/// mode tests. Buffer 1 holds the text, as the host stores it.
+pub(super) proof fn plain_opens(fs: Seq<Function>, bytes: Seq<u8>, main: usize, id: usize, render: usize,
+    parse: usize, p: Plain, s: Seq<u8>) -> (r: (Plain, File))
+    requires names_code(fs, bytes, id), plain_entry(fs, bytes, main, id, render),
+        render_opening(fs, render, parse), p.id == main, p.pc == 18, p.x == Words::Empty,
+        0 <= p.depth, p.depth + main < 128, held(p.h, 1), p.h[1] == cells(s), s.len() <= 524288,
+        p.h.len() + 700_036 < u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(r.0)), at_parse(fs, r.0, parse, r.1, s), r.1.src == 1,
+        r.1.names == p.h.len() + 1, r.0.paid == p.paid + ENTRY_TICKS,
+        r.0.h.len() == p.h.len() + ENTRY_HANDLES, r.0.used <= p.used + ENTRY_CELLS,
+{
+    let e = Words::Empty;
+    let k = p.h.len() as u64;
+    let one = Words::Put(1, Box::new(e));
+    let head = Words::Put(k, Box::new(one));
+    let word = PROGRAM_PREFIX@;
+    assert(cells(word).len() == 7);
+    let a = Plain { pc: 20, x: head, h: p.h.push(cells(word)), used: p.used + 7, paid: p.paid + 2, ..p };
+    assert(p.run(fs, bytes, 2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 3); }
+    let b = names_call(fs, bytes, id, a);
+    p.follow(fs, bytes, a, Turn::Go(b));
+    let table = a.h.len() as u64;
+    let c = Plain { pc: 22, x: Words::Put(b.h.len() as u64, Box::new(Words::Put(table, Box::new(head)))),
+        h: b.h.push(seq![]), paid: b.paid + 2, ..b };
+    one_step(fs, bytes, b, c);
+    p.follow(fs, bytes, b, Turn::Go(c));
+    assert(c.h[1] == a.h[1]);
+    let r = render_opens(fs, bytes, render, parse, c, e, 1, k, table, b.h.len() as u64, s);
+    p.follow(fs, bytes, c, Turn::Go(r.0));
+    r
+}
+
+/// The ordered entry up to the call of ordered: the table is ready.
+pub(super) proof fn ordered_opens(fs: Seq<Function>, bytes: Seq<u8>, main: usize, id: usize, ordered: usize,
+    render: usize, p: Plain) -> (q: Plain)
+    requires names_code(fs, bytes, id), ordered_entry(fs, main, id, ordered, render), p.id == main, p.pc == 12,
+        p.x == Words::Empty, 0 <= p.depth, p.depth + main < 128, 0 < p.h.len(), p.h.len() + 35 <= u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(q)), calls(fs, q, ordered), named_at(q.h, p.h.len() as u64, names()),
+        q.x == Words::Put((p.h.len() + 34) as u64, Box::new(Words::Put(p.h.len() as u64,
+            Box::new(Words::Put(1, Box::new(Words::Empty)))))),
+        q.paid == p.paid + 172, q.h.len() == p.h.len() + 35, q.used <= p.used + 330,
+        forall |j: int| 0 <= j < p.h.len() ==> #[trigger] q.h[j] == p.h[j],
+{
+    let e = Words::Empty;
+    let a = Plain { pc: 13, x: Words::Put(1, Box::new(e)), paid: p.paid + 1, ..p };
+    one_step(fs, bytes, p, a);
+    let b = names_call(fs, bytes, id, a);
+    p.follow(fs, bytes, a, Turn::Go(b));
+    let q = Plain { pc: 15, x: Words::Put(b.h.len() as u64, Box::new(b.x)), h: b.h.push(seq![]),
+        paid: b.paid + 2, ..b };
+    one_step(fs, bytes, b, q);
+    p.follow(fs, bytes, b, Turn::Go(q));
+    q
+}
+
+/// The ordered entry from the arguments of render for one part. Whether the
+/// table still stands there is a premise: ordered itself is not covered.
+pub(super) proof fn part_opens(fs: Seq<Function>, bytes: Seq<u8>, main: usize, id: usize, ordered: usize,
+    render: usize, parse: usize, p: Plain, s: Seq<u8>) -> (r: (Plain, File))
+    requires ordered_entry(fs, main, id, ordered, render), render_opening(fs, render, parse), p.id == ordered,
+        p.pc == 261, p.x == Words::Empty, p.l.len() == 24, 0 <= p.depth, p.depth + ordered < 128,
+        held(p.h, p.l[14]), p.h[p.l[14] as int] == cells(s), s.len() <= 524288,
+        named_at(p.h, p.l[1], names()), p.h.len() + 700_000 < u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(r.0)), at_parse(fs, r.0, parse, r.1, s), r.1.src == p.l[14],
+        r.1.names == p.l[1], r.0.h == p.h, r.0.used == p.used, r.0.paid == p.paid + 10,
+{
+    let e = Words::Empty;
+    let a = Plain { pc: 265, x: Words::Put(p.l[2], Box::new(Words::Put(p.l[1], Box::new(Words::Put(p.l[21],
+        Box::new(Words::Put(p.l[14], Box::new(e)))))))), paid: p.paid + 4, ..p };
+    assert(p.run(fs, bytes, 4) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 5); }
+    let r = render_opens(fs, bytes, render, parse, a, e, p.l[14], p.l[21], p.l[1], p.l[2], s);
+    p.follow(fs, bytes, a, Turn::Go(r.0));
+    r
+}
+
+/// The ordinary entry and --selectors on any text within the input limit:
+/// parse is reached and ends as the text determines.
+pub(super) proof fn plain_always_ends(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, w: Parser,
+    main: usize, id: usize, render: usize, p: Plain, s: Seq<u8>) -> (r: (nat, u64, Plain, Plain, File))
+    requires reads(fs, bytes, w), poised(fs, total, m, p), names_code(fs, bytes, id),
+        plain_entry(fs, bytes, main, id, render), render_opening(fs, render, w.parse),
+        p.id == main, p.pc == 18, p.x == Words::Empty, p.depth + main < 128,
+        held(p.h, 1), p.h[1] == cells(s), s.len() <= 524288,
+        p.paid + ENTRY_TICKS + file_ticks(s.len()) <= total,
+        p.h.len() + ENTRY_HANDLES + file_handles(s.len()) <= 2_000_001,
+        p.used + ENTRY_CELLS + file_cells(s.len()) <= 32_000_000,
+    ensures at_parse(fs, r.3, w.parse, r.4, s), r.4.names == p.h.len() + 1,
+        file_done(fs, bytes, w, r.4, r.3, Words::Empty, (r.1, r.2)),
+        surely(fs, bytes, total, m, r.0, match file_outcome(w, s, names(), seq![], 0, 0) {
+            Ok(_) => Turn::Go(r.2),
+            Err(_) => Turn::Fail(r.1, r.2),
+        }),
+{
+    let (q, c) = plain_opens(fs, bytes, main, id, render, w.parse, p, s);
+    let v = parse_returns(fs, bytes, w, c, q, Words::Empty);
+    let o = match file_outcome(w, s, names(), seq![], 0, 0) {
+        Ok(_) => Turn::Go(v.1),
+        Err(_) => Turn::Fail(v.0, v.1),
+    };
+    p.follow(fs, bytes, q, o);
+    (carried(fs, bytes, total, m, p, o), v.0, v.1, q, c)
+}
+
+/// A legal text from the same position. Table and lookup are no longer
+/// premises: they follow from the instructions.
+pub(super) proof fn plain_legal_text_parses(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine,
+    w: Parser, main: usize, id: usize, render: usize, p: Plain, s: Seq<u8>, nodes: Seq<RawNode>,
+    obs: Seq<Goal>, views: Seq<Layout>) -> (r: (nat, Plain, Plain, File))
+    requires legal_source(s, nodes, obs, views),
+        reads(fs, bytes, w), poised(fs, total, m, p), names_code(fs, bytes, id),
+        plain_entry(fs, bytes, main, id, render), render_opening(fs, render, w.parse),
+        p.id == main, p.pc == 18, p.x == Words::Empty, p.depth + main < 128,
+        held(p.h, 1), p.h[1] == cells(s),
+        p.paid + ENTRY_TICKS + file_ticks(s.len()) <= total,
+        p.h.len() + ENTRY_HANDLES + file_handles(s.len()) <= 2_000_001,
+        p.used + ENTRY_CELLS + file_cells(s.len()) <= 32_000_000,
+    ensures surely(fs, bytes, total, m, r.0, Turn::Go(r.1)), at_parse(fs, r.2, w.parse, r.3, s),
+        r.1 == gave(Plain { h: r.1.h, used: r.1.used, ..r.2 }, r.3.rows(), Words::Empty, r.1.paid),
+        r.3.rows() < r.1.h.len(), bound_rows(s, r.1.h[r.3.rows() as int], nodes, obs, views),
+{
+    index_agrees();
+    let rows = legal_text_parses(w, s, nodes, obs, views);
+    assert(file_outcome(w, s, names(), seq![], 0, 0) == Ok::<Seq<u64>, Refusal>(rows));
+    let (n, _, v, q, c) = plain_always_ends(fs, bytes, total, m, w, main, id, render, p, s);
+    (n, v, q, c)
+}
+}

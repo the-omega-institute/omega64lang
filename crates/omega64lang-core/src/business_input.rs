@@ -495,12 +495,229 @@ proof fn slot_bound(word: Seq<u8>)
     assert(n & 63u64 < 64u64) by(bit_vector);
 }
 
-spec fn indexed(index: Seq<u8>, names: Seq<Seq<u8>>, i: int) -> bool {
+/// The slot of each name, from its first byte, last byte and length.
+pub(crate) open spec fn name_slot(k: int) -> int {
+    match k as u8 {
+        0 => 44, 1 => 63, 2 => 16, 3 => 31, 4 => 26, 5 => 37, 6 => 35, 7 => 12,
+        8 => 8, 9 => 3, 10 => 33, 11 => 6, 12 => 7, 13 => 52, 14 => 28, 15 => 19,
+        16 => 47, 17 => 51, 18 => 14, 19 => 11, 20 => 29, 21 => 48, 22 => 0, 23 => 57,
+        24 => 5, 25 => 39, 26 => 60, 27 => 23, 28 => 55, 29 => 40, 30 => 17, 31 => 34,
+        _ => 13,
+    }
+}
+
+spec fn placed(a: u64, z: u64, n: u64) -> u64 {
+    a.wrapping_add(n.wrapping_mul(12)).wrapping_sub(z << 4) & 63
+}
+
+proof fn slotted(s: &str, a: u64, z: u64, n: u64, k: int)
+    requires 2 <= n <= 9, s@.len() == n, s@[0] as int == a, s@.last() as int == z,
+        placed(a, z, n) == name_slot(k), 0 <= k < 33, NAMES@[k] == s,
+        forall |j: int| 0 <= j < s@.len() ==> ((#[trigger] s@[j]) as int) < 128,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    assert(vstd::string::is_ascii(s));
+    vstd::string::is_ascii_spec_bytes(s);
+    let w = crate::business_verdict::names()[k];
+    assert(w == s.spec_bytes());
+    assert(w.len() == n && w[0] == s@[0] as u8 && w.last() == s@.last() as u8);
+}
+
+/// Each spelling decides its own slot.
+pub(crate) proof fn name_placed(k: int)
+    requires 0 <= k < 33,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    if k < 17 { name_placed_low(k); } else { name_placed_high(k); }
+}
+
+proof fn name_placed_low(k: int)
+    requires 0 <= k < 17,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    if k == 0 {
+        reveal_strlit("pinch");
+        assert(placed(112, 104, 5) == 44) by (compute_only);
+        slotted(NAMES@[0], 112, 104, 5, 0);
+    }
+    if k == 1 {
+        reveal_strlit("coherence");
+        assert(placed(99, 101, 9) == 63) by (compute_only);
+        slotted(NAMES@[1], 99, 101, 9, 1);
+    }
+    if k == 2 {
+        reveal_strlit("transpose");
+        assert(placed(116, 101, 9) == 16) by (compute_only);
+        slotted(NAMES@[2], 116, 101, 9, 2);
+    }
+    if k == 3 {
+        reveal_strlit("count");
+        assert(placed(99, 116, 5) == 31) by (compute_only);
+        slotted(NAMES@[3], 99, 116, 5, 3);
+    }
+    if k == 4 {
+        reveal_strlit("zoom");
+        assert(placed(122, 109, 4) == 26) by (compute_only);
+        slotted(NAMES@[4], 122, 109, 4, 4);
+    }
+    if k == 5 {
+        reveal_strlit("eyes");
+        assert(placed(101, 115, 4) == 37) by (compute_only);
+        slotted(NAMES@[5], 101, 115, 4, 5);
+    }
+    if k == 6 {
+        reveal_strlit("step");
+        assert(placed(115, 112, 4) == 35) by (compute_only);
+        slotted(NAMES@[6], 115, 112, 4, 6);
+    }
+    if k == 7 {
+        reveal_strlit("hit");
+        assert(placed(104, 116, 3) == 12) by (compute_only);
+        slotted(NAMES@[7], 104, 116, 3, 7);
+    }
+    if k == 8 {
+        reveal_strlit("dot");
+        assert(placed(100, 116, 3) == 8) by (compute_only);
+        slotted(NAMES@[8], 100, 116, 3, 8);
+    }
+    if k == 9 {
+        reveal_strlit("spin");
+        assert(placed(115, 110, 4) == 3) by (compute_only);
+        slotted(NAMES@[9], 115, 110, 4, 9);
+    }
+    if k == 10 {
+        reveal_strlit("quot");
+        assert(placed(113, 116, 4) == 33) by (compute_only);
+        slotted(NAMES@[10], 113, 116, 4, 10);
+    }
+    if k == 11 {
+        reveal_strlit("rem");
+        assert(placed(114, 109, 3) == 6) by (compute_only);
+        slotted(NAMES@[11], 114, 109, 3, 11);
+    }
+    if k == 12 {
+        reveal_strlit("crt");
+        assert(placed(99, 116, 3) == 7) by (compute_only);
+        slotted(NAMES@[12], 99, 116, 3, 12);
+    }
+    if k == 13 {
+        reveal_strlit("tick");
+        assert(placed(116, 107, 4) == 52) by (compute_only);
+        slotted(NAMES@[13], 116, 107, 4, 13);
+    }
+    if k == 14 {
+        reveal_strlit("plane");
+        assert(placed(112, 101, 5) == 28) by (compute_only);
+        slotted(NAMES@[14], 112, 101, 5, 14);
+    }
+    if k == 15 {
+        reveal_strlit("cell");
+        assert(placed(99, 108, 4) == 19) by (compute_only);
+        slotted(NAMES@[15], 99, 108, 4, 15);
+    }
+    if k == 16 {
+        reveal_strlit("shell");
+        assert(placed(115, 108, 5) == 47) by (compute_only);
+        slotted(NAMES@[16], 115, 108, 5, 16);
+    }
+}
+
+proof fn name_placed_high(k: int)
+    requires 17 <= k < 33,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    if k == 17 {
+        reveal_strlit("conj");
+        assert(placed(99, 106, 4) == 51) by (compute_only);
+        slotted(NAMES@[17], 99, 106, 4, 17);
+    }
+    if k == 18 {
+        reveal_strlit("no11");
+        assert(placed(110, 49, 4) == 14) by (compute_only);
+        slotted(NAMES@[18], 110, 49, 4, 18);
+    }
+    if k == 19 {
+        reveal_strlit("shadow");
+        assert(placed(115, 119, 6) == 11) by (compute_only);
+        slotted(NAMES@[19], 115, 119, 6, 19);
+    }
+    if k == 20 {
+        reveal_strlit("meet");
+        assert(placed(109, 116, 4) == 29) by (compute_only);
+        slotted(NAMES@[20], 109, 116, 4, 20);
+    }
+    if k == 21 {
+        reveal_strlit("plus");
+        assert(placed(112, 115, 4) == 48) by (compute_only);
+        slotted(NAMES@[21], 112, 115, 4, 21);
+    }
+    if k == 22 {
+        reveal_strlit("times");
+        assert(placed(116, 115, 5) == 0) by (compute_only);
+        slotted(NAMES@[22], 116, 115, 5, 22);
+    }
+    if k == 23 {
+        reveal_strlit("minus");
+        assert(placed(109, 115, 5) == 57) by (compute_only);
+        slotted(NAMES@[23], 109, 115, 5, 23);
+    }
+    if k == 24 {
+        reveal_strlit("and");
+        assert(placed(97, 100, 3) == 5) by (compute_only);
+        slotted(NAMES@[24], 97, 100, 3, 24);
+    }
+    if k == 25 {
+        reveal_strlit("or");
+        assert(placed(111, 114, 2) == 39) by (compute_only);
+        slotted(NAMES@[25], 111, 114, 2, 25);
+    }
+    if k == 26 {
+        reveal_strlit("xor");
+        assert(placed(120, 114, 3) == 60) by (compute_only);
+        slotted(NAMES@[26], 120, 114, 3, 26);
+    }
+    if k == 27 {
+        reveal_strlit("shl");
+        assert(placed(115, 108, 3) == 23) by (compute_only);
+        slotted(NAMES@[27], 115, 108, 3, 27);
+    }
+    if k == 28 {
+        reveal_strlit("shr");
+        assert(placed(115, 114, 3) == 55) by (compute_only);
+        slotted(NAMES@[28], 115, 114, 3, 28);
+    }
+    if k == 29 {
+        reveal_strlit("div");
+        assert(placed(100, 118, 3) == 40) by (compute_only);
+        slotted(NAMES@[29], 100, 118, 3, 29);
+    }
+    if k == 30 {
+        reveal_strlit("mod");
+        assert(placed(109, 100, 3) == 17) by (compute_only);
+        slotted(NAMES@[30], 109, 100, 3, 30);
+    }
+    if k == 31 {
+        reveal_strlit("neg");
+        assert(placed(110, 103, 3) == 34) by (compute_only);
+        slotted(NAMES@[31], 110, 103, 3, 31);
+    }
+    if k == 32 {
+        reveal_strlit("mulq");
+        assert(placed(109, 113, 4) == 13) by (compute_only);
+        slotted(NAMES@[32], 109, 113, 4, 32);
+    }
+}
+
+pub(crate) open spec fn indexed(index: Seq<u8>, names: Seq<Seq<u8>>, i: int) -> bool {
     &&& names[i].len() >= 2
     &&& front_hit(index, names[i]) == i + 1
 }
 
-proof fn index_sound(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>)
+pub(crate) proof fn index_sound(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>)
     requires index.len() == 64, names.len() == 33,
         forall |j:int| 0 <= j < 64 ==> (#[trigger] index[j] as u64).wrapping_sub(48) <= 33,
         forall |i:int| 0 <= i < names.len() ==> #[trigger] indexed(index, names, i),

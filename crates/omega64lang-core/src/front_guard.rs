@@ -27,6 +27,8 @@ mod row_progress;
 mod parse_progress;
 #[cfg(verus_keep_ghost)]
 mod legal_progress;
+#[cfg(verus_keep_ghost)]
+mod names_progress;
 mod row_code;
 pub use row_code::{check_parser, Parser};
 #[cfg(verus_keep_ghost)]
