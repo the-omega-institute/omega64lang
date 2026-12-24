@@ -359,7 +359,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary b06c8302e2292d5c9c34c0d051d2c70c93d851f28173a5b2f57209a3d70db225 将实际状态交给数据推进入口。测试的列观测已执行缓冲区操作时，成功只接控制分派，失败直接返回。生产模式固定为 3，测试可注入模式。累计实耗并翻译首错，测试记录成功的列追加和解析表写入。
+    // verus-boundary d9c5de7b26e816b0bfab88fa43bcc7477b891d0c95f24487a8049738b8fc8677 将实际状态交给数据推进入口。测试的列观测已执行缓冲区操作时，成功只接控制分派，失败直接返回。生产模式固定为 3，测试可注入模式。累计实耗并翻译首错，测试记录成功的列追加和解析表写入。
     fn advance_data(
         &mut self,
         kind: Kind,
@@ -396,7 +396,7 @@ impl Interpreter<'_> {
             None
         };
         #[cfg(not(test))]
-        let guarded = None;
+        let guarded: Option<std::result::Result<(), DataFault<BufferFault>>> = None;
         let mode = REPLAY_MODE;
         #[cfg(test)]
         let mode = self.stats.host_mode.unwrap_or(mode);
