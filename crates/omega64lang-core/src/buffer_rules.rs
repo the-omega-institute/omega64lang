@@ -142,6 +142,11 @@ pub proof fn replay_limits()
     ensures MEMORY_BYTES / WORD_BYTES == 32_000_000, HANDLE_LIMIT == 2_000_000,
 {}
 
+/// Other modules see these constants only through a lemma.
+pub proof fn byte_units()
+    ensures MEMORY_BYTES == 256_000_000, WORD_BYTES == 8, HANDLE_LIMIT == 2_000_000,
+{}
+
 pub(crate) proof fn buffer_bound(h: Seq<Vec<u64>>, i: int, n: nat)
     requires 0 <= i < n <= h.len(),
     ensures h[i]@.len() <= cell_sum(h, n),

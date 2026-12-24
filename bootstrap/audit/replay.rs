@@ -506,6 +506,9 @@ fn index(word: u64) -> Result<usize> {
 }
 
 #[cfg(test)]
+mod mode_heap;
+
+#[cfg(test)]
 mod buffer_regressions {
     use super::*;
     use omega64lang_core::control::Local;

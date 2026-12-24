@@ -1259,7 +1259,7 @@ fn append_result(ok: bool) -> BufferResult {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(same => ensures same == (a@ == b@)))]
-fn same_cells(a: &[u64], b: &[u64]) -> bool {
+pub(crate) fn same_cells(a: &[u64], b: &[u64]) -> bool {
     if a.len() != b.len() { return false; }
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
