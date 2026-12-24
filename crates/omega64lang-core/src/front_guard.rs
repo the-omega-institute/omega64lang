@@ -6166,6 +6166,28 @@ use crate::procedure::{Operation, ReplayOutputs, DispatchStatus};
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// Append exactly one committed boundary. Failed attempts and root return
+/// keep the pre-existing path and are handled by their terminal contracts.
+proof fn append_record(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>, next: RowPoint, t: ReplaySegment)
+    requires record_run(fs, bytes, v, seg), t.shaped(),
+        v.last().record_step(fs, bytes, next, &seg.last(), &t),
+    ensures record_run(fs, bytes, v.push(next), seg.push(t)),
+{
+    let path = v.push(next);
+    let records = seg.push(t);
+    assert forall |i:int| 0 < i < records.len()
+        implies #[trigger] records[i].shaped() by {
+        if i < seg.len() { assert(seg[i].shaped()); }
+    }
+    assert forall |i:int| 0 <= i < path.len()-1 implies
+        #[trigger] path[i].record_step(fs, bytes, path[i+1], &records[i], &records[i+1]) by {
+        if i < v.len()-1 {
+            assert(v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1]));
+        }
+    }
+}
+
 /// Physical state of a data step, with no history allocated by the VM.
 pub struct DataBoundary {
     pub vm: ReplayState,
@@ -6269,23 +6291,259 @@ impl DataBoundary {
                     b.vm.stack, b.vm.fuel, &self.segment, &b.segment, &b.segment,
                     op, b.vm, control.unwrap());
                 assert(b.matches_point(next, b.segment));
-                let path = v.push(next);
-                let records = seg.push(b.segment);
-                assert forall |i:int| 0 < i < records.len()
-                    implies #[trigger] records[i].shaped() by {
-                    if i < seg.len() { assert(seg[i].shaped()); }
-                }
-                assert forall |i:int| 0 <= i < path.len()-1 implies
-                    #[trigger] path[i].record_step(fs, bytes, path[i+1], &records[i], &records[i+1]) by {
-                    if i < v.len()-1 {
-                        assert(v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1]));
-                    }
-                }
-                assert(record_run(fs, bytes, path, records));
+                append_record(fs, bytes, v, seg, next, b.segment);
             }
         }
     }
 }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn call_starts_run(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, seg: Seq<ReplaySegment>, caller: usize, callee: usize,
+    before: ReplayState) -> bool {
+    let a = v.last().active;
+    &&& record_run(fs, bytes, v, seg)
+    &&& a.id == caller && a.vm == before
+    &&& caller < fs.len() && before.frame.pc < fs[caller as int].code@.len()
+    &&& a.kind(fs) == Kind::Call(callee)
+}
+
+pub open spec fn call_entry_point(p: RowPoint, callee: usize, child: ReplayState,
+    slots: Seq<ReplayWord>) -> RowPoint {
+    RowPoint {
+        active: RowFrame { id: callee, vm: child, slots },
+        callers: p.callers.push(p.active),
+        ..p
+    }
+}
+
+pub open spec fn call_extends_run(fs: Seq<Function>, caller: usize, callee: usize,
+    before: ReplayState, child: ReplayState, slots: Seq<ReplayWord>) -> bool {
+    forall |bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+        #[trigger] call_starts_run(fs, bytes, v, seg, caller, callee, before) ==> {
+            let next = call_entry_point(v.last(), callee, child, slots);
+            &&& v.last().call(fs, next)
+            &&& record_run(fs, bytes, v.push(next), seg.push(seg.last()))
+        }
+}
+
+#[verifier::spinoff_prover]
+proof fn commit_call_entry(fs: Seq<Function>, caller: usize, callee: usize,
+    before: ReplayState, child: ReplayState, slots: Seq<ReplayWord>)
+    requires callee < fs.len(),
+        fs[callee as int].slots <= 64 ==>
+            crate::procedure::entered(fs, caller, callee, before, child, slots),
+    ensures call_extends_run(fs, caller, callee, before, child, slots),
+{
+    assert forall |bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+        #[trigger] call_starts_run(fs, bytes, v, seg, caller, callee, before) implies ({
+            let next = call_entry_point(v.last(), callee, child, slots);
+            &&& v.last().call(fs, next)
+            &&& record_run(fs, bytes, v.push(next), seg.push(seg.last()))
+        }) by {
+        let p = v.last();
+        let next = call_entry_point(p, callee, child, slots);
+        assert(crate::procedure::valid_function(fs, PRIMITIVES@, callee as int));
+        assert(p.call(fs, next));
+        assert(p.vm_step(fs, bytes, next));
+        let t = seg.last();
+        assert(seg.len() == v.len() && v.len() > 0);
+        let i = seg.len() - 1;
+        assert(t == seg[i]);
+        if i == 0 {
+            assert(seg[0].shaped());
+        } else {
+            assert(seg[i].shaped());
+        }
+        assert(p.record_step(fs, bytes, next, &seg.last(), &t));
+        append_record(fs, bytes, v, seg, next, t);
+    }
+}
+}
+
+/// Enter the actual child and extend each matching proof-only prefix.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out.is_none() == (callee >= fs@.len()),
+        *final(fuel) <= *old(fuel),
+        final(stack)@ == old(stack)@.take(old(stack)@.len() - (*old(fuel) - *final(fuel))),
+        match out {
+            None => *final(fuel) == *old(fuel),
+            Some(Err(Fault::Stack)) => *final(fuel) == *old(fuel)
+                && !crate::control::shared_call_allowed(caller, callee, fs@[callee as int].args,
+                    parent.depth, parent.base, old(stack)@.len()),
+            Some(Err(Fault::Fuel)) => *final(fuel) == 0 && *old(fuel) < fs@[callee as int].args
+                && crate::control::shared_call_allowed(caller, callee, fs@[callee as int].args,
+                    parent.depth, parent.base, old(stack)@.len()),
+            Some(Ok(frame)) => {
+                let a = ReplayState { frame: parent, stack: old(stack)@, fuel: *old(fuel) };
+                let b = ReplayState { frame, stack: final(stack)@, fuel: *final(fuel) };
+                let locals = final(slots)@.take(fs@[callee as int].slots as int);
+                &&& fs@[callee as int].slots <= 64 ==>
+                    crate::procedure::entered(fs@, caller, callee, a, b, locals)
+                &&& call_extends_run(fs@, caller, callee, a, b, locals)
+            },
+        },
+))]
+pub fn enter_call(fs: &[Function], caller: usize, callee: usize,
+    parent: crate::control::ReplayFrame, stack: &mut Vec<ReplayWord>,
+    slots: &mut [ReplayWord; 64], fuel: &mut usize)
+    -> Option<Result<crate::control::ReplayFrame, crate::control::Fault>>
+{
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost before = ReplayState { frame: parent, stack: stack@, fuel: *fuel };
+    }
+    let out = crate::procedure::enter_function(fs, caller, callee, parent, stack, slots, fuel);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if let Some(Ok(frame)) = out {
+            let child = ReplayState { frame, stack: stack@, fuel: *fuel };
+            let locals = slots@.take(fs@[callee as int].slots as int);
+            commit_call_entry(fs@, caller, callee, before, child, locals);
+        }
+    }
+    out
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// A Call dispatch consumes the child's terminal boundary, not the
+/// suspended caller's old stack. Other control rows use the active frame.
+pub open spec fn control_starts_run(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, seg: Seq<ReplaySegment>, a: ReplayState,
+    len: usize, kind: Kind, s: ReplaySegment) -> bool {
+    let p = v.last();
+    let c = p.active;
+    let row = if kind is Call { p.callers.last() } else { c };
+    &&& record_run(fs, bytes, v, seg) && seg.last() == s
+    &&& row.id < fs.len() && a.frame.pc < len == fs[row.id as int].code@.len()
+    &&& row.kind(fs) == kind
+    &&& match kind {
+        Kind::Call(id) => {
+            &&& p.callers.len() > 0 && id == c.id
+            &&& a == (ReplayState { frame: row.vm.frame, ..c.vm })
+            &&& c.id < fs.len() && c.vm.frame.pc < fs[c.id as int].code@.len()
+            &&& matches!(c.kind(fs), Kind::Return | Kind::Finish)
+            &&& step_result::<()>(fs, c.id as int, c.vm, c.vm, Ok(ReplayProgress::Returned))
+        },
+        Kind::If(_) | Kind::Else(_) | Kind::Break(_) | Kind::End(_) |
+        Kind::Loop | Kind::Return | Kind::Finish => a == c.vm,
+        _ => false,
+    }
+}
+
+pub open spec fn control_next(p: RowPoint, kind: Kind, b: ReplayState) -> RowPoint {
+    if kind is Call {
+        RowPoint { active: RowFrame { vm: b, ..p.callers.last() },
+            callers: p.callers.drop_last(), ..p }
+    } else {
+        RowPoint { active: RowFrame { vm: b, ..p.active }, ..p }
+    }
+}
+
+pub open spec fn control_continues(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, seg: Seq<ReplaySegment>, a: ReplayState, b: ReplayState,
+    kind: Kind, t: ReplaySegment, out: DispatchStatus) -> bool {
+    let p = v.last();
+    let next = control_next(p, kind, b);
+    &&& out.0 == Ok(ReplayProgress::Returned) ==> {
+        &&& matches!(kind, Kind::Return | Kind::Finish)
+        &&& b == a && t == seg.last() && a.frame.base + 1 == a.stack.len()
+        &&& step_result::<()>(fs, p.active.id as int, a, a, Ok(ReplayProgress::Returned))
+    }
+    &&& out.0 == Ok(ReplayProgress::Moved) ==> {
+        &&& record_run(fs, bytes, v.push(next), seg.push(t))
+        &&& p.record_answer(fs, next, &seg.last(), &t)
+        &&& kind is Call ==> p.resume(fs, next) && b.stack == a.stack && b.fuel == a.fuel
+    }
+}
+
+pub open spec fn control_extends_run(a: ReplayState, b: ReplayState, len: usize,
+    kind: Kind, s: ReplaySegment, t: ReplaySegment, out: DispatchStatus) -> bool {
+    &&& out.0 != Ok(ReplayProgress::Moved) ==> b.frame == a.frame
+    &&& forall |fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+        #[trigger] control_starts_run(fs, bytes, v, seg, a, len, kind, s) ==>
+            control_continues(fs, bytes, v, seg, a, b, kind, t, out)
+}
+
+#[verifier::spinoff_prover]
+proof fn commit_control(a: ReplayState, b: ReplayState, len: usize,
+    kind: Kind, s: ReplaySegment, t: ReplaySegment, out: DispatchStatus)
+    requires s.shaped(), t.shaped(),
+        crate::procedure::recorded_dispatch(a.stack, a.frame, len, a.fuel, kind,
+            b.stack, b.frame, b.fuel, &s, &t, out),
+    ensures control_extends_run(a, b, len, kind, s, t, out),
+{
+    assert forall |fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+        #[trigger] control_starts_run(fs, bytes, v, seg, a, len, kind, s) implies
+            control_continues(fs, bytes, v, seg, a, b, kind, t, out) by {
+        let p = v.last();
+        let c = p.active;
+        if out.0 == Ok(ReplayProgress::Returned) {
+            assert(matches!(kind, Kind::Return | Kind::Finish));
+            assert(b == a);
+        } else if out.0 == Ok(ReplayProgress::Moved) {
+            let next = control_next(p, kind, b);
+            match kind {
+                Kind::Call(_) => {
+                    let parent = p.callers.last();
+                    assert(step_result::<()>(fs, parent.id as int, a, b, Ok(ReplayProgress::Moved)));
+                    assert(p.resume(fs, next));
+                    assert(p.vm_step(fs, bytes, next) && s == t);
+                    assert(p.record_step(fs, bytes, next, &s, &t));
+                },
+                Kind::If(_) => {
+                    assert(p.callers == next.callers && c.id == next.active.id);
+                    assert(c.slots == next.active.slots && p.files == next.files);
+                    assert(c.recorded_control(fs, next.active.vm, &s, &t, out));
+                    assert(p.record_step(fs, bytes, next, &s, &t));
+                },
+                _ => {
+                    assert(step_result::<()>(fs, c.id as int, a, b, Ok(ReplayProgress::Moved)));
+                    assert(!matches!(kind, Kind::Return | Kind::Finish));
+                    assert(p.vm_step(fs, bytes, next) && s == t);
+                    assert(p.record_step(fs, bytes, next, &s, &t));
+                },
+            }
+            p.record_move(fs, bytes, next, &s, &t);
+            append_record(fs, bytes, v, seg, next, t);
+        }
+    }
+}
+}
+
+/// Dispatch the actual control instruction, including the parent's Call
+/// after a child returns. This call owns the only conditional K5 receipt.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(segment).shaped(),
+    ensures final(segment).shaped(),
+        crate::procedure::recorded_dispatch(old(stack)@, *old(frame), len, *old(fuel), kind,
+            final(stack)@, *final(frame), *final(fuel), old(segment), final(segment), out),
+        control_extends_run(
+            ReplayState { frame: *old(frame), stack: old(stack)@, fuel: *old(fuel) },
+            ReplayState { frame: *final(frame), stack: final(stack)@, fuel: *final(fuel) },
+            len, kind, *old(segment), *final(segment), out),
+))]
+pub fn advance_control(stack: &mut Vec<ReplayWord>, frame: &mut crate::control::ReplayFrame,
+    len: usize, fuel: &mut usize, kind: Kind, segment: &mut crate::scalar_closure::ReplaySegment,
+) -> DispatchStatus {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a = ReplayState { frame: *frame, stack: stack@, fuel: *fuel };
+        let ghost s = *segment;
+    }
+    let out = crate::procedure::dispatch(stack, frame, len, fuel, kind, segment);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let b = ReplayState { frame: *frame, stack: stack@, fuel: *fuel };
+        commit_control(a, b, len, kind, s, *segment, out);
+    }
+    out
 }
 
 /// The PC only advances after the selected operation commits. Its receipt

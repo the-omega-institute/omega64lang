@@ -1,9 +1,9 @@
 use omega64lang_core::audit_rules::K5_ROWS as ROWS;
 use omega64lang_core::buffer_rules::ReplayHeap;
 use omega64lang_core::control::{ReplayFrame, ReplayProgress};
-use omega64lang_core::front_guard::advance_operation;
+use omega64lang_core::front_guard::{advance_control, advance_operation};
 use omega64lang_core::procedure::{
-    dispatch, Kind, NumericFault, Operation, ReplayOutputs,
+    Kind, NumericFault, Operation, ReplayOutputs,
 };
 #[cfg(test)]
 use omega64lang_core::procedure::{DataFault, REPLAY_MODE};
@@ -58,14 +58,14 @@ impl Trace {
         self.stats.edges += edges;
     }
 
-    // verus-boundary 7ccd3ee0d1fbb695265744fae5164d44076b9497c26d4085301907249c66e881 将活动段交给已核验的控制分派，累计其实际封段与引用，翻译原始错误。
+    // verus-boundary 3bbb40d650e10e08690d0e36d275a22848dd168ff7cc55ca0596014702147e53 把活动段和物理栈交给控制步入口，累计同一次分派的封段与引用，翻译原始错误。
     #[inline]
     pub fn dispatch(&mut self, stack: &mut Vec<Word>, frame: &mut ReplayFrame, len: usize,
         fuel: &mut usize, kind: Kind) -> Result<ReplayProgress<Word>, String>
     {
         let began = (matches!(kind, Kind::If(_)) && self.segment.rows() > ROWS - 3)
             .then(Instant::now);
-        let (out, event) = dispatch(stack, frame, len, fuel, kind, &mut self.segment);
+        let (out, event) = advance_control(stack, frame, len, fuel, kind, &mut self.segment);
         if let Some((sealed, (_, edges))) = event {
             self.charge(sealed, edges, began);
         }
