@@ -13,7 +13,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::assert_seqs_equal;
 
-pub const ENTRY: &[u8; 11] = b"fn main(){\n";
+pub const ENTRY: &[u8; 11] = &[b'f', b'n', b' ', b'm', b'a', b'i', b'n', b'(', b')', b'{', b'\n'];
 pub const END: &[u8; 2] = &[b'}', b'\n'];
 pub const LET: &[u8; 5] = &[b'l', b'e', b't', b' ', b'v'];
 pub const CALL: &[u8; 8] = b"=m_row(\"";
@@ -47,7 +47,7 @@ verus! {
 
 // output_line emits the final byte separately from the row punctuation.
 pub(crate) proof fn finish_row_lf()
-    ensures FINISH_ROW@[2] == b'\n', END@[1] == b'\n',
+    ensures FINISH_ROW@[2] == b'\n', END@[1] == b'\n', ENTRY@[10] == b'\n',
 {}
 
 pub open spec fn letter_or_digit(c: u8) -> bool {

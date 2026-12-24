@@ -19,12 +19,11 @@ mod tests;
 mod meter;
 
 use omega64lang_core::audit_rules::first_difference;
+use omega64lang_core::procedure::ARTIFACT_LIMIT;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
-
-const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 
 // verus-boundary 5e46859bc0fa22f288456231cb20ff097207a75167ac67e5a4ac784eec1aa813 从文件起始坐标调用首差诊断。
 fn compare(subject: &str, expected: &[u8], actual: &[u8]) -> Result<(), String> {
@@ -98,16 +97,16 @@ fn check_binding(
     )
 }
 
-// verus-boundary dff59775498748a7780ded8a24a285a2f00c956f2bba4cee17ef09a47f681f6d 从原始 S 解析并以 mode=3 独立重放。按重放所存的字节核对整个 program.rs（含运行时前缀）和 program.nodes。分段闭合结果和错误由重放返回。
+// verus-boundary 8195dbefac6e6c1641d4a87f1160f4edf3d37cfd77fee2395a987c952e0173d2 从原始 S 解析并以 mode=3 独立重放。按重放所存的字节核对整个 program.rs（含运行时前缀）和 program.nodes。分段闭合结果和错误由重放返回。
 fn audit(input: &[u8], rust: &[u8], nodes: &[u8]) -> Result<replay::Run, String> {
     let program = source::parse(input)?;
     check_binding(&program, input, rust, nodes)?;
     let run = replay::replay(&program, input, replay::TICK_LIMIT)?;
-    for (name, actual) in [("program.rs", rust), ("program.nodes", nodes)] {
-        let replayed = run
-            .files
-            .get(name)
-            .ok_or_else(|| format!("replay did not save {name}"))?;
+    for (name, actual, saved) in [
+        ("program.rs", rust, &run.files.rust),
+        ("program.nodes", nodes, &run.files.nodes),
+    ] {
+        let replayed = saved.as_deref().ok_or_else(|| format!("replay did not save {name}"))?;
         compare(&format!("replay -> {name}"), replayed, actual)?;
     }
     Ok(run)
@@ -150,10 +149,10 @@ fn clock_call(program:&[source::Function],parent:usize,clock:usize)
 
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary 73d8186603959f38176c68d996b1aa903a86d164e4e69e612f834636486e3a29 从同一份源码解析函数名与调用位置，交给分段发布、行参数、tick 分派、选择器计价、试减图、操作数读取与诊断检查器，返回首项协议错误。
+// verus-boundary 1ec9d2f4e5046dac27f6f3de7fc3d8a8c315e8b47980474a42cc6b913d698167 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价、试减图、操作数读取与诊断检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     use omega64lang_core::front_guard::{
-        check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows,
+        check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows, check_render_runtime,
         check_selector_prices,
     };
     let program = source::parse(input)?;
@@ -176,6 +175,9 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     let parse = id("parse")?;
     if sites.next().is_some() || !check_render_rows(&program, parse, render, parent, pc) {
         return Err("compiler source: invalid parse or column proof arguments".into());
+    }
+    if !check_render_runtime(&program, input, render, id("machine")?) {
+        return Err("compiler source: invalid render runtime initialization".into());
     }
     let clock = id("clock_board")?;
     let (head,call,end) = clock_call(&program,parent,clock)
