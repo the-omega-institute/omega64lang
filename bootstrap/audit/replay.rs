@@ -12442,6 +12442,8 @@ mod call_regressions {
             ("layout views", change_operand_code(layout, "op rows line layout")),
             ("layout line", change_operand_code(layout, "op views k layout")),
             ("layout target", change_operand_code(layout, "op views line compatible")),
+            ("layout result", change_operand_code("layout >view", "layout >raw")),
+            ("late view write", change_operand_code("cat err line on_line fail\n  end", "cat err fail end view >view")),
             ("extra mask write", change_operand_code("op views line layout >view", "op views line layout >refs")),
             ("raw for resolved z", change_operand_code("k 2 eq if v >z", "k 2 eq if raw >z")),
             ("z into x", change_operand_code("k 2 eq if v >z", "k 2 eq if v >x")),

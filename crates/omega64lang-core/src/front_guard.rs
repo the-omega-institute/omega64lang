@@ -23952,7 +23952,7 @@ fn check_operand_diagnostic(fs:&[Function],bytes:&[u8],row:usize,msg:usize) -> b
 verus! {
 pub closed spec fn layout_site(fs:Seq<Function>,id:usize,layout:usize) -> bool {
     let c = fs[id as int].code@;
-    &&& layout < id < fs.len() && c.len() > 204 && fs[layout as int].args == 3
+    &&& layout < id < fs.len() && c.len() > 205 && fs[layout as int].args == 3
     &&& c[190].kind == Kind::Local(Local::Get(0)) && c[191].kind == Kind::Op(13)
     &&& c[192].kind == Kind::Local(Local::Push(4)) && c[193].kind == Kind::Op(10)
     &&& c[194].kind is Call && c[195].kind == Kind::If(201)
@@ -23961,6 +23961,7 @@ pub closed spec fn layout_site(fs:Seq<Function>,id:usize,layout:usize) -> bool {
     &&& c[201].kind == Kind::Local(Local::Get(6))
     &&& c[202].kind == Kind::Local(Local::Get(20))
     &&& c[203].kind == Kind::Local(Local::Get(4)) && c[204].kind == Kind::Call(layout)
+    &&& c[205].kind == Kind::Local(Local::Set(19)) && parse_write_lock(c,206,24,19)
 }
 }
 
@@ -23971,7 +23972,7 @@ fn check_layout_site(fs:&[Function],bytes:&[u8],id:usize,neg:usize,msg:usize,lay
     use Local::{Get,Push};
     if layout >= id || id >= fs.len() { return false; }
     let c = &fs[id].code;
-    c.len() > 204 && fs[layout].args == 3
+    c.len() > 205 && fs[layout].args == 3
         && matches!(c[190].kind,Kind::Local(Get(0))) && matches!(c[191].kind,Kind::Op(13))
         && matches!(c[192].kind,Kind::Local(Push(4))) && matches!(c[193].kind,Kind::Op(10))
         && matches!(c[194].kind,Kind::Call(k) if k == neg) && matches!(c[195].kind,Kind::If(201))
@@ -23980,6 +23981,7 @@ fn check_layout_site(fs:&[Function],bytes:&[u8],id:usize,neg:usize,msg:usize,lay
         && matches!(c[199].kind,Kind::Op(23)) && matches!(c[200].kind,Kind::End(None))
         && matches!(c[201].kind,Kind::Local(Get(6))) && matches!(c[202].kind,Kind::Local(Get(20)))
         && matches!(c[203].kind,Kind::Local(Get(4))) && matches!(c[204].kind,Kind::Call(k) if k == layout)
+        && matches!(c[205].kind,Kind::Local(Local::Set(19))) && check_parse_write_lock(c,206,24,19)
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
@@ -25771,6 +25773,95 @@ impl RowTrace {
 }
 
 impl RowTrace {
+    // Only the return back to this parse_row can supply its Set(19).
+    // Inner returns still have greater call depth than the row.
+    pub open spec fn row_layout_return(self,fs:Seq<Function>,call:int,finish:int) -> bool {
+        let q = self.points;
+        exists |e:int| {
+            let last = #[trigger] q[e];
+            let r = q[e+1];
+            let w = q[e+2];
+            &&& call < e && e+2 <= finish && finish < q.len()
+            &&& last.active.id == q[call+1].active.id && last.callers == q[call+1].callers
+            &&& last.resume(fs,r) && r.callers == q[call].callers
+            &&& forall |j:int| call < j <= e ==> q[call].callers.len() < (#[trigger] q[j]).callers.len()
+            &&& r.active.id == q[call].active.id && r.active.vm.frame.pc == 205
+            &&& r.active.kind(fs) == Kind::Local(Local::Set(19))
+            &&& r.active.vm.stack == last.active.vm.stack && last.active.vm.stack.len() > 0
+            &&& w.active.vm.frame.pc == 206 && w.active.slots[19] == last.active.vm.stack.last()
+            &&& self.live_slot(fs,e+2,finish,q[call].callers.len(),19)
+            &&& q[finish].active.slots[19] == w.active.slots[19]
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn layout_return(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,layout:usize,
+        call:int,finish:int)
+        requires self.parse_steps(fs,bytes,t), layout_site(fs,id,layout),
+            self.parse_write_inside(fs,call,finish,self.points[call].callers.len()),
+            0 <= call < finish, self.points[call].active.vm.frame.pc == 204,
+            self.points[call].active.id == id, self.points[call].active.slots.len() == 24,
+            self.points[finish].callers.len() == self.points[call].callers.len(),
+            self.points[finish].active.vm.frame.pc == 228,
+        ensures self.row_layout_return(fs,call,finish),
+    {
+        let q = self.points;
+        let d = q[call].callers.len();
+        self.raw_first(fs,bytes,t,call,finish);
+        let e = self.raw_exit(call);
+        assert(e+1 < finish);
+        let r = q[e+1].active;
+        assert(r.kind(fs) == Kind::Local(Local::Set(19)));
+        self.ordinary(fs,bytes,t,e+1);
+        assert(q[e+2].active.slots == r.slots.update(19,r.vm.stack.last()));
+        self.parse_write_live(fs,bytes,t,e+2,finish,206,24,19);
+        self.saved_slot(fs,bytes,t,e+2,finish,d,19,finish);
+        assert(q[finish].active.slots[19] == q[e].active.vm.stack.last());
+    }
+}
+
+impl RowTrace {
+    // The view is the penultimate append. Track the word on the actual
+    // stack, even where another column has the very same numeric value.
+    pub open spec fn row_layout_store(self,fs:Seq<Function>,v:ParseVisits) -> bool {
+        let a = self.points[v.finish].active;
+        let p = self.points[v.finish+24].active;
+        let s = p.vm.stack;
+        &&& 0 <= v.finish && v.finish+24 < self.ready.len()
+        &&& p.id == a.id && p.vm.frame.pc == 252 && p.kind(fs) == Kind::Op(16)
+        &&& s.len() == p.vm.frame.base+2
+        &&& s[s.len()-2] == a.slots[1] && s.last() == a.slots[19]
+        &&& self.points[v.finish+24].active.slots == a.slots
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn layout_store(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        rows:Seq<ParseVisits>,c:Seq<u64>,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,k:int)
+        requires self.parse_steps(fs,bytes,t),self.parse_write_bounds(fs,t,id,rows,c),
+            crate::business_input::bound_rows(source,c,nodes,obs,views),
+            c.len() == 11*nodes.len(),0 <= k < rows.len(),
+            forall |i:int| 0 <= i <= k ==> #[trigger] self.parse_write_row(fs,t,id,rows,c,i),
+        ensures self.row_layout_store(fs,rows[k]),
+    {
+        let v = rows[k];
+        let m = 12*k+10;
+        assert(m/12 == k && m%12 == 10);
+        self.parse_write_prefix(fs,bytes,t,id,rows,c,source,nodes,obs,views,m as nat);
+        self.parse_write_input(fs,t,id,rows,c,m);
+        let i = v.site(10);
+        assert(i == v.finish+22);
+        let code = fs[id as int].code@;
+        assert(code[250].kind == ROW_STORES@[31]);
+        assert(code[251].kind == ROW_STORES@[32]);
+        assert(code[252].kind == ROW_STORES@[33]);
+        self.read_table(fs,bytes,t,i,1);
+        self.read_table(fs,bytes,t,i+1,19);
+        assert(self.points[i+2].active.vm.stack.last() == self.points[v.finish].active.slots[19]);
+    }
+}
+
+impl RowTrace {
     pub open spec fn row_layout_input(self,fs:Seq<Function>,id:usize,v:ParseVisits,op:u64,line:u64) -> bool {
         let q = self.points;
         exists |j:int| {
@@ -25788,6 +25879,7 @@ impl RowTrace {
             &&& b.active.slots[2] == q[v.load+6].active.slots[4]
             &&& b.active.slots[2].value == line
             &&& b.heaps == a.heaps
+            &&& self.row_layout_return(fs,j+3,v.finish)
         }
     }
 
@@ -25812,6 +25904,7 @@ impl RowTrace {
         assert(crate::procedure::valid_function(fs,PRIMITIVES@,layout as int));
         let j = self.layout_path(fs,bytes,t,id,layout,d,i,v.finish);
         self.layout_enter(fs,bytes,t,id,layout,j,v.finish);
+        self.layout_return(fs,bytes,t,id,layout,j+3,v.finish);
         self.parse_write_live(fs,bytes,t,v.load+6,v.finish,0,24,4);
         self.saved_slot(fs,bytes,t,v.load+6,v.finish,d,4,j);
         self.saved_slot(fs,bytes,t,v.load+6,v.finish,d,4,v.finish);
@@ -25940,6 +26033,7 @@ impl RowTrace {
         node:crate::business_graph::RawNode,views:Seq<Layout>,k:int,line:u64) -> bool {
         &&& self.row_view_buffer(id,v)
         &&& self.row_layout_input(fs,id,v,node.op,line)
+        &&& self.row_layout_store(fs,v)
         &&& self.view_input(fs,id,v.x,node.refs,0,node.x,views,k)
         &&& self.view_input(fs,id,v.y,node.refs,1,node.y,views,k)
         &&& self.view_input(fs,id,v.z,node.refs,2,node.z,views,k)
@@ -40370,6 +40464,7 @@ impl RowTrace {
         a.view_buffer_row(self,fs,bytes,t,row,number,rows[k]);
         crate::business_input::bound_row(s,c,nodes,obs,views,k);
         self.layout_input(fs,bytes,t,row,called_at(fs,row,204),rows[k],a.head(rows[k],3),nodes[k].op);
+        self.layout_store(fs,bytes,t,row,rows,c,s,nodes,obs,views,k);
         reveal(RowTrace::row_view_inputs);
         assert(self.row_view_inputs(fs,row,rows[k],nodes[k],views,k,c[11*k+10]));
     }
