@@ -36212,6 +36212,7 @@ impl ClockSelect {
                 &&& first_sweep_needs_111(x,y,m) ==> ticks <= clock_single_bound(x,y,m,15)
                 &&& first_sweep_needs_111(x,y,m) ==> ticks <= 23776
                 &&& first_sweep_needs_100(x,y,m) ==> ticks <= clock_single_bound(x,y,m,12)
+                &&& first_sweep_needs_100(x,y,m) ==> ticks <= 23821
                 &&& first_sweep_needs_both(x,y,m) ==> ticks <= clock_mixed_bound(x,y,m)
                 &&& first_sweep_needs_both(x,y,m) ==> ticks <= CLOCK_COVERED_FUEL
                 &&& m >= 22 ==> ticks <= 17100
@@ -36549,6 +36550,8 @@ impl ColumnCall {
             &&& first_sweep_needs_100(l[0].value,l[1].value,l[6].value)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel
                     + clock_single_bound(l[0].value,l[1].value,l[6].value,12)
+            &&& first_sweep_needs_100(l[0].value,l[1].value,l[6].value)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+23821
             &&& 4 <= l[6].value < 22 ==> clock_single_bound(l[0].value,l[1].value,l[6].value,15)
                 <= clock_111_bound(l[0].value,l[1].value,l[6].value)
             &&& 4 <= l[6].value < 19 && (l[6].value <= 9 || l[1].value <= 16384)
@@ -36648,6 +36651,8 @@ impl ColumnCall {
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+23776
             &&& first_sweep_needs_100(x,y,m) && q.recorded(fs,trial,neg)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+clock_single_bound(x,y,m,12)
+            &&& first_sweep_needs_100(x,y,m) && q.recorded(fs,trial,neg)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+23821
             &&& 4 <= m < 22 ==> clock_single_bound(x,y,m,15) <= clock_111_bound(x,y,m)
             &&& 4 <= m < 19 && (m <= 9 || y <= 16384) ==> clock_single_bound(x,y,m,12) <= 17100
             &&& first_sweep_needs_both(x,y,m) && q.recorded(fs,trial,neg)
@@ -37235,6 +37240,197 @@ pub open spec fn zero_body(a:u64,b:u64) -> int {
     else {1235}
 }
 
+// Width of the unreduced 100 tail. Wide visits consume four bits
+// per group before entering the 15-bit packed tail.
+pub open spec fn zero_rate(n:int) -> int {
+    if n <= 15 {245} else {311+77*((n-12)/4)}
+}
+
+proof fn zero_monotone(n:int,m:int)
+    requires n <= m,
+    ensures zero_rate(n) <= zero_rate(m),
+{
+}
+
+// For k=3,4 each entry bounds the sum of k-floor(log2(q)) over
+// remaining edges. Start at zero and take the maximum with each
+// outgoing edge's cost plus its successor until stable.
+// Rows use odd dividend residues in increasing order. Bytes
+// from least to most significant use odd divisor residues. The
+// inequalities below check every edge, including wraparound.
+spec fn zero_three(a:u64,b:u64) -> u64 {
+    let x = a & 6;
+    let row = if x == 0 {0x08030700u64} else if x == 2 {0x08030502u64}
+        else if x == 4 {0x09020601u64} else {0x07040601u64};
+    (row >> ((b & 6) << 2)) & 255
+}
+
+spec fn zero_four_bits(a:u64,b:u64) -> u64 {
+    let x = a & 14;
+    let row = if x == 0 {0x11080d0310050800u64} else if x == 2 {0x11070b0410060703u64}
+        else if x == 4 {0x12070b0311040902u64} else if x == 6 {0x11090c030e050802u64}
+        else if x == 8 {0x12070c020f060a01u64} else if x == 10 {0x12080a050f050901u64}
+        else if x == 12 {0x13060c040f050801u64} else {0x10080b040f070901u64};
+    (row >> ((b & 14) << 2)) & 255
+}
+
+// The smallest positive even representative of q mod 16 is at
+// most q. Its floor log is a lower bound on the lost height.
+spec fn zero_loss(q:u64) -> u64 {
+    if q & 14 == 0 {4u64} else if q & 14 >= 8 {3u64}
+    else if q & 14 >= 4 {2u64} else {1u64}
+}
+
+proof fn zero_edge(a:u64,b:u64,c:u64,q:u64)
+    requires a & 1 == 1,b & 1 == 1,c & 1 == 1,
+        q.wrapping_mul(b).wrapping_add(c) == a,
+        c & (b ^ u64::MAX) & c.wrapping_sub(b) == 0,
+    ensures zero_loss(q)+zero_three(a,b) >= 3+zero_three(b,c),
+        zero_loss(q)+zero_four_bits(a,b) >= 4+zero_four_bits(b,c),
+{
+    assert(zero_loss(q) <= 4 && zero_three(a,b) <= 9 && zero_three(b,c) <= 9
+        && zero_four_bits(a,b) <= 19 && zero_four_bits(b,c) <= 19) by(bit_vector);
+    assert(a & 15 == (q & 15).wrapping_mul(b & 15).wrapping_add(c & 15) & 15
+        && c & (b ^ u64::MAX) & c.wrapping_sub(b) & 15 == 0) by(bit_vector)
+        requires q.wrapping_mul(b).wrapping_add(c) == a,
+            c & (b ^ u64::MAX) & c.wrapping_sub(b) == 0;
+    assert(zero_loss(q).wrapping_add(zero_three(a,b)) >= 3u64.wrapping_add(zero_three(b,c))
+        && zero_loss(q).wrapping_add(zero_four_bits(a,b)) >= 4u64.wrapping_add(zero_four_bits(b,c)))
+        by(bit_vector) requires a & 1 == 1,b & 1 == 1,c & 1 == 1,
+            a & 15 == (q & 15).wrapping_mul(b & 15).wrapping_add(c & 15) & 15,
+            c & (b ^ u64::MAX) & c.wrapping_sub(b) & 15 == 0;
+}
+
+// An odd dividend and an even divisor would have supplied 100 at
+// bit zero of the final trial, even if no proper prefix is visited.
+proof fn zero_odd(a:u64,b:u64)
+    requires a & 1 == 1,b > 0,!last_seen(a,b,12),
+    ensures b & 1 == 1,
+{
+    use crate::division_proof::{trial_word,trial_column};
+    clock_final_exact(0,a,b,false,12);
+    let n = trial_word(a,b,0);
+    if b & 1 != 1 {
+        assert(trial_column(n,b,0) == 12) by(bit_vector)
+            requires n == ((((a>>1u64)%b)<<1u64)|(a&1u64)),a & 1 == 1,b & 1 != 1;
+        assert(trial_seen(a,b,0,12));
+    }
+}
+
+proof fn zero_height(a:u64,b:u64,c:u64,ha:u64,hb:u64)
+    requires 0 < c < b < a,c == a%b, a & 1 == 1,b & 1 == 1,c & 1 == 1,
+        ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,!pair_seen(a,b,12),
+    ensures hb < ha,ha+zero_three(a,b) >= hb+zero_three(b,c)+3,
+        ha+zero_four_bits(a,b) >= hb+zero_four_bits(b,c)+4,
+{
+    let n = crate::division_proof::trial_word(a,b,0);
+    trial_presets::absent100_word(a,b,0);
+    clock_final_exact(0,a,b,false,12);
+    assert(n == c) by(bit_vector)
+        requires n == ((((a>>1u64)%b)<<1u64)|(a&1u64)),
+            c == (if n < b {n} else {n.wrapping_sub(b)}),
+            a & 1 == 1,b & 1 == 1,c & 1 == 1;
+    let q = (a/b) as u64;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a as int,b as int);
+    vstd::arithmetic::div_mod::lemma_div_pos_is_pos(a as int,b as int);
+    let t = a as int/b as int;
+    assert(0 < t <= a) by(nonlinear_arith)
+        requires t >= 0,a as int == b*t+c,0 < c < b < a;
+    assert(q*b+c == a) by(nonlinear_arith) requires q == t,a as int == b*t+c;
+    assert(q.wrapping_mul(b).wrapping_add(c) == a);
+    zero_edge(a,b,c,q);
+    let d = zero_loss(q);
+    assert(1 <= d <= 4 && q >= 2 && (d >= 2 ==> q >= 4)
+        && (d >= 3 ==> q >= 8) && (d >= 4 ==> q >= 16)) by(bit_vector)
+        requires q > 0,d == zero_loss(q),q.wrapping_mul(b).wrapping_add(c) == a,
+            a & 1 == 1,b & 1 == 1,c & 1 == 1;
+    assert(2*b <= a && (d >= 2 ==> 4*b <= a) && (d >= 3 ==> 8*b <= a)
+        && (d >= 4 ==> 16*b <= a)) by(nonlinear_arith)
+        requires q >= 2,q*b+c == a,b > 0,c > 0,d >= 2 ==> q >= 4,
+            d >= 3 ==> q >= 8,d >= 4 ==> q >= 16;
+    assert(ha >= hb.wrapping_add(d)) by(bit_vector)
+        requires ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,1 <= d <= 4,
+            2*(b as u128) <= a,(d >= 2 ==> 4*(b as u128) <= a),
+            (d >= 3 ==> 8*(b as u128) <= a),(d >= 4 ==> 16*(b as u128) <= a);
+    assert(hb.wrapping_add(d) == hb+d);
+}
+
+spec fn zero_history(i:int,a:u64,b:u64,ha:u64) -> bool {
+    i == 0 || {
+        &&& b < a && a & 1 == 1 && b & 1 == 1
+        &&& ha+zero_three(a,b)+3*(i-1) <= 72
+        &&& ha+zero_four_bits(a,b)+4*(i-1) <= 82
+    }
+}
+
+proof fn zero_advance(i:int,a:u64,b:u64,ha:u64,hb:u64)
+    requires i >= 0,a > 0,b > 0,ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,
+        0 < a%b,!last_seen(a,b,12),!scan_target(a,b,0,1,12),zero_history(i,a,b,ha),
+    ensures zero_history(i+1,b,(a%b) as u64,hb),i > 0 ==> hb < ha,
+{
+    let c = (a%b) as u64;
+    missed_pair(a,b,12);
+    trial_presets::low_odd(a,b);
+    zero_odd(b,c);
+    if i == 0 {
+        assert(zero_three(b,c) <= 9 && zero_four_bits(b,c) <= 19) by(bit_vector);
+    } else {
+        zero_height(a,b,c,ha,hb);
+    }
+}
+
+// A continuing visit has at most 63 input bits in the unreduced
+// prefix. At the next visit zero_history bounds hb+2 by both
+// 63+9+2-3*i and 63+19+2-4*i. Use the smallest of the three.
+spec fn zero_cap(i:int) -> int {
+    if i < 4 {63} else if i <= 10 {74-3*i} else {84-4*i}
+}
+
+spec fn zero_remaining(i:int) -> int
+    decreases 17-i,
+{
+    if i >= 17 {0} else {zero_rate(zero_cap(i))-40+zero_remaining(i+1)}
+}
+
+proof fn zero_reserve(i:int)
+    requires 0 <= i <= 17,
+    ensures zero_remaining(i) >= 0,
+    decreases 17-i,
+{
+    if i < 17 { zero_reserve(i+1); }
+}
+
+// Budget one less shift for each ordered, nonterminal division.
+// The first pair may be inverted. The last may have equal heights.
+spec fn zero_budget(i:int,ha:u64) -> int {
+    zero_remaining(i)+125+40*(if i == 0 {65int} else {ha+1})
+}
+
+proof fn zero_prices(i:int,a:u64,b:u64,ha:u64,hb:u64,paid:int,more:bool)
+    requires 0 <= i <= 17,a > 0,b > 0,ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,
+        zero_history(i,a,b,ha), more ==> i < 17 && zero_history(i+1,b,(a%b) as u64,hb),
+        more && i > 0 ==> hb < ha,
+        paid <= zero_rate(ha as int),paid <= zero_rate(hb+2),paid <= zero_body(a,b),
+    ensures paid+40*(if ha > hb {ha-hb-1} else {0int})
+        +(if more {zero_budget(i+1,hb)} else {0int}) <= zero_budget(i,ha),
+{
+    zero_reserve(i);
+    if more {
+        if i < 4 { zero_monotone(ha as int,63); }
+        else { zero_monotone(hb+2,zero_cap(i)); }
+        assert(paid <= zero_rate(zero_cap(i)));
+    } else if i == 0 {
+        assert(zero_remaining(0) == 15695) by(compute_only);
+    } else {
+        assert(hb <= ha) by(bit_vector) requires ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,b < a;
+        if hb < 2 {
+            assert(b & b.wrapping_add(1) == 0) by(bit_vector)
+                requires hb < 2,b >> hb == 1,b & 1 == 1;
+        }
+        assert(paid <= 125+40*(hb+1));
+    }
+}
+
 // Each unreduced prefix p has p >> 1 < b and at most 63 bits.
 // A wide 111 call costs 61 + 338 + 72 per group of eight bits.
 // The existing credit already pays 20 of those ticks per pair.
@@ -37291,17 +37487,24 @@ spec fn last_history(i:int,a:u64,ha:u64,hb:u64) -> bool {
         < 16*(2*u-trial_presets::high_scale(a,ha)))
 }
 
+proof fn missed_pair(a:u64,b:u64,slot:u64)
+    requires b > 0,!last_seen(a,b,slot),!scan_target(a,b,0,1,slot),
+    ensures !pair_seen(a,b,slot),
+{
+    if pair_seen(a,b,slot) {
+        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,slot);
+        if k > 0 { assert(scan_target(a,b,0,1,slot)); }
+        else { assert(trial_seen(a,b,0,slot)); }
+    }
+}
+
 proof fn last_advance(i:int,a:u64,b:u64,ha:u64,hb:u64,hc:u64)
     requires i >= 0,a > 0,b > 0,ha < 64,hb < 64,hc < 64,
         a >> ha == 1,b >> hb == 1,0 < a%b,((a%b) as u64) >> hc == 1,
         !last_seen(a,b,15),!scan_target(a,b,0,1,15),last_history(i,a,ha,hb),
     ensures last_history(i+1,b,hb,hc),
 {
-    if pair_seen(a,b,15) {
-        let k = choose |k:u64| k < 64 && #[trigger] trial_seen(a,b,k,15);
-        if k > 0 { assert(scan_target(a,b,0,1,15)); }
-        else { assert(trial_seen(a,b,0,15)); }
-    }
+    missed_pair(a,b,15);
     trial_presets::last_drop(a,b,hb);
     let c = (a%b) as u64;
     assert(hc < hb) by(bit_vector)
@@ -37602,7 +37805,6 @@ pub open spec fn clock_row_covered(x:u64,y:u64,m:u64) -> bool {
     ||| first_sweep_full(x,y,m) || first_sweep_needs_101(x,y,m)
     ||| first_sweep_needs_111(x,y,m)
     ||| first_sweep_needs_100(x,y,m)
-        && (m <= 13 || clock_single_bound(x,y,m,12) <= CLOCK_COVERED_FUEL)
     ||| first_sweep_needs_both(x,y,m)
 }
 
@@ -37617,17 +37819,13 @@ proof fn clock_row_price(x:u64,y:u64,m:u64,before:usize,after:usize)
         1 <= m < 28 && first_sweep_full(x,y,m) ==> before <= after+6400,
         first_sweep_needs_101(x,y,m) ==> before <= after+clock_101_bound(x,y,m),
         first_sweep_needs_111(x,y,m) ==> before <= after+23776,
-        first_sweep_needs_100(x,y,m) ==> before <= after+clock_single_bound(x,y,m,12),
+        first_sweep_needs_100(x,y,m) ==> before <= after+23821,
         first_sweep_needs_both(x,y,m) ==> before <= after+CLOCK_COVERED_FUEL,
     ensures before <= after+CLOCK_COVERED_FUEL,
 {
     if 19 <= m < 22 { preset_outcomes(x,y,24320); }
-    if 4 <= m < 22 {
-        if m <= 9 || y <= 16384 || y <= 1073741824 && m <= 14 {
-            assert(clock_terminal_bound(x,y,m) <= CLOCK_COVERED_FUEL);
-        } else if first_sweep_needs_100(x,y,m) {
-            single_cost_limit(x,y,12);
-        }
+    if 4 <= m < 22 && (m <= 9 || y <= 16384 || y <= 1073741824 && m <= 14) {
+        assert(clock_terminal_bound(x,y,m) <= CLOCK_COVERED_FUEL);
     }
 }
 
@@ -38390,6 +38588,50 @@ impl FinalScan {
     }
 
     #[verifier::spinoff_prover]
+    proof fn zero_bodies(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
+        slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan,
+        i:int,ha:u64)
+        requires self.trial_path(fs,id,neg,used,slots,hard,prefix,select,scan),!self.returns,
+            4 <= select.start().active.slots[11].value < 19,0 <= i < scan.rounds.len() <= 18,
+            forall |j:int| 0 <= j < scan.rounds.len() ==>
+                #[trigger] scan.aligned(j,slots,hard,select.start().active.slots[11].value),
+            ({
+                let l = scan.visits[i].head.active.slots;
+                &&& l[8].value == 61184 && ha < 64 && l[0].value > 0 && l[0].value >> ha == 1
+                &&& !last_seen(l[0].value,l[1].value,12)
+                &&& zero_history(i,l[0].value,l[1].value,ha)
+            }),
+        ensures scan.body_ticks(i) <= zero_budget(i,ha),
+        decreases scan.rounds.len()-i,
+    {
+        reveal(FinalScan::trial_path);
+        let m = select.start().active.slots[11].value;
+        let r = scan.rounds[i];
+        let l = scan.visits[i].head.active.slots;
+        let a = l[0].value;
+        let b = l[1].value;
+        assert(scan.aligned(i,slots,hard,m));
+        assert(r.steps(fs,id,slots,hard));
+        let hb = eleven_high(b);
+        let t = choose |t:HardZero| #[trigger] t.steps(r,fs,hard);
+        t.zero_call(r,fs,id,slots,hard,ha,hb);
+        let shift = if ha > hb {ha-hb-1} else {0int};
+        let paid = r.entered.active.vm.fuel-r.exit.active.vm.fuel-40*shift;
+        if i+1 < scan.rounds.len() {
+            assert(scan.aligned(i+1,slots,hard,m));
+            let next = scan.visits[i+1].head.active.slots;
+            assert(next[8].value == 61184);
+            assert(next[0].value == b && next[1].value == a%b);
+            zero_advance(i,a,b,ha,hb);
+            self.zero_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1,hb);
+            zero_prices(i,a,b,ha,hb,paid,true);
+        } else {
+            assert(scan.body_ticks(i+1) == 0);
+            zero_prices(i,a,b,ha,hb,paid,false);
+        }
+    }
+
+    #[verifier::spinoff_prover]
     proof fn last_bodies(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
         slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan,
         i:int,ha:u64,hb:u64,q:int)
@@ -38605,6 +38847,7 @@ impl FinalScan {
             &&& first_sweep_needs_111(l[0].value,l[1].value,m) ==> ticks <= 23776
             &&& first_sweep_needs_100(l[0].value,l[1].value,m) ==>
                 ticks <= clock_single_bound(l[0].value,l[1].value,m,12)
+            &&& first_sweep_needs_100(l[0].value,l[1].value,m) ==> ticks <= 23821
             &&& first_sweep_needs_both(l[0].value,l[1].value,m) ==>
                 ticks <= clock_mixed_bound(l[0].value,l[1].value,m)
             &&& first_sweep_needs_both(l[0].value,l[1].value,m) ==> ticks <= CLOCK_COVERED_FUEL
@@ -38654,6 +38897,14 @@ impl FinalScan {
                 }
                 let ha = eleven_high(x);
                 self.medium_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0,ha,mask);
+                if mask == 61184 && m < 19 {
+                    last_trials_sound(x,y,trial_start_mask(x,y,m),false,12);
+                    assert(!slot_set(61184,12)) by(compute_only);
+                    assert(!last_seen(x,y,12));
+                    self.zero_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0,ha);
+                    assert(zero_remaining(0) == 15695) by(compute_only);
+                    assert(scan.body_ticks(0) <= 18420);
+                }
                 if (mask == 32512 || mask == 24320) && m < 22 {
                     last_trials_sound(x,y,trial_start_mask(x,y,m),false,15);
                     assert(!slot_set(32512,15) && !slot_set(24320,15)) by(compute_only);
@@ -40612,7 +40863,7 @@ spec fn low_rank(a:u64) -> u64 {
         .wrapping_add(if a & 8 != 0 {1u64} else {0u64})
 }
 
-proof fn low_odd(a:u64,b:u64)
+pub(super) proof fn low_odd(a:u64,b:u64)
     requires a > 0, b > 0, !pair_seen(a,b,12),
     ensures b & 1 == 1,
 {
@@ -40742,7 +40993,7 @@ pub proof fn saturated_trials(x:u64,y:u64,slot:u64)
 }
 
 // Every 100 position has n=1, b=0 and difference=1.
-proof fn absent100_word(a:u64,b:u64,k:u64)
+pub(super) proof fn absent100_word(a:u64,b:u64,k:u64)
     requires b > 0,k < 64,!pair_seen(a,b,12),
     ensures ({
         let n = crate::division_proof::trial_word(a,b,k);
@@ -52195,17 +52446,21 @@ impl ZeroCall {
             ==> self.narrow.narrow_steps(fs,id,c,self.exit())
     }
 
+    // The rate includes 16 ticks for HardZero, 44 for entry and 8 for closing reduction.
     #[verifier::spinoff_prover]
-    proof fn tail_result(self,fs:Seq<Function>,id:usize)
+    proof fn tail_result(self,fs:Seq<Function>,id:usize,width:u64)
         requires last_block(fs,id,CLOCK_ZERO@,0),self.tail_steps(fs,id),
             self.code.trial_start_taken(7),!self.reduction.hit,
             self.code.at[61].active.vm.frame.pc == 61,zero_setup(self.code.at[61].active.slots),
             self.code.at[61].active.slots[2].value >> 63 == 0,
+            width <= 63,self.code.at[61].active.slots[2].value >> width == 0,
+            width > 0 ==> self.code.at[61].active.slots[2].value >> ((width-1) as u64) == 1,
         ensures ({
             let l = self.code.at[61].active.slots;
             &&& self.code.at[61].active.vm.fuel <= self.exit().active.vm.fuel
                 + if l[2].value < 32768 {177int}
                     else if l[2].value < 2147483648 {551int} else {1167int}
+            &&& self.code.at[61].active.vm.fuel <= self.exit().active.vm.fuel+zero_rate(width as int)-68
             &&& self.exit().active.vm.stack.last().value == if zero_tail(l[2].value,l[1].value) {4096u64} else {0u64}
         }),
     {
@@ -52215,6 +52470,18 @@ impl ZeroCall {
         let l = c.at[61].active.slots;
         let p = l[2].value;
         let b = l[1].value;
+        // The original three tail prices follow by rounding up the same width.
+        if p < 32768 {
+            assert(width <= 15) by(bit_vector)
+                requires p < 32768,width <= 63,width > 0 ==> p >> ((width-1) as u64) == 1;
+            zero_monotone(width as int,15);
+        } else if p < 2147483648 {
+            assert(width <= 31) by(bit_vector)
+                requires p < 2147483648,width <= 63,width > 0 ==> p >> ((width-1) as u64) == 1;
+            zero_monotone(width as int,31);
+        } else {
+            zero_monotone(width as int,63);
+        }
         c.zero_op(fs,id,61);
         c.zero_op(fs,id,62);
         c.zero_op(fs,id,63);
@@ -52224,11 +52491,11 @@ impl ZeroCall {
         } else {
             reveal(ZeroLoop::wide_steps);
             c.zero_align(fs,id);
-            let groups = if p < 2147483648 {4int} else {12int};
-            if p < 2147483648 {
-                assert(p >> 31 == 0) by(bit_vector) requires p < 2147483648;
-            }
-            assert(p >> ((15+4*groups) as u64) == 0);
+            assert(width > 15) by(bit_vector) requires p >= 32768,width <= 63,p >> width == 0;
+            let groups = (width-12)/4;
+            let h = (15+4*groups) as u64;
+            assert(width <= h <= 63);
+            assert(p >> h == 0) by(bit_vector) requires width <= h <= 63,p >> width == 0;
             self.wide.wide_scan(fs,id,c,0,groups);
             if self.wide.hit {return;}
             let q = c.at[138].active.slots[2].value;
@@ -52260,8 +52527,9 @@ impl ZeroCall {
         }
     }
 
+    // Return the width of the PC 61 prefix, or zero when reduction never reaches it.
     #[verifier::spinoff_prover]
-    proof fn result(self,fs:Seq<Function>,id:usize)
+    proof fn result(self,fs:Seq<Function>,id:usize) -> (width:u64)
         requires last_block(fs,id,CLOCK_ZERO@,0),self.steps(fs,id),
             self.code.at[0].active.vm.frame.pc == 0,self.code.at[0].active.slots.len() == 18,
             self.code.at[0].active.slots[1].value > 0,
@@ -52272,6 +52540,11 @@ impl ZeroCall {
             &&& j > 0 ==> (l[0].value >> (j as u64)) >> 1 >= l[1].value
             &&& self.code.at[0].active.vm.fuel <= self.exit().active.vm.fuel
                 +40*j+zero_body(l[0].value,l[1].value)-16
+            &&& self.code.at[0].active.vm.fuel <= self.exit().active.vm.fuel
+                +40*j+zero_rate(width as int)-16
+            &&& width <= 63
+            &&& width > 0 ==> l[0].value >> width > 0
+            &&& width > 1 ==> l[1].value >> ((width-2) as u64) > 0
             &&& self.exit().active.vm.stack.last().value ==
                 if scan_target(l[0].value,l[1].value,0,1,12) {4096u64} else {0u64}
         }),
@@ -52282,6 +52555,7 @@ impl ZeroCall {
         c.zero_entry(fs,id);
         if !c.trial_start_taken(7) {
             zero_low_ones(l[0].value,l[1].value);
+            0
         } else {
             reveal(ZeroLoop::reduce_steps);
             self.reduction.reduce_scan(fs,id,c,0,1);
@@ -52294,8 +52568,20 @@ impl ZeroCall {
                 assert(a < 4294967296 || b <= 1073741824 ==> p < 2147483648) by(bit_vector)
                     requires p <= a >> 1,p >> 1 < b;
                 assert(p >> 63 == 0) by(bit_vector) requires p <= a >> 1;
-                self.tail_result(fs,id);
-            }
+                let width = if p == 0 {
+                    assert(p >> 0u64 == 0) by(bit_vector) requires p == 0;
+                    0
+                } else {
+                    let h = eleven_high(p);
+                    assert(h < 63) by(bit_vector) requires h < 64,p >> h == 1,p >> 63 == 0;
+                    let w = (h+1) as u64;
+                    assert(p >> w == 0 && a >> w > 0 && (w > 1 ==> b >> ((w-2) as u64) > 0))
+                        by(bit_vector) requires h < 63,w == (h+1) as u64,p >> h == 1,p <= a >> 1,p >> 1 < b;
+                    w
+                };
+                self.tail_result(fs,id,width);
+                width
+            } else {0}
         }
     }
 }
@@ -52338,7 +52624,7 @@ impl HardZero {
     }
 
     #[verifier::spinoff_prover]
-    proof fn result(self,r:TrialDispatch,fs:Seq<Function>,hard:usize)
+    proof fn result(self,r:TrialDispatch,fs:Seq<Function>,hard:usize) -> (width:u64)
         requires last_code(fs,hard),self.steps(r,fs,hard),
             r.entered.active.vm.frame.pc == 0,r.entered.active.slots.len() == 16,
             r.entered.active.slots[0].value == 61184,r.entered.active.slots[2].value > 0,
@@ -52348,6 +52634,10 @@ impl HardZero {
             &&& 0 <= j < 64
             &&& j > 0 ==> (l[1].value >> (j as u64)) >> 1 >= l[2].value
             &&& r.entered.active.vm.fuel <= r.exit.active.vm.fuel+40*j+zero_body(l[1].value,l[2].value)
+            &&& r.entered.active.vm.fuel <= r.exit.active.vm.fuel+40*j+zero_rate(width as int)
+            &&& width <= 63
+            &&& width > 0 ==> l[1].value >> width > 0
+            &&& width > 1 ==> l[2].value >> ((width-2) as u64) > 0
             &&& r.exit.active.vm.stack.last().value == if scan_target(l[1].value,l[2].value,0,1,12)
                 {65280u64} else {61184u64}
         }),
@@ -52369,13 +52659,14 @@ impl HardZero {
         assert(code[7].kind == Kind::Call(id));
         let e = self.child.code.at[0].active;
         assert(e.slots[0] == l[1] && e.slots[1] == l[2]);
-        self.child.result(fs,id);
+        let width = self.child.result(fs,id);
         let v = self.child.exit();
         assert(v.callers.last() == z[7].active);
         assert(z[8].active.vm.stack == v.active.vm.stack);
         assert(e.vm.stack.last().value == 61184);
         c.execute(fs,hard,8,HARD_LAST@[8]);
         assert(61184u64 | 4096u64 == 65280u64 && 61184u64 | 0u64 == 61184u64) by(bit_vector);
+        width
     }
 
     #[verifier::spinoff_prover]
@@ -52388,17 +52679,30 @@ impl HardZero {
             r.entered.active.slots[1].value >> ha == 1,r.entered.active.slots[2].value >> hb == 1,
         ensures ({
             let l = r.entered.active.slots;
+            let ticks = r.entered.active.vm.fuel-r.exit.active.vm.fuel;
+            let j = if ha > hb {ha-hb-1} else {0int};
             &&& r.exit.active.vm.stack.last().value ==
                 if scan_target(l[1].value,l[2].value,0,1,12) {65280u64} else {61184u64}
-            &&& r.entered.active.vm.fuel <= r.exit.active.vm.fuel+zero_body(l[1].value,l[2].value)
-                +40*(if ha > hb {ha-hb-1} else {0int})
+            &&& r.entered.active.vm.fuel <= r.exit.active.vm.fuel+zero_body(l[1].value,l[2].value)+40*j
+            &&& ticks <= 40*j+zero_rate(ha as int)
+            &&& ticks <= 40*j+zero_rate(hb+2)
         }),
     {
         r.advance(fs,id,slots,hard);
         let l = r.entered.active.slots;
         reveal(last_code);
-        self.result(r,fs,hard);
-        shift_limit(l[1].value,l[2].value,ha,hb,self.child.shifts());
+        let width = self.result(r,fs,hard);
+        let a = l[1].value;
+        let b = l[2].value;
+        shift_limit(a,b,ha,hb,self.child.shifts());
+        assert(width <= ha) by(bit_vector)
+            requires width <= 63,ha < 64,a >> ha == 1,width > 0 ==> a >> width > 0;
+        if width > 1 {
+            let h = (width-2) as u64;
+            assert(h <= hb) by(bit_vector) requires h < 64,hb < 64,b >> hb == 1,b >> h > 0;
+        }
+        zero_monotone(width as int,ha as int);
+        zero_monotone(width as int,hb+2);
     }
 
     #[verifier::spinoff_prover]
