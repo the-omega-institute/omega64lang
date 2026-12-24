@@ -8042,12 +8042,28 @@ mod call_regressions {
         let pause = |fuel, index, id, pc| ordinary_pause(&fs, fuel, index, id, pc);
         // The two host reads yield plain mode words. The two false comparisons
         // carry numerical provenance and are consumed by different branches.
-        for (fuel, index, pc, origin) in [
-            (2, 1, 1, None), (7, 3, 3, Some((0, 4))),
-            (10, 5, 9, None), (15, 7, 11, Some((0, 12))),
+        for (fuel, index, pc, origin, rows, edges) in [
+            (2, 1, 1, None, 0, 0), (7, 3, 3, Some((0, 4)), 5, 5),
+            (10, 5, 9, None, 8, 9), (15, 7, 11, Some((0, 12)), 13, 14),
         ] {
-            let (_, stack) = pause(fuel, index, main, pc);
+            // With one tick missing eq has already recorded five rows.
+            // The push and fallthrough still have no successful successor.
+            let (stopped, stack) = pause(fuel-1, index-1, main, pc-1);
+            assert!(stack.is_empty());
+            let failed = &stopped.stats.selector.as_ref().unwrap().steps[index-1];
+            let partial = stopped.trace.finish().unwrap();
+            assert_eq!((partial.rows, partial.edges), (rows, edges));
+            let (vm, stack) = pause(fuel, index, main, pc);
             assert_eq!(stack, [Word { value: 0, origin }]);
+            let from = &vm.stats.selector.as_ref().unwrap().steps[index-1];
+            assert_eq!((from.id, from.frame, from.ticks), (main, failed.frame, failed.ticks));
+            let (op, cost) = if origin.is_none() { (27, 2) } else { (10, 4) };
+            assert_eq!(fs[main].code[pc-1].kind, Kind::Op(op));
+            let after = from.after.unwrap();
+            assert_eq!((from.ticks, after.ticks, after.next, after.end), (fuel-cost, fuel, Some(pc), index));
+            let complete = vm.trace.finish().unwrap();
+            assert_eq!((complete.rows, complete.edges), (rows, edges));
+            eprintln!("op={op}, PC={}→{pc}, ticks={fuel}, rows={rows}, edges={edges}", pc-1);
         }
         let args = [literal(1), literal(6), literal(7), literal(41)];
         let inputs = [literal(1), literal(7)];
