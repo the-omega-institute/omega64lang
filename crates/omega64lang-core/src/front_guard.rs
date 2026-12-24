@@ -27085,6 +27085,32 @@ impl OperandReads {
         assert(out == Ok(x));
     }
 
+    // One pass retains both the raw numeral and the reference bit. Use
+    // its own read site, even when two adjacent operand values coincide.
+    #[verifier::spinoff_prover]
+    proof fn raw_column(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        v:ParseVisits,c:Seq<u64>,k:int,s:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,n:int)
+        requires r.parse_steps(fs,bytes,t), operand_loop(fs,id,called_at(fs,id,102)),
+            r.parse_line_numbers(fs), number_accum_code(fs,called_at(fs,id,102)),
+            operand_load(fs,id,60,called_at(fs,id,102)), raw_slot_code(fs,id,143),
+            self.steps(r,fs,id,v), self.raw_sites(r,fs,id,v,s,k), 0 <= n < 3, n < self.passes.len(),
+            crate::business_input::bound_rows(s,c,nodes,obs,views), 0 <= k < nodes.len(),
+        ensures r.points[v.entry(n+2)].active.slots[16].value == c[11*k+2+n],
+            r.points[self.passes[n].read].active.slots[13].value == reference_at(nodes[k].refs,n) as u64,
+    {
+        reveal(OperandReads::steps);
+        let x = self.passes[n];
+        let d = r.points[v.load+6].callers.len();
+        let number = called_at(fs,id,102);
+        let w = crate::business_input::operand_text(s,k,n);
+        assert(self.pass(r,fs,id,v,n,d));
+        r.raw_to_store(fs,bytes,t,id,number,d,self.head(v,n)+5,x.tail,x.read,x.store);
+        crate::business_input::bound_operand(s,c,nodes,obs,views,k,n);
+        self.radix_input(r,fs,bytes,t,id,number,v,n,w);
+        Self::raw_numeral(r,fs,bytes,t,x.read,w);
+    }
+
     #[verifier::spinoff_prover]
     proof fn raw_columns(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
         v:ParseVisits,c:Seq<u64>,k:int,s:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
@@ -27104,31 +27130,17 @@ impl OperandReads {
             forall |j:int| 0 <= j < 3 ==> r.points[(#[trigger] self.passes[j]).read].active.slots[13].value
                 == reference_at(nodes[k].refs,j) as u64,
     {
-        reveal(OperandReads::steps);
-        let d = r.points[v.load+6].callers.len();
         let number = called_at(fs,id,102);
         self.operand_prefix(r,fs,bytes,t,id,number,v,self.passes.len() as int);
         assert(self.passes.len() == 3);
         crate::business_input::bound_row(s,c,nodes,obs,views,k);
         let refs = nodes[k].refs;
         assert(crate::business_graph::closed_row(nodes,obs,k));
-        assert forall |b:int| 2 <= b <= 4 implies {
-            &&& r.points[#[trigger] v.entry(b)].active.slots[16].value == c[11*k+b]
-            &&& r.points[self.passes[b-2].read].active.slots[13].value == reference_at(refs,b-2) as u64
-        } by {
-            let n = b-2;
-            let x = self.passes[n];
-            assert(self.pass(r,fs,id,v,n,d));
-            r.raw_to_store(fs,bytes,t,id,number,d,self.head(v,n)+5,x.tail,x.read,x.store);
-            crate::business_input::bound_operand(s,c,nodes,obs,views,k,n);
-            self.radix_input(r,fs,bytes,t,id,number,v,n,crate::business_input::operand_text(s,k,n));
-            Self::raw_numeral(r,fs,bytes,t,x.read,crate::business_input::operand_text(s,k,n));
-        }
-        assert(v.entry(2) == v.x && v.entry(3) == v.y && v.entry(4) == v.z);
+        self.raw_column(r,fs,bytes,t,id,v,c,k,s,nodes,obs,views,0);
+        self.raw_column(r,fs,bytes,t,id,v,c,k,s,nodes,obs,views,1);
+        self.raw_column(r,fs,bytes,t,id,v,c,k,s,nodes,obs,views,2);
         assert forall |j:int| 0 <= j < 3 implies r.points[(#[trigger] self.passes[j]).read].active.slots[13].value
-            == reference_at(refs,j) as u64 by {
-            assert(r.points[v.entry(j+2)].active.slots[16].value == c[11*k+(j+2)]);
-        }
+            == reference_at(refs,j) as u64 by { if j == 0 {} else if j == 1 {} }
         self.flags_finish(r,fs,bytes,t,id,number,v,refs);
     }
 
