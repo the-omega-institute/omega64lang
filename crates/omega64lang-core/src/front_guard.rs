@@ -24372,11 +24372,53 @@ fn check_operand_diagnostic(fs:&[Function],bytes:&[u8],row:usize,msg:usize) -> b
         && matches!(m[6].kind,Kind::Local(Get(0))) && matches!(m[7].kind,Kind::Finish)
 }
 
+// The loop leaves at 190. The successful field-count branch joins the
+// three loads immediately before layout. Keep the diagnostic branch
+// inside this region so neither path can jump past the call.
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn layout_site(fs:Seq<Function>,id:usize,layout:usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& layout < id < fs.len() && c.len() > 205 && fs[layout as int].args == 3
+    &&& c[190].kind == Kind::Local(Local::Get(0)) && c[191].kind == Kind::Op(13)
+    &&& c[192].kind == Kind::Local(Local::Push(4)) && c[193].kind == Kind::Op(10)
+    &&& c[194].kind is Call && c[195].kind == Kind::If(201)
+    &&& neg_code(fs,called_at(fs,id,194))
+    &&& c[196].kind is Text && c[197].kind == Kind::Local(Local::Get(4))
+    &&& c[198].kind is Call && c[199].kind == Kind::Op(23) && c[200].kind == Kind::End(None)
+    &&& c[201].kind == Kind::Local(Local::Get(6))
+    &&& c[202].kind == Kind::Local(Local::Get(20))
+    &&& c[203].kind == Kind::Local(Local::Get(4)) && c[204].kind == Kind::Call(layout)
+    &&& c[205].kind == Kind::Local(Local::Set(19)) && parse_write_lock(c,206,24,19)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> layout_site(fs@,id,layout),
+))]
+fn check_layout_site(fs:&[Function],bytes:&[u8],id:usize,neg:usize,msg:usize,layout:usize) -> bool {
+    use Local::{Get,Push};
+    // The parse loop checks its own callee. This call uses the graph's neg argument.
+    if layout >= id || id >= fs.len() || !check_neg_call(fs,neg) { return false; }
+    let c = &fs[id].code;
+    c.len() > 205 && fs[layout].args == 3
+        && matches!(c[190].kind,Kind::Local(Get(0))) && matches!(c[191].kind,Kind::Op(13))
+        && matches!(c[192].kind,Kind::Local(Push(4))) && matches!(c[193].kind,Kind::Op(10))
+        && matches!(c[194].kind,Kind::Call(k) if k == neg) && matches!(c[195].kind,Kind::If(201))
+        && check_column_text(c[196].kind,bytes,b"extra operand 4")
+        && matches!(c[197].kind,Kind::Local(Get(4))) && matches!(c[198].kind,Kind::Call(k) if k == msg)
+        && matches!(c[199].kind,Kind::Op(23)) && matches!(c[200].kind,Kind::End(None))
+        && matches!(c[201].kind,Kind::Local(Get(6))) && matches!(c[202].kind,Kind::Local(Get(20)))
+        && matches!(c[203].kind,Kind::Local(Get(4))) && matches!(c[204].kind,Kind::Call(k) if k == layout)
+        && matches!(c[205].kind,Kind::Local(Local::Set(19))) && check_parse_write_lock(c,206,24,19)
+}
+
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> field_sites(fs@,parse,line,fields,row) && operand_loop(fs@,row,number)
         && operand_diagnostic(fs@,bytes@,row,msg)
         && view_buffer_code(fs@,row)
+        && layout_site(fs@,row,layout)
         && operand_load(fs@,row,60,number)
         && number_accum_code(fs@,number)
         && raw_slot_code(fs@,row,143) && flags_code(fs@,row)
@@ -24396,6 +24438,7 @@ pub fn check_operand_graph(fs:&[Function],parse:usize,line:usize,fields:usize,ro
     if !check_fields(fs,parse,line,fields,row) || !check_operand_loop(fs,row,number)
         || !check_unique_reader(fs,row,number)
         || !check_operand_diagnostic(fs,bytes,row,msg) || !writers.check(fs)
+        || !check_layout_site(fs,bytes,row,neg,msg,layout)
         || !check_resolution(fs,row,width,accepts,neg,number,27,143) { return false; }
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -24866,6 +24909,7 @@ impl OperandReads {
             }),
         ensures ({
             let a = r.points[self.head(v,n+1)].active;
+            &&& r.points[self.head(v,n+1)].heaps == r.points[self.passes[n].tail].heaps
             &&& a.slots[8] == r.points[self.passes[n].tail].active.slots[8]
             &&& forall |k:int| 20 <= k < 24 ==> (#[trigger] a.slots[k])
                 == r.points[self.passes[n].tail].active.slots[k]
@@ -24893,6 +24937,11 @@ impl OperandReads {
         assert(r.edge(fs,bytes,b+4));
         assert(p.moved(fs,bytes,s,r.ready[b+4]));
         assert(q[b+6].active.vm.frame.pc == if n+1 == 3 {187usize} else {189usize});
+        assert forall |j:int| b <= j < b+7 implies (#[trigger] q[j+1]).heaps == q[j].heaps by {
+            assert(r.edge(fs,bytes,j));
+            if j == b {} else if j == b+1 {} else if j == b+2 {} else if j == b+3 {}
+            else if j == b+4 {} else if j == b+5 {} else { assert(j == b+6); }
+        }
     }
 }
 
@@ -26070,8 +26119,323 @@ impl RowTrace {
 }
 
 impl RowTrace {
+    // The comparison inside negation belongs to this call. Its Finish
+    // resumes the suspended row at PC 195 with the returned word.
+    #[verifier::spinoff_prover]
+    proof fn layout_compare_neg(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,neg:usize,i:int,end:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs), neg_code(fs,neg),
+            0 <= i < end <= self.ready.len(), self.points[end].active.vm.frame.pc == 228,
+            self.points[i].active.vm.frame.pc == 194, self.points[i].active.kind(fs) == Kind::Call(neg),
+        ensures i+5 < end, ({
+            let a = self.points[i];
+            let b = self.points[i+5];
+            &&& b.callers == a.callers && b.heaps == a.heaps
+            &&& b.active.id == a.active.id && b.active.slots == a.active.slots
+            &&& b.active.vm.frame.pc == 195
+            &&& b.active.vm.stack.last().value == (a.active.vm.stack.last().value == 0) as u64
+        }),
+    {
+        let q = self.points;
+        let a = q[i];
+        let b = q[i+1];
+        let exit = q[i+4];
+        assert(self.edge(fs,bytes,i));
+        assert(a.call(fs,b));
+        assert(b.active.slots[0] == a.active.vm.stack.last());
+        self.read_table(fs,bytes,t,i+1,0);
+        self.ordinary(fs,bytes,t,i+2);
+        self.ordinary(fs,bytes,t,i+3);
+        reveal(RowTrace::parse_line_numbers);
+        assert(self.column_add(fs,neg,i+3));
+        blank_binary(fs,neg,q[i+3].active.vm,exit.active.vm,b.active.vm.stack,b.active.slots[0],arg(0),10);
+        assert(exit.active.kind(fs) == Kind::Finish);
+        assert(i+4 < end);
+        assert(self.edge(fs,bytes,i+4));
+        assert(exit.resume(fs,q[i+5]));
+        assert(exit.callers.last() == a.active);
+        assert(ext_equal(exit.callers.drop_last(),a.callers));
+        assert(q[i+5].active.vm.stack == exit.active.vm.stack);
+    }
+
+    // Compare the actual field count, run the called negation, and
+    // dispatch on its return word. No field count is supplied by the caller.
+    #[verifier::spinoff_prover]
+    proof fn layout_compare(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,layout:usize,i:int,end:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            layout_site(fs,id,layout),
+            0 <= i < end <= self.ready.len(), self.points[end].active.vm.frame.pc == 228, ({
+                let a = self.points[i];
+                &&& a.active.id == id && a.active.vm.frame.pc == 190 && a.active.slots.len() == 24
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures i+10 < end, ({
+            let a = self.points[i];
+            let b = self.points[i+10];
+            let h = a.heaps.last();
+            let u = a.active.slots[0].value;
+            &&& 0 < u < h.words().len()
+            &&& b.callers == a.callers && b.active.id == id && b.active.slots == a.active.slots
+            &&& b.heaps.len() > 0 && b.heaps.last() == h
+            &&& b.active.vm.frame.pc == if h.words()[u as int]@.len() == 4 {201usize} else {196usize}
+        }),
+    {
+        let q = self.points;
+        let s = q[i].active.vm.stack;
+        let u = q[i].active.slots[0].value;
+        let n = q[i].heaps.last().words()[u as int]@.len();
+        self.read_table(fs,bytes,t,i,0);
+        self.ordinary(fs,bytes,t,i+1);
+        q[i+1].launch_vm_buffer(fs,bytes,q[i+2],self.ready[i+1]);
+        q[i+1].rule_guard_length(fs,q[i+2],self.ready[i+1]);
+        assert(ext_equal(q[i+1].active.vm.stack.drop_last(),s));
+        self.ordinary(fs,bytes,t,i+2);
+        self.ordinary(fs,bytes,t,i+3);
+        reveal(RowTrace::parse_line_numbers);
+        assert(self.column_add(fs,id,i+3));
+        blank_binary(fs,id,q[i+3].active.vm,q[i+4].active.vm,s,arg(n as u64),arg(4),10);
+        assert(q[i+4].active.vm.stack.last().value == (n == 4) as u64);
+        self.layout_compare_neg(fs,bytes,t,called_at(fs,id,194),i+4,end);
+        assert(self.edge(fs,bytes,i+9));
+        assert(q[i+9].moved(fs,bytes,q[i+10],self.ready[i+9]));
+    }
+}
+
+impl RowTrace {
+    // Reaching the row's save point rules out the diagnostic arm. Its
+    // helper may make nested calls, but the first return leads to fail.
+    #[verifier::spinoff_prover]
+    proof fn layout_no_error(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,layout:usize,
+        path:Seq<RowPoint>,i:int,end:int)
+        requires self.parse_steps(fs,bytes,t),layout_site(fs,id,layout),
+            vm_prefix(fs,bytes,path),self.ordinary_parse_slice(fs,path,t),
+            0 <= i < end <= self.ready.len(),self.points[end].active.vm.frame.pc == 228,
+            self.points[i].callers.len() == self.points[end].callers.len(),
+            self.points[i].active.id == id,
+        ensures self.points[i].active.vm.frame.pc != 196,
+    {
+        let q = self.points;
+        if q[i].active.vm.frame.pc == 196 {
+            assert(self.edge(fs,bytes,i));
+            assert(q[i+1].active.vm.frame.pc == 197 && i+1 < end);
+            assert(self.edge(fs,bytes,i+1));
+            assert(q[i+2].active.vm.frame.pc == 198 && i+2 < end);
+            self.raw_first(fs,bytes,t,i+2,end);
+            let j = self.raw_exit(i+2)+1;
+            assert(q[j].active.vm.frame.pc == 199 && j < end);
+            assert(q[j].active.kind(fs) == Kind::Op(23));
+            assert(path[120+j] == q[j]);
+            Self::launch_vm_step(fs,bytes,path,120+j);
+            assert(false);
+        }
+    }
+
+    // The three loads extend the current stack. The call transfers just
+    // those words, including their origins, into the layout frame.
+    #[verifier::spinoff_prover]
+    proof fn layout_enter(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,layout:usize,i:int,end:int)
+        requires self.parse_steps(fs,bytes,t), 0 <= i < end <= self.ready.len(),
+            self.points[end].active.vm.frame.pc == 228,
+            self.points[i].active.id == id, self.points[i].active.vm.frame.pc == 201,
+            self.points[i].active.slots.len() == 24, layout < id < fs.len(),
+            fs[layout as int].args == 3, fs[layout as int].slots >= 3, ({
+                let c = fs[id as int].code@;
+                &&& c.len() > 204
+                &&& c[201].kind == Kind::Local(Local::Get(6))
+                &&& c[202].kind == Kind::Local(Local::Get(20))
+                &&& c[203].kind == Kind::Local(Local::Get(4))
+                &&& c[204].kind == Kind::Call(layout)
+            }),
+        ensures i+4 <= end, ({
+            let a = self.points[i];
+            let p = self.points[i+3];
+            let b = self.points[i+4];
+            &&& p.call(fs,b) && p.active.id == id && p.active.vm.frame.pc == 204
+            &&& p.callers == a.callers && p.active.slots == a.active.slots
+            &&& b.active.id == layout && b.active.vm.frame.pc == 0 && b.active.slots.len() >= 3
+            &&& b.active.slots[0] == a.active.slots[6]
+            &&& b.active.slots[1] == a.active.slots[20]
+            &&& b.active.slots[2] == a.active.slots[4]
+            &&& b.heaps == a.heaps
+        }),
+    {
+        self.read_table(fs,bytes,t,i,6);
+        assert(i+1 < end);
+        self.read_table(fs,bytes,t,i+1,20);
+        assert(i+2 < end);
+        self.read_table(fs,bytes,t,i+2,4);
+        assert(i+3 < end);
+        let q = self.points;
+        assert(self.edge(fs,bytes,i+3));
+        assert(q[i+3].call(fs,q[i+4]));
+        assert(q[i+4].active.vm.frame.base == q[i].active.vm.stack.len());
+    }
+}
+
+impl RowTrace {
+    // Only the return back to this parse_row can supply its Set(19).
+    // Inner returns still have greater call depth than the row.
+    pub open spec fn row_layout_return(self,fs:Seq<Function>,call:int,finish:int) -> bool {
+        let q = self.points;
+        exists |e:int| {
+            let last = #[trigger] q[e];
+            let r = q[e+1];
+            let w = q[e+2];
+            &&& call < e && e+2 <= finish && finish < q.len()
+            &&& last.active.id == q[call+1].active.id && last.callers == q[call+1].callers
+            &&& last.resume(fs,r) && r.callers == q[call].callers
+            &&& forall |j:int| call < j <= e ==> q[call].callers.len() < (#[trigger] q[j]).callers.len()
+            &&& r.active.id == q[call].active.id && r.active.vm.frame.pc == 205
+            &&& r.active.kind(fs) == Kind::Local(Local::Set(19))
+            &&& r.active.vm.stack == last.active.vm.stack && last.active.vm.stack.len() > 0
+            &&& w.active.vm.frame.pc == 206 && w.active.slots[19] == last.active.vm.stack.last()
+            &&& self.live_slot(fs,e+2,finish,q[call].callers.len(),19)
+            &&& q[finish].active.slots[19] == w.active.slots[19]
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn layout_return(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,layout:usize,
+        call:int,finish:int)
+        requires self.parse_steps(fs,bytes,t), layout_site(fs,id,layout),
+            self.parse_write_inside(fs,call,finish,self.points[call].callers.len()),
+            0 <= call < finish, self.points[call].active.vm.frame.pc == 204,
+            self.points[call].active.id == id, self.points[call].active.slots.len() == 24,
+            self.points[finish].callers.len() == self.points[call].callers.len(),
+            self.points[finish].active.vm.frame.pc == 228,
+        ensures self.row_layout_return(fs,call,finish),
+    {
+        let q = self.points;
+        let d = q[call].callers.len();
+        self.raw_first(fs,bytes,t,call,finish);
+        let e = self.raw_exit(call);
+        assert(e+1 < finish);
+        let r = q[e+1].active;
+        assert(r.kind(fs) == Kind::Local(Local::Set(19)));
+        self.ordinary(fs,bytes,t,e+1);
+        assert(q[e+2].active.slots == r.slots.update(19,r.vm.stack.last()));
+        self.parse_write_live(fs,bytes,t,e+2,finish,206,24,19);
+        self.saved_slot(fs,bytes,t,e+2,finish,d,19,finish);
+        assert(q[finish].active.slots[19] == q[e].active.vm.stack.last());
+    }
+}
+
+impl RowTrace {
+    // The view is the penultimate append. Track the word on the actual
+    // stack, even where another column has the very same numeric value.
+    pub open spec fn row_layout_store(self,fs:Seq<Function>,v:ParseVisits) -> bool {
+        let a = self.points[v.finish].active;
+        let p = self.points[v.finish+24].active;
+        let s = p.vm.stack;
+        &&& 0 <= v.finish && v.finish+24 < self.ready.len()
+        &&& p.id == a.id && p.vm.frame.pc == 252 && p.kind(fs) == Kind::Op(16)
+        &&& s.len() == p.vm.frame.base+2
+        &&& s[s.len()-2] == a.slots[1] && s.last() == a.slots[19]
+        &&& self.points[v.finish+24].active.slots == a.slots
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn layout_store(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        rows:Seq<ParseVisits>,c:Seq<u64>,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,k:int)
+        requires self.parse_steps(fs,bytes,t),self.parse_write_bounds(fs,t,id,rows,c),
+            crate::business_input::bound_rows(source,c,nodes,obs,views),
+            c.len() == 11*nodes.len(),0 <= k < rows.len(),
+            forall |i:int| 0 <= i <= k ==> #[trigger] self.parse_write_row(fs,t,id,rows,c,i),
+        ensures self.row_layout_store(fs,rows[k]),
+    {
+        let v = rows[k];
+        let m = 12*k+10;
+        assert(m/12 == k && m%12 == 10);
+        self.parse_write_prefix(fs,bytes,t,id,rows,c,source,nodes,obs,views,m as nat);
+        self.parse_write_input(fs,t,id,rows,c,m);
+        let i = v.site(10);
+        assert(i == v.finish+22);
+        let code = fs[id as int].code@;
+        assert(code[250].kind == ROW_STORES@[31]);
+        assert(code[251].kind == ROW_STORES@[32]);
+        assert(code[252].kind == ROW_STORES@[33]);
+        self.read_table(fs,bytes,t,i,1);
+        self.read_table(fs,bytes,t,i+1,19);
+        assert(self.points[i+2].active.vm.stack.last() == self.points[v.finish].active.slots[19]);
+    }
+}
+
+impl RowTrace {
+    #[verifier::opaque]
+    pub open spec fn row_layout_input(self,fs:Seq<Function>,id:usize,v:ParseVisits,op:u64,line:u64) -> bool {
+        let q = self.points;
+        exists |j:int| {
+            let a = #[trigger] q[j];
+            let p = q[j+3];
+            let b = q[j+4];
+            let guard = q[j-10];
+            let table = guard.active.slots[0].value;
+            &&& j+4 <= v.finish && v.finish < q.len()
+            &&& 0 <= j-10 && v.z+6 <= j-10 && v.header <= j-10
+            &&& guard.active.id == id && guard.active.vm.frame.pc == 190 && guard.active.slots.len() == 24
+            &&& guard.callers == a.callers && guard.active.slots == a.active.slots
+            &&& guard.heaps.len() > 0 && guard.heaps.last().valid()
+            &&& 0 < table < guard.heaps.last().words().len()
+            &&& guard.heaps.last().words()[table as int]@.len() == 4
+            &&& b.heaps.len() > 0 && b.heaps.last() == guard.heaps.last()
+            &&& q[v.z+6].heaps == guard.heaps
+            &&& b.heaps.last() == q[v.z+6].heaps.last()
+            &&& a.active.id == id && a.active.vm.frame.pc == 201
+            &&& p.callers == a.callers && p.callers.len() == q[v.load+6].callers.len()
+            &&& p.active.id == id && p.active.vm.frame.pc == 204 && p.call(fs,b)
+            &&& fs[id as int].code@[204].kind == Kind::Call(b.active.id)
+            &&& b.active.vm.frame.pc == 0 && b.active.slots.len() >= 3
+            &&& b.active.slots[0] == q[v.header].active.slots[6] && b.active.slots[0].value == op
+            &&& b.active.slots[1] == q[v.header+8].active.slots[20]
+            &&& b.active.slots[2] == q[v.load+6].active.slots[4]
+            &&& b.active.slots[2].value == line
+            &&& b.heaps == a.heaps
+            &&& self.row_layout_return(fs,j+3,v.finish)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn layout_input(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,layout:usize,
+        v:ParseVisits,i:int,op:u64,path:Seq<RowPoint>)
+        requires self.parse_steps(fs,bytes,t),parse_write_code(fs,id),valid_program(fs,PRIMITIVES@),
+            layout_site(fs,id,layout),self.parse_write_extent(fs,v),
+            vm_prefix(fs,bytes,path), self.ordinary_parse_slice(fs,path,t), self.parse_line_numbers(fs),
+            self.parse_write_entry(id,t,v.load+6,0),self.parse_write_entry(id,t,v.header,30),
+            self.parse_write_entry(id,t,v.finish,228),v.z+6 <= i <= v.finish,v.header <= i,
+            self.points[v.header].active.slots[6].value == op,
+            self.points[i].heaps == self.points[v.z+6].heaps,
+            self.points[v.load+6].callers.len() == self.points[v.header].callers.len(),
+            self.points[i].callers.len() == self.points[v.header].callers.len(), ({
+                let a = self.points[i].active;
+                &&& a.id == id && a.vm.frame.pc == 190 && a.slots.len() == 24
+                &&& a.slots[20] == self.points[v.header+8].active.slots[20]
+            }),
+        ensures self.row_layout_input(fs,id,v,op,self.points[v.finish].active.slots[4].value),
+    {
+        reveal(RowTrace::row_layout_input);
+        let q = self.points;
+        let d = q[i].callers.len();
+        assert(crate::procedure::valid_function(fs,PRIMITIVES@,layout as int));
+        assert(i < v.finish);
+        self.view_allocate_table(fs,bytes,t,i);
+        self.layout_compare(fs,bytes,t,id,layout,i,v.finish);
+        let j = i+10;
+        self.layout_no_error(fs,bytes,t,id,layout,path,j,v.finish);
+        self.layout_enter(fs,bytes,t,id,layout,j,v.finish);
+        self.layout_return(fs,bytes,t,id,layout,j+3,v.finish);
+        self.parse_write_live(fs,bytes,t,v.load+6,v.finish,0,24,4);
+        self.saved_slot(fs,bytes,t,v.load+6,v.finish,d,4,j);
+        self.saved_slot(fs,bytes,t,v.load+6,v.finish,d,4,v.finish);
+        self.parse_write_live(fs,bytes,t,v.header,v.finish,30,24,6);
+        self.saved_slot(fs,bytes,t,v.header,v.finish,d,6,j);
+        assert(q[j+4].active.slots[1] == q[v.header+8].active.slots[20]);
+    }
+}
+
+impl RowTrace {
     // Bind the append operands to the allocation on this very row.
     // Buffer contents between appends are a separate obligation.
+    #[verifier::opaque]
     pub open spec fn row_view_buffer(self,id:usize,v:ParseVisits) -> bool {
         let q = self.points;
         let a = q[v.header+6];
@@ -26133,11 +26497,19 @@ impl OperandReads {
             self.steps(r,fs,id,v),self.passes.len() == 3,
             r.parse_write_entry(id,t,v.header,30),0 <= v.header,
         ensures r.row_view_buffer(id,v),
+            v.header <= self.head(v,3) <= v.finish, v.z+6 <= self.head(v,3), ({
+                let p = r.points[self.head(v,3)];
+                &&& p.callers.len() == r.points[v.load+6].callers.len()
+                &&& p.active.id == id && p.active.vm.frame.pc == 190 && p.active.slots.len() == 24
+                &&& p.active.slots[20] == r.points[v.header+8].active.slots[20]
+            }),
     {
+        reveal(RowTrace::row_view_buffer);
         reveal(OperandReads::steps);
         let d = r.points[v.load+6].callers.len();
         assert(self.pass(r,fs,id,v,0,d));
         assert(self.pass(r,fs,id,v,2,d));
+        self.ordered_heads(r,fs,id,v,0,3);
         r.view_allocate(fs,bytes,t,id,v);
         self.view_buffer_pass(r,fs,bytes,t,id,number,v,0);
         self.view_buffer_pass(r,fs,bytes,t,id,number,v,1);
@@ -26176,9 +26548,12 @@ impl RowTrace {
         &&& self.points[i].active.slots[19].value == view_word(view.unwrap())
     }
 
+    #[verifier::opaque]
     pub open spec fn row_view_inputs(self,fs:Seq<Function>,id:usize,v:ParseVisits,
-        node:crate::business_graph::RawNode,views:Seq<Layout>,k:int) -> bool {
+        node:crate::business_graph::RawNode,views:Seq<Layout>,k:int,line:u64) -> bool {
         &&& self.row_view_buffer(id,v)
+        &&& self.row_layout_input(fs,id,v,node.op,line)
+        &&& self.row_layout_store(fs,v)
         &&& self.view_input(fs,id,v.x,node.refs,0,node.x,views,k)
         &&& self.view_input(fs,id,v.y,node.refs,1,node.y,views,k)
         &&& self.view_input(fs,id,v.z,node.refs,2,node.z,views,k)
@@ -26233,6 +26608,7 @@ impl RowTrace {
             let a = self.points[i];
             let b = self.points[j];
             let l = a.active.slots;
+            &&& b.heaps == a.heaps
             &&& b.callers == a.callers && b.active.id == id && b.active.vm.frame.pc == 167+7*k
             &&& b.active.slots == if l[9].value == k {l.update(21+k,l[18])} else {l}
         }),
@@ -26287,6 +26663,7 @@ impl RowTrace {
             let a = self.points[i];
             let b = self.points[j];
             let l = a.active.slots;
+            &&& b.heaps == a.heaps
             &&& b.callers == a.callers && b.active.id == id && b.active.vm.frame.pc == 181
             &&& b.active.slots == l.update(21+l[9].value,l[18])
         }),
@@ -26315,6 +26692,7 @@ impl RowTrace {
             let a = self.points[i];
             let b = self.points[j];
             let l = a.active.slots;
+            &&& i+6 <= j && b.heaps == self.points[i+6].heaps
             &&& b.callers == a.callers && b.active.id == id && b.active.vm.frame.pc == 181
             &&& b.active.slots == l.update(21+l[9].value,l[18])
         }),
@@ -26334,6 +26712,7 @@ impl OperandReads {
         ensures ({
             let q = r.points;
             let slot = 21+k;
+            &&& r.points[self.head(v,n+1)].heaps == r.points[v.entry(n+2)+6].heaps
             &&& q[self.head(v,n+1)].callers.len() == q[v.load+6].callers.len()
             &&& q[self.head(v,n+1)].active.slots[slot] == if n == k {
                 q[v.entry(n+2)].active.slots[18]
@@ -26370,6 +26749,9 @@ impl OperandReads {
             r.parse_write_inside(fs,v.load+6,v.finish,r.points[v.load+6].callers.len()),
             r.points[v.finish].callers.len() == r.points[v.load+6].callers.len(),
         ensures r.points[v.finish].active.slots[21+k] == r.points[v.entry(k+2)].active.slots[18],
+            r.points[self.head(v,1)].heaps == r.points[v.x+6].heaps,
+            r.points[self.head(v,2)].heaps == r.points[v.y+6].heaps,
+            r.points[self.head(v,3)].heaps == r.points[v.z+6].heaps,
     {
         reveal(OperandReads::steps);
         let d = r.points[v.load+6].callers.len();
@@ -29236,6 +29618,7 @@ impl RowTrace {
         &&& self.parse_write_bounds(fs,t,id,rows,c)
         &&& field_writers(fs,id)
         &&& view_buffer_code(fs,id)
+        &&& layout_site(fs,id,called_at(fs,id,204))
         &&& raw_slot_code(fs,id,143) && flags_code(fs,id)
         &&& number_accum_code(fs,called_at(fs,id,102))
         &&& forall |k:int| 0 <= k < rows.len() ==>
@@ -39798,7 +40181,7 @@ impl RenderLoop {
             Self::ordinary_observations(v,Self::ordinary_start(run,init),nodes.len()),
         ensures run.scan.render_input(fs,render,parse,source), init.first(),
             forall |k:int| 0 <= k < run.visits.len() ==>
-                #[trigger] run.writes.row_view_inputs(fs,row,run.visits[k],nodes[k],views,k),
+                #[trigger] run.writes.row_view_inputs(fs,row,run.visits[k],nodes[k],views,k,cells[11*k+10]),
             0 < nodes.len() && run.parse_cost() >= 0,
             v[115].active.vm.fuel+189 == v[0].active.vm.fuel, ({
                 let n = v[0].heaps.last().words().len() as int;
@@ -39913,7 +40296,7 @@ impl RenderLoop {
             let t = v[120].active.vm.stack.last().value;
             &&& cells == crate::business_input::source_table(source,nodes,obs,views)
             &&& forall |j:int| 0 <= j < rows.len() ==>
-                #[trigger] run.writes.row_view_inputs(fs,row,rows[j],nodes[j],views,j)
+                #[trigger] run.writes.row_view_inputs(fs,row,rows[j],nodes[j],views,j,cells[11*j+10])
             &&& crate::business_input::binding(source,cells)
             &&& crate::business_input::projection(source,cells) == (nodes,obs,views)
             &&& crate::business_input::bound_rows(source,cells,nodes,obs,views)
@@ -40576,7 +40959,7 @@ impl RowTrace {
             forall |k:int| 0 <= k < rows.len() ==>
                 #[trigger] self.parse_write_caller(t,row,rows[k],c[11*k+10]),
         ensures forall |k:int| 0 <= k < n ==> #[trigger] self.parse_write_row(fs,t,row,rows,c,k),
-            forall |k:int| 0 <= k < n ==> #[trigger] self.row_view_inputs(fs,row,rows[k],nodes[k],views,k),
+            forall |k:int| 0 <= k < n ==> #[trigger] self.row_view_inputs(fs,row,rows[k],nodes[k],views,k,c[11*k+10]),
         decreases n,
     {
         if n == 0 { return; }
@@ -40607,7 +40990,10 @@ impl RowTrace {
         self.parse_write_bind(fs,bytes,t,row,rows,c,k);
         a.view_buffer_row(self,fs,bytes,t,row,number,rows[k]);
         crate::business_input::bound_row(s,c,nodes,obs,views,k);
-        assert(self.row_view_inputs(fs,row,rows[k],nodes[k],views,k));
+        self.layout_input(fs,bytes,t,row,called_at(fs,row,204),rows[k],a.head(rows[k],3),nodes[k].op,v);
+        self.layout_store(fs,bytes,t,row,rows,c,s,nodes,obs,views,k);
+        reveal(RowTrace::row_view_inputs);
+        assert(self.row_view_inputs(fs,row,rows[k],nodes[k],views,k,c[11*k+10]));
     }
 
     #[verifier::spinoff_prover]
@@ -40620,7 +41006,7 @@ impl RowTrace {
             self.parse_line_observation(fs,bytes,t,row,s,rows,scan,false),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
         ensures self.parse_write_shape(fs,t,row,rows,c), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
-            forall |k:int| 0 <= k < rows.len() ==> #[trigger] self.row_view_inputs(fs,row,rows[k],nodes[k],views,k),
+            forall |k:int| 0 <= k < rows.len() ==> #[trigger] self.row_view_inputs(fs,row,rows[k],nodes[k],views,k,c[11*k+10]),
     {
         self.ordinary_scan_numbers(fs,bytes,v,t);
         self.parse_line_callers(fs,bytes,t,row,rows,c,s,nodes,obs,views,scan,false);
@@ -40845,7 +41231,7 @@ impl RenderParse {
             }),
         ensures self.input(runtime,main_prefix()), Self::ordinary_parse_result(v,parse),
             forall |k:int| 0 <= k < self.visits.len() ==>
-                #[trigger] self.writes.row_view_inputs(fs,row,self.visits[k],nodes[k],views,k),
+                #[trigger] self.writes.row_view_inputs(fs,row,self.visits[k],nodes[k],views,k,cells[11*k+10]),
             self.returning(fs,parse,render), self.ordinary_parse_restored(v,parse,render,cells),
             self.parsing(fs,bytes,render,v[120].active.vm.stack.last().value,row,source,cells), ({
                 let n = v[0].heaps.last().words().len() as int;
