@@ -55,6 +55,12 @@ struct ParseVisit {
 }
 
 #[cfg(test)]
+struct ParseStacks {
+    row: usize,
+    records: Vec<(usize, Vec<Word>)>,
+}
+
+#[cfg(test)]
 struct RustRowVisit {
     step: usize,
     slots: [Word; 7],
@@ -156,6 +162,8 @@ pub struct Stats {
     parse_edits: Vec<omega64lang_core::front_guard::RowEdit>,
     #[cfg(test)]
     parse_visits: Vec<ParseVisit>,
+    #[cfg(test)]
+    parse_stacks: Option<ParseStacks>,
     #[cfg(test)]
     watched_rows: usize,
     #[cfg(test)]
@@ -398,6 +406,11 @@ impl Interpreter<'_> {
             let observed = frame_start.zip(self.stats.selector.as_mut()).map(|(start, trace)| {
                 trace.start(id, start, frame, self.stats.ticks, slots, stack)
             });
+            if let (Some(step), Some(watch)) = (observed, &mut self.stats.parse_stacks) {
+                if id == watch.row && matches!(frame.pc, 231 | 232 | 248 | 249) {
+                    watch.records.push((step, stack.to_vec()));
+                }
+            }
             if let (Some((_, start)), Some(step)) = (row_body, observed) {
                 if matches!(frame.pc, 0 | 4..=6 | 32 | 52 | 53 | 59 | 61 | 62 | 64) {
                     // Copy only the row text after the shared runtime and entry point.
@@ -10107,6 +10120,8 @@ mod call_regressions {
         // instruction after parse, or at the empty-program diagnostic.
         let budget = 197 + trace.ticks - trace.parse_start.unwrap().0;
         let mut input = interpreter(&fs, budget);
+        let row = front_id(&fs, "fn parse_row ");
+        input.stats.parse_stacks = Some(ParseStacks { row, records: Vec::new() });
         input.stats.selector = Some(SelectorTrace {
             parent: parse, parent_frame_start: 119, cuts: vec![1, 29, 35, 44, 45, 51], steps: Vec::new(),
         });
@@ -10118,11 +10133,49 @@ mod call_regressions {
         assert_eq!(fs[parse].code[0].kind, Kind::Op(12));
         let resume = first_shallower(steps, 120);
         let end = resume.unwrap_or(steps.len());
+        let neg = front_id(&fs, "fn not ");
+        let numeric = |i: usize, id, start, pc, op| {
+            let s = &steps[i];
+            assert_eq!(fs[s.id].code[s.frame.pc].kind, Kind::Op(op));
+            assert_eq!((s.id, s.frame_start, s.frame.pc), (id, start, pc), "step {i}");
+            let done = s.after.unwrap();
+            assert_eq!((done.next, done.end, done.ticks), (Some(pc+1), i+1, s.ticks+4));
+        };
+        let mut physical = trace.physical.iter();
         for (i, s) in steps[..end].iter().enumerate().skip(119) {
             if s.frame.depth != child.depth { continue; }
             assert_eq!((s.id, s.frame_start), (parse, 119));
             if s.frame.pc == 50 { assert_eq!(resume, Some(i+2)); }
+            if !matches!(s.frame.pc, 4 | 13 | 26 | 30 | 38 | 43) { continue; }
+            let &(pc, line, pos, count) = physical.next().unwrap();
+            assert_eq!(s.frame.pc, pc);
+            match pc {
+                4 | 43 => {
+                    let (call, at, dst) = if pc == 4 {
+                        numeric(i+4, parse, 119, 8, 11);
+                        (i+5, 9, if pos < src.len() as u64 { 13 } else { 11 })
+                    } else {
+                        (i+2, 45, if rows.is_empty() { 47 } else { 50 })
+                    };
+                    assert_eq!((steps[call].id, steps[call].frame_start, steps[call].frame.pc), (parse, 119, at));
+                    assert_eq!(fs[parse].code[at].kind, Kind::Call(neg));
+                    // Both EOF tests reach not PC2. Only this call owns this frame.
+                    numeric(call+3, neg, call+1, 2, 10);
+                    assert_eq!(steps[call].after.unwrap().end, call+5);
+                    assert_eq!(steps[call+6].frame.pc, dst);
+                    if dst == 11 { assert_eq!(steps[i+12].frame.pc, 43); }
+                    eprintln!("line={line} pos={pos} pc={pc} step={i} not_eq={} next={dst}", call+3);
+                }
+                13 | 38 => {
+                    numeric(i+2, parse, 119, pc+2, 0);
+                    if pc == 38 { assert_eq!(steps[i+5].frame.pc, 4); }
+                    eprintln!("line={line} pos={pos} pc={pc} add={}", i+2);
+                }
+                26 => assert_eq!(steps[i+4].frame.pc, if count == Some(0) { 38 } else { 30 }),
+                _ => {}
+            }
         }
+        assert!(physical.next().is_none());
         assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
         assert_eq!(vm.stats.physical, trace.physical);
         let mut cuts = steps.iter().filter_map(|s| s.cut.as_ref().map(|c| (s.frame.pc, c)));
@@ -10134,6 +10187,73 @@ mod call_regressions {
         let table = take(1)[0];
         assert_eq!(table, literal(42));
         assert_eq!(vm.heap.buffers()[table.value as usize], rows);
+        let records = &vm.stats.parse_stacks.as_ref().unwrap().records;
+        assert_eq!(records.len(), 4*(rows.len()/11));
+        let mut tails = steps.iter().enumerate().filter(|(_, s)| s.id == row && s.frame.pc == 228);
+        let mut previous_eval = None;
+        for (i, group) in records.chunks_exact(4).enumerate() {
+            let (start, tail) = tails.next().unwrap();
+            let caller = &steps[tail.frame_start-1];
+            let base = 11*i;
+            assert_eq!((caller.id, caller.frame.pc, caller.cut.as_ref().unwrap().stack[4].value),
+                (parse, 35, rows[base+10]));
+            // Nested calls can visit the same PCs. Keep only this parse_row frame.
+            let frame = tail.frame_start;
+            let mut visits = steps[frame..start].iter().enumerate().filter(|(_, s)|
+                s.frame_start == frame && matches!(s.frame.pc, 30 | 38 | 60 | 98 | 102 | 154 | 181 | 190));
+            let mut at = |pc| {
+                let (offset, s) = visits.next().unwrap();
+                assert_eq!((s.id, s.frame.pc), (row, pc));
+                frame+offset
+            };
+            let mut head = at(30)+8;
+            for (branch, next) in [(189, 38), (189, 38), (187, 190)] {
+                assert_eq!(at(38), head);
+                numeric(head+3, row, frame, 41, 0);
+                let field = at(60);
+                let args = at(98);
+                let read = at(102);
+                assert!(head+5 <= field && field+4 <= args);
+                assert_eq!(args+4, read);
+                let store = at(154);
+                let end = at(181);
+                assert_eq!(steps[end].stack_len, steps[end].frame.base);
+                numeric(end+4, row, frame, 185, 10);
+                eprintln!("row={i} head={head} read={read} store={store} end={end} via={} next={}",
+                    steps[end+6].frame.pc, steps[end+7].frame.pc);
+                assert_eq!(steps[end+5].after.unwrap().next, Some(branch));
+                assert_eq!(steps[end+6].after.unwrap().next, Some(next));
+                head = end+7;
+            }
+            assert_eq!(at(190), head);
+            assert!(visits.next().is_none());
+            for (k, offset, op, cost) in [(0, 3, 0, 4), (2, 20, 25, 6)] {
+                let j = start+offset;
+                let step = &steps[j];
+                let pc = 228+offset;
+                assert_eq!((group[k].0, group[k+1].0), (j, j+1));
+                assert_eq!((step.id, step.frame_start, step.frame.pc), (row, tail.frame_start, pc));
+                assert_eq!(fs[row].code[pc].kind, Kind::Op(op));
+                // checked_selector_frame checks each dispatch and its successor.
+                assert_eq!(steps[j+1].ticks, step.ticks+cost);
+                let before = group[k].1.iter().map(|w| w.value).collect::<Vec<_>>();
+                let output = &group[k+1].1;
+                assert_eq!(output.len(), 2);
+                assert_eq!(output[0], table);
+                assert!(output[1].origin.is_some());
+                if k == 0 {
+                    assert_eq!(before, [table.value, base as u64, 1]);
+                    assert_eq!(output[1].value, base as u64+1);
+                } else {
+                    assert_eq!(before, [table.value, rows[base], rows[base+5], rows[base+6], rows[base+7]]);
+                    assert_eq!(output[1].value, rows[base+8]);
+                    assert_ne!(output[1].origin, previous_eval);
+                    previous_eval = output[1].origin;
+                }
+                eprintln!("row={i}, pc={pc}, step={j}, cost={cost}, before={before:?}, after={output:?}");
+            }
+        }
+        assert!(tails.next().is_none());
         for &(_, line, _, count) in &trace.physical {
             let Some(n) = count else { continue; };
             assert_eq!(take(29), [literal(n as u64)]);
@@ -10184,6 +10304,8 @@ mod call_regressions {
         expected.push((43,5,src.len() as u64+1,None));
         assert_eq!(trace.physical,expected);
         assert_eq!([rows[10],rows[21],rows[32]],[2,4,5]);
+        // The sum and quotient agree. Their eval records must still be distinct.
+        assert_eq!((rows[8], rows[19]), (8, 8));
         check_parse_frame(src, &rows, &trace);
 
         // i and line are both zero on the first line. The instruction
