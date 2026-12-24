@@ -1007,6 +1007,127 @@ mod call_regressions {
 
     use crate::meter::COMPILER;
 
+    #[derive(Default)]
+    struct Publication {
+        no_leaf: bool,
+        occupied: bool,
+        same: Option<u8>,
+        collisions: u8,
+        create_error: bool,
+        write_error: Option<u8>,
+        rename_error: bool,
+        cleanup_error: bool,
+    }
+
+    impl Publication {
+        // Replay the native control flow. Only host words are replaced.
+        // Buffer 1 holds fuel, attempt, last I/O error, selected key and
+        // stage ownership. Buffer 2 records destination (D), stage (S),
+        // create (C), keys (K), write (W), rename (R), capture (E),
+        // remove (X) and report (P). Errors 3..6 are message handles,
+        // independent of the result of cleanup.
+        fn check(&self, fuel: u8, left: u8, effects: &str, error: Option<&str>, retained: bool) {
+            let tokens = source::runtime_words(include_bytes!("../runtime.o64"));
+            let mut program = String::from("
+                fn set_fuel x | : 1 0 x put 0 ;
+                fn destination x | : 2 `D` cat 2 x num 0 ;
+                fn stage_path x | : 1 1 x put 2 `S` cat 2 x num 0 ;
+                fn select_key x | : 1 3 x put 0 ;
+            ");
+            for body in tokens.split_inclusive(|w| *w == ";") {
+                if !matches!(body, ["fn", "tick" | "io_check" | "publish", ..]) {
+                    continue;
+                }
+                for &word in body {
+                    let replacement = match word {
+                        "fuel" => "1 0 get",
+                        "argc" => "4",
+                        "set_fuel" | "destination" | "stage_path" | "select_key" => {
+                            program.push_str(word);
+                            " drop"
+                        }
+                        "no_leaf" => if self.no_leaf { "1" } else { "0" },
+                        "occupied" => if self.occupied { "1" } else { "0" },
+                        "same_path" => &format!("1 1 get {} eq", self.same.unwrap_or(255)),
+                        "make_dir" => &format!(
+                            "2 `C` cat 1 1 get {} lt if 1 2 3 put else {} end",
+                            self.collisions, if self.create_error { "1 2 4 put" }
+                            else { "1 2 0 put 1 4 1 put" }),
+                        "io_exists" => "1 2 get 3 eq",
+                        "file_keys" => "2 `K` cat",
+                        "files" => "4",
+                        "write_file" => &format!(
+                            "2 `W` cat 2 1 3 get num 1 2 1 3 get {} eq 5 times put",
+                            self.write_error.unwrap_or(255)),
+                        "rename_failed" => if self.rename_error { "2 `R` cat 1" }
+                            else { "2 `R` cat 1 4 0 put 0" },
+                        "capture_error" => "2 `E` cat 1 2 6 put",
+                        "remove_stage" => if self.cleanup_error { "2 `X` cat" }
+                            else { "2 `X` cat 1 4 0 put" },
+                        "io_failed" => "0 1 2 get lt",
+                        "report_io" => "2 `P` cat 1 2 get",
+                        "exit_error" => "fail",
+                        _ => word,
+                    };
+                    program.push_str(replacement);
+                    program.push(' ');
+                }
+            }
+            program.push_str("fn main | : publish ;");
+            let fs = source::parse(program.as_bytes()).unwrap();
+            let mut vm = interpreter(&fs, 10_000);
+            vm.bytes = program.as_bytes();
+            for bytes in [&[fuel, 0, 0, 0, 0][..], b"", b"exists", b"create", b"write", b"rename"] {
+                vm.allocate(bytes).unwrap();
+            }
+            let mut stack = Vec::new();
+            let result = vm.function(fs.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack);
+            if let Some(msg) = error {
+                let reason = result.unwrap_err();
+                assert!(reason.ends_with(&format!(": fail: {msg}")), "{reason}");
+            } else {
+                result.unwrap();
+                assert_eq!(stack, [literal(0)]);
+            }
+            assert_eq!(String::from_utf8(vm.bytes(2).unwrap()).unwrap(), effects);
+            assert_eq!(vm.heap.buffers()[1][0], u64::from(left));
+            assert_eq!(vm.heap.buffers()[1][4], u64::from(retained));
+        }
+    }
+
+    #[test]
+    fn publication_claims_only_a_fresh_stage_and_charges_each_retry() {
+        for no_leaf in [false, true] {
+            Publication { no_leaf, occupied: !no_leaf, ..Default::default() }
+                .check(1, 1, "D3", Some("output must be a fresh path"), false);
+        }
+        Publication { create_error: true, ..Default::default() }
+            .check(1, 1, "D3S0CP", Some("create"), false);
+        let retry = Publication { same: Some(0), collisions: 2, ..Default::default() };
+        retry.check(0, 0, "D3S0", Some("step limit"), false);
+        retry.check(1, 0, "D3S0S1C", Some("step limit"), false);
+        retry.check(2, 0, "D3S0S1CS2CKW0W1W2W3R", None, false);
+        Publication { collisions: 2, ..Default::default() }
+            .check(1, 0, "D3S0CS1C", Some("step limit"), false);
+        Publication { collisions: 1, create_error: true, ..Default::default() }
+            .check(3, 2, "D3S0CS1CP", Some("create"), false);
+        Publication::default().check(0, 0, "D3S0CKW0W1W2W3R", None, false);
+    }
+
+    #[test]
+    fn publication_stops_at_first_failure_and_preserves_it_across_cleanup() {
+        for cleanup_error in [false, true] {
+            let mut written = String::from("D3S0CK");
+            for i in 0..4 {
+                written.push_str(&format!("W{i}"));
+                Publication { write_error: Some(i), cleanup_error, ..Default::default() }
+                    .check(0, 0, &format!("{written}XP"), Some("write"), cleanup_error);
+            }
+            Publication { rename_error: true, cleanup_error, ..Default::default() }
+                .check(0, 0, &format!("{written}REXP"), Some("rename"), cleanup_error);
+        }
+    }
+
     fn front_id(functions: &[Function], prefix: &str) -> usize {
         functions.iter().position(|f| COMPILER[f.pos..].starts_with(prefix)).unwrap()
     }

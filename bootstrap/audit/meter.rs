@@ -3863,6 +3863,55 @@ fn actual_machine_body_replays_under_bound() {
     println!("replayed machine fuel {}", counts[0]);
 }
 
+#[cfg(test)]
+const PUBLICATION_NATIVE_WORDS: &[(&str, &str, &str, &str)] = &[
+    ("fuel", "0", "1", "self.fuel"),
+    ("set_fuel", "1", "0", "self.fuel=a"),
+    ("argv", "0", "0", "self.args=std::env::args().collect()"),
+    ("argc", "0", "1", "self.args.len() as u64"),
+    ("destination", "1", "0", "self.dest=std::path::PathBuf::from(&self.args[a as usize])"),
+    ("no_leaf", "0", "1", "u64::from(self.dest.file_name().is_none())"),
+    ("occupied", "0", "1", "u64::from(self.dest.symlink_metadata().is_ok())"),
+    (
+        "stage_path", "1", "0",
+        r#"self.stage=self.dest.with_file_name(format!(".omega64lang-{}-{}.tmp",std::process::id(),a))"#,
+    ),
+    ("same_path", "0", "1", "u64::from(self.stage==self.dest)"),
+    ("make_dir", "0", "0", "self.io=std::fs::create_dir(&self.stage)"),
+    (
+        "io_exists", "0", "1",
+        "u64::from(self.io.as_ref().is_err_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists))",
+    ),
+    ("files", "0", "1", "self.files.len() as u64"),
+    ("file_keys", "0", "0", "self.keys=self.files.keys().cloned().collect()"),
+    ("select_key", "1", "0", "self.name=self.keys[a as usize].clone()"),
+    (
+        "write_file", "0", "0",
+        "self.io=std::fs::write(self.stage.join(&self.name),&self.files[&self.name])",
+    ),
+    (
+        "rename_failed", "0", "1",
+        concat!(
+            "u64::from(unsafe{renameat2(",
+            "-100,CString::new(self.stage.as_os_str().as_bytes()).unwrap().as_ptr(),",
+            "-100,CString::new(self.dest.as_os_str().as_bytes()).unwrap().as_ptr(),",
+            "1)}!=0)",
+        ),
+    ),
+    ("capture_error", "0", "0", "self.io=Err(std::io::Error::last_os_error())"),
+    ("remove_stage", "0", "0", "drop(std::fs::remove_dir_all(&self.stage))"),
+    ("io_failed", "0", "1", "u64::from(self.io.is_err())"),
+    ("report_io", "0", "0", r#"eprintln!("{}",self.io.as_ref().unwrap_err())"#),
+    ("exit_error", "0", "0", "std::process::exit(1)"),
+];
+
+#[cfg(test)]
+fn publication_system_words() -> &'static str {
+    let meter = Meter::new();
+    let index = meter.indices["system_words"];
+    &meter.bytes[meter.functions[index].pos..meter.functions[index + 1].pos]
+}
+
 #[test]
 fn publication_fuel_matches_native_runtime() {
     let runtime = include_str!("../runtime.o64");
@@ -3886,14 +3935,39 @@ fn publication_fuel_matches_native_runtime() {
     );
     assert!(runtime.contains("fuel 0 eq if `step limit` exit_error end fuel 1 minus set_fuel 0"));
     assert!(runtime.contains(&format!("{COMPILER_FUEL} 3 minus set_fuel")));
-    let target = include_str!("../target.o64");
-    for binding in [
-        "`same_path` 0 1 `u64::from(self.stage==self.dest)`",
-        "`make_dir` 0 0 `self.io=std::fs::create_dir(&self.stage)`",
-        "`io_exists` 0 1 `u64::from(self.io.as_ref().is_err_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists))`",
+    source::native_rules(publication_system_words().as_bytes(), PUBLICATION_NATIVE_WORDS)
+        .expect("publication native bindings in target.o64 system_words");
+}
+
+#[test]
+fn publication_native_rules_reject_miswired_words() {
+    let words = publication_system_words();
+    let same_path = words.lines().find(|line| line.contains("`same_path`")).unwrap();
+    let duplicate = format!("{same_path}\n{same_path}");
+    let commented_out = format!("# {same_path}");
+    for (word, original, replacement) in [
+        ("same_path", same_path, duplicate.as_str()),
+        ("same_path", "self.stage==self.dest", "self.stage!=self.dest"),
+        ("write_file", "self.stage.join(&self.name)", "self.dest.join(&self.name)"),
+        ("rename_failed", "self.dest.as_os_str()", "self.stage.as_os_str()"),
+        ("rename_failed", ",1)}!=0)", ",0)}!=0)"),
+        ("remove_stage", "remove_dir_all(&self.stage)", "remove_dir_all(&self.dest)"),
+        (
+            "remove_stage",
+            "drop(std::fs::remove_dir_all(&self.stage))",
+            "self.io=std::fs::remove_dir_all(&self.stage)",
+        ),
     ] {
-        assert!(target.contains(binding), "{binding}");
+        assert_eq!(words.matches(original).count(), 1, "{word}: {original}");
+        let changed = words.replacen(original, replacement, 1);
+        let error = source::native_rules(changed.as_bytes(), PUBLICATION_NATIVE_WORDS).unwrap_err();
+        assert!(error.ends_with(&format!("native template differs for {word}")), "{error}");
     }
+    let changed = words.replacen(same_path, &commented_out, 1);
+    assert_eq!(
+        source::native_rules(changed.as_bytes(), PUBLICATION_NATIVE_WORDS).unwrap_err(),
+        "native template missing for same_path",
+    );
 }
 
 fn replay_front(compiler: &str, input: &str, fuel: usize) -> Result<(usize, usize, usize, usize, usize), String> {
