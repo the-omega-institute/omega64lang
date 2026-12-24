@@ -7047,19 +7047,55 @@ impl DrivePath {
         }
     }
 
+    // Each unwinding invocation still owns the frame at its original depth.
+    // It is either the failing frame or a caller still suspended at Call.
+    spec fn unwinds(self, first: Self, frame: crate::control::ReplayFrame,
+        slots: Seq<ReplayWord>) -> bool {
+        let p = self.v.last();
+        let prior = first.v.last();
+        let d = prior.callers.len() as int;
+        let row = if p.callers.len() == d { p.active } else { p.callers[d] };
+        &&& self.follows(first)
+        &&& d <= p.callers.len() && p.callers.take(d) == prior.callers
+        &&& row.id == prior.active.id && row.vm.frame == frame && row.slots == slots
+    }
+
     spec fn stopped_below(self, fs: Seq<Function>, bytes: Seq<u8>, end: Stopped,
-        fault: DriveFault) -> bool {
-        exists |p: DrivePath| #[trigger] p.failed(fs, bytes, end, fault) && p.follows(self)
+        fault: DriveFault, frame: crate::control::ReplayFrame, slots: Seq<ReplayWord>) -> bool {
+        exists |p: DrivePath| #[trigger] p.failed(fs, bytes, end, fault)
+            && p.unwinds(self, frame, slots)
+    }
+
+    proof fn local_stop(self, first: Self, fs: Seq<Function>, bytes: Seq<u8>,
+        end: Stopped, fault: DriveFault)
+        requires self.failed(fs, bytes, end, fault), self.same_frame(first),
+        ensures first.stopped_below(fs, bytes, end, fault,
+            self.v.last().active.vm.frame, self.v.last().active.slots),
+    {
+        let p = self.v.last();
+        assert(ext_equal(p.callers.take(p.callers.len() as int), p.callers));
+        assert(self.unwinds(first, p.active.vm.frame, p.active.slots));
     }
 
     proof fn propagate(self, parent: Self, first: Self, fs: Seq<Function>, bytes: Seq<u8>,
-        end: Stopped, fault: DriveFault)
-        requires self.stopped_below(fs, bytes, end, fault), self.follows(parent), parent.follows(first),
-        ensures first.stopped_below(fs, bytes, end, fault),
+        end: Stopped, fault: DriveFault, child: crate::control::ReplayFrame, slots: Seq<ReplayWord>)
+        requires self.stopped_below(fs, bytes, end, fault, child, slots),
+            self.follows(parent), parent.same_frame(first),
+            self.v.last().callers == parent.v.last().callers.push(parent.v.last().active),
+        ensures first.stopped_below(fs, bytes, end, fault,
+            parent.v.last().active.vm.frame, parent.v.last().active.slots),
     {
-        let p = choose |p: DrivePath| #[trigger] p.failed(fs, bytes, end, fault) && p.follows(self);
+        let p = choose |p: DrivePath| #[trigger] p.failed(fs, bytes, end, fault)
+            && p.unwinds(self, child, slots);
         p.transitive(self, parent);
         p.transitive(parent, first);
+        let saved = p.v.last().callers;
+        let row = parent.v.last().active;
+        let d = first.v.last().callers.len() as int;
+        assert(saved.take(d+1)[d] == saved[d]);
+        assert(saved[d] == row);
+        assert(ext_equal(saved.take(d), first.v.last().callers));
+        assert(p.unwinds(first, row.vm.frame, row.slots));
     }
 }
 
@@ -7085,8 +7121,12 @@ pub open spec fn drive_failed(start: &crate::procedure::ReplayStart,
             &&& end.segment == p.seg.last()
             &&& crate::procedure::completed(end.stack@, &p.seg.last(), &end.segment, Err(f))
         },
-        _ => end.frame == start.frame && exists |p: DrivePath|
-            #[trigger] p.failed(fs, bytes, state, fault) && p.start == *start && p.budget == budget,
+        _ => end.frame == start.frame && exists |p: DrivePath| {
+            let last = p.v.last();
+            let root = if last.callers.len() == 0 { last.active } else { last.callers[0] };
+            &&& #[trigger] p.failed(fs, bytes, state, fault) && p.start == *start && p.budget == budget
+            &&& root.id == start.id && root.slots == end.slots@.take(fs[start.id as int].slots as int)
+        },
     }
 }
 }
@@ -7117,7 +7157,8 @@ pub fn drive_replay<O: ReplayObserver>(fs: &[Function], bytes: &[u8], budget: us
             #[cfg(verus_keep_ghost)]
             proof! {
                 let end = stopped(root.stack@, root.fuel, root.heap, root.segment, root.files.view());
-                let p = choose |p: DrivePath| #[trigger] p.failed(fs@, bytes@, end, e) && p.follows(first);
+                let p = choose |p: DrivePath| #[trigger] p.failed(fs@, bytes@, end, e)
+                    && p.unwinds(first, frame, root.slots@.take(n as int));
                 assert(p.failed(fs@, bytes@, end, e));
                 assert(drive_failed(&start, root, fs@, bytes@, budget, e));
             }
@@ -7151,7 +7192,7 @@ pub fn drive_replay<O: ReplayObserver>(fs: &[Function], bytes: &[u8], budget: us
         Ok(done) => done.path().returned(initial_path@, fs@, bytes@, drive_boundary(*final(frame),
             final(stack)@, *final(fuel), final(slots)@, *final(heap), *final(segment), final(files).view()), done),
         Err(e) => initial_path@.stopped_below(fs@, bytes@, stopped(final(stack)@, *final(fuel),
-            *final(heap), *final(segment), final(files).view()), e),
+            *final(heap), *final(segment), final(files).view()), e, *final(frame), final(slots)@),
     },
     decreases id,
 ))]
@@ -7207,8 +7248,9 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
                             let b = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
                             assert(a.starts_step(fs@, bytes@, ins.kind, code.len(), before.v, before.seg));
                             assert(a.continues(fs@, bytes@, before.v, before.seg, b, op, status));
-                            assert(before.failed(fs@, bytes@, stopped(stack@, *fuel, *heap, *segment, files.view()),
-                                DriveFault::Data(id, ins.pos, op)));
+                            before.local_stop(initial_path@, fs@, bytes@,
+                                stopped(stack@, *fuel, *heap, *segment, files.view()),
+                                DriveFault::Data(id, ins.pos, op));
                         }
                         return Err(DriveFault::Data(id, ins.pos, op));
                     },
@@ -7229,8 +7271,9 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
                         Some(Err(e)) => {
                             #[cfg(verus_keep_ghost)]
                             proof! {
-                                assert(before.failed(fs@, bytes@, stopped(stack@, *fuel, *heap, *segment, files.view()),
-                                    DriveFault::Enter(id, ins.pos, Some(e))));
+                                before.local_stop(initial_path@, fs@, bytes@,
+                                    stopped(stack@, *fuel, *heap, *segment, files.view()),
+                                    DriveFault::Enter(id, ins.pos, Some(e)));
                             }
                             return Err(DriveFault::Enter(id, ins.pos, Some(e)));
                         },
@@ -7252,7 +7295,8 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
                             #[cfg(verus_keep_ghost)]
                             proof! {
                                 entry.propagate(before, initial_path@, fs@, bytes@,
-                                    stopped(stack@, *fuel, *heap, *segment, files.view()), e);
+                                    stopped(stack@, *fuel, *heap, *segment, files.view()), e,
+                                    child, child_slots@.take(count as int));
                             }
                             return Err(e);
                         },
@@ -7296,8 +7340,9 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
                             assert(!(ins.kind is Call));
                             let b = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
                             dispatch_step(fs@, PRIMITIVES@, id as int, a.vm, ready.vm, b.vm, other);
-                            assert(before.failed(fs@, bytes@, stopped(stack@, *fuel, *heap, *segment, files.view()),
-                                DriveFault::Control(id, ins.pos, ins.kind, local, other)));
+                            before.local_stop(initial_path@, fs@, bytes@,
+                                stopped(stack@, *fuel, *heap, *segment, files.view()),
+                                DriveFault::Control(id, ins.pos, ins.kind, local, other));
                         }
                         return Err(DriveFault::Control(id, ins.pos, ins.kind, local, other));
                     },
