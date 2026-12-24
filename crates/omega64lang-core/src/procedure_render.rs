@@ -8,6 +8,8 @@ use crate::procedure::{Function, Kind};
 use crate::{business_render::decimal, procedure::Instruction};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::assert_seqs_equal;
 
 pub mod flow;
 pub mod statement;
@@ -102,6 +104,150 @@ pub open spec fn entry(count: nat) -> Seq<u8> {
 pub open spec fn encoded(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, nodes: Seq<u8>) -> bool {
     fs.len() > 0 && exists |out: Output| #[trigger] functions(fs, bytes, fs.len(), out)
         && rust == out.rust + entry(fs.len()) && nodes == out.nodes
+}
+
+/// These positions refer to the two byte slices compared by check.
+/// Each PC owns a node interval, even when its Rust interval is empty.
+pub struct Positions {
+    pub before: Output,
+    pub at: Seq<Cursor>,
+    pub emit: Seq<bool>,
+}
+
+pub open spec fn prefix(part: Output, files: Output) -> bool {
+    &&& part.rust.len() <= files.rust.len()
+    &&& part.nodes.len() <= files.nodes.len()
+    &&& files.rust.take(part.rust.len() as int) == part.rust
+    &&& files.nodes.take(part.nodes.len() as int) == part.nodes
+}
+
+proof fn cut(a: Output, b: Output, files: Output, rs: Seq<u8>, ns: Seq<u8>)
+    requires b.rust == a.rust + rs, b.nodes == a.nodes + ns, prefix(b, files),
+    ensures prefix(a, files),
+        files.rust.subrange(a.rust.len() as int, b.rust.len() as int) == rs,
+        files.nodes.subrange(a.nodes.len() as int, b.nodes.len() as int) == ns,
+{
+    assert_seqs_equal!(files.rust.take(a.rust.len() as int), a.rust);
+    assert_seqs_equal!(files.nodes.take(a.nodes.len() as int), a.nodes);
+    assert_seqs_equal!(files.rust.subrange(a.rust.len() as int, b.rust.len() as int), rs, i => {
+        assert(b.rust[a.rust.len()+i] == rs[i]);
+        assert(files.rust.take(b.rust.len() as int)[a.rust.len()+i] == rs[i]);
+    });
+    assert_seqs_equal!(files.nodes.subrange(a.nodes.len() as int, b.nodes.len() as int), ns, i => {
+        assert(b.nodes[a.nodes.len()+i] == ns[i]);
+        assert(files.nodes.take(b.nodes.len() as int)[a.nodes.len()+i] == ns[i]);
+    });
+}
+
+pub open spec fn interval(a: Cursor, ins: Instruction, bytes: Seq<u8>, emit: bool,
+    b: Cursor, files: Output) -> bool {
+    &&& line(a, ins, bytes, emit, b)
+    &&& prefix(a.out, files) && prefix(b.out, files)
+    &&& a.out.nodes.len() < b.out.nodes.len()
+    &&& a.out.rust.len() <= b.out.rust.len()
+    &&& !emit ==> a.out.rust.len() == b.out.rust.len()
+    &&& files.rust.subrange(a.out.rust.len() as int, b.out.rust.len() as int)
+        == statement::rust_line(ins, bytes, emit)
+    &&& files.nodes.subrange(a.out.nodes.len() as int, b.out.nodes.len() as int)
+        == statement::node_line(ins)
+}
+
+impl Positions {
+    pub open spec fn lines(self, code: Seq<Instruction>, bytes: Seq<u8>, n: nat, files: Output) -> bool {
+        &&& self.at.len() == n+1 && self.emit.len() == n
+        &&& forall |i: int| 0 <= i < n ==> #[trigger] interval(
+            self.at[i], code[i], bytes, self.emit[i], self.at[i+1], files)
+    }
+
+    pub open spec fn located(self, fs: Seq<Function>, bytes: Seq<u8>, id: usize, files: Output) -> bool {
+        let f = fs[id as int];
+        let opened = open_function(self.before, id, f);
+        &&& functions(fs, bytes, id as nat, self.before)
+        &&& self.lines(f.code@, bytes, f.code@.len(), files)
+        &&& self.at[0] == opened
+        &&& prefix(self.before, files)
+        &&& prefix(opened.out, files)
+        &&& files.rust.subrange(self.before.rust.len() as int, opened.out.rust.len() as int)
+            == header(id, f) + pops(f.args, f.args as nat)
+    }
+}
+
+/// Reconstruct consecutive boundaries from one encoding derivation, walking
+/// backwards so every prefix is known to be part of the accepted files.
+#[verifier::spinoff_prover]
+proof fn rows(before: Output, code: Seq<Instruction>, bytes: Seq<u8>, start: Cursor, n: nat,
+    end: Cursor, files: Output) -> (p: Positions)
+    requires n <= code.len(), body(code, bytes, start, n, end), prefix(end.out, files),
+    ensures p.before == before, p.lines(code, bytes, n, files),
+        p.at[0] == start, p.at[n as int] == end, prefix(start.out, files),
+    decreases n,
+{
+    if n == 0 {
+        Positions { before, at: seq![start], emit: Seq::empty() }
+    } else {
+        let ins = code[n-1];
+        let (prev, emit) = choose |prev: Cursor, emit: bool|
+            #[trigger] line(prev, ins, bytes, emit, end) && body(code, bytes, start, (n-1) as nat, prev);
+        cut(prev.out, end.out, files, statement::rust_line(ins, bytes, emit), statement::node_line(ins));
+        assert(statement::node_line(ins).len() > 0);
+        assert(interval(prev, ins, bytes, emit, end, files));
+        let q = rows(before, code, bytes, start, (n-1) as nat, prev, files);
+        let p = Positions { before, at: q.at.push(end), emit: q.emit.push(emit) };
+        assert forall |i: int| 0 <= i < n implies #[trigger] interval(
+            p.at[i], code[i], bytes, p.emit[i], p.at[i+1], files) by {
+            if i < n-1 {
+                assert(interval(q.at[i], code[i], bytes, q.emit[i], q.at[i+1], files));
+            }
+        }
+        p
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn locate(fs: Seq<Function>, bytes: Seq<u8>, n: nat, part: Output, files: Output, id: usize)
+    -> (p: Positions)
+    requires id < n <= fs.len(), fs.len() <= usize::MAX, functions(fs, bytes, n, part), prefix(part, files),
+    ensures p.located(fs, bytes, id, files),
+    decreases n,
+{
+    let k = (n-1) as usize;
+    let f = fs[n-1];
+    let before = choose |a: Output| #[trigger] function(a, k, f, bytes, part)
+        && functions(fs, bytes, (n-1) as nat, a);
+    let start = open_function(before, k, f);
+    let last = choose |c: Cursor| #[trigger] body(f.code@, bytes, start, f.code@.len(), c)
+        && c.out == part;
+    let p = rows(before, f.code@, bytes, start, f.code@.len(), last, files);
+    let fields = decimal(f.pos as u64) + b" fn "@ + decimal(k as u64)
+        + b" "@ + decimal(f.args as u64) + b" "@ + decimal(f.slots as u64) + b"\n"@;
+    assert_seqs_equal!(start.out.rust, before.rust + (header(k, f) + pops(f.args, f.args as nat)));
+    assert_seqs_equal!(start.out.nodes, before.nodes + fields);
+    cut(before, start.out, files, header(k, f) + pops(f.args, f.args as nat), fields);
+    if id == k { p } else { locate(fs, bytes, (n-1) as nat, before, files, id) }
+}
+
+pub open spec fn has_positions(fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize) -> bool {
+    exists |p: Positions| #[trigger] p.located(fs, bytes, id, files)
+}
+
+pub open spec fn indexed(fs: Seq<Function>, bytes: Seq<u8>, files: Output) -> bool {
+    forall |id: usize| id < fs.len() ==> #[trigger] has_positions(fs, bytes, files, id)
+}
+
+proof fn index_files(fs: Seq<Function>, bytes: Seq<u8>, files: Output)
+    requires encoded(fs, bytes, files.rust, files.nodes), fs.len() <= usize::MAX,
+    ensures indexed(fs, bytes, files),
+{
+    let part = choose |out: Output| #[trigger] functions(fs, bytes, fs.len(), out)
+        && files.rust == out.rust + entry(fs.len()) && files.nodes == out.nodes;
+    assert_seqs_equal!(files.rust.take(files.rust.len() as int), files.rust);
+    assert_seqs_equal!(files.nodes.take(files.nodes.len() as int), files.nodes);
+    cut(part, files, files, entry(fs.len()), Seq::empty());
+    assert forall |id: usize| id < fs.len() implies
+        #[trigger] has_positions(fs, bytes, files, id) by {
+        let p = locate(fs, bytes, fs.len(), part, files, id);
+        assert(p.located(fs, bytes, id, files));
+    }
 }
 }
 
@@ -261,7 +407,8 @@ pub enum BindingFault {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures match result {
-        Ok(()) => encoded(program@, bytes@, rust@, nodes@) && rust.len() <= limit && nodes.len() <= limit,
+        Ok(()) => encoded(program@, bytes@, rust@, nodes@) && rust.len() <= limit && nodes.len() <= limit
+            && indexed(program@, bytes@, Output { rust: rust@, nodes: nodes@ }),
         Err(BindingFault::Nodes(expected)) => expected@ != nodes@,
         Err(BindingFault::Rust(expected)) => expected@ != rust@ && encoded(program@, bytes@, expected@, nodes@),
         Err(BindingFault::Render(_)) => true,
@@ -280,6 +427,11 @@ pub fn check(program: &[Function], bytes: &[u8], limit: usize, rust: &[u8], node
     }
     if first_difference(&user, rust).is_some() {
         return Err(BindingFault::Rust(user));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(program.len() <= usize::MAX);
+        index_files(program@, bytes@, Output { rust: rust@, nodes: nodes@ });
     }
     Ok(())
 }
