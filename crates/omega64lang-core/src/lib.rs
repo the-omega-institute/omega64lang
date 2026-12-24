@@ -12,6 +12,7 @@ pub mod audit_rules;
 pub mod buffer_rules;
 pub mod control;
 pub mod procedure;
+pub mod procedure_render;
 pub mod front_guard;
 pub mod business_graph;
 pub mod business_input;

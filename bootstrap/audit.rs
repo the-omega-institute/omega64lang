@@ -81,20 +81,34 @@ fn check_binding(
     if rust.starts_with(b"use omega_host::H;\n") {
         return Err("program.rs: legacy v1 prologue".into());
     }
-    let marker = source::USER_FUNCTIONS.as_bytes();
+    use omega64lang_core::procedure_render::{check, BindingFault, RenderFault, USER_FUNCTIONS};
+    let marker = USER_FUNCTIONS;
     let user_start = rust
         .windows(marker.len())
         .enumerate()
         .find(|&(at, line)| at > 0 && rust[at - 1] == b'\n' && line == marker)
         .map(|(at, _)| at)
         .ok_or("program.rs: missing runtime prefix or standalone user function marker")?;
-    let (canonical_rust, canonical_nodes) = source::render(program, input, ARTIFACT_LIMIT)?;
-    compare("source -> program.nodes", &canonical_nodes, nodes)?;
-    compare(
-        "source -> program.rs user functions",
-        &canonical_rust,
-        &rust[user_start..],
-    )
+    let user = &rust[user_start..];
+    match check(program, input, ARTIFACT_LIMIT, user, nodes) {
+        Ok(()) => Ok(()),
+        Err(BindingFault::Nodes(expected)) => compare("source -> program.nodes", &expected, nodes),
+        Err(BindingFault::Rust(expected)) => compare("source -> program.rs user functions", &expected, user),
+        Err(BindingFault::Render(e)) => Err(match e {
+            RenderFault::Empty => "empty program".into(),
+            RenderFault::ArtifactLimit => "canonical output exceeds artifact size limit".into(),
+            RenderFault::RustLimit => "canonical Rust exceeds artifact size limit".into(),
+            RenderFault::Text(pos) => format!("source byte {pos}: invalid text range"),
+            RenderFault::Frame(pos, kind) => {
+                let name = match kind {
+                    source::Kind::Else(_) => "if",
+                    source::Kind::Break(_) => "loop",
+                    _ => "control",
+                };
+                format!("source byte {pos}: missing {name} frame")
+            },
+        }),
+    }
 }
 
 // verus-boundary 8195dbefac6e6c1641d4a87f1160f4edf3d37cfd77fee2395a987c952e0173d2 从原始 S 解析并以 mode=3 独立重放。按重放所存的字节核对整个 program.rs（含运行时前缀）和 program.nodes。分段闭合结果和错误由重放返回。

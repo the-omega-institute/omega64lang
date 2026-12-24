@@ -106,6 +106,76 @@ fn positions_and_argument_wiring_follow_original_bytes() {
 }
 
 #[test]
+fn binding_preserves_inner_loop_exits_and_reports_the_first_node_before_rust() {
+    let input = b"fn choose x y | : loop loop x if break break else y return 8 return end end y return 9 drop end 0 ;\n\
+                  fn main | : 4 7 choose ;\n";
+    let program = source::parse(input).unwrap();
+    let rust = "// runtime\n\
+                // o64 user functions\n\
+                fn f0(h:&mut H){\n\
+                let mut r=[0u64;2];\n\
+                r[1]=h.take();\n\
+                r[0]=h.take();\n\
+                loop{h.tick();\n\
+                loop{h.tick();\n\
+                h.p(r[0]);\n\
+                if h.take()!=0{\n\
+                break;\n\
+                }else{\n\
+                h.p(r[1]);\n\
+                return;\n\
+                }\n\
+                }\n\
+                h.p(r[1]);\n\
+                return;\n\
+                }\n\
+                }\n\
+                fn f1(h:&mut H){\n\
+                let mut r=[0u64;0];\n\
+                h.p(4);\n\
+                h.p(7);\n\
+                f0(h);\n\
+                }\n\
+                fn main(){run(f1);}\n";
+    let nodes = "0 fn 0 2 2\n18 loop\n23 loop\n28 get 0\n30 if\n33 break\n39 break\n\
+                 45 else\n50 get 1\n52 return\n59 push 8\n61 return\n68 end\n72 end\n\
+                 76 get 1\n78 return\n85 push 9\n87 op 22\n92 end\n96 push 0\n98 ;\n\
+                 100 fn 1 0 0\n112 push 4\n114 push 7\n116 call 0\n123 ;\n";
+    let bind = |rust: &str, nodes: &str| {
+        super::check_binding(&program, input, rust.as_bytes(), nodes.as_bytes())
+    };
+    bind(rust, nodes).unwrap();
+
+    let swapped = rust.replace(
+        "r[1]=h.take();\nr[0]=h.take();",
+        "r[0]=h.take();\nr[1]=h.take();",
+    );
+    assert_eq!(
+        bind(&swapped, nodes).unwrap_err(),
+        "source -> program.rs user functions: line 4, byte 61: expected 0x31, got 0x30"
+    );
+
+    let changed = rust.replace("break;", "return;");
+    assert_eq!(
+        bind(&changed, nodes).unwrap_err(),
+        "source -> program.rs user functions: line 10, byte 146: expected 0x62, got 0x72"
+    );
+    let missing = nodes.replace("39 break\n", "").replace("61 return\n", "");
+    assert_eq!(
+        bind(&changed, &missing).unwrap_err(),
+        "source -> program.nodes: line 7, byte 51: expected 0x33, got 0x34"
+    );
+}
+
+#[test]
+fn render_rejects_truncated_text_payload() {
+    let input = b"fn main | : @AB@ ;";
+    let program = source::parse(input).unwrap();
+    source::render(&program, input, 4096).unwrap();
+    assert!(source::render(&program, b"fn main | : @A", 4096).is_err());
+}
+
+#[test]
 fn rejects_bad_control_and_slot_wiring() {
     for invalid in [
         "fn main | : 1 2 if end ;",
