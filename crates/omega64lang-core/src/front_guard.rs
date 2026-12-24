@@ -36974,13 +36974,23 @@ pub open spec fn zero_body(a:u64,b:u64) -> int {
     else {1235}
 }
 
+// Each unreduced prefix p has p >> 1 < b and at most 63 bits.
+// A wide 111 call costs 61 + 338 + 72 per group of eight bits.
+// The existing credit already pays 20 of those ticks per pair.
+pub open spec fn last_width_limit(b:u64,n:int) -> int {
+    if b <= 16384 {222*n} else if b <= 4194304 {523*n}
+    else if b <= 1073741824 {595*n} else if b <= 274877906944 {667*n}
+    else if b <= 70368744177664 {739*n} else if b <= 18014398509481984 {811*n}
+    else {883*n}
+}
+
 // Credit pays 20 per call and 40 per shift. Stop at the first hit
 // among the proper prefixes, even if the original chain is longer.
 pub open spec fn single_cost(a:u64,b:u64,slot:u64) -> int
     decreases b,
 {
     if b == 0 {0} else {
-        let base = if slot == 12 {zero_body(a,b)} else if b <= 16384 {242int} else {975int};
+        let base = if slot == 12 {zero_body(a,b)} else {20+last_width_limit(b,1)};
         base-20 + if scan_target(a,b,0,1,slot) {0int} else {single_cost(b,(a%b) as u64,slot)}
     }
 }
@@ -36991,7 +37001,7 @@ proof fn single_cost_limit(a:u64,b:u64,slot:u64)
         let m = crate::native_k5::divisions(a,b);
         &&& 0 <= single_cost(a,b,slot)
         &&& slot == 12 ==> single_cost(a,b,slot) <= if b <= 16384 {225*m} else {1215*m}
-        &&& slot == 15 ==> single_cost(a,b,slot) <= if b <= 16384 {222*m} else {955*m}
+        &&& slot == 15 ==> single_cost(a,b,slot) <= last_width_limit(b,m as int)
     }),
     decreases b,
 {
@@ -37025,7 +37035,7 @@ proof fn mixed_cost_limit(a:u64,b:u64)
     ensures ({
         let m = crate::native_k5::divisions(a,b);
         &&& m >= 0 && 0 <= mixed_cost(a,b)
-        &&& mixed_cost(a,b) <= if b <= 16384 {222*m} else {955*m}
+        &&& mixed_cost(a,b) <= last_width_limit(b,m as int)
     }),
     decreases b,
 {
@@ -37185,7 +37195,7 @@ pub open spec fn clock_111_bound(x:u64,y:u64,m:u64) -> int {
     // After the first pair, every divisor is smaller than the previous one.
     445+52*m+30+61+1020
         +24+trial_start_cost(x,y,m)+122*m+16+42*m
-        +(if y <= 16384 {222*m} else {955*m})+20*128
+        +last_width_limit(y,m as int)+20*128
 }
 
 /// Select by the original pair and the proved division count. Even when
@@ -37196,11 +37206,15 @@ pub open spec fn clock_row_covered(x:u64,y:u64,m:u64) -> bool {
     ||| clock_group_bound(x,y,m) <= CLOCK_COVERED_FUEL
     ||| first_sweep_full(x,y,m) || first_sweep_needs_101(x,y,m)
     ||| first_sweep_needs_111(x,y,m)
-        && (m <= 16 || clock_single_bound(x,y,m,15) <= CLOCK_COVERED_FUEL)
+        && (m <= 17 || y <= 274877906944 || y <= 70368744177664 && m <= 20
+            || y <= 18014398509481984 && m <= 19
+            || clock_single_bound(x,y,m,15) <= CLOCK_COVERED_FUEL)
     ||| first_sweep_needs_100(x,y,m)
         && (m <= 13 || clock_single_bound(x,y,m,12) <= CLOCK_COVERED_FUEL)
     ||| first_sweep_needs_both(x,y,m)
-        && (m <= 15 || clock_mixed_bound(x,y,m) <= CLOCK_COVERED_FUEL)
+        && (m <= 16 || y <= 1073741824 || y <= 274877906944 && m <= 20
+            || y <= 70368744177664 && m <= 18 || y <= 18014398509481984 && m <= 17
+            || clock_mixed_bound(x,y,m) <= CLOCK_COVERED_FUEL)
 }
 
 #[verifier::spinoff_prover]
@@ -50488,7 +50502,7 @@ impl LastCall {
         ensures ({
             let l = self.tail.at[0].active.slots;
             &&& self.tail.at[0].active.vm.fuel <= self.returned.active.vm.fuel
-                + if l[0].value < 32768 {181int} else {914int}
+                + if l[0].value < 32768 {181int} else {338int+72*sparse_groups(l[0].value)}
             &&& self.returned.active.vm.stack.last().value ==
                 if last_tail(l[0].value,l[1].value) {32768u64} else {0u64}
         }),
@@ -50551,6 +50565,8 @@ impl LastCall {
             &&& j > 0 ==> (l[0].value >> (j as u64)) >> 1 >= l[1].value
             &&& self.code.at[0].active.vm.fuel <= self.exit().active.vm.fuel
                 +38+40*j+(if l[0].value < 65536 || l[1].value <= 16384 {181int} else {914int})
+            &&& self.code.at[0].active.vm.fuel <= self.exit().active.vm.fuel
+                +38+40*j+last_width_limit(l[1].value,1)-41
             &&& self.exit().active.vm.stack.last().value ==
                 if scan_target(l[0].value,l[1].value,0,1,15) {32768u64} else {0u64}
         }),
@@ -50599,6 +50615,13 @@ impl LastCall {
             assert(self.returned.callers.last() == z[48].active);
         }
         let p = e.slots[0].value;
+        assert(p < 9223372036854775808 &&
+            (b <= 4194304 ==> p < 8388608) &&
+            (b <= 1073741824 ==> p < 2147483648) &&
+            (b <= 274877906944 ==> p < 549755813888) &&
+            (b <= 70368744177664 ==> p < 140737488355328) &&
+            (b <= 18014398509481984 ==> p < 36028797018963968)) by(bit_vector)
+            requires p >> 1 < b,a >> 2 < b ==> p == a >> 1;
         assert(a < 65536 || b <= 16384 ==> p < 32768) by(bit_vector)
             requires p >> 1 < b,a >> 2 < b ==> p == a >> 1;
         self.tail_result(fs,hard,id,t);
@@ -51782,6 +51805,8 @@ impl HardLast {
             &&& j > 0 ==> (l[1].value >> (j as u64)) >> 1 >= l[2].value
             &&& r.entered.active.vm.fuel <= r.exit.active.vm.fuel
                 +40*j+(if l[1].value < 65536 || l[2].value <= 16384 {242int} else {975int})
+            &&& r.entered.active.vm.fuel <= r.exit.active.vm.fuel
+                +40*j+20+last_width_limit(l[2].value,1)
             &&& r.exit.active.vm.stack.last().value == if scan_target(l[1].value,l[2].value,0,1,15)
                 {65280u64} else {32512u64}
         }),
@@ -51832,6 +51857,9 @@ impl HardLast {
             r.entered.active.vm.fuel <= r.exit.active.vm.fuel
                 +(if r.entered.active.slots[1].value < 65536 || r.entered.active.slots[2].value <= 16384
                     {242int} else {975int})
+                +40*(if ha > hb {ha-hb-1} else {0int}),
+            r.entered.active.vm.fuel <= r.exit.active.vm.fuel
+                +20+last_width_limit(r.entered.active.slots[2].value,1)
                 +40*(if ha > hb {ha-hb-1} else {0int}),
     {
         r.advance(fs,id,slots,hard);
@@ -52535,10 +52563,11 @@ spec fn sparse_clears(e:u64,n:nat) -> u64
 
 // Each group of eight consecutive columns contains at most one endpoint.
 #[verifier::spinoff_prover]
-proof fn sparse_clear_groups(edges:u64,e:u64,n:nat)
-    requires n <= 8, e & edges == e,
+proof fn sparse_clear_groups(edges:u64,e:u64,n:nat,stop:u64)
+    requires 8*n <= stop <= 64, e & edges == e,
+        stop < 64 ==> edges >> stop == 0,
         ({
-            let floor = (8*(8-n)) as u64;
+            let floor = (stop-8*n) as u64;
             if n == 0 {e == 0} else {e & (u64::MAX << floor) == e}
         }),
         edges & (edges << 1) == 0, edges & (edges << 2) == 0,
@@ -52549,7 +52578,7 @@ proof fn sparse_clear_groups(edges:u64,e:u64,n:nat)
     decreases n,
 {
     if n > 0 {
-        let floor = (8*(8-n)) as u64;
+        let floor = (stop-8*n) as u64;
         let next = e & e.wrapping_sub(1);
         let low = (e >> floor) as u8;
         assert(floor <= 56);
@@ -52574,14 +52603,28 @@ proof fn sparse_clear_groups(edges:u64,e:u64,n:nat)
             requires floor <= 56, ceiling == floor+8, e & edges == e,
                 e & (u64::MAX << floor) == e, low == (e >> floor) as u8,
                 low & low.wrapping_sub(1) == 0, next == e & e.wrapping_sub(1);
-        assert(ceiling == (8*(8-((n-1) as nat))) as u64);
-        sparse_clear_groups(edges,next,(n-1) as nat);
+        assert(ceiling == (stop-8*((n-1) as nat)) as u64);
+        if n == 1 && stop < 64 {
+            assert(next == 0) by(bit_vector)
+                requires stop < 64, next & (u64::MAX << stop) == next,
+                    next & edges == next, edges >> stop == 0;
+        }
+        sparse_clear_groups(edges,next,(n-1) as nat,stop);
     }
+}
+
+// The first possible endpoint is bit seven. Group [7,15), [15,23),
+// ... up to the highest reachable bit. The full u64 case uses [0,64).
+pub(super) open spec fn sparse_groups(p:u64) -> nat {
+    if p < 128 {0} else if p < 32768 {1} else if p < 8388608 {2}
+    else if p < 2147483648 {3} else if p < 549755813888 {4}
+    else if p < 140737488355328 {5} else if p < 36028797018963968 {6}
+    else if p < 9223372036854775808 {7} else {8}
 }
 
 #[verifier::spinoff_prover]
 proof fn sparse_clear_near_edges(p:u64)
-    ensures sparse_clears(near_edges(p,7),8) == 0,
+    ensures sparse_clears(near_edges(p,7),sparse_groups(p)) == 0,
 {
     let e = run_edges(p);
     reveal_with_fuel(near_edges,8);
@@ -52590,7 +52633,22 @@ proof fn sparse_clear_near_edges(p:u64)
         e & (e << 1) == 0 && e & (e << 2) == 0 && e & (e << 3) == 0 &&
         e & (e << 4) == 0 && e & (e << 5) == 0 && e & (e << 6) == 0 &&
         e & (e << 7) == 0) by(bit_vector) requires e == run_edges(p);
-    sparse_clear_groups(e,e,8);
+    let n = sparse_groups(p);
+    if n == 8 {
+        sparse_clear_groups(e,e,n,64);
+    } else {
+        let stop = (8*n+7) as u64;
+        assert(e & (u64::MAX << 7) == e && e & p == e) by(bit_vector)
+            requires e == run_edges(p);
+        assert(p >> stop == 0) by(bit_vector)
+            requires stop == 7 && p < 128 || stop == 15 && p < 32768
+                || stop == 23 && p < 8388608 || stop == 31 && p < 2147483648
+                || stop == 39 && p < 549755813888 || stop == 47 && p < 140737488355328
+                || stop == 55 && p < 36028797018963968 || stop == 63 && p < 9223372036854775808;
+        assert(e >> stop == 0 && (stop == 7 ==> e == 0)) by(bit_vector)
+            requires p >> stop == 0, e & p == e, e & (u64::MAX << 7) == e;
+        sparse_clear_groups(e,e,n,stop);
+    }
 }
 
 // Keep the start bits only through the highest endpoint. No bit
@@ -52930,7 +52988,7 @@ impl SparseLast {
             &&& end.active.vm.stack.last().value ==
                 if sparse_scan(l[1].value,l[2].value,sparse_starts(l[0].value)) {32768u64} else {0u64}
             &&& l[2].value == near_edges(l[0].value,7) ==>
-                c.at[167].active.vm.fuel <= end.active.vm.fuel + 633
+                c.at[167].active.vm.fuel <= end.active.vm.fuel + 57+72*sparse_groups(l[0].value)
         }),
     {
         reveal(SparseLast::steps);
@@ -52966,7 +53024,7 @@ impl SparseLast {
         if l[2].value == near_edges(l[0].value,7) {
             sparse_clear_near_edges(l[0].value);
         }
-        self.scan(c,fs,id,end,0,8);
+        self.scan(c,fs,id,end,0,sparse_groups(l[0].value));
     }
 }
 
@@ -53010,7 +53068,8 @@ impl SumPart {
                 &&& l[3].value == l[0].value ^ u64::MAX
                 &&& !near_found(l[0].value,l[1].value,6)
             }),
-        ensures self.at[153].active.vm.fuel <= end.active.vm.fuel + 652,
+        ensures self.at[153].active.vm.fuel <= end.active.vm.fuel
+            + 76 + 72*sparse_groups(self.at[153].active.slots[0].value),
         ({
             let l = self.at[153].active.slots;
             end.active.vm.stack.last().value ==
@@ -53064,7 +53123,8 @@ impl SumPart {
                 &&& l[3].value == l[0].value ^ u64::MAX
                 &&& !near_found(l[0].value,l[1].value,(d-1) as u64)
             }),
-        ensures self.at[near_pc(d)].active.vm.fuel <= end.active.vm.fuel + 652 + 41*(7-d),
+        ensures self.at[near_pc(d)].active.vm.fuel <= end.active.vm.fuel
+            + 76 + 72*sparse_groups(self.at[near_pc(d)].active.slots[0].value) + 41*(7-d),
         ({
             let l = self.at[near_pc(d)].active.slots;
             end.active.vm.stack.last().value ==
@@ -53093,7 +53153,8 @@ impl SumPart {
         requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
             self.steps(fs,id,9,15),self.near_steps(scan,fs,id,1,end),
             self.at[9].active.vm.frame.pc == 9,self.at[9].active.slots.len() == 10,
-        ensures self.at[9].active.vm.fuel <= end.active.vm.fuel + 907,
+        ensures self.at[9].active.vm.fuel <= end.active.vm.fuel
+            + 331 + 72*sparse_groups(self.at[9].active.slots[0].value),
         ({
             let l = self.at[9].active.slots;
             end.active.vm.stack.last().value ==

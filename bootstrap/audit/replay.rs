@@ -3112,6 +3112,100 @@ mod call_regressions {
         else {1235}
     }
 
+    fn hard_last_base(b:u64) -> usize {
+        if b<=16384 { return 242; }
+        // At the tail, p >> 1 < b, and the initial shift has already
+        // removed the 64th bit. Each sparse endpoint takes eight bits.
+        let width=(u64::BITS-(b-1).leading_zeros()+1).min(63);
+        399+72*(width as usize/8)
+    }
+
+    #[test]
+    fn final_scan_last_prices_the_reached_sparse_endpoints() {
+        let fs=source::parse(COMPILER.as_bytes()).unwrap();
+        let hard=front_id(&fs,"fn clock_hard ");
+        let last=front_id(&fs,"fn clock_last ");
+        let tail=front_id(&fs,"fn clock_111 ");
+        let packed=front_id(&fs,"fn clock_111_small ");
+        let check=|a:u64,b:u64,p:u64,restored:bool,hit:bool,body:usize,packed_visits:usize| {
+            assert!(p>>1<b,"{a}/{b}: unreduced tail {p}");
+            let width=u64::BITS-p.leading_zeros();
+            let groups=(width/8) as usize;
+            let expected=if hit {0xff00} else {0x7f00};
+            assert_eq!(scalar_last_slot(a,b),expected,"{a}/{b}");
+            let old_base=if a<65536 || b<=16384 {242} else {975};
+            let shift_fee=40*usize::from(restored);
+            assert!(body<=old_base+shift_fee);
+            assert!(body<=hard_last_base(b)+shift_fee,"{a}/{b}: {body}");
+            if p>=32768 {
+                assert!(body<=399+72*groups+shift_fee,"{a}/{b}: {body}");
+            }
+            // Stop before the callee consumes its arguments to read the
+            // prefix passed by each of the two real clock_last call sites.
+            let (entry_budget,call_pc)=if restored {(94,48)} else {(40,12)};
+            for budget in [body,body-1,entry_budget] {
+                let mut vm=interpreter(&fs,budget);
+                let mut slots=[Word::default();64];
+                slots[..3].copy_from_slice(&[literal(0x7f00),literal(a),literal(b)]);
+                let mut stack=vec![literal(42)];
+                let result=vm.function(hard,&mut slots,ReplayFrame{pc:0,depth:2,base:1},&mut stack);
+                assert_eq!(vm.stats.ticks,budget,"{a}/{b}");
+                if budget==body {
+                    result.unwrap_or_else(|err| panic!("{a}/{b} at {body}: {err}"));
+                    let visits=|id:usize,pc:usize| vm.stats.loop_visits
+                        .get(&fs[id].code[pc].pos).copied().unwrap_or(0);
+                    assert_eq!(visits(last,19),2*usize::from(restored),"{a}/{b}");
+                    assert_eq!(visits(packed,48),packed_visits,"{a}/{b}");
+                    // The successful last group returns from inside the
+                    // loop. A miss pays for one final empty-edges check.
+                    let sparse=if p<32768 {0} else {groups+usize::from(!hit)};
+                    assert_eq!(visits(tail,193),sparse,"{a}/{b}, p={p:#x}");
+                    assert_eq!((stack.len(),stack[0],stack[1].value),(2,literal(42),expected));
+                } else if budget==entry_budget {
+                    let pos=fs[last].code[call_pc].pos;
+                    assert_eq!(result.unwrap_err(),format!(
+                        "fn {last}, source byte {pos}: tick limit exceeded while entering function"));
+                    assert_eq!((stack.len(),stack[0],stack[2].value,stack[3].value),
+                        (4,literal(42),p,b),"{a}/{b}");
+                } else {
+                    assert!(result.unwrap_err().contains("tick limit exceeded"),"{a}/{b}");
+                    assert_eq!(stack[0],literal(42));
+                }
+            }
+        };
+
+        check(65534,16384,32767,false,false,227,5);
+        check(65534,16385,32767,false,false,227,5);
+        for width in [16,23,24,31,32,39,40,47,48,55,56,62,63] {
+            let groups=width/8;
+            // Ones eight bits apart saturate floor(width / 8).
+            let p=(0x8080_8080_8080_8080u64>>(64-8*groups))<<(width%8);
+            let top=1u64<<(width-1);
+            check(2*p,top,p,false,false,384+72*groups,0);
+            check(2*p,top|(top>>7),p,false,true,374+72*groups,0);
+        }
+        let p=0x8080_8080;
+        check(4*p,1<<31,p,true,false,438+72*4,0);
+        check(4*p,(1<<30)|(1<<23),p,true,true,428+72*4,0);
+
+        // The divisor class changes only after each inclusive cutoff.
+        for (cutoff,at,next) in [(1<<14,242,543),(1<<22,543,615),
+            (1<<30,615,687),(1<<38,687,759),(1<<46,759,831),(1<<54,831,903)] {
+            for (b,base) in [(cutoff-1,at),(cutoff,at),(cutoff+1,next)] {
+                let a=2*cutoff;
+                let (mask,body,_)=measure_hard_slot(&fs,hard,0x7f00,a,b);
+                assert_eq!(mask,scalar_last_slot(a,b),"{a}/{b}");
+                assert_eq!(hard_last_base(b),base,"{a}/{b}");
+                assert!(body<=base,"{a}/{b}: {body} > {base}");
+            }
+        }
+        for b in [1<<63,(1<<63)+1,u64::MAX] {
+            let (mask,body,_)=measure_hard_slot(&fs,hard,0x7f00,u64::MAX,b);
+            assert_eq!(mask,scalar_last_slot(u64::MAX,b),"b={b}");
+            assert!(body<=903 && hard_last_base(b)==903,"b={b}: {body}");
+        }
+    }
+
     // Original Euclidean pairs reached before the missing column is found.
     fn single_prefix_cost(mut a:u64,mut b:u64,mask:u64) -> (usize,usize,bool) {
         let missing=65280^mask;
@@ -3119,7 +3213,7 @@ mod call_regressions {
         while b!=0 {
             calls+=1;
             cost+=match mask {
-                32512 => if b<=16384 {222} else {955},
+                32512 => hard_last_base(b)-20,
                 61184 => zero_body(a,b)-20,
                 _ => unreachable!(),
             };
@@ -3155,10 +3249,11 @@ mod call_regressions {
     // x, y, rounds, first-scan ticks, trial ticks (without arguments),
     // board ticks (including the three trial arguments), and the first
     // two proper-prefix results and body ticks.
-    const MIX_SCAN_CASES: [(u64,u64,u64,usize,usize,usize,[(u64,usize);2]);3] = [
+    const MIX_SCAN_CASES: [(u64,u64,u64,usize,usize,usize,[(u64,usize);2]);4] = [
         (5,17,4,500,951,2715,[(32512,261),(65280,111)]),
         (7,17,4,486,1037,2772,[(24320,194),(65280,278)]),
         (7516192768,18253611008,4,486,1044,2808,[(24320,201),(65280,278)]),
+        (5368709120,18253611008,4,500,1337,3101,[(32512,613),(65280,145)]),
     ];
 
     struct GroupClockCase {
@@ -3457,15 +3552,18 @@ mod call_regressions {
                     if count>=4 {
                         assert!(body<=group_body_limit(u,v),"{x}/{y} at {u}/{v}: {body}");
                     }
-                    if needs_111 || needs_100 {
+                    if (count>=4 && seed==32512) || needs_100 {
                         let shifts=(v.leading_zeros() as usize)
                             .saturating_sub(u.leading_zeros() as usize+1);
-                        let base=if needs_111 {
-                            if v<=16384 {242} else {975}
+                        let base=if seed==32512 {
+                            hard_last_base(v)
                         } else {
                             zero_body(u,v)
                         };
                         assert!(body<=base+40*shifts,"{x}/{y} at {u}/{v}: {body}");
+                        if seed==32512 && u<65536 {
+                            assert!(body<=242+40*shifts,"{x}/{y} at {u}/{v}: {body}");
+                        }
                     }
                     if needs_100 {
                         let loop_count=|pc:usize| sub.stats.loop_visits
@@ -4201,10 +4299,15 @@ mod call_regressions {
                 }
                 if mask==24320 {
                     assert!(n<22);
-                    let limit=6222+start+216*n+mixed_prefix_cost(x,y);
+                    let fees=mixed_prefix_cost(x,y);
+                    let limit=6222+start+216*n+fees;
                     assert!(used<=limit,"{x}/{y}: {used}");
-                    if n<=15 { assert!(limit<=covered); }
+                    if n<=16 || y<=1<<30 { assert!(limit<=covered); }
                     if n<=9 || y<=16384 { assert!(limit<=17100); }
+                    if (x,y)==(5368709120,18253611008) {
+                        let old_limit=6222+start+216*n+219+955;
+                        assert_eq!((fees,old_limit,limit,used),(886,8325,8037,3101));
+                    }
                 } else if mask==57088 {
                     let limit=5308+start+435*n;
                     assert!(used<=limit,"{x}/{y}: {used}");
@@ -4218,6 +4321,7 @@ mod call_regressions {
                     let limit=4156+start+216*n+fees;
                     assert!(limit<=old_limit,"{x}/{y}: {limit} > {old_limit}");
                     assert!(used<=limit,"{x}/{y}: {used}");
+                    if n<=17 || y<=1<<38 { assert!(limit<=covered); }
                     if n<=11 || y<=16384 { assert!(old_limit<=17100); }
                     match (x,y) {
                         (8586,16384) => {
@@ -4226,10 +4330,12 @@ mod call_regressions {
                         }
                         (2841,16385) => {
                             assert!(n>11 && y>16384 && old_limit>17100);
-                            assert_eq!((calls,fees,hit,old_limit,limit,used),(2,1177,true,18251,7968,3913));
+                            assert_eq!((calls,fees,hit,old_limit,limit,used),(2,745,true,18251,7536,3913));
                         }
                         (291529,2222356) => {
-                            assert_eq!((calls,fees,hit,old_limit,limit,used),(1,955,true,28792,9692,5189));
+                            assert_eq!((fees,limit),(523,9260),"width-priced 111 call");
+                            assert_eq!((calls,hit,old_limit,used),(1,true,28792,5189));
+                            assert_eq!(4156+start+216*n+955,9692);
                         }
                         _ => {}
                     }
