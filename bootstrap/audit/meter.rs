@@ -2702,6 +2702,8 @@ fn clock_entry_prices_layout_work_and_checks_its_counter() {
         ("views 0 get >x","views 1 get >x"),
         ("views 0 get >x","0 >op views 0 get >x"),
         ("views 0 get >x","0 >views views 0 get >x"),
+        ("op 7 eq if 4 return end","op 7 eq if 5 return end"),
+        ("x 8 eq if y >x end","x 8 eq if x >x end"),
     ] {
         let bad = COMPILER.replacen(from,change,1);
         assert_eq!(super::check_compiler_entry(bad.as_bytes()).unwrap_err(),

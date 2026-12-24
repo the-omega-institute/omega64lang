@@ -227,6 +227,246 @@ pub const PATH_LIMIT: usize = 128;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+// Only the op and the two just-loaded words are visible to this suffix.
+// x is the one mutable local. Child calls use the regular scalar semantics.
+spec fn class_result(fs:Seq<Function>,id:usize,pc:usize,op:u64,x:u64,y:u64,
+    stack:Seq<u64>,out:u64,steps:nat) -> bool
+    decreases steps,
+{
+    let f = fs[id as int];
+    let ins = f.code@[pc as int];
+    let n = stack.len();
+    let next = (pc+1) as usize;
+    let rest = (steps-1) as nat;
+    &&& steps > 0 && id < fs.len()
+    &&& pc < f.code@.len() && pc < usize::MAX
+    &&& ins.depth == n && n <= VALUE_LIMIT
+    &&& match ins.kind {
+        Kind::Return | Kind::Finish => n == 1 && stack[0] == out,
+        Kind::If(dst) => {
+            let edge = crate::procedure::chosen(ins.kind, stack[0] != 0);
+            n == 1 && pc < dst < f.code@.len() && class_result(fs,id,
+                crate::control::selected_pc(pc,edge) as usize,op,x,y,seq![],out,rest)
+        },
+        Kind::End(None) => class_result(fs,id,next,op,x,y,stack,out,rest),
+        Kind::Local(Local::Push(v)) => class_result(fs,id,next,op,x,y,stack.push(v),out,rest),
+        Kind::Local(Local::Get(i)) => (i == 0 || i == 4 || i == 5)
+            && class_result(fs,id,next,op,x,y,stack.push(if i == 0 { op } else if i == 4 { x } else { y }),out,rest),
+        Kind::Local(Local::Set(4)) => n == 1 && class_result(fs,id,next,op,stack[0],y,seq![],out,rest),
+        Kind::Op(k) => n >= 2 && exists |v:u64|
+            #[trigger] crate::audit_rules::word_result(k,stack[n-2],stack[n-1],v)
+            && class_result(fs,id,next,op,x,y,stack.take(n-2).push(v),out,rest),
+        Kind::Call(child) => child < id && fs[child as int].args <= n && {
+            let keep = n - fs[child as int].args;
+            exists |v:u64| frame_result(fs,child,0,stack.skip(keep),seq![],v,rest)
+                && class_result(fs,id,next,op,x,y,#[trigger] stack.take(keep).push(v),out,rest)
+        },
+        _ => false,
+    }
+}
+}
+// The suffix has three live inputs, unlike an argument-only helper.
+// Execute just the selected branch. Calls still use the scalar evaluator.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_some() ==> class_result(fs@,id,pc,op,x,y,values(stack@,64),r.unwrap(),steps as nat),
+    decreases steps,
+))]
+fn class_walk(fs:&[Function],id:usize,pc:usize,op:u64,x:u64,y:u64,
+    stack:Vec<Word>,steps:usize) -> Option<u64>
+{
+    if steps == 0 || id >= fs.len() || pc >= fs[id].code.len() { return None; }
+    let ins = fs[id].code[pc];
+    let n = stack.len();
+    if ins.depth != n || n > VALUE_LIMIT { return None; }
+    let mut work = stack;
+    let mut next = pc + 1;
+    let mut left = x;
+    let rest = steps - 1;
+    match ins.kind {
+        Kind::Finish | Kind::Return => {
+            if n != 1 || work[0].symbolic { return None; }
+            return Some(work[0].bits);
+        },
+        Kind::If(dst) => {
+            if n != 1 || dst <= pc || dst >= fs[id].code.len() { return None; }
+            let test = work.pop()?;
+            if test.symbolic { return None; }
+            if test.bits == 0 { next = dst; }
+        },
+        Kind::End(None) => {},
+        Kind::Local(Local::Push(v)) => work.push(known(v)),
+        Kind::Local(Local::Get(i)) => {
+            let v = match i { 0 => op, 4 => x, 5 => y, _ => return None };
+            work.push(known(v));
+        },
+        Kind::Local(Local::Set(4)) => {
+            if n != 1 { return None; }
+            let v = work.pop()?;
+            if v.symbolic { return None; }
+            left = v.bits;
+        },
+        Kind::Op(k) => {
+            let b = work.pop()?;
+            let a = work.pop()?;
+            work.push(binary(k,a,b)?);
+        },
+        Kind::Call(child) => {
+            if child >= id || fs[child].args > n { return None; }
+            let keep = n - fs[child].args;
+            let args = work.as_slice().split_at(keep).1;
+            let v = run(fs,child,0,args,Vec::new(),rest)?;
+            work.truncate(keep);
+            work.push(v);
+        },
+        _ => return None,
+    }
+    let out = class_walk(fs,id,next,op,left,y,work,rest)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let s = values(stack@,64);
+        let t = values(work@,64);
+        assert(class_result(fs@,id,next,op,left,y,t,out,rest as nat));
+        match ins.kind {
+            Kind::If(_) => {
+                assert(ext_equal(t,seq![]));
+                assert(next == crate::control::selected_pc(pc,crate::procedure::chosen(ins.kind,s[0] != 0)));
+            },
+            Kind::Local(Local::Push(v)) => assert(ext_equal(t,s.push(v))),
+            Kind::Local(Local::Get(i)) =>
+                assert(ext_equal(t,s.push(if i == 0 { op } else if i == 4 { x } else { y }))),
+            Kind::Local(Local::Set(4)) => assert(ext_equal(t,seq![])),
+            Kind::Op(k) => {
+                let v = work@.last().at(64);
+                assert(ext_equal(t,s.take(n-2).push(v)));
+                assert(crate::audit_rules::word_result(k,s[n-2],s[n-1],v));
+                assert(class_result(fs@,id,pc,op,x,y,s,out,steps as nat));
+            },
+            Kind::Call(child) => {
+                let keep = n - fs@[child as int].args;
+                let v = work@.last().at(64);
+                assert(ext_equal(t,s.take(keep).push(v)));
+                assert(ext_equal(values(stack@.skip(keep),64),s.skip(keep)));
+                assert(ext_equal(values(Seq::empty(),64),seq![]));
+                assert(frame_result(fs@,child,0,s.skip(keep),seq![],v,rest as nat));
+                assert(class_result(fs@,id,pc,op,x,y,s,out,steps as nat));
+            },
+            _ => {},
+        }
+    }
+    Some(out)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+#[verifier::opaque]
+spec fn class_case(fs:Seq<Function>,id:usize,pc:usize,op:u64,
+    x:Option<Layout>,y:Option<Layout>) -> bool {
+    match crate::layout_spec(op,x,y,None) {
+        Ok(v) => class_result(fs,id,pc,op,view_word(x),view_word(y),
+            seq![],view_word(Some(v)),PATH_LIMIT as nat),
+        Err(_) => true,
+    }
+}
+
+#[verifier::opaque]
+spec fn class_cases(fs:Seq<Function>,id:usize,pc:usize) -> bool {
+    forall |op:u64,x:Option<Layout>,y:Option<Layout>| 1 <= op <= 33 ==>
+        #[trigger] class_case(fs,id,pc,op,x,y)
+}
+
+proof fn class_valid(fs:Seq<Function>,id:usize,pc:usize,op:u64,
+    x:Option<Layout>,y:Option<Layout>,z:Option<Layout>,v:Layout)
+    requires class_cases(fs,id,pc),1 <= op <= 33,crate::layout_spec(op,x,y,z) == Ok(v),
+    ensures class_result(fs,id,pc,op,view_word(x),view_word(y),seq![],view_word(Some(v)),PATH_LIMIT as nat),
+{
+    reveal(class_cases);
+    assert(class_case(fs,id,pc,op,x,y));
+    reveal(class_case);
+    reveal(crate::layout_spec);
+    assert(crate::layout_spec(op,x,y,None) == Ok(v));
+}
+}
+
+// Use the same literal sentinel and layout numbering for both checks.
+#[cfg_attr(verus_keep_ghost, verus_spec(v =>
+    requires tag <= 8,
+    ensures view_word(v) == tag, forall |w:Option<Layout>| #[trigger] view_word(w) == tag ==> w == v,
+))]
+fn class_view(tag:u64) -> Option<crate::Layout> {
+    use crate::Layout::*;
+    match tag {
+        0 => Some(Word), 1 => Some(Matrix), 2 => Some(Board), 3 => Some(Cell),
+        4 => Some(Prime), 5 => Some(Bool), 6 => Some(Signed), 7 => Some(Slots), _ => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires a <= 8, b <= 8,
+    ensures ok ==> forall |x:Option<Layout>,y:Option<Layout>| view_word(x) == a && view_word(y) == b ==>
+        #[trigger] class_case(fs@,id,pc,op,x,y),
+))]
+fn check_class_case(fs:&[Function],id:usize,pc:usize,op:u64,a:u64,b:u64) -> bool {
+    let x = class_view(a);
+    let y = class_view(b);
+    if let Ok(want) = crate::layout(op,x,y,None) {
+        let Some(out) = class_walk(fs,id,pc,op,a,b,Vec::new(),PATH_LIMIT) else { return false; };
+        if !crate::business_input::check_view(out,want) { return false; }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(ext_equal(values(Seq::empty(),64),seq![])); }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(class_case);
+        assert(class_case(fs@,id,pc,op,x,y));
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> class_cases(fs@,id,pc),
+))]
+fn check_class_cases(fs:&[Function],id:usize,pc:usize) -> bool {
+    let mut n = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant n <= 2673,
+            forall |op:u64,x:Option<Layout>,y:Option<Layout>| 1 <= op <= 33
+                && 81*(op-1)+9*view_word(x)+view_word(y) < n ==>
+                    #[trigger] class_case(fs@,id,pc,op,x,y),
+        decreases 2673-n,
+    ))]
+    while n < 2673 {
+        let op = n / 81 + 1;
+        let a = n / 9 % 9;
+        let b = n % 9;
+        if !check_class_case(fs,id,pc,op,a,b) { return false; }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall |o:u64,x:Option<Layout>,y:Option<Layout>| 1 <= o <= 33
+                && 81*(o-1)+9*view_word(x)+view_word(y) <= n implies
+                #[trigger] class_case(fs@,id,pc,o,x,y) by {
+                if 81*(o-1)+9*view_word(x)+view_word(y) == n {
+                    assert(view_word(x) <= 8 && view_word(y) <= 8);
+                    assert(o == op && view_word(x) == a && view_word(y) == b);
+                }
+            }
+        }
+        n += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(class_cases);
+        assert forall |op:u64,x:Option<Layout>,y:Option<Layout>| 1 <= op <= 33 implies
+            #[trigger] class_case(fs@,id,pc,op,x,y) by {
+            assert(view_word(x) <= 8 && view_word(y) <= 8);
+            assert(81*(op-1)+9*view_word(x)+view_word(y) < 2673);
+        }
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 pub open spec fn slot_matches(
     fs: Seq<Function>, accepts: usize, op: u64, slot: u64, edge: bool, x: u64,
 ) -> bool {
@@ -22703,6 +22943,7 @@ spec fn pair_path(fs:Seq<Function>,layout:usize,exit:int) -> bool {
     let c = fs[layout as int].code@;
     &&& 0 <= exit && layout < fs.len() && fs[layout as int].slots >= 6
     &&& exists |p:int| exit <= p && #[trigger] pair_get_code(c,p)
+        && class_cases(fs,layout,(p+8) as usize)
         && forall |i:int| exit <= i < p ==> #[trigger] pair_work(fs,layout,exit,i)
 }
 }
@@ -22757,6 +22998,7 @@ fn check_pair_path(fs:&[Function],layout:usize,exit:usize) -> bool {
         || !matches!(c[i+4].kind,Kind::Op(14)) || !matches!(c[i+5].kind,L(Set(5))) {
         return false;
     }
+    if !check_class_cases(fs,layout,i+6) { return false; }
     #[cfg(verus_keep_ghost)]
     proof! {
         reveal(pair_path);
@@ -24815,11 +25057,7 @@ spec fn compatible_cases(fs:Seq<Function>,id:usize) -> bool {
         #[trigger] compatible_case(fs@,id,op,k,v),
 ))]
 fn check_compatible_case(fs:&[Function],id:usize,op:u64,k:u64,tag:u64) -> bool {
-    use crate::Layout::*;
-    let view = match tag {
-        0 => Some(Word), 1 => Some(Matrix), 2 => Some(Board), 3 => Some(Cell),
-        4 => Some(Prime), 5 => Some(Bool), 6 => Some(Signed), 7 => Some(Slots), _ => None,
-    };
+    let view = class_view(tag);
     let want = match k {
         0 => crate::layout(op,view,None,None),
         1 => crate::layout(op,None,view,None),
@@ -27633,6 +27871,149 @@ impl RowTrace {
 }
 
 impl RowTrace {
+    // The classification starts above the entire stack left by the two
+    // reads. The caller may have other words above its physical frame base.
+    spec fn class_at(self,fs:Seq<Function>,i:int,base:int,out:u64,steps:nat) -> bool {
+        let a = self.points[i].active;
+        let s = crate::control::values(a.vm.stack);
+        &&& 0 <= base <= s.len() && a.slots.len() >= 6
+        &&& class_result(fs,a.id,a.vm.frame.pc,a.slots[0].value,a.slots[4].value,
+            a.slots[5].value,s.skip(base),out,steps)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn class_run_next(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
+        i:int,base:int,out:u64,steps:nat)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs), 0 <= i < self.ready.len(),
+            self.class_at(fs,i,base,out,steps),
+            ({ let k = self.points[i].active.kind(fs); !matches!(k,Kind::Call(_) | Kind::Return | Kind::Finish) }),
+        ensures self.class_at(fs,i+1,base,out,(steps-1) as nat),
+            self.points[i+1].callers == self.points[i].callers,
+    {
+        let q = self.points;
+        let a = q[i].active;
+        let b = q[i+1].active;
+        let op = a.slots[0].value;
+        let x = a.slots[4].value;
+        let y = a.slots[5].value;
+        let stack = crate::control::values(a.vm.stack).skip(base);
+        let after = crate::control::values(b.vm.stack);
+        let n = stack.len();
+        let next = (a.vm.frame.pc+1) as usize;
+        let rest = (steps-1) as nat;
+        assert(self.edge(fs,bytes,i));
+        assert(q[i].moved(fs,bytes,q[i+1],self.ready[i]));
+        assert(class_result(fs,a.id,a.vm.frame.pc,op,x,y,stack,out,steps));
+        match a.kind(fs) {
+            Kind::If(_) | Kind::Local(Local::Set(4)) => {
+                assert(stack[0] == a.vm.stack.last().value);
+                assert(b.vm.stack == a.vm.stack.drop_last());
+                assert(ext_equal(after.skip(base),Seq::<u64>::empty()));
+            },
+            Kind::Local(Local::Push(v)) => {
+                assert(ext_equal(after.skip(base),stack.push(v)));
+            },
+            Kind::Local(Local::Get(j)) => {
+                assert(j == 0 || j == 4 || j == 5);
+                assert(ext_equal(after.skip(base),stack.push(a.slots[j as int].value)));
+            },
+            Kind::Op(k) => {
+                let v = choose |v:u64| #[trigger]
+                    crate::audit_rules::word_result(k,stack[n-2],stack[n-1],v)
+                    && class_result(fs,a.id,next,op,x,y,stack.take(n-2).push(v),out,rest);
+                assert(k <= 11);
+                reveal(RowTrace::parse_line_numbers);
+                assert(self.column_add(fs,a.id,i));
+                reveal(blank_op);
+                crate::audit_rules::numeric_row(k);
+                blank_prefix(k,a.vm,b.vm);
+                assert(stack[n-2] == a.vm.stack[a.vm.stack.len()-2].value);
+                assert(stack[n-1] == a.vm.stack.last().value);
+                assert(crate::audit_rules::word_result(k,stack[n-2],stack[n-1],b.vm.stack.last().value));
+                assert(v == b.vm.stack.last().value);
+                assert(ext_equal(after.skip(base),stack.take(n-2).push(v)));
+            },
+            Kind::End(None) => {},
+            _ => { assert(false); },
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn class_run_suffix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
+        i:int,end:int,base:int,out:u64,steps:nat)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            0 <= i <= end < self.ready.len(), self.class_at(fs,i,base,out,steps),
+            self.points[i].callers == self.points[end].callers,
+            forall |j:int| i <= j <= end ==>
+                self.points[i].callers.len() <= (#[trigger] self.points[j]).callers.len(),
+            self.points[end].resume(fs,self.points[end+1]),
+        ensures self.points[end].active.vm.stack.len() > 0,
+            self.points[end].active.vm.stack.last().value == out,
+        decreases steps,
+    {
+        let q = self.points;
+        let a = q[i].active;
+        let s = crate::control::values(a.vm.stack);
+        let stack = s.skip(base);
+        let op = a.slots[0].value;
+        let x = a.slots[4].value;
+        let y = a.slots[5].value;
+        let next = (a.vm.frame.pc+1) as usize;
+        let rest = (steps-1) as nat;
+        assert(class_result(fs,a.id,a.vm.frame.pc,op,x,y,stack,out,steps));
+        assert(steps > 0);
+        if i == end {
+            assert(stack.len() == 1 && stack[0] == out);
+            assert(stack[0] == a.vm.stack.last().value);
+        } else if let Kind::Call(child) = a.kind(fs) {
+            self.raw_first(fs,bytes,t,i,end);
+            let j = self.raw_exit(i);
+            let args = fs[child as int].args;
+            let keep = stack.len()-args;
+            let v = choose |v:u64| frame_result(fs,child,0,stack.skip(keep),seq![],v,rest)
+                && class_result(fs,a.id,next,op,x,y,#[trigger] stack.take(keep).push(v),out,rest);
+            assert(ext_equal(stack.skip(keep),s.skip(s.len()-args)));
+            self.scalar_entry(fs,i,v,rest);
+            self.scalar_run(fs,bytes,t,i+1,j,v,rest);
+            let k = q[i+1].active.vm.frame.base as int;
+            let after = crate::control::values(q[j+1].active.vm.stack);
+            assert(ext_equal(crate::control::values(q[i+1].active.vm.stack).take(k),s.take(k)));
+            assert(after == s.take(k).push(v));
+            assert(ext_equal(after.skip(base),stack.take(keep).push(v)));
+            assert(self.class_at(fs,j+1,base,out,rest));
+            self.class_run_suffix(fs,bytes,t,j+1,end,base,out,rest);
+        } else {
+            assert(self.edge(fs,bytes,i));
+            assert(q[i].callers.len() <= q[i+1].callers.len());
+            assert(!q[i].resume(fs,q[i+1]));
+            self.class_run_next(fs,bytes,t,i,base,out,steps);
+            self.class_run_suffix(fs,bytes,t,i+1,end,base,out,rest);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn class_run(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,end:int,out:u64,steps:nat)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            0 <= i <= end < self.ready.len(),
+            self.points[i].callers == self.points[end].callers,
+            forall |j:int| i <= j <= end ==>
+                self.points[i].callers.len() <= (#[trigger] self.points[j]).callers.len(),
+            self.points[end].resume(fs,self.points[end+1]), ({
+                let a = self.points[i].active;
+                &&& a.slots.len() >= 6
+                &&& class_result(fs,a.id,a.vm.frame.pc,a.slots[0].value,
+                    a.slots[4].value,a.slots[5].value,seq![],out,steps)
+            }),
+        ensures self.points[end].active.vm.stack.len() > 0,
+            self.points[end].active.vm.stack.last().value == out,
+    {
+        let s = crate::control::values(self.points[i].active.vm.stack);
+        assert(ext_equal(s.skip(s.len() as int),Seq::<u64>::empty()));
+        self.class_run_suffix(fs,bytes,t,i,end,s.len() as int,out,steps);
+    }
+}
+
+impl RowTrace {
     #[verifier::opaque]
     spec fn pair_loaded(self,fs:Seq<Function>,layout:usize,start:int,end:int,
         x:Option<Layout>,y:Option<Layout>) -> bool {
@@ -27660,8 +28041,12 @@ impl RowTrace {
 
     #[verifier::spinoff_prover]
     proof fn pair_load(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,layout:usize,
-        start:int,end:int,x:Option<Layout>,y:Option<Layout>)
+        start:int,end:int,op:u64,x:Option<Layout>,y:Option<Layout>,z:Option<Layout>,v:Layout)
         requires self.parse_steps(fs,bytes,t),self.parse_line_numbers(fs),
+            1 <= op <= 33,self.points[start].active.slots[0].value == op,
+            crate::layout_spec(op,x,y,z) == Ok(v),
+            forall |j:int| start <= j <= end ==>
+                self.points[start].callers.len() <= (#[trigger] self.points[j]).callers.len(),
             0 <= start <= end < self.ready.len(),self.points[end].resume(fs,self.points[end+1]),
             self.points[start].callers == self.points[end].callers, ({
                 let a = self.points[start];
@@ -27674,15 +28059,19 @@ impl RowTrace {
                 &&& a.heaps.last().words()[tab]@[1] == view_word(y)
             }),
         ensures self.pair_loaded(fs,layout,start,end,x,y),
+            self.points[end].active.vm.stack.last().value == view_word(Some(v)),
     {
         reveal(RowTrace::pair_loaded);
         reveal(pair_path);
         let c = fs[layout as int].code@;
         let exit = self.points[start].active.vm.frame.pc as int;
         let p = choose |p:int| exit <= p && #[trigger] pair_get_code(c,p)
+            && class_cases(fs,layout,(p+8) as usize)
             && forall |i:int| exit <= i < p ==> #[trigger] pair_work(fs,layout,exit,i);
         let i = self.pair_prefix(fs,bytes,t,layout,exit,p,start,end);
         self.pair_get(fs,bytes,t,layout,p,i,end);
+        class_valid(fs,layout,(p+8) as usize,op,x,y,z,v);
+        self.class_run(fs,bytes,t,i+8,end,view_word(Some(v)),PATH_LIMIT as nat);
         assert(self.pair_loaded(fs,layout,start,end,x,y));
     }
 }
@@ -27723,8 +28112,11 @@ impl RowTrace {
 
     #[verifier::spinoff_prover]
     proof fn slot_cycle(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,start:int,op:u64,
-        x:Option<Layout>,y:Option<Layout>,z:Option<Layout>)
+        x:Option<Layout>,y:Option<Layout>,z:Option<Layout>,v:Layout)
         requires slot_allowed(op,0,x), slot_allowed(op,1,y), slot_allowed(op,2,z),
+            crate::layout_spec(op,x,y,z) == Ok(v),
+            forall |j:int| start <= j <= self.raw_exit(start-1) ==>
+                self.points[start].callers.len() <= (#[trigger] self.points[j]).callers.len(),
             self.parse_steps(fs,bytes,t),self.parse_line_numbers(fs),1 <= op <= 33, ({
             let q = self.points;
             let a = q[start];
@@ -27739,6 +28131,7 @@ impl RowTrace {
             &&& a.heaps.last().words()[tab]@ == seq![view_word(x),view_word(y),view_word(z)]
         }),
         ensures self.row_slot_cycle(fs,start,op,x,y,z),
+            self.points[self.raw_exit(start-1)].active.vm.stack.last().value == view_word(Some(v)),
     {
         reveal(RowTrace::row_slot_cycle);
         reveal(RowTrace::slot_visit);
@@ -27754,7 +28147,7 @@ impl RowTrace {
         let exit = self.slot_round(fs,bytes,t,layout,head,k,end,op,1,y);
         reveal(pair_path);
         assert(a.active.slots.len() == fs[layout as int].slots);
-        self.pair_load(fs,bytes,t,layout,exit,end,x,y);
+        self.pair_load(fs,bytes,t,layout,exit,end,op,x,y,z,v);
         assert(self.row_slot_cycle(fs,start,op,x,y,z));
     }
 }
@@ -27948,6 +28341,9 @@ impl RowTrace {
             self.points[finish].active.vm.frame.pc == 228,
         ensures self.row_layout_return(fs,call,finish),
             call < self.raw_exit(call) < finish,
+            self.points[finish].active.slots[19] == self.points[self.raw_exit(call)].active.vm.stack.last(),
+            forall |j:int| call < j <= self.raw_exit(call) ==>
+                self.points[call].callers.len() < (#[trigger] self.points[j]).callers.len(),
             self.points[self.raw_exit(call)].callers == self.points[call+1].callers,
             self.points[self.raw_exit(call)].resume(fs,self.points[self.raw_exit(call)+1]),
     {
@@ -28047,8 +28443,9 @@ impl RowTrace {
 
     #[verifier::spinoff_prover]
     proof fn layout_input(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,layout:usize,
-        v:ParseVisits,i:int,op:u64,path:Seq<RowPoint>,x:Option<Layout>,y:Option<Layout>,z:Option<Layout>)
+        v:ParseVisits,i:int,op:u64,path:Seq<RowPoint>,x:Option<Layout>,y:Option<Layout>,z:Option<Layout>,view:Layout)
         requires self.parse_steps(fs,bytes,t),parse_write_code(fs,id),valid_program(fs,PRIMITIVES@),
+            crate::layout_spec(op,x,y,z) == Ok(view),
             layout_site(fs,id,layout),self.parse_write_extent(fs,v),
             vm_prefix(fs,bytes,path), self.ordinary_parse_slice(fs,path,t), self.parse_line_numbers(fs),
             self.parse_write_entry(id,t,v.load+6,0),self.parse_write_entry(id,t,v.header,30),
@@ -28067,6 +28464,7 @@ impl RowTrace {
                 &&& a.slots[20] == self.points[v.header+8].active.slots[20]
             }),
         ensures self.row_layout_input(fs,id,v,op,self.points[v.finish].active.slots[4].value,x,y,z),
+            self.points[v.finish].active.slots[19].value == view_word(Some(view)),
     {
         reveal(RowTrace::row_layout_input);
         reveal(RowTrace::view_contents);
@@ -28086,7 +28484,7 @@ impl RowTrace {
         self.parse_write_live(fs,bytes,t,v.header,v.finish,30,24,6);
         self.saved_slot(fs,bytes,t,v.header,v.finish,d,6,j);
         assert(q[j+4].active.slots[1] == q[v.header+8].active.slots[20]);
-        self.slot_cycle(fs,bytes,t,j+4,op,x,y,z);
+        self.slot_cycle(fs,bytes,t,j+4,op,x,y,z,view);
     }
 }
 
@@ -42659,7 +43057,7 @@ impl RowTrace {
         let x = operand_view(nodes[k].refs,0,nodes[k].x,views,k).unwrap();
         let y = operand_view(nodes[k].refs,1,nodes[k].y,views,k).unwrap();
         let z = operand_view(nodes[k].refs,2,nodes[k].z,views,k).unwrap();
-        self.layout_input(fs,bytes,t,row,called_at(fs,row,204),rows[k],a.head(rows[k],3),nodes[k].op,v,x,y,z);
+        self.layout_input(fs,bytes,t,row,called_at(fs,row,204),rows[k],a.head(rows[k],3),nodes[k].op,v,x,y,z,views[k]);
         self.layout_store(fs,bytes,t,row,rows,c,s,nodes,obs,views,k);
         reveal(RowTrace::row_view_inputs);
         assert(self.row_view_inputs(fs,row,rows[k],nodes[k],views,k,c[11*k+10]));

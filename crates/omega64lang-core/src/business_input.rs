@@ -1475,7 +1475,7 @@ fn check_lines(s: &[u8], cells: &[u64]) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok == (tag == crate::front_guard::view_word(Some(v))),
 ))]
-fn check_view(tag: u64, v: crate::Layout) -> bool {
+pub(crate) fn check_view(tag: u64, v: crate::Layout) -> bool {
     tag == match v {
         crate::Layout::Word => 0,
         crate::Layout::Matrix => 1,
