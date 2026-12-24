@@ -36213,6 +36213,7 @@ impl ClockSelect {
                 &&& first_sweep_needs_111(x,y,m) ==> ticks <= 23776
                 &&& first_sweep_needs_100(x,y,m) ==> ticks <= clock_single_bound(x,y,m,12)
                 &&& first_sweep_needs_both(x,y,m) ==> ticks <= clock_mixed_bound(x,y,m)
+                &&& first_sweep_needs_both(x,y,m) ==> ticks <= CLOCK_COVERED_FUEL
                 &&& m >= 22 ==> ticks <= 17100
             }
             &&& slot_set(self.trial_mask(),slot) == chain_seen(x,y,slot)
@@ -36555,6 +36556,8 @@ impl ColumnCall {
             &&& first_sweep_needs_both(l[0].value,l[1].value,l[6].value)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel
                     + clock_mixed_bound(l[0].value,l[1].value,l[6].value)
+            &&& first_sweep_needs_both(l[0].value,l[1].value,l[6].value)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+CLOCK_COVERED_FUEL
             &&& 4 <= l[6].value < 22 && (l[6].value <= 9 || l[1].value <= 16384)
                 ==> clock_mixed_bound(l[0].value,l[1].value,l[6].value) <= 17100
             &&& e.words()[dst]@ == h.words()[dst]@ + text
@@ -36649,6 +36652,8 @@ impl ColumnCall {
             &&& 4 <= m < 19 && (m <= 9 || y <= 16384) ==> clock_single_bound(x,y,m,12) <= 17100
             &&& first_sweep_needs_both(x,y,m) && q.recorded(fs,trial,neg)
                 ==> caller.active.vm.fuel <= w.next.active.vm.fuel+clock_mixed_bound(x,y,m)
+            &&& first_sweep_needs_both(x,y,m) && q.recorded(fs,trial,neg)
+                ==> caller.active.vm.fuel <= w.next.active.vm.fuel+CLOCK_COVERED_FUEL
             &&& 4 <= m < 22 && (m <= 9 || y <= 16384) ==> clock_mixed_bound(x,y,m) <= 17100
             &&& (m >= 28 || q.recorded(fs,trial,neg)) ==> {
                 &&& board_flags(sel) == expected_clock_keys(x,y)
@@ -37251,9 +37256,9 @@ proof fn last_terminal(b:u64,hb:u64)
         requires hb < 64,b >> hb == 1;
 }
 
-// Sum the nonterminal base prices up to visit 19, less one shift
-// per successor. Visit 20 can only be terminal. The remaining shift
-// allowance at the first visit is 63, even on an inverted first pair.
+// Differences of this function sum the nonterminal prices, less
+// one shift per successor. Past index 19 keep the last rate. Only
+// price indices, never the actual visits, may be offset past 20.
 spec fn last_balance(i:int) -> int {
     if i < 8 { (8-i)*863+3*(791+719+647+575) }
     else if i < 11 { (11-i)*791+3*(719+647+575) }
@@ -37267,7 +37272,7 @@ spec fn shift_balance(i:int,ha:u64) -> int {
 }
 
 proof fn last_continue(i:int,b:u64,ha:u64,hb:u64)
-    requires 0 <= i < 20,b > 0,hb < 64,b >> hb == 1,
+    requires 0 <= i,b > 0,hb < 64,b >> hb == 1,
         i > 0 ==> hb < ha && ha+hb+5*(i-1) <= 140,
     ensures 20+last_width_limit(b,1)+last_balance(i+1) <= last_balance(i)+40,
 {
@@ -37305,6 +37310,50 @@ proof fn last_advance(i:int,a:u64,b:u64,ha:u64,hb:u64,hc:u64)
     if i > 0 {
         assert(a >= b) by(bit_vector) requires ha < 64,hb < ha,a >> ha == 1,b >> hb == 1;
         trial_presets::last_step(a,b,ha,hb,hc);
+    }
+}
+
+// A general call costs 248 instead of 903 in the first three
+// positions, but its shifts cost 58 instead of 40. Reserve 304 once
+// for the transition and debit 18 for each bit beyond strict descent.
+// 64-i-ha bounds those extra shifts since the possibly inverted start.
+spec fn mixed_balance(i:int,ha:u64) -> int {
+    126+40*shift_balance(i,ha)+last_balance(i)+304
+        + if i == 0 {0int} else {655*(if i < 3 {i} else {3int})-18*(64-i-ha)}
+}
+
+// When an early transition has already consumed several high bits,
+// the remaining pairs reach cheaper width classes sooner. Shift the
+// price schedule, keeping the real visit count and the terminal price.
+// The first transition costs 248+914-903 = 259 extra, leaving 45
+// for two shifts. Each offset saves 288, enough for 16 more shifts.
+spec fn last_offset(i:int,hb:u64) -> int {
+    let spent = 63-i-hb;
+    if i == 0 && 3 <= spent <= 18 {1int}
+    else if i <= 1 && spent >= 19 {4int}
+    else {0int}
+}
+
+spec fn last_budget(i:int,ha:u64,q:int) -> int {
+    126+40*shift_balance(i,ha)+last_balance(i+q)-last_balance(20+q)
+}
+
+proof fn mixed_prices(i:int,ha:u64,hb:u64)
+    requires 0 <= i <= 20, ha < 64,hb < 64,i > 0 ==> hb < ha,
+    ensures ({
+        let q = last_offset(i,hb);
+        let general = 248+58*(if ha > hb {ha-hb-1} else {0int});
+        let budget = mixed_balance(i,ha);
+        &&& general+914 <= budget
+        &&& i < 20 ==> general+mixed_balance(i+1,hb) <= budget
+        &&& i < 20 ==> general+219*(20-i)+29*(2*hb+1) <= budget
+        &&& i < 20 ==> general+914+last_budget(i+1,hb,q) <= budget
+        &&& q > 0 ==> 2*hb-1+5*(i+q) <= 125
+    }),
+{
+    if i < 2 {
+        let q = last_offset(i,hb);
+        assert(last_balance(i+1+q)-last_balance(20+q) == last_balance(i+1)-288*q);
     }
 }
 
@@ -37523,20 +37572,38 @@ pub open spec fn clock_111_bound(x:u64,y:u64,m:u64) -> int {
         +last_width_limit(y,m as int)+20*128
 }
 
+// The 19..21 preset already contains 100. Final trials can only
+// add 101 or 111 to it, so the mixed price closes the last case
+// in that entire range, independently of the original inputs.
+proof fn preset_outcomes(a:u64,b:u64,s:u64)
+    requires s == 24320 || s == 32512 || s == 57088,
+    ensures ({
+        let z = last_trials(a,b,s,false);
+        z.2 || z.0 == 24320 || z.0 == 32512 || z.0 == 57088
+    }),
+    decreases b,
+{
+    if b > 0 {
+        assert(s | 4096u64 == s && (s | 8192u64 == 32512 || s | 8192u64 == 65280)
+            && (s | 32768u64 == 57088 || s | 32768u64 == 65280)) by(bit_vector)
+            requires s == 24320 || s == 32512 || s == 57088;
+        assert(32512u64 | 32768u64 == 65280 && 65280u64 | 32768u64 == 65280) by(bit_vector);
+        let out = clock_final_bits(s,a,b,false);
+        if out != 65280 { preset_outcomes(b,(a%b) as u64,out); }
+    }
+}
+
 /// Select by the original pair and the proved division count. Even when
 /// the coarse width class does not fit, a completed first sweep or an
 /// early hit on the last missing slot can bound the second sweep.
 pub open spec fn clock_row_covered(x:u64,y:u64,m:u64) -> bool {
-    ||| m <= 9 || m >= 22 || y <= 16384 || y <= 1073741824 && m <= 14
+    ||| m <= 9 || m >= 19 || y <= 16384 || y <= 1073741824 && m <= 14
     ||| clock_group_bound(x,y,m) <= CLOCK_COVERED_FUEL
     ||| first_sweep_full(x,y,m) || first_sweep_needs_101(x,y,m)
     ||| first_sweep_needs_111(x,y,m)
     ||| first_sweep_needs_100(x,y,m)
         && (m <= 13 || clock_single_bound(x,y,m,12) <= CLOCK_COVERED_FUEL)
     ||| first_sweep_needs_both(x,y,m)
-        && (m <= 16 || y <= 1073741824 || y <= 274877906944 && m <= 20
-            || y <= 70368744177664 && m <= 19 || y <= 18014398509481984 && m <= 18
-            || clock_mixed_bound(x,y,m) <= CLOCK_COVERED_FUEL)
 }
 
 #[verifier::spinoff_prover]
@@ -37551,17 +37618,15 @@ proof fn clock_row_price(x:u64,y:u64,m:u64,before:usize,after:usize)
         first_sweep_needs_101(x,y,m) ==> before <= after+clock_101_bound(x,y,m),
         first_sweep_needs_111(x,y,m) ==> before <= after+23776,
         first_sweep_needs_100(x,y,m) ==> before <= after+clock_single_bound(x,y,m,12),
-        first_sweep_needs_both(x,y,m) ==> before <= after+clock_mixed_bound(x,y,m),
+        first_sweep_needs_both(x,y,m) ==> before <= after+CLOCK_COVERED_FUEL,
     ensures before <= after+CLOCK_COVERED_FUEL,
 {
+    if 19 <= m < 22 { preset_outcomes(x,y,24320); }
     if 4 <= m < 22 {
         if m <= 9 || y <= 16384 || y <= 1073741824 && m <= 14 {
             assert(clock_terminal_bound(x,y,m) <= CLOCK_COVERED_FUEL);
         } else if first_sweep_needs_100(x,y,m) {
             single_cost_limit(x,y,12);
-        } else if first_sweep_needs_both(x,y,m) {
-            if y == 0 {assert(crate::native_k5::divisions(x,y) == 0);}
-            mixed_cost_limit(x,y);
         }
     }
 }
@@ -38327,9 +38392,10 @@ impl FinalScan {
     #[verifier::spinoff_prover]
     proof fn last_bodies(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
         slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan,
-        i:int,ha:u64,hb:u64)
+        i:int,ha:u64,hb:u64,q:int)
         requires self.trial_path(fs,id,neg,used,slots,hard,prefix,select,scan),!self.returns,
             4 <= select.start().active.slots[11].value < 22,0 <= i < scan.rounds.len() <= 21,
+            0 <= q <= 4,i == 0 ==> q == 0,
             forall |j:int| 0 <= j < scan.rounds.len() ==>
                 #[trigger] scan.aligned(j,slots,hard,select.start().active.slots[11].value),
             ({
@@ -38337,9 +38403,9 @@ impl FinalScan {
                 &&& l[8].value == 32512 && ha < 64 && hb < 64
                 &&& l[0].value > 0 && l[0].value >> ha == 1 && l[1].value >> hb == 1
                 &&& !last_seen(l[0].value,l[1].value,15)
-                &&& last_history(i,l[0].value,ha,hb)
+                &&& last_history(i+q,l[0].value,ha,hb)
             }),
-        ensures scan.body_ticks(i) <= 126+40*shift_balance(i,ha)+last_balance(i),
+        ensures scan.body_ticks(i) <= last_budget(i,ha,q),
         decreases scan.rounds.len()-i,
     {
         reveal(FinalScan::trial_path);
@@ -38360,10 +38426,10 @@ impl FinalScan {
             assert(next[8].value == 32512);
             assert(next[0].value == b && next[1].value == a%b);
             let hc = eleven_high(next[1].value);
-            last_advance(i,a,b,ha,hb,hc);
+            last_advance(i+q,a,b,ha,hb,hc);
             if i > 0 { trial_presets::high_range(a,ha); }
-            last_continue(i,b,ha,hb);
-            self.last_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1,hb,hc);
+            last_continue(i+q,b,ha,hb);
+            self.last_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1,hb,hc,q);
         } else {
             assert(scan.body_ticks(i+1) == 0);
             last_terminal(b,hb);
@@ -38442,6 +38508,61 @@ impl FinalScan {
         }
     }
 
+    #[verifier::spinoff_prover]
+    proof fn mixed_bodies(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
+        slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan,
+        i:int,ha:u64,hb:u64)
+        requires self.trial_path(fs,id,neg,used,slots,hard,prefix,select,scan),!self.returns,
+            4 <= select.start().active.slots[11].value < 22,0 <= i < scan.rounds.len() <= 21,
+            forall |j:int| 0 <= j < scan.rounds.len() ==>
+                #[trigger] scan.aligned(j,slots,hard,select.start().active.slots[11].value),
+            ({
+                let l = scan.visits[i].head.active.slots;
+                &&& l[8].value == 24320 && ha < 64 && hb < 64
+                &&& l[0].value > 0 && l[0].value >> ha == 1 && l[1].value >> hb == 1
+                &&& !last_seen(l[0].value,l[1].value,15)
+                &&& last_history(i,l[0].value,ha,hb)
+            }),
+        ensures scan.body_ticks(i) <= mixed_balance(i,ha),
+        decreases scan.rounds.len()-i,
+    {
+        reveal(FinalScan::trial_path);
+        let m = select.start().active.slots[11].value;
+        let r = scan.rounds[i];
+        let l = scan.visits[i].head.active.slots;
+        let a = l[0].value;
+        let b = l[1].value;
+        assert(scan.aligned(i,slots,hard,m));
+        assert(r.steps(fs,id,slots,hard));
+        let t = choose |t:GeneralPrefix| #[trigger] t.steps(r,fs,hard,slots,neg);
+        t.medium_call(r,fs,id,slots,hard,neg,used,ha,hb);
+        mixed_prices(i,ha,hb);
+        if i+1 < scan.rounds.len() {
+            assert(scan.aligned(i+1,slots,hard,m));
+            let next = scan.visits[i+1].head.active.slots;
+            let v = next[8].value;
+            assert(v == r.exit.active.vm.stack.last().value && v != 65280);
+            assert(next[0].value == b && next[1].value == a%b < b);
+            if v == 57088 {
+                self.medium_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1,hb,v);
+                assert(scan.body_ticks(i+1) <= 219*(20-i)+29*(2*hb+1));
+            } else {
+                let hc = eleven_high(next[1].value);
+                last_advance(i,a,b,ha,hb,hc);
+                if v == 32512 {
+                    let q = last_offset(i,hb);
+                    if q > 0 { trial_presets::high_range(b,hb); }
+                    assert(last_history(i+1+q,b,hb,hc));
+                    self.last_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1,hb,hc,q);
+                } else {
+                    self.mixed_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,i+1,hb,hc);
+                }
+            }
+        } else {
+            assert(scan.body_ticks(i+1) == 0);
+        }
+    }
+
     proof fn medium_final(a:u64,b:u64)
         ensures !last_trials(a,b,57088,false).2 ==> last_trials(a,b,57088,false).0 == 57088,
         decreases b,
@@ -38486,6 +38607,7 @@ impl FinalScan {
                 ticks <= clock_single_bound(l[0].value,l[1].value,m,12)
             &&& first_sweep_needs_both(l[0].value,l[1].value,m) ==>
                 ticks <= clock_mixed_bound(l[0].value,l[1].value,m)
+            &&& first_sweep_needs_both(l[0].value,l[1].value,m) ==> ticks <= CLOCK_COVERED_FUEL
             &&& m >= 22 ==> ticks <= 17100
         }),
     {
@@ -38532,13 +38654,18 @@ impl FinalScan {
                 }
                 let ha = eleven_high(x);
                 self.medium_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0,ha,mask);
-                if mask == 32512 && m < 22 {
+                if (mask == 32512 || mask == 24320) && m < 22 {
                     last_trials_sound(x,y,trial_start_mask(x,y,m),false,15);
-                    assert(!slot_set(32512,15)) by(compute_only);
+                    assert(!slot_set(32512,15) && !slot_set(24320,15)) by(compute_only);
                     assert(!last_seen(x,y,15));
                     let hb = eleven_high(y);
-                    self.last_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0,ha,hb);
-                    assert(scan.body_ticks(0) <= 17746);
+                    if mask == 32512 {
+                        self.last_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0,ha,hb,0);
+                        assert(scan.body_ticks(0) <= 17746);
+                    } else {
+                        self.mixed_bodies(fs,id,neg,used,slots,hard,prefix,select,scan,0,ha,hb);
+                        assert(scan.body_ticks(0) <= 18050);
+                    }
                 }
             }
             assert(scan.body_ticks(0) <= group_visits(y,m as int)+29*128);

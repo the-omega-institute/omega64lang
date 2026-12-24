@@ -3329,6 +3329,35 @@ mod call_regressions {
         assert!(23776<23933 && 23933<27133);
     }
 
+    #[test]
+    fn mixed_price_covers_each_transition_height() {
+        // Sum prices directly from two bounds on the ordered suffix.
+        // This calculation uses no offset into the 111 price schedule.
+        let mut peak=(0,0,0);
+        for calls in 1..=21i32 {
+            // End in the general scan or continue with only 101 missing.
+            assert!(248*calls+58*63+914+219*(21-calls)+29*128<=18050);
+            if calls==21 {continue;}
+            for shifts in 0..=63-calls {
+                let height=64-calls-shifts;
+                let mut cost=248*calls+58*shifts+914+126+40*(height-1);
+                for visit in calls..20 {
+                    // Start either at the first ordered pair or at the
+                    // transition. The proper prefix always fits in 63 bits.
+                    let prior=125-last_history_drop(visit-1);
+                    let tail=2*height-1-last_history_drop(visit-calls);
+                    let hb=(prior.min(tail)-1)/2;
+                    let price=(399+72*((hb+2).min(63)/8)).max(615);
+                    cost+=price-40;
+                }
+                peak=peak.max((cost,calls,shifts));
+            }
+        }
+        assert_eq!(peak,(18005,1,0));
+        assert_eq!(1596+45+202*21+18050,23933);
+        assert_eq!(6222+45+202*21+219+883*20,28388);
+    }
+
     // Each first scan exhausts the chain while leaving only 100 absent.
     const ZERO_SCAN_CASES: [(u64,u64,u64); 10] = [
         (38,27,4),
@@ -3351,13 +3380,17 @@ mod call_regressions {
     }
 
     // x, y, rounds, first-scan ticks, trial ticks (without arguments),
-    // board ticks (including the three trial arguments), and the first
-    // two proper-prefix results and body ticks.
-    const MIX_SCAN_CASES: [(u64,u64,u64,usize,usize,usize,[(u64,usize);2]);4] = [
-        (5,17,4,500,951,2715,[(32512,261),(65280,111)]),
-        (7,17,4,486,1037,2772,[(24320,194),(65280,278)]),
-        (7516192768,18253611008,4,486,1044,2808,[(24320,201),(65280,278)]),
-        (5368709120,18253611008,4,500,1337,3101,[(32512,613),(65280,145)]),
+    // board ticks (including trial arguments), and each reached child's mask and body ticks.
+    const MIX_SCAN_CASES: [(u64,u64,u64,usize,usize,usize,&[(u64,usize)]);8] = [
+        (5,17,4,500,951,2715,&[(0x7f00,261),(0xff00,111)]),
+        (7,17,4,486,1037,2772,&[(0x5f00,194),(0xff00,278)]),
+        (7516192768,18253611008,4,486,1044,2808,&[(0x5f00,201),(0xff00,278)]),
+        (5368709120,18253611008,4,500,1337,3101,&[(0x7f00,613),(0xff00,145)]),
+        // Longer inverted inputs include a direct hit and a 111 suffix.
+        (984754597920768,11852185792937984,9,990,1288,3312,&[(0xff00,261)]),
+        (3846697648128,46297600753664,9,990,1288,3312,&[(0xff00,261)]),
+        (197903511453696,10292081679400960,8,903,1201,3173,&[(0xff00,261)]),
+        (898789015552,43155898499072,7,795,1762,3682,&[(0x7f00,613),(0xff00,275)]),
     ];
 
     struct GroupClockCase {
@@ -3615,6 +3648,7 @@ mod call_regressions {
             // 111. Only the first mask qualifies for the 101 body bound.
             match (x,y) {
                 (19,7) | (3,8) => assert_eq!((count,b,sel),(4,0,57088)),
+                (7,45) | (7,59) | (9,49) | (39,17) => assert_eq!((count,b,sel),(4,0,0x5f00)),
                 (3,4611686018427387906) => assert_eq!((count,b,sel),(2,0,0x5f00)),
                 (8,13) => assert_eq!((count,sel),(6,65280)),
                 (547608330240,17590038560768) | (17590038560768,547608330240) =>
@@ -3829,10 +3863,57 @@ mod call_regressions {
                             assert!(body_ticks<=last_history_body_limit(visits),"{x}/{y}");
                         }
                     }
-                    if original_mask.is_some() || width_case {
+                    if needs_both || original_mask.is_some() || width_case {
                         let (remainder,mask)=restoring_pair(u,v);
                         assert_eq!(remainder,u%v,"{x}/{y} at {u}/{v}");
                         assert_eq!(argv[0].value,seed|mask,"{x}/{y} at {u}/{v}");
+                        if needs_both {
+                            if visits>1 && seed & 0x8000 == 0 {
+                                let ha=63-u.leading_zeros() as usize;
+                                let hb=63-v.leading_zeros() as usize;
+                                assert!(ha>hb && ha+hb+5*(visits-2)<=140,
+                                    "{x}/{y} at {u}/{v}");
+                            }
+                            // For a successor whose 111 is still missing, the
+                            // completed pair must miss 111 at every trial.
+                            if sel & 0x8000 == 0 && remainder != 0 {
+                                assert_eq!(mask & 0x8000,0,"{x}/{y} at {u}/{v}");
+                                assert!(remainder.leading_zeros()>v.leading_zeros(),
+                                    "{x}/{y} at {u}/{v}");
+                            }
+                            if matches!(seed,0x5f00|0xdf00) {
+                                let shifts=loop_visits(&sub.stats,hard,74).saturating_sub(1);
+                                let cap=(v.leading_zeros() as usize)
+                                    .saturating_sub(u.leading_zeros() as usize+1);
+                                assert!(shifts<=cap,"{x}/{y} at {u}/{v}");
+                                assert_eq!(loop_visits(&sub.stats,last,19),0,"{x}/{y} at {u}/{v}");
+                                assert_eq!(grouped_visits(fs,hard,&sub.stats),[0;3],"{x}/{y} at {u}/{v}");
+                                if (x,y)==(7,45) {
+                                    assert_eq!((sel,shifts),[(0x5f00,0),(0xff00,1)][visits-1]);
+                                }
+                                let conversion=seed==0x5f00 && sel & 0x2000 != 0;
+                                assert!(body<=248+58*shifts+914*usize::from(conversion),
+                                    "{x}/{y} at {u}/{v}: {body}");
+                            } else {
+                                assert_eq!(seed,0x7f00,"{x}/{y} at {u}/{v}");
+                                assert_eq!(loop_visits(&sub.stats,hard,74),0,"{x}/{y} at {u}/{v}");
+                                if (u,v)==(43155898499072,898789015552) {
+                                    // Four reductions and the terminating guard.
+                                    assert_eq!(loop_visits(&sub.stats,last,19),5);
+                                }
+                            }
+                            match (x,y) {
+                                (7,59) => {
+                                    assert_eq!(sel,0x5f00);
+                                    if remainder==0 {
+                                        assert_eq!(loop_visits(&sub.stats,hard,74),0);
+                                    }
+                                }
+                                (9,49) => assert_eq!(sel,0x7f00),
+                                (39,17) => assert_eq!(sel,[0x7f00,0xff00][visits-1]),
+                                _ => {}
+                            }
+                        }
                         if (u,v)==(7936,7681) {
                             assert_eq!((remainder,mask & DOUBLE_ABSENCE_SLOTS),(255,0x1000));
                         }
@@ -3845,7 +3926,8 @@ mod call_regressions {
                         assert_eq!(body,fee,"{u}/{v}");
                         assert_eq!(grouped_visits(fs,hard,&sub.stats),groups,"{u}/{v}");
                     }
-                    if group_case.is_some() || original_mask.is_some() || width_case || last_case.is_some() {
+                    if needs_both || group_case.is_some() || original_mask.is_some() || width_case
+                        || last_case.is_some() {
                         let groups=grouped_visits(fs,hard,&sub.stats);
                         for j in 0..3 { group_total[j]+=groups[j]; }
                         // The real caller has the result on its stack before >sel.
@@ -3866,7 +3948,7 @@ mod call_regressions {
                     if let Some(case)=mix_case {
                         assert_eq!(Some(&(sel,body)),case.6.get(visits-1),"{x}/{y} at {u}/{v}");
                     }
-                    if mix_case.is_some() || group_case.is_some() || original_mask.is_some() || width_case
+                    if needs_both || group_case.is_some() || original_mask.is_some() || width_case
                         || last_case.is_some() {
                         for budget in [body,body-1] {
                             let mut exact=interpreter(fs,budget);
@@ -3915,6 +3997,7 @@ mod call_regressions {
                 if needs_both {
                     let cost=mixed_prefix_cost(x,y);
                     assert!(body_ticks<=cost+29*128+914,"{x}/{y}: {body_ticks}");
+                    assert!(body_ticks<=18050,"{x}/{y}: {body_ticks}");
                 }
                 ticks+=6;
                 if let Some(&(_,_,_,_,trial_ticks,_,rounds))=mix_case {
@@ -3952,6 +4035,10 @@ mod call_regressions {
                     (38,27) => assert_eq!((visits,body_ticks,ticks,sel),(5,510,1194,61184)),
                     (21,47) => assert_eq!((visits,body_ticks,ticks,sel),(2,283,855,65280)),
                     (38,31) => assert_eq!((visits,body_ticks,ticks,sel),(5,124,801,61184)),
+                    (7,45) => assert_eq!((visits,v,sel),(2,7,0xff00)),
+                    (7,59) => assert_eq!((visits,v,sel),(5,0,0x5f00)),
+                    (9,49) => assert_eq!((visits,v,sel),(5,0,0x7f00)),
+                    (39,17) => assert_eq!((visits,v,sel),(2,5,0xff00)),
                     (547608330240,17590038560768) | (17590038560768,547608330240) =>
                         assert_eq!((visits,v,sel),(count as usize+1,0,0x5f00)),
                     (3604480,2228224) => assert_eq!((visits,v,sel),(2,1376256,0xff00)),
@@ -3975,7 +4062,7 @@ mod call_regressions {
                     }
                     assert_eq!(vm.stats.ticks,budget);
                     assert_eq!(vm.stats.loop_visits[&fs[trial].code[132].pos],visits);
-                    if group_case.is_some() || original_mask.is_some() || width_case {
+                    if needs_both || group_case.is_some() || original_mask.is_some() || width_case {
                         assert_eq!(grouped_visits(fs,hard,&vm.stats),group_total,"{x}/{y}");
                     }
                     if !short_children.is_empty() {
@@ -4462,6 +4549,8 @@ mod call_regressions {
                     let fees=mixed_prefix_cost(x,y);
                     let limit=6222+start+202*n+fees;
                     let ceiling=6222+start+202*n+219+(hard_last_base(y)-20)*(n-1);
+                    let history=1596+start+202*n+18050;
+                    assert!(used<=history && history<=covered,"{x}/{y}: {used} > {history}");
                     assert!(limit<=ceiling);
                     assert!(used<=limit,"{x}/{y}: {used}");
                     if n<=16 || y<=1<<30 || y<=1<<54 && n<=18 || y<=1<<46 && n<=19 {
@@ -4574,6 +4663,9 @@ mod call_regressions {
         }
         for &(x,y,n,_,_,_,_) in &MIX_SCAN_CASES {
             assert_eq!(check_full(x,y),n as usize);
+        }
+        for (x,y) in [(7,45),(7,59),(9,49),(39,17)] {
+            assert_eq!(check_full(x,y),4);
         }
         for &(x,y,n) in &ZERO_SCAN_CASES {
             assert_eq!(check_full(x,y),n as usize);
