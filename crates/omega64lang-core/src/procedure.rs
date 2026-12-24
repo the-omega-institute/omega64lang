@@ -533,7 +533,14 @@ pub proof fn path_depth(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: i
     destination_arrived(fs, ops, id, p);
 }
 
-proof fn destination_arrived(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int, p: Point)
+/// Export the numeric limit to proofs outside this module, where
+/// the executable constant in arrived is opaque.
+pub proof fn arrived_height(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int, p: Point)
+    requires 0 <= id < fs.len(), arrived(fs,ops,id,p),
+    ensures p.height <= 128,
+{}
+
+pub proof fn destination_arrived(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int, p: Point)
     requires valid_program(fs, ops), 0 <= id < fs.len(),
         destination(fs[id].code@, p.pc as int, p.height as int),
     ensures arrived(fs, ops, id, p),
@@ -789,6 +796,34 @@ pub open spec fn committed<E>(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>,
     &&& step_result(fs, id, ready, b, Ok::<ReplayProgress<ReplayWord>, E>(ReplayProgress::Moved))
 }
 
+/// A committed step preserves the frame bounds and reduces the remaining budget.
+pub proof fn committed_progress<E>(
+    fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int,
+    a: ReplayState, ready: ReplayState, b: ReplayState,
+)
+    requires valid_program(fs, ops), 0 <= id < fs.len(), fs[id].code@.len() <= usize::MAX,
+        a.frame.base <= a.stack.len(), arrived(fs, ops, id, point(a)),
+        committed::<E>(fs, ops, id, a, ready, b),
+    ensures arrived(fs, ops, id, point(b)),
+        b.frame.depth == a.frame.depth, b.frame.base == a.frame.base,
+        b.frame.base <= b.stack.len(), b.fuel <= a.fuel,
+        remaining(fs[id].code@, b) < remaining(fs[id].code@, a),
+{
+    let code = fs[id].code@;
+    dispatch_step::<E>(fs, ops, id, a, ready, b, Ok(ReplayProgress::Moved));
+    let x = a.frame.pc as int;
+    let y = b.frame.pc as int;
+    let u = if code[x].kind == Kind::Loop { 0nat } else { (code.len() - x) as nat };
+    let v = if code[y].kind == Kind::Loop { 0nat } else { (code.len() - y) as nat };
+    if b.fuel == a.fuel {
+        assert(code[x].kind != Kind::Loop);
+        assert(y > x || code[y].kind == Kind::Loop);
+        assert(v < u);
+    }
+    decrease(code.len(), a.fuel as nat, b.fuel as nat, u, v);
+    assert(remaining(code, b) < remaining(code, a));
+}
+
 pub proof fn bounded_prefix<E>(
     fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int,
     states: Seq<ReplayState>, ready: Seq<ReplayState>, last: nat,
@@ -810,7 +845,6 @@ pub proof fn bounded_prefix<E>(
     }),
     decreases last,
 {
-    let code = fs[id].code@;
     let b = states[last as int];
     assert(valid_function(fs, ops, id));
     if last == 0 {
@@ -825,18 +859,7 @@ pub proof fn bounded_prefix<E>(
         }
         bounded_prefix::<E>(fs, ops, id, states, ready, j);
         assert(committed::<E>(fs, ops, id, states[i], ready[i], states[i+1]));
-        dispatch_step::<E>(fs, ops, id, a, ready[i], b, Ok(ReplayProgress::Moved));
-        let x = a.frame.pc as int;
-        let y = b.frame.pc as int;
-        let u = if code[x].kind == Kind::Loop { 0nat } else { (code.len() - x) as nat };
-        let v = if code[y].kind == Kind::Loop { 0nat } else { (code.len() - y) as nat };
-        if b.fuel == a.fuel {
-            assert(code[x].kind != Kind::Loop);
-            assert(y > x || code[y].kind == Kind::Loop);
-            assert(v < u);
-        }
-        decrease(code.len(), a.fuel as nat, b.fuel as nat, u, v);
-        assert(remaining(code, b) < remaining(code, a));
+        committed_progress::<E>(fs, ops, id, a, ready[i], b);
     }
 }
 }

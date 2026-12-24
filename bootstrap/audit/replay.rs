@@ -10508,4 +10508,59 @@ mod call_regressions {
         assert_eq!(vm.stats.instructions, 2);
         assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [99]);
     }
+
+    #[test]
+    fn nested_calls_count_success_edges_beyond_the_single_frame_bound() {
+        let src = b"fn leaf | : 7 ;\nfn w0 | : leaf ;\nfn w1 | : w0 ;\nfn main | : w1 ;";
+        let functions = source::parse(src).unwrap();
+        let fuel = 1usize;
+        let frame_len = functions.last().unwrap().code.len();
+        let mut vm = interpreter(&functions, fuel);
+        let mut stack = Vec::new();
+        vm.function(functions.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack)
+            .unwrap();
+
+        let successful_edges = vm.stats.instructions - 1;
+        let single_frame_bound = (fuel * (frame_len + 1) + frame_len) as u64;
+        assert_eq!(frame_len, 2);
+        assert_eq!(vm.stats.instructions, 8);
+        assert_eq!(successful_edges, 7);
+        assert_eq!(single_frame_bound, 5);
+        assert!(successful_edges > single_frame_bound);
+        assert_eq!((vm.stats.ticks, vm.fuel, vm.stats.peak_calls), (1, 0, 4));
+        assert_eq!(stack, [literal(7)]);
+    }
+
+    #[test]
+    fn loop_back_edge_is_free_but_each_loop_head_still_needs_fuel_before_finish() {
+        let src = "fn main | i : 0 >i loop i 2 eq if break end i 1 plus >i end i ;";
+        let functions = source::parse(src.as_bytes()).unwrap();
+        let loop_pc = functions[0]
+            .code
+            .iter()
+            .position(|instruction| instruction.kind == Kind::Loop)
+            .unwrap();
+
+        let mut complete = interpreter(&functions, 41);
+        let mut complete_stack = Vec::new();
+        complete
+            .function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut complete_stack)
+            .unwrap();
+        assert_eq!(complete_stack.iter().map(|word| word.value).collect::<Vec<_>>(), [2]);
+        assert_eq!(
+            (complete.stats.instructions, complete.stats.instructions - 1, complete.stats.ticks, complete.fuel),
+            (30, 29, 41, 0),
+        );
+        assert_eq!(complete.stats.loop_visits.get(&functions[0].code[loop_pc].pos), Some(&3));
+
+        let mut short = interpreter(&functions, 40);
+        let mut short_stack = Vec::new();
+        let failure = short
+            .function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut short_stack)
+            .unwrap_err();
+        assert!(failure.ends_with("tick limit exceeded"));
+        assert_eq!((short.stats.instructions, short.stats.ticks, short.fuel), (29, 40, 0));
+        assert_eq!(short.stats.loop_visits.get(&functions[0].code[loop_pc].pos), Some(&3));
+        assert_ne!(short_stack.iter().map(|word| word.value).collect::<Vec<_>>(), [2]);
+    }
 }

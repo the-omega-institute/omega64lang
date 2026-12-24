@@ -2610,6 +2610,7 @@ pub proof fn source_operand(
             ==> #[trigger] covered(fs, row, number, start, op, slot, edge),
     ensures operand_path(fs, row, number, start, h, l, token,
         source_field(s, p, l[10] as nat), outputs, views),
+        trace.ready.len() <= trace.edge_limit(fs),
         trace.points[0].active.vm.fuel + 16 == gate.store.fuel,
         trace.points[0].active.vm.fuel + 17 == returned_table.load.vm.fuel,
         trace.points[0].active.vm.stack == returned_table.entered.active.vm.stack,
@@ -2644,6 +2645,7 @@ pub proof fn source_operand(
     assert(entry.states[0].frame.pc == 30);
     entry.arguments(fs, parse, line, fields, row, frame, run.stop, t, trace.points[0].active);
     assert(trace.observed(fs, w, t, run.heap.last(), bytes));
+    trace.bounded_execution(fs, bytes, trace.ready.len());
     trace.prefix(fs, w, t, run.heap.last(), bytes, trace.ready.len());
     let path = trace.points.last().heaps;
     preserve_fields(path, t, (path.len()-1) as nat);
@@ -4353,6 +4355,285 @@ pub struct RowTrace {
     pub ready: Seq<ReplayState>,
 }
 
+// A completed call costs one move in its caller. Reserve that move
+// on entry, before the callee takes a step. A lower declaration index
+// admits a smaller bound even for an empty argument list.
+pub open spec fn call_unit(fs: Seq<Function>, fuel: usize, id: nat) -> nat
+    recommends id <= fs.len(),
+    decreases id,
+{
+    if id == 0 { 1 }
+    else {
+        let n = fs[id-1].code@.len();
+        let bound = fuel as nat * (n+1) + n;
+        (bound+1) * call_unit(fs, fuel, (id-1) as nat) + 1
+    }
+}
+
+proof fn unit_above(fs: Seq<Function>, fuel: usize, i: nat, j: nat)
+    requires i <= j <= fs.len(),
+    ensures 1 <= call_unit(fs,fuel,i) <= call_unit(fs,fuel,j),
+    decreases j,
+{
+    if j > 0 {
+        let k = (j-1) as nat;
+        let u = call_unit(fs,fuel,k);
+        let n = fs[k as int].code@.len();
+        let m = fuel as nat * (n+1) + n;
+        assert(u <= (m+1)*u) by(nonlinear_arith);
+        if i < j { unit_above(fs,fuel,i,k); }
+    }
+}
+
+impl RowFrame {
+    spec fn units(self, fs: Seq<Function>, fuel: usize) -> nat {
+        call_unit(fs,fuel,self.id as nat)
+    }
+
+    spec fn moves_left(self, fs: Seq<Function>) -> nat {
+        crate::procedure::remaining(fs[self.id as int].code@,self.vm)
+    }
+
+    // One unit of progress remains for the return itself.
+    spec fn work(self, fs: Seq<Function>, fuel: usize) -> nat {
+        self.moves_left(fs) * self.units(fs,fuel) + 1
+    }
+
+    proof fn fits_call(self, fs: Seq<Function>, fuel: usize, parent: RowFrame)
+        requires self.id < parent.id < fs.len(), self.vm.fuel <= fuel,
+            self.vm.frame.pc < fs[self.id as int].code@.len(),
+        ensures self.work(fs,fuel) < parent.units(fs,fuel),
+    {
+        let i = self.id as nat;
+        let n = fs[i as int].code@.len();
+        let u = self.units(fs,fuel);
+        let m = fuel as nat * (n+1) + n;
+        let r = self.moves_left(fs);
+        unit_above(fs,fuel,i,i+1);
+        unit_above(fs,fuel,i+1,parent.id as nat);
+        assert(self.vm.fuel as nat * (n+1) <= fuel as nat * (n+1)) by(nonlinear_arith)
+            requires self.vm.fuel <= fuel;
+        assert(r <= m);
+        assert(r*u + 1 < (m+1)*u + 1) by(nonlinear_arith) requires r <= m, u >= 1;
+    }
+}
+
+spec fn saved_work(fs: Seq<Function>, fuel: usize, frames: Seq<RowFrame>) -> nat
+    decreases frames.len(),
+{
+    if frames.len() == 0 { 0 }
+    else {
+        let p = frames.last();
+        saved_work(fs,fuel,frames.drop_last()) + (p.work(fs,fuel)-p.units(fs,fuel)) as nat
+    }
+}
+
+impl RowPoint {
+    spec fn work(self, fs: Seq<Function>, fuel: usize) -> nat {
+        saved_work(fs,fuel,self.callers) + self.active.work(fs,fuel)
+    }
+}
+
+impl RowFrame {
+    // Derive the caller stack from entry and transitions. A suspended
+    // frame keeps its pre-call PC and pre-transfer height.
+    spec fn linked(self, fs: Seq<Function>, parents: Seq<RowFrame>, start: RowFrame) -> bool
+        decreases parents.len(),
+    {
+        let v = self.vm;
+        &&& self.id < fs.len() && v.frame.base <= v.stack.len()
+        &&& arrived(fs,PRIMITIVES@,self.id as int,point(v))
+        &&& v.fuel <= start.vm.fuel
+        &&& v.frame.depth == start.vm.frame.depth + parents.len()
+        &&& start.vm.frame.base <= v.frame.base <= start.vm.frame.base + 127*parents.len()
+        &&& if parents.len() == 0 {
+            self.id == start.id
+        } else {
+            let p = parents.last();
+            &&& p.linked(fs,parents.drop_last(),start)
+            &&& p.kind(fs) == Kind::Call(self.id)
+            &&& v.frame.base + fs[self.id as int].args == p.vm.stack.len()
+            &&& v.fuel <= p.vm.fuel
+            &&& 1 <= start.vm.frame.depth && v.frame.depth <= 128
+        }
+    }
+
+    proof fn moved_link(self, fs: Seq<Function>, parents: Seq<RowFrame>, start: RowFrame,
+        next: RowFrame)
+        requires self.linked(fs,parents,start), next.id == self.id,
+            next.vm.frame.depth == self.vm.frame.depth, next.vm.frame.base == self.vm.frame.base,
+            next.vm.frame.base <= next.vm.stack.len(), next.vm.fuel <= self.vm.fuel,
+            arrived(fs,PRIMITIVES@,next.id as int,point(next.vm)),
+        ensures next.linked(fs,parents,start),
+    {}
+
+    proof fn moves_save(self, fs: Seq<Function>, next: RowFrame, fuel: usize)
+        requires self.id < fs.len(), self.id == next.id, next.moves_left(fs) < self.moves_left(fs),
+        ensures next.work(fs,fuel)+self.units(fs,fuel) <= self.work(fs,fuel),
+            self.units(fs,fuel) >= 1,
+    {
+        unit_above(fs,fuel,self.id as nat,self.id as nat);
+        let u = self.units(fs,fuel);
+        let a = self.moves_left(fs);
+        let b = next.moves_left(fs);
+        assert(b*u+u <= a*u) by(nonlinear_arith) requires b < a;
+    }
+}
+
+impl RowPoint {
+    proof fn nested_call(self, fs: Seq<Function>, next: RowPoint, start: RowFrame)
+        requires valid_program(fs,PRIMITIVES@), self.active.linked(fs,self.callers,start),
+            self.call(fs,next),
+        ensures next.active.linked(fs,next.callers,start),
+            next.work(fs,start.vm.fuel) < self.work(fs,start.vm.fuel),
+    {
+        let p = self.active;
+        let c = next.active;
+        let f = start.vm.fuel;
+        let base = c.vm.frame.base;
+        assert(crate::procedure::valid_function(fs,PRIMITIVES@,c.id as int));
+        assert(c.vm.stack.len() == base);
+        assert(p.vm.frame.base <= base <= p.vm.frame.base + 127);
+        crate::procedure::destination_arrived(fs,PRIMITIVES@,c.id as int,point(c.vm));
+        assert(ext_equal(next.callers.drop_last(),self.callers));
+        assert(next.callers.last() == p);
+        assert(c.linked(fs,next.callers,start));
+        assert(c.id < p.id);
+        c.fits_call(fs,f,p);
+        let n = fs[p.id as int].code@.len();
+        let pc = p.vm.frame.pc as int;
+        assert(fs[p.id as int].code@[pc].kind != Kind::Loop);
+        assert(p.moves_left(fs) >= 1);
+        let r = p.moves_left(fs);
+        let u = p.units(fs,f);
+        assert(u <= r*u) by(nonlinear_arith) requires r >= 1;
+        assert(saved_work(fs,f,next.callers) + u == self.work(fs,f));
+    }
+}
+
+impl RowPoint {
+    #[verifier::spinoff_prover]
+    proof fn nested_resume(self, fs: Seq<Function>, next: RowPoint, start: RowFrame)
+        requires valid_program(fs,PRIMITIVES@), self.active.linked(fs,self.callers,start),
+            forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX,
+            self.resume(fs,next),
+        ensures next.active.linked(fs,next.callers,start),
+            next.work(fs,start.vm.fuel) < self.work(fs,start.vm.fuel),
+    {
+        let c = self.active;
+        let p = self.callers.last();
+        let b = next.active;
+        let f = start.vm.fuel;
+        let ready = ReplayState { frame: p.vm.frame, ..c.vm };
+        dispatch_step::<()>(fs,PRIMITIVES@,c.id as int,c.vm,c.vm,c.vm,Ok(ReplayProgress::Returned));
+        assert(p.linked(fs,self.callers.drop_last(),start));
+        assert(p.kind(fs) == Kind::Call(c.id));
+        assert(crate::procedure::prepared(fs,PRIMITIVES@,p.id as int,p.vm,ready));
+        crate::procedure::committed_progress::<()>(fs,PRIMITIVES@,p.id as int,p.vm,ready,b.vm);
+        p.moved_link(fs,next.callers,start,b);
+        p.moves_save(fs,b,f);
+        assert(saved_work(fs,f,self.callers) == saved_work(fs,f,next.callers)
+            + (p.work(fs,f)-p.units(fs,f)) as nat);
+    }
+
+    proof fn nested_move(self, fs: Seq<Function>, bytes: Seq<u8>, ready: ReplayState,
+        next: RowPoint, start: RowFrame)
+        requires valid_program(fs,PRIMITIVES@), self.active.linked(fs,self.callers,start),
+            forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX,
+            self.moved(fs,bytes,next,ready),
+        ensures next.active.linked(fs,next.callers,start),
+            next.work(fs,start.vm.fuel) < self.work(fs,start.vm.fuel),
+    {
+        let a = self.active;
+        let b = next.active;
+        crate::procedure::committed_progress::<()>(fs,PRIMITIVES@,a.id as int,a.vm,ready,b.vm);
+        a.moved_link(fs,self.callers,start,b);
+        a.moves_save(fs,b,start.vm.fuel);
+    }
+}
+
+impl RowTrace {
+    /// Successful control edges may stop at any instruction, including in
+    /// a child. No heap safety premise or per-frame length bound is needed.
+    pub open spec fn from_entry(self, fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+        let p = self.points[0];
+        let a = p.active;
+        &&& valid_program(fs,PRIMITIVES@)
+        &&& forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX
+        &&& self.points.len() == self.ready.len()+1 && p.callers.len() == 0
+        &&& a.id < fs.len() && a.vm.frame.pc == 0 && a.vm.frame.base == a.vm.stack.len()
+        &&& forall |i:int| 0 <= i < self.ready.len() ==> #[trigger] self.edge(fs,bytes,i)
+    }
+
+    /// Counts all successful edges from the starting frame, including
+    /// pending child calls. This is a termination measure, not a tick price.
+    pub open spec fn edge_limit(self, fs: Seq<Function>) -> nat
+        recommends self.points.len() > 0, self.points[0].active.id < fs.len(),
+    {
+        let a = self.points[0].active;
+        crate::procedure::remaining(fs[a.id as int].code@,a.vm)
+            * call_unit(fs,a.vm.fuel,a.id as nat)
+    }
+
+    pub proof fn bounded_execution(self, fs: Seq<Function>, bytes: Seq<u8>, n: nat)
+        requires self.from_entry(fs,bytes), n < self.points.len(),
+        ensures ({
+            let a = self.points[0].active.vm;
+            let p = self.points[n as int];
+            let b = p.active.vm;
+            &&& n <= self.edge_limit(fs)
+            &&& p.active.id < fs.len() && arrived(fs,PRIMITIVES@,p.active.id as int,point(b))
+            &&& b.fuel <= a.fuel && b.frame.depth == a.frame.depth + p.callers.len()
+            &&& p.callers.len() < 128 && (a.frame.depth <= 128 ==> b.frame.depth <= 128)
+            &&& a.frame.base <= b.frame.base <= a.frame.base + 127*p.callers.len()
+            &&& b.frame.base <= b.stack.len() <= b.frame.base + 128
+        }),
+    {
+        self.nested_progress(fs,bytes,n);
+        let p = self.points[0];
+        let f = p.active.vm.fuel;
+        let b = self.points[n as int];
+        assert(b.active.linked(fs,b.callers,p.active));
+        assert(saved_work(fs,f,p.callers) == 0);
+        assert(b.work(fs,f) >= 1);
+        assert(p.work(fs,f) == self.edge_limit(fs)+1);
+        assert(n <= self.edge_limit(fs));
+        assert(b.callers.len() < 128);
+        crate::procedure::arrived_height(fs,PRIMITIVES@,b.active.id as int,point(b.active.vm));
+    }
+
+    proof fn nested_progress(self, fs: Seq<Function>, bytes: Seq<u8>, n: nat)
+        requires self.from_entry(fs,bytes), n < self.points.len(),
+        ensures ({
+            let p = self.points[0];
+            let b = self.points[n as int];
+            let f = p.active.vm.fuel;
+            &&& b.active.linked(fs,b.callers,p.active)
+            &&& n + b.work(fs,f) <= p.work(fs,f)
+        }),
+        decreases n,
+    {
+        let a = self.points[0].active;
+        let b = self.points[n as int];
+        if n == 0 {
+            assert(crate::procedure::valid_function(fs,PRIMITIVES@,a.id as int));
+            crate::procedure::destination_arrived(fs,PRIMITIVES@,a.id as int,point(a.vm));
+        } else {
+            let i = n-1;
+            self.nested_progress(fs,bytes,i as nat);
+            let p = self.points[i];
+            assert(self.edge(fs,bytes,i));
+            if p.call(fs,b) {
+                p.nested_call(fs,b,a);
+            } else if p.resume(fs,b) {
+                p.nested_resume(fs,b,a);
+            } else {
+                p.nested_move(fs,bytes,self.ready[i],b,a);
+            }
+        }
+    }
+}
+
 impl RowTrace {
     pub open spec fn edge(self, fs: Seq<Function>, bytes: Seq<u8>, i: int) -> bool {
         let a = self.points[i];
@@ -4427,7 +4708,9 @@ impl RowTrace {
                 }
             }),
         ensures retains(&first, after, t, first.words().len()),
+            self.ready.len() <= self.edge_limit(fs),
     {
+        self.bounded_execution(fs, bytes, self.ready.len());
         self.prefix(fs, w, t, first, bytes, self.ready.len());
         let end = self.points.last();
         let a = end.active;
