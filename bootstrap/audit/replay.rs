@@ -423,7 +423,7 @@ impl Interpreter<'_> {
                 if id == watch.number && matches!(frame.pc, 22 | 41) {
                     watch.digits.push((step, slots[5].value));
                 }
-                if id == watch.number && matches!(frame.pc, 17..=21 | 41..=53) {
+                if id == watch.number && matches!(frame.pc, 9..=15 | 17..=21 | 41..=53) {
                     let words = stack[frame.base..].iter().map(|w| w.value).collect();
                     watch.accumulator.push((step, [0, 1, 4].map(|i| slots[i].value), words));
                 }
@@ -10289,9 +10289,28 @@ mod call_regressions {
                     j
                 };
                 let mut n = 0u64;
-                for (pos, &byte) in token.iter().enumerate().skip(*start as usize) {
-                    let pos = pos as u64;
-                    point(17, n, &[]);
+                let len = token.len() as u64;
+                let mut reads = 0;
+                // Follow the observed branch to count reads, including a leading zero.
+                let exit = loop {
+                    let pos = *start + reads;
+                    let head = point(9, n, &[]);
+                    point(10, n, &[]);
+                    point(11, n, &[pos]);
+                    point(12, n, &[pos, *handle]);
+                    numeric(point(13, n, &[pos, len]), number, *entry, 13, 10);
+                    let test = point(14, n, &[u64::from(pos == len)]);
+                    let next = steps[test].after.unwrap().next.unwrap();
+                    eprintln!("entry={entry} head={head} reads={reads} pos={pos} len={len} next={next}");
+                    let branch = point(next, n, &[]);
+                    assert_eq!(branch, head+6);
+                    if next == 15 {
+                        assert_eq!(pos, len);
+                        break branch;
+                    }
+                    assert_eq!(next, 17);
+                    assert!(pos < len, "step {test} continued at {pos}/{len}");
+                    let byte = token[pos as usize];
                     point(18, n, &[*handle]);
                     let get = point(19, n, &[*handle, pos]);
                     numeric(get, number, *entry, 19, 14);
@@ -10326,10 +10345,13 @@ mod call_regressions {
                     eprintln!("entry={entry} get={get} handle={handle} pos={pos} byte={byte}");
                     eprintln!("entry={entry} mul={mul} saved={saved} {n}*{radix}+{d}={sum}");
                     n = sum;
-                }
+                    reads += 1;
+                };
                 let last = point(52, n, &[]);
-                assert_eq!(point(53, n, &[n])+1, back);
-                assert_eq!(cursor, token.len() as u64);
+                assert_eq!(last, exit+1);
+                assert_eq!(point(53, n, &[n]), last+1);
+                assert_eq!(back, last+2);
+                assert_eq!(cursor, len);
                 eprintln!("entry={entry} last={last} handle={handle} cursor={cursor}");
                 assert_eq!(raw.value, n);
                 let store = at(154);

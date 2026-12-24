@@ -1416,6 +1416,7 @@ pub open spec fn number_accum_code(fs: Seq<Function>, id: usize) -> bool {
     let f = fs[id as int];
     &&& id < fs.len() && f.args == 4 && f.slots == 6
     &&& number_steps(fs, id) && number_update(f.code@)
+    &&& length_loop_code(f.code@,9,1,0,52)
     &&& f.code@[17].kind == Kind::Local(Local::Get(0))
     &&& f.code@[18].kind == Kind::Local(Local::Get(1))
     &&& f.code@[19].kind == Kind::Op(14)
@@ -24697,7 +24698,7 @@ impl RowTrace {
         begin:int,k:int,d:nat,p:int,w:Seq<u8>,j:int)
         requires self.parse_steps(fs,bytes,t), self.raw_token(fs,m,end),
             self.raw_fetch_site(fs,begin,k,d,p), self.live_slot(fs,begin,k,d,1),
-            m <= begin <= k <= end, 0 <= j < w.len(), ({
+            m <= begin <= k <= end, 0 <= j, ({
                 let a = self.points[m];
                 let c = self.points[begin];
                 &&& a.heaps.len() > 0 && a.active.slots.len() == 6 && a.callers.len() == d
@@ -24705,7 +24706,7 @@ impl RowTrace {
                 &&& token_bytes(&a.heaps.last(),a.active.slots[0].value,w)
                 &&& c.callers.len() == d && c.active.slots.len() == 6 && c.active.slots[1].value == j
             }),
-        ensures self.raw_byte(fs,begin,k,d,w[j] as u64,p+3),
+        ensures j < w.len(), self.raw_byte(fs,begin,k,d,w[j] as u64,p+3),
     {
         self.raw_token_at(fs,bytes,t,m,end,p,w);
         self.saved_slot(fs,bytes,t,begin,k,d,1,p);
@@ -24887,6 +24888,73 @@ impl RowTrace {
 }
 
 impl RowTrace {
+    // An unequal cursor takes the edge to PC 17. The next instruction
+    // reads the token handle, so it cannot reach the return site at PC 52.
+    #[verifier::spinoff_prover]
+    proof fn raw_terminal(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            0 <= i && i+7 <= self.ready.len(),
+            number_accum_code(fs,self.points[i].active.id),
+            self.points[i].active.vm.frame.pc == 9,
+            self.points[i].active.slots.len() == 6,
+            self.points[i].heaps.len() > 0, self.points[i].heaps.last().valid(),
+            self.points[i].active.vm.frame.base == self.points[i].active.vm.stack.len(),
+            self.points[i+7].active.vm.frame.pc == 52,
+        ensures self.points[i].active.slots[1].value ==
+            self.points[i].heaps.last().words()[self.points[i].active.slots[0].value as int]@.len(),
+    {
+        let q = self.points;
+        let a = q[i].active;
+        let s = a.vm.stack;
+        let l = a.slots;
+        let n = q[i].heaps.last().words()[l[0].value as int]@.len();
+        self.ordinary(fs,bytes,t,i);
+        self.read_table(fs,bytes,t,i+1,1);
+        self.read_table(fs,bytes,t,i+2,0);
+        self.ordinary(fs,bytes,t,i+3);
+        q[i+3].launch_vm_buffer(fs,bytes,q[i+4],self.ready[i+3]);
+        q[i+3].rule_guard_length(fs,q[i+4],self.ready[i+3]);
+        assert(ext_equal(q[i+3].active.vm.stack.drop_last(),s.push(l[1])));
+        self.ordinary(fs,bytes,t,i+4);
+        reveal(RowTrace::parse_line_numbers);
+        assert(self.column_add(fs,a.id,i+4));
+        blank_binary(fs,a.id,q[i+4].active.vm,q[i+5].active.vm,s,l[1],arg(n as u64),10);
+        assert(self.edge(fs,bytes,i+5));
+        assert(q[i+5].moved(fs,bytes,q[i+6],self.ready[i+5]));
+        if l[1].value != n {
+            assert(q[i+6].active.vm.frame.pc == 17);
+            self.ordinary(fs,bytes,t,i+6);
+            assert(q[i+7].active.vm.frame.pc == 18);
+        }
+    }
+}
+
+impl RowTrace {
+    // Reading the accumulator reaches Finish. A later claimed exit would
+    // cross a strictly shallower point before the first such point.
+    #[verifier::spinoff_prover]
+    proof fn raw_aligned(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,read:int,i:int)
+        requires self.parse_steps(fs,bytes,t), 0 <= read < i < self.raw_exit(read) < self.ready.len(),
+            self.points[i].callers.len() == self.points[read+1].callers.len(),
+            number_accum_code(fs,self.points[i].active.id), self.points[i].active.vm.frame.pc == 52,
+        ensures i+1 == self.raw_exit(read),
+            self.points[self.raw_exit(read)].active.vm.stack.last() == self.points[i].active.slots[4],
+    {
+        let q = self.points;
+        let s = Self::ordinary_shallower(q,read+1);
+        self.read_table(fs,bytes,t,i,4);
+        assert(q[i+1].active.kind(fs) == Kind::Finish);
+        assert(self.edge(fs,bytes,i+1));
+        assert(q[i+1].resume(fs,q[i+2]));
+        assert(s[i+1-read]);
+        s.index_of_first_ensures(true);
+        let k = s.index_of_first(true).unwrap();
+        if k > i+1-read { assert(!s[i+1-read]); }
+        assert(self.raw_exit(read) == read+k);
+    }
+}
+
+impl RowTrace {
     // Locate the recorded addition from the first two actual local steps.
     // The common counter proof then includes the store back into slot 1.
     #[verifier::spinoff_prover]
@@ -24999,10 +25067,9 @@ impl RowTrace {
     // Each cut names the start of an update, followed by a final read.
     // The fetch position and excluded writes are supplied. The cursor,
     // byte at the call site and decoded value are recovered from execution.
-    spec fn raw_digits(self,fs:Seq<Function>,read:int,w:Seq<u8>,at:Seq<int>) -> bool {
-        let (_,start,_) = crate::operand_prefix(w);
-        &&& at.len()+start == w.len()+1 && at.len() > 0
-        &&& at.last()+1 == self.raw_exit(read)
+    spec fn raw_digits(self,fs:Seq<Function>,read:int,at:Seq<int>) -> bool {
+        &&& at.len() > 0
+        &&& at.last() < self.raw_exit(read)
         &&& self.raw_token(fs,read+1,self.raw_exit(read))
         &&& forall |j:int| 0 <= j < at.len() ==> #[trigger] self.raw_cut(fs,read,at,j)
     }
@@ -25020,25 +25087,28 @@ impl RowTrace {
             &&& q[i].active.vm.frame.pc == 41
             &&& exists |p:int| #[trigger] self.raw_fetch_site(fs,begin,i,d,p)
         } else {
-            q[i].active.vm.frame.pc == 52
+            &&& q[i].active.vm.frame.pc == 52
+            &&& begin <= i-7 && q[i-7].callers.len() == d
+            &&& q[i-7].active.vm.frame.pc == 9
+            &&& q[i-7].active.vm.frame.base == q[i-7].active.vm.stack.len()
         }
     }
 
-    proof fn raw_order(self,fs:Seq<Function>,read:int,w:Seq<u8>,at:Seq<int>,j:int)
-        requires self.raw_digits(fs,read,w,at), 0 <= j < at.len(),
+    proof fn raw_order(self,fs:Seq<Function>,read:int,at:Seq<int>,j:int)
+        requires self.raw_digits(fs,read,at), 0 <= j < at.len(),
         ensures at[j] < self.raw_exit(read),
         decreases at.len()-j,
     {
         if j+1 < at.len() {
             assert(self.raw_cut(fs,read,at,j+1));
-            self.raw_order(fs,read,w,at,j+1);
+            self.raw_order(fs,read,at,j+1);
         }
     }
 
     #[verifier::spinoff_prover]
     proof fn raw_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,read:int,w:Seq<u8>,at:Seq<int>,j:int)
         requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
-            self.raw_digits(fs,read,w,at), 0 <= j < at.len(), ({
+            self.raw_digits(fs,read,at), 0 <= j < at.len(), ({
                 let a = self.points[read+1].active;
                 let (_,start,base) = crate::operand_prefix(w);
                 &&& crate::number_valid(w,start,base) && number_accum_code(fs,a.id)
@@ -25055,6 +25125,7 @@ impl RowTrace {
             &&& a.active.slots.len() == 6 && a.active.slots[2].value == base
             &&& a.active.slots[1].value == start+j
             &&& a.active.slots[4].value == numeral(w,start as int,start+j,base)
+            &&& if j+1 < at.len() { start+j < w.len() } else { start+j == w.len() }
             &&& j+1 < at.len() ==> a.active.slots[5].value == ascii_digit(w[start+j] as u64)
         }),
         decreases j,
@@ -25086,9 +25157,14 @@ impl RowTrace {
         if j+1 < at.len() {
             let b = w[start+j] as u64;
             let p = choose |p:int| #[trigger] self.raw_fetch_site(fs,begin,i,d,p);
-            self.raw_order(fs,read,w,at,j);
+            self.raw_order(fs,read,at,j);
             self.raw_fetch(fs,bytes,t,read+1,self.raw_exit(read),begin,i,d,p,w,start+j);
             self.raw_decode(fs,bytes,t,prev,i,d,b,p+3);
+        } else {
+            self.raw_order(fs,read,at,j);
+            self.raw_token_at(fs,bytes,t,read+1,self.raw_exit(read),i-7,w);
+            self.saved_slot(fs,bytes,t,begin,i,d,1,i-7);
+            self.raw_terminal(fs,bytes,t,i-7);
         }
     }
 }
@@ -25102,7 +25178,7 @@ impl OperandReads {
         let (_,start,base) = crate::operand_prefix(w);
         &&& e.heaps.len() > 0 && l[1] == start && l[2] == base
         &&& number_frame(&e.heaps.last(),l,w)
-        &&& exists |at:Seq<int>| #[trigger] r.raw_digits(fs,read,w,at)
+        &&& exists |at:Seq<int>| #[trigger] r.raw_digits(fs,read,at)
     }
 
     spec fn raw_sites(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits,s:Seq<u8>,k:int) -> bool {
@@ -25131,14 +25207,15 @@ impl OperandReads {
         let e = r.points[read+1];
         let l = crate::control::values(e.active.slots);
         let (_,start,base) = crate::operand_prefix(w);
-        let at = choose |a:Seq<int>| #[trigger] r.raw_digits(fs,read,w,a);
+        let at = choose |a:Seq<int>| #[trigger] r.raw_digits(fs,read,a);
         let j = at.len()-1;
         assert(e.active.slots[4].value == 0);
         r.raw_prefix(fs,bytes,t,read,w,at,j);
         assert(r.raw_cut(fs,read,at,j));
         assert(r.points[at[j]].active.vm.frame.pc == 52);
         assert(r.points[at[j]].active.slots[1].value == w.len());
-        r.read_table(fs,bytes,t,at[j],4);
+        assert(at.len()+start == w.len()+1);
+        r.raw_aligned(fs,bytes,t,read,at[j]);
         let x = r.points[r.raw_exit(read)].active.vm.stack.last().value;
         assert(numeral(w,start as int,w.len() as int,base) == x);
         number_execution(fs,e.active.id,&e.heaps.last(),l,w);
