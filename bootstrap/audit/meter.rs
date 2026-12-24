@@ -2538,6 +2538,12 @@ fn scan_price_totals_cover_both_limits_without_wrapping() {
 // An unused suffix must not set the rate of number's digit lookup.
 #[test]
 fn scan_price_uses_the_operation_lookup_on_entry() {
+    // A valid operation and a physical line number are both nonzero.
+    // The failure branch must test the word stored by the lookup.
+    let line = COMPILER.replacen("op not if `unknown operation`","line not if `unknown operation`",1);
+    assert_ne!(line,COMPILER);
+    assert_eq!(super::check_compiler_entry(line.as_bytes()).unwrap_err(),
+        "compiler source: invalid operand scan or row arguments");
     let early = COMPILER.replacen("at 45056 eq","at 0 eq",1);
     assert_ne!(early,COMPILER);
     assert_eq!(super::check_compiler_entry(early.as_bytes()).unwrap_err(),

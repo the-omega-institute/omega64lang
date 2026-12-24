@@ -25000,6 +25000,15 @@ const OPERAND_CHECK:[Kind;9] = {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub closed spec fn name_branch(fs:Seq<Function>,row:usize,neg:usize) -> bool {
+    let c = fs[row as int].code@;
+    &&& row < fs.len() && c.len() > 26
+    &&& c[19].kind == Kind::Local(Local::Get(6)) && c[20].kind == Kind::Call(neg)
+    &&& c[21].kind == Kind::If(27) && c[22].kind is Text
+    &&& c[23].kind == Kind::Local(Local::Get(4)) && c[24].kind is Call
+    &&& c[25].kind == Kind::Op(23) && c[26].kind == Kind::End(None)
+}
+
 pub closed spec fn operand_diagnostic(fs:Seq<Function>,bytes:Seq<u8>,row:usize,msg:usize) -> bool {
     let c = fs[row as int].code@;
     let f = fs[msg as int];
@@ -25019,16 +25028,20 @@ pub closed spec fn operand_diagnostic(fs:Seq<Function>,bytes:Seq<u8>,row:usize,m
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> operand_diagnostic(fs@,bytes@,row,msg),
+    ensures ok ==> operand_diagnostic(fs@,bytes@,row,msg) && name_branch(fs@,row,neg),
 ))]
-fn check_operand_diagnostic(fs:&[Function],bytes:&[u8],row:usize,msg:usize) -> bool {
+fn check_operand_diagnostic(fs:&[Function],bytes:&[u8],row:usize,msg:usize,neg:usize) -> bool {
     use Local::{Get,Set};
     if msg >= row || row >= fs.len() { return false; }
     let c = &fs[row].code;
     let f = &fs[msg];
     let m = &f.code;
-    if c.len() <= 60 || !matches!(c[36].kind,Kind::Op(12))
-        || !matches!(c[37].kind,Kind::Local(Set(20)))
+    if c.len() <= 60
+        || !matches!(c[19].kind,Kind::Local(Get(6))) || !matches!(c[20].kind,Kind::Call(k) if k == neg)
+        || !matches!(c[21].kind,Kind::If(27)) || !check_column_text(c[22].kind,bytes,b"unknown operation")
+        || !matches!(c[23].kind,Kind::Local(Get(4))) || !matches!(c[24].kind,Kind::Call(k) if k == msg)
+        || !matches!(c[25].kind,Kind::Op(23)) || !matches!(c[26].kind,Kind::End(None))
+        || !matches!(c[36].kind,Kind::Op(12)) || !matches!(c[37].kind,Kind::Local(Set(20)))
         || !check_column_text(c[43].kind,bytes,OPERAND_ERROR_TEXT)
         || !matches!(c[50].kind,Kind::Call(id) if id == msg) { return false; }
     let mut i = 0usize;
@@ -25255,7 +25268,7 @@ pub closed spec fn layout_site(fs:Seq<Function>,id:usize,layout:usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> layout_site(fs@,id,layout),
+    ensures ok ==> layout_site(fs@,id,layout) && neg_code(fs@,neg),
 ))]
 fn check_layout_site(fs:&[Function],bytes:&[u8],id:usize,neg:usize,msg:usize,layout:usize) -> bool {
     use Local::{Get,Push};
@@ -25279,6 +25292,7 @@ fn check_layout_site(fs:&[Function],bytes:&[u8],id:usize,neg:usize,msg:usize,lay
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> field_sites(fs@,parse,line,fields,row) && operand_loop(fs@,row,number)
         && operand_diagnostic(fs@,bytes@,row,msg)
+        && name_branch(fs@,row,neg) && neg_code(fs@,neg)
         && view_buffer_code(fs@,row)
         && layout_site(fs@,row,layout)
         && operand_load(fs@,row,60,number)
@@ -25299,7 +25313,7 @@ pub fn check_operand_graph(fs:&[Function],parse:usize,line:usize,fields:usize,ro
     let writers = Writers { row, layout, message: msg };
     if !check_fields(fs,parse,line,fields,row) || !check_operand_loop(fs,row,number)
         || !check_unique_reader(fs,row,number)
-        || !check_operand_diagnostic(fs,bytes,row,msg) || !writers.check(fs)
+        || !check_operand_diagnostic(fs,bytes,row,msg,neg) || !writers.check(fs)
         || !check_layout_site(fs,bytes,row,neg,msg,layout)
         || !check_resolution(fs,row,width,accepts,neg,number,27,143) { return false; }
     #[cfg(verus_keep_ghost)]
@@ -28682,6 +28696,7 @@ impl RowTrace {
         &&& r.active.id == id && r.active.vm.frame.pc == 18 && r.callers == first.callers
         &&& r.active.vm.stack == q[e].active.vm.stack && r.active.vm.stack.len() > 0
         &&& w.active.id == id && w.active.vm.frame.pc == 19 && w.callers == first.callers
+        &&& w.active.slots.len() == 24
         &&& w.active.slots[6] == q[e].active.vm.stack.last()
     }
 
@@ -28753,6 +28768,102 @@ impl RowTrace {
         reveal(RowTrace::row_lookup);
     }
 
+    // Both arms of the check use the same return word. A successful
+    // prefix extending to the header rules out returning from on_line
+    // into fail, regardless of how many calls the diagnostic makes.
+    #[verifier::spinoff_prover]
+    proof fn name_nonzero(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        path:Seq<RowPoint>,i:int,h:int)
+        requires self.parse_steps(fs,bytes,t),self.parse_line_numbers(fs),
+            vm_prefix(fs,bytes,path),self.ordinary_parse_slice(fs,path,t),
+            name_branch(fs,id,called_at(fs,id,20)),neg_code(fs,called_at(fs,id,20)),
+            0 <= i <= h < self.ready.len(),self.points[h].active.vm.frame.pc == 30,
+            self.points[i].callers.len() == self.points[h].callers.len(),
+            self.points[i].active.id == id,self.points[i].active.vm.frame.pc == 19,
+            self.points[i].active.slots.len() == 24,
+        ensures i+7 < h, self.points[i].active.slots[6].value != 0, ({
+            let a = self.points[i];
+            let b = self.points[i+7];
+            &&& b.active.id == id && b.active.vm.frame.pc == 27
+            &&& b.callers == a.callers && b.active.slots == a.active.slots
+        }),
+    {
+        let q = self.points;
+        self.read_table(fs,bytes,t,i,6);
+        assert(i+1 < h);
+        self.layout_compare_neg(fs,bytes,t,called_at(fs,id,20),i+1,h);
+        assert(i+6 < h);
+        assert(self.edge(fs,bytes,i+6));
+        assert(q[i+6].moved(fs,bytes,q[i+7],self.ready[i+6]));
+        if q[i+7].active.vm.frame.pc == 22 {
+            assert(i+7 < h);
+            assert(self.edge(fs,bytes,i+7));
+            assert(q[i+8].active.vm.frame.pc == 23 && i+8 < h);
+            self.read_table(fs,bytes,t,i+8,4);
+            assert(i+9 < h);
+            self.raw_first(fs,bytes,t,i+9,h);
+            let j = self.raw_exit(i+9)+1;
+            assert(q[j].active.vm.frame.pc == 25 && j < h);
+            assert(q[j].active.kind(fs) == Kind::Op(23));
+            assert(path[120+j] == q[j]);
+            Self::launch_vm_step(fs,bytes,path,120+j);
+            assert(false);
+        }
+    }
+
+    // The first return of width updates arity only. At and after PC30
+    // the existing slot lock protects op, even across nested calls.
+    #[verifier::spinoff_prover]
+    proof fn name_width(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int,h:int)
+        requires self.parse_steps(fs,bytes,t), parse_write_code(fs,id),
+            width_site(fs,id,27,called_at(fs,id,28)),
+            0 <= i < h < self.ready.len(),self.points[h].active.vm.frame.pc == 30,
+            self.points[i].callers.len() == self.points[h].callers.len(),
+            self.points[i].active.id == id,self.points[i].active.vm.frame.pc == 27,
+            self.points[i].active.slots.len() == 24,
+            self.parse_write_inside(fs,i,h,self.points[i].callers.len()),
+        ensures self.points[h].active.slots[6] == self.points[i].active.slots[6],
+    {
+        let q = self.points;
+        let d = q[i].callers.len();
+        self.read_table(fs,bytes,t,i,6);
+        assert(i+1 < h);
+        self.raw_first(fs,bytes,t,i+1,h);
+        let j = self.raw_exit(i+1)+1;
+        assert(q[j].active.vm.frame.pc == 29 && j < h);
+        self.ordinary(fs,bytes,t,j);
+        assert(q[j+1].active.slots == q[j].active.slots.update(7,q[j].active.vm.stack.last()));
+        assert(q[j+1].active.slots[6] == q[i].active.slots[6]);
+        self.parse_write_live(fs,bytes,t,j+1,h,30,24,6);
+        self.saved_slot(fs,bytes,t,j+1,h,d,6,h);
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn name_header(self,v:ParseVisits) -> bool {
+        let e = self.raw_exit(v.load+18);
+        let op = self.points[e].active.vm.stack.last();
+        &&& op.value != 0 && self.points[v.header].active.slots[6] == op
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn name_saved(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        path:Seq<RowPoint>,v:ParseVisits)
+        requires self.parse_steps(fs,bytes,t),self.parse_line_numbers(fs),
+            vm_prefix(fs,bytes,path),self.ordinary_parse_slice(fs,path,t),
+            parse_write_code(fs,id),name_branch(fs,id,called_at(fs,id,20)),
+            neg_code(fs,called_at(fs,id,20)),width_site(fs,id,27,called_at(fs,id,28)),
+            self.row_lookup(fs,id,v),self.points[v.header].active.vm.frame.pc == 30,
+            self.points[v.load+6].callers.len() == self.points[v.header].callers.len(),
+            self.parse_write_inside(fs,v.load+6,v.header,self.points[v.header].callers.len()),
+        ensures self.name_header(v),
+    {
+        reveal(RowTrace::row_lookup);
+        let i = self.raw_exit(v.load+18)+2;
+        self.name_nonzero(fs,bytes,t,id,path,i,v.header);
+        self.name_width(fs,bytes,t,id,i+7,v.header);
+        reveal(RowTrace::name_header);
+    }
+
     // The first field of the actual parse_row call, before any lookup.
     #[verifier::opaque]
     pub open spec fn row_name(self,v:ParseVisits,op:u64) -> bool {
@@ -28780,6 +28891,7 @@ impl RowTrace {
         node:crate::business_graph::RawNode,views:Seq<Layout>,k:int,line:u64) -> bool {
         &&& self.row_name(v,node.op)
         &&& self.row_lookup(fs,id,v)
+        &&& self.name_header(v)
         &&& self.row_view_buffer(id,v)
         &&& self.row_layout_input(fs,id,v,node.op,line,operand_view(node.refs,0,node.x,views,k).unwrap(),
             operand_view(node.refs,1,node.y,views,k).unwrap(),operand_view(node.refs,2,node.z,views,k).unwrap())
@@ -31872,6 +31984,8 @@ impl RowTrace {
         &&& layout_site(fs,id,called_at(fs,id,204))
         &&& layout_counter(fs,called_at(fs,id,204))
         &&& operation_site(fs[id as int].code@)
+        &&& name_branch(fs,id,called_at(fs,id,20)) && neg_code(fs,called_at(fs,id,20))
+        &&& width_site(fs,id,27,called_at(fs,id,28))
         &&& raw_slot_code(fs,id,143) && flags_code(fs,id)
         &&& number_accum_code(fs,called_at(fs,id,102))
         &&& forall |k:int| 0 <= k < rows.len() ==>
@@ -43246,6 +43360,7 @@ impl RowTrace {
         // The saved class is still unknown here.
         self.parse_write_bind(fs,bytes,t,row,rows,c,k);
         self.name_entry(fs,bytes,t,row,rows[k]);
+        self.name_saved(fs,bytes,t,row,v,rows[k]);
         a.view_buffer_row(self,fs,bytes,t,row,number,rows[k]);
         a.view_three(self,fs,bytes,v,t,row,number,w,rows[k]);
         crate::business_input::bound_row(s,c,nodes,obs,views,k);
