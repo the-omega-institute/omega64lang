@@ -58,7 +58,10 @@ struct ParseVisit {
 struct ParseStacks {
     row: usize,
     number: usize,
-    inputs: Vec<(usize, Vec<u8>, u64, u64)>,
+    digit: usize,
+    digits: Vec<(usize, u64)>,
+    inputs: Vec<(usize, Vec<u8>, [u64; 3])>,
+    accumulator: Vec<(usize, [u64; 3], Vec<u64>)>,
     records: Vec<(usize, Vec<Word>)>,
     operands: Vec<(usize, Word)>,
 }
@@ -412,7 +415,17 @@ impl Interpreter<'_> {
             if let (Some(step), Some(watch)) = (observed, &mut self.stats.parse_stacks) {
                 if id == watch.number && frame.pc == 0 {
                     let token = buffer_bytes(&self.heap, slots[0].value).unwrap();
-                    watch.inputs.push((step, token, slots[1].value, slots[2].value));
+                    watch.inputs.push((step, token, [0, 1, 2].map(|i| slots[i].value)));
+                }
+                if id == watch.digit && frame.pc == 0 {
+                    watch.digits.push((step, slots[0].value));
+                }
+                if id == watch.number && matches!(frame.pc, 22 | 41) {
+                    watch.digits.push((step, slots[5].value));
+                }
+                if id == watch.number && matches!(frame.pc, 9..=15 | 17..=21 | 41..=53) {
+                    let words = stack[frame.base..].iter().map(|w| w.value).collect();
+                    watch.accumulator.push((step, [0, 1, 4].map(|i| slots[i].value), words));
                 }
                 if id == watch.row {
                     match frame.pc {
@@ -7754,14 +7767,23 @@ mod call_regressions {
         let number = front_id(&fs, "fn number ");
         let neg = front_id(&fs, "fn not ");
         let digit = front_id(&fs, "fn digit ");
+        let between = front_id(&fs, "fn between ");
         for b in 0..=255u8 {
-            let mut vm = interpreter(&fs, TICK_LIMIT);
+            let expected = match b { b'A' => Some(2), b'a' => Some(3), _ => None };
+            let mut vm = if expected.is_some() { traced_interpreter(&fs, TICK_LIMIT) }
+                else { interpreter(&fs, TICK_LIMIT) };
             vm.bytes = COMPILER.as_bytes();
             let mut stack = vec![literal(u64::from(b))];
             vm.call(number, digit, ROOT_FRAME, &mut stack, |e| e).unwrap();
             assert_eq!(stack.len(), 1);
             let want = char::from(b).to_digit(16).unwrap_or(16);
             assert_eq!(stack[0].value, u64::from(want), "byte {b}");
+            if let Some(count) = expected {
+                let trace = vm.stats.selector.unwrap();
+                let ranges = trace.steps.iter().filter(|s| s.id == between && s.frame.pc == 0).count();
+                assert_eq!(ranges, count);
+                eprintln!("byte={b} ranges={ranges} digit={want}");
+            }
         }
         for (from, to) in [
             ("b 97 102 between", "b 97 101 between"),
@@ -7774,6 +7796,7 @@ mod call_regressions {
             ("d base lt not if err fail", "d base lt not if token fail"),
             ("d minus base div n lt", "d minus base div n eq"),
             ("n base times d plus", "n base plus d plus"),
+            ("n base times d plus >n", "n base times d plus >d"),
             ("i 1 plus >i\n  end n\n;", "i 2 plus >i\n  end n\n;"),
             ("i 1 plus >i\n  end n\n;", "i 1 plus >i\n  end d\n;"),
         ] {
@@ -10134,8 +10157,11 @@ mod call_regressions {
         let mut input = interpreter(&fs, budget);
         let row = front_id(&fs, "fn parse_row ");
         let number = front_id(&fs, "fn number ");
+        let digit = front_id(&fs, "fn digit ");
+        let between = front_id(&fs, "fn between ");
         input.stats.parse_stacks = Some(ParseStacks {
-            row, number, inputs: Vec::new(), records: Vec::new(), operands: Vec::new(),
+            row, number, digit, digits: Vec::new(), inputs: Vec::new(), accumulator: Vec::new(),
+            records: Vec::new(), operands: Vec::new(),
         });
         input.stats.selector = Some(SelectorTrace {
             parent: parse, parent_frame_start: 119, cuts: vec![1, 29, 35, 44, 45, 51], steps: Vec::new(),
@@ -10204,11 +10230,14 @@ mod call_regressions {
         assert_eq!(vm.heap.buffers()[table.value as usize], rows);
         assert_eq!(fs[row].code[102].kind, Kind::Call(number));
         assert_eq!(fs[row].code[103].kind, Kind::Local(Local::Set(16)));
+        assert!(omega64lang_core::front_guard::check_number_read(&fs, number, neg));
         let snapshots = vm.stats.parse_stacks.as_ref().unwrap();
         assert_eq!(tokens.len(), 3*(rows.len()/11));
         assert_eq!(snapshots.inputs.len(), tokens.len());
         let records = &snapshots.records;
         let mut operands = snapshots.operands.iter().copied();
+        let mut digits = snapshots.digits.iter().copied();
+        let mut accumulator = snapshots.accumulator.iter();
         assert_eq!(records.len(), 4*(rows.len()/11));
         let mut tails = steps.iter().enumerate().filter(|(_, s)| s.id == row && s.frame.pc == 228);
         let mut previous_eval = None;
@@ -10236,7 +10265,7 @@ mod call_regressions {
                 let read = at(102);
                 assert!(head+5 <= field && field+4 <= args);
                 assert_eq!(args+4, read);
-                let (entry, token, start, radix) = &snapshots.inputs[3*i+k];
+                let (entry, token, [handle, start, radix]) = &snapshots.inputs[3*i+k];
                 assert_eq!(*entry, read+1);
                 assert_eq!((token.as_slice(), *start, *radix), tokens[3*i+k], "entry {entry}");
                 assert_eq!(token.starts_with(b"$"), rows[base+1] & (1<<k) != 0);
@@ -10249,6 +10278,82 @@ mod call_regressions {
                 assert_eq!(steps[read].after.unwrap().end, back);
                 let (step, raw) = operands.next().unwrap();
                 assert_eq!(step, back);
+                let mut cursor = *start;
+                let mut point = |pc, value, expected: &[u64]| {
+                    let &(j, slots, ref stack) = accumulator.next().unwrap();
+                    let s = &steps[j];
+                    assert_eq!((s.frame_start, s.frame.pc, slots, stack.as_slice()),
+                        (*entry, pc, [*handle, cursor, value], expected), "step {j}");
+                    // Set(1) at PC 50 commits the cursor for the next observation.
+                    if pc == 50 { cursor = cursor.checked_add(1).unwrap(); }
+                    j
+                };
+                let mut n = 0u64;
+                let len = token.len() as u64;
+                let mut reads = 0;
+                // Follow the observed branch to count reads, including a leading zero.
+                let exit = loop {
+                    let pos = *start + reads;
+                    let head = point(9, n, &[]);
+                    point(10, n, &[]);
+                    point(11, n, &[pos]);
+                    point(12, n, &[pos, *handle]);
+                    numeric(point(13, n, &[pos, len]), number, *entry, 13, 10);
+                    let test = point(14, n, &[u64::from(pos == len)]);
+                    let next = steps[test].after.unwrap().next.unwrap();
+                    eprintln!("entry={entry} head={head} reads={reads} pos={pos} len={len} next={next}");
+                    let branch = point(next, n, &[]);
+                    assert_eq!(branch, head+6);
+                    if next == 15 {
+                        assert_eq!(pos, len);
+                        break branch;
+                    }
+                    assert_eq!(next, 17);
+                    assert!(pos < len, "step {test} continued at {pos}/{len}");
+                    let byte = token[pos as usize];
+                    point(18, n, &[*handle]);
+                    let get = point(19, n, &[*handle, pos]);
+                    numeric(get, number, *entry, 19, 14);
+                    let d = u64::from(char::from(byte).to_digit(*radix as u32).unwrap());
+                    let call = point(20, n, &[u64::from(byte)]);
+                    assert_eq!(digits.next(), Some((call+1, u64::from(byte))));
+                    // not returns to between, then between returns to this digit frame.
+                    let resume = first_shallower(steps, call+1).unwrap();
+                    let inner = (call+1..resume).find(|&j| steps[j].after.unwrap().next.is_none()).unwrap();
+                    assert_eq!((steps[inner].id, steps[inner+1].id), (neg, between));
+                    let again = first_shallower(steps, inner+1).unwrap();
+                    assert_eq!(steps[again].frame_start, call+1);
+                    assert!(again < resume);
+                    assert_eq!(steps[call].after.unwrap().end, resume);
+                    assert_eq!(point(21, n, &[d]), resume);
+                    assert_eq!(digits.next(), Some((resume+1, d)));
+                    eprintln!("byte={byte} call={call} inner={inner} again={again} resume={resume} digit={d}");
+                    let product = n.checked_mul(*radix).unwrap();
+                    let sum = product.checked_add(d).unwrap();
+                    assert_eq!(digits.next(), Some((point(41, n, &[]), d)));
+                    point(42, n, &[n]);
+                    let mul = point(43, n, &[n, *radix]);
+                    numeric(mul, number, *entry, 43, 2);
+                    point(44, n, &[product]);
+                    numeric(point(45, n, &[product, d]), number, *entry, 45, 0);
+                    point(46, n, &[sum]);
+                    let saved = point(47, sum, &[]);
+                    point(48, sum, &[pos]);
+                    numeric(point(49, sum, &[pos, 1]), number, *entry, 49, 0);
+                    point(50, sum, &[pos+1]);
+                    point(51, sum, &[]);
+                    eprintln!("entry={entry} get={get} handle={handle} pos={pos} byte={byte}");
+                    eprintln!("entry={entry} mul={mul} saved={saved} {n}*{radix}+{d}={sum}");
+                    n = sum;
+                    reads += 1;
+                };
+                let last = point(52, n, &[]);
+                assert_eq!(last, exit+1);
+                assert_eq!(point(53, n, &[n]), last+1);
+                assert_eq!(back, last+2);
+                assert_eq!(cursor, len);
+                eprintln!("entry={entry} last={last} handle={handle} cursor={cursor}");
+                assert_eq!(raw.value, n);
                 let store = at(154);
                 assert_eq!(operands.next(), Some((store, raw)));
                 assert_eq!(raw.value, rows[base+2+k]);
@@ -10293,6 +10398,8 @@ mod call_regressions {
         }
         assert!(tails.next().is_none());
         assert!(operands.next().is_none());
+        assert!(accumulator.next().is_none());
+        assert!(digits.next().is_none());
         for &(_, line, _, count) in &trace.physical {
             let Some(n) = count else { continue; };
             assert_eq!(take(29), [literal(n as u64)]);
