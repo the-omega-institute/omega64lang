@@ -8,6 +8,12 @@ use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 mod line_progress;
 #[cfg(verus_keep_ghost)]
+mod plain;
+#[cfg(verus_keep_ghost)]
+mod replay_link;
+#[cfg(verus_keep_ghost)]
+mod field_progress;
+#[cfg(verus_keep_ghost)]
 use crate::business_graph::{accepts_slot, machine_arity};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
