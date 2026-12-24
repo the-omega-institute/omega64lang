@@ -5,7 +5,7 @@ use omega64lang_core::business_bounds::{
     MACHINE_FUEL_BOUND, ordinary_front_line_visits,
 };
 use omega64lang_core::front_guard::{
-    check_clock_row, CLOCK_COVERED_FUEL, CLOCK_DISPATCH_FUEL,
+    check_clock_row, clock_selector_cost, CLOCK_COVERED_FUEL, CLOCK_DISPATCH_FUEL,
 };
 use std::collections::BTreeMap;
 
@@ -2024,7 +2024,29 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
     ordinary_meter(&Meter::new());
 }
 
-fn ordinary_meter(meter: &Meter<'_>) -> u64 {
+fn clock_selector_spans(
+    meter: &Meter<'_>, calls: &BTreeMap<usize, u64>, call: usize,
+) -> Option<(u64, u64)> {
+    let code = &meter.functions[meter.indices["sel_column_proofs"]].code;
+    let head = code.iter().position(|ins| ins.kind == Kind::Loop)?;
+    let end = code.iter().position(|ins| ins.kind == Kind::End(Some(head)))?;
+
+    // A generic zero placeholder is charged under a different schedule.
+    // Calls target earlier declarations, so a helper's price is usable
+    // here only if all its callees already have usable prices.
+    let mut prices = Vec::with_capacity(meter.functions.len());
+    for (id, function) in meter.functions.iter().enumerate() {
+        let price = calls.get(&id).copied().unwrap_or(0);
+        let complete = price != 0 && function.code.iter().all(|ins| match ins.kind {
+            Kind::Call(callee) => prices.get(callee).is_some_and(|&price| price != 0),
+            _ => true,
+        });
+        prices.push(if complete { price } else { 0 });
+    }
+    clock_selector_cost(code, head, call, end, &prices)
+}
+
+fn ordinary_meter(meter: &Meter<'_>) -> (u64, u64, u64) {
     let parent = meter.indices["sel_column_proofs"];
     let clock = meter.indices["clock_board"];
     let code = &meter.functions[parent].code;
@@ -2033,6 +2055,8 @@ fn ordinary_meter(meter: &Meter<'_>) -> u64 {
     let branch = call - 9;
 
     let calls = compiler_calls(meter);
+    let (before, after) = clock_selector_spans(meter, &calls, call)
+        .expect("clock selector spans must have valid per-call prices");
     let line_end = |n| meter.cost("line_end", &[n], &calls);
     let fields_of = |outer, inner| meter.cost("fields_of", &[outer, inner], &calls);
     let parse = |n| meter.cost("parse", &[n], &calls);
@@ -2078,22 +2102,23 @@ fn ordinary_meter(meter: &Meter<'_>) -> u64 {
     assert!(fixed <= FUEL_FIXED);
 
     let non_clock = row_outside_boards + (boards(1, Some((branch, false))) - board_setup);
-    let clock_row = row_outside_boards + (boards(1, Some((branch, true))) - board_setup);
     let dispatch_ticks = code[dispatch..call].iter().map(|ins| match ins.kind {
         Kind::If(_) => 1,
         kind => instruction_ticks(kind, &calls),
     }).sum::<u64>();
     assert_eq!(dispatch_ticks, CLOCK_DISPATCH_FUEL);
+    let rest = row_outside_boards.checked_add(before)
+        .and_then(|ticks| ticks.checked_add(after))
+        .expect("clock row rest price overflow");
     // The child bound already includes its argument pops on entry.
-    let rest = clock_row.checked_sub(dispatch_ticks + calls[&clock])
-        .expect("clock row must include its dispatch and child");
+    let clock_row = u128::from(rest) + u128::from(dispatch_ticks) + u128::from(calls[&clock]);
     let covered_row = u128::from(rest) + u128::from(CLOCK_DISPATCH_FUEL) + u128::from(CLOCK_COVERED_FUEL);
-    println!("non-clock row {non_clock}, clock row {clock_row}, rest {rest}, covered row {covered_row}");
+    println!("non-clock row {non_clock}, clock row {clock_row}, rest {rest}, covered row {covered_row}, selector spans {before}/{after}");
     assert!(check_clock_row(rest), "checked clock row exceeds FUEL_PER_ROW");
     assert!(non_clock <= FUEL_PER_ROW);
     assert!(per_row <= FUEL_PER_ROW);
     println!("source byte {per_byte}, physical line {per_line}, row {per_row}, fixed {fixed}");
-    rest
+    (before, after, rest)
 }
 
 #[test]
@@ -2141,12 +2166,12 @@ fn clock_row_rejects_substituting_the_second_operand_for_the_first() {
 
 #[test]
 fn clock_row_measures_the_tick_arm_and_excludes_work_in_the_other_arm() {
-    let rest = ordinary_meter(&Meter::new());
-    assert_eq!(rest, 5152);
+    let prices = ordinary_meter(&Meter::new());
+    assert_eq!(prices, (551, 415, 5152));
     let changed = COMPILER.replace("else\n      op 1 eq if 9241421688590303745 >y end",
         "else\n      0 drop op 1 eq if 9241421688590303745 >y end");
     assert_ne!(changed, COMPILER);
-    assert_eq!(ordinary_meter(&Meter::parse(&changed)), rest);
+    assert_eq!(ordinary_meter(&Meter::parse(&changed)), prices);
 }
 
 fn clock_row_with_added_work(work: &str) -> String {
@@ -2157,12 +2182,52 @@ fn clock_row_with_added_work(work: &str) -> String {
 }
 
 #[test]
+#[should_panic(expected = "clock selector spans must have valid per-call prices")]
+fn clock_row_rejects_an_unpriced_scan_in_the_shared_tail() {
+    let changed = clock_row_with_added_work("nodes 0 line_end drop ");
+    for input in ["tick 10 5 0\n", "tick 10 5 0\ntick 9 9 0\n"] {
+        let base = replay_column_run(COMPILER, input);
+        let extra = replay_column_run(&changed, input);
+        assert_eq!(base.files, extra.files);
+        let added = extra.stats.ticks - base.stats.ticks;
+        assert!(added > 4 * input.lines().count());
+        println!(
+            "input {input:?}: VM base {}, changed {}, added {added}, same outputs",
+            base.stats.ticks, extra.stats.ticks
+        );
+    }
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock selector spans must have valid per-call prices")]
+fn clock_row_rejects_a_priced_helper_wrapping_an_unpriced_scan() {
+    let header = "fn node_fields nodes names views rows row at | k :";
+    let changed = COMPILER.replacen(header, &format!("{header} nodes 0 line_end drop"), 1);
+    assert_ne!(changed, COMPILER);
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+fn clock_row_selector_spans_reject_missing_and_overflowing_prices() {
+    let meter = Meter::new();
+    let parent = meter.indices["sel_column_proofs"];
+    let clock = meter.indices["clock_board"];
+    let call = super::clock_call(&meter.functions, parent, clock).unwrap();
+    let mut calls = compiler_calls(&meter);
+    let fields = meter.indices["node_fields"];
+    assert!(calls.remove(&fields).is_some());
+    assert_eq!(clock_selector_spans(&meter, &calls, call), None);
+    calls.insert(fields, u64::MAX);
+    assert_eq!(clock_selector_spans(&meter, &calls, call), None);
+}
+
+#[test]
 fn clock_row_accepts_the_exact_row_limit_with_added_work() {
     assert!(!omega64lang_core::front_guard::check_clock_row(u64::MAX));
     // A literal and drop cost 3. Reading and restoring x costs 2.
     let changed = clock_row_with_added_work(&format!("{}x >x ", "0 drop ".repeat(46)));
-    let rest = ordinary_meter(&Meter::parse(&changed));
-    assert_eq!(rest, 5152 + 140);
+    assert_eq!(ordinary_meter(&Meter::parse(&changed)), (551, 415 + 140, 5152 + 140));
 }
 
 #[test]
@@ -2198,22 +2263,24 @@ fn replay_columns(input: &str) -> (String, String) {
 }
 
 fn replay_artifacts(input: &str) -> (String, String, String) {
-    let compiler = Meter::new();
-    let start = compiler.functions.last().unwrap().pos;
+    let run = replay_column_run(COMPILER, input);
+    let spec = String::from_utf8(run.files["program.rs"].clone()).unwrap();
+    let joined = String::from_utf8(run.files["program.nodes"].clone()).unwrap();
+    let (proof, nodes) = joined.split_once('\0').unwrap();
+    (spec, proof.to_owned(), nodes.to_owned())
+}
+
+fn replay_column_run(compiler: &str, input: &str) -> super::replay::Run {
+    let start = Meter::parse(compiler).functions.last().unwrap().pos;
     // Reuse the self replay's two in-memory output slots for the specimen.
     let source = format!(
         "{}fn main | rows spec proof nodes : @{input}@ op_names parse >rows \
          buf >spec buf >proof buf >nodes rows spec proof nodes op_names sel_column_proofs drop \
          `program.rs` spec save proof 0 push proof nodes cat `program.nodes` proof save 0 ;\n",
-        &COMPILER[..start]
+        &compiler[..start]
     );
     let meter = Meter::parse(&source);
-    let run = super::replay::replay(&meter.functions, source.as_bytes(), COMPILER_FUEL as usize)
-        .unwrap();
-    let spec = String::from_utf8(run.files["program.rs"].clone()).unwrap();
-    let joined = String::from_utf8(run.files["program.nodes"].clone()).unwrap();
-    let (proof, nodes) = joined.split_once('\0').unwrap();
-    (spec, proof.to_owned(), nodes.to_owned())
+    super::replay::replay(&meter.functions, source.as_bytes(), COMPILER_FUEL as usize).unwrap()
 }
 
 #[test]

@@ -18826,6 +18826,105 @@ fn check_length_loop(c:&[crate::procedure::Instruction],head:usize,index:usize,t
         && matches!(leave,Kind::Break(k) if k == exit)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn selector_tick(k:Kind,fees:Seq<u64>) -> int {
+    match k {
+        Kind::Call(id) => if id < fees.len() && fees[id as int] > 0 {fees[id as int] as int} else {-1},
+        _ => match crate::procedure::data_cost(k,PRIMITIVES@) {
+            Some((_,_,ticks)) => ticks as int,
+            None => -1,
+        },
+    }
+}
+
+spec fn selector_sum(c:Seq<Instruction>,fees:Seq<u64>,start:int,end:int) -> int
+    decreases end-start,
+{
+    if end <= start {0} else {
+        selector_sum(c,fees,start,end-1)+selector_tick(c[end-1].kind,fees)
+    }
+}
+
+pub closed spec fn selector_rates(c:Seq<Instruction>,head:int,call:int,end:int,
+    fees:Seq<u64>,before:u64,after:u64) -> bool {
+    &&& length_loop_code(c,head,5,0,end+1) && head+8 <= call-12 && call+3 < end
+    &&& c[end].kind == Kind::End(Some(head as usize))
+    &&& c[call+1].kind == Kind::Op(22)
+    &&& before == 11+selector_sum(c,fees,head+8,call-12)
+    &&& match c[call+2].kind {
+        Kind::Else(dst) => call+3 < dst <= end && after == 2+selector_sum(c,fees,dst as int,end),
+        _ => false,
+    }
+}
+}
+
+// The two straight runs around the selected arm have no loop or branch.
+// A helper's entry pops are already part of its whole-call price. Zero
+// denotes work charged by another schedule and is unavailable here.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires start <= end <= c.len(),
+    ensures out.is_some() ==> out.unwrap() == base+selector_sum(c@,fees@,start as int,end as int),
+))]
+fn selector_span(c:&[crate::procedure::Instruction],fees:&[u64],start:usize,end:usize,base:u64)
+    -> Option<u64>
+{
+    let mut i = start;
+    let mut sum = base;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant start <= i <= end <= c.len(),
+            sum == base+selector_sum(c@,fees@,start as int,i as int),
+        decreases end-i,
+    ))]
+    while i < end {
+        let kind = c[i].kind;
+        let price = match kind {
+            Kind::Local(_) | Kind::Text {..} => 1,
+            Kind::Op(op) => {
+                if op >= crate::procedure::PRIMITIVES.len() { return None; }
+                let (_,take,give) = crate::procedure::PRIMITIVES[op];
+                if take > 4 || give > 1 { return None; }
+                1+take as u64+give as u64
+            },
+            Kind::Call(id) => {
+                if id >= fees.len() || fees[id] == 0 { return None; }
+                fees[id]
+            },
+            _ => return None,
+        };
+        if sum > u64::MAX-price { return None; }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(selector_tick(c@[i as int].kind,fees@) == price);
+            assert(selector_sum(c@,fees@,start as int,i+1) == sum-base+price);
+        }
+        sum += price;
+        i += 1;
+    }
+    Some(sum)
+}
+
+/// Successful tick visit from the loop head to Get(op), then from
+/// clock_board's return to the next head. The final exit is separate.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> selector_rates(c@,head as int,call as int,end as int,
+        fees@,out.unwrap().0,out.unwrap().1),
+))]
+pub fn clock_selector_cost(c:&[crate::procedure::Instruction],head:usize,call:usize,end:usize,
+    fees:&[u64]) -> Option<(u64,u64)> {
+    if end >= c.len() || call >= end || end-call <= 3 || call < 12
+        || !check_length_loop(c,head,5,0,end+1) || head+8 > call-12
+        || !matches!(c[call+1].kind,Kind::Op(22)) { return None; }
+    let back = c[end].kind;
+    if !matches!(back,Kind::End(Some(i)) if i == head) { return None; }
+    let arm = c[call+2].kind;
+    let Kind::Else(dst) = arm else { return None; };
+    if dst <= call+3 || dst > end { return None; }
+    let Some(before) = selector_span(c,fees,head+8,call-12,11) else { return None; };
+    let Some(after) = selector_span(c,fees,dst,end,2) else { return None; };
+    Some((before,after))
+}
+
 /// Only the length check may leave the outer loop. Nested column
 /// branches must rejoin before the cursor advances.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==>
@@ -18909,6 +19008,201 @@ verus! {
 
 pub open spec fn clock_row_space(rest:u64) -> bool {
     rest + CLOCK_DISPATCH_FUEL + CLOCK_COVERED_FUEL <= crate::business_bounds::FUEL_PER_ROW
+}
+
+impl RowTrace {
+    // The cut points are parent instructions in the same execution.
+    // A data step has the VM's committed data effect. A call covers
+    // entry, the helper's execution and the matching resume. Its local
+    // bound includes the pops, starting at the parent's Call.
+    #[verifier::opaque]
+    spec fn selector_step(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int) -> bool {
+        let a = self.points[i];
+        let b = self.points[j];
+        let k = a.active.kind(fs);
+        let vm = a.active.vm;
+        let ready = self.ready[i];
+        &&& 0 <= i < j < self.points.len() && self.points.len() == self.ready.len()+1
+        &&& a.active.id < fs.len() && vm.frame.pc < fs[a.active.id as int].code@.len()
+        &&& match k {
+            Kind::Call(id) => {
+                let enter = self.points[i+1];
+                let exit = self.points[j-1];
+                &&& i+2 <= j && a.call(fs,enter)
+                &&& exit.active.id == id && exit.callers == enter.callers && exit.resume(fs,b)
+                &&& forall |r:int| i+1 <= r < j-1 ==> #[trigger] self.edge(fs,bytes,r)
+                    && self.points[r].callers.len() >= enter.callers.len()
+                &&& id < fees.len() && fees[id as int] > 0
+                &&& vm.fuel <= exit.active.vm.fuel+fees[id as int]
+            },
+            _ => j == i+1 && a.moved(fs,bytes,b,ready)
+                && crate::procedure::data_effect(k,PRIMITIVES@,vm.frame.base,
+                    vm.stack,vm.fuel,ready.stack,ready.fuel),
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn selector_advance(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int)
+        requires self.selector_step(fs,bytes,fees,i,j),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[j];
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
+            &&& a.active.vm.fuel <= b.active.vm.fuel+selector_tick(a.active.kind(fs),fees)
+        }),
+    {
+        reveal(RowTrace::selector_step);
+        let a = self.points[i];
+        let b = self.points[j];
+        let k = a.active.kind(fs);
+        if let Kind::Call(id) = k {
+            let exit = self.points[j-1];
+            assert(exit.callers.last() == a.active);
+            assert(exit.callers.drop_last() =~= a.callers);
+            assert(b.active.vm.fuel == exit.active.vm.fuel);
+        } else {
+            assert(crate::procedure::data_cost(k,PRIMITIVES@).is_some());
+            assert(matches!(k,Kind::Local(_) | Kind::Text {..} | Kind::Op(_)));
+            assert(b.active.vm.fuel == self.ready[i].fuel);
+        }
+    }
+
+    // Derive the length from the visits. Nested frames never count
+    // as additional parent PCs even when their numeric PCs coincide.
+    proof fn selector_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,cuts:Seq<int>,n:int)
+        requires 0 <= n < cuts.len(),
+            forall |r:int| 0 <= r < n ==> self.selector_step(fs,bytes,fees,#[trigger] cuts[r],cuts[r+1]),
+        ensures ({
+            let a = self.points[cuts[0]];
+            let b = self.points[cuts[n]];
+            let pc = a.active.vm.frame.pc;
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.active.vm.frame.pc == pc+n
+            &&& a.active.vm.fuel <= b.active.vm.fuel
+                +selector_sum(fs[a.active.id as int].code@,fees,pc as int,pc+n)
+        }),
+        decreases n,
+    {
+        if n > 0 {
+            self.selector_prefix(fs,bytes,fees,cuts,n-1);
+            assert(self.selector_step(fs,bytes,fees,cuts[n-1],cuts[n]));
+            self.selector_advance(fs,bytes,fees,cuts[n-1],cuts[n]);
+        }
+    }
+}
+
+// The prefix is a slice of the existing source-to-dispatch trace.
+// The continuation starts at the very same clock Finish. Its first
+// parent instruction is drop, followed by Else and the common tail.
+pub struct SelectorVisit {
+    pub head: int,
+    pub end: int,
+    pub fees: Seq<u64>,
+    pub before: u64,
+    pub after: u64,
+    pub front: Seq<int>,
+    pub back: Seq<int>,
+    pub tail: RowTrace,
+}
+
+impl SelectorVisit {
+    pub open spec fn start(self,path:RowTrace) -> RowPoint {
+        path.points[self.front[0]-6]
+    }
+
+    pub open spec fn next(self) -> RowPoint {
+        self.tail.points.last()
+    }
+
+    pub open spec fn fits(self,outside:u64) -> bool {
+        let rest = outside+self.before+self.after;
+        rest <= u64::MAX && clock_row_space(rest as u64)
+    }
+
+    spec fn guard(self,path:RowTrace) -> RowTrace {
+        let k = self.front[0];
+        RowTrace {points:path.points.subrange(k-6,k+1),ready:path.ready.subrange(k-6,k)}
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn records(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,
+        path:RowTrace,finish:RowPoint) -> bool {
+        let x = self.front;
+        let y = self.back;
+        let q = self.tail;
+        let p = q.points;
+        let call = path.points.last();
+        let a = self.start(path);
+        let l = a.active;
+        &&& parent < fs.len() && call.active.id == parent
+        &&& selector_rates(fs[parent as int].code@,self.head,call.active.vm.frame.pc as int,
+            self.end,self.fees,self.before,self.after)
+        &&& x.len() > 0 && 6 <= x[0] <= x.last() == path.ready.len()-12
+        &&& path.points.len() == path.ready.len()+1
+        &&& l.id == parent && l.vm.frame.pc == self.head && l.slots.len() > 5
+        &&& l.vm.stack.len() == l.vm.frame.base && a.heaps.len() > 0 && a.heaps.last().valid()
+        &&& self.guard(path).length_test_steps(fs,parent,path.points[x[0]])
+        &&& forall |r:int| 0 <= r < x.len()-1 ==>
+            path.selector_step(fs,bytes,self.fees,#[trigger] x[r],x[r+1])
+        &&& p.len() == q.ready.len()+1 && p.len() >= 5 && p[0] == finish
+        &&& finish.callers == call.callers.push(call.active) && finish.resume(fs,p[1])
+        &&& q.selector_step(fs,bytes,self.fees,1,2) && string_dispatch(fs,parent,p[2],p[3])
+        &&& y.len() > 0 && y[0] == 3 && y.last() == p.len()-2
+        &&& forall |r:int| 0 <= r < y.len()-1 ==>
+            q.selector_step(fs,bytes,self.fees,#[trigger] y[r],y[r+1])
+        &&& p[y.last()].active.vm.frame.pc == self.end
+        &&& string_dispatch(fs,parent,p[y.last()],p.last())
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn before_ticks(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,path:RowTrace,
+        finish:RowPoint)
+        requires self.records(fs,bytes,parent,path,finish),
+            path.points[path.ready.len()-12].active.vm.frame.pc+12 == path.points.last().active.vm.frame.pc,
+        ensures self.start(path).active.vm.fuel <=
+            path.points[path.ready.len()-12].active.vm.fuel+self.before,
+            self.start(path).callers == path.points[path.ready.len()-12].callers,
+    {
+        reveal(SelectorVisit::records);
+        let x = self.front;
+        let c = path.points.last().active.vm.frame.pc;
+        let g = self.guard(path);
+        let b = path.points[x[0]];
+        assert(g.points[0] == self.start(path));
+        g.length_test_branch(fs,parent,self.head,5,0,self.end+1,b);
+        path.selector_prefix(fs,bytes,self.fees,x,x.len()-1);
+        assert(b.active.vm.frame.pc == self.head+8);
+        assert(b.active.vm.frame.pc+x.len()-1 == c-12);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn after_ticks(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,path:RowTrace,
+        finish:RowPoint)
+        requires self.records(fs,bytes,parent,path,finish),
+            matches!(path.points.last().active.kind(fs),Kind::Call(_)),
+        ensures finish.active.vm.fuel <= self.next().active.vm.fuel+self.after,
+            self.next().active.vm.frame.pc == self.head && self.next().active.id == parent,
+            self.next().callers == path.points.last().callers,
+    {
+        reveal(SelectorVisit::records);
+        let a = path.points.last();
+        let c = a.active.vm.frame.pc;
+        let p = self.tail.points;
+        let y = self.back;
+        assert(finish.callers.last() == a.active);
+        assert(finish.callers.drop_last() =~= a.callers);
+        assert(p[1].active.vm.fuel == finish.active.vm.fuel && p[1].active.vm.frame.pc == c+1);
+        self.tail.selector_advance(fs,bytes,self.fees,1,2);
+        crate::audit_rules::drop_row();
+        assert(p[1].active.vm.fuel <= p[2].active.vm.fuel+2);
+        assert(p[2].active.vm.frame.pc == c+2);
+        let d = p[3].active.vm.frame.pc;
+        assert(fs[parent as int].code@[c+2].kind == Kind::Else(d));
+        self.tail.selector_prefix(fs,bytes,self.fees,y,y.len()-1);
+        assert(d+y.len()-1 == self.end);
+        assert(p[y.last()].active.kind(fs) == Kind::End(Some(self.head as usize)));
+    }
 }
 
 pub open spec fn clock_site(fs:Seq<Function>,parent:usize,clock:usize,pc:int) -> bool {
@@ -19016,6 +19310,7 @@ impl RowTrace {
             let r = self.ready.len()-12;
             let a = self.points[r];
             let b = self.points[r+4];
+            &&& b.callers == a.callers
             &&& b.active.id == parent && b.callers.len() == self.points[1].callers.len()
             &&& b.active.vm.frame.pc == a.active.vm.frame.pc+4
             &&& b.active.vm.fuel+7 == a.active.vm.fuel
@@ -19031,8 +19326,9 @@ impl RowTrace {
         let z = self.points[r+4];
         let s = a.active.vm.stack;
         let l = a.active.slots;
-        self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
-        assert(a.active.id == parent && l.len() == 36);
+        assert(a.active.id == parent && l.len() == 36) by {
+            self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
+        }
         self.read_table(fs,bytes,t,r,7);
         assert(self.edge(fs,bytes,r+1));
         assert(b.moved(fs,bytes,c,self.ready[r+1]));
@@ -19042,6 +19338,7 @@ impl RowTrace {
         blank_binary(fs,parent,c.active.vm,e.active.vm,s,l[7],arg(14),10);
         assert(self.edge(fs,bytes,r+3));
         assert(e.moved(fs,bytes,z,self.ready[r+3]));
+        assert(z.callers == e.callers && e.callers == c.callers && c.callers == b.callers && b.callers == a.callers);
         assert(l[7].value == 14);
         assert(e.active.vm.stack.last().value == 1);
         assert(ext_equal(e.active.vm.stack.drop_last(),s));
@@ -19059,6 +19356,7 @@ impl RowTrace {
             let a = self.points[self.ready.len()-8].active;
             let m = a.slots;
             let b = self.points.last().active;
+            &&& self.points.last().callers == self.points[self.ready.len()-8].callers
             &&& b.id == parent && b.kind(fs) == Kind::Call(clock)
             &&& b.vm.frame.pc == a.vm.frame.pc+8 && b.vm.fuel+8 == a.vm.fuel
             &&& b.vm.stack == a.vm.stack.push(m[8]).push(m[9]).push(m[23]).push(m[24])
@@ -19090,6 +19388,7 @@ impl RowTrace {
             let a = self.points[self.ready.len()-12].active;
             let b = self.points.last().active;
             let m = child.active.slots;
+            &&& self.points.last().callers == self.points[self.ready.len()-12].callers
             &&& b.id == parent && b.kind(fs) == Kind::Call(clock)
             &&& b.vm.frame.pc == a.vm.frame.pc+12 && b.vm.fuel+15 == a.vm.fuel
             &&& child.active.id == clock && child.active.vm.fuel+8 == b.vm.fuel
@@ -19106,12 +19405,17 @@ impl RowTrace {
         let t = l[25].value;
         self.column_values(fs,bytes,t,parent,p,14,x,y,out);
         self.clock_arm(fs,bytes,t,parent,clock,p);
-        self.saved_slot(fs,bytes,t,1,j,d,3,j);
-        self.saved_slot(fs,bytes,t,1,j,d,23,j);
-        self.saved_slot(fs,bytes,t,1,j,d,24,j);
-        self.saved_slot(fs,bytes,t,1,j,d,25,j);
-        self.saved_slot(fs,bytes,t,1,j,d,26,j);
+        assert(m[3] == l[3] && m[23] == l[23] && m[24] == l[24]
+            && m[25] == l[25] && m[26] == l[26] && m.len() == 36) by {
+            self.saved_slot(fs,bytes,t,1,j,d,3,j);
+            self.saved_slot(fs,bytes,t,1,j,d,23,j);
+            self.saved_slot(fs,bytes,t,1,j,d,24,j);
+            self.saved_slot(fs,bytes,t,1,j,d,25,j);
+            self.saved_slot(fs,bytes,t,1,j,d,26,j);
+        }
         self.clock_pushes(fs,bytes,t,parent,clock,p);
+        assert(self.points.last().callers == self.points[j].callers);
+        assert(self.points[j].callers == self.points[j-4].callers);
         let b = self.points.last().active;
         assert(b.vm.stack == s.push(m[8]).push(m[9]).push(m[23]).push(m[24])
             .push(m[25]).push(m[26]).push(m[28]).push(m[3]));
@@ -36353,6 +36657,8 @@ impl ColumnCall {
             let a = child.active.slots;
             let z = tail.exit().heaps.last();
             &&& c.active.id == parent && c.active.kind(fs) == Kind::Call(clock)
+            &&& c.active.vm.frame.pc == path.points[path.ready.len()-12].active.vm.frame.pc+12
+            &&& c.callers == path.points[path.ready.len()-12].callers
             &&& c.active.vm.fuel+15 == path.points[path.ready.len()-12].active.vm.fuel
             &&& child.active.id == clock && child.active.vm.fuel+8 == c.active.vm.fuel
             &&& a.len() == 15 && a[0] == arg(x) && a[1] == arg(y) && a[6] == arg(out)
@@ -36439,6 +36745,18 @@ impl ColumnCall {
             &&& c.active.vm.fuel <= left+CLOCK_COVERED_FUEL
             &&& forall |rest:u64| #[trigger] clock_row_space(rest) ==>
                 start+rest <= left+crate::business_bounds::FUEL_PER_ROW
+            &&& forall |v:SelectorVisit| #[trigger] v.records(fs,bytes,parent,path,w.next) ==> {
+                let a = v.start(path);
+                let next = v.next();
+                &&& next.active.vm.frame.pc == v.head && next.active.id == parent
+                &&& next.callers == a.callers && next.callers == c.callers
+                &&& a.active.vm.fuel <= start+v.before
+                &&& left <= next.active.vm.fuel+v.after
+                &&& a.active.vm.fuel <= next.active.vm.fuel+v.before
+                    +CLOCK_DISPATCH_FUEL+CLOCK_COVERED_FUEL+v.after
+                &&& forall |outside:u64| #[trigger] v.fits(outside) ==>
+                    a.active.vm.fuel+outside <= next.active.vm.fuel+crate::business_bounds::FUEL_PER_ROW
+            }
             &&& m < 4 ==> start <= left+15+19055
             &&& 4 <= m < 28 ==> start <= left+15+clock_terminal_bound(g.x,g.y,m)
             &&& 4 <= m < 28 && (bounded_groups(g.y,m) || double_absent(g.x,g.y) || m >= 22)
@@ -36469,6 +36787,16 @@ impl ColumnCall {
         self.generated_clock(fs,parent,id,bytes,run,extra,tail,clock,reader,board,inc,d,w,neg,
             word,trial,guard,path.points.last(),p,q);
         clock_row_price(g.x,g.y,g.out,path.points.last().active.vm.fuel,w.next.active.vm.fuel);
+        assert forall |v:SelectorVisit| #[trigger] v.records(fs,bytes,parent,path,w.next) implies {
+            &&& v.next().active.vm.frame.pc == v.head && v.next().active.id == parent
+            &&& v.next().callers == path.points.last().callers
+            &&& v.next().callers == v.start(path).callers
+            &&& v.start(path).active.vm.fuel <= path.points[path.ready.len()-12].active.vm.fuel+v.before
+            &&& w.next.active.vm.fuel <= v.next().active.vm.fuel+v.after
+        } by {
+            v.before_ticks(fs,bytes,parent,path,w.next);
+            v.after_ticks(fs,bytes,parent,path,w.next);
+        }
     }
 
     /// Link the continuous expansion trace to the actual appended bytes.

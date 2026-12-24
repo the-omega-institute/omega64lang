@@ -5344,22 +5344,237 @@ mod call_regressions {
         }
     }
 
-    fn column_artifacts(fs:&[Function],src:&str) -> (Result<()>,Vec<u64>,String,String,String) {
-        let parent = front_id(fs,"fn sel_column_proofs ");
+    // Absolute tick counts at cuts in one selector invocation.
+    #[derive(Debug)]
+    struct SelectorVisit {
+        start: usize,
+        dispatch: usize,
+        resumed: Option<usize>,
+        next: usize,
+    }
+
+    fn selector_visits(compiler: &str, src: &str) -> (Vec<SelectorVisit>, [Vec<u8>; 3]) {
+        use omega64lang_core::control::Local::{Get, Set};
+        let fs = source::parse(compiler.as_bytes()).unwrap();
+        omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+        let id = front_id(&fs, "fn sel_column_proofs ");
+        let clock = front_id(&fs, "fn clock_board ");
+        let code = &fs[id].code;
+        let a = code.iter().rev().find_map(|ins| match ins.kind {
+            Kind::End(Some(head)) => Some(head),
+            _ => None,
+        }).unwrap();
+        let call = code.iter().position(|ins| ins.kind == Kind::Call(clock)).unwrap();
+        let b = call - 12;
+        let resume = call + 1;
+        assert_eq!((code[a].kind, code[b].kind, code[resume].kind),
+                   (Kind::Loop, Kind::Local(Get(7)), Kind::Op(22)));
+        assert_eq!(code[code.len() - 4].kind, Kind::Local(Set(5)));
+        assert_eq!(code[code.len() - 3].kind, Kind::End(Some(a)));
+
+        let graphs = [a, b, resume].map(|pc| {
+            let mut graph = source::parse(compiler.as_bytes()).unwrap();
+            // A forward move outside the function stops before the replaced instruction,
+            // with no debit or mutation to the VM stack, slots or heap.
+            graph[id].code[pc].kind = Kind::Else(usize::MAX);
+            graph
+        });
+        let diagnostic = |fault_id: usize, pc: usize, why: &str| {
+            format!("fn {fault_id}, source byte {}: {why}", fs[fault_id].code[pc].pos)
+        };
+        let prefix = literal(42);
+        let (mut vm, mut stack) = column_input(&fs, compiler, src);
+        let outputs = [stack[1], stack[2], stack[3]];
+        let rows = vm.heap.buffers()[stack[0].value as usize].clone();
+        stack.insert(0, prefix);
+        let mut slots = [Word::default(); 64];
+        let before_entry = vm.fuel;
+        let mut frame = enter_function(&fs, fs.len() - 1, id, ROOT_FRAME, &mut stack,
+                                       &mut slots, &mut vm.fuel).unwrap().unwrap();
+        vm.stats.ticks += before_entry - vm.fuel;
+        let paid = |vm: &Interpreter<'_>| TICK_LIMIT - vm.fuel;
+        let mut stop = |index: usize, pc: usize| {
+            vm.functions = &graphs[index];
+            let err = vm.function(id, &mut slots, frame, &mut stack).unwrap_err();
+            assert_eq!(err, diagnostic(id, pc, "invalid control target"));
+            frame.pc = pc;
+            (paid(&vm), slots[5], slots[6], slots[7], stack.clone())
+        };
+        let (mut start, at, row, _, saved) = stop(0, a);
+        assert_eq!((at, row, saved.as_slice()), (literal(0), literal(0), &[prefix][..]));
+        let visits = rows.chunks_exact(11).enumerate().map(|(i, fields)| {
+            let (dispatch, at, row, op, saved) = stop(1, b);
+            assert_eq!((at.value, row.value, op.value), (11 * i as u64, i as u64, fields[0]));
+            assert_eq!(saved, [prefix]);
+            // Successful Finish and advancing the parent's Call cost zero.
+            let resumed = (op.value == 14).then(|| {
+                let (ticks, at, row, op, saved) = stop(2, resume);
+                assert_eq!((at.value, row.value, op.value), (11 * i as u64, i as u64, 14));
+                assert_eq!(saved, [prefix, literal(0)]);
+                ticks
+            });
+            let (next, at, row, _, saved) = stop(0, a);
+            assert_eq!((at.value, row.value), (11 * (i + 1) as u64, (i + 1) as u64));
+            assert_eq!(saved, [prefix]);
+            let visit = SelectorVisit { start, dispatch, resumed, next };
+            start = next;
+            visit
+        }).collect::<Vec<_>>();
+        vm.functions = &fs;
+        vm.function(id, &mut slots, frame, &mut stack).unwrap();
+        assert_eq!(paid(&vm), vm.stats.ticks);
+        let artifacts = outputs.map(|w| vm.bytes(w.value).unwrap());
+        assert_eq!(paid(&vm) - start, 12); // final length check and returned zero
+        assert_eq!(stack, [prefix, literal(0)]);
+        assert_eq!(vm.heap.buffers()[slots[0].value as usize], rows);
+        let nodes = std::str::from_utf8(&artifacts[2]).unwrap();
+        assert_eq!(nodes.lines().count(), visits.len());
+        for (i, line) in nodes.lines().enumerate() {
+            assert!(line.starts_with(&format!("{i} {} ", i + 1)));
+        }
+
+        let replay = |graph: &[Function], budget: usize| {
+            let (mut vm, mut stack) = column_input(graph, compiler, src);
+            let outputs = [stack[1], stack[2], stack[3]];
+            stack.insert(0, prefix);
+            vm.fuel = budget - vm.stats.ticks;
+            let result = vm.call(fs.len() - 1, id, ROOT_FRAME, &mut stack, |e| e);
+            assert_eq!(vm.stats.ticks + vm.fuel, budget);
+            let bytes = outputs.map(|w| vm.bytes(w.value).unwrap());
+            (result, vm.stats.ticks, stack, bytes, outputs[2])
+        };
+        let (ok, ticks, returned, bytes, _) = replay(&fs, paid(&vm));
+        ok.unwrap();
+        assert_eq!((ticks, returned), (paid(&vm), stack));
+        assert_eq!(bytes, artifacts);
+
+        let first = &visits[0];
+        let f = first.resumed.unwrap();
+        let mut before_return = source::parse(compiler.as_bytes()).unwrap();
+        let finish = before_return[clock].code.len() - 1;
+        assert_eq!(before_return[clock].code[finish].kind, Kind::Finish);
+        before_return[clock].code[finish].kind = Kind::Else(usize::MAX);
+        let (status, ticks, returned, _, _) = replay(&before_return, TICK_LIMIT);
+        let err = status.unwrap_err();
+        println!("F budget={TICK_LIMIT} paid={ticks} pc={finish} stack={returned:?} {err}");
+        assert_eq!(err, diagnostic(clock, finish, "invalid control target"));
+        assert_eq!((ticks, returned), (f, vec![prefix, literal(0)]));
+
+        // The unmodified graph reproduces the first row's cuts at exact budgets.
+        let line_end = front_id(&fs, "fn line_end ");
+        let scan = code.iter().position(|ins| ins.kind == Kind::Call(line_end));
+        let first_line = nodes.lines().next().unwrap();
+        for (budget, pc, why, height) in [
+            (first.start, a, "tick limit exceeded", 1),
+            (first.dispatch, b, "tick limit exceeded", 1),
+            (f, resume, "tick limit exceeded", 2),
+            (first.next - 1, code.len() - 4, "tick limit exceeded", 2),
+            (first.next, a, "tick limit exceeded", 1),
+        ] {
+            let (status, paid, stack, bytes, _) = replay(&fs, budget);
+            let err = status.unwrap_err();
+            println!("budget={budget} paid={paid} pc={pc} stack={stack:?} {err}");
+            assert_eq!(err, diagnostic(id, pc, why));
+            assert_eq!((paid, stack.len(), stack[0]), (budget, height, prefix));
+            if budget == first.next {
+                assert_eq!(bytes[2], format!("{first_line}\n").as_bytes());
+            }
+        }
+        if let Some(pc) = scan {
+            // Drop of clock result (2), two loads (2), then only one entry pop.
+            for (budget, fault_id, stop_pc, why) in [
+                (f + 5, id, pc, "tick limit exceeded while entering function"),
+                (f + 6, line_end, 0, "tick limit exceeded"),
+            ] {
+                let (status, paid, stack, bytes, nodes_handle) = replay(&fs, budget);
+                let err = status.unwrap_err();
+                println!("budget={budget} paid={paid} pc={stop_pc} stack={stack:?} {err}");
+                assert_eq!(err, diagnostic(fault_id, stop_pc, why));
+                let expected = if fault_id == id { vec![prefix, nodes_handle] } else { vec![prefix] };
+                assert_eq!((paid, stack), (budget, expected));
+                assert!(bytes[0].is_empty() && bytes[1].is_empty());
+                assert_eq!(bytes[2], first_line.as_bytes());
+            }
+        }
+        println!("A={a} B={b} F.resume={resume}; {visits:?}; nodes={nodes:?}");
+        (visits, artifacts)
+    }
+
+    #[test]
+    fn clock_selector_spans_pay_for_the_executed_arm_and_shared_tail() {
+        let tail = "nodes nl drop\n    witness close cat";
+        let ordinary = "op 1 eq if 9241421688590303745 >y end";
+        let add_before = |at: &str, work: &str| {
+            assert_eq!(COMPILER.matches(at).count(), 1);
+            COMPILER.replacen(at, &format!("{work}{at}"), 1)
+        };
+        let scan = add_before(tail, "nodes 0 line_end drop ");
+        let added_140 = add_before(tail, &format!("{}x >x ", "0 drop ".repeat(46)));
+        let added_141 = add_before(tail, &"0 drop ".repeat(47));
+        let other = add_before(ordinary, "0 drop ");
+
+        for src in ["tick 10 5 0", "tick 10 5 0\nplus 0 0 0\ntick 9 9 0\n"] {
+            println!("baseline {src:?}");
+            let (base, artifacts) = selector_visits(COMPILER, src);
+            assert_eq!(base.len(), src.lines().count());
+            // The first output row has 35 bytes. line_end spends 30 per
+            // non-newline byte and 12 at EOF (first visit) or 24 at an
+            // existing newline (later visits, which rescan the first row).
+            // Include two argument pops and four ticks for the two loads and drop.
+            for (name, compiler, extra) in [
+                ("scan", scan.as_str(), [1068, 1080, 1080]),
+                ("ordinary", other.as_str(), [0, 3, 0]),
+                ("+140", added_140.as_str(), [140; 3]),
+                ("+141", added_141.as_str(), [141; 3]),
+            ] {
+                println!("{name} {src:?}");
+                let (changed, changed_artifacts) = selector_visits(compiler, src);
+                assert_eq!(changed_artifacts, artifacts);
+                assert_eq!(changed.len(), base.len());
+                for ((original, visit), delta) in base.iter().zip(&changed).zip(extra) {
+                    assert_eq!(original.dispatch - original.start, 517);
+                    assert_eq!(visit.dispatch - visit.start, 517);
+                    match (original.resumed, visit.resumed) {
+                        (Some(f), Some(g)) => {
+                            assert_eq!(f - original.dispatch, g - visit.dispatch);
+                            assert_eq!(original.next - f, 415);
+                            assert_eq!(visit.next - g, 415 + delta);
+                        }
+                        (None, None) => {
+                            assert_eq!(visit.next - visit.dispatch,
+                                       original.next - original.dispatch + delta);
+                        }
+                        _ => panic!("tick dispatch changed"),
+                    }
+                }
+            }
+        }
+    }
+
+    fn column_input<'a>(fs: &'a [Function], compiler: &'a str, src: &str)
+        -> (Interpreter<'a>, Vec<Word>)
+    {
         let mut vm = interpreter(fs,TICK_LIMIT);
-        vm.bytes = COMPILER.as_bytes();
+        vm.bytes = compiler.as_bytes();
         let caller = fs.len()-1;
         let mut stack = vec![vm.allocate(src.as_bytes()).unwrap()];
         vm.call(caller,front_id(fs,"fn op_names "),ROOT_FRAME,&mut stack,|e| e).unwrap();
         let names = stack[1];
         vm.call(caller,front_id(fs,"fn parse "),ROOT_FRAME,&mut stack,|e| e).unwrap();
-        let rows = stack[0].value as usize;
-        let before = vm.heap.buffers()[rows].clone();
         let spec = vm.allocate(&[]).unwrap();
         let proof = vm.allocate(&[]).unwrap();
         let nodes = vm.allocate(&[]).unwrap();
         stack.extend([spec,proof,nodes,names]);
-        let status = vm.call(caller,parent,ROOT_FRAME,&mut stack,|e| e);
+        (vm, stack)
+    }
+
+    fn column_artifacts(fs:&[Function],src:&str) -> (Result<()>,Vec<u64>,String,String,String) {
+        let parent = front_id(fs,"fn sel_column_proofs ");
+        let (mut vm, mut stack) = column_input(fs, COMPILER, src);
+        let [spec, proof, nodes] = [stack[1], stack[2], stack[3]];
+        let rows = stack[0].value as usize;
+        let before = vm.heap.buffers()[rows].clone();
+        let status = vm.call(fs.len()-1,parent,ROOT_FRAME,&mut stack,|e| e);
         assert_eq!(vm.heap.buffers()[rows],before);
         let text = |w:Word| String::from_utf8(vm.bytes(w.value).unwrap()).unwrap();
         (status,before,text(spec),text(proof),text(nodes))
