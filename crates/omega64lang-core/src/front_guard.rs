@@ -23,6 +23,10 @@ mod layout_progress;
 mod slot_progress;
 #[cfg(verus_keep_ghost)]
 mod row_progress;
+#[cfg(verus_keep_ghost)]
+mod parse_progress;
+#[cfg(verus_keep_ghost)]
+mod legal_progress;
 mod row_code;
 pub use row_code::{check_parser, Parser};
 #[cfg(verus_keep_ghost)]

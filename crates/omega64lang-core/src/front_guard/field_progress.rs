@@ -421,7 +421,7 @@ pub(super) proof fn fields_always_return(fs: Seq<Function>, bytes: Seq<u8>, tota
 
 /// The production parser calls both functions. check_fields supplies the
 /// premise for the decoded source of the compiler.
-proof fn parse_calls(fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize)
+pub(super) proof fn parse_calls(fs: Seq<Function>, parse: usize, line: usize, fields: usize, row: usize)
     requires field_sites(fs, parse, line, fields, row),
     ensures line_code(fs, line), fields_code(fs, fields),
         fs[parse as int].code@[19].kind == Kind::Call(line),
