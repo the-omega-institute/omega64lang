@@ -3,7 +3,6 @@
 //! end of the root function, or the one hazard that the plain state names.
 use super::*;
 use crate::audit_rules::{drop_row, mode_row, numeric_row, raw_rows, save_row};
-use crate::business_render::decimal;
 use crate::procedure::{buffer_kind, byte_cells, byte_values, can_invoke, data_cost, ARTIFACT_LIMIT,
     BufferResult, NODES_NAME, RUST_NAME};
 
@@ -95,6 +94,14 @@ impl Whole {
 
     pub open spec fn named(self, i: nat) -> bool { held(self.p.h, self.operand(i)) }
 
+    /// Cells of a decimal, read off the parser layer's own step.
+    pub open spec fn printed(self) -> int {
+        match self.p.two(21, self.operand(1), self.operand(0), self.p.x) {
+            Turn::Go(q) => q.used - self.p.used,
+            _ => 0,
+        }
+    }
+
     pub open spec fn op_hazard(self, n: usize) -> Option<Hazard> {
         match n {
             3 | 4 => if self.operand(0) == 0 { Some(Hazard::Divisor) } else { None },
@@ -114,7 +121,7 @@ impl Whole {
                 else { self.room(self.operand(0) as int, true) },
             20 => if !self.named(0) || !self.named(1) { Some(Hazard::Handle) } else { None },
             21 => if !self.named(1) { Some(Hazard::Handle) }
-                else { self.room(decimal(self.operand(0)).len() as int, false) },
+                else { self.room(self.printed(), false) },
             23 => Some(Hazard::Fail(self.operand(0))),
             24 => if !self.named(0) || !self.named(1) { Some(Hazard::Handle) }
                 else if publish(self.p.h, self.files, self.operand(1), self.operand(0)) is None { Some(Hazard::Save) }
@@ -162,34 +169,57 @@ impl Whole {
     }
 }
 
-/// The machine in the terms of the cost theorems.
-pub(super) open spec fn placed(m: Machine) -> RowPoint {
-    RowPoint {
-        active: RowFrame { id: m.id, vm: m.b.vm, slots: m.b.slots },
-        callers: Seq::new(m.callers.len(), |i: int| RowFrame {
-            id: m.callers[i].id, vm: m.callers[i].vm, slots: m.callers[i].slots }),
-        heaps: Seq::empty(),
-        files: m.b.files,
-    }
-}
-
-/// Row 23 of the operation table takes the reported word. The table is
-/// opaque here and its module states no fact about this row. run_program
-/// checks it on the real table.
-pub open spec fn fail_row() -> bool { PRIMITIVES@[23].1 == 1 }
-
-/// Everything a step needs. A run starts with it and every step keeps it.
-pub(super) closed spec fn sane(fs: Seq<Function>, total: int, m: Machine, w: Whole, start: RowFrame) -> bool {
-    &&& poised(fs, total, m, w.p) && w.files == m.b.files && fail_row()
-    &&& placed(m).active.linked(fs, placed(m).callers, start)
+/// Each frame has as many slots as its function declares.
+pub(super) open spec fn slotted(fs: Seq<Function>, m: Machine) -> bool {
     &&& m.b.slots.len() == fs[m.id as int].slots
     &&& forall |i: int| 0 <= i < m.callers.len() ==>
         (#[trigger] m.callers[i]).slots.len() == fs[m.callers[i].id as int].slots
 }
 
-/// Steps left at most. The program and the fuel fix this number.
-pub(super) closed spec fn left(fs: Seq<Function>, m: Machine, start: RowFrame) -> nat {
-    placed(m).work(fs, start.vm.fuel)
+/// More than the instructions of any function.
+pub open spec fn width(fs: Seq<Function>, n: nat) -> nat
+    decreases n,
+{
+    if n == 0 { 1 } else { width(fs, (n-1) as nat) + fs[n-1].code@.len() }
+}
+
+/// One step at a depth outweighs all steps in deeper frames that cost
+/// nothing. k is the number of frames that still fit.
+pub open spec fn weight(b: nat, k: nat) -> nat
+    decreases k,
+{
+    if k == 0 { 1 } else { b * weight(b, (k-1) as nat) }
+}
+
+/// Instructions ahead in one function. A loop head costs a tick, so a jump
+/// back to it counts as progress.
+pub open spec fn offset(fs: Seq<Function>, id: usize, pc: usize) -> nat {
+    let code = fs[id as int].code@;
+    if code[pc as int].kind is Loop || pc >= code.len() { 0 } else { (code.len() - pc) as nat }
+}
+
+pub open spec fn waiting(fs: Seq<Function>, rest: Frames, depth: int) -> nat
+    decreases rest,
+{
+    match rest {
+        Frames::Bottom => 0,
+        Frames::Above { id, pc, rest, .. } => {
+            let n = fs[id as int].code@.len();
+            let more = if pc < n { (n - pc - 1) as nat } else { 0 };
+            more * weight(width(fs, fs.len()), (128 - depth) as nat) + waiting(fs, *rest, depth - 1)
+        },
+    }
+}
+
+/// Steps ahead that may cost nothing.
+pub open spec fn ahead(fs: Seq<Function>, p: Plain) -> nat {
+    offset(fs, p.id, p.pc) * weight(width(fs, fs.len()), (128 - p.depth) as nat)
+        + waiting(fs, p.rest, p.depth - 1)
+}
+
+/// Every step pays a tick or leaves fewer steps ahead.
+pub open spec fn closer(fs: Seq<Function>, q: Plain, p: Plain) -> bool {
+    q.paid > p.paid || q.paid == p.paid && ahead(fs, q) < ahead(fs, p)
 }
 
 proof fn nths(x: Words, s: Seq<ReplayWord>, base: int, n: int, i: nat)
@@ -333,7 +363,7 @@ proof fn buffer_refused(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machin
 /// So is any other data instruction.
 proof fn data_refused(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, n: Machine,
     w: Whole, out: Answer)
-    requires poised(fs, total, m, w.p), fail_row(), w.files == m.b.files, host(fs, bytes, m, n, out),
+    requires poised(fs, total, m, w.p), PRIMITIVES@[23].1 == 1, w.files == m.b.files, host(fs, bytes, m, n, out),
         matches!(w.kind(fs), Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)),
         w.hazard(fs, bytes, total) is Some,
     ensures match w.hazard(fs, bytes, total).unwrap() {
@@ -521,79 +551,72 @@ proof fn quiet(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, n: Mac
 }
 
 verus! {
-/// Each move uses up some of the finite number of steps.
-proof fn nearer(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, n: Machine,
-    w: Whole, v: Whole, start: RowFrame)
-    requires sane(fs, total, m, w, start), host(fs, bytes, m, n, Answer::Moved),
-        agrees(fs, total, n, v.p), w.next(fs, bytes) == Step::Go(v), w.hazard(fs, bytes, total) is None,
-    ensures placed(n).active.linked(fs, placed(n).callers, start), left(fs, n, start) < left(fs, m, start),
+proof fn wide(fs: Seq<Function>, n: nat, i: int)
+    requires 0 <= i < n <= fs.len(),
+    ensures fs[i].code@.len() < width(fs, n), 1 <= width(fs, (n-1) as nat),
+    decreases n,
 {
-    let a = placed(m);
-    let b = placed(n);
-    let kind = w.kind(fs);
-    let f = start.vm.fuel;
-    let code = fs[m.id as int].code@;
-    let len = code.len() as usize;
-    supplied_height(fs, total, m, w.p);
-    match kind {
-        Kind::Call(c) => {
-            assert(b.callers =~= a.callers.push(a.active));
-            assert(crate::procedure::valid_function(fs, PRIMITIVES@, c as int));
-            assert(a.call(fs, b));
-            a.nested_call(fs, b, start);
-        },
-        Kind::Return | Kind::Finish => {
-            let (mid, r) = choose |mid: DataBoundary, r: DispatchStatus| #[trigger] controlled(kind, len, m.b, mid, r)
-                && if r.0 == Ok::<_, SealFault>(ReplayProgress::Returned) && m.callers.len() > 0 {
-                    resumed(fs, m.callers, mid, n, Answer::Moved)
-                } else {
-                    n == (Machine { b: mid, ..m }) && Answer::Moved == answer(r, mid.vm)
-                };
-            dispatch_step(fs, PRIMITIVES@, m.id as int, m.b.vm, m.b.vm, mid.vm, r.0);
-            assert(mid.vm == m.b.vm);
-            assert(b.callers =~= a.callers.drop_last());
-            assert(a.callers.last() == RowFrame { id: m.callers.last().id, vm: m.callers.last().vm,
-                slots: m.callers.last().slots });
-            assert(step_result::<()>(fs, m.id as int, m.b.vm, m.b.vm, Ok(ReplayProgress::Returned)));
-            let c = a.callers.last();
-            let ready = ReplayState { frame: c.vm.frame, ..m.b.vm };
-            assert(step_result::<()>(fs, c.id as int, ready, n.b.vm, Ok(ReplayProgress::Moved)));
-            assert(a.resume(fs, b));
-            a.nested_resume(fs, b, start);
-        },
-        Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) => {
-            assert(b.callers =~= a.callers);
-            assert(v.p.pc == w.p.pc + 1 && n.b.vm.fuel < m.b.vm.fuel);
-            let (op, r) = data_entry(fs, bytes, total, m, n, w.p, Answer::Moved);
-            assert(n.b.vm.frame.base == m.b.vm.frame.base);
-            a.active.moved_link(fs, a.callers, start, b.active);
-            spent(code.len(), m.b.vm.fuel as nat, n.b.vm.fuel as nat);
-            a.active.moves_save(fs, b.active, f);
-        },
-        _ => {
-            let (mid, r) = choose |mid: DataBoundary, r: DispatchStatus| #[trigger] controlled(kind, len, m.b, mid, r)
-                && if r.0 == Ok::<_, SealFault>(ReplayProgress::Returned) && m.callers.len() > 0 {
-                    resumed(fs, m.callers, mid, n, Answer::Moved)
-                } else {
-                    n == (Machine { b: mid, ..m }) && Answer::Moved == answer(r, mid.vm)
-                };
-            dispatch_step(fs, PRIMITIVES@, m.id as int, m.b.vm, m.b.vm, mid.vm, r.0);
-            assert(crate::procedure::committed::<SealFault>(fs, PRIMITIVES@, m.id as int, m.b.vm, m.b.vm, n.b.vm));
-            crate::procedure::committed_progress::<SealFault>(fs, PRIMITIVES@, m.id as int,
-                m.b.vm, m.b.vm, n.b.vm);
-            assert(b.callers =~= a.callers);
-            a.active.moved_link(fs, a.callers, start, b.active);
-            a.active.moves_save(fs, b.active, f);
-        },
+    assert(width(fs, 0) == 1);
+    assert(width(fs, n) == width(fs, (n-1) as nat) + fs[n-1].code@.len());
+    if n > 1 { wide(fs, (n-1) as nat, if i < n - 1 { i } else { 0 }); }
+}
+
+proof fn heavy(b: nat, k: nat)
+    requires b >= 1,
+    ensures weight(b, k) >= 1,
+    decreases k,
+{
+    if k > 0 {
+        heavy(b, (k-1) as nat);
+        let u = weight(b, (k-1) as nat);
+        assert(b * u >= 1) by(nonlinear_arith) requires b >= 1, u >= 1;
     }
 }
 
-proof fn spent(n: nat, fuel: nat, less: nat)
-    requires less < fuel,
-    ensures less * (n + 1) + n < fuel * (n + 1),
+/// Each move pays or comes nearer to the end.
+proof fn nearer(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, n: Machine, w: Whole, v: Whole)
+    requires poised(fs, total, m, w.p), agrees(fs, total, n, v.p),
+        w.next(fs, bytes) == Step::Go(v), w.hazard(fs, bytes, total) is None,
+    ensures closer(fs, v.p, w.p),
 {
-    assert((less + 1) * (n + 1) <= fuel * (n + 1)) by(nonlinear_arith) requires less + 1 <= fuel;
-    assert((less + 1) * (n + 1) == less * (n + 1) + n + 1) by(nonlinear_arith);
+    let p = w.p;
+    let q = v.p;
+    let b = width(fs, fs.len());
+    let u = weight(b, (128 - p.depth) as nat);
+    let x = offset(fs, p.id, p.pc);
+    let y = offset(fs, q.id, q.pc);
+    supplied_height(fs, total, m, p);
+    wide(fs, fs.len(), p.id as int);
+    wide(fs, fs.len(), q.id as int);
+    heavy(b, (128 - p.depth) as nat);
+    if q.paid == p.paid {
+        match w.kind(fs) {
+            Kind::Call(c) => {
+                let t = weight(b, (128 - q.depth) as nat);
+                assert(u == b * t);
+                heavy(b, (128 - q.depth) as nat);
+                assert(y * t + (x - 1) * u < x * u) by(nonlinear_arith)
+                    requires u == b * t, y < b, t >= 1, x >= 1;
+            },
+            Kind::Return | Kind::Finish => {
+                let t = weight(b, (128 - q.depth) as nat);
+                assert(t == b * u);
+                if let Frames::Above { id, pc, rest, .. } = p.rest {
+                    let c = fs[id as int].code@.len();
+                    let more = (c - pc - 1) as nat;
+                    assert(q.id == id && q.pc == pc + 1 && q.rest == *rest);
+                    assert(pc < c);
+                    assert(waiting(fs, p.rest, p.depth - 1) == more * t + waiting(fs, *rest, p.depth - 2));
+                    assert(y * t < x * u + more * t) by(nonlinear_arith) requires y <= more, x >= 1, u >= 1, t >= 0;
+                }
+            },
+            _ => {
+                assert(crate::procedure::valid_function(fs, PRIMITIVES@, p.id as int));
+                assert(crate::procedure::valid_row(fs, PRIMITIVES@, p.id as int, p.pc as int));
+                assert(y * u < x * u) by(nonlinear_arith) requires y < x, u >= 1;
+            },
+        }
+    }
 }
 
 /// The return of the root function leaves the state as it is.
@@ -640,11 +663,12 @@ proof fn control_refused(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machi
 /// Step totality. Whatever outcome the contracts allow, it is the one that
 /// the plain step names. No recorded run and no success is a premise.
 pub(super) proof fn step_total(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, n: Machine,
-    w: Whole, start: RowFrame, out: Answer)
-    requires sane(fs, total, m, w, start), host(fs, bytes, m, n, out),
+    w: Whole, out: Answer)
+    requires poised(fs, total, m, w.p), w.files == m.b.files, PRIMITIVES@[23].1 == 1, slotted(fs, m),
+        host(fs, bytes, m, n, out),
     ensures match w.step(fs, bytes, total) {
-        Step::Go(v) => out == Answer::Moved && sane(fs, total, n, v, start)
-            && left(fs, n, start) < left(fs, m, start),
+        Step::Go(v) => out == Answer::Moved && poised(fs, total, n, v.p) && v.files == n.b.files
+            && slotted(fs, n) && closer(fs, v.p, w.p) && v.p.paid <= total,
         Step::Done => out == Answer::Returned && n.b.vm == m.b.vm && n.b.files == w.files
             && n.b.heap == m.b.heap,
         Step::Stop(Hazard::Fail(v)) => out is Failed && out->Failed_0.value == v,
@@ -670,41 +694,24 @@ pub(super) proof fn step_total(fs: Seq<Function>, bytes: Seq<u8>, total: int, m:
             mirrored(fs, bytes, total, m, n, w.p, v.p, out);
         }
         quiet(fs, bytes, total, m, n, w);
-        nearer(fs, bytes, total, m, n, w, v, start);
+        nearer(fs, bytes, total, m, n, w, v);
     }
 }
 
-/// Every run of allowed outcomes is over within n steps. It ends at the
-/// return of the root function or at a named hazard.
-pub(super) open spec fn settles(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, w: Whole, n: nat) -> bool
-    decreases n,
+/// No endless run of allowed moves exists, for any program and any fuel.
+/// By step_total each run is therefore over at the return of the root
+/// function or at a named hazard.
+pub(super) proof fn every_run_ends(fs: Seq<Function>, bytes: Seq<u8>, total: int, run: spec_fn(nat) -> Machine,
+    i: nat, w: Whole)
+    requires poised(fs, total, run(i), w.p), w.files == run(i).b.files, PRIMITIVES@[23].1 == 1,
+        slotted(fs, run(i)),
+        forall |j: nat, k: nat| k == j + 1 ==> #[trigger] host(fs, bytes, run(j), run(k), Answer::Moved),
+    ensures false,
+    decreases (total - w.p.paid) as nat, ahead(fs, w.p),
 {
-    forall |k: Machine, out: Answer| #[trigger] host(fs, bytes, m, k, out) ==> match w.step(fs, bytes, total) {
-        Step::Go(v) => out == Answer::Moved && n > 0 && settles(fs, bytes, total, k, v, (n-1) as nat),
-        Step::Done => out == Answer::Returned,
-        Step::Stop(Hazard::Fail(v)) => out is Failed && out->Failed_0.value == v,
-        Step::Stop(why) => out == Answer::Stopped && !(why is Shape),
-    }
-}
-
-pub(super) proof fn every_run_settles(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, w: Whole,
-    start: RowFrame, n: nat)
-    requires sane(fs, total, m, w, start), n >= left(fs, m, start),
-    ensures settles(fs, bytes, total, m, w, n),
-    decreases n,
-{
-    assert forall |k: Machine, out: Answer| #[trigger] host(fs, bytes, m, k, out) implies
-        match w.step(fs, bytes, total) {
-            Step::Go(v) => out == Answer::Moved && n > 0 && settles(fs, bytes, total, k, v, (n-1) as nat),
-            Step::Done => out == Answer::Returned,
-            Step::Stop(Hazard::Fail(v)) => out is Failed && out->Failed_0.value == v,
-            Step::Stop(why) => out == Answer::Stopped && !(why is Shape),
-        } by {
-        step_total(fs, bytes, total, m, k, w, start, out);
-        if let Step::Go(v) = w.step(fs, bytes, total) {
-            every_run_settles(fs, bytes, total, k, v, start, (n-1) as nat);
-        }
-    }
+    assert(host(fs, bytes, run(i), run(i + 1), Answer::Moved));
+    step_total(fs, bytes, total, run(i), run(i + 1), w, Answer::Moved);
+    if let Step::Go(v) = w.step(fs, bytes, total) { every_run_ends(fs, bytes, total, run, i + 1, v); }
 }
 
 /// A checked branch goes forward and a checked call names an earlier
@@ -724,28 +731,28 @@ pub(super) proof fn no_way_back(fs: Seq<Function>, total: int, m: Machine, w: Wh
 
 verus! {
 /// The plain state of a machine that has just entered the root function.
-pub(super) open spec fn opening(m: Machine) -> Whole {
+pub(super) open spec fn opening(m: Machine, h: Seq<Seq<u64>>, used: int) -> Whole {
     Whole {
         p: Plain {
             id: m.id, pc: 0, x: Words::Empty, l: Seq::new(m.b.slots.len(), |i: int| m.b.slots[i].value),
             rest: Frames::Bottom, depth: 1,
-            h: Seq::new(m.b.heap.words().len(), |i: int| m.b.heap.words()[i]@),
-            used: m.b.heap.used() as int, paid: 0,
+            h, used, paid: 0,
         },
         files: m.b.files,
     }
 }
 
 /// The state that begin_replay builds is a sound start.
-proof fn opened(fs: Seq<Function>, m: Machine)
-    requires valid_program(fs, PRIMITIVES@), fail_row(),
+proof fn opened(fs: Seq<Function>, m: Machine, h: Seq<Seq<u64>>)
+    requires valid_program(fs, PRIMITIVES@), PRIMITIVES@[23].1 == 1,
         forall |i: int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX,
         m.id < fs.len(), m.callers.len() == 0, m.b.vm.stack.len() == 0,
         m.b.vm.frame == (ReplayFrame { pc: 0, base: 0, depth: 1 }),
         m.b.slots.len() == fs[m.id as int].slots,
         forall |i: int| 0 <= i < m.b.slots.len() ==> #[trigger] m.b.slots[i] == (ReplayWord { value: 0, origin: None }),
         m.b.segment.shaped(), m.b.segment.number() == 0, m.b.segment.nodes().len() == 0, m.b.heap.valid(),
-    ensures sane(fs, m.b.vm.fuel as int, m, opening(m), placed(m).active),
+        h.len() == m.b.heap.words().len(), forall |i: int| 0 <= i < h.len() ==> #[trigger] m.b.heap.words()[i]@ == h[i],
+    ensures poised(fs, m.b.vm.fuel as int, m, opening(m, h, m.b.heap.used() as int).p), slotted(fs, m),
 {
     assert(crate::procedure::valid_function(fs, PRIMITIVES@, m.id as int));
     crate::procedure::destination_arrived(fs, PRIMITIVES@, m.id as int, point(m.b.vm));
@@ -774,19 +781,21 @@ fn run_program(fs: &[Function], bytes: &[u8], budget: usize) -> (out: Option<Ans
     let mut callers: Vec<Active> = Vec::new();
     let ghost m = machine(active, callers@, stack@, fuel, heap, segment, files.view());
     let ghost total = fuel as int;
-    let ghost start = placed(m).active;
-    let ghost mut w = opening(m);
-    proof { opened(fs@, m); }
+    let ghost h = Seq::new(heap.words().len(), |i: int| heap.words()[i]@);
+    let ghost mut w = opening(m, h, heap.used() as int);
+    proof { opened(fs@, m, h); }
     loop
         invariant heap.valid(), segment.shaped(), valid_program(fs@, PRIMITIVES@), rested(fs@, callers@),
-            sane(fs@, total, machine(active, callers@, stack@, fuel, heap, segment, files.view()), w, start),
-        decreases left(fs@, machine(active, callers@, stack@, fuel, heap, segment, files.view()), start),
+            poised(fs@, total, machine(active, callers@, stack@, fuel, heap, segment, files.view()), w.p),
+            slotted(fs@, machine(active, callers@, stack@, fuel, heap, segment, files.view())),
+            w.files == files.view(), PRIMITIVES@[23].1 == 1,
+        decreases (total - w.p.paid) as nat, ahead(fs@, w.p),
     {
         let ghost m = machine(active, callers@, stack@, fuel, heap, segment, files.view());
         let out = round(fs, bytes, &mut heap, &mut segment, &mut files, &mut active, &mut callers, &mut stack, &mut fuel);
         let ghost n = machine(active, callers@, stack@, fuel, heap, segment, files.view());
         proof {
-            step_total(fs@, bytes@, total, m, n, w, start, out);
+            step_total(fs@, bytes@, total, m, n, w, out);
             if let Step::Go(v) = w.step(fs@, bytes@, total) { w = v; }
         }
         match out { Answer::Moved => {}, _ => { return Some(out); } }
