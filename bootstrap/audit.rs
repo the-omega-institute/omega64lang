@@ -71,7 +71,7 @@ fn byte_mismatch(
     format!("{subject}: line {line}, byte {offset}: expected {expected}, got {actual}")
 }
 
-// verus-boundary 4d1b229e4bd5273b408ac59b2a5ec6f28a57b18a1cf14d3e689536d60b1612ec 拒绝 v1 前导行，要求非空前缀及独立标记行。将原始源码重新编码的节点和标记起始的用户区与候选逐字节比较。运行时前缀由 audit 中的独立重放全量比对。
+// verus-boundary 93bd29e99306dad48c924f73dba823dc972b650b674bf3d77ba010391dfea442 拒绝 v1 前导行，要求非空前缀及独立标记行。将原始源码重新编码的节点和标记起始的用户区与候选逐字节比较。运行时前缀由 audit 中的独立重放全量比对。
 fn check_binding(
     program: &[source::Function],
     input: &[u8],
