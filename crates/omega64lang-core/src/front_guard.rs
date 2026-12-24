@@ -31669,7 +31669,6 @@ impl RowTrace {
     spec fn ordinary_read_sites(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
         c:Seq<u64>,k:int) -> bool {
         &&& self.parse_write_positions(fs,t,id,rows,c,k)
-        &&& self.points[rows[k].finish].active.slots[19].value == c[11*k+9]
         &&& exists |a:OperandReads| #[trigger] a.sites(self,fs,id,rows[k])
     }
 
@@ -31906,7 +31905,8 @@ impl RowTrace {
     proof fn parse_write_bind(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
         rows:Seq<ParseVisits>,c:Seq<u64>,k:int)
         requires self.parse_steps(fs,bytes,t), self.parse_write_bounds(fs,t,id,rows,c),
-            self.parse_write_row(fs,t,id,rows,c,k),
+            self.parse_write_positions(fs,t,id,rows,c,k),
+            self.parse_write_caller(t,id,rows[k],c[11*k+10]),
             0 <= k < rows.len(), ({
                 let log = self.row_edits(fs,t,parse_write_end(rows,12*k) as nat);
                 &&& log.len() == 12*k
@@ -31917,7 +31917,6 @@ impl RowTrace {
         let v = rows[k];
         let start = parse_write_end(rows,12*k);
         let child = v.load+6;
-        assert(self.parse_write_row(fs,t,id,rows,c,k));
         if k > 0 {
             assert((12*k-1)/12 == k-1 && (12*k-1)%12 == 11);
             assert(start == rows[k-1].finish+28);
@@ -43047,7 +43046,8 @@ impl RowTrace {
         a.prior_value(self,fs,bytes,t,row,rows,c,s,k,2,nodes,obs,views);
         self.ordinary_store_events(fs,bytes,v,t,row,rows[k],c[11*k+10]);
         assert(self.row_reads(fs,row,rows[k]));
-        assert(self.parse_write_row(fs,t,row,rows,c,k));
+        // Bind this call from its positions and the already completed rows.
+        // The saved class is still unknown here.
         self.parse_write_bind(fs,bytes,t,row,rows,c,k);
         a.view_buffer_row(self,fs,bytes,t,row,number,rows[k]);
         a.view_three(self,fs,bytes,v,t,row,number,w,rows[k]);
@@ -43058,6 +43058,8 @@ impl RowTrace {
         let y = operand_view(nodes[k].refs,1,nodes[k].y,views,k).unwrap();
         let z = operand_view(nodes[k].refs,2,nodes[k].z,views,k).unwrap();
         self.layout_input(fs,bytes,t,row,called_at(fs,row,204),rows[k],a.head(rows[k],3),nodes[k].op,v,x,y,z,views[k]);
+        assert(self.points[rows[k].finish].active.slots[19].value == view_word(Some(views[k])));
+        assert(self.parse_write_row(fs,t,row,rows,c,k));
         self.layout_store(fs,bytes,t,row,rows,c,s,nodes,obs,views,k);
         reveal(RowTrace::row_view_inputs);
         assert(self.row_view_inputs(fs,row,rows[k],nodes[k],views,k,c[11*k+10]));
