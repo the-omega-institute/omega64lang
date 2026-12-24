@@ -5568,6 +5568,190 @@ mod call_regressions {
         (vm, stack)
     }
 
+    const NODE_FIELDS_SOURCE: &str = "plus 10 0 0\nplus 5 0 0\ntick $0 $1 0";
+    const NODE_FIELDS_PREFIX: &str = "2 3 tick word64";
+    const NODE_FIELDS_VALUES: [u64; 8] = [3, 0, 1, 0, 10, 5, 0, 1];
+    // Six argument pops, 82 ticks to write the four fixed fields, and two to set k.
+    const NODE_FIELDS_SETUP: usize = 90;
+    const NODE_FIELDS_GUARD: usize = 8;
+    // 12 to load the append arguments, 13 for the call, 2 to drop, 7 to advance k.
+    const NODE_FIELDS_ROUND: usize = NODE_FIELDS_GUARD + 34;
+
+    struct NodeFieldsRun {
+        status: Result<()>,
+        paid: usize,
+        stack: Vec<Word>,
+        visits: usize,
+        nodes: String,
+    }
+
+    fn node_fields_run(fs: &[Function], budget: usize) -> NodeFieldsRun {
+        let id = front_id(fs, "fn node_fields ");
+        let caller = front_id(fs, "fn sel_column_proofs ");
+        let views = front_id(fs, "fn view_names ");
+        let (mut vm, mut stack) = column_input(fs, COMPILER, NODE_FIELDS_SOURCE);
+        let [rows, nodes, names] = [stack[0], stack[3], stack[4]];
+        vm.call(caller, views, ROOT_FRAME, &mut stack, |e| e).unwrap();
+        let views = stack.pop().unwrap();
+        let before = vm.heap.buffers().to_vec();
+        assert!(bound_parse(NODE_FIELDS_SOURCE.as_bytes(), &before[rows.value as usize]));
+        assert_eq!(&before[rows.value as usize][22..], &[14, 3, 0, 1, 0, 10, 5, 0, 1, 0, 3]);
+        assert_eq!(fs[id].args, 6);
+        stack = vec![literal(42), nodes, names, views, rows, literal(2), literal(22)];
+        vm.fuel = budget;
+        let setup = vm.stats.ticks;
+        let status = vm.call(caller, id, ROOT_FRAME, &mut stack, |e| e);
+        let paid = vm.stats.ticks - setup;
+        assert_eq!(paid + vm.fuel, budget);
+        assert_eq!(vm.heap.buffers().len(), before.len());
+        for (handle, cells) in before.iter().enumerate() {
+            if handle != nodes.value as usize {
+                assert_eq!(&vm.heap.buffers()[handle], cells, "input buffer {handle}");
+            }
+        }
+        let loop_pos = fs[id].code.iter().find(|ins| ins.kind == Kind::Loop).unwrap().pos;
+        let visits = vm.stats.loop_visits.get(&loop_pos).copied().unwrap_or(0);
+        let nodes = String::from_utf8(vm.bytes(nodes.value).unwrap()).unwrap();
+        let diagnostic = status.as_ref().err();
+        println!("budget={budget} paid={paid} loop_visits={visits} stack={stack:?} nodes={nodes:?} error={diagnostic:?}");
+        NodeFieldsRun { status, paid, stack, visits, nodes }
+    }
+
+    fn node_fields_output(values: &[u64]) -> String {
+        use std::fmt::Write;
+        let mut nodes = NODE_FIELDS_PREFIX.to_owned();
+        for value in values {
+            write!(nodes, " {value}").unwrap();
+        }
+        nodes
+    }
+
+    fn node_fields_fault(run: &NodeFieldsRun, id: usize, instruction: &source::Instruction) {
+        assert_eq!(run.status.as_ref().unwrap_err(),
+            &format!("fn {id}, source byte {}: tick limit exceeded", instruction.pos));
+    }
+
+    fn check_node_fields_exit(fs: &[Function], values: &[u64]) -> usize {
+        use omega64lang_core::control::Local::Push;
+
+        let id = front_id(fs, "fn node_fields ");
+        let code = &fs[id].code;
+        let [push_return, finish] = &code[code.len() - 2..] else { unreachable!() };
+        assert_eq!((push_return.kind, finish.kind), (Kind::Local(Push(0)), Kind::Finish));
+        let before_return = NODE_FIELDS_SETUP + values.len() * NODE_FIELDS_ROUND + NODE_FIELDS_GUARD;
+        let short = node_fields_run(fs, before_return);
+        node_fields_fault(&short, id, push_return);
+        assert_eq!(short.paid, before_return);
+        assert_eq!(short.stack, [literal(42)]);
+        assert_eq!(short.visits, values.len() + 1);
+        assert_eq!(short.nodes, node_fields_output(values));
+
+        let exact = node_fields_run(fs, before_return + 1);
+        exact.status.unwrap();
+        assert_eq!(exact.paid, before_return + 1);
+        assert_eq!(exact.stack, [literal(42), literal(0)]);
+        assert_eq!((exact.visits, exact.nodes), (short.visits, short.nodes));
+        exact.paid
+    }
+
+    #[test]
+    fn node_fields_pays_for_eight_complete_rounds_and_the_exit() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+        println!("input {NODE_FIELDS_SOURCE:?}, row 2, offset 22");
+        let id = front_id(&fs, "fn node_fields ");
+        let code = &fs[id].code;
+        let head = code.iter().position(|ins| ins.kind == Kind::Loop).unwrap();
+        let first_read = node_fields_run(&fs, NODE_FIELDS_SETUP + NODE_FIELDS_GUARD + 8);
+        node_fields_fault(&first_read, id, &code[head + 12]);
+        assert_eq!(first_read.stack.last().unwrap().value, 23);
+        assert_eq!(first_read.nodes, NODE_FIELDS_PREFIX);
+
+        // One tick for the loop head and one for loading k. The next
+        // instruction sees the actual counter before comparing the limit.
+        for count in 0..=NODE_FIELDS_VALUES.len() {
+            let budget = NODE_FIELDS_SETUP + count * NODE_FIELDS_ROUND + 2;
+            let run = node_fields_run(&fs, budget);
+            node_fields_fault(&run, id, &code[head + 2]);
+            assert_eq!(run.paid, budget);
+            let [prefix, counter] = run.stack.as_slice() else { unreachable!() };
+            assert_eq!((*prefix, counter.value), (literal(42), 1 + count as u64));
+            assert_eq!(run.visits, count + 1);
+            assert_eq!(run.nodes, node_fields_output(&NODE_FIELDS_VALUES[..count]));
+        }
+        assert_eq!(check_node_fields_exit(&fs, &NODE_FIELDS_VALUES), 435);
+    }
+
+    #[test]
+    fn node_fields_counter_mutations_change_the_first_difference_and_price() {
+        use omega64lang_core::control::Local::Push;
+
+        let mut fs = source::parse(COMPILER.as_bytes()).unwrap();
+        println!("input {NODE_FIELDS_SOURCE:?}, row 2, offset 22");
+        let id = front_id(&fs, "fn node_fields ");
+        let head = fs[id].code.iter().position(|ins| ins.kind == Kind::Loop).unwrap();
+        let baseline = check_node_fields_exit(&fs, &NODE_FIELDS_VALUES);
+        let final_guard = node_fields_run(&fs, baseline - 2);
+        node_fields_fault(&final_guard, id, &fs[id].code[head + 4]);
+        let [prefix, condition] = final_guard.stack.as_slice() else { unreachable!() };
+        assert_eq!((*prefix, condition.value), (literal(42), 1));
+        for (change, pc, old, new, before, operands) in [
+            ("initial", head - 2, 1, 0, NODE_FIELDS_SETUP - 2, &[literal(42)][..]),
+            ("limit", head + 2, 9, 10, NODE_FIELDS_SETUP + 2, &[literal(42), literal(1)][..]),
+        ] {
+            assert_eq!(fs[id].code[pc].kind, Kind::Local(Push(old)));
+            println!("{change} pc={pc} source_byte={} {old}->{new}", fs[id].code[pc].pos);
+            let stop = node_fields_run(&fs, before + 1);
+            node_fields_fault(&stop, id, &fs[id].code[pc + 1]);
+            assert_eq!(stop.stack, [operands, &[literal(old)]].concat());
+            fs[id].code[pc].kind = Kind::Local(Push(new));
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            let stop = node_fields_run(&fs, before);
+            node_fields_fault(&stop, id, &fs[id].code[pc]);
+            assert_eq!(stop.stack, operands);
+            let stop = node_fields_run(&fs, before + 1);
+            node_fields_fault(&stop, id, &fs[id].code[pc + 1]);
+            assert_eq!(stop.stack, [operands, &[literal(new)]].concat());
+            assert_eq!(stop.nodes, NODE_FIELDS_PREFIX);
+
+            let mut values = NODE_FIELDS_VALUES.to_vec();
+            let (completed, index) = if pc < head {
+                values.insert(0, 14);
+                (0, 22)
+            } else {
+                let run = node_fields_run(&fs, baseline - 2);
+                node_fields_fault(&run, id, &fs[id].code[head + 4]);
+                let [prefix, condition] = run.stack.as_slice() else { unreachable!() };
+                assert_eq!((*prefix, condition.value), (literal(42), 0));
+                assert_eq!(run.nodes, final_guard.nodes);
+                values.push(0);
+                (NODE_FIELDS_VALUES.len(), 31)
+            };
+            let body = NODE_FIELDS_SETUP + completed * NODE_FIELDS_ROUND + NODE_FIELDS_GUARD;
+            let read = node_fields_run(&fs, body + 8);
+            node_fields_fault(&read, id, &fs[id].code[head + 12]);
+            assert_eq!(read.stack.last().unwrap().value, index);
+            assert_eq!(read.nodes, node_fields_output(&values[..completed]));
+
+            // When the caller reaches drop, append_word has returned in place.
+            let append = node_fields_run(&fs, body + 12 + 13);
+            node_fields_fault(&append, id, &fs[id].code[head + 14]);
+            assert_eq!(append.stack, [literal(42), literal(0)]);
+            assert_eq!(append.nodes, node_fields_output(&values[..=completed]));
+            let price = check_node_fields_exit(&fs, &values);
+            assert_eq!((price, price - baseline), (477, 42));
+
+            // The old weighted price covers the nine bodies and one tick
+            // of the closing check. The next local read still needs fuel.
+            let old_budget = node_fields_run(&fs, 469);
+            node_fields_fault(&old_budget, id, &fs[id].code[head + 1]);
+            assert_eq!((old_budget.paid, old_budget.visits), (469, 10));
+            assert_eq!(old_budget.stack, [literal(42)]);
+            assert_eq!(old_budget.nodes, node_fields_output(&values));
+            fs[id].code[pc].kind = Kind::Local(Push(old));
+        }
+    }
+
     fn column_artifacts(fs:&[Function],src:&str) -> (Result<()>,Vec<u64>,String,String,String) {
         let parent = front_id(fs,"fn sel_column_proofs ");
         let (mut vm, mut stack) = column_input(fs, COMPILER, src);

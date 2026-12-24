@@ -5,7 +5,8 @@ use omega64lang_core::business_bounds::{
     MACHINE_FUEL_BOUND, ordinary_front_line_visits,
 };
 use omega64lang_core::front_guard::{
-    check_clock_row, clock_selector_cost, CLOCK_COVERED_FUEL, CLOCK_DISPATCH_FUEL,
+    check_clock_row, clock_helper_cost, clock_selector_cost, CLOCK_COVERED_FUEL,
+    CLOCK_DISPATCH_FUEL,
 };
 use std::collections::BTreeMap;
 
@@ -2031,17 +2032,15 @@ fn clock_selector_spans(
     let head = code.iter().position(|ins| ins.kind == Kind::Loop)?;
     let end = code.iter().position(|ins| ins.kind == Kind::End(Some(head)))?;
 
-    // A generic zero placeholder is charged under a different schedule.
-    // Calls target earlier declarations, so a helper's price is usable
-    // here only if all its callees already have usable prices.
+    // Calls target earlier declarations. Recheck each positive quote
+    // using the prices already verified for those declarations.
+    let fields = meter.indices["node_fields"];
     let mut prices = Vec::with_capacity(meter.functions.len());
-    for (id, function) in meter.functions.iter().enumerate() {
+    for id in 0..meter.functions.len() {
         let price = calls.get(&id).copied().unwrap_or(0);
-        let complete = price != 0 && function.code.iter().all(|ins| match ins.kind {
-            Kind::Call(callee) => prices.get(callee).is_some_and(|&price| price != 0),
-            _ => true,
-        });
-        prices.push(if complete { price } else { 0 });
+        let verified = price != 0
+            && clock_helper_cost(&meter.functions, id, fields, &prices) == Some(price);
+        prices.push(if verified { price } else { 0 });
     }
     clock_selector_cost(code, head, call, end, &prices)
 }
@@ -2168,10 +2167,91 @@ fn clock_row_rejects_substituting_the_second_operand_for_the_first() {
 fn clock_row_measures_the_tick_arm_and_excludes_work_in_the_other_arm() {
     let prices = ordinary_meter(&Meter::new());
     assert_eq!(prices, (551, 415, 5152));
-    let changed = COMPILER.replace("else\n      op 1 eq if 9241421688590303745 >y end",
-        "else\n      0 drop op 1 eq if 9241421688590303745 >y end");
-    assert_ne!(changed, COMPILER);
-    assert_eq!(ordinary_meter(&Meter::parse(&changed)), prices);
+    for work in ["0 drop", "nodes 0 names names sel_pair drop"] {
+        let changed = COMPILER.replace("else\n      op 1 eq if 9241421688590303745 >y end",
+            &format!("else\n      {work} op 1 eq if 9241421688590303745 >y end"));
+        assert_ne!(changed, COMPILER);
+        assert_eq!(ordinary_meter(&Meter::parse(&changed)), prices);
+    }
+}
+
+fn clock_row_with_changed_helper(from: &str, to: &str) -> String {
+    assert_eq!(COMPILER.matches(from).count(), 1);
+    COMPILER.replacen(from, to, 1)
+}
+
+#[test]
+#[should_panic(expected = "clock selector spans must have valid per-call prices")]
+fn clock_row_rejects_a_changed_field_limit() {
+    let changed = clock_row_with_changed_helper("k 9 eq if break end", "k 10 eq if break end");
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock selector spans must have valid per-call prices")]
+fn clock_row_rejects_a_changed_field_start() {
+    let changed = clock_row_with_changed_helper("1 >k loop k 9", "2 >k loop k 9");
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock selector spans must have valid per-call prices")]
+fn clock_row_rejects_an_extra_field_at_index_zero() {
+    let changed = clock_row_with_changed_helper("1 >k loop k 9", "0 >k loop k 9");
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock selector spans must have valid per-call prices")]
+fn clock_row_rejects_a_changed_field_step() {
+    let changed = clock_row_with_changed_helper(
+        "k 1 plus >k\n  end 0\n;\nfn sel_column_proofs",
+        "k 2 plus >k\n  end 0\n;\nfn sel_column_proofs",
+    );
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock selector spans must have valid per-call prices")]
+fn clock_row_rejects_a_field_counter_write_in_the_body() {
+    let changed = clock_row_with_changed_helper(
+        "nodes rows at k plus get append_word drop",
+        "nodes rows at k plus get append_word drop k 1 plus >k",
+    );
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock selector spans must have valid per-call prices")]
+fn clock_row_rejects_a_branched_helper() {
+    let header = "fn sel_statement spec proof name hyp goal | :";
+    let changed = clock_row_with_changed_helper(header, &format!("{header} 1 if 0 drop end"));
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock selector spans must have valid per-call prices")]
+fn clock_row_rejects_a_straight_helper_calling_a_non_leaf() {
+    let header = "fn sel_tag dest prefix row field index | :";
+    let changed =
+        clock_row_with_changed_helper(header, &format!("{header} dest prefix output_line drop"));
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "clock selector spans must have valid per-call prices")]
+fn clock_row_rejects_a_field_helper_calling_a_non_leaf() {
+    let header = "fn node_fields nodes names views rows row at | k :";
+    let changed =
+        clock_row_with_changed_helper(header, &format!("{header} nodes names output_line drop"));
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+fn clock_row_charges_the_price_change_in_a_nested_leaf() {
+    let header = "fn sel_tag dest prefix row field index | :";
+    let changed = clock_row_with_changed_helper(header, &format!("{header} 0 drop"));
+    assert_eq!(ordinary_meter(&Meter::parse(&changed)), (551, 418, 5155));
 }
 
 fn clock_row_with_added_work(work: &str) -> String {
@@ -2209,14 +2289,16 @@ fn clock_row_rejects_a_priced_helper_wrapping_an_unpriced_scan() {
 }
 
 #[test]
-fn clock_row_selector_spans_reject_missing_and_overflowing_prices() {
+fn clock_row_selector_spans_reject_missing_mismatched_and_overflowing_prices() {
     let meter = Meter::new();
     let parent = meter.indices["sel_column_proofs"];
     let clock = meter.indices["clock_board"];
     let call = super::clock_call(&meter.functions, parent, clock).unwrap();
     let mut calls = compiler_calls(&meter);
     let fields = meter.indices["node_fields"];
-    assert!(calls.remove(&fields).is_some());
+    let quoted = calls.remove(&fields).unwrap();
+    assert_eq!(clock_selector_spans(&meter, &calls, call), None);
+    calls.insert(fields, quoted + 1);
     assert_eq!(clock_selector_spans(&meter, &calls, call), None);
     calls.insert(fields, u64::MAX);
     assert_eq!(clock_selector_spans(&meter, &calls, call), None);

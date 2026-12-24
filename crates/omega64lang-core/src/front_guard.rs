@@ -18904,6 +18904,139 @@ fn selector_span(c:&[crate::procedure::Instruction],fees:&[u64],start:usize,end:
     Some(sum)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn straight_rate(fs:Seq<Function>,id:usize,fees:Seq<u64>,price:u64) -> bool {
+    let f = fs[id as int];
+    let c = f.code@;
+    &&& id < fs.len() && 0 < c.len() && c.last().kind == Kind::Finish
+    &&& price == f.args+selector_sum(c,fees,0,c.len()-1)
+}
+
+#[verifier::opaque]
+pub closed spec fn fields_rate(fs:Seq<Function>,id:usize,fees:Seq<u64>,price:u64,head:int,tail:int) -> bool {
+    let f = fs[id as int];
+    let c = f.code@;
+    let body = selector_sum(c,fees,head+7,tail);
+    &&& counted_loop(fs,id,head,tail,6,9) && f.slots == 7 && f.args == 6
+    &&& head >= 2 && c[head-2].kind == Kind::Local(Local::Push(1))
+    &&& c[head-1].kind == Kind::Local(Local::Set(6))
+    &&& forall |p:int| head+7 <= p < tail ==> (#[trigger] c[p]).kind != Kind::Local(Local::Set(6))
+    &&& tail+7 == c.len() && c[tail+5].kind == Kind::Local(Local::Push(0))
+    &&& c.last().kind == Kind::Finish && body >= 0
+    &&& price == f.args+selector_sum(c,fees,0,head-2)+2+9*(15+body)+1
+}
+
+pub closed spec fn field_plan(fs:Seq<Function>,id:usize,fees:Seq<u64>,price:u64) -> bool {
+    let c = fs[id as int].code@;
+    let t = c.len()-7;
+    match c[t+4].kind {
+        Kind::End(Some(h)) => fields_rate(fs,id,fees,price,h as int,t),
+        _ => false,
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==>
+    forall |i:int| 0 <= i < c.len() ==> match (#[trigger] c@[i]).kind {
+        Kind::Call(id) => id < fees.len() && fees@[id as int] > 0
+            && straight_rate(fs@,id,Seq::empty(),fees@[id as int]),
+        _ => true,
+    },
+))]
+fn selector_leaves(fs:&[Function],c:&[crate::procedure::Instruction],fees:&[u64]) -> bool {
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= c.len(),
+            forall |j:int| 0 <= j < i ==> match (#[trigger] c@[j]).kind {
+                Kind::Call(id) => id < fees.len() && fees@[id as int] > 0
+                    && straight_rate(fs@,id,Seq::empty(),fees@[id as int]),
+                _ => true,
+            },
+        decreases c.len()-i,
+    ))]
+    while i < c.len() {
+        let k = c[i].kind;
+        if let Kind::Call(id) = k {
+            if id >= fees.len() || id >= fs.len() || fees[id] == 0 { return false; }
+            let f = &fs[id];
+            let code = &f.code;
+            if code.is_empty() || !matches!(code[code.len()-1].kind,Kind::Finish) { return false; }
+            let empty:&[u64] = &[];
+            let Some(cost) = selector_span(code,empty,0,code.len()-1,f.args as u64) else { return false; };
+            if cost != fees[id] { return false; }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(empty@ =~= Seq::<u64>::empty());
+                assert(code@.last().kind == Kind::Finish);
+                assert(cost == f.args+selector_sum(code@,Seq::empty(),0,code.len()-1));
+                assert(straight_rate(fs@,id,Seq::empty(),fees@[id as int]));
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+// The only repeating helper in the selected arm starts at field one.
+// Reuse the counted-loop contract. The existing meter budgets nine
+// full visits, including the visit on which only the guard runs.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> if id != fields {straight_rate(fs@,id,fees@,out.unwrap())}
+        else {field_plan(fs@,id,fees@,out.unwrap())},
+        out.is_some() ==> forall |i:int| 0 <= i < fs@[id as int].code@.len() ==>
+            match (#[trigger] fs@[id as int].code@[i]).kind {
+                Kind::Call(k) => k < fees.len() && fees@[k as int] > 0
+                    && straight_rate(fs@,k,Seq::empty(),fees@[k as int]),
+                _ => true,
+            },
+))]
+pub fn clock_helper_cost(fs:&[Function],id:usize,fields:usize,fees:&[u64]) -> Option<u64> {
+    if id >= fs.len() { return None; }
+    let f = &fs[id];
+    let c = &f.code;
+    if c.is_empty() || !matches!(c[c.len()-1].kind,Kind::Finish)
+        || !selector_leaves(fs,c,fees) { return None; }
+    if id != fields {
+        return selector_span(c,fees,0,c.len()-1,f.args as u64);
+    }
+    if f.args != 6 || f.slots != 7 || c.len() < 7 { return None; }
+    let tail = c.len()-7;
+    let end = c[tail+4].kind;
+    let Kind::End(Some(head)) = end else { return None; };
+    if head < 2 || !check_counted_loop(fs,id,head,tail,6,9)
+        || !matches!(c[head-2].kind,Kind::Local(Local::Push(1)))
+        || !matches!(c[head-1].kind,Kind::Local(Local::Set(6)))
+        || !matches!(c[tail+5].kind,Kind::Local(Local::Push(0))) { return None; }
+    let mut p = head+7;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant head+7 <= p <= tail < c.len(),
+            forall |j:int| head+7 <= j < p ==> (#[trigger] c@[j]).kind != Kind::Local(Local::Set(6)),
+        decreases tail-p,
+    ))]
+    while p < tail {
+        if matches!(c[p].kind,Kind::Local(Local::Set(6))) { return None; }
+        p += 1;
+    }
+    let Some(base) = selector_span(c,fees,0,head-2,9) else { return None; };
+    let Some(body) = selector_span(c,fees,head+7,tail,0) else { return None; };
+    let price = base as u128+9*(15+body as u128);
+    if price > u64::MAX as u128 { return None; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(fields_rate(fs@,id,fees@,price as u64,head as int,tail as int)) by {
+            reveal(fields_rate);
+            assert(c@ == fs@[id as int].code@);
+            assert(body == selector_sum(c@,fees@,head+7,tail as int));
+            assert(base == 9+selector_sum(c@,fees@,0,head-2));
+        }
+        assert(id == fields);
+        assert(field_plan(fs@,id,fees@,price as u64));
+    }
+    Some(price as u64)
+}
+
 /// Successful tick visit from the loop head to Get(op), then from
 /// clock_board's return to the next head. The final exit is separate.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -19016,7 +19149,7 @@ impl RowTrace {
     // entry, the helper's execution and the matching resume. Its local
     // bound includes the pops, starting at the parent's Call.
     #[verifier::opaque]
-    spec fn selector_step(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int) -> bool {
+    spec fn selector_edge(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int) -> bool {
         let a = self.points[i];
         let b = self.points[j];
         let k = a.active.kind(fs);
@@ -19033,11 +19166,23 @@ impl RowTrace {
                 &&& forall |r:int| i+1 <= r < j-1 ==> #[trigger] self.edge(fs,bytes,r)
                     && self.points[r].callers.len() >= enter.callers.len()
                 &&& id < fees.len() && fees[id as int] > 0
-                &&& vm.fuel <= exit.active.vm.fuel+fees[id as int]
+                &&& exit.active.vm.frame.pc+1 == fs[id as int].code@.len()
             },
             _ => j == i+1 && a.moved(fs,bytes,b,ready)
+                && (forall |slot:usize| k == Kind::Local(Local::Set(slot)) ==> slot < a.active.slots.len())
                 && crate::procedure::data_effect(k,PRIMITIVES@,vm.frame.base,
                     vm.stack,vm.fuel,ready.stack,ready.fuel),
+        }
+    }
+
+    // A local conclusion of the helper proof. It is not part of the
+    // evidence recorded by the selector.
+    spec fn selector_step(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int) -> bool {
+        let a = self.points[i].active;
+        &&& self.selector_edge(fs,bytes,fees,i,j)
+        &&& match a.kind(fs) {
+            Kind::Call(id) => a.vm.fuel <= self.points[j-1].active.vm.fuel+fees[id as int],
+            _ => true,
         }
     }
 
@@ -19052,7 +19197,7 @@ impl RowTrace {
             &&& a.active.vm.fuel <= b.active.vm.fuel+selector_tick(a.active.kind(fs),fees)
         }),
     {
-        reveal(RowTrace::selector_step);
+        reveal(RowTrace::selector_edge);
         let a = self.points[i];
         let b = self.points[j];
         let k = a.active.kind(fs);
@@ -19088,6 +19233,285 @@ impl RowTrace {
             self.selector_prefix(fs,bytes,fees,cuts,n-1);
             assert(self.selector_step(fs,bytes,fees,cuts[n-1],cuts[n]));
             self.selector_advance(fs,bytes,fees,cuts[n-1],cuts[n]);
+        }
+    }
+}
+
+impl RowTrace {
+    // Leaf calls use an empty price table, so each charged edge in
+    // the callee is a data instruction. No nested call can be priced
+    // by relying on the price of that same call.
+    #[verifier::opaque]
+    spec fn inner_edge(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int) -> bool {
+        &&& self.selector_edge(fs,bytes,fees,i,j)
+        &&& match self.points[i].active.kind(fs) {
+            Kind::Call(id) => {
+                &&& straight_rate(fs,id,Seq::empty(),fees[id as int])
+                &&& forall |r:int| i+1 <= r < j-1 ==>
+                    #[trigger] self.selector_edge(fs,bytes,Seq::empty(),r,r+1)
+            },
+            _ => true,
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn inner_paid(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int)
+        requires self.inner_edge(fs,bytes,fees,i,j),
+        ensures self.selector_step(fs,bytes,fees,i,j),
+    {
+        reveal(RowTrace::inner_edge);
+        reveal(RowTrace::selector_edge);
+        if let Kind::Call(id) = self.points[i].active.kind(fs) {
+            let empty:Seq<u64> = Seq::empty();
+            let cuts = Seq::new((j-i-1) as nat,|r:int| i+1+r);
+            let n = j-i-2;
+            let a = self.points[i+1].active;
+            let b = self.points[j-1].active;
+            assert forall |r:int| 0 <= r < n implies
+                self.selector_step(fs,bytes,empty,#[trigger] cuts[r],cuts[r+1]) by {
+                let h = i+1+r;
+                assert(self.selector_edge(fs,bytes,empty,h,h+1));
+                assert(!(self.points[h].active.kind(fs) is Call));
+            }
+            self.selector_prefix(fs,bytes,empty,cuts,n);
+            assert(cuts[0] == i+1 && cuts[n] == j-1);
+            assert(a.id == id && a.vm.frame.pc == 0 && b.vm.frame.pc == n);
+            assert(a.vm.fuel+fs[id as int].args == self.points[i].active.vm.fuel);
+        }
+    }
+
+    spec fn inner_run(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,x:Seq<int>) -> bool {
+        &&& x.len() > 0 && 0 <= x[0] <= x.last() < self.points.len()
+        &&& forall |r:int| 0 <= r < x.len()-1 ==>
+            self.inner_edge(fs,bytes,fees,#[trigger] x[r],x[r+1])
+    }
+
+    proof fn inner_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,x:Seq<int>)
+        requires self.inner_run(fs,bytes,fees,x),
+        ensures ({
+            let a = self.points[x[0]];
+            let b = self.points[x.last()];
+            let pc = a.active.vm.frame.pc;
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.active.vm.frame.pc == pc+x.len()-1
+            &&& a.active.vm.fuel <= b.active.vm.fuel
+                +selector_sum(fs[a.active.id as int].code@,fees,pc as int,b.active.vm.frame.pc as int)
+        }),
+    {
+        assert forall |r:int| 0 <= r < x.len()-1 implies
+            self.selector_step(fs,bytes,fees,#[trigger] x[r],x[r+1]) by {
+            self.inner_paid(fs,bytes,fees,x[r],x[r+1]);
+        }
+        self.selector_prefix(fs,bytes,fees,x,x.len()-1);
+    }
+}
+
+impl RowTrace {
+    // Body calls resume with the parent's slots. Ordinary steps can
+    // affect field six only through an explicit Set of that slot.
+    #[verifier::spinoff_prover]
+    proof fn field_preserved(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,x:Seq<int>,n:int)
+        requires self.inner_run(fs,bytes,fees,x),0 <= n < x.len(),
+            self.points[x[0]].active.slots.len() == 7,
+            forall |j:int| self.points[x[0]].active.vm.frame.pc <= j
+                    < self.points[x[0]].active.vm.frame.pc+n ==>
+                (#[trigger] fs[self.points[x[0]].active.id as int].code@[j]).kind
+                    != Kind::Local(Local::Set(6)),
+        ensures ({
+            let a = self.points[x[0]].active;
+            let b = self.points[x[n]].active;
+            &&& b.id == a.id && b.vm.frame.pc == a.vm.frame.pc+n
+            &&& b.slots.len() == 7 && b.slots[6] == a.slots[6]
+        }),
+        decreases n,
+    {
+        if n > 0 {
+            self.field_preserved(fs,bytes,fees,x,n-1);
+            let i = x[n-1];
+            let j = x[n];
+            let a = self.points[i].active;
+            let b = self.points[j].active;
+            self.inner_paid(fs,bytes,fees,i,j);
+            self.selector_advance(fs,bytes,fees,i,j);
+            reveal(RowTrace::selector_edge);
+            assert(a.kind(fs) != Kind::Local(Local::Set(6)));
+            match a.kind(fs) {
+                Kind::Call(_) => { assert(self.points[j-1].callers.last() == a); },
+                Kind::Local(Local::Set(k)) => {
+                    assert(k < 7 && k != 6);
+                    assert(b.slots == a.slots.update(k as int,a.vm.stack.last()));
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+// Indices in the same helper execution. A successful pass includes a
+// five-step guard, its actual body cuts and the five-step increment.
+// The last guard takes Break and has no body.
+struct FieldsRun {
+    intro:Seq<int>,
+    bodies:Seq<Seq<int>>,
+}
+
+impl FieldsRun {
+    spec fn at(self,n:int) -> int {
+        if n == 0 {self.intro.last()+2} else {self.bodies[n-1].last()+5}
+    }
+
+    spec fn pass(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,
+        id:usize,h:int,t:int,n:int) -> bool {
+        let q = r.points;
+        let p = self.at(n);
+        let x = self.bodies[n];
+        let b = x.last();
+        &&& 0 <= p && p+5 <= b && b+5 < q.len()
+        &&& r.guard_at(p).steps(fs,id,q[p],q[p+5])
+        &&& q[p+5].active.vm.frame.pc == h+7
+        &&& r.inner_run(fs,bytes,fees,x) && x[0] == p+5
+        &&& q[b].active.vm.frame.pc == t
+        &&& q[b].active.vm.stack.len() == q[b].active.vm.frame.base
+        &&& r.tail_at(b).steps(fs,id,q[b],q[b+5])
+    }
+
+    #[verifier::opaque]
+    spec fn steps(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,
+        id:usize,h:int,t:int,i:int,j:int) -> bool {
+        let q = r.points;
+        let a = self.intro.last();
+        let z = self.at(self.bodies.len() as int);
+        &&& r.inner_run(fs,bytes,fees,self.intro) && self.intro[0] == i+1
+        &&& q[a].active.vm.frame.pc == h-2 && q[a].active.slots.len() == 7
+        &&& q[a].active.vm.stack.len() == q[a].active.vm.frame.base
+        &&& string_local(fs,id,q[a],q[a+1]) && string_local(fs,id,q[a+1],q[a+2])
+        &&& forall |n:int| 0 <= n < self.bodies.len() ==>
+            #[trigger] self.pass(r,fs,bytes,fees,id,h,t,n)
+        &&& z+7 == j-1 && z >= 0
+        &&& r.guard_at(z).steps(fs,id,q[z],q[z+6])
+        &&& q[z+6].active.vm.frame.pc == t+5
+        &&& string_local(fs,id,q[z+6],q[z+7])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn field_prefix(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,
+        id:usize,h:int,t:int,i:int,j:int,n:int)
+        requires r.selector_edge(fs,bytes,fees,i,j),r.points[i].active.kind(fs) == Kind::Call(id),
+            fields_rate(fs,id,fees,fees[id as int],h,t),
+            self.steps(r,fs,bytes,fees,id,h,t,i,j),0 <= n <= self.bodies.len(),
+        ensures ({
+            let a = r.points[self.at(n)].active;
+            let c = fs[id as int].code@;
+            &&& n <= 8 && a.id == id && a.vm.frame.pc == h
+            &&& a.slots.len() == 7 && a.slots[6].value == n+1
+            &&& a.vm.stack.len() == a.vm.frame.base
+            &&& r.points[i].active.vm.fuel <= a.vm.fuel+8+selector_sum(c,fees,0,h-2)
+                +n*(15+selector_sum(c,fees,h+7,t))
+        }),
+        decreases n,
+    {
+        reveal(FieldsRun::steps);
+        reveal(fields_rate);
+        let q = r.points;
+        let c = fs[id as int].code@;
+        if n == 0 {
+            reveal(RowTrace::selector_edge);
+            let a = self.intro.last();
+            r.inner_prefix(fs,bytes,fees,self.intro);
+            assert(q[i+1].active.id == id && q[i+1].active.vm.frame.pc == 0);
+            assert(q[a+1].active.vm.frame.pc == h-1);
+            assert(q[a+1].active.vm.stack == q[a].active.vm.stack.push(arg(1)));
+            assert(q[a+2].active.slots[6] == arg(1));
+        } else {
+            self.field_prefix(r,fs,bytes,fees,id,h,t,i,j,n-1);
+            let p = self.at(n-1);
+            let x = self.bodies[n-1];
+            let b = x.last();
+            assert(self.pass(r,fs,bytes,fees,id,h,t,n-1));
+            r.guard_at(p).test(fs,id,h,t,6,9,q[p],q[p+5]);
+            assert(n < 9);
+            r.inner_prefix(fs,bytes,fees,x);
+            assert(x.len()-1 == t-(h+7));
+            r.field_preserved(fs,bytes,fees,x,x.len()-1);
+            r.tail_at(b).increment(fs,id,h,t,6,9,q[b],q[b+5]);
+            let price = 15+selector_sum(c,fees,h+7,t);
+            assert(n*price == (n-1)*price+price) by(nonlinear_arith);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn field_total(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,
+        id:usize,h:int,t:int,i:int,j:int)
+        requires r.selector_edge(fs,bytes,fees,i,j),r.points[i].active.kind(fs) == Kind::Call(id),
+            fields_rate(fs,id,fees,fees[id as int],h,t),self.steps(r,fs,bytes,fees,id,h,t,i,j),
+        ensures self.bodies.len() == 8,
+            r.points[i].active.vm.fuel <= r.points[j-1].active.vm.fuel+fees[id as int],
+    {
+        let n = self.bodies.len() as int;
+        let q = r.points;
+        let z = self.at(n);
+        self.field_prefix(r,fs,bytes,fees,id,h,t,i,j,n);
+        reveal(FieldsRun::steps);
+        reveal(fields_rate);
+        r.guard_at(z).test(fs,id,h,t,6,9,q[z],q[z+6]);
+        assert(n == 8);
+        assert(q[z+7].active.vm.fuel+1 == q[z+6].active.vm.fuel);
+    }
+}
+
+impl RowTrace {
+    #[verifier::opaque]
+    spec fn selector_record(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int) -> bool {
+        &&& self.selector_edge(fs,bytes,fees,i,j)
+        &&& match self.points[i].active.kind(fs) {
+            Kind::Call(id) => {
+                ||| straight_rate(fs,id,fees,fees[id as int])
+                    && (exists |x:Seq<int>| #[trigger] self.inner_run(fs,bytes,fees,x)
+                        && x[0] == i+1 && x.last() == j-1)
+                ||| field_plan(fs,id,fees,fees[id as int])
+                    && (exists |w:FieldsRun,h:int,t:int|
+                        #[trigger] w.steps(self,fs,bytes,fees,id,h,t,i,j)
+                        && fields_rate(fs,id,fees,fees[id as int],h,t))
+            },
+            _ => true,
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn selector_paid(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int)
+        requires self.selector_record(fs,bytes,fees,i,j),
+        ensures self.selector_step(fs,bytes,fees,i,j),
+    {
+        reveal(RowTrace::selector_record);
+        if let Kind::Call(id) = self.points[i].active.kind(fs) {
+            if straight_rate(fs,id,fees,fees[id as int])
+                && (exists |x:Seq<int>| #[trigger] self.inner_run(fs,bytes,fees,x)
+                    && x[0] == i+1 && x.last() == j-1) {
+                let x = choose |x:Seq<int>| #[trigger] self.inner_run(fs,bytes,fees,x)
+                    && x[0] == i+1 && x.last() == j-1;
+                self.inner_prefix(fs,bytes,fees,x);
+                reveal(RowTrace::selector_edge);
+                let a = self.points[i+1].active;
+                assert(a.id == id && a.vm.frame.pc == 0);
+                assert(self.points[j-1].active.vm.frame.pc+1 == fs[id as int].code@.len());
+            } else {
+                let (w,h,t) = choose |w:FieldsRun,h:int,t:int|
+                    #[trigger] w.steps(self,fs,bytes,fees,id,h,t,i,j)
+                    && fields_rate(fs,id,fees,fees[id as int],h,t);
+                w.field_total(self,fs,bytes,fees,id,h,t,i,j);
+            }
+        }
+    }
+
+    proof fn selector_charges(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,x:Seq<int>)
+        requires forall |r:int| 0 <= r < x.len()-1 ==>
+            self.selector_record(fs,bytes,fees,#[trigger] x[r],x[r+1]),
+        ensures forall |r:int| 0 <= r < x.len()-1 ==>
+            self.selector_step(fs,bytes,fees,#[trigger] x[r],x[r+1]),
+    {
+        assert forall |r:int| 0 <= r < x.len()-1 implies
+            self.selector_step(fs,bytes,fees,#[trigger] x[r],x[r+1]) by {
+            self.selector_paid(fs,bytes,fees,x[r],x[r+1]);
         }
     }
 }
@@ -19144,13 +19568,13 @@ impl SelectorVisit {
         &&& l.vm.stack.len() == l.vm.frame.base && a.heaps.len() > 0 && a.heaps.last().valid()
         &&& self.guard(path).length_test_steps(fs,parent,path.points[x[0]])
         &&& forall |r:int| 0 <= r < x.len()-1 ==>
-            path.selector_step(fs,bytes,self.fees,#[trigger] x[r],x[r+1])
+            path.selector_record(fs,bytes,self.fees,#[trigger] x[r],x[r+1])
         &&& p.len() == q.ready.len()+1 && p.len() >= 5 && p[0] == finish
         &&& finish.callers == call.callers.push(call.active) && finish.resume(fs,p[1])
-        &&& q.selector_step(fs,bytes,self.fees,1,2) && string_dispatch(fs,parent,p[2],p[3])
+        &&& q.selector_record(fs,bytes,self.fees,1,2) && string_dispatch(fs,parent,p[2],p[3])
         &&& y.len() > 0 && y[0] == 3 && y.last() == p.len()-2
         &&& forall |r:int| 0 <= r < y.len()-1 ==>
-            q.selector_step(fs,bytes,self.fees,#[trigger] y[r],y[r+1])
+            q.selector_record(fs,bytes,self.fees,#[trigger] y[r],y[r+1])
         &&& p[y.last()].active.vm.frame.pc == self.end
         &&& string_dispatch(fs,parent,p[y.last()],p.last())
     }
@@ -19171,6 +19595,7 @@ impl SelectorVisit {
         let b = path.points[x[0]];
         assert(g.points[0] == self.start(path));
         g.length_test_branch(fs,parent,self.head,5,0,self.end+1,b);
+        path.selector_charges(fs,bytes,self.fees,x);
         path.selector_prefix(fs,bytes,self.fees,x,x.len()-1);
         assert(b.active.vm.frame.pc == self.head+8);
         assert(b.active.vm.frame.pc+x.len()-1 == c-12);
@@ -19193,12 +19618,14 @@ impl SelectorVisit {
         assert(finish.callers.last() == a.active);
         assert(finish.callers.drop_last() =~= a.callers);
         assert(p[1].active.vm.fuel == finish.active.vm.fuel && p[1].active.vm.frame.pc == c+1);
+        self.tail.selector_paid(fs,bytes,self.fees,1,2);
         self.tail.selector_advance(fs,bytes,self.fees,1,2);
         crate::audit_rules::drop_row();
         assert(p[1].active.vm.fuel <= p[2].active.vm.fuel+2);
         assert(p[2].active.vm.frame.pc == c+2);
         let d = p[3].active.vm.frame.pc;
         assert(fs[parent as int].code@[c+2].kind == Kind::Else(d));
+        self.tail.selector_charges(fs,bytes,self.fees,y);
         self.tail.selector_prefix(fs,bytes,self.fees,y,y.len()-1);
         assert(d+y.len()-1 == self.end);
         assert(p[y.last()].active.kind(fs) == Kind::End(Some(self.head as usize)));
