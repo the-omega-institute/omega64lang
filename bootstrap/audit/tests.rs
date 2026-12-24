@@ -177,6 +177,40 @@ fn replay_requires_self_outputs_and_zero_return() {
 }
 
 #[test]
+fn audit_checks_nodes_after_a_matching_rust_output() {
+    // Keep compile_self's user-code generation, with a short known runtime
+    // prefix. The independent renderer supplies the expected bytes for each
+    // mutated source, so the first mismatch can only occur after replay.
+    let compiler = concat!(
+        include_str!("../predicates.o64"),
+        include_str!("../words.o64"),
+        include_str!("../self.o64"),
+        include_str!("../compile.o64"),
+    ).replacen("rust runtime drop", "rust `// runtime` output_line drop", 1);
+    let save = "`program.nodes` nodes save";
+    for (replacement, expected) in [
+        (save, None),
+        ("", Some("replay did not save program.nodes")),
+        ("`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
+    ] {
+        let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
+        let input = text.as_bytes();
+        let program = source::parse(input).unwrap();
+        let (user, nodes) = source::render(&program, input, super::ARTIFACT_LIMIT).unwrap();
+        let rust = [b"// runtime\n".as_slice(), &user].concat();
+        let result = audit(input, &rust, &nodes);
+        if let Some(prefix) = expected {
+            let err = result.err().unwrap();
+            assert!(err.starts_with(prefix), "{err}");
+        } else {
+            let run = result.unwrap();
+            assert_eq!(run.files.nodes, Some(nodes));
+            assert_eq!(run.files.rust, Some(rust));
+        }
+    }
+}
+
+#[test]
 fn mismatch_reports_first_byte_even_with_identical_lengths() {
     assert!(compare("nodes", b"get 0", b"get 1")
         .unwrap_err()

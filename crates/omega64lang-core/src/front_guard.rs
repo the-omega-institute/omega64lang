@@ -19561,6 +19561,57 @@ impl BorrowTrace {
         r.pad_close(fs,bytes,t,id,a,end);
     }
 
+    // Isolate the heap projection and digit calls from the route induction.
+    // The guard reads the current count and the body appends exactly its row.
+    #[verifier::spinoff_prover]
+    proof fn prefix_row(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize,i:int)
+        requires self.bound(r,fs,bytes,t,parent,id), 0 <= i < self.loads.len(), i <= 8,
+            self.parent_reads()+4 <= self.heads[i], r.routed(fs,t,self.heads[i],(74+i) as nat),
+            r.points[self.heads[i]].active.slots[3].value == i,
+            borrow_rows(r.points[self.heads[i]].heaps.last(),t,i as nat),
+        ensures i < 8, r.private_steps(fs,t,self.heads[i]+5,self.loads[i]),
+            r.points[self.loads[i]].active.slots[0].value == t,
+            r.points[self.loads[i]+3].active.slots[3].value == i,
+            borrow_rows(r.points[self.loads[i]+3].heaps.last(),t,(i+1) as nat),
+    {
+        let j = self.parent_reads();
+        let d = r.points[j+4].callers.len();
+        assert(self.visit(r,fs,id,d,i));
+        let h = self.heads[i];
+        let p = self.loads[i];
+        r.guard_at(h).test(fs,id,22,51,3,8,r.points[h],r.points[h+5]);
+        assert(i < 8);
+        self.initial(r,fs,bytes,t,parent,id);
+        self.connect(r,fs,bytes,t,parent,id);
+        r.extra_slot(fs,bytes,t,parent,id,j,h+5,2);
+        r.extra_slot(fs,bytes,t,parent,id,j,p,0);
+        r.lengths(fs,bytes,t,h as nat,0);
+        assert(r.points[h].heaps.last().words()[t as int]@.len() == 40+i);
+        r.projection_prefix(fs,bytes,t,h as nat);
+        r.borrow_body(fs,bytes,t,id,d,h+5,self.returns[i],p);
+        r.borrow_push(fs,bytes,t,id,d,h+5,p,i as nat);
+    }
+
+    // Only the push at PC 50 publishes to a watched table.
+    #[verifier::spinoff_prover]
+    proof fn prefix_route(r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        h:int,p:int,d:nat,i:nat)
+        requires r.column_edges(fs,bytes,t), borrow_code(fs,id),
+            r.visits(id,h,22,d), r.visits(id,p,48,d), r.visits(id,p+3,51,d),
+            h+5 <= p && p+8 <= r.ready.len(), r.points[p].active.slots[0].value == t,
+            r.routed(fs,t,h,74+i), r.private_steps(fs,t,h+5,p),
+        ensures r.routed(fs,t,p+8,75+i),
+    {
+        r.site(fs,bytes,t,id,p,48,d,0);
+        r.quiet_counter(fs,bytes,t,id,22,51,3,8,h,false,false);
+        r.quiet_counter(fs,bytes,t,id,22,51,3,8,p+3,true,false);
+        r.through_private(fs,t,h,h+5,74+i);
+        r.through_private(fs,t,h+5,p,74+i);
+        r.through_private(fs,t,p,p+2,74+i);
+        r.publish(fs,t,p+2,74+i);
+        r.through_private(fs,t,p+3,p+8,75+i);
+    }
+
     #[verifier::spinoff_prover]
     proof fn prefix(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize,k:nat)
         requires self.bound(r,fs,bytes,t,parent,id), k <= self.loads.len(),
@@ -19582,27 +19633,14 @@ impl BorrowTrace {
             let p = self.loads[i];
             let next = self.heads[k as int];
             assert(j+4 <= h && h+5 <= p && next == p+8);
-            r.guard_at(h).test(fs,id,22,51,3,8,r.points[h],r.points[h+5]);
-            assert(i < 8);
-            self.initial(r,fs,bytes,t,parent,id);
-            self.connect(r,fs,bytes,t,parent,id);
-            r.extra_slot(fs,bytes,t,parent,id,j,h+5,2);
-            r.extra_slot(fs,bytes,t,parent,id,j,p,0);
-            r.lengths(fs,bytes,t,h as nat,0);
-            assert(r.points[h].heaps.last().words()[t as int]@.len() == 40+i);
-            r.projection_prefix(fs,bytes,t,h as nat);
-            r.borrow_body(fs,bytes,t,id,d,h+5,self.returns[i],p);
-            r.borrow_push(fs,bytes,t,id,d,h+5,p,i as nat);
-            assert(r.points[p+3].active.slots[3].value == i);
+            self.prefix_row(r,fs,bytes,t,parent,id,i);
             r.tail_at(p+3).increment(fs,id,22,51,3,8,r.points[p+3],r.points[next]);
-            r.site(fs,bytes,t,id,p,48,d,0);
-            r.quiet_counter(fs,bytes,t,id,22,51,3,8,h,false,false);
-            r.through_private(fs,t,h,h+5,(74+i) as nat);
-            r.through_private(fs,t,h+5,p,(74+i) as nat);
-            r.quiet_counter(fs,bytes,t,id,22,51,3,8,p+3,true,false);
-            r.through_private(fs,t,p,p+2,(74+i) as nat);
-            r.publish(fs,t,p+2,(74+i) as nat);
-            r.through_private(fs,t,p+3,next,74+k);
+            if k < self.loads.len() {
+                assert(self.visit(r,fs,id,d,k as int));
+            } else {
+                assert(next == self.heads.last());
+            }
+            Self::prefix_route(r,fs,bytes,t,id,h,p,d,i as nat);
         }
     }
 
@@ -21734,6 +21772,51 @@ impl RowTrace {
         }
     }
 
+    // Stop at the recorded equality result, before If consumes it.
+    #[verifier::spinoff_prover]
+    proof fn clock_compare(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,r:int)
+        requires self.table_path(fs,bytes,t), 0 <= r && r+3 <= self.ready.len(), ({
+            let a = self.points[r].active;
+            let b = self.points[r+1].active;
+            let c = self.points[r+2].active;
+            let e = self.points[r+3].active;
+            let code = fs[parent as int].code@;
+            let pc = a.vm.frame.pc as int;
+            &&& a.id == parent && parent < fs.len() && pc+2 < code.len()
+            &&& code[pc].kind == Kind::Local(Local::Get(7))
+            &&& code[pc+1].kind == Kind::Local(Local::Push(14))
+            &&& code[pc+2].kind == Kind::Op(10)
+            &&& parse_local(fs,parent,a.vm,b.vm,a.slots,b.slots)
+            &&& parse_local(fs,parent,b.vm,c.vm,b.slots,c.slots)
+            &&& blank_op(fs,parent,c.vm,e.vm)
+        }),
+        ensures ({
+            let a = self.points[r];
+            let e = self.points[r+3];
+            let s = e.active.vm.stack;
+            &&& e.active.id == parent && e.callers == a.callers && e.heaps == a.heaps
+            &&& e.active.slots == a.active.slots
+            &&& e.active.vm.frame.pc == a.active.vm.frame.pc+3
+            &&& e.active.vm.fuel+6 == a.active.vm.fuel
+            &&& s == a.active.vm.stack.push(s.last())
+            &&& s.last().value == (a.active.slots[7].value == 14) as u64
+        }),
+    {
+        let a = self.points[r];
+        let b = self.points[r+1];
+        let c = self.points[r+2];
+        let e = self.points[r+3];
+        let s = a.active.vm.stack;
+        let word = a.active.slots[7];
+        self.read_table(fs,bytes,t,r,7);
+        assert(self.edge(fs,bytes,r+1));
+        assert(b.moved(fs,bytes,c,self.ready[r+1]));
+        assert(c.active.vm.stack == s.push(word).push(arg(14)));
+        assert(self.edge(fs,bytes,r+2));
+        assert(c.moved(fs,bytes,e,self.ready[r+2]));
+        blank_binary(fs,parent,c.active.vm,e.active.vm,s,word,arg(14),10);
+    }
+
     #[verifier::spinoff_prover]
     proof fn clock_arm(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
         requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t),
@@ -21753,28 +21836,100 @@ impl RowTrace {
     {
         let r = self.ready.len()-12;
         let a = self.points[r];
-        let b = self.points[r+1];
-        let c = self.points[r+2];
         let e = self.points[r+3];
         let z = self.points[r+4];
         let s = a.active.vm.stack;
-        let l = a.active.slots;
-        assert(a.active.id == parent && l.len() == 36) by {
+        assert(a.active.id == parent) by {
             self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
         }
-        self.read_table(fs,bytes,t,r,7);
-        assert(self.edge(fs,bytes,r+1));
-        assert(b.moved(fs,bytes,c,self.ready[r+1]));
-        assert(c.active.vm.stack == s.push(l[7]).push(arg(14)));
-        assert(self.edge(fs,bytes,r+2));
-        assert(c.moved(fs,bytes,e,self.ready[r+2]));
-        blank_binary(fs,parent,c.active.vm,e.active.vm,s,l[7],arg(14),10);
+        self.clock_compare(fs,bytes,t,parent,r);
         assert(self.edge(fs,bytes,r+3));
         assert(e.moved(fs,bytes,z,self.ready[r+3]));
-        assert(z.callers == e.callers && e.callers == c.callers && c.callers == b.callers && b.callers == a.callers);
-        assert(l[7].value == 14);
         assert(e.active.vm.stack.last().value == 1);
         assert(ext_equal(e.active.vm.stack.drop_last(),s));
+    }
+
+    // Four consecutive reads compose without changing the slots they read.
+    #[verifier::spinoff_prover]
+    proof fn clock_read_four(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,i:int,
+        k0:usize,k1:usize,k2:usize,k3:usize)
+        requires self.table_path(fs,bytes,t), 0 <= i && i+4 <= self.ready.len(), ({
+            let a = self.points[i].active;
+            let pc = a.vm.frame.pc as int;
+            let code = fs[parent as int].code@;
+            &&& a.id == parent && parent < fs.len() && pc+3 < code.len()
+            &&& code[pc].kind == Kind::Local(Local::Get(k0))
+            &&& code[pc+1].kind == Kind::Local(Local::Get(k1))
+            &&& code[pc+2].kind == Kind::Local(Local::Get(k2))
+            &&& code[pc+3].kind == Kind::Local(Local::Get(k3))
+        }),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[i+4];
+            let l = a.active.slots;
+            &&& b.active.id == parent && b.callers == a.callers && b.active.slots == l
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+4
+            &&& b.active.vm.stack == a.active.vm.stack.push(l[k0 as int]).push(l[k1 as int])
+                .push(l[k2 as int]).push(l[k3 as int])
+        }),
+    {
+        self.read_table(fs,bytes,t,i,k0);
+        self.read_table(fs,bytes,t,i+1,k1);
+        self.read_table(fs,bytes,t,i+2,k2);
+        self.read_table(fs,bytes,t,i+3,k3);
+    }
+
+    #[verifier::opaque]
+    spec fn clock_read_records(self,fs:Seq<Function>,parent:usize,j:int) -> bool {
+        forall |i:int| j <= i < j+8 ==> {
+            let a = (#[trigger] self.points[i]).active;
+            let b = self.points[i+1].active;
+            parse_local(fs,parent,a.vm,b.vm,a.slots,b.slots)
+        }
+    }
+
+    // Each local instruction costs one tick in the VM's recorded data step.
+    #[verifier::spinoff_prover]
+    proof fn clock_read_fuel(self,fs:Seq<Function>,parent:usize,j:int,n:int)
+        requires self.clock_read_records(fs,parent,j), 0 <= n <= 8,
+        ensures self.points[j+n].active.vm.fuel+n == self.points[j].active.vm.fuel,
+        decreases n,
+    {
+        if n > 0 {
+            self.clock_read_fuel(fs,parent,j,n-1);
+            reveal(RowTrace::clock_read_records);
+            let a = self.points[j+n-1].active;
+            let b = self.points[j+n].active;
+            assert(parse_local(fs,parent,a.vm,b.vm,a.slots,b.slots));
+            assert(b.vm.fuel+1 == a.vm.fuel);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn clock_push_sequence(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,
+        clock:usize,pc:int)
+        requires self.table_path(fs,bytes,t), clock_site(fs,parent,clock,pc), ({
+            let j = self.ready.len()-8;
+            let a = self.points[j].active;
+            &&& 0 <= j && a.id == parent && a.vm.frame.pc+8 == pc
+            &&& self.clock_read_records(fs,parent,j)
+        }),
+        ensures ({
+            let a = self.points[self.ready.len()-8].active;
+            let m = a.slots;
+            let b = self.points.last().active;
+            &&& self.points.last().callers == self.points[self.ready.len()-8].callers
+            &&& b.id == parent && b.kind(fs) == Kind::Call(clock)
+            &&& b.vm.frame.pc == a.vm.frame.pc+8 && b.vm.fuel+8 == a.vm.fuel
+            &&& b.vm.stack == a.vm.stack.push(m[8]).push(m[9]).push(m[23]).push(m[24])
+                .push(m[25]).push(m[26]).push(m[28]).push(m[3])
+        }),
+    {
+        let j = self.ready.len()-8;
+        self.clock_read_four(fs,bytes,t,parent,j,8,9,23,24);
+        self.clock_read_four(fs,bytes,t,parent,j+4,25,26,28,3);
+        self.clock_read_fuel(fs,parent,j,8);
+        assert(self.points.last() == self.points[j+8]);
     }
 
     #[verifier::spinoff_prover]
@@ -21797,15 +21952,10 @@ impl RowTrace {
         }),
     {
         let j = self.ready.len()-8;
-        self.read_table(fs,bytes,t,j,8);
-        self.read_table(fs,bytes,t,j+1,9);
-        self.read_table(fs,bytes,t,j+2,23);
-        self.read_table(fs,bytes,t,j+3,24);
-        self.read_table(fs,bytes,t,j+4,25);
-        self.read_table(fs,bytes,t,j+5,26);
-        self.read_table(fs,bytes,t,j+6,28);
-        self.read_table(fs,bytes,t,j+7,3);
-        assert(self.points.last() == self.points[j+8]);
+        assert(self.clock_read_records(fs,parent,j)) by {
+            reveal(RowTrace::clock_read_records);
+        }
+        self.clock_push_sequence(fs,bytes,t,parent,clock,self.points[j-4].active.vm.frame.pc+12);
     }
 
     /// Capture the actual stack and the origin of each word. The cost already
@@ -48648,25 +48798,25 @@ impl SlotsEarlyTrace {
     }
 
     #[verifier::spinoff_prover]
-    proof fn low(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+    proof fn low_prefix_flags(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
         requires slots_early_code(fs,id,neg,used),self.low_steps(fs,id,neg),
             self.code.at[259].active.vm.frame.pc == 259,self.code.at[259].active.slots.len() == 19,
-            self.code.at[259].active.slots[1].value >> 63 == 0 || self.code.at[259].active.slots[4].value != 1,
         ensures ({
             let v = self.code.at[259].active;
             let l = v.slots;
-            let u = self.code.at[321].active;
-            let m = u.slots;
-            &&& v.vm.fuel <= u.vm.fuel+100
-            &&& u.vm.frame.pc == 321 && u.vm.stack == v.vm.stack
+            let w = self.code.at[281].active;
+            let m = w.slots;
+            let b = l[2].value;
+            let flags = (l[0].value | 1024u64) | 2048u64;
+            &&& v.vm.fuel <= w.vm.fuel+45
+            &&& w.vm.frame.pc == 281 && w.vm.stack == v.vm.stack
             &&& m == l.update(0,m[0])
-            &&& m[0].value == early_head(l[0].value,l[1].value,l[2].value,l[4].value)
+            &&& m[0].value == if b | b.wrapping_sub(1) != u64::MAX {flags | 512u64} else {flags}
         }),
     {
         let z = self.code.at;
         let l = z[259].active.slots;
         let s = z[259].active.vm.stack;
-        let c = fs[id as int].code@;
         self.op(fs,id,neg,used,259);
         self.op(fs,id,neg,used,260);
         self.op(fs,id,neg,used,261);
@@ -48690,6 +48840,29 @@ impl SlotsEarlyTrace {
         assert(ext_equal(z[281].active.vm.stack,s));
         let n = z[281].active.slots;
         assert(ext_equal(n,l.update(0,n[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn low(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.low_steps(fs,id,neg),
+            self.code.at[259].active.vm.frame.pc == 259,self.code.at[259].active.slots.len() == 19,
+            self.code.at[259].active.slots[1].value >> 63 == 0 || self.code.at[259].active.slots[4].value != 1,
+        ensures ({
+            let v = self.code.at[259].active;
+            let l = v.slots;
+            let u = self.code.at[321].active;
+            let m = u.slots;
+            &&& v.vm.fuel <= u.vm.fuel+100
+            &&& u.vm.frame.pc == 321 && u.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == early_head(l[0].value,l[1].value,l[2].value,l[4].value)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[259].active.slots;
+        let s = z[259].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.low_prefix_flags(fs,id,neg,used);
         self.op(fs,id,neg,used,281);
         self.op(fs,id,neg,used,282);
         self.op(fs,id,neg,used,283);
@@ -51645,6 +51818,53 @@ impl SlotsOnesTrace {
     }
 
     #[verifier::spinoff_prover]
+    proof fn gap_filter_threshold(self,fs:Seq<Function>,id:usize,neg:usize,test:NegCall)
+        requires slots_probe_code(fs,id,neg),neg_code(fs,neg),self.filter_steps(fs,id,neg,724,test),
+            self.code.trial_start_taken(724),
+            self.code.at[725].active.vm.frame.pc == 725,self.code.at[725].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[725].active;
+            let l = v.slots;
+            let w = self.code.at[741].active;
+            let m = w.slots;
+            let t = first_one(l[2].value.wrapping_add(l[4].value));
+            &&& w.vm.frame.pc == 741 && w.vm.stack.drop_last() == v.vm.stack
+            &&& v.vm.fuel - w.vm.fuel == 37
+            &&& m == l.update(15,m[15]) && m[15].value == t
+            &&& self.code.trial_start_taken(741) == (t == 0 || l[13].value < t)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[725].active.slots;
+        self.probe_op(fs,id,neg,725);
+        self.probe_op(fs,id,neg,726);
+        self.probe_op(fs,id,neg,727);
+        self.probe_op(fs,id,neg,728);
+        self.probe_op(fs,id,neg,729);
+        self.probe_op(fs,id,neg,730);
+        self.probe_op(fs,id,neg,731);
+        self.probe_op(fs,id,neg,732);
+        self.probe_op(fs,id,neg,733);
+        self.probe_op(fs,id,neg,734);
+        self.probe_op(fs,id,neg,735);
+        let t = first_one(l[2].value.wrapping_add(l[4].value));
+        assert(z[736].active.slots[15].value == t);
+        test.advance(fs,neg);
+        self.probe_op(fs,id,neg,737);
+        self.probe_op(fs,id,neg,738);
+        self.probe_op(fs,id,neg,739);
+        self.probe_op(fs,id,neg,740);
+        let u = z[741].active.vm.stack.last().value;
+        let h = l[13].value;
+        assert(u == ((t == 0) as u64) | ((h < t) as u64));
+        assert((u != 0) == (t == 0 || h < t)) by(bit_vector)
+            requires u == ((t == 0) as u64) | ((h < t) as u64);
+        assert(ext_equal(z[741].active.vm.stack.drop_last(),z[725].active.vm.stack));
+        let m = z[741].active.slots;
+        assert(ext_equal(m,l.update(15,m[15])));
+    }
+
+    #[verifier::spinoff_prover]
     proof fn gap_filter(self,fs:Seq<Function>,id:usize,neg:usize,test:NegCall)
         requires slots_probe_code(fs,id,neg),neg_code(fs,neg),self.filter_steps(fs,id,neg,724,test),
             self.code.at[719].active.vm.frame.pc == 719,self.code.at[719].active.slots.len() == 19,
@@ -51678,32 +51898,8 @@ impl SlotsOnesTrace {
         assert(ext_equal(z[724].active.vm.stack.drop_last(),s));
         assert(z[719].active.vm.fuel - z[724].active.vm.fuel == 8);
         if self.code.trial_start_taken(724) {
-            self.probe_op(fs,id,neg,725);
-            self.probe_op(fs,id,neg,726);
-            self.probe_op(fs,id,neg,727);
-            self.probe_op(fs,id,neg,728);
-            self.probe_op(fs,id,neg,729);
-            self.probe_op(fs,id,neg,730);
-            self.probe_op(fs,id,neg,731);
-            self.probe_op(fs,id,neg,732);
-            self.probe_op(fs,id,neg,733);
-            self.probe_op(fs,id,neg,734);
-            self.probe_op(fs,id,neg,735);
-            let t = first_one(l[2].value.wrapping_add(l[4].value));
-            assert(z[736].active.slots[15].value == t);
-            test.advance(fs,neg);
-            self.probe_op(fs,id,neg,737);
-            self.probe_op(fs,id,neg,738);
-            self.probe_op(fs,id,neg,739);
-            self.probe_op(fs,id,neg,740);
-            let u = z[741].active.vm.stack.last().value;
-            let h = l[13].value;
-            assert(u == ((t == 0) as u64) | ((h < t) as u64));
-            assert((u != 0) == (t == 0 || h < t)) by(bit_vector)
-                requires u == ((t == 0) as u64) | ((h < t) as u64);
+            self.gap_filter_threshold(fs,id,neg,test);
             assert(code[741].kind == Kind::If(749));
-            assert(ext_equal(z[741].active.vm.stack.drop_last(),s));
-            assert(z[725].active.vm.fuel - z[741].active.vm.fuel == 37);
             if self.code.trial_start_taken(741) {
                 self.probe_op(fs,id,neg,742);
                 self.probe_op(fs,id,neg,743);
@@ -60047,18 +60243,17 @@ impl SumPart {
     }
 
     #[verifier::spinoff_prover]
-    proof fn sparse_extract(self,fs:Seq<Function>,id:usize)
+    proof fn sparse_extract_mask(self,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
             self.steps(fs,id,199,230),self.at[199].active.vm.frame.pc == 199,
             self.at[199].active.slots.len() == 10,
-        ensures self.at[199].active.vm.fuel == self.at[221].active.vm.fuel + 40,
+        ensures self.at[199].active.vm.fuel == self.at[211].active.vm.fuel + 21,
         ({
             let l = self.at[199].active.slots;
-            let v = self.at[221].active.slots;
-            &&& self.at[221].active.vm.frame.pc == 221 && v.len() == 10
+            let v = self.at[211].active.slots;
+            &&& self.at[211].active.vm.frame.pc == 211 && v.len() == 10
             &&& v[1] == l[1] && v[5] == l[5] && v[2].value == l[2].value & l[2].value.wrapping_sub(1)
-            &&& v[7].value == first_one(l[5].value) && v[8].value == sparse_mask(l[2].value)
-            &&& v[9].value == l[1].value & v[8].value
+            &&& v[8].value == sparse_mask(l[2].value)
         }),
     {
         let c = self;
@@ -60074,6 +60269,25 @@ impl SumPart {
         c.near_op(fs,id,208);
         c.near_op(fs,id,209);
         c.near_op(fs,id,210);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn sparse_extract(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
+            self.steps(fs,id,199,230),self.at[199].active.vm.frame.pc == 199,
+            self.at[199].active.slots.len() == 10,
+        ensures self.at[199].active.vm.fuel == self.at[221].active.vm.fuel + 40,
+        ({
+            let l = self.at[199].active.slots;
+            let v = self.at[221].active.slots;
+            &&& self.at[221].active.vm.frame.pc == 221 && v.len() == 10
+            &&& v[1] == l[1] && v[5] == l[5] && v[2].value == l[2].value & l[2].value.wrapping_sub(1)
+            &&& v[7].value == first_one(l[5].value) && v[8].value == sparse_mask(l[2].value)
+            &&& v[9].value == l[1].value & v[8].value
+        }),
+    {
+        let c = self;
+        c.sparse_extract_mask(fs,id);
         c.near_op(fs,id,211);
         c.near_op(fs,id,212);
         c.near_op(fs,id,213);
