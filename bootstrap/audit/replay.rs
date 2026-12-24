@@ -3504,7 +3504,7 @@ mod call_regressions {
                 (0xf700,100,[0,0,0]),(0xf700,3860,[1,0,2])],trial_ticks:5736},
     ];
 
-    struct SubsetClockCase {
+    struct FirstMaskCase {
         x: u64,
         y: u64,
         remainders: &'static [u64],
@@ -3514,39 +3514,51 @@ mod call_regressions {
 
     const NINE_ROUND_REPUNIT: (u64, u64) = ((1 << 34) - 1, (1 << 55) - 1);
 
-    const SUBSET_SCAN_CASES: &[SubsetClockCase] = &[
+    const FIRST_MASK_CASES: &[FirstMaskCase] = &[
+        // Both 100 and 111 stay absent in the first proper scan.
+        // Only the second call fills the mask, before two unused pairs.
+        FirstMaskCase { x: 19173961, y: 2300875337, remainders: &[19173961, 17, 1, 0],
+            first: (0x6f00, 486), returns: &[0x6f00, 0xff00] },
+        // The first conversion can lead to either single-column scan.
+        FirstMaskCase { x: 19, y: 47, remainders: &[19, 9, 1, 0],
+            first: (0x6f00, 493), returns: &[0xef00, 0xff00] },
+        FirstMaskCase { x: 362, y: 341, remainders: &[21, 5, 1, 0],
+            first: (0x6f00, 486), returns: &[0x7f00; 4] },
+        // A 64-bit even divisor fills both missing columns in one call.
+        FirstMaskCase { x: 11 << 59, y: 27 << 59, remainders: &[11 << 59, 5 << 59, 1 << 59, 0],
+            first: (0x6f00, 486), returns: &[0xff00] },
         // The first pair stays at cf00. The second adds 100; 101 never appears.
-        SubsetClockCase { x: 61, y: 127, remainders: &[61, 5, 1, 0], first: (0xcf00, 486),
+        FirstMaskCase { x: 61, y: 127, remainders: &[61, 5, 1, 0], first: (0xcf00, 486),
             returns: &[0xcf00, 0xdf00, 0xdf00, 0xdf00] },
         // Ordered from the start. The next pair uses clock_100, then exhausts the chain.
-        SubsetClockCase { x: 329, y: 155, remainders: &[19, 3, 1, 0], first: (0xcf00, 486),
+        FirstMaskCase { x: 329, y: 155, remainders: &[19, 3, 1, 0], first: (0xcf00, 486),
             returns: &[0xef00, 0xef00, 0xef00, 0xef00] },
         // A delayed switch to clock_100, with a full mask before the terminal pair.
-        SubsetClockCase { x: 191, y: 6143, remainders: &[191, 31, 5, 1, 0], first: (0xcf00, 572),
+        FirstMaskCase { x: 191, y: 6143, remainders: &[191, 31, 5, 1, 0], first: (0xcf00, 572),
             returns: &[0xcf00, 0xef00, 0xef00, 0xff00] },
         // Doubling the ordered case keeps the first mask, but the even divisor
         // lets the first child supply 100 and finish immediately.
-        SubsetClockCase { x: 658, y: 310, remainders: &[38, 6, 2, 0], first: (0xcf00, 486),
+        FirstMaskCase { x: 658, y: 310, remainders: &[38, 6, 2, 0], first: (0xcf00, 486),
             returns: &[0xff00] },
         // A full-width initial divisor, still with both slots missing on the first return.
-        SubsetClockCase { x: 31, y: u64::MAX - 320, remainders: &[31, 5, 1, 0], first: (0xcf00, 486),
+        FirstMaskCase { x: 31, y: u64::MAX - 320, remainders: &[31, 5, 1, 0], first: (0xcf00, 486),
             returns: &[0xcf00, 0xef00, 0xff00] },
         // The least maximum operand for a proper 100 hit is 62.
-        SubsetClockCase { x: 14, y: 62, remainders: &[14, 6, 2, 0], first: (0x4f00, 479),
+        FirstMaskCase { x: 14, y: 62, remainders: &[14, 6, 2, 0], first: (0x4f00, 479),
             returns: &[0x5f00; 4] },
         // The least maximum operand for a proper 111 hit is 69. The same
         // child supplies 101 and the remaining children use clock_100.
-        SubsetClockCase { x: 69, y: 31, remainders: &[7, 3, 1, 0], first: (0x4f00, 479),
+        FirstMaskCase { x: 69, y: 31, remainders: &[7, 3, 1, 0], first: (0x4f00, 479),
             returns: &[0xef00; 4] },
         // Doubling 69/31 adds 100 in the first child and stops the proper scan.
-        SubsetClockCase { x: 138, y: 62, remainders: &[14, 6, 2, 0], first: (0x4f00, 479),
+        FirstMaskCase { x: 138, y: 62, remainders: &[14, 6, 2, 0], first: (0x4f00, 479),
             returns: &[0xff00] },
-        SubsetClockCase { x: NINE_ROUND_REPUNIT.0, y: NINE_ROUND_REPUNIT.1,
+        FirstMaskCase { x: NINE_ROUND_REPUNIT.0, y: NINE_ROUND_REPUNIT.1,
             remainders: &[17179869183, 2097151, 8191, 255, 31, 7, 3, 1, 0],
             first: (0x4f00, 962), returns: &[0x4f00; 9] },
         // The largest power-of-two scale that fits gives a 64-bit divisor.
         // It preserves the nine final trials' mask but exposes proper 100.
-        SubsetClockCase { x: NINE_ROUND_REPUNIT.0 << 9, y: NINE_ROUND_REPUNIT.1 << 9,
+        FirstMaskCase { x: NINE_ROUND_REPUNIT.0 << 9, y: NINE_ROUND_REPUNIT.1 << 9,
             remainders: &[8796093021696, 1073741312, 4193792, 130560, 15872, 3584, 1536, 512, 0],
             first: (0x4f00, 962), returns: &[0x5f00; 9] },
     ];
@@ -3658,7 +3670,7 @@ mod call_regressions {
             let original_mask=GROUP_MEDIUM_CASES.iter()
                 .find(|case| (case.0,case.1)==(x,y)).and_then(|case| case.3);
             let group_case=GROUP_SCAN_CASES.iter().find(|case| (case.x,case.y)==(x,y));
-            let subset_case=SUBSET_SCAN_CASES.iter().find(|case| (case.x,case.y)==(x,y));
+            let first_mask_case=FIRST_MASK_CASES.iter().find(|case| (case.x,case.y)==(x,y));
             let width_case=WIDTH_CREDIT_CASES.iter().any(|case| (case.0,case.1)==(x,y));
             let (short_first, short_children): (_, &[ShortClockChild]) = match (x,y) {
                 (0,5) => ((0x0e00,255), &[
@@ -3691,14 +3703,18 @@ mod call_regressions {
                 first_visits+=1;
                 ticks+=10;
                 if b==0 {break;}
-                let (_,flags,cost)=scalar_final(a,b,count<4);
-                if let Some(case)=subset_case {
+                let (word,flags,cost)=scalar_final(a,b,count<4);
+                if let Some(case)=first_mask_case {
                     let r=a%b;
                     let absent=0xb000 & !case.first.0;
                     assert_eq!(flags&absent,0,"{x}/{y}: final trial at {a}/{b}");
                     assert_eq!(r,case.remainders[first_visits-1],"{x}/{y}");
-                    assert_eq!(r&b,r,"{x}/{y}: remainder subset at {a}/{b}");
-                    assert_eq!(b.trailing_zeros(),y.trailing_zeros(),"{x}/{y} at {a}/{b}");
+                    if case.first.0==0x6f00 {
+                        assert_eq!(word&word.wrapping_sub(b),0,"{x}/{y} at {a}/{b}");
+                    } else {
+                        assert_eq!(r&b,r,"{x}/{y}: remainder subset at {a}/{b}");
+                        assert_eq!(b.trailing_zeros(),y.trailing_zeros(),"{x}/{y} at {a}/{b}");
+                    }
                     if case.first.0==0x4f00 && r!=0 {
                         assert!(r < 1u64 << (b-r).trailing_zeros(),"{x}/{y} at {a}/{b}");
                         if first_visits>1 {
@@ -3719,7 +3735,7 @@ mod call_regressions {
             if let Some(case)=group_case {
                 assert_eq!((sel,ticks,b),(case.first.0,case.first.1,0),"{x}/{y} first scan");
             }
-            if let Some(case)=subset_case {
+            if let Some(case)=first_mask_case {
                 assert_eq!((sel,ticks,b),(case.first.0,case.first.1,0),"{x}/{y} first scan");
             }
             if let Some(mask)=original_mask {
@@ -3756,7 +3772,7 @@ mod call_regressions {
                     "{x}/{y} cost {ticks}: {err}");
                 assert_eq!(stack,[literal(42)]);
                 assert_eq!(first_visits,count as usize+1);
-                if !short_children.is_empty() || group_case.is_some() || subset_case.is_some()
+                if !short_children.is_empty() || group_case.is_some() || first_mask_case.is_some()
                     || original_mask.is_some() || width_case
                     || (count>=4 && matches!(sel,24320|32512|61184)) {
                     let mut short=interpreter(fs,ticks-1);
@@ -3831,7 +3847,7 @@ mod call_regressions {
                 let needs_both=(4..22).contains(&count) && sel==24320;
                 let zero_probe=needs_100 && matches!((x,y),(203,895)|(38,27)|(75,335));
                 let check_children=needs_both || group_case.is_some() || original_mask.is_some()
-                    || width_case || last_case.is_some() || zero_probe || subset_case.is_some();
+                    || width_case || last_case.is_some() || zero_probe || first_mask_case.is_some();
                 let child_visits=|stats:&Stats| {
                     if zero_probe {[34,97,167].map(|pc| loop_visits(stats,one,pc))}
                     else {grouped_visits(fs,hard,stats)}
@@ -3997,10 +4013,25 @@ mod call_regressions {
                     }
                     assert_eq!(argv.len(),1);
                     assert_eq!(argv[0].value,sel,"{x}/{y} at {u}/{v}");
-                    if let Some(case)=subset_case {
+                    if let Some(case)=first_mask_case {
                         let (r,mask)=restoring_pair(u,v);
                         assert_eq!((r,seed|mask),(case.remainders[visits-1],sel),"{x}/{y} at {u}/{v}");
                         assert_eq!(Some(&sel),case.returns.get(visits-1),"{x}/{y} at {u}/{v}");
+                        if case.first.0==0x6f00 {
+                            let shifts=(v.leading_zeros() as usize)
+                                .saturating_sub(u.leading_zeros() as usize+1);
+                            let limit=match seed {
+                                0x6f00 => group_base(u,v).min(1870)+58*shifts,
+                                0x7f00 => hard_last_base(v)+40*shifts,
+                                0xef00 => zero_body(u,v)+40*shifts,
+                                _ => panic!("{x}/{y}: unexpected seed {seed:x}"),
+                            };
+                            assert!(body<=limit,"{u}/{v}: {body} > {limit}");
+                            if sel==0x6f00 && r>0 {
+                                assert_eq!(v&r&1,1);
+                                assert!(r.leading_zeros()>v.leading_zeros());
+                            }
+                        }
                         if case.first.0==0xcf00 {
                             let shifts=(v.leading_zeros() as usize)
                                 .saturating_sub(u.leading_zeros() as usize+1);
@@ -4148,7 +4179,7 @@ mod call_regressions {
                         assert_eq!(err,format!("fn {trial}, source byte {pc}: tick limit exceeded"));
                         assert_eq!(actual.stats.ticks,budget);
                         assert_eq!((state[0].value,state[1].value,state[8].value),(u,v,seed));
-                        if zero_probe || subset_case.is_some() {
+                        if zero_probe || first_mask_case.is_some() {
                             // The previous ordinary remainder becomes this divisor.
                             assert_eq!(state[5].value,if visits==1 {0} else {v},"{x}/{y}");
                             assert_eq!(loop_visits(&actual.stats,trial,132),visits,"{x}/{y}");
@@ -4224,9 +4255,12 @@ mod call_regressions {
                     assert_eq!(visits,case.children.len()+usize::from(v==0),"{x}/{y}");
                     assert_eq!(ticks,case.trial_ticks,"{x}/{y}");
                 }
-                if let Some(case)=subset_case {
+                if let Some(case)=first_mask_case {
                     assert_eq!(visits,case.returns.len()+usize::from(v==0),"{x}/{y}");
                     assert_eq!(Some(&sel),case.returns.last(),"{x}/{y}");
+                    if case.first.0==0x6f00 {
+                        assert!(body_ticks<=18658,"{x}/{y}: {body_ticks}");
+                    }
                 }
                 if (x,y)==NINE_ROUND_REPUNIT { assert_eq!(ticks,2193); }
                 if let Some(mask)=original_mask {
@@ -4289,13 +4323,13 @@ mod call_regressions {
                     assert_eq!(vm.stats.ticks,budget);
                     assert_eq!(vm.stats.loop_visits[&fs[trial].code[132].pos],visits);
                     if needs_both || group_case.is_some() || original_mask.is_some() || width_case
-                        || zero_probe || subset_case.is_some() {
+                        || zero_probe || first_mask_case.is_some() {
                         assert_eq!(child_visits(&vm.stats),group_total,"{x}/{y}");
                     }
                     if zero_probe {
                         assert_eq!(slots[5].value,v,"{x}/{y} final executed remainder update");
                     }
-                    if subset_case.is_some() {
+                    if first_mask_case.is_some() {
                         assert_eq!(slots[5].value,if visits==1 {0} else {v},
                             "{x}/{y} final executed remainder update");
                     }
@@ -4347,7 +4381,7 @@ mod call_regressions {
         for case in GROUP_SCAN_CASES {
             assert!(!run(&fs,case.x,case.y,case.remainders.len() as u64));
         }
-        for case in SUBSET_SCAN_CASES {
+        for case in FIRST_MASK_CASES {
             assert!(!run(&fs,case.x,case.y,case.remainders.len() as u64));
         }
         for &(x,y,n,_) in GROUP_MEDIUM_CASES { run(&fs,x,y,n); }
@@ -4682,7 +4716,7 @@ mod call_regressions {
                 MIX_SCAN_CASES.iter().find(|c| (c.0,c.1)==(x,y)) {
                 assert_eq!((n as u64,exact),(rounds,cost),"{x}/{y}");
             }
-            if let Some(case)=SUBSET_SCAN_CASES.iter().find(|case| (case.x,case.y)==(x,y)) {
+            if let Some(case)=FIRST_MASK_CASES.iter().find(|case| (case.x,case.y)==(x,y)) {
                 let mut expected_nodes=String::from("N");
                 for remainder in case.remainders {
                     expected_nodes.push_str(&format!(" {remainder}"));
@@ -4791,7 +4825,10 @@ mod call_regressions {
                     assert_eq!((mask,n,before,after),(32512,18,23981,23855));
                     assert!(after<=covered && covered<before);
                 }
-                if mask==24320 {
+                if mask==0x6f00 {
+                    let limit=1596+start+202*n+18658;
+                    assert!(used<=limit && limit<=covered,"{x}/{y}: {used} > {limit}");
+                } else if mask==24320 {
                     assert!(n<22);
                     let fees=mixed_prefix_cost(x,y);
                     let limit=6222+start+202*n+fees;
@@ -4915,7 +4952,7 @@ mod call_regressions {
         for &(x,y,n,_,_,_,_) in &MIX_SCAN_CASES {
             assert_eq!(check_full(x,y),n as usize);
         }
-        for case in SUBSET_SCAN_CASES {
+        for case in FIRST_MASK_CASES {
             assert_eq!(check_full(case.x,case.y),case.remainders.len());
         }
         for (x,y) in [(7,45),(7,59),(9,49),(39,17)] {
