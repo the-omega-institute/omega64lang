@@ -6333,7 +6333,11 @@ pub fn advance_operation(
         Operation::Intrinsic(r) => r.is_ok(),
     };
     let control = if ok {
-        Some(crate::procedure::dispatch(stack, frame, len, fuel, kind, seg))
+        // Data instructions have no control effect beyond fallthrough.
+        // Keep the same recorded_dispatch contract as the general dispatcher.
+        use crate::control::{replay_control_step, PcMove, ReplayControl};
+        let progress = replay_control_step(stack, frame, len, fuel, ReplayControl::Move(PcMove::Next));
+        Some((Ok(progress), None))
     } else {
         None
     };

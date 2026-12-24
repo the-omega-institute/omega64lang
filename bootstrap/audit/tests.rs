@@ -871,6 +871,18 @@ fn advancing_text_and_locals_uses_the_active_frame_base() {
     assert!(control.is_none());
     assert_eq!(frame, ReplayFrame { pc: 4, ..initial });
     assert_eq!((fuel, stack.as_slice(), slots), (1, &[caller][..], [literal(1)]));
+
+    // The last tick can still pay for a data write. Invalid fallthrough
+    // must neither wrap the PC nor undo the write, even at usize::MAX.
+    frame.pc = usize::MAX;
+    let (operation, control) = advance_operation(
+        Kind::Local(Local::Get(0)), REPLAY_MODE, bytes, &mut heap, &mut segment, &mut files,
+        &mut stack, &mut slots, &mut frame, usize::MAX, &mut fuel,
+    );
+    assert!(matches!(operation, Operation::Intrinsic(Ok(()))));
+    assert!(matches!(control, Some((Ok(ReplayProgress::InvalidTarget), None))));
+    assert_eq!(frame, ReplayFrame { pc: usize::MAX, ..initial });
+    assert_eq!((fuel, stack.as_slice(), slots), (0, &[caller, literal(1)][..], [literal(1)]));
 }
 
 #[test]
