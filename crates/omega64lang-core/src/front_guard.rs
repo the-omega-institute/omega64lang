@@ -19,6 +19,10 @@ mod helper_progress;
 mod number_progress;
 #[cfg(verus_keep_ghost)]
 mod layout_progress;
+#[cfg(verus_keep_ghost)]
+mod slot_progress;
+#[cfg(verus_keep_ghost)]
+mod row_progress;
 mod row_code;
 pub use row_code::{check_parser, Parser};
 #[cfg(verus_keep_ghost)]
