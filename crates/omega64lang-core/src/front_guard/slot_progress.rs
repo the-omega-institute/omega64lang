@@ -192,6 +192,59 @@ proof fn slot_missing(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) ->
     } else { a }
 }
 
+/// Load the token of operand k.
+proof fn token_loaded(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
+    requires row_code(fs, bytes, w), p.id == w.row, p.pc == 60, p.l.len() == 24,
+        held(p.h, p.l[0]), p.l[10] < p.h[p.l[0] as int].len(),
+    ensures p.leads(fs, bytes, Turn::Go(q)), q == (Plain { pc: 64,
+        l: p.l.update(11, p.h[p.l[0] as int][p.l[10] as int]), paid: p.paid + 7, ..p }),
+{
+    let q = Plain { pc: 64, l: p.l.update(11, p.h[p.l[0] as int][p.l[10] as int]), paid: p.paid + 7, ..p };
+    assert(p.run(fs, bytes, 4) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 5); }
+    q
+}
+
+/// The first byte decides whether the token is a reference.
+proof fn token_marked(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
+    requires row_code(fs, bytes, w), p.id == w.row, p.pc == 64, p.l.len() == 24,
+        held(p.h, p.l[11]), 0 < p.h[p.l[11] as int].len(),
+    ensures p.leads(fs, bytes, Turn::Go(q)), ({
+        let m = bit(p.h[p.l[11] as int][0] == 36);
+        q == (Plain { pc: 74, l: p.l.update(13, m).update(14, m).update(15, 10), paid: p.paid + 16, ..p })
+    }),
+{
+    let c = p.h[p.l[11] as int];
+    let m = bit(c[0] == 36);
+    let l = p.l.update(13, m);
+    let a = Plain { pc: 70, l, paid: p.paid + 12, ..p };
+    assert(p.run(fs, bytes, 6) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 7); }
+    let q = Plain { pc: 74, l: l.update(14, m).update(15, 10), paid: a.paid + 4, ..a };
+    assert(a.run(fs, bytes, 4) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 5); }
+    p.follow(fs, bytes, a, Turn::Go(q));
+    q
+}
+
+/// A token of one byte has no radix prefix.
+proof fn token_sized(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
+    requires helper_code(fs, bytes, w), row_code(fs, bytes, w), p.id == w.row, p.pc == 74, p.l.len() == 24,
+        p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128, held(p.h, p.l[11]),
+        p.h[p.l[11] as int].len() <= u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(q)),
+        q == went(p, if p.h[p.l[11] as int].len() < 2 { 98 } else { 80 }, 17),
+{
+    let e = Words::Empty;
+    let short = p.h[p.l[11] as int].len() < 2;
+    let a = Plain { pc: 78, x: Words::Put(bit(short), Box::new(e)), paid: p.paid + 9, ..p };
+    assert(p.run(fs, bytes, 4) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 5); }
+    neg_call(fs, bytes, w, a, e, bit(short));
+    let b = gave(a, bit(!short), e, a.paid + 7);
+    p.follow(fs, bytes, a, Turn::Go(b));
+    let q = went(p, if short { 98 } else { 80 }, 17);
+    one_step(fs, bytes, b, q);
+    p.follow(fs, bytes, b, Turn::Go(q));
+    q
+}
+
 /// Mark, start and radix of a token.
 proof fn slot_prefixed(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, word: u64, s: Seq<u8>)
     -> (q: Plain)
@@ -205,33 +258,20 @@ proof fn slot_prefixed(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, w
             .update(15, radix), paid: q.paid, ..p })
     }),
 {
-    let e = Words::Empty;
-    let mark = s[0] == 36;
+    hide(Plain::turn);
+    hide(Plain::run);
+    hide(numeric);
     assert(cells(s).len() == s.len() && cells(s)[0] == s[0] as u64);
-    let a = Plain { pc: 64, l: p.l.update(11, word), paid: p.paid + 7, ..p };
-    assert(p.run(fs, bytes, 4) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 5); }
-    let lb = a.l.update(13, bit(mark));
-    let b = Plain { pc: 70, l: lb, paid: a.paid + 12, ..a };
-    assert(a.run(fs, bytes, 6) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 7); }
+    let a = token_loaded(fs, bytes, w, p);
+    let b = token_marked(fs, bytes, w, a);
     p.follow(fs, bytes, a, Turn::Go(b));
-    let lc = lb.update(14, bit(mark)).update(15, 10);
-    let c = Plain { pc: 74, l: lc, paid: b.paid + 4, ..b };
-    assert(b.run(fs, bytes, 4) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 5); }
-    p.follow(fs, bytes, b, Turn::Go(c));
-    let short = s.len() < 2;
-    let d = Plain { pc: 78, x: Words::Put(bit(short), Box::new(e)), paid: c.paid + 9, ..c };
-    assert(c.run(fs, bytes, 4) == Turn::Go(d)) by { reveal_with_fuel(Plain::run, 5); }
-    p.follow(fs, bytes, c, Turn::Go(d));
-    neg_call(fs, bytes, w, d, e, bit(short));
-    let g = gave(d, bit(!short), e, d.paid + 7);
-    p.follow(fs, bytes, d, Turn::Go(g));
-    let m = Plain { pc: if short { 98 } else { 80 }, x: e, paid: g.paid + 1, ..g };
-    assert(g.run(fs, bytes, 1) == Turn::Go(m)) by { reveal_with_fuel(Plain::run, 2); }
-    p.follow(fs, bytes, g, Turn::Go(m));
-    if short { return m; }
+    let m = token_sized(fs, bytes, w, b);
+    p.follow(fs, bytes, b, Turn::Go(m));
+    if s.len() < 2 { return m; }
     let q = slot_radix(fs, bytes, w, m, word, s);
     p.follow(fs, bytes, m, Turn::Go(q));
-    assert(lc.update(14, 2).update(15, 16) =~= lb.update(14, 2).update(15, 16));
+    let (edge, start, radix) = operand_prefix(s);
+    assert(q.l =~= p.l.update(11, word).update(13, bit(edge)).update(14, start as u64).update(15, radix));
     q
 }
 
@@ -328,6 +368,28 @@ proof fn slot_literal(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, b: Plain, ra
     q
 }
 
+/// A literal skips the reference block.
+proof fn slot_tested(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, edge: bool) -> (q: Plain)
+    requires row_code(fs, bytes, w), p.id == w.row, p.pc == 108, p.l.len() == 24, p.l[13] == bit(edge),
+    ensures p.leads(fs, bytes, Turn::Go(q)), q == went(p, if edge { 110 } else { 143 }, 2),
+{
+    let q = went(p, if edge { 110 } else { 143 }, 2);
+    assert(p.run(fs, bytes, 2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 3); }
+    q
+}
+
+/// Compare the ordinal with the number of rows.
+proof fn slot_compared(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
+    requires row_code(fs, bytes, w), p.id == w.row, p.pc == 110, p.l.len() == 24, p.x == Words::Empty,
+    ensures p.leads(fs, bytes, Turn::Go(q)), q == (Plain { pc: 115, paid: p.paid + 11,
+        x: Words::Put(bit(p.l[16] < p.l[5] / 11), Box::new(Words::Empty)), ..p }),
+{
+    let q = Plain { pc: 115, paid: p.paid + 11,
+        x: Words::Put(bit(p.l[16] < p.l[5] / 11), Box::new(Words::Empty)), ..p };
+    assert(p.run(fs, bytes, 5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 6); }
+    q
+}
+
 /// A reference must name an earlier row. Its value and view replace those
 /// of a literal.
 proof fn slot_resolved(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, edge: bool, c: Seq<u64>,
@@ -345,26 +407,25 @@ proof fn slot_resolved(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, e
                 .update(8, p.l[8] | (1u64 << k)), ..p }) }
     }),
 {
+    hide(Plain::turn);
+    hide(Plain::run);
+    hide(numeric);
     let e = Words::Empty;
     let raw = p.l[16];
-    let a = went(p, if edge { 110 } else { 143 }, 2);
-    assert(p.run(fs, bytes, 2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 3); }
+    let a = slot_tested(fs, bytes, w, p, edge);
     if !edge { return a; }
     let low = raw < c.len() / 11;
-    let b = Plain { pc: 115, x: Words::Put(bit(low), Box::new(e)), paid: a.paid + 11, ..a };
-    assert(a.run(fs, bytes, 5) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 6); }
+    let b = slot_compared(fs, bytes, w, a);
     p.follow(fs, bytes, a, Turn::Go(b));
     neg_call(fs, bytes, w, b, e, bit(low));
     let d = gave(b, bit(!low), e, b.paid + 7);
     p.follow(fs, bytes, b, Turn::Go(d));
     if !low {
-        let q = went(p, 118, 24);
-        assert(d.run(fs, bytes, 3) == Turn::Fail(p.l[12], q)) by { reveal_with_fuel(Plain::run, 4); }
+        let q = stopped(fs, bytes, d, 120);
         p.follow(fs, bytes, d, Turn::Fail(p.l[12], q));
         return q;
     }
-    let g = Plain { pc: 120, x: e, paid: d.paid + 1, ..d };
-    assert(d.run(fs, bytes, 1) == Turn::Go(g)) by { reveal_with_fuel(Plain::run, 2); }
+    let g = passed(fs, bytes, d, 120);
     p.follow(fs, bytes, d, Turn::Go(g));
     let q = slot_fetched(fs, bytes, w, g, raw, c, k);
     p.follow(fs, bytes, g, Turn::Go(q));

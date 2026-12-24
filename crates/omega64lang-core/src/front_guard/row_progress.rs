@@ -543,4 +543,29 @@ pub(super) proof fn row_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Pl
     }
     g
 }
+
+/// parse_row always ends in the replayer, with the outcome of row_call.
+pub(super) proof fn row_always_returns(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, w: Parser,
+    p: Plain, x: Words, r: Row, names: u64, index: u64, table: Seq<Seq<u8>>) -> (v: (nat, u64, Plain))
+    requires helper_code(fs, bytes, w), number_code(fs, bytes, w), lookup_code(fs, bytes, w),
+        layout_code(fs, bytes, w), row_code(fs, bytes, w), poised(fs, total, m, p), calls(fs, p, w.row),
+        p.x == Words::Put(r.line, Box::new(Words::Put(index, Box::new(Words::Put(names, Box::new(
+            Words::Put(r.rows, Box::new(Words::Put(r.t, Box::new(x)))))))))),
+        r.old == p.h, r.given(), 0 < r.f.len(),
+        held(p.h, index), p.h[index as int] == cells(NAME_INDEX@), named_at(p.h, names, table),
+        lookup_agrees(NAME_INDEX@, table, r.f[0]), r.op == front_id(NAME_INDEX@, table, r.f[0]), r.op <= 33,
+        p.paid + row_ticks(r.f) <= total, p.h.len() + 10 <= 2_000_001,
+        p.used + r.f[0].len() + 400 <= 32_000_000,
+    ensures match row_outcome(w, r) {
+        Err(s) => surely(fs, bytes, total, m, v.0, Turn::Fail(v.1, v.2))
+            && row_stops(fs, bytes, p, (v.1, v.2), s.id, s.pc, s.text),
+        Ok(c) => surely(fs, bytes, total, m, v.0, Turn::Go(v.2)) && v.2.h[r.rows as int] == r.base + c
+            && v.2 == gave(Plain { h: v.2.h, used: v.2.used, ..p }, 0, x, v.2.paid),
+    },
+{
+    hide(row_outcome);
+    let v = row_call(fs, bytes, w, p, x, r, names, index, table);
+    let o = match row_outcome(w, r) { Ok(_) => Turn::Go(v.1), Err(_) => Turn::Fail(v.0, v.1) };
+    (carried(fs, bytes, total, m, p, o), v.0, v.1)
+}
 }
