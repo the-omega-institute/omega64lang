@@ -150,10 +150,11 @@ fn clock_call(program:&[source::Function],parent:usize,clock:usize)
 
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary 9814b7d8ffcff5ef6e57df85ae0d6ae78a131c502c3ea478dff1e45ee4e9d2b5 从同一份源码解析函数名与调用位置，交给分段发布、行参数、tick 分派、选择器计价和试减图检查器，返回首项协议错误。
+// verus-boundary 092e1672cef75d244aab23fa3bc04d7128730ce23a85c07a717b9d8e6440ce9b 从同一份源码解析函数名与调用位置，交给分段发布、行参数、tick 分派、选择器计价、试减图与操作数读取检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     use omega64lang_core::front_guard::{
-        check_clock_graph, check_ordered_publication, check_render_rows, check_selector_prices,
+        check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows,
+        check_selector_prices,
     };
     let program = source::parse(input)?;
     let names = program.iter()
@@ -172,7 +173,8 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     let Some(pc) = sites.next() else {
         return Err("compiler source: render must call sel_column_proofs".into());
     };
-    if sites.next().is_some() || !check_render_rows(&program, id("parse")?, render, parent, pc) {
+    let parse = id("parse")?;
+    if sites.next().is_some() || !check_render_rows(&program, parse, render, parent, pc) {
         return Err("compiler source: invalid parse or column proof arguments".into());
     }
     let clock = id("clock_board")?;
@@ -185,6 +187,10 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
         id("guard_set")?,id("increments")?,id("sum_digits")?,id("div_board")?,
         id("div_used")?,id("clock_slots")?,id("clock_hard")?) {
         return Err("compiler source: invalid clock board or trial graph".into());
+    }
+    if !check_operand_graph(&program,parse,id("line_end")?,id("fields_of")?,id("parse_row")?,
+        id("not")?,id("number")?,id("width")?,id("accepts")?) {
+        return Err("compiler source: invalid operand scan or row arguments".into());
     }
     Ok(())
 }

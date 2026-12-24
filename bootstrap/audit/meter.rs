@@ -5,10 +5,10 @@ use omega64lang_core::business_bounds::{
     MACHINE_FUEL_BOUND, ordinary_front_line_visits,
 };
 use omega64lang_core::front_guard::{
-    check_clock_row, clock_selector_cost, CLOCK_COVERED_FUEL,
+    check_clock_row, check_operand_graph, clock_selector_cost, CLOCK_COVERED_FUEL,
     CLOCK_DISPATCH_FUEL,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Source units and their order are the same as in bootstrap/build.sh.
 pub(super) const COMPILER: &str = concat!(
@@ -2001,28 +2001,106 @@ fn short_clock_fits_its_static_budget() {
 }
 
 fn parse_row_cost(meter: &Meter<'_>, calls: &BTreeMap<usize, u64>) -> u64 {
-    let code = &meter.functions[meter.indices["parse_row"]].code;
-    let start = code.iter().position(|ins| ins.kind == Kind::Loop).unwrap();
-    let end = code.iter().position(|ins| ins.kind == Kind::End(Some(start))).unwrap();
-    let words = |range: std::ops::Range<usize>| {
-        code[range].iter().map(|ins| meter.bytes[ins.pos..].split_ascii_whitespace().next().unwrap())
-            .collect::<Vec<_>>()
-    };
-    // k starts at zero. The sole update takes the one-based operand
-    // index, and the third pass exits before another visit.
-    assert_eq!(words(start..start + 5), ["loop", "k", "1", "plus", ">operand"]);
-    assert_eq!(words(end - 8..end), ["operand", ">k", "k", "3", "eq", "if", "break", "end"]);
-    assert_eq!(code[end - 3].kind, Kind::If(end));
-    assert_eq!(code[end - 2].kind, Kind::Break(end + 1));
-    let tokens = meter.tokens("parse_row");
-    assert_eq!(tokens.split_whitespace().filter(|&token| token == ">k").count(), 1);
-    assert_eq!(tokens.split_whitespace().filter(|&token| token == ">operand").count(), 1);
+    let row = meter.indices["parse_row"];
+    let number = meter.indices["number"];
+    assert!(
+        check_operand_graph(
+            &meter.functions,
+            meter.indices["parse"],
+            meter.indices["line_end"],
+            meter.indices["fields_of"],
+            row,
+            meter.indices["not"],
+            number,
+            meter.indices["width"],
+            meter.indices["accepts"],
+        ),
+        "invalid operand graph",
+    );
+
+    // The separate digit and closing-visit allowances pay for the checked
+    // number call in parse_row. All other edges need their own positive price.
+    let mut pending = vec![row];
+    let mut visited = BTreeSet::new();
+    while let Some(caller) = pending.pop() {
+        if !visited.insert(caller) {
+            continue;
+        }
+        for instruction in &meter.functions[caller].code {
+            let Kind::Call(callee) = instruction.kind else { continue; };
+            assert!(
+                calls.get(&callee).is_some_and(|&price| price > 0 || (caller == row && callee == number)),
+                "parse_row dependency must have a positive price (function {caller} calls {callee})",
+            );
+            pending.push(callee);
+        }
+    }
+
+    // check_operand_graph binds both writes to the decoded induction
+    // variable and checks the back edge. The third comparison exits.
     meter.path_cost("parse_row", &[3], calls)
 }
 
 #[test]
 fn ordinary_meter_is_derived_from_compiler_instructions() {
     ordinary_meter(&Meter::new());
+}
+
+#[test]
+#[should_panic(expected = "parse_row dependency must have a positive price")]
+fn ordinary_meter_rejects_a_free_digit_below_number() {
+    let meter = Meter::new();
+    let mut calls = compiler_calls(&meter);
+    calls.insert(meter.indices["digit"], 0);
+    parse_row_cost(&meter, &calls);
+}
+
+fn check_operand_scan_replay(changed: &str, inputs: [&str; 2]) {
+    assert_ne!(changed, COMPILER);
+    let mut added = [0; 2];
+    for (i, input) in inputs.into_iter().enumerate() {
+        let original = replay_column_run(COMPILER, input);
+        let extra = replay_column_run(changed, input);
+        assert_eq!(original.files, extra.files);
+        added[i] = extra.stats.ticks - original.stats.ticks;
+        println!(
+            "input {input:?}: VM base {}, changed {}, added {}, same outputs",
+            original.stats.ticks, extra.stats.ticks, added[i]
+        );
+    }
+    assert!(added[0] > 0 && added[1] > added[0]);
+
+    let invalid = "# heading\n\nplus 18446744073709551616 0 0\nunknown";
+    let original_error = replay_front(COMPILER, invalid, COMPILER_FUEL as usize).unwrap_err();
+    let changed_error = replay_front(changed, invalid, COMPILER_FUEL as usize).unwrap_err();
+    println!("original error {original_error:?}, changed error {changed_error:?}");
+    assert!(original_error.ends_with("invalid operand 1 on line 3"));
+    assert_eq!(original_error, changed_error);
+}
+
+#[test]
+#[should_panic(expected = "invalid operand graph")]
+fn ordinary_meter_rejects_repeating_the_operand_number() {
+    let changed = COMPILER.replacen(
+        "token start radix err number >raw",
+        "token start radix err number >raw token start radix err number drop",
+        1,
+    );
+    check_operand_scan_replay(&changed, ["plus 0 0 0", "plus 0000000000000000 0 0"]);
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+#[should_panic(expected = "invalid operand graph")]
+fn ordinary_meter_rejects_an_operand_scan_hidden_in_on_line() {
+    let changed = COMPILER.replacen(
+        "fn on_line msg line | : msg ` on line ` cat msg line num msg ;",
+        "fn on_line msg line | start : msg ` on line ` cat msg len >start \
+         msg line num msg start 10 msg number drop msg ;",
+        1,
+    );
+    check_operand_scan_replay(&changed, ["plus 0 0 0", &format!("{}plus 0 0 0", "#\n".repeat(9))]);
+    ordinary_meter(&Meter::parse(&changed));
 }
 
 fn clock_selector_spans(
@@ -2076,10 +2154,9 @@ fn ordinary_meter(meter: &Meter<'_>) -> (u64, u64, u64) {
     // per row. The two render loops each have one final guard visit.
     let per_byte = line_scan + fields_outer + fields_inner + number_digit;
     let per_line = line_end(0) + line_scan + fields_of(0, 0) + fields_outer + parse_line;
-    let row_outside_boards = 4 * fields_inner
-        + 3 * number_end
-        + parse_row_cost(meter, &calls)
-        + render_row;
+    let operand_row = parse_row_cost(meter, &calls);
+    let row_outside_boards = 4 * fields_inner + 3 * number_end + operand_row + render_row;
+    println!("outside {row_outside_boards} = 4*{fields_inner} + 3*{number_end} + {operand_row} + {render_row}");
     let per_row = row_outside_boards + board_row;
     let fixed = 3
         + meter.cost("main", &[], &calls)

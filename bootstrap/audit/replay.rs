@@ -9910,6 +9910,151 @@ mod call_regressions {
         println!("layout successes and first failures by slot {counts:?}");
     }
 
+    const OPERAND_NUMBER: &str = "token start radix err number >raw";
+    const OPERAND_DUPLICATE: &str = "token start radix err number >raw token start radix err number drop";
+    const OPERAND_MIXED_SOURCE: &[u8] = b"# heading\nplus 3 5 0\n\n\tdiv 0x10 2 0# eight\r\nmod $1 8 0";
+    const OPERAND_INVALID: &[u8] = b"# heading\nplus 0xG 18446744073709551616 0\nunknown";
+    const OPERAND_ERROR: &str = "err operand num err line on_line drop";
+    const OPERAND_WRONG_LINE: &str = "err operand num err operand on_line drop";
+    const OPERAND_EXIT: &str = "operand >k k 3 eq if break end";
+    const OPERAND_EARLY_EXIT: &str = "operand >k k 2 eq if break end";
+    const OPERAND_ROW_END: &str = "rows view push rows line push 0";
+    const OPERAND_EXTRA_LOOP: &str =
+        "rows view push rows line push 0 >source_at loop source_at if break end 1 >source_at end 0";
+
+    fn change_operand_code(from: &str, to: &str) -> String {
+        assert_eq!(COMPILER.matches(from).count(), 1, "{from}");
+        COMPILER.replacen(from, to, 1)
+    }
+
+    #[test]
+    fn operand_rate_entry_rejects_duplicate_scans() {
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+
+        let direct = change_operand_code(OPERAND_NUMBER, OPERAND_DUPLICATE);
+        let indirect = change_operand_code(
+            "fn on_line msg line | :",
+            "fn on_line msg line | scan : buf >scan scan line num scan 0 10 msg number drop",
+        );
+        let direct = crate::check_compiler_entry(direct.as_bytes());
+        let indirect = crate::check_compiler_entry(indirect.as_bytes());
+        assert!(direct.is_err() && indirect.is_err(), "direct {direct:?}, indirect {indirect:?}");
+    }
+
+    #[test]
+    fn operand_rate_entry_rejects_wrong_call_and_loop_paths() {
+        let spaced = change_operand_code(
+            OPERAND_NUMBER,
+            "token  start\t radix\n    err # same operands\n    number >raw",
+        );
+        crate::check_compiler_entry(spaced.as_bytes()).unwrap();
+
+        let delegated = change_operand_code(
+            "fn parse_row fields",
+            "fn operand_number token start radix err | : token start radix err number ;\nfn parse_row fields",
+        ).replacen(OPERAND_NUMBER, "token start radix err operand_number >raw", 1);
+        let mut accepted = Vec::new();
+        for (label, changed) in [
+            ("number target", delegated),
+            ("number start", change_operand_code(OPERAND_NUMBER, "token edge radix err number >raw")),
+            ("row line", change_operand_code("fields rows names index line parse_row", "fields rows names index 1 parse_row")),
+            ("error line", change_operand_code(OPERAND_ERROR, OPERAND_WRONG_LINE)),
+            ("field index", change_operand_code("fields operand get >token", "fields 1 get >token")),
+            ("operand count", change_operand_code(OPERAND_EXIT, OPERAND_EARLY_EXIT)),
+            ("extra back edge", change_operand_code(OPERAND_ROW_END, OPERAND_EXTRA_LOOP)),
+        ] {
+            let fs = source::parse(changed.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            if crate::check_compiler_entry(changed.as_bytes()).is_ok() {
+                accepted.push(label);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted {accepted:?}");
+    }
+
+    #[test]
+    fn operand_rate_duplicate_scan_preserves_outputs_and_charges_by_length() {
+        let duplicate = change_operand_code(OPERAND_NUMBER, OPERAND_DUPLICATE);
+        let row = [22, 0, 3, 5, 0, 3, 5, 0, 8, 0, 1];
+        let mixed_rows = [
+            22, 0, 3, 5, 0, 3, 5, 0, 8, 0, 2,
+            30, 0, 16, 2, 0, 16, 2, 0, 8, 0, 4,
+            31, 1, 1, 8, 0, 8, 8, 0, 0, 0, 5,
+        ];
+        for (src, expected, extra) in [
+            (b"plus 3 5 0".as_slice(), row.as_slice(), 453),
+            (b"plus 00000000000000000003 5 0".as_slice(), row.as_slice(), 2581),
+            (OPERAND_MIXED_SOURCE, mixed_rows.as_slice(), 1471),
+        ] {
+            let (rows, before, _, _) = observe_parse(COMPILER, src);
+            let (other, after, _, _) = observe_parse(&duplicate, src);
+            assert_eq!(rows, expected);
+            assert_eq!(other, rows);
+            assert!(visits_match(&before, &rows));
+            assert_eq!(after.parse_edits, before.parse_edits);
+            assert_eq!(after.ticks, before.ticks + extra);
+            assert_eq!(saved_render(&duplicate, src), saved_render(COMPILER, src));
+        }
+
+        let (first, cells, before, _, _) = parse_outcome(COMPILER, OPERAND_INVALID);
+        let (same, other, after, _, _) = parse_outcome(&duplicate, OPERAND_INVALID);
+        assert!(first.as_ref().unwrap_err().ends_with("fail: invalid operand 1 on line 2"));
+        assert_eq!((same, other, after.ticks), (first, cells, before.ticks));
+
+        let overflow = b"# heading\nplus 3 18446744073709551616 0\nunknown";
+        let (first, cells, before, _, _) = parse_outcome(COMPILER, overflow);
+        let (same, other, after, _, _) = parse_outcome(&duplicate, overflow);
+        assert!(first.as_ref().unwrap_err().ends_with("fail: invalid operand 2 on line 2"));
+        assert_eq!(cells, [22, 0, 3]);
+        assert_eq!((same, other, after.ticks), (first, cells, before.ticks + 151));
+    }
+
+    #[test]
+    fn operand_rate_same_price_wiring_can_change_the_first_error() {
+        let wrong_start = change_operand_code(OPERAND_NUMBER, "token edge radix err number >raw");
+        let wrong_line = change_operand_code(OPERAND_ERROR, OPERAND_WRONG_LINE);
+        let wrong_field = change_operand_code("fields operand get >token", "fields 1 get >token");
+        let plain = b"plus 3 5 0";
+        let (plain_rows, plain_stats, _, _) = observe_parse(COMPILER, plain);
+        let (rows, stats, _, _) = observe_parse(&wrong_start, plain);
+        assert_eq!((rows, stats.ticks), (plain_rows, plain_stats.ticks));
+
+        let (bad, cells, _, _, _) = parse_outcome(&wrong_start, OPERAND_MIXED_SOURCE);
+        assert!(bad.unwrap_err().ends_with("fail: invalid operand 1 on line 4"));
+        assert_eq!(cells, [22, 0, 3, 5, 0, 3, 5, 0, 8, 0, 2, 30, 0]);
+        let (bad, cells, _, _, _) = parse_outcome(&wrong_field, plain);
+        assert!(bad.unwrap_err().ends_with("fail: invalid operand 3 on line 1"));
+        assert_eq!(cells, [22, 0, 3, 3]);
+
+        let zeros = b"plus 0 0 0";
+        let (rows, before, _, _) = observe_parse(COMPILER, zeros);
+        let (other, after, _, _) = observe_parse(&wrong_field, zeros);
+        assert_eq!((other, after.ticks), (rows, before.ticks));
+
+        let (first, cells, before, _, _) = parse_outcome(COMPILER, OPERAND_INVALID);
+        let (bad, other, after, _, _) = parse_outcome(&wrong_line, OPERAND_INVALID);
+        let first = first.unwrap_err();
+        assert!(first.ends_with("fail: invalid operand 1 on line 2"));
+        assert_eq!(bad.unwrap_err(), first.replace("on line 2", "on line 1"));
+        assert_eq!((other, after.ticks), (cells, before.ticks));
+    }
+
+    #[test]
+    fn operand_rate_vm_distinguishes_count_and_an_extra_back_edge() {
+        let early = change_operand_code(OPERAND_EXIT, OPERAND_EARLY_EXIT);
+        let extra = change_operand_code(OPERAND_ROW_END, OPERAND_EXTRA_LOOP);
+        let src = b"plus 3 5 0";
+        let (err, partial, _, _, _) = parse_outcome(&early, src);
+        assert!(err.unwrap_err().ends_with("invalid get offset"));
+        assert_eq!(partial, [22, 0, 3, 5]);
+
+        let (rows, before, _, _) = observe_parse(COMPILER, src);
+        let (other, after, _, _) = observe_parse(&extra, src);
+        assert_eq!(other, rows);
+        assert_eq!(after.parse_edits, before.parse_edits);
+        assert_eq!(after.ticks, before.ticks + 10);
+    }
+
     #[test]
     fn call_failure_keeps_the_effect_of_arguments_already_popped() {
         let src = b"fn child left right | : left ; fn main | : 0 ;";
