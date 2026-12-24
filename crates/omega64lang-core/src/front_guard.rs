@@ -757,9 +757,10 @@ pub closed spec fn raw_slot_code(fs:Seq<Function>,row:usize,start:usize) -> bool
         (#[trigger] code[p]).kind != Kind::Local(Local::Set(16))
         && (p >= start-13 ==> code[p].kind != Kind::Local(Local::Set(18)))
         && (p >= start-7 ==> code[p].kind != Kind::Local(Local::Set(19)))
+        && code[p].kind != Kind::Local(Local::Set(20))
 }
 
-// Prove the two protected locals from the same instruction sequence as
+// Prove the protected locals from the same instruction sequence as
 // resolution. No second scan is needed in the executable checker.
 #[verifier::spinoff_prover]
 proof fn slot_safety(fs:Seq<Function>,caller:usize,start:usize,accepts:usize,neg:usize)
@@ -815,6 +816,7 @@ proof fn slot_safety(fs:Seq<Function>,caller:usize,start:usize,accepts:usize,neg
         (#[trigger] code[p]).kind != Kind::Local(Local::Set(16))
         && (p >= start-13 ==> code[p].kind != Kind::Local(Local::Set(18)))
         && (p >= start-7 ==> code[p].kind != Kind::Local(Local::Set(19)))
+        && code[p].kind != Kind::Local(Local::Set(20))
         && (start == 143 && 110 <= p < 136 ==> flags_jump(code[p].kind)) by {
         if p >= start { assert(guard_site(fs,caller,start,accepts,neg)); }
         else if p >= base+30 {} else if p >= base+20 {} else if p >= base+10 {}
@@ -23947,6 +23949,7 @@ fn check_operand_diagnostic(fs:&[Function],bytes:&[u8],row:usize,msg:usize) -> b
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> field_sites(fs@,parse,line,fields,row) && operand_loop(fs@,row,number)
         && operand_diagnostic(fs@,bytes@,row,msg)
+        && view_buffer_code(fs@,row)
         && operand_load(fs@,row,60,number)
         && number_accum_code(fs@,number)
         && raw_slot_code(fs@,row,143) && flags_code(fs@,row)
@@ -23970,6 +23973,7 @@ pub fn check_operand_graph(fs:&[Function],parse:usize,line:usize,fields:usize,ro
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(checked_row_fields(fs@,writers,row));
+        view_buffer_binding(fs@,bytes@,row,msg,number);
         assert(field_writers(fs@,row));
         assert((143int-41) as usize == 102usize);
         let code = fs@[row as int].code@;
@@ -23992,6 +23996,41 @@ spec fn checked_row_fields(fs:Seq<Function>,w:Writers,row:usize) -> bool {
 // A single static fact established by check_operand_graph for every row.
 pub closed spec fn field_writers(fs:Seq<Function>,row:usize) -> bool {
     exists |w:Writers| #[trigger] checked_row_fields(fs,w,row)
+}
+
+// The existing diagnostics, operand load, resolution and selection
+// checks cover every instruction between loop head and exit.
+pub closed spec fn view_buffer_code(fs:Seq<Function>,id:usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& id < fs.len() && c.len() >= 190
+    &&& c[36].kind == Kind::Op(12) && c[37].kind == Kind::Local(Local::Set(20))
+    &&& forall |p:int| 43 <= p < 181 ==> (#[trigger] c[p]).kind != Kind::Local(Local::Set(20))
+}
+
+#[verifier::spinoff_prover]
+proof fn view_buffer_binding(fs:Seq<Function>,bytes:Seq<u8>,id:usize,msg:usize,number:usize)
+    requires operand_diagnostic(fs,bytes,id,msg),operand_load(fs,id,60,number),
+        operand_loop(fs,id,number),raw_slot_code(fs,id,143),
+    ensures view_buffer_code(fs,id),
+{
+    let c = fs[id as int].code@;
+    assert forall |p:int| 43 <= p < 181 implies
+        (#[trigger] c[p]).kind != Kind::Local(Local::Set(20)) by {
+        if p >= 157 {
+            assert(c[p].kind == OPERAND_VALUES@[p-157]);
+            if p >= 174 {} else if p >= 167 {} else if p >= 160 {}
+        } else if p >= 154 {
+            assert(c[p].kind == ROW_STORES@[p-148]);
+        } else if p >= 103 {
+            assert(c[103].kind == Kind::Local(Local::Set(16)));
+        } else if p >= 60 {
+            if p >= 98 {} else if p >= 91 {} else if p >= 80 {} else if p >= 73 {} else if p >= 66 {}
+        } else if p >= 51 {
+            let j = p-51; assert(c[51+j].kind == OPERAND_CHECK@[j]);
+        } else if p > 43 && p < 50 {
+            let j = p-44; assert(c[44+j].kind == OPERAND_MESSAGE@[j]);
+        }
+    }
 }
 
 spec fn parse_write_start(j:int) -> int {
@@ -24052,6 +24091,7 @@ impl RowTrace {
             self.points[a].callers.len() == d,self.points[a].active.slots.len() == 24,
             self.points[i].callers.len() == d, 0 <= lo <= hi,
             k == 9 && hi <= 38 || (k == 9 || k == 10) && 43 <= lo && hi <= 181
+                || k == 20 && 43 <= lo && hi <= 181 && view_buffer_code(fs,id)
                 || k == 11 && 64 <= lo && hi <= 102
                 || (k == 8 || 21 <= k < 24) && (hi <= 38
                     || 43 <= lo && hi <= 181 && (if k == 8 {hi <= 141 || 141 < lo} else {hi <= 157})
@@ -24360,7 +24400,7 @@ impl OperandReads {
             let q = r.points;
             &&& q[x.read].active.kind(fs) == Kind::Call(number)
             &&& q[self.head(v,n)+5].active.slots[8] == q[self.head(v,n)].active.slots[8]
-            &&& forall |k:int| 21 <= k < 24 ==> (#[trigger] q[self.head(v,n)+5].active.slots[k])
+            &&& forall |k:int| 20 <= k < 24 ==> (#[trigger] q[self.head(v,n)+5].active.slots[k])
                 == q[self.head(v,n)].active.slots[k]
             &&& q[self.head(v,n)+5].callers.len() == d
             &&& q[self.head(v,n)+5].active.slots[9].value == n
@@ -24400,7 +24440,7 @@ impl OperandReads {
         ensures ({
             let a = r.points[self.head(v,n+1)].active;
             &&& a.slots[8] == r.points[self.passes[n].tail].active.slots[8]
-            &&& forall |k:int| 21 <= k < 24 ==> (#[trigger] a.slots[k])
+            &&& forall |k:int| 20 <= k < 24 ==> (#[trigger] a.slots[k])
                 == r.points[self.passes[n].tail].active.slots[k]
             &&& r.points[self.head(v,n+1)].callers.len() == d
             &&& a.slots.len() == 24 && a.slots[9].value == n+1
@@ -25552,6 +25592,135 @@ impl RowTrace {
 }
 
 impl RowTrace {
+    // Every successful prefix retains the parse table as a valid handle,
+    // regardless of the edits made so far.
+    proof fn view_allocate_table(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.parse_steps(fs,bytes,t), 0 <= i <= self.ready.len(),
+        ensures ({
+            let p = self.points[i].heaps;
+            p.len() > 0 && p.last().valid() && t < p.last().words().len()
+        }),
+        decreases i,
+    {
+        if i > 0 {
+            self.view_allocate_table(fs,bytes,t,i-1);
+            assert(self.edge(fs,bytes,i-1));
+            self.edit_step(fs,bytes,t,i-1);
+        }
+    }
+
+    // The two header pushes precede the allocation. PC 37 saves the
+    // resulting fresh handle before the operand loop starts.
+    #[verifier::spinoff_prover]
+    proof fn view_allocate(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,v:ParseVisits)
+        requires self.parse_steps(fs,bytes,t), parse_write_code(fs,id),
+            self.parse_write_entry(id,t,v.header,30), 0 <= v.header && v.header+8 <= self.ready.len(),
+            fs[id as int].code@[36].kind == Kind::Op(12),
+            fs[id as int].code@[37].kind == Kind::Local(Local::Set(20)),
+        ensures ({
+            let a = self.points[v.header+6];
+            let b = self.points[v.header+8];
+            let u = a.heaps.last().words().len();
+            &&& a.heaps.len() > 0 && a.heaps.last().valid() && t < u <= u64::MAX
+            &&& b.heaps.len() > 0 && b.heaps.last().valid()
+            &&& a.heaps.last().added(&b.heaps.last(),seq![])
+            &&& u < b.heaps.last().words().len() && b.heaps.last().words()[u as int]@.len() == 0
+            &&& b.active.id == id && b.active.vm.frame.pc == 38 && b.active.slots.len() == 24
+            &&& b.active.slots[20] == arg(u as u64)
+        }),
+    {
+        self.parse_write_append(fs,bytes,t,id,v.header,0);
+        self.parse_write_append(fs,bytes,t,id,v.header+3,1);
+        let i = v.header+6;
+        let a = self.points[i];
+        let b = self.points[i+1];
+        self.view_allocate_table(fs,bytes,t,i);
+        assert(self.edge(fs,bytes,i));
+        assert(a.moved(fs,bytes,b,self.ready[i]));
+        a.allocate_word(fs,bytes,b,self.ready[i]);
+        self.ordinary(fs,bytes,t,i+1);
+    }
+}
+
+impl RowTrace {
+    // Bind the append operands to the allocation on this very row.
+    // Buffer contents between appends are a separate obligation.
+    pub open spec fn row_view_buffer(self,id:usize,v:ParseVisits) -> bool {
+        let q = self.points;
+        let a = q[v.header+6];
+        let b = q[v.header+8];
+        let u = a.heaps.last().words().len();
+        let handle = b.active.slots[20];
+        &&& 0 <= v.header && v.header+8 <= v.x
+        &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        &&& b.heaps.len() > 0 && b.heaps.last().valid()
+        &&& a.heaps.last().added(&b.heaps.last(),seq![])
+        &&& q[v.header].active.slots[1].value < u < b.heaps.last().words().len()
+        &&& b.heaps.last().words()[u as int]@.len() == 0
+        &&& b.active.id == id && b.active.vm.frame.pc == 38 && b.active.slots.len() == 24
+        &&& handle.value == u && handle.origin.is_none()
+        &&& q[v.x].active.slots[20] == handle && q[v.y].active.slots[20] == handle
+        &&& q[v.z].active.slots[20] == handle
+        &&& exists |j:int| v.z+6 <= j <= v.finish && j < q.len()
+            && (#[trigger] q[j]).active.id == id && q[j].active.vm.frame.pc == 190
+            && q[j].callers.len() == b.callers.len() && q[j].active.slots.len() == 24
+            && q[j].active.slots[20] == handle
+    }
+}
+
+impl OperandReads {
+    #[verifier::spinoff_prover]
+    proof fn view_buffer_pass(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
+        id:usize,number:usize,v:ParseVisits,n:int)
+        requires r.parse_steps(fs,bytes,t),operand_loop(fs,id,number),view_buffer_code(fs,id),
+            self.steps(r,fs,id,v),self.passes.len() == 3,0 <= n < 3,
+        ensures ({
+            let q = r.points;
+            let h = self.head(v,n);
+            let b = q[self.head(v,n+1)];
+            &&& b.callers.len() == q[v.load+6].callers.len()
+            &&& b.active.id == id && b.active.slots.len() == 24
+            &&& q[v.entry(n+2)].active.slots[20] == q[h].active.slots[20]
+            &&& b.active.slots[20] == q[h].active.slots[20]
+        }),
+    {
+        reveal(OperandReads::steps);
+        let q = r.points;
+        let d = q[v.load+6].callers.len();
+        let x = self.passes[n];
+        let h = self.head(v,n);
+        assert(self.pass(r,fs,id,v,n,d));
+        self.operand_prefix(r,fs,bytes,t,id,number,v,n);
+        self.operand_head(r,fs,bytes,t,id,number,v,n,d);
+        self.operand_exit(r,fs,bytes,t,id,number,v,n,d);
+        r.operand_saved(fs,bytes,t,id,number,d,h+5,x.tail,43,181,20,x.store);
+        r.operand_saved(fs,bytes,t,id,number,d,h+5,x.tail,43,181,20,x.tail);
+        assert(q[h+5].active.slots[20] == q[h].active.slots[20]);
+        assert(q[self.head(v,n+1)].active.slots[20] == q[x.tail].active.slots[20]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn view_buffer_row(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
+        id:usize,number:usize,v:ParseVisits)
+        requires r.parse_steps(fs,bytes,t),operand_loop(fs,id,number),view_buffer_code(fs,id),
+            self.steps(r,fs,id,v),self.passes.len() == 3,
+            r.parse_write_entry(id,t,v.header,30),0 <= v.header,
+        ensures r.row_view_buffer(id,v),
+    {
+        reveal(OperandReads::steps);
+        let d = r.points[v.load+6].callers.len();
+        assert(self.pass(r,fs,id,v,0,d));
+        assert(self.pass(r,fs,id,v,2,d));
+        r.view_allocate(fs,bytes,t,id,v);
+        self.view_buffer_pass(r,fs,bytes,t,id,number,v,0);
+        self.view_buffer_pass(r,fs,bytes,t,id,number,v,1);
+        self.view_buffer_pass(r,fs,bytes,t,id,number,v,2);
+        let j = self.head(v,3);
+        assert(r.points[j].active.slots[20] == r.points[v.header+8].active.slots[20]);
+    }
+}
+
+impl RowTrace {
     pub open spec fn view_push(self,fs:Seq<Function>,id:usize,i:int) -> bool {
         let a = self.points[i];
         let p = self.points[i+5];
@@ -25582,6 +25751,7 @@ impl RowTrace {
 
     pub open spec fn row_view_inputs(self,fs:Seq<Function>,id:usize,v:ParseVisits,
         node:crate::business_graph::RawNode,views:Seq<Layout>,k:int) -> bool {
+        &&& self.row_view_buffer(id,v)
         &&& self.view_input(fs,id,v.x,node.refs,0,node.x,views,k)
         &&& self.view_input(fs,id,v.y,node.refs,1,node.y,views,k)
         &&& self.view_input(fs,id,v.z,node.refs,2,node.z,views,k)
@@ -28638,6 +28808,7 @@ impl RowTrace {
         rows:Seq<ParseVisits>,c:Seq<u64>) -> bool {
         &&& self.parse_write_bounds(fs,t,id,rows,c)
         &&& field_writers(fs,id)
+        &&& view_buffer_code(fs,id)
         &&& raw_slot_code(fs,id,143) && flags_code(fs,id)
         &&& number_accum_code(fs,called_at(fs,id,102))
         &&& forall |k:int| 0 <= k < rows.len() ==>
@@ -40006,6 +40177,8 @@ impl RowTrace {
         self.ordinary_store_events(fs,bytes,v,t,row,rows[k],c[11*k+10]);
         assert(self.row_reads(fs,row,rows[k]));
         assert(self.parse_write_row(fs,t,row,rows,c,k));
+        self.parse_write_bind(fs,bytes,t,row,rows,c,k);
+        a.view_buffer_row(self,fs,bytes,t,row,number,rows[k]);
         crate::business_input::bound_row(s,c,nodes,obs,views,k);
         assert(self.row_view_inputs(fs,row,rows[k],nodes[k],views,k));
     }
