@@ -2481,6 +2481,36 @@ fn clock_entry_rejects_one_tick_over_with_parsing_and_rendering() {
 }
 
 #[test]
+fn clock_entry_tracks_calls_across_local_helper_renames() {
+    let rename = |text: &str| text.replace("fn compatible ", "fn compatiblx ")
+        .replace("get compatible not", "get compatiblx not")
+        .replace("operation_id", "operation_ix");
+    let changed = rename(COMPILER);
+    let original = Meter::new();
+    let other = Meter::parse(&changed);
+    assert_ne!(changed,COMPILER);
+    assert_eq!(original.functions.len(),other.functions.len());
+    for (a,b) in original.functions.iter().zip(&other.functions) {
+        assert!(a.code.iter().map(|i| i.kind).eq(b.code.iter().map(|i| i.kind)));
+    }
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()),Ok(()));
+    assert_eq!(super::check_compiler_entry(rename(&layout_with_call("0 drop x >x x >x")).as_bytes())
+        .unwrap_err(),"compiler source: tick row exceeds row budget");
+}
+
+#[test]
+fn clock_entry_prices_work_before_layout_initialization() {
+    let point = "2 >k\n  loop\n    op k views";
+    let add = |work: &str| COMPILER.replacen(point,&format!("{work} {point}"),1);
+    let changed = add("0 drop");
+    assert_ne!(changed,COMPILER);
+    assert_eq!(ordinary_meter(&Meter::parse(&changed)),(551,415,5155));
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()),Ok(()));
+    assert_eq!(super::check_compiler_entry(add(&"0 drop ".repeat(47)).as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+}
+
+#[test]
 fn clock_entry_preserves_operand_lookup_order() {
     let changed = COMPILER.replace("line_end","line_end_old").replace("fields_of","fields_of_old");
     assert_eq!(super::check_compiler_entry(changed.as_bytes()).unwrap_err(),

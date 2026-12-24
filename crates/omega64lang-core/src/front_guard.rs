@@ -22627,26 +22627,41 @@ fn outside_loop_price(f:&Function,fees:&[u64],head:usize,end:usize,
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_some() ==> {
+        let init = out.unwrap().2 as int;
         let head = out.unwrap().0 as int;
         let end = out.unwrap().1 as int;
-        &&& 2 <= head && head+13 <= end < c.len() && c@[0].kind == Kind::Local(Local::Push(2))
-        &&& c@[1].kind == Kind::Local(Local::Set(3)) && c@[head].kind == Kind::Loop
+        &&& 0 <= init && init+2 <= head && head+13 <= end < c.len()
+        &&& c@[init].kind == Kind::Local(Local::Push(2))
+        &&& c@[init+1].kind == Kind::Local(Local::Set(3)) && c@[head].kind == Kind::Loop
         &&& c@[end-8].kind == Kind::Break((end+1) as usize)
         &&& c@[end-1].kind == Kind::Local(Local::Set(3))
-        &&& forall |p:int| 2 <= p < end-12 ==> (#[trigger] c@[p]).kind != Kind::Local(Local::Set(3))
+        &&& forall |p:int| init+2 <= p < end-12 ==> (#[trigger] c@[p]).kind != Kind::Local(Local::Set(3))
     },
 ))]
-fn outside_layout_tail(c:&[crate::procedure::Instruction]) -> Option<(usize,usize)> {
+fn outside_layout_tail(c:&[crate::procedure::Instruction]) -> Option<(usize,usize,usize)> {
     use Kind::{Local as L,Op,If,Break,End};
     use Local::{Get,Push,Set};
-    if c.len() < 16 || !matches!(c[0].kind,L(Push(2))) || !matches!(c[1].kind,L(Set(3))) {
+    // A straight-line prefix may precede initialization. No branch may
+    // enter between the initial value and its store, or bypass the store.
+    let mut init = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant init <= c.len(), decreases c.len()-init,
+    ))]
+    while c.len()-init >= 2 {
+        if matches!(c[init+1].kind,L(Set(3))) { break; }
+        if !matches!(c[init].kind,L(_) | Op(_) | Kind::Text{..} | Kind::Call(_)) {
+            return None;
+        }
+        init += 1;
+    }
+    if c.len()-init < 16 || !matches!(c[init].kind,L(Push(2))) || !matches!(c[init+1].kind,L(Set(3))) {
         return None;
     }
     // Bill any prefix once, and reject a second write to the counter.
-    let mut head = 2usize;
+    let mut head = init+2;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant 2 <= head <= c.len(),
-            forall |p:int| 2 <= p < head ==> (#[trigger] c@[p]).kind != Kind::Local(Local::Set(3)),
+        invariant init+2 <= head <= c.len(),
+            forall |p:int| init+2 <= p < head ==> (#[trigger] c@[p]).kind != Kind::Local(Local::Set(3)),
         decreases c.len()-head,
     ))]
     while head < c.len() && !matches!(c[head].kind,Kind::Loop) {
@@ -22657,7 +22672,7 @@ fn outside_layout_tail(c:&[crate::procedure::Instruction]) -> Option<(usize,usiz
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(c@[head as int].kind == Kind::Loop);
-        assert forall |p:int| 2 <= p <= head implies
+        assert forall |p:int| init+2 <= p <= head implies
             (#[trigger] c@[p]).kind != Kind::Local(Local::Set(3)) by {
             if p == head { assert(c@[p].kind == Kind::Loop); }
         }
@@ -22665,7 +22680,7 @@ fn outside_layout_tail(c:&[crate::procedure::Instruction]) -> Option<(usize,usiz
     let mut i = head+1;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant head < i <= c.len(),
-            forall |p:int| 2 <= p < i ==> (#[trigger] c@[p]).kind != Kind::Local(Local::Set(3)),
+            forall |p:int| init+2 <= p < i ==> (#[trigger] c@[p]).kind != Kind::Local(Local::Set(3)),
         decreases c.len()-i,
     ))]
     while i < c.len() {
@@ -22692,7 +22707,56 @@ fn outside_layout_tail(c:&[crate::procedure::Instruction]) -> Option<(usize,usiz
         if matches!(kind,If(d) if d > guard) || matches!(kind,Kind::Else(d) if d > guard) { return None; }
         pc += 1;
     }
-    Some((head,i+8))
+    Some((head,i+8,init))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn row_input_site(c:Seq<Instruction>,layout:bool,pc:int,id:usize) -> bool {
+    &&& 5 <= pc < c.len()
+    &&& c[pc].kind == Kind::Call(id) && c[pc-1].kind == Kind::Op(14)
+    &&& c[pc-2].kind == Kind::Local(if layout { Local::Get(3) } else { Local::Push(0) })
+    &&& c[pc-3].kind == Kind::Local(Local::Get(if layout { 1 } else { 0 }))
+    &&& c[pc-4].kind == Kind::Local(Local::Get(3))
+    &&& c[pc-5].kind == Kind::Local(Local::Get(if layout { 0 } else { 2 }))
+}
+}
+
+// Resolve the two path prices from the same decoded arguments as the
+// caller. The spelling of these private helper names is not an input.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> row_input_site(c@,layout,out.unwrap().1 as int,out.unwrap().0),
+))]
+pub fn outside_input_call(c:&[crate::procedure::Instruction],layout:bool) -> Option<(usize,usize)> {
+    use Kind::Local as L;
+    use Local::{Get,Push};
+    let mut pc = 5usize;
+    let mut result:Option<(usize,usize)> = None;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 5 <= pc, result.is_some() ==>
+            row_input_site(c@,layout,result.unwrap().1 as int,result.unwrap().0),
+        decreases c.len()-pc,
+    ))]
+    while pc < c.len() {
+        if let Kind::Call(id) = c[pc].kind {
+            let args = if layout {
+                matches!(c[pc-5].kind,L(Get(0))) && matches!(c[pc-3].kind,L(Get(1)))
+                    && matches!(c[pc-2].kind,L(Get(3)))
+            } else {
+                matches!(c[pc-5].kind,L(Get(2))) && matches!(c[pc-3].kind,L(Get(0)))
+                    && matches!(c[pc-2].kind,L(Push(0)))
+            };
+            if args && matches!(c[pc-4].kind,L(Get(3))) && matches!(c[pc-1].kind,Kind::Op(14)) {
+                if matches!(result,Some((old,_)) if old != id) { return None; }
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(row_input_site(c@,layout,pc as int,id)); }
+                result = Some((id,pc));
+            }
+        }
+        pc += 1;
+    }
+    result
 }
 
 // These are the only loop-free row helpers priced by the longest
@@ -22784,7 +22848,7 @@ pub fn outside_row_charges(fs:&[Function],fields:usize,number:usize,row:usize,
         || row >= render || fs[render].code.len() <= 62 { return None; }
     let Kind::Call(writer) = fs[render].code[56].kind else { return None; };
     if writer >= render || writer <= row { return None; }
-    let (head,end) = outside_layout_tail(&fs[layout].code)?;
+    let (head,end,_) = outside_layout_tail(&fs[layout].code)?;
     let mut fees = Vec::new();
     let mut id = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(

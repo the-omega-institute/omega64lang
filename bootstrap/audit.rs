@@ -163,11 +163,11 @@ fn clock_call(program:&[source::Function],parent:usize,clock:usize)
 
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary 80d6b2fca83d62273dc31dccc6e02321f263329829019a06010e26a2e986f96d 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价、试减图、操作数读取及整行预算检查器，返回首项协议错误。
+// verus-boundary 1d3cc15295d7a452421d78094e9ff2019da83ed70587dbcdf5783c76fcd912d6 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价、试减图、操作数读取及整行预算检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     use omega64lang_core::front_guard::{
         check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows, check_render_runtime,
-        check_selector_prices, outside_row_charges, RowPaths, SelectorPriceFault,
+        check_selector_prices, outside_input_call, outside_row_charges, RowPaths, SelectorPriceFault,
     };
     let program = source::parse(input)?;
     let names = program.iter()
@@ -221,9 +221,14 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
         not,number,width,accepts,input,on_line,layout) {
         return Err("compiler source: invalid operand scan or row arguments".into());
     }
-    let paths = RowPaths { operation:id("operation_id")?, width, accepts, compatible:id("compatible")? };
+    let unpriced = "compiler source: unpriced tick row parsing or rendering";
+    let paths = RowPaths {
+        operation: outside_input_call(&program[row].code,false).ok_or(unpriced)?.0,
+        compatible: outside_input_call(&program[layout].code,true).ok_or(unpriced)?.0,
+        width, accepts,
+    };
     let charges = outside_row_charges(&program,fields,number,row,layout,render,paths)
-        .ok_or("compiler source: unpriced tick row parsing or rendering")?;
+        .ok_or(unpriced)?;
     charges.checked_rest(before,after).ok_or("compiler source: tick row exceeds row budget")?;
     Ok(())
 }
