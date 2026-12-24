@@ -51,6 +51,48 @@ pub struct Function {
     pub code: Vec<Instruction>,
 }
 
+#[derive(Debug)]
+pub enum FetchFault {
+    Index,
+    Frame,
+    Depth { pos: usize, expected: usize, actual: usize },
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn fetched(code: Seq<Instruction>, frame: ReplayFrame, words: int,
+    result: Result<(Instruction, usize), FetchFault>) -> bool {
+    if frame.pc >= code.len() { result == Err(FetchFault::Index) }
+    else if words < frame.base { result == Err(FetchFault::Frame) }
+    else {
+        let i = code[frame.pc as int];
+        let height = words - frame.base;
+        if height == i.depth { result == Ok((i, i.depth)) }
+        else { result == Err(FetchFault::Depth {
+            pos: i.pos, expected: i.depth, actual: height as usize,
+        }) }
+    }
+}
+}
+
+/// Read only the active frame's suffix. A bad depth is a counted attempt,
+/// whereas a missing PC or frame is rejected before an instruction is reached.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures fetched(code@, frame, words as int, out),
+))]
+pub fn fetch_instruction(code: &[Instruction], frame: ReplayFrame, words: usize)
+    -> Result<(Instruction, usize), FetchFault>
+{
+    if frame.pc >= code.len() { return Err(FetchFault::Index); }
+    let ins = code[frame.pc];
+    let Some(local) = crate::charge(words, frame.base) else { return Err(FetchFault::Frame); };
+    if !crate::audit_rules::stack_matches(local, ins.depth) {
+        return Err(FetchFault::Depth { pos: ins.pos, expected: ins.depth, actual: local });
+    }
+    Ok((ins, local))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Closing {
     End(usize),
@@ -1800,6 +1842,20 @@ pub fn fail_step(stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize)
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The local arm returns before invoking the host or advancing the PC.
+pub open spec fn local_attempt<E>(op: Local, base: usize, stack: Seq<ReplayWord>,
+    slots: Seq<ReplayWord>, fuel: usize, after: Seq<ReplayWord>, locals: Seq<ReplayWord>,
+    left: usize, out: Result<(), DataFault<E>>) -> bool {
+    let status = crate::control::local_status(op, slots.len(), base, stack.len(), fuel);
+    &&& out == match status { Ok(()) => Ok(()), Err(e) => Err(DataFault::Local(e)) }
+    &&& out.is_err() ==> after == stack && locals == slots
+    &&& left as int == if crate::control::local_slot_ok(op, slots.len())
+        && base <= stack.len() && fuel > 0 { fuel as int - 1 } else { fuel as int }
+}
+}
+
 /// The host receives a copy of the inputs. It cannot mutate the operand
 /// stack or spend the instruction's fuel. A missing or extra output is a
 /// hard error, including in release builds.
@@ -1825,16 +1881,8 @@ pub fn fail_step(stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize)
             _ => true,
         },
         match kind {
-            Kind::Local(op) => {
-                let status = crate::control::local_status(op, old(slots)@.len(), base,
-                    old(stack)@.len(), *old(fuel));
-                &&& out == match status { Ok(()) => Ok(()), Err(e) => Err(DataFault::Local(e)) }
-                &&& out.is_err() ==> final(stack)@ == old(stack)@ && final(slots)@ == old(slots)@
-                &&& *final(fuel) as int == if crate::control::local_slot_ok(op, old(slots)@.len())
-                    && base <= old(stack)@.len() && *old(fuel) > 0 {
-                    *old(fuel) as int - 1
-                } else { *old(fuel) as int }
-            },
+            Kind::Local(op) => local_attempt(op, base, old(stack)@, old(slots)@,
+                *old(fuel), final(stack)@, final(slots)@, *final(fuel), out),
             _ => out.is_ok() ==> can_invoke(kind, ops@, buffers, base, old(stack)@, *old(fuel)),
         },
         !matches!(kind, Kind::Local(_))

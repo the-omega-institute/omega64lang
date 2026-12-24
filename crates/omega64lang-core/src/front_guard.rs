@@ -5337,19 +5337,171 @@ pub proof fn record_stop(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
     }
 }
 
+// A return reinstates the caller's saved slice, so the invariant has to
+// cover suspended frames as well as the current one.
+pub open spec fn declared_slots(fs: Seq<Function>, a: RowFrame) -> bool {
+    a.id < fs.len() && a.slots.len() == fs[a.id as int].slots
+}
+
+#[verifier::spinoff_prover]
+proof fn prefix_slots(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: nat)
+    requires vm_prefix(fs, bytes, v), n < v.len(), declared_slots(fs, v[0].active),
+    ensures declared_slots(fs, v[n as int].active),
+        forall |j: int| 0 <= j < v[n as int].callers.len() ==>
+            #[trigger] declared_slots(fs, v[n as int].callers[j]),
+    decreases n,
+{
+    if n == 0 { return; }
+    let i = n-1;
+    prefix_slots(fs, bytes, v, i as nat);
+    assert(v[i].vm_step(fs, bytes, v[i+1]));
+    let p = v[i];
+    let q = v[n as int];
+    let a = p.active;
+    let b = q.active;
+    match a.kind(fs) {
+        Kind::Call(_) => {
+            assert forall |j:int| 0 <= j < q.callers.len() implies
+                #[trigger] declared_slots(fs, q.callers[j]) by {
+                if j < p.callers.len() { assert(declared_slots(fs, p.callers[j])); }
+            }
+        },
+        Kind::Return | Kind::Finish => {
+            assert(declared_slots(fs, p.callers[p.callers.len()-1]));
+            assert forall |j:int| 0 <= j < q.callers.len() implies
+                #[trigger] declared_slots(fs, q.callers[j]) by {
+                assert(declared_slots(fs, p.callers[j]));
+            }
+        },
+        Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) => {
+            let r = choose |r: ReplayState| #[trigger] p.data_done(fs, bytes, q, r)
+                && step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved));
+            if let Kind::Local(Local::Set(i)) = a.kind(fs) {
+                vm_project(fs, bytes, v, (n-1) as nat);
+                let trace = vm_trace(fs, v, (n-1) as nat);
+                trace.nested_progress(fs, bytes, (n-1) as nat);
+                assert(a.linked(fs, p.callers, v[0].active));
+                assert(arrived(fs, PRIMITIVES@, a.id as int, point(a.vm)));
+                assert(i < a.slots.len());
+            }
+            assert(b.slots.len() == a.slots.len());
+        },
+        _ => {},
+    }
+}
+
 impl crate::procedure::ReplayStart {
+    /// Project the actual root fields. The array is sliced as in Interpreter::function.
+    pub open spec fn first_point(&self, fs: Seq<Function>) -> RowPoint {
+        RowPoint {
+            active: RowFrame {
+                id: self.id,
+                slots: self.slots@.take(fs[self.id as int].slots as int),
+                vm: ReplayState { frame: self.frame, stack: self.stack@, fuel: self.fuel },
+            },
+            callers: Seq::empty(),
+            heaps: seq![self.heap],
+        }
+    }
+
     /// The recursive host still supplies snapshots of its actual instruction
     /// boundaries. At the root only the live prefix of the local array is visible.
     pub open spec fn starts(&self, fs: Seq<Function>, v: Seq<RowPoint>,
         seg: Seq<ReplaySegment>) -> bool {
         &&& self.id < fs.len() && v.len() > 0 && seg.len() > 0
         &&& seg[0] == self.segment
-        &&& v[0].heaps == seq![self.heap] && v[0].callers.len() == 0
-        &&& v[0].active.id == self.id
-        &&& v[0].active.slots == self.slots@.take(fs[self.id as int].slots as int)
-        &&& v[0].active.vm == (ReplayState {
-            frame: self.frame, stack: self.stack@, fuel: self.fuel,
-        })
+        &&& v[0] == self.first_point(fs)
+    }
+
+    pub proof fn first_fetch(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize)
+        requires self.initial(fs, bytes, budget),
+        ensures ({
+            let p = self.first_point(fs);
+            let code = fs[self.id as int].code@;
+            &&& self.starts(fs, seq![p], seq![self.segment])
+            &&& record_run(fs, bytes, seq![p], seq![self.segment])
+            &&& declared_slots(fs, p.active)
+            &&& code.len() > 0 && code[0].depth == 0
+            &&& crate::procedure::fetched(code, self.frame, self.stack@.len() as int, Ok((code[0], 0)))
+        }),
+    {
+        assert(crate::procedure::valid_function(fs, PRIMITIVES@, self.id as int));
+    }
+
+    /// Consume the fetch contract at the next attempted instruction, even
+    /// when control stopped inside a child and no successor was recorded.
+    #[verifier::spinoff_prover]
+    pub proof fn active_fetch(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>,
+        result: Result<(crate::procedure::Instruction, usize), crate::procedure::FetchFault>)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg), ({
+                let p = v.last().active;
+                crate::procedure::fetched(fs[p.id as int].code@, p.vm.frame,
+                    p.vm.stack.len() as int, result)
+            }),
+        ensures ({
+            let p = v.last().active;
+            let a = p.vm;
+            let code = fs[p.id as int].code@;
+            let ins = code[a.frame.pc as int];
+            &&& declared_slots(fs, p)
+            &&& arrived(fs, PRIMITIVES@, p.id as int, point(a))
+            &&& a.frame.pc < code.len()
+            &&& result == Ok((ins, ins.depth))
+            &&& a.frame.base + ins.depth == a.stack.len() < 16384
+            &&& 3 + vm_spent(fs, v, (v.len()-1) as nat) + a.fuel == budget
+        }),
+    {
+        self.first_fetch(fs, bytes, budget);
+        self.root_prefix(fs, bytes, budget, v, seg);
+        let n = (v.len()-1) as nat;
+        prefix_slots(fs, bytes, v, n);
+        let r = vm_trace(fs, v, n);
+        vm_project(fs, bytes, v, n);
+        assert(ext_equal(r.points, v));
+        r.nested_progress(fs, bytes, n);
+        let p = v.last().active;
+        assert(p.linked(fs, v.last().callers, v[0].active));
+        assert(v.last().callers.len() <= 127);
+        assert(p.vm.frame.base <= 127*127);
+    }
+
+    /// A failed local instruction returns before dispatch. Its source
+    /// position comes from the fetched instruction, including in a child.
+    #[verifier::spinoff_prover]
+    pub proof fn local_fetch<E>(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>, ins: crate::procedure::Instruction,
+        height: usize, op: Local, stack: Seq<ReplayWord>, locals: Seq<ReplayWord>,
+        left: usize, out: Result<(), crate::procedure::DataFault<E>>)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg), ins.kind == Kind::Local(op), ({
+                let p = v.last().active;
+                let a = p.vm;
+                &&& crate::procedure::fetched(fs[p.id as int].code@, a.frame,
+                    a.stack.len() as int, Ok((ins, height)))
+                &&& crate::procedure::local_attempt(op, a.frame.base, a.stack, p.slots,
+                    a.fuel, stack, locals, left, out)
+            }),
+        ensures ({
+            let p = v.last().active;
+            let a = p.vm;
+            let cost = 3 + vm_spent(fs, v, (v.len()-1) as nat);
+            &&& p.id < fs.len() && a.frame.pc < fs[p.id as int].code@.len()
+            &&& ins == fs[p.id as int].code@[a.frame.pc as int]
+            &&& ins.depth == height && height + a.frame.base == a.stack.len()
+            &&& out.is_err() == (cost == budget)
+            &&& out.is_ok() ==> cost + 1 + left == budget
+            &&& out.is_err() ==> out == Err(crate::procedure::DataFault::Local(
+                crate::control::LocalFault::Fuel)) && left == 0 && stack == a.stack && locals == p.slots
+        }),
+    {
+        self.active_fetch(fs, bytes, budget, v, seg, Ok((ins, height)));
+        let p = v.last().active;
+        let a = p.vm;
+        assert(p.kind(fs) == Kind::Local(op));
+        assert(crate::control::local_slot_ok(op, p.slots.len()));
+        if op is Set { assert(a.frame.base < a.stack.len()); }
     }
 
     pub proof fn root_prefix(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,

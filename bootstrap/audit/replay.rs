@@ -1,7 +1,9 @@
 use super::k5::{self, Trace, Word};
 use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
 use super::ARTIFACT_LIMIT;
-use omega64lang_core::audit_rules::{stack_matches, valid_handle};
+use omega64lang_core::audit_rules::valid_handle;
+#[cfg(test)]
+use omega64lang_core::audit_rules::stack_matches;
 use omega64lang_core::buffer_rules::{HeapFault, ReplayHeap};
 #[cfg(test)]
 use omega64lang_core::buffer_rules::empty_replay_heap;
@@ -208,7 +210,7 @@ impl Interpreter<'_> {
             .collect()
     }
 
-    // verus-boundary 075f5eb18e5ca42876eaf5362bf81b8b4b667b58200772d44d598561b4ebe0bc 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
+    // verus-boundary 2256c89f3c2d0b63c0744b671cf6d78b0f75ac8f0bb6a0207bc7cac92004b432 转换取指诊断并保留深度错误的计数。将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -222,14 +224,19 @@ impl Interpreter<'_> {
         #[cfg(test)]
         let frame_start = self.stats.selector.as_ref().map(|trace| trace.steps.len());
         loop {
-            let instruction = function.code.get(frame.pc).ok_or("invalid instruction index")?;
-            let local = charge(stack.len(), frame.base).ok_or("invalid active stack frame")?;
+            use omega64lang_core::procedure::{fetch_instruction, FetchFault};
+            let (instruction, local) = match fetch_instruction(&function.code, frame, stack.len()) {
+                Ok(pair) => pair,
+                Err(FetchFault::Index) => return Err("invalid instruction index".into()),
+                Err(FetchFault::Frame) => return Err("invalid active stack frame".into()),
+                Err(FetchFault::Depth { pos, expected, actual }) => {
+                    self.stats.instructions += 1;
+                    return Err(format!("fn {id}, source byte {pos}: expected stack depth {expected}, got {actual}"));
+                }
+            };
             self.stats.instructions += 1;
             let position =
                 |reason: String| format!("fn {id}, source byte {}: {reason}", instruction.pos);
-            if !stack_matches(local, instruction.depth) {
-                return Err(position(format!("expected stack depth {}, got {local}", instruction.depth)));
-            }
             #[cfg(test)]
             let observed = frame_start.zip(self.stats.selector.as_mut()).map(|(start, trace)| {
                 trace.start(id, start, frame, self.stats.ticks, slots, stack)
@@ -10783,6 +10790,34 @@ mod call_regressions {
             (0, ReplayFrame { pc: 3, depth: 3, base: 2 }, 5, 5));
         assert!(failed.after.is_none());
         assert!(steps[1].after.is_none() && steps[3].after.is_none());
+    }
+
+    #[test]
+    fn fetch_instruction_checks_pc_then_frame_then_depth() {
+        use omega64lang_core::procedure::{fetch_instruction, FetchFault};
+        let fs = source::parse(b"fn main | : 42 ;").unwrap();
+        let code = &fs[0].code;
+        let frame = ReplayFrame { pc: 1, depth: 2, base: 1 };
+        let bad_pc = ReplayFrame { pc: code.len(), ..frame };
+        assert!(matches!(fetch_instruction(code, bad_pc, 0), Err(FetchFault::Index)));
+        assert!(matches!(fetch_instruction(code, frame, 0), Err(FetchFault::Frame)));
+        assert!(matches!(fetch_instruction(code, frame, 1),
+            Err(FetchFault::Depth { pos, expected: 1, actual: 0 }) if pos == code[1].pos));
+        let (ins, local) = fetch_instruction(code, frame, 2).unwrap();
+        assert_eq!((ins.pos, ins.kind, local), (code[1].pos, Kind::Finish, 1));
+
+        for (start, error, count) in [
+            (bad_pc, "invalid instruction index".to_string(), 0),
+            (frame, "invalid active stack frame".to_string(), 0),
+            (ReplayFrame { base: 0, ..frame },
+                format!("fn 0, source byte {}: expected stack depth 1, got 0", code[1].pos), 1),
+        ] {
+            let mut vm = interpreter(&fs, 1);
+            let mut stack = Vec::new();
+            assert_eq!(vm.function(0, &mut [literal(0); 64], start, &mut stack), Err(error));
+            assert_eq!((vm.fuel, vm.stats.ticks, vm.stats.instructions), (1, 0, count));
+            assert!(stack.is_empty());
+        }
     }
 
     #[test]
