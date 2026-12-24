@@ -1258,6 +1258,64 @@ proof fn prove_primitive(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, i: 
     }
 }
 
+/// Count successful departures from loop headers. The boundary at n is
+/// fetched, but it has not paid for any operation in this prefix.
+pub open spec fn loop_payments(fs: Seq<Function>, v: Seq<RowPoint>, n: nat) -> nat
+    recommends n < v.len(),
+    decreases n,
+{
+    if n == 0 { 0 } else {
+        loop_payments(fs, v, (n-1) as nat)
+            + (if v[n-1].active.kind(fs) == Kind::Loop { 1nat } else { 0nat })
+    }
+}
+
+proof fn loop_cost(fs: Seq<Function>, v: Seq<RowPoint>, n: nat)
+    requires n < v.len(),
+    ensures loop_payments(fs, v, n) <= crate::front_guard::vm_spent(fs, v, n),
+    decreases n,
+{
+    if n > 0 {
+        loop_cost(fs, v, (n-1) as nat);
+        if v[n-1].active.kind(fs) == Kind::Loop {
+            assert(v[n-1].active.vm_ticks(fs) == 1);
+        }
+    }
+}
+
+pub open spec fn prefix_bound(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, n: nat) -> bool {
+    let v = path.v;
+    let a = v[0].active.vm;
+    let q = v[n as int];
+    let b = q.active.vm;
+    let spent = crate::front_guard::vm_spent(fs, v, n);
+    &&& n <= vm_trace(fs, v, (v.len()-1) as nat).edge_limit(fs)
+    &&& b.frame.depth == a.frame.depth + q.callers.len() <= 128
+    &&& a.frame.base <= b.frame.base <= a.frame.base + 127*q.callers.len()
+    &&& b.frame.base <= b.stack.len() <= b.frame.base + 128
+    &&& b.fuel + spent == a.fuel && loop_payments(fs, v, n) <= spent
+    &&& path.start.initial(fs, bytes, path.budget) && path.start.starts(fs, v, path.seg) ==> {
+        &&& b.frame.depth == q.callers.len()+1 && b.stack.len() <= 16384
+        &&& 3 + spent + b.fuel == path.budget
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn loop_prefix(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, n: nat)
+    requires crate::front_guard::vm_prefix(fs, bytes, path.v), n < path.v.len(),
+    ensures prefix_bound(fs, bytes, path, n),
+{
+    let v = path.v;
+    crate::front_guard::vm_project(fs, bytes, v, n);
+    let r = vm_trace(fs, v, n);
+    r.bounded_execution(fs, bytes, n);
+    assert(r.points[n as int] == v[n as int]);
+    let all = vm_trace(fs, v, (v.len()-1) as nat);
+    assert(r.points[0] == v[0] && all.points[0] == v[0]);
+    assert(r.edge_limit(fs) == all.edge_limit(fs));
+    loop_cost(fs, v, n);
+}
+
 /// Both the byte range and the control edge use the instruction actually
 /// fetched in this frame. Neither the caller nor the host supplies a PC.
 pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
@@ -1266,6 +1324,7 @@ pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     let pc = a.vm.frame.pc as int;
     let code = fs[a.id as int].code@;
     &&& a.id < fs.len() && pc < code.len()
+    &&& prefix_bound(fs, bytes, path, i as nat)
     &&& path.start.starts(fs, path.v, path.seg) ==> path.v[i].heaps.len() > 0
     &&& crate::procedure::targets(code, pc, crate::procedure::delimiters(code, pc+1))
     &&& path.v[i].callers.len() > 0 ==> {
@@ -1288,6 +1347,15 @@ pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
         &&& statement::buffer_action(fs, bytes, q, r)
         &&& q.record_answer(fs, r, &path.seg[i], &path.seg[i+1])
         &&& match code[pc].kind {
+            Kind::End(Some(head)) => {
+                &&& head < pc && r.active.id == a.id && r.active.vm.frame.pc == head
+                &&& r.active.kind(fs) == Kind::Loop && r.active.vm.fuel == a.vm.fuel
+                &&& loop_payments(fs, path.v, (i+1) as nat) == loop_payments(fs, path.v, i as nat)
+            },
+            Kind::Loop => {
+                &&& r.active.vm.fuel + 1 == a.vm.fuel
+                &&& loop_payments(fs, path.v, (i+1) as nat) == loop_payments(fs, path.v, i as nat)+1
+            },
             Kind::If(dst) => {
                 let truth = a.vm.stack.last().value != 0;
                 &&& r.active.vm.frame.pc as int == if truth { pc+1 } else { dst as int }
@@ -1315,6 +1383,7 @@ pub proof fn project(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Dri
     record_prefix(fs, bytes, v, s);
     let r = vm_trace(fs, v, (v.len()-1) as nat);
     assert forall |i: int| 0 <= i < v.len() implies #[trigger] visit(fs, bytes, files, path, i) by {
+        loop_prefix(fs, bytes, path, i as nat);
         r.bounded_execution(fs, bytes, i as nat);
         assert(r.points[i] == v[i]);
         let a = v[i].active;
@@ -1334,6 +1403,10 @@ pub proof fn project(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Dri
             assert(v[i].record_step(fs, bytes, v[i+1], &s[i], &s[i+1]));
             prove_local(fs, bytes, path, i);
             flow::prove_action(fs, bytes, v[i], v[i+1]);
+            if let Kind::End(Some(head)) = code[pc].kind {
+                assert(code[head as int].kind == Kind::Loop);
+                assert(v[i+1].active.kind(fs) == Kind::Loop);
+            }
             entry_done_proof(fs, bytes, files, v[i], v[i+1]);
             prove_primitive(fs, bytes, path, i);
             statement::prove_buffer(fs, bytes, v[i], v[i+1]);
