@@ -1801,7 +1801,7 @@ fn clock_trials_include_each_slot_at_its_proved_threshold() {
             let first = run(&source.replace("24320 >sel", "0 drop 24320 >sel"));
             assert_eq!(first.files, base.files);
             assert_eq!(first.stats.ticks - base.stats.ticks, if count >= 19 { 3 } else { 0 });
-            assert_eq!(base.files["program.rs"], b" 65280");
+            assert_eq!(base.files.rust.as_deref().unwrap(), b" 65280");
             assert_eq!(base.files, charged.files);
             assert_eq!(charged.stats.ticks - base.stats.ticks, if count == 22 { 3 } else { 0 });
         }
@@ -1863,7 +1863,7 @@ fn clock_meter_checks_short_prefix_cutoffs() {
         let test = Meter::parse(&input);
         let result = super::replay::replay(&test.functions, input.as_bytes(), FUEL_PER_ROW as usize);
         if valid {
-            assert_eq!(result.unwrap().files["program.rs"], b" 61184");
+            assert_eq!(result.unwrap().files.rust.as_deref().unwrap(), b" 61184");
         } else {
             assert!(result.err().unwrap().contains("tick limit exceeded"));
         }
@@ -2455,8 +2455,8 @@ fn replay_columns(input: &str) -> (String, String) {
 
 fn replay_artifacts(input: &str) -> (String, String, String) {
     let run = replay_column_run(COMPILER, input);
-    let spec = String::from_utf8(run.files["program.rs"].clone()).unwrap();
-    let joined = String::from_utf8(run.files["program.nodes"].clone()).unwrap();
+    let spec = String::from_utf8(run.files.rust.unwrap()).unwrap();
+    let joined = String::from_utf8(run.files.nodes.unwrap()).unwrap();
     let (proof, nodes) = joined.split_once('\0').unwrap();
     (spec, proof.to_owned(), nodes.to_owned())
 }
@@ -2812,7 +2812,7 @@ fn clock_only_100_covers_each_wide_alignment() {
         let test = Meter::parse(&source);
         let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
-        assert_eq!(run.files["program.rs"], b" 65280", "wide alignment {shift}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), b" 65280", "wide alignment {shift}");
     }
 }
 
@@ -2835,7 +2835,7 @@ fn clock_only_100_rolls_packed_prefixes_without_spilling() {
         let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
         let flag: &[u8] = if first.is_some() { b" 4096" } else { b" 0" };
-        assert_eq!(run.files["program.rs"], flag, "{a}/{b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), flag, "{a}/{b}");
     }
 }
 
@@ -2852,7 +2852,7 @@ fn clock_hard_skips_runs_with_an_arbitrary_low_tail() {
     );
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize).unwrap();
-    assert_eq!(run.files["program.rs"], b" 24320");
+    assert_eq!(run.files.rust.as_deref().unwrap(), b" 24320");
     let code = &test.functions[test.indices["clock_hard"]].code;
     assert!(code.iter().filter(|ins| ins.kind == Kind::Loop)
         .all(|ins| !run.stats.loop_visits.contains_key(&ins.pos)));
@@ -2884,7 +2884,7 @@ fn clock_hard_finishes_101_after_reduced_prefixes() {
                 }
             }
         });
-        assert_eq!(run.files["program.rs"], format!(" {expected}").as_bytes(), "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), format!(" {expected}").as_bytes(), "{a} / {b}");
         let visits = test.functions[test.indices["clock_hard"]].code.iter()
             .filter(|ins| ins.kind == Kind::Loop)
             .map(|ins| run.stats.loop_visits.get(&ins.pos).copied().unwrap_or(0)).sum::<usize>();
@@ -2919,15 +2919,15 @@ fn clock_last_counts_the_reduction_that_supplies_111() {
         super::replay::replay(&test.functions, bytes.as_bytes(), COMPILER_FUEL as usize).unwrap()
     };
     let base = run(&src);
-    assert_eq!(base.files["program.rs"], b" 65280");
+    assert_eq!(base.files.rust.as_deref().unwrap(), b" 65280");
     let trial = "n b meet n b minus meet if 32768 return end";
     let charged = run(&src.replace(trial, &format!("0 drop {trial}")));
     assert_eq!(charged.stats.ticks - base.stats.ticks, 3);
     assert_eq!(charged.files, base.files);
     let omitted = run(&src.replace(trial, ""));
-    assert_eq!(omitted.files["program.rs"], b" 32512");
+    assert_eq!(omitted.files.rust.as_deref().unwrap(), b" 32512");
     let skipped = run(&src.replace("a 2 shr b lt if p b clock_111", "a 3 shr b lt if p b clock_111"));
-    assert_eq!(skipped.files["program.rs"], b" 32512");
+    assert_eq!(skipped.files.rust.as_deref().unwrap(), b" 32512");
 }
 
 #[test]
@@ -2974,7 +2974,7 @@ fn clock_hard_checks_111_across_unreduced_prefixes() {
             if k != 0 { actual |= row.inputs.contains(&[1, 1, 1]); }
         });
         assert_eq!(added, actual, "{a} / {b}");
-        assert_eq!(run.files["program.rs"], if added { b" 65280" } else { b" 32512" }, "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), if added { b" 65280" } else { b" 32512" }, "{a} / {b}");
         let code = &test.functions[test.indices["clock_111"]].code;
         let entry = code.iter().find(|ins| ins.kind == Kind::Loop).unwrap();
         let count = run.stats.loop_visits.get(&entry.pos).copied().unwrap_or(0);
@@ -3020,7 +3020,7 @@ fn clock_hard_visits_two_narrow_prefixes_per_iteration() {
                 }
             }
         });
-        assert_eq!(run.files["program.rs"], format!(" {expected}").as_bytes(), "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), format!(" {expected}").as_bytes(), "{a} / {b}");
         let visits = test.functions[test.indices["clock_hard"]].code.iter()
             .filter(|ins| ins.kind == Kind::Loop)
             .map(|ins| run.stats.loop_visits.get(&ins.pos).copied().unwrap_or(0)).sum::<usize>();
@@ -3070,7 +3070,7 @@ fn clock_hard_matches_restoring_trials_for_each_initial_mask() {
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
-    assert_eq!(run.files["program.rs"], expected.as_bytes());
+    assert_eq!(run.files.rust.as_deref().unwrap(), expected.as_bytes());
 }
 
 #[test]
@@ -3092,7 +3092,7 @@ fn clock_short_combines_proved_prefix_runs_without_loop_visits() {
         let test = Meter::parse(&source);
         let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
-        assert_eq!(run.files["program.rs"], format!(" {want}").as_bytes(), "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), format!(" {want}").as_bytes(), "{a} / {b}");
         assert!(test.functions[test.indices["clock_slots"]].code.iter()
             .filter(|ins| ins.kind == Kind::Loop)
             .all(|ins| !run.stats.loop_visits.contains_key(&ins.pos)), "{a} / {b}");
@@ -3112,7 +3112,7 @@ fn clock_short_witnesses_110_before_scanning_the_prefixes() {
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
-    assert_eq!(run.files["program.rs"], b" 32512");
+    assert_eq!(run.files.rust.as_deref().unwrap(), b" 32512");
     assert!(run.stats.ticks < 4_800, "{} ticks", run.stats.ticks);
 }
 
@@ -3848,7 +3848,7 @@ fn actual_machine_body_replays_under_bound() {
             (harness.indices["machine"], 0),
         ]));
         let ticks = run.stats.ticks as u64 - without_machine;
-        assert_eq!(run.files["program.rs"], expected.as_bytes());
+        assert_eq!(run.files.rust.as_deref().unwrap(), expected.as_bytes());
         assert!(ticks <= MACHINE_FUEL_BOUND);
         counts.push(ticks);
         if allocations == 5 {
@@ -3864,33 +3864,33 @@ fn actual_machine_body_replays_under_bound() {
 }
 
 #[cfg(test)]
-const PUBLICATION_NATIVE_WORDS: &[(&str, &str, &str, &str)] = &[
-    ("fuel", "0", "1", "self.fuel"),
-    ("set_fuel", "1", "0", "self.fuel=a"),
-    ("argv", "0", "0", "self.args=std::env::args().collect()"),
-    ("argc", "0", "1", "self.args.len() as u64"),
-    ("destination", "1", "0", "self.dest=std::path::PathBuf::from(&self.args[a as usize])"),
-    ("no_leaf", "0", "1", "u64::from(self.dest.file_name().is_none())"),
-    ("occupied", "0", "1", "u64::from(self.dest.symlink_metadata().is_ok())"),
+const PUBLICATION_NATIVE_WORDS: &[(&str, u64, u64, &str)] = &[
+    ("fuel", 0, 1, "self.fuel"),
+    ("set_fuel", 1, 0, "self.fuel=a"),
+    ("argv", 0, 0, "self.args=std::env::args().collect()"),
+    ("argc", 0, 1, "self.args.len() as u64"),
+    ("destination", 1, 0, "self.dest=std::path::PathBuf::from(&self.args[a as usize])"),
+    ("no_leaf", 0, 1, "u64::from(self.dest.file_name().is_none())"),
+    ("occupied", 0, 1, "u64::from(self.dest.symlink_metadata().is_ok())"),
     (
-        "stage_path", "1", "0",
+        "stage_path", 1, 0,
         r#"self.stage=self.dest.with_file_name(format!(".omega64lang-{}-{}.tmp",std::process::id(),a))"#,
     ),
-    ("same_path", "0", "1", "u64::from(self.stage==self.dest)"),
-    ("make_dir", "0", "0", "self.io=std::fs::create_dir(&self.stage)"),
+    ("same_path", 0, 1, "u64::from(self.stage==self.dest)"),
+    ("make_dir", 0, 0, "self.io=std::fs::create_dir(&self.stage)"),
     (
-        "io_exists", "0", "1",
+        "io_exists", 0, 1,
         "u64::from(self.io.as_ref().is_err_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists))",
     ),
-    ("files", "0", "1", "self.files.len() as u64"),
-    ("file_keys", "0", "0", "self.keys=self.files.keys().cloned().collect()"),
-    ("select_key", "1", "0", "self.name=self.keys[a as usize].clone()"),
+    ("files", 0, 1, "self.files.len() as u64"),
+    ("file_keys", 0, 0, "self.keys=self.files.keys().cloned().collect()"),
+    ("select_key", 1, 0, "self.name=self.keys[a as usize].clone()"),
     (
-        "write_file", "0", "0",
+        "write_file", 0, 0,
         "self.io=std::fs::write(self.stage.join(&self.name),&self.files[&self.name])",
     ),
     (
-        "rename_failed", "0", "1",
+        "rename_failed", 0, 1,
         concat!(
             "u64::from(unsafe{renameat2(",
             "-100,CString::new(self.stage.as_os_str().as_bytes()).unwrap().as_ptr(),",
@@ -3898,14 +3898,14 @@ const PUBLICATION_NATIVE_WORDS: &[(&str, &str, &str, &str)] = &[
             "1)}!=0)",
         ),
     ),
-    ("capture_error", "0", "0", "self.io=Err(std::io::Error::last_os_error())"),
+    ("capture_error", 0, 0, "self.io=Err(std::io::Error::last_os_error())"),
     (
-        "remove_stage", "0", "0",
+        "remove_stage", 0, 0,
         "drop(std::fs::remove_dir_all(&self.stage).or_else(|_|std::fs::remove_dir(&self.stage)))",
     ),
-    ("io_failed", "0", "1", "u64::from(self.io.is_err())"),
-    ("report_io", "0", "0", r#"eprintln!("{}",self.io.as_ref().unwrap_err())"#),
-    ("exit_error", "0", "0", "std::process::exit(1)"),
+    ("io_failed", 0, 1, "u64::from(self.io.is_err())"),
+    ("report_io", 0, 0, r#"eprintln!("{}",self.io.as_ref().unwrap_err())"#),
+    ("exit_error", 0, 0, "std::process::exit(1)"),
 ];
 
 #[cfg(test)]
@@ -3913,6 +3913,25 @@ fn publication_system_words() -> &'static str {
     let meter = Meter::new();
     let index = meter.indices["system_words"];
     &meter.bytes[meter.functions[index].pos..meter.functions[index + 1].pos]
+}
+
+fn publication_rules(compiler: &str) -> Result<(), String> {
+    let meter = Meter::parse(compiler);
+    let table = super::replay::native_vocabulary(
+        compiler, &meter.functions, meter.indices["runtime"], meter.indices["native"],
+    )?;
+    for &(word, take, give, expression) in PUBLICATION_NATIVE_WORDS {
+        let mut matches = table.iter().filter(|row| row.0 == word.as_bytes());
+        let Some((_, inputs, outputs, body)) = matches.next() else {
+            return Err(format!("native template missing for {word}"));
+        };
+        if matches.next().is_some() || *inputs != take || *outputs != give
+            || body != expression.as_bytes()
+        {
+            return Err(format!("native template differs for {word}"));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -3938,18 +3957,83 @@ fn publication_fuel_matches_native_runtime() {
     );
     assert!(runtime.contains("fuel 0 eq if `step limit` exit_error end fuel 1 minus set_fuel 0"));
     assert!(runtime.contains(&format!("{COMPILER_FUEL} 3 minus set_fuel")));
-    source::native_rules(publication_system_words().as_bytes(), PUBLICATION_NATIVE_WORDS)
-        .expect("publication native bindings in target.o64 system_words");
+    publication_rules(COMPILER)
+        .expect("publication native bindings passed by runtime");
+}
+
+#[test]
+fn publication_native_rules_reject_shadowing_in_runtime() {
+    let changed = COMPILER.replacen(
+        "buf >n buf >t n t arithmetic drop n t system_words drop",
+        concat!(
+            "buf >n buf >t n t `remove_stage` 0 0 `drop(())` binding drop ",
+            "n t arithmetic drop n t system_words drop",
+        ),
+        1,
+    );
+    assert_ne!(changed, COMPILER);
+
+    // The real lowerer uses the first registration, so the later correct
+    // binding does not restore the cleanup in the generated io_check.
+    for (compiler, cleanup) in [
+        (
+            COMPILER,
+            concat!("drop(std::fs::remove_dir_all(&self.stage)", ".or_else(|_|std::fs::remove_dir(&self.stage)));"),
+        ),
+        (changed.as_str(), "drop(());"),
+    ] {
+        let meter = Meter::parse(compiler);
+        let prefix = &compiler[..meter.functions.last().unwrap().pos];
+        let harness = format!(
+            "{prefix}fn main | rust : buf >rust rust runtime drop `program.rs` rust save 0 ;\n"
+        );
+        let functions = source::parse(harness.as_bytes()).unwrap();
+        let run = super::replay::replay(&functions, harness.as_bytes(), COMPILER_FUEL as usize)
+            .unwrap();
+        let rust = std::str::from_utf8(run.files.rust.as_deref().unwrap()).unwrap();
+        let (_, methods) = rust.split_once("fn io_check(").unwrap();
+        let (io_check, _) = methods.split_once("fn read_into(").unwrap();
+        let cleanup_at = io_check.find(cleanup).unwrap_or_else(|| panic!("{io_check}"));
+        let report_at = io_check.find("eprintln!(\"{}\",self.io.as_ref().unwrap_err());").unwrap();
+        assert!(cleanup_at < report_at, "{io_check}");
+        assert_eq!(io_check.contains("std::fs::remove_dir"), compiler == COMPILER);
+        println!("io_check selected {cleanup}");
+    }
+
+    assert_eq!(
+        publication_rules(&changed),
+        Err("native template differs for remove_stage".into()),
+    );
+}
+
+#[test]
+fn publication_native_rules_reject_wrong_runtime_table() {
+    let call = "system_source rust 1 n t native drop";
+    assert_eq!(COMPILER.matches(call).count(), 1);
+    for (replacement, error) in [
+        ("system_source rust 1 buf buf native drop", "native template missing for fuel"),
+        ("system_source rust 1 t n native drop", "native names and rules do not align"),
+        ("0 drop", "runtime must pass exactly one method vocabulary to native"),
+    ] {
+        let changed = COMPILER.replacen(call, replacement, 1);
+        assert_eq!(publication_rules(&changed), Err(error.into()), "{replacement}");
+    }
 }
 
 #[test]
 fn publication_native_rules_reject_miswired_words() {
     let words = publication_system_words();
+    // arithmetic runs first and shares both buffers with system_words.
+    let earlier = COMPILER.replacen("fn arithmetic n t | :",
+        "fn arithmetic n t | : n t `remove_stage` 0 0 `drop(())` binding drop", 1);
+    assert_eq!(publication_rules(&earlier).unwrap_err(), "native template differs for remove_stage");
     let same_path = words.lines().find(|line| line.contains("`same_path`")).unwrap();
     let duplicate = format!("{same_path}\n{same_path}");
+    let hidden = format!("  n t `remove_stage` 0 0 `drop(())` binding 0 plus drop\n{same_path}");
     let commented_out = format!("# {same_path}");
     for (word, original, replacement) in [
         ("same_path", same_path, duplicate.as_str()),
+        ("remove_stage", same_path, hidden.as_str()),
         ("same_path", "self.stage==self.dest", "self.stage!=self.dest"),
         ("write_file", "self.stage.join(&self.name)", "self.dest.join(&self.name)"),
         ("rename_failed", "self.dest.as_os_str()", "self.stage.as_os_str()"),
@@ -3965,12 +4049,12 @@ fn publication_native_rules_reject_miswired_words() {
     ] {
         assert_eq!(words.matches(original).count(), 1, "{word}: {original}");
         let changed = words.replacen(original, replacement, 1);
-        let error = source::native_rules(changed.as_bytes(), PUBLICATION_NATIVE_WORDS).unwrap_err();
+        let error = publication_rules(&COMPILER.replacen(words, &changed, 1)).unwrap_err();
         assert!(error.ends_with(&format!("native template differs for {word}")), "{error}");
     }
     let changed = words.replacen(same_path, &commented_out, 1);
     assert_eq!(
-        source::native_rules(changed.as_bytes(), PUBLICATION_NATIVE_WORDS).unwrap_err(),
+        publication_rules(&COMPILER.replacen(words, &changed, 1)).unwrap_err(),
         "native template missing for same_path",
     );
 }
@@ -4117,7 +4201,7 @@ fn ordinary_front_index_resolves_the_catalogue_and_rejects_collisions() {
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
-    assert_eq!(run.files["program.rs"], expected.as_bytes());
+    assert_eq!(run.files.rust.as_deref().unwrap(), expected.as_bytes());
     let error = replay_front(COMPILER, "plus 0 0 0\n# skip\nplvs 0 0 0", COMPILER_FUEL as usize)
         .unwrap_err();
     assert!(error.ends_with("unknown operation on line 3"), "{error}");
@@ -4176,7 +4260,7 @@ fn replay_number(compiler: &str, input: &[u8], start: usize, base: u64)
     let result = super::replay::replay(&meter.functions, source.as_bytes(), COMPILER_FUEL as usize)?;
     let number = &meter.functions[meter.indices["number"]];
     let loop_pos = number.code.iter().find(|i| matches!(i.kind, Kind::Loop)).unwrap().pos;
-    let value = std::str::from_utf8(&result.files["program.rs"]).unwrap().parse().unwrap();
+    let value = std::str::from_utf8(result.files.rust.as_deref().unwrap()).unwrap().parse().unwrap();
     Ok((value, result.stats.loop_visits[&loop_pos]))
 }
 

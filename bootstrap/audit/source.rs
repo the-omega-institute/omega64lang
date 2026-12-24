@@ -1,10 +1,11 @@
 use omega64lang_core::audit_rules::{identifier_byte, space, stack_after, stack_matches};
-use omega64lang_core::control::{append_local, close_reach, local_effect, BlockKind, Local, Reach};
+use omega64lang_core::control::{local_effect, Local};
 use std::collections::BTreeMap;
 
 pub const SOURCE_LIMIT: usize = 524_288;
 pub const CALL_LIMIT: usize = 128;
-pub const USER_FUNCTIONS: &str = "// o64 user functions\n";
+#[cfg(test)]
+pub use omega64lang_core::procedure_render::render;
 pub use omega64lang_core::procedure::{Function, Instruction, Kind, VALUE_LIMIT};
 pub const REQUIRE_ROW: usize = PRIMITIVES.len();
 pub const SHOW_ROW: usize = REQUIRE_ROW + 1;
@@ -365,110 +366,6 @@ fn body(
         }
         code.push(Instruction { pos, depth, kind });
         depth = next_depth;
-    }
-}
-
-// verus-boundary 45c4374953d3d01d5821c3e9206421d1443e52254e6fd62d83456f36729a0989 按 v2 编码完整节点表。根据结构化控制帧和已证闭块规则生成可达的用户 Rust，保留字面量载荷与参数顺序。
-pub fn render(program: &[Function], bytes: &[u8], limit: usize) -> Result<(Vec<u8>, Vec<u8>)> {
-    use std::io::Write as _;
-
-    let mut rust = USER_FUNCTIONS.as_bytes().to_vec();
-    let mut nodes = Vec::new();
-    for (id, function) in program.iter().enumerate() {
-        let Function {
-            pos,
-            args,
-            slots,
-            code,
-        } = function;
-        writeln!(nodes, "{pos} fn {id} {args} {slots}").unwrap();
-        writeln!(rust, "fn f{id}(h:&mut H){{\nlet mut r=[0u64;{slots}];").unwrap();
-        for slot in (0..*args).rev() {
-            writeln!(rust, "r[{slot}]=h.take();").unwrap();
-        }
-        let mut live = true;
-        let mut blocks = Vec::<Reach>::new();
-        for &Instruction { pos, kind, .. } in code {
-            write!(nodes, "{pos} ").unwrap();
-            match kind {
-                Kind::Local(op) => append_local(&mut rust, &mut nodes, op, live),
-                Kind::Call(callee) => {
-                    writeln!(nodes, "call {callee}").unwrap();
-                    if live {
-                        writeln!(rust, "f{callee}(h);").unwrap();
-                    }
-                }
-                Kind::Op(op) => {
-                    writeln!(nodes, "op {op}").unwrap();
-                    if live {
-                        writeln!(rust, "h.op({op});").unwrap();
-                    }
-                }
-                Kind::Text { start, end } => {
-                    writeln!(nodes, "text {}", end - start).unwrap();
-                    if live {
-                        rust.extend_from_slice(b"h.text(&[");
-                        for byte in &bytes[start..end] {
-                            write!(rust, "{byte},").unwrap();
-                        }
-                        rust.extend_from_slice(b"]);\n");
-                    }
-                }
-                Kind::If(_) | Kind::Loop => {
-                    let (kind, token, line) = if matches!(kind, Kind::Loop) {
-                        (BlockKind::Loop, "loop", "loop{h.tick();")
-                    } else {
-                        (BlockKind::If, "if", "if h.take()!=0{")
-                    };
-                    blocks.push(Reach { kind, entry: live, fallthrough: false });
-                    fixed(&mut nodes, &mut rust, live, token, line);
-                }
-                Kind::Else(_) => {
-                    let block = blocks.last_mut().ok_or_else(|| at(pos, "missing if frame"))?;
-                    block.kind = BlockKind::Else;
-                    block.fallthrough = live;
-                    live = block.entry;
-                    fixed(&mut nodes, &mut rust, live, "else", "}else{");
-                }
-                Kind::End(_) => {
-                    let block = blocks.pop().ok_or_else(|| at(pos, "missing control frame"))?;
-                    fixed(&mut nodes, &mut rust, block.entry, "end", "}");
-                    live = close_reach(block, live);
-                }
-                Kind::Break(_) => {
-                    if live {
-                        let inner = blocks.iter_mut().rev().find(|block| block.kind == BlockKind::Loop)
-                            .ok_or_else(|| at(pos, "missing loop frame"))?;
-                        inner.fallthrough = true;
-                    }
-                    fixed(&mut nodes, &mut rust, live, "break", "break;");
-                    live = false;
-                }
-                Kind::Return => {
-                    fixed(&mut nodes, &mut rust, live, "return", "return;");
-                    live = false;
-                }
-                Kind::Finish => fixed(&mut nodes, &mut rust, true, ";", "}"),
-            }
-            if rust.len() > limit || nodes.len() > limit {
-                return Err("canonical output exceeds artifact size limit".into());
-            }
-        }
-    }
-    writeln!(rust, "fn main(){{run(f{});}}", program.len() - 1).unwrap();
-    if rust.len() > limit {
-        return Err("canonical Rust exceeds artifact size limit".into());
-    }
-    Ok((rust, nodes))
-}
-
-// verus-boundary 2fb6b7cff1881c414b9ad1bef41f9429c24511286830dc48ccd05912f7657b91 将固定指令总是写入节点表，按可达标记写入 Rust 文本。
-fn fixed(nodes: &mut Vec<u8>, rust: &mut Vec<u8>, live: bool, node: &str, line: &str) {
-    nodes.extend_from_slice(node.as_bytes());
-    nodes.push(b'\n');
-    if live {
-        rust.extend_from_slice(line.as_bytes());
-        rust.push(b'\n');
     }
 }
 

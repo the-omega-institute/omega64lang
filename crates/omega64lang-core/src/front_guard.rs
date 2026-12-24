@@ -1,7 +1,8 @@
 //! Bind the decoded operand-resolution path in parse_row to the graph
 //! specification and check its read-only scalar helpers symbolically.
 use crate::audit_rules::word_binary;
-use crate::control::{Local, ReplayWord};
+use crate::business_bounds::GENESIS_BYTES;
+use crate::control::{Local, ReplayProgress, ReplayWord};
 use crate::procedure::{Function, Kind, VALUE_LIMIT};
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
@@ -4089,8 +4090,8 @@ impl Writers {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-use crate::control::{frame_prefix, ReplayProgress};
-use crate::procedure::{ReplayState, point, arrived, dispatch_step, step_result, buffer_kind};
+use crate::control::frame_prefix;
+use crate::procedure::{ReplayFiles, ReplayState, point, arrived, dispatch_step, step_result, buffer_kind};
 
 /// The host saves the caller's locals and PC. Its stack here is a ghost
 /// snapshot from before argument transfer, not a second physical stack.
@@ -4104,6 +4105,7 @@ pub struct RowPoint {
     pub active: RowFrame,
     pub callers: Seq<RowFrame>,
     pub heaps: Seq<ReplayHeap>,
+    pub files: ReplayFiles,
 }
 
 impl RowFrame {
@@ -4697,16 +4699,7 @@ impl RowTrace {
         first: ReplayHeap, bytes: Seq<u8>, after: &ReplayHeap, stack: Seq<ReplayWord>,
         left: usize, failure: Option<crate::procedure::DataFault<crate::procedure::BufferFault>>)
         requires self.observed(fs, w, t, first, bytes), after.valid(),
-            ({
-                let end = self.points.last();
-                let a = end.active;
-                match failure {
-                    None => *after == end.heaps.last(),
-                    Some(e) => buffer_kind(a.kind(fs)) && buffer_transition(a.kind(fs), bytes,
-                        &end.heaps.last(), after, a.vm.frame.base, a.vm.stack, stack,
-                        a.vm.fuel, left, Err(e)),
-                }
-            }),
+            self.points.last().stop_heap(fs, bytes, after, stack, left, failure),
         ensures retains(&first, after, t, first.words().len()),
             self.ready.len() <= self.edge_limit(fs),
     {
@@ -4724,6 +4717,2652 @@ impl RowTrace {
         }
     }
 }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+use crate::scalar_closure::ReplaySegment;
+use crate::scalar_closure::expansion::{self, Expansion};
+use crate::procedure::DataFault;
+use crate::control::Fault;
+
+/// Each new arithmetic word comes from the last emitted row. A valid
+/// test and an invalid explicit row instead return untagged literals.
+pub open spec fn recorded_value(kind: Kind, pre: Seq<ReplayWord>, word: ReplayWord,
+    seg: &ReplaySegment) -> bool {
+    let n = pre.len();
+    match kind {
+        Kind::Op(i) if i <= 11 => {
+            &&& n >= 2 && seg.nodes().len() > 0
+            &&& crate::audit_rules::word_result(i, pre[n-2].value, pre[n-1].value, word.value)
+            &&& word == expansion::tagged(seg.number(), seg.nodes().len()-1, word.value)
+        },
+        Kind::Op(25 | 26) => {
+            let op = pre[n-4].value;
+            let x = pre[n-3].value;
+            let y = pre[n-2].value;
+            let z = pre[n-1].value;
+            &&& n >= 4
+            &&& if !crate::business_graph::row_domain(op, x, y, z) {
+                word == ReplayWord { value: 0, origin: None }
+            } else if kind == Kind::Op(26) {
+                word == ReplayWord { value: 1, origin: None }
+            } else {
+                &&& seg.nodes().len() > 0
+                &&& crate::business_graph::replay_accepts(op, x, y, z, word.value)
+                &&& word == expansion::tagged(seg.number(), seg.nodes().len()-1, word.value)
+            }
+        },
+        _ => false,
+    }
+}
+
+/// The successful status uses the same before/after segments, stack and
+/// fuel as the interpreter. No arithmetic answer or stack shape is supplied.
+pub open spec fn record_result(k: Kind, a: ReplayState, b: ReplayState,
+    s: &ReplaySegment, t: &ReplaySegment) -> bool {
+    match k {
+        Kind::Op(i) if i <= 11 =>
+            exists |out: crate::procedure::NumericStatus|
+                #[trigger] crate::procedure::numeric_instruction(i, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok(),
+        Kind::Op(25 | 26) =>
+            exists |out: crate::procedure::RawStatus|
+                #[trigger] crate::procedure::raw_instruction(k, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok(),
+        _ => false,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn record_output(k: Kind, a: ReplayState, b: ReplayState, s: &ReplaySegment, t: &ReplaySegment)
+    requires s.shaped(), t.shaped(), record_result(k, a, b, s, t),
+    ensures
+        crate::procedure::data_effect(k, PRIMITIVES@, a.frame.base, a.stack, a.fuel, b.stack, b.fuel),
+        crate::procedure::result_stack(k, a.stack, b.stack),
+        recorded_value(k, a.stack, b.stack.last(), t),
+{
+    let n = a.stack.len();
+    match k {
+        Kind::Op(i) if i <= 11 => {
+            crate::audit_rules::numeric_row(i);
+            let out = choose |out: crate::procedure::NumericStatus|
+                #[trigger] crate::procedure::numeric_instruction(i, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok();
+            assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel));
+            let r = choose |r: expansion::Receipt| #[trigger] crate::procedure::numeric_completion(
+                i, s, t, a.stack, b.stack, a.fuel, b.fuel, r, out);
+            let w = r.unwrap().1.unwrap().0;
+            assert(b.stack == a.stack.take(n-2).push(w));
+            assert(b.stack.last() == w);
+            let e = crate::procedure::operands(i, a.stack);
+            assert(expansion::answer(e, w.value));
+            let start = choose |start: ReplaySegment|
+                #[trigger] expansion::ready(s, &start, expansion::cost(e), Ok(r.unwrap().0))
+                && start.shaped() && expansion::emitted(&start, t, e, r.unwrap().1.unwrap());
+            assert(t.nodes().len() >= 1);
+        },
+        Kind::Op(25 | 26) => {
+            crate::audit_rules::raw_rows();
+            let out = choose |out: crate::procedure::RawStatus|
+                #[trigger] crate::procedure::raw_instruction(k, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok();
+            assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel));
+            let r = choose |r| #[trigger] crate::procedure::raw_completion(
+                k, s, t, a.stack, b.stack, a.fuel, b.fuel, r, out);
+            let w = r.unwrap().0;
+            assert(b.stack == a.stack.take(n-4).push(w));
+            assert(b.stack.last() == w);
+            let op = a.stack[n-4].value;
+            let x = a.stack[n-3].value;
+            let y = a.stack[n-2].value;
+            let z = a.stack[n-1].value;
+            if crate::business_graph::row_domain(op, x, y, z) {
+                assert(r.unwrap().1 is Recorded);
+                assert(t.nodes().len() > 0);
+                if k == Kind::Op(25) {
+                    assert(w.value == t.goals().last().out);
+                    assert(crate::business_graph::replay_accepts(op, x, y, z, w.value));
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+impl RowFrame {
+    // Count argument transfer on entry. A child return and the restored
+    // caller's dispatch run on the same stack and do not pay it again.
+    pub open spec fn vm_ticks(self, fs: Seq<Function>) -> nat {
+        let k = self.kind(fs);
+        match k {
+            Kind::Call(id) => fs[id as int].args as nat,
+            Kind::Loop | Kind::If(_) => 1,
+            _ => match crate::procedure::data_cost(k, PRIMITIVES@) {
+                Some(cost) => cost.2,
+                None => 0,
+            },
+        }
+    }
+}
+
+impl RowPoint {
+    // Dispatch of a data instruction advances only the PC. Control
+    // instructions instead dispatch directly on the input state.
+    pub open spec fn dispatch_input(self, fs: Seq<Function>, next: RowPoint) -> ReplayState {
+        let a = self.active;
+        match a.kind(fs) {
+            Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) =>
+                ReplayState { frame: a.vm.frame, ..next.active.vm },
+            _ => a.vm,
+        }
+    }
+
+    pub open spec fn saved_file(self, next: RowPoint, file: crate::procedure::SavedFile) -> bool {
+        let a = self.active.vm;
+        let b = next.active.vm;
+        &&& self.heaps.len() > 0
+        &&& crate::procedure::save_transition(&self.heaps.last(), a.frame.base,
+            a.stack, a.fuel, crate::procedure::ARTIFACT_LIMIT, self.files.present(),
+            b.stack, b.fuel, Ok(file))
+        &&& next.files == self.files.insert(file)
+    }
+
+    // Common successful postconditions of the actual data instructions.
+    // Buffer operations also record a heap version.
+    pub open spec fn data_done(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint,
+        ready: ReplayState) -> bool {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        let pre = a.vm.stack;
+        let post = ready.stack;
+        &&& ready.frame == a.vm.frame
+        &&& crate::procedure::data_effect(k, PRIMITIVES@, a.vm.frame.base,
+            pre, a.vm.fuel, post, ready.fuel)
+        &&& if buffer_kind(k) {
+            let h = next.heaps.last();
+            &&& next.heaps == self.heaps.push(h) && h.valid()
+            &&& b.slots == a.slots
+            &&& buffer_transition(k, bytes, &self.heaps.last(), &h, a.vm.frame.base,
+                pre, post, a.vm.fuel, ready.fuel, Ok(()))
+        } else {
+            &&& next.heaps == self.heaps
+            &&& crate::procedure::result_stack(k, pre, post)
+            &&& match k {
+                Kind::Local(op) => post == crate::control::local_stack(op, pre, a.slots)
+                    && b.slots == crate::control::local_slots(op, pre, a.slots),
+                Kind::Op(i) if i <= 11 => b.slots == a.slots
+                    && crate::audit_rules::word_result(i, pre[pre.len()-2].value,
+                        pre.last().value, post.last().value),
+                Kind::Op(24) => b.slots == a.slots && self.heaps.len() > 0
+                    && crate::procedure::save_commit(&self.heaps.last(), a.vm.frame.base,
+                        pre, a.vm.fuel, crate::procedure::ARTIFACT_LIMIT, self.files,
+                        post, ready.fuel, next.files, Ok(())),
+                _ => b.slots == a.slots,
+            }
+        }
+    }
+
+    // The recursive host supplies adjacent snapshots, including its saved
+    // frames. No history, PCs or price table are added to the executable.
+    pub open spec fn vm_step(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint) -> bool {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        &&& k != Kind::Op(24) ==> self.files == next.files
+        &&& match k {
+            Kind::Call(_) => self.call(fs, next),
+            Kind::Return | Kind::Finish => self.resume(fs, next),
+            // Interpreter::step returns the fault from fail_step before dispatch.
+            Kind::Op(23) => false,
+            _ => {
+                &&& self.callers == next.callers && a.id == b.id
+                &&& match k {
+                    Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } =>
+                        exists |r: ReplayState| #[trigger] self.data_done(fs, bytes, next, r)
+                            && step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved)),
+                    _ => next.heaps == self.heaps && b.slots == a.slots
+                        && step_result::<()>(fs, a.id as int, a.vm, b.vm, Ok(ReplayProgress::Moved)),
+                }
+            },
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn vm_edge(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint, start: RowFrame)
+        requires valid_program(fs, PRIMITIVES@),
+            forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX,
+            self.active.linked(fs, self.callers, start), self.vm_step(fs, bytes, next),
+        ensures self.call(fs, next) || self.resume(fs, next)
+                || self.moved(fs, bytes, next, self.dispatch_input(fs, next)),
+            next.active.vm.fuel + self.active.vm_ticks(fs) == self.active.vm.fuel,
+    {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        let ready = self.dispatch_input(fs, next);
+        match k {
+            Kind::Call(id) => { assert(id == b.id); },
+            Kind::Return | Kind::Finish => {
+                let p = self.callers.last();
+                assert(p.kind(fs) == Kind::Call(a.id));
+                assert(b.vm.fuel == a.vm.fuel);
+            },
+            _ => {
+                match k {
+                    Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } => {
+                        let r = choose |r: ReplayState| #[trigger] self.data_done(fs, bytes, next, r)
+                            && step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved));
+                        crate::procedure::data_transition::<()>(fs, PRIMITIVES@, a.id as int,
+                            a.vm, r, b.vm, Ok(ReplayProgress::Moved));
+                        assert(r == ready);
+                    },
+                    Kind::If(_) | Kind::Loop => {
+                        dispatch_step::<()>(fs, PRIMITIVES@, a.id as int, a.vm, a.vm, b.vm,
+                            Ok(ReplayProgress::Moved));
+                    },
+                    _ => {},
+                }
+                assert(crate::procedure::prepared(fs, PRIMITIVES@, a.id as int, a.vm, ready));
+                assert(self.moved(fs, bytes, next, ready));
+            },
+        }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl RowFrame {
+    pub open spec fn recorded_control(self, fs: Seq<Function>, b: ReplayState,
+        s: &ReplaySegment, t: &ReplaySegment, out: crate::procedure::DispatchStatus) -> bool {
+        let a = self.vm;
+        crate::procedure::recorded_dispatch(a.stack, a.frame,
+            fs[self.id as int].code@.len() as usize, a.fuel, self.kind(fs),
+            b.stack, b.frame, b.fuel, s, t, out)
+    }
+
+    proof fn branch_receipt(self, fs: Seq<Function>, b: ReplayState,
+        s: &ReplaySegment, t: &ReplaySegment) -> (r: expansion::Receipt)
+        requires self.kind(fs) is If,
+            exists |out: crate::procedure::DispatchStatus|
+                #[trigger] self.recorded_control(fs, b, s, t, out)
+                && out.0 == Ok(ReplayProgress::Moved),
+        ensures step_result::<()>(fs, self.id as int, self.vm, b, Ok(ReplayProgress::Moved)),
+            expansion::transition(s, t, Expansion::Condition(self.vm.stack.last()), r),
+            r.is_ok(), r.unwrap().1.is_some(),
+    {
+        let out = choose |out: crate::procedure::DispatchStatus|
+            #[trigger] self.recorded_control(fs, b, s, t, out)
+            && out.0 == Ok(ReplayProgress::Moved);
+        assert(self.vm.fuel > 0 && self.vm.frame.base < self.vm.stack.len());
+        assert(out.1.is_some());
+        Ok((out.1.unwrap().0, Some(out.1.unwrap().1)))
+    }
+}
+
+impl RowPoint {
+    /// For a recording instruction take the interpreter's own successful
+    /// operation result and its dispatch. Calls and returns transfer control
+    /// without writing rows. In particular a child shares its parent's segment.
+    pub open spec fn record_step(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint,
+        s: &ReplaySegment, t: &ReplaySegment) -> bool {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        match k {
+            Kind::Op(0..=11 | 25 | 26) => {
+                let r = self.dispatch_input(fs, next);
+                &&& self.callers == next.callers && a.id == b.id
+                &&& self.heaps == next.heaps && a.slots == b.slots
+                &&& self.files == next.files
+                &&& record_result(k, a.vm, r, s, t)
+                &&& step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved))
+            },
+            // Only the production bootstrap replay fixes the mode to 3.
+            // The ordinary compiler uses a separate host observation.
+            Kind::Local(_) | Kind::Op(22 | 27) => {
+                let r = self.dispatch_input(fs, next);
+                &&& *s == *t && self.callers == next.callers && a.id == b.id
+                &&& self.heaps == next.heaps && self.files == next.files
+                &&& crate::procedure::intrinsic_result(k, crate::procedure::REPLAY_MODE,
+                    a.vm.frame.base, a.vm.stack, a.slots, a.vm.fuel, r.stack, b.slots, r.fuel, Ok(()))
+                &&& step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved))
+            },
+            Kind::If(_) => {
+                &&& self.callers == next.callers && a.id == b.id
+                &&& self.heaps == next.heaps && a.slots == b.slots
+                &&& self.files == next.files
+                &&& exists |out: crate::procedure::DispatchStatus|
+                    #[trigger] a.recorded_control(fs, b.vm, s, t, out)
+                    && out.0 == Ok(ReplayProgress::Moved)
+            },
+            _ => *s == *t && self.vm_step(fs, bytes, next),
+        }
+    }
+
+    /// The returned value is tied to the new segment. For a branch, the
+    /// value emitted for the popped word agrees with the actual successor.
+    pub open spec fn record_answer(self, fs: Seq<Function>, next: RowPoint,
+        s: &ReplaySegment, t: &ReplaySegment) -> bool {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        match k {
+            Kind::Op(0..=11 | 25 | 26) => recorded_value(k, a.vm.stack, b.vm.stack.last(), t),
+            Kind::Op(27) => *s == *t && b.vm.fuel + 2 == a.vm.fuel
+                && b.vm.stack == a.vm.stack.push(ReplayWord { value: 3, origin: None }),
+            Kind::Op(22) => *s == *t && b.vm.fuel + 2 == a.vm.fuel
+                && a.vm.frame.base < a.vm.stack.len() && b.vm.stack == a.vm.stack.drop_last(),
+            Kind::If(dst) => {
+                let taken = a.vm.stack.last().value != 0;
+                &&& a.vm.stack.len() > a.vm.frame.base
+                &&& b.vm.stack == a.vm.stack.drop_last()
+                &&& b.vm.frame.pc as int == if taken { a.vm.frame.pc + 1 } else { dst as int }
+                &&& t.goals().len() > 0
+                &&& t.goals().last().out == if taken { 1u64 } else { 0u64 }
+            },
+            _ => *s == *t,
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn record_move(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint,
+        s: &ReplaySegment, t: &ReplaySegment)
+        requires s.shaped(), t.shaped(), self.record_step(fs, bytes, next, s, t),
+        ensures self.vm_step(fs, bytes, next), self.record_answer(fs, next, s, t),
+    {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        match k {
+            Kind::Op(0..=11 | 25 | 26) => {
+                let r = self.dispatch_input(fs, next);
+                record_output(k, a.vm, r, s, t);
+                assert(self.data_done(fs, bytes, next, r));
+            },
+            Kind::Local(_) | Kind::Op(22 | 27) => {
+                crate::audit_rules::mode_row();
+                crate::audit_rules::drop_row();
+                let r = self.dispatch_input(fs, next);
+                assert(ext_equal(a.vm.stack.take(a.vm.stack.len() as int), a.vm.stack));
+                if k == Kind::Op(22) {
+                    assert(a.vm.frame.base < a.vm.stack.len());
+                    assert(ext_equal(a.vm.stack.take(a.vm.stack.len()-1), a.vm.stack.drop_last()));
+                    assert(b.vm.stack == a.vm.stack.drop_last());
+                } else if k == Kind::Op(27) {
+                    crate::procedure::replay_mode();
+                    assert(b.vm.stack == a.vm.stack.push(ReplayWord { value: 3, origin: None }));
+                }
+                assert(self.data_done(fs, bytes, next, r));
+            },
+            Kind::If(_) => {
+                let e = Expansion::Condition(a.vm.stack.last());
+                let r = a.branch_receipt(fs, b.vm, s, t);
+                let start = choose |start: ReplaySegment|
+                    #[trigger] expansion::ready(s, &start, expansion::cost(e), Ok(r.unwrap().0))
+                    && start.shaped() && expansion::emitted(&start, t, e, r.unwrap().1.unwrap());
+                assert(t.goals().last().out == r.unwrap().1.unwrap().0.value);
+                assert(step_result::<()>(fs, a.id as int, a.vm, b.vm, Ok(ReplayProgress::Moved)));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl RowPoint {
+    /// Construct the next boundary from the outputs of replay_operation and
+    /// dispatch. No new edge is available from a partial write or a bad PC.
+    #[verifier::spinoff_prover]
+    pub proof fn operation_edge(self, fs: Seq<Function>, bytes: Seq<u8>,
+        h: ReplayHeap, files: ReplayFiles, slots: Seq<ReplayWord>, stack: Seq<ReplayWord>,
+        fuel: usize, s: &ReplaySegment, mid: &ReplaySegment, t: &ReplaySegment,
+        op: crate::procedure::Operation, b: ReplayState, control: crate::procedure::DispatchStatus,
+    ) -> (next: RowPoint)
+        requires
+            self.heaps.len() > 0, s.shaped(), self.active.id < fs.len(),
+            self.active.vm.frame.pc < fs[self.active.id as int].code@.len() <= usize::MAX,
+            ({
+                let a = self.active.vm;
+                let k = self.active.kind(fs);
+                &&& matches!(k, Kind::Local(_) | Kind::Text { .. } | Kind::Op(_))
+                &&& crate::procedure::operation_result(k, crate::procedure::REPLAY_MODE, bytes,
+                    a.frame.base, &self.heaps.last(), &h, s, mid, self.files, files, a.stack,
+                    stack, self.active.slots, slots, a.fuel, fuel, op)
+                &&& op.completed()
+                &&& crate::procedure::recorded_dispatch(stack, a.frame,
+                    fs[self.active.id as int].code@.len() as usize, fuel, k,
+                    b.stack, b.frame, b.fuel, mid, t, control)
+                &&& control.0 == Ok(ReplayProgress::Moved)
+            }),
+        ensures next.active.vm == b, next.active.slots == slots, next.active.id == self.active.id,
+            next.callers == self.callers, next.files == files, next.heaps.len() > 0,
+            next.heaps.last() == h, t.shaped(),
+            self.record_step(fs, bytes, next, s, t),
+            self.vm_step(fs, bytes, next), self.record_answer(fs, next, s, t),
+    {
+        let a = self.active.vm;
+        let k = self.active.kind(fs);
+        let next = RowPoint {
+            active: RowFrame { id: self.active.id, vm: b, slots },
+            callers: self.callers, files,
+            heaps: if buffer_kind(k) { self.heaps.push(h) } else { self.heaps },
+        };
+        let ready = self.dispatch_input(fs, next);
+        assert(stack == b.stack && fuel == b.fuel && *mid == *t);
+        assert(step_result::<()>(fs, self.active.id as int, ready, b, Ok(ReplayProgress::Moved)));
+        match op {
+            crate::procedure::Operation::Numeric(r) => {
+                let i = match k { Kind::Op(i) => i, _ => 0usize };
+                assert(crate::procedure::numeric_instruction(i, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, r));
+                assert(record_result(k, a, ready, s, t));
+            },
+            crate::procedure::Operation::Raw(r) => {
+                assert(crate::procedure::raw_instruction(k, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, r));
+                assert(record_result(k, a, ready, s, t));
+            },
+            crate::procedure::Operation::Buffer(_) => {
+                assert(self.data_done(fs, bytes, next, ready));
+            },
+            crate::procedure::Operation::Save(_) => {
+                let file = choose |file: crate::procedure::SavedFile|
+                    #[trigger] crate::procedure::save_transition(&self.heaps.last(), a.frame.base,
+                        a.stack, a.fuel, crate::procedure::ARTIFACT_LIMIT, self.files.present(),
+                        stack, fuel, Ok(file)) && self.files.at(file.nodes).is_none()
+                        && files == self.files.insert(file);
+                assert(a.frame.base + 2 <= a.stack.len() && stack == a.stack.take(a.stack.len()-2));
+                crate::audit_rules::save_row();
+                assert(self.data_done(fs, bytes, next, ready));
+            },
+            crate::procedure::Operation::Intrinsic(_) => {
+                assert(matches!(k, Kind::Local(_) | Kind::Op(22 | 27)));
+            },
+            crate::procedure::Operation::Fail(_) => { assert(false); },
+        }
+        assert(self.record_step(fs, bytes, next, s, t));
+        self.record_move(fs, bytes, next, s, t);
+        next
+    }
+}
+
+/// Input to the projection is the host's sequence of instruction boundaries.
+/// The final attempted operation, and the root's return, are not edges.
+pub open spec fn vm_entry(fs: Seq<Function>, v: Seq<RowPoint>) -> bool {
+    let a = v[0].active;
+    &&& valid_program(fs, PRIMITIVES@)
+    &&& forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX
+    &&& v.len() > 0 && v[0].callers.len() == 0 && a.id < fs.len()
+    &&& a.vm.frame.pc == 0 && a.vm.frame.base == a.vm.stack.len()
+    &&& 1 <= a.vm.frame.depth <= 128
+}
+
+pub open spec fn vm_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>) -> bool {
+    &&& vm_entry(fs, v)
+    &&& forall |i:int| 0 <= i < v.len()-1 ==> #[trigger] v[i].vm_step(fs, bytes, v[i+1])
+}
+
+/// The content is a snapshot at save time, even if the data buffer is
+/// edited later, or the name and data handles refer to the same buffer.
+pub open spec fn file_source(fs: Seq<Function>, v: Seq<RowPoint>, i: int,
+    nodes: bool, contents: Seq<u8>) -> bool {
+    let p = v[i];
+    let a = p.active.vm;
+    let h = p.heaps.last();
+    let name = a.stack[a.stack.len()-2].value as int;
+    let data = a.stack.last().value as int;
+    &&& 0 <= i < v.len()-1 && p.active.kind(fs) == Kind::Op(24)
+    &&& p.files.at(nodes).is_none() && v[i+1].files.at(nodes) == Some(contents)
+    &&& a.frame.base + 2 <= a.stack.len() && 0 < name < h.words().len()
+    &&& 0 < data < h.words().len() && contents.len() <= crate::procedure::ARTIFACT_LIMIT
+    &&& crate::procedure::byte_cells(h.words()[name]@)
+    &&& crate::procedure::byte_values(h.words()[name]@)
+        == if nodes { crate::procedure::NODES_NAME@ } else { crate::procedure::RUST_NAME@ }
+    &&& crate::procedure::byte_cells(h.words()[data]@)
+    &&& contents == crate::procedure::byte_values(h.words()[data]@)
+}
+
+impl RowPoint {
+    #[verifier::spinoff_prover]
+    proof fn accepted_save(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint)
+        requires self.vm_step(fs, bytes, next), self.active.kind(fs) == Kind::Op(24),
+        ensures exists |f: crate::procedure::SavedFile| #[trigger] self.saved_file(next, f),
+    {
+        let a = self.active;
+        let ready = choose |r: ReplayState| #[trigger] self.data_done(fs, bytes, next, r)
+            && step_result::<()>(fs, a.id as int, r, next.active.vm, Ok(ReplayProgress::Moved));
+        assert(self.data_done(fs, bytes, next, ready));
+        let f = choose |f: crate::procedure::SavedFile|
+            #[trigger] crate::procedure::save_transition(&self.heaps.last(), a.vm.frame.base,
+                a.vm.stack, a.vm.fuel, crate::procedure::ARTIFACT_LIMIT, self.files.present(),
+                ready.stack, ready.fuel, Ok(f)) && self.files.at(f.nodes).is_none()
+                && next.files == self.files.insert(f);
+        assert(self.saved_file(next, f));
+    }
+}
+
+pub open spec fn file_history(fs: Seq<Function>, v: Seq<RowPoint>, n: int, nodes: bool) -> bool {
+    let out = v[n].files.at(nodes);
+    &&& forall |i:int| 0 <= i < n && (#[trigger] v[i].files.at(nodes)).is_some()
+        ==> v[i].files.at(nodes) == out
+    &&& out.is_some() ==> exists |i:int| 0 <= i < n
+        && #[trigger] file_source(fs, v, i, nodes, out.unwrap())
+}
+
+#[verifier::spinoff_prover]
+proof fn history_save(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: int, nodes: bool)
+    requires vm_prefix(fs, bytes, v), v[0].files.at(nodes).is_none(), 0 <= n < v.len(),
+    ensures file_history(fs, v, n, nodes),
+    decreases n,
+{
+    if n == 0 { return; }
+    let i = n-1;
+    let p = v[i];
+    let q = v[n];
+    history_save(fs, bytes, v, i, nodes);
+    assert(v[i].vm_step(fs, bytes, v[i+1]));
+    if p.files.at(nodes) != q.files.at(nodes) {
+        p.accepted_save(fs, bytes, q);
+        let f = choose |f: crate::procedure::SavedFile| #[trigger] p.saved_file(q, f);
+        assert(f.nodes == nodes);
+        assert(p.files.at(nodes).is_none());
+        assert(file_source(fs, v, i, nodes, f.bytes@));
+        assert(file_source(fs, v, i, nodes, q.files.at(nodes).unwrap()));
+    } else if q.files.at(nodes).is_some() {
+        let j = choose |j:int| 0 <= j < i
+            && #[trigger] file_source(fs, v, j, nodes, p.files.at(nodes).unwrap());
+        assert(file_source(fs, v, j, nodes, q.files.at(nodes).unwrap()));
+    }
+    assert forall |k:int| 0 <= k < n && (#[trigger] v[k].files.at(nodes)).is_some()
+        implies v[k].files.at(nodes) == q.files.at(nodes) by {
+        if k < i { assert(v[k].files.at(nodes) == p.files.at(nodes)); }
+    }
+    if q.files.at(nodes).is_some() {
+        assert(exists |j:int| 0 <= j < n
+            && #[trigger] file_source(fs, v, j, nodes, q.files.at(nodes).unwrap()));
+    }
+}
+
+pub open spec fn vm_spent(fs: Seq<Function>, v: Seq<RowPoint>, n: nat) -> nat
+    recommends n < v.len(),
+    decreases n,
+{
+    if n == 0 { 0 }
+    else { vm_spent(fs, v, (n-1) as nat) + v[n-1].active.vm_ticks(fs) }
+}
+
+pub open spec fn vm_trace(fs: Seq<Function>, v: Seq<RowPoint>, n: nat) -> RowTrace
+    recommends n < v.len(),
+{
+    RowTrace {
+        points: v.take(n as int + 1),
+        ready: Seq::new(n, |i:int| v[i].dispatch_input(fs, v[i+1])),
+    }
+}
+
+#[verifier::spinoff_prover]
+pub proof fn vm_project(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: nat)
+    requires vm_prefix(fs, bytes, v), n < v.len(),
+    ensures ({
+        let r = vm_trace(fs, v, n);
+        let b = v[n as int].active.vm;
+        &&& r.from_entry(fs, bytes)
+        &&& n <= r.edge_limit(fs)
+        &&& b.frame.depth == v[0].active.vm.frame.depth + v[n as int].callers.len()
+        &&& b.frame.depth <= 128 && b.frame.base <= b.stack.len() <= b.frame.base + 128
+        &&& b.fuel + vm_spent(fs, v, n) == v[0].active.vm.fuel
+        &&& forall |i:int| 0 <= i < n ==> #[trigger] v[i].active.kind(fs) != Kind::Op(23)
+        &&& forall |i:int| 0 <= i < n && (#[trigger] v[i].active.kind(fs) == Kind::Op(3)
+                || v[i].active.kind(fs) == Kind::Op(4)) ==> v[i].active.vm.stack.last().value != 0
+    }),
+    decreases n,
+{
+    let r = vm_trace(fs, v, n);
+    if n > 0 {
+        let i = n-1;
+        let p = vm_trace(fs, v, i as nat);
+        vm_project(fs, bytes, v, i as nat);
+        p.nested_progress(fs, bytes, i as nat);
+        assert(v[i].vm_step(fs, bytes, v[n as int]));
+        v[i].vm_edge(fs, bytes, v[n as int], v[0].active);
+        let k = v[i].active.kind(fs);
+        if k == Kind::Op(3) || k == Kind::Op(4) {
+            assert(v[i].active.vm.stack.last().value != 0);
+        }
+        assert(v[i].active.kind(fs) != Kind::Op(23));
+        assert forall |j:int| 0 <= j < n implies #[trigger] r.edge(fs, bytes, j) by {
+            if j < i {
+                assert(p.edge(fs, bytes, j));
+                assert(p.ready[j] == r.ready[j]);
+                assert(p.points[j] == r.points[j] && p.points[j+1] == r.points[j+1]);
+            } else {
+                assert(r.ready[j] == v[i].dispatch_input(fs, v[n as int]));
+            }
+        }
+    }
+    assert(r.from_entry(fs, bytes));
+    r.bounded_execution(fs, bytes, n);
+}
+
+impl RowPoint {
+    /// A failed buffer instruction can modify the heap before failing to
+    /// push its result. Every other stop preserves the last committed heap.
+    pub open spec fn stop_heap(self, fs: Seq<Function>, bytes: Seq<u8>,
+        after: &ReplayHeap, stack: Seq<ReplayWord>, left: usize,
+        failure: Option<crate::procedure::DataFault<crate::procedure::BufferFault>>) -> bool {
+        let a = self.active;
+        match failure {
+            None => *after == self.heaps.last(),
+            Some(e) => buffer_kind(a.kind(fs)) && buffer_transition(a.kind(fs), bytes,
+                &self.heaps.last(), after, a.vm.frame.base, a.vm.stack, stack,
+                a.vm.fuel, left, Err(e)),
+        }
+    }
+}
+
+pub open spec fn record_edges(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>) -> bool {
+    &&& seg.len() == v.len()
+    &&& forall |i:int| 0 < i < seg.len() ==> #[trigger] seg[i].shaped()
+    &&& forall |i:int| 0 <= i < v.len()-1 ==>
+        #[trigger] v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1])
+}
+
+pub open spec fn record_run(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>) -> bool {
+    &&& vm_entry(fs, v) && record_edges(fs, bytes, v, seg)
+    &&& seg[0].shaped()
+}
+
+/// The outer host provides consecutive instruction boundaries and segment
+/// snapshots. An error supplies no successful record_step; the last segment
+/// here is therefore the one *before* any failing attempt.
+#[verifier::spinoff_prover]
+pub proof fn record_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>)
+    requires record_run(fs, bytes, v, seg),
+    ensures vm_prefix(fs, bytes, v),
+        forall |i:int| 0 <= i < v.len()-1 ==>
+            #[trigger] v[i].record_answer(fs, v[i+1], &seg[i], &seg[i+1]),
+        ({
+            let n = (v.len()-1) as nat;
+            let r = vm_trace(fs, v, n);
+            &&& r.from_entry(fs, bytes)
+            &&& n <= r.edge_limit(fs)
+            &&& v.last().active.vm.fuel + vm_spent(fs, v, n) == v[0].active.vm.fuel
+        }),
+{
+    assert forall |i:int| #![trigger v[i].vm_step(fs, bytes, v[i+1])]
+        #![trigger v[i].record_answer(fs, v[i+1], &seg[i], &seg[i+1])]
+        0 <= i < v.len()-1 implies v[i].vm_step(fs, bytes, v[i+1])
+            && v[i].record_answer(fs, v[i+1], &seg[i], &seg[i+1]) by {
+        assert(v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1]));
+        v[i].record_move(fs, bytes, v[i+1], &seg[i], &seg[i+1]);
+    }
+    vm_project(fs, bytes, v, (v.len()-1) as nat);
+}
+
+/// Keep the actual instruction result, including events that precede
+/// a failed output push. The caller maps the original fault to text.
+pub enum RecordFault {
+    Numeric(crate::procedure::NumericStatus),
+    Explicit(crate::procedure::RawStatus),
+    Condition(crate::procedure::DispatchStatus),
+}
+
+impl RecordFault {
+    pub open spec fn attempt(self, fs: Seq<Function>, p: RowFrame, s: &ReplaySegment,
+        t: &ReplaySegment, b: ReplayState) -> bool {
+        let a = p.vm;
+        let k = p.kind(fs);
+        match self {
+            Self::Numeric(out) => match k {
+                Kind::Op(i) if i <= 11 => out.0.is_err() && b.frame == a.frame
+                    && crate::procedure::numeric_instruction(i, s, t, a.frame.base,
+                        a.stack, b.stack, a.fuel, b.fuel, out),
+                _ => false,
+            },
+            Self::Explicit(out) => matches!(k, Kind::Op(25 | 26))
+                && out.0.is_err() && b.frame == a.frame
+                && crate::procedure::raw_instruction(k, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out),
+            Self::Condition(out) => {
+                &&& k is If && out.0 != Ok(ReplayProgress::Moved)
+                &&& p.recorded_control(fs, b, s, t, out)
+            },
+        }
+    }
+
+    pub open spec fn spent(self, a: ReplayState) -> int {
+        let local = a.stack.len() - a.frame.base;
+        match self {
+            Self::Numeric(out) => crate::control::operand_ticks(local, 2, a.fuel, true)
+                + if out.0 == Err(DataFault::Output(Fault::Stack)) { 1int } else { 0int },
+            Self::Explicit(out) => crate::control::operand_ticks(local, 4, a.fuel, true)
+                + if out.0 == Err(DataFault::Output(Fault::Stack)) { 1int } else { 0int },
+            Self::Condition(_) => if a.fuel > 0 { 1int } else { 0int },
+        }
+    }
+
+    pub open spec fn popped(self, a: ReplayState) -> nat {
+        let local = a.stack.len() - a.frame.base;
+        match self {
+            Self::Numeric(_) => crate::control::paid_pops(local, 2, a.fuel, true),
+            Self::Explicit(_) => crate::control::paid_pops(local, 4, a.fuel, true),
+            Self::Condition(_) => if a.fuel > 0 { 1nat } else { 0nat },
+        }
+    }
+
+    /// A domain error can follow a seal. A failed push can follow a
+    /// complete write. Neither implies that execution reached the next PC.
+    pub open spec fn retained(self, k: Kind, a: ReplayState, s: &ReplaySegment, t: &ReplaySegment) -> bool {
+        match self {
+            Self::Numeric(out) => match out.1 {
+                None => *t == *s,
+                Some((seal, edges)) => match k {
+                    Kind::Op(i) => {
+                        let e = crate::procedure::operands(i, a.stack);
+                        if out.0 == Err(DataFault::Host(crate::procedure::NumericFault::Undefined(i))) {
+                            &&& edges == 0 && (i == 3 || i == 4) && a.stack.last().value == 0
+                            &&& expansion::ready(s, t, expansion::cost(e), Ok(seal))
+                        } else {
+                            &&& out.0 is Err && out.0.unwrap_err() is Output
+                            &&& t.nodes().len() > 0
+                            &&& expansion::answer(e, t.goals().last().out)
+                            &&& edges == expansion::edge_count(t.number(), e)
+                        }
+                    },
+                    _ => false,
+                },
+            },
+            Self::Explicit(out) => match out.1 {
+                None => *t == *s,
+                Some(crate::scalar_closure::RawEvent::Invalid) => *t == *s,
+                Some(crate::scalar_closure::RawEvent::Recorded { sealed, refs }) => {
+                    &&& out.0 is Err && out.0.unwrap_err() is Output
+                    &&& t.nodes().len() > 0 && t.nodes().last().refs == refs
+                    &&& if sealed.is_some() {
+                        t.number() == s.number() + 1 && t.nodes().len() == 1
+                    } else {
+                        t.number() == s.number() && t.nodes().len() == s.nodes().len() + 1
+                    }
+                },
+            },
+            Self::Condition(out) => *t == *s && out.1.is_none()
+                && (out.0.is_err() || out.0 == Ok(ReplayProgress::Fuel)),
+        }
+    }
+}
+
+/// Map the exact failed operation to the existing stop proofs. A buffer
+/// can have changed before an output fault. A failed save cannot publish.
+#[verifier::spinoff_prover]
+pub proof fn operation_stop(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>, h: ReplayHeap, files: ReplayFiles, slots: Seq<ReplayWord>,
+    after: ReplayState, t: &ReplaySegment, op: crate::procedure::Operation)
+    requires record_run(fs, bytes, v, seg), v.last().heaps.len() > 0,
+        !op.completed(), ({
+            let p = v.last();
+            let a = p.active.vm;
+            &&& after.frame == a.frame
+            &&& crate::procedure::operation_result(p.active.kind(fs), crate::procedure::REPLAY_MODE,
+                bytes, a.frame.base, &p.heaps.last(), &h, &seg.last(), t, p.files, files, a.stack,
+                after.stack, p.active.slots, slots, a.fuel, after.fuel, op)
+        }),
+    ensures vm_prefix(fs, bytes, v), files == v.last().files, slots == v.last().active.slots,
+        after.fuel + vm_spent(fs, v, (v.len()-1) as nat) <= v[0].active.vm.fuel,
+        v.last().stop_heap(fs, bytes, &h, after.stack, after.fuel, match op {
+            crate::procedure::Operation::Buffer(r) => Some(r.unwrap_err()),
+            _ => None,
+        }),
+        ({
+            let p = v.last().active;
+            match op {
+                crate::procedure::Operation::Numeric(r) =>
+                    RecordFault::Numeric(r).retained(p.kind(fs), p.vm, &seg.last(), t),
+                crate::procedure::Operation::Raw(r) =>
+                    RecordFault::Explicit(r).retained(p.kind(fs), p.vm, &seg.last(), t),
+                _ => *t == seg.last(),
+            }
+        }),
+{
+    match op {
+        crate::procedure::Operation::Numeric(r) => {
+            record_stop(fs, bytes, v, seg, RecordFault::Numeric(r), after, t);
+        },
+        crate::procedure::Operation::Raw(r) => {
+            record_stop(fs, bytes, v, seg, RecordFault::Explicit(r), after, t);
+        },
+        _ => { record_prefix(fs, bytes, v, seg); },
+    }
+}
+
+/// Use the same last instruction boundary and segment as record_prefix.
+/// Data faults return before dispatch, while a condition may already
+/// have been popped when its recorder reports an error.
+#[verifier::spinoff_prover]
+pub proof fn record_stop(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>, fault: RecordFault, after: ReplayState, t: &ReplaySegment)
+    requires record_run(fs, bytes, v, seg), t.shaped(),
+        fault.attempt(fs, v.last().active, &seg.last(), t, after),
+    ensures vm_prefix(fs, bytes, v), ({
+        let p = v.last().active;
+        let a = p.vm;
+        let n = (v.len()-1) as nat;
+        &&& p.id < fs.len() && after.frame == a.frame
+        &&& after.frame.pc < fs[p.id as int].code@.len()
+        &&& n <= vm_trace(fs, v, n).edge_limit(fs)
+        &&& 0 <= fault.spent(a) <= a.fuel
+        &&& after.fuel + fault.spent(a) + vm_spent(fs, v, n) == v[0].active.vm.fuel
+        &&& after.stack == a.stack.take(a.stack.len() - fault.popped(a))
+        &&& a.frame.base <= after.stack.len()
+        &&& fault.retained(p.kind(fs), a, &seg.last(), t)
+    }),
+{
+    record_prefix(fs, bytes, v, seg);
+    let n = (v.len()-1) as nat;
+    let trace = vm_trace(fs, v, n);
+    assert(ext_equal(trace.points, v));
+    trace.nested_progress(fs, bytes, n);
+    let p = v.last().active;
+    assert(p.linked(fs, v.last().callers, v[0].active));
+    let a = p.vm;
+    let k = p.kind(fs);
+    let s = &seg.last();
+    assert(seg.last().shaped());
+    match fault {
+        RecordFault::Numeric(out) => {
+            let i = match k { Kind::Op(i) => i, _ => 0usize };
+            assert(i <= 11);
+            crate::audit_rules::numeric_row(i);
+            if crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel) {
+                let r = choose |r: expansion::Receipt| #[trigger] crate::procedure::numeric_completion(
+                    i, s, t, a.stack, after.stack, a.fuel, after.fuel, r, out);
+                let e = crate::procedure::operands(i, a.stack);
+                if let Ok((seal, Some(w))) = r {
+                    let start = choose |start: ReplaySegment|
+                        #[trigger] expansion::ready(s, &start, expansion::cost(e), Ok(seal))
+                        && start.shaped() && expansion::emitted(&start, t, e, w);
+                    assert(t.goals().last().out == w.0.value);
+                }
+            }
+        },
+        RecordFault::Explicit(out) => {
+            crate::audit_rules::raw_rows();
+            if crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel) {
+                let r = choose |r| #[trigger] crate::procedure::raw_completion(
+                    k, s, t, a.stack, after.stack, a.fuel, after.fuel, r, out);
+                if let Err(f) = r {
+                    assert(s.sealed(t, Err(f)));
+                    match f {
+                        crate::scalar_closure::SealFault::Rejected(_, _) => {},
+                        crate::scalar_closure::SealFault::Ordinal => {},
+                    }
+                }
+            }
+        },
+        RecordFault::Condition(out) => {
+            dispatch_step(fs, PRIMITIVES@, p.id as int, a, a, after, out.0);
+            assert(ext_equal(a.stack.take(a.stack.len() as int), a.stack));
+        },
+    }
+}
+
+pub open spec fn segment_step(s: &ReplaySegment, t: &ReplaySegment) -> bool {
+    if t.number() == s.number() {
+        &&& s.nodes().len() <= t.nodes().len()
+        &&& ext_equal(t.nodes().take(s.nodes().len() as int), s.nodes())
+        &&& ext_equal(t.goals().take(s.goals().len() as int), s.goals())
+    } else {
+        &&& t.number() == s.number() + 1
+        &&& crate::scalar_closure::established_for(s.nodes(), s.goals(), s.scalar_only())
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn expansion_segments(s: &ReplaySegment, t: &ReplaySegment, e: Expansion,
+    r: expansion::Receipt)
+    requires expansion::transition(s, t, e, r), r.is_ok(), r.unwrap().1.is_some(),
+    ensures segment_step(s, t),
+{
+    let (seal, output) = r.unwrap();
+    let word = output.unwrap();
+    let size = expansion::cost(e);
+    let start = choose |start: ReplaySegment|
+        #[trigger] expansion::ready(s, &start, size, Ok(seal))
+        && start.shaped() && expansion::emitted(&start, t, e, word);
+    assert(expansion::extends(&start, t, size as int));
+    if s.nodes().len() + size <= crate::audit_rules::K5_ROWS {
+        assert(start == *s);
+        assert(s.nodes().len() == s.goals().len());
+    } else {
+        assert(seal.is_some());
+        assert(s.sealed(&start, Ok(seal.unwrap())));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn record_edge_segments(fs: Seq<Function>, bytes: Seq<u8>, point: RowPoint,
+    next: RowPoint, s: &ReplaySegment, t: &ReplaySegment)
+    requires point.record_step(fs, bytes, next, s, t),
+    ensures segment_step(s, t),
+{
+    let k = point.active.kind(fs);
+    let a = point.active.vm;
+    let b = point.dispatch_input(fs, next);
+    match k {
+        Kind::Op(i) if i <= 11 => {
+            let out = choose |out: crate::procedure::NumericStatus|
+                #[trigger] crate::procedure::numeric_instruction(i, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok();
+            assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel));
+            let r = choose |r: expansion::Receipt| #[trigger] crate::procedure::numeric_completion(
+                i, s, t, a.stack, b.stack, a.fuel, b.fuel, r, out);
+            assert(r.is_ok() && r.unwrap().1.is_some());
+            expansion_segments(s, t, crate::procedure::operands(i, a.stack), r);
+        },
+        Kind::Op(25 | 26) => {
+            let out = choose |out: crate::procedure::RawStatus|
+                #[trigger] crate::procedure::raw_instruction(k, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok();
+            assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel));
+            let r = choose |r| #[trigger] crate::procedure::raw_completion(
+                k, s, t, a.stack, b.stack, a.fuel, b.fuel, r, out);
+            assert(r.is_ok());
+            let n = a.stack.len() - 4;
+            let op = a.stack[n].value;
+            let x = a.stack[n+1];
+            let y = a.stack[n+2];
+            let z = a.stack[n+3];
+            if crate::business_graph::row_domain(op, x.value, y.value, z.value) {
+                assert(r.unwrap().1 is Recorded);
+                if s.nodes().len() != crate::audit_rules::K5_ROWS {
+                    assert(t.nodes() == s.nodes().push(t.nodes().last()));
+                    assert(t.goals() == s.goals().push(t.goals().last()));
+                    assert(ext_equal(t.nodes().take(s.nodes().len() as int), s.nodes()));
+                    assert(ext_equal(t.goals().take(s.goals().len() as int), s.goals()));
+                }
+            } else {
+                assert(*t == *s);
+                assert(ext_equal(t.nodes().take(s.nodes().len() as int), s.nodes()));
+                assert(ext_equal(t.goals().take(s.goals().len() as int), s.goals()));
+            }
+        },
+        Kind::If(_) => {
+            let e = Expansion::Condition(a.stack.last());
+            let r = point.active.branch_receipt(fs, next.active.vm, s, t);
+            expansion_segments(s, t, e, r);
+        },
+        _ => {
+            assert(*t == *s);
+            assert(ext_equal(t.nodes().take(s.nodes().len() as int), s.nodes()));
+            assert(ext_equal(t.goals().take(s.goals().len() as int), s.goals()));
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+pub proof fn record_segments(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>)
+    requires record_run(fs, bytes, v, seg),
+    ensures forall |i:int| 0 <= i < seg.len()-1 ==>
+        #[trigger] segment_step(&seg[i], &seg[i+1]),
+{
+    assert forall |i:int| 0 <= i < seg.len()-1
+        implies #[trigger] segment_step(&seg[i], &seg[i+1]) by {
+        record_edge_segments(fs, bytes, v[i], v[i+1], &seg[i], &seg[i+1]);
+    }
+}
+
+// A return reinstates the caller's saved slice, so the invariant has to
+// cover suspended frames as well as the current one.
+pub open spec fn declared_slots(fs: Seq<Function>, a: RowFrame) -> bool {
+    a.id < fs.len() && a.slots.len() == fs[a.id as int].slots
+}
+
+#[verifier::spinoff_prover]
+proof fn prefix_slots(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: nat)
+    requires vm_prefix(fs, bytes, v), n < v.len(), declared_slots(fs, v[0].active),
+    ensures declared_slots(fs, v[n as int].active),
+        forall |j: int| 0 <= j < v[n as int].callers.len() ==>
+            #[trigger] declared_slots(fs, v[n as int].callers[j]),
+    decreases n,
+{
+    if n == 0 { return; }
+    let i = n-1;
+    prefix_slots(fs, bytes, v, i as nat);
+    assert(v[i].vm_step(fs, bytes, v[i+1]));
+    let p = v[i];
+    let q = v[n as int];
+    let a = p.active;
+    let b = q.active;
+    match a.kind(fs) {
+        Kind::Call(_) => {
+            assert forall |j:int| 0 <= j < q.callers.len() implies
+                #[trigger] declared_slots(fs, q.callers[j]) by {
+                if j < p.callers.len() { assert(declared_slots(fs, p.callers[j])); }
+            }
+        },
+        Kind::Return | Kind::Finish => {
+            assert(declared_slots(fs, p.callers[p.callers.len()-1]));
+            assert forall |j:int| 0 <= j < q.callers.len() implies
+                #[trigger] declared_slots(fs, q.callers[j]) by {
+                assert(declared_slots(fs, p.callers[j]));
+            }
+        },
+        Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) => {
+            let r = choose |r: ReplayState| #[trigger] p.data_done(fs, bytes, q, r)
+                && step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved));
+            if let Kind::Local(Local::Set(i)) = a.kind(fs) {
+                vm_project(fs, bytes, v, (n-1) as nat);
+                let trace = vm_trace(fs, v, (n-1) as nat);
+                trace.nested_progress(fs, bytes, (n-1) as nat);
+                assert(a.linked(fs, p.callers, v[0].active));
+                assert(arrived(fs, PRIMITIVES@, a.id as int, point(a.vm)));
+                assert(i < a.slots.len());
+            }
+            assert(b.slots.len() == a.slots.len());
+        },
+        _ => {},
+    }
+}
+
+/// Identify the checked snapshot containing the entire prefix at i. Only
+/// the last snapshot may be an empty segment without a seal.
+pub open spec fn checked_at(seg: Seq<ReplaySegment>, i: int, j: int) -> bool {
+    &&& 0 <= i <= j < seg.len()
+    &&& seg[i].number() == seg[j].number()
+    &&& seg[i].nodes().len() <= seg[j].nodes().len()
+    &&& ext_equal(seg[j].nodes().take(seg[i].nodes().len() as int), seg[i].nodes())
+    &&& ext_equal(seg[j].goals().take(seg[i].goals().len() as int), seg[i].goals())
+    &&& j == seg.len()-1 || seg[j+1].number() == seg[j].number() + 1
+    &&& (j == seg.len()-1 && seg[j].nodes().len() == 0)
+        || crate::scalar_closure::established_for(seg[j].nodes(), seg[j].goals(), seg[j].scalar_only())
+}
+
+pub open spec fn checked_snapshot(seg: Seq<ReplaySegment>, i: int) -> bool {
+    exists |j:int| #[trigger] checked_at(seg, i, j)
+}
+
+#[verifier::spinoff_prover]
+proof fn checked_suffix(seg: Seq<ReplaySegment>, i: int)
+    requires 0 <= i < seg.len(),
+        forall |k:int| 0 <= k < seg.len() ==> #[trigger] seg[k].shaped(),
+        forall |k:int| 0 <= k < seg.len()-1 ==> #[trigger] segment_step(&seg[k], &seg[k+1]),
+        seg.last().nodes().len() == 0 || crate::scalar_closure::established_for(
+            seg.last().nodes(), seg.last().goals(), seg.last().scalar_only()),
+    ensures checked_snapshot(seg, i),
+    decreases seg.len()-i,
+{
+    let s = seg[i];
+    if i < seg.len()-1 {
+        assert(segment_step(&seg[i], &seg[i+1]));
+        if seg[i+1].number() == s.number() {
+            checked_suffix(seg, i+1);
+            let j = choose |j:int| #[trigger] checked_at(seg, i+1, j);
+            assert(s.shaped() && seg[i+1].shaped());
+            assert(ext_equal(seg[j].nodes().take(s.nodes().len() as int), s.nodes()));
+            assert(ext_equal(seg[j].goals().take(s.goals().len() as int), s.goals()));
+            assert(checked_at(seg, i, j));
+            return;
+        }
+    }
+    assert(ext_equal(s.nodes().take(s.nodes().len() as int), s.nodes()));
+    assert(ext_equal(s.goals().take(s.goals().len() as int), s.goals()));
+    assert(checked_at(seg, i, i));
+}
+
+impl crate::procedure::ReplayStart {
+    /// Project the actual root fields. The array is sliced as in Interpreter::function.
+    pub open spec fn first_point(&self, fs: Seq<Function>) -> RowPoint {
+        RowPoint {
+            active: RowFrame {
+                id: self.id,
+                slots: self.slots@.take(fs[self.id as int].slots as int),
+                vm: ReplayState { frame: self.frame, stack: self.stack@, fuel: self.fuel },
+            },
+            callers: Seq::empty(),
+            heaps: seq![self.heap],
+            files: self.files.view(),
+        }
+    }
+
+    /// The recursive host still supplies snapshots of its actual instruction
+    /// boundaries. At the root only the live prefix of the local array is visible.
+    pub open spec fn starts(&self, fs: Seq<Function>, v: Seq<RowPoint>,
+        seg: Seq<ReplaySegment>) -> bool {
+        &&& self.id < fs.len() && v.len() > 0 && seg.len() > 0
+        &&& seg[0] == self.segment
+        &&& v[0] == self.first_point(fs)
+    }
+
+    pub proof fn first_fetch(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize)
+        requires self.initial(fs, bytes, budget),
+        ensures ({
+            let p = self.first_point(fs);
+            let code = fs[self.id as int].code@;
+            &&& self.starts(fs, seq![p], seq![self.segment])
+            &&& record_run(fs, bytes, seq![p], seq![self.segment])
+            &&& declared_slots(fs, p.active)
+            &&& code.len() > 0 && code[0].depth == 0
+            &&& crate::procedure::fetched(code, self.frame, self.stack@.len() as int, Ok((code[0], 0)))
+        }),
+    {
+        assert(crate::procedure::valid_function(fs, PRIMITIVES@, self.id as int));
+    }
+
+    /// Consume the fetch contract at the next attempted instruction, even
+    /// when control stopped inside a child and no successor was recorded.
+    #[verifier::spinoff_prover]
+    pub proof fn active_fetch(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>,
+        result: Result<(crate::procedure::Instruction, usize), crate::procedure::FetchFault>)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg), ({
+                let p = v.last().active;
+                crate::procedure::fetched(fs[p.id as int].code@, p.vm.frame,
+                    p.vm.stack.len() as int, result)
+            }),
+        ensures ({
+            let p = v.last().active;
+            let a = p.vm;
+            let code = fs[p.id as int].code@;
+            let ins = code[a.frame.pc as int];
+            &&& declared_slots(fs, p)
+            &&& arrived(fs, PRIMITIVES@, p.id as int, point(a))
+            &&& a.frame.pc < code.len()
+            &&& result == Ok((ins, ins.depth))
+            &&& a.frame.base + ins.depth == a.stack.len() < 16384
+            &&& 3 + vm_spent(fs, v, (v.len()-1) as nat) + a.fuel == budget
+        }),
+    {
+        self.first_fetch(fs, bytes, budget);
+        self.root_prefix(fs, bytes, budget, v, seg);
+        let n = (v.len()-1) as nat;
+        prefix_slots(fs, bytes, v, n);
+        let r = vm_trace(fs, v, n);
+        vm_project(fs, bytes, v, n);
+        assert(ext_equal(r.points, v));
+        r.nested_progress(fs, bytes, n);
+        let p = v.last().active;
+        assert(p.linked(fs, v.last().callers, v[0].active));
+        assert(v.last().callers.len() <= 127);
+        assert(p.vm.frame.base <= 127*127);
+    }
+
+    /// A failed local instruction returns before dispatch. Its source
+    /// position comes from the fetched instruction, including in a child.
+    #[verifier::spinoff_prover]
+    pub proof fn local_fetch<E>(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>, ins: crate::procedure::Instruction,
+        height: usize, op: Local, stack: Seq<ReplayWord>, locals: Seq<ReplayWord>,
+        left: usize, out: Result<(), crate::procedure::DataFault<E>>)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg), ins.kind == Kind::Local(op), ({
+                let p = v.last().active;
+                let a = p.vm;
+                &&& crate::procedure::fetched(fs[p.id as int].code@, a.frame,
+                    a.stack.len() as int, Ok((ins, height)))
+                &&& crate::procedure::local_attempt(op, a.frame.base, a.stack, p.slots,
+                    a.fuel, stack, locals, left, out)
+            }),
+        ensures ({
+            let p = v.last().active;
+            let a = p.vm;
+            let cost = 3 + vm_spent(fs, v, (v.len()-1) as nat);
+            &&& p.id < fs.len() && a.frame.pc < fs[p.id as int].code@.len()
+            &&& ins == fs[p.id as int].code@[a.frame.pc as int]
+            &&& ins.depth == height && height + a.frame.base == a.stack.len()
+            &&& out.is_err() == (cost == budget)
+            &&& out.is_ok() ==> cost + 1 + left == budget
+            &&& out.is_err() ==> out == Err(crate::procedure::DataFault::Local(
+                crate::control::LocalFault::Fuel)) && left == 0 && stack == a.stack && locals == p.slots
+        }),
+    {
+        self.active_fetch(fs, bytes, budget, v, seg, Ok((ins, height)));
+        let p = v.last().active;
+        let a = p.vm;
+        assert(p.kind(fs) == Kind::Local(op));
+        assert(crate::control::local_slot_ok(op, p.slots.len()));
+        if op is Set { assert(a.frame.base < a.stack.len()); }
+    }
+
+    pub proof fn root_prefix(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg),
+        ensures record_run(fs, bytes, v, seg), vm_prefix(fs, bytes, v),
+            seg[0].number() == 0, seg[0].nodes().len() == 0,
+            v[0].files == (ReplayFiles { rust: None, nodes: None }),
+            forall |i:int| 0 <= i < v.len()-1 && #[trigger] v[i].active.kind(fs) == Kind::Op(27)
+                ==> v[i+1].active.vm.stack == v[i].active.vm.stack.push(
+                        ReplayWord { value: 3, origin: None })
+                    && v[i+1].active.vm.fuel + 2 == v[i].active.vm.fuel,
+            v[0].active.id + 1 == fs.len(), v[0].active.vm.frame.depth == 1,
+            v[0].heaps[0].words()[1]@ == Seq::new(bytes.len(), |i: int| bytes[i] as u64),
+            3 + vm_spent(fs, v, (v.len()-1) as nat) + v.last().active.vm.fuel == budget,
+            (v.len()-1) as nat <= vm_trace(fs, v, (v.len()-1) as nat).edge_limit(fs),
+    {
+        assert(vm_entry(fs, v));
+        record_prefix(fs, bytes, v, seg);
+        assert forall |i:int| 0 <= i < v.len()-1 && #[trigger] v[i].active.kind(fs) == Kind::Op(27)
+            implies v[i+1].active.vm.stack == v[i].active.vm.stack.push(
+                    ReplayWord { value: 3, origin: None })
+                && v[i+1].active.vm.fuel + 2 == v[i].active.vm.fuel by {
+            assert(v[i].record_answer(fs, v[i+1], &seg[i], &seg[i+1]));
+        }
+    }
+
+    /// The host supplies actual snapshots, the terminal dispatch and the
+    /// result of finish_replay. There is no extra tick for a root return.
+    #[verifier::spinoff_prover]
+    pub proof fn root_finish(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>, after: ReplayState, t: &ReplaySegment,
+        out: Result<Option<crate::scalar_closure::Seal>, crate::procedure::FinishFault>)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg), v.last().callers.len() == 0,
+            ({
+                let p = v.last().active;
+                p.id < fs.len() && p.vm.frame.pc < fs[p.id as int].code@.len()
+                    ==> step_result::<()>(fs, p.id as int, p.vm, after, Ok(ReplayProgress::Returned))
+            }),
+            crate::procedure::completed(after.stack, &seg.last(), t, out),
+        ensures ({
+            let p = v.last().active;
+            let s = seg.last();
+            &&& p.id == self.id && matches!(p.kind(fs), Kind::Return | Kind::Finish)
+            &&& after == p.vm && after.frame.depth == 1 && after.frame.base == 0
+            &&& after.stack.len() == 1
+            &&& file_history(fs, v, v.len()-1, false) && file_history(fs, v, v.len()-1, true)
+            &&& 3 + vm_spent(fs, v, (v.len()-1) as nat) + after.fuel == budget
+            &&& seg[0].number() == 0 && seg[0].nodes().len() == 0
+            &&& forall |i:int| 0 <= i < seg.len()-1 ==> #[trigger] segment_step(&seg[i], &seg[i+1])
+            &&& out.is_err() ==> *t == s
+            &&& after.stack[0].value != 0 ==> out == Err(
+                crate::procedure::FinishFault::Nonzero(after.stack[0].value))
+            &&& out.is_ok() <==> after.stack[0].value == 0 && (s.nodes().len() == 0
+                || (s.number() < usize::MAX && crate::scalar_closure::established_for(
+                    s.nodes(), s.goals(), s.scalar_only())))
+            &&& out.is_ok() ==> t.nodes().len() == 0 && t.goals().len() == 0
+            &&& out.is_ok() ==> forall |i:int| 0 <= i < seg.len() ==> #[trigger] checked_snapshot(seg, i)
+        }),
+    {
+        self.root_prefix(fs, bytes, budget, v, seg);
+        record_segments(fs, bytes, v, seg);
+        history_save(fs, bytes, v, v.len()-1, false);
+        history_save(fs, bytes, v, v.len()-1, true);
+        let n = (v.len()-1) as nat;
+        vm_project(fs, bytes, v, n);
+        let r = vm_trace(fs, v, n);
+        assert(ext_equal(r.points, v));
+        r.nested_progress(fs, bytes, n);
+        let p = v.last().active;
+        assert(p.linked(fs, v.last().callers, v[0].active));
+        assert(step_result::<()>(fs, p.id as int, p.vm, after, Ok(ReplayProgress::Returned)));
+        assert(matches!(p.kind(fs), Kind::Return | Kind::Finish));
+        dispatch_step::<()>(fs, PRIMITIVES@, p.id as int, p.vm, p.vm, after,
+            Ok(ReplayProgress::Returned));
+        assert forall |k:int| 0 <= k < seg.len() implies #[trigger] seg[k].shaped() by {}
+        let s = seg.last();
+        assert(s.shaped());
+        assert(after.stack.len() == 1 && after == p.vm);
+        assert(out.is_ok() <==> after.stack[0].value == 0 && (s.nodes().len() == 0
+            || (s.number() < usize::MAX && crate::scalar_closure::established_for(
+                s.nodes(), s.goals(), s.scalar_only())))) by {
+            if let Err(crate::procedure::FinishFault::Seal(e)) = out {
+                match e {
+                    crate::scalar_closure::SealFault::Ordinal => {},
+                    crate::scalar_closure::SealFault::Rejected(_, _) => {},
+                }
+            }
+        }
+        assert(out.is_err() ==> *t == s);
+        if out.is_ok() {
+            assert forall |i:int| 0 <= i < seg.len() implies #[trigger] checked_snapshot(seg, i) by {
+                checked_suffix(seg, i);
+            }
+        }
+    }
+
+    /// A failed real save has no successful dispatch with the same inputs.
+    /// Partial charges and pops are determined by the guarded argument order.
+    #[verifier::spinoff_prover]
+    pub proof fn rejected_save(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>, stack: Seq<ReplayWord>, left: usize,
+        files: ReplayFiles, fault: crate::procedure::DataFault<crate::procedure::SaveFault>)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg), v.last().active.kind(fs) == Kind::Op(24),
+            ({
+                let p = v.last();
+                let a = p.active.vm;
+                crate::procedure::save_commit(&p.heaps.last(), a.frame.base, a.stack, a.fuel,
+                    crate::procedure::ARTIFACT_LIMIT, p.files, stack, left, files, Err(fault))
+            }),
+        ensures files == v.last().files,
+            forall |next:RowPoint| !(#[trigger] v.last().vm_step(fs, bytes, next)),
+            ({
+                let p = v.last();
+                let a = p.active.vm;
+                let status = crate::procedure::argument_status::<crate::procedure::SaveFault>(
+                    24, 2, p.heaps.last().words().len() as usize, a.frame.base, a.stack, a.fuel);
+                &&& stack == a.stack.take(a.stack.len() - status.1)
+                &&& 3 + vm_spent(fs, v, (v.len()-1) as nat) + status.2 + left == budget
+            }),
+    {
+        self.root_prefix(fs, bytes, budget, v, seg);
+        let p = v.last();
+        vm_project(fs, bytes, v, (v.len()-1) as nat);
+        assert(p.active.vm.frame.base <= p.active.vm.stack.len());
+        assert forall |next:RowPoint| !(#[trigger] p.vm_step(fs, bytes, next)) by {
+            if p.vm_step(fs, bytes, next) {
+                p.accepted_save(fs, bytes, next);
+                let f = choose |f: crate::procedure::SavedFile| #[trigger] p.saved_file(next, f);
+                assert(false);
+            }
+        }
+    }
+
+    pub proof fn root_stop(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>, fault: RecordFault, after: ReplayState,
+        t: &ReplaySegment)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg), t.shaped(),
+            fault.attempt(fs, v.last().active, &seg.last(), t, after),
+        ensures ({
+            let p = v.last().active;
+            &&& seg[0].number() == 0 && seg[0].nodes().len() == 0
+            &&& p.id < fs.len() && after.frame == p.vm.frame
+            &&& after.frame.pc < fs[p.id as int].code@.len()
+            &&& 3 + vm_spent(fs, v, (v.len()-1) as nat) + fault.spent(p.vm) + after.fuel == budget
+            &&& after.stack == p.vm.stack.take(p.vm.stack.len() - fault.popped(p.vm))
+            &&& fault.retained(p.kind(fs), p.vm, &seg.last(), t)
+        }),
+    {
+        self.root_prefix(fs, bytes, budget, v, seg);
+        record_stop(fs, bytes, v, seg, fault, after, t);
+    }
+}
+
+/// A fail instruction has no heap argument and no successful successor.
+/// Compose its actual fault with the committed prefix, including a partial
+/// charge when only dispatch could be paid. No second pop on error.
+#[verifier::spinoff_prover]
+pub proof fn vm_failed(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    stack: Seq<ReplayWord>, left: usize, fault: crate::procedure::DataFault<ReplayWord>)
+    requires vm_prefix(fs, bytes, v),
+        v.last().active.kind(fs) == Kind::Op(23),
+        ({
+            let a = v.last().active.vm;
+            crate::procedure::fail_transition(a.frame.base, a.stack, a.fuel, stack, left, fault)
+        }),
+    ensures
+        forall |next: RowPoint| !(#[trigger] v.last().vm_step(fs, bytes, next)),
+        v.last().stop_heap(fs, bytes, &v.last().heaps.last(), stack, left, None),
+        ({
+            let n = (v.len()-1) as nat;
+            let a = v.last().active.vm;
+            let charged = if a.fuel < 2 { a.fuel as nat } else { 2nat };
+            &&& n <= vm_trace(fs, v, n).edge_limit(fs)
+            &&& left + charged + vm_spent(fs, v, n) == v[0].active.vm.fuel
+            &&& if a.fuel < 2 {
+                fault == crate::procedure::DataFault::Take(crate::control::Fault::Fuel)
+                    && stack == a.stack
+            } else if a.stack.len() == a.frame.base {
+                fault == crate::procedure::DataFault::Take(crate::control::Fault::Stack)
+                    && stack == a.stack
+            } else {
+                fault == crate::procedure::DataFault::Host(a.stack.last())
+                    && stack == a.stack.drop_last()
+            }
+        }),
+{
+    let n = (v.len()-1) as nat;
+    vm_project(fs, bytes, v, n);
+    let a = v.last().active.vm;
+    assert(a.frame.base <= a.stack.len());
+    if a.fuel < 2 || a.stack.len() == a.frame.base {
+        assert(ext_equal(a.stack.take(a.stack.len() as int), a.stack));
+    }
+}
+
+/// Compose the VM postconditions with the parse_row entry and stop.
+/// The charge ends *before* the last attempt: a rejected operation can
+/// have spent fuel even though there is no successor instruction.
+pub proof fn vm_stopped(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    w: Writers, t: u64, first: ReplayHeap, after: &ReplayHeap, stack: Seq<ReplayWord>,
+    left: usize, failure: Option<crate::procedure::DataFault<crate::procedure::BufferFault>>)
+    requires vm_prefix(fs, bytes, v),
+        w.message < w.layout < w.row < fs.len(),
+        w.checked(fs, w.row, fs[w.row as int].code@.len() as int),
+        first.valid(), t > 0, v[0].heaps == seq![first],
+        ({
+            let a = v[0].active;
+            &&& a.id == w.row && a.slots.len() == fs[w.row as int].slots
+            &&& a.slots[0].value == t && a.slots[1].value < t
+            &&& forall |i:int| 5 <= i < a.slots.len() ==> #[trigger] a.slots[i].value == 0
+        }),
+        after.valid(), v.last().stop_heap(fs, bytes, after, stack, left, failure),
+    ensures retains(&first, after, t, first.words().len()),
+        ({
+            let n = (v.len()-1) as nat;
+            let trace = vm_trace(fs, v, n);
+            &&& trace.observed(fs, w, t, first, bytes)
+            &&& n <= trace.edge_limit(fs)
+            &&& v.last().active.vm.fuel + vm_spent(fs, v, n) == v[0].active.vm.fuel
+        }),
+{
+    let n = (v.len()-1) as nat;
+    vm_project(fs, bytes, v, n);
+    let trace = vm_trace(fs, v, n);
+    assert(ext_equal(trace.points, v));
+    assert(trace.observed(fs, w, t, first, bytes));
+    trace.stopped(fs, w, t, first, bytes, after, stack, left, failure);
+}
+}
+
+use crate::procedure::{Operation, ReplayOutputs, DispatchStatus};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Append exactly one committed boundary. Failed attempts and root return
+/// keep the pre-existing path and are handled by their terminal contracts.
+proof fn append_record(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>, next: RowPoint, t: ReplaySegment)
+    requires record_run(fs, bytes, v, seg), t.shaped(),
+        v.last().record_step(fs, bytes, next, &seg.last(), &t),
+    ensures record_run(fs, bytes, v.push(next), seg.push(t)),
+{
+    let path = v.push(next);
+    let records = seg.push(t);
+    assert forall |i:int| 0 < i < records.len()
+        implies #[trigger] records[i].shaped() by {
+        if i < seg.len() { assert(seg[i].shaped()); }
+    }
+    assert forall |i:int| 0 <= i < path.len()-1 implies
+        #[trigger] path[i].record_step(fs, bytes, path[i+1], &records[i], &records[i+1]) by {
+        if i < v.len()-1 {
+            assert(v[i].record_step(fs, bytes, v[i+1], &seg[i], &seg[i+1]));
+        }
+    }
+}
+
+/// Physical state of a data step, with no history allocated by the VM.
+pub struct DataBoundary {
+    pub vm: ReplayState,
+    pub heap: ReplayHeap,
+    pub segment: ReplaySegment,
+    pub slots: Seq<ReplayWord>,
+    pub files: ReplayFiles,
+}
+
+impl DataBoundary {
+    pub open spec fn matches_point(self, p: RowPoint, s: ReplaySegment) -> bool {
+        &&& self.vm == p.active.vm && self.slots == p.active.slots
+        &&& p.heaps.len() > 0 && self.heap == p.heaps.last()
+        &&& self.files == p.files && self.segment == s
+    }
+
+    pub open spec fn starts_step(self, fs: Seq<Function>, bytes: Seq<u8>, kind: Kind,
+        len: usize, v: Seq<RowPoint>, seg: Seq<ReplaySegment>) -> bool {
+        let a = v.last().active;
+        &&& record_run(fs, bytes, v, seg)
+        &&& self.matches_point(v.last(), seg.last())
+        &&& a.id < fs.len() && self.vm.frame.pc < len == fs[a.id as int].code@.len()
+        &&& kind == a.kind(fs)
+    }
+
+    pub open spec fn applied(self, k: Kind, mode: u64, bytes: Seq<u8>,
+        b: DataBoundary, op: Operation) -> bool {
+        crate::procedure::operation_result(k, mode, bytes, self.vm.frame.base,
+            &self.heap, &b.heap, &self.segment, &b.segment, self.files, b.files,
+            self.vm.stack, b.vm.stack, self.slots, b.slots, self.vm.fuel, b.vm.fuel, op)
+    }
+
+    pub open spec fn control(self, k: Kind, len: usize, b: DataBoundary,
+        op: Operation, result: Option<DispatchStatus>) -> bool {
+        if op.completed() {
+            &&& result.is_some() && result.unwrap().1.is_none()
+            &&& crate::procedure::recorded_dispatch(b.vm.stack, self.vm.frame, len,
+                b.vm.fuel, k, b.vm.stack, b.vm.frame, b.vm.fuel, &b.segment, &b.segment,
+                result.unwrap())
+            &&& if self.vm.frame.pc + 1 < len {
+                result.unwrap().0 == Ok(ReplayProgress::Moved)
+                    && b.vm.frame.pc == self.vm.frame.pc + 1
+            } else {
+                result.unwrap().0 == Ok(ReplayProgress::InvalidTarget) && b.vm.frame == self.vm.frame
+            }
+        } else { result.is_none() && b.vm.frame == self.vm.frame }
+    }
+
+    /// Every prefix at this exact boundary can consume the result. The
+    /// prefix and all heap versions are proof-only values.
+    pub open spec fn continues(self, fs: Seq<Function>, bytes: Seq<u8>,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>, b: DataBoundary, op: Operation,
+        control: Option<DispatchStatus>) -> bool {
+        if !op.completed() {
+            &&& control.is_none() && self.vm.frame == b.vm.frame
+            &&& self.files == b.files && self.slots == b.slots
+            &&& vm_prefix(fs, bytes, v)
+            &&& v.last().stop_heap(fs, bytes, &b.heap, b.vm.stack, b.vm.fuel, match op {
+                Operation::Buffer(r) => Some(r.unwrap_err()),
+                _ => None,
+            })
+            &&& match op {
+                Operation::Numeric(r) => RecordFault::Numeric(r).retained(
+                    v.last().active.kind(fs), self.vm, &self.segment, &b.segment),
+                Operation::Raw(r) => RecordFault::Explicit(r).retained(
+                    v.last().active.kind(fs), self.vm, &self.segment, &b.segment),
+                _ => self.segment == b.segment,
+            }
+        } else if control.unwrap().0 == Ok(ReplayProgress::Moved) {
+            exists |next: RowPoint| #[trigger] b.matches_point(next, b.segment)
+                && record_run(fs, bytes, v.push(next), seg.push(b.segment))
+                && v.last().record_answer(fs, next, &self.segment, &b.segment)
+        } else {
+            control.unwrap().0 == Ok(ReplayProgress::InvalidTarget) && b.vm.frame == self.vm.frame
+        }
+    }
+
+    pub open spec fn extends_run(self, kind: Kind, len: usize, bytes: Seq<u8>,
+        b: DataBoundary, op: Operation, control: Option<DispatchStatus>) -> bool {
+        forall |fs: Seq<Function>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+            #[trigger] self.starts_step(fs, bytes, kind, len, v, seg) ==>
+                self.continues(fs, bytes, v, seg, b, op, control)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn commit(self, kind: Kind, len: usize, bytes: Seq<u8>,
+        b: DataBoundary, op: Operation, control: Option<DispatchStatus>)
+        requires matches!(kind, Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)),
+            self.segment.shaped(),
+            self.applied(kind, crate::procedure::REPLAY_MODE, bytes, b, op),
+            self.control(kind, len, b, op, control),
+        ensures self.extends_run(kind, len, bytes, b, op, control),
+    {
+        assert forall |fs: Seq<Function>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+            #[trigger] self.starts_step(fs, bytes, kind, len, v, seg)
+            implies self.continues(fs, bytes, v, seg, b, op, control) by {
+            if !op.completed() {
+                operation_stop(fs, bytes, v, seg, b.heap, b.files, b.slots, b.vm, &b.segment, op);
+            } else if control.unwrap().0 == Ok(ReplayProgress::Moved) {
+                let next = v.last().operation_edge(fs, bytes, b.heap, b.files, b.slots,
+                    b.vm.stack, b.vm.fuel, &self.segment, &b.segment, &b.segment,
+                    op, b.vm, control.unwrap());
+                assert(b.matches_point(next, b.segment));
+                append_record(fs, bytes, v, seg, next, b.segment);
+            }
+        }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn call_starts_run(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, seg: Seq<ReplaySegment>, caller: usize, callee: usize,
+    before: ReplayState) -> bool {
+    let a = v.last().active;
+    &&& record_run(fs, bytes, v, seg)
+    &&& a.id == caller && a.vm == before
+    &&& caller < fs.len() && before.frame.pc < fs[caller as int].code@.len()
+    &&& a.kind(fs) == Kind::Call(callee)
+}
+
+pub open spec fn call_entry_point(p: RowPoint, callee: usize, child: ReplayState,
+    slots: Seq<ReplayWord>) -> RowPoint {
+    RowPoint {
+        active: RowFrame { id: callee, vm: child, slots },
+        callers: p.callers.push(p.active),
+        ..p
+    }
+}
+
+pub open spec fn call_extends_run(fs: Seq<Function>, caller: usize, callee: usize,
+    before: ReplayState, child: ReplayState, slots: Seq<ReplayWord>) -> bool {
+    forall |bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+        #[trigger] call_starts_run(fs, bytes, v, seg, caller, callee, before) ==> {
+            let next = call_entry_point(v.last(), callee, child, slots);
+            &&& v.last().call(fs, next)
+            &&& record_run(fs, bytes, v.push(next), seg.push(seg.last()))
+        }
+}
+
+#[verifier::spinoff_prover]
+proof fn commit_call_entry(fs: Seq<Function>, caller: usize, callee: usize,
+    before: ReplayState, child: ReplayState, slots: Seq<ReplayWord>)
+    requires callee < fs.len(),
+        fs[callee as int].slots <= 64 ==>
+            crate::procedure::entered(fs, caller, callee, before, child, slots),
+    ensures call_extends_run(fs, caller, callee, before, child, slots),
+{
+    assert forall |bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+        #[trigger] call_starts_run(fs, bytes, v, seg, caller, callee, before) implies ({
+            let next = call_entry_point(v.last(), callee, child, slots);
+            &&& v.last().call(fs, next)
+            &&& record_run(fs, bytes, v.push(next), seg.push(seg.last()))
+        }) by {
+        let p = v.last();
+        let next = call_entry_point(p, callee, child, slots);
+        assert(crate::procedure::valid_function(fs, PRIMITIVES@, callee as int));
+        assert(p.call(fs, next));
+        assert(p.vm_step(fs, bytes, next));
+        let t = seg.last();
+        assert(seg.len() == v.len() && v.len() > 0);
+        let i = seg.len() - 1;
+        assert(t == seg[i]);
+        if i == 0 {
+            assert(seg[0].shaped());
+        } else {
+            assert(seg[i].shaped());
+        }
+        assert(p.record_step(fs, bytes, next, &seg.last(), &t));
+        append_record(fs, bytes, v, seg, next, t);
+    }
+}
+}
+
+/// Enter the actual child and extend each matching proof-only prefix.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out.is_none() == (callee >= fs@.len()),
+        *final(fuel) <= *old(fuel),
+        final(stack)@ == old(stack)@.take(old(stack)@.len() - (*old(fuel) - *final(fuel))),
+        match out {
+            None => *final(fuel) == *old(fuel),
+            Some(Err(Fault::Stack)) => *final(fuel) == *old(fuel)
+                && !crate::control::shared_call_allowed(caller, callee, fs@[callee as int].args,
+                    parent.depth, parent.base, old(stack)@.len()),
+            Some(Err(Fault::Fuel)) => *final(fuel) == 0 && *old(fuel) < fs@[callee as int].args
+                && crate::control::shared_call_allowed(caller, callee, fs@[callee as int].args,
+                    parent.depth, parent.base, old(stack)@.len()),
+            Some(Ok(frame)) => {
+                let a = ReplayState { frame: parent, stack: old(stack)@, fuel: *old(fuel) };
+                let b = ReplayState { frame, stack: final(stack)@, fuel: *final(fuel) };
+                let locals = final(slots)@.take(fs@[callee as int].slots as int);
+                &&& fs@[callee as int].slots <= 64 ==>
+                    crate::procedure::entered(fs@, caller, callee, a, b, locals)
+                &&& call_extends_run(fs@, caller, callee, a, b, locals)
+            },
+        },
+))]
+pub fn enter_call(fs: &[Function], caller: usize, callee: usize,
+    parent: crate::control::ReplayFrame, stack: &mut Vec<ReplayWord>,
+    slots: &mut [ReplayWord; 64], fuel: &mut usize)
+    -> Option<Result<crate::control::ReplayFrame, crate::control::Fault>>
+{
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost before = ReplayState { frame: parent, stack: stack@, fuel: *fuel };
+    }
+    let out = crate::procedure::enter_function(fs, caller, callee, parent, stack, slots, fuel);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if let Some(Ok(frame)) = out {
+            let child = ReplayState { frame, stack: stack@, fuel: *fuel };
+            let locals = slots@.take(fs@[callee as int].slots as int);
+            commit_call_entry(fs@, caller, callee, before, child, locals);
+        }
+    }
+    out
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// A Call dispatch consumes the child's terminal boundary, not the
+/// suspended caller's old stack. Other control rows use the active frame.
+pub open spec fn control_starts_run(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, seg: Seq<ReplaySegment>, a: ReplayState,
+    len: usize, kind: Kind, s: ReplaySegment) -> bool {
+    let p = v.last();
+    let c = p.active;
+    let row = if kind is Call { p.callers.last() } else { c };
+    &&& record_run(fs, bytes, v, seg) && seg.last() == s
+    &&& row.id < fs.len() && a.frame.pc < len == fs[row.id as int].code@.len()
+    &&& row.kind(fs) == kind
+    &&& match kind {
+        Kind::Call(id) => {
+            &&& p.callers.len() > 0 && id == c.id
+            &&& a == (ReplayState { frame: row.vm.frame, ..c.vm })
+            &&& c.id < fs.len() && c.vm.frame.pc < fs[c.id as int].code@.len()
+            &&& matches!(c.kind(fs), Kind::Return | Kind::Finish)
+            &&& step_result::<()>(fs, c.id as int, c.vm, c.vm, Ok(ReplayProgress::Returned))
+        },
+        Kind::If(_) | Kind::Else(_) | Kind::Break(_) | Kind::End(_) |
+        Kind::Loop | Kind::Return | Kind::Finish => a == c.vm,
+        _ => false,
+    }
+}
+
+pub open spec fn control_next(p: RowPoint, kind: Kind, b: ReplayState) -> RowPoint {
+    if kind is Call {
+        RowPoint { active: RowFrame { vm: b, ..p.callers.last() },
+            callers: p.callers.drop_last(), ..p }
+    } else {
+        RowPoint { active: RowFrame { vm: b, ..p.active }, ..p }
+    }
+}
+
+pub open spec fn control_continues(fs: Seq<Function>, bytes: Seq<u8>,
+    v: Seq<RowPoint>, seg: Seq<ReplaySegment>, a: ReplayState, b: ReplayState,
+    kind: Kind, t: ReplaySegment, out: DispatchStatus) -> bool {
+    let p = v.last();
+    let next = control_next(p, kind, b);
+    &&& out.0 == Ok(ReplayProgress::Returned) ==> {
+        &&& matches!(kind, Kind::Return | Kind::Finish)
+        &&& b == a && t == seg.last() && a.frame.base + 1 == a.stack.len()
+        &&& step_result::<()>(fs, p.active.id as int, a, a, Ok(ReplayProgress::Returned))
+    }
+    &&& out.0 == Ok(ReplayProgress::Moved) ==> {
+        &&& record_run(fs, bytes, v.push(next), seg.push(t))
+        &&& p.record_answer(fs, next, &seg.last(), &t)
+        &&& kind is Call ==> p.resume(fs, next) && b.stack == a.stack && b.fuel == a.fuel
+    }
+}
+
+pub open spec fn control_extends_run(a: ReplayState, b: ReplayState, len: usize,
+    kind: Kind, s: ReplaySegment, t: ReplaySegment, out: DispatchStatus) -> bool {
+    &&& out.0 != Ok(ReplayProgress::Moved) ==> b.frame == a.frame
+    &&& forall |fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+        #[trigger] control_starts_run(fs, bytes, v, seg, a, len, kind, s) ==>
+            control_continues(fs, bytes, v, seg, a, b, kind, t, out)
+}
+
+#[verifier::spinoff_prover]
+proof fn commit_control(a: ReplayState, b: ReplayState, len: usize,
+    kind: Kind, s: ReplaySegment, t: ReplaySegment, out: DispatchStatus)
+    requires s.shaped(), t.shaped(),
+        crate::procedure::recorded_dispatch(a.stack, a.frame, len, a.fuel, kind,
+            b.stack, b.frame, b.fuel, &s, &t, out),
+    ensures control_extends_run(a, b, len, kind, s, t, out),
+{
+    assert forall |fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, seg: Seq<ReplaySegment>|
+        #[trigger] control_starts_run(fs, bytes, v, seg, a, len, kind, s) implies
+            control_continues(fs, bytes, v, seg, a, b, kind, t, out) by {
+        let p = v.last();
+        let c = p.active;
+        if out.0 == Ok(ReplayProgress::Returned) {
+            assert(matches!(kind, Kind::Return | Kind::Finish));
+            assert(b == a);
+        } else if out.0 == Ok(ReplayProgress::Moved) {
+            let next = control_next(p, kind, b);
+            match kind {
+                Kind::Call(_) => {
+                    let parent = p.callers.last();
+                    assert(step_result::<()>(fs, parent.id as int, a, b, Ok(ReplayProgress::Moved)));
+                    assert(p.resume(fs, next));
+                    assert(p.vm_step(fs, bytes, next) && s == t);
+                    assert(p.record_step(fs, bytes, next, &s, &t));
+                },
+                Kind::If(_) => {
+                    assert(p.callers == next.callers && c.id == next.active.id);
+                    assert(c.slots == next.active.slots && p.files == next.files);
+                    assert(c.recorded_control(fs, next.active.vm, &s, &t, out));
+                    assert(p.record_step(fs, bytes, next, &s, &t));
+                },
+                _ => {
+                    assert(step_result::<()>(fs, c.id as int, a, b, Ok(ReplayProgress::Moved)));
+                    assert(!matches!(kind, Kind::Return | Kind::Finish));
+                    assert(p.vm_step(fs, bytes, next) && s == t);
+                    assert(p.record_step(fs, bytes, next, &s, &t));
+                },
+            }
+            p.record_move(fs, bytes, next, &s, &t);
+            append_record(fs, bytes, v, seg, next, t);
+        }
+    }
+}
+}
+
+/// Dispatch the actual control instruction, including the parent's Call
+/// after a child returns. This call owns the only conditional K5 receipt.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(segment).shaped(),
+    ensures final(segment).shaped(),
+        crate::procedure::recorded_dispatch(old(stack)@, *old(frame), len, *old(fuel), kind,
+            final(stack)@, *final(frame), *final(fuel), old(segment), final(segment), out),
+        control_extends_run(
+            ReplayState { frame: *old(frame), stack: old(stack)@, fuel: *old(fuel) },
+            ReplayState { frame: *final(frame), stack: final(stack)@, fuel: *final(fuel) },
+            len, kind, *old(segment), *final(segment), out),
+))]
+pub fn advance_control(stack: &mut Vec<ReplayWord>, frame: &mut crate::control::ReplayFrame,
+    len: usize, fuel: &mut usize, kind: Kind, segment: &mut crate::scalar_closure::ReplaySegment,
+) -> DispatchStatus {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a = ReplayState { frame: *frame, stack: stack@, fuel: *fuel };
+        let ghost s = *segment;
+    }
+    let out = crate::procedure::dispatch(stack, frame, len, fuel, kind, segment);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let b = ReplayState { frame: *frame, stack: stack@, fuel: *fuel };
+        commit_control(a, b, len, kind, s, *segment, out);
+    }
+    out
+}
+
+// Only this module can construct the non-Copy value handed back to a
+// caller. The execution prefix and the full VM state are proof-only.
+mod return_step {
+    use super::*;
+
+    pub(super) struct Returned {
+        _private: (),
+        #[cfg(verus_keep_ghost)]
+        record: Ghost<(DrivePath, ReplayState, ReplaySegment, Kind, usize)>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    impl Returned {
+        pub(super) closed spec fn path(self) -> DrivePath { self.record@.0 }
+
+        pub(super) closed spec fn attests(self, vm: ReplayState,
+            seg: ReplaySegment, kind: Kind, len: usize) -> bool {
+            self.record@ == (self.path(), vm, seg, kind, len)
+        }
+    }
+    }
+
+    #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires old(segment).shaped(),
+        ensures final(segment).shaped(),
+            crate::procedure::recorded_dispatch(old(stack)@, *old(frame), len, *old(fuel), kind,
+                final(stack)@, *final(frame), *final(fuel), old(segment), final(segment), out.0),
+            control_extends_run(
+                ReplayState { frame: *old(frame), stack: old(stack)@, fuel: *old(fuel) },
+                ReplayState { frame: *final(frame), stack: final(stack)@, fuel: *final(fuel) },
+                len, kind, *old(segment), *final(segment), out.0),
+            out.1.is_some() == (out.0.0 == Ok(ReplayProgress::Returned)),
+            out.1.is_some() ==> out.1.unwrap().path() == path@,
+            out.1.is_some() ==> out.1.unwrap().attests(
+                ReplayState { frame: *final(frame), stack: final(stack)@, fuel: *final(fuel) },
+                *final(segment), kind, len),
+    ))]
+    pub(super) fn dispatch(stack: &mut Vec<ReplayWord>, frame: &mut crate::control::ReplayFrame,
+        len: usize, fuel: &mut usize, kind: Kind, segment: &mut crate::scalar_closure::ReplaySegment,
+        #[cfg(verus_keep_ghost)] path: Ghost<DrivePath>,
+    ) -> (DispatchStatus, Option<Returned>) {
+        let status = advance_control(stack, frame, len, fuel, kind, segment);
+        let receipt = match status.0 {
+            Ok(ReplayProgress::Returned) => Some(Returned {
+                _private: (),
+                #[cfg(verus_keep_ghost)]
+                record: verus_exec_expr!(Ghost((path@,
+                    ReplayState { frame: *frame, stack: stack@, fuel: *fuel }, *segment, kind, len))),
+            }),
+            _ => None,
+        };
+        (status, receipt)
+    }
+}
+
+/// The PC only advances after the selected operation commits. Its receipt
+/// belongs to this attempt, including when the following PC is out of range.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(h).valid(), old(seg).shaped(),
+        matches!(kind, Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)),
+    ensures ({
+        let a = DataBoundary {
+            vm: ReplayState { frame: *old(frame), stack: old(stack)@, fuel: *old(fuel) },
+            heap: *old(h), segment: *old(seg), slots: old(slots)@, files: old(files).view(),
+        };
+        let b = DataBoundary {
+            vm: ReplayState { frame: *final(frame), stack: final(stack)@, fuel: *final(fuel) },
+            heap: *final(h), segment: *final(seg), slots: final(slots)@, files: final(files).view(),
+        };
+        &&& a.applied(kind, mode, bytes@, b, out.0)
+        &&& a.control(kind, len, b, out.0, out.1)
+        &&& mode == crate::procedure::REPLAY_MODE ==>
+            a.extends_run(kind, len, bytes@, b, out.0, out.1)
+    }),
+))]
+pub fn advance_operation(
+    kind: Kind, mode: u64, bytes: &[u8], h: &mut crate::buffer_rules::ReplayHeap,
+    seg: &mut crate::scalar_closure::ReplaySegment, files: &mut ReplayOutputs,
+    stack: &mut Vec<ReplayWord>, slots: &mut [ReplayWord],
+    frame: &mut crate::control::ReplayFrame, len: usize, fuel: &mut usize,
+) -> (Operation, Option<DispatchStatus>) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost a = DataBoundary {
+            vm: ReplayState { frame: *frame, stack: stack@, fuel: *fuel },
+            heap: *h, segment: *seg, slots: slots@, files: files.view(),
+        };
+    }
+    let op = crate::procedure::replay_operation(kind, mode, bytes, h, seg, files,
+        stack, slots, frame.base, fuel);
+    let ok = match &op {
+        Operation::Buffer(r) => r.is_ok(),
+        Operation::Numeric(r) => r.0.is_ok(),
+        Operation::Raw(r) => r.0.is_ok(),
+        Operation::Save(r) => r.is_ok(),
+        Operation::Fail(_) => false,
+        Operation::Intrinsic(r) => r.is_ok(),
+    };
+    let control = if ok {
+        // Data instructions have no control effect beyond fallthrough.
+        // Keep the same recorded_dispatch contract as the general dispatcher.
+        use crate::control::{replay_control_step, PcMove, ReplayControl};
+        let progress = replay_control_step(stack, frame, len, fuel, ReplayControl::Move(PcMove::Next));
+        Some((Ok(progress), None))
+    } else {
+        None
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if mode == crate::procedure::REPLAY_MODE {
+            let b = DataBoundary {
+                vm: ReplayState { frame: *frame, stack: stack@, fuel: *fuel },
+                heap: *h, segment: *seg, slots: slots@, files: files.view(),
+            };
+            a.commit(kind, len, bytes@, b, op, control);
+        }
+    }
+    (op, control)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub struct DrivePath {
+    pub start: crate::procedure::ReplayStart,
+    pub budget: usize,
+    pub v: Seq<RowPoint>,
+    pub seg: Seq<ReplaySegment>,
+}
+
+spec fn drive_boundary(frame: crate::control::ReplayFrame, stack: Seq<ReplayWord>,
+    fuel: usize, slots: Seq<ReplayWord>, heap: ReplayHeap, segment: ReplaySegment,
+    files: ReplayFiles) -> DataBoundary {
+    DataBoundary { vm: ReplayState { frame, stack, fuel }, slots, heap, segment, files }
+}
+
+impl DrivePath {
+    spec fn at(self, fs: Seq<Function>, bytes: Seq<u8>, id: usize, a: DataBoundary) -> bool {
+        &&& self.start.initial(fs, bytes, self.budget)
+        &&& self.start.starts(fs, self.v, self.seg)
+        &&& record_run(fs, bytes, self.v, self.seg)
+        &&& self.v.last().active.id == id && id < fs.len()
+        &&& a.matches_point(self.v.last(), self.seg.last())
+        &&& a.slots.len() == fs[id as int].slots
+        &&& a.heap.valid() && a.segment.shaped()
+    }
+
+    spec fn limit(self, fs: Seq<Function>) -> nat {
+        vm_trace(fs, self.v, (self.v.len()-1) as nat).edge_limit(fs)
+    }
+
+    spec fn follows(self, old_path: Self) -> bool {
+        &&& self.start == old_path.start && self.budget == old_path.budget
+        &&& self.v.len() >= old_path.v.len()
+        &&& self.seg.len() >= old_path.seg.len()
+        &&& self.v.take(old_path.v.len() as int) == old_path.v
+        &&& self.seg.take(old_path.seg.len() as int) == old_path.seg
+    }
+
+    spec fn same_frame(self, p: Self) -> bool {
+        &&& self.follows(p)
+        &&& self.v.last().callers == p.v.last().callers
+        &&& self.v.last().active.id == p.v.last().active.id
+    }
+
+    spec fn returned(self, p: Self, fs: Seq<Function>, bytes: Seq<u8>, a: DataBoundary,
+        receipt: return_step::Returned) -> bool {
+        let id = p.v.last().active.id;
+        &&& self.at(fs, bytes, id, a) && self.same_frame(p)
+        &&& a.vm.frame.pc < fs[id as int].code@.len()
+        &&& matches!(self.v.last().active.kind(fs), Kind::Return | Kind::Finish)
+        &&& step_result::<()>(fs, id as int, a.vm, a.vm, Ok(ReplayProgress::Returned))
+        &&& receipt.path() == self
+        &&& receipt.attests(a.vm, a.segment, self.v.last().active.kind(fs),
+            fs[id as int].code@.len() as usize)
+    }
+
+    proof fn begin(start: crate::procedure::ReplayStart, fs: Seq<Function>, bytes: Seq<u8>,
+        budget: usize) -> (p: Self)
+        requires start.initial(fs, bytes, budget),
+        ensures p.start == start, p.budget == budget,
+            p.v == seq![start.first_point(fs)], p.seg == seq![start.segment],
+            p.at(fs, bytes, start.id, drive_boundary(start.frame, start.stack@, start.fuel,
+                start.slots@.take(fs[start.id as int].slots as int),
+                start.heap, start.segment, start.files.view())),
+            fs[start.id as int].slots <= 64,
+    {
+        start.first_fetch(fs, bytes, budget);
+        assert(crate::procedure::valid_function(fs, PRIMITIVES@, start.id as int));
+        Self { start, budget, v: seq![start.first_point(fs)], seg: seq![start.segment] }
+    }
+
+    proof fn bound(self, fs: Seq<Function>, bytes: Seq<u8>)
+        requires record_run(fs, bytes, self.v, self.seg),
+        ensures self.v.len() <= self.limit(fs) + 1, self.same_frame(self),
+            self.v.last().active.vm.frame.base <= self.v.last().active.vm.stack.len(),
+            self.v.last().active.vm.stack.len() <= self.v.last().active.vm.frame.base + VALUE_LIMIT,
+    {
+        record_prefix(fs, bytes, self.v, self.seg);
+        let n = (self.v.len()-1) as nat;
+        let trace = vm_trace(fs, self.v, n);
+        trace.nested_progress(fs, bytes, n);
+        assert(ext_equal(trace.points, self.v));
+        let b = self.v.last().active;
+        assert(b.linked(fs, self.v.last().callers, self.v[0].active));
+        assert(arrived(fs, PRIMITIVES@, b.id as int, point(b.vm)));
+        assert(ext_equal(self.v.take(self.v.len() as int), self.v));
+        assert(ext_equal(self.seg.take(self.seg.len() as int), self.seg));
+    }
+
+    proof fn transitive(self, middle: Self, first: Self)
+        requires self.follows(middle), middle.follows(first),
+        ensures self.follows(first),
+    {
+        assert(ext_equal(self.v.take(middle.v.len() as int).take(first.v.len() as int),
+            self.v.take(first.v.len() as int)));
+        assert(ext_equal(self.seg.take(middle.seg.len() as int).take(first.seg.len() as int),
+            self.seg.take(first.seg.len() as int)));
+    }
+
+    spec fn push(self, q: RowPoint, t: ReplaySegment) -> Self {
+        Self { v: self.v.push(q), seg: self.seg.push(t), ..self }
+    }
+
+    proof fn next(self, fs: Seq<Function>, bytes: Seq<u8>, q: RowPoint, b: DataBoundary)
+        requires self.start.initial(fs, bytes, self.budget),
+            self.start.starts(fs, self.v, self.seg),
+            record_run(fs, bytes, self.v.push(q), self.seg.push(b.segment)),
+            q.active.id < fs.len(), b.slots.len() == fs[q.active.id as int].slots,
+            b.heap.valid(), b.segment.shaped(), b.matches_point(q, b.segment),
+        ensures ({
+            let next = self.push(q, b.segment);
+            &&& next.at(fs, bytes, q.active.id, b) && next.follows(self)
+            &&& next.v.len() == self.v.len()+1
+        }),
+    {
+        assert(ext_equal(self.v.push(q).take(self.v.len() as int), self.v));
+        assert(ext_equal(self.seg.push(b.segment).take(self.seg.len() as int), self.seg));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn drive_data(self, fs: Seq<Function>, bytes: Seq<u8>, id: usize, a: DataBoundary,
+        b: DataBoundary, kind: Kind, len: usize, op: Operation, status: Option<DispatchStatus>)
+        -> (p: Self)
+        requires self.at(fs, bytes, id, a),
+            a.vm.frame.pc < len == fs[id as int].code@.len(), kind == self.v.last().active.kind(fs),
+            matches!(kind, Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)),
+            a.control(kind, len, b, op, status), a.extends_run(kind, len, bytes, b, op, status),
+            status.is_some(), status.unwrap().0 == Ok(ReplayProgress::Moved),
+            b.heap.valid(), b.segment.shaped(), b.slots.len() == a.slots.len(),
+        ensures p.at(fs, bytes, id, b), p.same_frame(self), p.v.len() == self.v.len()+1,
+    {
+        assert(a.starts_step(fs, bytes, kind, len, self.v, self.seg));
+        assert(a.continues(fs, bytes, self.v, self.seg, b, op, status));
+        let q = choose |q: RowPoint| #[trigger] b.matches_point(q, b.segment)
+            && record_run(fs, bytes, self.v.push(q), self.seg.push(b.segment))
+            && self.v.last().record_answer(fs, q, &a.segment, &b.segment);
+        assert(self.v.push(q)[self.v.len() as int] == q);
+        let i = self.v.len()-1;
+        assert(record_run(fs, bytes, self.v.push(q), self.seg.push(b.segment)));
+        let v = self.v.push(q);
+        let s = self.seg.push(b.segment);
+        assert(v[i].record_step(fs, bytes, v[i+1], &s[i], &s[i+1]));
+        self.v.last().record_move(fs, bytes, q, &a.segment, &b.segment);
+        assert(q.active.id == id && q.callers == self.v.last().callers);
+        self.next(fs, bytes, q, b);
+        self.push(q, b.segment)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn drive_entry(self, fs: Seq<Function>, bytes: Seq<u8>, id: usize,
+        callee: usize, a: DataBoundary, b: DataBoundary) -> (p: Self)
+        requires self.at(fs, bytes, id, a),
+            a.vm.frame.pc < fs[id as int].code@.len(),
+            self.v.last().active.kind(fs) == Kind::Call(callee), callee < fs.len(),
+            b.heap == a.heap, b.segment == a.segment, b.files == a.files,
+            call_extends_run(fs, id, callee, a.vm, b.vm, b.slots),
+        ensures p.at(fs, bytes, callee, b), p.follows(self),
+            p.v.len() == self.v.len()+1, callee < id,
+            p.v.last().callers == self.v.last().callers.push(self.v.last().active),
+    {
+        assert(call_starts_run(fs, bytes, self.v, self.seg, id, callee, a.vm));
+        let q = call_entry_point(self.v.last(), callee, b.vm, b.slots);
+        assert(self.v.last().call(fs, q));
+        self.next(fs, bytes, q, b);
+        self.push(q, b.segment)
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl DrivePath {
+    #[verifier::spinoff_prover]
+    proof fn drive_control(self, fs: Seq<Function>, bytes: Seq<u8>, id: usize,
+        parent: Self, a: DataBoundary, ready: DataBoundary, b: DataBoundary,
+        kind: Kind, len: usize, status: DispatchStatus) -> (p: Self)
+        requires parent.at(fs, bytes, id, a),
+            a.vm.frame.pc < len == fs[id as int].code@.len(),
+            kind == parent.v.last().active.kind(fs),
+            !matches!(kind, Kind::Local(_) | Kind::Op(_) | Kind::Text { .. }),
+            ready.vm.frame == a.vm.frame, ready.slots == a.slots,
+            b.slots == a.slots, b.heap == ready.heap, b.files == ready.files,
+            b.segment.shaped(),
+            control_extends_run(ready.vm, b.vm, len, kind, ready.segment, b.segment, status),
+            matches!(status.0, Ok(ReplayProgress::Moved) | Ok(ReplayProgress::Returned)),
+            match kind {
+                Kind::Call(callee) => {
+                    let c = self.v.last().active;
+                    let child = DataBoundary { vm: c.vm, slots: c.slots, ..ready };
+                    &&& self.at(fs, bytes, callee, child)
+                    &&& self.follows(parent)
+                    &&& self.v.last().callers == parent.v.last().callers.push(parent.v.last().active)
+                    &&& child.vm.stack == ready.vm.stack && child.vm.fuel == ready.vm.fuel
+                    &&& child.vm.frame.pc < fs[callee as int].code@.len()
+                    &&& matches!(c.kind(fs), Kind::Return | Kind::Finish)
+                    &&& step_result::<()>(fs, callee as int, c.vm, c.vm, Ok(ReplayProgress::Returned))
+                },
+                _ => self == parent && ready == a,
+            },
+        ensures p.at(fs, bytes, id, b), p.same_frame(parent),
+            status.0 == Ok(ReplayProgress::Returned) ==> p == parent && b == a
+                && matches!(kind, Kind::Return | Kind::Finish)
+                && step_result::<()>(fs, id as int, b.vm, b.vm, Ok(ReplayProgress::Returned)),
+            status.0 == Ok(ReplayProgress::Moved) ==> p.v.len() > parent.v.len(),
+    {
+        let point = self.v.last();
+        if kind is Call {
+            assert(point.callers.last() == parent.v.last().active);
+            assert(ext_equal(point.callers.drop_last(), parent.v.last().callers));
+        }
+        assert(control_starts_run(fs, bytes, self.v, self.seg, ready.vm, len, kind, ready.segment));
+        assert(control_continues(fs, bytes, self.v, self.seg, ready.vm, b.vm, kind, b.segment, status));
+        if status.0 == Ok(ReplayProgress::Returned) {
+            self.bound(fs, bytes);
+            assert(b == a);
+            self
+        } else {
+            let q = control_next(point, kind, b.vm);
+            self.next(fs, bytes, q, b);
+            let next = self.push(q, b.segment);
+            if kind is Call { next.transitive(self, parent); }
+            next
+        }
+    }
+
+    proof fn drive_back(self, entry: Self, parent: Self, fs: Seq<Function>,
+        bytes: Seq<u8>, callee: usize, a: DataBoundary, receipt: return_step::Returned)
+        requires self.returned(entry, fs, bytes, a, receipt),
+            entry.follows(parent), entry.v.last().active.id == callee,
+            entry.v.last().callers == parent.v.last().callers.push(parent.v.last().active),
+        ensures self.at(fs, bytes, callee, a), self.follows(parent),
+            self.v.last().callers == parent.v.last().callers.push(parent.v.last().active),
+            a.vm.frame.pc < fs[callee as int].code@.len(),
+            matches!(self.v.last().active.kind(fs), Kind::Return | Kind::Finish),
+            step_result::<()>(fs, callee as int, a.vm, a.vm, Ok(ReplayProgress::Returned)),
+    {
+        self.transitive(entry, parent);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn finish(self, first: Self, fs: Seq<Function>, bytes: Seq<u8>, a: DataBoundary,
+        end: crate::procedure::ReplayStart, receipt: return_step::Returned,
+        result: Result<Option<crate::scalar_closure::Seal>, crate::procedure::FinishFault>)
+        requires self.returned(first, fs, bytes, a, receipt), first.v.len() == 1,
+            first.v[0].callers.len() == 0, end.files.view() == a.files,
+            end.frame == a.vm.frame, end.stack@ == a.vm.stack, end.fuel == a.vm.fuel,
+            end.heap == a.heap, end.id == first.start.id,
+            crate::procedure::completed(a.vm.stack, &a.segment, &end.segment, result),
+        ensures result.is_ok() ==> drive_success(&first.start, &end, fs, bytes, first.budget, result.unwrap()),
+            result.is_err() ==> drive_failed(&first.start, &end, fs, bytes, first.budget,
+                DriveFault::Finish(result.unwrap_err())),
+    {
+        self.start.root_finish(fs, bytes, self.budget, self.v, self.seg, a.vm, &end.segment, result);
+        if result.is_ok() {
+            assert(drive_delivered(self, &end, fs, bytes, result.unwrap()));
+        } else {
+            assert(record_run(fs, bytes, self.v, self.seg));
+        }
+    }
+}
+
+pub open spec fn drive_delivered(path: DrivePath, end: &crate::procedure::ReplayStart,
+    fs: Seq<Function>, bytes: Seq<u8>, seal: Option<crate::scalar_closure::Seal>) -> bool {
+    let v = path.v;
+    let seg = path.seg;
+    let p = v.last();
+    &&& path.start.initial(fs, bytes, path.budget) && path.start.starts(fs, v, seg)
+    &&& record_run(fs, bytes, v, seg) && p.callers.len() == 0
+    &&& p.active.id == end.id && end.id == path.start.id
+    &&& matches!(p.active.kind(fs), Kind::Return | Kind::Finish)
+    &&& p.active.vm.frame == end.frame && p.active.vm.stack == end.stack@
+    &&& end.stack@.len() == 1 && end.stack@[0].value == 0
+    &&& end.fuel == p.active.vm.fuel && 3 + vm_spent(fs, v, (v.len()-1) as nat) + end.fuel == path.budget
+    &&& p.files == end.files.view() && p.heaps.len() > 0 && p.heaps.last() == end.heap
+    &&& file_history(fs, v, v.len()-1, false) && file_history(fs, v, v.len()-1, true)
+    &&& crate::procedure::completed(end.stack@, &seg.last(), &end.segment, Ok(seal))
+    &&& end.segment.nodes().len() == 0 && end.segment.goals().len() == 0
+    &&& forall |i:int| 0 <= i < seg.len() ==> #[trigger] checked_snapshot(seg, i)
+}
+
+pub open spec fn drive_success(start: &crate::procedure::ReplayStart,
+    end: &crate::procedure::ReplayStart, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+    seal: Option<crate::scalar_closure::Seal>) -> bool {
+    exists |path: DrivePath| #[trigger] drive_delivered(path, end, fs, bytes, seal)
+        && path.start == *start && path.budget == budget
+}
+}
+
+/// Callbacks can count instructions and time seals. They cannot change VM
+/// state, choose an edge, or turn a failed instruction into a successful one.
+pub trait ReplayObserver {
+    fn instruction(&mut self, ins: &crate::procedure::Instruction, depth: usize, rows: usize);
+    fn data(&mut self, op: &Operation, ordinal: usize);
+    fn control(&mut self, status: &DispatchStatus, ordinal: usize);
+    fn moved(&mut self, local: usize, combined: usize);
+    fn finishing(&mut self);
+}
+
+pub enum DriveFault {
+    Fetch(usize, crate::procedure::FetchFault),
+    Enter(usize, usize, Option<crate::control::Fault>),
+    Data(usize, usize, Operation),
+    Control(usize, usize, Kind, usize, Result<crate::control::ReplayProgress<ReplayWord>,
+        crate::scalar_closure::SealFault>),
+    Limit(usize, usize),
+    Finish(crate::procedure::FinishFault),
+}
+
+// Execution faults can originate in any nested frame. Only shared state
+// survives unwinding. The active PC and suspended frames live in the prefix.
+#[cfg(verus_keep_ghost)]
+verus! {
+pub struct Stopped {
+    pub stack: Seq<ReplayWord>,
+    pub fuel: usize,
+    pub heap: ReplayHeap,
+    pub segment: ReplaySegment,
+    pub files: ReplayFiles,
+}
+
+spec fn stopped(stack: Seq<ReplayWord>, fuel: usize, heap: ReplayHeap,
+    segment: ReplaySegment, files: ReplayFiles) -> Stopped {
+    Stopped { stack, fuel, heap, segment, files }
+}
+
+impl DrivePath {
+    pub open spec fn failed(self, fs: Seq<Function>, bytes: Seq<u8>, end: Stopped,
+        fault: DriveFault) -> bool {
+        let p = self.v.last();
+        let id = p.active.id;
+        let a = p.active.vm;
+        let code = fs[id as int].code@;
+        let ins = code[a.frame.pc as int];
+        &&& self.start.initial(fs, bytes, self.budget)
+        &&& self.start.starts(fs, self.v, self.seg)
+        &&& record_run(fs, bytes, self.v, self.seg)
+        &&& id < fs.len() && a.frame.pc < code.len() && p.heaps.len() > 0
+        &&& a.frame.base + ins.depth == a.stack.len()
+        &&& end.heap.valid() && end.segment.shaped() && end.files == p.files
+        &&& end.fuel <= a.fuel
+        &&& 3 + vm_spent(fs, self.v, (self.v.len()-1) as nat)
+            + (a.fuel - end.fuel) + end.fuel == self.budget
+        &&& match fault {
+            DriveFault::Enter(i, pos, Some(e)) => match ins.kind {
+                Kind::Call(callee) => {
+                    let args = fs[callee as int].args;
+                    let allowed = crate::control::shared_call_allowed(id, callee, args,
+                        a.frame.depth, a.frame.base, a.stack.len());
+                    &&& i == id && pos == ins.pos && callee < id
+                    &&& end.heap == p.heaps.last() && end.segment == self.seg.last()
+                    &&& end.stack == a.stack.take(a.stack.len() - (a.fuel - end.fuel))
+                    &&& match e {
+                        Fault::Stack => !allowed && end.fuel == a.fuel,
+                        Fault::Fuel => allowed && end.fuel == 0 && a.fuel < args,
+                    }
+                },
+                _ => false,
+            },
+            DriveFault::Data(i, pos, op) => {
+                &&& i == id && pos == ins.pos && !op.completed()
+                &&& matches!(ins.kind, Kind::Local(_) | Kind::Text { .. } | Kind::Op(_))
+                &&& crate::procedure::operation_result(ins.kind, crate::procedure::REPLAY_MODE,
+                    bytes, a.frame.base, &p.heaps.last(), &end.heap, &self.seg.last(), &end.segment,
+                    p.files, end.files, a.stack, end.stack, p.active.slots, p.active.slots,
+                    a.fuel, end.fuel, op)
+            },
+            DriveFault::Control(i, pos, kind, local, r) => {
+                &&& i == id && pos == ins.pos && kind == ins.kind && local == ins.depth
+                &&& matches!(kind, Kind::If(_) | Kind::Loop)
+                &&& r.is_err() || r == Ok(ReplayProgress::Fuel)
+                &&& end.heap == p.heaps.last()
+                &&& crate::procedure::recorded_dispatch(a.stack, a.frame, code.len() as usize,
+                    a.fuel, kind, end.stack, a.frame, end.fuel, &self.seg.last(), &end.segment, (r, None))
+            },
+            _ => false,
+        }
+    }
+
+    // Each unwinding invocation still owns the frame at its original depth.
+    // It is either the failing frame or a caller still suspended at Call.
+    spec fn unwinds(self, first: Self, frame: crate::control::ReplayFrame,
+        slots: Seq<ReplayWord>) -> bool {
+        let p = self.v.last();
+        let prior = first.v.last();
+        let d = prior.callers.len() as int;
+        let row = if p.callers.len() == d { p.active } else { p.callers[d] };
+        &&& self.follows(first)
+        &&& d <= p.callers.len() && p.callers.take(d) == prior.callers
+        &&& row.id == prior.active.id && row.vm.frame == frame && row.slots == slots
+    }
+
+    spec fn stopped_below(self, fs: Seq<Function>, bytes: Seq<u8>, end: Stopped,
+        fault: DriveFault, frame: crate::control::ReplayFrame, slots: Seq<ReplayWord>) -> bool {
+        exists |p: DrivePath| #[trigger] p.failed(fs, bytes, end, fault)
+            && p.unwinds(self, frame, slots)
+    }
+
+    proof fn local_stop(self, first: Self, fs: Seq<Function>, bytes: Seq<u8>,
+        end: Stopped, fault: DriveFault)
+        requires self.failed(fs, bytes, end, fault), self.same_frame(first),
+        ensures first.stopped_below(fs, bytes, end, fault,
+            self.v.last().active.vm.frame, self.v.last().active.slots),
+    {
+        let p = self.v.last();
+        assert(ext_equal(p.callers.take(p.callers.len() as int), p.callers));
+        assert(self.unwinds(first, p.active.vm.frame, p.active.slots));
+    }
+
+    proof fn propagate(self, parent: Self, first: Self, fs: Seq<Function>, bytes: Seq<u8>,
+        end: Stopped, fault: DriveFault, child: crate::control::ReplayFrame, slots: Seq<ReplayWord>)
+        requires self.stopped_below(fs, bytes, end, fault, child, slots),
+            self.follows(parent), parent.same_frame(first),
+            self.v.last().callers == parent.v.last().callers.push(parent.v.last().active),
+        ensures first.stopped_below(fs, bytes, end, fault,
+            parent.v.last().active.vm.frame, parent.v.last().active.slots),
+    {
+        let p = choose |p: DrivePath| #[trigger] p.failed(fs, bytes, end, fault)
+            && p.unwinds(self, child, slots);
+        p.transitive(self, parent);
+        p.transitive(parent, first);
+        let saved = p.v.last().callers;
+        let row = parent.v.last().active;
+        let d = first.v.last().callers.len() as int;
+        assert(saved.take(d+1)[d] == saved[d]);
+        assert(saved[d] == row);
+        assert(ext_equal(saved.take(d), first.v.last().callers));
+        assert(p.unwinds(first, row.vm.frame, row.slots));
+    }
+}
+
+pub open spec fn drive_failed(start: &crate::procedure::ReplayStart,
+    end: &crate::procedure::ReplayStart, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+    fault: DriveFault) -> bool {
+    let state = Stopped { stack: end.stack@, fuel: end.fuel, heap: end.heap,
+        segment: end.segment, files: end.files.view() };
+    &&& end.id == start.id
+    &&& match fault {
+        DriveFault::Finish(f) => exists |p: DrivePath| {
+            let v = p.v;
+            let q = v.last();
+            &&& p.start == *start && p.budget == budget
+            &&& start.initial(fs, bytes, budget) && start.starts(fs, v, p.seg)
+            &&& #[trigger] record_run(fs, bytes, p.v, p.seg)
+            &&& q.callers.len() == 0 && q.active.id == end.id
+            &&& matches!(q.active.kind(fs), Kind::Return | Kind::Finish)
+            &&& q.active.vm.frame == end.frame && q.active.vm.stack == state.stack
+            &&& state.stack.len() == 1 && q.active.vm.fuel == state.fuel
+            &&& 3 + vm_spent(fs, v, (v.len()-1) as nat) + end.fuel == budget
+            &&& q.files == state.files && q.heaps.len() > 0 && q.heaps.last() == state.heap
+            &&& end.segment == p.seg.last()
+            &&& crate::procedure::completed(end.stack@, &p.seg.last(), &end.segment, Err(f))
+        },
+        _ => end.frame == start.frame && exists |p: DrivePath| {
+            let last = p.v.last();
+            let root = if last.callers.len() == 0 { last.active } else { last.callers[0] };
+            &&& #[trigger] p.failed(fs, bytes, state, fault) && p.start == *start && p.budget == budget
+            &&& root.id == start.id && root.slots == end.slots@.take(fs[start.id as int].slots as int)
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(root).initial(fs@, bytes@, budget),
+    ensures match out {
+        Ok(s) => drive_success(old(root), final(root), fs@, bytes@, budget, s),
+        Err(e) => drive_failed(old(root), final(root), fs@, bytes@, budget, e),
+    },
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+pub fn drive_replay<O: ReplayObserver>(fs: &[Function], bytes: &[u8], budget: usize,
+    root: &mut crate::procedure::ReplayStart, observe: &mut O,
+) -> Result<Option<crate::scalar_closure::Seal>, DriveFault> {
+    let _ = budget;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost start = *root;
+        let ghost first = DrivePath::begin(start, fs@, bytes@, budget);
+    }
+    let n = fs[root.id].slots;
+    let mut frame = root.frame;
+    let _returned = match drive_frame(fs, bytes, root.id, &mut frame, &mut root.slots[..n],
+        &mut root.heap, &mut root.segment, &mut root.files, &mut root.stack,
+        &mut root.fuel, observe, #[cfg(verus_keep_ghost)] verus_exec_expr!(Ghost(first))) {
+        Err(e) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let end = stopped(root.stack@, root.fuel, root.heap, root.segment, root.files.view());
+                let p = choose |p: DrivePath| #[trigger] p.failed(fs@, bytes@, end, e)
+                    && p.unwinds(first, frame, root.slots@.take(n as int));
+                assert(p.failed(fs@, bytes@, end, e));
+                assert(drive_failed(&start, root, fs@, bytes@, budget, e));
+            }
+            return Err(e);
+        },
+        Ok(receipt) => receipt,
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost last = drive_boundary(frame, root.stack@, root.fuel, root.slots@.take(n as int),
+            root.heap, root.segment, root.files.view());
+        let ghost path = _returned.path();
+    }
+    root.frame = frame;
+    observe.finishing();
+    let result = crate::procedure::finish_replay(&root.stack, &mut root.segment);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        path.finish(first, fs@, bytes@, last, *root, _returned, result);
+    }
+    match result {
+        Ok(seal) => Ok(seal),
+        Err(f) => Err(DriveFault::Finish(f)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires initial_path@.at(fs@, bytes@, id, drive_boundary(*old(frame), old(stack)@,
+        *old(fuel), old(slots)@, *old(heap), *old(segment), old(files).view())),
+    ensures match out {
+        Ok(done) => done.path().returned(initial_path@, fs@, bytes@, drive_boundary(*final(frame),
+            final(stack)@, *final(fuel), final(slots)@, *final(heap), *final(segment), final(files).view()), done),
+        Err(e) => initial_path@.stopped_below(fs@, bytes@, stopped(final(stack)@, *final(fuel),
+            *final(heap), *final(segment), final(files).view()), e, *final(frame), final(slots)@),
+    },
+    decreases id,
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
+    frame: &mut crate::control::ReplayFrame, slots: &mut [ReplayWord],
+    heap: &mut crate::buffer_rules::ReplayHeap, segment: &mut crate::scalar_closure::ReplaySegment,
+    files: &mut ReplayOutputs, stack: &mut Vec<ReplayWord>, fuel: &mut usize, observe: &mut O,
+    #[cfg(verus_keep_ghost)] initial_path: Ghost<DrivePath>,
+) -> Result<return_step::Returned, DriveFault> {
+    let code = &fs[id].code;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost mut path = initial_path@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { path.bound(fs@, bytes@); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            code@ == fs@[id as int].code@,
+            path.at(fs@, bytes@, id, drive_boundary(*frame, stack@, *fuel, slots@,
+                *heap, *segment, files.view())),
+            path.same_frame(initial_path@),
+            path.v.len() <= initial_path@.limit(fs@)+1,
+            path.limit(fs@) == initial_path@.limit(fs@),
+        decreases initial_path@.limit(fs@) + 1 - path.v.len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = path;
+            let ghost a = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
+        }
+        let fetched = crate::procedure::fetch_instruction(code, *frame, stack.len());
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            before.start.active_fetch(fs@, bytes@, before.budget, before.v, before.seg, fetched);
+            assert(crate::procedure::valid_function(fs@, PRIMITIVES@, id as int));
+            assert(crate::procedure::valid_row(fs@, PRIMITIVES@, id as int, frame.pc as int));
+        }
+        let (ins, local) = match fetched {
+            Err(e) => return Err(DriveFault::Fetch(id, e)),
+            Ok(pair) => pair,
+        };
+        observe.instruction(&ins, frame.depth, segment.rows());
+        match ins.kind {
+            Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) => {
+                let (op, status) = advance_operation(ins.kind, crate::procedure::REPLAY_MODE, bytes,
+                    heap, segment, files, stack, slots, frame, code.len(), fuel);
+                observe.data(&op, segment.ordinal());
+                match status {
+                    None => {
+                        #[cfg(verus_keep_ghost)]
+                        proof! {
+                            let b = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
+                            assert(a.starts_step(fs@, bytes@, ins.kind, code.len(), before.v, before.seg));
+                            assert(a.continues(fs@, bytes@, before.v, before.seg, b, op, status));
+                            before.local_stop(initial_path@, fs@, bytes@,
+                                stopped(stack@, *fuel, *heap, *segment, files.view()),
+                                DriveFault::Data(id, ins.pos, op));
+                        }
+                        return Err(DriveFault::Data(id, ins.pos, op));
+                    },
+                    Some((Ok(ReplayProgress::Moved), _)) => {},
+                    Some((other, _)) => return Err(DriveFault::Control(id, ins.pos, ins.kind, local, other)),
+                }
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let b = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
+                    path = before.drive_data(fs@, bytes@, id, a, b, ins.kind, code.len(), op, status);
+                }
+            },
+            _ => {
+                if let Kind::Call(callee) = ins.kind {
+                    let mut child_slots = [crate::control::literal(0); 64];
+                    let mut child = match enter_call(fs, id, callee, *frame, stack, &mut child_slots, fuel) {
+                        None => return Err(DriveFault::Enter(id, ins.pos, None)),
+                        Some(Err(e)) => {
+                            #[cfg(verus_keep_ghost)]
+                            proof! {
+                                before.local_stop(initial_path@, fs@, bytes@,
+                                    stopped(stack@, *fuel, *heap, *segment, files.view()),
+                                    DriveFault::Enter(id, ins.pos, Some(e)));
+                            }
+                            return Err(DriveFault::Enter(id, ins.pos, Some(e)));
+                        },
+                        Some(Ok(f)) => f,
+                    };
+                    let count = fs[callee].slots;
+                    #[cfg(verus_keep_ghost)]
+                    proof! { assert(crate::procedure::valid_function(fs@, PRIMITIVES@, callee as int)); }
+                    #[cfg(verus_keep_ghost)]
+                    proof_decl! {
+                        let ghost child_before = drive_boundary(child, stack@, *fuel,
+                            child_slots@.take(count as int), *heap, *segment, files.view());
+                        let ghost entry = before.drive_entry(fs@, bytes@, id, callee, a, child_before);
+                    }
+                    let _returned = match drive_frame(fs, bytes, callee, &mut child, &mut child_slots[..count],
+                        heap, segment, files, stack, fuel, observe,
+                        #[cfg(verus_keep_ghost)] verus_exec_expr!(Ghost(entry))) {
+                        Err(e) => {
+                            #[cfg(verus_keep_ghost)]
+                            proof! {
+                                entry.propagate(before, initial_path@, fs@, bytes@,
+                                    stopped(stack@, *fuel, *heap, *segment, files.view()), e,
+                                    child, child_slots@.take(count as int));
+                            }
+                            return Err(e);
+                        },
+                        Ok(receipt) => receipt,
+                    };
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        let end = drive_boundary(child, stack@, *fuel, child_slots@.take(count as int),
+                            *heap, *segment, files.view());
+                        path = _returned.path();
+                        path.drive_back(entry, before, fs@, bytes@, callee, end, _returned);
+                    }
+                }
+                #[cfg(verus_keep_ghost)]
+                proof_decl! {
+                    let ghost ready = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
+                }
+                let (status, receipt) = return_step::dispatch(stack, frame, code.len(), fuel,
+                    ins.kind, segment, #[cfg(verus_keep_ghost)] verus_exec_expr!(Ghost(path)));
+                observe.control(&status, segment.ordinal());
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    if matches!(status.0, Ok(ReplayProgress::Moved) | Ok(ReplayProgress::Returned)) {
+                        let b = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
+                        path = path.drive_control(fs@, bytes@, id, before, a, ready, b,
+                            ins.kind, code.len(), status);
+                        if status.0 == Ok(ReplayProgress::Returned) {
+                            path.transitive(before, initial_path@);
+                            assert(path.returned(initial_path@, fs@, bytes@, b, receipt.unwrap()));
+                        }
+                    }
+                }
+                if let Some(done) = receipt {
+                    return Ok(done);
+                }
+                match status.0 {
+                    Ok(ReplayProgress::Moved) => {},
+                    other => {
+                        #[cfg(verus_keep_ghost)]
+                        proof! {
+                            assert(!(ins.kind is Call));
+                            let b = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
+                            dispatch_step(fs@, PRIMITIVES@, id as int, a.vm, ready.vm, b.vm, other);
+                            before.local_stop(initial_path@, fs@, bytes@,
+                                stopped(stack@, *fuel, *heap, *segment, files.view()),
+                                DriveFault::Control(id, ins.pos, ins.kind, local, other));
+                        }
+                        return Err(DriveFault::Control(id, ins.pos, ins.kind, local, other));
+                    },
+                }
+            },
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            path.transitive(before, initial_path@);
+            path.bound(fs@, bytes@);
+            assert(path.v[0] == before.v[0]);
+        }
+        let Some(height) = crate::charge(stack.len(), frame.base) else {
+            return Err(DriveFault::Fetch(id, crate::procedure::FetchFault::Frame));
+        };
+        observe.moved(height, stack.len());
+        if height > VALUE_LIMIT {
+            return Err(DriveFault::Limit(id, ins.pos));
+        }
+    }
 }
 
 const ROUND: [Kind;56] = {
@@ -18245,6 +20884,57 @@ impl BorrowTrace {
         r.pad_close(fs,bytes,t,id,a,end);
     }
 
+    // Isolate the heap projection and digit calls from the route induction.
+    // The guard reads the current count and the body appends exactly its row.
+    #[verifier::spinoff_prover]
+    proof fn prefix_row(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize,i:int)
+        requires self.bound(r,fs,bytes,t,parent,id), 0 <= i < self.loads.len(), i <= 8,
+            self.parent_reads()+4 <= self.heads[i], r.routed(fs,t,self.heads[i],(74+i) as nat),
+            r.points[self.heads[i]].active.slots[3].value == i,
+            borrow_rows(r.points[self.heads[i]].heaps.last(),t,i as nat),
+        ensures i < 8, r.private_steps(fs,t,self.heads[i]+5,self.loads[i]),
+            r.points[self.loads[i]].active.slots[0].value == t,
+            r.points[self.loads[i]+3].active.slots[3].value == i,
+            borrow_rows(r.points[self.loads[i]+3].heaps.last(),t,(i+1) as nat),
+    {
+        let j = self.parent_reads();
+        let d = r.points[j+4].callers.len();
+        assert(self.visit(r,fs,id,d,i));
+        let h = self.heads[i];
+        let p = self.loads[i];
+        r.guard_at(h).test(fs,id,22,51,3,8,r.points[h],r.points[h+5]);
+        assert(i < 8);
+        self.initial(r,fs,bytes,t,parent,id);
+        self.connect(r,fs,bytes,t,parent,id);
+        r.extra_slot(fs,bytes,t,parent,id,j,h+5,2);
+        r.extra_slot(fs,bytes,t,parent,id,j,p,0);
+        r.lengths(fs,bytes,t,h as nat,0);
+        assert(r.points[h].heaps.last().words()[t as int]@.len() == 40+i);
+        r.projection_prefix(fs,bytes,t,h as nat);
+        r.borrow_body(fs,bytes,t,id,d,h+5,self.returns[i],p);
+        r.borrow_push(fs,bytes,t,id,d,h+5,p,i as nat);
+    }
+
+    // Only the push at PC 50 publishes to a watched table.
+    #[verifier::spinoff_prover]
+    proof fn prefix_route(r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        h:int,p:int,d:nat,i:nat)
+        requires r.column_edges(fs,bytes,t), borrow_code(fs,id),
+            r.visits(id,h,22,d), r.visits(id,p,48,d), r.visits(id,p+3,51,d),
+            h+5 <= p && p+8 <= r.ready.len(), r.points[p].active.slots[0].value == t,
+            r.routed(fs,t,h,74+i), r.private_steps(fs,t,h+5,p),
+        ensures r.routed(fs,t,p+8,75+i),
+    {
+        r.site(fs,bytes,t,id,p,48,d,0);
+        r.quiet_counter(fs,bytes,t,id,22,51,3,8,h,false,false);
+        r.quiet_counter(fs,bytes,t,id,22,51,3,8,p+3,true,false);
+        r.through_private(fs,t,h,h+5,74+i);
+        r.through_private(fs,t,h+5,p,74+i);
+        r.through_private(fs,t,p,p+2,74+i);
+        r.publish(fs,t,p+2,74+i);
+        r.through_private(fs,t,p+3,p+8,75+i);
+    }
+
     #[verifier::spinoff_prover]
     proof fn prefix(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,id:usize,k:nat)
         requires self.bound(r,fs,bytes,t,parent,id), k <= self.loads.len(),
@@ -18266,27 +20956,14 @@ impl BorrowTrace {
             let p = self.loads[i];
             let next = self.heads[k as int];
             assert(j+4 <= h && h+5 <= p && next == p+8);
-            r.guard_at(h).test(fs,id,22,51,3,8,r.points[h],r.points[h+5]);
-            assert(i < 8);
-            self.initial(r,fs,bytes,t,parent,id);
-            self.connect(r,fs,bytes,t,parent,id);
-            r.extra_slot(fs,bytes,t,parent,id,j,h+5,2);
-            r.extra_slot(fs,bytes,t,parent,id,j,p,0);
-            r.lengths(fs,bytes,t,h as nat,0);
-            assert(r.points[h].heaps.last().words()[t as int]@.len() == 40+i);
-            r.projection_prefix(fs,bytes,t,h as nat);
-            r.borrow_body(fs,bytes,t,id,d,h+5,self.returns[i],p);
-            r.borrow_push(fs,bytes,t,id,d,h+5,p,i as nat);
-            assert(r.points[p+3].active.slots[3].value == i);
+            self.prefix_row(r,fs,bytes,t,parent,id,i);
             r.tail_at(p+3).increment(fs,id,22,51,3,8,r.points[p+3],r.points[next]);
-            r.site(fs,bytes,t,id,p,48,d,0);
-            r.quiet_counter(fs,bytes,t,id,22,51,3,8,h,false,false);
-            r.through_private(fs,t,h,h+5,(74+i) as nat);
-            r.through_private(fs,t,h+5,p,(74+i) as nat);
-            r.quiet_counter(fs,bytes,t,id,22,51,3,8,p+3,true,false);
-            r.through_private(fs,t,p,p+2,(74+i) as nat);
-            r.publish(fs,t,p+2,(74+i) as nat);
-            r.through_private(fs,t,p+3,next,74+k);
+            if k < self.loads.len() {
+                assert(self.visit(r,fs,id,d,k as int));
+            } else {
+                assert(next == self.heads.last());
+            }
+            Self::prefix_route(r,fs,bytes,t,id,h,p,d,i as nat);
         }
     }
 
@@ -20418,6 +23095,51 @@ impl RowTrace {
         }
     }
 
+    // Stop at the recorded equality result, before If consumes it.
+    #[verifier::spinoff_prover]
+    proof fn clock_compare(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,r:int)
+        requires self.table_path(fs,bytes,t), 0 <= r && r+3 <= self.ready.len(), ({
+            let a = self.points[r].active;
+            let b = self.points[r+1].active;
+            let c = self.points[r+2].active;
+            let e = self.points[r+3].active;
+            let code = fs[parent as int].code@;
+            let pc = a.vm.frame.pc as int;
+            &&& a.id == parent && parent < fs.len() && pc+2 < code.len()
+            &&& code[pc].kind == Kind::Local(Local::Get(7))
+            &&& code[pc+1].kind == Kind::Local(Local::Push(14))
+            &&& code[pc+2].kind == Kind::Op(10)
+            &&& parse_local(fs,parent,a.vm,b.vm,a.slots,b.slots)
+            &&& parse_local(fs,parent,b.vm,c.vm,b.slots,c.slots)
+            &&& blank_op(fs,parent,c.vm,e.vm)
+        }),
+        ensures ({
+            let a = self.points[r];
+            let e = self.points[r+3];
+            let s = e.active.vm.stack;
+            &&& e.active.id == parent && e.callers == a.callers && e.heaps == a.heaps
+            &&& e.active.slots == a.active.slots
+            &&& e.active.vm.frame.pc == a.active.vm.frame.pc+3
+            &&& e.active.vm.fuel+6 == a.active.vm.fuel
+            &&& s == a.active.vm.stack.push(s.last())
+            &&& s.last().value == (a.active.slots[7].value == 14) as u64
+        }),
+    {
+        let a = self.points[r];
+        let b = self.points[r+1];
+        let c = self.points[r+2];
+        let e = self.points[r+3];
+        let s = a.active.vm.stack;
+        let word = a.active.slots[7];
+        self.read_table(fs,bytes,t,r,7);
+        assert(self.edge(fs,bytes,r+1));
+        assert(b.moved(fs,bytes,c,self.ready[r+1]));
+        assert(c.active.vm.stack == s.push(word).push(arg(14)));
+        assert(self.edge(fs,bytes,r+2));
+        assert(c.moved(fs,bytes,e,self.ready[r+2]));
+        blank_binary(fs,parent,c.active.vm,e.active.vm,s,word,arg(14),10);
+    }
+
     #[verifier::spinoff_prover]
     proof fn clock_arm(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
         requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t),
@@ -20437,28 +23159,100 @@ impl RowTrace {
     {
         let r = self.ready.len()-12;
         let a = self.points[r];
-        let b = self.points[r+1];
-        let c = self.points[r+2];
         let e = self.points[r+3];
         let z = self.points[r+4];
         let s = a.active.vm.stack;
-        let l = a.active.slots;
-        assert(a.active.id == parent && l.len() == 36) by {
+        assert(a.active.id == parent) by {
             self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
         }
-        self.read_table(fs,bytes,t,r,7);
-        assert(self.edge(fs,bytes,r+1));
-        assert(b.moved(fs,bytes,c,self.ready[r+1]));
-        assert(c.active.vm.stack == s.push(l[7]).push(arg(14)));
-        assert(self.edge(fs,bytes,r+2));
-        assert(c.moved(fs,bytes,e,self.ready[r+2]));
-        blank_binary(fs,parent,c.active.vm,e.active.vm,s,l[7],arg(14),10);
+        self.clock_compare(fs,bytes,t,parent,r);
         assert(self.edge(fs,bytes,r+3));
         assert(e.moved(fs,bytes,z,self.ready[r+3]));
-        assert(z.callers == e.callers && e.callers == c.callers && c.callers == b.callers && b.callers == a.callers);
-        assert(l[7].value == 14);
         assert(e.active.vm.stack.last().value == 1);
         assert(ext_equal(e.active.vm.stack.drop_last(),s));
+    }
+
+    // Four consecutive reads compose without changing the slots they read.
+    #[verifier::spinoff_prover]
+    proof fn clock_read_four(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,i:int,
+        k0:usize,k1:usize,k2:usize,k3:usize)
+        requires self.table_path(fs,bytes,t), 0 <= i && i+4 <= self.ready.len(), ({
+            let a = self.points[i].active;
+            let pc = a.vm.frame.pc as int;
+            let code = fs[parent as int].code@;
+            &&& a.id == parent && parent < fs.len() && pc+3 < code.len()
+            &&& code[pc].kind == Kind::Local(Local::Get(k0))
+            &&& code[pc+1].kind == Kind::Local(Local::Get(k1))
+            &&& code[pc+2].kind == Kind::Local(Local::Get(k2))
+            &&& code[pc+3].kind == Kind::Local(Local::Get(k3))
+        }),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[i+4];
+            let l = a.active.slots;
+            &&& b.active.id == parent && b.callers == a.callers && b.active.slots == l
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+4
+            &&& b.active.vm.stack == a.active.vm.stack.push(l[k0 as int]).push(l[k1 as int])
+                .push(l[k2 as int]).push(l[k3 as int])
+        }),
+    {
+        self.read_table(fs,bytes,t,i,k0);
+        self.read_table(fs,bytes,t,i+1,k1);
+        self.read_table(fs,bytes,t,i+2,k2);
+        self.read_table(fs,bytes,t,i+3,k3);
+    }
+
+    #[verifier::opaque]
+    spec fn clock_read_records(self,fs:Seq<Function>,parent:usize,j:int) -> bool {
+        forall |i:int| j <= i < j+8 ==> {
+            let a = (#[trigger] self.points[i]).active;
+            let b = self.points[i+1].active;
+            parse_local(fs,parent,a.vm,b.vm,a.slots,b.slots)
+        }
+    }
+
+    // Each local instruction costs one tick in the VM's recorded data step.
+    #[verifier::spinoff_prover]
+    proof fn clock_read_fuel(self,fs:Seq<Function>,parent:usize,j:int,n:int)
+        requires self.clock_read_records(fs,parent,j), 0 <= n <= 8,
+        ensures self.points[j+n].active.vm.fuel+n == self.points[j].active.vm.fuel,
+        decreases n,
+    {
+        if n > 0 {
+            self.clock_read_fuel(fs,parent,j,n-1);
+            reveal(RowTrace::clock_read_records);
+            let a = self.points[j+n-1].active;
+            let b = self.points[j+n].active;
+            assert(parse_local(fs,parent,a.vm,b.vm,a.slots,b.slots));
+            assert(b.vm.fuel+1 == a.vm.fuel);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn clock_push_sequence(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,
+        clock:usize,pc:int)
+        requires self.table_path(fs,bytes,t), clock_site(fs,parent,clock,pc), ({
+            let j = self.ready.len()-8;
+            let a = self.points[j].active;
+            &&& 0 <= j && a.id == parent && a.vm.frame.pc+8 == pc
+            &&& self.clock_read_records(fs,parent,j)
+        }),
+        ensures ({
+            let a = self.points[self.ready.len()-8].active;
+            let m = a.slots;
+            let b = self.points.last().active;
+            &&& self.points.last().callers == self.points[self.ready.len()-8].callers
+            &&& b.id == parent && b.kind(fs) == Kind::Call(clock)
+            &&& b.vm.frame.pc == a.vm.frame.pc+8 && b.vm.fuel+8 == a.vm.fuel
+            &&& b.vm.stack == a.vm.stack.push(m[8]).push(m[9]).push(m[23]).push(m[24])
+                .push(m[25]).push(m[26]).push(m[28]).push(m[3])
+        }),
+    {
+        let j = self.ready.len()-8;
+        self.clock_read_four(fs,bytes,t,parent,j,8,9,23,24);
+        self.clock_read_four(fs,bytes,t,parent,j+4,25,26,28,3);
+        self.clock_read_fuel(fs,parent,j,8);
+        assert(self.points.last() == self.points[j+8]);
     }
 
     #[verifier::spinoff_prover]
@@ -20481,15 +23275,10 @@ impl RowTrace {
         }),
     {
         let j = self.ready.len()-8;
-        self.read_table(fs,bytes,t,j,8);
-        self.read_table(fs,bytes,t,j+1,9);
-        self.read_table(fs,bytes,t,j+2,23);
-        self.read_table(fs,bytes,t,j+3,24);
-        self.read_table(fs,bytes,t,j+4,25);
-        self.read_table(fs,bytes,t,j+5,26);
-        self.read_table(fs,bytes,t,j+6,28);
-        self.read_table(fs,bytes,t,j+7,3);
-        assert(self.points.last() == self.points[j+8]);
+        assert(self.clock_read_records(fs,parent,j)) by {
+            reveal(RowTrace::clock_read_records);
+        }
+        self.clock_push_sequence(fs,bytes,t,parent,clock,self.points[j-4].active.vm.frame.pc+12);
     }
 
     /// Capture the actual stack and the origin of each word. The cost already
@@ -23086,7 +25875,7 @@ impl RowTrace {
 }
 }
 
-const PROGRAM_PREFIX: &[u8;7] = b"program";
+const PROGRAM_PREFIX: &[u8;7] = &[b'p',b'r',b'o',b'g',b'r',b'a',b'm'];
 
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
@@ -23400,7 +26189,8 @@ fn check_ordered_index(fs:&[Function],bytes:&[u8],id:usize) -> bool {
 
 const PART_PREFIX: &[u8;4] = b"part";
 const PART_EXTENSION: &[u8;4] = b".o64";
-pub const RUST_EXTENSION: &[u8;3] = b".rs";
+pub const RUST_EXTENSION: &[u8;3] = &[b'.',b'r',b's'];
+pub const BAD_GENESIS: &[u8;44] = b"column proofs require the MM0 column genesis";
 const HIT_PREFIX: &[u8;4] = &[b'h',b'i',b't',b' '];
 const STEP_PREFIX: &[u8;5] = &[b's',b't',b'e',b'p',b' '];
 
@@ -23721,6 +26511,32 @@ pub closed spec fn render_row_args_code(fs:Seq<Function>,render:usize) -> bool {
     &&& c[62].kind == Kind::End(Some(31))
 }
 
+// This branch tests the size of the already loaded column specification.
+// An equal size does not identify the bytes accepted by a receiver.
+pub closed spec fn render_genesis_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
+    let c = fs[render as int].code@;
+    &&& render < fs.len() && c.len() > 13
+    &&& c[4].kind == Kind::Local(Local::Push(2)) && c[5].kind == Kind::Op(13)
+    &&& c[6].kind == Kind::Local(Local::Push(GENESIS_BYTES)) && c[7].kind == Kind::Op(10)
+    &&& c[8].kind == Kind::Call(0) && c[9].kind == Kind::If(13)
+    &&& column_text(c[10].kind,bytes,BAD_GENESIS@)
+    &&& c[11].kind == Kind::Op(23) && c[12].kind == Kind::End(None)
+}
+
+pub closed spec fn render_runtime_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize,machine:usize) -> bool {
+    let c = fs[render as int].code@;
+    &&& machine < render < fs.len() && c.len() > 26
+    &&& fs[machine as int].args == 2 && fs[machine as int].slots >= 2
+    &&& c[13].kind == Kind::Local(Local::Get(3)) && c[14].kind == Kind::Op(13)
+    &&& c[15].kind == Kind::Call(0) && c[16].kind == Kind::If(26)
+    &&& c[17].kind == Kind::Local(Local::Get(3)) && c[18].kind == Kind::Local(Local::Push(1))
+    &&& c[19].kind == Kind::Call(machine) && c[20].kind == Kind::Op(22)
+    &&& c[21].kind == Kind::Local(Local::Get(3))
+    &&& column_text(c[22].kind,bytes,crate::business_render::ENTRY@.take(10))
+    &&& c[23].kind == Kind::Call(13) && c[24].kind == Kind::Op(22)
+    &&& c[25].kind == Kind::End(None)
+}
+
 pub closed spec fn render_publish_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
     let c = fs[render as int].code@;
     let writer = called_at(fs,render,70);
@@ -23862,6 +26678,33 @@ fn check_render_publish(fs:&[Function],bytes:&[u8],render:usize) -> bool {
         && check_column_text(c[68].kind,bytes,RUST_EXTENSION)
         && matches!(c[69].kind,Kind::Local(Local::Get(6)))
         && writer < render && check_publish(fs,writer) && matches!(c[71].kind,Kind::Op(22))
+}
+
+// The host resolves machine in the same parsed source. The ordered
+// publication check already binds not, output_line and its newline.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> render_runtime_code(fs@,bytes@,render,machine),
+        ok ==> render_genesis_code(fs@,bytes@,render),
+))]
+pub fn check_render_runtime(fs:&[Function],bytes:&[u8],render:usize,machine:usize) -> bool {
+    use Local::{Get,Push};
+    if render >= fs.len() || machine >= render { return false; }
+    let c = &fs[render].code;
+    let entry: &[u8] = crate::business_render::ENTRY;
+    c.len() > 26 && fs[machine].args == 2 && fs[machine].slots >= 2
+        && matches!(c[4].kind,Kind::Local(Push(2))) && matches!(c[5].kind,Kind::Op(13))
+        && matches!(c[6].kind,Kind::Local(Push(GENESIS_BYTES))) && matches!(c[7].kind,Kind::Op(10))
+        && matches!(c[8].kind,Kind::Call(0)) && matches!(c[9].kind,Kind::If(13))
+        && check_column_text(c[10].kind,bytes,BAD_GENESIS)
+        && matches!(c[11].kind,Kind::Op(23)) && matches!(c[12].kind,Kind::End(None))
+        && matches!(c[13].kind,Kind::Local(Get(3))) && matches!(c[14].kind,Kind::Op(13))
+        && matches!(c[15].kind,Kind::Call(0)) && matches!(c[16].kind,Kind::If(26))
+        && matches!(c[17].kind,Kind::Local(Get(3))) && matches!(c[18].kind,Kind::Local(Push(1)))
+        && matches!(c[19].kind,Kind::Call(k) if k == machine) && matches!(c[20].kind,Kind::Op(22))
+        && matches!(c[21].kind,Kind::Local(Get(3)))
+        && check_column_text(c[22].kind,bytes,entry.split_at(10).0)
+        && matches!(c[23].kind,Kind::Call(13)) && matches!(c[24].kind,Kind::Op(22))
+        && matches!(c[25].kind,Kind::End(None))
 }
 
 // Both main and ordered call this render. Follow its actual call into
@@ -24466,12 +27309,15 @@ impl RustRowLoop {
     }
 
     #[verifier::spinoff_prover]
-    proof fn rust_row_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,row:usize,b:RowPoint,
+    proof fn rust_row_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,row:usize,
         source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int,n:int)
         requires render_rust_operand_code(fs,bytes,render),
             fs[render as int].code@[56].kind == Kind::Call(row),
-            self.steps(fs,bytes,row,b), self.entry(row,source,nodes,obs,views,i),
+            self.load.steps(fs,row,0,6), self.entry(row,source,nodes,obs,views,i),
+            self.points.len() == self.passes.len()+1,
+            forall |j:int| 0 <= j < n ==> #[trigger] self.passes[j].steps(
+                fs,bytes,row,self.points[j],self.points[j+1]),
             0 <= n <= self.passes.len(),
         ensures self.prefix(crate::business_graph::statement(nodes[i],i),n),
         decreases n,
@@ -24484,7 +27330,7 @@ impl RustRowLoop {
             assert(ext_equal(h.words()[d]@,h.words()[d]@+Self::fields(r,0)));
             return;
         }
-        self.rust_row_prefix(fs,bytes,render,row,b,source,nodes,obs,views,i,n-1);
+        self.rust_row_prefix(fs,bytes,render,row,source,nodes,obs,views,i,n-1);
         let a = self.points[n-1];
         let c = self.points[n];
         let pass = self.passes[n-1];
@@ -24554,12 +27400,12 @@ impl RustRowLoop {
         let q = self.points.last();
         let r = crate::business_graph::statement(nodes[i],i);
         assert(row == called_at(fs,render,56));
-        self.rust_row_prefix(fs,bytes,render,row,b,source,nodes,obs,views,i,n as int);
+        self.rust_row_prefix(fs,bytes,render,row,source,nodes,obs,views,i,n as int);
         self.exit.test(fs,row,32,54,6,3,q,b);
         assert(n == 3);
         assert forall |j:int| 0 <= j <= 3 implies
             (#[trigger] self.points[j]).active.slots[6].value == j by {
-            self.rust_row_prefix(fs,bytes,render,row,b,source,nodes,obs,views,i,j);
+            self.rust_row_prefix(fs,bytes,render,row,source,nodes,obs,views,i,j);
         }
         let x = crate::business_render::operand_bytes(r.x);
         let y = crate::business_render::operand_bytes(r.y);
@@ -24698,6 +27544,7 @@ impl SumPart {
             let s = b.active.vm.stack;
             &&& b.heaps.len() == a.heaps.len()+2 && b.heaps.last() == a.heaps.last()
             &&& m.len() == 12 && m.take(10) == l.take(10) && s[s.len()-5] == l[6]
+            &&& s[s.len()-3] == m[11] && s[s.len()-2] == l[4] && s.last() == l[9]
             &&& m[10].value == i && m[11].value == l[2].value+nodes[i].op
             &&& b.callers == a.callers && b.active.vm.frame.base == a.active.vm.frame.base
             &&& b.active.vm.frame.depth == a.active.vm.frame.depth
@@ -25624,7 +28471,9 @@ impl RowTrace {
     }
 
     proof fn main_mode_branch(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,p:int)
-        requires main_render_code(fs,bytes,main,id,render), self.main_launch(fs,main),
+        requires main_render_code(fs,bytes,main,id,render),
+            self.points.len() >= 9, self.ready.len() >= 8, self.main_mode_test(fs,main,p),
+            self.ready[p].stack.last().value <= 2,
             p == 0 || p == 4, ({
                 let a = self.points[p];
                 &&& a.active.id == main && a.active.vm.frame.pc == 2*p
@@ -25634,7 +28483,7 @@ impl RowTrace {
         ensures ({
             let a = self.points[p];
             let b = self.points[p+4];
-            let ordered = self.ready[0].stack.last().value == 2;
+            let ordered = self.ready[p].stack.last().value == 2;
             &&& init_frame(a,b,if p == 0 {8int} else if ordered {12int} else {18int},8)
             &&& b.heaps == a.heaps && b.active.slots == a.active.slots
         }),
@@ -26831,12 +29680,12 @@ impl RuleScan {
     spec fn first(self) -> RowPoint {
         RowPoint {
             active:RowFrame {vm:self.run.entry.first,..self.run.entry.head},
-            heaps:seq![self.run.heap[0]], callers:self.entered.callers,
+            heaps:seq![self.run.heap[0]], ..self.entered
         }
     }
 
     spec fn last(self) -> RowPoint {
-        RowPoint {active:self.load, heaps:self.run.heap, callers:self.entered.callers}
+        RowPoint {active:self.load, heaps:self.run.heap, ..self.entered}
     }
 }
 
@@ -31648,6 +34497,3938 @@ impl RenderLoop {
     }
 }
 
+impl SumPart {
+    // Both the newly produced and the reused runtime reach the same
+    // straight-line copy. The new handle is determined by buf, not by
+    // the caller's previous value in slot 6.
+    #[verifier::spinoff_prover]
+    proof fn render_copy_buffer(self,fs:Seq<Function>,render:usize)
+        requires render_writes(fs,render), render_row_args_code(fs,render),
+            self.steps(fs,render,26,31), ({
+                let a = self.at[26];
+                let h = a.heaps.last();
+                &&& a.active.id == render && a.active.vm.frame.pc == 26 && a.active.slots.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && h.valid() && 0 < a.active.slots[3].value < h.words().len()
+            }),
+        ensures ({
+            let a = self.at[26];
+            let b = self.at[31];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            &&& init_frame(a,b,31,8)
+            &&& b.active.slots == a.active.slots.update(6,arg(h.words().len() as u64))
+            &&& b.active.slots[6].value == h.words().len()
+            &&& h.added(&z,h.words()[a.active.slots[3].value as int]@)
+        }),
+    {
+        let c = fs[render as int].code@;
+        assert(render_write_site(c,30));
+        let v = self.at;
+        let a = v[26];
+        let h = a.heaps.last();
+        let d = h.words().len() as int;
+        let r = a.active.slots[3].value as int;
+        let s = a.active.vm.stack;
+        let k = s.len() as int;
+        self.execute(fs,render,26,Kind::Op(12));
+        a.allocate_word(fs,seq![],v[27],self.ready[26]);
+        self.execute(fs,render,27,Kind::Local(Local::Set(6)));
+        assert(ext_equal(v[28].active.vm.stack,s));
+        self.execute(fs,render,28,Kind::Local(Local::Get(6)));
+        self.execute(fs,render,29,Kind::Local(Local::Get(3)));
+        crate::buffer_rules::replay_limits();
+        let args = v[30].active.vm.stack;
+        assert(args[k].value == d && args[k+1].value == r);
+        assert(ext_equal(args.take(k),s));
+        self.execute(fs,render,30,Kind::Op(17));
+        v[30].append_buffer(fs,v[31],self.ready[30]);
+        let m = v[30].heaps.last();
+        let z = v[31].heaps.last();
+        assert(m.words()[r] == h.words()[r]);
+        assert(ext_equal(z.words()[d]@,h.words()[r]@));
+        assert forall |j:int| 0 <= j < d implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == m.words()[j]);
+        }
+    }
+}
+
+impl RenderLoop {
+    #[verifier::spinoff_prover]
+    proof fn render_copy_start(self,fs:Seq<Function>,render:usize,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,
+        runtime:Seq<u8>,prefix:Seq<u8>,copy:SumPart)
+        requires render_writes(fs,render), render_row_args_code(fs,render),
+            copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
+            ({
+                let a = copy.at[26];
+                let h = a.heaps.last();
+                let l = a.active.slots;
+                &&& a.active.id == render && a.active.vm.frame.pc == 26 && l.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base && l[9].value == 0
+                &&& a.heaps.len() > 0 && op_names_table(h,l[2].value as int)
+                &&& 0 < l[1].value < h.words().len() && h.words()[l[1].value as int]@ == ascii_column(prefix)
+                &&& 0 < l[3].value < h.words().len()
+                &&& h.words()[l[3].value as int]@ == ascii_column(runtime+crate::business_render::ENTRY@)
+                &&& 0 < l[4].value < h.words().len()
+                &&& crate::business_input::bound_rows(source,h.words()[l[4].value as int]@,nodes,obs,views)
+            }),
+        ensures render_row_state(self.at(0),render,31,source,nodes,obs,views,0), ({
+            let a = copy.at[26];
+            let b = self.at(0);
+            let h = a.heaps.last();
+            let m = b.heaps.last();
+            &&& init_frame(a,b,31,8) && b.active.slots[6].value == h.words().len()
+            &&& b.active.slots == a.active.slots.update(6,arg(h.words().len() as u64))
+            &&& m.words()[a.active.slots[1].value as int] == h.words()[a.active.slots[1].value as int]
+            &&& m.words()[a.active.slots[3].value as int] == h.words()[a.active.slots[3].value as int]
+            &&& h.added(&m,h.words()[a.active.slots[3].value as int]@)
+        }),
+    {
+        copy.render_copy_buffer(fs,render);
+        let a = copy.at[26];
+        let h = a.heaps.last();
+        let m = self.at(0).heaps.last();
+        let n = a.active.slots[2].value as int;
+        crate::buffer_rules::replay_limits();
+        assert(retains(&h,&m,n as u64,(n+34) as nat));
+        main_names_preserve(h,m,n);
+        assert(m.words()[a.active.slots[4].value as int] == h.words()[a.active.slots[4].value as int]);
+        assert(m.words()[a.active.slots[1].value as int] == h.words()[a.active.slots[1].value as int]);
+        assert(render_row_state(self.at(0),render,31,source,nodes,obs,views,0));
+    }
+
+    /// Join either prepared runtime to the actual Rust publication.
+    /// The caller supplies the parse result and the runtime with its
+    /// entry line. Neither the output buffer nor its contents are inputs.
+    #[verifier::spinoff_prover]
+    pub proof fn render_copy_publish(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,
+        runtime:Seq<u8>,prefix:Seq<u8>,copy:SumPart,tail:RenderPublish)
+        requires render_writes(fs,render), render_rust_operand_code(fs,bytes,render),
+            render_publish_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered),
+            copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
+            self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
+            ({
+                let a = copy.at[26];
+                let h = a.heaps.last();
+                let l = a.active.slots;
+                &&& a.active.id == render && a.active.vm.frame.pc == 26 && l.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base && l[9].value == 0
+                &&& a.heaps.len() > 0 && op_names_table(h,l[2].value as int)
+                &&& 0 < l[1].value < h.words().len() && h.words()[l[1].value as int]@ == ascii_column(prefix)
+                &&& 0 < l[3].value < h.words().len()
+                &&& h.words()[l[3].value as int]@ == ascii_column(runtime+crate::business_render::ENTRY@)
+                &&& 0 < l[4].value < h.words().len()
+                &&& crate::business_input::bound_rows(source,h.words()[l[4].value as int]@,nodes,obs,views)
+            }),
+        ensures self.visits.len() == nodes.len(), ({
+            let a = copy.at[26];
+            let h = a.heaps.last();
+            let d = h.words().len() as int;
+            let w = tail.writer;
+            let z = w.heaps.last();
+            let l = w.active.slots;
+            let body = crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            &&& render_row_state(self.at(0),render,31,source,nodes,obs,views,0)
+            &&& init_frame(a,self.at(0),31,8) && self.at(0).active.slots[6].value == d
+            &&& fs[render as int].code@[70].kind == Kind::Call(w.active.id) && publish_code(fs,w.active.id)
+            &&& w.active.vm.frame.pc == 0 && w.active.vm.stack == a.active.vm.stack
+            &&& w.active.vm.frame.base == a.active.vm.frame.base
+            &&& w.active.vm.frame.depth == a.active.vm.frame.depth+1
+            &&& w.active.vm.fuel+346int*nodes.len()+47 == a.active.vm.fuel
+            &&& w.heaps.len() > 0 && z.valid() && d+1 < z.words().len()
+            &&& l.len() == 4 && l[0] == a.active.slots[1] && l[2].value == d
+            &&& 0 < l[0].value < d && l[1].value+1 == z.words().len()
+            &&& z.words()[l[0].value as int]@ == ascii_column(prefix)
+            &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+            &&& z.words()[d]@ == ascii_column(runtime+body)
+            &&& forall |j:int| 0 <= j < d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        self.render_copy_start(fs,render,source,nodes,obs,views,runtime,prefix,copy);
+        let a = copy.at[26];
+        let h = a.heaps.last();
+        let m = self.at(0).heaps.last();
+        self.render_publish_rust(fs,bytes,ordered,render,source,nodes,obs,views,runtime,prefix,tail);
+        let z = tail.writer.heaps.last();
+        assert forall |j:int| 0 <= j < h.words().len() implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == m.words()[j]);
+        }
+    }
+}
+
+/// The successful initializer has two paths. Only the path that
+/// enters machine needs witnesses for its body and the entry line.
+pub struct RenderRuntime {
+    pub body: SumPart,
+    pub neg: NegCall,
+    pub machine: RowTrace,
+    pub line: SumPart,
+    pub newline: SumPart,
+}
+
+impl RenderRuntime {
+    // A trace from entry of machine to its first return. The caller
+    // supplies the generated prefix and the write footprint, not the
+    // state of render after resumption, nor the bytes of its entry line.
+    #[verifier::opaque]
+    pub closed spec fn machine_steps(self,fs:Seq<Function>,bytes:Seq<u8>,runtime:Seq<u8>) -> bool {
+        self.body.at[19].call(fs,self.machine.points[0]) && self.machine_body(fs,bytes,runtime)
+    }
+
+    spec fn machine_body(self,fs:Seq<Function>,bytes:Seq<u8>,runtime:Seq<u8>) -> bool {
+        let x = self.body;
+        let v = x.at;
+        let r = self.machine;
+        let a = r.points[0];
+        let b = r.points.last();
+        let d = a.active.slots[0].value;
+        &&& b.resume(fs,v[20])
+        &&& r.parse_write_inside(fs,0,r.ready.len() as int,a.callers.len())
+        &&& b.callers.len() == a.callers.len()
+        &&& r.kept_path(fs,bytes,0,d as nat)
+        &&& d < u64::MAX && r.kept_path(fs,bytes,(d+1) as u64,a.heaps.last().words().len())
+        &&& b.heaps.last().words()[d as int]@ == ascii_column(runtime)
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn steps(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,runtime:Seq<u8>) -> bool {
+        let x = self.body;
+        let v = x.at;
+        &&& v.len() > 26 && x.steps(fs,render,13,15)
+        &&& self.neg.caller == v[15] && self.neg.next == v[16] && self.neg.steps(fs,0)
+        &&& if v[16].active.vm.stack.last().value == 0 {
+            string_dispatch(fs,render,v[16],v[26])
+        } else {
+            &&& string_dispatch(fs,render,v[16],v[17])
+            &&& x.steps(fs,render,17,19) && self.machine_steps(fs,bytes,runtime)
+            &&& self.after_machine(fs,bytes,render)
+        }
+    }
+
+    spec fn after_machine(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
+        let x = self.body;
+        let v = x.at;
+        &&& x.steps(fs,render,20,22) && OrderedTransition::discard(v[20],fs,x.ready[20])
+        &&& self.after_drop(fs,bytes,render)
+    }
+
+    spec fn after_drop(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
+        let x = self.body;
+        let v = x.at;
+        &&& x.steps(fs,render,21,22)
+        &&& v[22].moved(fs,bytes,v[23],x.ready[22])
+        &&& self.line.output_line_steps(fs,self.newline,v[23],v[24])
+        &&& x.steps(fs,render,24,25) && OrderedTransition::discard(v[24],fs,x.ready[24])
+        &&& string_dispatch(fs,render,v[25],v[26])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_runtime_test(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,machine:usize,
+        runtime:Seq<u8>)
+        requires render_runtime_code(fs,bytes,render,machine), neg_code(fs,0),
+            self.steps(fs,bytes,render,runtime), ({
+                let a = self.body.at[13];
+                &&& a.active.vm.frame.pc == 13 && a.active.slots.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures ({
+            let v = self.body.at;
+            let a = v[13];
+            let d = a.active.slots[3].value as int;
+            let h = a.heaps.last();
+            let first = h.words()[d]@.len() == 0;
+            let p = if first {17int} else {26int};
+            &&& 0 < d < h.words().len()
+            &&& init_frame(a,v[p],p,12) && v[p].active.slots == a.active.slots
+            &&& v[p].heaps.last() == h
+            &&& first == (v[16].active.vm.stack.last().value != 0)
+        }),
+    {
+        reveal(RenderRuntime::steps);
+        let x = self.body;
+        let v = x.at;
+        let s = v[13].active.vm.stack;
+        let d = v[13].active.slots[3].value as int;
+        let h = v[13].heaps.last();
+        x.execute(fs,render,13,Kind::Local(Local::Get(3)));
+        x.execute(fs,render,14,Kind::Op(13));
+        v[14].rule_guard_length(fs,v[15],x.ready[14]);
+        assert(ext_equal(v[14].active.vm.stack.drop_last(),s));
+        assert(v[15].active.vm.stack == s.push(arg(h.words()[d]@.len() as u64)));
+        self.neg.advance(fs,0);
+        assert(ext_equal(v[15].active.vm.stack.take(s.len() as int),s));
+        assert(ext_equal(v[16].active.vm.stack.drop_last(),s));
+        assert(v[16].active.vm.stack.last().value == (h.words()[d]@.len() == 0) as u64);
+        if v[16].active.vm.stack.last().value == 0 {
+            assert(h.words()[d]@.len() != 0);
+        } else {
+            assert(v[17].active.vm.frame.pc == 17);
+            assert(h.words()[d]@.len() == 0);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_runtime_line(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        machine:usize,runtime:Seq<u8>)
+        requires render_runtime_code(fs,bytes,render,machine), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered), self.steps(fs,bytes,render,runtime),
+            self.body.at[16].active.vm.stack.last().value != 0, ({
+                let a = self.body.at[21];
+                let h = a.heaps.last();
+                &&& a.active.vm.frame.pc == 21 && a.active.slots.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && h.valid() && 0 < a.active.slots[3].value < h.words().len()
+            }),
+        ensures ({
+            let a = self.body.at[21];
+            let b = self.body.at[26];
+            let d = a.active.slots[3].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            &&& init_frame(a,b,26,22) && b.active.slots == a.active.slots
+            &&& z.words().len() == h.words().len()+1 && h.grew(&z,21)
+            &&& z.words()[d]@ == h.words()[d]@+ascii_column(crate::business_render::ENTRY@)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        reveal(RenderRuntime::steps);
+        let x = self.body;
+        let v = x.at;
+        let a = v[21];
+        let s = a.active.vm.stack;
+        let k = s.len() as int;
+        let h = a.heaps.last();
+        let n = h.words().len() as int;
+        let d = a.active.slots[3].value as int;
+        let entry = crate::business_render::ENTRY@;
+        x.execute(fs,render,21,Kind::Local(Local::Get(3)));
+        v[22].literal_bytes(fs,bytes,v[23],x.ready[22],entry.take(10));
+        crate::buffer_rules::replay_limits();
+        let args = v[23].active.vm.stack;
+        assert(args[k] == a.active.slots[3] && args[k+1].value == n);
+        assert(ext_equal(args.take(k),s));
+        self.line.output_line(fs,bytes,ordered,self.newline,v[23],v[24]);
+        x.execute(fs,render,24,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(v[24].moved(fs,seq![],v[25],x.ready[24]));
+        assert(ext_equal(v[25].active.vm.stack,s));
+        let y = v[23].heaps.last();
+        let z = v[26].heaps.last();
+        assert(y.words()[d] == h.words()[d]);
+        crate::business_render::finish_row_lf();
+        assert(ext_equal(ascii_column(entry.take(10)).push(10),ascii_column(entry)));
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+ascii_column(entry)));
+        assert forall |j:int| 0 <= j < n && j != d implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == y.words()[j]);
+        }
+    }
+}
+
+impl RowTrace {
+    // The mask proof tracks the complete suspended stack, including
+    // origins. Here no protected range is needed for stack restoration.
+    #[verifier::spinoff_prover]
+    proof fn render_runtime_frame(self,s:RenderScope,bytes:Seq<u8>,d:u64,j:nat)
+        requires s.checked(), self.kept_path(s.fs,bytes,0,d as nat),
+            self.points[0].heaps.len() > 0, self.points[0].heaps.last().valid(),
+            s.live(self.points[0]), s.hi <= self.points[0].heaps.last().words().len(),
+            s.depth+1 == self.points[0].callers.len(), j <= self.ready.len(),
+            self.parse_write_inside(s.fs,0,self.ready.len() as int,self.points[0].callers.len()),
+        ensures s.live(self.points[j as int]),
+            self.points[j as int].active.vm.fuel <= self.points[0].active.vm.fuel,
+            self.points[j as int].callers.len() > s.depth,
+            self.points[j as int].callers.take(s.depth as int+1) == self.points[0].callers,
+        decreases j,
+    {
+        let q = self.points[j as int];
+        let k = s.depth as int+1;
+        if j == 0 {
+            assert(ext_equal(q.callers.take(k),q.callers));
+        } else {
+            let i = j-1;
+            self.render_runtime_frame(s,bytes,d,i as nat);
+            let p = self.points[i];
+            assert(self.edge(s.fs,bytes,i));
+            if p.call(s.fs,q) {
+                s.helper_call(p,q);
+            } else if p.resume(s.fs,q) {
+                assert(p.callers.len() > k);
+                s.helper_resume(p,q);
+            } else {
+                self.table_prefix(s.fs,bytes,0,d as nat,i as nat);
+                s.helper_move(p,q,bytes,self.ready[i]);
+            }
+            assert(q.active.vm.fuel <= p.active.vm.fuel);
+            assert(ext_equal(q.callers.take(k),p.callers.take(k)));
+        }
+    }
+}
+
+impl RenderRuntime {
+    // M includes the two argument transfers. It is measured between
+    // this call and its own return, not assigned a fixed test price.
+    pub closed spec fn machine_cost(self) -> int {
+        self.body.at[19].active.vm.fuel - self.machine.points.last().active.vm.fuel
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_runtime_resume(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,machine:usize,
+        runtime:Seq<u8>,m:Seq<RenderMask>)
+        requires render_runtime_code(fs,bytes,render,machine), render_masks(fs,m,render),
+            valid_program(fs,PRIMITIVES@), self.machine_steps(fs,bytes,runtime), ({
+                let p = self.body.at[19];
+                &&& p.active.id == render && p.active.vm.frame.pc == 19
+                &&& p.active.slots.len() == fs[render as int].slots
+                &&& p.active.vm.stack.len() == p.active.vm.frame.base+2
+                &&& p.heaps.len() > 0 && p.heaps.last().valid()
+                &&& 0 < p.active.vm.stack[p.active.vm.frame.base as int].value < p.heaps.last().words().len()
+            }),
+        ensures ({
+            let p = self.body.at[19];
+            let b = self.body.at[20];
+            let a = self.machine.points[0].active;
+            let h = p.heaps.last();
+            let z = b.heaps.last();
+            let k = p.active.vm.frame.base as int;
+            let d = p.active.vm.stack[k].value as int;
+            &&& a.id == machine && a.slots[0] == p.active.vm.stack[k] && a.slots[1] == p.active.vm.stack[k+1]
+            &&& b.callers == p.callers && b.active.id == render && b.active.vm.frame.pc == 20
+            &&& b.active.slots == p.active.slots && b.active.vm.frame.base == k
+            &&& b.active.vm.frame.depth == p.active.vm.frame.depth
+            &&& b.active.vm.stack.len() == k+1 && b.active.vm.stack.take(k) == p.active.vm.stack.take(k)
+            &&& b.active.vm.fuel+self.machine_cost() == p.active.vm.fuel && self.machine_cost() >= 2
+            &&& b.heaps.len() > 0 && z.valid() && h.words().len() <= z.words().len()
+            &&& z.words()[d]@ == ascii_column(runtime)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        reveal(RenderRuntime::machine_steps);
+        let r = self.machine;
+        let p = self.body.at[19];
+        let b = self.body.at[20];
+        let a = r.points[0];
+        let q = r.points.last();
+        let h = p.heaps.last();
+        let n = r.ready.len();
+        let k = p.active.vm.frame.base as int;
+        let d = a.active.slots[0].value;
+        assert(a.active.id == machine);
+        assert(a.active.slots[0] == p.active.vm.stack[k] && a.active.slots[1] == p.active.vm.stack[k+1]);
+        let cut = if h.words().len() > 5 {6nat} else {h.words().len()};
+        let s = RenderScope { fs, masks:m, root:render, lo:6, hi:cut, depth:p.callers.len() };
+        assert(crate::procedure::valid_function(fs,PRIMITIVES@,render as int));
+        assert(crate::procedure::valid_row(fs,PRIMITIVES@,render as int,16));
+        assert(crate::procedure::valid_row(fs,PRIMITIVES@,render as int,17));
+        assert(crate::procedure::valid_row(fs,PRIMITIVES@,render as int,18));
+        assert(fs[render as int].code@[19].depth == 2);
+        assert(s.live(p));
+        s.helper_call(p,a);
+        r.render_runtime_frame(s,bytes,d,n);
+        assert(ext_equal(q.callers.take(s.depth as int+1),q.callers));
+        assert(q.callers.last() == p.active && q.callers.drop_last() == p.callers);
+        assert(s.saved(q.active,q.callers));
+        assert(q.active.id == machine && q.active.vm.frame.base == k);
+        assert(b.active.vm.stack == q.active.vm.stack);
+        r.table_prefix(fs,bytes,0,d as nat,n);
+        r.table_prefix(fs,bytes,(d+1) as u64,h.words().len(),n);
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] b.heaps.last().words()[j] == h.words()[j] by {
+            assert(q.heaps.last().words()[j] == h.words()[j]);
+        }
+    }
+}
+
+impl RenderRuntime {
+    #[verifier::spinoff_prover]
+    proof fn render_runtime_start(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        machine:usize,runtime:Seq<u8>,m:Seq<RenderMask>)
+        requires render_runtime_code(fs,bytes,render,machine), render_masks(fs,m,render),
+            valid_program(fs,PRIMITIVES@), render_writes(fs,render),
+            ordered_index_code(fs,bytes,ordered), ordered_transition_code(fs,bytes,ordered),
+            self.steps(fs,bytes,render,runtime),
+            self.body.at[16].active.vm.stack.last().value != 0, ({
+                let a = self.body.at[17];
+                let d = a.active.slots[3].value;
+                &&& a.active.vm.frame.pc == 17 && a.active.slots.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid() && 0 < d < a.heaps.last().words().len()
+                &&& a.heaps.last().words()[d as int]@.len() == 0
+            }),
+        ensures ({
+            let a = self.body.at[17];
+            let b = self.body.at[26];
+            let d = a.active.slots[3].value as int;
+            let c = self.machine.points[0].active;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            &&& c.id == machine && c.slots[0] == a.active.slots[3] && c.slots[1] == arg(1)
+            &&& self.machine_cost() >= 2 && init_frame(a,b,26,self.machine_cost()+26)
+            &&& b.active.slots == a.active.slots && h.words().len() < z.words().len()
+            &&& z.words()[d]@ == ascii_column(runtime+crate::business_render::ENTRY@)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        reveal(RenderRuntime::steps);
+        let x = self.body;
+        let v = x.at;
+        let a = v[17];
+        let s = a.active.vm.stack;
+        let k = s.len() as int;
+        let d = a.active.slots[3].value as int;
+        let h = a.heaps.last();
+        x.execute(fs,render,17,Kind::Local(Local::Get(3)));
+        x.execute(fs,render,18,Kind::Local(Local::Push(1)));
+        let args = v[19].active.vm.stack;
+        assert(args[k] == a.active.slots[3] && args[k+1] == arg(1));
+        assert(ext_equal(args.take(k),s));
+        self.render_runtime_resume(fs,bytes,render,machine,runtime,m);
+        x.execute(fs,render,20,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(v[20].moved(fs,seq![],v[21],x.ready[20]));
+        assert(ext_equal(v[20].active.vm.stack.drop_last(),s));
+        assert(v[21].active.vm.stack == s);
+        self.render_runtime_line(fs,bytes,ordered,render,machine,runtime);
+        let y = v[21].heaps.last();
+        let z = v[26].heaps.last();
+        assert(y.words()[d]@ == ascii_column(runtime));
+        assert(ext_equal(z.words()[d]@,ascii_column(runtime+crate::business_render::ENTRY@)));
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == y.words()[j]);
+        }
+    }
+
+    pub open spec fn first(self) -> bool {
+        let a = self.body.at[13];
+        a.heaps.last().words()[a.active.slots[3].value as int]@.len() == 0
+    }
+
+    pub closed spec fn ticks(self) -> int {
+        if self.first() { 38+self.machine_cost() } else { 12 }
+    }
+
+    // The initial bytes are required only for reuse. For a new runtime,
+    // the writable handle must be distinct from all subsequent reads.
+    pub closed spec fn input(self,render:usize,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,prefix:Seq<u8>) -> bool {
+        let a = self.body.at[13];
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let d = l[3].value as int;
+        let n = l[2].value as int;
+        &&& a.active.id == render && a.active.vm.frame.pc == 13 && l.len() == 12
+        &&& a.active.vm.stack.len() == a.active.vm.frame.base && l[9].value == 0
+        &&& a.heaps.len() > 0 && op_names_table(h,n)
+        &&& 0 < l[1].value < h.words().len() && h.words()[l[1].value as int]@ == ascii_column(prefix)
+        &&& 0 < l[4].value < h.words().len()
+        &&& crate::business_input::bound_rows(source,h.words()[l[4].value as int]@,nodes,obs,views)
+        &&& 0 < d < h.words().len()
+        &&& if self.first() {
+            d != l[1].value && d != l[4].value && (d < n || n+34 <= d)
+        } else { h.words()[d]@ == ascii_column(runtime+crate::business_render::ENTRY@) }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn render_runtime_prepare(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        machine:usize,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,prefix:Seq<u8>)
+        requires render_runtime_code(fs,bytes,render,machine), valid_program(fs,PRIMITIVES@),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_writes(fs,render), neg_code(fs,0), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered), self.steps(fs,bytes,render,runtime),
+            self.input(render,source,nodes,obs,views,runtime,prefix),
+        ensures ({
+            let a = self.body.at[13];
+            let b = self.body.at[26];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let l = a.active.slots;
+            let c = self.machine.points[0].active;
+            &&& init_frame(a,b,26,self.ticks()) && b.active.slots == l
+            &&& op_names_table(z,l[2].value as int) && h.words().len() <= z.words().len()
+            &&& z.words()[l[1].value as int]@ == ascii_column(prefix)
+            &&& z.words()[l[3].value as int]@ == ascii_column(runtime+crate::business_render::ENTRY@)
+            &&& crate::business_input::bound_rows(source,z.words()[l[4].value as int]@,nodes,obs,views)
+            &&& if self.first() {
+                &&& c.id == machine && c.slots[0] == l[3] && c.slots[1].value == 1 && c.slots[1].origin.is_none()
+                &&& self.machine_cost() >= 2 && self.ticks() == 38+self.machine_cost()
+            } else { z == h && self.ticks() == 12 }
+        }),
+    {
+        let v = self.body.at;
+        let a = v[13];
+        let h = a.heaps.last();
+        let l = a.active.slots;
+        let z = v[26].heaps.last();
+        let n = l[2].value as int;
+        self.render_runtime_test(fs,bytes,render,machine,runtime);
+        if self.first() {
+            let m = choose |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render);
+            self.render_runtime_start(fs,bytes,ordered,render,machine,runtime,m);
+            assert(z.words()[l[1].value as int] == h.words()[l[1].value as int]);
+            assert(z.words()[l[4].value as int] == h.words()[l[4].value as int]);
+            assert(retains(&h,&z,l[2].value,(n+34) as nat));
+            main_names_preserve(h,z,n);
+        }
+    }
+}
+
+impl RenderLoop {
+    /// Start before the runtime test. Both arms must supply the same
+    /// bytes, operand handles and row cursor to the actual copy.
+    #[verifier::spinoff_prover]
+    pub proof fn render_runtime_publish(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        ordered:usize,render:usize,machine:usize,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,prefix:Seq<u8>,
+        init:RenderRuntime,copy:SumPart,tail:RenderPublish)
+        requires valid_program(fs,PRIMITIVES@), ordered_publication_code(fs,bytes,main,names,ordered,render),
+            render_runtime_code(fs,bytes,render,machine), render_writes(fs,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
+            init.input(render,source,nodes,obs,views,runtime,prefix),
+            init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
+            copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
+            self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
+        ensures self.visits.len() == nodes.len(), init.first() ==> init.machine_cost() >= 2, ({
+            let a = init.body.at[13];
+            let w = tail.writer;
+            let l = w.active.slots;
+            let z = w.heaps.last();
+            let body = crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            &&& fs[render as int].code@[70].kind == Kind::Call(w.active.id) && publish_code(fs,w.active.id)
+            &&& w.active.vm.frame.pc == 0 && w.active.vm.stack == a.active.vm.stack
+            &&& w.active.vm.frame.base == a.active.vm.frame.base
+            &&& w.active.vm.frame.depth == a.active.vm.frame.depth+1
+            &&& w.active.vm.fuel+346int*nodes.len()+
+                (if init.first() {85+init.machine_cost()} else {59int}) == a.active.vm.fuel
+            &&& w.heaps.len() > 0 && z.valid() && l.len() == 4 && l[0] == a.active.slots[1]
+            &&& 0 < l[0].value < l[2].value < l[1].value < z.words().len()
+            &&& z.words()[l[0].value as int]@ == ascii_column(prefix)
+            &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+            &&& z.words()[l[2].value as int]@ == ascii_column(runtime+body)
+        }),
+    {
+        init.render_runtime_prepare(fs,bytes,ordered,render,machine,source,nodes,obs,views,runtime,prefix);
+        self.render_copy_publish(fs,bytes,ordered,render,source,nodes,obs,views,runtime,prefix,copy,tail);
+    }
+}
+
+/// The parse trace ends at its exit branch. Keep the final load, return
+/// and guard in the same execution, with no assumed destination PC.
+pub struct RenderParse {
+    pub scan: ParseLines,
+    pub writes: RowTrace,
+    pub visits: Seq<ParseVisits>,
+    pub returned: RowPoint,
+    pub body: SumPart,
+    pub neg: NegCall,
+}
+
+impl RenderParse {
+    pub closed spec fn guard(self,fs:Seq<Function>,render:usize,to:RowPoint) -> bool {
+        let x = self.body;
+        let v = x.at;
+        &&& v.len() > 9 && x.steps(fs,render,4,8)
+        &&& self.neg.caller == v[8] && self.neg.next == v[9] && self.neg.steps(fs,0)
+        &&& string_dispatch(fs,render,v[9],to)
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_guard(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,to:RowPoint)
+        requires render_genesis_code(fs,bytes,render), neg_code(fs,0), self.guard(fs,render,to), ({
+            let a = self.body.at[4];
+            &&& a.active.vm.frame.pc == 4 && a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        }),
+        ensures ({
+            let a = self.body.at[4];
+            let h = a.heaps.last();
+            let n = h.words()[2]@.len();
+            &&& 2 < h.words().len() && n <= u64::MAX
+            &&& init_frame(a,to,if n == GENESIS_BYTES {13int} else {10int},17)
+            &&& to.active.id == render && to.active.slots == a.active.slots && to.heaps.last() == h
+        }),
+    {
+        let x = self.body;
+        let v = x.at;
+        let s = v[4].active.vm.stack;
+        let n = v[4].heaps.last().words()[2]@.len();
+        x.execute(fs,render,4,Kind::Local(Local::Push(2)));
+        x.execute(fs,render,5,Kind::Op(13));
+        v[5].rule_guard_length(fs,v[6],x.ready[5]);
+        assert(ext_equal(v[5].active.vm.stack.drop_last(),s));
+        assert(v[6].active.vm.stack == s.push(arg(n as u64)));
+        x.execute(fs,render,6,Kind::Local(Local::Push(GENESIS_BYTES)));
+        x.execute(fs,render,7,Kind::Op(10));
+        assert(ext_equal(v[7].active.vm.stack.drop_last().drop_last(),s));
+        assert(v[8].active.vm.stack.last().value == (n == GENESIS_BYTES) as u64);
+        self.neg.advance(fs,0);
+        assert(ext_equal(v[8].active.vm.stack.take(s.len() as int),s));
+        assert(ext_equal(v[9].active.vm.stack.drop_last(),s));
+        assert(v[9].active.vm.stack.last().value == (n != GENESIS_BYTES) as u64);
+    }
+
+    // The diagnostic allocation itself must succeed before fail can
+    // charge its two ticks. It still stops when the budget runs short.
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_reject(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,to:RowPoint,
+        stop:RowPoint,r:ReplayState,stack:Seq<ReplayWord>,left:usize,
+        fault:crate::procedure::DataFault<ReplayWord>)
+        requires render_genesis_code(fs,bytes,render), neg_code(fs,0), self.guard(fs,render,to), ({
+            let a = self.body.at[4];
+            &&& a.active.vm.frame.pc == 4 && a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            &&& a.heaps.last().words()[2]@.len() != GENESIS_BYTES
+        }), to.moved(fs,bytes,stop,r), ({
+            let b = stop.active.vm;
+            crate::procedure::fail_transition(b.frame.base,b.stack,b.fuel,stack,left,fault)
+        }),
+        ensures forall |next:RowPoint| !(#[trigger] stop.vm_step(fs,bytes,next)), ({
+            let a = self.body.at[4];
+            let h = a.heaps.last();
+            let b = stop.active.vm;
+            let msg = ReplayWord { value: h.words().len() as u64, origin: None };
+            &&& to.active.vm.frame.pc == 10 && b.frame.pc == 11 && stop.active.kind(fs) == Kind::Op(23)
+            &&& h.added(&stop.heaps.last(),ascii_column(BAD_GENESIS@))
+            &&& b.fuel+18 == a.active.vm.fuel && b.stack == a.active.vm.stack.push(msg)
+            &&& if b.fuel < 2 {
+                left == 0 && stack == b.stack && fault == crate::procedure::DataFault::Take(crate::control::Fault::Fuel)
+            } else {
+                left+20 == a.active.vm.fuel && stack == a.active.vm.stack && fault == crate::procedure::DataFault::Host(msg)
+            }
+        }),
+    {
+        self.render_parse_guard(fs,bytes,render,to);
+        to.literal_bytes(fs,bytes,stop,r,BAD_GENESIS@);
+        let b = stop.active.vm;
+        assert(ext_equal(b.stack.take(b.stack.len() as int),b.stack));
+        assert(ext_equal(b.stack.drop_last(),self.body.at[4].active.vm.stack));
+    }
+}
+
+impl RenderParse {
+    // These are observations of one parser run, not an equality between
+    // a final heap and the expected rows. The old region ends at the
+    // actual allocation. No restriction is placed on later allocations.
+    #[verifier::opaque]
+    pub closed spec fn parsing(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,t:u64,
+        row:usize,source:Seq<u8>,cells:Seq<u64>) -> bool {
+        let w = self.writes;
+        &&& self.scan.caller.active.id == render
+        &&& w.parse_line_input(fs,bytes,t,row,source,self.visits,self.scan)
+        &&& self.parse_writes(fs,bytes,t,row,cells)
+    }
+
+    spec fn parse_writes(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,cells:Seq<u64>) -> bool {
+        let w = self.writes;
+        &&& w.parse_write_shape(fs,t,row,self.visits,cells)
+        &&& w.parse_write_inside(fs,0,w.ready.len() as int,self.scan.entry.callers.len())
+        &&& w.kept_path(fs,bytes,0,t as nat)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_parse_table(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,t:u64,row:usize,
+        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
+        requires self.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+        ensures ({
+            let w = self.writes;
+            let e = self.scan.entry;
+            let h = e.heaps.last();
+            let a = w.points.last();
+            let z = a.heaps.last();
+            &&& w.parse_steps(fs,bytes,t) && t == h.words().len()
+            &&& 0 < nodes.len() == self.visits.len()
+            &&& a.active.vm.frame.pc == 50 && a.active.slots[2] == arg(t)
+            &&& a.callers == self.scan.caller.callers.push(self.scan.caller.active)
+            &&& a.heaps.len() > 0 && z.valid() && retains(&h,&z,0,t as nat)
+            &&& 0 < t < z.words().len() && z.words()[t as int]@ == cells
+        }),
+    {
+        reveal(RenderParse::parsing);
+        let w = self.writes;
+        let v = self.visits;
+        let e = self.scan.entry;
+        let h = e.heaps.last();
+        let a = w.points.last();
+        let n = w.ready.len() as int;
+        let z = a.heaps.last();
+        w.parse_line_run(fs,bytes,t,row,v,cells,source,nodes,obs,views,self.scan);
+        crate::business_input::bound_lines(source,cells,nodes,obs,views);
+        w.parse_write_schedule(fs,bytes,t,row,v,cells,source,nodes,obs,views,0);
+        w.written_rows(fs,bytes,t,cells);
+        assert(a.active.vm.frame.pc == 50);
+        let r = choose |r:ReplayState| #[trigger] e.moved(fs,bytes,w.points[0],r);
+        e.allocate_word(fs,bytes,w.points[0],r);
+        w.ordinary(fs,bytes,t,0);
+        assert(w.points[1].active.slots[2] == arg(t));
+        let d = e.callers.len();
+        assert(w.parse_write_inside(fs,1,n,d));
+        w.parse_write_live(fs,bytes,t,1,n,2,8,2);
+        w.saved_slot(fs,bytes,t,1,n,d,2,n);
+        assert(w.owner(n,d) == a.active);
+        w.table_prefix(fs,bytes,0,t as nat,w.ready.len());
+        assert forall |i:int| 0 <= i < t implies #[trigger] z.words()[i] == h.words()[i] by {
+            assert(z.words()[i] == w.points[0].heaps.last().words()[i]);
+        }
+    }
+}
+
+impl RenderParse {
+    // Actual fuel spent from parse entry up to its final Get (exclusive).
+    pub closed spec fn parse_cost(self) -> int {
+        self.scan.entry.active.vm.fuel - self.writes.points.last().active.vm.fuel
+    }
+
+    pub closed spec fn returning(self,fs:Seq<Function>,parse:usize,render:usize) -> bool {
+        &&& string_local(fs,parse,self.writes.points.last(),self.returned)
+        &&& self.returned.resume(fs,self.body.at[3]) && self.body.steps(fs,render,3,4)
+    }
+
+    /// Recover the saved operand prefix even when the request came
+    /// from a nested caller. No assumption about its length or contents.
+    #[verifier::spinoff_prover]
+    proof fn render_parse_return(self,fs:Seq<Function>,bytes:Seq<u8>,parse:usize,render:usize,
+        parent:usize,pc:int,t:u64,row:usize,source:Seq<u8>,cells:Seq<u64>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,m:Seq<RenderMask>)
+        requires valid_program(fs,PRIMITIVES@), render_masks(fs,m,render),
+            render_rows(fs,parse,render,parent,pc), self.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views), self.returning(fs,parse,render),
+        ensures self.scan.request.call(fs,self.scan.render), self.scan.render_input(fs,render,parse,source), ({
+            let entry = self.scan.render;
+            let a = self.writes.points.last();
+            let b = self.body.at[4];
+            let h = self.scan.request.heaps.last();
+            let z = b.heaps.last();
+            &&& 0 < nodes.len() == self.visits.len() && h.words().len() == t
+            &&& a.active.vm.frame.pc == 50 && a.active.vm.fuel <= self.scan.entry.active.vm.fuel
+            &&& init_frame(entry,b,4,6+self.parse_cost())
+            &&& b.active.slots == entry.active.slots.update(4,arg(t))
+            &&& entry.active.vm.stack.len() == entry.active.vm.frame.base
+            &&& entry.active.slots[9] == arg(0)
+            &&& 0 < t < z.words().len() && z.words()[t as int]@ == cells && retains(&h,&z,0,t as nat)
+        }),
+    {
+        reveal(RenderParse::parsing);
+        let w = self.writes;
+        let scan = self.scan;
+        let e = scan.entry;
+        let p = scan.caller;
+        let a = w.points.last();
+        let start = scan.render;
+        let old = start.active.vm.stack;
+        let k = old.len() as int;
+        let v = self.body.at;
+        self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        w.parse_render(fs,bytes,t,row,source,self.visits,scan,parse,render,parent,pc);
+        let mid = choose |mid:RowPoint| #[trigger] string_local(fs,render,start,mid)
+            && string_local(fs,render,mid,p);
+        assert(p.active.vm.frame.pc == 2 && p.active.vm.frame.base == k);
+        assert(start.active.slots[9] == arg(0));
+        let cut = if t > 5 {6nat} else {t as nat};
+        let s = RenderScope { fs, masks:m, root:render, lo:6, hi:cut, depth:p.callers.len() };
+        assert(crate::procedure::valid_function(fs,PRIMITIVES@,render as int));
+        assert(crate::procedure::valid_row(fs,PRIMITIVES@,render as int,0));
+        assert(crate::procedure::valid_row(fs,PRIMITIVES@,render as int,1));
+        assert(fs[render as int].code@[2].depth == 2);
+        assert(s.live(p));
+        s.helper_call(p,e);
+        let r = choose |r:ReplayState| #[trigger] e.moved(fs,bytes,w.points[0],r);
+        e.allocate_word(fs,bytes,w.points[0],r);
+        s.helper_move(e,w.points[0],bytes,r);
+        w.render_runtime_frame(s,bytes,t,w.ready.len());
+        assert(a.callers.last() == p.active && a.callers.drop_last() == p.callers);
+        assert(s.saved(a.active,a.callers));
+        assert(a.active.vm.frame.base == k);
+        assert(self.returned.callers == a.callers);
+        assert(self.returned.active.vm.frame.pc == 51);
+        assert(a.active.vm.stack.len() == k);
+        assert(ext_equal(p.active.vm.stack.take(k),old));
+        assert(ext_equal(a.active.vm.stack.take(k),a.active.vm.stack));
+        assert(a.active.vm.stack == old);
+        assert(v[3].active.vm.stack == old.push(arg(t)));
+        self.body.execute(fs,render,3,Kind::Local(Local::Set(4)));
+        assert(ext_equal(v[4].active.vm.stack,old));
+    }
+}
+
+impl RenderParse {
+    /// Bind the actual row word and the length test to the request.
+    /// In particular, no slot, row table or length is assumed at PC13.
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_branch(self,fs:Seq<Function>,bytes:Seq<u8>,parse:usize,render:usize,
+        parent:usize,pc:int,t:u64,row:usize,source:Seq<u8>,cells:Seq<u64>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,to:RowPoint)
+        requires t > 2, valid_program(fs,PRIMITIVES@), render_genesis_code(fs,bytes,render), neg_code(fs,0),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rows(fs,parse,render,parent,pc), self.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            self.returning(fs,parse,render), self.guard(fs,render,to),
+        ensures self.scan.render_input(fs,render,parse,source), self.parse_cost() >= 0, ({
+            let request = self.scan.request;
+            let args = request.active.vm.stack;
+            let start = self.scan.render;
+            let h = request.heaps.last();
+            let z = to.heaps.last();
+            let l = to.active.slots;
+            let a = self.body.at[4];
+            &&& 0 < nodes.len() == self.visits.len() && 2 < t == h.words().len()
+            &&& a.active.vm.frame.pc == 4 && a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && a.heaps.last().valid() && a.heaps.last().words()[2] == h.words()[2]
+            &&& init_frame(start,to,if h.words()[2]@.len() == GENESIS_BYTES {13int} else {10int},
+                23+self.parse_cost())
+            &&& to.active.vm.fuel+19 == self.writes.points.last().active.vm.fuel
+            &&& to.active.vm.fuel+27+self.parse_cost() == request.active.vm.fuel
+            &&& to.active.vm.stack.len() == to.active.vm.frame.base
+            &&& l.len() == 12 && l[9].value == 0 && l[4].value == t && l[4].origin.is_none()
+            &&& forall |i:int| 0 <= i < 4 ==> #[trigger] l[i] == args[args.len()-4+i]
+            &&& t < z.words().len() && z.words()[t as int]@ == cells && retains(&h,&z,0,t as nat)
+        }),
+    {
+        let m = choose |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render);
+        self.render_parse_return(fs,bytes,parse,render,parent,pc,t,row,source,cells,nodes,obs,views,m);
+        self.render_parse_guard(fs,bytes,render,to);
+        let start = self.scan.render;
+        let h = self.scan.request.heaps.last();
+        assert(self.scan.request.call(fs,start));
+        assert(self.body.at[4].heaps.last().words()[2] == h.words()[2]);
+        assert forall |i:int| 0 <= i < 4 implies #[trigger] to.active.slots[i] ==
+            self.scan.request.active.vm.stack[self.scan.request.active.vm.stack.len()-4+i] by {
+            assert(to.active.slots[i] == start.active.slots[i]);
+        }
+    }
+
+    // Conditions on the original four arguments, before the call.
+    pub closed spec fn input(self,runtime:Seq<u8>,prefix:Seq<u8>) -> bool {
+        let p = self.scan.request;
+        let h = p.heaps.last();
+        let args = p.active.vm.stack;
+        let f = args[args.len()-3].value as int;
+        let n = args[args.len()-2].value as int;
+        let d = args.last().value as int;
+        &&& args.len() >= 4 && p.heaps.len() > 0 && op_names_table(h,n)
+        &&& h.words()[2]@.len() == GENESIS_BYTES
+        &&& 0 < f < h.words().len() && h.words()[f]@ == ascii_column(prefix)
+        &&& 0 < d < h.words().len()
+        &&& if h.words()[d]@.len() == 0 {
+            d != f && (d < n || n+34 <= d)
+        } else { h.words()[d]@ == ascii_column(runtime+crate::business_render::ENTRY@) }
+    }
+}
+
+impl RenderLoop {
+    #[verifier::spinoff_prover]
+    proof fn render_parse_start(fs:Seq<Function>,bytes:Seq<u8>,
+        render:usize,parse:usize,parent:usize,pc:int,t:u64,row:usize,
+        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,prefix:Seq<u8>,
+        run:RenderParse,init:RenderRuntime)
+        requires valid_program(fs,PRIMITIVES@), neg_code(fs,0),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
+            run.input(runtime,prefix), run.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            run.returning(fs,parse,render), run.guard(fs,render,init.body.at[13]),
+        ensures run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0,
+            init.input(render,source,nodes,obs,views,runtime,prefix),
+            0 < run.visits.len() == nodes.len(), ({
+                let p = run.scan.request;
+                let a = init.body.at[13];
+                &&& t == p.heaps.last().words().len() && a.active.slots[4].value == t
+                &&& a.heaps.last().words()[t as int]@ == cells
+                &&& init.first() == (p.heaps.last().words()[p.active.vm.stack.last().value as int]@.len() == 0)
+                &&& a.active.vm.fuel+run.parse_cost()+27 == p.active.vm.fuel
+                &&& a.active.vm.frame.base+4 == p.active.vm.stack.len()
+                &&& a.active.vm.stack == p.active.vm.stack.take(p.active.vm.stack.len()-4)
+                &&& a.active.vm.frame.depth == p.active.vm.frame.depth+1
+                &&& a.active.slots[1] == p.active.vm.stack[p.active.vm.stack.len()-3]
+            }),
+    {
+        reveal(RenderParse::parsing);
+        let p = run.scan.request;
+        let h = p.heaps.last();
+        let a = init.body.at[13];
+        let z = a.heaps.last();
+        let l = a.active.slots;
+        let n = l[2].value as int;
+        let f = l[1].value as int;
+        let d = l[3].value as int;
+        assert(p.call(fs,run.scan.render));
+        assert(run.scan.entry.heaps == p.heaps);
+        assert(t == h.words().len());
+        run.render_parse_branch(fs,bytes,parse,render,parent,pc,t,row,source,cells,nodes,obs,views,a);
+        assert(l[3] == p.active.vm.stack.last());
+        assert(z.words()[d] == h.words()[d]);
+        assert(z.words()[f] == h.words()[f]);
+        assert(retains(&h,&z,l[2].value,(n+34) as nat));
+        main_names_preserve(h,z,n);
+        assert(init.input(render,source,nodes,obs,views,runtime,prefix));
+    }
+
+    /// From the four arguments at Call(render) to the actual Rust
+    /// publication call. The meter stops before the save operation.
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_publish(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,t:u64,row:usize,
+        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,prefix:Seq<u8>,
+        run:RenderParse,init:RenderRuntime,copy:SumPart,tail:RenderPublish)
+        requires valid_program(fs,PRIMITIVES@), ordered_publication_code(fs,bytes,main,names,ordered,render),
+            render_runtime_code(fs,bytes,render,machine), render_writes(fs,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
+            render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
+            run.input(runtime,prefix), run.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            run.returning(fs,parse,render), run.guard(fs,render,init.body.at[13]),
+            init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
+            copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
+            self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
+        ensures run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0, init.first() ==> init.machine_cost() >= 2,
+            init.input(render,source,nodes,obs,views,runtime,prefix),
+            0 < run.visits.len() == self.visits.len() == nodes.len(), ({
+            let p = run.scan.request;
+            let args = p.active.vm.stack;
+            let a = init.body.at[13];
+            let w = tail.writer;
+            let l = w.active.slots;
+            let z = w.heaps.last();
+            let body = crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            &&& t == p.heaps.last().words().len() && a.active.slots[4].value == t
+            &&& a.heaps.last().words()[t as int]@ == cells
+            &&& init.first() == (p.heaps.last().words()[args.last().value as int]@.len() == 0)
+            &&& fs[render as int].code@[70].kind == Kind::Call(w.active.id) && publish_code(fs,w.active.id)
+            &&& w.active.vm.frame.pc == 0 && w.active.vm.stack == args.take(args.len()-4)
+            &&& w.active.vm.frame.base+4 == args.len() && w.active.vm.frame.depth == p.active.vm.frame.depth+2
+            &&& w.active.vm.fuel+run.parse_cost()+346int*nodes.len()+
+                (if init.first() {112+init.machine_cost()} else {86int}) == p.active.vm.fuel
+            &&& w.heaps.len() > 0 && z.valid() && l.len() == 4 && l[0] == args[args.len()-3]
+            &&& 0 < l[0].value < l[2].value < l[1].value < z.words().len()
+            &&& z.words()[l[0].value as int]@ == ascii_column(prefix)
+            &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+            &&& z.words()[l[2].value as int]@ == ascii_column(runtime+body)
+        }),
+    {
+        Self::render_parse_start(fs,bytes,render,parse,parent,pc,t,row,source,cells,nodes,obs,views,runtime,prefix,run,init);
+        self.render_runtime_publish(fs,bytes,main,names,ordered,render,machine,source,nodes,obs,views,
+            runtime,prefix,init,copy,tail);
+    }
+}
+
+impl RowTrace {
+    // Local moves in the generic writer projection leave their cost
+    // open. Charge the VM steps of this prefix, not an assumed fee.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_ticks(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,k:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i && i+10 < v.len(), 0 <= k <= 10,
+            publish_code(fs,v[i].active.id), v[i].active.vm.frame.pc == 0,
+        ensures v[i+k].active.id == v[i].active.id, v[i+k].active.vm.frame.pc == k,
+            vm_spent(fs,v,(i+k) as nat) == vm_spent(fs,v,i as nat) + k
+                + (if k > 0 {1int} else {0int}) + (if k > 4 {2int} else {0int})
+                + (if k > 7 {2int} else {0int}),
+        decreases k,
+    {
+        if k > 0 {
+            Self::ordinary_save_ticks(fs,bytes,v,i,k-1);
+            let j = i+k-1;
+            assert(v[j].vm_step(fs,bytes,v[j+1]));
+            let a = v[j].active;
+            crate::audit_rules::buffer_rows();
+            if k == 1 {
+                assert(a.kind(fs) == Kind::Op(12));
+                assert(a.vm_ticks(fs) == 2);
+            } else if k == 5 || k == 8 {
+                assert(a.kind(fs) == Kind::Op(17));
+                assert(a.vm_ticks(fs) == 3);
+            } else {
+                assert(a.kind(fs) is Local);
+                assert(a.vm_ticks(fs) == 1);
+            }
+            assert(v[j+1].active.vm.frame.pc == k);
+            assert(vm_spent(fs,v,(i+k) as nat) == vm_spent(fs,v,j as nat) + a.vm_ticks(fs));
+        }
+    }
+
+    // The VM prefix may stop at save. In particular no later cut, return
+    // or subsequent file is required to reconstruct its inputs.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_inputs(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i && i+10 < v.len(), ({
+            let a = v[i];
+            let l = a.active.slots;
+            let h = a.heaps.last();
+            &&& publish_code(fs,a.active.id) && a.active.vm.frame.pc == 0 && l.len() == 4
+            &&& a.active.vm.frame.base == a.active.vm.stack.len()
+            &&& a.heaps.len() > 0 && h.valid()
+            &&& 0 < l[0].value < l[2].value < l[1].value < h.words().len()
+        }),
+        ensures ({
+            let a = v[i];
+            let b = v[i+10];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let s = b.active.vm.stack;
+            let l = a.active.slots;
+            &&& b.active.kind(fs) == Kind::Op(24) && b.active.vm.frame.pc == 10
+            &&& b.active.vm.frame.base == a.active.vm.frame.base && b.active.vm.fuel+15 == a.active.vm.fuel
+            &&& s.len() == b.active.vm.frame.base+2 && s.last() == l[2]
+            &&& s[s.len()-2].value == h.words().len()
+            &&& b.heaps.len() > 0 && z.valid() && h.words().len() < z.words().len()
+            &&& z.words()[h.words().len() as int]@ == h.words()[l[0].value as int]@ + h.words()[l[1].value as int]@
+            &&& z.words()[l[2].value as int] == h.words()[l[2].value as int]
+        }),
+    {
+        let n = (i+10) as nat;
+        vm_project(fs,bytes,v,n);
+        let r = vm_trace(fs,v,n);
+        assert(r.points[i] == v[i] && r.points[i+10] == v[i+10]);
+        r.publish_filename(fs,bytes,i);
+        vm_project(fs,bytes,v,i as nat);
+        Self::ordinary_save_ticks(fs,bytes,v,i,10);
+    }
+}
+
+impl RowTrace {
+    // A successful save supplies the name check, size bound and absence
+    // of a previous file. Later instructions may clear the data buffer.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_file(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,j:int,rust:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), 0 <= j < v.len()-1, v[0].files.rust.is_none(), ({
+            let a = v[j];
+            let s = a.active.vm.stack;
+            let h = a.heaps.last();
+            &&& a.active.kind(fs) == Kind::Op(24) && s.len() == a.active.vm.frame.base+2
+            &&& a.heaps.len() > 0 && h.valid()
+            &&& h.words()[s[s.len()-2].value as int]@ == ascii_column(crate::procedure::RUST_NAME@)
+            &&& h.words()[s.last().value as int]@ == ascii_column(rust)
+        }),
+        ensures file_source(fs,v,j,false,rust),
+            v[j+1].active.vm.fuel+3 == v[j].active.vm.fuel,
+            v[j+1].active.vm.frame.pc == v[j].active.vm.frame.pc+1,
+            v[j+1].active.vm.stack == v[j].active.vm.stack.take(v[j].active.vm.frame.base as int),
+            v[j+1].files.nodes == v[j].files.nodes,
+            forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust),
+    {
+        let a = v[j];
+        let b = v[j+1];
+        assert(a.vm_step(fs,bytes,b));
+        a.accepted_save(fs,bytes,b);
+        let f = choose |f:crate::procedure::SavedFile| #[trigger] a.saved_file(b,f);
+        let name = crate::procedure::RUST_NAME@;
+        assert(name.len() == 10 && crate::procedure::NODES_NAME@.len() == 13);
+        assert(ext_equal(crate::procedure::byte_values(ascii_column(name)),name));
+        assert(ext_equal(crate::procedure::byte_values(ascii_column(rust)),rust));
+        assert(!f.nodes && f.bytes@ == rust);
+        assert(file_source(fs,v,j,false,rust));
+        assert forall |k:int| j < k < v.len() implies (#[trigger] v[k].files.rust) == Some(rust) by {
+            if k > j+1 {
+                history_save(fs,bytes,v,k,false);
+                assert(v[j+1].files.at(false) == Some(rust));
+            }
+        }
+    }
+}
+
+impl RowTrace {
+    // Ordinary launch has no prior runtime. Derive all four arguments
+    // before applying the parse and render theorems.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_request(v:Seq<RowPoint>,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        render:usize,run:RenderParse,source:Seq<u8>,runtime:Seq<u8>)
+        requires main_render_code(fs,bytes,main,names,render),
+            vm_prefix(fs,bytes,v), Self::launch_vm_observed(main,v), v[115] == run.scan.request, ({
+                let h = v[0].heaps.last();
+                &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
+            }),
+        ensures Self::launch_vm_main(fs,v).main_ordinary_steps(fs,bytes,main,names,
+                Self::launch_vm_names(fs,v),run.scan),
+            run.scan.request.active.id == main && run.scan.request.active.vm.frame.pc == 22
+                && run.scan.request.active.kind(fs) == Kind::Call(render),
+            run.input(runtime,main_prefix()), ({
+            let p = run.scan.request;
+            let h = v[0].heaps.last();
+            let n = h.words().len() as int;
+            &&& p.active.vm.fuel+189 == v[0].active.vm.fuel
+            &&& p.active.vm.stack == seq![arg(1),arg(n as u64),arg((n+1) as u64),arg((n+35) as u64)]
+            &&& p.heaps.last().words().len() == n+36 && p.heaps.last().words()[n+35]@.len() == 0
+        }),
+    {
+        Self::launch_vm_steps(fs,bytes,main,names,render,v,run.scan);
+        let launch = Self::launch_vm_main(fs,v);
+        let table = Self::launch_vm_names(fs,v);
+        launch.main_ordinary_request(fs,bytes,main,names,render,table,run.scan);
+        let h = v[0].heaps.last();
+        let z = run.scan.request.heaps.last();
+        let n = h.words().len() as int;
+        crate::buffer_rules::replay_limits();
+        assert(z.words()[2] == h.words()[2]);
+        assert(ext_equal(z.words()[n]@,ascii_column(PROGRAM_PREFIX@))) by {
+            assert forall |j:int| 0 <= j < PROGRAM_PREFIX@.len() implies
+                z.words()[n]@[j] == (#[trigger] PROGRAM_PREFIX@[j]) as u64 by {}
+        }
+    }
+
+    proof fn ordinary_save_name()
+        ensures ascii_column(main_prefix())+ascii_column(RUST_EXTENSION@)
+            == ascii_column(crate::procedure::RUST_NAME@),
+    {
+        crate::procedure::rust_output_name();
+        let a = main_prefix();
+        let b = RUST_EXTENSION@;
+        assert(a+b == crate::procedure::RUST_NAME@);
+        assert(ascii_column(a)+ascii_column(b) =~= ascii_column(a+b));
+    }
+}
+
+impl RenderLoop {
+    // Grammar and row semantics concern the saved bytes. A goal file
+    // and reference prefix are needed only for the receiver's verdict.
+    #[verifier::opaque]
+    pub open spec fn ordinary_program(source:Seq<u8>,rust:Seq<u8>,head:Seq<u8>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>) -> bool {
+        let rows = crate::business_render::canonical_statements(nodes);
+        let entry = rust.skip(head.len() as int);
+        &&& crate::business_render::exact_entry(entry,nodes,crate::business_verdict::names())
+        &&& crate::business_graph::rendered(nodes,rows)
+        &&& crate::business_verdict::executions(entry,rows,obs)
+        &&& forall |i:int| 0 <= i < nodes.len() ==>
+            #[trigger] crate::business_graph::front_operands(obs[i],nodes[i].refs)
+        &&& forall |expected:Seq<u8>,reference:Seq<u8>|
+            #[trigger] crate::business_input::matches_target(expected,nodes,obs)
+            && #[trigger] crate::business_render::sole_entry(reference,head.len() as int)
+            && head == reference.take(head.len() as int) ==> {
+                &&& crate::business_verdict::admissible(source,expected,rust,reference)
+                &&& crate::business_verdict::translation(source,expected,rust,reference,head,nodes,obs)
+                &&& crate::business_verdict::verified(source,expected,rust,reference,head)
+            }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_saved_program(source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,head:Seq<u8>,rust:Seq<u8>)
+        requires crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            rust == head + crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names()),
+        ensures Self::ordinary_program(source,rust,head,nodes,obs),
+    {
+        reveal(RenderLoop::ordinary_program);
+        crate::business_input::bound_graph(source,cells,nodes,obs,views);
+        crate::business_verdict::saved_entry(rust,head,nodes,obs);
+        assert forall |expected:Seq<u8>,reference:Seq<u8>|
+            #[trigger] crate::business_input::matches_target(expected,nodes,obs)
+            && #[trigger] crate::business_render::sole_entry(reference,head.len() as int)
+            && head == reference.take(head.len() as int) implies {
+                &&& crate::business_verdict::admissible(source,expected,rust,reference)
+                &&& crate::business_verdict::translation(source,expected,rust,reference,head,nodes,obs)
+                &&& crate::business_verdict::verified(source,expected,rust,reference,head)
+            } by {
+            crate::business_verdict::saved_verdict(source,expected,rust,reference,head,nodes,obs,views);
+        }
+    }
+
+    /// Follow the preloaded ordinary path to the save instruction. The
+    /// VM prefix supplies both calls and the first rows allocation.
+    /// The rows are reconstructed from VM slices and numeric receipts.
+    /// The bound row count selects the last length comparison.
+    #[verifier::spinoff_prover]
+    pub proof fn ordinary_save_rust(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,row:usize,
+        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,
+        run:RenderParse,init:RenderRuntime,v:Seq<RowPoint>)
+        requires vm_prefix(fs,bytes,v), 120 < v.len(), v[0].files.rust.is_none(),
+            RowTrace::launch_vm_observed(main,v), ({
+                let h = v[0].heaps.last();
+                &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
+            }),
+            ordered_publication_code(fs,bytes,main,names,ordered,render),
+            render_runtime_code(fs,bytes,render,machine), render_writes(fs,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
+            render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
+            run.ordinary_parse_suffix(fs,v,parse,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            init.ordinary_runtime_suffix(fs,bytes,v,run,render,runtime),
+            Self::ordinary_observations(v,Self::ordinary_start(run,init),nodes.len()),
+        ensures run.scan.render_input(fs,render,parse,source), init.first(),
+            0 < nodes.len() && run.parse_cost() >= 0,
+            v[115].active.vm.fuel+189 == v[0].active.vm.fuel, ({
+                let n = v[0].heaps.last().words().len() as int;
+                v[115].active.vm.stack == seq![expansion::lit(1),expansion::lit(n as u64),expansion::lit((n+1) as u64),expansion::lit((n+35) as u64)]
+            }),
+            RenderParse::ordinary_parse_result(v,parse), run.ordinary_parse_restored(v,parse,render,cells),
+            init.ordinary_machine(v,run,render,machine,cells),
+            init.ordinary_returned(fs,v,run,render,cells,runtime),
+            init.ordinary_copied(v,run,render,cells,runtime,Self::ordinary_build_copy(fs,v,Self::ordinary_start(run,init))), ({
+                let first = Self::ordinary_start(run,init);
+                let positions = Self::ordinary_positions(first,nodes.len());
+                let rows = Self::ordinary_build_rows(fs,v,first,nodes.len());
+                &&& rows.visits.len() == nodes.len() && rows.ordinary_loop_result(fs,v,positions)
+                &&& positions[0] == first && first+6 < v.len()
+                &&& v[first+6] == rows.visits[0].test.points[6] && v[first+6].active.vm.frame.pc == 39
+                &&& first < positions.last()+7
+            }),
+            RenderPublish::ordinary_writer(fs,v,Self::ordinary_start(run,init)+207*nodes.len()+7,render), ({
+            let rust = runtime + crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            let j = Self::ordinary_start(run,init)+207*nodes.len()+38;
+            let a = v[j];
+            let s = a.active.vm.stack;
+            let h = a.heaps.last();
+            let cost = run.parse_cost()+346int*nodes.len()+init.machine_cost()+316;
+            &&& a.active.kind(fs) == Kind::Op(24) && a.active.vm.frame.pc == 10 && s.len() == 2
+            &&& h.words()[s[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@)
+            &&& h.words()[s[1].value as int]@ == ascii_column(rust)
+            &&& a.active.vm.fuel+cost == v[0].active.vm.fuel
+            &&& j+1 < v.len() ==> {
+                &&& file_source(fs,v,j,false,rust)
+                &&& v[j+1].active.vm.frame.pc == 11 && v[j+1].active.vm.stack.len() == 0
+                &&& v[j+1].active.vm.fuel+cost+3 == v[0].active.vm.fuel
+                &&& v[j+1].files.nodes == a.files.nodes
+                &&& forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust)
+                &&& Self::ordinary_program(source,rust,runtime,nodes,obs)
+            }
+        }),
+    {
+        let done = Self::ordinary_start(run,init);
+        Self::ordinary_build_loop(fs,v,done,nodes.len());
+        let copy = Self::ordinary_build_copy(fs,v,done);
+        let positions = Self::ordinary_positions(done,nodes.len());
+        let rows = Self::ordinary_build_rows(fs,v,done,nodes.len());
+        run.ordinary_parse_run(fs,bytes,v,main,names,parse,render,parent,pc,row,source,cells,runtime,nodes,obs,views);
+        let t = v[120].active.vm.stack.last().value;
+        init.ordinary_branches(fs,bytes,v,run,ordered,parse,render,machine,parent,pc,row,source,cells,nodes,obs,views,runtime);
+        init.ordinary_copy(fs,v,bytes,run,render,cells,runtime,copy);
+        rows.ordinary_loop_join(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,source,cells,
+            nodes,obs,views,runtime,run,init,copy,v,positions,done);
+        let last = positions.last()+7;
+        let i = last+21;
+        let tail = RenderPublish::ordinary_tail(fs,v,last);
+        RenderPublish::ordinary_tail_call(fs,bytes,ordered,render,v,last);
+        rows.render_parse_publish(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,t,row,
+            source,cells,nodes,obs,views,runtime,main_prefix(),run,init,copy,tail);
+        assert(v[i].active.vm.fuel+28 == v[last].active.vm.fuel);
+        let rust = runtime + crate::business_render::statement_body(
+            crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+        assert(v[i].active.vm.stack.len() == 0);
+        RowTrace::ordinary_save_from_writer(fs,bytes,v,i,rust);
+        Self::ordinary_saved_program(source,cells,nodes,obs,views,runtime,rust);
+    }
+}
+
+impl RowPoint {
+    // The prefix records the post-dispatch VM state. Recover the data
+    // result with the original PC, including the charged fuel and slots.
+    #[verifier::spinoff_prover]
+    proof fn launch_vm_data(self,fs:Seq<Function>,bytes:Seq<u8>,b:RowPoint)
+        requires self.vm_step(fs,bytes,b),
+            matches!(self.active.kind(fs),Kind::Local(_) | Kind::Text{..} | Kind::Op(_)),
+            self.active.kind(fs) != Kind::Op(23),
+        ensures ({
+            let a = self.active;
+            let r = self.dispatch_input(fs,b);
+            &&& self.data_done(fs,bytes,b,r)
+            &&& a.id == b.active.id && self.callers == b.callers
+            &&& b.active.vm.frame.pc == a.vm.frame.pc+1
+            &&& step_result::<()>(fs,a.id as int,r,b.active.vm,Ok(ReplayProgress::Moved))
+            &&& a.kind(fs) is Local ==> string_local(fs,a.id,self,b)
+        }),
+    {
+        let a = self.active;
+        let r = choose |r:ReplayState| #[trigger] self.data_done(fs,bytes,b,r)
+            && step_result::<()>(fs,a.id as int,r,b.active.vm,Ok(ReplayProgress::Moved));
+        assert(r == self.dispatch_input(fs,b));
+    }
+
+    // Only Text reads the bytecode literal pool. The op_names and length helpers
+    // use an empty slice at buf, len, get, push, cat and decimal output.
+    #[verifier::spinoff_prover]
+    proof fn launch_vm_buffer(self,fs:Seq<Function>,bytes:Seq<u8>,b:RowPoint,r:ReplayState)
+        requires self.moved(fs,bytes,b,r), matches!(self.active.kind(fs),Kind::Op(12 | 13 | 14 | 16 | 17 | 21)),
+        ensures self.moved(fs,seq![],b,r),
+    {
+        let k = self.active.kind(fs);
+        let h = self.heaps.last();
+        let z = b.heaps.last();
+        let a = self.active.vm;
+        let s = choose |s| #[trigger] buffer_completion(k,bytes,&h,&z,
+            a.stack,r.stack,a.fuel,r.fuel,s,Ok(()));
+        assert(buffer_completion(k,seq![],&h,&z,a.stack,r.stack,a.fuel,r.fuel,s,Ok(())));
+    }
+}
+
+impl RowTrace {
+    // Slots 11 and 12 of the caller are reached after all 103 op_names
+    // snapshots (including Finish). The call itself has no local data result.
+    spec fn launch_vm_main(fs:Seq<Function>,v:Seq<RowPoint>) -> RowTrace {
+        let r = vm_trace(fs,v,115);
+        RowTrace {
+            points: r.points.take(11)+r.points.subrange(114,116),
+            ready: r.ready.take(11)+r.ready.subrange(114,115),
+        }
+    }
+
+    spec fn launch_vm_names(fs:Seq<Function>,v:Seq<RowPoint>) -> RowTrace {
+        let r = vm_trace(fs,v,115);
+        RowTrace {
+            points: r.points.subrange(11,114),
+            ready: r.ready.subrange(11,113),
+        }
+    }
+
+    proof fn ordinary_number_event(op:usize,x:ReplayState,y:ReplayState)
+        requires op <= 11, exists |s:&ReplaySegment,t:&ReplaySegment| #[trigger]
+            record_result(Kind::Op(op),x,y,s,t),
+        ensures blank_event(op,x,y),
+    {
+        let (s,t) = choose |s:&ReplaySegment,t:&ReplaySegment| #[trigger]
+            record_result(Kind::Op(op),x,y,s,t);
+        let out = choose |out:crate::procedure::NumericStatus| #[trigger]
+            crate::procedure::numeric_instruction(op,s,t,x.frame.base,x.stack,y.stack,x.fuel,y.fuel,out)
+            && out.0.is_ok();
+    }
+
+    // vm_step supplies a computed numeric value. blank_op additionally
+    // requires its recording event, tied to the same operands and fuel.
+    #[verifier::spinoff_prover]
+    proof fn launch_vm_numeric(fs:Seq<Function>,bytes:Seq<u8>,a:RowPoint,b:RowPoint,op:usize)
+        requires op <= 11, a.vm_step(fs,bytes,b), a.active.kind(fs) == Kind::Op(op),
+            exists |s:&ReplaySegment,t:&ReplaySegment| #[trigger]
+                record_result(Kind::Op(op),a.active.vm,b.active.vm,s,t),
+        ensures blank_op(fs,a.active.id,a.active.vm,b.active.vm),
+            a.heaps == b.heaps && a.callers == b.callers && a.active.id == b.active.id
+            && a.active.slots == b.active.slots,
+    {
+        let x = a.active.vm;
+        let y = b.active.vm;
+        a.launch_vm_data(fs,bytes,b);
+        Self::ordinary_number_event(op,x,y);
+        blank_prefix(op,x,y);
+        let d = x.frame.base as int;
+        assert(y.stack == x.stack.take(x.stack.len()-2).push(y.stack.last()));
+        assert(d <= x.stack.len()-2);
+        assert(ext_equal(x.stack.take(d),y.stack.take(d)));
+        reveal(blank_op);
+    }
+}
+
+impl RowTrace {
+    proof fn launch_vm_step(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i < v.len()-1,
+        ensures v[i].vm_step(fs,bytes,v[i+1]),
+    {}
+
+    // Reconstruct one four-instruction test before using its branch
+    // outcome to locate the next test. No destination PC is an input.
+    #[verifier::spinoff_prover]
+    proof fn launch_vm_guard(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
+        v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), v.len() > 115, main_render_code(fs,bytes,main,id,render),
+            p == 0 || p == 4, v[p+1].active.vm.stack.len() > 0,
+            v[p+1].active.vm.stack.last().value == 0,
+            v[p].active.id == main, v[p].active.vm.frame.pc == 2*p,
+            v[p].active.vm.frame.base == 0, v[p].active.vm.stack.len() == 0,
+            v[p].heaps.len() > 0, v[p].heaps.last().valid(),
+            exists |s:&ReplaySegment,t:&ReplaySegment| #[trigger] record_result(Kind::Op(10),
+                v[p+2].active.vm,v[p+3].active.vm,s,t),
+        ensures Self::launch_vm_main(fs,v).main_mode_test(fs,main,p),
+            init_frame(v[p],v[p+4],if p == 0 {8int} else {18int},8),
+            v[p].heaps == v[p+4].heaps && v[p].active.slots == v[p+4].active.slots,
+    {
+        let r = Self::launch_vm_main(fs,v);
+        let a = v[p];
+        let b = v[p+1];
+        let c = v[p+2];
+        let d = v[p+3];
+        let e = v[p+4];
+        assert(a.active.kind(fs) == Kind::Op(27));
+        Self::launch_vm_step(fs,bytes,v,p);
+        a.launch_vm_data(fs,bytes,b);
+        assert(a.moved(fs,seq![],b,r.ready[p]));
+        Self::launch_vm_step(fs,bytes,v,p+1);
+        assert(b.active.kind(fs) is Local);
+        b.launch_vm_data(fs,bytes,c);
+        assert(c.active.kind(fs) == Kind::Op(10));
+        Self::launch_vm_step(fs,bytes,v,p+2);
+        Self::launch_vm_numeric(fs,bytes,c,d,10);
+        reveal(blank_op);
+        assert(d.active.kind(fs) is If);
+        Self::launch_vm_step(fs,bytes,v,p+3);
+        assert(string_dispatch(fs,main,d,e));
+        reveal(RowTrace::main_mode_test);
+        assert(r.main_mode_test(fs,main,p));
+        r.main_mode_branch(fs,bytes,main,id,render,p);
+    }
+
+    // First recover the straight-line PCs from the function's actual
+    // instructions. This also covers the final Get at p = 101.
+    #[verifier::spinoff_prover]
+    proof fn launch_vm_name_pc(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
+        v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), v.len() > 115, main_render_code(fs,bytes,main,id,render),
+            v[11].active.id == id, v[11].active.vm.frame.pc == 0, 0 <= p <= 102,
+        ensures v[11+p].active.id == id, v[11+p].active.vm.frame.pc == p,
+            v[11+p].callers == v[11].callers,
+        decreases p,
+    {
+        if p > 0 {
+            let j = p-1;
+            Self::launch_vm_name_pc(fs,bytes,main,id,render,v,j);
+            let a = v[11+j];
+            if 2 <= j < 101 {
+                let c = fs[id as int].code@;
+                let i = (j-2)/3;
+                assert(main_name(c,bytes,i));
+                assert(j == 2+3*i+(j-2)%3);
+            }
+            assert(matches!(a.active.kind(fs),Kind::Local(_) | Kind::Text{..} | Kind::Op(12 | 16)));
+            Self::launch_vm_step(fs,bytes,v,11+j);
+            a.launch_vm_data(fs,bytes,v[11+p]);
+        }
+    }
+}
+
+impl RowTrace {
+    #[verifier::spinoff_prover]
+    proof fn launch_vm_name_edge(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
+        v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), v.len() > 115, main_render_code(fs,bytes,main,id,render),
+            v[11].active.id == id, v[11].active.vm.frame.pc == 0, 0 <= p < 102,
+        ensures Self::launch_vm_names(fs,v).op_names_edge(fs,bytes,p),
+    {
+        let r = Self::launch_vm_names(fs,v);
+        let a = v[11+p];
+        let b = v[12+p];
+        let k = a.active.kind(fs);
+        Self::launch_vm_name_pc(fs,bytes,main,id,render,v,p);
+        if 2 <= p < 101 {
+            let c = fs[id as int].code@;
+            assert(main_name(c,bytes,(p-2)/3));
+            assert(p == 2+3*((p-2)/3)+(p-2)%3);
+        }
+        Self::launch_vm_step(fs,bytes,v,11+p);
+        a.launch_vm_data(fs,bytes,b);
+        reveal(RowTrace::op_names_edge);
+        if p == 1 || (p >= 2 && (p-2)%3 == 0) {
+            assert(k is Local);
+        } else {
+            assert(a.moved(fs,bytes,b,r.ready[p]));
+            if p == 0 || (p-2)%3 == 2 {
+                a.launch_vm_buffer(fs,bytes,b,r.ready[p]);
+            }
+        }
+    }
+}
+
+impl RowTrace {
+    // The callee's last Get and Finish are separate VM snapshots. Use
+    // the caller saved by the Call, not a second copy of the main trace.
+    #[verifier::spinoff_prover]
+    proof fn launch_vm_table(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
+        v:Seq<RowPoint>)
+        requires vm_prefix(fs,bytes,v), v.len() > 115, main_render_code(fs,bytes,main,id,render),
+            v[10].active.id == main, v[10].active.vm.frame.pc == 20,
+        ensures Self::launch_vm_names(fs,v).op_names_steps(fs,bytes,id),
+            v[10].call(fs,v[11]), v[113].resume(fs,v[114]),
+            v[114].active.id == main, v[114].active.vm.frame.pc == 21,
+            v[114].moved(fs,seq![],v[115],v[114].dispatch_input(fs,v[115])),
+    {
+        let r = Self::launch_vm_names(fs,v);
+        Self::launch_vm_step(fs,bytes,v,10);
+        assert(v[10].call(fs,v[11]));
+        assert forall |p:int| 0 <= p < 102 implies #[trigger] r.op_names_edge(fs,bytes,p) by {
+            Self::launch_vm_name_edge(fs,bytes,main,id,render,v,p);
+        }
+        Self::launch_vm_name_pc(fs,bytes,main,id,render,v,102);
+        Self::launch_vm_step(fs,bytes,v,113);
+        assert(v[113].resume(fs,v[114]));
+        assert(v[113].callers.last() == v[10].active);
+        assert(v[114].active.kind(fs) == Kind::Op(12));
+        Self::launch_vm_step(fs,bytes,v,114);
+        v[114].launch_vm_data(fs,bytes,v[115]);
+        v[114].launch_vm_buffer(fs,bytes,v[115],v[114].dispatch_input(fs,v[115]));
+    }
+}
+
+impl RowTrace {
+    // The mode words come from the host. Only the two equality tests need
+    // numeric receipts. The chosen branches, PCs and caller restoration
+    // are derived from adjacent VM snapshots.
+    pub open spec fn launch_vm_observed(main:usize,v:Seq<RowPoint>) -> bool {
+        let a = v[0];
+        &&& v.len() > 115 && a.active.id == main && a.active.vm.frame.depth == 1
+        &&& a.active.vm.stack.len() == 0 && a.active.slots.len() == 0 && a.heaps.len() > 0
+        &&& v[1].active.vm.stack.len() > 0 && v[1].active.vm.stack.last().value == 0
+        &&& v[5].active.vm.stack.len() > 0 && v[5].active.vm.stack.last().value == 0
+        &&& exists |s:&ReplaySegment,t:&ReplaySegment| #[trigger]
+            record_result(Kind::Op(10),v[2].active.vm,v[3].active.vm,s,t)
+        &&& exists |s:&ReplaySegment,t:&ReplaySegment| #[trigger]
+            record_result(Kind::Op(10),v[6].active.vm,v[7].active.vm,s,t)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn launch_vm_steps(fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,render:usize,
+        v:Seq<RowPoint>,scan:ParseLines)
+        requires vm_prefix(fs,bytes,v), Self::launch_vm_observed(main,v), v[0].heaps.last().valid(),
+            main_render_code(fs,bytes,main,id,render), v[115] == scan.request,
+        ensures Self::launch_vm_main(fs,v).main_ordinary_steps(fs,bytes,main,id,
+            Self::launch_vm_names(fs,v),scan),
+    {
+        let r = Self::launch_vm_main(fs,v);
+        Self::launch_vm_guard(fs,bytes,main,id,render,v,0);
+        Self::launch_vm_guard(fs,bytes,main,id,render,v,4);
+        Self::launch_vm_step(fs,bytes,v,8);
+        v[8].launch_vm_data(fs,bytes,v[9]);
+        assert(r.main_launch(fs,main));
+        Self::launch_vm_step(fs,bytes,v,9);
+        assert(v[9].active.kind(fs) is Text);
+        v[9].launch_vm_data(fs,bytes,v[10]);
+        assert(v[9].moved(fs,bytes,v[10],r.ready[9]));
+        Self::launch_vm_table(fs,bytes,main,id,render,v);
+    }
+}
+impl ParseLines {
+    // Retain only positions in the same VM. The intermediate Get(0)
+    // state, actual calls and frame boundaries follow from the code.
+    spec fn ordinary_parse_at(self,v:Seq<RowPoint>) -> bool {
+        &&& 120 < v.len() && self.request == v[115] && self.render == v[116]
+        &&& self.caller == v[118] && self.entry == v[119]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_calls(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        parse:usize,render:usize,parent:usize,pc:int)
+        requires vm_prefix(fs,bytes,v), self.ordinary_parse_at(v),
+            render_rows(fs,parse,render,parent,pc),
+            self.request.active.id < fs.len(),
+            self.request.active.vm.frame.pc < fs[self.request.active.id as int].code@.len(),
+            self.request.active.kind(fs) == Kind::Call(render),
+        ensures self.render_steps(fs), self.caller.active.id == render,
+            self.caller.call(fs,self.entry), self.entry.active.id == parse,
+            self.entry.active.vm.frame.pc == 0,
+    {
+        reveal(render_rows);
+        RowTrace::launch_vm_step(fs,bytes,v,115);
+        assert(self.request.call(fs,self.render));
+        assert(v[116].active.kind(fs) == Kind::Local(Local::Get(0)));
+        RowTrace::launch_vm_step(fs,bytes,v,116);
+        v[116].launch_vm_data(fs,bytes,v[117]);
+        assert(v[117].active.kind(fs) == Kind::Local(Local::Get(2)));
+        RowTrace::launch_vm_step(fs,bytes,v,117);
+        v[117].launch_vm_data(fs,bytes,v[118]);
+        assert(string_local(fs,render,self.render,v[117]));
+        assert(string_local(fs,render,v[117],self.caller));
+        assert(self.caller.active.kind(fs) == Kind::Call(parse));
+        RowTrace::launch_vm_step(fs,bytes,v,118);
+    }
+}
+
+impl RenderParse {
+    // PC 0 has consumed the arguments but has not yet created the rows
+    // table. The successful buf edge allocates first, then pushes its ID.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_buf(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        parse:usize,row:usize)
+        requires vm_prefix(fs,bytes,v), self.scan.ordinary_parse_at(v),
+            field_sites(fs,parse,self.scan.line,self.scan.fields,row),
+            self.scan.entry.active.id == parse, self.scan.entry.active.vm.frame.pc == 0,
+            self.scan.entry.heaps.len() > 0, self.scan.entry.heaps.last().valid(),
+            self.scan.caller.call(fs,self.scan.entry), ({
+                let w = self.writes;
+                &&& w.points.len() == w.ready.len()+1 && w.ready.len() >= 5
+                &&& w.points[0] == v[120] && w.points.last().active.id == parse
+            }),
+        ensures ({
+            let e = v[119];
+            let b = v[120];
+            let t = b.active.vm.stack.last().value;
+            &&& self.writes.parse_line_origin(fs,bytes,t,self.scan.caller,e)
+            &&& b.active.id == parse && b.active.vm.frame.pc == 1
+            &&& b.active.slots == e.active.slots && b.active.vm.fuel+2 == e.active.vm.fuel
+            &&& t == e.heaps.last().words().len()
+            &&& b.active.vm.stack == e.active.vm.stack.push(arg(t))
+            &&& 0 < t < b.heaps.last().words().len() && b.heaps.last().words()[t as int]@.len() == 0
+        }),
+    {
+        let e = v[119];
+        let b = v[120];
+        let t = b.active.vm.stack.last().value;
+        assert(e.active.kind(fs) == Kind::Op(12));
+        RowTrace::launch_vm_step(fs,bytes,v,119);
+        e.launch_vm_data(fs,bytes,b);
+        let ready = e.dispatch_input(fs,b);
+        assert(e.moved(fs,bytes,b,ready));
+        e.allocate_word(fs,bytes,b,ready);
+        assert(b.active.vm.stack.last() == arg(e.heaps.last().words().len() as u64));
+        assert(self.writes.parse_line_origin(fs,bytes,t,self.scan.caller,e));
+        self.writes.parse_line_enter(fs,bytes,t,self.scan.caller,e);
+    }
+}
+
+impl RowTrace {
+    // Project instructions, including the pre-dispatch data results, from
+    // the same execution that entered parse. Keep only actual write targets
+    // as observations; no edge or successful return is supplied separately.
+    spec fn ordinary_parse_slice(self,fs:Seq<Function>,v:Seq<RowPoint>,t:u64) -> bool {
+        let n = self.ready.len();
+        &&& 120+n < v.len()
+        &&& self.points == v.subrange(120,121+n as int)
+        &&& self.ready == Seq::new(n,|j:int| v[120+j].dispatch_input(fs,v[121+j]))
+        &&& forall |j:int| 0 <= j < n ==> {
+            let a = (#[trigger] self.points[j]).active;
+            outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,0,t as nat)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_project(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,t:u64)
+        requires vm_prefix(fs,bytes,v), self.ordinary_parse_slice(fs,v,t),
+            v[120].heaps.len() > 0, t < v[120].heaps.last().words().len(),
+        ensures self.kept_path(fs,bytes,0,t as nat),
+    {
+        let n = self.ready.len();
+        let all = vm_trace(fs,v,120+n);
+        vm_project(fs,bytes,v,120+n);
+        assert forall |j:int| 0 <= j < n implies #[trigger] self.edge(fs,bytes,j) by {
+            assert(all.edge(fs,bytes,120+j));
+            assert(self.points[j] == all.points[120+j]);
+            assert(self.points[j+1] == all.points[121+j]);
+            assert(self.ready[j] == all.ready[120+j]);
+        }
+        assert(self.points[0] == v[120]);
+    }
+
+    // Entering parse consumed the two argument transfers. Even if a
+    // different call reaches the same PC it cannot push the old frame:
+    // the saved frame carries its original (strictly larger) fuel.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_fuel(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,start:int,k:int)
+        requires vm_prefix(fs,bytes,v), 0 <= start <= k < v.len(),
+        ensures v[k].active.vm.fuel <= v[start].active.vm.fuel,
+        decreases k-start,
+    {
+        if k > start {
+            Self::ordinary_parse_fuel(fs,bytes,v,start,k-1);
+            vm_project(fs,bytes,v,(k-1) as nat);
+            vm_project(fs,bytes,v,k as nat);
+            assert(vm_spent(fs,v,k as nat) == vm_spent(fs,v,(k-1) as nat)+v[k-1].active.vm_ticks(fs));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_wait(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,k:int,end:int)
+        requires vm_prefix(fs,bytes,v), 120 <= k <= end < v.len(),
+            v[120].active.vm.fuel < v[118].active.vm.fuel,
+            v[end].callers == v[118].callers.push(v[118].active),
+        ensures ({
+            let d = v[118].callers.len() as int;
+            let a = v[k];
+            &&& d < v[k].callers.len() && v[k].callers[d] == v[118].active
+            &&& k < end && v[k].callers.len() == d+1 ==>
+                !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+        }),
+        decreases end-k,
+    {
+        let d = v[118].callers.len() as int;
+        if k < end {
+            Self::ordinary_parse_wait(fs,bytes,v,k+1,end);
+            Self::launch_vm_step(fs,bytes,v,k);
+            let a = v[k];
+            let b = v[k+1];
+            if a.call(fs,b) && a.callers.len() == d {
+                Self::ordinary_parse_fuel(fs,bytes,v,120,k);
+                assert(b.callers[d] == a.active);
+                assert(false);
+            }
+            assert(d < a.callers.len());
+            assert(a.callers[d] == b.callers[d]);
+        }
+    }
+}
+
+impl RenderParse {
+    spec fn ordinary_parse_positions(self,v:Seq<RowPoint>) -> bool {
+        let z = 120+self.writes.ready.len() as int;
+        &&& z+3 < v.len() && self.returned == v[z+1]
+        &&& self.body.at.len() > 4 && self.body.ready.len() > 3
+        &&& self.body.at[3] == v[z+2] && self.body.at[4] == v[z+3]
+    }
+
+    // The line walk proves which suspended caller is still present at
+    // the last read. Work backwards to rule out even a temporary exit.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_inside(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        t:u64,row:usize,source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
+        requires vm_prefix(fs,bytes,v), self.scan.ordinary_parse_at(v),
+            self.writes.ordinary_parse_slice(fs,v,t),
+            self.writes.parse_line_input(fs,bytes,t,row,source,self.visits,self.scan),
+            self.writes.parse_write_shape(fs,t,row,self.visits,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            v[120].active.vm.fuel < v[118].active.vm.fuel,
+        ensures self.writes.parse_write_inside(fs,0,self.writes.ready.len() as int,v[119].callers.len()),
+            forall |j:int| 120 <= j <= 120+self.writes.ready.len() ==>
+                v[118].callers.len() < (#[trigger] v[j]).callers.len(),
+    {
+        let w = self.writes;
+        let n = w.ready.len() as int;
+        let d = v[118].callers.len();
+        w.parse_line_run(fs,bytes,t,row,self.visits,cells,source,nodes,obs,views,self.scan);
+        assert(w.points.last() == v[120+n]);
+        assert(self.scan.caller.call(fs,self.scan.entry));
+        assert(v[119].callers.len() == d+1);
+        assert forall |j:int| 120 <= j <= 120+n implies
+            d < (#[trigger] v[j]).callers.len() by {
+            RowTrace::ordinary_parse_wait(fs,bytes,v,j,120+n);
+        }
+        assert forall |i:int| 0 <= i < n implies ({
+            let a = #[trigger] w.points[i];
+            &&& a.callers.len() >= d+1
+            &&& a.callers.len() == d+1 ==> !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+        }) by {
+            RowTrace::ordinary_parse_wait(fs,bytes,v,120+i,120+n);
+            assert(w.points[i] == v[120+i]);
+        }
+    }
+}
+
+impl RenderParse {
+    // Only positions, the original line/write observations and the
+    // protected write range remain. Neither a return nor a stack effect
+    // at any of those positions is an input.
+    #[verifier::opaque]
+    pub closed spec fn ordinary_parse_suffix(self,fs:Seq<Function>,v:Seq<RowPoint>,
+        parse:usize,row:usize,source:Seq<u8>,cells:Seq<u64>) -> bool {
+        let w = self.writes;
+        let t = v[120].active.vm.stack.last().value;
+        &&& self.scan.ordinary_parse_at(v) && w.ordinary_parse_slice(fs,v,t)
+        &&& w.points.last().active.id == parse && self.ordinary_parse_positions(v)
+        &&& field_sites(fs,parse,self.scan.line,self.scan.fields,row)
+        &&& w.parse_line_walk(fs,source,self.visits,self.scan,0,0,0,5)
+        &&& w.parse_write_shape(fs,t,row,self.visits,cells)
+    }
+
+    pub open spec fn ordinary_parse_restored(self,v:Seq<RowPoint>,parse:usize,render:usize,cells:Seq<u64>) -> bool {
+        let k = 120+self.writes.ready.len() as int;
+        let t = v[120].active.vm.stack.last().value;
+        let a = v[k];
+        let b = v[k+1];
+        let c = v[k+2];
+        let h = v[k+3];
+        &&& 120 <= k && k+3 < v.len()
+        &&& forall |j:int| 119 <= j <= k+1 ==>
+            v[118].callers.len() < (#[trigger] v[j]).callers.len()
+        &&& a.active.id == parse && a.active.vm.frame.pc == 50 && a.active.slots[2] == expansion::lit(t)
+        &&& b.active.id == parse && b.active.vm.frame.pc == 51
+        &&& b.active.vm.fuel+1 == a.active.vm.fuel && b.active.vm.stack.last() == expansion::lit(t)
+        &&& c.callers == v[118].callers && c.active.id == render && c.active.vm.frame.pc == 3
+        &&& c.active.vm.stack == b.active.vm.stack && c.active.vm.fuel == b.active.vm.fuel
+        &&& h.active.id == render && h.active.vm.frame.pc == 4 && h.callers == c.callers
+        &&& h.active.slots == v[118].active.slots.update(4,expansion::lit(t)) && h.active.slots[4] == expansion::lit(t)
+        &&& h.heaps.len() > 0 && 0 < t < h.heaps.last().words().len()
+        &&& h.heaps.last().words()[t as int]@ == cells
+        &&& h.active.vm.stack == a.active.vm.stack && h.active.vm.fuel+1 == c.active.vm.fuel
+        &&& h.active.vm.fuel+self.parse_cost()+199 == v[0].active.vm.fuel
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_resume(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        parse:usize,render:usize,parent:usize,pc:int,cells:Seq<u64>)
+        requires vm_prefix(fs,bytes,v), self.ordinary_parse_positions(v),
+            self.scan.ordinary_parse_at(v), render_rows(fs,parse,render,parent,pc),
+            v[118].active.id == render, v[118].active.vm.frame.pc == 2,
+            v[118].active.slots.len() == 12, v[118].call(fs,v[119]),
+            v[119].active.vm.fuel+197 == v[0].active.vm.fuel, ({
+                let w = self.writes;
+                let t = v[120].active.vm.stack.last().value;
+                let z = w.points.last();
+                &&& w.ordinary_parse_slice(fs,v,t) && z.active.id == parse
+                &&& z.active.vm.frame.pc == 50 && fs[parse as int].code@.len() == 52
+                &&& z.active.slots[2] == arg(t) && z.callers == v[119].callers
+                &&& z.heaps.len() > 0 && 0 < t < z.heaps.last().words().len()
+                &&& z.heaps.last().words()[t as int]@ == cells
+                &&& forall |j:int| 120 <= j <= 120+w.ready.len() ==>
+                    v[118].callers.len() < (#[trigger] v[j]).callers.len()
+            }),
+        ensures self.returning(fs,parse,render), self.ordinary_parse_restored(v,parse,render,cells),
+    {
+        reveal(render_rows);
+        let k = 120+self.writes.ready.len() as int;
+        let a = v[k];
+        let b = v[k+1];
+        let c = v[k+2];
+        let h = v[k+3];
+        assert(a == self.writes.points.last());
+        assert(a.active.kind(fs) == Kind::Local(Local::Get(2)));
+        RowTrace::launch_vm_step(fs,bytes,v,k);
+        a.launch_vm_data(fs,bytes,b);
+        assert(b.active.vm.stack == a.active.vm.stack.push(a.active.slots[2]));
+        assert(b.active.kind(fs) == Kind::Finish);
+        RowTrace::launch_vm_step(fs,bytes,v,k+1);
+        assert(b.resume(fs,c));
+        assert(b.callers.last() == v[118].active);
+        assert(b.callers.drop_last() == v[118].callers);
+        assert(c.active.vm.stack == b.active.vm.stack);
+        assert(c.active.kind(fs) == Kind::Local(Local::Set(4)));
+        RowTrace::launch_vm_step(fs,bytes,v,k+2);
+        c.launch_vm_data(fs,bytes,h);
+        assert(ext_equal(h.active.vm.stack,a.active.vm.stack));
+        reveal(SumPart::edge);
+        assert(self.body.edge(fs,render,3));
+        assert(self.body.steps(fs,render,3,4));
+        assert forall |j:int| 119 <= j <= k+1 implies
+            v[118].callers.len() < (#[trigger] v[j]).callers.len() by {}
+    }
+
+    pub open spec fn ordinary_parse_result(v:Seq<RowPoint>,parse:usize) -> bool {
+        let a = v[119].active;
+        let b = v[120].active;
+        let h = v[120].heaps.last();
+        let n = v[0].heaps.last().words().len() as int;
+        let t = b.vm.stack.last().value;
+        &&& a.id == parse && a.vm.frame.pc == 0 && a.vm.stack.len() == 0
+        &&& a.vm.fuel+197 == v[0].active.vm.fuel
+        &&& a.slots[0] == expansion::lit(1) && a.slots[1] == expansion::lit((n+1) as u64)
+        &&& b.id == parse && b.vm.frame.pc == 1 && b.slots == a.slots
+        &&& b.vm.fuel+199 == v[0].active.vm.fuel && b.vm.stack == seq![expansion::lit(t)]
+        &&& t == n+36 && 0 < t < h.words().len() && h.words()[t as int]@.len() == 0
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_run(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        main:usize,names:usize,parse:usize,render:usize,parent:usize,pc:int,
+        row:usize,source:Seq<u8>,cells:Seq<u64>,runtime:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
+        requires vm_prefix(fs,bytes,v), RowTrace::launch_vm_observed(main,v),
+            main_render_code(fs,bytes,main,names,render), render_rows(fs,parse,render,parent,pc),
+            self.ordinary_parse_suffix(fs,v,parse,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views), ({
+                let h = v[0].heaps.last();
+                &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
+            }),
+        ensures self.input(runtime,main_prefix()), Self::ordinary_parse_result(v,parse),
+            self.returning(fs,parse,render), self.ordinary_parse_restored(v,parse,render,cells),
+            self.parsing(fs,bytes,render,v[120].active.vm.stack.last().value,row,source,cells), ({
+                let n = v[0].heaps.last().words().len() as int;
+                &&& self.scan.request == v[115]
+                &&& v[115].heaps.last().words()[n+35]@.len() == 0
+                &&& v[115].active.vm.fuel+189 == v[0].active.vm.fuel
+                &&& v[115].active.vm.stack == seq![arg(1),arg(n as u64),arg((n+1) as u64),arg((n+35) as u64)]
+            }),
+    {
+        reveal(RenderParse::ordinary_parse_suffix);
+        reveal(RenderParse::parsing);
+        let scan = self.scan;
+        let w = self.writes;
+        RowTrace::ordinary_save_request(v,fs,bytes,main,names,render,self,source,runtime);
+        scan.ordinary_parse_calls(fs,bytes,v,parse,render,parent,pc);
+        let launch = RowTrace::launch_vm_main(fs,v);
+        let table = RowTrace::launch_vm_names(fs,v);
+        launch.main_ordinary_input(fs,bytes,main,names,render,table,scan,parse,parent,pc,source);
+        assert(w.points[0] == v[120]);
+        assert(w.points.last().active.id == parse);
+        assert(w.ready.len() >= 5) by { reveal(RowTrace::parse_line_walk); }
+        self.ordinary_parse_buf(fs,bytes,v,parse,row);
+        let t = v[120].active.vm.stack.last().value;
+        assert(v[119].active.vm.stack.len() == 0);
+        assert(v[120].active.vm.stack =~= seq![arg(t)]);
+        assert(Self::ordinary_parse_result(v,parse));
+        w.ordinary_parse_project(fs,bytes,v,t);
+        // The prior heap is preserved during the suffix. In particular,
+        // the remaining line walk cannot change the original source.
+        assert forall |i:int| 0 <= i < w.ready.len() implies ({
+            let a = w.points[i].active;
+            &&& #[trigger] w.edge(fs,bytes,i)
+            &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,1,2)
+        }) by {
+            let a = w.points[i].active;
+            assert(w.edge(fs,bytes,i));
+            assert(outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,0,t as nat));
+        }
+        assert(w.kept_path(fs,bytes,1,2));
+        let stack = scan.caller.active.vm.stack;
+        assert(stack[stack.len()-2] == arg(1));
+        assert(w.parse_line_input(fs,bytes,t,row,source,self.visits,scan));
+        assert(v[120].active.vm.fuel < v[118].active.vm.fuel);
+        self.ordinary_parse_inside(fs,bytes,v,t,row,source,cells,nodes,obs,views);
+        assert(self.parsing(fs,bytes,render,t,row,source,cells));
+        self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        assert(fs[parse as int].code@.len() == 52);
+        self.ordinary_parse_resume(fs,bytes,v,parse,render,parent,pc,cells);
+    }
+}
+
+
+// Ordinary calls observe VM snapshots. A numeric operation additionally
+// needs its own recording event; vm_step alone specifies just its value.
+impl RowTrace {
+    spec fn ordinary_number(v:Seq<RowPoint>,i:int,n:usize) -> bool {
+        exists |s:&ReplaySegment,t:&ReplaySegment| #[trigger]
+            record_result(Kind::Op(n),v[i].active.vm,v[i+1].active.vm,s,t)
+    }
+
+    spec fn ordinary_data_at(k:Kind,v:Seq<RowPoint>,i:int) -> bool {
+        match k {
+            Kind::Local(_) | Kind::Op(12 | 14 | 16 | 17 | 21 | 22) => true,
+            Kind::Op(n) if n <= 11 => Self::ordinary_number(v,i,n),
+            _ => false,
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_length(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i && i+1 < v.len(),
+            v[i].active.kind(fs) == Kind::Op(13),
+        ensures v[i+1].active.id == v[i].active.id,
+            v[i+1].active.vm.frame.pc == v[i].active.vm.frame.pc+1,
+            v[i].moved(fs,seq![],v[i+1],v[i].dispatch_input(fs,v[i+1])),
+    {
+        Self::launch_vm_step(fs,bytes,v,i);
+        let a = v[i];
+        let b = v[i+1];
+        a.launch_vm_data(fs,bytes,b);
+        let ready = a.dispatch_input(fs,b);
+        assert(a.moved(fs,bytes,b,ready));
+        a.launch_vm_buffer(fs,bytes,b,ready);
+    }
+}
+
+impl NegCall {
+    spec fn ordinary_at(self,v:Seq<RowPoint>,i:int) -> bool {
+        &&& self.caller == v[i] && self.entered == v[i+1]
+        &&& self.read == v[i+2].active.vm && self.zero == v[i+3].active.vm
+        &&& self.exit == v[i+4] && self.next == v[i+5]
+        &&& RowTrace::ordinary_number(v,i+3,10)
+    }
+
+    // The two calls have identical code but different input, segment
+    // observation and continuation. Project each at its own offset.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_not(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i && i+5 < v.len(), neg_code(fs,0),
+            self.ordinary_at(v,i), v[i].active.kind(fs) == Kind::Call(0),
+        ensures self.steps(fs,0), v[i+5].active.id == v[i].active.id,
+            v[i+5].active.vm.frame.pc == v[i].active.vm.frame.pc+1,
+            v[i+5].active.vm.fuel+7 == v[i].active.vm.fuel,
+            v[i+5].active.vm.stack.last().value == (v[i].active.vm.stack.last().value == 0) as u64,
+    {
+        reveal(NegCall::steps);
+        RowTrace::launch_vm_step(fs,bytes,v,i);
+        assert(v[i].call(fs,v[i+1]));
+        assert(v[i+1].active.kind(fs) == Kind::Local(Local::Get(0)));
+        RowTrace::launch_vm_step(fs,bytes,v,i+1);
+        v[i+1].launch_vm_data(fs,bytes,v[i+2]);
+        assert(v[i+2].active.kind(fs) == Kind::Local(Local::Push(0)));
+        RowTrace::launch_vm_step(fs,bytes,v,i+2);
+        v[i+2].launch_vm_data(fs,bytes,v[i+3]);
+        assert(v[i+3].active.kind(fs) == Kind::Op(10));
+        RowTrace::launch_vm_step(fs,bytes,v,i+3);
+        RowTrace::launch_vm_numeric(fs,bytes,v[i+3],v[i+4],10);
+        v[i+3].launch_vm_data(fs,bytes,v[i+4]);
+        assert(v[i+4].active.kind(fs) == Kind::Finish);
+        RowTrace::launch_vm_step(fs,bytes,v,i+4);
+        assert(v[i+4].resume(fs,v[i+5]));
+        assert(self.steps(fs,0));
+        self.advance(fs,0);
+    }
+}
+
+impl RenderParse {
+    // PC4 is reached immediately after the parser's table is stored.
+    spec fn ordinary_guard_at(self,fs:Seq<Function>,v:Seq<RowPoint>,d:int) -> bool {
+        let x = self.body;
+        &&& 0 <= d && d+10 < v.len() && x.at.len() > 9 && x.ready.len() >= 8
+        &&& x.at[4] == v[d] && x.at[5] == v[d+1] && x.at[6] == v[d+2]
+        &&& x.at[7] == v[d+3] && x.at[8] == v[d+4]
+        &&& x.ready[5] == v[d+1].dispatch_input(fs,v[d+2])
+        &&& RowTrace::ordinary_number(v,d+3,10)
+        &&& self.neg.ordinary_at(v,d+4) && x.at[9] == v[d+9]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_guard(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,d:int,render:usize)
+        requires vm_prefix(fs,bytes,v), self.ordinary_guard_at(fs,v,d),
+            render_genesis_code(fs,bytes,render), neg_code(fs,0),
+            v[d].active.id == render && v[d].active.vm.frame.pc == 4,
+        ensures self.guard(fs,render,v[d+10]), v[d+9].active.kind(fs) == Kind::If(13),
+    {
+        reveal(render_genesis_code);
+        reveal(SumPart::edge);
+        let x = self.body;
+        RowTrace::launch_vm_step(fs,bytes,v,d);
+        v[d].launch_vm_data(fs,bytes,v[d+1]);
+        assert(x.edge(fs,render,4));
+        RowTrace::ordinary_length(fs,bytes,v,d+1);
+        assert(x.edge(fs,render,5));
+        RowTrace::launch_vm_step(fs,bytes,v,d+2);
+        v[d+2].launch_vm_data(fs,bytes,v[d+3]);
+        assert(x.edge(fs,render,6));
+        RowTrace::launch_vm_step(fs,bytes,v,d+3);
+        RowTrace::launch_vm_numeric(fs,bytes,v[d+3],v[d+4],10);
+        v[d+3].launch_vm_data(fs,bytes,v[d+4]);
+        assert(x.edge(fs,render,7));
+        assert(x.steps(fs,render,4,8));
+        self.neg.ordinary_not(fs,bytes,v,d+4);
+        assert(v[d+9].active.kind(fs) == Kind::If(13));
+        RowTrace::launch_vm_step(fs,bytes,v,d+9);
+        assert(string_dispatch(fs,render,v[d+9],v[d+10]));
+    }
+}
+
+impl RenderRuntime {
+    spec fn ordinary_runtime_at(self,fs:Seq<Function>,v:Seq<RowPoint>,i:int) -> bool {
+        let x = self.body;
+        &&& 0 <= i && i+11 < v.len() && x.at.len() > 26 && x.ready.len() >= 19
+        &&& x.at[13] == v[i] && x.at[14] == v[i+1] && x.at[15] == v[i+2]
+        &&& x.ready[14] == v[i+1].dispatch_input(fs,v[i+2])
+        &&& self.neg.ordinary_at(v,i+2)
+        &&& x.at[16] == v[i+7] && x.at[17] == v[i+8]
+        &&& x.at[18] == v[i+9] && x.at[19] == v[i+10]
+        &&& self.machine.points[0] == v[i+11]
+    }
+
+    // Both returns and the entry line use the same VM as the machine call.
+    #[verifier::opaque]
+    pub closed spec fn ordinary_runtime_suffix(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        run:RenderParse,render:usize,runtime:Seq<u8>) -> bool {
+        let d = 123+run.writes.ready.len() as int;
+        &&& run.ordinary_guard_at(fs,v,d)
+        &&& self.ordinary_runtime_at(fs,v,d+10)
+        &&& self.ordinary_machine_at(fs,v,d+21,runtime)
+        &&& self.ordinary_line_at(fs,v,d+22+self.machine.ready.len() as int)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_runtime_test(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,
+        render:usize,machine:usize)
+        requires vm_prefix(fs,bytes,v), neg_code(fs,0), render_runtime_code(fs,bytes,render,machine),
+            self.ordinary_runtime_at(fs,v,i), self.first(), ({
+                let a = v[i];
+                &&& a.active.id == render && a.active.vm.frame.pc == 13 && a.active.slots.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            }),
+        ensures self.body.steps(fs,render,13,15), self.neg.steps(fs,0),
+            self.neg.caller == self.body.at[15] && self.neg.next == self.body.at[16],
+            v[i+7].active.vm.stack.last().value == 1, string_dispatch(fs,render,v[i+7],v[i+8]),
+            v[i+8].active.id == render && v[i+8].active.vm.frame.pc == 17,
+            v[i+8].active.slots == v[i].active.slots && v[i+8].active.vm.fuel+12 == v[i].active.vm.fuel,
+            v[i+8].heaps.last() == v[i].heaps.last() && v[i+8].heaps.len() > 0,
+            v[i+8].active.vm.stack.len() == v[i+8].active.vm.frame.base,
+    {
+        reveal(SumPart::edge);
+        reveal(render_runtime_code);
+        let x = self.body;
+        let a = v[i];
+        assert(x.at[13] == a && x.at[14] == v[i+1] && x.at[15] == v[i+2]);
+        assert(x.at[16] == v[i+7] && x.at[17] == v[i+8]);
+        RowTrace::launch_vm_step(fs,bytes,v,i);
+        v[i].launch_vm_data(fs,bytes,v[i+1]);
+        assert(x.edge(fs,render,13));
+        RowTrace::ordinary_length(fs,bytes,v,i+1);
+        assert(x.edge(fs,render,14));
+        assert(x.steps(fs,render,13,15));
+        x.execute(fs,render,13,Kind::Local(Local::Get(3)));
+        x.execute(fs,render,14,Kind::Op(13));
+        v[i+1].rule_guard_length(fs,v[i+2],x.ready[14]);
+        assert(v[i+2].active.vm.stack.last().value == 0);
+        self.neg.ordinary_not(fs,bytes,v,i+2);
+        self.neg.advance(fs,0);
+        assert(v[i+7].active.kind(fs) == Kind::If(26));
+        RowTrace::launch_vm_step(fs,bytes,v,i+7);
+        assert(string_dispatch(fs,render,v[i+7],v[i+8]));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_runtime_enter(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,
+        ordered:usize,render:usize,machine:usize,runtime:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), neg_code(fs,0), render_runtime_code(fs,bytes,render,machine),
+            render_writes(fs,render), exists |mask:Seq<RenderMask>| #[trigger] render_masks(fs,mask,render),
+            self.ordinary_runtime_at(fs,v,i), self.ordinary_machine_at(fs,v,i+11,runtime),
+            ordered_index_code(fs,bytes,ordered), ordered_transition_code(fs,bytes,ordered),
+            self.ordinary_line_at(fs,v,i+12+self.machine.ready.len() as int), self.first(), ({
+                let a = v[i];
+                &&& a.active.id == render && a.active.vm.frame.pc == 13 && a.active.slots.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+                &&& 0 < a.active.slots[3].value < a.heaps.last().words().len()
+            }),
+        ensures self.steps(fs,bytes,render,runtime), self.ordinary_resumed(fs,v,i+11,render,runtime), ({
+            let q = i+12+self.machine.ready.len() as int;
+            &&& self.ordinary_entry(v,q,render,runtime)
+            &&& v[q].active.slots[3] == v[i].active.slots[3]
+            &&& q+1 < v.len() && v[q+1].active.vm.frame.pc == 21
+            &&& v[q+1].active.vm.fuel+2 == v[q].active.vm.fuel
+            &&& v[q+1].active.vm.stack == v[q].active.vm.stack.drop_last()
+        }), ({
+            let a = v[i];
+            let c = v[i+11];
+            &&& v[i+7].active.vm.stack.last().value == 1
+            &&& v[i+8].active.id == render && v[i+8].active.vm.frame.pc == 17
+            &&& v[i+8].active.vm.fuel+12 == a.active.vm.fuel
+            &&& c.heaps.len() > 0 && c.heaps.last() == a.heaps.last()
+            &&& v[i+10].call(fs,c) && c.active.id == machine && c.active.vm.frame.pc == 0
+            &&& c.active.slots[0] == a.active.slots[3] && c.active.slots[1] == arg(1)
+            &&& c.active.vm.fuel+16 == a.active.vm.fuel
+        }),
+    {
+        reveal(SumPart::edge);
+        reveal(render_runtime_code);
+        reveal(RenderRuntime::machine_steps);
+        reveal(RenderRuntime::steps);
+        let x = self.body;
+        self.ordinary_runtime_test(fs,bytes,v,i,render,machine);
+        assert(x.at[16] == v[i+7] && x.at[17] == v[i+8]);
+        assert(x.at[18] == v[i+9] && x.at[19] == v[i+10]);
+        RowTrace::launch_vm_step(fs,bytes,v,i+8);
+        v[i+8].launch_vm_data(fs,bytes,v[i+9]);
+        assert(x.edge(fs,render,17));
+        RowTrace::launch_vm_step(fs,bytes,v,i+9);
+        v[i+9].launch_vm_data(fs,bytes,v[i+10]);
+        assert(x.edge(fs,render,18));
+        assert(x.steps(fs,render,17,19));
+        x.execute(fs,render,17,Kind::Local(Local::Get(3)));
+        x.execute(fs,render,18,Kind::Local(Local::Push(1)));
+        assert(v[i+10].active.kind(fs) == Kind::Call(machine));
+        RowTrace::launch_vm_step(fs,bytes,v,i+10);
+        assert(v[i+10].call(fs,v[i+11]));
+        reveal(render_writes);
+        self.ordinary_machine_resume(fs,bytes,v,i+11,render,machine,runtime);
+        self.ordinary_entry_line(fs,bytes,v,i+12+self.machine.ready.len() as int,ordered,render,machine);
+        let q = i+12+self.machine.ready.len() as int;
+        assert(x.at[16] == v[i+7]);
+        assert(v[q].active.slots[3] == v[i+11].active.slots[0]);
+        self.ordinary_entry_assembled(fs,bytes,v,q,ordered,render,machine,runtime);
+    }
+}
+
+impl RenderRuntime {
+    pub open spec fn ordinary_machine(self,v:Seq<RowPoint>,run:RenderParse,render:usize,
+        machine:usize,cells:Seq<u64>) -> bool {
+        let d = 123+run.writes.ready.len() as int;
+        let a = v[d+10];
+        let b = v[d+18];
+        let c = v[d+21];
+        let t = v[120].active.vm.stack.last().value;
+        let n = v[0].heaps.last().words().len() as int;
+        &&& d+21 < v.len()
+        &&& v[d+9].active.vm.stack.last().value == 0
+        &&& a.active.id == render && a.active.vm.frame.pc == 13
+        &&& a.active.vm.fuel+17 == v[d].active.vm.fuel
+        &&& v[d+17].active.vm.stack.last().value == 1
+        &&& b.active.id == render && b.active.vm.frame.pc == 17
+        &&& b.active.vm.fuel+12 == a.active.vm.fuel
+        &&& c == self.machine.points[0] && c.active.id == machine && c.active.vm.frame.pc == 0
+        &&& c.active.slots[0] == expansion::lit((n+35) as u64) && c.active.slots[1] == expansion::lit(1)
+        &&& c.active.vm.fuel+33 == v[d].active.vm.fuel
+        &&& c.heaps.len() > 0 && 0 < t < c.heaps.last().words().len()
+        &&& c.heaps.last().words()[t as int]@ == cells
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_branches(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,run:RenderParse,
+        ordered:usize,parse:usize,render:usize,machine:usize,parent:usize,pc:int,row:usize,source:Seq<u8>,
+        cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), v.len() > 120, v[0].heaps.len() > 0,
+            v[120].active.vm.stack.len() > 0, neg_code(fs,0), render_genesis_code(fs,bytes,render),
+            ordered_index_code(fs,bytes,ordered), ordered_transition_code(fs,bytes,ordered),
+            render_runtime_code(fs,bytes,render,machine), render_rows(fs,parse,render,parent,pc), render_writes(fs,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            run.parsing(fs,bytes,render,v[120].active.vm.stack.last().value,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            RenderParse::ordinary_parse_result(v,parse), run.ordinary_parse_restored(v,parse,render,cells),
+            run.input(runtime,main_prefix()), run.returning(fs,parse,render),
+            self.ordinary_runtime_suffix(fs,bytes,v,run,render,runtime), ({
+                let n = v[0].heaps.last().words().len() as int;
+                &&& run.scan.request == v[115] && v[115].heaps.last().words()[n+35]@.len() == 0
+                &&& v[115].active.vm.stack == seq![arg(1),arg(n as u64),arg((n+1) as u64),arg((n+35) as u64)]
+            }),
+        ensures run.guard(fs,render,self.body.at[13]), self.steps(fs,bytes,render,runtime),
+            self.ordinary_machine(v,run,render,machine,cells),
+            self.ordinary_returned(fs,v,run,render,cells,runtime),
+            ({
+                let q = 145+run.writes.ready.len() as int+self.machine.ready.len() as int;
+                &&& self.ordinary_entry(v,q,render,runtime)
+                &&& v[q].active.slots[3].value < v[120].active.vm.stack.last().value
+            }),
+    {
+        reveal(RenderRuntime::ordinary_runtime_suffix);
+        let t = v[120].active.vm.stack.last().value;
+        let d = 123+run.writes.ready.len() as int;
+        let a = v[d+10];
+        run.ordinary_guard(fs,bytes,v,d,render);
+        assert(self.body.at[13] == a);
+        run.render_parse_branch(fs,bytes,parse,render,parent,pc,t,row,source,cells,nodes,obs,views,a);
+        run.render_parse_guard(fs,bytes,render,a);
+        assert(a.active.vm.frame.pc == 13);
+        assert(v[d+9].active.kind(fs) == Kind::If(13));
+        assert(string_dispatch(fs,render,v[d+9],a));
+        assert(v[d+9].active.vm.stack.last().value == 0);
+        assert(a.active.slots[3] == v[115].active.vm.stack[3]);
+        assert(self.first());
+        assert(0 < a.active.slots[3].value < t);
+        self.ordinary_runtime_enter(fs,bytes,v,d+10,ordered,render,machine,runtime);
+        let q = d+22+self.machine.ready.len() as int;
+        assert(v[d+20].heaps.last() == a.heaps.last());
+        assert(t != v[d+21].active.slots[0].value);
+        assert(v[q].heaps.last().words()[t as int] == v[d+20].heaps.last().words()[t as int]);
+        assert(v[d+20].active.vm.fuel+14 == a.active.vm.fuel);
+        assert(v[q].active.slots[3] == a.active.slots[3]);
+        assert(v[d+21].heaps.last().words()[t as int]@ == cells);
+        assert(v[d+21].active.vm.fuel+33 == v[d].active.vm.fuel);
+    }
+}
+
+impl RowTrace {
+    // An inner return can have the very same value and price as an
+    // outer return. Search the caller depths, not the dispatched opcodes.
+    spec fn ordinary_shallower(v:Seq<RowPoint>,m:int) -> Seq<bool> {
+        Seq::new((v.len()-m) as nat,|j:int| v[m+j].callers.len() < v[m].callers.len())
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_first_shallow(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,m:int)
+        requires vm_prefix(fs,bytes,v), 0 <= m < v.len(),
+        ensures match Self::ordinary_shallower(v,m).index_of_first(true) {
+            None => forall |j:int| m <= j < v.len() ==>
+                v[m].callers.len() <= (#[trigger] v[j]).callers.len(),
+            Some(k) => {
+                let q = m+k;
+                &&& m < q < v.len()
+                &&& v[q-1].resume(fs,v[q])
+                &&& v[q].callers.len()+1 == v[q-1].callers.len() == v[m].callers.len()
+                &&& forall |j:int| m <= j < q ==> {
+                    let a = #[trigger] v[j];
+                    &&& v[m].callers.len() <= a.callers.len()
+                    &&& j < q-1 && a.callers.len() == v[m].callers.len() ==>
+                        !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+                }
+            }
+        },
+    {
+        let s = Self::ordinary_shallower(v,m);
+        s.index_of_first_ensures(true);
+        match s.index_of_first(true) {
+            None => {
+                assert forall |j:int| m <= j < v.len() implies
+                    v[m].callers.len() <= (#[trigger] v[j]).callers.len() by {
+                    assert(s[j-m] != true);
+                }
+            },
+            Some(k) => {
+                let q = m+k;
+                assert(!s[0]);
+                assert(v[q].callers.len() < v[m].callers.len());
+                assert(!s[k-1]);
+                Self::launch_vm_step(fs,bytes,v,q-1);
+                assert(v[q-1].resume(fs,v[q]));
+                assert forall |j:int| m <= j < q implies ({
+                    let a = #[trigger] v[j];
+                    &&& v[m].callers.len() <= a.callers.len()
+                    &&& j < q-1 && a.callers.len() == v[m].callers.len() ==>
+                        !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+                }) by {
+                    assert(!s[j-m]);
+                    if j < q-1 {
+                        assert(!s[j+1-m]);
+                        Self::launch_vm_step(fs,bytes,v,j);
+                    }
+                }
+            },
+        }
+    }
+
+    // The observed segment ends just before the first shallower state.
+    // The caller supplies the footprint and generated bytes separately.
+    spec fn ordinary_machine_slice(self,fs:Seq<Function>,v:Seq<RowPoint>,m:int) -> bool {
+        let n = self.ready.len();
+        let d = v[m].active.slots[0].value;
+        let limit = v[m].heaps.last().words().len();
+        &&& 0 <= m < v.len()
+        &&& Self::ordinary_shallower(v,m).index_of_first(true) == Some(n as int+1)
+        &&& self.points == v.subrange(m,m+n+1)
+        &&& self.ready == Seq::new(n,|j:int| v[m+j].dispatch_input(fs,v[m+j+1]))
+        &&& forall |j:int| 0 <= j < n ==> {
+            let a = (#[trigger] self.points[j]).active;
+            &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,0,d as nat)
+            &&& outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,(d+1) as u64,limit)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_machine_project(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,m:int)
+        requires vm_prefix(fs,bytes,v), self.ordinary_machine_slice(fs,v,m),
+            v[m].heaps.len() > 0, v[m].active.slots[0].value < v[m].heaps.last().words().len(),
+        ensures ({
+            let n = self.ready.len();
+            let q = m+n+1;
+            let a = v[m];
+            let d = a.active.slots[0].value;
+            &&& m < q < v.len() && self.points[0] == a && self.points.last() == v[q-1]
+            &&& v[q-1].resume(fs,v[q]) && v[q-1].callers.len() == a.callers.len()
+            &&& self.parse_write_inside(fs,0,n as int,a.callers.len())
+            &&& self.kept_path(fs,bytes,0,d as nat)
+            &&& self.kept_path(fs,bytes,(d+1) as u64,a.heaps.last().words().len())
+            &&& forall |j:int| m <= j < q ==> a.callers.len() <= (#[trigger] v[j]).callers.len()
+        }),
+    {
+        let n = self.ready.len();
+        let q = m+n+1;
+        let a = v[m];
+        Self::ordinary_first_shallow(fs,bytes,v,m);
+        assert(q < v.len());
+        let all = vm_trace(fs,v,(q-1) as nat);
+        vm_project(fs,bytes,v,(q-1) as nat);
+        assert forall |j:int| 0 <= j < n implies #[trigger] self.edge(fs,bytes,j) by {
+            assert(all.edge(fs,bytes,m+j));
+            assert(self.points[j] == all.points[m+j]);
+            assert(self.points[j+1] == all.points[m+j+1]);
+            assert(self.ready[j] == all.ready[m+j]);
+        }
+        assert forall |j:int| 0 <= j < n implies ({
+            let b = #[trigger] self.points[j];
+            &&& b.callers.len() >= a.callers.len()
+            &&& b.callers.len() == a.callers.len() ==> !matches!(b.active.kind(fs),Kind::Return | Kind::Finish)
+        }) by {
+            assert(self.points[j] == v[m+j]);
+        }
+        assert(self.points[0] == a && self.points.last() == v[q-1]);
+    }
+}
+
+impl RenderRuntime {
+    // PC20 is a position in the observation, not an assumption about
+    // its opcode, function, caller or price. No continuation is required
+    // in the proof that identifies the suspended frame.
+    spec fn ordinary_machine_at(self,fs:Seq<Function>,v:Seq<RowPoint>,m:int,runtime:Seq<u8>) -> bool {
+        let q = m+self.machine.ready.len()+1;
+        let d = v[m].active.slots[0].value;
+        &&& self.machine.ordinary_machine_slice(fs,v,m)
+        &&& self.body.at.len() > 20 && self.body.at[20] == v[q]
+        &&& self.machine.points.last().heaps.last().words()[d as int]@ == ascii_column(runtime)
+    }
+
+    pub open spec fn ordinary_resumed(self,fs:Seq<Function>,v:Seq<RowPoint>,m:int,
+        render:usize,runtime:Seq<u8>) -> bool {
+        let q = m+self.machine.ready.len()+1;
+        let p = v[m-1];
+        let b = v[q];
+        let d = v[m].active.slots[0].value as int;
+        &&& 0 < m < q < v.len()
+        &&& forall |j:int| m <= j < q ==> v[m].callers.len() <= (#[trigger] v[j]).callers.len()
+        &&& v[q-1].resume(fs,b) && v[q-1].callers.len() == v[m].callers.len()
+        &&& b == self.body.at[20] && b.active.id == render && b.active.vm.frame.pc == 20
+        &&& b.callers == p.callers && b.active.slots == p.active.slots
+        &&& b.active.vm.frame.base == p.active.vm.frame.base
+        &&& b.active.vm.stack.len() == p.active.vm.frame.base+1
+        &&& b.active.vm.fuel == v[q-1].active.vm.fuel
+        &&& b.active.vm.fuel+self.machine_cost() == p.active.vm.fuel && self.machine_cost() >= 2
+        &&& b.heaps.len() > 0 && b.heaps.last().valid()
+        &&& p.heaps.last().words().len() <= b.heaps.last().words().len()
+        &&& b.heaps.last().words()[d]@ == ascii_column(runtime)
+        &&& forall |j:int| 0 <= j < p.heaps.last().words().len() && j != d ==>
+            #[trigger] b.heaps.last().words()[j] == p.heaps.last().words()[j]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_machine_resume(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,m:int,
+        render:usize,machine:usize,runtime:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), render_runtime_code(fs,bytes,render,machine),
+            exists |mask:Seq<RenderMask>| #[trigger] render_masks(fs,mask,render),
+            self.ordinary_machine_at(fs,v,m,runtime), 0 < m < v.len(), ({
+                let p = v[m-1];
+                &&& p == self.body.at[19] && p.call(fs,v[m])
+                &&& p.active.id == render && p.active.vm.frame.pc == 19
+                &&& p.active.slots.len() == fs[render as int].slots
+                &&& p.active.vm.stack.len() == p.active.vm.frame.base+2
+                &&& p.heaps.len() > 0 && p.heaps.last().valid()
+                &&& 0 < p.active.vm.stack[p.active.vm.frame.base as int].value < p.heaps.last().words().len()
+            }),
+        ensures self.machine_steps(fs,bytes,runtime), self.ordinary_resumed(fs,v,m,render,runtime),
+    {
+        reveal(RenderRuntime::machine_steps);
+        let mask = choose |mask:Seq<RenderMask>| #[trigger] render_masks(fs,mask,render);
+        let p = v[m-1];
+        let d = v[m].active.slots[0].value;
+        assert(d == p.active.vm.stack[p.active.vm.frame.base as int].value);
+        crate::buffer_rules::replay_limits();
+        assert(d < u64::MAX);
+        self.machine.ordinary_machine_project(fs,bytes,v,m);
+        let q = m+self.machine.ready.len()+1;
+        assert(self.machine.points.last().resume(fs,self.body.at[20]));
+        assert(self.machine_body(fs,bytes,runtime));
+        self.render_runtime_resume(fs,bytes,render,machine,runtime,mask);
+        reveal(RenderRuntime::machine_cost);
+        assert(v[q].active.vm.fuel == v[q-1].active.vm.fuel);
+    }
+
+}
+
+impl RenderRuntime {
+    pub open spec fn ordinary_returned(self,fs:Seq<Function>,v:Seq<RowPoint>,run:RenderParse,
+        render:usize,cells:Seq<u64>,runtime:Seq<u8>) -> bool {
+        let m = 144+run.writes.ready.len() as int;
+        let q = m+self.machine.ready.len()+1;
+        let t = v[120].active.vm.stack.last().value;
+        &&& self.ordinary_resumed(fs,v,m,render,runtime)
+        &&& t < v[q].heaps.last().words().len() && v[q].heaps.last().words()[t as int]@ == cells
+        &&& v[q].active.vm.fuel+run.parse_cost()+self.machine_cost()+230 == v[0].active.vm.fuel
+        &&& q+1 < v.len() && v[q+1].active.vm.frame.pc == 21
+        &&& v[q+1].active.vm.fuel+2 == v[q].active.vm.fuel
+        &&& v[q+1].active.vm.stack == v[q].active.vm.stack.drop_last()
+    }
+}
+
+
+impl SumPart {
+    // Only positions and the data results before dispatch. As in the
+    // parse slice, all edges come from the enclosing VM prefix.
+    pub open spec fn ordinary_piece_at(self,fs:Seq<Function>,v:Seq<RowPoint>,i:int,lo:int,hi:int) -> bool {
+        &&& 0 <= lo <= hi < self.at.len() && hi <= self.ready.len()
+        &&& 0 <= i && i+hi-lo < v.len()
+        &&& forall |k:int| lo <= k <= hi ==> #[trigger] self.at[k] == v[i+k-lo]
+        &&& forall |k:int| lo <= k < hi ==>
+            #[trigger] self.ready[k] == v[i+k-lo].dispatch_input(fs,v[i+k-lo+1])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_piece(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,
+        id:usize,lo:int,hi:int)
+        requires vm_prefix(fs,bytes,v), self.ordinary_piece_at(fs,v,i,lo,hi),
+            id < fs.len(), hi < fs[id as int].code@.len(),
+            v[i].active.id == id, v[i].active.vm.frame.pc == lo,
+            forall |k:int| lo <= k < hi ==>
+                RowTrace::ordinary_data_at((#[trigger] fs[id as int].code@[k]).kind,v,i+k-lo),
+        ensures self.steps(fs,id,lo,hi),
+            self.at[hi].active.id == id && self.at[hi].active.vm.frame.pc == hi,
+            self.at[hi].callers == v[i].callers,
+            forall |k:int| lo <= k < hi && fs[id as int].code@[k].kind == Kind::Op(22) ==>
+                OrderedTransition::discard(#[trigger] self.at[k],fs,self.ready[k]),
+        decreases hi-lo,
+    {
+        reveal(SumPart::edge);
+        if lo < hi {
+            let k = hi-1;
+            let j = i+k-lo;
+            let a = v[j];
+            let b = v[j+1];
+            assert(self.ordinary_piece_at(fs,v,i,lo,k));
+            self.ordinary_piece(fs,bytes,v,i,id,lo,k);
+            assert(self.at[k] == a && self.at[hi] == b);
+            assert(self.ready[k] == a.dispatch_input(fs,b));
+            assert(a.active.kind(fs) == fs[id as int].code@[k].kind);
+            RowTrace::launch_vm_step(fs,bytes,v,j);
+            a.launch_vm_data(fs,bytes,b);
+            if let Kind::Op(n) = a.active.kind(fs) {
+                if n <= 11 {
+                    assert(RowTrace::ordinary_number(v,j,n));
+                    RowTrace::launch_vm_numeric(fs,bytes,a,b,n);
+                } else {
+                    let r = vm_trace(fs,v,(j+1) as nat);
+                    vm_project(fs,bytes,v,(j+1) as nat);
+                    assert(r.edge(fs,bytes,j));
+                    assert(r.points[j] == a && r.points[j+1] == b);
+                    assert(r.ready[j] == self.ready[k]);
+                    assert(a.moved(fs,bytes,b,self.ready[k]));
+                    if a.active.kind(fs) != Kind::Op(22) {
+                        a.launch_vm_buffer(fs,bytes,b,self.ready[k]);
+                    }
+                    assert(a.moved(fs,seq![],b,self.ready[k]));
+                }
+            }
+            assert(self.edge(fs,id,k));
+        }
+    }
+
+    // Each call includes its own Finish. The inner nl returns to
+    // output_line PC5, and only the latter's Finish restores render.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_output(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,
+        ordered:usize,newline:SumPart)
+        requires vm_prefix(fs,bytes,v), 0 <= i && i+14 < v.len(),
+            ordered_index_code(fs,bytes,ordered), ordered_transition_code(fs,bytes,ordered),
+            v[i].active.kind(fs) == Kind::Call(13),
+            self.ordinary_piece_at(fs,v,i+1,0,4), newline.ordinary_piece_at(fs,v,i+6,0,4),
+            self.ordinary_piece_at(fs,v,i+11,5,7),
+        ensures self.output_line_steps(fs,newline,v[i],v[i+14]),
+            v[i+11].active.id == 13 && v[i+11].active.vm.frame.pc == 5,
+            v[i+14].active.id == v[i].active.id && v[i+14].active.vm.frame.pc == v[i].active.vm.frame.pc+1,
+    {
+        reveal(SumPart::output_line_steps);
+        RowTrace::launch_vm_step(fs,bytes,v,i);
+        assert(v[i].call(fs,v[i+1]));
+        self.ordinary_piece(fs,bytes,v,i+1,13,0,4);
+        assert(self.at[4] == v[i+5]);
+        assert(v[i+5].active.kind(fs) == Kind::Call(5));
+        RowTrace::launch_vm_step(fs,bytes,v,i+5);
+        assert(v[i+5].call(fs,v[i+6]));
+        newline.ordinary_piece(fs,bytes,v,i+6,5,0,4);
+        assert(newline.at[4] == v[i+10]);
+        assert(v[i+10].active.kind(fs) == Kind::Finish);
+        RowTrace::launch_vm_step(fs,bytes,v,i+10);
+        assert(v[i+10].resume(fs,v[i+11]));
+        assert(v[i+10].callers.last() == v[i+5].active);
+        assert(v[i+11].active.vm.frame.pc == 5);
+        self.ordinary_piece(fs,bytes,v,i+11,13,5,7);
+        assert(self.at[7] == v[i+13]);
+        assert(v[i+13].active.kind(fs) == Kind::Finish);
+        RowTrace::launch_vm_step(fs,bytes,v,i+13);
+        assert(v[i+13].resume(fs,v[i+14]));
+        assert(v[i+13].callers.last() == v[i].active);
+        assert(OrderedTransition::discard(self.at[5],fs,self.ready[5]));
+    }
+}
+
+impl RenderRuntime {
+    spec fn ordinary_line_at(self,fs:Seq<Function>,v:Seq<RowPoint>,q:int) -> bool {
+        let x = self.body;
+        &&& 0 <= q && q+19 < v.len()
+        &&& x.ordinary_piece_at(fs,v,q,20,22)
+        &&& x.ready[22] == v[q+2].dispatch_input(fs,v[q+3])
+        &&& x.at[23] == v[q+3]
+        &&& self.line.ordinary_piece_at(fs,v,q+4,0,4)
+        &&& self.newline.ordinary_piece_at(fs,v,q+9,0,4)
+        &&& self.line.ordinary_piece_at(fs,v,q+14,5,7)
+        &&& x.ordinary_piece_at(fs,v,q+17,24,25)
+        &&& x.at.len() > 26 && x.at[26] == v[q+19]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_entry_line(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,q:int,
+        ordered:usize,render:usize,machine:usize)
+        requires vm_prefix(fs,bytes,v), render_runtime_code(fs,bytes,render,machine),
+            ordered_index_code(fs,bytes,ordered), ordered_transition_code(fs,bytes,ordered),
+            self.ordinary_line_at(fs,v,q), v[q].active.id == render, v[q].active.vm.frame.pc == 20,
+        ensures self.after_machine(fs,bytes,render), ({
+            let a = v[q];
+            let b = v[q+1];
+            &&& b.active.id == render && b.active.vm.frame.pc == 21
+            &&& b.active.slots == a.active.slots && b.heaps == a.heaps
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.fuel+2 == a.active.vm.fuel
+            &&& b.active.vm.stack == a.active.vm.stack.drop_last()
+        }),
+    {
+        reveal(render_runtime_code);
+        let x = self.body;
+        let a = v[q];
+        let b = v[q+1];
+        crate::audit_rules::drop_row();
+        x.ordinary_piece(fs,bytes,v,q,render,20,22);
+        assert(OrderedTransition::discard(x.at[20],fs,x.ready[20]));
+        assert(x.at[20] == a && x.at[21] == b);
+        x.execute(fs,render,20,Kind::Op(22));
+        assert(a.moved(fs,seq![],b,x.ready[20]));
+        assert(ext_equal(b.active.vm.stack,a.active.vm.stack.drop_last()));
+        let p = v[q+2];
+        assert(x.at[22] == p);
+        RowTrace::launch_vm_step(fs,bytes,v,q+2);
+        p.launch_vm_data(fs,bytes,v[q+3]);
+        assert(p.moved(fs,bytes,v[q+3],x.ready[22]));
+        assert(v[q+3].active.kind(fs) == Kind::Call(13));
+        self.line.ordinary_output(fs,bytes,v,q+3,ordered,self.newline);
+        assert(x.at[24] == v[q+17]);
+        x.ordinary_piece(fs,bytes,v,q+17,render,24,25);
+        assert(OrderedTransition::discard(x.at[24],fs,x.ready[24]));
+        assert(x.at[25] == v[q+18]);
+        assert(v[q+18].active.kind(fs) == Kind::End(None));
+        RowTrace::launch_vm_step(fs,bytes,v,q+18);
+        assert(string_dispatch(fs,render,v[q+18],v[q+19]));
+        assert(x.steps(fs,render,21,22));
+    }
+}
+
+impl RenderRuntime {
+    pub open spec fn ordinary_entry(self,v:Seq<RowPoint>,q:int,render:usize,runtime:Seq<u8>) -> bool {
+        let a = v[q];
+        let b = v[q+19];
+        let d = b.active.slots[3].value as int;
+        &&& 0 < q && q+19 < v.len() && self.body.at[26] == b
+        &&& b.active.id == render && b.active.vm.frame.pc == 26 && b.active.slots.len() == 12
+        &&& b.active.vm.stack.len() == b.active.vm.frame.base && b.active.slots == a.active.slots
+        &&& b.heaps.len() > 0 && b.heaps.last().valid()
+        &&& 0 < d < a.heaps.last().words().len() < b.heaps.last().words().len()
+        &&& b.heaps.last().words()[d]@ == ascii_column(runtime+crate::business_render::ENTRY@)
+        &&& b.active.vm.fuel+24 == a.active.vm.fuel
+        &&& forall |j:int| 0 <= j < a.heaps.last().words().len() && j != d ==>
+            #[trigger] b.heaps.last().words()[j] == a.heaps.last().words()[j]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_entry_assembled(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,q:int,
+        ordered:usize,render:usize,machine:usize,runtime:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), render_runtime_code(fs,bytes,render,machine),
+            ordered_index_code(fs,bytes,ordered), ordered_transition_code(fs,bytes,ordered),
+            self.ordinary_line_at(fs,v,q), self.steps(fs,bytes,render,runtime),
+            self.body.at[16].active.vm.stack.last().value != 0, ({
+                let b = v[q+1];
+                &&& b.active.id == render && b.active.vm.frame.pc == 21
+                &&& b.active.slots == v[q].active.slots && b.heaps == v[q].heaps
+                &&& b.active.vm.frame.base == v[q].active.vm.frame.base
+                &&& b.active.vm.fuel+2 == v[q].active.vm.fuel
+                &&& b.active.vm.stack == v[q].active.vm.stack.drop_last()
+            }), ({
+                let a = v[q];
+                let d = a.active.slots[3].value as int;
+                &&& q > 0 && a.active.id == render && a.active.vm.frame.pc == 20
+                &&& a.active.slots.len() == 12 && a.active.vm.stack.len() == a.active.vm.frame.base+1
+                &&& a.heaps.len() > 0 && a.heaps.last().valid()
+                &&& 0 < d < a.heaps.last().words().len()
+                &&& a.heaps.last().words()[d]@ == ascii_column(runtime)
+            }),
+        ensures self.ordinary_entry(v,q,render,runtime),
+    {
+        let a = v[q];
+        let b = v[q+19];
+        let d = a.active.slots[3].value as int;
+        assert(self.body.at[21] == v[q+1]);
+        self.render_runtime_line(fs,bytes,ordered,render,machine,runtime);
+        let z = b.heaps.last();
+        assert(ext_equal(z.words()[d]@,ascii_column(runtime+crate::business_render::ENTRY@)));
+    }
+
+    pub open spec fn ordinary_copied(self,v:Seq<RowPoint>,run:RenderParse,render:usize,
+        cells:Seq<u64>,runtime:Seq<u8>,copy:SumPart) -> bool {
+        let q = 145+run.writes.ready.len() as int+self.machine.ready.len() as int;
+        let a = v[q+19];
+        let b = v[q+24];
+        let d = a.active.slots[3].value as int;
+        let r = b.active.slots[6].value as int;
+        let t = v[120].active.vm.stack.last().value as int;
+        let z = b.heaps.last();
+        &&& self.ordinary_entry(v,q,render,runtime)
+        &&& q+24 < v.len() && copy.at[31] == b && b.active.id == render
+        &&& init_frame(a,b,31,8)
+        &&& b.active.vm.fuel+32 == v[q].active.vm.fuel
+        &&& 0 < d < t < r == a.heaps.last().words().len() < z.words().len()
+        &&& z.words()[t]@ == cells && z.words()[d] == a.heaps.last().words()[d]
+        &&& z.words()[r]@ == ascii_column(runtime+crate::business_render::ENTRY@)
+        &&& b.active.slots == a.active.slots.update(6,expansion::lit(r as u64))
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_copy(self,fs:Seq<Function>,v:Seq<RowPoint>,bytes:Seq<u8>,run:RenderParse,
+        render:usize,cells:Seq<u64>,runtime:Seq<u8>,copy:SumPart)
+        requires vm_prefix(fs,bytes,v), render_writes(fs,render), render_row_args_code(fs,render),
+            self.ordinary_returned(fs,v,run,render,cells,runtime), ({
+                let q = 145+run.writes.ready.len() as int+self.machine.ready.len() as int;
+                &&& self.ordinary_entry(v,q,render,runtime)
+                &&& copy.ordinary_piece_at(fs,v,q+19,26,31)
+                &&& v[q].active.slots[3].value < v[120].active.vm.stack.last().value
+            }),
+        ensures self.body.at[26] == copy.at[26], copy.steps(fs,render,26,31),
+            self.ordinary_copied(v,run,render,cells,runtime,copy),
+    {
+        let q = 145+run.writes.ready.len() as int+self.machine.ready.len() as int;
+        let c = fs[render as int].code@;
+        let t = v[120].active.vm.stack.last().value as int;
+        let a = v[q+19];
+        let b = v[q+24];
+        let d = a.active.slots[3].value as int;
+        assert(render_write_site(c,30));
+        assert forall |k:int| 26 <= k < 31 implies {
+            let op = (#[trigger] fs[render as int].code@[k]).kind;
+            matches!(op,Kind::Local(_) | Kind::Op(12 | 16 | 17 | 22))
+        } by {
+            assert(k == 26 || k == 27 || k == 28 || k == 29 || k == 30);
+        }
+        copy.ordinary_piece(fs,bytes,v,q+19,render,26,31);
+        assert(copy.at[26] == a && copy.at[31] == b);
+        copy.render_copy_buffer(fs,render);
+        assert(a.heaps.last().words()[t] == v[q].heaps.last().words()[t]);
+        assert(b.heaps.last().words()[t] == a.heaps.last().words()[t]);
+        assert(b.heaps.last().words()[d] == a.heaps.last().words()[d]);
+    }
+}
+
+
+impl RowTrace {
+    // Only len uses the pre-dispatch buffer state. The numeric comparison
+    // has its own receipt, bound to the operands and fuel of this VM.
+    spec fn ordinary_loop_at(self,fs:Seq<Function>,v:Seq<RowPoint>,p:int) -> bool {
+        &&& 0 <= p && p+7 < v.len()
+        &&& self.points == v.subrange(p,p+7)
+        &&& self.ready.len() == 6 && self.ready[3] == v[p+3].dispatch_input(fs,v[p+4])
+        &&& Self::ordinary_number(v,p+4,10)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_loop_guard(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), render_row_args_code(fs,render), self.ordinary_loop_at(fs,v,p),
+            v[p].active.id == render, v[p].active.vm.frame.pc == 31,
+        ensures ({
+            let b = v[p+6];
+            &&& self.points[0] == v[p] && self.points[6] == b
+            &&& if v[p+5].active.vm.stack.last().value == 0 {
+                &&& self.length_test_steps(fs,render,b)
+                &&& b.active.vm.frame.pc == 39 && b.active.id == render
+            } else {
+                &&& self.length_test_steps(fs,render,v[p+7])
+                &&& b.active.kind(fs) == Kind::Break(63) && b.active.vm.frame.pc == 37
+                &&& v[p+7].active.vm.frame.pc == 63 && v[p+7].active.id == render
+                &&& b.active.vm.fuel == v[p+7].active.vm.fuel
+            }
+        }),
+    {
+        let q = self.points;
+        assert(q.len() == 7);
+        assert(q[0] == v[p] && q[1] == v[p+1] && q[2] == v[p+2]);
+        assert(q[3] == v[p+3] && q[4] == v[p+4] && q[5] == v[p+5] && q[6] == v[p+6]);
+        Self::launch_vm_step(fs,bytes,v,p);
+        assert(string_dispatch(fs,render,q[0],q[1]));
+        Self::launch_vm_step(fs,bytes,v,p+1);
+        q[1].launch_vm_data(fs,bytes,q[2]);
+        Self::launch_vm_step(fs,bytes,v,p+2);
+        q[2].launch_vm_data(fs,bytes,q[3]);
+        Self::ordinary_length(fs,bytes,v,p+3);
+        Self::launch_vm_step(fs,bytes,v,p+4);
+        Self::launch_vm_numeric(fs,bytes,q[4],q[5],10);
+        q[4].launch_vm_data(fs,bytes,q[5]);
+        assert(q[5].active.kind(fs) == Kind::If(39));
+        Self::launch_vm_step(fs,bytes,v,p+5);
+        assert(string_dispatch(fs,render,q[5],q[6]));
+        if q[5].active.vm.stack.last().value != 0 {
+            assert(q[6].active.vm.frame.pc == 37);
+            Self::launch_vm_step(fs,bytes,v,p+6);
+            assert(string_dispatch(fs,render,q[6],v[p+7]));
+        }
+    }
+}
+
+impl DivHead {
+    spec fn ordinary_field_head(self,v:Seq<RowPoint>,p:int) -> bool {
+        &&& 0 <= p && p+6 < v.len()
+        &&& self.at == Seq::new(6,|k:int| v[p+k].active.vm)
+        &&& RowTrace::ordinary_number(v,p+3,10)
+    }
+
+    // A non-final test takes five steps. The last Break takes a sixth
+    // step, with no additional ticks, before the row suffix starts.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_field_test(self,fs:Seq<Function>,bytes:Seq<u8>,row:usize,v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), rust_row_load_code(fs,row), self.ordinary_field_head(v,p),
+            v[p].active.id == row && v[p].active.vm.frame.pc == 32,
+            v[p].active.slots.len() == 7, v[p].active.vm.stack.len() == v[p].active.vm.frame.base,
+        ensures if v[p].active.slots[6].value == 3 {
+            &&& self.steps(fs,row,v[p],v[p+6]) && v[p+6].active.vm.frame.pc == 59
+            &&& v[p+5].active.kind(fs) == Kind::Break(59)
+            &&& v[p+6].active.vm.fuel+8 == v[p].active.vm.fuel
+        } else {
+            &&& self.steps(fs,row,v[p],v[p+5]) && v[p+5].active.vm.frame.pc == 39
+            &&& v[p+5].active.id == row && v[p+5].active.vm.fuel+8 == v[p].active.vm.fuel
+        },
+    {
+        let x = self.at;
+        let a = v[p];
+        assert(x[0] == a.active.vm && x[1] == v[p+1].active.vm && x[2] == v[p+2].active.vm);
+        assert(x[3] == v[p+3].active.vm && x[4] == v[p+4].active.vm && x[5] == v[p+5].active.vm);
+        RowTrace::launch_vm_step(fs,bytes,v,p);
+        assert(string_dispatch(fs,row,a,v[p+1]));
+        RowTrace::launch_vm_step(fs,bytes,v,p+1);
+        v[p+1].launch_vm_data(fs,bytes,v[p+2]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+2);
+        v[p+2].launch_vm_data(fs,bytes,v[p+3]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+3);
+        RowTrace::launch_vm_numeric(fs,bytes,v[p+3],v[p+4],10);
+        v[p+3].launch_vm_data(fs,bytes,v[p+4]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+4);
+        assert(string_dispatch(fs,row,v[p+4],v[p+5]));
+        if x[4].stack.last().value != 0 {
+            assert(v[p+5].active.kind(fs) == Kind::Break(59));
+            RowTrace::launch_vm_step(fs,bytes,v,p+5);
+            assert(string_dispatch(fs,row,v[p+5],v[p+6]));
+            self.test(fs,row,32,54,6,3,a,v[p+6]);
+        } else {
+            self.test(fs,row,32,54,6,3,a,v[p+5]);
+        }
+    }
+}
+
+impl DivTail {
+    spec fn ordinary_field_tail(self,v:Seq<RowPoint>,p:int) -> bool {
+        &&& 0 <= p && p+5 < v.len()
+        &&& self.at == Seq::new(5,|k:int| v[p+k].active.vm)
+        &&& RowTrace::ordinary_number(v,p+2,0)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_field_increment(self,fs:Seq<Function>,bytes:Seq<u8>,row:usize,
+        v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), rust_row_load_code(fs,row), self.ordinary_field_tail(v,p),
+            v[p].active.id == row && v[p].active.vm.frame.pc == 54,
+        ensures self.steps(fs,row,v[p],v[p+5]),
+    {
+        let x = self.at;
+        assert(x[0] == v[p].active.vm && x[1] == v[p+1].active.vm && x[2] == v[p+2].active.vm);
+        assert(x[3] == v[p+3].active.vm && x[4] == v[p+4].active.vm);
+        RowTrace::launch_vm_step(fs,bytes,v,p);
+        v[p].launch_vm_data(fs,bytes,v[p+1]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+1);
+        v[p+1].launch_vm_data(fs,bytes,v[p+2]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+2);
+        RowTrace::launch_vm_numeric(fs,bytes,v[p+2],v[p+3],0);
+        v[p+2].launch_vm_data(fs,bytes,v[p+3]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+3);
+        v[p+3].launch_vm_data(fs,bytes,v[p+4]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+4);
+        assert(string_dispatch(fs,row,v[p+4],v[p+5]));
+    }
+}
+
+impl SumPart {
+    // i is the caller's Call. Either arm occupies seven VM steps, so
+    // the shared tail starts at i+14 regardless of the mask bit.
+    spec fn ordinary_operand_at(self,fs:Seq<Function>,v:Seq<RowPoint>,i:int) -> bool {
+        &&& 0 <= i && i+16 < v.len()
+        &&& self.ordinary_piece_at(fs,v,i+1,0,5)
+        &&& RowTrace::ordinary_number(v,i+4,5) && RowTrace::ordinary_number(v,i+5,7)
+        &&& if v[i+6].active.vm.stack.last().value != 0 {
+            self.ordinary_piece_at(fs,v,i+7,6,12)
+        } else {
+            self.ordinary_piece_at(fs,v,i+7,13,19)
+        }
+        &&& self.ordinary_piece_at(fs,v,i+14,20,21)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_operand(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,v:Seq<RowPoint>,i:int)
+        requires vm_prefix(fs,bytes,v), rust_operand_code(fs,bytes,id),
+            self.ordinary_operand_at(fs,v,i), v[i].active.kind(fs) == Kind::Call(id),
+        ensures self.rust_operand_steps(fs,bytes,id,v[i],v[i+16]),
+            v[i+16].active.id == v[i].active.id && v[i+16].active.vm.frame.pc == v[i].active.vm.frame.pc+1,
+            v[i+7].active.vm.frame.pc == (if v[i+6].active.vm.stack.last().value != 0 {6int} else {13int}),
+    {
+        reveal(SumPart::rust_operand_steps);
+        let x = self.at;
+        let c = fs[id as int].code@;
+        RowTrace::launch_vm_step(fs,bytes,v,i);
+        assert(v[i].call(fs,v[i+1]));
+        assert forall |k:int| 0 <= k < 5 implies
+            RowTrace::ordinary_data_at((#[trigger] c[k]).kind,v,i+1+k) by {
+            assert(c[k].kind == RUST_OPERAND@[k]);
+            assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4);
+        }
+        self.ordinary_piece(fs,bytes,v,i+1,id,0,5);
+        assert(x[0] == v[i+1] && x[5] == v[i+6]);
+        assert(v[i+6].active.kind(fs) == Kind::If(13));
+        RowTrace::launch_vm_step(fs,bytes,v,i+6);
+        assert(string_dispatch(fs,id,v[i+6],v[i+7]));
+        if v[i+6].active.vm.stack.last().value != 0 {
+            assert(v[i+7].active.vm.frame.pc == 6);
+            assert forall |k:int| 6 <= k < 12 implies
+                RowTrace::ordinary_data_at((#[trigger] c[k]).kind,v,i+7+k-6) by {
+                assert(c[k].kind == RUST_OPERAND@[k]);
+                assert(k == 6 || k == 7 || k == 8 || k == 9 || k == 10 || k == 11);
+            }
+            self.ordinary_piece(fs,bytes,v,i+7,id,6,12);
+            assert(x[6] == v[i+7] && x[12] == v[i+13]);
+            assert(v[i+13].active.kind(fs) == Kind::Else(20));
+        } else {
+            assert(v[i+7].active.vm.frame.pc == 13);
+            assert forall |k:int| 13 <= k < 17 implies
+                RowTrace::ordinary_data_at((#[trigger] c[k]).kind,v,i+7+k-13) by {
+                assert(c[k].kind == RUST_OPERAND@[k]);
+                assert(k == 13 || k == 14 || k == 15 || k == 16);
+            }
+            self.ordinary_piece(fs,bytes,v,i+7,id,13,17);
+            assert(x[13] == v[i+7] && x[17] == v[i+11] && x[18] == v[i+12]);
+            RowTrace::launch_vm_step(fs,bytes,v,i+11);
+            v[i+11].launch_vm_data(fs,bytes,v[i+12]);
+            assert(x[17].moved(fs,bytes,x[18],self.ready[17]));
+            self.ordinary_piece(fs,bytes,v,i+12,id,18,19);
+            assert(self.edge(fs,id,18) && x[19] == v[i+13]);
+            assert(v[i+13].active.kind(fs) == Kind::End(None));
+        }
+        RowTrace::launch_vm_step(fs,bytes,v,i+13);
+        assert(string_dispatch(fs,id,v[i+13],v[i+14]));
+        assert(v[i+14].active.vm.frame.pc == 20);
+        self.ordinary_piece(fs,bytes,v,i+14,id,20,21);
+        assert(x[20] == v[i+14] && x[21] == v[i+15]);
+        assert(v[i+15].active.kind(fs) == Kind::Finish);
+        RowTrace::launch_vm_step(fs,bytes,v,i+15);
+        assert(v[i+15].resume(fs,v[i+16]));
+        assert(v[i+15].callers.last() == v[i].active);
+    }
+}
+
+impl RustRowPass {
+    spec fn ordinary_pass_at(self,fs:Seq<Function>,v:Seq<RowPoint>,p:int) -> bool {
+        &&& self.head.ordinary_field_head(v,p)
+        &&& self.body.ordinary_piece_at(fs,v,p+5,39,52)
+        &&& RowTrace::ordinary_number(v,p+14,0) && RowTrace::ordinary_number(v,p+16,0)
+        &&& self.call.ordinary_operand_at(fs,v,p+18)
+        &&& self.body.ordinary_piece_at(fs,v,p+34,53,54)
+        &&& self.tail.ordinary_field_tail(v,p+35)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_pass(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,row:usize,
+        v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), render_rust_operand_code(fs,bytes,render),
+            row == called_at(fs,render,56), self.ordinary_pass_at(fs,v,p),
+            v[p].active.id == row && v[p].active.vm.frame.pc == 32,
+            v[p].active.slots.len() == 7 && v[p].active.slots[6].value < 3,
+            v[p].active.vm.stack.len() == v[p].active.vm.frame.base,
+        ensures self.steps(fs,bytes,row,v[p],v[p+40]),
+            v[p+18].active.vm.frame.pc == 52 && v[p+34].active.vm.frame.pc == 53,
+            v[p+25].active.vm.frame.pc == (if v[p+24].active.vm.stack.last().value != 0 {6int} else {13int}),
+    {
+        let x = self.body;
+        let c = fs[row as int].code@;
+        self.head.ordinary_field_test(fs,bytes,row,v,p);
+        assert forall |k:int| 39 <= k < 52 implies
+            RowTrace::ordinary_data_at((#[trigger] fs[row as int].code@[k]).kind,v,p+5+k-39) by {
+            assert(c[k].kind == RUST_ROW_ARGS@[k-39]);
+            assert(k == 39 || k == 40 || k == 41 || k == 42 || k == 43 || k == 44 ||
+                k == 45 || k == 46 || k == 47 || k == 48 || k == 49 || k == 50 || k == 51);
+        }
+        x.ordinary_piece(fs,bytes,v,p+5,row,39,52);
+        assert(x.at[39] == v[p+5] && x.at[52] == v[p+18]);
+        self.call.ordinary_operand(fs,bytes,called_at(fs,row,52),v,p+18);
+        x.ordinary_piece(fs,bytes,v,p+34,row,53,54);
+        assert(x.at[53] == v[p+34] && x.at[54] == v[p+35]);
+        assert(OrderedTransition::discard(x.at[53],fs,x.ready[53]));
+        self.tail.ordinary_field_increment(fs,bytes,row,v,p+35);
+        reveal(RustRowPass::steps);
+    }
+}
+
+impl RustRowLoop {
+    spec fn ordinary_fields_at(self,fs:Seq<Function>,v:Seq<RowPoint>,i:int) -> bool {
+        &&& self.points == Seq::new(4,|k:int| v[i+40*k])
+        &&& self.passes.len() == 3
+        &&& forall |k:int| 0 <= k < 3 ==>
+            #[trigger] self.passes[k].ordinary_pass_at(fs,v,i+40*k)
+        &&& self.exit.ordinary_field_head(v,i+120)
+    }
+
+    pub open spec fn ordinary_field_result(self,v:Seq<RowPoint>,i:int,k:int) -> bool {
+        let p = i+40*k;
+        &&& self.points[k] == v[p] && v[p].active.slots[6].value == k
+        &&& v[p].active.vm.frame.pc == 32 && v[p+40].active.vm.frame.pc == 32
+        &&& v[p+18].active.vm.frame.pc == 52 && v[p+34].active.vm.frame.pc == 53
+        &&& v[p+25].active.vm.frame.pc == (if v[p+24].active.vm.stack.last().value != 0 {6int} else {13int})
+        &&& v[p+40].active.vm.fuel+68 == v[p].active.vm.fuel
+    }
+
+    // Establish the next head from just the passes already proved.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_field_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,row:usize,
+        v:Seq<RowPoint>,p:int,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,j:int,n:int)
+        requires vm_prefix(fs,bytes,v), render_rust_operand_code(fs,bytes,render),
+            row == called_at(fs,render,56), self.ordinary_fields_at(fs,v,p),
+            self.load.steps(fs,row,0,6), self.entry(row,source,nodes,obs,views,j), 0 <= n <= 3,
+        ensures forall |k:int| 0 <= k < n ==>
+                #[trigger] self.passes[k].steps(fs,bytes,row,self.points[k],self.points[k+1]),
+            forall |k:int| 0 <= k < n ==> #[trigger] self.ordinary_field_result(v,p,k), ({
+                let a = v[p+40*n].active;
+                &&& a.id == row && a.vm.frame.pc == 32 && a.vm.stack.len() == a.vm.frame.base
+                &&& a.slots.len() == 7 && a.slots[6].value == n
+                &&& a.vm.fuel+68*n == v[p].active.vm.fuel
+            }),
+        decreases n,
+    {
+        assert(self.points[0] == v[p] && self.points[n] == v[p+40*n]);
+        if n > 0 {
+            let k = n-1;
+            self.ordinary_field_prefix(fs,bytes,render,row,v,p,source,nodes,obs,views,j,k);
+            assert(self.points[k] == v[p+40*k]);
+            assert(self.passes[k].ordinary_pass_at(fs,v,p+40*k));
+            self.passes[k].ordinary_pass(fs,bytes,render,row,v,p+40*k);
+            assert forall |m:int| 0 <= m < n implies
+                #[trigger] self.passes[m].steps(fs,bytes,row,self.points[m],self.points[m+1]) by {
+                if m != k { assert(m < k); }
+            }
+            self.rust_row_prefix(fs,bytes,render,row,source,nodes,obs,views,j,n);
+            assert forall |m:int| 0 <= m < n implies #[trigger] self.ordinary_field_result(v,p,m) by {
+                if m != k { assert(m < k); }
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_fields(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,row:usize,
+        v:Seq<RowPoint>,p:int,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,j:int)
+        requires vm_prefix(fs,bytes,v), render_rust_operand_code(fs,bytes,render),
+            row == called_at(fs,render,56), self.ordinary_fields_at(fs,v,p),
+            self.load.steps(fs,row,0,6), self.entry(row,source,nodes,obs,views,j),
+        ensures self.steps(fs,bytes,row,v[p+126]), self.points[3] == v[p+120],
+            v[p+120].active.id == row && v[p+120].active.vm.frame.pc == 32,
+            v[p+125].active.kind(fs) == Kind::Break(59) && v[p+126].active.vm.frame.pc == 59,
+            v[p+126].active.vm.fuel+8 == v[p+120].active.vm.fuel,
+            forall |k:int| 0 <= k < 3 ==> #[trigger] self.ordinary_field_result(v,p,k),
+    {
+        self.ordinary_field_prefix(fs,bytes,render,row,v,p,source,nodes,obs,views,j,3);
+        assert(self.points[3] == v[p+120]);
+        self.exit.ordinary_field_test(fs,bytes,row,v,p+120);
+    }
+}
+
+impl RowTrace {
+    // An observed loop head cannot recur with the same fuel. The edge
+    // at the earlier occurrence spends a tick, later steps never refund it.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_unique_head(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,p:int,q:int)
+        requires vm_prefix(fs,bytes,v), 0 <= p < v.len(), 0 <= q < v.len(),
+            v[p] == v[q], v[p].active.kind(fs) == Kind::Loop,
+        ensures p == q,
+    {
+        if p != q {
+            let a = if p < q {p} else {q};
+            let b = if p < q {q} else {p};
+            vm_project(fs,bytes,v,a as nat);
+            vm_project(fs,bytes,v,(a+1) as nat);
+            assert(vm_spent(fs,v,(a+1) as nat) == vm_spent(fs,v,a as nat)+1);
+            Self::ordinary_parse_fuel(fs,bytes,v,a+1,b);
+            assert(false);
+        }
+    }
+}
+
+impl RustRowLoop {
+    // The add receipt reads the mask offset. The three literals are
+    // read from the byte pool, unlike the surrounding buffer operations.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_intro_code(fs:Seq<Function>,bytes:Seq<u8>,row:usize,v:Seq<RowPoint>,i:int)
+        requires rust_row_load_code(fs,row), rust_row_text_code(fs,bytes,row),
+            RowTrace::ordinary_number(v,i+3,0),
+        ensures forall |k:int| 0 <= k < 32 && k != 7 && k != 13 && k != 19 ==>
+            RowTrace::ordinary_data_at((#[trigger] fs[row as int].code@[k]).kind,v,i+k),
+    {
+        let c = fs[row as int].code@;
+        assert forall |k:int| 0 <= k < 32 && k != 7 && k != 13 && k != 19 implies
+            RowTrace::ordinary_data_at((#[trigger] fs[row as int].code@[k]).kind,v,i+k) by {
+            if k < 6 {
+                assert(c[k].kind == RUST_ROW_LOAD@[k]);
+                assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4 || k == 5);
+            } else {
+                assert(c[k].kind == RUST_ROW_PREFIX@[k-6]);
+                assert(k == 6 || k == 8 || k == 9 || k == 10 || k == 11 || k == 12 ||
+                    k == 14 || k == 15 || k == 16 || k == 17 || k == 18 || k == 20 ||
+                    k == 21 || k == 22 || k == 23 || k == 24 || k == 25 || k == 26 ||
+                    k == 27 || k == 28 || k == 29 || k == 30 || k == 31);
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_intro(self,fs:Seq<Function>,bytes:Seq<u8>,row:usize,v:Seq<RowPoint>,i:int)
+        requires vm_prefix(fs,bytes,v), rust_row_load_code(fs,row), rust_row_text_code(fs,bytes,row),
+            0 < i, v[i-1].active.kind(fs) == Kind::Call(row),
+            self.load.ordinary_piece_at(fs,v,i,0,32), RowTrace::ordinary_number(v,i+3,0),
+            self.points.len() > 0, self.points[0] == v[i+32],
+        ensures self.rust_intro_call(fs,bytes,row,v[i-1]),
+            self.load.at[0] == v[i] && v[i].active.id == row && v[i].active.vm.frame.pc == 0,
+            v[i].active.vm.fuel+5 == v[i-1].active.vm.fuel,
+    {
+        let x = self.load;
+        let c = fs[row as int].code@;
+        RowTrace::launch_vm_step(fs,bytes,v,i-1);
+        assert(v[i-1].call(fs,v[i]));
+        Self::ordinary_intro_code(fs,bytes,row,v,i);
+        x.ordinary_piece(fs,bytes,v,i,row,0,7);
+        assert(x.at[7] == v[i+7] && x.at[8] == v[i+8]);
+        RowTrace::launch_vm_step(fs,bytes,v,i+7);
+        v[i+7].launch_vm_data(fs,bytes,v[i+8]);
+        assert(x.at[7].moved(fs,bytes,x.at[8],x.ready[7]));
+        x.ordinary_piece(fs,bytes,v,i+8,row,8,13);
+        assert(x.at[13] == v[i+13] && x.at[14] == v[i+14]);
+        RowTrace::launch_vm_step(fs,bytes,v,i+13);
+        v[i+13].launch_vm_data(fs,bytes,v[i+14]);
+        assert(x.at[13].moved(fs,bytes,x.at[14],x.ready[13]));
+        x.ordinary_piece(fs,bytes,v,i+14,row,14,19);
+        assert(x.at[19] == v[i+19] && x.at[20] == v[i+20]);
+        RowTrace::launch_vm_step(fs,bytes,v,i+19);
+        v[i+19].launch_vm_data(fs,bytes,v[i+20]);
+        assert(x.at[19].moved(fs,bytes,x.at[20],x.ready[19]));
+        x.ordinary_piece(fs,bytes,v,i+20,row,20,32);
+        assert(x.at[32] == v[i+32]);
+    }
+}
+
+impl RustRowEnd {
+    spec fn ordinary_suffix(fs:Seq<Function>,v:Seq<RowPoint>,t:int) -> RustRowEnd {
+        RustRowEnd {
+            body: SumPart::ordinary_projection(fs,v,t,59,64,61,13),
+            line: SumPart::ordinary_projection(fs,v,t+3,0,7,4,5),
+            newline: SumPart::ordinary_projection(fs,v,t+8,0,4,4,0),
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_suffix_steps(fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,row:usize,
+        v:Seq<RowPoint>,t:int)
+        requires vm_prefix(fs,bytes,v), 0 <= t && t+19 < v.len(),
+            rust_row_text_code(fs,bytes,row), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered),
+            v[t].active.id == row, v[t].active.vm.frame.pc == 59,
+        ensures Self::ordinary_suffix(fs,v,t).steps(fs,bytes,row,v[t],v[t+19]),
+            v[t+13].active.id == 13 && v[t+13].active.vm.frame.pc == 5,
+            v[t+16].active.id == row && v[t+16].active.vm.frame.pc == 62,
+            v[t+18].active.id == row && v[t+18].active.vm.frame.pc == 64,
+            v[t+18].resume(fs,v[t+19]),
+    {
+        let r = Self::ordinary_suffix(fs,v,t);
+        let x = r.body;
+        SumPart::ordinary_projection_piece(fs,v,t,59,64,61,13,59,60);
+        x.ordinary_piece(fs,bytes,v,t,row,59,60);
+        assert(x.at[60] == v[t+1] && x.at[61] == v[t+2]);
+        RowTrace::launch_vm_step(fs,bytes,v,t+1);
+        v[t+1].launch_vm_data(fs,bytes,v[t+2]);
+        assert(x.at[60].moved(fs,bytes,x.at[61],x.ready[60]));
+        SumPart::ordinary_projection_piece(fs,v,t+3,0,7,4,5,0,4);
+        SumPart::ordinary_projection_piece(fs,v,t+3,0,7,4,5,5,7);
+        SumPart::ordinary_projection_piece(fs,v,t+8,0,4,4,0,0,4);
+        r.line.ordinary_output(fs,bytes,v,t+2,ordered,r.newline);
+        SumPart::ordinary_projection_piece(fs,v,t,59,64,61,13,62,64);
+        x.ordinary_piece(fs,bytes,v,t+16,row,62,64);
+        assert(OrderedTransition::discard(x.at[62],fs,x.ready[62]));
+        assert(x.at[62] == v[t+16] && x.at[64] == v[t+18]);
+        RowTrace::launch_vm_step(fs,bytes,v,t+18);
+        assert(v[t+18].resume(fs,v[t+19]));
+    }
+}
+
+impl RenderRowCall {
+    pub open spec fn ordinary_child_result(self,v:Seq<RowPoint>,c:int,t:int) -> bool {
+        let s = v[c].active.vm.stack;
+        let a = v[c+1];
+        let m = v[c+7];
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let tab = l[3].value as int;
+        &&& 0 <= c && c+33 < t && t+19 < v.len()
+        &&& self.line.load.at[0] == a && a.active.vm.frame.pc == 0
+        &&& l.len() == 7 && s.len() >= 5 && l.take(5) == s.skip(s.len()-5)
+        &&& a.active.vm.fuel+5 == v[c].active.vm.fuel
+        &&& m.active.vm.frame.pc == 6 && m.active.vm.fuel+12 == a.active.vm.fuel
+        &&& 0 < tab < h.words().len() && l[4].value+1 < h.words()[tab]@.len()
+        &&& m.active.slots[5].value == h.words()[tab]@[l[4].value+1]
+        &&& self.line.points[0] == v[c+33] && v[c+33].active.vm.frame.pc == 32
+        &&& v[c+33].active.vm.fuel+45 == m.active.vm.fuel
+        &&& self.end.body.at[59] == v[t] && v[t].active.vm.frame.pc == 59
+        &&& t == c+159 && self.line.points[3] == v[c+153]
+        &&& v[t-6].active.vm.fuel == v[t].active.vm.fuel+8
+        &&& forall |k:int| 0 <= k < 3 ==> #[trigger] self.line.ordinary_field_result(v,c+33,k)
+        &&& v[t].active.vm.fuel+212 == v[c+33].active.vm.fuel
+        &&& v[t+13].active.id == 13 && v[t+13].active.vm.frame.pc == 5
+        &&& v[t+16].active.id == a.active.id && v[t+16].active.vm.frame.pc == 62
+        &&& v[t+18].active.id == a.active.id && v[t+18].active.vm.frame.pc == 64
+        &&& v[t+19].callers == v[c].callers && v[t+19].active.id == v[c].active.id
+        &&& v[t+19].active.vm.frame.pc == 57
+        &&& v[t+19].active.vm.fuel+23 == v[t].active.vm.fuel
+    }
+
+    // The final PC32 snapshot is also observed six steps before the
+    // suffix. Its fuel identifies that boundary without a supplied PC.
+    spec fn ordinary_child_at(self,fs:Seq<Function>,
+        v:Seq<RowPoint>,c:int,t:int) -> bool {
+        &&& 0 <= c && c+33 < t && t+19 < v.len()
+        &&& self.line.load.ordinary_piece_at(fs,v,c+1,0,32)
+        &&& RowTrace::ordinary_number(v,c+4,0)
+        &&& self.line.ordinary_fields_at(fs,v,c+33)
+        &&& self.line.points[3] == v[t-6]
+        &&& self.end == RustRowEnd::ordinary_suffix(fs,v,t)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_child(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        row:usize,v:Seq<RowPoint>,c:int,t:int,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,j:int)
+        requires vm_prefix(fs,bytes,v), render_rust_operand_code(fs,bytes,render),
+            ordered_index_code(fs,bytes,ordered), ordered_transition_code(fs,bytes,ordered),
+            row == called_at(fs,render,56), self.ordinary_child_at(fs,v,c,t),
+            rust_row_inputs(v[c],render,source,nodes,obs,views,j),
+        ensures self.line.rust_line_trace(fs,bytes,row,v[c],self.end,v[t+19]),
+            self.ordinary_child_result(v,c,t),
+    {
+        let a = v[c+1];
+        let b = v[c+33];
+        let s = v[c].active.vm.stack;
+        let tab = s[s.len()-2].value as int;
+        let cells = v[c].heaps.last().words()[tab]@;
+        crate::business_input::bound_row(source,cells,nodes,obs,views,j);
+        assert(self.line.points[0] == v[c+33]);
+        self.line.ordinary_intro(fs,bytes,row,v,c+1);
+        assert(v[c].call(fs,a));
+        assert(ext_equal(a.active.slots.take(5),s.skip(s.len()-5)));
+        assert(a.active.slots[4] == s[s.len()-1]);
+        self.line.load.rust_row_mask(fs,row);
+        assert(self.line.load.at[6] == v[c+7]);
+        self.line.rust_row_start(fs,bytes,render,row,v[c],source,nodes,obs,views,j);
+        self.line.ordinary_fields(fs,bytes,render,row,v,c+33,source,nodes,obs,views,j);
+        assert(v[c+153].active.kind(fs) == Kind::Loop);
+        RowTrace::ordinary_unique_head(fs,bytes,v,c+153,t-6);
+        self.line.rust_row_fields(fs,bytes,render,row,v[t],source,nodes,obs,views,j);
+        assert(v[t].active.id == row && v[t].active.vm.frame.pc == 59);
+        RustRowEnd::ordinary_suffix_steps(fs,bytes,ordered,row,v,t);
+        assert(self.end.body.at[59] == v[t]);
+        assert(v[t].active.slots[0] == v[t].active.slots.take(6)[0]);
+        assert(b.active.slots[0] == b.active.slots.take(6)[0]);
+        assert(v[t].callers.last() == v[c].active);
+        self.end.rust_row_finish(fs,bytes,ordered,render,row,v[t],v[t+19]);
+        assert(ext_equal(v[t].callers.drop_last(),v[c].callers));
+    }
+}
+
+impl RenderRowCall {
+    // Observe the caller and child VM slices and their arithmetic events.
+    spec fn ordinary_args_at(self,fs:Seq<Function>,
+        v:Seq<RowPoint>,p:int,q:int) -> bool {
+        &&& 0 <= p && p+23 < q-6 && q < v.len()
+        &&& self.visit.ordinary_piece_at(fs,v,p+6,39,56)
+        &&& self.visit.ordinary_piece_at(fs,v,q-6,57,62)
+        &&& RowTrace::ordinary_number(v,p+8,3)
+        &&& RowTrace::ordinary_number(v,p+15,1)
+        &&& RowTrace::ordinary_number(v,q-3,0)
+        &&& self.ordinary_child_at(fs,v,p+23,q-25)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_args_load(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,
+        v:Seq<RowPoint>,p:int,q:int)
+        requires vm_prefix(fs,bytes,v), render_row_args_code(fs,render),
+            self.ordinary_args_at(fs,v,p,q),
+            v[p+6].active.id == render && v[p+6].active.vm.frame.pc == 39,
+        ensures self.visit.steps(fs,render,39,56),
+            self.visit.at[39] == v[p+6] && self.visit.at[56] == v[p+23],
+            v[p+23].active.id == render && v[p+23].active.vm.frame.pc == 56,
+    {
+        let c = fs[render as int].code@;
+        assert forall |k:int| 39 <= k < 56 implies
+            RowTrace::ordinary_data_at((#[trigger] fs[render as int].code@[k]).kind,v,p+6+k-39) by {
+            assert(c[k].kind == RENDER_ROW_ARGS@[k-39]);
+            assert(k == 39 || k == 40 || k == 41 || k == 42 || k == 43 || k == 44 ||
+                k == 45 || k == 46 || k == 47 || k == 48 || k == 49 || k == 50 ||
+                k == 51 || k == 52 || k == 53 || k == 54 || k == 55);
+        }
+        self.visit.ordinary_piece(fs,bytes,v,p+6,render,39,56);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_args_advance(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,
+        v:Seq<RowPoint>,p:int,q:int)
+        requires vm_prefix(fs,bytes,v), render_row_args_code(fs,render),
+            self.ordinary_args_at(fs,v,p,q),
+            self.visit.steps(fs,render,39,56),
+            self.line.rust_line_trace(fs,bytes,called_at(fs,render,56),v[p+23],self.end,v[q-6]),
+            v[q-6].active.id == render && v[q-6].active.vm.frame.pc == 57,
+        ensures self.steps(fs,bytes,render,v[p+6],v[q]),
+            v[q-1].active.vm.frame.pc == 62 && v[q-1].active.kind(fs) == Kind::End(Some(31)),
+    {
+        let x = self.visit;
+        let c = fs[render as int].code@;
+        assert forall |k:int| 57 <= k < 62 implies
+            RowTrace::ordinary_data_at((#[trigger] fs[render as int].code@[k]).kind,v,q-6+k-57) by {
+            assert(k == 57 || k == 58 || k == 59 || k == 60 || k == 61);
+        }
+        x.ordinary_piece(fs,bytes,v,q-6,render,57,62);
+        assert(x.at[39] == v[p+6] && x.at[56] == v[p+23] && x.at[57] == v[q-6]);
+        assert(OrderedTransition::discard(x.at[57],fs,x.ready[57]));
+        assert(x.at[62] == v[q-1] && v[q-1].active.kind(fs) == Kind::End(Some(31)));
+        RowTrace::launch_vm_step(fs,bytes,v,q-1);
+        assert(string_dispatch(fs,render,v[q-1],v[q]));
+        reveal(RenderRowCall::steps);
+    }
+
+    pub open spec fn ordinary_args_result(self,v:Seq<RowPoint>,p:int,q:int,j:int) -> bool {
+        let a = v[p+6];
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let c = v[p+23];
+        let s = c.active.vm.stack;
+        let k = s.len()-5;
+        &&& 0 <= p && p+23 < q-6 && q < v.len()
+        &&& self.visit.at[56] == c && c.active.vm.frame.pc == 56
+        &&& self.ordinary_child_result(v,p+23,q-25)
+        &&& 0 <= k && s[k] == l[6] && s[k+1].value == j
+        &&& s[k+2].value == l[2].value+h.words()[l[4].value as int]@[11*j]
+        &&& s[k+3] == l[4] && s[k+4] == l[9] && l[9].value == 11*j
+        &&& v[q-6].active.vm.frame.pc == 57 && v[q-1].active.vm.frame.pc == 62
+        &&& c.active.vm.fuel+29 == a.active.vm.fuel
+        &&& v[q-6].active.vm.fuel+297 == c.active.vm.fuel
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_args_body(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        v:Seq<RowPoint>,p:int,q:int,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,j:int)
+        requires vm_prefix(fs,bytes,v), render_rust_operand_code(fs,bytes,render),
+            ordered_index_code(fs,bytes,ordered), ordered_transition_code(fs,bytes,ordered),
+            self.ordinary_args_at(fs,v,p,q),
+            render_row_state(v[p+6],render,39,source,nodes,obs,views,j), j < nodes.len(),
+        ensures self.steps(fs,bytes,render,v[p+6],v[q]), self.ordinary_args_result(v,p,q,j),
+    {
+        self.ordinary_args_load(fs,bytes,render,v,p,q);
+        let a = v[p+6];
+        let tab = a.active.slots[4].value as int;
+        crate::business_input::bound_row(source,a.heaps.last().words()[tab]@,nodes,obs,views,j);
+        self.visit.render_arg_pass(fs,render,source,nodes,obs,views,j);
+        let row = called_at(fs,render,56);
+        self.ordinary_child(fs,bytes,ordered,render,row,v,p+23,q-25,source,nodes,obs,views,j);
+        self.ordinary_args_advance(fs,bytes,render,v,p,q);
+    }
+}
+
+impl RenderLoop {
+    // Bind the two caller slices and the nested row call to this VM.
+    // Neither the branch decision nor the caller's steps are supplied.
+    spec fn ordinary_loop_body(self,fs:Seq<Function>,
+        v:Seq<RowPoint>,positions:Seq<int>,j:int) -> bool {
+        let p = positions[j];
+        let r = self.visits[j];
+        &&& r.test.ordinary_loop_at(fs,v,p)
+        &&& r.body.ordinary_args_at(fs,v,p,positions[j+1])
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn ordinary_loop_at(self,fs:Seq<Function>,
+        v:Seq<RowPoint>,positions:Seq<int>,start:int) -> bool {
+        let n = self.visits.len() as int;
+        &&& positions.len() == n+1 && positions[0] == start
+        &&& forall |j:int| 0 <= j < n ==>
+            #[trigger] self.ordinary_loop_body(fs,v,positions,j)
+        &&& self.stop.ordinary_loop_at(fs,v,positions[n])
+        &&& self.exit == v[positions[n]+7]
+    }
+
+    // Prove exactly the prefix already visited. Each next PC31 follows
+    // from the previous row contract, including the consumed table cells.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_loop_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,
+        v:Seq<RowPoint>,positions:Seq<int>,start:int,k:nat)
+        requires vm_prefix(fs,bytes,v), self.ordinary_loop_at(fs,v,positions,start),
+            render_rust_operand_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            self.visits.len() == nodes.len(),
+            ordered_transition_code(fs,bytes,ordered),
+            render_row_state(self.at(0),render,31,source,nodes,obs,views,0), k <= self.visits.len(),
+        ensures forall |j:int| 0 <= j < k ==> #[trigger] self.visit(fs,bytes,render,j),
+            render_row_state(self.at(k as int),render,31,source,nodes,obs,views,k as int),
+            start <= positions[k as int] < v.len(), self.at(k as int) == v[positions[k as int]],
+            forall |j:int| 0 <= j < k ==> #[trigger] self.ordinary_row_result(v,positions,j),
+        decreases k,
+    {
+        self.ordinary_loop_head(fs,v,positions,start,k as int);
+        if k > 0 {
+            reveal(RenderLoop::ordinary_loop_at);
+            let j = k-1;
+            self.ordinary_loop_prefix(fs,bytes,ordered,render,source,nodes,obs,views,v,positions,start,j as nat);
+            assert(self.ordinary_loop_body(fs,v,positions,j));
+            self.ordinary_row_cost(fs,bytes,ordered,render,source,nodes,obs,views,v,positions,j);
+            assert forall |i:int| 0 <= i < k implies #[trigger] self.visit(fs,bytes,render,i) by {
+                if i != j { assert(i < j); }
+            }
+            assert forall |i:int| 0 <= i < k implies #[trigger] self.ordinary_row_result(v,positions,i) by {
+                if i != j { assert(i < j); }
+            }
+        }
+    }
+
+    pub open spec fn ordinary_row_result(self,v:Seq<RowPoint>,positions:Seq<int>,j:int) -> bool {
+        let p = positions[j];
+        &&& 0 <= p && p+6 < positions[j+1] < v.len()
+        &&& self.at(j) == v[p] && v[p].active.vm.frame.pc == 31
+        &&& v[p+5].active.vm.stack.last().value == 0
+        &&& v[p+6] == self.visits[j].test.points[6] && v[p+6].active.vm.frame.pc == 39
+        &&& v[p+6].active.vm.fuel+11 == v[p].active.vm.fuel
+        &&& self.visits[j].body.ordinary_args_result(v,p,positions[j+1],j)
+        &&& v[positions[j+1]].active.slots[9].value == 11*(j+1)
+        &&& v[positions[j+1]].active.vm.fuel+9 == v[positions[j+1]-6].active.vm.fuel
+        &&& v[positions[j+1]].active.vm.fuel+346 == v[p].active.vm.fuel
+    }
+
+    #[verifier::opaque]
+    pub open spec fn ordinary_loop_result(self,fs:Seq<Function>,v:Seq<RowPoint>,positions:Seq<int>) -> bool {
+        let n = self.visits.len() as int;
+        let end = positions[n];
+        &&& positions.len() == n+1 && 0 <= end && end+7 < v.len()
+        &&& self.at(n) == v[end] && v[end].active.vm.frame.pc == 31
+        &&& self.exit == v[end+7] && self.exit.active.vm.frame.pc == 63
+        &&& v[end+6].active.kind(fs) == Kind::Break(63) && v[end+6].active.vm.frame.pc == 37
+        &&& v[end+6].active.vm.fuel == self.exit.active.vm.fuel
+        &&& v[end+5].active.vm.stack.last().value != 0
+        &&& v[end+7].active.vm.fuel+11 == v[end].active.vm.fuel
+        &&& forall |j:int| 0 <= j < n ==> #[trigger] self.ordinary_row_result(v,positions,j)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_loop_head(self,fs:Seq<Function>,
+        v:Seq<RowPoint>,positions:Seq<int>,start:int,j:int)
+        requires self.ordinary_loop_at(fs,v,positions,start), 0 <= j <= self.visits.len(),
+        ensures 0 <= positions[j] < v.len(), self.at(j) == v[positions[j]], positions[0] == start,
+    {
+        reveal(RenderLoop::ordinary_loop_at);
+        if j < self.visits.len() {
+            assert(self.ordinary_loop_body(fs,v,positions,j));
+            assert(self.visits[j].test.points[0] == v[positions[j]]);
+        } else {
+            assert(self.stop.points[0] == v[positions[j]]);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_row_cost(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,
+        v:Seq<RowPoint>,positions:Seq<int>,j:int)
+        requires vm_prefix(fs,bytes,v), self.ordinary_loop_body(fs,v,positions,j),
+            render_rust_operand_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            j < nodes.len(),
+            ordered_transition_code(fs,bytes,ordered), 0 <= j < self.visits.len(), j+1 < positions.len(),
+            render_row_state(self.at(j),render,31,source,nodes,obs,views,j),
+            0 <= positions[j+1] < v.len(), self.at(j+1) == v[positions[j+1]],
+        ensures self.visit(fs,bytes,render,j), self.ordinary_row_result(v,positions,j),
+            render_row_state(self.at(j+1),render,31,source,nodes,obs,views,j+1),
+    {
+        let r = self.visits[j];
+        let b = r.body.visit.at[39];
+        let p = positions[j];
+        assert(self.at(j) == r.test.points[0] && r.test.points[0] == v[p]);
+        r.test.ordinary_loop_guard(fs,bytes,render,v,p);
+        if v[p+5].active.vm.stack.last().value != 0 {
+            r.test.render_loop_test(fs,render,v[p+7],source,nodes,obs,views,j);
+            assert(false);
+        }
+        assert(b == v[p+6]);
+        r.test.render_loop_test(fs,render,b,source,nodes,obs,views,j);
+        r.body.ordinary_args_body(fs,bytes,ordered,render,v,positions[j],positions[j+1],
+            source,nodes,obs,views,j);
+        assert(self.visit(fs,bytes,render,j));
+        r.body.render_arg_row(fs,bytes,ordered,render,b,self.at(j+1),source,nodes,obs,views,j);
+    }
+}
+
+impl RenderLoop {
+    #[verifier::spinoff_prover]
+    proof fn ordinary_loop(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,
+        v:Seq<RowPoint>,positions:Seq<int>,start:int)
+        requires vm_prefix(fs,bytes,v), self.ordinary_loop_at(fs,v,positions,start),
+            render_rust_operand_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            self.visits.len() == nodes.len(),
+            ordered_transition_code(fs,bytes,ordered),
+            render_row_state(self.at(0),render,31,source,nodes,obs,views,0),
+        ensures self.steps(fs,bytes,render), self.ordinary_loop_result(fs,v,positions),
+            self.exit.active.id == render, self.exit.active.vm.frame.pc == 63,
+            positions[0] == start, start < positions.last()+7 < v.len(), self.exit == v[positions.last()+7],
+            self.visits.len() > 0 ==> (start+6 < v.len() && v[start+6] == self.visits[0].test.points[6]
+                && v[start+6].active.vm.frame.pc == 39),
+    {
+        let n = self.visits.len();
+        reveal(RenderLoop::ordinary_loop_at);
+        let end = positions[n as int];
+        self.ordinary_loop_prefix(fs,bytes,ordered,render,source,nodes,obs,views,v,positions,start,n);
+        assert(self.at(n as int) == self.stop.points[0] && self.stop.points[0] == v[end]);
+        self.stop.ordinary_loop_guard(fs,bytes,render,v,end);
+        if v[end+5].active.vm.stack.last().value == 0 {
+            self.stop.render_loop_test(fs,render,v[end+6],source,nodes,obs,views,n as int);
+            assert(false);
+        }
+        self.stop.render_loop_test(fs,render,self.exit,source,nodes,obs,views,n as int);
+        reveal(RenderLoop::ordinary_loop_result);
+        assert(self.steps(fs,bytes,render));
+        if n > 0 { assert(self.ordinary_row_result(v,positions,0)); }
+    }
+}
+
+
+impl RenderLoop {
+    #[verifier::spinoff_prover]
+    proof fn ordinary_loop_join(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,row:usize,
+        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,
+        run:RenderParse,init:RenderRuntime,copy:SumPart,
+        v:Seq<RowPoint>,positions:Seq<int>,done:int)
+        requires vm_prefix(fs,bytes,v), valid_program(fs,PRIMITIVES@),
+            ordered_publication_code(fs,bytes,main,names,ordered,render),
+            render_runtime_code(fs,bytes,render,machine), render_writes(fs,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
+            render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
+            run.input(runtime,main_prefix()), run.returning(fs,parse,render),
+            run.parsing(fs,bytes,render,v[120].active.vm.stack.last().value,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            run.guard(fs,render,init.body.at[13]), init.steps(fs,bytes,render,runtime),
+            init.body.at[26] == copy.at[26], copy.steps(fs,render,26,31), copy.at[31] == v[done],
+            self.ordinary_loop_at(fs,v,positions,done), self.visits.len() == nodes.len(),
+        ensures self.steps(fs,bytes,render), copy.at[31] == self.at(0),
+            self.ordinary_loop_result(fs,v,positions), positions[0] == done,
+            done < positions.last()+7 < v.len(), self.exit == v[positions.last()+7],
+            self.exit.active.id == render && self.exit.active.vm.frame.pc == 63,
+            v[positions.last()+7].active.vm.fuel+346int*nodes.len()+11 == v[done].active.vm.fuel,
+            done+6 < v.len() && v[done+6] == self.visits[0].test.points[6] && v[done+6].active.vm.frame.pc == 39,
+    {
+        let t = v[120].active.vm.stack.last().value;
+        Self::render_parse_start(fs,bytes,render,parse,parent,pc,t,row,source,cells,nodes,obs,views,
+            runtime,main_prefix(),run,init);
+        init.render_runtime_prepare(fs,bytes,ordered,render,machine,source,nodes,obs,views,runtime,main_prefix());
+        self.ordinary_loop_head(fs,v,positions,done,0);
+        self.render_copy_start(fs,render,source,nodes,obs,views,runtime,main_prefix(),copy);
+        self.ordinary_loop(fs,bytes,ordered,render,source,nodes,obs,views,v,positions,done);
+        self.render_loop_finish(fs,bytes,ordered,render,source,nodes,obs,views);
+    }
+}
+
+impl SumPart {
+    // A caller's PC advances by one while the VM visits a nested call.
+    // Project only its own steps. Entries before lo are unused.
+    spec fn ordinary_projection(fs:Seq<Function>,v:Seq<RowPoint>,p:int,lo:int,hi:int,
+        call:int,gap:int) -> SumPart {
+        let index = |k:int| if k < lo {p} else if k <= call {p+k-lo} else {p+k-lo+gap};
+        SumPart {
+            at: Seq::new((hi+1) as nat,|k:int| v[index(k)]),
+            ready: Seq::new(hi as nat,|k:int| v[index(k)].dispatch_input(fs,v[index(k)+1])),
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_projection_piece(fs:Seq<Function>,v:Seq<RowPoint>,p:int,lo:int,hi:int,
+        call:int,gap:int,a:int,b:int)
+        requires 0 <= p, 0 <= lo <= call <= hi, 0 <= gap, p+hi-lo+gap < v.len(),
+            lo <= a <= b <= hi, b <= call || call < a,
+        ensures Self::ordinary_projection(fs,v,p,lo,hi,call,gap).ordinary_piece_at(
+            fs,v,if b <= call {p+a-lo} else {p+a-lo+gap},a,b),
+    {
+        let x = Self::ordinary_projection(fs,v,p,lo,hi,call,gap);
+        let offset = if b <= call {p-lo} else {p-lo+gap};
+        assert forall |k:int| a <= k <= b implies #[trigger] x.at[k] == v[offset+k] by {}
+        assert forall |k:int| a <= k < b implies
+            #[trigger] x.ready[k] == v[offset+k].dispatch_input(fs,v[offset+k+1]) by {}
+    }
+}
+
+impl RustRowPass {
+    // PC52 resumes at PC53 after sixteen steps. Both operand arms
+    // use the same seven snapshots, indexed by PC6..12 and PC13..19.
+    spec fn ordinary_build_pass(fs:Seq<Function>,v:Seq<RowPoint>,p:int) -> RustRowPass {
+        RustRowPass {
+            head: DivHead { at: Seq::new(6,|k:int| v[p+k].active.vm) },
+            body: SumPart::ordinary_projection(fs,v,p+5,39,54,52,15),
+            call: SumPart::ordinary_projection(fs,v,p+19,0,21,12,-7),
+            tail: DivTail { at: Seq::new(5,|k:int| v[p+35+k].active.vm) },
+        }
+    }
+}
+
+impl RustRowLoop {
+    spec fn ordinary_receipts(v:Seq<RowPoint>,i:int) -> bool {
+        &&& forall |k:int| 0 <= k < 3 ==> ({
+            let p = i+40*k;
+            &&& #[trigger] RowTrace::ordinary_number(v,i+40*k+3,10)
+            &&& RowTrace::ordinary_number(v,p+14,0) && RowTrace::ordinary_number(v,p+16,0)
+            &&& RowTrace::ordinary_number(v,p+22,5) && RowTrace::ordinary_number(v,p+23,7)
+            &&& RowTrace::ordinary_number(v,p+37,0)
+        })
+        &&& RowTrace::ordinary_number(v,i+123,10)
+    }
+
+    spec fn ordinary_build_line(fs:Seq<Function>,v:Seq<RowPoint>,c:int) -> RustRowLoop {
+        let i = c+33;
+        RustRowLoop {
+            load: SumPart::ordinary_projection(fs,v,c+1,0,32,32,0),
+            points: Seq::new(4,|k:int| v[i+40*k]),
+            passes: Seq::new(3,|k:int| RustRowPass::ordinary_build_pass(fs,v,i+40*k)),
+            exit: DivHead { at: Seq::new(6,|k:int| v[i+120+k].active.vm) },
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_build_fields(fs:Seq<Function>,v:Seq<RowPoint>,c:int)
+        requires 0 <= c, c+159 < v.len(), Self::ordinary_receipts(v,c+33),
+        ensures Self::ordinary_build_line(fs,v,c).ordinary_fields_at(fs,v,c+33),
+            Self::ordinary_build_line(fs,v,c).load.ordinary_piece_at(fs,v,c+1,0,32),
+    {
+        let i = c+33;
+        let line = Self::ordinary_build_line(fs,v,c);
+        SumPart::ordinary_projection_piece(fs,v,c+1,0,32,32,0,0,32);
+        assert forall |k:int| 0 <= k < 3 implies
+            #[trigger] line.passes[k].ordinary_pass_at(fs,v,i+40*k) by {
+            let p = i+40*k;
+            let pass = line.passes[k];
+            assert(pass == RustRowPass::ordinary_build_pass(fs,v,p));
+            assert(RowTrace::ordinary_number(v,i+40*k+3,10));
+            SumPart::ordinary_projection_piece(fs,v,p+5,39,54,52,15,39,52);
+            SumPart::ordinary_projection_piece(fs,v,p+5,39,54,52,15,53,54);
+            assert(pass.call.ordinary_piece_at(fs,v,p+19,0,5));
+            assert(pass.call.ordinary_piece_at(fs,v,p+25,6,12));
+            assert(pass.call.ordinary_piece_at(fs,v,p+25,13,19));
+            assert(pass.call.ordinary_piece_at(fs,v,p+32,20,21));
+        }
+    }
+}
+
+impl RenderLoop {
+    // VM indices count dispatched instructions, not fuel. Each row has
+    // 24 steps into the row function, 32 to load, three passes of 40,
+    // 6 to leave the field loop, 19 to return, and 6 in the caller.
+    pub open spec fn ordinary_start(run:RenderParse,init:RenderRuntime) -> int {
+        169+run.writes.ready.len() as int+init.machine.ready.len() as int
+    }
+
+    #[verifier::opaque]
+    pub open spec fn ordinary_positions(start:int,n:nat) -> Seq<int> {
+        Seq::new(n+1,|j:int| start+207*j)
+    }
+
+    spec fn ordinary_row_receipts(v:Seq<RowPoint>,p:int) -> bool {
+        &&& RowTrace::ordinary_number(v,p+4,10)
+        &&& RowTrace::ordinary_number(v,p+8,3)
+        &&& RowTrace::ordinary_number(v,p+15,1)
+        &&& RowTrace::ordinary_number(v,p+27,0)
+        &&& RustRowLoop::ordinary_receipts(v,p+56)
+        &&& RowTrace::ordinary_number(v,p+204,0)
+    }
+
+    // Only coverage through the request and numeric events are observed.
+    // The loop decisions and the row/operand projections are proved below.
+    #[verifier::opaque]
+    pub closed spec fn ordinary_observations(v:Seq<RowPoint>,start:int,n:nat) -> bool {
+        &&& 5 <= start && start+207*n+38 < v.len()
+        &&& RowTrace::ordinary_number(v,start+207*n+4,10)
+        &&& forall |j:int| 0 <= j < n ==> #[trigger] Self::ordinary_row_receipts(v,start+207*j)
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn ordinary_build_copy(fs:Seq<Function>,v:Seq<RowPoint>,start:int) -> SumPart {
+        SumPart::ordinary_projection(fs,v,start-5,26,31,31,0)
+    }
+
+    spec fn ordinary_build_test(fs:Seq<Function>,v:Seq<RowPoint>,p:int) -> RowTrace {
+        RowTrace {
+            points: v.subrange(p,p+7),
+            ready: Seq::new(6,|k:int| v[p+k].dispatch_input(fs,v[p+k+1])),
+        }
+    }
+
+    spec fn ordinary_build_visit(fs:Seq<Function>,v:Seq<RowPoint>,p:int) -> RenderVisit {
+        RenderVisit {
+            test: Self::ordinary_build_test(fs,v,p),
+            body: RenderRowCall {
+                visit: SumPart::ordinary_projection(fs,v,p+6,39,62,56,177),
+                line: RustRowLoop::ordinary_build_line(fs,v,p+23),
+                end: RustRowEnd::ordinary_suffix(fs,v,p+182),
+            },
+        }
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn ordinary_build_rows(fs:Seq<Function>,v:Seq<RowPoint>,start:int,n:nat) -> RenderLoop {
+        RenderLoop {
+            visits: Seq::new(n,|j:int| Self::ordinary_build_visit(fs,v,start+207*j)),
+            stop: Self::ordinary_build_test(fs,v,start+207*n),
+            exit: v[start+207*n+7],
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_build_visit_at(fs:Seq<Function>,v:Seq<RowPoint>,p:int)
+        requires 0 <= p, p+207 < v.len(), Self::ordinary_row_receipts(v,p),
+        ensures Self::ordinary_build_visit(fs,v,p).test.ordinary_loop_at(fs,v,p),
+            Self::ordinary_build_visit(fs,v,p).body.ordinary_args_at(fs,v,p,p+207),
+    {
+        let body = Self::ordinary_build_visit(fs,v,p).body;
+        SumPart::ordinary_projection_piece(fs,v,p+6,39,62,56,177,39,56);
+        SumPart::ordinary_projection_piece(fs,v,p+6,39,62,56,177,57,62);
+        RustRowLoop::ordinary_build_fields(fs,v,p+23);
+        assert(body.line.points[3] == v[p+176]);
+        assert(body.ordinary_child_at(fs,v,p+23,p+182));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_build_loop(fs:Seq<Function>,v:Seq<RowPoint>,start:int,n:nat)
+        requires Self::ordinary_observations(v,start,n),
+        ensures Self::ordinary_build_copy(fs,v,start).ordinary_piece_at(fs,v,start-5,26,31),
+            Self::ordinary_build_rows(fs,v,start,n).visits.len() == n,
+            Self::ordinary_build_rows(fs,v,start,n).ordinary_loop_at(fs,v,Self::ordinary_positions(start,n),start),
+            Self::ordinary_positions(start,n).last() == start+207*n,
+            start+207*n+38 < v.len(),
+    {
+        reveal(RenderLoop::ordinary_observations);
+        reveal(RenderLoop::ordinary_build_copy);
+        reveal(RenderLoop::ordinary_positions);
+        reveal(RenderLoop::ordinary_build_rows);
+        let rows = Self::ordinary_build_rows(fs,v,start,n);
+        let positions = Self::ordinary_positions(start,n);
+        SumPart::ordinary_projection_piece(fs,v,start-5,26,31,31,0,26,31);
+        reveal(RenderLoop::ordinary_loop_at);
+        assert forall |j:int| 0 <= j < n implies
+            #[trigger] rows.ordinary_loop_body(fs,v,positions,j) by {
+            let p = start+207*j;
+            assert(Self::ordinary_row_receipts(v,start+207*j));
+            assert(positions[j] == p && positions[j+1] == p+207);
+            assert(rows.visits[j] == Self::ordinary_build_visit(fs,v,p));
+            Self::ordinary_build_visit_at(fs,v,p);
+        }
+    }
+}
+
+impl RenderPublish {
+    // The call at PC65 resumes after fourteen edges, including Finish.
+    // The nested nl call resumes after six. PC70 enters the writer.
+    #[verifier::opaque]
+    spec fn ordinary_tail(fs:Seq<Function>,v:Seq<RowPoint>,p:int) -> RenderPublish {
+        RenderPublish {
+            body: SumPart::ordinary_projection(fs,v,p,63,70,65,13),
+            line: SumPart::ordinary_projection(fs,v,p+3,0,7,4,5),
+            newline: SumPart::ordinary_projection(fs,v,p+8,0,4,4,0),
+            writer: v[p+21],
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_tail_line(fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), 0 <= p && p+21 < v.len(),
+            render_publish_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered),
+            v[p].active.id == render, v[p].active.vm.frame.pc == 63,
+        ensures ({
+            let t = Self::ordinary_tail(fs,v,p);
+            let x = t.body;
+            &&& x.steps(fs,render,63,64) && x.at[63] == v[p]
+            &&& x.at[64].moved(fs,bytes,x.at[65],x.ready[64])
+            &&& t.line.output_line_steps(fs,t.newline,x.at[65],x.at[66])
+            &&& v[p+3].active.id == 13 && v[p+3].active.vm.frame.pc == 0
+            &&& v[p+13].active.id == 13 && v[p+13].active.vm.frame.pc == 5
+            &&& v[p+16].active.id == render && v[p+16].active.vm.frame.pc == 66
+        }),
+    {
+        reveal(RenderPublish::ordinary_tail);
+        let t = Self::ordinary_tail(fs,v,p);
+        let x = t.body;
+        SumPart::ordinary_projection_piece(fs,v,p,63,70,65,13,63,64);
+        x.ordinary_piece(fs,bytes,v,p,render,63,64);
+        assert(x.at[64] == v[p+1] && x.at[65] == v[p+2]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+1);
+        v[p+1].launch_vm_data(fs,bytes,v[p+2]);
+        assert(v[p+1].moved(fs,bytes,v[p+2],x.ready[64]));
+        assert(v[p+2].active.kind(fs) == Kind::Call(13));
+        SumPart::ordinary_projection_piece(fs,v,p+3,0,7,4,5,0,4);
+        SumPart::ordinary_projection_piece(fs,v,p+3,0,7,4,5,5,7);
+        SumPart::ordinary_projection_piece(fs,v,p+8,0,4,4,0,0,4);
+        t.line.ordinary_output(fs,bytes,v,p+2,ordered,t.newline);
+        assert(x.at[66] == v[p+16]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+2);
+        assert(v[p+2].call(fs,v[p+3]));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_tail_call(fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        v:Seq<RowPoint>,p:int)
+        requires vm_prefix(fs,bytes,v), 0 <= p && p+21 < v.len(),
+            render_publish_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered),
+            v[p].active.id == render, v[p].active.vm.frame.pc == 63,
+        ensures Self::ordinary_tail(fs,v,p).steps(fs,bytes,render,v[p]),
+            Self::ordinary_tail(fs,v,p).writer == v[p+21],
+            v[p+3].active.id == 13 && v[p+3].active.vm.frame.pc == 0,
+            v[p+13].active.id == 13 && v[p+13].active.vm.frame.pc == 5,
+            v[p+16].active.id == render && v[p+16].active.vm.frame.pc == 66,
+            v[p+20].active.id == render && v[p+20].active.vm.frame.pc == 70,
+            v[p+20].call(fs,v[p+21]) && v[p+21].active.vm.frame.pc == 0,
+    {
+        reveal(RenderPublish::ordinary_tail);
+        let t = Self::ordinary_tail(fs,v,p);
+        let x = t.body;
+        Self::ordinary_tail_line(fs,bytes,ordered,render,v,p);
+        SumPart::ordinary_projection_piece(fs,v,p,63,70,65,13,66,68);
+        x.ordinary_piece(fs,bytes,v,p+16,render,66,68);
+        assert(OrderedTransition::discard(x.at[66],fs,x.ready[66]));
+        assert(x.at[68] == v[p+18] && x.at[69] == v[p+19]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+18);
+        v[p+18].launch_vm_data(fs,bytes,v[p+19]);
+        assert(v[p+18].moved(fs,bytes,v[p+19],x.ready[68]));
+        SumPart::ordinary_projection_piece(fs,v,p,63,70,65,13,69,70);
+        x.ordinary_piece(fs,bytes,v,p+19,render,69,70);
+        assert(x.at[70] == v[p+20]);
+        RowTrace::launch_vm_step(fs,bytes,v,p+20);
+        assert(v[p+20].call(fs,v[p+21]));
+    }
+}
+
+impl RenderPublish {
+    pub open spec fn ordinary_writer(fs:Seq<Function>,v:Seq<RowPoint>,p:int,render:usize) -> bool {
+        let w = v[p+21];
+        &&& 0 <= p && p+31 < v.len()
+        &&& v[p].active.id == render && v[p].active.vm.frame.pc == 63
+        &&& v[p+3].active.id == 13 && v[p+3].active.vm.frame.pc == 0
+        &&& v[p+13].active.id == 13 && v[p+13].active.vm.frame.pc == 5
+        &&& v[p+16].active.id == render && v[p+16].active.vm.frame.pc == 66
+        &&& v[p+20].active.id == render && v[p+20].active.vm.frame.pc == 70
+        &&& v[p+20].call(fs,w) && w.active.vm.frame.pc == 0 && publish_code(fs,w.active.id)
+        &&& w.active.vm.fuel+28 == v[p].active.vm.fuel
+        &&& v[p+31].active.vm.fuel+15 == w.active.vm.fuel
+    }
+}
+
+impl RowTrace {
+    // The writer must have been entered with the actual output, stem
+    // and extension. Only the successor of the request implies success.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_from_writer(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,rust:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), v[0].files.rust.is_none(), 0 <= i && i+10 < v.len(), ({
+            let w = v[i];
+            let z = w.heaps.last();
+            let l = w.active.slots;
+            &&& publish_code(fs,w.active.id) && w.active.vm.frame.pc == 0
+            &&& w.active.vm.frame.base == 0 && w.active.vm.stack.len() == 0
+            &&& w.heaps.len() > 0 && z.valid() && l.len() == 4
+            &&& 0 < l[0].value < l[2].value < l[1].value < z.words().len()
+            &&& z.words()[l[0].value as int]@ == ascii_column(main_prefix())
+            &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+            &&& z.words()[l[2].value as int]@ == ascii_column(rust)
+        }),
+        ensures ({
+            let j = i+10;
+            let a = v[j];
+            let s = a.active.vm.stack;
+            let h = a.heaps.last();
+            &&& a.active.kind(fs) == Kind::Op(24) && a.active.vm.frame.pc == 10 && s.len() == 2
+            &&& h.words()[s[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@)
+            &&& h.words()[s[1].value as int]@ == ascii_column(rust)
+            &&& a.active.vm.fuel+15 == v[i].active.vm.fuel
+            &&& j+1 < v.len() ==> {
+                &&& file_source(fs,v,j,false,rust)
+                &&& v[j+1].active.vm.frame.pc == 11 && v[j+1].active.vm.stack.len() == 0
+                &&& v[j+1].active.vm.fuel+18 == v[i].active.vm.fuel
+                &&& v[j+1].files.nodes == a.files.nodes
+                &&& forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust)
+            }
+        }),
+    {
+        let w = v[i];
+        let l = w.active.slots;
+        let z = w.heaps.last();
+        let a = v[i+10];
+        let args = a.active.vm.stack;
+        let h = a.heaps.last();
+        RowTrace::ordinary_save_inputs(fs,bytes,v,i);
+        RowTrace::ordinary_save_name();
+        assert(args[0].value == z.words().len() && args[1] == l[2]);
+        assert(h.words()[args[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@));
+        assert(h.words()[args[1].value as int]@ == ascii_column(rust));
+        if i+11 < v.len() { RowTrace::ordinary_save_file(fs,bytes,v,i+10,rust); }
+    }
+}
 /// A segment includes its source, seven numeric fields, publication in
 /// parts and the status selected by the observed rule search.
 pub struct OrderedPart {
@@ -32158,25 +38939,34 @@ impl OrderedScan {
         &&& i+1 < self.parts.len() ==> src < self.at(i+1).heaps.last().words().len()
     }
 
+    // The record width depends on the seven numbers and the status
+    // alone. Keep decimal expansion independent of the execution trace.
+    #[verifier::spinoff_prover]
+    proof fn ordered_size_record(rank:u64,first:u64,rows:u64,base:u64,steps:u64,start:u64,end:u64,halt:bool)
+        requires rank < 16, first <= 4096, rows <= 4096, base <= 2048, steps <= 128,
+        ensures (OrderedIndex::text(rank,first,rows,base,steps,start,end)+OrderedExit::suffix(halt)).len() <= 80,
+    {
+        crate::business_bounds::decimal_counter(rank);
+        crate::business_bounds::decimal_counter(first);
+        crate::business_bounds::decimal_counter(rows);
+        crate::business_bounds::decimal_counter(base);
+        crate::business_bounds::decimal_counter(steps);
+        crate::business_bounds::decimal_word(start);
+        crate::business_bounds::decimal_word(end);
+        assert(OrderedExit::suffix(halt).len() <= 10);
+    }
+
+    #[verifier::spinoff_prover]
     proof fn ordered_size_index(self,i:int)
         requires 0 <= i < self.parts.len(), self.parts.len() <= 16, self.entry(i),
             self.at(i).active.slots[8].value <= 4096,
             self.after((i+1) as nat).active.slots[8].value <= 4096,
         ensures self.parts[i].row().len() <= 80,
     {
-        // Five counters fit four digits each. The two states are full
-        // words. Include six spaces and the complete status through LF.
         let l = self.at(i).active.slots;
         let m = self.after((i+1) as nat).active.slots;
-        assert(vstd::arithmetic::power::pow(10,4) == 10000) by(compute_only);
-        crate::business_bounds::decimal_bound(i as u64,4);
-        crate::business_bounds::decimal_bound(l[8].value,4);
-        crate::business_bounds::decimal_bound((m[8].value-l[8].value) as u64,4);
-        crate::business_bounds::decimal_bound(l[9].value,4);
-        crate::business_bounds::decimal_bound((m[9].value-l[9].value) as u64,4);
-        crate::business_bounds::decimal_word(l[5].value);
-        crate::business_bounds::decimal_word(m[5].value);
-        assert(OrderedExit::suffix(i+1 == self.parts.len()).len() <= 10);
+        Self::ordered_size_record(i as u64,l[8].value,(m[8].value-l[8].value) as u64,
+            l[9].value,(m[9].value-l[9].value) as u64,l[5].value,m[5].value,i+1 == self.parts.len());
     }
 
     #[verifier::spinoff_prover]
@@ -33286,11 +40076,17 @@ spec fn render_write_site(c:Seq<Instruction>,i:int) -> bool {
     }
 }
 
+// The first copy must finish immediately before the row test at PC31.
+spec fn render_copy_site(c:Seq<Instruction>) -> bool {
+    30 < c.len() && c[30].kind == Kind::Op(17) && render_appends(c,30) == 0
+}
+
 pub closed spec fn render_writes(fs:Seq<Function>,render:usize) -> bool {
     let c = fs[render as int].code@;
     &&& render < fs.len() && fs[render as int].slots == 12
     &&& fs[render as int].args == 4
     &&& render_appends(c,c.len() as int) == 3
+    &&& render_copy_site(c)
     &&& forall |i:int| 0 <= i < c.len() ==> #[trigger] render_write_site(c,i)
 }
 }
@@ -33298,6 +40094,7 @@ pub closed spec fn render_writes(fs:Seq<Function>,render:usize) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> forall |i:int| 0 <= i < c.len() ==> #[trigger] render_write_site(c@,i),
         ok ==> render_appends(c@,c.len() as int) == 3,
+        ok ==> render_copy_site(c@),
 ))]
 fn check_render_writes(c:&[crate::procedure::Instruction]) -> bool {
     use Local::{Get,Set,Push};
@@ -33305,13 +40102,14 @@ fn check_render_writes(c:&[crate::procedure::Instruction]) -> bool {
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= c.len(), count == render_appends(c@,i as int),
+            count > 0 ==> render_copy_site(c@),
             forall |j:int| 0 <= j < i ==> #[trigger] render_write_site(c@,j),
         decreases c.len() - i,
     ))]
     while i < c.len() {
         match c[i].kind {
             Kind::Op(17) => {
-                if i < 4 { return false; }
+                if i < 4 || (count == 0 && i != 30) { return false; }
                 match (count,c[i-4].kind,c[i-3].kind,c[i-2].kind,c[i-1].kind) {
                     (0,Kind::Op(12),Kind::Local(Set(6)),Kind::Local(Get(6)),Kind::Local(Get(3)))
                     | (1,Kind::Local(Push(4)),Kind::Local(Set(7)),Kind::Local(Get(7)),Kind::Local(Push(2)))
@@ -33755,8 +40553,8 @@ impl RowTrace {
     // A data instruction in the publication suffix cannot call or
     // return. Its successor is the very next PC in the same frame.
     #[verifier::spinoff_prover]
-    proof fn publish_next(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
-        requires self.kept_path(fs,bytes,t,t as nat+1), 0 <= i < self.ready.len(),
+    proof fn publish_next(self,fs:Seq<Function>,bytes:Seq<u8>,i:int)
+        requires 0 <= i < self.ready.len(), self.edge(fs,bytes,i),
             self.points[i].active.kind(fs) is Local || self.points[i].active.kind(fs) is Op
                 || self.points[i].active.kind(fs) is Text,
         ensures self.points[i].moved(fs,bytes,self.points[i+1],self.ready[i]), ({
@@ -33801,12 +40599,12 @@ impl RowTrace {
     {
         let i = self.ready.len()-22;
         let p = self.points;
-        self.publish_next(fs,bytes,t,i);
-        self.publish_next(fs,bytes,t,i+1);
-        self.publish_next(fs,bytes,t,i+2);
+        self.publish_next(fs,bytes,i);
+        self.publish_next(fs,bytes,i+1);
+        self.publish_next(fs,bytes,i+2);
         self.table_prefix(fs,bytes,t,t as nat+1,(i+2) as nat);
         p[i+2].literal_bytes(fs,bytes,p[i+3],self.ready[i+2],PART_EXTENSION@);
-        self.publish_next(fs,bytes,t,i+3);
+        self.publish_next(fs,bytes,i+3);
         let a = p[i+4];
         let b = p[i+5];
         assert(self.edge(fs,bytes,i+4));
@@ -33852,7 +40650,7 @@ impl RowTrace {
                 else if k == 2 || k == 3 || k == 4 || k == 6 || k == 7 {}
                 else if k == 9 || k == 10 || k == 12 || k == 13 || k == 15 {}
             }
-            self.publish_next(fs,bytes,t,i+k-1);
+            self.publish_next(fs,bytes,i+k-1);
             if k == 1 { a.allocate_word(fs,bytes,b,self.ready[i]); }
             if let Kind::Local(x) = op {
                 match x {
@@ -33904,9 +40702,9 @@ impl RowTrace {
         ensures i == self.ready.len(),
     {
         if i < self.ready.len() {
-            self.publish_next(fs,bytes,t,i);
-            self.publish_next(fs,bytes,t,i+1);
-            self.publish_next(fs,bytes,t,i+2);
+            self.publish_next(fs,bytes,i);
+            self.publish_next(fs,bytes,i+1);
+            self.publish_next(fs,bytes,i+2);
             let a = self.points[i+3];
             assert(i+3 < self.ready.len());
             assert(a.callers.len() == self.points[i].callers.len());
@@ -33932,15 +40730,15 @@ impl RowTrace {
         assert(self.edge(fs,bytes,0));
         assert(p[0].call(fs,p[1]));
         let r = self.publish_first_return(fs,bytes,t,1);
-        self.publish_next(fs,bytes,t,r);
-        self.publish_next(fs,bytes,t,r+1);
-        self.publish_next(fs,bytes,t,r+2);
-        self.publish_next(fs,bytes,t,r+3);
+        self.publish_next(fs,bytes,r);
+        self.publish_next(fs,bytes,r+1);
+        self.publish_next(fs,bytes,r+2);
+        self.publish_next(fs,bytes,r+3);
         assert(r+4 < self.ready.len());
         assert(self.edge(fs,bytes,r+4));
         assert(p[r+4].call(fs,p[r+5]));
         self.publish_finish(fs,bytes,t,r+5);
-        self.publish_next(fs,bytes,t,r+21);
+        self.publish_next(fs,bytes,r+21);
         if self.first_at(272) {
             assert(p[r+22].active.vm.frame.pc == 272);
             assert(r+22 == self.ready.len());
@@ -33995,8 +40793,8 @@ impl RowTrace {
         }),
     {
         self.publish_pc(fs,bytes,t,i,k-2);
-        self.publish_next(fs,bytes,t,i+k-2);
-        self.publish_next(fs,bytes,t,i+k-1);
+        self.publish_next(fs,bytes,i+k-2);
+        self.publish_next(fs,bytes,i+k-1);
         let a = self.points[i+k-2].active;
         let b = self.points[i+k-1].active;
         let c = self.points[i+k].active;
@@ -34017,7 +40815,7 @@ impl RowTrace {
             self.points[i].active.vm.stack.last().value == 0,
         ensures self.points[i].heaps.last().edited(&self.points[i+1].heaps.last(),src as usize,seq![]),
     {
-        self.publish_next(fs,bytes,t,i);
+        self.publish_next(fs,bytes,i);
         let a = self.points[i];
         let v = a.active.vm;
         let h = &a.heaps.last();
@@ -34098,8 +40896,8 @@ impl RowTrace {
     // The two name fragments are read from the actual writer slots.
     // Reuse the append lemma: cat does not consult the program text.
     #[verifier::spinoff_prover]
-    proof fn publish_cat(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,j:int,k:usize)
-        requires self.kept_path(fs,bytes,t,t as nat+1), 0 <= j && j+2 < self.ready.len(),
+    proof fn publish_cat(self,fs:Seq<Function>,bytes:Seq<u8>,j:int,k:usize)
+        requires self.ordered_edges(fs,bytes), 0 <= j && j+2 < self.ready.len(),
             self.points[j].active.vm.stack.len() == self.points[j].active.vm.frame.base,
             self.points[j].active.slots.len() == 4, k < 2,
             self.points[j].heaps.len() > 0, self.points[j].heaps.last().valid(),
@@ -34119,14 +40917,14 @@ impl RowTrace {
             let dst = a.active.slots[3].value;
             let src = a.active.slots[k as int].value;
             &&& b.heaps.len() > 0 && z.valid() && b.active.slots == a.active.slots
-            &&& b.active.vm.stack.len() == b.active.vm.frame.base
+            &&& b.active.vm.stack.len() == b.active.vm.frame.base && b.active.vm.frame.base == a.active.vm.frame.base
             &&& b.active.vm.frame.pc == a.active.vm.frame.pc+3 && b.active.id == a.active.id
             &&& h.edited(&z,dst as usize,h.words()[dst as int]@+h.words()[src as int]@)
         }),
     {
-        self.publish_next(fs,bytes,t,j);
-        self.publish_next(fs,bytes,t,j+1);
-        self.publish_next(fs,bytes,t,j+2);
+        self.publish_next(fs,bytes,j);
+        self.publish_next(fs,bytes,j+1);
+        self.publish_next(fs,bytes,j+2);
         let a = self.points[j+2];
         let b = self.points[j+3];
         let v = a.active.vm;
@@ -34143,8 +40941,8 @@ impl RowTrace {
     }
 
     #[verifier::spinoff_prover]
-    proof fn publish_filename(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
-        requires self.kept_path(fs,bytes,t,t as nat+1), 0 <= i && i+16 < self.ready.len(),
+    proof fn publish_filename(self,fs:Seq<Function>,bytes:Seq<u8>,i:int)
+        requires self.ordered_edges(fs,bytes), 0 <= i && i+10 <= self.ready.len(),
             publish_code(fs,self.points[i].active.id), self.points[i].active.vm.frame.pc == 0,
             self.points[i].active.slots.len() == 4,
             self.points[i].active.vm.frame.base == self.points[i].active.vm.stack.len(),
@@ -34155,14 +40953,21 @@ impl RowTrace {
             let h = self.points[i].heaps.last();
             let l = self.points[i].active.slots;
             let z = self.points[i+10].heaps.last();
+            let b = self.points[i+10];
+            let s = b.active.vm.stack;
+            &&& b.active.kind(fs) == Kind::Op(24) && b.active.vm.frame.pc == 10
+            &&& b.active.vm.frame.base == self.points[i].active.vm.frame.base
+            &&& s.len() == b.active.vm.frame.base+2 && s.last() == l[2]
+            &&& s[s.len()-2].value == h.words().len() && b.heaps.len() > 0 && z.valid()
+            &&& retains(&h,&z,0,h.words().len())
             &&& h.words().len() < z.words().len()
             &&& z.words()[h.words().len() as int]@ == h.words()[l[0].value as int]@ + h.words()[l[1].value as int]@
         }),
     {
         let p = self.points;
-        self.publish_next(fs,bytes,t,i);
+        self.publish_next(fs,bytes,i);
         p[i].allocate_word(fs,bytes,p[i+1],self.ready[i]);
-        self.publish_next(fs,bytes,t,i+1);
+        self.publish_next(fs,bytes,i+1);
         let l = p[i].active.slots;
         let h = p[i].heaps.last();
         let n = h.words().len() as int;
@@ -34171,12 +40976,18 @@ impl RowTrace {
         assert(p[i+2].active.slots[3].value == n);
         assert(a.words()[l[0].value as int] == h.words()[l[0].value as int]);
         assert(a.words()[l[1].value as int] == h.words()[l[1].value as int]);
-        self.publish_cat(fs,bytes,t,i+2,0);
+        self.publish_cat(fs,bytes,i+2,0);
         assert(b.words()[l[1].value as int] == a.words()[l[1].value as int]);
         assert(ext_equal(b.words()[n]@,h.words()[l[0].value as int]@));
-        self.publish_cat(fs,bytes,t,i+5,1);
-        self.publish_next(fs,bytes,t,i+8);
-        self.publish_next(fs,bytes,t,i+9);
+        self.publish_cat(fs,bytes,i+5,1);
+        self.publish_next(fs,bytes,i+8);
+        self.publish_next(fs,bytes,i+9);
+        let z = p[i+10].heaps.last();
+        assert forall |j:int| 0 <= j < n implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(a.words()[j] == h.words()[j]);
+            assert(b.words()[j] == a.words()[j]);
+        }
+        assert(p[i+10].active.vm.stack[p[i+10].active.vm.frame.base as int] == p[i+9].active.vm.stack.last());
     }
 }
 
@@ -34238,7 +41049,7 @@ impl RowTrace {
         }
         self.publish_before(fs,bytes,t,prefix,i);
         self.table_prefix(fs,bytes,t,t as nat+1,i as nat);
-        self.publish_filename(fs,bytes,t,i);
+        self.publish_filename(fs,bytes,i);
         self.publish_operands(fs,bytes,t,i,10);
         assert(p[i].heaps.last().words()[prefix as int]@ == ordered_prefix(part));
     }
@@ -45808,25 +52619,25 @@ impl SlotsEarlyTrace {
     }
 
     #[verifier::spinoff_prover]
-    proof fn low(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+    proof fn low_prefix_flags(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
         requires slots_early_code(fs,id,neg,used),self.low_steps(fs,id,neg),
             self.code.at[259].active.vm.frame.pc == 259,self.code.at[259].active.slots.len() == 19,
-            self.code.at[259].active.slots[1].value >> 63 == 0 || self.code.at[259].active.slots[4].value != 1,
         ensures ({
             let v = self.code.at[259].active;
             let l = v.slots;
-            let u = self.code.at[321].active;
-            let m = u.slots;
-            &&& v.vm.fuel <= u.vm.fuel+100
-            &&& u.vm.frame.pc == 321 && u.vm.stack == v.vm.stack
+            let w = self.code.at[281].active;
+            let m = w.slots;
+            let b = l[2].value;
+            let flags = (l[0].value | 1024u64) | 2048u64;
+            &&& v.vm.fuel <= w.vm.fuel+45
+            &&& w.vm.frame.pc == 281 && w.vm.stack == v.vm.stack
             &&& m == l.update(0,m[0])
-            &&& m[0].value == early_head(l[0].value,l[1].value,l[2].value,l[4].value)
+            &&& m[0].value == if b | b.wrapping_sub(1) != u64::MAX {flags | 512u64} else {flags}
         }),
     {
         let z = self.code.at;
         let l = z[259].active.slots;
         let s = z[259].active.vm.stack;
-        let c = fs[id as int].code@;
         self.op(fs,id,neg,used,259);
         self.op(fs,id,neg,used,260);
         self.op(fs,id,neg,used,261);
@@ -45850,6 +52661,29 @@ impl SlotsEarlyTrace {
         assert(ext_equal(z[281].active.vm.stack,s));
         let n = z[281].active.slots;
         assert(ext_equal(n,l.update(0,n[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn low(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.low_steps(fs,id,neg),
+            self.code.at[259].active.vm.frame.pc == 259,self.code.at[259].active.slots.len() == 19,
+            self.code.at[259].active.slots[1].value >> 63 == 0 || self.code.at[259].active.slots[4].value != 1,
+        ensures ({
+            let v = self.code.at[259].active;
+            let l = v.slots;
+            let u = self.code.at[321].active;
+            let m = u.slots;
+            &&& v.vm.fuel <= u.vm.fuel+100
+            &&& u.vm.frame.pc == 321 && u.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == early_head(l[0].value,l[1].value,l[2].value,l[4].value)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[259].active.slots;
+        let s = z[259].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.low_prefix_flags(fs,id,neg,used);
         self.op(fs,id,neg,used,281);
         self.op(fs,id,neg,used,282);
         self.op(fs,id,neg,used,283);
@@ -48805,6 +55639,53 @@ impl SlotsOnesTrace {
     }
 
     #[verifier::spinoff_prover]
+    proof fn gap_filter_threshold(self,fs:Seq<Function>,id:usize,neg:usize,test:NegCall)
+        requires slots_probe_code(fs,id,neg),neg_code(fs,neg),self.filter_steps(fs,id,neg,724,test),
+            self.code.trial_start_taken(724),
+            self.code.at[725].active.vm.frame.pc == 725,self.code.at[725].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[725].active;
+            let l = v.slots;
+            let w = self.code.at[741].active;
+            let m = w.slots;
+            let t = first_one(l[2].value.wrapping_add(l[4].value));
+            &&& w.vm.frame.pc == 741 && w.vm.stack.drop_last() == v.vm.stack
+            &&& v.vm.fuel - w.vm.fuel == 37
+            &&& m == l.update(15,m[15]) && m[15].value == t
+            &&& self.code.trial_start_taken(741) == (t == 0 || l[13].value < t)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[725].active.slots;
+        self.probe_op(fs,id,neg,725);
+        self.probe_op(fs,id,neg,726);
+        self.probe_op(fs,id,neg,727);
+        self.probe_op(fs,id,neg,728);
+        self.probe_op(fs,id,neg,729);
+        self.probe_op(fs,id,neg,730);
+        self.probe_op(fs,id,neg,731);
+        self.probe_op(fs,id,neg,732);
+        self.probe_op(fs,id,neg,733);
+        self.probe_op(fs,id,neg,734);
+        self.probe_op(fs,id,neg,735);
+        let t = first_one(l[2].value.wrapping_add(l[4].value));
+        assert(z[736].active.slots[15].value == t);
+        test.advance(fs,neg);
+        self.probe_op(fs,id,neg,737);
+        self.probe_op(fs,id,neg,738);
+        self.probe_op(fs,id,neg,739);
+        self.probe_op(fs,id,neg,740);
+        let u = z[741].active.vm.stack.last().value;
+        let h = l[13].value;
+        assert(u == ((t == 0) as u64) | ((h < t) as u64));
+        assert((u != 0) == (t == 0 || h < t)) by(bit_vector)
+            requires u == ((t == 0) as u64) | ((h < t) as u64);
+        assert(ext_equal(z[741].active.vm.stack.drop_last(),z[725].active.vm.stack));
+        let m = z[741].active.slots;
+        assert(ext_equal(m,l.update(15,m[15])));
+    }
+
+    #[verifier::spinoff_prover]
     proof fn gap_filter(self,fs:Seq<Function>,id:usize,neg:usize,test:NegCall)
         requires slots_probe_code(fs,id,neg),neg_code(fs,neg),self.filter_steps(fs,id,neg,724,test),
             self.code.at[719].active.vm.frame.pc == 719,self.code.at[719].active.slots.len() == 19,
@@ -48838,32 +55719,8 @@ impl SlotsOnesTrace {
         assert(ext_equal(z[724].active.vm.stack.drop_last(),s));
         assert(z[719].active.vm.fuel - z[724].active.vm.fuel == 8);
         if self.code.trial_start_taken(724) {
-            self.probe_op(fs,id,neg,725);
-            self.probe_op(fs,id,neg,726);
-            self.probe_op(fs,id,neg,727);
-            self.probe_op(fs,id,neg,728);
-            self.probe_op(fs,id,neg,729);
-            self.probe_op(fs,id,neg,730);
-            self.probe_op(fs,id,neg,731);
-            self.probe_op(fs,id,neg,732);
-            self.probe_op(fs,id,neg,733);
-            self.probe_op(fs,id,neg,734);
-            self.probe_op(fs,id,neg,735);
-            let t = first_one(l[2].value.wrapping_add(l[4].value));
-            assert(z[736].active.slots[15].value == t);
-            test.advance(fs,neg);
-            self.probe_op(fs,id,neg,737);
-            self.probe_op(fs,id,neg,738);
-            self.probe_op(fs,id,neg,739);
-            self.probe_op(fs,id,neg,740);
-            let u = z[741].active.vm.stack.last().value;
-            let h = l[13].value;
-            assert(u == ((t == 0) as u64) | ((h < t) as u64));
-            assert((u != 0) == (t == 0 || h < t)) by(bit_vector)
-                requires u == ((t == 0) as u64) | ((h < t) as u64);
+            self.gap_filter_threshold(fs,id,neg,test);
             assert(code[741].kind == Kind::If(749));
-            assert(ext_equal(z[741].active.vm.stack.drop_last(),s));
-            assert(z[725].active.vm.fuel - z[741].active.vm.fuel == 37);
             if self.code.trial_start_taken(741) {
                 self.probe_op(fs,id,neg,742);
                 self.probe_op(fs,id,neg,743);
@@ -57207,18 +64064,17 @@ impl SumPart {
     }
 
     #[verifier::spinoff_prover]
-    proof fn sparse_extract(self,fs:Seq<Function>,id:usize)
+    proof fn sparse_extract_mask(self,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
             self.steps(fs,id,199,230),self.at[199].active.vm.frame.pc == 199,
             self.at[199].active.slots.len() == 10,
-        ensures self.at[199].active.vm.fuel == self.at[221].active.vm.fuel + 40,
+        ensures self.at[199].active.vm.fuel == self.at[211].active.vm.fuel + 21,
         ({
             let l = self.at[199].active.slots;
-            let v = self.at[221].active.slots;
-            &&& self.at[221].active.vm.frame.pc == 221 && v.len() == 10
+            let v = self.at[211].active.slots;
+            &&& self.at[211].active.vm.frame.pc == 211 && v.len() == 10
             &&& v[1] == l[1] && v[5] == l[5] && v[2].value == l[2].value & l[2].value.wrapping_sub(1)
-            &&& v[7].value == first_one(l[5].value) && v[8].value == sparse_mask(l[2].value)
-            &&& v[9].value == l[1].value & v[8].value
+            &&& v[8].value == sparse_mask(l[2].value)
         }),
     {
         let c = self;
@@ -57234,6 +64090,25 @@ impl SumPart {
         c.near_op(fs,id,208);
         c.near_op(fs,id,209);
         c.near_op(fs,id,210);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn sparse_extract(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,LAST_PREFIX@,called_at(fs,id,6)),
+            self.steps(fs,id,199,230),self.at[199].active.vm.frame.pc == 199,
+            self.at[199].active.slots.len() == 10,
+        ensures self.at[199].active.vm.fuel == self.at[221].active.vm.fuel + 40,
+        ({
+            let l = self.at[199].active.slots;
+            let v = self.at[221].active.slots;
+            &&& self.at[221].active.vm.frame.pc == 221 && v.len() == 10
+            &&& v[1] == l[1] && v[5] == l[5] && v[2].value == l[2].value & l[2].value.wrapping_sub(1)
+            &&& v[7].value == first_one(l[5].value) && v[8].value == sparse_mask(l[2].value)
+            &&& v[9].value == l[1].value & v[8].value
+        }),
+    {
+        let c = self;
+        c.sparse_extract_mask(fs,id);
         c.near_op(fs,id,211);
         c.near_op(fs,id,212);
         c.near_op(fs,id,213);
@@ -59331,7 +66206,7 @@ impl FieldReturn {
         RowPoint {
             active: RowFrame { vm: run.entry.first, ..run.entry.head },
             heaps: seq![run.heap[0]],
-            callers: self.entered.callers,
+            ..self.entered
         }
     }
 
@@ -59484,7 +66359,7 @@ impl FieldReturn {
         let c = self.exit.active;
         &&& self.called(fs, parse, line, fields, frame, run, before)
         &&& self.scan.steps(fs, fields, self.begin(run), RowPoint {
-            active: b, heaps: run.heap, callers: self.entered.callers,
+            active: b, heaps: run.heap, ..self.entered
         }, run)
         &&& self.exit.callers == self.entered.callers && self.exit.heaps == run.heap
         &&& c.id == fields && parse_local(fs, fields, b.vm, c.vm, b.slots, c.slots)
@@ -59638,7 +66513,7 @@ impl FieldReturn {
         let c = self.exit.active;
         let init = self.begin(run);
         let pos = frame[3] as int;
-        let end = RowPoint { active: b, heaps: run.heap, callers: self.entered.callers };
+        let end = RowPoint { active: b, heaps: run.heap, ..self.entered };
         self.scan.finish(fs,fields,init,end,run,s,pos,src,t,before);
         reveal(FieldRound::steps);
         reveal(FieldLead::steps);
