@@ -19,7 +19,7 @@ use omega64lang_core::control::{
 #[cfg(test)]
 use omega64lang_core::procedure::data_step;
 use omega64lang_core::procedure::{
-    buffer_step, dispatch, enter_function, intrinsic_step, BufferFault, DataFault, REPLAY_MODE,
+    buffer_step, enter_function, intrinsic_step, BufferFault, DataFault, REPLAY_MODE,
 };
 use std::collections::BTreeMap;
 
@@ -213,7 +213,7 @@ impl Interpreter<'_> {
             .ok_or_else(|| "non-byte cell in text buffer".into())
     }
 
-    // verus-boundary 2256c89f3c2d0b63c0744b671cf6d78b0f75ac8f0bb6a0207bc7cac92004b432 转换取指诊断并保留深度错误的计数。将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
+    // verus-boundary bfb9898141300043b508bf8028fed6e37a17146814b3856467cafd13013d9336 转换取指诊断并保留深度错误的计数。将活动状态与段交给经核验的分派步骤，累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -289,9 +289,8 @@ impl Interpreter<'_> {
                 _ => "invalid control target",
             };
             let before = self.fuel;
-            let result = dispatch(
+            let result = self.trace.dispatch(
                 stack, &mut frame, function.code.len(), &mut self.fuel, instruction.kind,
-                |word| self.trace.condition(word),
             );
             self.stats.ticks += before - self.fuel;
             match result.map_err(position)? {
@@ -7396,8 +7395,14 @@ mod call_regressions {
 
             let mut failed = ReplayFrame { pc: 29, ..frame };
             let mut left = 1;
-            let result = dispatch(&mut at_if, &mut failed, code.len(), &mut left, code[29].kind, Err);
-            assert_eq!(result.err(), Some(literal(n)));
+            let mut trace = Trace::new();
+            trace.row(22, [literal(0); 3], 1);
+            for _ in 1..omega64lang_core::audit_rules::K5_ROWS - 2 {
+                trace.numeric(0, literal(0), literal(0)).unwrap();
+            }
+            let result = trace.dispatch(&mut at_if, &mut failed, code.len(), &mut left, code[29].kind);
+            assert_eq!(result.err().as_deref(), Some("scalar segment 1: Rule(0)"));
+            assert_eq!(trace.finish().unwrap_err(), "scalar segment 1: Rule(0)");
             assert_eq!((failed.pc, left), (29, 0));
             assert_eq!(at_if, [caller]);
         }
@@ -9626,7 +9631,7 @@ mod call_regressions {
                         vm.step(k,frame.base,&mut slots[..vm.functions[id].slots],stack)?,
                     _ => {}
                 }
-                match dispatch(stack,&mut frame,code.len(),&mut vm.fuel,row.kind,|w|vm.trace.condition(w))? {
+                match vm.trace.dispatch(stack,&mut frame,code.len(),&mut vm.fuel,row.kind)? {
                     ReplayProgress::Moved => {}
                     ReplayProgress::Returned => return Ok(()),
                     _ => panic!("unexpected control at {id} {}",frame.pc),

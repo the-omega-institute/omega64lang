@@ -4993,6 +4993,34 @@ impl RowPoint {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+impl RowFrame {
+    pub open spec fn recorded_control(self, fs: Seq<Function>, b: ReplayState,
+        s: &ReplaySegment, t: &ReplaySegment, out: crate::procedure::DispatchStatus) -> bool {
+        let a = self.vm;
+        crate::procedure::recorded_dispatch(a.stack, a.frame,
+            fs[self.id as int].code@.len() as usize, a.fuel, self.kind(fs),
+            b.stack, b.frame, b.fuel, s, t, out)
+    }
+
+    proof fn branch_receipt(self, fs: Seq<Function>, b: ReplayState,
+        s: &ReplaySegment, t: &ReplaySegment) -> (r: expansion::Receipt)
+        requires self.kind(fs) is If,
+            exists |out: crate::procedure::DispatchStatus|
+                #[trigger] self.recorded_control(fs, b, s, t, out)
+                && out.0 == Ok(ReplayProgress::Moved),
+        ensures step_result::<()>(fs, self.id as int, self.vm, b, Ok(ReplayProgress::Moved)),
+            expansion::transition(s, t, Expansion::Condition(self.vm.stack.last()), r),
+            r.is_ok(), r.unwrap().1.is_some(),
+    {
+        let out = choose |out: crate::procedure::DispatchStatus|
+            #[trigger] self.recorded_control(fs, b, s, t, out)
+            && out.0 == Ok(ReplayProgress::Moved);
+        assert(self.vm.fuel > 0 && self.vm.frame.base < self.vm.stack.len());
+        assert(out.1.is_some());
+        Ok((out.1.unwrap().0, Some(out.1.unwrap().1)))
+    }
+}
+
 impl RowPoint {
     /// For a recording instruction take the interpreter's own successful
     /// operation result and its dispatch. Calls and returns transfer control
@@ -5022,10 +5050,12 @@ impl RowPoint {
                 &&& step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved))
             },
             Kind::If(_) => {
-                let e = Expansion::Condition(a.vm.stack.last());
-                &&& self.vm_step(fs, bytes, next)
-                &&& exists |r: expansion::Receipt| #[trigger] expansion::transition(s, t, e, r)
-                    && r.is_ok() && r.unwrap().1.is_some()
+                &&& self.callers == next.callers && a.id == b.id
+                &&& self.heaps == next.heaps && a.slots == b.slots
+                &&& self.files == next.files
+                &&& exists |out: crate::procedure::DispatchStatus|
+                    #[trigger] a.recorded_control(fs, b.vm, s, t, out)
+                    && out.0 == Ok(ReplayProgress::Moved)
             },
             _ => *s == *t && self.vm_step(fs, bytes, next),
         }
@@ -5088,8 +5118,7 @@ impl RowPoint {
             },
             Kind::If(_) => {
                 let e = Expansion::Condition(a.vm.stack.last());
-                let r = choose |r: expansion::Receipt| #[trigger] expansion::transition(s, t, e, r)
-                    && r.is_ok() && r.unwrap().1.is_some();
+                let r = a.branch_receipt(fs, b.vm, s, t);
                 let start = choose |start: ReplaySegment|
                     #[trigger] expansion::ready(s, &start, expansion::cost(e), Ok(r.unwrap().0))
                     && start.shaped() && expansion::emitted(&start, t, e, r.unwrap().1.unwrap());
@@ -5316,7 +5345,7 @@ pub proof fn record_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
 pub enum RecordFault {
     Numeric(crate::procedure::NumericStatus),
     Explicit(crate::procedure::RawStatus),
-    Condition(Result<ReplayProgress<ReplayWord>, crate::scalar_closure::SealFault>),
+    Condition(crate::procedure::DispatchStatus),
 }
 
 impl RecordFault {
@@ -5336,13 +5365,8 @@ impl RecordFault {
                 && crate::procedure::raw_instruction(k, s, t, a.frame.base,
                     a.stack, b.stack, a.fuel, b.fuel, out),
             Self::Condition(out) => {
-                &&& k is If && out != Ok(ReplayProgress::Moved)
-                &&& step_result(fs, p.id as int, a, b, out)
-                &&& match out {
-                    Err(e) => expansion::transition(s, t, Expansion::Condition(a.stack.last()), Err(e)),
-                    Ok(ReplayProgress::Fuel) => *s == *t,
-                    _ => true,
-                }
+                &&& k is If && out.0 != Ok(ReplayProgress::Moved)
+                &&& p.recorded_control(fs, b, s, t, out)
             },
         }
     }
@@ -5402,7 +5426,8 @@ impl RecordFault {
                     }
                 },
             },
-            Self::Condition(out) => *t == *s && (out.is_err() || out == Ok(ReplayProgress::Fuel)),
+            Self::Condition(out) => *t == *s && out.1.is_none()
+                && (out.0.is_err() || out.0 == Ok(ReplayProgress::Fuel)),
         }
     }
 }
@@ -5472,7 +5497,7 @@ pub proof fn record_stop(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
             }
         },
         RecordFault::Condition(out) => {
-            dispatch_step(fs, PRIMITIVES@, p.id as int, a, a, after, out);
+            dispatch_step(fs, PRIMITIVES@, p.id as int, a, a, after, out.0);
             assert(ext_equal(a.stack.take(a.stack.len() as int), a.stack));
         },
     }
@@ -5560,8 +5585,7 @@ proof fn record_edge_segments(fs: Seq<Function>, bytes: Seq<u8>, point: RowPoint
         },
         Kind::If(_) => {
             let e = Expansion::Condition(a.stack.last());
-            let r = choose |r: expansion::Receipt| #[trigger] expansion::transition(s, t, e, r)
-                && r.is_ok() && r.unwrap().1.is_some();
+            let r = point.active.branch_receipt(fs, next.active.vm, s, t);
             expansion_segments(s, t, e, r);
         },
         _ => {

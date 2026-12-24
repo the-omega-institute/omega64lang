@@ -11,7 +11,7 @@ use crate::control::{
 };
 use crate::buffer_rules::{HeapFault, ReplayHeap};
 use crate::scalar_closure::{RawEvent, ReplaySegment, Seal, SealFault};
-use crate::scalar_closure::expansion::Expansion;
+use crate::scalar_closure::expansion::{Expansion, Written};
 #[cfg(verus_keep_ghost)]
 use crate::scalar_closure::expansion::{self, Receipt};
 use alloc::vec::Vec;
@@ -790,35 +790,61 @@ pub open spec fn dispatched<E>(
 }
 }
 
-/// K5 records the actual popped word before the branch commits. Its only
-/// influence on the PC is that an error prevents any move.
+/// Only a completed condition produces an event. Its rows remain committed
+/// even if the subsequent target check rejects the jump.
+pub type DispatchStatus = (
+    Result<ReplayProgress<ReplayWord>, SealFault>, Option<(Option<Seal>, Written)>,
+);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn recorded_dispatch(
+    stack: Seq<ReplayWord>, frame: ReplayFrame, len: usize, fuel: usize, kind: Kind,
+    after: Seq<ReplayWord>, next: ReplayFrame, left: usize,
+    s: &ReplaySegment, t: &ReplaySegment, out: DispatchStatus,
+) -> bool {
+    &&& dispatched(stack, frame, len, fuel, kind, after, next, left, out.0)
+    &&& match replay_control_outcome(stack, frame, len, fuel, decoded(kind)) {
+        ReplayProgress::Condition { word, .. } => {
+            let e = Expansion::Condition(word);
+            match out.0 {
+                Err(f) => out.1.is_none() && expansion::transition(s, t, e, Err(f)),
+                Ok(_) => out.1.is_some() && expansion::transition(s, t, e,
+                    Ok((out.1.unwrap().0, Some(out.1.unwrap().1)))),
+            }
+        },
+        _ => *s == *t && out.1.is_none(),
+    }
+}
+}
+
+/// Pop and pay first. Seal and write the actual word before moving the PC.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires forall |w: ReplayWord| #[trigger] record.requires((w,)),
-    ensures
-        dispatched(old(stack)@, *old(frame), len, *old(fuel), kind,
-            final(stack)@, *final(frame), *final(fuel), out),
-        match replay_control_outcome(old(stack)@, *old(frame), len, *old(fuel), decoded(kind)) {
-            ReplayProgress::Condition { word, .. } =>
-                record.ensures((word,), match out { Err(e) => Err(e), _ => Ok(()) }),
-            _ => true,
-        },
+    requires old(segment).shaped(),
+    ensures final(segment).shaped(),
+        recorded_dispatch(old(stack)@, *old(frame), len, *old(fuel), kind,
+            final(stack)@, *final(frame), *final(fuel), old(segment), final(segment), out),
 ))]
-pub fn dispatch<E, F: FnOnce(ReplayWord) -> Result<(), E>>(
+pub fn dispatch(
     stack: &mut Vec<ReplayWord>, frame: &mut ReplayFrame, len: usize, fuel: &mut usize,
-    kind: Kind, record: F,
-) -> Result<ReplayProgress<ReplayWord>, E> {
+    kind: Kind, segment: &mut ReplaySegment,
+) -> DispatchStatus {
     let step = replay_control_step(stack, frame, len, fuel, action(kind));
     if let ReplayProgress::Condition { target, word } = step {
-        record(word)?;
+        let (sealed, written) = match segment.expand(Expansion::Condition(word)) {
+            Ok(receipt) => receipt,
+            Err(f) => return (Err(f), None),
+        };
         let edge = PcMove::IfFalse { target, truth: word.value != 0 };
-        if advance_replay_pc(frame, len, edge) {
-            Ok(ReplayProgress::Moved)
+        let progress = if advance_replay_pc(frame, len, edge) {
+            ReplayProgress::Moved
         } else {
-            Ok(ReplayProgress::InvalidTarget)
-        }
+            ReplayProgress::InvalidTarget
+        };
+        (Ok(progress), Some((sealed, written.unwrap())))
     } else {
-        Ok(step)
+        (Ok(step), None)
     }
 }
 
