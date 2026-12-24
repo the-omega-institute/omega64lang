@@ -6884,7 +6884,7 @@ pub open spec fn drive_success(start: &crate::procedure::ReplayStart,
 /// Callbacks can count instructions and time seals. They cannot change VM
 /// state, choose an edge, or turn a failed instruction into a successful one.
 pub trait ReplayObserver {
-    fn instruction(&mut self, kind: Kind, depth: usize, rows: usize);
+    fn instruction(&mut self, ins: &crate::procedure::Instruction, depth: usize, rows: usize);
     fn data(&mut self, op: &Operation, ordinal: usize);
     fn control(&mut self, status: &DispatchStatus, ordinal: usize);
     fn moved(&mut self, local: usize, combined: usize);
@@ -6982,7 +6982,7 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
             Err(e) => return Err(DriveFault::Fetch(id, e)),
             Ok(pair) => pair,
         };
-        observe.instruction(ins.kind, frame.depth, segment.rows());
+        observe.instruction(&ins, frame.depth, segment.rows());
         match ins.kind {
             Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) => {
                 let (op, status) = advance_operation(ins.kind, crate::procedure::REPLAY_MODE, bytes,

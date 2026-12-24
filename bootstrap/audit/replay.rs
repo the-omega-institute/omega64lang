@@ -1,7 +1,7 @@
 use super::k5::{self, TraceMeter, Word};
 #[cfg(test)]
 use super::k5::Trace;
-use super::source::{Function, Kind};
+use super::source::{Function, Instruction, Kind};
 #[cfg(test)]
 use super::source::{PRIMITIVES, VALUE_LIMIT};
 use omega64lang_core::audit_rules::valid_handle;
@@ -163,11 +163,11 @@ struct RunObserver {
 }
 
 impl ReplayObserver for RunObserver {
-    // verus-boundary b4cab928ae5b70fdb9696621222a076f18b551b630ca669fda77b41a50a49894 将成功取指通知转成宿主指令统计和封段计时。
+    // verus-boundary 35c48708d19662639319c6b0cbae80fd95c4dea2d8df803b3bace43b69427516 将成功取指通知转成宿主指令统计和封段计时。
     #[inline]
-    fn instruction(&mut self, kind: Kind, depth: usize, rows: usize) {
-        self.stats.instruction(depth);
-        self.trace.instruction(kind, rows);
+    fn instruction(&mut self, ins: &Instruction, depth: usize, rows: usize) {
+        self.stats.instruction(ins, depth);
+        self.trace.instruction(ins.kind, rows);
     }
 
     // verus-boundary 9bf186b756f66b2adece18abd24b8c9a503b609dc6bedcf894b8859a88bba625 将 core 数据收据与实际段号转交宿主计量。
@@ -195,9 +195,13 @@ impl ReplayObserver for RunObserver {
 }
 
 impl Stats {
-    // verus-boundary 367da6f708ca164539f4ec018bec96b9e723085b1cd24420dd785618ec8438ce 累计审计报告中的取指次数和调用深度峰值。
+    // verus-boundary 1d0c0ad1be1d2611c11b31ac2eb1a1e7fd4dbe8d2c881f847aa5aed9e4dcfc95 统计取指次数与调用深度峰值。测试计量按所取循环指令的实际源码位置记次。
     #[inline]
-    fn instruction(&mut self, depth: usize) {
+    fn instruction(&mut self, _ins: &Instruction, depth: usize) {
+        #[cfg(test)]
+        if let Kind::Loop = _ins.kind {
+            *self.loop_visits.entry(_ins.pos).or_default() += 1;
+        }
         self.instructions += 1;
         self.peak_calls = self.peak_calls.max(depth);
     }
@@ -333,7 +337,7 @@ impl Interpreter<'_> {
         loop {
             let (instruction, local) = fetch_instruction(&function.code, frame, stack.len())
                 .map_err(|fault| self.stats.fetch_error(id, fault))?;
-            self.stats.instruction(frame.depth);
+            self.stats.instruction(&instruction, frame.depth);
             let position = |reason| at_instruction(id, instruction.pos, reason);
             let observed = frame_start.zip(self.stats.selector.as_mut()).map(|(start, trace)| {
                 trace.start(id, start, frame, self.stats.ticks, slots, stack)
@@ -366,12 +370,8 @@ impl Interpreter<'_> {
                 kind @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
                     self.advance_data(kind, slots, stack, &mut frame, function.code.len()),
                 kind => {
-                    match kind {
-                        Kind::Call(callee) => self.call(id, callee, frame, stack, position)?,
-                        Kind::Loop => {
-                            *self.stats.loop_visits.entry(instruction.pos).or_default() += 1;
-                        }
-                        _ => {}
+                    if let Kind::Call(callee) = kind {
+                        self.call(id, callee, frame, stack, position)?;
                     }
                     let before = self.fuel;
                     let result = self.trace.dispatch(
