@@ -9487,8 +9487,21 @@ mod call_regressions {
                 assert_eq!(wiring, format!("business Rust row 1: line {line}, byte {at}: expected 0x31, got 0x76"));
                 let goal = check(PAIR_SOURCE, b"plus 1 0 0 1\ntimes 1 2 0 3\n").unwrap_err();
                 assert_eq!(goal, "business goal row 1: K5 Rule(1)");
+                // Both rows still yield 1 and 2. Only the spelling may change.
+                let graph = check(PAIR_SOURCE, b"plus 1 0 0 1\nplus 0 2 0 2\n").unwrap_err();
+                assert_eq!(graph, "business goal row 1: K5 Graph(1)");
+                let premise = check(PAIR_SOURCE, b"plus 1 0 0 1\ntimes 2 1 0 2\n").unwrap_err();
+                assert_eq!(premise, "business goal row 1: K5 Premise(1)");
+                assert_eq!(check(PAIR_SOURCE, b"plus 1 0 0 1\ntimes\t+1 02 0 2\n").unwrap(), prefix.as_bytes());
+                let reference = |r: &[u8]| check_business(PAIR_SOURCE, PAIR_GOALS, saved, r).unwrap_err();
+                let mut changed = trusted.as_bytes().to_vec();
+                changed[0] ^= 1;
+                assert_eq!(reference(&changed), "trusted business prefix: line 1, byte 0: mismatch");
+                assert_eq!(reference(format!("{trusted}fn main(){{\n}}\n").as_bytes()),
+                    "trusted business program needs a nonempty prefix and one entry");
                 assert_eq!(check(PAIR_SOURCE, PAIR_GOALS).unwrap(), prefix.as_bytes());
-                eprintln!("PC={pc} saved={} buffer={} restored after {wiring} and {goal}", saved.len(), content.len());
+                eprintln!("PC={pc} saved={} buffer={} restored after {wiring}, {graph}, {premise}, {goal}",
+                    saved.len(), content.len());
             }
             eprintln!("W={writes}, PC={pc}, extra={extra}, ticks={}, left={left}, stack={stack:?}, name={}, data={}, rust_saved={}, {err}",
                 vm.stats.ticks, String::from_utf8(label).unwrap(), content.len(), vm.files.rust.is_some());

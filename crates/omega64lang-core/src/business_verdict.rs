@@ -194,6 +194,41 @@ pub(crate) proof fn saved_entry(
     traces(nodes, goals, entry);
 }
 
+/// On a saved program the receiver cannot choose a different graph,
+/// observation trace or prefix boundary. Only the prefix of the reference
+/// is consumed, and its entry must be unique.
+#[verifier::spinoff_prover]
+pub(crate) proof fn saved_conditions(
+    source: Seq<u8>, cells: Seq<u64>, expected: Seq<u8>, rust: Seq<u8>,
+    reference: Seq<u8>, head: Seq<u8>, nodes: Seq<graph::RawNode>,
+    goals: Seq<graph::Observation>, views: Seq<crate::Layout>,
+)
+    requires
+        input::bound_rows(source, cells, nodes, goals, views),
+        rust == head + render::statement_body(render::canonical_statements(nodes), names()),
+        graph::rendered(nodes, render::canonical_statements(nodes)),
+        executions(rust.skip(head.len() as int), render::canonical_statements(nodes), goals),
+        admissible(source, expected, rust, reference),
+    ensures
+        input::matches_target(expected, nodes, goals),
+        render::sole_entry(reference, head.len() as int),
+        head == reference.take(head.len() as int),
+{
+    let (other, trace, layouts, split) = choose |other: Seq<graph::RawNode>,
+        trace: Seq<graph::Observation>, layouts: Seq<crate::Layout>, split: int|
+        #[trigger] candidate(source, expected, rust, reference, other, trace, layouts, split);
+    input::same_source_graph(source, cells, nodes, goals, views, expected, other, trace);
+    let rows = render::canonical_statements(nodes);
+    let outputs = Seq::new(goals.len(), |i: int| goals[i].out);
+    graph::graph_equivalence(nodes, rows, trace, goals, outputs);
+    assert(trace == goals);
+    let body = render::statement_body(rows, names());
+    assert(rust.len() == split + body.len());
+    assert(split == head.len());
+    assert(head =~= rust.take(split));
+    assert(reference.take(split) =~= rust.take(split));
+}
+
 /// The receiver and the saved-file proof use the same independent candidate conditions.
 pub(crate) proof fn saved_verdict(
     source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>, reference: Seq<u8>, head: Seq<u8>,

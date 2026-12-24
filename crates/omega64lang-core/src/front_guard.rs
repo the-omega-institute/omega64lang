@@ -35710,6 +35710,12 @@ impl RenderLoop {
         &&& forall |i:int| 0 <= i < nodes.len() ==>
             #[trigger] crate::business_graph::front_operands(obs[i],nodes[i].refs)
         &&& forall |expected:Seq<u8>,reference:Seq<u8>|
+            #[trigger] crate::business_verdict::admissible(source,expected,rust,reference) ==> {
+                &&& crate::business_input::matches_target(expected,nodes,obs)
+                &&& crate::business_render::sole_entry(reference,head.len() as int)
+                &&& head == reference.take(head.len() as int)
+            }
+        &&& forall |expected:Seq<u8>,reference:Seq<u8>|
             #[trigger] crate::business_input::matches_target(expected,nodes,obs)
             && #[trigger] crate::business_render::sole_entry(reference,head.len() as int)
             && head == reference.take(head.len() as int) ==> {
@@ -35730,6 +35736,14 @@ impl RenderLoop {
         reveal(RenderLoop::ordinary_program);
         crate::business_input::bound_graph(source,cells,nodes,obs,views);
         crate::business_verdict::saved_entry(rust,head,nodes,obs);
+        assert forall |expected:Seq<u8>,reference:Seq<u8>|
+            #[trigger] crate::business_verdict::admissible(source,expected,rust,reference) implies {
+                &&& crate::business_input::matches_target(expected,nodes,obs)
+                &&& crate::business_render::sole_entry(reference,head.len() as int)
+                &&& head == reference.take(head.len() as int)
+            } by {
+            crate::business_verdict::saved_conditions(source,cells,expected,rust,reference,head,nodes,obs,views);
+        }
         assert forall |expected:Seq<u8>,reference:Seq<u8>|
             #[trigger] crate::business_input::matches_target(expected,nodes,obs)
             && #[trigger] crate::business_render::sole_entry(reference,head.len() as int)
