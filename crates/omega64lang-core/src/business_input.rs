@@ -1166,17 +1166,40 @@ pub closed spec fn bound_rows(
         #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])
 }
 
+#[verifier::spinoff_prover]
+proof fn source_table_line_values(s: Seq<u8>, nodes: Seq<RawNode>,
+    obs: Seq<Observation>, views: Seq<crate::Layout>, c: Seq<u64>)
+    requires source_graph(s, nodes, obs, views), c == source_table(s, nodes, obs, views),
+        c.len() == 11*nodes.len(),
+    ensures forall |i: int| 0 <= i < nodes.len() ==>
+        (#[trigger] c[11*i+10]) == source_line(s, 0, 0, 0, i).0,
+{
+    assert forall |i: int| 0 <= i < nodes.len() implies
+        (#[trigger] c[11*i+10]) == source_line(s, 0, 0, 0, i).0 by {}
+}
+
+#[verifier::spinoff_prover]
+proof fn source_table_rows(s: Seq<u8>, nodes: Seq<RawNode>,
+    obs: Seq<Observation>, views: Seq<crate::Layout>, c: Seq<u64>)
+    requires source_graph(s, nodes, obs, views), c == source_table(s, nodes, obs, views),
+        c.len() == 11*nodes.len(),
+    ensures forall |i: int| 0 <= i < nodes.len() ==>
+        #[trigger] packed_row(c, i, nodes[i], obs[i], views[i]),
+{
+    assert forall |i: int| 0 <= i < nodes.len() implies
+        #[trigger] packed_row(c, i, nodes[i], obs[i], views[i]) by {}
+}
+
+#[verifier::spinoff_prover]
 pub(crate) proof fn source_table_bound(s: Seq<u8>, nodes: Seq<RawNode>,
     obs: Seq<Observation>, views: Seq<crate::Layout>)
     requires source_graph(s, nodes, obs, views),
     ensures bound_rows(s, source_table(s, nodes, obs, views), nodes, obs, views),
 {
     let c = source_table(s, nodes, obs, views);
-    assert forall |i: int| 0 <= i < nodes.len() implies
-        (#[trigger] c[11*i+10]) == source_line(s, 0, 0, 0, i).0 by {}
+    source_table_line_values(s, nodes, obs, views, c);
     source_lines(s, nodes, obs, c, 0, 0, 0);
-    assert forall |i: int| 0 <= i < nodes.len() implies
-        #[trigger] packed_row(c, i, nodes[i], obs[i], views[i]) by {}
+    source_table_rows(s, nodes, obs, views, c);
 }
 
 /// A physical row table admits a binding only if it matches the original source.
