@@ -150,7 +150,7 @@ fn clock_call(program:&[source::Function],parent:usize,clock:usize)
 
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary 092e1672cef75d244aab23fa3bc04d7128730ce23a85c07a717b9d8e6440ce9b 从同一份源码解析函数名与调用位置，交给分段发布、行参数、tick 分派、选择器计价、试减图与操作数读取检查器，返回首项协议错误。
+// verus-boundary 73d8186603959f38176c68d996b1aa903a86d164e4e69e612f834636486e3a29 从同一份源码解析函数名与调用位置，交给分段发布、行参数、tick 分派、选择器计价、试减图、操作数读取与诊断检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     use omega64lang_core::front_guard::{
         check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows,
@@ -189,7 +189,7 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
         return Err("compiler source: invalid clock board or trial graph".into());
     }
     if !check_operand_graph(&program,parse,id("line_end")?,id("fields_of")?,id("parse_row")?,
-        id("not")?,id("number")?,id("width")?,id("accepts")?) {
+        id("not")?,id("number")?,id("width")?,id("accepts")?,input,id("on_line")?,id("layout")?) {
         return Err("compiler source: invalid operand scan or row arguments".into());
     }
     Ok(())

@@ -704,6 +704,7 @@ proof fn flags_at(previous: u64, k: u64, edge: bool)
             && #[trigger] fs@[caller as int].code@[i].kind == Kind::Local(Local::Set(7))
             ==> i == w + 2)
         && fs@[caller as int].code@[start-41].kind == Kind::Call(number)
+        && operand_load(fs@,caller,start-83,number)
         && (forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
             selected_field(h, l, token, s)
             ==> #[trigger] prefix_path(fs@, caller, (start-41) as usize, number, h, l, token, s))
@@ -942,17 +943,36 @@ pub open spec fn prefix_path(
 }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn operand_load(fs:Seq<Function>,row:usize,p:int,number:usize) -> bool {
+    let c = fs[row as int].code@;
+    &&& number < row < fs.len() && fs[number as int].args == 4 && fs[number as int].slots >= 4
+    &&& 0 <= p && p+42 < c.len()
+    &&& c[p].kind == Kind::Local(Local::Get(0))
+    &&& c[p+1].kind == Kind::Local(Local::Get(10))
+    &&& c[p+2].kind == Kind::Op(14)
+    &&& c[p+3].kind == Kind::Local(Local::Set(11))
+    &&& c[p+38].kind == Kind::Local(Local::Get(11))
+    &&& c[p+39].kind == Kind::Local(Local::Get(14))
+    &&& c[p+40].kind == Kind::Local(Local::Get(15))
+    &&& c[p+41].kind == Kind::Local(Local::Get(12))
+    &&& c[p+42].kind == Kind::Call(number)
+}
+}
+
 /// Check the caller before number. Slot and token indices use the same
 /// parse_row header as check_resolution.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> caller < fs@.len() && number < caller && 42 <= pc < fs@[caller as int].code@.len()
+        && operand_load(fs@,caller,pc-42,number)
         && forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
             selected_field(h, l, token, s)
             ==> #[trigger] prefix_path(fs@, caller, pc, number, h, l, token, s),
 ))]
 pub fn check_prefix(fs: &[Function], caller: usize, neg: usize, number: usize, pc: usize) -> bool {
     use Local::{Get, Push, Set};
-    if caller >= fs.len() || number >= caller || neg >= caller || fs[number].args != 4
+    if caller >= fs.len() || number >= caller || neg >= caller || fs[number].args != 4 || fs[number].slots < 4
         || fs[caller].slots != 24 || fs[caller].args != 5 { return false; }
     let code = &fs[caller].code;
     if pc < 42 || pc >= code.len() { return false; }
@@ -1505,6 +1525,7 @@ pub open spec fn covered(
             && #[trigger] fs@[caller as int].code@[i].kind == Kind::Local(Local::Set(7))
             ==> i == w + 2)
         && fs@[caller as int].code@[start-41].kind == Kind::Call(number)
+        && operand_load(fs@,caller,start-83,number)
         && (forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
             selected_field(h, l, token, s)
             ==> #[trigger] prefix_path(fs@, caller, (start-41) as usize, number, h, l, token, s))
@@ -1526,6 +1547,7 @@ pub fn check_resolution(
                     && #[trigger] fs@[caller as int].code@[i].kind == Kind::Local(Local::Set(7))
                     ==> i == w + 2)
                 && fs@[caller as int].code@[start-41].kind == Kind::Call(number)
+                && operand_load(fs@,caller,start-83,number)
                 && (forall |h: &ReplayHeap, l: Seq<u64>, token: u64, s: Seq<u8>|
                     selected_field(h, l, token, s)
                     ==> #[trigger] prefix_path(fs@, caller, (start-41) as usize, number, h, l, token, s)),
@@ -20078,7 +20100,8 @@ pub closed spec fn parse_write_code(fs:Seq<Function>,id:usize) -> bool {
     &&& f.code@[0].kind == Kind::Local(Local::Get(1))
     &&& f.code@[1].kind == Kind::Op(13)
     &&& f.code@[2].kind == Kind::Local(Local::Set(5))
-    &&& parse_write_lock(f.code@,0,24,1) && parse_write_lock(f.code@,0,24,4)
+    &&& parse_write_lock(f.code@,0,24,0) && parse_write_lock(f.code@,0,24,1)
+    &&& parse_write_lock(f.code@,0,24,4)
     &&& parse_write_lock(f.code@,3,24,5) && parse_write_lock(f.code@,30,24,6)
     &&& forall |j:int| 0 <= j < 37 ==>
         f.code@[parse_write_pc(j)].kind == (#[trigger] ROW_STORES@[j])
@@ -20096,7 +20119,8 @@ pub fn check_parse_writes(fs:&[Function],id:usize) -> bool {
         || !matches!(c[0].kind,Kind::Local(Local::Get(1)))
         || !matches!(c[1].kind,Kind::Op(13))
         || !matches!(c[2].kind,Kind::Local(Local::Set(5)))
-        || !check_parse_write_lock(c,0,24,1) || !check_parse_write_lock(c,0,24,4)
+        || !check_parse_write_lock(c,0,24,0) || !check_parse_write_lock(c,0,24,1)
+        || !check_parse_write_lock(c,0,24,4)
         || !check_parse_write_lock(c,3,24,5) || !check_parse_write_lock(c,30,24,6) { return false; }
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -20129,12 +20153,11 @@ const OPERAND_END:[Kind;9] = [
 verus! {
 spec fn operand_instruction(k:Kind,p:int,n:int,number:usize) -> bool {
     if 38 <= p < 43 { k == OPERAND_HEAD@[p-38] }
-    else if p == 49 { k == Kind::Local(Local::Get(4)) }
     else if 181 <= p < 190 { k == OPERAND_END@[p-181] }
     else if p == 102 { k == Kind::Call(number) }
     else {
         match k {
-            Kind::Local(Local::Set(i)) => i < 24 && i != 9 && i != 10,
+            Kind::Local(Local::Set(i)) => i < 24 && i != 9 && i != 10 && (i != 11 || p == 63),
             Kind::Call(id) => id != number,
             Kind::If(q) | Kind::Else(q) => p < q < n
                 && (p < 38 ==> q <= 38) && (p < 102 ==> q <= 102)
@@ -20171,14 +20194,13 @@ fn check_operand_loop(fs:&[Function],row:usize,number:usize) -> bool {
         let k = c[p].kind;
         let ok = if p == 38 { matches!(k,Kind::Loop) }
         else if 38 < p && p < 43 { same_div_op(k,OPERAND_HEAD[p-38]) }
-        else if p == 49 { matches!(k,Kind::Local(Local::Get(4))) }
         else if p == 187 { matches!(k,Kind::Break(190)) }
         else if p == 189 { matches!(k,Kind::End(Some(38))) }
         else if 181 <= p && p < 189 { same_div_op(k,OPERAND_END[p-181]) }
         else if p == 102 { matches!(k,Kind::Call(id) if id == number) }
         else {
             match k {
-                Kind::Local(Local::Set(i)) => i < 24 && i != 9 && i != 10,
+                Kind::Local(Local::Set(i)) => i < 24 && i != 9 && i != 10 && (i != 11 || p == 63),
                 Kind::Call(id) => id != number,
                 Kind::If(q) | Kind::Else(q) => p < q && q < c.len()
                     && (p >= 38 || q <= 38) && (p >= 102 || q <= 102)
@@ -20280,9 +20302,80 @@ fn check_unique_reader(fs:&[Function],row:usize,number:usize) -> bool {
     check_read_calls(fs,row,number,row,&safe)
 }
 
+// The error buffer is built even on success. Both its index and its
+// physical line have to come from the current row, in that order.
+const OPERAND_ERROR_TEXT:&[u8;16] = b"invalid operand ";
+const OPERAND_LINE_TEXT:&[u8;9] = b" on line ";
+const OPERAND_MESSAGE:[Kind;6] = {
+    use Local::{Get,Set};
+    [Kind::Local(Set(12)),Kind::Local(Get(12)),Kind::Local(Get(10)),
+        Kind::Op(21),Kind::Local(Get(12)),Kind::Local(Get(4))]
+};
+const OPERAND_CHECK:[Kind;9] = {
+    use Local::Get;
+    [Kind::Op(22),Kind::Local(Get(10)),Kind::Local(Get(0)),Kind::Op(13),
+        Kind::Op(10),Kind::If(60),Kind::Local(Get(12)),Kind::Op(23),Kind::End(None)]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn operand_diagnostic(fs:Seq<Function>,bytes:Seq<u8>,row:usize,msg:usize) -> bool {
+    let c = fs[row as int].code@;
+    let f = fs[msg as int];
+    let m = f.code@;
+    &&& msg < row < fs.len() && c.len() > 60
+    &&& c[36].kind == Kind::Op(12) && c[37].kind == Kind::Local(Local::Set(20))
+    &&& column_text(c[43].kind,bytes,OPERAND_ERROR_TEXT@)
+    &&& forall |j:int| 0 <= j < 6 ==> (#[trigger] c[44+j]).kind == OPERAND_MESSAGE@[j]
+    &&& c[50].kind == Kind::Call(msg)
+    &&& forall |j:int| 0 <= j < 9 ==> (#[trigger] c[51+j]).kind == OPERAND_CHECK@[j]
+    &&& f.args == 2 && f.slots == 2 && m.len() == 8
+    &&& m[0].kind == Kind::Local(Local::Get(0)) && column_text(m[1].kind,bytes,OPERAND_LINE_TEXT@)
+    &&& m[2].kind == Kind::Op(17) && m[3].kind == Kind::Local(Local::Get(0))
+    &&& m[4].kind == Kind::Local(Local::Get(1)) && m[5].kind == Kind::Op(21)
+    &&& m[6].kind == Kind::Local(Local::Get(0)) && m[7].kind == Kind::Finish
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> operand_diagnostic(fs@,bytes@,row,msg),
+))]
+fn check_operand_diagnostic(fs:&[Function],bytes:&[u8],row:usize,msg:usize) -> bool {
+    use Local::{Get,Set};
+    if msg >= row || row >= fs.len() { return false; }
+    let c = &fs[row].code;
+    let f = &fs[msg];
+    let m = &f.code;
+    if c.len() <= 60 || !matches!(c[36].kind,Kind::Op(12))
+        || !matches!(c[37].kind,Kind::Local(Set(20)))
+        || !check_column_text(c[43].kind,bytes,OPERAND_ERROR_TEXT)
+        || !matches!(c[50].kind,Kind::Call(id) if id == msg) { return false; }
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 9, c.len() > 60,
+            forall |j:int| 0 <= j < i && j < 6 ==> (#[trigger] c@[44+j]).kind == OPERAND_MESSAGE@[j],
+            forall |j:int| 0 <= j < i ==> (#[trigger] c@[51+j]).kind == OPERAND_CHECK@[j],
+        decreases 9-i,
+    ))]
+    while i < 9 {
+        if i < 6 && !same_div_op(c[44+i].kind,OPERAND_MESSAGE[i]) { return false; }
+        if !same_div_op(c[51+i].kind,OPERAND_CHECK[i]) { return false; }
+        i += 1;
+    }
+    f.args == 2 && f.slots == 2 && m.len() == 8 && matches!(m[0].kind,Kind::Local(Get(0)))
+        && check_column_text(m[1].kind,bytes,OPERAND_LINE_TEXT)
+        && matches!(m[2].kind,Kind::Op(17)) && matches!(m[3].kind,Kind::Local(Get(0)))
+        && matches!(m[4].kind,Kind::Local(Get(1))) && matches!(m[5].kind,Kind::Op(21))
+        && matches!(m[6].kind,Kind::Local(Get(0))) && matches!(m[7].kind,Kind::Finish)
+}
+
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> field_sites(fs@,parse,line,fields,row) && operand_loop(fs@,row,number)
+        && operand_diagnostic(fs@,bytes@,row,msg)
+        && operand_load(fs@,row,60,number)
+        && (Writers {row,layout,message:msg}).checked(fs@,row,fs@[row as int].code@.len() as int)
+        && valid_program(fs@,PRIMITIVES@) && msg < layout < row
         && fs@[row as int].code@[102].kind == Kind::Call(number) && unique_reader(fs@,row,number)
         && width_site(fs@,row,27,width) && guard_site(fs@,row,143,accepts,neg)
         && (forall |op:u64,slot:u64,edge:bool| 1 <= op <= 33 && slot < 3 ==>
@@ -20291,9 +20384,11 @@ fn check_unique_reader(fs:&[Function],row:usize,number:usize) -> bool {
             selected_field(h,l,token,s) ==> #[trigger] prefix_path(fs@,row,102,number,h,l,token,s)),
 ))]
 pub fn check_operand_graph(fs:&[Function],parse:usize,line:usize,fields:usize,row:usize,
-    neg:usize,number:usize,width:usize,accepts:usize) -> bool {
+    neg:usize,number:usize,width:usize,accepts:usize,bytes:&[u8],msg:usize,layout:usize) -> bool {
+    let writers = Writers { row, layout, message: msg };
     if !check_fields(fs,parse,line,fields,row) || !check_operand_loop(fs,row,number)
         || !check_unique_reader(fs,row,number)
+        || !check_operand_diagnostic(fs,bytes,row,msg) || !writers.check(fs)
         || !check_resolution(fs,row,width,accepts,neg,number,27,143) { return false; }
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -20339,6 +20434,7 @@ pub struct ParseVisits {
 // Cuts in a single parse_row execution. No counter values or
 // iteration count are supplied by the recorder.
 pub struct OperandPass {
+    pub field:int,
     pub read:int,
     pub store:int,
     pub tail:int,
@@ -20366,7 +20462,8 @@ impl RowTrace {
             self.operand_section(id,d,a,b,lo,hi),a <= i <= b,
             self.points[a].callers.len() == d,self.points[a].active.slots.len() == 24,
             self.points[i].callers.len() == d, 0 <= lo <= hi,
-            k == 9 && hi <= 38 || (k == 9 || k == 10) && 43 <= lo && hi <= 181,
+            k == 9 && hi <= 38 || (k == 9 || k == 10) && 43 <= lo && hi <= 181
+                || k == 11 && 64 <= lo && hi <= 102,
         ensures self.points[i].active.slots.len() == 24,
             self.points[i].active.slots[k as int] == self.points[a].active.slots[k as int],
     {
@@ -20402,11 +20499,14 @@ impl OperandReads {
         let h = self.head(v,n);
         let x = self.passes[n];
         let b = x.tail;
-        &&& 0 <= h && h+5 <= x.read < x.store < b && b+7 <= r.ready.len()
+        &&& 0 <= h && h+5 <= x.field && x.field+4 <= x.read-4 && x.read < x.store < b && b+7 <= r.ready.len()
         &&& q[h].active.vm.frame.pc == 38 && q[h].callers.len() == d
         &&& string_dispatch(fs,id,q[h],q[h+1]) && string_local(fs,id,q[h+1],q[h+2])
         &&& r.column_add(fs,id,h+3) && string_local(fs,id,q[h+4],q[h+5])
         &&& r.operand_section(id,d,h+5,b,43,181)
+        &&& q[x.field].callers.len() == d && q[x.field].active.vm.frame.pc == 60
+        &&& q[x.field].heaps.len() > 0
+        &&& q[x.read-4].callers.len() == d && q[x.read-4].active.vm.frame.pc == 98
         &&& q[x.read].callers.len() == d && q[x.read].active.vm.frame.pc == 102
         &&& q[x.store].callers.len() == d && q[x.store].active.vm.frame.pc == 154
         &&& n < 3 ==> x.store == v.entry(n+2)
@@ -20592,6 +20692,101 @@ impl RowTrace {
 }
 
 impl OperandReads {
+    proof fn ordered_heads(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits,a:int,b:int)
+        requires self.steps(r,fs,id,v), 0 <= a <= b <= self.passes.len(),
+        ensures self.head(v,a) <= self.head(v,b),
+        decreases b-a,
+    {
+        if a < b {
+            reveal(OperandReads::steps);
+            self.ordered_heads(r,fs,id,v,a,b-1);
+            assert(self.pass(r,fs,id,v,b-1,r.points[v.load+6].callers.len()));
+        }
+    }
+
+    // The two Get instructions at PC 60 use the same fields handle
+    // as the incoming parse_row frame. Preserve the loaded token even
+    // across a nested call, then recover the four actual number inputs.
+    spec fn loaded(self,r:RowTrace,v:ParseVisits,n:int) -> bool {
+        let x = self.passes[n];
+        let e = r.points[v.load+6].active;
+        let a = r.points[x.field];
+        let b = r.points[x.read].active;
+        let child = r.points[x.read+1].active;
+        let table = e.slots[0].value as int;
+        let h = a.heaps.last();
+        &&& a.active.slots[0] == e.slots[0] && a.active.slots[10].value == n+1
+        &&& b.slots[0] == e.slots[0] && b.slots[4] == e.slots[4]
+        &&& 0 < table < h.words().len() && n+1 < h.words()[table]@.len()
+        &&& child.slots[0] == arg(h.words()[table]@[n+1])
+        &&& child.slots[1] == b.slots[14] && child.slots[2] == b.slots[15]
+        &&& child.slots[3] == b.slots[12]
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn operand_token(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
+        id:usize,number:usize,v:ParseVisits,n:int,d:nat)
+        requires r.parse_steps(fs,bytes,t),operand_loop(fs,id,number),operand_load(fs,id,60,number),
+            self.steps(r,fs,id,v),0 <= n < self.passes.len(),n < 3,
+            d == r.points[v.load+6].callers.len(), r.parse_write_inside(fs,v.load+6,v.finish,d),
+            r.points[self.passes[n].read].active.slots[10].value == n+1,
+        ensures self.loaded(r,v,n),
+    {
+        reveal(OperandReads::steps);
+        let q = r.points;
+        let x = self.passes[n];
+        let lo = self.head(v,n)+5;
+        let e = v.load+6;
+        let j = x.field;
+        let z = x.read;
+        let a = q[j].active;
+        let l = a.slots;
+        assert(self.pass(r,fs,id,v,n,d));
+        self.ordered_heads(r,fs,id,v,0,n);
+        self.ordered_heads(r,fs,id,v,n+1,self.passes.len() as int);
+        assert(e <= j && z < v.finish);
+        assert(r.parse_write_inside(fs,e,z,d));
+        r.parse_write_live(fs,bytes,t,e,z,0,24,0);
+        r.parse_write_live(fs,bytes,t,e,z,0,24,4);
+        r.saved_slot(fs,bytes,t,e,z,d,0,j);
+        r.saved_slot(fs,bytes,t,e,z,d,0,z);
+        r.saved_slot(fs,bytes,t,e,z,d,4,z);
+        assert(r.operand_section(id,d,j,z,43,181));
+        r.operand_saved(fs,bytes,t,id,number,d,j,z,43,181,10,z);
+        r.read_table(fs,bytes,t,j,0);
+        r.read_table(fs,bytes,t,j+1,10);
+        assert(r.edge(fs,bytes,j+2));
+        r.column_get(fs,bytes,j+2,a.vm.stack,l[0],l[10]);
+        assert(r.edge(fs,bytes,j+3));
+        assert(q[j+3].moved(fs,bytes,q[j+4],r.ready[j+3]));
+        let token = arg(q[j].heaps.last().words()[l[0].value as int]@[n+1]);
+        assert(q[j+4].active.slots[11] == token);
+        assert(r.operand_section(id,d,j+4,z,64,102)) by {
+            assert forall |i:int| j+4 <= i < z implies {
+                let p = #[trigger] q[i];
+                &&& d <= p.callers.len()
+                &&& p.callers.len() == d ==> p.active.id == id && p.active.slots.len() == 24
+                    && 64 <= p.active.vm.frame.pc < 102
+            } by {
+                if q[i].callers.len() == d {
+                    r.operand_forward(fs,bytes,t,id,number,d,lo,x.tail,j+4,i);
+                    r.operand_forward(fs,bytes,t,id,number,d,lo,x.tail,i,z);
+                }
+            }
+        }
+        r.operand_saved(fs,bytes,t,id,number,d,j+4,z,64,102,11,z);
+        r.read_table(fs,bytes,t,z-4,11);
+        r.read_table(fs,bytes,t,z-3,14);
+        r.read_table(fs,bytes,t,z-2,15);
+        r.read_table(fs,bytes,t,z-1,12);
+        assert(r.edge(fs,bytes,z));
+        assert(q[z].call(fs,q[z+1]));
+        let args = q[z].active.slots;
+        let s = q[z-4].active.vm.stack;
+        assert(q[z].active.vm.stack == s.push(token).push(args[14]).push(args[15]).push(args[12]));
+        assert(q[z+1].active.vm.frame.base == s.len());
+    }
+
     // The caller's number instruction occurs exactly once between the
     // induction step and the closing test, even when nested frames
     // happen to execute a numerically identical PC.
@@ -20604,6 +20799,7 @@ impl OperandReads {
         &&& q[self.head(v,3)].active.slots[9].value == 3
         &&& forall |n:int| 0 <= n < 3 ==> {
             let x = #[trigger] self.passes[n];
+            &&& self.loaded(r,v,n)
             &&& q[x.read].call(fs,q[x.read+1]) && q[x.read+1].active.id == number
             &&& q[x.read].active.slots[10].value == n+1
             &&& x.store == v.entry(n+2) && q[x.store].active.slots[9].value == n
@@ -20615,7 +20811,8 @@ impl OperandReads {
     #[verifier::spinoff_prover]
     proof fn operand_total(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,v:ParseVisits)
         requires r.parse_steps(fs,bytes,t),operand_loop(fs,id,called_at(fs,id,102)),
-            self.steps(r,fs,id,v),
+            self.steps(r,fs,id,v),operand_load(fs,id,60,called_at(fs,id,102)),
+            r.parse_write_inside(fs,v.load+6,v.finish,r.points[v.load+6].callers.len()),
         ensures self.complete(r,fs,id,v), forall |n:int| 0 <= n < 3 ==>
             r.points[#[trigger] v.entry(n+2)].active.slots[9].value == n,
     {
@@ -20629,6 +20826,7 @@ impl OperandReads {
         assert(self.passes.len() == 3);
         assert forall |n:int| 0 <= n < 3 implies {
             let x = #[trigger] self.passes[n];
+            &&& self.loaded(r,v,n)
             &&& q[x.read].call(fs,q[x.read+1]) && q[x.read+1].active.id == number
             &&& q[x.read].active.slots[10].value == n+1
             &&& x.store == v.entry(n+2) && q[x.store].active.slots[9].value == n
@@ -20640,6 +20838,7 @@ impl OperandReads {
             assert(self.pass(r,fs,id,v,n,d));
             self.operand_prefix(r,fs,bytes,t,id,number,v,n);
             self.operand_head(r,fs,bytes,t,id,number,v,n,d);
+            self.operand_token(r,fs,bytes,t,id,number,v,n,d);
             assert(r.edge(fs,bytes,x.read));
             assert(q[x.read].call(fs,q[x.read+1]));
             assert forall |j:int| lo <= j < x.tail && (#[trigger] q[j]).callers.len() == d
@@ -21707,6 +21906,7 @@ impl RowTrace {
     pub closed spec fn parse_write_shape(self,fs:Seq<Function>,t:u64,id:usize,
         rows:Seq<ParseVisits>,c:Seq<u64>) -> bool {
         &&& operand_loop(fs,id,called_at(fs,id,102))
+        &&& operand_load(fs,id,60,called_at(fs,id,102))
         &&& unique_reader(fs,id,called_at(fs,id,102))
         &&& 0 < rows.len() <= 4096 && c.len() == 11*rows.len()
         &&& forall |k:int| 0 <= k < rows.len() ==>

@@ -2014,6 +2014,9 @@ fn parse_row_cost(meter: &Meter<'_>, calls: &BTreeMap<usize, u64>) -> u64 {
             number,
             meter.indices["width"],
             meter.indices["accepts"],
+            meter.bytes.as_bytes(),
+            meter.indices["on_line"],
+            meter.indices["layout"],
         ),
         "invalid operand graph",
     );

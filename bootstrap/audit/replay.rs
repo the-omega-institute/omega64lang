@@ -9916,6 +9916,9 @@ mod call_regressions {
     const OPERAND_INVALID: &[u8] = b"# heading\nplus 0xG 18446744073709551616 0\nunknown";
     const OPERAND_ERROR: &str = "err operand num err line on_line drop";
     const OPERAND_WRONG_LINE: &str = "err operand num err operand on_line drop";
+    const OPERAND_WRONG_INDEX: &str = "err line num err line on_line drop";
+    const OPERAND_TABLE: &str = "rows op push rows 0 push buf >views";
+    const OPERAND_REBOUND: &str = "rows op push rows 0 push buf >fields";
     const OPERAND_EXIT: &str = "operand >k k 3 eq if break end";
     const OPERAND_EARLY_EXIT: &str = "operand >k k 2 eq if break end";
     const OPERAND_ROW_END: &str = "rows view push rows line push 0";
@@ -9959,6 +9962,11 @@ mod call_regressions {
             ("number start", change_operand_code(OPERAND_NUMBER, "token edge radix err number >raw")),
             ("row line", change_operand_code("fields rows names index line parse_row", "fields rows names index 1 parse_row")),
             ("error line", change_operand_code(OPERAND_ERROR, OPERAND_WRONG_LINE)),
+            ("error index", change_operand_code(OPERAND_ERROR, OPERAND_WRONG_INDEX)),
+            ("error prefix", change_operand_code("`invalid operand ` >err", "`ignored operand ` >err")),
+            ("line suffix", change_operand_code("msg ` on line ` cat", "msg ` on file ` cat")),
+            ("line value", change_operand_code("msg line num msg ;", "msg msg num msg ;")),
+            ("field table", change_operand_code(OPERAND_TABLE, OPERAND_REBOUND)),
             ("field index", change_operand_code("fields operand get >token", "fields 1 get >token")),
             ("operand count", change_operand_code(OPERAND_EXIT, OPERAND_EARLY_EXIT)),
             ("extra back edge", change_operand_code(OPERAND_ROW_END, OPERAND_EXTRA_LOOP)),
@@ -10037,6 +10045,19 @@ mod call_regressions {
         assert!(first.ends_with("fail: invalid operand 1 on line 2"));
         assert_eq!(bad.unwrap_err(), first.replace("on line 2", "on line 1"));
         assert_eq!((other, after.ticks), (cells, before.ticks));
+
+        let wrong_index = change_operand_code(OPERAND_ERROR, OPERAND_WRONG_INDEX);
+        let (bad, other, after, _, _) = parse_outcome(&wrong_index, OPERAND_INVALID);
+        eprintln!("wrong operand number {bad:?}");
+        assert_eq!(bad.unwrap_err(), first.replace("operand 1", "operand 2"));
+        assert_eq!((other, after.ticks), (vec![22, 0], before.ticks));
+
+        let rebound = change_operand_code(OPERAND_TABLE, OPERAND_REBOUND);
+        let (bad, other, after, _, _) = parse_outcome(&rebound, plain);
+        eprintln!("rebound fields {bad:?}");
+        assert!(bad.unwrap_err().ends_with("invalid get offset"));
+        assert_eq!(other, [22, 0]);
+        assert!(after.ticks < plain_stats.ticks);
     }
 
     #[test]
