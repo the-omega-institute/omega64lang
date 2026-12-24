@@ -435,3 +435,85 @@ pub fn check(program: &[Function], bytes: &[u8], limit: usize, rust: &[u8], node
     }
     Ok(())
 }
+#[cfg(verus_keep_ghost)]
+use crate::front_guard::{DrivePath, drive_delivered, record_prefix, record_run, vm_trace};
+use crate::procedure::{ReplayStart, StartFault};
+use crate::front_guard::{DriveFault, ReplayObserver};
+use crate::scalar_closure::Seal;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Both the byte range and the control edge use the instruction actually
+/// fetched in this frame. Neither the caller nor the host supplies a PC.
+pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, i: int) -> bool {
+    let a = path.v[i].active;
+    let pc = a.vm.frame.pc as int;
+    let code = fs[a.id as int].code@;
+    &&& a.id < fs.len() && pc < code.len()
+    &&& crate::procedure::targets(code, pc, crate::procedure::delimiters(code, pc+1))
+    &&& exists |p: Positions| #[trigger] p.located(fs, bytes, a.id, files)
+        && interval(p.at[pc], code[pc], bytes, p.emit[pc], p.at[pc+1], files)
+    &&& i+1 < path.v.len() ==> {
+        let q = path.v[i];
+        let r = path.v[i+1];
+        &&& q.vm_step(fs, bytes, r)
+        &&& q.record_answer(fs, r, &path.seg[i], &path.seg[i+1])
+        &&& match code[pc].kind {
+            Kind::If(dst) => {
+                let truth = a.vm.stack.last().value != 0;
+                &&& r.active.vm.frame.pc as int == if truth { pc+1 } else { dst as int }
+                &&& r.active.vm.stack == a.vm.stack.drop_last()
+                &&& exists |status: crate::procedure::DispatchStatus|
+                    #[trigger] a.recorded_control(fs, r.active.vm, &path.seg[i], &path.seg[i+1], status)
+                    && status.0 == Ok(crate::control::ReplayProgress::Moved)
+            },
+            _ => true,
+        }
+    }
+}
+
+pub open spec fn projected(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath) -> bool {
+    forall |i: int| 0 <= i < path.v.len() ==> #[trigger] visit(fs, bytes, files, path, i)
+}
+
+#[verifier::spinoff_prover]
+pub proof fn project(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath)
+    requires indexed(fs, bytes, files), record_run(fs, bytes, path.v, path.seg),
+    ensures projected(fs, bytes, files, path),
+{
+    let v = path.v;
+    let s = path.seg;
+    record_prefix(fs, bytes, v, s);
+    let r = vm_trace(fs, v, (v.len()-1) as nat);
+    assert forall |i: int| 0 <= i < v.len() implies #[trigger] visit(fs, bytes, files, path, i) by {
+        r.bounded_execution(fs, bytes, i as nat);
+        assert(r.points[i] == v[i]);
+        let a = v[i].active;
+        let id = a.id;
+        let pc = a.vm.frame.pc as int;
+        let code = fs[id as int].code@;
+        assert(id < fs.len() && 0 <= pc < code.len());
+        assert(crate::procedure::valid_function(fs, crate::procedure::PRIMITIVES@, id as int));
+        assert(crate::procedure::valid_row(fs, crate::procedure::PRIMITIVES@, id as int, pc));
+        assert(has_positions(fs, bytes, files, id));
+        let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files);
+        assert(interval(p.at[pc], code[pc], bytes, p.emit[pc], p.at[pc+1], files));
+        if i+1 < v.len() {
+            assert(v[i].vm_step(fs, bytes, v[i+1]));
+            assert(v[i].record_step(fs, bytes, v[i+1], &s[i], &s[i+1]));
+            assert(v[i].record_answer(fs, v[i+1], &s[i], &s[i+1]));
+        }
+    }
+}
+
+pub open spec fn audited(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
+    nodes: Seq<u8>, budget: usize, root: ReplayStart, seal: Option<Seal>) -> bool {
+    let files = Output { rust: rust.skip(split as int), nodes };
+    &&& split <= rust.len()
+    &&& root.files.view().rust == Some(rust) && root.files.view().nodes == Some(nodes)
+    &&& encoded(fs, bytes, files.rust, files.nodes) && indexed(fs, bytes, files)
+    &&& exists |path: DrivePath| #[trigger] drive_delivered(path, &root, fs, bytes, seal)
+        && path.budget == budget && projected(fs, bytes, files, path)
+}
+}
