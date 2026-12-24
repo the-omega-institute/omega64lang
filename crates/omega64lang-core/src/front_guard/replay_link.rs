@@ -5,7 +5,7 @@ use super::*;
 use alloc::boxed::Box;
 use super::plain::*;
 use crate::control::{local_status, Fault, ReplayFrame};
-use crate::procedure::{operands, recorded_dispatch, Operation, REPLAY_MODE};
+use crate::procedure::{operands, recorded_dispatch, Operation, ReplayStart, REPLAY_MODE};
 use crate::scalar_closure::{ReplaySegment, SealFault};
 use crate::scalar_closure::expansion::{self, sound, sourced, supplied, Expansion, Receipt};
 
@@ -890,6 +890,35 @@ pub struct Active {
     pub frame: ReplayFrame,
     pub slots: Vec<ReplayWord>,
     pub at: Ghost<ReplayState>,
+}
+
+/// Every run starts poised, so the premise on the run state is not empty.
+/// carried keeps it at every later position that the plain run reaches.
+pub(super) proof fn launched(fs: Seq<Function>, bytes: Seq<u8>, budget: usize, root: ReplayStart)
+    -> (r: (Machine, Plain))
+    requires root.initial(fs, bytes, budget),
+    ensures poised(fs, budget as int, r.0, r.1), ({
+        let (m, p) = r;
+        &&& m.id == root.id && m.callers.len() == 0 && m.b.slots == root.slots@
+        &&& m.b.vm == (ReplayState { frame: root.frame, stack: root.stack@, fuel: root.fuel })
+        &&& m.b.heap == root.heap && m.b.segment == root.segment && m.b.files == root.files.view()
+        &&& p.id + 1 == fs.len() && p.pc == 0 && p.x == Words::Empty && p.rest is Bottom
+        &&& p.depth == 1 && p.paid == 3 && p.used == bytes.len()
+        &&& p.h.len() == 4 && p.h[1] == cells(bytes) && p.h[2].len() == 0 && p.h[3].len() == 0
+    }),
+{
+    let vm = ReplayState { frame: root.frame, stack: root.stack@, fuel: root.fuel };
+    let m = Machine { id: root.id, callers: Seq::empty(), b: DataBoundary { vm, slots: root.slots@,
+        heap: root.heap, segment: root.segment, files: root.files.view() } };
+    let p = Plain { id: root.id, pc: 0, x: Words::Empty, l: Seq::new(64, |i: int| 0u64), rest: Frames::Bottom,
+        depth: 1, h: Seq::new(4, |i: int| root.heap.words()[i]@), used: bytes.len() as int, paid: 3 };
+    assert(crate::procedure::valid_function(fs, PRIMITIVES@, root.id as int));
+    crate::procedure::destination_arrived(fs, PRIMITIVES@, root.id as int, point(vm));
+    assert(p.h[1] =~= cells(bytes));
+    assert forall |i: int| 0 <= i < root.slots@.len() implies sourced(&root.segment, #[trigger] root.slots@[i]) by {
+        assert(root.slots@[i] == (ReplayWord { value: 0, origin: None }));
+    }
+    (m, p)
 }
 
 spec fn waits(callers: Seq<Active>) -> Seq<Waiting> {
