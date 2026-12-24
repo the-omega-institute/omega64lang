@@ -5,7 +5,7 @@ use omega64lang_core::business_bounds::{
     MACHINE_FUEL_BOUND, ordinary_front_line_visits,
 };
 use omega64lang_core::front_guard::{
-    check_clock_row, clock_helper_cost, clock_selector_cost, CLOCK_COVERED_FUEL,
+    check_clock_row, clock_selector_cost, CLOCK_COVERED_FUEL,
     CLOCK_DISPATCH_FUEL,
 };
 use std::collections::BTreeMap;
@@ -2026,35 +2026,27 @@ fn ordinary_meter_is_derived_from_compiler_instructions() {
 }
 
 fn clock_selector_spans(
-    meter: &Meter<'_>, calls: &BTreeMap<usize, u64>, call: usize,
+    meter: &Meter<'_>, calls: &BTreeMap<usize, u64>, (head, call, end): (usize, usize, usize),
 ) -> Option<(u64, u64)> {
-    let code = &meter.functions[meter.indices["sel_column_proofs"]].code;
-    let head = code.iter().position(|ins| ins.kind == Kind::Loop)?;
-    let end = code.iter().position(|ins| ins.kind == Kind::End(Some(head)))?;
+    let parent = meter.indices["sel_column_proofs"];
 
-    // Calls target earlier declarations. Recheck each positive quote
-    // using the prices already verified for those declarations.
+    // Only the actual selector spans need helper prices. The core
+    // rechecks every selected quote and its nested leaf calls.
     let fields = meter.indices["node_fields"];
-    let mut prices = Vec::with_capacity(meter.functions.len());
-    for id in 0..meter.functions.len() {
-        let price = calls.get(&id).copied().unwrap_or(0);
-        let verified = price != 0
-            && clock_helper_cost(&meter.functions, id, fields, &prices) == Some(price);
-        prices.push(if verified { price } else { 0 });
-    }
-    clock_selector_cost(code, head, call, end, &prices)
+    let prices: Vec<_> = (0..parent).map(|id| calls.get(&id).copied().unwrap_or(0)).collect();
+    clock_selector_cost(&meter.functions, parent, fields, head, call, end, &prices)
 }
 
 fn ordinary_meter(meter: &Meter<'_>) -> (u64, u64, u64) {
     let parent = meter.indices["sel_column_proofs"];
     let clock = meter.indices["clock_board"];
     let code = &meter.functions[parent].code;
-    let call = super::clock_call(&meter.functions, parent, clock).unwrap();
+    let span @ (_, call, _) = super::clock_call(&meter.functions, parent, clock).unwrap();
     let dispatch = call - 12;
     let branch = call - 9;
 
     let calls = compiler_calls(meter);
-    let (before, after) = clock_selector_spans(meter, &calls, call)
+    let (before, after) = clock_selector_spans(meter, &calls, span)
         .expect("clock selector spans must have valid per-call prices");
     let line_end = |n| meter.cost("line_end", &[n], &calls);
     let fields_of = |outer, inner| meter.cost("fields_of", &[outer, inner], &calls);
@@ -2293,15 +2285,23 @@ fn clock_row_selector_spans_reject_missing_mismatched_and_overflowing_prices() {
     let meter = Meter::new();
     let parent = meter.indices["sel_column_proofs"];
     let clock = meter.indices["clock_board"];
-    let call = super::clock_call(&meter.functions, parent, clock).unwrap();
+    let span = super::clock_call(&meter.functions, parent, clock).unwrap();
     let mut calls = compiler_calls(&meter);
     let fields = meter.indices["node_fields"];
     let quoted = calls.remove(&fields).unwrap();
-    assert_eq!(clock_selector_spans(&meter, &calls, call), None);
+    assert_eq!(clock_selector_spans(&meter, &calls, span), None);
     calls.insert(fields, quoted + 1);
-    assert_eq!(clock_selector_spans(&meter, &calls, call), None);
+    assert_eq!(clock_selector_spans(&meter, &calls, span), None);
     calls.insert(fields, u64::MAX);
-    assert_eq!(clock_selector_spans(&meter, &calls, call), None);
+    assert_eq!(clock_selector_spans(&meter, &calls, span), None);
+    calls.insert(fields, quoted);
+    let leaf = meter.indices["append_word"];
+    let original = calls.remove(&leaf).unwrap();
+    assert_eq!(clock_selector_spans(&meter, &calls, span), None);
+    calls.insert(leaf, original+1);
+    assert_eq!(clock_selector_spans(&meter, &calls, span), None);
+    calls.insert(leaf, original);
+    assert_eq!(clock_selector_spans(&meter, &calls, span), Some((551,415)));
 }
 
 #[test]

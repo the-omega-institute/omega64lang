@@ -7538,6 +7538,147 @@ mod call_regressions {
         }
     }
 
+    fn clock_entry_variants() -> [(&'static str, String); 7] {
+        let change = |from, to| {
+            assert_eq!(COMPILER.matches(from).count(), 1, "{from}");
+            COMPILER.replacen(from, to, 1)
+        };
+        let writer = change("nodes r append_word drop", "nodes r clock_other_append drop")
+            .replacen("fn clock_board ",
+                "fn clock_other_append b n | : b 33 push b n num 0 ;\nfn clock_board ", 1);
+        [
+            ("saturation count", change("count 28 lt if", "count 1 lt if")),
+            ("node field limit", change("k 9 eq if break end", "k 10 eq if break end")),
+            ("trial arguments", change("x y count clock_trials", "y y count clock_trials")),
+            ("remainder writer target", writer),
+            ("trial result", change("sel 65280 meet\n;\nfn clock_board",
+                "sel 0 meet\n;\nfn clock_board")),
+            ("trial subtraction offset", change("sel n b d 8 div_used >sel",
+                "sel n b d 7 div_used >sel")),
+            ("unpriced selector call", change("nodes nl drop\n    witness close cat",
+                "nodes 0 line_end drop nodes nl drop\n    witness close cat")),
+        ]
+    }
+
+    #[test]
+    fn clock_entry_rejects_control_valid_clock_changes() {
+        for (name, text) in clock_entry_variants() {
+            let fs = source::parse(text.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            let expected = match name {
+                "node field limit" | "unpriced selector call" =>
+                    "compiler source: unpriced tick selector or invalid field loop",
+                _ => "compiler source: invalid clock board or trial graph",
+            };
+            assert_eq!(crate::check_compiler_entry(text.as_bytes()).unwrap_err(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn clock_entry_follows_both_scan_targets_and_their_helpers() {
+        for (from,to) in [
+            ("position 1 plus >position", "position 0 plus >position"),
+            ("sel 65280 eq if sel return end\n    a b rem", "sel 0 eq if sel return end\n    a b rem"),
+            ("prefix if sel 17920 or >sel end", "prefix if sel 17921 or >sel end"),
+            ("sel 32512 eq if sel a b clock_last", "sel 32513 eq if sel a b clock_last"),
+            ("kept common xor if sel 4096 or", "kept common xor if sel 8192 or"),
+            ("1 count lt if sel 66 or", "1 count lt if sel 65 or"),
+            ("goal sums 112 get cat\n  sound sel pairs div_board",
+             "goal sums 111 get cat\n  sound sel pairs div_board"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(), 1, "{from}");
+            let text = COMPILER.replacen(from,to,1);
+            let fs = source::parse(text.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
+            assert_eq!(crate::check_compiler_entry(text.as_bytes()).unwrap_err(),
+                "compiler source: invalid clock board or trial graph", "{to}");
+        }
+    }
+
+    #[test]
+    fn clock_entry_keeps_controls_and_the_first_error() {
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+        let spaced = COMPILER.replacen("count 28 lt if", "count  \t28\n  lt if", 1);
+        assert_ne!(spaced, COMPILER);
+        crate::check_compiler_entry(spaced.as_bytes()).unwrap();
+        let ordinary = COMPILER.replacen("op 1 eq if 9241421688590303745 >y end",
+            "0 drop op 1 eq if 9241421688590303745 >y end", 1);
+        assert_ne!(ordinary, COMPILER);
+        let fs = source::parse(ordinary.as_bytes()).unwrap();
+        omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+        crate::check_compiler_entry(ordinary.as_bytes()).unwrap();
+        let wrong = COMPILER.replacen("x y witness sound sums pairs out nodes clock_board",
+            "y y witness sound sums pairs out nodes clock_board", 1);
+        let first = "compiler source: clock_board must use the checked tick dispatch and resolved row fields";
+        assert_eq!(crate::check_compiler_entry(wrong.as_bytes()).unwrap_err(), first);
+        let both = wrong.replacen("count 28 lt if", "count 1 lt if", 1);
+        assert_eq!(crate::check_compiler_entry(both.as_bytes()).unwrap_err(), first);
+        let malformed = both.replacen("count 1 lt if", "count 1 unknown_clock_word if", 1);
+        let parser_error = source::parse(malformed.as_bytes()).err().unwrap();
+        assert!(parser_error.ends_with("unknown word \"unknown_clock_word\""));
+        assert_eq!(crate::check_compiler_entry(malformed.as_bytes()).unwrap_err(), parser_error);
+    }
+
+    #[test]
+    fn clock_entry_vm_observes_rows_boards_and_ticks() {
+        let src = "tick 10 5 0\n";
+        let run = |text: &str| {
+            let fs = source::parse(text.as_bytes()).unwrap();
+            let parent = fs.iter().position(|f| text[f.pos..].starts_with("fn sel_column_proofs ")).unwrap();
+            let (mut vm, mut stack) = column_input(&fs, text, src);
+            let [rows, spec, proof, nodes] = [stack[0], stack[1], stack[2], stack[3]];
+            let before = vm.stats.ticks;
+            vm.call(fs.len() - 1, parent, ROOT_FRAME, &mut stack, |e| e).unwrap();
+            assert_eq!(stack, [literal(0)]);
+            let output = |handle: Word| String::from_utf8(vm.bytes(handle.value).unwrap()).unwrap();
+            let (witness, sound) = clock_row_boards(&output(spec), &output(proof), "row0op14ref0x10y5z0");
+            let rows = vm.heap.buffers()[rows.value as usize].clone();
+            assert!(bound_parse(src.as_bytes(), &rows));
+            (rows, witness, sound, output(nodes), vm.stats.ticks - before)
+        };
+        let (rows, witness, sound, nodes, ticks) = run(COMPILER);
+        assert_eq!(nodes, "0 1 tick word64 0 10 5 0 10 5 0 1 0\n");
+        eprintln!("baseline: selector ticks {ticks}, nodes {nodes:?}");
+        for (name, text) in clock_entry_variants() {
+            let (actual_rows, actual_witness, actual_sound, actual_nodes, actual_ticks) = run(&text);
+            assert_eq!((&actual_rows, &actual_witness), (&rows, &witness), "{name}");
+            let first_sound_byte = actual_sound.bytes().zip(sound.bytes()).position(|(a, b)| a != b);
+            eprintln!("{name}: selector ticks {actual_ticks}, delta {}, nodes {actual_nodes:?}, first sound difference {first_sound_byte:?}",
+                actual_ticks as i64 - ticks as i64);
+            match name {
+                "saturation count" => {
+                    assert_eq!(actual_nodes, nodes);
+                    assert_ne!(actual_sound, sound);
+                    assert!(actual_ticks < ticks);
+                }
+                "node field limit" => {
+                    assert_eq!(actual_nodes, "0 1 tick word64 0 10 5 0 10 5 0 1 0 0\n");
+                    assert_eq!(actual_sound, sound);
+                    assert_eq!(actual_ticks, ticks + 42);
+                }
+                "remainder writer target" => {
+                    assert_eq!(actual_nodes, "0 1 tick word64 0 10 5 0 10 5 0 1!0\n");
+                    assert_eq!((&actual_sound, actual_ticks), (&sound, ticks));
+                }
+                "trial arguments" | "trial subtraction offset" => {
+                    // The final board can hide bad work in an earlier scan.
+                    assert_eq!((&actual_nodes, &actual_sound), (&nodes, &sound));
+                    assert!(actual_ticks < ticks, "{name}");
+                }
+                "trial result" => {
+                    assert_eq!(actual_nodes, nodes);
+                    assert_ne!(actual_sound, sound, "{name}");
+                }
+                "unpriced selector call" => {
+                    assert_eq!((&actual_nodes, &actual_sound), (&nodes, &sound));
+                    assert!(actual_ticks > ticks);
+                }
+                _ => unreachable!("{name}"),
+            }
+        }
+    }
+
     #[test]
     fn clock_row_reaches_the_saved_nodes_through_render() {
         let src = b"tick 10 5 0\ntick 9 9 0\n";

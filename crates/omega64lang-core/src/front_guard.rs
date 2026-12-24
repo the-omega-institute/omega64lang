@@ -18967,7 +18967,7 @@ fn selector_leaves(fs:&[Function],c:&[crate::procedure::Instruction],fees:&[u64]
             if cost != fees[id] { return false; }
             #[cfg(verus_keep_ghost)]
             proof! {
-                assert(empty@ =~= Seq::<u64>::empty());
+                assert(ext_equal(empty@,Seq::<u64>::empty()));
                 assert(code@.last().kind == Kind::Finish);
                 assert(cost == f.args+selector_sum(code@,Seq::empty(),0,code.len()-1));
                 assert(straight_rate(fs@,id,Seq::empty(),fees@[id as int]));
@@ -19037,14 +19037,76 @@ pub fn clock_helper_cost(fs:&[Function],id:usize,fields:usize,fees:&[u64]) -> Op
     Some(price as u64)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+// A table entry is usable at a site only when the actual helper and
+// each nested leaf agree with it. Unrelated declarations may be unpriced.
+spec fn priced_helper(fs:Seq<Function>,fees:Seq<u64>,fields:usize,k:Kind) -> bool {
+    match k {
+        Kind::Call(id) => {
+            &&& id < fees.len() && fees[id as int] > 0
+            &&& if id == fields {field_plan(fs,id,fees,fees[id as int])}
+                else {straight_rate(fs,id,fees,fees[id as int])}
+            &&& forall |i:int| 0 <= i < fs[id as int].code@.len() ==>
+                match (#[trigger] fs[id as int].code@[i]).kind {
+                    Kind::Call(child) => child < fees.len() && fees[child as int] > 0
+                        && straight_rate(fs,child,Seq::empty(),fees[child as int]),
+                    _ => true,
+                }
+        },
+        _ => true,
+    }
+}
+
+pub closed spec fn selector_prices(fs:Seq<Function>,parent:usize,fields:usize,
+    head:int,call:int,end:int,fees:Seq<u64>,before:u64,after:u64) -> bool {
+    let c = fs[parent as int].code@;
+    &&& parent < fs.len() && selector_rates(c,head,call,end,fees,before,after)
+    &&& forall |p:int| head+8 <= p < call-12 ==>
+        priced_helper(fs,fees,fields,(#[trigger] c[p]).kind)
+    &&& match c[call+2].kind {
+        Kind::Else(dst) => forall |p:int| dst <= p < end ==>
+            priced_helper(fs,fees,fields,(#[trigger] c[p]).kind),
+        _ => false,
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires start <= end <= c.len(),
+    ensures ok ==> forall |p:int| start <= p < end ==>
+        priced_helper(fs@,fees@,fields,(#[trigger] c@[p]).kind),
+))]
+fn check_selector_calls(fs:&[Function],c:&[crate::procedure::Instruction],fields:usize,
+    fees:&[u64],start:usize,end:usize) -> bool {
+    let mut i = start;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant start <= i <= end <= c.len(), forall |p:int| start <= p < i ==>
+            priced_helper(fs@,fees@,fields,(#[trigger] c@[p]).kind),
+        decreases end-i,
+    ))]
+    while i < end {
+        let k = c[i].kind;
+        if let Kind::Call(id) = k {
+            if id >= fees.len() || fees[id] == 0 { return false; }
+            let Some(price) = clock_helper_cost(fs,id,fields,fees) else { return false; };
+            if fees[id] != price { return false; }
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Successful tick visit from the loop head to Get(op), then from
 /// clock_board's return to the next head. The final exit is separate.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out.is_some() ==> selector_rates(c@,head as int,call as int,end as int,
+    ensures out.is_some() ==> selector_prices(fs@,parent,fields,head as int,call as int,end as int,
         fees@,out.unwrap().0,out.unwrap().1),
 ))]
-pub fn clock_selector_cost(c:&[crate::procedure::Instruction],head:usize,call:usize,end:usize,
+pub fn clock_selector_cost(fs:&[Function],parent:usize,fields:usize,head:usize,call:usize,end:usize,
     fees:&[u64]) -> Option<(u64,u64)> {
+    if parent >= fs.len() { return None; }
+    let c = &fs[parent].code;
     if end >= c.len() || call >= end || end-call <= 3 || call < 12
         || !check_length_loop(c,head,5,0,end+1) || head+8 > call-12
         || !matches!(c[call+1].kind,Kind::Op(22)) { return None; }
@@ -19055,7 +19117,42 @@ pub fn clock_selector_cost(c:&[crate::procedure::Instruction],head:usize,call:us
     if dst <= call+3 || dst > end { return None; }
     let Some(before) = selector_span(c,fees,head+8,call-12,11) else { return None; };
     let Some(after) = selector_span(c,fees,dst,end,2) else { return None; };
+    if !check_selector_calls(fs,c,fields,fees,head+8,call-12)
+        || !check_selector_calls(fs,c,fields,fees,dst,end) { return None; }
     Some((before,after))
+}
+
+/// The seed preflight has no independent meter quotes. Derive candidates
+/// in declaration order, then check the selected calls against the final
+/// table using the same decision as the ordinary meter.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> exists |fees:Seq<u64>,before:u64,after:u64|
+        #[trigger] selector_prices(fs@,parent,fields,head as int,call as int,end as int,fees,before,after),
+))]
+pub fn check_selector_prices(fs:&[Function],parent:usize,fields:usize,head:usize,call:usize,end:usize) -> bool {
+    if parent >= fs.len() || fields >= parent { return false; }
+    let mut fees = Vec::new();
+    let mut id = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant id <= parent < fs.len(), fees.len() == id,
+        decreases parent-id,
+    ))]
+    while id < parent {
+        let price = match clock_helper_cost(fs,id,fields,&fees) {
+            Some(p) => p,
+            None => 0,
+        };
+        fees.push(price);
+        id += 1;
+    }
+    let Some((before,after)) = clock_selector_cost(fs,parent,fields,head,call,end,&fees)
+        else { return false; };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(selector_prices(fs@,parent,fields,head as int,call as int,end as int,fees@,before,after));
+    }
+    let _ = (before,after);
+    true
 }
 
 /// Only the length check may leave the outer loop. Nested column
@@ -19204,7 +19301,7 @@ impl RowTrace {
         if let Kind::Call(id) = k {
             let exit = self.points[j-1];
             assert(exit.callers.last() == a.active);
-            assert(exit.callers.drop_last() =~= a.callers);
+            assert(ext_equal(exit.callers.drop_last(),a.callers));
             assert(b.active.vm.fuel == exit.active.vm.fuel);
         } else {
             assert(crate::procedure::data_cost(k,PRIMITIVES@).is_some());
@@ -19616,7 +19713,7 @@ impl SelectorVisit {
         let p = self.tail.points;
         let y = self.back;
         assert(finish.callers.last() == a.active);
-        assert(finish.callers.drop_last() =~= a.callers);
+        assert(ext_equal(finish.callers.drop_last(),a.callers));
         assert(p[1].active.vm.fuel == finish.active.vm.fuel && p[1].active.vm.frame.pc == c+1);
         self.tail.selector_paid(fs,bytes,self.fees,1,2);
         self.tail.selector_advance(fs,bytes,self.fees,1,2);
@@ -36250,6 +36347,49 @@ pub fn check_clock_select(fs:&[Function],id:usize,trial:usize,guard:usize,neg:us
 
 #[cfg(verus_keep_ghost)]
 verus! {
+spec fn trial_graph(fs:Seq<Function>,id:usize,neg:usize,used:usize,slots:usize,hard:usize) -> bool {
+    &&& trial_start_code(fs,id,neg) && final_scan_code(fs,id,neg,used)
+    &&& proper_scan_code(fs,id,neg) && trial_dispatch_code(fs,id,slots,hard)
+    &&& slots_run_code(fs,slots,neg) && slots_ones_code(fs,slots,neg,used)
+}
+
+// The source checker resolves declarations by name. The proof consumes
+// the actual targets of the three calls in the two loops.
+#[verifier::opaque]
+pub closed spec fn clock_graph(fs:Seq<Function>,clock:usize,neg:usize,word:usize,trial:usize,
+    guard:usize,inc:usize,reader:usize,board:usize) -> bool {
+    &&& euclid_code(fs,clock,neg,word)
+    &&& select_clock_code(fs,clock,trial,guard,neg)
+    &&& clock_increment_code(fs,clock,inc) && clock_sum_code(fs,clock,reader,board)
+    &&& trial_graph(fs,trial,neg,called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156))
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> clock_graph(fs@,clock,neg,word,trial,guard,inc,reader,board),
+))]
+pub fn check_clock_graph(fs:&[Function],clock:usize,neg:usize,word:usize,trial:usize,
+    guard:usize,inc:usize,reader:usize,board:usize,used:usize,slots:usize,hard:usize) -> bool {
+    if !check_clock_prefix(fs,clock,neg,word) || !check_clock_select(fs,clock,trial,guard,neg)
+        || !check_clock_increment(fs,clock,inc) || !check_clock_sum(fs,clock,reader,board)
+        || !check_trial_start(fs,trial,neg) || !check_final_scan(fs,trial,neg,used)
+        || !check_proper_scan(fs,trial,neg) || !check_trial_dispatch(fs,trial,slots,hard)
+        || !check_slots_run(fs,slots,neg) || !check_slots_ones(fs,slots,neg,used) {
+        return false;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(clock_graph);
+        assert(fs@[trial as int].code@[75].kind == Kind::Call(used));
+        assert(fs@[trial as int].code@[146].kind == Kind::Call(slots));
+        assert(fs@[trial as int].code@[156].kind == Kind::Call(hard));
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 impl SumPart {
     proof fn select_op(self,fs:Seq<Function>,id:usize,trial:usize,guard:usize,neg:usize,p:int)
         requires select_clock_code(fs,id,trial,guard,neg),47 <= p < 93,
@@ -36898,6 +37038,32 @@ proof fn trial_key(x:u64,y:u64,mask:u64,count:u64,slot:u64)
 }
 
 impl ClockSelect {
+    // The execution supplies only the visited parts of the two loops.
+    // Certificate existence is supplied separately by the preset checks.
+    #[verifier::opaque]
+    pub closed spec fn child_visits(self,fs:Seq<Function>,trial:usize,neg:usize) -> bool {
+        exists |p:TrialStart,t:FinalScan,s:ProperScan| #[trigger] t.trial_visits(fs,trial,neg,
+            called_at(fs,trial,75),called_at(fs,trial,146),called_at(fs,trial,156),p,self,s)
+    }
+
+    proof fn record_visits(self,fs:Seq<Function>,trial:usize,neg:usize)
+        requires trial_graph(fs,trial,neg,called_at(fs,trial,75),called_at(fs,trial,146),
+                called_at(fs,trial,156)), self.child_visits(fs,trial,neg),
+            19 <= self.start().active.slots[11].value < 28 ==> low_checked(),
+            22 <= self.start().active.slots[11].value < 28 ==> top_checked(),
+        ensures self.recorded(fs,trial,neg),
+    {
+        reveal(ClockSelect::child_visits);
+        reveal(ClockSelect::recorded);
+        reveal(FinalScan::trial_path);
+        let used = called_at(fs,trial,75);
+        let slots = called_at(fs,trial,146);
+        let hard = called_at(fs,trial,156);
+        let (p,t,s) = choose |p:TrialStart,t:FinalScan,s:ProperScan|
+            #[trigger] t.trial_visits(fs,trial,neg,used,slots,hard,p,self,s);
+        assert(t.trial_path(fs,trial,neg,used,slots,hard,p,self,s));
+    }
+
     // At 28 divisions the VM uses the saturated mask directly. Before
     // that, bind the child trace to the functions actually called by
     // clock_trials. Require each preset table only where used.
@@ -37127,12 +37293,13 @@ impl ColumnCall {
             path.points[0] == tail.exit(), tail.exit().heaps.len() > 0,
             path.table_path(fs,bytes,self.next.active.slots[25].value),
             p.start.at.len() > 12, path.points.last().call(fs,p.start.at[0]),
-            euclid_code(fs,clock,neg,word), p.steps(fs,clock,neg,word),
-            select_clock_code(fs,clock,trial,guard,neg), q.steps(fs,clock,trial,guard,neg),
+            clock_graph(fs,clock,neg,word,trial,guard,inc,reader,board),
+            p.steps(fs,clock,neg,word), q.steps(fs,clock,trial,guard,neg),
             p.next == q.start(), q.end() == w.before_increment(),
-            clock_increment_code(fs,clock,inc), w.increment_steps(fs,clock,inc,d),
-            clock_sum_code(fs,clock,reader,board), w.steps(fs,clock,reader,board),
-            obs[i].out < 28 ==> q.recorded(fs,trial,neg),
+            w.increment_steps(fs,clock,inc,d), w.steps(fs,clock,reader,board),
+            obs[i].out < 28 ==> q.child_visits(fs,trial,neg),
+            19 <= q.start().active.slots[11].value < 28 ==> low_checked(),
+            22 <= q.start().active.slots[11].value < 28 ==> top_checked(),
         ensures ({
             let g = obs[i];
             let m = g.out;
@@ -37208,6 +37375,8 @@ impl ColumnCall {
             assert(crate::business_graph::closed_row(nodes,obs,i));
             crate::business_graph::checked_domain(g,nodes[i].refs);
         }
+        reveal(clock_graph);
+        if g.out < 28 { q.record_visits(fs,trial,neg); }
         assert(fs[clock as int].args == 8 && fs[clock as int].slots == 15) by { reveal(euclid_code); }
         self.clock_input(fs,parent,id,bytes,run,extra,tail,path,clock,p.start.at[0],parsed,k,pos,
             g.x,g.y,g.out);
@@ -39894,14 +40063,18 @@ impl FinalScan {
     #[verifier::opaque]
     pub closed spec fn trial_path(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
         slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan) -> bool {
+        &&& trial_graph(fs,id,neg,used,slots,hard)
+        &&& self.trial_visits(fs,id,neg,used,slots,hard,prefix,select,scan)
+    }
+
+    pub closed spec fn trial_visits(self,fs:Seq<Function>,id:usize,neg:usize,used:usize,
+        slots:usize,hard:usize,prefix:TrialStart,select:ClockSelect,scan:ProperScan) -> bool {
         &&& select.entered == prefix.start()
-        &&& trial_start_code(fs,id,neg) && prefix.steps(fs,id,neg)
-        &&& final_scan_code(fs,id,neg,used) && self.steps(fs,id,neg,used) && self.start() == prefix.end()
-        &&& proper_scan_code(fs,id,neg) && trial_dispatch_code(fs,id,slots,hard)
+        &&& prefix.steps(fs,id,neg)
+        &&& self.steps(fs,id,neg,used) && self.start() == prefix.end()
         &&& if self.returns {self.exit == select.exit} else {
             scan.steps(fs,id,neg,slots,hard) && scan.start() == self.exit && scan.exit == select.exit
         }
-        &&& slots_run_code(fs,slots,neg) && slots_ones_code(fs,slots,neg,used)
         &&& !self.returns ==> forall |j:int| 0 <= j < scan.rounds.len() ==> {
             let r = #[trigger] scan.rounds[j];
             let count = select.start().active.slots[11].value;

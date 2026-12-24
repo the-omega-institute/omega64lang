@@ -125,8 +125,9 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-// verus-boundary 61f1f9c6acaed84278300d0bf8735510fa2697f8b286c42af71b519790b03e44 在已解析函数图上定位唯一调用、外层循环与读行位置，交给经验证的分派检查器并报告源码错误。
-fn clock_call(program:&[source::Function],parent:usize,clock:usize) -> Result<usize, &'static str> {
+// verus-boundary af5f47b202981f5cdf7db215d57ab4fa9c07180dd385c35447d75d1590715016 在已解析函数图上定位唯一调用、外层循环与读行位置，交给分派检查器，返回已检查的循环头、调用点和回边或源码错误。
+fn clock_call(program:&[source::Function],parent:usize,clock:usize)
+    -> Result<(usize,usize,usize), &'static str> {
     use omega64lang_core::{control::Local,front_guard::check_clock_dispatch};
     use source::Kind;
     let unique = "expected one clock_board call in sel_column_proofs";
@@ -144,14 +145,16 @@ fn clock_call(program:&[source::Function],parent:usize,clock:usize) -> Result<us
     let read = c.iter().position(|ins| ins.kind == Kind::Local(Local::Set(7)))
         .and_then(|store| store.checked_sub(3)).ok_or(invalid)?;
     if !check_clock_dispatch(program,parent,clock,head,end,read,call) { return Err(invalid); }
-    Ok(call)
+    Ok((head,call,end))
 }
 
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary 7b8e3e4c116987885b7eedb1e7166dbb9309cd5d96eafcc01e3d498d44444b88 从同一份源码解析函数名和列证明调用位置，交给分段发布、行参数与 tick 分派检查器，返回首项协议错误。
+// verus-boundary 9814b7d8ffcff5ef6e57df85ae0d6ae78a131c502c3ea478dff1e45ee4e9d2b5 从同一份源码解析函数名与调用位置，交给分段发布、行参数、tick 分派、选择器计价和试减图检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
-    use omega64lang_core::front_guard::{check_ordered_publication, check_render_rows};
+    use omega64lang_core::front_guard::{
+        check_clock_graph, check_ordered_publication, check_render_rows, check_selector_prices,
+    };
     let program = source::parse(input)?;
     let names = program.iter()
         .map(|function| source::function_name(input, function))
@@ -172,7 +175,17 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     if sites.next().is_some() || !check_render_rows(&program, id("parse")?, render, parent, pc) {
         return Err("compiler source: invalid parse or column proof arguments".into());
     }
-    clock_call(&program,parent,id("clock_board")?).map_err(|e| format!("compiler source: {e}"))?;
+    let clock = id("clock_board")?;
+    let (head,call,end) = clock_call(&program,parent,clock)
+        .map_err(|e| format!("compiler source: {e}"))?;
+    if !check_selector_prices(&program,parent,id("node_fields")?,head,call,end) {
+        return Err("compiler source: unpriced tick selector or invalid field loop".into());
+    }
+    if !check_clock_graph(&program,clock,id("not")?,id("append_word")?,id("clock_trials")?,
+        id("guard_set")?,id("increments")?,id("sum_digits")?,id("div_board")?,
+        id("div_used")?,id("clock_slots")?,id("clock_hard")?) {
+        return Err("compiler source: invalid clock board or trial graph".into());
+    }
     Ok(())
 }
 
