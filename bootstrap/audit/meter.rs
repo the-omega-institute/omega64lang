@@ -2187,6 +2187,13 @@ fn ordinary_meter(meter: &Meter<'_>) -> (u64, u64, u64) {
     let per_byte = line_scan + fields_outer + fields_inner + number_digit;
     let per_line = line_end(0) + line_scan + fields_of(0, 0) + fields_outer + parse_line;
     let operand_row = parse_row_cost(meter, &calls);
+    let measured = omega64lang_core::front_guard::RowCharges {
+        field: fields_inner, number: number_end, parse: operand_row, render: render_row,
+    };
+    let id = |name: &str| meter.indices[name];
+    assert_eq!(omega64lang_core::front_guard::outside_row_charges(
+        &meter.functions,id("fields_of"),id("number"),id("parse_row"),id("layout"),id("render"),
+    ), Some(measured));
     let row_outside_boards = 4 * fields_inner + 3 * number_end + operand_row + render_row;
     println!("outside {row_outside_boards} = 4*{fields_inner} + 3*{number_end} + {operand_row} + {render_row}");
     let per_row = row_outside_boards + board_row;
@@ -2347,7 +2354,7 @@ fn clock_row_rejects_a_field_helper_calling_a_non_leaf() {
 }
 
 #[test]
-fn clock_row_charges_the_price_change_in_a_nested_leaf() {
+fn outside_row_charges_the_price_change_in_a_nested_leaf() {
     let header = "fn sel_tag dest prefix row field index | :";
     let changed = clock_row_with_changed_helper(header, &format!("{header} 0 drop"));
     assert_eq!(ordinary_meter(&Meter::parse(&changed)), (551, 418, 5155));
@@ -2373,7 +2380,10 @@ fn clock_entry_checks_the_two_priced_spans_before_the_seed() {
         let span = super::clock_call(&meter.functions, parent, clock).unwrap();
         assert_eq!(clock_selector_spans(&meter, &compiler_calls(&meter), span), Some((551, tail)));
     }
-    assert_eq!(super::check_compiler_entry(exact.as_bytes()), Ok(()));
+    // The two spans alone fit exactly. The shared parsing and rendering
+    // charge still makes this a full-row rejection.
+    assert_eq!(super::check_compiler_entry(exact.as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
     assert_eq!(super::check_compiler_entry(over.as_bytes()).unwrap_err(),
         "compiler source: tick selector exceeds row budget");
     assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()), Ok(()));
@@ -2381,6 +2391,15 @@ fn clock_entry_checks_the_two_priced_spans_before_the_seed() {
 
 #[test]
 fn clock_row_includes_outside_work_without_wrapping() {
+    use omega64lang_core::front_guard::RowCharges;
+    let entry = RowCharges { field: 86, number: 36, parse: 3328, render: 406 };
+    assert_eq!(entry.checked_rest(551,415),Some(5152));
+    for charges in [
+        RowCharges { field:u64::MAX, ..entry }, RowCharges { number:u64::MAX, ..entry },
+        RowCharges { parse:u64::MAX, ..entry }, RowCharges { render:u64::MAX, ..entry },
+    ] {
+        assert_eq!(charges.checked_rest(551,415),None);
+    }
     assert_eq!(clock_row_rest(551, 415, 4186), Some(5152));
     assert_eq!(clock_row_rest(551, 415 + 140, 4186), Some(5292));
     assert_eq!(clock_row_rest(551, 415 + 141, 0), Some(1107));
@@ -2447,14 +2466,40 @@ fn clock_row_accepts_the_exact_row_limit_with_added_work() {
     // A literal and drop cost 3. Reading and restoring x costs 2.
     let changed = clock_row_with_added_work(&format!("{}x >x ", "0 drop ".repeat(46)));
     assert_eq!(ordinary_meter(&Meter::parse(&changed)), (551, 415 + 140, 5152 + 140));
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()), Ok(()));
+}
+
+#[test]
+fn clock_entry_rejects_one_tick_over_with_parsing_and_rendering() {
+    let changed = clock_row_with_added_work(&"0 drop ".repeat(47));
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()), Ok(()));
+}
+
+#[test]
+fn clock_entry_prices_layout_work_and_checks_its_counter() {
+    let point = "views 0 get >x views 1 get >y";
+    let add = |work: &str| COMPILER.replacen(point,&format!("{work}{point}"),1);
+    let exact = add(&format!("{}x >x ", "0 drop ".repeat(46)));
+    assert_eq!(ordinary_meter(&Meter::parse(&exact)),(551,415,5292));
+    assert_eq!(super::check_compiler_entry(exact.as_bytes()),Ok(()));
+    let over = add(&"0 drop ".repeat(47));
+    assert_eq!(super::check_compiler_entry(over.as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+    let counter = "k 1 plus 3 rem >k";
+    for change in ["k 1 plus 4 rem >k", "k 1 plus 3 rem >k 2 >k"] {
+        let bad = COMPILER.replacen(counter,change,1);
+        assert_eq!(super::check_compiler_entry(bad.as_bytes()).unwrap_err(),
+            "compiler source: unpriced tick row parsing or rendering");
+    }
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()),Ok(()));
 }
 
 #[test]
 #[should_panic(expected = "checked clock row exceeds FUEL_PER_ROW")]
 fn clock_row_rejects_one_tick_over_the_row_limit_with_added_work() {
     let changed = clock_row_with_added_work(&"0 drop ".repeat(47));
-    // Preflight has no outside quote. Only the full meter can reject this row.
-    assert_eq!(super::check_compiler_entry(changed.as_bytes()), Ok(()));
     ordinary_meter(&Meter::parse(&changed));
 }
 

@@ -163,11 +163,11 @@ fn clock_call(program:&[source::Function],parent:usize,clock:usize)
 
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary efef56bcecfb854c0167ffeee347c287fafeccb0753e3802439eb54424cbcd65 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价与行预算、试减图、操作数读取与诊断检查器，返回首项协议错误。
+// verus-boundary 20c1d9e289293b08846d6e2998a2284f488d52108e6232aa80a0a6bcb031ecbe 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价、试减图、操作数读取及整行预算检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     use omega64lang_core::front_guard::{
         check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows, check_render_runtime,
-        check_selector_prices, SelectorPriceFault,
+        check_selector_prices, outside_row_charges, SelectorPriceFault,
     };
     let program = source::parse(input)?;
     let names = program.iter()
@@ -196,21 +196,24 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     let clock = id("clock_board")?;
     let (head,call,end) = clock_call(&program,parent,clock)
         .map_err(|e| format!("compiler source: {e}"))?;
-    if let Err(fault) = check_selector_prices(&program,parent,id("node_fields")?,head,call,end) {
-        return Err(match fault {
+    let (before,after) = check_selector_prices(&program,parent,id("node_fields")?,head,call,end)
+        .map_err(|fault| match fault {
             SelectorPriceFault::Unpriced => "compiler source: unpriced tick selector or invalid field loop",
             SelectorPriceFault::OverBudget => "compiler source: tick selector exceeds row budget",
-        }.into());
-    }
+        })?;
     if !check_clock_graph(&program,clock,id("not")?,id("append_word")?,id("clock_trials")?,
         id("guard_set")?,id("increments")?,id("sum_digits")?,id("div_board")?,
         id("div_used")?,id("clock_slots")?,id("clock_hard")?) {
         return Err("compiler source: invalid clock board or trial graph".into());
     }
-    if !check_operand_graph(&program,parse,id("line_end")?,id("fields_of")?,id("parse_row")?,
-        id("not")?,id("number")?,id("width")?,id("accepts")?,input,id("on_line")?,id("layout")?) {
+    let (fields,row,number,layout) = (id("fields_of")?,id("parse_row")?,id("number")?,id("layout")?);
+    if !check_operand_graph(&program,parse,id("line_end")?,fields,row,
+        id("not")?,number,id("width")?,id("accepts")?,input,id("on_line")?,layout) {
         return Err("compiler source: invalid operand scan or row arguments".into());
     }
+    let charges = outside_row_charges(&program,fields,number,row,layout,render)
+        .ok_or("compiler source: unpriced tick row parsing or rendering")?;
+    charges.checked_rest(before,after).ok_or("compiler source: tick row exceeds row budget")?;
     Ok(())
 }
 

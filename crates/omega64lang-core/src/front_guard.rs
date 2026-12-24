@@ -22402,6 +22402,401 @@ pub fn clock_selector_cost(fs:&[Function],parent:usize,fields:usize,head:usize,c
     Some((before,after))
 }
 
+// The preflight and the independent meter charge the same four items.
+// Body prices exclude the source-byte and physical-line allowances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowCharges {
+    pub field: u64,
+    pub number: u64,
+    pub parse: u64,
+    pub render: u64,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl RowCharges {
+    pub open spec fn total(self) -> int {
+        4 * self.field + 3 * self.number + self.parse + self.render
+    }
+
+    pub open spec fn fits(self, before:u64, after:u64) -> bool {
+        self.total() <= u64::MAX && selector_fits(before,after,self.total() as u64)
+    }
+}
+
+// Work back from each real exit. Index zero is the continuation at hi.
+// A paid branch can follow either successor, a return discards the
+// remaining suffix, and only parse_row PC 102 defers its number call.
+spec fn row_step(k:Kind, pc:int, hi:int, fees:Seq<u64>, rev:Seq<u64>,
+    leave:Option<u64>, number:Option<usize>) -> int {
+    let next = rev[hi-pc-1] as int;
+    match k {
+        Kind::Return | Kind::Finish => 0,
+        Kind::If(dst) => 1 + if next > rev[hi-dst] { next } else { rev[hi-dst] as int },
+        Kind::Else(dst) => rev[hi-dst] as int,
+        Kind::Break(_) => if leave.is_some() { leave.unwrap() as int } else { next },
+        Kind::Loop => 1 + next,
+        Kind::End(None) => next,
+        Kind::Call(id) if pc == 102 && number == Some(id) => next,
+        _ => if selector_tick(k,fees) < 0 { -1 } else { next + selector_tick(k,fees) },
+    }
+}
+
+#[verifier::opaque]
+pub closed spec fn row_span_quote(c:Seq<Instruction>, fees:Seq<u64>, lo:int, hi:int,
+    next:u64, leave:Option<u64>, number:Option<usize>, total:u64) -> bool {
+    &&& 0 <= lo <= hi <= c.len()
+    &&& exists |rev:Seq<u64>| rev.len() == hi-lo+1 && rev[0] == next && rev[hi-lo] == total
+        && forall |p:int| lo <= p < hi ==> #[trigger] rev[hi-p]
+            == row_step(c[p].kind,p,hi,fees,rev,leave,number)
+}
+}
+
+impl RowCharges {
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures out.is_some() == self.fits(before,after),
+            out.is_some() ==> out.unwrap() == before+after+self.total(),
+    ))]
+    pub fn checked_rest(self,before:u64,after:u64) -> Option<u64> {
+        let outside = 4 * self.field as u128 + 3 * self.number as u128
+            + self.parse as u128 + self.render as u128;
+        if outside > u64::MAX as u128 { return None; }
+        clock_row_rest(before,after,outside as u64)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> row_span_quote(c@,fees@,lo as int,hi as int,
+        next,leave,number,out.unwrap()),
+))]
+fn outside_span(c:&[crate::procedure::Instruction],fees:&[u64],lo:usize,hi:usize,
+    next:u64,leave:Option<u64>,number:Option<usize>) -> Option<u64> {
+    if lo > hi || hi > c.len() { return None; }
+    let mut rev = Vec::new();
+    rev.push(next);
+    let mut pc = hi;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant lo <= pc <= hi <= c.len(), rev.len() == hi-pc+1, rev@[0] == next,
+            forall |p:int| pc <= p < hi ==> #[trigger] rev@[hi-p]
+                == row_step(c@[p].kind,p,hi as int,fees@,rev@,leave,number),
+            forall |p:int| pc <= p < hi ==> match (#[trigger] c@[p]).kind {
+                Kind::If(d) | Kind::Else(d) => p < d <= hi,
+                _ => true,
+            },
+        decreases pc-lo,
+    ))]
+    while pc > lo {
+        pc -= 1;
+        let fall = rev[hi-pc-1];
+        let kind = c[pc].kind;
+        let price = match kind {
+            Kind::Return | Kind::Finish => 0,
+            Kind::If(d) => {
+                if d <= pc || d > hi { return None; }
+                let other = rev[hi-d];
+                let larger = if fall > other { fall } else { other };
+                if larger == u64::MAX { return None; }
+                larger+1
+            },
+            Kind::Else(d) => {
+                if d <= pc || d > hi { return None; }
+                rev[hi-d]
+            },
+            Kind::Loop => {
+                if pc != lo || fall == u64::MAX { return None; }
+                fall+1
+            },
+            Kind::Break(d) => {
+                if d <= hi || d-hi != 1 { return None; }
+                match leave { Some(exit) => exit, None => fall }
+            },
+            Kind::End(None) => fall,
+            Kind::Call(id) if pc == 102 && matches!(number,Some(n) if n == id) => fall,
+            _ => {
+                let Some(cost) = selector_span(c,fees,pc,pc+1,fall) else { return None; };
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    reveal(selector_span_priced);
+                    reveal_with_fuel(selector_sum,2);
+                    assert(selector_tick(c@[pc as int].kind,fees@) >= 0);
+                    assert(selector_sum(c@,fees@,pc as int,pc+1) == selector_tick(c@[pc as int].kind,fees@));
+                }
+                cost
+            },
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let prev = rev@;
+            let post = prev.push(price);
+            assert forall |p:int| pc <= p < hi implies #[trigger] post[hi-p]
+                == row_step(c@[p].kind,p,hi as int,fees@,post,leave,number) by {
+                if p > pc {
+                    assert(prev[hi-p] == row_step(c@[p].kind,p,hi as int,fees@,prev,leave,number));
+                }
+            }
+        }
+        rev.push(price);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(row_span_quote);
+        assert(row_span_quote(c@,fees@,lo as int,hi as int,next,leave,number,rev@[hi-lo]));
+    }
+    Some(rev[hi-lo])
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn row_visits(c:Seq<Instruction>,fees:Seq<u64>,head:int,end:int,number:Option<usize>,
+    leave:Option<u64>,initial:u64,n:int,total:u64) -> bool
+    decreases n,
+{
+    if n <= 0 { total == initial }
+    else { exists |tail:u64| #[trigger] row_span_quote(c,fees,head,end,tail,leave,number,total)
+        && row_visits(c,fees,head,end,number,leave,initial,n-1,tail) }
+}
+
+spec fn row_loop_parts(f:Function,fees:Seq<u64>,head:int,end:int,
+    number:Option<usize>,closing:bool,price:u64,exit:u64,tail:u64) -> bool {
+    let c = f.code@;
+    &&& 0 <= head < end < c.len()
+    &&& c[head].kind == Kind::Loop && c[end].kind == Kind::End(Some(head as usize))
+    &&& f.args <= price
+    &&& row_span_quote(c,fees,end+1,c.len() as int,0,None,None,exit)
+    &&& row_visits(c,fees,head,end,number,if closing {None} else {Some(exit)},
+        if closing {exit} else {0u64},if closing {4int} else {3int},tail)
+    &&& row_span_quote(c,fees,0,head,tail,None,None,(price-f.args) as u64)
+}
+
+#[verifier::opaque]
+spec fn row_loop_quote(f:Function,fees:Seq<u64>,head:int,end:int,
+    number:Option<usize>,closing:bool,price:u64) -> bool {
+    exists |exit:u64,tail:u64| #[trigger] row_loop_parts(f,fees,head,end,number,closing,price,exit,tail)
+}
+}
+
+// This pass follows exactly the existing parse_row/layout path model:
+// at the final back edge no further visit is allowed. For rust_row,
+// charge the whole body even on its fourth (closing) visit.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> row_loop_quote(*f,fees@,head as int,end as int,number,closing,out.unwrap()),
+))]
+fn outside_loop_price(f:&Function,fees:&[u64],head:usize,end:usize,
+    number:Option<usize>,closing:bool) -> Option<u64> {
+    let c = &f.code;
+    if head >= end || end >= c.len() || !matches!(c[head].kind,Kind::Loop) { return None; }
+    let back = c[end].kind;
+    if !matches!(back,Kind::End(Some(h)) if h == head) { return None; }
+    let exit = outside_span(c,fees,end+1,c.len(),0,None,None)?;
+    let initial = if closing { exit } else { 0 };
+    let mut tail = initial;
+    let leave = if closing { None } else { Some(exit) };
+    let count = if closing { 4usize } else { 3usize };
+    let mut visits = count;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant visits <= count,
+            row_visits(c@,fees@,head as int,end as int,number,leave,initial,count-visits,tail),
+        decreases visits,
+    ))]
+    while visits > 0 {
+        let new = outside_span(c,fees,head,end,tail,leave,number)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(row_visits(c@,fees@,head as int,end as int,number,leave,initial,count-visits+1,new));
+        }
+        tail = new;
+        visits -= 1;
+    }
+    let body = outside_span(c,fees,0,head,tail,None,None)?;
+    if body > u64::MAX-f.args as u64 { return None; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(row_loop_quote);
+        assert(row_visits(c@,fees@,head as int,end as int,number,leave,initial,count as int,tail));
+        assert(row_span_quote(c@,fees@,0,head as int,tail,None,None,body));
+        assert(row_span_quote(c@,fees@,end+1,c.len() as int,0,None,None,exit));
+        assert(row_loop_parts(*f,fees@,head as int,end as int,number,closing,(body+f.args) as u64,exit,tail));
+    }
+    Some(body+f.args as u64)
+}
+
+// layout starts at slot 2 and visits 2, 0, 1. Check the loop control
+// before using the meter's three visits. Its helpers cannot write k.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> {
+        let end = out.unwrap() as int;
+        &&& 15 <= end < c.len() && c@[0].kind == Kind::Local(Local::Push(2))
+        &&& c@[1].kind == Kind::Local(Local::Set(3)) && c@[2].kind == Kind::Loop
+        &&& c@[end-8].kind == Kind::Break((end+1) as usize)
+        &&& c@[end-1].kind == Kind::Local(Local::Set(3))
+        &&& forall |p:int| 3 <= p < end-12 ==> (#[trigger] c@[p]).kind != Kind::Local(Local::Set(3))
+    },
+))]
+fn outside_layout_tail(c:&[crate::procedure::Instruction]) -> Option<usize> {
+    use Kind::{Local as L,Op,If,Break,End};
+    use Local::{Get,Push,Set};
+    if c.len() < 16 || !matches!(c[0].kind,L(Push(2))) || !matches!(c[1].kind,L(Set(3)))
+        || !matches!(c[2].kind,Kind::Loop) { return None; }
+    let mut i = 3usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 3 <= i <= c.len(),
+            forall |p:int| 3 <= p < i ==> (#[trigger] c@[p]).kind != Kind::Local(Local::Set(3)),
+        decreases c.len()-i,
+    ))]
+    while i < c.len() {
+        if matches!(c[i].kind,Break(_)) { break; }
+        if matches!(c[i].kind,L(Set(3)) | Kind::Loop | End(Some(_))) { return None; }
+        i += 1;
+    }
+    if i < 7 || c.len()-i <= 8 { return None; }
+    let guard = i-4;
+    let test = c[i-1].kind;
+    let leave = c[i].kind;
+    if !matches!(c[guard].kind,L(Get(3))) || !matches!(c[i-3].kind,L(Push(1)))
+        || !matches!(c[i-2].kind,Op(10)) || !matches!(test,If(d) if d == i+2)
+        || !matches!(leave,Break(d) if d == i+9) || !matches!(c[i+1].kind,End(None))
+        || !matches!(c[i+2].kind,L(Get(3))) || !matches!(c[i+3].kind,L(Push(1)))
+        || !matches!(c[i+4].kind,Op(0)) || !matches!(c[i+5].kind,L(Push(3)))
+        || !matches!(c[i+6].kind,Op(4)) || !matches!(c[i+7].kind,L(Set(3))) { return None; }
+    let mut pc = 3usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant guard < c.len(), decreases guard-pc,
+    ))]
+    while pc < guard {
+        let kind = c[pc].kind;
+        if matches!(kind,If(d) if d > guard) || matches!(kind,Kind::Else(d) if d > guard) { return None; }
+        pc += 1;
+    }
+    Some(i+8)
+}
+
+// Only non-looping helpers are priced automatically. Unknown prices
+// are zero in the table and rejected by selector_span at actual calls.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> f.args <= out.unwrap()
+        && row_span_quote(f.code@,fees@,0,f.code.len() as int,0,None,None,(out.unwrap()-f.args) as u64),
+))]
+fn outside_helper(f:&Function,fees:&[u64]) -> Option<u64> {
+    if f.code.len() == 0 || matches!(f.code[0].kind,Kind::Loop) { return None; }
+    let body = outside_span(&f.code,fees,0,f.code.len(),0,None,None)?;
+    if body > u64::MAX-f.args as u64 { return None; }
+    Some(body+f.args as u64)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn outside_rate(f:Function,fees:Seq<u64>,price:u64,id:int,
+    layout:usize,end:usize,writer:usize) -> bool {
+    if id == layout {
+        row_loop_quote(f,fees,2,end as int,None,false,price)
+    } else if id == writer {
+        row_loop_quote(f,fees,32,58,None,true,price)
+    } else {
+        price == 0 || (price >= f.args && row_span_quote(f.code@,fees,0,
+            f.code.len() as int,0,None,None,(price-f.args) as u64))
+    }
+}
+
+#[verifier::opaque]
+pub closed spec fn outside_quotes(fs:Seq<Function>,fields:usize,number:usize,row:usize,layout:usize,
+    render:usize,fees:Seq<u64>,end:usize,writer:usize,ret:u64,q:RowCharges) -> bool {
+    let c = fs[number as int].code@;
+    &&& number < row < writer < render < fs.len() && layout < row && fields < render
+    &&& fs[render as int].code@[56].kind == Kind::Call(writer) && fees.len() == render
+    &&& forall |i:int| 0 <= i < render ==> outside_rate(fs[i],fees.take(i),
+        #[trigger] fees[i],i,layout,end,writer)
+    &&& row_span_quote(fs[fields as int].code@,fees,35,65,0,None,None,q.field)
+    &&& row_span_quote(fs[render as int].code@,fees,31,62,0,None,None,q.render)
+    &&& row_loop_quote(fs[row as int],fees,38,189,Some(number),false,q.parse)
+    &&& length_loop_code(c,9,1,0,52) && selector_span_priced(c,fees,52,53)
+    &&& ret == fs[number as int].args + selector_sum(c,fees,52,53)
+    &&& ret + 11 <= u64::MAX && row_span_quote(c,fees,0,9,(ret+11) as u64,None,None,q.number)
+}
+
+#[verifier::opaque]
+pub closed spec fn outside_priced(fs:Seq<Function>,fields:usize,number:usize,row:usize,
+    layout:usize,render:usize,q:RowCharges) -> bool {
+    exists |fees:Seq<u64>,end:usize,writer:usize,ret:u64|
+        #[trigger] outside_quotes(fs,fields,number,row,layout,render,fees,end,writer,ret,q)
+}
+}
+
+/// Called after check_ordered_publication and check_operand_graph, on
+/// that same parsed program. Their checked loop sites partition the
+/// work billed by byte (scan and digit bodies) from work billed by row.
+/// These are static prices. They do not prove progress or a dynamic
+/// execution's visit counts.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> outside_priced(fs@,fields,number,row,layout,render,out.unwrap()),
+))]
+pub fn outside_row_charges(fs:&[Function],fields:usize,number:usize,row:usize,
+    layout:usize,render:usize) -> Option<RowCharges> {
+    if render >= fs.len() || fields >= render || layout >= row || number >= row
+        || row >= render || fs[render].code.len() <= 62 { return None; }
+    let Kind::Call(writer) = fs[render].code[56].kind else { return None; };
+    if writer >= render || writer <= row { return None; }
+    let end = outside_layout_tail(&fs[layout].code)?;
+    let mut fees = Vec::new();
+    let mut id = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant id <= render < fs.len(), fees.len() == id,
+            forall |i:int| 0 <= i < id ==> outside_rate(fs@[i],fees@.take(i),
+                #[trigger] fees@[i],i,layout,end,writer),
+        decreases render-id,
+    ))]
+    while id < render {
+        let price = if id == layout {
+            outside_loop_price(&fs[id],&fees,2,end,None,false)?
+        } else if id == writer {
+            outside_loop_price(&fs[id],&fees,32,58,None,true)?
+        } else {
+            match outside_helper(&fs[id],&fees) {
+                Some(n) => n,
+                None => 0,
+            }
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let post = fees@.push(price);
+            assert forall |i:int| 0 <= i <= id implies outside_rate(fs@[i],post.take(i),
+                #[trigger] post[i],i,layout,end,writer) by {
+                if i < id {
+                    assert(ext_equal(post.take(i),fees@.take(i)));
+                } else {
+                    assert(ext_equal(post.take(i),fees@));
+                }
+            }
+        }
+        fees.push(price);
+        id += 1;
+    }
+    // fields_of's inner loop and render's row loop have separate
+    // closing visits. Use the cost of a full visit for each row slot.
+    let field = outside_span(&fs[fields].code,&fees,35,65,0,None,None)?;
+    let render_cost = outside_span(&fs[render].code,&fees,31,62,0,None,None)?;
+    let parse = outside_loop_price(&fs[row],&fees,38,189,Some(number),false)?;
+    // number: argument pops, setup, one final length test, and return.
+    let c = &fs[number].code;
+    if !check_length_loop(c,9,1,0,52) { return None; }
+    let ret = selector_span(c,&fees,52,53,fs[number].args as u64)?;
+    if ret > u64::MAX-11 { return None; }
+    let close = outside_span(c,&fees,0,9,ret+11,None,None)?;
+    let q = RowCharges { field,number:close,parse,render:render_cost };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(outside_quotes);
+        assert(outside_quotes(fs@,fields,number,row,layout,render,fees@,end,writer,ret,q));
+        reveal(outside_priced);
+        assert(outside_priced(fs@,fields,number,row,layout,render,q));
+    }
+    Some(q)
+}
+
 pub enum SelectorPriceFault {
     Unpriced,
     OverBudget,
@@ -22409,18 +22804,17 @@ pub enum SelectorPriceFault {
 
 /// The seed preflight has no independent meter quotes. Derive candidates
 /// in declaration order, then check the selected calls against the final
-/// table. Zero outside work gives a necessary condition only. The full
-/// meter supplies its independent charge for parsing and rendering.
+/// table. Return the same spans for the subsequent full-row check.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_ok() ==> exists |fees:Seq<u64>,before:u64,after:u64|
         #[trigger] selector_prices(fs@,parent,fields,head as int,call as int,end as int,fees,before,after)
-        && selector_fits(before,after,0),
+        && selector_fits(before,after,0) && out == Ok((before,after)),
         out == Err(SelectorPriceFault::OverBudget) ==> exists |fees:Seq<u64>,before:u64,after:u64|
             #[trigger] selector_prices(fs@,parent,fields,head as int,call as int,end as int,fees,before,after)
             && forall |outside:u64| !#[trigger] selector_fits(before,after,outside),
 ))]
 pub fn check_selector_prices(fs:&[Function],parent:usize,fields:usize,head:usize,call:usize,end:usize)
-    -> Result<(),SelectorPriceFault> {
+    -> Result<(u64,u64),SelectorPriceFault> {
     if parent >= fs.len() || fields >= parent { return Err(SelectorPriceFault::Unpriced); }
     let mut fees = Vec::new();
     let mut id = 0usize;
@@ -22449,7 +22843,7 @@ pub fn check_selector_prices(fs:&[Function],parent:usize,fields:usize,head:usize
         }
         return Err(SelectorPriceFault::OverBudget);
     }
-    Ok(())
+    Ok((before,after))
 }
 
 /// Only the length check may leave the outer loop. Nested column
