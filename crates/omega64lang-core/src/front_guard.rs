@@ -34026,7 +34026,7 @@ impl RenderLoop {
             init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
             copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
             self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
-        ensures self.visits.len() == nodes.len(), ({
+        ensures self.visits.len() == nodes.len(), init.first() ==> init.machine_cost() >= 2, ({
             let a = init.body.at[13];
             let w = tail.writer;
             let l = w.active.slots;
@@ -34377,7 +34377,7 @@ impl RenderLoop {
             init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
             copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
             self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
-        ensures run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0,
+        ensures run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0, init.first() ==> init.machine_cost() >= 2,
             init.input(render,source,nodes,obs,views,runtime,prefix),
             0 < run.visits.len() == self.visits.len() == nodes.len(), ({
             let p = run.scan.request;
@@ -34615,9 +34615,9 @@ impl RenderLoop {
             exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
             render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
             render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
-            run.ordinary_parse_suffix(fs,bytes,v,parse,row,source,cells),
+            run.ordinary_parse_suffix(fs,v,parse,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
-            run.returning(fs,parse,render), run.guard(fs,render,init.body.at[13]),
+            run.guard(fs,render,init.body.at[13]),
             init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
             copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
             self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
@@ -34627,7 +34627,8 @@ impl RenderLoop {
                 let n = v[0].heaps.last().words().len() as int;
                 v[115].active.vm.stack == seq![expansion::lit(1),expansion::lit(n as u64),expansion::lit((n+1) as u64),expansion::lit((n+35) as u64)]
             }),
-            RenderParse::ordinary_parse_result(v,parse), ({
+            RenderParse::ordinary_parse_result(v,parse), run.ordinary_parse_restored(v,parse,render,cells),
+            123+run.writes.ready.len() < i, ({
             let rust = runtime + crate::business_render::statement_body(
                 crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
             let j = i+10;
@@ -34648,10 +34649,15 @@ impl RenderLoop {
             }
         }),
     {
-        run.ordinary_parse_run(fs,bytes,v,main,names,parse,render,parent,pc,row,source,cells,runtime);
+        run.ordinary_parse_run(fs,bytes,v,main,names,parse,render,parent,pc,row,source,cells,runtime,nodes,obs,views);
         let t = v[120].active.vm.stack.last().value;
         self.render_parse_publish(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,t,row,
             source,cells,nodes,obs,views,runtime,main_prefix(),run,init,copy,tail);
+        let done = 123+run.writes.ready.len() as int;
+        if i <= done {
+            RowTrace::ordinary_parse_fuel(fs,bytes,v,i,done);
+            assert(false);
+        }
         let w = v[i];
         let l = w.active.slots;
         let z = w.heaps.last();
@@ -35009,18 +35015,219 @@ impl RenderParse {
     }
 }
 
+impl RowTrace {
+    // Project instructions, including the pre-dispatch data results, from
+    // the same execution that entered parse. Keep only actual write targets
+    // as observations; no edge or successful return is supplied separately.
+    spec fn ordinary_parse_slice(self,fs:Seq<Function>,v:Seq<RowPoint>,t:u64) -> bool {
+        let n = self.ready.len();
+        &&& 120+n < v.len()
+        &&& self.points == v.subrange(120,121+n as int)
+        &&& self.ready == Seq::new(n,|j:int| v[120+j].dispatch_input(fs,v[121+j]))
+        &&& forall |j:int| 0 <= j < n ==> {
+            let a = (#[trigger] self.points[j]).active;
+            outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,0,t as nat)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_project(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,t:u64)
+        requires vm_prefix(fs,bytes,v), self.ordinary_parse_slice(fs,v,t),
+            v[120].heaps.len() > 0, t < v[120].heaps.last().words().len(),
+        ensures self.kept_path(fs,bytes,0,t as nat),
+    {
+        let n = self.ready.len();
+        let all = vm_trace(fs,v,120+n);
+        vm_project(fs,bytes,v,120+n);
+        assert forall |j:int| 0 <= j < n implies #[trigger] self.edge(fs,bytes,j) by {
+            assert(all.edge(fs,bytes,120+j));
+            assert(self.points[j] == all.points[120+j]);
+            assert(self.points[j+1] == all.points[121+j]);
+            assert(self.ready[j] == all.ready[120+j]);
+        }
+        assert(self.points[0] == v[120]);
+    }
+
+    // Entering parse consumed the two argument transfers. Even if a
+    // different call reaches the same PC it cannot push the old frame:
+    // the saved frame carries its original (strictly larger) fuel.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_fuel(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,start:int,k:int)
+        requires vm_prefix(fs,bytes,v), 0 <= start <= k < v.len(),
+        ensures v[k].active.vm.fuel <= v[start].active.vm.fuel,
+        decreases k-start,
+    {
+        if k > start {
+            Self::ordinary_parse_fuel(fs,bytes,v,start,k-1);
+            vm_project(fs,bytes,v,(k-1) as nat);
+            vm_project(fs,bytes,v,k as nat);
+            assert(vm_spent(fs,v,k as nat) == vm_spent(fs,v,(k-1) as nat)+v[k-1].active.vm_ticks(fs));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_wait(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,k:int,end:int)
+        requires vm_prefix(fs,bytes,v), 120 <= k <= end < v.len(),
+            v[120].active.vm.fuel < v[118].active.vm.fuel,
+            v[end].callers == v[118].callers.push(v[118].active),
+        ensures ({
+            let d = v[118].callers.len() as int;
+            let a = v[k];
+            &&& d < v[k].callers.len() && v[k].callers[d] == v[118].active
+            &&& k < end && v[k].callers.len() == d+1 ==>
+                !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+        }),
+        decreases end-k,
+    {
+        let d = v[118].callers.len() as int;
+        if k < end {
+            Self::ordinary_parse_wait(fs,bytes,v,k+1,end);
+            Self::launch_vm_step(fs,bytes,v,k);
+            let a = v[k];
+            let b = v[k+1];
+            if a.call(fs,b) && a.callers.len() == d {
+                Self::ordinary_parse_fuel(fs,bytes,v,120,k);
+                assert(b.callers[d] == a.active);
+                assert(false);
+            }
+            assert(d < a.callers.len());
+            assert(a.callers[d] == b.callers[d]);
+        }
+    }
+}
+
 impl RenderParse {
-    // Only the suffix starting at the first stored parse point is still
-    // supplied by the caller. Its table handle is read from that point.
+    spec fn ordinary_parse_positions(self,v:Seq<RowPoint>) -> bool {
+        let z = 120+self.writes.ready.len() as int;
+        &&& z+3 < v.len() && self.returned == v[z+1]
+        &&& self.body.at.len() > 4 && self.body.ready.len() > 3
+        &&& self.body.at[3] == v[z+2] && self.body.at[4] == v[z+3]
+    }
+
+    // The line walk proves which suspended caller is still present at
+    // the last read. Work backwards to rule out even a temporary exit.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_inside(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        t:u64,row:usize,source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
+        requires vm_prefix(fs,bytes,v), self.scan.ordinary_parse_at(v),
+            self.writes.ordinary_parse_slice(fs,v,t),
+            self.writes.parse_line_input(fs,bytes,t,row,source,self.visits,self.scan),
+            self.writes.parse_write_shape(fs,t,row,self.visits,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            v[120].active.vm.fuel < v[118].active.vm.fuel,
+        ensures self.writes.parse_write_inside(fs,0,self.writes.ready.len() as int,v[119].callers.len()),
+            forall |j:int| 120 <= j <= 120+self.writes.ready.len() ==>
+                v[118].callers.len() < (#[trigger] v[j]).callers.len(),
+    {
+        let w = self.writes;
+        let n = w.ready.len() as int;
+        let d = v[118].callers.len();
+        w.parse_line_run(fs,bytes,t,row,self.visits,cells,source,nodes,obs,views,self.scan);
+        assert(w.points.last() == v[120+n]);
+        assert(self.scan.caller.call(fs,self.scan.entry));
+        assert(v[119].callers.len() == d+1);
+        assert forall |j:int| 120 <= j <= 120+n implies
+            d < (#[trigger] v[j]).callers.len() by {
+            RowTrace::ordinary_parse_wait(fs,bytes,v,j,120+n);
+        }
+        assert forall |i:int| 0 <= i < n implies ({
+            let a = #[trigger] w.points[i];
+            &&& a.callers.len() >= d+1
+            &&& a.callers.len() == d+1 ==> !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+        }) by {
+            RowTrace::ordinary_parse_wait(fs,bytes,v,120+i,120+n);
+            assert(w.points[i] == v[120+i]);
+        }
+    }
+}
+
+impl RenderParse {
+    // Only positions, the original line/write observations and the
+    // protected write range remain. Neither a return nor a stack effect
+    // at any of those positions is an input.
     #[verifier::opaque]
-    pub closed spec fn ordinary_parse_suffix(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+    pub closed spec fn ordinary_parse_suffix(self,fs:Seq<Function>,v:Seq<RowPoint>,
         parse:usize,row:usize,source:Seq<u8>,cells:Seq<u64>) -> bool {
         let w = self.writes;
         let t = v[120].active.vm.stack.last().value;
-        &&& self.scan.ordinary_parse_at(v) && w.points[0] == v[120]
+        &&& self.scan.ordinary_parse_at(v) && w.ordinary_parse_slice(fs,v,t)
+        &&& w.points.last().active.id == parse && self.ordinary_parse_positions(v)
         &&& field_sites(fs,parse,self.scan.line,self.scan.fields,row)
         &&& w.parse_line_walk(fs,source,self.visits,self.scan,0,0,0,5)
-        &&& self.parse_writes(fs,bytes,t,row,cells)
+        &&& w.parse_write_shape(fs,t,row,self.visits,cells)
+    }
+
+    pub open spec fn ordinary_parse_restored(self,v:Seq<RowPoint>,parse:usize,render:usize,cells:Seq<u64>) -> bool {
+        let k = 120+self.writes.ready.len() as int;
+        let t = v[120].active.vm.stack.last().value;
+        let a = v[k];
+        let b = v[k+1];
+        let c = v[k+2];
+        let h = v[k+3];
+        &&& 120 <= k && k+3 < v.len()
+        &&& forall |j:int| 119 <= j <= k+1 ==>
+            v[118].callers.len() < (#[trigger] v[j]).callers.len()
+        &&& a.active.id == parse && a.active.vm.frame.pc == 50 && a.active.slots[2] == expansion::lit(t)
+        &&& b.active.id == parse && b.active.vm.frame.pc == 51
+        &&& b.active.vm.fuel+1 == a.active.vm.fuel && b.active.vm.stack.last() == expansion::lit(t)
+        &&& c.callers == v[118].callers && c.active.id == render && c.active.vm.frame.pc == 3
+        &&& c.active.vm.stack == b.active.vm.stack && c.active.vm.fuel == b.active.vm.fuel
+        &&& h.active.id == render && h.active.vm.frame.pc == 4 && h.callers == c.callers
+        &&& h.active.slots == v[118].active.slots.update(4,expansion::lit(t)) && h.active.slots[4] == expansion::lit(t)
+        &&& h.heaps.len() > 0 && 0 < t < h.heaps.last().words().len()
+        &&& h.heaps.last().words()[t as int]@ == cells
+        &&& h.active.vm.stack == a.active.vm.stack && h.active.vm.fuel+1 == c.active.vm.fuel
+        &&& h.active.vm.fuel+self.parse_cost()+199 == v[0].active.vm.fuel
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_resume(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        parse:usize,render:usize,parent:usize,pc:int,cells:Seq<u64>)
+        requires vm_prefix(fs,bytes,v), self.ordinary_parse_positions(v),
+            self.scan.ordinary_parse_at(v), render_rows(fs,parse,render,parent,pc),
+            v[118].active.id == render, v[118].active.vm.frame.pc == 2,
+            v[118].active.slots.len() == 12, v[118].call(fs,v[119]),
+            v[119].active.vm.fuel+197 == v[0].active.vm.fuel, ({
+                let w = self.writes;
+                let t = v[120].active.vm.stack.last().value;
+                let z = w.points.last();
+                &&& w.ordinary_parse_slice(fs,v,t) && z.active.id == parse
+                &&& z.active.vm.frame.pc == 50 && fs[parse as int].code@.len() == 52
+                &&& z.active.slots[2] == arg(t) && z.callers == v[119].callers
+                &&& z.heaps.len() > 0 && 0 < t < z.heaps.last().words().len()
+                &&& z.heaps.last().words()[t as int]@ == cells
+                &&& forall |j:int| 120 <= j <= 120+w.ready.len() ==>
+                    v[118].callers.len() < (#[trigger] v[j]).callers.len()
+            }),
+        ensures self.returning(fs,parse,render), self.ordinary_parse_restored(v,parse,render,cells),
+    {
+        reveal(render_rows);
+        let k = 120+self.writes.ready.len() as int;
+        let a = v[k];
+        let b = v[k+1];
+        let c = v[k+2];
+        let h = v[k+3];
+        assert(a == self.writes.points.last());
+        assert(a.active.kind(fs) == Kind::Local(Local::Get(2)));
+        RowTrace::launch_vm_step(fs,bytes,v,k);
+        a.launch_vm_data(fs,bytes,b);
+        assert(b.active.vm.stack == a.active.vm.stack.push(a.active.slots[2]));
+        assert(b.active.kind(fs) == Kind::Finish);
+        RowTrace::launch_vm_step(fs,bytes,v,k+1);
+        assert(b.resume(fs,c));
+        assert(b.callers.last() == v[118].active);
+        assert(b.callers.drop_last() == v[118].callers);
+        assert(c.active.vm.stack == b.active.vm.stack);
+        assert(c.active.kind(fs) == Kind::Local(Local::Set(4)));
+        RowTrace::launch_vm_step(fs,bytes,v,k+2);
+        c.launch_vm_data(fs,bytes,h);
+        assert(ext_equal(h.active.vm.stack,a.active.vm.stack));
+        reveal(SumPart::edge);
+        assert(self.body.edge(fs,render,3));
+        assert(self.body.steps(fs,render,3,4));
+        assert forall |j:int| 119 <= j <= k+1 implies
+            v[118].callers.len() < (#[trigger] v[j]).callers.len() by {}
     }
 
     pub open spec fn ordinary_parse_result(v:Seq<RowPoint>,parse:usize) -> bool {
@@ -35040,15 +35247,17 @@ impl RenderParse {
     #[verifier::spinoff_prover]
     proof fn ordinary_parse_run(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
         main:usize,names:usize,parse:usize,render:usize,parent:usize,pc:int,
-        row:usize,source:Seq<u8>,cells:Seq<u64>,runtime:Seq<u8>)
+        row:usize,source:Seq<u8>,cells:Seq<u64>,runtime:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
         requires vm_prefix(fs,bytes,v), RowTrace::launch_vm_observed(main,v),
             main_render_code(fs,bytes,main,names,render), render_rows(fs,parse,render,parent,pc),
-            self.ordinary_parse_suffix(fs,bytes,v,parse,row,source,cells),
-            self.returning(fs,parse,render), ({
+            self.ordinary_parse_suffix(fs,v,parse,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views), ({
                 let h = v[0].heaps.last();
                 &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
             }),
         ensures self.input(runtime,main_prefix()), Self::ordinary_parse_result(v,parse),
+            self.returning(fs,parse,render), self.ordinary_parse_restored(v,parse,render,cells),
             self.parsing(fs,bytes,render,v[120].active.vm.stack.last().value,row,source,cells), ({
                 let n = v[0].heaps.last().words().len() as int;
                 &&& self.scan.request == v[115]
@@ -35066,6 +35275,7 @@ impl RenderParse {
         let launch = RowTrace::launch_vm_main(fs,v);
         let table = RowTrace::launch_vm_names(fs,v);
         launch.main_ordinary_input(fs,bytes,main,names,render,table,scan,parse,parent,pc,source);
+        assert(w.points[0] == v[120]);
         assert(w.points.last().active.id == parse);
         assert(w.ready.len() >= 5) by { reveal(RowTrace::parse_line_walk); }
         self.ordinary_parse_buf(fs,bytes,v,parse,row);
@@ -35073,6 +35283,7 @@ impl RenderParse {
         assert(v[119].active.vm.stack.len() == 0);
         assert(v[120].active.vm.stack =~= seq![arg(t)]);
         assert(Self::ordinary_parse_result(v,parse));
+        w.ordinary_parse_project(fs,bytes,v,t);
         // The prior heap is preserved during the suffix. In particular,
         // the remaining line walk cannot change the original source.
         assert forall |i:int| 0 <= i < w.ready.len() implies ({
@@ -35088,6 +35299,12 @@ impl RenderParse {
         let stack = scan.caller.active.vm.stack;
         assert(stack[stack.len()-2] == arg(1));
         assert(w.parse_line_input(fs,bytes,t,row,source,self.visits,scan));
+        assert(v[120].active.vm.fuel < v[118].active.vm.fuel);
+        self.ordinary_parse_inside(fs,bytes,v,t,row,source,cells,nodes,obs,views);
+        assert(self.parsing(fs,bytes,render,t,row,source,cells));
+        self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        assert(fs[parse as int].code@.len() == 52);
+        self.ordinary_parse_resume(fs,bytes,v,parse,render,parent,pc,cells);
     }
 }
 /// A segment includes its source, seven numeric fields, publication in
