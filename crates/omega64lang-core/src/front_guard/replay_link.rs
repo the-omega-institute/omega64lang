@@ -1,6 +1,6 @@
 //! Every outcome that the replay entries allow is the plain step. This file
-//! alone reads the contracts of advance_operation, dispatch and
-//! enter_function, so a change of those entries is absorbed here.
+//! alone reads the contracts of advance_operation, advance_control and
+//! enter_call, so a change of those entries is absorbed here.
 use super::*;
 use alloc::boxed::Box;
 use super::plain::*;
@@ -38,7 +38,7 @@ pub(super) open spec fn controlled(kind: Kind, len: usize, a: DataBoundary, b: D
         b.vm.stack, b.vm.frame, b.vm.fuel, &a.segment, &b.segment, r)
 }
 
-/// Contract of enter_function. A refusal must name its own cause.
+/// Contract of enter_call. A refusal must name its own cause.
 pub(super) open spec fn entering(fs: Seq<Function>, caller: usize, callee: usize, a: DataBoundary,
     child: DataBoundary, out: Option<Result<(), Fault>>) -> bool {
     let n = fs[callee as int].args;
@@ -963,7 +963,7 @@ fn round(fs: &[Function], bytes: &[u8], heap: &mut ReplayHeap, seg: &mut ReplayS
         },
         Kind::Call(callee) => {
             let mut array = [crate::control::literal(0); 64];
-            let entry = crate::procedure::enter_function(fs, id, callee, active.frame, stack, &mut array, fuel);
+            let entry = enter_call(fs, id, callee, active.frame, stack, &mut array, fuel);
             match entry {
                 Some(Ok(frame)) => {
                     assert(crate::procedure::valid_function(fs@, PRIMITIVES@, callee as int));
@@ -990,7 +990,7 @@ fn round(fs: &[Function], bytes: &[u8], heap: &mut ReplayHeap, seg: &mut ReplayS
             }
         },
         _ => {
-            let r = crate::procedure::dispatch(stack, &mut active.frame, code.len(), fuel, kind, seg);
+            let r = advance_control(stack, &mut active.frame, code.len(), fuel, kind, seg);
             let ghost mid = machine(*active, callers@, stack@, *fuel, *heap, *seg, files.view()).b;
             assert(controlled(kind, code@.len() as usize, m.b, mid, r));
             if let Ok(ReplayProgress::Returned) = r.0 {
@@ -999,7 +999,7 @@ fn round(fs: &[Function], bytes: &[u8], heap: &mut ReplayHeap, seg: &mut ReplayS
                     let code = &fs[w.id].code;
                     let kind = code[w.frame.pc].kind;
                     *active = w;
-                    let z = crate::procedure::dispatch(stack, &mut active.frame, code.len(), fuel, kind, seg);
+                    let z = advance_control(stack, &mut active.frame, code.len(), fuel, kind, seg);
                     proof {
                         let n = machine(*active, callers@, stack@, *fuel, *heap, *seg, files.view());
                         let c = m.callers.last();
