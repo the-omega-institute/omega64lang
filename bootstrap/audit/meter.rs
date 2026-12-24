@@ -2538,6 +2538,10 @@ fn scan_price_totals_cover_both_limits_without_wrapping() {
 // An unused suffix must not set the rate of number's digit lookup.
 #[test]
 fn scan_price_uses_the_operation_lookup_on_entry() {
+    let early = COMPILER.replacen("at 45056 eq","at 0 eq",1);
+    assert_ne!(early,COMPILER);
+    assert_eq!(super::check_compiler_entry(early.as_bytes()).unwrap_err(),
+        "compiler source: invalid operand scan or row arguments");
     let entry = COMPILER.replacen("names index fields 0 get operation_id",
         "names index fields op get operation_id",1);
     let wrong = entry.replacen("rows line push 0",

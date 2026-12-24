@@ -23117,6 +23117,16 @@ pub open spec fn row_input_site(c:Seq<Instruction>,layout:bool,pc:int,id:usize) 
     &&& c[pc-4].kind == Kind::Local(Local::Get(3))
     &&& c[pc-5].kind == Kind::Local(Local::Get(if layout { 0 } else { 2 }))
 }
+
+#[verifier::opaque]
+pub closed spec fn operation_site(c:Seq<Instruction>) -> bool {
+    &&& c.len() > 18
+    &&& match c[17].kind {
+        Kind::Call(id) => row_input_site(c,false,17,id),
+        _ => false,
+    }
+    &&& c[18].kind == Kind::Local(Local::Set(6))
+}
 }
 
 // Resolve the two path prices from the same decoded arguments as the
@@ -23125,7 +23135,7 @@ pub open spec fn row_input_site(c:Seq<Instruction>,layout:bool,pc:int,id:usize) 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_some() ==> row_input_site(c@,layout,out.unwrap().1 as int,out.unwrap().0),
         !layout && out.is_some() ==> out.unwrap().1 == 17 && 18 < c@.len()
-        && c@[18].kind == Kind::Local(Local::Set(6)),
+        && c@[18].kind == Kind::Local(Local::Set(6)) && operation_site(c@),
 ))]
 pub fn outside_input_call(c:&[crate::procedure::Instruction],layout:bool) -> Option<(usize,usize)> {
     use Kind::Local as L;
@@ -23159,6 +23169,8 @@ pub fn outside_input_call(c:&[crate::procedure::Instruction],layout:bool) -> Opt
     // A matching argument list in the row suffix cannot set this price.
     if !layout && result.is_some() && (result.unwrap().1 != 17 || c.len() <= 18
         || !matches!(c[18].kind,L(Local::Set(6)))) { return None; }
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(operation_site); }
     result
 }
 
@@ -24738,6 +24750,11 @@ pub closed spec fn parse_write_code(fs:Seq<Function>,id:usize) -> bool {
     &&& f.code@[0].kind == Kind::Local(Local::Get(1))
     &&& f.code@[1].kind == Kind::Op(13)
     &&& f.code@[2].kind == Kind::Local(Local::Set(5))
+    &&& f.code@[3].kind == Kind::Local(Local::Get(5))
+    &&& f.code@[4].kind == Kind::Local(Local::Push(45056))
+    &&& f.code@[5].kind == Kind::Op(10) && f.code@[6].kind == Kind::If(12)
+    &&& f.code@[17].kind is Call && called_at(fs,id,17) < id && fs[called_at(fs,id,17) as int].args == 3
+    &&& fs[called_at(fs,id,17) as int].slots >= 3
     &&& parse_write_lock(f.code@,0,24,0) && parse_write_lock(f.code@,0,24,1)
     &&& parse_write_lock(f.code@,0,24,4)
     &&& parse_write_lock(f.code@,3,24,5) && parse_write_lock(f.code@,30,24,6)
@@ -24757,9 +24774,14 @@ pub fn check_parse_writes(fs:&[Function],id:usize) -> bool {
         || !matches!(c[0].kind,Kind::Local(Local::Get(1)))
         || !matches!(c[1].kind,Kind::Op(13))
         || !matches!(c[2].kind,Kind::Local(Local::Set(5)))
+        || !matches!(c[3].kind,Kind::Local(Local::Get(5)))
+        || !matches!(c[4].kind,Kind::Local(Local::Push(45056)))
+        || !matches!(c[5].kind,Kind::Op(10)) || !matches!(c[6].kind,Kind::If(12))
         || !check_parse_write_lock(c,0,24,0) || !check_parse_write_lock(c,0,24,1)
         || !check_parse_write_lock(c,0,24,4)
         || !check_parse_write_lock(c,3,24,5) || !check_parse_write_lock(c,30,24,6) { return false; }
+    let Kind::Call(lookup) = c[17].kind else { return false; };
+    if lookup >= id || fs[lookup].args != 3 || fs[lookup].slots < 3 { return false; }
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= 37, c.len() >= 256, c@ == fs@[id as int].code@,
@@ -28595,6 +28617,142 @@ impl RowTrace {
         &&& b.active.slots == a.active.slots
     }
 
+    #[verifier::spinoff_prover]
+    proof fn name_guard(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int,h:int)
+        requires self.parse_steps(fs,bytes,t),self.parse_line_numbers(fs),
+            0 <= i && i+3 <= h < self.ready.len(),self.parse_write_entry(id,t,i,0),
+            parse_write_code(fs,id),self.points[i].heaps.len() > 0,self.points[i].heaps.last().valid(),
+            self.points[i+3].active.slots[5].value < 45056,
+            self.points[h].active.vm.frame.pc == 30, self.points[h].callers.len() == self.points[i].callers.len(),
+        ensures i+7 < h, ({
+            let a = self.points[i];
+            let b = self.points[i+7];
+            &&& b.active.id == id && b.active.vm.frame.pc == 12
+            &&& b.callers == a.callers && b.heaps.len() > 0 && b.heaps.last() == a.heaps.last()
+            &&& b.active.slots.len() == 24 && b.active.slots[0] == a.active.slots[0]
+            &&& b.active.slots[2] == a.active.slots[2] && b.active.slots[3] == a.active.slots[3]
+            &&& b.active.vm.stack == a.active.vm.stack
+        }),
+    {
+        let q = self.points;
+        let s = q[i].active.vm.stack;
+        self.read_table(fs,bytes,t,i,1);
+        self.pad_len(fs,bytes,t,i+1);
+        assert(ext_equal(q[i+1].active.vm.stack.drop_last(),s));
+        self.ordinary(fs,bytes,t,i+2);
+        assert(q[i+3].active.vm.stack == s);
+        let n = q[i+3].active.slots[5];
+        self.read_table(fs,bytes,t,i+3,5);
+        self.ordinary(fs,bytes,t,i+4);
+        self.ordinary(fs,bytes,t,i+5);
+        reveal(RowTrace::parse_line_numbers);
+        assert(self.column_add(fs,id,i+5));
+        blank_binary(fs,id,q[i+5].active.vm,q[i+6].active.vm,s,n,arg(45056),10);
+        assert(q[i+6].active.vm.stack.last().value == 0);
+        assert(self.edge(fs,bytes,i+6));
+        assert(q[i+6].moved(fs,bytes,q[i+7],self.ready[i+6]));
+        assert(ext_equal(q[i+6].active.vm.stack.drop_last(),s));
+    }
+
+    // Only the original row frame may consume the returned word. No
+    // value equation about the result of the lookup is assumed here.
+    #[verifier::opaque]
+    pub closed spec fn row_lookup(self,fs:Seq<Function>,id:usize,v:ParseVisits) -> bool {
+        let q = self.points;
+        let i = v.load+6;
+        let first = q[i];
+        let tab = first.active.slots[0].value;
+        let h = first.heaps.last();
+        let p = q[i+12];
+        let b = q[i+13];
+        let e = self.raw_exit(i+12);
+        let r = q[e+1];
+        let w = q[e+2];
+        &&& 0 <= i && i+13 <= e && e+2 <= v.header < self.ready.len()
+        &&& q[i+7].active.vm.frame.pc == 12
+        &&& p.active.id == id && p.active.vm.frame.pc == 17 && p.callers == first.callers
+        &&& p.call(fs,b) && b.active.id == called_at(fs,id,17)
+        &&& b.active.vm.frame.pc == 0 && b.active.slots.len() >= 3
+        &&& b.heaps.len() > 0 && b.heaps.last() == h
+        &&& b.active.slots[0] == first.active.slots[2]
+        &&& b.active.slots[1] == first.active.slots[3]
+        &&& b.active.slots[2] == arg(h.words()[tab as int]@[0])
+        &&& q[e].callers == b.callers && q[e].resume(fs,r)
+        &&& forall |j:int| i+12 < j <= e ==> p.callers.len() < (#[trigger] q[j]).callers.len()
+        &&& r.active.id == id && r.active.vm.frame.pc == 18 && r.callers == first.callers
+        &&& r.active.vm.stack == q[e].active.vm.stack && r.active.vm.stack.len() > 0
+        &&& w.active.id == id && w.active.vm.frame.pc == 19 && w.callers == first.callers
+        &&& w.active.slots[6] == q[e].active.vm.stack.last()
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn name_query(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int,h:int)
+        requires self.parse_steps(fs,bytes,t),0 <= i < h < self.ready.len(),
+            parse_write_code(fs,id),operation_site(fs[id as int].code@), ({
+                let a = self.points[i];
+                &&& a.active.id == id && a.active.vm.frame.pc == 12
+                &&& a.active.slots.len() == 24 && a.heaps.len() > 0
+                &&& self.points[h].active.vm.frame.pc == 30
+                &&& self.points[h].callers.len() == a.callers.len()
+            }),
+        ensures i+5 < h, ({
+            let a = self.points[i];
+            let b = self.points[i+6];
+            let c = self.points[i+5];
+            let l = a.active.slots;
+            let table = a.heaps.last().words()[l[0].value as int]@;
+            &&& c.active.id == id && c.active.vm.frame.pc == 17 && c.callers == a.callers
+            &&& c.active.slots == l
+            &&& b.heaps.len() > 0 && b.heaps.last() == a.heaps.last()
+            &&& b.active.id == called_at(fs,id,17) && c.call(fs,b)
+            &&& b.active.vm.frame.pc == 0 && b.active.slots.len() >= 3
+            &&& b.active.slots[0] == l[2] && b.active.slots[1] == l[3]
+            &&& b.active.slots[2] == arg(table[0])
+        }),
+    {
+        reveal(operation_site);
+        let q = self.points;
+        let l = q[i].active.slots;
+        let s = q[i].active.vm.stack;
+        self.read_table(fs,bytes,t,i,2);
+        self.read_table(fs,bytes,t,i+1,3);
+        self.read_table(fs,bytes,t,i+2,0);
+        self.ordinary(fs,bytes,t,i+3);
+        assert(self.edge(fs,bytes,i+4));
+        self.column_get(fs,bytes,i+4,s.push(l[2]).push(l[3]),l[0],arg(0));
+        assert(i+5 < h);
+        assert(self.edge(fs,bytes,i+5));
+        assert(q[i+5].call(fs,q[i+6]));
+        assert(q[i+6].active.vm.frame.base == s.len());
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn name_entry(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,v:ParseVisits)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            parse_write_code(fs,id), operation_site(fs[id as int].code@),
+            0 <= v.load && v.load+9 <= v.header < self.ready.len(),
+            self.parse_write_entry(id,t,v.load+6,0),
+            self.points[v.load+6].heaps.len() > 0, self.points[v.load+6].heaps.last().valid(),
+            self.points[v.load+9].active.slots.len() == 24,
+            self.points[v.load+9].active.slots[5].value < 45056,
+            self.points[v.header].active.vm.frame.pc == 30,
+            self.points[v.header].callers.len() == self.points[v.load+6].callers.len(),
+        ensures self.row_lookup(fs,id,v),
+    {
+        let q = self.points;
+        let i = v.load+6;
+        let h = v.header;
+        self.name_guard(fs,bytes,t,id,i,h);
+        self.name_query(fs,bytes,t,id,i+7,h);
+        self.raw_first(fs,bytes,t,i+12,h);
+        let e = self.raw_exit(i+12);
+        assert(e+1 < h);
+        reveal(operation_site);
+        self.ordinary(fs,bytes,t,e+1);
+        assert(q[e+2].active.slots == q[e+1].active.slots.update(6,q[e].active.vm.stack.last()));
+        reveal(RowTrace::row_lookup);
+    }
+
     // The first field of the actual parse_row call, before any lookup.
     #[verifier::opaque]
     pub open spec fn row_name(self,v:ParseVisits,op:u64) -> bool {
@@ -28621,6 +28779,7 @@ impl RowTrace {
     pub open spec fn row_view_inputs(self,fs:Seq<Function>,id:usize,v:ParseVisits,
         node:crate::business_graph::RawNode,views:Seq<Layout>,k:int,line:u64) -> bool {
         &&& self.row_name(v,node.op)
+        &&& self.row_lookup(fs,id,v)
         &&& self.row_view_buffer(id,v)
         &&& self.row_layout_input(fs,id,v,node.op,line,operand_view(node.refs,0,node.x,views,k).unwrap(),
             operand_view(node.refs,1,node.y,views,k).unwrap(),operand_view(node.refs,2,node.z,views,k).unwrap())
@@ -31712,6 +31871,7 @@ impl RowTrace {
         &&& view_buffer_code(fs,id)
         &&& layout_site(fs,id,called_at(fs,id,204))
         &&& layout_counter(fs,called_at(fs,id,204))
+        &&& operation_site(fs[id as int].code@)
         &&& raw_slot_code(fs,id,143) && flags_code(fs,id)
         &&& number_accum_code(fs,called_at(fs,id,102))
         &&& forall |k:int| 0 <= k < rows.len() ==>
@@ -31946,6 +32106,8 @@ impl RowTrace {
                 &&& forall |j:int| 0 <= j < 12*k ==> (#[trigger] log[j]) == next_edit(c,j)
             }),
         ensures self.parse_write_bound(id,t,rows[k],c,k),
+            self.points[rows[k].load+9].active.slots.len() == 24,
+            self.points[rows[k].load+9].active.slots[5].value == 11*k,
     {
         let v = rows[k];
         let start = parse_write_end(rows,12*k);
@@ -43083,6 +43245,7 @@ impl RowTrace {
         // Bind this call from its positions and the already completed rows.
         // The saved class is still unknown here.
         self.parse_write_bind(fs,bytes,t,row,rows,c,k);
+        self.name_entry(fs,bytes,t,row,rows[k]);
         a.view_buffer_row(self,fs,bytes,t,row,number,rows[k]);
         a.view_three(self,fs,bytes,v,t,row,number,w,rows[k]);
         crate::business_input::bound_row(s,c,nodes,obs,views,k);
