@@ -2696,8 +2696,14 @@ fn clock_entry_prices_layout_work_and_checks_its_counter() {
     assert_eq!(super::check_compiler_entry(over.as_bytes()).unwrap_err(),
         "compiler source: tick row exceeds row budget");
     let counter = "k 1 plus 3 rem >k";
-    for change in ["k 1 plus 4 rem >k", "k 1 plus 3 rem >k 2 >k"] {
-        let bad = COMPILER.replacen(counter,change,1);
+    for (from,change) in [
+        (counter,"k 1 plus 4 rem >k"), (counter,"k 1 plus 3 rem >k 2 >k"),
+        ("k 1 eq if break end","k 1 eq if 0 >op end k 1 eq if break end"),
+        ("views 0 get >x","views 1 get >x"),
+        ("views 0 get >x","0 >op views 0 get >x"),
+        ("views 0 get >x","0 >views views 0 get >x"),
+    ] {
+        let bad = COMPILER.replacen(from,change,1);
         assert_eq!(super::check_compiler_entry(bad.as_bytes()).unwrap_err(),
             "compiler source: unpriced tick row parsing or rendering");
     }
