@@ -4091,7 +4091,7 @@ impl Writers {
 #[cfg(verus_keep_ghost)]
 verus! {
 use crate::control::{frame_prefix, ReplayProgress};
-use crate::procedure::{ReplayState, point, arrived, dispatch_step, step_result, buffer_kind};
+use crate::procedure::{ReplayFiles, ReplayState, point, arrived, dispatch_step, step_result, buffer_kind};
 
 /// The host saves the caller's locals and PC. Its stack here is a ghost
 /// snapshot from before argument transfer, not a second physical stack.
@@ -4099,28 +4099,6 @@ pub struct RowFrame {
     pub id: usize,
     pub vm: ReplayState,
     pub slots: Seq<ReplayWord>,
-}
-
-/// The two entries of the host's in-memory map, as observed at an
-/// instruction boundary. These snapshots are erased from the executable.
-pub struct ReplayFiles {
-    pub rust: Option<Seq<u8>>,
-    pub nodes: Option<Seq<u8>>,
-}
-
-impl ReplayFiles {
-    pub open spec fn at(self, nodes: bool) -> Option<Seq<u8>> {
-        if nodes { self.nodes } else { self.rust }
-    }
-
-    pub open spec fn present(self) -> (bool, bool) {
-        (self.rust.is_some(), self.nodes.is_some())
-    }
-
-    pub open spec fn insert(self, file: crate::procedure::SavedFile) -> Self {
-        if file.nodes { Self { nodes: Some(file.bytes@), ..self } }
-        else { Self { rust: Some(file.bytes@), ..self } }
-    }
 }
 
 pub struct RowPoint {
@@ -4917,8 +4895,10 @@ impl RowPoint {
                 Kind::Op(i) if i <= 11 => b.slots == a.slots
                     && crate::audit_rules::word_result(i, pre[pre.len()-2].value,
                         pre.last().value, post.last().value),
-                Kind::Op(24) => b.slots == a.slots && exists |file: crate::procedure::SavedFile|
-                    #[trigger] self.saved_file(next, file),
+                Kind::Op(24) => b.slots == a.slots && self.heaps.len() > 0
+                    && crate::procedure::save_commit(&self.heaps.last(), a.vm.frame.base,
+                        pre, a.vm.fuel, crate::procedure::ARTIFACT_LIMIT, self.files,
+                        post, ready.fuel, next.files, Ok(())),
                 _ => b.slots == a.slots,
             }
         }
@@ -4994,6 +4974,34 @@ impl RowPoint {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+impl RowFrame {
+    pub open spec fn recorded_control(self, fs: Seq<Function>, b: ReplayState,
+        s: &ReplaySegment, t: &ReplaySegment, out: crate::procedure::DispatchStatus) -> bool {
+        let a = self.vm;
+        crate::procedure::recorded_dispatch(a.stack, a.frame,
+            fs[self.id as int].code@.len() as usize, a.fuel, self.kind(fs),
+            b.stack, b.frame, b.fuel, s, t, out)
+    }
+
+    proof fn branch_receipt(self, fs: Seq<Function>, b: ReplayState,
+        s: &ReplaySegment, t: &ReplaySegment) -> (r: expansion::Receipt)
+        requires self.kind(fs) is If,
+            exists |out: crate::procedure::DispatchStatus|
+                #[trigger] self.recorded_control(fs, b, s, t, out)
+                && out.0 == Ok(ReplayProgress::Moved),
+        ensures step_result::<()>(fs, self.id as int, self.vm, b, Ok(ReplayProgress::Moved)),
+            expansion::transition(s, t, Expansion::Condition(self.vm.stack.last()), r),
+            r.is_ok(), r.unwrap().1.is_some(),
+    {
+        let out = choose |out: crate::procedure::DispatchStatus|
+            #[trigger] self.recorded_control(fs, b, s, t, out)
+            && out.0 == Ok(ReplayProgress::Moved);
+        assert(self.vm.fuel > 0 && self.vm.frame.base < self.vm.stack.len());
+        assert(out.1.is_some());
+        Ok((out.1.unwrap().0, Some(out.1.unwrap().1)))
+    }
+}
+
 impl RowPoint {
     /// For a recording instruction take the interpreter's own successful
     /// operation result and its dispatch. Calls and returns transfer control
@@ -5012,11 +5020,23 @@ impl RowPoint {
                 &&& record_result(k, a.vm, r, s, t)
                 &&& step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved))
             },
+            // Only the production bootstrap replay fixes the mode to 3.
+            // The ordinary compiler uses a separate host observation.
+            Kind::Local(_) | Kind::Op(22 | 27) => {
+                let r = self.dispatch_input(fs, next);
+                &&& *s == *t && self.callers == next.callers && a.id == b.id
+                &&& self.heaps == next.heaps && self.files == next.files
+                &&& crate::procedure::intrinsic_result(k, crate::procedure::REPLAY_MODE,
+                    a.vm.frame.base, a.vm.stack, a.slots, a.vm.fuel, r.stack, b.slots, r.fuel, Ok(()))
+                &&& step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved))
+            },
             Kind::If(_) => {
-                let e = Expansion::Condition(a.vm.stack.last());
-                &&& self.vm_step(fs, bytes, next)
-                &&& exists |r: expansion::Receipt| #[trigger] expansion::transition(s, t, e, r)
-                    && r.is_ok() && r.unwrap().1.is_some()
+                &&& self.callers == next.callers && a.id == b.id
+                &&& self.heaps == next.heaps && a.slots == b.slots
+                &&& self.files == next.files
+                &&& exists |out: crate::procedure::DispatchStatus|
+                    #[trigger] a.recorded_control(fs, b.vm, s, t, out)
+                    && out.0 == Ok(ReplayProgress::Moved)
             },
             _ => *s == *t && self.vm_step(fs, bytes, next),
         }
@@ -5031,6 +5051,10 @@ impl RowPoint {
         let k = a.kind(fs);
         match k {
             Kind::Op(0..=11 | 25 | 26) => recorded_value(k, a.vm.stack, b.vm.stack.last(), t),
+            Kind::Op(27) => *s == *t && b.vm.fuel + 2 == a.vm.fuel
+                && b.vm.stack == a.vm.stack.push(ReplayWord { value: 3, origin: None }),
+            Kind::Op(22) => *s == *t && b.vm.fuel + 2 == a.vm.fuel
+                && a.vm.frame.base < a.vm.stack.len() && b.vm.stack == a.vm.stack.drop_last(),
             Kind::If(dst) => {
                 let taken = a.vm.stack.last().value != 0;
                 &&& a.vm.stack.len() > a.vm.frame.base
@@ -5058,10 +5082,24 @@ impl RowPoint {
                 record_output(k, a.vm, r, s, t);
                 assert(self.data_done(fs, bytes, next, r));
             },
+            Kind::Local(_) | Kind::Op(22 | 27) => {
+                crate::audit_rules::mode_row();
+                crate::audit_rules::drop_row();
+                let r = self.dispatch_input(fs, next);
+                assert(ext_equal(a.vm.stack.take(a.vm.stack.len() as int), a.vm.stack));
+                if k == Kind::Op(22) {
+                    assert(a.vm.frame.base < a.vm.stack.len());
+                    assert(ext_equal(a.vm.stack.take(a.vm.stack.len()-1), a.vm.stack.drop_last()));
+                    assert(b.vm.stack == a.vm.stack.drop_last());
+                } else if k == Kind::Op(27) {
+                    crate::procedure::replay_mode();
+                    assert(b.vm.stack == a.vm.stack.push(ReplayWord { value: 3, origin: None }));
+                }
+                assert(self.data_done(fs, bytes, next, r));
+            },
             Kind::If(_) => {
                 let e = Expansion::Condition(a.vm.stack.last());
-                let r = choose |r: expansion::Receipt| #[trigger] expansion::transition(s, t, e, r)
-                    && r.is_ok() && r.unwrap().1.is_some();
+                let r = a.branch_receipt(fs, b.vm, s, t);
                 let start = choose |start: ReplaySegment|
                     #[trigger] expansion::ready(s, &start, expansion::cost(e), Ok(r.unwrap().0))
                     && start.shaped() && expansion::emitted(&start, t, e, r.unwrap().1.unwrap());
@@ -5119,6 +5157,12 @@ impl RowPoint {
         let ready = choose |r: ReplayState| #[trigger] self.data_done(fs, bytes, next, r)
             && step_result::<()>(fs, a.id as int, r, next.active.vm, Ok(ReplayProgress::Moved));
         assert(self.data_done(fs, bytes, next, ready));
+        let f = choose |f: crate::procedure::SavedFile|
+            #[trigger] crate::procedure::save_transition(&self.heaps.last(), a.vm.frame.base,
+                a.vm.stack, a.vm.fuel, crate::procedure::ARTIFACT_LIMIT, self.files.present(),
+                ready.stack, ready.fuel, Ok(f)) && self.files.at(f.nodes).is_none()
+                && next.files == self.files.insert(f);
+        assert(self.saved_file(next, f));
     }
 }
 
@@ -5288,7 +5332,7 @@ pub proof fn record_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
 pub enum RecordFault {
     Numeric(crate::procedure::NumericStatus),
     Explicit(crate::procedure::RawStatus),
-    Condition(Result<ReplayProgress<ReplayWord>, crate::scalar_closure::SealFault>),
+    Condition(crate::procedure::DispatchStatus),
 }
 
 impl RecordFault {
@@ -5308,13 +5352,8 @@ impl RecordFault {
                 && crate::procedure::raw_instruction(k, s, t, a.frame.base,
                     a.stack, b.stack, a.fuel, b.fuel, out),
             Self::Condition(out) => {
-                &&& k is If && out != Ok(ReplayProgress::Moved)
-                &&& step_result(fs, p.id as int, a, b, out)
-                &&& match out {
-                    Err(e) => expansion::transition(s, t, Expansion::Condition(a.stack.last()), Err(e)),
-                    Ok(ReplayProgress::Fuel) => *s == *t,
-                    _ => true,
-                }
+                &&& k is If && out.0 != Ok(ReplayProgress::Moved)
+                &&& p.recorded_control(fs, b, s, t, out)
             },
         }
     }
@@ -5374,7 +5413,8 @@ impl RecordFault {
                     }
                 },
             },
-            Self::Condition(out) => *t == *s && (out.is_err() || out == Ok(ReplayProgress::Fuel)),
+            Self::Condition(out) => *t == *s && out.1.is_none()
+                && (out.0.is_err() || out.0 == Ok(ReplayProgress::Fuel)),
         }
     }
 }
@@ -5444,7 +5484,7 @@ pub proof fn record_stop(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
             }
         },
         RecordFault::Condition(out) => {
-            dispatch_step(fs, PRIMITIVES@, p.id as int, a, a, after, out);
+            dispatch_step(fs, PRIMITIVES@, p.id as int, a, a, after, out.0);
             assert(ext_equal(a.stack.take(a.stack.len() as int), a.stack));
         },
     }
@@ -5532,8 +5572,7 @@ proof fn record_edge_segments(fs: Seq<Function>, bytes: Seq<u8>, point: RowPoint
         },
         Kind::If(_) => {
             let e = Expansion::Condition(a.stack.last());
-            let r = choose |r: expansion::Receipt| #[trigger] expansion::transition(s, t, e, r)
-                && r.is_ok() && r.unwrap().1.is_some();
+            let r = point.active.branch_receipt(fs, next.active.vm, s, t);
             expansion_segments(s, t, e, r);
         },
         _ => {
@@ -5666,7 +5705,7 @@ impl crate::procedure::ReplayStart {
             },
             callers: Seq::empty(),
             heaps: seq![self.heap],
-            files: ReplayFiles { rust: None, nodes: None },
+            files: self.files.view(),
         }
     }
 
@@ -5776,6 +5815,11 @@ impl crate::procedure::ReplayStart {
             record_edges(fs, bytes, v, seg),
         ensures record_run(fs, bytes, v, seg), vm_prefix(fs, bytes, v),
             seg[0].number() == 0, seg[0].nodes().len() == 0,
+            v[0].files == (ReplayFiles { rust: None, nodes: None }),
+            forall |i:int| 0 <= i < v.len()-1 && #[trigger] v[i].active.kind(fs) == Kind::Op(27)
+                ==> v[i+1].active.vm.stack == v[i].active.vm.stack.push(
+                        ReplayWord { value: 3, origin: None })
+                    && v[i+1].active.vm.fuel + 2 == v[i].active.vm.fuel,
             v[0].active.id + 1 == fs.len(), v[0].active.vm.frame.depth == 1,
             v[0].heaps[0].words()[1]@ == Seq::new(bytes.len(), |i: int| bytes[i] as u64),
             3 + vm_spent(fs, v, (v.len()-1) as nat) + v.last().active.vm.fuel == budget,
@@ -5783,6 +5827,12 @@ impl crate::procedure::ReplayStart {
     {
         assert(vm_entry(fs, v));
         record_prefix(fs, bytes, v, seg);
+        assert forall |i:int| 0 <= i < v.len()-1 && #[trigger] v[i].active.kind(fs) == Kind::Op(27)
+            implies v[i+1].active.vm.stack == v[i].active.vm.stack.push(
+                    ReplayWord { value: 3, origin: None })
+                && v[i+1].active.vm.fuel + 2 == v[i].active.vm.fuel by {
+            assert(v[i].record_answer(fs, v[i+1], &seg[i], &seg[i+1]));
+        }
     }
 
     /// The host supplies actual snapshots, the terminal dispatch and the
@@ -5861,16 +5911,17 @@ impl crate::procedure::ReplayStart {
     #[verifier::spinoff_prover]
     pub proof fn rejected_save(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
         v: Seq<RowPoint>, seg: Seq<ReplaySegment>, stack: Seq<ReplayWord>, left: usize,
-        fault: crate::procedure::DataFault<crate::procedure::SaveFault>)
+        files: ReplayFiles, fault: crate::procedure::DataFault<crate::procedure::SaveFault>)
         requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
             record_edges(fs, bytes, v, seg), v.last().active.kind(fs) == Kind::Op(24),
             ({
                 let p = v.last();
                 let a = p.active.vm;
-                crate::procedure::save_transition(&p.heaps.last(), a.frame.base, a.stack, a.fuel,
-                    crate::procedure::ARTIFACT_LIMIT, p.files.present(), stack, left, Err(fault))
+                crate::procedure::save_commit(&p.heaps.last(), a.frame.base, a.stack, a.fuel,
+                    crate::procedure::ARTIFACT_LIMIT, p.files, stack, left, files, Err(fault))
             }),
-        ensures forall |next:RowPoint| !(#[trigger] v.last().vm_step(fs, bytes, next)),
+        ensures files == v.last().files,
+            forall |next:RowPoint| !(#[trigger] v.last().vm_step(fs, bytes, next)),
             ({
                 let p = v.last();
                 let a = p.active.vm;

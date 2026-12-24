@@ -1801,7 +1801,7 @@ fn clock_trials_include_each_slot_at_its_proved_threshold() {
             let first = run(&source.replace("24320 >sel", "0 drop 24320 >sel"));
             assert_eq!(first.files, base.files);
             assert_eq!(first.stats.ticks - base.stats.ticks, if count >= 19 { 3 } else { 0 });
-            assert_eq!(base.files["program.rs"], b" 65280");
+            assert_eq!(base.files.rust.as_deref().unwrap(), b" 65280");
             assert_eq!(base.files, charged.files);
             assert_eq!(charged.stats.ticks - base.stats.ticks, if count == 22 { 3 } else { 0 });
         }
@@ -1863,7 +1863,7 @@ fn clock_meter_checks_short_prefix_cutoffs() {
         let test = Meter::parse(&input);
         let result = super::replay::replay(&test.functions, input.as_bytes(), FUEL_PER_ROW as usize);
         if valid {
-            assert_eq!(result.unwrap().files["program.rs"], b" 61184");
+            assert_eq!(result.unwrap().files.rust.as_deref().unwrap(), b" 61184");
         } else {
             assert!(result.err().unwrap().contains("tick limit exceeded"));
         }
@@ -2455,8 +2455,8 @@ fn replay_columns(input: &str) -> (String, String) {
 
 fn replay_artifacts(input: &str) -> (String, String, String) {
     let run = replay_column_run(COMPILER, input);
-    let spec = String::from_utf8(run.files["program.rs"].clone()).unwrap();
-    let joined = String::from_utf8(run.files["program.nodes"].clone()).unwrap();
+    let spec = String::from_utf8(run.files.rust.unwrap()).unwrap();
+    let joined = String::from_utf8(run.files.nodes.unwrap()).unwrap();
     let (proof, nodes) = joined.split_once('\0').unwrap();
     (spec, proof.to_owned(), nodes.to_owned())
 }
@@ -2812,7 +2812,7 @@ fn clock_only_100_covers_each_wide_alignment() {
         let test = Meter::parse(&source);
         let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
-        assert_eq!(run.files["program.rs"], b" 65280", "wide alignment {shift}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), b" 65280", "wide alignment {shift}");
     }
 }
 
@@ -2835,7 +2835,7 @@ fn clock_only_100_rolls_packed_prefixes_without_spilling() {
         let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
         let flag: &[u8] = if first.is_some() { b" 4096" } else { b" 0" };
-        assert_eq!(run.files["program.rs"], flag, "{a}/{b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), flag, "{a}/{b}");
     }
 }
 
@@ -2852,7 +2852,7 @@ fn clock_hard_skips_runs_with_an_arbitrary_low_tail() {
     );
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize).unwrap();
-    assert_eq!(run.files["program.rs"], b" 24320");
+    assert_eq!(run.files.rust.as_deref().unwrap(), b" 24320");
     let code = &test.functions[test.indices["clock_hard"]].code;
     assert!(code.iter().filter(|ins| ins.kind == Kind::Loop)
         .all(|ins| !run.stats.loop_visits.contains_key(&ins.pos)));
@@ -2884,7 +2884,7 @@ fn clock_hard_finishes_101_after_reduced_prefixes() {
                 }
             }
         });
-        assert_eq!(run.files["program.rs"], format!(" {expected}").as_bytes(), "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), format!(" {expected}").as_bytes(), "{a} / {b}");
         let visits = test.functions[test.indices["clock_hard"]].code.iter()
             .filter(|ins| ins.kind == Kind::Loop)
             .map(|ins| run.stats.loop_visits.get(&ins.pos).copied().unwrap_or(0)).sum::<usize>();
@@ -2919,15 +2919,15 @@ fn clock_last_counts_the_reduction_that_supplies_111() {
         super::replay::replay(&test.functions, bytes.as_bytes(), COMPILER_FUEL as usize).unwrap()
     };
     let base = run(&src);
-    assert_eq!(base.files["program.rs"], b" 65280");
+    assert_eq!(base.files.rust.as_deref().unwrap(), b" 65280");
     let trial = "n b meet n b minus meet if 32768 return end";
     let charged = run(&src.replace(trial, &format!("0 drop {trial}")));
     assert_eq!(charged.stats.ticks - base.stats.ticks, 3);
     assert_eq!(charged.files, base.files);
     let omitted = run(&src.replace(trial, ""));
-    assert_eq!(omitted.files["program.rs"], b" 32512");
+    assert_eq!(omitted.files.rust.as_deref().unwrap(), b" 32512");
     let skipped = run(&src.replace("a 2 shr b lt if p b clock_111", "a 3 shr b lt if p b clock_111"));
-    assert_eq!(skipped.files["program.rs"], b" 32512");
+    assert_eq!(skipped.files.rust.as_deref().unwrap(), b" 32512");
 }
 
 #[test]
@@ -2974,7 +2974,7 @@ fn clock_hard_checks_111_across_unreduced_prefixes() {
             if k != 0 { actual |= row.inputs.contains(&[1, 1, 1]); }
         });
         assert_eq!(added, actual, "{a} / {b}");
-        assert_eq!(run.files["program.rs"], if added { b" 65280" } else { b" 32512" }, "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), if added { b" 65280" } else { b" 32512" }, "{a} / {b}");
         let code = &test.functions[test.indices["clock_111"]].code;
         let entry = code.iter().find(|ins| ins.kind == Kind::Loop).unwrap();
         let count = run.stats.loop_visits.get(&entry.pos).copied().unwrap_or(0);
@@ -3020,7 +3020,7 @@ fn clock_hard_visits_two_narrow_prefixes_per_iteration() {
                 }
             }
         });
-        assert_eq!(run.files["program.rs"], format!(" {expected}").as_bytes(), "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), format!(" {expected}").as_bytes(), "{a} / {b}");
         let visits = test.functions[test.indices["clock_hard"]].code.iter()
             .filter(|ins| ins.kind == Kind::Loop)
             .map(|ins| run.stats.loop_visits.get(&ins.pos).copied().unwrap_or(0)).sum::<usize>();
@@ -3070,7 +3070,7 @@ fn clock_hard_matches_restoring_trials_for_each_initial_mask() {
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
-    assert_eq!(run.files["program.rs"], expected.as_bytes());
+    assert_eq!(run.files.rust.as_deref().unwrap(), expected.as_bytes());
 }
 
 #[test]
@@ -3092,7 +3092,7 @@ fn clock_short_combines_proved_prefix_runs_without_loop_visits() {
         let test = Meter::parse(&source);
         let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
-        assert_eq!(run.files["program.rs"], format!(" {want}").as_bytes(), "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), format!(" {want}").as_bytes(), "{a} / {b}");
         assert!(test.functions[test.indices["clock_slots"]].code.iter()
             .filter(|ins| ins.kind == Kind::Loop)
             .all(|ins| !run.stats.loop_visits.contains_key(&ins.pos)), "{a} / {b}");
@@ -3112,7 +3112,7 @@ fn clock_short_witnesses_110_before_scanning_the_prefixes() {
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
-    assert_eq!(run.files["program.rs"], b" 32512");
+    assert_eq!(run.files.rust.as_deref().unwrap(), b" 32512");
     assert!(run.stats.ticks < 4_800, "{} ticks", run.stats.ticks);
 }
 
@@ -3848,7 +3848,7 @@ fn actual_machine_body_replays_under_bound() {
             (harness.indices["machine"], 0),
         ]));
         let ticks = run.stats.ticks as u64 - without_machine;
-        assert_eq!(run.files["program.rs"], expected.as_bytes());
+        assert_eq!(run.files.rust.as_deref().unwrap(), expected.as_bytes());
         assert!(ticks <= MACHINE_FUEL_BOUND);
         counts.push(ticks);
         if allocations == 5 {
@@ -3990,7 +3990,7 @@ fn publication_native_rules_reject_shadowing_in_runtime() {
         let functions = source::parse(harness.as_bytes()).unwrap();
         let run = super::replay::replay(&functions, harness.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
-        let rust = std::str::from_utf8(&run.files["program.rs"]).unwrap();
+        let rust = std::str::from_utf8(run.files.rust.as_deref().unwrap()).unwrap();
         let (_, methods) = rust.split_once("fn io_check(").unwrap();
         let (io_check, _) = methods.split_once("fn read_into(").unwrap();
         let cleanup_at = io_check.find(cleanup).unwrap_or_else(|| panic!("{io_check}"));
@@ -4201,7 +4201,7 @@ fn ordinary_front_index_resolves_the_catalogue_and_rejects_collisions() {
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
-    assert_eq!(run.files["program.rs"], expected.as_bytes());
+    assert_eq!(run.files.rust.as_deref().unwrap(), expected.as_bytes());
     let error = replay_front(COMPILER, "plus 0 0 0\n# skip\nplvs 0 0 0", COMPILER_FUEL as usize)
         .unwrap_err();
     assert!(error.ends_with("unknown operation on line 3"), "{error}");
@@ -4260,7 +4260,7 @@ fn replay_number(compiler: &str, input: &[u8], start: usize, base: u64)
     let result = super::replay::replay(&meter.functions, source.as_bytes(), COMPILER_FUEL as usize)?;
     let number = &meter.functions[meter.indices["number"]];
     let loop_pos = number.code.iter().find(|i| matches!(i.kind, Kind::Loop)).unwrap().pos;
-    let value = std::str::from_utf8(&result.files["program.rs"]).unwrap().parse().unwrap();
+    let value = std::str::from_utf8(result.files.rust.as_deref().unwrap()).unwrap().parse().unwrap();
     Ok((value, result.stats.loop_visits[&loop_pos]))
 }
 

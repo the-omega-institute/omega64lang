@@ -1,6 +1,6 @@
 use omega64lang_core::audit_rules::K5_ROWS as ROWS;
-use omega64lang_core::scalar_closure::expansion::Expansion;
-use omega64lang_core::procedure::{numeric_step, raw_step, DataFault, Kind, NumericFault};
+use omega64lang_core::control::{ReplayFrame, ReplayProgress};
+use omega64lang_core::procedure::{dispatch, numeric_step, raw_step, DataFault, Kind, NumericFault};
 pub use omega64lang_core::control::ReplayWord as Word;
 use omega64lang_core::scalar_closure::{RawEvent, ReplaySegment, Seal, SealFault};
 use std::time::{Duration, Instant};
@@ -52,13 +52,28 @@ impl Trace {
         self.stats.edges += edges;
     }
 
-    // verus-boundary edc78f2b84b23c9a8285d829c346000184788f842be9a6cc2a12cd8555ef8677 将分支弹出的字交给三行非零检查，控制步骤单独决定跳转。
+    // verus-boundary 7ccd3ee0d1fbb695265744fae5164d44076b9497c26d4085301907249c66e881 将活动段交给已核验的控制分派，累计其实际封段与引用，翻译原始错误。
+    #[inline]
+    pub fn dispatch(&mut self, stack: &mut Vec<Word>, frame: &mut ReplayFrame, len: usize,
+        fuel: &mut usize, kind: Kind) -> Result<ReplayProgress<Word>, String>
+    {
+        let began = (matches!(kind, Kind::If(_)) && self.segment.rows() > ROWS - 3)
+            .then(Instant::now);
+        let (out, event) = dispatch(stack, frame, len, fuel, kind, &mut self.segment);
+        if let Some((sealed, (_, edges))) = event {
+            self.charge(sealed, edges, began);
+        }
+        out.map_err(|e| self.diagnostic(e))
+    }
+
+    #[cfg(test)]
     pub fn condition(&mut self, word: Word) -> Result<(), String> {
-        let began = (self.segment.rows() > ROWS - 3).then(Instant::now);
-        let (sealed, written) = self.segment.expand(Expansion::Condition(word))
-            .map_err(|e| self.diagnostic(e))?;
-        let (_, edges) = written.ok_or("missing K5 condition")?;
-        self.charge(sealed, edges, began);
+        let mut stack = vec![word];
+        let mut frame = ReplayFrame { pc: 0, base: 0, depth: 1 };
+        let mut fuel = 1;
+        let out = self.dispatch(&mut stack, &mut frame, 3, &mut fuel, Kind::If(2))?;
+        assert!(matches!(out, ReplayProgress::Moved));
+        assert_eq!((frame.pc, fuel, stack.len()), (if word.value == 0 { 2 } else { 1 }, 0, 0));
         Ok(())
     }
 

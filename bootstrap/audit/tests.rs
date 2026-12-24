@@ -157,6 +157,9 @@ fn control_precedes_stack_fault_and_elides_unchosen_edges() {
 fn replay_requires_self_outputs_and_zero_return() {
     for (input, expected) in [
         (SELF, "replay -> program.rs"),
+        (b"fn main | : `program.nodes` 1 save 0 ;", "replay did not save program.rs"),
+        (b"fn main | : `program.rs` buf save 0 ;",
+            "replay -> program.rs: line 1, byte 0: expected EOF, got 0x2f"),
         (b"fn main | : 7 ;".as_slice(), "main returned 7"),
         (
             b"fn main | : 0 ;".as_slice(),
@@ -568,8 +571,8 @@ fn main | index data copy :
 "#;
     let functions = source::parse(input).unwrap();
     let result = replay(&functions, input, 500_000_000).unwrap();
-    assert_eq!(result.files["program.rs"], b"AaCAB5");
-    assert_eq!(result.files["program.nodes"], input);
+    assert_eq!(result.files.rust.as_deref(), Some(b"AaCAB5".as_slice()));
+    assert_eq!(result.files.nodes.as_deref(), Some(input.as_slice()));
     assert!(result.k5.rows > 20);
     assert!(result.k5.edges > 10);
     assert_eq!(result.k5.raw_invalid, 1);
@@ -684,39 +687,134 @@ fn primitive_results_must_match_the_declared_arity_even_in_release() {
 
 #[test]
 fn condition_records_the_exact_popped_word_before_committing_the_edge() {
-    use omega64lang_core::control::{ReplayFrame, ReplayProgress, ReplayWord};
+    use omega64lang_core::audit_rules::K5_ROWS;
+    use omega64lang_core::control::{ReplayFrame, ReplayProgress};
     use omega64lang_core::procedure::{dispatch, Kind};
+    use omega64lang_core::scalar_closure::{empty_segment, Failure, Seal, SealFault};
+
     let frame = ReplayFrame { pc: 2, base: 1, depth: 2 };
+    let caller = literal(17);
     for value in [0, 1, 1 << 63, u64::MAX] {
-        let word = ReplayWord { value, origin: Some((7, 31)) };
-        for (ticks, target, record) in [
-            (0, 5, Ok(())), (1, 5, Err("trace")), (1, 5, Ok(())),
-            (1, 6, Err("trace")), (1, 6, Ok(())),
-        ] {
-            let mut current = frame;
-            let mut stack = vec![literal(17), word];
-            let mut left = ticks;
-            let mut seen = None;
-            let out = dispatch(&mut stack, &mut current, 6, &mut left, Kind::If(target), |w| {
-                seen = Some(w);
-                record
-            });
-            assert_eq!(seen, (ticks > 0).then_some(word));
-            assert_eq!(left, 0);
-            assert_eq!(stack, if ticks == 0 { vec![literal(17), word] } else { vec![literal(17)] });
-            let mut expected = frame;
-            if ticks == 0 {
-                assert!(matches!(out, Ok(ReplayProgress::Fuel)));
-            } else if record.is_err() {
-                assert!(matches!(out, Err("trace")));
-            } else if target == 6 {
-                assert!(matches!(out, Ok(ReplayProgress::InvalidTarget)));
-            } else {
-                expected.pc = if value == 0 { 5 } else { 3 };
-                assert!(matches!(out, Ok(ReplayProgress::Moved)));
+        for target in [5, 6, 2] {
+            for sourced in [false, true] {
+                let mut segment = empty_segment();
+                let word = if sourced {
+                    segment.record(22, [literal(value), literal(0), literal(0)], value).unwrap().0
+                } else {
+                    literal(value)
+                };
+                let mut stack = vec![caller, literal(9), word];
+                let mut current = frame;
+                let mut left = 2;
+                let (out, receipt) = dispatch(
+                    &mut stack, &mut current, 6, &mut left, Kind::If(target), &mut segment,
+                );
+                let mut expected = frame;
+                if target == 5 {
+                    expected.pc = if value == 0 { 5 } else { 3 };
+                    assert!(matches!(out, Ok(ReplayProgress::Moved)));
+                } else {
+                    assert!(matches!(out, Ok(ReplayProgress::InvalidTarget)));
+                }
+                assert_eq!(current, expected);
+                assert_eq!(stack, [caller, literal(9)]);
+                assert_eq!(left, 1);
+                let (sealed, (condition, edges)) = receipt.unwrap();
+                assert_eq!(sealed, None);
+                assert_eq!(condition.value, u64::from(value != 0));
+                let rows = 3 + usize::from(sourced);
+                assert_eq!(condition.origin, Some((0, rows as u64 - 1)));
+                assert_eq!(edges, if sourced { 4 } else { 2 });
+                assert_eq!((segment.ordinal(), segment.rows()), (0, rows));
+                // Check that the prefix and result still resolve to the original values.
+                let (_, refs) = segment.record(
+                    22, [word, condition, literal(0)], value.wrapping_add(condition.value),
+                ).unwrap();
+                assert_eq!(refs, if sourced { 3 } else { 2 });
+                assert_eq!(segment.seal().unwrap(), Seal { rows: rows + 1, scalar: true });
             }
-            assert_eq!(current, expected);
         }
+    }
+
+    for rows in K5_ROWS - 3..=K5_ROWS {
+        let mut segment = empty_segment();
+        for _ in 1..rows {
+            segment.record(22, [literal(0); 3], 0).unwrap();
+        }
+        let word = segment.record(22, [literal(1), literal(0), literal(0)], 1).unwrap().0;
+        let mut stack = vec![caller, word];
+        let mut current = frame;
+        let mut left = 1;
+        let (out, receipt) = dispatch(
+            &mut stack, &mut current, 6, &mut left, Kind::If(5), &mut segment,
+        );
+        assert!(matches!(out, Ok(ReplayProgress::Moved)));
+        assert_eq!(current, ReplayFrame { pc: 3, ..frame });
+        assert_eq!(stack, [caller]);
+        assert_eq!(left, 0);
+        let (sealed, (condition, edges)) = receipt.unwrap();
+        let rollover = rows > K5_ROWS - 3;
+        let ordinal = usize::from(rollover);
+        let count = if rollover { 3 } else { K5_ROWS };
+        assert_eq!(sealed, rollover.then_some(Seal { rows, scalar: true }));
+        assert_eq!((segment.ordinal(), segment.rows()), (ordinal, count));
+        assert_eq!(condition.value, 1);
+        assert_eq!(condition.origin, Some((ordinal, count as u64 - 1)));
+        assert_eq!(edges, if rollover { 2 } else { 4 });
+        assert_eq!(segment.seal().unwrap(), Seal { rows: count, scalar: true });
+    }
+
+    // The host must count the receipt even when the target is rejected.
+    let mut segment = empty_segment();
+    for _ in 0..K5_ROWS {
+        segment.record(22, [literal(0); 3], 0).unwrap();
+    }
+    let mut trace = super::k5::Trace::from_segment(segment);
+    let mut stack = vec![caller, literal(0)];
+    let mut current = frame;
+    let mut left = 1;
+    let out = trace.dispatch(&mut stack, &mut current, 6, &mut left, Kind::If(6));
+    assert!(matches!(out, Ok(ReplayProgress::InvalidTarget)));
+    assert_eq!((stack, current, left), (vec![caller], frame, 0));
+    let stats = trace.finish().unwrap();
+    assert_eq!((stats.segments, stats.rows, stats.edges), (2, K5_ROWS as u64 + 3, 2));
+
+    // A bad full segment distinguishes a skipped write from an attempted seal.
+    for (ticks, has_word, target) in [
+        (0, true, 5), (0, false, 6), (2, false, 6), (2, true, 5), (2, true, 6),
+    ] {
+        let mut segment = empty_segment();
+        segment.record(22, [literal(0); 3], 1).unwrap();
+        for _ in 1..K5_ROWS {
+            segment.record(22, [literal(0); 3], 0).unwrap();
+        }
+        let fault = SealFault::Rejected(true, Failure::Rule(0));
+        let mut stack = vec![caller];
+        if has_word {
+            stack.push(literal(0));
+        }
+        let mut current = frame;
+        let mut left = ticks;
+        let (out, receipt) = dispatch(
+            &mut stack, &mut current, 6, &mut left, Kind::If(target), &mut segment,
+        );
+        if ticks == 0 {
+            assert!(matches!(out, Ok(ReplayProgress::Fuel)));
+        } else if !has_word {
+            assert!(matches!(out, Ok(ReplayProgress::EmptyFrame)));
+        } else {
+            assert_eq!(out.err(), Some(fault));
+        }
+        assert_eq!(current, frame);
+        assert_eq!(left, ticks.saturating_sub(1));
+        if ticks == 0 && has_word {
+            assert_eq!(stack, [caller, literal(0)]);
+        } else {
+            assert_eq!(stack, [caller]);
+        }
+        assert_eq!(receipt, None);
+        assert_eq!((segment.ordinal(), segment.rows()), (0, K5_ROWS));
+        assert_eq!(segment.seal(), Err(fault));
     }
 }
 

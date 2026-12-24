@@ -97,16 +97,16 @@ fn check_binding(
     )
 }
 
-// verus-boundary dff59775498748a7780ded8a24a285a2f00c956f2bba4cee17ef09a47f681f6d 从原始 S 解析并以 mode=3 独立重放。按重放所存的字节核对整个 program.rs（含运行时前缀）和 program.nodes。分段闭合结果和错误由重放返回。
+// verus-boundary 8195dbefac6e6c1641d4a87f1160f4edf3d37cfd77fee2395a987c952e0173d2 从原始 S 解析并以 mode=3 独立重放。按重放所存的字节核对整个 program.rs（含运行时前缀）和 program.nodes。分段闭合结果和错误由重放返回。
 fn audit(input: &[u8], rust: &[u8], nodes: &[u8]) -> Result<replay::Run, String> {
     let program = source::parse(input)?;
     check_binding(&program, input, rust, nodes)?;
     let run = replay::replay(&program, input, replay::TICK_LIMIT)?;
-    for (name, actual) in [("program.rs", rust), ("program.nodes", nodes)] {
-        let replayed = run
-            .files
-            .get(name)
-            .ok_or_else(|| format!("replay did not save {name}"))?;
+    for (name, actual, saved) in [
+        ("program.rs", rust, &run.files.rust),
+        ("program.nodes", nodes, &run.files.nodes),
+    ] {
+        let replayed = saved.as_deref().ok_or_else(|| format!("replay did not save {name}"))?;
         compare(&format!("replay -> {name}"), replayed, actual)?;
     }
     Ok(run)

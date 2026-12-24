@@ -1,5 +1,7 @@
 use super::k5::{self, Trace, Word};
-use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
+use super::source::{Function, Kind, VALUE_LIMIT};
+#[cfg(test)]
+use super::source::PRIMITIVES;
 use super::ARTIFACT_LIMIT;
 use omega64lang_core::audit_rules::valid_handle;
 #[cfg(test)]
@@ -8,11 +10,18 @@ use omega64lang_core::buffer_rules::{HeapFault, ReplayHeap};
 #[cfg(test)]
 use omega64lang_core::buffer_rules::empty_replay_heap;
 use omega64lang_core::charge;
+#[cfg(test)]
+use omega64lang_core::control::literal;
 use omega64lang_core::control::{
-    literal, Fault, LocalFault, ReplayFrame,
+    Fault, LocalFault, ReplayFrame,
     ReplayProgress,
 };
-use omega64lang_core::procedure::{buffer_step, data_step, dispatch, enter_function, BufferFault, DataFault};
+#[cfg(test)]
+use omega64lang_core::procedure::data_step;
+use omega64lang_core::procedure::{
+    buffer_step, enter_function, intrinsic_step, BufferFault, DataFault, ReplayOutputs, REPLAY_MODE,
+};
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
@@ -139,7 +148,7 @@ pub struct Stats {
 }
 
 pub struct Run {
-    pub files: BTreeMap<String, Vec<u8>>,
+    pub files: ReplayOutputs,
     pub stats: Stats,
     pub k5: k5::Stats,
 }
@@ -148,13 +157,13 @@ struct Interpreter<'a> {
     functions: &'a [Function],
     bytes: &'a [u8],
     heap: ReplayHeap,
-    files: BTreeMap<String, Vec<u8>>,
+    files: ReplayOutputs,
     fuel: usize,
     trace: Trace,
     stats: Stats,
 }
 
-// verus-boundary 44f605a0d3c0b55d7a5d74de6e9a80fc18a92087722ecc1bec2290e8ee241dd3 翻译启动错误，将已验证的初始堆、段、燃料与主帧交给宿主。主函数须返回零且末段核验成功才能交出内存产物与统计。
+// verus-boundary b176722bd7168ffd8ad24234d80df6bbb68e62b4a8d4b48f3e0146fd2aad9bae 翻译启动错误，将已验证的初始堆、段、空输出、燃料与主帧交给宿主。主函数须返回零且末段核验成功才能交出内存产物与统计。
 pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
     use omega64lang_core::procedure::{begin_replay, StartFault};
     let mut root = begin_replay(functions, bytes, fuel).map_err(|e| match e {
@@ -166,7 +175,7 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
         functions,
         bytes,
         heap: root.heap,
-        files: BTreeMap::new(),
+        files: root.files,
         fuel: root.fuel,
         trace: Trace::from_segment(root.segment),
         stats: Stats { ticks: fuel - root.fuel, ..Stats::default() },
@@ -205,7 +214,7 @@ impl Interpreter<'_> {
             .ok_or_else(|| "non-byte cell in text buffer".into())
     }
 
-    // verus-boundary 2256c89f3c2d0b63c0744b671cf6d78b0f75ac8f0bb6a0207bc7cac92004b432 转换取指诊断并保留深度错误的计数。将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
+    // verus-boundary bfb9898141300043b508bf8028fed6e37a17146814b3856467cafd13013d9336 转换取指诊断并保留深度错误的计数。将活动状态与段交给经核验的分派步骤，累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -281,9 +290,8 @@ impl Interpreter<'_> {
                 _ => "invalid control target",
             };
             let before = self.fuel;
-            let result = dispatch(
+            let result = self.trace.dispatch(
                 stack, &mut frame, function.code.len(), &mut self.fuel, instruction.kind,
-                |word| self.trace.condition(word),
             );
             self.stats.ticks += before - self.fuel;
             match result.map_err(position)? {
@@ -347,7 +355,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary e0c2d4b5e05290f8175542b4808d79c729d22b750729762de6d8b3ec5c7cb968 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5、保存、必停的 fail 或宿主步骤。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
+    // verus-boundary dddcd0667277157acc3b725aa2267f8960d3bd7a3588b1525ef173ec0afc0039 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5、保存、必停的 fail 或局部操作、丢弃与模式读取。生产模式固定为 3，测试可注入模式。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
     fn step(
         &mut self,
         kind: Kind,
@@ -407,11 +415,11 @@ impl Interpreter<'_> {
                     },
                 }))
             } else {
-                data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
-                    |_, _| match kind {
-                        Kind::Op(op) => self.operation(op),
-                        _ => unreachable!("only remaining primitives call the host"),
-                    }).map_err(|e| data_error(e, |message| message))
+                let mode = REPLAY_MODE;
+                #[cfg(test)]
+                let mode = self.stats.host_mode.unwrap_or(mode);
+                intrinsic_step(kind, mode, stack, slots, prefix, &mut left)
+                    .map_err(|e| data_error(e, |()| unreachable!("intrinsics have no host errors")))
             },
         };
         self.stats.ticks += self.fuel - left;
@@ -419,33 +427,17 @@ impl Interpreter<'_> {
         result
     }
 
-    // verus-boundary 62d5d627bbcc9d22dae08ea444fc6f736cf95c69fe201072e4090ffcea21c061 处理丢弃与模式读取。生产重放固定模式 3，仅在测试中注入宿主的其他模式。
-    fn operation(&self, op: usize) -> Result<Option<Word>> {
-        let out = match op {
-            22 => return Ok(None),
-            #[cfg(test)]
-            27 => literal(self.stats.host_mode.unwrap_or(3)),
-            #[cfg(not(test))]
-            27 => literal(3),
-            _ => return Err(format!("unknown primitive {op}")),
-        };
-        Ok(Some(out))
-    }
-
-    // verus-boundary 7fbe37a3ec073e837c6c70ec3e6c5a05f071a47c0b15afd197cd2b64f81ba5d9 传递两项实际占用状态和大小限制，翻译首错，仅在已证保存成功后按原名写入快照。
+    // verus-boundary 2a7e54503d9821d82c2a14f5cfaca2be1d75ac6b166966561b10053ddb606e52 将实际输出与大小限制交给已核验的保存步骤，将首错翻译成宿主诊断。
     fn save(&mut self, stack: &mut Vec<Word>, base: usize, fuel: &mut usize) -> Result<()> {
         use omega64lang_core::procedure::{save_step, SaveFault};
         let name = |nodes| if nodes { "program.nodes" } else { "program.rs" };
-        let present = (self.files.contains_key(name(false)), self.files.contains_key(name(true)));
-        let file = save_step(&self.heap, stack, base, fuel, ARTIFACT_LIMIT, present)
+        save_step(&self.heap, stack, base, fuel, ARTIFACT_LIMIT, &mut self.files)
             .map_err(|e| data_error(e, |fault| match fault {
                 SaveFault::Name => "unexpected self output name".into(),
                 SaveFault::NonByte => "non-byte cell in text buffer".into(),
                 SaveFault::TooLarge(n) => format!("{} exceeds artifact size limit", name(n)),
                 SaveFault::Duplicate(n) => format!("duplicate self output {}", name(n)),
-            }))?;
-        self.files.insert(name(file.nodes).into(), file.bytes);
-        Ok(())
+            }))
     }
 }
 
@@ -512,7 +504,7 @@ mod buffer_regressions {
             functions: &[],
             bytes: &[],
             heap,
-            files: BTreeMap::new(),
+            files: ReplayOutputs { rust: None, nodes: None },
             fuel,
             trace: Trace::new(),
             stats: Stats::default(),
@@ -961,54 +953,89 @@ mod buffer_regressions {
         let data = literal(1);
         let invalid_left = literal(90);
         let invalid_right = literal(91);
-        for (fuel, operands, spent, remaining, message) in [
-            (0, &[name, data][..], 0, 2, "tick limit exceeded"),
-            (1, &[name, data][..], 1, 2, "tick limit exceeded"),
-            (2, &[invalid_left, data][..], 2, 1, "tick limit exceeded"),
-            (2, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
-            (5, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
-            (5, &[data][..], 3, 0, "operand stack underflow"),
-            (5, &[invalid_left, data][..], 3, 0, "invalid buffer handle 90"),
+        for original in [
+            ReplayOutputs { rust: None, nodes: None },
+            ReplayOutputs { rust: Some(b"AB".to_vec()), nodes: Some(vec![]) },
         ] {
-            vm.fuel = fuel;
-            vm.stats.ticks = 0;
-            let mut stack = vec![caller];
-            stack.extend_from_slice(operands);
-            let expected_stack = stack[..1 + remaining].to_vec();
-            let mut slots = [caller];
-            let error = vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap_err();
-            assert_eq!(error, message, "fuel {fuel}, operands {operands:?}");
-            assert_eq!((vm.stats.ticks, vm.fuel), (spent, fuel - spent));
-            assert_eq!(stack, expected_stack);
-            assert_eq!(slots, [caller]);
-            assert!(vm.files.is_empty());
+            vm.files = ReplayOutputs {
+                rust: original.rust.clone(),
+                nodes: original.nodes.clone(),
+            };
+            for (fuel, operands, spent, remaining, message) in [
+                (0, &[name, data][..], 0, 2, "tick limit exceeded"),
+                (1, &[name, data][..], 1, 2, "tick limit exceeded"),
+                (2, &[invalid_left, data][..], 2, 1, "tick limit exceeded"),
+                (2, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
+                (5, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
+                (5, &[data][..], 3, 0, "operand stack underflow"),
+                (5, &[invalid_left, data][..], 3, 0, "invalid buffer handle 90"),
+            ] {
+                vm.fuel = fuel;
+                vm.stats.ticks = 0;
+                let mut stack = vec![caller];
+                stack.extend_from_slice(operands);
+                let expected_stack = stack[..1 + remaining].to_vec();
+                let mut slots = [caller];
+                let error = vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap_err();
+                assert_eq!(error, message, "fuel {fuel}, operands {operands:?}");
+                assert_eq!((vm.stats.ticks, vm.fuel), (spent, fuel - spent));
+                assert_eq!(stack, expected_stack);
+                assert_eq!(slots, [caller]);
+                assert_eq!(vm.files, original);
+            }
         }
     }
 
     #[test]
-    fn save_step_snapshots_both_names_including_an_aliased_operand() {
+    fn save_step_snapshots_both_names_in_either_order() {
         let caller = Word { value: 99, origin: Some((0, 7)) };
-        let mut vm = machine(6);
-        let rust = vm.allocate(b"program.rs").unwrap();
-        let nodes = vm.allocate(b"program.nodes").unwrap();
-        let data = vm.allocate(&[0, 255, b'A']).unwrap();
-        let heap_before = vm.heap.buffers().to_vec();
-        for (name, content, spent) in [(rust, data, 3), (nodes, nodes, 6)] {
-            let mut stack = vec![caller, name, content];
-            let mut slots = [caller];
-            vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap();
-            assert_eq!((vm.stats.ticks, vm.fuel), (spent, 6 - spent));
-            assert_eq!(stack, [caller]);
-            assert_eq!(slots, [caller]);
-            assert_eq!(vm.heap.buffers(), heap_before);
+        let rust_data: &[u8] = &[0, 255, b'A'];
+        let nodes_label: &[u8] = b"program.nodes";
+        for (nodes_first, rust_bytes, nodes_bytes) in [
+            (false, rust_data, nodes_label),
+            (true, rust_data, nodes_label),
+            (false, &[], nodes_label),
+            (true, &[], nodes_label),
+            (false, rust_data, &[]),
+            (true, rust_data, &[]),
+        ] {
+            let mut vm = machine(6);
+            let rust = vm.allocate(b"program.rs").unwrap();
+            let nodes = vm.allocate(nodes_label).unwrap();
+            let data = vm.allocate(rust_bytes).unwrap();
+            let nodes_data = if nodes_bytes.is_empty() { vm.allocate(b"").unwrap() } else { nodes };
+            let rust_save = (rust, data);
+            let nodes_save = (nodes, nodes_data);
+            let saves = if nodes_first { [nodes_save, rust_save] } else { [rust_save, nodes_save] };
+            let mut expected = ReplayOutputs { rust: None, nodes: None };
+            for ((name, content), spent) in saves.into_iter().zip([3, 6]) {
+                let heap_before = vm.heap.buffers().to_vec();
+                let mut stack = vec![caller, name, content];
+                let mut slots = [caller];
+                vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap();
+                assert_eq!((vm.stats.ticks, vm.fuel), (spent, 6 - spent));
+                assert_eq!(stack, [caller]);
+                assert_eq!(slots, [caller]);
+                assert_eq!(vm.heap.buffers(), heap_before);
+
+                let snapshot = if name == rust {
+                    expected.rust = Some(rust_bytes.to_vec());
+                    rust_bytes
+                } else {
+                    expected.nodes = Some(nodes_bytes.to_vec());
+                    nodes_bytes
+                };
+                assert_eq!(vm.files, expected);
+                if snapshot.is_empty() {
+                    assert!(vm.heap.push(content.value as usize, 1));
+                    assert_eq!(vm.bytes(content.value).unwrap(), [1]);
+                } else {
+                    assert!(vm.heap.cut(content.value as usize, 0));
+                    assert!(vm.bytes(content.value).unwrap().is_empty());
+                }
+                assert_eq!(vm.files, expected);
+            }
         }
-        assert_eq!(vm.files.len(), 2);
-        assert!(vm.heap.put(data.value as usize, 1, 1));
-        assert!(vm.heap.cut(nodes.value as usize, 0));
-        assert_eq!(vm.bytes(data.value).unwrap(), [0, 1, b'A']);
-        assert!(vm.bytes(nodes.value).unwrap().is_empty());
-        assert_eq!(vm.files["program.rs"], [0, 255, b'A']);
-        assert_eq!(vm.files["program.nodes"], b"program.nodes");
     }
 
     #[test]
@@ -1020,17 +1047,30 @@ mod buffer_regressions {
         let unexpected = vm.allocate(b"program.rs\0").unwrap();
         let bad_name = vm.allocate(b"program.rs").unwrap();
         let bad_data = vm.allocate(b"abc").unwrap();
+        let empty = vm.allocate(b"").unwrap();
         assert!(vm.heap.push(bad_name.value as usize, 256));
         assert!(vm.heap.put(bad_data.value as usize, 1, 256));
         run(&mut vm, 24, &[rust, literal(1)]).unwrap();
-        let original = BTreeMap::from([("program.rs".to_owned(), b"AB".to_vec())]);
+        let original = ReplayOutputs { rust: Some(b"AB".to_vec()), nodes: None };
+        assert_eq!(vm.files, original);
+        vm.fuel = 3;
+        assert_eq!(
+            run(&mut vm, 24, &[nodes, bad_data]).unwrap_err(),
+            "non-byte cell in text buffer",
+        );
+        assert_eq!((vm.stats.ticks, vm.fuel), (6, 0));
+        assert_eq!(vm.files, original);
+        vm.fuel = 3;
+        run(&mut vm, 24, &[nodes, empty]).unwrap();
+        let original = ReplayOutputs { rust: Some(b"AB".to_vec()), nodes: Some(vec![]) };
         assert_eq!(vm.files, original);
         for (name, data, message) in [
             (bad_name, literal(2), "non-byte cell in text buffer"),
             (unexpected, bad_data, "unexpected self output name"),
-            (nodes, bad_data, "non-byte cell in text buffer"),
             (rust, bad_data, "duplicate self output program.rs"),
             (rust, literal(2), "duplicate self output program.rs"),
+            (nodes, bad_data, "duplicate self output program.nodes"),
+            (nodes, literal(2), "duplicate self output program.nodes"),
         ] {
             vm.fuel = 5;
             vm.stats.ticks = 0;
@@ -1061,7 +1101,10 @@ mod buffer_regressions {
         );
         let run = replay(&good_functions, good, 9).unwrap();
         assert_eq!(run.stats.ticks, 9);
-        assert_eq!(run.files, BTreeMap::from([("program.rs".to_owned(), b"x".to_vec())]));
+        assert_eq!(
+            run.files,
+            ReplayOutputs { rust: Some(b"x".to_vec()), nodes: None },
+        );
     }
 
     #[test]
@@ -1079,22 +1122,34 @@ mod buffer_regressions {
         let empty = vm.allocate(b"").unwrap();
         let heap_before = vm.heap.buffers().to_vec();
         for (name, is_nodes) in [(rust, false), (nodes, true)] {
-            let same_name_present = (!is_nodes, is_nodes);
-            let other_name_present = (is_nodes, !is_nodes);
-            for (name, data, limit, present, expected) in [
-                (unexpected, bad_data, 1, same_name_present, Err(SaveFault::Name)),
-                (name, bad_data, 1, same_name_present, Err(SaveFault::TooLarge(is_nodes))),
-                (name, bad_data, 2, same_name_present, Err(SaveFault::Duplicate(is_nodes))),
-                (name, bad_data, 2, other_name_present, Err(SaveFault::NonByte)),
-                (name, data, 2, other_name_present, Ok((is_nodes, vec![0, 255]))),
-                (name, empty, 0, other_name_present, Ok((is_nodes, vec![]))),
+            let outputs = |target: Option<&[u8]>| {
+                let target = target.map(<[u8]>::to_vec);
+                let other = Some(b"AB".to_vec());
+                if is_nodes {
+                    ReplayOutputs { rust: other, nodes: target }
+                } else {
+                    ReplayOutputs { rust: target, nodes: other }
+                }
+            };
+            let occupied = Some(&[][..]);
+            for (name, data, limit, before, expected) in [
+                (unexpected, bad_data, 1, occupied, Err(SaveFault::Name)),
+                (name, bad_data, 1, occupied, Err(SaveFault::TooLarge(is_nodes))),
+                (name, bad_data, 2, occupied, Err(SaveFault::Duplicate(is_nodes))),
+                (name, empty, 0, occupied, Err(SaveFault::Duplicate(is_nodes))),
+                (name, data, 2, Some(&b"old"[..]), Err(SaveFault::Duplicate(is_nodes))),
+                (name, bad_data, 2, None, Err(SaveFault::NonByte)),
+                (name, data, 2, None, Ok(&[0, 255][..])),
+                (name, empty, 0, None, Ok(&[][..])),
             ] {
                 let mut stack = vec![caller, name, data];
                 let mut fuel = 4;
-                let actual = save_step(&vm.heap, &mut stack, 1, &mut fuel, limit, present)
-                    .map(|file| (file.nodes, file.bytes));
-                assert_eq!(actual, expected.map_err(DataFault::Host),
-                    "name {name:?}, data {data:?}, limit {limit}, present {present:?}");
+                vm.files = outputs(before);
+                let expected_files = outputs(expected.as_ref().ok().copied().or(before));
+                let result = save_step(&vm.heap, &mut stack, 1, &mut fuel, limit, &mut vm.files);
+                assert_eq!(result, expected.map(|_| ()).map_err(DataFault::Host),
+                    "name {name:?}, data {data:?}, limit {limit}, before {before:?}");
+                assert_eq!(vm.files, expected_files);
                 assert_eq!(stack, [caller]);
                 assert_eq!(fuel, 1);
                 assert_eq!(vm.heap.buffers(), heap_before);
@@ -1124,14 +1179,14 @@ mod buffer_regressions {
                 let full = free == ext.len();
                 if full && ext == b".rs" {
                     result.unwrap();
-                    assert_eq!(vm.files["program.rs"],b"AB");
+                    assert_eq!(vm.files.rust.as_deref().unwrap(),b"AB");
                     assert_eq!(stack,[literal(0)]);
                     assert!(vm.bytes(1).unwrap().is_empty());
                 } else {
                     let (pc,reason) = if full { (10,"unexpected self output name") }
                         else { (7,"buffer cell limit exceeded") };
                     assert_eq!(result.unwrap_err(),format!("fn {id}, source byte {}: {reason}",fs[id].code[pc].pos));
-                    assert!(vm.files.is_empty());
+                    assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
                     assert_eq!(vm.bytes(1).unwrap(),b"AB");
                 }
                 assert_eq!(vm.bytes(name).unwrap(),[prefix,&ext[..free]].concat());
@@ -1175,6 +1230,7 @@ mod call_regressions {
         assert!(matches!(begin_replay(&fs, &bytes, 2), Err(StartFault::Fuel)));
         for fuel in [3, 5, usize::MAX] {
             let root = begin_replay(&fs, &bytes, fuel).unwrap();
+            assert_eq!(root.files, ReplayOutputs { rust: None, nodes: None });
             assert_eq!(root.id, 1);
             assert_eq!(root.frame, ROOT_FRAME);
             assert!(root.stack.is_empty());
@@ -1191,7 +1247,7 @@ mod call_regressions {
             functions,
             bytes: b"",
             heap: empty_replay_heap(),
-            files: BTreeMap::new(),
+            files: ReplayOutputs { rust: None, nodes: None },
             fuel,
             trace: Trace::new(),
             stats: Stats::default(),
@@ -7401,10 +7457,34 @@ mod call_regressions {
 
             let mut failed = ReplayFrame { pc: 29, ..frame };
             let mut left = 1;
-            let result = dispatch(&mut at_if, &mut failed, code.len(), &mut left, code[29].kind, Err);
-            assert_eq!(result.err(), Some(literal(n)));
+            let mut trace = Trace::new();
+            trace.row(22, [literal(0); 3], 1);
+            for _ in 1..omega64lang_core::audit_rules::K5_ROWS - 2 {
+                trace.numeric(0, literal(0), literal(0)).unwrap();
+            }
+            let result = trace.dispatch(&mut at_if, &mut failed, code.len(), &mut left, code[29].kind);
+            assert_eq!(result.err().as_deref(), Some("scalar segment 1: Rule(0)"));
             assert_eq!((failed.pc, left), (29, 0));
             assert_eq!(at_if, [caller]);
+
+            // The host sees the same first fault at the actual source byte.
+            // The rejected segment can be inspected again without losing prior outputs.
+            vm.trace = trace;
+            vm.files.rust = Some(b"prior".to_vec());
+            vm.files.nodes = Some(vec![]);
+            let before = (vm.stats.ticks, vm.stats.instructions);
+            vm.fuel = 1;
+            at_if.push(literal(n));
+            let mut slots = [Word::default(); 64];
+            slots[0] = src;
+            slots[6] = table;
+            let err = vm.function(parse, &mut slots, failed, &mut at_if).unwrap_err();
+            assert_eq!(err, format!("fn {parse}, source byte {}: scalar segment 1: Rule(0)", code[29].pos));
+            assert_eq!((vm.stats.ticks - before.0, vm.stats.instructions - before.1, vm.fuel), (1, 1, 0));
+            assert_eq!(at_if, [caller]);
+            assert_eq!(vm.files.rust.as_deref(), Some(b"prior".as_slice()));
+            assert_eq!(vm.files.nodes, Some(vec![]));
+            assert_eq!(vm.trace.finish().unwrap_err(), "scalar segment 1: Rule(0)");
         }
     }
 
@@ -7765,7 +7845,7 @@ mod call_regressions {
             assert_eq!((vm.stats.ticks, vm.fuel, steps.len()), (fuel, 0, index+1));
             let last = &steps[index];
             assert_eq!((last.id, last.frame.pc), (id, pc));
-            assert!(last.after.is_none() && vm.files.is_empty());
+            assert!(last.after.is_none() && vm.files.rust.is_none() && vm.files.nodes.is_none());
             eprintln!("ticks={fuel}, step={index}, fn={id}, PC={pc}, stack={stack:?}, buffers={}", vm.heap.buffers().len());
             (vm, stack)
         };
@@ -7824,7 +7904,7 @@ mod call_regressions {
             assert_eq!((vm.stats.ticks, vm.fuel), (189, 0));
             assert_eq!(stack, [literal(1), literal(6), literal(7), literal(41)]);
             check_name_table(&vm, stack[2].value, &expected);
-            assert!(vm.files.is_empty());
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
             // Follow the first lookup. The original index still sends plus
             // to slot 21, which now holds meet in the swapped program.
             let (vm, _, err) = ordinary_render(interpreter(&fs, TICK_LIMIT), code, PAIR_SOURCE);
@@ -7835,12 +7915,12 @@ mod call_regressions {
                 verdict.unwrap();
                 assert!(bound_parse(PAIR_SOURCE, rows));
                 let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
-                assert_eq!(vm.files["program.rs"], format!("{prefix}fn main(){{\n{PAIR_BODY}}}\n").as_bytes());
+                assert_eq!(vm.files.rust.as_deref().unwrap(), format!("{prefix}fn main(){{\n{PAIR_BODY}}}\n").as_bytes());
                 assert!(err.ends_with("unexpected self output name")); // later MM0 save
             } else {
                 assert_eq!(verdict.unwrap_err(), "compiler source: invalid main or ordered render arguments");
                 assert!(err.ends_with("fail: unknown operation on line 1"));
-                assert!(rows.is_empty() && vm.files.is_empty());
+                assert!(rows.is_empty() && vm.files.rust.is_none() && vm.files.nodes.is_none());
             }
         }
     }
@@ -8204,7 +8284,7 @@ mod call_regressions {
                 4 | 13 => assert!(active.is_empty()),
                 _ => unreachable!(),
             }
-            assert!(vm.files.is_empty());
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
             eprintln!("{guard}, length={}, first={}, parse={body}, PC={pc}, ticks={spent}, left={}, rows={}, {err}",
                 genesis.len(), genesis[0], vm.fuel, rows.value);
             vm.heap
@@ -8350,7 +8430,7 @@ mod call_regressions {
                     if id != runtime.value as usize { assert_eq!(&vm.heap.buffers()[id], buffer); }
                 }
             }
-            assert!(vm.files.is_empty());
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
             eprintln!("reuse={reuse}, PC={pc}, ticks={ticks}, runtime bytes={}, active={active:?}", text.len());
         };
         for (ticks, pc) in [(guard-1, 16), (guard+2, 19), (line, 23), (first-1, 24), (first, 26)] {
@@ -8413,7 +8493,7 @@ mod call_regressions {
                     "N={n}, row={i}, ticks={ticks}, fn={id}, PC={pc}");
                 assert_eq!((vm.stats.ticks-start, vm.fuel), (ticks, 0));
                 assert_eq!(vm.heap.buffers()[..prior.len()], prior);
-                assert!(vm.files.is_empty());
+                assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
                 assert_eq!(&stack[..saved.len()], &saved);
                 let active = &stack[saved.len()..];
                 let visits = vm.stats.loop_visits.get(&fs[render].code[31].pos).copied().unwrap_or(0);
@@ -8569,13 +8649,13 @@ mod call_regressions {
 
     fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
         let fs = source::parse(code.as_bytes()).unwrap();
-        let (mut vm, _, err) = ordinary_render(interpreter(&fs, TICK_LIMIT), code, src);
+        let (vm, _, err) = ordinary_render(interpreter(&fs, TICK_LIMIT), code, src);
         let publish = fs.iter().position(|f| code[f.pos..].starts_with("fn publish ")).unwrap();
         assert_eq!(err, format!("fn {publish}, source byte {}: unexpected self output name",
             fs[publish].code[10].pos));
         let rows = vm.heap.buffers()[vm.stats.parse_args[0].table as usize].clone();
         assert!(bound_parse(src, &rows));
-        (vm.files.remove("program.rs").unwrap(), vm.files.remove("program.nodes").unwrap(), rows)
+        (vm.files.rust.unwrap(), vm.files.nodes.unwrap(), rows)
     }
 
     const PAIR_BODY: &str = concat!(
@@ -8607,7 +8687,7 @@ mod call_regressions {
             assert_eq!(vm.bytes(stem.value).unwrap(), b"program");
             assert_eq!(vm.bytes(ext.value).unwrap(), b".rs");
             assert_eq!(vm.bytes(data.value).unwrap(), expected.as_bytes());
-            assert!(vm.files.is_empty());
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
             [stem, ext, data, literal(vm.heap.buffers().len() as u64)]
         };
         let inputs = before(&fs, COMPILER);
@@ -8631,13 +8711,13 @@ mod call_regressions {
             let content = vm.bytes(data.value).unwrap();
             // save takes a snapshot. Only the subsequent cut clears its source.
             assert_eq!(content, if pc == 14 { &[][..] } else { expected.as_bytes() });
-            if pc == 10 { assert!(vm.files.is_empty()); }
+            if pc == 10 { assert!(vm.files.rust.is_none() && vm.files.nodes.is_none()); }
             else {
-                assert_eq!(vm.files.len(), 1);
-                assert_eq!(vm.files["program.rs"], expected.as_bytes());
+                assert!(vm.files.nodes.is_none());
+                assert_eq!(vm.files.rust.as_deref().unwrap(), expected.as_bytes());
             }
-            eprintln!("W={writes}, PC={pc}, extra={extra}, ticks={}, left={left}, stack={stack:?}, name={}, data={}, files={}, {err}",
-                vm.stats.ticks, String::from_utf8(label).unwrap(), content.len(), vm.files.len());
+            eprintln!("W={writes}, PC={pc}, extra={extra}, ticks={}, left={left}, stack={stack:?}, name={}, data={}, rust_saved={}, {err}",
+                vm.stats.ticks, String::from_utf8(label).unwrap(), content.len(), vm.files.rust.is_some());
         }
         assert_eq!(crate::check_compiler_entry(reversed.as_bytes()).unwrap_err(),
             "compiler source: invalid main or ordered render arguments");
@@ -9327,7 +9407,7 @@ mod call_regressions {
             let halt = u64::from(!split);
             assert_eq!((slots[5].value,slots[8].value,slots[9].value),(0,2*steps+halt,steps));
             assert_eq!((slots[11].value,slots[12].value,slots[13].value,slots[22].value),(steps,0,0,halt));
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             vm.bytes(slots[14].value).unwrap().to_vec()
         };
         let mut original = Vec::new();
@@ -9375,7 +9455,7 @@ mod call_regressions {
             assert_eq!((slots[16].value,slots[22].value),(cursor,halted));
             assert_eq!(vm.bytes(slots[14].value).unwrap(),rows);
             assert_eq!(vm.bytes(slots[15].value).unwrap(),operand);
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         };
         let restart = b"1\n0 2\n0 2\n1 1\n";
         let seed = 261 + 3 + 3*1078 + 48 + 20;
@@ -9612,7 +9692,7 @@ mod call_regressions {
             let mut stack = vec![literal(42)];
             let error = vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:1},&mut stack).unwrap_err();
             assert_eq!(vm.bytes(slots[0].value).unwrap(),input.as_bytes());
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             (error, slots, vm.stats.ticks)
         };
         let error = |func:usize, pc:usize, reason:&str| {
@@ -9804,7 +9884,7 @@ mod call_regressions {
                 assert_eq!(vm.heap.buffers(),expected);
                 let growth = 2*label.len()+1;
                 assert_eq!(vm.heap.counters(),(live+growth,live+growth,charged+growth));
-                assert!(vm.files.is_empty());
+                assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             }
         }
     }
@@ -9845,7 +9925,7 @@ mod call_regressions {
             assert_eq!(vm.heap.buffers(),expected);
             let added = fields.len()+usize::from(pc==231);
             assert_eq!(vm.heap.counters(),(live+added,live+added,charged+added));
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         }
     }
 
@@ -9985,7 +10065,7 @@ mod call_regressions {
             assert_eq!(vm.stats.parse_edits,edit.as_slice(),"{to}");
             assert_eq!(vm.bytes(target.value).unwrap(),expected,"{to}");
             if edit == Some(Other) {
-                assert_eq!(vm.files["program.rs"],if watch_prefix { prefix } else { source },"{to}");
+                assert_eq!(vm.files.rust.as_deref().unwrap(),if watch_prefix { prefix } else { source },"{to}");
             }
             let checked = crate::check_compiler_entry(text.as_bytes());
             if edit.is_none() { checked.unwrap(); }
@@ -10007,7 +10087,7 @@ mod call_regressions {
         type Point = (usize,usize,usize,u64,usize,u64); // function, depth, PC, index, fuel, table
         fn visit(vm:&mut Interpreter<'_>, ids:[usize;4], id:usize, mut frame:ReplayFrame,
             slots:&mut [Word;64], stack:&mut Vec<Word>, points:&mut Vec<Point>, parts:u64,
-            save_slot:usize) -> Result<()> {
+            save_slot:usize, files:&mut BTreeMap<String,Vec<u8>>) -> Result<()> {
             let code = &vm.functions[id].code;
             let mut index = None;
             loop {
@@ -10030,7 +10110,7 @@ mod call_regressions {
                         let mut local = [Word::default();64];
                         let entry = enter_function(vm.functions,id,child,frame,stack,&mut local,&mut vm.fuel)
                             .unwrap().unwrap();
-                        visit(vm,ids,child,entry,&mut local,stack,points,parts,save_slot)?;
+                        visit(vm,ids,child,entry,&mut local,stack,points,parts,save_slot,files)?;
                     }
                     Kind::Call(child) => vm.call(id,child,frame,stack,|e|e)?,
                     Kind::Op(24) => {
@@ -10046,7 +10126,7 @@ mod call_regressions {
                         if id == ids[0] {
                             assert_eq!(frame.pc,279);
                             assert_eq!(name,"trajectory");
-                            assert_eq!(vm.files.len(),5*parts as usize);
+                            assert_eq!(files.len(),5*parts as usize);
                             assert_eq!(data,slots[save_slot].value);
                             assert_eq!(data == slots[7].value,save_slot == 7);
                         } else {
@@ -10055,13 +10135,13 @@ mod call_regressions {
                             assert!((0..parts).any(|i| ["rs","nodes","mm0","mm1","o64"].iter()
                                 .any(|ext|name==format!("part{i}.{ext}"))));
                         }
-                        assert!(vm.files.insert(name,vm.bytes(data)?).is_none());
+                        assert!(files.insert(name,vm.bytes(data)?).is_none());
                     }
                     k @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
                         vm.step(k,frame.base,&mut slots[..vm.functions[id].slots],stack)?,
                     _ => {}
                 }
-                match dispatch(stack,&mut frame,code.len(),&mut vm.fuel,row.kind,|w|vm.trace.condition(w))? {
+                match vm.trace.dispatch(stack,&mut frame,code.len(),&mut vm.fuel,row.kind)? {
                     ReplayProgress::Moved => {}
                     ReplayProgress::Returned => return Ok(()),
                     _ => panic!("unexpected control at {id} {}",frame.pc),
@@ -10083,13 +10163,15 @@ mod call_regressions {
             slots[2] = vm.allocate(&[]).unwrap();
             let mut points = vec![];
             vm.fuel = fuel;
+            let mut files = BTreeMap::new();
             let result = visit(&mut vm,[ordered,render,publish,columns],ordered,ReplayFrame {depth:2,..ROOT_FRAME},
-                &mut slots,&mut stack,&mut points,parts,save_slot);
-            if parts==2 { assert!(vm.files["part0.o64"].starts_with(b"hit 128 0 1\n")); }
-            assert_eq!(vm.files[&format!("part{}.o64",parts-1)],b"hit 0 0 1\n");
-            assert_eq!(vm.files.len(),5*parts as usize + usize::from(result.is_ok()));
+                &mut slots,&mut stack,&mut points,parts,save_slot,&mut files);
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
+            if parts==2 { assert!(files["part0.o64"].starts_with(b"hit 128 0 1\n")); }
+            assert_eq!(files[&format!("part{}.o64",parts-1)],b"hit 0 0 1\n");
+            assert_eq!(files.len(),5*parts as usize + usize::from(result.is_ok()));
             assert!(vm.bytes(slots[14].value).unwrap().is_empty());
-            (points,result,vm.files)
+            (points,result,files)
         };
         let original = |fuel,parts| run(fuel,parts,&fs,COMPILER.as_bytes(),7);
         let (points,result,one) = original(TICK_LIMIT,1);
@@ -10236,7 +10318,7 @@ mod call_regressions {
             slots[2] = vm.allocate(b"source").unwrap();
             let later = vm.allocate(b"unread").unwrap();
             vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:0},&mut Vec::new()).unwrap();
-            assert_eq!(vm.files["program.rs"],saved);
+            assert_eq!(vm.files.rust.as_deref().unwrap(),saved);
             assert_eq!(vm.bytes(slots[0].value).unwrap(),prefix);
             assert_eq!(vm.bytes(slots[1].value).unwrap(),b".rs");
             assert_eq!(vm.bytes(slots[2].value).unwrap(),data);
@@ -10283,7 +10365,7 @@ mod call_regressions {
             assert!(err.ends_with("unexpected self output name"),"{err}");
             assert_eq!(vm.bytes(name).unwrap(),if protect { b"part0.o64" } else { b"xart0.o64" });
             assert_eq!(vm.bytes(src.value).unwrap(),b"hit 0 0 1\n");
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         }
     }
 
@@ -10302,7 +10384,7 @@ mod call_regressions {
             let src = vm.allocate(data).unwrap();
             let next = vm.allocate(b"hit 129 0 1\n").unwrap();
             let name = vm.heap.buffers().len();
-            if stop == 10 { vm.files.insert("program.rs".into(),b"prior".to_vec()); }
+            if stop == 10 { vm.files.rust = Some(b"prior".to_vec()); }
             let range = match stop {
                 4 => (name as u64,name+1),
                 13 => (src.value,name),
@@ -10321,7 +10403,7 @@ mod call_regressions {
                 assert_eq!(stack,[literal(99),literal(0)]);
             }
             assert_eq!(vm.bytes(name as u64).unwrap(),if stop == 4 { b"".as_slice() } else { b"program.rs" });
-            assert_eq!(vm.files.get("program.rs").map(Vec::as_slice),match stop {
+            assert_eq!(vm.files.rust.as_deref(),match stop {
                 4 => None, 10 => Some(b"prior".as_slice()), _ => Some(data.as_slice()),
             });
             assert_eq!(vm.bytes(src.value).unwrap(),if stop == 16 { b"".as_slice() } else { data });
@@ -10363,7 +10445,7 @@ mod call_regressions {
                 vm.stats.fields = guard.then_some((src.value+1,end));
                 stack.extend([prefix,ext,src]);
                 let result = vm.call(main,publish,ROOT_FRAME,&mut stack,|e| e);
-                assert_eq!(vm.files["program.rs"],b"hit 256 0 1\n");
+                assert_eq!(vm.files.rust.as_deref().unwrap(),b"hit 256 0 1\n");
                 assert!(vm.bytes(src.value).unwrap().is_empty());
                 if guard && !tail.is_empty() {
                     let error = result.unwrap_err();
@@ -10528,7 +10610,7 @@ mod call_regressions {
         slots[2] = vm.allocate(&[]).unwrap();
         let error = vm.function(id,&mut slots,
             ReplayFrame { pc: 0, depth: 2, base: 0 }, &mut stack).unwrap_err();
-        assert!(vm.files.is_empty());
+        assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         (vm, slots, error)
     }
 
@@ -11508,7 +11590,7 @@ mod call_regressions {
             assert_eq!(failure, message);
             assert_eq!(root.stack, expected);
             assert_eq!((vm.stats.ticks, vm.fuel), (budget - 3, 0));
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             let steps = &vm.stats.selector.as_ref().unwrap().steps;
             let last = steps.last().unwrap();
             assert_eq!((last.id, last.frame), (0, frame));
@@ -11654,6 +11736,70 @@ mod call_regressions {
                 let stats = vm.trace.finish().unwrap();
                 assert_eq!((stats.rows, stats.segments), (K5_ROWS as u64 + 1, 2));
             }
+        }
+    }
+
+    #[test]
+    fn mode_replay_requires_both_ticks_and_rejects_the_default_nonzero_return() {
+        let src = b"fn main | : mode ;";
+        let functions = source::parse(src).unwrap();
+        for (budget, message) in [
+            (3, "fn 0, source byte 12: tick limit exceeded"),
+            (4, "fn 0, source byte 12: tick limit exceeded"),
+            (5, "main returned 3, expected 0"),
+        ] {
+            assert_eq!(replay(&functions, src, budget).err().as_deref(), Some(message),
+                "{budget} ticks");
+        }
+    }
+
+    #[test]
+    fn mode_reads_preserve_the_caller_prefix_across_calls_and_branches() {
+        let src = b"fn read_mode | : mode ; fn route | : read_mode if 9 return end 7 ; \
+            fn main | : 22 2 3 0 eval read_mode route plus plus ;";
+        let functions = source::parse(src).unwrap();
+        let parent = Word { value: 5, origin: Some((0, 0)) };
+
+        // Four literals and eval cost 10; the first mode costs 2.
+        // The second mode costs 2, if and its chosen literal cost 1 each,
+        // and the two additions cost 4 each. Calls here take no arguments.
+        assert_eq!(replay(&functions, src, 27).err().as_deref(),
+            Some("main returned 17, expected 0"));
+
+        for (mode, value, answer) in [(None, 3, 17), (Some(0), 0, 12), (Some(1), 1, 15), (Some(2), 2, 16)] {
+            let word = Word { value, origin: None };
+            for (budget, id, frame, before, message, expected) in [
+                (12, 0, ReplayFrame { pc: 0, depth: 3, base: 2 }, 12,
+                    "fn 0, source byte 17: tick limit exceeded", &[parent, word][..]),
+                (13, 0, ReplayFrame { pc: 0, depth: 3, base: 2 }, 12,
+                    "fn 0, source byte 17: tick limit exceeded", &[parent, word][..]),
+                (14, 1, ReplayFrame { pc: 1, depth: 2, base: 2 }, 14,
+                    "fn 1, source byte 47: tick limit exceeded", &[parent, word, word][..]),
+            ] {
+                let context = format!("mode {mode:?}, {budget} ticks");
+                let mut vm = traced_interpreter(&functions, budget);
+                vm.stats.host_mode = mode;
+                let mut stack = Vec::new();
+                let error = vm.function(2, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+                assert_eq!(error, message, "{context}");
+                assert_eq!((vm.stats.ticks, vm.fuel), (budget, 0), "{context}");
+                assert_eq!(stack, expected, "{context}");
+                let steps = &vm.stats.selector.as_ref().unwrap().steps;
+                let last = steps.last().unwrap();
+                assert_eq!((last.id, last.frame, last.ticks), (id, frame, before), "{context}");
+                assert!(last.after.is_none(), "{context}");
+                let k5 = vm.trace.finish().unwrap();
+                assert_eq!((k5.rows, k5.edges), (1, 0), "{context}");
+            }
+
+            let mut vm = interpreter(&functions, 24);
+            vm.stats.host_mode = mode;
+            let mut stack = Vec::new();
+            vm.function(2, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap();
+            assert_eq!(stack, [Word { value: answer, origin: Some((0, 5)) }], "mode {mode:?}");
+            assert_eq!((vm.stats.ticks, vm.fuel), (24, 0), "mode {mode:?}");
+            let k5 = vm.trace.finish().unwrap();
+            assert_eq!((k5.rows, k5.edges), (6, 4), "mode {mode:?}");
         }
     }
 
