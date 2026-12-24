@@ -3917,8 +3917,9 @@ fn publication_system_words() -> &'static str {
 
 fn publication_rules(compiler: &str) -> Result<(), String> {
     let meter = Meter::parse(compiler);
-    let table = super::replay::native_vocabulary(compiler, &meter.functions,
-        [meter.indices["arithmetic"], meter.indices["system_words"]])?;
+    let table = super::replay::native_vocabulary(
+        compiler, &meter.functions, meter.indices["runtime"], meter.indices["native"],
+    )?;
     for &(word, take, give, expression) in PUBLICATION_NATIVE_WORDS {
         let mut matches = table.iter().filter(|row| row.0 == word.as_bytes());
         let Some((_, inputs, outputs, body)) = matches.next() else {
@@ -3957,7 +3958,66 @@ fn publication_fuel_matches_native_runtime() {
     assert!(runtime.contains("fuel 0 eq if `step limit` exit_error end fuel 1 minus set_fuel 0"));
     assert!(runtime.contains(&format!("{COMPILER_FUEL} 3 minus set_fuel")));
     publication_rules(COMPILER)
-        .expect("publication native bindings in target.o64 system_words");
+        .expect("publication native bindings passed by runtime");
+}
+
+#[test]
+fn publication_native_rules_reject_shadowing_in_runtime() {
+    let changed = COMPILER.replacen(
+        "buf >n buf >t n t arithmetic drop n t system_words drop",
+        concat!(
+            "buf >n buf >t n t `remove_stage` 0 0 `drop(())` binding drop ",
+            "n t arithmetic drop n t system_words drop",
+        ),
+        1,
+    );
+    assert_ne!(changed, COMPILER);
+
+    // The real lowerer uses the first registration, so the later correct
+    // binding does not restore the cleanup in the generated io_check.
+    for (compiler, cleanup) in [
+        (
+            COMPILER,
+            concat!("drop(std::fs::remove_dir_all(&self.stage)", ".or_else(|_|std::fs::remove_dir(&self.stage)));"),
+        ),
+        (changed.as_str(), "drop(());"),
+    ] {
+        let meter = Meter::parse(compiler);
+        let prefix = &compiler[..meter.functions.last().unwrap().pos];
+        let harness = format!(
+            "{prefix}fn main | rust : buf >rust rust runtime drop `program.rs` rust save 0 ;\n"
+        );
+        let functions = source::parse(harness.as_bytes()).unwrap();
+        let run = super::replay::replay(&functions, harness.as_bytes(), COMPILER_FUEL as usize)
+            .unwrap();
+        let rust = std::str::from_utf8(&run.files["program.rs"]).unwrap();
+        let (_, methods) = rust.split_once("fn io_check(").unwrap();
+        let (io_check, _) = methods.split_once("fn read_into(").unwrap();
+        let cleanup_at = io_check.find(cleanup).unwrap_or_else(|| panic!("{io_check}"));
+        let report_at = io_check.find("eprintln!(\"{}\",self.io.as_ref().unwrap_err());").unwrap();
+        assert!(cleanup_at < report_at, "{io_check}");
+        assert_eq!(io_check.contains("std::fs::remove_dir"), compiler == COMPILER);
+        println!("io_check selected {cleanup}");
+    }
+
+    assert_eq!(
+        publication_rules(&changed),
+        Err("native template differs for remove_stage".into()),
+    );
+}
+
+#[test]
+fn publication_native_rules_reject_wrong_runtime_table() {
+    let call = "system_source rust 1 n t native drop";
+    assert_eq!(COMPILER.matches(call).count(), 1);
+    for (replacement, error) in [
+        ("system_source rust 1 buf buf native drop", "native template missing for fuel"),
+        ("system_source rust 1 t n native drop", "native names and rules do not align"),
+        ("0 drop", "runtime must pass exactly one method vocabulary to native"),
+    ] {
+        let changed = COMPILER.replacen(call, replacement, 1);
+        assert_eq!(publication_rules(&changed), Err(error.into()), "{replacement}");
+    }
 }
 
 #[test]

@@ -1676,6 +1676,45 @@ pub fn numeric_step(kind: Kind, seg: &mut ReplaySegment,
     Some(out)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+/// A fail instruction either stops while taking its argument or supplies
+/// the entire original word for diagnosis. Neither outcome can dispatch.
+pub open spec fn fail_transition(base: usize, before: Seq<ReplayWord>, fuel: usize,
+    after: Seq<ReplayWord>, left: usize, fault: DataFault<ReplayWord>) -> bool {
+    if base > before.len() {
+        fault == DataFault::Frame && after == before && left == fuel
+    } else {
+        let status = argument_status::<ReplayWord>(23, 1, 0, base, before, fuel);
+        &&& after == before.take(before.len() - status.1)
+        &&& left + status.2 == fuel
+        &&& fault == match status.0 {
+            Ok(()) => DataFault::Host(before.last()),
+            Err(e) => e,
+        }
+    }
+}
+}
+
+/// Unlike a generic zero-result callback, fail can never succeed.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(fault =>
+    ensures
+        fail_transition(base, old(stack)@, *old(fuel), final(stack)@, *final(fuel), fault),
+        *final(fuel) <= *old(fuel),
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+))]
+pub fn fail_step(stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize)
+    -> DataFault<ReplayWord>
+{
+    if base > stack.len() { return DataFault::Frame; }
+    let mut args = [literal(0); 4];
+    match arguments(23, 1, 0, stack, &mut args, base, fuel) {
+        Err(fault) => fault,
+        Ok(()) => DataFault::Host(args[0]),
+    }
+}
+
 /// The host receives a copy of the inputs. It cannot mutate the operand
 /// stack or spend the instruction's fuel. A missing or extra output is a
 /// hard error, including in release builds.

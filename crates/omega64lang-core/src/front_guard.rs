@@ -4785,6 +4785,8 @@ impl RowPoint {
         match k {
             Kind::Call(_) => self.call(fs, next),
             Kind::Return | Kind::Finish => self.resume(fs, next),
+            // Interpreter::step returns the fault from fail_step before dispatch.
+            Kind::Op(23) => false,
             _ => {
                 &&& self.callers == next.callers && a.id == b.id
                 &&& match k {
@@ -4883,6 +4885,7 @@ pub proof fn vm_project(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: 
         &&& b.frame.depth == v[0].active.vm.frame.depth + v[n as int].callers.len()
         &&& b.frame.depth <= 128 && b.frame.base <= b.stack.len() <= b.frame.base + 128
         &&& b.fuel + vm_spent(fs, v, n) == v[0].active.vm.fuel
+        &&& forall |i:int| 0 <= i < n ==> #[trigger] v[i].active.kind(fs) != Kind::Op(23)
     }),
     decreases n,
 {
@@ -4894,6 +4897,7 @@ pub proof fn vm_project(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: 
         p.nested_progress(fs, bytes, i as nat);
         assert(v[i].vm_step(fs, bytes, v[n as int]));
         v[i].vm_edge(fs, bytes, v[n as int], v[0].active);
+        assert(v[i].active.kind(fs) != Kind::Op(23));
         assert forall |j:int| 0 <= j < n implies #[trigger] r.edge(fs, bytes, j) by {
             if j < i {
                 assert(p.edge(fs, bytes, j));
@@ -4921,6 +4925,48 @@ impl RowPoint {
                 &self.heaps.last(), after, a.vm.frame.base, a.vm.stack, stack,
                 a.vm.fuel, left, Err(e)),
         }
+    }
+}
+
+/// A fail instruction has no heap argument and no successful successor.
+/// Compose its actual fault with the committed prefix, including a partial
+/// charge when only dispatch could be paid. No second pop on error.
+#[verifier::spinoff_prover]
+pub proof fn vm_failed(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    stack: Seq<ReplayWord>, left: usize, fault: crate::procedure::DataFault<ReplayWord>)
+    requires vm_prefix(fs, bytes, v),
+        v.last().active.kind(fs) == Kind::Op(23),
+        ({
+            let a = v.last().active.vm;
+            crate::procedure::fail_transition(a.frame.base, a.stack, a.fuel, stack, left, fault)
+        }),
+    ensures
+        forall |next: RowPoint| !(#[trigger] v.last().vm_step(fs, bytes, next)),
+        v.last().stop_heap(fs, bytes, &v.last().heaps.last(), stack, left, None),
+        ({
+            let n = (v.len()-1) as nat;
+            let a = v.last().active.vm;
+            let charged = if a.fuel < 2 { a.fuel as nat } else { 2nat };
+            &&& n <= vm_trace(fs, v, n).edge_limit(fs)
+            &&& left + charged + vm_spent(fs, v, n) == v[0].active.vm.fuel
+            &&& if a.fuel < 2 {
+                fault == crate::procedure::DataFault::Take(crate::control::Fault::Fuel)
+                    && stack == a.stack
+            } else if a.stack.len() == a.frame.base {
+                fault == crate::procedure::DataFault::Take(crate::control::Fault::Stack)
+                    && stack == a.stack
+            } else {
+                fault == crate::procedure::DataFault::Host(a.stack.last())
+                    && stack == a.stack.drop_last()
+            }
+        }),
+{
+    let n = (v.len()-1) as nat;
+    vm_project(fs, bytes, v, n);
+    let a = v.last().active.vm;
+    assert(a.frame.base <= a.stack.len());
+    if a.fuel < 2 || a.stack.len() == a.frame.base {
+        assert(ext_equal(a.stack.take(a.stack.len() as int), a.stack));
     }
 }
 

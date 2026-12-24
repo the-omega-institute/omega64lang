@@ -354,7 +354,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary d28d931cbfc138f150ced3b3d6b0f74d7535c5699e082dec7a8f1e9647627624 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5 或宿主步骤。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
+    // verus-boundary 8d1073da1ccdf0f140b587cc7c7d26edf9848bbb871aff196571d18fde74e459 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5、必停的 fail 或宿主步骤。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
     fn step(
         &mut self,
         kind: Kind,
@@ -402,6 +402,15 @@ impl Interpreter<'_> {
                 result.map_err(|e| data_error(e, |f| self.trace.numeric_error(f)))
             } else if let Some(out) = self.trace.explicit(kind, stack, prefix, &mut left) {
                 out.map_err(|e| data_error(e, |fault| self.trace.diagnostic(fault)))
+            } else if let Kind::Op(23) = kind {
+                let fault = omega64lang_core::procedure::fail_step(stack, prefix, &mut left);
+                Err(data_error(fault, |word| match self.bytes(word.value) {
+                    Err(message) => message,
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Err(_) => "invalid fail text".into(),
+                        Ok(text) => format!("fail: {text}"),
+                    },
+                }))
             } else {
                 data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
                     |args, count| match kind {
@@ -415,17 +424,11 @@ impl Interpreter<'_> {
         result
     }
 
-    // verus-boundary d6c40da0fda370c795db94dace24868fc2896141c5e108099447b7ce3c8842cf 处理丢弃、报错、文件暂存与模式读取。生产重放固定模式 3，仅在测试中注入宿主的其他模式。
+    // verus-boundary 9eb15aa453d16bf0645759ddcf2fc7031a63736e89252bf7f092ee02e277d4e9 处理丢弃、文件暂存与模式读取。生产重放固定模式 3，仅在测试中注入宿主的其他模式。
     fn operation(&mut self, op: usize, args: &[Word]) -> Result<Option<Word>> {
         let word = |slot: usize| args[slot].value;
         let out = match op {
             22 => return Ok(None),
-            23 => {
-                return Err(format!(
-                    "fail: {}",
-                    String::from_utf8(self.bytes(word(0))?).map_err(|_| "invalid fail text")?
-                ))
-            }
             24 => {
                 self.save(word(0), word(1))?;
                 return Ok(None);
@@ -909,6 +912,37 @@ mod buffer_regressions {
     }
 
     #[test]
+    fn fail_preserves_the_caller_and_reports_the_first_fault() {
+        let caller = Word { value: 1, origin: Some((1, 7)) };
+        for (base, operand, fuel, spent, popped, message) in [
+            (3, Some(1), 3, 0, false, "invalid active stack frame"),
+            (1, Some(0), 0, 0, false, "tick limit exceeded"),
+            (1, Some(0), 1, 1, false, "tick limit exceeded"),
+            (1, None, 1, 1, false, "tick limit exceeded"),
+            (1, None, 2, 2, false, "operand stack underflow"),
+            (1, Some(0), 2, 2, true, "invalid buffer handle 0"),
+            (1, Some(3), 3, 2, true, "invalid fail text"),
+            (1, Some(4), 3, 2, true, "non-byte cell in text buffer"),
+            (1, Some(1), 3, 2, true, "fail: AB"),
+        ] {
+            let mut vm = machine(fuel);
+            vm.heap.allocate(&[255]).unwrap();
+            vm.heap.allocate(&[]).unwrap();
+            assert!(vm.heap.push(4, 256));
+            let before = vm.heap.buffers().to_vec();
+            let mut stack = vec![caller];
+            stack.extend(operand.map(literal));
+            let mut expected = stack.clone();
+            if popped { expected.pop(); }
+            let err = vm.step(Kind::Op(23), base, &mut [], &mut stack).unwrap_err();
+            assert_eq!(err, message);
+            assert_eq!((vm.fuel, vm.stats.ticks), (fuel - spent, spent));
+            assert_eq!(stack, expected);
+            assert_eq!(vm.heap.buffers(), before);
+        }
+    }
+
+    #[test]
     fn buffer_replay_reports_right_handle_first_and_fuel_in_pop_order() {
         let mut vm = machine(6);
         for op in [17, 20] {
@@ -1018,26 +1052,36 @@ mod call_regressions {
 
     use crate::meter::COMPILER;
 
-    // Run both writers against the same pair of buffers, in runtime order.
-    // Read all registrations, including ones whose result is not dropped
-    // immediately. The first matching entry wins during native lowering.
     pub(crate) fn native_vocabulary(
-        compiler: &str, fs: &[Function], writers: [usize; 2],
+        compiler: &str, fs: &[Function], runtime: usize, native: usize,
     ) -> Result<Vec<(Vec<u8>, u64, u64, Vec<u8>)>> {
         let mut vm = interpreter(fs, TICK_LIMIT);
-        vm.bytes = compiler.as_bytes();
-        let names = vm.allocate(&[])?;
-        let rules = vm.allocate(&[])?;
-        for id in writers {
-            let mut slots = [Word::default(); 64];
-            slots[..2].copy_from_slice(&[names, rules]);
-            let mut stack = Vec::new();
-            vm.function(id, &mut slots, ROOT_FRAME, &mut stack)?;
-            assert_eq!(stack, [literal(0)]);
+        let calls = vm.allocate(&[])?.value;
+        let names = vm.allocate(&[])?.value;
+        let rules = vm.allocate(&[])?.value;
+        // Keep machine lowering intact. At native method entry, snapshot the
+        // ordered tables before lowering can reject an incomplete vocabulary.
+        let body = fs[native].code[0].pos;
+        let probe = format!(
+            "{}method if {calls} 1 push {names} ins cat {rules} rules cat 0 return end\n{}",
+            &compiler[..body], &compiler[body..],
+        );
+        let functions = source::parse(probe.as_bytes())?;
+        vm.functions = &functions;
+        vm.bytes = probe.as_bytes();
+        let mut slots = [Word::default(); 64];
+        slots[0] = vm.allocate(&[])?;
+        let mut stack = Vec::new();
+        vm.function(runtime, &mut slots, ROOT_FRAME, &mut stack)?;
+        assert_eq!(stack, [literal(0)]);
+        if vm.heap.buffers()[calls as usize] != [1] {
+            return Err("runtime must pass exactly one method vocabulary to native".into());
         }
-        let names = &vm.heap.buffers()[names.value as usize];
-        let rules = &vm.heap.buffers()[rules.value as usize];
-        assert_eq!(rules.len(), 3 * names.len());
+        let names = &vm.heap.buffers()[names as usize];
+        let rules = &vm.heap.buffers()[rules as usize];
+        if rules.len() != 3 * names.len() {
+            return Err("native names and rules do not align".into());
+        }
         names.iter().zip(rules.chunks_exact(3)).map(|(&name, row)| {
             Ok((vm.bytes(name)?, row[0], row[1], vm.bytes(row[2])?))
         }).collect()
@@ -5623,6 +5667,7 @@ mod call_regressions {
                 Kind::Call(callee) => (fs[callee].args, 1, fs[callee].args),
                 Kind::Local(Set(_)) | Kind::If(_) => (1, 0, 1),
                 Kind::Local(_) | Kind::Text { .. } => (0, 1, 1),
+                Kind::Op(23) => return Err(format!("fail cannot complete selector step {step_index}")),
                 Kind::Op(op) => {
                     let (_, take, give) = PRIMITIVES[op];
                     (take, give, 1 + take + give)
@@ -10777,6 +10822,44 @@ mod call_regressions {
         // The public entry uses three startup ticks and requires a zero word.
         assert_eq!(replay(&functions, src, 3).err().unwrap(), "fn 0, source byte 12: tick limit exceeded");
         assert_eq!(replay(&functions, src, 4).err().unwrap(), "main returned 7, expected 0");
+    }
+
+    #[test]
+    fn fail_stops_the_successful_edge_prefix() {
+        let src = b"fn main | : `x` fail 0 ;";
+        let functions = source::parse(src).unwrap();
+        omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
+        let budget = 4;
+        let mut vm = traced_interpreter(&functions, budget);
+        vm.bytes = src;
+        let mut stack = Vec::new();
+        let error = vm.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+        assert_eq!(error, "fn 0, source byte 16: fail: x");
+        assert!(stack.is_empty());
+        assert_eq!((vm.stats.instructions, vm.stats.ticks, vm.fuel, vm.stats.peak_calls), (2, 3, 1, 1));
+
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let [text, fail] = steps.as_slice() else { panic!("expected text and fail attempts") };
+        assert_eq!((text.id, text.frame_start, text.frame, text.ticks, text.stack_len),
+            (0, 0, ROOT_FRAME, 0, 0));
+        let after = text.after.unwrap();
+        assert_eq!((after.next, after.ticks, after.end), (Some(1), 1, 1));
+        assert_eq!((fail.id, fail.frame_start, fail.frame, fail.ticks, fail.stack_len),
+            (0, 0, ReplayFrame { pc: 1, ..ROOT_FRAME }, 1, 1));
+        assert!(fail.after.is_none());
+
+        // drop has the same stack effect and charge as the claimed fail edge.
+        let mut with_drop = source::parse(src).unwrap();
+        with_drop[0].code[1].kind = Kind::Op(22);
+        let mut forged = traced_interpreter(&with_drop, budget);
+        forged.bytes = src;
+        forged.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut Vec::new()).unwrap();
+        let steps = &forged.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(checked_selector_frame(&with_drop, steps, 0, 0, ROOT_FRAME, 0), Ok((4, 4)));
+        assert_eq!(checked_selector_frame(&functions, steps, 0, 0, ROOT_FRAME, 0),
+            Err("fail cannot complete selector step 1".into()),
+            "actual VM: {error}; stack {stack:?}, {} ticks spent, {} left; text edge to pc {:?} at tick {}",
+            vm.stats.ticks, vm.fuel, after.next, after.ticks);
     }
 
     #[test]
