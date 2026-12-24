@@ -1,7 +1,6 @@
-//! The plain step for every instruction of every checked program. Each
-//! outcome that the replay contracts allow is the plain next state, the
-//! end of the root function, or the one hazard that the plain state names.
-use super::*;
+// The plain step for every instruction of every checked program. Each
+// outcome that the replay contracts allow is the plain next state, the
+// end of the root function, or the one hazard that the plain state names.
 use crate::audit_rules::{drop_row, mode_row, numeric_row, raw_rows, save_row};
 use crate::procedure::{buffer_kind, byte_cells, byte_values, can_invoke, data_cost, ARTIFACT_LIMIT,
     BufferResult, NODES_NAME, RUST_NAME};

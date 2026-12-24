@@ -1068,4 +1068,4 @@ fn settle(fs: &[Function], bytes: &[u8], heap: &mut ReplayHeap, seg: &mut Replay
 }
 }
 #[cfg(verus_keep_ghost)]
-pub(super) mod whole_step;
+include!("replay_link/whole_step.rs");
