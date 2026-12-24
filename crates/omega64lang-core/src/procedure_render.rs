@@ -507,6 +507,7 @@ proof fn stack_visible(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
         i < v.len(), vm_trace(fs, v, (v.len()-1) as nat).from_entry(fs, bytes),
     ensures visible(fs, bytes, files, v[i as int].active),
         suspended(fs, bytes, files, v[i as int].callers, v[i as int].active.id),
+        v[0].heaps.len() <= v[i as int].heaps.len(),
     decreases i,
 {
     let r = vm_trace(fs, v, (v.len()-1) as nat);
@@ -645,6 +646,144 @@ proof fn prove_local_stop(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
     }
 }
 
+/// Physical values for non-buffer primitives in bootstrap mode. Index 23
+/// always fails, so it cannot occur on a successful edge.
+pub open spec fn word_action(fs: Seq<Function>, q: RowPoint, r: RowPoint) -> bool {
+    let a = q.active;
+    let b = r.active;
+    let s = values(a.vm.stack);
+    let t = values(b.vm.stack);
+    let n = s.len();
+    let base = a.vm.frame.base;
+    let paid = a.vm.fuel as int - b.vm.fuel;
+    let k = a.kind(fs);
+    match k {
+        Kind::Op(i) if !crate::procedure::buffer_kind(k) => {
+            &&& q.heaps == r.heaps
+            &&& match i {
+                0..=11 => {
+                    &&& base + 2 <= n && paid == 4
+                    &&& t == s.take(n-2).push(t.last())
+                    &&& crate::audit_rules::word_result(i, s[n-2], s[n-1], t.last())
+                },
+                22 => base < n && paid == 2 && t == s.drop_last(),
+                24 => {
+                    &&& base + 2 <= n && paid == 3 && t == s.take(n-2)
+                    &&& q.heaps.len() > 0 && 0 < s.last() < q.heaps.last().words().len()
+                    &&& exists |file: crate::procedure::SavedFile| #[trigger] q.saved_file(r, file)
+                        && crate::procedure::save_plan(&q.heaps.last(), s[n-2], s.last(),
+                            crate::procedure::ARTIFACT_LIMIT, q.files.present())
+                            == Ok((file.nodes, file.bytes@))
+                        && q.files.at(file.nodes).is_none() && r.files == q.files.insert(file)
+                },
+                25 | 26 => {
+                    let op = s[n-4];
+                    let x = s[n-3];
+                    let y = s[n-2];
+                    let z = s[n-1];
+                    &&& base + 4 <= n && paid == 6
+                    &&& t == s.take(n-4).push(t.last())
+                    &&& if !crate::business_graph::row_domain(op, x, y, z) { t.last() == 0 }
+                        else if i == 26 { t.last() == 1 }
+                        else { crate::business_graph::replay_accepts(op, x, y, z, t.last()) }
+                },
+                27 => paid == 2 && t == s.push(3),
+                _ => false,
+            }
+        },
+        _ => true,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn saved_words(q: RowPoint, r: RowPoint)
+    requires q.heaps.len() > 0, crate::procedure::save_commit(
+        &q.heaps.last(), q.active.vm.frame.base, q.active.vm.stack, q.active.vm.fuel,
+        crate::procedure::ARTIFACT_LIMIT, q.files, r.active.vm.stack, r.active.vm.fuel, r.files, Ok(())),
+    ensures ({
+        let s = values(q.active.vm.stack);
+        &&& 0 < s.last() < q.heaps.last().words().len()
+        &&& exists |file: crate::procedure::SavedFile| #[trigger] q.saved_file(r, file)
+            && crate::procedure::save_plan(&q.heaps.last(), s[s.len()-2], s.last(),
+                crate::procedure::ARTIFACT_LIMIT, q.files.present())
+                == Ok((file.nodes, file.bytes@))
+            && q.files.at(file.nodes).is_none() && r.files == q.files.insert(file)
+    }),
+{
+    let a = q.active.vm;
+    let b = r.active.vm;
+    let f = choose |file: crate::procedure::SavedFile| #[trigger] crate::procedure::save_transition(
+        &q.heaps.last(), a.frame.base, a.stack, a.fuel, crate::procedure::ARTIFACT_LIMIT,
+        q.files.present(), b.stack, b.fuel, Ok(file))
+        && q.files.at(file.nodes).is_none() && r.files == q.files.insert(file);
+    assert(q.saved_file(r, f));
+    assert(values(a.stack).last() == a.stack.last().value);
+}
+
+pub open spec fn primitive(fs: Seq<Function>, q: RowPoint, r: RowPoint) -> bool {
+    let a = q.active;
+    let b = r.active;
+    let k = a.kind(fs);
+    matches!(k, Kind::Op(_) | Kind::Text { .. }) ==> {
+        &&& a.id == b.id && q.callers == r.callers && a.slots == b.slots
+        &&& b.vm.frame.pc == a.vm.frame.pc + 1
+        &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+        &&& k != Kind::Op(24) ==> q.files == r.files
+        &&& word_action(fs, q, r)
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn prove_primitive(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, i: int)
+    requires 0 <= i < path.v.len()-1, path.seg.len() == path.v.len(),
+        path.v[i].active.id < fs.len(),
+        path.v[i].active.vm.frame.pc < fs[path.v[i].active.id as int].code@.len(),
+        path.v[i].vm_step(fs, bytes, path.v[i+1]),
+        path.v[i].record_answer(fs, path.v[i+1], &path.seg[i], &path.seg[i+1]),
+    ensures primitive(fs, path.v[i], path.v[i+1]),
+{
+    let q = path.v[i];
+    let r = path.v[i+1];
+    let a = q.active;
+    let b = r.active;
+    let k = a.kind(fs);
+    if !matches!(k, Kind::Op(_) | Kind::Text { .. }) { return; }
+    let ready = choose |x: crate::procedure::ReplayState| #[trigger] q.data_done(fs, bytes, r, x)
+        && crate::procedure::step_result::<()>(fs, a.id as int, x, b.vm,
+            Ok(crate::control::ReplayProgress::Moved));
+    assert(ready.frame == a.vm.frame);
+    assert(ready.fuel == b.vm.fuel && ready.stack == b.vm.stack);
+    if crate::procedure::buffer_kind(k) { return; }
+    let s = values(a.vm.stack);
+    let t = values(b.vm.stack);
+    let n = s.len();
+    assert(crate::procedure::result_stack(k, a.vm.stack, b.vm.stack));
+    match k {
+        Kind::Op(j) if j <= 11 => {
+            crate::audit_rules::numeric_row(j);
+            assert_seqs_equal!(t, s.take(n-2).push(t.last()));
+        },
+        Kind::Op(22) => {
+            crate::audit_rules::drop_row();
+            assert_seqs_equal!(t, s.drop_last());
+        },
+        Kind::Op(24) => {
+            crate::audit_rules::save_row();
+            saved_words(q, r);
+            assert_seqs_equal!(t, s.take(n-2));
+        },
+        Kind::Op(25 | 26) => {
+            crate::audit_rules::raw_rows();
+            assert_seqs_equal!(t, s.take(n-4).push(t.last()));
+        },
+        Kind::Op(27) => {
+            crate::audit_rules::mode_row();
+            assert_seqs_equal!(t, s.push(3u64));
+        },
+        _ => { assert(false); },
+    }
+}
+
 /// Both the byte range and the control edge use the instruction actually
 /// fetched in this frame. Neither the caller nor the host supplies a PC.
 pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
@@ -653,6 +792,7 @@ pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     let pc = a.vm.frame.pc as int;
     let code = fs[a.id as int].code@;
     &&& a.id < fs.len() && pc < code.len()
+    &&& path.start.starts(fs, path.v, path.seg) ==> path.v[i].heaps.len() > 0
     &&& crate::procedure::targets(code, pc, crate::procedure::delimiters(code, pc+1))
     &&& path.v[i].callers.len() > 0 ==> {
         let caller = path.v[i].callers.last();
@@ -669,6 +809,8 @@ pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
         &&& q.vm_step(fs, bytes, r)
         &&& local_effect(fs, q, r)
         &&& flow::action(fs, q, r)
+        &&& primitive(fs, q, r)
+        &&& statement::buffer_action(fs, bytes, q, r)
         &&& q.record_answer(fs, r, &path.seg[i], &path.seg[i+1])
         &&& match code[pc].kind {
             Kind::If(dst) => {
@@ -717,6 +859,8 @@ pub proof fn project(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Dri
             assert(v[i].record_step(fs, bytes, v[i+1], &s[i], &s[i+1]));
             prove_local(fs, bytes, path, i);
             flow::prove_action(fs, bytes, v[i], v[i+1]);
+            prove_primitive(fs, bytes, path, i);
+            statement::prove_buffer(fs, bytes, v[i], v[i+1]);
             assert(v[i].record_answer(fs, v[i+1], &s[i], &s[i+1]));
         }
     }
