@@ -5011,6 +5011,16 @@ impl RowPoint {
                 &&& record_result(k, a.vm, r, s, t)
                 &&& step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved))
             },
+            // Only the production bootstrap replay fixes the mode to 3.
+            // The ordinary compiler uses a separate host observation.
+            Kind::Local(_) | Kind::Op(22 | 27) => {
+                let r = self.dispatch_input(fs, next);
+                &&& *s == *t && self.callers == next.callers && a.id == b.id
+                &&& self.heaps == next.heaps && self.files == next.files
+                &&& crate::procedure::intrinsic_result(k, crate::procedure::REPLAY_MODE,
+                    a.vm.frame.base, a.vm.stack, a.slots, a.vm.fuel, r.stack, b.slots, r.fuel, Ok(()))
+                &&& step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved))
+            },
             Kind::If(_) => {
                 let e = Expansion::Condition(a.vm.stack.last());
                 &&& self.vm_step(fs, bytes, next)
@@ -5030,6 +5040,10 @@ impl RowPoint {
         let k = a.kind(fs);
         match k {
             Kind::Op(0..=11 | 25 | 26) => recorded_value(k, a.vm.stack, b.vm.stack.last(), t),
+            Kind::Op(27) => *s == *t && b.vm.fuel + 2 == a.vm.fuel
+                && b.vm.stack == a.vm.stack.push(ReplayWord { value: 3, origin: None }),
+            Kind::Op(22) => *s == *t && b.vm.fuel + 2 == a.vm.fuel
+                && a.vm.frame.base < a.vm.stack.len() && b.vm.stack == a.vm.stack.drop_last(),
             Kind::If(dst) => {
                 let taken = a.vm.stack.last().value != 0;
                 &&& a.vm.stack.len() > a.vm.frame.base
@@ -5055,6 +5069,21 @@ impl RowPoint {
             Kind::Op(0..=11 | 25 | 26) => {
                 let r = self.dispatch_input(fs, next);
                 record_output(k, a.vm, r, s, t);
+                assert(self.data_done(fs, bytes, next, r));
+            },
+            Kind::Local(_) | Kind::Op(22 | 27) => {
+                crate::audit_rules::mode_row();
+                crate::audit_rules::drop_row();
+                let r = self.dispatch_input(fs, next);
+                assert(ext_equal(a.vm.stack.take(a.vm.stack.len() as int), a.vm.stack));
+                if k == Kind::Op(22) {
+                    assert(a.vm.frame.base < a.vm.stack.len());
+                    assert(ext_equal(a.vm.stack.take(a.vm.stack.len()-1), a.vm.stack.drop_last()));
+                    assert(b.vm.stack == a.vm.stack.drop_last());
+                } else if k == Kind::Op(27) {
+                    crate::procedure::replay_mode();
+                    assert(b.vm.stack == a.vm.stack.push(ReplayWord { value: 3, origin: None }));
+                }
                 assert(self.data_done(fs, bytes, next, r));
             },
             Kind::If(_) => {
@@ -5775,6 +5804,10 @@ impl crate::procedure::ReplayStart {
             record_edges(fs, bytes, v, seg),
         ensures record_run(fs, bytes, v, seg), vm_prefix(fs, bytes, v),
             seg[0].number() == 0, seg[0].nodes().len() == 0,
+            forall |i:int| 0 <= i < v.len()-1 && #[trigger] v[i].active.kind(fs) == Kind::Op(27)
+                ==> v[i+1].active.vm.stack == v[i].active.vm.stack.push(
+                        ReplayWord { value: 3, origin: None })
+                    && v[i+1].active.vm.fuel + 2 == v[i].active.vm.fuel,
             v[0].active.id + 1 == fs.len(), v[0].active.vm.frame.depth == 1,
             v[0].heaps[0].words()[1]@ == Seq::new(bytes.len(), |i: int| bytes[i] as u64),
             3 + vm_spent(fs, v, (v.len()-1) as nat) + v.last().active.vm.fuel == budget,
@@ -5782,6 +5815,12 @@ impl crate::procedure::ReplayStart {
     {
         assert(vm_entry(fs, v));
         record_prefix(fs, bytes, v, seg);
+        assert forall |i:int| 0 <= i < v.len()-1 && #[trigger] v[i].active.kind(fs) == Kind::Op(27)
+            implies v[i+1].active.vm.stack == v[i].active.vm.stack.push(
+                    ReplayWord { value: 3, origin: None })
+                && v[i+1].active.vm.fuel + 2 == v[i].active.vm.fuel by {
+            assert(v[i].record_answer(fs, v[i+1], &seg[i], &seg[i+1]));
+        }
     }
 
     /// The host supplies actual snapshots, the terminal dispatch and the

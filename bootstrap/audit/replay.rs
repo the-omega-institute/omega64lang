@@ -1,5 +1,7 @@
 use super::k5::{self, Trace, Word};
-use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
+use super::source::{Function, Kind, VALUE_LIMIT};
+#[cfg(test)]
+use super::source::PRIMITIVES;
 use super::ARTIFACT_LIMIT;
 use omega64lang_core::audit_rules::valid_handle;
 #[cfg(test)]
@@ -8,11 +10,17 @@ use omega64lang_core::buffer_rules::{HeapFault, ReplayHeap};
 #[cfg(test)]
 use omega64lang_core::buffer_rules::empty_replay_heap;
 use omega64lang_core::charge;
+#[cfg(test)]
+use omega64lang_core::control::literal;
 use omega64lang_core::control::{
-    literal, Fault, LocalFault, ReplayFrame,
+    Fault, LocalFault, ReplayFrame,
     ReplayProgress,
 };
-use omega64lang_core::procedure::{buffer_step, data_step, dispatch, enter_function, BufferFault, DataFault};
+#[cfg(test)]
+use omega64lang_core::procedure::data_step;
+use omega64lang_core::procedure::{
+    buffer_step, dispatch, enter_function, intrinsic_step, BufferFault, DataFault, REPLAY_MODE,
+};
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
@@ -347,7 +355,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary e0c2d4b5e05290f8175542b4808d79c729d22b750729762de6d8b3ec5c7cb968 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5、保存、必停的 fail 或宿主步骤。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
+    // verus-boundary dddcd0667277157acc3b725aa2267f8960d3bd7a3588b1525ef173ec0afc0039 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5、保存、必停的 fail 或局部操作、丢弃与模式读取。生产模式固定为 3，测试可注入模式。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
     fn step(
         &mut self,
         kind: Kind,
@@ -407,29 +415,16 @@ impl Interpreter<'_> {
                     },
                 }))
             } else {
-                data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
-                    |_, _| match kind {
-                        Kind::Op(op) => self.operation(op),
-                        _ => unreachable!("only remaining primitives call the host"),
-                    }).map_err(|e| data_error(e, |message| message))
+                let mode = REPLAY_MODE;
+                #[cfg(test)]
+                let mode = self.stats.host_mode.unwrap_or(mode);
+                intrinsic_step(kind, mode, stack, slots, prefix, &mut left)
+                    .map_err(|e| data_error(e, |()| unreachable!("intrinsics have no host errors")))
             },
         };
         self.stats.ticks += self.fuel - left;
         self.fuel = left;
         result
-    }
-
-    // verus-boundary 62d5d627bbcc9d22dae08ea444fc6f736cf95c69fe201072e4090ffcea21c061 处理丢弃与模式读取。生产重放固定模式 3，仅在测试中注入宿主的其他模式。
-    fn operation(&self, op: usize) -> Result<Option<Word>> {
-        let out = match op {
-            22 => return Ok(None),
-            #[cfg(test)]
-            27 => literal(self.stats.host_mode.unwrap_or(3)),
-            #[cfg(not(test))]
-            27 => literal(3),
-            _ => return Err(format!("unknown primitive {op}")),
-        };
-        Ok(Some(out))
     }
 
     // verus-boundary 7fbe37a3ec073e837c6c70ec3e6c5a05f071a47c0b15afd197cd2b64f81ba5d9 传递两项实际占用状态和大小限制，翻译首错，仅在已证保存成功后按原名写入快照。
@@ -11224,6 +11219,70 @@ mod call_regressions {
                 let stats = vm.trace.finish().unwrap();
                 assert_eq!((stats.rows, stats.segments), (K5_ROWS as u64 + 1, 2));
             }
+        }
+    }
+
+    #[test]
+    fn mode_replay_requires_both_ticks_and_rejects_the_default_nonzero_return() {
+        let src = b"fn main | : mode ;";
+        let functions = source::parse(src).unwrap();
+        for (budget, message) in [
+            (3, "fn 0, source byte 12: tick limit exceeded"),
+            (4, "fn 0, source byte 12: tick limit exceeded"),
+            (5, "main returned 3, expected 0"),
+        ] {
+            assert_eq!(replay(&functions, src, budget).err().as_deref(), Some(message),
+                "{budget} ticks");
+        }
+    }
+
+    #[test]
+    fn mode_reads_preserve_the_caller_prefix_across_calls_and_branches() {
+        let src = b"fn read_mode | : mode ; fn route | : read_mode if 9 return end 7 ; \
+            fn main | : 22 2 3 0 eval read_mode route plus plus ;";
+        let functions = source::parse(src).unwrap();
+        let parent = Word { value: 5, origin: Some((0, 0)) };
+
+        // Four literals and eval cost 10; the first mode costs 2.
+        // The second mode costs 2, if and its chosen literal cost 1 each,
+        // and the two additions cost 4 each. Calls here take no arguments.
+        assert_eq!(replay(&functions, src, 27).err().as_deref(),
+            Some("main returned 17, expected 0"));
+
+        for (mode, value, answer) in [(None, 3, 17), (Some(0), 0, 12), (Some(1), 1, 15), (Some(2), 2, 16)] {
+            let word = Word { value, origin: None };
+            for (budget, id, frame, before, message, expected) in [
+                (12, 0, ReplayFrame { pc: 0, depth: 3, base: 2 }, 12,
+                    "fn 0, source byte 17: tick limit exceeded", &[parent, word][..]),
+                (13, 0, ReplayFrame { pc: 0, depth: 3, base: 2 }, 12,
+                    "fn 0, source byte 17: tick limit exceeded", &[parent, word][..]),
+                (14, 1, ReplayFrame { pc: 1, depth: 2, base: 2 }, 14,
+                    "fn 1, source byte 47: tick limit exceeded", &[parent, word, word][..]),
+            ] {
+                let context = format!("mode {mode:?}, {budget} ticks");
+                let mut vm = traced_interpreter(&functions, budget);
+                vm.stats.host_mode = mode;
+                let mut stack = Vec::new();
+                let error = vm.function(2, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+                assert_eq!(error, message, "{context}");
+                assert_eq!((vm.stats.ticks, vm.fuel), (budget, 0), "{context}");
+                assert_eq!(stack, expected, "{context}");
+                let steps = &vm.stats.selector.as_ref().unwrap().steps;
+                let last = steps.last().unwrap();
+                assert_eq!((last.id, last.frame, last.ticks), (id, frame, before), "{context}");
+                assert!(last.after.is_none(), "{context}");
+                let k5 = vm.trace.finish().unwrap();
+                assert_eq!((k5.rows, k5.edges), (1, 0), "{context}");
+            }
+
+            let mut vm = interpreter(&functions, 24);
+            vm.stats.host_mode = mode;
+            let mut stack = Vec::new();
+            vm.function(2, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap();
+            assert_eq!(stack, [Word { value: answer, origin: Some((0, 5)) }], "mode {mode:?}");
+            assert_eq!((vm.stats.ticks, vm.fuel), (24, 0), "mode {mode:?}");
+            let k5 = vm.trace.finish().unwrap();
+            assert_eq!((k5.rows, k5.edges), (6, 4), "mode {mode:?}");
         }
     }
 

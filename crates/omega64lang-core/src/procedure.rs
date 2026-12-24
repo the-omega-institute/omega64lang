@@ -2187,6 +2187,103 @@ pub fn data_step<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWor
     Ok(())
 }
 
+pub const REPLAY_MODE: u64 = 3;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub proof fn replay_mode()
+    ensures REPLAY_MODE == 3,
+{}
+
+pub open spec fn intrinsic_result(kind: Kind, mode: u64, base: usize,
+    before: Seq<ReplayWord>, slots: Seq<ReplayWord>, fuel: usize,
+    after: Seq<ReplayWord>, locals: Seq<ReplayWord>, left: usize,
+    out: Result<(), DataFault<()>>) -> bool {
+    match kind {
+        Kind::Local(op) => {
+            &&& local_attempt(op, base, before, slots, fuel, after, locals, left, out)
+            &&& out.is_ok() ==> after == crate::control::local_stack(op, before, slots)
+                && locals == crate::control::local_slots(op, before, slots)
+        },
+        Kind::Op(22 | 27) => {
+            let read = kind == Kind::Op(27);
+            let status = argument_status::<()>(if read { 27 } else { 22 },
+                if read { 0 } else { 1 }, 0, base, before, fuel);
+            &&& slots == locals
+            &&& if base > before.len() {
+                out == Err(DataFault::Frame) && before == after && fuel == left
+            } else if status.0.is_err() || !read {
+                out == status.0 && after == before.take(before.len() - status.1)
+                    && left + status.2 == fuel
+            } else if fuel == 1 {
+                out == Err(DataFault::Output(Fault::Fuel)) && after == before && left == 0
+            } else if before.len() >= 16384 {
+                out == Err(DataFault::Output(Fault::Stack)) && after == before && left + 2 == fuel
+            } else {
+                out.is_ok() && left + 2 == fuel
+                    && after == before.push(ReplayWord { value: mode, origin: None })
+            }
+        },
+        _ => out == Err(DataFault::Unknown) && after == before && locals == slots && fuel == left,
+    }
+}
+}
+
+/// The remaining data operations neither read the heap nor modify K5.
+/// Fix the response here so a callback cannot substitute a different mode.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures intrinsic_result(kind, mode, base, old(stack)@, old(slots)@, *old(fuel),
+            final(stack)@, final(slots)@, *final(fuel), out),
+        *final(fuel) <= *old(fuel),
+        out.is_ok() ==> data_effect(kind, PRIMITIVES@, base,
+            old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+        out.is_ok() ==> result_stack(kind, old(stack)@, final(stack)@),
+))]
+pub fn intrinsic_step(kind: Kind, mode: u64, stack: &mut Vec<ReplayWord>,
+    slots: &mut [ReplayWord], base: usize, fuel: &mut usize) -> Result<(), DataFault<()>>
+{
+    let value = match kind {
+        Kind::Local(_) | Kind::Op(22) => None,
+        Kind::Op(27) => Some(literal(mode)),
+        _ => return Err(DataFault::Unknown),
+    };
+    let reply = |_: [ReplayWord; 4], _: usize| {
+        #[cfg(verus_keep_ghost)]
+        vstd::prelude::ensures(|r: Result<Option<ReplayWord>, ()>| [equal(r, Ok(value))]);
+        Ok::<_, ()>(value)
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost before = stack@; let ghost initial = *fuel; }
+    let out = data_step(kind, &PRIMITIVES, 0, stack, slots, base, fuel, reply);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        crate::audit_rules::mode_row();
+        crate::audit_rules::drop_row();
+        assert(ext_equal(before.take(before.len() as int), before));
+        if can_invoke(kind, PRIMITIVES@, 0, base, before, initial) {
+            let cost = data_cost(kind, PRIMITIVES@).unwrap();
+            let (a, r) = choose |a: [ReplayWord; 4], r: Result<Option<ReplayWord>, ()>|
+                #[trigger] response(reply, kind, before, initial, cost, a, r, out.is_ok())
+                && out == output_status(kind, before, initial, cost, r);
+            assert(r == Ok(value));
+            if out.is_ok() {
+                let (args, result) = choose |args: [ReplayWord; 4], result: Option<ReplayWord>|
+                    #[trigger] delivered(reply, before, stack@, cost.0, cost.1, args, result);
+                assert(result == value);
+            }
+            if kind == Kind::Op(27) {
+                assert(cost == (0nat, 1nat, 2nat));
+                assert(out.is_ok() <==> initial >= 2 && before.len() < 16384);
+                assert(out.is_ok() ==> stack@ == before.push(value.unwrap()));
+            } else {
+                assert(kind == Kind::Op(22) && out.is_ok());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 /// Compose data_step and dispatch for a checked row. The data step acts on
