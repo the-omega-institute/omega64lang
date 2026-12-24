@@ -22792,6 +22792,8 @@ pub open spec fn row_input_site(c:Seq<Instruction>,layout:bool,pc:int,id:usize) 
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_some() ==> row_input_site(c@,layout,out.unwrap().1 as int,out.unwrap().0),
+        !layout && out.is_some() ==> out.unwrap().1 == 17 && 18 < c@.len()
+        && c@[18].kind == Kind::Local(Local::Set(6)),
 ))]
 pub fn outside_input_call(c:&[crate::procedure::Instruction],layout:bool) -> Option<(usize,usize)> {
     use Kind::Local as L;
@@ -22821,6 +22823,10 @@ pub fn outside_input_call(c:&[crate::procedure::Instruction],layout:bool) -> Opt
         }
         pc += 1;
     }
+    // The operation lookup must feed the op store before the loop.
+    // A matching argument list in the row suffix cannot set this price.
+    if !layout && result.is_some() && (result.unwrap().1 != 17 || c.len() <= 18
+        || !matches!(c[18].kind,L(Local::Set(6)))) { return None; }
     result
 }
 
@@ -22988,13 +22994,13 @@ fn outside_helper(f:&Function,fees:&[u64],bill_suffix:bool) -> Option<u64> {
 #[cfg(verus_keep_ghost)]
 verus! {
 spec fn outside_rate(f:Function,fees:Seq<u64>,price:u64,id:int,
-    layout:usize,head:usize,end:usize,writer:usize,paths:RowPaths) -> bool {
+    layout:usize,head:usize,end:usize,writer:usize,paths:RowPaths,digit:usize) -> bool {
     if id == layout {
         row_loop_quote(f,fees,head as int,end as int,None,false,price)
     } else if id == writer {
         row_loop_quote(f,fees,32,58,None,true,price)
     } else {
-        let suffix = id != paths.operation && id != paths.width
+        let suffix = id == digit || id != paths.operation && id != paths.width
             && id != paths.accepts && id != paths.compatible;
         price == 0 || (price >= f.args && row_span_quote(f.code@,fees,0,
             f.code.len() as int,0,None,SpanSplit::Regular(None),suffix,(price-f.args) as u64))
@@ -23008,7 +23014,7 @@ pub closed spec fn outside_quotes(fs:Seq<Function>,fields:usize,number:usize,row
     &&& number < row < writer < render < fs.len() && layout < row && fields < render
     &&& fs[render as int].code@[56].kind == Kind::Call(writer) && fees.len() == render
     &&& forall |i:int| 0 <= i < render ==> outside_rate(fs[i],fees.take(i),
-        #[trigger] fees[i],i,layout,head,end,writer,paths)
+        #[trigger] fees[i],i,layout,head,end,writer,paths,called_at(fs,number,20))
     &&& row_span_quote(fs[fields as int].code@,fees,35,65,0,None,SpanSplit::Regular(None),false,q.field)
     &&& row_span_quote(fs[render as int].code@,fees,31,62,0,None,SpanSplit::Regular(None),false,q.render)
     &&& row_loop_quote(fs[row as int],fees,38,189,Some(number),false,q.parse)
@@ -23045,6 +23051,10 @@ pub fn outside_row_charges(fs:&[Function],fields:usize,number:usize,row:usize,
     let Kind::Call(writer) = fs[render].code[56].kind else { return None; };
     if writer >= render || writer <= row { return None; }
     let (head,end,_init) = outside_layout_tail(&fs[layout].code)?;
+    // number@20 is the scanner's actual digit call. Its price includes
+    // every guarded return, even if a row helper selects the same ID.
+    if fs[number].code.len() <= 20 { return None; }
+    let Kind::Call(digit) = fs[number].code[20].kind else { return None; };
     #[cfg(verus_keep_ghost)]
     proof! {
         reveal(layout_counter);
@@ -23056,7 +23066,7 @@ pub fn outside_row_charges(fs:&[Function],fields:usize,number:usize,row:usize,
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant id <= render < fs.len(), fees.len() == id,
             forall |i:int| 0 <= i < id ==> outside_rate(fs@[i],fees@.take(i),
-                #[trigger] fees@[i],i,layout,head,end,writer,paths),
+                #[trigger] fees@[i],i,layout,head,end,writer,paths,digit),
         decreases render-id,
     ))]
     while id < render {
@@ -23065,7 +23075,7 @@ pub fn outside_row_charges(fs:&[Function],fields:usize,number:usize,row:usize,
         } else if id == writer {
             outside_loop_price(&fs[id],&fees,32,58,None,true)?
         } else {
-            match outside_helper(&fs[id],&fees,paths.bill_suffix(id)) {
+            match outside_helper(&fs[id],&fees,id == digit || paths.bill_suffix(id)) {
                 Some(n) => n,
                 None => 0,
             }
@@ -23074,7 +23084,7 @@ pub fn outside_row_charges(fs:&[Function],fields:usize,number:usize,row:usize,
         proof! {
             let post = fees@.push(price);
             assert forall |i:int| 0 <= i <= id implies outside_rate(fs@[i],post.take(i),
-                #[trigger] post[i],i,layout,head,end,writer,paths) by {
+                #[trigger] post[i],i,layout,head,end,writer,paths,digit) by {
                 if i < id {
                     assert(ext_equal(post.take(i),fees@.take(i)));
                 } else {

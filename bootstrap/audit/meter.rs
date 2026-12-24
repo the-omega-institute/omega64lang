@@ -2534,6 +2534,26 @@ fn scan_price_totals_cover_both_limits_without_wrapping() {
     assert_eq!(base.within_limits(RowCharges { field:u64::MAX, ..row }),(false,true));
 }
 
+// The operation lookup is the call that fills op on entry to parse_row.
+// An unused suffix must not set the rate of number's digit lookup.
+#[test]
+fn scan_price_uses_the_operation_lookup_on_entry() {
+    let entry = COMPILER.replacen("names index fields 0 get operation_id",
+        "names index fields op get operation_id",1);
+    let wrong = entry.replacen("rows line push 0",
+        "rows line push 0 if names index fields 0 get digit drop drop drop end 0",1)
+        .replacen("b 48 minus return","b 48 minus 0 plus 0 plus return",1);
+    let meter = Meter::parse(&wrong);
+    let calls = compiler_calls(&meter);
+    assert_eq!(calls[&meter.indices["digit"]],141);
+    let row = &meter.functions[meter.indices["parse_row"]].code;
+    assert_eq!(row[17].kind,Kind::Call(meter.indices["operation_id"]));
+    assert_eq!(row[18].kind,Kind::Local(Local::Set(6)));
+    assert_eq!(super::check_compiler_entry(wrong.as_bytes()).unwrap_err(),
+        "compiler source: unpriced tick row parsing or rendering");
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()),Ok(()));
+}
+
 #[test]
 fn scan_price_requires_a_real_fee_for_the_digit_call() {
     use omega64lang_core::front_guard::{outside_row_charges,RowPaths};
@@ -2546,6 +2566,12 @@ fn scan_price_requires_a_real_fee_for_the_digit_call() {
         paths,id("line_end"),id("parse"),
     ).unwrap();
     let prior = quote(&meter.functions);
+    // A caller's helper selection must not shorten the digit price.
+    let mut same = paths;
+    same.operation = id("digit");
+    let charged = outside_row_charges(&meter.functions,id("fields_of"),id("number"),
+        id("parse_row"),id("layout"),id("render"),same,id("line_end"),id("parse")).unwrap();
+    assert_eq!(charged.1,prior.1);
     let number = id("number");
     let original = meter.functions[number].code[20].kind;
     assert_eq!(original,Kind::Call(id("digit")));
