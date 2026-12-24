@@ -700,13 +700,29 @@ verus! {
 // instruction after the error path. It cannot skip the mask update.
 spec fn flags_jump(k:Kind) -> bool {
     match k {
-        Kind::If(dst) | Kind::Else(dst) => dst <= 136,
+        Kind::If(dst) | Kind::Else(dst) => dst <= 120,
         _ => true,
     }
 }
 
+spec fn prior_code(fs:Seq<Function>,id:usize) -> bool {
+    let c = fs[id as int].code@;
+    &&& id < fs.len() && c.len() > 154
+    &&& c[120].kind == Kind::Local(Local::Get(16))
+    &&& c[121].kind == Kind::Local(Local::Push(11))
+    &&& c[122].kind == Kind::Op(2)
+    &&& c[123].kind == Kind::Local(Local::Set(17))
+    &&& c[124].kind == Kind::Local(Local::Get(1))
+    &&& c[125].kind == Kind::Local(Local::Get(17))
+    &&& c[126].kind == Kind::Local(Local::Push(8))
+    &&& c[127].kind == Kind::Op(0)
+    &&& c[128].kind == Kind::Op(14)
+    &&& c[129].kind == Kind::Local(Local::Set(18))
+}
+
 pub closed spec fn flags_code(fs:Seq<Function>,id:usize) -> bool {
     let c = fs[id as int].code@;
+    &&& prior_code(fs,id)
     &&& id < fs.len() && 142 < c.len()
     &&& c[103].kind == Kind::Local(Local::Set(16))
     &&& c[104].kind == Kind::Local(Local::Get(16))
@@ -733,6 +749,72 @@ pub closed spec fn raw_slot_code(fs:Seq<Function>,row:usize,start:usize) -> bool
     &&& code[start-40].kind == Kind::Local(Local::Set(16))
     &&& forall |p:int| start-40 < p < start+11 ==>
         (#[trigger] code[p]).kind != Kind::Local(Local::Set(16))
+        && (p >= start-13 ==> code[p].kind != Kind::Local(Local::Set(18)))
+}
+
+// Prove the two protected locals from the same instruction sequence as
+// resolution. No second scan is needed in the executable checker.
+#[verifier::spinoff_prover]
+proof fn slot_safety(fs:Seq<Function>,caller:usize,start:usize,accepts:usize,neg:usize)
+    requires start > 82, guard_site(fs,caller,start,accepts,neg), ({
+        let c = fs[caller as int].code@;
+        let b = start-40;
+        &&& c[b].kind == Kind::Local(Local::Set(16))
+        &&& c[b+1].kind == Kind::Local(Local::Get(16))
+        &&& c[b+2].kind == Kind::Local(Local::Set(18))
+        &&& c[b+3].kind == Kind::Local(Local::Push(8))
+        &&& c[b+4].kind == Kind::Local(Local::Set(19))
+        &&& c[b+5].kind == Kind::Local(Local::Get(13))
+        &&& c[b+6].kind == Kind::If(start)
+        &&& c[b+7].kind == Kind::Local(Local::Get(16))
+        &&& c[b+8].kind == Kind::Local(Local::Get(5))
+        &&& c[b+9].kind == Kind::Local(Local::Push(11))
+        &&& c[b+10].kind == Kind::Op(3)
+        &&& c[b+11].kind == Kind::Op(11)
+        &&& c[b+12].kind == Kind::Call(neg)
+        &&& c[b+13].kind == Kind::If((b+17) as usize)
+        &&& c[b+14].kind == Kind::Local(Local::Get(12))
+        &&& c[b+15].kind == Kind::Op(23)
+        &&& c[b+16].kind == Kind::End(None)
+        &&& c[b+17].kind == Kind::Local(Local::Get(16))
+        &&& c[b+18].kind == Kind::Local(Local::Push(11))
+        &&& c[b+19].kind == Kind::Op(2)
+        &&& c[b+20].kind == Kind::Local(Local::Set(17))
+        &&& c[b+21].kind == Kind::Local(Local::Get(1))
+        &&& c[b+22].kind == Kind::Local(Local::Get(17))
+        &&& c[b+23].kind == Kind::Local(Local::Push(8))
+        &&& c[b+24].kind == Kind::Op(0)
+        &&& c[b+25].kind == Kind::Op(14)
+        &&& c[b+26].kind == Kind::Local(Local::Set(18))
+        &&& c[b+27].kind == Kind::Local(Local::Get(1))
+        &&& c[b+28].kind == Kind::Local(Local::Get(17))
+        &&& c[b+29].kind == Kind::Local(Local::Push(9))
+        &&& c[b+30].kind == Kind::Op(0)
+        &&& c[b+31].kind == Kind::Op(14)
+        &&& c[b+32].kind == Kind::Local(Local::Set(19))
+        &&& c[b+33].kind == Kind::Local(Local::Get(8))
+        &&& c[b+34].kind == Kind::Local(Local::Push(1))
+        &&& c[b+35].kind == Kind::Local(Local::Get(9))
+        &&& c[b+36].kind == Kind::Op(5)
+        &&& c[b+37].kind == Kind::Op(8)
+        &&& c[b+38].kind == Kind::Local(Local::Set(8))
+        &&& c[b+39].kind == Kind::End(None)
+    }),
+    ensures raw_slot_code(fs,caller,start), start == 143 ==> flags_code(fs,caller),
+{
+    let code = fs[caller as int].code@;
+    let base = start-40;
+    assert forall |p:int| start-40 < p < start+11 implies
+        (#[trigger] code[p]).kind != Kind::Local(Local::Set(16))
+        && (p >= start-13 ==> code[p].kind != Kind::Local(Local::Set(18)))
+        && (start == 143 && 110 <= p < 136 ==> flags_jump(code[p].kind)) by {
+        if p >= start { assert(guard_site(fs,caller,start,accepts,neg)); }
+        else if p >= base+30 {} else if p >= base+20 {} else if p >= base+10 {}
+    }
+    assert(raw_slot_code(fs,caller,start));
+    if start == 143 {
+        assert(flags_code(fs,caller));
+    }
 }
 }
 
@@ -820,16 +902,7 @@ fn check_slot_path(
     { return false; }
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert forall |p:int| start-40 < p < start+11 implies
-            (#[trigger] code@[p]).kind != Kind::Local(Local::Set(16))
-            && (start == 143 && 110 <= p < 136 ==> flags_jump(code@[p].kind)) by {
-            if p >= start { assert(guard_site(fs@,caller,start,accepts,neg)); }
-            else if p >= base+30 {} else if p >= base+20 {} else if p >= base+10 {}
-        }
-        assert(raw_slot_code(fs@,caller,start));
-        if start == 143 {
-            assert(flags_code(fs@,caller));
-        }
+        slot_safety(fs@,caller,start,accepts,neg);
         assert forall |h: &ReplayHeap, l: Seq<u64>, outputs: Seq<u64>, views: Seq<Layout>, raw: u64|
             row_prefix(h, l, outputs, views, edge)
             && l[6] == op && l[7] == machine_arity(op) && l[9] == slot
@@ -25285,6 +25358,152 @@ impl RowTrace {
 }
 
 impl RowTrace {
+    proof fn prior_rows_keep(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,start:int,end:int)
+        requires self.parse_steps(fs,bytes,t), 0 <= start <= end <= self.ready.len(), ({
+                let p = self.points[start].heaps;
+                p.len() > 0 && p.last().valid() && t < p.last().words().len()
+            }),
+            forall |h:int| start <= h < end ==> match #[trigger] self.edit_at(fs,t,h) {
+                None | Some(RowEdit::Append(_)) => true,
+                _ => false,
+            },
+        ensures ({
+            let p = self.points[end].heaps;
+            let a = self.points[start].heaps.last().words()[t as int]@;
+            let b = p.last().words()[t as int]@;
+            &&& p.len() > 0 && p.last().valid() && t < p.last().words().len()
+            &&& a.len() <= b.len()
+            &&& forall |j:int| 0 <= j < a.len() ==> (#[trigger] b[j]) == a[j]
+        }),
+        decreases end-start,
+    {
+        if start < end {
+            self.prior_rows_keep(fs,bytes,t,start,end-1);
+            assert(self.edge(fs,bytes,end-1));
+            self.edit_step(fs,bytes,t,end-1);
+            let a = self.points[start].heaps.last().words()[t as int]@;
+            let x = self.points[end-1].heaps.last().words()[t as int]@;
+            let b = self.points[end].heaps.last().words()[t as int]@;
+            assert forall |j:int| 0 <= j < a.len() implies (#[trigger] b[j]) == a[j] by {
+                assert(x[j] == a[j]);
+            }
+        }
+    }
+
+    // Only the completed rows have a prescribed log. The new row can
+    // append arbitrary values without changing this prefix.
+    #[verifier::spinoff_prover]
+    proof fn prior_rows(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        rows:Seq<ParseVisits>,c:Seq<u64>,k:int,i:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_write_bounds(fs,t,id,rows,c),
+            0 <= k < rows.len(), self.parse_write_positions(fs,t,id,rows,c,k),
+            self.parse_write_caller(t,id,rows[k],c[11*k+10]),
+            rows[k].load+6 <= i <= rows[k].z, ({
+                let log = self.row_edits(fs,t,parse_write_end(rows,12*k) as nat);
+                &&& log.len() == 12*k
+                &&& forall |j:int| 0 <= j < 12*k ==> (#[trigger] log[j]) == next_edit(c,j)
+            }),
+        ensures ({
+            let p = self.points[i].heaps;
+            &&& p.len() > 0 && p.last().valid() && t < p.last().words().len()
+            &&& 11*k <= p.last().words()[t as int]@.len()
+            &&& forall |j:int| 0 <= j < 11*k ==> (#[trigger] p.last().words()[t as int]@[j]) == c[j]
+        }),
+    {
+        let v = rows[k];
+        let start = parse_write_end(rows,12*k);
+        if k > 0 {
+            assert((12*k-1)/12 == k-1 && (12*k-1)%12 == 11);
+            assert(start == rows[k-1].finish+28);
+        }
+        self.parse_prefix(fs,bytes,t,c,start as nat);
+        assert(row_image(c,12*k) == c.take(11*k));
+
+        let child = v.load+6;
+        let d = self.points[child].callers.len();
+        self.parse_write_live(fs,bytes,t,child,v.finish,0,24,1);
+        self.saved_slot(fs,bytes,t,child,v.finish,d,1,v.header);
+        self.saved_slot(fs,bytes,t,child,v.finish,d,1,v.x);
+        self.saved_slot(fs,bytes,t,child,v.finish,d,1,v.y);
+        self.parse_write_append(fs,bytes,t,id,v.header,0);
+        self.parse_write_append(fs,bytes,t,id,v.header+3,1);
+        self.parse_write_append(fs,bytes,t,id,v.x,2);
+        self.parse_write_append(fs,bytes,t,id,v.y,3);
+        assert forall |h:int| start <= h < i implies match #[trigger] self.edit_at(fs,t,h) {
+            None | Some(RowEdit::Append(_)) => true,
+            _ => false,
+        } by {
+            if h == v.header+2 {} else if h == v.header+5 {}
+            else if h == v.x+2 {} else if h == v.y+2 {}
+            else { assert(self.edit_at(fs,t,h).is_none()); }
+        }
+        self.prior_rows_keep(fs,bytes,t,start,i);
+    }
+}
+
+impl RowTrace {
+    // Resolve the reference through the output cell of the indexed row.
+    // The successful get establishes the bounds on the original heap.
+    #[verifier::spinoff_prover]
+    proof fn prior_fetch(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs), prior_code(fs,id),
+            0 <= i && i+10 <= self.ready.len(), ({
+                let a = self.points[i];
+                let l = a.active.slots;
+                &&& a.active.id == id && a.active.vm.frame.pc == 120 && l.len() == 24
+                &&& l[1].value == t && l[16].value < 4096 && a.heaps.len() > 0
+            }),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[i+10];
+            let h = a.heaps.last();
+            let index = 11*a.active.slots[16].value+8;
+            &&& b.active.id == id && b.callers == a.callers
+            &&& b.active.vm.frame.pc == 130 && b.active.slots.len() == 24
+            &&& 0 < t < h.words().len() && index < h.words()[t as int]@.len()
+            &&& b.active.slots[18].value == h.words()[t as int]@[index]
+        }),
+    {
+        let q = self.points;
+        let l = q[i].active.slots;
+        let at = 11*l[16].value;
+        self.read_table(fs,bytes,t,i,16);
+        self.ordinary(fs,bytes,t,i+1);
+        self.ordinary(fs,bytes,t,i+2);
+        reveal(RowTrace::parse_line_numbers);
+        assert(self.column_add(fs,id,i+2));
+        reveal(blank_op);
+        crate::audit_rules::numeric_row(2);
+        blank_prefix(2,q[i+2].active.vm,q[i+3].active.vm);
+        let x = q[i+2].active.vm.stack;
+        let y = q[i+3].active.vm.stack.last().value;
+        let raw = x[x.len()-2].value;
+        let stride = x.last().value;
+        assert(raw == l[16].value && stride == 11);
+        assert(crate::audit_rules::word_result(2,raw,stride,y));
+        assert(raw as int * stride == 11*raw) by(nonlinear_arith)
+            requires stride == 11;
+        assert(y == at % 0x10000000000000000);
+        vstd::arithmetic::div_mod::lemma_small_mod(at as nat,0x10000000000000000nat);
+        assert(q[i+3].active.vm.stack.last().value == at);
+        self.ordinary(fs,bytes,t,i+3);
+        let s = q[i+4].active.vm.stack;
+        let base = q[i+4].active.slots[17];
+        assert(base.value == at);
+        self.read_table(fs,bytes,t,i+4,1);
+        self.read_table(fs,bytes,t,i+5,17);
+        self.ordinary(fs,bytes,t,i+6);
+        assert(self.column_add(fs,id,i+7));
+        self.column_offset(fs,bytes,t,i+6,s.push(l[1]),base,8);
+        let index = q[i+8].active.vm.stack.last();
+        assert(index.value == at+8 && q[i+8].heaps == q[i].heaps);
+        assert(self.edge(fs,bytes,i+8));
+        self.column_get(fs,bytes,i+8,s,l[1],index);
+        self.ordinary(fs,bytes,t,i+9);
+    }
+}
+
+impl RowTrace {
     // A failed comparison skips the store. The matching path copies the
     // entire word from slot 18, including its recorded origin.
     #[verifier::spinoff_prover]
@@ -25485,6 +25704,7 @@ impl RowTrace {
             let b = self.points[i+7];
             &&& b.active.id == id && b.callers == a.callers && b.active.slots.len() == 24
             &&& b.active.slots[8] == a.active.slots[8]
+            &&& b.active.slots[18] == a.active.vm.stack.last()
             &&& b.active.vm.frame.pc == if a.active.slots[13].value != 0 {110usize} else {143usize}
         }),
     {
@@ -25571,20 +25791,20 @@ impl RowTrace {
     }
 
     // Walk backwards from the raw append, accounting for calls that
-    // suspended this row. Control starting at 110 cannot jump over 136.
+    // suspended this row. Control starting at 110 must visit both the load and the mask update.
     #[verifier::spinoff_prover]
     proof fn flags_find(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
-        id:usize,number:usize,d:nat,lo:int,hi:int,i:int,j:int)
+        id:usize,number:usize,d:nat,lo:int,hi:int,i:int,j:int,cut:usize)
         requires self.parse_steps(fs,bytes,t),operand_loop(fs,id,number),flags_code(fs,id),
             self.operand_section(id,d,lo,hi,43,181),lo <= i <= j < hi,
             self.points[i].callers.len() == d, self.points[i].active.vm.frame.pc == 110,
-            self.owner(j,d).vm.frame.pc >= 136,
+            cut == 120 || cut == 136, self.owner(j,d).vm.frame.pc >= cut,
         ensures exists |k:int| i <= k <= j && (#[trigger] self.points[k]).callers.len() == d
-            && self.points[k].active.vm.frame.pc == 136,
+            && self.points[k].active.vm.frame.pc == cut,
         decreases j-i,
     {
         let q = self.points;
-        if q[j].callers.len() == d && q[j].active.vm.frame.pc == 136 {
+        if q[j].callers.len() == d && q[j].active.vm.frame.pc == cut {
             assert(i <= j <= j);
             return;
         }
@@ -25596,7 +25816,7 @@ impl RowTrace {
         let pc = p.vm.frame.pc as int;
         assert(self.edge(fs,bytes,j-1));
         assert(a.callers.len() >= d);
-        if pc < 136 {
+        if pc < cut {
             if a.call(fs,b) {
                 assert(self.owner(j,d) == p);
             } else if a.resume(fs,b) {
@@ -25612,10 +25832,116 @@ impl RowTrace {
                     Kind::If(_) | Kind::Else(_) | Kind::End(_) => {},
                     _ => {},
                 }
-                assert(b.active.vm.frame.pc <= 136);
+                assert(b.active.vm.frame.pc <= cut);
             } else { assert(self.owner(j,d) == p); }
         }
-        self.flags_find(fs,bytes,t,id,number,d,lo,hi,i,j-1);
+        self.flags_find(fs,bytes,t,id,number,d,lo,hi,i,j-1,cut);
+    }
+}
+
+impl RowTrace {
+    // The lookup is straight-line. It must finish before the observed
+    // append and returns to the same frame at PC 130.
+    proof fn prior_after_span(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int,store:int)
+        requires self.parse_steps(fs,bytes,t), prior_code(fs,id),
+            0 <= i <= store < self.ready.len(), self.points[store].active.vm.frame.pc == 154,
+            self.points[i].active.id == id, 120 <= self.points[i].active.vm.frame.pc <= 130,
+        ensures ({
+            let j = i+130-self.points[i].active.vm.frame.pc;
+            &&& j <= store && self.points[j].callers == self.points[i].callers
+            &&& self.points[j].active.vm.frame.pc == 130
+        }),
+        decreases 130-self.points[i].active.vm.frame.pc,
+    {
+        let q = self.points;
+        let pc = q[i].active.vm.frame.pc;
+        if pc < 130 {
+            assert(self.edge(fs,bytes,i));
+            assert(q[i].moved(fs,bytes,q[i+1],self.ready[i]));
+            assert(q[i+1].active.vm.frame.pc == pc+1);
+            self.prior_after_span(fs,bytes,t,id,i+1,store);
+        }
+    }
+
+    // Slot 16 is stable after the raw result store. Slot 18 is stable
+    // after the lookup, or immediately after the literal jump.
+    #[verifier::spinoff_prover]
+    proof fn prior_after_keep(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        number:usize,d:nat,lo:int,hi:int,start:int,store:int,slot:usize)
+        requires self.parse_steps(fs,bytes,t), operand_loop(fs,id,number), raw_slot_code(fs,id,143),
+            self.operand_section(id,d,lo,hi,43,181), lo <= start <= store < hi,
+            self.points[start].callers.len() == d,
+            self.points[store].callers.len() == d && self.points[store].active.vm.frame.pc == 154,
+            slot == 16 && self.points[start].active.vm.frame.pc > 103
+                || slot == 18 && self.points[start].active.vm.frame.pc >= 130,
+        ensures self.points[store].active.slots[slot as int] == self.points[start].active.slots[slot as int],
+    {
+        let q = self.points;
+        let c = fs[id as int].code@;
+        assert forall |i:int| start <= i < store implies {
+            let a = #[trigger] q[i];
+            &&& d <= a.callers.len()
+            &&& a.callers.len() == d ==> {
+                &&& match a.active.kind(fs) {
+                    Kind::Local(Local::Set(k)) => k != slot && k < a.active.slots.len(),
+                    _ => true,
+                }
+                &&& !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+            }
+        } by {
+            if q[i].callers.len() == d {
+                self.operand_forward(fs,bytes,t,id,number,d,lo,hi,start,i);
+                self.operand_forward(fs,bytes,t,id,number,d,lo,hi,i,store);
+                let p = q[i].active.vm.frame.pc as int;
+                assert(c[p].kind != Kind::Local(Local::Set(slot)));
+                assert(operand_instruction(c[p].kind,p,c.len() as int,number));
+            }
+        }
+        self.saved_slot(fs,bytes,t,start,store,d,slot,store);
+    }
+
+    // Both branches reach the observed raw append. On a reference path
+    // also return the actual start of the ten-instruction table lookup.
+    #[verifier::spinoff_prover]
+    proof fn prior_after(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        number:usize,d:nat,lo:int,hi:int,read:int,store:int) -> (i:int)
+        requires self.parse_steps(fs,bytes,t), operand_loop(fs,id,number), raw_slot_code(fs,id,143),
+            flags_code(fs,id), self.operand_section(id,d,lo,hi,43,181), lo <= read < store < hi,
+            self.points[read].callers.len() == d && self.points[read].active.vm.frame.pc == 102,
+            self.points[store].callers.len() == d && self.points[store].active.vm.frame.pc == 154,
+        ensures ({
+            let q = self.points;
+            let l = q[store].active.slots;
+            if q[read].active.slots[13].value == 0 {
+                l[18] == l[16]
+            } else {
+                &&& read < i && i+10 <= store
+                &&& q[i].callers.len() == d && q[i].active.id == id
+                &&& q[i].active.vm.frame.pc == 120 && q[i].active.slots.len() == 24
+                &&& q[i].active.slots[16] == l[16]
+                &&& l[18] == q[i+10].active.slots[18]
+            }
+        }),
+    {
+        let q = self.points;
+        self.raw_to_store(fs,bytes,t,id,number,d,lo,hi,read,store);
+        self.raw_first(fs,bytes,t,read,store);
+        let back = self.raw_exit(read)+1;
+        self.flags_room(fs,bytes,t,id,back,store,109);
+        self.flags_branch(fs,bytes,t,id,back);
+        let branch = back+7;
+        if q[read].active.slots[13].value == 0 {
+            self.prior_after_keep(fs,bytes,t,id,number,d,lo,hi,branch,store,18);
+            branch
+        } else {
+            self.flags_find(fs,bytes,t,id,number,d,lo,hi,branch,store,120);
+            let i = choose |i:int| branch <= i <= store && (#[trigger] q[i]).callers.len() == d
+                && q[i].active.vm.frame.pc == 120;
+            self.prior_after_span(fs,bytes,t,id,i,store);
+            self.prior_after_keep(fs,bytes,t,id,number,d,lo,hi,i,store,16);
+            self.prior_after_keep(fs,bytes,t,id,number,d,lo,hi,i+10,store,18);
+            i
+        }
     }
 }
 
@@ -25682,7 +26008,7 @@ impl RowTrace {
         self.flags_branch(fs,bytes,t,id,back);
         let i = back+7;
         if q[read].active.slots[13].value != 0 {
-            self.flags_find(fs,bytes,t,id,number,d,lo,hi,i,store);
+            self.flags_find(fs,bytes,t,id,number,d,lo,hi,i,store,136);
             let k = choose |k:int| i <= k <= store && (#[trigger] q[k]).callers.len() == d
                 && q[k].active.vm.frame.pc == 136;
             assert(q[k].active.id == id);
@@ -26775,6 +27101,8 @@ impl OperandReads {
             r.points[v.y].active.slots[16].value == c[11*k+3],
             r.points[v.z].active.slots[16].value == c[11*k+4],
             r.points[v.finish].active.slots[8].value == c[11*k+1],
+            forall |j:int| 0 <= j < 3 ==> r.points[(#[trigger] self.passes[j]).read].active.slots[13].value
+                == reference_at(nodes[k].refs,j) as u64,
     {
         reveal(OperandReads::steps);
         let d = r.points[v.load+6].callers.len();
@@ -26802,6 +27130,57 @@ impl OperandReads {
             assert(r.points[v.entry(j+2)].active.slots[16].value == c[11*k+(j+2)]);
         }
         self.flags_finish(r,fs,bytes,t,id,number,v,refs);
+    }
+
+    // The log ends immediately before this row. Resolve each reference
+    // from that prefix, even when its index coincides with its value.
+    #[verifier::spinoff_prover]
+    proof fn prior_value(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        rows:Seq<ParseVisits>,c:Seq<u64>,s:Seq<u8>,k:int,n:int,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>)
+        requires r.parse_steps(fs,bytes,t), r.parse_line_numbers(fs),
+            r.parse_write_bounds(fs,t,id,rows,c), 0 <= k < rows.len(), 0 <= n < 3,
+            r.parse_write_positions(fs,t,id,rows,c,k),
+            r.parse_write_caller(t,id,rows[k],c[11*k+10]),
+            raw_slot_code(fs,id,143), flags_code(fs,id),
+            self.steps(r,fs,id,rows[k]), self.passes.len() == 3,
+            crate::business_input::bound_rows(s,c,nodes,obs,views), k < nodes.len(),
+            r.points[rows[k].entry(n+2)].active.slots[16].value == c[11*k+2+n],
+            r.points[self.passes[n].read].active.slots[13].value == reference_at(nodes[k].refs,n) as u64,
+            ({
+                let log = r.row_edits(fs,t,parse_write_end(rows,12*k) as nat);
+                &&& log.len() == 12*k
+                &&& forall |j:int| 0 <= j < 12*k ==> (#[trigger] log[j]) == next_edit(c,j)
+            }),
+        ensures r.points[rows[k].entry(n+2)].active.slots[18].value == c[11*k+5+n],
+    {
+        reveal(OperandReads::steps);
+        let v = rows[k];
+        let e = v.load+6;
+        let q = r.points;
+        let d = q[e].callers.len();
+        let x = self.passes[n];
+        assert(self.pass(r,fs,id,v,n,d));
+        self.ordered_heads(r,fs,id,v,0,n);
+        let i = r.prior_after(fs,bytes,t,id,called_at(fs,id,102),d,self.head(v,n)+5,x.tail,x.read,x.store);
+        crate::business_input::bound_row(s,c,nodes,obs,views,k);
+        assert(crate::business_graph::closed_row(nodes,obs,k));
+        let edge = reference_at(nodes[k].refs,n);
+        let raw = c[11*k+2+n];
+        let value = c[11*k+5+n];
+        assert(crate::business_graph::premise(obs,k,edge,raw,value)) by {
+            if n == 0 {} else if n == 1 {}
+        }
+        if edge {
+            crate::business_input::bound_row(s,c,nodes,obs,views,raw as int);
+            assert(x.store <= v.z) by { if n == 0 {} else if n == 1 {} }
+            r.prior_rows(fs,bytes,t,id,rows,c,k,i);
+            r.parse_write_live(fs,bytes,t,e,v.finish,0,24,1);
+            r.saved_slot(fs,bytes,t,e,v.finish,d,1,i);
+            r.prior_fetch(fs,bytes,t,id,i);
+            assert(q[i].heaps.last().words()[t as int]@[11*raw+8] == c[11*raw+8]);
+        }
     }
 }
 
@@ -28130,13 +28509,6 @@ impl RowTrace {
 
     spec fn ordinary_read_sites(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
         c:Seq<u64>,k:int) -> bool {
-        let v = rows[k];
-        let b = 11*k;
-        // Resolution is still an input at each raw append. The selected
-        // x, y and z slots at the end of the row follow from execution.
-        &&& self.points[v.x].active.slots[18].value == c[b+5]
-        &&& self.points[v.y].active.slots[18].value == c[b+6]
-        &&& self.points[v.z].active.slots[18].value == c[b+7]
         &&& self.parse_write_positions(fs,t,id,rows,c,k)
         &&& exists |a:OperandReads| #[trigger] a.sites(self,fs,id,rows[k])
     }
@@ -28370,7 +28742,8 @@ impl RowTrace {
     #[verifier::spinoff_prover]
     proof fn parse_write_bind(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
         rows:Seq<ParseVisits>,c:Seq<u64>,k:int)
-        requires self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,id,rows,c),
+        requires self.parse_steps(fs,bytes,t), self.parse_write_bounds(fs,t,id,rows,c),
+            self.parse_write_row(fs,t,id,rows,c,k),
             0 <= k < rows.len(), ({
                 let log = self.row_edits(fs,t,parse_write_end(rows,12*k) as nat);
                 &&& log.len() == 12*k
@@ -28416,7 +28789,8 @@ impl RowTrace {
     #[verifier::spinoff_prover]
     proof fn parse_write_input(self,fs:Seq<Function>,t:u64,id:usize,
         rows:Seq<ParseVisits>,c:Seq<u64>,m:int)
-        requires self.parse_write_run(fs,t,id,rows,c), 0 <= m < 12*rows.len(),
+        requires self.parse_write_bounds(fs,t,id,rows,c),
+            self.parse_write_row(fs,t,id,rows,c,m/12), 0 <= m < 12*rows.len(),
             self.parse_write_continuation(rows,m),
             self.parse_write_bound(id,t,rows[m/12],c,m/12),
         ensures ({
@@ -28474,7 +28848,8 @@ impl RowTrace {
     proof fn parse_write_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
         rows:Seq<ParseVisits>,c:Seq<u64>,source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,n:nat)
-        requires self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,id,rows,c),
+        requires self.parse_steps(fs,bytes,t), self.parse_write_bounds(fs,t,id,rows,c),
+            forall |k:int| 0 <= k && 12*k < n ==> #[trigger] self.parse_write_row(fs,t,id,rows,c,k),
             crate::business_input::bound_rows(source,c,nodes,obs,views),
             c.len() == 11*nodes.len(), n <= 12*rows.len(),
         ensures self.parse_write_continuation(rows,n as int),
@@ -28493,6 +28868,7 @@ impl RowTrace {
         let i = v.site(j);
         let at = i+parse_write_width(j);
         self.parse_write_prefix(fs,bytes,t,id,rows,c,source,nodes,obs,views,m as nat);
+        assert(self.parse_write_row(fs,t,id,rows,c,k));
         if j == 0 {
             assert(m == 12*k);
             self.parse_write_bind(fs,bytes,t,id,rows,c,k);
@@ -39460,6 +39836,51 @@ impl RowTrace {
         assert(self.points[p.finish+20] == v[j] && self.ready[p.finish+20] == y);
     }
 
+    // To resolve row k we need only the log for the first k rows. The
+    // current row becomes available to subsequent iterations after its
+    // actual operands, writes and evaluation event have been established.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_store_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        t:u64,row:usize,rows:Seq<ParseVisits>,c:Seq<u64>,s:Seq<u8>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,n:int)
+        requires Self::ordinary_prefix(fs,bytes,v), self.ordinary_parse_slice(fs,v,t),
+            self.ordinary_write_layout(fs,t,row,rows,c), self.parse_steps(fs,bytes,t),
+            self.parse_line_numbers(fs), 0 <= n <= rows.len(),
+            crate::business_input::bound_rows(s,c,nodes,obs,views), rows.len() == nodes.len(),
+            forall |k:int| 0 <= k < rows.len() ==> #[trigger] self.row_fields(t,rows[k],s,k),
+            forall |k:int| 0 <= k < rows.len() ==>
+                #[trigger] self.parse_write_caller(t,row,rows[k],c[11*k+10]),
+        ensures forall |k:int| 0 <= k < n ==> #[trigger] self.parse_write_row(fs,t,row,rows,c,k),
+        decreases n,
+    {
+        if n == 0 { return; }
+        let k = n-1;
+        self.ordinary_store_prefix(fs,bytes,v,t,row,rows,c,s,nodes,obs,views,k);
+        self.parse_write_prefix(fs,bytes,t,row,rows,c,s,nodes,obs,views,(12*k) as nat);
+        let w = choose |w:Writers| #[trigger] checked_row_fields(fs,w,row);
+        assert(self.ordinary_read_sites(fs,t,row,rows,c,k));
+        assert(self.parse_write_positions(fs,t,row,rows,c,k));
+        assert(self.parse_write_caller(t,row,rows[k],c[11*k+10]));
+        let a = choose |a:OperandReads| #[trigger] a.sites(self,fs,row,rows[k]);
+        a.ordinary_pass_steps(self,fs,bytes,t,row,rows[k],c[11*k+10],v);
+        a.operand_total(self,fs,bytes,t,row,rows[k]);
+        assert(self.row_fields(t,rows[k],s,k));
+        a.field_sources(self,fs,bytes,t,w,rows[k],c[11*k+10],s,k);
+        reveal(OperandReads::complete);
+        let number = called_at(fs,row,102);
+        a.xyz_finish(self,fs,bytes,t,row,number,rows[k],0);
+        a.xyz_finish(self,fs,bytes,t,row,number,rows[k],1);
+        a.xyz_finish(self,fs,bytes,t,row,number,rows[k],2);
+        a.raw_columns(self,fs,bytes,t,row,rows[k],c,k,s,nodes,obs,views);
+        a.prior_value(self,fs,bytes,t,row,rows,c,s,k,0,nodes,obs,views);
+        a.prior_value(self,fs,bytes,t,row,rows,c,s,k,1,nodes,obs,views);
+        a.prior_value(self,fs,bytes,t,row,rows,c,s,k,2,nodes,obs,views);
+        self.ordinary_store_events(fs,bytes,v,t,row,rows[k],c[11*k+10]);
+        assert(self.row_reads(fs,row,rows[k]));
+        assert(self.parse_write_row(fs,t,row,rows,c,k));
+    }
+
     #[verifier::spinoff_prover]
     proof fn ordinary_store_shape(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
         t:u64,row:usize,rows:Seq<ParseVisits>,c:Seq<u64>,s:Seq<u8>,
@@ -39471,27 +39892,13 @@ impl RowTrace {
             crate::business_input::bound_rows(s,c,nodes,obs,views),
         ensures self.parse_write_shape(fs,t,row,rows,c), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
     {
-        let w = choose |w:Writers| #[trigger] checked_row_fields(fs,w,row);
         self.ordinary_scan_numbers(fs,bytes,v,t);
         self.parse_line_callers(fs,bytes,t,row,rows,c,s,nodes,obs,views,scan,false);
         crate::business_input::bound_lines(s,c,nodes,obs,views);
+        self.ordinary_store_prefix(fs,bytes,v,t,row,rows,c,s,nodes,obs,views,rows.len() as int);
         assert forall |k:int| 0 <= k < rows.len() implies
             #[trigger] self.parse_write_body(fs,t,row,rows,c,k) by {
-            assert(self.ordinary_read_sites(fs,t,row,rows,c,k));
-            assert(self.parse_write_positions(fs,t,row,rows,c,k));
-            assert(self.parse_write_caller(t,row,rows[k],c[11*k+10]));
-            let a = choose |a:OperandReads| #[trigger] a.sites(self,fs,row,rows[k]);
-            a.ordinary_pass_steps(self,fs,bytes,t,row,rows[k],c[11*k+10],v);
-            a.operand_total(self,fs,bytes,t,row,rows[k]);
-            assert(self.row_fields(t,rows[k],s,k));
-            a.field_sources(self,fs,bytes,t,w,rows[k],c[11*k+10],s,k);
-            reveal(OperandReads::complete);
-            let number = called_at(fs,row,102);
-            a.xyz_finish(self,fs,bytes,t,row,number,rows[k],0);
-            a.xyz_finish(self,fs,bytes,t,row,number,rows[k],1);
-            a.xyz_finish(self,fs,bytes,t,row,number,rows[k],2);
-            a.raw_columns(self,fs,bytes,t,row,rows[k],c,k,s,nodes,obs,views);
-            self.ordinary_store_events(fs,bytes,v,t,row,rows[k],c[11*k+10]);
+            assert(self.parse_write_row(fs,t,row,rows,c,k));
         }
     }
 
