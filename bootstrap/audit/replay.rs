@@ -60,8 +60,8 @@ struct ParseStacks {
     number: usize,
     digit: usize,
     digits: Vec<(usize, u64)>,
-    inputs: Vec<(usize, Vec<u8>, u64, u64)>,
-    accumulator: Vec<(usize, u64, Vec<u64>)>,
+    inputs: Vec<(usize, Vec<u8>, [u64; 3])>,
+    accumulator: Vec<(usize, [u64; 3], Vec<u64>)>,
     records: Vec<(usize, Vec<Word>)>,
     operands: Vec<(usize, Word)>,
 }
@@ -415,7 +415,7 @@ impl Interpreter<'_> {
             if let (Some(step), Some(watch)) = (observed, &mut self.stats.parse_stacks) {
                 if id == watch.number && frame.pc == 0 {
                     let token = buffer_bytes(&self.heap, slots[0].value).unwrap();
-                    watch.inputs.push((step, token, slots[1].value, slots[2].value));
+                    watch.inputs.push((step, token, [0, 1, 2].map(|i| slots[i].value)));
                 }
                 if id == watch.digit && frame.pc == 0 {
                     watch.digits.push((step, slots[0].value));
@@ -423,9 +423,9 @@ impl Interpreter<'_> {
                 if id == watch.number && matches!(frame.pc, 22 | 41) {
                     watch.digits.push((step, slots[5].value));
                 }
-                if id == watch.number && matches!(frame.pc, 20 | 21 | 41..=47 | 52 | 53) {
+                if id == watch.number && matches!(frame.pc, 17..=21 | 41..=53) {
                     let words = stack[frame.base..].iter().map(|w| w.value).collect();
-                    watch.accumulator.push((step, slots[4].value, words));
+                    watch.accumulator.push((step, [0, 1, 4].map(|i| slots[i].value), words));
                 }
                 if id == watch.row {
                     match frame.pc {
@@ -10265,7 +10265,7 @@ mod call_regressions {
                 let read = at(102);
                 assert!(head+5 <= field && field+4 <= args);
                 assert_eq!(args+4, read);
-                let (entry, token, start, radix) = &snapshots.inputs[3*i+k];
+                let (entry, token, [handle, start, radix]) = &snapshots.inputs[3*i+k];
                 assert_eq!(*entry, read+1);
                 assert_eq!((token.as_slice(), *start, *radix), tokens[3*i+k], "entry {entry}");
                 assert_eq!(token.starts_with(b"$"), rows[base+1] & (1<<k) != 0);
@@ -10278,15 +10278,23 @@ mod call_regressions {
                 assert_eq!(steps[read].after.unwrap().end, back);
                 let (step, raw) = operands.next().unwrap();
                 assert_eq!(step, back);
+                let mut cursor = *start;
                 let mut point = |pc, value, expected: &[u64]| {
-                    let &(j, slot, ref stack) = accumulator.next().unwrap();
+                    let &(j, slots, ref stack) = accumulator.next().unwrap();
                     let s = &steps[j];
-                    assert_eq!((s.frame_start, s.frame.pc, slot, stack.as_slice()),
-                        (*entry, pc, value, expected), "step {j}");
+                    assert_eq!((s.frame_start, s.frame.pc, slots, stack.as_slice()),
+                        (*entry, pc, [*handle, cursor, value], expected), "step {j}");
+                    // Set(1) at PC 50 commits the cursor for the next observation.
+                    if pc == 50 { cursor = cursor.checked_add(1).unwrap(); }
                     j
                 };
                 let mut n = 0u64;
-                for &byte in &token[*start as usize..] {
+                for (pos, &byte) in token.iter().enumerate().skip(*start as usize) {
+                    let pos = pos as u64;
+                    point(17, n, &[]);
+                    point(18, n, &[*handle]);
+                    let get = point(19, n, &[*handle, pos]);
+                    numeric(get, number, *entry, 19, 14);
                     let d = u64::from(char::from(byte).to_digit(*radix as u32).unwrap());
                     let call = point(20, n, &[u64::from(byte)]);
                     assert_eq!(digits.next(), Some((call+1, u64::from(byte))));
@@ -10311,11 +10319,18 @@ mod call_regressions {
                     numeric(point(45, n, &[product, d]), number, *entry, 45, 0);
                     point(46, n, &[sum]);
                     let saved = point(47, sum, &[]);
+                    point(48, sum, &[pos]);
+                    numeric(point(49, sum, &[pos, 1]), number, *entry, 49, 0);
+                    point(50, sum, &[pos+1]);
+                    point(51, sum, &[]);
+                    eprintln!("entry={entry} get={get} handle={handle} pos={pos} byte={byte}");
                     eprintln!("entry={entry} mul={mul} saved={saved} {n}*{radix}+{d}={sum}");
                     n = sum;
                 }
-                point(52, n, &[]);
+                let last = point(52, n, &[]);
                 assert_eq!(point(53, n, &[n])+1, back);
+                assert_eq!(cursor, token.len() as u64);
+                eprintln!("entry={entry} last={last} handle={handle} cursor={cursor}");
                 assert_eq!(raw.value, n);
                 let store = at(154);
                 assert_eq!(operands.next(), Some((store, raw)));
