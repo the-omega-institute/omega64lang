@@ -7846,6 +7846,33 @@ mod call_regressions {
         }
     }
 
+    fn ordinary_pause(fs: &[Function], fuel: usize, index: usize, id: usize, pc: usize)
+        -> (Interpreter<'_>, Vec<Word>)
+    {
+        let (vm, stack, err) = ordinary_render(traced_interpreter(fs, fuel), COMPILER, PAIR_SOURCE);
+        let why = if (id == fs.len()-1 && pc == 22)
+            || (id == front_id(fs, "fn render ") && matches!(pc, 2 | 8 | 15 | 19)) {
+            "tick limit exceeded while entering function"
+        } else { "tick limit exceeded" };
+        assert_eq!(err, format!("fn {id}, source byte {}: {why}", fs[id].code[pc].pos));
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!((vm.stats.ticks, vm.fuel, steps.len()), (fuel, 0, index+1));
+        let last = &steps[index];
+        assert_eq!((last.id, last.frame.pc), (id, pc));
+        assert!(last.after.is_none() && vm.files.rust.is_none() && vm.files.nodes.is_none());
+        eprintln!("ticks={fuel}, step={index}, PC={pc}, stack={stack:?}, buffers={}, parse={:?}, {err}",
+            vm.heap.buffers().len(), vm.stats.parse_start);
+        (vm, stack)
+    }
+
+    fn ordinary_parse_return() -> (Vec<u64>, usize, usize) {
+        // The standalone observation runs op_names (103 visits) and parse.
+        let (rows, body, _, _) = observe_parse(COMPILER, PAIR_SOURCE);
+        let returned = 197 + body.ticks - body.parse_start.unwrap().0;
+        let resume = 119 + body.instructions as usize - 103;
+        (rows, returned, resume)
+    }
+
     #[test]
     fn ordinary_launch_tracks_the_nested_name_table_return() {
         use omega64lang_core::business_input::NAMES;
@@ -7855,21 +7882,7 @@ mod call_regressions {
         let names = front_id(&fs, "fn op_names ");
         let render = front_id(&fs, "fn render ");
         let parse = front_id(&fs, "fn parse ");
-        let pause = |fuel, index: usize, id: usize, pc: usize| {
-            let (vm, stack, err) = ordinary_render(traced_interpreter(&fs, fuel), COMPILER, PAIR_SOURCE);
-            let why = if (id == main && pc == 22) || (id == render && pc == 2) {
-                "tick limit exceeded while entering function"
-            } else { "tick limit exceeded" };
-            assert_eq!(err, format!("fn {id}, source byte {}: {why}", fs[id].code[pc].pos));
-            let steps = &vm.stats.selector.as_ref().unwrap().steps;
-            assert_eq!((vm.stats.ticks, vm.fuel, steps.len()), (fuel, 0, index+1));
-            let last = &steps[index];
-            assert_eq!((last.id, last.frame.pc), (id, pc));
-            assert!(last.after.is_none() && vm.files.rust.is_none() && vm.files.nodes.is_none());
-            eprintln!("ticks={fuel}, step={index}, PC={pc}, stack={stack:?}, buffers={}, parse={:?}, {err}",
-                vm.heap.buffers().len(), vm.stats.parse_start);
-            (vm, stack)
-        };
+        let pause = |fuel, index, id, pc| ordinary_pause(&fs, fuel, index, id, pc);
         // The two host reads yield plain mode words. The two false comparisons
         // carry numerical provenance and are consumed by different branches.
         for (fuel, index, pc, origin) in [
@@ -7938,10 +7951,7 @@ mod call_regressions {
         assert!(steps[118].after.is_none() && vm.heap.buffers()[42].is_empty());
         assert_eq!(stack, [literal(43)]);
 
-        // The standalone observation runs op_names (103 visits) and parse.
-        let (rows, body, _, _) = observe_parse(COMPILER, PAIR_SOURCE);
-        let returned = 197 + body.ticks - body.parse_start.unwrap().0;
-        let resume = 119 + body.instructions as usize - 103;
+        let (rows, returned, resume) = ordinary_parse_return();
         let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
         for (fuel, index, id, pc) in [
             (returned-1, resume-2, parse, 50), (returned, resume, render, 3),
@@ -7977,6 +7987,63 @@ mod call_regressions {
                 assert!(stack.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn ordinary_render_distinguishes_the_two_not_returns_before_machine() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let not = front_id(&fs, "fn not ");
+        let machine = front_id(&fs, "fn machine ");
+        let (rows, returned, resume) = ordinary_parse_return();
+        let (t, i) = (returned+1, resume+1); // render PC4
+        let pause = |ticks, step, pc| ordinary_pause(&fs, t+ticks, i+step, render, pc).1;
+        assert_eq!(pause(5, 3, 7), [literal(25993); 2]);
+        let equal = pause(9, 4, 8);
+        assert_eq!(equal.len(), 1);
+        assert!(equal[0].value == 1 && equal[0].origin.is_some());
+        let genesis = pause(16, 9, 9);
+        assert_eq!(pause(21, 12, 15), [literal(0)]); // empty runtime
+        let runtime = pause(28, 17, 16);
+        assert_eq!((genesis.len(), runtime.len()), (1, 1));
+        assert_eq!((genesis[0].value, runtime[0].value), (0, 1));
+        assert!(genesis[0].origin.is_some() && runtime[0].origin.is_some());
+        assert_ne!(genesis[0].origin, runtime[0].origin);
+
+        // Loading both arguments and popping each of them costs one tick per word.
+        assert_eq!(pause(30, 19, 18), [literal(41)]);
+        let mut args = pause(31, 20, 19);
+        assert_eq!(args, [literal(41), literal(1)]);
+        assert_eq!(pause(32, 20, 19), [literal(41)]);
+        let (vm, stack) = ordinary_pause(&fs, t+33, i+21, machine, 0);
+        assert!(stack.is_empty() && vm.heap.buffers()[41].is_empty());
+        assert_eq!(vm.heap.buffers()[42], rows);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        for (offset, pc, start, next) in [(4, 8, 9, 13), (12, 15, 21, 17)] {
+            let call = &steps[i+offset];
+            let branch = i+offset+5;
+            assert_eq!((call.id, call.frame.pc, call.ticks), (render, pc, t+start));
+            assert_eq!(checked_selector_frame(&fs, steps, i+offset+1, not, child, t+start+1),
+                Ok((branch, t+start+7)));
+            let done = call.after.unwrap();
+            assert_eq!((done.end, done.next, done.ticks), (branch, Some(pc+1), t+start+7));
+            let test = &steps[branch];
+            assert_eq!((test.id, test.frame_start, test.frame.pc), (render, 116, pc+1));
+            assert_eq!(test.after.unwrap().next, Some(next));
+            assert_eq!((steps[branch+1].frame.pc, steps[branch+1].ticks), (next, t+start+8));
+        }
+        // Inspect private callee slots by applying enter_function to the observed stack.
+        let call = &steps[i+20];
+        assert_eq!((call.id, call.frame_start, call.frame.pc, call.stack_len), (render, 116, 19, 2));
+        assert_eq!((call.ticks, steps[i+21].ticks), (t+31, t+33));
+        let mut slots = [Word::default(); 64];
+        let mut fuel = 2;
+        let entry = enter_function(&fs, render, machine, call.frame, &mut args, &mut slots, &mut fuel);
+        assert_eq!(entry, Some(Ok(child)));
+        assert_eq!((steps[i+21].frame, steps[i+21].frame_start), (child, i+21));
+        assert_eq!(slots[..2], [literal(41), literal(1)]);
+        assert!(args.is_empty() && fuel == 0);
     }
 
     #[test]
