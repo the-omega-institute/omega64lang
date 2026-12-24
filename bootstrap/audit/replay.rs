@@ -7850,6 +7850,7 @@ mod call_regressions {
         ];
         let intro = "old:\nfn main(){\n";
         let saved = [Word { value: 7, origin: Some((1, 0)) }, literal(99)];
+        let copy_ticks = 2 + 1 + 2 + 3; // buf, store, two reads, cat
         let length_ticks = 1 + 2 + 3; // Loop, two local reads, len
         let compare_ticks = length_ticks + 4; // eq
         let guard_ticks = compare_ticks + 1; // If
@@ -7861,7 +7862,7 @@ mod call_regressions {
         let publish_entry_ticks = 3; // child frame takes three arguments
         for n in [1, examples.len()] {
             let src: String = examples[..n].iter().map(|r| r.0).collect();
-            // Each sample runs all the way from the first guard with the
+            // Each sample runs from the allocation at PC26 with the
             // real name and parse tables. Limit fuel to expose a boundary.
             let pause = |id: usize, pc: usize, ticks: usize, i: usize, transferred: usize| {
                 let mut vm = interpreter(&fs, TICK_LIMIT);
@@ -7884,16 +7885,15 @@ mod call_regressions {
                     assert_eq!(handle, names.value+1+j as u64);
                     assert_eq!(vm.bytes(handle).unwrap(), name.as_bytes());
                 }
-                let rust = vm.allocate(intro.as_bytes()).unwrap();
+                let rust = literal(prior.len() as u64);
                 let mut slots = [Word::default(); 64];
                 slots[..4].copy_from_slice(&[source, prefix, names, runtime]);
                 slots[4] = rows;
-                slots[6] = rust;
-                let initial = slots;
+                let mut expected_slots = slots;
                 let mut stack = saved.to_vec();
                 let start = vm.stats.ticks;
                 vm.fuel = ticks;
-                let frame = ReplayFrame { pc: 31, base: saved.len(), depth: 2 };
+                let frame = ReplayFrame { pc: 26, base: saved.len(), depth: 2 };
                 let err = vm.function(render, &mut slots, frame, &mut stack).unwrap_err();
                 let entered_publish = id == publish;
                 let why = if id == render && matches!(pc, 56 | 65 | 70) {
@@ -7902,10 +7902,34 @@ mod call_regressions {
                 assert_eq!(err, format!("fn {id}, source byte {}: {why}", fs[id].code[pc].pos),
                     "N={n}, row={i}, ticks={ticks}, fn={id}, PC={pc}");
                 assert_eq!((vm.stats.ticks-start, vm.fuel), (ticks, 0));
+                assert_eq!(vm.heap.buffers()[..prior.len()], prior);
+                assert!(vm.files.is_empty());
+                assert_eq!(&stack[..saved.len()], &saved);
+                let active = &stack[saved.len()..];
+                let visits = vm.stats.loop_visits.get(&fs[render].code[31].pos).copied().unwrap_or(0);
+                if ticks <= copy_ticks {
+                    assert_eq!(vm.heap.buffers().len(), prior.len() + usize::from(ticks > 0));
+                }
+                if ticks >= 3 { expected_slots[6] = rust; }
+                if ticks < copy_ticks {
+                    assert_eq!(visits, 0);
+                    assert_eq!(slots, expected_slots);
+                    // buf allocates before its output tick. With one tick
+                    // missing, cat has popped only the source handle.
+                    if ticks > 0 { assert!(vm.bytes(rust.value).unwrap().is_empty()); }
+                    match ticks {
+                        0 | 1 | 3 => assert!(active.is_empty()),
+                        2 | 4 | 7 => assert_eq!(active, [rust]),
+                        5 | 6 => assert_eq!(active, [rust, runtime]),
+                        _ => unreachable!(),
+                    }
+                    eprintln!("N={n}, PC={pc}, ticks={ticks}, visits={visits}, rust={:?}, active={active:?}, {err}", slots[6]);
+                    return;
+                }
                 // Loop visits are counted on arrival, including a guard
                 // whose first tick fails. At PC36 the comparison is on stack.
-                assert_eq!(vm.stats.loop_visits[&fs[render].code[31].pos], i+1);
-                assert_eq!(&slots[..9], &initial[..9]);
+                assert_eq!(visits, i+1);
+                assert_eq!(&slots[..9], &expected_slots[..9]);
                 assert_eq!((slots[9].value, slots[9].origin.is_some()), (11*i as u64, i != 0));
                 let selected = if matches!(pc, 56 | 57) { Some(i) } else { i.checked_sub(1) };
                 if let Some(j) = selected {
@@ -7914,10 +7938,8 @@ mod call_regressions {
                     assert_eq!(slots[11], literal(names.value+op));
                     assert_eq!(vm.bytes(slots[11].value).unwrap(), NAMES[op as usize-1].as_bytes());
                 } else {
-                    assert_eq!(&slots[10..12], &initial[10..12]);
+                    assert_eq!(&slots[10..12], &expected_slots[10..12]);
                 }
-                assert_eq!(&stack[..saved.len()], &saved);
-                let active = &stack[saved.len()..];
                 match (entered_publish, pc) {
                     (false, 35) => assert_eq!(active, [slots[9], literal((11*n) as u64)]),
                     (false, 36) => {
@@ -7974,10 +7996,8 @@ mod call_regressions {
                 if entered_publish || pc >= 66 { expected.push_str("}\n"); }
                 let actual = vm.bytes(rust.value).unwrap();
                 assert_eq!(actual, expected.as_bytes());
-                assert_eq!(vm.heap.buffers()[..prior.len()], prior);
-                assert!(vm.files.is_empty());
                 eprintln!("N={n}, fn={id}, PC={pc}, ticks={}, left={}, visits={}, at={}, i={}, active={active:?}, text bytes={}, {err}",
-                    vm.stats.ticks-start, vm.fuel, vm.stats.loop_visits[&fs[render].code[31].pos],
+                    vm.stats.ticks-start, vm.fuel, visits,
                     slots[9].value, slots[10].value, actual.len());
                 if pc == 70 || entered_publish {
                     eprintln!("N={n}, publish boundary: stack={stack:?}, text={:?}",
@@ -7985,20 +8005,23 @@ mod call_regressions {
                 }
             };
             let at_render = |pc, ticks, i| pause(render, pc, ticks, i, 0);
+            for (ticks, pc) in [26, 26, 27, 28, 29, 30, 30, 30].into_iter().enumerate() {
+                at_render(pc, ticks, 0);
+            }
             for i in 0..n {
-                let spent = row_ticks*i;
-                at_render(31, spent, i); // immediately after the previous back edge
+                let spent = copy_ticks+row_ticks*i;
+                at_render(31, spent, i); // immediately after copying or taking a back edge
                 at_render(35, spent+length_ticks, i); // offset and table length
                 at_render(36, spent+compare_ticks, i); // false comparison, one tick before If
                 at_render(39, spent+guard_ticks, i); // false branch enters the next row
                 at_render(56, spent+guard_ticks+args_ticks, i); // all five call arguments
                 at_render(57, spent+guard_ticks+args_ticks+call_ticks, i); // row text appended, zero returned
             }
-            let spent = row_ticks*n;
+            let spent = copy_ticks+row_ticks*n;
             at_render(31, spent, n);
             at_render(35, spent+length_ticks, n);
             at_render(36, spent+compare_ticks, n); // true comparison remains, final If lacks fuel
-            let tail = 346*n+11; // normal exit, before the closing brace
+            let tail = copy_ticks+346*n+11; // normal exit, before the closing brace
             at_render(63, tail, n);
             at_render(64, tail+1, n);
             at_render(65, tail+2, n);
@@ -9851,14 +9874,18 @@ mod call_regressions {
     #[test]
     fn ordered_render_binds_the_three_output_appends_in_order() {
         let rust = "buf >rust rust runtime cat";
+        let wrong_source = "buf >rust rust src cat";
         let spec = "4 >spec spec 2 cat";
         let proof = "5 >proof proof 2 cat";
+        let opening = "runtime `fn main(){` output_line drop end\n  buf >rust rust runtime cat";
+        let late = "end\n  buf >rust rust runtime cat runtime `fn main(){` output_line drop";
         crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
         let mut admitted = Vec::new();
         for (from,to) in [
             (rust,"src >rust rust runtime cat"),
             (rust,"buf >rust src runtime cat"),
-            (rust,"buf >rust rust src cat"),
+            (rust,wrong_source),
+            (opening,late),
             (rust,"src >runtime buf >rust rust runtime cat"),
             (spec,"5 >spec spec 2 cat"),
             (proof,"5 >proof proof 1 cat"),
@@ -9871,7 +9898,28 @@ mod call_regressions {
             let text = COMPILER.replacen(from,to,1);
             let fs = source::parse(text.as_bytes()).unwrap();
             omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
-            if crate::check_compiler_entry(text.as_bytes()).is_ok() { admitted.push(to); }
+            let verdict = crate::check_compiler_entry(text.as_bytes());
+            if to == late {
+                // Moving the opening line past cat leaves the row loop at
+                // PC31 but copies a runtime without the entry point.
+                let src = b"plus 1 0 0\n";
+                let (good, nodes, rows) = saved_render(COMPILER, src);
+                let (bad, wrong_nodes, wrong_rows) = saved_render(&text, src);
+                assert_eq!((wrong_nodes, wrong_rows), (nodes, rows));
+                let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+                let body = "let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\n}\n";
+                assert_eq!(good, format!("{prefix}fn main(){{\n{body}").as_bytes());
+                assert_eq!(bad, format!("{prefix}{body}").as_bytes());
+                let trusted = format!("{prefix}fn main(){{\n}}\n");
+                let error = crate::business::check_business(src, b"plus 1 0 0 1\n", &bad, trusted.as_bytes()).unwrap_err();
+                let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
+                assert_eq!(error, format!("business entry: line {line}, byte {}: expected 0x66, got 0x6c", prefix.len()));
+                eprintln!("late entry: {} bytes instead of {}, {error}", bad.len(), good.len());
+            }
+            if to == late || to == wrong_source {
+                eprintln!("{to}: {verdict:?}");
+                assert_eq!(verdict, Err("compiler source: invalid parse or column proof arguments".into()));
+            } else if verdict.is_ok() { admitted.push(to); }
         }
         assert!(admitted.is_empty(),"unchecked appends {admitted:?}");
     }

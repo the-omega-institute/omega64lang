@@ -31927,6 +31927,133 @@ impl RenderLoop {
     }
 }
 
+impl SumPart {
+    // Both the newly produced and the reused runtime reach the same
+    // straight-line copy. The new handle is determined by buf, not by
+    // the caller's previous value in slot 6.
+    #[verifier::spinoff_prover]
+    proof fn render_copy_buffer(self,fs:Seq<Function>,render:usize)
+        requires render_writes(fs,render), render_row_args_code(fs,render),
+            self.steps(fs,render,26,31), ({
+                let a = self.at[26];
+                let h = a.heaps.last();
+                &&& a.active.id == render && a.active.vm.frame.pc == 26 && a.active.slots.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base
+                &&& a.heaps.len() > 0 && h.valid() && 0 < a.active.slots[3].value < h.words().len()
+            }),
+        ensures ({
+            let a = self.at[26];
+            let b = self.at[31];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            &&& init_frame(a,b,31,8)
+            &&& b.active.slots == a.active.slots.update(6,arg(h.words().len() as u64))
+            &&& b.active.slots[6].value == h.words().len()
+            &&& h.added(&z,h.words()[a.active.slots[3].value as int]@)
+        }),
+    {
+        let c = fs[render as int].code@;
+        assert(render_write_site(c,30));
+        let v = self.at;
+        let a = v[26];
+        let h = a.heaps.last();
+        let d = h.words().len() as int;
+        let r = a.active.slots[3].value as int;
+        let s = a.active.vm.stack;
+        let k = s.len() as int;
+        self.execute(fs,render,26,Kind::Op(12));
+        a.allocate_word(fs,seq![],v[27],self.ready[26]);
+        self.execute(fs,render,27,Kind::Local(Local::Set(6)));
+        assert(ext_equal(v[28].active.vm.stack,s));
+        self.execute(fs,render,28,Kind::Local(Local::Get(6)));
+        self.execute(fs,render,29,Kind::Local(Local::Get(3)));
+        crate::buffer_rules::replay_limits();
+        let args = v[30].active.vm.stack;
+        assert(args[k].value == d && args[k+1].value == r);
+        assert(ext_equal(args.take(k),s));
+        self.execute(fs,render,30,Kind::Op(17));
+        v[30].append_buffer(fs,v[31],self.ready[30]);
+        let m = v[30].heaps.last();
+        let z = v[31].heaps.last();
+        assert(m.words()[r] == h.words()[r]);
+        assert(ext_equal(z.words()[d]@,h.words()[r]@));
+        assert forall |j:int| 0 <= j < d implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == m.words()[j]);
+        }
+    }
+}
+
+impl RenderLoop {
+    /// Join either prepared runtime to the actual Rust publication.
+    /// The caller supplies the parse result and the runtime with its
+    /// entry line. Neither the output buffer nor its contents are inputs.
+    #[verifier::spinoff_prover]
+    pub proof fn render_copy_publish(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,
+        runtime:Seq<u8>,prefix:Seq<u8>,copy:SumPart,tail:RenderPublish)
+        requires render_writes(fs,render), render_rust_operand_code(fs,bytes,render),
+            render_publish_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered),
+            copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
+            self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
+            ({
+                let a = copy.at[26];
+                let h = a.heaps.last();
+                let l = a.active.slots;
+                &&& a.active.id == render && a.active.vm.frame.pc == 26 && l.len() == 12
+                &&& a.active.vm.stack.len() == a.active.vm.frame.base && l[9].value == 0
+                &&& a.heaps.len() > 0 && op_names_table(h,l[2].value as int)
+                &&& 0 < l[1].value < h.words().len() && h.words()[l[1].value as int]@ == ascii_column(prefix)
+                &&& 0 < l[3].value < h.words().len()
+                &&& h.words()[l[3].value as int]@ == ascii_column(runtime+crate::business_render::ENTRY@)
+                &&& 0 < l[4].value < h.words().len()
+                &&& crate::business_input::bound_rows(source,h.words()[l[4].value as int]@,nodes,obs,views)
+            }),
+        ensures self.visits.len() == nodes.len(), ({
+            let a = copy.at[26];
+            let h = a.heaps.last();
+            let d = h.words().len() as int;
+            let w = tail.writer;
+            let z = w.heaps.last();
+            let l = w.active.slots;
+            let body = crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            &&& render_row_state(self.at(0),render,31,source,nodes,obs,views,0)
+            &&& init_frame(a,self.at(0),31,8) && self.at(0).active.slots[6].value == d
+            &&& fs[render as int].code@[70].kind == Kind::Call(w.active.id) && publish_code(fs,w.active.id)
+            &&& w.active.vm.frame.pc == 0 && w.active.vm.stack == a.active.vm.stack
+            &&& w.active.vm.frame.base == a.active.vm.frame.base
+            &&& w.active.vm.frame.depth == a.active.vm.frame.depth+1
+            &&& w.active.vm.fuel+346int*nodes.len()+47 == a.active.vm.fuel
+            &&& w.heaps.len() > 0 && z.valid() && d+1 < z.words().len()
+            &&& l.len() == 4 && l[0] == a.active.slots[1] && l[2].value == d
+            &&& 0 < l[0].value < d && l[1].value+1 == z.words().len()
+            &&& z.words()[l[0].value as int]@ == ascii_column(prefix)
+            &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+            &&& z.words()[d]@ == ascii_column(runtime+body)
+            &&& forall |j:int| 0 <= j < d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        copy.render_copy_buffer(fs,render);
+        let a = copy.at[26];
+        let h = a.heaps.last();
+        let m = self.at(0).heaps.last();
+        let n = a.active.slots[2].value as int;
+        crate::buffer_rules::replay_limits();
+        assert(retains(&h,&m,n as u64,(n+34) as nat));
+        main_names_preserve(h,m,n);
+        assert(m.words()[a.active.slots[4].value as int] == h.words()[a.active.slots[4].value as int]);
+        assert(m.words()[a.active.slots[1].value as int] == h.words()[a.active.slots[1].value as int]);
+        assert(render_row_state(self.at(0),render,31,source,nodes,obs,views,0));
+        self.render_publish_rust(fs,bytes,ordered,render,source,nodes,obs,views,runtime,prefix,tail);
+        let z = tail.writer.heaps.last();
+        assert forall |j:int| 0 <= j < h.words().len() implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == m.words()[j]);
+        }
+    }
+}
+
 /// A segment includes its source, seven numeric fields, publication in
 /// parts and the status selected by the observed rule search.
 pub struct OrderedPart {
@@ -33565,11 +33692,17 @@ spec fn render_write_site(c:Seq<Instruction>,i:int) -> bool {
     }
 }
 
+// The first copy must finish immediately before the row test at PC31.
+spec fn render_copy_site(c:Seq<Instruction>) -> bool {
+    30 < c.len() && c[30].kind == Kind::Op(17) && render_appends(c,30) == 0
+}
+
 pub closed spec fn render_writes(fs:Seq<Function>,render:usize) -> bool {
     let c = fs[render as int].code@;
     &&& render < fs.len() && fs[render as int].slots == 12
     &&& fs[render as int].args == 4
     &&& render_appends(c,c.len() as int) == 3
+    &&& render_copy_site(c)
     &&& forall |i:int| 0 <= i < c.len() ==> #[trigger] render_write_site(c,i)
 }
 }
@@ -33577,6 +33710,7 @@ pub closed spec fn render_writes(fs:Seq<Function>,render:usize) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> forall |i:int| 0 <= i < c.len() ==> #[trigger] render_write_site(c@,i),
         ok ==> render_appends(c@,c.len() as int) == 3,
+        ok ==> render_copy_site(c@),
 ))]
 fn check_render_writes(c:&[crate::procedure::Instruction]) -> bool {
     use Local::{Get,Set,Push};
@@ -33584,13 +33718,14 @@ fn check_render_writes(c:&[crate::procedure::Instruction]) -> bool {
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= c.len(), count == render_appends(c@,i as int),
+            count > 0 ==> render_copy_site(c@),
             forall |j:int| 0 <= j < i ==> #[trigger] render_write_site(c@,j),
         decreases c.len() - i,
     ))]
     while i < c.len() {
         match c[i].kind {
             Kind::Op(17) => {
-                if i < 4 { return false; }
+                if i < 4 || (count == 0 && i != 30) { return false; }
                 match (count,c[i-4].kind,c[i-3].kind,c[i-2].kind,c[i-1].kind) {
                     (0,Kind::Op(12),Kind::Local(Set(6)),Kind::Local(Get(6)),Kind::Local(Get(3)))
                     | (1,Kind::Local(Push(4)),Kind::Local(Set(7)),Kind::Local(Get(7)),Kind::Local(Push(2)))
