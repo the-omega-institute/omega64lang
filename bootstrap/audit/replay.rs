@@ -989,6 +989,9 @@ mod buffer_regressions {
 }
 
 #[cfg(test)]
+pub(super) use call_regressions::native_vocabulary;
+
+#[cfg(test)]
 mod call_regressions {
     use super::*;
     use crate::source::{self, Function};
@@ -1006,6 +1009,31 @@ mod call_regressions {
     }
 
     use crate::meter::COMPILER;
+
+    // Run both writers against the same pair of buffers, in runtime order.
+    // Read all registrations, including ones whose result is not dropped
+    // immediately. The first matching entry wins during native lowering.
+    pub(crate) fn native_vocabulary(
+        compiler: &str, fs: &[Function], writers: [usize; 2],
+    ) -> Result<Vec<(Vec<u8>, u64, u64, Vec<u8>)>> {
+        let mut vm = interpreter(fs, TICK_LIMIT);
+        vm.bytes = compiler.as_bytes();
+        let names = vm.allocate(&[])?;
+        let rules = vm.allocate(&[])?;
+        for id in writers {
+            let mut slots = [Word::default(); 64];
+            slots[..2].copy_from_slice(&[names, rules]);
+            let mut stack = Vec::new();
+            vm.function(id, &mut slots, ROOT_FRAME, &mut stack)?;
+            assert_eq!(stack, [literal(0)]);
+        }
+        let names = &vm.heap.buffers()[names.value as usize];
+        let rules = &vm.heap.buffers()[rules.value as usize];
+        assert_eq!(rules.len(), 3 * names.len());
+        names.iter().zip(rules.chunks_exact(3)).map(|(&name, row)| {
+            Ok((vm.bytes(name)?, row[0], row[1], vm.bytes(row[2])?))
+        }).collect()
+    }
 
     #[derive(Default)]
     struct Publication {

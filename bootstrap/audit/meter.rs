@@ -3864,33 +3864,33 @@ fn actual_machine_body_replays_under_bound() {
 }
 
 #[cfg(test)]
-const PUBLICATION_NATIVE_WORDS: &[(&str, &str, &str, &str)] = &[
-    ("fuel", "0", "1", "self.fuel"),
-    ("set_fuel", "1", "0", "self.fuel=a"),
-    ("argv", "0", "0", "self.args=std::env::args().collect()"),
-    ("argc", "0", "1", "self.args.len() as u64"),
-    ("destination", "1", "0", "self.dest=std::path::PathBuf::from(&self.args[a as usize])"),
-    ("no_leaf", "0", "1", "u64::from(self.dest.file_name().is_none())"),
-    ("occupied", "0", "1", "u64::from(self.dest.symlink_metadata().is_ok())"),
+const PUBLICATION_NATIVE_WORDS: &[(&str, u64, u64, &str)] = &[
+    ("fuel", 0, 1, "self.fuel"),
+    ("set_fuel", 1, 0, "self.fuel=a"),
+    ("argv", 0, 0, "self.args=std::env::args().collect()"),
+    ("argc", 0, 1, "self.args.len() as u64"),
+    ("destination", 1, 0, "self.dest=std::path::PathBuf::from(&self.args[a as usize])"),
+    ("no_leaf", 0, 1, "u64::from(self.dest.file_name().is_none())"),
+    ("occupied", 0, 1, "u64::from(self.dest.symlink_metadata().is_ok())"),
     (
-        "stage_path", "1", "0",
+        "stage_path", 1, 0,
         r#"self.stage=self.dest.with_file_name(format!(".omega64lang-{}-{}.tmp",std::process::id(),a))"#,
     ),
-    ("same_path", "0", "1", "u64::from(self.stage==self.dest)"),
-    ("make_dir", "0", "0", "self.io=std::fs::create_dir(&self.stage)"),
+    ("same_path", 0, 1, "u64::from(self.stage==self.dest)"),
+    ("make_dir", 0, 0, "self.io=std::fs::create_dir(&self.stage)"),
     (
-        "io_exists", "0", "1",
+        "io_exists", 0, 1,
         "u64::from(self.io.as_ref().is_err_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists))",
     ),
-    ("files", "0", "1", "self.files.len() as u64"),
-    ("file_keys", "0", "0", "self.keys=self.files.keys().cloned().collect()"),
-    ("select_key", "1", "0", "self.name=self.keys[a as usize].clone()"),
+    ("files", 0, 1, "self.files.len() as u64"),
+    ("file_keys", 0, 0, "self.keys=self.files.keys().cloned().collect()"),
+    ("select_key", 1, 0, "self.name=self.keys[a as usize].clone()"),
     (
-        "write_file", "0", "0",
+        "write_file", 0, 0,
         "self.io=std::fs::write(self.stage.join(&self.name),&self.files[&self.name])",
     ),
     (
-        "rename_failed", "0", "1",
+        "rename_failed", 0, 1,
         concat!(
             "u64::from(unsafe{renameat2(",
             "-100,CString::new(self.stage.as_os_str().as_bytes()).unwrap().as_ptr(),",
@@ -3898,14 +3898,14 @@ const PUBLICATION_NATIVE_WORDS: &[(&str, &str, &str, &str)] = &[
             "1)}!=0)",
         ),
     ),
-    ("capture_error", "0", "0", "self.io=Err(std::io::Error::last_os_error())"),
+    ("capture_error", 0, 0, "self.io=Err(std::io::Error::last_os_error())"),
     (
-        "remove_stage", "0", "0",
+        "remove_stage", 0, 0,
         "drop(std::fs::remove_dir_all(&self.stage).or_else(|_|std::fs::remove_dir(&self.stage)))",
     ),
-    ("io_failed", "0", "1", "u64::from(self.io.is_err())"),
-    ("report_io", "0", "0", r#"eprintln!("{}",self.io.as_ref().unwrap_err())"#),
-    ("exit_error", "0", "0", "std::process::exit(1)"),
+    ("io_failed", 0, 1, "u64::from(self.io.is_err())"),
+    ("report_io", 0, 0, r#"eprintln!("{}",self.io.as_ref().unwrap_err())"#),
+    ("exit_error", 0, 0, "std::process::exit(1)"),
 ];
 
 #[cfg(test)]
@@ -3913,6 +3913,24 @@ fn publication_system_words() -> &'static str {
     let meter = Meter::new();
     let index = meter.indices["system_words"];
     &meter.bytes[meter.functions[index].pos..meter.functions[index + 1].pos]
+}
+
+fn publication_rules(compiler: &str) -> Result<(), String> {
+    let meter = Meter::parse(compiler);
+    let table = super::replay::native_vocabulary(compiler, &meter.functions,
+        [meter.indices["arithmetic"], meter.indices["system_words"]])?;
+    for &(word, take, give, expression) in PUBLICATION_NATIVE_WORDS {
+        let mut matches = table.iter().filter(|row| row.0 == word.as_bytes());
+        let Some((_, inputs, outputs, body)) = matches.next() else {
+            return Err(format!("native template missing for {word}"));
+        };
+        if matches.next().is_some() || *inputs != take || *outputs != give
+            || body != expression.as_bytes()
+        {
+            return Err(format!("native template differs for {word}"));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -3938,18 +3956,24 @@ fn publication_fuel_matches_native_runtime() {
     );
     assert!(runtime.contains("fuel 0 eq if `step limit` exit_error end fuel 1 minus set_fuel 0"));
     assert!(runtime.contains(&format!("{COMPILER_FUEL} 3 minus set_fuel")));
-    source::native_rules(publication_system_words().as_bytes(), PUBLICATION_NATIVE_WORDS)
+    publication_rules(COMPILER)
         .expect("publication native bindings in target.o64 system_words");
 }
 
 #[test]
 fn publication_native_rules_reject_miswired_words() {
     let words = publication_system_words();
+    // arithmetic runs first and shares both buffers with system_words.
+    let earlier = COMPILER.replacen("fn arithmetic n t | :",
+        "fn arithmetic n t | : n t `remove_stage` 0 0 `drop(())` binding drop", 1);
+    assert_eq!(publication_rules(&earlier).unwrap_err(), "native template differs for remove_stage");
     let same_path = words.lines().find(|line| line.contains("`same_path`")).unwrap();
     let duplicate = format!("{same_path}\n{same_path}");
+    let hidden = format!("  n t `remove_stage` 0 0 `drop(())` binding 0 plus drop\n{same_path}");
     let commented_out = format!("# {same_path}");
     for (word, original, replacement) in [
         ("same_path", same_path, duplicate.as_str()),
+        ("remove_stage", same_path, hidden.as_str()),
         ("same_path", "self.stage==self.dest", "self.stage!=self.dest"),
         ("write_file", "self.stage.join(&self.name)", "self.dest.join(&self.name)"),
         ("rename_failed", "self.dest.as_os_str()", "self.stage.as_os_str()"),
@@ -3965,12 +3989,12 @@ fn publication_native_rules_reject_miswired_words() {
     ] {
         assert_eq!(words.matches(original).count(), 1, "{word}: {original}");
         let changed = words.replacen(original, replacement, 1);
-        let error = source::native_rules(changed.as_bytes(), PUBLICATION_NATIVE_WORDS).unwrap_err();
+        let error = publication_rules(&COMPILER.replacen(words, &changed, 1)).unwrap_err();
         assert!(error.ends_with(&format!("native template differs for {word}")), "{error}");
     }
     let changed = words.replacen(same_path, &commented_out, 1);
     assert_eq!(
-        source::native_rules(changed.as_bytes(), PUBLICATION_NATIVE_WORDS).unwrap_err(),
+        publication_rules(&COMPILER.replacen(words, &changed, 1)).unwrap_err(),
         "native template missing for same_path",
     );
 }
