@@ -35905,6 +35905,8 @@ impl RenderLoop {
             let k = 120+run.writes.ready.len() as int;
             let t = v[120].active.vm.stack.last().value;
             &&& crate::business_input::bound_rows(source,cells,nodes,obs,views)
+            &&& forall |i:int| 0 <= i < v.len()-1 ==>
+                #[trigger] RowTrace::ordinary_word_at(fs,v[i],v[i+1])
             &&& 120 <= k < v.len() && v[k].heaps.len() > 0
             &&& 0 < t < v[k].heaps.last().words().len()
             &&& cells == v[k].heaps.last().words()[t as int]@ && cells.len() == 11*nodes.len()
@@ -35943,17 +35945,18 @@ impl RenderLoop {
                 &&& h.words()[s[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@)
                 &&& h.words()[s[1].value as int]@ == ascii_column(rust)
                 &&& a.active.vm.fuel+cost == v[0].active.vm.fuel
+                &&& Self::ordinary_program(source,rust,runtime,nodes,obs)
                 &&& j+1 < v.len() ==> {
                     &&& file_source(fs,v,j,false,rust)
                     &&& v[j+1].active.vm.frame.pc == 11 && v[j+1].active.vm.stack.len() == 0
                     &&& v[j+1].active.vm.fuel+cost+3 == v[0].active.vm.fuel
                     &&& v[j+1].files.nodes == a.files.nodes
                     &&& forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust)
-                    &&& Self::ordinary_program(source,rust,runtime,nodes,obs)
                 }
             })
         }),
     {
+        RowTrace::ordinary_values(fs,bytes,v);
         let cells = Self::ordinary_table(v);
         let (nodes,obs,views) = crate::business_input::projection(source,cells);
         crate::business_input::project_bound(source,cells);
@@ -36075,6 +36078,7 @@ impl RowTrace {
             let x = v[i].active.vm;
             let y = v[i+1].active.vm;
             &&& k == Kind::Op(27) ==> y.stack == x.stack.push(ReplayWord {value:0,origin:None})
+                && x.frame.base <= x.stack.len() && y.stack.len() <= 16384 && y.fuel+2 == x.fuel
             &&& matches!(k,Kind::Op(0..=11)) ==> exists |s:&ReplaySegment,t:&ReplaySegment|
                 #[trigger] record_result(k,x,y,s,t)
         }),
@@ -36107,6 +36111,65 @@ impl RowTrace {
 
     pub open spec fn ordinary_prefix(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>) -> bool {
         vm_prefix(fs,bytes,v) && Self::ordinary_operations(fs,bytes,v)
+    }
+
+    // Successful op/take/take/binary/p and op/read_mode/p in runtime.o64.
+    // The physical stack carries values only. It cannot check a frame base.
+    pub open spec fn ordinary_word(n:usize,stack:Seq<u64>,fuel:usize,
+        after:Seq<u64>,left:usize) -> bool {
+        &&& 0 < after.len() <= 16384
+        &&& if n == 27 {
+            after == stack.push(0) && left+2 == fuel
+        } else {
+            &&& n <= 11 && 2 <= stack.len() && left+4 == fuel
+            &&& after == stack.take(stack.len()-2).push(after.last())
+            &&& crate::audit_rules::word_result(n,stack[stack.len()-2],stack.last(),after.last())
+        }
+    }
+
+    pub open spec fn ordinary_word_at(fs:Seq<Function>,a:RowPoint,b:RowPoint) -> bool {
+        let x = a.active.vm;
+        let y = b.active.vm;
+        match a.active.kind(fs) {
+            Kind::Op(n) if n <= 11 || n == 27 => {
+                &&& x.frame.base + (if n == 27 {0int} else {2int}) <= x.stack.len()
+                &&& Self::ordinary_word(n,crate::control::values(x.stack),x.fuel,
+                    crate::control::values(y.stack),y.fuel)
+            },
+            _ => true,
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_values(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>)
+        requires Self::ordinary_prefix(fs,bytes,v),
+        ensures forall |i:int| 0 <= i < v.len()-1 ==>
+            #[trigger] Self::ordinary_word_at(fs,v[i],v[i+1]),
+    {
+        assert forall |i:int| 0 <= i < v.len()-1 implies
+            #[trigger] Self::ordinary_word_at(fs,v[i],v[i+1]) by {
+            let a = v[i];
+            let b = v[i+1];
+            let x = a.active.vm;
+            let y = b.active.vm;
+            let s = crate::control::values(x.stack);
+            let t = crate::control::values(y.stack);
+            Self::ordinary_operation_at(fs,bytes,v,i);
+            match a.active.kind(fs) {
+                Kind::Op(n) if n <= 11 => {
+                    Self::launch_vm_step(fs,bytes,v,i);
+                    Self::launch_vm_numeric(fs,bytes,a,b,n);
+                    reveal(blank_op);
+                    blank_prefix(n,x,y);
+                    crate::audit_rules::numeric_row(n);
+                    assert(x.frame.base+2 <= x.stack.len() && y.fuel+4 == x.fuel);
+                    assert(ext_equal(t,s.take(s.len()-2).push(t.last())));
+                    assert(crate::audit_rules::word_result(n,s[s.len()-2],s.last(),t.last()));
+                },
+                Kind::Op(27) => { assert(ext_equal(t,s.push(0))); },
+                _ => {},
+            }
+        }
     }
 
     proof fn ordinary_number_event(op:usize,x:ReplayState,y:ReplayState)
