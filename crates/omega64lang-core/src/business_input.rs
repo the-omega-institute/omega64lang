@@ -1357,6 +1357,25 @@ proof fn source_row(
     }
 }
 
+// A mnemonic is field zero of the same logical row as its three operands.
+pub(crate) closed spec fn operation_text(s:Seq<u8>,k:int) -> Seq<u8> {
+    let (_,p,end) = source_line(s,0,0,0,k);
+    let (a,b) = field(s,p,end);
+    s.subrange(a,b)
+}
+
+pub(crate) proof fn bound_name(s:Seq<u8>,cells:Seq<u64>,nodes:Seq<RawNode>,
+    obs:Seq<Observation>,views:Seq<crate::Layout>,k:int)
+    requires bound_rows(s,cells,nodes,obs,views),0 <= k < nodes.len(),
+    ensures named(operation_text(s,k),crate::business_verdict::names(),nodes[k].op),
+{
+    source_row(s,nodes,obs,0,0,0,k);
+    let op = nodes[k].op;
+    mnemonic_at(op as int-1);
+    assert(operation_text(s,k) == NAMES@[op as int-1].spec_bytes());
+    assert(operation_text(s,k).len() > 0);
+}
+
 // Moving over a blank physical line does not consume a logical row. All
 // later source positions must agree with the original scan from byte zero.
 pub(crate) closed spec fn line_cursor(s:Seq<u8>,p:int,k:int,n:int) -> bool {
@@ -1378,6 +1397,7 @@ pub(crate) proof fn line_cursor_step(s:Seq<u8>,p:int,k:int,n:int)
         let end = stop(s,p,lf,Scan::Content);
         let skip = stop(s,p,end,Scan::Blank) == end;
         &&& line_cursor(s,next,if skip {k} else {k+1},n+1)
+        &&& !skip ==> operation_text(s,k) == s.subrange(field(s,p,end).0,field(s,p,end).1)
         &&& !skip ==> forall |j:int| 0 <= j < 3 ==> {
             let (a,b) = crate::front_guard::field_at(s,p,end,(j+1) as nat);
             #[trigger] operand_text(s,k,j) == s.subrange(a,b)

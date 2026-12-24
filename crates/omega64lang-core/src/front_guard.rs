@@ -28595,6 +28595,19 @@ impl RowTrace {
         &&& b.active.slots == a.active.slots
     }
 
+    // The first field of the actual parse_row call, before any lookup.
+    #[verifier::opaque]
+    pub open spec fn row_name(self,v:ParseVisits,op:u64) -> bool {
+        let b = self.points[v.load+6];
+        let table = b.active.slots[0].value;
+        let h = b.heaps.last();
+        let names = crate::business_verdict::names();
+        &&& 0 <= v.load && v.load+6 < self.points.len() && 1 <= op <= names.len()
+        &&& b.heaps.len() > 0 && b.active.slots.len() > 0 && 0 < table < h.words().len()
+        &&& h.words()[table as int]@.len() > 0 && table < h.words()[table as int]@[0]
+        &&& token_bytes(&h,h.words()[table as int]@[0],names[op as int-1])
+    }
+
     // The expected view is a property of the source graph. Compare it
     // with the operand that the VM actually appended, before layout runs.
     pub open spec fn view_input(self,fs:Seq<Function>,id:usize,i:int,
@@ -28607,6 +28620,7 @@ impl RowTrace {
     #[verifier::opaque]
     pub open spec fn row_view_inputs(self,fs:Seq<Function>,id:usize,v:ParseVisits,
         node:crate::business_graph::RawNode,views:Seq<Layout>,k:int,line:u64) -> bool {
+        &&& self.row_name(v,node.op)
         &&& self.row_view_buffer(id,v)
         &&& self.row_layout_input(fs,id,v,node.op,line,operand_view(node.refs,0,node.x,views,k).unwrap(),
             operand_view(node.refs,1,node.y,views,k).unwrap(),operand_view(node.refs,2,node.z,views,k).unwrap())
@@ -31311,6 +31325,7 @@ impl RowTrace {
             &&& a.active.slots[6] == self.points[v.store].active.vm.stack.last()
             &&& a.heaps.len() > 0 && a.heaps.last().valid()
             &&& t < a.active.slots[6].value < a.heaps.last().words().len()
+            &&& stop(s,p,end,Scan::Blank) != end ==> a.heaps.last().words()[a.active.slots[6].value as int]@.len() > 0
             &&& forall |j:nat| j < a.heaps.last().words()[a.active.slots[6].value as int]@.len() ==>
                 #[trigger] Self::table_field(a.heaps.last(),a.active.slots[6].value,j as int,source_field(s,p,j))
             &&& a.active.slots[5].value == line_limit(s,p) && p <= line_limit(s,p) <= s.len()
@@ -31395,9 +31410,25 @@ impl RowTrace {
         let h = e.heaps.last();
         let table = a.slots[0].value;
         &&& e.heaps.len() > 0 && h.valid() && t < table < h.words().len()
+        &&& h.words()[table as int]@.len() > 0
+        &&& Self::table_field(h,table,0,crate::business_input::operation_text(s,k))
         &&& forall |j:int| 5 <= j < a.slots.len() ==> (#[trigger] a.slots[j]).value == 0
         &&& forall |n:int| 0 <= n < 3 && n+1 < h.words()[table as int]@.len() ==>
             #[trigger] Self::table_field(h,table,n+1,crate::business_input::operand_text(s,k,n))
+    }
+
+    // No opcode or table lookup result from the VM is an input here.
+    #[verifier::spinoff_prover]
+    proof fn bind_row_name(self,t:u64,v:ParseVisits,s:Seq<u8>,c:Seq<u64>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,k:int)
+        requires self.row_fields(t,v,s,k),0 <= v.load,v.load+6 < self.points.len(),
+            self.points[v.load+6].active.slots.len() > 0,
+            crate::business_input::bound_rows(s,c,nodes,obs,views),0 <= k < nodes.len(),
+        ensures self.row_name(v,nodes[k].op),
+    {
+        reveal(RowTrace::row_name);
+        crate::business_input::bound_name(s,c,nodes,obs,views,k);
     }
 
     // The independent input grammar stops at len. The VM takes one
@@ -31486,6 +31517,8 @@ impl RowTrace {
                 let table = b.active.slots[0].value;
                 let heap = b.heaps.last();
                 assert(b.heaps.len() > 0 && heap.valid() && t < table < heap.words().len());
+                assert(source_field(s,p,0) == crate::business_input::operation_text(s,h));
+                assert(Self::table_field(a.heaps.last(),a.active.slots[6].value,0,source_field(s,p,0)));
                 assert forall |u:int| 5 <= u < b.active.slots.len() implies (#[trigger] b.active.slots[u]).value == 0 by {}
                 assert forall |o:int| 0 <= o < 3 && o+1 < heap.words()[table as int]@.len() implies
                     #[trigger] Self::table_field(heap,table,o+1,crate::business_input::operand_text(s,h,o)) by {
@@ -43034,6 +43067,7 @@ impl RowTrace {
         a.ordinary_pass_steps(self,fs,bytes,t,row,rows[k],c[11*k+10],v);
         a.operand_total(self,fs,bytes,t,row,rows[k]);
         assert(self.row_fields(t,rows[k],s,k));
+        self.bind_row_name(t,rows[k],s,c,nodes,obs,views,k);
         a.field_sources(self,fs,bytes,t,w,rows[k],c[11*k+10],s,k);
         reveal(OperandReads::complete);
         let number = called_at(fs,row,102);
