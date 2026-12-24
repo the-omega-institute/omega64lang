@@ -1213,10 +1213,23 @@ pub open spec fn accumulate(c: Seq<Instruction>, l: Seq<u64>) -> bool {
         &&& c[51].kind == Kind::End(Some(9))
     }
 }
+
+// Preserve the instruction identities for the ordinary VM proof. Equal
+// values in two slots do not identify the source of a read.
+pub open spec fn number_update(c: Seq<Instruction>) -> bool {
+    &&& c.len() == 54
+    &&& c[41].kind == Kind::Local(Local::Get(4))
+    &&& c[42].kind == Kind::Local(Local::Get(2))
+    &&& c[43].kind == Kind::Op(2)
+    &&& c[44].kind == Kind::Local(Local::Get(5))
+    &&& c[45].kind == Kind::Op(0)
+    &&& c[46].kind == Kind::Local(Local::Set(4))
+}
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> forall |l: Seq<u64>| l.len() == 6 && l[1] < u64::MAX
+    ensures ok ==> number_update(c@),
+        ok ==> forall |l: Seq<u64>| l.len() == 6 && l[1] < u64::MAX
         && crate::supported_radix(l[2]) && l[5] < l[2] ==> #[trigger] accumulate(c@, l),
 ))]
 fn check_accumulate(c: &[crate::procedure::Instruction]) -> bool {
@@ -1275,9 +1288,7 @@ fn check_accumulate(c: &[crate::procedure::Instruction]) -> bool {
 /// Bind the number loop to the byte decoder and checked accumulation.
 /// Check the actual callee once for all byte inputs.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> id < fs@.len() && fs@[id as int].args == 4 && fs@[id as int].slots == 6
-        && fs@[id as int].code@.len() == 54
-        && number_steps(fs@, id),
+    ensures ok ==> number_accum_code(fs@, id),
 ))]
 pub fn check_number_read(fs: &[Function], id: usize, neg: usize) -> bool {
     use Local::{Get, Set};
@@ -1395,6 +1406,14 @@ pub open spec fn number_steps(fs: Seq<Function>, id: usize) -> bool {
         ==> #[trigger] accumulate(fs[id as int].code@, l)
     &&& forall |h: &ReplayHeap, l: Seq<u64>, s: Seq<u8>|
         number_frame(h, l, s) ==> #[trigger] number_read(fs, id, h, l, s)
+}
+
+pub open spec fn number_accum_code(fs: Seq<Function>, id: usize) -> bool {
+    let f = fs[id as int];
+    &&& id < fs.len() && f.args == 4 && f.slots == 6
+    &&& number_steps(fs, id) && number_update(f.code@)
+    &&& f.code@[52].kind == Kind::Local(Local::Get(4))
+    &&& f.code@[53].kind == Kind::Finish
 }
 
 proof fn scan_digits(
@@ -1537,7 +1556,7 @@ pub open spec fn covered(
 /// Validate the number procedure once, then check all opcode, slot and
 /// reference cases on the same decoded program.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    ensures ok ==> caller < fs@.len() && number < caller
+    ensures ok ==> caller < fs@.len() && number < caller && number_accum_code(fs@, number)
         && 82 < start < fs@[caller as int].code@.len()
         && width_site(fs@, caller, w, width) && guard_site(fs@, caller, start, accepts, neg)
         && (forall |l: Seq<u64>| l.len() == 24 && 1 <= l[6] <= 33
@@ -1561,8 +1580,7 @@ pub fn check_resolution(
     if number >= caller || !check_number_read(fs, number, neg) { return false; }
     let mut k = 0u64;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant k <= 198, number < caller, number < fs@.len(), number_steps(fs@, number),
-            fs@[number as int].slots == 6,
+        invariant k <= 198, number < caller, number_accum_code(fs@, number),
             k > 0 ==> caller < fs@.len() && 82 < start < fs@[caller as int].code@.len()
                 && width_site(fs@, caller, w, width) && guard_site(fs@, caller, start, accepts, neg)
                 && (forall |i: int| 0 <= i < fs@[caller as int].code@.len()
@@ -23712,6 +23730,7 @@ fn check_operand_diagnostic(fs:&[Function],bytes:&[u8],row:usize,msg:usize) -> b
     ensures ok ==> field_sites(fs@,parse,line,fields,row) && operand_loop(fs@,row,number)
         && operand_diagnostic(fs@,bytes@,row,msg)
         && operand_load(fs@,row,60,number)
+        && number_accum_code(fs@,number)
         && raw_slot_code(fs@,row,143)
         && (Writers {row,layout,message:msg}).checked(fs@,row,fs@[row as int].code@.len() as int)
         && valid_program(fs@,PRIMITIVES@) && msg < layout < row
@@ -24505,7 +24524,10 @@ impl RowTrace {
             self.operand_section(id,d,lo,hi,43,181), lo <= read < store < hi,
             self.points[read].callers.len() == d && self.points[read].active.vm.frame.pc == 102,
             self.points[store].callers.len() == d && self.points[store].active.vm.frame.pc == 154,
-        ensures self.points[store].active.slots[16] ==
+        ensures self.points[read].call(fs,self.points[read+1]),
+            self.points[read+1].active.id == number,
+            read < self.raw_exit(read) < self.ready.len(),
+            self.points[store].active.slots[16] ==
             self.points[self.raw_exit(read)].active.vm.stack.last(),
     {
         let q = self.points;
@@ -24541,39 +24563,206 @@ impl RowTrace {
     }
 }
 
+impl RowTrace {
+    // One multiply-add in the same frame. Only the bound on the
+    // mathematical value is needed to remove both modular reductions.
+    #[verifier::spinoff_prover]
+    proof fn raw_update(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            0 <= i && i+6 <= self.ready.len(), ({
+                let a = self.points[i].active;
+                let l = a.slots;
+                &&& number_accum_code(fs,a.id) && a.vm.frame.pc == 41 && l.len() == 6
+                &&& l[4].value as int * l[2].value + l[5].value <= u64::MAX
+            }),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[i+6];
+            let l = a.active.slots;
+            &&& b.callers == a.callers && b.active.id == a.active.id
+            &&& b.active.slots.len() == 6 && b.active.slots[2] == l[2]
+            &&& b.active.slots[4].value == l[4].value as int * l[2].value + l[5].value
+        }),
+    {
+        let q = self.points;
+        let l = q[i].active.slots;
+        let prod = l[4].value as int * l[2].value;
+        let sum = prod + l[5].value;
+        vstd::arithmetic::mul::lemma_mul_inequality(0,l[4].value as int,l[2].value as int);
+        vstd::arithmetic::div_mod::lemma_small_mod(prod as nat,0x10000000000000000nat);
+        vstd::arithmetic::div_mod::lemma_small_mod(sum as nat,0x10000000000000000nat);
+        self.read_table(fs,bytes,t,i,4);
+        self.read_table(fs,bytes,t,i+1,2);
+        self.ordinary(fs,bytes,t,i+2);
+        reveal(RowTrace::parse_line_numbers);
+        reveal(blank_op);
+        let a = q[i+2].active;
+        let b = q[i+3].active;
+        assert(self.column_add(fs,a.id,i+2));
+        crate::audit_rules::numeric_row(2);
+        blank_prefix(2,a.vm,b.vm);
+        assert(b.vm.stack.last().value == prod % 0x10000000000000000);
+        assert(b.slots == l);
+        self.read_table(fs,bytes,t,i+3,5);
+        self.ordinary(fs,bytes,t,i+4);
+        let c = q[i+4].active;
+        let e = q[i+5].active;
+        assert(self.column_add(fs,c.id,i+4));
+        crate::audit_rules::numeric_row(0);
+        blank_prefix(0,c.vm,e.vm);
+        assert(e.vm.stack.last().value == sum % 0x10000000000000000);
+        self.ordinary(fs,bytes,t,i+5);
+        assert(q[i+6].active.slots == l.update(4,e.vm.stack.last()));
+    }
+}
+
+impl RowTrace {
+    #[verifier::spinoff_prover]
+    proof fn raw_digit_step(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,w:Seq<u8>,j:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            0 <= i && i+6 <= self.ready.len(), ({
+                let a = self.points[i].active;
+                let (_,start,base) = crate::operand_prefix(w);
+                &&& crate::number_valid(w,start,base) && 0 <= j && start+j < w.len()
+                &&& number_accum_code(fs,a.id) && a.vm.frame.pc == 41 && a.slots.len() == 6
+                &&& a.slots[2].value == base
+                &&& a.slots[4].value == numeral(w,start as int,start+j,base)
+                &&& a.slots[5].value == ascii_digit(w[start+j] as u64)
+            }),
+        ensures ({
+            let a = self.points[i];
+            let b = self.points[i+6];
+            let (_,start,base) = crate::operand_prefix(w);
+            &&& b.callers == a.callers && b.active.id == a.active.id
+            &&& b.active.slots.len() == 6 && b.active.slots[2] == a.active.slots[2]
+            &&& b.active.slots[4].value == numeral(w,start as int,start+j+1,base)
+        }),
+    {
+        let (_,start,base) = crate::operand_prefix(w);
+        let l = self.points[i].active.slots;
+        assert(numeral(w,start as int,start+j+1,base) == l[4].value as int * base + l[5].value);
+        crate::numeral_monotone(w,start as int,start+j+1,w.len() as int,base);
+        self.raw_update(fs,bytes,t,i);
+    }
+
+    // Each cut names the start of an update, followed by a final read.
+    // Between cuts, only the control frame and write destinations matter.
+    spec fn raw_digits(self,fs:Seq<Function>,read:int,w:Seq<u8>,at:Seq<int>) -> bool {
+        let (_,start,_) = crate::operand_prefix(w);
+        &&& at.len()+start == w.len()+1 && at.len() > 0
+        &&& at.last()+1 == self.raw_exit(read)
+        &&& forall |j:int| 0 <= j < at.len() ==> #[trigger] self.raw_cut(fs,read,w,at,j)
+    }
+
+    spec fn raw_cut(self,fs:Seq<Function>,read:int,w:Seq<u8>,at:Seq<int>,j:int) -> bool {
+        let q = self.points;
+        let d = q[read+1].callers.len();
+        let (_,start,_) = crate::operand_prefix(w);
+        let i = at[j];
+        let prev = if j == 0 { read+1 } else { at[j-1]+6 };
+        &&& q[i].callers.len() == d
+        &&& self.live_slot(fs,prev,i,d,4) && self.live_slot(fs,prev,i,d,2)
+        &&& if j+1 < at.len() {
+            &&& q[i].active.vm.frame.pc == 41
+            &&& q[i].active.slots[5].value == ascii_digit(w[start+j] as u64)
+        } else {
+            q[i].active.vm.frame.pc == 52
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn raw_prefix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,read:int,w:Seq<u8>,at:Seq<int>,j:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            self.raw_digits(fs,read,w,at), 0 <= j < at.len(), ({
+                let a = self.points[read+1].active;
+                let (_,start,base) = crate::operand_prefix(w);
+                &&& crate::number_valid(w,start,base) && number_accum_code(fs,a.id)
+                &&& a.slots.len() == 6 && a.slots[2].value == base && a.slots[4].value == 0
+            }),
+        ensures ({
+            let e = self.points[read+1];
+            let a = self.points[at[j]];
+            let (_,start,base) = crate::operand_prefix(w);
+            &&& a.callers.len() == e.callers.len() && a.active.id == e.active.id
+            &&& a.active.slots.len() == 6 && a.active.slots[2].value == base
+            &&& a.active.slots[4].value == numeral(w,start as int,start+j,base)
+        }),
+        decreases j,
+    {
+        let q = self.points;
+        let d = q[read+1].callers.len();
+        let (_,start,base) = crate::operand_prefix(w);
+        let prev = if j == 0 { read+1 } else { at[j-1]+6 };
+        let i = at[j];
+        assert(self.raw_cut(fs,read,w,at,j));
+        assert(self.live_slot(fs,prev,i,d,4));
+        if j > 0 {
+            self.raw_prefix(fs,bytes,t,read,w,at,j-1);
+            assert(self.raw_cut(fs,read,w,at,j-1));
+            let k = at[j-1];
+            let l = q[k].active.slots;
+            assert(q[k].active.vm.frame.pc == 41);
+            assert(l[5].value == ascii_digit(w[start+j-1] as u64));
+            self.raw_digit_step(fs,bytes,t,k,w,j-1);
+        }
+        assert(q[prev].active.slots[4].value == numeral(w,start as int,start+j,base));
+        self.saved_slot(fs,bytes,t,prev,i,d,4,i);
+        self.saved_slot(fs,bytes,t,prev,i,d,2,i);
+    }
+}
+
 impl OperandReads {
-    // Bind the path to the heap and four arguments at entry and to the
-    // result at the actual exit. No expected output word enters this check.
-    spec fn raw_path(r:RowTrace,fs:Seq<Function>,read:int,w:Seq<u8>) -> bool {
+    // The sites identify the call and the source bytes. The actual
+    // accumulator, its initial value and the returned word are derived.
+    spec fn raw_input(r:RowTrace,fs:Seq<Function>,read:int,w:Seq<u8>) -> bool {
         let e = r.points[read+1];
-        let z = r.points[r.raw_exit(read)];
         let l = crate::control::values(e.active.slots);
         let (_,start,base) = crate::operand_prefix(w);
         &&& e.heaps.len() > 0 && l[1] == start && l[2] == base
-        &&& number_path(fs,e.active.id,&e.heaps.last(),l,w,Ok(z.active.vm.stack.last().value))
+        &&& number_frame(&e.heaps.last(),l,w)
+        &&& exists |at:Seq<int>| #[trigger] r.raw_digits(fs,read,w,at)
     }
 
     spec fn raw_sites(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits,s:Seq<u8>,k:int) -> bool {
         &&& self.sites(r,fs,id,v)
         &&& forall |n:int| 0 <= n < 3 && n < self.passes.len() ==>
-            Self::raw_path(r,fs,(#[trigger] self.passes[n]).read,crate::business_input::operand_text(s,k,n))
+            Self::raw_input(r,fs,(#[trigger] self.passes[n]).read,crate::business_input::operand_text(s,k,n))
     }
 
     #[verifier::spinoff_prover]
-    proof fn raw_numeral(r:RowTrace,fs:Seq<Function>,read:int,w:Seq<u8>)
-        requires Self::raw_path(r,fs,read,w),
+    proof fn raw_numeral(r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,read:int,w:Seq<u8>)
+        requires r.parse_steps(fs,bytes,t), r.parse_line_numbers(fs), Self::raw_input(r,fs,read,w),
+            0 <= read < r.raw_exit(read) < r.ready.len(),
+            r.points[read].call(fs,r.points[read+1]),
+            number_accum_code(fs,r.points[read+1].active.id), ({
+                let (_,start,base) = crate::operand_prefix(w);
+                crate::number_valid(w,start,base)
+            }),
         ensures ({
             let (_,start,base) = crate::operand_prefix(w);
-            numeral(w,start as int,w.len() as int,base) == r.points[r.raw_exit(read)].active.vm.stack.last().value
+            let e = r.points[read+1];
+            let x = r.points[r.raw_exit(read)].active.vm.stack.last().value;
+            &&& numeral(w,start as int,w.len() as int,base) == x
+            &&& number_path(fs,e.active.id,&e.heaps.last(),crate::control::values(e.active.slots),w,Ok(x))
         }),
     {
         let e = r.points[read+1];
-        let z = r.points[r.raw_exit(read)];
         let l = crate::control::values(e.active.slots);
         let (_,start,base) = crate::operand_prefix(w);
-        assert(l[1] < w.len());
-        number_value(fs,e.active.id,&e.heaps.last(),l,w,start as int,(w.len()-start) as nat,
-            z.active.vm.stack.last().value);
+        let at = choose |a:Seq<int>| #[trigger] r.raw_digits(fs,read,w,a);
+        let j = at.len()-1;
+        assert(e.active.slots[4].value == 0);
+        r.raw_prefix(fs,bytes,t,read,w,at,j);
+        assert(r.raw_cut(fs,read,w,at,j));
+        assert(r.points[at[j]].active.vm.frame.pc == 52);
+        r.read_table(fs,bytes,t,at[j],4);
+        let x = r.points[r.raw_exit(read)].active.vm.stack.last().value;
+        assert(numeral(w,start as int,w.len() as int,base) == x);
+        number_execution(fs,e.active.id,&e.heaps.last(),l,w);
+        let out = choose |o:Result<u64,NumberError>|
+            #[trigger] number_path(fs,e.active.id,&e.heaps.last(),l,w,o)
+                && number_outcome(w,l[1] as usize,l[2],o);
+        assert(out == Ok(x));
     }
 
     #[verifier::spinoff_prover]
@@ -24581,6 +24770,7 @@ impl OperandReads {
         v:ParseVisits,c:Seq<u64>,k:int,s:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
         requires r.parse_steps(fs,bytes,t), operand_loop(fs,id,called_at(fs,id,102)),
+            r.parse_line_numbers(fs), number_accum_code(fs,called_at(fs,id,102)),
             raw_slot_code(fs,id,143), self.steps(r,fs,id,v), self.raw_sites(r,fs,id,v,s,k),
             crate::business_input::bound_rows(s,c,nodes,obs,views), 0 <= k < nodes.len(),
         ensures r.points[v.x].active.slots[16].value == c[11*k+2],
@@ -24599,7 +24789,7 @@ impl OperandReads {
             assert(self.pass(r,fs,id,v,n,d));
             r.raw_to_store(fs,bytes,t,id,number,d,self.head(v,n)+5,x.tail,x.read,x.store);
             crate::business_input::bound_operand(s,c,nodes,obs,views,k,n);
-            Self::raw_numeral(r,fs,x.read,crate::business_input::operand_text(s,k,n));
+            Self::raw_numeral(r,fs,bytes,t,x.read,crate::business_input::operand_text(s,k,n));
         }
         assert(v.entry(2) == v.x && v.entry(3) == v.y && v.entry(4) == v.z);
     }
@@ -25798,6 +25988,7 @@ impl RowTrace {
         rows:Seq<ParseVisits>,c:Seq<u64>,s:Seq<u8>) -> bool {
         &&& self.parse_write_bounds(fs,t,id,rows,c)
         &&& raw_slot_code(fs,id,143)
+        &&& number_accum_code(fs,called_at(fs,id,102))
         &&& forall |k:int| 0 <= k < rows.len() ==>
             #[trigger] self.ordinary_read_sites(fs,t,id,rows,c,s,k)
     }
@@ -30784,7 +30975,7 @@ impl RuleNumber {
 }
 
 // A successful path consumes the entire digit suffix. Share the
-// induction between the decimal rule reader and business operands.
+// induction between the rule reader and the ordered initial value.
 proof fn number_value(fs:Seq<Function>,id:usize,h:&ReplayHeap,l:Seq<u64>,
     s:Seq<u8>,start:int,left:nat,x:u64)
     requires number_loop(fs,id,h,l,s,left,Ok(x)), 0 <= start <= l[1],
