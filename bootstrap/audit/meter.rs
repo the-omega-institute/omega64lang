@@ -3899,7 +3899,10 @@ const PUBLICATION_NATIVE_WORDS: &[(&str, &str, &str, &str)] = &[
         ),
     ),
     ("capture_error", "0", "0", "self.io=Err(std::io::Error::last_os_error())"),
-    ("remove_stage", "0", "0", "drop(std::fs::remove_dir_all(&self.stage))"),
+    (
+        "remove_stage", "0", "0",
+        "drop(std::fs::remove_dir_all(&self.stage).or_else(|_|std::fs::remove_dir(&self.stage)))",
+    ),
     ("io_failed", "0", "1", "u64::from(self.io.is_err())"),
     ("report_io", "0", "0", r#"eprintln!("{}",self.io.as_ref().unwrap_err())"#),
     ("exit_error", "0", "0", "std::process::exit(1)"),
@@ -3952,9 +3955,11 @@ fn publication_native_rules_reject_miswired_words() {
         ("rename_failed", "self.dest.as_os_str()", "self.stage.as_os_str()"),
         ("rename_failed", ",1)}!=0)", ",0)}!=0)"),
         ("remove_stage", "remove_dir_all(&self.stage)", "remove_dir_all(&self.dest)"),
+        ("remove_stage", "remove_dir(&self.stage)", "remove_dir(&self.dest)"),
+        ("remove_stage", ".or_else(|_|std::fs::remove_dir(&self.stage))", ""),
         (
             "remove_stage",
-            "drop(std::fs::remove_dir_all(&self.stage))",
+            "drop(std::fs::remove_dir_all(&self.stage).or_else(|_|std::fs::remove_dir(&self.stage)))",
             "self.io=std::fs::remove_dir_all(&self.stage)",
         ),
     ] {
