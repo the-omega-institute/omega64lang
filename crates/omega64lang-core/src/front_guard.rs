@@ -12,6 +12,8 @@ mod plain;
 #[cfg(verus_keep_ghost)]
 mod replay_link;
 #[cfg(verus_keep_ghost)]
+mod drive_link;
+#[cfg(verus_keep_ghost)]
 mod field_progress;
 #[cfg(verus_keep_ghost)]
 mod helper_progress;

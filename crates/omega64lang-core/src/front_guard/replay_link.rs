@@ -884,12 +884,11 @@ proof fn carry(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, p: Pla
 }
 
 verus! {
-/// One frame as the host keeps it. The state at a call is proof data.
-pub struct Active {
-    pub id: usize,
-    pub frame: ReplayFrame,
-    pub slots: Vec<ReplayWord>,
-    pub at: Ghost<ReplayState>,
+/// The plain state in which every replay starts.
+pub(super) open spec fn launched_plain(fs: Seq<Function>, root: ReplayStart, bytes: Seq<u8>) -> Plain {
+    Plain { id: root.id, pc: 0, x: Words::Empty, l: Seq::new(fs[root.id as int].slots as nat, |i: int| 0u64),
+        rest: Frames::Bottom, depth: 1, h: Seq::new(4, |i: int| root.heap.words()[i]@), used: bytes.len() as int,
+        paid: 3 }
 }
 
 /// Every run starts poised, so the premise on the run state is not empty.
@@ -899,200 +898,25 @@ pub(super) proof fn launched(fs: Seq<Function>, bytes: Seq<u8>, budget: usize, r
     requires root.initial(fs, bytes, budget),
     ensures poised(fs, budget as int, r.0, r.1), ({
         let (m, p) = r;
-        &&& m.id == root.id && m.callers.len() == 0 && m.b.slots == root.slots@
+        &&& m.id == root.id && m.callers.len() == 0 && m.b.slots == root.slots@.take(fs[root.id as int].slots as int)
         &&& m.b.vm == (ReplayState { frame: root.frame, stack: root.stack@, fuel: root.fuel })
         &&& m.b.heap == root.heap && m.b.segment == root.segment && m.b.files == root.files.view()
         &&& p.id + 1 == fs.len() && p.pc == 0 && p.x == Words::Empty && p.rest is Bottom
         &&& p.depth == 1 && p.paid == 3 && p.used == bytes.len()
+        &&& p == launched_plain(fs, root, bytes)
         &&& p.h.len() == 4 && p.h[1] == cells(bytes) && p.h[2].len() == 0 && p.h[3].len() == 0
     }),
 {
     let vm = ReplayState { frame: root.frame, stack: root.stack@, fuel: root.fuel };
-    let m = Machine { id: root.id, callers: Seq::empty(), b: DataBoundary { vm, slots: root.slots@,
+    let m = Machine { id: root.id, callers: Seq::empty(), b: DataBoundary { vm, slots: root.slots@.take(fs[root.id as int].slots as int),
         heap: root.heap, segment: root.segment, files: root.files.view() } };
-    let p = Plain { id: root.id, pc: 0, x: Words::Empty, l: Seq::new(64, |i: int| 0u64), rest: Frames::Bottom,
-        depth: 1, h: Seq::new(4, |i: int| root.heap.words()[i]@), used: bytes.len() as int, paid: 3 };
+    let p = launched_plain(fs, root, bytes);
     assert(crate::procedure::valid_function(fs, PRIMITIVES@, root.id as int));
     crate::procedure::destination_arrived(fs, PRIMITIVES@, root.id as int, point(vm));
     assert(p.h[1] =~= cells(bytes));
-    assert forall |i: int| 0 <= i < root.slots@.len() implies sourced(&root.segment, #[trigger] root.slots@[i]) by {
+    assert forall |i: int| 0 <= i < m.b.slots.len() implies sourced(&root.segment, #[trigger] m.b.slots[i]) by {
         assert(root.slots@[i] == (ReplayWord { value: 0, origin: None }));
     }
     (m, p)
-}
-
-spec fn waits(callers: Seq<Active>) -> Seq<Waiting> {
-    Seq::new(callers.len(), |i: int| Waiting {
-        id: callers[i].id, vm: callers[i].at@, slots: callers[i].slots@ })
-}
-
-spec fn rested(fs: Seq<Function>, callers: Seq<Active>) -> bool {
-    forall |i: int| 0 <= i < callers.len() ==> {
-        let w = #[trigger] callers[i];
-        w.id < fs.len() && w.frame.pc < fs[w.id as int].code@.len() && w.at@.frame == w.frame
-    }
-}
-
-spec fn machine(active: Active, callers: Seq<Active>, stack: Seq<ReplayWord>, fuel: usize,
-    heap: ReplayHeap, segment: ReplaySegment, files: ReplayFiles) -> Machine {
-    Machine { id: active.id, callers: waits(callers), b: DataBoundary {
-        vm: ReplayState { frame: active.frame, stack, fuel }, slots: active.slots@, heap, segment, files } }
-}
-
-fn judge(r: DispatchStatus, frame: ReplayFrame, stack: &Vec<ReplayWord>, Ghost(fuel): Ghost<usize>)
-    -> (out: Answer)
-    ensures out == answer(r, ReplayState { frame, stack: stack@, fuel }),
-{
-    match r.0 {
-        Ok(ReplayProgress::Moved) => if frame.base <= stack.len() && stack.len() - frame.base <= VALUE_LIMIT {
-            Answer::Moved
-        } else { Answer::Stopped },
-        Ok(ReplayProgress::Returned) => Answer::Returned,
-        _ => Answer::Stopped,
-    }
-}
-
-/// The host's round over the entries that the host calls. The result shows
-/// that host leaves out none of their outcomes.
-fn round(fs: &[Function], bytes: &[u8], heap: &mut ReplayHeap, seg: &mut ReplaySegment,
-    files: &mut ReplayOutputs, active: &mut Active, callers: &mut Vec<Active>,
-    stack: &mut Vec<ReplayWord>, fuel: &mut usize) -> (out: Answer)
-    requires old(heap).valid(), old(seg).shaped(), valid_program(fs@, PRIMITIVES@),
-        rested(fs@, old(callers)@),
-    ensures final(heap).valid(), final(seg).shaped(), rested(fs@, final(callers)@),
-        host(fs@, bytes@, machine(*old(active), old(callers)@, old(stack)@, *old(fuel), *old(heap), *old(seg), old(files).view()),
-            machine(*final(active), final(callers)@, final(stack)@, *final(fuel), *final(heap), *final(seg), final(files).view()), out),
-{
-    let ghost m = machine(*active, callers@, stack@, *fuel, *heap, *seg, files.view());
-    let id = active.id;
-    if id >= fs.len() { return Answer::Stopped; }
-    let code = &fs[id].code;
-    let pc = active.frame.pc;
-    if pc >= code.len() || active.frame.base > stack.len()
-        || !crate::audit_rules::stack_matches(stack.len() - active.frame.base, code[pc].depth) {
-        return Answer::Stopped;
-    }
-    let kind = code[pc].kind;
-    match kind {
-        Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) => {
-            let (op, r) = advance_operation(kind, REPLAY_MODE, bytes, heap, seg, files, stack,
-                active.slots.as_mut_slice(), &mut active.frame, code.len(), fuel);
-            let ghost n = machine(*active, callers@, stack@, *fuel, *heap, *seg, files.view());
-            let failed = match &op {
-                Operation::Fail(crate::procedure::DataFault::Host(w)) => Answer::Failed(*w),
-                _ => Answer::Stopped,
-            };
-            assert(m.b.applied(kind, REPLAY_MODE, bytes@, n.b, op));
-            assert(m.b.control(kind, code@.len() as usize, n.b, op, r));
-            assert(failed == failure(op));
-            match r {
-                Some(s) => judge(s, active.frame, stack, Ghost(*fuel)),
-                None => failed,
-            }
-        },
-        Kind::Call(callee) => {
-            let mut array = [crate::control::literal(0); 64];
-            let entry = enter_call(fs, id, callee, active.frame, stack, &mut array, fuel);
-            match entry {
-                Some(Ok(frame)) => {
-                    assert(crate::procedure::valid_function(fs@, PRIMITIVES@, callee as int));
-                    let slots = first(&array, fs[callee].slots);
-                    let mut caller = Active { id: callee, frame, slots, at: Ghost(m.b.vm) };
-                    core::mem::swap(active, &mut caller);
-                    caller.at = Ghost(m.b.vm);
-                    callers.push(caller);
-                    let ghost n = machine(*active, callers@, stack@, *fuel, *heap, *seg, files.view());
-                    assert(n.callers =~= m.callers.push(Waiting { id, vm: m.b.vm, slots: m.b.slots }));
-                    assert(entering(fs@, id, callee, m.b, n.b, Some(Ok(()))));
-                    Answer::Moved
-                },
-                Some(Err(e)) => {
-                    let ghost n = machine(*active, callers@, stack@, *fuel, *heap, *seg, files.view());
-                    assert(entering(fs@, id, callee, m.b, n.b, Some(Err(e))));
-                    Answer::Stopped
-                },
-                None => {
-                    let ghost n = machine(*active, callers@, stack@, *fuel, *heap, *seg, files.view());
-                    assert(entering(fs@, id, callee, m.b, n.b, None));
-                    Answer::Stopped
-                },
-            }
-        },
-        _ => {
-            let r = advance_control(stack, &mut active.frame, code.len(), fuel, kind, seg);
-            let ghost mid = machine(*active, callers@, stack@, *fuel, *heap, *seg, files.view()).b;
-            assert(controlled(kind, code@.len() as usize, m.b, mid, r));
-            if let Ok(ReplayProgress::Returned) = r.0 {
-                if let Some(w) = callers.pop() {
-                    let ghost k = w;
-                    let code = &fs[w.id].code;
-                    let kind = code[w.frame.pc].kind;
-                    *active = w;
-                    let z = advance_control(stack, &mut active.frame, code.len(), fuel, kind, seg);
-                    proof {
-                        let n = machine(*active, callers@, stack@, *fuel, *heap, *seg, files.view());
-                        let c = m.callers.last();
-                        assert(c == Waiting { id: k.id, vm: k.at@, slots: k.slots@ });
-                        assert(n.callers =~= m.callers.drop_last());
-                        let at = DataBoundary { vm: ReplayState { frame: c.vm.frame, ..mid.vm },
-                            slots: c.slots, ..mid };
-                        assert(controlled(kind, code@.len() as usize, at, n.b, z));
-                    }
-                    return judge(z, active.frame, stack, Ghost(*fuel));
-                }
-            }
-            judge(r, active.frame, stack, Ghost(*fuel))
-        },
-    }
-}
-
-fn first(a: &[ReplayWord; 64], n: usize) -> (v: Vec<ReplayWord>)
-    requires n <= 64,
-    ensures v@ == a@.take(n as int),
-{
-    let mut v = Vec::new();
-    let mut i = 0;
-    while i < n
-        invariant i <= n <= 64, v@ == a@.take(i as int),
-        decreases n - i,
-    {
-        v.push(a[i]);
-        i += 1;
-        assert(v@ =~= a@.take(i as int));
-    }
-    v
-}
-
-/// Run the entries until the promised result. The loop is the evidence that
-/// surely is not empty talk: it ends, and it ends where the plain run ends.
-fn settle(fs: &[Function], bytes: &[u8], heap: &mut ReplayHeap, seg: &mut ReplaySegment,
-    files: &mut ReplayOutputs, active: &mut Active, callers: &mut Vec<Active>,
-    stack: &mut Vec<ReplayWord>, fuel: &mut usize, rounds: usize,
-    Ghost(total): Ghost<int>, Ghost(o): Ghost<Turn>) -> (out: Answer)
-    requires old(heap).valid(), old(seg).shaped(), valid_program(fs@, PRIMITIVES@),
-        rested(fs@, old(callers)@),
-        surely(fs@, bytes@, total, machine(*old(active), old(callers)@, old(stack)@, *old(fuel), *old(heap),
-            *old(seg), old(files).view()), rounds as nat, o),
-    ensures match o {
-        Turn::Go(q) => out == Answer::Moved && agrees(fs@, total, machine(*final(active), final(callers)@,
-            final(stack)@, *final(fuel), *final(heap), *final(seg), final(files).view()), q),
-        Turn::Fail(v, q) => out is Failed && out->Failed_0.value == v,
-        Turn::Stuck => false,
-    },
-{
-    let mut left = rounds;
-    while left > 0
-        invariant_except_break heap.valid(), seg.shaped(), valid_program(fs@, PRIMITIVES@), rested(fs@, callers@),
-            surely(fs@, bytes@, total, machine(*active, callers@, stack@, *fuel, *heap, *seg, files.view()),
-                left as nat, o),
-        ensures left == 0, surely(fs@, bytes@, total, machine(*active, callers@, stack@, *fuel, *heap, *seg,
-            files.view()), 0, o),
-        decreases left,
-    {
-        let out = round(fs, bytes, heap, seg, files, active, callers, stack, fuel);
-        if let Answer::Failed(w) = out { return Answer::Failed(w); }
-        left -= 1;
-    }
-    Answer::Moved
 }
 }
