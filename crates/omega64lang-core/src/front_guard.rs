@@ -11535,7 +11535,7 @@ impl RowPoint {
     }
 }
 
-spec fn ascii_column(s: Seq<u8>) -> Seq<u64> {
+pub open spec fn ascii_column(s: Seq<u8>) -> Seq<u64> {
     Seq::new(s.len(),|i:int| s[i] as u64)
 }
 
@@ -21262,6 +21262,7 @@ fn check_ordered_index(fs:&[Function],bytes:&[u8],id:usize) -> bool {
 
 const PART_PREFIX: &[u8;4] = b"part";
 const PART_EXTENSION: &[u8;4] = b".o64";
+pub const RUST_EXTENSION: &[u8;3] = b".rs";
 const HIT_PREFIX: &[u8;4] = &[b'h',b'i',b't',b' '];
 const STEP_PREFIX: &[u8;5] = &[b's',b't',b'e',b'p',b' '];
 
@@ -21582,6 +21583,20 @@ pub closed spec fn render_row_args_code(fs:Seq<Function>,render:usize) -> bool {
     &&& c[62].kind == Kind::End(Some(31))
 }
 
+pub closed spec fn render_publish_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
+    let c = fs[render as int].code@;
+    let writer = called_at(fs,render,70);
+    &&& render < fs.len() && c.len() > 71
+    &&& c[63].kind == Kind::Local(Local::Get(6))
+    &&& column_text(c[64].kind,bytes,crate::business_render::END@.take(1))
+    &&& c[65].kind == Kind::Call(13) && c[66].kind == Kind::Op(22)
+    &&& c[67].kind == Kind::Local(Local::Get(1))
+    &&& column_text(c[68].kind,bytes,RUST_EXTENSION@)
+    &&& c[69].kind == Kind::Local(Local::Get(6))
+    &&& c[70].kind == Kind::Call(writer) && writer < render && publish_code(fs,writer)
+    &&& c[71].kind == Kind::Op(22)
+}
+
 pub closed spec fn render_rust_operand_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
     let row = called_at(fs,render,56);
     let id = called_at(fs,row,52);
@@ -21691,6 +21706,24 @@ fn check_render_row_args(fs:&[Function],render:usize) -> bool {
         && matches!(c[58].kind,Kind::Local(Get(9))) && matches!(c[59].kind,Kind::Local(Push(11)))
         && matches!(c[60].kind,Kind::Op(0)) && matches!(c[61].kind,Kind::Local(Set(9)))
         && matches!(c[62].kind,Kind::End(Some(31)))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> render_publish_code(fs@,bytes@,render),
+))]
+fn check_render_publish(fs:&[Function],bytes:&[u8],render:usize) -> bool {
+    if render >= fs.len() { return false; }
+    let c = &fs[render].code;
+    if c.len() <= 71 { return false; }
+    let Kind::Call(writer) = c[70].kind else { return false; };
+    let end: &[u8] = crate::business_render::END;
+    matches!(c[63].kind,Kind::Local(Local::Get(6)))
+        && check_column_text(c[64].kind,bytes,end.split_at(1).0)
+        && matches!(c[65].kind,Kind::Call(13)) && matches!(c[66].kind,Kind::Op(22))
+        && matches!(c[67].kind,Kind::Local(Local::Get(1)))
+        && check_column_text(c[68].kind,bytes,RUST_EXTENSION)
+        && matches!(c[69].kind,Kind::Local(Local::Get(6)))
+        && writer < render && check_publish(fs,writer) && matches!(c[71].kind,Kind::Op(22))
 }
 
 // Both main and ordered call this render. Follow its actual call into
@@ -23126,6 +23159,7 @@ pub fn check_ordered_render(fs:&[Function],bytes:&[u8],main:usize,names:usize,
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> ordered_publication_code(fs@,bytes@,main,names,ordered,render),
         ok ==> render_rust_operand_code(fs@,bytes@,render),
+        ok ==> render_publish_code(fs@,bytes@,render),
 ))]
 pub fn check_ordered_publication(fs:&[Function],bytes:&[u8],main:usize,names:usize,
     ordered:usize,render:usize) -> bool {
@@ -23140,6 +23174,7 @@ pub fn check_ordered_publication(fs:&[Function],bytes:&[u8],main:usize,names:usi
         && matches!(d[270].kind,Kind::Call(k) if k < ordered && check_publish(fs,k))
         && matches!(d[271].kind,Kind::Op(22))
         && check_render_rust_operand(fs,bytes,render)
+        && check_render_publish(fs,bytes,render)
 }
 
 #[cfg(verus_keep_ghost)]
@@ -29256,6 +29291,222 @@ impl RustRowEnd {
         assert forall |j:int| 0 <= j < n && j != d implies #[trigger] z.words()[j] == h.words()[j] by {
             assert(z.words()[j] == y.words()[j]);
         }
+    }
+}
+
+/// The first call to publish in render. Keep the three slots observed at
+/// entry separate from the later host save and its success or failure.
+pub struct RenderPublish {
+    pub body: SumPart,
+    pub line: SumPart,
+    pub newline: SumPart,
+    pub writer: RowPoint,
+}
+
+impl RenderPublish {
+    pub closed spec fn steps(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,a:RowPoint) -> bool {
+        let x = self.body;
+        let v = x.at;
+        &&& x.steps(fs,render,63,64) && v[63] == a && v[64].moved(fs,bytes,v[65],x.ready[64])
+        &&& self.line.output_line_steps(fs,self.newline,v[65],v[66])
+        &&& x.steps(fs,render,66,68) && OrderedTransition::discard(v[66],fs,x.ready[66])
+        &&& v[68].moved(fs,bytes,v[69],x.ready[68]) && x.steps(fs,render,69,70)
+        &&& v[70].call(fs,self.writer)
+    }
+
+    // The final line allocates one literal cell and appends two bytes.
+    #[verifier::spinoff_prover]
+    proof fn render_publish_end(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,
+        render:usize,a:RowPoint)
+        requires render_publish_code(fs,bytes,render), ordered_index_code(fs,bytes,ordered),
+            ordered_transition_code(fs,bytes,ordered), self.steps(fs,bytes,render,a),
+            a.active.id == render, a.active.vm.frame.pc == 63, a.active.slots.len() == 12,
+            a.active.vm.stack.len() == a.active.vm.frame.base,
+            a.heaps.len() > 0, a.heaps.last().valid(), 0 < a.active.slots[6].value < a.heaps.last().words().len(),
+        ensures ({
+            let b = self.body.at[67];
+            let d = a.active.slots[6].value as int;
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            &&& init_frame(a,b,67,22) && b.active.slots == a.active.slots
+            &&& z.words().len() == h.words().len()+1 && h.grew(&z,3)
+            &&& z.words()[d]@ == h.words()[d]@+ascii_column(crate::business_render::END@)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==> #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        let x = self.body;
+        let v = x.at;
+        let s = a.active.vm.stack;
+        let k = s.len() as int;
+        let h = a.heaps.last();
+        let n = h.words().len() as int;
+        let d = a.active.slots[6].value as int;
+        let end = crate::business_render::END@;
+        x.execute(fs,render,63,Kind::Local(Local::Get(6)));
+        v[64].literal_bytes(fs,bytes,v[65],x.ready[64],end.take(1));
+        crate::buffer_rules::replay_limits();
+        let args = v[65].active.vm.stack;
+        assert(args[k] == a.active.slots[6] && args[k+1].value == n);
+        assert(ext_equal(args.take(k),s));
+        self.line.output_line(fs,bytes,ordered,self.newline,v[65],v[66]);
+        x.execute(fs,render,66,Kind::Op(22));
+        crate::audit_rules::drop_row();
+        assert(v[66].moved(fs,seq![],v[67],x.ready[66]));
+        assert(ext_equal(v[67].active.vm.stack,s));
+        let y = v[65].heaps.last();
+        let z = v[67].heaps.last();
+        assert(y.words()[d] == h.words()[d]);
+        crate::business_render::finish_row_lf();
+        assert(ext_equal(ascii_column(end.take(1)).push(10),ascii_column(end)));
+        assert(ext_equal(z.words()[d]@,h.words()[d]@+ascii_column(end)));
+        assert forall |j:int| 0 <= j < n && j != d implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(z.words()[j] == y.words()[j]);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_publish_call(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,a:RowPoint)
+        requires render_publish_code(fs,bytes,render), self.steps(fs,bytes,render,a),
+            ({
+                let b = self.body.at[67];
+                &&& b.active.id == render && b.active.vm.frame.pc == 67 && b.active.slots.len() == 12
+                &&& b.active.vm.stack.len() == b.active.vm.frame.base
+                &&& b.heaps.len() > 0 && b.heaps.last().valid()
+            }),
+        ensures ({
+            let b = self.body.at[67];
+            let w = self.writer;
+            let h = b.heaps.last();
+            let z = w.heaps.last();
+            let l = w.active.slots;
+            &&& fs[render as int].code@[70].kind == Kind::Call(w.active.id)
+            &&& publish_code(fs,w.active.id)
+            &&& w.active.vm.frame.pc == 0 && w.active.vm.frame.depth == b.active.vm.frame.depth+1
+            &&& w.active.vm.stack == b.active.vm.stack && w.active.vm.frame.base == b.active.vm.frame.base
+            &&& w.active.vm.fuel+6 == b.active.vm.fuel && w.heaps.len() > 0 && z.valid()
+            &&& l.len() == 4 && l[0] == b.active.slots[1] && l[1].value == h.words().len()
+            &&& l[2] == b.active.slots[6] && h.added(&z,ascii_column(RUST_EXTENSION@))
+        }),
+    {
+        let x = self.body;
+        let v = x.at;
+        let b = v[67];
+        let k = b.active.vm.stack.len() as int;
+        x.execute(fs,render,67,Kind::Local(Local::Get(1)));
+        v[68].literal_bytes(fs,bytes,v[69],x.ready[68],RUST_EXTENSION@);
+        x.execute(fs,render,69,Kind::Local(Local::Get(6)));
+        crate::buffer_rules::replay_limits();
+        let s = v[70].active.vm.stack;
+        assert(s[k] == b.active.slots[1] && s[k+1].value == b.heaps.last().words().len());
+        assert(s[k+2] == b.active.slots[6]);
+        assert(ext_equal(s.take(k),b.active.vm.stack));
+        assert(self.writer.active.id == called_at(fs,render,70));
+    }
+}
+
+impl RenderLoop {
+    // ENTRY is already in the caller's runtime at the first test.
+    #[verifier::spinoff_prover]
+    proof fn render_publish_text(nodes:Seq<crate::business_graph::RawNode>,
+        runtime:Seq<u8>,prior:Seq<u64>,rows:Seq<u64>,complete:Seq<u64>)
+        requires prior == ascii_column(runtime+crate::business_render::ENTRY@),
+            rows == prior+ascii_column(Self::text(nodes,nodes.len()).skip(crate::business_render::ENTRY@.len() as int)),
+            complete == rows+ascii_column(crate::business_render::END@),
+        ensures complete == ascii_column(runtime+crate::business_render::statement_body(
+            crate::business_render::canonical_statements(nodes),crate::business_verdict::names())),
+    {
+        let text = Self::text(nodes,nodes.len());
+        let n = crate::business_render::ENTRY@.len() as int;
+        Self::render_publish_entry(nodes,nodes.len());
+        assert(ext_equal(text,crate::business_render::ENTRY@+text.skip(n)));
+        assert(ext_equal(rows,ascii_column(runtime+text)));
+        assert(ext_equal(complete,ascii_column(runtime+text+crate::business_render::END@)));
+        assert(ext_equal(runtime+text+crate::business_render::END@,
+            runtime+(text+crate::business_render::END@)));
+    }
+
+    proof fn render_publish_entry(nodes:Seq<crate::business_graph::RawNode>,k:nat)
+        requires k <= nodes.len(),
+        ensures Self::text(nodes,k).len() >= crate::business_render::ENTRY@.len(),
+            Self::text(nodes,k).take(crate::business_render::ENTRY@.len() as int) == crate::business_render::ENTRY@,
+        decreases k,
+    {
+        let n = crate::business_render::ENTRY@.len() as int;
+        if k > 0 {
+            Self::render_publish_entry(nodes,(k-1) as nat);
+            assert(ext_equal(Self::text(nodes,k).take(n),Self::text(nodes,(k-1) as nat).take(n)));
+        } else {
+            assert(ext_equal(Self::text(nodes,0).take(n),crate::business_render::ENTRY@));
+        }
+    }
+
+    /// From the first row test through argument transfer to the .rs writer.
+    /// The prefix and initial runtime are inputs. No generated row, closing
+    /// line, number of visits, or writer argument is a premise.
+    #[verifier::spinoff_prover]
+    pub proof fn render_publish_rust(self,fs:Seq<Function>,bytes:Seq<u8>,ordered:usize,render:usize,
+        source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,
+        runtime:Seq<u8>,prefix:Seq<u8>,tail:RenderPublish)
+        requires render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
+            ordered_index_code(fs,bytes,ordered), ordered_transition_code(fs,bytes,ordered),
+            self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
+            render_row_state(self.at(0),render,31,source,nodes,obs,views,0),
+            ({
+                let a = self.at(0);
+                let h = a.heaps.last();
+                let d = a.active.slots[6].value as int;
+                let p = a.active.slots[1].value as int;
+                &&& 0 < p < h.words().len() && p != d
+                &&& h.words()[p]@ == ascii_column(prefix)
+                &&& h.words()[d]@ == ascii_column(runtime+crate::business_render::ENTRY@)
+            }),
+        ensures self.visits.len() == nodes.len(), ({
+            let a = self.at(0);
+            let h = a.heaps.last();
+            let d = a.active.slots[6].value as int;
+            let w = tail.writer;
+            let z = w.heaps.last();
+            let l = w.active.slots;
+            let body = crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            &&& fs[render as int].code@[70].kind == Kind::Call(w.active.id)
+            &&& publish_code(fs,w.active.id)
+            &&& w.active.vm.frame.pc == 0 && w.active.vm.stack == a.active.vm.stack
+            &&& w.active.vm.frame.base == a.active.vm.frame.base
+            &&& w.active.vm.frame.depth == a.active.vm.frame.depth+1
+            &&& w.active.vm.fuel+346int*nodes.len()+39 == a.active.vm.fuel
+            &&& w.heaps.len() > 0 && z.valid() && h.words().len() < z.words().len()
+            &&& l.len() == 4 && l[0] == a.active.slots[1] && l[2] == a.active.slots[6]
+            &&& 0 < l[0].value < h.words().len() && 0 < d < h.words().len()
+            &&& l[1].value+1 == z.words().len()
+            &&& z.words()[l[0].value as int]@ == ascii_column(prefix)
+            &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+            &&& z.words()[d]@ == ascii_column(runtime+body)
+            &&& forall |j:int| 0 <= j < h.words().len() && j != d ==>
+                #[trigger] z.words()[j] == h.words()[j]
+        }),
+    {
+        self.render_loop_finish(fs,bytes,ordered,render,source,nodes,obs,views);
+        let a = self.at(0);
+        let b = self.exit;
+        let c = tail.body.at[67];
+        let w = tail.writer;
+        let d = a.active.slots[6].value as int;
+        assert(b.active.slots[6] == b.active.slots.take(9)[6]);
+        assert(b.active.slots[1] == b.active.slots.take(9)[1]);
+        assert(b.active.slots[6] == a.active.slots[6] && b.active.slots[1] == a.active.slots[1]);
+        tail.render_publish_end(fs,bytes,ordered,render,b);
+        tail.render_publish_call(fs,bytes,render,b);
+        let h = a.heaps.last();
+        let z = w.heaps.last();
+        assert(z.words()[d] == c.heaps.last().words()[d]);
+        Self::render_publish_text(nodes,runtime,h.words()[d]@,b.heaps.last().words()[d]@,z.words()[d]@);
+        assert forall |j:int| 0 <= j < h.words().len() && j != d implies
+            #[trigger] z.words()[j] == h.words()[j] by {
+            assert(c.heaps.last().words()[j] == b.heaps.last().words()[j]);
+        }
+        assert(z.words()[a.active.slots[1].value as int] == h.words()[a.active.slots[1].value as int]);
     }
 }
 
