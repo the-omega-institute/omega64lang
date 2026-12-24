@@ -623,6 +623,10 @@ pub proof fn ordinary_package_fits(rows: nat, table: nat, runtime: nat)
         == 2 * table + runtime + 13 + 9238 * rows);
 }
 
+pub(crate) proof fn genesis_table_fits()
+    ensures GENESIS_BYTES <= 524288,
+{}
+
 /// Debit of the four files under the field and framing counts of render.o64.
 pub proof fn ordinary_artifact_debit(
     rows: Seq<Statement>, names: Seq<Seq<u8>>, goals: Seq<Goal>,

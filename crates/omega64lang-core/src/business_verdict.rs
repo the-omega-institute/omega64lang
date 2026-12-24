@@ -158,6 +158,7 @@ pub proof fn canonical_candidate(
     let rust = reference.take(split) + render::statement_body(rows, names());
     assert(candidate(source, expected, rust, reference, nodes, goals, views, split));
     bounds::ordinary_body_bound(rows, names());
+    bounds::genesis_table_fits();
     bounds::ordinary_artifact_debit(rows, names(), goals, bounds::GENESIS_BYTES as nat, split as nat);
 }
 

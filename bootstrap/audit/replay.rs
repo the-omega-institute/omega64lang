@@ -7740,6 +7740,111 @@ mod call_regressions {
         result
     }
 
+    fn check_name_table(vm: &Interpreter<'_>, table: u64, expected: &[&str]) {
+        let names = &vm.heap.buffers()[table as usize];
+        assert_eq!(names.len(), expected.len());
+        for (i, &handle) in names.iter().enumerate() {
+            assert_eq!(handle, table + 1 + i as u64);
+            assert_eq!(vm.bytes(handle).unwrap(), expected[i].as_bytes(), "name {i}, handle {handle}");
+        }
+    }
+
+    #[test]
+    fn ordinary_launch_tracks_the_nested_name_table_return() {
+        use omega64lang_core::business_input::NAMES;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let main = fs.len()-1;
+        let names = front_id(&fs, "fn op_names ");
+        let render = front_id(&fs, "fn render ");
+        let pause = |fuel, index: usize, id: usize, pc: usize| {
+            let (vm, stack, err) = ordinary_render(traced_interpreter(&fs, fuel), COMPILER, PAIR_SOURCE);
+            let why = if id == main && pc == 22 { "tick limit exceeded while entering function" }
+                      else { "tick limit exceeded" };
+            assert_eq!(err, format!("fn {id}, source byte {}: {why}", fs[id].code[pc].pos));
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            assert_eq!((vm.stats.ticks, vm.fuel, steps.len()), (fuel, 0, index+1));
+            let last = &steps[index];
+            assert_eq!((last.id, last.frame.pc), (id, pc));
+            assert!(last.after.is_none() && vm.files.is_empty());
+            eprintln!("ticks={fuel}, step={index}, fn={id}, PC={pc}, stack={stack:?}, buffers={}", vm.heap.buffers().len());
+            (vm, stack)
+        };
+        // The two host reads yield plain mode words. The two false comparisons
+        // carry numerical provenance and are consumed by different branches.
+        for (fuel, index, pc, origin) in [
+            (2, 1, 1, None), (7, 3, 3, Some((0, 4))),
+            (10, 5, 9, None), (15, 7, 11, Some((0, 12))),
+        ] {
+            let (_, stack) = pause(fuel, index, main, pc);
+            assert_eq!(stack, [Word { value: 0, origin }]);
+        }
+        let args = [literal(1), literal(6), literal(7), literal(41)];
+        for (fuel, index, id, pc, depth, buffers) in [
+            (18, 11, names, 0, 2, 7), (20, 12, names, 1, 3, 8),
+            (186, 112, names, 101, 2, 41), (187, 114, main, 21, 3, 41),
+            (188, 114, main, 21, 3, 42), (189, 115, main, 22, 4, 42),
+            (190, 115, main, 22, 3, 42), (191, 115, main, 22, 2, 42),
+            (192, 115, main, 22, 1, 42), (193, 116, render, 0, 0, 42),
+        ] {
+            let (vm, stack) = pause(fuel, index, id, pc);
+            assert_eq!(stack, args[..depth]);
+            assert_eq!(vm.heap.buffers().len(), buffers);
+            assert_eq!(vm.bytes(6).unwrap(), b"program");
+            if buffers >= 41 { check_name_table(&vm, 7, &NAMES); }
+            if buffers == 42 { assert!(vm.bytes(41).unwrap().is_empty()); }
+            if fuel == 189 {
+                // Main's visits 11 and 12 follow 103 nested instruction visits.
+                let steps = &vm.stats.selector.as_ref().unwrap().steps;
+                let call = &steps[10];
+                assert_eq!((call.id, call.frame.pc, call.ticks, call.stack_len), (main, 20, 18, 2));
+                let child = ReplayFrame { pc: 0, depth: 2, base: 2 };
+                assert_eq!(checked_selector_frame(&fs, steps, 11, names, child, 18), Ok((114, 187)));
+                let finish = &steps[113];
+                assert_eq!((finish.id, finish.frame.pc, finish.ticks, finish.stack_len), (names, 102, 187, 3));
+                let after = call.after.unwrap();
+                assert_eq!((after.end, after.next, after.ticks), (114, Some(21), 187));
+                assert_eq!(steps[114].frame, ReplayFrame { pc: 21, ..ROOT_FRAME });
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_launch_detects_equal_length_swapped_names() {
+        use omega64lang_core::business_input::NAMES;
+        let changed = COMPILER.replacen("t `meet` push t `plus` push", "t `plus` push t `meet` push", 1);
+        let mut swapped = NAMES;
+        swapped.swap(20, 21);
+        for (code, expected) in [(changed.as_str(), swapped), (COMPILER, NAMES)] {
+            let fs = source::parse(code.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            let (vm, stack, err) = ordinary_render(interpreter(&fs, 189), code, PAIR_SOURCE);
+            let main = fs.len()-1;
+            assert_eq!(err, format!("fn {main}, source byte {}: tick limit exceeded while entering function",
+                fs[main].code[22].pos));
+            assert_eq!((vm.stats.ticks, vm.fuel), (189, 0));
+            assert_eq!(stack, [literal(1), literal(6), literal(7), literal(41)]);
+            check_name_table(&vm, stack[2].value, &expected);
+            assert!(vm.files.is_empty());
+            // Follow the first lookup. The original index still sends plus
+            // to slot 21, which now holds meet in the swapped program.
+            let (vm, _, err) = ordinary_render(interpreter(&fs, TICK_LIMIT), code, PAIR_SOURCE);
+            let rows = &vm.heap.buffers()[vm.stats.parse_args[0].table as usize];
+            let verdict = crate::check_compiler_entry(code.as_bytes());
+            eprintln!("handles 28/29: {:?}, entry={verdict:?}, rows={}, {err}", &expected[20..22], rows.len());
+            if code == COMPILER {
+                verdict.unwrap();
+                assert!(bound_parse(PAIR_SOURCE, rows));
+                let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+                assert_eq!(vm.files["program.rs"], format!("{prefix}fn main(){{\n{PAIR_BODY}}}\n").as_bytes());
+                assert!(err.ends_with("unexpected self output name")); // later MM0 save
+            } else {
+                assert_eq!(verdict.unwrap_err(), "compiler source: invalid main or ordered render arguments");
+                assert!(err.ends_with("fail: unknown operation on line 1"));
+                assert!(rows.is_empty() && vm.files.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn ordinary_main_passes_render_arguments() {
         use omega64lang_core::front_guard::check_main_render;
@@ -7766,11 +7871,7 @@ mod call_regressions {
             let cells = table.map(|t| vm.heap.buffers()[t as usize].clone()).unwrap_or_default();
             if accepted {
                 assert_eq!(vm.stats.parse_start, Some((197, literal(1), literal(7))));
-                for (i,name) in omega64lang_core::business_input::NAMES.iter().enumerate() {
-                    let handle = vm.heap.buffers()[7][i];
-                    assert_eq!(handle as usize,8+i);
-                    assert_eq!(vm.bytes(handle).unwrap(),name.as_bytes());
-                }
+                check_name_table(&vm, 7, &omega64lang_core::business_input::NAMES);
             }
             (accepted,err,table,cells,vm.bytes(6).unwrap())
         };
@@ -8184,12 +8285,7 @@ mod call_regressions {
         let [rows] = args.as_slice() else { panic!("parse return stack {args:?}"); };
         let prior = vm.heap.buffers();
         assert!(bound_parse(src, &prior[rows.value as usize]));
-        assert_eq!(prior[names.value as usize].len(), NAMES.len());
-        for (j, name) in NAMES.iter().enumerate() {
-            let handle = prior[names.value as usize][j];
-            assert_eq!(handle, names.value+1+j as u64);
-            assert_eq!(vm.bytes(handle).unwrap(), name.as_bytes());
-        }
+        check_name_table(&vm, names.value, &NAMES);
         let mut slots = [Word::default(); 64];
         slots[..5].copy_from_slice(&[source, prefix, names, runtime, *rows]);
         (vm, slots)
@@ -8454,10 +8550,10 @@ mod call_regressions {
         }
     }
 
-    fn ordinary_render<'a>(fs: &'a [Function], code: &'a str, src: &[u8], fuel: usize)
+    fn ordinary_render<'a>(mut vm: Interpreter<'a>, code: &'a str, src: &[u8])
         -> (Interpreter<'a>, Vec<Word>, String)
     {
-        let mut vm = interpreter(fs, fuel);
+        let fs = vm.functions;
         vm.bytes = code.as_bytes();
         vm.stats.host_mode = Some(0);
         vm.stats.watch_parse = Some(fs.iter().position(|f| code[f.pos..].starts_with("fn parse ")).unwrap());
@@ -8473,7 +8569,7 @@ mod call_regressions {
 
     fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
         let fs = source::parse(code.as_bytes()).unwrap();
-        let (mut vm, _, err) = ordinary_render(&fs, code, src, TICK_LIMIT);
+        let (mut vm, _, err) = ordinary_render(interpreter(&fs, TICK_LIMIT), code, src);
         let publish = fs.iter().position(|f| code[f.pos..].starts_with("fn publish ")).unwrap();
         assert_eq!(err, format!("fn {publish}, source byte {}: unexpected self output name",
             fs[publish].code[10].pos));
@@ -8503,7 +8599,7 @@ mod call_regressions {
         omega64lang_core::procedure::check_program(&bad, &PRIMITIVES).unwrap();
         // The same arguments and next allocation can yield two different names.
         let before = |fs: &[Function], code: &str| {
-            let (vm, args, err) = ordinary_render(fs, code, PAIR_SOURCE, entry-3);
+            let (vm, args, err) = ordinary_render(interpreter(fs, entry-3), code, PAIR_SOURCE);
             assert_eq!(err, format!("fn {render}, source byte {}: tick limit exceeded while entering function",
                 fs[render].code[70].pos));
             let &[stem, ext, data] = args.as_slice() else { panic!("publish arguments {args:?}"); };
@@ -8522,7 +8618,7 @@ mod call_regressions {
             (4, 10, 0, true), (3, 11, 0, false), (8, 14, 0, false),
         ] {
             let (program, code) = if wrong { (&bad, reversed.as_str()) } else { (&fs, COMPILER) };
-            let (vm, stack, err) = ordinary_render(program, code, PAIR_SOURCE, save+extra);
+            let (vm, stack, err) = ordinary_render(interpreter(program, save+extra), code, PAIR_SOURCE);
             let why = if wrong { "unexpected self output name" } else { "tick limit exceeded" };
             assert_eq!(err, format!("fn {publish}, source byte {}: {why}", program[publish].code[pc].pos));
             let left = usize::from(wrong);
