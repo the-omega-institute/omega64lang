@@ -7864,14 +7864,7 @@ mod call_regressions {
 
     // Only source bytes and the actual VM buffer enter this check.
     fn bound_parse(src: &[u8], rows: &[u64]) -> bool {
-        use omega64lang_core::business_graph::{RawNode, Observation};
-        let mut nodes = Vec::new();
-        let mut obs = Vec::new();
-        for r in rows.chunks_exact(11) {
-            nodes.push(RawNode { op:r[0], refs:r[1], x:r[2], y:r[3], z:r[4] });
-            obs.push(Observation { op:r[0], x:r[5], y:r[6], z:r[7], out:r[8] });
-        }
-        omega64lang_core::business_input::bind_parsed_rows(src, rows, &nodes, &obs).is_some()
+        omega64lang_core::business_input::bind_parsed_rows(src, rows).is_some()
     }
 
     // Capture directly at dispatch, before any load in the write block.
@@ -11595,6 +11588,7 @@ mod call_regressions {
 
     #[test]
     fn ordered_transition_binds_labels_operands_and_writer() {
+        use omega64lang_core::{business_input::bind_parsed_rows, Layout::{Bool, Prime}};
         let original = "hit 1 0 1\nstep 1 0 1\nhit $1 0 1\n";
         let hit = "src `hit ` operand a d transition";
         let step = "src `step ` operand a d transition";
@@ -11628,7 +11622,7 @@ mod call_regressions {
             } else {
                 assert!(err.ends_with("column proofs require the MM0 column genesis"),"{err}");
                 let rows = &vm.heap.buffers()[vm.stats.parse_args[0].table as usize];
-                assert!(bound_parse(expected.as_bytes(),rows));
+                assert_eq!(bind_parsed_rows(expected.as_bytes(), rows).unwrap(), [Bool, Prime, Bool]);
                 assert_eq!(bound_parse(original.as_bytes(),rows),expected == original);
             }
             assert_eq!(crate::check_compiler_entry(bytes).is_ok(),text == COMPILER,"{h} / {s}");
@@ -11891,7 +11885,6 @@ mod call_regressions {
         assert_eq!(restored, rows);
         assert_eq!(wrong_reserve.len(),log.len());
         assert!(!check_parse_edits(&wrong_reserve, &expected));
-        assert!(bound_parse(src, &rows));
         for i in 0..rows.len() {
             let mut bad = rows.clone();
             bad[i] ^= 1;
@@ -11915,6 +11908,7 @@ mod call_regressions {
         let other = std::str::from_utf8(src).unwrap().replace("$1", "$0");
         assert!(bound_parse(other.as_bytes(), &changed));
         assert!(!bound_parse(other.as_bytes(), &rows));
+        assert!(bound_parse(src, &rows));
     }
 
     #[test]
