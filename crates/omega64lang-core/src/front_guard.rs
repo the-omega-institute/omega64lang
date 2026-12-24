@@ -5337,6 +5337,113 @@ pub proof fn record_stop(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
     }
 }
 
+pub open spec fn segment_step(s: &ReplaySegment, t: &ReplaySegment) -> bool {
+    if t.number() == s.number() {
+        &&& s.nodes().len() <= t.nodes().len()
+        &&& ext_equal(t.nodes().take(s.nodes().len() as int), s.nodes())
+        &&& ext_equal(t.goals().take(s.goals().len() as int), s.goals())
+    } else {
+        &&& t.number() == s.number() + 1
+        &&& crate::scalar_closure::established_for(s.nodes(), s.goals(), s.scalar_only())
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn expansion_segments(s: &ReplaySegment, t: &ReplaySegment, e: Expansion,
+    r: expansion::Receipt)
+    requires expansion::transition(s, t, e, r), r.is_ok(), r.unwrap().1.is_some(),
+    ensures segment_step(s, t),
+{
+    let (seal, output) = r.unwrap();
+    let word = output.unwrap();
+    let size = expansion::cost(e);
+    let start = choose |start: ReplaySegment|
+        #[trigger] expansion::ready(s, &start, size, Ok(seal))
+        && start.shaped() && expansion::emitted(&start, t, e, word);
+    assert(expansion::extends(&start, t, size as int));
+    if s.nodes().len() + size <= crate::audit_rules::K5_ROWS {
+        assert(start == *s);
+        assert(s.nodes().len() == s.goals().len());
+    } else {
+        assert(seal.is_some());
+        assert(s.sealed(&start, Ok(seal.unwrap())));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn record_edge_segments(fs: Seq<Function>, bytes: Seq<u8>, point: RowPoint,
+    next: RowPoint, s: &ReplaySegment, t: &ReplaySegment)
+    requires point.record_step(fs, bytes, next, s, t),
+    ensures segment_step(s, t),
+{
+    let k = point.active.kind(fs);
+    let a = point.active.vm;
+    let b = point.dispatch_input(fs, next);
+    match k {
+        Kind::Op(i) if i <= 11 => {
+            let out = choose |out: crate::procedure::NumericStatus|
+                #[trigger] crate::procedure::numeric_instruction(i, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok();
+            assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel));
+            let r = choose |r: expansion::Receipt| #[trigger] crate::procedure::numeric_completion(
+                i, s, t, a.stack, b.stack, a.fuel, b.fuel, r, out);
+            assert(r.is_ok() && r.unwrap().1.is_some());
+            expansion_segments(s, t, crate::procedure::operands(i, a.stack), r);
+        },
+        Kind::Op(25 | 26) => {
+            let out = choose |out: crate::procedure::RawStatus|
+                #[trigger] crate::procedure::raw_instruction(k, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, out) && out.0.is_ok();
+            assert(crate::procedure::can_invoke(k, PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel));
+            let r = choose |r| #[trigger] crate::procedure::raw_completion(
+                k, s, t, a.stack, b.stack, a.fuel, b.fuel, r, out);
+            assert(r.is_ok());
+            let n = a.stack.len() - 4;
+            let op = a.stack[n].value;
+            let x = a.stack[n+1];
+            let y = a.stack[n+2];
+            let z = a.stack[n+3];
+            if crate::business_graph::row_domain(op, x.value, y.value, z.value) {
+                assert(r.unwrap().1 is Recorded);
+                if s.nodes().len() != crate::audit_rules::K5_ROWS {
+                    assert(t.nodes() == s.nodes().push(t.nodes().last()));
+                    assert(t.goals() == s.goals().push(t.goals().last()));
+                    assert(ext_equal(t.nodes().take(s.nodes().len() as int), s.nodes()));
+                    assert(ext_equal(t.goals().take(s.goals().len() as int), s.goals()));
+                }
+            } else {
+                assert(*t == *s);
+                assert(ext_equal(t.nodes().take(s.nodes().len() as int), s.nodes()));
+                assert(ext_equal(t.goals().take(s.goals().len() as int), s.goals()));
+            }
+        },
+        Kind::If(_) => {
+            let e = Expansion::Condition(a.stack.last());
+            let r = choose |r: expansion::Receipt| #[trigger] expansion::transition(s, t, e, r)
+                && r.is_ok() && r.unwrap().1.is_some();
+            expansion_segments(s, t, e, r);
+        },
+        _ => {
+            assert(*t == *s);
+            assert(ext_equal(t.nodes().take(s.nodes().len() as int), s.nodes()));
+            assert(ext_equal(t.goals().take(s.goals().len() as int), s.goals()));
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+pub proof fn record_segments(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>)
+    requires record_run(fs, bytes, v, seg),
+    ensures forall |i:int| 0 <= i < seg.len()-1 ==>
+        #[trigger] segment_step(&seg[i], &seg[i+1]),
+{
+    assert forall |i:int| 0 <= i < seg.len()-1
+        implies #[trigger] segment_step(&seg[i], &seg[i+1]) by {
+        record_edge_segments(fs, bytes, v[i], v[i+1], &seg[i], &seg[i+1]);
+    }
+}
+
 // A return reinstates the caller's saved slice, so the invariant has to
 // cover suspended frames as well as the current one.
 pub open spec fn declared_slots(fs: Seq<Function>, a: RowFrame) -> bool {
@@ -5388,6 +5495,51 @@ proof fn prefix_slots(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: na
         },
         _ => {},
     }
+}
+
+/// Identify the checked snapshot containing the entire prefix at i. Only
+/// the last snapshot may be an empty segment without a seal.
+pub open spec fn checked_at(seg: Seq<ReplaySegment>, i: int, j: int) -> bool {
+    &&& 0 <= i <= j < seg.len()
+    &&& seg[i].number() == seg[j].number()
+    &&& seg[i].nodes().len() <= seg[j].nodes().len()
+    &&& ext_equal(seg[j].nodes().take(seg[i].nodes().len() as int), seg[i].nodes())
+    &&& ext_equal(seg[j].goals().take(seg[i].goals().len() as int), seg[i].goals())
+    &&& j == seg.len()-1 || seg[j+1].number() == seg[j].number() + 1
+    &&& (j == seg.len()-1 && seg[j].nodes().len() == 0)
+        || crate::scalar_closure::established_for(seg[j].nodes(), seg[j].goals(), seg[j].scalar_only())
+}
+
+pub open spec fn checked_snapshot(seg: Seq<ReplaySegment>, i: int) -> bool {
+    exists |j:int| #[trigger] checked_at(seg, i, j)
+}
+
+#[verifier::spinoff_prover]
+proof fn checked_suffix(seg: Seq<ReplaySegment>, i: int)
+    requires 0 <= i < seg.len(),
+        forall |k:int| 0 <= k < seg.len() ==> #[trigger] seg[k].shaped(),
+        forall |k:int| 0 <= k < seg.len()-1 ==> #[trigger] segment_step(&seg[k], &seg[k+1]),
+        seg.last().nodes().len() == 0 || crate::scalar_closure::established_for(
+            seg.last().nodes(), seg.last().goals(), seg.last().scalar_only()),
+    ensures checked_snapshot(seg, i),
+    decreases seg.len()-i,
+{
+    let s = seg[i];
+    if i < seg.len()-1 {
+        assert(segment_step(&seg[i], &seg[i+1]));
+        if seg[i+1].number() == s.number() {
+            checked_suffix(seg, i+1);
+            let j = choose |j:int| #[trigger] checked_at(seg, i+1, j);
+            assert(s.shaped() && seg[i+1].shaped());
+            assert(ext_equal(seg[j].nodes().take(s.nodes().len() as int), s.nodes()));
+            assert(ext_equal(seg[j].goals().take(s.goals().len() as int), s.goals()));
+            assert(checked_at(seg, i, j));
+            return;
+        }
+    }
+    assert(ext_equal(s.nodes().take(s.nodes().len() as int), s.nodes()));
+    assert(ext_equal(s.goals().take(s.goals().len() as int), s.goals()));
+    assert(checked_at(seg, i, i));
 }
 
 impl crate::procedure::ReplayStart {
@@ -5517,6 +5669,74 @@ impl crate::procedure::ReplayStart {
     {
         assert(vm_entry(fs, v));
         record_prefix(fs, bytes, v, seg);
+    }
+
+    /// The host supplies actual snapshots, the terminal dispatch and the
+    /// result of finish_replay. There is no extra tick for a root return.
+    #[verifier::spinoff_prover]
+    pub proof fn root_finish(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+        v: Seq<RowPoint>, seg: Seq<ReplaySegment>, after: ReplayState, t: &ReplaySegment,
+        out: Result<Option<crate::scalar_closure::Seal>, crate::procedure::FinishFault>)
+        requires self.initial(fs, bytes, budget), self.starts(fs, v, seg),
+            record_edges(fs, bytes, v, seg), v.last().callers.len() == 0,
+            ({
+                let p = v.last().active;
+                p.id < fs.len() && p.vm.frame.pc < fs[p.id as int].code@.len()
+                    ==> step_result::<()>(fs, p.id as int, p.vm, after, Ok(ReplayProgress::Returned))
+            }),
+            crate::procedure::completed(after.stack, &seg.last(), t, out),
+        ensures ({
+            let p = v.last().active;
+            let s = seg.last();
+            &&& p.id == self.id && matches!(p.kind(fs), Kind::Return | Kind::Finish)
+            &&& after == p.vm && after.frame.depth == 1 && after.frame.base == 0
+            &&& after.stack.len() == 1
+            &&& 3 + vm_spent(fs, v, (v.len()-1) as nat) + after.fuel == budget
+            &&& seg[0].number() == 0 && seg[0].nodes().len() == 0
+            &&& forall |i:int| 0 <= i < seg.len()-1 ==> #[trigger] segment_step(&seg[i], &seg[i+1])
+            &&& out.is_err() ==> *t == s
+            &&& after.stack[0].value != 0 ==> out == Err(
+                crate::procedure::FinishFault::Nonzero(after.stack[0].value))
+            &&& out.is_ok() <==> after.stack[0].value == 0 && (s.nodes().len() == 0
+                || (s.number() < usize::MAX && crate::scalar_closure::established_for(
+                    s.nodes(), s.goals(), s.scalar_only())))
+            &&& out.is_ok() ==> t.nodes().len() == 0 && t.goals().len() == 0
+            &&& out.is_ok() ==> forall |i:int| 0 <= i < seg.len() ==> #[trigger] checked_snapshot(seg, i)
+        }),
+    {
+        self.root_prefix(fs, bytes, budget, v, seg);
+        record_segments(fs, bytes, v, seg);
+        let n = (v.len()-1) as nat;
+        vm_project(fs, bytes, v, n);
+        let r = vm_trace(fs, v, n);
+        assert(ext_equal(r.points, v));
+        r.nested_progress(fs, bytes, n);
+        let p = v.last().active;
+        assert(p.linked(fs, v.last().callers, v[0].active));
+        assert(step_result::<()>(fs, p.id as int, p.vm, after, Ok(ReplayProgress::Returned)));
+        assert(matches!(p.kind(fs), Kind::Return | Kind::Finish));
+        dispatch_step::<()>(fs, PRIMITIVES@, p.id as int, p.vm, p.vm, after,
+            Ok(ReplayProgress::Returned));
+        assert forall |k:int| 0 <= k < seg.len() implies #[trigger] seg[k].shaped() by {}
+        let s = seg.last();
+        assert(s.shaped());
+        assert(after.stack.len() == 1 && after == p.vm);
+        assert(out.is_ok() <==> after.stack[0].value == 0 && (s.nodes().len() == 0
+            || (s.number() < usize::MAX && crate::scalar_closure::established_for(
+                s.nodes(), s.goals(), s.scalar_only())))) by {
+            if let Err(crate::procedure::FinishFault::Seal(e)) = out {
+                match e {
+                    crate::scalar_closure::SealFault::Ordinal => {},
+                    crate::scalar_closure::SealFault::Rejected(_, _) => {},
+                }
+            }
+        }
+        assert(out.is_err() ==> *t == s);
+        if out.is_ok() {
+            assert forall |i:int| 0 <= i < seg.len() implies #[trigger] checked_snapshot(seg, i) by {
+                checked_suffix(seg, i);
+            }
+        }
     }
 
     pub proof fn root_stop(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,

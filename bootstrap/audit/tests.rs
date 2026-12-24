@@ -395,6 +395,78 @@ fn k5_rejects_a_false_result_and_bad_reference() {
 }
 
 #[test]
+fn finish_main_checks_the_stack_before_sealing() {
+    use super::k5::Trace;
+
+    let zero = literal(0);
+    let seven = literal(7);
+    for (stack, expected) in [
+        (&[][..], "invalid main return stack"),
+        (&[zero, seven][..], "invalid main return stack"),
+        (&[seven][..], "main returned 7, expected 0"),
+        (&[zero][..], "scalar segment 1: Rule(0)"),
+    ] {
+        let mut trace = Trace::new();
+        trace.row(22, [literal(1), literal(2), zero], 4);
+        assert_eq!(trace.finish_main(stack).unwrap_err(), expected, "{stack:?}");
+    }
+}
+
+#[test]
+fn finish_main_accounts_for_empty_and_full_segments() {
+    use super::k5::Trace;
+    use omega64lang_core::audit_rules::K5_ROWS;
+
+    let zero = literal(0);
+    let stats = Trace::new().finish_main(&[zero]).unwrap();
+    assert_eq!((stats.rows, stats.segments, stats.peak_rows), (0, 0, 0));
+    assert_eq!((stats.edges, stats.raw_invalid), (0, 0));
+    assert_eq!((stats.scalar_rows, stats.scalar_segments), (0, 0));
+    assert!(stats.elapsed.is_zero());
+
+    let mut trace = Trace::new();
+    let mut last = trace.numeric(0, zero, zero).unwrap();
+    for _ in 1..K5_ROWS {
+        last = trace.numeric(0, last, zero).unwrap();
+    }
+    assert_eq!(last.origin, Some((0, K5_ROWS as u64 - 1)));
+    let stats = trace.finish_main(&[last]).unwrap();
+    assert_eq!((stats.rows, stats.segments, stats.peak_rows), (K5_ROWS as u64, 1, K5_ROWS));
+    assert_eq!((stats.edges, stats.raw_invalid), (K5_ROWS as u64 - 1, 0));
+    assert_eq!((stats.scalar_rows, stats.scalar_segments), (K5_ROWS as u64, 1));
+}
+
+#[test]
+fn finish_main_preserves_rollover_stats_and_checks_the_last_segment() {
+    use super::k5::Trace;
+    use omega64lang_core::audit_rules::K5_ROWS;
+
+    let zero = literal(0);
+    // A three-row condition seals the preceding 4094 rows before it writes.
+    let previous_rows = K5_ROWS - 2;
+    for bad_last in [false, true] {
+        let mut trace = Trace::new();
+        for _ in 0..previous_rows {
+            trace.numeric(0, zero, zero).unwrap();
+        }
+        trace.condition(literal(1)).unwrap();
+        assert_eq!(raw(&mut trace, false, 0, zero, zero, zero), zero);
+        let last = trace.row(22, [zero; 3], u64::from(bad_last));
+        assert_eq!(last.origin, Some((1, 3)));
+        if bad_last {
+            trace.row(22, [zero; 3], 2);
+            assert_eq!(trace.finish_main(&[zero]).unwrap_err(), "scalar segment 2: Rule(3)");
+        } else {
+            let stats = trace.finish_main(&[last]).unwrap();
+            let rows = previous_rows as u64 + 4;
+            assert_eq!((stats.rows, stats.segments, stats.peak_rows), (rows, 2, previous_rows));
+            assert_eq!((stats.edges, stats.raw_invalid), (2, 1));
+            assert_eq!((stats.scalar_rows, stats.scalar_segments), (rows, 2));
+        }
+    }
+}
+
+#[test]
 fn replay_value_distinguishes_invalid_calls_and_preserves_reserved_slots() {
     use omega64lang_core::business_graph::replay_value;
 

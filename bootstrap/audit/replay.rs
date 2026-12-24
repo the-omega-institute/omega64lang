@@ -9,7 +9,7 @@ use omega64lang_core::buffer_rules::{HeapFault, ReplayHeap};
 use omega64lang_core::buffer_rules::empty_replay_heap;
 use omega64lang_core::charge;
 use omega64lang_core::control::{
-    literal, return_word, Fault, LocalFault, ReplayFrame,
+    literal, Fault, LocalFault, ReplayFrame,
     ReplayProgress,
 };
 use omega64lang_core::procedure::{buffer_step, data_step, dispatch, enter_function, BufferFault, DataFault};
@@ -154,7 +154,7 @@ struct Interpreter<'a> {
     stats: Stats,
 }
 
-// verus-boundary 1eae683cc9d40337caf19e6e46dfc1f3bb5c321dbf0208a5dffa14e84022ef6a 翻译启动错误，将已验证的初始堆、段、燃料与主帧交给宿主。主函数须返回零且末段核验成功才能交出内存产物与统计。
+// verus-boundary 44f605a0d3c0b55d7a5d74de6e9a80fc18a92087722ecc1bec2290e8ee241dd3 翻译启动错误，将已验证的初始堆、段、燃料与主帧交给宿主。主函数须返回零且末段核验成功才能交出内存产物与统计。
 pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
     use omega64lang_core::procedure::{begin_replay, StartFault};
     let mut root = begin_replay(functions, bytes, fuel).map_err(|e| match e {
@@ -172,10 +172,7 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
         stats: Stats { ticks: fuel - root.fuel, ..Stats::default() },
     };
     machine.function(root.id, &mut root.slots, root.frame, &mut root.stack)?;
-    let result = return_word(&root.stack, 0).ok_or("invalid main return stack")?;
-    if result.value != 0 {
-        return Err(format!("main returned {}, expected 0", result.value));
-    }
+    let k5 = machine.trace.finish_main(&root.stack)?;
     let (_, peak, charged) = machine.heap.counters();
     machine.stats.peak_cells = peak;
     machine.stats.charged_cells = charged;
@@ -183,7 +180,7 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     Ok(Run {
         files: machine.files,
         stats: machine.stats,
-        k5: machine.trace.finish()?,
+        k5,
     })
 }
 
@@ -10915,6 +10912,37 @@ mod call_regressions {
         // The public entry uses three startup ticks and requires a zero word.
         assert_eq!(replay(&functions, src, 3).err().unwrap(), "fn 0, source byte 12: tick limit exceeded");
         assert_eq!(replay(&functions, src, 4).err().unwrap(), "main returned 7, expected 0");
+    }
+
+    #[test]
+    fn root_finish_is_unreachable_after_a_child_store_or_save_error() {
+        for (src, budget, message, id, frame, expected) in [
+            (b"fn child x | y : x >y y ; fn main | : 99 42 child drop drop 0 ;".as_slice(),
+                7, "fn 0, source byte 19: tick limit exceeded", 1,
+                ReplayFrame { pc: 1, depth: 2, base: 1 }, &[literal(99), literal(42)][..]),
+            (b"fn main | : 0 2 save 0 ;".as_slice(),
+                8, "fn 0, source byte 16: invalid buffer handle 0", 0,
+                ReplayFrame { pc: 2, depth: 1, base: 0 }, &[][..]),
+        ] {
+            let fs = source::parse(src).unwrap();
+            assert_eq!(replay(&fs, src, budget).err().unwrap(), message);
+            let mut root = omega64lang_core::procedure::begin_replay(&fs, src, budget).unwrap();
+            let mut vm = traced_interpreter(&fs, root.fuel);
+            vm.bytes = src;
+            vm.heap = root.heap;
+            vm.trace = Trace::from_segment(root.segment);
+            assert_eq!(root.id, id);
+            let failure = vm.function(id, &mut root.slots, root.frame, &mut root.stack).unwrap_err();
+            assert_eq!(failure, message);
+            assert_eq!(root.stack, expected);
+            assert_eq!((vm.stats.ticks, vm.fuel), (budget - 3, 0));
+            assert!(vm.files.is_empty());
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            let last = steps.last().unwrap();
+            assert_eq!((last.id, last.frame), (0, frame));
+            assert!(last.after.is_none());
+            if id == 1 { assert!(steps[2].after.is_none()); }
+        }
     }
 
     #[test]

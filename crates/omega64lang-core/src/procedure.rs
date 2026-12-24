@@ -511,6 +511,52 @@ pub fn begin_replay(fs: &[Function], bytes: &[u8], budget: usize) -> Result<Repl
     })
 }
 
+#[derive(Debug)]
+pub enum FinishFault {
+    Stack,
+    Nonzero(u64),
+    Seal(SealFault),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn completed(stack: Seq<ReplayWord>, s: &ReplaySegment, t: &ReplaySegment,
+    out: Result<Option<Seal>, FinishFault>) -> bool {
+    if stack.len() != 1 {
+        *t == *s && out == Err(FinishFault::Stack)
+    } else if stack[0].value != 0 {
+        *t == *s && out == Err(FinishFault::Nonzero(stack[0].value))
+    } else if s.nodes().len() == 0 {
+        *t == *s && out == Ok(None)
+    } else {
+        match out {
+            Ok(Some(receipt)) => s.sealed(t, Ok(receipt)),
+            Err(FinishFault::Seal(e)) => s.sealed(t, Err(e)),
+            _ => false,
+        }
+    }
+}
+}
+
+/// Preserve the main return diagnostic before attempting the last seal.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(segment).shaped(),
+    ensures final(segment).shaped(), completed(stack@, old(segment), final(segment), out),
+))]
+pub fn finish_replay(stack: &[ReplayWord], segment: &mut ReplaySegment)
+    -> Result<Option<Seal>, FinishFault>
+{
+    let Some(word) = crate::control::return_word(stack, 0) else {
+        return Err(FinishFault::Stack);
+    };
+    if word.value != 0 { return Err(FinishFault::Nonzero(word.value)); }
+    if segment.rows() == 0 { return Ok(None); }
+    match segment.seal() {
+        Ok(s) => Ok(Some(s)),
+        Err(e) => Err(FinishFault::Seal(e)),
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 pub open spec fn decoded(kind: Kind) -> ReplayControl {
