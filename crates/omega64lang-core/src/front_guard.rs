@@ -1,6 +1,7 @@
 //! Bind the decoded operand-resolution path in parse_row to the graph
 //! specification and check its read-only scalar helpers symbolically.
 use crate::audit_rules::word_binary;
+use crate::business_bounds::GENESIS_BYTES;
 use crate::control::{Local, ReplayWord};
 use crate::procedure::{Function, Kind, VALUE_LIMIT};
 use alloc::vec::Vec;
@@ -24292,6 +24293,7 @@ fn check_ordered_index(fs:&[Function],bytes:&[u8],id:usize) -> bool {
 const PART_PREFIX: &[u8;4] = b"part";
 const PART_EXTENSION: &[u8;4] = b".o64";
 pub const RUST_EXTENSION: &[u8;3] = b".rs";
+pub const BAD_GENESIS: &[u8;44] = b"column proofs require the MM0 column genesis";
 const HIT_PREFIX: &[u8;4] = &[b'h',b'i',b't',b' '];
 const STEP_PREFIX: &[u8;5] = &[b's',b't',b'e',b'p',b' '];
 
@@ -24612,6 +24614,18 @@ pub closed spec fn render_row_args_code(fs:Seq<Function>,render:usize) -> bool {
     &&& c[62].kind == Kind::End(Some(31))
 }
 
+// This branch tests the size of the already loaded column specification.
+// An equal size does not identify the bytes accepted by a receiver.
+pub closed spec fn render_genesis_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize) -> bool {
+    let c = fs[render as int].code@;
+    &&& render < fs.len() && c.len() > 13
+    &&& c[4].kind == Kind::Local(Local::Push(2)) && c[5].kind == Kind::Op(13)
+    &&& c[6].kind == Kind::Local(Local::Push(GENESIS_BYTES)) && c[7].kind == Kind::Op(10)
+    &&& c[8].kind == Kind::Call(0) && c[9].kind == Kind::If(13)
+    &&& column_text(c[10].kind,bytes,BAD_GENESIS@)
+    &&& c[11].kind == Kind::Op(23) && c[12].kind == Kind::End(None)
+}
+
 pub closed spec fn render_runtime_code(fs:Seq<Function>,bytes:Seq<u8>,render:usize,machine:usize) -> bool {
     let c = fs[render as int].code@;
     &&& machine < render < fs.len() && c.len() > 26
@@ -24773,6 +24787,7 @@ fn check_render_publish(fs:&[Function],bytes:&[u8],render:usize) -> bool {
 // publication check already binds not, output_line and its newline.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> render_runtime_code(fs@,bytes@,render,machine),
+        ok ==> render_genesis_code(fs@,bytes@,render),
 ))]
 pub fn check_render_runtime(fs:&[Function],bytes:&[u8],render:usize,machine:usize) -> bool {
     use Local::{Get,Push};
@@ -24780,6 +24795,11 @@ pub fn check_render_runtime(fs:&[Function],bytes:&[u8],render:usize,machine:usiz
     let c = &fs[render].code;
     let entry: &[u8] = crate::business_render::ENTRY;
     c.len() > 26 && fs[machine].args == 2 && fs[machine].slots >= 2
+        && matches!(c[4].kind,Kind::Local(Push(2))) && matches!(c[5].kind,Kind::Op(13))
+        && matches!(c[6].kind,Kind::Local(Push(GENESIS_BYTES))) && matches!(c[7].kind,Kind::Op(10))
+        && matches!(c[8].kind,Kind::Call(0)) && matches!(c[9].kind,Kind::If(13))
+        && check_column_text(c[10].kind,bytes,BAD_GENESIS)
+        && matches!(c[11].kind,Kind::Op(23)) && matches!(c[12].kind,Kind::End(None))
         && matches!(c[13].kind,Kind::Local(Get(3))) && matches!(c[14].kind,Kind::Op(13))
         && matches!(c[15].kind,Kind::Call(0)) && matches!(c[16].kind,Kind::If(26))
         && matches!(c[17].kind,Kind::Local(Get(3))) && matches!(c[18].kind,Kind::Local(Push(1)))
@@ -33140,6 +33160,377 @@ impl RenderLoop {
     {
         init.render_runtime_prepare(fs,bytes,ordered,render,machine,source,nodes,obs,views,runtime,prefix);
         self.render_copy_publish(fs,bytes,ordered,render,source,nodes,obs,views,runtime,prefix,copy,tail);
+    }
+}
+
+/// The parse trace ends at its exit branch. Keep the final load, return
+/// and guard in the same execution, with no assumed destination PC.
+pub struct RenderParse {
+    pub scan: ParseLines,
+    pub writes: RowTrace,
+    pub visits: Seq<ParseVisits>,
+    pub returned: RowPoint,
+    pub body: SumPart,
+    pub neg: NegCall,
+}
+
+impl RenderParse {
+    pub closed spec fn guard(self,fs:Seq<Function>,render:usize,to:RowPoint) -> bool {
+        let x = self.body;
+        let v = x.at;
+        &&& v.len() > 9 && x.steps(fs,render,4,8)
+        &&& self.neg.caller == v[8] && self.neg.next == v[9] && self.neg.steps(fs,0)
+        &&& string_dispatch(fs,render,v[9],to)
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_guard(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,to:RowPoint)
+        requires render_genesis_code(fs,bytes,render), neg_code(fs,0), self.guard(fs,render,to), ({
+            let a = self.body.at[4];
+            &&& a.active.vm.frame.pc == 4 && a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+        }),
+        ensures ({
+            let a = self.body.at[4];
+            let h = a.heaps.last();
+            let n = h.words()[2]@.len();
+            &&& 2 < h.words().len() && n <= u64::MAX
+            &&& init_frame(a,to,if n == GENESIS_BYTES {13int} else {10int},17)
+            &&& to.active.id == render && to.active.slots == a.active.slots && to.heaps.last() == h
+        }),
+    {
+        let x = self.body;
+        let v = x.at;
+        let s = v[4].active.vm.stack;
+        let n = v[4].heaps.last().words()[2]@.len();
+        x.execute(fs,render,4,Kind::Local(Local::Push(2)));
+        x.execute(fs,render,5,Kind::Op(13));
+        v[5].rule_guard_length(fs,v[6],x.ready[5]);
+        assert(ext_equal(v[5].active.vm.stack.drop_last(),s));
+        assert(v[6].active.vm.stack == s.push(arg(n as u64)));
+        x.execute(fs,render,6,Kind::Local(Local::Push(GENESIS_BYTES)));
+        x.execute(fs,render,7,Kind::Op(10));
+        assert(ext_equal(v[7].active.vm.stack.drop_last().drop_last(),s));
+        assert(v[8].active.vm.stack.last().value == (n == GENESIS_BYTES) as u64);
+        self.neg.advance(fs,0);
+        assert(ext_equal(v[8].active.vm.stack.take(s.len() as int),s));
+        assert(ext_equal(v[9].active.vm.stack.drop_last(),s));
+        assert(v[9].active.vm.stack.last().value == (n != GENESIS_BYTES) as u64);
+    }
+
+    // The diagnostic allocation itself must succeed before fail can
+    // charge its two ticks. It still stops when the budget runs short.
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_reject(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,to:RowPoint,
+        stop:RowPoint,r:ReplayState,stack:Seq<ReplayWord>,left:usize,
+        fault:crate::procedure::DataFault<ReplayWord>)
+        requires render_genesis_code(fs,bytes,render), neg_code(fs,0), self.guard(fs,render,to), ({
+            let a = self.body.at[4];
+            &&& a.active.vm.frame.pc == 4 && a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && a.heaps.last().valid()
+            &&& a.heaps.last().words()[2]@.len() != GENESIS_BYTES
+        }), to.moved(fs,bytes,stop,r), ({
+            let b = stop.active.vm;
+            crate::procedure::fail_transition(b.frame.base,b.stack,b.fuel,stack,left,fault)
+        }),
+        ensures forall |next:RowPoint| !(#[trigger] stop.vm_step(fs,bytes,next)), ({
+            let a = self.body.at[4];
+            let h = a.heaps.last();
+            let b = stop.active.vm;
+            let msg = ReplayWord { value: h.words().len() as u64, origin: None };
+            &&& to.active.vm.frame.pc == 10 && b.frame.pc == 11 && stop.active.kind(fs) == Kind::Op(23)
+            &&& h.added(&stop.heaps.last(),ascii_column(BAD_GENESIS@))
+            &&& b.fuel+18 == a.active.vm.fuel && b.stack == a.active.vm.stack.push(msg)
+            &&& if b.fuel < 2 {
+                left == 0 && stack == b.stack && fault == crate::procedure::DataFault::Take(crate::control::Fault::Fuel)
+            } else {
+                left+20 == a.active.vm.fuel && stack == a.active.vm.stack && fault == crate::procedure::DataFault::Host(msg)
+            }
+        }),
+    {
+        self.render_parse_guard(fs,bytes,render,to);
+        to.literal_bytes(fs,bytes,stop,r,BAD_GENESIS@);
+        let b = stop.active.vm;
+        assert(ext_equal(b.stack.take(b.stack.len() as int),b.stack));
+        assert(ext_equal(b.stack.drop_last(),self.body.at[4].active.vm.stack));
+    }
+}
+
+impl RenderParse {
+    // These are observations of one parser run, not an equality between
+    // a final heap and the expected rows. The old region ends at the
+    // actual allocation. No restriction is placed on later allocations.
+    #[verifier::opaque]
+    pub closed spec fn parsing(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,t:u64,
+        row:usize,source:Seq<u8>,cells:Seq<u64>) -> bool {
+        let w = self.writes;
+        &&& self.scan.caller.active.id == render
+        &&& w.parse_line_input(fs,bytes,t,row,source,self.visits,self.scan)
+        &&& w.parse_write_shape(fs,t,row,self.visits,cells)
+        &&& w.parse_write_inside(fs,0,w.ready.len() as int,self.scan.entry.callers.len())
+        &&& w.kept_path(fs,bytes,0,t as nat)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_parse_table(self,fs:Seq<Function>,bytes:Seq<u8>,render:usize,t:u64,row:usize,
+        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
+        requires self.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+        ensures ({
+            let w = self.writes;
+            let e = self.scan.entry;
+            let h = e.heaps.last();
+            let a = w.points.last();
+            let z = a.heaps.last();
+            &&& w.parse_steps(fs,bytes,t) && t == h.words().len()
+            &&& 0 < nodes.len() == self.visits.len()
+            &&& a.active.vm.frame.pc == 50 && a.active.slots[2] == arg(t)
+            &&& a.callers == self.scan.caller.callers.push(self.scan.caller.active)
+            &&& a.heaps.len() > 0 && z.valid() && retains(&h,&z,0,t as nat)
+            &&& 0 < t < z.words().len() && z.words()[t as int]@ == cells
+        }),
+    {
+        reveal(RenderParse::parsing);
+        let w = self.writes;
+        let v = self.visits;
+        let e = self.scan.entry;
+        let h = e.heaps.last();
+        let a = w.points.last();
+        let n = w.ready.len() as int;
+        let z = a.heaps.last();
+        w.parse_line_run(fs,bytes,t,row,v,cells,source,nodes,obs,views,self.scan);
+        crate::business_input::bound_lines(source,cells,nodes,obs,views);
+        w.parse_write_schedule(fs,bytes,t,row,v,cells,source,nodes,obs,views,0);
+        w.written_rows(fs,bytes,t,cells);
+        assert(a.active.vm.frame.pc == 50);
+        let r = choose |r:ReplayState| #[trigger] e.moved(fs,bytes,w.points[0],r);
+        e.allocate_word(fs,bytes,w.points[0],r);
+        w.ordinary(fs,bytes,t,0);
+        assert(w.points[1].active.slots[2] == arg(t));
+        let d = e.callers.len();
+        assert(w.parse_write_inside(fs,1,n,d));
+        w.parse_write_live(fs,bytes,t,1,n,2,8,2);
+        w.saved_slot(fs,bytes,t,1,n,d,2,n);
+        assert(w.owner(n,d) == a.active);
+        w.table_prefix(fs,bytes,0,t as nat,w.ready.len());
+        assert forall |i:int| 0 <= i < t implies #[trigger] z.words()[i] == h.words()[i] by {
+            assert(z.words()[i] == w.points[0].heaps.last().words()[i]);
+        }
+    }
+}
+
+impl RenderParse {
+    // Actual fuel spent from parse entry up to its final Get (exclusive).
+    pub closed spec fn parse_cost(self) -> int {
+        self.scan.entry.active.vm.fuel - self.writes.points.last().active.vm.fuel
+    }
+
+    pub closed spec fn returning(self,fs:Seq<Function>,parse:usize,render:usize) -> bool {
+        &&& string_local(fs,parse,self.writes.points.last(),self.returned)
+        &&& self.returned.resume(fs,self.body.at[3]) && self.body.steps(fs,render,3,4)
+    }
+
+    /// Recover the saved operand prefix even when the request came
+    /// from a nested caller. No assumption about its length or contents.
+    #[verifier::spinoff_prover]
+    proof fn render_parse_return(self,fs:Seq<Function>,bytes:Seq<u8>,parse:usize,render:usize,
+        parent:usize,pc:int,t:u64,row:usize,source:Seq<u8>,cells:Seq<u64>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,m:Seq<RenderMask>)
+        requires valid_program(fs,PRIMITIVES@), render_masks(fs,m,render),
+            render_rows(fs,parse,render,parent,pc), self.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views), self.returning(fs,parse,render),
+        ensures self.scan.request.call(fs,self.scan.render), self.scan.render_input(fs,render,parse,source), ({
+            let entry = self.scan.render;
+            let a = self.writes.points.last();
+            let b = self.body.at[4];
+            let h = self.scan.request.heaps.last();
+            let z = b.heaps.last();
+            &&& 0 < nodes.len() == self.visits.len() && h.words().len() == t
+            &&& a.active.vm.frame.pc == 50 && a.active.vm.fuel <= self.scan.entry.active.vm.fuel
+            &&& init_frame(entry,b,4,6+self.parse_cost())
+            &&& b.active.slots == entry.active.slots.update(4,arg(t))
+            &&& entry.active.vm.stack.len() == entry.active.vm.frame.base
+            &&& entry.active.slots[9] == arg(0)
+            &&& 0 < t < z.words().len() && z.words()[t as int]@ == cells && retains(&h,&z,0,t as nat)
+        }),
+    {
+        reveal(RenderParse::parsing);
+        let w = self.writes;
+        let scan = self.scan;
+        let e = scan.entry;
+        let p = scan.caller;
+        let a = w.points.last();
+        let start = scan.render;
+        let old = start.active.vm.stack;
+        let k = old.len() as int;
+        let v = self.body.at;
+        self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        w.parse_render(fs,bytes,t,row,source,self.visits,scan,parse,render,parent,pc);
+        let mid = choose |mid:RowPoint| #[trigger] string_local(fs,render,start,mid)
+            && string_local(fs,render,mid,p);
+        assert(p.active.vm.frame.pc == 2 && p.active.vm.frame.base == k);
+        assert(start.active.slots[9] == arg(0));
+        let cut = if t > 5 {6nat} else {t as nat};
+        let s = RenderScope { fs, masks:m, root:render, lo:6, hi:cut, depth:p.callers.len() };
+        assert(crate::procedure::valid_function(fs,PRIMITIVES@,render as int));
+        assert(crate::procedure::valid_row(fs,PRIMITIVES@,render as int,0));
+        assert(crate::procedure::valid_row(fs,PRIMITIVES@,render as int,1));
+        assert(fs[render as int].code@[2].depth == 2);
+        assert(s.live(p));
+        s.helper_call(p,e);
+        let r = choose |r:ReplayState| #[trigger] e.moved(fs,bytes,w.points[0],r);
+        e.allocate_word(fs,bytes,w.points[0],r);
+        s.helper_move(e,w.points[0],bytes,r);
+        w.render_runtime_frame(s,bytes,t,w.ready.len());
+        assert(a.callers.last() == p.active && a.callers.drop_last() == p.callers);
+        assert(s.saved(a.active,a.callers));
+        assert(a.active.vm.frame.base == k);
+        assert(self.returned.callers == a.callers);
+        assert(self.returned.active.vm.frame.pc == 51);
+        assert(a.active.vm.stack.len() == k);
+        assert(ext_equal(p.active.vm.stack.take(k),old));
+        assert(ext_equal(a.active.vm.stack.take(k),a.active.vm.stack));
+        assert(a.active.vm.stack == old);
+        assert(v[3].active.vm.stack == old.push(arg(t)));
+        self.body.execute(fs,render,3,Kind::Local(Local::Set(4)));
+        assert(ext_equal(v[4].active.vm.stack,old));
+    }
+}
+
+impl RenderParse {
+    /// Bind the actual row word and the length test to the request.
+    /// In particular, no slot, row table or length is assumed at PC13.
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_branch(self,fs:Seq<Function>,bytes:Seq<u8>,parse:usize,render:usize,
+        parent:usize,pc:int,t:u64,row:usize,source:Seq<u8>,cells:Seq<u64>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,to:RowPoint)
+        requires t > 2, valid_program(fs,PRIMITIVES@), render_genesis_code(fs,bytes,render), neg_code(fs,0),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rows(fs,parse,render,parent,pc), self.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            self.returning(fs,parse,render), self.guard(fs,render,to),
+        ensures self.scan.render_input(fs,render,parse,source), self.parse_cost() >= 0, ({
+            let request = self.scan.request;
+            let args = request.active.vm.stack;
+            let start = self.scan.render;
+            let h = request.heaps.last();
+            let z = to.heaps.last();
+            let l = to.active.slots;
+            let a = self.body.at[4];
+            &&& 0 < nodes.len() == self.visits.len() && 2 < t == h.words().len()
+            &&& a.active.vm.frame.pc == 4 && a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.heaps.len() > 0 && a.heaps.last().valid() && a.heaps.last().words()[2] == h.words()[2]
+            &&& init_frame(start,to,if h.words()[2]@.len() == GENESIS_BYTES {13int} else {10int},
+                23+self.parse_cost())
+            &&& to.active.vm.fuel+19 == self.writes.points.last().active.vm.fuel
+            &&& to.active.vm.fuel+27+self.parse_cost() == request.active.vm.fuel
+            &&& to.active.vm.stack.len() == to.active.vm.frame.base
+            &&& l.len() == 12 && l[9].value == 0 && l[4].value == t && l[4].origin.is_none()
+            &&& forall |i:int| 0 <= i < 4 ==> #[trigger] l[i] == args[args.len()-4+i]
+            &&& t < z.words().len() && z.words()[t as int]@ == cells && retains(&h,&z,0,t as nat)
+        }),
+    {
+        let m = choose |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render);
+        self.render_parse_return(fs,bytes,parse,render,parent,pc,t,row,source,cells,nodes,obs,views,m);
+        self.render_parse_guard(fs,bytes,render,to);
+        let start = self.scan.render;
+        let h = self.scan.request.heaps.last();
+        assert(self.scan.request.call(fs,start));
+        assert(self.body.at[4].heaps.last().words()[2] == h.words()[2]);
+        assert forall |i:int| 0 <= i < 4 implies #[trigger] to.active.slots[i] ==
+            self.scan.request.active.vm.stack[self.scan.request.active.vm.stack.len()-4+i] by {
+            assert(to.active.slots[i] == start.active.slots[i]);
+        }
+    }
+
+    // Conditions on the original four arguments, before the call.
+    pub closed spec fn input(self,runtime:Seq<u8>,prefix:Seq<u8>) -> bool {
+        let p = self.scan.request;
+        let h = p.heaps.last();
+        let args = p.active.vm.stack;
+        let f = args[args.len()-3].value as int;
+        let n = args[args.len()-2].value as int;
+        let d = args.last().value as int;
+        &&& args.len() >= 4 && p.heaps.len() > 0 && op_names_table(h,n)
+        &&& h.words()[2]@.len() == GENESIS_BYTES
+        &&& 0 < f < h.words().len() && h.words()[f]@ == ascii_column(prefix)
+        &&& 0 < d < h.words().len()
+        &&& if h.words()[d]@.len() == 0 {
+            d != f && (d < n || n+34 <= d)
+        } else { h.words()[d]@ == ascii_column(runtime+crate::business_render::ENTRY@) }
+    }
+}
+
+impl RenderLoop {
+    /// From the four arguments at Call(render) to the actual Rust
+    /// publication call. The meter stops before the save operation.
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_publish(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,t:u64,row:usize,
+        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,prefix:Seq<u8>,
+        run:RenderParse,init:RenderRuntime,copy:SumPart,tail:RenderPublish)
+        requires valid_program(fs,PRIMITIVES@), ordered_publication_code(fs,bytes,main,names,ordered,render),
+            render_runtime_code(fs,bytes,render,machine), render_writes(fs,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
+            render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
+            run.input(runtime,prefix), run.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            run.returning(fs,parse,render), run.guard(fs,render,init.body.at[13]),
+            init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
+            copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
+            self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
+        ensures run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0,
+            init.input(render,source,nodes,obs,views,runtime,prefix),
+            0 < run.visits.len() == self.visits.len() == nodes.len(), ({
+            let p = run.scan.request;
+            let args = p.active.vm.stack;
+            let a = init.body.at[13];
+            let w = tail.writer;
+            let l = w.active.slots;
+            let z = w.heaps.last();
+            let body = crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            &&& t == p.heaps.last().words().len() && a.active.slots[4].value == t
+            &&& a.heaps.last().words()[t as int]@ == cells
+            &&& init.first() == (p.heaps.last().words()[args.last().value as int]@.len() == 0)
+            &&& fs[render as int].code@[70].kind == Kind::Call(w.active.id) && publish_code(fs,w.active.id)
+            &&& w.active.vm.frame.pc == 0 && w.active.vm.stack == args.take(args.len()-4)
+            &&& w.active.vm.frame.base+4 == args.len() && w.active.vm.frame.depth == p.active.vm.frame.depth+2
+            &&& w.active.vm.fuel+run.parse_cost()+346int*nodes.len()+
+                (if init.first() {112+init.machine_cost()} else {86int}) == p.active.vm.fuel
+            &&& w.heaps.len() > 0 && z.valid() && l.len() == 4 && l[0] == args[args.len()-3]
+            &&& 0 < l[0].value < l[2].value < l[1].value < z.words().len()
+            &&& z.words()[l[0].value as int]@ == ascii_column(prefix)
+            &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+            &&& z.words()[l[2].value as int]@ == ascii_column(runtime+body)
+        }),
+    {
+        reveal(RenderParse::parsing);
+        let p = run.scan.request;
+        let h = p.heaps.last();
+        let a = init.body.at[13];
+        let z = a.heaps.last();
+        let l = a.active.slots;
+        let n = l[2].value as int;
+        let f = l[1].value as int;
+        let d = l[3].value as int;
+        assert(p.call(fs,run.scan.render));
+        assert(run.scan.entry.heaps == p.heaps);
+        assert(t == h.words().len());
+        run.render_parse_branch(fs,bytes,parse,render,parent,pc,t,row,source,cells,nodes,obs,views,a);
+        assert(l[3] == p.active.vm.stack.last());
+        assert(z.words()[d] == h.words()[d]);
+        assert(z.words()[f] == h.words()[f]);
+        assert(retains(&h,&z,l[2].value,(n+34) as nat));
+        main_names_preserve(h,z,n);
+        assert(init.input(render,source,nodes,obs,views,runtime,prefix));
+        self.render_runtime_publish(fs,bytes,main,names,ordered,render,machine,source,nodes,obs,views,
+            runtime,prefix,init,copy,tail);
     }
 }
 

@@ -148,7 +148,7 @@ pub proof fn canonical_candidate(
             let rust = reference.take(split) + render::statement_body(rows, names());
             &&& admissible(source, expected, rust, reference)
             &&& rust.len() <= split + 13 + 110 * nodes.len()
-            &&& rust.len() + 2 * 25993 + bounds::clocks_wire_bytes(goals, goals.len())
+            &&& rust.len() + 2 * bounds::GENESIS_BYTES as int + bounds::clocks_wire_bytes(goals, goals.len())
                 + nodes.len() * (bounds::column_row_bound() + bounds::node_row_bound()) < 50331648
         }),
 {
@@ -158,7 +158,7 @@ pub proof fn canonical_candidate(
     let rust = reference.take(split) + render::statement_body(rows, names());
     assert(candidate(source, expected, rust, reference, nodes, goals, views, split));
     bounds::ordinary_body_bound(rows, names());
-    bounds::ordinary_artifact_debit(rows, names(), goals, 25993, split as nat);
+    bounds::ordinary_artifact_debit(rows, names(), goals, bounds::GENESIS_BYTES as nat, split as nat);
 }
 
 pub open spec fn verified(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,

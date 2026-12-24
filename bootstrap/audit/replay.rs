@@ -7851,6 +7851,146 @@ mod call_regressions {
     }
 
     #[test]
+    fn render_entry_checks_the_genesis_length_branch_and_parse_return() {
+        let guard = "2 len 25993 eq not if `column proofs require the MM0 column genesis` fail end";
+        assert_eq!(COMPILER.matches(guard).count(), 1);
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+        let invalid = "compiler source: invalid render runtime initialization";
+        let mut mismatches = Vec::new();
+        for (from, to) in [
+            ("2 len", "1 len"),
+            ("2 len", "2 not"),
+            ("25993", "25992"),
+            ("eq not", "lt not"),
+            ("not if", "len if"),
+            ("MM0", "MM1"),
+            ("fail", "drop"),
+        ] {
+            assert_eq!(guard.matches(from).count(), 1);
+            let code = COMPILER.replacen(guard, &guard.replacen(from, to, 1), 1);
+            let fs = source::parse(code.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            let verdict = crate::check_compiler_entry(code.as_bytes());
+            eprintln!("{from} -> {to}: {verdict:?}");
+            if verdict.as_ref().err().map(String::as_str) != Some(invalid) {
+                mismatches.push((from, to, verdict));
+            }
+        }
+        // Earlier row binding errors retain priority even with a bad length.
+        for (from, to) in [
+            ("`empty program` fail end rows", "`empty program` fail end src"),
+            ("src names parse >rows", "src names parse >at"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(), 1);
+            let code = COMPILER.replacen(from, to, 1).replacen("2 len 25993", "2 len 25992", 1);
+            let fs = source::parse(code.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            assert_eq!(crate::check_compiler_entry(code.as_bytes()).unwrap_err(),
+                "compiler source: invalid parse or column proof arguments", "{to}");
+        }
+        assert!(mismatches.is_empty(), "unexpected genesis verdicts {mismatches:?}");
+    }
+
+    #[test]
+    fn render_vm_keeps_the_parsed_table_and_checks_only_genesis_length() {
+        let src = b"plus 1 0 0\ntimes $0 2 0\n";
+        let (_, parse, _, _) = observe_parse(COMPILER, src);
+        let body = parse.ticks - parse.parse_start.unwrap().0;
+        let returned = 2 + 2 + body; // src, names, two transfers and the separately measured parse body
+        let ready = returned + 1 + 1 + 3 + 1 + 4 + 7 + 1; // store, handle, len, constant, eq, not, If
+        let saved = [Word { value: 7, origin: Some((1, 0)) }, literal(99)];
+        let pause = |guard: &str, genesis: &[u8], ticks, pc: usize| {
+            let code = COMPILER.replacen("2 len 25993", guard, 1);
+            let fs = source::parse(code.as_bytes()).unwrap();
+            let id = |name: &str| fs.iter().position(|f| code[f.pos..].starts_with(name)).unwrap();
+            let render = id("fn render ");
+            let mut vm = interpreter(&fs, TICK_LIMIT);
+            vm.bytes = code.as_bytes();
+            let source = vm.allocate(src).unwrap();
+            // Ordinary and ordered launch preload handle 2. The selectors
+            // host's deferred file read is outside this replay.
+            assert_eq!(vm.allocate(genesis).unwrap(), literal(2));
+            for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
+            let prefix = vm.allocate(b"program").unwrap();
+            let mut stack = saved.to_vec();
+            vm.call(fs.len()-1, id("fn op_names "), ROOT_FRAME, &mut stack, |e| e).unwrap();
+            let names = stack.pop().unwrap();
+            let runtime = vm.allocate(&[]).unwrap();
+            let prior = vm.heap.buffers().to_vec();
+            let rows = literal(prior.len() as u64);
+            vm.stats.watch_parse = Some(id("fn parse "));
+            vm.stats.parse_table = Some(rows.value);
+            vm.stats.fields = Some((0, prior.len()));
+            let mut slots = [Word::default(); 64];
+            slots[..4].copy_from_slice(&[source, prefix, names, runtime]);
+            let mut expected = slots;
+            let start = vm.stats.ticks;
+            vm.fuel = ticks;
+            let frame = ReplayFrame { pc: 0, base: saved.len(), depth: 2 };
+            let err = vm.function(render, &mut slots, frame, &mut stack).unwrap_err();
+            let fail = ready + 1; // the diagnostic text is now on the stack
+            let reported = pc == 11 && ticks >= fail + 2;
+            let why = if reported { "fail: column proofs require the MM0 column genesis" }
+                      else { "tick limit exceeded" };
+            assert_eq!(err, format!("fn {render}, source byte {}: {why}", fs[render].code[pc].pos));
+            let spent = if reported { fail + 2 } else { ticks };
+            assert_eq!((vm.stats.ticks-start, vm.fuel), (spent, ticks-spent));
+            assert_eq!(vm.stats.parse_start, Some((start+4, source, names)));
+            assert_eq!(vm.heap.buffers()[..prior.len()], prior);
+            let cells = &vm.heap.buffers()[rows.value as usize];
+            assert_eq!(cells, &[
+                22, 0, 1, 0, 0, 1, 0, 0, 1, 0, 1,
+                23, 1, 0, 2, 0, 1, 2, 0, 2, 0, 2,
+            ]);
+            assert!(omega64lang_core::front_guard::check_parse_edits(&vm.stats.parse_edits, cells));
+            if pc != 3 { expected[4] = rows; }
+            assert_eq!(slots, expected);
+            assert_eq!(&stack[..saved.len()], &saved);
+            let active = &stack[saved.len()..];
+            match pc {
+                3 => assert_eq!(active, [rows]),
+                9 => {
+                    assert_eq!(active.len(), 1);
+                    assert_eq!((active[0].value, active[0].origin.is_some()), (0, true));
+                }
+                11 => {
+                    let message = literal((vm.heap.buffers().len()-1) as u64);
+                    assert_eq!(vm.bytes(message.value).unwrap(), b"column proofs require the MM0 column genesis");
+                    if reported { assert!(active.is_empty()); }
+                    else { assert_eq!(active, [message]); }
+                }
+                4 | 13 => assert!(active.is_empty()),
+                _ => unreachable!(),
+            }
+            assert!(vm.files.is_empty());
+            eprintln!("{guard}, length={}, first={}, parse={body}, PC={pc}, ticks={spent}, left={}, rows={}, {err}",
+                genesis.len(), genesis[0], vm.fuel, rows.value);
+            vm.heap
+        };
+        let guard = "2 len 25993";
+        let mut genesis = vec![b' '; 25993];
+        pause(guard, &genesis, returned, 3);
+        pause(guard, &genesis, ready-1, 9);
+        pause(guard, &genesis, ready, 13);
+        pause("1 len 25993", &genesis, ready+4, 11);
+        pause("2 len 25992", &genesis, ready+4, 11);
+        // The guard adds only the message to the post-parse heap. At fail,
+        // the first tick pays for dispatch and the second pops the text.
+        let parsed = pause(guard, &genesis[..25992], returned+1, 4);
+        let n = parsed.buffers().len();
+        for left in 0..=3 {
+            let stopped = pause(guard, &genesis[..25992], ready+1+left, 11);
+            assert_eq!(stopped.buffers().len(), n+1);
+            assert_eq!(&stopped.buffers()[..n], parsed.buffers());
+        }
+        pause("2 len 25992", &genesis[..25992], ready, 13);
+        genesis.push(b' ');
+        pause(guard, &genesis, ready+4, 11);
+        genesis[0] ^= 1;
+        pause(guard, &genesis[..25993], ready, 13);
+    }
+
+    #[test]
     fn render_runtime_entry_checks_the_branch_machine_and_opening_line() {
         let init = "runtime len not if runtime 1 machine drop runtime `fn main(){` output_line drop end";
         assert_eq!(COMPILER.matches(init).count(), 1);

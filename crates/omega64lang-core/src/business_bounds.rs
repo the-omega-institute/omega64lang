@@ -20,6 +20,9 @@ use crate::business_render::{decimal, entries, operand_bytes, statement_body, st
 #[cfg(verus_keep_ghost)]
 use crate::native_k5::{divisions, Goal};
 
+// Byte length checked by render and charged for each copy in a package.
+pub const GENESIS_BYTES: u64 = 25_993;
+
 // bootstrap/audit/meter.rs derives these costs from the compiler instructions.
 pub const FUEL_PER_SOURCE_BYTE: u64 = 433;
 pub const FUEL_PER_PHYSICAL_LINE: u64 = 204;
@@ -645,7 +648,7 @@ pub proof fn ordered_parts_fit(rows: nat, steps: nat)
 /// Ordered parts have no clock suffix. Each reconstructed source row
 /// is at most 69 bytes and each index record is at most 80 bytes.
 pub open spec fn ordered_package_bound(rows: nat, parts: nat, runtime: nat) -> int {
-    (2 * 25993 + runtime + 13 + 80) * parts
+    (2 * GENESIS_BYTES as int + runtime + 13 + 80) * parts
         + rows * (column_row_bound() + node_row_bound() + 110 + 69)
 }
 
@@ -656,7 +659,7 @@ pub proof fn ordered_package_fits(rows: nat, parts: nat, runtime: nat)
         ordered_package_bound(rows, parts, runtime) < 50331648,
         5 * parts + 1 <= 4096,
 {
-    let overhead = 2 * 25993int + runtime as int + 13 + 80;
+    let overhead = 2 * GENESIS_BYTES as int + runtime as int + 13 + 80;
     lemma_mul_inequality(overhead, 84847, parts as int);
     assert(overhead * parts <= 84847 * parts);
     assert(column_row_bound() + node_row_bound() + 110 + 69 == 7259);
