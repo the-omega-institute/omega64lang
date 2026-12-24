@@ -10307,6 +10307,14 @@ mod call_regressions {
         // The sum and quotient agree. Their eval records must still be distinct.
         assert_eq!((rows[8], rows[19]), (8, 8));
         check_parse_frame(src, &rows, &trace);
+        // Row ordinals are valid only after removing the comment and blank line.
+        let compact = [&src[7..18], &src[19..]].concat();
+        let mut dense = rows.clone();
+        [dense[10], dense[21], dense[32]] = [1, 2, 3];
+        assert!(bound_parse(&compact, &dense));
+        assert!(!bound_parse(src, &dense));
+        assert!(!bound_parse(&compact, &rows));
+        assert!(bound_parse(src, &rows));
 
         // i and line are both zero on the first line. The instruction
         // check must distinguish them even if every write agrees.

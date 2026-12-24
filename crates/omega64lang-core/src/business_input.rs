@@ -1085,17 +1085,97 @@ pub open spec fn packed_row(
     &&& cells[b+8] == g.out && cells[b+9] == crate::front_guard::view_word(Some(v))
 }
 
+/// Source semantics independent of the parser's heap and write trace.
+pub closed spec fn source_graph(
+    s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, views: Seq<crate::Layout>,
+) -> bool {
+    &&& s.len() <= 524288
+    &&& remaining(s, crate::business_verdict::names(), nodes, obs, false, 0, 0)
+    &&& crate::business_graph::closed(nodes, obs)
+    &&& views.len() == nodes.len() && crate::business_graph::view_prefix(nodes, views)
+}
+
+// Only physical lines increment on blank or comment-only input. As in
+// remaining, a last line without LF ends at s.len().
+spec fn source_line(s: Seq<u8>, p: int, i: int, line: int, k: int) -> u64
+    decreases s.len() - p,
+{
+    if p >= s.len() { 0 }
+    else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let skip = stop(s, p, end, Scan::Blank) == end;
+        if !skip && i == k { (line + 1) as u64 }
+        else if p < next <= s.len() { source_line(s, next, if skip { i } else { i+1 }, line+1, k) }
+        else { 0 }
+    }
+}
+
+pub closed spec fn source_table(
+    s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, views: Seq<crate::Layout>,
+) -> Seq<u64> {
+    Seq::new(11 * nodes.len(), |j: int| {
+        let i = j / 11;
+        let n = nodes[i];
+        let g = obs[i];
+        match (j % 11) as u8 {
+            0 => n.op, 1 => n.refs, 2 => n.x, 3 => n.y, 4 => n.z,
+            5 => g.x, 6 => g.y, 7 => g.z, 8 => g.out,
+            9 => crate::front_guard::view_word(Some(views[i])),
+            _ => source_line(s, 0, 0, 0, i),
+        }
+    })
+}
+
+proof fn source_lines(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    cells: Seq<u64>, p: int, i: int, line: int)
+    requires 0 <= line <= p <= s.len() <= 524288, 0 <= i <= nodes.len(),
+        remaining(s, crate::business_verdict::names(), nodes, obs, false, p, i),
+        cells.len() == 11*nodes.len(),
+        forall |k: int| i <= k < nodes.len() ==>
+            (#[trigger] cells[11*k+10]) == source_line(s, p, i, line, k),
+    ensures lines(s, cells, p, i, line),
+    decreases s.len() - p,
+{
+    reveal(lines);
+    reveal(remaining);
+    if p < s.len() {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let skip = stop(s, p, end, Scan::Blank) == end;
+        let j = if skip { i } else { i+1 };
+        if !skip { assert(cells[11*i+10] == line+1) by { reveal(source_line); } }
+        assert forall |k: int| j <= k < nodes.len() implies
+            (#[trigger] cells[11*k+10]) == source_line(s, next, j, line+1, k) by {
+            reveal(source_line);
+        }
+        source_lines(s, nodes, obs, cells, next, j, line+1);
+    }
+}
+
 pub closed spec fn bound_rows(
     s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
     views: Seq<crate::Layout>,
 ) -> bool {
-    &&& s.len() <= 524288 && cells.len() == 11*nodes.len()
-    &&& remaining(s, crate::business_verdict::names(), nodes, obs, false, 0, 0)
-    &&& lines(s, cells, 0, 0, 0)
-    &&& crate::business_graph::closed(nodes, obs)
-    &&& views.len() == nodes.len() && crate::business_graph::view_prefix(nodes, views)
+    &&& source_graph(s, nodes, obs, views)
+    &&& cells.len() == 11*nodes.len() && lines(s, cells, 0, 0, 0)
     &&& forall |i:int| 0 <= i < nodes.len() ==>
         #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])
+}
+
+pub(crate) proof fn source_table_bound(s: Seq<u8>, nodes: Seq<RawNode>,
+    obs: Seq<Observation>, views: Seq<crate::Layout>)
+    requires source_graph(s, nodes, obs, views),
+    ensures bound_rows(s, source_table(s, nodes, obs, views), nodes, obs, views),
+{
+    let c = source_table(s, nodes, obs, views);
+    assert forall |i: int| 0 <= i < nodes.len() implies
+        (#[trigger] c[11*i+10]) == source_line(s, 0, 0, 0, i) by {}
+    source_lines(s, nodes, obs, c, 0, 0, 0);
+    assert forall |i: int| 0 <= i < nodes.len() implies
+        #[trigger] packed_row(c, i, nodes[i], obs[i], views[i]) by {}
 }
 
 /// A physical row table admits a binding only if it matches the original source.
@@ -1165,6 +1245,16 @@ pub closed spec fn matches_target(expected:Seq<u8>,nodes:Seq<RawNode>,goals:Seq<
         && remaining(expected,crate::business_verdict::names(),nodes,goals,true,0,0)
 }
 
+// Use an independent source/goal pair to discharge the source premise of
+// ordinary_save_rust. A source graph alone does not validate the goal file.
+pub proof fn source_graph_inputs(s: Seq<u8>, expected: Seq<u8>, nodes: Seq<RawNode>,
+    obs: Seq<Observation>, views: Seq<crate::Layout>)
+    requires crate::business_graph::closed(nodes, obs),
+        views.len() == nodes.len(), crate::business_graph::view_prefix(nodes, views),
+    ensures inputs(s, expected, nodes, obs, crate::business_verdict::names())
+        <==> source_graph(s, nodes, obs, views) && matches_target(expected, nodes, obs),
+{}
+
 pub(crate) proof fn bound_graph(source:Seq<u8>,cells:Seq<u64>,nodes:Seq<RawNode>,
     goals:Seq<Observation>,views:Seq<crate::Layout>)
     requires bound_rows(source,cells,nodes,goals,views),
@@ -1172,7 +1262,12 @@ pub(crate) proof fn bound_graph(source:Seq<u8>,cells:Seq<u64>,nodes:Seq<RawNode>
         views.len() == nodes.len(), crate::business_graph::view_prefix(nodes,views),
         forall |expected:Seq<u8>| #[trigger] matches_target(expected,nodes,goals)
             ==> inputs(source,expected,nodes,goals,crate::business_verdict::names()),
-{}
+{
+    assert forall |expected: Seq<u8>| #[trigger] matches_target(expected,nodes,goals)
+        implies inputs(source,expected,nodes,goals,crate::business_verdict::names()) by {
+        source_graph_inputs(source, expected, nodes, goals, views);
+    }
+}
 
 pub(crate) proof fn bound_lines(s:Seq<u8>, cells:Seq<u64>, nodes:Seq<RawNode>,
     obs:Seq<Observation>, views:Seq<crate::Layout>)
