@@ -19081,18 +19081,22 @@ pub fn clock_helper_cost(fs:&[Function],id:usize,fields:usize,fees:&[u64]) -> Op
 verus! {
 // A table entry is usable at a site only when the actual helper and
 // each nested leaf agree with it. Unrelated declarations may be unpriced.
+spec fn leaf_prices(fs:Seq<Function>,fees:Seq<u64>,id:usize) -> bool {
+    forall |i:int| 0 <= i < fs[id as int].code@.len() ==>
+        match (#[trigger] fs[id as int].code@[i]).kind {
+            Kind::Call(child) => child < fees.len() && fees[child as int] > 0
+                && straight_rate(fs,child,Seq::empty(),fees[child as int]),
+            _ => true,
+        }
+}
+
 spec fn priced_helper(fs:Seq<Function>,fees:Seq<u64>,fields:usize,k:Kind) -> bool {
     match k {
         Kind::Call(id) => {
             &&& id < fees.len() && fees[id as int] > 0
             &&& if id == fields {field_plan(fs,id,fees,fees[id as int])}
                 else {straight_rate(fs,id,fees,fees[id as int])}
-            &&& forall |i:int| 0 <= i < fs[id as int].code@.len() ==>
-                match (#[trigger] fs[id as int].code@[i]).kind {
-                    Kind::Call(child) => child < fees.len() && fees[child as int] > 0
-                        && straight_rate(fs,child,Seq::empty(),fees[child as int]),
-                    _ => true,
-                }
+            &&& leaf_prices(fs,fees,id)
         },
         _ => true,
     }
@@ -19308,10 +19312,9 @@ pub open spec fn clock_row_space(rest:u64) -> bool {
 impl RowTrace {
     // The cut points are parent instructions in the same execution.
     // A data step has the VM's committed data effect. A call covers
-    // entry, the helper's execution and the matching resume. Its local
-    // bound includes the pops, starting at the parent's Call.
+    // entry, the helper's execution and the matching resume.
     #[verifier::opaque]
-    spec fn selector_edge(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int) -> bool {
+    spec fn selector_move(self,fs:Seq<Function>,bytes:Seq<u8>,i:int,j:int) -> bool {
         let a = self.points[i];
         let b = self.points[j];
         let k = a.active.kind(fs);
@@ -19327,13 +19330,21 @@ impl RowTrace {
                 &&& exit.active.id == id && exit.callers == enter.callers && exit.resume(fs,b)
                 &&& forall |r:int| i+1 <= r < j-1 ==> #[trigger] self.edge(fs,bytes,r)
                     && self.points[r].callers.len() >= enter.callers.len()
-                &&& id < fees.len() && fees[id as int] > 0
                 &&& exit.active.vm.frame.pc+1 == fs[id as int].code@.len()
             },
             _ => j == i+1 && a.moved(fs,bytes,b,ready)
                 && (forall |slot:usize| k == Kind::Local(Local::Set(slot)) ==> slot < a.active.slots.len())
                 && crate::procedure::data_effect(k,PRIMITIVES@,vm.frame.base,
                     vm.stack,vm.fuel,ready.stack,ready.fuel),
+        }
+    }
+
+    #[verifier::opaque]
+    spec fn selector_edge(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int) -> bool {
+        &&& self.selector_move(fs,bytes,i,j)
+        &&& match self.points[i].active.kind(fs) {
+            Kind::Call(id) => id < fees.len() && fees[id as int] > 0,
+            _ => true,
         }
     }
 
@@ -19360,6 +19371,7 @@ impl RowTrace {
         }),
     {
         reveal(RowTrace::selector_edge);
+        reveal(RowTrace::selector_move);
         let a = self.points[i];
         let b = self.points[j];
         let k = a.active.kind(fs);
@@ -19400,18 +19412,23 @@ impl RowTrace {
 }
 
 impl RowTrace {
-    // Leaf calls use an empty price table, so each charged edge in
-    // the callee is a data instruction. No nested call can be priced
-    // by relying on the price of that same call.
+    // Each nested leaf consists of consecutive data steps.
+    #[verifier::opaque]
+    spec fn inner_move(self,fs:Seq<Function>,bytes:Seq<u8>,i:int,j:int) -> bool {
+        &&& self.selector_move(fs,bytes,i,j)
+        &&& if self.points[i].active.kind(fs) is Call {
+            forall |r:int| i+1 <= r < j-1 ==>
+                #[trigger] self.selector_move(fs,bytes,r,r+1)
+                && !(self.points[r].active.kind(fs) is Call)
+        } else { true }
+    }
+
     #[verifier::opaque]
     spec fn inner_edge(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int) -> bool {
+        &&& self.inner_move(fs,bytes,i,j)
         &&& self.selector_edge(fs,bytes,fees,i,j)
         &&& match self.points[i].active.kind(fs) {
-            Kind::Call(id) => {
-                &&& straight_rate(fs,id,Seq::empty(),fees[id as int])
-                &&& forall |r:int| i+1 <= r < j-1 ==>
-                    #[trigger] self.selector_edge(fs,bytes,Seq::empty(),r,r+1)
-            },
+            Kind::Call(id) => straight_rate(fs,id,Seq::empty(),fees[id as int]),
             _ => true,
         }
     }
@@ -19422,7 +19439,9 @@ impl RowTrace {
         ensures self.selector_step(fs,bytes,fees,i,j),
     {
         reveal(RowTrace::inner_edge);
+        reveal(RowTrace::inner_move);
         reveal(RowTrace::selector_edge);
+        reveal(RowTrace::selector_move);
         if let Kind::Call(id) = self.points[i].active.kind(fs) {
             let empty:Seq<u64> = Seq::empty();
             let cuts = Seq::new((j-i-1) as nat,|r:int| i+1+r);
@@ -19432,13 +19451,41 @@ impl RowTrace {
             assert forall |r:int| 0 <= r < n implies
                 self.selector_step(fs,bytes,empty,#[trigger] cuts[r],cuts[r+1]) by {
                 let h = i+1+r;
+                assert(self.selector_move(fs,bytes,h,h+1));
                 assert(self.selector_edge(fs,bytes,empty,h,h+1));
-                assert(!(self.points[h].active.kind(fs) is Call));
             }
             self.selector_prefix(fs,bytes,empty,cuts,n);
             assert(cuts[0] == i+1 && cuts[n] == j-1);
             assert(a.id == id && a.vm.frame.pc == 0 && b.vm.frame.pc == n);
             assert(a.vm.fuel+fs[id as int].args == self.points[i].active.vm.fuel);
+        }
+    }
+
+    spec fn inner_walk(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,x:Seq<int>) -> bool {
+        &&& x.len() > 0 && 0 <= x[0] <= x.last() < self.points.len()
+        &&& forall |r:int| 0 <= r < x.len()-1 ==>
+            self.points[#[trigger] x[r]].active.id == id
+            && self.inner_move(fs,bytes,x[r],x[r+1])
+    }
+
+    proof fn price_inner(self,fs:Seq<Function>,bytes:Seq<u8>,id:usize,x:Seq<int>,fees:Seq<u64>)
+        requires self.inner_walk(fs,bytes,id,x),leaf_prices(fs,fees,id),
+        ensures self.inner_run(fs,bytes,fees,x),
+    {
+        assert forall |r:int| 0 <= r < x.len()-1 implies
+            self.inner_edge(fs,bytes,fees,#[trigger] x[r],x[r+1]) by {
+            reveal(RowTrace::inner_edge);
+            reveal(RowTrace::inner_move);
+            reveal(RowTrace::selector_edge);
+            reveal(RowTrace::selector_move);
+            let a = self.points[x[r]].active;
+            let pc = a.vm.frame.pc as int;
+            if let Kind::Call(child) = a.kind(fs) {
+                assert(a.id == id && 0 <= pc < fs[id as int].code@.len());
+                assert(fs[id as int].code@[pc].kind == Kind::Call(child));
+                assert(child < fees.len() && fees[child as int] > 0
+                    && straight_rate(fs,child,Seq::empty(),fees[child as int]));
+            }
         }
     }
 
@@ -19496,6 +19543,7 @@ impl RowTrace {
             self.inner_paid(fs,bytes,fees,i,j);
             self.selector_advance(fs,bytes,fees,i,j);
             reveal(RowTrace::selector_edge);
+            reveal(RowTrace::selector_move);
             assert(a.kind(fs) != Kind::Local(Local::Set(6)));
             match a.kind(fs) {
                 Kind::Call(_) => { assert(self.points[j-1].callers.last() == a); },
@@ -19522,8 +19570,7 @@ impl FieldsRun {
         if n == 0 {self.intro.last()+2} else {self.bodies[n-1].last()+5}
     }
 
-    spec fn pass(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,
-        id:usize,h:int,t:int,n:int) -> bool {
+    spec fn pass(self,r:RowTrace,fs:Seq<Function>,id:usize,h:int,t:int,n:int) -> bool {
         let q = r.points;
         let p = self.at(n);
         let x = self.bodies[n];
@@ -19531,28 +19578,58 @@ impl FieldsRun {
         &&& 0 <= p && p+5 <= b && b+5 < q.len()
         &&& r.guard_at(p).steps(fs,id,q[p],q[p+5])
         &&& q[p+5].active.vm.frame.pc == h+7
-        &&& r.inner_run(fs,bytes,fees,x) && x[0] == p+5
+        &&& x[0] == p+5
         &&& q[b].active.vm.frame.pc == t
         &&& q[b].active.vm.stack.len() == q[b].active.vm.frame.base
         &&& r.tail_at(b).steps(fs,id,q[b],q[b+5])
     }
 
-    #[verifier::opaque]
-    spec fn steps(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,
-        id:usize,h:int,t:int,i:int,j:int) -> bool {
+    spec fn layout(self,r:RowTrace,fs:Seq<Function>,id:usize,h:int,t:int,i:int,j:int) -> bool {
         let q = r.points;
         let a = self.intro.last();
         let z = self.at(self.bodies.len() as int);
-        &&& r.inner_run(fs,bytes,fees,self.intro) && self.intro[0] == i+1
+        &&& self.intro[0] == i+1
         &&& q[a].active.vm.frame.pc == h-2 && q[a].active.slots.len() == 7
         &&& q[a].active.vm.stack.len() == q[a].active.vm.frame.base
         &&& string_local(fs,id,q[a],q[a+1]) && string_local(fs,id,q[a+1],q[a+2])
         &&& forall |n:int| 0 <= n < self.bodies.len() ==>
-            #[trigger] self.pass(r,fs,bytes,fees,id,h,t,n)
+            #[trigger] self.pass(r,fs,id,h,t,n)
         &&& z+7 == j-1 && z >= 0
         &&& r.guard_at(z).steps(fs,id,q[z],q[z+6])
         &&& q[z+6].active.vm.frame.pc == t+5
         &&& string_local(fs,id,q[z+6],q[z+7])
+    }
+
+    #[verifier::opaque]
+    spec fn observed(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,
+        id:usize,h:int,t:int,i:int,j:int) -> bool {
+        &&& self.layout(r,fs,id,h,t,i,j)
+        &&& r.inner_walk(fs,bytes,id,self.intro)
+        &&& forall |n:int| 0 <= n < self.bodies.len() ==>
+            r.inner_walk(fs,bytes,id,#[trigger] self.bodies[n])
+    }
+
+    #[verifier::opaque]
+    spec fn steps(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,
+        id:usize,h:int,t:int,i:int,j:int) -> bool {
+        &&& self.layout(r,fs,id,h,t,i,j)
+        &&& r.inner_run(fs,bytes,fees,self.intro)
+        &&& forall |n:int| 0 <= n < self.bodies.len() ==>
+            r.inner_run(fs,bytes,fees,#[trigger] self.bodies[n])
+    }
+
+    proof fn price_fields(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,
+        id:usize,h:int,t:int,i:int,j:int,fees:Seq<u64>)
+        requires self.observed(r,fs,bytes,id,h,t,i,j),leaf_prices(fs,fees,id),
+        ensures self.steps(r,fs,bytes,fees,id,h,t,i,j),
+    {
+        reveal(FieldsRun::observed);
+        reveal(FieldsRun::steps);
+        r.price_inner(fs,bytes,id,self.intro,fees);
+        assert forall |n:int| 0 <= n < self.bodies.len() implies
+            r.inner_run(fs,bytes,fees,#[trigger] self.bodies[n]) by {
+            r.price_inner(fs,bytes,id,self.bodies[n],fees);
+        }
     }
 
     #[verifier::spinoff_prover]
@@ -19578,6 +19655,7 @@ impl FieldsRun {
         let c = fs[id as int].code@;
         if n == 0 {
             reveal(RowTrace::selector_edge);
+            reveal(RowTrace::selector_move);
             let a = self.intro.last();
             r.inner_prefix(fs,bytes,fees,self.intro);
             assert(q[i+1].active.id == id && q[i+1].active.vm.frame.pc == 0);
@@ -19589,7 +19667,7 @@ impl FieldsRun {
             let p = self.at(n-1);
             let x = self.bodies[n-1];
             let b = x.last();
-            assert(self.pass(r,fs,bytes,fees,id,h,t,n-1));
+            assert(self.pass(r,fs,id,h,t,n-1));
             r.guard_at(p).test(fs,id,h,t,6,9,q[p],q[p+5]);
             assert(n < 9);
             r.inner_prefix(fs,bytes,fees,x);
@@ -19622,6 +19700,112 @@ impl FieldsRun {
 }
 
 impl RowTrace {
+    // The observer records only executed instructions, their linked
+    // returns and the loop boundaries. The graph supplies all prices.
+    #[verifier::opaque]
+    spec fn selector_seen(self,fs:Seq<Function>,bytes:Seq<u8>,fields:usize,i:int,j:int) -> bool {
+        &&& self.selector_move(fs,bytes,i,j)
+        &&& match self.points[i].active.kind(fs) {
+            Kind::Call(id) => if id == fields {
+                let c = fs[id as int].code@;
+                let t = c.len()-7;
+                match c[t+4].kind {
+                    Kind::End(Some(h)) => exists |w:FieldsRun|
+                        #[trigger] w.observed(self,fs,bytes,id,h as int,t,i,j),
+                    _ => false,
+                }
+            } else {
+                exists |x:Seq<int>| #[trigger] self.inner_walk(fs,bytes,id,x)
+                    && x[0] == i+1 && x.last() == j-1
+            },
+            _ => true,
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn price_seen(self,fs:Seq<Function>,bytes:Seq<u8>,fields:usize,fees:Seq<u64>,i:int,j:int)
+        requires self.selector_seen(fs,bytes,fields,i,j),
+            priced_helper(fs,fees,fields,self.points[i].active.kind(fs)),
+        ensures self.selector_record(fs,bytes,fees,i,j),
+    {
+        reveal(RowTrace::selector_seen);
+        reveal(RowTrace::selector_record);
+        reveal(RowTrace::selector_edge);
+        if let Kind::Call(id) = self.points[i].active.kind(fs) {
+            assert(leaf_prices(fs,fees,id));
+            if id == fields {
+                let c = fs[id as int].code@;
+                let t = c.len()-7;
+                if let Kind::End(Some(h)) = c[t+4].kind {
+                    let w = choose |w:FieldsRun|
+                        #[trigger] w.observed(self,fs,bytes,id,h as int,t,i,j);
+                    w.price_fields(self,fs,bytes,id,h as int,t,i,j,fees);
+                    assert(fields_rate(fs,id,fees,fees[id as int],h as int,t));
+                }
+            } else {
+                let x = choose |x:Seq<int>| #[trigger] self.inner_walk(fs,bytes,id,x)
+                    && x[0] == i+1 && x.last() == j-1;
+                self.price_inner(fs,bytes,id,x,fees);
+            }
+        }
+    }
+
+    // Recover the actual PC of every parent cut without assuming
+    // that a child takes one step or that its price is known.
+    #[verifier::spinoff_prover]
+    proof fn seen_pc(self,fs:Seq<Function>,bytes:Seq<u8>,fields:usize,x:Seq<int>,n:int)
+        requires 0 <= n < x.len(),
+            forall |r:int| 0 <= r < x.len()-1 ==>
+                self.selector_seen(fs,bytes,fields,#[trigger] x[r],x[r+1]),
+        ensures ({
+            let a = self.points[x[0]];
+            let b = self.points[x[n]];
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+n
+        }),
+        decreases n,
+    {
+        if n > 0 {
+            self.seen_pc(fs,bytes,fields,x,n-1);
+            let i = x[n-1];
+            let j = x[n];
+            let a = self.points[i];
+            let b = self.points[j];
+            assert(self.selector_seen(fs,bytes,fields,i,j));
+            reveal(RowTrace::selector_seen);
+            reveal(RowTrace::selector_move);
+            if let Kind::Call(id) = a.active.kind(fs) {
+                let exit = self.points[j-1];
+                assert(exit.callers.last() == a.active);
+                assert(ext_equal(exit.callers.drop_last(),a.callers));
+            } else {
+                assert(crate::procedure::data_cost(a.active.kind(fs),PRIMITIVES@).is_some());
+                assert(matches!(a.active.kind(fs),Kind::Local(_) | Kind::Text {..} | Kind::Op(_)));
+            }
+        }
+    }
+
+    proof fn price_seen_span(self,fs:Seq<Function>,bytes:Seq<u8>,fields:usize,fees:Seq<u64>,
+        x:Seq<int>,parent:usize)
+        requires x.len() > 0, self.points[x[0]].active.id == parent,
+            forall |r:int| 0 <= r < x.len()-1 ==>
+                self.selector_seen(fs,bytes,fields,#[trigger] x[r],x[r+1]),
+            forall |p:int| self.points[x[0]].active.vm.frame.pc <= p
+                < self.points[x.last()].active.vm.frame.pc ==>
+                priced_helper(fs,fees,fields,(#[trigger] fs[parent as int].code@[p]).kind),
+        ensures forall |r:int| 0 <= r < x.len()-1 ==>
+            self.selector_record(fs,bytes,fees,#[trigger] x[r],x[r+1]),
+    {
+        self.seen_pc(fs,bytes,fields,x,x.len()-1);
+        assert forall |r:int| 0 <= r < x.len()-1 implies
+            self.selector_record(fs,bytes,fees,#[trigger] x[r],x[r+1]) by {
+            self.seen_pc(fs,bytes,fields,x,r);
+            let pc = self.points[x[r]].active.vm.frame.pc as int;
+            assert(priced_helper(fs,fees,fields,fs[parent as int].code@[pc].kind));
+            self.price_seen(fs,bytes,fields,fees,x[r],x[r+1]);
+        }
+    }
+
     #[verifier::opaque]
     spec fn selector_record(self,fs:Seq<Function>,bytes:Seq<u8>,fees:Seq<u64>,i:int,j:int) -> bool {
         &&& self.selector_edge(fs,bytes,fees,i,j)
@@ -19653,6 +19837,7 @@ impl RowTrace {
                     && x[0] == i+1 && x.last() == j-1;
                 self.inner_prefix(fs,bytes,fees,x);
                 reveal(RowTrace::selector_edge);
+                reveal(RowTrace::selector_move);
                 let a = self.points[i+1].active;
                 assert(a.id == id && a.vm.frame.pc == 0);
                 assert(self.points[j-1].active.vm.frame.pc+1 == fs[id as int].code@.len());
@@ -19712,9 +19897,7 @@ impl SelectorVisit {
         RowTrace {points:path.points.subrange(k-6,k+1),ready:path.ready.subrange(k-6,k)}
     }
 
-    #[verifier::opaque]
-    pub closed spec fn records(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,
-        path:RowTrace,finish:RowPoint) -> bool {
+    spec fn frame(self,fs:Seq<Function>,parent:usize,path:RowTrace,finish:RowPoint) -> bool {
         let x = self.front;
         let y = self.back;
         let q = self.tail;
@@ -19723,23 +19906,84 @@ impl SelectorVisit {
         let a = self.start(path);
         let l = a.active;
         &&& parent < fs.len() && call.active.id == parent
-        &&& selector_prices(fs,parent,self.fields,self.head,call.active.vm.frame.pc as int,
-            self.end,self.fees,self.before,self.after)
         &&& x.len() > 0 && 6 <= x[0] <= x.last() == path.ready.len()-12
         &&& path.points.len() == path.ready.len()+1
         &&& l.id == parent && l.vm.frame.pc == self.head && l.slots.len() > 5
         &&& l.vm.stack.len() == l.vm.frame.base && a.heaps.len() > 0 && a.heaps.last().valid()
         &&& self.guard(path).length_test_steps(fs,parent,path.points[x[0]])
-        &&& forall |r:int| 0 <= r < x.len()-1 ==>
-            path.selector_record(fs,bytes,self.fees,#[trigger] x[r],x[r+1])
         &&& p.len() == q.ready.len()+1 && p.len() >= 5 && p[0] == finish
         &&& finish.callers == call.callers.push(call.active) && finish.resume(fs,p[1])
-        &&& q.selector_record(fs,bytes,self.fees,1,2) && string_dispatch(fs,parent,p[2],p[3])
+        &&& string_dispatch(fs,parent,p[2],p[3])
         &&& y.len() > 0 && y[0] == 3 && y.last() == p.len()-2
-        &&& forall |r:int| 0 <= r < y.len()-1 ==>
-            q.selector_record(fs,bytes,self.fees,#[trigger] y[r],y[r+1])
         &&& p[y.last()].active.vm.frame.pc == self.end
         &&& string_dispatch(fs,parent,p[y.last()],p.last())
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn observed(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,
+        path:RowTrace,finish:RowPoint) -> bool {
+        let x = self.front;
+        let y = self.back;
+        let q = self.tail;
+        &&& self.frame(fs,parent,path,finish)
+        &&& forall |r:int| 0 <= r < x.len()-1 ==>
+            path.selector_seen(fs,bytes,self.fields,#[trigger] x[r],x[r+1])
+        &&& q.selector_seen(fs,bytes,self.fields,1,2)
+        &&& forall |r:int| 0 <= r < y.len()-1 ==>
+            q.selector_seen(fs,bytes,self.fields,#[trigger] y[r],y[r+1])
+    }
+
+    #[verifier::opaque]
+    pub closed spec fn records(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,
+        path:RowTrace,finish:RowPoint) -> bool {
+        let x = self.front;
+        let y = self.back;
+        let q = self.tail;
+        &&& self.frame(fs,parent,path,finish)
+        &&& selector_prices(fs,parent,self.fields,self.head,path.points.last().active.vm.frame.pc as int,
+            self.end,self.fees,self.before,self.after)
+        &&& forall |r:int| 0 <= r < x.len()-1 ==>
+            path.selector_record(fs,bytes,self.fees,#[trigger] x[r],x[r+1])
+        &&& q.selector_record(fs,bytes,self.fees,1,2)
+        &&& forall |r:int| 0 <= r < y.len()-1 ==>
+            q.selector_record(fs,bytes,self.fees,#[trigger] y[r],y[r+1])
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn record_visit(self,fs:Seq<Function>,bytes:Seq<u8>,parent:usize,
+        path:RowTrace,finish:RowPoint)
+        requires self.observed(fs,bytes,parent,path,finish),
+            selector_prices(fs,parent,self.fields,self.head,path.points.last().active.vm.frame.pc as int,
+                self.end,self.fees,self.before,self.after),
+            path.points[path.ready.len()-12].active.vm.frame.pc+12 == path.points.last().active.vm.frame.pc,
+            matches!(path.points.last().active.kind(fs),Kind::Call(_)),
+        ensures self.records(fs,bytes,parent,path,finish),
+    {
+        reveal(SelectorVisit::observed);
+        reveal(SelectorVisit::records);
+        let x = self.front;
+        let y = self.back;
+        let q = self.tail;
+        let a = path.points.last();
+        let g = self.guard(path);
+        let b = path.points[x[0]];
+        assert(g.points[0] == self.start(path));
+        g.length_test_branch(fs,parent,self.head,5,0,self.end+1,b);
+        path.seen_pc(fs,bytes,self.fields,x,x.len()-1);
+        assert(b.active.vm.frame.pc == self.head+8);
+        path.price_seen_span(fs,bytes,self.fields,self.fees,x,parent);
+
+        let p = q.points;
+        let c = a.active.vm.frame.pc;
+        assert(finish.callers.last() == a.active);
+        assert(p[1].active.id == parent && p[1].active.vm.frame.pc == c+1);
+        assert(p[1].active.kind(fs) == Kind::Op(22));
+        q.price_seen(fs,bytes,self.fields,self.fees,1,2);
+        q.selector_paid(fs,bytes,self.fees,1,2);
+        q.selector_advance(fs,bytes,self.fees,1,2);
+        let dst = p[3].active.vm.frame.pc;
+        assert(fs[parent as int].code@[c+2].kind == Kind::Else(dst));
+        q.price_seen_span(fs,bytes,self.fields,self.fees,y,parent);
     }
 
     #[verifier::spinoff_prover]
@@ -38065,8 +38309,12 @@ impl ColumnCall {
         p:EuclidPrefix,q:ClockSelect,parsed:ParsedColumns,k:int,pos:int,
         source:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,i:int,
-        writes:RowTrace,expected:Seq<u64>,writer:usize,visits:Seq<ParseVisits>,scan:ParseLines)
+        writes:RowTrace,expected:Seq<u64>,writer:usize,visits:Seq<ParseVisits>,scan:ParseLines,
+        visit:SelectorVisit)
         requires self.expansion(fs,parent,id,bytes,run,extra,tail),
+            visit.observed(fs,bytes,parent,path,w.next),
+            selector_prices(fs,parent,visit.fields,visit.head,path.points.last().active.vm.frame.pc as int,
+                visit.end,visit.fees,visit.before,visit.after),
             parsed.selected(fs,bytes,parent,self.buffers.start,path,pos),
             writes.points.last() == parsed.trace.points[0],
             writes.parse_write_shape(fs,parsed.rows(),writer,visits,expected),
@@ -38124,6 +38372,12 @@ impl ColumnCall {
             &&& c.active.vm.fuel <= left+CLOCK_COVERED_FUEL
             &&& forall |rest:u64| #[trigger] clock_row_space(rest) ==>
                 start+rest <= left+crate::business_bounds::FUEL_PER_ROW
+            &&& visit.records(fs,bytes,parent,path,w.next)
+            &&& visit.start(path).active.vm.fuel <= visit.next().active.vm.fuel+visit.before
+                +CLOCK_DISPATCH_FUEL+CLOCK_COVERED_FUEL+visit.after
+            &&& forall |outside:u64| #[trigger] visit.fits(outside) ==>
+                visit.start(path).active.vm.fuel+outside <=
+                    visit.next().active.vm.fuel+crate::business_bounds::FUEL_PER_ROW
             &&& forall |v:SelectorVisit| #[trigger] v.records(fs,bytes,parent,path,w.next) ==> {
                 let a = v.start(path);
                 let next = v.next();
@@ -38169,6 +38423,7 @@ impl ColumnCall {
         self.generated_clock(fs,parent,id,bytes,run,extra,tail,clock,reader,board,inc,d,w,neg,
             word,trial,guard,path.points.last(),p,q);
         clock_row_price(g.x,g.y,g.out,path.points.last().active.vm.fuel,w.next.active.vm.fuel);
+        visit.record_visit(fs,bytes,parent,path,w.next);
         assert forall |v:SelectorVisit| #[trigger] v.records(fs,bytes,parent,path,w.next) implies {
             &&& v.next().active.vm.frame.pc == v.head && v.next().active.id == parent
             &&& v.next().callers == path.points.last().callers
