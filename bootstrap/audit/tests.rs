@@ -5,6 +5,25 @@ const SELF: &[u8] = br#"fn main | : `program.rs` 1 save `program.nodes` 1 save 0
 "#;
 
 #[test]
+fn compiler_source_requires_entry_and_unique_column_call() {
+    use super::{check_compiler_entry, meter::COMPILER};
+    check_compiler_entry(COMPILER.as_bytes()).unwrap();
+    let call = "rows spec proof nodes names sel_column_proofs drop";
+    for (from, to, expected) in [
+        ("1 `program`", "2 `program`", "invalid main or ordered"),
+        ("1 op_names buf ordered", "2 op_names buf ordered", "invalid main or ordered"),
+        ("src names parse >rows", "prefix names parse >rows", "invalid parse"),
+        (call, "0 drop", "render must call"),
+        (call, "rows spec proof nodes names sel_column_proofs drop rows spec proof nodes names sel_column_proofs drop", "invalid parse"),
+    ] {
+        let changed = COMPILER.replacen(from, to, 1);
+        let error = check_compiler_entry(changed.as_bytes()).unwrap_err();
+        assert!(error.contains(expected), "{to} gave {error}");
+    }
+    assert_eq!(check_compiler_entry(SELF).unwrap_err(), "compiler source: missing function render");
+}
+
+#[test]
 fn same_depth_branch_must_match_the_structured_block() {
     let bytes = b"fn main | : 0 if 7 drop end 0 ;";
     let mut program = source::parse(bytes).unwrap();
@@ -376,6 +395,78 @@ fn k5_rejects_a_false_result_and_bad_reference() {
 }
 
 #[test]
+fn finish_main_checks_the_stack_before_sealing() {
+    use super::k5::Trace;
+
+    let zero = literal(0);
+    let seven = literal(7);
+    for (stack, expected) in [
+        (&[][..], "invalid main return stack"),
+        (&[zero, seven][..], "invalid main return stack"),
+        (&[seven][..], "main returned 7, expected 0"),
+        (&[zero][..], "scalar segment 1: Rule(0)"),
+    ] {
+        let mut trace = Trace::new();
+        trace.row(22, [literal(1), literal(2), zero], 4);
+        assert_eq!(trace.finish_main(stack).unwrap_err(), expected, "{stack:?}");
+    }
+}
+
+#[test]
+fn finish_main_accounts_for_empty_and_full_segments() {
+    use super::k5::Trace;
+    use omega64lang_core::audit_rules::K5_ROWS;
+
+    let zero = literal(0);
+    let stats = Trace::new().finish_main(&[zero]).unwrap();
+    assert_eq!((stats.rows, stats.segments, stats.peak_rows), (0, 0, 0));
+    assert_eq!((stats.edges, stats.raw_invalid), (0, 0));
+    assert_eq!((stats.scalar_rows, stats.scalar_segments), (0, 0));
+    assert!(stats.elapsed.is_zero());
+
+    let mut trace = Trace::new();
+    let mut last = trace.numeric(0, zero, zero).unwrap();
+    for _ in 1..K5_ROWS {
+        last = trace.numeric(0, last, zero).unwrap();
+    }
+    assert_eq!(last.origin, Some((0, K5_ROWS as u64 - 1)));
+    let stats = trace.finish_main(&[last]).unwrap();
+    assert_eq!((stats.rows, stats.segments, stats.peak_rows), (K5_ROWS as u64, 1, K5_ROWS));
+    assert_eq!((stats.edges, stats.raw_invalid), (K5_ROWS as u64 - 1, 0));
+    assert_eq!((stats.scalar_rows, stats.scalar_segments), (K5_ROWS as u64, 1));
+}
+
+#[test]
+fn finish_main_preserves_rollover_stats_and_checks_the_last_segment() {
+    use super::k5::Trace;
+    use omega64lang_core::audit_rules::K5_ROWS;
+
+    let zero = literal(0);
+    // A three-row condition seals the preceding 4094 rows before it writes.
+    let previous_rows = K5_ROWS - 2;
+    for bad_last in [false, true] {
+        let mut trace = Trace::new();
+        for _ in 0..previous_rows {
+            trace.numeric(0, zero, zero).unwrap();
+        }
+        trace.condition(literal(1)).unwrap();
+        assert_eq!(raw(&mut trace, false, 0, zero, zero, zero), zero);
+        let last = trace.row(22, [zero; 3], u64::from(bad_last));
+        assert_eq!(last.origin, Some((1, 3)));
+        if bad_last {
+            trace.row(22, [zero; 3], 2);
+            assert_eq!(trace.finish_main(&[zero]).unwrap_err(), "scalar segment 2: Rule(3)");
+        } else {
+            let stats = trace.finish_main(&[last]).unwrap();
+            let rows = previous_rows as u64 + 4;
+            assert_eq!((stats.rows, stats.segments, stats.peak_rows), (rows, 2, previous_rows));
+            assert_eq!((stats.edges, stats.raw_invalid), (2, 1));
+            assert_eq!((stats.scalar_rows, stats.scalar_segments), (rows, 2));
+        }
+    }
+}
+
+#[test]
 fn replay_value_distinguishes_invalid_calls_and_preserves_reserved_slots() {
     use omega64lang_core::business_graph::replay_value;
 
@@ -627,6 +718,50 @@ fn condition_records_the_exact_popped_word_before_committing_the_edge() {
             assert_eq!(current, expected);
         }
     }
+}
+
+#[test]
+fn replay_startup_checks_graph_then_source_quota_before_fuel() {
+    use super::replay::replay;
+
+    let oversized = vec![0; 32_000_001];
+    let mut functions = source::parse(b"fn spare | : 7 ; fn main | : 0 ;").unwrap();
+    assert_eq!(
+        replay(&[], &oversized, 0).err().as_deref(),
+        Some("fn 0, instruction 0: invalid control graph"),
+    );
+    assert_eq!(
+        replay(&functions, &oversized, 0).err().as_deref(),
+        Some("buffer cell limit exceeded"),
+    );
+    functions[1].code[1].kind = source::Kind::Loop;
+    assert_eq!(
+        replay(&functions, &oversized, 0).err().as_deref(),
+        Some("fn 1, instruction 1: invalid control graph"),
+    );
+}
+
+#[test]
+fn replay_startup_reaches_only_the_last_function_after_three_ticks() {
+    use super::replay::replay;
+
+    let bytes = b"fn spare | : 7 ; fn main | : 0 ;";
+    let functions = source::parse(bytes).unwrap();
+    for fuel in 0..3 {
+        assert_eq!(
+            replay(&functions, bytes, fuel).err().as_deref(),
+            Some("tick limit exceeded"),
+            "fuel {fuel}",
+        );
+    }
+    assert_eq!(
+        replay(&functions, bytes, 3).err().as_deref(),
+        Some("fn 1, source byte 29: tick limit exceeded"),
+    );
+    let run = replay(&functions, bytes, 4).unwrap();
+    assert_eq!((run.stats.ticks, run.stats.instructions), (4, 2));
+    assert_eq!(run.stats.buffers, 3);
+    assert_eq!((run.stats.peak_cells, run.stats.charged_cells), (32, 32));
 }
 
 #[test]

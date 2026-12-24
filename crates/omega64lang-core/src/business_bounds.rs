@@ -20,6 +20,9 @@ use crate::business_render::{decimal, entries, operand_bytes, statement_body, st
 #[cfg(verus_keep_ghost)]
 use crate::native_k5::{divisions, Goal};
 
+// Byte length checked by render and charged for each copy in a package.
+pub const GENESIS_BYTES: u64 = 25_993;
+
 // bootstrap/audit/meter.rs derives these costs from the compiler instructions.
 pub const FUEL_PER_SOURCE_BYTE: u64 = 433;
 pub const FUEL_PER_PHYSICAL_LINE: u64 = 204;
@@ -290,7 +293,7 @@ proof fn no_line_feeds(source: Seq<u8>, start: nat, end: nat)
     }
 }
 
-proof fn decimal_bound(word: u64, digits: nat)
+pub(crate) proof fn decimal_bound(word: u64, digits: nat)
     requires 0 < digits, word < pow(10, digits),
     ensures decimal(word).len() <= digits,
     decreases digits,
@@ -308,7 +311,17 @@ proof fn decimal_bound(word: u64, digits: nat)
     }
 }
 
-proof fn decimal_word(word: u64)
+// Both the Rust destination and ordered index counters fit four digits.
+pub(crate) proof fn decimal_counter(word: u64)
+    requires word <= 4096,
+    ensures decimal(word).len() <= 4,
+{
+    reveal_with_fuel(pow, 5);
+    assert(pow(10, 4) == 10000int);
+    decimal_bound(word, 4);
+}
+
+pub(crate) proof fn decimal_word(word: u64)
     ensures decimal(word).len() <= 20,
 {
     assert(pow(10, 20) == 100000000000000000000int) by(compute_only);
@@ -316,7 +329,7 @@ proof fn decimal_word(word: u64)
 }
 
 // This recurrence counts space plus decimal for every remainder appended by
-// render.o64::clock_steps. It includes the final zero.
+// selectors.o64::clock_board. It includes the final zero.
 pub open spec fn clock_bytes(a: u64, b: u64) -> nat
     decreases b,
 {
@@ -508,9 +521,8 @@ proof fn statement_bound(row: Statement, name: Seq<u8>)
     requires 0 <= row.dest < 4096, row.op <= 33, name.len() <= 9,
     ensures statement_bytes(row, name).len() <= 110,
 {
-    assert(pow(10, 4) == 10000int) by(compute_only);
     assert(pow(10, 2) == 100int) by(compute_only);
-    decimal_bound(row.dest as u64, 4);
+    decimal_counter(row.dest as u64);
     decimal_bound(row.op, 2);
     operand_bound(row.x);
     operand_bound(row.y);
@@ -547,17 +559,21 @@ pub proof fn ordinary_body_bound(rows: Seq<Statement>, names: Seq<Seq<u8>>)
 }
 
 // selectors.o64 emits one witness and one sound theorem in each file.
-// Each title has at most 86 bytes including the suffix. Every board has
-// 9 bytes of framing and 64 columns. Arithmetic takes at most 18 witness
-// and 26 sound bytes per column. Each logic column takes at most 19 bytes
-// in each theorem, so the same combined bound applies.
+// Each title includes its suffix and takes at most 86 bytes. Charge the
+// boards as a pair. A quotient witness uses 21 bytes per borrow column,
+// but div_board writes only 20 table entries and 44 padding tokens.
 pub open spec fn column_row_bound() -> int {
     let hyp = 9int + 64 * 3;
-    let witness = 9int + 64 * 18;
-    let sound = 9int + 64 * 26;
+    let arithmetic = 64int * (18 + 26);
+    let logic = 64int * (19 + 19);
+    let division = 64int * 21 + 16 * 26 + 4 * 19 + 44 * 3;
+    // dictionary emits 64 sum columns, 16 grouped terms and 48 padding tokens.
+    let product = 64int * 18 + 16 * 63 + 48 * 3;
+    let boards = 2 * 9 + vstd::math::max(
+        vstd::math::max(arithmetic, logic), vstd::math::max(division, product));
     let spec_frame = 8int + 2 + 3 + 2;
     let proof_frame = 12int + 5 + 3 + 3 + 4;
-    2 * (spec_frame + proof_frame + 2 * (86 + hyp) + witness + sound)
+    2 * (spec_frame + proof_frame + 2 * (86 + hyp) + boards)
 }
 
 // program.nodes has four short fields, refs, seven word fields, eleven
@@ -607,6 +623,10 @@ pub proof fn ordinary_package_fits(rows: nat, table: nat, runtime: nat)
         == 2 * table + runtime + 13 + 9238 * rows);
 }
 
+pub(crate) proof fn genesis_table_fits()
+    ensures GENESIS_BYTES <= 524288,
+{}
+
 /// Debit of the four files under the field and framing counts of render.o64.
 pub proof fn ordinary_artifact_debit(
     rows: Seq<Statement>, names: Seq<Seq<u8>>, goals: Seq<Goal>,
@@ -641,7 +661,7 @@ pub proof fn ordered_parts_fit(rows: nat, steps: nat)
 /// Ordered parts have no clock suffix. Each reconstructed source row
 /// is at most 69 bytes and each index record is at most 80 bytes.
 pub open spec fn ordered_package_bound(rows: nat, parts: nat, runtime: nat) -> int {
-    (2 * 25993 + runtime + 13 + 80) * parts
+    (2 * GENESIS_BYTES as int + runtime + 13 + 80) * parts
         + rows * (column_row_bound() + node_row_bound() + 110 + 69)
 }
 
@@ -652,7 +672,7 @@ pub proof fn ordered_package_fits(rows: nat, parts: nat, runtime: nat)
         ordered_package_bound(rows, parts, runtime) < 50331648,
         5 * parts + 1 <= 4096,
 {
-    let overhead = 2 * 25993int + runtime as int + 13 + 80;
+    let overhead = 2 * GENESIS_BYTES as int + runtime as int + 13 + 80;
     lemma_mul_inequality(overhead, 84847, parts as int);
     assert(overhead * parts <= 84847 * parts);
     assert(column_row_bound() + node_row_bound() + 110 + 69 == 7259);

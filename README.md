@@ -6,7 +6,8 @@ Run `sh verify.sh --bootstrap /absolute/new/directory` with Rust 1.100.1.
 From the resulting directory use `C/compiler` with the ordinary arguments below,
 or `C/compiler --self compiler.o64 next` to regenerate program.rs and program.nodes.
 [The build](bootstrap/build.sh) assembles compiler.o64 from twelve .o64 files.
-The Rust seed interprets this source once. After A exits and is removed,
+Before the seed runs, `omega64-audit --compiler-source` checks the assembled
+source. The Rust seed interprets it once. After A exits and is removed,
 B compiles the same source into C, and C into D. Each generation is compiled
 in its own directory with only program.rs and Rust 2021. Publication requires
 byte equality of the Rust, node tables and executables. B and C are delivered.
@@ -179,10 +180,15 @@ count of `w >> 1`. The word `w` is `x` for `count` and `x >> 3` for
 `shell`. The `eyes` columns subtract the population count of
 `(x | (x >> 1)) & 0x0555555555555555` from 30.
 The division rows use `t = x - 1` for `quot` and `rem`, and `t = x` for
-`div` and `mod`. The quotient columns add `2 * ((t / 2) / y)` to the
-indicator that `2 * ((t / 2) % y) + t % 2 >= y`. The remainder columns
-subtract `(t / y) * y` from `x`. The divisor is positive in both
-conventions. The positive-remainder convention also requires `x > 0`.
+`div` and `mod`. Both conventions require `y > 0`. The first also
+requires `x > 0`. For each bit `k` from 0 through 63, let `p = t >> k`
+and `n = 2 * ((p >> 1) % y) + (p & 1)`. The generator tries `n - y`.
+Each quotient column records the final borrow. The quotient bit is one
+exactly when there is no borrow. At `k = 0`, subtracting `y` on success
+and zero otherwise gives `r = t % y`. The `mod` witness records that
+subtraction and `rem` records `r + 1`. The sound board includes every
+subtraction triple used in any trial, indexed by the two operand bits
+and the incoming borrow. For example, `div 8 6 0` uses all eight triples.
 The `times` columns add two partial products modulo `2^64`. They multiply
 `x` by the low 32 bits of `y` and by the high 32 bits of `y` in their original
 positions, respectively. The `tick` columns add 1 to the Euclidean division

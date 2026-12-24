@@ -27,7 +27,7 @@ pub enum InputError {
 }
 
 #[derive(Clone, Copy)]
-enum Scan {
+pub(crate) enum Scan {
     Line,
     Content,
     Blank,
@@ -41,10 +41,10 @@ use crate::business_render as render;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 proof fn spelling(s: &str)
-    requires s@.len() > 0,
+    requires 0 < s@.len() <= 9,
         forall |j:int| 0 <= j < s@.len() ==> 97 <= (#[trigger] s@[j]) as int <= 122
             || 48 <= s@[j] as int <= 57,
-    ensures render::mnemonic(s.spec_bytes()),
+    ensures render::mnemonic(s.spec_bytes()), s.spec_bytes().len() <= 9,
 {
     assert forall |j:int| 0 <= j < s@.len() implies ((#[trigger] s@[j]) as int) < 128 by {}
     assert(vstd::string::is_ascii(s));
@@ -58,8 +58,9 @@ proof fn spelling(s: &str)
 // Literal reveals supply character facts for the actual receiver table.
 pub(crate) proof fn mnemonic_at(k: int)
     requires 0 <= k < NAMES@.len(),
-    ensures render::mnemonic(NAMES@[k].spec_bytes()),
+    ensures render::mnemonic(NAMES@[k].spec_bytes()), NAMES@[k].spec_bytes().len() <= 9,
 {
+    if k >= 16 { later_mnemonic(k); return; }
     if k == 0 { reveal_strlit("pinch"); spelling(NAMES@[0]); }
     if k == 1 { reveal_strlit("coherence"); spelling(NAMES@[1]); }
     if k == 2 { reveal_strlit("transpose"); spelling(NAMES@[2]); }
@@ -76,6 +77,12 @@ pub(crate) proof fn mnemonic_at(k: int)
     if k == 13 { reveal_strlit("tick"); spelling(NAMES@[13]); }
     if k == 14 { reveal_strlit("plane"); spelling(NAMES@[14]); }
     if k == 15 { reveal_strlit("cell"); spelling(NAMES@[15]); }
+}
+
+proof fn later_mnemonic(k: int)
+    requires 16 <= k < NAMES@.len(),
+    ensures render::mnemonic(NAMES@[k].spec_bytes()), NAMES@[k].spec_bytes().len() <= 9,
+{
     if k == 16 { reveal_strlit("shell"); spelling(NAMES@[16]); }
     if k == 17 { reveal_strlit("conj"); spelling(NAMES@[17]); }
     if k == 18 { reveal_strlit("no11"); spelling(NAMES@[18]); }
@@ -95,7 +102,7 @@ pub(crate) proof fn mnemonic_at(k: int)
     if k == 32 { reveal_strlit("mulq"); spelling(NAMES@[32]); }
 }
 
-spec fn continues(b: u8, mode: Scan) -> bool {
+pub(crate) open spec fn continues(b: u8, mode: Scan) -> bool {
     let blank = b == 9 || b == 12 || b == 13 || b == 32;
     match mode {
         Scan::Line => b != 10,
@@ -106,14 +113,14 @@ spec fn continues(b: u8, mode: Scan) -> bool {
 }
 
 /// First byte that is outside this run, or the exclusive end.
-spec fn stop(s: Seq<u8>, p: int, end: int, mode: Scan) -> int
+pub(crate) open spec fn stop(s: Seq<u8>, p: int, end: int, mode: Scan) -> int
     decreases end - p,
 {
     if p >= end || !continues(s[p], mode) { p }
     else { stop(s, p + 1, end, mode) }
 }
 
-spec fn field(s: Seq<u8>, p: int, end: int) -> (int, int) {
+pub(crate) open spec fn field(s: Seq<u8>, p: int, end: int) -> (int, int) {
     let a = stop(s, p, end, Scan::Blank);
     (a, stop(s, a, end, Scan::Word))
 }
@@ -454,11 +461,131 @@ fn read_word(bytes: &[u8], target: bool) -> Option<(bool, u64)> {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-spec fn named(bytes: Seq<u8>, names: Seq<Seq<u8>>, op: u64) -> bool {
+pub open spec fn named(bytes: Seq<u8>, names: Seq<Seq<u8>>, op: u64) -> bool {
     &&& 1 <= op <= names.len()
     &&& bytes.len() > 0 && bytes == names[op as int - 1]
     &&& forall |j: int| 0 <= j < op - 1 ==> bytes != #[trigger] names[j]
 }
+
+// The audit supplies the literal bytes from front.o64 and the receiver's
+// catalogue. The compiler reads a name only after a nonzero table hit.
+pub open spec fn front_slot(word: Seq<u8>) -> u64
+    recommends word.len() >= 2,
+{
+    (word[0] as u64).wrapping_add((word.len() as u64).wrapping_mul(12))
+        .wrapping_sub((word.last() as u64) << 4) & 63
+}
+
+pub open spec fn front_hit(index: Seq<u8>, word: Seq<u8>) -> u64 {
+    if word.len() < 2 { 0 }
+    else { (index[front_slot(word) as int] as u64).wrapping_sub(48) }
+}
+
+pub open spec fn front_id(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>) -> u64 {
+    let op = front_hit(index, word);
+    if op != 0 && names[op - 1] == word { op } else { 0 }
+}
+
+proof fn slot_bound(word: Seq<u8>)
+    requires word.len() >= 2,
+    ensures front_slot(word) < 64,
+{
+    let n = (word[0] as u64).wrapping_add((word.len() as u64).wrapping_mul(12))
+        .wrapping_sub((word.last() as u64) << 4);
+    assert(n & 63u64 < 64u64) by(bit_vector);
+}
+
+spec fn indexed(index: Seq<u8>, names: Seq<Seq<u8>>, i: int) -> bool {
+    &&& names[i].len() >= 2
+    &&& front_hit(index, names[i]) == i + 1
+}
+
+proof fn index_sound(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>)
+    requires index.len() == 64, names.len() == 33,
+        forall |j:int| 0 <= j < 64 ==> (#[trigger] index[j] as u64).wrapping_sub(48) <= 33,
+        forall |i:int| 0 <= i < names.len() ==> #[trigger] indexed(index, names, i),
+    ensures
+        front_hit(index, word) <= names.len(),
+        forall |op: u64| #[trigger] named(word, names, op)
+            <==> op != 0 && front_id(index, names, word) == op,
+        front_id(index, names, word) == 0 <==>
+            forall |i:int| 0 <= i < names.len() ==> word != #[trigger] names[i],
+{
+    if word.len() >= 2 { slot_bound(word); }
+    let hit = front_hit(index, word);
+    assert(hit <= names.len());
+    assert forall |i:int| 0 <= i < names.len() && word == #[trigger] names[i]
+        implies hit == i + 1 && word.len() >= 2 by {
+        assert(indexed(index, names, i));
+    }
+    if hit != 0 && names[hit - 1] == word {
+        assert(named(word, names, hit));
+    } else {
+        assert forall |i:int| 0 <= i < names.len() implies word != #[trigger] names[i] by {}
+    }
+}
+
+pub open spec fn lookup_agrees(index: Seq<u8>, table: Seq<Seq<u8>>, word: Seq<u8>) -> bool {
+    &&& front_hit(index, word) <= table.len()
+    &&& forall |op: u64| #[trigger] named(word, table, op)
+        <==> op != 0 && front_id(index, table, word) == op
+    &&& front_id(index, table, word) == 0 <==>
+        forall |i:int| 0 <= i < table.len() ==> word != #[trigger] table[i]
+}
+}
+
+/// Check all offsets, including slots not reached by a known mnemonic.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> index.len() == 64 && names.len() == 33 &&
+        forall |word: Seq<u8>| #[trigger] lookup_agrees(index@, catalogue(names@), word),
+))]
+pub fn check_operation_index(index: &[u8], names: &[&[u8]]) -> bool {
+    if index.len() != 64 || names.len() != 33 {
+        return false;
+    }
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant j <= 64, index.len() == 64,
+            forall |k:int| 0 <= k < j ==> (#[trigger] index@[k] as u64).wrapping_sub(48) <= 33,
+        decreases 64 - j,
+    ))]
+    while j < 64 {
+        if (index[j] as u64).wrapping_sub(48) > 33 {
+            return false;
+        }
+        j += 1;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= names.len() == 33, index.len() == 64,
+            forall |k:int| 0 <= k < 64 ==> (#[trigger] index@[k] as u64).wrapping_sub(48) <= 33,
+            forall |k:int| 0 <= k < i ==> #[trigger] indexed(index@, catalogue(names@), k),
+        decreases names.len() - i,
+    ))]
+    while i < names.len() {
+        let word = names[i];
+        if word.len() < 2 {
+            return false;
+        }
+        let slot = (word[0] as u64).wrapping_add((word.len() as u64).wrapping_mul(12))
+            .wrapping_sub((word[word.len() - 1] as u64) << 4) & 63;
+        #[cfg(verus_keep_ghost)]
+        proof! { slot_bound(word@); assert(slot == front_slot(word@)); }
+        if (index[slot as usize] as u64).wrapping_sub(48) != i as u64 + 1 {
+            return false;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(indexed(index@, catalogue(names@), i as int)); }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let table = catalogue(names@);
+        assert forall |word: Seq<u8>| #[trigger] lookup_agrees(index@, table, word) by {
+            index_sound(index@, table, word);
+        }
+    }
+    true
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -899,4 +1026,192 @@ pub fn bind_inputs(
         && !nodes.is_empty() && nodes.len() <= 4096 && nodes.len() == goals.len()
         && check_file(source, names, nodes, goals, false)
         && check_file(expected, names, nodes, goals, true)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+// The VM records one-based physical lines even though references count only
+// statements. Blank and comment lines advance just the physical counter.
+#[verifier::opaque]
+pub(crate) closed spec fn lines(s: Seq<u8>, cells: Seq<u64>, p: int, i: int, line: int) -> bool
+    decreases s.len() - p,
+{
+    if p >= s.len() { p == s.len() && 11*i == cells.len() }
+    else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let skip = stop(s, p, end, Scan::Blank) == end;
+        &&& p < next <= s.len()
+        &&& skip || (0 <= 11*i && 11*i+10 < cells.len() && cells[11*i+10] == line+1)
+        &&& lines(s, cells, next, if skip { i } else { i+1 }, line+1)
+    }
+}
+
+// Expose one physical source line to the VM dispatch proof. Keep the
+// recursive definition and byte grammar here with the independent reader.
+pub(crate) proof fn advance_line(s:Seq<u8>,cells:Seq<u64>,p:int,i:int,line:int)
+    requires lines(s,cells,p,i,line),
+    ensures if p >= s.len() { p == s.len() && 11*i == cells.len() }
+    else {
+        let lf = stop(s,p,s.len() as int,Scan::Line);
+        let next = if lf < s.len() { lf+1 } else { lf };
+        let end = stop(s,p,lf,Scan::Content);
+        let skip = stop(s,p,end,Scan::Blank) == end;
+        &&& p < next <= s.len()
+        &&& !skip ==> 0 <= 11*i && 11*i+10 < cells.len() && cells[11*i+10] == line+1
+        &&& lines(s,cells,next,if skip {i} else {i+1},line+1)
+    },
+{
+    reveal(lines);
+}
+
+pub open spec fn packed_row(
+    cells: Seq<u64>, i: int, n: RawNode, g: Observation, v: crate::Layout,
+) -> bool {
+    let b = 11*i;
+    &&& 0 <= b && b+11 <= cells.len()
+    &&& cells[b] == n.op && cells[b+1] == n.refs
+    &&& cells[b+2] == n.x && cells[b+3] == n.y && cells[b+4] == n.z
+    &&& cells[b+5] == g.x && cells[b+6] == g.y && cells[b+7] == g.z
+    &&& cells[b+8] == g.out && cells[b+9] == crate::front_guard::view_word(Some(v))
+}
+
+pub closed spec fn bound_rows(
+    s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>,
+) -> bool {
+    &&& s.len() <= 524288 && cells.len() == 11*nodes.len()
+    &&& remaining(s, crate::business_verdict::names(), nodes, obs, false, 0, 0)
+    &&& lines(s, cells, 0, 0, 0)
+    &&& crate::business_graph::closed(nodes, obs)
+    &&& views.len() == nodes.len() && crate::business_graph::view_prefix(nodes, views)
+    &&& forall |i:int| 0 <= i < nodes.len() ==>
+        #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])
+}
+
+pub(crate) proof fn bound_lines(s:Seq<u8>, cells:Seq<u64>, nodes:Seq<RawNode>,
+    obs:Seq<Observation>, views:Seq<crate::Layout>)
+    requires bound_rows(s,cells,nodes,obs,views),
+    ensures s.len() <= 524288, lines(s,cells,0,0,0), cells.len() == 11*nodes.len(),
+{}
+
+pub proof fn bound_row(
+    s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>, i: int,
+)
+    requires bound_rows(s, cells, nodes, obs, views), 0 <= i < nodes.len(),
+    ensures crate::business_graph::closed(nodes, obs), views.len() == nodes.len(),
+        cells.len() == 11*nodes.len(), nodes[i].op == obs[i].op,
+        packed_row(cells, i, nodes[i], obs[i], views[i]),
+{
+    assert(crate::business_graph::closed_row(nodes, obs, i));
+}
+
+// A separately accepted source/goal pair cannot select a different graph,
+// even when two source rows evaluate to the same word.
+pub proof fn same_source_graph(
+    s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>, expected: Seq<u8>, other: Seq<RawNode>, goals: Seq<Observation>,
+)
+    requires bound_rows(s, cells, nodes, obs, views),
+        inputs(s, expected, other, goals, crate::business_verdict::names()),
+    ensures nodes == other,
+{
+    same_remaining(s, crate::business_verdict::names(), nodes, obs, other, goals, false, 0, 0);
+    vstd::assert_seqs_equal!(nodes, other);
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires s.len() <= 524288, cells.len() <= 45056,
+    ensures ok == lines(s@, cells@, 0, 0, 0),
+))]
+fn check_lines(s: &[u8], cells: &[u64]) -> bool {
+    let mut p = 0usize;
+    let mut i = 0usize;
+    let mut line = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant line <= p <= s.len() <= 524288, 11*i <= cells.len() <= 45056,
+            lines(s@, cells@, 0, 0, 0) == lines(s@, cells@, p as int, i as int, line as int),
+        decreases s.len() - p,
+    ))]
+    while p < s.len() {
+        let lf = scan(s, p, s.len(), Scan::Line);
+        let end = scan(s, p, lf, Scan::Content);
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal(lines); }
+        line += 1;
+        if scan(s, p, end, Scan::Blank) != end {
+            if 11*i+10 >= cells.len() || cells[11*i+10] != line as u64 {
+                return false;
+            }
+            i += 1;
+        }
+        p = if lf < s.len() { lf+1 } else { lf };
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(lines); }
+    11*i == cells.len()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires i < 4096, 11*i+11 <= cells.len(),
+    ensures ok == packed_row(cells@, i as int, n, g, v),
+))]
+fn check_packed(cells: &[u64], i: usize, n: RawNode, g: Observation, v: crate::Layout) -> bool {
+    let b = 11*i;
+    let tag: u64 = match v {
+        crate::Layout::Word => 0,
+        crate::Layout::Matrix => 1,
+        crate::Layout::Board => 2,
+        crate::Layout::Cell => 3,
+        crate::Layout::Prime => 4,
+        crate::Layout::Bool => 5,
+        crate::Layout::Signed => 6,
+        crate::Layout::Slots => 7,
+    };
+    cells[b] == n.op && cells[b+1] == n.refs
+        && cells[b+2] == n.x && cells[b+3] == n.y && cells[b+4] == n.z
+        && cells[b+5] == g.x && cells[b+6] == g.y && cells[b+7] == g.z
+        && cells[b+8] == g.out && cells[b+9] == tag
+}
+
+/// Validate the VM parse buffer against the original source. Both projections
+/// may come from the untrusted buffer. No independent goal file is required.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_some() ==> bound_rows(source@, cells@, nodes@, obs@, r.unwrap()@),
+))]
+pub fn bind_parsed_rows(
+    source: &[u8], cells: &[u64], nodes: &[RawNode], obs: &[Observation],
+) -> Option<Vec<crate::Layout>> {
+    if source.len() > 524288 || nodes.is_empty() || nodes.len() > 4096
+        || obs.len() != nodes.len() || cells.len() != 11*nodes.len() {
+        return None;
+    }
+    let names = crate::business_verdict::receiver_labels();
+    if !check_file(source, &names, nodes, obs, false) || !check_lines(source, cells)
+        || crate::business_graph::check_observations(nodes, obs).is_err() {
+        return None;
+    }
+    let views = match crate::business_graph::graph_views(nodes) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= nodes.len() <= 4096, cells.len() == 11*nodes.len(),
+            obs.len() == nodes.len() == views.len(),
+            forall |j:int| 0 <= j < i ==>
+                #[trigger] packed_row(cells@, j, nodes@[j], obs@[j], views@[j]),
+        decreases nodes.len() - i,
+    ))]
+    while i < nodes.len() {
+        if !check_packed(cells, i, nodes[i], obs[i], views[i]) {
+            return None;
+        }
+        i += 1;
+    }
+    Some(views)
 }

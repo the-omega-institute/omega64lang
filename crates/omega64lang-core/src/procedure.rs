@@ -51,6 +51,48 @@ pub struct Function {
     pub code: Vec<Instruction>,
 }
 
+#[derive(Debug)]
+pub enum FetchFault {
+    Index,
+    Frame,
+    Depth { pos: usize, expected: usize, actual: usize },
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn fetched(code: Seq<Instruction>, frame: ReplayFrame, words: int,
+    result: Result<(Instruction, usize), FetchFault>) -> bool {
+    if frame.pc >= code.len() { result == Err(FetchFault::Index) }
+    else if words < frame.base { result == Err(FetchFault::Frame) }
+    else {
+        let i = code[frame.pc as int];
+        let height = words - frame.base;
+        if height == i.depth { result == Ok((i, i.depth)) }
+        else { result == Err(FetchFault::Depth {
+            pos: i.pos, expected: i.depth, actual: height as usize,
+        }) }
+    }
+}
+}
+
+/// Read only the active frame's suffix. A bad depth is a counted attempt,
+/// whereas a missing PC or frame is rejected before an instruction is reached.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures fetched(code@, frame, words as int, out),
+))]
+pub fn fetch_instruction(code: &[Instruction], frame: ReplayFrame, words: usize)
+    -> Result<(Instruction, usize), FetchFault>
+{
+    if frame.pc >= code.len() { return Err(FetchFault::Index); }
+    let ins = code[frame.pc];
+    let Some(local) = crate::charge(words, frame.base) else { return Err(FetchFault::Frame); };
+    if !crate::audit_rules::stack_matches(local, ins.depth) {
+        return Err(FetchFault::Depth { pos: ins.pos, expected: ins.depth, actual: local });
+    }
+    Ok((ins, local))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Closing {
     End(usize),
@@ -241,7 +283,7 @@ pub open spec fn successors(code: Seq<Instruction>, pc: int, height: int) -> boo
     requires id < fs.len(),
     ensures out == effect(kind, id as int, slots, fs@, ops@),
 ))]
-fn stack_effect(kind: Kind, id: usize, slots: usize, fs: &[Function],
+pub(crate) fn stack_effect(kind: Kind, id: usize, slots: usize, fs: &[Function],
     ops: &[(&str, usize, usize)]) -> Option<(usize, usize)> {
     match kind {
         Kind::Local(op) => {
@@ -327,6 +369,8 @@ pub open spec fn valid_program(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires id < fs.len(),
     ensures out.is_ok() ==> valid_function(fs@, ops@, id as int),
+        out.is_ok() ==> fs@[id as int].code@.len() <= usize::MAX,
+        out.is_err() ==> out.unwrap_err() <= fs@[id as int].code@.len(),
 ))]
 fn check_function(fs: &[Function], ops: &[(&str, usize, usize)], id: usize) -> Result<(), usize> {
     let f = &fs[id];
@@ -368,6 +412,13 @@ fn check_function(fs: &[Function], ops: &[(&str, usize, usize)], id: usize) -> R
 /// not taken on this particular input. Errors identify a function and pc.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_ok() ==> valid_program(fs@, ops@),
+        out.is_ok() ==> forall |i: int| 0 <= i < fs.len() ==>
+            #[trigger] fs@[i].code@.len() <= usize::MAX,
+        out.is_err() ==> ({
+            let (id, pc) = out.unwrap_err();
+            if fs.len() == 0 { id == 0 && pc == 0 }
+            else { id < fs.len() && pc <= fs@[id as int].code@.len() }
+        }),
 ))]
 pub fn check_program(fs: &[Function], ops: &[(&str, usize, usize)]) -> Result<(), (usize, usize)> {
     if fs.is_empty() || fs[fs.len() - 1].args != 0 { return Err((0, 0)); }
@@ -375,6 +426,7 @@ pub fn check_program(fs: &[Function], ops: &[(&str, usize, usize)]) -> Result<()
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant id <= fs.len(), fs.len() > 0, fs@.last().args == 0,
             forall |i: int| 0 <= i < id ==> #[trigger] valid_function(fs@, ops@, i),
+            forall |i: int| 0 <= i < id ==> #[trigger] fs@[i].code@.len() <= usize::MAX,
         decreases fs.len() - id,
     ))]
     while id < fs.len() {
@@ -382,6 +434,127 @@ pub fn check_program(fs: &[Function], ops: &[(&str, usize, usize)]) -> Result<()
         id += 1;
     }
     Ok(())
+}
+
+/// Owned inputs to the first dispatch. Nothing from an earlier run is reused.
+pub struct ReplayStart {
+    pub id: usize,
+    pub frame: ReplayFrame,
+    pub slots: [ReplayWord; 64],
+    pub stack: Vec<ReplayWord>,
+    pub heap: ReplayHeap,
+    pub segment: ReplaySegment,
+    pub fuel: usize,
+}
+
+#[derive(Debug)]
+pub enum StartFault {
+    Control(usize, usize),
+    Heap(HeapFault),
+    Fuel,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl ReplayStart {
+    pub open spec fn initial(&self, fs: Seq<Function>, bytes: Seq<u8>, budget: usize) -> bool {
+        &&& valid_program(fs, PRIMITIVES@)
+        &&& forall |i: int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX
+        &&& self.id + 1 == fs.len()
+        &&& self.frame == (ReplayFrame { pc: 0, base: 0, depth: 1 })
+        &&& self.stack@.len() == 0
+        &&& forall |i: int| 0 <= i < 64 ==>
+            #[trigger] self.slots@[i] == (ReplayWord { value: 0, origin: None })
+        &&& self.fuel + 3 == budget
+        &&& self.segment.shaped() && self.segment.number() == 0 && self.segment.nodes().len() == 0
+        &&& self.heap.valid() && self.heap.words().len() == 4
+        &&& self.heap.words()[1]@ == Seq::new(bytes.len(), |i: int| bytes[i] as u64)
+        &&& self.heap.words()[2]@.len() == 0 && self.heap.words()[3]@.len() == 0
+        &&& self.heap.active() == bytes.len() && self.heap.high() == bytes.len()
+        &&& self.heap.used() == bytes.len()
+    }
+}
+}
+
+/// Validate the graph before allocating or charging the root frame.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures match out {
+        Ok(root) => root.initial(fs@, bytes@, budget),
+        Err(StartFault::Control(id, pc)) => if fs.len() == 0 { id == 0 && pc == 0 }
+            else { id < fs.len() && pc <= fs@[id as int].code@.len() },
+        Err(StartFault::Heap(e)) => valid_program(fs@, PRIMITIVES@) && e == HeapFault::Cells
+            && bytes.len() > crate::buffer_rules::MEMORY_BYTES / crate::buffer_rules::WORD_BYTES,
+        Err(StartFault::Fuel) => valid_program(fs@, PRIMITIVES@) && budget < 3
+            && bytes.len() <= crate::buffer_rules::MEMORY_BYTES / crate::buffer_rules::WORD_BYTES,
+    },
+))]
+pub fn begin_replay(fs: &[Function], bytes: &[u8], budget: usize) -> Result<ReplayStart, StartFault> {
+    if let Err((id, pc)) = check_program(fs, &PRIMITIVES) {
+        return Err(StartFault::Control(id, pc));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { crate::buffer_rules::replay_limits(); }
+    let mut heap = crate::buffer_rules::empty_replay_heap();
+    if let Err(e) = heap.allocate(bytes) { return Err(StartFault::Heap(e)); }
+    if let Err(e) = heap.allocate(&[]) { return Err(StartFault::Heap(e)); }
+    if let Err(e) = heap.allocate(&[]) { return Err(StartFault::Heap(e)); }
+    let mut fuel = budget;
+    if !crate::control::debit_replay_ticks(&mut fuel, 3) { return Err(StartFault::Fuel); }
+    Ok(ReplayStart {
+        id: fs.len() - 1,
+        frame: ReplayFrame { pc: 0, depth: 1, base: 0 },
+        slots: [literal(0); 64],
+        stack: Vec::new(),
+        heap,
+        segment: crate::scalar_closure::empty_segment(),
+        fuel,
+    })
+}
+
+#[derive(Debug)]
+pub enum FinishFault {
+    Stack,
+    Nonzero(u64),
+    Seal(SealFault),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn completed(stack: Seq<ReplayWord>, s: &ReplaySegment, t: &ReplaySegment,
+    out: Result<Option<Seal>, FinishFault>) -> bool {
+    if stack.len() != 1 {
+        *t == *s && out == Err(FinishFault::Stack)
+    } else if stack[0].value != 0 {
+        *t == *s && out == Err(FinishFault::Nonzero(stack[0].value))
+    } else if s.nodes().len() == 0 {
+        *t == *s && out == Ok(None)
+    } else {
+        match out {
+            Ok(Some(receipt)) => s.sealed(t, Ok(receipt)),
+            Err(FinishFault::Seal(e)) => s.sealed(t, Err(e)),
+            _ => false,
+        }
+    }
+}
+}
+
+/// Preserve the main return diagnostic before attempting the last seal.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(segment).shaped(),
+    ensures final(segment).shaped(), completed(stack@, old(segment), final(segment), out),
+))]
+pub fn finish_replay(stack: &[ReplayWord], segment: &mut ReplaySegment)
+    -> Result<Option<Seal>, FinishFault>
+{
+    let Some(word) = crate::control::return_word(stack, 0) else {
+        return Err(FinishFault::Stack);
+    };
+    if word.value != 0 { return Err(FinishFault::Nonzero(word.value)); }
+    if segment.rows() == 0 { return Ok(None); }
+    match segment.seal() {
+        Ok(s) => Ok(Some(s)),
+        Err(e) => Err(FinishFault::Seal(e)),
+    }
 }
 
 #[cfg(verus_keep_ghost)]
@@ -533,7 +706,14 @@ pub proof fn path_depth(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: i
     destination_arrived(fs, ops, id, p);
 }
 
-proof fn destination_arrived(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int, p: Point)
+/// Export the numeric limit to proofs outside this module, where
+/// the executable constant in arrived is opaque.
+pub proof fn arrived_height(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int, p: Point)
+    requires 0 <= id < fs.len(), arrived(fs,ops,id,p),
+    ensures p.height <= 128,
+{}
+
+pub proof fn destination_arrived(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int, p: Point)
     requires valid_program(fs, ops), 0 <= id < fs.len(),
         destination(fs[id].code@, p.pc as int, p.height as int),
     ensures arrived(fs, ops, id, p),
@@ -789,6 +969,34 @@ pub open spec fn committed<E>(fs: Seq<Function>, ops: Seq<(&str, usize, usize)>,
     &&& step_result(fs, id, ready, b, Ok::<ReplayProgress<ReplayWord>, E>(ReplayProgress::Moved))
 }
 
+/// A committed step preserves the frame bounds and reduces the remaining budget.
+pub proof fn committed_progress<E>(
+    fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int,
+    a: ReplayState, ready: ReplayState, b: ReplayState,
+)
+    requires valid_program(fs, ops), 0 <= id < fs.len(), fs[id].code@.len() <= usize::MAX,
+        a.frame.base <= a.stack.len(), arrived(fs, ops, id, point(a)),
+        committed::<E>(fs, ops, id, a, ready, b),
+    ensures arrived(fs, ops, id, point(b)),
+        b.frame.depth == a.frame.depth, b.frame.base == a.frame.base,
+        b.frame.base <= b.stack.len(), b.fuel <= a.fuel,
+        remaining(fs[id].code@, b) < remaining(fs[id].code@, a),
+{
+    let code = fs[id].code@;
+    dispatch_step::<E>(fs, ops, id, a, ready, b, Ok(ReplayProgress::Moved));
+    let x = a.frame.pc as int;
+    let y = b.frame.pc as int;
+    let u = if code[x].kind == Kind::Loop { 0nat } else { (code.len() - x) as nat };
+    let v = if code[y].kind == Kind::Loop { 0nat } else { (code.len() - y) as nat };
+    if b.fuel == a.fuel {
+        assert(code[x].kind != Kind::Loop);
+        assert(y > x || code[y].kind == Kind::Loop);
+        assert(v < u);
+    }
+    decrease(code.len(), a.fuel as nat, b.fuel as nat, u, v);
+    assert(remaining(code, b) < remaining(code, a));
+}
+
 pub proof fn bounded_prefix<E>(
     fs: Seq<Function>, ops: Seq<(&str, usize, usize)>, id: int,
     states: Seq<ReplayState>, ready: Seq<ReplayState>, last: nat,
@@ -810,7 +1018,6 @@ pub proof fn bounded_prefix<E>(
     }),
     decreases last,
 {
-    let code = fs[id].code@;
     let b = states[last as int];
     assert(valid_function(fs, ops, id));
     if last == 0 {
@@ -825,18 +1032,7 @@ pub proof fn bounded_prefix<E>(
         }
         bounded_prefix::<E>(fs, ops, id, states, ready, j);
         assert(committed::<E>(fs, ops, id, states[i], ready[i], states[i+1]));
-        dispatch_step::<E>(fs, ops, id, a, ready[i], b, Ok(ReplayProgress::Moved));
-        let x = a.frame.pc as int;
-        let y = b.frame.pc as int;
-        let u = if code[x].kind == Kind::Loop { 0nat } else { (code.len() - x) as nat };
-        let v = if code[y].kind == Kind::Loop { 0nat } else { (code.len() - y) as nat };
-        if b.fuel == a.fuel {
-            assert(code[x].kind != Kind::Loop);
-            assert(y > x || code[y].kind == Kind::Loop);
-            assert(v < u);
-        }
-        decrease(code.len(), a.fuel as nat, b.fuel as nat, u, v);
-        assert(remaining(code, b) < remaining(code, a));
+        committed_progress::<E>(fs, ops, id, a, ready[i], b);
     }
 }
 }
@@ -1012,6 +1208,37 @@ pub open spec fn data_effect(kind: Kind, ops: Seq<(&str, usize, usize)>, base: u
         Some((take, give, ticks)) => base + take <= stack.len()
             && after.len() == stack.len() - take + give && fuel == left + ticks,
         None => false,
+    }
+}
+
+/// Stack shape after a successful primitive, retaining the entire unconsumed prefix.
+pub open spec fn result_stack(kind: Kind, stack: Seq<ReplayWord>, after: Seq<ReplayWord>) -> bool {
+    match kind {
+        Kind::Op(i) => {
+            let n = stack.len() - PRIMITIVES@[i as int].1;
+            after == if PRIMITIVES@[i as int].2 == 1 { stack.take(n).push(after.last()) }
+                else { stack.take(n) }
+        },
+        _ => true,
+    }
+}
+
+proof fn result_stack_from_output(kind: Kind, stack: Seq<ReplayWord>, after: Seq<ReplayWord>,
+    output: Option<ReplayWord>)
+    requires {
+        let cost = data_cost(kind, PRIMITIVES@);
+        let (take, give, _) = cost.unwrap();
+        let prefix = stack.take(stack.len() - take);
+        &&& cost.is_some()
+        &&& give == if output.is_some() { 1nat } else { 0nat }
+        &&& after == match output { Some(word) => prefix.push(word), None => prefix }
+    },
+    ensures result_stack(kind, stack, after),
+{
+    if let Some(word) = output {
+        let prefix = stack.take(stack.len() - data_cost(kind, PRIMITIVES@).unwrap().0);
+        assert(after == prefix.push(word));
+        assert(after.last() == word);
     }
 }
 
@@ -1458,6 +1685,7 @@ pub open spec fn raw_instruction(kind: Kind, old_seg: &ReplaySegment, next: &Rep
             old(stack)@, final(stack)@, *old(fuel), *final(fuel), result.unwrap()),
         result.is_some() && result.unwrap().0.is_ok() ==> data_effect(kind, PRIMITIVES@, base,
             old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+        result.is_some() && result.unwrap().0.is_ok() ==> result_stack(kind, old(stack)@, final(stack)@),
 ))]
 pub fn raw_step(kind: Kind, seg: &mut ReplaySegment,
     stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize,
@@ -1489,6 +1717,10 @@ pub fn raw_step(kind: Kind, seg: &mut ReplaySegment,
     proof! {
         assert(can_invoke(kind, PRIMITIVES@, 0, base, before, initial));
         assert(raw_completion(kind, &prior, seg, before, stack@, initial, *fuel, r, out));
+        if out.0.is_ok() {
+            let output = match r { Ok((word, _)) => Some(word), Err(_) => None };
+            result_stack_from_output(kind, before, stack@, output);
+        }
     }
     Some(out)
 }
@@ -1557,6 +1789,7 @@ pub open spec fn numeric_instruction(i: usize, prev: &ReplaySegment, next: &Repl
             && *final(fuel) == *old(fuel),
         result.is_some() && result.unwrap().0.is_ok() ==> data_effect(kind, PRIMITIVES@, base,
             old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+        result.is_some() && result.unwrap().0.is_ok() ==> result_stack(kind, old(stack)@, final(stack)@),
         forall |w: ReplayWord| #[trigger] expansion::sourced(old(seg), w) ==> expansion::sourced(final(seg), w),
         match kind {
             Kind::Op(i) if i <= 11 => {
@@ -1608,8 +1841,218 @@ pub fn numeric_step(kind: Kind, seg: &mut ReplaySegment,
     proof! {
         assert(can_invoke(kind, PRIMITIVES@, 0, base, before, initial));
         assert(numeric_completion(i, &prior, seg, before, stack@, initial, *fuel, r, out));
+        if out.0.is_ok() {
+            let output = match r { Ok((_, Some((word, _)))) => Some(word), _ => None };
+            result_stack_from_output(kind, before, stack@, output);
+        }
     }
     Some(out)
+}
+
+pub const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
+pub const RUST_NAME: &[u8; 10] = &[b'p', b'r', b'o', b'g', b'r', b'a', b'm', b'.', b'r', b's'];
+pub const NODES_NAME: &[u8; 13] = b"program.nodes";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveFault {
+    Name,
+    NonByte,
+    TooLarge(bool),
+    Duplicate(bool),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SavedFile {
+    pub nodes: bool,
+    pub bytes: Vec<u8>,
+}
+
+pub type SaveResult = Result<SavedFile, DataFault<SaveFault>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(crate) proof fn rust_output_name()
+    ensures RUST_NAME@ == seq![b'p', b'r', b'o', b'g', b'r', b'a', b'm', b'.', b'r', b's'],
+{}
+
+/// The data handle has already passed the guard on the first pop.
+pub open spec fn save_plan(h: &ReplayHeap, name: u64, data: u64, limit: usize,
+    present: (bool, bool)) -> Result<(bool, Seq<u8>), DataFault<SaveFault>>
+    recommends 0 < data < h.words().len(),
+{
+    let n = if 0 < name < h.words().len() { h.words()[name as int]@ } else { Seq::empty() };
+    let d = h.words()[data as int]@;
+    let nodes = byte_values(n) == NODES_NAME@;
+    if name > usize::MAX { Err(DataFault::Index) }
+    else if !(0 < name < h.words().len()) { Err(DataFault::Handle(name)) }
+    else if !byte_cells(n) { Err(DataFault::Host(SaveFault::NonByte)) }
+    else if !nodes && byte_values(n) != RUST_NAME@ { Err(DataFault::Host(SaveFault::Name)) }
+    else if d.len() > limit { Err(DataFault::Host(SaveFault::TooLarge(nodes))) }
+    else if (if nodes { present.1 } else { present.0 }) {
+        Err(DataFault::Host(SaveFault::Duplicate(nodes)))
+    }
+    else if !byte_cells(d) { Err(DataFault::Host(SaveFault::NonByte)) }
+    else { Ok((nodes, byte_values(d))) }
+}
+
+pub open spec fn save_transition(h: &ReplayHeap, base: usize, before: Seq<ReplayWord>,
+    fuel: usize, limit: usize, present: (bool, bool), after: Seq<ReplayWord>, left: usize,
+    result: SaveResult) -> bool {
+    if base > before.len() {
+        result == Err(DataFault::Frame) && after == before && left == fuel
+    } else {
+        let status = argument_status::<SaveFault>(24, 2, h.words().len() as usize, base, before, fuel);
+        &&& after == before.take(before.len() - status.1)
+        &&& left + status.2 == fuel
+        &&& match status.0 {
+            Err(e) => result == Err(e),
+            Ok(()) => {
+                let data = before.last().value;
+                &&& base + 2 <= before.len() && 0 < data < h.words().len()
+                &&& after == before.take(before.len()-2) && left + 3 == fuel
+                &&& save_plan(h, before[before.len()-2].value, data, limit, present)
+                    == match result {
+                        Ok(file) => Ok((file.nodes, file.bytes@)),
+                        Err(e) => Err(e),
+                    }
+            },
+        }
+    }
+}
+}
+
+/// Check and snapshot the file. Only the host owns the destination map.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures save_transition(h, base, old(stack)@, *old(fuel), limit, present,
+            final(stack)@, *final(fuel), out),
+        *final(fuel) <= *old(fuel),
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+))]
+pub fn save_step(h: &ReplayHeap, stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize,
+    limit: usize, present: (bool, bool)) -> SaveResult
+{
+    if base > stack.len() { return Err(DataFault::Frame); }
+    let buffers = h.buffers();
+    let mut args = [literal(0); 4];
+    arguments(24, 2, buffers.len(), stack, &mut args, base, fuel)?;
+    let name = args[0].value;
+    if name > usize::MAX as u64 { return Err(DataFault::Index); }
+    if !crate::audit_rules::valid_handle(name as usize, buffers.len()) {
+        return Err(DataFault::Handle(name));
+    }
+    let Some(label) = replay_bytes(&buffers[name as usize]) else {
+        return Err(DataFault::Host(SaveFault::NonByte));
+    };
+    let nodes = crate::audit_rules::first_difference(NODES_NAME, &label).is_none();
+    if !nodes && crate::audit_rules::first_difference(RUST_NAME, &label).is_some() {
+        return Err(DataFault::Host(SaveFault::Name));
+    }
+    let data = &buffers[args[1].value as usize];
+    if data.len() > limit { return Err(DataFault::Host(SaveFault::TooLarge(nodes))); }
+    let exists = if nodes { present.1 } else { present.0 };
+    if exists { return Err(DataFault::Host(SaveFault::Duplicate(nodes))); }
+    match replay_bytes(data) {
+        Some(bytes) => Ok(SavedFile { nodes, bytes }),
+        None => Err(DataFault::Host(SaveFault::NonByte)),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// A fail instruction either stops while taking its argument or supplies
+/// the entire original word for diagnosis. Neither outcome can dispatch.
+pub open spec fn fail_transition(base: usize, before: Seq<ReplayWord>, fuel: usize,
+    after: Seq<ReplayWord>, left: usize, fault: DataFault<ReplayWord>) -> bool {
+    if base > before.len() {
+        fault == DataFault::Frame && after == before && left == fuel
+    } else {
+        let status = argument_status::<ReplayWord>(23, 1, 0, base, before, fuel);
+        &&& after == before.take(before.len() - status.1)
+        &&& left + status.2 == fuel
+        &&& fault == match status.0 {
+            Ok(()) => DataFault::Host(before.last()),
+            Err(e) => e,
+        }
+    }
+}
+}
+
+/// Unlike a generic zero-result callback, fail can never succeed.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(fault =>
+    ensures
+        fail_transition(base, old(stack)@, *old(fuel), final(stack)@, *final(fuel), fault),
+        *final(fuel) <= *old(fuel),
+        base <= old(stack)@.len() ==> frame_prefix(old(stack)@, final(stack)@, base as nat),
+))]
+pub fn fail_step(stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize)
+    -> DataFault<ReplayWord>
+{
+    if base > stack.len() { return DataFault::Frame; }
+    let mut args = [literal(0); 4];
+    match arguments(23, 1, 0, stack, &mut args, base, fuel) {
+        Err(fault) => fault,
+        Ok(()) => DataFault::Host(args[0]),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn byte_cells(cells: Seq<u64>) -> bool {
+    forall |i: int| 0 <= i < cells.len() ==> #[trigger] cells[i] <= 255
+}
+
+pub open spec fn byte_values(cells: Seq<u64>) -> Seq<u8> {
+    Seq::new(cells.len(), |i: int| cells[i] as u8)
+}
+}
+
+/// Decode buffer cells in order, rejecting any cell outside the byte range.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() <==> byte_cells(cells@),
+        out.is_some() ==> out.unwrap()@ == byte_values(cells@),
+))]
+pub fn replay_bytes(cells: &[u64]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= cells.len(),
+            forall |j: int| 0 <= j < i ==> #[trigger] cells@[j] <= 255,
+            bytes@ == Seq::new(i as nat, |j: int| cells@[j] as u8),
+        decreases cells.len() - i,
+    ))]
+    while i < cells.len() {
+        let cell = cells[i];
+        if cell > 255 {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(cells@[i as int] > 255);
+                assert(!byte_cells(cells@));
+            }
+            return None;
+        }
+        bytes.push(cell as u8);
+        i += 1;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(ext_equal(bytes@, Seq::new(i as nat, |j: int| cells@[j] as u8)));
+        }
+    }
+    Some(bytes)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The local arm returns before invoking the host or advancing the PC.
+pub open spec fn local_attempt<E>(op: Local, base: usize, stack: Seq<ReplayWord>,
+    slots: Seq<ReplayWord>, fuel: usize, after: Seq<ReplayWord>, locals: Seq<ReplayWord>,
+    left: usize, out: Result<(), DataFault<E>>) -> bool {
+    let status = crate::control::local_status(op, slots.len(), base, stack.len(), fuel);
+    &&& out == match status { Ok(()) => Ok(()), Err(e) => Err(DataFault::Local(e)) }
+    &&& out.is_err() ==> after == stack && locals == slots
+    &&& left as int == if crate::control::local_slot_ok(op, slots.len())
+        && base <= stack.len() && fuel > 0 { fuel as int - 1 } else { fuel as int }
+}
 }
 
 /// The host receives a copy of the inputs. It cannot mutate the operand
@@ -1637,16 +2080,8 @@ pub fn numeric_step(kind: Kind, seg: &mut ReplaySegment,
             _ => true,
         },
         match kind {
-            Kind::Local(op) => {
-                let status = crate::control::local_status(op, old(slots)@.len(), base,
-                    old(stack)@.len(), *old(fuel));
-                &&& out == match status { Ok(()) => Ok(()), Err(e) => Err(DataFault::Local(e)) }
-                &&& out.is_err() ==> final(stack)@ == old(stack)@ && final(slots)@ == old(slots)@
-                &&& *final(fuel) as int == if crate::control::local_slot_ok(op, old(slots)@.len())
-                    && base <= old(stack)@.len() && *old(fuel) > 0 {
-                    *old(fuel) as int - 1
-                } else { *old(fuel) as int }
-            },
+            Kind::Local(op) => local_attempt(op, base, old(stack)@, old(slots)@,
+                *old(fuel), final(stack)@, final(slots)@, *final(fuel), out),
             _ => out.is_ok() ==> can_invoke(kind, ops@, buffers, base, old(stack)@, *old(fuel)),
         },
         !matches!(kind, Kind::Local(_))
@@ -1666,6 +2101,7 @@ pub fn numeric_step(kind: Kind, seg: &mut ReplaySegment,
         out.is_err() ==> final(slots)@ == old(slots)@,
         out.is_ok() ==> data_effect(kind, ops@, base,
             old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+        out.is_ok() && ops@ == PRIMITIVES@ ==> result_stack(kind, old(stack)@, final(stack)@),
         out.is_ok() ==> match kind {
             Kind::Local(op) => final(stack)@ == crate::control::local_stack(op, old(stack)@, old(slots)@)
                 && final(slots)@ == crate::control::local_slots(op, old(stack)@, old(slots)@),
@@ -1748,6 +2184,9 @@ pub fn data_step<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWor
         assert(cost.0 == take && cost.1 == give);
         assert(exists |a: [ReplayWord; 4], result: Option<ReplayWord>| #[trigger]
             delivered(host, before, stack@, cost.0, cost.1, a, result));
+        if ops@ == PRIMITIVES@ {
+            result_stack_from_output(kind, before, stack@, output);
+        }
     }
     Ok(())
 }
@@ -1783,4 +2222,57 @@ pub proof fn data_transition<E>(
     assert(prepared(fs, ops, id, a, ready));
     dispatch_step(fs, ops, id, a, ready, b, out);
 }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The callee uses the declared prefix of a fresh array. Entries in
+/// the argument range retain the complete word, including its source.
+pub open spec fn entered(fs: Seq<Function>, caller: usize, callee: usize, a: ReplayState,
+    child: ReplayState, slots: Seq<ReplayWord>) -> bool {
+    let f = fs[callee as int];
+    let n = f.args;
+    let base = child.frame.base;
+    &&& callee < fs.len()
+    &&& crate::control::shared_call_allowed(caller, callee, n, a.frame.depth, a.frame.base, a.stack.len())
+    &&& child.frame.pc == 0 && child.frame.depth == a.frame.depth + 1
+    &&& child.fuel + n == a.fuel && base + n == a.stack.len()
+    &&& child.stack == a.stack.take(base as int) && base == child.stack.len()
+    &&& slots.len() == f.slots
+    &&& forall |i:int| 0 <= i < slots.len() ==> #[trigger] slots[i] ==
+        if i < n { a.stack[base+i] } else { ReplayWord { value: 0, origin: None } }
+}
+}
+
+/// None denotes an unknown callee. Invalid frame shape and exhausted
+/// argument fuel keep their distinct VM diagnostics.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out.is_none() == (callee >= fs@.len()),
+        *final(fuel) <= *old(fuel),
+        final(stack)@ == old(stack)@.take(old(stack)@.len() - (*old(fuel) - *final(fuel))),
+        match out {
+            None => *final(fuel) == *old(fuel),
+            Some(Err(Fault::Stack)) => *final(fuel) == *old(fuel)
+                && !crate::control::shared_call_allowed(caller, callee, fs@[callee as int].args,
+                    parent.depth, parent.base, old(stack)@.len()),
+            Some(Err(Fault::Fuel)) => *final(fuel) == 0 && *old(fuel) < fs@[callee as int].args
+                && crate::control::shared_call_allowed(caller, callee, fs@[callee as int].args,
+                    parent.depth, parent.base, old(stack)@.len()),
+            Some(Ok(frame)) => fs@[callee as int].slots <= 64 ==> entered(fs@, caller, callee,
+                ReplayState { frame: parent, stack: old(stack)@, fuel: *old(fuel) },
+                ReplayState { frame, stack: final(stack)@, fuel: *final(fuel) },
+                final(slots)@.take(fs@[callee as int].slots as int)),
+        },
+))]
+pub fn enter_function(fs: &[Function], caller: usize, callee: usize, parent: ReplayFrame,
+    stack: &mut Vec<ReplayWord>, slots: &mut [ReplayWord; 64], fuel: &mut usize)
+    -> Option<Result<ReplayFrame, Fault>>
+{
+    if callee >= fs.len() { return None; }
+    let n = fs[callee].args;
+    *slots = [literal(0); 64];
+    let result = crate::control::enter_replay_child(stack, slots, caller, callee, n, parent, fuel);
+    Some(result)
 }

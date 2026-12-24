@@ -19,12 +19,11 @@ mod tests;
 mod meter;
 
 use omega64lang_core::audit_rules::first_difference;
+use omega64lang_core::procedure::ARTIFACT_LIMIT;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
-
-const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 
 // verus-boundary 5e46859bc0fa22f288456231cb20ff097207a75167ac67e5a4ac784eec1aa813 从文件起始坐标调用首差诊断。
 fn compare(subject: &str, expected: &[u8], actual: &[u8]) -> Result<(), String> {
@@ -125,6 +124,79 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+// verus-boundary af5f47b202981f5cdf7db215d57ab4fa9c07180dd385c35447d75d1590715016 在已解析函数图上定位唯一调用、外层循环与读行位置，交给分派检查器，返回已检查的循环头、调用点和回边或源码错误。
+fn clock_call(program:&[source::Function],parent:usize,clock:usize)
+    -> Result<(usize,usize,usize), &'static str> {
+    use omega64lang_core::{control::Local,front_guard::check_clock_dispatch};
+    use source::Kind;
+    let unique = "expected one clock_board call in sel_column_proofs";
+    let invalid = "clock_board must use the checked tick dispatch and resolved row fields";
+    let mut sites = program.iter().enumerate().flat_map(|(id, f)| {
+        f.code.iter().enumerate().filter_map(move |(pc, ins)| {
+            (ins.kind == Kind::Call(clock)).then_some((id, pc))
+        })
+    });
+    let (caller,call) = sites.next().ok_or(unique)?;
+    if caller != parent || sites.next().is_some() { return Err(unique); }
+    let c = &program[caller].code;
+    let head = c.iter().position(|ins| ins.kind == Kind::Loop).ok_or(invalid)?;
+    let end = c.iter().position(|ins| ins.kind == Kind::End(Some(head))).ok_or(invalid)?;
+    let read = c.iter().position(|ins| ins.kind == Kind::Local(Local::Set(7)))
+        .and_then(|store| store.checked_sub(3)).ok_or(invalid)?;
+    if !check_clock_dispatch(program,parent,clock,head,end,read,call) { return Err(invalid); }
+    Ok((head,call,end))
+}
+
+// Check the staged compiler once, before the seed runs. Generic mode-3
+// replay still accepts other programs. The parser rejects duplicate names.
+// verus-boundary 1ec9d2f4e5046dac27f6f3de7fc3d8a8c315e8b47980474a42cc6b913d698167 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价、试减图、操作数读取与诊断检查器，返回首项协议错误。
+fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
+    use omega64lang_core::front_guard::{
+        check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows, check_render_runtime,
+        check_selector_prices,
+    };
+    let program = source::parse(input)?;
+    let names = program.iter()
+        .map(|function| source::function_name(input, function))
+        .collect::<Result<Vec<_>, _>>()?;
+    let id = |name: &str| names.iter().position(|&n| n == name)
+        .ok_or_else(|| format!("compiler source: missing function {name}"));
+    let render = id("render")?;
+    if !check_ordered_publication(&program, input, id("main")?, id("op_names")?, id("ordered")?, render) {
+        return Err("compiler source: invalid main or ordered render arguments".into());
+    }
+    let parent = id("sel_column_proofs")?;
+    let mut sites = program[render].code.iter().enumerate().filter_map(|(pc, ins)| {
+        (ins.kind == source::Kind::Call(parent)).then_some(pc)
+    });
+    let Some(pc) = sites.next() else {
+        return Err("compiler source: render must call sel_column_proofs".into());
+    };
+    let parse = id("parse")?;
+    if sites.next().is_some() || !check_render_rows(&program, parse, render, parent, pc) {
+        return Err("compiler source: invalid parse or column proof arguments".into());
+    }
+    if !check_render_runtime(&program, input, render, id("machine")?) {
+        return Err("compiler source: invalid render runtime initialization".into());
+    }
+    let clock = id("clock_board")?;
+    let (head,call,end) = clock_call(&program,parent,clock)
+        .map_err(|e| format!("compiler source: {e}"))?;
+    if !check_selector_prices(&program,parent,id("node_fields")?,head,call,end) {
+        return Err("compiler source: unpriced tick selector or invalid field loop".into());
+    }
+    if !check_clock_graph(&program,clock,id("not")?,id("append_word")?,id("clock_trials")?,
+        id("guard_set")?,id("increments")?,id("sum_digits")?,id("div_board")?,
+        id("div_used")?,id("clock_slots")?,id("clock_hard")?) {
+        return Err("compiler source: invalid clock board or trial graph".into());
+    }
+    if !check_operand_graph(&program,parse,id("line_end")?,id("fields_of")?,id("parse_row")?,
+        id("not")?,id("number")?,id("width")?,id("accepts")?,input,id("on_line")?,id("layout")?) {
+        return Err("compiler source: invalid operand scan or row arguments".into());
+    }
+    Ok(())
+}
+
 // verus-boundary d1a4aa9825edbe4ef699a13340f3acbe8a24d0818c77522d8b740e46bf6aba46 读取有界自举输入和产物，调用重放并报告统计和单调时钟耗时。
 fn run_self(input: &Path, dir: &Path) -> Result<(), String> {
     let started = Instant::now();
@@ -166,7 +238,7 @@ fn run_business(source: &Path, goal: &Path, rust: &Path, trusted: &Path) -> Resu
     Ok(())
 }
 
-// verus-boundary eafbf593208d4e720e2fc3ac5aef142cf794ca387c309efc02b5dd3cb66fbb9e 从 OS 取得路径参数并分派自举或闭合业务审计。
+// verus-boundary 145fc3079746064525e6add892befe42a7d4521bfb1594791f29cf45135e4eb4 从 OS 取得路径参数，分派编译器源码检查、自举重放和闭合业务审计。
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().collect();
     match args.as_slice() {
@@ -176,10 +248,13 @@ fn run() -> Result<(), String> {
             Path::new(rust),
             Path::new(trusted),
         ),
+        [_, mode, input] if mode == "--compiler-source" => {
+            check_compiler_entry(&read(Path::new(input), source::SOURCE_LIMIT)?)
+        }
         [_, input, expected_dir] if input != "--business" => {
             run_self(Path::new(input), Path::new(expected_dir))
         }
-        _ => Err("usage: audit COMPILER.o64 EXPECTED_DIR | audit --business SOURCE GOAL PROGRAM.rs TRUSTED_PROGRAM.rs".into()),
+        _ => Err("usage: audit COMPILER.o64 EXPECTED_DIR | audit --compiler-source COMPILER.o64 | audit --business SOURCE GOAL PROGRAM.rs TRUSTED_PROGRAM.rs".into()),
     }
 }
 

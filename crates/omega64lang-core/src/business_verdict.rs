@@ -6,6 +6,8 @@ use crate::scalar_closure::{self, Failure};
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+#[cfg(verus_keep_ghost)]
+use crate::business_bounds as bounds;
 
 #[derive(Debug)]
 pub enum Error {
@@ -51,6 +53,8 @@ pub open spec fn translation(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
     let rows = render::canonical_statements(nodes);
     &&& input::inputs(source, expected, nodes, goals, names())
     &&& graph::closed(nodes, goals)
+    &&& forall |i: int| 0 <= i < nodes.len() ==>
+        #[trigger] graph::front_operands(goals[i], nodes[i].refs)
     &&& exists |views: Seq<crate::Layout>| #[trigger] views.len() == nodes.len()
         && graph::view_prefix(nodes, views)
     &&& render::sole_entry(reference, head.len() as int)
@@ -66,7 +70,10 @@ proof fn traces(nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>, entr
         graph::closed(nodes, goals),
         render::exact_entry(entry, nodes, names()),
         graph::rendered(nodes, render::canonical_statements(nodes)),
-    ensures executions(entry, render::canonical_statements(nodes), goals),
+    ensures
+        executions(entry, render::canonical_statements(nodes), goals),
+        forall |i: int| 0 <= i < nodes.len() ==>
+            #[trigger] graph::front_operands(goals[i], nodes[i].refs),
 {
     let rows = render::canonical_statements(nodes);
     let outputs = Seq::new(goals.len(), |i: int| goals[i].out);
@@ -84,7 +91,9 @@ proof fn traces(nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>, entr
 
 proof fn canonical_rows(nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>)
     requires graph::closed(nodes, goals),
-    ensures render::well_formed(render::canonical_statements(nodes), names()),
+    ensures
+        render::well_formed(render::canonical_statements(nodes), names()),
+        bounds::ordinal_and_name_bounds(render::canonical_statements(nodes), names()),
 {
     let rows = render::canonical_statements(nodes);
     assert forall |i: int| 0 <= i < rows.len() implies {
@@ -92,6 +101,7 @@ proof fn canonical_rows(nodes: Seq<graph::RawNode>, goals: Seq<graph::Observatio
         &&& row.dest == i
         &&& 1 <= row.op <= names().len()
         &&& render::mnemonic(names()[row.op as int - 1])
+        &&& names()[row.op as int - 1].len() <= 9
     } by {
         assert(graph::closed_row(nodes, goals, i));
         input::mnemonic_at(nodes[i].op as int - 1);
@@ -119,6 +129,39 @@ pub open spec fn admissible(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
         candidate(source, expected, rust, reference, nodes, goals, views, split)
 }
 
+/// Construct the Rust witness from the input graph before any compiler run.
+/// The package estimate uses the renderer's per-row MM0 and node allowances.
+/// Executing the .o64 renderer within those allowances is a separate obligation.
+pub proof fn canonical_candidate(
+    source: Seq<u8>, expected: Seq<u8>, reference: Seq<u8>, split: int,
+    nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>, views: Seq<crate::Layout>,
+)
+    requires
+        input::inputs(source, expected, nodes, goals, names()),
+        graph::closed(nodes, goals),
+        views.len() == nodes.len(), graph::view_prefix(nodes, views),
+        render::sole_entry(reference, split), split <= 32768,
+    ensures
+        input::input_error(source, expected, names()) == None,
+        ({
+            let rows = render::canonical_statements(nodes);
+            let rust = reference.take(split) + render::statement_body(rows, names());
+            &&& admissible(source, expected, rust, reference)
+            &&& rust.len() <= split + 13 + 110 * nodes.len()
+            &&& rust.len() + 2 * bounds::GENESIS_BYTES as int + bounds::clocks_wire_bytes(goals, goals.len())
+                + nodes.len() * (bounds::column_row_bound() + bounds::node_row_bound()) < 50331648
+        }),
+{
+    input::inputs_readable(source, expected, names(), nodes, goals);
+    canonical_rows(nodes, goals);
+    let rows = render::canonical_statements(nodes);
+    let rust = reference.take(split) + render::statement_body(rows, names());
+    assert(candidate(source, expected, rust, reference, nodes, goals, views, split));
+    bounds::ordinary_body_bound(rows, names());
+    bounds::genesis_table_fits();
+    bounds::ordinary_artifact_debit(rows, names(), goals, bounds::GENESIS_BYTES as nat, split as nat);
+}
+
 pub open spec fn verified(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
     reference: Seq<u8>, head: Seq<u8>) -> bool {
     &&& exists |nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>|
@@ -129,15 +172,10 @@ pub open spec fn verified(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
 }
 }
 
-/// The caller checks UTF-8, chooses the trusted reference and validates its runtime.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures
-        result.is_ok() <==> admissible(source@, expected@, rust@, reference@),
-        result.is_ok() ==> verified(source@, expected@, rust@, reference@, result.unwrap()@),
+    ensures render::catalogue(result@) == names(),
 ))]
-pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8])
-    -> Result<&'a [u8], Error>
-{
+pub(crate) fn receiver_labels() -> Vec<&'static [u8]> {
     let mut table: Vec<&[u8]> = Vec::new();
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -149,9 +187,22 @@ pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8
         table.push(NAMES[i].as_bytes());
         i += 1;
     }
-    let labels = table.as_slice();
     #[cfg(verus_keep_ghost)]
-    proof! { vstd::assert_seqs_equal!(render::catalogue(labels@), names()); }
+    proof! { vstd::assert_seqs_equal!(render::catalogue(table@), names()); }
+    table
+}
+
+/// The caller checks UTF-8, chooses the trusted reference and validates its runtime.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_ok() <==> admissible(source@, expected@, rust@, reference@),
+        result.is_ok() ==> verified(source@, expected@, rust@, reference@, result.unwrap()@),
+))]
+pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8])
+    -> Result<&'a [u8], Error>
+{
+    let table = receiver_labels();
+    let labels = table.as_slice();
     #[cfg(verus_keep_ghost)]
     vstd::prelude::proof_decl! {
         let ghost (ns, gs, vs, split) = choose |ns: Seq<graph::RawNode>, gs: Seq<graph::Observation>,

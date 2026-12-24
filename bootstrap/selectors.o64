@@ -166,14 +166,1024 @@ fn sel_transpose_swap word distance mask | differing :
 ;
 
 # The receiver resolves each edge from earlier checked rows independently.
-fn sel_column_proofs rows spec proof | at row op x y lower axes no11_low no11_high
-    t half w carry k kind cell name stem hyp
-    witness sound sums pairs flags out board close first second term :
-  sel_ok_board >hyp
+# Every active UVAC is proved once with both addition branches.
+fn table | b x y a c t u s args :
+  buf >args
+  args ` ok bad bad bad )` push args ` bad ok bad bad )` push
+  args ` bad bad ok bad )` push args ` bad bad bad ok )` push
+  buf >b
+  loop
+    b len 16 eq if break end
+    b len 3 shr >x b len 2 sel_bit >y b len 1 sel_bit >a b len 1 meet >c
+    x y meet a plus c plus >t
+    args t 1 meet 1 shl t 1 shr or get >s
+    ` ( meet` >u u x num u y num
+    u ` ( add` cat u a num u 48 push u c num u s cat
+    u ` ( add` cat u a num u 49 push u c num u s cat
+    u ` )` cat b u push
+  end
+  b ` ok` push
+  buf >u
+  loop u len 144 eq if break end u b 16 get cat end
+  b u push
+  b
+;
+
+fn write_group dst sel defs | j :
+  loop
+    j 16 eq if break end
+    sel j sel_bit if dst defs j get cat else dst defs 16 get cat end
+    j 1 plus >j
+  end
+  dst defs 17 get cat 0
+;
+# Bit j in each mask records column k+j, where U is always bit j of x.
+fn factor_slots sel mask x slot | :
+  mask x meet if sel 1 slot 8 plus shl or >sel end
+  mask x or x xor if sel 1 slot shl or >sel end
+  sel
+;
+fn dictionary x y product goal sound defs sums | k a v z c sel keep b
+    even odd p0 p2 p4 p5 p6 p7 :
+  18446744073709551615 >keep
+  loop
+    k 64 eq if break end
+    y 1 meet >v
+    v if
+      a x plus >z
+      a x xor z xor >c
+      a keep meet >odd
+      odd keep xor >even
+      p4 even c or c xor or >p4
+      p5 even c meet or >p5
+      p6 odd c or c xor or >p6
+      p7 odd c meet or >p7
+    else
+      # With V=0 all carries vanish, so slots 1,3,9,11 stay empty.
+      a >z
+      a keep meet >odd
+      p0 odd keep xor or >p0
+      p2 odd or >p2
+    end
+    x v meet >b
+    goal sums a 1 meet 2 shl b 1 shl or get cat
+    z product xor 1 meet if `proposal mismatch` fail end
+    z 1 shr >a product 1 shr >product y 1 shr >y
+    keep 1 shr >keep k 1 plus >k
+  end
+  0 p0 x 0 factor_slots p2 x 2 factor_slots >sel
+  sel p4 x 4 factor_slots p5 x 5 factor_slots >sel
+  sel p6 x 6 factor_slots p7 x 7 factor_slots >sel
+  sound sel defs write_group
+;
+# A single table covers the triples used by all 64 restoring steps.
+# Subtraction uses entries 8..15, addition uses 0..7.
+fn div_used sel a b result offset | both neither one c mask :
+  a b xor >one
+  one result xor >c
+  a b meet >both
+  a b or 18446744073709551615 xor >neither
+  neither c meet if 2 >mask end
+  neither c or c xor if mask 1 or >mask end
+  both c meet if mask 128 or >mask end
+  both c or c xor if mask 64 or >mask end
+  one a meet >both
+  both c meet if mask 32 or >mask end
+  both c or c xor if mask 16 or >mask end
+  one b meet >both
+  both c meet if mask 8 or >mask end
+  both c or c xor if mask 4 or >mask end
+  sel mask offset shl or
+;
+# The first one consumes 01. Before it only 00 is possible.
+# Above it every zero consumes 10 and every one consumes 11.
+fn guard_set sel a | first rest high :
+  a not if `zero guard` fail end
+  a 0 a minus meet >first
+  a first xor >rest
+  0 first 1 shl minus >high
+  sel 131072 or >sel
+  first 1 eq not if sel 65536 or >sel end
+  rest high eq not if sel 262144 or >sel end
+  rest if sel 524288 or >sel end
+  sel
+;
+# Append one literal and the fixed padding after the 40 column entries.
+fn extra_tables sums pairs flags | i term low high :
+  pairs ` ok` push buf >term
+  loop term len 132 eq if break end term pairs 40 get cat end
+  pairs term push
+  loop
+    i 8 eq if break end
+    ` ( borrow` >term term i 3 sel_digits drop
+    term flags i 8 plus get 1 meet ` ok bad )` ` bad ok )` sel_pair drop
+    sums term push
+    i 1 plus >i
+  end
+  # Append all pairs of sum columns, indexed by the low two bits of
+  # each input in the order aa bb cc. Write the lower column first.
+  0 >i
+  loop
+    i 64 eq if break end
+    i 2 shr 4 meet i 1 shr 2 meet or i 1 meet or >low
+    i 3 shr 4 meet i 2 shr 2 meet or i 1 shr 1 meet or >high
+    buf >term term sums low get cat term sums high get cat sums term push
+    i 1 plus >i
+  end
+  # A clock count is at most 92. Columns 8..63 of its increment
+  # all have inputs 000. Store the 28 identical pairs at sums[112].
+  buf >term 0 >i
+  loop i 28 eq if break end term sums 48 get cat i 1 plus >i end
+  sums term push 0
+;
+fn sum_digits goal sums a b c width | i :
+  loop
+    i width eq if break end
+    goal sums a i shr 3 meet 4 shl b i shr 3 meet 2 shl or
+      c i shr 3 meet or 48 plus get cat
+    i 2 plus >i
+  end 0
+;
+fn sum_word goal sums a b c | :
+  goal sums a b c 64 sum_digits
+;
+fn div_board dst sel pairs | j :
+  loop
+    j 20 eq if break end
+    sel j sel_bit if
+      j 16 lt if dst pairs j get cat else
+        dst pairs j 16 minus 1 shl 24 plus get cat
+      end
+    else dst pairs 40 get cat end
+    j 1 plus >j
+  end
+  dst pairs 41 get cat 0
+;
+# The divisor is fixed during a division. Group trial columns by the
+# minuend bit and incoming borrow, then split each mask by divisor bit.
+fn trial_slots sel mask y slot | :
+  mask y meet if sel 1 slot 2 plus shl or >sel end
+  mask y or y xor if sel 1 slot shl or >sel end
+  sel
+;
+fn long_div op x y goal sound sums pairs out | positive quotient sel k n r d q
+    carry a b flag z p0 p1 p4 p5 high c :
+  op 11 12 between >positive op 11 eq op 30 eq or >quotient
+  0 y guard_set >sel
+  positive if
+    sel x guard_set >sel
+    sel x 1 x 1 minus 8 div_used >sel
+    x 1 minus >x
+  end
+  y 63 shr 1 shl >high
+  quotient not if
+    # At k=0 the restored trial gives the final ordinary remainder.
+    x 1 shr y rem 1 shl x 1 meet or >a
+    a y lt if 0 >b else y >b end
+    a b minus >r
+    positive if
+      r >a 1 >b r 1 plus >z
+      sel a b z 0 div_used >sel
+    else
+      r >z sel a b z 8 div_used >sel
+    end
+    z out eq not if `bad remainder` fail end
+    a b xor z xor >c
+  end
+  # The prefix above k is at most 63 bits. Its remainder fits before
+  # shifting the next digit in, including the empty prefix at k=63.
+  loop
+    k 64 eq if break end
+    x k shr >n
+    n 1 shr y rem 1 shl n 1 meet or >n
+    n y minus >d n y xor d xor >carry
+    p0 n carry or 18446744073709551615 xor or >p0
+    p1 n carry or n xor or >p1
+    p4 n carry or carry xor or >p4
+    p5 n carry meet or >p5
+    quotient if
+      n 63 shr 2 shl high or carry 63 shr or 40 plus >flag
+      n y lt not if q 1 k shl or >q end
+    else
+      a k sel_bit 2 shl b k sel_bit 1 shl or c k sel_bit or >flag
+    end
+    goal sums flag get cat
+    k 1 plus >k
+  end
+  quotient if q out eq not if `bad quotient` fail end end
+  sel p0 y 8 trial_slots p1 y 9 trial_slots >sel
+  sel p4 y 12 trial_slots p5 y 13 trial_slots >sel
+  sound sel pairs div_board
+;
+# Higher columns always include 000. For successive increments the first
+# four old values introduce 010, then 110/001, then 100, then 101.
+fn increments sel count | :
+  sel 1 or >sel
+  count if sel 4 or >sel end
+  1 count lt if sel 66 or >sel end
+  2 count lt if sel 16 or >sel end
+  3 count lt if sel 32 or >sel end
+  sel
+;
+# For a trial one, difference = 1 xor divisor xor borrow. Once
+# 110 is known, just split trial ones by the difference digit.
+fn clock_ones sel b kept changed | common :
+  kept b meet >common
+  kept common xor if sel 4096 or >sel end
+  common if sel 32768 or >sel end
+  changed b or b xor if sel 8192 or >sel end
+  sel
+;
+fn clock_tail sel a top prefix | :
+  # At column h the tail supplies 010 for positive prefixes
+  # and 011 for prefix zero. The first one of an even prefix
+  # clears the borrow below h.
+  sel 1024 or >sel
+  a 63 shr not if sel 2048 or >sel end
+  prefix if
+    sel 16640 or >sel
+    prefix prefix 1 minus meet if sel 4096 or >sel end
+    prefix prefix 1 plus meet if sel 8192 or >sel end
+  end
+  # Above h the borrow is one. At h=63, 001 instead requires
+  # a tail prefix ending in 00.
+  top 63 shr not prefix prefix 1 shr or 9223372036854775807 eq not or
+  if sel 512 or >sel end
+  sel
+;
+# The head accounts for 010 and every possible 001 except at a
+# zero below the second one of a high odd divisor. Its proper
+# trials are unreduced. Two adjacent zeros in a proper prefix
+# then give 001 at column 1 if that divisor column is zero.
+fn clock_mixed sel a b prefix stop twice top | n d retained zero fall both :
+  b 63 shr b 1 meet meet b 2 meet not meet if
+    prefix prefix 1 shr or 9223372036854775807 eq not if sel 512 or >sel end
+  end
+  18446744073709551615 >zero
+  loop
+    prefix stop lt if break end
+    prefix twice rem >n
+    n b minus >d
+    zero n d or meet >zero
+    n d meet >retained
+    fall n retained xor or >fall
+    both retained or >both
+    prefix 1 shr >prefix
+  end
+  # The complement is the union of the trial-zero, difference-zero columns.
+  zero 18446744073709551615 xor >zero
+  # Split the remaining (trial, difference) classes by the fixed divisor.
+  # The borrow digit is trial xor difference xor divisor.
+  zero b or b xor if sel 256 or >sel end
+  zero b meet if sel 2048 or >sel end
+  fall b or b xor if sel 8192 or >sel end
+  fall b meet if sel 16384 or >sel end
+  both b or b xor if sel 4096 or >sel end
+  both b meet if sel 32768 or >sel end
+  top if sel a top prefix clock_tail return end
+  sel
+;
+# The restored trial for prefix p is p mod (2*b). When b has
+# bit 63 set, all prefixes are smaller than that modulus.
+fn clock_slots sel a b position | low twice n c kept changed missing mask flip
+    prefix top gap second stop digit :
+  a 1 shr >prefix
+  # For divisor three the six restoring trials are 0..5. The
+  # packed bytes, from low to high after the padding byte, are
+  # 0e 46 86 41 2d 65 in subtraction slot order.
+  b 3 eq if
+    prefix 0 prefix minus meet >c
+    prefix prefix c plus meet if
+      loop
+        prefix not if break end
+        sel 28478732096638464 prefix 6 rem 3 shl shr 65280 meet or >sel
+        prefix 1 shr >prefix
+      end
+    else
+      # A contiguous run of ones first shifts through low zeros,
+      # then loses one high digit at each step. The unshifted
+      # odd runs visit 1 and, starting at length two, 3 modulo 6.
+      prefix if sel 17920 or >sel end
+      prefix c eq not if sel 16640 or >sel end
+      1 c lt if
+        # For positive offsets the residue stays zero, or visits
+        # 2 at offset one and 4 at offset two.
+        prefix 6 rem if
+          sel 34304 or >sel
+          2 c lt if sel 11520 or >sel end
+        else
+          sel 3584 or >sel
+        end
+      end
+    end
+    a 63 shr not if sel 3584 or >sel end
+    sel return
+  end
+  b 0 b minus meet >low
+  # With one divisor bit, reduction keeps just the low digits
+  # through that bit. No borrow enters it. Above it the borrow
+  # is one exactly when that digit in the trial was zero.
+  b low eq if
+    low 1 eq if
+      prefix if sel 16640 or >sel end
+      a 18446744073709551615 eq not if sel 1536 or >sel end
+    else
+      sel 1024 or >sel
+      prefix if sel 4096 or >sel end
+      low 2 eq not a 18446744073709551615 eq not or if sel 256 or >sel end
+      prefix low lt not if sel 16640 or >sel end
+      low 63 shr not if sel 512 or >sel end
+    end
+    sel return
+  end
+  # Only proper prefixes remain. They are below 2^63, so a
+  # modulus of MAX is equivalent to 2*b when doubling overflows.
+  b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
+  1 position lt if
+    # The final trials and the first two complete pairs, together with
+    # the current non-power-of-two divisor, witness all five easy slots.
+    sel 20224 or >sel
+    low 1 eq not if sel 4096 or >sel end
+  else
+    # Prefix 1 supplies 100 for a positive dividend and an even divisor.
+    low 1 eq not if
+      a if sel 4096 or >sel end
+      # An even proper prefix has 000 at bit 0 for an even divisor.
+      prefix 9223372036854775807 eq not if sel 256 or >sel end
+    end
+    # The shortest proper prefix reaching low lies in [low, 2*low).
+    prefix low lt not if sel 16384 or >sel end
+    # A proper prefix below low exists unless a has bit 63 and b is odd.
+    # Its columns from low onward match the trial 0-b.
+    a 63 shr not low 1 eq not or if
+      sel 1024 or >sel
+      sel 2048 or >sel
+      b b 1 minus or 18446744073709551615 eq not if sel 512 or >sel end
+      low 2 lt not if
+        low 2 eq not a 63 shr not or if sel 256 or >sel end
+      end
+    else
+      # A full-width dividend's last proper prefix is one.
+      sel 20224 meet 20224 eq not if
+        sel 1 b 1 b minus 8 div_used >sel
+      end
+    end
+  end
+  sel 65280 meet 65280 eq if sel return end
+  # If every nonzero prefix is an unreduced low run of ones,
+  # the widest one covers all trial ones. The shortest covers
+  # every possible borrow at a trial zero. For column j within
+  # the run, a prefix of length j leaves a zero with no borrow.
+  prefix twice lt prefix prefix 1 plus meet not meet prefix 0 eq not meet if
+    sel prefix b prefix b minus 8 div_used >sel
+    sel 1 b 1 b minus 8 div_used >sel
+    prefix 1 shl >mask
+    mask b meet if sel 1024 or >sel end
+    mask b or b xor if sel 256 or >sel end
+    sel return
+  end
+  # An unreduced run of trial ones starting no higher than low
+  # cannot borrow at a set bit. Shifting the prefix preserves
+  # that property. For odd b, 100 exists exactly when a trial
+  # one can reach the first divisor zero.
+  prefix twice lt sel 20224 meet 20224 eq meet if
+    prefix 0 prefix minus meet >c
+    prefix prefix c plus meet not if
+      low c lt not if
+        b low plus >gap
+        gap 0 gap minus meet >gap
+        gap if prefix gap lt not if sel 4096 or >sel end end
+        sel return
+      end
+      sel 4096 meet if
+        # Above the run's lowest bit the widest prefix minimizes
+        # the lower digits at each trial one. At or below that bit,
+        # shift the lowest one into the column to make those digits zero.
+        prefix b minus >n
+        prefix b xor n xor prefix meet >mask
+        c 1 shl 1 minus low 1 shl 1 minus xor mask or >mask
+        mask b meet if sel 32768 or >sel end
+        mask b or b xor if sel 8192 or >sel end
+        sel return
+      end
+    end
+  end
+  low >stop
+  # For b = 2^h+1, h>=2, scan until the first prefix below 2^h.
+  # All remaining prefixes have an exact closed form below.
+  b low xor >top
+  low 1 eq top 2 lt not meet top top 1 minus meet not meet if
+    top >stop
+    prefix stop lt if sel a top prefix clock_tail return end
+  else
+    0 >top
+  end
+  # For b = 2^s * (2^d-1), bits below s have no borrow. A trial
+  # with a bit above the run must borrow there since n < 2*b.
+  b b low plus meet not if
+    # Under b the trial is the prefix itself. The first zero in
+    # the run supplies 010. A second zero is supplied by the
+    # shortest prefix. A one after a zero supplies 111.
+    prefix b lt if
+      sel 3072 or >sel
+      prefix low div >n
+      n if sel 16384 or >sel end
+      n n 1 plus meet if sel 32768 or >sel end
+      b low plus if sel 512 or >sel end
+      low 2 eq a 18446744073709551615 eq not meet if sel 256 or >sel end
+      sel return
+    end
+    sel 61184 meet 61184 eq if sel return end
+    # For a prefix 2^m-2^l with l<=s and m>s, reduce m modulo d
+    # starting at s+1: 2^(s+1+d) == 2^(s+1) mod 2*b.
+    # The trial is a run of ones starting at l. If m<=s it is below low.
+    # No set bit in such a trial can have an incoming borrow.
+    sel 20224 meet 20224 eq if
+      prefix >n
+      n 0 n minus meet >c
+      low c lt not if n n c plus meet not if sel return end end
+    end
+  end
+  sel 65280 meet 65280 xor >missing
+  # A 101 needs a trial one at a divisor zero above the lowest
+  # divisor one. A 100 needs the same whenever b is odd. A 111
+  # needs a trial one at or above the second divisor one.
+  # The unreduced prefix bounds its restored trial from above.
+  top not sel 20224 meet 20224 eq meet if
+    # Test the widest proper prefix for the missing hard slots.
+    # This can leave just one slot for the cheaper search below.
+    missing missing 1 minus meet if
+      prefix twice rem >n
+      n b minus >c
+      n b or b xor >mask
+      mask c meet if sel 4096 or >sel end
+      mask c or c xor if sel 8192 or >sel end
+      n b meet c meet if sel 32768 or >sel end
+      0 >mask
+      sel 65280 meet 65280 xor >missing
+    end
+    0 >gap
+    missing 12288 meet if
+      b low plus >gap
+      gap 0 gap minus meet >gap
+      gap not prefix gap lt or if
+        missing 52992 meet >missing
+        0 >gap
+      end
+    end
+    missing 32768 meet if
+      b low xor >second
+      second 0 second minus meet >second
+      second not prefix second lt or if
+        missing 32512 meet >missing
+        0 >second
+      end
+    end
+    missing not if sel return end
+    gap not if second >gap else
+      second if second gap lt if second >gap end end
+    end
+    gap >stop
+  end
+  # With a single missing slot, its three digits specify the
+  # trial bit, divisor bit and (by parity) difference bit.
+  missing missing 1 minus meet not if
+    missing 52224 meet if b >mask else b 18446744073709551615 xor >mask end
+    missing 61440 meet not if 18446744073709551615 >digit end
+    missing 38400 meet not if 18446744073709551615 >flip end
+    # For 100 and 111 both the trial and difference digits are one.
+    missing 36864 meet if
+      loop
+        prefix stop lt if break end
+        prefix twice rem >n
+        n mask meet n b minus meet if sel missing or return end
+        prefix 1 shr >prefix
+      end
+    else
+      loop
+        prefix stop lt if break end
+        prefix twice rem >n
+        n digit xor mask meet n b minus flip xor meet if sel missing or return end
+        prefix 1 shr >prefix
+      end
+    end
+  else
+    sel 20224 meet 20224 eq not if
+      # After two complete pairs, the current pair and prior trials
+      # supply the five easy slots whenever a mixed scan is possible.
+      1 position lt if `late mixed clock scan` fail end
+      sel a b prefix stop twice top clock_mixed return
+    end
+    loop
+      prefix stop lt if break end
+      prefix twice rem >n
+      n b minus >c
+      n c meet >mask
+      kept mask or >kept
+      changed n mask xor or >changed
+      prefix 1 shr >prefix
+    end
+    sel b kept changed clock_ones >sel
+  end
+  top if sel a top prefix clock_tail return end
+  sel
+;
+# Small prefixes fit in independent fields, including every shift
+# of the original prefix. The high bit insulates each subtraction.
+fn clock_111_small p b | pair divisor bias :
+  p 128 lt if
+    p 567382630219905 times 284803830071167 meet >pair
+    b 127 meet 72340172838076673 times >divisor
+    pair 9259542123273814144 or divisor minus pair meet divisor meet if 32768 return end
+    0 return
+  end
+  p 35185445863425 times 1152675210780966911 meet >pair
+  b 32767 meet 281479271743489 times >divisor
+  9223512776490647552 divisor minus >bias
+  loop
+    pair if else break end
+    pair bias plus pair meet divisor meet if 32768 return end
+    pair 4 shr 576188069258921983 meet >pair
+  end
+  0
+;
+# A first 111 at a divisor one requires zeros in the trial down
+# to the preceding divisor one. A trial one at t with d lower
+# zeros can align with any such pair ending at j <= t, gap <= d.
+fn clock_111 p b | edges zeros near tails prior start mask part :
+  p 32768 lt if p b clock_111_small return end
+  p >edges p 18446744073709551615 xor >zeros
+  edges zeros 1 shl meet >edges
+  b b 1 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  edges zeros 2 shl meet >edges
+  b b 2 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  edges zeros 3 shl meet >edges
+  b b 3 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  edges zeros 4 shl meet >edges
+  b b 4 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  edges zeros 5 shl meet >edges
+  b b 5 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  edges zeros 6 shl meet >edges
+  b b 6 shl meet >near
+  edges near 0 near minus or meet if 32768 return end
+  # Pair each remaining edge with the start of its zero run.
+  # The first run can start at bit zero. A trailing open run
+  # above all edges has no effect. Each closed run uses >= 8 bits.
+  edges zeros 7 shl meet 18446744073709551488 meet >edges
+  edges if else 0 return end
+  zeros zeros 1 shr meet >tails
+  tails tails 2 shr meet >tails
+  tails tails 3 shr meet >tails
+  tails p 1 shl 1 or meet >tails
+  loop
+    edges if else break end
+    edges 1 minus >prior
+    edges prior xor >mask
+    edges prior meet >edges
+    tails 0 tails minus meet >start
+    b mask meet >part
+    # Each reachable one contributes a block of d+1 ones.
+    # At the first overlap the higher start bit becomes zero.
+    part mask start div times part meet part lt if 32768 return end
+    tails start xor >tails
+  end
+  0
+;
+# With just 111 outstanding, reduction needs a single intersection.
+fn clock_last a b | p twice n :
+  a 1 shr >p
+  a 2 shr b lt if p b clock_111 return end
+  b 1 shl >twice
+  loop
+    p twice lt if break end
+    p twice rem >n
+    n b meet n b minus meet if 32768 return end
+    p 1 shr >p
+  end
+  p b clock_111
+;
+# Once 100 is the only missing slot, look for any trial one at a
+# divisor zero where the difference is also one.
+fn clock_100 a b | p n twice mask pair lane_b lane_mask
+    b2 b4 b8 mask2 mask4 mask8 lane_bias next_bit limit :
+  # A mask of low ones cannot see 100 on any trial below 2*b.
+  b 1 plus >next_bit
+  b next_bit meet if else 0 return end
+  b 18446744073709551615 xor >mask
+  b 1 shl >b2
+  b 63 shr if 18446744073709551615 >twice else b2 >twice end
+  a 1 shr >p
+  loop
+    p twice lt if break end
+    p twice rem >n
+    n n b minus meet mask meet if 4096 return end
+    p 1 shr >p
+  end
+  p 32768 lt if else
+    next_bit mask meet >limit
+    limit 32768 lt if 32768 >limit end
+    b 2 shl >b4 b 3 shl >b8
+    mask 1 shl >mask2 mask 2 shl >mask4 mask 3 shl >mask8
+    loop
+      p limit lt if break end
+      # Align every difference and its divisor-zero mask to p.
+      # The shifted masks discard columns below each trial.
+      p b minus mask meet
+      p b2 minus mask2 meet or
+      p b4 minus mask4 meet or
+      p b8 minus mask8 meet or p meet if 4096 return end
+      p 4 shr >p
+    end
+    p 32768 lt if else 0 return end
+  end
+  b 32767 meet 281479271743489 times >lane_b
+  lane_b 18446744073709551615 xor >lane_mask
+  # Subtract each divisor from its field's guard in advance.
+  # Adding the trial later stays within that field.
+  9223512776490647552 lane_b minus >lane_bias
+  p 35185445863425 times 1152675210780966911 meet >pair
+  loop
+    pair if else break end
+    pair lane_bias plus pair meet lane_mask meet if 4096 return end
+    # The low eleven bits of each field survive the four-place shift.
+    pair 4 shr 576188069258921983 meet >pair
+  end
+  0
+;
+# With 110 already present, a trial one can only add 100, 101
+# or 111. Accumulate those columns for the fixed divisor. A proper
+# prefix fits in 63 bits even if doubling b is unrepresentable.
+fn clock_hard sel a b | twice p n d kept changed low gap
+    wide_stop lane_b pair pair_kept stop :
+  sel 61184 eq if sel a b clock_100 or return end
+  sel 32512 eq if sel a b clock_last or return end
+  b 63 shr if 18446744073709551615 >twice else b 1 shl >twice end
+  b 0 b minus meet >low
+  # For even b, prefix 1 gives 100. Below low, a trial one
+  # sees neither a divisor one nor an incoming borrow.
+  1 low lt if sel 4096 or >sel end
+  a 1 shr >p
+  # With b/low = 2^m-1, reducing a run p/low = 2^h-1
+  # modulo 2*(2^m-1) leaves a run of length 1+(h-1)%m
+  # for h>0, and zero for h=0. Lower bits never borrow.
+  b low plus >gap
+  b gap meet not if
+    p p low plus meet low lt if sel return end
+  end
+  # A proper prefix needs reduction only while p >= 2*b.
+  # Afterwards the remaining prefixes are already trial words.
+  loop
+    p twice lt if break end
+    p twice rem >n
+    n b minus >d
+    kept n d meet or >kept
+    changed n d or d xor or >changed
+    p 1 shr >p
+  end
+  # After reduction, the remaining trials are p, p>>1, ... .
+  p low lt if sel b kept changed clock_ones return end
+  sel 12288 meet 12288 lt if
+    gap 0 gap minus meet >gap
+    # The bits from low to the top of p form a run iff adding
+    # low clears every one at or above it. With no reachable
+    # divisor gap, a break in the run witnesses 111. Otherwise
+    # the gap gets 100 on a run, or 101 on a break.
+    p p low plus meet low lt >n
+    gap 1 minus p lt not if
+      n not if sel 32768 or >sel end
+      sel b kept changed clock_ones return
+    end
+    n if sel 4096 or b kept changed clock_ones return end
+    # Align the first one above a zero with gap, or align the top
+    # one if the zero lies below gap. This supplies 101.
+    sel 8192 or >sel
+  end
+  sel 65280 eq if sel return end
+  low >stop
+  sel 36864 meet 4096 eq if
+    kept b meet if sel 32768 or return end
+    sel p b clock_111 or return
+  end
+  stop >wide_stop
+  stop 2147483648 lt if 2147483648 >wide_stop end
+  loop
+    p wide_stop lt if break end
+    p 1 shr >n
+    p p b minus meet n n b minus meet or kept or >kept
+    # The second trial can cross into the narrow field or fall
+    # below stop. It is still an unreduced restoring trial.
+    p 2 shr >p
+  end
+  p stop lt if sel b kept changed clock_ones return end
+  # Copies spaced one bit closer than the lane width move the
+  # i-th copy into place after masking its lowest i bits away.
+  # The high bit of each lane isolates the subtraction borrow.
+  p 32768 lt not if
+    stop >wide_stop
+    stop 32768 lt if 32768 >wide_stop end
+    b 2147483647 meet 4294967297 times >lane_b
+    loop
+      p wide_stop lt if break end
+      p 2147483649 times 4611686016279904255 meet >pair
+      pair_kept pair 9223372039002259456 or lane_b minus pair meet or >pair_kept
+      p 2 shr >p
+    end
+    kept pair_kept 2147483647 meet pair_kept 32 shr or or >kept
+    p stop lt if sel b kept changed clock_ones return end
+  end
+  # Below 2^15, one subtraction takes four further prefixes.
+  # Any extra lanes below stop still represent true prefixes.
+  b 32767 meet 281479271743489 times >lane_b
+  0 >pair_kept
+  loop
+    p stop lt if break end
+    p 35185445863425 times 1152675210780966911 meet >pair
+    pair_kept pair 9223512776490647552 or lane_b minus pair meet or >pair_kept
+    p 4 shr >p
+  end
+  pair_kept pair_kept 32 shr or >pair_kept
+  kept pair_kept pair_kept 16 shr or 32767 meet or >kept
+  sel b kept changed clock_ones
+;
+# Four or more divisions supply the five easy slots, with one
+# four-division exception. Visit final trials before proper prefixes.
+fn clock_trials x y count | a b r n d sel position short common only kept :
+  count 4 lt >short
+  short not if
+    20224 >sel
+    # Without 100 all divisors would be odd. The suffix bound
+    # in absent_100_widths excludes 18 ordered divisions.
+    18 count lt if 24320 >sel end
+    # Twenty ordered nonterminal pairs without 111 would require
+    # at least 128 bits of width loss. Allow an initial inversion
+    # and the final exact division outside those twenty pairs.
+    21 count lt if 57088 >sel end
+    count 4 eq if
+      # A zero prefix witnesses 011 for any divisor with two
+      # ones. The exceptional chain starts with two full-width
+      # dividends and divisors 2^63+1 and 2^62+1. Neither has
+      # this witness and the last two divisors are powers of two.
+      # Leave 011 clear and collect the hard slots as usual.
+      y 9223372036854775809 eq x y minus 4611686018427387905 eq meet
+      if 18176 >sel end
+    end
+  end
+  x >a y >b
+  loop
+    b not if break end
+    a 1 shr b rem 1 shl a 1 meet or >n
+    n b minus >d
+    short if
+      sel n b d 8 div_used >sel
+    else
+      # Partition the trial's one columns by divisor, then by difference.
+      n b meet >common
+      n common xor >only
+      only d meet >kept
+      kept if sel 4096 or >sel end
+      only kept xor if sel 8192 or >sel end
+      common d meet if sel 32768 or >sel end
+    end
+    sel 65280 eq if sel return end
+    a b rem >r b >a r >b
+  end
+  loop
+    y not if break end
+    count 4 lt if
+      sel x y position clock_slots >sel
+      position 1 plus >position
+    else
+      sel x y clock_hard >sel
+    end
+    sel 65280 eq if break end
+    x y rem >r y >x r >y
+  end
+  # Only subtraction slots belong to this scan. clock_board fills
+  # the increment and nonzero columns independently.
+  sel 65280 meet
+;
+fn clock_board x y goal sound sums pairs out nodes | sel r n count odd a b :
+  y not if `zero divisor` fail end
+  x >a y >b 1 >odd
+  loop
+    b not if break end
+    odd b meet >odd
+    a b rem >r
+    nodes r append_word drop
+    count 1 plus >count b >a r >b
+  end
+  count out eq not if `tick count` fail end
+  # The width bound in clock_board_cost guarantees all eight slots
+  # for a chain reaching division 28. Remainders are never skipped.
+  count 28 lt if x y count clock_trials >sel else 65280 >sel end
+  # With three divisors the first two cannot both be powers of
+  # two, and the third is below 2^63. Only 00 depends on parity.
+  count 3 lt if
+    sel y guard_set >sel
+    x y rem >r r if sel r guard_set >sel end
+  else
+    sel 917504 or >sel
+    odd not if sel 65536 or >sel end
+  end
+  sel count increments >sel
+  count 1 minus >n
+  goal sums n 1 n 1 xor count xor 8 sum_digits drop
+  goal sums 112 get cat
+  sound sel pairs div_board
+;
+# Reconstruct t as m*q+r with exact additions. The last column
+# of each subtraction binds a strict range check.
+fn crt_board x y z goal sound sums pairs out | sel m r q a b t :
+  out 60 lt not if `CRT representative` fail end
+  0 out 60 out 60 minus 8 div_used >sel
+  3 >m
+  loop
+    m 3 eq if x >r else m 4 eq if y >r else z >r end end
+    r m lt not if `CRT range` fail end
+    sel r m r m minus 8 div_used >sel
+    out m div >q
+    q q plus >a
+    sel q q a 0 div_used >sel
+    m 3 eq if q >b else a >b end
+    a b plus >t
+    sel a b t 0 div_used >sel
+    m 5 eq if
+      sel t q t q plus 0 div_used >sel
+      t q plus >t
+    end
+    t r plus out eq not if `CRT reconstruction` fail end
+    sel t r out 0 div_used >sel
+    m 5 eq if break end
+    m 1 plus >m
+  end
+  goal sums t z t z xor out xor sum_word drop
+  sound sel pairs div_board
+;
+# The low six base-1024 digits are independently bounded.
+# Visit every guard before deciding whether any additions are needed.
+fn lane_board op x y z goal sound sums pairs out | i k e a d sel miss borrow mask
+    packed next hi lo word :
+  1152921504606846976 >mask
+  y mask lt z mask lt meet not if `rule head` fail end
+  # For w < 2^k, w - 2^k visits 010 at k and 001 above it.
+  # Below k only 000 and 100 occur. The clear guard bits in y
+  # force 000. A nonzero result lane needs a nonzero input lane.
+  1792 >sel
+  x mask 1 minus meet y or z or if sel 4096 or >sel end
+  loop
+    i 6 eq if break end
+    i 10 times >k
+    x k shr 1023 meet >e y k shr 1023 meet >a z k shr 1023 meet >d
+    e a or d or 512 lt not if `lane format` fail end
+    sel e d e d minus 8 div_used >sel
+    e d lt >borrow
+    sel 1 miss 1 shl borrow or 16 plus shl or >sel
+    miss borrow or >miss
+    i 1 plus >i
+  end
+  miss if
+    x mask 1 minus meet >packed
+  else
+    0 >i
+    loop
+      i 6 eq if break end
+      i 10 times >k
+      x k shr 1023 meet z k shr 1023 meet minus >e
+      y k shr 1023 meet >a e a plus >next
+      next 512 lt not if `lane overflow` fail end
+      sel e a next 0 div_used >sel
+      packed next k shl or >packed
+      i 1 plus >i
+    end
+  end
+  op 7 eq if
+    x 60 shr 60 shl >hi packed >lo hi lo plus >word
+    sel hi lo word 0 div_used >sel
+  else
+    1 >hi miss >lo hi lo minus >word
+    sel hi lo word 8 div_used >sel
+  end
+  word out eq not if `lane result` fail end
+  goal sums hi lo hi lo xor word xor sum_word drop
+  sound sel pairs div_board
+;
+# Four signed products with high-to-low two's complement multipliers.
+fn component_board op x y z goal sound sums pairs out | i j a b k sel partial
+    twice delta next neg left right value carry
+    p0 p1 p4 p5 seen both rise fall :
+  loop
+    i z xor >j
+    x 3 i minus 16 times shr 65535 meet >a
+    a 32768 lt not if a 65536 minus >a end
+    y 3 j minus 16 times shr 65535 meet >b
+    # The initial double is 0+0. Subtract the sign digit once.
+    b 32768 meet if a >delta else 0 >delta end
+    0 delta minus >partial
+    sel 0 delta partial 8 div_used >sel
+    15 >k 0 >p0 0 >p1 0 >p4 0 >p5
+    loop
+      k 1 minus >k
+      # When adding partial to itself the incoming carry is partial << 1.
+      partial partial plus >twice
+      both partial twice meet or >both
+      rise partial twice or twice xor or >rise
+      fall partial twice or partial xor or >fall
+      b k shr 1 meet if
+        twice a plus >next
+        twice a xor next xor >carry
+        p0 twice carry or 18446744073709551615 xor or >p0
+        p1 twice carry or twice xor or >p1
+        p4 twice carry or carry xor or >p4
+        p5 twice carry meet or >p5
+        next >partial
+      else
+        # Adding zero only contributes 000 or 100.
+        seen twice or >seen
+        twice >partial
+      end
+      k not if break end
+    end
+    sel p0 a 0 trial_slots p1 a 1 trial_slots >sel
+    sel p4 a 4 trial_slots p5 a 5 trial_slots >sel
+    i j eq i 2 eq j 1 eq meet or i 3 eq j 2 eq meet or i 1 eq j 3 eq meet or
+      i 0 eq not meet j 0 eq not meet >neg
+    op 33 eq not i 0 eq not meet neg xor >neg
+    value >left partial >right
+    neg if left right minus >value else left right plus >value end
+    sel left right value neg 3 shl div_used >sel
+    i 1 plus >i i 4 eq if break end
+  end
+  sel 1 or >sel
+  both if sel 128 or >sel end
+  rise if sel 64 or >sel end
+  fall if sel 2 or >sel end
+  seen if sel 16 or >sel end
+  value out eq not if `component result` fail end
+  goal sums left right left right xor value xor sum_word drop
+  sound sel pairs div_board
+;
+# Use all source digits. For eyes, each union entry consumes one low pair.
+fn count_board op x goal sound sums pairs out | n sub i a b old value sel :
+  op 6 eq if
+    30 >value
+    loop
+      i 60 eq if break end
+      x i sel_bit >b
+      x i 1 plus sel_bit >a
+      sel 1 b 1 shl a or 16 plus shl or >sel
+      b a or >b
+      value >old old b minus >value
+      i 2 plus >i
+    end
+    # At 30, even a zero digit uses 000 and 100. The first three
+    # decrements add 010/101 at 30, 110 at 29, and 001 at 28.
+    17 >sub
+    value 30 lt if sub 36 or >sub end
+    value 29 lt if sub 64 or >sub end
+    value 28 lt if sub 2 or >sub end
+    sel sub 8 shl or >sel
+  else
+    64 >n
+    op 17 eq if 6 >n 3 >i end
+    loop
+      i n eq if break end
+      x i sel_bit >b
+      value >old old b plus >value
+      # Adding zero to a nonzero subtotal also visits 100.
+      b not if old if 16 >sel end end
+      i 1 plus >i
+    end
+    sel value increments >sel
+  end
+  value out eq not if `count result` fail end
+  goal sums old b old b xor value xor sum_word drop
+  sound sel pairs div_board
+;
+# Emit the twelve fixed node fields before the clock's optional remainder suffix.
+fn node_fields nodes names views rows row at | k :
+  nodes row num nodes rows at 10 plus get append_word drop
+  nodes 32 push nodes names rows at get 1 minus get cat
+  nodes 32 push nodes views rows at 9 plus get get cat
+  1 >k loop k 9 eq if break end
+    nodes rows at k plus get append_word drop
+    k 1 plus >k
+  end 0
+;
+fn sel_column_proofs rows spec proof nodes names | at row op x y lower axes no11_low no11_high
+    t w carry k kind cell name stem hyp
+    witness sound sums pairs flags out board close first second term defs views :
+  view_names >views
+  table >defs sel_ok_board >hyp
   buf >name buf >witness buf >sound
   buf >sums buf >pairs buf >flags
   sums pairs flags sel_column_tables drop
   sums pairs flags sel_logic_tables drop
+  sums pairs flags extra_tables drop
   sel_address_axes >axes
   # High indices 1 through 3 include the crossing pair at bits 2 and 3.
   axes 1 4 sel_no11_part >no11_low
@@ -181,117 +1191,81 @@ fn sel_column_proofs rows spec proof | at row op x y lower axes no11_low no11_hi
   `$ board` >board ` $` >close `_witness` >first `_sound` >second `'h;` >term
   loop
     at rows len eq if break end
+    nodes names views rows row at node_fields drop
     rows at get >op
     rows at 5 plus get >x rows at 6 plus get >y
-    op 1 eq if 9241421688590303745 >y end
-    op 2 eq if 9205322385119247870 >y end
-    op 3 eq if
-      x 7 47851476196393130 sel_transpose_swap
-      14 225176545447116 sel_transpose_swap
-      28 4042322160 sel_transpose_swap >x
-      18446744073709551615 >y
-    end
-    # Field proofs keep these transformed operands in the original column order.
-    op 5 eq if
-      x 17293822569102704640 meet x 18014398509481983 meet 6 shl or >x
-      9223372036854775808 y or >y
-    end
-    # The count opcode calls m_count. Derive each right operand from
-    # the resolved input before the column result is compared to the row.
-    op 6 eq if
-      4 x x 1 shr or 384307168202282325 meet 0 0 eval >y
-      30 >x
-    end
-    op 17 eq if x 3 shr >x end
-    op 4 eq op 17 eq or if
-      4 x 1 shr 0 0 eval >y
-      x 1 meet >x
-    end
-    op 7 8 between if
-      rows at 7 plus get >half
-      x 577024252550054400 or half minus >t
-      op 7 eq if
-        t 577024252550054400 meet 577024252550054400 eq if
-          x half minus >x
-        else
-          0 >y
-        end
-      else
-        # Each input word is the sufficiency bit for three original lanes.
-        t 537395712 meet 537395712 eq >x
-        t 577024252012658688 meet 577024252012658688 eq >y
-      end
-    end
-    op 9 10 between op 33 eq or if
-      # The two halves preserve the original positions of the signed lanes.
-      rows at 7 plus get >t
-      op x 18446744069414584320 meet y t eval >lower
-      op x 4294967295 meet y t eval >y
-      lower >x
-    end
-    op 11 12 between op 30 31 between or if
-      x >t
-      op 11 12 between if x 1 minus >t end
-      op 11 eq op 30 eq or if
-        # Both doubled quantities plus the low dividend bit fit in t.
-        t 1 shr >half
-        half y div 1 shl >x
-        half y rem 1 shl t 1 meet plus y lt not >y
-      else
-        # Keep the original dividend as the left operand in both conventions.
-        t y div y times >y
-      end
-    end
-    op 13 eq if
-      # The validated residues give a weighted sum of at most 359.
-      x 40 times y 45 times plus rows at 7 plus get 36 times plus >x
-      x 60 div 60 times >y
-    end
-    op 14 eq if
-      # The first step is mandatory. The tail is empty when its divisor is zero.
-      14 y x y rem 0 eval >y
-      1 >x
-    end
-    op 15 eq if
-      x y axes 0 3 sel_plane_part >lower
-      x y axes 3 6 sel_plane_part >y
-      lower >x
-    end
-    op 16 eq if x x 3 shl or >x y 3 shl >y end
-    op 18 eq if x 3 shr >y end
-    op 19 eq if no11_low >x no11_high >y end
-    op 20 eq if 1024819115206086200 >y end
-    op 23 eq if
-      x y 4294967295 meet times >lower
-      x y 18446744069414584320 meet times >y
-      lower >x
-    end
-    op 32 eq if x >y 0 >x end
-    # Use the meet table with the rotated source word and the in-range mask.
-    # The rotation retains source bits in columns where the mask is zero.
-    op 28 eq if
-      x y shl x 64 y minus shr or >x
-      18446744073709551615 y shl >y
-    end
-    op 29 eq if
-      x y shr x 64 y minus shl or >x
-      18446744073709551615 y shr >y
-    end
-    op sel_column_kind >kind
     rows at 8 plus get >out
     witness 0 cut sound 0 cut
     witness board cat sound board cat
-    0 >w 0 >carry
-    loop
-      w 64 eq if break end
-      x w sel_bit 2 shl y w sel_bit 1 shl or carry or kind or >k
-      flags k get >cell
-      out w sel_bit cell 1 shr eq not if
-        `column result disagrees on line ` rows at 10 plus get sel_error drop
+    op 14 eq if
+      x y witness sound sums pairs out nodes clock_board drop
+    else
+      op 1 eq if 9241421688590303745 >y end
+      op 2 eq if 9205322385119247870 >y end
+      op 3 eq if
+        x 7 47851476196393130 sel_transpose_swap
+        14 225176545447116 sel_transpose_swap
+        28 4042322160 sel_transpose_swap >x
+        18446744073709551615 >y
       end
-      witness sums k get cat sound pairs k get cat
-      cell 1 meet >carry w 1 plus >w
+      # Field proofs keep these transformed operands in the original column order.
+      op 5 eq if
+        x 17293822569102704640 meet x 18014398509481983 meet 6 shl or >x
+        9223372036854775808 y or >y
+      end
+      op 15 eq if
+        x y axes 0 3 sel_plane_part >lower
+        x y axes 3 6 sel_plane_part >y
+        lower >x
+      end
+      op 16 eq if x x 3 shl or >x y 3 shl >y end
+      op 18 eq if x 3 shr >y end
+      op 19 eq if no11_low >x no11_high >y end
+      op 20 eq if 1024819115206086200 >y end
+      op 32 eq if x >y 0 >x end
+      # Use the meet table with the rotated source word and the in-range mask.
+      # The rotation retains source bits in columns where the mask is zero.
+      op 28 eq if
+        x y shl x 64 y minus shr or >x
+        18446744073709551615 y shl >y
+      end
+      op 29 eq if
+        x y shr x 64 y minus shl or >x
+        18446744073709551615 y shr >y
+      end
+      op sel_column_kind >kind
+      op 4 eq op 6 eq or op 17 eq or if
+        op x witness sound sums pairs out count_board drop
+      else op 9 10 between op 33 eq or if
+        op x y rows at 7 plus get witness sound sums pairs out component_board drop
+      else op 7 8 between if
+        op x y rows at 7 plus get witness sound sums pairs out lane_board drop
+      else op 13 eq if
+        x y rows at 7 plus get witness sound sums pairs out crt_board drop
+      else op 11 12 between op 30 31 between or if
+        op x y witness sound sums pairs out long_div drop
+      else op 23 eq if
+        x y out witness sound defs sums dictionary drop
+      else
+        0 >w 0 >carry
+        loop
+          w 64 eq if break end
+          x w sel_bit 2 shl y w sel_bit 1 shl or carry or kind or >k
+          flags k get >cell
+          out w sel_bit cell 1 shr eq not if
+            `column result disagrees on line ` rows at 10 plus get sel_error drop
+          end
+          witness sums k get cat sound pairs k get cat
+          cell 1 meet >carry w 1 plus >w
+        end
+      end
+      end
+      end
+      end
+      end
+      end
     end
+    nodes nl drop
     witness close cat sound close cat
     name rows row sel_row_name drop name len >stem
     name first cat spec proof name hyp witness sel_statement drop
