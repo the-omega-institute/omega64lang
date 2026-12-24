@@ -1760,3 +1760,215 @@ fn replay_driver_rejects_a_nonzero_nested_result_after_saves() {
         Some("main returned 1, expected 0"),
     );
 }
+
+mod replay_fault_stop {
+    use super::source;
+    use omega64lang_core::control::{Fault, ReplayProgress, ReplayWord};
+    use omega64lang_core::front_guard::{drive_replay, DriveFault, ReplayObserver};
+    use omega64lang_core::procedure::{
+        begin_replay, DataFault, DispatchStatus, FinishFault, Instruction, Kind, Operation,
+        ReplayStart,
+    };
+    use omega64lang_core::scalar_closure::Seal;
+
+    const INPUT: &str = "fn leaf left right | : left right plus ;
+fn relay | : 0 0 plus 0 leaf ;
+fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus ;
+";
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ControlEvent {
+        Call { callee: usize, depth: usize },
+        Finish { depth: usize },
+        Moved,
+        Returned,
+        Other,
+        Finishing,
+    }
+
+    #[derive(Default)]
+    struct StopObserver {
+        control: Vec<ControlEvent>,
+        last_fetch: Option<(usize, usize, usize)>,
+        numeric_push_fault: Option<(usize, Option<(Option<Seal>, u64)>)>,
+    }
+
+    impl ReplayObserver for StopObserver {
+        fn instruction(&mut self, ins: &Instruction, depth: usize, rows: usize) {
+            self.last_fetch = Some((ins.pos, depth, rows));
+            match ins.kind {
+                Kind::Call(callee) => self.control.push(ControlEvent::Call { callee, depth }),
+                Kind::Finish => self.control.push(ControlEvent::Finish { depth }),
+                _ => {}
+            }
+        }
+
+        fn data(&mut self, op: &Operation, ordinal: usize) {
+            if let Operation::Numeric((Err(DataFault::Output(Fault::Fuel)), receipt)) = op {
+                self.numeric_push_fault = Some((ordinal, *receipt));
+            }
+        }
+
+        fn control(&mut self, status: &DispatchStatus, _: usize) {
+            self.control.push(match status.0 {
+                Ok(ReplayProgress::Moved) => ControlEvent::Moved,
+                Ok(ReplayProgress::Returned) => ControlEvent::Returned,
+                _ => ControlEvent::Other,
+            });
+        }
+
+        fn moved(&mut self, _: usize, _: usize) {}
+
+        fn finishing(&mut self) {
+            self.control.push(ControlEvent::Finishing);
+        }
+    }
+
+    const CALLS: [ControlEvent; 2] = [
+        ControlEvent::Call {
+            callee: 1,
+            depth: 1,
+        },
+        ControlEvent::Call {
+            callee: 0,
+            depth: 2,
+        },
+    ];
+    const FIRST_WORD: ReplayWord = ReplayWord {
+        value: 0,
+        origin: Some((0, 0)),
+    };
+    const LEFT_ARGUMENT: ReplayWord = ReplayWord {
+        value: 0,
+        origin: Some((0, 1)),
+    };
+
+    fn run(
+        input: &str,
+        fuel: usize,
+    ) -> (ReplayStart, StopObserver, Result<Option<Seal>, DriveFault>) {
+        let bytes = input.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+        let mut root = begin_replay(&functions, bytes, fuel).unwrap();
+        let mut observer = StopObserver::default();
+        let result = drive_replay(&functions, bytes, fuel, &mut root, &mut observer);
+        (root, observer, result)
+    }
+
+    fn assert_saved_prefix(root: &ReplayStart, input: &str) {
+        assert_eq!(root.files.rust.as_deref(), Some(b"saved".as_slice()));
+        assert_eq!(root.files.nodes.as_deref(), Some(input.as_bytes()));
+        let cells = input.len() + b"program.rssavedprogram.nodes".len();
+        assert_eq!(root.heap.counters(), (cells, cells, cells));
+    }
+
+    #[test]
+    fn nested_entry_fuel_keeps_the_paid_pop_and_stops_both_callers() {
+        // Startup and main spend 3 + 16 ticks. Relay spends 7 preparing the
+        // arguments. The final tick pops the right argument at the leaf call.
+        let (root, observer, result) = run(INPUT, 27);
+        let call = INPUT.find("leaf ;").unwrap();
+        assert_eq!(root.fuel, 0);
+        assert_eq!(root.stack, [FIRST_WORD, LEFT_ARGUMENT]);
+        assert!(
+            matches!(
+                result,
+                Err(DriveFault::Enter(1, pos, Some(Fault::Fuel))) if pos == call
+            ),
+            "expected the relay's original entry fuel fault at byte {call}"
+        );
+        assert_eq!(observer.last_fetch, Some((call, 2, 2)));
+        assert_eq!(observer.control, CALLS);
+        assert_eq!((root.segment.ordinal(), root.segment.rows()), (0, 2));
+        assert_saved_prefix(&root, INPUT);
+    }
+
+    #[test]
+    fn nested_numeric_push_fuel_keeps_the_committed_row_and_receipt() {
+        // Two paid entry pops, two local loads, and three ticks for plus
+        // advance from 26 to 33. Pushing the result would require tick 34.
+        let (root, observer, result) = run(INPUT, 33);
+        let plus = INPUT.find("plus").unwrap();
+        let receipt = (Err(DataFault::Output(Fault::Fuel)), Some((None, 1)));
+        let Err(DriveFault::Data(0, pos, Operation::Numeric(status))) = result else {
+            panic!("expected the leaf's original numeric fault at byte {plus}");
+        };
+        assert_eq!(pos, plus);
+        assert_eq!(status, receipt);
+        assert_eq!(observer.numeric_push_fault, Some((0, Some((None, 1)))));
+        assert_eq!(observer.last_fetch, Some((plus, 3, 2)));
+        assert_eq!(observer.control, CALLS);
+        assert_eq!((root.fuel, root.stack.as_slice()), (0, &[FIRST_WORD][..]));
+        assert_eq!((root.segment.ordinal(), root.segment.rows()), (0, 3));
+        assert_saved_prefix(&root, INPUT);
+    }
+
+    #[test]
+    fn root_nonzero_preserves_the_unsealed_segment() {
+        let input = INPUT.replace("0 0 plus relay", "0 1 plus relay");
+        let (mut root, _, result) = run(&input, 41);
+        assert!(matches!(
+            result,
+            Err(DriveFault::Finish(FinishFault::Nonzero(1)))
+        ));
+        assert_eq!(root.fuel, 3);
+        assert_eq!(
+            root.stack,
+            [ReplayWord {
+                value: 1,
+                origin: Some((0, 3))
+            }]
+        );
+        assert_eq!((root.segment.ordinal(), root.segment.rows()), (0, 4));
+        assert_saved_prefix(&root, &input);
+        assert_eq!(
+            root.segment.seal(),
+            Ok(Seal {
+                rows: 4,
+                scalar: true
+            })
+        );
+    }
+
+    #[test]
+    fn successful_returns_resume_each_call_before_root_sealing() {
+        use ControlEvent::{Finish, Finishing, Moved, Returned};
+
+        let (root, observer, result) = run(INPUT, 41);
+        let Ok(seal) = result else {
+            panic!("expected replay success");
+        };
+        assert_eq!(
+            seal,
+            Some(Seal {
+                rows: 4,
+                scalar: true
+            })
+        );
+        assert_eq!(observer.control[..2], CALLS);
+        assert_eq!(
+            observer.control[2..],
+            [
+                Finish { depth: 3 },
+                Returned,
+                Moved,
+                Finish { depth: 2 },
+                Returned,
+                Moved,
+                Finish { depth: 1 },
+                Returned,
+                Finishing,
+            ]
+        );
+        assert_eq!(root.fuel, 3);
+        assert_eq!(
+            root.stack,
+            [ReplayWord {
+                value: 0,
+                origin: Some((0, 3))
+            }]
+        );
+        assert_eq!((root.segment.ordinal(), root.segment.rows()), (1, 0));
+        assert_saved_prefix(&root, INPUT);
+    }
+}
