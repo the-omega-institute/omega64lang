@@ -2,7 +2,6 @@ use super::k5::{self, Trace, Word};
 use super::source::{Function, Kind, VALUE_LIMIT};
 #[cfg(test)]
 use super::source::PRIMITIVES;
-use super::ARTIFACT_LIMIT;
 use omega64lang_core::audit_rules::valid_handle;
 #[cfg(test)]
 use omega64lang_core::audit_rules::stack_matches;
@@ -19,7 +18,7 @@ use omega64lang_core::control::{
 #[cfg(test)]
 use omega64lang_core::procedure::data_step;
 use omega64lang_core::procedure::{
-    buffer_step, enter_function, intrinsic_step, BufferFault, DataFault, ReplayOutputs, REPLAY_MODE,
+    enter_function, BufferFault, DataFault, Operation, ReplayOutputs, SaveFault, REPLAY_MODE,
 };
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -355,7 +354,7 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary dddcd0667277157acc3b725aa2267f8960d3bd7a3588b1525ef173ec0afc0039 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5、保存、必停的 fail 或局部操作、丢弃与模式读取。生产模式固定为 3，测试可注入模式。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
+    // verus-boundary de8305a72e04a584800bb3076b5b27c8a6490859d06693aed06db8c433b4f5ff 将实际状态交给已核验的数据操作入口。列观测先检查并执行缓冲区操作，只委托未匹配的指令。生产模式固定为 3，测试可注入模式。累计实耗并翻译首错，测试记录成功的列追加和解析表写入。
     fn step(
         &mut self,
         kind: Kind,
@@ -375,69 +374,66 @@ impl Interpreter<'_> {
             omega64lang_core::front_guard::parse_edit(kind,stack,prefix,t));
         #[cfg(test)]
         let watch = self.stats.columns;
-        #[cfg(not(test))]
-        let watch = None;
         #[cfg(test)]
         let table_push = watch.and_then(|(t,_)| {
             if !matches!(kind,Kind::Op(16)) || stack.len() < prefix+2 { return None; }
             stack[stack.len()-2].value.checked_sub(t).filter(|&i| i < 3)
         });
-        let dispatched = if let Some((sums, limit)) = watch {
+        #[cfg(test)]
+        let guarded = if let Some((sums, limit)) = watch {
             omega64lang_core::front_guard::column_buffer_step(
                 kind, self.bytes, &mut self.heap, stack, prefix, &mut left, sums, limit,
             ).map_err(|()| format!("invalid table extension by {kind:?}"))?
         } else {
-            buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left)
+            None
         };
+        #[cfg(not(test))]
+        let guarded = None;
+        let mode = REPLAY_MODE;
         #[cfg(test)]
-        if let (Some(e),Some(Ok(()))) = (edit,&dispatched) {
-            self.stats.parse_edits.push(e);
-        }
+        let mode = self.stats.host_mode.unwrap_or(mode);
+        let operation = guarded.map(Operation::Buffer).unwrap_or_else(|| {
+            self.trace.operation(kind, mode, self.bytes, &mut self.heap, &mut self.files,
+                stack, slots, prefix, &mut left)
+        });
         #[cfg(test)]
-        if let (Some(i),Some(Ok(()))) = (table_push,&dispatched) {
-            self.stats.column_pushes.push(i);
+        if matches!(operation, Operation::Buffer(Ok(()))) {
+            if let Some(e) = edit {
+                self.stats.parse_edits.push(e);
+            }
+            if let Some(i) = table_push {
+                self.stats.column_pushes.push(i);
+            }
         }
-        let result = match dispatched {
-            Some(out) => out.map_err(|e| data_error(e, buffer_error)),
-            None => if let Some(result) = self.trace.arithmetic(kind, stack, prefix, &mut left) {
-                result.map_err(|e| data_error(e, |f| self.trace.numeric_error(f)))
-            } else if let Some(out) = self.trace.explicit(kind, stack, prefix, &mut left) {
-                out.map_err(|e| data_error(e, |fault| self.trace.diagnostic(fault)))
-            } else if let Kind::Op(24) = kind {
-                self.save(stack, prefix, &mut left)
-            } else if let Kind::Op(23) = kind {
-                let fault = omega64lang_core::procedure::fail_step(stack, prefix, &mut left);
-                Err(data_error(fault, |word| match self.bytes(word.value) {
-                    Err(message) => message,
-                    Ok(bytes) => match String::from_utf8(bytes) {
-                        Err(_) => "invalid fail text".into(),
-                        Ok(text) => format!("fail: {text}"),
-                    },
-                }))
-            } else {
-                let mode = REPLAY_MODE;
-                #[cfg(test)]
-                let mode = self.stats.host_mode.unwrap_or(mode);
-                intrinsic_step(kind, mode, stack, slots, prefix, &mut left)
-                    .map_err(|e| data_error(e, |()| unreachable!("intrinsics have no host errors")))
-            },
+        let result = match operation {
+            Operation::Buffer(out) => out.map_err(|e| data_error(e, buffer_error)),
+            Operation::Numeric((out, _)) => out.map_err(|e| data_error(e, |f| self.trace.numeric_error(f))),
+            Operation::Raw((out, _)) => out.map_err(|e| data_error(e, |f| self.trace.diagnostic(f))),
+            Operation::Save(out) => out.map_err(|e| data_error(e, save_error)),
+            Operation::Fail(fault) => Err(data_error(fault, |word| match self.bytes(word.value) {
+                Err(message) => message,
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Err(_) => "invalid fail text".into(),
+                    Ok(text) => format!("fail: {text}"),
+                },
+            })),
+            Operation::Intrinsic(out) =>
+                out.map_err(|e| data_error(e, |()| unreachable!("intrinsics have no host errors"))),
         };
         self.stats.ticks += self.fuel - left;
         self.fuel = left;
         result
     }
+}
 
-    // verus-boundary 2a7e54503d9821d82c2a14f5cfaca2be1d75ac6b166966561b10053ddb606e52 将实际输出与大小限制交给已核验的保存步骤，将首错翻译成宿主诊断。
-    fn save(&mut self, stack: &mut Vec<Word>, base: usize, fuel: &mut usize) -> Result<()> {
-        use omega64lang_core::procedure::{save_step, SaveFault};
-        let name = |nodes| if nodes { "program.nodes" } else { "program.rs" };
-        save_step(&self.heap, stack, base, fuel, ARTIFACT_LIMIT, &mut self.files)
-            .map_err(|e| data_error(e, |fault| match fault {
-                SaveFault::Name => "unexpected self output name".into(),
-                SaveFault::NonByte => "non-byte cell in text buffer".into(),
-                SaveFault::TooLarge(n) => format!("{} exceeds artifact size limit", name(n)),
-                SaveFault::Duplicate(n) => format!("duplicate self output {}", name(n)),
-            }))
+// verus-boundary 27511b7495dfd0e4d72023467ac3e01bf9169b58712357787871d743d79d6f96 将已核验的保存操作返回的首错翻译成宿主诊断。
+fn save_error(fault: SaveFault) -> String {
+    let name = |nodes| if nodes { "program.nodes" } else { "program.rs" };
+    match fault {
+        SaveFault::Name => "unexpected self output name".into(),
+        SaveFault::NonByte => "non-byte cell in text buffer".into(),
+        SaveFault::TooLarge(n) => format!("{} exceeds artifact size limit", name(n)),
+        SaveFault::Duplicate(n) => format!("duplicate self output {}", name(n)),
     }
 }
 

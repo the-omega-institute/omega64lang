@@ -1,6 +1,11 @@
 use omega64lang_core::audit_rules::K5_ROWS as ROWS;
+use omega64lang_core::buffer_rules::ReplayHeap;
 use omega64lang_core::control::{ReplayFrame, ReplayProgress};
-use omega64lang_core::procedure::{dispatch, numeric_step, raw_step, DataFault, Kind, NumericFault};
+use omega64lang_core::procedure::{
+    dispatch, replay_operation, Kind, NumericFault, Operation, ReplayOutputs,
+};
+#[cfg(test)]
+use omega64lang_core::procedure::{DataFault, REPLAY_MODE};
 pub use omega64lang_core::control::ReplayWord as Word;
 use omega64lang_core::scalar_closure::{RawEvent, ReplaySegment, Seal, SealFault};
 use std::time::{Duration, Instant};
@@ -77,17 +82,30 @@ impl Trace {
         Ok(())
     }
 
-    // verus-boundary 6aeb162d52535804c01b07121113a1dbce9d574f8b20a74aadbffcdd3292ce1b 由已证数值步骤取栈操作数并写回末行，宿主累计实际收据。
+    // verus-boundary 3a05b65aad36e2581bf6de66d1b7cf90e25df13368fe18a49a44cf13f63d5fb8 将活动段和数据状态交给已核验的操作入口。用操作前的段长决定计时，按实际收据统计封段、引用和无效调用，包括压栈失败的收据。
     #[inline]
-    pub fn arithmetic(&mut self, kind: Kind, stack: &mut Vec<Word>, base: usize, fuel: &mut usize)
-        -> Option<Result<(), DataFault<NumericFault>>>
-    {
-        let began = (self.segment.rows() > ROWS - 8).then(Instant::now);
-        let (out, event) = numeric_step(kind, &mut self.segment, stack, base, fuel)?;
-        if let Some((sealed, edges)) = event {
-            self.charge(sealed, edges, began);
+    pub(super) fn operation(
+        &mut self, kind: Kind, mode: u64, bytes: &[u8], heap: &mut ReplayHeap,
+        files: &mut ReplayOutputs, stack: &mut Vec<Word>, slots: &mut [Word],
+        base: usize, fuel: &mut usize,
+    ) -> Operation {
+        let may_seal = match kind {
+            Kind::Op(0..=11) => self.segment.rows() > ROWS - 8,
+            Kind::Op(25 | 26) => self.segment.rows() == ROWS,
+            _ => false,
+        };
+        let began = may_seal.then(Instant::now);
+        let out = replay_operation(kind, mode, bytes, heap, &mut self.segment, files,
+            stack, slots, base, fuel);
+        match &out {
+            Operation::Numeric((_, Some((sealed, edges)))) => self.charge(*sealed, *edges, began),
+            Operation::Raw((_, Some(RawEvent::Invalid))) => self.stats.raw_invalid += 1,
+            Operation::Raw((_, Some(RawEvent::Recorded { sealed, refs }))) => {
+                self.charge(*sealed, u64::from(refs.count_ones()), began);
+            }
+            _ => {}
         }
-        Some(out)
+        out
     }
 
     // verus-boundary 2fcb57b6b57d5496274fac0fb3b76b4d4b1474742ac224f3b6a2a90fc877e181 按封段或算术错误翻译数值步骤的诊断。
@@ -101,32 +119,32 @@ impl Trace {
     }
 
     #[cfg(test)]
+    fn test_operation(&mut self, kind: Kind, stack: &mut Vec<Word>, base: usize, fuel: &mut usize)
+        -> Operation
+    {
+        let mut heap = omega64lang_core::buffer_rules::empty_replay_heap();
+        let mut files = ReplayOutputs { rust: None, nodes: None };
+        self.operation(kind, REPLAY_MODE, &[], &mut heap, &mut files, stack, &mut [], base, fuel)
+    }
+
+    #[cfg(test)]
     pub(super) fn numeric(&mut self, op: usize, x: Word, y: Word) -> Result<Word, String> {
         let mut stack = vec![x, y];
         let mut fuel = 4;
-        self.arithmetic(Kind::Op(op), &mut stack, 0, &mut fuel).unwrap()
-            .map_err(|e| super::replay::data_error(e, |f| self.numeric_error(f)))?;
+        let Operation::Numeric((out, _)) = self.test_operation(Kind::Op(op), &mut stack, 0, &mut fuel)
+        else { panic!("expected a numeric operation") };
+        out.map_err(|e| super::replay::data_error(e, |f| self.numeric_error(f)))?;
         assert_eq!((stack.len(), fuel), (1, 0));
         Ok(stack[0])
     }
 
-    // verus-boundary 759f41adbb52e5158a65bb5041fcb567ac874ceffe4c1cd105155647b5f47385 将显式调用交给已证的栈与段步骤。即使返回扣费失败，仍按真实事件累计无效次数或换段和引用计数。
-    #[inline]
+    #[cfg(test)]
     pub fn explicit(&mut self, kind: Kind, stack: &mut Vec<Word>, base: usize, fuel: &mut usize)
         -> Option<Result<(), DataFault<SealFault>>>
     {
-        let began = (self.segment.rows() == ROWS).then(Instant::now);
-        let (out, event) = raw_step(kind, &mut self.segment, stack, base, fuel)?;
-        match event {
-            Some(RawEvent::Invalid) => self.stats.raw_invalid += 1,
-            Some(RawEvent::Recorded { sealed, refs }) => {
-                if let Some(s) = sealed {
-                    self.account(s, began.expect("only a full segment rolls over"));
-                }
-                self.stats.edges += u64::from(refs.count_ones());
-            }
-            None => {}
-        }
+        if !matches!(kind, Kind::Op(25 | 26)) { return None; }
+        let Operation::Raw((out, _)) = self.test_operation(kind, stack, base, fuel)
+        else { unreachable!("expected an explicit K5 operation") };
         Some(out)
     }
 

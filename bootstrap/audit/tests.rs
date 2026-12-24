@@ -550,6 +550,59 @@ fn raw_replay_keeps_zero_edges_only_in_used_slots() {
 }
 
 #[test]
+fn raw_dispatch_distinguishes_equal_values_by_their_control_edges() {
+    use super::replay::replay;
+
+    for (op, branch_pos, edges) in [("eval", 33, 5), ("valid", 34, 3)] {
+        let input = format!("fn main | : 22 0 1 0 plus 0 {op} if 0 return end 9 ;");
+        let bytes = input.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+
+        // Both operations return 1 and record the same row, with a reference
+        // in its second operand. Only eval gives if a word with that row's origin.
+        // Budget 17 misses the raw output tick; budget 18 reaches if.
+        for (ticks, pos) in [(17, 28), (18, branch_pos)] {
+            let error = replay(&functions, bytes, ticks).err().unwrap();
+            assert_eq!(error, format!("fn 0, source byte {pos}: tick limit exceeded"), "{op}");
+        }
+
+        let run = replay(&functions, bytes, 20).unwrap_or_else(|e| panic!("{op}: {e}"));
+        assert_eq!((run.stats.ticks, run.stats.instructions), (20, 10), "{op}");
+        assert_eq!((run.k5.rows, run.k5.edges, run.k5.raw_invalid), (5, edges, 0), "{op}");
+    }
+}
+
+#[test]
+fn raw_dispatch_keeps_the_reference_receipt_on_output_failure() {
+    use super::k5::Trace;
+    use omega64lang_core::buffer_rules::empty_replay_heap;
+    use omega64lang_core::control::Fault;
+    use omega64lang_core::procedure::{DataFault, Operation, ReplayOutputs, REPLAY_MODE};
+    use omega64lang_core::scalar_closure::RawEvent;
+
+    let zero = literal(0);
+    let one = literal(1);
+    let caller = literal(99);
+    let mut heap = empty_replay_heap();
+    let mut trace = Trace::new();
+    let sourced = trace.row(22, [one, zero, zero], 1);
+    let mut files = ReplayOutputs { rust: None, nodes: None };
+    let mut stack = vec![caller, literal(22), zero, sourced, zero];
+    let mut fuel = 5;
+    let Operation::Raw((result, receipt)) = trace.operation(
+        source::Kind::Op(25), REPLAY_MODE, &[], &mut heap, &mut files,
+        &mut stack, &mut [], 1, &mut fuel,
+    ) else {
+        panic!("eval must select the raw operation even when its output tick fails");
+    };
+    assert_eq!(result, Err(DataFault::Output(Fault::Fuel)));
+    assert_eq!(receipt, Some(RawEvent::Recorded { sealed: None, refs: 0b010 }));
+    assert_eq!((stack, fuel), (vec![caller], 0));
+    let stats = trace.finish().unwrap();
+    assert_eq!((stats.rows, stats.edges, stats.raw_invalid), (2, 1, 0));
+}
+
+#[test]
 fn mixed_closure_checks_original_rows_in_order() {
     use super::k5::Trace;
 

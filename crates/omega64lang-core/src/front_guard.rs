@@ -5111,6 +5111,83 @@ impl RowPoint {
     }
 }
 
+impl RowPoint {
+    /// Construct the next boundary from the outputs of replay_operation and
+    /// dispatch. No new edge is available from a partial write or a bad PC.
+    #[verifier::spinoff_prover]
+    pub proof fn operation_edge(self, fs: Seq<Function>, bytes: Seq<u8>,
+        h: ReplayHeap, files: ReplayFiles, slots: Seq<ReplayWord>, stack: Seq<ReplayWord>,
+        fuel: usize, s: &ReplaySegment, mid: &ReplaySegment, t: &ReplaySegment,
+        op: crate::procedure::Operation, b: ReplayState, control: crate::procedure::DispatchStatus,
+    ) -> (next: RowPoint)
+        requires
+            self.heaps.len() > 0, s.shaped(), self.active.id < fs.len(),
+            self.active.vm.frame.pc < fs[self.active.id as int].code@.len() <= usize::MAX,
+            ({
+                let a = self.active.vm;
+                let k = self.active.kind(fs);
+                &&& matches!(k, Kind::Local(_) | Kind::Text { .. } | Kind::Op(_))
+                &&& crate::procedure::operation_result(k, crate::procedure::REPLAY_MODE, bytes,
+                    a.frame.base, &self.heaps.last(), &h, s, mid, self.files, files, a.stack,
+                    stack, self.active.slots, slots, a.fuel, fuel, op)
+                &&& op.completed()
+                &&& crate::procedure::recorded_dispatch(stack, a.frame,
+                    fs[self.active.id as int].code@.len() as usize, fuel, k,
+                    b.stack, b.frame, b.fuel, mid, t, control)
+                &&& control.0 == Ok(ReplayProgress::Moved)
+            }),
+        ensures next.active.vm == b, next.active.slots == slots, next.active.id == self.active.id,
+            next.callers == self.callers, next.files == files, next.heaps.len() > 0,
+            next.heaps.last() == h, t.shaped(),
+            self.record_step(fs, bytes, next, s, t),
+            self.vm_step(fs, bytes, next), self.record_answer(fs, next, s, t),
+    {
+        let a = self.active.vm;
+        let k = self.active.kind(fs);
+        let next = RowPoint {
+            active: RowFrame { id: self.active.id, vm: b, slots },
+            callers: self.callers, files,
+            heaps: if buffer_kind(k) { self.heaps.push(h) } else { self.heaps },
+        };
+        let ready = self.dispatch_input(fs, next);
+        assert(stack == b.stack && fuel == b.fuel && *mid == *t);
+        assert(step_result::<()>(fs, self.active.id as int, ready, b, Ok(ReplayProgress::Moved)));
+        match op {
+            crate::procedure::Operation::Numeric(r) => {
+                let i = match k { Kind::Op(i) => i, _ => 0usize };
+                assert(crate::procedure::numeric_instruction(i, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, r));
+                assert(record_result(k, a, ready, s, t));
+            },
+            crate::procedure::Operation::Raw(r) => {
+                assert(crate::procedure::raw_instruction(k, s, t, a.frame.base,
+                    a.stack, b.stack, a.fuel, b.fuel, r));
+                assert(record_result(k, a, ready, s, t));
+            },
+            crate::procedure::Operation::Buffer(_) => {
+                assert(self.data_done(fs, bytes, next, ready));
+            },
+            crate::procedure::Operation::Save(_) => {
+                let file = choose |file: crate::procedure::SavedFile|
+                    #[trigger] crate::procedure::save_transition(&self.heaps.last(), a.frame.base,
+                        a.stack, a.fuel, crate::procedure::ARTIFACT_LIMIT, self.files.present(),
+                        stack, fuel, Ok(file)) && self.files.at(file.nodes).is_none()
+                        && files == self.files.insert(file);
+                assert(a.frame.base + 2 <= a.stack.len() && stack == a.stack.take(a.stack.len()-2));
+                crate::audit_rules::save_row();
+                assert(self.data_done(fs, bytes, next, ready));
+            },
+            crate::procedure::Operation::Intrinsic(_) => {
+                assert(matches!(k, Kind::Local(_) | Kind::Op(22 | 27)));
+            },
+            crate::procedure::Operation::Fail(_) => { assert(false); },
+        }
+        assert(self.record_step(fs, bytes, next, s, t));
+        self.record_move(fs, bytes, next, s, t);
+        next
+    }
+}
+
 /// Input to the projection is the host's sequence of instruction boundaries.
 /// The final attempted operation, and the root's return, are not edges.
 pub open spec fn vm_entry(fs: Seq<Function>, v: Seq<RowPoint>) -> bool {
@@ -5416,6 +5493,49 @@ impl RecordFault {
             Self::Condition(out) => *t == *s && out.1.is_none()
                 && (out.0.is_err() || out.0 == Ok(ReplayProgress::Fuel)),
         }
+    }
+}
+
+/// Map the exact failed operation to the existing stop proofs. A buffer
+/// can have changed before an output fault. A failed save cannot publish.
+#[verifier::spinoff_prover]
+pub proof fn operation_stop(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    seg: Seq<ReplaySegment>, h: ReplayHeap, files: ReplayFiles, slots: Seq<ReplayWord>,
+    after: ReplayState, t: &ReplaySegment, op: crate::procedure::Operation)
+    requires record_run(fs, bytes, v, seg), v.last().heaps.len() > 0,
+        !op.completed(), ({
+            let p = v.last();
+            let a = p.active.vm;
+            &&& after.frame == a.frame
+            &&& crate::procedure::operation_result(p.active.kind(fs), crate::procedure::REPLAY_MODE,
+                bytes, a.frame.base, &p.heaps.last(), &h, &seg.last(), t, p.files, files, a.stack,
+                after.stack, p.active.slots, slots, a.fuel, after.fuel, op)
+        }),
+    ensures vm_prefix(fs, bytes, v), files == v.last().files, slots == v.last().active.slots,
+        after.fuel + vm_spent(fs, v, (v.len()-1) as nat) <= v[0].active.vm.fuel,
+        v.last().stop_heap(fs, bytes, &h, after.stack, after.fuel, match op {
+            crate::procedure::Operation::Buffer(r) => Some(r.unwrap_err()),
+            _ => None,
+        }),
+        ({
+            let p = v.last().active;
+            match op {
+                crate::procedure::Operation::Numeric(r) =>
+                    RecordFault::Numeric(r).retained(p.kind(fs), p.vm, &seg.last(), t),
+                crate::procedure::Operation::Raw(r) =>
+                    RecordFault::Explicit(r).retained(p.kind(fs), p.vm, &seg.last(), t),
+                _ => *t == seg.last(),
+            }
+        }),
+{
+    match op {
+        crate::procedure::Operation::Numeric(r) => {
+            record_stop(fs, bytes, v, seg, RecordFault::Numeric(r), after, t);
+        },
+        crate::procedure::Operation::Raw(r) => {
+            record_stop(fs, bytes, v, seg, RecordFault::Explicit(r), after, t);
+        },
+        _ => { record_prefix(fs, bytes, v, seg); },
     }
 }
 

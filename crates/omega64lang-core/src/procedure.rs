@@ -2397,6 +2397,93 @@ pub fn intrinsic_step(kind: Kind, mode: u64, stack: &mut Vec<ReplayWord>,
     out
 }
 
+/// A late output fault can still carry a committed row or a sealed segment.
+/// Keep the original receipt alongside the result consumed by the host.
+pub enum Operation {
+    Buffer(Result<(), DataFault<BufferFault>>),
+    Numeric(NumericStatus),
+    Raw(RawStatus),
+    Save(Result<(), DataFault<SaveFault>>),
+    Fail(DataFault<ReplayWord>),
+    Intrinsic(Result<(), DataFault<()>>),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl Operation {
+    pub open spec fn completed(self) -> bool {
+        match self {
+            Operation::Buffer(r) => r.is_ok(),
+            Operation::Numeric(r) => r.0.is_ok(),
+            Operation::Raw(r) => r.0.is_ok(),
+            Operation::Save(r) => r.is_ok(),
+            Operation::Fail(_) => false,
+            Operation::Intrinsic(r) => r.is_ok(),
+        }
+    }
+}
+
+/// Only the selected operation can touch its part of the machine. Preserve
+/// the exact rejection state, including any already consumed operands.
+pub open spec fn operation_result(
+    kind: Kind, mode: u64, bytes: Seq<u8>, base: usize,
+    h: &ReplayHeap, next: &ReplayHeap, s: &ReplaySegment, t: &ReplaySegment,
+    files: ReplayFiles, saved: ReplayFiles, stack: Seq<ReplayWord>, after: Seq<ReplayWord>,
+    slots: Seq<ReplayWord>, locals: Seq<ReplayWord>, fuel: usize, left: usize, out: Operation,
+) -> bool {
+    &&& next.valid() && t.shaped() && left <= fuel
+    &&& !buffer_kind(kind) ==> *next == *h
+    &&& !matches!(kind, Kind::Op(0..=11 | 25 | 26)) ==> *s == *t
+    &&& kind != Kind::Op(24) ==> files == saved
+    &&& !(kind is Local) ==> slots == locals
+    &&& match out {
+        Operation::Buffer(r) => buffer_kind(kind)
+            && buffer_transition(kind, bytes, h, next, base, stack, after, fuel, left, r)
+            && (r.is_ok() ==> data_effect(kind, PRIMITIVES@, base, stack, fuel, after, left)),
+        Operation::Numeric(r) => match kind {
+            Kind::Op(i) if i <= 11 =>
+                numeric_instruction(i, s, t, base, stack, after, fuel, left, r),
+            _ => false,
+        },
+        Operation::Raw(r) => matches!(kind, Kind::Op(25 | 26))
+            && raw_instruction(kind, s, t, base, stack, after, fuel, left, r),
+        Operation::Save(r) => kind == Kind::Op(24)
+            && save_commit(h, base, stack, fuel, ARTIFACT_LIMIT, files, after, left, saved, r),
+        Operation::Fail(f) => kind == Kind::Op(23)
+            && fail_transition(base, stack, fuel, after, left, f),
+        Operation::Intrinsic(r) => !buffer_kind(kind) && !matches!(kind, Kind::Op(0..=11 | 23..=26))
+            && intrinsic_result(kind, mode, base, stack, slots, fuel, after, locals, left, r),
+    }
+}
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(h).valid(), old(seg).shaped(),
+    ensures operation_result(kind, mode, bytes@, base, old(h), final(h), old(seg), final(seg),
+        old(files).view(), final(files).view(), old(stack)@, final(stack)@, old(slots)@,
+        final(slots)@, *old(fuel), *final(fuel), out),
+))]
+pub fn replay_operation(
+    kind: Kind, mode: u64, bytes: &[u8], h: &mut ReplayHeap, seg: &mut ReplaySegment,
+    files: &mut ReplayOutputs, stack: &mut Vec<ReplayWord>, slots: &mut [ReplayWord],
+    base: usize, fuel: &mut usize,
+) -> Operation {
+    if let Some(r) = buffer_step(kind, bytes, h, stack, base, fuel) {
+        Operation::Buffer(r)
+    } else if let Some(r) = numeric_step(kind, seg, stack, base, fuel) {
+        Operation::Numeric(r)
+    } else if let Some(r) = raw_step(kind, seg, stack, base, fuel) {
+        Operation::Raw(r)
+    } else if let Kind::Op(24) = kind {
+        Operation::Save(save_step(h, stack, base, fuel, ARTIFACT_LIMIT, files))
+    } else if let Kind::Op(23) = kind {
+        Operation::Fail(fail_step(stack, base, fuel))
+    } else {
+        Operation::Intrinsic(intrinsic_step(kind, mode, stack, slots, base, fuel))
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 /// Compose data_step and dispatch for a checked row. The data step acts on
