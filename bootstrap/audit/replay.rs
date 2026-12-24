@@ -1,25 +1,28 @@
-use super::k5::{self, Trace, Word};
-use super::source::{Function, Kind, VALUE_LIMIT};
+use super::k5::{self, TraceMeter, Word};
 #[cfg(test)]
-use super::source::PRIMITIVES;
+use super::k5::Trace;
+use super::source::{Function, Instruction, Kind};
+#[cfg(test)]
+use super::source::{PRIMITIVES, VALUE_LIMIT};
 use omega64lang_core::audit_rules::valid_handle;
 #[cfg(test)]
 use omega64lang_core::audit_rules::stack_matches;
 use omega64lang_core::buffer_rules::{HeapFault, ReplayHeap};
 #[cfg(test)]
 use omega64lang_core::buffer_rules::empty_replay_heap;
+#[cfg(test)]
 use omega64lang_core::charge;
 #[cfg(test)]
-use omega64lang_core::control::literal;
-use omega64lang_core::control::{
-    Fault, LocalFault, ReplayFrame,
-    ReplayProgress,
-};
+use omega64lang_core::control::{literal, ReplayFrame};
+use omega64lang_core::control::{Fault, LocalFault, ReplayProgress};
+use omega64lang_core::front_guard::{drive_replay, DriveFault, ReplayObserver};
 #[cfg(test)]
-use omega64lang_core::procedure::{data_step, enter_function};
+use omega64lang_core::procedure::{data_step, enter_function, fetch_instruction, REPLAY_MODE};
+#[cfg(test)]
 use omega64lang_core::front_guard::enter_call;
 use omega64lang_core::procedure::{
-    BufferFault, DataFault, Operation, ReplayOutputs, SaveFault, REPLAY_MODE,
+    begin_replay, BufferFault, DataFault, DispatchStatus, FetchFault, Operation, ReplayOutputs,
+    SaveFault, StartFault,
 };
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -51,6 +54,7 @@ struct ParseVisit {
 #[cfg(test)]
 struct SelectorTrace {
     parent: usize,
+    parent_frame_start: usize,
     cuts: [usize; 4],
     steps: Vec<SelectorStep>,
 }
@@ -89,7 +93,7 @@ impl SelectorTrace {
         &mut self, id: usize, frame_start: usize, frame: ReplayFrame, ticks: usize,
         slots: &[Word], stack: &[Word],
     ) -> usize {
-        let cut = (frame_start == 0 && id == self.parent && self.cuts.contains(&frame.pc))
+        let cut = (frame_start == self.parent_frame_start && id == self.parent && self.cuts.contains(&frame.pc))
             .then(|| SelectorCut {
                 table: slots[0], at: slots[5], row: slots[6], op: slots[7], stack: stack.to_vec(),
             });
@@ -153,6 +157,77 @@ pub struct Run {
     pub k5: k5::Stats,
 }
 
+#[derive(Default)]
+struct RunObserver {
+    stats: Stats,
+    trace: TraceMeter,
+}
+
+impl ReplayObserver for RunObserver {
+    // verus-boundary 35c48708d19662639319c6b0cbae80fd95c4dea2d8df803b3bace43b69427516 将成功取指通知转成宿主指令统计和封段计时。
+    #[inline]
+    fn instruction(&mut self, ins: &Instruction, depth: usize, rows: usize) {
+        self.stats.instruction(ins, depth);
+        self.trace.instruction(ins.kind, rows);
+    }
+
+    // verus-boundary 9bf186b756f66b2adece18abd24b8c9a503b609dc6bedcf894b8859a88bba625 将 core 数据收据与实际段号转交宿主计量。
+    #[inline]
+    fn data(&mut self, op: &Operation, ordinal: usize) {
+        self.trace.data(op, ordinal);
+    }
+
+    // verus-boundary 04e73a8df5bf2cb1bb77f4c3629ccabbc79c688fbd30ec2799e266a09017190a 将 core 控制收据与实际段号转交宿主计量。
+    #[inline]
+    fn control(&mut self, status: &DispatchStatus, ordinal: usize) {
+        self.trace.control(status, ordinal);
+    }
+
+    // verus-boundary 228caee488bc95db09bdc835e53e974be22cf4ac2b460c88573819aa151d7bf0 将已发生的步进所报告的栈高计入宿主峰值。
+    #[inline]
+    fn moved(&mut self, local: usize, combined: usize) {
+        self.stats.moved(local, combined);
+    }
+
+    // verus-boundary 6592ce3760b71ba0bd5fdbeed77e606119981176ed2bf18df505f6541dcff049 将 core 的收尾通知转成宿主末段计时。
+    fn finishing(&mut self) {
+        self.trace.finishing();
+    }
+}
+
+impl Stats {
+    // verus-boundary 1d0c0ad1be1d2611c11b31ac2eb1a1e7fd4dbe8d2c881f847aa5aed9e4dcfc95 统计取指次数与调用深度峰值。测试计量按所取循环指令的实际源码位置记次。
+    #[inline]
+    fn instruction(&mut self, _ins: &Instruction, depth: usize) {
+        #[cfg(test)]
+        if let Kind::Loop = _ins.kind {
+            *self.loop_visits.entry(_ins.pos).or_default() += 1;
+        }
+        self.instructions += 1;
+        self.peak_calls = self.peak_calls.max(depth);
+    }
+
+    // verus-boundary 61d2c62897613b7cc1ba8b64cfb3fce9145f8af5d96a04b4820dc63f83324fa3 累计审计报告中的本帧与物理栈高峰值。
+    #[inline]
+    fn moved(&mut self, local: usize, combined: usize) {
+        self.peak_stack = self.peak_stack.max(local);
+        self.peak_combined = self.peak_combined.max(combined);
+    }
+
+    // verus-boundary 280823aea05caf78f820973c58232b8a4653efd5f6d9af8a079037ff5197666d 翻译取指原始错误并计入已经到达的深度错误。
+    fn fetch_error(&mut self, id: usize, fault: FetchFault) -> String {
+        match fault {
+            FetchFault::Index => "invalid instruction index".into(),
+            FetchFault::Frame => "invalid active stack frame".into(),
+            FetchFault::Depth { pos, expected, actual } => {
+                self.instructions += 1;
+                at_instruction(id, pos, format!("expected stack depth {expected}, got {actual}"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 struct Interpreter<'a> {
     functions: &'a [Function],
     bytes: &'a [u8],
@@ -163,58 +238,92 @@ struct Interpreter<'a> {
     stats: Stats,
 }
 
-// verus-boundary b176722bd7168ffd8ad24234d80df6bbb68e62b4a8d4b48f3e0146fd2aad9bae 翻译启动错误，将已验证的初始堆、段、空输出、燃料与主帧交给宿主。主函数须返回零且末段核验成功才能交出内存产物与统计。
+// verus-boundary b97d7170d50ba1b14e180002e37150f62074f9386a18e6e083edf6e7bbe32932 将真实启动状态交给 core 驱动。翻译首错，或把同一次驱动的文件、燃料、堆计数与封段收据转成宿主审计结果。
 pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
-    use omega64lang_core::procedure::{begin_replay, StartFault};
     let mut root = begin_replay(functions, bytes, fuel).map_err(|e| match e {
         StartFault::Control(id, pc) => format!("fn {id}, instruction {pc}: invalid control graph"),
         StartFault::Heap(fault) => heap_error(fault),
         StartFault::Fuel => "tick limit exceeded".into(),
     })?;
-    let mut machine = Interpreter {
-        functions,
-        bytes,
-        heap: root.heap,
-        files: root.files,
-        fuel: root.fuel,
-        trace: Trace::from_segment(root.segment),
-        stats: Stats { ticks: fuel - root.fuel, ..Stats::default() },
-    };
-    machine.function(root.id, &mut root.slots, root.frame, &mut root.stack)?;
-    let k5 = machine.trace.finish_main(&root.stack)?;
-    let (_, peak, charged) = machine.heap.counters();
-    machine.stats.peak_cells = peak;
-    machine.stats.charged_cells = charged;
-    machine.stats.buffers = machine.heap.buffers().len() - 1;
+    let mut observe = RunObserver::default();
+    let seal = drive_replay(functions, bytes, fuel, &mut root, &mut observe);
+    let ordinal = root.segment.ordinal();
+    let k5 = observe.trace.finish(
+        seal.map_err(|fault| drive_error(fault, &root.heap, ordinal, &mut observe.stats))?,
+        ordinal,
+    );
+    let (_, peak, charged) = root.heap.counters();
+    observe.stats.ticks = fuel - root.fuel;
+    observe.stats.peak_cells = peak;
+    observe.stats.charged_cells = charged;
+    observe.stats.buffers = root.heap.buffers().len() - 1;
     Ok(Run {
-        files: machine.files,
-        stats: machine.stats,
+        files: root.files,
+        stats: observe.stats,
         k5,
     })
 }
 
+// verus-boundary a94f94c1f8e8646c2645fae1c67ed70335dd008181814b53afddff7a89a7fc94 用故障位置、实际堆与段号翻译 core 驱动的首错。
+fn drive_error(fault: DriveFault, heap: &ReplayHeap, ordinal: usize, stats: &mut Stats) -> String {
+    match fault {
+        DriveFault::Fetch(id, fault) => stats.fetch_error(id, fault),
+        DriveFault::Enter(id, pos, fault) => at_instruction(id, pos, enter_error(fault)),
+        DriveFault::Data(id, pos, op) => {
+            let error = operation_status(op, heap, ordinal).unwrap_err();
+            at_instruction(id, pos, error)
+        }
+        DriveFault::Control(id, pos, kind, local, result) => {
+            let error = result.map_err(|e| k5::diagnostic(e, ordinal))
+                .and_then(|progress| returned(progress, kind, local)).unwrap_err();
+            at_instruction(id, pos, error)
+        }
+        DriveFault::Limit(id, pos) => at_instruction(id, pos, "value stack limit exceeded".into()),
+        DriveFault::Finish(fault) => k5::finish_error(fault, ordinal),
+    }
+}
+
+// verus-boundary 3cf384c0224a0628f4f7168edf84a6c8fe76088f7077c5d4c673f528895edb7c 将函数号、源字节偏移和错误文本拼成宿主诊断。
+fn at_instruction(id: usize, pos: usize, reason: String) -> String {
+    format!("fn {id}, source byte {pos}: {reason}")
+}
+
+// verus-boundary 1c515b7ed0939b030fdcc074a3d8b9172a097469bf39ebe067edf6d9c7478c8f 翻译调用入口的索引、燃料与栈错误。
+fn enter_error(fault: Option<Fault>) -> String {
+    match fault {
+        None => "invalid callee",
+        Some(Fault::Fuel) => "tick limit exceeded while entering function",
+        Some(Fault::Stack) => "argument stack or call limit exceeded",
+    }.into()
+}
+
+// verus-boundary b40b6424af49585a85d032aa443212843f00e62cd23e51a6893902a4f153e86c 将 core 的控制进度转换为宿主诊断或返回状态。
+fn returned(progress: ReplayProgress<Word>, kind: Kind, local: usize) -> Result<bool> {
+    let reason = match progress {
+        ReplayProgress::Moved => return Ok(false),
+        ReplayProgress::Returned => return Ok(true),
+        ReplayProgress::Condition { .. } => "unfinished condition",
+        ReplayProgress::Fuel => "tick limit exceeded",
+        ReplayProgress::EmptyFrame => "operand stack underflow",
+        ReplayProgress::InvalidTarget => match kind {
+            Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) | Kind::Call(_) => "invalid instruction index",
+            _ => "invalid control target",
+        },
+        ReplayProgress::InvalidReturn => return Err(format!("return stack has {local} words")),
+    };
+    Err(reason.into())
+}
+
+#[cfg(test)]
 impl Interpreter<'_> {
-    #[cfg(test)]
     fn allocate(&mut self, bytes: &[u8]) -> Result<Word> {
         self.heap.allocate(bytes).map(|index| literal(index as u64)).map_err(heap_error)
     }
 
-    // verus-boundary 5b2998f4c1f23565f12c92f0d27484cedfe4446a321528faabcc2627700ab9e9 把 VM 字转换成宿主索引，调用 Verus 核验的句柄规则拒绝零和堆边界以外的索引。
-    fn handle(&self, word: u64) -> Result<usize> {
-        let index = index(word)?;
-        if !valid_handle(index, self.heap.buffers().len()) {
-            return Err(format!("invalid buffer handle {word}"));
-        }
-        Ok(index)
-    }
-
-    // verus-boundary e0b96b4bd6d038c347de8dfb38e9778ad5cf26258be5502bc3ec7e7247e14049 将有效 VM 缓冲区的 u64 单元按次序转换成宿主字节，任何超过 255 的单元都会导致转换失败。
     fn bytes(&self, handle: u64) -> Result<Vec<u8>> {
-        omega64lang_core::procedure::replay_bytes(&self.heap.buffers()[self.handle(handle)?])
-            .ok_or_else(|| "non-byte cell in text buffer".into())
+        buffer_bytes(&self.heap, handle)
     }
 
-    // verus-boundary d46e776a17cd21a05bfac499f17460804221bb19742f668689c33e6d5919fc3e 转换取指诊断并保留深度错误的计数。数据指令使用同一次数据推进返回的控制结果，其他指令走宿主调用和控制分派。累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -225,31 +334,18 @@ impl Interpreter<'_> {
         self.stats.peak_calls = self.stats.peak_calls.max(frame.depth);
         let function = self.functions.get(id).ok_or("invalid function index")?;
         let slots = slots.get_mut(..function.slots).ok_or("invalid local slot")?;
-        #[cfg(test)]
         let frame_start = self.stats.selector.as_ref().map(|trace| trace.steps.len());
         loop {
-            use omega64lang_core::procedure::{fetch_instruction, FetchFault};
-            let (instruction, local) = match fetch_instruction(&function.code, frame, stack.len()) {
-                Ok(pair) => pair,
-                Err(FetchFault::Index) => return Err("invalid instruction index".into()),
-                Err(FetchFault::Frame) => return Err("invalid active stack frame".into()),
-                Err(FetchFault::Depth { pos, expected, actual }) => {
-                    self.stats.instructions += 1;
-                    return Err(format!("fn {id}, source byte {pos}: expected stack depth {expected}, got {actual}"));
-                }
-            };
-            self.stats.instructions += 1;
-            let position =
-                |reason: String| format!("fn {id}, source byte {}: {reason}", instruction.pos);
-            #[cfg(test)]
+            let (instruction, local) = fetch_instruction(&function.code, frame, stack.len())
+                .map_err(|fault| self.stats.fetch_error(id, fault))?;
+            self.stats.instruction(&instruction, frame.depth);
+            let position = |reason| at_instruction(id, instruction.pos, reason);
             let observed = frame_start.zip(self.stats.selector.as_mut()).map(|(start, trace)| {
                 trace.start(id, start, frame, self.stats.ticks, slots, stack)
             });
-            #[cfg(test)]
             if self.stats.watch_parse == Some(id) && frame.pc == 0 {
                 self.stats.parse_start = Some((self.stats.ticks, slots[0], slots[1]));
             }
-            #[cfg(test)]
             if self.stats.watch_parse == Some(id) && matches!(frame.pc,4 | 13 | 26 | 30 | 38 | 43) {
                 let fields = (frame.pc == 26).then(|| {
                     let table = stack.last().unwrap().value;
@@ -257,7 +353,6 @@ impl Interpreter<'_> {
                 });
                 self.stats.physical.push((frame.pc,slots[4].value,slots[3].value,fields));
             }
-            #[cfg(test)]
             if self.stats.watch_parse == Some(id) && frame.pc == 30 {
                 let table = slots[2].value;
                 self.stats.parse_args.push(ParseArgs {
@@ -265,7 +360,6 @@ impl Interpreter<'_> {
                     edits: self.stats.parse_edits.len(), depth: frame.depth,
                 });
             }
-            #[cfg(test)]
             if self.stats.watch_row == Some(id) && self.stats.parse_table.is_some()
                 && matches!(frame.pc,30 | 154 | 228) {
                 self.stats.parse_visits.push(ParseVisit {
@@ -273,79 +367,48 @@ impl Interpreter<'_> {
                     slots: std::array::from_fn(|i| slots[i].value),
                 });
             }
-            let (result, invalid) = match instruction.kind {
-                kind @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) => {
-                    let result = self.advance_data(kind, slots, stack, &mut frame, function.code.len());
-                    (result, "invalid instruction index")
-                }
+            let result = match instruction.kind {
+                kind @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
+                    self.advance_data(kind, slots, stack, &mut frame, function.code.len()),
                 kind => {
-                    let invalid = match kind {
-                        Kind::Call(callee) => {
-                            self.call(id, callee, frame, stack, position)?;
-                            "invalid instruction index"
-                        }
-                        #[cfg(test)]
-                        Kind::Loop => {
-                            *self.stats.loop_visits.entry(instruction.pos).or_default() += 1;
-                            "invalid control target"
-                        }
-                        _ => "invalid control target",
-                    };
+                    if let Kind::Call(callee) = kind {
+                        self.call(id, callee, frame, stack, position)?;
+                    }
                     let before = self.fuel;
                     let result = self.trace.dispatch(
                         stack, &mut frame, function.code.len(), &mut self.fuel, kind,
                     );
                     self.stats.ticks += before - self.fuel;
-                    (result, invalid)
+                    result
                 }
             };
-            match result.map_err(position)? {
-                ReplayProgress::Moved => {}
-                ReplayProgress::Condition { .. } => return Err(position("unfinished condition".into())),
-                ReplayProgress::Returned => {
-                    #[cfg(test)]
-                    if let Some(step) = observed {
-                        self.stats.selector.as_mut().unwrap().complete(step, None, self.stats.ticks);
-                    }
-                    return Ok(());
+            if result.and_then(|progress| returned(progress, instruction.kind, local)).map_err(position)? {
+                if let Some(step) = observed {
+                    self.stats.selector.as_mut().unwrap().complete(step, None, self.stats.ticks);
                 }
-                ReplayProgress::Fuel => return Err(position("tick limit exceeded".into())),
-                ReplayProgress::EmptyFrame => return Err(position("operand stack underflow".into())),
-                ReplayProgress::InvalidTarget => return Err(position(invalid.into())),
-                ReplayProgress::InvalidReturn => {
-                    return Err(position(format!("return stack has {local} words")));
-                }
+                return Ok(());
             }
             let local = charge(stack.len(), frame.base).ok_or("invalid active stack frame")?;
-            self.stats.peak_stack = self.stats.peak_stack.max(local);
-            self.stats.peak_combined = self.stats.peak_combined.max(stack.len());
+            self.stats.moved(local, stack.len());
             if local > VALUE_LIMIT {
                 return Err(position("value stack limit exceeded".into()));
             }
-            #[cfg(test)]
             if let Some(step) = observed {
                 self.stats.selector.as_mut().unwrap().complete(step, Some(frame.pc), self.stats.ticks);
             }
         }
     }
 
-    // verus-boundary b1928793e8845db848f85d8c753c1684572c2229b26cd0c96363224de1c631bd 以挂起父帧和实际栈进入子帧，统计已提交的扣费并传播首次错误。
     fn call(
         &mut self, caller: usize, callee: usize, parent: ReplayFrame,
         stack: &mut Vec<Word>, position: impl Fn(String) -> String,
     ) -> Result<()> {
         let mut slots = [Word::default(); 64];
         let before = self.fuel;
-        let entry = enter_call(self.functions, caller, callee, parent, stack, &mut slots, &mut self.fuel)
-            .ok_or_else(|| position("invalid callee".into()))?;
+        let entry = enter_call(self.functions, caller, callee, parent, stack, &mut slots, &mut self.fuel);
         self.stats.ticks += before - self.fuel;
-        let child = entry.map_err(|fault| {
-            position(match fault {
-                Fault::Fuel => "tick limit exceeded while entering function".into(),
-                Fault::Stack => "argument stack or call limit exceeded".into(),
-            })
-        })?;
-        #[cfg(test)]
+        let child = entry.transpose().map_err(|fault| position(enter_error(Some(fault))))?
+            .ok_or_else(|| position(enter_error(None)))?;
         if self.stats.watch_row == Some(callee) {
             let table = slots[0].value;
             let limit = self.heap.buffers().len();
@@ -360,7 +423,6 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary d9c5de7b26e816b0bfab88fa43bcc7477b891d0c95f24487a8049738b8fc8677 将实际状态交给数据推进入口。测试的列观测已执行缓冲区操作时，成功只接控制分派，失败直接返回。生产模式固定为 3，测试可注入模式。累计实耗并翻译首错，测试记录成功的列追加和解析表写入。
     fn advance_data(
         &mut self,
         kind: Kind,
@@ -370,25 +432,19 @@ impl Interpreter<'_> {
         len: usize,
     ) -> Result<ReplayProgress<Word>> {
         let before = self.fuel;
-        #[cfg(test)]
         let prefix = frame.base;
-        #[cfg(test)]
         if let Some((table, limit)) = self.stats.fields {
             if !omega64lang_core::front_guard::check_destination(kind, stack, prefix, table, limit) {
                 return Err(format!("write to fields [{table}, {limit}) by {kind:?}"));
             }
         }
-        #[cfg(test)]
         let edit = self.stats.parse_table.and_then(|t|
             omega64lang_core::front_guard::parse_edit(kind,stack,prefix,t));
-        #[cfg(test)]
         let watch = self.stats.columns;
-        #[cfg(test)]
         let table_push = watch.and_then(|(t,_)| {
             if !matches!(kind,Kind::Op(16)) || stack.len() < prefix+2 { return None; }
             stack[stack.len()-2].value.checked_sub(t).filter(|&i| i < 3)
         });
-        #[cfg(test)]
         let guarded = if let Some((sums, limit)) = watch {
             omega64lang_core::front_guard::column_buffer_step(
                 kind, self.bytes, &mut self.heap, stack, prefix, &mut self.fuel, sums, limit,
@@ -396,11 +452,7 @@ impl Interpreter<'_> {
         } else {
             None
         };
-        #[cfg(not(test))]
-        let guarded: Option<std::result::Result<(), DataFault<BufferFault>>> = None;
-        let mode = REPLAY_MODE;
-        #[cfg(test)]
-        let mode = self.stats.host_mode.unwrap_or(mode);
+        let mode = self.stats.host_mode.unwrap_or(REPLAY_MODE);
         let (operation, progress) = match guarded {
             Some(out) => {
                 let progress = out.is_ok().then(||
@@ -410,7 +462,6 @@ impl Interpreter<'_> {
             None => self.trace.advance(kind, mode, self.bytes, &mut self.heap, &mut self.files,
                 stack, slots, frame, len, &mut self.fuel),
         };
-        #[cfg(test)]
         if matches!(operation, Operation::Buffer(Ok(()))) {
             if let Some(e) = edit {
                 self.stats.parse_edits.push(e);
@@ -419,33 +470,47 @@ impl Interpreter<'_> {
                 self.stats.column_pushes.push(i);
             }
         }
-        let result = match operation {
-            Operation::Buffer(out) => out.map_err(|e| data_error(e, buffer_error)),
-            Operation::Numeric((out, _)) => out.map_err(|e| data_error(e, |f| self.trace.numeric_error(f))),
-            Operation::Raw((out, _)) => out.map_err(|e| data_error(e, |f| self.trace.diagnostic(f))),
-            Operation::Save(out) => out.map_err(|e| data_error(e, save_error)),
-            Operation::Fail(fault) => Err(data_error(fault, |word| match self.bytes(word.value) {
-                Err(message) => message,
-                Ok(bytes) => match String::from_utf8(bytes) {
-                    Err(_) => "invalid fail text".into(),
-                    Ok(text) => format!("fail: {text}"),
-                },
-            })),
-            Operation::Intrinsic(out) =>
-                out.map_err(|e| data_error(e, |()| unreachable!("intrinsics have no host errors"))),
-        };
         self.stats.ticks += before - self.fuel;
-        result?;
+        operation_status(operation, &self.heap, self.trace.ordinal())?;
         progress.expect("successful data operation must dispatch")
     }
 
-    #[cfg(test)]
     fn step(
         &mut self, kind: Kind, base: usize, slots: &mut [Word], stack: &mut Vec<Word>,
     ) -> Result<()> {
         let mut frame = ReplayFrame { base, ..ROOT_FRAME };
         self.advance_data(kind, slots, stack, &mut frame, 2).map(|_| ())
     }
+}
+
+// verus-boundary cc2355e47458751ec9028aef944cc6fb6599c6d8f378081b1da190fa3b1ed668 翻译数据操作结果，用实际缓冲区解码 fail 消息。
+fn operation_status(operation: Operation, heap: &ReplayHeap, ordinal: usize) -> Result<()> {
+    match operation {
+        Operation::Buffer(out) => out.map_err(|e| data_error(e, buffer_error)),
+        Operation::Numeric((out, _)) => out.map_err(|e| data_error(e, |f| k5::numeric_error(f, ordinal))),
+        Operation::Raw((out, _)) => out.map_err(|e| data_error(e, |f| k5::diagnostic(f, ordinal))),
+        Operation::Save(out) => out.map_err(|e| data_error(e, save_error)),
+        Operation::Fail(fault) => Err(data_error(fault, |word| match buffer_bytes(heap, word.value) {
+            Err(message) => message,
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Err(_) => "invalid fail text".into(),
+                Ok(text) => format!("fail: {text}"),
+            },
+        })),
+        Operation::Intrinsic(out) =>
+            out.map_err(|e| data_error(e, |()| unreachable!("intrinsics have no host errors"))),
+    }
+}
+
+// verus-boundary cf03c7c4690ede2b1a41b1a5932deacf3c8b35b33467538f1c210bbdd2cbeb88 核对实际缓冲区句柄后将其单元转换为宿主诊断字节。
+fn buffer_bytes(heap: &ReplayHeap, word: u64) -> Result<Vec<u8>> {
+    let handle = index(word)?;
+    let buffers = heap.buffers();
+    if !valid_handle(handle, buffers.len()) {
+        return Err(format!("invalid buffer handle {word}"));
+    }
+    omega64lang_core::procedure::replay_bytes(&buffers[handle])
+        .ok_or_else(|| "non-byte cell in text buffer".into())
 }
 
 // verus-boundary 27511b7495dfd0e4d72023467ac3e01bf9169b58712357787871d743d79d6f96 将已核验的保存操作返回的首错翻译成宿主诊断。
@@ -1241,6 +1306,27 @@ mod call_regressions {
     use crate::source::{self, Function};
 
     #[test]
+    fn call_boundary_accounts_for_a_child_seal_and_the_parent_condition() {
+        use omega64lang_core::audit_rules::K5_ROWS;
+
+        let prefix = "0 0 plus drop ".repeat(K5_ROWS);
+        let src = format!(
+            "fn leaf | : {prefix}0 0 plus ; fn main | keep : 9 leaf >keep drop keep if 7 return end 0 ;"
+        );
+        let bytes = src.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+        // The child fills one segment, then seals it when producing its
+        // return word. The parent's condition consumes that word in segment 2.
+        let budget = 3 + 8 * K5_ROWS + 6 + 7;
+        let run = replay(&functions, bytes, budget).unwrap();
+        assert_eq!(run.stats.ticks, budget);
+        assert_eq!(run.stats.instructions, (4 * K5_ROWS + 12) as u64);
+        assert_eq!((run.stats.peak_stack, run.stats.peak_combined, run.stats.peak_calls), (2, 3, 2));
+        assert_eq!((run.k5.rows, run.k5.segments, run.k5.peak_rows), (K5_ROWS as u64 + 4, 2, K5_ROWS));
+        assert_eq!((run.k5.scalar_rows, run.k5.scalar_segments, run.k5.edges), (run.k5.rows, 2, 4));
+    }
+
+    #[test]
     fn replay_start_uses_the_last_function_and_the_actual_input() {
         use omega64lang_core::procedure::{begin_replay, StartFault};
         let fs = source::parse(b"fn helper | : 9 ; fn main | : 0 ;").unwrap();
@@ -1275,7 +1361,7 @@ mod call_regressions {
     fn traced_interpreter(functions: &[Function], fuel: usize) -> Interpreter<'_> {
         let mut vm = interpreter(functions, fuel);
         vm.stats.selector = Some(SelectorTrace {
-            parent: functions.len() - 1, cuts: [usize::MAX; 4], steps: Vec::new(),
+            parent: functions.len() - 1, parent_frame_start: 0, cuts: [usize::MAX; 4], steps: Vec::new(),
         });
         vm
     }
@@ -6030,7 +6116,7 @@ mod call_regressions {
         stack.insert(0, prefix);
         let entry = vm.stats.ticks + fs[parent].args;
         vm.stats.selector = Some(SelectorTrace {
-            parent, cuts: [55, 105, 117, 118], steps: Vec::new(),
+            parent, parent_frame_start: 0, cuts: [55, 105, 117, 118], steps: Vec::new(),
         });
         vm.call(fs.len() - 1, parent, ROOT_FRAME, &mut stack, |err| err).unwrap();
         let mut trace = vm.stats.selector.unwrap();
@@ -6156,7 +6242,7 @@ mod call_regressions {
             let entry_ticks = vm.stats.ticks + graph[id].args;
             vm.fuel = budget - vm.stats.ticks;
             vm.stats.selector = Some(SelectorTrace {
-                parent: id, cuts: [a, b, call, resume], steps: Vec::new(),
+                parent: id, parent_frame_start: 0, cuts: [a, b, call, resume], steps: Vec::new(),
             });
             let status = vm.call(graph.len() - 1, id, ROOT_FRAME, &mut stack, |e| e);
             assert_eq!(vm.stats.ticks + vm.fuel, budget);
@@ -7847,6 +7933,33 @@ mod call_regressions {
         }
     }
 
+    fn ordinary_pause(fs: &[Function], fuel: usize, index: usize, id: usize, pc: usize)
+        -> (Interpreter<'_>, Vec<Word>)
+    {
+        let (vm, stack, err) = ordinary_render(traced_interpreter(fs, fuel), COMPILER, PAIR_SOURCE);
+        let why = if (id == fs.len()-1 && pc == 22)
+            || (id == front_id(fs, "fn render ") && matches!(pc, 2 | 8 | 15 | 19)) {
+            "tick limit exceeded while entering function"
+        } else { "tick limit exceeded" };
+        assert_eq!(err, format!("fn {id}, source byte {}: {why}", fs[id].code[pc].pos));
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!((vm.stats.ticks, vm.fuel, steps.len()), (fuel, 0, index+1));
+        let last = &steps[index];
+        assert_eq!((last.id, last.frame.pc), (id, pc));
+        assert!(last.after.is_none() && vm.files.rust.is_none() && vm.files.nodes.is_none());
+        eprintln!("ticks={fuel}, step={index}, PC={pc}, stack={stack:?}, buffers={}, parse={:?}, {err}",
+            vm.heap.buffers().len(), vm.stats.parse_start);
+        (vm, stack)
+    }
+
+    fn ordinary_parse_return() -> (Vec<u64>, usize, usize) {
+        // The standalone observation runs op_names (103 visits) and parse.
+        let (rows, body, _, _) = observe_parse(COMPILER, PAIR_SOURCE);
+        let returned = 197 + body.ticks - body.parse_start.unwrap().0;
+        let resume = 119 + body.instructions as usize - 103;
+        (rows, returned, resume)
+    }
+
     #[test]
     fn ordinary_launch_tracks_the_nested_name_table_return() {
         use omega64lang_core::business_input::NAMES;
@@ -7856,21 +7969,7 @@ mod call_regressions {
         let names = front_id(&fs, "fn op_names ");
         let render = front_id(&fs, "fn render ");
         let parse = front_id(&fs, "fn parse ");
-        let pause = |fuel, index: usize, id: usize, pc: usize| {
-            let (vm, stack, err) = ordinary_render(traced_interpreter(&fs, fuel), COMPILER, PAIR_SOURCE);
-            let why = if (id == main && pc == 22) || (id == render && pc == 2) {
-                "tick limit exceeded while entering function"
-            } else { "tick limit exceeded" };
-            assert_eq!(err, format!("fn {id}, source byte {}: {why}", fs[id].code[pc].pos));
-            let steps = &vm.stats.selector.as_ref().unwrap().steps;
-            assert_eq!((vm.stats.ticks, vm.fuel, steps.len()), (fuel, 0, index+1));
-            let last = &steps[index];
-            assert_eq!((last.id, last.frame.pc), (id, pc));
-            assert!(last.after.is_none() && vm.files.rust.is_none() && vm.files.nodes.is_none());
-            eprintln!("ticks={fuel}, step={index}, PC={pc}, stack={stack:?}, buffers={}, parse={:?}, {err}",
-                vm.heap.buffers().len(), vm.stats.parse_start);
-            (vm, stack)
-        };
+        let pause = |fuel, index, id, pc| ordinary_pause(&fs, fuel, index, id, pc);
         // The two host reads yield plain mode words. The two false comparisons
         // carry numerical provenance and are consumed by different branches.
         for (fuel, index, pc, origin) in [
@@ -7939,10 +8038,7 @@ mod call_regressions {
         assert!(steps[118].after.is_none() && vm.heap.buffers()[42].is_empty());
         assert_eq!(stack, [literal(43)]);
 
-        // The standalone observation runs op_names (103 visits) and parse.
-        let (rows, body, _, _) = observe_parse(COMPILER, PAIR_SOURCE);
-        let returned = 197 + body.ticks - body.parse_start.unwrap().0;
-        let resume = 119 + body.instructions as usize - 103;
+        let (rows, returned, resume) = ordinary_parse_return();
         let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
         for (fuel, index, id, pc) in [
             (returned-1, resume-2, parse, 50), (returned, resume, render, 3),
@@ -7978,6 +8074,284 @@ mod call_regressions {
                 assert!(stack.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn ordinary_render_distinguishes_the_two_not_returns_before_machine() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let not = front_id(&fs, "fn not ");
+        let machine = front_id(&fs, "fn machine ");
+        let (rows, returned, resume) = ordinary_parse_return();
+        let (t, i) = (returned+1, resume+1); // render PC4
+        let pause = |ticks, step, pc| ordinary_pause(&fs, t+ticks, i+step, render, pc).1;
+        assert_eq!(pause(5, 3, 7), [literal(25993); 2]);
+        let equal = pause(9, 4, 8);
+        assert_eq!(equal.len(), 1);
+        assert!(equal[0].value == 1 && equal[0].origin.is_some());
+        let genesis = pause(16, 9, 9);
+        assert_eq!(pause(21, 12, 15), [literal(0)]); // empty runtime
+        let runtime = pause(28, 17, 16);
+        assert_eq!((genesis.len(), runtime.len()), (1, 1));
+        assert_eq!((genesis[0].value, runtime[0].value), (0, 1));
+        assert!(genesis[0].origin.is_some() && runtime[0].origin.is_some());
+        assert_ne!(genesis[0].origin, runtime[0].origin);
+
+        // Loading both arguments and popping each of them costs one tick per word.
+        assert_eq!(pause(30, 19, 18), [literal(41)]);
+        let mut args = pause(31, 20, 19);
+        assert_eq!(args, [literal(41), literal(1)]);
+        assert_eq!(pause(32, 20, 19), [literal(41)]);
+        let (vm, stack) = ordinary_pause(&fs, t+33, i+21, machine, 0);
+        assert!(stack.is_empty() && vm.heap.buffers()[41].is_empty());
+        assert_eq!(vm.heap.buffers()[42], rows);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        for (offset, pc, start, next) in [(4, 8, 9, 13), (12, 15, 21, 17)] {
+            let call = &steps[i+offset];
+            let branch = i+offset+5;
+            assert_eq!((call.id, call.frame.pc, call.ticks), (render, pc, t+start));
+            assert_eq!(checked_selector_frame(&fs, steps, i+offset+1, not, child, t+start+1),
+                Ok((branch, t+start+7)));
+            let done = call.after.unwrap();
+            assert_eq!((done.end, done.next, done.ticks), (branch, Some(pc+1), t+start+7));
+            let test = &steps[branch];
+            assert_eq!((test.id, test.frame_start, test.frame.pc), (render, 116, pc+1));
+            assert_eq!(test.after.unwrap().next, Some(next));
+            assert_eq!((steps[branch+1].frame.pc, steps[branch+1].ticks), (next, t+start+8));
+        }
+        // Inspect private callee slots by applying enter_function to the observed stack.
+        let call = &steps[i+20];
+        assert_eq!((call.id, call.frame_start, call.frame.pc, call.stack_len), (render, 116, 19, 2));
+        assert_eq!((call.ticks, steps[i+21].ticks), (t+31, t+33));
+        let mut slots = [Word::default(); 64];
+        let mut fuel = 2;
+        let entry = enter_function(&fs, render, machine, call.frame, &mut args, &mut slots, &mut fuel);
+        assert_eq!(entry, Some(Ok(child)));
+        assert_eq!((steps[i+21].frame, steps[i+21].frame_start), (child, i+21));
+        assert_eq!(slots[..2], [literal(41), literal(1)]);
+        assert!(args.is_empty() && fuel == 0);
+    }
+
+    #[test]
+    fn ordinary_machine_resumes_render_only_after_its_helpers_return() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let machine = front_id(&fs, "fn machine ");
+        let arithmetic = front_id(&fs, "fn arithmetic ");
+        let (rows, returned, resume) = ordinary_parse_return();
+        let (at, call) = (returned+32, resume+21); // render PC19
+        let (prior, args) = ordinary_pause(&fs, at, call, render, 19);
+        assert_eq!(args, [literal(41), literal(1)]);
+        assert_eq!(prior.heap.buffers()[42], rows);
+        let done = at + MACHINE_TICKS;
+        let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+        // Release this trace before the later PC31 observation.
+        let (vm, stack, err) = ordinary_render(traced_interpreter(&fs, done), COMPILER, PAIR_SOURCE);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        let outer = (call+1..steps.len()).find(|&i| steps[i].frame.depth < child.depth).unwrap();
+        let caller = &steps[call];
+        assert_eq!((caller.id, caller.frame.pc, caller.stack_len, caller.ticks), (render, 19, 2, at));
+        assert_eq!(checked_selector_frame(&fs, steps, call+1, machine, child, at+2), Ok((outer, done)));
+        let first = (call+1..outer).find(|&i| {
+            let s = &steps[i];
+            fs[s.id].code[s.frame.pc].kind == Kind::Finish
+        }).unwrap();
+        // Both calls return zero. At the first Finish the runtime is still empty.
+        assert_eq!(steps[first].id, front_id(&fs, "fn binding "));
+        assert_eq!((steps[first+1].id, steps[first+1].frame.depth), (arithmetic, 4));
+        let (short, early) = ordinary_pause(&fs, steps[first].ticks, first+1, arithmetic, 7);
+        assert_eq!(early, [literal(0)]);
+        assert!(short.heap.buffers()[41].is_empty());
+        assert_eq!(short.heap.buffers()[42], rows);
+        assert!(short.stats.selector.as_ref().unwrap().steps[call].after.is_none());
+        let end = caller.after.unwrap();
+        assert_eq!((end.end, end.next, end.ticks), (outer, Some(20), done));
+        let last = &steps[outer-1];
+        assert_eq!((last.id, last.frame_start, last.ticks), (machine, call+1, done));
+        assert_eq!(fs[machine].code[last.frame.pc].kind, Kind::Finish);
+        let back = &steps[outer];
+        assert_eq!((back.id, back.frame_start, back.frame), (render, 116, ReplayFrame { pc: 20, ..caller.frame }));
+        assert_eq!((back.ticks, back.stack_len, steps.len()), (done, 1, outer+1));
+        assert!(back.after.is_none());
+        assert_eq!(stack, early);
+        for (id, old) in prior.heap.buffers().iter().enumerate() {
+            if id != 41 { assert_eq!(&vm.heap.buffers()[id], old); }
+        }
+        let check = |vm: &Interpreter<'_>, err: &str, ticks: usize, id: usize, pc: usize| {
+            assert_eq!(err, format!("fn {id}, source byte {}: tick limit exceeded", fs[id].code[pc].pos));
+            assert_eq!((vm.stats.ticks, vm.fuel), (ticks, 0));
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+            assert_eq!(vm.bytes(41).unwrap(), prefix.as_bytes());
+            assert_eq!(vm.heap.buffers()[42], rows);
+            eprintln!("ticks={ticks}, step={}, PC={pc}, runtime={} bytes, {err}",
+                vm.stats.instructions-1, prefix.len());
+        };
+        check(&vm, &err, done, render, 20);
+        let text = vm.heap.buffers().len();
+        drop(vm);
+        // The bytes are complete before machine pushes zero. Drop consumes two ticks.
+        for (ticks, id, pc, index, height) in [
+            (done-1, machine, 43, outer-2, 0), (done+1, render, 20, outer, 1),
+            (done+2, render, 21, outer+1, 0),
+        ] {
+            let (vm, stack, err) = ordinary_render(interpreter(&fs, ticks), COMPILER, PAIR_SOURCE);
+            check(&vm, &err, ticks, id, pc);
+            assert_eq!(vm.stats.instructions as usize, index+1);
+            assert_eq!(stack, early[..height]);
+        }
+        ordinary_render_copies_the_entry_only_after_the_newline(&fs, done, outer, text, &rows, &prefix);
+    }
+
+    // Both the opening and closing lines resume output_line after nl, then render.
+    fn check_output_line_trace(fs: &[Function], steps: &[SelectorStep], call: usize, resume_pc: usize) {
+        let line = front_id(fs, "fn output_line ");
+        let nl = front_id(fs, "fn nl ");
+        let ticks = steps[call].ticks;
+        for (start, end, id, depth, enter, leave, pc) in [
+            (6, 11, nl, 4, 9, 15, 5), (1, 14, line, 3, 2, 18, resume_pc),
+        ] {
+            let frame = ReplayFrame { pc: 0, depth, base: 0 };
+            assert_eq!(checked_selector_frame(fs, steps, call+start, id, frame, ticks+enter),
+                Ok((call+end, ticks+leave)));
+            let after = steps[call+start-1].after.unwrap();
+            assert_eq!((after.end, after.next, after.ticks), (call+end, Some(pc), ticks+leave));
+        }
+    }
+
+    // Reuse the measured PC20 boundary after its trace has been released.
+    fn ordinary_render_copies_the_entry_only_after_the_newline(
+        fs: &[Function], done: usize, outer: usize, text: usize, rows: &[u64], prefix: &str,
+    ) {
+        let render = front_id(fs, "fn render ");
+        let line = front_id(fs, "fn output_line ");
+        let rust = text+1;
+        let intro = format!("{prefix}fn main(){{\n");
+        let (vm, stack) = ordinary_pause(fs, done+32, outer+24, render, 31);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let finish = &steps[outer-1];
+        assert_eq!((finish.id, fs[finish.id].code[finish.frame.pc].kind, finish.ticks),
+            (front_id(fs, "fn machine "), Kind::Finish, done));
+        let resumed = steps[finish.frame_start-1].after.unwrap();
+        assert_eq!((resumed.end, resumed.next, resumed.ticks), (outer, Some(20), done));
+        for (offset, pc, ticks, height) in [
+            (0,20,0,1), (1,21,2,0), (2,22,3,1), (3,23,4,2), (17,24,22,1),
+            (18,25,24,0), (19,26,24,0), (20,27,26,1), (21,28,27,0),
+            (22,29,28,1), (23,30,29,2), (24,31,32,0),
+        ] {
+            let s = &steps[outer+offset];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
+                (render, 116, pc, done+ticks, height));
+        }
+        check_output_line_trace(fs, steps, outer+3, 24);
+        assert_eq!(vm.heap.buffers().len(), rust+1);
+        assert_eq!(vm.heap.buffers()[42], rows);
+        assert_eq!(vm.bytes(text as u64).unwrap(), b"fn main(){");
+        assert_eq!(vm.bytes(41).unwrap(), intro.as_bytes());
+        assert_eq!(vm.bytes(rust as u64).unwrap(), intro.as_bytes());
+        assert!(stack.is_empty());
+        eprintln!("runtime=41, text={text}, rust={rust}, copied={} bytes, rows={}", intro.len(), rows.len()/11);
+        drop(vm);
+
+        // Interrupt the same ordinary input before the LF, after both returns,
+        // before allocation and one tick before the final cat completes.
+        for (cost, index, id, pc, expected) in [
+            (11, 7, line, 3, &[][..]), (19, 14, line, 5, &[literal(0)]),
+            (22, 17, render, 24, &[literal(0)]), (24, 19, render, 26, &[]),
+            (31, 23, render, 30, &[literal(rust as u64)]),
+        ] {
+            let (vm, stack, err) = ordinary_render(interpreter(fs, done+cost), COMPILER, PAIR_SOURCE);
+            assert_eq!(err, format!("fn {id}, source byte {}: tick limit exceeded", fs[id].code[pc].pos));
+            assert_eq!((vm.stats.ticks, vm.fuel, vm.stats.instructions as usize),
+                (done+cost, 0, outer+index+1));
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+            assert_eq!(stack, expected);
+            assert_eq!(vm.heap.buffers()[42], rows);
+            assert_eq!(vm.heap.buffers().len(), rust+usize::from(cost > 24));
+            if cost > 24 { assert!(vm.heap.buffers()[rust].is_empty()); }
+            let runtime = vm.bytes(41).unwrap();
+            let len = intro.len()-usize::from(cost == 11);
+            assert_eq!(runtime, &intro.as_bytes()[..len]);
+            eprintln!("ticks={}, step={}, PC={pc}, runtime={len}, stack={stack:?}, {err}", done+cost, outer+index);
+        }
+        ordinary_render_exits_only_after_break(fs, done+32, outer+24, rust, rows, &intro);
+    }
+
+    fn ordinary_render_exits_only_after_break(
+        fs: &[Function], start: usize, head: usize, rust: usize, rows: &[u64], intro: &str,
+    ) {
+        let render = front_id(fs, "fn render ");
+        let done = start + 346*2 + 11;
+        // Follow the same nested render in ordinary main through both rows and the exit test.
+        let mut input = interpreter(fs, done);
+        input.stats.selector = Some(SelectorTrace {
+            parent: render, parent_frame_start: 116, cuts: [34, 35, 36, 56], steps: Vec::new(),
+        });
+        let (vm, stack, err) = ordinary_render(input, COMPILER, PAIR_SOURCE);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(fs[render].code[35].kind, Kind::Op(10));
+        assert_eq!(fs[render].code[56].kind, Kind::Call(front_id(fs, "fn rust_row ")));
+        assert_eq!(rows.len(), 22);
+        let mut heads = steps.iter().enumerate().filter_map(|(i, s)| {
+            (s.id == render && s.frame_start == 116 && s.frame.pc == 31).then_some(i)
+        });
+        for row in 0..=2 {
+            let i = heads.next().unwrap();
+            if row == 0 {
+                assert_eq!(i, head);
+            } else {
+                let back = &steps[i-1];
+                assert_eq!((back.id, back.frame_start, fs[render].code[back.frame.pc].kind),
+                    (render, 116, Kind::End(Some(31))));
+            }
+            let t = start + 346*row;
+            let branch = if row == 2 { 37 } else { 39 };
+            for (offset, pc, cost, height) in [
+                (0,31,0,0), (1,32,1,0), (2,33,2,1), (3,34,3,2),
+                (4,35,6,2), (5,36,10,1), (6,branch,11,0),
+            ] {
+                let s = &steps[i+offset];
+                assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
+                    (render, 116, pc, t+cost, height));
+            }
+            let cut = |offset: usize| steps[i+offset].cut.as_ref().unwrap().stack.as_slice();
+            let cursor = cut(3)[0];
+            let result = cut(5)[0];
+            eprintln!("step={i} ticks={t} len={:?} eq={:?} result={result:?} next={branch}", cut(3), cut(4));
+            assert_eq!((cursor.value, cursor.origin.is_some()), (11*row as u64, row != 0));
+            assert_eq!(cut(3), [cursor, literal(42)]);
+            assert_eq!(cut(4), [cursor, literal(22)]);
+            assert_eq!((result.value, result.origin.is_some()), (u64::from(row == 2), true));
+            let after = steps[i+5].after.unwrap();
+            assert_eq!((after.next, after.end, after.ticks), (Some(branch), i+6, t+11));
+            if row < 2 {
+                let call = &steps[i+23];
+                assert_eq!((call.frame.pc, call.ticks), (56, t+11+29));
+                let args = cut(23);
+                let index = args[1];
+                assert_eq!((index.value, index.origin.is_some()), (row as u64, true));
+                let name = literal(7 + rows[11*row]); // table 7 stores names at opcode offset 1..33
+                assert_eq!(args, [literal(rust as u64), index, name, literal(42), cursor]);
+                eprintln!("step={} ticks={} rust_row={args:?}", i+23, call.ticks);
+            } else {
+                // Break has a distinct step even though it costs zero ticks.
+                assert_eq!(fs[render].code[37].kind, Kind::Break(63));
+                let exit = steps[i+6].after.unwrap();
+                assert_eq!((exit.next, exit.end, exit.ticks), (Some(63), i+7, done));
+                let tail = &steps[i+7];
+                assert_eq!((tail.id, tail.frame_start, tail.frame.pc, tail.ticks), (render, 116, 63, done));
+                assert!(tail.after.is_none() && steps.len() == i+8);
+            }
+        }
+        assert!(heads.next().is_none());
+        assert_eq!(err, format!("fn {render}, source byte {}: tick limit exceeded", fs[render].code[63].pos));
+        assert_eq!((vm.stats.ticks, vm.fuel), (done, 0));
+        assert!(stack.is_empty() && vm.files.rust.is_none() && vm.files.nodes.is_none());
+        assert_eq!(vm.heap.buffers()[42], rows);
+        assert_eq!(vm.bytes(41).unwrap(), intro.as_bytes());
+        assert_eq!(vm.bytes(rust as u64).unwrap(), format!("{intro}{PAIR_BODY}").as_bytes());
+        eprintln!("steps={} ticks={done} break=37 exit=63 {err}", steps.len());
     }
 
     #[test]
@@ -8767,6 +9141,50 @@ mod call_regressions {
         "let v1=m_row(\"times\",1,23,v0,2u64,0u64);\n",
     );
 
+    fn ordinary_tail_through_first_save(
+        vm: &Interpreter<'_>, call: usize, args: &[Word], entry: usize, save: usize,
+    ) {
+        let fs = vm.functions;
+        let render = front_id(fs, "fn render ");
+        let publish = front_id(fs, "fn publish ");
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let head = steps.iter().rposition(|s| s.id == render && s.frame.pc == 31).unwrap();
+        let tail = head+7;
+        assert_eq!(tail+20, call);
+        let start = steps[head].ticks;
+        assert_eq!(start+11+28, entry); // final guard, then closing line and writer entry
+        for (offset, pc, elapsed, height) in [
+            (0,31,0,0), (5,36,10,1), (6,37,11,0), (7,63,11,0), (8,64,12,1), (9,65,13,2),
+            (23,66,31,1), (24,67,33,0), (25,68,34,1), (26,69,35,2), (27,70,36,3),
+        ] {
+            let s = &steps[head+offset];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
+                (render, 116, pc, start+elapsed, height));
+        }
+        let cut = |i: usize| steps[i].cut.as_ref().unwrap().stack.as_slice();
+        let test = cut(head+5)[0];
+        assert_eq!((test.value, test.origin.is_some()), (1, true));
+        let close = cut(tail+2);
+        assert_eq!(close[0], args[2]);
+        assert_eq!(vm.bytes(close[1].value).unwrap(), b"}");
+        check_output_line_trace(fs, steps, tail+2, 66);
+        assert_eq!(cut(tail+16), [literal(0)]);
+        assert_eq!(cut(call), args);
+        // The save has succeeded inside the call. The caller has not yet resumed.
+        assert!(steps[call].after.is_none());
+        for (pc, ticks, height) in [(0, entry, 0), (10, save, 2), (11, save+3, 0)] {
+            let s = &steps[call+1+pc];
+            assert_eq!((s.id, s.frame_start, s.frame, s.ticks, s.stack_len),
+                (publish, call+1, ReplayFrame { pc, depth: 3, base: 0 }, ticks, height));
+        }
+        let request = call+11;
+        assert_eq!(fs[publish].code[10].kind, Kind::Op(24));
+        let after = steps[request].after.unwrap();
+        assert_eq!((after.next, after.end, after.ticks), (Some(11), request+1, save+3));
+        assert!(steps[request+1].after.is_none() && steps.len() == request+2);
+        eprintln!("head={head} tail={tail} close={close:?} call={call} args={args:?} entry={entry} request={request} ticks={save}");
+    }
+
     #[test]
     fn ordinary_main_saves_rust_before_publish_returns() {
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
@@ -8792,17 +9210,28 @@ mod call_regressions {
             assert_eq!(vm.bytes(ext.value).unwrap(), b".rs");
             assert_eq!(vm.bytes(data.value).unwrap(), expected.as_bytes());
             assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
-            [stem, ext, data, literal(vm.heap.buffers().len() as u64)]
+            eprintln!("ticks={} args={args:?} content={} {err}", vm.stats.ticks, expected.len());
+            (vm.stats.instructions as usize-1, [stem, ext, data, literal(vm.heap.buffers().len() as u64)])
         };
         let inputs = before(&fs, COMPILER);
         assert_eq!(before(&bad, &reversed), inputs);
-        let [stem, ext, data, name] = inputs;
+        let (call, [stem, ext, data, name]) = inputs;
         for (extra, pc, depth, wrong) in [
             (0, 10, 2, false), (1, 10, 2, false), (2, 10, 1, false),
             (4, 10, 0, true), (3, 11, 0, false), (8, 14, 0, false),
         ] {
             let (program, code) = if wrong { (&bad, reversed.as_str()) } else { (&fs, COMPILER) };
-            let (vm, stack, err) = ordinary_render(interpreter(program, save+extra), code, PAIR_SOURCE);
+            let mut input = interpreter(program, save+extra);
+            if extra == 3 {
+                input.stats.selector = Some(SelectorTrace {
+                    parent: render, parent_frame_start: 116, cuts: [36, 65, 66, 70], steps: Vec::new(),
+                });
+            }
+            let (vm, stack, err) = ordinary_render(input, code, PAIR_SOURCE);
+            if extra == 3 {
+                ordinary_tail_through_first_save(&vm, call, &[stem, ext, data], entry, save);
+            }
+            assert_eq!(vm.stats.instructions as usize-1, call+1+pc);
             let why = if wrong { "unexpected self output name" } else { "tick limit exceeded" };
             assert_eq!(err, format!("fn {publish}, source byte {}: {why}", program[publish].code[pc].pos));
             let left = usize::from(wrong);
