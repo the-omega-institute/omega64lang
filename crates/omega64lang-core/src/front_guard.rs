@@ -37199,7 +37199,7 @@ pub open spec fn clock_101_bound(x:u64,y:u64,m:u64) -> int {
     // The caller, guard, increments and 20 columns, then the two scans
     // and the child bodies with their shared 128 units of shift credit.
     445+52*m+30+61+1020
-        +24+trial_start_cost(x,y,m)+122*m+16+42*m
+        +24+trial_start_cost(x,y,m)+115*m+16+42*m
         +219*m+29*128
 }
 
@@ -37261,7 +37261,7 @@ proof fn single_cost_limit(a:u64,b:u64,slot:u64)
 
 pub open spec fn clock_single_bound(x:u64,y:u64,m:u64,slot:u64) -> int {
     445+52*m+30+61+1020
-        +24+trial_start_cost(x,y,m)+122*m+16+42*m
+        +24+trial_start_cost(x,y,m)+115*m+16+42*m
         +single_cost(x,y,slot)+20*128
 }
 
@@ -37287,6 +37287,7 @@ proof fn mixed_cost_limit(a:u64,b:u64)
         let m = crate::native_k5::divisions(a,b);
         &&& m >= 0 && 0 <= mixed_cost(a,b)
         &&& mixed_cost(a,b) <= last_width_limit(b,m as int)
+        &&& b > 0 ==> mixed_cost(a,b) <= 219 + last_width_limit(b,m-1)
     }),
     decreases b,
 {
@@ -37300,7 +37301,7 @@ pub open spec fn clock_mixed_bound(x:u64,y:u64,m:u64) -> int {
     // The embedded last-tail call is possible only on the transition
     // that sets 101. Its 914 ticks are reserved once for the whole scan.
     445+52*m+30+61+1020
-        +24+trial_start_cost(x,y,m)+122*m+16+42*m
+        +24+trial_start_cost(x,y,m)+108*m+16+42*m
         +mixed_cost(x,y)+29*128+914
 }
 
@@ -37445,7 +37446,7 @@ pub open spec fn clock_111_bound(x:u64,y:u64,m:u64) -> int {
     // Each tail receives a prefix strictly below twice its divisor.
     // After the first pair, every divisor is smaller than the previous one.
     445+52*m+30+61+1020
-        +24+trial_start_cost(x,y,m)+122*m+16+42*m
+        +24+trial_start_cost(x,y,m)+115*m+16+42*m
         +last_width_limit(y,m as int)+20*128
 }
 
@@ -37457,14 +37458,14 @@ pub open spec fn clock_row_covered(x:u64,y:u64,m:u64) -> bool {
     ||| clock_group_bound(x,y,m) <= CLOCK_COVERED_FUEL
     ||| first_sweep_full(x,y,m) || first_sweep_needs_101(x,y,m)
     ||| first_sweep_needs_111(x,y,m)
-        && (m <= 17 || y <= 274877906944 || y <= 70368744177664 && m <= 20
+        && (m <= 18 || y <= 274877906944 || y <= 70368744177664 && m <= 20
             || y <= 18014398509481984 && m <= 19
             || clock_single_bound(x,y,m,15) <= CLOCK_COVERED_FUEL)
     ||| first_sweep_needs_100(x,y,m)
         && (m <= 13 || clock_single_bound(x,y,m,12) <= CLOCK_COVERED_FUEL)
     ||| first_sweep_needs_both(x,y,m)
         && (m <= 16 || y <= 1073741824 || y <= 274877906944 && m <= 20
-            || y <= 70368744177664 && m <= 18 || y <= 18014398509481984 && m <= 17
+            || y <= 70368744177664 && m <= 19 || y <= 18014398509481984 && m <= 18
             || clock_mixed_bound(x,y,m) <= CLOCK_COVERED_FUEL)
 }
 
@@ -37491,18 +37492,58 @@ proof fn clock_row_price(x:u64,y:u64,m:u64,before:usize,after:usize)
         } else if first_sweep_needs_100(x,y,m) {
             single_cost_limit(x,y,12);
         } else if first_sweep_needs_both(x,y,m) {
+            if y == 0 {assert(crate::native_k5::divisions(x,y) == 0);}
             mixed_cost_limit(x,y);
         }
     }
+}
+
+// Each missing column rules out that update at every earlier pair.
+// Updates cost seven ticks even when they set an already-present bit.
+pub open spec fn first_rate(mask:u64,short:bool) -> int {
+    if short {260} else {
+        101 + (if mask & 4096u64 != 0 {7int} else {0int})
+            + (if mask & 8192u64 != 0 {7int} else {0int})
+            + (if mask & 32768u64 != 0 {7int} else {0int})
+    }
+}
+
+// Keep the total linear in the number of Euclidean pairs.
+pub open spec fn first_charge(mask:u64,short:bool,n:int) -> int {
+    let rate = first_rate(mask,short);
+    if rate == 260 {260*n} else if rate == 122 {122*n}
+    else if rate == 115 {115*n} else if rate == 108 {108*n} else {101*n}
+}
+
+proof fn first_update_rate(sel:u64,a:u64,b:u64)
+    ensures first_rate(sel,false) <= first_rate(clock_final_bits(sel,a,b,false),false),
+        28+clock_final_ticks(crate::division_proof::trial_word(a,b,0),b,false)
+            <= first_rate(clock_final_bits(sel,a,b,false),false),
+{
+    let n = crate::division_proof::trial_word(a,b,0);
+    let d = n.wrapping_sub(b);
+    let only = n ^ (n & b);
+    let keep = only & d;
+    let drop = only ^ keep;
+    let common = (n & b) & d;
+    let flags = clock_final_bits(sel,a,b,false);
+    assert((sel & 4096 != 0 || keep != 0 ==> flags & 4096 != 0)
+        && (sel & 8192 != 0 || drop != 0 ==> flags & 8192 != 0)
+        && (sel & 32768 != 0 || common != 0 ==> flags & 32768 != 0)) by(bit_vector)
+        requires ({
+            let x = if keep != 0 {sel | 4096u64} else {sel};
+            let y = if drop != 0 {x | 8192u64} else {x};
+            flags == if common != 0 {y | 32768u64} else {y}
+        });
 }
 
 // The last trial of a pair includes a call to div_used only below four
 // divisions. A completed mask skips both the advance and the final test.
 proof fn final_trial_ticks(a:u64,b:u64,mask:u64,short:bool)
     ensures 0 <= crate::native_k5::divisions(a,b),
+        first_rate(mask,short) <= first_rate(last_trials(a,b,mask,short).0,short),
         last_trials(a,b,mask,short).1 <= 10 +
-        (if short { 260 * crate::native_k5::divisions(a,b) }
-         else { 122 * crate::native_k5::divisions(a,b) }),
+            first_charge(last_trials(a,b,mask,short).0,short,crate::native_k5::divisions(a,b) as int),
     decreases b,
 {
     if b != 0 {
@@ -37512,6 +37553,19 @@ proof fn final_trial_ticks(a:u64,b:u64,mask:u64,short:bool)
         final_trial_ticks(b,r,out,short);
         assert(crate::native_k5::divisions(a,b) == 1+crate::native_k5::divisions(b,r));
         assert(clock_final_ticks(n,b,short) <= if short {232int} else {94int});
+        if !short { first_update_rate(mask,a,b); }
+        if out != 65280 {
+            let result = last_trials(b,r,out,short);
+            assert(last_trials(a,b,mask,short).0 == result.0);
+            assert(first_rate(out,short) <= first_rate(result.0,short));
+            assert(28+clock_final_ticks(n,b,short) <= first_rate(result.0,short));
+            let k = crate::native_k5::divisions(b,r) as int;
+            assert(first_charge(result.0,short,k+1) ==
+                first_charge(result.0,short,k)+first_rate(result.0,short));
+        } else {
+            assert(65280u64 & 4096u64 != 0 && 65280u64 & 8192u64 != 0
+                && 65280u64 & 32768u64 != 0) by(bit_vector);
+        }
     }
 }
 
@@ -37970,7 +38024,7 @@ impl FinalScan {
             // Only a non-full mask enters the second loop. Charge each
             // child body once, separately from its argument transfer.
             &&& select.trial_cost() <= 24 + trial_start_cost(x,y,count)
-                + (if count < 4 {260 * count} else {122 * count})
+                + first_charge(r.0,count < 4,count as int)
                 + if r.2 {0int} else {
                     16 + (if count < 4 {51 * count} else {42 * count}) + scan.body_ticks(0)
                 }
@@ -38339,6 +38393,17 @@ impl FinalScan {
         if m >= 4 {
             group_cost_limit(x,y);
             assert(bounded_groups(y,m) ==> clock_terminal_bound(x,y,m) <= 17100);
+            let mask = last_trials(x,y,trial_start_mask(x,y,m),false).0;
+            assert(first_rate(57088,false) == 115) by(compute_only);
+            assert(first_rate(32512,false) == 115) by(compute_only);
+            assert(first_rate(61184,false) == 115) by(compute_only);
+            assert(first_rate(24320,false) == 108) by(compute_only);
+            assert(first_charge(mask,false,m as int) <= 122*m);
+            if mask == 24320 {
+                assert(first_charge(mask,false,m as int) == 108*m);
+            } else if mask == 57088 || mask == 32512 || mask == 61184 {
+                assert(first_charge(mask,false,m as int) == 115*m);
+            }
         }
         if !self.returns && m >= 4 {
             if m >= 22 { Self::medium_final(x,y); }

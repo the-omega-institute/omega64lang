@@ -3442,8 +3442,21 @@ mod call_regressions {
                 let fee=53+101*count as usize+7*usize::from(first==0x6f00);
                 assert_eq!((sel,ticks,b),(first,fee,0),"{x}/{y} first scan");
             }
-            let scan_limit=trial_start+10+(if count<4 {260} else {122})*count as usize;
+            let rate=if count<4 {260} else {101+7*(sel & 0xb000).count_ones() as usize};
+            let scan_limit=trial_start+10+rate*count as usize;
             assert!(ticks <= scan_limit,"final scan {x}/{y} at {ticks}");
+            if count>=4 {
+                match sel {
+                    24320 => assert_eq!(rate,108),
+                    32512|57088|61184 => assert_eq!(rate,115),
+                    65280 => assert_eq!(rate,122),
+                    _ => assert!(rate<=if sel & 0xb000 == 0xb000 {122} else {115}),
+                }
+                if (x,y)==(3,5) { assert_eq!((scan_limit,trial_start+10+122*count as usize),(535,563)); }
+                if (x,y)==(21451<<40,205609<<40) {
+                    assert_eq!((count,sel,ticks,scan_limit),(18,32512,2011,2123));
+                }
+            }
             let mut vm=interpreter(fs,ticks);
             let mut slots=[Word::default();64];
             for (j,v) in [(0,x),(1,y),(2,count)] {
@@ -3860,6 +3873,7 @@ mod call_regressions {
         for &(x,y,n,_,_,_,_,_,_) in &LAST_SCAN_CASES {
             assert!(!run(&fs,x,y,n));
         }
+        assert!(!run(&fs,21451<<40,205609<<40,18));
         for &(x,y,n,_,_,_,_) in &MIX_SCAN_CASES {
             assert!(!run(&fs,x,y,n));
         }
@@ -4297,19 +4311,31 @@ mod call_regressions {
                     mask|=scalar_final(a,b,false).1;
                     (a,b)=(b,a%b);
                 }
+                if (x,y)==(21451<<40,205609<<40) {
+                    // The full-width price used to miss the cap even
+                    // though this chain visits just one proper prefix.
+                    let before=4156+start+(216+hard_last_base(y)-20)*n;
+                    let after=before-7*n;
+                    assert_eq!((mask,n,before,after),(32512,18,23981,23855));
+                    assert!(after<=covered && covered<before);
+                }
                 if mask==24320 {
                     assert!(n<22);
                     let fees=mixed_prefix_cost(x,y);
-                    let limit=6222+start+216*n+fees;
+                    let limit=6222+start+202*n+fees;
+                    let ceiling=6222+start+202*n+219+(hard_last_base(y)-20)*(n-1);
+                    assert!(limit<=ceiling);
                     assert!(used<=limit,"{x}/{y}: {used}");
-                    if n<=16 || y<=1<<30 { assert!(limit<=covered); }
+                    if n<=16 || y<=1<<30 || y<=1<<54 && n<=18 || y<=1<<46 && n<=19 {
+                        assert!(ceiling<=covered);
+                    }
                     if n<=9 || y<=16384 { assert!(limit<=17100); }
                     if (x,y)==(5368709120,18253611008) {
                         let old_limit=6222+start+216*n+219+955;
-                        assert_eq!((fees,old_limit,limit,used),(886,8325,8037,3101));
+                        assert_eq!((fees,old_limit,limit+14*n,limit,used),(886,8325,8037,7981,3101));
                     }
                 } else if mask==57088 {
-                    let limit=5308+start+435*n;
+                    let limit=5308+start+428*n;
                     assert!(used<=limit,"{x}/{y}: {used}");
                     if n<22 { assert!(limit<=14488); }
                 } else if mask==32512 {
@@ -4318,22 +4344,22 @@ mod call_regressions {
                     let old_limit=4156+start+cost*n;
                     if n<=16 { assert!(old_limit<=covered); }
                     let (calls,fees,hit)=single_prefix_cost(x,y,mask);
-                    let limit=4156+start+216*n+fees;
+                    let limit=4156+start+209*n+fees;
                     assert!(limit<=old_limit,"{x}/{y}: {limit} > {old_limit}");
                     assert!(used<=limit,"{x}/{y}: {used}");
-                    if n<=17 || y<=1<<38 { assert!(limit<=covered); }
+                    if n<=18 || y<=1<<38 { assert!(limit<=covered); }
                     if n<=11 || y<=16384 { assert!(old_limit<=17100); }
                     match (x,y) {
                         (8586,16384) => {
                             assert!(n>11 && y<=16384 && old_limit<=17100);
-                            assert_eq!((calls,fees,hit,old_limit,limit,used),(2,444,true,9455,7235,3965));
+                            assert_eq!((calls,fees,hit,old_limit,limit+7*n,limit,used),(2,444,true,9455,7235,7151,3965));
                         }
                         (2841,16385) => {
                             assert!(n>11 && y>16384 && old_limit>17100);
-                            assert_eq!((calls,fees,hit,old_limit,limit,used),(2,745,true,18251,7536,3913));
+                            assert_eq!((calls,fees,hit,old_limit,limit+7*n,limit,used),(2,745,true,18251,7536,7452,3913));
                         }
                         (291529,2222356) => {
-                            assert_eq!((fees,limit),(523,9260),"width-priced 111 call");
+                            assert_eq!((fees,limit+7*n,limit),(523,9260,9113),"width-priced 111 call");
                             assert_eq!((calls,hit,old_limit,used),(1,true,28792,5189));
                             assert_eq!(4156+start+216*n+955,9692);
                         }
@@ -4342,14 +4368,14 @@ mod call_regressions {
                 } else if mask==61184 {
                     assert!(n<=18);
                     let (calls,fees,hit)=single_prefix_cost(x,y,mask);
-                    let limit=4156+start+216*n+fees;
+                    let limit=4156+start+209*n+fees;
                     assert!(used<=limit,"{x}/{y}: {used}");
                     if n<=13 { assert!(limit<=covered); }
                     if y<=16384 || n<=9 { assert!(limit<=17100); }
                     match (x,y) {
-                        (38,27) => assert_eq!((calls,fees,hit,limit),(4,686,false,5771)),
-                        (21,47) => assert_eq!((calls,fees,hit,limit),(2,450,true,5535)),
-                        (38,31) => assert_eq!((calls,fees,hit,limit),(4,44,false,5129)),
+                        (38,27) => assert_eq!((calls,fees,hit,limit+7*n,limit),(4,686,false,5771,5743)),
+                        (21,47) => assert_eq!((calls,fees,hit,limit+7*n,limit),(2,450,true,5535,5507)),
+                        (38,31) => assert_eq!((calls,fees,hit,limit+7*n,limit),(4,44,false,5129,5101)),
                         _ => {}
                     }
                 }
@@ -4387,6 +4413,17 @@ mod call_regressions {
         assert_eq!(check_full(514229,317811),27);
         for &(x,y,n,_,_,_,_,_,_) in &LAST_SCAN_CASES {
             assert_eq!(check_full(x,y),n as usize);
+        }
+        assert_eq!(check_full(21451<<40,205609<<40),18);
+        // With both columns missing, the first pair uses the general
+        // dispatcher, even when all remaining pairs use the 111 bound.
+        for (n,y,expected) in [(18,1u64<<54,23907),(19,1u64<<46,23626)] {
+            let start=trial_preset(0,y,n as u64).1;
+            let tail=hard_last_base(y)-20;
+            let old=6222+start+(216+tail)*n;
+            let new=6222+start+202*n+219+tail*(n-1);
+            assert_eq!(new,expected);
+            assert!(new<=23933 && 23933<old);
         }
         for &(x,y,n,_,_,_,_) in &MIX_SCAN_CASES {
             assert_eq!(check_full(x,y),n as usize);
