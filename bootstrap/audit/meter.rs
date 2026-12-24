@@ -5,8 +5,8 @@ use omega64lang_core::business_bounds::{
     MACHINE_FUEL_BOUND, ordinary_front_line_visits,
 };
 use omega64lang_core::front_guard::{
-    check_clock_row, check_operand_graph, clock_selector_cost, CLOCK_COVERED_FUEL,
-    CLOCK_DISPATCH_FUEL,
+    check_clock_row, check_operand_graph, check_preset_111, clock_selector_cost, may_reach_111,
+    CLOCK_COVERED_FUEL, CLOCK_DISPATCH_FUEL,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1029,18 +1029,15 @@ fn missing_100_widths_cover_restoring_trials() {
 // aligned, the dividend prefix is below 2*b. A 111 on its retained
 // bits with borrow starting at a retained column survives truncation:
 // the highest differing lower bit already forces that borrow.
-fn missing_111_drops() -> [usize; 28] {
-    static DROPS: std::sync::OnceLock<[usize; 28]> = std::sync::OnceLock::new();
-    *DROPS.get_or_init(calculate_111_drops)
+fn missing_111_drops() -> &'static [usize; 21] {
+    static DROPS: std::sync::OnceLock<[usize; 21]> = std::sync::OnceLock::new();
+    DROPS.get_or_init(|| {
+        let (drops, certificate) = top_drop_certificate();
+        check_preset_111(&certificate, drops).expect("invalid 111 drop certificate or bounds")
+    })
 }
 
-fn calculate_111_drops() -> [usize; 28] {
-    let (drops, certificate) = top_drop_certificate();
-    assert!(omega64lang_core::front_guard::check_preset_111(&certificate));
-    drops
-}
-
-fn top_drop_certificate() -> ([usize; 28], Vec<[u8; 20]>) {
+fn top_drop_certificate() -> ([usize; 21], Vec<[u8; 20]>) {
     const BITS: usize = 11;
     const ONE: usize = 1 << (BITS - 1);
     let mut pairs = Vec::new();
@@ -1075,7 +1072,7 @@ fn top_drop_certificate() -> ([usize; 28], Vec<[u8; 20]>) {
             (next, drop)
         }).collect()
     }).collect();
-    let mut drops = [0; 28];
+    let mut drops = [0; 21];
     let mut certificate = vec![[0u8; 20]; ONE * ONE];
     for (step, bound) in drops[1..].iter_mut().enumerate() {
         if step > 0 {
@@ -1084,10 +1081,8 @@ fn top_drop_certificate() -> ([usize; 28], Vec<[u8; 20]>) {
             }).collect();
         }
         *bound = *loss.iter().min().unwrap();
-        if step < 20 {
-            for (&(a, b), &cost) in pairs.iter().zip(&loss) {
-                certificate[(a - ONE) * ONE + b - ONE][step] = u8::try_from(cost).unwrap();
-            }
+        for (&(a, b), &cost) in pairs.iter().zip(&loss) {
+            certificate[(a - ONE) * ONE + b - ONE][step] = u8::try_from(cost).unwrap();
         }
     }
     (drops, certificate)
@@ -1095,23 +1090,40 @@ fn top_drop_certificate() -> ([usize; 28], Vec<[u8; 20]>) {
 
 #[test]
 fn preset_111_rejects_invalid_drop_bounds() {
-    use omega64lang_core::front_guard::check_preset_111;
     let (drops, mut table) = top_drop_certificate();
     assert_eq!(drops[20], 128);
-    assert!(check_preset_111(&table));
+    assert!(check_preset_111(&table[1..], drops).is_none());
+
+    // Zero claims isolate failures in the certificate itself.
+    let conservative = [0; 21];
+    assert_eq!(check_preset_111(&table, conservative), Some(conservative));
     // The normalized pair (1024, 1024) survives the no-111 filter.
     for (step, bad) in [(0, 12), (9, 255), (19, 126)] {
         let old = table[0][step];
         table[0][step] = bad;
-        assert!(!check_preset_111(&table), "step {step}");
+        assert!(check_preset_111(&table, conservative).is_none(), "step {step}");
         table[0][step] = old;
+    }
+    table.push([0; 20]);
+    assert!(check_preset_111(&table, drops).is_none());
+}
+
+#[test]
+fn preset_111_rejects_raised_middle_bound_with_original_certificate() {
+    let (drops, certificate) = top_drop_certificate();
+    assert_eq!(check_preset_111(&certificate, drops), Some(drops));
+    for slot in [0, 1, 10, 20] {
+        let mut raised = drops;
+        raised[slot] += 1;
+        assert!(check_preset_111(&certificate, raised).is_none(), "drop slot {slot}");
     }
 }
 
 #[test]
 fn missing_111_drops_cover_unnormalized_trials() {
     let lower = missing_111_drops();
-    assert!(lower[21] > 128);
+    // Split 21 completed pairs into adjacent prefixes of 20 and 1.
+    assert!(lower[20] + lower[1] > 128);
     let width = |n: u64| 64 - n.leading_zeros() as usize;
     let mut longest = 0;
     for x in 1..=1024u64 {
@@ -1127,11 +1139,27 @@ fn missing_111_drops_cover_unnormalized_trials() {
                 steps += 1;
                 assert!(width(a) > width(b), "{x}/{y} at {steps}");
                 assert!(width(x) + width(y) >= lower[steps] + width(a) + width(b), "{x}/{y}");
+                assert!(may_reach_111(lower, steps + 2, width(a), width(b)), "{x}/{y} at {steps}");
             }
             longest = longest.max(steps);
         }
     }
     assert!(longest >= 4);
+}
+
+#[test]
+fn missing_111_width_filter_counts_only_completed_pairs() {
+    let drops = missing_111_drops();
+    for (position, a, b, keep) in [
+        (1, 63, 64, true),   // initial inversion
+        (2, 64, 64, true),   // no completed ordered pairs
+        (12, 42, 40, true), // 82 remaining bits plus 46 already consumed
+        (12, 43, 40, false),
+        (22, 2, 1, false),   // exact division still needs a positive pair
+        (23, 2, 1, true),    // beyond the certified table
+    ] {
+        assert_eq!(may_reach_111(drops, position, a, b), keep, "position {position}, widths {a}/{b}");
+    }
 }
 
 #[test]
@@ -1141,7 +1169,8 @@ fn clock_missing_111_requires_the_entire_trial_sequence() {
         (255, 8191, None), // initial inversion
         (3, 2, None),
         (u64::MAX, 1 << 63, None),
-        (29, 5, Some(1)), // reduction at shift 1 supplies the missing slot
+        (63, 29, None),   // remainder 5 leads to the next case
+        (29, 5, Some(1)), // the current pair supplies 111 after an absent pair
     ] {
         let mut first = None;
         let r = restore(&mut ColumnUses::default(), x, y, |k, _, row| {
@@ -1360,7 +1389,7 @@ fn clock_hard_scan_costs(
                     // Apply the width bound only to paths missing 111.
                     // Skip the initial, possibly inverted pair. The two-step
                     // drops telescope to the loss in the sum of both widths.
-                    if missing_111 && position > 1 && a + b + drops[position - 2] > 2 * WIDTH {
+                    if missing_111 && !may_reach_111(drops, position, a, b) {
                         continue;
                     }
                     let (unknown, partial, known) = paths[a][b];

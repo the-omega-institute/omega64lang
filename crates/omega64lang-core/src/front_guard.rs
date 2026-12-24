@@ -43302,7 +43302,7 @@ proof fn eleven_exception(x:u64,y:u64)
 
 } // verus!
 
-pub use trial_presets::{check_preset_100, check_preset_111};
+pub use trial_presets::{check_preset_100, check_preset_111, may_reach_111};
 #[cfg(verus_keep_ghost)]
 pub use trial_presets::{low_checked, top_checked, saturated_trials, trial_preset_exact};
 
@@ -44340,6 +44340,20 @@ spec fn top_valid(t:Seq<[u8;20]>) -> bool {
     t.len() == 1048576 && forall |a:u64,b:u64| #[trigger] top_all(t,a,b)
 }
 
+spec fn top_covers(t:Seq<[u8;20]>,drops:[usize;21],a:u64,b:u64) -> bool {
+    top_pair(a,b) ==> forall |i:int| 1 <= i <= 20 ==>
+        #[trigger] drops[i] <= t[top_index(a,b)][i-1]
+}
+
+pub closed spec fn checked_drops(drops:[usize;21]) -> bool {
+    exists |t:Seq<[u8;20]>| certified_drops(t,drops)
+}
+
+pub closed spec fn certified_drops(t:Seq<[u8;20]>,drops:[usize;21]) -> bool {
+    drops[0] == 0 && top_valid(t) &&
+        forall |a:u64,b:u64| #[trigger] top_covers(t,drops,a,b)
+}
+
 pub closed spec fn top_checked() -> bool {
     exists |t:Seq<[u8;20]>| top_valid(t)
 }
@@ -44427,16 +44441,44 @@ proof fn top_real(a:u64,b:u64,c:u64,ha:u64,hb:u64,hc:u64)
         high_scale(a,ha),high_scale(b,hb),high_scale(c,hc));
 }
 
-// Cover n consecutive nonterminal pairs. Each actual two-step height
-// drop pays for the transition plus the certified suffix, by telescoping.
-proof fn top_chain(t:Seq<[u8;20]>,a:u64,b:u64,ha:u64,hb:u64,n:nat)
-    requires top_valid(t),0 < b <= a,hb <= ha < 64,a >> ha == 1,b >> hb == 1,
-        !chain_seen(a,b,15),1 <= n <= 20,crate::native_k5::divisions(a,b) > n,
-    ensures t[top_index(head11(a,ha),head11(b,hb))][n-1] <= ha+hb,
+// The current pair can be the one that supplies 111. Only the preceding
+// n pairs have completed their scans. u and v are the current high bits.
+pub open spec fn top_prefix(a:u64,b:u64,n:nat,u:u64,v:u64) -> bool
+    decreases n,
+{
+    if n == 0 { u < 64 && v < 64 && a >> u == 1 && b >> v == 1 }
+    else { b > 0 && !pair_seen(a,b,15) && top_prefix(b,(a%b) as u64,(n-1) as nat,u,v) }
+}
+
+// The first division orders the pair even when x < y. At position 2
+// there is no completed ordered pair and the loss is exactly zero.
+pub open spec fn reaches_111(x:u64,y:u64,position:usize,a:usize,b:usize) -> bool {
+    &&& y > 0 && crate::native_k5::divisions(x,y) >= position
+    &&& 2 <= position <= 22 && 1 <= a <= 64 && 1 <= b <= 64
+    &&& top_prefix(y,(x%y) as u64,(position-2) as nat,(a-1) as u64,(b-1) as u64)
+}
+
+proof fn top_absent(a:u64,b:u64,n:nat) -> (h:(u64,u64))
+    requires 0 < b <= a,!chain_seen(a,b,15),crate::native_k5::divisions(a,b) > n,
+    ensures top_prefix(a,b,n,h.0,h.1),
     decreases n,
 {
     reveal_with_fuel(crate::native_k5::divisions,2);
     reveal_with_fuel(chain_seen,2);
+    if n == 0 { (eleven_high(a),eleven_high(b)) }
+    else { top_absent(b,(a%b) as u64,(n-1) as nat) }
+}
+
+// Cover n consecutive nonterminal pairs. Each actual two-step height
+// drop pays for the transition plus the certified suffix, by telescoping.
+proof fn top_chain(t:Seq<[u8;20]>,a:u64,b:u64,ha:u64,hb:u64,n:nat,u:u64,v:u64)
+    requires top_valid(t),0 < b <= a,hb <= ha < 64,a >> ha == 1,b >> hb == 1,
+        top_prefix(a,b,n,u,v),1 <= n <= 20,crate::native_k5::divisions(a,b) > n,
+    ensures t[top_index(head11(a,ha),head11(b,hb))][n-1]+u+v <= ha+hb,
+    decreases n,
+{
+    reveal_with_fuel(crate::native_k5::divisions,2);
+    reveal_with_fuel(top_prefix,2);
     let c = (a%b) as u64;
     assert(!pair_seen(a,b,15));
     let hc = high_step(a,b,ha,hb,15);
@@ -44449,6 +44491,9 @@ proof fn top_chain(t:Seq<[u8;20]>,a:u64,b:u64,ha:u64,hb:u64,n:nat)
     let e = (ha-hc) as nat;
     let z = pow2(e) as int;
     if n == 1 {
+        assert(u == hb && v == hc) by(bit_vector)
+            requires u < 64,v < 64,hb < 64,hc < 64,b >> u == 1,c >> v == 1,
+                b >> hb == 1,c >> hc == 1;
         if e < row[0] {
             head11_range(a,ha);
             head11_range(b,hb);
@@ -44462,7 +44507,7 @@ proof fn top_chain(t:Seq<[u8;20]>,a:u64,b:u64,ha:u64,hb:u64,n:nat)
         }
     } else {
         top_head(b,c,hb,hc);
-        top_chain(t,b,c,hb,hc,(n-1) as nat);
+        top_chain(t,b,c,hb,hc,(n-1) as nat,u,v);
         assert(top_step(t,x,y,w));
         let child = t[top_index(y,w)];
         let d = choose |d:u64| top_cost(x,y,w,d) && forall |i:int| 1 <= i < 20 ==>
@@ -44491,7 +44536,8 @@ proof fn preset_111(x:u64,y:u64)
     let t = choose |t:Seq<[u8;20]>| top_valid(t);
     top_head(y,b,ha,hb);
     assert(top_all(t,head11(y,ha),head11(b,hb)));
-    top_chain(t,y,b,ha,hb,20);
+    let h = top_absent(y,b,20);
+    top_chain(t,y,b,ha,hb,20,h.0,h.1);
 }
 }
 #[cfg_attr(verus_keep_ghost, verus_spec(yes =>
@@ -44610,12 +44656,22 @@ fn top_check_step(t:&[[u8;20]],a:u64,b:u64,c:u64) -> bool {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(yes =>
     requires t.len() == 1048576,1024 <= b <= a < 2048,
-    ensures yes ==> top_all(t@,a,b),
+    ensures yes ==> top_all(t@,a,b) && top_covers(t@,*drops,a,b),
 ))]
-fn top_check_pair(t:&[[u8;20]],a:u64,b:u64) -> bool {
+fn top_check_pair(t:&[[u8;20]],drops:&[usize;21],a:u64,b:u64) -> bool {
     if !top_admits(a,b) { return true; }
     let row = &t[top_offset(a,b)];
     if row[19] <= 126 || row[0] == 0 || row[0] > 11 { return false; }
+    let mut i = 1usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 1 <= i <= 21,
+            forall |j:int| 1 <= j < i ==> #[trigger] drops[j] <= row[j-1],
+        decreases 21-i,
+    ))]
+    while i <= 20 {
+        if drops[i] > row[i-1] as usize { return false; }
+        i += 1;
+    }
     let e = (row[0]-1) as u64;
     let power = 1u64 << e;
     #[cfg(verus_keep_ghost)]
@@ -44656,16 +44712,19 @@ fn top_check_pair(t:&[[u8;20]],a:u64,b:u64) -> bool {
 }
 
 /// Check all possible transitions independently of the meter's compact
-/// pair list. Reject anything short of a contradiction at twenty drops.
-#[cfg_attr(verus_keep_ghost, verus_spec(yes =>
-    ensures yes ==> top_checked(),
+/// pair list. Check the exact lower bounds passed to the width filter
+/// against the same rows that justify the twenty-step contradiction.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> out == Some(drops) && top_checked()
+        && certified_drops(t@,drops) && checked_drops(drops),
 ))]
-pub fn check_preset_111(t:&[[u8;20]]) -> bool {
-    if t.len() != 1048576 { return false; }
+pub fn check_preset_111(t:&[[u8;20]],drops:[usize;21]) -> Option<[usize;21]> {
+    if t.len() != 1048576 || drops[0] != 0 { return None; }
     let mut a = 1024u64;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant t.len() == 1048576,1024 <= a <= 2048,
             forall |x:u64,y:u64| x < a ==> #[trigger] top_all(t@,x,y),
+            forall |x:u64,y:u64| x < a ==> #[trigger] top_covers(t@,drops,x,y),
         decreases 2048-a,
     ))]
     while a < 2048 {
@@ -44673,23 +44732,68 @@ pub fn check_preset_111(t:&[[u8;20]]) -> bool {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant t.len() == 1048576,1024 <= a < 2048,1024 <= b <= a+1,
                 forall |y:u64| y < b ==> #[trigger] top_all(t@,a,y),
+                forall |y:u64| y < b ==> #[trigger] top_covers(t@,drops,a,y),
             decreases a+1-b,
         ))]
         while b <= a {
-            if !top_check_pair(t,a,b) { return false; }
+            if !top_check_pair(t,&drops,a,b) { return None; }
             b += 1;
         }
         #[cfg(verus_keep_ghost)]
-        proof! { assert forall |y:u64| #[trigger] top_all(t@,a,y) by {} }
+        proof! {
+            assert forall |y:u64| #[trigger] top_all(t@,a,y) by {}
+            assert forall |y:u64| #[trigger] top_covers(t@,drops,a,y) by {}
+        }
         a += 1;
     }
     #[cfg(verus_keep_ghost)]
     proof! {
         assert forall |x:u64,y:u64| #[trigger] top_all(t@,x,y) by {}
+        assert forall |x:u64,y:u64| #[trigger] top_covers(t@,drops,x,y) by {}
         assert(top_valid(t@));
         assert(top_checked());
+        assert(certified_drops(t@,drops));
+        assert(checked_drops(drops));
     }
-    true
+    Some(drops)
+}
+
+/// Neither the first (possibly inverted) pair nor the current pair
+/// contributes to the completed prefix. Never prune outside the table.
+#[cfg_attr(verus_keep_ghost, verus_spec(yes =>
+    ensures 2 <= position <= 22 && 1 <= a <= 64 && 1 <= b <= 64 ==>
+        (yes == (a+b+drops[position-2] <= 128)),
+        checked_drops(*drops) ==> forall |x:u64,y:u64|
+            #[trigger] reaches_111(x,y,position,a,b) ==> yes,
+))]
+pub fn may_reach_111(drops:&[usize;21],position:usize,a:usize,b:usize) -> bool {
+    if position < 2 || position > 22 || a == 0 || b == 0 || a > 64 || b > 64 { return true; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if checked_drops(*drops) {
+            let t = choose |t:Seq<[u8;20]>| certified_drops(t,*drops);
+            let n = (position-2) as nat;
+            assert forall |x:u64,y:u64| #[trigger] reaches_111(x,y,position,a,b)
+                implies a+b+drops[n as int] <= 128 by {
+                if n > 0 {
+                    reveal_with_fuel(crate::native_k5::divisions,2);
+                    let z = (x%y) as u64;
+                    assert(0 < z < y);
+                    let hy = eleven_high(y);
+                    let hz = eleven_high(z);
+                    assert(hz <= hy) by(bit_vector)
+                        requires z < y,hz < 64,hy < 64,z >> hz == 1,y >> hy == 1;
+                    top_chain(t,y,z,hy,hz,n,(a-1) as u64,(b-1) as u64);
+                    top_head(y,z,hy,hz);
+                    let p = head11(y,hy);
+                    let q = head11(z,hz);
+                    assert(top_covers(t,*drops,p,q));
+                    assert(drops[n as int] <= t[top_index(p,q)][n-1]);
+                }
+            }
+        }
+    }
+    drops[position-2] <= 128-a-b
 }
 } // trial_presets
 
