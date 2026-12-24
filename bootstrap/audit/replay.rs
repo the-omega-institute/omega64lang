@@ -8336,20 +8336,50 @@ mod call_regressions {
         let line = lines.next().unwrap().strip_suffix(");\n").unwrap();
         let parts = line.rsplitn(4, ',').collect::<Vec<_>>();
         text.push_str(parts[3]);
+        let argument = front_id(vm.functions, "fn argument ");
+        let mut head = take(32, 57, 0, &text);
         for k in 0..3 {
             let start = 57+68*k;
-            let head = take(32, start, k as u64, &text);
             assert!(head.stack.is_empty());
             text.push(',');
             let call = take(52, start+32, k as u64, &text);
-            assert_eq!(call.stack, [args[0], mask, head.slots[6], literal(fields[2+k])]);
+            let raw = fields[2+k];
+            assert_eq!(call.stack, [args[0], mask, head.slots[6], literal(raw)]);
             text.push_str(parts[2-k]);
             let back = take(53, start+59, k as u64, &text);
             assert_eq!(back.stack, [literal(0)]);
-            assert_eq!(steps[call.step].after.unwrap().end, back.step);
+            let next = take(32, start+68, k as u64+1, &text);
+            assert_eq!((call.step, back.step, next.step), (head.step+18, call.step+16, head.step+40));
+            let ticks = steps[head.step].ticks;
+            for (offset, pc, elapsed) in [(4,36,7), (5,39,8), (17,51,28), (39,58,68)] {
+                let s = &steps[head.step+offset];
+                assert_eq!((s.frame_start, s.frame.pc, s.ticks), (entry, pc, ticks+elapsed));
+            }
+            // Both arms have the same length and cost. The raw word alone cannot select one.
+            let (arm, spelling) = if mask.value & (1 << k) != 0 {
+                (6, format!("v{raw}"))
+            } else {
+                (13, format!("{raw}u64"))
+            };
+            for (offset, pc, elapsed) in [
+                (1,0,4), (6,5,15), (7,arm,16), (13,arm+6,26), (14,20,26), (15,21,27),
+            ] {
+                let s = &steps[call.step+offset];
+                assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks),
+                    (argument, call.step+1, pc, ticks+32+elapsed));
+            }
+            let end = steps[call.step].after.unwrap();
+            assert_eq!((end.next, end.end, end.ticks), (Some(53), back.step, ticks+32+27));
+            assert_eq!(back.body.strip_prefix(call.body.as_slice()), Some(spelling.as_bytes()));
+            eprintln!("row={row} slot={k} raw={raw} arm={arm} emitted={spelling} head={} call={} back={} next={}",
+                head.step, call.step, back.step, next.step);
+            head = next;
         }
-        assert!(take(32, 261, 3, &text).stack.is_empty());
+        assert!(head.stack.is_empty());
         let tail = take(59, 269, 3, &text);
+        let exit = &steps[head.step+5];
+        assert_eq!((exit.frame.pc, tail.step, exit.ticks), (37, head.step+6, steps[head.step].ticks+8));
+        assert_eq!(exit.after.unwrap().next, Some(59));
         assert!(tail.stack.is_empty());
         let line_call = take(61, 271, 3, &text);
         assert_eq!(line_call.stack[0], args[0]);
