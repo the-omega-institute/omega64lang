@@ -4,7 +4,7 @@ set -eu
 file=$(mktemp)
 trap 'rm -f "$file"' EXIT
 curl -q -fsSL --proto '=https' --proto-redir '=https' \
-  https://raw.githubusercontent.com/the-omega-institute/omegamm0/35e5fedc069c31c34f1402418543e4975ab48e3d/.chrono-harness/verification/link-observer/bin/darwin/observe-linux-link -o "$file"
+  https://github.com/chrono-harness/chrono-harness-template/releases/download/v0.1.34/observe-linux-link-macos-aarch64 -o "$file"
 printf '%s  %s\n' a0e823d1f62243d7702a365bba2a6fdb41ad5c6c748ac591bfa3e3db02ecdab8 "$file" | shasum -a 256 -c - >&2
 chmod 700 "$file"
 "$file" "$@"
