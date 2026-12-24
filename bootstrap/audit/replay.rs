@@ -15,13 +15,15 @@ use omega64lang_core::charge;
 #[cfg(test)]
 use omega64lang_core::control::{literal, ReplayFrame};
 use omega64lang_core::control::{Fault, LocalFault, ReplayProgress};
-use omega64lang_core::front_guard::{drive_replay, DriveFault, ReplayObserver};
+use omega64lang_core::front_guard::{DriveFault, ReplayObserver};
 #[cfg(test)]
-use omega64lang_core::procedure::{data_step, enter_function, fetch_instruction, REPLAY_MODE};
+use omega64lang_core::front_guard::drive_replay;
+#[cfg(test)]
+use omega64lang_core::procedure::{begin_replay, data_step, enter_function, fetch_instruction, REPLAY_MODE};
 #[cfg(test)]
 use omega64lang_core::front_guard::enter_call;
 use omega64lang_core::procedure::{
-    begin_replay, BufferFault, DataFault, DispatchStatus, FetchFault, Operation, ReplayOutputs,
+    BufferFault, DataFault, DispatchStatus, FetchFault, Operation, ReplayOutputs,
     SaveFault, StartFault,
 };
 #[cfg(test)]
@@ -250,30 +252,63 @@ struct Interpreter<'a> {
     stats: Stats,
 }
 
-// verus-boundary b97d7170d50ba1b14e180002e37150f62074f9386a18e6e083edf6e7bbe32932 将真实启动状态交给 core 驱动。翻译首错，或把同一次驱动的文件、燃料、堆计数与封段收据转成宿主审计结果。
-pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
-    let mut root = begin_replay(functions, bytes, fuel).map_err(|e| match e {
+// verus-boundary 2cb935b8f000917670d08841540850cb011ca8a674ad49703e838b7f64b47ceb 格式化控制图、初始堆和启动燃料诊断。
+fn start_error(e: StartFault) -> String {
+    match e {
         StartFault::Control(id, pc) => format!("fn {id}, instruction {pc}: invalid control graph"),
         StartFault::Heap(fault) => heap_error(fault),
         StartFault::Fuel => "tick limit exceeded".into(),
-    })?;
+    }
+}
+
+#[cfg(test)]
+pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
+    let mut root = begin_replay(functions, bytes, fuel).map_err(start_error)?;
     let mut observe = RunObserver::default();
-    let seal = drive_replay(functions, bytes, fuel, &mut root, &mut observe);
-    let ordinal = root.segment.ordinal();
-    let k5 = observe.trace.finish(
-        seal.map_err(|fault| drive_error(fault, &root.heap, ordinal, &mut observe.stats))?,
-        ordinal,
-    );
+    let seal = drive_replay(functions, bytes, fuel, &mut root, &mut observe)
+        .map_err(|fault| drive_error(fault, &root.heap, root.segment.ordinal(), &mut observe.stats))?;
+    Ok(report(root, seal, fuel, observe))
+}
+
+// verus-boundary b1b03483738daa151974d765cc159b1478265bdd8e8dbe298043d0ce62a92f73 调用 core 的绑定与实跑审计，按首错类别报告诊断，失败文件按原顺序定位首差。
+pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: usize, nodes: &[u8])
+    -> Result<Run>
+{
+    use omega64lang_core::procedure_render::{self, AuditError};
+    let mut observe = RunObserver::default();
+    match procedure_render::audit(functions, bytes, super::ARTIFACT_LIMIT, rust, split, nodes,
+        TICK_LIMIT, &mut observe)
+    {
+        Ok((root, seal)) => Ok(report(root, seal, TICK_LIMIT, observe)),
+        Err(AuditError::Marker) => Err("program.rs: invalid user function offset".into()),
+        Err(AuditError::Binding(e)) => Err(super::binding_error(e, &rust[split..], nodes)),
+        Err(AuditError::Start(e)) => Err(start_error(e)),
+        Err(AuditError::Drive(fault, heap, ordinal)) =>
+            Err(drive_error(fault, &heap, ordinal, &mut observe.stats)),
+        Err(AuditError::Files(files)) => {
+            for (name, actual, saved) in [
+                ("program.rs", rust, &files.rust),
+                ("program.nodes", nodes, &files.nodes),
+            ] {
+                let replayed = saved.as_deref().ok_or_else(|| format!("replay did not save {name}"))?;
+                super::compare(&format!("replay -> {name}"), replayed, actual)?;
+            }
+            Err("replay rejected saved files".into())
+        }
+    }
+}
+
+// verus-boundary 73e32e894186b16651d416c19d71ec7f4723b70d760b18292d6c1cc861296983 从实际返回的最终段、堆及燃料取得宿主统计与交付文件。
+fn report(root: omega64lang_core::procedure::ReplayStart,
+    seal: Option<omega64lang_core::scalar_closure::Seal>, fuel: usize, mut observe: RunObserver) -> Run
+{
+    let k5 = observe.trace.finish(seal, root.segment.ordinal());
     let (_, peak, charged) = root.heap.counters();
     observe.stats.ticks = fuel - root.fuel;
     observe.stats.peak_cells = peak;
     observe.stats.charged_cells = charged;
     observe.stats.buffers = root.heap.buffers().len() - 1;
-    Ok(Run {
-        files: root.files,
-        stats: observe.stats,
-        k5,
-    })
+    Run { files: root.files, stats: observe.stats, k5 }
 }
 
 // verus-boundary a94f94c1f8e8646c2645fae1c67ed70335dd008181814b53afddff7a89a7fc94 用故障位置、实际堆与段号翻译 core 驱动的首错。

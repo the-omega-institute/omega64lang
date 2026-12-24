@@ -517,3 +517,54 @@ pub open spec fn audited(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split
         && path.budget == budget && projected(fs, bytes, files, path)
 }
 }
+
+pub enum AuditError {
+    Marker,
+    Binding(BindingFault),
+    Start(StartFault),
+    Drive(DriveFault, crate::buffer_rules::ReplayHeap, usize),
+    Files(crate::procedure::ReplayOutputs),
+}
+
+/// Accept the original two artifacts only after the same decoded program
+/// has executed to completion and saved both files, including the prelude.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures match out {
+        Ok((root, seal)) => audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal),
+        Err(_) => true,
+    }
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rust: &[u8],
+    split: usize, nodes: &[u8], budget: usize, observe: &mut O)
+    -> Result<(ReplayStart, Option<Seal>), AuditError>
+{
+    use crate::audit_rules::first_difference;
+    if split > rust.len() { return Err(AuditError::Marker); }
+    let user = &rust[split..];
+    if let Err(e) = check(fs, bytes, limit, user, nodes) {
+        return Err(AuditError::Binding(e));
+    }
+    let mut root = match crate::procedure::begin_replay(fs, bytes, budget) {
+        Ok(r) => r,
+        Err(e) => return Err(AuditError::Start(e)),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = root; }
+    let seal = match crate::front_guard::drive_replay(fs, bytes, budget, &mut root, observe) {
+        Ok(s) => s,
+        Err(e) => return Err(AuditError::Drive(e, root.heap, root.segment.ordinal())),
+    };
+    let Some(ref r) = root.files.rust else { return Err(AuditError::Files(root.files)); };
+    if first_difference(r, rust).is_some() { return Err(AuditError::Files(root.files)); }
+    let Some(ref n) = root.files.nodes else { return Err(AuditError::Files(root.files)); };
+    if first_difference(n, nodes).is_some() { return Err(AuditError::Files(root.files)); }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let path = choose |path: DrivePath| #[trigger] drive_delivered(path, &root, fs@, bytes@, seal)
+            && path.start == start && path.budget == budget;
+        project(fs@, bytes@, Output { rust: user@, nodes: nodes@ }, path);
+        assert(audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal));
+    }
+    Ok((root, seal))
+}

@@ -71,30 +71,39 @@ fn byte_mismatch(
     format!("{subject}: line {line}, byte {offset}: expected {expected}, got {actual}")
 }
 
-// verus-boundary 93bd29e99306dad48c924f73dba823dc972b650b674bf3d77ba010391dfea442 拒绝 v1 前导行，要求非空前缀及独立标记行。将原始源码重新编码的节点和标记起始的用户区与候选逐字节比较。运行时前缀由 audit 中的独立重放全量比对。
-fn check_binding(
-    program: &[source::Function],
-    input: &[u8],
-    rust: &[u8],
-    nodes: &[u8],
-) -> Result<(), String> {
+// verus-boundary c02f33ca88984c528d4bff529926c6fd6b26673b71e23eea5440e983a0ae8e74 定位非空运行时前缀后的独立标记行，拒绝旧版前导行。
+fn user_offset(rust: &[u8]) -> Result<usize, String> {
     if rust.starts_with(b"use omega_host::H;\n") {
         return Err("program.rs: legacy v1 prologue".into());
     }
-    use omega64lang_core::procedure_render::{check, BindingFault, RenderFault, USER_FUNCTIONS};
-    let marker = USER_FUNCTIONS;
-    let user_start = rust
-        .windows(marker.len())
+    let marker = omega64lang_core::procedure_render::USER_FUNCTIONS;
+    rust.windows(marker.len())
         .enumerate()
         .find(|&(at, line)| at > 0 && rust[at - 1] == b'\n' && line == marker)
         .map(|(at, _)| at)
-        .ok_or("program.rs: missing runtime prefix or standalone user function marker")?;
-    let user = &rust[user_start..];
-    match check(program, input, ARTIFACT_LIMIT, user, nodes) {
-        Ok(()) => Ok(()),
-        Err(BindingFault::Nodes(expected)) => compare("source -> program.nodes", &expected, nodes),
-        Err(BindingFault::Rust(expected)) => compare("source -> program.rs user functions", &expected, user),
-        Err(BindingFault::Render(e)) => Err(match e {
+        .ok_or_else(|| "program.rs: missing runtime prefix or standalone user function marker".into())
+}
+
+#[cfg(test)]
+fn check_binding(program: &[source::Function], input: &[u8], rust: &[u8], nodes: &[u8])
+    -> Result<(), String>
+{
+    let user = &rust[user_offset(rust)?..];
+    omega64lang_core::procedure_render::check(program, input, ARTIFACT_LIMIT, user, nodes)
+        .map_err(|e| binding_error(e, user, nodes))
+}
+
+// verus-boundary 6cdd8df1e42855e6690e4076a0743e13ca294e078783dee54b81a59213c9ccab 将已拒绝的节点、用户区或编码失败转为首差和源位置。错误路径不能改判为成功。
+fn binding_error(error: omega64lang_core::procedure_render::BindingFault, user: &[u8], nodes: &[u8])
+    -> String
+{
+    use omega64lang_core::procedure_render::{BindingFault, RenderFault};
+    match error {
+        BindingFault::Nodes(expected) => compare("source -> program.nodes", &expected, nodes)
+            .err().unwrap_or_else(|| "node binding rejected".into()),
+        BindingFault::Rust(expected) => compare("source -> program.rs user functions", &expected, user)
+            .err().unwrap_or_else(|| "user function binding rejected".into()),
+        BindingFault::Render(e) => match e {
             RenderFault::Empty => "empty program".into(),
             RenderFault::ArtifactLimit => "canonical output exceeds artifact size limit".into(),
             RenderFault::RustLimit => "canonical Rust exceeds artifact size limit".into(),
@@ -106,24 +115,15 @@ fn check_binding(
                     _ => "control",
                 };
                 format!("source byte {pos}: missing {name} frame")
-            },
-        }),
+            }
+        },
     }
 }
 
-// verus-boundary 8195dbefac6e6c1641d4a87f1160f4edf3d37cfd77fee2395a987c952e0173d2 从原始 S 解析并以 mode=3 独立重放。按重放所存的字节核对整个 program.rs（含运行时前缀）和 program.nodes。分段闭合结果和错误由重放返回。
+// verus-boundary 9d4d8709225bb4b62838f467abe346d41770346d498c27ee9ea65dbe60efbf44 解析一次输入并传递同一函数图、源、完整文件和用户区起点。
 fn audit(input: &[u8], rust: &[u8], nodes: &[u8]) -> Result<replay::Run, String> {
     let program = source::parse(input)?;
-    check_binding(&program, input, rust, nodes)?;
-    let run = replay::replay(&program, input, replay::TICK_LIMIT)?;
-    for (name, actual, saved) in [
-        ("program.rs", rust, &run.files.rust),
-        ("program.nodes", nodes, &run.files.nodes),
-    ] {
-        let replayed = saved.as_deref().ok_or_else(|| format!("replay did not save {name}"))?;
-        compare(&format!("replay -> {name}"), replayed, actual)?;
-    }
-    Ok(run)
+    replay::audit(&program, input, rust, user_offset(rust)?, nodes)
 }
 
 // verus-boundary 23e8d996249aa0e19ef9bc693e80644cfd9a4385c91d50cd4dfaf74676f9beed 从操作系统路径读取原始字节，最多读取上限加一字节，超限或打开、读取失败时返回路径和错误。

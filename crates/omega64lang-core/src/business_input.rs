@@ -1309,7 +1309,7 @@ pub fn bind_parsed_rows(source: &[u8], cells: &[u64]) -> Option<Vec<crate::Layou
         if binding(source@, cells@) {
             let v = projection(source@, cells@).2;
             crate::business_graph::view_prefixes_agree(nodes@, views@, v, count as int);
-            assert(views@ =~= v);
+            assert(ext_equal(views@, v));
         }
     }
     let mut j = 0;
