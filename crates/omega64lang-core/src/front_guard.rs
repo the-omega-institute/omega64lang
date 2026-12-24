@@ -18846,14 +18846,22 @@ spec fn selector_sum(c:Seq<Instruction>,fees:Seq<u64>,start:int,end:int) -> int
     }
 }
 
+#[verifier::opaque]
+spec fn selector_span_priced(c:Seq<Instruction>,fees:Seq<u64>,start:int,end:int) -> bool {
+    forall |p:int| start <= p < end ==> selector_tick((#[trigger] c[p]).kind,fees) >= 0
+}
+
 pub closed spec fn selector_rates(c:Seq<Instruction>,head:int,call:int,end:int,
     fees:Seq<u64>,before:u64,after:u64) -> bool {
     &&& length_loop_code(c,head,5,0,end+1) && head+8 <= call-12 && call+3 < end
     &&& c[end].kind == Kind::End(Some(head as usize))
     &&& c[call+1].kind == Kind::Op(22)
+    &&& selector_span_priced(c,fees,head+8,call-12)
     &&& before == 11+selector_sum(c,fees,head+8,call-12)
     &&& match c[call+2].kind {
-        Kind::Else(dst) => call+3 < dst <= end && after == 2+selector_sum(c,fees,dst as int,end),
+        Kind::Else(dst) => call+3 < dst <= end
+            && selector_span_priced(c,fees,dst as int,end)
+            && after == 2+selector_sum(c,fees,dst as int,end),
         _ => false,
     }
 }
@@ -18864,15 +18872,21 @@ pub closed spec fn selector_rates(c:Seq<Instruction>,head:int,call:int,end:int,
 // denotes work charged by another schedule and is unavailable here.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires start <= end <= c.len(),
-    ensures out.is_some() ==> out.unwrap() == base+selector_sum(c@,fees@,start as int,end as int),
+    ensures out.is_some() ==> {
+        &&& selector_span_priced(c@,fees@,start as int,end as int)
+        &&& out.unwrap() == base+selector_sum(c@,fees@,start as int,end as int)
+    },
 ))]
 fn selector_span(c:&[crate::procedure::Instruction],fees:&[u64],start:usize,end:usize,base:u64)
     -> Option<u64>
 {
     let mut i = start;
     let mut sum = base;
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(selector_span_priced); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant start <= i <= end <= c.len(),
+            selector_span_priced(c@,fees@,start as int,i as int),
             sum == base+selector_sum(c@,fees@,start as int,i as int),
         decreases end-i,
     ))]
@@ -18895,6 +18909,7 @@ fn selector_span(c:&[crate::procedure::Instruction],fees:&[u64],start:usize,end:
         if sum > u64::MAX-price { return None; }
         #[cfg(verus_keep_ghost)]
         proof! {
+            reveal(selector_span_priced);
             assert(selector_tick(c@[i as int].kind,fees@) == price);
             assert(selector_sum(c@,fees@,start as int,i+1) == sum-base+price);
         }
@@ -18910,6 +18925,7 @@ pub closed spec fn straight_rate(fs:Seq<Function>,id:usize,fees:Seq<u64>,price:u
     let f = fs[id as int];
     let c = f.code@;
     &&& id < fs.len() && 0 < c.len() && c.last().kind == Kind::Finish
+    &&& selector_span_priced(c,fees,0,c.len()-1)
     &&& price == f.args+selector_sum(c,fees,0,c.len()-1)
 }
 
@@ -18921,6 +18937,8 @@ pub closed spec fn fields_rate(fs:Seq<Function>,id:usize,fees:Seq<u64>,price:u64
     &&& counted_loop(fs,id,head,tail,6,9) && f.slots == 7 && f.args == 6
     &&& head >= 2 && c[head-2].kind == Kind::Local(Local::Push(1))
     &&& c[head-1].kind == Kind::Local(Local::Set(6))
+    &&& selector_span_priced(c,fees,0,head-2)
+    &&& selector_span_priced(c,fees,head+7,tail)
     &&& forall |p:int| head+7 <= p < tail ==> (#[trigger] c[p]).kind != Kind::Local(Local::Set(6))
     &&& tail+7 == c.len() && c[tail+5].kind == Kind::Local(Local::Push(0))
     &&& c.last().kind == Kind::Finish && body >= 0
@@ -19068,6 +19086,31 @@ pub closed spec fn selector_prices(fs:Seq<Function>,parent:usize,fields:usize,
         Kind::Else(dst) => forall |p:int| dst <= p < end ==>
             priced_helper(fs,fees,fields,(#[trigger] c[p]).kind),
         _ => false,
+    }
+}
+
+/// A tail call to a straight helper with an If cannot be priced.
+pub proof fn selector_prices_rejects_branched_tail_helper(fs:Seq<Function>,parent:usize,
+    fields:usize,head:int,call:int,end:int,fees:Seq<u64>,before:u64,after:u64,
+    dst:usize,site:int,id:usize,branch:int)
+    requires
+        parent < fs.len() && id < fs.len() && id != fields,
+        0 <= call+2 < fs[parent as int].code@.len(),
+        fs[parent as int].code@[call+2].kind == Kind::Else(dst),
+        dst <= site < end <= fs[parent as int].code@.len(),
+        fs[parent as int].code@[site].kind == Kind::Call(id),
+        0 <= branch < fs[id as int].code@.len()-1,
+        fs[id as int].code@[branch].kind is If,
+    ensures !selector_prices(fs,parent,fields,head,call,end,fees,before,after),
+{
+    if selector_prices(fs,parent,fields,head,call,end,fees,before,after) {
+        let k = fs[parent as int].code@[site].kind;
+        assert(priced_helper(fs,fees,fields,k));
+        assert(straight_rate(fs,id,fees,fees[id as int]));
+        assert(selector_tick(fs[id as int].code@[branch].kind,fees) == -1);
+        assert(!straight_rate(fs,id,fees,fees[id as int])) by {
+            reveal(selector_span_priced);
+        }
     }
 }
 }
@@ -19619,6 +19662,7 @@ impl RowTrace {
 pub struct SelectorVisit {
     pub head: int,
     pub end: int,
+    pub fields: usize,
     pub fees: Seq<u64>,
     pub before: u64,
     pub after: u64,
@@ -19657,7 +19701,7 @@ impl SelectorVisit {
         let a = self.start(path);
         let l = a.active;
         &&& parent < fs.len() && call.active.id == parent
-        &&& selector_rates(fs[parent as int].code@,self.head,call.active.vm.frame.pc as int,
+        &&& selector_prices(fs,parent,self.fields,self.head,call.active.vm.frame.pc as int,
             self.end,self.fees,self.before,self.after)
         &&& x.len() > 0 && 6 <= x[0] <= x.last() == path.ready.len()-12
         &&& path.points.len() == path.ready.len()+1
