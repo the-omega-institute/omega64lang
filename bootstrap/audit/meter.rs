@@ -2191,8 +2191,11 @@ fn ordinary_meter(meter: &Meter<'_>) -> (u64, u64, u64) {
         field: fields_inner, number: number_end, parse: operand_row, render: render_row,
     };
     let id = |name: &str| meter.indices[name];
+    let paths = omega64lang_core::front_guard::RowPaths {
+        operation:id("operation_id"),width:id("width"),accepts:id("accepts"),compatible:id("compatible"),
+    };
     assert_eq!(omega64lang_core::front_guard::outside_row_charges(
-        &meter.functions,id("fields_of"),id("number"),id("parse_row"),id("layout"),id("render"),
+        &meter.functions,id("fields_of"),id("number"),id("parse_row"),id("layout"),id("render"),paths,
     ), Some(measured));
     let row_outside_boards = 4 * fields_inner + 3 * number_end + operand_row + render_row;
     println!("outside {row_outside_boards} = 4*{fields_inner} + 3*{number_end} + {operand_row} + {render_row}");
@@ -2475,6 +2478,60 @@ fn clock_entry_rejects_one_tick_over_with_parsing_and_rendering() {
     assert_eq!(super::check_compiler_entry(changed.as_bytes()).unwrap_err(),
         "compiler source: tick row exceeds row budget");
     assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()), Ok(()));
+}
+
+#[test]
+fn clock_entry_preserves_operand_lookup_order() {
+    let changed = COMPILER.replace("line_end","line_end_old").replace("fields_of","fields_of_old");
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()).unwrap_err(),
+        "compiler source: missing function line_end");
+}
+
+fn layout_with_call(after: &str) -> String {
+    let point = "views 0 get >x views 1 get >y";
+    COMPILER.replacen(point,&format!("0 digit drop {after} {point}"),1)
+}
+
+#[test]
+fn clock_entry_prices_early_return_helpers() {
+    // The meter charges all three guarded returns of digit, even when
+    // only one is taken. Include the caller's push and drop as well.
+    let exact = layout_with_call("x >x x >x x >x");
+    let m = Meter::parse(&exact);
+    let calls = compiler_calls(&m);
+    assert_eq!(calls[&m.indices["digit"]],131);
+    assert_eq!(parse_row_cost(&m,&calls),3468);
+    assert_eq!(ordinary_meter(&m),(551,415,5292));
+    assert_eq!(super::check_compiler_entry(exact.as_bytes()),Ok(()));
+}
+
+#[test]
+fn clock_entry_rejects_one_tick_over_with_a_priced_helper() {
+    let over = layout_with_call("0 drop x >x x >x");
+    let m = Meter::parse(&over);
+    assert_eq!(parse_row_cost(&m,&compiler_calls(&m)),3469);
+    assert_eq!(super::check_compiler_entry(over.as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+}
+
+#[test]
+#[should_panic(expected = "checked clock row exceeds FUEL_PER_ROW")]
+fn clock_entry_meter_rejects_one_tick_over_with_a_priced_helper() {
+    ordinary_meter(&Meter::parse(&layout_with_call("0 drop x >x x >x")));
+}
+
+#[test]
+fn clock_entry_prices_work_before_the_layout_loop_once() {
+    let point = "2 >k\n  loop\n    op k views";
+    let add = |work: &str| COMPILER.replacen(point,
+        &format!("2 >k {work}\n  loop\n    op k views"),1);
+    let changed = add("0 drop");
+    assert_ne!(changed,COMPILER);
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()),Ok(()));
+    assert_eq!(ordinary_meter(&Meter::parse(&changed)),(551,415,5155));
+    assert_eq!(super::check_compiler_entry(add("0 >k").as_bytes()).unwrap_err(),
+        "compiler source: unpriced tick row parsing or rendering");
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()),Ok(()));
 }
 
 #[test]
