@@ -1008,6 +1008,14 @@ mod call_regressions {
         }
     }
 
+    fn traced_interpreter(functions: &[Function], fuel: usize) -> Interpreter<'_> {
+        let mut vm = interpreter(functions, fuel);
+        vm.stats.selector = Some(SelectorTrace {
+            parent: functions.len() - 1, cuts: [usize::MAX; 4], steps: Vec::new(),
+        });
+        vm
+    }
+
     use crate::meter::COMPILER;
 
     // Run both writers against the same pair of buffers, in runtime order.
@@ -5589,43 +5597,72 @@ mod call_regressions {
         rows: Vec<u64>,
     }
 
-    // Follow actual dispatch results and frame boundaries without executing any step again.
+    // Follow the observed path. Predict charges and stack heights from the
+    // instruction contracts, including argument entry and the free resume.
     fn checked_selector_frame(
         fs: &[Function], steps: &[SelectorStep], start: usize, id: usize,
         mut frame: ReplayFrame, mut ticks: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
+        use omega64lang_core::control::Local::Set;
+
+        let mut stack_len = frame.base;
         let mut index = start;
         loop {
             let step = steps.get(index).ok_or("truncated selector frame")?;
             if (step.id, step.frame_start, step.frame, step.ticks) != (id, start, frame, ticks) {
                 return Err(format!("disconnected selector step {index}"));
             }
-            let after = step.after.ok_or_else(|| format!("uncompleted selector step {index}"))?;
-            let kind = fs[id].code.get(frame.pc).ok_or("selector pc out of graph")?.kind;
-            index += 1;
-            if let Kind::Call(callee) = kind {
-                let args = fs[callee].args;
-                let child = ReplayFrame {
-                    pc: 0, depth: frame.depth + 1,
-                    base: step.stack_len.checked_sub(args).ok_or("selector call without arguments")?,
-                };
-                index = checked_selector_frame(fs, steps, index, callee, child, ticks + args)?;
-                let returned = steps[index - 1].after.unwrap();
-                if after.next != Some(frame.pc + 1) || after.ticks != returned.ticks {
-                    return Err(format!("disconnected selector resume at step {index}"));
-                }
+            if step.stack_len != stack_len {
+                return Err(format!("wrong selector stack height at step {index}"));
             }
-            if after.end != index || after.ticks < ticks {
+            let after = step.after.ok_or_else(|| format!("uncompleted selector step {index}"))?;
+            let ins = fs[id].code.get(frame.pc).ok_or("selector pc out of graph")?;
+            let step_index = index;
+            index += 1;
+            let (take, give, cost) = match ins.kind {
+                Kind::Call(callee) => (fs[callee].args, 1, fs[callee].args),
+                Kind::Local(Set(_)) | Kind::If(_) => (1, 0, 1),
+                Kind::Local(_) | Kind::Text { .. } => (0, 1, 1),
+                Kind::Op(op) => {
+                    let (_, take, give) = PRIMITIVES[op];
+                    (take, give, 1 + take + give)
+                }
+                Kind::Loop => (0, 0, 1),
+                Kind::Else(_) | Kind::End(_) | Kind::Break(_) | Kind::Return | Kind::Finish => (0, 0, 0),
+            };
+            if stack_len - frame.base != ins.depth || take > ins.depth {
+                return Err(format!("invalid selector stack at step {step_index}"));
+            }
+            stack_len -= take;
+            ticks += cost;
+            if let Kind::Call(callee) = ins.kind {
+                let child = ReplayFrame { pc: 0, depth: frame.depth + 1, base: stack_len };
+                (index, ticks) = checked_selector_frame(fs, steps, index, callee, child, ticks)?;
+            }
+            stack_len += give;
+            if after.end != index {
                 return Err(format!("disconnected selector extent at step {index}"));
             }
-            match (kind, after.next) {
-                (Kind::Finish | Kind::Return, None) if after.ticks == ticks => return Ok(index),
-                (Kind::Finish | Kind::Return, _) | (_, None) => {
-                    return Err(format!("invalid selector return at step {}", index - 1));
-                }
-                (_, Some(pc)) => frame.pc = pc,
+            if after.ticks != ticks {
+                return Err(format!(
+                    "wrong selector charge at step {step_index}: expected {ticks}, got {}", after.ticks,
+                ));
             }
-            ticks = after.ticks;
+            let next = match ins.kind {
+                Kind::Finish | Kind::Return => {
+                    if after.next.is_some() || stack_len != frame.base + 1 {
+                        return Err(format!("invalid selector return at step {step_index}"));
+                    }
+                    return Ok((index, ticks));
+                }
+                Kind::Else(to) | Kind::Break(to) | Kind::End(Some(to)) => to,
+                Kind::If(to) if after.next == Some(to) => to,
+                _ => frame.pc + 1,
+            };
+            if after.next != Some(next) {
+                return Err(format!("wrong selector destination at step {step_index}"));
+            }
+            frame.pc = next;
         }
     }
 
@@ -5635,7 +5672,7 @@ mod call_regressions {
     ) -> Result<Vec<SelectorVisit>> {
         let entry = ReplayFrame { pc: 0, depth: 2, base: 1 };
         let steps = &trace.steps;
-        if checked_selector_frame(fs, steps, 0, trace.parent, entry, entry_ticks)? != steps.len() {
+        if checked_selector_frame(fs, steps, 0, trace.parent, entry, entry_ticks)?.0 != steps.len() {
             return Err("extra steps after selector return".into());
         }
         let [a, b, c, resume] = trace.cuts;
@@ -5790,6 +5827,24 @@ mod call_regressions {
         let helper = trace.steps.drain(tag).collect::<Vec<_>>();
         assert_eq!(visits(&trace).unwrap_err(), format!("disconnected selector step {start}"));
         trace.steps.splice(start..start, helper);
+
+        // Shift one tick from a slot/literal step to the next local step. All
+        // positions, links and total ticks still agree.
+        let first = trace.steps.windows(2).position(|pair| {
+            let [a, b] = pair else { unreachable!() };
+            a.frame_start == b.frame_start
+                && matches!(fs[a.id].code[a.frame.pc].kind, Kind::Local(_))
+                && matches!(fs[b.id].code[b.frame.pc].kind, Kind::Local(_))
+        }).unwrap();
+        let underpaid = trace.steps[first].ticks;
+        let expected = underpaid + 1;
+        trace.steps[first].after.as_mut().unwrap().ticks = underpaid;
+        trace.steps[first + 1].ticks = underpaid;
+        assert_eq!(visits(&trace).unwrap_err(),
+            format!("wrong selector charge at step {first}: expected {expected}, got {underpaid}"));
+        trace.steps[first].after.as_mut().unwrap().ticks = expected;
+        trace.steps[first + 1].ticks = expected;
+
         trace.steps.pop();
         assert_eq!(visits(&trace).unwrap_err(), "truncated selector frame");
     }
@@ -5911,6 +5966,13 @@ mod call_regressions {
                 let failed = fault.trace.steps.last().unwrap();
                 assert_eq!((failed.id, failed.frame.pc, failed.frame.depth),
                            (fault_id, stop_pc, if fault_id == id { 2 } else { 3 }));
+                // At f the clock resumed. Drop and two reads cost 4, and
+                // entering line_end takes two argument ticks.
+                assert_eq!((failed.ticks, failed.stack_len), if fault_id == id {
+                    (f + 4, 3)
+                } else {
+                    (f + 6, 1)
+                });
                 assert!(failed.after.is_none());
                 assert!(rows_from(&fs, &fault).is_err());
                 let expected = if fault_id == id { vec![prefix, fault.nodes] } else { vec![prefix] };
@@ -6938,7 +7000,7 @@ mod call_regressions {
             // From parse PC 17 through scanning one byte and entering fields_of.
             let entry = 14 + 30 + close;
             for extra in 0..=2 {
-                let mut vm = interpreter(&fs, entry + extra);
+                let mut vm = traced_interpreter(&fs, entry + extra);
                 vm.bytes = COMPILER.as_bytes();
                 let mut slots = [Word::default(); 64];
                 slots[0] = vm.allocate(text.as_bytes()).unwrap();
@@ -6947,9 +7009,20 @@ mod call_regressions {
                 let mut stack = vec![caller];
                 let frame = ReplayFrame { pc: 17, depth: 2, base: 1 };
                 let err = vm.function(parse, &mut slots, frame, &mut stack).unwrap_err();
-                let pos = fs[fields].code[usize::from(extra == 2)].pos;
+                let pc = usize::from(extra == 2);
+                let pos = fs[fields].code[pc].pos;
                 assert_eq!(err, format!("fn {fields}, source byte {pos}: tick limit exceeded"));
                 assert_eq!((vm.stats.ticks, vm.fuel), (entry + extra, 0));
+                let steps = &vm.stats.selector.as_ref().unwrap().steps;
+                let failed = steps.last().unwrap();
+                assert_eq!((failed.id, failed.frame, failed.ticks, failed.stack_len),
+                    (fields, ReplayFrame { pc, depth: 3, base: 1 }, entry + 2 * pc, 1 + pc));
+                assert!(failed.after.is_none());
+                if pc == 1 {
+                    let buf = &steps[steps.len() - 2];
+                    let after = buf.after.unwrap();
+                    assert_eq!((buf.ticks, after.ticks, after.next), (entry, entry + 2, Some(1)));
+                }
                 assert_eq!(slots[5].value, 3);
                 let mut expected = vec![vec![], text.bytes().map(u64::from).collect()];
                 if extra > 0 { expected.push(vec![]); }
@@ -10506,12 +10579,13 @@ mod call_regressions {
         let words = [literal(99), Word { value: 41, origin: Some((1, 7)) },
             Word { value: 41, origin: Some((1, 8)) }];
         for fuel in 0..=1 {
-            let mut vm = interpreter(&functions, fuel);
+            let mut vm = traced_interpreter(&functions, fuel);
             let mut stack = words.to_vec();
             let fail = vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason);
             assert_eq!(fail.unwrap_err(), "tick limit exceeded while entering function");
             assert_eq!((vm.fuel, vm.stats.ticks), (0, fuel));
             assert_eq!(stack, words[..3-fuel]);
+            assert!(vm.stats.selector.as_ref().unwrap().steps.is_empty());
         }
         let mut vm = interpreter(&functions, 3);
         let mut stack = words.to_vec();
@@ -10590,12 +10664,22 @@ mod call_regressions {
     fn nested_numeric_fuel_failure_keeps_the_paid_operand_pop() {
         let src = b"fn leaf | : 66 1 0 div plus ; fn middle | : 77 leaf plus ; fn main | : 55 middle plus ;";
         let functions = source::parse(src).unwrap();
-        let mut vm = interpreter(&functions, 7);
+        let mut vm = traced_interpreter(&functions, 7);
         let mut stack = Vec::new();
         let failure = vm.function(2, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
         assert_eq!(failure, "fn 0, source byte 19: tick limit exceeded");
-        assert_eq!(vm.fuel, 0);
+        assert_eq!((vm.stats.ticks, vm.fuel), (7, 0));
         assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [55, 77, 66, 1]);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        // Five paid literal steps and two free entries precede div. Only the
+        // primitive dispatch and the first argument pop can be paid at div.
+        assert_eq!(steps.len(), 8);
+        assert_eq!(steps.iter().filter(|step| step.after.is_some()).count(), 5);
+        let failed = &steps[7];
+        assert_eq!((failed.id, failed.frame, failed.ticks, failed.stack_len),
+            (0, ReplayFrame { pc: 3, depth: 3, base: 2 }, 5, 5));
+        assert!(failed.after.is_none());
+        assert!(steps[1].after.is_none() && steps[3].after.is_none());
     }
 
     #[test]
@@ -10659,12 +10743,70 @@ mod call_regressions {
     }
 
     #[test]
+    fn root_literal_commits_only_with_fuel_and_valid_initial_depth() {
+        let src = b"fn main | : 7 ;";
+        let functions = source::parse(src).unwrap();
+        omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
+
+        for (depth, budget, expected, attempts, paid, words, peak_calls) in [
+            (1, 0, Err("fn 0, source byte 12: tick limit exceeded"), 1, 0, &[][..], 1),
+            (1, 1, Ok(()), 2, 1, &[literal(7)][..], 1),
+            (129, 1, Err("call depth exceeds 128"), 0, 0, &[][..], 0),
+        ] {
+            let mut vm = traced_interpreter(&functions, budget);
+            let frame = ReplayFrame { depth, ..ROOT_FRAME };
+            let mut stack = Vec::new();
+            let status = vm.function(0, &mut [Word::default(); 64], frame, &mut stack);
+            assert_eq!(status.as_ref().map(|()| ()).map_err(String::as_str), expected);
+            assert_eq!(stack, words);
+            assert_eq!((vm.stats.instructions, vm.stats.ticks, vm.fuel, vm.stats.peak_calls),
+                (attempts, paid, budget - paid, peak_calls));
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            assert_eq!(steps.len() as u64, attempts);
+            if let Some(first) = steps.first() {
+                assert_eq!((first.id, first.frame, first.ticks, first.stack_len), (0, frame, 0, 0));
+                if budget == 0 {
+                    assert!(first.after.is_none());
+                } else {
+                    assert_eq!(first.after.unwrap().next, Some(1));
+                    assert_eq!(checked_selector_frame(&functions, steps, 0, 0, frame, 0), Ok((2, 1)));
+                }
+            }
+        }
+
+        // The public entry uses three startup ticks and requires a zero word.
+        assert_eq!(replay(&functions, src, 3).err().unwrap(), "fn 0, source byte 12: tick limit exceeded");
+        assert_eq!(replay(&functions, src, 4).err().unwrap(), "main returned 7, expected 0");
+    }
+
+    #[test]
+    fn explicit_row_and_host_mode_have_exact_committed_charges() {
+        let src = b"fn main | : 22 2 3 0 valid drop 22 2 3 0 eval mode drop ;";
+        let functions = source::parse(src).unwrap();
+        omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
+        // Two groups of four words and a four-argument op, then three
+        // ordinary host operations (drop, mode, drop).
+        let budget = 2 * (4 + (1 + 4 + 1)) + 3 * 2;
+        let mut vm = traced_interpreter(&functions, budget);
+        let mut stack = Vec::new();
+        vm.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap();
+        // Both valid and eval record an in-domain row. Eval returns the
+        // second row's word with its origin.
+        assert_eq!(stack, [Word { value: 5, origin: Some((0, 1)) }]);
+        assert_eq!((vm.stats.ticks, vm.fuel), (budget, 0));
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(steps.len(), 14);
+        assert_eq!(checked_selector_frame(&functions, steps, 0, 0, ROOT_FRAME, 0), Ok((14, 26)));
+        assert_eq!(vm.trace.finish().unwrap().rows, 2);
+    }
+
+    #[test]
     fn nested_calls_count_success_edges_beyond_the_single_frame_bound() {
         let src = b"fn leaf | : 7 ;\nfn w0 | : leaf ;\nfn w1 | : w0 ;\nfn main | : w1 ;";
         let functions = source::parse(src).unwrap();
         let fuel = 1usize;
         let frame_len = functions.last().unwrap().code.len();
-        let mut vm = interpreter(&functions, fuel);
+        let mut vm = traced_interpreter(&functions, fuel);
         let mut stack = Vec::new();
         vm.function(functions.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack)
             .unwrap();
@@ -10678,6 +10820,24 @@ mod call_regressions {
         assert!(successful_edges > single_frame_bound);
         assert_eq!((vm.stats.ticks, vm.fuel, vm.stats.peak_calls), (1, 0, 4));
         assert_eq!(stack, [literal(7)]);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(checked_selector_frame(&functions, steps, 0, 3, ROOT_FRAME, 0), Ok((8, 1)));
+
+        let mut empty = traced_interpreter(&functions, 0);
+        let mut stack = Vec::new();
+        let err = empty.function(3, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+        assert_eq!(err, "fn 0, source byte 12: tick limit exceeded");
+        assert_eq!((empty.stats.instructions, empty.stats.ticks, empty.fuel, empty.stats.peak_calls),
+            (4, 0, 0, 4));
+        assert!(stack.is_empty());
+        let steps = &empty.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(steps.len(), 4);
+        for (i, step) in steps.iter().enumerate() {
+            assert_eq!((step.id, step.frame_start, step.frame, step.ticks, step.stack_len),
+                (3 - i, i, ReplayFrame { depth: i + 1, ..ROOT_FRAME }, 0, 0));
+            // Child entry committed even though the suspended Call never resumed.
+            assert!(step.after.is_none());
+        }
     }
 
     #[test]
@@ -10711,5 +10871,22 @@ mod call_regressions {
         assert_eq!((short.stats.instructions, short.stats.ticks, short.fuel), (29, 40, 0));
         assert_eq!(short.stats.loop_visits.get(&functions[0].code[loop_pc].pos), Some(&3));
         assert_ne!(short_stack.iter().map(|word| word.value).collect::<Vec<_>>(), [2]);
+
+        // 2 for initialization; 1+1+1+4+1+1+1+4+1 for the first turn.
+        let mut back = traced_interpreter(&functions, 2 + (1 + 1 + 1 + 4 + 1 + 1 + 1 + 4 + 1));
+        let mut slots = [Word::default(); 64];
+        let mut stack = Vec::new();
+        let failure = back.function(0, &mut slots, ROOT_FRAME, &mut stack).unwrap_err();
+        assert_eq!(failure, "fn 0, source byte 19: tick limit exceeded");
+        assert_eq!((back.stats.instructions, back.stats.ticks, back.fuel), (13, 17, 0));
+        assert_eq!(slots[0].value, 1);
+        assert!(stack.is_empty());
+        let steps = &back.stats.selector.as_ref().unwrap().steps;
+        let (end, head) = (&steps[11], &steps[12]);
+        assert_eq!(functions[0].code[end.frame.pc].kind, Kind::End(Some(loop_pc)));
+        let after = end.after.unwrap();
+        assert_eq!((end.ticks, after.ticks, after.next, after.end), (17, 17, Some(loop_pc), 12));
+        assert_eq!((head.frame.pc, head.ticks, head.stack_len), (loop_pc, 17, 0));
+        assert!(head.after.is_none());
     }
 }

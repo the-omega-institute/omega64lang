@@ -1038,6 +1038,37 @@ pub open spec fn data_effect(kind: Kind, ops: Seq<(&str, usize, usize)>, base: u
     }
 }
 
+/// Stack shape after a successful primitive, retaining the entire unconsumed prefix.
+pub open spec fn result_stack(kind: Kind, stack: Seq<ReplayWord>, after: Seq<ReplayWord>) -> bool {
+    match kind {
+        Kind::Op(i) => {
+            let n = stack.len() - PRIMITIVES@[i as int].1;
+            after == if PRIMITIVES@[i as int].2 == 1 { stack.take(n).push(after.last()) }
+                else { stack.take(n) }
+        },
+        _ => true,
+    }
+}
+
+proof fn result_stack_from_output(kind: Kind, stack: Seq<ReplayWord>, after: Seq<ReplayWord>,
+    output: Option<ReplayWord>)
+    requires {
+        let cost = data_cost(kind, PRIMITIVES@);
+        let (take, give, _) = cost.unwrap();
+        let prefix = stack.take(stack.len() - take);
+        &&& cost.is_some()
+        &&& give == if output.is_some() { 1nat } else { 0nat }
+        &&& after == match output { Some(word) => prefix.push(word), None => prefix }
+    },
+    ensures result_stack(kind, stack, after),
+{
+    if let Some(word) = output {
+        let prefix = stack.take(stack.len() - data_cost(kind, PRIMITIVES@).unwrap().0);
+        assert(after == prefix.push(word));
+        assert(after.last() == word);
+    }
+}
+
 /// Resource and handle checks before calling the host. No output credit
 /// is needed yet, since a host error precedes the write.
 pub open spec fn can_invoke(kind: Kind, ops: Seq<(&str, usize, usize)>, buffers: usize,
@@ -1481,6 +1512,7 @@ pub open spec fn raw_instruction(kind: Kind, old_seg: &ReplaySegment, next: &Rep
             old(stack)@, final(stack)@, *old(fuel), *final(fuel), result.unwrap()),
         result.is_some() && result.unwrap().0.is_ok() ==> data_effect(kind, PRIMITIVES@, base,
             old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+        result.is_some() && result.unwrap().0.is_ok() ==> result_stack(kind, old(stack)@, final(stack)@),
 ))]
 pub fn raw_step(kind: Kind, seg: &mut ReplaySegment,
     stack: &mut Vec<ReplayWord>, base: usize, fuel: &mut usize,
@@ -1512,6 +1544,10 @@ pub fn raw_step(kind: Kind, seg: &mut ReplaySegment,
     proof! {
         assert(can_invoke(kind, PRIMITIVES@, 0, base, before, initial));
         assert(raw_completion(kind, &prior, seg, before, stack@, initial, *fuel, r, out));
+        if out.0.is_ok() {
+            let output = match r { Ok((word, _)) => Some(word), Err(_) => None };
+            result_stack_from_output(kind, before, stack@, output);
+        }
     }
     Some(out)
 }
@@ -1580,6 +1616,7 @@ pub open spec fn numeric_instruction(i: usize, prev: &ReplaySegment, next: &Repl
             && *final(fuel) == *old(fuel),
         result.is_some() && result.unwrap().0.is_ok() ==> data_effect(kind, PRIMITIVES@, base,
             old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+        result.is_some() && result.unwrap().0.is_ok() ==> result_stack(kind, old(stack)@, final(stack)@),
         forall |w: ReplayWord| #[trigger] expansion::sourced(old(seg), w) ==> expansion::sourced(final(seg), w),
         match kind {
             Kind::Op(i) if i <= 11 => {
@@ -1631,6 +1668,10 @@ pub fn numeric_step(kind: Kind, seg: &mut ReplaySegment,
     proof! {
         assert(can_invoke(kind, PRIMITIVES@, 0, base, before, initial));
         assert(numeric_completion(i, &prior, seg, before, stack@, initial, *fuel, r, out));
+        if out.0.is_ok() {
+            let output = match r { Ok((_, Some((word, _)))) => Some(word), _ => None };
+            result_stack_from_output(kind, before, stack@, output);
+        }
     }
     Some(out)
 }
@@ -1689,6 +1730,7 @@ pub fn numeric_step(kind: Kind, seg: &mut ReplaySegment,
         out.is_err() ==> final(slots)@ == old(slots)@,
         out.is_ok() ==> data_effect(kind, ops@, base,
             old(stack)@, *old(fuel), final(stack)@, *final(fuel)),
+        out.is_ok() && ops@ == PRIMITIVES@ ==> result_stack(kind, old(stack)@, final(stack)@),
         out.is_ok() ==> match kind {
             Kind::Local(op) => final(stack)@ == crate::control::local_stack(op, old(stack)@, old(slots)@)
                 && final(slots)@ == crate::control::local_slots(op, old(stack)@, old(slots)@),
@@ -1771,6 +1813,9 @@ pub fn data_step<E, F: FnOnce([ReplayWord; 4], usize) -> Result<Option<ReplayWor
         assert(cost.0 == take && cost.1 == give);
         assert(exists |a: [ReplayWord; 4], result: Option<ReplayWord>| #[trigger]
             delivered(host, before, stack@, cost.0, cost.1, a, result));
+        if ops@ == PRIMITIVES@ {
+            result_stack_from_output(kind, before, stack@, output);
+        }
     }
     Ok(())
 }

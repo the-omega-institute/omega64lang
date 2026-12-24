@@ -4697,16 +4697,7 @@ impl RowTrace {
         first: ReplayHeap, bytes: Seq<u8>, after: &ReplayHeap, stack: Seq<ReplayWord>,
         left: usize, failure: Option<crate::procedure::DataFault<crate::procedure::BufferFault>>)
         requires self.observed(fs, w, t, first, bytes), after.valid(),
-            ({
-                let end = self.points.last();
-                let a = end.active;
-                match failure {
-                    None => *after == end.heaps.last(),
-                    Some(e) => buffer_kind(a.kind(fs)) && buffer_transition(a.kind(fs), bytes,
-                        &end.heaps.last(), after, a.vm.frame.base, a.vm.stack, stack,
-                        a.vm.fuel, left, Err(e)),
-                }
-            }),
+            self.points.last().stop_heap(fs, bytes, after, stack, left, failure),
         ensures retains(&first, after, t, first.words().len()),
             self.ready.len() <= self.edge_limit(fs),
     {
@@ -4723,6 +4714,248 @@ impl RowTrace {
             }
         }
     }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl RowFrame {
+    // Count argument transfer on entry. A child return and the restored
+    // caller's dispatch run on the same stack and do not pay it again.
+    pub open spec fn vm_ticks(self, fs: Seq<Function>) -> nat {
+        let k = self.kind(fs);
+        match k {
+            Kind::Call(id) => fs[id as int].args as nat,
+            Kind::Loop | Kind::If(_) => 1,
+            _ => match crate::procedure::data_cost(k, PRIMITIVES@) {
+                Some(cost) => cost.2,
+                None => 0,
+            },
+        }
+    }
+}
+
+impl RowPoint {
+    // Dispatch of a data instruction advances only the PC. Control
+    // instructions instead dispatch directly on the input state.
+    pub open spec fn dispatch_input(self, fs: Seq<Function>, next: RowPoint) -> ReplayState {
+        let a = self.active;
+        match a.kind(fs) {
+            Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) =>
+                ReplayState { frame: a.vm.frame, ..next.active.vm },
+            _ => a.vm,
+        }
+    }
+
+    // Common successful postconditions of buffer_step, numeric_step,
+    // raw_step and data_step. Buffer operations also record a heap version.
+    pub open spec fn data_done(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint,
+        ready: ReplayState) -> bool {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        let pre = a.vm.stack;
+        let post = ready.stack;
+        &&& ready.frame == a.vm.frame
+        &&& crate::procedure::data_effect(k, PRIMITIVES@, a.vm.frame.base,
+            pre, a.vm.fuel, post, ready.fuel)
+        &&& if buffer_kind(k) {
+            let h = next.heaps.last();
+            &&& next.heaps == self.heaps.push(h) && h.valid()
+            &&& b.slots == a.slots
+            &&& buffer_transition(k, bytes, &self.heaps.last(), &h, a.vm.frame.base,
+                pre, post, a.vm.fuel, ready.fuel, Ok(()))
+        } else {
+            &&& next.heaps == self.heaps
+            &&& crate::procedure::result_stack(k, pre, post)
+            &&& match k {
+                Kind::Local(op) => post == crate::control::local_stack(op, pre, a.slots)
+                    && b.slots == crate::control::local_slots(op, pre, a.slots),
+                _ => b.slots == a.slots,
+            }
+        }
+    }
+
+    // The recursive host supplies adjacent snapshots, including its saved
+    // frames. No history, PCs or price table are added to the executable.
+    pub open spec fn vm_step(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint) -> bool {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        match k {
+            Kind::Call(_) => self.call(fs, next),
+            Kind::Return | Kind::Finish => self.resume(fs, next),
+            _ => {
+                &&& self.callers == next.callers && a.id == b.id
+                &&& match k {
+                    Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } =>
+                        exists |r: ReplayState| #[trigger] self.data_done(fs, bytes, next, r)
+                            && step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved)),
+                    _ => next.heaps == self.heaps && b.slots == a.slots
+                        && step_result::<()>(fs, a.id as int, a.vm, b.vm, Ok(ReplayProgress::Moved)),
+                }
+            },
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn vm_edge(self, fs: Seq<Function>, bytes: Seq<u8>, next: RowPoint, start: RowFrame)
+        requires valid_program(fs, PRIMITIVES@),
+            forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX,
+            self.active.linked(fs, self.callers, start), self.vm_step(fs, bytes, next),
+        ensures self.call(fs, next) || self.resume(fs, next)
+                || self.moved(fs, bytes, next, self.dispatch_input(fs, next)),
+            next.active.vm.fuel + self.active.vm_ticks(fs) == self.active.vm.fuel,
+    {
+        let a = self.active;
+        let b = next.active;
+        let k = a.kind(fs);
+        let ready = self.dispatch_input(fs, next);
+        match k {
+            Kind::Call(id) => { assert(id == b.id); },
+            Kind::Return | Kind::Finish => {
+                let p = self.callers.last();
+                assert(p.kind(fs) == Kind::Call(a.id));
+                assert(b.vm.fuel == a.vm.fuel);
+            },
+            _ => {
+                match k {
+                    Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } => {
+                        let r = choose |r: ReplayState| #[trigger] self.data_done(fs, bytes, next, r)
+                            && step_result::<()>(fs, a.id as int, r, b.vm, Ok(ReplayProgress::Moved));
+                        crate::procedure::data_transition::<()>(fs, PRIMITIVES@, a.id as int,
+                            a.vm, r, b.vm, Ok(ReplayProgress::Moved));
+                        assert(r == ready);
+                    },
+                    Kind::If(_) | Kind::Loop => {
+                        dispatch_step::<()>(fs, PRIMITIVES@, a.id as int, a.vm, a.vm, b.vm,
+                            Ok(ReplayProgress::Moved));
+                    },
+                    _ => {},
+                }
+                assert(crate::procedure::prepared(fs, PRIMITIVES@, a.id as int, a.vm, ready));
+                assert(self.moved(fs, bytes, next, ready));
+            },
+        }
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Input to the projection is the host's sequence of instruction boundaries.
+/// The final attempted operation, and the root's return, are not edges.
+pub open spec fn vm_prefix(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>) -> bool {
+    let a = v[0].active;
+    &&& valid_program(fs, PRIMITIVES@)
+    &&& forall |i:int| 0 <= i < fs.len() ==> #[trigger] fs[i].code@.len() <= usize::MAX
+    &&& v.len() > 0 && v[0].callers.len() == 0 && a.id < fs.len()
+    &&& a.vm.frame.pc == 0 && a.vm.frame.base == a.vm.stack.len()
+    &&& 1 <= a.vm.frame.depth <= 128
+    &&& forall |i:int| 0 <= i < v.len()-1 ==> #[trigger] v[i].vm_step(fs, bytes, v[i+1])
+}
+
+pub open spec fn vm_spent(fs: Seq<Function>, v: Seq<RowPoint>, n: nat) -> nat
+    recommends n < v.len(),
+    decreases n,
+{
+    if n == 0 { 0 }
+    else { vm_spent(fs, v, (n-1) as nat) + v[n-1].active.vm_ticks(fs) }
+}
+
+pub open spec fn vm_trace(fs: Seq<Function>, v: Seq<RowPoint>, n: nat) -> RowTrace
+    recommends n < v.len(),
+{
+    RowTrace {
+        points: v.take(n as int + 1),
+        ready: Seq::new(n, |i:int| v[i].dispatch_input(fs, v[i+1])),
+    }
+}
+
+#[verifier::spinoff_prover]
+pub proof fn vm_project(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>, n: nat)
+    requires vm_prefix(fs, bytes, v), n < v.len(),
+    ensures ({
+        let r = vm_trace(fs, v, n);
+        let b = v[n as int].active.vm;
+        &&& r.from_entry(fs, bytes)
+        &&& n <= r.edge_limit(fs)
+        &&& b.frame.depth == v[0].active.vm.frame.depth + v[n as int].callers.len()
+        &&& b.frame.depth <= 128 && b.frame.base <= b.stack.len() <= b.frame.base + 128
+        &&& b.fuel + vm_spent(fs, v, n) == v[0].active.vm.fuel
+    }),
+    decreases n,
+{
+    let r = vm_trace(fs, v, n);
+    if n > 0 {
+        let i = n-1;
+        let p = vm_trace(fs, v, i as nat);
+        vm_project(fs, bytes, v, i as nat);
+        p.nested_progress(fs, bytes, i as nat);
+        assert(v[i].vm_step(fs, bytes, v[n as int]));
+        v[i].vm_edge(fs, bytes, v[n as int], v[0].active);
+        assert forall |j:int| 0 <= j < n implies #[trigger] r.edge(fs, bytes, j) by {
+            if j < i {
+                assert(p.edge(fs, bytes, j));
+                assert(p.ready[j] == r.ready[j]);
+                assert(p.points[j] == r.points[j] && p.points[j+1] == r.points[j+1]);
+            } else {
+                assert(r.ready[j] == v[i].dispatch_input(fs, v[n as int]));
+            }
+        }
+    }
+    assert(r.from_entry(fs, bytes));
+    r.bounded_execution(fs, bytes, n);
+}
+
+impl RowPoint {
+    /// A failed buffer instruction can modify the heap before failing to
+    /// push its result. Every other stop preserves the last committed heap.
+    pub open spec fn stop_heap(self, fs: Seq<Function>, bytes: Seq<u8>,
+        after: &ReplayHeap, stack: Seq<ReplayWord>, left: usize,
+        failure: Option<crate::procedure::DataFault<crate::procedure::BufferFault>>) -> bool {
+        let a = self.active;
+        match failure {
+            None => *after == self.heaps.last(),
+            Some(e) => buffer_kind(a.kind(fs)) && buffer_transition(a.kind(fs), bytes,
+                &self.heaps.last(), after, a.vm.frame.base, a.vm.stack, stack,
+                a.vm.fuel, left, Err(e)),
+        }
+    }
+}
+
+/// Compose the VM postconditions with the parse_row entry and stop.
+/// The charge ends *before* the last attempt: a rejected operation can
+/// have spent fuel even though there is no successor instruction.
+pub proof fn vm_stopped(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    w: Writers, t: u64, first: ReplayHeap, after: &ReplayHeap, stack: Seq<ReplayWord>,
+    left: usize, failure: Option<crate::procedure::DataFault<crate::procedure::BufferFault>>)
+    requires vm_prefix(fs, bytes, v),
+        w.message < w.layout < w.row < fs.len(),
+        w.checked(fs, w.row, fs[w.row as int].code@.len() as int),
+        first.valid(), t > 0, v[0].heaps == seq![first],
+        ({
+            let a = v[0].active;
+            &&& a.id == w.row && a.slots.len() == fs[w.row as int].slots
+            &&& a.slots[0].value == t && a.slots[1].value < t
+            &&& forall |i:int| 5 <= i < a.slots.len() ==> #[trigger] a.slots[i].value == 0
+        }),
+        after.valid(), v.last().stop_heap(fs, bytes, after, stack, left, failure),
+    ensures retains(&first, after, t, first.words().len()),
+        ({
+            let n = (v.len()-1) as nat;
+            let trace = vm_trace(fs, v, n);
+            &&& trace.observed(fs, w, t, first, bytes)
+            &&& n <= trace.edge_limit(fs)
+            &&& v.last().active.vm.fuel + vm_spent(fs, v, n) == v[0].active.vm.fuel
+        }),
+{
+    let n = (v.len()-1) as nat;
+    vm_project(fs, bytes, v, n);
+    let trace = vm_trace(fs, v, n);
+    assert(ext_equal(trace.points, v));
+    assert(trace.observed(fs, w, t, first, bytes));
+    trace.stopped(fs, w, t, first, bytes, after, stack, left, failure);
 }
 }
 
