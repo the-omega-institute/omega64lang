@@ -35693,6 +35693,51 @@ impl RowTrace {
 }
 
 impl RenderLoop {
+    // Grammar and row semantics concern the saved bytes. A goal file
+    // and reference prefix are needed only for the receiver's verdict.
+    #[verifier::opaque]
+    pub open spec fn ordinary_program(source:Seq<u8>,rust:Seq<u8>,head:Seq<u8>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>) -> bool {
+        let rows = crate::business_render::canonical_statements(nodes);
+        let entry = rust.skip(head.len() as int);
+        &&& crate::business_render::exact_entry(entry,nodes,crate::business_verdict::names())
+        &&& crate::business_graph::rendered(nodes,rows)
+        &&& crate::business_verdict::executions(entry,rows,obs)
+        &&& forall |i:int| 0 <= i < nodes.len() ==>
+            #[trigger] crate::business_graph::front_operands(obs[i],nodes[i].refs)
+        &&& forall |expected:Seq<u8>,reference:Seq<u8>|
+            #[trigger] crate::business_input::matches_target(expected,nodes,obs)
+            && #[trigger] crate::business_render::sole_entry(reference,head.len() as int)
+            && head == reference.take(head.len() as int) ==> {
+                &&& crate::business_verdict::admissible(source,expected,rust,reference)
+                &&& crate::business_verdict::translation(source,expected,rust,reference,head,nodes,obs)
+                &&& crate::business_verdict::verified(source,expected,rust,reference,head)
+            }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_saved_program(source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,head:Seq<u8>,rust:Seq<u8>)
+        requires crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            rust == head + crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names()),
+        ensures Self::ordinary_program(source,rust,head,nodes,obs),
+    {
+        reveal(RenderLoop::ordinary_program);
+        crate::business_input::bound_graph(source,cells,nodes,obs,views);
+        crate::business_verdict::saved_entry(rust,head,nodes,obs);
+        assert forall |expected:Seq<u8>,reference:Seq<u8>|
+            #[trigger] crate::business_input::matches_target(expected,nodes,obs)
+            && #[trigger] crate::business_render::sole_entry(reference,head.len() as int)
+            && head == reference.take(head.len() as int) implies {
+                &&& crate::business_verdict::admissible(source,expected,rust,reference)
+                &&& crate::business_verdict::translation(source,expected,rust,reference,head,nodes,obs)
+                &&& crate::business_verdict::verified(source,expected,rust,reference,head)
+            } by {
+            crate::business_verdict::saved_verdict(source,expected,rust,reference,head,nodes,obs,views);
+        }
+    }
+
     /// Follow the preloaded ordinary path to the save instruction. The
     /// VM prefix supplies both calls and the first rows allocation.
     /// The rows are reconstructed from VM slices and numeric receipts.
@@ -35753,6 +35798,7 @@ impl RenderLoop {
                 &&& v[j+1].active.vm.fuel+cost+3 == v[0].active.vm.fuel
                 &&& v[j+1].files.nodes == a.files.nodes
                 &&& forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust)
+                &&& Self::ordinary_program(source,rust,runtime,nodes,obs)
             }
         }),
     {
@@ -35778,6 +35824,7 @@ impl RenderLoop {
             crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
         assert(v[i].active.vm.stack.len() == 0);
         RowTrace::ordinary_save_from_writer(fs,bytes,v,i,rust);
+        Self::ordinary_saved_program(source,cells,nodes,obs,views,runtime,rust);
     }
 }
 

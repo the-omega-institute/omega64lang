@@ -488,7 +488,7 @@ pub open spec fn exact_entry(bytes: Seq<u8>, nodes: Seq<RawNode>, names: Seq<Seq
         ==> other == canonical_statements(nodes)
 }
 
-proof fn unique_entry(bytes: Seq<u8>, nodes: Seq<RawNode>, names: Seq<Seq<u8>>)
+pub(crate) proof fn unique_entry(bytes: Seq<u8>, nodes: Seq<RawNode>, names: Seq<Seq<u8>>)
     requires decodes(bytes, canonical_statements(nodes), names),
     ensures exact_entry(bytes, nodes, names),
 {

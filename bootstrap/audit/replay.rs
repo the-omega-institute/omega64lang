@@ -8866,6 +8866,7 @@ mod call_regressions {
     }
 
     const PAIR_SOURCE: &[u8] = b"plus 1 0 0\ntimes $0 2 0\n";
+    const PAIR_GOALS: &[u8] = b"plus 1 0 0 1\ntimes 1 2 0 2\n";
 
     #[test]
     fn render_vm_keeps_the_parsed_table_and_checks_only_genesis_length() {
@@ -9385,8 +9386,12 @@ mod call_regressions {
 
     #[test]
     fn ordinary_main_saves_rust_before_publish_returns() {
+        use crate::business::check_business;
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
         let expected = format!("{prefix}fn main(){{\n{PAIR_BODY}}}\n");
+        let trusted = format!("{prefix}fn main(){{\n}}\n");
+        let at = expected.rfind(",v0,").unwrap()+1;
+        let line = 1 + expected[..at].bytes().filter(|&b| b == b'\n').count();
         let (rows, returned, resume) = ordinary_parse_return();
         let writes = returned - 197 - 1; // exclude the final Get
         let entry = 189 + writes + ROW_TICKS*(rows.len()/11) + 112 + MACHINE_TICKS;
@@ -9445,7 +9450,17 @@ mod call_regressions {
             if pc == 10 { assert!(vm.files.rust.is_none() && vm.files.nodes.is_none()); }
             else {
                 assert!(vm.files.nodes.is_none());
-                assert_eq!(vm.files.rust.as_deref().unwrap(), expected.as_bytes());
+                let saved = vm.files.rust.as_deref().unwrap();
+                assert_eq!(saved, expected.as_bytes());
+                // Keep the actual file fixed. The first result and the literal are both one.
+                let check = |source: &[u8], goals: &[u8]| check_business(source, goals, saved, trusted.as_bytes());
+                assert_eq!(check(PAIR_SOURCE, PAIR_GOALS).unwrap(), prefix.as_bytes());
+                let wiring = check(b"plus 1 0 0\ntimes 1 2 0\n", PAIR_GOALS).unwrap_err();
+                assert_eq!(wiring, format!("business Rust row 1: line {line}, byte {at}: expected 0x31, got 0x76"));
+                let goal = check(PAIR_SOURCE, b"plus 1 0 0 1\ntimes 1 2 0 3\n").unwrap_err();
+                assert_eq!(goal, "business goal row 1: K5 Rule(1)");
+                assert_eq!(check(PAIR_SOURCE, PAIR_GOALS).unwrap(), prefix.as_bytes());
+                eprintln!("PC={pc} saved={} buffer={} restored after {wiring} and {goal}", saved.len(), content.len());
             }
             eprintln!("W={writes}, PC={pc}, extra={extra}, ticks={}, left={left}, stack={stack:?}, name={}, data={}, rust_saved={}, {err}",
                 vm.stats.ticks, String::from_utf8(label).unwrap(), content.len(), vm.files.rust.is_some());
@@ -9459,7 +9474,7 @@ mod call_regressions {
     fn render_publish_saves_the_complete_program_and_exposes_bad_tail_bytes() {
         use crate::business::check_business;
         let src = PAIR_SOURCE;
-        let goals = b"plus 1 0 0 1\ntimes 1 2 0 2\n";
+        let goals = PAIR_GOALS;
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
         let trusted = format!("{prefix}fn main(){{\n}}\n");
         let body = PAIR_BODY;
