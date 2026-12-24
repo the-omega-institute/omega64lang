@@ -1018,6 +1018,131 @@ fn condition_records_the_exact_popped_word_before_committing_the_edge() {
     }
 }
 
+const CHILD_CONDITION: &[u8] = b"fn leaf | : 0 0 plus ; fn main | : leaf if 9 return end 0 ;";
+
+#[test]
+fn call_boundary_keeps_the_child_return_origin_for_the_parent_condition() {
+    use omega64lang_core::control::{ReplayFrame, ReplayProgress, ReplayWord};
+    use omega64lang_core::front_guard::{advance_control, advance_operation, enter_call};
+    use omega64lang_core::procedure::{begin_replay, fetch_instruction, Kind, REPLAY_MODE};
+    use omega64lang_core::scalar_closure::Seal;
+
+    let bytes = CHILD_CONDITION;
+    let functions = source::parse(bytes).unwrap();
+    let mut root = begin_replay(&functions, bytes, 11).unwrap();
+    let parent_code = &functions[root.id].code;
+    let child_code = &functions[0].code;
+    let (call, _) = fetch_instruction(parent_code, root.frame, root.stack.len()).unwrap();
+    assert_eq!(call.kind, Kind::Call(0));
+    let mut child_slots = [literal(0); 64];
+    let mut child = enter_call(
+        &functions, root.id, 0, root.frame, &mut root.stack, &mut child_slots, &mut root.fuel,
+    ).unwrap().unwrap();
+    assert_eq!((child, root.fuel), (ReplayFrame { pc: 0, base: 0, depth: 2 }, 8));
+
+    for _ in 0..3 {
+        let (data, _) = fetch_instruction(child_code, child, root.stack.len()).unwrap();
+        let (_, step) = advance_operation(
+            data.kind, REPLAY_MODE, bytes, &mut root.heap, &mut root.segment, &mut root.files,
+            &mut root.stack, &mut child_slots[..functions[0].slots], &mut child, child_code.len(),
+            &mut root.fuel,
+        );
+        assert!(matches!(step, Some((Ok(ReplayProgress::Moved), None))));
+    }
+    let (finish, _) = fetch_instruction(child_code, child, root.stack.len()).unwrap();
+    let result = advance_control(
+        &mut root.stack, &mut child, child_code.len(), &mut root.fuel, finish.kind,
+        &mut root.segment,
+    );
+    assert!(matches!(result, (Ok(ReplayProgress::Returned), None)));
+    let returned = ReplayWord { value: 0, origin: Some((0, 0)) };
+    assert_eq!(root.stack, [returned]);
+    assert_eq!((child, root.fuel), (ReplayFrame { pc: 3, base: 0, depth: 2 }, 2));
+
+    let result = advance_control(
+        &mut root.stack, &mut root.frame, parent_code.len(), &mut root.fuel, call.kind,
+        &mut root.segment,
+    );
+    assert!(matches!(result, (Ok(ReplayProgress::Moved), None)));
+    assert_eq!((root.frame, root.fuel), (ReplayFrame { pc: 1, base: 0, depth: 1 }, 2));
+    let resumed_word = root.stack[0];
+
+    let (condition, _) = fetch_instruction(parent_code, root.frame, root.stack.len()).unwrap();
+    let (progress, receipt) = advance_control(
+        &mut root.stack, &mut root.frame, parent_code.len(), &mut root.fuel, condition.kind,
+        &mut root.segment,
+    );
+    assert!(matches!(progress, Ok(ReplayProgress::Moved)));
+    assert_eq!((root.frame, root.fuel), (ReplayFrame { pc: 5, base: 0, depth: 1 }, 1));
+    assert!(root.stack.is_empty());
+    assert_eq!(receipt, Some((None, (ReplayWord { value: 0, origin: Some((0, 3)) }, 4))));
+    assert_eq!(resumed_word, returned);
+    assert_eq!(root.segment.ordinal(), 0);
+    assert_eq!(root.segment.seal(), Ok(Seal { rows: 4, scalar: true }));
+}
+
+#[test]
+fn call_boundary_keeps_the_stack_prefix_and_copies_complete_arguments() {
+    use omega64lang_core::control::{Fault, ReplayFrame};
+    use omega64lang_core::front_guard::enter_call;
+    use omega64lang_core::scalar_closure::empty_segment;
+
+    let bytes = b"fn leaf left right | saved : left ; \
+        fn caller | : 17 0 0 leaf plus ; fn main | : caller ;";
+    let functions = source::parse(bytes).unwrap();
+    let mut segment = empty_segment();
+    let sourced_zero = segment.record(22, [literal(0); 3], 0).unwrap().0;
+    let other_zero = segment.record(22, [literal(0); 3], 0).unwrap().0;
+    let parent = ReplayFrame { pc: 3, base: 1, depth: 2 };
+    let words = [sourced_zero, literal(17), sourced_zero, other_zero];
+
+    // The right argument is paid first. One tick leaves the whole left word.
+    let (mut stack, mut fuel) = (words.to_vec(), 1);
+    let mut slots = [literal(91); 64];
+    assert_eq!(
+        enter_call(&functions, 1, 0, parent, &mut stack, &mut slots, &mut fuel),
+        Some(Err(Fault::Fuel)),
+    );
+    assert_eq!((stack.as_slice(), fuel), (&words[..3], 0));
+
+    let (mut stack, mut fuel) = (words.to_vec(), 2);
+    let mut slots = [literal(91); 64];
+    assert_eq!(
+        enter_call(&functions, 1, 0, parent, &mut stack, &mut slots, &mut fuel),
+        Some(Ok(ReplayFrame { pc: 0, base: 2, depth: 3 })),
+    );
+    assert_eq!((stack.as_slice(), fuel), (&words[..2], 0));
+    assert_eq!(&slots[..3], &[sourced_zero, other_zero, literal(0)]);
+}
+
+#[test]
+fn call_boundary_preserves_the_parent_slot_and_stack_prefix_in_replay() {
+    let bytes = b"fn leaf | keep : 0 >keep keep ; \
+        fn main | keep : 0 0 plus >keep 0 0 plus leaf drop if 7 return end keep if 8 return end 0 ;";
+    let functions = source::parse(bytes).unwrap();
+    let run = super::replay::replay(&functions, bytes, 25).unwrap();
+    // The child writes slot 0 of its own frame. Each parent condition consumes
+    // the sourced zero it received from its own stack or local slot.
+    assert_eq!((run.stats.ticks, run.stats.instructions, run.stats.peak_calls), (25, 18, 2));
+    assert_eq!((run.k5.segments, run.k5.rows, run.k5.edges), (1, 8, 8));
+}
+
+#[test]
+fn call_boundary_replay_reports_the_first_fuel_error_on_either_side_of_resume() {
+    let bytes = CHILD_CONDITION;
+    let functions = source::parse(bytes).unwrap();
+    for (fuel, error) in [
+        (8, "fn 0, source byte 16: tick limit exceeded"),
+        (9, "fn 1, source byte 40: tick limit exceeded"),
+        (10, "fn 1, source byte 56: tick limit exceeded"),
+    ] {
+        assert_eq!(super::replay::replay(&functions, bytes, fuel).err().as_deref(), Some(error));
+    }
+    let run = super::replay::replay(&functions, bytes, 11).unwrap();
+    assert_eq!((run.stats.ticks, run.stats.instructions), (11, 8));
+    assert_eq!((run.k5.segments, run.k5.rows, run.k5.edges), (1, 4, 4));
+}
+
 #[test]
 fn replay_startup_checks_graph_then_source_quota_before_fuel() {
     use super::replay::replay;

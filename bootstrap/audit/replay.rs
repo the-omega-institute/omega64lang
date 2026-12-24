@@ -16,9 +16,10 @@ use omega64lang_core::control::{
     ReplayProgress,
 };
 #[cfg(test)]
-use omega64lang_core::procedure::data_step;
+use omega64lang_core::procedure::{data_step, enter_function};
+use omega64lang_core::front_guard::enter_call;
 use omega64lang_core::procedure::{
-    enter_function, BufferFault, DataFault, Operation, ReplayOutputs, SaveFault, REPLAY_MODE,
+    BufferFault, DataFault, Operation, ReplayOutputs, SaveFault, REPLAY_MODE,
 };
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -328,14 +329,14 @@ impl Interpreter<'_> {
         }
     }
 
-    // verus-boundary 9993dfaad23951d08aaa103e33db50ee70f8e1c1e4b6bf1187b7833fdecde9ab 将已证子帧进入接到 Rust 调用和错误传播，统计已提交的扣费。
+    // verus-boundary b1928793e8845db848f85d8c753c1684572c2229b26cd0c96363224de1c631bd 以挂起父帧和实际栈进入子帧，统计已提交的扣费并传播首次错误。
     fn call(
         &mut self, caller: usize, callee: usize, parent: ReplayFrame,
         stack: &mut Vec<Word>, position: impl Fn(String) -> String,
     ) -> Result<()> {
         let mut slots = [Word::default(); 64];
         let before = self.fuel;
-        let entry = enter_function(self.functions, caller, callee, parent, stack, &mut slots, &mut self.fuel)
+        let entry = enter_call(self.functions, caller, callee, parent, stack, &mut slots, &mut self.fuel)
             .ok_or_else(|| position("invalid callee".into()))?;
         self.stats.ticks += before - self.fuel;
         let child = entry.map_err(|fault| {
