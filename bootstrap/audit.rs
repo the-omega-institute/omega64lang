@@ -19,12 +19,11 @@ mod tests;
 mod meter;
 
 use omega64lang_core::audit_rules::first_difference;
+use omega64lang_core::procedure::ARTIFACT_LIMIT;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
-
-const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 
 // verus-boundary 5e46859bc0fa22f288456231cb20ff097207a75167ac67e5a4ac784eec1aa813 从文件起始坐标调用首差诊断。
 fn compare(subject: &str, expected: &[u8], actual: &[u8]) -> Result<(), String> {
