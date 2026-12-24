@@ -12434,7 +12434,10 @@ mod call_regressions {
             ("line value", change_operand_code("msg line num msg ;", "msg msg num msg ;")),
             ("field table", change_operand_code(OPERAND_TABLE, OPERAND_REBOUND)),
             ("field index", change_operand_code("fields operand get >token", "fields 1 get >token")),
-            ("extra mask write", change_operand_code("k 2 eq if v >z end", "k 2 eq if v >refs end")),
+            ("extra mask write", change_operand_code("op views line layout >view", "op views line layout >refs")),
+            ("raw for resolved z", change_operand_code("k 2 eq if v >z", "k 2 eq if raw >z")),
+            ("z into x", change_operand_code("k 2 eq if v >z", "k 2 eq if v >x")),
+            ("late x write", change_operand_code("op views line layout >view", "op views line layout >x")),
             ("operand count", change_operand_code(OPERAND_EXIT, OPERAND_EARLY_EXIT)),
             ("extra back edge", change_operand_code(OPERAND_ROW_END, OPERAND_EXTRA_LOOP)),
         ] {

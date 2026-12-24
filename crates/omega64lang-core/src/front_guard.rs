@@ -23620,9 +23620,26 @@ const OPERAND_END:[Kind;9] = [
     Kind::Local(Local::Get(9)),Kind::Local(Local::Push(3)),Kind::Op(10),
     Kind::If(189),Kind::Break(190),Kind::End(None),Kind::End(Some(38)),
 ];
+const OPERAND_VALUES:[Kind;24] = {
+    use Kind::{Local as L, Op, If, End};
+    use Local::{Get, Push, Set};
+    [
+        L(Get(20)), L(Get(19)), Op(16),
+        L(Get(9)), L(Push(0)), Op(10), If(167), L(Get(18)), L(Set(21)), End(None),
+        L(Get(9)), L(Push(1)), Op(10), If(174), L(Get(18)), L(Set(22)), End(None),
+        L(Get(9)), L(Push(2)), Op(10), If(181), L(Get(18)), L(Set(23)), End(None),
+    ]
+};
+
 
 #[cfg(verus_keep_ghost)]
 verus! {
+spec fn xyz_code(fs:Seq<Function>,id:usize) -> bool {
+    &&& id < fs.len() && fs[id as int].code@.len() >= 256
+    &&& forall |p:int| 157 <= p < 181 ==>
+        (#[trigger] fs[id as int].code@[p]).kind == OPERAND_VALUES@[p-157]
+}
+
 spec fn operand_instruction(k:Kind,p:int,n:int,number:usize) -> bool {
     if 38 <= p < 43 { k == OPERAND_HEAD@[p-38] }
     else if 181 <= p < 190 { k == OPERAND_END@[p-181] }
@@ -23630,7 +23647,7 @@ spec fn operand_instruction(k:Kind,p:int,n:int,number:usize) -> bool {
     else {
         match k {
             Kind::Local(Local::Set(i)) => i < 24 && i != 9 && i != 10 && (i != 11 || p == 63)
-                && (i != 8 || p == 141),
+                && (i != 8 || p == 141) && (i < 21 || (157 <= p && p < 181)),
             Kind::Call(id) => id != number,
             Kind::If(q) | Kind::Else(q) => p < q < n
                 && (p < 38 ==> q <= 38) && (p < 102 ==> q <= 102)
@@ -23644,7 +23661,7 @@ spec fn operand_instruction(k:Kind,p:int,n:int,number:usize) -> bool {
 
 pub closed spec fn operand_loop(fs:Seq<Function>,row:usize,number:usize) -> bool {
     let c = fs[row as int].code@;
-    &&& parse_write_code(fs,row) && number < row && c.len() > 190
+    &&& parse_write_code(fs,row) && xyz_code(fs,row) && number < row && c.len() > 190
     &&& forall |p:int| 0 <= p < c.len() ==>
         operand_instruction((#[trigger] c[p]).kind,p,c.len() as int,number)
 }
@@ -23659,12 +23676,14 @@ fn check_operand_loop(fs:&[Function],row:usize,number:usize) -> bool {
     let mut p = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant p <= c.len(), c@ == fs@[row as int].code@,
+            forall |i:int| 157 <= i < p && i < 181 ==> (#[trigger] c@[i]).kind == OPERAND_VALUES@[i-157],
             forall |i:int| 0 <= i < p ==>
                 operand_instruction((#[trigger] c@[i]).kind,i,c.len() as int,number),
         decreases c.len()-p,
     ))]
     while p < c.len() {
         let k = c[p].kind;
+        if 157 <= p && p < 181 && !same_div_op(k,OPERAND_VALUES[p-157]) { return false; }
         let ok = if p == 38 { matches!(k,Kind::Loop) }
         else if 38 < p && p < 43 { same_div_op(k,OPERAND_HEAD[p-38]) }
         else if p == 187 { matches!(k,Kind::Break(190)) }
@@ -23674,7 +23693,7 @@ fn check_operand_loop(fs:&[Function],row:usize,number:usize) -> bool {
         else {
             match k {
                 Kind::Local(Local::Set(i)) => i < 24 && i != 9 && i != 10 && (i != 11 || p == 63)
-                    && (i != 8 || p == 141),
+                    && (i != 8 || p == 141) && (i < 21 || (157 <= p && p < 181)),
                 Kind::Call(id) => id != number,
                 Kind::If(q) | Kind::Else(q) => p < q && q < c.len()
                     && (p >= 38 || q <= 38) && (p >= 102 || q <= 102)
@@ -23953,7 +23972,8 @@ impl RowTrace {
             self.points[i].callers.len() == d, 0 <= lo <= hi,
             k == 9 && hi <= 38 || (k == 9 || k == 10) && 43 <= lo && hi <= 181
                 || k == 11 && 64 <= lo && hi <= 102
-                || k == 8 && (hi <= 38 || 43 <= lo && hi <= 181 && (hi <= 141 || 141 < lo)
+                || (k == 8 || 21 <= k < 24) && (hi <= 38
+                    || 43 <= lo && hi <= 181 && (if k == 8 {hi <= 141 || 141 < lo} else {hi <= 157})
                     || 190 <= lo && hi <= fs[id as int].code@.len() && self.parse_write_inside(fs,a,b,d)),
         ensures self.points[i].active.slots.len() == 24,
             self.points[i].active.slots[k as int] == self.points[a].active.slots[k as int],
@@ -24259,6 +24279,8 @@ impl OperandReads {
             let q = r.points;
             &&& q[x.read].active.kind(fs) == Kind::Call(number)
             &&& q[self.head(v,n)+5].active.slots[8] == q[self.head(v,n)].active.slots[8]
+            &&& forall |k:int| 21 <= k < 24 ==> (#[trigger] q[self.head(v,n)+5].active.slots[k])
+                == q[self.head(v,n)].active.slots[k]
             &&& q[self.head(v,n)+5].callers.len() == d
             &&& q[self.head(v,n)+5].active.slots[9].value == n
             &&& q[x.read].active.slots[10].value == n+1
@@ -24297,6 +24319,8 @@ impl OperandReads {
         ensures ({
             let a = r.points[self.head(v,n+1)].active;
             &&& a.slots[8] == r.points[self.passes[n].tail].active.slots[8]
+            &&& forall |k:int| 21 <= k < 24 ==> (#[trigger] a.slots[k])
+                == r.points[self.passes[n].tail].active.slots[k]
             &&& r.points[self.head(v,n+1)].callers.len() == d
             &&& a.slots.len() == 24 && a.slots[9].value == n+1
             &&& a.vm.frame.pc == if n+1 == 3 {190usize} else {38usize}
@@ -25261,6 +25285,192 @@ impl RowTrace {
 }
 
 impl RowTrace {
+    // A failed comparison skips the store. The matching path copies the
+    // entire word from slot 18, including its recorded origin.
+    #[verifier::spinoff_prover]
+    proof fn xyz_select_one(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
+        i:int,end:int,k:u64) -> (j:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs), xyz_code(fs,id),
+            0 <= i <= end <= self.ready.len(), self.points[end].active.vm.frame.pc == 181,
+            k < 3, ({
+                let a = self.points[i].active;
+                &&& a.id == id && a.vm.frame.pc == 160+7*k && a.slots.len() == 24
+            }),
+        ensures i < j <= end, ({
+            let a = self.points[i];
+            let b = self.points[j];
+            let l = a.active.slots;
+            &&& b.callers == a.callers && b.active.id == id && b.active.vm.frame.pc == 167+7*k
+            &&& b.active.slots == if l[9].value == k {l.update(21+k,l[18])} else {l}
+        }),
+    {
+        let q = self.points;
+        let c = fs[id as int].code@;
+        let p = 160+7*k;
+        let l = q[i].active.slots;
+        let s = q[i].active.vm.stack;
+        assert({
+            &&& c[p].kind == Kind::Local(Local::Get(9))
+            &&& c[p+1].kind == Kind::Local(Local::Push(k))
+            &&& c[p+2].kind == Kind::Op(10)
+            &&& c[p+3].kind == Kind::If((p+7) as usize)
+            &&& c[p+4].kind == Kind::Local(Local::Get(18))
+            &&& c[p+5].kind == Kind::Local(Local::Set((21+k) as usize))
+            &&& c[p+6].kind == Kind::End(None)
+        }) by { if k == 0 {} else if k == 1 {} }
+        self.read_table(fs,bytes,t,i,9);
+        self.ordinary(fs,bytes,t,i+1);
+        self.ordinary(fs,bytes,t,i+2);
+        reveal(RowTrace::parse_line_numbers);
+        assert(self.column_add(fs,id,i+2));
+        reveal(blank_op);
+        crate::audit_rules::numeric_row(10);
+        blank_binary(fs,id,q[i+2].active.vm,q[i+3].active.vm,s,l[9],arg(k),10);
+        assert(i+3 < end);
+        assert(self.edge(fs,bytes,i+3));
+        assert(q[i+3].moved(fs,bytes,q[i+4],self.ready[i+3]));
+        if l[9].value != k {
+            i+4
+        } else {
+            assert(q[i+4].active.vm.frame.pc == p+4);
+            self.read_table(fs,bytes,t,i+4,18);
+            self.ordinary(fs,bytes,t,i+5);
+            assert(i+6 < end);
+            assert(self.edge(fs,bytes,i+6));
+            assert(q[i+6].moved(fs,bytes,q[i+7],self.ready[i+6]));
+            i+7
+        }
+    }
+
+    // Exactly one of the three comparisons selects a destination.
+    proof fn xyz_select(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int,end:int) -> (j:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs), xyz_code(fs,id),
+            0 <= i <= end <= self.ready.len(), self.points[end].active.vm.frame.pc == 181, ({
+                let a = self.points[i].active;
+                &&& a.id == id && a.vm.frame.pc == 160
+                &&& a.slots.len() == 24 && a.slots[9].value < 3
+            }),
+        ensures i <= j <= end, ({
+            let a = self.points[i];
+            let b = self.points[j];
+            let l = a.active.slots;
+            &&& b.callers == a.callers && b.active.id == id && b.active.vm.frame.pc == 181
+            &&& b.active.slots == l.update(21+l[9].value,l[18])
+        }),
+    {
+        let x = self.xyz_select_one(fs,bytes,t,id,i,end,0);
+        let y = self.xyz_select_one(fs,bytes,t,id,x,end,1);
+        let z = self.xyz_select_one(fs,bytes,t,id,y,end,2);
+        let k = self.points[i].active.slots[9].value;
+        if k == 0 {} else if k == 1 {} else { assert(k == 2); }
+        z
+    }
+}
+
+impl RowTrace {
+    // Both the raw column and the view are appended before the
+    // comparison. Neither append changes the selected value.
+    #[verifier::spinoff_prover]
+    proof fn xyz_store(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,i:int,end:int) -> (j:int)
+        requires self.parse_steps(fs,bytes,t), self.parse_line_numbers(fs),
+            parse_write_code(fs,id),xyz_code(fs,id),0 <= i < end <= self.ready.len(),
+            self.points[end].active.vm.frame.pc == 181, self.parse_write_position(i,154), ({
+                let a = self.points[i].active;
+                &&& a.id == id && a.slots.len() == 24 && a.slots[9].value < 3
+            }),
+        ensures i <= j <= end, ({
+            let a = self.points[i];
+            let b = self.points[j];
+            let l = a.active.slots;
+            &&& b.callers == a.callers && b.active.id == id && b.active.vm.frame.pc == 181
+            &&& b.active.slots == l.update(21+l[9].value,l[18])
+        }),
+    {
+        let q = self.points;
+        let code = fs[id as int].code@;
+        assert(code[154].kind == ROW_STORES@[6]);
+        assert(code[155].kind == ROW_STORES@[7]);
+        assert(code[156].kind == ROW_STORES@[8]);
+        self.read_table(fs,bytes,t,i,1);
+        self.read_table(fs,bytes,t,i+1,16);
+        self.parse_write_store(fs,bytes,t,i+2);
+        assert(self.edge(fs,bytes,i+2));
+        assert(q[i+2].moved(fs,bytes,q[i+3],self.ready[i+2]));
+        assert(code[157].kind == OPERAND_VALUES@[0]);
+        assert(code[158].kind == OPERAND_VALUES@[1]);
+        assert(code[159].kind == OPERAND_VALUES@[2]);
+        self.read_table(fs,bytes,t,i+3,20);
+        self.read_table(fs,bytes,t,i+4,19);
+        self.parse_write_store(fs,bytes,t,i+5);
+        assert(self.edge(fs,bytes,i+5));
+        assert(q[i+5].moved(fs,bytes,q[i+6],self.ready[i+5]));
+        self.xyz_select(fs,bytes,t,id,i+6,end)
+    }
+}
+
+impl OperandReads {
+    #[verifier::spinoff_prover]
+    proof fn xyz_pass(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,number:usize,
+        v:ParseVisits,n:int,k:usize)
+        requires r.parse_steps(fs,bytes,t),r.parse_line_numbers(fs),operand_loop(fs,id,number),
+            self.steps(r,fs,id,v),self.passes.len() == 3,0 <= n < 3,k < 3,
+            r.parse_write_position(v.entry(n+2),154),
+        ensures ({
+            let q = r.points;
+            let slot = 21+k;
+            &&& q[self.head(v,n+1)].callers.len() == q[v.load+6].callers.len()
+            &&& q[self.head(v,n+1)].active.slots[slot] == if n == k {
+                q[v.entry(n+2)].active.slots[18]
+            } else { q[self.head(v,n)].active.slots[slot] }
+        }),
+    {
+        reveal(OperandReads::steps);
+        let q = r.points;
+        let d = q[v.load+6].callers.len();
+        let x = self.passes[n];
+        let h = self.head(v,n);
+        let slot = (21+k) as usize;
+        assert(self.pass(r,fs,id,v,n,d));
+        self.operand_prefix(r,fs,bytes,t,id,number,v,n);
+        self.operand_head(r,fs,bytes,t,id,number,v,n,d);
+        self.operand_exit(r,fs,bytes,t,id,number,v,n,d);
+        assert(q[x.store].active.id == id);
+        r.operand_keep(fs,bytes,t,id,number,d,h+5,x.tail,h+5,x.store,slot);
+        let j = r.xyz_store(fs,bytes,t,id,x.store,x.tail);
+        if j < x.tail { assert(r.operand_section(id,d,h+5,x.tail,43,181)); }
+        assert(j == x.tail);
+        assert(q[h+5].active.slots[slot as int] == q[h].active.slots[slot as int]);
+        assert(q[self.head(v,n+1)].active.slots[slot as int] == q[x.tail].active.slots[slot as int]);
+    }
+
+    // Each slot is written on its own pass. Other passes and the
+    // remaining row instructions, including calls, retain the full word.
+    #[verifier::spinoff_prover]
+    proof fn xyz_finish(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,number:usize,
+        v:ParseVisits,k:usize)
+        requires r.parse_steps(fs,bytes,t),r.parse_line_numbers(fs),operand_loop(fs,id,number),
+            self.steps(r,fs,id,v),self.passes.len() == 3,k < 3,
+            r.parse_write_position(v.x,154),r.parse_write_position(v.y,154),r.parse_write_position(v.z,154),
+            r.parse_write_inside(fs,v.load+6,v.finish,r.points[v.load+6].callers.len()),
+            r.points[v.finish].callers.len() == r.points[v.load+6].callers.len(),
+        ensures r.points[v.finish].active.slots[21+k] == r.points[v.entry(k+2)].active.slots[18],
+    {
+        reveal(OperandReads::steps);
+        let d = r.points[v.load+6].callers.len();
+        let end = self.head(v,3);
+        self.xyz_pass(r,fs,bytes,t,id,number,v,0,k);
+        self.xyz_pass(r,fs,bytes,t,id,number,v,1,k);
+        self.xyz_pass(r,fs,bytes,t,id,number,v,2,k);
+        self.operand_prefix(r,fs,bytes,t,id,number,v,3);
+        self.ordered_heads(r,fs,id,v,0,3);
+        assert(r.parse_write_inside(fs,end,v.finish,d));
+        r.operand_saved(fs,bytes,t,id,number,d,end,v.finish,190,fs[id as int].code@.len() as int,
+            (21+k) as usize,v.finish);
+        if k == 0 {} else if k == 1 {}
+    }
+}
+
+impl RowTrace {
     // The stores after number leave the mask and the reference flag
     // untouched. The branch consumes the flag from slot 13.
     #[verifier::spinoff_prover]
@@ -25410,22 +25620,23 @@ impl RowTrace {
 }
 
 impl RowTrace {
-    // Before PC 141 the right endpoint bounds all earlier row PCs.
-    // After it the left endpoint excludes any further mask write.
+    // Preserve the selected local up to its write block. After the mask
+    // update, the left endpoint excludes any further writes to slot 8.
     #[verifier::spinoff_prover]
-    proof fn flags_keep(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
-        id:usize,number:usize,d:nat,lo:int,hi:int,i:int,j:int)
+    proof fn operand_keep(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
+        id:usize,number:usize,d:nat,lo:int,hi:int,i:int,j:int,slot:usize)
         requires self.parse_steps(fs,bytes,t),operand_loop(fs,id,number),
             self.operand_section(id,d,lo,hi,43,181),lo <= i <= j <= hi,
             self.points[i].callers.len() == d,self.points[i].active.slots.len() == 24,
             self.points[j].callers.len() == d,
-            self.points[i].active.vm.frame.pc > 141 || j < hi && self.points[j].active.vm.frame.pc <= 141,
-        ensures self.points[j].active.slots[8] == self.points[i].active.slots[8],
+            slot == 8 && (self.points[i].active.vm.frame.pc > 141 || j < hi && self.points[j].active.vm.frame.pc <= 141)
+                || 21 <= slot < 24 && j < hi && self.points[j].active.vm.frame.pc <= 157,
+        ensures self.points[j].active.slots[slot as int] == self.points[i].active.slots[slot as int],
     {
         let q = self.points;
-        let past = q[i].active.vm.frame.pc > 141;
+        let past = slot == 8 && q[i].active.vm.frame.pc > 141;
         let low = if past {142int} else {43};
-        let high = if past {181int} else {141};
+        let high = if past {181int} else if slot == 8 {141} else {157};
         assert forall |k:int| i <= k < j implies ({
             let p = #[trigger] q[k];
             &&& d <= p.callers.len()
@@ -25437,7 +25648,7 @@ impl RowTrace {
                 else { self.operand_forward(fs,bytes,t,id,number,d,lo,hi,k,j); }
             }
         }
-        self.operand_saved(fs,bytes,t,id,number,d,i,j,low,high,8,j);
+        self.operand_saved(fs,bytes,t,id,number,d,i,j,low,high,slot,j);
     }
 
     // A successful pass reaches the raw append at PC 154. The two
@@ -25462,7 +25673,7 @@ impl RowTrace {
         }),
     {
         let q = self.points;
-        self.flags_keep(fs,bytes,t,id,number,d,lo,hi,lo,read);
+        self.operand_keep(fs,bytes,t,id,number,d,lo,hi,lo,read,8);
         assert(operand_instruction(fs[id as int].code@[102].kind,102,fs[id as int].code@.len() as int,number));
         assert(q[read].active.kind(fs) == Kind::Call(number));
         self.raw_first(fs,bytes,t,read,store);
@@ -25475,13 +25686,13 @@ impl RowTrace {
             let k = choose |k:int| i <= k <= store && (#[trigger] q[k]).callers.len() == d
                 && q[k].active.vm.frame.pc == 136;
             assert(q[k].active.id == id);
-            self.flags_keep(fs,bytes,t,id,number,d,lo,hi,i,k);
+            self.operand_keep(fs,bytes,t,id,number,d,lo,hi,i,k,8);
             self.operand_saved(fs,bytes,t,id,number,d,lo,hi,43,181,9,k);
             self.flags_room(fs,bytes,t,id,k,store,142);
             self.flags_word(fs,bytes,t,id,k);
-            self.flags_keep(fs,bytes,t,id,number,d,lo,hi,k+7,hi);
+            self.operand_keep(fs,bytes,t,id,number,d,lo,hi,k+7,hi,8);
         } else {
-            self.flags_keep(fs,bytes,t,id,number,d,lo,hi,i,hi);
+            self.operand_keep(fs,bytes,t,id,number,d,lo,hi,i,hi,8);
         }
     }
 }
@@ -27877,7 +28088,6 @@ impl RowTrace {
         &&& self.parse_write_position(v.y,154)
         &&& self.parse_write_position(v.z,154)
         &&& self.parse_write_position(v.finish,228)
-        &&& s[21].value == c[b+5] && s[22].value == c[b+6] && s[23].value == c[b+7]
         &&& s[19].value == c[b+9]
     }
 
@@ -27885,6 +28095,8 @@ impl RowTrace {
         c:Seq<u64>,k:int) -> bool {
         let v = rows[k];
         let b = 11*k;
+        let s = self.points[v.finish].active.slots;
+        &&& s[21].value == c[b+5] && s[22].value == c[b+6] && s[23].value == c[b+7]
         &&& self.parse_write_positions(fs,t,id,rows,c,k)
         &&& self.points[v.finish].active.slots[8].value == c[b+1]
         &&& self.points[v.x].active.slots[16].value == c[b+2]
@@ -27918,6 +28130,13 @@ impl RowTrace {
 
     spec fn ordinary_read_sites(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
         c:Seq<u64>,k:int) -> bool {
+        let v = rows[k];
+        let b = 11*k;
+        // Resolution is still an input at each raw append. The selected
+        // x, y and z slots at the end of the row follow from execution.
+        &&& self.points[v.x].active.slots[18].value == c[b+5]
+        &&& self.points[v.y].active.slots[18].value == c[b+6]
+        &&& self.points[v.z].active.slots[18].value == c[b+7]
         &&& self.parse_write_positions(fs,t,id,rows,c,k)
         &&& exists |a:OperandReads| #[trigger] a.sites(self,fs,id,rows[k])
     }
@@ -39266,6 +39485,11 @@ impl RowTrace {
             a.operand_total(self,fs,bytes,t,row,rows[k]);
             assert(self.row_fields(t,rows[k],s,k));
             a.field_sources(self,fs,bytes,t,w,rows[k],c[11*k+10],s,k);
+            reveal(OperandReads::complete);
+            let number = called_at(fs,row,102);
+            a.xyz_finish(self,fs,bytes,t,row,number,rows[k],0);
+            a.xyz_finish(self,fs,bytes,t,row,number,rows[k],1);
+            a.xyz_finish(self,fs,bytes,t,row,number,rows[k],2);
             a.raw_columns(self,fs,bytes,t,row,rows[k],c,k,s,nodes,obs,views);
             self.ordinary_store_events(fs,bytes,v,t,row,rows[k],c[11*k+10]);
         }
