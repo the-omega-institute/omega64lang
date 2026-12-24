@@ -311,6 +311,16 @@ pub(crate) proof fn decimal_bound(word: u64, digits: nat)
     }
 }
 
+// Both the Rust destination and ordered index counters fit four digits.
+pub(crate) proof fn decimal_counter(word: u64)
+    requires word <= 4096,
+    ensures decimal(word).len() <= 4,
+{
+    reveal_with_fuel(pow, 5);
+    assert(pow(10, 4) == 10000int);
+    decimal_bound(word, 4);
+}
+
 pub(crate) proof fn decimal_word(word: u64)
     ensures decimal(word).len() <= 20,
 {
@@ -511,9 +521,8 @@ proof fn statement_bound(row: Statement, name: Seq<u8>)
     requires 0 <= row.dest < 4096, row.op <= 33, name.len() <= 9,
     ensures statement_bytes(row, name).len() <= 110,
 {
-    assert(pow(10, 4) == 10000int) by(compute_only);
     assert(pow(10, 2) == 100int) by(compute_only);
-    decimal_bound(row.dest as u64, 4);
+    decimal_counter(row.dest as u64);
     decimal_bound(row.op, 2);
     operand_bound(row.x);
     operand_bound(row.y);

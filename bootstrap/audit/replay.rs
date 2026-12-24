@@ -8030,9 +8030,11 @@ mod call_regressions {
         assert!(mismatches.is_empty(), "unexpected genesis verdicts {mismatches:?}");
     }
 
+    const PAIR_SOURCE: &[u8] = b"plus 1 0 0\ntimes $0 2 0\n";
+
     #[test]
     fn render_vm_keeps_the_parsed_table_and_checks_only_genesis_length() {
-        let src = b"plus 1 0 0\ntimes $0 2 0\n";
+        let src = PAIR_SOURCE;
         let (_, parse, _, _) = observe_parse(COMPILER, src);
         let body = parse.ticks - parse.parse_start.unwrap().0;
         let returned = 2 + 2 + body; // src, names, two transfers and the separately measured parse body
@@ -8193,6 +8195,10 @@ mod call_regressions {
         (vm, slots)
     }
 
+    // Measured by actual_machine_body_replays_under_bound for this machine
+    // source, including the two argument transfers.
+    const MACHINE_TICKS: usize = 1_330_004;
+
     #[test]
     fn render_runtime_vm_appends_the_entry_once_and_reuses_it() {
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
@@ -8201,10 +8207,7 @@ mod call_regressions {
         let intro = format!("{prefix}fn main(){{\n");
         let saved = [Word { value: 7, origin: Some((1, 0)) }, literal(99)];
         let guard = 1 + 3 + 7 + 1; // runtime, len, not, If
-        // Measured independently by actual_machine_body_replays_under_bound
-        // for this machine source, including the two argument transfers.
-        let machine = 1_330_004;
-        let line = guard + 2 + machine + 2 + 2; // arguments, machine, drop, output arguments
+        let line = guard + 2 + MACHINE_TICKS + 2 + 2; // arguments, machine, drop, output arguments
         let first = line + 18 + 2; // output_line, drop, then the free End
         let pause = |vm: &mut Interpreter<'_>, mut slots: [Word; 64], reuse: bool, ticks: usize, pc: usize| {
             let runtime = slots[3];
@@ -8451,20 +8454,27 @@ mod call_regressions {
         }
     }
 
-    fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
-        let fs = source::parse(code.as_bytes()).unwrap();
-        let id = |name: &str| fs.iter().position(|f| code[f.pos..].starts_with(name)).unwrap();
-        let mut vm = interpreter(&fs, TICK_LIMIT);
+    fn ordinary_render<'a>(fs: &'a [Function], code: &'a str, src: &[u8], fuel: usize)
+        -> (Interpreter<'a>, Vec<Word>, String)
+    {
+        let mut vm = interpreter(fs, fuel);
         vm.bytes = code.as_bytes();
         vm.stats.host_mode = Some(0);
-        vm.stats.watch_parse = Some(id("fn parse "));
+        vm.stats.watch_parse = Some(fs.iter().position(|f| code[f.pos..].starts_with("fn parse ")).unwrap());
         vm.allocate(src).unwrap();
         // Render checks only the genesis length here. Observe the saved
         // files before the self-replay host stops at the MM0 filename.
         vm.allocate(&[b' '; 25993]).unwrap();
         for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
-        let err = vm.function(fs.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut vec![]).unwrap_err();
-        let publish = id("fn publish ");
+        let mut stack = vec![];
+        let err = vm.function(fs.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+        (vm, stack, err)
+    }
+
+    fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
+        let fs = source::parse(code.as_bytes()).unwrap();
+        let (mut vm, _, err) = ordinary_render(&fs, code, src, TICK_LIMIT);
+        let publish = fs.iter().position(|f| code[f.pos..].starts_with("fn publish ")).unwrap();
         assert_eq!(err, format!("fn {publish}, source byte {}: unexpected self output name",
             fs[publish].code[10].pos));
         let rows = vm.heap.buffers()[vm.stats.parse_args[0].table as usize].clone();
@@ -8472,17 +8482,80 @@ mod call_regressions {
         (vm.files.remove("program.rs").unwrap(), vm.files.remove("program.nodes").unwrap(), rows)
     }
 
+    const PAIR_BODY: &str = concat!(
+        "let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\n",
+        "let v1=m_row(\"times\",1,23,v0,2u64,0u64);\n",
+    );
+
+    #[test]
+    fn ordinary_main_saves_rust_before_publish_returns() {
+        let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+        let expected = format!("{prefix}fn main(){{\n{PAIR_BODY}}}\n");
+        let (_, parse, _, _) = observe_parse(COMPILER, PAIR_SOURCE);
+        let writes = parse.ticks - parse.parse_start.unwrap().0 - 1; // exclude the final Get
+        let entry = 189 + writes + 346*2 + 112 + MACHINE_TICKS;
+        let save = entry + 2 + 1 + 2*(2+3) + 2; // buf, store, two appends, two loads
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let publish = front_id(&fs, "fn publish ");
+        let reversed = COMPILER.replacen("name prefix cat name ext cat", "name ext cat name prefix cat", 1);
+        let bad = source::parse(reversed.as_bytes()).unwrap();
+        omega64lang_core::procedure::check_program(&bad, &PRIMITIVES).unwrap();
+        // The same arguments and next allocation can yield two different names.
+        let before = |fs: &[Function], code: &str| {
+            let (vm, args, err) = ordinary_render(fs, code, PAIR_SOURCE, entry-3);
+            assert_eq!(err, format!("fn {render}, source byte {}: tick limit exceeded while entering function",
+                fs[render].code[70].pos));
+            let &[stem, ext, data] = args.as_slice() else { panic!("publish arguments {args:?}"); };
+            assert_eq!((vm.stats.ticks, vm.fuel), (entry-3, 0));
+            assert_eq!(vm.bytes(stem.value).unwrap(), b"program");
+            assert_eq!(vm.bytes(ext.value).unwrap(), b".rs");
+            assert_eq!(vm.bytes(data.value).unwrap(), expected.as_bytes());
+            assert!(vm.files.is_empty());
+            [stem, ext, data, literal(vm.heap.buffers().len() as u64)]
+        };
+        let inputs = before(&fs, COMPILER);
+        assert_eq!(before(&bad, &reversed), inputs);
+        let [stem, ext, data, name] = inputs;
+        for (extra, pc, depth, wrong) in [
+            (0, 10, 2, false), (1, 10, 2, false), (2, 10, 1, false),
+            (4, 10, 0, true), (3, 11, 0, false), (8, 14, 0, false),
+        ] {
+            let (program, code) = if wrong { (&bad, reversed.as_str()) } else { (&fs, COMPILER) };
+            let (vm, stack, err) = ordinary_render(program, code, PAIR_SOURCE, save+extra);
+            let why = if wrong { "unexpected self output name" } else { "tick limit exceeded" };
+            assert_eq!(err, format!("fn {publish}, source byte {}: {why}", program[publish].code[pc].pos));
+            let left = usize::from(wrong);
+            assert_eq!((vm.stats.ticks, vm.fuel), (save+extra-left, left));
+            assert_eq!(stack, [name, data][..depth]);
+            assert_eq!(vm.bytes(stem.value).unwrap(), b"program");
+            assert_eq!(vm.bytes(ext.value).unwrap(), b".rs");
+            let label = vm.bytes(name.value).unwrap();
+            assert_eq!(label, if wrong { b".rsprogram" } else { b"program.rs" });
+            let content = vm.bytes(data.value).unwrap();
+            // save takes a snapshot. Only the subsequent cut clears its source.
+            assert_eq!(content, if pc == 14 { &[][..] } else { expected.as_bytes() });
+            if pc == 10 { assert!(vm.files.is_empty()); }
+            else {
+                assert_eq!(vm.files.len(), 1);
+                assert_eq!(vm.files["program.rs"], expected.as_bytes());
+            }
+            eprintln!("W={writes}, PC={pc}, extra={extra}, ticks={}, left={left}, stack={stack:?}, name={}, data={}, files={}, {err}",
+                vm.stats.ticks, String::from_utf8(label).unwrap(), content.len(), vm.files.len());
+        }
+        assert_eq!(crate::check_compiler_entry(reversed.as_bytes()).unwrap_err(),
+            "compiler source: invalid main or ordered render arguments");
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+    }
+
     #[test]
     fn render_publish_saves_the_complete_program_and_exposes_bad_tail_bytes() {
         use crate::business::check_business;
-        let src = b"plus 1 0 0\ntimes $0 2 0\n";
+        let src = PAIR_SOURCE;
         let goals = b"plus 1 0 0 1\ntimes 1 2 0 2\n";
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
         let trusted = format!("{prefix}fn main(){{\n}}\n");
-        let body = concat!(
-            "let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\n",
-            "let v1=m_row(\"times\",1,23,v0,2u64,0u64);\n",
-        );
+        let body = PAIR_BODY;
         let before_close = format!("{prefix}fn main(){{\n{body}");
         let (rust, nodes, rows) = saved_render(COMPILER, src);
         assert_eq!(rust, format!("{before_close}}}\n").as_bytes());

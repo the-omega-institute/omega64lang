@@ -1850,7 +1850,7 @@ pub fn numeric_step(kind: Kind, seg: &mut ReplaySegment,
 }
 
 pub const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
-pub const RUST_NAME: &[u8; 10] = b"program.rs";
+pub const RUST_NAME: &[u8; 10] = &[b'p', b'r', b'o', b'g', b'r', b'a', b'm', b'.', b'r', b's'];
 pub const NODES_NAME: &[u8; 13] = b"program.nodes";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1871,6 +1871,10 @@ pub type SaveResult = Result<SavedFile, DataFault<SaveFault>>;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+pub(crate) proof fn rust_output_name()
+    ensures RUST_NAME@ == seq![b'p', b'r', b'o', b'g', b'r', b'a', b'm', b'.', b'r', b's'],
+{}
+
 /// The data handle has already passed the guard on the first pop.
 pub open spec fn save_plan(h: &ReplayHeap, name: u64, data: u64, limit: usize,
     present: (bool, bool)) -> Result<(bool, Seq<u8>), DataFault<SaveFault>>

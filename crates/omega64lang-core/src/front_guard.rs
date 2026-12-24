@@ -24351,7 +24351,7 @@ impl RowTrace {
 }
 }
 
-const PROGRAM_PREFIX: &[u8;7] = b"program";
+const PROGRAM_PREFIX: &[u8;7] = &[b'p',b'r',b'o',b'g',b'r',b'a',b'm'];
 
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
@@ -24665,7 +24665,7 @@ fn check_ordered_index(fs:&[Function],bytes:&[u8],id:usize) -> bool {
 
 const PART_PREFIX: &[u8;4] = b"part";
 const PART_EXTENSION: &[u8;4] = b".o64";
-pub const RUST_EXTENSION: &[u8;3] = b".rs";
+pub const RUST_EXTENSION: &[u8;3] = &[b'.',b'r',b's'];
 pub const BAD_GENESIS: &[u8;44] = b"column proofs require the MM0 column genesis";
 const HIT_PREFIX: &[u8;4] = &[b'h',b'i',b't',b' '];
 const STEP_PREFIX: &[u8;5] = &[b's',b't',b'e',b'p',b' '];
@@ -33907,6 +33907,237 @@ impl RenderLoop {
     }
 }
 
+impl RowTrace {
+    // Local moves in the generic writer projection leave their cost
+    // open. Charge the VM steps of this prefix, not an assumed fee.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_ticks(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,k:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i && i+10 < v.len(), 0 <= k <= 10,
+            publish_code(fs,v[i].active.id), v[i].active.vm.frame.pc == 0,
+        ensures v[i+k].active.id == v[i].active.id, v[i+k].active.vm.frame.pc == k,
+            vm_spent(fs,v,(i+k) as nat) == vm_spent(fs,v,i as nat) + k
+                + (if k > 0 {1int} else {0int}) + (if k > 4 {2int} else {0int})
+                + (if k > 7 {2int} else {0int}),
+        decreases k,
+    {
+        if k > 0 {
+            Self::ordinary_save_ticks(fs,bytes,v,i,k-1);
+            let j = i+k-1;
+            assert(v[j].vm_step(fs,bytes,v[j+1]));
+            let a = v[j].active;
+            crate::audit_rules::buffer_rows();
+            if k == 1 {
+                assert(a.kind(fs) == Kind::Op(12));
+                assert(a.vm_ticks(fs) == 2);
+            } else if k == 5 || k == 8 {
+                assert(a.kind(fs) == Kind::Op(17));
+                assert(a.vm_ticks(fs) == 3);
+            } else {
+                assert(a.kind(fs) is Local);
+                assert(a.vm_ticks(fs) == 1);
+            }
+            assert(v[j+1].active.vm.frame.pc == k);
+            assert(vm_spent(fs,v,(i+k) as nat) == vm_spent(fs,v,j as nat) + a.vm_ticks(fs));
+        }
+    }
+
+    // The VM prefix may stop at save. In particular no later cut, return
+    // or subsequent file is required to reconstruct its inputs.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_inputs(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i && i+10 < v.len(), ({
+            let a = v[i];
+            let l = a.active.slots;
+            let h = a.heaps.last();
+            &&& publish_code(fs,a.active.id) && a.active.vm.frame.pc == 0 && l.len() == 4
+            &&& a.active.vm.frame.base == a.active.vm.stack.len()
+            &&& a.heaps.len() > 0 && h.valid()
+            &&& 0 < l[0].value < l[2].value < l[1].value < h.words().len()
+        }),
+        ensures ({
+            let a = v[i];
+            let b = v[i+10];
+            let h = a.heaps.last();
+            let z = b.heaps.last();
+            let s = b.active.vm.stack;
+            let l = a.active.slots;
+            &&& b.active.kind(fs) == Kind::Op(24) && b.active.vm.frame.pc == 10
+            &&& b.active.vm.frame.base == a.active.vm.frame.base && b.active.vm.fuel+15 == a.active.vm.fuel
+            &&& s.len() == b.active.vm.frame.base+2 && s.last() == l[2]
+            &&& s[s.len()-2].value == h.words().len()
+            &&& b.heaps.len() > 0 && z.valid() && h.words().len() < z.words().len()
+            &&& z.words()[h.words().len() as int]@ == h.words()[l[0].value as int]@ + h.words()[l[1].value as int]@
+            &&& z.words()[l[2].value as int] == h.words()[l[2].value as int]
+        }),
+    {
+        let n = (i+10) as nat;
+        vm_project(fs,bytes,v,n);
+        let r = vm_trace(fs,v,n);
+        assert(r.points[i] == v[i] && r.points[i+10] == v[i+10]);
+        r.publish_filename(fs,bytes,i);
+        vm_project(fs,bytes,v,i as nat);
+        Self::ordinary_save_ticks(fs,bytes,v,i,10);
+    }
+}
+
+impl RowTrace {
+    // A successful save supplies the name check, size bound and absence
+    // of a previous file. Later instructions may clear the data buffer.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_file(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,j:int,rust:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), 0 <= j < v.len()-1, v[0].files.rust.is_none(), ({
+            let a = v[j];
+            let s = a.active.vm.stack;
+            let h = a.heaps.last();
+            &&& a.active.kind(fs) == Kind::Op(24) && s.len() == a.active.vm.frame.base+2
+            &&& a.heaps.len() > 0 && h.valid()
+            &&& h.words()[s[s.len()-2].value as int]@ == ascii_column(crate::procedure::RUST_NAME@)
+            &&& h.words()[s.last().value as int]@ == ascii_column(rust)
+        }),
+        ensures file_source(fs,v,j,false,rust),
+            v[j+1].active.vm.fuel+3 == v[j].active.vm.fuel,
+            v[j+1].active.vm.frame.pc == v[j].active.vm.frame.pc+1,
+            v[j+1].active.vm.stack == v[j].active.vm.stack.take(v[j].active.vm.frame.base as int),
+            v[j+1].files.nodes == v[j].files.nodes,
+            forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust),
+    {
+        let a = v[j];
+        let b = v[j+1];
+        assert(a.vm_step(fs,bytes,b));
+        a.accepted_save(fs,bytes,b);
+        let f = choose |f:crate::procedure::SavedFile| #[trigger] a.saved_file(b,f);
+        let name = crate::procedure::RUST_NAME@;
+        assert(name.len() == 10 && crate::procedure::NODES_NAME@.len() == 13);
+        assert(ext_equal(crate::procedure::byte_values(ascii_column(name)),name));
+        assert(ext_equal(crate::procedure::byte_values(ascii_column(rust)),rust));
+        assert(!f.nodes && f.bytes@ == rust);
+        assert(file_source(fs,v,j,false,rust));
+        assert forall |k:int| j < k < v.len() implies (#[trigger] v[k].files.rust) == Some(rust) by {
+            if k > j+1 {
+                history_save(fs,bytes,v,k,false);
+                assert(v[j+1].files.at(false) == Some(rust));
+            }
+        }
+    }
+}
+
+impl RowTrace {
+    // Ordinary launch has no prior runtime. Derive all four arguments
+    // before applying the parse and render theorems.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_request(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        render:usize,table:RowTrace,run:RenderParse,source:Seq<u8>,runtime:Seq<u8>)
+        requires main_render_code(fs,bytes,main,names,render),
+            self.main_ordinary_steps(fs,bytes,main,names,table,run.scan), ({
+                let h = self.points[0].heaps.last();
+                &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
+            }),
+        ensures run.input(runtime,main_prefix()), ({
+            let p = run.scan.request;
+            let h = self.points[0].heaps.last();
+            let n = h.words().len() as int;
+            &&& p.active.vm.fuel+189 == self.points[0].active.vm.fuel
+            &&& p.active.vm.stack.len() == 4 && p.active.vm.stack.last().value == n+35
+            &&& p.heaps.last().words().len() == n+36 && p.heaps.last().words()[n+35]@.len() == 0
+        }),
+    {
+        self.main_ordinary_request(fs,bytes,main,names,render,table,run.scan);
+        let h = self.points[0].heaps.last();
+        let z = run.scan.request.heaps.last();
+        let n = h.words().len() as int;
+        crate::buffer_rules::replay_limits();
+        assert(z.words()[2] == h.words()[2]);
+        assert(ext_equal(z.words()[n]@,ascii_column(PROGRAM_PREFIX@))) by {
+            assert forall |j:int| 0 <= j < PROGRAM_PREFIX@.len() implies
+                z.words()[n]@[j] == (#[trigger] PROGRAM_PREFIX@[j]) as u64 by {}
+        }
+    }
+
+    proof fn ordinary_save_name()
+        ensures ascii_column(main_prefix())+ascii_column(RUST_EXTENSION@)
+            == ascii_column(crate::procedure::RUST_NAME@),
+    {
+        crate::procedure::rust_output_name();
+        let a = main_prefix();
+        let b = RUST_EXTENSION@;
+        assert(a+b == crate::procedure::RUST_NAME@);
+        assert(ascii_column(a)+ascii_column(b) =~= ascii_column(a+b));
+    }
+}
+
+impl RenderLoop {
+    /// Follow the preloaded ordinary path to the save instruction. The
+    /// VM prefix and the rendering witnesses share their launch and the
+    /// writer boundary. We do not require that the host can run to exit.
+    #[verifier::spinoff_prover]
+    pub proof fn ordinary_save_rust(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,t:u64,row:usize,
+        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,
+        launch:RowTrace,table:RowTrace,run:RenderParse,init:RenderRuntime,copy:SumPart,tail:RenderPublish,
+        v:Seq<RowPoint>,i:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i && i+10 < v.len(), v[0] == launch.points[0],
+            v[0].files.rust.is_none(), v[i] == tail.writer,
+            launch.main_ordinary_steps(fs,bytes,main,names,table,run.scan),
+            launch.ready[0].stack.last().value == 0, ({
+                let h = v[0].heaps.last();
+                &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
+            }),
+            ordered_publication_code(fs,bytes,main,names,ordered,render),
+            render_runtime_code(fs,bytes,render,machine), render_writes(fs,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
+            render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
+            run.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            run.returning(fs,parse,render), run.guard(fs,render,init.body.at[13]),
+            init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
+            copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
+            self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
+        ensures run.scan.render_input(fs,render,parse,source), init.first(),
+            0 < nodes.len() == self.visits.len() && run.parse_cost() >= 0,
+            t == v[0].heaps.last().words().len()+36, ({
+            let rust = runtime + crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            let j = i+10;
+            let a = v[j];
+            let s = a.active.vm.stack;
+            let h = a.heaps.last();
+            let cost = run.parse_cost()+346int*nodes.len()+init.machine_cost()+316;
+            &&& a.active.kind(fs) == Kind::Op(24) && a.active.vm.frame.pc == 10 && s.len() == 2
+            &&& h.words()[s[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@)
+            &&& h.words()[s[1].value as int]@ == ascii_column(rust)
+            &&& a.active.vm.fuel+cost == v[0].active.vm.fuel
+            &&& j+1 < v.len() ==> {
+                &&& file_source(fs,v,j,false,rust)
+                &&& v[j+1].active.vm.frame.pc == 11 && v[j+1].active.vm.stack.len() == 0
+                &&& v[j+1].active.vm.fuel+cost+3 == v[0].active.vm.fuel
+                &&& v[j+1].files.nodes == a.files.nodes
+                &&& forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust)
+            }
+        }),
+    {
+        launch.ordinary_save_request(fs,bytes,main,names,render,table,run,source,runtime);
+        self.render_parse_publish(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,t,row,
+            source,cells,nodes,obs,views,runtime,main_prefix(),run,init,copy,tail);
+        let w = v[i];
+        let l = w.active.slots;
+        let z = w.heaps.last();
+        let a = v[i+10];
+        let args = a.active.vm.stack;
+        let h = a.heaps.last();
+        let rust = runtime + crate::business_render::statement_body(
+            crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+        assert(w.active.vm.stack.len() == 0);
+        RowTrace::ordinary_save_inputs(fs,bytes,v,i);
+        RowTrace::ordinary_save_name();
+        assert(args[0].value == z.words().len() && args[1] == l[2]);
+        assert(h.words()[args[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@));
+        assert(h.words()[args[1].value as int]@ == ascii_column(rust));
+        if i+11 < v.len() { RowTrace::ordinary_save_file(fs,bytes,v,i+10,rust); }
+    }
+}
+
 /// A segment includes its source, seven numeric fields, publication in
 /// parts and the status selected by the observed rule search.
 pub struct OrderedPart {
@@ -34417,25 +34648,34 @@ impl OrderedScan {
         &&& i+1 < self.parts.len() ==> src < self.at(i+1).heaps.last().words().len()
     }
 
+    // The record width depends on the seven numbers and the status
+    // alone. Keep decimal expansion independent of the execution trace.
+    #[verifier::spinoff_prover]
+    proof fn ordered_size_record(rank:u64,first:u64,rows:u64,base:u64,steps:u64,start:u64,end:u64,halt:bool)
+        requires rank < 16, first <= 4096, rows <= 4096, base <= 2048, steps <= 128,
+        ensures (OrderedIndex::text(rank,first,rows,base,steps,start,end)+OrderedExit::suffix(halt)).len() <= 80,
+    {
+        crate::business_bounds::decimal_counter(rank);
+        crate::business_bounds::decimal_counter(first);
+        crate::business_bounds::decimal_counter(rows);
+        crate::business_bounds::decimal_counter(base);
+        crate::business_bounds::decimal_counter(steps);
+        crate::business_bounds::decimal_word(start);
+        crate::business_bounds::decimal_word(end);
+        assert(OrderedExit::suffix(halt).len() <= 10);
+    }
+
+    #[verifier::spinoff_prover]
     proof fn ordered_size_index(self,i:int)
         requires 0 <= i < self.parts.len(), self.parts.len() <= 16, self.entry(i),
             self.at(i).active.slots[8].value <= 4096,
             self.after((i+1) as nat).active.slots[8].value <= 4096,
         ensures self.parts[i].row().len() <= 80,
     {
-        // Five counters fit four digits each. The two states are full
-        // words. Include six spaces and the complete status through LF.
         let l = self.at(i).active.slots;
         let m = self.after((i+1) as nat).active.slots;
-        assert(vstd::arithmetic::power::pow(10,4) == 10000) by(compute_only);
-        crate::business_bounds::decimal_bound(i as u64,4);
-        crate::business_bounds::decimal_bound(l[8].value,4);
-        crate::business_bounds::decimal_bound((m[8].value-l[8].value) as u64,4);
-        crate::business_bounds::decimal_bound(l[9].value,4);
-        crate::business_bounds::decimal_bound((m[9].value-l[9].value) as u64,4);
-        crate::business_bounds::decimal_word(l[5].value);
-        crate::business_bounds::decimal_word(m[5].value);
-        assert(OrderedExit::suffix(i+1 == self.parts.len()).len() <= 10);
+        Self::ordered_size_record(i as u64,l[8].value,(m[8].value-l[8].value) as u64,
+            l[9].value,(m[9].value-l[9].value) as u64,l[5].value,m[5].value,i+1 == self.parts.len());
     }
 
     #[verifier::spinoff_prover]
@@ -36022,8 +36262,8 @@ impl RowTrace {
     // A data instruction in the publication suffix cannot call or
     // return. Its successor is the very next PC in the same frame.
     #[verifier::spinoff_prover]
-    proof fn publish_next(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
-        requires self.kept_path(fs,bytes,t,t as nat+1), 0 <= i < self.ready.len(),
+    proof fn publish_next(self,fs:Seq<Function>,bytes:Seq<u8>,i:int)
+        requires 0 <= i < self.ready.len(), self.edge(fs,bytes,i),
             self.points[i].active.kind(fs) is Local || self.points[i].active.kind(fs) is Op
                 || self.points[i].active.kind(fs) is Text,
         ensures self.points[i].moved(fs,bytes,self.points[i+1],self.ready[i]), ({
@@ -36068,12 +36308,12 @@ impl RowTrace {
     {
         let i = self.ready.len()-22;
         let p = self.points;
-        self.publish_next(fs,bytes,t,i);
-        self.publish_next(fs,bytes,t,i+1);
-        self.publish_next(fs,bytes,t,i+2);
+        self.publish_next(fs,bytes,i);
+        self.publish_next(fs,bytes,i+1);
+        self.publish_next(fs,bytes,i+2);
         self.table_prefix(fs,bytes,t,t as nat+1,(i+2) as nat);
         p[i+2].literal_bytes(fs,bytes,p[i+3],self.ready[i+2],PART_EXTENSION@);
-        self.publish_next(fs,bytes,t,i+3);
+        self.publish_next(fs,bytes,i+3);
         let a = p[i+4];
         let b = p[i+5];
         assert(self.edge(fs,bytes,i+4));
@@ -36119,7 +36359,7 @@ impl RowTrace {
                 else if k == 2 || k == 3 || k == 4 || k == 6 || k == 7 {}
                 else if k == 9 || k == 10 || k == 12 || k == 13 || k == 15 {}
             }
-            self.publish_next(fs,bytes,t,i+k-1);
+            self.publish_next(fs,bytes,i+k-1);
             if k == 1 { a.allocate_word(fs,bytes,b,self.ready[i]); }
             if let Kind::Local(x) = op {
                 match x {
@@ -36171,9 +36411,9 @@ impl RowTrace {
         ensures i == self.ready.len(),
     {
         if i < self.ready.len() {
-            self.publish_next(fs,bytes,t,i);
-            self.publish_next(fs,bytes,t,i+1);
-            self.publish_next(fs,bytes,t,i+2);
+            self.publish_next(fs,bytes,i);
+            self.publish_next(fs,bytes,i+1);
+            self.publish_next(fs,bytes,i+2);
             let a = self.points[i+3];
             assert(i+3 < self.ready.len());
             assert(a.callers.len() == self.points[i].callers.len());
@@ -36199,15 +36439,15 @@ impl RowTrace {
         assert(self.edge(fs,bytes,0));
         assert(p[0].call(fs,p[1]));
         let r = self.publish_first_return(fs,bytes,t,1);
-        self.publish_next(fs,bytes,t,r);
-        self.publish_next(fs,bytes,t,r+1);
-        self.publish_next(fs,bytes,t,r+2);
-        self.publish_next(fs,bytes,t,r+3);
+        self.publish_next(fs,bytes,r);
+        self.publish_next(fs,bytes,r+1);
+        self.publish_next(fs,bytes,r+2);
+        self.publish_next(fs,bytes,r+3);
         assert(r+4 < self.ready.len());
         assert(self.edge(fs,bytes,r+4));
         assert(p[r+4].call(fs,p[r+5]));
         self.publish_finish(fs,bytes,t,r+5);
-        self.publish_next(fs,bytes,t,r+21);
+        self.publish_next(fs,bytes,r+21);
         if self.first_at(272) {
             assert(p[r+22].active.vm.frame.pc == 272);
             assert(r+22 == self.ready.len());
@@ -36262,8 +36502,8 @@ impl RowTrace {
         }),
     {
         self.publish_pc(fs,bytes,t,i,k-2);
-        self.publish_next(fs,bytes,t,i+k-2);
-        self.publish_next(fs,bytes,t,i+k-1);
+        self.publish_next(fs,bytes,i+k-2);
+        self.publish_next(fs,bytes,i+k-1);
         let a = self.points[i+k-2].active;
         let b = self.points[i+k-1].active;
         let c = self.points[i+k].active;
@@ -36284,7 +36524,7 @@ impl RowTrace {
             self.points[i].active.vm.stack.last().value == 0,
         ensures self.points[i].heaps.last().edited(&self.points[i+1].heaps.last(),src as usize,seq![]),
     {
-        self.publish_next(fs,bytes,t,i);
+        self.publish_next(fs,bytes,i);
         let a = self.points[i];
         let v = a.active.vm;
         let h = &a.heaps.last();
@@ -36365,8 +36605,8 @@ impl RowTrace {
     // The two name fragments are read from the actual writer slots.
     // Reuse the append lemma: cat does not consult the program text.
     #[verifier::spinoff_prover]
-    proof fn publish_cat(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,j:int,k:usize)
-        requires self.kept_path(fs,bytes,t,t as nat+1), 0 <= j && j+2 < self.ready.len(),
+    proof fn publish_cat(self,fs:Seq<Function>,bytes:Seq<u8>,j:int,k:usize)
+        requires self.ordered_edges(fs,bytes), 0 <= j && j+2 < self.ready.len(),
             self.points[j].active.vm.stack.len() == self.points[j].active.vm.frame.base,
             self.points[j].active.slots.len() == 4, k < 2,
             self.points[j].heaps.len() > 0, self.points[j].heaps.last().valid(),
@@ -36386,14 +36626,14 @@ impl RowTrace {
             let dst = a.active.slots[3].value;
             let src = a.active.slots[k as int].value;
             &&& b.heaps.len() > 0 && z.valid() && b.active.slots == a.active.slots
-            &&& b.active.vm.stack.len() == b.active.vm.frame.base
+            &&& b.active.vm.stack.len() == b.active.vm.frame.base && b.active.vm.frame.base == a.active.vm.frame.base
             &&& b.active.vm.frame.pc == a.active.vm.frame.pc+3 && b.active.id == a.active.id
             &&& h.edited(&z,dst as usize,h.words()[dst as int]@+h.words()[src as int]@)
         }),
     {
-        self.publish_next(fs,bytes,t,j);
-        self.publish_next(fs,bytes,t,j+1);
-        self.publish_next(fs,bytes,t,j+2);
+        self.publish_next(fs,bytes,j);
+        self.publish_next(fs,bytes,j+1);
+        self.publish_next(fs,bytes,j+2);
         let a = self.points[j+2];
         let b = self.points[j+3];
         let v = a.active.vm;
@@ -36410,8 +36650,8 @@ impl RowTrace {
     }
 
     #[verifier::spinoff_prover]
-    proof fn publish_filename(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
-        requires self.kept_path(fs,bytes,t,t as nat+1), 0 <= i && i+16 < self.ready.len(),
+    proof fn publish_filename(self,fs:Seq<Function>,bytes:Seq<u8>,i:int)
+        requires self.ordered_edges(fs,bytes), 0 <= i && i+10 <= self.ready.len(),
             publish_code(fs,self.points[i].active.id), self.points[i].active.vm.frame.pc == 0,
             self.points[i].active.slots.len() == 4,
             self.points[i].active.vm.frame.base == self.points[i].active.vm.stack.len(),
@@ -36422,14 +36662,21 @@ impl RowTrace {
             let h = self.points[i].heaps.last();
             let l = self.points[i].active.slots;
             let z = self.points[i+10].heaps.last();
+            let b = self.points[i+10];
+            let s = b.active.vm.stack;
+            &&& b.active.kind(fs) == Kind::Op(24) && b.active.vm.frame.pc == 10
+            &&& b.active.vm.frame.base == self.points[i].active.vm.frame.base
+            &&& s.len() == b.active.vm.frame.base+2 && s.last() == l[2]
+            &&& s[s.len()-2].value == h.words().len() && b.heaps.len() > 0 && z.valid()
+            &&& retains(&h,&z,0,h.words().len())
             &&& h.words().len() < z.words().len()
             &&& z.words()[h.words().len() as int]@ == h.words()[l[0].value as int]@ + h.words()[l[1].value as int]@
         }),
     {
         let p = self.points;
-        self.publish_next(fs,bytes,t,i);
+        self.publish_next(fs,bytes,i);
         p[i].allocate_word(fs,bytes,p[i+1],self.ready[i]);
-        self.publish_next(fs,bytes,t,i+1);
+        self.publish_next(fs,bytes,i+1);
         let l = p[i].active.slots;
         let h = p[i].heaps.last();
         let n = h.words().len() as int;
@@ -36438,12 +36685,18 @@ impl RowTrace {
         assert(p[i+2].active.slots[3].value == n);
         assert(a.words()[l[0].value as int] == h.words()[l[0].value as int]);
         assert(a.words()[l[1].value as int] == h.words()[l[1].value as int]);
-        self.publish_cat(fs,bytes,t,i+2,0);
+        self.publish_cat(fs,bytes,i+2,0);
         assert(b.words()[l[1].value as int] == a.words()[l[1].value as int]);
         assert(ext_equal(b.words()[n]@,h.words()[l[0].value as int]@));
-        self.publish_cat(fs,bytes,t,i+5,1);
-        self.publish_next(fs,bytes,t,i+8);
-        self.publish_next(fs,bytes,t,i+9);
+        self.publish_cat(fs,bytes,i+5,1);
+        self.publish_next(fs,bytes,i+8);
+        self.publish_next(fs,bytes,i+9);
+        let z = p[i+10].heaps.last();
+        assert forall |j:int| 0 <= j < n implies #[trigger] z.words()[j] == h.words()[j] by {
+            assert(a.words()[j] == h.words()[j]);
+            assert(b.words()[j] == a.words()[j]);
+        }
+        assert(p[i+10].active.vm.stack[p[i+10].active.vm.frame.base as int] == p[i+9].active.vm.stack.last());
     }
 }
 
@@ -36505,7 +36758,7 @@ impl RowTrace {
         }
         self.publish_before(fs,bytes,t,prefix,i);
         self.table_prefix(fs,bytes,t,t as nat+1,i as nat);
-        self.publish_filename(fs,bytes,t,i);
+        self.publish_filename(fs,bytes,i);
         self.publish_operands(fs,bytes,t,i,10);
         assert(p[i].heaps.last().words()[prefix as int]@ == ordered_prefix(part));
     }
