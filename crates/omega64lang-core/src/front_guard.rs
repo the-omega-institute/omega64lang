@@ -46370,6 +46370,7 @@ impl ClockSelect {
 
     // Below three divisions the caller invokes up to two guard tests.
     // At three it reads the divisor parity accumulated by the loop.
+    #[verifier::spinoff_prover]
     proof fn small_clock_ticks(self)
         requires 1 <= self.start().active.slots[11].value < 4,
             self.trial_cost() <= 2765+448*self.start().active.slots[11].value,
@@ -47497,6 +47498,7 @@ proof fn zero_odd(a:u64,b:u64)
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn zero_height(a:u64,b:u64,c:u64,ha:u64,hb:u64)
     requires 0 < c < b < a,c == a%b, a & 1 == 1,b & 1 == 1,c & 1 == 1,
         ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,!pair_seen(a,b,12),
@@ -47537,6 +47539,7 @@ proof fn zero_height(a:u64,b:u64,c:u64,ha:u64,hb:u64)
 
 // Missing both 100 and 101 rules out every bit set in the final
 // trial word but clear in the divisor, regardless of the difference.
+#[verifier::spinoff_prover]
 proof fn subset_remainder(a:u64,b:u64)
     requires b > 0,!last_seen(a,b,12),!last_seen(a,b,13),
     ensures ((a%b) as u64) & b == (a%b) as u64,
@@ -47602,6 +47605,7 @@ proof fn subset_edge(a:u64,b:u64,c:u64,q:u64)
             a & 127 == (q & 127).wrapping_mul(b & 127).wrapping_add(c & 127) & 127;
 }
 
+#[verifier::spinoff_prover]
 proof fn subset_height(a:u64,b:u64,c:u64,ha:u64,hb:u64)
     requires 0 < c < b < a,c == a%b,a & b == b,b & c == c,
         a & 1 == 1,b & 1 == 1,c & 1 == 1,
@@ -47635,6 +47639,7 @@ proof fn subset_height(a:u64,b:u64,c:u64,ha:u64,hb:u64)
 
 // The final ordered pair has height at least one. Even the largest
 // initial allowance 63+21+21 cannot pay for fifteen earlier steps.
+#[verifier::spinoff_prover]
 proof fn subset_length(a:u64,b:u64,ha:u64)
     requires 0 < b < a,a & b == b,a & 1 == 1,ha < 64,a >> ha == 1,
         !last_seen(a,b,12),!last_seen(a,b,13),
@@ -47666,6 +47671,7 @@ spec fn zero_history(i:int,a:u64,b:u64,ha:u64) -> bool {
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn zero_advance(i:int,a:u64,b:u64,ha:u64,hb:u64)
     requires i >= 0,a > 0,b > 0,ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,
         0 < a%b,!last_seen(a,b,12),!scan_target(a,b,0,1,12),zero_history(i,a,b,ha),
@@ -47695,6 +47701,7 @@ spec fn zero_remaining(i:int) -> int
     if i >= 17 {0} else {zero_rate(zero_cap(i))-40+zero_remaining(i+1)}
 }
 
+#[verifier::spinoff_prover]
 proof fn zero_reserve(i:int)
     requires 0 <= i <= 17,
     ensures zero_remaining(i) >= 0,i <= 15 ==> zero_remaining(i) >= 927,
@@ -47707,6 +47714,7 @@ proof fn zero_reserve(i:int)
 // The last two nonterminal charges (542-40 and 465-40) are
 // unavailable on chains of length at most sixteen. Each earlier
 // general call also replaces at least 248 ticks of the 100 suffix.
+#[verifier::spinoff_prover]
 proof fn subset_reserve(i:int)
     requires 1 <= i <= 15,
     ensures zero_remaining(i) <= 14500-248*(i-1),
@@ -47726,6 +47734,7 @@ spec fn zero_budget(i:int,ha:u64) -> int {
     zero_remaining(i)+125+40*(if i == 0 {65int} else {ha+1})
 }
 
+#[verifier::spinoff_prover]
 proof fn zero_prices(i:int,a:u64,b:u64,ha:u64,hb:u64,paid:int,more:bool)
     requires 0 <= i <= 17,a > 0,b > 0,ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,
         zero_history(i,a,b,ha), more ==> i < 17 && zero_history(i+1,b,(a%b) as u64,hb),
@@ -47787,6 +47796,7 @@ spec fn shift_balance(i:int,ha:u64) -> int {
     if i == 0 {63int} else {ha-1}
 }
 
+#[verifier::spinoff_prover]
 proof fn last_continue(i:int,b:u64,ha:u64,hb:u64)
     requires 0 <= i,b > 0,hb < 64,b >> hb == 1,
         i > 0 ==> hb < ha && ha+hb+5*(i-1) <= 140,
@@ -47861,6 +47871,7 @@ spec fn last_budget(i:int,ha:u64,q:int) -> int {
     126+40*shift_balance(i,ha)+last_balance(i+q)-last_balance(20+q)
 }
 
+#[verifier::spinoff_prover]
 proof fn mixed_prices(i:int,ha:u64,hb:u64)
     requires 0 <= i <= 20, ha < 64,hb < 64,i > 0 ==> hb < ha,
     ensures ({
@@ -48129,6 +48140,8 @@ proof fn dual_second(a:u64,b:u64,c:u64,q:u64)
             (q == 4*h && add == 0) || (q == 4*h+2 && add == b);
     assert(2*b*h >= 0) by(nonlinear_arith);
     assert(y.wrapping_add(add) == y+add);
+    vstd::arithmetic::mul::lemma_mul_is_commutative(2*b,h as int);
+    assert(x == (h as int)*(2*b)+(y+add));
     lemma_fundamental_div_mod_converse(x as int,2*b,h as int,y+add);
     crate::division_proof::trial_exact(a,b,1);
 }
@@ -48166,6 +48179,7 @@ proof fn dual_start(a:u64,b:u64,hb:u64,s:int)
             c == (if n < b {n} else {n.wrapping_sub(b)});
 }
 
+#[verifier::spinoff_prover]
 proof fn dual_advance(i:int,a:u64,b:u64,ha:u64,hb:u64,s:int)
     requires i > 0,a > 0,b > 0,ha < 64,hb < 64,a >> ha == 1,b >> hb == 1,
         0 < a%b,!last_seen(a,b,12),!last_seen(a,b,15),!scan_target(a,b,0,1,12),
@@ -48222,6 +48236,7 @@ spec fn dual_remaining(i:int,s:int) -> int
     if i >= 17 {0} else {zero_rate(dual_cap(i,s))-40+dual_remaining(i+1,s)}
 }
 
+#[verifier::spinoff_prover]
 proof fn dual_reserve(i:int,s:int)
     requires 1 <= i <= 17,0 <= s <= 1,
     ensures dual_remaining(i,s) >= 0,
@@ -48246,6 +48261,7 @@ spec fn dual_budget(i:int,s:int,h:u64) -> int {
     } else {dual_remaining(i,s)}
 }
 
+#[verifier::spinoff_prover]
 proof fn dual_prices(i:int,a:u64,b:u64,ha:u64,hb:u64,s:int,paid:int,more:bool)
     requires 0 <= s <= 1,2-s <= i <= 17,a > 0,b > 0,ha < 64,hb < 64,
         a >> ha == 1,b >> hb == 1,dual_history(i,a,b,ha,s),
@@ -48278,6 +48294,7 @@ proof fn dual_prices(i:int,a:u64,b:u64,ha:u64,hb:u64,s:int,paid:int,more:bool)
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn dual_conversion(t:int,h:u64)
     requires 1 <= t <= 2,0 < h <= 64-t,
     ensures 1870*t+58*(if h < 62 {62-h} else {0int})+dual_budget(t,2-t,h) <= 18658,
@@ -48292,6 +48309,7 @@ proof fn dual_conversion(t:int,h:u64)
 
 // For a conversion to 111, the last three nonterminal rates are
 // unused. If the divisor is short, charge the actual grouped rate.
+#[verifier::spinoff_prover]
 proof fn dual_last(t:int,a:u64,b:u64,h:u64,price:int)
     requires 1 <= t <= 2,0 < h <= 64-t,b >> h == 1,
         price <= 1870,price <= group_body(a,b),
@@ -48331,6 +48349,7 @@ proof fn blank_remainder(a:u64,b:u64)
 }
 
 // Count factors of two without assuming the original divisor odd.
+#[verifier::spinoff_prover]
 proof fn blank_product(q:u64,b:u64,p:u64)
     requires q > 0,b > 0,p == q*b,
     ensures first_one(p) == first_one(q)*first_one(b),
@@ -48371,6 +48390,7 @@ spec fn blank_min(n:int) -> int
     else {(blank_min(n-2)+1)*blank_min(n-1)+blank_min(n-2)}
 }
 
+#[verifier::spinoff_prover]
 proof fn blank_step(a:u64,b:u64,c:u64,t:u64,n:int)
     requires low_part(a,b),low_part(b,c),c == a%b,t == first_one(b),t > 0,
         2 <= n <= 9,blank_min(n-1) > 0,blank_min(n-2) > 0,
@@ -48398,6 +48418,7 @@ proof fn blank_step(a:u64,b:u64,c:u64,t:u64,n:int)
         requires q >= v+1,b >= u*t,c >= v*t,a == q*b+c,t > 0,u > 0,v > 0;
 }
 
+#[verifier::spinoff_prover]
 proof fn blank_suffix(a:u64,b:u64)
     requires low_part(a,b),!last_seen(a,b,12),!last_seen(a,b,13),!last_seen(a,b,15),
     ensures ({
@@ -48432,6 +48453,7 @@ proof fn blank_suffix(a:u64,b:u64)
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn blank_limit(x:u64,y:u64,m:u64)
     requires 4 <= m < 19,m == crate::native_k5::divisions(x,y),
         last_trials(x,y,trial_start_mask(x,y,m),false).0 == 20224,
@@ -48500,6 +48522,7 @@ proof fn double_suffix(a:u64,b:u64,ha:u64,hb:u64)
 
 // The initial pair may be inverted. Charge it in full and begin the
 // strict width recurrence only after its remainder has been taken.
+#[verifier::spinoff_prover]
 proof fn double_limit(x:u64,y:u64,m:u64)
     requires 4 <= m < 28,m == crate::native_k5::divisions(x,y),double_absent(x,y),
     ensures m <= 9,clock_group_bound(x,y,m) <= 17100,
@@ -48523,6 +48546,7 @@ pub open spec fn clock_111_bound(x:u64,y:u64,m:u64) -> int {
 // The 19..21 preset already contains 100. Final trials can only
 // add 101 or 111 to it, so the mixed price closes the last case
 // in that entire range, independently of the original inputs.
+#[verifier::spinoff_prover]
 proof fn preset_outcomes(a:u64,b:u64,s:u64)
     requires s == 24320 || s == 32512 || s == 57088,
     ensures ({
@@ -48542,6 +48566,7 @@ proof fn preset_outcomes(a:u64,b:u64,s:u64)
 }
 
 // With the 0x4f00 seed, only 100, 101 and 111 can change.
+#[verifier::spinoff_prover]
 proof fn three_bit_preset_outcomes(a:u64,b:u64,s:u64)
     requires s & !45056u64 == 20224, s != 65280,
     ensures ({
@@ -49186,6 +49211,7 @@ proof fn full_slot(slot:u64)
     assert(65280u64 & (1u64 << slot) != 0) by(bit_vector) requires 8 <= slot < 16;
 }
 
+#[verifier::spinoff_prover]
 pub proof fn pair_seen_exact(a:u64,b:u64,sel:u64,slot:u64)
     requires b > 0,8 <= slot < 16,
     ensures slot_set(crate::division_proof::trial_board(sel,a,b,64),slot)
