@@ -1193,7 +1193,7 @@ pub proof fn same_source_graph(
 )
     requires bound_rows(s, cells, nodes, obs, views),
         inputs(s, expected, other, goals, crate::business_verdict::names()),
-    ensures nodes == other,
+    ensures nodes == other, matches_target(expected, nodes, goals),
 {
     same_remaining(s, crate::business_verdict::names(), nodes, obs, other, goals, false, 0, 0);
     vstd::assert_seqs_equal!(nodes, other);
