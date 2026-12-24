@@ -6612,6 +6612,26 @@ pub fn advance_operation(
     (op, control)
 }
 
+/// Callbacks can count instructions and time seals. They cannot change VM
+/// state, choose an edge, or turn a failed instruction into a successful one.
+pub trait ReplayObserver {
+    fn instruction(&mut self, kind: Kind, depth: usize, rows: usize);
+    fn data(&mut self, op: &Operation, ordinal: usize);
+    fn control(&mut self, status: &DispatchStatus, ordinal: usize);
+    fn moved(&mut self, local: usize, combined: usize);
+    fn finishing(&mut self);
+}
+
+pub enum DriveFault {
+    Fetch(usize, crate::procedure::FetchFault),
+    Enter(usize, usize, Option<crate::control::Fault>),
+    Data(usize, usize, Operation),
+    Control(usize, usize, Kind, usize, Result<crate::control::ReplayProgress<ReplayWord>,
+        crate::scalar_closure::SealFault>),
+    Limit(usize, usize),
+    Finish(crate::procedure::FinishFault),
+}
+
 const ROUND: [Kind;56] = {
     use Kind::{Local as L, Op};
     use Local::{Get,Push,Set};
