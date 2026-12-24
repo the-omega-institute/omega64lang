@@ -55,7 +55,7 @@ struct ParseVisit {
 struct SelectorTrace {
     parent: usize,
     parent_frame_start: usize,
-    cuts: [usize; 4],
+    cuts: Vec<usize>,
     steps: Vec<SelectorStep>,
 }
 
@@ -1361,7 +1361,7 @@ mod call_regressions {
     fn traced_interpreter(functions: &[Function], fuel: usize) -> Interpreter<'_> {
         let mut vm = interpreter(functions, fuel);
         vm.stats.selector = Some(SelectorTrace {
-            parent: functions.len() - 1, parent_frame_start: 0, cuts: [usize::MAX; 4], steps: Vec::new(),
+            parent: functions.len() - 1, parent_frame_start: 0, cuts: Vec::new(), steps: Vec::new(),
         });
         vm
     }
@@ -6036,7 +6036,9 @@ mod call_regressions {
         if checked_selector_frame(fs, steps, 0, trace.parent, entry, entry_ticks)?.0 != steps.len() {
             return Err("extra steps after selector return".into());
         }
-        let [a, b, c, resume] = trace.cuts;
+        let &[a, b, c, resume] = trace.cuts.as_slice() else {
+            return Err("expected four selector positions".into());
+        };
         let mut cuts = steps.iter().enumerate().filter_map(|(i, step)| {
             step.cut.as_ref().map(|cut| (i, step, cut))
         });
@@ -6116,7 +6118,7 @@ mod call_regressions {
         stack.insert(0, prefix);
         let entry = vm.stats.ticks + fs[parent].args;
         vm.stats.selector = Some(SelectorTrace {
-            parent, parent_frame_start: 0, cuts: [55, 105, 117, 118], steps: Vec::new(),
+            parent, parent_frame_start: 0, cuts: vec![55, 105, 117, 118], steps: Vec::new(),
         });
         vm.call(fs.len() - 1, parent, ROOT_FRAME, &mut stack, |err| err).unwrap();
         let mut trace = vm.stats.selector.unwrap();
@@ -6242,7 +6244,7 @@ mod call_regressions {
             let entry_ticks = vm.stats.ticks + graph[id].args;
             vm.fuel = budget - vm.stats.ticks;
             vm.stats.selector = Some(SelectorTrace {
-                parent: id, parent_frame_start: 0, cuts: [a, b, call, resume], steps: Vec::new(),
+                parent: id, parent_frame_start: 0, cuts: vec![a, b, call, resume], steps: Vec::new(),
             });
             let status = vm.call(graph.len() - 1, id, ROOT_FRAME, &mut stack, |e| e);
             assert_eq!(vm.stats.ticks + vm.fuel, budget);
@@ -8278,6 +8280,62 @@ mod call_regressions {
         ordinary_render_exits_only_after_break(fs, done+32, outer+24, rust, rows, &intro);
     }
 
+    fn check_ordinary_row_call(
+        vm: &Interpreter<'_>, head: usize, next: usize, row: usize, op: u64, rust: usize, cursor: Word,
+    ) {
+        let fs = vm.functions;
+        let render = front_id(fs, "fn render ");
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let start = steps[head].ticks+11;
+        let call = head+23;
+        let resume = next-6;
+        let returned = start+29+297;
+        for (j, cost) in [0,1,2,6,7,8,9,10,14,15,19,23,24,25,26,27,28,29].into_iter().enumerate() {
+            let s = &steps[head+6+j];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks), (render, 116, 39+j, start+cost));
+        }
+        for (j, cost) in [0,2,3,4,8,9].into_iter().enumerate() {
+            let s = &steps[resume+j];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks), (render, 116, 57+j, returned+cost));
+        }
+        // Both lookups are in the caller. The first yields a one-based opcode,
+        // the second uses its zero-based index in the name table.
+        let stack = |pc: usize| {
+            let i = if pc <= 56 { head+6+(pc-39) } else { resume+(pc-57) };
+            steps[i].cut.as_ref().unwrap().stack.as_slice()
+        };
+        assert_eq!(stack(41), [cursor, literal(11)]);
+        let index = stack(42)[0];
+        assert_eq!((index.value, index.origin.is_some()), (row as u64, true));
+        assert_eq!(stack(46), [literal(7), literal(42), cursor]);
+        assert_eq!(stack(47), [literal(7), literal(op)]);
+        assert_eq!(stack(48), [literal(7), literal(op), literal(1)]);
+        let offset = stack(49)[1];
+        assert_eq!(stack(49)[0], literal(7));
+        assert_eq!((offset.value, offset.origin.is_some()), (op-1, true));
+        let name = literal(7 + op);
+        assert_eq!(vm.heap.buffers()[7][offset.value as usize], name.value);
+        assert_eq!(vm.bytes(name.value).unwrap(), ["plus", "times"][row].as_bytes());
+        assert_eq!(stack(50), [name]);
+        assert_eq!(stack(56), [literal(rust as u64), index, name, literal(42), cursor]);
+        let child = front_id(fs, "fn rust_row ");
+        let frame = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        assert_eq!(checked_selector_frame(fs, steps, call+1, child, frame, start+29+5),
+            Ok((resume, returned)));
+        let end = steps[call].after.unwrap();
+        assert_eq!((end.next, end.end, end.ticks), (Some(57), resume, returned));
+        assert_eq!(stack(57), [literal(0)]);
+        assert!(stack(58).is_empty());
+        assert_eq!(stack(60), [cursor, literal(11)]);
+        let advanced = stack(61)[0];
+        assert_eq!((advanced.value, advanced.origin.is_some()), (cursor.value+11, true));
+        assert_eq!(steps[next+3].cut.as_ref().unwrap().stack[0], advanced);
+        let back = steps[next-1].after.unwrap();
+        assert_eq!((back.next, back.end, back.ticks), (Some(31), next, returned+9));
+        eprintln!("row={row} op={op} offset={offset:?} call={call} args={:?} resume={resume} next={next} advanced={advanced:?}",
+            stack(56));
+    }
+
     fn ordinary_render_exits_only_after_break(
         fs: &[Function], start: usize, head: usize, rust: usize, rows: &[u64], intro: &str,
     ) {
@@ -8286,7 +8344,9 @@ mod call_regressions {
         // Follow the same nested render in ordinary main through both rows and the exit test.
         let mut input = interpreter(fs, done);
         input.stats.selector = Some(SelectorTrace {
-            parent: render, parent_frame_start: 116, cuts: [34, 35, 36, 56], steps: Vec::new(),
+            parent: render, parent_frame_start: 116,
+            cuts: vec![34, 35, 36, 41, 42, 46, 47, 48, 49, 50, 56, 57, 58, 60, 61],
+            steps: Vec::new(),
         });
         let (vm, stack, err) = ordinary_render(input, COMPILER, PAIR_SOURCE);
         let steps = &vm.stats.selector.as_ref().unwrap().steps;
@@ -8295,7 +8355,7 @@ mod call_regressions {
         assert_eq!(rows.len(), 22);
         let mut heads = steps.iter().enumerate().filter_map(|(i, s)| {
             (s.id == render && s.frame_start == 116 && s.frame.pc == 31).then_some(i)
-        });
+        }).peekable();
         for row in 0..=2 {
             let i = heads.next().unwrap();
             if row == 0 {
@@ -8326,14 +8386,7 @@ mod call_regressions {
             let after = steps[i+5].after.unwrap();
             assert_eq!((after.next, after.end, after.ticks), (Some(branch), i+6, t+11));
             if row < 2 {
-                let call = &steps[i+23];
-                assert_eq!((call.frame.pc, call.ticks), (56, t+11+29));
-                let args = cut(23);
-                let index = args[1];
-                assert_eq!((index.value, index.origin.is_some()), (row as u64, true));
-                let name = literal(7 + rows[11*row]); // table 7 stores names at opcode offset 1..33
-                assert_eq!(args, [literal(rust as u64), index, name, literal(42), cursor]);
-                eprintln!("step={} ticks={} rust_row={args:?}", i+23, call.ticks);
+                check_ordinary_row_call(&vm, i, *heads.peek().unwrap(), row, rows[11*row], rust, cursor);
             } else {
                 // Break has a distinct step even though it costs zero ticks.
                 assert_eq!(fs[render].code[37].kind, Kind::Break(63));
@@ -9224,7 +9277,7 @@ mod call_regressions {
             let mut input = interpreter(program, save+extra);
             if extra == 3 {
                 input.stats.selector = Some(SelectorTrace {
-                    parent: render, parent_frame_start: 116, cuts: [36, 65, 66, 70], steps: Vec::new(),
+                    parent: render, parent_frame_start: 116, cuts: vec![36, 65, 66, 70], steps: Vec::new(),
                 });
             }
             let (vm, stack, err) = ordinary_render(input, code, PAIR_SOURCE);
