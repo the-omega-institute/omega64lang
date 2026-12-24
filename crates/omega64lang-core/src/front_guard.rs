@@ -24846,22 +24846,103 @@ impl RowTrace {
         &&& z.heaps.len() > 0 && z.heaps.last() == run.heap.last()
     }
 
+    // One projection for every numeric instruction in the parser slice.
+    // Its use still requires the actual function and PC at each site.
+    #[verifier::opaque]
+    spec fn parse_line_numbers(self,fs:Seq<Function>) -> bool {
+        forall |i:int| 0 <= i < self.ready.len() ==> {
+            let a = (#[trigger] self.points[i]).active;
+            matches!(a.kind(fs),Kind::Op(0..=11)) ==> self.column_add(fs,a.id,i)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_scan_numbers(self,fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,t:u64)
+        requires Self::ordinary_prefix(fs,bytes,v), self.ordinary_parse_slice(fs,v,t),
+        ensures self.parse_line_numbers(fs),
+    {
+        reveal(RowTrace::parse_line_numbers);
+        assert forall |i:int| 0 <= i < self.ready.len() implies ({
+            let a = (#[trigger] self.points[i]).active;
+            matches!(a.kind(fs),Kind::Op(0..=11)) ==> self.column_add(fs,a.id,i)
+        }) by {
+            let j = 120+i;
+            assert(self.points[i] == v[j] && self.points[i+1] == v[j+1]);
+            if let Kind::Op(n) = v[j].active.kind(fs) {
+                if n <= 11 {
+                    Self::launch_vm_step(fs,bytes,v,j);
+                    Self::ordinary_operation_at(fs,bytes,v,j);
+                    Self::launch_vm_numeric(fs,bytes,v[j],v[j+1],n);
+                }
+            }
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_line_pair(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int)
+        requires self.parse_line_numbers(fs), self.parse_steps(fs,bytes,t),
+            0 <= i && i+3 <= self.ready.len(), ({
+                let a = self.points[i].active;
+                let c = fs[a.id as int].code@;
+                let pc = a.vm.frame.pc as int;
+                &&& c[pc].kind is Local && c[pc+1].kind is Local
+                &&& c[pc+2].kind == Kind::Op(0) || c[pc+2].kind == Kind::Op(10)
+            }),
+        ensures self.column_add(fs,self.points[i].active.id,i+2),
+    {
+        self.ordinary(fs,bytes,t,i);
+        self.ordinary(fs,bytes,t,i+1);
+        reveal(RowTrace::parse_line_numbers);
+    }
+
+    // neg is called both by the loop guard and by the final empty test.
+    // Select its comparison from this invocation, even when values agree.
+    #[verifier::spinoff_prover]
+    proof fn parse_line_neg(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,neg:usize)
+        requires self.parse_line_numbers(fs), self.parse_steps(fs,bytes,t), neg_code(fs,neg),
+            0 <= i && i+4 <= self.ready.len(), self.points[i].active.kind(fs) == Kind::Call(neg),
+        ensures self.column_add(fs,neg,i+3),
+    {
+        assert(self.edge(fs,bytes,i));
+        assert(self.points[i].call(fs,self.points[i+1]));
+        self.parse_line_pair(fs,bytes,t,i+1);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_line_tests(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,i:int,neg:usize)
+        requires self.parse_line_numbers(fs), self.parse_steps(fs,bytes,t),
+            0 <= i && i+9 <= self.ready.len(),
+            parse_guard_code(fs,self.points[i].active.id,neg), self.points[i].active.vm.frame.pc == 4,
+        ensures self.column_add(fs,self.points[i].active.id,i+4), self.column_add(fs,neg,i+8),
+    {
+        self.ordinary(fs,bytes,t,i);
+        self.ordinary(fs,bytes,t,i+1);
+        self.ordinary(fs,bytes,t,i+2);
+        self.ordinary(fs,bytes,t,i+3);
+        self.ordinary(fs,bytes,t,i+4);
+        reveal(RowTrace::parse_line_numbers);
+        self.parse_line_neg(fs,bytes,t,i+5,neg);
+    }
+
+    // A recorded walk includes the scalar receipts. For ordinary input
+    // we first know just the layout, then prove the recorded walk from
+    // the numeric projection in the same induction as the line count.
     // Select the parser from the first state after allocation. Its identity
     // at the last read follows from the scan, including skipped lines.
     // Index the events by trace position. Neither the byte cursor nor the
     // line number is supplied for any iteration, including the last guard.
     #[verifier::opaque]
     spec fn parse_line_walk(self,fs:Seq<Function>,s:Seq<u8>,rows:Seq<ParseVisits>,
-        scan:ParseLines,n:int,k:int,p:int,start:int) -> bool
+        scan:ParseLines,n:int,k:int,p:int,start:int,recorded:bool) -> bool
         decreases scan.visits.len()-n,
     {
         let id = self.points[0].active.id;
         let neg = called_at(fs,id,9);
         &&& 0 <= start && start+11 <= self.ready.len()
-        &&& self.column_add(fs,id,start+4) && self.column_add(fs,neg,start+8)
+        &&& recorded ==> self.column_add(fs,id,start+4) && self.column_add(fs,neg,start+8)
         &&& if p >= s.len() {
             &&& n == scan.visits.len() && start+20 == self.ready.len()
-            &&& self.column_add(fs,neg,start+17)
+            &&& recorded ==> self.column_add(fs,neg,start+17)
         } else {
             let v = scan.visits[n];
             let j = v.store;
@@ -24870,14 +24951,14 @@ impl RowTrace {
             let skip = stop(s,p,end,Scan::Blank) == end;
             let next = if lf < s.len() {lf+1} else {lf};
             &&& 0 <= n < scan.visits.len() && v.inc == start+11
-            &&& self.column_add(fs,id,v.inc+2)
+            &&& recorded ==> self.column_add(fs,id,v.inc+2)
             &&& self.parse_line_scan(fs,scan,v)
             &&& if skip { v.advance == j+4 } else {
                 &&& 0 <= k < rows.len() && rows[k].load == j+4
                 &&& self.parse_line_extent(j+4,v.advance)
             }
-            &&& v.advance+5 <= self.ready.len() && self.column_add(fs,id,v.advance+2)
-            &&& self.parse_line_walk(fs,s,rows,scan,n+1,if skip {k} else {k+1},next,v.advance+5)
+            &&& v.advance+5 <= self.ready.len() && (recorded ==> self.column_add(fs,id,v.advance+2))
+            &&& self.parse_line_walk(fs,s,rows,scan,n+1,if skip {k} else {k+1},next,v.advance+5,recorded)
         }
     }
 
@@ -24885,6 +24966,11 @@ impl RowTrace {
     // the heap are allowed, including appends to the fresh rows table.
     pub closed spec fn parse_line_input(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
         row:usize,s:Seq<u8>,rows:Seq<ParseVisits>,scan:ParseLines) -> bool {
+        self.parse_line_observation(fs,bytes,t,row,s,rows,scan,true)
+    }
+
+    spec fn parse_line_observation(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,
+        row:usize,s:Seq<u8>,rows:Seq<ParseVisits>,scan:ParseLines,recorded:bool) -> bool {
         let args = scan.caller.active.vm.stack;
         let src = args[args.len()-2].value;
         &&& field_sites(fs,self.points[0].active.id,scan.line,scan.fields,row)
@@ -24892,7 +24978,7 @@ impl RowTrace {
         &&& self.parse_line_origin(fs,bytes,t,scan.caller,scan.entry)
         &&& token_bytes(&scan.entry.heaps.last(),src,s)
         &&& self.kept_path(fs,bytes,src,src as nat+1)
-        &&& self.parse_line_walk(fs,s,rows,scan,0,0,0,5)
+        &&& self.parse_line_walk(fs,s,rows,scan,0,0,0,5,recorded)
     }
 
     #[verifier::spinoff_prover]
@@ -25043,10 +25129,10 @@ impl RowTrace {
 
     #[verifier::spinoff_prover]
     proof fn parse_line_suffix(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,
-        rows:Seq<ParseVisits>,c:Seq<u64>,s:Seq<u8>,scan:ParseLines,n:int,k:int,p:int,start:int)
+        rows:Seq<ParseVisits>,c:Seq<u64>,s:Seq<u8>,scan:ParseLines,n:int,k:int,p:int,start:int,recorded:bool)
         requires self.parse_steps(fs,bytes,t), c.len() == 11*rows.len(),
             field_sites(fs,self.points[0].active.id,scan.line,scan.fields,row), parse_write_code(fs,row),
-            self.parse_line_walk(fs,s,rows,scan,n,k,p,start),
+            self.parse_line_walk(fs,s,rows,scan,n,k,p,start,recorded), recorded || self.parse_line_numbers(fs),
             crate::business_input::lines(s,c,p,k,n),
             0 <= n <= p <= s.len() <= 524288, 0 <= k <= rows.len(),
             self.parse_line_head(t,n,p,s.len(),start), ({
@@ -25054,7 +25140,7 @@ impl RowTrace {
                 &&& self.kept_path(fs,bytes,src,src as nat+1)
                 &&& token_bytes(&self.points[0].heaps.last(),src,s)
             }),
-        ensures ({
+        ensures self.parse_line_walk(fs,s,rows,scan,n,k,p,start,true), ({
             let z = self.points.last();
             &&& z.active.id == self.points[0].active.id
             &&& z.active.slots[2].value == t && z.active.slots[4].value == scan.visits.len()
@@ -25070,10 +25156,16 @@ impl RowTrace {
         let id = self.points[0].active.id;
         let neg = called_at(fs,id,9);
         self.parse_line_at(fs,bytes,t,s,start);
+        if !recorded { self.parse_line_tests(fs,bytes,t,start,neg); }
         self.parse_line_guard(fs,bytes,t,start,neg,s.len());
         if p == s.len() {
             assert(k == rows.len());
             self.parse_line_at(fs,bytes,t,s,start+12);
+            if !recorded {
+                self.ordinary(fs,bytes,t,start+12);
+                self.ordinary(fs,bytes,t,start+13);
+                self.parse_line_neg(fs,bytes,t,start+14,neg);
+            }
             self.parse_line_exit(fs,bytes,t,start+12,neg);
             assert(self.points.last() == self.points[start+20]);
             return;
@@ -25083,6 +25175,7 @@ impl RowTrace {
         let i = v.inc;
         let j = v.store;
         assert(self.points[i].active.slots[3].value == p);
+        if !recorded { self.parse_line_pair(fs,bytes,t,i); }
         self.increment_counter(fs,bytes,t,i,4,1);
         self.parse_line_at(fs,bytes,t,s,i+4);
         self.parse_line_decide(fs,bytes,t,row,s,p,scan,v);
@@ -25092,9 +25185,10 @@ impl RowTrace {
         let next = if lf < s.len() {lf+1} else {lf};
         let r = if skip {k} else {k+1};
         if !skip { self.parse_line_resume(fs,bytes,t,row,j+4,v.advance); }
+        if !recorded { self.parse_line_pair(fs,bytes,t,v.advance); }
         self.parse_line_advance(fs,bytes,t,v.advance);
         assert(self.parse_line_head(t,n+1,next,s.len(),v.advance+5));
-        self.parse_line_suffix(fs,bytes,t,row,rows,c,s,scan,n+1,r,next,v.advance+5);
+        self.parse_line_suffix(fs,bytes,t,row,rows,c,s,scan,n+1,r,next,v.advance+5,recorded);
         assert forall |h:int| k <= h < rows.len() implies
             #[trigger] self.parse_write_caller(t,row,rows[h],c[11*h+10]) by {
             if h < r { assert(!skip && h == k && rows[h].load == j+4); }
@@ -25104,11 +25198,11 @@ impl RowTrace {
     #[verifier::spinoff_prover]
     proof fn parse_line_callers(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,
         rows:Seq<ParseVisits>,c:Seq<u64>,s:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
-        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,scan:ParseLines)
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,scan:ParseLines,recorded:bool)
         requires parse_write_code(fs,row), c.len() == 11*rows.len(),
-            self.parse_line_input(fs,bytes,t,row,s,rows,scan),
+            self.parse_line_observation(fs,bytes,t,row,s,rows,scan,recorded), recorded || self.parse_line_numbers(fs),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
-        ensures self.parse_steps(fs,bytes,t),
+        ensures self.parse_steps(fs,bytes,t), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
             forall |k:int| 0 <= k < rows.len() ==>
                 #[trigger] self.parse_write_caller(t,row,rows[k],c[11*k+10]), ({
             let z = self.points.last();
@@ -25129,7 +25223,7 @@ impl RowTrace {
         assert(self.parse_steps(fs,bytes,t));
         self.parse_line_init(fs,bytes,t,called_at(fs,id,2));
         crate::business_input::bound_lines(s,c,nodes,obs,views);
-        self.parse_line_suffix(fs,bytes,t,row,rows,c,s,scan,0,0,0,5);
+        self.parse_line_suffix(fs,bytes,t,row,rows,c,s,scan,0,0,0,5,recorded);
     }
 
     #[verifier::spinoff_prover]
@@ -25148,7 +25242,7 @@ impl RowTrace {
             &&& z.active.vm.frame.pc == if z.heaps.last().words()[t as int]@.len() == 0 {47usize} else {50usize}
         }),
     {
-        self.parse_line_callers(fs,bytes,t,row,rows,c,s,nodes,obs,views,scan);
+        self.parse_line_callers(fs,bytes,t,row,rows,c,s,nodes,obs,views,scan,true);
         assert forall |k:int| 0 <= k < rows.len() implies
             #[trigger] self.parse_write_row(fs,t,row,rows,c,k) by {
             assert(self.parse_write_body(fs,t,row,rows,c,k));
@@ -36595,11 +36689,12 @@ impl RowTrace {
         views:Seq<Layout>,scan:ParseLines)
         requires Self::ordinary_prefix(fs,bytes,v), self.ordinary_parse_slice(fs,v,t),
             self.ordinary_write_layout(fs,t,row,rows,c),
-            self.parse_line_input(fs,bytes,t,row,s,rows,scan),
+            self.parse_line_observation(fs,bytes,t,row,s,rows,scan,false),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
-        ensures self.parse_write_shape(fs,t,row,rows,c),
+        ensures self.parse_write_shape(fs,t,row,rows,c), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
     {
-        self.parse_line_callers(fs,bytes,t,row,rows,c,s,nodes,obs,views,scan);
+        self.ordinary_scan_numbers(fs,bytes,v,t);
+        self.parse_line_callers(fs,bytes,t,row,rows,c,s,nodes,obs,views,scan,false);
         assert forall |k:int| 0 <= k < rows.len() implies
             #[trigger] self.parse_write_body(fs,t,row,rows,c,k) by {
             assert(self.parse_write_layout(fs,t,row,rows,c,k));
@@ -36715,7 +36810,7 @@ impl RenderParse {
         &&& self.scan.ordinary_parse_at(v) && w.ordinary_parse_slice(fs,v,t)
         &&& self.ordinary_parse_positions(v)
         &&& field_sites(fs,parse,self.scan.line,self.scan.fields,row)
-        &&& w.parse_line_walk(fs,source,self.visits,self.scan,0,0,0,5)
+        &&& w.parse_line_walk(fs,source,self.visits,self.scan,0,0,0,5,false)
         &&& w.ordinary_write_layout(fs,t,row,self.visits,cells)
     }
 
@@ -36858,7 +36953,7 @@ impl RenderParse {
         assert(w.kept_path(fs,bytes,1,2));
         let stack = scan.caller.active.vm.stack;
         assert(stack[stack.len()-2] == arg(1));
-        assert(w.parse_line_input(fs,bytes,t,row,source,self.visits,scan));
+        assert(w.parse_line_observation(fs,bytes,t,row,source,self.visits,scan,false));
         assert(v[120].active.vm.fuel < v[118].active.vm.fuel);
         w.ordinary_store_shape(fs,bytes,v,t,row,self.visits,cells,source,nodes,obs,views,scan);
         self.ordinary_parse_inside(fs,bytes,v,t,row,source,cells,nodes,obs,views);
@@ -38680,7 +38775,7 @@ impl RenderParse {
         &&& p+11 < v.len()
         &&& RowTrace::ordinary_shallower(v,120).index_of_first(true) == Some(n as int+2)
         &&& field_sites(fs,parse,line,fields,row)
-        &&& run.writes.parse_line_walk(fs,source,rows,run.scan,0,0,0,5)
+        &&& run.writes.parse_line_walk(fs,source,rows,run.scan,0,0,0,5,false)
         &&& run.writes.ordinary_write_layout(fs,t,row,rows,cells)
         &&& forall |j:int| 0 <= j < n ==> ({
             let a = (#[trigger] v[120+j]).active;

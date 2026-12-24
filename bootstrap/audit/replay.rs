@@ -10133,11 +10133,49 @@ mod call_regressions {
         assert_eq!(fs[parse].code[0].kind, Kind::Op(12));
         let resume = first_shallower(steps, 120);
         let end = resume.unwrap_or(steps.len());
+        let neg = front_id(&fs, "fn not ");
+        let numeric = |i: usize, id, start, pc, op| {
+            let s = &steps[i];
+            assert_eq!(fs[s.id].code[s.frame.pc].kind, Kind::Op(op));
+            assert_eq!((s.id, s.frame_start, s.frame.pc), (id, start, pc), "step {i}");
+            let done = s.after.unwrap();
+            assert_eq!((done.next, done.end, done.ticks), (Some(pc+1), i+1, s.ticks+4));
+        };
+        let mut physical = trace.physical.iter();
         for (i, s) in steps[..end].iter().enumerate().skip(119) {
             if s.frame.depth != child.depth { continue; }
             assert_eq!((s.id, s.frame_start), (parse, 119));
             if s.frame.pc == 50 { assert_eq!(resume, Some(i+2)); }
+            if !matches!(s.frame.pc, 4 | 13 | 26 | 30 | 38 | 43) { continue; }
+            let &(pc, line, pos, count) = physical.next().unwrap();
+            assert_eq!(s.frame.pc, pc);
+            match pc {
+                4 | 43 => {
+                    let (call, at, dst) = if pc == 4 {
+                        numeric(i+4, parse, 119, 8, 11);
+                        (i+5, 9, if pos < src.len() as u64 { 13 } else { 11 })
+                    } else {
+                        (i+2, 45, if rows.is_empty() { 47 } else { 50 })
+                    };
+                    assert_eq!((steps[call].id, steps[call].frame_start, steps[call].frame.pc), (parse, 119, at));
+                    assert_eq!(fs[parse].code[at].kind, Kind::Call(neg));
+                    // Both EOF tests reach not PC2. Only this call owns this frame.
+                    numeric(call+3, neg, call+1, 2, 10);
+                    assert_eq!(steps[call].after.unwrap().end, call+5);
+                    assert_eq!(steps[call+6].frame.pc, dst);
+                    if dst == 11 { assert_eq!(steps[i+12].frame.pc, 43); }
+                    eprintln!("line={line} pos={pos} pc={pc} step={i} not_eq={} next={dst}", call+3);
+                }
+                13 | 38 => {
+                    numeric(i+2, parse, 119, pc+2, 0);
+                    if pc == 38 { assert_eq!(steps[i+5].frame.pc, 4); }
+                    eprintln!("line={line} pos={pos} pc={pc} add={}", i+2);
+                }
+                26 => assert_eq!(steps[i+4].frame.pc, if count == Some(0) { 38 } else { 30 }),
+                _ => {}
+            }
         }
+        assert!(physical.next().is_none());
         assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
         assert_eq!(vm.stats.physical, trace.physical);
         let mut cuts = steps.iter().filter_map(|s| s.cut.as_ref().map(|c| (s.frame.pc, c)));
