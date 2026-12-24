@@ -1491,6 +1491,105 @@ proof fn stopped_instruction(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     }
 }
 
+/// The root returns one word. A nonzero word takes precedence over
+/// sealing, even when execution already produced both requested files.
+pub open spec fn root_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, end: ReplayStart, result: Result<Option<Seal>, procedure::FinishFault>) -> bool {
+    let last = path.v.last();
+    let a = last.active;
+    let n = path.v.len()-1;
+    let s = path.seg.last();
+    let word = a.vm.stack[0].value;
+    &&& path.start.initial(fs, bytes, path.budget) && path.start.starts(fs, path.v, path.seg)
+    &&& record_run(fs, bytes, path.v, path.seg) && projected(fs, bytes, files, path)
+    &&& visit(fs, bytes, files, path, n)
+    &&& a.id == path.start.id && a.id == end.id && last.callers.len() == 0
+    &&& matches!(a.kind(fs), Kind::Return | Kind::Finish)
+    &&& a.vm.frame == end.frame && a.vm.frame.base == 0 && a.vm.frame.depth == 1
+    &&& a.vm.stack.len() == 1 && end.stack@ == a.vm.stack && end.fuel == a.vm.fuel
+    &&& last.files == end.files.view() && last.heaps.len() > 0 && last.heaps.last() == end.heap
+    &&& 3 + crate::front_guard::vm_spent(fs, path.v, n as nat) + end.fuel == path.budget
+    &&& procedure::completed(end.stack@, &s, &end.segment, result)
+    &&& match result {
+        Ok(seal) => word == 0 && (seal.is_some() == (s.nodes().len() > 0)),
+        Err(procedure::FinishFault::Nonzero(value)) =>
+            value == word && word != 0 && s == end.segment,
+        Err(procedure::FinishFault::Seal(e)) =>
+            word == 0 && s.nodes().len() > 0 && s.sealed(&end.segment, Err(e)),
+        Err(procedure::FinishFault::Stack) => false,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn prove_root_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, end: ReplayStart, result: Result<Option<Seal>, procedure::FinishFault>)
+    requires
+        indexed(fs, bytes, files), record_run(fs, bytes, path.v, path.seg),
+        path.start.initial(fs, bytes, path.budget), path.start.starts(fs, path.v, path.seg),
+        path.v.last().callers.len() == 0,
+        path.v.last().active.id == end.id, end.id == path.start.id,
+        matches!(path.v.last().active.kind(fs), Kind::Return | Kind::Finish),
+        path.v.last().active.vm.frame == end.frame, path.v.last().active.vm.stack == end.stack@,
+        end.stack@.len() == 1, path.v.last().active.vm.fuel == end.fuel,
+        path.v.last().files == end.files.view(), path.v.last().heaps.len() > 0,
+        path.v.last().heaps.last() == end.heap,
+        procedure::completed(end.stack@, &path.seg.last(), &end.segment, result),
+    ensures root_outcome(fs, bytes, files, path, end, result),
+{
+    project(fs, bytes, files, path);
+    let n = path.v.len()-1;
+    assert(visit(fs, bytes, files, path, n));
+    assert(prefix_bound(fs, bytes, path, n as nat));
+}
+
+/// Consume the very witness returned by drive_failed. The active frame
+/// in a nested instruction error differs from the restored root frame.
+pub open spec fn failed_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    start: ReplayStart, end: ReplayStart, budget: usize, fault: DriveFault) -> bool {
+    let state = Stopped { stack: end.stack@, fuel: end.fuel, heap: end.heap,
+        segment: end.segment, files: end.files.view() };
+    match fault {
+        DriveFault::Finish(f) => exists |p: DrivePath|
+            #[trigger] root_outcome(fs, bytes, files, p, end, Err(f))
+            && p.start == start && p.budget == budget,
+        _ => exists |p: DrivePath| #[trigger] p.failed(fs, bytes, state, fault)
+            && p.start == start && p.budget == budget
+            && projected(fs, bytes, files, p)
+            && instruction_stop(fs, bytes, files, p, state, fault),
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn prove_failed_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    start: ReplayStart, end: ReplayStart, budget: usize, fault: DriveFault)
+    requires indexed(fs, bytes, files),
+        crate::front_guard::drive_failed(&start, &end, fs, bytes, budget, fault),
+    ensures failed_outcome(fs, bytes, files, start, end, budget, fault),
+{
+    let state = Stopped { stack: end.stack@, fuel: end.fuel, heap: end.heap,
+        segment: end.segment, files: end.files.view() };
+    if let DriveFault::Finish(f) = fault {
+        let p = choose |p: DrivePath| {
+            let q = p.v.last();
+            &&& p.start == start && p.budget == budget
+            &&& start.initial(fs, bytes, budget) && start.starts(fs, p.v, p.seg)
+            &&& #[trigger] record_run(fs, bytes, p.v, p.seg)
+            &&& q.callers.len() == 0 && q.active.id == end.id
+            &&& matches!(q.active.kind(fs), Kind::Return | Kind::Finish)
+            &&& q.active.vm.frame == end.frame && q.active.vm.stack == end.stack@
+            &&& end.stack@.len() == 1 && q.active.vm.fuel == end.fuel
+            &&& q.files == end.files.view() && q.heaps.len() > 0 && q.heaps.last() == end.heap
+            &&& procedure::completed(end.stack@, &p.seg.last(), &end.segment, Err(f))
+        };
+        prove_root_outcome(fs, bytes, files, p, end, Err(f));
+    } else {
+        let p = choose |p: DrivePath| #[trigger] p.failed(fs, bytes, state, fault)
+            && p.start == start && p.budget == budget;
+        project(fs, bytes, files, p);
+        stopped_instruction(fs, bytes, files, p, state, fault);
+    }
+}
+
 pub open spec fn audited(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
     nodes: Seq<u8>, budget: usize, root: ReplayStart, seal: Option<Seal>) -> bool {
     let files = Output { rust: rust.skip(split as int), nodes };
@@ -1498,7 +1597,7 @@ pub open spec fn audited(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split
     &&& root.files.view().rust == Some(rust) && root.files.view().nodes == Some(nodes)
     &&& encoded(fs, bytes, files.rust, files.nodes) && indexed(fs, bytes, files)
     &&& exists |path: DrivePath| #[trigger] drive_delivered(path, &root, fs, bytes, seal)
-        && path.budget == budget && projected(fs, bytes, files, path)
+        && path.budget == budget && root_outcome(fs, bytes, files, path, root, Ok(seal))
 }
 }
 
@@ -1540,6 +1639,7 @@ pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, spli
             &&& exists |start: ReplayStart, end: ReplayStart|
                 #[trigger] crate::front_guard::drive_failed(&start, &end, fs, bytes, budget, fault)
                 && start.initial(fs, bytes, budget) && end.heap == heap && end.segment.number() == number
+                && failed_outcome(fs, bytes, files, start, end, budget, fault)
             &&& forall |path: DrivePath| #[trigger] record_run(fs, bytes, path.v, path.seg)
                 ==> projected(fs, bytes, files, path)
             &&& forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs, bytes, end, fault)
@@ -1550,7 +1650,8 @@ pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, spli
             &&& saved.view().rust != Some(rust) || saved.view().nodes != Some(nodes)
             &&& exists |path: DrivePath, end: ReplayStart, seal: Option<Seal>|
                 #[trigger] drive_delivered(path, &end, fs, bytes, seal)
-                && path.budget == budget && projected(fs, bytes, files, path) && end.files == saved
+                && path.budget == budget && root_outcome(fs, bytes, files, path, end, Ok(seal))
+                && end.files == saved
         },
     }
 }
@@ -1592,6 +1693,7 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
                     project(fs@, bytes@, files, path);
                 }
                 assert(crate::front_guard::drive_failed(&start, &root, fs@, bytes@, budget, e));
+                prove_failed_outcome(fs@, bytes@, files, start, root, budget, e);
                 assert forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs@, bytes@, end, e)
                     implies instruction_stop(fs@, bytes@, files, path, end, e) by {
                     stopped_instruction(fs@, bytes@, files, path, end, e);
@@ -1604,7 +1706,7 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
     proof! {
         let path = choose |path: DrivePath| #[trigger] drive_delivered(path, &root, fs@, bytes@, seal)
             && path.start == start && path.budget == budget;
-        project(fs@, bytes@, Output { rust: user@, nodes: nodes@ }, path);
+        prove_root_outcome(fs@, bytes@, Output { rust: user@, nodes: nodes@ }, path, root, Ok(seal));
     }
     let Some(ref r) = root.files.rust else { return Err(AuditError::Files(root.files)); };
     if first_difference(r, rust).is_some() { return Err(AuditError::Files(root.files)); }
