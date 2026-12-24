@@ -4,6 +4,8 @@ use crate::audit_rules::word_binary;
 use crate::control::{Local, ReplayWord};
 use crate::procedure::{Function, Kind, VALUE_LIMIT};
 use alloc::vec::Vec;
+mod fuel_shift;
+mod step_total;
 #[cfg(verus_keep_ghost)]
 use crate::business_graph::{accepts_slot, machine_arity};
 #[cfg(verus_keep_ghost)]
