@@ -57,6 +57,8 @@ struct ParseVisit {
 #[cfg(test)]
 struct ParseStacks {
     row: usize,
+    number: usize,
+    inputs: Vec<(usize, Vec<u8>, u64, u64)>,
     records: Vec<(usize, Vec<Word>)>,
     operands: Vec<(usize, Word)>,
 }
@@ -408,6 +410,10 @@ impl Interpreter<'_> {
                 trace.start(id, start, frame, self.stats.ticks, slots, stack)
             });
             if let (Some(step), Some(watch)) = (observed, &mut self.stats.parse_stacks) {
+                if id == watch.number && frame.pc == 0 {
+                    let token = buffer_bytes(&self.heap, slots[0].value).unwrap();
+                    watch.inputs.push((step, token, slots[1].value, slots[2].value));
+                }
                 if id == watch.row {
                     match frame.pc {
                         103 => watch.operands.push((step, *stack.last().unwrap())),
@@ -10117,7 +10123,7 @@ mod call_regressions {
         assert_eq!((wrong_source,wrong_names,wrong_arity),(false,false,[false,false]));
     }
 
-    fn check_parse_frame(src: &[u8], rows: &[u64], trace: &Stats) {
+    fn check_parse_frame(src: &[u8], rows: &[u64], trace: &Stats, tokens: &[(&[u8], u64, u64)]) {
         use omega64lang_core::control::Local;
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let render = front_id(&fs, "fn render ");
@@ -10127,7 +10133,10 @@ mod call_regressions {
         let budget = 197 + trace.ticks - trace.parse_start.unwrap().0;
         let mut input = interpreter(&fs, budget);
         let row = front_id(&fs, "fn parse_row ");
-        input.stats.parse_stacks = Some(ParseStacks { row, records: Vec::new(), operands: Vec::new() });
+        let number = front_id(&fs, "fn number ");
+        input.stats.parse_stacks = Some(ParseStacks {
+            row, number, inputs: Vec::new(), records: Vec::new(), operands: Vec::new(),
+        });
         input.stats.selector = Some(SelectorTrace {
             parent: parse, parent_frame_start: 119, cuts: vec![1, 29, 35, 44, 45, 51], steps: Vec::new(),
         });
@@ -10193,10 +10202,11 @@ mod call_regressions {
         let table = take(1)[0];
         assert_eq!(table, literal(42));
         assert_eq!(vm.heap.buffers()[table.value as usize], rows);
-        let number = front_id(&fs, "fn number ");
         assert_eq!(fs[row].code[102].kind, Kind::Call(number));
         assert_eq!(fs[row].code[103].kind, Kind::Local(Local::Set(16)));
         let snapshots = vm.stats.parse_stacks.as_ref().unwrap();
+        assert_eq!(tokens.len(), 3*(rows.len()/11));
+        assert_eq!(snapshots.inputs.len(), tokens.len());
         let records = &snapshots.records;
         let mut operands = snapshots.operands.iter().copied();
         assert_eq!(records.len(), 4*(rows.len()/11));
@@ -10226,6 +10236,10 @@ mod call_regressions {
                 let read = at(102);
                 assert!(head+5 <= field && field+4 <= args);
                 assert_eq!(args+4, read);
+                let (entry, token, start, radix) = &snapshots.inputs[3*i+k];
+                assert_eq!(*entry, read+1);
+                assert_eq!((token.as_slice(), *start, *radix), tokens[3*i+k], "entry {entry}");
+                assert_eq!(token.starts_with(b"$"), rows[base+1] & (1<<k) != 0);
                 // The first nested return still belongs to the number call.
                 let back = first_shallower(steps, read+1).unwrap();
                 let inner = (read+1..back).find(|&j| steps[j].after.unwrap().next.is_none()).unwrap();
@@ -10242,8 +10256,9 @@ mod call_regressions {
                 assert_eq!(steps[end].stack_len, steps[end].frame.base);
                 numeric(end+4, row, frame, 185, 10);
                 eprintln!("row={i} head={head} read={read} inner={inner} back={back} store={store} \
-                    raw={} value={} end={end} via={} next={}",
-                    raw.value, rows[base+5+k], steps[end+6].frame.pc, steps[end+7].frame.pc);
+                    token={} start={start} radix={radix} raw={} value={} end={end} via={} next={}",
+                    std::str::from_utf8(token).unwrap(), raw.value, rows[base+5+k],
+                    steps[end+6].frame.pc, steps[end+7].frame.pc);
                 assert_eq!(steps[end+5].after.unwrap().next, Some(branch));
                 assert_eq!(steps[end+6].after.unwrap().next, Some(next));
                 head = end+7;
@@ -10331,7 +10346,11 @@ mod call_regressions {
         // The sum and quotient agree. Their eval records must still be distinct.
         assert_eq!((rows[8], rows[19]), (8, 8));
         assert_eq!((rows[24], rows[27]), (1, 8)); // $1 and its value
-        check_parse_frame(src, &rows, &trace);
+        check_parse_frame(src, &rows, &trace, &[
+            (b"3",0,10), (b"5",0,10), (b"0",0,10),
+            (b"0x10",2,16), (b"2",0,10), (b"0",0,10),
+            (b"$1",1,10), (b"8",0,10), (b"0",0,10),
+        ]);
         // Row ordinals are valid only after removing the comment and blank line.
         let compact = [&src[7..18], &src[19..]].concat();
         let mut dense = rows.clone();
@@ -10346,12 +10365,15 @@ mod call_regressions {
         let from = "line 1 plus >line src i line_end";
         assert_eq!(COMPILER.matches(from).count(),1);
         let changed = COMPILER.replacen(from,"i 1 plus >line src i line_end",1);
-        let first = b"plus 0 0 0";
+        let first = b"plus 16 1 0";
         let (good,original,true,true) = observe_parse(COMPILER,first) else { panic!("first"); };
+        // Decimal literals share the raw words of 0x10 and $1 above.
+        check_parse_frame(first, &good, &original, &[(b"16",0,10), (b"1",0,10), (b"0",0,10)]);
+        assert_eq!((good[2], good[3]), (rows[13], rows[24]));
         let (same,other,false,true) = observe_parse(&changed,first) else { panic!("changed"); };
         assert_eq!(good,same);
         assert_eq!(original.parse_edits,other.parse_edits);
-        let next = b"# head\nplus 0 0 0";
+        let next = b"# head\nplus 16 1 0";
         let (good,_,true,true) = observe_parse(COMPILER,next) else { panic!("second"); };
         let (bad,_,false,true) = run_parse_trace(&changed,next) else { panic!("offset"); };
         assert_eq!((good[10],bad[10]),(2,8));
@@ -10394,7 +10416,7 @@ mod call_regressions {
             } else {
                 assert!(words.is_empty());
                 assert!(a.unwrap_err().contains("empty program"));
-                check_parse_frame(src, &words, &trace);
+                check_parse_frame(src, &words, &trace, &[]);
                 assert_eq!(b.is_ok(),src == b"#");
             }
         }

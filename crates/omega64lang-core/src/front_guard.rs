@@ -24542,19 +24542,47 @@ impl RowTrace {
 }
 
 impl OperandReads {
-    // The remaining value premise concerns the number result, before
-    // the caller resolves any reference or writes the original index.
-    spec fn raw_sites(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits,c:Seq<u64>,k:int) -> bool {
+    // Bind the path to the heap and four arguments at entry and to the
+    // result at the actual exit. No expected output word enters this check.
+    spec fn raw_path(r:RowTrace,fs:Seq<Function>,read:int,w:Seq<u8>) -> bool {
+        let e = r.points[read+1];
+        let z = r.points[r.raw_exit(read)];
+        let l = crate::control::values(e.active.slots);
+        let (_,start,base) = crate::operand_prefix(w);
+        &&& e.heaps.len() > 0 && l[1] == start && l[2] == base
+        &&& number_path(fs,e.active.id,&e.heaps.last(),l,w,Ok(z.active.vm.stack.last().value))
+    }
+
+    spec fn raw_sites(self,r:RowTrace,fs:Seq<Function>,id:usize,v:ParseVisits,s:Seq<u8>,k:int) -> bool {
         &&& self.sites(r,fs,id,v)
         &&& forall |n:int| 0 <= n < 3 && n < self.passes.len() ==>
-            r.points[r.raw_exit((#[trigger] self.passes[n]).read)].active.vm.stack.last().value == c[11*k+2+n]
+            Self::raw_path(r,fs,(#[trigger] self.passes[n]).read,crate::business_input::operand_text(s,k,n))
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn raw_numeral(r:RowTrace,fs:Seq<Function>,read:int,w:Seq<u8>)
+        requires Self::raw_path(r,fs,read,w),
+        ensures ({
+            let (_,start,base) = crate::operand_prefix(w);
+            numeral(w,start as int,w.len() as int,base) == r.points[r.raw_exit(read)].active.vm.stack.last().value
+        }),
+    {
+        let e = r.points[read+1];
+        let z = r.points[r.raw_exit(read)];
+        let l = crate::control::values(e.active.slots);
+        let (_,start,base) = crate::operand_prefix(w);
+        assert(l[1] < w.len());
+        number_value(fs,e.active.id,&e.heaps.last(),l,w,start as int,(w.len()-start) as nat,
+            z.active.vm.stack.last().value);
     }
 
     #[verifier::spinoff_prover]
     proof fn raw_columns(self,r:RowTrace,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
-        v:ParseVisits,c:Seq<u64>,k:int)
+        v:ParseVisits,c:Seq<u64>,k:int,s:Seq<u8>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
         requires r.parse_steps(fs,bytes,t), operand_loop(fs,id,called_at(fs,id,102)),
-            raw_slot_code(fs,id,143), self.steps(r,fs,id,v), self.raw_sites(r,fs,id,v,c,k),
+            raw_slot_code(fs,id,143), self.steps(r,fs,id,v), self.raw_sites(r,fs,id,v,s,k),
+            crate::business_input::bound_rows(s,c,nodes,obs,views), 0 <= k < nodes.len(),
         ensures r.points[v.x].active.slots[16].value == c[11*k+2],
             r.points[v.y].active.slots[16].value == c[11*k+3],
             r.points[v.z].active.slots[16].value == c[11*k+4],
@@ -24570,6 +24598,8 @@ impl OperandReads {
             let x = self.passes[n];
             assert(self.pass(r,fs,id,v,n,d));
             r.raw_to_store(fs,bytes,t,id,number,d,self.head(v,n)+5,x.tail,x.read,x.store);
+            crate::business_input::bound_operand(s,c,nodes,obs,views,k,n);
+            Self::raw_numeral(r,fs,x.read,crate::business_input::operand_text(s,k,n));
         }
         assert(v.entry(2) == v.x && v.entry(3) == v.y && v.entry(4) == v.z);
     }
@@ -25759,17 +25789,17 @@ impl RowTrace {
     }
 
     spec fn ordinary_read_sites(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
-        c:Seq<u64>,k:int) -> bool {
+        c:Seq<u64>,s:Seq<u8>,k:int) -> bool {
         &&& self.parse_write_positions(fs,t,id,rows,c,k)
-        &&& exists |a:OperandReads| #[trigger] a.raw_sites(self,fs,id,rows[k],c,k)
+        &&& exists |a:OperandReads| #[trigger] a.raw_sites(self,fs,id,rows[k],s,k)
     }
 
     spec fn ordinary_write_layout(self,fs:Seq<Function>,t:u64,id:usize,
-        rows:Seq<ParseVisits>,c:Seq<u64>) -> bool {
+        rows:Seq<ParseVisits>,c:Seq<u64>,s:Seq<u8>) -> bool {
         &&& self.parse_write_bounds(fs,t,id,rows,c)
         &&& raw_slot_code(fs,id,143)
         &&& forall |k:int| 0 <= k < rows.len() ==>
-            #[trigger] self.ordinary_read_sites(fs,t,id,rows,c,k)
+            #[trigger] self.ordinary_read_sites(fs,t,id,rows,c,s,k)
     }
 
     pub closed spec fn parse_write_shape(self,fs:Seq<Function>,t:u64,id:usize,
@@ -30753,22 +30783,23 @@ impl RuleNumber {
     }
 }
 
-// A successful recorded path cannot select any other digit or skip the
-// final one. Relate its actual return to the numeral of the complete token.
-proof fn rules_of_decimal(fs:Seq<Function>,h:&ReplayHeap,l:Seq<u64>,s:Seq<u8>,left:nat,x:u64)
-    requires number_loop(fs,3,h,l,s,left,Ok(x)), l[2] == 10,
-        digits_in_base(s,0,l[1] as int,10), numeral(s,0,l[1] as int,10) == l[4],
-    ensures digits_in_base(s,0,s.len() as int,10), numeral(s,0,s.len() as int,10) == x,
+// A successful path consumes the entire digit suffix. Share the
+// induction between the decimal rule reader and business operands.
+proof fn number_value(fs:Seq<Function>,id:usize,h:&ReplayHeap,l:Seq<u64>,
+    s:Seq<u8>,start:int,left:nat,x:u64)
+    requires number_loop(fs,id,h,l,s,left,Ok(x)), 0 <= start <= l[1],
+        digits_in_base(s,start,l[1] as int,l[2]), numeral(s,start,l[1] as int,l[2]) == l[4],
+    ensures digits_in_base(s,start,s.len() as int,l[2]), numeral(s,start,s.len() as int,l[2]) == x,
     decreases left,
 {
     if left > 0 {
         let i = l[1];
         let d = ascii_digit(s[i as int] as u64);
         let next = l.update(5,d);
-        let v = l[4] as int * 10 + d;
-        assert(numeral(s,0,i+1,10) == v);
-        assert(digits_in_base(s,0,i+1,10));
-        rules_of_decimal(fs,h,next.update(4,v as u64).update(1,(i+1) as u64),s,(left-1) as nat,x);
+        let v = l[4] as int * l[2] + d;
+        assert(numeral(s,start,i+1,l[2]) == v);
+        assert(digits_in_base(s,start,i+1,l[2]));
+        number_value(fs,id,h,next.update(4,v as u64).update(1,(i+1) as u64),s,start,(left-1) as nat,x);
     }
 }
 
@@ -30867,7 +30898,7 @@ impl SumPart {
         assert(ext_equal(args,seq![token,0u64,10u64,l[5].value,0u64,0u64]));
         let x = call.exit.active.vm.stack.last();
         assert(number_path(fs,3,&h,args,s,Ok(x.value)));
-        rules_of_decimal(fs,&h,args,s,s.len(),x.value);
+        number_value(fs,3,&h,args,s,0,s.len(),x.value);
         assert(number_outcome(s,0,10,Ok(x.value)));
         assert(call.exit.callers.last() == c && call.exit.callers.drop_last() == a.callers);
         assert(v[p+8].active.vm.stack == w.push(l[2]).push(x));
@@ -33543,7 +33574,7 @@ impl SumPart {
         let x = call.exit.active.vm.stack.last();
         assert(number_path(fs,3,&h,args,r.token,Ok(x.value)));
         rules_of_same(&h,&h,t,s.subrange(0,ordered_initial_size(s)),r.token);
-        rules_of_decimal(fs,&h,args,r.token,r.token.len(),x.value);
+        number_value(fs,3,&h,args,r.token,0,r.token.len(),x.value);
         assert(number_outcome(r.token,0,10,Ok(x.value)));
         assert(call.exit.callers.last() == c && call.exit.callers.drop_last() == v[0].callers);
         assert(v[38].active.vm.stack == w.push(x));
@@ -37086,21 +37117,22 @@ impl RowTrace {
         nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
         views:Seq<Layout>,scan:ParseLines)
         requires Self::ordinary_prefix(fs,bytes,v), self.ordinary_parse_slice(fs,v,t),
-            self.ordinary_write_layout(fs,t,row,rows,c),
+            self.ordinary_write_layout(fs,t,row,rows,c,s),
             self.parse_line_observation(fs,bytes,t,row,s,rows,scan,false),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
         ensures self.parse_write_shape(fs,t,row,rows,c), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
     {
         self.ordinary_scan_numbers(fs,bytes,v,t);
         self.parse_line_callers(fs,bytes,t,row,rows,c,s,nodes,obs,views,scan,false);
+        crate::business_input::bound_lines(s,c,nodes,obs,views);
         assert forall |k:int| 0 <= k < rows.len() implies
             #[trigger] self.parse_write_body(fs,t,row,rows,c,k) by {
-            assert(self.ordinary_read_sites(fs,t,row,rows,c,k));
+            assert(self.ordinary_read_sites(fs,t,row,rows,c,s,k));
             assert(self.parse_write_positions(fs,t,row,rows,c,k));
             assert(self.parse_write_caller(t,row,rows[k],c[11*k+10]));
-            let a = choose |a:OperandReads| #[trigger] a.raw_sites(self,fs,row,rows[k],c,k);
+            let a = choose |a:OperandReads| #[trigger] a.raw_sites(self,fs,row,rows[k],s,k);
             a.ordinary_pass_steps(self,fs,bytes,t,row,rows[k],c[11*k+10],v);
-            a.raw_columns(self,fs,bytes,t,row,rows[k],c,k);
+            a.raw_columns(self,fs,bytes,t,row,rows[k],c,k,s,nodes,obs,views);
             self.ordinary_store_events(fs,bytes,v,t,row,rows[k],c[11*k+10]);
         }
     }
@@ -37213,7 +37245,7 @@ impl RenderParse {
         &&& self.ordinary_parse_positions(v)
         &&& field_sites(fs,parse,self.scan.line,self.scan.fields,row)
         &&& w.parse_line_walk(fs,source,self.visits,self.scan,0,0,0,5,false)
-        &&& w.ordinary_write_layout(fs,t,row,self.visits,cells)
+        &&& w.ordinary_write_layout(fs,t,row,self.visits,cells,source)
     }
 
     pub open spec fn ordinary_parse_restored(self,v:Seq<RowPoint>,parse:usize,render:usize,cells:Seq<u64>) -> bool {
@@ -39180,7 +39212,7 @@ impl RenderParse {
         &&& RowTrace::ordinary_shallower(v,120).index_of_first(true) == Some(n as int+2)
         &&& field_sites(fs,parse,line,fields,row)
         &&& run.writes.parse_line_walk(fs,source,rows,run.scan,0,0,0,5,false)
-        &&& run.writes.ordinary_write_layout(fs,t,row,rows,cells)
+        &&& run.writes.ordinary_write_layout(fs,t,row,rows,cells,source)
         &&& forall |j:int| 0 <= j < n ==> ({
             let a = (#[trigger] v[120+j]).active;
             outside_fields(a.kind(fs),a.vm.stack,a.vm.frame.base,0,t as nat)

@@ -1097,18 +1097,19 @@ pub closed spec fn source_graph(
 
 // Only physical lines increment on blank or comment-only input. As in
 // remaining, a last line without LF ends at s.len().
-spec fn source_line(s: Seq<u8>, p: int, i: int, line: int, k: int) -> u64
+// Return the physical line number and the half-open range before the first comment.
+spec fn source_line(s: Seq<u8>, p: int, i: int, line: int, k: int) -> (u64, int, int)
     decreases s.len() - p,
 {
-    if p >= s.len() { 0 }
+    if p >= s.len() { (0, 0, 0) }
     else {
         let lf = stop(s, p, s.len() as int, Scan::Line);
         let next = if lf < s.len() { lf + 1 } else { lf };
         let end = stop(s, p, lf, Scan::Content);
         let skip = stop(s, p, end, Scan::Blank) == end;
-        if !skip && i == k { (line + 1) as u64 }
+        if !skip && i == k { ((line + 1) as u64, p, end) }
         else if p < next <= s.len() { source_line(s, next, if skip { i } else { i+1 }, line+1, k) }
-        else { 0 }
+        else { (0, 0, 0) }
     }
 }
 
@@ -1123,7 +1124,7 @@ pub closed spec fn source_table(
             0 => n.op, 1 => n.refs, 2 => n.x, 3 => n.y, 4 => n.z,
             5 => g.x, 6 => g.y, 7 => g.z, 8 => g.out,
             9 => crate::front_guard::view_word(Some(views[i])),
-            _ => source_line(s, 0, 0, 0, i),
+            _ => source_line(s, 0, 0, 0, i).0,
         }
     })
 }
@@ -1134,7 +1135,7 @@ proof fn source_lines(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>,
         remaining(s, crate::business_verdict::names(), nodes, obs, false, p, i),
         cells.len() == 11*nodes.len(),
         forall |k: int| i <= k < nodes.len() ==>
-            (#[trigger] cells[11*k+10]) == source_line(s, p, i, line, k),
+            (#[trigger] cells[11*k+10]) == source_line(s, p, i, line, k).0,
     ensures lines(s, cells, p, i, line),
     decreases s.len() - p,
 {
@@ -1148,7 +1149,7 @@ proof fn source_lines(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>,
         let j = if skip { i } else { i+1 };
         if !skip { assert(cells[11*i+10] == line+1) by { reveal(source_line); } }
         assert forall |k: int| j <= k < nodes.len() implies
-            (#[trigger] cells[11*k+10]) == source_line(s, next, j, line+1, k) by {
+            (#[trigger] cells[11*k+10]) == source_line(s, next, j, line+1, k).0 by {
             reveal(source_line);
         }
         source_lines(s, nodes, obs, cells, next, j, line+1);
@@ -1172,7 +1173,7 @@ pub(crate) proof fn source_table_bound(s: Seq<u8>, nodes: Seq<RawNode>,
 {
     let c = source_table(s, nodes, obs, views);
     assert forall |i: int| 0 <= i < nodes.len() implies
-        (#[trigger] c[11*i+10]) == source_line(s, 0, 0, 0, i) by {}
+        (#[trigger] c[11*i+10]) == source_line(s, 0, 0, 0, i).0 by {}
     source_lines(s, nodes, obs, c, 0, 0, 0);
     assert forall |i: int| 0 <= i < nodes.len() implies
         #[trigger] packed_row(c, i, nodes[i], obs[i], views[i]) by {}
@@ -1285,6 +1286,56 @@ pub proof fn bound_row(
         packed_row(cells, i, nodes[i], obs[i], views[i]),
 {
     assert(crate::business_graph::closed_row(nodes, obs, i));
+}
+
+// Follow exactly the skipped and occupied lines consumed by remaining.
+// Only an occupied line advances the logical row index.
+proof fn source_row(
+    s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, p: int, i: int, line: int, k: int,
+)
+    requires 0 <= i <= k < nodes.len(),
+        remaining(s, crate::business_verdict::names(), nodes, obs, false, p, i),
+    ensures ({
+        let (_, start, end) = source_line(s, p, i, line, k);
+        row(s, start, end, crate::business_verdict::names(), nodes[k], None)
+    }),
+    decreases s.len() - p,
+{
+    reveal(remaining);
+    let lf = stop(s, p, s.len() as int, Scan::Line);
+    let next = if lf < s.len() { lf+1 } else { lf };
+    let end = stop(s, p, lf, Scan::Content);
+    let skip = stop(s, p, end, Scan::Blank) == end;
+    if skip || i < k {
+        source_row(s, nodes, obs, next, if skip { i } else { i+1 }, line+1, k);
+    }
+}
+
+/// Operand zero follows the instruction name. Keep the original reference
+/// and radix prefixes in the returned slice.
+pub(crate) closed spec fn operand_text(s: Seq<u8>, k: int, n: int) -> Seq<u8> {
+    let (_, p, end) = source_line(s, 0, 0, 0, k);
+    let (a, b) = crate::front_guard::field_at(s, p, end, (n+1) as nat);
+    s.subrange(a, b)
+}
+
+pub(crate) proof fn bound_operand(
+    s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>, k: int, n: int,
+)
+    requires bound_rows(s, cells, nodes, obs, views), 0 <= k < nodes.len(), 0 <= n < 3,
+    ensures ({
+        let w = operand_text(s, k, n);
+        let (edge, start, base) = crate::operand_prefix(w);
+        &&& edge == reference_at(nodes[k].refs, n)
+        &&& crate::number_valid(w, start, base)
+        &&& crate::numeral(w, start as int, w.len() as int, base) == cells[11*k+2+n]
+    }),
+{
+    source_row(s, nodes, obs, 0, 0, 0, k);
+    bound_row(s, cells, nodes, obs, views, k);
+    reveal_with_fuel(crate::front_guard::field_at, 4);
+    assert(n == 0 || n == 1 || n == 2);
 }
 
 // A separately accepted source/goal pair cannot select a different graph,
