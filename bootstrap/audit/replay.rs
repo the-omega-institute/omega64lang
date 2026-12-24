@@ -52,6 +52,14 @@ struct ParseVisit {
 }
 
 #[cfg(test)]
+struct RustRowVisit {
+    step: usize,
+    slots: [Word; 7],
+    stack: Vec<Word>,
+    body: Vec<u8>,
+}
+
+#[cfg(test)]
 struct SelectorTrace {
     parent: usize,
     parent_frame_start: usize,
@@ -149,6 +157,10 @@ pub struct Stats {
     watched_rows: usize,
     #[cfg(test)]
     selector: Option<SelectorTrace>,
+    #[cfg(test)]
+    watch_rust_row: Option<(usize, usize)>,
+    #[cfg(test)]
+    rust_row_visits: Vec<RustRowVisit>,
 }
 
 pub struct Run {
@@ -335,6 +347,7 @@ impl Interpreter<'_> {
         let function = self.functions.get(id).ok_or("invalid function index")?;
         let slots = slots.get_mut(..function.slots).ok_or("invalid local slot")?;
         let frame_start = self.stats.selector.as_ref().map(|trace| trace.steps.len());
+        let row_body = self.stats.watch_rust_row.filter(|&(row, _)| row == id);
         loop {
             let (instruction, local) = fetch_instruction(&function.code, frame, stack.len())
                 .map_err(|fault| self.stats.fetch_error(id, fault))?;
@@ -343,6 +356,16 @@ impl Interpreter<'_> {
             let observed = frame_start.zip(self.stats.selector.as_mut()).map(|(start, trace)| {
                 trace.start(id, start, frame, self.stats.ticks, slots, stack)
             });
+            if let (Some((_, start)), Some(step)) = (row_body, observed) {
+                if matches!(frame.pc, 0 | 4..=6 | 32 | 52 | 53 | 59 | 61 | 62 | 64) {
+                    // Copy only the row text after the shared runtime and entry point.
+                    let suffix = &self.heap.buffers()[slots[0].value as usize][start..];
+                    self.stats.rust_row_visits.push(RustRowVisit {
+                        step, slots: slots.try_into().unwrap(), stack: stack.to_vec(),
+                        body: suffix.iter().map(|&b| u8::try_from(b).unwrap()).collect(),
+                    });
+                }
+            }
             if self.stats.watch_parse == Some(id) && frame.pc == 0 {
                 self.stats.parse_start = Some((self.stats.ticks, slots[0], slots[1]));
             }
@@ -8206,13 +8229,15 @@ mod call_regressions {
         ordinary_render_copies_the_entry_only_after_the_newline(&fs, done, outer, text, &rows, &prefix);
     }
 
-    // Both the opening and closing lines resume output_line after nl, then render.
-    fn check_output_line_trace(fs: &[Function], steps: &[SelectorStep], call: usize, resume_pc: usize) {
+    // nl returns to output_line before output_line returns to render or rust_row.
+    fn check_output_line_trace(
+        fs: &[Function], steps: &[SelectorStep], call: usize, line_depth: usize, resume_pc: usize,
+    ) {
         let line = front_id(fs, "fn output_line ");
         let nl = front_id(fs, "fn nl ");
         let ticks = steps[call].ticks;
         for (start, end, id, depth, enter, leave, pc) in [
-            (6, 11, nl, 4, 9, 15, 5), (1, 14, line, 3, 2, 18, resume_pc),
+            (6, 11, nl, line_depth+1, 9, 15, 5), (1, 14, line, line_depth, 2, 18, resume_pc),
         ] {
             let frame = ReplayFrame { pc: 0, depth, base: 0 };
             assert_eq!(checked_selector_frame(fs, steps, call+start, id, frame, ticks+enter),
@@ -8246,7 +8271,7 @@ mod call_regressions {
             assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
                 (render, 116, pc, done+ticks, height));
         }
-        check_output_line_trace(fs, steps, outer+3, 24);
+        check_output_line_trace(fs, steps, outer+3, 3, 24);
         assert_eq!(vm.heap.buffers().len(), rust+1);
         assert_eq!(vm.heap.buffers()[42], rows);
         assert_eq!(vm.bytes(text as u64).unwrap(), b"fn main(){");
@@ -8278,6 +8303,97 @@ mod call_regressions {
             eprintln!("ticks={}, step={}, PC={pc}, runtime={len}, stack={stack:?}, {err}", done+cost, outer+index);
         }
         ordinary_render_exits_only_after_break(fs, done+32, outer+24, rust, rows, &intro);
+    }
+
+    fn check_rust_row_visits(
+        vm: &Interpreter<'_>, entry: usize, resume: usize, row: usize, args: &[Word],
+    ) {
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let mut visits = vm.stats.rust_row_visits.iter().filter(|v| (entry..resume).contains(&v.step));
+        let fields = &vm.heap.buffers()[args[3].value as usize][args[4].value as usize..];
+        let mask = literal(fields[1]);
+        assert_eq!(mask.value, row as u64); // Only the second row references v0.
+        let mut take = |pc, elapsed, k, text: &str| {
+            let v = visits.next().unwrap();
+            let s = &steps[v.step];
+            assert_eq!((s.frame_start, s.frame.pc, s.ticks), (entry, pc, steps[entry].ticks+elapsed));
+            assert_eq!(&v.slots[..5], args);
+            assert_eq!(v.slots[5], if pc < 6 { literal(0) } else { mask });
+            assert_eq!((v.slots[6].value, v.slots[6].origin.is_some()), (k, k != 0));
+            assert_eq!(v.body, text.as_bytes());
+            v
+        };
+        let mut lines = PAIR_BODY.split_inclusive('\n');
+        let mut text = lines.by_ref().take(row).collect::<String>();
+        assert!(take(0, 0, 0, &text).stack.is_empty());
+        let lookup = &take(4, 7, 0, &text).stack;
+        assert_eq!(lookup[0], args[3]);
+        assert_eq!((lookup[1].value, lookup[1].origin.is_some()), (args[4].value+1, true));
+        assert_eq!(take(5, 11, 0, &text).stack, [mask]);
+        assert!(take(6, 12, 0, &text).stack.is_empty());
+
+        // Split off the three expected arguments from the fixed Rust output.
+        let line = lines.next().unwrap().strip_suffix(");\n").unwrap();
+        let parts = line.rsplitn(4, ',').collect::<Vec<_>>();
+        text.push_str(parts[3]);
+        let argument = front_id(vm.functions, "fn argument ");
+        let mut head = take(32, 57, 0, &text);
+        for k in 0..3 {
+            let start = 57+68*k;
+            assert!(head.stack.is_empty());
+            text.push(',');
+            let call = take(52, start+32, k as u64, &text);
+            let raw = fields[2+k];
+            assert_eq!(call.stack, [args[0], mask, head.slots[6], literal(raw)]);
+            text.push_str(parts[2-k]);
+            let back = take(53, start+59, k as u64, &text);
+            assert_eq!(back.stack, [literal(0)]);
+            let next = take(32, start+68, k as u64+1, &text);
+            assert_eq!((call.step, back.step, next.step), (head.step+18, call.step+16, head.step+40));
+            let ticks = steps[head.step].ticks;
+            for (offset, pc, elapsed) in [(4,36,7), (5,39,8), (17,51,28), (39,58,68)] {
+                let s = &steps[head.step+offset];
+                assert_eq!((s.frame_start, s.frame.pc, s.ticks), (entry, pc, ticks+elapsed));
+            }
+            // Both arms have the same length and cost. The raw word alone cannot select one.
+            let (arm, spelling) = if mask.value & (1 << k) != 0 {
+                (6, format!("v{raw}"))
+            } else {
+                (13, format!("{raw}u64"))
+            };
+            for (offset, pc, elapsed) in [
+                (1,0,4), (6,5,15), (7,arm,16), (13,arm+6,26), (14,20,26), (15,21,27),
+            ] {
+                let s = &steps[call.step+offset];
+                assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks),
+                    (argument, call.step+1, pc, ticks+32+elapsed));
+            }
+            let end = steps[call.step].after.unwrap();
+            assert_eq!((end.next, end.end, end.ticks), (Some(53), back.step, ticks+32+27));
+            assert_eq!(back.body.strip_prefix(call.body.as_slice()), Some(spelling.as_bytes()));
+            eprintln!("row={row} slot={k} raw={raw} arm={arm} emitted={spelling} head={} call={} back={} next={}",
+                head.step, call.step, back.step, next.step);
+            head = next;
+        }
+        assert!(head.stack.is_empty());
+        let tail = take(59, 269, 3, &text);
+        let exit = &steps[head.step+5];
+        assert_eq!((exit.frame.pc, tail.step, exit.ticks), (37, head.step+6, steps[head.step].ticks+8));
+        assert_eq!(exit.after.unwrap().next, Some(59));
+        assert!(tail.stack.is_empty());
+        let line_call = take(61, 271, 3, &text);
+        assert_eq!(line_call.stack[0], args[0]);
+        assert_eq!(vm.bytes(line_call.stack[1].value).unwrap(), b");");
+        check_output_line_trace(vm.functions, steps, line_call.step, 4, 62);
+        text.push_str(");\n");
+        let back = take(62, 289, 3, &text);
+        let finish = take(64, 292, 3, &text);
+        assert_eq!(back.stack, [literal(0)]);
+        assert_eq!(finish.stack, [literal(0)]);
+        assert_eq!((line_call.step+14, finish.step+1), (back.step, resume));
+        assert!(visits.next().is_none());
+        eprintln!("row={row} entry={entry} mask={mask:?} tail={} line={} back={} finish={} resume={resume} body={text:?}",
+            tail.step, line_call.step, back.step, finish.step);
     }
 
     fn check_ordinary_row_call(
@@ -8322,6 +8438,7 @@ mod call_regressions {
         let frame = ReplayFrame { pc: 0, depth: 3, base: 0 };
         assert_eq!(checked_selector_frame(fs, steps, call+1, child, frame, start+29+5),
             Ok((resume, returned)));
+        check_rust_row_visits(vm, call+1, resume, row, stack(56));
         let end = steps[call].after.unwrap();
         assert_eq!((end.next, end.end, end.ticks), (Some(57), resume, returned));
         assert_eq!(stack(57), [literal(0)]);
@@ -8343,6 +8460,7 @@ mod call_regressions {
         let done = start + 346*2 + 11;
         // Follow the same nested render in ordinary main through both rows and the exit test.
         let mut input = interpreter(fs, done);
+        input.stats.watch_rust_row = Some((front_id(fs, "fn rust_row "), intro.len()));
         input.stats.selector = Some(SelectorTrace {
             parent: render, parent_frame_start: 116,
             cuts: vec![34, 35, 36, 41, 42, 46, 47, 48, 49, 50, 56, 57, 58, 60, 61],
@@ -9220,7 +9338,7 @@ mod call_regressions {
         let close = cut(tail+2);
         assert_eq!(close[0], args[2]);
         assert_eq!(vm.bytes(close[1].value).unwrap(), b"}");
-        check_output_line_trace(fs, steps, tail+2, 66);
+        check_output_line_trace(fs, steps, tail+2, 3, 66);
         assert_eq!(cut(tail+16), [literal(0)]);
         assert_eq!(cut(call), args);
         // The save has succeeded inside the call. The caller has not yet resumed.
