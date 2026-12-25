@@ -53356,6 +53356,54 @@ impl ColumnCall {
         path.clock_arguments(fs,bytes,parent,clock,l,child,pos,x,y,out);
     }
 
+    // Price visits only after the clock arm has accounted for the call.
+    // A Finish need not be followed by a completed selector visit.
+    #[verifier::spinoff_prover]
+    proof fn clock_visits(fs:Seq<Function>,bytes:Seq<u8>,parent:usize,path:RowTrace,
+        finish:RowPoint,completed:Option<SelectorVisit>)
+        requires ({
+            let start = path.points[path.ready.len()-12];
+            let call = path.points.last();
+            &&& start.active.vm.frame.pc+12 == call.active.vm.frame.pc
+            &&& start.callers == call.callers && matches!(call.active.kind(fs),Kind::Call(_))
+            &&& start.active.vm.fuel == call.active.vm.fuel+CLOCK_DISPATCH_FUEL
+            &&& call.active.vm.fuel <= finish.active.vm.fuel+CLOCK_COVERED_FUEL
+        }),
+            match completed {
+                Some(v) => v.observed(fs,bytes,parent,path,finish) &&
+                    selector_prices(fs,parent,v.fields,v.head,path.points.last().active.vm.frame.pc as int,
+                        v.end,v.fees,v.before,v.after),
+                None => true,
+            },
+        ensures completed is Some ==> completed.unwrap().records(fs,bytes,parent,path,finish),
+            forall |v:SelectorVisit| #[trigger] v.records(fs,bytes,parent,path,finish) ==> {
+                let a = v.start(path);
+                let next = v.next();
+                &&& next.active.vm.frame.pc == v.head && next.active.id == parent
+                &&& next.callers == a.callers && next.callers == path.points.last().callers
+                &&& a.active.vm.fuel <= path.points[path.ready.len()-12].active.vm.fuel+v.before
+                &&& finish.active.vm.fuel <= next.active.vm.fuel+v.after
+                &&& a.active.vm.fuel <= next.active.vm.fuel+v.before
+                    +CLOCK_DISPATCH_FUEL+CLOCK_COVERED_FUEL+v.after
+                &&& forall |outside:u64| #[trigger] v.fits(outside) ==>
+                    a.active.vm.fuel+outside <= next.active.vm.fuel+crate::business_bounds::FUEL_PER_ROW
+            },
+    {
+        if let Some(v) = completed {
+            v.record_visit(fs,bytes,parent,path,finish);
+        }
+        assert forall |v:SelectorVisit| #[trigger] v.records(fs,bytes,parent,path,finish) implies {
+            &&& v.next().active.vm.frame.pc == v.head && v.next().active.id == parent
+            &&& v.next().callers == path.points.last().callers
+            &&& v.next().callers == v.start(path).callers
+            &&& v.start(path).active.vm.fuel <= path.points[path.ready.len()-12].active.vm.fuel+v.before
+            &&& finish.active.vm.fuel <= v.next().active.vm.fuel+v.after
+        } by {
+            v.before_ticks(fs,bytes,parent,path,finish);
+            v.after_ticks(fs,bytes,parent,path,finish);
+        }
+    }
+
     /// From the selected source row through the actual tick arm to Finish.
     /// The dispatch starts before Get(op). Its 15 ticks do not include
     /// entered's eight pops, which clock_trace already counts.
@@ -53490,19 +53538,7 @@ impl ColumnCall {
         self.generated_clock(fs,parent,id,bytes,run,extra,tail,clock,reader,board,inc,d,w,neg,
             word,trial,guard,path.points.last(),p,q);
         clock_row_price(g.x,g.y,g.out,path.points.last().active.vm.fuel,w.next.active.vm.fuel);
-        if let Some(v) = completed {
-            v.record_visit(fs,bytes,parent,path,w.next);
-        }
-        assert forall |v:SelectorVisit| #[trigger] v.records(fs,bytes,parent,path,w.next) implies {
-            &&& v.next().active.vm.frame.pc == v.head && v.next().active.id == parent
-            &&& v.next().callers == path.points.last().callers
-            &&& v.next().callers == v.start(path).callers
-            &&& v.start(path).active.vm.fuel <= path.points[path.ready.len()-12].active.vm.fuel+v.before
-            &&& w.next.active.vm.fuel <= v.next().active.vm.fuel+v.after
-        } by {
-            v.before_ticks(fs,bytes,parent,path,w.next);
-            v.after_ticks(fs,bytes,parent,path,w.next);
-        }
+        Self::clock_visits(fs,bytes,parent,path,w.next,completed);
     }
 
     /// Link the continuous expansion trace to the actual appended bytes.
