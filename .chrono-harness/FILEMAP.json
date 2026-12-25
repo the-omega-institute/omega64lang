@@ -568,7 +568,16 @@
       "owner": "host",
       "surface": "membership",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        }
+      ]
     },
     {
       "path": ".config/mise/conf.d/selected-chrono-harness.toml",
