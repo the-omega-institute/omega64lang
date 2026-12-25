@@ -3031,7 +3031,24 @@ proof fn chars_accepted(v: u64)
         && (1u64 | 0u64) == 1u64 && (1u64 | 1u64) == 1u64) by (compute);
 }
 
+/// The negation returned zero. Skip the failure and advance the cursor
+/// exactly once before taking the loop edge.
+proof fn chars_advance(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, d: Plain)
+    -> (q: Plain)
+    requires chars_code(fs,w), d.id == 12, d.pc == 67, d.l.len() == 5, d.l[3] < u64::MAX,
+        d.x == Words::Put(0,Box::new(Words::Empty)),
+    ensures d.run(fs,bytes,6) == Turn::Go(q),
+        q == (Plain { pc: 41, l: d.l.update(3,(d.l[3]+1) as u64), x: Words::Empty,
+            paid: d.paid+8, ..d }),
+{
+    let q = Plain { pc: 41, l: d.l.update(3,(d.l[3]+1) as u64), x: Words::Empty,
+        paid: d.paid+8, ..d };
+    assert(d.run(fs,bytes,6) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,7); }
+    q
+}
+
 /// Both range results and the underscore test contribute to the same bit.
+#[verifier::spinoff_prover]
 proof fn chars_next(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: Seq<u64>, i: int)
     -> (q: Plain)
     requires helper_code(fs,bytes,w), w.neg == 0, w.between == 1, chars_code(fs,w),
@@ -3051,8 +3068,7 @@ proof fn chars_next(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: S
     neg_call(fs,bytes,w,c,e,1);
     let d = gave(c,0,e,c.paid+7);
     p.follow(fs,bytes,c,Turn::Go(d));
-    let q = Plain { pc: 41, l: p.l.update(3,(i+1) as u64), paid: p.paid+101, ..p };
-    assert(d.run(fs,bytes,6) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,7); }
+    let q = chars_advance(fs,bytes,w,d);
     p.follow(fs,bytes,d,Turn::Go(q));
     q
 }
@@ -4617,8 +4633,143 @@ proof fn body_nonkeyword(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Pla
 }
 
 verus! {
+/// The cursor moves in pairs. Every slot refers to the original allocation,
+/// even if several words have the same bytes.
+pub(super) open spec fn body_words(h: Seq<Seq<u64>>, t: int, s: Seq<u8>) -> bool {
+    let spans = native_spans(s,0);
+    &&& 41 < t && t + spans.len() < h.len()
+    &&& h[t].len() == 2*spans.len() && h[t].len() <= u64::MAX
+    &&& forall |i:int| 0 <= i < spans.len() ==>
+        lex_pair(h,t,s,2*i,t+1+i,#[trigger] spans[i])
+}
+
+#[verifier::spinoff_prover]
+proof fn body_keep_words(h: Seq<Seq<u64>>, g: Seq<Seq<u64>>, t: int, s: Seq<u8>)
+    requires body_words(h,t,s), h.len() <= g.len(),
+        forall |k:int| t <= k <= t+native_spans(s,0).len() ==> #[trigger] g[k] == h[k],
+    ensures body_words(g,t,s),
+{
+    let v = native_spans(s,0);
+    assert(g[t] == h[t]);
+    assert forall |i:int| 0 <= i < v.len() implies
+        lex_pair(g,t,s,2*i,t+1+i,#[trigger] v[i]) by {
+        assert(lex_pair(h,t,s,2*i,t+1+i,v[i]));
+        assert(g[t+1+i] == h[t+1+i]);
+    }
+}
+
+/// The argument list contains references into the original word area. Neither
+/// output nor the mutable nesting stack can be an entry in the syntax table.
+pub(super) open spec fn body_tables(p: Plain, s: Seq<u8>) -> bool {
+    let t = p.l[5] as int;
+    let a = p.l[10] as int;
+    let y = p.l[14] as int;
+    let n = p.l[27] as int;
+    &&& p.l.len() == 30 && p.l[1] == 41 && body_words(p.h,t,s)
+    &&& t+native_spans(s,0).len() < a < n < p.h.len()
+    &&& p.h[a].len() <= 64
+    &&& forall |i:int| 0 <= i < p.h[a].len() ==>
+        t < (#[trigger] p.h[a][i]) <= t+native_spans(s,0).len()
+    &&& named_at(p.h,p.l[14],syntax_words()) && y != 41 && y != n
+    &&& forall |i:int| 0 <= i < syntax_words().len() ==>
+        (#[trigger] p.h[y][i]) != 41 && p.h[y][i] != n
+}
+
+/// A 94-byte output and an empty nest are distinct from the eight entries
+/// and each nonempty syntax literal. No assumption on their addresses is needed.
+#[verifier::spinoff_prover]
+proof fn body_initial_tables(p: Plain, s: Seq<u8>)
+    requires p.l.len() == 30, p.l[1] == 41, body_words(p.h,p.l[5] as int,s),
+        p.l[5]+native_spans(s,0).len() < p.l[10] < p.l[27] < p.h.len(),
+        named_at(p.h,p.l[14],syntax_words()), p.h[41].len() == 94,
+        p.h[p.l[27] as int].len() == 0, native_spans(s,0).len() >= 3,
+        p.h[p.l[10] as int] == seq![(p.l[5]+3) as u64],
+    ensures body_tables(p,s),
+{
+    let y = p.l[14] as int;
+    assert(p.h[y].len() == 8);
+    assert forall |i:int| 0 <= i < syntax_words().len() implies
+        (#[trigger] p.h[y][i]) != 41 && p.h[y][i] != p.l[27] by {
+        let k = p.h[y][i] as int;
+        assert(held(p.h,p.h[y][i]));
+        assert(p.h[k] == cells(syntax_words()[i]));
+        assert(0 < syntax_words()[i].len() < 94);
+        assert(p.h[k].len() == syntax_words()[i].len());
+    }
+    let a = p.l[10] as int;
+    assert forall |i:int| 0 <= i < p.h[a].len() implies
+        p.l[5] < (#[trigger] p.h[a][i]) <= p.l[5]+native_spans(s,0).len() by {
+        assert(i == 0 && p.h[a][0] == p.l[5]+3);
+    }
+}
+
+/// Both a variable read and an end leave these handles in their original
+/// slots. This also applies at an unmatched end, without implying a return.
+pub(super) open spec fn body_preserved(p: Plain, q: Plain) -> bool {
+    &&& q.l.len() == p.l.len() && p.l.len() == 30
+    &&& q.l[1] == p.l[1] && q.l[5] == p.l[5] && q.l[10] == p.l[10]
+    &&& q.l[14] == p.l[14] && q.l[27] == p.l[27] && p.h.len() <= q.h.len()
+    &&& forall |i:int| 0 <= i < p.h.len() && i != 41 && i != p.l[27] ==>
+        #[trigger] q.h[i] == p.h[i]
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn body_retain(p: Plain, q: Plain, s: Seq<u8>)
+    requires body_tables(p,s), body_preserved(p,q),
+    ensures body_tables(q,s), q.h[q.l[10] as int] == p.h[p.l[10] as int],
+        q.h[q.l[14] as int] == p.h[p.l[14] as int], q.h[q.l[5] as int] == p.h[p.l[5] as int],
+{
+    let t = p.l[5] as int;
+    let a = p.l[10] as int;
+    let y = p.l[14] as int;
+    assert forall |j:int| t <= j <= t+native_spans(s,0).len() implies
+        #[trigger] q.h[j] == p.h[j] by {}
+    body_keep_words(p.h,q.h,t,s);
+    assert(q.h[a] == p.h[a] && q.h[y] == p.h[y]);
+    assert forall |i:int| 0 <= i < syntax_words().len() implies held(q.h,#[trigger] q.h[y][i])
+        && q.h[q.h[y][i] as int] == cells(syntax_words()[i]) by {
+        let u = p.h[y][i];
+        assert(held(p.h,u));
+        assert(u != 41 && u != p.l[27]);
+        assert(q.h[u as int] == p.h[u as int]);
+    }
+}
+
+/// The cursor names an original pair exactly when the word index is in range.
+#[verifier::spinoff_prover]
+pub(super) proof fn body_at_cursor(p: Plain, s: Seq<u8>, i: int)
+    requires body_tables(p,s), p.id == 27, p.pc == 142, p.l[6] == 2*i,
+    ensures ({
+        let v = native_spans(s,0);
+        let t = p.l[5] as int;
+        &&& (i < v.len() <==> p.l[6]+1 < p.h[t].len())
+        &&& i < v.len() ==> lex_pair(p.h,t,s,p.l[6] as int,t+1+i,v[i])
+    }),
+{
+    let v = native_spans(s,0);
+    if i < v.len() {
+        assert(lex_pair(p.h,p.l[5] as int,s,2*i,p.l[5]+1+i,v[i]));
+    }
+}
+
 pub(super) open spec fn first_read_prefix(s: Seq<u8>) -> bool {
     arg_prefix(s) && s.len() >= 16 && s[14] == 97 && s[15] == 32
+}
+
+proof fn body_head_spans(s: Seq<u8>)
+    requires row_alphabet(s), first_read_prefix(s),
+    ensures native_spans(s,0) == seq![(1int,3int),(4int,7int),(8int,9int),
+        (10int,11int),(12int,13int),(14int,15int)] + native_spans(s,15),
+{
+    first_spans(s);
+    assert(s[7] == 32 && s[8] == 97 && s[9] == 32);
+    assert(s[10] == 124 && s[11] == 32 && s[12] == 58 && s[13] == 32);
+    arg_single(s,8);
+    arg_single(s,10);
+    arg_single(s,12);
+    arg_single(s,14);
+    assert(ext_equal(native_spans(s,0),seq![(1int,3int),(4int,7int),(8int,9int),
+        (10int,11int),(12int,13int),(14int,15int)] + native_spans(s,15)));
 }
 
 pub(super) open spec fn body_token(h: Seq<Seq<u64>>, t: int) -> bool {
@@ -4633,13 +4784,7 @@ proof fn body_span(a: Plain, b: Plain, s: Seq<u8>)
         41 < a.h.len(), b.h.len() < u64::MAX,
     ensures body_token(b.h,a.h.len() as int),
 {
-    first_spans(s);
-    assert(s[7] == 32 && s[8] == 97 && s[9] == 32);
-    assert(s[10] == 124 && s[11] == 32 && s[12] == 58 && s[13] == 32);
-    arg_single(s,8);
-    arg_single(s,10);
-    arg_single(s,12);
-    arg_single(s,14);
+    body_head_spans(s);
     let v = native_spans(s,0);
     let t = a.h.len() as int;
     assert(v.len() >= 6 && v[5] == (14int,15int));
@@ -4648,16 +4793,43 @@ proof fn body_span(a: Plain, b: Plain, s: Seq<u8>)
 }
 
 #[verifier::spinoff_prover]
-proof fn body_inputs(b: Plain, c: Plain, d: Plain, e: Plain, p: Plain, t: int)
-    requires body_token(b.h,t), declaration_ready(b,c), vars_ready(c,d), args_ready(d,e),
-        body_ready(e,p), c.h.len() <= u64::MAX, d.l.len() == 30, d.l[10] == c.h.len(),
+proof fn body_inputs(a: Plain, b: Plain, c: Plain, d: Plain, e: Plain, p: Plain, s: Seq<u8>)
+    requires tokens_ready(a,b,s), body_token(b.h,a.h.len() as int),
+        declaration_ready(b,c), vars_ready(c,d), args_ready(d,e), body_ready(e,p),
+        c.h.len() <= u64::MAX, d.l.len() == 30, d.l[10] == c.h.len(),
+        p.l.len() == 30, p.l[1] == 41, p.l[5] == a.h.len(), p.l[10] == c.h.len(),
+        p.l[27]+1 == p.h.len(), p.h[p.l[27] as int].len() == 0, p.h[41].len() == 94,
+        p.h[p.l[10] as int] == seq![(a.h.len()+3) as u64], named_at(p.h,p.l[14],syntax_words()),
         forall |j:int| 0 <= j < e.h.len() && j != 41 ==> #[trigger] p.h[j] == e.h[j],
-    ensures body_token(p.h,t),
+    ensures body_token(p.h,a.h.len() as int), body_tables(p,s),
 {
-    assert(c.h[t] == b.h[t] && c.h[t+6] == b.h[t+6]);
-    assert(d.h[t] == c.h[t] && d.h[t+6] == c.h[t+6]);
-    assert(e.h[t] == d.h[t] && e.h[t+6] == d.h[t+6]);
-    assert(p.h[t] == e.h[t] && p.h[t+6] == e.h[t+6]);
+    let t = a.h.len() as int;
+    let m = native_spans(s,0).len() as int;
+    assert(body_words(b.h,t,s));
+    assert forall |i:int| t <= i <= t+m implies #[trigger] p.h[i] == b.h[i] by {
+        assert(c.h[i] == b.h[i]);
+        assert(d.h[i] == c.h[i] && e.h[i] == d.h[i] && p.h[i] == e.h[i]);
+    }
+    assert(m >= 6 && p.h[t] == b.h[t] && p.h[t+6] == b.h[t+6]);
+    body_keep_words(b.h,p.h,t,s);
+    body_initial_tables(p,s);
+}
+
+/// Only the template prefix fixes the next literal. The first read alone
+/// imposes no condition on the bytes following its separator.
+#[verifier::spinoff_prover]
+proof fn body_zero(p: Plain, s: Seq<u8>)
+    requires body_tables(p,s), p.id == 27, p.pc == 142, p.l[6] == 12,
+        row_alphabet(s), first_read_prefix(s), s.len() >= 18, s[16] == 48, s[17] == 32,
+    ensures lex_pair(p.h,p.l[5] as int,s,12,p.l[5]+7,(16int,17int)),
+        p.h[p.l[5]+7] == seq![48u64],
+{
+    body_head_spans(s);
+    arg_single(s,16);
+    let v = native_spans(s,0);
+    assert(v.len() >= 7 && v[6] == (16int,17int));
+    body_at_cursor(p,s,6);
+    assert(ext_equal(cells(s.subrange(16,17)),seq![48u64]));
 }
 
 /// The first word is a, different from all eight syntax entries.
@@ -5126,6 +5298,7 @@ pub(super) proof fn body_read(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: 
         q == (Plain { l, h: h.update(41,p.h[41]+read_text(p.l[18],j)),
             paid: p.paid+472+30*j, used: p.used+read_cells(pos,p.l[18],j), ..p })
     }),
+        body_preserved(p,q),
         q.l[6] == p.l[6]+2, q.l[18] == p.l[18]+1, q.l[20] == j,
         q.paid <= p.paid+2362, q.used <= p.used+62, q.h.len() == p.h.len()+3,
         forall |i:int| 0 <= i < p.h.len() && i != 41 ==> #[trigger] q.h[i] == p.h[i],
@@ -5218,6 +5391,13 @@ pub(super) proof fn ordinary_first_read(fs: Seq<Function>, bytes: Seq<u8>, s: Se
         r.1.id == 27, r.1.pc == 142, r.1.l[6] == 10, r.1.l[18] == 0,
         r.1.h[41] == cells(header).push(10)+hdr_text(), r.1.h[41].len() == 94,
         r.1.run(fs,bytes,293) == Turn::Go(r.2), read_result(r.1,r.2),
+        body_tables(r.1,source+wrapper), body_tables(r.2,source+wrapper),
+        ({
+            let text = source+wrapper;
+            text.len() >= 18 && text[16] == 48 && text[17] == 32 ==>
+                lex_pair(r.2.h,r.2.l[5] as int,text,12,r.2.l[5]+7,(16int,17int))
+                && r.2.h[r.2.l[5]+7] == seq![48u64]
+        }),
         r.2.id == 27, r.2.pc == 142, r.2.depth == 4, r.2.x == Words::Empty, r.2.l.len() == 30,
         r.2.l[1] == 41, r.2.l[6] == 12, r.2.l[7] == 14, r.2.l[18] == 1, r.2.l[19] == 8,
         r.2.l[20] == 0, r.2.l[21] == 0, r.2.l[15] == r.2.l[5]+6, r.2.l[23] == r.2.l[15],
@@ -5236,6 +5416,8 @@ pub(super) proof fn ordinary_first_read(fs: Seq<Function>, bytes: Seq<u8>, s: Se
             && p.run(fs,bytes,r.0+293) == Turn::Go(r.2),
 {
     hide(mode_block);
+    hide(body_words);
+    hide(body_tables);
     hide(loaded);
     hide(legal_source);
     hide(identifier_head);
@@ -5269,9 +5451,15 @@ pub(super) proof fn ordinary_first_read(fs: Seq<Function>, bytes: Seq<u8>, s: Se
         render,parent,pc,nodes,obs,views,source,wrapper,header);
     nt_helpers_from_ordered(fs,bytes,main,id,ordered,render);
     body_span(a,b,source+wrapper);
-    body_inputs(b,c,d,e,f,a.h.len() as int);
+    body_inputs(a,b,c,d,e,f,source+wrapper);
     assert(held(f.h,f.l[10]));
     let q = body_first_read(fs,bytes,f);
+    assert(body_preserved(f,q));
+    body_retain(f,q,source+wrapper);
+    let text = source+wrapper;
+    if text.len() >= 18 && text[16] == 48 && text[17] == 32 {
+        body_zero(q,text);
+    }
     assert(q.h[42] == f.h[42]);
     assert(q.h[f.l[10] as int] == f.h[f.l[10] as int]);
     assert(q.h[f.l[27] as int] == f.h[f.l[27] as int]);
@@ -5628,6 +5816,7 @@ pub(super) proof fn end_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u
                 paid:p.paid+344, used:used+3, ..p })
         }
     }),
+        body_preserved(p,q),
         q.l[6] == p.l[6]+2, q.h[q.l[16] as int] == read_diag(pos),
         q.h.len() <= p.h.len()+2, q.paid <= p.paid+344, q.used <= p.used+46,
         forall |i:int| 0 <= i < p.h.len() && i != 41 && i != p.l[27] ==> #[trigger] q.h[i] == p.h[i],
