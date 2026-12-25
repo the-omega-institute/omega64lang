@@ -502,7 +502,224 @@ proof fn slot_bound(word: Seq<u8>)
     assert(n & 63u64 < 64u64) by(bit_vector);
 }
 
-spec fn indexed(index: Seq<u8>, names: Seq<Seq<u8>>, i: int) -> bool {
+/// The slot of each name, from its first byte, last byte and length.
+pub(crate) open spec fn name_slot(k: int) -> int {
+    match k as u8 {
+        0 => 44, 1 => 63, 2 => 16, 3 => 31, 4 => 26, 5 => 37, 6 => 35, 7 => 12,
+        8 => 8, 9 => 3, 10 => 33, 11 => 6, 12 => 7, 13 => 52, 14 => 28, 15 => 19,
+        16 => 47, 17 => 51, 18 => 14, 19 => 11, 20 => 29, 21 => 48, 22 => 0, 23 => 57,
+        24 => 5, 25 => 39, 26 => 60, 27 => 23, 28 => 55, 29 => 40, 30 => 17, 31 => 34,
+        _ => 13,
+    }
+}
+
+spec fn placed(a: u64, z: u64, n: u64) -> u64 {
+    a.wrapping_add(n.wrapping_mul(12)).wrapping_sub(z << 4) & 63
+}
+
+proof fn slotted(s: &str, a: u64, z: u64, n: u64, k: int)
+    requires 2 <= n <= 9, s@.len() == n, s@[0] as int == a, s@.last() as int == z,
+        placed(a, z, n) == name_slot(k), 0 <= k < 33, NAMES@[k] == s,
+        forall |j: int| 0 <= j < s@.len() ==> ((#[trigger] s@[j]) as int) < 128,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    assert(vstd::string::is_ascii(s));
+    vstd::string::is_ascii_spec_bytes(s);
+    let w = crate::business_verdict::names()[k];
+    assert(w == s.spec_bytes());
+    assert(w.len() == n && w[0] == s@[0] as u8 && w.last() == s@.last() as u8);
+}
+
+/// Each spelling decides its own slot.
+pub(crate) proof fn name_placed(k: int)
+    requires 0 <= k < 33,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    if k < 17 { name_placed_low(k); } else { name_placed_high(k); }
+}
+
+proof fn name_placed_low(k: int)
+    requires 0 <= k < 17,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    if k == 0 {
+        reveal_strlit("pinch");
+        assert(placed(112, 104, 5) == 44) by (compute_only);
+        slotted(NAMES@[0], 112, 104, 5, 0);
+    }
+    if k == 1 {
+        reveal_strlit("coherence");
+        assert(placed(99, 101, 9) == 63) by (compute_only);
+        slotted(NAMES@[1], 99, 101, 9, 1);
+    }
+    if k == 2 {
+        reveal_strlit("transpose");
+        assert(placed(116, 101, 9) == 16) by (compute_only);
+        slotted(NAMES@[2], 116, 101, 9, 2);
+    }
+    if k == 3 {
+        reveal_strlit("count");
+        assert(placed(99, 116, 5) == 31) by (compute_only);
+        slotted(NAMES@[3], 99, 116, 5, 3);
+    }
+    if k == 4 {
+        reveal_strlit("zoom");
+        assert(placed(122, 109, 4) == 26) by (compute_only);
+        slotted(NAMES@[4], 122, 109, 4, 4);
+    }
+    if k == 5 {
+        reveal_strlit("eyes");
+        assert(placed(101, 115, 4) == 37) by (compute_only);
+        slotted(NAMES@[5], 101, 115, 4, 5);
+    }
+    if k == 6 {
+        reveal_strlit("step");
+        assert(placed(115, 112, 4) == 35) by (compute_only);
+        slotted(NAMES@[6], 115, 112, 4, 6);
+    }
+    if k == 7 {
+        reveal_strlit("hit");
+        assert(placed(104, 116, 3) == 12) by (compute_only);
+        slotted(NAMES@[7], 104, 116, 3, 7);
+    }
+    if k == 8 {
+        reveal_strlit("dot");
+        assert(placed(100, 116, 3) == 8) by (compute_only);
+        slotted(NAMES@[8], 100, 116, 3, 8);
+    }
+    if k == 9 {
+        reveal_strlit("spin");
+        assert(placed(115, 110, 4) == 3) by (compute_only);
+        slotted(NAMES@[9], 115, 110, 4, 9);
+    }
+    if k == 10 {
+        reveal_strlit("quot");
+        assert(placed(113, 116, 4) == 33) by (compute_only);
+        slotted(NAMES@[10], 113, 116, 4, 10);
+    }
+    if k == 11 {
+        reveal_strlit("rem");
+        assert(placed(114, 109, 3) == 6) by (compute_only);
+        slotted(NAMES@[11], 114, 109, 3, 11);
+    }
+    if k == 12 {
+        reveal_strlit("crt");
+        assert(placed(99, 116, 3) == 7) by (compute_only);
+        slotted(NAMES@[12], 99, 116, 3, 12);
+    }
+    if k == 13 {
+        reveal_strlit("tick");
+        assert(placed(116, 107, 4) == 52) by (compute_only);
+        slotted(NAMES@[13], 116, 107, 4, 13);
+    }
+    if k == 14 {
+        reveal_strlit("plane");
+        assert(placed(112, 101, 5) == 28) by (compute_only);
+        slotted(NAMES@[14], 112, 101, 5, 14);
+    }
+    if k == 15 {
+        reveal_strlit("cell");
+        assert(placed(99, 108, 4) == 19) by (compute_only);
+        slotted(NAMES@[15], 99, 108, 4, 15);
+    }
+    if k == 16 {
+        reveal_strlit("shell");
+        assert(placed(115, 108, 5) == 47) by (compute_only);
+        slotted(NAMES@[16], 115, 108, 5, 16);
+    }
+}
+
+proof fn name_placed_high(k: int)
+    requires 17 <= k < 33,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    if k == 17 {
+        reveal_strlit("conj");
+        assert(placed(99, 106, 4) == 51) by (compute_only);
+        slotted(NAMES@[17], 99, 106, 4, 17);
+    }
+    if k == 18 {
+        reveal_strlit("no11");
+        assert(placed(110, 49, 4) == 14) by (compute_only);
+        slotted(NAMES@[18], 110, 49, 4, 18);
+    }
+    if k == 19 {
+        reveal_strlit("shadow");
+        assert(placed(115, 119, 6) == 11) by (compute_only);
+        slotted(NAMES@[19], 115, 119, 6, 19);
+    }
+    if k == 20 {
+        reveal_strlit("meet");
+        assert(placed(109, 116, 4) == 29) by (compute_only);
+        slotted(NAMES@[20], 109, 116, 4, 20);
+    }
+    if k == 21 {
+        reveal_strlit("plus");
+        assert(placed(112, 115, 4) == 48) by (compute_only);
+        slotted(NAMES@[21], 112, 115, 4, 21);
+    }
+    if k == 22 {
+        reveal_strlit("times");
+        assert(placed(116, 115, 5) == 0) by (compute_only);
+        slotted(NAMES@[22], 116, 115, 5, 22);
+    }
+    if k == 23 {
+        reveal_strlit("minus");
+        assert(placed(109, 115, 5) == 57) by (compute_only);
+        slotted(NAMES@[23], 109, 115, 5, 23);
+    }
+    if k == 24 {
+        reveal_strlit("and");
+        assert(placed(97, 100, 3) == 5) by (compute_only);
+        slotted(NAMES@[24], 97, 100, 3, 24);
+    }
+    if k == 25 {
+        reveal_strlit("or");
+        assert(placed(111, 114, 2) == 39) by (compute_only);
+        slotted(NAMES@[25], 111, 114, 2, 25);
+    }
+    if k == 26 {
+        reveal_strlit("xor");
+        assert(placed(120, 114, 3) == 60) by (compute_only);
+        slotted(NAMES@[26], 120, 114, 3, 26);
+    }
+    if k == 27 {
+        reveal_strlit("shl");
+        assert(placed(115, 108, 3) == 23) by (compute_only);
+        slotted(NAMES@[27], 115, 108, 3, 27);
+    }
+    if k == 28 {
+        reveal_strlit("shr");
+        assert(placed(115, 114, 3) == 55) by (compute_only);
+        slotted(NAMES@[28], 115, 114, 3, 28);
+    }
+    if k == 29 {
+        reveal_strlit("div");
+        assert(placed(100, 118, 3) == 40) by (compute_only);
+        slotted(NAMES@[29], 100, 118, 3, 29);
+    }
+    if k == 30 {
+        reveal_strlit("mod");
+        assert(placed(109, 100, 3) == 17) by (compute_only);
+        slotted(NAMES@[30], 109, 100, 3, 30);
+    }
+    if k == 31 {
+        reveal_strlit("neg");
+        assert(placed(110, 103, 3) == 34) by (compute_only);
+        slotted(NAMES@[31], 110, 103, 3, 31);
+    }
+    if k == 32 {
+        reveal_strlit("mulq");
+        assert(placed(109, 113, 4) == 13) by (compute_only);
+        slotted(NAMES@[32], 109, 113, 4, 32);
+    }
+}
+
+pub(crate) open spec fn indexed(index: Seq<u8>, names: Seq<Seq<u8>>, i: int) -> bool {
     &&& names[i].len() >= 2
     &&& front_hit(index, names[i]) == i + 1
 }
@@ -522,7 +739,7 @@ pub(crate) proof fn catalogue_unique(index:Seq<u8>,names:Seq<Seq<u8>>,i:int,j:in
     assert(indexed(index,names,j));
 }
 
-proof fn index_sound(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>)
+pub(crate) proof fn index_sound(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>)
     requires index.len() == 64, names.len() == 33,
         forall |j:int| 0 <= j < 64 ==> (#[trigger] index[j] as u64).wrapping_sub(48) <= 33,
         forall |i:int| 0 <= i < names.len() ==> #[trigger] indexed(index, names, i),
@@ -1459,6 +1676,83 @@ pub(crate) proof fn bound_operand(
     bound_row(s, cells, nodes, obs, views, k);
     reveal_with_fuel(crate::front_guard::field_at, 4);
     assert(n == 0 || n == 1 || n == 2);
+}
+
+/// One operand word of the source, in the grammar that check_row reads.
+pub(crate) open spec fn source_word(word: Seq<u8>, edge: bool, value: u64) -> bool {
+    let (reference, start, radix) = crate::operand_prefix(word);
+    &&& reference == edge && crate::number_valid(word, start, radix)
+    &&& crate::numeral(word, start as int, word.len() as int, radix) == value
+}
+
+/// The source from byte p on spells the nodes from i on.
+pub(crate) closed spec fn source_rows(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, p: int, i: int)
+    -> bool {
+    remaining(s, crate::business_verdict::names(), nodes, obs, false, p, i)
+}
+
+/// The conditions of bound_rows on the text. The cells are left out, so
+/// nothing here speaks about a run of the compiler.
+pub(crate) open spec fn legal_source(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>) -> bool {
+    &&& s.len() <= 524288 && source_rows(s, nodes, obs, 0, 0)
+    &&& crate::business_graph::closed(nodes, obs)
+    &&& views.len() == nodes.len() && crate::business_graph::view_prefix(nodes, views)
+}
+
+/// With the packed rows and their lines this is bound_rows again.
+pub(crate) proof fn bound_source(s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>)
+    ensures bound_rows(s, cells, nodes, obs, views) == (legal_source(s, nodes, obs, views)
+        && cells.len() == 11*nodes.len() && lines(s, cells, 0, 0, 0)
+        && forall |i:int| 0 <= i < nodes.len() ==>
+            #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])),
+{
+}
+
+/// One line of the source: blank or comment, or the four fields of a row.
+pub(crate) proof fn next_source_row(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, p: int, i: int)
+    requires source_rows(s, nodes, obs, p, i),
+    ensures if p >= s.len() { p == s.len() && i == nodes.len() } else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let a = field(s, p, end);
+        let x = field(s, a.1, end);
+        let y = field(s, x.1, end);
+        let z = field(s, y.1, end);
+        let n = nodes[i];
+        &&& p < next <= s.len()
+        &&& if a.0 == end { a.1 == end && source_rows(s, nodes, obs, next, i) } else {
+            &&& 0 <= i < nodes.len() && a.0 < a.1 && n.refs < 8 && 1 <= n.op <= 33
+            &&& s.subrange(a.0, a.1) == crate::business_verdict::names()[n.op - 1]
+            &&& forall |k: int| 0 <= k < n.op - 1 ==>
+                s.subrange(a.0, a.1) != #[trigger] crate::business_verdict::names()[k]
+            &&& source_word(s.subrange(x.0, x.1), reference_at(n.refs, 0), n.x)
+            &&& source_word(s.subrange(y.0, y.1), reference_at(n.refs, 1), n.y)
+            &&& source_word(s.subrange(z.0, z.1), reference_at(n.refs, 2), n.z)
+            &&& field(s, z.1, end) == (end, end)
+            &&& source_rows(s, nodes, obs, next, i + 1)
+        }
+    },
+{
+    reveal(remaining);
+}
+
+/// The opposite direction of advance_line.
+pub(crate) proof fn extend_line(s: Seq<u8>, cells: Seq<u64>, p: int, i: int, line: int)
+    requires if p >= s.len() { p == s.len() && 11*i == cells.len() } else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let skip = stop(s, p, end, Scan::Blank) == end;
+        &&& p < next <= s.len()
+        &&& skip || (0 <= 11*i && 11*i+10 < cells.len() && cells[11*i+10] == line+1)
+        &&& lines(s, cells, next, if skip { i } else { i + 1 }, line + 1)
+    },
+    ensures lines(s, cells, p, i, line),
+{
+    reveal(lines);
 }
 
 // A separately accepted source/goal pair cannot select a different graph,
