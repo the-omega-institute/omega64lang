@@ -556,7 +556,7 @@ proof fn buffer_mirrored(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machi
             assert(v is Ok);
         },
         Kind::Op(13 | 16 | 19 | 20) => { assert(v is Ok); },
-        Kind::Op(14 | 15) => {
+        Kind::Op(14 | 15 | 18) => {
             let c = h.words()[args[0].value as int];
             assert(c.len() == c@.len());
             assert(v is Ok);

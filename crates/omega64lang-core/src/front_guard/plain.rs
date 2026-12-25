@@ -127,6 +127,10 @@ impl Plain {
                 17 => if held(h, b) {
                     self.wrote(h.update(a as int, c + h[b as int]), h[b as int].len() as int, x, 3)
                 } else { Turn::Stuck },
+                // Replay keeps the charge even when the active buffer shrinks.
+                18 => if b <= c.len() {
+                    self.wrote(h.update(a as int, c.take(b as int)), 0, x, 3)
+                } else { Turn::Stuck },
                 20 => if held(h, b) {
                     self.give(if c == h[b as int] { 1 } else { 0 }, x, 4)
                 } else { Turn::Stuck },

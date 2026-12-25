@@ -142,13 +142,10 @@ impl Whole {
         }
     }
 
-    /// The three operations that the parser does not use come first. All
-    /// others are the parser's own plain step.
+    /// Only save and mode need special handling here.
     pub open spec fn next(self, fs: Seq<Function>, bytes: Seq<u8>) -> Step {
         let p = self.p;
         let old = match self.kind(fs) {
-            Kind::Op(18) => p.wrote(p.h.update(self.operand(1) as int,
-                p.h[self.operand(1) as int].take(self.operand(0) as int)), 0, below(below(p.x)), 3),
             Kind::Op(24) => p.then(below(below(p.x)), 3),
             Kind::Op(27) => p.give(REPLAY_MODE, p.x, 2),
             _ => p.turn(fs, bytes),
@@ -284,7 +281,7 @@ proof fn legal(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, w: Who
     requires poised(fs, total, m, w.p), m.b.slots.len() == fs[m.id as int].slots,
         w.hazard(fs, bytes, total) is None,
     ensures match w.kind(fs) {
-            Kind::Op(18 | 24 | 27) => true,
+            Kind::Op(24 | 27) => true,
             Kind::Return | Kind::Finish => w.p.rest is Bottom || w.p.turn(fs, bytes) is Go,
             _ => w.p.turn(fs, bytes) is Go,
         },
@@ -480,11 +477,11 @@ proof fn save_accepted(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine
     }
 }
 
-/// The three operations added here agree with their plain step.
+/// Save and mode agree with the whole step.
 proof fn added_mirrored(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, n: Machine,
     w: Whole, v: Whole, out: Answer)
     requires poised(fs, total, m, w.p), w.files == m.b.files, host(fs, bytes, m, n, out),
-        matches!(w.kind(fs), Kind::Op(18 | 24 | 27)), w.hazard(fs, bytes, total) is None,
+        matches!(w.kind(fs), Kind::Op(24 | 27)), w.hazard(fs, bytes, total) is None,
         w.next(fs, bytes) == Step::Go(v),
     ensures out == Answer::Moved, agrees(fs, total, n, v.p), v.files == n.b.files,
 {
@@ -497,25 +494,6 @@ proof fn added_mirrored(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machin
     supplied_height(fs, total, m, p);
     reveal_with_fuel(stands, 3);
     match kind {
-        Kind::Op(18) => {
-            crate::audit_rules::buffer_rows();
-            crate::buffer_rules::replay_limits();
-            buffer_arity(kind);
-            seen(fs, total, m, w, 2);
-            let told = match op { Operation::Buffer(q) => q, _ => Ok(()) };
-            assert(op == Operation::Buffer(told));
-            assert(can_invoke(kind, PRIMITIVES@, m.b.heap.words().len() as usize,
-                m.b.vm.frame.base, s, m.b.vm.fuel));
-            let r1 = choose |v: BufferResult| #[trigger] buffer_completion(kind, bytes, &m.b.heap, &n.b.heap,
-                s, n.b.vm.stack, m.b.vm.fuel, n.b.vm.fuel, v, told);
-            let args = s.subrange(len - 2, len);
-            assert(args[0] == s[len-2] && args[1] == s[len-1]);
-            assert(m.b.heap.words()[args[0].value as int]@ == p.h[args[0].value as int]);
-            let c = m.b.heap.words()[args[0].value as int];
-            assert(c.len() == c@.len());
-            assert(r1 is Ok);
-            landed(fs, total, m, n, p, q, 2, below(below(p.x)), None, op, r);
-        },
         Kind::Op(24) => {
             save_accepted(fs, bytes, total, m, n, w, op);
             save_row();
@@ -687,7 +665,7 @@ pub(super) proof fn step_total(fs: Seq<Function>, bytes: Seq<u8>, total: int, m:
         legal(fs, bytes, total, m, w);
         let v = match w.next(fs, bytes) { Step::Go(v) => v, _ => w };
         assert(w.next(fs, bytes) == Step::Go(v));
-        if matches!(kind, Kind::Op(18 | 24 | 27)) {
+        if matches!(kind, Kind::Op(24 | 27)) {
             added_mirrored(fs, bytes, total, m, n, w, v, out);
         } else {
             mirrored(fs, bytes, total, m, n, w.p, v.p, out);
