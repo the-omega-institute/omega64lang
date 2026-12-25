@@ -26880,7 +26880,7 @@ impl RowTrace {
     proof fn prior_rows(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
         rows:Seq<ParseVisits>,c:Seq<u64>,k:int,i:int)
         requires self.parse_steps(fs,bytes,t), self.parse_write_bounds(fs,t,id,rows,c),
-            0 <= k < rows.len(), self.parse_write_positions(fs,t,id,rows,c,k),
+            0 <= k < rows.len(), self.parse_write_positions(fs,t,rows,k),
             self.parse_write_caller(t,id,rows[k],c[11*k+10]),
             rows[k].load+6 <= i <= rows[k].z, ({
                 let log = self.row_edits(fs,t,parse_write_end(rows,12*k) as nat);
@@ -29248,6 +29248,95 @@ impl RowTrace {
         reveal(RowTrace::lookup_match);
     }
 
+    // The observed table points at a declared name. A successful
+    // comparison makes the source name and this name equal byte for
+    // byte. Only use uniqueness on the catalogue, never on other words.
+    #[verifier::spinoff_prover]
+    proof fn lookup_identity(self,fs:Seq<Function>,bytes:Seq<u8>,parse:usize,v:ParseVisits,op:u64)
+        requires self.lookup_match(v),self.row_name(v,op),lookup_index(fs,bytes,parse), ({
+            let a = self.points[v.load+6];
+            &&& a.active.slots.len() == 24 && self.points[v.header].active.slots.len() == 24
+            &&& op_names_table(a.heaps.last(),a.active.slots[2].value as int)
+        }),
+        ensures self.points[v.header].active.slots[6].value == op,
+    {
+        reveal(RowTrace::row_name);
+        reveal(RowTrace::lookup_match);
+        let names = crate::business_verdict::names();
+        let a = self.points[v.load+6];
+        let h = a.heaps.last();
+        let n = a.active.slots[2].value as int;
+        let fields = a.active.slots[0].value as int;
+        let word = h.words()[fields]@[0];
+        let i = self.points[v.header].active.slots[6].value-1;
+        let j = op-1;
+        assert(names.len() == 33);
+        assert(0 <= i < 33);
+        assert(h.words()[n]@[i] == n+1+i);
+        let name = h.words()[n]@[i];
+        assert(token_bytes(&h,name,names[i]));
+        assert(token_bytes(&h,word,names[j]));
+        assert(ext_equal(names[i],names[j])) by {
+            assert forall |k:int| 0 <= k < names[i].len() implies (#[trigger] names[i][k]) == names[j][k] by {
+                assert(h.words()[name as int]@[k] == names[i][k] as u64);
+                assert(h.words()[word as int]@[k] == names[j][k] as u64);
+            }
+        }
+        let f = called_at(fs,parse,2);
+        match fs[f as int].code@[0].kind {
+            Kind::Text {start,end} => {
+                let index = bytes.subrange(start as int,end as int);
+                crate::business_input::catalogue_unique(index,names,i,j);
+            },
+            _ => { assert(false); },
+        }
+    }
+
+    // The parse entry owns the catalogue produced in main. The row
+    // table starts after all its buffers. The production operand checker
+    // supplies the static index for this same parse function.
+    spec fn lookup_origin(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64) -> bool {
+        let a = self.points[0];
+        &&& self.kept_path(fs,bytes,0,t as nat)
+        &&& a.active.slots.len() == 8 && a.heaps.len() > 0
+        &&& op_names_table(a.heaps.last(),a.active.slots[1].value as int)
+        &&& a.active.slots[1].value+34 <= t
+        &&& lookup_index(fs,bytes,a.active.id)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lookup_allocate(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>)
+        requires vm_prefix(fs,bytes,v), v.len() > 120, v[119].active.kind(fs) == Kind::Op(12),
+            v[119].heaps.len() > 0, v[119].active.slots.len() == 8,
+            op_names_table(v[119].heaps.last(),v[119].active.slots[1].value as int),
+        ensures v[120].heaps.len() > 0, v[120].active.slots.len() == 8,
+            op_names_table(v[120].heaps.last(),v[120].active.slots[1].value as int),
+            v[120].active.slots[1].value+34 <= v[120].active.vm.stack.last().value,
+    {
+        let a = v[119];
+        let b = v[120];
+        Self::launch_vm_step(fs,bytes,v,119);
+        a.launch_vm_data(fs,bytes,b);
+        let h = a.heaps.last();
+        let n = a.active.slots[1].value as int;
+        assert(b.active.vm.stack.last() == arg(h.words().len() as u64));
+        main_names_preserve(h,b.heaps.last(),n);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lookup_retained(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,j:int)
+        requires self.kept_path(fs,bytes,0,t as nat), self.points[0].heaps.len() > 0,
+            self.points[0].active.slots.len() == 8,
+            op_names_table(self.points[0].heaps.last(),self.points[0].active.slots[1].value as int),
+            self.points[0].active.slots[1].value+34 <= t, 0 <= j <= self.ready.len(),
+        ensures self.points[j].heaps.len() > 0,
+            op_names_table(self.points[j].heaps.last(),self.points[0].active.slots[1].value as int),
+    {
+        let n = self.points[0].active.slots[1].value as int;
+        self.table_prefix(fs,bytes,0,t as nat,j as nat);
+        main_names_preserve(self.points[0].heaps.last(),self.points[j].heaps.last(),n);
+    }
+
     // The first field of the actual parse_row call, before any lookup.
     #[verifier::opaque]
     pub open spec fn row_name(self,v:ParseVisits,op:u64) -> bool {
@@ -30966,7 +31055,7 @@ impl OperandReads {
         views:Seq<Layout>)
         requires r.parse_steps(fs,bytes,t), r.parse_line_numbers(fs),
             r.parse_write_bounds(fs,t,id,rows,c), 0 <= k < rows.len(), 0 <= n < 3,
-            r.parse_write_positions(fs,t,id,rows,c,k),
+            r.parse_write_positions(fs,t,rows,k),
             r.parse_write_caller(t,id,rows[k],c[11*k+10]),
             raw_slot_code(fs,id,143), flags_code(fs,id),
             self.steps(r,fs,id,rows[k]), self.passes.len() == 3,
@@ -32296,10 +32385,9 @@ impl RowTrace {
         &&& a.vm.frame.pc == pc && a.vm.frame.base == a.vm.stack.len()
     }
 
-    spec fn parse_write_positions(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
-        c:Seq<u64>,k:int) -> bool {
+    spec fn parse_write_positions(self,fs:Seq<Function>,t:u64,rows:Seq<ParseVisits>,
+        k:int) -> bool {
         let v = rows[k];
-        let b = 11*k;
         let start = if k == 0 {0int} else {rows[k-1].finish+28};
         &&& start <= v.load
         &&& self.parse_write_extent(fs,v)
@@ -32310,7 +32398,6 @@ impl RowTrace {
         &&& self.parse_write_gap(fs,t,v.z+3,v.finish)
         &&& v.finish+28 <= self.ready.len()
         &&& self.parse_write_position(v.header,30)
-        &&& self.points[v.header].active.slots[6].value == c[b]
         &&& self.parse_write_position(v.x,154)
         &&& self.parse_write_position(v.y,154)
         &&& self.parse_write_position(v.z,154)
@@ -32322,9 +32409,10 @@ impl RowTrace {
         let v = rows[k];
         let b = 11*k;
         let s = self.points[v.finish].active.slots;
+        &&& self.points[v.header].active.slots[6].value == c[b]
         &&& s[19].value == c[b+9]
         &&& s[21].value == c[b+5] && s[22].value == c[b+6] && s[23].value == c[b+7]
-        &&& self.parse_write_positions(fs,t,id,rows,c,k)
+        &&& self.parse_write_positions(fs,t,rows,k)
         &&& self.points[v.finish].active.slots[8].value == c[b+1]
         &&& self.points[v.x].active.slots[16].value == c[b+2]
         &&& self.points[v.y].active.slots[16].value == c[b+3]
@@ -32356,8 +32444,8 @@ impl RowTrace {
     }
 
     spec fn ordinary_read_sites(self,fs:Seq<Function>,t:u64,id:usize,rows:Seq<ParseVisits>,
-        c:Seq<u64>,k:int) -> bool {
-        &&& self.parse_write_positions(fs,t,id,rows,c,k)
+        k:int) -> bool {
+        &&& self.parse_write_positions(fs,t,rows,k)
         &&& exists |a:OperandReads| #[trigger] a.sites(self,fs,id,rows[k])
     }
 
@@ -32375,7 +32463,7 @@ impl RowTrace {
         &&& raw_slot_code(fs,id,143) && flags_code(fs,id)
         &&& number_accum_code(fs,called_at(fs,id,102))
         &&& forall |k:int| 0 <= k < rows.len() ==>
-            #[trigger] self.ordinary_read_sites(fs,t,id,rows,c,k)
+            #[trigger] self.ordinary_read_sites(fs,t,id,rows,k)
     }
 
     pub closed spec fn parse_write_shape(self,fs:Seq<Function>,t:u64,id:usize,
@@ -32584,28 +32672,33 @@ impl RowTrace {
         assert(b.active.slots == a.active.slots.update(5,a.active.vm.stack.last()));
     }
 
-    spec fn parse_write_bound(self,id:usize,t:u64,v:ParseVisits,c:Seq<u64>,k:int) -> bool {
+    spec fn parse_write_frame(self,id:usize,t:u64,v:ParseVisits,c:Seq<u64>,k:int) -> bool {
         let s = self.points[v.finish].active.slots;
         &&& self.parse_write_entry(id,t,v.header,30)
         &&& self.parse_write_entry(id,t,v.x,154)
         &&& self.parse_write_entry(id,t,v.y,154)
         &&& self.parse_write_entry(id,t,v.z,154)
         &&& self.parse_write_entry(id,t,v.finish,228)
-        &&& s[5].value == 11*k && s[4].value == c[11*k+10] && s[6].value == c[11*k]
+        &&& s[5].value == 11*k && s[4].value == c[11*k+10]
+        &&& s[6] == self.points[v.header].active.slots[6]
+    }
+
+    spec fn parse_write_bound(self,id:usize,t:u64,v:ParseVisits,c:Seq<u64>,k:int) -> bool {
+        self.parse_write_frame(id,t,v,c,k) && self.points[v.finish].active.slots[6].value == c[11*k]
     }
 
     #[verifier::spinoff_prover]
     proof fn parse_write_bind(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,id:usize,
         rows:Seq<ParseVisits>,c:Seq<u64>,k:int)
         requires self.parse_steps(fs,bytes,t), self.parse_write_bounds(fs,t,id,rows,c),
-            self.parse_write_positions(fs,t,id,rows,c,k),
+            self.parse_write_positions(fs,t,rows,k),
             self.parse_write_caller(t,id,rows[k],c[11*k+10]),
             0 <= k < rows.len(), ({
                 let log = self.row_edits(fs,t,parse_write_end(rows,12*k) as nat);
                 &&& log.len() == 12*k
                 &&& forall |j:int| 0 <= j < 12*k ==> (#[trigger] log[j]) == next_edit(c,j)
             }),
-        ensures self.parse_write_bound(id,t,rows[k],c,k),
+        ensures self.parse_write_frame(id,t,rows[k],c,k),
             self.points[rows[k].load+9].active.slots.len() == 24,
             self.points[rows[k].load+9].active.slots[5].value == 11*k,
     {
@@ -42930,6 +43023,7 @@ impl RenderLoop {
             exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
             render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
             render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
+            lookup_index(fs,bytes,parse),
             run.ordinary_parse_suffix(fs,v,parse,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
             init.ordinary_runtime_suffix(fs,bytes,v,run,render,runtime),
@@ -43041,6 +43135,7 @@ impl RenderLoop {
             exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
             render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
             render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
+            lookup_index(fs,bytes,parse),
             crate::business_input::source_graph(source,nodes,obs,views),
             Self::ordinary_frame_observations(fs,v,parse,row,source,
                 crate::business_input::source_table(source,nodes,obs,views),runtime,nodes.len(),line,fields,walk,rows),
@@ -43707,6 +43802,7 @@ impl RowTrace {
         nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
         views:Seq<Layout>,n:int)
         requires Self::ordinary_prefix(fs,bytes,v), self.ordinary_parse_slice(fs,v,t),
+            self.lookup_origin(fs,bytes,t),
             self.ordinary_write_layout(fs,t,row,rows,c), self.parse_steps(fs,bytes,t),
             self.parse_line_numbers(fs), 0 <= n <= rows.len(),
             crate::business_input::bound_rows(s,c,nodes,obs,views), rows.len() == nodes.len(),
@@ -43722,8 +43818,8 @@ impl RowTrace {
         self.ordinary_store_prefix(fs,bytes,v,t,row,rows,c,s,nodes,obs,views,k);
         self.parse_write_prefix(fs,bytes,t,row,rows,c,s,nodes,obs,views,(12*k) as nat);
         let w = choose |w:Writers| #[trigger] checked_row_fields(fs,w,row);
-        assert(self.ordinary_read_sites(fs,t,row,rows,c,k));
-        assert(self.parse_write_positions(fs,t,row,rows,c,k));
+        assert(self.ordinary_read_sites(fs,t,row,rows,k));
+        assert(self.parse_write_positions(fs,t,rows,k));
         assert(self.parse_write_caller(t,row,rows[k],c[11*k+10]));
         let a = choose |a:OperandReads| #[trigger] a.sites(self,fs,row,rows[k]);
         a.ordinary_pass_steps(self,fs,bytes,t,row,rows[k],c[11*k+10],v);
@@ -43743,14 +43839,18 @@ impl RowTrace {
         self.ordinary_store_events(fs,bytes,v,t,row,rows[k],c[11*k+10]);
         assert(self.row_reads(fs,row,rows[k]));
         // Bind this call from its positions and the already completed rows.
-        // The saved class is still unknown here.
+        // Neither the opcode nor the saved class is known here.
         self.parse_write_bind(fs,bytes,t,row,rows,c,k);
         self.name_entry(fs,bytes,t,row,rows[k]);
         self.name_saved(fs,bytes,t,row,v,rows[k]);
         self.lookup_saved(fs,bytes,t,row,rows[k]);
+        self.lookup_retained(fs,bytes,t,rows[k].load+6);
+        self.lookup_identity(fs,bytes,self.points[0].active.id,rows[k],nodes[k].op);
         a.view_buffer_row(self,fs,bytes,t,row,number,rows[k]);
         a.view_three(self,fs,bytes,v,t,row,number,w,rows[k]);
         crate::business_input::bound_row(s,c,nodes,obs,views,k);
+        assert(self.points[rows[k].header].active.slots[6].value == c[11*k]);
+        assert(self.parse_write_bound(row,t,rows[k],c,k));
         assert(crate::business_graph::closed_row(nodes,obs,k));
         crate::business_input::bound_slots(s,c,nodes,obs,views,k);
         let x = operand_view(nodes[k].refs,0,nodes[k].x,views,k).unwrap();
@@ -43770,6 +43870,7 @@ impl RowTrace {
         nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
         views:Seq<Layout>,scan:ParseLines)
         requires Self::ordinary_prefix(fs,bytes,v), self.ordinary_parse_slice(fs,v,t),
+            self.lookup_origin(fs,bytes,t),
             self.ordinary_write_layout(fs,t,row,rows,c),
             self.parse_line_observation(fs,bytes,t,row,s,rows,scan,false),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
@@ -43992,6 +44093,7 @@ impl RenderParse {
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
         requires RowTrace::ordinary_prefix(fs,bytes,v), RowTrace::launch_vm_observed(main,v),
             main_render_code(fs,bytes,main,names,render), render_rows(fs,parse,render,parent,pc),
+            lookup_index(fs,bytes,parse),
             self.ordinary_parse_suffix(fs,v,parse,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views), ({
                 let h = v[0].heaps.last();
@@ -44026,6 +44128,9 @@ impl RenderParse {
         assert(v[120].active.vm.stack =~= seq![arg(t)]);
         assert(Self::ordinary_parse_result(v,parse));
         w.ordinary_parse_project(fs,bytes,v,t);
+        assert(v[119].active.kind(fs) == Kind::Op(12));
+        RowTrace::lookup_allocate(fs,bytes,v);
+        assert(w.lookup_origin(fs,bytes,t));
         // The prior heap is preserved during the suffix. In particular,
         // the remaining line walk cannot change the original source.
         assert forall |i:int| 0 <= i < w.ready.len() implies ({
