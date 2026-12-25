@@ -245,10 +245,12 @@ proof fn ascii_len(s: &str)
     requires forall |j: int| 0 <= j < s@.len() ==> ((#[trigger] s@[j]) as int) < 128,
     ensures s.spec_bytes().len() == s@.len(),
         s@.len() > 0 ==> s.spec_bytes()[0] == s@[0] as u8,
+        s@.len() > 1 ==> s.spec_bytes()[1] == s@[1] as u8,
 {
     assert(vstd::string::is_ascii(s));
     vstd::string::is_ascii_spec_bytes(s);
     if s@.len() > 0 { assert(s.spec_bytes()[0] == s@[0] as u8); }
+    if s@.len() > 1 { assert(s.spec_bytes()[1] == s@[1] as u8); }
 }
 
 pub(crate) proof fn rule_width(i: int)
@@ -256,6 +258,9 @@ pub(crate) proof fn rule_width(i: int)
     ensures WORD_RULES@[i].0.spec_bytes().len() + WORD_RULES@[i].1.spec_bytes().len() ==
         seq![21int,22,22,6,6,33,33,7,5,6,26,25][i],
         WORD_RULES@[i].0.spec_bytes().len() > 1, WORD_RULES@[i].0.spec_bytes()[0] != 110,
+        97 <= WORD_RULES@[i].0.spec_bytes()[0] <= 122,
+        (WORD_RULES@[i].0.spec_bytes()[0] == 101 <==> i == 10),
+        i == 10 ==> WORD_RULES@[i].0.spec_bytes().len() == 2 && WORD_RULES@[i].0.spec_bytes()[1] == 113,
 {
     let (name, expr) = WORD_RULES@[i];
     if i == 0 { reveal_strlit("plus"); reveal_strlit("a.wrapping_add(b)"); ascii_len(name); ascii_len(expr); }
