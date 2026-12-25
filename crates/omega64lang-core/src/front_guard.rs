@@ -43107,6 +43107,147 @@ impl RenderLoop {
         }
     }
 
+    // Establish the copy and loop exit on the observed prefix. Expose
+    // the original request as well, to distinguish a new runtime from reuse.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_to_writer_loop(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,row:usize,
+        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,
+        run:RenderParse,init:RenderRuntime,v:Seq<RowPoint>)
+        requires RowTrace::ordinary_prefix(fs,bytes,v), 120 < v.len(),
+            RowTrace::launch_vm_observed(main,v), ({
+                let h = v[0].heaps.last();
+                &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
+            }),
+            ordered_publication_code(fs,bytes,main,names,ordered,render),
+            render_runtime_code(fs,bytes,render,machine), render_writes(fs,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
+            render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
+            lookup_index(fs,bytes,parse),
+            run.ordinary_parse_suffix(fs,v,parse,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            init.ordinary_runtime_suffix(fs,bytes,v,run,render,runtime),
+            Self::ordinary_observations(v,Self::ordinary_start(run,init),nodes.len()),
+        ensures run.input(runtime,main_prefix()), run.returning(fs,parse,render),
+            run.parsing(fs,bytes,render,v[120].active.vm.stack.last().value,row,source,cells),
+            run.guard(fs,render,init.body.at[13]), init.steps(fs,bytes,render,runtime),
+            run.scan.request == v[115], ({
+                let n = v[0].heaps.last().words().len() as int;
+                v[115].heaps.last().words()[n+35]@.len() == 0
+            }),
+            forall |k:int| 0 <= k < run.visits.len() ==>
+                #[trigger] run.writes.row_view_inputs(fs,row,run.visits[k],nodes[k],views,k,cells[11*k+10]),
+            v[115].active.vm.fuel+189 == v[0].active.vm.fuel, ({
+                let n = v[0].heaps.last().words().len() as int;
+                v[115].active.vm.stack == seq![expansion::lit(1),expansion::lit(n as u64),expansion::lit((n+1) as u64),expansion::lit((n+35) as u64)]
+            }),
+            RenderParse::ordinary_parse_result(v,parse), run.ordinary_parse_restored(v,parse,render,cells),
+            init.ordinary_machine(v,run,render,machine,cells),
+            init.ordinary_returned(fs,v,run,render,cells,runtime),
+            init.ordinary_copied(v,run,render,cells,runtime,Self::ordinary_build_copy(fs,v,Self::ordinary_start(run,init))), ({
+                let first = Self::ordinary_start(run,init);
+                let positions = Self::ordinary_positions(first,nodes.len());
+                let rows = Self::ordinary_build_rows(fs,v,first,nodes.len());
+                &&& rows.visits.len() == nodes.len() && rows.ordinary_loop_result(fs,v,positions)
+                &&& positions[0] == first && first+6 < v.len()
+                &&& v[first+6] == rows.visits[0].test.points[6] && v[first+6].active.vm.frame.pc == 39
+                &&& first < positions.last()+7
+                &&& positions.last() == first+207*nodes.len()
+                &&& rows.steps(fs,bytes,render) && rows.exit == v[positions.last()+7]
+                &&& rows.exit.active.id == render && rows.exit.active.vm.frame.pc == 63
+                &&& 0 <= first && positions.last()+38 < v.len()
+                &&& rows.exit.active.vm.fuel+346int*nodes.len()+273+run.parse_cost()
+                    +init.machine_cost() == v[0].active.vm.fuel
+                &&& ({
+                    let copy = Self::ordinary_build_copy(fs,v,first);
+                    &&& init.body.at[26] == copy.at[26] && copy.steps(fs,render,26,31)
+                    &&& copy.at[31] == rows.at(0)
+                })
+            }),
+    {
+        let done = Self::ordinary_start(run,init);
+        Self::ordinary_build_loop(fs,v,done,nodes.len());
+        let copy = Self::ordinary_build_copy(fs,v,done);
+        let positions = Self::ordinary_positions(done,nodes.len());
+        let rows = Self::ordinary_build_rows(fs,v,done,nodes.len());
+        run.ordinary_parse_run(fs,bytes,v,main,names,parse,render,parent,pc,row,source,cells,runtime,nodes,obs,views);
+        init.ordinary_branches(fs,bytes,v,run,ordered,parse,render,machine,parent,pc,row,source,cells,nodes,obs,views,runtime);
+        init.ordinary_copy(fs,v,bytes,run,render,cells,runtime,copy);
+        rows.ordinary_loop_join(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,source,cells,
+            nodes,obs,views,runtime,run,init,copy,v,positions,done);
+        let resumed = done-24;
+        assert(v[resumed].active.vm.fuel+run.parse_cost()+init.machine_cost()+230
+            == v[0].active.vm.fuel);
+        assert(v[done].active.vm.fuel+32 == v[resumed].active.vm.fuel);
+        assert(rows.exit.active.vm.fuel+346int*nodes.len()+11 == v[done].active.vm.fuel);
+    }
+
+    // The ordinary request has four arguments and an empty runtime.
+    // Match the writer on this suffix, independently of the loop projection.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_to_writer_tail(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
+        ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,row:usize,
+        source:Seq<u8>,cells:Seq<u64>,nodes:Seq<crate::business_graph::RawNode>,
+        obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>,runtime:Seq<u8>,
+        run:RenderParse,init:RenderRuntime,v:Seq<RowPoint>,copy:SumPart,last:int)
+        requires RowTrace::ordinary_prefix(fs,bytes,v), 120 < v.len(),
+            ordered_publication_code(fs,bytes,main,names,ordered,render),
+            render_runtime_code(fs,bytes,render,machine), render_writes(fs,render),
+            exists |m:Seq<RenderMask>| #[trigger] render_masks(fs,m,render),
+            render_rust_operand_code(fs,bytes,render), render_publish_code(fs,bytes,render),
+            render_genesis_code(fs,bytes,render), render_rows(fs,parse,render,parent,pc),
+            run.input(runtime,main_prefix()), run.returning(fs,parse,render),
+            run.parsing(fs,bytes,render,v[120].active.vm.stack.last().value,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            run.guard(fs,render,init.body.at[13]), init.steps(fs,bytes,render,runtime),
+            init.body.at[26] == copy.at[26], copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
+            self.steps(fs,bytes,render), 0 <= last, last+31 < v.len(), self.exit == v[last],
+            self.exit.active.id == render, self.exit.active.vm.frame.pc == 63,
+            v[last].active.vm.fuel+run.parse_cost()+346int*nodes.len()+init.machine_cost()+273
+                == v[0].active.vm.fuel,
+            run.scan.request == v[115], v[115].active.vm.fuel+189 == v[0].active.vm.fuel, ({
+                let args = v[115].active.vm.stack;
+                args.len() == 4 && v[115].heaps.last().words()[args.last().value as int]@.len() == 0
+            }),
+        ensures run.scan.render_input(fs,render,parse,source), init.first(),
+            0 < nodes.len() && run.parse_cost() >= 0,
+            RenderPublish::ordinary_writer_entry(fs,v,last,render), ({
+                let i = last+21;
+                let w = v[i];
+                let z = w.heaps.last();
+                let l = w.active.slots;
+                let rust = runtime + crate::business_render::statement_body(
+                    crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+                &&& 0 <= i && i+10 < v.len()
+                &&& w.active.vm.fuel+run.parse_cost()+346int*nodes.len()+init.machine_cost()+301 == v[0].active.vm.fuel
+                &&& publish_code(fs,w.active.id) && w.active.vm.frame.pc == 0
+                &&& w.active.vm.frame.base == 0 && w.active.vm.stack.len() == 0
+                &&& w.heaps.len() > 0 && z.valid() && l.len() == 4
+                &&& 0 < l[0].value < l[2].value < l[1].value < z.words().len()
+                &&& z.words()[l[0].value as int]@ == ascii_column(main_prefix())
+                &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+                &&& z.words()[l[2].value as int]@ == ascii_column(rust)
+            }),
+    {
+        let t = v[120].active.vm.stack.last().value;
+        let i = last+21;
+        let tail = RenderPublish::ordinary_tail(fs,v,last);
+        RenderPublish::ordinary_tail_call(fs,bytes,ordered,render,v,last);
+        self.render_parse_publish(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,t,row,
+            source,cells,nodes,obs,views,runtime,main_prefix(),run,init,copy,tail);
+        assert(tail.writer == v[i]);
+        assert(run.scan.request == v[115]);
+        assert(run.scan.request.active.vm.stack.len() == 4);
+        assert(init.first());
+        assert(v[i].active.vm.fuel+run.parse_cost()+346int*nodes.len()+init.machine_cost()+301
+            == v[0].active.vm.fuel);
+        assert(v[i].active.vm.stack.len() == 0);
+        assert(v[i].active.vm.fuel+28 == v[last].active.vm.fuel);
+        assert(RenderPublish::ordinary_writer_entry(fs,v,last,render));
+    }
+
     #[verifier::spinoff_prover]
     proof fn ordinary_save_to_writer(fs:Seq<Function>,bytes:Seq<u8>,main:usize,names:usize,
         ordered:usize,render:usize,machine:usize,parse:usize,parent:usize,pc:int,row:usize,
@@ -43167,37 +43308,16 @@ impl RenderLoop {
             }),
     {
         let done = Self::ordinary_start(run,init);
-        Self::ordinary_build_loop(fs,v,done,nodes.len());
+        Self::ordinary_save_to_writer_loop(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,
+            row,source,cells,nodes,obs,views,runtime,run,init,v);
         let copy = Self::ordinary_build_copy(fs,v,done);
         let positions = Self::ordinary_positions(done,nodes.len());
         let rows = Self::ordinary_build_rows(fs,v,done,nodes.len());
-        run.ordinary_parse_run(fs,bytes,v,main,names,parse,render,parent,pc,row,source,cells,runtime,nodes,obs,views);
-        let t = v[120].active.vm.stack.last().value;
-        init.ordinary_branches(fs,bytes,v,run,ordered,parse,render,machine,parent,pc,row,source,cells,nodes,obs,views,runtime);
-        init.ordinary_copy(fs,v,bytes,run,render,cells,runtime,copy);
-        rows.ordinary_loop_join(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,source,cells,
-            nodes,obs,views,runtime,run,init,copy,v,positions,done);
         let last = positions.last()+7;
-        let i = last+21;
         assert(last == done+207*nodes.len()+7);
-        assert(last+31 < v.len());
-        assert(rows.exit == v[last]);
-        let tail = RenderPublish::ordinary_tail(fs,v,last);
-        RenderPublish::ordinary_tail_call(fs,bytes,ordered,render,v,last);
-        rows.render_parse_publish(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,t,row,
-            source,cells,nodes,obs,views,runtime,main_prefix(),run,init,copy,tail);
-        assert(v[i].active.vm.fuel+28 == v[last].active.vm.fuel);
-        assert(tail.writer == v[i]);
-        assert(RenderPublish::ordinary_writer_entry(fs,v,last,render)) by {
-            reveal(RenderPublish::ordinary_tail);
-            assert(v[last+20].call(fs,v[i]));
-            assert(v[i].active.vm.fuel+28 == v[last].active.vm.fuel);
-        }
-        assert(run.scan.request == v[115]);
-        assert(run.scan.request.active.vm.stack.len() == 4);
-        assert(v[i].active.vm.fuel+run.parse_cost()+346int*nodes.len()+init.machine_cost()+301
-            == v[0].active.vm.fuel);
-        assert(v[i].active.vm.stack.len() == 0);
+        assert(v[115].active.vm.stack.last().value == v[0].heaps.last().words().len()+35);
+        rows.ordinary_save_to_writer_tail(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,
+            source,cells,nodes,obs,views,runtime,run,init,v,copy,last);
     }
 
     // The buffer handle comes from buf, the contents from just before
@@ -47685,6 +47805,43 @@ impl RowTrace {
         }
     }
 
+    /// PC 257..260 reads the entry from the heap after prefix creation.
+    /// Only the caller can identify that entry with one in the original heap.
+    #[verifier::spinoff_prover]
+    proof fn ordered_part_request_lookup(self,fs:Seq<Function>,bytes:Seq<u8>,main:usize,id:usize,
+        ordered:usize,render:usize,scan:ParseLines)
+        requires ordered_render_code(fs,bytes,main,id,ordered,render),
+            self.ordered_part_steps(fs,bytes,ordered,scan),
+            self.points[5].active.vm.frame.pc == 257, self.points[5].active.slots.len() == 24,
+            self.points[5].heaps.len() > 0,
+        ensures ({
+            let a = self.points[5];
+            let b = self.points[9];
+            let h = a.heaps.last();
+            let l = a.active.slots;
+            let t = l[23].value as int;
+            let part = l[10].value as int;
+            &&& 0 < t < h.words().len() && part < h.words()[t]@.len()
+            &&& b.active.vm.frame.pc == 261 && b.active.vm.fuel + 7 == a.active.vm.fuel
+            &&& b.active.vm.stack == a.active.vm.stack && b.heaps == a.heaps.push(h)
+            &&& b.active.slots == l.update(14,arg(h.words()[t]@[part]))
+        }),
+    {
+        let q = self.points;
+        let a = q[5];
+        let b = q[9];
+        let s = a.active.vm.stack;
+        let l = a.active.slots;
+        assert(q[6].active.vm.stack == s.push(l[23]));
+        assert(q[7].active.vm.stack == s.push(l[23]).push(l[10]));
+        assert(q[7].active.kind(fs) == Kind::Op(14));
+        assert(self.edge(fs,bytes,7));
+        self.column_get(fs,bytes,7,s,l[23],l[10]);
+        assert(q[8].active.kind(fs) == Kind::Local(Local::Set(14)));
+        assert(ext_equal(q[8].active.vm.stack.drop_last(),s));
+        assert(b.active.vm.fuel + 7 == a.active.vm.fuel);
+    }
+
     /// The lookup must succeed in the table *before* allocating the
     /// prefix. Otherwise the prefix itself could impersonate a table.
     #[verifier::spinoff_prover]
@@ -47724,17 +47881,10 @@ impl RowTrace {
         let n = h.words().len() as int;
         let t = l[23].value as int;
         let part = l[10].value as int;
-        assert(q[6].active.vm.stack == s.push(l[23]));
-        assert(q[7].active.vm.stack == s.push(l[23]).push(l[10]));
-        assert(q[7].active.kind(fs) == Kind::Op(14));
-        assert(self.edge(fs,bytes,7));
-        self.column_get(fs,bytes,7,s,l[23],l[10]);
+        self.ordered_part_request_lookup(fs,bytes,main,id,ordered,render,scan);
         let z = q[5].heaps.last();
         assert(z.words()[t] == h.words()[t]);
         let src = arg(h.words()[t]@[part]);
-        assert(q[8].active.vm.stack == s.push(src));
-        assert(q[8].active.kind(fs) == Kind::Local(Local::Set(14)));
-        assert(ext_equal(q[8].active.vm.stack.drop_last(),s));
         assert(q[9].active.slots == l.update(21,arg(n as u64)).update(14,src));
         assert(q[10].active.vm.stack == s.push(src));
         assert(q[11].active.vm.stack == s.push(src).push(arg(n as u64)));
