@@ -626,6 +626,26 @@ proof fn runtime_branch(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, machine: us
 }
 
 verus! {
+/// Keep the very same initial state and step count when extending a prefix.
+/// The input witness has not been chosen from a later machine state.
+proof fn extend_to_machine(fs: Seq<Function>, bytes: Seq<u8>, m: Machine, a: Plain, q: Plain)
+    -> (k: nat)
+    requires exists |p: Plain| poised(fs, 500_000_000, m, p)
+            && #[trigger] p.leads(fs, bytes, Turn::Go(a)),
+        a.run(fs, bytes, 11) == Turn::Go(q), within(500_000_000, q),
+    ensures surely(fs, bytes, 500_000_000, m, k, Turn::Go(q)),
+        exists |p: Plain| poised(fs, 500_000_000, m, p)
+            && #[trigger] p.run(fs, bytes, k) == Turn::Go(q),
+{
+    let p = choose |start: Plain| poised(fs, 500_000_000, m, start)
+        && #[trigger] start.leads(fs, bytes, Turn::Go(a));
+    let n = choose |n: nat| #[trigger] p.run(fs, bytes, n) == Turn::Go(a);
+    p.chain(fs, bytes, n, a, 11);
+    assert(p.run(fs, bytes, n+11) == Turn::Go(q));
+    carry(fs, bytes, 500_000_000, m, p, Turn::Go(q), n+11);
+    n+11
+}
+
 /// The runtime is not a supplied input. Main allocates its buffer just
 /// before calling render, and parse preserves it. The first call to
 /// machine therefore takes place for every legal source.
@@ -663,14 +683,13 @@ pub(super) proof fn ordinary_machine_entry(fs: Seq<Function>, bytes: Seq<u8>, s:
     crate::business_bounds::genesis_table_fits();
     let (_, z) = ordinary_length(fs, bytes, s, table, root, heap, h, v, out, w, main, id,
         ordered, render, parent, pc, nodes, obs, views);
-    let p = choose |start: Plain| poised(fs, 500_000_000, v[8], start)
-        && #[trigger] start.leads(fs, bytes, length_result(z));
     let a = length_result(z)->Go_0;
     runtime_branch(fs, bytes, a, machine);
     let q = runtime_target(fs, a, machine);
     assert(a.run(fs, bytes, 11) == Turn::Go(q));
-    p.follow(fs, bytes, a, Turn::Go(q));
-    (carried(fs, bytes, 500_000_000, v[8], p, Turn::Go(q)), q, a)
+    assert(within(500_000_000, q));
+    let k = extend_to_machine(fs, bytes, v[8], a, q);
+    (k, q, a)
 }
 }
 
