@@ -255,7 +255,7 @@ pub(crate) proof fn rule_width(i: int)
     requires 0 <= i < 12,
     ensures WORD_RULES@[i].0.spec_bytes().len() + WORD_RULES@[i].1.spec_bytes().len() ==
         seq![21int,22,22,6,6,33,33,7,5,6,26,25][i],
-        WORD_RULES@[i].0.spec_bytes().len() > 0, WORD_RULES@[i].0.spec_bytes()[0] != 110,
+        WORD_RULES@[i].0.spec_bytes().len() > 1, WORD_RULES@[i].0.spec_bytes()[0] != 110,
 {
     let (name, expr) = WORD_RULES@[i];
     if i == 0 { reveal_strlit("plus"); reveal_strlit("a.wrapping_add(b)"); ascii_len(name); ascii_len(expr); }
