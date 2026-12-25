@@ -148,7 +148,7 @@ pub proof fn canonical_candidate(
             let rust = reference.take(split) + render::statement_body(rows, names());
             &&& admissible(source, expected, rust, reference)
             &&& rust.len() <= split + 13 + 110 * nodes.len()
-            &&& rust.len() + 2 * 25993 + bounds::clocks_wire_bytes(goals, goals.len())
+            &&& rust.len() + 2 * bounds::GENESIS_BYTES as int + bounds::clocks_wire_bytes(goals, goals.len())
                 + nodes.len() * (bounds::column_row_bound() + bounds::node_row_bound()) < 50331648
         }),
 {
@@ -158,7 +158,8 @@ pub proof fn canonical_candidate(
     let rust = reference.take(split) + render::statement_body(rows, names());
     assert(candidate(source, expected, rust, reference, nodes, goals, views, split));
     bounds::ordinary_body_bound(rows, names());
-    bounds::ordinary_artifact_debit(rows, names(), goals, 25993, split as nat);
+    bounds::genesis_table_fits();
+    bounds::ordinary_artifact_debit(rows, names(), goals, bounds::GENESIS_BYTES as nat, split as nat);
 }
 
 pub open spec fn verified(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
@@ -168,6 +169,88 @@ pub open spec fn verified(source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>,
     &&& forall |nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>|
         #[trigger] input::inputs(source, expected, nodes, goals, names())
         ==> translation(source, expected, rust, reference, head, nodes, goals)
+}
+
+/// The emitted entry has a unique decoding independently of any external prefix or goal file.
+pub(crate) proof fn saved_entry(
+    rust: Seq<u8>, head: Seq<u8>, nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>,
+)
+    requires
+        graph::closed(nodes, goals),
+        rust == head + render::statement_body(render::canonical_statements(nodes), names()),
+    ensures
+        render::exact_entry(rust.skip(head.len() as int), nodes, names()),
+        graph::rendered(nodes, render::canonical_statements(nodes)),
+        executions(rust.skip(head.len() as int), render::canonical_statements(nodes), goals),
+        forall |i: int| 0 <= i < nodes.len() ==>
+            #[trigger] graph::front_operands(goals[i], nodes[i].refs),
+{
+    canonical_rows(nodes, goals);
+    let rows = render::canonical_statements(nodes);
+    let entry = rust.skip(head.len() as int);
+    vstd::assert_seqs_equal!(entry, render::statement_body(rows, names()));
+    render::unique_entry(entry, nodes, names());
+    assert(graph::rendered(nodes, rows));
+    traces(nodes, goals, entry);
+}
+
+/// On a saved program the receiver cannot choose a different graph,
+/// observation trace or prefix boundary. Only the prefix of the reference
+/// is consumed, and its entry must be unique.
+#[verifier::spinoff_prover]
+pub(crate) proof fn saved_conditions(
+    source: Seq<u8>, cells: Seq<u64>, expected: Seq<u8>, rust: Seq<u8>,
+    reference: Seq<u8>, head: Seq<u8>, nodes: Seq<graph::RawNode>,
+    goals: Seq<graph::Observation>, views: Seq<crate::Layout>,
+)
+    requires
+        input::bound_rows(source, cells, nodes, goals, views),
+        rust == head + render::statement_body(render::canonical_statements(nodes), names()),
+        graph::rendered(nodes, render::canonical_statements(nodes)),
+        executions(rust.skip(head.len() as int), render::canonical_statements(nodes), goals),
+        admissible(source, expected, rust, reference),
+    ensures
+        input::matches_target(expected, nodes, goals),
+        render::sole_entry(reference, head.len() as int),
+        head == reference.take(head.len() as int),
+{
+    let (other, trace, layouts, split) = choose |other: Seq<graph::RawNode>,
+        trace: Seq<graph::Observation>, layouts: Seq<crate::Layout>, split: int|
+        #[trigger] candidate(source, expected, rust, reference, other, trace, layouts, split);
+    input::same_source_graph(source, cells, nodes, goals, views, expected, other, trace);
+    let rows = render::canonical_statements(nodes);
+    let outputs = Seq::new(goals.len(), |i: int| goals[i].out);
+    graph::graph_equivalence(nodes, rows, trace, goals, outputs);
+    assert(trace == goals);
+    let body = render::statement_body(rows, names());
+    assert(rust.len() == split + body.len());
+    assert(split == head.len());
+    assert(head =~= rust.take(split));
+    assert(reference.take(split) =~= rust.take(split));
+}
+
+/// The receiver and the saved-file proof use the same independent candidate conditions.
+pub(crate) proof fn saved_verdict(
+    source: Seq<u8>, expected: Seq<u8>, rust: Seq<u8>, reference: Seq<u8>, head: Seq<u8>,
+    nodes: Seq<graph::RawNode>, goals: Seq<graph::Observation>, views: Seq<crate::Layout>,
+)
+    requires
+        candidate(source, expected, rust, reference, nodes, goals, views, head.len() as int),
+        head == reference.take(head.len() as int),
+    ensures
+        admissible(source, expected, rust, reference),
+        verified(source, expected, rust, reference, head),
+        translation(source, expected, rust, reference, head, nodes, goals),
+{
+    saved_entry(rust, head, nodes, goals);
+    assert(exists |v: Seq<crate::Layout>| #[trigger] v.len() == nodes.len()
+        && graph::view_prefix(nodes, v));
+    assert(translation(source, expected, rust, reference, head, nodes, goals));
+    assert forall |n: Seq<graph::RawNode>, g: Seq<graph::Observation>|
+        #[trigger] input::inputs(source, expected, n, g, names())
+        implies translation(source, expected, rust, reference, head, n, g) by {
+        input::unique_inputs(source, expected, names(), nodes, goals, n, g);
+    }
 }
 }
 
@@ -283,22 +366,7 @@ pub fn check<'a>(source: &[u8], expected: &[u8], rust: &'a [u8], reference: &[u8
         Ok(_views) => {
             #[cfg(verus_keep_ghost)]
             proof! {
-                assert(candidate(source@, expected@, rust@, reference@, nodes@, goals@,
-                    _views@, head@.len() as int));
-                assert(admissible(source@, expected@, rust@, reference@));
-                assert(graph::view_prefix(nodes@, _views@));
-                assert(exists |v: Seq<crate::Layout>| #[trigger] v.len() == nodes.len()
-                    && graph::view_prefix(nodes@, v));
-                traces(nodes@, goals@, rust@.skip(head@.len() as int));
-                assert(translation(source@, expected@, rust@, reference@, head@, nodes@, goals@));
-                assert forall |n: Seq<graph::RawNode>, g: Seq<graph::Observation>|
-                    #[trigger] input::inputs(source@, expected@, n, g, names())
-                    implies translation(source@, expected@, rust@, reference@, head@, n, g) by {
-                    input::unique_inputs(source@, expected@, names(), nodes@, goals@, n, g);
-                }
-                assert(exists |n: Seq<graph::RawNode>, g: Seq<graph::Observation>|
-                    #[trigger] translation(source@, expected@, rust@, reference@, head@, n, g));
-                assert(verified(source@, expected@, rust@, reference@, head@));
+                saved_verdict(source@, expected@, rust@, reference@, head@, nodes@, goals@, _views@);
             }
             return Ok(head);
         }

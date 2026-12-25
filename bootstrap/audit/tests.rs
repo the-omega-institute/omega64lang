@@ -106,6 +106,76 @@ fn positions_and_argument_wiring_follow_original_bytes() {
 }
 
 #[test]
+fn binding_preserves_inner_loop_exits_and_reports_the_first_node_before_rust() {
+    let input = b"fn choose x y | : loop loop x if break break else y return 8 return end end y return 9 drop end 0 ;\n\
+                  fn main | : 4 7 choose ;\n";
+    let program = source::parse(input).unwrap();
+    let rust = "// runtime\n\
+                // o64 user functions\n\
+                fn f0(h:&mut H){\n\
+                let mut r=[0u64;2];\n\
+                r[1]=h.take();\n\
+                r[0]=h.take();\n\
+                loop{h.tick();\n\
+                loop{h.tick();\n\
+                h.p(r[0]);\n\
+                if h.take()!=0{\n\
+                break;\n\
+                }else{\n\
+                h.p(r[1]);\n\
+                return;\n\
+                }\n\
+                }\n\
+                h.p(r[1]);\n\
+                return;\n\
+                }\n\
+                }\n\
+                fn f1(h:&mut H){\n\
+                let mut r=[0u64;0];\n\
+                h.p(4);\n\
+                h.p(7);\n\
+                f0(h);\n\
+                }\n\
+                fn main(){run(f1);}\n";
+    let nodes = "0 fn 0 2 2\n18 loop\n23 loop\n28 get 0\n30 if\n33 break\n39 break\n\
+                 45 else\n50 get 1\n52 return\n59 push 8\n61 return\n68 end\n72 end\n\
+                 76 get 1\n78 return\n85 push 9\n87 op 22\n92 end\n96 push 0\n98 ;\n\
+                 100 fn 1 0 0\n112 push 4\n114 push 7\n116 call 0\n123 ;\n";
+    let bind = |rust: &str, nodes: &str| {
+        super::check_binding(&program, input, rust.as_bytes(), nodes.as_bytes())
+    };
+    bind(rust, nodes).unwrap();
+
+    let swapped = rust.replace(
+        "r[1]=h.take();\nr[0]=h.take();",
+        "r[0]=h.take();\nr[1]=h.take();",
+    );
+    assert_eq!(
+        bind(&swapped, nodes).unwrap_err(),
+        "source -> program.rs user functions: line 4, byte 61: expected 0x31, got 0x30"
+    );
+
+    let changed = rust.replace("break;", "return;");
+    assert_eq!(
+        bind(&changed, nodes).unwrap_err(),
+        "source -> program.rs user functions: line 10, byte 146: expected 0x62, got 0x72"
+    );
+    let missing = nodes.replace("39 break\n", "").replace("61 return\n", "");
+    assert_eq!(
+        bind(&changed, &missing).unwrap_err(),
+        "source -> program.nodes: line 7, byte 51: expected 0x33, got 0x34"
+    );
+}
+
+#[test]
+fn render_rejects_truncated_text_payload() {
+    let input = b"fn main | : @AB@ ;";
+    let program = source::parse(input).unwrap();
+    source::render(&program, input, 4096).unwrap();
+    assert!(source::render(&program, b"fn main | : @A", 4096).is_err());
+}
+
+#[test]
 fn rejects_bad_control_and_slot_wiring() {
     for invalid in [
         "fn main | : 1 2 if end ;",
@@ -137,6 +207,94 @@ fn unreachable_control_keeps_nodes_and_elides_rust_statements() {
 }
 
 #[test]
+fn binding_and_replay_cover_live_branches_and_loop_revisits() {
+    let input = b"fn choose flag | i : flag if 7 return 91 fail else \
+                  0 >i loop i 2 eq if break end i 1 plus >i end i return end 0 ;\n\
+                  fn main | : 1 choose 7 minus 0 choose 2 minus or ;\n";
+    let rust = "// runtime\n\
+                // o64 user functions\n\
+                fn f0(h:&mut H){\n\
+                let mut r=[0u64;2];\n\
+                r[0]=h.take();\n\
+                h.p(r[0]);\n\
+                if h.take()!=0{\n\
+                h.p(7);\n\
+                return;\n\
+                }else{\n\
+                h.p(0);\n\
+                r[1]=h.take();\n\
+                loop{h.tick();\n\
+                h.p(r[1]);\n\
+                h.p(2);\n\
+                h.op(10);\n\
+                if h.take()!=0{\n\
+                break;\n\
+                }\n\
+                h.p(r[1]);\n\
+                h.p(1);\n\
+                h.op(0);\n\
+                r[1]=h.take();\n\
+                }\n\
+                h.p(r[1]);\n\
+                return;\n\
+                }\n\
+                }\n\
+                fn f1(h:&mut H){\n\
+                let mut r=[0u64;0];\n\
+                h.p(1);\n\
+                f0(h);\n\
+                h.p(7);\n\
+                h.op(1);\n\
+                h.p(0);\n\
+                f0(h);\n\
+                h.p(2);\n\
+                h.op(1);\n\
+                h.op(8);\n\
+                }\n\
+                fn main(){run(f1);}\n";
+    let program = source::parse(input).unwrap();
+    let (_, nodes) = source::render(&program, input, 4096).unwrap();
+    let node_text = std::str::from_utf8(&nodes).unwrap();
+    assert!(node_text.lines().any(|line| line.ends_with(" push 91")));
+
+    super::check_binding(&program, input, rust.as_bytes(), &nodes).unwrap();
+    // Taking the dead path would fail the run. A zero result requires both
+    // calls to return their expected values. The loop is entered at 0, 1 and 2.
+    let run = super::replay::replay(&program, input, 128).unwrap();
+    let head = input.windows(5).position(|bytes| bytes == b"loop ").unwrap();
+    assert_eq!(run.stats.loop_visits, [(head, 3)].into());
+    assert_eq!(
+        audit(input, rust.as_bytes(), &nodes).err().as_deref(),
+        Some("replay did not save program.rs")
+    );
+
+    for (from, to, mismatch) in [
+        (
+            "h.p(1);\nh.op(0);\n",
+            "h.op(0);\n",
+            "line 20, byte 229: expected 0x70, got 0x6f",
+        ),
+        (
+            "return;\n}else{\n",
+            "return;\nh.p(91);\n}else{\n",
+            "line 9, byte 117: expected 0x7d, got 0x68",
+        ),
+        (
+            "h.p(2);\nh.op(10);\n",
+            "h.p(3);\nh.op(10);\n",
+            "line 14, byte 177: expected 0x32, got 0x33",
+        ),
+    ] {
+        assert_eq!(rust.matches(from).count(), 1);
+        let changed = rust.replacen(from, to, 1);
+        let error = audit(input, changed.as_bytes(), &nodes)
+            .err()
+            .expect("accepted changed Rust");
+        assert_eq!(error, format!("source -> program.rs user functions: {mismatch}"));
+    }
+}
+
+#[test]
 fn control_precedes_stack_fault_and_elides_unchosen_edges() {
     use omega64lang_core::control::{call_frame, control_meter, next_pc, Control, Fault};
 
@@ -157,6 +315,9 @@ fn control_precedes_stack_fault_and_elides_unchosen_edges() {
 fn replay_requires_self_outputs_and_zero_return() {
     for (input, expected) in [
         (SELF, "replay -> program.rs"),
+        (b"fn main | : `program.nodes` 1 save 0 ;", "replay did not save program.rs"),
+        (b"fn main | : `program.rs` buf save 0 ;",
+            "replay -> program.rs: line 1, byte 0: expected EOF, got 0x2f"),
         (b"fn main | : 7 ;".as_slice(), "main returned 7"),
         (
             b"fn main | : 0 ;".as_slice(),
@@ -170,6 +331,40 @@ fn replay_requires_self_outputs_and_zero_return() {
             .err()
             .unwrap()
             .contains(expected));
+    }
+}
+
+#[test]
+fn audit_checks_nodes_after_a_matching_rust_output() {
+    // Keep compile_self's user-code generation, with a short known runtime
+    // prefix. The independent renderer supplies the expected bytes for each
+    // mutated source, so the first mismatch can only occur after replay.
+    let compiler = concat!(
+        include_str!("../predicates.o64"),
+        include_str!("../words.o64"),
+        include_str!("../self.o64"),
+        include_str!("../compile.o64"),
+    ).replacen("rust runtime drop", "rust `// runtime` output_line drop", 1);
+    let save = "`program.nodes` nodes save";
+    for (replacement, expected) in [
+        (save, None),
+        ("", Some("replay did not save program.nodes")),
+        ("`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
+    ] {
+        let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
+        let input = text.as_bytes();
+        let program = source::parse(input).unwrap();
+        let (user, nodes) = source::render(&program, input, super::ARTIFACT_LIMIT).unwrap();
+        let rust = [b"// runtime\n".as_slice(), &user].concat();
+        let result = audit(input, &rust, &nodes);
+        if let Some(prefix) = expected {
+            let err = result.err().unwrap();
+            assert!(err.starts_with(prefix), "{err}");
+        } else {
+            let run = result.unwrap();
+            assert_eq!(run.files.nodes, Some(nodes));
+            assert_eq!(run.files.rust, Some(rust));
+        }
     }
 }
 
@@ -249,6 +444,14 @@ fn local_equal_values_still_bind_live_slots_and_dead_nodes() {
     let changed = table.replace("get 1\n", "get 0\n");
     let error = super::check_binding(&program, input, &rust, changed.as_bytes()).unwrap_err();
     assert!(error.contains("program.nodes"));
+}
+
+#[test]
+fn nested_set_cannot_use_the_callers_only_word() {
+    let input = "fn leaf | saved : >saved 0 ;\nfn main | : 17 leaf drop ;";
+    let set = input.find(">saved").unwrap();
+    let error = format!("source byte {set}: stack underflow");
+    assert_eq!(source::parse(input.as_bytes()).err().as_deref(), Some(error.as_str()));
 }
 
 #[test]
@@ -395,6 +598,78 @@ fn k5_rejects_a_false_result_and_bad_reference() {
 }
 
 #[test]
+fn finish_main_checks_the_stack_before_sealing() {
+    use super::k5::Trace;
+
+    let zero = literal(0);
+    let seven = literal(7);
+    for (stack, expected) in [
+        (&[][..], "invalid main return stack"),
+        (&[zero, seven][..], "invalid main return stack"),
+        (&[seven][..], "main returned 7, expected 0"),
+        (&[zero][..], "scalar segment 1: Rule(0)"),
+    ] {
+        let mut trace = Trace::new();
+        trace.row(22, [literal(1), literal(2), zero], 4);
+        assert_eq!(trace.finish_main(stack).unwrap_err(), expected, "{stack:?}");
+    }
+}
+
+#[test]
+fn finish_main_accounts_for_empty_and_full_segments() {
+    use super::k5::Trace;
+    use omega64lang_core::audit_rules::K5_ROWS;
+
+    let zero = literal(0);
+    let stats = Trace::new().finish_main(&[zero]).unwrap();
+    assert_eq!((stats.rows, stats.segments, stats.peak_rows), (0, 0, 0));
+    assert_eq!((stats.edges, stats.raw_invalid), (0, 0));
+    assert_eq!((stats.scalar_rows, stats.scalar_segments), (0, 0));
+    assert!(stats.elapsed.is_zero());
+
+    let mut trace = Trace::new();
+    let mut last = trace.numeric(0, zero, zero).unwrap();
+    for _ in 1..K5_ROWS {
+        last = trace.numeric(0, last, zero).unwrap();
+    }
+    assert_eq!(last.origin, Some((0, K5_ROWS as u64 - 1)));
+    let stats = trace.finish_main(&[last]).unwrap();
+    assert_eq!((stats.rows, stats.segments, stats.peak_rows), (K5_ROWS as u64, 1, K5_ROWS));
+    assert_eq!((stats.edges, stats.raw_invalid), (K5_ROWS as u64 - 1, 0));
+    assert_eq!((stats.scalar_rows, stats.scalar_segments), (K5_ROWS as u64, 1));
+}
+
+#[test]
+fn finish_main_preserves_rollover_stats_and_checks_the_last_segment() {
+    use super::k5::Trace;
+    use omega64lang_core::audit_rules::K5_ROWS;
+
+    let zero = literal(0);
+    // A three-row condition seals the preceding 4094 rows before it writes.
+    let previous_rows = K5_ROWS - 2;
+    for bad_last in [false, true] {
+        let mut trace = Trace::new();
+        for _ in 0..previous_rows {
+            trace.numeric(0, zero, zero).unwrap();
+        }
+        trace.condition(literal(1)).unwrap();
+        assert_eq!(raw(&mut trace, false, 0, zero, zero, zero), zero);
+        let last = trace.row(22, [zero; 3], u64::from(bad_last));
+        assert_eq!(last.origin, Some((1, 3)));
+        if bad_last {
+            trace.row(22, [zero; 3], 2);
+            assert_eq!(trace.finish_main(&[zero]).unwrap_err(), "scalar segment 2: Rule(3)");
+        } else {
+            let stats = trace.finish_main(&[last]).unwrap();
+            let rows = previous_rows as u64 + 4;
+            assert_eq!((stats.rows, stats.segments, stats.peak_rows), (rows, 2, previous_rows));
+            assert_eq!((stats.edges, stats.raw_invalid), (2, 1));
+            assert_eq!((stats.scalar_rows, stats.scalar_segments), (rows, 2));
+        }
+    }
+}
+
+#[test]
 fn replay_value_distinguishes_invalid_calls_and_preserves_reserved_slots() {
     use omega64lang_core::business_graph::replay_value;
 
@@ -438,6 +713,59 @@ fn raw_replay_keeps_zero_edges_only_in_used_slots() {
     raw(&mut trace, false, 22, bad, valid, zero);
     let stats = trace.finish().unwrap();
     assert_eq!((stats.rows, stats.edges, stats.raw_invalid), (5, 4, 2));
+}
+
+#[test]
+fn raw_dispatch_distinguishes_equal_values_by_their_control_edges() {
+    use super::replay::replay;
+
+    for (op, branch_pos, edges) in [("eval", 33, 5), ("valid", 34, 3)] {
+        let input = format!("fn main | : 22 0 1 0 plus 0 {op} if 0 return end 9 ;");
+        let bytes = input.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+
+        // Both operations return 1 and record the same row, with a reference
+        // in its second operand. Only eval gives if a word with that row's origin.
+        // Budget 17 misses the raw output tick; budget 18 reaches if.
+        for (ticks, pos) in [(17, 28), (18, branch_pos)] {
+            let error = replay(&functions, bytes, ticks).err().unwrap();
+            assert_eq!(error, format!("fn 0, source byte {pos}: tick limit exceeded"), "{op}");
+        }
+
+        let run = replay(&functions, bytes, 20).unwrap_or_else(|e| panic!("{op}: {e}"));
+        assert_eq!((run.stats.ticks, run.stats.instructions), (20, 10), "{op}");
+        assert_eq!((run.k5.rows, run.k5.edges, run.k5.raw_invalid), (5, edges, 0), "{op}");
+    }
+}
+
+#[test]
+fn raw_dispatch_keeps_the_reference_receipt_on_output_failure() {
+    use super::k5::Trace;
+    use omega64lang_core::buffer_rules::empty_replay_heap;
+    use omega64lang_core::control::Fault;
+    use omega64lang_core::procedure::{DataFault, Operation, ReplayOutputs, REPLAY_MODE};
+    use omega64lang_core::scalar_closure::RawEvent;
+
+    let zero = literal(0);
+    let one = literal(1);
+    let caller = literal(99);
+    let mut heap = empty_replay_heap();
+    let mut trace = Trace::new();
+    let sourced = trace.row(22, [one, zero, zero], 1);
+    let mut files = ReplayOutputs { rust: None, nodes: None };
+    let mut stack = vec![caller, literal(22), zero, sourced, zero];
+    let mut fuel = 5;
+    let Operation::Raw((result, receipt)) = trace.operation(
+        source::Kind::Op(25), REPLAY_MODE, &[], &mut heap, &mut files,
+        &mut stack, &mut [], 1, &mut fuel,
+    ) else {
+        panic!("eval must select the raw operation even when its output tick fails");
+    };
+    assert_eq!(result, Err(DataFault::Output(Fault::Fuel)));
+    assert_eq!(receipt, Some(RawEvent::Recorded { sealed: None, refs: 0b010 }));
+    assert_eq!((stack, fuel), (vec![caller], 0));
+    let stats = trace.finish().unwrap();
+    assert_eq!((stats.rows, stats.edges, stats.raw_invalid), (2, 1, 0));
 }
 
 #[test]
@@ -496,8 +824,8 @@ fn main | index data copy :
 "#;
     let functions = source::parse(input).unwrap();
     let result = replay(&functions, input, 500_000_000).unwrap();
-    assert_eq!(result.files["program.rs"], b"AaCAB5");
-    assert_eq!(result.files["program.nodes"], input);
+    assert_eq!(result.files.rust.as_deref(), Some(b"AaCAB5".as_slice()));
+    assert_eq!(result.files.nodes.as_deref(), Some(input.as_slice()));
     assert!(result.k5.rows > 20);
     assert!(result.k5.edges > 10);
     assert_eq!(result.k5.raw_invalid, 1);
@@ -611,41 +939,418 @@ fn primitive_results_must_match_the_declared_arity_even_in_release() {
 }
 
 #[test]
+fn advancing_numeric_data_preserves_the_rollover_receipt_on_each_outcome() {
+    use omega64lang_core::audit_rules::K5_ROWS;
+    use omega64lang_core::buffer_rules::empty_replay_heap;
+    use omega64lang_core::control::{Fault, ReplayFrame, ReplayProgress, ReplayWord};
+    use omega64lang_core::front_guard::advance_operation;
+    use omega64lang_core::procedure::{DataFault, Kind, Operation, ReplayOutputs, REPLAY_MODE};
+    use omega64lang_core::scalar_closure::{empty_segment, Seal};
+
+    let initial = ReplayFrame { pc: 2, base: 1, depth: 2 };
+    let caller = literal(17);
+    let pushed = [caller, ReplayWord { value: 1, origin: Some((1, 4)) }];
+    let unpushed = [caller];
+    let push_fault = Err(DataFault::Output(Fault::Fuel));
+    let prefix_rows = K5_ROWS - 4;
+    let seal = Seal { rows: prefix_rows, scalar: true };
+
+    // One tick for eq, two for the operands, and one for the result.
+    // Changing len alone makes the same paid operation's successor invalid.
+    for (case, len, budget, status, progress, pc, words) in [
+        ("moves", 4, 4, Ok(()), Some(ReplayProgress::Moved), 3, &pushed[..]),
+        ("rejects successor", 3, 4, Ok(()), Some(ReplayProgress::InvalidTarget), 2, &pushed[..]),
+        ("push fuel exhausted", 4, 3, push_fault, None, 2, &unpushed[..]),
+        ("push fault precedes successor rejection", 3, 3,
+            Err(DataFault::Output(Fault::Fuel)), None, 2, &unpushed[..]),
+    ] {
+        let mut segment = empty_segment();
+        let (lhs, _) = segment.record(22, [literal(9), literal(0), literal(0)], 9).unwrap();
+        for _ in 1..prefix_rows {
+            segment.record(22, [literal(0); 3], 0).unwrap();
+        }
+        let mut heap = empty_replay_heap();
+        let mut files = ReplayOutputs { rust: None, nodes: None };
+        let mut stack = vec![caller, lhs, literal(9)];
+        let mut frame = initial;
+        let mut fuel = budget;
+        let (operation, control) = advance_operation(
+            Kind::Op(10), REPLAY_MODE, &[], &mut heap, &mut segment, &mut files,
+            &mut stack, &mut [], &mut frame, len, &mut fuel,
+        );
+        let Operation::Numeric(actual) = operation else { panic!("{case}: expected eq operation"); };
+        // All five references are internal after the old segment is sealed.
+        assert_eq!(actual, (status, Some((Some(seal), 5))), "{case}");
+        assert!(control == progress.map(|p| (Ok(p), None)), "{case}: wrong dispatch status");
+        assert_eq!(frame, ReplayFrame { pc, ..initial }, "{case}");
+        assert_eq!(fuel, 0, "{case}");
+        assert_eq!(stack, words, "{case}");
+        assert_eq!((segment.ordinal(), segment.rows()), (1, 5), "{case}");
+        assert_eq!(segment.seal(), Ok(Seal { rows: 5, scalar: true }), "{case}");
+    }
+}
+
+#[test]
+fn advancing_text_and_locals_uses_the_active_frame_base() {
+    use omega64lang_core::buffer_rules::empty_replay_heap;
+    use omega64lang_core::control::{Local, LocalFault, ReplayFrame, ReplayProgress};
+    use omega64lang_core::front_guard::advance_operation;
+    use omega64lang_core::procedure::{DataFault, Kind, Operation, ReplayOutputs, REPLAY_MODE};
+    use omega64lang_core::scalar_closure::empty_segment;
+
+    let initial = ReplayFrame { pc: 2, base: 1, depth: 2 };
+    let caller = literal(17);
+    let mut frame = initial;
+    let mut stack = vec![caller];
+    let mut slots = [literal(99)];
+    let mut heap = empty_replay_heap();
+    let mut segment = empty_segment();
+    let mut files = ReplayOutputs { rust: None, nodes: None };
+    let mut fuel = 4;
+    let bytes = b"`abc`";
+
+    let (operation, control) = advance_operation(
+        Kind::Text { start: 1, end: 4 }, REPLAY_MODE, bytes, &mut heap, &mut segment, &mut files,
+        &mut stack, &mut slots, &mut frame, 6, &mut fuel,
+    );
+    assert!(matches!(operation, Operation::Buffer(Ok(()))));
+    assert!(matches!(control, Some((Ok(ReplayProgress::Moved), None))));
+    assert_eq!(frame, ReplayFrame { pc: 3, ..initial });
+    assert_eq!((fuel, stack.as_slice(), slots), (3, &[caller, literal(1)][..], [literal(99)]));
+    assert_eq!(heap.buffers(), &[vec![], vec![97, 98, 99]]);
+    assert_eq!(heap.counters(), (3, 3, 3));
+
+    let (operation, control) = advance_operation(
+        Kind::Local(Local::Set(0)), REPLAY_MODE, bytes, &mut heap, &mut segment, &mut files,
+        &mut stack, &mut slots, &mut frame, 6, &mut fuel,
+    );
+    assert!(matches!(operation, Operation::Intrinsic(Ok(()))));
+    assert!(matches!(control, Some((Ok(ReplayProgress::Moved), None))));
+    assert_eq!(frame, ReplayFrame { pc: 4, ..initial });
+    assert_eq!((fuel, stack.as_slice(), slots), (2, &[caller][..], [literal(1)]));
+
+    let (operation, control) = advance_operation(
+        Kind::Local(Local::Set(0)), REPLAY_MODE, bytes, &mut heap, &mut segment, &mut files,
+        &mut stack, &mut slots, &mut frame, 6, &mut fuel,
+    );
+    assert!(matches!(operation, Operation::Intrinsic(Err(DataFault::Local(LocalFault::Underflow)))));
+    assert!(control.is_none());
+    assert_eq!(frame, ReplayFrame { pc: 4, ..initial });
+    assert_eq!((fuel, stack.as_slice(), slots), (1, &[caller][..], [literal(1)]));
+
+    // The last tick can still pay for a data write. Invalid fallthrough
+    // must neither wrap the PC nor undo the write, even at usize::MAX.
+    frame.pc = usize::MAX;
+    let (operation, control) = advance_operation(
+        Kind::Local(Local::Get(0)), REPLAY_MODE, bytes, &mut heap, &mut segment, &mut files,
+        &mut stack, &mut slots, &mut frame, usize::MAX, &mut fuel,
+    );
+    assert!(matches!(operation, Operation::Intrinsic(Ok(()))));
+    assert!(matches!(control, Some((Ok(ReplayProgress::InvalidTarget), None))));
+    assert_eq!(frame, ReplayFrame { pc: usize::MAX, ..initial });
+    assert_eq!((fuel, stack.as_slice(), slots), (0, &[caller, literal(1)][..], [literal(1)]));
+}
+
+#[test]
 fn condition_records_the_exact_popped_word_before_committing_the_edge() {
-    use omega64lang_core::control::{ReplayFrame, ReplayProgress, ReplayWord};
+    use omega64lang_core::audit_rules::K5_ROWS;
+    use omega64lang_core::control::{ReplayFrame, ReplayProgress};
     use omega64lang_core::procedure::{dispatch, Kind};
+    use omega64lang_core::scalar_closure::{empty_segment, Failure, Seal, SealFault};
+
     let frame = ReplayFrame { pc: 2, base: 1, depth: 2 };
+    let caller = literal(17);
     for value in [0, 1, 1 << 63, u64::MAX] {
-        let word = ReplayWord { value, origin: Some((7, 31)) };
-        for (ticks, target, record) in [
-            (0, 5, Ok(())), (1, 5, Err("trace")), (1, 5, Ok(())),
-            (1, 6, Err("trace")), (1, 6, Ok(())),
-        ] {
-            let mut current = frame;
-            let mut stack = vec![literal(17), word];
-            let mut left = ticks;
-            let mut seen = None;
-            let out = dispatch(&mut stack, &mut current, 6, &mut left, Kind::If(target), |w| {
-                seen = Some(w);
-                record
-            });
-            assert_eq!(seen, (ticks > 0).then_some(word));
-            assert_eq!(left, 0);
-            assert_eq!(stack, if ticks == 0 { vec![literal(17), word] } else { vec![literal(17)] });
-            let mut expected = frame;
-            if ticks == 0 {
-                assert!(matches!(out, Ok(ReplayProgress::Fuel)));
-            } else if record.is_err() {
-                assert!(matches!(out, Err("trace")));
-            } else if target == 6 {
-                assert!(matches!(out, Ok(ReplayProgress::InvalidTarget)));
-            } else {
-                expected.pc = if value == 0 { 5 } else { 3 };
-                assert!(matches!(out, Ok(ReplayProgress::Moved)));
+        for target in [5, 6, 2] {
+            for sourced in [false, true] {
+                let mut segment = empty_segment();
+                let word = if sourced {
+                    segment.record(22, [literal(value), literal(0), literal(0)], value).unwrap().0
+                } else {
+                    literal(value)
+                };
+                let mut stack = vec![caller, literal(9), word];
+                let mut current = frame;
+                let mut left = 2;
+                let (out, receipt) = dispatch(
+                    &mut stack, &mut current, 6, &mut left, Kind::If(target), &mut segment,
+                );
+                let mut expected = frame;
+                if target == 5 {
+                    expected.pc = if value == 0 { 5 } else { 3 };
+                    assert!(matches!(out, Ok(ReplayProgress::Moved)));
+                } else {
+                    assert!(matches!(out, Ok(ReplayProgress::InvalidTarget)));
+                }
+                assert_eq!(current, expected);
+                assert_eq!(stack, [caller, literal(9)]);
+                assert_eq!(left, 1);
+                let (sealed, (condition, edges)) = receipt.unwrap();
+                assert_eq!(sealed, None);
+                assert_eq!(condition.value, u64::from(value != 0));
+                let rows = 3 + usize::from(sourced);
+                assert_eq!(condition.origin, Some((0, rows as u64 - 1)));
+                assert_eq!(edges, if sourced { 4 } else { 2 });
+                assert_eq!((segment.ordinal(), segment.rows()), (0, rows));
+                // Check that the prefix and result still resolve to the original values.
+                let (_, refs) = segment.record(
+                    22, [word, condition, literal(0)], value.wrapping_add(condition.value),
+                ).unwrap();
+                assert_eq!(refs, if sourced { 3 } else { 2 });
+                assert_eq!(segment.seal().unwrap(), Seal { rows: rows + 1, scalar: true });
             }
-            assert_eq!(current, expected);
         }
     }
+
+    for rows in K5_ROWS - 3..=K5_ROWS {
+        let mut segment = empty_segment();
+        for _ in 1..rows {
+            segment.record(22, [literal(0); 3], 0).unwrap();
+        }
+        let word = segment.record(22, [literal(1), literal(0), literal(0)], 1).unwrap().0;
+        let mut stack = vec![caller, word];
+        let mut current = frame;
+        let mut left = 1;
+        let (out, receipt) = dispatch(
+            &mut stack, &mut current, 6, &mut left, Kind::If(5), &mut segment,
+        );
+        assert!(matches!(out, Ok(ReplayProgress::Moved)));
+        assert_eq!(current, ReplayFrame { pc: 3, ..frame });
+        assert_eq!(stack, [caller]);
+        assert_eq!(left, 0);
+        let (sealed, (condition, edges)) = receipt.unwrap();
+        let rollover = rows > K5_ROWS - 3;
+        let ordinal = usize::from(rollover);
+        let count = if rollover { 3 } else { K5_ROWS };
+        assert_eq!(sealed, rollover.then_some(Seal { rows, scalar: true }));
+        assert_eq!((segment.ordinal(), segment.rows()), (ordinal, count));
+        assert_eq!(condition.value, 1);
+        assert_eq!(condition.origin, Some((ordinal, count as u64 - 1)));
+        assert_eq!(edges, if rollover { 2 } else { 4 });
+        assert_eq!(segment.seal().unwrap(), Seal { rows: count, scalar: true });
+    }
+
+    // The host must count the receipt even when the target is rejected.
+    let mut segment = empty_segment();
+    for _ in 0..K5_ROWS {
+        segment.record(22, [literal(0); 3], 0).unwrap();
+    }
+    let mut trace = super::k5::Trace::from_segment(segment);
+    let mut stack = vec![caller, literal(0)];
+    let mut current = frame;
+    let mut left = 1;
+    let out = trace.dispatch(&mut stack, &mut current, 6, &mut left, Kind::If(6));
+    assert!(matches!(out, Ok(ReplayProgress::InvalidTarget)));
+    assert_eq!((stack, current, left), (vec![caller], frame, 0));
+    let stats = trace.finish().unwrap();
+    assert_eq!((stats.segments, stats.rows, stats.edges), (2, K5_ROWS as u64 + 3, 2));
+
+    // A bad full segment distinguishes a skipped write from an attempted seal.
+    for (ticks, has_word, target) in [
+        (0, true, 5), (0, false, 6), (2, false, 6), (2, true, 5), (2, true, 6),
+    ] {
+        let mut segment = empty_segment();
+        segment.record(22, [literal(0); 3], 1).unwrap();
+        for _ in 1..K5_ROWS {
+            segment.record(22, [literal(0); 3], 0).unwrap();
+        }
+        let fault = SealFault::Rejected(true, Failure::Rule(0));
+        let mut stack = vec![caller];
+        if has_word {
+            stack.push(literal(0));
+        }
+        let mut current = frame;
+        let mut left = ticks;
+        let (out, receipt) = dispatch(
+            &mut stack, &mut current, 6, &mut left, Kind::If(target), &mut segment,
+        );
+        if ticks == 0 {
+            assert!(matches!(out, Ok(ReplayProgress::Fuel)));
+        } else if !has_word {
+            assert!(matches!(out, Ok(ReplayProgress::EmptyFrame)));
+        } else {
+            assert_eq!(out.err(), Some(fault));
+        }
+        assert_eq!(current, frame);
+        assert_eq!(left, ticks.saturating_sub(1));
+        if ticks == 0 && has_word {
+            assert_eq!(stack, [caller, literal(0)]);
+        } else {
+            assert_eq!(stack, [caller]);
+        }
+        assert_eq!(receipt, None);
+        assert_eq!((segment.ordinal(), segment.rows()), (0, K5_ROWS));
+        assert_eq!(segment.seal(), Err(fault));
+    }
+}
+
+const CHILD_CONDITION: &[u8] = b"fn leaf | : 0 0 plus ; fn main | : leaf if 9 return end 0 ;";
+
+#[test]
+fn call_boundary_keeps_the_child_return_origin_for_the_parent_condition() {
+    use omega64lang_core::control::{ReplayFrame, ReplayProgress, ReplayWord};
+    use omega64lang_core::front_guard::{advance_control, advance_operation, enter_call};
+    use omega64lang_core::procedure::{begin_replay, fetch_instruction, Kind, REPLAY_MODE};
+    use omega64lang_core::scalar_closure::Seal;
+
+    let bytes = CHILD_CONDITION;
+    let functions = source::parse(bytes).unwrap();
+    let mut root = begin_replay(&functions, bytes, 11).unwrap();
+    let parent_code = &functions[root.id].code;
+    let child_code = &functions[0].code;
+    let (call, _) = fetch_instruction(parent_code, root.frame, root.stack.len()).unwrap();
+    assert_eq!(call.kind, Kind::Call(0));
+    let mut child_slots = [literal(0); 64];
+    let mut child = enter_call(
+        &functions, root.id, 0, root.frame, &mut root.stack, &mut child_slots, &mut root.fuel,
+    ).unwrap().unwrap();
+    assert_eq!((child, root.fuel), (ReplayFrame { pc: 0, base: 0, depth: 2 }, 8));
+
+    for _ in 0..3 {
+        let (data, _) = fetch_instruction(child_code, child, root.stack.len()).unwrap();
+        let (_, step) = advance_operation(
+            data.kind, REPLAY_MODE, bytes, &mut root.heap, &mut root.segment, &mut root.files,
+            &mut root.stack, &mut child_slots[..functions[0].slots], &mut child, child_code.len(),
+            &mut root.fuel,
+        );
+        assert!(matches!(step, Some((Ok(ReplayProgress::Moved), None))));
+    }
+    let (finish, _) = fetch_instruction(child_code, child, root.stack.len()).unwrap();
+    let result = advance_control(
+        &mut root.stack, &mut child, child_code.len(), &mut root.fuel, finish.kind,
+        &mut root.segment,
+    );
+    assert!(matches!(result, (Ok(ReplayProgress::Returned), None)));
+    let returned = ReplayWord { value: 0, origin: Some((0, 0)) };
+    assert_eq!(root.stack, [returned]);
+    assert_eq!((child, root.fuel), (ReplayFrame { pc: 3, base: 0, depth: 2 }, 2));
+
+    let result = advance_control(
+        &mut root.stack, &mut root.frame, parent_code.len(), &mut root.fuel, call.kind,
+        &mut root.segment,
+    );
+    assert!(matches!(result, (Ok(ReplayProgress::Moved), None)));
+    assert_eq!((root.frame, root.fuel), (ReplayFrame { pc: 1, base: 0, depth: 1 }, 2));
+    let resumed_word = root.stack[0];
+
+    let (condition, _) = fetch_instruction(parent_code, root.frame, root.stack.len()).unwrap();
+    let (progress, receipt) = advance_control(
+        &mut root.stack, &mut root.frame, parent_code.len(), &mut root.fuel, condition.kind,
+        &mut root.segment,
+    );
+    assert!(matches!(progress, Ok(ReplayProgress::Moved)));
+    assert_eq!((root.frame, root.fuel), (ReplayFrame { pc: 5, base: 0, depth: 1 }, 1));
+    assert!(root.stack.is_empty());
+    assert_eq!(receipt, Some((None, (ReplayWord { value: 0, origin: Some((0, 3)) }, 4))));
+    assert_eq!(resumed_word, returned);
+    assert_eq!(root.segment.ordinal(), 0);
+    assert_eq!(root.segment.seal(), Ok(Seal { rows: 4, scalar: true }));
+}
+
+#[test]
+fn call_boundary_keeps_the_stack_prefix_and_copies_complete_arguments() {
+    use omega64lang_core::control::{Fault, ReplayFrame};
+    use omega64lang_core::front_guard::enter_call;
+    use omega64lang_core::scalar_closure::empty_segment;
+
+    let bytes = b"fn leaf left right | saved : left ; \
+        fn caller | : 17 0 0 leaf plus ; fn main | : caller ;";
+    let functions = source::parse(bytes).unwrap();
+    let mut segment = empty_segment();
+    let sourced_zero = segment.record(22, [literal(0); 3], 0).unwrap().0;
+    let other_zero = segment.record(22, [literal(0); 3], 0).unwrap().0;
+    let parent = ReplayFrame { pc: 3, base: 1, depth: 2 };
+    let words = [sourced_zero, literal(17), sourced_zero, other_zero];
+
+    // The right argument is paid first. One tick leaves the whole left word.
+    let (mut stack, mut fuel) = (words.to_vec(), 1);
+    let mut slots = [literal(91); 64];
+    assert_eq!(
+        enter_call(&functions, 1, 0, parent, &mut stack, &mut slots, &mut fuel),
+        Some(Err(Fault::Fuel)),
+    );
+    assert_eq!((stack.as_slice(), fuel), (&words[..3], 0));
+
+    let (mut stack, mut fuel) = (words.to_vec(), 2);
+    let mut slots = [literal(91); 64];
+    assert_eq!(
+        enter_call(&functions, 1, 0, parent, &mut stack, &mut slots, &mut fuel),
+        Some(Ok(ReplayFrame { pc: 0, base: 2, depth: 3 })),
+    );
+    assert_eq!((stack.as_slice(), fuel), (&words[..2], 0));
+    assert_eq!(&slots[..3], &[sourced_zero, other_zero, literal(0)]);
+}
+
+#[test]
+fn call_boundary_preserves_the_parent_slot_and_stack_prefix_in_replay() {
+    let bytes = b"fn leaf | keep : 0 >keep keep ; \
+        fn main | keep : 0 0 plus >keep 0 0 plus leaf drop if 7 return end keep if 8 return end 0 ;";
+    let functions = source::parse(bytes).unwrap();
+    let run = super::replay::replay(&functions, bytes, 25).unwrap();
+    // The child writes slot 0 of its own frame. Each parent condition consumes
+    // the sourced zero it received from its own stack or local slot.
+    assert_eq!((run.stats.ticks, run.stats.instructions, run.stats.peak_calls), (25, 18, 2));
+    assert_eq!((run.k5.segments, run.k5.rows, run.k5.edges), (1, 8, 8));
+}
+
+#[test]
+fn call_boundary_replay_reports_the_first_fuel_error_on_either_side_of_resume() {
+    let bytes = CHILD_CONDITION;
+    let functions = source::parse(bytes).unwrap();
+    for (fuel, error) in [
+        (8, "fn 0, source byte 16: tick limit exceeded"),
+        (9, "fn 1, source byte 40: tick limit exceeded"),
+        (10, "fn 1, source byte 56: tick limit exceeded"),
+    ] {
+        assert_eq!(super::replay::replay(&functions, bytes, fuel).err().as_deref(), Some(error));
+    }
+    let run = super::replay::replay(&functions, bytes, 11).unwrap();
+    assert_eq!((run.stats.ticks, run.stats.instructions), (11, 8));
+    assert_eq!((run.k5.segments, run.k5.rows, run.k5.edges), (1, 4, 4));
+}
+
+#[test]
+fn replay_startup_checks_graph_then_source_quota_before_fuel() {
+    use super::replay::replay;
+
+    let oversized = vec![0; 32_000_001];
+    let mut functions = source::parse(b"fn spare | : 7 ; fn main | : 0 ;").unwrap();
+    assert_eq!(
+        replay(&[], &oversized, 0).err().as_deref(),
+        Some("fn 0, instruction 0: invalid control graph"),
+    );
+    assert_eq!(
+        replay(&functions, &oversized, 0).err().as_deref(),
+        Some("buffer cell limit exceeded"),
+    );
+    functions[1].code[1].kind = source::Kind::Loop;
+    assert_eq!(
+        replay(&functions, &oversized, 0).err().as_deref(),
+        Some("fn 1, instruction 1: invalid control graph"),
+    );
+}
+
+#[test]
+fn replay_startup_reaches_only_the_last_function_after_three_ticks() {
+    use super::replay::replay;
+
+    let bytes = b"fn spare | : 7 ; fn main | : 0 ;";
+    let functions = source::parse(bytes).unwrap();
+    for fuel in 0..3 {
+        assert_eq!(
+            replay(&functions, bytes, fuel).err().as_deref(),
+            Some("tick limit exceeded"),
+            "fuel {fuel}",
+        );
+    }
+    assert_eq!(
+        replay(&functions, bytes, 3).err().as_deref(),
+        Some("fn 1, source byte 29: tick limit exceeded"),
+    );
+    let run = replay(&functions, bytes, 4).unwrap();
+    assert_eq!((run.stats.ticks, run.stats.instructions), (4, 2));
+    assert_eq!(run.stats.buffers, 3);
+    assert_eq!((run.stats.peak_cells, run.stats.charged_cells), (32, 32));
 }
 
 #[test]
@@ -1151,4 +1856,387 @@ fn all_rule_closure_checks_the_third_reference_before_its_rule() {
     bad[1].op = 12;
     bad[1].z = 2;
     assert_eq!(check_all(&nodes, &bad), Err(Failure::Graph(1)));
+}
+
+#[test]
+fn replay_driver_counts_finish_in_each_nested_frame() {
+    let bytes = b"fn leaf | : 0 ; fn relay | : leaf ; fn wrap | : relay ; fn main | : wrap ;";
+    let functions = source::parse(bytes).unwrap();
+
+    // Three startup ticks and one literal. Three calls, the literal, and
+    // four finishes all count as instructions, including the free finishes.
+    let run = super::replay::replay(&functions, bytes, 4).unwrap();
+    assert_eq!(run.stats.instructions, 8);
+    assert_eq!((run.stats.ticks, run.stats.peak_calls), (4, 4));
+}
+
+const NESTED_REPLAY_OUTPUT: &str = "\
+fn leaf | : `program.rs` `replayed` save 0 0 plus ;
+fn relay | carry : leaf >carry carry ;
+fn choose | carry : relay >carry
+    loop carry if carry return end break end
+    carry
+;
+fn main | result : choose >result `program.nodes` 1 save result 0 plus ;
+";
+
+#[test]
+fn replay_driver_preserves_nested_origin_through_root_finish() {
+    let bytes = NESTED_REPLAY_OUTPUT.as_bytes();
+    let functions = source::parse(bytes).unwrap();
+    let run = super::replay::replay(&functions, bytes, 33).unwrap();
+
+    // The leaf's plus contributes one row. The condition contributes three
+    // more rows with four edges, including the edge to that plus. Main's plus
+    // adds a row that also references the word returned through the loop.
+    assert_eq!((run.k5.segments, run.k5.rows, run.k5.edges), (1, 5, 5));
+    // Leaf, relay, choose, and main execute 7 + 4 + 8 + 9 instructions.
+    assert_eq!((run.stats.ticks, run.stats.instructions, run.stats.peak_calls), (33, 28, 4));
+    assert_eq!(run.files.rust.as_deref(), Some(b"replayed".as_slice()));
+    assert_eq!(run.files.nodes.as_deref(), Some(bytes));
+}
+
+#[test]
+fn replay_driver_reports_first_fuel_fault_across_nested_frames() {
+    let bytes = NESTED_REPLAY_OUTPUT.as_bytes();
+    let functions = source::parse(bytes).unwrap();
+
+    // Startup costs 3, then leaf costs 11, relay 2, choose 5, and main 12.
+    // At 13 ticks the leaf has entered plus and cannot pay its output tick.
+    // Free child finishes expose the following parent slots at 14 and 16.
+    for (fuel, id, pos) in [(13, 0, 45), (14, 1, 76), (16, 2, 117), (19, 2, 139), (27, 3, 238), (32, 3, 247)] {
+        assert_eq!(
+            super::replay::replay(&functions, bytes, fuel).err(),
+            Some(format!("fn {id}, source byte {pos}: tick limit exceeded")),
+            "fuel {fuel}",
+        );
+    }
+}
+
+#[test]
+fn replay_driver_rejects_a_nonzero_nested_result_after_saves() {
+    let input = NESTED_REPLAY_OUTPUT.replace("0 0 plus", "0 1 plus");
+    let bytes = input.as_bytes();
+    let functions = source::parse(bytes).unwrap();
+
+    // The same budget completes both saves. The true branch relays the
+    // leaf's nonzero word via explicit return, then main rejects it.
+    assert_eq!(
+        super::replay::replay(&functions, bytes, 33).err().as_deref(),
+        Some("main returned 1, expected 0"),
+    );
+}
+
+mod replay_fault_stop {
+    use super::source;
+    use omega64lang_core::control::{literal, Fault, LocalFault, ReplayProgress, ReplayWord};
+    use omega64lang_core::front_guard::{drive_replay, DriveFault, ReplayObserver};
+    use omega64lang_core::procedure::{
+        begin_replay, DataFault, DispatchStatus, FinishFault, Instruction, Kind, Operation,
+        ReplayStart, StartFault,
+    };
+    use omega64lang_core::procedure_render::{self, AuditError};
+    use omega64lang_core::scalar_closure::Seal;
+
+    const INPUT: &str = "fn leaf left right | : left right plus ;
+fn relay | : 0 0 plus 0 leaf ;
+fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus ;
+";
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ControlEvent {
+        Call { callee: usize, depth: usize },
+        Finish { depth: usize },
+        Moved,
+        Returned,
+        Other,
+        Finishing,
+    }
+
+    #[derive(Default)]
+    struct StopObserver {
+        control: Vec<ControlEvent>,
+        last_fetch: Option<(usize, usize, usize)>,
+        numeric_push_fault: Option<(usize, Option<(Option<Seal>, u64)>)>,
+    }
+
+    impl ReplayObserver for StopObserver {
+        fn instruction(&mut self, ins: &Instruction, depth: usize, rows: usize) {
+            self.last_fetch = Some((ins.pos, depth, rows));
+            match ins.kind {
+                Kind::Call(callee) => self.control.push(ControlEvent::Call { callee, depth }),
+                Kind::Finish => self.control.push(ControlEvent::Finish { depth }),
+                _ => {}
+            }
+        }
+
+        fn data(&mut self, op: &Operation, ordinal: usize) {
+            if let Operation::Numeric((Err(DataFault::Output(Fault::Fuel)), receipt)) = op {
+                self.numeric_push_fault = Some((ordinal, *receipt));
+            }
+        }
+
+        fn control(&mut self, status: &DispatchStatus, _: usize) {
+            self.control.push(match status.0 {
+                Ok(ReplayProgress::Moved) => ControlEvent::Moved,
+                Ok(ReplayProgress::Returned) => ControlEvent::Returned,
+                _ => ControlEvent::Other,
+            });
+        }
+
+        fn moved(&mut self, _: usize, _: usize) {}
+
+        fn finishing(&mut self) {
+            self.control.push(ControlEvent::Finishing);
+        }
+    }
+
+    const CALLS: [ControlEvent; 2] = [
+        ControlEvent::Call {
+            callee: 1,
+            depth: 1,
+        },
+        ControlEvent::Call {
+            callee: 0,
+            depth: 2,
+        },
+    ];
+    const FIRST_WORD: ReplayWord = ReplayWord {
+        value: 0,
+        origin: Some((0, 0)),
+    };
+    const LEFT_ARGUMENT: ReplayWord = ReplayWord {
+        value: 0,
+        origin: Some((0, 1)),
+    };
+
+    fn run(
+        input: &str,
+        fuel: usize,
+    ) -> (ReplayStart, StopObserver, Result<Option<Seal>, DriveFault>) {
+        let bytes = input.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+        let mut root = begin_replay(&functions, bytes, fuel).unwrap();
+        let mut observer = StopObserver::default();
+        let result = drive_replay(&functions, bytes, fuel, &mut root, &mut observer);
+        (root, observer, result)
+    }
+
+    fn assert_saved_prefix(root: &ReplayStart, input: &str) {
+        assert_eq!(root.files.rust.as_deref(), Some(b"saved".as_slice()));
+        assert_eq!(root.files.nodes.as_deref(), Some(input.as_bytes()));
+        assert_saved_heap(&root.heap, input);
+    }
+
+    fn assert_saved_heap(heap: &omega64lang_core::buffer_rules::ReplayHeap, input: &str) {
+        let cells = input.len() + b"program.rssavedprogram.nodes".len();
+        assert_eq!(heap.counters(), (cells, cells, cells));
+    }
+
+    fn audit_run(
+        input: &str,
+        budget: usize,
+    ) -> (StopObserver, Result<(ReplayStart, Option<Seal>), AuditError>) {
+        let bytes = input.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+        let limit = super::super::ARTIFACT_LIMIT;
+        let (user, nodes) = source::render(&functions, bytes, limit).unwrap();
+        let prelude = b"// runtime\n";
+        let rust = [prelude.as_slice(), &user].concat();
+        let mut observer = StopObserver::default();
+        let result = procedure_render::audit(
+            &functions, bytes, limit, &rust, prelude.len(), &nodes, budget, &mut observer,
+        );
+        (observer, result)
+    }
+
+    #[test]
+    fn audit_boundary_preserves_the_childs_first_fault() {
+        // The saved bytes already differ from the rendered files, but the
+        // leaf's paid plus fails before replay can reach the file checks.
+        let (observer, result) = audit_run(INPUT, 33);
+        let plus = INPUT.find("plus").unwrap();
+        let Err(AuditError::Drive(DriveFault::Data(0, pos, Operation::Numeric(status)), heap, ordinal)) =
+            result
+        else {
+            panic!("audit must report the leaf's numeric fault at source byte {plus}");
+        };
+        assert_eq!(pos, plus);
+        assert_eq!(status, (Err(DataFault::Output(Fault::Fuel)), Some((None, 1))));
+        assert_eq!(ordinal, 0);
+        assert_saved_heap(&heap, INPUT);
+        assert_eq!(observer.last_fetch, Some((plus, 3, 2)));
+        assert_eq!(observer.numeric_push_fault, Some((ordinal, Some((None, 1)))));
+        assert_eq!(observer.control, CALLS);
+    }
+
+    #[test]
+    fn audit_boundary_preserves_nonzero_closure() {
+        let input = INPUT.replace("0 0 plus relay", "0 1 plus relay");
+        let (observer, result) = audit_run(&input, 41);
+        let Err(AuditError::Drive(DriveFault::Finish(FinishFault::Nonzero(1)), heap, ordinal)) =
+            result
+        else {
+            panic!("audit must report the nonzero root closure");
+        };
+        assert_eq!(ordinal, 0);
+        assert_saved_heap(&heap, &input);
+        assert_eq!(observer.last_fetch, Some((input.rfind(';').unwrap(), 1, 4)));
+        assert_eq!(observer.control.last(), Some(&ControlEvent::Finishing));
+    }
+
+    #[test]
+    fn audit_boundary_distinguishes_startup_budget_from_execution() {
+        let input = "fn main | : 0 ;";
+        let (observer, result) = audit_run(input, 2);
+        assert!(matches!(result, Err(AuditError::Start(StartFault::Fuel))));
+        assert_eq!(observer.last_fetch, None);
+
+        // Exactly three ticks allow startup and expose the first instruction.
+        let (observer, result) = audit_run(input, 3);
+        let first = input.find('0').unwrap();
+        assert_eq!(observer.last_fetch, Some((first, 1, 0)));
+        assert!(
+            matches!(result, Err(AuditError::Drive(
+                DriveFault::Data(0, pos, Operation::Intrinsic(Err(DataFault::Local(LocalFault::Fuel)))),
+                _, 0,
+            )) if pos == first),
+            "audit must report execution fuel exhaustion after startup",
+        );
+    }
+
+    #[test]
+    fn nested_local_get_uses_the_declared_slot_at_the_fuel_boundary() {
+        let input = "fn leaf arg | saved : saved ;\nfn main | : 9 leaf ;";
+        let load = input.find(": saved").unwrap() + 2;
+
+        // Startup, the caller's push, and the argument pop spend all five ticks.
+        let (root, observer, result) = run(input, 5);
+        assert!(matches!(
+            result,
+            Err(DriveFault::Data(0, pos, Operation::Intrinsic(Err(DataFault::Local(LocalFault::Fuel)))))
+                if pos == load
+        ));
+        assert_eq!(observer.last_fetch, Some((load, 2, 0)));
+        assert_eq!(observer.control, [ControlEvent::Call { callee: 0, depth: 1 }]);
+        assert_eq!(root.fuel, 0);
+        assert!(root.stack.is_empty());
+
+        // Slot 1 starts at zero. Reading slot 0 would return the argument 9.
+        let (root, observer, result) = run(input, 6);
+        assert_eq!(root.stack, [literal(0)]);
+        assert_eq!(root.fuel, 0);
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(observer.control.last(), Some(&ControlEvent::Finishing));
+    }
+
+    #[test]
+    fn nested_entry_fuel_keeps_the_paid_pop_and_stops_both_callers() {
+        // Startup and main spend 3 + 16 ticks. Relay spends 7 preparing the
+        // arguments. The final tick pops the right argument at the leaf call.
+        let (root, observer, result) = run(INPUT, 27);
+        let call = INPUT.find("leaf ;").unwrap();
+        assert_eq!(root.fuel, 0);
+        assert_eq!(root.stack, [FIRST_WORD, LEFT_ARGUMENT]);
+        assert!(
+            matches!(
+                result,
+                Err(DriveFault::Enter(1, pos, Some(Fault::Fuel))) if pos == call
+            ),
+            "expected the relay's original entry fuel fault at byte {call}"
+        );
+        assert_eq!(observer.last_fetch, Some((call, 2, 2)));
+        assert_eq!(observer.control, CALLS);
+        assert_eq!((root.segment.ordinal(), root.segment.rows()), (0, 2));
+        assert_saved_prefix(&root, INPUT);
+    }
+
+    #[test]
+    fn nested_numeric_push_fuel_keeps_the_committed_row_and_receipt() {
+        // Two paid entry pops, two local loads, and three ticks for plus
+        // advance from 26 to 33. Pushing the result would require tick 34.
+        let (root, observer, result) = run(INPUT, 33);
+        let plus = INPUT.find("plus").unwrap();
+        let receipt = (Err(DataFault::Output(Fault::Fuel)), Some((None, 1)));
+        let Err(DriveFault::Data(0, pos, Operation::Numeric(status))) = result else {
+            panic!("expected the leaf's original numeric fault at byte {plus}");
+        };
+        assert_eq!(pos, plus);
+        assert_eq!(status, receipt);
+        assert_eq!(observer.numeric_push_fault, Some((0, Some((None, 1)))));
+        assert_eq!(observer.last_fetch, Some((plus, 3, 2)));
+        assert_eq!(observer.control, CALLS);
+        assert_eq!((root.fuel, root.stack.as_slice()), (0, &[FIRST_WORD][..]));
+        assert_eq!((root.segment.ordinal(), root.segment.rows()), (0, 3));
+        assert_saved_prefix(&root, INPUT);
+    }
+
+    #[test]
+    fn root_nonzero_preserves_the_unsealed_segment() {
+        let input = INPUT.replace("0 0 plus relay", "0 1 plus relay");
+        let (mut root, _, result) = run(&input, 41);
+        assert!(matches!(
+            result,
+            Err(DriveFault::Finish(FinishFault::Nonzero(1)))
+        ));
+        assert_eq!(root.fuel, 3);
+        assert_eq!(
+            root.stack,
+            [ReplayWord {
+                value: 1,
+                origin: Some((0, 3))
+            }]
+        );
+        assert_eq!((root.segment.ordinal(), root.segment.rows()), (0, 4));
+        assert_saved_prefix(&root, &input);
+        assert_eq!(
+            root.segment.seal(),
+            Ok(Seal {
+                rows: 4,
+                scalar: true
+            })
+        );
+    }
+
+    #[test]
+    fn successful_returns_resume_each_call_before_root_sealing() {
+        use ControlEvent::{Finish, Finishing, Moved, Returned};
+
+        let (root, observer, result) = run(INPUT, 41);
+        let Ok(seal) = result else {
+            panic!("expected replay success");
+        };
+        assert_eq!(
+            seal,
+            Some(Seal {
+                rows: 4,
+                scalar: true
+            })
+        );
+        assert_eq!(observer.control[..2], CALLS);
+        assert_eq!(
+            observer.control[2..],
+            [
+                Finish { depth: 3 },
+                Returned,
+                Moved,
+                Finish { depth: 2 },
+                Returned,
+                Moved,
+                Finish { depth: 1 },
+                Returned,
+                Finishing,
+            ]
+        );
+        assert_eq!(root.fuel, 3);
+        assert_eq!(
+            root.stack,
+            [ReplayWord {
+                value: 0,
+                origin: Some((0, 3))
+            }]
+        );
+        assert_eq!((root.segment.ordinal(), root.segment.rows()), (1, 0));
+        assert_saved_prefix(&root, INPUT);
+    }
 }

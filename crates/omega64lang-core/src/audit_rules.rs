@@ -251,6 +251,14 @@ pub proof fn drop_row()
     ensures PRIMITIVES@.len() == 28, PRIMITIVES@[22].1 == 1 && PRIMITIVES@[22].2 == 0,
 {}
 
+pub proof fn fail_row()
+    ensures PRIMITIVES@.len() == 28, PRIMITIVES@[23].1 == 1 && PRIMITIVES@[23].2 == 0,
+{}
+
+pub proof fn save_row()
+    ensures PRIMITIVES@.len() == 28, PRIMITIVES@[24].1 == 2 && PRIMITIVES@[24].2 == 0,
+{}
+
 pub proof fn mode_row()
     ensures PRIMITIVES@.len() == 28, PRIMITIVES@[27].1 == 0 && PRIMITIVES@[27].2 == 1,
 {}

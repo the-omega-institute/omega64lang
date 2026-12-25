@@ -1,19 +1,37 @@
-use super::k5::{self, Trace, Word};
-use super::source::{Function, Kind, PRIMITIVES, VALUE_LIMIT};
-use super::ARTIFACT_LIMIT;
-use omega64lang_core::audit_rules::{stack_matches, valid_handle};
-use omega64lang_core::buffer_rules::{
-    empty_replay_heap, HeapFault, ReplayHeap,
-};
+use super::k5::{self, TraceMeter, Word};
+#[cfg(test)]
+use super::k5::Trace;
+use super::source::{Function, Instruction, Kind};
+#[cfg(test)]
+use super::source::{PRIMITIVES, VALUE_LIMIT};
+use omega64lang_core::audit_rules::valid_handle;
+#[cfg(test)]
+use omega64lang_core::audit_rules::stack_matches;
+use omega64lang_core::buffer_rules::{HeapFault, ReplayHeap};
+#[cfg(test)]
+use omega64lang_core::buffer_rules::empty_replay_heap;
+#[cfg(test)]
 use omega64lang_core::charge;
-use omega64lang_core::control::{
-    debit_replay_ticks, literal, return_word, Fault, LocalFault, ReplayFrame,
-    ReplayProgress,
+#[cfg(test)]
+use omega64lang_core::control::{literal, ReplayFrame};
+use omega64lang_core::control::{Fault, LocalFault, ReplayProgress};
+use omega64lang_core::front_guard::{DriveFault, ReplayObserver};
+#[cfg(test)]
+use omega64lang_core::front_guard::drive_replay;
+#[cfg(test)]
+use omega64lang_core::procedure::{begin_replay, data_step, enter_function, fetch_instruction, REPLAY_MODE};
+#[cfg(test)]
+use omega64lang_core::front_guard::enter_call;
+#[cfg(test)]
+use omega64lang_core::procedure::ReplayOutputs;
+use omega64lang_core::procedure::{
+    BufferFault, DataFault, DispatchStatus, FetchFault, Operation, SaveFault, StartFault,
 };
-use omega64lang_core::procedure::{buffer_step, data_step, dispatch, enter_function, BufferFault, DataFault};
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 pub const TICK_LIMIT: usize = 500_000_000;
+#[cfg(test)]
 const ROOT_FRAME: ReplayFrame = ReplayFrame { pc: 0, depth: 1, base: 0 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -37,9 +55,30 @@ struct ParseVisit {
 }
 
 #[cfg(test)]
+struct ParseStacks {
+    row: usize,
+    number: usize,
+    digit: usize,
+    digits: Vec<(usize, u64)>,
+    inputs: Vec<(usize, Vec<u8>, [u64; 3])>,
+    accumulator: Vec<(usize, [u64; 3], Vec<u64>)>,
+    records: Vec<(usize, Vec<Word>)>,
+    operands: Vec<(usize, Word)>,
+}
+
+#[cfg(test)]
+struct RustRowVisit {
+    step: usize,
+    slots: [Word; 7],
+    stack: Vec<Word>,
+    body: Vec<u8>,
+}
+
+#[cfg(test)]
 struct SelectorTrace {
     parent: usize,
-    cuts: [usize; 4],
+    parent_frame_start: usize,
+    cuts: Vec<usize>,
     steps: Vec<SelectorStep>,
 }
 
@@ -77,7 +116,7 @@ impl SelectorTrace {
         &mut self, id: usize, frame_start: usize, frame: ReplayFrame, ticks: usize,
         slots: &[Word], stack: &[Word],
     ) -> usize {
-        let cut = (frame_start == 0 && id == self.parent && self.cuts.contains(&frame.pc))
+        let cut = (frame_start == self.parent_frame_start && id == self.parent && self.cuts.contains(&frame.pc))
             .then(|| SelectorCut {
                 table: slots[0], at: slots[5], row: slots[6], op: slots[7], stack: stack.to_vec(),
             });
@@ -130,94 +169,229 @@ pub struct Stats {
     #[cfg(test)]
     parse_visits: Vec<ParseVisit>,
     #[cfg(test)]
+    parse_stacks: Option<ParseStacks>,
+    #[cfg(test)]
     watched_rows: usize,
     #[cfg(test)]
     selector: Option<SelectorTrace>,
+    #[cfg(test)]
+    watch_rust_row: Option<(usize, usize)>,
+    #[cfg(test)]
+    rust_row_visits: Vec<RustRowVisit>,
 }
 
 pub struct Run {
-    pub files: BTreeMap<String, Vec<u8>>,
+    #[cfg(test)]
+    pub files: ReplayOutputs,
     pub stats: Stats,
     pub k5: k5::Stats,
 }
 
+#[derive(Default)]
+struct RunObserver {
+    stats: Stats,
+    trace: TraceMeter,
+}
+
+impl ReplayObserver for RunObserver {
+    // verus-boundary 35c48708d19662639319c6b0cbae80fd95c4dea2d8df803b3bace43b69427516 将成功取指通知转成宿主指令统计和封段计时。
+    #[inline]
+    fn instruction(&mut self, ins: &Instruction, depth: usize, rows: usize) {
+        self.stats.instruction(ins, depth);
+        self.trace.instruction(ins.kind, rows);
+    }
+
+    // verus-boundary 9bf186b756f66b2adece18abd24b8c9a503b609dc6bedcf894b8859a88bba625 将 core 数据收据与实际段号转交宿主计量。
+    #[inline]
+    fn data(&mut self, op: &Operation, ordinal: usize) {
+        self.trace.data(op, ordinal);
+    }
+
+    // verus-boundary 04e73a8df5bf2cb1bb77f4c3629ccabbc79c688fbd30ec2799e266a09017190a 将 core 控制收据与实际段号转交宿主计量。
+    #[inline]
+    fn control(&mut self, status: &DispatchStatus, ordinal: usize) {
+        self.trace.control(status, ordinal);
+    }
+
+    // verus-boundary 228caee488bc95db09bdc835e53e974be22cf4ac2b460c88573819aa151d7bf0 将已发生的步进所报告的栈高计入宿主峰值。
+    #[inline]
+    fn moved(&mut self, local: usize, combined: usize) {
+        self.stats.moved(local, combined);
+    }
+
+    // verus-boundary 6592ce3760b71ba0bd5fdbeed77e606119981176ed2bf18df505f6541dcff049 将 core 的收尾通知转成宿主末段计时。
+    fn finishing(&mut self) {
+        self.trace.finishing();
+    }
+}
+
+impl Stats {
+    // verus-boundary 1d0c0ad1be1d2611c11b31ac2eb1a1e7fd4dbe8d2c881f847aa5aed9e4dcfc95 统计取指次数与调用深度峰值。测试计量按所取循环指令的实际源码位置记次。
+    #[inline]
+    fn instruction(&mut self, _ins: &Instruction, depth: usize) {
+        #[cfg(test)]
+        if let Kind::Loop = _ins.kind {
+            *self.loop_visits.entry(_ins.pos).or_default() += 1;
+        }
+        self.instructions += 1;
+        self.peak_calls = self.peak_calls.max(depth);
+    }
+
+    // verus-boundary 61d2c62897613b7cc1ba8b64cfb3fce9145f8af5d96a04b4820dc63f83324fa3 累计审计报告中的本帧与物理栈高峰值。
+    #[inline]
+    fn moved(&mut self, local: usize, combined: usize) {
+        self.peak_stack = self.peak_stack.max(local);
+        self.peak_combined = self.peak_combined.max(combined);
+    }
+
+    // verus-boundary 280823aea05caf78f820973c58232b8a4653efd5f6d9af8a079037ff5197666d 翻译取指原始错误并计入已经到达的深度错误。
+    fn fetch_error(&mut self, id: usize, fault: FetchFault) -> String {
+        match fault {
+            FetchFault::Index => "invalid instruction index".into(),
+            FetchFault::Frame => "invalid active stack frame".into(),
+            FetchFault::Depth { pos, expected, actual } => {
+                self.instructions += 1;
+                at_instruction(id, pos, format!("expected stack depth {expected}, got {actual}"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 struct Interpreter<'a> {
     functions: &'a [Function],
     bytes: &'a [u8],
     heap: ReplayHeap,
-    files: BTreeMap<String, Vec<u8>>,
+    files: ReplayOutputs,
     fuel: usize,
     trace: Trace,
     stats: Stats,
 }
 
-// verus-boundary 40099b3c5f4c7cd5d38a71353184a6a8a48854232a95ad03c7f89b6d0c012ed4 将源码字节装入 VM 缓冲区 1，将缓冲区 2 和 3 置空，以 mode=3 解释源码函数图。主函数须返回零且末段核验成功才能交出内存产物与统计。
-pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
-    omega64lang_core::procedure::check_program(functions, &PRIMITIVES)
-        .map_err(|(id, pc)| format!("fn {id}, instruction {pc}: invalid control graph"))?;
-    let mut machine = Interpreter {
-        functions,
-        bytes,
-        heap: empty_replay_heap(),
-        files: BTreeMap::new(),
-        fuel,
-        trace: Trace::new(),
-        stats: Stats::default(),
-    };
-    machine.allocate(bytes)?;
-    machine.allocate(&[])?;
-    machine.allocate(&[])?;
-    machine.tick(3)?;
-    let mut stack = Vec::new();
-    machine.function(functions.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack)?;
-    let result = return_word(&stack, 0).ok_or("invalid main return stack")?;
-    if result.value != 0 {
-        return Err(format!("main returned {}, expected 0", result.value));
+// verus-boundary 2cb935b8f000917670d08841540850cb011ca8a674ad49703e838b7f64b47ceb 格式化控制图、初始堆和启动燃料诊断。
+fn start_error(e: StartFault) -> String {
+    match e {
+        StartFault::Control(id, pc) => format!("fn {id}, instruction {pc}: invalid control graph"),
+        StartFault::Heap(fault) => heap_error(fault),
+        StartFault::Fuel => "tick limit exceeded".into(),
     }
-    let (_, peak, charged) = machine.heap.counters();
-    machine.stats.peak_cells = peak;
-    machine.stats.charged_cells = charged;
-    machine.stats.buffers = machine.heap.buffers().len() - 1;
-    Ok(Run {
-        files: machine.files,
-        stats: machine.stats,
-        k5: machine.trace.finish()?,
-    })
 }
 
-impl Interpreter<'_> {
-    // verus-boundary c0fa96291770fc2a9000bc3e04d1efcbd9642e6826889e91e285f66442effb50 将已证燃料扣减结果转换为失败诊断或更新统计。
-    fn tick(&mut self, count: usize) -> Result<()> {
-        if !debit_replay_ticks(&mut self.fuel, count) {
-            return Err("tick limit exceeded".into());
-        }
-        self.stats.ticks += count;
-        Ok(())
-    }
+#[cfg(test)]
+pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> {
+    let mut root = begin_replay(functions, bytes, fuel).map_err(start_error)?;
+    let mut observe = RunObserver::default();
+    let seal = drive_replay(functions, bytes, fuel, &mut root, &mut observe)
+        .map_err(|fault| drive_error(fault, &root.heap, root.segment.ordinal(), &mut observe.stats))?;
+    Ok(report(root, seal, fuel, observe))
+}
 
-    // verus-boundary 3cb4d686f5b9de404e2aff2a60241cb2f431f5ee53c93e734953c2ce7b45477c 将源码字节交给已证整堆分配，翻译配额诊断与返回句柄。
+// verus-boundary b1b03483738daa151974d765cc159b1478265bdd8e8dbe298043d0ce62a92f73 将同一份源与产物交给 core 绑定、重放并比较保存字节，将拒绝原因转成宿主首错诊断。
+pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: usize, nodes: &[u8])
+    -> Result<Run>
+{
+    use omega64lang_core::procedure_render::{self, AuditError};
+    let mut observe = RunObserver::default();
+    match procedure_render::audit(functions, bytes, super::ARTIFACT_LIMIT, rust, split, nodes,
+        TICK_LIMIT, &mut observe)
+    {
+        Ok((root, seal)) => Ok(report(root, seal, TICK_LIMIT, observe)),
+        Err(AuditError::Marker) => Err("program.rs: invalid user function offset".into()),
+        Err(AuditError::Binding(e)) => Err(super::binding_error(e, &rust[split..], nodes)),
+        Err(AuditError::Start(e)) => Err(start_error(e)),
+        Err(AuditError::Drive(fault, heap, ordinal)) =>
+            Err(drive_error(fault, &heap, ordinal, &mut observe.stats)),
+        Err(AuditError::Files(files)) => {
+            for (name, actual, saved) in [
+                ("program.rs", rust, &files.rust),
+                ("program.nodes", nodes, &files.nodes),
+            ] {
+                let replayed = saved.as_deref().ok_or_else(|| format!("replay did not save {name}"))?;
+                super::compare(&format!("replay -> {name}"), replayed, actual)?;
+            }
+            Err("replay rejected saved files".into())
+        }
+    }
+}
+
+// verus-boundary 737dd28b3d2452760f809abf6036a98c5d443d09944ad426b63308b8d4bcf0a1 从重放的最终段、堆及剩余燃料汇总宿主统计。仅测试返回重放保存的文件。
+fn report(root: omega64lang_core::procedure::ReplayStart,
+    seal: Option<omega64lang_core::scalar_closure::Seal>, fuel: usize, mut observe: RunObserver) -> Run
+{
+    let k5 = observe.trace.finish(seal, root.segment.ordinal());
+    let (_, peak, charged) = root.heap.counters();
+    observe.stats.ticks = fuel - root.fuel;
+    observe.stats.peak_cells = peak;
+    observe.stats.charged_cells = charged;
+    observe.stats.buffers = root.heap.buffers().len() - 1;
+    Run {
+        #[cfg(test)]
+        files: root.files,
+        stats: observe.stats,
+        k5,
+    }
+}
+
+// verus-boundary a94f94c1f8e8646c2645fae1c67ed70335dd008181814b53afddff7a89a7fc94 用故障位置、实际堆与段号翻译 core 驱动的首错。
+fn drive_error(fault: DriveFault, heap: &ReplayHeap, ordinal: usize, stats: &mut Stats) -> String {
+    match fault {
+        DriveFault::Fetch(id, fault) => stats.fetch_error(id, fault),
+        DriveFault::Enter(id, pos, fault) => at_instruction(id, pos, enter_error(fault)),
+        DriveFault::Data(id, pos, op) => {
+            let error = operation_status(op, heap, ordinal).unwrap_err();
+            at_instruction(id, pos, error)
+        }
+        DriveFault::Control(id, pos, kind, local, result) => {
+            let error = result.map_err(|e| k5::diagnostic(e, ordinal))
+                .and_then(|progress| returned(progress, kind, local)).unwrap_err();
+            at_instruction(id, pos, error)
+        }
+        DriveFault::Limit(id, pos) => at_instruction(id, pos, "value stack limit exceeded".into()),
+        DriveFault::Finish(fault) => k5::finish_error(fault, ordinal),
+    }
+}
+
+// verus-boundary 3cf384c0224a0628f4f7168edf84a6c8fe76088f7077c5d4c673f528895edb7c 将函数号、源字节偏移和错误文本拼成宿主诊断。
+fn at_instruction(id: usize, pos: usize, reason: String) -> String {
+    format!("fn {id}, source byte {pos}: {reason}")
+}
+
+// verus-boundary 1c515b7ed0939b030fdcc074a3d8b9172a097469bf39ebe067edf6d9c7478c8f 翻译调用入口的索引、燃料与栈错误。
+fn enter_error(fault: Option<Fault>) -> String {
+    match fault {
+        None => "invalid callee",
+        Some(Fault::Fuel) => "tick limit exceeded while entering function",
+        Some(Fault::Stack) => "argument stack or call limit exceeded",
+    }.into()
+}
+
+// verus-boundary b40b6424af49585a85d032aa443212843f00e62cd23e51a6893902a4f153e86c 将 core 的控制进度转换为宿主诊断或返回状态。
+fn returned(progress: ReplayProgress<Word>, kind: Kind, local: usize) -> Result<bool> {
+    let reason = match progress {
+        ReplayProgress::Moved => return Ok(false),
+        ReplayProgress::Returned => return Ok(true),
+        ReplayProgress::Condition { .. } => "unfinished condition",
+        ReplayProgress::Fuel => "tick limit exceeded",
+        ReplayProgress::EmptyFrame => "operand stack underflow",
+        ReplayProgress::InvalidTarget => match kind {
+            Kind::Local(_) | Kind::Text { .. } | Kind::Op(_) | Kind::Call(_) => "invalid instruction index",
+            _ => "invalid control target",
+        },
+        ReplayProgress::InvalidReturn => return Err(format!("return stack has {local} words")),
+    };
+    Err(reason.into())
+}
+
+#[cfg(test)]
+impl Interpreter<'_> {
     fn allocate(&mut self, bytes: &[u8]) -> Result<Word> {
         self.heap.allocate(bytes).map(|index| literal(index as u64)).map_err(heap_error)
     }
 
-    // verus-boundary 5b2998f4c1f23565f12c92f0d27484cedfe4446a321528faabcc2627700ab9e9 把 VM 字转换成宿主索引，调用 Verus 核验的句柄规则拒绝零和堆边界以外的索引。
-    fn handle(&self, word: u64) -> Result<usize> {
-        let index = index(word)?;
-        if !valid_handle(index, self.heap.buffers().len()) {
-            return Err(format!("invalid buffer handle {word}"));
-        }
-        Ok(index)
-    }
-
-    // verus-boundary 39522b534201c0f9d8b8ea7fbbf99fbe369fc77def58f3582d9715a13e1a9dd6 将有效 VM 缓冲区的 u64 单元按次序转换成宿主字节，任何超过 255 的单元都会导致转换失败。
     fn bytes(&self, handle: u64) -> Result<Vec<u8>> {
-        self.heap.buffers()[self.handle(handle)?]
-            .iter()
-            .map(|&word| u8::try_from(word).map_err(|_| "non-byte cell in text buffer".into()))
-            .collect()
+        buffer_bytes(&self.heap, handle)
     }
 
-    // verus-boundary 075f5eb18e5ca42876eaf5362bf81b8b4b667b58200772d44d598561b4ebe0bc 将宿主效果与 K5 记录回调交给经核验的控制步骤，累计实际扣费并附加源码位置。仅测试时记录解析入口实参与计步、循环入口与退出、逐行计数和分派、调用前行号、表长、写入区入口局部值、栈高、调用深度和写入次数。选择器观测另记录实际指令边及帧内切点。
     fn function(
         &mut self, id: usize, slots: &mut [Word; 64], mut frame: ReplayFrame,
         stack: &mut Vec<Word>,
@@ -228,26 +402,53 @@ impl Interpreter<'_> {
         self.stats.peak_calls = self.stats.peak_calls.max(frame.depth);
         let function = self.functions.get(id).ok_or("invalid function index")?;
         let slots = slots.get_mut(..function.slots).ok_or("invalid local slot")?;
-        #[cfg(test)]
         let frame_start = self.stats.selector.as_ref().map(|trace| trace.steps.len());
+        let row_body = self.stats.watch_rust_row.filter(|&(row, _)| row == id);
         loop {
-            let instruction = function.code.get(frame.pc).ok_or("invalid instruction index")?;
-            let local = charge(stack.len(), frame.base).ok_or("invalid active stack frame")?;
-            self.stats.instructions += 1;
-            let position =
-                |reason: String| format!("fn {id}, source byte {}: {reason}", instruction.pos);
-            if !stack_matches(local, instruction.depth) {
-                return Err(position(format!("expected stack depth {}, got {local}", instruction.depth)));
-            }
-            #[cfg(test)]
+            let (instruction, local) = fetch_instruction(&function.code, frame, stack.len())
+                .map_err(|fault| self.stats.fetch_error(id, fault))?;
+            self.stats.instruction(&instruction, frame.depth);
+            let position = |reason| at_instruction(id, instruction.pos, reason);
             let observed = frame_start.zip(self.stats.selector.as_mut()).map(|(start, trace)| {
                 trace.start(id, start, frame, self.stats.ticks, slots, stack)
             });
-            #[cfg(test)]
+            if let (Some(step), Some(watch)) = (observed, &mut self.stats.parse_stacks) {
+                if id == watch.number && frame.pc == 0 {
+                    let token = buffer_bytes(&self.heap, slots[0].value).unwrap();
+                    watch.inputs.push((step, token, [0, 1, 2].map(|i| slots[i].value)));
+                }
+                if id == watch.digit && frame.pc == 0 {
+                    watch.digits.push((step, slots[0].value));
+                }
+                if id == watch.number && matches!(frame.pc, 22 | 41) {
+                    watch.digits.push((step, slots[5].value));
+                }
+                if id == watch.number && matches!(frame.pc, 9..=15 | 17..=21 | 41..=53) {
+                    let words = stack[frame.base..].iter().map(|w| w.value).collect();
+                    watch.accumulator.push((step, [0, 1, 4].map(|i| slots[i].value), words));
+                }
+                if id == watch.row {
+                    match frame.pc {
+                        103 => watch.operands.push((step, *stack.last().unwrap())),
+                        154 => watch.operands.push((step, slots[16])),
+                        231 | 232 | 248 | 249 => watch.records.push((step, stack.to_vec())),
+                        _ => {}
+                    }
+                }
+            }
+            if let (Some((_, start)), Some(step)) = (row_body, observed) {
+                if matches!(frame.pc, 0 | 4..=6 | 32 | 52 | 53 | 59 | 61 | 62 | 64) {
+                    // Copy only the row text after the shared runtime and entry point.
+                    let suffix = &self.heap.buffers()[slots[0].value as usize][start..];
+                    self.stats.rust_row_visits.push(RustRowVisit {
+                        step, slots: slots.try_into().unwrap(), stack: stack.to_vec(),
+                        body: suffix.iter().map(|&b| u8::try_from(b).unwrap()).collect(),
+                    });
+                }
+            }
             if self.stats.watch_parse == Some(id) && frame.pc == 0 {
                 self.stats.parse_start = Some((self.stats.ticks, slots[0], slots[1]));
             }
-            #[cfg(test)]
             if self.stats.watch_parse == Some(id) && matches!(frame.pc,4 | 13 | 26 | 30 | 38 | 43) {
                 let fields = (frame.pc == 26).then(|| {
                     let table = stack.last().unwrap().value;
@@ -255,7 +456,6 @@ impl Interpreter<'_> {
                 });
                 self.stats.physical.push((frame.pc,slots[4].value,slots[3].value,fields));
             }
-            #[cfg(test)]
             if self.stats.watch_parse == Some(id) && frame.pc == 30 {
                 let table = slots[2].value;
                 self.stats.parse_args.push(ParseArgs {
@@ -263,7 +463,6 @@ impl Interpreter<'_> {
                     edits: self.stats.parse_edits.len(), depth: frame.depth,
                 });
             }
-            #[cfg(test)]
             if self.stats.watch_row == Some(id) && self.stats.parse_table.is_some()
                 && matches!(frame.pc,30 | 154 | 228) {
                 self.stats.parse_visits.push(ParseVisit {
@@ -271,75 +470,48 @@ impl Interpreter<'_> {
                     slots: std::array::from_fn(|i| slots[i].value),
                 });
             }
-            let invalid = match instruction.kind {
-                Kind::Call(callee) => {
-                    self.call(id, callee, frame, stack, position)?;
-                    "invalid instruction index"
-                }
-                kind @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) => {
-                    self.step(kind, frame.base, slots, stack).map_err(position)?;
-                    "invalid instruction index"
-                }
-                #[cfg(test)]
-                Kind::Loop => {
-                    *self.stats.loop_visits.entry(instruction.pos).or_default() += 1;
-                    "invalid control target"
-                }
-                _ => "invalid control target",
-            };
-            let before = self.fuel;
-            let result = dispatch(
-                stack, &mut frame, function.code.len(), &mut self.fuel, instruction.kind,
-                |word| self.trace.condition(word),
-            );
-            self.stats.ticks += before - self.fuel;
-            match result.map_err(position)? {
-                ReplayProgress::Moved => {}
-                ReplayProgress::Condition { .. } => return Err(position("unfinished condition".into())),
-                ReplayProgress::Returned => {
-                    #[cfg(test)]
-                    if let Some(step) = observed {
-                        self.stats.selector.as_mut().unwrap().complete(step, None, self.stats.ticks);
+            let result = match instruction.kind {
+                kind @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
+                    self.advance_data(kind, slots, stack, &mut frame, function.code.len()),
+                kind => {
+                    if let Kind::Call(callee) = kind {
+                        self.call(id, callee, frame, stack, position)?;
                     }
-                    return Ok(());
+                    let before = self.fuel;
+                    let result = self.trace.dispatch(
+                        stack, &mut frame, function.code.len(), &mut self.fuel, kind,
+                    );
+                    self.stats.ticks += before - self.fuel;
+                    result
                 }
-                ReplayProgress::Fuel => return Err(position("tick limit exceeded".into())),
-                ReplayProgress::EmptyFrame => return Err(position("operand stack underflow".into())),
-                ReplayProgress::InvalidTarget => return Err(position(invalid.into())),
-                ReplayProgress::InvalidReturn => {
-                    return Err(position(format!("return stack has {local} words")));
+            };
+            if result.and_then(|progress| returned(progress, instruction.kind, local)).map_err(position)? {
+                if let Some(step) = observed {
+                    self.stats.selector.as_mut().unwrap().complete(step, None, self.stats.ticks);
                 }
+                return Ok(());
             }
             let local = charge(stack.len(), frame.base).ok_or("invalid active stack frame")?;
-            self.stats.peak_stack = self.stats.peak_stack.max(local);
-            self.stats.peak_combined = self.stats.peak_combined.max(stack.len());
+            self.stats.moved(local, stack.len());
             if local > VALUE_LIMIT {
                 return Err(position("value stack limit exceeded".into()));
             }
-            #[cfg(test)]
             if let Some(step) = observed {
                 self.stats.selector.as_mut().unwrap().complete(step, Some(frame.pc), self.stats.ticks);
             }
         }
     }
 
-    // verus-boundary 9993dfaad23951d08aaa103e33db50ee70f8e1c1e4b6bf1187b7833fdecde9ab 将已证子帧进入接到 Rust 调用和错误传播，统计已提交的扣费。
     fn call(
         &mut self, caller: usize, callee: usize, parent: ReplayFrame,
         stack: &mut Vec<Word>, position: impl Fn(String) -> String,
     ) -> Result<()> {
         let mut slots = [Word::default(); 64];
         let before = self.fuel;
-        let entry = enter_function(self.functions, caller, callee, parent, stack, &mut slots, &mut self.fuel)
-            .ok_or_else(|| position("invalid callee".into()))?;
+        let entry = enter_call(self.functions, caller, callee, parent, stack, &mut slots, &mut self.fuel);
         self.stats.ticks += before - self.fuel;
-        let child = entry.map_err(|fault| {
-            position(match fault {
-                Fault::Fuel => "tick limit exceeded while entering function".into(),
-                Fault::Stack => "argument stack or call limit exceeded".into(),
-            })
-        })?;
-        #[cfg(test)]
+        let child = entry.transpose().map_err(|fault| position(enter_error(Some(fault))))?
+            .ok_or_else(|| position(enter_error(None)))?;
         if self.stats.watch_row == Some(callee) {
             let table = slots[0].value;
             let limit = self.heap.buffers().len();
@@ -354,107 +526,104 @@ impl Interpreter<'_> {
         self.function(callee, &mut slots, child, stack)
     }
 
-    // verus-boundary d28d931cbfc138f150ced3b3d6b0f74d7535c5699e082dec7a8f1e9647627624 宿主选择普通或扩表审计入口，后者在同一缓冲区操作前检查写入。仅对未处理的指令分派数值、显式 K5 或宿主步骤。累计实耗并翻译拒绝和执行错误。 测试模式记录已成功追加的表编号及解析行表的实际写入。
-    fn step(
+    fn advance_data(
         &mut self,
         kind: Kind,
-        prefix: usize,
         slots: &mut [Word],
         stack: &mut Vec<Word>,
-    ) -> Result<()> {
-        let mut left = self.fuel;
-        #[cfg(test)]
+        frame: &mut ReplayFrame,
+        len: usize,
+    ) -> Result<ReplayProgress<Word>> {
+        let before = self.fuel;
+        let prefix = frame.base;
         if let Some((table, limit)) = self.stats.fields {
             if !omega64lang_core::front_guard::check_destination(kind, stack, prefix, table, limit) {
                 return Err(format!("write to fields [{table}, {limit}) by {kind:?}"));
             }
         }
-        #[cfg(test)]
         let edit = self.stats.parse_table.and_then(|t|
             omega64lang_core::front_guard::parse_edit(kind,stack,prefix,t));
-        #[cfg(test)]
         let watch = self.stats.columns;
-        #[cfg(not(test))]
-        let watch = None;
-        #[cfg(test)]
         let table_push = watch.and_then(|(t,_)| {
             if !matches!(kind,Kind::Op(16)) || stack.len() < prefix+2 { return None; }
             stack[stack.len()-2].value.checked_sub(t).filter(|&i| i < 3)
         });
-        let dispatched = if let Some((sums, limit)) = watch {
+        let guarded = if let Some((sums, limit)) = watch {
             omega64lang_core::front_guard::column_buffer_step(
-                kind, self.bytes, &mut self.heap, stack, prefix, &mut left, sums, limit,
+                kind, self.bytes, &mut self.heap, stack, prefix, &mut self.fuel, sums, limit,
             ).map_err(|()| format!("invalid table extension by {kind:?}"))?
         } else {
-            buffer_step(kind, self.bytes, &mut self.heap, stack, prefix, &mut left)
+            None
         };
-        #[cfg(test)]
-        if let (Some(e),Some(Ok(()))) = (edit,&dispatched) {
-            self.stats.parse_edits.push(e);
+        let mode = self.stats.host_mode.unwrap_or(REPLAY_MODE);
+        let (operation, progress) = match guarded {
+            Some(out) => {
+                let progress = out.is_ok().then(||
+                    self.trace.dispatch(stack, frame, len, &mut self.fuel, kind));
+                (Operation::Buffer(out), progress)
+            }
+            None => self.trace.advance(kind, mode, self.bytes, &mut self.heap, &mut self.files,
+                stack, slots, frame, len, &mut self.fuel),
+        };
+        if matches!(operation, Operation::Buffer(Ok(()))) {
+            if let Some(e) = edit {
+                self.stats.parse_edits.push(e);
+            }
+            if let Some(i) = table_push {
+                self.stats.column_pushes.push(i);
+            }
         }
-        #[cfg(test)]
-        if let (Some(i),Some(Ok(()))) = (table_push,&dispatched) {
-            self.stats.column_pushes.push(i);
-        }
-        let result = match dispatched {
-            Some(out) => out.map_err(|e| data_error(e, buffer_error)),
-            None => if let Some(result) = self.trace.arithmetic(kind, stack, prefix, &mut left) {
-                result.map_err(|e| data_error(e, |f| self.trace.numeric_error(f)))
-            } else if let Some(out) = self.trace.explicit(kind, stack, prefix, &mut left) {
-                out.map_err(|e| data_error(e, |fault| self.trace.diagnostic(fault)))
-            } else {
-                data_step(kind, &PRIMITIVES, self.heap.buffers().len(), stack, slots, prefix, &mut left,
-                    |args, count| match kind {
-                        Kind::Op(op) => self.operation(op, &args[..count]),
-                        _ => unreachable!("only remaining primitives call the host"),
-                    }).map_err(|e| data_error(e, |message| message))
+        self.stats.ticks += before - self.fuel;
+        operation_status(operation, &self.heap, self.trace.ordinal())?;
+        progress.expect("successful data operation must dispatch")
+    }
+
+    fn step(
+        &mut self, kind: Kind, base: usize, slots: &mut [Word], stack: &mut Vec<Word>,
+    ) -> Result<()> {
+        let mut frame = ReplayFrame { base, ..ROOT_FRAME };
+        self.advance_data(kind, slots, stack, &mut frame, 2).map(|_| ())
+    }
+}
+
+// verus-boundary cc2355e47458751ec9028aef944cc6fb6599c6d8f378081b1da190fa3b1ed668 翻译数据操作结果，用实际缓冲区解码 fail 消息。
+fn operation_status(operation: Operation, heap: &ReplayHeap, ordinal: usize) -> Result<()> {
+    match operation {
+        Operation::Buffer(out) => out.map_err(|e| data_error(e, buffer_error)),
+        Operation::Numeric((out, _)) => out.map_err(|e| data_error(e, |f| k5::numeric_error(f, ordinal))),
+        Operation::Raw((out, _)) => out.map_err(|e| data_error(e, |f| k5::diagnostic(f, ordinal))),
+        Operation::Save(out) => out.map_err(|e| data_error(e, save_error)),
+        Operation::Fail(fault) => Err(data_error(fault, |word| match buffer_bytes(heap, word.value) {
+            Err(message) => message,
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Err(_) => "invalid fail text".into(),
+                Ok(text) => format!("fail: {text}"),
             },
-        };
-        self.stats.ticks += self.fuel - left;
-        self.fuel = left;
-        result
+        })),
+        Operation::Intrinsic(out) =>
+            out.map_err(|e| data_error(e, |()| unreachable!("intrinsics have no host errors"))),
     }
+}
 
-    // verus-boundary d6c40da0fda370c795db94dace24868fc2896141c5e108099447b7ce3c8842cf 处理丢弃、报错、文件暂存与模式读取。生产重放固定模式 3，仅在测试中注入宿主的其他模式。
-    fn operation(&mut self, op: usize, args: &[Word]) -> Result<Option<Word>> {
-        let word = |slot: usize| args[slot].value;
-        let out = match op {
-            22 => return Ok(None),
-            23 => {
-                return Err(format!(
-                    "fail: {}",
-                    String::from_utf8(self.bytes(word(0))?).map_err(|_| "invalid fail text")?
-                ))
-            }
-            24 => {
-                self.save(word(0), word(1))?;
-                return Ok(None);
-            }
-            #[cfg(test)]
-            27 => literal(self.stats.host_mode.unwrap_or(3)),
-            #[cfg(not(test))]
-            27 => literal(3),
-            _ => return Err(format!("unknown primitive {op}")),
-        };
-        Ok(Some(out))
+// verus-boundary cf03c7c4690ede2b1a41b1a5932deacf3c8b35b33467538f1c210bbdd2cbeb88 核对实际缓冲区句柄后将其单元转换为宿主诊断字节。
+fn buffer_bytes(heap: &ReplayHeap, word: u64) -> Result<Vec<u8>> {
+    let handle = index(word)?;
+    let buffers = heap.buffers();
+    if !valid_handle(handle, buffers.len()) {
+        return Err(format!("invalid buffer handle {word}"));
     }
+    omega64lang_core::procedure::replay_bytes(&buffers[handle])
+        .ok_or_else(|| "non-byte cell in text buffer".into())
+}
 
-    // verus-boundary 3083bf025d78235cd000add8e0e6ca04e1d49c1442ab470006c430acf90ee458 按数据句柄、文件名、大小及重复名先后核对 self 的两份内存产物，再检查数据字节。
-    fn save(&mut self, name_handle: u64, data_handle: u64) -> Result<()> {
-        let data = self.handle(data_handle)?;
-        let name = match self.bytes(name_handle)?.as_slice() {
-            b"program.rs" => "program.rs",
-            b"program.nodes" => "program.nodes",
-            _ => return Err("unexpected self output name".into()),
-        };
-        if self.heap.buffers()[data].len() > ARTIFACT_LIMIT {
-            return Err(format!("{name} exceeds artifact size limit"));
-        }
-        if self.files.contains_key(name) {
-            return Err(format!("duplicate self output {name}"));
-        }
-        self.files.insert(name.into(), self.bytes(data_handle)?);
-        Ok(())
+// verus-boundary 27511b7495dfd0e4d72023467ac3e01bf9169b58712357787871d743d79d6f96 将已核验的保存操作返回的首错翻译成宿主诊断。
+fn save_error(fault: SaveFault) -> String {
+    let name = |nodes| if nodes { "program.nodes" } else { "program.rs" };
+    match fault {
+        SaveFault::Name => "unexpected self output name".into(),
+        SaveFault::NonByte => "non-byte cell in text buffer".into(),
+        SaveFault::TooLarge(n) => format!("{} exceeds artifact size limit", name(n)),
+        SaveFault::Duplicate(n) => format!("duplicate self output {}", name(n)),
     }
 }
 
@@ -524,7 +693,7 @@ mod buffer_regressions {
             functions: &[],
             bytes: &[],
             heap,
-            files: BTreeMap::new(),
+            files: ReplayOutputs { rust: None, nodes: None },
             fuel,
             trace: Trace::new(),
             stats: Stats::default(),
@@ -912,6 +1081,37 @@ mod buffer_regressions {
     }
 
     #[test]
+    fn fail_preserves_the_caller_and_reports_the_first_fault() {
+        let caller = Word { value: 1, origin: Some((1, 7)) };
+        for (base, operand, fuel, spent, popped, message) in [
+            (3, Some(1), 3, 0, false, "invalid active stack frame"),
+            (1, Some(0), 0, 0, false, "tick limit exceeded"),
+            (1, Some(0), 1, 1, false, "tick limit exceeded"),
+            (1, None, 1, 1, false, "tick limit exceeded"),
+            (1, None, 2, 2, false, "operand stack underflow"),
+            (1, Some(0), 2, 2, true, "invalid buffer handle 0"),
+            (1, Some(3), 3, 2, true, "invalid fail text"),
+            (1, Some(4), 3, 2, true, "non-byte cell in text buffer"),
+            (1, Some(1), 3, 2, true, "fail: AB"),
+        ] {
+            let mut vm = machine(fuel);
+            vm.heap.allocate(&[255]).unwrap();
+            vm.heap.allocate(&[]).unwrap();
+            assert!(vm.heap.push(4, 256));
+            let before = vm.heap.buffers().to_vec();
+            let mut stack = vec![caller];
+            stack.extend(operand.map(literal));
+            let mut expected = stack.clone();
+            if popped { expected.pop(); }
+            let err = vm.step(Kind::Op(23), base, &mut [], &mut stack).unwrap_err();
+            assert_eq!(err, message);
+            assert_eq!((vm.fuel, vm.stats.ticks), (fuel - spent, spent));
+            assert_eq!(stack, expected);
+            assert_eq!(vm.heap.buffers(), before);
+        }
+    }
+
+    #[test]
     fn buffer_replay_reports_right_handle_first_and_fuel_in_pop_order() {
         let mut vm = machine(6);
         for op in [17, 20] {
@@ -932,6 +1132,218 @@ mod buffer_regressions {
         assert_eq!(err, "operand stack underflow");
         assert_eq!(vm.fuel, 0);
         assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn save_step_charges_only_the_completed_operand_prefix() {
+        let caller = Word { value: 99, origin: Some((0, 7)) };
+        let mut vm = machine(0);
+        let name = vm.allocate(b"program.rs").unwrap();
+        let data = literal(1);
+        let invalid_left = literal(90);
+        let invalid_right = literal(91);
+        for original in [
+            ReplayOutputs { rust: None, nodes: None },
+            ReplayOutputs { rust: Some(b"AB".to_vec()), nodes: Some(vec![]) },
+        ] {
+            vm.files = ReplayOutputs {
+                rust: original.rust.clone(),
+                nodes: original.nodes.clone(),
+            };
+            for (fuel, operands, spent, remaining, message) in [
+                (0, &[name, data][..], 0, 2, "tick limit exceeded"),
+                (1, &[name, data][..], 1, 2, "tick limit exceeded"),
+                (2, &[invalid_left, data][..], 2, 1, "tick limit exceeded"),
+                (2, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
+                (5, &[invalid_left, invalid_right][..], 2, 1, "invalid buffer handle 91"),
+                (5, &[data][..], 3, 0, "operand stack underflow"),
+                (5, &[invalid_left, data][..], 3, 0, "invalid buffer handle 90"),
+            ] {
+                vm.fuel = fuel;
+                vm.stats.ticks = 0;
+                let mut stack = vec![caller];
+                stack.extend_from_slice(operands);
+                let expected_stack = stack[..1 + remaining].to_vec();
+                let mut slots = [caller];
+                let error = vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap_err();
+                assert_eq!(error, message, "fuel {fuel}, operands {operands:?}");
+                assert_eq!((vm.stats.ticks, vm.fuel), (spent, fuel - spent));
+                assert_eq!(stack, expected_stack);
+                assert_eq!(slots, [caller]);
+                assert_eq!(vm.files, original);
+            }
+        }
+    }
+
+    #[test]
+    fn save_step_snapshots_both_names_in_either_order() {
+        let caller = Word { value: 99, origin: Some((0, 7)) };
+        let rust_data: &[u8] = &[0, 255, b'A'];
+        let nodes_label: &[u8] = b"program.nodes";
+        for (nodes_first, rust_bytes, nodes_bytes) in [
+            (false, rust_data, nodes_label),
+            (true, rust_data, nodes_label),
+            (false, &[], nodes_label),
+            (true, &[], nodes_label),
+            (false, rust_data, &[]),
+            (true, rust_data, &[]),
+        ] {
+            let mut vm = machine(6);
+            let rust = vm.allocate(b"program.rs").unwrap();
+            let nodes = vm.allocate(nodes_label).unwrap();
+            let data = vm.allocate(rust_bytes).unwrap();
+            let nodes_data = if nodes_bytes.is_empty() { vm.allocate(b"").unwrap() } else { nodes };
+            let rust_save = (rust, data);
+            let nodes_save = (nodes, nodes_data);
+            let saves = if nodes_first { [nodes_save, rust_save] } else { [rust_save, nodes_save] };
+            let mut expected = ReplayOutputs { rust: None, nodes: None };
+            for ((name, content), spent) in saves.into_iter().zip([3, 6]) {
+                let heap_before = vm.heap.buffers().to_vec();
+                let mut stack = vec![caller, name, content];
+                let mut slots = [caller];
+                vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap();
+                assert_eq!((vm.stats.ticks, vm.fuel), (spent, 6 - spent));
+                assert_eq!(stack, [caller]);
+                assert_eq!(slots, [caller]);
+                assert_eq!(vm.heap.buffers(), heap_before);
+
+                let snapshot = if name == rust {
+                    expected.rust = Some(rust_bytes.to_vec());
+                    rust_bytes
+                } else {
+                    expected.nodes = Some(nodes_bytes.to_vec());
+                    nodes_bytes
+                };
+                assert_eq!(vm.files, expected);
+                if snapshot.is_empty() {
+                    assert!(vm.heap.push(content.value as usize, 1));
+                    assert_eq!(vm.bytes(content.value).unwrap(), [1]);
+                } else {
+                    assert!(vm.heap.cut(content.value as usize, 0));
+                    assert!(vm.bytes(content.value).unwrap().is_empty());
+                }
+                assert_eq!(vm.files, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn save_step_preserves_original_files_across_host_errors() {
+        let caller = Word { value: 99, origin: Some((0, 7)) };
+        let mut vm = machine(3);
+        let rust = vm.allocate(b"program.rs").unwrap();
+        let nodes = vm.allocate(b"program.nodes").unwrap();
+        let unexpected = vm.allocate(b"program.rs\0").unwrap();
+        let bad_name = vm.allocate(b"program.rs").unwrap();
+        let bad_data = vm.allocate(b"abc").unwrap();
+        let empty = vm.allocate(b"").unwrap();
+        assert!(vm.heap.push(bad_name.value as usize, 256));
+        assert!(vm.heap.put(bad_data.value as usize, 1, 256));
+        run(&mut vm, 24, &[rust, literal(1)]).unwrap();
+        let original = ReplayOutputs { rust: Some(b"AB".to_vec()), nodes: None };
+        assert_eq!(vm.files, original);
+        vm.fuel = 3;
+        assert_eq!(
+            run(&mut vm, 24, &[nodes, bad_data]).unwrap_err(),
+            "non-byte cell in text buffer",
+        );
+        assert_eq!((vm.stats.ticks, vm.fuel), (6, 0));
+        assert_eq!(vm.files, original);
+        vm.fuel = 3;
+        run(&mut vm, 24, &[nodes, empty]).unwrap();
+        let original = ReplayOutputs { rust: Some(b"AB".to_vec()), nodes: Some(vec![]) };
+        assert_eq!(vm.files, original);
+        for (name, data, message) in [
+            (bad_name, literal(2), "non-byte cell in text buffer"),
+            (unexpected, bad_data, "unexpected self output name"),
+            (rust, bad_data, "duplicate self output program.rs"),
+            (rust, literal(2), "duplicate self output program.rs"),
+            (nodes, bad_data, "duplicate self output program.nodes"),
+            (nodes, literal(2), "duplicate self output program.nodes"),
+        ] {
+            vm.fuel = 5;
+            vm.stats.ticks = 0;
+            let mut stack = vec![caller, name, data];
+            let mut slots = [caller];
+            let error = vm.step(Kind::Op(24), 1, &mut slots, &mut stack).unwrap_err();
+            assert_eq!(error, message, "name {name:?}, data {data:?}");
+            assert_eq!((vm.stats.ticks, vm.fuel), (3, 2));
+            assert_eq!(stack, [caller]);
+            assert_eq!(slots, [caller]);
+            assert_eq!(vm.files, original);
+        }
+    }
+
+    #[test]
+    fn save_step_host_failure_stops_before_the_next_instruction() {
+        let bad = b"fn main | : `program.xx` `x` save 0 ;";
+        let good = b"fn main | : `program.rs` `x` save 0 ;";
+        let bad_functions = crate::source::parse(bad).unwrap();
+        let good_functions = crate::source::parse(good).unwrap();
+        assert_eq!(
+            replay(&bad_functions, bad, 8).err().unwrap(),
+            "fn 0, source byte 29: unexpected self output name"
+        );
+        assert_eq!(
+            replay(&good_functions, good, 8).err().unwrap(),
+            "fn 0, source byte 34: tick limit exceeded"
+        );
+        let run = replay(&good_functions, good, 9).unwrap();
+        assert_eq!(run.stats.ticks, 9);
+        assert_eq!(
+            run.files,
+            ReplayOutputs { rust: Some(b"x".to_vec()), nodes: None },
+        );
+    }
+
+    #[test]
+    fn save_step_checks_size_before_duplicate_and_content_bytes() {
+        use omega64lang_core::procedure::{save_step, SaveFault};
+
+        let caller = Word { value: 99, origin: Some((0, 7)) };
+        let mut vm = machine(0);
+        let rust = vm.allocate(b"program.rs").unwrap();
+        let nodes = vm.allocate(b"program.nodes").unwrap();
+        let unexpected = vm.allocate(b"program.xx").unwrap();
+        let data = vm.allocate(&[0, 255]).unwrap();
+        let bad_data = vm.allocate(&[0, 0]).unwrap();
+        assert!(vm.heap.put(bad_data.value as usize, 1, 256));
+        let empty = vm.allocate(b"").unwrap();
+        let heap_before = vm.heap.buffers().to_vec();
+        for (name, is_nodes) in [(rust, false), (nodes, true)] {
+            let outputs = |target: Option<&[u8]>| {
+                let target = target.map(<[u8]>::to_vec);
+                let other = Some(b"AB".to_vec());
+                if is_nodes {
+                    ReplayOutputs { rust: other, nodes: target }
+                } else {
+                    ReplayOutputs { rust: target, nodes: other }
+                }
+            };
+            let occupied = Some(&[][..]);
+            for (name, data, limit, before, expected) in [
+                (unexpected, bad_data, 1, occupied, Err(SaveFault::Name)),
+                (name, bad_data, 1, occupied, Err(SaveFault::TooLarge(is_nodes))),
+                (name, bad_data, 2, occupied, Err(SaveFault::Duplicate(is_nodes))),
+                (name, empty, 0, occupied, Err(SaveFault::Duplicate(is_nodes))),
+                (name, data, 2, Some(&b"old"[..]), Err(SaveFault::Duplicate(is_nodes))),
+                (name, bad_data, 2, None, Err(SaveFault::NonByte)),
+                (name, data, 2, None, Ok(&[0, 255][..])),
+                (name, empty, 0, None, Ok(&[][..])),
+            ] {
+                let mut stack = vec![caller, name, data];
+                let mut fuel = 4;
+                vm.files = outputs(before);
+                let expected_files = outputs(expected.as_ref().ok().copied().or(before));
+                let result = save_step(&vm.heap, &mut stack, 1, &mut fuel, limit, &mut vm.files);
+                assert_eq!(result, expected.map(|_| ()).map_err(DataFault::Host),
+                    "name {name:?}, data {data:?}, limit {limit}, before {before:?}");
+                assert_eq!(vm.files, expected_files);
+                assert_eq!(stack, [caller]);
+                assert_eq!(fuel, 1);
+                assert_eq!(vm.heap.buffers(), heap_before);
+            }
+        }
     }
 
     #[test]
@@ -956,14 +1368,14 @@ mod buffer_regressions {
                 let full = free == ext.len();
                 if full && ext == b".rs" {
                     result.unwrap();
-                    assert_eq!(vm.files["program.rs"],b"AB");
+                    assert_eq!(vm.files.rust.as_deref().unwrap(),b"AB");
                     assert_eq!(stack,[literal(0)]);
                     assert!(vm.bytes(1).unwrap().is_empty());
                 } else {
                     let (pc,reason) = if full { (10,"unexpected self output name") }
                         else { (7,"buffer cell limit exceeded") };
                     assert_eq!(result.unwrap_err(),format!("fn {id}, source byte {}: {reason}",fs[id].code[pc].pos));
-                    assert!(vm.files.is_empty());
+                    assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
                     assert_eq!(vm.bytes(1).unwrap(),b"AB");
                 }
                 assert_eq!(vm.bytes(name).unwrap(),[prefix,&ext[..free]].concat());
@@ -992,23 +1404,110 @@ mod buffer_regressions {
 }
 
 #[cfg(test)]
+pub(super) use call_regressions::native_vocabulary;
+
+#[cfg(test)]
 mod call_regressions {
     use super::*;
     use crate::source::{self, Function};
+
+    #[test]
+    fn call_boundary_accounts_for_a_child_seal_and_the_parent_condition() {
+        use omega64lang_core::audit_rules::K5_ROWS;
+
+        let prefix = "0 0 plus drop ".repeat(K5_ROWS);
+        let src = format!(
+            "fn leaf | : {prefix}0 0 plus ; fn main | keep : 9 leaf >keep drop keep if 7 return end 0 ;"
+        );
+        let bytes = src.as_bytes();
+        let functions = source::parse(bytes).unwrap();
+        // The child fills one segment, then seals it when producing its
+        // return word. The parent's condition consumes that word in segment 2.
+        let budget = 3 + 8 * K5_ROWS + 6 + 7;
+        let run = replay(&functions, bytes, budget).unwrap();
+        assert_eq!(run.stats.ticks, budget);
+        assert_eq!(run.stats.instructions, (4 * K5_ROWS + 12) as u64);
+        assert_eq!((run.stats.peak_stack, run.stats.peak_combined, run.stats.peak_calls), (2, 3, 2));
+        assert_eq!((run.k5.rows, run.k5.segments, run.k5.peak_rows), (K5_ROWS as u64 + 4, 2, K5_ROWS));
+        assert_eq!((run.k5.scalar_rows, run.k5.scalar_segments, run.k5.edges), (run.k5.rows, 2, 4));
+    }
+
+    #[test]
+    fn replay_start_uses_the_last_function_and_the_actual_input() {
+        use omega64lang_core::procedure::{begin_replay, StartFault};
+        let fs = source::parse(b"fn helper | : 9 ; fn main | : 0 ;").unwrap();
+        let bytes = [0, 255, 42];
+        assert!(matches!(begin_replay(&fs, &bytes, 2), Err(StartFault::Fuel)));
+        for fuel in [3, 5, usize::MAX] {
+            let root = begin_replay(&fs, &bytes, fuel).unwrap();
+            assert_eq!(root.files, ReplayOutputs { rust: None, nodes: None });
+            assert_eq!(root.id, 1);
+            assert_eq!(root.frame, ROOT_FRAME);
+            assert!(root.stack.is_empty());
+            assert_eq!(root.slots, [Word::default(); 64]);
+            assert_eq!(root.fuel, fuel - 3);
+            assert_eq!(root.heap.buffers(), &[vec![], vec![0, 255, 42], vec![], vec![]]);
+            assert_eq!(root.heap.counters(), (3, 3, 3));
+            assert_eq!((root.segment.ordinal(), root.segment.rows()), (0, 0));
+        }
+    }
 
     fn interpreter(functions: &[Function], fuel: usize) -> Interpreter<'_> {
         Interpreter {
             functions,
             bytes: b"",
             heap: empty_replay_heap(),
-            files: BTreeMap::new(),
+            files: ReplayOutputs { rust: None, nodes: None },
             fuel,
             trace: Trace::new(),
             stats: Stats::default(),
         }
     }
 
+    fn traced_interpreter(functions: &[Function], fuel: usize) -> Interpreter<'_> {
+        let mut vm = interpreter(functions, fuel);
+        vm.stats.selector = Some(SelectorTrace {
+            parent: functions.len() - 1, parent_frame_start: 0, cuts: Vec::new(), steps: Vec::new(),
+        });
+        vm
+    }
+
     use crate::meter::COMPILER;
+
+    pub(crate) fn native_vocabulary(
+        compiler: &str, fs: &[Function], runtime: usize, native: usize,
+    ) -> Result<Vec<(Vec<u8>, u64, u64, Vec<u8>)>> {
+        let mut vm = interpreter(fs, TICK_LIMIT);
+        let calls = vm.allocate(&[])?.value;
+        let names = vm.allocate(&[])?.value;
+        let rules = vm.allocate(&[])?.value;
+        // Keep machine lowering intact. At native method entry, snapshot the
+        // ordered tables before lowering can reject an incomplete vocabulary.
+        let body = fs[native].code[0].pos;
+        let probe = format!(
+            "{}method if {calls} 1 push {names} ins cat {rules} rules cat 0 return end\n{}",
+            &compiler[..body], &compiler[body..],
+        );
+        let functions = source::parse(probe.as_bytes())?;
+        vm.functions = &functions;
+        vm.bytes = probe.as_bytes();
+        let mut slots = [Word::default(); 64];
+        slots[0] = vm.allocate(&[])?;
+        let mut stack = Vec::new();
+        vm.function(runtime, &mut slots, ROOT_FRAME, &mut stack)?;
+        assert_eq!(stack, [literal(0)]);
+        if vm.heap.buffers()[calls as usize] != [1] {
+            return Err("runtime must pass exactly one method vocabulary to native".into());
+        }
+        let names = &vm.heap.buffers()[names as usize];
+        let rules = &vm.heap.buffers()[rules as usize];
+        if rules.len() != 3 * names.len() {
+            return Err("native names and rules do not align".into());
+        }
+        names.iter().zip(rules.chunks_exact(3)).map(|(&name, row)| {
+            Ok((vm.bytes(name)?, row[0], row[1], vm.bytes(row[2])?))
+        }).collect()
+    }
 
     #[derive(Default)]
     struct Publication {
@@ -5564,43 +6063,73 @@ mod call_regressions {
         rows: Vec<u64>,
     }
 
-    // Follow actual dispatch results and frame boundaries without executing any step again.
+    // Follow the observed path. Predict charges and stack heights from the
+    // instruction contracts, including argument entry and the free resume.
     fn checked_selector_frame(
         fs: &[Function], steps: &[SelectorStep], start: usize, id: usize,
         mut frame: ReplayFrame, mut ticks: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
+        use omega64lang_core::control::Local::Set;
+
+        let mut stack_len = frame.base;
         let mut index = start;
         loop {
             let step = steps.get(index).ok_or("truncated selector frame")?;
             if (step.id, step.frame_start, step.frame, step.ticks) != (id, start, frame, ticks) {
                 return Err(format!("disconnected selector step {index}"));
             }
-            let after = step.after.ok_or_else(|| format!("uncompleted selector step {index}"))?;
-            let kind = fs[id].code.get(frame.pc).ok_or("selector pc out of graph")?.kind;
-            index += 1;
-            if let Kind::Call(callee) = kind {
-                let args = fs[callee].args;
-                let child = ReplayFrame {
-                    pc: 0, depth: frame.depth + 1,
-                    base: step.stack_len.checked_sub(args).ok_or("selector call without arguments")?,
-                };
-                index = checked_selector_frame(fs, steps, index, callee, child, ticks + args)?;
-                let returned = steps[index - 1].after.unwrap();
-                if after.next != Some(frame.pc + 1) || after.ticks != returned.ticks {
-                    return Err(format!("disconnected selector resume at step {index}"));
-                }
+            if step.stack_len != stack_len {
+                return Err(format!("wrong selector stack height at step {index}"));
             }
-            if after.end != index || after.ticks < ticks {
+            let after = step.after.ok_or_else(|| format!("uncompleted selector step {index}"))?;
+            let ins = fs[id].code.get(frame.pc).ok_or("selector pc out of graph")?;
+            let step_index = index;
+            index += 1;
+            let (take, give, cost) = match ins.kind {
+                Kind::Call(callee) => (fs[callee].args, 1, fs[callee].args),
+                Kind::Local(Set(_)) | Kind::If(_) => (1, 0, 1),
+                Kind::Local(_) | Kind::Text { .. } => (0, 1, 1),
+                Kind::Op(23) => return Err(format!("fail cannot complete selector step {step_index}")),
+                Kind::Op(op) => {
+                    let (_, take, give) = PRIMITIVES[op];
+                    (take, give, 1 + take + give)
+                }
+                Kind::Loop => (0, 0, 1),
+                Kind::Else(_) | Kind::End(_) | Kind::Break(_) | Kind::Return | Kind::Finish => (0, 0, 0),
+            };
+            if stack_len - frame.base != ins.depth || take > ins.depth {
+                return Err(format!("invalid selector stack at step {step_index}"));
+            }
+            stack_len -= take;
+            ticks += cost;
+            if let Kind::Call(callee) = ins.kind {
+                let child = ReplayFrame { pc: 0, depth: frame.depth + 1, base: stack_len };
+                (index, ticks) = checked_selector_frame(fs, steps, index, callee, child, ticks)?;
+            }
+            stack_len += give;
+            if after.end != index {
                 return Err(format!("disconnected selector extent at step {index}"));
             }
-            match (kind, after.next) {
-                (Kind::Finish | Kind::Return, None) if after.ticks == ticks => return Ok(index),
-                (Kind::Finish | Kind::Return, _) | (_, None) => {
-                    return Err(format!("invalid selector return at step {}", index - 1));
-                }
-                (_, Some(pc)) => frame.pc = pc,
+            if after.ticks != ticks {
+                return Err(format!(
+                    "wrong selector charge at step {step_index}: expected {ticks}, got {}", after.ticks,
+                ));
             }
-            ticks = after.ticks;
+            let next = match ins.kind {
+                Kind::Finish | Kind::Return => {
+                    if after.next.is_some() || stack_len != frame.base + 1 {
+                        return Err(format!("invalid selector return at step {step_index}"));
+                    }
+                    return Ok((index, ticks));
+                }
+                Kind::Else(to) | Kind::Break(to) | Kind::End(Some(to)) => to,
+                Kind::If(to) if after.next == Some(to) => to,
+                _ => frame.pc + 1,
+            };
+            if after.next != Some(next) {
+                return Err(format!("wrong selector destination at step {step_index}"));
+            }
+            frame.pc = next;
         }
     }
 
@@ -5610,10 +6139,12 @@ mod call_regressions {
     ) -> Result<Vec<SelectorVisit>> {
         let entry = ReplayFrame { pc: 0, depth: 2, base: 1 };
         let steps = &trace.steps;
-        if checked_selector_frame(fs, steps, 0, trace.parent, entry, entry_ticks)? != steps.len() {
+        if checked_selector_frame(fs, steps, 0, trace.parent, entry, entry_ticks)?.0 != steps.len() {
             return Err("extra steps after selector return".into());
         }
-        let [a, b, c, resume] = trace.cuts;
+        let &[a, b, c, resume] = trace.cuts.as_slice() else {
+            return Err("expected four selector positions".into());
+        };
         let mut cuts = steps.iter().enumerate().filter_map(|(i, step)| {
             step.cut.as_ref().map(|cut| (i, step, cut))
         });
@@ -5693,7 +6224,7 @@ mod call_regressions {
         stack.insert(0, prefix);
         let entry = vm.stats.ticks + fs[parent].args;
         vm.stats.selector = Some(SelectorTrace {
-            parent, cuts: [55, 105, 117, 118], steps: Vec::new(),
+            parent, parent_frame_start: 0, cuts: vec![55, 105, 117, 118], steps: Vec::new(),
         });
         vm.call(fs.len() - 1, parent, ROOT_FRAME, &mut stack, |err| err).unwrap();
         let mut trace = vm.stats.selector.unwrap();
@@ -5765,6 +6296,24 @@ mod call_regressions {
         let helper = trace.steps.drain(tag).collect::<Vec<_>>();
         assert_eq!(visits(&trace).unwrap_err(), format!("disconnected selector step {start}"));
         trace.steps.splice(start..start, helper);
+
+        // Shift one tick from a slot/literal step to the next local step. All
+        // positions, links and total ticks still agree.
+        let first = trace.steps.windows(2).position(|pair| {
+            let [a, b] = pair else { unreachable!() };
+            a.frame_start == b.frame_start
+                && matches!(fs[a.id].code[a.frame.pc].kind, Kind::Local(_))
+                && matches!(fs[b.id].code[b.frame.pc].kind, Kind::Local(_))
+        }).unwrap();
+        let underpaid = trace.steps[first].ticks;
+        let expected = underpaid + 1;
+        trace.steps[first].after.as_mut().unwrap().ticks = underpaid;
+        trace.steps[first + 1].ticks = underpaid;
+        assert_eq!(visits(&trace).unwrap_err(),
+            format!("wrong selector charge at step {first}: expected {expected}, got {underpaid}"));
+        trace.steps[first].after.as_mut().unwrap().ticks = expected;
+        trace.steps[first + 1].ticks = expected;
+
         trace.steps.pop();
         assert_eq!(visits(&trace).unwrap_err(), "truncated selector frame");
     }
@@ -5801,7 +6350,7 @@ mod call_regressions {
             let entry_ticks = vm.stats.ticks + graph[id].args;
             vm.fuel = budget - vm.stats.ticks;
             vm.stats.selector = Some(SelectorTrace {
-                parent: id, cuts: [a, b, call, resume], steps: Vec::new(),
+                parent: id, parent_frame_start: 0, cuts: vec![a, b, call, resume], steps: Vec::new(),
             });
             let status = vm.call(graph.len() - 1, id, ROOT_FRAME, &mut stack, |e| e);
             assert_eq!(vm.stats.ticks + vm.fuel, budget);
@@ -5886,6 +6435,13 @@ mod call_regressions {
                 let failed = fault.trace.steps.last().unwrap();
                 assert_eq!((failed.id, failed.frame.pc, failed.frame.depth),
                            (fault_id, stop_pc, if fault_id == id { 2 } else { 3 }));
+                // At f the clock resumed. Drop and two reads cost 4, and
+                // entering line_end takes two argument ticks.
+                assert_eq!((failed.ticks, failed.stack_len), if fault_id == id {
+                    (f + 4, 3)
+                } else {
+                    (f + 6, 1)
+                });
                 assert!(failed.after.is_none());
                 assert!(rows_from(&fs, &fault).is_err());
                 let expected = if fault_id == id { vec![prefix, fault.nodes] } else { vec![prefix] };
@@ -6913,7 +7469,7 @@ mod call_regressions {
             // From parse PC 17 through scanning one byte and entering fields_of.
             let entry = 14 + 30 + close;
             for extra in 0..=2 {
-                let mut vm = interpreter(&fs, entry + extra);
+                let mut vm = traced_interpreter(&fs, entry + extra);
                 vm.bytes = COMPILER.as_bytes();
                 let mut slots = [Word::default(); 64];
                 slots[0] = vm.allocate(text.as_bytes()).unwrap();
@@ -6922,9 +7478,20 @@ mod call_regressions {
                 let mut stack = vec![caller];
                 let frame = ReplayFrame { pc: 17, depth: 2, base: 1 };
                 let err = vm.function(parse, &mut slots, frame, &mut stack).unwrap_err();
-                let pos = fs[fields].code[usize::from(extra == 2)].pos;
+                let pc = usize::from(extra == 2);
+                let pos = fs[fields].code[pc].pos;
                 assert_eq!(err, format!("fn {fields}, source byte {pos}: tick limit exceeded"));
                 assert_eq!((vm.stats.ticks, vm.fuel), (entry + extra, 0));
+                let steps = &vm.stats.selector.as_ref().unwrap().steps;
+                let failed = steps.last().unwrap();
+                assert_eq!((failed.id, failed.frame, failed.ticks, failed.stack_len),
+                    (fields, ReplayFrame { pc, depth: 3, base: 1 }, entry + 2 * pc, 1 + pc));
+                assert!(failed.after.is_none());
+                if pc == 1 {
+                    let buf = &steps[steps.len() - 2];
+                    let after = buf.after.unwrap();
+                    assert_eq!((buf.ticks, after.ticks, after.next), (entry, entry + 2, Some(1)));
+                }
                 assert_eq!(slots[5].value, 3);
                 let mut expected = vec![vec![], text.bytes().map(u64::from).collect()];
                 if extra > 0 { expected.push(vec![]); }
@@ -7102,10 +7669,34 @@ mod call_regressions {
 
             let mut failed = ReplayFrame { pc: 29, ..frame };
             let mut left = 1;
-            let result = dispatch(&mut at_if, &mut failed, code.len(), &mut left, code[29].kind, Err);
-            assert_eq!(result.err(), Some(literal(n)));
+            let mut trace = Trace::new();
+            trace.row(22, [literal(0); 3], 1);
+            for _ in 1..omega64lang_core::audit_rules::K5_ROWS - 2 {
+                trace.numeric(0, literal(0), literal(0)).unwrap();
+            }
+            let result = trace.dispatch(&mut at_if, &mut failed, code.len(), &mut left, code[29].kind);
+            assert_eq!(result.err().as_deref(), Some("scalar segment 1: Rule(0)"));
             assert_eq!((failed.pc, left), (29, 0));
             assert_eq!(at_if, [caller]);
+
+            // The host sees the same first fault at the actual source byte.
+            // The rejected segment can be inspected again without losing prior outputs.
+            vm.trace = trace;
+            vm.files.rust = Some(b"prior".to_vec());
+            vm.files.nodes = Some(vec![]);
+            let before = (vm.stats.ticks, vm.stats.instructions);
+            vm.fuel = 1;
+            at_if.push(literal(n));
+            let mut slots = [Word::default(); 64];
+            slots[0] = src;
+            slots[6] = table;
+            let err = vm.function(parse, &mut slots, failed, &mut at_if).unwrap_err();
+            assert_eq!(err, format!("fn {parse}, source byte {}: scalar segment 1: Rule(0)", code[29].pos));
+            assert_eq!((vm.stats.ticks - before.0, vm.stats.instructions - before.1, vm.fuel), (1, 1, 0));
+            assert_eq!(at_if, [caller]);
+            assert_eq!(vm.files.rust.as_deref(), Some(b"prior".as_slice()));
+            assert_eq!(vm.files.nodes, Some(vec![]));
+            assert_eq!(vm.trace.finish().unwrap_err(), "scalar segment 1: Rule(0)");
         }
     }
 
@@ -7176,14 +7767,23 @@ mod call_regressions {
         let number = front_id(&fs, "fn number ");
         let neg = front_id(&fs, "fn not ");
         let digit = front_id(&fs, "fn digit ");
+        let between = front_id(&fs, "fn between ");
         for b in 0..=255u8 {
-            let mut vm = interpreter(&fs, TICK_LIMIT);
+            let expected = match b { b'A' => Some(2), b'a' => Some(3), _ => None };
+            let mut vm = if expected.is_some() { traced_interpreter(&fs, TICK_LIMIT) }
+                else { interpreter(&fs, TICK_LIMIT) };
             vm.bytes = COMPILER.as_bytes();
             let mut stack = vec![literal(u64::from(b))];
             vm.call(number, digit, ROOT_FRAME, &mut stack, |e| e).unwrap();
             assert_eq!(stack.len(), 1);
             let want = char::from(b).to_digit(16).unwrap_or(16);
             assert_eq!(stack[0].value, u64::from(want), "byte {b}");
+            if let Some(count) = expected {
+                let trace = vm.stats.selector.unwrap();
+                let ranges = trace.steps.iter().filter(|s| s.id == between && s.frame.pc == 0).count();
+                assert_eq!(ranges, count);
+                eprintln!("byte={b} ranges={ranges} digit={want}");
+            }
         }
         for (from, to) in [
             ("b 97 102 between", "b 97 101 between"),
@@ -7196,6 +7796,7 @@ mod call_regressions {
             ("d base lt not if err fail", "d base lt not if token fail"),
             ("d minus base div n lt", "d minus base div n eq"),
             ("n base times d plus", "n base plus d plus"),
+            ("n base times d plus >n", "n base times d plus >d"),
             ("i 1 plus >i\n  end n\n;", "i 2 plus >i\n  end n\n;"),
             ("i 1 plus >i\n  end n\n;", "i 1 plus >i\n  end d\n;"),
         ] {
@@ -7353,14 +7954,7 @@ mod call_regressions {
 
     // Only source bytes and the actual VM buffer enter this check.
     fn bound_parse(src: &[u8], rows: &[u64]) -> bool {
-        use omega64lang_core::business_graph::{RawNode, Observation};
-        let mut nodes = Vec::new();
-        let mut obs = Vec::new();
-        for r in rows.chunks_exact(11) {
-            nodes.push(RawNode { op:r[0], refs:r[1], x:r[2], y:r[3], z:r[4] });
-            obs.push(Observation { op:r[0], x:r[5], y:r[6], z:r[7], out:r[8] });
-        }
-        omega64lang_core::business_input::bind_parsed_rows(src, rows, &nodes, &obs).is_some()
+        omega64lang_core::business_input::bind_parsed_rows(src, rows).is_some()
     }
 
     // Capture directly at dispatch, before any load in the write block.
@@ -7441,12 +8035,656 @@ mod call_regressions {
         result
     }
 
+    fn check_name_table(vm: &Interpreter<'_>, table: u64, expected: &[&str]) {
+        let names = &vm.heap.buffers()[table as usize];
+        assert_eq!(names.len(), expected.len());
+        for (i, &handle) in names.iter().enumerate() {
+            assert_eq!(handle, table + 1 + i as u64);
+            assert_eq!(vm.bytes(handle).unwrap(), expected[i].as_bytes(), "name {i}, handle {handle}");
+        }
+    }
+
+    fn ordinary_pause(fs: &[Function], fuel: usize, index: usize, id: usize, pc: usize)
+        -> (Interpreter<'_>, Vec<Word>)
+    {
+        let (vm, stack, err) = ordinary_render(traced_interpreter(fs, fuel), COMPILER, PAIR_SOURCE);
+        let why = if (id == fs.len()-1 && pc == 22)
+            || (id == front_id(fs, "fn render ") && matches!(pc, 2 | 8 | 15 | 19)) {
+            "tick limit exceeded while entering function"
+        } else { "tick limit exceeded" };
+        assert_eq!(err, format!("fn {id}, source byte {}: {why}", fs[id].code[pc].pos));
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!((vm.stats.ticks, vm.fuel, steps.len()), (fuel, 0, index+1));
+        let last = &steps[index];
+        assert_eq!((last.id, last.frame.pc), (id, pc));
+        assert!(last.after.is_none() && vm.files.rust.is_none() && vm.files.nodes.is_none());
+        eprintln!("ticks={fuel}, step={index}, PC={pc}, stack={stack:?}, buffers={}, parse={:?}, {err}",
+            vm.heap.buffers().len(), vm.stats.parse_start);
+        (vm, stack)
+    }
+
+    fn ordinary_parse_return() -> (Vec<u64>, usize, usize) {
+        // The standalone observation runs op_names (103 visits) and parse.
+        let (rows, body, _, _) = observe_parse(COMPILER, PAIR_SOURCE);
+        let returned = 197 + body.ticks - body.parse_start.unwrap().0;
+        let resume = 119 + body.instructions as usize - 103;
+        (rows, returned, resume)
+    }
+
+    // vm_project gives depth = root depth + caller count. A nested return
+    // can lower depth while still staying inside the selected frame.
+    fn first_shallower(steps: &[SelectorStep], start: usize) -> Option<usize> {
+        let depth = steps[start].frame.depth;
+        (start+1..steps.len()).find(|&i| steps[i].frame.depth < depth)
+    }
+
+    #[test]
+    fn ordinary_launch_tracks_the_nested_name_table_return() {
+        use omega64lang_core::business_input::NAMES;
+        use omega64lang_core::control::Local;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let main = fs.len()-1;
+        let names = front_id(&fs, "fn op_names ");
+        let render = front_id(&fs, "fn render ");
+        let parse = front_id(&fs, "fn parse ");
+        let pause = |fuel, index, id, pc| ordinary_pause(&fs, fuel, index, id, pc);
+        // The two host reads yield plain mode words. The two false comparisons
+        // carry numerical provenance and are consumed by different branches.
+        for (fuel, index, pc, origin, rows, edges) in [
+            (2, 1, 1, None, 0, 0), (7, 3, 3, Some((0, 4)), 5, 5),
+            (10, 5, 9, None, 8, 9), (15, 7, 11, Some((0, 12)), 13, 14),
+        ] {
+            // With one tick missing eq has already recorded five rows.
+            // The push and fallthrough still have no successful successor.
+            let (stopped, stack) = pause(fuel-1, index-1, main, pc-1);
+            assert!(stack.is_empty());
+            let failed = &stopped.stats.selector.as_ref().unwrap().steps[index-1];
+            let partial = stopped.trace.finish().unwrap();
+            assert_eq!((partial.rows, partial.edges), (rows, edges));
+            let (vm, stack) = pause(fuel, index, main, pc);
+            assert_eq!(stack, [Word { value: 0, origin }]);
+            let from = &vm.stats.selector.as_ref().unwrap().steps[index-1];
+            assert_eq!((from.id, from.frame, from.ticks), (main, failed.frame, failed.ticks));
+            let (op, cost) = if origin.is_none() { (27, 2) } else { (10, 4) };
+            assert_eq!(fs[main].code[pc-1].kind, Kind::Op(op));
+            let after = from.after.unwrap();
+            assert_eq!((from.ticks, after.ticks, after.next, after.end), (fuel-cost, fuel, Some(pc), index));
+            let complete = vm.trace.finish().unwrap();
+            assert_eq!((complete.rows, complete.edges), (rows, edges));
+            eprintln!("op={op}, PC={}→{pc}, ticks={fuel}, rows={rows}, edges={edges}", pc-1);
+        }
+        let args = [literal(1), literal(6), literal(7), literal(41)];
+        let inputs = [literal(1), literal(7)];
+        for (fuel, index, id, pc, expected, buffers) in [
+            (18, 11, names, 0, &args[..2], 7), (20, 12, names, 1, &args[..3], 8),
+            (186, 112, names, 101, &args[..2], 41), (187, 114, main, 21, &args[..3], 41),
+            (188, 114, main, 21, &args[..3], 42), (189, 115, main, 22, &args[..], 42),
+            (190, 115, main, 22, &args[..3], 42), (191, 115, main, 22, &args[..2], 42),
+            (192, 115, main, 22, &args[..1], 42), (193, 116, render, 0, &[], 42),
+            (194, 117, render, 1, &inputs[..1], 42), (195, 118, render, 2, &inputs[..], 42),
+            (196, 118, render, 2, &inputs[..1], 42), (197, 119, parse, 0, &[], 42),
+            // buf allocates before charging the push of its handle.
+            (198, 119, parse, 0, &[], 43), (199, 120, parse, 1, &[literal(42)], 43),
+        ] {
+            let (vm, stack) = pause(fuel, index, id, pc);
+            assert_eq!(stack, expected);
+            let heap = vm.heap.buffers();
+            assert_eq!(heap.len(), buffers);
+            assert_eq!(vm.bytes(6).unwrap(), b"program");
+            if buffers >= 41 { check_name_table(&vm, 7, &NAMES); }
+            assert!(heap.iter().skip(41).all(Vec::is_empty));
+            assert_eq!(vm.stats.parse_start, (fuel >= 197).then_some((197, inputs[0], inputs[1])));
+            if fuel >= 193 {
+                let last = &vm.stats.selector.as_ref().unwrap().steps[index];
+                let (start, depth) = if id == render { (116, 2) } else { (119, 3) };
+                assert_eq!((last.frame_start, last.frame.depth, last.frame.base), (start, depth, 0));
+                // At 196 the first argument pop succeeded. At 198 the allocation succeeded.
+                assert_eq!(last.ticks, fuel - usize::from(matches!(fuel, 196 | 198)));
+                assert_eq!(last.stack_len, stack.len() + usize::from(fuel == 196));
+                assert!(heap[0].is_empty());
+                assert_eq!(vm.bytes(1).unwrap(), PAIR_SOURCE);
+                assert_eq!(vm.bytes(2).unwrap(), [b' '; 25993]);
+                assert!(heap[3..6].iter().all(Vec::is_empty));
+            }
+            if fuel == 189 {
+                // Main's visits 11 and 12 follow 103 nested instruction visits.
+                let steps = &vm.stats.selector.as_ref().unwrap().steps;
+                let call = &steps[10];
+                assert_eq!((call.id, call.frame.pc, call.ticks, call.stack_len), (main, 20, 18, 2));
+                let child = ReplayFrame { pc: 0, depth: 2, base: 2 };
+                assert_eq!(checked_selector_frame(&fs, steps, 11, names, child, 18), Ok((114, 187)));
+                let finish = &steps[113];
+                assert_eq!((finish.id, finish.frame.pc, finish.ticks, finish.stack_len), (names, 102, 187, 3));
+                let after = call.after.unwrap();
+                assert_eq!((after.end, after.next, after.ticks), (114, Some(21), 187));
+                assert_eq!(steps[114].frame, ReplayFrame { pc: 21, ..ROOT_FRAME });
+            }
+        }
+
+        // The first Finish inside parse returns the index, not the row table.
+        let (vm, stack) = pause(201, 124, parse, 3);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let first = &steps[123];
+        assert_eq!((first.id, first.frame.depth, first.frame.pc),
+            (front_id(&fs, "fn operation_index "), 4, 1));
+        assert_eq!(fs[first.id].code[1].kind, Kind::Finish);
+        assert_eq!((first.after.unwrap().next, steps[124].frame_start), (None, 119));
+        assert_eq!(first_shallower(steps, 120), None);
+        assert!(steps[118].after.is_none() && vm.heap.buffers()[42].is_empty());
+        assert_eq!(stack, [literal(43)]);
+
+        let (rows, returned, resume) = ordinary_parse_return();
+        let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        for (fuel, index, id, pc) in [
+            (returned-1, resume-2, parse, 50), (returned, resume, render, 3),
+            (returned+1, resume+1, render, 4),
+        ] {
+            let (vm, stack) = pause(fuel, index, id, pc);
+            assert_eq!(vm.heap.buffers()[42], rows);
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            let read = &steps[resume-2];
+            assert_eq!((read.id, read.frame.pc, read.ticks), (parse, 50, returned-1));
+            assert_eq!(fs[parse].code[50].kind, Kind::Local(Local::Get(2)));
+            if fuel < returned {
+                assert!(steps[118].after.is_none() && stack.is_empty());
+                continue;
+            }
+            assert_eq!(checked_selector_frame(&fs, steps, 119, parse, child, 197),
+                Ok((resume, returned)));
+            let finish = &steps[resume-1];
+            assert_eq!((finish.id, finish.frame.pc, finish.ticks), (parse, 51, returned));
+            assert_eq!(fs[parse].code[51].kind, Kind::Finish);
+            let after = steps[118].after.unwrap();
+            assert_eq!((after.end, after.next, after.ticks), (resume, Some(3), returned));
+            let store = &steps[resume];
+            assert_eq!((store.id, store.frame_start, store.frame.depth, store.frame.pc), (render, 116, 2, 3));
+            assert_eq!((store.ticks, store.stack_len), (returned, 1));
+            assert_eq!(fs[render].code[3].kind, Kind::Local(Local::Set(4)));
+            if pc == 3 {
+                assert_eq!(stack, [literal(42)]);
+            } else {
+                let done = store.after.unwrap();
+                assert_eq!((done.next, done.end, done.ticks), (Some(4), index, returned+1));
+                assert_eq!((steps[index].frame_start, steps[index].frame.depth), (116, 2));
+                assert!(stack.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_render_distinguishes_the_two_not_returns_before_machine() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let not = front_id(&fs, "fn not ");
+        let machine = front_id(&fs, "fn machine ");
+        let (rows, returned, resume) = ordinary_parse_return();
+        let (t, i) = (returned+1, resume+1); // render PC4
+        let pause = |ticks, step, pc| ordinary_pause(&fs, t+ticks, i+step, render, pc).1;
+        assert_eq!(pause(5, 3, 7), [literal(25993); 2]);
+        let equal = pause(9, 4, 8);
+        assert_eq!(equal.len(), 1);
+        assert!(equal[0].value == 1 && equal[0].origin.is_some());
+        let genesis = pause(16, 9, 9);
+        assert_eq!(pause(21, 12, 15), [literal(0)]); // empty runtime
+        let runtime = pause(28, 17, 16);
+        assert_eq!((genesis.len(), runtime.len()), (1, 1));
+        assert_eq!((genesis[0].value, runtime[0].value), (0, 1));
+        assert!(genesis[0].origin.is_some() && runtime[0].origin.is_some());
+        assert_ne!(genesis[0].origin, runtime[0].origin);
+
+        // Loading both arguments and popping each of them costs one tick per word.
+        assert_eq!(pause(30, 19, 18), [literal(41)]);
+        let mut args = pause(31, 20, 19);
+        assert_eq!(args, [literal(41), literal(1)]);
+        assert_eq!(pause(32, 20, 19), [literal(41)]);
+        let (vm, stack) = ordinary_pause(&fs, t+33, i+21, machine, 0);
+        assert!(stack.is_empty() && vm.heap.buffers()[41].is_empty());
+        assert_eq!(vm.heap.buffers()[42], rows);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        for (offset, pc, start, next) in [(4, 8, 9, 13), (12, 15, 21, 17)] {
+            let call = &steps[i+offset];
+            let branch = i+offset+5;
+            assert_eq!((call.id, call.frame.pc, call.ticks), (render, pc, t+start));
+            assert_eq!(checked_selector_frame(&fs, steps, i+offset+1, not, child, t+start+1),
+                Ok((branch, t+start+7)));
+            let done = call.after.unwrap();
+            assert_eq!((done.end, done.next, done.ticks), (branch, Some(pc+1), t+start+7));
+            let test = &steps[branch];
+            assert_eq!((test.id, test.frame_start, test.frame.pc), (render, 116, pc+1));
+            assert_eq!(test.after.unwrap().next, Some(next));
+            assert_eq!((steps[branch+1].frame.pc, steps[branch+1].ticks), (next, t+start+8));
+        }
+        // Inspect private callee slots by applying enter_function to the observed stack.
+        let call = &steps[i+20];
+        assert_eq!((call.id, call.frame_start, call.frame.pc, call.stack_len), (render, 116, 19, 2));
+        assert_eq!((call.ticks, steps[i+21].ticks), (t+31, t+33));
+        let mut slots = [Word::default(); 64];
+        let mut fuel = 2;
+        let entry = enter_function(&fs, render, machine, call.frame, &mut args, &mut slots, &mut fuel);
+        assert_eq!(entry, Some(Ok(child)));
+        assert_eq!((steps[i+21].frame, steps[i+21].frame_start), (child, i+21));
+        assert_eq!(slots[..2], [literal(41), literal(1)]);
+        assert!(args.is_empty() && fuel == 0);
+    }
+
+    #[test]
+    fn ordinary_machine_resumes_render_only_after_its_helpers_return() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let machine = front_id(&fs, "fn machine ");
+        let arithmetic = front_id(&fs, "fn arithmetic ");
+        let (rows, returned, resume) = ordinary_parse_return();
+        let (at, call) = (returned+32, resume+21); // render PC19
+        let (prior, args) = ordinary_pause(&fs, at, call, render, 19);
+        assert_eq!(args, [literal(41), literal(1)]);
+        assert_eq!(prior.heap.buffers()[42], rows);
+        let done = at + MACHINE_TICKS;
+        let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+        // Release this trace before the later PC31 observation.
+        let (vm, stack, err) = ordinary_render(traced_interpreter(&fs, done), COMPILER, PAIR_SOURCE);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let child = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        let outer = first_shallower(steps, call+1).unwrap();
+        let caller = &steps[call];
+        assert_eq!((caller.id, caller.frame.pc, caller.stack_len, caller.ticks), (render, 19, 2, at));
+        assert_eq!(checked_selector_frame(&fs, steps, call+1, machine, child, at+2), Ok((outer, done)));
+        let first = (call+1..outer).find(|&i| {
+            let s = &steps[i];
+            fs[s.id].code[s.frame.pc].kind == Kind::Finish
+        }).unwrap();
+        // Both calls return zero. At the first Finish the runtime is still empty.
+        assert_eq!(steps[first].id, front_id(&fs, "fn binding "));
+        assert_eq!((steps[first+1].id, steps[first+1].frame.depth), (arithmetic, 4));
+        let (short, early) = ordinary_pause(&fs, steps[first].ticks, first+1, arithmetic, 7);
+        assert_eq!(early, [literal(0)]);
+        assert!(short.heap.buffers()[41].is_empty());
+        assert_eq!(short.heap.buffers()[42], rows);
+        let partial = &short.stats.selector.as_ref().unwrap().steps;
+        assert!(partial[call].after.is_none());
+        assert_eq!(first_shallower(partial, call+1), None);
+        let end = caller.after.unwrap();
+        assert_eq!((end.end, end.next, end.ticks), (outer, Some(20), done));
+        let last = &steps[outer-1];
+        assert_eq!((last.id, last.frame_start, last.ticks), (machine, call+1, done));
+        assert_eq!(fs[machine].code[last.frame.pc].kind, Kind::Finish);
+        let back = &steps[outer];
+        assert_eq!((back.id, back.frame_start, back.frame), (render, 116, ReplayFrame { pc: 20, ..caller.frame }));
+        assert_eq!((back.ticks, back.stack_len, steps.len()), (done, 1, outer+1));
+        assert!(back.after.is_none());
+        assert_eq!(stack, early);
+        for (id, old) in prior.heap.buffers().iter().enumerate() {
+            if id != 41 { assert_eq!(&vm.heap.buffers()[id], old); }
+        }
+        let check = |vm: &Interpreter<'_>, err: &str, ticks: usize, id: usize, pc: usize| {
+            assert_eq!(err, format!("fn {id}, source byte {}: tick limit exceeded", fs[id].code[pc].pos));
+            assert_eq!((vm.stats.ticks, vm.fuel), (ticks, 0));
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+            assert_eq!(vm.bytes(41).unwrap(), prefix.as_bytes());
+            assert_eq!(vm.heap.buffers()[42], rows);
+            eprintln!("ticks={ticks}, step={}, PC={pc}, runtime={} bytes, {err}",
+                vm.stats.instructions-1, prefix.len());
+        };
+        check(&vm, &err, done, render, 20);
+        let text = vm.heap.buffers().len();
+        drop(vm);
+        // The bytes are complete before machine pushes zero. Drop consumes two ticks.
+        for (ticks, id, pc, index, height) in [
+            (done-1, machine, 43, outer-2, 0), (done+1, render, 20, outer, 1),
+            (done+2, render, 21, outer+1, 0),
+        ] {
+            let (vm, stack, err) = ordinary_render(interpreter(&fs, ticks), COMPILER, PAIR_SOURCE);
+            check(&vm, &err, ticks, id, pc);
+            assert_eq!(vm.stats.instructions as usize, index+1);
+            assert_eq!(stack, early[..height]);
+        }
+        ordinary_render_copies_the_entry_only_after_the_newline(&fs, done, outer, text, &rows, &prefix);
+    }
+
+    // nl returns to output_line before output_line returns to render or rust_row.
+    fn check_output_line_trace(
+        fs: &[Function], steps: &[SelectorStep], call: usize, line_depth: usize, resume_pc: usize,
+    ) {
+        let line = front_id(fs, "fn output_line ");
+        let nl = front_id(fs, "fn nl ");
+        let ticks = steps[call].ticks;
+        for (start, end, id, depth, enter, leave, pc) in [
+            (6, 11, nl, line_depth+1, 9, 15, 5), (1, 14, line, line_depth, 2, 18, resume_pc),
+        ] {
+            let frame = ReplayFrame { pc: 0, depth, base: 0 };
+            assert_eq!(checked_selector_frame(fs, steps, call+start, id, frame, ticks+enter),
+                Ok((call+end, ticks+leave)));
+            let after = steps[call+start-1].after.unwrap();
+            assert_eq!((after.end, after.next, after.ticks), (call+end, Some(pc), ticks+leave));
+        }
+    }
+
+    // Reuse the measured PC20 boundary after its trace has been released.
+    fn ordinary_render_copies_the_entry_only_after_the_newline(
+        fs: &[Function], done: usize, outer: usize, text: usize, rows: &[u64], prefix: &str,
+    ) {
+        let render = front_id(fs, "fn render ");
+        let line = front_id(fs, "fn output_line ");
+        let rust = text+1;
+        let intro = format!("{prefix}fn main(){{\n");
+        let (vm, stack) = ordinary_pause(fs, done+32, outer+24, render, 31);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let finish = &steps[outer-1];
+        assert_eq!((finish.id, fs[finish.id].code[finish.frame.pc].kind, finish.ticks),
+            (front_id(fs, "fn machine "), Kind::Finish, done));
+        let resumed = steps[finish.frame_start-1].after.unwrap();
+        assert_eq!((resumed.end, resumed.next, resumed.ticks), (outer, Some(20), done));
+        for (offset, pc, ticks, height) in [
+            (0,20,0,1), (1,21,2,0), (2,22,3,1), (3,23,4,2), (17,24,22,1),
+            (18,25,24,0), (19,26,24,0), (20,27,26,1), (21,28,27,0),
+            (22,29,28,1), (23,30,29,2), (24,31,32,0),
+        ] {
+            let s = &steps[outer+offset];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
+                (render, 116, pc, done+ticks, height));
+        }
+        check_output_line_trace(fs, steps, outer+3, 3, 24);
+        assert_eq!(vm.heap.buffers().len(), rust+1);
+        assert_eq!(vm.heap.buffers()[42], rows);
+        assert_eq!(vm.bytes(text as u64).unwrap(), b"fn main(){");
+        assert_eq!(vm.bytes(41).unwrap(), intro.as_bytes());
+        assert_eq!(vm.bytes(rust as u64).unwrap(), intro.as_bytes());
+        assert!(stack.is_empty());
+        eprintln!("runtime=41, text={text}, rust={rust}, copied={} bytes, rows={}", intro.len(), rows.len()/11);
+        drop(vm);
+
+        // Interrupt the same ordinary input before the LF, after both returns,
+        // before allocation and one tick before the final cat completes.
+        for (cost, index, id, pc, expected) in [
+            (11, 7, line, 3, &[][..]), (19, 14, line, 5, &[literal(0)]),
+            (22, 17, render, 24, &[literal(0)]), (24, 19, render, 26, &[]),
+            (31, 23, render, 30, &[literal(rust as u64)]),
+        ] {
+            let (vm, stack, err) = ordinary_render(interpreter(fs, done+cost), COMPILER, PAIR_SOURCE);
+            assert_eq!(err, format!("fn {id}, source byte {}: tick limit exceeded", fs[id].code[pc].pos));
+            assert_eq!((vm.stats.ticks, vm.fuel, vm.stats.instructions as usize),
+                (done+cost, 0, outer+index+1));
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+            assert_eq!(stack, expected);
+            assert_eq!(vm.heap.buffers()[42], rows);
+            assert_eq!(vm.heap.buffers().len(), rust+usize::from(cost > 24));
+            if cost > 24 { assert!(vm.heap.buffers()[rust].is_empty()); }
+            let runtime = vm.bytes(41).unwrap();
+            let len = intro.len()-usize::from(cost == 11);
+            assert_eq!(runtime, &intro.as_bytes()[..len]);
+            eprintln!("ticks={}, step={}, PC={pc}, runtime={len}, stack={stack:?}, {err}", done+cost, outer+index);
+        }
+        ordinary_render_exits_only_after_break(fs, done+32, outer+24, rust, rows, &intro);
+    }
+
+    fn check_rust_row_visits(
+        vm: &Interpreter<'_>, entry: usize, resume: usize, row: usize, args: &[Word],
+    ) {
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let mut visits = vm.stats.rust_row_visits.iter().filter(|v| (entry..resume).contains(&v.step));
+        let fields = &vm.heap.buffers()[args[3].value as usize][args[4].value as usize..];
+        let mask = literal(fields[1]);
+        assert_eq!(mask.value, row as u64); // Only the second row references v0.
+        let mut take = |pc, elapsed, k, text: &str| {
+            let v = visits.next().unwrap();
+            let s = &steps[v.step];
+            assert_eq!((s.frame_start, s.frame.pc, s.ticks), (entry, pc, steps[entry].ticks+elapsed));
+            assert_eq!(&v.slots[..5], args);
+            assert_eq!(v.slots[5], if pc < 6 { literal(0) } else { mask });
+            assert_eq!((v.slots[6].value, v.slots[6].origin.is_some()), (k, k != 0));
+            assert_eq!(v.body, text.as_bytes());
+            v
+        };
+        let mut lines = PAIR_BODY.split_inclusive('\n');
+        let mut text = lines.by_ref().take(row).collect::<String>();
+        assert!(take(0, 0, 0, &text).stack.is_empty());
+        let lookup = &take(4, 7, 0, &text).stack;
+        assert_eq!(lookup[0], args[3]);
+        assert_eq!((lookup[1].value, lookup[1].origin.is_some()), (args[4].value+1, true));
+        assert_eq!(take(5, 11, 0, &text).stack, [mask]);
+        assert!(take(6, 12, 0, &text).stack.is_empty());
+
+        // Split off the three expected arguments from the fixed Rust output.
+        let line = lines.next().unwrap().strip_suffix(");\n").unwrap();
+        let parts = line.rsplitn(4, ',').collect::<Vec<_>>();
+        text.push_str(parts[3]);
+        let argument = front_id(vm.functions, "fn argument ");
+        let mut head = take(32, 57, 0, &text);
+        for k in 0..3 {
+            let start = 57+68*k;
+            assert!(head.stack.is_empty());
+            text.push(',');
+            let call = take(52, start+32, k as u64, &text);
+            let raw = fields[2+k];
+            assert_eq!(call.stack, [args[0], mask, head.slots[6], literal(raw)]);
+            text.push_str(parts[2-k]);
+            let back = take(53, start+59, k as u64, &text);
+            assert_eq!(back.stack, [literal(0)]);
+            let next = take(32, start+68, k as u64+1, &text);
+            assert_eq!(head.step, entry+32+40*k);
+            assert_eq!((call.step, back.step, next.step), (head.step+18, call.step+16, head.step+40));
+            let ticks = steps[head.step].ticks;
+            for (offset, pc, elapsed) in [(4,36,7), (5,39,8), (17,51,28), (39,58,68)] {
+                let s = &steps[head.step+offset];
+                assert_eq!((s.frame_start, s.frame.pc, s.ticks), (entry, pc, ticks+elapsed));
+            }
+            // Both arms have the same length and cost. The raw word alone cannot select one.
+            let (arm, spelling) = if mask.value & (1 << k) != 0 {
+                (6, format!("v{raw}"))
+            } else {
+                (13, format!("{raw}u64"))
+            };
+            for (offset, pc, elapsed) in [
+                (1,0,4), (6,5,15), (7,arm,16), (13,arm+6,26), (14,20,26), (15,21,27),
+            ] {
+                let s = &steps[call.step+offset];
+                assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks),
+                    (argument, call.step+1, pc, ticks+32+elapsed));
+            }
+            let end = steps[call.step].after.unwrap();
+            assert_eq!((end.next, end.end, end.ticks), (Some(53), back.step, ticks+32+27));
+            assert_eq!(back.body.strip_prefix(call.body.as_slice()), Some(spelling.as_bytes()));
+            eprintln!("row={row} slot={k} raw={raw} arm={arm} emitted={spelling} head={} call={} back={} next={}",
+                head.step, call.step, back.step, next.step);
+            head = next;
+        }
+        assert!(head.stack.is_empty());
+        let tail = take(59, 269, 3, &text);
+        let exit = &steps[head.step+5];
+        assert_eq!((exit.frame.pc, tail.step, exit.ticks), (37, head.step+6, steps[head.step].ticks+8));
+        assert_eq!(exit.after.unwrap().next, Some(59));
+        assert!(tail.stack.is_empty());
+        let line_call = take(61, 271, 3, &text);
+        assert_eq!(line_call.stack[0], args[0]);
+        assert_eq!(vm.bytes(line_call.stack[1].value).unwrap(), b");");
+        check_output_line_trace(vm.functions, steps, line_call.step, 4, 62);
+        text.push_str(");\n");
+        let back = take(62, 289, 3, &text);
+        let finish = take(64, 292, 3, &text);
+        assert_eq!(back.stack, [literal(0)]);
+        assert_eq!(finish.stack, [literal(0)]);
+        assert_eq!((line_call.step+14, finish.step+1), (back.step, resume));
+        assert!(visits.next().is_none());
+        eprintln!("row={row} entry={entry} mask={mask:?} tail={} line={} back={} finish={} resume={resume} body={text:?}",
+            tail.step, line_call.step, back.step, finish.step);
+    }
+
+    fn check_ordinary_row_call(
+        vm: &Interpreter<'_>, head: usize, next: usize, row: usize, op: u64, rust: usize, cursor: Word,
+    ) {
+        let fs = vm.functions;
+        let render = front_id(fs, "fn render ");
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let start = steps[head].ticks+11;
+        let call = head+23;
+        let resume = next-6;
+        let returned = start+29+297;
+        for (j, cost) in [0,1,2,6,7,8,9,10,14,15,19,23,24,25,26,27,28,29].into_iter().enumerate() {
+            let s = &steps[head+6+j];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks), (render, 116, 39+j, start+cost));
+        }
+        for (j, cost) in [0,2,3,4,8,9].into_iter().enumerate() {
+            let s = &steps[resume+j];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks), (render, 116, 57+j, returned+cost));
+        }
+        // Both lookups are in the caller. The first yields a one-based opcode,
+        // the second uses its zero-based index in the name table.
+        let stack = |pc: usize| {
+            let i = if pc <= 56 { head+6+(pc-39) } else { resume+(pc-57) };
+            steps[i].cut.as_ref().unwrap().stack.as_slice()
+        };
+        assert_eq!(stack(41), [cursor, literal(11)]);
+        let index = stack(42)[0];
+        assert_eq!((index.value, index.origin.is_some()), (row as u64, true));
+        assert_eq!(stack(46), [literal(7), literal(42), cursor]);
+        assert_eq!(stack(47), [literal(7), literal(op)]);
+        assert_eq!(stack(48), [literal(7), literal(op), literal(1)]);
+        let offset = stack(49)[1];
+        assert_eq!(stack(49)[0], literal(7));
+        assert_eq!((offset.value, offset.origin.is_some()), (op-1, true));
+        let name = literal(7 + op);
+        assert_eq!(vm.heap.buffers()[7][offset.value as usize], name.value);
+        assert_eq!(vm.bytes(name.value).unwrap(), ["plus", "times"][row].as_bytes());
+        assert_eq!(stack(50), [name]);
+        assert_eq!(stack(56), [literal(rust as u64), index, name, literal(42), cursor]);
+        let child = front_id(fs, "fn rust_row ");
+        let frame = ReplayFrame { pc: 0, depth: 3, base: 0 };
+        assert_eq!(checked_selector_frame(fs, steps, call+1, child, frame, start+29+5),
+            Ok((resume, returned)));
+        check_rust_row_visits(vm, call+1, resume, row, stack(56));
+        let end = steps[call].after.unwrap();
+        assert_eq!((end.next, end.end, end.ticks), (Some(57), resume, returned));
+        assert_eq!(stack(57), [literal(0)]);
+        assert!(stack(58).is_empty());
+        assert_eq!(stack(60), [cursor, literal(11)]);
+        let advanced = stack(61)[0];
+        assert_eq!((advanced.value, advanced.origin.is_some()), (cursor.value+11, true));
+        assert_eq!(steps[next+3].cut.as_ref().unwrap().stack[0], advanced);
+        let back = steps[next-1].after.unwrap();
+        assert_eq!((back.next, back.end, back.ticks), (Some(31), next, returned+9));
+        eprintln!("row={row} op={op} offset={offset:?} call={call} args={:?} resume={resume} next={next} advanced={advanced:?}",
+            stack(56));
+    }
+
+    // 24 visits through the call, rust_row (three 40-step operands), six to resume the loop.
+    const ROW_STEPS: usize = 24 + (32 + 3*40 + 6 + 19) + 6; // 207
+    const ROW_TICKS: usize = 346;
+
+    fn ordinary_render_exits_only_after_break(
+        fs: &[Function], start: usize, head: usize, rust: usize, rows: &[u64], intro: &str,
+    ) {
+        let render = front_id(fs, "fn render ");
+        assert_eq!(rows.len(), 22);
+        let count = rows.len()/11;
+        let done = start + ROW_TICKS*count + 11;
+        // Follow the same nested render in ordinary main through both rows and the exit test.
+        let mut input = interpreter(fs, done);
+        input.stats.watch_rust_row = Some((front_id(fs, "fn rust_row "), intro.len()));
+        input.stats.selector = Some(SelectorTrace {
+            parent: render, parent_frame_start: 116,
+            cuts: vec![34, 35, 36, 41, 42, 46, 47, 48, 49, 50, 56, 57, 58, 60, 61],
+            steps: Vec::new(),
+        });
+        let (vm, stack, err) = ordinary_render(input, COMPILER, PAIR_SOURCE);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(fs[render].code[35].kind, Kind::Op(10));
+        assert_eq!(fs[render].code[56].kind, Kind::Call(front_id(fs, "fn rust_row ")));
+        let mut heads = steps.iter().enumerate().filter_map(|(i, s)| {
+            (s.id == render && s.frame_start == 116 && s.frame.pc == 31).then_some(i)
+        });
+        for row in 0..=count {
+            let i = head+ROW_STEPS*row;
+            assert_eq!(heads.next(), Some(i));
+            if row > 0 {
+                let back = &steps[i-1];
+                assert_eq!((back.id, back.frame_start, fs[render].code[back.frame.pc].kind),
+                    (render, 116, Kind::End(Some(31))));
+            }
+            let t = start + ROW_TICKS*row;
+            let branch = if row == count { 37 } else { 39 };
+            for (offset, pc, cost, height) in [
+                (0,31,0,0), (1,32,1,0), (2,33,2,1), (3,34,3,2),
+                (4,35,6,2), (5,36,10,1), (6,branch,11,0),
+            ] {
+                let s = &steps[i+offset];
+                assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
+                    (render, 116, pc, t+cost, height));
+            }
+            let cut = |offset: usize| steps[i+offset].cut.as_ref().unwrap().stack.as_slice();
+            let cursor = cut(3)[0];
+            let result = cut(5)[0];
+            eprintln!("step={i} ticks={t} len={:?} eq={:?} result={result:?} next={branch}", cut(3), cut(4));
+            assert_eq!((cursor.value, cursor.origin.is_some()), (11*row as u64, row != 0));
+            assert_eq!(cut(3), [cursor, literal(42)]);
+            assert_eq!(cut(4), [cursor, literal(rows.len() as u64)]);
+            assert_eq!((result.value, result.origin.is_some()), (u64::from(row == count), true));
+            let after = steps[i+5].after.unwrap();
+            assert_eq!((after.next, after.end, after.ticks), (Some(branch), i+6, t+11));
+            if row < count {
+                check_ordinary_row_call(&vm, i, i+ROW_STEPS, row, rows[11*row], rust, cursor);
+            } else {
+                // Break has a distinct step even though it costs zero ticks.
+                assert_eq!(fs[render].code[37].kind, Kind::Break(63));
+                let exit = steps[i+6].after.unwrap();
+                assert_eq!((exit.next, exit.end, exit.ticks), (Some(63), i+7, done));
+                let tail = &steps[i+7];
+                assert_eq!((tail.id, tail.frame_start, tail.frame.pc, tail.ticks), (render, 116, 63, done));
+                assert!(tail.after.is_none() && steps.len() == i+8);
+            }
+        }
+        assert!(heads.next().is_none());
+        assert_eq!(err, format!("fn {render}, source byte {}: tick limit exceeded", fs[render].code[63].pos));
+        assert_eq!((vm.stats.ticks, vm.fuel), (done, 0));
+        assert!(stack.is_empty() && vm.files.rust.is_none() && vm.files.nodes.is_none());
+        assert_eq!(vm.heap.buffers()[42], rows);
+        assert_eq!(vm.bytes(41).unwrap(), intro.as_bytes());
+        assert_eq!(vm.bytes(rust as u64).unwrap(), format!("{intro}{PAIR_BODY}").as_bytes());
+        eprintln!("steps={} ticks={done} break=37 exit=63 {err}", steps.len());
+    }
+
+    #[test]
+    fn ordinary_launch_detects_equal_length_swapped_names() {
+        use omega64lang_core::business_input::NAMES;
+        let changed = COMPILER.replacen("t `meet` push t `plus` push", "t `plus` push t `meet` push", 1);
+        let mut swapped = NAMES;
+        swapped.swap(20, 21);
+        for (code, expected) in [(changed.as_str(), swapped), (COMPILER, NAMES)] {
+            let fs = source::parse(code.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            let (vm, stack, err) = ordinary_render(interpreter(&fs, 189), code, PAIR_SOURCE);
+            let main = fs.len()-1;
+            assert_eq!(err, format!("fn {main}, source byte {}: tick limit exceeded while entering function",
+                fs[main].code[22].pos));
+            assert_eq!((vm.stats.ticks, vm.fuel), (189, 0));
+            assert_eq!(stack, [literal(1), literal(6), literal(7), literal(41)]);
+            check_name_table(&vm, stack[2].value, &expected);
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+            // Follow the first lookup. The original index still sends plus
+            // to slot 21, which now holds meet in the swapped program.
+            let (vm, _, err) = ordinary_render(interpreter(&fs, TICK_LIMIT), code, PAIR_SOURCE);
+            let rows = &vm.heap.buffers()[vm.stats.parse_args[0].table as usize];
+            let verdict = crate::check_compiler_entry(code.as_bytes());
+            eprintln!("handles 28/29: {:?}, entry={verdict:?}, rows={}, {err}", &expected[20..22], rows.len());
+            if code == COMPILER {
+                verdict.unwrap();
+                assert!(bound_parse(PAIR_SOURCE, rows));
+                let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+                assert_eq!(vm.files.rust.as_deref().unwrap(), format!("{prefix}fn main(){{\n{PAIR_BODY}}}\n").as_bytes());
+                assert!(err.ends_with("unexpected self output name")); // later MM0 save
+            } else {
+                assert_eq!(verdict.unwrap_err(), "compiler source: invalid main or ordered render arguments");
+                assert!(err.ends_with("fail: unknown operation on line 1"));
+                assert!(rows.is_empty() && vm.files.rust.is_none() && vm.files.nodes.is_none());
+            }
+        }
+    }
+
     #[test]
     fn ordinary_main_passes_render_arguments() {
         use omega64lang_core::front_guard::check_main_render;
         let src = b"mod 11 8 0";
         let other = b"mod 15 8 0";
-        let run = |code:&str, mode| {
+        let run = |code:&str, mode, second:&[u8], source| {
             let fs = source::parse(code.as_bytes()).unwrap();
             let main = fs.len()-1;
             let id = |s:&str| fs.iter().position(|f| code[f.pos..].starts_with(s)).unwrap();
@@ -7460,29 +8698,37 @@ mod call_regressions {
             vm.allocate(src).unwrap();
             // A second valid source in place of genesis exposes wrong
             // routing while stopping render immediately after parse.
-            vm.allocate(other).unwrap();
+            vm.allocate(second).unwrap();
             for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
             let err = vm.function(main,&mut [Word::default();64],ROOT_FRAME,&mut Vec::new()).unwrap_err();
             let table = vm.stats.parse_args.first().map(|a| a.table);
             let cells = table.map(|t| vm.heap.buffers()[t as usize].clone()).unwrap_or_default();
             if accepted {
-                assert_eq!(vm.stats.parse_start, Some((197, literal(1), literal(7))));
-                for (i,name) in omega64lang_core::business_input::NAMES.iter().enumerate() {
-                    let handle = vm.heap.buffers()[7][i];
-                    assert_eq!(handle as usize,8+i);
-                    assert_eq!(vm.bytes(handle).unwrap(),name.as_bytes());
-                }
+                assert_eq!(table, Some(42));
+                eprintln!("parse={:?}, table={table:?}, cells={cells:?}, {err}", vm.stats.parse_start);
+                assert_eq!(vm.stats.parse_start, Some((197, literal(source), literal(7))));
+                check_name_table(&vm, 7, &omega64lang_core::business_input::NAMES);
             }
             (accepted,err,table,cells,vm.bytes(6).unwrap())
         };
-        let plain = run(COMPILER,0);
-        assert_eq!(plain,run(COMPILER,1));
+        // Equal bytes hide a wrong handle even in the parsed row table.
+        // Keep byte positions unchanged so the later length error also agrees.
+        let changed = COMPILER.replacen("src names parse", "2   names parse", 1);
+        let plain = run(COMPILER,0,other,1);
+        assert_eq!(plain,run(COMPILER,1,other,1));
+        for (code, source) in [(changed.as_str(), 2), (COMPILER, 1)] {
+            assert_eq!(run(code,0,src,source), plain);
+            let verdict = crate::check_compiler_entry(code.as_bytes());
+            eprintln!("equal bytes, entry={verdict:?}");
+            if code == COMPILER { verdict.unwrap(); }
+            else { assert_eq!(verdict.unwrap_err(), "compiler source: invalid parse or column proof arguments"); }
+        }
         let (ok,err,table,cells,prefix) = plain;
         assert!(ok && err.ends_with("column proofs require the MM0 column genesis"));
         assert_eq!(prefix,b"program");
         assert!(bound_parse(src,&cells));
         let change = |from:&str,to:&str| {
-            let (ok,error,rows,data,first) = run(&COMPILER.replacen(from,to,1),0);
+            let (ok,error,rows,data,first) = run(&COMPILER.replacen(from,to,1),0,other,1);
             assert!(!ok,"accepted {to}");
             (error,rows,data,first)
         };
@@ -7691,13 +8937,286 @@ mod call_regressions {
     }
 
     #[test]
+    fn render_entry_checks_the_genesis_length_branch_and_parse_return() {
+        let guard = "2 len 25993 eq not if `column proofs require the MM0 column genesis` fail end";
+        assert_eq!(COMPILER.matches(guard).count(), 1);
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+        let invalid = "compiler source: invalid render runtime initialization";
+        let mut mismatches = Vec::new();
+        for (from, to) in [
+            ("2 len", "1 len"),
+            ("2 len", "2 not"),
+            ("25993", "25992"),
+            ("eq not", "lt not"),
+            ("not if", "len if"),
+            ("MM0", "MM1"),
+            ("fail", "drop"),
+        ] {
+            assert_eq!(guard.matches(from).count(), 1);
+            let code = COMPILER.replacen(guard, &guard.replacen(from, to, 1), 1);
+            let fs = source::parse(code.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            let verdict = crate::check_compiler_entry(code.as_bytes());
+            eprintln!("{from} -> {to}: {verdict:?}");
+            if verdict.as_ref().err().map(String::as_str) != Some(invalid) {
+                mismatches.push((from, to, verdict));
+            }
+        }
+        // Earlier row binding errors retain priority even with a bad length.
+        for (from, to) in [
+            ("`empty program` fail end rows", "`empty program` fail end src"),
+            ("src names parse >rows", "src names parse >at"),
+        ] {
+            assert_eq!(COMPILER.matches(from).count(), 1);
+            let code = COMPILER.replacen(from, to, 1).replacen("2 len 25993", "2 len 25992", 1);
+            let fs = source::parse(code.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            assert_eq!(crate::check_compiler_entry(code.as_bytes()).unwrap_err(),
+                "compiler source: invalid parse or column proof arguments", "{to}");
+        }
+        assert!(mismatches.is_empty(), "unexpected genesis verdicts {mismatches:?}");
+    }
+
+    const PAIR_SOURCE: &[u8] = b"plus 1 0 0\ntimes $0 2 0\n";
+    const PAIR_GOALS: &[u8] = b"plus 1 0 0 1\ntimes 1 2 0 2\n";
+
+    #[test]
+    fn render_vm_keeps_the_parsed_table_and_checks_only_genesis_length() {
+        let src = PAIR_SOURCE;
+        let (_, parse, _, _) = observe_parse(COMPILER, src);
+        let body = parse.ticks - parse.parse_start.unwrap().0;
+        let returned = 2 + 2 + body; // src, names, two transfers and the separately measured parse body
+        let ready = returned + 1 + 1 + 3 + 1 + 4 + 7 + 1; // store, handle, len, constant, eq, not, If
+        let saved = [Word { value: 7, origin: Some((1, 0)) }, literal(99)];
+        let pause = |guard: &str, genesis: &[u8], ticks, pc: usize| {
+            let code = COMPILER.replacen("2 len 25993", guard, 1);
+            let fs = source::parse(code.as_bytes()).unwrap();
+            let id = |name: &str| fs.iter().position(|f| code[f.pos..].starts_with(name)).unwrap();
+            let render = id("fn render ");
+            let mut vm = interpreter(&fs, TICK_LIMIT);
+            vm.bytes = code.as_bytes();
+            let source = vm.allocate(src).unwrap();
+            // Ordinary and ordered launch preload handle 2. The selectors
+            // host's deferred file read is outside this replay.
+            assert_eq!(vm.allocate(genesis).unwrap(), literal(2));
+            for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
+            let prefix = vm.allocate(b"program").unwrap();
+            let mut stack = saved.to_vec();
+            vm.call(fs.len()-1, id("fn op_names "), ROOT_FRAME, &mut stack, |e| e).unwrap();
+            let names = stack.pop().unwrap();
+            let runtime = vm.allocate(&[]).unwrap();
+            let prior = vm.heap.buffers().to_vec();
+            let rows = literal(prior.len() as u64);
+            vm.stats.watch_parse = Some(id("fn parse "));
+            vm.stats.parse_table = Some(rows.value);
+            vm.stats.fields = Some((0, prior.len()));
+            let mut slots = [Word::default(); 64];
+            slots[..4].copy_from_slice(&[source, prefix, names, runtime]);
+            let mut expected = slots;
+            let start = vm.stats.ticks;
+            vm.fuel = ticks;
+            let frame = ReplayFrame { pc: 0, base: saved.len(), depth: 2 };
+            let err = vm.function(render, &mut slots, frame, &mut stack).unwrap_err();
+            let fail = ready + 1; // the diagnostic text is now on the stack
+            let reported = pc == 11 && ticks >= fail + 2;
+            let why = if reported { "fail: column proofs require the MM0 column genesis" }
+                      else { "tick limit exceeded" };
+            assert_eq!(err, format!("fn {render}, source byte {}: {why}", fs[render].code[pc].pos));
+            let spent = if reported { fail + 2 } else { ticks };
+            assert_eq!((vm.stats.ticks-start, vm.fuel), (spent, ticks-spent));
+            assert_eq!(vm.stats.parse_start, Some((start+4, source, names)));
+            assert_eq!(vm.heap.buffers()[..prior.len()], prior);
+            let cells = &vm.heap.buffers()[rows.value as usize];
+            assert_eq!(cells, &[
+                22, 0, 1, 0, 0, 1, 0, 0, 1, 0, 1,
+                23, 1, 0, 2, 0, 1, 2, 0, 2, 0, 2,
+            ]);
+            assert!(omega64lang_core::front_guard::check_parse_edits(&vm.stats.parse_edits, cells));
+            if pc != 3 { expected[4] = rows; }
+            assert_eq!(slots, expected);
+            assert_eq!(&stack[..saved.len()], &saved);
+            let active = &stack[saved.len()..];
+            match pc {
+                3 => assert_eq!(active, [rows]),
+                9 => {
+                    assert_eq!(active.len(), 1);
+                    assert_eq!((active[0].value, active[0].origin.is_some()), (0, true));
+                }
+                11 => {
+                    let message = literal((vm.heap.buffers().len()-1) as u64);
+                    assert_eq!(vm.bytes(message.value).unwrap(), b"column proofs require the MM0 column genesis");
+                    if reported { assert!(active.is_empty()); }
+                    else { assert_eq!(active, [message]); }
+                }
+                4 | 13 => assert!(active.is_empty()),
+                _ => unreachable!(),
+            }
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+            eprintln!("{guard}, length={}, first={}, parse={body}, PC={pc}, ticks={spent}, left={}, rows={}, {err}",
+                genesis.len(), genesis[0], vm.fuel, rows.value);
+            vm.heap
+        };
+        let guard = "2 len 25993";
+        let mut genesis = vec![b' '; 25993];
+        pause(guard, &genesis, returned, 3);
+        pause(guard, &genesis, ready-1, 9);
+        pause(guard, &genesis, ready, 13);
+        pause("1 len 25993", &genesis, ready+4, 11);
+        pause("2 len 25992", &genesis, ready+4, 11);
+        // The guard adds only the message to the post-parse heap. At fail,
+        // the first tick pays for dispatch and the second pops the text.
+        let parsed = pause(guard, &genesis[..25992], returned+1, 4);
+        let n = parsed.buffers().len();
+        for left in 0..=3 {
+            let stopped = pause(guard, &genesis[..25992], ready+1+left, 11);
+            assert_eq!(stopped.buffers().len(), n+1);
+            assert_eq!(&stopped.buffers()[..n], parsed.buffers());
+        }
+        pause("2 len 25992", &genesis[..25992], ready, 13);
+        genesis.push(b' ');
+        pause(guard, &genesis, ready+4, 11);
+        genesis[0] ^= 1;
+        pause(guard, &genesis[..25993], ready, 13);
+    }
+
+    #[test]
+    fn render_runtime_entry_checks_the_branch_machine_and_opening_line() {
+        let init = "runtime len not if runtime 1 machine drop runtime `fn main(){` output_line drop end";
+        assert_eq!(COMPILER.matches(init).count(), 1);
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
+        let mut mismatches = Vec::new();
+        for (from, to) in [
+            ("runtime len", "prefix len"),
+            ("len not", "len len"),
+            ("runtime 1", "prefix 1"),
+            ("runtime 1", "runtime 0"),
+            ("machine drop", "append_word drop"),
+            ("machine drop", "machine >at"),
+            ("runtime `fn", "prefix `fn"),
+            ("fn main", "fn Main"),
+            ("output_line drop", "append_word drop"),
+            ("output_line drop", "output_line >at"),
+        ] {
+            assert_eq!(init.matches(from).count(), 1);
+            let code = COMPILER.replacen(init, &init.replacen(from, to, 1), 1);
+            let fs = source::parse(code.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            let verdict = crate::check_compiler_entry(code.as_bytes());
+            eprintln!("{from} -> {to}: {verdict:?}");
+            let expected = match to {
+                "prefix 1" | "prefix `fn" => "compiler source: invalid parse or column proof arguments",
+                _ => "compiler source: invalid render runtime initialization",
+            };
+            if verdict.as_ref().err().map(String::as_str) != Some(expected) {
+                mismatches.push((from, to, verdict));
+            }
+        }
+        assert!(mismatches.is_empty(), "unexpected runtime verdicts {mismatches:?}");
+    }
+
+    fn render_inputs<'a>(fs: &'a [Function], render: usize, src: &[u8], intro: &[u8])
+        -> (Interpreter<'a>, [Word; 64])
+    {
+        use omega64lang_core::business_input::NAMES;
+        let mut vm = interpreter(fs, TICK_LIMIT);
+        vm.bytes = COMPILER.as_bytes();
+        let source = vm.allocate(src).unwrap();
+        let prefix = vm.allocate(b"program").unwrap();
+        let mut args = vec![source];
+        vm.call(fs.len()-1, front_id(fs, "fn op_names "), ROOT_FRAME, &mut args, |e| e).unwrap();
+        let names = args[1];
+        // Both production modes allocate runtime immediately after the names.
+        let runtime = vm.allocate(intro).unwrap();
+        assert_eq!(runtime.value, names.value+34);
+        vm.call(render, front_id(fs, "fn parse "), ROOT_FRAME, &mut args, |e| e).unwrap();
+        let [rows] = args.as_slice() else { panic!("parse return stack {args:?}"); };
+        let prior = vm.heap.buffers();
+        assert!(bound_parse(src, &prior[rows.value as usize]));
+        check_name_table(&vm, names.value, &NAMES);
+        let mut slots = [Word::default(); 64];
+        slots[..5].copy_from_slice(&[source, prefix, names, runtime, *rows]);
+        (vm, slots)
+    }
+
+    // Measured by actual_machine_body_replays_under_bound for this machine
+    // source, including the two argument transfers.
+    const MACHINE_TICKS: usize = 1_330_004;
+
+    #[test]
+    fn render_runtime_vm_appends_the_entry_once_and_reuses_it() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+        let intro = format!("{prefix}fn main(){{\n");
+        let saved = [Word { value: 7, origin: Some((1, 0)) }, literal(99)];
+        let guard = 1 + 3 + 7 + 1; // runtime, len, not, If
+        let line = guard + 2 + MACHINE_TICKS + 2 + 2; // arguments, machine, drop, output arguments
+        let first = line + 18 + 2; // output_line, drop, then the free End
+        let pause = |vm: &mut Interpreter<'_>, mut slots: [Word; 64], reuse: bool, ticks: usize, pc: usize| {
+            let runtime = slots[3];
+            let original = slots;
+            let prior = vm.heap.buffers().to_vec();
+            // Observe both sides of the runtime handle during the full machine
+            // call on successive boundaries. Reuse must not write any old word.
+            vm.stats.fields = Some(if reuse { (0, prior.len()) }
+                else if pc <= 23 { (0, runtime.value as usize) }
+                else { (runtime.value+1, prior.len()) });
+            let mut stack = saved.to_vec();
+            let start = vm.stats.ticks;
+            vm.fuel = ticks;
+            let frame = ReplayFrame { pc: 13, base: saved.len(), depth: 2 };
+            let err = vm.function(render, &mut slots, frame, &mut stack).unwrap_err();
+            let why = if matches!(pc, 19 | 23) { "tick limit exceeded while entering function" }
+                      else { "tick limit exceeded" };
+            assert_eq!(err, format!("fn {render}, source byte {}: {why}", fs[render].code[pc].pos));
+            assert_eq!((vm.stats.ticks-start, vm.fuel), (ticks, 0));
+            assert_eq!(slots, original);
+            assert_eq!(&stack[..saved.len()], &saved);
+            let active = &stack[saved.len()..];
+            match pc {
+                16 => {
+                    assert_eq!(active.len(), 1);
+                    assert_eq!((active[0].value, active[0].origin.is_some()), (u64::from(!reuse), true));
+                }
+                19 => assert_eq!(active, [runtime, literal(1)]),
+                23 => {
+                    assert_eq!(active.len(), 2);
+                    assert_eq!(active[0], runtime);
+                    assert_eq!(vm.bytes(active[1].value).unwrap(), b"fn main(){");
+                }
+                24 => assert_eq!(active, [literal(0)]),
+                26 => assert!(active.is_empty()),
+                _ => unreachable!(),
+            }
+            let text = vm.bytes(runtime.value).unwrap();
+            if reuse || pc < 23 {
+                assert_eq!(vm.heap.buffers(), prior);
+            } else {
+                assert_eq!(text, if pc == 23 { prefix.as_bytes() } else { intro.as_bytes() });
+                for (id, buffer) in prior.iter().enumerate() {
+                    if id != runtime.value as usize { assert_eq!(&vm.heap.buffers()[id], buffer); }
+                }
+            }
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+            eprintln!("reuse={reuse}, PC={pc}, ticks={ticks}, runtime bytes={}, active={active:?}", text.len());
+        };
+        for (ticks, pc) in [(guard-1, 16), (guard+2, 19), (line, 23), (first-1, 24), (first, 26)] {
+            let (mut vm, slots) = render_inputs(&fs, render, b"plus 1 0 0\n", b"");
+            pause(&mut vm, slots, false, ticks, pc);
+            if pc == 26 {
+                // Re-enter with the same heap and the handle filled by machine and output_line.
+                pause(&mut vm, slots, true, guard-1, 16);
+                pause(&mut vm, slots, true, guard, 26);
+            }
+        }
+    }
+
+    #[test]
     fn render_loop_vm_visits_rows_and_charges_final_check() {
         use omega64lang_core::business_input::NAMES;
         let fs = source::parse(COMPILER.as_bytes()).unwrap();
         let render = front_id(&fs, "fn render ");
         let publish = front_id(&fs, "fn publish ");
-        let parse = front_id(&fs, "fn parse ");
-        let op_names = front_id(&fs, "fn op_names ");
         let examples = [
             ("plus 1 0 0\n", 22, "let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\n"),
             ("times $0 2 0\n", 23, "let v1=m_row(\"times\",1,23,v0,2u64,0u64);\n"),
@@ -7707,6 +9226,7 @@ mod call_regressions {
         ];
         let intro = "old:\nfn main(){\n";
         let saved = [Word { value: 7, origin: Some((1, 0)) }, literal(99)];
+        let copy_ticks = 2 + 1 + 2 + 3; // buf, store, two reads, cat
         let length_ticks = 1 + 2 + 3; // Loop, two local reads, len
         let compare_ticks = length_ticks + 4; // eq
         let guard_ticks = compare_ticks + 1; // If
@@ -7718,39 +9238,19 @@ mod call_regressions {
         let publish_entry_ticks = 3; // child frame takes three arguments
         for n in [1, examples.len()] {
             let src: String = examples[..n].iter().map(|r| r.0).collect();
-            // Each sample runs all the way from the first guard with the
+            // Each sample runs from the allocation at PC26 with the
             // real name and parse tables. Limit fuel to expose a boundary.
             let pause = |id: usize, pc: usize, ticks: usize, i: usize, transferred: usize| {
-                let mut vm = interpreter(&fs, TICK_LIMIT);
-                vm.bytes = COMPILER.as_bytes();
-                let source = vm.allocate(src.as_bytes()).unwrap();
-                let prefix = vm.allocate(b"program").unwrap();
-                let runtime = vm.allocate(intro.as_bytes()).unwrap();
-                let mut args = vec![source];
-                vm.call(fs.len()-1, op_names, ROOT_FRAME, &mut args, |e| e).unwrap();
-                let names = args[1];
-                vm.call(render, parse, ROOT_FRAME, &mut args, |e| e).unwrap();
-                let [rows] = args.as_slice() else { panic!("parse return stack {args:?}"); };
-                let rows = *rows;
+                let (mut vm, mut slots) = render_inputs(&fs, render, src.as_bytes(), intro.as_bytes());
+                let [_, prefix, names, runtime, rows, ..] = slots;
                 let prior = vm.heap.buffers().to_vec();
                 assert_eq!(prior[rows.value as usize].len(), 11*n);
-                assert!(bound_parse(src.as_bytes(), &prior[rows.value as usize]));
-                assert_eq!(prior[names.value as usize].len(), NAMES.len());
-                for (j, name) in NAMES.iter().enumerate() {
-                    let handle = prior[names.value as usize][j];
-                    assert_eq!(handle, names.value+1+j as u64);
-                    assert_eq!(vm.bytes(handle).unwrap(), name.as_bytes());
-                }
-                let rust = vm.allocate(intro.as_bytes()).unwrap();
-                let mut slots = [Word::default(); 64];
-                slots[..4].copy_from_slice(&[source, prefix, names, runtime]);
-                slots[4] = rows;
-                slots[6] = rust;
-                let initial = slots;
+                let rust = literal(prior.len() as u64);
+                let mut expected_slots = slots;
                 let mut stack = saved.to_vec();
                 let start = vm.stats.ticks;
                 vm.fuel = ticks;
-                let frame = ReplayFrame { pc: 31, base: saved.len(), depth: 2 };
+                let frame = ReplayFrame { pc: 26, base: saved.len(), depth: 2 };
                 let err = vm.function(render, &mut slots, frame, &mut stack).unwrap_err();
                 let entered_publish = id == publish;
                 let why = if id == render && matches!(pc, 56 | 65 | 70) {
@@ -7759,10 +9259,34 @@ mod call_regressions {
                 assert_eq!(err, format!("fn {id}, source byte {}: {why}", fs[id].code[pc].pos),
                     "N={n}, row={i}, ticks={ticks}, fn={id}, PC={pc}");
                 assert_eq!((vm.stats.ticks-start, vm.fuel), (ticks, 0));
+                assert_eq!(vm.heap.buffers()[..prior.len()], prior);
+                assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
+                assert_eq!(&stack[..saved.len()], &saved);
+                let active = &stack[saved.len()..];
+                let visits = vm.stats.loop_visits.get(&fs[render].code[31].pos).copied().unwrap_or(0);
+                if ticks <= copy_ticks {
+                    assert_eq!(vm.heap.buffers().len(), prior.len() + usize::from(ticks > 0));
+                }
+                if ticks >= 3 { expected_slots[6] = rust; }
+                if ticks < copy_ticks {
+                    assert_eq!(visits, 0);
+                    assert_eq!(slots, expected_slots);
+                    // buf allocates before its output tick. With one tick
+                    // missing, cat has popped only the source handle.
+                    if ticks > 0 { assert!(vm.bytes(rust.value).unwrap().is_empty()); }
+                    match ticks {
+                        0 | 1 | 3 => assert!(active.is_empty()),
+                        2 | 4 | 7 => assert_eq!(active, [rust]),
+                        5 | 6 => assert_eq!(active, [rust, runtime]),
+                        _ => unreachable!(),
+                    }
+                    eprintln!("N={n}, PC={pc}, ticks={ticks}, visits={visits}, rust={:?}, active={active:?}, {err}", slots[6]);
+                    return;
+                }
                 // Loop visits are counted on arrival, including a guard
                 // whose first tick fails. At PC36 the comparison is on stack.
-                assert_eq!(vm.stats.loop_visits[&fs[render].code[31].pos], i+1);
-                assert_eq!(&slots[..9], &initial[..9]);
+                assert_eq!(visits, i+1);
+                assert_eq!(&slots[..9], &expected_slots[..9]);
                 assert_eq!((slots[9].value, slots[9].origin.is_some()), (11*i as u64, i != 0));
                 let selected = if matches!(pc, 56 | 57) { Some(i) } else { i.checked_sub(1) };
                 if let Some(j) = selected {
@@ -7771,10 +9295,8 @@ mod call_regressions {
                     assert_eq!(slots[11], literal(names.value+op));
                     assert_eq!(vm.bytes(slots[11].value).unwrap(), NAMES[op as usize-1].as_bytes());
                 } else {
-                    assert_eq!(&slots[10..12], &initial[10..12]);
+                    assert_eq!(&slots[10..12], &expected_slots[10..12]);
                 }
-                assert_eq!(&stack[..saved.len()], &saved);
-                let active = &stack[saved.len()..];
                 match (entered_publish, pc) {
                     (false, 35) => assert_eq!(active, [slots[9], literal((11*n) as u64)]),
                     (false, 36) => {
@@ -7831,10 +9353,8 @@ mod call_regressions {
                 if entered_publish || pc >= 66 { expected.push_str("}\n"); }
                 let actual = vm.bytes(rust.value).unwrap();
                 assert_eq!(actual, expected.as_bytes());
-                assert_eq!(vm.heap.buffers()[..prior.len()], prior);
-                assert!(vm.files.is_empty());
                 eprintln!("N={n}, fn={id}, PC={pc}, ticks={}, left={}, visits={}, at={}, i={}, active={active:?}, text bytes={}, {err}",
-                    vm.stats.ticks-start, vm.fuel, vm.stats.loop_visits[&fs[render].code[31].pos],
+                    vm.stats.ticks-start, vm.fuel, visits,
                     slots[9].value, slots[10].value, actual.len());
                 if pc == 70 || entered_publish {
                     eprintln!("N={n}, publish boundary: stack={stack:?}, text={:?}",
@@ -7842,20 +9362,23 @@ mod call_regressions {
                 }
             };
             let at_render = |pc, ticks, i| pause(render, pc, ticks, i, 0);
+            for (ticks, pc) in [26, 26, 27, 28, 29, 30, 30, 30].into_iter().enumerate() {
+                at_render(pc, ticks, 0);
+            }
             for i in 0..n {
-                let spent = row_ticks*i;
-                at_render(31, spent, i); // immediately after the previous back edge
+                let spent = copy_ticks+row_ticks*i;
+                at_render(31, spent, i); // immediately after copying or taking a back edge
                 at_render(35, spent+length_ticks, i); // offset and table length
                 at_render(36, spent+compare_ticks, i); // false comparison, one tick before If
                 at_render(39, spent+guard_ticks, i); // false branch enters the next row
                 at_render(56, spent+guard_ticks+args_ticks, i); // all five call arguments
                 at_render(57, spent+guard_ticks+args_ticks+call_ticks, i); // row text appended, zero returned
             }
-            let spent = row_ticks*n;
+            let spent = copy_ticks+row_ticks*n;
             at_render(31, spent, n);
             at_render(35, spent+length_ticks, n);
             at_render(36, spent+compare_ticks, n); // true comparison remains, final If lacks fuel
-            let tail = 346*n+11; // normal exit, before the closing brace
+            let tail = copy_ticks+346*n+11; // normal exit, before the closing brace
             at_render(63, tail, n);
             at_render(64, tail+1, n);
             at_render(65, tail+2, n);
@@ -7874,65 +9397,267 @@ mod call_regressions {
         }
     }
 
-    fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
-        let fs = source::parse(code.as_bytes()).unwrap();
-        let id = |name: &str| fs.iter().position(|f| code[f.pos..].starts_with(name)).unwrap();
-        let mut vm = interpreter(&fs, TICK_LIMIT);
+    fn ordinary_render<'a>(mut vm: Interpreter<'a>, code: &'a str, src: &[u8])
+        -> (Interpreter<'a>, Vec<Word>, String)
+    {
+        let fs = vm.functions;
         vm.bytes = code.as_bytes();
         vm.stats.host_mode = Some(0);
-        vm.stats.watch_parse = Some(id("fn parse "));
+        vm.stats.watch_parse = Some(fs.iter().position(|f| code[f.pos..].starts_with("fn parse ")).unwrap());
         vm.allocate(src).unwrap();
         // Render checks only the genesis length here. Observe the saved
         // files before the self-replay host stops at the MM0 filename.
         vm.allocate(&[b' '; 25993]).unwrap();
         for _ in 3..=5 { vm.allocate(&[]).unwrap(); }
-        let err = vm.function(fs.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut vec![]).unwrap_err();
-        let publish = id("fn publish ");
+        let mut stack = vec![];
+        let err = vm.function(fs.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+        (vm, stack, err)
+    }
+
+    fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
+        let fs = source::parse(code.as_bytes()).unwrap();
+        let (vm, _, err) = ordinary_render(interpreter(&fs, TICK_LIMIT), code, src);
+        let publish = fs.iter().position(|f| code[f.pos..].starts_with("fn publish ")).unwrap();
         assert_eq!(err, format!("fn {publish}, source byte {}: unexpected self output name",
             fs[publish].code[10].pos));
         let rows = vm.heap.buffers()[vm.stats.parse_args[0].table as usize].clone();
         assert!(bound_parse(src, &rows));
-        (vm.files.remove("program.rs").unwrap(), vm.files.remove("program.nodes").unwrap(), rows)
+        (vm.files.rust.unwrap(), vm.files.nodes.unwrap(), rows)
+    }
+
+    const PAIR_BODY: &str = concat!(
+        "let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\n",
+        "let v1=m_row(\"times\",1,23,v0,2u64,0u64);\n",
+    );
+
+    fn ordinary_tail_through_first_save(
+        vm: &Interpreter<'_>, rows: &[u64], resume: usize, call: usize, args: &[Word], entry: usize, save: usize,
+    ) {
+        let fs = vm.functions;
+        let render = front_id(fs, "fn render ");
+        let publish = front_id(fs, "fn publish ");
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        // The ordinary root adds one to callers.len(). Step 120 follows the
+        // allocation at parse PC0, so its parent is still the original render.
+        assert_eq!(steps[0].frame, ROOT_FRAME);
+        let parse = front_id(fs, "fn parse ");
+        let p = first_shallower(steps, 120).unwrap();
+        let q = first_shallower(steps, p+22).unwrap();
+        assert_eq!(p, resume);
+        let runtime = front_id(fs, "fn machine ");
+        for (i, id, frame_start, depth, pc) in [
+            (119, parse, 119, 3, 0), (120, parse, 119, 3, 1), (p-2, parse, 119, 3, 50),
+            (p-1, parse, 119, 3, 51), (p, render, 116, 2, 3),
+            (p+22, runtime, p+22, 3, 0), (q, render, 116, 2, 20),
+        ] {
+            let s = &steps[i];
+            assert_eq!((s.id, s.frame_start, s.frame.depth, s.frame.pc), (id, frame_start, depth, pc));
+        }
+        for (end, id, start, pc) in [(p, parse, 119, 3), (q, runtime, p+22, 20)] {
+            let last = &steps[end-1];
+            assert_eq!((last.id, last.frame_start, fs[id].code[last.frame.pc].kind), (id, start, Kind::Finish));
+            let receipt = steps[start-1].after.unwrap();
+            assert_eq!((receipt.end, receipt.next, receipt.ticks), (end, Some(pc), steps[end].ticks));
+            eprintln!("entry={start} fn={id} depth={} finish={} resume={end} pc={pc} depth={} ticks={}",
+                steps[start].frame.depth, end-1, steps[end].frame.depth, steps[end].ticks);
+        }
+        let machine = &steps[p+21];
+        assert_eq!((machine.id, machine.frame_start, machine.frame.pc), (render, 116, 19));
+        let returned = steps[q].ticks;
+        assert_eq!(returned, machine.ticks+MACHINE_TICKS);
+        let copy = &steps[q+19];
+        assert_eq!((copy.id, copy.frame_start, copy.frame.pc, copy.ticks),
+            (render, 116, 26, returned+24));
+        let first = q+24;
+        let count = rows.len()/11;
+        assert_eq!(vm.heap.buffers()[42], rows);
+        for row in 0..=count {
+            let i = first+ROW_STEPS*row;
+            let s = &steps[i];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks),
+                (render, 116, 31, returned+32+ROW_TICKS*row));
+            assert_eq!(steps[i+6].frame.pc, if row == count { 37 } else { 39 });
+        }
+        let head = first+ROW_STEPS*count;
+        assert_eq!(steps.iter().rposition(|s| s.id == render && s.frame.pc == 31), Some(head));
+        let tail = head+7;
+        assert_eq!(tail+20, call);
+        let start = steps[head].ticks;
+        assert_eq!(start+11+28, entry); // final guard, then closing line and writer entry
+        for (offset, pc, elapsed, height) in [
+            (0,31,0,0), (5,36,10,1), (6,37,11,0), (7,63,11,0), (8,64,12,1), (9,65,13,2),
+            (23,66,31,1), (24,67,33,0), (25,68,34,1), (26,69,35,2), (27,70,36,3),
+        ] {
+            let s = &steps[head+offset];
+            assert_eq!((s.id, s.frame_start, s.frame.pc, s.ticks, s.stack_len),
+                (render, 116, pc, start+elapsed, height));
+        }
+        let cut = |i: usize| steps[i].cut.as_ref().unwrap().stack.as_slice();
+        let test = cut(head+5)[0];
+        assert_eq!((test.value, test.origin.is_some()), (1, true));
+        let close = cut(tail+2);
+        assert_eq!(close[0], args[2]);
+        assert_eq!(vm.bytes(close[1].value).unwrap(), b"}");
+        check_output_line_trace(fs, steps, tail+2, 3, 66);
+        assert_eq!(cut(tail+16), [literal(0)]);
+        assert_eq!(cut(call), args);
+        // The save has succeeded inside the call. The caller has not yet resumed.
+        assert!(steps[call].after.is_none());
+        for (pc, ticks, height) in [(0, entry, 0), (10, save, 2), (11, save+3, 0)] {
+            let s = &steps[call+1+pc];
+            assert_eq!((s.id, s.frame_start, s.frame, s.ticks, s.stack_len),
+                (publish, call+1, ReplayFrame { pc, depth: 3, base: 0 }, ticks, height));
+        }
+        let request = head+38;
+        assert_eq!(request, call+11);
+        assert_eq!(fs[publish].code[10].kind, Kind::Op(24));
+        let after = steps[request].after.unwrap();
+        assert_eq!((after.next, after.end, after.ticks), (Some(11), request+1, save+3));
+        assert!(steps[request+1].after.is_none() && steps.len() == request+2);
+        eprintln!("parse={p} PC20={q} first={first} count={count} head={head} tail={tail} close={close:?}");
+        eprintln!("call={call} args={args:?} entry={entry} request={request} ticks={save} saved={}", after.end);
+    }
+
+    #[test]
+    fn ordinary_main_saves_rust_before_publish_returns() {
+        use crate::business::check_business;
+        let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+        let expected = format!("{prefix}fn main(){{\n{PAIR_BODY}}}\n");
+        let trusted = format!("{prefix}fn main(){{\n}}\n");
+        let at = expected.rfind(",v0,").unwrap()+1;
+        let line = 1 + expected[..at].bytes().filter(|&b| b == b'\n').count();
+        let (rows, returned, resume) = ordinary_parse_return();
+        let writes = returned - 197 - 1; // exclude the final Get
+        let entry = 189 + writes + ROW_TICKS*(rows.len()/11) + 112 + MACHINE_TICKS;
+        let save = entry + 2 + 1 + 2*(2+3) + 2; // buf, store, two appends, two loads
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let publish = front_id(&fs, "fn publish ");
+        let reversed = COMPILER.replacen("name prefix cat name ext cat", "name ext cat name prefix cat", 1);
+        let bad = source::parse(reversed.as_bytes()).unwrap();
+        omega64lang_core::procedure::check_program(&bad, &PRIMITIVES).unwrap();
+        // The same arguments and next allocation can yield two different names.
+        let before = |fs: &[Function], code: &str| {
+            let (vm, args, err) = ordinary_render(interpreter(fs, entry-3), code, PAIR_SOURCE);
+            assert_eq!(err, format!("fn {render}, source byte {}: tick limit exceeded while entering function",
+                fs[render].code[70].pos));
+            let &[stem, ext, data] = args.as_slice() else { panic!("publish arguments {args:?}"); };
+            assert_eq!((vm.stats.ticks, vm.fuel), (entry-3, 0));
+            assert_eq!(vm.bytes(stem.value).unwrap(), b"program");
+            assert_eq!(vm.bytes(ext.value).unwrap(), b".rs");
+            assert_eq!(vm.bytes(data.value).unwrap(), expected.as_bytes());
+            assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+            eprintln!("ticks={} args={args:?} content={} {err}", vm.stats.ticks, expected.len());
+            (vm.stats.instructions as usize-1, [stem, ext, data, literal(vm.heap.buffers().len() as u64)])
+        };
+        let inputs = before(&fs, COMPILER);
+        assert_eq!(before(&bad, &reversed), inputs);
+        let (call, [stem, ext, data, name]) = inputs;
+        for (extra, pc, depth, wrong) in [
+            (0, 10, 2, false), (1, 10, 2, false), (2, 10, 1, false),
+            (4, 10, 0, true), (3, 11, 0, false), (8, 14, 0, false),
+        ] {
+            let (program, code) = if wrong { (&bad, reversed.as_str()) } else { (&fs, COMPILER) };
+            let mut input = interpreter(program, save+extra);
+            if extra == 3 {
+                input.stats.selector = Some(SelectorTrace {
+                    parent: render, parent_frame_start: 116, cuts: vec![36, 65, 66, 70], steps: Vec::new(),
+                });
+            }
+            let (vm, stack, err) = ordinary_render(input, code, PAIR_SOURCE);
+            if extra == 3 {
+                ordinary_tail_through_first_save(&vm, &rows, resume, call, &[stem, ext, data], entry, save);
+            }
+            assert_eq!(vm.stats.instructions as usize-1, call+1+pc);
+            let why = if wrong { "unexpected self output name" } else { "tick limit exceeded" };
+            assert_eq!(err, format!("fn {publish}, source byte {}: {why}", program[publish].code[pc].pos));
+            let left = usize::from(wrong);
+            assert_eq!((vm.stats.ticks, vm.fuel), (save+extra-left, left));
+            assert_eq!(stack, [name, data][..depth]);
+            assert_eq!(vm.bytes(stem.value).unwrap(), b"program");
+            assert_eq!(vm.bytes(ext.value).unwrap(), b".rs");
+            let label = vm.bytes(name.value).unwrap();
+            assert_eq!(label, if wrong { b".rsprogram" } else { b"program.rs" });
+            let content = vm.bytes(data.value).unwrap();
+            // save takes a snapshot. Only the subsequent cut clears its source.
+            assert_eq!(content, if pc == 14 { &[][..] } else { expected.as_bytes() });
+            if pc == 10 { assert!(vm.files.rust.is_none() && vm.files.nodes.is_none()); }
+            else {
+                assert!(vm.files.nodes.is_none());
+                let saved = vm.files.rust.as_deref().unwrap();
+                assert_eq!(saved, expected.as_bytes());
+                // Keep the actual file fixed. The first result and the literal are both one.
+                let check = |source: &[u8], goals: &[u8]| check_business(source, goals, saved, trusted.as_bytes());
+                assert_eq!(check(PAIR_SOURCE, PAIR_GOALS).unwrap(), prefix.as_bytes());
+                let wiring = check(b"plus 1 0 0\ntimes 1 2 0\n", PAIR_GOALS).unwrap_err();
+                assert_eq!(wiring, format!("business Rust row 1: line {line}, byte {at}: expected 0x31, got 0x76"));
+                let goal = check(PAIR_SOURCE, b"plus 1 0 0 1\ntimes 1 2 0 3\n").unwrap_err();
+                assert_eq!(goal, "business goal row 1: K5 Rule(1)");
+                // Both rows still yield 1 and 2. Only the spelling may change.
+                let graph = check(PAIR_SOURCE, b"plus 1 0 0 1\nplus 0 2 0 2\n").unwrap_err();
+                assert_eq!(graph, "business goal row 1: K5 Graph(1)");
+                let premise = check(PAIR_SOURCE, b"plus 1 0 0 1\ntimes 2 1 0 2\n").unwrap_err();
+                assert_eq!(premise, "business goal row 1: K5 Premise(1)");
+                assert_eq!(check(PAIR_SOURCE, b"plus 1 0 0 1\ntimes\t+1 02 0 2\n").unwrap(), prefix.as_bytes());
+                let reference = |r: &[u8]| check_business(PAIR_SOURCE, PAIR_GOALS, saved, r).unwrap_err();
+                let mut changed = trusted.as_bytes().to_vec();
+                changed[0] ^= 1;
+                assert_eq!(reference(&changed), "trusted business prefix: line 1, byte 0: mismatch");
+                assert_eq!(reference(format!("{trusted}fn main(){{\n}}\n").as_bytes()),
+                    "trusted business program needs a nonempty prefix and one entry");
+                assert_eq!(check(PAIR_SOURCE, PAIR_GOALS).unwrap(), prefix.as_bytes());
+                eprintln!("PC={pc} saved={} buffer={} restored after {wiring}, {graph}, {premise}, {goal}",
+                    saved.len(), content.len());
+            }
+            eprintln!("W={writes}, PC={pc}, extra={extra}, ticks={}, left={left}, stack={stack:?}, name={}, data={}, rust_saved={}, {err}",
+                vm.stats.ticks, String::from_utf8(label).unwrap(), content.len(), vm.files.rust.is_some());
+        }
+        assert_eq!(crate::check_compiler_entry(reversed.as_bytes()).unwrap_err(),
+            "compiler source: invalid main or ordered render arguments");
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
     }
 
     #[test]
     fn render_publish_saves_the_complete_program_and_exposes_bad_tail_bytes() {
         use crate::business::check_business;
-        let src = b"plus 1 0 0\ntimes $0 2 0\n";
-        let goals = b"plus 1 0 0 1\ntimes 1 2 0 2\n";
+        let src = PAIR_SOURCE;
+        let goals = PAIR_GOALS;
         let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
         let trusted = format!("{prefix}fn main(){{\n}}\n");
-        let before_close = format!(concat!(
-            "{}fn main(){{\n",
-            "let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\n",
-            "let v1=m_row(\"times\",1,23,v0,2u64,0u64);\n",
-        ), prefix);
+        let body = PAIR_BODY;
+        let before_close = format!("{prefix}fn main(){{\n{body}");
         let (rust, nodes, rows) = saved_render(COMPILER, src);
         assert_eq!(rust, format!("{before_close}}}\n").as_bytes());
         assert_eq!(check_business(src, goals, &rust, trusted.as_bytes()).unwrap(), prefix.as_bytes());
 
         let tail = "rust `}` output_line drop\n  prefix `.rs` rust publish drop";
-        assert_eq!(COMPILER.matches(tail).count(), 1);
         let line = 1 + before_close.bytes().filter(|&b| b == b'\n').count();
         let at = before_close.len();
-        for (to, bytes, error) in [
-            ("rust `]` output_line drop\n  prefix `.rs` rust publish drop",
+        for (from, to, bytes, error) in [
+            ("runtime `fn main(){` output_line", "runtime `fn Main(){` output_line",
+             format!("{prefix}fn Main(){{\n{body}}}\n"),
+             format!("business entry: line {}, byte {}: expected 0x6d, got 0x4d", line-3, prefix.len()+3)),
+            // The wrong length skips initialization because "program" is nonempty.
+            ("runtime len not if", "prefix len not if", format!("{body}}}\n"),
+             "trusted business prefix: line 1, byte 0: mismatch".to_owned()),
+            (tail, "rust `]` output_line drop\n  prefix `.rs` rust publish drop",
              format!("{before_close}]\n"),
              format!("business entry end: line {line}, byte {at}: expected 0x7d, got 0x5d")),
-            ("runtime `}` output_line drop\n  prefix `.rs` rust publish drop",
+            (tail, "runtime `}` output_line drop\n  prefix `.rs` rust publish drop",
              before_close.clone(),
              format!("business entry end: line {line}, byte {at}: expected 0x7d, got EOF")),
-            ("rust `}` output_line drop\n  prefix `.rs` runtime publish drop",
+            (tail, "rust `}` output_line drop\n  prefix `.rs` runtime publish drop",
              format!("{prefix}fn main(){{\n"),
              format!("business Rust row 0: line {}, byte {}: expected 0x6c, got EOF",
-                 line-2, at-"let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\nlet v1=m_row(\"times\",1,23,v0,2u64,0u64);\n".len())),
+                 line-2, at-body.len())),
         ] {
-            let changed = COMPILER.replacen(tail, to, 1);
+            assert_eq!(COMPILER.matches(from).count(), 1);
+            let changed = COMPILER.replacen(from, to, 1);
             let (bad, same_nodes, same_rows) = saved_render(&changed, src);
             assert_eq!((&same_nodes, &same_rows), (&nodes, &rows), "{to}");
             assert_eq!(bad, bytes.as_bytes(), "{to}");
             assert_eq!(check_business(src, goals, &bad, trusted.as_bytes()).unwrap_err(), error);
-            eprintln!("{to}: {error}");
+            eprintln!("{to}: {} bytes instead of {}, {error}", bad.len(), rust.len());
         }
     }
 
@@ -8421,6 +10146,294 @@ mod call_regressions {
         assert_eq!((wrong_source,wrong_names,wrong_arity),(false,false,[false,false]));
     }
 
+    fn check_parse_frame(src: &[u8], rows: &[u64], trace: &Stats, tokens: &[(&[u8], u64, u64)]) {
+        use omega64lang_core::control::Local;
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let render = front_id(&fs, "fn render ");
+        let Kind::Call(parse) = fs[render].code[2].kind else { panic!("parse call"); };
+        // Reuse the standalone scan to stop ordinary main at the first
+        // instruction after parse, or at the empty-program diagnostic.
+        let budget = 197 + trace.ticks - trace.parse_start.unwrap().0;
+        let mut input = interpreter(&fs, budget);
+        let row = front_id(&fs, "fn parse_row ");
+        let number = front_id(&fs, "fn number ");
+        let digit = front_id(&fs, "fn digit ");
+        let between = front_id(&fs, "fn between ");
+        input.stats.parse_stacks = Some(ParseStacks {
+            row, number, digit, digits: Vec::new(), inputs: Vec::new(), accumulator: Vec::new(),
+            records: Vec::new(), operands: Vec::new(),
+        });
+        input.stats.selector = Some(SelectorTrace {
+            parent: parse, parent_frame_start: 119, cuts: vec![1, 29, 35, 44, 45, 51], steps: Vec::new(),
+        });
+        let (vm, stack, err) = ordinary_render(input, COMPILER, src);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!((steps[118].id, steps[118].frame.pc), (render, 2));
+        let child = ReplayFrame { pc: 0, base: 0, depth: 3 };
+        assert_eq!((steps[119].id, steps[119].frame), (parse, child));
+        assert_eq!(fs[parse].code[0].kind, Kind::Op(12));
+        let resume = first_shallower(steps, 120);
+        let end = resume.unwrap_or(steps.len());
+        let neg = front_id(&fs, "fn not ");
+        let numeric = |i: usize, id, start, pc, op| {
+            let s = &steps[i];
+            assert_eq!(fs[s.id].code[s.frame.pc].kind, Kind::Op(op));
+            assert_eq!((s.id, s.frame_start, s.frame.pc), (id, start, pc), "step {i}");
+            let done = s.after.unwrap();
+            assert_eq!((done.next, done.end, done.ticks), (Some(pc+1), i+1, s.ticks+4));
+        };
+        let mut physical = trace.physical.iter();
+        for (i, s) in steps[..end].iter().enumerate().skip(119) {
+            if s.frame.depth != child.depth { continue; }
+            assert_eq!((s.id, s.frame_start), (parse, 119));
+            if s.frame.pc == 50 { assert_eq!(resume, Some(i+2)); }
+            if !matches!(s.frame.pc, 4 | 13 | 26 | 30 | 38 | 43) { continue; }
+            let &(pc, line, pos, count) = physical.next().unwrap();
+            assert_eq!(s.frame.pc, pc);
+            match pc {
+                4 | 43 => {
+                    let (call, at, dst) = if pc == 4 {
+                        numeric(i+4, parse, 119, 8, 11);
+                        (i+5, 9, if pos < src.len() as u64 { 13 } else { 11 })
+                    } else {
+                        (i+2, 45, if rows.is_empty() { 47 } else { 50 })
+                    };
+                    assert_eq!((steps[call].id, steps[call].frame_start, steps[call].frame.pc), (parse, 119, at));
+                    assert_eq!(fs[parse].code[at].kind, Kind::Call(neg));
+                    // Both EOF tests reach not PC2. Only this call owns this frame.
+                    numeric(call+3, neg, call+1, 2, 10);
+                    assert_eq!(steps[call].after.unwrap().end, call+5);
+                    assert_eq!(steps[call+6].frame.pc, dst);
+                    if dst == 11 { assert_eq!(steps[i+12].frame.pc, 43); }
+                    eprintln!("line={line} pos={pos} pc={pc} step={i} not_eq={} next={dst}", call+3);
+                }
+                13 | 38 => {
+                    numeric(i+2, parse, 119, pc+2, 0);
+                    if pc == 38 { assert_eq!(steps[i+5].frame.pc, 4); }
+                    eprintln!("line={line} pos={pos} pc={pc} add={}", i+2);
+                }
+                26 => assert_eq!(steps[i+4].frame.pc, if count == Some(0) { 38 } else { 30 }),
+                _ => {}
+            }
+        }
+        assert!(physical.next().is_none());
+        assert!(vm.files.rust.is_none() && vm.files.nodes.is_none());
+        assert_eq!(vm.stats.physical, trace.physical);
+        let mut cuts = steps.iter().filter_map(|s| s.cut.as_ref().map(|c| (s.frame.pc, c)));
+        let mut take = |pc| {
+            let (actual, cut) = cuts.next().unwrap();
+            assert_eq!(actual, pc);
+            cut.stack.as_slice()
+        };
+        let table = take(1)[0];
+        assert_eq!(table, literal(42));
+        assert_eq!(vm.heap.buffers()[table.value as usize], rows);
+        assert_eq!(fs[row].code[102].kind, Kind::Call(number));
+        assert_eq!(fs[row].code[103].kind, Kind::Local(Local::Set(16)));
+        assert!(omega64lang_core::front_guard::check_number_read(&fs, number, neg));
+        let snapshots = vm.stats.parse_stacks.as_ref().unwrap();
+        assert_eq!(tokens.len(), 3*(rows.len()/11));
+        assert_eq!(snapshots.inputs.len(), tokens.len());
+        let records = &snapshots.records;
+        let mut operands = snapshots.operands.iter().copied();
+        let mut digits = snapshots.digits.iter().copied();
+        let mut accumulator = snapshots.accumulator.iter();
+        assert_eq!(records.len(), 4*(rows.len()/11));
+        let mut tails = steps.iter().enumerate().filter(|(_, s)| s.id == row && s.frame.pc == 228);
+        let mut previous_eval = None;
+        for (i, group) in records.chunks_exact(4).enumerate() {
+            let (start, tail) = tails.next().unwrap();
+            let caller = &steps[tail.frame_start-1];
+            let base = 11*i;
+            assert_eq!((caller.id, caller.frame.pc, caller.cut.as_ref().unwrap().stack[4].value),
+                (parse, 35, rows[base+10]));
+            // Nested calls can visit the same PCs. Keep only this parse_row frame.
+            let frame = tail.frame_start;
+            let mut visits = steps[frame..start].iter().enumerate().filter(|(_, s)|
+                s.frame_start == frame && matches!(s.frame.pc, 30 | 38 | 60 | 98 | 102 | 103 | 154 | 181 | 190));
+            let mut at = |pc| {
+                let (offset, s) = visits.next().unwrap();
+                assert_eq!((s.id, s.frame.pc), (row, pc));
+                frame+offset
+            };
+            let mut head = at(30)+8;
+            for (k, (branch, next)) in [(189, 38), (189, 38), (187, 190)].into_iter().enumerate() {
+                assert_eq!(at(38), head);
+                numeric(head+3, row, frame, 41, 0);
+                let field = at(60);
+                let args = at(98);
+                let read = at(102);
+                assert!(head+5 <= field && field+4 <= args);
+                assert_eq!(args+4, read);
+                let (entry, token, [handle, start, radix]) = &snapshots.inputs[3*i+k];
+                assert_eq!(*entry, read+1);
+                assert_eq!((token.as_slice(), *start, *radix), tokens[3*i+k], "entry {entry}");
+                assert_eq!(token.starts_with(b"$"), rows[base+1] & (1<<k) != 0);
+                // The first nested return still belongs to the number call.
+                let back = first_shallower(steps, read+1).unwrap();
+                let inner = (read+1..back).find(|&j| steps[j].after.unwrap().next.is_none()).unwrap();
+                assert!(inner+1 < back);
+                assert_eq!((steps[inner+1].id, steps[inner+1].frame_start), (number, read+1));
+                assert_eq!(back, at(103));
+                assert_eq!(steps[read].after.unwrap().end, back);
+                let (step, raw) = operands.next().unwrap();
+                assert_eq!(step, back);
+                let mut cursor = *start;
+                let mut point = |pc, value, expected: &[u64]| {
+                    let &(j, slots, ref stack) = accumulator.next().unwrap();
+                    let s = &steps[j];
+                    assert_eq!((s.frame_start, s.frame.pc, slots, stack.as_slice()),
+                        (*entry, pc, [*handle, cursor, value], expected), "step {j}");
+                    // Set(1) at PC 50 commits the cursor for the next observation.
+                    if pc == 50 { cursor = cursor.checked_add(1).unwrap(); }
+                    j
+                };
+                let mut n = 0u64;
+                let len = token.len() as u64;
+                let mut reads = 0;
+                // Follow the observed branch to count reads, including a leading zero.
+                let exit = loop {
+                    let pos = *start + reads;
+                    let head = point(9, n, &[]);
+                    point(10, n, &[]);
+                    point(11, n, &[pos]);
+                    point(12, n, &[pos, *handle]);
+                    numeric(point(13, n, &[pos, len]), number, *entry, 13, 10);
+                    let test = point(14, n, &[u64::from(pos == len)]);
+                    let next = steps[test].after.unwrap().next.unwrap();
+                    eprintln!("entry={entry} head={head} reads={reads} pos={pos} len={len} next={next}");
+                    let branch = point(next, n, &[]);
+                    assert_eq!(branch, head+6);
+                    if next == 15 {
+                        assert_eq!(pos, len);
+                        break branch;
+                    }
+                    assert_eq!(next, 17);
+                    assert!(pos < len, "step {test} continued at {pos}/{len}");
+                    let byte = token[pos as usize];
+                    point(18, n, &[*handle]);
+                    let get = point(19, n, &[*handle, pos]);
+                    numeric(get, number, *entry, 19, 14);
+                    let d = u64::from(char::from(byte).to_digit(*radix as u32).unwrap());
+                    let call = point(20, n, &[u64::from(byte)]);
+                    assert_eq!(digits.next(), Some((call+1, u64::from(byte))));
+                    // not returns to between, then between returns to this digit frame.
+                    let resume = first_shallower(steps, call+1).unwrap();
+                    let inner = (call+1..resume).find(|&j| steps[j].after.unwrap().next.is_none()).unwrap();
+                    assert_eq!((steps[inner].id, steps[inner+1].id), (neg, between));
+                    let again = first_shallower(steps, inner+1).unwrap();
+                    assert_eq!(steps[again].frame_start, call+1);
+                    assert!(again < resume);
+                    assert_eq!(steps[call].after.unwrap().end, resume);
+                    assert_eq!(point(21, n, &[d]), resume);
+                    assert_eq!(digits.next(), Some((resume+1, d)));
+                    eprintln!("byte={byte} call={call} inner={inner} again={again} resume={resume} digit={d}");
+                    let product = n.checked_mul(*radix).unwrap();
+                    let sum = product.checked_add(d).unwrap();
+                    assert_eq!(digits.next(), Some((point(41, n, &[]), d)));
+                    point(42, n, &[n]);
+                    let mul = point(43, n, &[n, *radix]);
+                    numeric(mul, number, *entry, 43, 2);
+                    point(44, n, &[product]);
+                    numeric(point(45, n, &[product, d]), number, *entry, 45, 0);
+                    point(46, n, &[sum]);
+                    let saved = point(47, sum, &[]);
+                    point(48, sum, &[pos]);
+                    numeric(point(49, sum, &[pos, 1]), number, *entry, 49, 0);
+                    point(50, sum, &[pos+1]);
+                    point(51, sum, &[]);
+                    eprintln!("entry={entry} get={get} handle={handle} pos={pos} byte={byte}");
+                    eprintln!("entry={entry} mul={mul} saved={saved} {n}*{radix}+{d}={sum}");
+                    n = sum;
+                    reads += 1;
+                };
+                let last = point(52, n, &[]);
+                assert_eq!(last, exit+1);
+                assert_eq!(point(53, n, &[n]), last+1);
+                assert_eq!(back, last+2);
+                assert_eq!(cursor, len);
+                eprintln!("entry={entry} last={last} handle={handle} cursor={cursor}");
+                assert_eq!(raw.value, n);
+                let store = at(154);
+                assert_eq!(operands.next(), Some((store, raw)));
+                assert_eq!(raw.value, rows[base+2+k]);
+                let end = at(181);
+                assert_eq!(steps[end].stack_len, steps[end].frame.base);
+                numeric(end+4, row, frame, 185, 10);
+                eprintln!("row={i} head={head} read={read} inner={inner} back={back} store={store} \
+                    token={} start={start} radix={radix} raw={} value={} end={end} via={} next={}",
+                    std::str::from_utf8(token).unwrap(), raw.value, rows[base+5+k],
+                    steps[end+6].frame.pc, steps[end+7].frame.pc);
+                assert_eq!(steps[end+5].after.unwrap().next, Some(branch));
+                assert_eq!(steps[end+6].after.unwrap().next, Some(next));
+                head = end+7;
+            }
+            assert_eq!(at(190), head);
+            assert!(visits.next().is_none());
+            for (k, offset, op, cost) in [(0, 3, 0, 4), (2, 20, 25, 6)] {
+                let j = start+offset;
+                let step = &steps[j];
+                let pc = 228+offset;
+                assert_eq!((group[k].0, group[k+1].0), (j, j+1));
+                assert_eq!((step.id, step.frame_start, step.frame.pc), (row, tail.frame_start, pc));
+                assert_eq!(fs[row].code[pc].kind, Kind::Op(op));
+                // checked_selector_frame checks each dispatch and its successor.
+                assert_eq!(steps[j+1].ticks, step.ticks+cost);
+                let before = group[k].1.iter().map(|w| w.value).collect::<Vec<_>>();
+                let output = &group[k+1].1;
+                assert_eq!(output.len(), 2);
+                assert_eq!(output[0], table);
+                assert!(output[1].origin.is_some());
+                if k == 0 {
+                    assert_eq!(before, [table.value, base as u64, 1]);
+                    assert_eq!(output[1].value, base as u64+1);
+                } else {
+                    assert_eq!(before, [table.value, rows[base], rows[base+5], rows[base+6], rows[base+7]]);
+                    assert_eq!(output[1].value, rows[base+8]);
+                    assert_ne!(output[1].origin, previous_eval);
+                    previous_eval = output[1].origin;
+                }
+                eprintln!("row={i}, pc={pc}, step={j}, cost={cost}, before={before:?}, after={output:?}");
+            }
+        }
+        assert!(tails.next().is_none());
+        assert!(operands.next().is_none());
+        assert!(accumulator.next().is_none());
+        assert!(digits.next().is_none());
+        for &(_, line, _, count) in &trace.physical {
+            let Some(n) = count else { continue; };
+            assert_eq!(take(29), [literal(n as u64)]);
+            if n != 0 {
+                let args = take(35);
+                assert_eq!((args[1], args[4].value), (table, line));
+            }
+        }
+        assert_eq!(take(44), [table]);
+        assert_eq!(take(45), [literal(rows.len() as u64)]);
+        if rows.is_empty() {
+            assert_eq!(resume, None);
+            assert!(steps[118].after.is_none());
+            assert_eq!(steps.last().unwrap().frame.pc, 48);
+            assert_eq!(err, format!("fn {parse}, source byte {}: fail: empty program", fs[parse].code[48].pos));
+        } else {
+            let p = resume.unwrap();
+            // The first PC50 belongs to fields_of. Only the outer frame reads the row table.
+            let early = (120..p).find(|&i| steps[i].frame.pc == 50).unwrap();
+            assert_eq!((steps[early].id, steps[early].frame.depth), (front_id(&fs, "fn fields_of "), 4));
+            let read = &steps[p-2];
+            assert_eq!((read.id, read.frame_start, read.frame.pc), (parse, 119, 50));
+            assert_eq!(fs[read.id].code[read.frame.pc].kind, Kind::Local(Local::Get(2)));
+            assert_eq!(take(51), [table]);
+            assert_eq!(stack, [table]);
+            assert_eq!(checked_selector_frame(&fs, steps, 119, parse, child, 197), Ok((p, budget)));
+            assert_eq!((steps[p].id, steps[p].frame.pc, steps[118].after.unwrap().end), (render, 3, p));
+            assert_eq!(err, format!("fn {render}, source byte {}: tick limit exceeded", fs[render].code[3].pos));
+            eprintln!("nested PC50={early} outer PC50={} table={table:?}", p-2);
+        }
+        assert!(cuts.next().is_none());
+        eprintln!("parse={parse} words={} budget={budget} resume={resume:?} {err}", rows.len());
+    }
+
     #[test]
     fn parse_line_counter_and_field_dispatch_follow_physical_lines() {
         let src = b"# head\nplus 3 5 0\n\n\tdiv 0x10 2 0# eight\r\nmod $1 8 0";
@@ -8437,18 +10450,37 @@ mod call_regressions {
         expected.push((43,5,src.len() as u64+1,None));
         assert_eq!(trace.physical,expected);
         assert_eq!([rows[10],rows[21],rows[32]],[2,4,5]);
+        // The sum and quotient agree. Their eval records must still be distinct.
+        assert_eq!((rows[8], rows[19]), (8, 8));
+        assert_eq!((rows[24], rows[27]), (1, 8)); // $1 and its value
+        check_parse_frame(src, &rows, &trace, &[
+            (b"3",0,10), (b"5",0,10), (b"0",0,10),
+            (b"0x10",2,16), (b"2",0,10), (b"0",0,10),
+            (b"$1",1,10), (b"8",0,10), (b"0",0,10),
+        ]);
+        // Row ordinals are valid only after removing the comment and blank line.
+        let compact = [&src[7..18], &src[19..]].concat();
+        let mut dense = rows.clone();
+        [dense[10], dense[21], dense[32]] = [1, 2, 3];
+        assert!(bound_parse(&compact, &dense));
+        assert!(!bound_parse(src, &dense));
+        assert!(!bound_parse(&compact, &rows));
+        assert!(bound_parse(src, &rows));
 
         // i and line are both zero on the first line. The instruction
         // check must distinguish them even if every write agrees.
         let from = "line 1 plus >line src i line_end";
         assert_eq!(COMPILER.matches(from).count(),1);
         let changed = COMPILER.replacen(from,"i 1 plus >line src i line_end",1);
-        let first = b"plus 0 0 0";
+        let first = b"plus 16 1 0";
         let (good,original,true,true) = observe_parse(COMPILER,first) else { panic!("first"); };
+        // Decimal literals share the raw words of 0x10 and $1 above.
+        check_parse_frame(first, &good, &original, &[(b"16",0,10), (b"1",0,10), (b"0",0,10)]);
+        assert_eq!((good[2], good[3]), (rows[13], rows[24]));
         let (same,other,false,true) = observe_parse(&changed,first) else { panic!("changed"); };
         assert_eq!(good,same);
         assert_eq!(original.parse_edits,other.parse_edits);
-        let next = b"# head\nplus 0 0 0";
+        let next = b"# head\nplus 16 1 0";
         let (good,_,true,true) = observe_parse(COMPILER,next) else { panic!("second"); };
         let (bad,_,false,true) = run_parse_trace(&changed,next) else { panic!("offset"); };
         assert_eq!((good[10],bad[10]),(2,8));
@@ -8481,7 +10513,7 @@ mod call_regressions {
         assert_eq!(COMPILER.matches(from).count(),1);
         let changed = COMPILER.replacen(from,"src len not if `empty program` fail end rows",1);
         for src in [b"".as_slice(), b"#", b"plus 0 0 0"] {
-            let (a,words,_,true,true) = parse_outcome(COMPILER,src) else { panic!("original"); };
+            let (a,words,trace,true,true) = parse_outcome(COMPILER,src) else { panic!("original"); };
             let (b,other,_,false,true) = parse_outcome(&changed,src) else { panic!("changed"); };
             assert_eq!(words,other);
             if src.starts_with(b"plus") {
@@ -8491,6 +10523,7 @@ mod call_regressions {
             } else {
                 assert!(words.is_empty());
                 assert!(a.unwrap_err().contains("empty program"));
+                check_parse_frame(src, &words, &trace, &[]);
                 assert_eq!(b.is_ok(),src == b"#");
             }
         }
@@ -8575,7 +10608,7 @@ mod call_regressions {
             let halt = u64::from(!split);
             assert_eq!((slots[5].value,slots[8].value,slots[9].value),(0,2*steps+halt,steps));
             assert_eq!((slots[11].value,slots[12].value,slots[13].value,slots[22].value),(steps,0,0,halt));
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             vm.bytes(slots[14].value).unwrap().to_vec()
         };
         let mut original = Vec::new();
@@ -8623,7 +10656,7 @@ mod call_regressions {
             assert_eq!((slots[16].value,slots[22].value),(cursor,halted));
             assert_eq!(vm.bytes(slots[14].value).unwrap(),rows);
             assert_eq!(vm.bytes(slots[15].value).unwrap(),operand);
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         };
         let restart = b"1\n0 2\n0 2\n1 1\n";
         let seed = 261 + 3 + 3*1078 + 48 + 20;
@@ -8860,7 +10893,7 @@ mod call_regressions {
             let mut stack = vec![literal(42)];
             let error = vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:1},&mut stack).unwrap_err();
             assert_eq!(vm.bytes(slots[0].value).unwrap(),input.as_bytes());
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             (error, slots, vm.stats.ticks)
         };
         let error = |func:usize, pc:usize, reason:&str| {
@@ -9052,7 +11085,7 @@ mod call_regressions {
                 assert_eq!(vm.heap.buffers(),expected);
                 let growth = 2*label.len()+1;
                 assert_eq!(vm.heap.counters(),(live+growth,live+growth,charged+growth));
-                assert!(vm.files.is_empty());
+                assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
             }
         }
     }
@@ -9093,7 +11126,7 @@ mod call_regressions {
             assert_eq!(vm.heap.buffers(),expected);
             let added = fields.len()+usize::from(pc==231);
             assert_eq!(vm.heap.counters(),(live+added,live+added,charged+added));
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         }
     }
 
@@ -9233,7 +11266,7 @@ mod call_regressions {
             assert_eq!(vm.stats.parse_edits,edit.as_slice(),"{to}");
             assert_eq!(vm.bytes(target.value).unwrap(),expected,"{to}");
             if edit == Some(Other) {
-                assert_eq!(vm.files["program.rs"],if watch_prefix { prefix } else { source },"{to}");
+                assert_eq!(vm.files.rust.as_deref().unwrap(),if watch_prefix { prefix } else { source },"{to}");
             }
             let checked = crate::check_compiler_entry(text.as_bytes());
             if edit.is_none() { checked.unwrap(); }
@@ -9255,7 +11288,7 @@ mod call_regressions {
         type Point = (usize,usize,usize,u64,usize,u64); // function, depth, PC, index, fuel, table
         fn visit(vm:&mut Interpreter<'_>, ids:[usize;4], id:usize, mut frame:ReplayFrame,
             slots:&mut [Word;64], stack:&mut Vec<Word>, points:&mut Vec<Point>, parts:u64,
-            save_slot:usize) -> Result<()> {
+            save_slot:usize, files:&mut BTreeMap<String,Vec<u8>>) -> Result<()> {
             let code = &vm.functions[id].code;
             let mut index = None;
             loop {
@@ -9278,7 +11311,7 @@ mod call_regressions {
                         let mut local = [Word::default();64];
                         let entry = enter_function(vm.functions,id,child,frame,stack,&mut local,&mut vm.fuel)
                             .unwrap().unwrap();
-                        visit(vm,ids,child,entry,&mut local,stack,points,parts,save_slot)?;
+                        visit(vm,ids,child,entry,&mut local,stack,points,parts,save_slot,files)?;
                     }
                     Kind::Call(child) => vm.call(id,child,frame,stack,|e|e)?,
                     Kind::Op(24) => {
@@ -9294,7 +11327,7 @@ mod call_regressions {
                         if id == ids[0] {
                             assert_eq!(frame.pc,279);
                             assert_eq!(name,"trajectory");
-                            assert_eq!(vm.files.len(),5*parts as usize);
+                            assert_eq!(files.len(),5*parts as usize);
                             assert_eq!(data,slots[save_slot].value);
                             assert_eq!(data == slots[7].value,save_slot == 7);
                         } else {
@@ -9303,13 +11336,20 @@ mod call_regressions {
                             assert!((0..parts).any(|i| ["rs","nodes","mm0","mm1","o64"].iter()
                                 .any(|ext|name==format!("part{i}.{ext}"))));
                         }
-                        assert!(vm.files.insert(name,vm.bytes(data)?).is_none());
+                        assert!(files.insert(name,vm.bytes(data)?).is_none());
                     }
-                    k @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) =>
-                        vm.step(k,frame.base,&mut slots[..vm.functions[id].slots],stack)?,
+                    k @ (Kind::Local(_) | Kind::Text { .. } | Kind::Op(_)) => {
+                        let progress = vm.advance_data(
+                            k, &mut slots[..vm.functions[id].slots], stack, &mut frame, code.len(),
+                        )?;
+                        match progress {
+                            ReplayProgress::Moved => continue,
+                            _ => panic!("unexpected control at {id} {}", frame.pc),
+                        }
+                    }
                     _ => {}
                 }
-                match dispatch(stack,&mut frame,code.len(),&mut vm.fuel,row.kind,|w|vm.trace.condition(w))? {
+                match vm.trace.dispatch(stack,&mut frame,code.len(),&mut vm.fuel,row.kind)? {
                     ReplayProgress::Moved => {}
                     ReplayProgress::Returned => return Ok(()),
                     _ => panic!("unexpected control at {id} {}",frame.pc),
@@ -9331,13 +11371,15 @@ mod call_regressions {
             slots[2] = vm.allocate(&[]).unwrap();
             let mut points = vec![];
             vm.fuel = fuel;
+            let mut files = BTreeMap::new();
             let result = visit(&mut vm,[ordered,render,publish,columns],ordered,ReplayFrame {depth:2,..ROOT_FRAME},
-                &mut slots,&mut stack,&mut points,parts,save_slot);
-            if parts==2 { assert!(vm.files["part0.o64"].starts_with(b"hit 128 0 1\n")); }
-            assert_eq!(vm.files[&format!("part{}.o64",parts-1)],b"hit 0 0 1\n");
-            assert_eq!(vm.files.len(),5*parts as usize + usize::from(result.is_ok()));
+                &mut slots,&mut stack,&mut points,parts,save_slot,&mut files);
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
+            if parts==2 { assert!(files["part0.o64"].starts_with(b"hit 128 0 1\n")); }
+            assert_eq!(files[&format!("part{}.o64",parts-1)],b"hit 0 0 1\n");
+            assert_eq!(files.len(),5*parts as usize + usize::from(result.is_ok()));
             assert!(vm.bytes(slots[14].value).unwrap().is_empty());
-            (points,result,vm.files)
+            (points,result,files)
         };
         let original = |fuel,parts| run(fuel,parts,&fs,COMPILER.as_bytes(),7);
         let (points,result,one) = original(TICK_LIMIT,1);
@@ -9484,7 +11526,7 @@ mod call_regressions {
             slots[2] = vm.allocate(b"source").unwrap();
             let later = vm.allocate(b"unread").unwrap();
             vm.function(id,&mut slots,ReplayFrame {pc:0,depth:2,base:0},&mut Vec::new()).unwrap();
-            assert_eq!(vm.files["program.rs"],saved);
+            assert_eq!(vm.files.rust.as_deref().unwrap(),saved);
             assert_eq!(vm.bytes(slots[0].value).unwrap(),prefix);
             assert_eq!(vm.bytes(slots[1].value).unwrap(),b".rs");
             assert_eq!(vm.bytes(slots[2].value).unwrap(),data);
@@ -9531,7 +11573,7 @@ mod call_regressions {
             assert!(err.ends_with("unexpected self output name"),"{err}");
             assert_eq!(vm.bytes(name).unwrap(),if protect { b"part0.o64" } else { b"xart0.o64" });
             assert_eq!(vm.bytes(src.value).unwrap(),b"hit 0 0 1\n");
-            assert!(vm.files.is_empty());
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         }
     }
 
@@ -9550,7 +11592,7 @@ mod call_regressions {
             let src = vm.allocate(data).unwrap();
             let next = vm.allocate(b"hit 129 0 1\n").unwrap();
             let name = vm.heap.buffers().len();
-            if stop == 10 { vm.files.insert("program.rs".into(),b"prior".to_vec()); }
+            if stop == 10 { vm.files.rust = Some(b"prior".to_vec()); }
             let range = match stop {
                 4 => (name as u64,name+1),
                 13 => (src.value,name),
@@ -9569,7 +11611,7 @@ mod call_regressions {
                 assert_eq!(stack,[literal(99),literal(0)]);
             }
             assert_eq!(vm.bytes(name as u64).unwrap(),if stop == 4 { b"".as_slice() } else { b"program.rs" });
-            assert_eq!(vm.files.get("program.rs").map(Vec::as_slice),match stop {
+            assert_eq!(vm.files.rust.as_deref(),match stop {
                 4 => None, 10 => Some(b"prior".as_slice()), _ => Some(data.as_slice()),
             });
             assert_eq!(vm.bytes(src.value).unwrap(),if stop == 16 { b"".as_slice() } else { data });
@@ -9611,7 +11653,7 @@ mod call_regressions {
                 vm.stats.fields = guard.then_some((src.value+1,end));
                 stack.extend([prefix,ext,src]);
                 let result = vm.call(main,publish,ROOT_FRAME,&mut stack,|e| e);
-                assert_eq!(vm.files["program.rs"],b"hit 256 0 1\n");
+                assert_eq!(vm.files.rust.as_deref().unwrap(),b"hit 256 0 1\n");
                 assert!(vm.bytes(src.value).unwrap().is_empty());
                 if guard && !tail.is_empty() {
                     let error = result.unwrap_err();
@@ -9708,14 +11750,18 @@ mod call_regressions {
     #[test]
     fn ordered_render_binds_the_three_output_appends_in_order() {
         let rust = "buf >rust rust runtime cat";
+        let wrong_source = "buf >rust rust src cat";
         let spec = "4 >spec spec 2 cat";
         let proof = "5 >proof proof 2 cat";
+        let opening = "runtime `fn main(){` output_line drop end\n  buf >rust rust runtime cat";
+        let late = "end\n  buf >rust rust runtime cat runtime `fn main(){` output_line drop";
         crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
         let mut admitted = Vec::new();
         for (from,to) in [
             (rust,"src >rust rust runtime cat"),
             (rust,"buf >rust src runtime cat"),
-            (rust,"buf >rust rust src cat"),
+            (rust,wrong_source),
+            (opening,late),
             (rust,"src >runtime buf >rust rust runtime cat"),
             (spec,"5 >spec spec 2 cat"),
             (proof,"5 >proof proof 1 cat"),
@@ -9728,7 +11774,28 @@ mod call_regressions {
             let text = COMPILER.replacen(from,to,1);
             let fs = source::parse(text.as_bytes()).unwrap();
             omega64lang_core::procedure::check_program(&fs,&PRIMITIVES).unwrap();
-            if crate::check_compiler_entry(text.as_bytes()).is_ok() { admitted.push(to); }
+            let verdict = crate::check_compiler_entry(text.as_bytes());
+            if to == late {
+                // Moving the opening line past cat leaves the row loop at
+                // PC31 but copies a runtime without the entry point.
+                let src = b"plus 1 0 0\n";
+                let (good, nodes, rows) = saved_render(COMPILER, src);
+                let (bad, wrong_nodes, wrong_rows) = saved_render(&text, src);
+                assert_eq!((wrong_nodes, wrong_rows), (nodes, rows));
+                let prefix = omega64lang_core::business_runtime::proved_prefix().unwrap();
+                let body = "let v0=m_row(\"plus\",0,22,1u64,0u64,0u64);\n}\n";
+                assert_eq!(good, format!("{prefix}fn main(){{\n{body}").as_bytes());
+                assert_eq!(bad, format!("{prefix}{body}").as_bytes());
+                let trusted = format!("{prefix}fn main(){{\n}}\n");
+                let error = crate::business::check_business(src, b"plus 1 0 0 1\n", &bad, trusted.as_bytes()).unwrap_err();
+                let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
+                assert_eq!(error, format!("business entry: line {line}, byte {}: expected 0x66, got 0x6c", prefix.len()));
+                eprintln!("late entry: {} bytes instead of {}, {error}", bad.len(), good.len());
+            }
+            if to == late || to == wrong_source {
+                eprintln!("{to}: {verdict:?}");
+                assert_eq!(verdict, Err("compiler source: invalid parse or column proof arguments".into()));
+            } else if verdict.is_ok() { admitted.push(to); }
         }
         assert!(admitted.is_empty(),"unchecked appends {admitted:?}");
     }
@@ -9751,7 +11818,7 @@ mod call_regressions {
         slots[2] = vm.allocate(&[]).unwrap();
         let error = vm.function(id,&mut slots,
             ReplayFrame { pc: 0, depth: 2, base: 0 }, &mut stack).unwrap_err();
-        assert!(vm.files.is_empty());
+        assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
         (vm, slots, error)
     }
 
@@ -9876,6 +11943,7 @@ mod call_regressions {
 
     #[test]
     fn ordered_transition_binds_labels_operands_and_writer() {
+        use omega64lang_core::{business_input::bind_parsed_rows, Layout::{Bool, Prime}};
         let original = "hit 1 0 1\nstep 1 0 1\nhit $1 0 1\n";
         let hit = "src `hit ` operand a d transition";
         let step = "src `step ` operand a d transition";
@@ -9909,7 +11977,7 @@ mod call_regressions {
             } else {
                 assert!(err.ends_with("column proofs require the MM0 column genesis"),"{err}");
                 let rows = &vm.heap.buffers()[vm.stats.parse_args[0].table as usize];
-                assert!(bound_parse(expected.as_bytes(),rows));
+                assert_eq!(bind_parsed_rows(expected.as_bytes(), rows).unwrap(), [Bool, Prime, Bool]);
                 assert_eq!(bound_parse(original.as_bytes(),rows),expected == original);
             }
             assert_eq!(crate::check_compiler_entry(bytes).is_ok(),text == COMPILER,"{h} / {s}");
@@ -10172,7 +12240,6 @@ mod call_regressions {
         assert_eq!(restored, rows);
         assert_eq!(wrong_reserve.len(),log.len());
         assert!(!check_parse_edits(&wrong_reserve, &expected));
-        assert!(bound_parse(src, &rows));
         for i in 0..rows.len() {
             let mut bad = rows.clone();
             bad[i] ^= 1;
@@ -10196,6 +12263,7 @@ mod call_regressions {
         let other = std::str::from_utf8(src).unwrap().replace("$1", "$0");
         assert!(bound_parse(other.as_bytes(), &changed));
         assert!(!bound_parse(other.as_bytes(), &rows));
+        assert!(bound_parse(src, &rows));
     }
 
     #[test]
@@ -10344,11 +12412,36 @@ mod call_regressions {
 
     #[test]
     fn operand_rate_entry_rejects_wrong_call_and_loop_paths() {
+        let layout = "op views line layout";
         let spaced = change_operand_code(
             OPERAND_NUMBER,
             "token  start\t radix\n    err # same operands\n    number >raw",
         );
         crate::check_compiler_entry(spaced.as_bytes()).unwrap();
+        let spaced = change_operand_code(layout, "op\tviews # same arguments\n    line layout");
+        crate::check_compiler_entry(spaced.as_bytes()).unwrap();
+
+        let test = "k 2 eq if v 0 eq return end";
+        let changed = "k 2 eq if v 1 eq return end";
+        let moved = change_operand_code("2 >k\n  loop", "2 >k 0 drop\n  loop")
+            .replacen("fn compatible ", "fn view_check ", 1)
+            .replacen("get compatible not", "get view_check not", 1);
+        crate::check_compiler_entry(moved.as_bytes()).unwrap();
+        // The two predicates have the same price. Separately check that a
+        // later call cannot stand in for a wrong argument in the loop.
+        let other = change_operand_code("op k views k get compatible not",
+            "op k views 0 get compatible not")
+            .replacen("views 0 get >x", "op k views k get compatible drop views 0 get >x", 1);
+        for wrong in [
+            change_operand_code(test, changed), moved.replacen(test, changed, 1), other,
+            change_operand_code("2 >k\n  loop", "0 >op 2 >k\n  loop"),
+            change_operand_code("2 >k\n  loop", "0 >views 2 >k\n  loop"),
+            change_operand_code("get compatible not if", "get compatible if"),
+        ] {
+            assert_eq!(crate::check_compiler_entry(wrong.as_bytes()).unwrap_err(),
+                "compiler source: invalid operand scan or row arguments");
+        }
+        crate::check_compiler_entry(COMPILER.as_bytes()).unwrap();
 
         let delegated = change_operand_code(
             "fn parse_row fields",
@@ -10366,6 +12459,17 @@ mod call_regressions {
             ("line value", change_operand_code("msg line num msg ;", "msg msg num msg ;")),
             ("field table", change_operand_code(OPERAND_TABLE, OPERAND_REBOUND)),
             ("field index", change_operand_code("fields operand get >token", "fields 1 get >token")),
+            ("layout field count", change_operand_code("fields len 4 eq not if", "fields len 5 eq not if")),
+            ("layout opcode", change_operand_code(layout, "arity views line layout")),
+            ("layout views", change_operand_code(layout, "op rows line layout")),
+            ("layout line", change_operand_code(layout, "op views k layout")),
+            ("layout target", change_operand_code(layout, "op views line compatible")),
+            ("layout result", change_operand_code("layout >view", "layout >raw")),
+            ("late view write", change_operand_code("cat err line on_line fail\n  end", "cat err fail end view >view")),
+            ("extra mask write", change_operand_code("op views line layout >view", "op views line layout >refs")),
+            ("raw for resolved z", change_operand_code("k 2 eq if v >z", "k 2 eq if raw >z")),
+            ("z into x", change_operand_code("k 2 eq if v >z", "k 2 eq if v >x")),
+            ("late x write", change_operand_code("op views line layout >view", "op views line layout >x")),
             ("operand count", change_operand_code(OPERAND_EXIT, OPERAND_EARLY_EXIT)),
             ("extra back edge", change_operand_code(OPERAND_ROW_END, OPERAND_EXTRA_LOOP)),
         ] {
@@ -10481,12 +12585,13 @@ mod call_regressions {
         let words = [literal(99), Word { value: 41, origin: Some((1, 7)) },
             Word { value: 41, origin: Some((1, 8)) }];
         for fuel in 0..=1 {
-            let mut vm = interpreter(&functions, fuel);
+            let mut vm = traced_interpreter(&functions, fuel);
             let mut stack = words.to_vec();
             let fail = vm.call(1, 0, ROOT_FRAME, &mut stack, |reason| reason);
             assert_eq!(fail.unwrap_err(), "tick limit exceeded while entering function");
             assert_eq!((vm.fuel, vm.stats.ticks), (0, fuel));
             assert_eq!(stack, words[..3-fuel]);
+            assert!(vm.stats.selector.as_ref().unwrap().steps.is_empty());
         }
         let mut vm = interpreter(&functions, 3);
         let mut stack = words.to_vec();
@@ -10565,12 +12670,50 @@ mod call_regressions {
     fn nested_numeric_fuel_failure_keeps_the_paid_operand_pop() {
         let src = b"fn leaf | : 66 1 0 div plus ; fn middle | : 77 leaf plus ; fn main | : 55 middle plus ;";
         let functions = source::parse(src).unwrap();
-        let mut vm = interpreter(&functions, 7);
+        let mut vm = traced_interpreter(&functions, 7);
         let mut stack = Vec::new();
         let failure = vm.function(2, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
         assert_eq!(failure, "fn 0, source byte 19: tick limit exceeded");
-        assert_eq!(vm.fuel, 0);
+        assert_eq!((vm.stats.ticks, vm.fuel), (7, 0));
         assert_eq!(stack.iter().map(|word| word.value).collect::<Vec<_>>(), [55, 77, 66, 1]);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        // Five paid literal steps and two free entries precede div. Only the
+        // primitive dispatch and the first argument pop can be paid at div.
+        assert_eq!(steps.len(), 8);
+        assert_eq!(steps.iter().filter(|step| step.after.is_some()).count(), 5);
+        let failed = &steps[7];
+        assert_eq!((failed.id, failed.frame, failed.ticks, failed.stack_len),
+            (0, ReplayFrame { pc: 3, depth: 3, base: 2 }, 5, 5));
+        assert!(failed.after.is_none());
+        assert!(steps[1].after.is_none() && steps[3].after.is_none());
+    }
+
+    #[test]
+    fn fetch_instruction_checks_pc_then_frame_then_depth() {
+        use omega64lang_core::procedure::{fetch_instruction, FetchFault};
+        let fs = source::parse(b"fn main | : 42 ;").unwrap();
+        let code = &fs[0].code;
+        let frame = ReplayFrame { pc: 1, depth: 2, base: 1 };
+        let bad_pc = ReplayFrame { pc: code.len(), ..frame };
+        assert!(matches!(fetch_instruction(code, bad_pc, 0), Err(FetchFault::Index)));
+        assert!(matches!(fetch_instruction(code, frame, 0), Err(FetchFault::Frame)));
+        assert!(matches!(fetch_instruction(code, frame, 1),
+            Err(FetchFault::Depth { pos, expected: 1, actual: 0 }) if pos == code[1].pos));
+        let (ins, local) = fetch_instruction(code, frame, 2).unwrap();
+        assert_eq!((ins.pos, ins.kind, local), (code[1].pos, Kind::Finish, 1));
+
+        for (start, error, count) in [
+            (bad_pc, "invalid instruction index".to_string(), 0),
+            (frame, "invalid active stack frame".to_string(), 0),
+            (ReplayFrame { base: 0, ..frame },
+                format!("fn 0, source byte {}: expected stack depth 1, got 0", code[1].pos), 1),
+        ] {
+            let mut vm = interpreter(&fs, 1);
+            let mut stack = Vec::new();
+            assert_eq!(vm.function(0, &mut [literal(0); 64], start, &mut stack), Err(error));
+            assert_eq!((vm.fuel, vm.stats.ticks, vm.stats.instructions), (1, 0, count));
+            assert!(stack.is_empty());
+        }
     }
 
     #[test]
@@ -10634,12 +12777,339 @@ mod call_regressions {
     }
 
     #[test]
+    fn root_literal_commits_only_with_fuel_and_valid_initial_depth() {
+        let src = b"fn main | : 7 ;";
+        let functions = source::parse(src).unwrap();
+        omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
+
+        for (depth, budget, expected, attempts, paid, words, peak_calls) in [
+            (1, 0, Err("fn 0, source byte 12: tick limit exceeded"), 1, 0, &[][..], 1),
+            (1, 1, Ok(()), 2, 1, &[literal(7)][..], 1),
+            (129, 1, Err("call depth exceeds 128"), 0, 0, &[][..], 0),
+        ] {
+            let mut vm = traced_interpreter(&functions, budget);
+            let frame = ReplayFrame { depth, ..ROOT_FRAME };
+            let mut stack = Vec::new();
+            let status = vm.function(0, &mut [Word::default(); 64], frame, &mut stack);
+            assert_eq!(status.as_ref().map(|()| ()).map_err(String::as_str), expected);
+            assert_eq!(stack, words);
+            assert_eq!((vm.stats.instructions, vm.stats.ticks, vm.fuel, vm.stats.peak_calls),
+                (attempts, paid, budget - paid, peak_calls));
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            assert_eq!(steps.len() as u64, attempts);
+            if let Some(first) = steps.first() {
+                assert_eq!((first.id, first.frame, first.ticks, first.stack_len), (0, frame, 0, 0));
+                if budget == 0 {
+                    assert!(first.after.is_none());
+                } else {
+                    assert_eq!(first.after.unwrap().next, Some(1));
+                    assert_eq!(checked_selector_frame(&functions, steps, 0, 0, frame, 0), Ok((2, 1)));
+                }
+            }
+        }
+
+        // The public entry uses three startup ticks and requires a zero word.
+        assert_eq!(replay(&functions, src, 3).err().unwrap(), "fn 0, source byte 12: tick limit exceeded");
+        assert_eq!(replay(&functions, src, 4).err().unwrap(), "main returned 7, expected 0");
+    }
+
+    #[test]
+    fn root_finish_is_unreachable_after_a_child_store_or_save_error() {
+        for (src, budget, message, id, frame, expected) in [
+            (b"fn child x | y : x >y y ; fn main | : 99 42 child drop drop 0 ;".as_slice(),
+                7, "fn 0, source byte 19: tick limit exceeded", 1,
+                ReplayFrame { pc: 1, depth: 2, base: 1 }, &[literal(99), literal(42)][..]),
+            (b"fn main | : 0 2 save 0 ;".as_slice(),
+                8, "fn 0, source byte 16: invalid buffer handle 0", 0,
+                ReplayFrame { pc: 2, depth: 1, base: 0 }, &[][..]),
+        ] {
+            let fs = source::parse(src).unwrap();
+            assert_eq!(replay(&fs, src, budget).err().unwrap(), message);
+            let mut root = omega64lang_core::procedure::begin_replay(&fs, src, budget).unwrap();
+            let mut vm = traced_interpreter(&fs, root.fuel);
+            vm.bytes = src;
+            vm.heap = root.heap;
+            vm.trace = Trace::from_segment(root.segment);
+            assert_eq!(root.id, id);
+            let failure = vm.function(id, &mut root.slots, root.frame, &mut root.stack).unwrap_err();
+            assert_eq!(failure, message);
+            assert_eq!(root.stack, expected);
+            assert_eq!((vm.stats.ticks, vm.fuel), (budget - 3, 0));
+            assert_eq!(vm.files, ReplayOutputs { rust: None, nodes: None });
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            let last = steps.last().unwrap();
+            assert_eq!((last.id, last.frame), (0, frame));
+            assert!(last.after.is_none());
+            if id == 1 { assert!(steps[2].after.is_none()); }
+        }
+    }
+
+    #[test]
+    fn fail_stops_the_successful_edge_prefix() {
+        let src = b"fn main | : `x` fail 0 ;";
+        let functions = source::parse(src).unwrap();
+        omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
+        let budget = 4;
+        let mut vm = traced_interpreter(&functions, budget);
+        vm.bytes = src;
+        let mut stack = Vec::new();
+        let error = vm.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+        assert_eq!(error, "fn 0, source byte 16: fail: x");
+        assert!(stack.is_empty());
+        assert_eq!((vm.stats.instructions, vm.stats.ticks, vm.fuel, vm.stats.peak_calls), (2, 3, 1, 1));
+
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let [text, fail] = steps.as_slice() else { panic!("expected text and fail attempts") };
+        assert_eq!((text.id, text.frame_start, text.frame, text.ticks, text.stack_len),
+            (0, 0, ROOT_FRAME, 0, 0));
+        let after = text.after.unwrap();
+        assert_eq!((after.next, after.ticks, after.end), (Some(1), 1, 1));
+        assert_eq!((fail.id, fail.frame_start, fail.frame, fail.ticks, fail.stack_len),
+            (0, 0, ReplayFrame { pc: 1, ..ROOT_FRAME }, 1, 1));
+        assert!(fail.after.is_none());
+
+        // drop has the same stack effect and charge as the claimed fail edge.
+        let mut with_drop = source::parse(src).unwrap();
+        with_drop[0].code[1].kind = Kind::Op(22);
+        let mut forged = traced_interpreter(&with_drop, budget);
+        forged.bytes = src;
+        forged.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut Vec::new()).unwrap();
+        let steps = &forged.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(checked_selector_frame(&with_drop, steps, 0, 0, ROOT_FRAME, 0), Ok((4, 4)));
+        assert_eq!(checked_selector_frame(&functions, steps, 0, 0, ROOT_FRAME, 0),
+            Err("fail cannot complete selector step 1".into()),
+            "actual VM: {error}; stack {stack:?}, {} ticks spent, {} left; text edge to pc {:?} at tick {}",
+            vm.stats.ticks, vm.fuel, after.next, after.ticks);
+    }
+
+    #[test]
+    fn recorded_numeric_prefix_commits_only_the_actual_result() {
+        for (op, zero_error, value) in [
+            ("div", "division by zero", 3),
+            ("rem", "remainder by zero", 1),
+        ] {
+            let result_word = [Word { value, origin: Some((0, 0)) }];
+            let left_operand = [literal(7)];
+            let fuel_error = Some("tick limit exceeded");
+            // The two literals cost two ticks. Arithmetic then charges one
+            // to start, one per operand, and one to publish the result.
+            for (lhs, rhs, budget, error, spent, words, rows) in [
+                (1, 0, 6, Some(zero_error), 5, &[][..], 0),
+                (7, 2, 4, fuel_error, 4, &left_operand[..], 0),
+                (7, 2, 5, fuel_error, 5, &[][..], 1),
+                (7, 2, 6, None, 6, &result_word[..], 1),
+            ] {
+                let src = format!("fn main | : {lhs} {rhs} {op} ;");
+                let functions = source::parse(src.as_bytes()).unwrap();
+                omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
+                let mut vm = traced_interpreter(&functions, budget);
+                vm.bytes = src.as_bytes();
+                let mut stack = Vec::new();
+                let status = vm.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut stack);
+                let context = format!("{src} with {budget} ticks");
+                assert_eq!(status.err(), error.map(|reason| format!("fn 0, source byte 16: {reason}")),
+                    "{context}: stack {stack:?}, {} spent, {} left", vm.stats.ticks, vm.fuel);
+                assert_eq!(stack, words, "{context}");
+
+                let steps = &vm.stats.selector.as_ref().unwrap().steps;
+                let attempts = if error.is_some() { 3 } else { 4 };
+                assert_eq!((steps.len(), vm.stats.instructions, vm.stats.ticks, vm.fuel),
+                    (attempts, attempts as u64, spent, budget - spent), "{context}");
+                for (pc, step) in steps.iter().enumerate() {
+                    assert_eq!((step.id, step.frame_start, step.frame),
+                        (0, 0, ReplayFrame { pc, ..ROOT_FRAME }), "{context}");
+                }
+                for (pc, step) in steps[..2].iter().enumerate() {
+                    let after = step.after.unwrap();
+                    assert_eq!((step.ticks, step.stack_len, after.next, after.ticks, after.end),
+                        (pc, pc, Some(pc + 1), pc + 1, pc + 1), "{context}");
+                }
+                let numeric = &steps[2];
+                assert_eq!((numeric.ticks, numeric.stack_len), (2, 2), "{context}");
+                if error.is_some() {
+                    assert!(numeric.after.is_none(), "{context}");
+                } else {
+                    let after = numeric.after.unwrap();
+                    assert_eq!((after.next, after.ticks, after.end), (Some(3), 6, 3), "{context}");
+                    let finish = &steps[3];
+                    let after = finish.after.unwrap();
+                    assert_eq!((finish.ticks, finish.stack_len, after.next, after.ticks, after.end),
+                        (6, 1, None, 6, 4), "{context}");
+                }
+
+                // With only the output tick missing, the K5 row still seals.
+                let k5 = vm.trace.finish().unwrap();
+                assert_eq!((k5.rows, k5.segments, k5.edges), (rows, rows as usize, 0), "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn record_failure_keeps_the_last_segment_and_the_source_position() {
+        use omega64lang_core::audit_rules::K5_ROWS;
+        let rejected = "scalar segment 1: Rule(0)";
+        for (body, pc, spent, bad, message) in [
+            ("1 0 div", 2, 5, false, "division by zero"),
+            ("1 0 rem", 2, 5, false, "remainder by zero"),
+            ("1 0 div", 2, 5, true, rejected),
+            ("1 if 0 drop end 1", 1, 2, true, rejected),
+            ("22 2 3 0 eval", 4, 9, true, rejected),
+        ] {
+            let src = format!("fn main | : {body} ;");
+            let functions = source::parse(src.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
+            let mut vm = traced_interpreter(&functions, spent + 1);
+            for row in 0..K5_ROWS {
+                vm.trace.row(22, [literal(0); 3], u64::from(bad && row == 0));
+            }
+            let mut stack = Vec::new();
+            let err = vm.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+            assert_eq!(err, format!("fn 0, source byte {}: {message}", functions[0].code[pc].pos));
+            assert_eq!((vm.stats.ticks, vm.fuel), (spent, 1));
+            assert!(stack.is_empty());
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            assert_eq!(steps.len(), pc + 1);
+            assert_eq!(steps[pc].frame.pc, pc);
+            assert!(steps[pc].after.is_none());
+            if bad {
+                assert_eq!(vm.trace.finish().unwrap_err(), rejected);
+            } else {
+                // This fixture appends directly, without reserving another
+                // segment. Only an already completed seal makes room here.
+                let first = vm.trace.row(22, [literal(0); 3], 0);
+                assert_eq!(first.origin, Some((1, 0)));
+                let stats = vm.trace.finish().unwrap();
+                assert_eq!((stats.rows, stats.segments), (K5_ROWS as u64 + 1, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn mode_replay_requires_both_ticks_and_rejects_the_default_nonzero_return() {
+        let src = b"fn main | : mode ;";
+        let functions = source::parse(src).unwrap();
+        for (budget, message) in [
+            (3, "fn 0, source byte 12: tick limit exceeded"),
+            (4, "fn 0, source byte 12: tick limit exceeded"),
+            (5, "main returned 3, expected 0"),
+        ] {
+            assert_eq!(replay(&functions, src, budget).err().as_deref(), Some(message),
+                "{budget} ticks");
+        }
+    }
+
+    #[test]
+    fn ordinary_subtraction_and_mode_keep_the_suspended_prefix() {
+        for (left, right, answer, total) in [(6, 3, 3, 80), (3, 6, u64::MAX-2, 74)] {
+            let src = format!("fn leaf | : {left} {right} minus mode drop ; fn main | : 77 leaf plus ;");
+            let fs = source::parse(src.as_bytes()).unwrap();
+            omega64lang_core::procedure::check_program(&fs, &PRIMITIVES).unwrap();
+            // Three literals, then four ticks for minus, two for mode,
+            // two to drop the mode and four for the caller's addition.
+            for (budget, stop, expected) in [
+                (5, Some(2), &[77, left][..]), (6, Some(2), &[77][..]),
+                (7, Some(3), &[77, answer][..]), (8, Some(3), &[77, answer][..]),
+                (9, Some(4), &[77, answer, 0][..]), (15, None, &[total][..]),
+            ] {
+                let mut vm = traced_interpreter(&fs, budget);
+                vm.stats.host_mode = Some(0);
+                vm.bytes = src.as_bytes();
+                let mut stack = vec![];
+                let status = vm.function(1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack);
+                if let Some(pc) = stop {
+                    assert_eq!(status.unwrap_err(),
+                        format!("fn 0, source byte {}: tick limit exceeded", fs[0].code[pc].pos));
+                    let last = vm.stats.selector.as_ref().unwrap().steps.last().unwrap();
+                    assert_eq!(last.frame, ReplayFrame { pc, depth: 2, base: 1 });
+                    assert!(last.after.is_none());
+                } else {
+                    status.unwrap();
+                }
+                assert_eq!((vm.stats.ticks, vm.fuel), (budget, 0));
+                assert_eq!(stack.iter().map(|w| w.value).collect::<Vec<_>>(), expected, "{src}, {budget}");
+                eprintln!("{left} {right} minus, ticks={budget}, stop={stop:?}, stack={stack:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mode_reads_preserve_the_caller_prefix_across_calls_and_branches() {
+        let src = b"fn read_mode | : mode ; fn route | : read_mode if 9 return end 7 ; \
+            fn main | : 22 2 3 0 eval read_mode route plus plus ;";
+        let functions = source::parse(src).unwrap();
+        let parent = Word { value: 5, origin: Some((0, 0)) };
+
+        // Four literals and eval cost 10; the first mode costs 2.
+        // The second mode costs 2, if and its chosen literal cost 1 each,
+        // and the two additions cost 4 each. Calls here take no arguments.
+        assert_eq!(replay(&functions, src, 27).err().as_deref(),
+            Some("main returned 17, expected 0"));
+
+        for (mode, value, answer) in [(None, 3, 17), (Some(0), 0, 12), (Some(1), 1, 15), (Some(2), 2, 16)] {
+            let word = Word { value, origin: None };
+            for (budget, id, frame, before, message, expected) in [
+                (12, 0, ReplayFrame { pc: 0, depth: 3, base: 2 }, 12,
+                    "fn 0, source byte 17: tick limit exceeded", &[parent, word][..]),
+                (13, 0, ReplayFrame { pc: 0, depth: 3, base: 2 }, 12,
+                    "fn 0, source byte 17: tick limit exceeded", &[parent, word][..]),
+                (14, 1, ReplayFrame { pc: 1, depth: 2, base: 2 }, 14,
+                    "fn 1, source byte 47: tick limit exceeded", &[parent, word, word][..]),
+            ] {
+                let context = format!("mode {mode:?}, {budget} ticks");
+                let mut vm = traced_interpreter(&functions, budget);
+                vm.stats.host_mode = mode;
+                let mut stack = Vec::new();
+                let error = vm.function(2, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+                assert_eq!(error, message, "{context}");
+                assert_eq!((vm.stats.ticks, vm.fuel), (budget, 0), "{context}");
+                assert_eq!(stack, expected, "{context}");
+                let steps = &vm.stats.selector.as_ref().unwrap().steps;
+                let last = steps.last().unwrap();
+                assert_eq!((last.id, last.frame, last.ticks), (id, frame, before), "{context}");
+                assert!(last.after.is_none(), "{context}");
+                let k5 = vm.trace.finish().unwrap();
+                assert_eq!((k5.rows, k5.edges), (1, 0), "{context}");
+            }
+
+            let mut vm = interpreter(&functions, 24);
+            vm.stats.host_mode = mode;
+            let mut stack = Vec::new();
+            vm.function(2, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap();
+            assert_eq!(stack, [Word { value: answer, origin: Some((0, 5)) }], "mode {mode:?}");
+            assert_eq!((vm.stats.ticks, vm.fuel), (24, 0), "mode {mode:?}");
+            let k5 = vm.trace.finish().unwrap();
+            assert_eq!((k5.rows, k5.edges), (6, 4), "mode {mode:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_row_and_host_mode_have_exact_committed_charges() {
+        let src = b"fn main | : 22 2 3 0 valid drop 22 2 3 0 eval mode drop ;";
+        let functions = source::parse(src).unwrap();
+        omega64lang_core::procedure::check_program(&functions, &PRIMITIVES).unwrap();
+        // Two groups of four words and a four-argument op, then three
+        // ordinary host operations (drop, mode, drop).
+        let budget = 2 * (4 + (1 + 4 + 1)) + 3 * 2;
+        let mut vm = traced_interpreter(&functions, budget);
+        let mut stack = Vec::new();
+        vm.function(0, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap();
+        // Both valid and eval record an in-domain row. Eval returns the
+        // second row's word with its origin.
+        assert_eq!(stack, [Word { value: 5, origin: Some((0, 1)) }]);
+        assert_eq!((vm.stats.ticks, vm.fuel), (budget, 0));
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(steps.len(), 14);
+        assert_eq!(checked_selector_frame(&functions, steps, 0, 0, ROOT_FRAME, 0), Ok((14, 26)));
+        assert_eq!(vm.trace.finish().unwrap().rows, 2);
+    }
+
+    #[test]
     fn nested_calls_count_success_edges_beyond_the_single_frame_bound() {
         let src = b"fn leaf | : 7 ;\nfn w0 | : leaf ;\nfn w1 | : w0 ;\nfn main | : w1 ;";
         let functions = source::parse(src).unwrap();
         let fuel = 1usize;
         let frame_len = functions.last().unwrap().code.len();
-        let mut vm = interpreter(&functions, fuel);
+        let mut vm = traced_interpreter(&functions, fuel);
         let mut stack = Vec::new();
         vm.function(functions.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack)
             .unwrap();
@@ -10653,6 +13123,24 @@ mod call_regressions {
         assert!(successful_edges > single_frame_bound);
         assert_eq!((vm.stats.ticks, vm.fuel, vm.stats.peak_calls), (1, 0, 4));
         assert_eq!(stack, [literal(7)]);
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(checked_selector_frame(&functions, steps, 0, 3, ROOT_FRAME, 0), Ok((8, 1)));
+
+        let mut empty = traced_interpreter(&functions, 0);
+        let mut stack = Vec::new();
+        let err = empty.function(3, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
+        assert_eq!(err, "fn 0, source byte 12: tick limit exceeded");
+        assert_eq!((empty.stats.instructions, empty.stats.ticks, empty.fuel, empty.stats.peak_calls),
+            (4, 0, 0, 4));
+        assert!(stack.is_empty());
+        let steps = &empty.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(steps.len(), 4);
+        for (i, step) in steps.iter().enumerate() {
+            assert_eq!((step.id, step.frame_start, step.frame, step.ticks, step.stack_len),
+                (3 - i, i, ReplayFrame { depth: i + 1, ..ROOT_FRAME }, 0, 0));
+            // Child entry committed even though the suspended Call never resumed.
+            assert!(step.after.is_none());
+        }
     }
 
     #[test]
@@ -10686,5 +13174,22 @@ mod call_regressions {
         assert_eq!((short.stats.instructions, short.stats.ticks, short.fuel), (29, 40, 0));
         assert_eq!(short.stats.loop_visits.get(&functions[0].code[loop_pc].pos), Some(&3));
         assert_ne!(short_stack.iter().map(|word| word.value).collect::<Vec<_>>(), [2]);
+
+        // 2 for initialization; 1+1+1+4+1+1+1+4+1 for the first turn.
+        let mut back = traced_interpreter(&functions, 2 + (1 + 1 + 1 + 4 + 1 + 1 + 1 + 4 + 1));
+        let mut slots = [Word::default(); 64];
+        let mut stack = Vec::new();
+        let failure = back.function(0, &mut slots, ROOT_FRAME, &mut stack).unwrap_err();
+        assert_eq!(failure, "fn 0, source byte 19: tick limit exceeded");
+        assert_eq!((back.stats.instructions, back.stats.ticks, back.fuel), (13, 17, 0));
+        assert_eq!(slots[0].value, 1);
+        assert!(stack.is_empty());
+        let steps = &back.stats.selector.as_ref().unwrap().steps;
+        let (end, head) = (&steps[11], &steps[12]);
+        assert_eq!(functions[0].code[end.frame.pc].kind, Kind::End(Some(loop_pc)));
+        let after = end.after.unwrap();
+        assert_eq!((end.ticks, after.ticks, after.next, after.end), (17, 17, Some(loop_pc), 12));
+        assert_eq!((head.frame.pc, head.ticks, head.stack_len), (loop_pc, 17, 0));
+        assert!(head.after.is_none());
     }
 }

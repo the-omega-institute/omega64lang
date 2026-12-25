@@ -5,7 +5,7 @@ use omega64lang_core::business_bounds::{
     MACHINE_FUEL_BOUND, ordinary_front_line_visits,
 };
 use omega64lang_core::front_guard::{
-    check_clock_row, check_operand_graph, check_preset_111, clock_selector_cost, may_reach_111,
+    clock_row_rest, check_operand_graph, check_preset_111, clock_selector_cost, may_reach_111,
     CLOCK_COVERED_FUEL, CLOCK_DISPATCH_FUEL,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -1801,7 +1801,7 @@ fn clock_trials_include_each_slot_at_its_proved_threshold() {
             let first = run(&source.replace("24320 >sel", "0 drop 24320 >sel"));
             assert_eq!(first.files, base.files);
             assert_eq!(first.stats.ticks - base.stats.ticks, if count >= 19 { 3 } else { 0 });
-            assert_eq!(base.files["program.rs"], b" 65280");
+            assert_eq!(base.files.rust.as_deref().unwrap(), b" 65280");
             assert_eq!(base.files, charged.files);
             assert_eq!(charged.stats.ticks - base.stats.ticks, if count == 22 { 3 } else { 0 });
         }
@@ -1863,7 +1863,7 @@ fn clock_meter_checks_short_prefix_cutoffs() {
         let test = Meter::parse(&input);
         let result = super::replay::replay(&test.functions, input.as_bytes(), FUEL_PER_ROW as usize);
         if valid {
-            assert_eq!(result.unwrap().files["program.rs"], b" 61184");
+            assert_eq!(result.unwrap().files.rust.as_deref().unwrap(), b" 61184");
         } else {
             assert!(result.err().unwrap().contains("tick limit exceeded"));
         }
@@ -2187,6 +2187,24 @@ fn ordinary_meter(meter: &Meter<'_>) -> (u64, u64, u64) {
     let per_byte = line_scan + fields_outer + fields_inner + number_digit;
     let per_line = line_end(0) + line_scan + fields_of(0, 0) + fields_outer + parse_line;
     let operand_row = parse_row_cost(meter, &calls);
+    let measured = omega64lang_core::front_guard::RowCharges {
+        field: fields_inner, number: number_end, parse: operand_row, render: render_row,
+    };
+    let id = |name: &str| meter.indices[name];
+    let paths = omega64lang_core::front_guard::RowPaths {
+        operation:id("operation_id"),width:id("width"),accepts:id("accepts"),compatible:id("compatible"),
+    };
+    let (row_quote,scan_quote) = omega64lang_core::front_guard::outside_row_charges(
+        &meter.functions,id("fields_of"),id("number"),id("parse_row"),id("layout"),id("render"),paths,
+        id("line_end"),id("parse"),
+    ).unwrap();
+    assert_eq!(row_quote,measured);
+    let scan = scan_quote.unwrap();
+    assert_eq!(scan,omega64lang_core::front_guard::ScanCharges {
+        line:line_scan,outer:fields_outer,digit:number_digit,line_fixed:line_end(0),
+        fields_fixed:fields_of(0,0),parse_line,
+    });
+    assert_eq!(scan.totals(measured),(per_byte as u128,per_line as u128));
     let row_outside_boards = 4 * fields_inner + 3 * number_end + operand_row + render_row;
     println!("outside {row_outside_boards} = 4*{fields_inner} + 3*{number_end} + {operand_row} + {render_row}");
     let per_row = row_outside_boards + board_row;
@@ -2207,14 +2225,12 @@ fn ordinary_meter(meter: &Meter<'_>) -> (u64, u64, u64) {
         kind => instruction_ticks(kind, &calls),
     }).sum::<u64>();
     assert_eq!(dispatch_ticks, CLOCK_DISPATCH_FUEL);
-    let rest = row_outside_boards.checked_add(before)
-        .and_then(|ticks| ticks.checked_add(after))
-        .expect("clock row rest price overflow");
+    let rest = clock_row_rest(before, after, row_outside_boards)
+        .expect("checked clock row exceeds FUEL_PER_ROW");
     // The child bound already includes its argument pops on entry.
     let clock_row = u128::from(rest) + u128::from(dispatch_ticks) + u128::from(calls[&clock]);
     let covered_row = u128::from(rest) + u128::from(CLOCK_DISPATCH_FUEL) + u128::from(CLOCK_COVERED_FUEL);
     println!("non-clock row {non_clock}, clock row {clock_row}, rest {rest}, covered row {covered_row}, selector spans {before}/{after}");
-    assert!(check_clock_row(rest), "checked clock row exceeds FUEL_PER_ROW");
     assert!(non_clock <= FUEL_PER_ROW);
     assert!(per_row <= FUEL_PER_ROW);
     println!("source byte {per_byte}, physical line {per_line}, row {per_row}, fixed {fixed}");
@@ -2349,7 +2365,7 @@ fn clock_row_rejects_a_field_helper_calling_a_non_leaf() {
 }
 
 #[test]
-fn clock_row_charges_the_price_change_in_a_nested_leaf() {
+fn outside_row_charges_the_price_change_in_a_nested_leaf() {
     let header = "fn sel_tag dest prefix row field index | :";
     let changed = clock_row_with_changed_helper(header, &format!("{header} 0 drop"));
     assert_eq!(ordinary_meter(&Meter::parse(&changed)), (551, 418, 5155));
@@ -2360,6 +2376,48 @@ fn clock_row_with_added_work(work: &str) -> String {
     let changed = COMPILER.replace(at, &format!("{work}{at}"));
     assert_ne!(changed, COMPILER);
     changed
+}
+
+#[test]
+fn clock_entry_checks_the_two_priced_spans_before_the_seed() {
+    // 29,240 - 23,933 - 15 - 551 - 415 leaves 4,326 ticks before
+    // allocating any work outside the selector. A push/drop costs three.
+    let exact = clock_row_with_added_work(&"0 drop ".repeat(1442));
+    let over = clock_row_with_added_work(&format!("{}x >x x >x ", "0 drop ".repeat(1441)));
+    for (input, tail) in [(&exact, 415 + 4326), (&over, 415 + 4327)] {
+        let meter = Meter::parse(input);
+        let parent = meter.indices["sel_column_proofs"];
+        let clock = meter.indices["clock_board"];
+        let span = super::clock_call(&meter.functions, parent, clock).unwrap();
+        assert_eq!(clock_selector_spans(&meter, &compiler_calls(&meter), span), Some((551, tail)));
+    }
+    // The two spans alone fit exactly. The shared parsing and rendering
+    // charge still makes this a full-row rejection.
+    assert_eq!(super::check_compiler_entry(exact.as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+    assert_eq!(super::check_compiler_entry(over.as_bytes()).unwrap_err(),
+        "compiler source: tick selector exceeds row budget");
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()), Ok(()));
+}
+
+#[test]
+fn clock_row_includes_outside_work_without_wrapping() {
+    use omega64lang_core::front_guard::RowCharges;
+    let entry = RowCharges { field: 86, number: 36, parse: 3328, render: 406 };
+    assert_eq!(entry.checked_rest(551,415),Some(5152));
+    for charges in [
+        RowCharges { field:u64::MAX, ..entry }, RowCharges { number:u64::MAX, ..entry },
+        RowCharges { parse:u64::MAX, ..entry }, RowCharges { render:u64::MAX, ..entry },
+    ] {
+        assert_eq!(charges.checked_rest(551,415),None);
+    }
+    assert_eq!(clock_row_rest(551, 415, 4186), Some(5152));
+    assert_eq!(clock_row_rest(551, 415 + 140, 4186), Some(5292));
+    assert_eq!(clock_row_rest(551, 415 + 141, 0), Some(1107));
+    assert_eq!(clock_row_rest(551, 415 + 141, 4186), None);
+    assert_eq!(clock_row_rest(u64::MAX, 1, 0), None);
+    assert_eq!(clock_row_rest(1, u64::MAX, 0), None);
+    assert_eq!(clock_row_rest(551, 415, u64::MAX), None);
 }
 
 #[test]
@@ -2419,6 +2477,249 @@ fn clock_row_accepts_the_exact_row_limit_with_added_work() {
     // A literal and drop cost 3. Reading and restoring x costs 2.
     let changed = clock_row_with_added_work(&format!("{}x >x ", "0 drop ".repeat(46)));
     assert_eq!(ordinary_meter(&Meter::parse(&changed)), (551, 415 + 140, 5152 + 140));
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()), Ok(()));
+}
+
+#[test]
+fn clock_entry_rejects_one_tick_over_with_parsing_and_rendering() {
+    let changed = clock_row_with_added_work(&"0 drop ".repeat(47));
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()), Ok(()));
+}
+
+#[test]
+fn clock_entry_tracks_calls_across_local_helper_renames() {
+    let rename = |text: &str| text.replace("fn compatible ", "fn compatiblx ")
+        .replace("get compatible not", "get compatiblx not")
+        .replace("operation_id", "operation_ix");
+    let changed = rename(COMPILER);
+    let original = Meter::new();
+    let other = Meter::parse(&changed);
+    assert_ne!(changed,COMPILER);
+    assert_eq!(original.functions.len(),other.functions.len());
+    for (a,b) in original.functions.iter().zip(&other.functions) {
+        assert!(a.code.iter().map(|i| i.kind).eq(b.code.iter().map(|i| i.kind)));
+    }
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()),Ok(()));
+    assert_eq!(super::check_compiler_entry(rename(&layout_with_call("0 drop x >x x >x")).as_bytes())
+        .unwrap_err(),"compiler source: tick row exceeds row budget");
+}
+
+#[test]
+fn clock_entry_prices_work_before_layout_initialization() {
+    let point = "2 >k\n  loop\n    op k views";
+    let add = |work: &str| COMPILER.replacen(point,&format!("{work} {point}"),1);
+    let changed = add("0 drop");
+    assert_ne!(changed,COMPILER);
+    assert_eq!(ordinary_meter(&Meter::parse(&changed)),(551,415,5155));
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()),Ok(()));
+    assert_eq!(super::check_compiler_entry(add(&"0 drop ".repeat(47)).as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+}
+
+#[test]
+fn scan_price_totals_cover_both_limits_without_wrapping() {
+    use omega64lang_core::front_guard::{RowCharges,ScanCharges};
+    let row = RowCharges { field:86, number:36, parse:3328, render:406 };
+    let base = ScanCharges { line:30, outer:105, digit:205, line_fixed:3, fields_fixed:8, parse_line:52 };
+    assert_eq!(base.totals(row),(426,198));
+    let full = ScanCharges { digit:212, parse_line:58, ..base };
+    assert_eq!(full.totals(row),(433,204));
+    assert_eq!(full.within_limits(row),(true,true));
+    assert_eq!(ScanCharges { digit:213, ..full }.within_limits(row),(false,true));
+    assert_eq!(ScanCharges { parse_line:59, ..full }.within_limits(row),(true,false));
+    assert_eq!(ScanCharges { line:u64::MAX, ..base }.within_limits(row),(false,false));
+    assert_eq!(ScanCharges { fields_fixed:u64::MAX, ..base }.within_limits(row),(true,false));
+    assert_eq!(base.within_limits(RowCharges { field:u64::MAX, ..row }),(false,true));
+}
+
+// The operation lookup is the call that fills op on entry to parse_row.
+// An unused suffix must not set the rate of number's digit lookup.
+#[test]
+fn scan_price_uses_the_operation_lookup_on_entry() {
+    // A valid operation and a physical line number are both nonzero.
+    // The failure branch must test the word stored by the lookup.
+    let line = COMPILER.replacen("op not if `unknown operation`","line not if `unknown operation`",1);
+    assert_ne!(line,COMPILER);
+    assert_eq!(super::check_compiler_entry(line.as_bytes()).unwrap_err(),
+        "compiler source: invalid operand scan or row arguments");
+    let early = COMPILER.replacen("at 45056 eq","at 0 eq",1);
+    assert_ne!(early,COMPILER);
+    assert_eq!(super::check_compiler_entry(early.as_bytes()).unwrap_err(),
+        "compiler source: invalid operand scan or row arguments");
+    let entry = COMPILER.replacen("names index fields 0 get operation_id",
+        "names index fields op get operation_id",1);
+    let wrong = entry.replacen("rows line push 0",
+        "rows line push 0 if names index fields 0 get digit drop drop drop end 0",1)
+        .replacen("b 48 minus return","b 48 minus 0 plus 0 plus return",1);
+    let meter = Meter::parse(&wrong);
+    let calls = compiler_calls(&meter);
+    assert_eq!(calls[&meter.indices["digit"]],141);
+    let row = &meter.functions[meter.indices["parse_row"]].code;
+    assert_eq!(row[17].kind,Kind::Call(meter.indices["operation_id"]));
+    assert_eq!(row[18].kind,Kind::Local(Local::Set(6)));
+    assert_eq!(super::check_compiler_entry(wrong.as_bytes()).unwrap_err(),
+        "compiler source: unpriced tick row parsing or rendering");
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()),Ok(()));
+}
+
+#[test]
+fn scan_price_requires_a_real_fee_for_the_digit_call() {
+    use omega64lang_core::front_guard::{outside_row_charges,RowPaths};
+    let mut meter = Meter::new();
+    let id = |name: &str| meter.indices[name];
+    let paths = RowPaths { operation:id("operation_id"),width:id("width"),
+        accepts:id("accepts"),compatible:id("compatible") };
+    let quote = |functions:&[Function]| outside_row_charges(
+        functions,id("fields_of"),id("number"),id("parse_row"),id("layout"),id("render"),
+        paths,id("line_end"),id("parse"),
+    ).unwrap();
+    let prior = quote(&meter.functions);
+    // A caller's helper selection must not shorten the digit price.
+    let mut same = paths;
+    same.operation = id("digit");
+    let charged = outside_row_charges(&meter.functions,id("fields_of"),id("number"),
+        id("parse_row"),id("layout"),id("render"),same,id("line_end"),id("parse")).unwrap();
+    assert_eq!(charged.1,prior.1);
+    let number = id("number");
+    let original = meter.functions[number].code[20].kind;
+    assert_eq!(original,Kind::Call(id("digit")));
+    // Isolate the fee check. A loop is not a priced scalar leaf.
+    meter.functions[number].code[20].kind = Kind::Call(id("line_end"));
+    assert_eq!(quote(&meter.functions),(prior.0,None));
+    meter.functions[number].code[20].kind = original;
+    assert_eq!(quote(&meter.functions),prior);
+}
+
+#[test]
+fn scan_price_preflight_keeps_the_byte_limit_and_first_error() {
+    let with_digit = |work: &str| COMPILER.replacen("b 48 minus return",work,1);
+    let cases = [
+        ("0 if end b 48 minus 0 plus return",433),
+        ("0 if 1 return end b 48 minus 0 plus return",434),
+        ("b 48 minus 0 plus 0 plus return",436),
+    ];
+    for (work,expected) in cases {
+        let changed = with_digit(work);
+        let meter = Meter::parse(&changed);
+        let calls = compiler_calls(&meter);
+        let price = |name, loops: &[u64]| meter.cost(name,loops,&calls);
+        let byte = price("line_end",&[1]) - price("line_end",&[0])
+            + price("fields_of",&[1,1]) - price("fields_of",&[0,0])
+            + price("number",&[1]) - price("number",&[0]);
+        assert_eq!(byte,expected);
+        let result = super::check_compiler_entry(changed.as_bytes());
+        if expected <= FUEL_PER_SOURCE_BYTE {
+            assert_eq!(result,Ok(()));
+            ordinary_meter(&meter);
+        } else {
+            assert_eq!(result.unwrap_err(),"compiler source: scan exceeds source byte budget");
+        }
+    }
+    let both = with_digit(cases[2].0).replace("line_end","line_end_old");
+    assert_eq!(super::check_compiler_entry(both.as_bytes()).unwrap_err(),
+        "compiler source: missing function line_end");
+    let renamed = COMPILER.replace("fn digit ","fn digix ").replace("get digit >d","get digix >d");
+    assert_ne!(renamed,COMPILER);
+    assert_eq!(super::check_compiler_entry(renamed.as_bytes()),Ok(()));
+    let both = clock_row_with_added_work(&"0 drop ".repeat(47))
+        .replacen("b 48 minus return",cases[2].0,1);
+    assert_eq!(super::check_compiler_entry(both.as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()),Ok(()));
+}
+
+#[test]
+#[should_panic(expected = "per_byte <= FUEL_PER_SOURCE_BYTE")]
+fn scan_price_meter_detects_more_digit_work_with_identical_output() {
+    // Keep the offsets in number's original failure report unchanged.
+    let changed = COMPILER.replacen("# Decimal and hexadecimal words.","# Base 10/16 nums.",1)
+        .replacen("b 48 minus return","b 48 minus 0 plus 0 plus return",1);
+    assert_eq!(changed.len(),COMPILER.len());
+    check_operand_scan_replay(&changed,["tick 3 2 0","tick 0000000000000003 2 0"]);
+    ordinary_meter(&Meter::parse(&changed));
+}
+
+#[test]
+fn clock_entry_preserves_operand_lookup_order() {
+    let changed = COMPILER.replace("line_end","line_end_old").replace("fields_of","fields_of_old");
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()).unwrap_err(),
+        "compiler source: missing function line_end");
+}
+
+fn layout_with_call(after: &str) -> String {
+    let point = "views 0 get >x views 1 get >y";
+    COMPILER.replacen(point,&format!("0 digit drop {after} {point}"),1)
+}
+
+#[test]
+fn clock_entry_prices_early_return_helpers() {
+    // The meter charges all three guarded returns of digit, even when
+    // only one is taken. Include the caller's push and drop as well.
+    let exact = layout_with_call("x >x x >x x >x");
+    let m = Meter::parse(&exact);
+    let calls = compiler_calls(&m);
+    assert_eq!(calls[&m.indices["digit"]],131);
+    assert_eq!(parse_row_cost(&m,&calls),3468);
+    assert_eq!(ordinary_meter(&m),(551,415,5292));
+    assert_eq!(super::check_compiler_entry(exact.as_bytes()),Ok(()));
+}
+
+#[test]
+fn clock_entry_rejects_one_tick_over_with_a_priced_helper() {
+    let over = layout_with_call("0 drop x >x x >x");
+    let m = Meter::parse(&over);
+    assert_eq!(parse_row_cost(&m,&compiler_calls(&m)),3469);
+    assert_eq!(super::check_compiler_entry(over.as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+}
+
+#[test]
+#[should_panic(expected = "checked clock row exceeds FUEL_PER_ROW")]
+fn clock_entry_meter_rejects_one_tick_over_with_a_priced_helper() {
+    ordinary_meter(&Meter::parse(&layout_with_call("0 drop x >x x >x")));
+}
+
+#[test]
+fn clock_entry_prices_work_before_the_layout_loop_once() {
+    let point = "2 >k\n  loop\n    op k views";
+    let add = |work: &str| COMPILER.replacen(point,
+        &format!("2 >k {work}\n  loop\n    op k views"),1);
+    let changed = add("0 drop");
+    assert_ne!(changed,COMPILER);
+    assert_eq!(super::check_compiler_entry(changed.as_bytes()),Ok(()));
+    assert_eq!(ordinary_meter(&Meter::parse(&changed)),(551,415,5155));
+    assert_eq!(super::check_compiler_entry(add("0 >k").as_bytes()).unwrap_err(),
+        "compiler source: unpriced tick row parsing or rendering");
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()),Ok(()));
+}
+
+#[test]
+fn clock_entry_prices_layout_work_and_checks_its_counter() {
+    let point = "views 0 get >x views 1 get >y";
+    let add = |work: &str| COMPILER.replacen(point,&format!("{work}{point}"),1);
+    let exact = add(&format!("{}x >x ", "0 drop ".repeat(46)));
+    assert_eq!(ordinary_meter(&Meter::parse(&exact)),(551,415,5292));
+    assert_eq!(super::check_compiler_entry(exact.as_bytes()),Ok(()));
+    let over = add(&"0 drop ".repeat(47));
+    assert_eq!(super::check_compiler_entry(over.as_bytes()).unwrap_err(),
+        "compiler source: tick row exceeds row budget");
+    let counter = "k 1 plus 3 rem >k";
+    for (from,change) in [
+        (counter,"k 1 plus 4 rem >k"), (counter,"k 1 plus 3 rem >k 2 >k"),
+        ("k 1 eq if break end","k 1 eq if 0 >op end k 1 eq if break end"),
+        ("views 0 get >x","views 1 get >x"),
+        ("views 0 get >x","0 >op views 0 get >x"),
+        ("views 0 get >x","0 >views views 0 get >x"),
+        ("op 7 eq if 4 return end","op 7 eq if 5 return end"),
+        ("x 8 eq if y >x end","x 8 eq if x >x end"),
+    ] {
+        let bad = COMPILER.replacen(from,change,1);
+        assert_eq!(super::check_compiler_entry(bad.as_bytes()).unwrap_err(),
+            "compiler source: unpriced tick row parsing or rendering");
+    }
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()),Ok(()));
 }
 
 #[test]
@@ -2455,8 +2756,8 @@ fn replay_columns(input: &str) -> (String, String) {
 
 fn replay_artifacts(input: &str) -> (String, String, String) {
     let run = replay_column_run(COMPILER, input);
-    let spec = String::from_utf8(run.files["program.rs"].clone()).unwrap();
-    let joined = String::from_utf8(run.files["program.nodes"].clone()).unwrap();
+    let spec = String::from_utf8(run.files.rust.unwrap()).unwrap();
+    let joined = String::from_utf8(run.files.nodes.unwrap()).unwrap();
     let (proof, nodes) = joined.split_once('\0').unwrap();
     (spec, proof.to_owned(), nodes.to_owned())
 }
@@ -2812,7 +3113,7 @@ fn clock_only_100_covers_each_wide_alignment() {
         let test = Meter::parse(&source);
         let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
-        assert_eq!(run.files["program.rs"], b" 65280", "wide alignment {shift}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), b" 65280", "wide alignment {shift}");
     }
 }
 
@@ -2835,7 +3136,7 @@ fn clock_only_100_rolls_packed_prefixes_without_spilling() {
         let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
         let flag: &[u8] = if first.is_some() { b" 4096" } else { b" 0" };
-        assert_eq!(run.files["program.rs"], flag, "{a}/{b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), flag, "{a}/{b}");
     }
 }
 
@@ -2852,7 +3153,7 @@ fn clock_hard_skips_runs_with_an_arbitrary_low_tail() {
     );
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize).unwrap();
-    assert_eq!(run.files["program.rs"], b" 24320");
+    assert_eq!(run.files.rust.as_deref().unwrap(), b" 24320");
     let code = &test.functions[test.indices["clock_hard"]].code;
     assert!(code.iter().filter(|ins| ins.kind == Kind::Loop)
         .all(|ins| !run.stats.loop_visits.contains_key(&ins.pos)));
@@ -2884,7 +3185,7 @@ fn clock_hard_finishes_101_after_reduced_prefixes() {
                 }
             }
         });
-        assert_eq!(run.files["program.rs"], format!(" {expected}").as_bytes(), "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), format!(" {expected}").as_bytes(), "{a} / {b}");
         let visits = test.functions[test.indices["clock_hard"]].code.iter()
             .filter(|ins| ins.kind == Kind::Loop)
             .map(|ins| run.stats.loop_visits.get(&ins.pos).copied().unwrap_or(0)).sum::<usize>();
@@ -2919,15 +3220,15 @@ fn clock_last_counts_the_reduction_that_supplies_111() {
         super::replay::replay(&test.functions, bytes.as_bytes(), COMPILER_FUEL as usize).unwrap()
     };
     let base = run(&src);
-    assert_eq!(base.files["program.rs"], b" 65280");
+    assert_eq!(base.files.rust.as_deref().unwrap(), b" 65280");
     let trial = "n b meet n b minus meet if 32768 return end";
     let charged = run(&src.replace(trial, &format!("0 drop {trial}")));
     assert_eq!(charged.stats.ticks - base.stats.ticks, 3);
     assert_eq!(charged.files, base.files);
     let omitted = run(&src.replace(trial, ""));
-    assert_eq!(omitted.files["program.rs"], b" 32512");
+    assert_eq!(omitted.files.rust.as_deref().unwrap(), b" 32512");
     let skipped = run(&src.replace("a 2 shr b lt if p b clock_111", "a 3 shr b lt if p b clock_111"));
-    assert_eq!(skipped.files["program.rs"], b" 32512");
+    assert_eq!(skipped.files.rust.as_deref().unwrap(), b" 32512");
 }
 
 #[test]
@@ -2974,7 +3275,7 @@ fn clock_hard_checks_111_across_unreduced_prefixes() {
             if k != 0 { actual |= row.inputs.contains(&[1, 1, 1]); }
         });
         assert_eq!(added, actual, "{a} / {b}");
-        assert_eq!(run.files["program.rs"], if added { b" 65280" } else { b" 32512" }, "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), if added { b" 65280" } else { b" 32512" }, "{a} / {b}");
         let code = &test.functions[test.indices["clock_111"]].code;
         let entry = code.iter().find(|ins| ins.kind == Kind::Loop).unwrap();
         let count = run.stats.loop_visits.get(&entry.pos).copied().unwrap_or(0);
@@ -3020,7 +3321,7 @@ fn clock_hard_visits_two_narrow_prefixes_per_iteration() {
                 }
             }
         });
-        assert_eq!(run.files["program.rs"], format!(" {expected}").as_bytes(), "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), format!(" {expected}").as_bytes(), "{a} / {b}");
         let visits = test.functions[test.indices["clock_hard"]].code.iter()
             .filter(|ins| ins.kind == Kind::Loop)
             .map(|ins| run.stats.loop_visits.get(&ins.pos).copied().unwrap_or(0)).sum::<usize>();
@@ -3070,7 +3371,7 @@ fn clock_hard_matches_restoring_trials_for_each_initial_mask() {
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
-    assert_eq!(run.files["program.rs"], expected.as_bytes());
+    assert_eq!(run.files.rust.as_deref().unwrap(), expected.as_bytes());
 }
 
 #[test]
@@ -3092,7 +3393,7 @@ fn clock_short_combines_proved_prefix_runs_without_loop_visits() {
         let test = Meter::parse(&source);
         let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
             .unwrap();
-        assert_eq!(run.files["program.rs"], format!(" {want}").as_bytes(), "{a} / {b}");
+        assert_eq!(run.files.rust.as_deref().unwrap(), format!(" {want}").as_bytes(), "{a} / {b}");
         assert!(test.functions[test.indices["clock_slots"]].code.iter()
             .filter(|ins| ins.kind == Kind::Loop)
             .all(|ins| !run.stats.loop_visits.contains_key(&ins.pos)), "{a} / {b}");
@@ -3112,7 +3413,7 @@ fn clock_short_witnesses_110_before_scanning_the_prefixes() {
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
-    assert_eq!(run.files["program.rs"], b" 32512");
+    assert_eq!(run.files.rust.as_deref().unwrap(), b" 32512");
     assert!(run.stats.ticks < 4_800, "{} ticks", run.stats.ticks);
 }
 
@@ -3848,7 +4149,7 @@ fn actual_machine_body_replays_under_bound() {
             (harness.indices["machine"], 0),
         ]));
         let ticks = run.stats.ticks as u64 - without_machine;
-        assert_eq!(run.files["program.rs"], expected.as_bytes());
+        assert_eq!(run.files.rust.as_deref().unwrap(), expected.as_bytes());
         assert!(ticks <= MACHINE_FUEL_BOUND);
         counts.push(ticks);
         if allocations == 5 {
@@ -3864,33 +4165,33 @@ fn actual_machine_body_replays_under_bound() {
 }
 
 #[cfg(test)]
-const PUBLICATION_NATIVE_WORDS: &[(&str, &str, &str, &str)] = &[
-    ("fuel", "0", "1", "self.fuel"),
-    ("set_fuel", "1", "0", "self.fuel=a"),
-    ("argv", "0", "0", "self.args=std::env::args().collect()"),
-    ("argc", "0", "1", "self.args.len() as u64"),
-    ("destination", "1", "0", "self.dest=std::path::PathBuf::from(&self.args[a as usize])"),
-    ("no_leaf", "0", "1", "u64::from(self.dest.file_name().is_none())"),
-    ("occupied", "0", "1", "u64::from(self.dest.symlink_metadata().is_ok())"),
+const PUBLICATION_NATIVE_WORDS: &[(&str, u64, u64, &str)] = &[
+    ("fuel", 0, 1, "self.fuel"),
+    ("set_fuel", 1, 0, "self.fuel=a"),
+    ("argv", 0, 0, "self.args=std::env::args().collect()"),
+    ("argc", 0, 1, "self.args.len() as u64"),
+    ("destination", 1, 0, "self.dest=std::path::PathBuf::from(&self.args[a as usize])"),
+    ("no_leaf", 0, 1, "u64::from(self.dest.file_name().is_none())"),
+    ("occupied", 0, 1, "u64::from(self.dest.symlink_metadata().is_ok())"),
     (
-        "stage_path", "1", "0",
+        "stage_path", 1, 0,
         r#"self.stage=self.dest.with_file_name(format!(".omega64lang-{}-{}.tmp",std::process::id(),a))"#,
     ),
-    ("same_path", "0", "1", "u64::from(self.stage==self.dest)"),
-    ("make_dir", "0", "0", "self.io=std::fs::create_dir(&self.stage)"),
+    ("same_path", 0, 1, "u64::from(self.stage==self.dest)"),
+    ("make_dir", 0, 0, "self.io=std::fs::create_dir(&self.stage)"),
     (
-        "io_exists", "0", "1",
+        "io_exists", 0, 1,
         "u64::from(self.io.as_ref().is_err_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists))",
     ),
-    ("files", "0", "1", "self.files.len() as u64"),
-    ("file_keys", "0", "0", "self.keys=self.files.keys().cloned().collect()"),
-    ("select_key", "1", "0", "self.name=self.keys[a as usize].clone()"),
+    ("files", 0, 1, "self.files.len() as u64"),
+    ("file_keys", 0, 0, "self.keys=self.files.keys().cloned().collect()"),
+    ("select_key", 1, 0, "self.name=self.keys[a as usize].clone()"),
     (
-        "write_file", "0", "0",
+        "write_file", 0, 0,
         "self.io=std::fs::write(self.stage.join(&self.name),&self.files[&self.name])",
     ),
     (
-        "rename_failed", "0", "1",
+        "rename_failed", 0, 1,
         concat!(
             "u64::from(unsafe{renameat2(",
             "-100,CString::new(self.stage.as_os_str().as_bytes()).unwrap().as_ptr(),",
@@ -3898,14 +4199,14 @@ const PUBLICATION_NATIVE_WORDS: &[(&str, &str, &str, &str)] = &[
             "1)}!=0)",
         ),
     ),
-    ("capture_error", "0", "0", "self.io=Err(std::io::Error::last_os_error())"),
+    ("capture_error", 0, 0, "self.io=Err(std::io::Error::last_os_error())"),
     (
-        "remove_stage", "0", "0",
+        "remove_stage", 0, 0,
         "drop(std::fs::remove_dir_all(&self.stage).or_else(|_|std::fs::remove_dir(&self.stage)))",
     ),
-    ("io_failed", "0", "1", "u64::from(self.io.is_err())"),
-    ("report_io", "0", "0", r#"eprintln!("{}",self.io.as_ref().unwrap_err())"#),
-    ("exit_error", "0", "0", "std::process::exit(1)"),
+    ("io_failed", 0, 1, "u64::from(self.io.is_err())"),
+    ("report_io", 0, 0, r#"eprintln!("{}",self.io.as_ref().unwrap_err())"#),
+    ("exit_error", 0, 0, "std::process::exit(1)"),
 ];
 
 #[cfg(test)]
@@ -3913,6 +4214,25 @@ fn publication_system_words() -> &'static str {
     let meter = Meter::new();
     let index = meter.indices["system_words"];
     &meter.bytes[meter.functions[index].pos..meter.functions[index + 1].pos]
+}
+
+fn publication_rules(compiler: &str) -> Result<(), String> {
+    let meter = Meter::parse(compiler);
+    let table = super::replay::native_vocabulary(
+        compiler, &meter.functions, meter.indices["runtime"], meter.indices["native"],
+    )?;
+    for &(word, take, give, expression) in PUBLICATION_NATIVE_WORDS {
+        let mut matches = table.iter().filter(|row| row.0 == word.as_bytes());
+        let Some((_, inputs, outputs, body)) = matches.next() else {
+            return Err(format!("native template missing for {word}"));
+        };
+        if matches.next().is_some() || *inputs != take || *outputs != give
+            || body != expression.as_bytes()
+        {
+            return Err(format!("native template differs for {word}"));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -3938,18 +4258,83 @@ fn publication_fuel_matches_native_runtime() {
     );
     assert!(runtime.contains("fuel 0 eq if `step limit` exit_error end fuel 1 minus set_fuel 0"));
     assert!(runtime.contains(&format!("{COMPILER_FUEL} 3 minus set_fuel")));
-    source::native_rules(publication_system_words().as_bytes(), PUBLICATION_NATIVE_WORDS)
-        .expect("publication native bindings in target.o64 system_words");
+    publication_rules(COMPILER)
+        .expect("publication native bindings passed by runtime");
+}
+
+#[test]
+fn publication_native_rules_reject_shadowing_in_runtime() {
+    let changed = COMPILER.replacen(
+        "buf >n buf >t n t arithmetic drop n t system_words drop",
+        concat!(
+            "buf >n buf >t n t `remove_stage` 0 0 `drop(())` binding drop ",
+            "n t arithmetic drop n t system_words drop",
+        ),
+        1,
+    );
+    assert_ne!(changed, COMPILER);
+
+    // The real lowerer uses the first registration, so the later correct
+    // binding does not restore the cleanup in the generated io_check.
+    for (compiler, cleanup) in [
+        (
+            COMPILER,
+            concat!("drop(std::fs::remove_dir_all(&self.stage)", ".or_else(|_|std::fs::remove_dir(&self.stage)));"),
+        ),
+        (changed.as_str(), "drop(());"),
+    ] {
+        let meter = Meter::parse(compiler);
+        let prefix = &compiler[..meter.functions.last().unwrap().pos];
+        let harness = format!(
+            "{prefix}fn main | rust : buf >rust rust runtime drop `program.rs` rust save 0 ;\n"
+        );
+        let functions = source::parse(harness.as_bytes()).unwrap();
+        let run = super::replay::replay(&functions, harness.as_bytes(), COMPILER_FUEL as usize)
+            .unwrap();
+        let rust = std::str::from_utf8(run.files.rust.as_deref().unwrap()).unwrap();
+        let (_, methods) = rust.split_once("fn io_check(").unwrap();
+        let (io_check, _) = methods.split_once("fn read_into(").unwrap();
+        let cleanup_at = io_check.find(cleanup).unwrap_or_else(|| panic!("{io_check}"));
+        let report_at = io_check.find("eprintln!(\"{}\",self.io.as_ref().unwrap_err());").unwrap();
+        assert!(cleanup_at < report_at, "{io_check}");
+        assert_eq!(io_check.contains("std::fs::remove_dir"), compiler == COMPILER);
+        println!("io_check selected {cleanup}");
+    }
+
+    assert_eq!(
+        publication_rules(&changed),
+        Err("native template differs for remove_stage".into()),
+    );
+}
+
+#[test]
+fn publication_native_rules_reject_wrong_runtime_table() {
+    let call = "system_source rust 1 n t native drop";
+    assert_eq!(COMPILER.matches(call).count(), 1);
+    for (replacement, error) in [
+        ("system_source rust 1 buf buf native drop", "native template missing for fuel"),
+        ("system_source rust 1 t n native drop", "native names and rules do not align"),
+        ("0 drop", "runtime must pass exactly one method vocabulary to native"),
+    ] {
+        let changed = COMPILER.replacen(call, replacement, 1);
+        assert_eq!(publication_rules(&changed), Err(error.into()), "{replacement}");
+    }
 }
 
 #[test]
 fn publication_native_rules_reject_miswired_words() {
     let words = publication_system_words();
+    // arithmetic runs first and shares both buffers with system_words.
+    let earlier = COMPILER.replacen("fn arithmetic n t | :",
+        "fn arithmetic n t | : n t `remove_stage` 0 0 `drop(())` binding drop", 1);
+    assert_eq!(publication_rules(&earlier).unwrap_err(), "native template differs for remove_stage");
     let same_path = words.lines().find(|line| line.contains("`same_path`")).unwrap();
     let duplicate = format!("{same_path}\n{same_path}");
+    let hidden = format!("  n t `remove_stage` 0 0 `drop(())` binding 0 plus drop\n{same_path}");
     let commented_out = format!("# {same_path}");
     for (word, original, replacement) in [
         ("same_path", same_path, duplicate.as_str()),
+        ("remove_stage", same_path, hidden.as_str()),
         ("same_path", "self.stage==self.dest", "self.stage!=self.dest"),
         ("write_file", "self.stage.join(&self.name)", "self.dest.join(&self.name)"),
         ("rename_failed", "self.dest.as_os_str()", "self.stage.as_os_str()"),
@@ -3965,12 +4350,12 @@ fn publication_native_rules_reject_miswired_words() {
     ] {
         assert_eq!(words.matches(original).count(), 1, "{word}: {original}");
         let changed = words.replacen(original, replacement, 1);
-        let error = source::native_rules(changed.as_bytes(), PUBLICATION_NATIVE_WORDS).unwrap_err();
+        let error = publication_rules(&COMPILER.replacen(words, &changed, 1)).unwrap_err();
         assert!(error.ends_with(&format!("native template differs for {word}")), "{error}");
     }
     let changed = words.replacen(same_path, &commented_out, 1);
     assert_eq!(
-        source::native_rules(changed.as_bytes(), PUBLICATION_NATIVE_WORDS).unwrap_err(),
+        publication_rules(&COMPILER.replacen(words, &changed, 1)).unwrap_err(),
         "native template missing for same_path",
     );
 }
@@ -4069,6 +4454,18 @@ fn ordinary_front_accounts_for_the_eof_guard() {
 
 #[test]
 fn ordinary_front_index_resolves_the_catalogue_and_rejects_collisions() {
+    // Both have the same stack effect. A constant true would accept
+    // plvs as plus even though the two byte sequences differ.
+    for (from,to) in [
+        ("get word same if op return","get drop 1 if op return"),
+        ("AF00B>00M0H00K002","AE00B>00M0H00K002"),
+    ] {
+        let changed = COMPILER.replacen(from,to,1);
+        assert_ne!(changed,COMPILER);
+        assert_eq!(super::check_compiler_entry(changed.as_bytes()),
+            Err("compiler source: invalid operand scan or row arguments".to_owned()),"{from}");
+    }
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()),Ok(()));
     use std::fmt::Write;
     use omega64lang_core::business_input::{NAMES, check_operation_index};
 
@@ -4117,7 +4514,7 @@ fn ordinary_front_index_resolves_the_catalogue_and_rejects_collisions() {
     let test = Meter::parse(&source);
     let run = super::replay::replay(&test.functions, source.as_bytes(), COMPILER_FUEL as usize)
         .unwrap();
-    assert_eq!(run.files["program.rs"], expected.as_bytes());
+    assert_eq!(run.files.rust.as_deref().unwrap(), expected.as_bytes());
     let error = replay_front(COMPILER, "plus 0 0 0\n# skip\nplvs 0 0 0", COMPILER_FUEL as usize)
         .unwrap_err();
     assert!(error.ends_with("unknown operation on line 3"), "{error}");
@@ -4176,7 +4573,7 @@ fn replay_number(compiler: &str, input: &[u8], start: usize, base: u64)
     let result = super::replay::replay(&meter.functions, source.as_bytes(), COMPILER_FUEL as usize)?;
     let number = &meter.functions[meter.indices["number"]];
     let loop_pos = number.code.iter().find(|i| matches!(i.kind, Kind::Loop)).unwrap().pos;
-    let value = std::str::from_utf8(&result.files["program.rs"]).unwrap().parse().unwrap();
+    let value = std::str::from_utf8(result.files.rust.as_deref().unwrap()).unwrap().parse().unwrap();
     Ok((value, result.stats.loop_visits[&loop_pos]))
 }
 

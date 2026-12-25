@@ -19,12 +19,11 @@ mod tests;
 mod meter;
 
 use omega64lang_core::audit_rules::first_difference;
+use omega64lang_core::procedure::ARTIFACT_LIMIT;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
-
-const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 
 // verus-boundary 5e46859bc0fa22f288456231cb20ff097207a75167ac67e5a4ac784eec1aa813 从文件起始坐标调用首差诊断。
 fn compare(subject: &str, expected: &[u8], actual: &[u8]) -> Result<(), String> {
@@ -72,45 +71,59 @@ fn byte_mismatch(
     format!("{subject}: line {line}, byte {offset}: expected {expected}, got {actual}")
 }
 
-// verus-boundary 4d1b229e4bd5273b408ac59b2a5ec6f28a57b18a1cf14d3e689536d60b1612ec 拒绝 v1 前导行，要求非空前缀及独立标记行。将原始源码重新编码的节点和标记起始的用户区与候选逐字节比较。运行时前缀由 audit 中的独立重放全量比对。
-fn check_binding(
-    program: &[source::Function],
-    input: &[u8],
-    rust: &[u8],
-    nodes: &[u8],
-) -> Result<(), String> {
+// verus-boundary c02f33ca88984c528d4bff529926c6fd6b26673b71e23eea5440e983a0ae8e74 定位非空运行时前缀后的独立标记行，拒绝旧版前导行。
+fn user_offset(rust: &[u8]) -> Result<usize, String> {
     if rust.starts_with(b"use omega_host::H;\n") {
         return Err("program.rs: legacy v1 prologue".into());
     }
-    let marker = source::USER_FUNCTIONS.as_bytes();
-    let user_start = rust
-        .windows(marker.len())
+    let marker = omega64lang_core::procedure_render::USER_FUNCTIONS;
+    rust.windows(marker.len())
         .enumerate()
         .find(|&(at, line)| at > 0 && rust[at - 1] == b'\n' && line == marker)
         .map(|(at, _)| at)
-        .ok_or("program.rs: missing runtime prefix or standalone user function marker")?;
-    let (canonical_rust, canonical_nodes) = source::render(program, input, ARTIFACT_LIMIT)?;
-    compare("source -> program.nodes", &canonical_nodes, nodes)?;
-    compare(
-        "source -> program.rs user functions",
-        &canonical_rust,
-        &rust[user_start..],
-    )
+        .ok_or_else(|| "program.rs: missing runtime prefix or standalone user function marker".into())
 }
 
-// verus-boundary dff59775498748a7780ded8a24a285a2f00c956f2bba4cee17ef09a47f681f6d 从原始 S 解析并以 mode=3 独立重放。按重放所存的字节核对整个 program.rs（含运行时前缀）和 program.nodes。分段闭合结果和错误由重放返回。
+#[cfg(test)]
+fn check_binding(program: &[source::Function], input: &[u8], rust: &[u8], nodes: &[u8])
+    -> Result<(), String>
+{
+    let user = &rust[user_offset(rust)?..];
+    omega64lang_core::procedure_render::check(program, input, ARTIFACT_LIMIT, user, nodes)
+        .map_err(|e| binding_error(e, user, nodes))
+}
+
+// verus-boundary 6cdd8df1e42855e6690e4076a0743e13ca294e078783dee54b81a59213c9ccab 将已拒绝的节点、用户区或编码失败转为首差和源位置。错误路径不能改判为成功。
+fn binding_error(error: omega64lang_core::procedure_render::BindingFault, user: &[u8], nodes: &[u8])
+    -> String
+{
+    use omega64lang_core::procedure_render::{BindingFault, RenderFault};
+    match error {
+        BindingFault::Nodes(expected) => compare("source -> program.nodes", &expected, nodes)
+            .err().unwrap_or_else(|| "node binding rejected".into()),
+        BindingFault::Rust(expected) => compare("source -> program.rs user functions", &expected, user)
+            .err().unwrap_or_else(|| "user function binding rejected".into()),
+        BindingFault::Render(e) => match e {
+            RenderFault::Empty => "empty program".into(),
+            RenderFault::ArtifactLimit => "canonical output exceeds artifact size limit".into(),
+            RenderFault::RustLimit => "canonical Rust exceeds artifact size limit".into(),
+            RenderFault::Text(pos) => format!("source byte {pos}: invalid text range"),
+            RenderFault::Frame(pos, kind) => {
+                let name = match kind {
+                    source::Kind::Else(_) => "if",
+                    source::Kind::Break(_) => "loop",
+                    _ => "control",
+                };
+                format!("source byte {pos}: missing {name} frame")
+            }
+        },
+    }
+}
+
+// verus-boundary 9d4d8709225bb4b62838f467abe346d41770346d498c27ee9ea65dbe60efbf44 解析一次输入并传递同一函数图、源、完整文件和用户区起点。
 fn audit(input: &[u8], rust: &[u8], nodes: &[u8]) -> Result<replay::Run, String> {
     let program = source::parse(input)?;
-    check_binding(&program, input, rust, nodes)?;
-    let run = replay::replay(&program, input, replay::TICK_LIMIT)?;
-    for (name, actual) in [("program.rs", rust), ("program.nodes", nodes)] {
-        let replayed = run
-            .files
-            .get(name)
-            .ok_or_else(|| format!("replay did not save {name}"))?;
-        compare(&format!("replay -> {name}"), replayed, actual)?;
-    }
-    Ok(run)
+    replay::audit(&program, input, rust, user_offset(rust)?, nodes)
 }
 
 // verus-boundary 23e8d996249aa0e19ef9bc693e80644cfd9a4385c91d50cd4dfaf74676f9beed 从操作系统路径读取原始字节，最多读取上限加一字节，超限或打开、读取失败时返回路径和错误。
@@ -150,11 +163,11 @@ fn clock_call(program:&[source::Function],parent:usize,clock:usize)
 
 // Check the staged compiler once, before the seed runs. Generic mode-3
 // replay still accepts other programs. The parser rejects duplicate names.
-// verus-boundary 73d8186603959f38176c68d996b1aa903a86d164e4e69e612f834636486e3a29 从同一份源码解析函数名与调用位置，交给分段发布、行参数、tick 分派、选择器计价、试减图、操作数读取与诊断检查器，返回首项协议错误。
+// verus-boundary d4829bede1f1124003ef399ce88463fdeceb5fb764bf32fffcffee5b7ebb9db9 从同一份源码解析函数名与调用位置，交给分段发布、运行时入口、行参数、tick 分派、选择器计价、试减图、操作数读取及整行、扫描字节与物理行预算检查器，返回首项协议错误。
 fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     use omega64lang_core::front_guard::{
-        check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows,
-        check_selector_prices,
+        check_clock_graph, check_operand_graph, check_ordered_publication, check_render_rows, check_render_runtime,
+        check_selector_prices, outside_input_call, outside_row_charges, RowPaths, SelectorPriceFault,
     };
     let program = source::parse(input)?;
     let names = program.iter()
@@ -177,21 +190,49 @@ fn check_compiler_entry(input: &[u8]) -> Result<(), String> {
     if sites.next().is_some() || !check_render_rows(&program, parse, render, parent, pc) {
         return Err("compiler source: invalid parse or column proof arguments".into());
     }
+    if !check_render_runtime(&program, input, render, id("machine")?) {
+        return Err("compiler source: invalid render runtime initialization".into());
+    }
     let clock = id("clock_board")?;
     let (head,call,end) = clock_call(&program,parent,clock)
         .map_err(|e| format!("compiler source: {e}"))?;
-    if !check_selector_prices(&program,parent,id("node_fields")?,head,call,end) {
-        return Err("compiler source: unpriced tick selector or invalid field loop".into());
-    }
+    let (before,after) = check_selector_prices(&program,parent,id("node_fields")?,head,call,end)
+        .map_err(|fault| match fault {
+            SelectorPriceFault::Unpriced => "compiler source: unpriced tick selector or invalid field loop",
+            SelectorPriceFault::OverBudget => "compiler source: tick selector exceeds row budget",
+        })?;
     if !check_clock_graph(&program,clock,id("not")?,id("append_word")?,id("clock_trials")?,
         id("guard_set")?,id("increments")?,id("sum_digits")?,id("div_board")?,
         id("div_used")?,id("clock_slots")?,id("clock_hard")?) {
         return Err("compiler source: invalid clock board or trial graph".into());
     }
-    if !check_operand_graph(&program,parse,id("line_end")?,id("fields_of")?,id("parse_row")?,
-        id("not")?,id("number")?,id("width")?,id("accepts")?,input,id("on_line")?,id("layout")?) {
+    // Preserve the operand check's left-to-right diagnostics while retaining
+    // the same declaration IDs for the row price.
+    let line_end = id("line_end")?;
+    let fields = id("fields_of")?;
+    let row = id("parse_row")?;
+    let not = id("not")?;
+    let number = id("number")?;
+    let width = id("width")?;
+    let accepts = id("accepts")?;
+    let on_line = id("on_line")?;
+    let layout = id("layout")?;
+    if !check_operand_graph(&program,parse,line_end,fields,row,
+        not,number,width,accepts,input,on_line,layout) {
         return Err("compiler source: invalid operand scan or row arguments".into());
     }
+    let unpriced = "compiler source: unpriced tick row parsing or rendering";
+    let paths = RowPaths {
+        operation: outside_input_call(&program[row].code,false).ok_or(unpriced)?.0,
+        compatible: outside_input_call(&program[layout].code,true).ok_or(unpriced)?.0,
+        width, accepts,
+    };
+    let (charges,scan) = outside_row_charges(&program,fields,number,row,layout,render,paths,line_end,parse)
+        .ok_or(unpriced)?;
+    charges.checked_rest(before,after).ok_or("compiler source: tick row exceeds row budget")?;
+    let (byte,line) = scan.ok_or("compiler source: unpriced source scan")?.within_limits(charges);
+    if !byte { return Err("compiler source: scan exceeds source byte budget".into()); }
+    if !line { return Err("compiler source: scan exceeds physical line budget".into()); }
     Ok(())
 }
 

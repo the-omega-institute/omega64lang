@@ -5,8 +5,7 @@ use super::*;
 use crate::meter::COMPILER;
 use crate::source;
 use omega64lang_core::mode_heap::{launch_heap, ModeFault, ModeHeap, MEMORY};
-use omega64lang_core::procedure::{numeric_step, raw_step, NumericFault};
-use omega64lang_core::scalar_closure::expansion::Expansion;
+use omega64lang_core::procedure::{dispatch, numeric_step, raw_step, NumericFault};
 use omega64lang_core::scalar_closure::{empty_segment, ReplaySegment, SealFault};
 
 const GENESIS_BYTES: usize = 25993;
@@ -65,9 +64,8 @@ impl<'a> Business<'a> {
                         .map_err(|e| format!("fn {id}, source byte {}: {e}", instruction.pos))?,
                 _ => {}
             }
-            let segment = &mut self.segment;
             match dispatch(stack, &mut frame, function.code.len(), &mut self.fuel, instruction.kind,
-                |word| segment.expand(Expansion::Condition(word)).map(|_| ())).map_err(sealed)?
+                &mut self.segment).0.map_err(sealed)?
             {
                 ReplayProgress::Moved => {}
                 ReplayProgress::Returned => return Ok(()),
@@ -150,7 +148,7 @@ fn word_cells(source: &str) -> (Result<()>, usize) {
     let functions = source::parse(COMPILER.as_bytes()).unwrap();
     let mut vm = Interpreter {
         functions: &functions, bytes: COMPILER.as_bytes(), heap: empty_replay_heap(),
-        files: BTreeMap::new(), fuel: TICK_LIMIT - 3, trace: Trace::new(), stats: Stats::default(),
+        files: ReplayOutputs { rust: None, nodes: None }, fuel: TICK_LIMIT - 3, trace: Trace::new(), stats: Stats::default(),
     };
     vm.stats.host_mode = Some(0);
     vm.allocate(source.as_bytes()).unwrap();
@@ -197,7 +195,9 @@ fn self_mode_repeats_the_production_counters() {
     let run = replay(&functions, COMPILER.as_bytes(), TICK_LIMIT).unwrap();
     let mut vm = Business::launch(&functions, COMPILER.as_bytes(), 3, COMPILER.as_bytes(), b"");
     vm.main().unwrap();
-    assert_eq!(vm.files, run.files);
+    assert_eq!(vm.files.len(), 2);
+    assert_eq!(vm.files["program.rs"].as_slice(), run.files.rust.as_deref().unwrap());
+    assert_eq!(vm.files["program.nodes"].as_slice(), run.files.nodes.as_deref().unwrap());
     let (_, peak, debit) = vm.heap.counters();
     assert_eq!((peak, debit), (run.stats.peak_cells, 8 * run.stats.charged_cells));
     assert_eq!(vm.heap.buffers().len() - 1, run.stats.buffers);
@@ -321,7 +321,7 @@ fn accounting_functions_of_the_runtime_agree_with_the_heap() {
         heap.apply(Kind::Op(12), b"", &[]).unwrap();
         let mut vm = Interpreter {
             functions: &functions, bytes: program.as_bytes(), heap: empty_replay_heap(),
-            files: BTreeMap::new(), fuel: TICK_LIMIT, trace: Trace::new(), stats: Stats::default(),
+            files: ReplayOutputs { rust: None, nodes: None }, fuel: TICK_LIMIT, trace: Trace::new(), stats: Stats::default(),
         };
         for _ in 0..10 { vm.allocate(&[]).unwrap(); }
         let free = |heap: &ModeHeap| (omega64lang_core::buffer_rules::MEMORY_BYTES - heap.counters().2) as u64;

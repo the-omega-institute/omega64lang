@@ -545,7 +545,7 @@ pub open spec fn transition(s:&ReplaySegment,t:&ReplaySegment,e:Expansion,r:Rece
     }
 }
 
-proof fn after_reserve(s:&ReplaySegment,start:&ReplaySegment,e:Expansion,seal:Option<Seal>)
+pub(crate) proof fn after_reserve(s:&ReplaySegment,start:&ReplaySegment,e:Expansion,seal:Option<Seal>)
     requires s.shaped(), start.shaped(), ready(s,start,cost(e),Ok(seal)),
     ensures s.number() <= start.number(),
         sound(s) ==> sound(start),

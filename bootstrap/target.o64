@@ -20,7 +20,7 @@ fn system_words n t | :
   n t `vec_push` 2 0 `self.heap[a as usize].push(b)` binding drop
   n t `vec_cut` 2 0 `self.heap[a as usize].truncate(b as usize)` binding drop
   n t `vec_shrink` 1 0 `self.heap[a as usize].shrink_to_fit()` binding drop
-  n t `vec_same` 2 1 `u64::from(self.heap[a as usize]==self.heap[b as usize])` binding drop
+  n t `vec_same` 2 1 `(self.heap[a as usize]==self.heap[b as usize]) as u64` binding drop
   n t `byte_len` 1 1 `self.bytes[a as usize].len() as u64` binding drop
   n t `byte_get` 2 1 `u64::from(self.bytes[a as usize][b as usize])` binding drop
   n t `byte_put` 3 0 `self.bytes[a as usize][b as usize]=c as u8` binding drop

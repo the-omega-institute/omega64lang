@@ -13,7 +13,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::assert_seqs_equal;
 
-pub const ENTRY: &[u8; 11] = b"fn main(){\n";
+pub const ENTRY: &[u8; 11] = &[b'f', b'n', b' ', b'm', b'a', b'i', b'n', b'(', b')', b'{', b'\n'];
 pub const END: &[u8; 2] = &[b'}', b'\n'];
 pub const LET: &[u8; 5] = &[b'l', b'e', b't', b' ', b'v'];
 pub const CALL: &[u8; 8] = b"=m_row(\"";
@@ -47,7 +47,7 @@ verus! {
 
 // output_line emits the final byte separately from the row punctuation.
 pub(crate) proof fn finish_row_lf()
-    ensures FINISH_ROW@[2] == b'\n', END@[1] == b'\n',
+    ensures FINISH_ROW@[2] == b'\n', END@[1] == b'\n', ENTRY@[10] == b'\n',
 {}
 
 pub open spec fn letter_or_digit(c: u8) -> bool {
@@ -488,7 +488,7 @@ pub open spec fn exact_entry(bytes: Seq<u8>, nodes: Seq<RawNode>, names: Seq<Seq
         ==> other == canonical_statements(nodes)
 }
 
-proof fn unique_entry(bytes: Seq<u8>, nodes: Seq<RawNode>, names: Seq<Seq<u8>>)
+pub(crate) proof fn unique_entry(bytes: Seq<u8>, nodes: Seq<RawNode>, names: Seq<Seq<u8>>)
     requires decodes(bytes, canonical_statements(nodes), names),
     ensures exact_entry(bytes, nodes, names),
 {
@@ -670,9 +670,66 @@ proof fn body_prefix(rows: Seq<Statement>, labels: Seq<Seq<u8>>, n: nat)
     let k = entries(rows, labels, n).len() as int;
     assert_seqs_equal!(statement_body(rows, labels).take(k), full.take(k));
 }
+
+/// Keep expansion of the row grammar out of the byte scanner.
+#[verifier::spinoff_prover]
+proof fn decoded_row(actual: Seq<u8>, nodes: Seq<RawNode>, labels: Seq<Seq<u8>>,
+    row: int, offset: int)
+    requires
+        0 <= row < nodes.len(), 0 <= offset <= actual.len(),
+        actual.take(offset) == entries(canonical_statements(nodes), labels, row as nat),
+        decodes(actual, canonical_statements(nodes), labels),
+    ensures ({
+        let op = nodes[row].op;
+        let name = labels[op as int - 1];
+        let line = statement_bytes(statement(nodes[row], row), name);
+        &&& 1 <= op <= labels.len() && mnemonic(name)
+        &&& offset + line.len() <= actual.len()
+        &&& actual.subrange(offset, offset + line.len()) == line
+    }),
+{
+    let rows = canonical_statements(nodes);
+    assert(rows[row] == statement(nodes[row], row));
+    assert(offset == row_offset(rows, labels, row as nat));
+    statement_at(actual, rows, labels, row);
+    body_prefix(rows, labels, (row + 1) as nat);
+}
+
+#[verifier::spinoff_prover]
+proof fn matched_row(actual: Seq<u8>, nodes: Seq<RawNode>, labels: Seq<Seq<u8>>,
+    row: int, offset: int, end: int)
+    requires
+        0 <= row < nodes.len(), 0 <= offset <= end <= actual.len(),
+        1 <= nodes[row].op <= labels.len(),
+        actual.take(offset) == entries(canonical_statements(nodes), labels, row as nat),
+        actual.subrange(offset, end) == statement_bytes(statement(nodes[row], row),
+            labels[nodes[row].op as int - 1]),
+    ensures actual.take(end) == entries(canonical_statements(nodes), labels, (row + 1) as nat),
+{
+    let rows = canonical_statements(nodes);
+    assert(rows[row] == statement(nodes[row], row));
+    assert_seqs_equal!(actual.take(end), actual.take(offset) + actual.subrange(offset, end));
+}
+
+#[verifier::spinoff_prover]
+proof fn body_end(actual: Seq<u8>, rows: Seq<Statement>, labels: Seq<Seq<u8>>, offset: int)
+    requires 0 <= offset <= actual.len(),
+        actual.take(offset) == entries(rows, labels, rows.len()),
+    ensures
+        decodes(actual, rows, labels) ==> offset + END@.len() == actual.len()
+            && actual.subrange(offset, actual.len() as int) == END@,
+        actual.subrange(offset, actual.len() as int) == END@ ==> actual == statement_body(rows, labels),
+{
+    if decodes(actual, rows, labels) {
+        assert(offset == entries(rows, labels, rows.len()).len());
+        assert_seqs_equal!(actual.subrange(offset, actual.len() as int), END@);
+    }
+    assert_seqs_equal!(actual, actual.take(offset) + actual.subrange(offset, actual.len() as int));
+}
 }
 
 /// Scan the actual entry with the graph's raw operands, before resolving references.
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
         decodes(actual@, canonical_statements(nodes@), catalogue(names@)) ==> result.is_ok(),
@@ -713,10 +770,7 @@ fn check_body(actual: &[u8], nodes: &[RawNode], names: &[&[u8]]) -> Result<(), B
         #[cfg(verus_keep_ghost)]
         proof! {
             if decodes(actual@, rows, labels) {
-                assert(rows[row as int] == statement(nodes@[row as int], row as int));
-                assert(offset == row_offset(rows, labels, row as nat));
-                statement_at(actual@, rows, labels, row as int);
-                body_prefix(rows, labels, (row + 1) as nat);
+                decoded_row(actual@, nodes@, labels, row as int, offset as int);
             }
         }
         let node = nodes[row];
@@ -734,17 +788,14 @@ fn check_body(actual: &[u8], nodes: &[RawNode], names: &[&[u8]]) -> Result<(), B
         };
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert_seqs_equal!(actual@.take(end as int), actual@.take(offset as int) + actual@.subrange(offset as int, end as int));
+            matched_row(actual@, nodes@, labels, row as int, offset as int, end as int);
         }
         offset = end;
         row += 1;
     }
     #[cfg(verus_keep_ghost)]
     proof! {
-        if decodes(actual@, rows, labels) {
-            assert(offset == entries(rows, labels, rows.len()).len());
-            assert_seqs_equal!(actual@.subrange(offset as int, actual@.len() as int), END@);
-        }
+        body_end(actual@, rows, labels, offset as int);
     }
     let end = match compare_piece(actual, offset, END, Part::End) {
         Ok(end) => end,
@@ -756,10 +807,6 @@ fn check_body(actual: &[u8], nodes: &[RawNode], names: &[&[u8]]) -> Result<(), B
             offset: end,
             expected: None,
         }));
-    }
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert_seqs_equal!(actual@, actual@.take(offset as int) + actual@.subrange(offset as int, end as int));
     }
     Ok(())
 }
