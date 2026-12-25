@@ -1744,6 +1744,151 @@
       }
     },
     {
+      "path": "crates/omega64lang-core/src/front_guard/field_progress.rs",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "project:omega-core"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/omega64lang-core/src/lib.rs",
+            "operation": "verify.omega-core"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/omega64lang-core/src/front_guard/line_progress.rs",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "project:omega-core"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/omega64lang-core/src/lib.rs",
+            "operation": "verify.omega-core"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/omega64lang-core/src/front_guard/plain.rs",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "project:omega-core"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/omega64lang-core/src/lib.rs",
+            "operation": "verify.omega-core"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/omega64lang-core/src/front_guard/replay_link.rs",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "project:omega-core"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/omega64lang-core/src/lib.rs",
+            "operation": "verify.omega-core"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/omega64lang-core/src/front_guard/replay_link/whole_step.rs",
+      "owner": "omega-core",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:omega-certificate"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:rust-proof-policy-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "project:omega-core"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/omega64lang-core/src/lib.rs",
+            "operation": "verify.omega-core"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/omega64lang-core/src/procedure.rs",
       "owner": "omega-core",
       "surface": "product",
