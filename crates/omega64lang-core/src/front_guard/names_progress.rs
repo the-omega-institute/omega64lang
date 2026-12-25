@@ -1149,14 +1149,14 @@ proof fn nt_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, wrapper: Seq<u8>,
 verus! {
 /// The LF is a single cell; both Finish instructions leave the clock unchanged.
 proof fn nt_lf(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
-    requires nt_helpers(fs), p.id == 13, p.pc == 4, p.depth == 4, 41 < p.h.len(),
+    requires nt_helpers(fs), p.id == 13, p.pc == 4, p.depth <= 126, 41 < p.h.len(),
         p.x == Words::Put(41, Box::new(Words::Empty)),
     ensures p.run(fs, bytes, 6) == Turn::Go(q),
         q == (Plain { pc: 5, x: Words::Put(0, Box::new(Words::Empty)),
             h: p.h.update(41, p.h[41].push(10)), used: p.used + 1, paid: p.paid + 7, ..p }),
 {
     let e = Words::Empty;
-    let a = Plain { id: 5, pc: 0, x: e, l: seq![41u64], depth: 5, paid: p.paid + 1,
+    let a = Plain { id: 5, pc: 0, x: e, l: seq![41u64], depth: p.depth + 1, paid: p.paid + 1,
         rest: Frames::Above { id: 13, pc: 4, x: e, l: p.l, rest: Box::new(p.rest) }, ..p };
     assert(p.run(fs, bytes, 1) == Turn::Go(a)) by {
         reveal_with_fuel(top, 2);
@@ -1171,17 +1171,17 @@ proof fn nt_lf(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
 }
 
 proof fn nt_line(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, text: u64) -> (q: Plain)
-    requires nt_helpers(fs), p.id == 28, p.pc == 34, p.depth == 3,
-        fs[28].code@[34].kind == Kind::Call(13), 41 < text < p.h.len(),
+    requires nt_helpers(fs), 13 < p.id < fs.len(), p.pc < fs[p.id as int].code@.len(), p.depth <= 125,
+        fs[p.id as int].code@[p.pc as int].kind == Kind::Call(13), 41 < text < p.h.len(),
         p.x == Words::Put(text, Box::new(Words::Put(41, Box::new(Words::Empty)))),
     ensures p.run(fs, bytes, 14) == Turn::Go(q),
-        q == (Plain { pc: 35, x: Words::Put(0, Box::new(Words::Empty)),
+        q == (Plain { pc: (p.pc + 1) as usize, x: Words::Put(0, Box::new(Words::Empty)),
             h: p.h.update(41, (p.h[41] + p.h[text as int]).push(10)),
             used: p.used + p.h[text as int].len() + 1, paid: p.paid + 18, ..p }),
 {
     let e = Words::Empty;
-    let a = Plain { id: 13, pc: 0, x: e, l: seq![41u64, text], depth: 4, paid: p.paid + 2,
-        rest: Frames::Above { id: 28, pc: 34, x: e, l: p.l, rest: Box::new(p.rest) }, ..p };
+    let a = Plain { id: 13, pc: 0, x: e, l: seq![41u64, text], depth: p.depth + 1, paid: p.paid + 2,
+        rest: Frames::Above { id: p.id, pc: p.pc, x: e, l: p.l, rest: Box::new(p.rest) }, ..p };
     assert(p.run(fs, bytes, 1) == Turn::Go(a)) by {
         reveal_with_fuel(top, 3);
         reveal_with_fuel(Plain::run, 2);
@@ -1191,7 +1191,7 @@ proof fn nt_line(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, text: u64) -> (q: 
         used: p.used + p.h[text as int].len(), paid: a.paid + 6, ..a };
     assert(a.run(fs, bytes, 4) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 5); }
     let c = nt_lf(fs, bytes, b);
-    let q = Plain { pc: 35, x: Words::Put(0, Box::new(e)), h: c.h,
+    let q = Plain { pc: (p.pc + 1) as usize, x: Words::Put(0, Box::new(e)), h: c.h,
         used: c.used, paid: c.paid + 3, ..p };
     assert(c.run(fs, bytes, 3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 4); }
     assert(ext_equal(q.h, p.h.update(41, (p.h[41] + p.h[text as int]).push(10))));
@@ -1399,6 +1399,7 @@ pub(super) proof fn ordinary_native(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8
         r.3.l.len() == 12, r.3.l[0] == 1, r.3.l[1] == 6, r.3.l[2] == 7, r.3.l[3] == 41, r.3.l[4] == 42,
         r.1 == runtime_target(fs, r.3, 28), r.1.id == 28, r.1.pc == 0, r.1.h[41].len() == 0,
         r.1.run(fs, bytes, 373) == Turn::Go(r.2), native_ready(fs, r.1, r.2, source, wrapper, header),
+        42 < r.1.h.len(), r.1.h[41].len() == 0, named_at(r.1.h,7,names()),
         forall |i: nat| i < 373 ==> match (#[trigger] r.1.run(fs, bytes, i)) {
             Turn::Go(z) => z.id != 27, _ => false,
         },
@@ -2201,6 +2202,7 @@ pub(super) proof fn ordinary_tokens(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8
     ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
         forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
         native_ready(fs,r.1,r.2,source,wrapper,header),
+        42 < r.1.h.len(), r.1.h[41].len() == 0, named_at(r.1.h,7,names()),
         r.2.run(fs,bytes,r.3) == Turn::Go(r.4), tokens_ready(r.2,r.4,source+wrapper),
         r.4.id == 27, r.4.pc == 3, r.4.depth == 4, r.4.l.len() == 30,
         r.4.l[0] == r.1.h.len()+28, r.4.l[1] == 41, r.4.l[5] == r.2.h.len(),
@@ -2702,6 +2704,7 @@ pub(super) proof fn ordinary_declaration(fs: Seq<Function>, bytes: Seq<u8>, s: S
     ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
         forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
         native_ready(fs,r.1,r.2,source,wrapper,header),
+        42 < r.1.h.len(), r.1.h[41].len() == 0, named_at(r.1.h,7,names()),
         r.2.run(fs,bytes,r.3) == Turn::Go(r.4), tokens_ready(r.2,r.4,source+wrapper),
         r.4.run(fs,bytes,r.5) == Turn::Go(r.6), declaration_ready(r.4,r.6),
         r.6.id == 27, r.6.pc == 44, r.6.depth == 4, r.6.x == Words::Empty,
@@ -3297,6 +3300,7 @@ pub(super) proof fn ordinary_variables(fs: Seq<Function>, bytes: Seq<u8>, s: Seq
     ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
         forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
         native_ready(fs,r.1,r.2,source,wrapper,header),
+        42 < r.1.h.len(), r.1.h[41].len() == 0, named_at(r.1.h,7,names()),
         r.2.run(fs,bytes,r.3) == Turn::Go(r.4), tokens_ready(r.2,r.4,source+wrapper),
         r.4.run(fs,bytes,r.5) == Turn::Go(r.6), declaration_ready(r.4,r.6),
         r.6.run(fs,bytes,r.7) == Turn::Go(r.8), vars_ready(r.6,r.8),
@@ -3857,10 +3861,12 @@ pub(super) proof fn ordinary_arguments(fs: Seq<Function>, bytes: Seq<u8>, s: Seq
     ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
         forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
         native_ready(fs,r.1,r.2,source,wrapper,header),
+        42 < r.1.h.len(), r.1.h[41].len() == 0, named_at(r.1.h,7,names()),
         r.2.run(fs,bytes,r.3) == Turn::Go(r.4), tokens_ready(r.2,r.4,source+wrapper),
         r.4.run(fs,bytes,r.5) == Turn::Go(r.6), declaration_ready(r.4,r.6),
         r.6.run(fs,bytes,r.7) == Turn::Go(r.8), vars_ready(r.6,r.8),
         r.8.run(fs,bytes,r.9) == Turn::Go(r.10), args_ready(r.8,r.10),
+        77 < r.2.h.len() < r.4.h.len() < r.6.h.len() < r.10.h.len(),
         r.10.id == 27, r.10.pc == 136, r.10.depth == 4, fs[27].code@[136].kind == Kind::Call(25),
         r.10.x == header_args(41,(r.2.h.len()+2) as u64,1,1,0),
         r.10.l.len() == 30, r.10.l[0] == r.1.h.len()+28, r.10.l[1] == 41,
@@ -3910,5 +3916,517 @@ pub(super) proof fn ordinary_arguments(fs: Seq<Function>, bytes: Seq<u8>, s: Seq
     p.chain(fs,bytes,k+373+ns+n+t,d,u);
     carry(fs,bytes,500_000_000,v[8],p,Turn::Go(q),k+373+ns+n+t+u);
     (k,m,a,ns,b,n,c,t,d,u,q)
+}
+}
+
+verus! {
+proof fn hdr_start_bytes()
+    ensures (cells(seq![102u8,110,32])+cells(seq![110u8,111,116])).push(40) == cells(seq![102u8,110,32,110,111,116,40]),
+{
+    let a = seq![102u8,110,32];
+    let b = seq![110u8,111,116];
+    let out = seq![102u8,110,32,110,111,116,40];
+    assert forall |j:int| 0 <= j < 7 implies (#[trigger] out[j]) == (a+b).push(40)[j] by {
+        assert(j == 0 || j == 1 || j == 2 || j == 3 || j == 4 || j == 5 || j == 6);
+    }
+    assert(ext_equal(out,(a+b).push(40)));
+    cells_add(a,b);
+    assert(ext_equal(cells((a+b).push(40)),cells(a+b).push(40)));
+}
+
+/// Each special signature is guarded by a literal comparison with slot 1.
+pub(super) open spec fn hdr_start_test(c: Seq<Instruction>, bytes: Seq<u8>, pc: int, text: Seq<u8>) -> bool {
+    &&& 0 <= pc && pc+8 < c.len()
+    &&& c[pc].kind == Kind::Local(Local::Get(1)) && column_text(c[pc+1].kind,bytes,text)
+    &&& c[pc+2].kind == Kind::Op(20) && c[pc+3].kind == Kind::If((pc+8) as usize)
+}
+
+pub(super) open spec fn hdr_start_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let c = fs[25].code@;
+    &&& 25 < fs.len() && fs[25].args == 5 && fs[25].slots == 6 && 39 < c.len()
+    &&& c[0].kind == Kind::Local(Local::Get(0)) && column_text(c[1].kind,bytes,seq![102u8,110,32])
+    &&& c[2].kind == Kind::Op(17) && c[3].kind == Kind::Local(Local::Get(0))
+    &&& c[4].kind == Kind::Local(Local::Get(1)) && c[5].kind == Kind::Op(17)
+    &&& c[6].kind == Kind::Local(Local::Get(0)) && c[7].kind == Kind::Local(Local::Push(40))
+    &&& c[8].kind == Kind::Op(16)
+    &&& c[9].kind == Kind::Local(Local::Get(4)) && c[10].kind == Kind::If(15)
+    &&& hdr_start_test(c,bytes,15,seq![109u8,95,114,111,119])
+    &&& hdr_start_test(c,bytes,23,seq![116u8,101,120,116])
+    &&& hdr_start_test(c,bytes,31,seq![108u8,97,117,110,99,104])
+    &&& c[39].kind == Kind::Loop
+}
+
+pub(super) open spec fn hdr_start_heap(h: Seq<Seq<u64>>) -> Seq<Seq<u64>> {
+    h.update(41,h[41]+cells(seq![102u8,110,32,110,111,116,40])).push(cells(seq![102u8,110,32]))
+        .push(cells(seq![109u8,95,114,111,119])).push(cells(seq![116u8,101,120,116])).push(cells(seq![108u8,97,117,110,99,104]))
+}
+
+/// The existing output may already contain a header and a line break.
+proof fn hdr_start_write(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires hdr_start_code(fs,bytes), p.id == 25, p.pc == 0, p.x == Words::Empty,
+        p.l.len() == 6, p.l == seq![41u64,p.l[1],1,1,0,0], 41 < p.l[1] < p.h.len(), p.h.len() < u64::MAX,
+        p.h[p.l[1] as int] == cells(seq![110u8,111,116]),
+    ensures p.run(fs,bytes,11) == Turn::Go(q),
+        q == (Plain { pc: 15, paid: p.paid+17, used: p.used+10,
+            h: p.h.update(41,p.h[41]+cells(seq![102u8,110,32,110,111,116,40])).push(cells(seq![102u8,110,32])), ..p }),
+{
+    let first = cells(seq![102u8,110,32]);
+    let name = p.h[p.l[1] as int];
+    let h = p.h.push(first);
+    let a = Plain { pc: 3, h: h.update(41,p.h[41]+first), paid: p.paid+5, used: p.used+6, ..p };
+    assert(p.run(fs,bytes,3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,4); }
+    let b = Plain { pc: 6, h: a.h.update(41,a.h[41]+name), paid: a.paid+5, used: a.used+3, ..a };
+    assert(a.h[p.l[1] as int] == name);
+    assert(a.run(fs,bytes,3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,4); }
+    let q = Plain { pc: 15, h: b.h.update(41,b.h[41].push(40)), paid: b.paid+7, used: b.used+1, ..b };
+    assert(b.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    hdr_start_bytes();
+    assert(ext_equal(q.h[41],p.h[41]+(first+name).push(40)));
+    assert(ext_equal(q.h,p.h.update(41,p.h[41]+cells(seq![102u8,110,32,110,111,116,40])).push(first)));
+    a.chain(fs,bytes,3,b,5);
+    p.chain(fs,bytes,3,a,8);
+    q
+}
+
+proof fn hdr_start_skip(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, text: Seq<u8>) -> (q: Plain)
+    requires 25 < fs.len(), p.id == 25, p.pc <= 31, p.x == Words::Empty,
+        hdr_start_test(fs[25].code@,bytes,p.pc as int,text),
+        p.l.len() == 6, held(p.h,p.l[1]), p.h.len() < u64::MAX,
+        p.h[p.l[1] as int].len() != text.len(),
+    ensures p.run(fs,bytes,4) == Turn::Go(q),
+        q == (Plain { pc: (p.pc+8) as usize, h: p.h.push(cells(text)), paid: p.paid+7,
+            used: p.used+text.len(), ..p }),
+{
+    let q = Plain { pc: (p.pc+8) as usize, h: p.h.push(cells(text)), paid: p.paid+7,
+        used: p.used+text.len(), ..p };
+    assert(q.h[p.l[1] as int] == p.h[p.l[1] as int]);
+    assert(q.h[p.l[1] as int] != cells(text));
+    assert(p.run(fs,bytes,4) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,5); }
+    q
+}
+
+pub(super) proof fn hdr_start(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires hdr_start_code(fs,bytes), p.id == 25, p.pc == 0, p.depth == 5, p.x == Words::Empty,
+        p.l.len() == 6, p.l == seq![41u64,p.l[1],1,1,0,0], 41 < p.l[1] < p.h.len(), p.h.len()+8 <= u64::MAX,
+        p.h[p.l[1] as int] == cells(seq![110u8,111,116]),
+    ensures p.run(fs,bytes,23) == Turn::Go(q), p.leads(fs,bytes,Turn::Go(q)),
+        q == (Plain { pc: 39, h: hdr_start_heap(p.h), used: p.used+25, paid: p.paid+38, ..p }),
+{
+    let a = hdr_start_write(fs,bytes,p);
+    let b = hdr_start_skip(fs,bytes,a,seq![109u8,95,114,111,119]);
+    let c = hdr_start_skip(fs,bytes,b,seq![116u8,101,120,116]);
+    let q = hdr_start_skip(fs,bytes,c,seq![108u8,97,117,110,99,104]);
+    b.chain(fs,bytes,4,c,4);
+    a.chain(fs,bytes,4,b,8);
+    p.chain(fs,bytes,11,a,12);
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn hdr_param_left() -> Seq<u8> { seq![b'm', b'u', b't', b' ', b'r'] }
+
+pub(super) open spec fn hdr_param_right() -> Seq<u8> { seq![b':', b'u', b'6', b'4', b','] }
+
+pub(super) open spec fn hdr_param_text() -> Seq<u8> {
+    hdr_param_left() + seq![48u8] + hdr_param_right()
+}
+
+pub(super) open spec fn hdr_param_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let c = fs[25].code@;
+    &&& 25 < fs.len() && c.len() > 60
+    &&& c[39].kind == Kind::Loop && c[40].kind == Kind::Local(Local::Get(5))
+    &&& c[41].kind == Kind::Local(Local::Get(2)) && c[42].kind == Kind::Op(10)
+    &&& c[43].kind == Kind::If(46) && c[44].kind == Kind::Break(60)
+    &&& c[46].kind == Kind::Local(Local::Get(0)) && column_text(c[47].kind, bytes, hdr_param_left())
+    &&& c[48].kind == Kind::Op(17) && c[49].kind == Kind::Local(Local::Get(0))
+    &&& c[50].kind == Kind::Local(Local::Get(5)) && c[51].kind == Kind::Op(21)
+    &&& c[52].kind == Kind::Local(Local::Get(0)) && column_text(c[53].kind, bytes, hdr_param_right())
+    &&& c[54].kind == Kind::Op(17) && c[55].kind == Kind::Local(Local::Get(5))
+    &&& c[56].kind == Kind::Local(Local::Push(1)) && c[57].kind == Kind::Op(0)
+    &&& c[58].kind == Kind::Local(Local::Set(5)) && c[59].kind == Kind::End(Some(39))
+}
+
+/// The two literal instructions each allocate a buffer before copying it to the destination.
+proof fn hdr_param_literal(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, text: Seq<u8>) -> (q: Plain)
+    requires hdr_param_code(fs, bytes), p.id == 25, p.x == Words::Empty, p.l.len() == 6,
+        p.l[0] == 41, 41 < p.h.len() < u64::MAX,
+        (p.pc == 46 && text == hdr_param_left()) || (p.pc == 52 && text == hdr_param_right()),
+    ensures p.run(fs, bytes, 3) == Turn::Go(q),
+        q == (Plain { pc: (p.pc+3) as usize, h: p.h.push(cells(text)).update(41, p.h[41] + cells(text)),
+            used: p.used+10, paid: p.paid+5, ..p }),
+{
+    let a = Plain { pc: (p.pc+2) as usize, h: p.h.push(cells(text)), used: p.used+5,
+        x: Words::Put(p.h.len() as u64, Box::new(Words::Put(41, Box::new(Words::Empty)))),
+        paid: p.paid+2, ..p };
+    assert(p.run(fs, bytes, 2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 3); }
+    let q = Plain { pc: (p.pc+3) as usize, h: a.h.update(41, p.h[41] + cells(text)),
+        used: p.used+10, paid: p.paid+5, ..p };
+    assert(a.run(fs, bytes, 1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 2); }
+    p.chain(fs, bytes, 2, a, 1);
+    q
+}
+
+proof fn hdr_param_write(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires hdr_param_code(fs, bytes), p.id == 25, p.pc == 46, p.x == Words::Empty,
+        p.l.len() == 6, p.l[0] == 41, p.l[5] == 0,
+        41 < p.h.len(), p.h.len()+3 <= u64::MAX,
+    ensures p.run(fs, bytes, 9) == Turn::Go(q),
+        q == (Plain { pc: 55,
+            h: p.h.push(cells(hdr_param_left())).push(cells(hdr_param_right()))
+                .update(41, p.h[41] + cells(hdr_param_text())),
+            used: p.used+21, paid: p.paid+15, ..p }),
+{
+    let left = hdr_param_left();
+    let right = hdr_param_right();
+    let b = hdr_param_literal(fs, bytes, p, left);
+    let zero = seq![48u8];
+    assert(crate::business_render::decimal(0) == zero);
+    let c = Plain { pc: 52, h: b.h.update(41, b.h[41] + cells(zero)),
+        used: b.used+1, paid: b.paid+5, ..b };
+    assert(b.run(fs, bytes, 3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 4); }
+    let q = hdr_param_literal(fs, bytes, c, right);
+    cells_add(left, zero);
+    cells_add(left + zero, right);
+    assert(ext_equal(c.h[41], p.h[41] + cells(left + zero)));
+    assert(ext_equal(q.h[41], p.h[41] + cells(hdr_param_text())));
+    assert(ext_equal(q.h, p.h.push(cells(left)).push(cells(right)).update(41, q.h[41])));
+    b.chain(fs, bytes, 3, c, 3);
+    p.chain(fs, bytes, 3, b, 6);
+    q
+}
+
+proof fn hdr_param_finish(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires hdr_param_code(fs, bytes), p.id == 25, p.pc == 55, p.x == Words::Empty,
+        p.l.len() == 6, p.l[2] == 1, p.l[5] == 0,
+    ensures p.run(fs, bytes, 11) == Turn::Go(q),
+        q == (Plain { pc: 60, l: p.l.update(5, 1), paid: p.paid+15, ..p }),
+{
+    let e = Plain { pc: 39, l: p.l.update(5, 1), paid: p.paid+7, ..p };
+    assert(p.run(fs, bytes, 5) == Turn::Go(e)) by { reveal_with_fuel(Plain::run, 6); }
+    let q = Plain { pc: 60, paid: e.paid+8, ..e };
+    assert(e.run(fs, bytes, 6) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 7); }
+    p.chain(fs, bytes, 5, e, 6);
+    q
+}
+
+/// The first test enters the loop. The second exits with the parameter index equal to argc.
+#[verifier::spinoff_prover]
+pub(super) proof fn hdr_param(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires hdr_param_code(fs, bytes), p.id == 25, p.pc == 39, p.depth == 5, p.x == Words::Empty,
+        p.l.len() == 6, p.l[0] == 41, p.l[2] == 1, p.l[5] == 0,
+        41 < p.h.len(), p.h.len()+3 <= u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(q)), p.run(fs, bytes, 25) == Turn::Go(q),
+        q == (Plain { pc: 60, l: p.l.update(5, 1),
+            h: p.h.push(cells(hdr_param_left())).push(cells(hdr_param_right()))
+                .update(41, p.h[41] + cells(hdr_param_text())),
+            used: p.used+21, paid: p.paid+38, ..p }),
+{
+    let a = Plain { pc: 46, paid: p.paid+8, ..p };
+    assert(p.run(fs, bytes, 5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 6); }
+    let d = hdr_param_write(fs, bytes, a);
+    let q = hdr_param_finish(fs, bytes, d);
+    a.chain(fs, bytes, 9, d, 11);
+    p.chain(fs, bytes, 5, a, 20);
+    assert(p.run(fs, bytes, 25) == Turn::Go(q));
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn hdr_tail_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let c = fs[25].code@;
+    let d = fs[27].code@;
+    &&& 27 < fs.len() && fs[25].args == 5 && fs[25].slots == 6 && c.len() == 86
+    &&& c[60].kind == Kind::Local(Local::Get(0))
+    &&& column_text(c[61].kind,bytes,seq![41u8,45,62,117,54,52,123])
+    &&& c[62].kind == Kind::Call(13) && c[63].kind == Kind::Op(22)
+    &&& c[64].kind == Kind::Loop && c[65].kind == Kind::Local(Local::Get(5))
+    &&& c[66].kind == Kind::Local(Local::Get(3)) && c[67].kind == Kind::Op(10)
+    &&& c[68].kind == Kind::If(71) && c[69].kind == Kind::Break(84)
+    &&& c[84].kind == Kind::Local(Local::Push(0)) && c[85].kind == Kind::Finish
+    &&& 142 < d.len() && d[136].kind == Kind::Call(25) && d[137].kind == Kind::Op(22)
+    &&& d[138].kind == Kind::Local(Local::Push(0)) && d[139].kind == Kind::Local(Local::Set(18))
+    &&& d[140].kind == Kind::Op(12) && d[141].kind == Kind::Local(Local::Set(27))
+    &&& d[142].kind == Kind::Loop
+}
+
+proof fn hdr_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, name: u64) -> (q: Plain)
+    requires hdr_tail_code(fs,bytes), p.id == 27, p.pc == 136, p.depth == 4,
+        p.x == header_args(41,name,1,1,0),
+    ensures p.run(fs,bytes,1) == Turn::Go(q),
+        q == (Plain { id: 25, pc: 0, depth: 5, x: Words::Empty, l: seq![41u64,name,1,1,0,0],
+            rest: Frames::Above { id: 27, pc: 136, x: Words::Empty, l: p.l, rest: Box::new(p.rest) },
+            paid: p.paid+5, ..p }),
+{
+    let e = Words::Empty;
+    let q = Plain { id: 25, pc: 0, depth: 5, x: e, l: seq![41u64,name,1,1,0,0],
+        rest: Frames::Above { id: 27, pc: 136, x: e, l: p.l, rest: Box::new(p.rest) },
+        paid: p.paid+5, ..p };
+    assert(p.run(fs,bytes,1) == Turn::Go(q)) by {
+        reveal_with_fuel(top,6);
+        reveal_with_fuel(Plain::run,2);
+        assert(ext_equal(q.l,p.turn(fs,bytes)->Go_0.l));
+    }
+    q
+}
+
+/// Emit the exact suffix through output_line and its nested newline call.
+#[verifier::spinoff_prover]
+proof fn hdr_line(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires hdr_tail_code(fs,bytes), nt_helpers(fs), p.id == 25, p.pc == 60, p.depth == 5,
+        p.x == Words::Empty, p.l.len() == 6, p.l[0] == 41, 41 < p.h.len() < u64::MAX,
+    ensures p.run(fs,bytes,17) == Turn::Go(q), ({
+        let s = seq![41u64,45,62,117,54,52,123];
+        q == (Plain { pc: 64, h: p.h.push(s).update(41,(p.h[41]+s).push(10)),
+            paid: p.paid+22, used: p.used+15, ..p })
+    }),
+{
+    let s = seq![41u64,45,62,117,54,52,123];
+    let t = p.h.len() as u64;
+    let x = Words::Put(t,Box::new(Words::Put(41,Box::new(Words::Empty))));
+    let a = Plain { pc: 62, h: p.h.push(s), x, paid: p.paid+2, used: p.used+7, ..p };
+    assert(ext_equal(cells(seq![41u8,45,62,117,54,52,123]),s));
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    let b = nt_line(fs,bytes,a,t);
+    let q = Plain { pc: 64, h: b.h, paid: b.paid+2, used: b.used, ..p };
+    assert(b.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    a.chain(fs,bytes,14,b,1);
+    p.chain(fs,bytes,2,a,15);
+    q
+}
+}
+
+verus! {
+/// The second loop breaks at its first test. The returned zero is on
+/// the caller's stack, not a premise about the state after the call.
+proof fn hdr_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, parent: Plain) -> (q: Plain)
+    requires hdr_tail_code(fs,bytes), p.id == 25, p.pc == 64, p.depth == 5, p.x == Words::Empty,
+        p.l.len() == 6, p.l[3] == 1, p.l[5] == 1,
+        parent.id == 27, parent.pc == 136, parent.depth == 4,
+        p.rest == (Frames::Above { id: 27, pc: 136, x: Words::Empty, l: parent.l, rest: Box::new(parent.rest) }),
+    ensures p.run(fs,bytes,8) == Turn::Go(q),
+        q == (Plain { pc: 137, h: p.h, x: Words::Put(0,Box::new(Words::Empty)),
+            paid: p.paid+9, used: p.used, ..parent }),
+{
+    let x = Words::Put(0,Box::new(Words::Empty));
+    let a = Plain { pc: 69, paid: p.paid+8, ..p };
+    assert(p.run(fs,bytes,5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,6); }
+    let q = Plain { pc: 137, h: p.h, x, paid: p.paid+9, used: p.used, ..parent };
+    assert(a.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
+    p.chain(fs,bytes,5,a,3);
+    q
+}
+
+proof fn hdr_body(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires hdr_tail_code(fs,bytes), p.id == 27, p.pc == 137, p.l.len() == 30,
+        p.x == Words::Put(0,Box::new(Words::Empty)), p.h.len() < u64::MAX,
+    ensures p.run(fs,bytes,5) == Turn::Go(q),
+        q == (Plain { pc: 142, h: p.h.push(seq![]), x: Words::Empty,
+            l: p.l.update(18,0).update(27,p.h.len() as u64), paid: p.paid+7, ..p }),
+{
+    let q = Plain { pc: 142, h: p.h.push(seq![]), x: Words::Empty,
+        l: p.l.update(18,0).update(27,p.h.len() as u64), paid: p.paid+7, ..p };
+    assert(p.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn hdr_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    hdr_start_code(fs,bytes) && hdr_param_code(fs,bytes) && hdr_tail_code(fs,bytes)
+}
+
+/// Include the newline in the text consumed by the actual Rust writer.
+pub(super) open spec fn hdr_text() -> Seq<u64> {
+    ((cells(seq![102u8,110,32,110,111,116,40]) + cells(hdr_param_text()))
+        + seq![41u64,45,62,117,54,52,123]).push(10)
+}
+
+pub(super) open spec fn hdr_heap(h: Seq<Seq<u64>>) -> Seq<Seq<u64>> {
+    hdr_start_heap(h).push(cells(hdr_param_left())).push(cells(hdr_param_right()))
+        .push(seq![41u64,45,62,117,54,52,123]).update(41,h[41]+hdr_text()).push(seq![])
+}
+
+pub(super) open spec fn body_ready(p: Plain, q: Plain) -> bool {
+    let l = p.l.update(18,0).update(27,(p.h.len()+7) as u64);
+    q == (Plain { pc: 142, l, h: hdr_heap(p.h), x: Words::Empty,
+        paid: p.paid+119, used: p.used+61, ..p })
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn hdr_write(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, name: u64) -> (q: Plain)
+    requires hdr_code(fs,bytes), nt_helpers(fs), p.id == 27, p.pc == 136, p.depth == 4,
+        p.l.len() == 30, p.x == header_args(41,name,1,1,0), p.h.len()+8 <= u64::MAX,
+        41 < name < p.h.len(), p.h[name as int] == cells(seq![110u8,111,116]),
+    ensures p.run(fs,bytes,79) == Turn::Go(q), body_ready(p,q),
+{
+    let a = hdr_enter(fs,bytes,p,name);
+    let b = hdr_start(fs,bytes,a);
+    let c = hdr_param(fs,bytes,b);
+    let d = hdr_line(fs,bytes,c);
+    let e = hdr_return(fs,bytes,d,p);
+    let q = hdr_body(fs,bytes,e);
+    assert(ext_equal(q.h[41],p.h[41]+hdr_text()));
+    assert(ext_equal(q.h,hdr_heap(p.h)));
+    d.chain(fs,bytes,8,e,5);
+    c.chain(fs,bytes,17,d,13);
+    b.chain(fs,bytes,25,c,30);
+    a.chain(fs,bytes,23,b,55);
+    p.chain(fs,bytes,1,a,78);
+    q
+}
+}
+
+verus! {
+/// Re-establish the original dictionary from the empty output buffer at
+/// machine entry. A dictionary entry cannot alias that initial buffer.
+#[verifier::spinoff_prover]
+proof fn hdr_inputs(fs: Seq<Function>, m: Plain, a: Plain, b: Plain, c: Plain, p: Plain, q: Plain,
+    source: Seq<u8>, wrapper: Seq<u8>, header: Seq<u8>)
+    requires native_ready(fs,m,a,source,wrapper,header), 42 < m.h.len(),
+        m.h[41].len() == 0, named_at(m.h,7,names()),
+        tokens_ready(a,b,source+wrapper), declaration_ready(b,c),
+        body_ready(p,q), p.l.len() == 30, c.h.len() <= p.h.len(),
+        forall |i:int| 0 <= i < c.h.len() ==> #[trigger] p.h[i] == c.h[i],
+        p.l[3] == m.h.len(), entries(p.h,p.l[3] as int,15),
+        p.l[5] == a.h.len(), arg_words(p.h,a.h.len() as int),
+        p.h[41].len() == 68, named_at(p.h,p.l[14],syntax_words()),
+    ensures named_at(q.h,7,names()), named_at(q.h,q.l[14],syntax_words()),
+        entries(q.h,q.l[3] as int,15), arg_words(q.h,a.h.len() as int),
+        forall |j:int| 0 <= j < p.h.len() && j != 41 ==> #[trigger] q.h[j] == p.h[j],
+{
+    assert forall |j:int| 0 <= j < p.h.len() && j != 41 implies #[trigger] q.h[j] == p.h[j] by {}
+    retain_entries(p.h,q.h,p.l[3] as int,15);
+    assert forall |i:int| 0 <= i < m.h.len() && i != 41 implies #[trigger] q.h[i] == m.h[i] by {
+        assert(a.h[i] == m.h[i] && b.h[i] == a.h[i] && c.h[i] == b.h[i]);
+    }
+    dictionary_survives(m.h,q.h);
+    let t = a.h.len() as int;
+    assert(q.h[t] == p.h[t] && q.h[t+3] == p.h[t+3]);
+    assert(q.h[t+4] == p.h[t+4] && q.h[t+5] == p.h[t+5]);
+    let y = p.l[14] as int;
+    assert(p.h[y].len() == syntax_words().len() == 8);
+    assert(y != 41);
+    assert(q.h[y] == p.h[y]);
+    assert forall |i:int| 0 <= i < syntax_words().len() implies held(q.h,#[trigger] q.h[y][i])
+        && q.h[q.h[y][i] as int] == cells(syntax_words()[i]) by {
+        let k = p.h[y][i] as int;
+        assert(held(p.h,k as u64));
+        assert(p.h[k] == cells(syntax_words()[i]));
+        assert(syntax_words()[i].len() < 68);
+        assert(q.h[k] == p.h[k]);
+    }
+}
+
+/// The name, both counts and output pointer come from the same parsed
+/// prefix. The 79 instruction steps include the call and the new nest.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_body(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, table: Seq<u8>,
+    root: crate::procedure::ReplayStart, heap: ReplayHeap, h: crate::mode_heap::ModeHeap,
+    v: Seq<Machine>, out: Seq<Answer>, w: Parser, main: usize, id: usize, ordered: usize,
+    render: usize, parent: usize, pc: int, nodes: Seq<RawNode>, obs: Seq<Goal>, views: Seq<Layout>,
+    source: Seq<u8>, wrapper: Seq<u8>, header: Seq<u8>) -> (r: (nat, Plain, Plain, nat, Plain, nat, Plain, nat, Plain, nat, Plain, Plain))
+    requires root.initial(fs, s, 500_000_000), main < 127, table.len() == GENESIS_BYTES,
+        loaded(0, s, table, &heap, &h),
+        mode_block(fs, bytes, 0, v, out, 0), v[0] == prepared(root, heap),
+        out.len() >= 4 && out[3] == Answer::Moved ==> mode_block(fs, bytes, 0, v, out, 4),
+        ordered_publication_code(fs, bytes, main, id, ordered, render),
+        render_rows(fs, w.parse, render, parent, pc), reads(fs, bytes, w),
+        render_genesis_code(fs, bytes, render), super::neg_code(fs, 0),
+        render_runtime_code(fs, bytes, render, 28), legal_source(s, nodes, obs, views),
+        machine_code(fs, bytes, source, wrapper, header),
+        lexical_code(fs,bytes,w), row_alphabet(source+wrapper),
+        arg_prefix(source+wrapper), syntax_code(fs,bytes), read_head_code(fs,bytes),
+        identifier_head(fs,w), chars_code(fs,w), find_code(fs), vars_code(fs),
+        arg_read_code(fs,bytes), arg_store_code(fs), arg_end_code(fs),
+        hdr_code(fs,bytes),
+    ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
+        forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
+        native_ready(fs,r.1,r.2,source,wrapper,header),
+        42 < r.1.h.len(), r.1.h[41].len() == 0, named_at(r.1.h,7,names()),
+        r.2.run(fs,bytes,r.3) == Turn::Go(r.4), tokens_ready(r.2,r.4,source+wrapper),
+        r.4.run(fs,bytes,r.5) == Turn::Go(r.6), declaration_ready(r.4,r.6),
+        r.6.run(fs,bytes,r.7) == Turn::Go(r.8), vars_ready(r.6,r.8),
+        r.8.run(fs,bytes,r.9) == Turn::Go(r.10), args_ready(r.8,r.10),
+        r.10.run(fs,bytes,79) == Turn::Go(r.11), body_ready(r.10,r.11),
+        r.11.id == 27, r.11.pc == 142, r.11.depth == 4, r.11.x == Words::Empty,
+        r.11.l.len() == 30, r.11.l[0] == r.1.h.len()+28, r.11.l[1] == 41,
+        r.11.l[3] == r.1.h.len(), r.11.l[4] == r.1.h.len()+1, entries(r.11.h,r.11.l[3] as int,15),
+        r.11.l[5] == r.2.h.len(), r.11.l[6] == 10, r.11.l[8] == r.2.h.len()+2,
+        r.11.l[9] == 1, r.11.l[10] == r.6.h.len(), r.11.l[11] == 0,
+        r.11.h[r.11.l[10] as int] == seq![(r.2.h.len()+3) as u64],
+        r.11.l[18] == 0, r.11.l[27]+1 == r.11.h.len(), r.11.h[r.11.l[27] as int] == seq![],
+        arg_words(r.11.h,r.2.h.len() as int), named_at(r.11.h,r.11.l[14],syntax_words()),
+        r.11.h[r.11.l[8] as int] == cells(seq![110u8,111,116]),
+        r.11.h[r.11.l[0] as int] == cells(source+wrapper),
+        r.11.h[41] == cells(header).push(10)+hdr_text(), r.11.h[41].len() == 94,
+        r.11.paid <= 272_234_230, r.11.used <= 4_167_624+table.len(), r.11.h.len() <= 595_147,
+        within(500_000_000,r.11), r.11.h[1] == cells(s), r.11.h[2] == cells(table),
+        r.11.h[4].len() == 0, r.11.h[5].len() == 0, named_at(r.11.h,7,names()),
+        bound_rows(s,r.11.h[42],nodes,obs,views),
+        forall |i:int| 0 <= i < r.10.h.len() && i != 41 ==> #[trigger] r.11.h[i] == r.10.h[i],
+        surely(fs,bytes,500_000_000,v[8],r.0+373+r.3+r.5+r.7+r.9+79,Turn::Go(r.11)),
+        exists |p: Plain| poised(fs,500_000_000,v[8],p)
+            && #[trigger] p.run(fs,bytes,r.0) == Turn::Go(r.1)
+            && p.run(fs,bytes,r.0+373) == Turn::Go(r.2)
+            && p.run(fs,bytes,r.0+373+r.3) == Turn::Go(r.4)
+            && p.run(fs,bytes,r.0+373+r.3+r.5) == Turn::Go(r.6)
+            && p.run(fs,bytes,r.0+373+r.3+r.5+r.7) == Turn::Go(r.8)
+            && p.run(fs,bytes,r.0+373+r.3+r.5+r.7+r.9) == Turn::Go(r.10)
+            && p.run(fs,bytes,r.0+373+r.3+r.5+r.7+r.9+79) == Turn::Go(r.11),
+{
+    hide(mode_block);
+    hide(loaded);
+    hide(legal_source);
+    hide(identifier_head);
+    hide(vars_code);
+    hide(find_code);
+    hide(tokens_ready);
+    hide(vars_ready);
+    hide(args_ready);
+    hide(arg_words);
+    hide(poised);
+    hide(Plain::run);
+    hide(surely);
+    hide(hdr_start_code);
+    hide(hdr_param_code);
+    hide(hdr_tail_code);
+    hide(arg_read_code);
+    hide(arg_store_code);
+    hide(arg_end_code);
+    hide(lexical_code);
+    hide(read_head_code);
+    hide(chars_code);
+    hide(syntax_code);
+    hide(entries);
+    hide(named_at);
+    let (k,m,a,ns,b,n,c,t,d,u,e) = ordinary_arguments(fs,bytes,s,table,root,heap,h,v,out,w,main,id,ordered,
+        render,parent,pc,nodes,obs,views,source,wrapper,header);
+    nt_helpers_from_ordered(fs,bytes,main,id,ordered,render);
+    assert(77 < a.h.len() && a.h.len() < b.h.len() && b.h.len() < c.h.len());
+    assert(42 < c.h.len() && c.h.len() < e.h.len());
+    assert(header.len() == 67);
+    assert(41 < e.l[8] < e.h.len());
+    let q = hdr_write(fs,bytes,e,e.l[8]);
+    assert(e.h[41].len() == 68);
+    hdr_inputs(fs,m,a,b,c,e,q,source,wrapper,header);
+    assert(q.h[e.l[0] as int] == e.h[e.l[0] as int]);
+    assert(q.h[e.l[8] as int] == e.h[e.l[8] as int]);
+    assert(q.h[e.l[10] as int] == e.h[e.l[10] as int]);
+    assert(q.h[42] == e.h[42] && q.h[41] == e.h[41]+hdr_text());
+    assert(hdr_text().len() == 26);
+    crate::business_bounds::genesis_table_fits();
+    assert(within(500_000_000,q));
+    let p = choose |p: Plain| poised(fs,500_000_000,v[8],p)
+        && #[trigger] p.run(fs,bytes,k) == Turn::Go(m)
+        && p.run(fs,bytes,k+373) == Turn::Go(a)
+        && p.run(fs,bytes,k+373+ns) == Turn::Go(b)
+        && p.run(fs,bytes,k+373+ns+n) == Turn::Go(c)
+        && p.run(fs,bytes,k+373+ns+n+t) == Turn::Go(d)
+        && p.run(fs,bytes,k+373+ns+n+t+u) == Turn::Go(e);
+    p.chain(fs,bytes,k+373+ns+n+t+u,e,79);
+    carry(fs,bytes,500_000_000,v[8],p,Turn::Go(q),k+373+ns+n+t+u+79);
+    (k,m,a,ns,b,n,c,t,d,u,e,q)
 }
 }
