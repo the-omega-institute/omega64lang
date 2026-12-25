@@ -5548,7 +5548,7 @@ proof fn end_lookup(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
 verus! {
 /// Each comparison tests the same syntax index. A mismatch skips the arm.
 pub(super) open spec fn end_test(c: Seq<Instruction>, i: int, k: u64, to: usize) -> bool {
-    &&& 0 <= i && i+4 <= usize::MAX && i+3 < c.len()
+    &&& 0 <= i && i+3 < c.len()
     &&& c[i].kind == Kind::Local(Local::Get(19)) && c[i+1].kind == Kind::Local(Local::Push(k))
     &&& c[i+2].kind == Kind::Op(10) && c[i+3].kind == Kind::If(to)
 }
@@ -6211,11 +6211,15 @@ pub(super) open spec fn zero_text() -> Seq<u64> {
 /// In a table of parsed identifiers every initial byte is a lower-case
 /// letter. A decimal can match neither those names nor a syntax keyword.
 #[verifier::spinoff_prover]
-pub(super) proof fn decimal_from_tables(p: Plain, s: Seq<u8>, pos: u64, token: u64, text: Seq<u8>)
+pub(super) proof fn decimal_from_tables(p: Plain, s: Seq<u8>, i: int, pos: u64, token: u64, text: Seq<u8>)
     requires body_tables(p,s), p.id == 27, p.pc == 142, p.depth == 4, p.x == Words::Empty,
-        p.h.len()+3 <= u64::MAX, p.l[18] < 128, p.l[6]+1 < p.h[p.l[5] as int].len(),
-        p.h[p.l[5] as int][p.l[6] as int] == pos, p.h[p.l[5] as int][p.l[6]+1] == token,
-        p.l[5] < token < p.h.len(), p.h[token as int] == cells(text),
+        p.h.len()+3 <= u64::MAX, p.l[18] < 128, p.l[6] == 2*i,
+        0 <= i < native_spans(s,0).len(), token == p.l[5]+1+i,
+        ({
+            let span = native_spans(s,0)[i];
+            &&& 0 <= span.0 < span.1 <= s.len()
+            &&& pos == span.0 && text == s.subrange(span.0,span.1)
+        }),
         0 < text.len() <= u64::MAX, 48 <= text[0] <= 57,
         forall |i:int| 0 <= i < p.h[p.l[10] as int].len() ==> ({
             let k = #[trigger] p.h[p.l[10] as int][i];
@@ -6223,6 +6227,8 @@ pub(super) proof fn decimal_from_tables(p: Plain, s: Seq<u8>, pos: u64, token: u
         }),
     ensures decimal_input(p,pos,token,text),
 {
+    body_at_cursor(p,s,i);
+    assert(lex_pair(p.h,p.l[5] as int,s,2*i,token as int,native_spans(s,0)[i]));
     let y = p.h[p.l[14] as int];
     assert(p.h[token as int][0] == text[0]);
     assert forall |j:int| 0 <= j < y.len() implies held(p.h,#[trigger] y[j])
@@ -6261,7 +6267,11 @@ proof fn decimal_zero_input(p: Plain, s: Seq<u8>)
         assert(i == 0 && a[i] == t+3);
     }
     assert(ext_equal(p.h[t+7],cells(seq![48u8])));
-    decimal_from_tables(p,s,16,word,seq![48u8]);
+    body_at_cursor(p,s,6);
+    let spans = native_spans(s,0);
+    assert(6 < spans.len() && lex_pair(p.h,t,s,12,t+7,spans[6]));
+    super::number_progress::cells_same(s.subrange(spans[6].0,spans[6].1),seq![48u8]);
+    decimal_from_tables(p,s,6,16,word,seq![48u8]);
     reveal_with_fuel(crate::numeral,2);
     assert forall |i:int| 0 <= i < 1 implies crate::ascii_digit((#[trigger] seq![48u8][i]) as u64) < 10 by {}
     reveal_with_fuel(decimal,2);
@@ -6324,7 +6334,7 @@ pub(super) proof fn ordinary_zero(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>,
         identifier_head(fs,w), chars_code(fs,w), find_code(fs), vars_code(fs),
         arg_read_code(fs,bytes), arg_store_code(fs), arg_end_code(fs),
         hdr_code(fs,bytes), first_body_code(fs,bytes),
-        decimal_entry(fs,bytes,w), decimal_suffix_code(fs,bytes),
+        decimal_path(fs,w), decimal_suffix_code(fs,bytes),
         (source+wrapper).len() >= 18, (source+wrapper)[16] == 48, (source+wrapper)[17] == 32,
     ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
         forall |i:int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
@@ -6365,6 +6375,10 @@ pub(super) proof fn ordinary_zero(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>,
     let (k,f,a) = ordinary_first_read(fs,bytes,s,table,root,heap,h,v,out,w,main,id,ordered,
         render,parent,pc,nodes,obs,views,source,wrapper,header);
     nt_helpers_from_ordered(fs,bytes,main,id,ordered,render);
+    assert(decimal_entry(fs,bytes,w)) by {
+        reveal(decimal_entry);
+        super::row_code::parser_facts(fs,bytes,w);
+    }
     let q = decimal_zero(fs,bytes,w,a,source+wrapper);
     assert(41 < a.l[5] && a.l[5]+7 < a.h.len());
     assert(a.l[5] < a.l[10] < a.l[27] < a.h.len());
