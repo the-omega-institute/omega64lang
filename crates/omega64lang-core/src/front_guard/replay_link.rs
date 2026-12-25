@@ -845,14 +845,14 @@ pub(super) proof fn carried(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Ma
     -> (n: nat)
     requires poised(fs, total, m, p), p.leads(fs, bytes, o),
         match o { Turn::Go(q) => within(total, q), Turn::Fail(_, q) => within(total, q), Turn::Stuck => false },
-    ensures surely(fs, bytes, total, m, n, o),
+    ensures surely(fs, bytes, total, m, n, o), p.run(fs, bytes, n) == o,
 {
     let n = choose |n: nat| #[trigger] p.run(fs, bytes, n) == o;
     carry(fs, bytes, total, m, p, o, n);
     n
 }
 
-proof fn carry(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, p: Plain, o: Turn, n: nat)
+pub(super) proof fn carry(fs: Seq<Function>, bytes: Seq<u8>, total: int, m: Machine, p: Plain, o: Turn, n: nat)
     requires poised(fs, total, m, p), p.run(fs, bytes, n) == o,
         match o { Turn::Go(q) => within(total, q), Turn::Fail(_, q) => within(total, q), Turn::Stuck => false },
     ensures surely(fs, bytes, total, m, n, o),

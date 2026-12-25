@@ -239,6 +239,36 @@ pub const WORD_RULES: [(&str, &str); 12] = word_rules!(rust_word_rules, index, a
 
 #[cfg(verus_keep_ghost)]
 verus! {
+use vstd::string::StringSliceAdditionalSpecFns;
+
+proof fn ascii_len(s: &str)
+    requires forall |j: int| 0 <= j < s@.len() ==> ((#[trigger] s@[j]) as int) < 128,
+    ensures s.spec_bytes().len() == s@.len(),
+{
+    assert(vstd::string::is_ascii(s));
+    vstd::string::is_ascii_spec_bytes(s);
+}
+
+pub(crate) proof fn rule_width(i: int)
+    requires 0 <= i < 12,
+    ensures WORD_RULES@[i].0.spec_bytes().len() + WORD_RULES@[i].1.spec_bytes().len() ==
+        seq![21int,22,22,6,6,33,33,7,5,6,26,25][i],
+{
+    let (name, expr) = WORD_RULES@[i];
+    if i == 0 { reveal_strlit("plus"); reveal_strlit("a.wrapping_add(b)"); ascii_len(name); ascii_len(expr); }
+    else if i == 1 { reveal_strlit("minus"); reveal_strlit("a.wrapping_sub(b)"); ascii_len(name); ascii_len(expr); }
+    else if i == 2 { reveal_strlit("times"); reveal_strlit("a.wrapping_mul(b)"); ascii_len(name); ascii_len(expr); }
+    else if i == 3 { reveal_strlit("div"); reveal_strlit("a/b"); ascii_len(name); ascii_len(expr); }
+    else if i == 4 { reveal_strlit("rem"); reveal_strlit("a%b"); ascii_len(name); ascii_len(expr); }
+    else if i == 5 { reveal_strlit("shl"); reveal_strlit("if b<64 {a<<(b as u32)}else{0}"); ascii_len(name); ascii_len(expr); }
+    else if i == 6 { reveal_strlit("shr"); reveal_strlit("if b<64 {a>>(b as u32)}else{0}"); ascii_len(name); ascii_len(expr); }
+    else if i == 7 { reveal_strlit("meet"); reveal_strlit("a&b"); ascii_len(name); ascii_len(expr); }
+    else if i == 8 { reveal_strlit("or"); reveal_strlit("a|b"); ascii_len(name); ascii_len(expr); }
+    else if i == 9 { reveal_strlit("xor"); reveal_strlit("a^b"); ascii_len(name); ascii_len(expr); }
+    else if i == 10 { reveal_strlit("eq"); reveal_strlit("if a==b {1u64}else{0u64}"); ascii_len(name); ascii_len(expr); }
+    else { reveal_strlit("lt"); reveal_strlit("if a<b {1u64}else{0u64}"); ascii_len(name); ascii_len(expr); }
+}
+
 pub proof fn numeric_row(i: usize)
     requires i <= 11,
     ensures PRIMITIVES@.len() == 28,
