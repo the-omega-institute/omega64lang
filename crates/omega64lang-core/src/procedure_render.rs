@@ -1120,6 +1120,198 @@ proof fn stopped_branch(k: Kind, a: ReplayState, seg: &ReplaySegment, end: Stopp
     }
 }
 
+/// Observation of the generated H::op on two available words. The first
+/// three ticks dispatch and take right, then left. Only a defined result
+/// can reach the output tick. Codes 0, 1 and 4 denote success, exhausted
+/// fuel and division by zero in the runtime observation, respectively.
+pub open spec fn physical_binary(i: usize, s: Seq<u64>, fuel: u64,
+    t: Seq<u64>, left: u64, fault: u8) -> bool {
+    let n = s.len();
+    let zero = (i == 3 || i == 4) && s.last() == 0;
+    &&& i < 12 && 2 <= n <= 16384
+    &&& if fuel < 3 {
+        let taken = if fuel == 2 { 1int } else { 0int };
+        fault == 1 && left == 0 && ext_equal(t, s.take(n-taken))
+    } else if zero || fuel == 3 {
+        fault == (if zero { 4u8 } else { 1u8 }) && left + 3 == fuel
+            && ext_equal(t, s.take(n-2))
+    } else {
+        &&& fault == 0 && left + 4 == fuel
+        &&& ext_equal(t, s.take(n-2).push(t.last()))
+        &&& crate::audit_rules::word_result(i, s[n-2], s[n-1], t.last())
+    }
+}
+
+#[verifier::spinoff_prover]
+pub proof fn binary_unique(i: usize, s: Seq<u64>, fuel: u64,
+    t: Seq<u64>, left: u64, fault: u8, u: Seq<u64>, other: u64, code: u8)
+    requires physical_binary(i, s, fuel, t, left, fault),
+        physical_binary(i, s, fuel, u, other, code),
+    ensures t == u, left == other, fault == code,
+{
+    if fault == 0 {
+        assert(t.last() == u.last());
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn binary_success(i: usize, fs: Seq<Function>, q: RowPoint, r: RowPoint)
+    requires i < 12, q.active.kind(fs) == Kind::Op(i), word_action(fs, q, r),
+        q.active.vm.stack.len() <= 16384,
+    ensures q.active.vm.frame.base + 2 <= q.active.vm.stack.len(),
+        physical_binary(i, values(q.active.vm.stack), q.active.vm.fuel as u64,
+            values(r.active.vm.stack), r.active.vm.fuel as u64, 0),
+{
+    crate::audit_rules::numeric_row(i);
+}
+
+/// Sealing a proof segment can fail before the host evaluates the word.
+/// This outcome belongs to replay alone and must retain the old segment.
+pub open spec fn binary_refusal(i: usize, a: ReplayState, seg: &ReplaySegment,
+    end: Stopped, r: procedure::NumericStatus) -> bool {
+    let s = values(a.stack);
+    let t = values(end.stack);
+    let f = a.fuel as u64;
+    let left = end.fuel as u64;
+    match r.0 {
+        Err(DataFault::Host(procedure::NumericFault::Seal(_))) =>
+            r.1.is_none() && end.segment == *seg && end.fuel + 3 == a.fuel
+                && end.stack == a.stack.take(a.stack.len()-2),
+        Err(DataFault::Host(procedure::NumericFault::Undefined(j))) =>
+            i == j && r.1.is_some() && physical_binary(i, s, f, t, left, 4),
+        Err(DataFault::Take(crate::control::Fault::Fuel)) =>
+            f < 3 && r.1.is_none() && physical_binary(i, s, f, t, left, 1),
+        Err(DataFault::Output(crate::control::Fault::Fuel)) =>
+            f == 3 && r.1.is_some() && physical_binary(i, s, f, t, left, 1),
+        _ => false,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn binary_failure(i: usize, a: ReplayState, seg: &ReplaySegment,
+    end: Stopped, r: procedure::NumericStatus)
+    requires i < 12, a.frame.base + 2 <= a.stack.len() <= 16384, r.0.is_err(),
+        procedure::numeric_instruction(i, seg, &end.segment, a.frame.base,
+            a.stack, end.stack, a.fuel, end.fuel, r),
+    ensures binary_refusal(i, a, seg, end, r),
+{
+    crate::audit_rules::numeric_row(i);
+    let n = a.stack.len();
+    if procedure::can_invoke(Kind::Op(i), PRIMITIVES@, 0, a.frame.base, a.stack, a.fuel) {
+        let receipt = choose |x: crate::scalar_closure::expansion::Receipt|
+            #[trigger] procedure::numeric_completion(i, seg, &end.segment, a.stack,
+                end.stack, a.fuel, end.fuel, x, r);
+        assert(end.stack == a.stack.take(n-2));
+        assert_seqs_equal!(values(end.stack), values(a.stack).take(n-2));
+        match receipt {
+            Err(_) => {},
+            Ok((_, None)) => { assert((i == 3 || i == 4) && a.stack.last().value == 0); },
+            Ok((_, Some(_))) => { assert(a.fuel == 3); },
+        }
+    } else {
+        assert(a.fuel < 3);
+        let taken = if a.fuel == 2 { 1int } else { 0int };
+        assert(end.stack == a.stack.take(n-taken));
+        assert_seqs_equal!(values(end.stack), values(a.stack).take(n-taken));
+    }
+}
+
+pub open spec fn binary_move(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    q: RowPoint, r: RowPoint) -> bool {
+    let a = q.active.vm;
+    let b = r.active.vm;
+    match q.active.kind(fs) {
+        Kind::Op(i) if i < 12 => binary_site(fs, bytes, files, q, i)
+            && physical_binary(i, values(a.stack), a.fuel as u64, values(b.stack), b.fuel as u64, 0),
+        _ => true,
+    }
+}
+
+/// This is the interval of the fetched statement, not an occurrence of
+/// the same decimal opcode elsewhere in the generated file.
+pub open spec fn binary_site(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    q: RowPoint, i: usize) -> bool {
+    let a = q.active;
+    let pc = a.vm.frame.pc as int;
+    &&& a.id < fs.len() && pc < fs[a.id as int].code@.len()
+    &&& a.kind(fs) == Kind::Op(i) && i < 12
+    &&& a.vm.frame.base + 2 <= a.vm.stack.len() <= 16384
+    &&& exists |p: Positions| #[trigger] p.located(fs, bytes, a.id, files)
+        && p.at[pc].live && p.emit[pc]
+        && interval(p.at[pc], fs[a.id as int].code@[pc], bytes, true, p.at[pc+1], files)
+        && files.rust.subrange(p.at[pc].out.rust.len() as int, p.at[pc+1].out.rust.len() as int)
+            == b"h.op("@ + decimal(i as u64) + b");\n"@
+}
+
+#[verifier::spinoff_prover]
+proof fn binary_position(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, at: int, i: usize)
+    requires 0 <= at < path.v.len(), visit(fs, bytes, files, path, at),
+        path.start.initial(fs, bytes, path.budget), path.start.starts(fs, path.v, path.seg),
+        i < 12, path.v[at].active.kind(fs) == Kind::Op(i),
+        path.v[at].active.vm.frame.base + 2 <= path.v[at].active.vm.stack.len(),
+    ensures binary_site(fs, bytes, files, path.v[at], i),
+{
+    let a = path.v[at].active;
+    let pc = a.vm.frame.pc as int;
+    let code = fs[a.id as int].code@;
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, a.id, files)
+        && p.at[pc].live && p.emit[pc]
+        && p.at[pc].out.rust.len() < p.at[pc+1].out.rust.len()
+        && interval(p.at[pc], code[pc], bytes, p.emit[pc], p.at[pc+1], files);
+    assert(statement::rust_line(code[pc], bytes, true) == b"h.op("@ + decimal(i as u64) + b");\n"@);
+}
+
+/// Apply to any successful edge of the path in audited or rejected.
+#[verifier::spinoff_prover]
+proof fn binary_edge(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, at: int, i: usize)
+    requires 0 <= at < path.v.len()-1, visit(fs, bytes, files, path, at),
+        path.start.initial(fs, bytes, path.budget), path.start.starts(fs, path.v, path.seg),
+        i < 12, path.v[at].active.kind(fs) == Kind::Op(i),
+    ensures binary_site(fs, bytes, files, path.v[at], i),
+        ({
+            let a = path.v[at].active.vm;
+            let b = path.v[at+1].active.vm;
+            physical_binary(i, values(a.stack), a.fuel as u64, values(b.stack), b.fuel as u64, 0)
+        }),
+{
+    assert(visit(fs, bytes, files, path, at));
+    let q = path.v[at];
+    let r = path.v[at+1];
+    assert(word_action(fs, q, r));
+    binary_success(i, fs, q, r);
+    binary_position(fs, bytes, files, path, at, i);
+}
+
+/// The stopped instruction is still at the last fetched PC. Its frame
+/// depth, unlike a physical Vec length, excludes the caller's words.
+#[verifier::spinoff_prover]
+proof fn binary_stop(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
+    end: Stopped, id: usize, pos: usize, op: Operation, i: usize)
+    requires path.failed(fs, bytes, end, DriveFault::Data(id, pos, op)),
+        projected(fs, bytes, files, path), i < 12, path.v.last().active.kind(fs) == Kind::Op(i),
+    ensures binary_site(fs, bytes, files, path.v.last(), i),
+        match op {
+            Operation::Numeric(r) => binary_refusal(i, path.v.last().active.vm, &path.seg.last(), end, r),
+            _ => false,
+        },
+{
+    let a = path.v.last().active;
+    let pc = a.vm.frame.pc as int;
+    let at = path.v.len()-1;
+    assert(visit(fs, bytes, files, path, at));
+    assert(procedure::valid_function(fs, PRIMITIVES@, a.id as int));
+    assert(procedure::valid_row(fs, PRIMITIVES@, a.id as int, pc));
+    crate::audit_rules::numeric_row(i);
+    binary_position(fs, bytes, files, path, at, i);
+    if let Operation::Numeric(r) = op {
+        binary_failure(i, a.vm, &path.seg.last(), end, r);
+    } else {
+        assert(false);
+    }
+}
+
 /// Physical values for non-buffer primitives in bootstrap mode. Index 23
 /// always fails, so it cannot occur on a successful edge.
 pub open spec fn word_action(fs: Seq<Function>, q: RowPoint, r: RowPoint) -> bool {
@@ -1370,7 +1562,10 @@ pub open spec fn visit(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
 }
 
 pub open spec fn projected(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath) -> bool {
-    forall |i: int| 0 <= i < path.v.len() ==> #[trigger] visit(fs, bytes, files, path, i)
+    &&& forall |i: int| 0 <= i < path.v.len() ==> #[trigger] visit(fs, bytes, files, path, i)
+    &&& path.start.initial(fs, bytes, path.budget) && path.start.starts(fs, path.v, path.seg) ==>
+        forall |i: int| 0 <= i < path.v.len()-1 ==>
+            #[trigger] binary_move(fs, bytes, files, path.v[i], path.v[i+1])
 }
 
 #[verifier::spinoff_prover]
@@ -1413,6 +1608,14 @@ pub proof fn project(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Dri
             assert(v[i].record_answer(fs, v[i+1], &s[i], &s[i+1]));
         }
     }
+    if path.start.initial(fs, bytes, path.budget) && path.start.starts(fs, v, s) {
+        assert forall |i: int| 0 <= i < v.len()-1 implies
+            #[trigger] binary_move(fs, bytes, files, v[i], v[i+1]) by {
+            if let Kind::Op(j) = v[i].active.kind(fs) {
+                if j < 12 { binary_edge(fs, bytes, files, path, i, j); }
+            }
+        }
+    }
 }
 
 /// Every rejection inside a frame refers to the last fetched, visible
@@ -1437,6 +1640,13 @@ pub open spec fn instruction_stop(fs: Seq<Function>, bytes: Seq<u8>, files: Outp
             } else {
                 &&& matches!(k, Kind::Op(_) | Kind::Text { .. })
                 &&& primitive_stop(k, q, &seg, end, op)
+                &&& match k {
+                    Kind::Op(i) if i < 12 => binary_site(fs, bytes, files, q, i) && match op {
+                        Operation::Numeric(r) => binary_refusal(i, a, &seg, end, r),
+                        _ => false,
+                    },
+                    _ => true,
+                }
             }
         },
         DriveFault::Control(id, at, kind, _, result) => {
@@ -1474,6 +1684,9 @@ proof fn stopped_instruction(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     entry_stop_proof(fs, bytes, files, path, end, fault);
     match fault {
         DriveFault::Data(_, _, op) => {
+            if let Kind::Op(i) = k {
+                if i < 12 { binary_stop(fs, bytes, files, path, end, id, code[pc].pos, op, i); }
+            }
             if k is Local {
                 assert_seqs_equal!(end.stack, a.stack.take(end.stack.len() as int));
             } else {
