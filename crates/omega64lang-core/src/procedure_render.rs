@@ -1704,6 +1704,195 @@ proof fn stopped_instruction(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     }
 }
 
+/// Shape of the self-compilation branch, independent of the path taken.
+/// The call target and the location of the other arm come from the graph.
+pub open spec fn bootstrap_branch(fs: Seq<Function>, child: usize, handle: u64) -> bool {
+    let c = fs.last().code@;
+    &&& fs.len() > 0 && child < fs.len() && fs[child as int].args == 1
+    &&& c.len() >= 7
+    &&& c[0].kind == Kind::Op(27) && c[1].kind == Kind::Local(crate::control::Local::Push(3))
+    &&& c[2].kind == Kind::Op(10) && c[3].kind is If
+    &&& c[4].kind == Kind::Local(crate::control::Local::Push(handle))
+    &&& c[5].kind == Kind::Call(child) && c[6].kind == Kind::Return
+}
+
+pub open spec fn bootstrap_prefix(p: DrivePath, i: int, paid: int) -> bool {
+    let q = p.v[i];
+    let a = q.active;
+    &&& 0 <= i < p.v.len() && a.id == p.start.id && a.vm.frame.pc == i
+    &&& a.slots == p.v[0].active.slots && q.callers.len() == 0
+    &&& q.heaps == p.v[0].heaps && q.files == p.v[0].files
+    &&& a.vm.frame.base == 0 && a.vm.frame.depth == 1
+    &&& a.vm.fuel + paid == p.start.fuel
+}
+
+/// The first state in the callee already paid for its parameter.
+/// The invocation, not a later identical call, still occupies the parent PC.
+pub open spec fn bootstrap_entry(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    p: DrivePath, child: usize, handle: u64) -> bool {
+    let v = p.v;
+    let q = v[6];
+    let w = q.active;
+    let s = p.seg[3];
+    let test = v[3].active.vm.stack.last();
+    let arg = crate::control::ReplayWord { value: handle, origin: None };
+    &&& bootstrap_prefix(p, 0, 0) && bootstrap_prefix(p, 1, 2) && bootstrap_prefix(p, 2, 3)
+    &&& bootstrap_prefix(p, 3, 7) && bootstrap_prefix(p, 4, 8) && bootstrap_prefix(p, 5, 9)
+    &&& values(v[1].active.vm.stack) == seq![3u64]
+    &&& values(v[2].active.vm.stack) == seq![3u64, 3u64]
+    &&& v[3].active.vm.stack == seq![test] && test.value == 1
+    &&& s.nodes().len() > 0
+    &&& test == crate::scalar_closure::expansion::tagged(s.number(), s.nodes().len()-1, 1)
+    &&& p.seg[4].goals().len() > 0 && p.seg[4].goals().last().out == 1
+    &&& p.seg[0] == p.seg[2] && p.seg[4] == p.seg[5] && p.seg[5] == p.seg[6]
+    &&& v[4].active.vm.stack.len() == 0 && v[5].active.vm.stack == seq![arg]
+    &&& 6 < v.len() && w.id == child && w.vm.frame.pc == 0
+    &&& w.vm.frame.base == 0 && w.vm.frame.depth == 2 && w.vm.stack.len() == 0
+    &&& w.vm.fuel + 10 == p.start.fuel && w.vm.fuel + 13 == p.budget
+    &&& w.slots.len() == fs[child as int].slots && w.slots.len() >= 1 && w.slots[0] == arg
+    &&& q.callers == seq![v[5].active] && q.heaps == v[0].heaps && q.files == v[0].files
+    &&& handle == 1 ==> q.heaps.last().words()[w.slots[0].value as int]@
+        == Seq::new(bytes.len(), |i: int| bytes[i] as u64)
+    &&& q.heaps.last().words().len() == 4
+    &&& handle == 2 ==> q.heaps.last().words()[w.slots[0].value as int]@.len() == 0
+    &&& entry_done(fs, bytes, files, v[5], q) && visit(fs, bytes, files, p, 6)
+}
+
+/// A terminal root cannot end at a non-returning instruction. Thus
+/// the successor exists before we appeal to its execution record.
+#[verifier::spinoff_prover]
+proof fn bootstrap_step(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    p: DrivePath, i: int, paid: int)
+    requires record_run(fs, bytes, p.v, p.seg), projected(fs, bytes, files, p),
+        matches!(p.v.last().active.kind(fs), Kind::Return | Kind::Finish),
+        bootstrap_prefix(p, i, paid),
+        p.v[i].active.kind(fs) != Kind::Return, p.v[i].active.kind(fs) != Kind::Finish,
+    ensures i+1 < p.v.len(),
+        p.v[i].record_answer(fs, p.v[i+1], &p.seg[i], &p.seg[i+1]),
+        ({
+            let a = p.v[i].active;
+            let b = p.v[i+1].active;
+            let x = a.vm.stack;
+            let y = b.vm.stack;
+            match a.kind(fs) {
+                Kind::Local(crate::control::Local::Push(n)) =>
+                    bootstrap_prefix(p, i+1, paid+1)
+                    && y == x.push(crate::control::ReplayWord { value: n, origin: None }),
+                Kind::Op(27) => bootstrap_prefix(p, i+1, paid+2)
+                    && y == x.push(crate::control::ReplayWord { value: 3, origin: None }),
+                Kind::Op(10) => bootstrap_prefix(p, i+1, paid+4)
+                    && x.len() >= 2 && y.len()+1 == x.len()
+                    && y.last().value == (if x[x.len()-2].value == x.last().value { 1u64 } else { 0u64 }),
+                Kind::If(_) => x.last().value != 0 ==> bootstrap_prefix(p, i+1, paid+1)
+                    && y == x.drop_last(),
+                _ => true,
+            }
+        }),
+{
+    assert(i+1 < p.v.len());
+    let q = p.v[i];
+    let r = p.v[i+1];
+    let a = q.active;
+    let b = r.active;
+    assert(visit(fs, bytes, files, p, i));
+    assert(q.record_step(fs, bytes, r, &p.seg[i], &p.seg[i+1]));
+    if let Kind::Local(op) = a.kind(fs) {
+        let ready = q.dispatch_input(fs, r);
+        assert(procedure::intrinsic_result(Kind::Local(op), procedure::REPLAY_MODE,
+            a.vm.frame.base, a.vm.stack, a.slots, a.vm.fuel, ready.stack, b.slots, ready.fuel, Ok(())));
+    }
+    if a.kind(fs) == Kind::Op(10) {
+        crate::audit_rules::numeric_row(10);
+        let s = values(a.vm.stack);
+        let t = values(b.vm.stack);
+        assert(t == s.take(s.len()-2).push(t.last()));
+        assert(t.last() == b.vm.stack.last().value);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn bootstrap_enter(fs: Seq<Function>, bytes: Seq<u8>, files: Output, p: DrivePath,
+    child: usize, handle: u64)
+    requires p.start.initial(fs, bytes, p.budget), p.start.starts(fs, p.v, p.seg),
+        record_run(fs, bytes, p.v, p.seg), projected(fs, bytes, files, p),
+        matches!(p.v.last().active.kind(fs), Kind::Return | Kind::Finish),
+        bootstrap_branch(fs, child, handle),
+    ensures bootstrap_entry(fs, bytes, files, p, child, handle),
+{
+    let v = p.v;
+    let id = p.start.id;
+    assert(bootstrap_prefix(p, 0, 0));
+    assert(v[0].active.kind(fs) == Kind::Op(27));
+    bootstrap_step(fs, bytes, files, p, 0, 0);
+    assert(v[1].active.kind(fs) == Kind::Local(crate::control::Local::Push(3)));
+    bootstrap_step(fs, bytes, files, p, 1, 2);
+    assert(v[2].active.kind(fs) == Kind::Op(10));
+    bootstrap_step(fs, bytes, files, p, 2, 3);
+    let test = v[3].active.vm.stack.last();
+    assert(test.value == 1);
+    assert(v[3].active.kind(fs) is If);
+    bootstrap_step(fs, bytes, files, p, 3, 7);
+    assert(v[4].active.kind(fs) == Kind::Local(crate::control::Local::Push(handle)));
+    bootstrap_step(fs, bytes, files, p, 4, 8);
+    assert(v[5].active.kind(fs) == Kind::Call(child));
+    bootstrap_step(fs, bytes, files, p, 5, 9);
+    assert(visit(fs, bytes, files, p, 5));
+    assert(visit(fs, bytes, files, p, 6));
+    assert(v[5].call(fs, v[6]));
+    let w = v[6].active;
+    assert(procedure::entered(fs, id, child, v[5].active.vm, w.vm, w.slots));
+    assert(procedure::valid_function(fs, PRIMITIVES@, child as int));
+    assert(w.slots.len() >= 1);
+    assert(w.vm.frame.base == 0);
+    assert(w.slots[0] == v[5].active.vm.stack[0]);
+    assert_seqs_equal!(values(v[1].active.vm.stack), seq![3u64]);
+    assert_seqs_equal!(values(v[2].active.vm.stack), seq![3u64, 3u64]);
+    assert_seqs_equal!(v[3].active.vm.stack, seq![test]);
+    assert_seqs_equal!(v[5].active.vm.stack, seq![crate::control::ReplayWord {value: handle, origin: None}]);
+    assert_seqs_equal!(v[6].callers, seq![v[5].active]);
+}
+
+/// A successful call by the root may have arbitrary nested calls.
+/// Its matching continuation is the final return, not an inner return.
+pub open spec fn bootstrap_return(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    p: DrivePath) -> bool {
+    forall |child: usize, handle: u64| #[trigger] bootstrap_branch(fs, child, handle) ==> {
+        let n = p.v.len()-1;
+        &&& bootstrap_entry(fs, bytes, files, p, child, handle)
+        &&& flow::paired(fs, p, 5, n)
+        &&& p.v[n].active.vm.frame.pc == 6 && p.v[n].active.kind(fs) == Kind::Return
+        &&& p.v[n-1].active.id == child && p.v[n-1].active.vm.stack == p.v[n].active.vm.stack
+        &&& p.v[n-1].active.vm.fuel == p.v[n].active.vm.fuel
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn bootstrap_complete(fs: Seq<Function>, bytes: Seq<u8>, files: Output, p: DrivePath)
+    requires p.start.initial(fs, bytes, p.budget), p.start.starts(fs, p.v, p.seg),
+        record_run(fs, bytes, p.v, p.seg), projected(fs, bytes, files, p),
+        p.v.last().callers.len() == 0,
+        matches!(p.v.last().active.kind(fs), Kind::Return | Kind::Finish),
+    ensures bootstrap_return(fs, bytes, files, p),
+{
+    let v = p.v;
+    let n = v.len()-1;
+    assert forall |child: usize, handle: u64| #[trigger] bootstrap_branch(fs, child, handle) implies
+        bootstrap_entry(fs, bytes, files, p, child, handle) && flow::paired(fs, p, 5, n)
+        && v[n].active.vm.frame.pc == 6 && v[n].active.kind(fs) == Kind::Return
+        && v[n-1].active.id == child && v[n-1].active.vm.stack == v[n].active.vm.stack
+        && v[n-1].active.vm.fuel == v[n].active.vm.fuel by {
+        bootstrap_enter(fs, bytes, files, p, child, handle);
+        assert(v[5].active.kind(fs) == Kind::Call(child));
+        let j = flow::match_call(fs, bytes, files, p, 5);
+        assert(v[j].active.kind(fs) == Kind::Return);
+        if j < n {
+            assert(visit(fs, bytes, files, p, j));
+            assert(v[j].resume(fs, v[j+1]));
+            assert(false);
+        }
+    }
+}
+
 /// The root returns one word. A nonzero word takes precedence over
 /// sealing, even when execution already produced both requested files.
 pub open spec fn root_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
@@ -1716,6 +1905,7 @@ pub open spec fn root_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     &&& path.start.initial(fs, bytes, path.budget) && path.start.starts(fs, path.v, path.seg)
     &&& record_run(fs, bytes, path.v, path.seg) && projected(fs, bytes, files, path)
     &&& visit(fs, bytes, files, path, n)
+    &&& bootstrap_return(fs, bytes, files, path)
     &&& a.id == path.start.id && a.id == end.id && last.callers.len() == 0
     &&& matches!(a.kind(fs), Kind::Return | Kind::Finish)
     &&& a.vm.frame == end.frame && a.vm.frame.base == 0 && a.vm.frame.depth == 1
@@ -1753,6 +1943,7 @@ proof fn prove_root_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
     let n = path.v.len()-1;
     assert(visit(fs, bytes, files, path, n));
     assert(prefix_bound(fs, bytes, path, n as nat));
+    bootstrap_complete(fs, bytes, files, path);
 }
 
 /// Consume the very witness returned by drive_failed. The active frame

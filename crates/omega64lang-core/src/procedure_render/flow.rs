@@ -648,4 +648,224 @@ pub proof fn prove_action(fs: Seq<Function>, bytes: Seq<u8>, q: RowPoint, r: Row
     }
 }
 
+
+use crate::control::frame_prefix;
+use crate::front_guard::{DrivePath, record_run};
+
+/// A move inside one function can touch only words above its frame base.
+#[verifier::spinoff_prover]
+proof fn same_frame(fs: Seq<Function>, bytes: Seq<u8>, q: RowPoint, r: RowPoint)
+    requires
+        q.vm_step(fs, bytes, r),
+        q.active.id < fs.len(), q.active.vm.frame.pc < fs[q.active.id as int].code@.len(),
+        q.active.vm.frame.base <= q.active.vm.stack.len(),
+        !matches!(q.active.kind(fs), Kind::Call(_) | Kind::Return | Kind::Finish),
+    ensures ({
+        let a = q.active.vm;
+        let b = r.active.vm;
+        &&& q.callers == r.callers && q.active.id == r.active.id
+        &&& a.frame.base == b.frame.base && a.frame.depth == b.frame.depth
+        &&& b.fuel <= a.fuel && frame_prefix(a.stack, b.stack, a.frame.base as nat)
+    }),
+{
+    let a = q.active.vm;
+    let b = r.active.vm;
+    let k = q.active.kind(fs);
+    let base = a.frame.base as int;
+    let before = a.stack;
+    let after = b.stack;
+    match k {
+        Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } => {
+            let ready = choose |x: ReplayState| #[trigger] q.data_done(fs, bytes, r, x)
+                && step_result::<()>(fs, q.active.id as int, x, b, Ok(ReplayProgress::Moved));
+            assert(b.stack == ready.stack && b.fuel == ready.fuel);
+            let cost = crate::procedure::data_cost(k, PRIMITIVES@).unwrap();
+            let n = before.len() - cost.0;
+            assert(base <= n);
+            if crate::procedure::buffer_kind(k) {
+                let h = q.heaps.last();
+                let next = r.heaps.last();
+                let result = choose |result| #[trigger] crate::procedure::buffer_completion(
+                    k, bytes, &h, &next, before, after, a.fuel, b.fuel, result, Ok(()));
+                assert(after == if cost.1 == 1 { before.take(n).push(result.unwrap().unwrap()) }
+                    else { before.take(n) });
+            } else if let Kind::Local(op) = k {
+                assert(after == crate::control::local_stack(op, before, q.active.slots));
+            } else {
+                assert(crate::procedure::result_stack(k, before, after));
+            }
+            vstd::assert_seqs_equal!(before.take(base), after.take(base));
+        },
+        Kind::If(_) => {
+            assert(base < before.len() && after == before.drop_last());
+            vstd::assert_seqs_equal!(before.take(base), after.take(base));
+        },
+        _ => { assert(before == after); },
+    }
+}
+
+/// The returned child owns exactly the part of the stack above its
+/// entry base. In particular every older word retains its origin.
+spec fn span(v: Seq<RowPoint>, start: int, stop: int) -> bool {
+    let a = v[start];
+    let b = v[stop];
+    &&& start <= stop < v.len()
+    &&& b.callers == a.callers && b.active.id == a.active.id
+    &&& b.active.vm.frame.base == a.active.vm.frame.base
+    &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+    &&& b.active.vm.fuel <= a.active.vm.fuel
+    &&& frame_prefix(a.active.vm.stack, b.active.vm.stack, a.active.vm.frame.base as nat)
+    &&& forall |i: int| start <= i <= stop ==> {
+        &&& (#[trigger] v[i]).callers.len() >= a.callers.len()
+        &&& v[i].callers.take(a.callers.len() as int) == a.callers
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn after_child(fs: Seq<Function>, v: Seq<RowPoint>, i: int, j: int)
+    requires
+        0 <= i, i+2 <= j < v.len(), v[i].call(fs, v[i+1]),
+        span(v, i+1, j-1), v[j-1].resume(fs, v[j]),
+        v[i].active.id < fs.len(), v[i].active.vm.frame.pc < fs[v[i].active.id as int].code@.len(),
+    ensures ({
+        let a = v[i].active;
+        let b = v[j].active;
+        let c = v[j-1].active;
+        &&& v[j].callers == v[i].callers && a.id == b.id && a.slots == b.slots
+        &&& a.vm.frame.base == b.vm.frame.base && a.vm.frame.depth == b.vm.frame.depth
+        &&& b.vm.frame.pc == a.vm.frame.pc + 1
+        &&& b.vm.fuel == c.vm.fuel && b.vm.stack == c.vm.stack
+        &&& b.vm.stack == v[i+1].active.vm.stack.push(c.vm.stack.last())
+        &&& b.vm.fuel <= a.vm.fuel && frame_prefix(a.vm.stack, b.vm.stack, a.vm.frame.base as nat)
+    }),
+{
+    let a = v[i].active;
+    let b = v[j].active;
+    let c = v[j-1].active;
+    let p = v[j-1].callers;
+    let child = v[i+1].active.vm;
+    assert(p.last() == a && ext_equal(p.drop_last(), v[i].callers));
+    let ready = ReplayState { frame: a.vm.frame, ..c.vm };
+    assert(step_result::<()>(fs, a.id as int, ready, b.vm, Ok(ReplayProgress::Moved)));
+    assert(ext_equal(b.vm.stack, c.vm.stack));
+    assert(c.vm.stack.len() == child.frame.base + 1);
+    assert(ext_equal(child.stack, c.vm.stack.take(child.frame.base as int)));
+    vstd::assert_seqs_equal!(b.vm.stack, child.stack.push(c.vm.stack.last()));
+    let base = a.vm.frame.base as int;
+    assert(base <= child.frame.base);
+    vstd::assert_seqs_equal!(a.vm.stack.take(base), b.vm.stack.take(base));
+}
+
+/// Follow this frame until its own return. A nested call is paired first,
+/// so its return cannot be selected as this frame's continuation.
+#[verifier::spinoff_prover]
+proof fn leave(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath, i: int) -> (j: int)
+    requires
+        super::projected(fs, bytes, files, path),
+        0 <= i < path.v.len(), path.v[i].callers.len() > 0,
+        path.v.last().callers.len() == 0,
+    ensures i < j < path.v.len(), span(path.v, i, j-1), path.v[j-1].resume(fs, path.v[j]),
+    decreases path.v.len() - i,
+{
+    let v = path.v;
+    let q = v[i];
+    let a = q.active;
+    let d = q.callers.len() as int;
+    assert(q != v.last());
+    assert(i + 1 < v.len());
+    assert(super::visit(fs, bytes, files, path, i));
+    if matches!(a.kind(fs), Kind::Return | Kind::Finish) {
+        assert(ext_equal(q.callers.take(d), q.callers));
+        assert(span(v, i, i));
+        i+1
+    } else {
+        let next = if a.kind(fs) is Call {
+            assert(q.call(fs, v[i+1]));
+            let n = leave(fs, bytes, files, path, i+1);
+            after_child(fs, v, i, n);
+            n
+        } else {
+            same_frame(fs, bytes, q, v[i+1]);
+            i+1
+        };
+        assert(v[next].callers == q.callers);
+        let end = leave(fs, bytes, files, path, next);
+        assert forall |k: int| i <= k < end implies {
+            &&& (#[trigger] v[k]).callers.len() >= q.callers.len()
+            &&& v[k].callers.take(d) == q.callers
+        } by {
+            let stack = v[k].callers;
+            if k == i {
+                assert(ext_equal(stack.take(d), q.callers));
+            } else if k < next {
+                assert(span(v, i+1, next-1));
+                assert(stack.take(d+1) == q.callers.push(a));
+                vstd::assert_seqs_equal!(stack.take(d), q.callers, t => {
+                    assert(stack[t] == stack.take(d+1)[t]);
+                });
+            }
+        }
+        end
+    }
+}
+
+/// The interval after a call and before its first matching continuation
+/// preserves the saved caller, even at a return from a deeper invocation.
+pub open spec fn paired(fs: Seq<Function>, path: DrivePath, at: int, j: int) -> bool {
+    let v = path.v;
+    let p = v[at];
+    let entry = v[at+1];
+    let ret = v[j-1];
+    let back = v[j];
+    let d = p.callers.len() as int;
+    let a = p.active;
+    let b = back.active;
+    let c = ret.active;
+    &&& 0 <= at && at+2 <= j < v.len()
+    &&& p.call(fs, entry) && p.files == entry.files && path.seg[at] == path.seg[at+1]
+    &&& forall |i: int| at < i < j ==> {
+        &&& (#[trigger] v[i]).callers.len() > d
+        &&& v[i].callers.take(d+1) == p.callers.push(a)
+        &&& v[i].callers[d] == a
+    }
+    &&& ret.callers == p.callers.push(a) && c.id == entry.active.id
+    &&& c.vm.frame.base == entry.active.vm.frame.base
+    &&& c.vm.frame.depth == entry.active.vm.frame.depth
+    &&& c.vm.stack.len() == c.vm.frame.base + 1
+    &&& matches!(c.kind(fs), Kind::Return | Kind::Finish) && ret.resume(fs, back)
+    &&& back.callers == p.callers && b.id == a.id && b.slots == a.slots
+    &&& b.vm.frame.pc == a.vm.frame.pc + 1
+    &&& b.vm.frame.base == a.vm.frame.base && b.vm.frame.depth == a.vm.frame.depth
+    &&& b.vm.fuel == c.vm.fuel && c.vm.fuel <= entry.active.vm.fuel
+    &&& b.vm.stack == c.vm.stack && b.vm.stack == entry.active.vm.stack.push(c.vm.stack.last())
+    &&& ret.heaps == back.heaps && ret.files == back.files && path.seg[j-1] == path.seg[j]
+}
+
+#[verifier::spinoff_prover]
+pub proof fn match_call(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath, at: int)
+    -> (j: int)
+    requires
+        super::projected(fs, bytes, files, path), record_run(fs, bytes, path.v, path.seg),
+        0 <= at < path.v.len()-1, path.v[at].active.kind(fs) is Call,
+        path.v.last().callers.len() == 0,
+    ensures paired(fs, path, at, j),
+{
+    let v = path.v;
+    let p = v[at];
+    let d = p.callers.len() as int;
+    assert(super::visit(fs, bytes, files, path, at));
+    assert(p.call(fs, v[at+1]));
+    let j = leave(fs, bytes, files, path, at+1);
+    assert(super::visit(fs, bytes, files, path, j-1));
+    after_child(fs, v, at, j);
+    assert forall |i: int| at < i < j implies {
+        &&& (#[trigger] v[i]).callers.len() > d
+        &&& v[i].callers.take(d+1) == p.callers.push(p.active)
+        &&& v[i].callers[d] == p.active
+    } by {
+        assert(v[i].callers.take(d+1) == v[at+1].callers);
+        assert(v[i].callers[d] == v[i].callers.take(d+1)[d]);
+    }
+    j
+}
 }
