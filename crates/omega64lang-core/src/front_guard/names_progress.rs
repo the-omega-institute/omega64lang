@@ -359,3 +359,30 @@ pub(super) proof fn plain_legal_text_parses(fs: Seq<Function>, bytes: Seq<u8>, t
     (n, v, q, c)
 }
 }
+
+verus! {
+/// Parse a legal input from the root frame, including both mode tests.
+/// Only the reads in main use the supplied mode. The checked parser runs
+/// under the original replay contracts. No completed parse is a premise.
+pub(super) proof fn root_legal_text_parses(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>,
+    root: crate::procedure::ReplayStart, mode: u64, v: Seq<Machine>, out: Seq<Answer>,
+    w: Parser, main: usize, id: usize, ordered: usize, render: usize, parent: usize, pc: int,
+    nodes: Seq<RawNode>, obs: Seq<Goal>, views: Seq<Layout>) -> (r: (nat, Plain, Plain, File))
+    requires root.initial(fs, s, 500_000_000), mode <= 1, main < 127,
+        mode_block(fs, bytes, mode, v, out, 0), v[0] == root_machine(root),
+        out.len() >= 4 && out[3] == Answer::Moved ==> mode_block(fs, bytes, mode, v, out, 4),
+        ordered_publication_code(fs, bytes, main, id, ordered, render),
+        render_rows(fs, w.parse, render, parent, pc),
+        reads(fs, bytes, w), legal_source(s, nodes, obs, views),
+    ensures 8 < v.len(), 8 <= out.len(), v[8].id == main, v[8].b.vm.frame.pc == 18, v[8].b.vm.fuel + 19 == 500_000_000,
+        forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
+        surely(fs, bytes, 500_000_000, v[8], r.0, Turn::Go(r.1)),
+        at_parse(fs, r.2, w.parse, r.3, s),
+        r.1 == gave(Plain { h: r.1.h, used: r.1.used, ..r.2 }, r.3.rows(), Words::Empty, r.1.paid),
+        r.3.rows() < r.1.h.len(), bound_rows(s, r.1.h[r.3.rows() as int], nodes, obs, views),
+{
+    entries_checked(fs, bytes, main, id, ordered, render, w.parse, parent, pc);
+    let p = launch_branch(fs, bytes, s, 500_000_000, root, mode, v, out, main, id, render);
+    plain_legal_text_parses(fs, bytes, 500_000_000, v[8], w, main, id, render, p, s, nodes, obs, views)
+}
+}

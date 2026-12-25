@@ -1098,3 +1098,142 @@ fn settle(fs: &[Function], bytes: &[u8], heap: &mut ReplayHeap, seg: &mut Replay
 }
 #[cfg(verus_keep_ghost)]
 include!("replay_link/whole_step.rs");
+
+verus! {
+/// The host supplies the mode only to read_mode. Keep both the depth
+/// check and all outcomes of advance_operation, including failed reads.
+pub(super) open spec fn mode_read(fs: Seq<Function>, bytes: Seq<u8>, mode: u64, m: Machine, n: Machine, out: Answer)
+    -> bool {
+    let a = m.b;
+    let c = fs[m.id as int].code@;
+    let f = a.vm.frame;
+    if m.id >= fs.len() || f.pc >= c.len() || f.base > a.vm.stack.len()
+        || a.vm.stack.len() - f.base != c[f.pc as int].depth {
+        out == Answer::Stopped
+    } else {
+        let k = c[f.pc as int].kind;
+        &&& n.id == m.id && n.callers == m.callers
+        &&& exists |op: Operation, r: Option<DispatchStatus>| {
+            &&& a.applied(k, mode, bytes, n.b, op)
+            &&& #[trigger] a.control(k, c.len() as usize, n.b, op, r)
+            &&& out == match r { Some(s) => answer(s, n.b.vm), None => failure(op) }
+        }
+    }
+}
+
+proof fn read_value(fs: Seq<Function>, bytes: Seq<u8>, mode: u64, total: int, m: Machine, n: Machine,
+    p: Plain, out: Answer)
+    requires poised(fs, total, m, p), mode_read(fs, bytes, mode, m, n, out),
+        kind_at(fs, p) == Kind::Op(27), p.paid + 2 <= total, p.x == Words::Empty, p.depth == 1,
+    ensures out == Answer::Moved, agrees(fs, total, n, Plain { pc: (p.pc + 1) as usize,
+        x: Words::Put(mode, Box::new(p.x)), paid: p.paid + 2, ..p }),
+{
+    let k = kind_at(fs, p);
+    let len = fs[m.id as int].code@.len() as usize;
+    crate::procedure::arrived_height(fs, PRIMITIVES@, p.id as int, point(m.b.vm));
+    let (op, r) = choose |op: Operation, r: Option<DispatchStatus>| {
+        &&& m.b.applied(k, mode, bytes, n.b, op)
+        &&& #[trigger] m.b.control(k, len, n.b, op, r)
+        &&& out == match r { Some(s) => answer(s, n.b.vm), None => failure(op) }
+    };
+    let s = m.b.vm.stack;
+    mode_row();
+    assert(s.len() == 0);
+    assert(op is Intrinsic && op.completed());
+    assert(ext_equal(s.take(0), s));
+    let q = Plain { pc: (p.pc + 1) as usize, x: Words::Put(mode, Box::new(p.x)), paid: p.paid + 2, ..p };
+    landed(fs, total, m, n, p, q, 0, p.x, Some(arg(mode)), op, r);
+}
+
+/// A comparison consumes one read and three unmodified host steps.
+/// No PC or result is specified for the latter three.
+pub(super) open spec fn mode_block(fs: Seq<Function>, bytes: Seq<u8>, mode: u64, v: Seq<Machine>,
+    out: Seq<Answer>, i: int) -> bool {
+    &&& 0 <= i && i+1 < v.len() && i < out.len()
+    &&& mode_read(fs, bytes, mode, v[i], v[i+1], out[i])
+    &&& out[i] == Answer::Moved ==> {
+        &&& i+2 < v.len() && i+1 < out.len()
+        &&& host(fs, bytes, v[i+1], v[i+2], out[i+1])
+        &&& out[i+1] == Answer::Moved ==> {
+            &&& i+3 < v.len() && i+2 < out.len()
+            &&& host(fs, bytes, v[i+2], v[i+3], out[i+2])
+            &&& out[i+2] == Answer::Moved ==> {
+                &&& i+4 < v.len() && i+3 < out.len()
+                &&& host(fs, bytes, v[i+3], v[i+4], out[i+3])
+            }
+        }
+    }
+}
+
+proof fn mode_test(fs: Seq<Function>, bytes: Seq<u8>, mode: u64, total: int, v: Seq<Machine>,
+    out: Seq<Answer>, i: int, p: Plain, names: usize, render: usize)
+    requires main_render_code(fs, bytes, p.id, names, render), mode_block(fs, bytes, mode, v, out, i),
+        poised(fs, total, v[i], p), p.depth == 1, p.x == Words::Empty, p.pc == 0 || p.pc == 8,
+        p.paid + 8 <= total,
+    ensures i+4 < v.len(), i+3 < out.len(), out[i] == Answer::Moved, out[i+1] == Answer::Moved, out[i+2] == Answer::Moved,
+        out[i+3] == Answer::Moved,
+        agrees(fs, total, v[i+4], Plain { pc: if p.pc == 0 {
+            if mode == 3 { 4 } else { 8 }
+        } else { if mode == 2 { 12 } else { 18 } }, paid: p.paid + 8, ..p }),
+{
+    let k = p.pc;
+    let t = if k == 0 { 3u64 } else { 2u64 };
+    let x = Words::Put(mode, Box::new(Words::Empty));
+    let a = Plain { pc: (k+1) as usize, x, paid: p.paid + 2, ..p };
+    let b = Plain { pc: (k+2) as usize, x: Words::Put(t, Box::new(x)), paid: p.paid + 3, ..p };
+    let c = Plain { pc: (k+3) as usize, x: Words::Put((mode == t) as u64, Box::new(Words::Empty)),
+        paid: p.paid + 7, ..p };
+    let target = if mode == t { (k+4) as usize } else if k == 0 { 8usize } else { 18usize };
+    let d = Plain { pc: target, paid: p.paid + 8, ..p };
+    read_value(fs, bytes, mode, total, v[i], v[i+1], p, out[i]);
+    sized(fs, total, v[i], p);
+    mirrored(fs, bytes, total, v[i+1], v[i+2], a, b, out[i+1]);
+    mirrored(fs, bytes, total, v[i+2], v[i+3], b, c, out[i+2]);
+    mirrored(fs, bytes, total, v[i+3], v[i+4], c, d, out[i+3]);
+}
+}
+
+verus! {
+/// The first state is the actual state allocated for the user's text.
+/// The decoded instructions refer to a separate byte sequence.
+pub(super) open spec fn root_machine(root: ReplayStart) -> Machine {
+    let vm = ReplayState { frame: root.frame, stack: root.stack@, fuel: root.fuel };
+    Machine { id: root.id, callers: Seq::empty(), b: DataBoundary { vm, slots: root.slots@,
+        heap: root.heap, segment: root.segment, files: root.files.view() } }
+}
+
+/// Supply results of the four calls per test, with no assumption on
+/// whether any call advanced. Every allowed result must agree.
+pub(super) proof fn launch_branch(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, budget: usize,
+    root: ReplayStart, mode: u64, v: Seq<Machine>, out: Seq<Answer>, main: usize, names: usize, render: usize)
+    -> (q: Plain)
+    requires root.initial(fs, s, budget), main_render_code(fs, bytes, main, names, render),
+        mode_block(fs, bytes, mode, v, out, 0), v[0] == root_machine(root),
+        mode <= 3, if mode == 3 { budget >= 11 } else {
+            budget >= 19 && (out.len() >= 4 && out[3] == Answer::Moved ==> mode_block(fs, bytes, mode, v, out, 4))
+        },
+    ensures ({
+        let n = if mode == 3 { 4int } else { 8int };
+        &&& n < v.len() && n <= out.len()
+        &&& poised(fs, budget as int, v[n], q)
+        &&& forall |i: int| 0 <= i < n ==> #[trigger] out[i] == Answer::Moved
+        &&& q.id == main && q.depth == 1 && q.rest is Bottom && q.x == Words::Empty
+        &&& q.pc == (if mode == 3 { 4usize } else if mode == 2 { 12 } else { 18 })
+        &&& q.paid == (if mode == 3 { 11int } else { 19 }) && v[n].b.vm.fuel + q.paid == budget
+        &&& q.h.len() == 4 && q.h[1] == cells(s) && q.used == s.len()
+        &&& v[n].b.vm.stack.len() == 0 && v[n].b.vm.frame.pc == q.pc
+        &&& v[n].b.heap.words()[1]@ == cells(s)
+    }),
+{
+    let (m, p) = launched(fs, s, budget, root);
+    assert(ext_equal(m.callers, Seq::empty()));
+    assert(m == root_machine(root));
+    assert(p.id == main);
+    mode_test(fs, bytes, mode, budget as int, v, out, 0, p, names, render);
+    let a = Plain { pc: if mode == 3 { 4 } else { 8 }, paid: 11, ..p };
+    if mode == 3 { a } else {
+        mode_test(fs, bytes, mode, budget as int, v, out, 4, a, names, render);
+        Plain { pc: if mode == 2 { 12 } else { 18 }, paid: 19, ..a }
+    }
+}
+}
