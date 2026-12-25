@@ -1579,3 +1579,658 @@ pub(super) proof fn first_native(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, so
     }
 }
 }
+verus! {
+/// The fixed row runtime uses plain words and line comments. Quoted tokens
+/// in other compiler inputs take a different path through lex.
+pub(super) open spec fn row_alphabet(s: Seq<u8>) -> bool {
+    &&& s.len() <= 5194
+    &&& forall |j: int| 0 <= j < s.len() ==> {
+        let b = #[trigger] s[j];
+        whitespace(b as u64) || (33 <= b <= 126 && b != 64 && b != 96)
+    }
+}
+
+pub(super) open spec fn lex_end(s: Seq<u8>, i: int) -> int {
+    stop(s, i, line_limit(s, i), Scan::Word)
+}
+
+proof fn lex_extent(s: Seq<u8>, i: int)
+    requires row_alphabet(s), 0 <= i < s.len(), !whitespace(s[i] as u64),
+    ensures i < lex_end(s, i) <= s.len(),
+        lex_end(s, i) < s.len() ==> whitespace(s[lex_end(s, i)] as u64),
+        forall |j:int| i <= j < lex_end(s, i) ==> 33 <= (#[trigger] s[j]) <= 126,
+{
+    let lf = line_limit(s, i);
+    extent(s, i, s.len() as int, Scan::Line);
+    extent(s, i, lf, Scan::Word);
+    assert(i < lf);
+    assert forall |j:int| i <= j < lex_end(s, i) implies 33 <= (#[trigger] s[j]) <= 126 by {
+        assert(crate::business_input::continues(s[j], Scan::Line));
+        assert(crate::business_input::continues(s[j], Scan::Word));
+    }
+}
+
+/// Each word has its original half-open byte interval. A comment begins
+/// only at the start of a token. Its LF is consumed by the next iteration.
+pub(super) open spec fn native_spans(s: Seq<u8>, i: int) -> Seq<(int, int)>
+    decreases s.len()-i,
+{
+    if i >= s.len() || i < 0 { seq![] }
+    else if whitespace(s[i] as u64) { native_spans(s, i+1) }
+    else if s[i] == 35 {
+        let lf = line_limit(s, i);
+        if i < lf <= s.len() { native_spans(s, lf) } else { seq![] }
+    } else {
+        let j = lex_end(s, i);
+        if i < j <= s.len() { seq![(i,j)] + native_spans(s, j) } else { seq![] }
+    }
+}
+
+pub(super) open spec fn lex_store_code(c: Seq<Instruction>) -> bool {
+    &&& c.len() == 176
+    &&& c[160].kind == Kind::Local(Local::Get(4)) && c[161].kind == Kind::Local(Local::Get(2))
+    &&& c[162].kind == Kind::Op(16)
+    &&& c[163].kind == Kind::Local(Local::Get(4)) && c[164].kind == Kind::Local(Local::Get(0))
+    &&& c[165].kind == Kind::Local(Local::Get(2)) && c[166].kind == Kind::Local(Local::Get(1))
+    &&& c[167].kind == Kind::Local(Local::Get(2)) && c[168].kind == Kind::Op(1)
+    &&& c[169].kind == Kind::Op(19) && c[170].kind == Kind::Op(16)
+    &&& c[171].kind == Kind::End(None) && c[172].kind == Kind::End(None)
+    &&& c[173].kind == Kind::End(Some(2))
+}
+
+spec fn lex_put(h: Seq<Seq<u64>>, t: int, s: Seq<u8>, i: int, end: int) -> Seq<Seq<u64>> {
+    h.update(t, h[t].push(i as u64).push(h.len() as u64)).push(cells(s.subrange(i,end)))
+}
+
+/// lex stores the source offset, followed by the fresh slice handle.
+#[verifier::spinoff_prover]
+proof fn lex_store(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, t: int,
+    i: int, end: int) -> (q: Plain)
+    requires 9 < fs.len(), lex_store_code(fs[9].code@), p.id == 9, p.pc == 160,
+        p.l.len() == 6, p.x == Words::Empty, held(p.h, p.l[0]), p.h[p.l[0] as int] == cells(s),
+        0 < t < p.h.len() < u64::MAX, p.l[0] != t, p.l[1] == end, p.l[2] == i, p.l[4] == t,
+        0 <= i < end <= s.len() <= 5194,
+    ensures q == (Plain { pc: 2, h: lex_put(p.h,t,s,i,end), paid: p.paid+22,
+            used: p.used+2+(end-i), ..p }),
+        p.run(fs, bytes, 14) == Turn::Go(q),
+{
+    let e = Words::Empty;
+    let h = p.h.update(t, p.h[t].push(i as u64));
+    let a = Plain { pc: 163, h, paid: p.paid+5, used: p.used+1, ..p };
+    assert(p.run(fs, bytes, 3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 4); }
+    let out = Words::Put(t as u64, Box::new(e));
+    let left = Words::Put(p.l[0], Box::new(out));
+    let x = Words::Put(i as u64, Box::new(left));
+    let b = Plain { pc: 166, x, paid: a.paid+3, ..a };
+    assert(a.run(fs, bytes, 3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 4); }
+    let c = Plain { pc: 169, x: Words::Put((end-i) as u64, Box::new(x)), paid: b.paid+6, ..b };
+    assert(b.run(fs, bytes, 3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 4); }
+    let sl = cells(s.subrange(i, end));
+    assert(ext_equal(h[p.l[0] as int].subrange(i, end), sl));
+    let d = Plain { pc: 170, h: h.push(sl), x: Words::Put(h.len() as u64, Box::new(out)),
+        used: a.used+end-i, paid: c.paid+5, ..c };
+    assert(c.run(fs, bytes, 1) == Turn::Go(d)) by { reveal_with_fuel(Plain::run, 2); }
+    let q = Plain { pc: 2, h: lex_put(p.h,t,s,i,end), paid: d.paid+3, used: d.used+1, ..p };
+    assert(ext_equal(d.h.update(t, d.h[t].push(h.len() as u64)), q.h));
+    assert(d.run(fs, bytes, 4) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 5); }
+    c.chain(fs, bytes, 1, d, 4);
+    b.chain(fs, bytes, 3, c, 5);
+    a.chain(fs, bytes, 3, b, 8);
+    p.chain(fs, bytes, 3, a, 11);
+    q
+}
+}
+
+verus! {
+/// Both the outer scan and the comment scan test EOF before reading a byte.
+pub(super) open spec fn lex_test(c: Seq<Instruction>, pc: int, after: usize, exit: usize) -> bool {
+    &&& 0 <= pc && pc+6 < c.len()
+    &&& c[pc].kind == Kind::Loop && c[pc+1].kind == Kind::Local(Local::Get(1))
+    &&& c[pc+2].kind == Kind::Local(Local::Get(0)) && c[pc+3].kind == Kind::Op(13)
+    &&& c[pc+4].kind == Kind::Op(10) && c[pc+5].kind == Kind::If(after)
+    &&& c[pc+6].kind == Kind::Break(exit)
+}
+
+spec fn lex_frame(p: Plain, s: Seq<u8>, i: int) -> bool {
+    &&& p.id == 9 && p.depth == 5 && p.l.len() == 6 && p.x == Words::Empty
+    &&& held(p.h, p.l[0]) && p.h[p.l[0] as int] == cells(s)
+    &&& p.l[1] == i && 0 <= i <= s.len() <= 5194
+}
+
+proof fn lex_test_step(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, i: int,
+    after: usize, exit: usize) -> (q: Plain)
+    requires 9 < fs.len(), lex_frame(p, s, i), p.pc <= 18,
+        lex_test(fs[9].code@, p.pc as int, after, exit),
+    ensures p.leads(fs, bytes, Turn::Go(q)),
+        q == (Plain { pc: if i == s.len() { exit } else { after }, paid: p.paid+11, ..p }),
+{
+    let q = Plain { pc: if i == s.len() { exit } else { after }, paid: p.paid+11, ..p };
+    assert(p.run(fs, bytes, if i == s.len() { 7 } else { 6 }) == Turn::Go(q)) by {
+        reveal_with_fuel(Plain::run, 8);
+    }
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn lex_increment(c: Seq<Instruction>, pc: int) -> bool {
+    &&& c[pc].kind == Kind::Local(Local::Get(1)) && c[pc+1].kind == Kind::Local(Local::Push(1))
+    &&& c[pc+2].kind == Kind::Op(0) && c[pc+3].kind == Kind::Local(Local::Set(1))
+}
+
+/// The literal arm is unreachable for the embedded runtime.
+pub(super) open spec fn lex_head(c: Seq<Instruction>) -> bool {
+    &&& c.len() == 176 && lex_test(c, 2, 10, 174)
+    &&& c[10].kind == Kind::Local(Local::Get(0)) && c[11].kind == Kind::Local(Local::Get(1))
+    &&& c[12].kind == Kind::Op(14) && c[13].kind == Kind::Local(Local::Set(3))
+    &&& c[14].kind == Kind::Local(Local::Get(3)) && c[15].kind == Kind::Local(Local::Push(35))
+    &&& c[16].kind == Kind::Op(10) && c[17].kind == Kind::If(40)
+    &&& lex_test(c, 18, 26, 39)
+    &&& c[26].kind == Kind::Local(Local::Get(0)) && c[27].kind == Kind::Local(Local::Get(1))
+    &&& c[28].kind == Kind::Op(14) && c[29].kind == Kind::Local(Local::Push(10))
+    &&& c[30].kind == Kind::Op(10) && c[31].kind == Kind::If(34) && c[32].kind == Kind::Break(39)
+    &&& lex_increment(c, 34) && c[38].kind == Kind::End(Some(18)) && c[39].kind == Kind::Else(173)
+    &&& c[40].kind == Kind::Local(Local::Get(3)) && c[41].kind == Kind::Call(4)
+    &&& c[42].kind == Kind::If(48) && lex_increment(c, 43) && c[47].kind == Kind::Else(172)
+    &&& c[48].kind == Kind::Local(Local::Get(1)) && c[49].kind == Kind::Local(Local::Set(2))
+    &&& c[50].kind == Kind::Local(Local::Get(3)) && c[51].kind == Kind::Local(Local::Push(96))
+    &&& c[52].kind == Kind::Op(10)
+    &&& c[53].kind == Kind::Local(Local::Get(3)) && c[54].kind == Kind::Local(Local::Push(64))
+    &&& c[55].kind == Kind::Op(10) && c[56].kind == Kind::Op(8)
+    &&& c[57].kind == Kind::Local(Local::Set(5)) && c[58].kind == Kind::Local(Local::Get(5))
+    &&& c[59].kind == Kind::If(127)
+    &&& c[172].kind == Kind::End(None) && c[173].kind == Kind::End(Some(2))
+}
+
+/// Once EOF is excluded, testing LF has a fixed price in either direction.
+proof fn lex_comment_test(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, i: int) -> (q: Plain)
+    requires 9 < fs.len(), lex_head(fs[9].code@), lex_frame(p, s, i), p.pc == 18,
+    ensures p.leads(fs, bytes, Turn::Go(q)),
+        q == (Plain { pc: if i == s.len() || s[i] == 10 { 39 } else { 34 },
+            paid: p.paid + if i == s.len() { 11int } else { 23int }, ..p }),
+{
+    let a = lex_test_step(fs, bytes, p, s, i, 26, 39);
+    if i == s.len() { return a; }
+    let b = Plain { pc: 29, x: Words::Put(s[i] as u64, Box::new(Words::Empty)), paid: p.paid+17, ..p };
+    assert(a.run(fs, bytes, 3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 4); }
+    p.follow(fs, bytes, a, Turn::Go(b));
+    let q = Plain { pc: if s[i] == 10 { 39 } else { 34 }, paid: p.paid+23, ..p };
+    assert(b.run(fs, bytes, if s[i] == 10 { 4 } else { 3 }) == Turn::Go(q)) by {
+        reveal_with_fuel(Plain::run, 5);
+    }
+    p.follow(fs, bytes, b, Turn::Go(q));
+    q
+}
+
+/// The inner loop leaves LF for the next outer iteration. At EOF it
+/// takes the shorter exit without trying to read a byte.
+#[verifier::spinoff_prover]
+proof fn lex_comment(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, i: int) -> (q: Plain)
+    requires 9 < fs.len(), lex_head(fs[9].code@), lex_frame(p, s, i), p.pc == 18,
+    ensures p.leads(fs, bytes, Turn::Go(q)), i <= line_limit(s, i) <= s.len(),
+        q == (Plain { pc: 2, l: p.l.update(1, line_limit(s, i) as u64),
+            paid: p.paid + 30 * (line_limit(s, i) - i)
+                + if line_limit(s, i) == s.len() { 11int } else { 23int }, ..p }),
+    decreases s.len() - i,
+{
+    extent(s, i, s.len() as int, Scan::Line);
+    let b = lex_comment_test(fs, bytes, p, s, i);
+    if i < s.len() && s[i] != 10 {
+        let c = Plain { l: p.l.update(1, (i+1) as u64), paid: p.paid + 30, ..p };
+        assert(b.run(fs, bytes, 5) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 6); }
+        p.follow(fs, bytes, b, Turn::Go(c));
+        let q = lex_comment(fs, bytes, c, s, i+1);
+        assert(ext_equal(q.l, p.l.update(1, line_limit(s, i) as u64)));
+        p.follow(fs, bytes, c, Turn::Go(q));
+        q
+    } else {
+        let q = Plain { pc: 2, ..b };
+        assert(b.run(fs, bytes, 2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 3); }
+        p.follow(fs, bytes, b, Turn::Go(q));
+        assert(ext_equal(q.l, p.l.update(1, i as u64)));
+        q
+    }
+}
+}
+
+verus! {
+proof fn lex_plain(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, i: int) -> (q: Plain)
+    requires 9 < fs.len(), space_code(fs, 4), lex_head(fs[9].code@), lex_frame(p, s, i),
+        p.pc == 40, i < s.len(), p.l[3] == s[i] as u64, s[i] != 64 && s[i] != 96,
+    ensures p.leads(fs, bytes, Turn::Go(q)),
+        q == if whitespace(s[i] as u64) {
+            Plain { pc: 2, l: p.l.update(1, (i+1) as u64), paid: p.paid+46, ..p }
+        } else {
+            Plain { pc: 127, l: p.l.update(2, i as u64).update(5, 0), paid: p.paid+60, ..p }
+        },
+{
+    let b = s[i] as u64;
+    let e = Words::Empty;
+    let a = Plain { pc: 41, x: Words::Put(b, Box::new(e)), paid: p.paid+1, ..p };
+    one_step(fs, bytes, p, a);
+    let c = super::field_progress::space_call(fs, bytes, 4, a, b, e);
+    p.follow(fs, bytes, a, Turn::Go(c));
+    let d = Plain { pc: if whitespace(b) { 43 } else { 48 }, paid: p.paid+39, ..p };
+    one_step(fs, bytes, c, d);
+    p.follow(fs, bytes, c, Turn::Go(d));
+    if whitespace(b) {
+        let q = Plain { pc: 2, l: p.l.update(1, (i+1) as u64), paid: p.paid+46, ..p };
+        assert(d.run(fs, bytes, 7) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 8); }
+        p.follow(fs, bytes, d, Turn::Go(q));
+        q
+    } else {
+        let f = Plain { pc: 53, l: p.l.update(2, i as u64), x: Words::Put(0, Box::new(e)),
+            paid: d.paid+8, ..p };
+        assert(d.run(fs, bytes, 5) == Turn::Go(f)) by { reveal_with_fuel(Plain::run, 6); }
+        p.follow(fs, bytes, d, Turn::Go(f));
+        let q = Plain { pc: 127, l: f.l.update(5, 0), paid: p.paid+60, ..p };
+        assert((0u64 | 0u64) == 0u64) by (compute);
+        assert(f.run(fs, bytes, 7) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 8); }
+        p.follow(fs, bytes, f, Turn::Go(q));
+        q
+    }
+}
+
+/// At the next stopping point, slot 1 either gives the next byte to
+/// examine or agrees with the start of the pending word in slot 2.
+pub(super) proof fn lex_branch(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, i: int) -> (q: Plain)
+    requires space_code(fs, 4), 9 < fs.len(), lex_head(fs[9].code@), p.id == 9, p.pc == 2,
+        p.depth == 5, p.l.len() == 6, p.x == Words::Empty, held(p.h, p.l[0]),
+        p.h[p.l[0] as int] == cells(s), p.l[1] == i, 0 <= i <= s.len() <= 5194,
+        i < s.len() ==> s[i] != 64 && s[i] != 96,
+    ensures p.leads(fs, bytes, Turn::Go(q)),
+        q == (Plain { pc: q.pc, l: q.l, paid: q.paid, ..p }),
+        q.l.len() == 6, q.l[0] == p.l[0], q.l[4] == p.l[4],
+        i <= q.l[1] <= s.len(), p.paid <= q.paid <= p.paid + 100 + 40*(q.l[1]-i),
+        if i == s.len() {
+            q.pc == 174 && q.l[1] == i && q.paid == p.paid+11
+        } else if s[i] == 35 {
+            q.pc == 2 && q.l[1] == line_limit(s, i) && i < q.l[1]
+                && q.paid == p.paid + 25 + 30*(line_limit(s, i)-i)
+                    + if line_limit(s, i) == s.len() { 11int } else { 23int }
+        } else if whitespace(s[i] as u64) {
+            q.pc == 2 && q.l[1] == i+1 && q.paid == p.paid+71
+        } else {
+            q.pc == 127 && q.l[1] == i && q.l[2] == i && q.paid == p.paid+85
+        },
+{
+    let a = lex_test_step(fs, bytes, p, s, i, 10, 174);
+    if i == s.len() { return a; }
+    let b = s[i] as u64;
+    let c = Plain { pc: 14, l: p.l.update(3, b), paid: p.paid+18, ..p };
+    assert(a.run(fs, bytes, 4) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 5); }
+    p.follow(fs, bytes, a, Turn::Go(c));
+    let d = Plain { pc: if b == 35 { 18 } else { 40 }, paid: p.paid+25, ..c };
+    assert(c.run(fs, bytes, 4) == Turn::Go(d)) by { reveal_with_fuel(Plain::run, 5); }
+    p.follow(fs, bytes, c, Turn::Go(d));
+    let q = if b == 35 {
+        extent(s, i, s.len() as int, Scan::Line);
+        lex_comment(fs, bytes, d, s, i)
+    } else {
+        lex_plain(fs, bytes, d, s, i)
+    };
+    p.follow(fs, bytes, d, Turn::Go(q));
+    q
+}
+}
+
+verus! {
+/// The ordinary-token loop in lex. The two breaks pass the closing
+/// conditional, landing on the first push of the source position.
+pub(super) open spec fn word_site(c: Seq<Instruction>) -> bool {
+    &&& c.len() == 176 && c[127].kind == Kind::Loop
+    &&& c[128].kind == Kind::Local(Local::Get(1)) && c[129].kind == Kind::Local(Local::Get(0))
+    &&& c[130].kind == Kind::Op(13) && c[131].kind == Kind::Op(10)
+    &&& c[132].kind == Kind::If(135) && c[133].kind == Kind::Break(159)
+    &&& c[135].kind == Kind::Local(Local::Get(0)) && c[136].kind == Kind::Local(Local::Get(1))
+    &&& c[137].kind == Kind::Op(14) && c[138].kind == Kind::Local(Local::Set(3))
+    &&& c[139].kind == Kind::Local(Local::Get(3)) && c[140].kind == Kind::Call(4)
+    &&& c[141].kind == Kind::If(144) && c[142].kind == Kind::Break(159)
+    &&& c[144].kind == Kind::Local(Local::Get(3)) && c[145].kind == Kind::Local(Local::Push(33))
+    &&& c[146].kind == Kind::Local(Local::Push(126)) && c[147].kind == Kind::Call(1)
+    &&& c[148].kind == Kind::Call(0) && c[149].kind == Kind::If(154)
+    &&& c[154].kind == Kind::Local(Local::Get(1)) && c[155].kind == Kind::Local(Local::Push(1))
+    &&& c[156].kind == Kind::Op(0) && c[157].kind == Kind::Local(Local::Set(1))
+    &&& c[158].kind == Kind::End(Some(127)) && c[159].kind == Kind::End(None)
+}
+
+proof fn lex_word_eof(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
+    requires 9 < fs.len(), word_site(fs[9].code@), p.id == 9, p.pc == 127,
+        p.l.len() == 6, p.x == Words::Empty, held(p.h, p.l[0]),
+        p.l[1] == p.h[p.l[0] as int].len(),
+    ensures p.run(fs, bytes, 8) == Turn::Go(Plain { pc: 160, paid: p.paid + 11, ..p }),
+{
+    reveal_with_fuel(Plain::run, 9);
+}
+}
+
+verus! {
+/// A non-EOF iteration peeks at one byte. A separator remains unread
+/// for the outer loop, just like a separator after a comment.
+proof fn lex_word_peek(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, i: int) -> (q: Plain)
+    requires 9 < fs.len(), word_site(fs[9].code@), space_code(fs, 4),
+        p.id == 9, p.pc == 127, p.depth == 5, p.l.len() == 6, p.x == Words::Empty,
+        held(p.h, p.l[0]), p.h[p.l[0] as int] == cells(s), p.l[1] == i, 0 <= i < s.len() <= 5194,
+    ensures p.leads(fs, bytes, Turn::Go(q)),
+        q == (Plain { pc: if whitespace(s[i] as u64) { 160 } else { 144 },
+            l: p.l.update(3, s[i] as u64), paid: p.paid + 57, ..p }),
+{
+    let e = Words::Empty;
+    let v = s[i] as u64;
+    let a = Plain { pc: 135, paid: p.paid + 11, ..p };
+    assert(p.run(fs, bytes, 6) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 7); }
+    let b = Plain { pc: 140, x: Words::Put(v, Box::new(e)),
+        l: p.l.update(3, v), paid: a.paid + 8, ..a };
+    assert(a.run(fs, bytes, 5) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 6); }
+    p.follow(fs, bytes, a, Turn::Go(b));
+    let c = super::field_progress::space_call(fs, bytes, 4, b, v, e);
+    p.follow(fs, bytes, b, Turn::Go(c));
+    let q = Plain { pc: if whitespace(v) { 160 } else { 144 }, x: e, paid: c.paid + 1, ..c };
+    if whitespace(v) {
+        assert(c.run(fs, bytes, 3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 4); }
+    } else {
+        one_step(fs, bytes, c, q);
+    }
+    p.follow(fs, bytes, c, Turn::Go(q));
+    q
+}
+
+/// between and not guard the increment of the ordinary-token cursor.
+proof fn lex_word_move(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
+    requires helper_code(fs, bytes, w), w.neg == 0, w.between == 1,
+        9 < fs.len(), word_site(fs[9].code@), p.id == 9, p.pc == 144, p.depth == 5,
+        p.l.len() == 6, p.x == Words::Empty, 33 <= p.l[3] <= 126, p.l[1] < 5194,
+    ensures p.leads(fs, bytes, Turn::Go(q)),
+        q == (Plain { pc: 127, l: p.l.update(1, (p.l[1]+1) as u64), paid: p.paid + 51, ..p }),
+{
+    let e = Words::Empty;
+    let x = Words::Put(33, Box::new(Words::Put(p.l[3], Box::new(e))));
+    let a = Plain { pc: 147, x: Words::Put(126, Box::new(x)), paid: p.paid + 3, ..p };
+    assert(p.run(fs, bytes, 3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 4); }
+    between_call(fs, bytes, w, a, e, p.l[3], 33, 126);
+    let b = gave(a, 1, e, a.paid + 33);
+    p.follow(fs, bytes, a, Turn::Go(b));
+    neg_call(fs, bytes, w, b, e, 1);
+    let c = gave(b, 0, e, b.paid + 7);
+    p.follow(fs, bytes, b, Turn::Go(c));
+    let q = Plain { pc: 127, l: p.l.update(1, (p.l[1]+1) as u64), paid: c.paid + 8, ..p };
+    assert(c.run(fs, bytes, 6) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 7); }
+    p.follow(fs, bytes, c, Turn::Go(q));
+    q
+}
+
+/// Each printable byte costs 57 ticks to read and 51 to advance. The
+/// terminal test at EOF stops before the read and costs just 11 ticks.
+pub(super) proof fn lex_word(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>, i: int, end: int) -> (q: Plain)
+    requires helper_code(fs, bytes, w), w.neg == 0, w.between == 1, space_code(fs, 4),
+        9 < fs.len(), word_site(fs[9].code@), p.id == 9, p.pc == 127, p.depth == 5,
+        p.l.len() == 6, p.x == Words::Empty, held(p.h, p.l[0]), p.h[p.l[0] as int] == cells(s),
+        p.l[1] == i, 0 <= i <= end <= s.len() <= 5194,
+        forall |k: int| i <= k < end ==> 33 <= (#[trigger] s[k]) <= 126,
+        end < s.len() ==> whitespace(s[end] as u64),
+    ensures p.leads(fs, bytes, Turn::Go(q)),
+        q == (Plain { pc: 160, l: q.l, paid: q.paid, ..p }), q.l.len() == 6, q.l[1] == end,
+        q.l[0] == p.l[0], q.l[2] == p.l[2], q.l[4] == p.l[4], q.l[5] == p.l[5],
+        q.paid == p.paid + 108*(end-i) + if end < s.len() { 57int } else { 11int },
+    decreases end-i,
+{
+    if i == s.len() {
+        lex_word_eof(fs, bytes, p);
+        return Plain { pc: 160, paid: p.paid + 11, ..p };
+    }
+    let a = lex_word_peek(fs, bytes, p, s, i);
+    if i == end { return a; }
+    assert(33 <= s[i] <= 126);
+    let b = lex_word_move(fs, bytes, w, a);
+    p.follow(fs, bytes, a, Turn::Go(b));
+    let q = lex_word(fs, bytes, w, b, s, i+1, end);
+    p.follow(fs, bytes, b, Turn::Go(q));
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn lexical_code(fs: Seq<Function>, bytes: Seq<u8>, w: Parser) -> bool {
+    let c = fs[9].code@;
+    let d = fs[27].code@;
+    &&& 27 < fs.len() && fs[9].args == 1 && fs[9].slots == 6
+    &&& helper_code(fs, bytes, w) && w.neg == 0 && w.between == 1 && space_code(fs, 4)
+    &&& lex_head(c) && word_site(c) && lex_store_code(c)
+    &&& c[0].kind == Kind::Op(12) && c[1].kind == Kind::Local(Local::Set(4))
+    &&& c[174].kind == Kind::Local(Local::Get(4)) && c[175].kind == Kind::Finish
+    &&& d.len() >= 3 && d[0].kind == Kind::Local(Local::Get(0))
+    &&& d[1].kind == Kind::Call(9) && d[2].kind == Kind::Local(Local::Set(5))
+}
+
+pub(super) open spec fn lex_pair(g: Seq<Seq<u64>>, t: int, s: Seq<u8>, pos: int, id: int,
+    span: (int, int)) -> bool {
+    &&& 0 <= span.0 < span.1 <= s.len()
+    &&& 0 <= pos && pos+1 < g[t].len() && 0 < id < g.len()
+    &&& g[t][pos] == span.0 && g[t][pos+1] == id
+    &&& g[id] == cells(s.subrange(span.0, span.1))
+}
+
+/// The existing table is extended in place. Each token has a fresh buffer,
+/// even when a previous word had the same bytes.
+spec fn lex_table(h: Seq<Seq<u64>>, g: Seq<Seq<u64>>, t: int, s: Seq<u8>,
+    spans: Seq<(int, int)>) -> bool {
+    let n = h.len() as int;
+    let b = h[t].len() as int;
+    &&& 0 < t < n && g.len() == n+spans.len()
+    &&& g[t].len() == b+2*spans.len()
+    &&& forall |k: int| 0 <= k < b ==> #[trigger] g[t][k] == h[t][k]
+    &&& forall |k: int| 0 <= k < n && k != t ==> #[trigger] g[k] == h[k]
+    &&& forall |j: int| 0 <= j < spans.len() ==>
+        lex_pair(g,t,s,b+2*j,n+j,#[trigger] spans[j])
+}
+
+proof fn lex_prepend(h: Seq<Seq<u64>>, g: Seq<Seq<u64>>, t: int, s: Seq<u8>,
+    i: int, end: int, tail: Seq<(int, int)>)
+    requires 0 < t < h.len() < u64::MAX, 0 <= i < end <= s.len() <= 5194,
+        lex_table(lex_put(h,t,s,i,end),g,t,s,tail),
+    ensures lex_table(h,g,t,s,seq![(i,end)] + tail),
+{
+    let n = h.len() as int;
+    let b = h[t].len() as int;
+    let a = lex_put(h,t,s,i,end);
+    let spans = seq![(i,end)] + tail;
+    assert(a[t].len() == b+2);
+    assert forall |k: int| 0 <= k < b implies #[trigger] g[t][k] == h[t][k] by {
+        assert(g[t][k] == a[t][k]);
+    }
+    assert forall |k: int| 0 <= k < n && k != t implies #[trigger] g[k] == h[k] by {
+        assert(g[k] == a[k]);
+    }
+    assert forall |j: int| 0 <= j < spans.len() implies
+        lex_pair(g,t,s,b+2*j,n+j,#[trigger] spans[j]) by {
+        if j == 0 {
+            assert(g[t][b] == a[t][b] && g[t][b+1] == a[t][b+1]);
+            assert(g[n] == a[n]);
+        } else {
+            assert(spans[j] == tail[j-1]);
+            assert(lex_pair(g,t,s,a[t].len()+2*(j-1),a.len()+(j-1),tail[j-1]));
+        }
+    }
+}
+}
+
+verus! {
+/// Consume the suffix starting at the next loop test. A non-final
+/// iteration consumes at least one byte. Only a word appends a slice.
+#[verifier::spinoff_prover]
+proof fn lex_scan(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>, i: int, t: int) -> (q: Plain)
+    requires lexical_code(fs,bytes,w), row_alphabet(s), lex_frame(p,s,i), p.pc == 2,
+        p.l[4] == t, 0 < t < p.h.len(), p.l[0] != t, p.h.len()+s.len()-i <= u64::MAX,
+    ensures p.leads(fs,bytes,Turn::Go(q)),
+        q == (Plain { pc: 174, l: q.l, h: q.h, used: q.used, paid: q.paid, ..p }),
+        lex_frame(q,s,s.len() as int), q.l[0] == p.l[0], q.l[4] == t,
+        lex_table(p.h,q.h,t,s,native_spans(s,i)),
+        p.paid <= q.paid <= p.paid+300*(s.len()-i)+11,
+        p.used <= q.used <= p.used+3*(s.len()-i), q.h.len() <= p.h.len()+s.len()-i,
+    decreases s.len()-i,
+{
+    if i < s.len() { assert(s[i] != 64 && s[i] != 96); }
+    let a = lex_branch(fs,bytes,p,s,i);
+    reveal_with_fuel(native_spans, 2);
+    if i == s.len() {
+        assert(native_spans(s,i) == seq![]);
+        return a;
+    }
+    if s[i] == 35 || whitespace(s[i] as u64) {
+        let k = a.l[1] as int;
+        assert(i < k);
+        assert(native_spans(s,i) == native_spans(s,k));
+        let q = lex_scan(fs,bytes,w,a,s,k,t);
+        p.follow(fs,bytes,a,Turn::Go(q));
+        return q;
+    }
+    lex_extent(s,i);
+    let end = lex_end(s,i);
+    let b = lex_word(fs,bytes,w,a,s,i,end);
+    let c = lex_store(fs,bytes,b,s,t,i,end);
+    p.follow(fs,bytes,a,Turn::Go(b));
+    p.follow(fs,bytes,b,Turn::Go(c));
+    assert(c.h[p.l[0] as int] == p.h[p.l[0] as int]);
+    let q = lex_scan(fs,bytes,w,c,s,end,t);
+    p.follow(fs,bytes,c,Turn::Go(q));
+    lex_prepend(p.h,q.h,t,s,i,end,native_spans(s,end));
+    q
+}
+}
+
+verus! {
+/// The caller keeps its original locals, including the pointer to the
+/// source. The table is the first buffer allocated inside lex.
+spec fn lex_stack(p: Plain) -> Frames {
+    Frames::Above { id: 27, pc: 1, x: Words::Empty, l: p.l, rest: Box::new(p.rest) }
+}
+
+proof fn lex_entry(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: Seq<u8>) -> (q: Plain)
+    requires lexical_code(fs,bytes,w), row_alphabet(s),
+        p.id == 27, p.pc == 0, p.depth == 4, p.x == Words::Empty, p.l.len() == 30,
+        held(p.h,p.l[0]), p.h[p.l[0] as int] == cells(s), p.h.len() < u64::MAX,
+    ensures p.run(fs,bytes,4) == Turn::Go(q),
+        lex_frame(q,s,0), q.pc == 2, q.l[0] == p.l[0], q.l[4] == p.h.len(),
+        q.rest == lex_stack(p), q.h == p.h.push(seq![]), q.paid == p.paid+5, q.used == p.used,
+{
+    let l = Seq::new(6, |j:int| if j == 0 { p.l[0] } else { 0u64 });
+    let a = Plain { id: 9, pc: 0, depth: 5, l, rest: lex_stack(p), paid: p.paid+2, ..p };
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by {
+        reveal_with_fuel(top, 2);
+        reveal_with_fuel(Plain::run, 3);
+        assert(ext_equal(l,Seq::new(6,|j:int| if j < 1 { seq![p.l[0]][j] } else { 0u64 })));
+    }
+    let q = Plain { pc: 2, l: l.update(4,p.h.len() as u64), h: p.h.push(seq![]), paid: a.paid+3, ..a };
+    assert(a.run(fs,bytes,2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 3); }
+    p.chain(fs,bytes,2,a,2);
+    q
+}
+
+proof fn lex_exit(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, a: Plain) -> (q: Plain)
+    requires lexical_code(fs,bytes,w), p.id == 27, p.depth == 4, p.x == Words::Empty, p.l.len() == 30,
+        a.id == 9, a.pc == 174, a.depth == 5, a.x == Words::Empty, a.l.len() == 6, a.rest == lex_stack(p),
+    ensures a.run(fs,bytes,3) == Turn::Go(q),
+        q == (Plain { pc: 3, l: p.l.update(5,a.l[4]), h: a.h, paid: a.paid+2, used: a.used, ..p }),
+{
+    let q = Plain { pc: 3, l: p.l.update(5,a.l[4]), h: a.h, paid: a.paid+2, used: a.used, ..p };
+    assert(a.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 4); }
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn tokens_ready(p: Plain, q: Plain, s: Seq<u8>) -> bool {
+    let n = p.h.len() as int;
+    let spans = native_spans(s,0);
+    &&& q == (Plain { pc: 3, l: p.l.update(5,n as u64), paid: q.paid, used: q.used, h: q.h, ..p })
+    &&& q.l[5] == n && q.h.len() == n+1+spans.len() && q.h[n].len() == 2*spans.len()
+    &&& forall |j:int| 0 <= j < spans.len() ==>
+        lex_pair(q.h,n,s,2*j,n+1+j,#[trigger] spans[j])
+    &&& forall |k:int| 0 <= k < n ==> #[trigger] q.h[k] == p.h[k]
+    &&& p.paid+7 <= q.paid <= p.paid+300*s.len()+18
+    &&& p.used <= q.used <= p.used+3*s.len() && spans.len() <= s.len()
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn native_tokens(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, s: Seq<u8>) -> (q: Plain)
+    requires lexical_code(fs,bytes,w), row_alphabet(s), p.id == 27, p.pc == 0, p.depth == 4,
+        p.x == Words::Empty, p.l.len() == 30, held(p.h,p.l[0]), p.h[p.l[0] as int] == cells(s),
+        p.h.len()+1+s.len() <= u64::MAX,
+    ensures p.leads(fs,bytes,Turn::Go(q)), tokens_ready(p,q,s),
+{
+    let n = p.h.len() as int;
+    let a = lex_entry(fs,bytes,w,p,s);
+    let b = lex_scan(fs,bytes,w,a,s,0,n);
+    p.follow(fs,bytes,a,Turn::Go(b));
+    let q = lex_exit(fs,bytes,w,p,b);
+    p.follow(fs,bytes,b,Turn::Go(q));
+    assert forall |k:int| 0 <= k < n implies #[trigger] q.h[k] == p.h[k] by {
+        assert(b.h[k] == a.h[k]);
+    }
+    let spans = native_spans(s,0);
+    assert forall |j:int| 0 <= j < spans.len() implies
+        lex_pair(q.h,n,s,2*j,n+1+j,#[trigger] spans[j]) by {
+        assert(lex_pair(b.h,n,s,a.h[n].len()+2*j,a.h.len()+j,spans[j]));
+    }
+    q
+}
+}
+
+verus! {
+/// Extend the same replay from the ordinary launch through the return
+/// of lex. Alphabet restrictions apply only to the embedded runtime.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_tokens(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, table: Seq<u8>,
+    root: crate::procedure::ReplayStart, heap: ReplayHeap, h: crate::mode_heap::ModeHeap,
+    v: Seq<Machine>, out: Seq<Answer>, w: Parser, main: usize, id: usize, ordered: usize,
+    render: usize, parent: usize, pc: int, nodes: Seq<RawNode>, obs: Seq<Goal>, views: Seq<Layout>,
+    source: Seq<u8>, wrapper: Seq<u8>, header: Seq<u8>) -> (r: (nat, Plain, Plain, nat, Plain))
+    requires root.initial(fs, s, 500_000_000), main < 127, table.len() == GENESIS_BYTES,
+        loaded(0, s, table, &heap, &h),
+        mode_block(fs, bytes, 0, v, out, 0), v[0] == prepared(root, heap),
+        out.len() >= 4 && out[3] == Answer::Moved ==> mode_block(fs, bytes, 0, v, out, 4),
+        ordered_publication_code(fs, bytes, main, id, ordered, render),
+        render_rows(fs, w.parse, render, parent, pc), reads(fs, bytes, w),
+        render_genesis_code(fs, bytes, render), super::neg_code(fs, 0),
+        render_runtime_code(fs, bytes, render, 28), legal_source(s, nodes, obs, views),
+        machine_code(fs, bytes, source, wrapper, header),
+        lexical_code(fs,bytes,w), row_alphabet(source+wrapper),
+    ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
+        forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
+        native_ready(fs,r.1,r.2,source,wrapper,header),
+        r.2.run(fs,bytes,r.3) == Turn::Go(r.4), tokens_ready(r.2,r.4,source+wrapper),
+        r.4.id == 27, r.4.pc == 3, r.4.depth == 4, r.4.l.len() == 30,
+        r.4.l[0] == r.1.h.len()+28, r.4.l[1] == 41, r.4.l[5] == r.2.h.len(),
+        r.4.h[r.4.l[0] as int] == cells(source+wrapper),
+        r.4.h[41] == cells(header).push(10),
+        r.4.paid <= 272_231_509, r.4.used <= 4_167_496+table.len(), r.4.h.len() <= 595_120,
+        within(500_000_000,r.4), r.4.h[1] == cells(s), r.4.h[2] == cells(table),
+        r.4.h[4].len() == 0, r.4.h[5].len() == 0, named_at(r.4.h,7,names()),
+        bound_rows(s,r.4.h[42],nodes,obs,views),
+        surely(fs,bytes,500_000_000,v[8],r.0+373+r.3,Turn::Go(r.4)),
+        exists |p: Plain| poised(fs,500_000_000,v[8],p)
+            && #[trigger] p.run(fs,bytes,r.0) == Turn::Go(r.1)
+            && p.run(fs,bytes,r.0+373) == Turn::Go(r.2)
+            && p.run(fs,bytes,r.0+373+r.3) == Turn::Go(r.4),
+{
+    let (k,m,a,_) = ordinary_native(fs,bytes,s,table,root,heap,h,v,out,w,main,id,ordered,
+        render,parent,pc,nodes,obs,views,source,wrapper,header);
+    cells_add(source,wrapper);
+    let q = native_tokens(fs,bytes,w,a,source+wrapper);
+    let n = choose |n:nat| #[trigger] a.run(fs,bytes,n) == Turn::Go(q);
+    let p = choose |p: Plain| poised(fs,500_000_000,v[8],p)
+        && #[trigger] p.run(fs,bytes,k) == Turn::Go(m)
+        && p.run(fs,bytes,k+373) == Turn::Go(a);
+    preserved_names(a.h,q.h,7);
+    assert(q.h[a.l[0] as int] == a.h[a.l[0] as int]);
+    assert(q.h[42] == a.h[42]);
+    crate::business_bounds::genesis_table_fits();
+    assert(within(500_000_000,q));
+    p.chain(fs,bytes,k+373,a,n);
+    carry(fs,bytes,500_000_000,v[8],p,Turn::Go(q),k+373+n);
+    (k,m,a,n,q)
+}
+}
