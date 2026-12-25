@@ -2461,20 +2461,18 @@ proof fn syntax_fill(fs: Seq<Function>, bytes: Seq<u8>, old: Seq<Seq<u64>>, p: P
     q
 }
 
-/// Stop just before the first loop test. Neither of the two empty buffers
-/// is the syntax table, and their handles cannot refer to any older word.
-#[verifier::spinoff_prover]
-pub(super) proof fn syntax_setup(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+/// The two lookup tables are allocated before entering syntax_words.
+/// Capture the suspended caller before reasoning about the eight literals.
+proof fn syntax_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (c: Plain)
     requires syntax_code(fs,bytes), p.id == 27, p.pc == 3, p.l.len() == 30, p.depth == 4,
         p.x == Words::Empty, 0 < p.h.len(), p.h.len()+11 <= u64::MAX,
-    ensures p.leads(fs,bytes,Turn::Go(q)),
-        q == (Plain { pc: 9, l: p.l.update(12,p.h.len() as u64).update(13,(p.h.len()+1) as u64)
-            .update(14,(p.h.len()+2) as u64), h: q.h, used: p.used+35, paid: p.paid+51, ..p }),
-        q.h.len() == p.h.len()+11, q.h[p.h.len() as int] == seq![], q.h[p.h.len() as int+1] == seq![],
-        forall |k:int| 0 <= k < p.h.len() ==> #[trigger] q.h[k] == p.h[k],
-        named_at(q.h,(p.h.len()+2) as u64,syntax_words()),
-        forall |j:int| 0 <= j < 8 ==> (#[trigger] q.h[p.h.len() as int+2][j]) == p.h.len()+3+j
-            && q.h[p.h.len() as int+3+j] == cells(syntax_words()[j]),
+    ensures p.leads(fs,bytes,Turn::Go(c)), ({
+        let n = p.h.len() as int;
+        let l = p.l.update(12,n as u64).update(13,(n+1) as u64);
+        let rest = Frames::Above { id: 27, pc: 7, x: p.x, l, rest: Box::new(p.rest) };
+        c == (Plain { id: 11, pc: 2, l: seq![(n+2) as u64], depth: 5, rest,
+            h: p.h.push(seq![]).push(seq![]).push(seq![]), paid: p.paid+9, ..p })
+    }),
 {
     let n = p.h.len() as int;
     let l = p.l.update(12,n as u64).update(13,(n+1) as u64);
@@ -2496,6 +2494,29 @@ pub(super) proof fn syntax_setup(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) ->
         assert(ext_equal(b.l.update(0,t),c.l));
     }
     p.follow(fs,bytes,b,Turn::Go(c));
+    c
+}
+
+/// Stop just before the first loop test. Neither of the two empty buffers
+/// is the syntax table, and their handles cannot refer to any older word.
+#[verifier::spinoff_prover]
+pub(super) proof fn syntax_setup(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires syntax_code(fs,bytes), p.id == 27, p.pc == 3, p.l.len() == 30, p.depth == 4,
+        p.x == Words::Empty, 0 < p.h.len(), p.h.len()+11 <= u64::MAX,
+    ensures p.leads(fs,bytes,Turn::Go(q)),
+        q == (Plain { pc: 9, l: p.l.update(12,p.h.len() as u64).update(13,(p.h.len()+1) as u64)
+            .update(14,(p.h.len()+2) as u64), h: q.h, used: p.used+35, paid: p.paid+51, ..p }),
+        q.h.len() == p.h.len()+11, q.h[p.h.len() as int] == seq![], q.h[p.h.len() as int+1] == seq![],
+        forall |k:int| 0 <= k < p.h.len() ==> #[trigger] q.h[k] == p.h[k],
+        named_at(q.h,(p.h.len()+2) as u64,syntax_words()),
+        forall |j:int| 0 <= j < 8 ==> (#[trigger] q.h[p.h.len() as int+2][j]) == p.h.len()+3+j
+            && q.h[p.h.len() as int+3+j] == cells(syntax_words()[j]),
+{
+    let n = p.h.len() as int;
+    let l = p.l.update(12,n as u64).update(13,(n+1) as u64);
+    let h = p.h.push(seq![]).push(seq![]);
+    let t = (n+2) as u64;
+    let c = syntax_enter(fs,bytes,p);
     let d = syntax_fill(fs,bytes,h,c,0);
     p.follow(fs,bytes,c,Turn::Go(d));
     syntax_size();
@@ -3244,6 +3265,20 @@ pub(super) open spec fn vars_ready(p: Plain, q: Plain) -> bool {
         paid: p.paid+1233, ..p })
 }
 
+/// The duplicate-name check returned false. Allocate a fresh variable table.
+proof fn vars_allocate(fs: Seq<Function>, bytes: Seq<u8>, f: Plain) -> (q: Plain)
+    requires vars_code(fs), f.id == 27, f.pc == 60, f.l.len() == 30,
+        f.x == Words::Put(0,Box::new(Words::Empty)), f.h.len() < u64::MAX,
+    ensures f.run(fs,bytes,5) == Turn::Go(q),
+        q == (Plain { pc: 68, l: f.l.update(10,f.h.len() as u64).update(11,1),
+            x: Words::Empty, h: f.h.push(seq![]), paid: f.paid+6, ..f }),
+{
+    let q = Plain { pc: 68, l: f.l.update(10,f.h.len() as u64).update(11,1),
+        x: Words::Empty, h: f.h.push(seq![]), paid: f.paid+6, ..f };
+    assert(f.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    q
+}
+
 #[verifier::spinoff_prover]
 proof fn first_vars(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
     requires identifier_code(fs,bytes,w), vars_code(fs),
@@ -3268,9 +3303,7 @@ proof fn first_vars(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (
     assert(c.run(fs,bytes,3) == Turn::Go(d)) by { reveal_with_fuel(Plain::run,4); }
     neg_call(fs,bytes,w,d,e,1);
     let f = gave(d,0,e,d.paid+7);
-    let q = Plain { pc: 68, l: p.l.update(10,p.h.len() as u64).update(11,1),
-        h: p.h.push(seq![]), paid: p.paid+1233, ..p };
-    assert(f.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    let q = vars_allocate(fs,bytes,f);
     d.follow(fs,bytes,f,Turn::Go(q));
     c.follow(fs,bytes,d,Turn::Go(q));
     b.follow(fs,bytes,c,Turn::Go(q));
@@ -3392,6 +3425,20 @@ pub(super) open spec fn arg_read_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool
     &&& c[92].kind == Kind::Op(7) && c[93].kind == Kind::If(100)
 }
 
+/// Consume the returned word and advance over both cells of its token.
+proof fn arg_advance(fs: Seq<Function>, bytes: Seq<u8>, b: Plain, v: u64) -> (q: Plain)
+    requires arg_read_code(fs,bytes), b.id == 27, b.pc == 74, b.l.len() == 30,
+        b.x == Words::Put(v,Box::new(Words::Empty)), b.l[6]+2 <= u64::MAX,
+    ensures b.run(fs,bytes,5) == Turn::Go(q),
+        q == (Plain { pc: 79, x: Words::Empty, l: b.l.update(15,v).update(6,(b.l[6]+2) as u64),
+            paid:b.paid+8, ..b }),
+{
+    let q = Plain { pc: 79, x: Words::Empty, l: b.l.update(15,v).update(6,(b.l[6]+2) as u64),
+        paid:b.paid+8, ..b };
+    assert(b.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    q
+}
+
 #[verifier::spinoff_prover]
 proof fn arg_read_word(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
     requires arg_read_code(fs,bytes), p.id == 27, p.pc == 68, p.depth == 4, p.x == Words::Empty,
@@ -3410,8 +3457,7 @@ proof fn arg_read_word(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain
     let b = header_token(fs,bytes,a,t,k);
     p.follow(fs,bytes,a,Turn::Go(b));
     let v = p.h[t as int][i+1];
-    let q = Plain { pc: 79, l: p.l.update(15,v).update(6,(i+2) as u64), paid: b.paid+8, ..p };
-    assert(b.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    let q = arg_advance(fs,bytes,b,v);
     p.follow(fs,bytes,b,Turn::Go(q));
     q
 }
@@ -5251,5 +5297,359 @@ pub(super) proof fn ordinary_first_read(fs: Seq<Function>, bytes: Seq<u8>, s: Se
     assert(p.run(fs,bytes,steps+293) == Turn::Go(q));
     carry(fs,bytes,500_000_000,v[8],p,Turn::Go(q),steps+293);
     (steps,f,q)
+}
+}
+
+verus! {
+/// The syntax table is the real eight-word table, including the semicolon.
+/// The entry for end occurs at 3 and none of its predecessors match.
+proof fn end_index(h: Seq<Seq<u64>>, y: u64, w: u64)
+    requires named_at(h,y,syntax_words()), held(h,w), h[w as int] == seq![101u64,110,100],
+    ensures first_at(h,y,w,3),
+{
+    let a = h[y as int];
+    assert forall |i: int| 0 <= i <= 3 implies held(h,#[trigger] a[i])
+        && (h[a[i] as int] == h[w as int] <==> i == 3) by {
+        assert(held(h,a[i]));
+        assert(h[a[i] as int] == cells(syntax_words()[i]));
+        if i == 3 {
+            assert(ext_equal(cells(syntax_words()[3]),seq![101u64,110,100]));
+        } else if i == 2 {
+            assert(h[a[i] as int][1] == 108);
+        } else {
+            assert(h[a[i] as int][0] != 101);
+        }
+    }
+}
+
+/// Reach the end handler by comparing the selected token to the syntax
+/// entries. The first hit uses exactly the same find as a variable read.
+#[verifier::spinoff_prover]
+proof fn end_lookup(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires body_scan_code(fs), first_key_code(fs), p.id == 27, p.pc == 207, p.depth == 4,
+        p.l.len() == 30, p.x == Words::Empty, named_at(p.h,p.l[14],syntax_words()),
+        held(p.h,p.l[15]), p.h[p.l[15] as int] == seq![101u64,110,100],
+    ensures p.run(fs,bytes,69) == Turn::Go(q),
+        q == (Plain { pc: 211, l: p.l.update(19,3), paid: p.paid+119, ..p }),
+{
+    let e = Words::Empty;
+    let a = Plain { pc: 209, paid: p.paid+2,
+        x: Words::Put(p.l[15],Box::new(Words::Put(p.l[14],Box::new(e)))), ..p };
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    end_index(p.h,p.l[14],p.l[15]);
+    read_key_hit(fs,bytes,a,p.l[14],p.l[15],3);
+    let b = gave(a,3,e,a.paid+116);
+    let q = Plain { pc: 211, l: p.l.update(19,3), paid: b.paid+1, ..p };
+    assert(b.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    a.chain(fs,bytes,66,b,1);
+    p.chain(fs,bytes,2,a,67);
+    q
+}
+}
+
+verus! {
+/// Each comparison tests the same syntax index. A mismatch skips the arm.
+pub(super) open spec fn end_test(c: Seq<Instruction>, i: int, k: u64, to: usize) -> bool {
+    &&& 0 <= i && i+3 < c.len()
+    &&& c[i].kind == Kind::Local(Local::Get(19)) && c[i+1].kind == Kind::Local(Local::Push(k))
+    &&& c[i+2].kind == Kind::Op(10) && c[i+3].kind == Kind::If(to)
+}
+
+pub(super) open spec fn end_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let c = fs[27].code@;
+    &&& 27 < fs.len() && 634 < c.len()
+    &&& c[215].kind == Kind::Local(Local::Get(18)) && c[216].kind == Kind::Local(Local::Get(19))
+    &&& c[217].kind == Kind::Local(Local::Push(0)) && c[218].kind == Kind::Op(10)
+    &&& c[219].kind == Kind::Local(Local::Get(19)) && c[220].kind == Kind::Local(Local::Push(4))
+    &&& c[221].kind == Kind::Op(10) && c[222].kind == Kind::Op(8)
+    &&& c[223].kind == Kind::Local(Local::Get(19)) && c[224].kind == Kind::Local(Local::Push(6))
+    &&& c[225].kind == Kind::Op(10) && c[226].kind == Kind::Op(8) && c[227].kind == Kind::Op(10)
+    &&& c[228].kind == Kind::Call(0) && c[229].kind == Kind::If(233)
+    &&& c[233].kind == Kind::Local(Local::Push(0)) && c[234].kind == Kind::Local(Local::Set(18))
+    &&& end_test(c,235,6,251) && end_test(c,251,0,263) && end_test(c,263,1,275)
+    &&& c[275].kind == Kind::Local(Local::Push(64)) && c[276].kind == Kind::Local(Local::Get(27))
+    &&& c[277].kind == Kind::Op(13) && c[278].kind == Kind::Op(11) && c[279].kind == Kind::If(283)
+    &&& end_test(c,283,2,316) && end_test(c,316,3,338)
+    &&& c[320].kind == Kind::Local(Local::Get(27)) && c[321].kind == Kind::Op(13)
+    &&& c[322].kind == Kind::Call(0) && c[323].kind == Kind::If(327)
+    &&& c[324].kind == Kind::Local(Local::Get(16)) && c[325].kind == Kind::Op(23)
+    &&& c[327].kind == Kind::Local(Local::Get(27)) && c[328].kind == Kind::Local(Local::Get(27))
+    &&& c[329].kind == Kind::Op(13) && c[330].kind == Kind::Local(Local::Push(1))
+    &&& c[331].kind == Kind::Op(1) && c[332].kind == Kind::Op(18)
+    &&& c[333].kind == Kind::Local(Local::Get(1)) && column_text(c[334].kind,bytes,seq![125u8])
+    &&& c[335].kind == Kind::Call(13) && c[336].kind == Kind::Op(22) && c[337].kind == Kind::End(None)
+    &&& end_test(c,338,4,347) && end_test(c,347,5,380)
+    &&& c[380].kind == Kind::Else(633) && c[633].kind == Kind::End(None)
+    &&& c[634].kind == Kind::End(Some(142))
+}
+
+/// Syntax index three requires no operand. Both disjunctions are zero.
+#[verifier::spinoff_prover]
+proof fn end_stack(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires body_scan_code(fs), end_code(fs,bytes), super::neg_code(fs,0),
+        p.id == 27, p.pc == 211, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        p.l[18] == 0, p.l[19] == 3,
+    ensures p.run(fs,bytes,25) == Turn::Go(q), q == (Plain { pc: 235, paid: p.paid+48, ..p }),
+{
+    let e = Words::Empty;
+    let z = Words::Put(0,Box::new(e));
+    let zz = Words::Put(0,Box::new(z));
+    let a = Plain { pc: 215, paid: p.paid+7, ..p };
+    assert(p.run(fs,bytes,4) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,5); }
+    let b = Plain { pc: 219, x: zz, paid: a.paid+7, ..a };
+    assert(a.run(fs,bytes,4) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,5); }
+    assert((0u64 | 0u64) == 0u64) by (compute);
+    let c = Plain { pc: 223, paid: b.paid+10, ..b };
+    assert(b.run(fs,bytes,4) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,5); }
+    let d = Plain { pc: 228, x: Words::Put(1,Box::new(e)), paid: c.paid+14, ..c };
+    assert(c.run(fs,bytes,5) == Turn::Go(d)) by { reveal_with_fuel(Plain::run,6); }
+    header_not(fs,bytes,d);
+    let f = gave(d,0,e,d.paid+7);
+    let q = Plain { pc: 235, paid: f.paid+3, ..p };
+    assert(ext_equal(p.l.update(18,0),p.l));
+    assert(f.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
+    d.chain(fs,bytes,5,f,3);
+    c.chain(fs,bytes,5,d,8);
+    b.chain(fs,bytes,4,c,13);
+    a.chain(fs,bytes,4,b,17);
+    p.chain(fs,bytes,4,a,21);
+    q
+}
+
+proof fn end_compare(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: u64, to: usize) -> (q: Plain)
+    requires p.id == 27, p.pc <= 347, p.l.len() == 30, p.l[19] == 3, p.x == Words::Empty,
+        27 < fs.len(), end_test(fs[27].code@,p.pc as int,k,to),
+    ensures p.run(fs,bytes,4) == Turn::Go(q),
+        q == (Plain { pc: if k == 3 { (p.pc+4) as usize } else { to }, paid: p.paid+7, ..p }),
+{
+    let q = Plain { pc: if k == 3 { (p.pc+4) as usize } else { to }, paid: p.paid+7, ..p };
+    assert(p.run(fs,bytes,4) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,5); }
+    q
+}
+
+/// Dispatch to end only after checking the depth limit on the current nest.
+proof fn end_select(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires end_code(fs,bytes), p.id == 27, p.pc == 235, p.l.len() == 30, p.l[19] == 3,
+        p.x == Words::Empty, held(p.h,p.l[27]), p.h[p.l[27] as int].len() <= 64,
+    ensures p.run(fs,bytes,25) == Turn::Go(q), q == (Plain { pc: 320, paid: p.paid+45, ..p }),
+{
+    let a = end_compare(fs,bytes,p,6,251);
+    let b = end_compare(fs,bytes,a,0,263);
+    let c = end_compare(fs,bytes,b,1,275);
+    let d = Plain { pc: 283, paid: c.paid+10, ..c };
+    assert(c.run(fs,bytes,5) == Turn::Go(d)) by { reveal_with_fuel(Plain::run,6); }
+    let e = end_compare(fs,bytes,d,2,316);
+    let q = end_compare(fs,bytes,e,3,338);
+    d.chain(fs,bytes,4,e,4);
+    c.chain(fs,bytes,5,d,8);
+    b.chain(fs,bytes,4,c,13);
+    a.chain(fs,bytes,4,b,17);
+    p.chain(fs,bytes,4,a,21);
+    q
+}
+
+/// Inspect the current length before subtracting. An empty nest takes the diagnostic branch.
+#[verifier::spinoff_prover]
+proof fn end_guard(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires body_scan_code(fs), end_code(fs,bytes), super::neg_code(fs,0),
+        p.id == 27, p.pc == 211, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        p.l[18] == 0, p.l[19] == 3, held(p.h,p.l[27]), p.h[p.l[27] as int].len() <= 64,
+    ensures p.run(fs,bytes,58) == Turn::Go(q),
+        q == (Plain { pc: if p.h[p.l[27] as int].len() == 0 { 324 } else { 327 }, paid: p.paid+105, ..p }),
+{
+    let a = end_stack(fs,bytes,p);
+    let b = end_select(fs,bytes,a);
+    let n = p.h[p.l[27] as int].len();
+    let c = Plain { pc: 322, x: Words::Put(n as u64,Box::new(Words::Empty)), paid: b.paid+4, ..b };
+    assert(b.run(fs,bytes,2) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,3); }
+    let d = gave(c,if n == 0 { 1 } else { 0 },Words::Empty,c.paid+7);
+    assert(c.run(fs,bytes,5) == Turn::Go(d)) by {
+        reveal_with_fuel(top,2);
+        reveal_with_fuel(Plain::run,6);
+    }
+    let q = Plain { pc: if n == 0 { 324 } else { 327 }, paid: d.paid+1, ..p };
+    assert(d.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    c.chain(fs,bytes,5,d,1);
+    b.chain(fs,bytes,2,c,6);
+    a.chain(fs,bytes,25,b,8);
+    p.chain(fs,bytes,25,a,33);
+    q
+}
+
+proof fn end_empty(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
+    requires body_scan_code(fs), end_code(fs,bytes), super::neg_code(fs,0),
+        p.id == 27, p.pc == 211, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        p.l[18] == 0, p.l[19] == 3, held(p.h,p.l[27]), p.h[p.l[27] as int].len() == 0,
+    ensures p.run(fs,bytes,60) == Turn::Fail(p.l[16],Plain { pc: 325, paid: p.paid+108, ..p }),
+{
+    let a = end_guard(fs,bytes,p);
+    let q = Plain { pc: 325, paid: p.paid+108, ..p };
+    assert(a.run(fs,bytes,2) == Turn::Fail(p.l[16],q)) by { reveal_with_fuel(Plain::run,3); }
+    p.chain(fs,bytes,58,a,2);
+}
+
+/// Remove exactly the final entry, leaving any outer nesting in place.
+proof fn end_cut(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires p.id == 27, p.pc == 327, p.x == Words::Empty, p.l.len() == 30,
+        held(p.h,p.l[27]), 0 < p.h[p.l[27] as int].len() <= 64,
+        end_code(fs,bytes),
+    ensures p.run(fs,bytes,6) == Turn::Go(q), ({
+        let n = p.l[27] as int;
+        q == (Plain { pc: 333, h: p.h.update(n,p.h[n].take(p.h[n].len()-1)), paid: p.paid+13, ..p })
+    }),
+{
+    let n = p.l[27] as int;
+    let q = Plain { pc: 333, h: p.h.update(n,p.h[n].take(p.h[n].len()-1)), paid: p.paid+13, ..p };
+    assert(p.run(fs,bytes,6) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,7); }
+    q
+}
+
+/// Pass the new closing brace to output_line and discard the return value.
+proof fn end_line(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires end_code(fs,bytes), nt_helpers(fs), p.id == 27, p.pc == 333, p.depth == 4,
+        p.x == Words::Empty, p.l.len() == 30, p.l[1] == 41, 41 < p.h.len() < u64::MAX,
+    ensures p.run(fs,bytes,17) == Turn::Go(q),
+        q == (Plain { pc: 337, h: p.h.push(seq![125u64]).update(41,p.h[41].push(125).push(10)),
+            paid: p.paid+22, used: p.used+3, ..p }),
+{
+    let t = p.h.len() as u64;
+    let x = Words::Put(t,Box::new(Words::Put(41,Box::new(Words::Empty))));
+    let a = Plain { pc: 335, h: p.h.push(seq![125u64]), x, paid: p.paid+2, used: p.used+1, ..p };
+    assert(ext_equal(cells(seq![125u8]),seq![125u64]));
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    let b = nt_line(fs,bytes,a,t);
+    assert(ext_equal(p.h[41]+a.h[t as int],p.h[41].push(125)));
+    let q = Plain { pc: 337, h: b.h, paid: b.paid+2, used: b.used, ..p };
+    assert(b.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    a.chain(fs,bytes,14,b,1);
+    p.chain(fs,bytes,2,a,15);
+    q
+}
+
+/// Neither return nor break applies. The syntax arm jumps over the non-keyword dispatcher.
+proof fn end_loop(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires end_code(fs,bytes), p.id == 27, p.pc == 337, p.l.len() == 30, p.l[19] == 3,
+        p.x == Words::Empty,
+    ensures p.run(fs,bytes,12) == Turn::Go(q), q == (Plain { pc: 142, paid: p.paid+14, ..p }),
+{
+    let a = Plain { pc: 338, ..p };
+    assert(p.run(fs,bytes,1) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,2); }
+    let b = end_compare(fs,bytes,a,4,347);
+    let c = end_compare(fs,bytes,b,5,380);
+    let q = Plain { pc: 142, ..c };
+    assert(c.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
+    b.chain(fs,bytes,4,c,3);
+    a.chain(fs,bytes,4,b,7);
+    p.chain(fs,bytes,1,a,11);
+    q
+}
+
+/// After the syntax lookup, a matching end consumes one nesting entry, appends a
+/// closing brace and LF to the target, and preserves the surrounding nesting.
+pub(super) proof fn end_body(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires body_scan_code(fs), end_code(fs,bytes), super::neg_code(fs,0), nt_helpers(fs),
+        p.id == 27, p.pc == 211, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        p.l[1] == 41, p.l[18] == 0, p.l[19] == 3, 41 < p.h.len() < u64::MAX,
+        held(p.h,p.l[27]), p.l[27] != 41, 0 < p.h[p.l[27] as int].len() <= 64,
+    ensures p.run(fs,bytes,93) == Turn::Go(q), ({
+        let n = p.l[27] as int;
+        let h = p.h.update(n,p.h[n].take(p.h[n].len()-1));
+        q == (Plain { pc: 142, h: h.push(seq![125u64]).update(41,p.h[41].push(125).push(10)),
+            paid: p.paid+154, used: p.used+3, ..p })
+    }),
+{
+    let a = end_guard(fs,bytes,p);
+    let b = end_cut(fs,bytes,a);
+    let c = end_line(fs,bytes,b);
+    let q = end_loop(fs,bytes,c);
+    b.chain(fs,bytes,17,c,12);
+    a.chain(fs,bytes,6,b,29);
+    p.chain(fs,bytes,58,a,35);
+    q
+}
+}
+
+verus! {
+/// A recognized end at the current word, with the claimed byte position.
+/// Syntax is looked up in the original table before the nesting buffer changes.
+#[verifier::spinoff_prover]
+proof fn end_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u64, w: u64) -> (q: Plain)
+    requires body_scan_code(fs), read_head_code(fs,bytes), first_key_code(fs),
+        p.id == 27, p.pc == 142, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        held(p.h,p.l[5]), p.l[6]+1 < p.h[p.l[5] as int].len() <= u64::MAX,
+        p.h[p.l[5] as int][p.l[6] as int] == pos, p.h[p.l[5] as int][p.l[6]+1] == w,
+        held(p.h,w), p.h[w as int] == seq![101u64,110,100], p.h.len() < u64::MAX,
+        named_at(p.h,p.l[14],syntax_words()),
+    ensures p.run(fs,bytes,114) == Turn::Go(q),
+        q == (Plain { pc: 211, paid: p.paid+190, used: p.used+read_diag(pos).len(),
+            l: p.l.update(7,pos).update(15,w).update(6,(p.l[6]+2) as u64)
+                .update(16,p.h.len() as u64).update(19,3), h: p.h.push(read_diag(pos)), ..p }),
+{
+    let a = body_pair(fs,bytes,p,p.l[5],p.l[6]);
+    let b = body_unquoted(fs,bytes,a,pos);
+    let names = p.l[14] as int;
+    let table = p.h[names];
+    assert(b.h[names] == table);
+    assert forall |i: int| 0 <= i < syntax_words().len() implies held(b.h,#[trigger] table[i])
+        && b.h[table[i] as int] == cells(syntax_words()[i]) by {
+        assert(held(p.h,table[i]));
+    }
+    let q = end_lookup(fs,bytes,b);
+    a.chain(fs,bytes,15,b,69);
+    p.chain(fs,bytes,30,a,84);
+    q
+}
+
+/// One complete iteration, or the first explicit failure on an unmatched end.
+#[verifier::spinoff_prover]
+pub(super) proof fn end_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u64, w: u64)
+    -> (q: Plain)
+    requires body_scan_code(fs), read_head_code(fs,bytes), first_key_code(fs),
+        end_code(fs,bytes), nt_helpers(fs),
+        p.id == 27, p.pc == 142, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        held(p.h,p.l[5]), p.l[6]+1 < p.h[p.l[5] as int].len() <= u64::MAX,
+        p.h[p.l[5] as int][p.l[6] as int] == pos, p.h[p.l[5] as int][p.l[6]+1] == w,
+        held(p.h,w), p.h[w as int] == seq![101u64,110,100], named_at(p.h,p.l[14],syntax_words()),
+        p.l[1] == 41, 41 < p.h.len(), p.h.len()+2 <= u64::MAX, p.l[18] == 0,
+        held(p.h,p.l[27]), p.l[27] != 41, p.h[p.l[27] as int].len() <= 64,
+    ensures ({
+        let n = p.l[27] as int;
+        let l = p.l.update(7,pos).update(15,w).update(6,(p.l[6]+2) as u64)
+            .update(16,p.h.len() as u64).update(19,3);
+        let h = p.h.push(read_diag(pos));
+        let used = p.used+read_diag(pos).len();
+        if p.h[n].len() == 0 {
+            &&& p.run(fs,bytes,174) == Turn::Fail(p.h.len() as u64,q)
+            &&& q == (Plain { pc: 325, l, h, used, paid:p.paid+298, ..p })
+        } else {
+            let g = h.update(n,p.h[n].take(p.h[n].len()-1));
+            &&& p.run(fs,bytes,207) == Turn::Go(q)
+            &&& q == (Plain { l, h:g.push(seq![125u64]).update(41,p.h[41].push(125).push(10)),
+                paid:p.paid+344, used:used+3, ..p })
+        }
+    }),
+        q.l[6] == p.l[6]+2, q.h[q.l[16] as int] == read_diag(pos),
+        q.h.len() <= p.h.len()+2, q.paid <= p.paid+344, q.used <= p.used+46,
+        forall |i:int| 0 <= i < p.h.len() && i != 41 && i != p.l[27] ==> #[trigger] q.h[i] == p.h[i],
+{
+    hide(Plain::run);
+    hide(body_scan_code);
+    hide(end_code);
+    hide(first_key_code);
+    let a = end_enter(fs,bytes,p,pos,w);
+    let n = p.l[27] as int;
+    crate::business_bounds::decimal_word(pos);
+    assert(read_diag(pos).len() <= 43);
+    if p.h[n].len() == 0 {
+        end_empty(fs,bytes,a);
+        p.chain(fs,bytes,114,a,60);
+        Plain { pc: 325, paid:a.paid+108, ..a }
+    } else {
+        let b = end_body(fs,bytes,a);
+        p.chain(fs,bytes,114,a,93);
+        assert forall |i:int| 0 <= i < p.h.len() && i != 41 && i != n implies
+            #[trigger] b.h[i] == p.h[i] by {}
+        b
+    }
 }
 }
