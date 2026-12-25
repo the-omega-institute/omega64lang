@@ -1237,3 +1237,110 @@ pub(super) proof fn launch_branch(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>,
     }
 }
 }
+
+use crate::mode_heap::{ModeHeap, covered, launch_heap};
+
+verus! {
+/// The native launch reserves both output streams even before parsing.
+/// Selectors leave handle 2 empty until its first use.
+pub(super) open spec fn startup_table(mode: u64, table: Seq<u8>) -> Seq<u8> {
+    if mode == 1 { Seq::empty() } else { table }
+}
+
+pub(super) open spec fn loaded(mode: u64, s: Seq<u8>, table: Seq<u8>, r: &ReplayHeap, h: &ModeHeap) -> bool {
+    let g = startup_table(mode, table);
+    &&& r.valid() && h.valid() && h.kind() == mode && h.balanced() && covered(r, h)
+    &&& r.words().len() == 6 && r.words()[1]@ == cells(s) && r.words()[2]@ == cells(g)
+    &&& r.words()[3]@.len() == 0 && r.words()[4]@.len() == 0 && r.words()[5]@.len() == 0
+    &&& r.used() == s.len() + g.len() && h.free() + 8 * r.used() == 256_000_000
+}
+
+// Use the allocation contract for all five openings.
+proof fn slot_paid(h: &ReplayHeap, t: &ReplayHeap, s: Seq<u8>, res: Result<usize, crate::buffer_rules::HeapFault>)
+    requires h.allocate_effect(t, s, res), h.words().len() <= 5, h.used() + s.len() <= 32_000_000,
+    ensures res.is_ok(), res.unwrap() == h.words().len(), h.added(t, cells(s)),
+{
+    crate::buffer_rules::replay_limits();
+    if let Err(f) = res {
+        match f {
+            crate::buffer_rules::HeapFault::Cells => { assert(false); },
+            crate::buffer_rules::HeapFault::Handles => { assert(false); },
+            crate::buffer_rules::HeapFault::Range => { assert(false); },
+        }
+    }
+}
+
+fn append_input(r: &mut ReplayHeap, s: &[u8])
+    requires old(r).valid(), old(r).words().len() <= 5, old(r).used() + s@.len() <= 32_000_000,
+    ensures final(r).valid(), old(r).added(final(r), cells(s@)),
+{
+    let ghost before = *r;
+    let res = r.allocate(s);
+    proof { slot_paid(&before, r, s@, res); }
+}
+/// Construct a word-for-word replay of the initial heap, before any stream
+/// writes or cuts. There is no new runtime initialization path.
+fn load_inputs(mode: u64, s: &[u8], table: &[u8]) -> (pair: (ReplayHeap, ModeHeap))
+    requires mode <= 2, s@.len() <= 524288, table@.len() <= 524288,
+    ensures loaded(mode, s@, table@, &pair.0, &pair.1),
+{
+    proof { crate::buffer_rules::byte_units(); crate::buffer_rules::replay_limits(); }
+    let mut h = launch_heap(mode);
+    let read = h.load(1, s);
+    assert(read);
+    let empty: &[u8] = &[];
+    let g = if mode == 1 { empty } else {
+        let copied = h.load(2, table);
+        assert(copied);
+        table
+    };
+    assert(ext_equal(g@, startup_table(mode, table@)));
+    assert(h.words()[1]@ == cells(s@));
+    assert(h.words()[2]@ == cells(g@));
+    assert(h.free() + 8 * (s@.len() + g@.len()) == 256_000_000);
+    let mut r = crate::buffer_rules::empty_replay_heap();
+    append_input(&mut r, s);
+    append_input(&mut r, g);
+    append_input(&mut r, empty);
+    append_input(&mut r, empty);
+    append_input(&mut r, empty);
+    assert(r.words().len() == 6);
+    assert forall |j: int| 0 <= j < h.size() implies (#[trigger] h.words()[j])@ == r.words()[j]@ by {
+        if j == 0 || j >= 3 { assert(ext_equal(h.words()[j]@, r.words()[j]@)); }
+    }
+    (r, h)
+}
+}
+
+verus! {
+/// Only the initial heap differs. The validated PC, segment, root slots,
+/// original fuel and files are the ones returned by begin_replay.
+pub(super) open spec fn prepared(root: ReplayStart, r: ReplayHeap) -> Machine {
+    let m = root_machine(root);
+    Machine { b: DataBoundary { heap: r, ..m.b }, ..m }
+}
+
+pub(super) proof fn business_branch(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, table: Seq<u8>,
+    root: ReplayStart, mode: u64, r: ReplayHeap, h: ModeHeap, v: Seq<Machine>, out: Seq<Answer>,
+    main: usize, names: usize, render: usize) -> (q: Plain)
+    requires root.initial(fs, s, 500_000_000), main_render_code(fs, bytes, main, names, render),
+        mode <= 1, loaded(mode, s, table, &r, &h), mode_block(fs, bytes, mode, v, out, 0),
+        v[0] == prepared(root, r),
+        out.len() >= 4 && out[3] == Answer::Moved ==> mode_block(fs, bytes, mode, v, out, 4),
+    ensures v.len() > 8, out.len() >= 8, poised(fs, 500_000_000, v[8], q),
+        forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
+        q.id == main, q.pc == 18, q.paid == 19, q.depth == 1, q.rest is Bottom, q.x == Words::Empty,
+        q.h.len() == 6, q.used == s.len() + startup_table(mode, table).len(),
+        forall |j: int| 0 <= j < 6 ==> #[trigger] q.h[j] == r.words()[j]@,
+{
+    let (m, p) = launched(fs, s, 500_000_000, root);
+    assert(ext_equal(m.callers, Seq::empty()));
+    assert(m == root_machine(root));
+    let b = Plain { h: Seq::new(6, |j: int| r.words()[j]@), used: r.used() as int, ..p };
+    assert(poised(fs, 500_000_000, v[0], b));
+    mode_test(fs, bytes, mode, 500_000_000, v, out, 0, b, names, render);
+    let a = Plain { pc: 8, paid: 11, ..b };
+    mode_test(fs, bytes, mode, 500_000_000, v, out, 4, a, names, render);
+    Plain { pc: 18, paid: 19, ..a }
+}
+}

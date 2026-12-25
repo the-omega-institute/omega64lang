@@ -209,6 +209,8 @@ pub(super) proof fn render_opens(fs: Seq<Function>, bytes: Seq<u8>, render: usiz
         p.h.len() + 700_000 < u64::MAX,
     ensures p.leads(fs, bytes, Turn::Go(r.0)), at_parse(fs, r.0, parse, r.1, s), r.1.src == src,
         r.1.names == table, r.0.h == p.h, r.0.used == p.used, r.0.paid == p.paid + 6,
+        r.0.id == render, r.0.pc == 2, r.0.l.len() == 12, r.0.l[0] == src, r.0.l[1] == prefix,
+        r.0.l[2] == table, r.0.l[3] == runtime,
 {
     let e = Words::Empty;
     let l = seq![src, prefix, table, runtime, 0u64, 0, 0, 0, 0, 0, 0, 0];
@@ -242,6 +244,9 @@ pub(super) proof fn plain_opens(fs: Seq<Function>, bytes: Seq<u8>, main: usize, 
     ensures p.leads(fs, bytes, Turn::Go(r.0)), at_parse(fs, r.0, parse, r.1, s), r.1.src == 1,
         r.1.names == p.h.len() + 1, r.0.paid == p.paid + ENTRY_TICKS,
         r.0.h.len() == p.h.len() + ENTRY_HANDLES, r.0.used <= p.used + ENTRY_CELLS,
+        r.0.id == render, r.0.pc == 2, r.0.l.len() == 12, r.0.l[0] == 1, r.0.l[1] == p.h.len(),
+        r.0.l[2] == p.h.len() + 1, r.0.l[3] == p.h.len() + 35,
+        forall |j: int| 0 <= j < p.h.len() ==> #[trigger] r.0.h[j] == p.h[j],
 {
     let e = Words::Empty;
     let k = p.h.len() as u64;
@@ -259,6 +264,9 @@ pub(super) proof fn plain_opens(fs: Seq<Function>, bytes: Seq<u8>, main: usize, 
     one_step(fs, bytes, b, c);
     p.follow(fs, bytes, b, Turn::Go(c));
     assert(c.h[1] == a.h[1]);
+    assert forall |j: int| 0 <= j < p.h.len() implies #[trigger] c.h[j] == p.h[j] by {
+        assert(c.h[j] == b.h[j] && b.h[j] == a.h[j]);
+    }
     let r = render_opens(fs, bytes, render, parse, c, e, 1, k, table, b.h.len() as u64, s);
     p.follow(fs, bytes, c, Turn::Go(r.0));
     r
@@ -384,5 +392,77 @@ pub(super) proof fn root_legal_text_parses(fs: Seq<Function>, bytes: Seq<u8>, s:
     entries_checked(fs, bytes, main, id, ordered, render, w.parse, parent, pc);
     let p = launch_branch(fs, bytes, s, 500_000_000, root, mode, v, out, main, id, render);
     plain_legal_text_parses(fs, bytes, 500_000_000, v[8], w, main, id, render, p, s, nodes, obs, views)
+}
+}
+
+verus! {
+/// The handle of the table and all its entries predate the parse.
+proof fn preserved_names(a: Seq<Seq<u64>>, b: Seq<Seq<u64>>, id: u64)
+    requires a.len() <= b.len(), named_at(a, id, names()),
+        forall |j: int| 0 <= j < a.len() ==> #[trigger] b[j] == a[j],
+    ensures named_at(b, id, names()),
+{
+    assert(b[id as int] == a[id as int]);
+    assert forall |i: int| 0 <= i < names().len() implies held(b, #[trigger] b[id as int][i])
+        && b[b[id as int][i] as int] == cells(names()[i]) by {
+        let k = a[id as int][i];
+        assert(held(a, k));
+        assert(b[k as int] == a[k as int]);
+    }
+}
+
+proof fn parsed_file(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, s: Seq<u8>, q: Plain, c: File,
+    nodes: Seq<RawNode>, obs: Seq<Goal>, views: Seq<Layout>) -> (z: Plain)
+    requires reads(fs, bytes, w), at_parse(fs, q, w.parse, c, s), legal_source(s, nodes, obs, views),
+    ensures q.leads(fs, bytes, Turn::Go(z)), z == gave(Plain { h: z.h, used: z.used, ..q },
+            c.rows(), Words::Empty, z.paid),
+        q.h.len() < z.h.len(), bound_rows(s, z.h[q.h.len() as int], nodes, obs, views),
+        forall |j: int| 0 <= j < q.h.len() ==> #[trigger] z.h[j] == q.h[j],
+        named_at(z.h, c.names, names()), z.paid <= q.paid + file_ticks(s.len()),
+        z.h.len() <= q.h.len() + file_handles(s.len()), z.used <= q.used + file_cells(s.len()),
+{
+    let rows = legal_text_parses(w, s, nodes, obs, views);
+    assert(file_outcome(w, s, names(), seq![], 0, 0) == Ok::<Seq<u64>, Refusal>(rows));
+    let (_, z) = parse_returns(fs, bytes, w, c, q, Words::Empty);
+    preserved_names(q.h, z.h, c.names);
+    z
+}
+
+/// Return to the instruction immediately after Call(parse). Retain the
+/// source, preloaded or deferred table, and both unused stream positions.
+pub(super) proof fn business_parse(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, table: Seq<u8>,
+    root: crate::procedure::ReplayStart, mode: u64, heap: ReplayHeap, h: crate::mode_heap::ModeHeap,
+    v: Seq<Machine>, out: Seq<Answer>, w: Parser, main: usize, id: usize, ordered: usize,
+    render: usize, parent: usize, pc: int, nodes: Seq<RawNode>, obs: Seq<Goal>, views: Seq<Layout>)
+    -> (r: (nat, Plain, Plain))
+    requires root.initial(fs, s, 500_000_000), mode <= 1, main < 127, table.len() <= 524288,
+        loaded(mode, s, table, &heap, &h),
+        mode_block(fs, bytes, mode, v, out, 0), v[0] == prepared(root, heap),
+        out.len() >= 4 && out[3] == Answer::Moved ==> mode_block(fs, bytes, mode, v, out, 4),
+        ordered_publication_code(fs, bytes, main, id, ordered, render),
+        render_rows(fs, w.parse, render, parent, pc), reads(fs, bytes, w),
+        legal_source(s, nodes, obs, views),
+    ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
+        v[8].b.vm.fuel + 19 == 500_000_000,
+        forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
+        surely(fs, bytes, 500_000_000, v[8], r.0, Turn::Go(r.1)),
+        r.2.id == render, r.2.pc == 2, r.2.paid == 198, r.2.h.len() == 42,
+        r.2.x == Words::Put(7, Box::new(Words::Put(1, Box::new(Words::Empty)))),
+        r.1.id == render, r.1.pc == 3, r.1.l.len() == 12, r.1.l[0] == 1, r.1.l[1] == 6,
+        r.1.l[2] == 7, r.1.l[3] == 41, r.1.x == Words::Put(42, Box::new(Words::Empty)),
+        r.1.h.len() > 42, bound_rows(s, r.1.h[42], nodes, obs, views),
+        r.1.h[1] == cells(s), r.1.h[2] == cells(startup_table(mode, table)),
+        r.1.h[4].len() == 0, r.1.h[5].len() == 0, named_at(r.1.h, 7, names()),
+        r.1.paid <= 270_672_678, r.1.h.len() <= 589_890, r.1.used <= 4_146_089 + startup_table(mode, table).len(),
+{
+    entries_checked(fs, bytes, main, id, ordered, render, w.parse, parent, pc);
+    let p = business_branch(fs, bytes, s, table, root, mode, heap, h, v, out, main, id, render);
+    let (q, c) = plain_opens(fs, bytes, main, id, render, w.parse, p, s);
+    let z = parsed_file(fs, bytes, w, s, q, c, nodes, obs, views);
+    p.follow(fs, bytes, q, Turn::Go(z));
+    assert forall |j: int| 0 <= j < 6 implies #[trigger] z.h[j] == heap.words()[j]@ by {
+        assert(z.h[j] == q.h[j] && q.h[j] == p.h[j]);
+    }
+    (carried(fs, bytes, 500_000_000, v[8], p, Turn::Go(z)), z, q)
 }
 }
