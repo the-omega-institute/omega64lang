@@ -25288,11 +25288,90 @@ fn check_layout_site(fs:&[Function],bytes:&[u8],id:usize,neg:usize,msg:usize,lay
         && check_compatible_loop(fs,layout)
 }
 
+// The index identifies a candidate, not the answer. Bind the call at
+// parse_row PC17, including the comparison of the two entire buffers.
+const NAME_LOOKUP:[Kind;50] = {
+    use Kind::{Local as L,Op,If,End,Return,Finish};
+    use Local::{Get,Set,Push};
+    [
+        L(Get(2)),Op(13),L(Set(3)),L(Get(3)),L(Push(2)),Op(11),If(10),L(Push(0)),Return,End(None),
+        L(Get(2)),L(Push(0)),Op(14),L(Get(3)),L(Push(12)),Op(2),Op(0),L(Get(2)),L(Get(3)),L(Push(1)),
+        Op(1),Op(14),L(Push(4)),Op(5),Op(1),L(Push(63)),Op(7),L(Set(4)),L(Get(1)),L(Get(4)),
+        Op(14),L(Push(48)),Op(1),L(Set(5)),L(Get(5)),If(48),L(Get(0)),L(Get(5)),L(Push(1)),Op(1),
+        Op(14),L(Get(2)),Op(20),If(47),L(Get(5)),Return,End(None),End(None),L(Push(0)),Finish,
+    ]
+};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub closed spec fn lookup_body(fs:Seq<Function>,row:usize) -> bool {
+    let id = called_at(fs,row,17);
+    let f = fs[id as int];
+    &&& id < row < fs.len() && fs[row as int].code@.len() > 17
+    &&& fs[row as int].code@[17].kind == Kind::Call(id)
+    &&& f.args == 3 && f.slots == 6 && f.code@.len() == 50
+    &&& forall |p:int| 0 <= p < 50 ==> (#[trigger] f.code@[p]).kind == NAME_LOOKUP@[p]
+}
+
+pub closed spec fn lookup_index(fs:Seq<Function>,bytes:Seq<u8>,parse:usize) -> bool {
+    let id = called_at(fs,parse,2);
+    &&& id < parse < fs.len() && fs[parse as int].code@.len() > 2
+    &&& fs[parse as int].code@[2].kind == Kind::Call(id)
+    &&& fs[id as int].code@.len() > 0
+    &&& match fs[id as int].code@[0].kind {
+        Kind::Text {start,end} => {
+            let index = bytes.subrange(start as int,end as int);
+            &&& start <= end <= bytes.len() && index.len() == 64
+            &&& crate::business_input::catalogue_index(index,crate::business_verdict::names())
+        },
+        _ => false,
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> lookup_body(fs@,row),
+))]
+fn check_lookup_body(fs:&[Function],row:usize) -> bool {
+    if row >= fs.len() || fs[row].code.len() <= 17 { return false; }
+    let Kind::Call(id) = fs[row].code[17].kind else { return false; };
+    if id >= row { return false; }
+    let f = &fs[id];
+    if f.args != 3 || f.slots != 6 || f.code.len() != NAME_LOOKUP.len() { return false; }
+    let mut p = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant p <= 50, f.code@.len() == 50,
+            forall |j:int| 0 <= j < p ==> (#[trigger] f.code@[j]).kind == NAME_LOOKUP@[j],
+        decreases 50-p,
+    ))]
+    while p < NAME_LOOKUP.len() {
+        match (f.code[p].kind,NAME_LOOKUP[p]) {
+            (Kind::Return,Kind::Return) | (Kind::Finish,Kind::Finish) => {},
+            (a,b) => if !same_div_op(a,b) { return false; },
+        }
+        p += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok ==> lookup_index(fs@,bytes@,parse),
+))]
+fn check_lookup_index(fs:&[Function],bytes:&[u8],parse:usize) -> bool {
+    if parse >= fs.len() || fs[parse].code.len() <= 2 { return false; }
+    let Kind::Call(id) = fs[parse].code[2].kind else { return false; };
+    if id >= parse || fs[id].code.is_empty() { return false; }
+    let Kind::Text {start,end} = fs[id].code[0].kind else { return false; };
+    if start > end || end > bytes.len() { return false; }
+    crate::business_input::check_operation_index(&bytes[start..end],&crate::business_verdict::receiver_labels())
+}
+
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> field_sites(fs@,parse,line,fields,row) && operand_loop(fs@,row,number)
         && operand_diagnostic(fs@,bytes@,row,msg)
         && name_branch(fs@,row,neg) && neg_code(fs@,neg)
+        && lookup_body(fs@,row) && lookup_index(fs@,bytes@,parse)
         && view_buffer_code(fs@,row)
         && layout_site(fs@,row,layout)
         && operand_load(fs@,row,60,number)
@@ -25313,6 +25392,7 @@ pub fn check_operand_graph(fs:&[Function],parse:usize,line:usize,fields:usize,ro
     let writers = Writers { row, layout, message: msg };
     if !check_fields(fs,parse,line,fields,row) || !check_operand_loop(fs,row,number)
         || !check_unique_reader(fs,row,number)
+        || !check_lookup_body(fs,row) || !check_lookup_index(fs,bytes,parse)
         || !check_operand_diagnostic(fs,bytes,row,msg,neg) || !writers.check(fs)
         || !check_layout_site(fs,bytes,row,neg,msg,layout)
         || !check_resolution(fs,row,width,accepts,neg,number,27,143) { return false; }

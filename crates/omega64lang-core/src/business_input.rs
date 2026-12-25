@@ -507,6 +507,21 @@ spec fn indexed(index: Seq<u8>, names: Seq<Seq<u8>>, i: int) -> bool {
     &&& front_hit(index, names[i]) == i + 1
 }
 
+pub closed spec fn catalogue_index(index:Seq<u8>,names:Seq<Seq<u8>>) -> bool {
+    forall |i:int| 0 <= i < names.len() ==> #[trigger] indexed(index,names,i)
+}
+
+// Distinct numbers cannot be assigned to the same byte string. This
+// uses known names only, not injectivity of the slot on arbitrary words.
+pub(crate) proof fn catalogue_unique(index:Seq<u8>,names:Seq<Seq<u8>>,i:int,j:int)
+    requires catalogue_index(index,names), 0 <= i < names.len(), 0 <= j < names.len(),
+        names[i] == names[j],
+    ensures i == j,
+{
+    assert(indexed(index,names,i));
+    assert(indexed(index,names,j));
+}
+
 proof fn index_sound(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>)
     requires index.len() == 64, names.len() == 33,
         forall |j:int| 0 <= j < 64 ==> (#[trigger] index[j] as u64).wrapping_sub(48) <= 33,
@@ -544,6 +559,7 @@ pub open spec fn lookup_agrees(index: Seq<u8>, table: Seq<Seq<u8>>, word: Seq<u8
 /// Check all offsets, including slots not reached by a known mnemonic.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> index.len() == 64 && names.len() == 33 &&
+        catalogue_index(index@,catalogue(names@)) &&
         forall |word: Seq<u8>| #[trigger] lookup_agrees(index@, catalogue(names@), word),
 ))]
 pub fn check_operation_index(index: &[u8], names: &[&[u8]]) -> bool {

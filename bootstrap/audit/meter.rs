@@ -4454,6 +4454,18 @@ fn ordinary_front_accounts_for_the_eof_guard() {
 
 #[test]
 fn ordinary_front_index_resolves_the_catalogue_and_rejects_collisions() {
+    // Both have the same stack effect. A constant true would accept
+    // plvs as plus even though the two byte sequences differ.
+    for (from,to) in [
+        ("get word same if op return","get drop 1 if op return"),
+        ("AF00B>00M0H00K002","AE00B>00M0H00K002"),
+    ] {
+        let changed = COMPILER.replacen(from,to,1);
+        assert_ne!(changed,COMPILER);
+        assert_eq!(super::check_compiler_entry(changed.as_bytes()),
+            Err("compiler source: invalid operand scan or row arguments".to_owned()),"{from}");
+    }
+    assert_eq!(super::check_compiler_entry(COMPILER.as_bytes()),Ok(()));
     use std::fmt::Write;
     use omega64lang_core::business_input::{NAMES, check_operation_index};
 
