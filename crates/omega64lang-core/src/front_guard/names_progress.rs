@@ -248,6 +248,7 @@ pub(super) proof fn plain_opens(fs: Seq<Function>, bytes: Seq<u8>, main: usize, 
         r.0.h.len() == p.h.len() + ENTRY_HANDLES, r.0.used <= p.used + ENTRY_CELLS,
         r.0.id == render, r.0.pc == 2, r.0.l.len() == 12, r.0.l[0] == 1, r.0.l[1] == p.h.len(),
         r.0.l[2] == p.h.len() + 1, r.0.l[3] == p.h.len() + 35,
+        r.0.h[p.h.len() as int + 35].len() == 0,
         r.0.depth == p.depth + 1, r.0.rest == (Frames::Above { id: main, pc: 22, x: Words::Empty,
             l: p.l, rest: Box::new(p.rest) }),
         forall |j: int| 0 <= j < p.h.len() ==> #[trigger] r.0.h[j] == p.h[j],
@@ -466,6 +467,7 @@ pub(super) proof fn business_parse(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>
         r.1.l[2] == 7, r.1.l[3] == 41, r.1.x == Words::Put(42, Box::new(Words::Empty)),
         r.1.h.len() > 42, bound_rows(s, r.1.h[42], nodes, obs, views),
         r.1.h[1] == cells(s), r.1.h[2] == cells(startup_table(mode, table)),
+        r.1.h[41].len() == 0,
         r.1.h[4].len() == 0, r.1.h[5].len() == 0, named_at(r.1.h, 7, names()),
         r.1.paid <= 270_672_678, r.1.h.len() <= 589_890, r.1.used <= 4_146_089 + startup_table(mode, table).len(),
 {
@@ -473,6 +475,7 @@ pub(super) proof fn business_parse(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>
     let p = business_branch(fs, bytes, s, table, root, mode, heap, h, v, out, main, id, render);
     let (q, c) = plain_opens(fs, bytes, main, id, render, w.parse, p, s);
     let z = parsed_file(fs, bytes, w, s, q, c, nodes, obs, views);
+    assert(z.h[41] == q.h[41]);
     p.follow(fs, bytes, q, Turn::Go(z));
     assert forall |j: int| 0 <= j < 6 implies #[trigger] z.h[j] == heap.words()[j]@ by {
         assert(z.h[j] == q.h[j] && q.h[j] == p.h[j]);
@@ -549,6 +552,9 @@ pub(super) proof fn ordinary_length(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8
         r.1.x == Words::Put(42, Box::new(Words::Empty)),
         r.1.h.len() > 42, bound_rows(s, r.1.h[42], nodes, obs, views),
         r.1.h[1] == cells(s), r.1.h[2] == cells(table),
+        r.1.h[41].len() == 0,
+        exists |start: Plain| poised(fs, 500_000_000, v[8], start)
+            && #[trigger] start.leads(fs, bytes, length_result(r.1)),
         r.1.h[4].len() == 0, r.1.h[5].len() == 0, named_at(r.1.h, 7, names()),
         r.1.paid <= 270_672_678, r.1.h.len() <= 589_890, r.1.used <= 4_146_089 + table.len(),
         r.1.run(fs, bytes, if table.len() == GENESIS_BYTES { 11 } else { 13 }) == length_result(r.1),
@@ -561,5 +567,107 @@ pub(super) proof fn ordinary_length(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8
     check_length(fs, bytes, q);
     p.follow(fs, bytes, q, length_result(q));
     (carried(fs, bytes, 500_000_000, v[8], p, length_result(q)), q)
+}
+}
+
+verus! {
+/// The machine constructs the Rust runtime in slot 41. A nonempty buffer
+/// skips the call, as on a later part of an ordered compilation.
+pub(super) open spec fn runtime_target(fs: Seq<Function>, p: Plain, machine: usize) -> Plain {
+    if p.h[41].len() == 0 {
+        Plain {
+            id: machine, pc: 0, depth: p.depth + 1, paid: p.paid + 16,
+            l: Seq::new(fs[machine as int].slots as nat, |i: int| if i == 0 { 41u64 }
+                else if i == 1 { 1u64 } else { 0u64 }),
+            rest: Frames::Above { id: p.id, pc: 19, x: Words::Empty, l: p.l, rest: Box::new(p.rest) },
+            ..p
+        }
+    } else {
+        Plain { pc: 26, paid: p.paid + 12, ..p }
+    }
+}
+
+proof fn runtime_branch(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, machine: usize)
+    requires render_runtime_code(fs, bytes, p.id, machine), super::neg_code(fs, 0),
+        p.pc == 13, p.l.len() == 12, p.l[3] == 41, p.depth == 2, p.x == Words::Empty,
+        41 < p.h.len(), p.h[41].len() <= u64::MAX,
+    ensures p.run(fs, bytes, if p.h[41].len() == 0 { 11 } else { 8 })
+        == Turn::Go(runtime_target(fs, p, machine)),
+{
+    reveal(render_runtime_code);
+    let e = Words::Empty;
+    let n = p.h[41].len();
+    let a = Plain { pc: 15, x: Words::Put(n as u64, Box::new(e)), paid: p.paid + 4, ..p };
+    assert(p.run(fs, bytes, 2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 3); }
+    let b = gave(a, bit(n == 0), e, a.paid + 7);
+    assert(a.run(fs, bytes, 5) == Turn::Go(b)) by {
+        reveal_with_fuel(top, 2);
+        reveal_with_fuel(Plain::run, 6);
+    }
+    let q = runtime_target(fs, p, machine);
+    if n == 0 {
+        let c = Plain { pc: 19, paid: p.paid + 14,
+            x: Words::Put(1, Box::new(Words::Put(41, Box::new(e)))), ..p };
+        assert(b.run(fs, bytes, 3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 4); }
+        assert(c.run(fs, bytes, 1) == Turn::Go(q)) by {
+            reveal_with_fuel(top, 3);
+            reveal_with_fuel(Plain::run, 2);
+            assert(ext_equal(q.l, c.turn(fs, bytes)->Go_0.l));
+        }
+        b.chain(fs, bytes, 3, c, 1);
+        a.chain(fs, bytes, 5, b, 4);
+        p.chain(fs, bytes, 2, a, 9);
+    } else {
+        assert(b.run(fs, bytes, 1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 2); }
+        a.chain(fs, bytes, 5, b, 1);
+        p.chain(fs, bytes, 2, a, 6);
+    }
+}
+}
+
+verus! {
+/// The runtime is not a supplied input. Main allocates its buffer just
+/// before calling render, and parse preserves it. The first call to
+/// machine therefore takes place for every legal source.
+pub(super) proof fn ordinary_machine_entry(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, table: Seq<u8>,
+    root: crate::procedure::ReplayStart, heap: ReplayHeap, h: crate::mode_heap::ModeHeap,
+    v: Seq<Machine>, out: Seq<Answer>, w: Parser, main: usize, id: usize, ordered: usize,
+    render: usize, parent: usize, pc: int, machine: usize,
+    nodes: Seq<RawNode>, obs: Seq<Goal>, views: Seq<Layout>) -> (r: (nat, Plain, Plain))
+    requires root.initial(fs, s, 500_000_000), main < 127, table.len() == GENESIS_BYTES,
+        loaded(0, s, table, &heap, &h),
+        mode_block(fs, bytes, 0, v, out, 0), v[0] == prepared(root, heap),
+        out.len() >= 4 && out[3] == Answer::Moved ==> mode_block(fs, bytes, 0, v, out, 4),
+        ordered_publication_code(fs, bytes, main, id, ordered, render),
+        render_rows(fs, w.parse, render, parent, pc), reads(fs, bytes, w),
+        render_genesis_code(fs, bytes, render), super::neg_code(fs, 0),
+        render_runtime_code(fs, bytes, render, machine), legal_source(s, nodes, obs, views),
+    ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
+        v[8].b.vm.fuel + 19 == 500_000_000,
+        forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
+        surely(fs, bytes, 500_000_000, v[8], r.0, Turn::Go(r.1)),
+        r.2.id == render, r.2.pc == 13, r.2.depth == 2, suspended_main(r.2, main),
+        r.2.l.len() == 12, r.2.l[0] == 1, r.2.l[1] == 6, r.2.l[2] == 7, r.2.l[3] == 41, r.2.l[4] == 42,
+        r.2.x == Words::Empty, r.2.run(fs, bytes, 11) == Turn::Go(r.1),
+        r.1 == runtime_target(fs, r.2, machine), r.1.id == machine, r.1.pc == 0,
+        r.1.depth == 3, r.1.x == Words::Empty, r.1.l.len() >= 2, r.1.l[0] == 41, r.1.l[1] == 1,
+        r.1.rest == (Frames::Above { id: render, pc: 19, x: Words::Empty, l: r.2.l, rest: Box::new(r.2.rest) }),
+        r.1.h == r.2.h, r.1.used == r.2.used, r.1.paid == r.2.paid + 16, r.1.paid <= 270_672_712,
+        42 < r.1.h.len() <= 589_890, r.1.used <= 4_146_089 + table.len(),
+        r.1.h[1] == cells(s), r.1.h[2] == cells(table), r.1.h[41].len() == 0,
+        r.1.h[4].len() == 0, r.1.h[5].len() == 0, named_at(r.1.h, 7, names()),
+        bound_rows(s, r.1.h[42], nodes, obs, views),
+{
+    crate::business_bounds::genesis_table_fits();
+    let (_, z) = ordinary_length(fs, bytes, s, table, root, heap, h, v, out, w, main, id,
+        ordered, render, parent, pc, nodes, obs, views);
+    let p = choose |start: Plain| poised(fs, 500_000_000, v[8], start)
+        && #[trigger] start.leads(fs, bytes, length_result(z));
+    let a = length_result(z)->Go_0;
+    runtime_branch(fs, bytes, a, machine);
+    let q = runtime_target(fs, a, machine);
+    assert(a.run(fs, bytes, 11) == Turn::Go(q));
+    p.follow(fs, bytes, a, Turn::Go(q));
+    (carried(fs, bytes, 500_000_000, v[8], p, Turn::Go(q)), q, a)
 }
 }
