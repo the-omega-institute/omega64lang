@@ -28944,6 +28944,310 @@ impl RowTrace {
         reveal(RowTrace::name_header);
     }
 
+    // The callee is entered by the lookup on this row. Until its
+    // return, no earlier return to the row is possible.
+    spec fn lookup_span(self,fs:Seq<Function>,row:usize,b:int,e:int) -> bool {
+        let q = self.points;
+        let a = q[b];
+        &&& lookup_body(fs,row)
+        &&& 0 <= b <= e < self.ready.len()
+        &&& a.active.id == called_at(fs,row,17) && a.active.vm.frame.pc == 0
+        &&& a.active.slots.len() == 6 && a.heaps.len() > 0
+        &&& q[e].resume(fs,q[e+1]) && q[e].active.vm.stack.len() > 0
+        &&& q[e].active.vm.stack.last().value != 0
+        &&& forall |j:int| b <= j <= e ==> a.callers.len() <= (#[trigger] q[j]).callers.len()
+    }
+
+    spec fn lookup_kept(self,b:int,i:int,pc:int) -> bool {
+        let q = self.points;
+        let a = q[b];
+        let p = q[i];
+        &&& p.active.id == a.active.id && p.active.vm.frame.pc == pc
+        &&& p.active.slots.len() == 6 && p.active.slots[0] == a.active.slots[0]
+        &&& p.active.slots[1] == a.active.slots[1] && p.active.slots[2] == a.active.slots[2]
+        &&& p.heaps.len() > 0 && p.heaps.last() == a.heaps.last() && p.callers == a.callers
+    }
+
+    // The early Return would leave this call before e, or return zero at e.
+    #[verifier::spinoff_prover]
+    proof fn lookup_lead_branch(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,b:int,e:int,i:int)
+        requires self.parse_steps(fs,bytes,t), self.lookup_span(fs,row,b,e),
+            b <= i < e, self.lookup_kept(b,i,6),
+        ensures self.lookup_kept(b,i+1,10),
+    {
+        let q = self.points;
+        let a = q[i];
+        assert(a.active.kind(fs) == Kind::If(10));
+        assert(self.edge(fs,bytes,i));
+        assert(a.moved(fs,bytes,q[i+1],self.ready[i]));
+        if q[i+1].active.vm.frame.pc == 7 {
+            assert(q[i+1].active.kind(fs) == Kind::Local(Local::Push(0)));
+            assert(i+1 < e);
+            self.ordinary(fs,bytes,t,i+1);
+            assert(q[i+2].active.vm.stack.last().value == 0);
+            assert(i+2 < e);
+            assert(q[i+2].active.kind(fs) == Kind::Return);
+            assert(self.edge(fs,bytes,i+2));
+            assert(q[i+2].resume(fs,q[i+3]));
+            assert(q[b].callers.len() <= q[i+3].callers.len());
+            assert(false);
+        }
+    }
+
+    // The non-branch instructions before PC34 read the heap and only
+    // assign the three local slots after the arguments.
+    #[verifier::spinoff_prover]
+    proof fn lookup_lead_walk(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,b:int,e:int,n:int)
+        requires self.parse_steps(fs,bytes,t), self.lookup_span(fs,row,b,e), 0 <= n <= 31,
+        ensures b+n < e, self.lookup_kept(b,b+n,if n <= 6 { n } else { n+3 }),
+        decreases n,
+    {
+        let q = self.points;
+        if n > 0 {
+            self.lookup_lead_walk(fs,bytes,t,row,b,e,n-1);
+            let i = b+n-1;
+            let a = q[i];
+            let z = q[i+1];
+            let pc = a.active.vm.frame.pc as int;
+            let k = a.active.kind(fs);
+            if n == 7 {
+                self.lookup_lead_branch(fs,bytes,t,row,b,e,i);
+            } else {
+                assert(k == NAME_LOOKUP@[pc]);
+                assert(match k {
+                    Kind::Local(Local::Set(j)) => 3 <= j < 6,
+                    Kind::Local(_) => true,
+                    Kind::Op(j) => j <= 11 || j == 13 || j == 14,
+                    _ => false,
+                });
+                self.ordinary(fs,bytes,t,i);
+                if buffer_kind(k) {
+                    let h = a.heaps.last();
+                    let y = z.heaps.last();
+                    let x = a.active.vm;
+                    let r = self.ready[i];
+                    let out = choose |out| #[trigger] buffer_completion(k,bytes,&h,&y,x.stack,r.stack,
+                        x.fuel,r.fuel,out,Ok(()));
+                    assert(h == y);
+                }
+                assert(self.lookup_kept(b,i+1,pc+1));
+            }
+        }
+        let c = q[b+n].active;
+        assert(c.kind(fs) == NAME_LOOKUP@[c.vm.frame.pc as int]);
+        assert(!matches!(c.kind(fs),Kind::Return | Kind::Finish));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lookup_lead(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,b:int,e:int)
+        requires self.parse_steps(fs,bytes,t),self.lookup_span(fs,row,b,e),
+        ensures b+31 < e, self.lookup_kept(b,b+31,34),
+    {
+        self.lookup_lead_walk(fs,bytes,t,row,b,e,31);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lookup_same(self,fs:Seq<Function>,bytes:Seq<u8>,i:int,
+        stack:Seq<ReplayWord>,name:ReplayWord,word:ReplayWord)
+        requires self.points.len() == self.ready.len()+1, self.edge(fs,bytes,i), 0 <= i < self.ready.len(),
+            self.points[i].heaps.len() > 0, self.points[i].active.kind(fs) == Kind::Op(20),
+            self.points[i].active.vm.stack == stack.push(name).push(word),
+        ensures ({
+            let a = self.points[i];
+            let z = self.points[i+1];
+            let h = a.heaps.last().words();
+            &&& z.callers == a.callers && z.active.id == a.active.id && z.active.slots == a.active.slots
+            &&& z.active.vm.frame.pc == a.active.vm.frame.pc+1 && z.active.vm.stack.len() > 0
+            &&& 0 < name.value < h.len() && 0 < word.value < h.len()
+            &&& z.active.vm.stack.last().value == (h[name.value as int]@ == h[word.value as int]@) as u64
+        }),
+    {
+        let a = self.points[i];
+        let z = self.points[i+1];
+        let v = a.active.vm;
+        let w = self.ready[i];
+        let h = &a.heaps.last();
+        let u = &z.heaps.last();
+        let op = Kind::Op(20);
+        assert(a.moved(fs,bytes,z,w));
+        buffer_arity(op);
+        let r = choose |r| #[trigger] buffer_completion(op,bytes,h,u,v.stack,w.stack,
+            v.fuel,w.fuel,r,Ok(()));
+        let args = v.stack.subrange(stack.len() as int,v.stack.len() as int);
+        assert(buffer_effect(op,bytes,h,u,args,r));
+        assert(args[0] == name && args[1] == word);
+        assert(r.is_ok());
+        assert(z.active.vm.stack == w.stack);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lookup_compare(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,b:int,e:int,i:int)
+        requires self.parse_steps(fs,bytes,t),self.parse_line_numbers(fs),self.lookup_span(fs,row,b,e),
+            b <= i < e,self.lookup_kept(b,i,36),self.points[i].active.slots[5].value != 0,
+        ensures i+7 < e, ({
+            let q = self.points;
+            let a = q[i];
+            let z = q[i+7];
+            let h = a.heaps.last().words();
+            let names = a.active.slots[0].value as int;
+            let word = a.active.slots[2].value as int;
+            let op = a.active.slots[5].value as int;
+            let name = h[names]@[op-1] as int;
+            &&& z.active.id == a.active.id && z.active.vm.frame.pc == 43 && z.callers == a.callers
+            &&& z.active.slots == a.active.slots && z.active.vm.stack.len() > 0
+            &&& 0 < names < h.len() && 0 < word < h.len() && 1 <= op <= h[names]@.len()
+            &&& 0 < name < h.len()
+            &&& z.active.vm.stack.last().value == (h[name]@ == h[word]@) as u64
+        }),
+    {
+        let q = self.points;
+        let id = called_at(fs,row,17);
+        let c = fs[id as int].code@;
+        let s = q[i].active.vm.stack;
+        let l = q[i].active.slots;
+        assert forall |p:int| 36 <= p <= 43 implies (#[trigger] c[p]).kind == NAME_LOOKUP@[p] by {}
+        assert(c[36].kind == NAME_LOOKUP@[36]);
+        self.read_table(fs,bytes,t,i,0);
+        assert(c[37].kind == NAME_LOOKUP@[37]);
+        self.read_table(fs,bytes,t,i+1,5);
+        assert(c[38].kind == NAME_LOOKUP@[38]);
+        self.ordinary(fs,bytes,t,i+2);
+        assert(c[39].kind == NAME_LOOKUP@[39]);
+        self.ordinary(fs,bytes,t,i+3);
+        let a = q[i+3].active.vm;
+        let z = q[i+4].active.vm;
+        reveal(RowTrace::parse_line_numbers);
+        assert(self.column_add(fs,id,i+3));
+        reveal(blank_op);
+        crate::audit_rules::numeric_row(1);
+        blank_prefix(1,a,z);
+        assert(ext_equal(a.stack.take(a.stack.len()-2),s.push(l[0])));
+        let sub = z.stack.last();
+        assert(sub.value == l[5].value-1);
+        assert(c[40].kind == NAME_LOOKUP@[40]);
+        assert(self.edge(fs,bytes,i+4));
+        self.column_get(fs,bytes,i+4,s,l[0],sub);
+        assert(c[41].kind == NAME_LOOKUP@[41]);
+        self.read_table(fs,bytes,t,i+5,2);
+        assert(c[42].kind == NAME_LOOKUP@[42]);
+        assert(self.edge(fs,bytes,i+6));
+        let tab = q[i].heaps.last().words()[l[0].value as int]@;
+        self.lookup_same(fs,bytes,i+6,s,arg(tab[sub.value as int]),l[2]);
+        assert(c[43].kind == NAME_LOOKUP@[43]);
+    }
+
+    // Reaching PC48 commits this invocation to returning zero.
+    #[verifier::spinoff_prover]
+    proof fn lookup_finish_zero(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,b:int,e:int,i:int)
+        requires self.parse_steps(fs,bytes,t),self.lookup_span(fs,row,b,e),b <= i <= e,
+            self.points[i].active.id == called_at(fs,row,17),self.points[i].active.vm.frame.pc == 48,
+            self.points[i].callers == self.points[b].callers,
+        ensures false,
+    {
+        let q = self.points;
+        assert(q[i].active.kind(fs) == Kind::Local(Local::Push(0)));
+        assert(i < e);
+        self.ordinary(fs,bytes,t,i);
+        assert(q[i+1].active.vm.stack.last().value == 0);
+        assert(i+1 < e);
+        assert(q[i+1].active.kind(fs) == Kind::Finish);
+        assert(self.edge(fs,bytes,i+1));
+        assert(q[i+1].resume(fs,q[i+2]));
+        assert(q[b].callers.len() <= q[i+2].callers.len());
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lookup_selected(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,b:int,e:int,i:int)
+        requires self.parse_steps(fs,bytes,t),self.lookup_span(fs,row,b,e),
+            b <= i < e,self.lookup_kept(b,i,34),
+        ensures i+2 < e,self.lookup_kept(b,i+2,36),self.points[i+2].active.slots[5].value != 0,
+    {
+        let q = self.points;
+        assert(q[i].active.kind(fs) == Kind::Local(Local::Get(5)));
+        self.read_table(fs,bytes,t,i,5);
+        assert(q[i+1].active.kind(fs) == Kind::If(48));
+        assert(i+1 < e);
+        assert(self.edge(fs,bytes,i+1));
+        assert(q[i+1].moved(fs,bytes,q[i+2],self.ready[i+1]));
+        if q[i+2].active.vm.frame.pc == 48 {
+            self.lookup_finish_zero(fs,bytes,t,row,b,e,i+2);
+        }
+        assert(q[i+2].active.kind(fs) == Kind::Local(Local::Get(0)));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lookup_decided(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,b:int,e:int,j:int)
+        requires self.parse_steps(fs,bytes,t),self.lookup_span(fs,row,b,e), b <= j < e,
+            self.points[j].active.id == called_at(fs,row,17),self.points[j].active.vm.frame.pc == 43,
+            self.points[j].active.vm.stack.len() > 0,self.points[j].callers == self.points[b].callers,
+        ensures j+2 == e,self.points[j].active.vm.stack.last().value != 0,
+            self.points[e].active.vm.stack.last() == self.points[j].active.slots[5],
+    {
+        let q = self.points;
+        assert(q[j].active.kind(fs) == Kind::If(47));
+        assert(self.edge(fs,bytes,j));
+        assert(q[j].moved(fs,bytes,q[j+1],self.ready[j]));
+        if q[j+1].active.vm.frame.pc == 47 {
+            assert(q[j+1].active.kind(fs) == Kind::End(None));
+            assert(j+1 < e);
+            assert(self.edge(fs,bytes,j+1));
+            assert(q[j+1].moved(fs,bytes,q[j+2],self.ready[j+1]));
+            self.lookup_finish_zero(fs,bytes,t,row,b,e,j+2);
+        }
+        assert(q[j+1].active.kind(fs) == Kind::Local(Local::Get(5)));
+        assert(j+1 < e);
+        self.read_table(fs,bytes,t,j+1,5);
+        assert(q[j+2].active.kind(fs) == Kind::Return);
+        if j+2 < e {
+            assert(self.edge(fs,bytes,j+2));
+            assert(q[j+2].resume(fs,q[j+3]));
+            assert(q[b].callers.len() <= q[j+3].callers.len());
+            assert(false);
+        }
+    }
+
+    // Relate the stored operation number to the exact word and names
+    // buffers passed by this row, both read from the entry heap.
+    #[verifier::opaque]
+    pub closed spec fn lookup_match(self,v:ParseVisits) -> bool {
+        let first = self.points[v.load+6];
+        let h = first.heaps.last().words();
+        let fields = first.active.slots[0].value as int;
+        let word = h[fields]@[0] as int;
+        let names = first.active.slots[2].value as int;
+        let op = self.points[v.header].active.slots[6].value as int;
+        let name = h[names]@[op-1] as int;
+        &&& 0 < names < h.len() && 0 < word < h.len()
+        &&& 1 <= op <= h[names]@.len() && 0 < name < h.len()
+        &&& h[name]@ == h[word]@
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lookup_saved(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,v:ParseVisits)
+        requires self.parse_steps(fs,bytes,t),self.parse_line_numbers(fs),lookup_body(fs,row),
+            self.row_lookup(fs,row,v),self.name_header(v),
+        ensures self.lookup_match(v),
+    {
+        reveal(RowTrace::row_lookup);
+        reveal(RowTrace::name_header);
+        let q = self.points;
+        let read = v.load+18;
+        let b = read+1;
+        let e = self.raw_exit(read);
+        assert(q[read].call(fs,q[b]));
+        assert(q[b].active.slots.len() == 6);
+        assert forall |j:int| b <= j <= e implies
+            q[b].callers.len() <= (#[trigger] q[j]).callers.len() by {
+            assert(q[read].callers.len() < q[j].callers.len());
+        }
+        assert(self.lookup_span(fs,row,b,e));
+        self.lookup_lead(fs,bytes,t,row,b,e);
+        self.lookup_selected(fs,bytes,t,row,b,e,b+31);
+        self.lookup_compare(fs,bytes,t,row,b,e,b+33);
+        self.lookup_decided(fs,bytes,t,row,b,e,b+40);
+        reveal(RowTrace::lookup_match);
+    }
+
     // The first field of the actual parse_row call, before any lookup.
     #[verifier::opaque]
     pub open spec fn row_name(self,v:ParseVisits,op:u64) -> bool {
@@ -28972,6 +29276,7 @@ impl RowTrace {
         &&& self.row_name(v,node.op)
         &&& self.row_lookup(fs,id,v)
         &&& self.name_header(v)
+        &&& self.lookup_match(v)
         &&& self.row_view_buffer(id,v)
         &&& self.row_layout_input(fs,id,v,node.op,line,operand_view(node.refs,0,node.x,views,k).unwrap(),
             operand_view(node.refs,1,node.y,views,k).unwrap(),operand_view(node.refs,2,node.z,views,k).unwrap())
@@ -32064,6 +32369,7 @@ impl RowTrace {
         &&& layout_site(fs,id,called_at(fs,id,204))
         &&& layout_counter(fs,called_at(fs,id,204))
         &&& operation_site(fs[id as int].code@)
+        &&& lookup_body(fs,id)
         &&& name_branch(fs,id,called_at(fs,id,20)) && neg_code(fs,called_at(fs,id,20))
         &&& width_site(fs,id,27,called_at(fs,id,28))
         &&& raw_slot_code(fs,id,143) && flags_code(fs,id)
@@ -43441,6 +43747,7 @@ impl RowTrace {
         self.parse_write_bind(fs,bytes,t,row,rows,c,k);
         self.name_entry(fs,bytes,t,row,rows[k]);
         self.name_saved(fs,bytes,t,row,v,rows[k]);
+        self.lookup_saved(fs,bytes,t,row,rows[k]);
         a.view_buffer_row(self,fs,bytes,t,row,number,rows[k]);
         a.view_three(self,fs,bytes,v,t,row,number,w,rows[k]);
         crate::business_input::bound_row(s,c,nodes,obs,views,k);
