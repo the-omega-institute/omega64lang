@@ -42948,6 +42948,80 @@ impl RowTrace {
 }
 
 impl RenderLoop {
+    // A prefix ending at the request need not have saved anything. A
+    // return at its last point cannot coincide with that request.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_returned_file(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,j:int,rust:Seq<u8>)
+        requires vm_prefix(fs,bytes,v),v[0].files.rust.is_none(),
+            0 <= j < v.len(),v[j].active.kind(fs) == Kind::Op(24),
+            matches!(v.last().active.kind(fs), Kind::Finish | Kind::Return),
+            j+1 < v.len() ==> file_source(fs,v,j,false,rust),
+            forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust),
+        ensures j+1 < v.len(),file_source(fs,v,j,false,rust),v.last().files.rust == Some(rust),
+            forall |i:int| 0 <= i <= j ==> (#[trigger] v[i].files.rust).is_none(),
+            forall |i:int,b:Seq<u8>| #[trigger] file_source(fs,v,i,false,b) ==> i == j && b == rust,
+    {
+        assert(j+1 < v.len());
+        assert(v[v.len()-1].files.rust == Some(rust));
+        history_save(fs,bytes,v,j,false);
+        assert forall |i:int| 0 <= i <= j implies (#[trigger] v[i].files.rust).is_none() by {
+            if i < j { assert(v[i].files.at(false).is_none()); }
+        }
+        assert forall |i:int,b:Seq<u8>| #[trigger] file_source(fs,v,i,false,b)
+            implies i == j && b == rust by {
+            if i < j { assert(v[i+1].files.rust.is_none()); }
+            if i > j { assert(v[i].files.rust == Some(rust)); }
+        }
+    }
+
+    // The production receiver accepts exactly admissible inputs and
+    // returns a verified head. Its split is fixed by the reference.
+    pub open spec fn ordinary_agreement(source:Seq<u8>,rust:Seq<u8>,head:Seq<u8>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>) -> bool {
+        let rows = crate::business_render::canonical_statements(nodes);
+        let entry = rust.skip(head.len() as int);
+        &&& crate::business_render::exact_entry(entry,nodes,crate::business_verdict::names())
+        &&& crate::business_verdict::executions(entry,rows,obs)
+        &&& forall |expected:Seq<u8>,reference:Seq<u8>|
+            #![trigger crate::business_verdict::admissible(source,expected,rust,reference)] {
+            let ok = crate::business_verdict::admissible(source,expected,rust,reference);
+            &&& ok <==> crate::business_input::matches_target(expected,nodes,obs)
+                && crate::business_render::sole_entry(reference,head.len() as int)
+                && head == reference.take(head.len() as int)
+            &&& ok ==> crate::business_verdict::translation(source,expected,rust,reference,head,nodes,obs)
+                && crate::business_verdict::verified(source,expected,rust,reference,head)
+            &&& ok ==> forall |h:Seq<u8>| #[trigger]
+                crate::business_verdict::verified(source,expected,rust,reference,h) ==> h == head
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_agree(source:Seq<u8>,rust:Seq<u8>,head:Seq<u8>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>)
+        requires Self::ordinary_program(source,rust,head,nodes,obs),
+        ensures Self::ordinary_agreement(source,rust,head,nodes,obs),
+    {
+        reveal(RenderLoop::ordinary_program);
+        assert forall |expected:Seq<u8>,reference:Seq<u8>|
+            #[trigger] crate::business_verdict::admissible(source,expected,rust,reference) implies {
+                &&& crate::business_verdict::translation(source,expected,rust,reference,head,nodes,obs)
+                &&& crate::business_verdict::verified(source,expected,rust,reference,head)
+                &&& forall |h:Seq<u8>| #[trigger]
+                    crate::business_verdict::verified(source,expected,rust,reference,h) ==> h == head
+            } by {
+            assert(crate::business_input::matches_target(expected,nodes,obs));
+            assert(crate::business_render::sole_entry(reference,head.len() as int));
+            assert forall |h:Seq<u8>| #[trigger]
+                crate::business_verdict::verified(source,expected,rust,reference,h) implies h == head by {
+                let (other,trace) = choose |other:Seq<crate::business_graph::RawNode>,
+                    trace:Seq<crate::business_graph::Observation>|
+                    #[trigger] crate::business_verdict::translation(source,expected,rust,reference,h,other,trace);
+                assert(crate::business_render::entry_at(reference,h.len() as int));
+                assert(h.len() == head.len());
+            }
+        }
+    }
+
     // Grammar and row semantics concern the saved bytes. A goal file
     // and reference prefix are needed only for the receiver's verdict.
     #[verifier::opaque]
@@ -43191,6 +43265,13 @@ impl RenderLoop {
                 &&& h.words()[s[1].value as int]@ == ascii_column(rust)
                 &&& a.active.vm.fuel+cost == v[0].active.vm.fuel
                 &&& Self::ordinary_program(source,rust,runtime,nodes,obs)
+                &&& matches!(v.last().active.kind(fs), Kind::Finish | Kind::Return) ==> {
+                    let file = v.last().files.rust;
+                    &&& file == Some(rust) && file_source(fs,v,j,false,file.unwrap())
+                    &&& forall |i:int| 0 <= i <= j ==> (#[trigger] v[i].files.rust).is_none()
+                    &&& forall |i:int,b:Seq<u8>| #[trigger] file_source(fs,v,i,false,b) ==> i == j && b == rust
+                    &&& Self::ordinary_agreement(source,file.unwrap(),runtime,nodes,obs)
+                }
                 &&& j+1 < v.len() ==> {
                     &&& file_source(fs,v,j,false,rust)
                     &&& v[j+1].active.vm.frame.pc == 11 && v[j+1].active.vm.stack.len() == 0
@@ -43217,6 +43298,10 @@ impl RenderLoop {
             crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
         RowTrace::ordinary_save_from_writer(fs,bytes,v,i,rust);
         Self::ordinary_saved_program(source,cells,nodes,obs,views,runtime,rust);
+        if matches!(v.last().active.kind(fs), Kind::Finish | Kind::Return) {
+            Self::ordinary_returned_file(fs,bytes,v,i+10,rust);
+            Self::ordinary_agree(source,rust,runtime,nodes,obs);
+        }
     }
 }
 
