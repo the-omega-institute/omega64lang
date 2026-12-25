@@ -1353,9 +1353,9 @@ pub(super) proof fn start_native(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, so
 }
 
 verus! {
-/// No handle in the input dictionary can alias the empty output.
+/// Dictionary words have 2 to 9 bytes. A shorter or longer output is separate.
 proof fn dictionary_survives(a: Seq<Seq<u64>>, b: Seq<Seq<u64>>)
-    requires 41 < a.len() <= b.len(), a[41].len() == 0, named_at(a, 7, names()),
+    requires 41 < a.len() <= b.len(), (a[41].len() < 2 || a[41].len() > 9), named_at(a, 7, names()),
         forall |j: int| 0 <= j < a.len() && j != 41 ==> #[trigger] b[j] == a[j],
     ensures named_at(b, 7, names()),
 {
@@ -1365,6 +1365,8 @@ proof fn dictionary_survives(a: Seq<Seq<u64>>, b: Seq<Seq<u64>>)
         let k = a[7][i];
         assert(held(a, k));
         name_placed(i);
+        mnemonic_at(i);
+        assert(a[k as int].len() <= 9);
         assert(a[k as int].len() >= 2);
         assert(b[k as int] == a[k as int]);
     }
@@ -4992,9 +4994,10 @@ proof fn read_key_word(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain
 proof fn read_key_result(fs: Seq<Function>, bytes: Seq<u8>, c: Plain, j: u64) -> (q: Plain)
     requires first_key_code(fs), c.id == 27, c.pc == 403, c.l.len() == 30, c.l[21] == 0,
         c.x == Words::Put(j,Box::new(Words::Empty)),
-        held(c.h,c.l[10]), j < c.h[c.l[10] as int].len() <= 64,
+        held(c.h,c.l[10]), j <= c.h[c.l[10] as int].len() <= 64,
+        j == c.h[c.l[10] as int].len() ==> decimal_miss_site(fs[27].code@),
     ensures c.run(fs,bytes,8) == Turn::Go(q),
-        q == (Plain { pc: 435, l: c.l.update(20,j), x: Words::Empty, paid: c.paid+13, ..c }),
+        q == (Plain { pc: if j < c.h[c.l[10] as int].len() { 435 } else { 460 }, l: c.l.update(20,j), x: Words::Empty, paid: c.paid+13, ..c }),
 {
     let list = c.l[10];
     let e = Words::Empty;
@@ -5002,7 +5005,7 @@ proof fn read_key_result(fs: Seq<Function>, bytes: Seq<u8>, c: Plain, j: u64) ->
     let d = Plain { pc: 406, l, x: Words::Put(list,Box::new(Words::Put(j,Box::new(e)))),
         paid: c.paid+3, ..c };
     assert(c.run(fs,bytes,3) == Turn::Go(d)) by { reveal_with_fuel(Plain::run,4); }
-    let q = Plain { pc: 435, l, x: e, paid: d.paid+10, ..c };
+    let q = Plain { pc: if j < c.h[c.l[10] as int].len() { 435 } else { 460 }, l, x: e, paid: d.paid+10, ..c };
     assert(d.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
     c.chain(fs,bytes,3,d,5);
     q
@@ -5036,6 +5039,13 @@ pub(super) proof fn read_key(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, j: u64
 use crate::business_render::decimal;
 
 verus! {
+/// Both the variable and the numeral branches use this exact call.
+pub(super) open spec fn let_site(c: Seq<Instruction>, i: int) -> bool {
+    &&& 0 <= i && i+4 <= usize::MAX && i+3 < c.len()
+    &&& c[i].kind == Kind::Local(Local::Get(1)) && c[i+1].kind == Kind::Local(Local::Get(18))
+    &&& c[i+2].kind == Kind::Call(24) && c[i+3].kind == Kind::Op(22)
+}
+
 pub(super) open spec fn first_emit_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
     let s = fs[20].code@;
     let t = fs[24].code@;
@@ -5053,8 +5063,7 @@ pub(super) open spec fn first_emit_code(fs: Seq<Function>, bytes: Seq<u8>) -> bo
     &&& t[8].kind == Kind::Local(Local::Push(61)) && t[9].kind == Kind::Op(16)
     &&& t[10].kind == Kind::Local(Local::Push(0)) && t[11].kind == Kind::Finish
     &&& 634 < c.len() && c[142].kind == Kind::Loop
-    &&& c[435].kind == Kind::Local(Local::Get(1)) && c[436].kind == Kind::Local(Local::Get(18))
-    &&& c[437].kind == Kind::Call(24) && c[438].kind == Kind::Op(22)
+    &&& let_site(c,435)
     &&& c[439].kind == Kind::Local(Local::Get(1)) && c[440].kind == Kind::Local(Local::Push(114))
     &&& c[441].kind == Kind::Op(16) && c[442].kind == Kind::Local(Local::Get(1))
     &&& c[443].kind == Kind::Local(Local::Get(20)) && c[444].kind == Kind::Op(21)
@@ -5122,20 +5131,20 @@ proof fn emit_read_s(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: u64) -> (q:
 }
 
 proof fn emit_read_let(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
-    requires first_emit_code(fs,bytes), p.id == 27, p.pc == 435, p.depth == 4,
+    requires first_emit_code(fs,bytes), p.id == 27, let_site(fs[27].code@,p.pc as int), p.depth == 4,
         p.x == Words::Empty, p.l.len() == 30, p.l[1] == 41, 41 < p.h.len() < u64::MAX,
     ensures p.run(fs,bytes,24) == Turn::Go(q), ({
         let s = seq![108u64,101,116,32];
-        q == (Plain { pc: 439,
+        q == (Plain { pc: (p.pc+4) as usize,
             h: p.h.push(s).update(41,((p.h[41]+s).push(115)+cells(decimal(p.l[18]))).push(61)),
             used: p.used+10+decimal(p.l[18]).len(), paid: p.paid+34, ..p })
     }),
 {
     let e = Words::Empty;
     let x = Words::Put(p.l[18],Box::new(Words::Put(41,Box::new(e))));
-    let call = Plain { pc: 437, x, paid: p.paid+2, ..p };
+    let call = Plain { pc: (p.pc+2) as usize, x, paid: p.paid+2, ..p };
     assert(p.run(fs,bytes,2) == Turn::Go(call)) by { reveal_with_fuel(Plain::run,3); }
-    let rest = Frames::Above { id: 27, pc: 437, x: e, l: p.l, rest: Box::new(p.rest) };
+    let rest = Frames::Above { id: 27, pc: (p.pc+2) as usize, x: e, l: p.l, rest: Box::new(p.rest) };
     let a = Plain { id: 24, pc: 0, l: seq![41u64,p.l[18]], depth: 5, rest, paid: p.paid+4, ..p };
     assert(call.run(fs,bytes,1) == Turn::Go(a)) by {
         reveal_with_fuel(top,3);
@@ -5150,7 +5159,7 @@ proof fn emit_read_let(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain
     let d = Plain { pc: 10, x: e, h: c.h.update(41,c.h[41].push(61)),
         used: c.used+1, paid: c.paid+7, ..c };
     assert(c.run(fs,bytes,4) == Turn::Go(d)) by { reveal_with_fuel(Plain::run,5); }
-    let q = Plain { pc: 439, h: d.h, used: d.used, paid: d.paid+3, ..p };
+    let q = Plain { pc: (p.pc+4) as usize, h: d.h, used: d.used, paid: d.paid+3, ..p };
     assert(d.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
     assert(ext_equal(q.h,p.h.push(s).update(41,q.h[41])));
     c.chain(fs,bytes,4,d,3);
@@ -5200,7 +5209,8 @@ proof fn emit_read_line(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plai
 
 /// The guard tests 128 < height after the increment, so height 128 still returns to the loop.
 proof fn emit_read_loop(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
-    requires first_emit_code(fs,bytes), p.id == 27, p.pc == 454, p.x == Words::Empty,
+    requires first_emit_code(fs,bytes), p.id == 27, p.x == Words::Empty,
+        p.pc == 454 || (p.pc == 624 && fs[27].code@[624].kind == Kind::End(None)),
         p.l.len() == 30, p.l[18] <= 128,
     ensures p.run(fs,bytes,8) == Turn::Go(q), q == (Plain { pc: 142, paid: p.paid+7, ..p }),
 {
@@ -5538,7 +5548,7 @@ proof fn end_lookup(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
 verus! {
 /// Each comparison tests the same syntax index. A mismatch skips the arm.
 pub(super) open spec fn end_test(c: Seq<Instruction>, i: int, k: u64, to: usize) -> bool {
-    &&& 0 <= i && i+3 < c.len()
+    &&& 0 <= i && i+4 <= usize::MAX && i+3 < c.len()
     &&& c[i].kind == Kind::Local(Local::Get(19)) && c[i+1].kind == Kind::Local(Local::Push(k))
     &&& c[i+2].kind == Kind::Op(10) && c[i+3].kind == Kind::If(to)
 }
@@ -5840,5 +5850,537 @@ pub(super) proof fn end_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u
             #[trigger] b.h[i] == p.h[i] by {}
         b
     }
+}
+}
+
+verus! {
+/// A failed lookup skips the binding check when the word is not a write.
+pub(super) open spec fn decimal_miss_site(c: Seq<Instruction>) -> bool {
+    456 < c.len() && c[455].kind == Kind::Local(Local::Get(21)) && c[456].kind == Kind::If(460)
+}
+
+pub(super) open spec fn decimal_path(fs: Seq<Function>, w: Parser) -> bool {
+    let c = fs[27].code@;
+    &&& 27 < fs.len() && 476 < c.len() && w.between == 1 && w.number == 3
+    &&& decimal_miss_site(c)
+    &&& c[460].kind == Kind::Local(Local::Get(15)) && c[461].kind == Kind::Local(Local::Push(0))
+    &&& c[462].kind == Kind::Op(14) && c[463].kind == Kind::Local(Local::Push(48))
+    &&& c[464].kind == Kind::Local(Local::Push(57)) && c[465].kind == Kind::Call(w.between)
+    &&& c[466].kind == Kind::If(485) && let_site(c,467)
+    &&& c[471].kind == Kind::Local(Local::Get(1)) && c[472].kind == Kind::Local(Local::Get(15))
+    &&& c[473].kind == Kind::Local(Local::Push(0)) && c[474].kind == Kind::Local(Local::Push(10))
+    &&& c[475].kind == Kind::Local(Local::Get(16)) && c[476].kind == Kind::Call(w.number)
+}
+
+
+#[verifier::spinoff_prover]
+proof fn decimal_key(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
+    requires first_key_code(fs), decimal_path(fs,w), p.id == 27, p.pc == 381,
+        p.depth == 4, p.l.len() == 30, p.x == Words::Empty, absent(p.h,p.l[10],p.l[15]),
+        p.h[p.l[10] as int].len() <= 64, p.h[p.l[15] as int].len() > 0,
+        48 <= p.h[p.l[15] as int][0] <= 57,
+    ensures ({
+        let m = p.h[p.l[10] as int].len();
+        &&& p.run(fs,bytes,30+17*m) == Turn::Go(q)
+        &&& q == (Plain { pc: 460, paid: p.paid+45+30*m,
+            l: p.l.update(21,0).update(23,p.l[15]).update(20,m as u64), ..p })
+    }),
+{
+    let a = read_key_word(fs,bytes,p);
+    let list = p.l[10];
+    let token = p.l[15];
+    let m = p.h[list as int].len();
+    let x = Words::Put(token,Box::new(Words::Put(list,Box::new(Words::Empty))));
+    let b = Plain { pc: 402, paid: a.paid+2, x, ..a };
+    assert(a.run(fs,bytes,2) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,3); }
+    find_call(fs,bytes,b,list,token);
+    let c = gave(b,m as u64,Words::Empty,b.paid+14+30*m);
+    let q = read_key_result(fs,bytes,c,m as u64);
+    b.chain(fs,bytes,17*m+10,c,8);
+    a.chain(fs,bytes,2,b,17*m+18);
+    p.chain(fs,bytes,10,a,17*m+20);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn decimal_digit(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
+    requires decimal_path(fs,w), helper_code(fs,bytes,w), p.id == 27, p.pc == 460,
+        p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        held(p.h,p.l[15]), p.h[p.l[15] as int].len() > 0, 48 <= p.h[p.l[15] as int][0] <= 57,
+    ensures p.leads(fs,bytes,Turn::Go(q)), q == (Plain { pc: 467, paid: p.paid+42, ..p }),
+{
+    let v = p.h[p.l[15] as int][0];
+    let e = Words::Empty;
+    let x = Words::Put(57,Box::new(Words::Put(48,Box::new(Words::Put(v,Box::new(e))))));
+    let a = Plain { pc: 465, paid: p.paid+8, x, ..p };
+    assert(p.run(fs,bytes,5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,6); }
+    between_call(fs,bytes,w,a,e,v,48,57);
+    let b = gave(a,1,e,a.paid+33);
+    let q = Plain { pc: 467, paid: b.paid+1, ..p };
+    one_step(fs,bytes,b,q);
+    a.follow(fs,bytes,b,Turn::Go(q));
+    p.follow(fs,bytes,a,Turn::Go(q));
+    q
+}
+}
+
+verus! {
+/// number is called with a fresh diagnostic and the original word. Its
+/// result will sit on top of the output handle, even if the value is zero.
+spec fn decimal_args(token: u64, err: u64) -> Words {
+    Words::Put(err,Box::new(Words::Put(10,Box::new(Words::Put(0,
+        Box::new(Words::Put(token,Box::new(Words::Put(41,Box::new(Words::Empty))))))))))
+}
+
+pub(super) open spec fn decimal_open(h: Seq<Seq<u64>>, d: u64) -> Seq<Seq<u64>> {
+    let s = seq![108u64,101,116,32];
+    h.push(s).update(41,((h[41]+s).push(115)+cells(decimal(d))).push(61))
+}
+
+#[verifier::spinoff_prover]
+proof fn decimal_prepare(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
+    requires first_emit_code(fs,bytes), decimal_path(fs,w),
+        p.id == 27, p.pc == 467, p.depth == 4, p.l.len() == 30, p.l[1] == 41,
+        41 < p.h.len() < u64::MAX, p.x == Words::Empty,
+    ensures p.run(fs,bytes,29) == Turn::Go(q),
+        q == (Plain { pc: 476, x: decimal_args(p.l[15],p.l[16]),
+            h: decimal_open(p.h,p.l[18]), paid: p.paid+39,
+            used: p.used+10+decimal(p.l[18]).len(), ..p }),
+{
+    let a = emit_read_let(fs,bytes,p);
+    let q = Plain { pc: 476, x: decimal_args(p.l[15],p.l[16]), paid: a.paid+5, ..a };
+    assert(a.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    p.chain(fs,bytes,24,a,5);
+    q
+}
+
+pub(super) open spec fn decimal_slots(p: Plain, pos: u64, token: u64) -> Seq<u64> {
+    p.l.update(7,pos).update(15,token).update(6,(p.l[6]+2) as u64)
+        .update(16,p.h.len() as u64).update(19,8).update(21,0).update(23,token)
+        .update(20,p.h[p.l[10] as int].len() as u64)
+}
+
+spec fn decimal_enter(p: Plain, pos: u64, token: u64) -> Plain {
+    Plain { pc: 476, x: decimal_args(token,p.h.len() as u64), l: decimal_slots(p,pos,token),
+        h: decimal_open(p.h.push(read_diag(pos)),p.l[18]),
+        paid: p.paid+461+30*p.h[p.l[10] as int].len(),
+        used: p.used+read_diag(pos).len()+10+decimal(p.l[18]).len(), ..p }
+}
+
+pub(super) open spec fn decimal_entry(fs: Seq<Function>, bytes: Seq<u8>, w: Parser) -> bool {
+    first_body_code(fs,bytes) && read_head_code(fs,bytes) && decimal_path(fs,w)
+        && helper_code(fs,bytes,w) && number_code(fs,bytes,w)
+}
+
+pub(super) open spec fn decimal_input(p: Plain, pos: u64, token: u64, text: Seq<u8>) -> bool {
+    &&& read_pair(p,pos,token) && token != 41 && p.l[1] == 41 && 41 < p.h.len()
+    &&& p.h.len()+3 <= u64::MAX && p.l[18] < 128
+    &&& absent(p.h,p.l[10],token) && p.h[p.l[10] as int].len() <= 64
+    &&& 0 < text.len() <= u64::MAX && p.h[token as int] == cells(text)
+    &&& 48 <= text[0] <= 57
+}
+
+#[verifier::spinoff_prover]
+proof fn decimal_start(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, pos: u64,
+    token: u64, text: Seq<u8>)
+    requires decimal_entry(fs,bytes,w), decimal_input(p,pos,token,text),
+    ensures ({
+        let q = decimal_enter(p,pos,token);
+        &&& p.leads(fs,bytes,Turn::Go(q)) && q.h[token as int] == cells(text)
+        &&& q.h[p.h.len() as int] == read_diag(pos)
+        &&& q.h.len() == p.h.len()+2 && q.l.len() == 30 && q.l[1] == 41 && q.l[18] == p.l[18]
+        &&& forall |i:int| 0 <= i < p.h.len() && i != 41 ==> #[trigger] q.h[i] == p.h[i]
+    }),
+{
+    hide(Plain::run);
+    hide(body_scan_code);
+    hide(first_emit_code);
+    let a = body_dispatch(fs,bytes,p,pos,token);
+    assert(p.h[token as int][0] == text[0]);
+    read_absent(p.h,p.l[10],token,read_diag(pos));
+    let b = decimal_key(fs,bytes,w,a);
+    let c = decimal_digit(fs,bytes,w,b);
+    let q = decimal_prepare(fs,bytes,w,c);
+    b.follow(fs,bytes,c,Turn::Go(q));
+    a.follow(fs,bytes,b,Turn::Go(q));
+    p.follow(fs,bytes,a,Turn::Go(q));
+    assert(q == decimal_enter(p,pos,token));
+    assert forall |i:int| 0 <= i < p.h.len() && i != 41 implies #[trigger] q.h[i] == p.h[i] by {}
+}
+}
+
+verus! {
+pub(super) open spec fn decimal_suffix_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let s = fs[14].code@;
+    let c = fs[27].code@;
+    &&& 27 < fs.len() && fs[14].args == 3 && fs[14].slots == 3 && s.len() == 9
+    &&& s[0].kind == Kind::Local(Local::Get(0)) && s[1].kind == Kind::Local(Local::Get(1))
+    &&& s[2].kind == Kind::Op(21) && s[3].kind == Kind::Local(Local::Get(0))
+    &&& s[4].kind == Kind::Local(Local::Get(2)) && s[5].kind == Kind::Call(13)
+    &&& s[6].kind == Kind::Op(22) && s[7].kind == Kind::Local(Local::Push(0))
+    &&& s[8].kind == Kind::Finish
+    &&& 624 < c.len() && column_text(c[477].kind,bytes,seq![117u8,54,52,59])
+    &&& c[478].kind == Kind::Call(14) && c[479].kind == Kind::Op(22)
+    &&& c[480].kind == Kind::Local(Local::Get(18)) && c[481].kind == Kind::Local(Local::Push(1))
+    &&& c[482].kind == Kind::Op(0) && c[483].kind == Kind::Local(Local::Set(18))
+    &&& c[484].kind == Kind::Else(624) && c[624].kind == Kind::End(None)
+}
+
+/// The three arguments of suffix are destination, parsed value and text handle.
+proof fn decimal_suffix_line(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, val: u64, t: u64)
+    -> (q: Plain)
+    requires decimal_suffix_code(fs,bytes), nt_helpers(fs), p.id == 14, p.pc == 0,
+        p.depth == 5, p.x == Words::Empty, p.l == seq![41u64,val,t], 41 < t < p.h.len(),
+    ensures p.run(fs,bytes,19) == Turn::Go(q),
+        q == (Plain { pc: 6, x: Words::Put(0,Box::new(Words::Empty)),
+            h: p.h.update(41,(p.h[41]+cells(decimal(val))+p.h[t as int]).push(10)),
+            used: p.used+decimal(val).len()+p.h[t as int].len()+1, paid: p.paid+25, ..p }),
+{
+    let x = Words::Put(t,Box::new(Words::Put(41,Box::new(Words::Empty))));
+    let a = Plain { pc: 5, x, h: p.h.update(41,p.h[41]+cells(decimal(val))),
+        used: p.used+decimal(val).len(), paid: p.paid+7, ..p };
+    assert(p.run(fs,bytes,5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,6); }
+    let q = nt_line(fs,bytes,a,t);
+    assert(ext_equal(q.h,p.h.update(41,q.h[41])));
+    p.chain(fs,bytes,5,a,14);
+    q
+}
+
+/// The else skips the nonnumeric path and reaches the enclosing end.
+proof fn decimal_suffix_next(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires decimal_suffix_code(fs,bytes), first_emit_code(fs,bytes), p.id == 27,
+        p.pc == 480, p.x == Words::Empty, p.l.len() == 30, p.l[18] < 128,
+    ensures p.run(fs,bytes,13) == Turn::Go(q),
+        q == (Plain { pc: 142, l: p.l.update(18,(p.l[18]+1) as u64), paid: p.paid+14, ..p }),
+{
+    let a = Plain { pc: 624, l: p.l.update(18,(p.l[18]+1) as u64), paid: p.paid+7, ..p };
+    assert(p.run(fs,bytes,5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,6); }
+    let q = emit_read_loop(fs,bytes,a);
+    p.chain(fs,bytes,5,a,8);
+    q
+}
+
+/// The returned value supplies the number. The literal contributes four
+/// fresh cells, four copied cells and a newline on the destination.
+#[verifier::spinoff_prover]
+pub(super) proof fn decimal_suffix(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, val: u64)
+    -> (q: Plain)
+    requires decimal_suffix_code(fs,bytes), first_emit_code(fs,bytes), nt_helpers(fs),
+        p.id == 27, p.pc == 477, p.depth == 4, p.l.len() == 30, p.l[1] == 41,
+        p.l[18] < 128, 41 < p.h.len() < u64::MAX,
+        p.x == Words::Put(val,Box::new(Words::Put(41,Box::new(Words::Empty)))),
+    ensures p.run(fs,bytes,38) == Turn::Go(q),
+        q == (Plain { pc: 142, x: Words::Empty, l: p.l.update(18,(p.l[18]+1) as u64),
+            h: p.h.push(seq![117u64,54,52,59])
+                .update(41,p.h[41]+cells(decimal(val))+seq![117u64,54,52,59,10]),
+            used: p.used+9+decimal(val).len(), paid: p.paid+48, ..p }),
+{
+    hide(first_emit_code);
+    hide(nt_helpers);
+    let e = Words::Empty;
+    let t = p.h.len() as u64;
+    let text = seq![117u64,54,52,59];
+    assert(ext_equal(cells(seq![117u8,54,52,59]),text));
+    let a = Plain { pc: 478, x: Words::Put(t,Box::new(p.x)), h: p.h.push(text),
+        used: p.used+4, paid: p.paid+1, ..p };
+    assert(p.run(fs,bytes,1) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,2); }
+    let rest = Frames::Above { id: 27, pc: 478, x: e, l: p.l, rest: Box::new(p.rest) };
+    let b = Plain { id: 14, pc: 0, l: seq![41u64,val,t], x: e, depth: 5, rest, paid: a.paid+3, ..a };
+    assert(a.run(fs,bytes,1) == Turn::Go(b)) by {
+        reveal_with_fuel(top,4);
+        reveal_with_fuel(Plain::run,2);
+        assert(ext_equal(b.l,a.turn(fs,bytes)->Go_0.l));
+    }
+    let c = decimal_suffix_line(fs,bytes,b,val,t);
+    let d = Plain { pc: 480, x: e, h: c.h, used: c.used, paid: c.paid+5, ..p };
+    assert(c.run(fs,bytes,4) == Turn::Go(d)) by { reveal_with_fuel(Plain::run,5); }
+    let q = decimal_suffix_next(fs,bytes,d);
+    assert(ext_equal(q.h,p.h.push(text).update(41,q.h[41])));
+    assert(ext_equal(q.h[41],p.h[41]+cells(decimal(val))+seq![117u64,54,52,59,10]));
+    c.chain(fs,bytes,4,d,13);
+    b.chain(fs,bytes,19,c,17);
+    a.chain(fs,bytes,1,b,36);
+    p.chain(fs,bytes,1,a,37);
+    q
+}
+}
+
+verus! {
+/// Execute the original decimal parser. In particular, the assignment
+/// prefix is already on the output on either of its error paths.
+#[verifier::spinoff_prover]
+proof fn decimal_parse(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, pos: u64,
+    token: u64, text: Seq<u8>) -> (q: Plain)
+    requires decimal_entry(fs,bytes,w), decimal_input(p,pos,token,text),
+    ensures ({
+        let a = decimal_enter(p,pos,token);
+        let n = crate::numeral(text,0,text.len() as int,10) as u64;
+        &&& q.h == a.h && q.used == a.used && q.paid <= a.paid+230*text.len()+40
+        &&& q.h.len() == p.h.len()+2 && q.h[p.h.len() as int] == read_diag(pos)
+        &&& forall |i:int| 0 <= i < p.h.len() && i != 41 ==> #[trigger] q.h[i] == p.h[i]
+        &&& if crate::number_valid(text,0,10) {
+            &&& p.leads(fs,bytes,Turn::Go(q))
+            &&& q == gave(a,n,Words::Put(41,Box::new(Words::Empty)),q.paid)
+            &&& q.l.len() == 30 && q.l[1] == 41 && q.l[18] == p.l[18]
+        } else {
+            &&& p.leads(fs,bytes,Turn::Fail(p.h.len() as u64,q))
+            &&& q.id == w.number && q.pc == super::number_progress::number_site(text,0,10,0)
+        }
+    }),
+{
+    hide(Plain::run);
+    hide(read_head_code);
+    hide(first_emit_code);
+    hide(decimal_open);
+    decimal_start(fs,bytes,w,p,pos,token,text);
+    let a = decimal_enter(p,pos,token);
+    let rest = Words::Put(41,Box::new(Words::Empty));
+    assert(calls(fs,a,w.number));
+    let q = super::number_progress::number_call(fs,bytes,w,a,rest,text,token,0,10,p.h.len() as u64);
+    if crate::number_valid(text,0,10) {
+        p.follow(fs,bytes,a,Turn::Go(q));
+    } else {
+        p.follow(fs,bytes,a,Turn::Fail(p.h.len() as u64,q));
+    }
+    q
+}
+
+pub(super) open spec fn decimal_text(d: u64, n: u64) -> Seq<u64> {
+    seq![108u64,101,116,32,115]+cells(decimal(d))+seq![61u64]
+        +cells(decimal(n))+seq![117u64,54,52,59,10]
+}
+
+/// Quantify the complete iteration independently of spelling. For example,
+/// leading zeroes affect parser cost but do not add digits to the output.
+#[verifier::spinoff_prover]
+pub(super) proof fn decimal_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    pos: u64, token: u64, text: Seq<u8>) -> (q: Plain)
+    requires decimal_entry(fs,bytes,w), decimal_suffix_code(fs,bytes), nt_helpers(fs),
+        decimal_input(p,pos,token,text),
+    ensures q.paid <= p.paid+549+30*p.h[p.l[10] as int].len()+230*text.len(),
+        q.h[p.h.len() as int] == read_diag(pos), q.used <= p.used+85,
+        forall |i:int| 0 <= i < p.h.len() && i != 41 ==> #[trigger] q.h[i] == p.h[i],
+        ({
+            let n = crate::numeral(text,0,text.len() as int,10) as u64;
+            let d = p.l[18];
+            if crate::number_valid(text,0,10) {
+                &&& p.leads(fs,bytes,Turn::Go(q))
+                &&& q == (Plain { l: decimal_slots(p,pos,token).update(18,(d+1) as u64),
+                    h: q.h, paid: q.paid, used: p.used+read_diag(pos).len()+19
+                        +decimal(d).len()+decimal(n).len(), ..p })
+                &&& q.h[41] == p.h[41]+decimal_text(d,n)
+                &&& q.h.len() == p.h.len()+3 && q.l[6] == p.l[6]+2 && q.l[18] == d+1
+                &&& body_preserved(p,q)
+            } else {
+                &&& p.leads(fs,bytes,Turn::Fail(p.h.len() as u64,q))
+                &&& q.id == w.number && q.pc == super::number_progress::number_site(text,0,10,0)
+                &&& q.h == decimal_open(p.h.push(read_diag(pos)),d)
+                &&& q.used == p.used+read_diag(pos).len()+10+decimal(d).len()
+            }
+        }),
+{
+    hide(Plain::run);
+    hide(first_emit_code);
+    hide(body_scan_code);
+    hide(first_key_code);
+    hide(helper_code);
+    hide(number_code);
+    hide(read_head_code);
+    let a = decimal_parse(fs,bytes,w,p,pos,token,text);
+    crate::business_bounds::decimal_word(pos);
+    assert(decimal(p.l[18]).len() <= 3) by { reveal_with_fuel(decimal,3); }
+    assert(read_diag(pos).len() <= 43);
+    if !crate::number_valid(text,0,10) { return a; }
+    let n = crate::numeral(text,0,text.len() as int,10) as u64;
+    let q = decimal_suffix(fs,bytes,a,n);
+    p.follow(fs,bytes,a,Turn::Go(q));
+    crate::business_bounds::decimal_word(n);
+    assert(ext_equal(q.h[41],p.h[41]+decimal_text(p.l[18],n)));
+    assert forall |i:int| 0 <= i < p.h.len() && i != 41 implies #[trigger] q.h[i] == p.h[i] by {
+        assert(a.h[i] == p.h[i]);
+    }
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn zero_text() -> Seq<u64> {
+    seq![108u64,101,116,32,115,49,61,48,117,54,52,59,10]
+}
+
+/// In a table of parsed identifiers every initial byte is a lower-case
+/// letter. A decimal can match neither those names nor a syntax keyword.
+#[verifier::spinoff_prover]
+pub(super) proof fn decimal_from_tables(p: Plain, s: Seq<u8>, pos: u64, token: u64, text: Seq<u8>)
+    requires body_tables(p,s), p.id == 27, p.pc == 142, p.depth == 4, p.x == Words::Empty,
+        p.h.len()+3 <= u64::MAX, p.l[18] < 128, p.l[6]+1 < p.h[p.l[5] as int].len(),
+        p.h[p.l[5] as int][p.l[6] as int] == pos, p.h[p.l[5] as int][p.l[6]+1] == token,
+        p.l[5] < token < p.h.len(), p.h[token as int] == cells(text),
+        0 < text.len() <= u64::MAX, 48 <= text[0] <= 57,
+        forall |i:int| 0 <= i < p.h[p.l[10] as int].len() ==> ({
+            let k = #[trigger] p.h[p.l[10] as int][i];
+            0 < p.h[k as int].len() && 97 <= p.h[k as int][0] <= 122
+        }),
+    ensures decimal_input(p,pos,token,text),
+{
+    let y = p.h[p.l[14] as int];
+    assert(p.h[token as int][0] == text[0]);
+    assert forall |j:int| 0 <= j < y.len() implies held(p.h,#[trigger] y[j])
+        && p.h[y[j] as int] != p.h[token as int] by {
+        assert(held(p.h,y[j]));
+        assert(p.h[y[j] as int] == cells(syntax_words()[j]));
+        assert(syntax_words()[j].len() > 0 && syntax_words()[j][0] > 57);
+        assert(p.h[y[j] as int][0] == syntax_words()[j][0]);
+    }
+    let a = p.h[p.l[10] as int];
+    assert forall |j:int| 0 <= j < a.len() implies held(p.h,#[trigger] a[j])
+        && p.h[a[j] as int] != p.h[token as int] by {
+        assert(p.l[5] < a[j] < p.l[10]);
+        assert(p.h[a[j] as int][0] >= 97);
+    }
+}
+
+/// The preceding declaration bound only "a". The unquoted 0 cannot be a
+/// keyword or a variable, so the decimal arm receives this very word.
+#[verifier::spinoff_prover]
+proof fn decimal_zero_input(p: Plain, s: Seq<u8>)
+    requires p.id == 27, p.pc == 142, p.depth == 4, p.x == Words::Empty,
+        body_tables(p,s), p.l[6] == 12, p.l[18] == 1, p.h.len()+3 <= u64::MAX,
+        lex_pair(p.h,p.l[5] as int,s,12,p.l[5]+7,(16int,17int)),
+        p.h[p.l[5]+7] == seq![48u64], p.h[p.l[5]+3] == seq![97u64],
+        p.h[p.l[10] as int] == seq![(p.l[5]+3) as u64],
+    ensures decimal_input(p,16,(p.l[5]+7) as u64,seq![48u8]),
+        crate::number_valid(seq![48u8],0,10), crate::numeral(seq![48u8],0,1,10) == 0,
+        decimal_text(1,0) == zero_text(), read_diag(16).len() == 25,
+{
+    let t = p.l[5] as int;
+    let word = (t+7) as u64;
+    let a = p.h[p.l[10] as int];
+    assert forall |i:int| 0 <= i < a.len() implies
+        0 < p.h[(#[trigger] a[i]) as int].len() && 97 <= p.h[a[i] as int][0] <= 122 by {
+        assert(i == 0 && a[i] == t+3);
+    }
+    assert(ext_equal(p.h[t+7],cells(seq![48u8])));
+    decimal_from_tables(p,s,16,word,seq![48u8]);
+    reveal_with_fuel(crate::numeral,2);
+    assert forall |i:int| 0 <= i < 1 implies crate::ascii_digit((#[trigger] seq![48u8][i]) as u64) < 10 by {}
+    reveal_with_fuel(decimal,2);
+    assert(ext_equal(decimal_text(1,0),zero_text()));
+}
+
+/// Bind the same text, first variable table and output to the next loop
+/// state. Costs use the existing parser bound, not a measured execution.
+#[verifier::spinoff_prover]
+proof fn decimal_zero(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: Seq<u8>)
+    -> (q: Plain)
+    requires decimal_entry(fs,bytes,w), decimal_suffix_code(fs,bytes), nt_helpers(fs),
+        p.id == 27, p.pc == 142, p.depth == 4, p.x == Words::Empty,
+        body_tables(p,s), p.l[6] == 12, p.l[18] == 1, p.h.len()+3 <= u64::MAX,
+        lex_pair(p.h,p.l[5] as int,s,12,p.l[5]+7,(16int,17int)),
+        p.h[p.l[5]+7] == seq![48u64], p.h[p.l[5]+3] == seq![97u64],
+        p.h[p.l[10] as int] == seq![(p.l[5]+3) as u64],
+    ensures p.leads(fs,bytes,Turn::Go(q)), body_tables(q,s),
+        q.id == 27, q.pc == 142, q.depth == 4, q.x == Words::Empty, q.rest == p.rest,
+        q.l.len() == 30, q.l[1] == 41, q.l[5] == p.l[5], q.l[6] == 14, q.l[7] == 16,
+        q.l[10] == p.l[10], q.l[14] == p.l[14], q.l[15] == p.l[5]+7, q.l[16] == p.h.len(),
+        q.l[18] == 2, q.l[19] == 8, q.l[20] == 1, q.l[21] == 0, q.l[23] == q.l[15],
+        q.l[27] == p.l[27], q.h[41] == p.h[41]+zero_text(),
+        q.h.len() == p.h.len()+3, q.paid <= p.paid+809, q.used == p.used+46,
+        forall |i:int| 0 <= i < p.h.len() && i != 41 ==> #[trigger] q.h[i] == p.h[i],
+{
+    hide(first_body_code);
+    hide(helper_code);
+    hide(number_code);
+    hide(decimal_suffix_code);
+    hide(Plain::run);
+    decimal_zero_input(p,s);
+    let q = decimal_item(fs,bytes,w,p,16,(p.l[5]+7) as u64,seq![48u8]);
+    assert(body_preserved(p,q));
+    body_retain(p,q,s);
+    q
+}
+}
+
+verus! {
+/// Continue the same run from the ordinary entry past the first read and
+/// the following decimal. The parser bounds its cost for all digit strings.
+#[verifier::spinoff_prover]
+pub(super) proof fn ordinary_zero(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, table: Seq<u8>,
+    root: crate::procedure::ReplayStart, heap: ReplayHeap, h: crate::mode_heap::ModeHeap,
+    v: Seq<Machine>, out: Seq<Answer>, w: Parser, main: usize, id: usize, ordered: usize,
+    render: usize, parent: usize, pc: int, nodes: Seq<RawNode>, obs: Seq<Goal>, views: Seq<Layout>,
+    source: Seq<u8>, wrapper: Seq<u8>, header: Seq<u8>) -> (r: (nat, Plain, nat, Plain))
+    requires root.initial(fs, s, 500_000_000), main < 127, table.len() == GENESIS_BYTES,
+        loaded(0, s, table, &heap, &h),
+        mode_block(fs, bytes, 0, v, out, 0), v[0] == prepared(root, heap),
+        out.len() >= 4 && out[3] == Answer::Moved ==> mode_block(fs, bytes, 0, v, out, 4),
+        ordered_publication_code(fs, bytes, main, id, ordered, render),
+        render_rows(fs, w.parse, render, parent, pc), reads(fs, bytes, w),
+        render_genesis_code(fs, bytes, render), super::neg_code(fs, 0),
+        render_runtime_code(fs, bytes, render, 28), legal_source(s, nodes, obs, views),
+        machine_code(fs, bytes, source, wrapper, header),
+        lexical_code(fs,bytes,w), row_alphabet(source+wrapper),
+        first_read_prefix(source+wrapper), syntax_code(fs,bytes), read_head_code(fs,bytes),
+        identifier_head(fs,w), chars_code(fs,w), find_code(fs), vars_code(fs),
+        arg_read_code(fs,bytes), arg_store_code(fs), arg_end_code(fs),
+        hdr_code(fs,bytes), first_body_code(fs,bytes),
+        decimal_entry(fs,bytes,w), decimal_suffix_code(fs,bytes),
+        (source+wrapper).len() >= 18, (source+wrapper)[16] == 48, (source+wrapper)[17] == 32,
+    ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
+        forall |i:int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
+        r.1.h[41] == cells(header).push(10)+hdr_text()+first_emit_text(), r.1.h[41].len() == 105,
+        r.1.run(fs,bytes,r.2) == Turn::Go(r.3), body_tables(r.3,source+wrapper),
+        r.3.id == 27, r.3.pc == 142, r.3.depth == 4, r.3.x == Words::Empty,
+        r.3.l.len() == 30, r.3.l[1] == 41, r.3.l[6] == 14, r.3.l[7] == 16,
+        r.3.l[15] == r.3.l[5]+7, r.3.h[r.3.l[15] as int] == seq![48u64],
+        r.3.l[18] == 2, r.3.l[19] == 8, r.3.l[20] == 1, r.3.l[21] == 0,
+        r.3.h[r.3.l[10] as int] == seq![(r.3.l[5]+3) as u64],
+        r.3.h[r.3.l[27] as int] == seq![], r.3.h[41] == r.1.h[41]+zero_text(), r.3.h[41].len() == 118,
+        r.3.paid <= 272_235_511, r.3.used <= 4_167_711+table.len(), r.3.h.len() <= 595_153,
+        within(500_000_000,r.3), r.3.h[1] == cells(s), r.3.h[2] == cells(table),
+        r.3.h[4].len() == 0, r.3.h[5].len() == 0, named_at(r.3.h,7,names()),
+        bound_rows(s,r.3.h[42],nodes,obs,views),
+        forall |i:int| 0 <= i < r.1.h.len() && i != 41 ==> #[trigger] r.3.h[i] == r.1.h[i],
+        surely(fs,bytes,500_000_000,v[8],r.0+r.2,Turn::Go(r.3)),
+        exists |p:Plain| poised(fs,500_000_000,v[8],p)
+            && #[trigger] p.run(fs,bytes,r.0) == Turn::Go(r.1)
+            && p.run(fs,bytes,r.0+r.2) == Turn::Go(r.3),
+{
+    hide(loaded);
+    hide(legal_source);
+    hide(mode_block);
+    hide(chars_code);
+    hide(first_body_code);
+    hide(find_code);
+    hide(lexical_code);
+    hide(read_head_code);
+    hide(syntax_code);
+    hide(vars_code);
+    hide(decimal_entry);
+    hide(decimal_suffix_code);
+    hide(read_result);
+    hide(surely);
+    hide(poised);
+    hide(Plain::run);
+    let (k,f,a) = ordinary_first_read(fs,bytes,s,table,root,heap,h,v,out,w,main,id,ordered,
+        render,parent,pc,nodes,obs,views,source,wrapper,header);
+    nt_helpers_from_ordered(fs,bytes,main,id,ordered,render);
+    let q = decimal_zero(fs,bytes,w,a,source+wrapper);
+    assert(41 < a.l[5] && a.l[5]+7 < a.h.len());
+    assert(a.l[5] < a.l[10] < a.l[27] < a.h.len());
+    assert(q.h[42] == a.h[42]);
+    assert(q.h[a.l[10] as int] == a.h[a.l[10] as int]);
+    assert(q.h[a.l[27] as int] == a.h[a.l[27] as int]);
+    assert(q.h[a.l[5]+7] == a.h[a.l[5]+7]);
+    dictionary_survives(a.h,q.h);
+    crate::business_bounds::genesis_table_fits();
+    assert(within(500_000_000,q));
+    let p = choose |p:Plain| poised(fs,500_000_000,v[8],p)
+        && #[trigger] p.run(fs,bytes,k) == Turn::Go(f)
+        && p.run(fs,bytes,k+293) == Turn::Go(a);
+    let n = choose |n:nat| #[trigger] a.run(fs,bytes,n) == Turn::Go(q);
+    p.chain(fs,bytes,k+293,a,n);
+    carry(fs,bytes,500_000_000,v[8],p,Turn::Go(q),k+293+n);
+    (k+293,a,n,q)
 }
 }
