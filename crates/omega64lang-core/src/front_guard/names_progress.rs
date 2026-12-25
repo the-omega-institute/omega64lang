@@ -211,6 +211,8 @@ pub(super) proof fn render_opens(fs: Seq<Function>, bytes: Seq<u8>, render: usiz
         r.1.names == table, r.0.h == p.h, r.0.used == p.used, r.0.paid == p.paid + 6,
         r.0.id == render, r.0.pc == 2, r.0.l.len() == 12, r.0.l[0] == src, r.0.l[1] == prefix,
         r.0.l[2] == table, r.0.l[3] == runtime,
+        r.0.depth == p.depth + 1, r.0.rest == (Frames::Above { id: p.id, pc: p.pc, x, l: p.l,
+            rest: Box::new(p.rest) }),
 {
     let e = Words::Empty;
     let l = seq![src, prefix, table, runtime, 0u64, 0, 0, 0, 0, 0, 0, 0];
@@ -246,6 +248,8 @@ pub(super) proof fn plain_opens(fs: Seq<Function>, bytes: Seq<u8>, main: usize, 
         r.0.h.len() == p.h.len() + ENTRY_HANDLES, r.0.used <= p.used + ENTRY_CELLS,
         r.0.id == render, r.0.pc == 2, r.0.l.len() == 12, r.0.l[0] == 1, r.0.l[1] == p.h.len(),
         r.0.l[2] == p.h.len() + 1, r.0.l[3] == p.h.len() + 35,
+        r.0.depth == p.depth + 1, r.0.rest == (Frames::Above { id: main, pc: 22, x: Words::Empty,
+            l: p.l, rest: Box::new(p.rest) }),
         forall |j: int| 0 <= j < p.h.len() ==> #[trigger] r.0.h[j] == p.h[j],
 {
     let e = Words::Empty;
@@ -428,6 +432,13 @@ proof fn parsed_file(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, s: Seq<u8>, q
     z
 }
 
+pub(super) open spec fn suspended_main(q: Plain, main: usize) -> bool {
+    match q.rest {
+        Frames::Above { id, pc, x, rest, .. } => id == main && pc == 22 && x == Words::Empty && *rest == Frames::Bottom,
+        Frames::Bottom => false,
+    }
+}
+
 /// Return to the instruction immediately after Call(parse). Retain the
 /// source, preloaded or deferred table, and both unused stream positions.
 pub(super) proof fn business_parse(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, table: Seq<u8>,
@@ -447,6 +458,9 @@ pub(super) proof fn business_parse(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>
         forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
         surely(fs, bytes, 500_000_000, v[8], r.0, Turn::Go(r.1)),
         r.2.id == render, r.2.pc == 2, r.2.paid == 198, r.2.h.len() == 42,
+        r.1.depth == 2, suspended_main(r.1, main),
+        exists |start: Plain| poised(fs, 500_000_000, v[8], start)
+            && #[trigger] start.leads(fs, bytes, Turn::Go(r.1)),
         r.2.x == Words::Put(7, Box::new(Words::Put(1, Box::new(Words::Empty)))),
         r.1.id == render, r.1.pc == 3, r.1.l.len() == 12, r.1.l[0] == 1, r.1.l[1] == 6,
         r.1.l[2] == 7, r.1.l[3] == 41, r.1.x == Words::Put(42, Box::new(Words::Empty)),
@@ -464,5 +478,88 @@ pub(super) proof fn business_parse(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>
         assert(z.h[j] == q.h[j] && q.h[j] == p.h[j]);
     }
     (carried(fs, bytes, 500_000_000, v[8], p, Turn::Go(z)), z, q)
+}
+}
+
+verus! {
+/// The length test in render reads handle two. The bytes themselves are
+/// authenticated separately. The diagnostic is a new handle, even on error.
+pub(super) open spec fn length_result(p: Plain) -> Turn {
+    let q = Plain { pc: 13, x: Words::Empty, l: p.l.update(4, 42), paid: p.paid + 18, ..p };
+    if p.h[2].len() == GENESIS_BYTES {
+        Turn::Go(q)
+    } else {
+        Turn::Fail(p.h.len() as u64, Plain { pc: 11, h: p.h.push(cells(BAD_GENESIS@)),
+            used: p.used + BAD_GENESIS@.len(), paid: q.paid + 3, ..q })
+    }
+}
+
+proof fn check_length(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
+    requires render_genesis_code(fs, bytes, p.id), super::neg_code(fs, 0),
+        fs[p.id as int].code@[3].kind == Kind::Local(Local::Set(4)),
+        p.pc == 3, p.l.len() == 12, 0 < p.id, p.depth < 128,
+        p.x == Words::Put(42, Box::new(Words::Empty)),
+        42 < p.h.len() < u64::MAX, p.h[2].len() <= u64::MAX,
+    ensures p.run(fs, bytes, if p.h[2].len() == GENESIS_BYTES { 11 } else { 13 }) == length_result(p),
+        p.leads(fs, bytes, length_result(p)),
+{
+    reveal(render_genesis_code);
+    let e = Words::Empty;
+    let same = p.h[2].len() == GENESIS_BYTES;
+    let a = Plain { pc: 5, x: Words::Put(2, Box::new(e)), l: p.l.update(4, 42), paid: p.paid + 2, ..p };
+    assert(p.run(fs, bytes, 2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 3); }
+    let b = Plain { pc: 8, x: Words::Put(bit(same), Box::new(e)), paid: a.paid + 8, ..a };
+    assert(a.run(fs, bytes, 3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 4); }
+    let c = gave(b, bit(!same), e, b.paid + 7);
+    assert(b.run(fs, bytes, 5) == Turn::Go(c)) by {
+        reveal_with_fuel(top, 2);
+        reveal_with_fuel(Plain::run, 6);
+    }
+    let tail: nat = if same { 1 } else { 3 };
+    assert(c.run(fs, bytes, tail) == length_result(p)) by { reveal_with_fuel(Plain::run, 4); }
+    b.chain(fs, bytes, 5, c, tail);
+    a.chain(fs, bytes, 3, b, 5 + tail);
+    p.chain(fs, bytes, 2, a, 8 + tail);
+    assert(p.run(fs, bytes, 10 + tail) == length_result(p));
+}
+}
+
+verus! {
+/// Mode zero has the table before entering main. The initial mode steps
+/// are the only supplied steps. In particular there is no assumed parse,
+/// outcome of the comparison, or trace through the diagnostic.
+pub(super) proof fn ordinary_length(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, table: Seq<u8>,
+    root: crate::procedure::ReplayStart, heap: ReplayHeap, h: crate::mode_heap::ModeHeap,
+    v: Seq<Machine>, out: Seq<Answer>, w: Parser, main: usize, id: usize, ordered: usize,
+    render: usize, parent: usize, pc: int, nodes: Seq<RawNode>, obs: Seq<Goal>, views: Seq<Layout>)
+    -> (r: (nat, Plain))
+    requires root.initial(fs, s, 500_000_000), main < 127, table.len() <= 524288,
+        loaded(0, s, table, &heap, &h),
+        mode_block(fs, bytes, 0, v, out, 0), v[0] == prepared(root, heap),
+        out.len() >= 4 && out[3] == Answer::Moved ==> mode_block(fs, bytes, 0, v, out, 4),
+        ordered_publication_code(fs, bytes, main, id, ordered, render),
+        render_rows(fs, w.parse, render, parent, pc), reads(fs, bytes, w),
+        render_genesis_code(fs, bytes, render), super::neg_code(fs, 0),
+        legal_source(s, nodes, obs, views),
+    ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
+        v[8].b.vm.fuel + 19 == 500_000_000,
+        forall |i: int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
+        r.1.id == render, r.1.pc == 3, r.1.depth == 2, suspended_main(r.1, main),
+        r.1.l.len() == 12, r.1.l[0] == 1, r.1.l[1] == 6, r.1.l[2] == 7, r.1.l[3] == 41,
+        r.1.x == Words::Put(42, Box::new(Words::Empty)),
+        r.1.h.len() > 42, bound_rows(s, r.1.h[42], nodes, obs, views),
+        r.1.h[1] == cells(s), r.1.h[2] == cells(table),
+        r.1.h[4].len() == 0, r.1.h[5].len() == 0, named_at(r.1.h, 7, names()),
+        r.1.paid <= 270_672_678, r.1.h.len() <= 589_890, r.1.used <= 4_146_089 + table.len(),
+        r.1.run(fs, bytes, if table.len() == GENESIS_BYTES { 11 } else { 13 }) == length_result(r.1),
+        surely(fs, bytes, 500_000_000, v[8], r.0, length_result(r.1)),
+{
+    let (_, q, _) = business_parse(fs, bytes, s, table, root, 0, heap, h, v, out, w, main, id,
+        ordered, render, parent, pc, nodes, obs, views);
+    let p = choose |start: Plain| poised(fs, 500_000_000, v[8], start)
+        && #[trigger] start.leads(fs, bytes, Turn::Go(q));
+    check_length(fs, bytes, q);
+    p.follow(fs, bytes, q, length_result(q));
+    (carried(fs, bytes, 500_000_000, v[8], p, length_result(q)), q)
 }
 }
