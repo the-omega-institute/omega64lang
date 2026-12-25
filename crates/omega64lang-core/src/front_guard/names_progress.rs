@@ -1380,6 +1380,9 @@ pub(super) proof fn ordinary_native(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8
         r.3.l.len() == 12, r.3.l[0] == 1, r.3.l[1] == 6, r.3.l[2] == 7, r.3.l[3] == 41, r.3.l[4] == 42,
         r.1 == runtime_target(fs, r.3, 28), r.1.id == 28, r.1.pc == 0, r.1.h[41].len() == 0,
         r.1.run(fs, bytes, 373) == Turn::Go(r.2), native_ready(fs, r.1, r.2, source, wrapper, header),
+        forall |i: nat| i < 373 ==> match (#[trigger] r.1.run(fs, bytes, i)) {
+            Turn::Go(z) => z.id != 27, _ => false,
+        },
         r.2.paid <= 270_673_291, r.2.used <= 4_151_914+table.len(), 77 < r.2.h.len() <= 589_925,
         within(500_000_000, r.2), r.2.h[1] == cells(s), r.2.h[2] == cells(table),
         r.2.h[4].len() == 0, r.2.h[5].len() == 0, named_at(r.2.h, 7, names()),
@@ -1391,11 +1394,169 @@ pub(super) proof fn ordinary_native(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8
         && #[trigger] p.run(fs, bytes, k) == Turn::Go(m);
     nt_helpers_from_ordered(fs, bytes, main, id, ordered, render);
     let q = start_native(fs, bytes, m, source, wrapper, header);
+    first_native(fs, bytes, m, source, wrapper, header);
     dictionary_survives(m.h, q.h);
     crate::business_bounds::genesis_table_fits();
     assert(within(500_000_000, q));
     p.chain(fs, bytes, k, m, 373);
     carry(fs, bytes, 500_000_000, v[8], p, Turn::Go(q), k+373);
     (k, m, q, a)
+}
+}
+
+verus! {
+/// Carry arbitrary older callers below a prefix that succeeds with no
+/// caller at its base. Only calls and returns can change the active frame.
+spec fn nf_append(r: Frames, base: Frames) -> Frames
+    decreases r,
+{
+    match r {
+        Frames::Bottom => base,
+        Frames::Above { id, pc, x, l, rest } =>
+            Frames::Above { id, pc, x, l, rest: Box::new(nf_append(*rest, base)) },
+    }
+}
+
+spec fn nf_clear(r: Frames) -> bool
+    decreases r,
+{
+    match r {
+        Frames::Bottom => true,
+        Frames::Above { id, rest, .. } => id <= 28 && id != 27 && nf_clear(*rest),
+    }
+}
+
+spec fn nf_extend(p: Plain, base: Frames) -> Plain {
+    Plain { rest: nf_append(p.rest, base), ..p }
+}
+
+spec fn nf_mark(fs: Seq<Function>) -> Seq<Function> {
+    fs.update(27, Function { code: fs[18].code, ..fs[27] })
+}
+
+/// Before entering 27, its instructions do not affect a single step.
+/// Even a call into 27 uses only the unchanged signature.
+proof fn nf_step(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, q: Plain, base: Frames)
+    requires fs.len() > 28, p.id <= 28, p.id != 27, nf_clear(p.rest),
+        p.turn(nf_mark(fs), bytes) == Turn::Go(q),
+    ensures nf_extend(p, base).turn(fs, bytes) == Turn::Go(nf_extend(q, base)),
+        nf_clear(q.rest), q.id <= 28, q.id == 27 ==> q.pc == 0, p.used <= q.used,
+{
+    let g = nf_mark(fs);
+    assert(g[p.id as int] == fs[p.id as int]);
+    match fs[p.id as int].code@[p.pc as int].kind {
+        Kind::Call(c) => {
+            if c < p.id {
+                assert(g[c as int].args == fs[c as int].args);
+                assert(g[c as int].slots == fs[c as int].slots);
+            }
+        },
+        Kind::Return | Kind::Finish => { match p.rest { Frames::Above { .. } => {}, _ => {} } },
+        _ => {},
+    }
+}
+}
+
+verus! {
+proof fn nf_growth(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, q: Plain, k: nat)
+    requires p.run(fs, bytes, k) == Turn::Go(q),
+    ensures p.used <= q.used,
+    decreases k,
+{
+    if k > 0 {
+        if let Turn::Go(y) = p.turn(fs, bytes) { nf_growth(fs, bytes, y, q, (k - 1) as nat); }
+    }
+}
+
+/// Entry into the replacement would consume another 5066 cells on the
+/// very next step. In a cheaper interval it can occur only at the end.
+proof fn nf_short(fs: Seq<Function>, bytes: Seq<u8>, src: Seq<u8>, p: Plain, q: Plain,
+    base: Frames, k: nat, i: nat)
+    requires opening_code(fs, bytes, src), p.id <= 28, p.id == 27 ==> p.pc == 0,
+        nf_clear(p.rest), p.run(nf_mark(fs), bytes, k) == Turn::Go(q),
+        q.used < p.used + 5066, i <= k,
+    ensures nf_extend(p, base).run(fs, bytes, k) == Turn::Go(nf_extend(q, base)),
+        nf_clear(q.rest), q.id <= 28, q.id == 27 ==> q.pc == 0,
+        i < k ==> match nf_extend(p, base).run(fs, bytes, i) {
+            Turn::Go(z) => z.id != 27, _ => false,
+        },
+    decreases k,
+{
+    let g = nf_mark(fs);
+    if k > 0 {
+        if let Turn::Go(y) = p.turn(g, bytes) {
+            if p.id == 27 {
+                assert(g[27].code == fs[18].code);
+                assert(y.used == p.used + 5066);
+                nf_growth(g, bytes, y, q, (k - 1) as nat);
+                assert(false);
+            }
+            nf_step(fs, bytes, p, y, base);
+            nf_short(fs, bytes, src, y, q, base, (k - 1) as nat, if i > 0 { (i - 1) as nat } else { 0 });
+        }
+    }
+}
+}
+
+verus! {
+/// The 5066-cell source is loaded exactly at step 298. This splits
+/// execution into two intervals too small to execute the marked body.
+proof fn nf_source(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, src: Seq<u8>) -> (r: (Plain, Plain))
+    requires opening_code(fs, bytes, src), arithmetic_code(fs, bytes),
+        p.id == 28, p.pc == 0, p.depth == 3, p.x == Words::Empty, p.l.len() == 5,
+        p.l[0] == 41, p.l[1] == 1, 42 < p.h.len() <= 589_890,
+    ensures p.run(fs, bytes, 297) == Turn::Go(r.0), r.0.id == 18, r.0.used == p.used + 275,
+        r.0.turn(fs, bytes) == Turn::Go(r.1), r.1.used == p.used + 5341,
+{
+    let n = p.h.len() as int;
+    let a = open_rules(fs, bytes, p, src);
+    assert(entries(a.h, n, 0));
+    let b = arithmetic_rows(fs, bytes, a, n, 0);
+    table_bytes();
+    assert(literals(0) == 0);
+    let z = b.run(fs, bytes, 4);
+    assert(z is Go && z->Go_0.id == 18 && z->Go_0.pc == 0 && z->Go_0.used == p.used + 275) by {
+        reveal_with_fuel(Plain::run, 5);
+        reveal_with_fuel(top, 1);
+    }
+    a.chain(fs, bytes, 286, b, 4);
+    p.chain(fs, bytes, 7, a, 290);
+    let x = z->Go_0;
+    (x, x.turn(fs, bytes)->Go_0)
+}
+
+/// The instruction constraints used by start_native never inspect the body
+/// of function 27. Give it the existing machine_source body for this proof.
+pub(super) proof fn first_native(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, source: Seq<u8>,
+    wrapper: Seq<u8>, header: Seq<u8>)
+    requires machine_code(fs, bytes, source, wrapper, header), nt_helpers(fs),
+        p.id == 28, p.pc == 0, p.depth == 3, p.x == Words::Empty, p.l.len() == 5,
+        p.l[0] == 41, p.l[1] == 1, 42 < p.h.len() <= 589_890, p.h[41].len() == 0,
+    ensures forall |i: nat| i < 373 ==> match (#[trigger] p.run(fs, bytes, i)) {
+        Turn::Go(z) => z.id != 27, _ => false,
+    },
+{
+    let g = nf_mark(fs);
+    assert(machine_code(g, bytes, source, wrapper, header));
+    assert(nt_helpers(g));
+    let base = p.rest;
+    let u = Plain { rest: Frames::Bottom, ..p };
+    assert(nf_extend(u, base) == p);
+    let q = start_native(g, bytes, u, source, wrapper, header);
+    let (a, b) = nf_source(g, bytes, u, source);
+    u.chain(g, bytes, 297, a, 76);
+    assert(b.run(g, bytes, 75) == Turn::Go(q));
+    nf_short(fs, bytes, source, u, a, base, 297, 297);
+    nf_step(fs, bytes, a, b, base);
+    assert forall |i: nat| i < 373 implies match (#[trigger] p.run(fs, bytes, i)) {
+        Turn::Go(z) => z.id != 27, _ => false,
+    } by {
+        if i < 297 {
+            nf_short(fs, bytes, source, u, a, base, 297, i);
+        } else if i > 297 {
+            p.chain(fs, bytes, 297, nf_extend(a, base), (i - 297) as nat);
+            nf_short(fs, bytes, source, b, q, base, 75, (i - 298) as nat);
+        }
+    }
 }
 }
