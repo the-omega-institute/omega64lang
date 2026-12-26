@@ -180,12 +180,12 @@ fn project_methods(
     Ok(out)
 }
 
-// verus-boundary 3844f908b59a8d31466fe7067356e840347c79245d8a469c2d60634040c9eafb 主机核对同一状态的表调用、追加、拼接和截断分派，保留各分支的首错原文。
+// verus-boundary 10157c5e986a525acde8a5c6655fa5b8f2fd1b18b451f0356c820206d4daf385 主机逐字核对运行时分派到切片返回处，保持表调用和每个分支的首错原文。
 fn runtime_methods() -> Result<[String; 10], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
     let (_, body) = numeric.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
-    // End exactly at the unconditional return of the truncation arm (ID 18).
+    // End exactly at the unconditional return of the slice arm (ID 19).
     let body = body.strip_suffix("{proof!{assert(false);}0u64}\n}\n}\n").ok_or(invalid)?;
     // With table == 0 the load is unreachable. Keep the exact call in the
     // generated text and require the proof of unreachability at that call.
@@ -204,7 +204,8 @@ fn runtime_methods() -> Result<[String; 10], String> {
         ("{self.fault=8;return 0;}", "invalid buffer"),
         ("{self.fault=9;return 0;}", "invalid offset"),
         ("{self.fault=11;return 0;}", "byte stream requires a byte destination"),
-    ], (7, 7, 20), &[])?;
+        ("{self.fault=12;return 0;}", "invalid range"),
+    ], (7, 9, 25), &[])?;
     let mut binary = stack.split_off(stack.find("\nfn binary(").ok_or(invalid)? + 1);
     let mut fresh = binary.split_off(binary.find("\nfn fresh(").ok_or(invalid)? + 1);
     let mut handle = fresh.split_off(fresh.find("\nfn handle(").ok_or(invalid)? + 1);

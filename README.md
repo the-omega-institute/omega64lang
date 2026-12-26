@@ -26,7 +26,7 @@ Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
 Before rustc builds each generation, the auditor compares the emitted
-stack, fuel, allocation and handle methods and dispatch through ID 18 with
+stack, fuel, allocation and handle methods and dispatch through ID 19 with
 an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
 Verus checks operation IDs 0 through 11, including operand order, fuel,
 short stacks and division by zero. With two operands, the result matches
@@ -40,8 +40,10 @@ and heap with `buffer_step`. Given the indexed source and a replay path,
 the proof locates each call at the current instruction. For IDs 16 through
 18 it compares dispatch with `buffer_step`, including the first invalid
 handle, self-concatenation at the original length, the paid prefix on
-exhaustion and cumulative charges after truncation. Any finite sequence of
-successful instructions 12 through 18 uses a single initial state, including
+exhaustion and cumulative charges after truncation. For ID 19 a slice keeps the
+new handle and the paid prefix on copy exhaustion. If only the final push
+runs out of fuel, the full copy remains in the heap. Any finite sequence of
+successful instructions 12 through 19 uses a single initial state, including
 an empty prefix. The result also supplies the input to a final failed step.
 Establishing the first input and loading a table remain separate obligations.
 The host locates each range in the
