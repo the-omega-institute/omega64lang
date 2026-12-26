@@ -7606,12 +7606,14 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
             && start_code(fs,bytes,w) && walk_code(fs,bytes,w)
             && placed_code(fs,bytes) && swap_source(source+wrapper)
             ==> third_run(fs,bytes,v[8],r.1,r.3,source+wrapper,r.0,r.2),
+        note_execution(fs,bytes,w,v[8],r.1,r.3,source+wrapper,r.0,r.2),
         surely(fs,bytes,500_000_000,v[8],r.0+r.2,Turn::Go(r.3)),
         exists |p:Plain| poised(fs,500_000_000,v[8],p)
             && #[trigger] p.run(fs,bytes,r.0) == Turn::Go(r.1)
             && p.run(fs,bytes,r.0+r.2) == Turn::Go(r.3),
 {
     hide(third_run);
+    hide(note_execution);
     hide(swap_source);
     hide(placed_code);
     hide(predicate_column);
@@ -7698,11 +7700,7 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
         assert(p.run(fs,bytes,k+m) == Turn::Go(a));
     }
     predicate_after(fs,bytes,w,source+wrapper,table,v[8],p,a,q,k+m+n);
-    if predicate_column(fs,bytes) && semi_code(fs,bytes) && register_code(fs)
-        && start_code(fs,bytes,w) && walk_code(fs,bytes,w)
-        && placed_code(fs,bytes) && swap_source(source+wrapper) {
-        third_link(fs,bytes,w,v[8],p,a,q,source+wrapper,table,k+m,n);
-    }
+    note_after(fs,bytes,w,v[8],p,a,q,source,wrapper,header,table,k+m,n);
     (k+m,a,n,q)
 }
 }
@@ -13325,7 +13323,7 @@ proof fn predicate_declaration(s: Seq<u8>)
 #[verifier::spinoff_prover]
 pub(super) proof fn predicate_words(s: Seq<u8>)
     requires row_alphabet(s), predicate_prefix(s),
-    ensures first_read_prefix(s), equality_prefix(s), next_declaration(s), between_source(s),
+    ensures first_read_prefix(s), equality_prefix(s), next_declaration(s), between_source(s), native_spans(s,0).skip(26) == native_spans(s,76),
 {
     hide(native_spans);
     hide(entry_word);
@@ -13342,6 +13340,7 @@ pub(super) proof fn predicate_words(s: Seq<u8>)
     predicate_next(s,23,66,69);
     predicate_next(s,24,70,74);
     predicate_next(s,25,75,76);
+    assert(native_spans(s,0).skip(26) == native_spans(s,76)) by { reveal(predicate_cursor); }
     assert(ext_equal(s.subrange(48,50),entry_word(s,12)));
     assert(ext_equal(s.subrange(51,53),seq![b'l',b't']));
     assert(ext_equal(s.subrange(54,57),seq![b'n',b'o',b't']));
@@ -14520,5 +14519,324 @@ proof fn third_link(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
     assert(p.run(fs,bytes,steps) == Turn::Go(u));
     z.chain(fs,bytes,n,p,steps);
     carry(fs,bytes,500_000_000,m,z,Turn::Go(u),n+steps);
+}
+}
+
+verus! {
+/// Only the comment marker and the first line break matter. In
+/// particular a name in the middle of a comment is not looked up.
+pub(super) open spec fn note_line(s: Seq<u8>, i: int, lf: int) -> bool {
+    &&& 0 <= i < lf < s.len() && s[i] == b'#' && s[lf] == 10
+    &&& forall |j:int| i <= j < lf ==> #[trigger] s[j] != 10
+}
+
+pub(super) open spec fn note_block(s: Seq<u8>) -> bool {
+    &&& 278 < s.len() && s[76] == 10 && s[205] == 10
+    &&& note_line(s,77,147) && note_line(s,148,204) && note_line(s,206,278)
+}
+
+#[verifier::spinoff_prover]
+proof fn note_skip(s: Seq<u8>, n: int, i: int, lf: int)
+    requires predicate_cursor(s,n,i-1), note_line(s,i,lf), i > 0, s[i-1] == 10,
+    ensures predicate_cursor(s,n,lf),
+{
+    extent(s,i,s.len() as int,Scan::Line);
+    let end = line_limit(s,i);
+    if end < lf { assert(s[end] != 10); }
+    if end > lf { assert(crate::business_input::continues(s[lf],Scan::Line)); }
+    assert(end == lf);
+    reveal_with_fuel(native_spans,2);
+    assert(native_spans(s,i-1) == native_spans(s,i));
+    assert(native_spans(s,i) == native_spans(s,lf));
+}
+
+proof fn note_space(s: Seq<u8>, n: int, i: int)
+    requires predicate_cursor(s,n,i), 0 <= i < s.len(), whitespace(s[i] as u64),
+    ensures predicate_cursor(s,n,i+1),
+{}
+
+#[verifier::spinoff_prover]
+proof fn note_start(s: Seq<u8>)
+    requires row_alphabet(s), predicate_prefix(s), note_block(s),
+    ensures predicate_cursor(s,26,278),
+{
+    hide(native_spans);
+    hide(entry_word);
+    predicate_words(s);
+    assert(predicate_cursor(s,26,76));
+    note_skip(s,26,77,147);
+    note_skip(s,26,148,204);
+    note_space(s,26,204);
+    note_skip(s,26,206,278);
+}
+}
+
+verus! {
+/// The byte test stops just after the semicolon and its delimiter.
+/// It places no constraints on words belonging to the next declaration.
+pub(super) open spec fn note_literal(s: Seq<u8>) -> bool {
+    &&& note_block(s) && s.len() >= 397
+    &&& s.subrange(279,315) == "fn m_swap word shift mask | delta :\n".spec_bytes()
+    &&& s.subrange(315,358) == "  word word shift shr xor mask meet >delta\n".spec_bytes()
+    &&& s.subrange(358,397) == "  word delta xor delta shift shl xor\n;\n".spec_bytes()
+}
+
+#[verifier::spinoff_prover]
+proof fn note_header(s: Seq<u8>)
+    requires row_alphabet(s), note_literal(s), predicate_cursor(s,26,278),
+    ensures predicate_cursor(s,34,314), s[314] == 10,
+        entry_word(s,26) == seq![b'f',b'n'],
+        entry_word(s,27) == seq![b'm',b'_',b's',b'w',b'a',b'p'],
+        entry_word(s,28) == swap_slot(0), entry_word(s,29) == swap_slot(1),
+        entry_word(s,30) == swap_slot(2), entry_word(s,31) == seq![b'|'],
+        entry_word(s,32) == swap_slot(3), entry_word(s,33) == seq![b':'],
+{
+    hide(native_spans);
+    hide(predicate_cursor);
+    hide(entry_word);
+    let text = "fn m_swap word shift mask | delta :\n";
+    reveal_strlit("fn m_swap word shift mask | delta :\n");
+    assert(vstd::string::is_ascii(text));
+    vstd::string::is_ascii_spec_bytes(text);
+    assert forall |j:int| 279 <= j < 315 implies #[trigger] s[j] == text@[j-279] as u8 by {
+        assert(text.spec_bytes()[j-279] == s.subrange(279,315)[j-279]);
+    }
+    predicate_next(s,26,279,281);
+    predicate_next(s,27,282,288);
+    predicate_next(s,28,289,293);
+    predicate_next(s,29,294,299);
+    predicate_next(s,30,300,304);
+    predicate_next(s,31,305,306);
+    predicate_next(s,32,307,312);
+    predicate_next(s,33,313,314);
+    assert(ext_equal(s.subrange(279,281),seq![b'f',b'n']));
+    assert(ext_equal(s.subrange(282,288),seq![b'm',b'_',b's',b'w',b'a',b'p']));
+    assert(ext_equal(s.subrange(289,293),swap_slot(0)));
+    assert(ext_equal(s.subrange(294,299),swap_slot(1)));
+    assert(ext_equal(s.subrange(300,304),swap_slot(2)));
+    assert(ext_equal(s.subrange(305,306),seq![b'|']));
+    assert(ext_equal(s.subrange(307,312),swap_slot(3)));
+    assert(ext_equal(s.subrange(313,314),seq![b':']));
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn note_first_line(s: Seq<u8>)
+    requires row_alphabet(s), note_literal(s), predicate_cursor(s,34,314), s[314] == 10,
+    ensures predicate_cursor(s,42,357), s[357] == 10,
+        entry_word(s,34) == swap_slot(0), entry_word(s,35) == swap_slot(0),
+        entry_word(s,36) == swap_slot(1), entry_word(s,37) == seq![b's',b'h',b'r'],
+        entry_word(s,38) == seq![b'x',b'o',b'r'], entry_word(s,39) == swap_slot(2),
+        entry_word(s,40) == seq![b'm',b'e',b'e',b't'],
+        entry_word(s,41) == seq![b'>',b'd',b'e',b'l',b't',b'a'],
+        native_spans(s,0)[34] == (317int,321int), native_spans(s,0)[35] == (322int,326int),
+{
+    hide(native_spans);
+    hide(predicate_cursor);
+    hide(entry_word);
+    let text = "  word word shift shr xor mask meet >delta\n";
+    reveal_strlit("  word word shift shr xor mask meet >delta\n");
+    assert(vstd::string::is_ascii(text));
+    vstd::string::is_ascii_spec_bytes(text);
+    assert forall |j:int| 315 <= j < 358 implies #[trigger] s[j] == text@[j-315] as u8 by {
+        assert(text.spec_bytes()[j-315] == s.subrange(315,358)[j-315]);
+    }
+    note_space(s,34,314);
+    note_space(s,34,315);
+    predicate_next(s,34,317,321);
+    predicate_next(s,35,322,326);
+    predicate_next(s,36,327,332);
+    predicate_next(s,37,333,336);
+    predicate_next(s,38,337,340);
+    predicate_next(s,39,341,345);
+    predicate_next(s,40,346,350);
+    predicate_next(s,41,351,357);
+    assert(ext_equal(s.subrange(317,321),swap_slot(0)));
+    assert(ext_equal(s.subrange(322,326),swap_slot(0)));
+    assert(ext_equal(s.subrange(327,332),swap_slot(1)));
+    assert(ext_equal(s.subrange(333,336),seq![b's',b'h',b'r']));
+    assert(ext_equal(s.subrange(337,340),seq![b'x',b'o',b'r']));
+    assert(ext_equal(s.subrange(341,345),swap_slot(2)));
+    assert(ext_equal(s.subrange(346,350),seq![b'm',b'e',b'e',b't']));
+    assert(ext_equal(s.subrange(351,357),seq![b'>',b'd',b'e',b'l',b't',b'a']));
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn note_second_line(s: Seq<u8>)
+    requires row_alphabet(s), note_literal(s), predicate_cursor(s,42,357), s[357] == 10,
+    ensures predicate_cursor(s,50,396), s[396] == 10,
+        entry_word(s,42) == swap_slot(0), entry_word(s,43) == swap_slot(3),
+        entry_word(s,44) == seq![b'x',b'o',b'r'], entry_word(s,45) == swap_slot(3),
+        entry_word(s,46) == swap_slot(1), entry_word(s,47) == seq![b's',b'h',b'l'],
+        entry_word(s,48) == seq![b'x',b'o',b'r'], entry_word(s,49) == seq![b';'],
+{
+    hide(native_spans);
+    hide(predicate_cursor);
+    hide(entry_word);
+    let text = "  word delta xor delta shift shl xor\n;\n";
+    reveal_strlit("  word delta xor delta shift shl xor\n;\n");
+    assert(vstd::string::is_ascii(text));
+    vstd::string::is_ascii_spec_bytes(text);
+    assert forall |j:int| 358 <= j < 397 implies #[trigger] s[j] == text@[j-358] as u8 by {
+        assert(text.spec_bytes()[j-358] == s.subrange(358,397)[j-358]);
+    }
+    note_space(s,42,357);
+    note_space(s,42,358);
+    predicate_next(s,42,360,364);
+    predicate_next(s,43,365,370);
+    predicate_next(s,44,371,374);
+    predicate_next(s,45,375,380);
+    predicate_next(s,46,381,386);
+    predicate_next(s,47,387,390);
+    predicate_next(s,48,391,394);
+    predicate_next(s,49,395,396);
+    assert(ext_equal(s.subrange(360,364),swap_slot(0)));
+    assert(ext_equal(s.subrange(365,370),swap_slot(3)));
+    assert(ext_equal(s.subrange(371,374),seq![b'x',b'o',b'r']));
+    assert(ext_equal(s.subrange(375,380),swap_slot(3)));
+    assert(ext_equal(s.subrange(381,386),swap_slot(1)));
+    assert(ext_equal(s.subrange(387,390),seq![b's',b'h',b'l']));
+    assert(ext_equal(s.subrange(391,394),seq![b'x',b'o',b'r']));
+    assert(ext_equal(s.subrange(395,396),seq![b';']));
+}
+
+#[verifier::spinoff_prover]
+proof fn note_words(s: Seq<u8>)
+    requires row_alphabet(s), predicate_prefix(s), note_literal(s),
+    ensures swap_source(s), predicate_cursor(s,50,396),
+        native_spans(s,0)[34] == (317int,321int), native_spans(s,0)[35] == (322int,326int),
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_prefix);
+    note_start(s);
+    note_header(s);
+    note_first_line(s);
+    note_second_line(s);
+}
+}
+
+verus! {
+/// Inspect the source of the machine itself, before the generated
+/// row wrapper. No token table or intermediate success is supplied.
+pub(super) open spec fn third_column(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    &&& predicate_column(fs,bytes)
+    &&& match fs[18].code@[0].kind {
+        Kind::Text { start,end } => note_literal(bytes.subrange(start as int,end as int)),
+        _ => false,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn note_copy(a: Seq<u8>, b: Seq<u8>, i: int, lf: int)
+    requires note_line(a,i,lf),
+    ensures note_line(a+b,i,lf),
+{}
+
+#[verifier::spinoff_prover]
+proof fn note_from_text(fs: Seq<Function>, bytes: Seq<u8>, source: Seq<u8>,
+    wrapper: Seq<u8>, header: Seq<u8>)
+    requires machine_code(fs,bytes,source,wrapper,header), row_alphabet(source+wrapper),
+        third_column(fs,bytes),
+    ensures predicate_column(fs,bytes), swap_source(source+wrapper),
+        native_spans(source+wrapper,0).skip(50) == native_spans(source+wrapper,396),
+        native_spans(source+wrapper,0)[34] == (317int,321int),
+        native_spans(source+wrapper,0)[35] == (322int,326int),
+{
+    hide(native_spans);
+    hide(row_alphabet);
+    hide(swap_source);
+    hide(arithmetic_code);
+    hide(native_tail_code);
+    assert(note_literal(source) && predicate_prefix(source)) by {
+        match fs[18].code@[0].kind {
+            Kind::Text { start,end } => {
+                assert(source == bytes.subrange(start as int,end as int));
+            },
+            _ => {},
+        }
+    }
+    let s = source+wrapper;
+    note_copy(source,wrapper,77,147);
+    note_copy(source,wrapper,148,204);
+    note_copy(source,wrapper,206,278);
+    assert(ext_equal(s.take(77),source.take(77)));
+    assert(ext_equal(s.subrange(279,315),source.subrange(279,315)));
+    assert(ext_equal(s.subrange(315,358),source.subrange(315,358)));
+    assert(ext_equal(s.subrange(358,397),source.subrange(358,397)));
+    note_words(s);
+}
+}
+
+verus! {
+/// Package the two sufficient conditions without changing the
+/// preconditions of the earlier equality theorem.
+#[verifier::spinoff_prover]
+proof fn note_after(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
+    z: Plain, a: Plain, p: Plain, source: Seq<u8>, wrapper: Seq<u8>, header: Seq<u8>,
+    table: Seq<u8>, k: nat, j: nat)
+    requires machine_code(fs,bytes,source,wrapper,header), row_alphabet(source+wrapper),
+        poised(fs,500_000_000,m,z), z.run(fs,bytes,k) == Turn::Go(a),
+        z.run(fs,bytes,k+j) == Turn::Go(p), comparison(a,p,source+wrapper,table),
+        table.len() == GENESIS_BYTES, carried_layout(p), cross_input(p,source+wrapper,8),
+        cross_ok(p), first_pending(p,source+wrapper),
+        semi_code(fs,bytes) && register_code(fs) ==> cross_code(fs,bytes),
+        predicate_column(fs,bytes) ==> between_source(source+wrapper),
+        predicate_column(fs,bytes) && semi_code(fs,bytes) && register_code(fs)
+            && start_code(fs,bytes,w) && walk_code(fs,bytes,w)
+            ==> predicate_run(fs,bytes,m,p,source+wrapper,k+j),
+    ensures note_execution(fs,bytes,w,m,a,p,source+wrapper,k,j),
+        predicate_column(fs,bytes) && semi_code(fs,bytes) && register_code(fs)
+            && start_code(fs,bytes,w) && walk_code(fs,bytes,w)
+            && placed_code(fs,bytes) && swap_source(source+wrapper)
+            ==> third_run(fs,bytes,m,a,p,source+wrapper,k,j),
+{
+    hide(machine_code);
+    hide(row_alphabet);
+    hide(Plain::run);
+    hide(poised);
+    hide(comparison);
+    hide(cross_code);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(first_pending);
+    hide(carried_layout);
+    hide(native_spans);
+    hide(semi_code);
+    hide(register_code);
+    hide(start_code);
+    hide(walk_code);
+    hide(placed_code);
+    hide(between_source);
+    hide(predicate_column);
+    hide(predicate_run);
+    hide(swap_source);
+    hide(third_column);
+    hide(third_run);
+    if third_column(fs,bytes) {
+        note_from_text(fs,bytes,source,wrapper,header);
+    }
+    if predicate_column(fs,bytes) && semi_code(fs,bytes) && register_code(fs)
+        && start_code(fs,bytes,w) && walk_code(fs,bytes,w)
+        && placed_code(fs,bytes) && swap_source(source+wrapper) {
+        third_link(fs,bytes,w,m,z,a,p,source+wrapper,table,k,j);
+    }
+}
+}
+
+verus! {
+pub(super) open spec fn note_execution(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    m: Machine, a: Plain, p: Plain, s: Seq<u8>, k: nat, j: nat) -> bool {
+    third_column(fs,bytes) ==> {
+        &&& swap_source(s) && native_spans(s,0).skip(50) == native_spans(s,396)
+        &&& native_spans(s,0)[34] == (317int,321int)
+        &&& native_spans(s,0)[35] == (322int,326int)
+        &&& semi_code(fs,bytes) && register_code(fs) && start_code(fs,bytes,w)
+            && walk_code(fs,bytes,w) && placed_code(fs,bytes)
+            ==> third_run(fs,bytes,m,a,p,s,k,j)
+    }
 }
 }
