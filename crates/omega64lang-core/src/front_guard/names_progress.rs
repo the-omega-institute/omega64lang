@@ -14817,11 +14817,16 @@ proof fn note_after(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
     hide(swap_source);
     hide(third_column);
     hide(fourth_spans);
+    hide(fifth_spans);
+    hide(fifth_source);
     hide(third_run);
     hide(fourth_run);
     hide(fourth_source);
     if fourth_column(fs,bytes) {
         slice_machine(fs,bytes,source,wrapper,header);
+        if fifth_column(fs,bytes) {
+            column_machine(fs,bytes,source,wrapper,header);
+        }
     }
     if third_column(fs,bytes) {
         note_from_text(fs,bytes,source,wrapper,header);
@@ -14839,6 +14844,7 @@ pub(super) open spec fn note_execution(fs: Seq<Function>, bytes: Seq<u8>, w: Par
     m: Machine, a: Plain, p: Plain, s: Seq<u8>, k: nat, j: nat) -> bool {
     third_column(fs,bytes) ==> {
         &&& fourth_column(fs,bytes) ==> (fourth_source(s) && fourth_spans(s))
+        &&& fifth_column(fs,bytes) ==> (fifth_source(s) && fifth_spans(s))
         &&& swap_source(s) && native_spans(s,0).skip(50) == native_spans(s,396)
         &&& native_spans(s,0)[34] == (317int,321int)
         &&& native_spans(s,0)[35] == (322int,326int)
@@ -17141,5 +17147,298 @@ proof fn fifth_link(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
     assert(within(500_000_000,t));
     z.chain(fs,bytes,prefix,u,len);
     carry(fs,bytes,500_000_000,m,z,Turn::Go(t),prefix+len);
+}
+}
+
+verus! {
+/// The fifth declaration starts at the newline left after the preceding
+/// declaration. Nothing after the semicolon and its LF is constrained here.
+pub(super) open spec fn fifth_literal(s: Seq<u8>) -> bool {
+    &&& s.len() >= 642
+    &&& s.subrange(509,536) == "\nfn m_count word | count :\n".spec_bytes()
+    &&& s.subrange(536,569) == "  loop\n    word not if break end\n".spec_bytes()
+    &&& s.subrange(569,602) == "    word word 1 minus meet >word\n".spec_bytes()
+    &&& s.subrange(602,626) == "    count 1 plus >count\n".spec_bytes()
+    &&& s.subrange(626,642) == "  end\n  count\n;\n".spec_bytes()
+}
+
+pub(super) open spec fn fifth_spans(s: Seq<u8>) -> bool {
+    let a = native_spans(s,0);
+    &&& a.len() >= 91 && a.skip(91) == native_spans(s,642)
+    &&& a[66] == (510int,512int)
+    &&& a[67] == (513int,520int)
+    &&& a[68] == (521int,525int)
+    &&& a[69] == (526int,527int)
+    &&& a[70] == (528int,533int)
+    &&& a[71] == (534int,535int)
+    &&& a[72] == (538int,542int)
+    &&& a[73] == (547int,551int)
+    &&& a[74] == (552int,555int)
+    &&& a[75] == (556int,558int)
+    &&& a[76] == (559int,564int)
+    &&& a[77] == (565int,568int)
+    &&& a[78] == (573int,577int)
+    &&& a[79] == (578int,582int)
+    &&& a[80] == (583int,584int)
+    &&& a[81] == (585int,590int)
+    &&& a[82] == (591int,595int)
+    &&& a[83] == (596int,601int)
+    &&& a[84] == (606int,611int)
+    &&& a[85] == (612int,613int)
+    &&& a[86] == (614int,618int)
+    &&& a[87] == (619int,625int)
+    &&& a[88] == (628int,631int)
+    &&& a[89] == (634int,639int)
+    &&& a[90] == (640int,641int)
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn column_header(s: Seq<u8>)
+    requires row_alphabet(s), fifth_literal(s), predicate_cursor(s,66,509),
+    ensures predicate_cursor(s,72,535), s[535] == 10,
+        native_spans(s,0)[66] == (510int,512int),
+        entry_word(s,66) == seq![b'f',b'n'],
+        native_spans(s,0)[67] == (513int,520int),
+        entry_word(s,67) == seq![b'm',b'_',b'c',b'o',b'u',b'n',b't'],
+        native_spans(s,0)[68] == (521int,525int),
+        entry_word(s,68) == swap_slot(0),
+        native_spans(s,0)[69] == (526int,527int),
+        entry_word(s,69) == seq![b'|'],
+        native_spans(s,0)[70] == (528int,533int),
+        entry_word(s,70) == count_name(),
+        native_spans(s,0)[71] == (534int,535int),
+        entry_word(s,71) == seq![b':'],
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_cursor);
+    reveal_strlit("\nfn m_count word | count :\n");
+    slice_ascii(s,509,536,"\nfn m_count word | count :\n");
+    predicate_next(s,66,510,512);
+    predicate_next(s,67,513,520);
+    predicate_next(s,68,521,525);
+    predicate_next(s,69,526,527);
+    predicate_next(s,70,528,533);
+    predicate_next(s,71,534,535);
+    assert(ext_equal(s.subrange(510,512),seq![b'f',b'n']));
+    assert(ext_equal(s.subrange(513,520),seq![b'm',b'_',b'c',b'o',b'u',b'n',b't']));
+    assert(ext_equal(s.subrange(521,525),swap_slot(0)));
+    assert(ext_equal(s.subrange(526,527),seq![b'|']));
+    assert(ext_equal(s.subrange(528,533),count_name()));
+    assert(ext_equal(s.subrange(534,535),seq![b':']));
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn column_control(s: Seq<u8>)
+    requires row_alphabet(s), fifth_literal(s), predicate_cursor(s,72,535), s[535] == 10,
+    ensures predicate_cursor(s,78,568), s[568] == 10,
+        native_spans(s,0)[72] == (538int,542int),
+        entry_word(s,72) == syntax_words()[1],
+        native_spans(s,0)[73] == (547int,551int),
+        entry_word(s,73) == swap_slot(0),
+        native_spans(s,0)[74] == (552int,555int),
+        entry_word(s,74) == seq![b'n',b'o',b't'],
+        native_spans(s,0)[75] == (556int,558int),
+        entry_word(s,75) == syntax_words()[0],
+        native_spans(s,0)[76] == (559int,564int),
+        entry_word(s,76) == syntax_words()[5],
+        native_spans(s,0)[77] == (565int,568int),
+        entry_word(s,77) == syntax_words()[3],
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_cursor);
+    reveal_strlit("  loop\n    word not if break end\n");
+    slice_ascii(s,536,569,"  loop\n    word not if break end\n");
+    note_space(s,72,535);
+    note_space(s,72,536);
+    predicate_next(s,72,538,542);
+    note_space(s,73,542);
+    note_space(s,73,543);
+    note_space(s,73,544);
+    note_space(s,73,545);
+    predicate_next(s,73,547,551);
+    predicate_next(s,74,552,555);
+    predicate_next(s,75,556,558);
+    predicate_next(s,76,559,564);
+    predicate_next(s,77,565,568);
+    assert(ext_equal(s.subrange(538,542),syntax_words()[1]));
+    assert(ext_equal(s.subrange(547,551),swap_slot(0)));
+    assert(ext_equal(s.subrange(552,555),seq![b'n',b'o',b't']));
+    assert(ext_equal(s.subrange(556,558),syntax_words()[0]));
+    assert(ext_equal(s.subrange(559,564),syntax_words()[5]));
+    assert(ext_equal(s.subrange(565,568),syntax_words()[3]));
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn column_update(s: Seq<u8>)
+    requires row_alphabet(s), fifth_literal(s), predicate_cursor(s,78,568), s[568] == 10,
+    ensures predicate_cursor(s,84,601), s[601] == 10,
+        native_spans(s,0)[78] == (573int,577int),
+        entry_word(s,78) == swap_slot(0),
+        native_spans(s,0)[79] == (578int,582int),
+        entry_word(s,79) == swap_slot(0),
+        native_spans(s,0)[80] == (583int,584int),
+        entry_word(s,80) == seq![b'1'],
+        native_spans(s,0)[81] == (585int,590int),
+        entry_word(s,81) == seq![b'm',b'i',b'n',b'u',b's'],
+        native_spans(s,0)[82] == (591int,595int),
+        entry_word(s,82) == seq![b'm',b'e',b'e',b't'],
+        native_spans(s,0)[83] == (596int,601int),
+        entry_word(s,83) == seq![b'>']+swap_slot(0),
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_cursor);
+    reveal_strlit("    word word 1 minus meet >word\n");
+    slice_ascii(s,569,602,"    word word 1 minus meet >word\n");
+    note_space(s,78,568);
+    note_space(s,78,569);
+    note_space(s,78,570);
+    note_space(s,78,571);
+    predicate_next(s,78,573,577);
+    predicate_next(s,79,578,582);
+    predicate_next(s,80,583,584);
+    predicate_next(s,81,585,590);
+    predicate_next(s,82,591,595);
+    predicate_next(s,83,596,601);
+    assert(ext_equal(s.subrange(573,577),swap_slot(0)));
+    assert(ext_equal(s.subrange(578,582),swap_slot(0)));
+    assert(ext_equal(s.subrange(583,584),seq![b'1']));
+    assert(ext_equal(s.subrange(585,590),seq![b'm',b'i',b'n',b'u',b's']));
+    assert(ext_equal(s.subrange(591,595),seq![b'm',b'e',b'e',b't']));
+    assert(ext_equal(s.subrange(596,601),seq![b'>']+swap_slot(0)));
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn column_counter(s: Seq<u8>)
+    requires row_alphabet(s), fifth_literal(s), predicate_cursor(s,84,601), s[601] == 10,
+    ensures predicate_cursor(s,88,625), s[625] == 10,
+        native_spans(s,0)[84] == (606int,611int),
+        entry_word(s,84) == count_name(),
+        native_spans(s,0)[85] == (612int,613int),
+        entry_word(s,85) == seq![b'1'],
+        native_spans(s,0)[86] == (614int,618int),
+        entry_word(s,86) == seq![b'p',b'l',b'u',b's'],
+        native_spans(s,0)[87] == (619int,625int),
+        entry_word(s,87) == seq![b'>']+count_name(),
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_cursor);
+    reveal_strlit("    count 1 plus >count\n");
+    slice_ascii(s,602,626,"    count 1 plus >count\n");
+    note_space(s,84,601);
+    note_space(s,84,602);
+    note_space(s,84,603);
+    note_space(s,84,604);
+    predicate_next(s,84,606,611);
+    predicate_next(s,85,612,613);
+    predicate_next(s,86,614,618);
+    predicate_next(s,87,619,625);
+    assert(ext_equal(s.subrange(606,611),count_name()));
+    assert(ext_equal(s.subrange(612,613),seq![b'1']));
+    assert(ext_equal(s.subrange(614,618),seq![b'p',b'l',b'u',b's']));
+    assert(ext_equal(s.subrange(619,625),seq![b'>']+count_name()));
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn column_end(s: Seq<u8>)
+    requires row_alphabet(s), fifth_literal(s), predicate_cursor(s,88,625), s[625] == 10,
+    ensures predicate_cursor(s,91,642),
+        native_spans(s,0)[88] == (628int,631int),
+        entry_word(s,88) == syntax_words()[3],
+        native_spans(s,0)[89] == (634int,639int),
+        entry_word(s,89) == count_name(),
+        native_spans(s,0)[90] == (640int,641int),
+        entry_word(s,90) == seq![b';'],
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_cursor);
+    reveal_strlit("  end\n  count\n;\n");
+    slice_ascii(s,626,642,"  end\n  count\n;\n");
+    note_space(s,88,625);
+    note_space(s,88,626);
+    predicate_next(s,88,628,631);
+    note_space(s,89,631);
+    note_space(s,89,632);
+    predicate_next(s,89,634,639);
+    predicate_next(s,90,640,641);
+    note_space(s,91,641);
+    assert(ext_equal(s.subrange(628,631),syntax_words()[3]));
+    assert(ext_equal(s.subrange(634,639),count_name()));
+    assert(ext_equal(s.subrange(640,641),seq![b';']));
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn column_words(s: Seq<u8>)
+    requires row_alphabet(s), fourth_source(s), fourth_spans(s), fifth_literal(s),
+    ensures fifth_source(s), fifth_spans(s),
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(fifth_literal);
+    assert(predicate_cursor(s,66,509));
+    column_header(s);
+    column_control(s);
+    column_update(s);
+    column_counter(s);
+    column_end(s);
+}
+
+/// The earlier theorem accepts a spelling-based source premise and
+/// remains usable for other separators. This path reads the Text bytes.
+pub(super) open spec fn fifth_column(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    &&& fourth_column(fs,bytes)
+    &&& match fs[18].code@[0].kind {
+        Kind::Text { start,end } => fifth_literal(bytes.subrange(start as int,end as int)),
+        _ => false,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn column_machine(fs: Seq<Function>, bytes: Seq<u8>, source: Seq<u8>,
+    wrapper: Seq<u8>, header: Seq<u8>)
+    requires machine_code(fs,bytes,source,wrapper,header), row_alphabet(source+wrapper),
+        fifth_column(fs,bytes), fourth_source(source+wrapper), fourth_spans(source+wrapper),
+    ensures fifth_source(source+wrapper), fifth_spans(source+wrapper),
+{
+    hide(native_spans);
+    hide(row_alphabet);
+    hide(fourth_column);
+    hide(fourth_source);
+    hide(fourth_spans);
+    hide(fifth_source);
+    hide(fifth_spans);
+    hide(arithmetic_code);
+    hide(native_tail_code);
+    let s = source+wrapper;
+    assert(fifth_literal(source)) by {
+        match fs[18].code@[0].kind {
+            Kind::Text { start,end } => {
+                assert(source == bytes.subrange(start as int,end as int));
+            },
+            _ => {},
+        }
+    }
+    assert(ext_equal(s.subrange(509,536),source.subrange(509,536)));
+    assert(ext_equal(s.subrange(536,569),source.subrange(536,569)));
+    assert(ext_equal(s.subrange(569,602),source.subrange(569,602)));
+    assert(ext_equal(s.subrange(602,626),source.subrange(602,626)));
+    assert(ext_equal(s.subrange(626,642),source.subrange(626,642)));
+    column_words(s);
 }
 }
