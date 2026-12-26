@@ -389,7 +389,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         include_str!("../self.o64"),
         include_str!("../compile.o64"),
     );
-    let [stack, method, arm] = super::numeric_methods().unwrap();
+    let [stack, cells, method, arm] = super::runtime_methods().unwrap();
     let changed = method.replacen("a^b", "a|b", 1);
     let save = "`program.nodes` nodes save";
     for (body, replacement, expected) in [
@@ -398,7 +398,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
         (&changed, save, Some("program.rs H::binary: line ")),
     ] {
-        let prefix = format!("impl H{{\n{stack}fn charge(&mut self,){{}}\n{body}{arm}0}}\n}}\n");
+        let prefix = format!("impl H{{\n{stack}fn charge(&mut self,){{}}\n{cells}fn append(&mut self,){{}}\n{body}{arm}0}}\n}}\n");
         let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
         let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
         let input = text.as_bytes();
@@ -2291,12 +2291,16 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
 }
 
 #[test]
-fn binary_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
-    let [stack, method, arm] = super::numeric_methods().unwrap();
-    let prefix = format!("header\nimpl H{{\n{stack}fn charge(&mut self,){{}}\n{method}{arm}0}}\n}}\n");
-    super::check_binary(prefix.as_bytes()).unwrap();
+fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
+    let [stack, cells, method, arm] = super::runtime_methods().unwrap();
+    let prefix = format!("header\nimpl H{{\n{stack}fn charge(&mut self,){{}}\n{cells}fn append(&mut self,){{}}\n{method}{arm}0}}\n}}\n");
+    super::check_runtime(prefix.as_bytes()).unwrap();
     for (from, to, subject) in [
         ("a^b", "a|b", "binary"),
+        ("let s0=255u64;", "let s0=256u64;", "buffers"),
+        ("let s1=3u64;", "let s1=2u64;", "buffers"),
+        ("self.heap[a as usize]==self.heap[b", "self.heap[a as usize]!=self.heap[b", "buffers"),
+        ("105,110,118,97,108,105,100", "105,110,118,97,108,105,101", "buffers"),
         ("100,105,118", "100,105,119", "binary"),
         ("b<64", "b<63", "binary"),
         ("s0}\nfn op", "fn op", "binary"),
@@ -2311,32 +2315,36 @@ fn binary_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
         let changed = prefix.replacen(from, to, 1);
         let first = prefix.bytes().zip(changed.bytes()).position(|(a,b)| a != b).unwrap();
         let line = prefix[..first].bytes().filter(|&b| b == b'\n').count() + 1;
-        let err = super::check_binary(changed.as_bytes()).unwrap_err();
+        let err = super::check_runtime(changed.as_bytes()).unwrap_err();
         assert!(err.starts_with(&format!("program.rs H::{subject}: line {line}, byte {first}:")), "{err}");
     }
-    let short = format!("impl H{{\n{stack}fn charge(&mut self,){{}}\n{method}{}", arm.trim_end());
-    assert!(super::check_binary(short.as_bytes()).unwrap_err().ends_with("got EOF"));
-    super::check_binary(prefix.as_bytes()).unwrap();
+    let short = format!("impl H{{\n{stack}fn charge(&mut self,){{}}\n{cells}fn append(&mut self,){{}}\n{method}{}", arm.trim_end());
+    assert!(super::check_runtime(short.as_bytes()).unwrap_err().ends_with("got EOF"));
+    super::check_runtime(prefix.as_bytes()).unwrap();
 }
 
 #[test]
-fn binary_method_requires_ordered_unique_boundaries_before_user_functions() {
-    let [stack, method, arm] = super::numeric_methods().unwrap();
+fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
+    let [stack, cells, method, arm] = super::runtime_methods().unwrap();
     let owner = "impl H{\n";
     let next = "fn charge(&mut self,){}\n";
-    let start = format!("{owner}{stack}{next}");
+    let append = "fn append(&mut self,){}\n";
+    let start = format!("{owner}{stack}{next}{cells}{append}");
     for prefix in [
         format!("{stack}{next}{method}{arm}"), format!("{start}{arm}"), format!("{start}{method}"),
         format!("{owner}{start}{method}{arm}"), format!("{start}{method}{arm}{method}"),
         format!("{start}{method}{arm}{arm}"), format!("{start}{arm}{method}"),
         format!("{method}{start}{arm}"), format!("{owner}{stack}{method}{arm}"),
         format!("{start}{next}{method}{arm}"), format!("{owner}{method}{arm}"),
-        format!("{owner}// gap\n{stack}{next}{method}{arm}"),
-        format!("{owner}{stack}{stack}{next}{method}{arm}"),
+        format!("{owner}// gap\n{stack}{next}{cells}{append}{method}{arm}"),
+        format!("{owner}{stack}{stack}{next}{cells}{append}{method}{arm}"),
+        format!("{owner}{stack}{next}{append}{method}{arm}"),
+        format!("{owner}{stack}{next}{cells}{method}{arm}"),
+        format!("{owner}{stack}{next}{cells}{cells}{append}{method}{arm}"),
     ] {
         let file = format!("{prefix}// o64 user functions\n{start}{method}{arm}");
         let rust = file.as_bytes();
-        let err = super::check_binary(&rust[..super::user_offset(rust).unwrap()]).unwrap_err();
+        let err = super::check_runtime(&rust[..super::user_offset(rust).unwrap()]).unwrap_err();
         assert!(err.starts_with("program.rs: byte "), "{err}");
     }
 }

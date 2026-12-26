@@ -35,6 +35,12 @@ generated format, projects fault returns into diagnostics and process exit,
 and strips proof text. Other operations, segment checks, rustc and OS
 effects are outside this method proof.
 
+The same audit checks [eight buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
+against logical cells, including range and equality checks. In mode 3,
+handles 4 and 5 store words. In other modes they store bytes, so a write
+above 255 must stop. The read and write contracts require valid handles
+and indices. Loading the buffers is a separate obligation.
+
 The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output
 byte including the runtime. The verified closure checks scalar and mixed
