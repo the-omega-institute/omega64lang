@@ -371,7 +371,31 @@ fn run_business(source: &Path, goal: &Path, rust: &Path, trusted: &Path) -> Resu
     Ok(())
 }
 
-// verus-boundary 145fc3079746064525e6add892befe42a7d4521bfb1594791f29cf45135e4eb4 从 OS 取得路径参数，分派编译器源码检查、自举重放和闭合业务审计。
+// The price and graph checks accept equivalent rewrites of the parser. The
+// proofs that parse returns on every text and accepts every legal text do
+// not: they start from exactly these instructions.
+// verus-boundary 0003693a867c4ca1b5e4e55d84d4117c9ea1a0916a2d85fda7c9e54bc2acc8bd 从编译器源码解析函数名，把整个解析器的函数编号交给已证明的指令核对，不同时返回错误。
+fn check_proved_parser(input: &[u8]) -> Result<(), String> {
+    use omega64lang_core::front_guard::{check_parser, Parser};
+    let program = source::parse(input)?;
+    let names = program.iter()
+        .map(|function| source::function_name(input, function))
+        .collect::<Result<Vec<_>, _>>()?;
+    let id = |name: &str| names.iter().position(|&n| n == name)
+        .ok_or_else(|| format!("compiler source: missing function {name}"));
+    let parser = Parser {
+        neg: id("not")?, between: id("between")?, digit: id("digit")?, number: id("number")?,
+        table: id("operation_index")?, lookup: id("operation_id")?, width: id("width")?,
+        accepts: id("accepts")?, fits: id("compatible")?, message: id("on_line")?, layout: id("layout")?,
+        row: id("parse_row")?, line: id("line_end")?, fields: id("fields_of")?, parse: id("parse")?,
+    };
+    if !check_parser(&program, input, &parser) {
+        return Err("compiler source: parser instructions differ from the proved parser".into());
+    }
+    Ok(())
+}
+
+// verus-boundary b9457647816b52a1a72b8419490d0b163a8960fffd1bc6e1837cd55c2fb16f3e 从 OS 取得路径参数，分派编译器源码与解析器指令检查、自举重放和闭合业务审计。
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().collect();
     match args.as_slice() {
@@ -382,7 +406,9 @@ fn run() -> Result<(), String> {
             Path::new(trusted),
         ),
         [_, mode, input] if mode == "--compiler-source" => {
-            check_compiler_entry(&read(Path::new(input), source::SOURCE_LIMIT)?)
+            let input = read(Path::new(input), source::SOURCE_LIMIT)?;
+            check_compiler_entry(&input)?;
+            check_proved_parser(&input)
         }
         [_, input, expected_dir] if input != "--business" => {
             run_self(Path::new(input), Path::new(expected_dir))

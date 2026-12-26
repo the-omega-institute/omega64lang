@@ -24,6 +24,25 @@ fn compiler_source_requires_entry_and_unique_column_call() {
 }
 
 #[test]
+fn compiler_source_requires_the_proved_parser() {
+    use super::{check_compiler_entry, check_proved_parser, meter::COMPILER};
+    check_proved_parser(COMPILER.as_bytes()).unwrap();
+    // The other checks accept each of these compilers.
+    for (from, to) in [
+        ("op x y z valid not if", "op x y 0 valid not if"),
+        ("op x y z valid not if", "op x z y valid not if"),
+        ("`row limit`", "`row_limit`"),
+        ("`empty program`", "`empty_program`"),
+    ] {
+        assert_eq!(COMPILER.matches(from).count(), 1, "{from}");
+        let changed = COMPILER.replacen(from, to, 1);
+        check_compiler_entry(changed.as_bytes()).unwrap();
+        assert_eq!(check_proved_parser(changed.as_bytes()).unwrap_err(),
+            "compiler source: parser instructions differ from the proved parser", "{to}");
+    }
+}
+
+#[test]
 fn same_depth_branch_must_match_the_structured_block() {
     let bytes = b"fn main | : 0 if 7 drop end 0 ;";
     let mut program = source::parse(bytes).unwrap();
