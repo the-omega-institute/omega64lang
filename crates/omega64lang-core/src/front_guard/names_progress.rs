@@ -14471,6 +14471,7 @@ proof fn third_link(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
         between_source(s), swap_source(s), predicate_run(fs,bytes,m,p,s,k+j),
     ensures third_run(fs,bytes,m,a,p,s,k,j),
         fourth_source(s) ==> fourth_run(fs,bytes,m,a,p,s,k,j),
+        fifth_source(s) && nest_code(fs,bytes) ==> fifth_run(fs,bytes,m,a,p,s,k,j),
 {
     hide(Plain::run);
     hide(poised);
@@ -14847,6 +14848,9 @@ pub(super) open spec fn note_execution(fs: Seq<Function>, bytes: Seq<u8>, w: Par
         &&& semi_code(fs,bytes) && register_code(fs) && start_code(fs,bytes,w)
             && walk_code(fs,bytes,w) && placed_code(fs,bytes) && fourth_source(s)
             ==> fourth_run(fs,bytes,m,a,p,s,k,j)
+        &&& semi_code(fs,bytes) && register_code(fs) && start_code(fs,bytes,w)
+            && walk_code(fs,bytes,w) && placed_code(fs,bytes) && nest_code(fs,bytes) && fifth_source(s)
+            ==> fifth_run(fs,bytes,m,a,p,s,k,j)
     }
 }
 }
@@ -15733,6 +15737,7 @@ proof fn fourth_chain(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
         z.run(fs,bytes,k+j+20278) == Turn::Go(u), u.h.len() <= p.h.len()+149,
         u.used <= p.used+2794, u.paid == p.paid+33876,
     ensures fourth_run(fs,bytes,m,a,p,s,k,j),
+        fifth_source(s) && nest_code(fs,bytes) ==> fifth_run(fs,bytes,m,a,p,s,k,j),
 {
     hide(Plain::run);
     hide(poised);
@@ -15762,6 +15767,10 @@ proof fn fourth_chain(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
     assert(within(500_000_000,t));
     z.chain(fs,bytes,k+j+20278,u,len);
     carry(fs,bytes,500_000_000,m,z,Turn::Go(t),k+j+20278+len);
+    if fifth_source(s) && nest_code(fs,bytes) {
+        assert(more);
+        fifth_link(fs,bytes,w,m,z,a,p,s,table,k,j,u,b,g,t,n);
+    }
 }
 }
 
@@ -15780,6 +15789,7 @@ proof fn fourth_link(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
         u.h[p.l[12]+1] == seq![1u64,3,3], u.h.len() <= p.h.len()+149,
         u.used <= p.used+2794, u.paid == p.paid+33876,
     ensures fourth_run(fs,bytes,m,a,p,s,k,j),
+        fifth_source(s) && nest_code(fs,bytes) ==> fifth_run(fs,bytes,m,a,p,s,k,j),
 {
     hide(Plain::run);
     hide(poised);
@@ -16737,5 +16747,399 @@ pub(super) proof fn count_body(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
     assert(read_text(0,1).len() == 11) by { reveal(cells); }
     assert(ext_equal(r.h[41],p.h[41]+count_body_text(s)));
     r
+}
+}
+
+verus! {
+/// Words sufficient to continue from the fourth semicolon. The argument
+/// is before the pipe and the fresh local after it, with arity one.
+pub(super) open spec fn fifth_source(s: Seq<u8>) -> bool {
+    &&& fourth_source(s) && count_source(s)
+    &&& entry_word(s,66) == seq![b'f',b'n']
+    &&& entry_word(s,67) == seq![b'm',b'_',b'c',b'o',b'u',b'n',b't']
+    &&& entry_word(s,69) == seq![b'|'] && entry_word(s,71) == seq![b':']
+}
+
+#[verifier::spinoff_prover]
+proof fn fifth_name(s: Seq<u8>)
+    requires fifth_source(s),
+    ensures cross_identifier(cells(entry_word(s,67))), signature_name(cells(entry_word(s,67))),
+{
+    hide(fourth_source);
+    hide(count_source);
+    let w = entry_word(s,67);
+    assert forall |j:int| 0 <= j < w.len() implies
+        97 <= (#[trigger] w[j]) <= 122 || w[j] == 95 by {
+        assert(j == 0 || j == 1 || j == 2 || j == 3 || j == 4 || j == 5 || j == 6);
+    }
+    assert forall |k:int| 0 <= k < 15 implies cells(w) != cells(#[trigger] rule_name(k)) by {
+        if k < 12 { rule_width(k); }
+        let t = rule_name(k);
+        assert(t.len() != 7 || t[0] != b'm');
+        super::number_progress::cells_same(w,t);
+    }
+    assert forall |k:int| 0 <= k < syntax_words().len()
+        implies cells(w) != cells(#[trigger] syntax_words()[k]) by {
+        let t = syntax_words()[k];
+        assert(t.len() < 7);
+        super::number_progress::cells_same(w,t);
+    }
+}
+
+/// Compare all three registered names and the pending fourth name.
+/// Length alone does not distinguish between and m_count.
+#[verifier::spinoff_prover]
+proof fn fifth_header(e: Plain, s: Seq<u8>)
+    requires cross_input(e,s,65), fifth_source(s), e.l[8] == e.l[5]+52, fourth_prior(e),
+    ensures cross_source(e,s,66,2,1),
+{
+    hide(native_spans);
+    hide(cross_identifier);
+    hide(signature_name);
+    hide(entries);
+    hide(named_at);
+    fifth_name(s);
+    swap_identifier(0);
+    count_identity();
+    let t = e.l[5] as int;
+    let old = e.h[e.l[12] as int];
+    assert(lex_pair(e.h,t,s,2,t+2,native_spans(s,0)[1]));
+    assert(lex_pair(e.h,t,s,20,t+11,native_spans(s,0)[10]));
+    assert(lex_pair(e.h,t,s,54,t+28,native_spans(s,0)[27]));
+    assert(lex_pair(e.h,t,s,102,t+52,native_spans(s,0)[51]));
+    let w = cells(entry_word(s,67));
+    assert(w.len() == 7 && w[0] == 109 && e.h[t+11][0] == 98);
+    assert(e.h[t+2].len() == 3 && e.h[t+28].len() == 6 && e.h[t+52].len() == 11);
+    assert forall |k:int| 0 <= k < old.len() implies e.h[#[trigger] old[k] as int] != w by {
+        assert(k == 0 || k == 1 || k == 2);
+    }
+    assert forall |j:int| 0 <= j < 2 implies cross_identifier(#[trigger] cross_var(s,66,j,1))
+        && (forall |u:int| 0 <= u < j ==> #[trigger] cross_var(s,66,u,1) != cross_var(s,66,j,1)) by {
+        assert(j == 0 || j == 1);
+        assert(cross_var(s,66,0,1).len() == 4 && cross_var(s,66,1,1).len() == 5);
+    }
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn fifth_cost(u: Plain, v: Plain, s: Seq<u8>)
+    requires entry_source(u,s,66,2,1), fifth_source(s), u.h[u.l[12] as int].len() == 4,
+        entry_allocated(u,v,66,native_spans(s,0)[66].0 as u64),
+    ensures ({
+        let name = (u.l[5]+68) as u64;
+        let vars = entry_names(u.l[5],66,2,1);
+        &&& entry_distance(u,name) == 1119 && entry_moves(v,vars,1) == 1978
+        &&& v.paid == u.paid+1909 && signature_fee(cells(entry_word(s,67))) == 43
+        &&& parameter_ticks(v,vars,2) == 3023
+        &&& u.h[name as int] == cells(entry_word(s,67))
+        &&& !signature_is_row(cells(entry_word(s,67)))
+    }),
+{
+    hide(valid_identifier);
+    hide(absent);
+    hide(native_spans);
+    let t = u.l[5] as int;
+    let vars = entry_names(u.l[5],66,2,1);
+    assert(lex_pair(u.h,t,s,134,t+68,native_spans(s,0)[67]));
+    assert(lex_pair(u.h,t,s,136,t+69,native_spans(s,0)[68]));
+    assert(lex_pair(u.h,t,s,140,t+71,native_spans(s,0)[70]));
+    assert(v.h[t+71].len() == 5);
+    assert(v.h[t+68].len() == 7 && v.h[t+69].len() == 4);
+    assert(cells(signature_row()).len() == 5 && vars[0] == t+69 && vars[1] == t+71);
+    reveal_with_fuel(parameter_bytes,3);
+    reveal_with_fuel(parameter_pairs,3);
+}
+
+#[verifier::spinoff_prover]
+proof fn fifth_units(u: Plain, v: Plain, s: Seq<u8>)
+    requires fifth_source(s), entry_allocated(u,v,66,native_spans(s,0)[66].0 as u64),
+    ensures v.used <= u.used+45, signature_used(cells(entry_word(s,67))) == 29,
+        signature_text(cells(entry_word(s,67))).len() == 11,
+        numbered_output(1,1).len() == 36,
+{
+    hide(entry_word);
+    hide(native_spans);
+    predicate_diag(native_spans(s,0)[66].0 as u64);
+    assert(cells(entry_word(s,67)).len() == 7);
+    assert(cells(signature_row()).len() == 5);
+    reveal_with_fuel(numbered_text,2);
+    reveal_with_fuel(local_values_text,2);
+}
+}
+
+verus! {
+/// The prior table already contains the registration at word 51.
+pub(super) open spec fn fifth_prior(u: Plain) -> bool {
+    let t = u.l[5] as int;
+    &&& u.h[u.l[12] as int] == seq![(t+2) as u64,(t+11) as u64,(t+28) as u64,(t+52) as u64]
+    &&& u.h[u.l[13] as int] == seq![1u64,3,3,1]
+}
+
+pub(super) open spec fn fifth_frame(u: Plain, d: Plain, s: Seq<u8>) -> bool {
+    &&& walk_frame(d,s) && count_slots(d) && d.l[6] == 144 && d.l[18] == 0
+    &&& d.h[u.l[12] as int] == u.h[u.l[12] as int] && d.h[u.l[13] as int] == u.h[u.l[13] as int]
+    &&& d.l[8] == u.l[5]+68 && d.l[9] == 1 && d.rest == u.rest
+    &&& d.h[d.l[27] as int].len() == 0 && cross_slots(u,d) && native_kept(u,d)
+    &&& d.h[41] == u.h[41]+signature_text(cells(entry_word(s,67)))+numbered_output(1,1)
+    &&& d.h[41].len() == u.h[41].len()+47 && d.h.len() == u.h.len()+20
+    &&& d.paid == u.paid+5254 && d.used <= u.used+151
+}
+
+#[verifier::spinoff_prover]
+proof fn fifth_declare(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, u: Plain, s: Seq<u8>) -> (d: Plain)
+    requires entry_code(fs,bytes,w), entry_source(u,s,66,2,1), cross_tables(u,s),
+        fifth_source(s), fifth_prior(u), u.h.len()+24 <= u64::MAX,
+    ensures u.run(fs,bytes,3097) == Turn::Go(d), fifth_frame(u,d,s),
+{
+    hide(Plain::run);
+    hide(entry_code);
+    hide(entry_source);
+    hide(entry_allocated);
+    hide(entry_moves);
+    hide(entry_distance);
+    hide(parameter_ticks);
+    hide(signature_fee);
+    hide(signature_used);
+    hide(signature_is_row);
+    hide(signature_text);
+    hide(numbered_output);
+    hide(entries);
+    hide(named_at);
+    hide(lex_pair);
+    hide(cells);
+    hide(fifth_source);
+    hide(entry_word);
+    let (v,d) = entry_body(fs,bytes,w,u,s,66,2,1);
+    fifth_cost(u,v,s);
+    fifth_units(u,v,s);
+    assert(d.h.len() == u.h.len()+20);
+    start_frame_at(u,d,s,66,2,1);
+    let f = u.l[12] as int;
+    assert(d.h[f] == u.h[f] && d.h[f+1] == u.h[f+1]);
+    assert(cross_saved(u,d));
+    cross_retain(u,d,s);
+    assert(d.l[14] < d.l[10]);
+    assert(walk_frame(d,s));
+    d
+}
+}
+
+verus! {
+/// Use the fourth function's real pre-registration table. The order
+/// and arities in the fifth table follow from appending to this one.
+#[verifier::spinoff_prover]
+proof fn fifth_begin(e: Plain, c: Plain, u: Plain, s: Seq<u8>)
+    requires fifth_source(s), cross_input(e,s,65), fourth_prior(e),
+        e.l[8] == e.l[5]+52, e.l[9] == 1, cross_written(e,c,s,65),
+        u == (Plain { pc:17, paid:e.paid+383, ..c }), u.h.len()+84 <= u64::MAX,
+    ensures fifth_prior(u), cross_tables(u,s), entry_source(u,s,66,2,1),
+{
+    hide(cross_tables);
+    hide(entry_source);
+    hide(entry_word);
+    hide(fifth_source);
+    hide(cross_source);
+    hide(read_diag);
+    fifth_header(e,s);
+    cross_entry(e,c,u,s,65,2,1);
+    let f = e.l[12] as int;
+    let t = e.l[5] as int;
+    assert(e.l[13] == f+1) by { reveal(cross_tables); }
+    assert(ext_equal(u.h[f],seq![(t+2) as u64,(t+11) as u64,(t+28) as u64,(t+52) as u64]));
+    assert(ext_equal(u.h[f+1],seq![1u64,3,3,1]));
+}
+
+pub(super) open spec fn fifth_pending(u: Plain, b: Plain, s: Seq<u8>) -> bool {
+    let f = u.l[12] as int;
+    &&& cross_input(b,s,90) && cross_ok(b) && cross_slots(u,b) && b.rest == u.rest
+    &&& b.l[8] == u.l[5]+68 && b.l[9] == 1 && b.h[f] == u.h[f] && b.h[f+1] == u.h[f+1]
+    &&& b.h[41].len() == u.h[41].len()+304 && b.h.len() == u.h.len()+75
+    &&& b.paid <= u.paid+15699 && b.used <= u.used+1331
+}
+
+#[verifier::spinoff_prover]
+proof fn fifth_body(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, u: Plain, s: Seq<u8>)
+    -> (out: (Plain,Plain,nat))
+    requires entry_code(fs,bytes,w), mixed_code(fs,bytes,w), nest_code(fs,bytes),
+        entry_source(u,s,66,2,1), cross_tables(u,s), fifth_source(s), fifth_prior(u),
+        u.h.len()+84 <= u64::MAX,
+    ensures u.run(fs,bytes,3097) == Turn::Go(out.0), fifth_frame(u,out.0,s),
+        out.0.run(fs,bytes,out.2) == Turn::Go(out.1), walk_saved(out.0,out.1),
+        out.1.h[41] == out.0.h[41]+count_body_text(s),
+        u.run(fs,bytes,3097+out.2) == Turn::Go(out.1), fifth_pending(u,out.1,s),
+{
+    hide(Plain::run);
+    hide(entry_code);
+    hide(mixed_code);
+    hide(nest_code);
+    hide(count_body_text);
+    hide(entry_source);
+    hide(cross_input);
+    hide(cross_tables);
+    hide(cross_ok);
+    hide(walk_frame);
+    hide(fourth_source);
+    hide(count_source);
+    hide(count_slots);
+    hide(native_kept);
+    hide(signature_text);
+    hide(numbered_output);
+    let d = fifth_declare(fs,bytes,w,u,s);
+    assert(ext_equal(d.h[d.l[27] as int],seq![]));
+    let b = count_body(fs,bytes,w,d,s);
+    let n = choose |n:nat| #[trigger] d.run(fs,bytes,n) == Turn::Go(b);
+    u.chain(fs,bytes,3097,d,n);
+    let f = u.l[12] as int;
+    assert(u.l[13] == f+1) by { reveal(cross_tables); }
+    assert(b.h[f] == d.h[f] && d.h[f] == u.h[f]);
+    assert(b.h[f+1] == d.h[f+1] && d.h[f+1] == u.h[f+1]);
+    (d,b,n)
+}
+}
+
+verus! {
+/// The end cursor is 182 in either case in the parser. The return
+/// branch exposes the caller's own locals instead of the parser's.
+pub(super) open spec fn fifth_published(fs: Seq<Function>, bytes: Seq<u8>, u: Plain, s: Seq<u8>,
+    b: Plain, g: Plain, t: Plain, n: nat) -> bool {
+    let f = u.l[12] as int;
+    let more = 91 < native_spans(s,0).len();
+    &&& cross_written(b,g,s,90) && g.l[6] == 182
+    &&& u.run(fs,bytes,3319+n) == Turn::Go(g)
+    &&& u.run(fs,bytes,n+if more {3325nat} else {3328nat}) == Turn::Go(t)
+    &&& t.h[f] == u.h[f].push((u.l[5]+68) as u64) && t.h[f+1] == u.h[f+1].push(1)
+    &&& t.h[41] == b.h[41]+seq![115u64,48,125,10] && t.h[41].len() == u.h[41].len()+308
+    &&& t.h.len() == u.h.len()+77 && t.used <= u.used+1383
+    &&& t.paid <= u.paid+if more {16082int} else {16083int}
+    &&& if more {
+        t == (Plain {pc:17,paid:b.paid+383,..g})
+    } else {
+        match u.rest {
+            Frames::Above { l,rest,.. } => t == (Plain {id:28,pc:42,depth:3,paid:b.paid+384,
+                x:Words::Put(0,Box::new(Words::Empty)),l,rest:*rest,..g}),
+            Frames::Bottom => false,
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn fifth_publish(fs: Seq<Function>, bytes: Seq<u8>, u: Plain, s: Seq<u8>,
+    b: Plain, n: nat) -> (out: (Plain,Plain))
+    requires cross_code(fs,bytes), fifth_pending(u,b,s), u.run(fs,bytes,3097+n) == Turn::Go(b),
+        90 < native_spans(s,0).len(), match u.rest {
+            Frames::Above { id, pc, x, .. } => id == 28 && pc == 41 && x == Words::Empty,
+            Frames::Bottom => false,
+        },
+    ensures fifth_published(fs,bytes,u,s,b,out.0,out.1,n),
+{
+    hide(cross_code);
+    hide(Plain::run);
+    hide(cross_tables);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(native_spans);
+    hide(read_diag);
+    let (l,v) = match u.rest {
+        Frames::Above { l, rest, .. } => (l,*rest),
+        Frames::Bottom => { assert(false); (seq![],Frames::Bottom) },
+    };
+    let (g,t) = cross_boundary(fs,bytes,b,s,90,l,v);
+    predicate_diag(native_spans(s,0)[90].0 as u64);
+    u.chain(fs,bytes,3097+n,b,222);
+    if 91 < native_spans(s,0).len() {
+        u.chain(fs,bytes,3097+n,b,228);
+    } else {
+        u.chain(fs,bytes,3097+n,b,231);
+    }
+    (g,t)
+}
+}
+
+verus! {
+/// Both registrations belong to the same run. The two finite body
+/// lengths are witnesses, not constants taken from a trace.
+pub(super) open spec fn fifth_run(fs: Seq<Function>, bytes: Seq<u8>, m: Machine,
+    a: Plain, p: Plain, s: Seq<u8>, k: nat, j: nat) -> bool {
+    let fourth = k+j+20278;
+    let more = 91 < native_spans(s,0).len();
+    exists |z:Plain,v:Plain,e:Plain,c:Plain,u:Plain,d:Plain,b:Plain,g:Plain,t:Plain,r:nat,n:nat|
+        #![trigger z.run(fs,bytes,k), fourth_published(fs,bytes,v,s,e,c,u,r),
+            fifth_frame(u,d,s), fifth_published(fs,bytes,u,s,b,g,t,n)]
+        {
+            let prefix = fourth+r+2621;
+            let len = n + if more {3325nat} else {3328nat};
+            &&& poised(fs,500_000_000,m,z) && z.run(fs,bytes,k) == Turn::Go(a)
+            &&& z.run(fs,bytes,k+j) == Turn::Go(p)
+            &&& z.run(fs,bytes,fourth) == Turn::Go(v) && fourth_prior(v)
+            &&& z.run(fs,bytes,fourth+r+2393) == Turn::Go(e) && fourth_pending(v,e,s)
+            &&& fourth_published(fs,bytes,v,s,e,c,u,r)
+            &&& z.run(fs,bytes,prefix) == Turn::Go(u) && fifth_prior(u) && u.rest == p.rest
+            &&& u.run(fs,bytes,3097) == Turn::Go(d) && fifth_frame(u,d,s)
+            &&& d.run(fs,bytes,n) == Turn::Go(b) && fifth_pending(u,b,s)
+            &&& walk_saved(d,b) && b.h[41] == d.h[41]+count_body_text(s)
+            &&& fifth_published(fs,bytes,u,s,b,g,t,n) && g.rest == p.rest
+            &&& t.h.len() <= p.h.len()+274 && t.used <= p.used+5058
+            &&& t.paid <= p.paid+if more {73004int} else {73005int}
+            &&& within(500_000_000,t) && z.run(fs,bytes,prefix+len) == Turn::Go(t)
+            &&& surely(fs,bytes,500_000_000,m,prefix+len,Turn::Go(t))
+        }
+}
+
+#[verifier::spinoff_prover]
+proof fn fifth_link(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
+    z: Plain, a: Plain, p: Plain, s: Seq<u8>, table: Seq<u8>, k: nat, j: nat,
+    v: Plain, e: Plain, c: Plain, u: Plain, r: nat)
+    requires poised(fs,500_000_000,m,z), z.run(fs,bytes,k) == Turn::Go(a),
+        z.run(fs,bytes,k+j) == Turn::Go(p), comparison(a,p,s,table), table.len() == GENESIS_BYTES,
+        carried_layout(p), fifth_source(s), cross_code(fs,bytes), entry_code(fs,bytes,w),
+        mixed_code(fs,bytes,w), nest_code(fs,bytes),
+        z.run(fs,bytes,k+j+20278) == Turn::Go(v), fourth_prior(v), v.rest == p.rest,
+        v.run(fs,bytes,2393+r) == Turn::Go(e), fourth_pending(v,e,s),
+        fourth_published(fs,bytes,v,s,e,c,u,r), z.run(fs,bytes,k+j+20278+r+2621) == Turn::Go(u),
+        u.h.len() <= p.h.len()+197, u.used <= p.used+3675, u.paid <= p.paid+56922,
+    ensures fifth_run(fs,bytes,m,a,p,s,k,j),
+{
+    hide(Plain::run);
+    hide(poised);
+    hide(surely);
+    hide(cross_code);
+    hide(entry_code);
+    hide(mixed_code);
+    hide(nest_code);
+    hide(entry_source);
+    hide(cross_input);
+    hide(cross_tables);
+    hide(cross_ok);
+    hide(fifth_frame);
+    hide(fifth_prior);
+    hide(count_body_text);
+    hide(walk_saved);
+    hide(fourth_source);
+    hide(native_spans);
+    hide(entry_word);
+    hide(native_kept);
+    hide(body_tables);
+    hide(read_diag);
+    assert(90 < native_spans(s,0).len());
+    // The original name is stored as u64. The token table occupies the
+    // slots before the function table, so the handle cannot wrap.
+    assert(e.l[5]+52 < e.l[12] && e.l[13] == e.l[12]+1) by {
+        reveal(cross_input);
+        reveal(cross_tables);
+    }
+    assert(e.l[8] == e.l[5]+52);
+    assert(fourth_prior(e));
+    assert(u.rest == p.rest);
+    z.chain(fs,bytes,k+j+20278,v,2393+r);
+    fifth_begin(e,c,u,s);
+    let (d,b,n) = fifth_body(fs,bytes,w,u,s);
+    let (g,t) = fifth_publish(fs,bytes,u,s,b,n);
+    let len = n + if 91 < native_spans(s,0).len() {3325nat} else {3328nat};
+    let prefix = k+j+20278+r+2621;
+    crate::business_bounds::genesis_table_fits();
+    assert(within(500_000_000,t));
+    z.chain(fs,bytes,prefix,u,len);
+    carry(fs,bytes,500_000_000,m,z,Turn::Go(t),prefix+len);
 }
 }
