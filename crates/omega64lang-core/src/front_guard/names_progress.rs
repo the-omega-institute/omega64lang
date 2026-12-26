@@ -7573,6 +7573,8 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
         comparison(r.1,r.3,source+wrapper,table),
         first_pending(r.3,source+wrapper),
         carried_layout(r.3),
+        cross_input(r.3,source+wrapper,8), cross_ok(r.3),
+        semi_code(fs,bytes) && register_code(fs) ==> cross_code(fs,bytes),
         within(500_000_000,r.3), r.3.h[1] == cells(s), r.3.h[2] == cells(table),
         r.3.h[4].len() == 0, r.3.h[5].len() == 0, named_at(r.3.h,7,names()),
         bound_rows(s,r.3.h[42],nodes,obs,views),
@@ -7587,6 +7589,9 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
     hide(semi_code);
     hide(register_code);
     hide(published_first);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(cross_code);
     hide(loaded);
     hide(equality_prefix);
     hide(cells);
@@ -7647,6 +7652,7 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
         parent,pc,nodes,obs,views,source,wrapper,header);
     equality_sites(fs,bytes,w,main,id,ordered,render);
     let q = compare_after_zero(fs,bytes,w,a,source+wrapper,table);
+    cross_initial(fs,bytes,a,q,source+wrapper,table);
     let p = choose |p:Plain| poised(fs,500_000_000,v[8],p)
         && #[trigger] p.run(fs,bytes,k) == Turn::Go(f)
         && p.run(fs,bytes,k+m) == Turn::Go(a);
@@ -11942,6 +11948,7 @@ pub(super) proof fn start_iteration(fs: Seq<Function>, bytes: Seq<u8>, w: Parser
         &&& entry_allocated(p,b,i,native_spans(s,0)[i].0 as u64)
         &&& p.run(fs,bytes,entry_distance(p,name)+entry_moves(b,vars,a)) == Turn::Go(q)
         &&& q.pc == 142 && q.l[18] == 0 && q.l[6] == 2*z && q.l[27] == r.l[27]
+        &&& q.l.len() == 30 && q.h[q.l[10] as int] == vars
         &&& q.h[41] == p.h[41]+signature_text(word)+numbered_output(a as u64,k)
         &&& q.paid == b.paid+147+parameter_ticks(b,vars,n as int)+signature_fee(word)+46+30*a+56*k
         &&& q.used == b.used+3*n+3+signature_used(word)+7+10*a+15*k+numbered_output(a as u64,k).len()
@@ -11979,5 +11986,414 @@ pub(super) proof fn start_iteration(fs: Seq<Function>, bytes: Seq<u8>, w: Parser
     entry_preserve(p.h,r.h,p.l[12]);
     entry_preserve(p.h,r.h,p.l[14]);
     (b,q,r)
+}
+}
+
+verus! {
+/// Layout of the read-only word areas and the two growing columns. A lookup
+/// on two empty lists does not establish that two writes will be independent.
+pub(super) open spec fn cross_tables(p: Plain, s: Seq<u8>) -> bool {
+    let n = p.l[3] as int;
+    let t = p.l[5] as int;
+    let f = p.l[12] as int;
+    let y = p.l[14] as int;
+    &&& p.l.len() == 30 && p.l[1] == 41 && p.l[2] == 0
+    &&& 42 < n && p.l[4] == n+1 && t == n+35 && entries(p.h,n,15)
+    &&& body_words(p.h,t,s) && f == t+1+native_spans(s,0).len()
+    &&& p.l[13] == f+1 && y == f+2 && named_at(p.h,p.l[14],syntax_words())
+    &&& forall |j:int| 0 <= j < syntax_words().len() ==>
+        (#[trigger] p.h[y][j]) != 41 && p.h[y][j] != f && p.h[y][j] != f+1
+    &&& function_tables(p)
+    &&& forall |j:int| 0 <= j < p.h[f].len() ==>
+        t < (#[trigger] p.h[f][j]) < f && p.h[f+1][j] <= 64
+}
+
+pub(super) open spec fn cross_slots(p: Plain, q: Plain) -> bool {
+    &&& q.l.len() == 30 && q.l[1] == p.l[1] && q.l[2] == p.l[2]
+    &&& q.l[3] == p.l[3] && q.l[4] == p.l[4] && q.l[5] == p.l[5]
+    &&& q.l[12] == p.l[12] && q.l[13] == p.l[13] && q.l[14] == p.l[14]
+}
+
+pub(super) open spec fn cross_input(p: Plain, s: Seq<u8>, z: int) -> bool {
+    &&& cross_tables(p,s) && p.id == 27 && p.pc == 142 && p.depth == 4 && p.x == Words::Empty
+    &&& entry_first(p,p.l[5],s,z) && entry_word(s,z) == seq![b';']
+    &&& p.l[5] < p.l[8] < p.l[12] && p.l[9] <= 64
+    &&& p.h[p.l[12] as int].len() < u64::MAX && p.h.len()+2 <= u64::MAX
+    &&& held(p.h,p.l[27]) && p.l[27] != 41 && p.h[p.l[27] as int].len() <= u64::MAX
+}
+
+pub(super) open spec fn cross_saved(p: Plain, q: Plain) -> bool {
+    let f = p.l[12] as int;
+    &&& cross_slots(p,q) && p.h.len() <= q.h.len()
+    &&& forall |j:int| 0 <= j < p.h.len() && j != 41 && j != f && j != f+1 ==>
+        #[trigger] q.h[j] == p.h[j]
+}
+
+#[verifier::spinoff_prover]
+proof fn cross_retain(p: Plain, q: Plain, s: Seq<u8>)
+    requires cross_tables(p,s), cross_saved(p,q),
+        q.h[p.l[12] as int].len() == q.h[p.l[13] as int].len() <= u64::MAX,
+        forall |j:int| 0 <= j < q.h[p.l[12] as int].len() ==>
+            p.l[5] < (#[trigger] q.h[p.l[12] as int][j]) < p.l[12] && q.h[p.l[13] as int][j] <= 64,
+    ensures cross_tables(q,s),
+{
+    hide(cells);
+    let n = p.l[3] as int;
+    let t = p.l[5] as int;
+    let f = p.l[12] as int;
+    let y = p.l[14] as int;
+    assert(q.h[n] == p.h[n] && q.h[n+1] == p.h[n+1]);
+    assert forall |j:int| 0 <= j < 15 implies #[trigger] entry_at(q.h,n,j) by {
+        assert(entry_at(p.h,n,j));
+        let k = name_handle(n,j);
+        assert(n+1 < k && k+1 < t);
+        assert(q.h[k] == p.h[k] && q.h[k+1] == p.h[k+1]);
+    }
+    assert forall |j:int| t <= j < f implies #[trigger] q.h[j] == p.h[j] by {}
+    body_keep_words(p.h,q.h,t,s);
+    assert(q.h[y] == p.h[y]);
+    assert forall |j:int| 0 <= j < syntax_words().len() implies
+        held(q.h,#[trigger] q.h[y][j]) && q.h[q.h[y][j] as int] == cells(syntax_words()[j]) by {
+        assert(q.h[y][j] == p.h[y][j]);
+        assert(q.h[p.h[y][j] as int] == p.h[p.h[y][j] as int]);
+    }
+    assert forall |j:int| 0 <= j < q.h[f].len() implies held(q.h,#[trigger] q.h[f][j]) by {}
+}
+
+#[verifier::spinoff_prover]
+proof fn cross_lookup(p: Plain, s: Seq<u8>)
+    requires cross_tables(p,s),
+    ensures entry_separate(p.h,p.l[3]), indexed_slots(p.h,p.l[3]),
+        entry_separate(p.h,p.l[12]), entry_separate(p.h,p.l[14]), indexed_slots(p.h,p.l[14]),
+        p.h[p.l[14] as int].len() == 8,
+{
+    let n = p.l[3] as int;
+    assert forall |j:int| 0 <= j < 15 implies
+        held(p.h,#[trigger] p.h[n][j]) && p.h[n][j] != 41 by {
+        assert(entry_at(p.h,n,j));
+    }
+    assert(syntax_words().len() == 8);
+}
+}
+
+verus! {
+pub(super) open spec fn cross_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    &&& body_scan_code(fs) && read_head_code(fs,bytes) && first_key_code(fs)
+    &&& semi_code(fs,bytes) && nt_helpers(fs) && register_code(fs)
+}
+
+pub(super) open spec fn cross_ok(p: Plain) -> bool {
+    p.l[18] == 1 && p.h[p.l[27] as int].len() == 0
+}
+
+pub(super) open spec fn cross_written(p: Plain, q: Plain, s: Seq<u8>, z: int) -> bool {
+    let f = p.l[12] as int;
+    &&& cross_saved(p,q) && cross_tables(q,s)
+    &&& q.id == 27 && q.pc == 9 && q.depth == 4 && q.rest == p.rest && q.x == Words::Empty
+    &&& q.l[6] == 2*(z+1) && q.l[8] == p.l[8] && q.l[9] == p.l[9]
+    &&& q.h[f] == p.h[f].push(p.l[8]) && q.h[f+1] == p.h[f+1].push(p.l[9])
+    &&& q.h[41] == p.h[41]+seq![115u64,48,125,10] && q.h.len() == p.h.len()+2
+    &&& q.paid == p.paid+372 && q.used == p.used+read_diag(native_spans(s,0)[z].0 as u64).len()+9
+}
+
+/// The diagnostic is allocated even on failure. No entry is appended on
+/// either error. The height check has priority over the nesting check.
+#[verifier::spinoff_prover]
+pub(super) proof fn cross_register(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, z: int)
+    -> (q: Plain)
+    requires cross_input(p,s,z), cross_code(fs,bytes),
+    ensures (if cross_ok(p) {
+        p.run(fs,bytes,222) == Turn::Go(q) && cross_written(p,q,s,z)
+    } else {
+        let d = read_diag(native_spans(s,0)[z].0 as u64);
+        let height = p.l[18] != 1;
+        &&& p.run(fs,bytes,if height {190nat} else {199nat}) == Turn::Fail(p.h.len() as u64,q)
+        &&& q.pc == (if height {231int} else {243int}) && q.h == p.h.push(d)
+        &&& q.paid == p.paid+(if height {329nat} else {343nat}) && q.used == p.used+d.len()
+        &&& q.rest == p.rest && q.l[6] == 2*(z+1)
+    }),
+{
+    hide(Plain::run);
+    hide(body_scan_code);
+    hide(read_head_code);
+    hide(first_key_code);
+    hide(semi_code);
+    hide(register_code);
+    hide(nt_helpers);
+    hide(named_at);
+    hide(entries);
+    let t = p.l[5] as int;
+    let f = p.l[12] as int;
+    let pos = native_spans(s,0)[z].0 as u64;
+    assert(ext_equal(cells(entry_word(s,z)),seq![59u64]));
+    let b = semi_item(fs,bytes,p,pos,(t+1+z) as u64);
+    if !cross_ok(p) { return b; }
+    assert(b.l[12] == f && b.l[13] == f+1 && b.l[8] == p.l[8] && b.l[9] == p.l[9]);
+    assert(b.h[f] == p.h[f] && b.h[f+1] == p.h[f+1]);
+    let q = register_tables(fs,bytes,b);
+    p.chain(fs,bytes,215,b,7);
+    assert(q.h[41] == b.h[41]);
+    assert forall |j:int| 0 <= j < p.h.len() && j != 41 && j != f && j != f+1
+        implies #[trigger] q.h[j] == p.h[j] by {
+        assert(q.h[j] == b.h[j] && b.h[j] == p.h[j]);
+    }
+    assert(cross_saved(p,q));
+    assert forall |j:int| 0 <= j < q.h[f].len() implies
+        t < (#[trigger] q.h[f][j]) < f && q.h[f+1][j] <= 64 by {
+        if j < p.h[f].len() {
+            assert(q.h[f][j] == p.h[f][j] && q.h[f+1][j] == p.h[f+1][j]);
+        }
+    }
+    cross_retain(p,q,s);
+    q
+}
+
+/// Return the registration witness and the actual next state. At end of
+/// input the second witness restores exactly the pending caller, including
+/// its locals and the remaining stack. No synthetic sentinel word is read.
+#[verifier::spinoff_prover]
+pub(super) proof fn cross_boundary(fs: Seq<Function>, bytes: Seq<u8>, p: Plain,
+    s: Seq<u8>, z: int, locals: Seq<u64>, rest: Frames) -> (r: (Plain, Plain))
+    requires cross_input(p,s,z), cross_code(fs,bytes), cross_ok(p),
+        z+1 == native_spans(s,0).len() ==> p.rest == (Frames::Above {
+            id:28, pc:41, x:Words::Empty, l:locals, rest:Box::new(rest) }),
+    ensures ({
+        let q = r.0;
+        let b = r.1;
+        &&& p.run(fs,bytes,222) == Turn::Go(q) && cross_written(p,q,s,z)
+        &&& (if z+1 < native_spans(s,0).len() {
+            &&& p.run(fs,bytes,228) == Turn::Go(b)
+            &&& b == (Plain { pc:17, paid:p.paid+383, ..q })
+        } else {
+            &&& p.run(fs,bytes,231) == Turn::Go(b)
+            &&& b == (Plain { id:28, pc:42, depth:3, paid:p.paid+384,
+                x:Words::Put(0,Box::new(Words::Empty)), l:locals, rest, ..q })
+        })
+    }),
+{
+    hide(Plain::run);
+    hide(register_code);
+    hide(read_head_code);
+    let q = cross_register(fs,bytes,p,s,z);
+    let b = register_next(fs,bytes,q);
+    if z+1 < native_spans(s,0).len() {
+        p.chain(fs,bytes,222,q,6);
+        (q,b)
+    } else {
+        p.chain(fs,bytes,222,q,7);
+        let c = register_return(fs,bytes,b,locals,rest);
+        p.chain(fs,bytes,229,b,2);
+        (q,c)
+    }
+}
+}
+
+verus! {
+/// Static conditions on the original spelling. The new name must also
+/// differ from the pending name, which is not yet in the lookup table.
+pub(super) open spec fn cross_identifier(w: Seq<u64>) -> bool {
+    &&& 0 < w.len() <= u64::MAX && 97 <= w[0] <= 122 && valid_chars(w)
+    &&& forall |k:int| 0 <= k < 15 ==> w != cells(#[trigger] rule_name(k))
+    &&& forall |k:int| 0 <= k < syntax_words().len() ==> w != cells(#[trigger] syntax_words()[k])
+}
+
+pub(super) open spec fn cross_var(s: Seq<u8>, i: int, j: int, a: int) -> Seq<u64> {
+    cells(entry_word(s,i+2+j+if j < a {0int} else {1int}))
+}
+
+pub(super) open spec fn cross_source(p: Plain, s: Seq<u8>, i: int, n: nat, a: int) -> bool {
+    let name = cells(entry_word(s,i+1));
+    let old = p.h[p.l[12] as int];
+    &&& 0 <= i && i+4+n < native_spans(s,0).len() && 0 <= a <= n <= 64
+    &&& entry_word(s,i) == seq![b'f',b'n'] && entry_word(s,i+2+a) == seq![b'|']
+    &&& entry_word(s,i+3+n) == seq![b':']
+    &&& cross_identifier(name) && signature_name(name) && p.h[p.l[8] as int] != name
+    &&& forall |k:int| 0 <= k < old.len() ==> p.h[#[trigger] old[k] as int] != name
+    &&& forall |j:int| 0 <= j < n ==> cross_identifier(#[trigger] cross_var(s,i,j,a))
+        && (forall |u:int| 0 <= u < j ==> #[trigger] cross_var(s,i,u,a) != cross_var(s,i,j,a))
+}
+
+#[verifier::spinoff_prover]
+proof fn cross_word(q: Plain, s: Seq<u8>, i: int)
+    requires cross_tables(q,s), 0 <= i < native_spans(s,0).len(),
+        cross_identifier(cells(entry_word(s,i))),
+    ensures ({
+        let w = (q.l[5]+1+i) as u64;
+        &&& q.h[w as int] == cells(entry_word(s,i))
+        &&& valid_identifier(q.h,w,q.l[3],q.l[14])
+    }),
+{
+    hide(cells);
+    let t = q.l[5] as int;
+    let n = q.l[3] as int;
+    let y = q.l[14] as int;
+    let w = t+1+i;
+    assert(lex_pair(q.h,t,s,2*i,w,native_spans(s,0)[i]));
+    assert(q.h[w] == cells(entry_word(s,i)));
+    assert forall |k:int| 0 <= k < q.h[n].len() implies held(q.h,#[trigger] q.h[n][k])
+        && q.h[q.h[n][k] as int] != q.h[w] by {
+        assert(entry_at(q.h,n,k));
+        assert(cells(rule_name(k)) != q.h[w]);
+    }
+    assert(syntax_words().len() == 8);
+    assert forall |k:int| 0 <= k < q.h[y].len() implies held(q.h,#[trigger] q.h[y][k])
+        && q.h[q.h[y][k] as int] != q.h[w] by {
+        assert(cells(syntax_words()[k]) != q.h[w]);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn cross_entry(p: Plain, q: Plain, b: Plain, s: Seq<u8>, z: int, n: nat, a: int)
+    requires cross_input(p,s,z), cross_source(p,s,z+1,n,a),
+        p.h.len()+4*n+18 <= u64::MAX,
+        cross_written(p,q,s,z), b == (Plain { pc:17, paid:p.paid+383, ..q }),
+    ensures entry_source(b,s,z+1,n,a), cross_tables(b,s), b.h.len()+4*n+16 <= u64::MAX,
+{
+    hide(cells);
+    let i = z+1;
+    let t = p.l[5];
+    let f = p.l[12] as int;
+    let v = entry_names(t,i,n,a);
+    let name = (t+2+i) as u64;
+    assert(cross_tables(b,s));
+    cross_lookup(b,s);
+    cross_word(b,s,i+1);
+    assert forall |j:int| 0 <= j < b.h[f].len() implies held(b.h,#[trigger] b.h[f][j])
+        && b.h[b.h[f][j] as int] != b.h[name as int] by {
+        if j < p.h[f].len() {
+            assert(b.h[f][j] == p.h[f][j]);
+            let u = p.h[f][j] as int;
+            assert(t < u < f && b.h[u] == p.h[u]);
+        } else {
+            assert(j == p.h[f].len() && b.h[f][j] == p.l[8]);
+            assert(b.h[p.l[8] as int] == p.h[p.l[8] as int]);
+        }
+    }
+    assert forall |j:int| 0 <= j < n implies
+        valid_identifier(b.h,#[trigger] v[j],b.l[3],b.l[14])
+        && b.h[v[j] as int] == cross_var(s,i,j,a) by {
+        assert(cross_identifier(cross_var(s,i,j,a)));
+        cross_word(b,s,i+2+j+if j < a {0int} else {1int});
+    }
+    assert forall |j:int| 0 <= j < n implies
+        valid_identifier(b.h,#[trigger] v[j],b.l[3],b.l[14])
+        && (forall |u:int| 0 <= u < j ==> b.h[#[trigger] v[u] as int] != b.h[v[j] as int]) by {
+        assert(b.h[v[j] as int] == cross_var(s,i,j,a));
+        assert forall |u:int| 0 <= u < j implies b.h[#[trigger] v[u] as int] != b.h[v[j] as int] by {
+            assert(b.h[v[u] as int] == cross_var(s,i,u,a));
+            assert(cross_var(s,i,u,a) != cross_var(s,i,j,a));
+        }
+    }
+}
+}
+
+verus! {
+/// Continue from the semicolon, not a fresh caller at PC17. The header
+/// has n slots but only the first a of them count toward the arity.
+#[verifier::spinoff_prover]
+pub(super) proof fn cross_iteration(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>, z: int, n: nat, a: int, arg: Option<u64>) -> (result: (Plain, Plain, Plain, Plain))
+    requires cross_code(fs,bytes), start_code(fs,bytes,w), cross_input(p,s,z), cross_ok(p),
+        cross_source(p,s,z+1,n,a), start_kind(s,z+1,n,a,arg), p.h.len()+4*n+18 <= u64::MAX,
+    ensures ({
+        let b = result.0;
+        let c = result.1;
+        let d = result.2;
+        let r = result.3;
+        let i = z+1;
+        let k = (n-a) as nat;
+        let f = p.l[12] as int;
+        let name = (p.l[5]+2+i) as u64;
+        let word = cells(entry_word(s,i+1));
+        let vars = entry_names(p.l[5],i,n,a);
+        &&& p.run(fs,bytes,228) == Turn::Go(b) && entry_source(b,s,i,n,a)
+        &&& b.h[41] == p.h[41]+seq![115u64,48,125,10] && b.paid == p.paid+383
+        &&& b.used == p.used+read_diag(native_spans(s,0)[z].0 as u64).len()+9
+        &&& b.h.len() == p.h.len()+2 && b.h[name as int] == word
+        &&& entry_allocated(b,c,i,native_spans(s,0)[i].0 as u64)
+        &&& p.run(fs,bytes,228+entry_distance(b,name)+entry_moves(c,vars,a)) == Turn::Go(d)
+        &&& d.l.len() == 30 && d.pc == 142 && d.l[18] == 0 && d.l[6] == 2*(i+4+n)
+        &&& d.h[41] == b.h[41]+signature_text(word)+numbered_output(a as u64,k)
+        &&& d.paid == c.paid+147+parameter_ticks(c,vars,n as int)+signature_fee(word)+46+30*a+56*k
+        &&& d.used == c.used+3*n+3+signature_used(word)+7+10*a+15*k+numbered_output(a as u64,k).len()
+        &&& d.h[d.l[10] as int] == vars && d.l[27] == r.l[27]
+        &&& d.leads(fs,bytes,Turn::Go(r)) && p.leads(fs,bytes,Turn::Go(r))
+        &&& start_effect(fs,bytes,d,r,entry_word(s,i+4+n),arg)
+        &&& r.id == 27 && r.pc == 142 && r.depth == 4 && r.x == Words::Empty && r.rest == p.rest
+        &&& body_tables(r,s) && cross_tables(r,s) && cross_saved(p,r)
+        &&& r.l[6] == 2*(i+5+n) && r.l[8] == name && r.l[9] == a
+        &&& (i+5+n < native_spans(s,0).len() ==> entry_first(r,p.l[5],s,i+5+n))
+        &&& r.h[r.l[10] as int] == vars && r.h.len() <= p.h.len()+4*n+18 && r.used <= d.used+85
+        &&& r.h[f] == p.h[f].push(p.l[8]) && r.h[f+1] == p.h[f+1].push(p.l[9])
+    }),
+{
+    hide(Plain::run);
+    hide(start_effect);
+    hide(parameter_ticks);
+    hide(entry_moves);
+    hide(cells);
+    hide(entries);
+    hide(named_at);
+    let i = z+1;
+    let f = p.l[12] as int;
+    let (q,b) = cross_boundary(fs,bytes,p,s,z,seq![],Frames::Bottom);
+    cross_entry(p,q,b,s,z,n,a);
+    let (c,d,r) = start_iteration(fs,bytes,w,b,s,i,n,a,arg);
+    let name = (p.l[5]+2+i) as u64;
+    let vars = entry_names(p.l[5],i,n,a);
+    assert(lex_pair(b.h,b.l[5] as int,s,2*(i+1),b.l[5]+2+i,native_spans(s,0)[i+1]));
+    assert(b.h[name as int] == cells(entry_word(s,i+1)));
+    assert(p.run(fs,bytes,228) == Turn::Go(b));
+    p.chain(fs,bytes,228,b,entry_distance(b,name)+entry_moves(c,vars,a));
+    p.follow(fs,bytes,b,Turn::Go(r));
+    assert(r.h[f] == b.h[f] && r.h[f+1] == b.h[f+1]);
+    assert(cross_saved(b,r));
+    cross_retain(b,r,s);
+    assert forall |j:int| 0 <= j < p.h.len() && j != 41 && j != f && j != f+1
+        implies #[trigger] r.h[j] == p.h[j] by {
+        assert(r.h[j] == b.h[j] && q.h[j] == p.h[j]);
+    }
+    (b,c,d,r)
+}
+}
+
+verus! {
+/// Instantiate the boundary on the actual comparison result. The syntax
+/// keys are nonempty, so neither empty column can also be a syntax key.
+#[verifier::spinoff_prover]
+proof fn cross_initial(fs: Seq<Function>, bytes: Seq<u8>, a: Plain, p: Plain,
+    s: Seq<u8>, table: Seq<u8>)
+    requires comparison(a,p,s,table), first_pending(p,s), carried_layout(p),
+        first_body_code(fs,bytes), read_head_code(fs,bytes), nt_helpers(fs),
+    ensures cross_input(p,s,8), cross_ok(p),
+        semi_code(fs,bytes) && register_code(fs) ==> cross_code(fs,bytes),
+{
+    hide(native_kept);
+    hide(binary_text);
+    hide(entries);
+    hide(first_emit_code);
+    hide(first_key_code);
+    hide(body_scan_code);
+    hide(read_head_code);
+    hide(nt_helpers);
+    hide(register_code);
+    hide(semi_code);
+    let t = p.l[5] as int;
+    let f = p.l[12] as int;
+    let y = p.l[14] as int;
+    assert forall |j:int| 0 <= j < syntax_words().len() implies
+        (#[trigger] p.h[y][j]) != 41 && p.h[y][j] != f && p.h[y][j] != f+1 by {
+        let k = p.h[y][j] as int;
+        assert(p.h[k] == cells(syntax_words()[j]));
+        assert(p.h[k].len() == syntax_words()[j].len() && syntax_words()[j].len() > 0);
+    }
+    assert(cross_tables(p,s));
+    let v = native_spans(s,0);
+    assert(8 < v.len());
+    body_at_cursor(p,s,8);
+    assert(lex_pair(p.h,t,s,16,t+9,v[8]));
+    assert(ext_equal(cells(seq![b';']),seq![59u64]));
+    super::number_progress::cells_same(entry_word(s,8),seq![b';']);
+    assert(entry_first(p,p.l[5],s,8));
 }
 }
