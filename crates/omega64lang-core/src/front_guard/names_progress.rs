@@ -16245,3 +16245,497 @@ pub(super) proof fn nest_guard(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: S
     r
 }
 }
+
+verus! {
+pub(super) open spec fn count_name() -> Seq<u8> {
+    seq![b'c',b'o',b'u',b'n',b't']
+}
+
+/// Original word indices, including the declarations read by the body.
+pub(super) open spec fn count_source(s: Seq<u8>) -> bool {
+    &&& s.len() <= u64::MAX && 90 < native_spans(s,0).len()
+    &&& entry_word(s,1) == seq![b'n',b'o',b't']
+    &&& entry_word(s,68) == swap_slot(0) && entry_word(s,70) == count_name()
+    &&& entry_word(s,72) == syntax_words()[1]
+    &&& entry_word(s,73) == swap_slot(0) && entry_word(s,74) == entry_word(s,1)
+    &&& entry_word(s,75) == syntax_words()[0] && entry_word(s,76) == syntax_words()[5]
+    &&& entry_word(s,77) == syntax_words()[3]
+    &&& entry_word(s,78) == swap_slot(0) && entry_word(s,79) == swap_slot(0)
+    &&& entry_word(s,80) == seq![b'1'] && entry_word(s,81) == seq![b'm',b'i',b'n',b'u',b's']
+    &&& entry_word(s,82) == seq![b'm',b'e',b'e',b't']
+    &&& entry_word(s,83) == seq![b'>']+swap_slot(0)
+    &&& entry_word(s,84) == count_name() && entry_word(s,85) == seq![b'1']
+    &&& entry_word(s,86) == seq![b'p',b'l',b'u',b's'] && entry_word(s,87) == seq![b'>']+count_name()
+    &&& entry_word(s,88) == syntax_words()[3] && entry_word(s,89) == count_name()
+    &&& entry_word(s,90) == seq![b';']
+}
+
+pub(super) open spec fn count_slots(p: Plain) -> bool {
+    let t = p.l[5] as int;
+    &&& p.h[p.l[10] as int] == entry_names(p.l[5],66,2,1)
+    &&& p.h[p.l[12] as int] == seq![(t+2) as u64,(t+11) as u64,(t+28) as u64,(t+52) as u64]
+    &&& p.h[p.l[13] as int] == seq![1u64,3,3,1]
+}
+
+spec fn count_locals(p: Plain) -> bool {
+    let v = p.h[p.l[10] as int];
+    &&& v.len() == 2 && p.h[v[0] as int] == cells(swap_slot(0))
+    &&& p.h[v[1] as int] == cells(count_name())
+}
+
+#[verifier::spinoff_prover]
+proof fn count_identity()
+    ensures cross_identifier(cells(count_name())),
+{
+    let w = count_name();
+    assert forall |j:int| 0 <= j < w.len() implies 97 <= (#[trigger] w[j]) <= 122 by {
+        assert(j == 0 || j == 1 || j == 2 || j == 3 || j == 4);
+    }
+    assert forall |k:int| 0 <= k < 15 implies cells(w) != cells(#[trigger] rule_name(k)) by {
+        if k < 12 { rule_width(k); }
+        assert(rule_name(k)[0] != b'c');
+        super::number_progress::cells_same(w,rule_name(k));
+    }
+    assert forall |k:int| 0 <= k < syntax_words().len()
+        implies cells(w) != cells(#[trigger] syntax_words()[k]) by {
+        assert(syntax_words()[k][0] != b'c');
+        super::number_progress::cells_same(w,syntax_words()[k]);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn count_bind(p: Plain, s: Seq<u8>)
+    requires count_source(s), walk_frame(p,s), count_slots(p),
+    ensures count_locals(p), walk_valid(p,s,73,0,WalkStep::Read(0)),
+        walk_valid(p,s,74,1,WalkStep::Call(0,1)),
+{
+    hide(entries);
+    hide(named_at);
+    hide(native_spans);
+    let t = p.l[5] as int;
+    assert(lex_pair(p.h,t,s,2,t+2,native_spans(s,0)[1]));
+    assert(lex_pair(p.h,t,s,136,t+69,native_spans(s,0)[68]));
+    assert(lex_pair(p.h,t,s,140,t+71,native_spans(s,0)[70]));
+    swap_identifier(0);
+    between_identifier(entry_word(s,1));
+    let v = p.h[p.l[10] as int];
+    assert forall |j:int| 0 <= j < v.len() implies p.h[#[trigger] v[j] as int] != cells(entry_word(s,1)) by {
+        assert(j == 0 || j == 1);
+        assert(p.h[v[j] as int].len() != 3);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn count_write(p: Plain, s: Seq<u8>, i: int, j: u64)
+    requires count_locals(p), count_source(s), walk_frame(p,s), (i == 83 && j == 0) || (i == 87 && j == 1),
+    ensures mixed_valid(p,s,i,1,BodyStep::Store(j)),
+        placed_key(s,i) == cells(if j == 0 { swap_slot(0) } else { count_name() }),
+{
+    hide(named_at);
+    hide(entries);
+    hide(native_spans);
+    let t = p.l[5] as int;
+    let span = native_spans(s,0)[i];
+    let word = if j == 0 { swap_slot(0) } else { count_name() };
+    assert(lex_pair(p.h,t,s,2*i,t+1+i,span));
+    assert(entry_word(s,i) == seq![b'>']+word);
+    assert(entry_word(s,i)[0] == b'>');
+    assert(s[span.0] == b'>');
+    assert(ext_equal(s.subrange(span.0+1,span.1),word)) by {
+        assert(ext_equal(s.subrange(span.0+1,span.1),entry_word(s,i).drop_first()));
+    }
+    let v = p.h[p.l[10] as int];
+    assert forall |k:int| 0 <= k < j implies p.h[#[trigger] v[k] as int] != placed_key(s,i) by {
+        assert(k == 0 && j == 1);
+        assert(p.h[v[k] as int].len() == 4 && cells(word).len() == 5);
+    }
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn count_binary(p: Plain, s: Seq<u8>, i: int, d: u64, k: u64)
+    requires count_locals(p), count_source(s), (i == 81 && d == 3 && k == 1)
+        || (i == 82 && d == 2 && k == 7) || (i == 86 && d == 2 && k == 0),
+    ensures walk_valid(p,s,i,d,WalkStep::Binary(k)), binary_cells((d-2) as u64,k) <= 57,
+        binary_text((d-2) as u64,k).len() == (if k == 7 {30int} else {44int}),
+{
+    hide(native_spans);
+    let v = p.h[p.l[10] as int];
+    let w = entry_word(s,i);
+    rule_width(k as int);
+    assert(rule_name(k as int) == w);
+    assert forall |u:int| 0 <= u < k implies #[trigger] rule_name(u) != w by {
+        rule_width(u);
+        if k == 7 { assert(rule_name(u)[0] != b'm' || rule_name(u)[1] != b'e'); }
+    }
+    assert forall |u:int| 0 <= u < syntax_words().len()
+        implies #[trigger] syntax_words()[u] != w by {
+        assert(syntax_words()[u].len() != w.len() || syntax_words()[u][0] != w[0]);
+    }
+    assert forall |u:int| 0 <= u < v.len() implies p.h[#[trigger] v[u] as int] != cells(w) by {
+        assert(u == 0 || u == 1);
+        assert(p.h[v[u] as int][0] != cells(w)[0]);
+    }
+    assert(rule_expr(k as int).len() == if k == 7 {3int} else {17int});
+}
+
+pub(super) open spec fn count_test() -> Seq<WalkStep> {
+    seq![WalkStep::Read(0),WalkStep::Call(0,1)]
+}
+
+pub(super) open spec fn count_ops() -> Seq<BodyStep> {
+    seq![BodyStep::Word(WalkStep::Read(0)),BodyStep::Word(WalkStep::Read(0)),BodyStep::Decimal,
+        BodyStep::Word(WalkStep::Binary(1)),BodyStep::Word(WalkStep::Binary(7)),BodyStep::Store(0),
+        BodyStep::Word(WalkStep::Read(1)),BodyStep::Decimal,
+        BodyStep::Word(WalkStep::Binary(0)),BodyStep::Store(1)]
+}
+
+#[verifier::spinoff_prover]
+proof fn count_values(p: Plain, s: Seq<u8>)
+    requires count_locals(p), count_source(s),
+    ensures walk_valid(p,s,78,0,WalkStep::Read(0)), walk_valid(p,s,79,1,WalkStep::Read(0)),
+        walk_valid(p,s,84,0,WalkStep::Read(1)), walk_valid(p,s,89,0,WalkStep::Read(1)),
+        mixed_valid(p,s,80,2,BodyStep::Decimal), mixed_valid(p,s,85,1,BodyStep::Decimal),
+{
+    hide(native_spans);
+    swap_identifier(0);
+    count_identity();
+    let v = p.h[p.l[10] as int];
+    assert forall |u:int| 0 <= u < 1 implies p.h[#[trigger] v[u] as int] != cells(count_name()) by {
+        assert(u == 0);
+    }
+    assert forall |u:int| 0 <= u < v.len() implies ({
+        let name = p.h[#[trigger] v[u] as int];
+        0 < name.len() && 97 <= name[0] <= 122
+    }) by {
+        assert(u == 0 || u == 1);
+    }
+    literal_roundtrip(1);
+    assert(ext_equal(decimal(1),seq![b'1']));
+}
+}
+
+verus! {
+/// The two stores consume a value each and change different locals.
+/// Both numerals are the original one-byte decimal, not an assumed parse.
+#[verifier::spinoff_prover]
+proof fn count_plan(p: Plain, s: Seq<u8>)
+    requires count_source(s), walk_frame(p,s), count_slots(p),
+    ensures walk_plan(p,s,73,0,count_test()), mixed_plan(p,s,78,0,2,count_ops()),
+        walk_plan(p,s,89,0,seq![WalkStep::Read(1)]),
+{
+    hide(walk_valid);
+    hide(binary_cells);
+    hide(binary_text);
+    hide(read_cells);
+    hide(read_text);
+    hide(assign_text);
+    hide(decimal);
+    hide(read_diag);
+    hide(function_text);
+    hide(native_spans);
+    hide(entry_word);
+    hide(cells);
+    hide(entries);
+    hide(placed_target);
+    hide(placed_key);
+    hide(decimal_text);
+    hide(crate::numeral);
+    count_bind(p,s);
+    count_values(p,s);
+    count_write(p,s,83,0);
+    count_write(p,s,87,1);
+    count_binary(p,s,81,3,1);
+    count_binary(p,s,82,2,7);
+    count_binary(p,s,86,2,0);
+    reveal_with_fuel(walk_plan,3);
+    reveal_with_fuel(mixed_plan,11);
+}
+
+#[verifier::spinoff_prover]
+proof fn count_scalar(s: Seq<u8>, i: int, d: u64)
+    requires count_source(s), (i == 80 && d == 2) || (i == 85 && d == 1),
+    ensures body_change(s,i,d,2,BodyStep::Decimal).text == decimal_text(d,1),
+        body_change(s,i,d,2,BodyStep::Decimal).used <= 64,
+        body_change(s,i,d,2,BodyStep::Decimal).text.len() == 13,
+        body_change(s,i,d,2,BodyStep::Decimal).ticks == 839,
+{
+    hide(native_spans);
+    hide(entry_word);
+    literal_roundtrip(1);
+    assert(ext_equal(decimal(1),seq![b'1']));
+    predicate_diag(native_spans(s,0)[i].0 as u64);
+}
+
+#[verifier::spinoff_prover]
+proof fn count_stores(p: Plain, s: Seq<u8>)
+    requires count_source(s), walk_frame(p,s), count_slots(p),
+    ensures placed_cost(s,83,1,0).used <= 55, placed_cost(s,87,1,1).used <= 56,
+        placed_cost(s,83,1,0).text.len() == 7, placed_cost(s,87,1,1).text.len() == 7,
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(placed_target);
+    hide(walk_valid);
+    hide(mixed_valid);
+    hide(placed_key);
+    hide(read_diag);
+    count_bind(p,s);
+    count_write(p,s,83,0);
+    count_write(p,s,87,1);
+    let v = native_spans(s,0);
+    predicate_diag(v[83].0 as u64);
+    predicate_diag(v[87].0 as u64);
+}
+
+#[verifier::spinoff_prover]
+proof fn count_budget(p: Plain, s: Seq<u8>)
+    requires count_source(s), walk_frame(p,s), count_slots(p),
+    ensures mixed_sum(s,78,0,2,count_ops()).height == 0,
+        mixed_sum(s,78,0,2,count_ops()).text.len() == 191,
+        mixed_sum(s,78,0,2,count_ops()).ticks == 6712,
+        mixed_sum(s,78,0,2,count_ops()).handles == 36,
+        mixed_sum(s,78,0,2,count_ops()).used <= 725,
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(count_source);
+    hide(count_slots);
+    hide(walk_frame);
+    hide(count_locals);
+    hide(placed_cost);
+    hide(walk_valid);
+    hide(decimal_text);
+    hide(crate::numeral);
+    hide(binary_text);
+    hide(binary_cells);
+    hide(read_diag);
+    hide(read_cells);
+    hide(read_text);
+    hide(decimal);
+    hide(cells);
+    count_bind(p,s);
+    count_stores(p,s);
+    count_binary(p,s,81,3,1);
+    count_binary(p,s,82,2,7);
+    count_binary(p,s,86,2,0);
+    count_scalar(s,80,2);
+    count_scalar(s,85,1);
+    let v = native_spans(s,0);
+    read_space(v[78].0 as u64,0,0);
+    read_space(v[79].0 as u64,1,0);
+    read_space(v[84].0 as u64,0,1);
+    predicate_diag(v[81].0 as u64);
+    predicate_diag(v[82].0 as u64);
+    predicate_diag(v[86].0 as u64);
+    assert(read_text(0,0).len() == 11 && read_text(1,0).len() == 11
+        && read_text(0,1).len() == 11) by { reveal(cells); reveal(decimal); reveal(read_text); }
+    assert(placed_cost(s,83,1,0).height == 0 && placed_cost(s,83,1,0).paid == 486
+        && placed_cost(s,83,1,0).handles == 3 && placed_cost(s,87,1,1).height == 0
+        && placed_cost(s,87,1,1).paid == 516 && placed_cost(s,87,1,1).handles == 3) by { reveal(placed_cost); }
+    reveal_with_fuel(mixed_sum,11);
+}
+}
+
+verus! {
+/// The test reads slot zero, then calls the first published function,
+/// whose argument count is one. The loop marker survives the guard.
+pub(super) open spec fn count_open_text(s: Seq<u8>) -> Seq<u64> {
+    control_text(1).push(10)+walk_sum(s,73,0,2,count_test()).text
+        +(control_text(0).push(10)+cells(branch_literal(5)).push(10)+seq![125u64,10])
+}
+
+#[verifier::spinoff_prover]
+proof fn count_limit(s: Seq<u8>)
+    requires count_source(s),
+    ensures count_open_text(s).len() == 53, walk_sum(s,73,0,2,count_test()).used <= 127,
+        walk_sum(s,73,0,2,count_test()).height == 1, walk_sum(s,73,0,2,count_test()).handles == 6,
+        walk_sum(s,73,0,2,count_test()).moves == 996, walk_sum(s,73,0,2,count_test()).paid == 1641,
+{
+    hide(entry_word);
+    hide(native_spans);
+    hide(read_cells);
+    hide(read_diag);
+    let v = native_spans(s,0);
+    read_space(v[73].0 as u64,0,0);
+    predicate_diag(v[74].0 as u64);
+    assert(function_text(cells(entry_word(s,74)),0,1).len() == 17) by {
+        reveal_with_fuel(function_native_args,2);
+    }
+    reveal_with_fuel(walk_sum,3);
+}
+
+#[verifier::spinoff_prover]
+proof fn count_open(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: Seq<u8>) -> (r: Plain)
+    requires nest_code(fs,bytes), walk_code(fs,bytes,w), walk_frame(p,s),
+        count_slots(p), count_source(s), p.l[6] == 144, p.l[18] == 0,
+        p.h[p.l[27] as int] == seq![], p.h.len()+14 <= u64::MAX,
+    ensures p.run(fs,bytes,1752) == Turn::Go(r), p.leads(fs,bytes,Turn::Go(r)),
+        walk_frame(r,s), nest_saved(p,r), count_slots(r), r.l[6] == 156, r.l[18] == 0,
+        r.h[r.l[27] as int] == seq![1u64], r.h[41] == p.h[41]+count_open_text(s),
+        r.h.len() == p.h.len()+14, r.used <= p.used+347, r.paid == p.paid+2887,
+{
+    hide(nest_code);
+    hide(walk_code);
+    hide(Plain::run);
+    hide(entries);
+    hide(named_at);
+    hide(cells);
+    hide(control_literal);
+    hide(branch_literal);
+    hide(read_diag);
+    hide(walk_sum);
+    hide(mixed_plan);
+    hide(walk_plan);
+    hide(native_spans);
+    hide(entry_word);
+    let a = nest_one(fs,bytes,p,s,72,1,0);
+    let f = p.l[12] as int;
+    assert(a.h[f] == p.h[f] && a.h[f+1] == p.h[f+1]);
+    assert(a.h[p.l[10] as int] == p.h[p.l[10] as int]);
+    assert(ext_equal(a.h[a.l[27] as int],seq![1u64]));
+    assert(count_slots(a));
+    count_plan(a,s);
+    count_limit(s);
+    let b = walk_segment(fs,bytes,w,a,s,73,count_test());
+    assert(b.h[b.l[27] as int] == a.h[a.l[27] as int]);
+    let r = nest_guard(fs,bytes,b,s,75);
+    p.chain(fs,bytes,162,a,996);
+    p.chain(fs,bytes,1158,b,594);
+    nest_chain(p,a,b);
+    nest_chain(p,b,r);
+    assert(r.h[f] == p.h[f] && r.h[f+1] == p.h[f+1]);
+    assert(r.h[p.l[10] as int] == p.h[p.l[10] as int]);
+    assert(ext_equal(r.h[41],p.h[41]+count_open_text(s)));
+    let v = native_spans(s,0);
+    predicate_diag(v[72].0 as u64);
+    predicate_diag(v[75].0 as u64);
+    predicate_diag(v[76].0 as u64);
+    predicate_diag(v[77].0 as u64);
+    r
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn count_update(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, a: Plain, s: Seq<u8>) -> (b: Plain)
+    requires mixed_code(fs,bytes,w), walk_frame(a,s), count_source(s), count_slots(a),
+        a.l[6] == 156, a.l[18] == 0, a.h.len()+50 <= u64::MAX,
+        a.h[a.l[27] as int] == seq![1u64],
+    ensures a.leads(fs,bytes,Turn::Go(b)), walk_frame(b,s), walk_saved(a,b), count_slots(b),
+        b.l[6] == 176, b.l[18] == 0, b.h[b.l[27] as int] == seq![1u64],
+        b.h[41] == a.h[41]+mixed_sum(s,78,0,2,count_ops()).text,
+        b.h.len() == a.h.len()+36, b.used <= a.used+725, b.paid <= a.paid+6712,
+{
+    hide(mixed_code);
+    hide(mixed_plan);
+    hide(walk_plan);
+    hide(Plain::leads);
+    hide(mixed_sum);
+    hide(count_source);
+    hide(entries);
+    hide(cells);
+    hide(named_at);
+    count_plan(a,s);
+    count_budget(a,s);
+    let b = mixed_segment(fs,bytes,w,a,s,78,count_ops());
+    assert(b.h[a.l[27] as int] == a.h[a.l[27] as int]);
+    assert(b.h[a.l[10] as int] == a.h[a.l[10] as int]);
+    let f = a.l[12] as int;
+    assert(b.h[f] == a.h[f] && b.h[f+1] == a.h[f+1]);
+    b
+}
+
+#[verifier::spinoff_prover]
+proof fn count_close(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, b: Plain, s: Seq<u8>) -> (r: Plain)
+    requires nest_code(fs,bytes), walk_code(fs,bytes,w), walk_frame(b,s), count_source(s), count_slots(b),
+        b.l[6] == 176, b.l[18] == 0, b.h.len()+7 <= u64::MAX,
+        b.h[b.l[27] as int] == seq![1u64],
+    ensures b.leads(fs,bytes,Turn::Go(r)), nest_saved(b,r), walk_frame(r,s),
+        r.l[6] == 180, r.l[18] == 1, r.h[r.l[27] as int] == seq![],
+        r.h[41] == b.h[41]+(seq![125u64,10]+read_text(0,1)),
+        r.h.len() == b.h.len()+5, r.used <= b.used+108, r.paid == b.paid+846,
+{
+    hide(nest_code);
+    hide(walk_code);
+    hide(Plain::run);
+    hide(Plain::leads);
+    hide(named_at);
+    hide(cells);
+    hide(entries);
+    hide(entry_word);
+    hide(native_spans);
+    hide(mixed_plan);
+    hide(walk_plan);
+    hide(read_diag);
+    hide(read_cells);
+    hide(read_text);
+    let c = nest_one(fs,bytes,b,s,88,3,0);
+    let f = b.l[12] as int;
+    assert(c.h[f] == b.h[f] && c.h[f+1] == b.h[f+1]);
+    assert(c.h[b.l[10] as int] == b.h[b.l[10] as int]);
+    assert(ext_equal(c.h[c.l[27] as int],seq![]));
+    count_plan(c,s);
+    let r = walk_segment(fs,bytes,w,c,s,89,seq![WalkStep::Read(1)]);
+    b.follow(fs,bytes,c,Turn::Go(r));
+    nest_chain(b,c,r);
+    read_space(native_spans(s,0)[89].0 as u64,0,1);
+    predicate_diag(native_spans(s,0)[88].0 as u64);
+    reveal_with_fuel(walk_sum,2);
+    assert(ext_equal(r.h[41],b.h[41]+(seq![125u64,10]+read_text(0,1))));
+    assert(r.h[c.l[27] as int] == c.h[c.l[27] as int]);
+    r
+}
+
+pub(super) open spec fn count_body_text(s: Seq<u8>) -> Seq<u64> {
+    count_open_text(s)+mixed_sum(s,78,0,2,count_ops()).text+(seq![125u64,10]+read_text(0,1))
+}
+
+/// One pass of the compiler over the source of the loop, stopping
+/// before the semicolon. This does not execute the emitted Rust loop.
+#[verifier::spinoff_prover]
+pub(super) proof fn count_body(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, s: Seq<u8>) -> (r: Plain)
+    requires mixed_code(fs,bytes,w), nest_code(fs,bytes), walk_frame(p,s), count_source(s),
+        count_slots(p), p.l[6] == 144, p.l[18] == 0, p.h[p.l[27] as int] == seq![],
+        p.h.len()+64 <= u64::MAX,
+    ensures p.leads(fs,bytes,Turn::Go(r)), walk_saved(p,r),
+        cross_input(r,s,90), cross_ok(r), r.h[r.l[27] as int] == seq![],
+        r.h[p.l[12] as int] == p.h[p.l[12] as int], r.h[p.l[13] as int] == p.h[p.l[13] as int],
+        r.h[41] == p.h[41]+count_body_text(s), count_body_text(s).len() == 257,
+        r.h.len() == p.h.len()+55, r.used <= p.used+1180, r.paid <= p.paid+10445,
+{
+    hide(Plain::run);
+    hide(Plain::leads);
+    hide(nest_code);
+    hide(walk_code);
+    hide(walk_sum);
+    hide(mixed_sum);
+    hide(count_open_text);
+    hide(native_spans);
+    hide(entry_word);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(cells);
+    hide(named_at);
+    hide(entries);
+    hide(decimal_entry);
+    hide(decimal_suffix_code);
+    hide(placed_code);
+    let a = count_open(fs,bytes,w,p,s);
+    let b = count_update(fs,bytes,w,a,s);
+    let r = count_close(fs,bytes,w,b,s);
+    p.follow(fs,bytes,a,Turn::Go(b));
+    p.follow(fs,bytes,b,Turn::Go(r));
+    nest_chain(p,a,b);
+    nest_chain(p,b,r);
+    assert(walk_saved(p,r));
+    pending_end(p,r,s,90);
+    count_budget(p,s);
+    count_limit(s);
+    assert(read_text(0,1).len() == 11) by { reveal(cells); }
+    assert(ext_equal(r.h[41],p.h[41]+count_body_text(s)));
+    r
+}
+}
