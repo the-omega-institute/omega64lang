@@ -786,3 +786,115 @@ pub proof fn covered_step(kind: Kind, bytes: Seq<u8>, r: &ReplayHeap, r2: &Repla
     }
 }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl ModeHeap {
+    pub closed spec fn store(&self) -> Vec<Vec<u64>> { self.buffers }
+
+    pub proof fn stored(&self)
+        ensures self.store()@ == self.words(),
+    {}
+
+    // A new buffer lies above both streams.
+    proof fn preserve_open(&self, next: &Self, cells: Seq<u64>)
+        requires self.valid(), self.size() <= HANDLE_LIMIT, self.opened(next, cells),
+            self.paid(next, self.size() as int, cells.len() as int),
+        ensures next.valid(), self.balanced() ==> next.balanced(),
+    {
+        byte_units();
+        moved(self.kind(), self.words(), next.words(), -1, self.size());
+        held_bounds(self.kind(), next.words(), 0, next.size());
+        assert(next.words()[0] == self.words()[0]);
+        assert forall |h: int, j: int| 0 <= h < next.size() && streamed(next.kind(), h)
+            && 0 <= j < next.words()[h]@.len() implies #[trigger] next.words()[h]@[j] <= 255 by {
+            assert(next.words()[h] == self.words()[h]);
+        }
+    }
+
+    // The memory word cannot exceed the total, so neither can the live size.
+    proof fn preserve_append(&self, next: &Self, i: int, cells: Seq<u64>, r: Result<(), ModeFault>)
+        requires self.valid(), self.handle(i), self.appended(next, i, cells, r),
+        ensures next.valid(), self.balanced() ==> next.balanced(),
+    {
+        byte_units();
+        let n = choose |n: int| #[trigger] self.stopped(i, cells, n, r) && self.paid(next, i, n)
+            && self.edited(next, i, self.words()[i]@ + cells.take(n));
+        held_bounds(self.kind(), self.words(), i, self.size());
+        assert forall |j: int| 0 <= j < next.words()[i]@.len() && streamed(self.kind(), i)
+            implies #[trigger] next.words()[i]@[j] <= 255 by {
+            if j < self.words()[i]@.len() {
+                assert(next.words()[i]@[j] == self.words()[i]@[j]);
+            } else {
+                assert(!self.unsuitable(i, cells[j - self.words()[i]@.len()]));
+            }
+        }
+        self.preserve(next, i);
+    }
+}
+
+/// The relation alone keeps the runtime invariant. Only a literal that has
+/// paid and then finds no handle leaves the balance short.
+pub proof fn mode_step_valid(kind: Kind, bytes: Seq<u8>, h: &ModeHeap, next: &ModeHeap,
+    args: Seq<ReplayWord>, r: ModeResult)
+    requires h.valid(), buffer_kind(kind), args.len() == data_cost(kind, PRIMITIVES@).unwrap().0,
+        mode_effect(kind, bytes, h, next, args, r),
+    ensures next.valid(), next.kind() == h.kind(),
+        h.balanced() && r != Err::<Option<ReplayWord>, ModeFault>(refused(HeapFault::Handles))
+            ==> next.balanced(),
+{
+    byte_units();
+    buffer_arity(kind);
+    match kind {
+        Kind::Text { start, end } => {
+            if start <= end <= bytes.len() {
+                let s = bytes.subrange(start as int, end as int);
+                if 8 * s.len() <= h.free() && h.size() <= HANDLE_LIMIT {
+                    h.preserve_open(next, Seq::new(s.len(), |i: int| s[i] as u64));
+                }
+            }
+        },
+        Kind::Op(12) => {
+            if h.size() <= HANDLE_LIMIT { h.preserve_open(next, Seq::new(0, |i: int| Seq::<u8>::empty()[i] as u64)); }
+        },
+        Kind::Op(op) => {
+            let x = args[0].value;
+            let d = x as int;
+            let y = if args.len() > 1 { args[1].value } else { 0 };
+            let value = if args.len() > 2 { args[2].value } else { 0 };
+            if x <= usize::MAX && h.handle(d) {
+                let cells = h.words()[d]@;
+                if op == 15 && y < cells.len() && !h.unsuitable(d, value) {
+                    h.preserve(next, d);
+                } else if op == 16 {
+                    let q = choose |q| #[trigger] h.appended(next, d, seq![y], q) && r == done(q);
+                    h.preserve_append(next, d, seq![y], q);
+                } else if op == 17 && !(streamed(h.kind(), y as int) && !streamed(h.kind(), d)) {
+                    let more = h.words()[y as int]@;
+                    let q = choose |q| #[trigger] h.appended(next, d, more, q) && r == done(q);
+                    h.preserve_append(next, d, more, q);
+                } else if op == 18 && y <= cells.len() {
+                    h.preserve(next, d);
+                } else if op == 19 && y + value <= cells.len() && h.size() <= HANDLE_LIMIT {
+                    let part = cells.subrange(y as int, y + value);
+                    let a = choose |a| #[trigger] h.slice_effect(next, d, y, value, a) && r == issued(a);
+                    let (n, q) = choose |n: int, q: Result<(), ModeFault>| #[trigger] h.stopped(h.size() as int, part, n, q)
+                        && h.opened(next, part.take(n)) && h.paid(next, h.size() as int, n)
+                        && a == match q { Ok(()) => Ok(h.size() as usize), Err(e) => Err(e) };
+                    h.preserve_open(next, part.take(n));
+                } else if op == 21 {
+                    let q = choose |q| #[trigger] h.appended(next, d, digits(y), q) && r == done(q);
+                    h.preserve_append(next, d, digits(y), q);
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The constant is opaque outside this module.
+pub proof fn memory_is_cells()
+    ensures MEMORY == refused(HeapFault::Cells),
+{
+}
+}
