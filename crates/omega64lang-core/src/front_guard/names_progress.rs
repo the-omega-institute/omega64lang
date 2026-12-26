@@ -2576,79 +2576,8 @@ pub(super) open spec fn first_table(h: Seq<Seq<u64>>, t: u64) -> bool {
     &&& held(h,a[3]) && h[a[3] as int] == cells(seq![110u8,111,116])
 }
 
-spec fn first_cursor(p: Plain, pc: usize) -> bool {
-    &&& p.id == 27 && p.pc == pc && p.l.len() == 30 && p.l[6] == 0
-    &&& p.depth == 4 && p.x == Words::Empty && first_table(p.h,p.l[5])
-}
-
 pub(super) open spec fn diagnostic() -> Seq<u64> {
     cells(error_prefix()+crate::business_render::decimal(1))
-}
-
-#[verifier::spinoff_prover]
-proof fn header_position(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
-    requires read_head_code(fs,bytes), first_cursor(p,9), p.h.len() < u64::MAX,
-    ensures p.leads(fs,bytes,Turn::Go(q)), first_cursor(q,22),
-        q == (Plain { pc: 22, l: p.l.update(16,p.h.len() as u64),
-            h: p.h.push(diagnostic()), used: p.used+24, paid: p.paid+27, ..p }),
-{
-    let e = Words::Empty;
-    let a = Plain { pc: 17, paid: p.paid+11, ..p };
-    assert(p.run(fs,bytes,6) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,7); }
-    let b = Plain { pc: 20, x: Words::Put(1u64,Box::new(e)), paid: a.paid+6, ..a };
-    assert(a.run(fs,bytes,3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,4); }
-    let c = header_error(fs,bytes,b,1);
-    let q = Plain { pc: 22, l: p.l.update(16,p.h.len() as u64),
-        h: p.h.push(diagnostic()), used: p.used+24, paid: p.paid+27, ..p };
-    assert(crate::business_render::decimal(1).len() == 1);
-    one_step(fs,bytes,c,q);
-    b.follow(fs,bytes,c,Turn::Go(q));
-    a.follow(fs,bytes,b,Turn::Go(q));
-    p.follow(fs,bytes,a,Turn::Go(q));
-    q
-}
-
-#[verifier::spinoff_prover]
-proof fn header_keyword(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
-    requires read_head_code(fs,bytes), first_cursor(p,22), p.h.len() < u64::MAX,
-    ensures p.leads(fs,bytes,Turn::Go(q)), first_cursor(q,34),
-        q == (Plain { pc: 34, h: p.h.push(cells(seq![102u8,110])), used: p.used+2, paid: p.paid+24, ..p }),
-{
-    let t = p.l[5] as int;
-    let e = Words::Empty;
-    let a = Plain { pc: 27, x: Words::Put(p.h[t][1],Box::new(e)), paid: p.paid+11, ..p };
-    assert(p.run(fs,bytes,5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,6); }
-    let b = Plain { pc: 29, h: p.h.push(cells(seq![102u8,110])), used: a.used+2,
-        x: Words::Put(1u64,Box::new(e)), paid: a.paid+5, ..a };
-    assert(a.run(fs,bytes,2) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,3); }
-    header_not(fs,bytes,b);
-    let c = gave(b,0,e,b.paid+7);
-    let q = Plain { pc: 34, x: e, paid: c.paid+1, ..b };
-    one_step(fs,bytes,c,q);
-    b.follow(fs,bytes,c,Turn::Go(q));
-    a.follow(fs,bytes,b,Turn::Go(q));
-    p.follow(fs,bytes,a,Turn::Go(q));
-    q
-}
-
-#[verifier::spinoff_prover]
-proof fn header_name(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
-    requires read_head_code(fs,bytes), first_cursor(p,34),
-    ensures p.leads(fs,bytes,Turn::Go(q)),
-        q == (Plain { pc: 44, l: p.l.update(8,p.h[p.l[5] as int][3]).update(6,4),
-            paid: p.paid+40, ..p }),
-{
-    let t = p.l[5];
-    let e = Words::Empty;
-    let x = Words::Put(3u64,Box::new(Words::Put(t,Box::new(e))));
-    let a = Plain { pc: 38, x, paid: p.paid+7, ..p };
-    assert(p.run(fs,bytes,4) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,5); }
-    let b = header_token(fs,bytes,a,t,3);
-    let q = Plain { pc: 44, l: p.l.update(8,p.h[t as int][3]).update(6,4), paid: p.paid+40, ..p };
-    assert(b.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
-    a.follow(fs,bytes,b,Turn::Go(q));
-    p.follow(fs,bytes,a,Turn::Go(q));
-    q
 }
 }
 
@@ -2693,12 +2622,12 @@ proof fn header_read(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
     assert(a.h[t] == p.h[t]);
     assert(a.h[p.h[t][1] as int] == p.h[p.h[t][1] as int]);
     assert(a.h[p.h[t][3] as int] == p.h[p.h[t][3] as int]);
-    let b = header_position(fs,bytes,a);
-    let c = header_keyword(fs,bytes,b);
-    let q = header_name(fs,bytes,c);
-    p.follow(fs,bytes,a,Turn::Go(b));
-    p.follow(fs,bytes,b,Turn::Go(c));
-    p.follow(fs,bytes,c,Turn::Go(q));
+    let b = Plain { pc:17, paid:a.paid+11, ..a };
+    assert(a.run(fs,bytes,6) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,7); }
+    let q = declaration_read(fs,bytes,b,1,p.h[t][3]);
+    assert(read_diag(1).len() == 24);
+    a.chain(fs,bytes,6,b,49);
+    p.follow(fs,bytes,a,Turn::Go(q));
     assert forall |k:int| 0 <= k < n implies #[trigger] q.h[k] == p.h[k] by {
         assert(a.h[k] == p.h[k]);
     }
@@ -2811,6 +2740,7 @@ proof fn initial_letter(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain)
         held(p.h,p.l[0]), 0 < p.h[p.l[0] as int].len() <= u64::MAX,
         97 <= p.h[p.l[0] as int][0] <= 122,
     ensures p.leads(fs,bytes,Turn::Go(Plain { pc: 19, paid: p.paid+59, ..p })),
+        p.run(fs,bytes,35) == Turn::Go(Plain { pc: 19, paid: p.paid+59, ..p }),
 {
     let e = Words::Empty;
     let u = p.h[p.l[0] as int][0];
@@ -2825,6 +2755,11 @@ proof fn initial_letter(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain)
     let d = gave(c,0,e,c.paid+7);
     let q = Plain { pc: 19, paid: p.paid+59, ..p };
     one_step(fs,bytes,d,q);
+    assert(d.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    c.chain(fs,bytes,5,d,1);
+    b.chain(fs,bytes,19,c,6);
+    a.chain(fs,bytes,5,b,25);
+    p.chain(fs,bytes,5,a,30);
     c.follow(fs,bytes,d,Turn::Go(q));
     b.follow(fs,bytes,c,Turn::Go(q));
     a.follow(fs,bytes,b,Turn::Go(q));
@@ -2985,6 +2920,7 @@ proof fn chars_test(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: S
     -> (q: Plain)
     requires chars_code(fs,w), chars_frame(p,s,i), p.pc == 41,
     ensures p.leads(fs,bytes,Turn::Go(q)),
+        p.run(fs,bytes,if i == s.len() { 8 } else { 10 }) == Turn::Go(q),
         q == if i == s.len() {
             Plain { pc: 77, x: Words::Put(1,Box::new(Words::Empty)), paid: p.paid+12, ..p }
         } else {
@@ -3003,6 +2939,7 @@ proof fn chars_test(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: S
     assert(a.run(fs,bytes,if i == s.len() { 1 } else { 4 }) == Turn::Go(q)) by {
         reveal_with_fuel(Plain::run,5);
     }
+    p.chain(fs,bytes,if i == s.len() { 7 } else { 6 },a,if i == s.len() { 1 } else { 4 });
     p.follow(fs,bytes,a,Turn::Go(q));
     q
 }
@@ -3013,6 +2950,7 @@ proof fn chars_between(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, a
     requires helper_code(fs,bytes,w), w.between == 1, p.id == 12, p.depth == 5, p.l.len() == 5,
         p.pc == 53 || p.pc == 57, chars_range(fs[12].code@,p.pc as int,w,a,b),
     ensures p.leads(fs,bytes,Turn::Go(q)),
+        p.run(fs,bytes,22) == Turn::Go(q),
         q == (Plain { pc: (p.pc+4) as usize, x: Words::Put(bit(a <= p.l[4] <= b),Box::new(p.x)),
             paid: p.paid+36, ..p }),
 {
@@ -3021,6 +2959,7 @@ proof fn chars_between(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, a
     assert(p.run(fs,bytes,3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,4); }
     between_call(fs,bytes,w,c,p.x,p.l[4],a,b);
     let q = gave(c,bit(a <= p.l[4] <= b),p.x,c.paid+33);
+    p.chain(fs,bytes,3,c,19);
     p.follow(fs,bytes,c,Turn::Go(q));
     q
 }
@@ -3057,6 +2996,7 @@ proof fn chars_next(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: S
     requires helper_code(fs,bytes,w), w.neg == 0, w.between == 1, chars_code(fs,w),
         chars_frame(p,s,i), p.pc == 53, i < s.len(), p.l[4] == s[i], valid_chars(s),
     ensures p.leads(fs,bytes,Turn::Go(q)),
+        p.run(fs,bytes,60) == Turn::Go(q),
         q == (Plain { pc: 41, l: p.l.update(3,(i+1) as u64), paid: p.paid+101, ..p }),
 {
     let e = Words::Empty;
@@ -3072,6 +3012,10 @@ proof fn chars_next(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: S
     let d = gave(c,0,e,c.paid+7);
     p.follow(fs,bytes,c,Turn::Go(d));
     let q = chars_advance(fs,bytes,w,d);
+    c.chain(fs,bytes,5,d,6);
+    b.chain(fs,bytes,5,c,11);
+    a.chain(fs,bytes,22,b,16);
+    p.chain(fs,bytes,22,a,38);
     p.follow(fs,bytes,d,Turn::Go(q));
     q
 }
@@ -3083,6 +3027,7 @@ proof fn chars_scan(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: S
     requires helper_code(fs,bytes,w), w.neg == 0, w.between == 1, chars_code(fs,w),
         chars_frame(p,s,i), p.pc == 41, valid_chars(s),
     ensures p.leads(fs,bytes,Turn::Go(q)),
+        p.run(fs,bytes,(70*(s.len()-i)+8) as nat) == Turn::Go(q),
         q == (Plain { pc: 77, x: Words::Put(1,Box::new(Words::Empty)),
             l: q.l, paid: p.paid+119*(s.len()-i)+12, ..p }),
         q.l.len() == 5, q.l[0] == p.l[0], q.l[1] == p.l[1], q.l[2] == p.l[2], q.l[3] == s.len(),
@@ -3096,6 +3041,8 @@ proof fn chars_scan(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: S
         let b = chars_next(fs,bytes,w,a,s,i);
         p.follow(fs,bytes,a,Turn::Go(b));
         let q = chars_scan(fs,bytes,w,b,s,i+1);
+        p.chain(fs,bytes,10,a,60);
+        p.chain(fs,bytes,70,b,(70*(s.len()-i-1)+8) as nat);
         p.follow(fs,bytes,b,Turn::Go(q));
         q
     }
@@ -3105,7 +3052,8 @@ pub(super) proof fn chars_end(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: P
     requires helper_code(fs,bytes,w), w.neg == 0, w.between == 1, chars_code(fs,w),
         p.id == 12, p.pc == 41, p.x == Words::Empty, p.l.len() == 5, p.l[3] == 0, p.depth == 5,
         held(p.h,p.l[0]), p.h[p.l[0] as int].len() <= u64::MAX, valid_chars(p.h[p.l[0] as int]),
-    ensures p.leads(fs,bytes,Turn::Go(q)), ({
+    ensures p.run(fs,bytes,70*p.h[p.l[0] as int].len()+8) == Turn::Go(q),
+        p.leads(fs,bytes,Turn::Go(q)), ({
         let s = p.h[p.l[0] as int];
         &&& q == (Plain { pc: 77, x: Words::Put(1,Box::new(Words::Empty)),
             l: q.l, paid: p.paid+119*s.len()+12, ..p })
@@ -3127,7 +3075,8 @@ proof fn reserved_clear(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, 
         p.id == 12, p.depth == 5, p.x == Words::Empty, p.l.len() == 5, slot < 5,
         p.pc == 19 || p.pc == 30, reserved_site(fs[12].code@,p.pc as int,slot,w),
         absent(p.h,p.l[slot as int],p.l[0]),
-    ensures p.leads(fs,bytes,Turn::Go(q)), q == (Plain { pc: (p.pc+11) as usize,
+    ensures p.run(fs,bytes,21+17*p.h[p.l[slot as int] as int].len()) == Turn::Go(q),
+        p.leads(fs,bytes,Turn::Go(q)), q == (Plain { pc: (p.pc+11) as usize,
         paid: p.paid+32+30*p.h[p.l[slot as int] as int].len(), ..p }),
 {
     let e = Words::Empty;
@@ -3145,6 +3094,11 @@ proof fn reserved_clear(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, 
     let d = gave(c,0,e,c.paid+7);
     let q = Plain { pc: (p.pc+11) as usize, paid: p.paid+32+30*n, ..p };
     one_step(fs,bytes,d,q);
+    assert(d.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    c.chain(fs,bytes,5,d,1);
+    b.chain(fs,bytes,3,c,6);
+    a.chain(fs,bytes,10+17*n,b,9);
+    p.chain(fs,bytes,2,a,19+17*n);
     c.follow(fs,bytes,d,Turn::Go(q));
     b.follow(fs,bytes,c,Turn::Go(q));
     a.follow(fs,bytes,b,Turn::Go(q));
@@ -3167,6 +3121,10 @@ pub(super) open spec fn identifier_ticks(h: Seq<Seq<u64>>, word: u64, ins: u64, 
     138int + 119*h[word as int].len() + 30*(h[ins as int].len()+h[syntax as int].len())
 }
 
+pub(super) open spec fn identifier_steps(h: Seq<Seq<u64>>, word: u64, ins: u64, syntax: u64) -> nat {
+    87 + 70*h[word as int].len() + 17*(h[ins as int].len()+h[syntax as int].len())
+}
+
 #[verifier::spinoff_prover]
 pub(super) proof fn identifier_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
     word: u64, ins: u64, syntax: u64)
@@ -3174,6 +3132,8 @@ pub(super) proof fn identifier_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser
         p.x == Words::Put(syntax,Box::new(Words::Put(ins,Box::new(Words::Put(word,Box::new(Words::Empty)))))),
         valid_identifier(p.h,word,ins,syntax),
     ensures p.leads(fs,bytes,Turn::Go(gave(p,1,Words::Empty,p.paid+identifier_ticks(p.h,word,ins,syntax)))),
+        p.run(fs,bytes,identifier_steps(p.h,word,ins,syntax)) ==
+            Turn::Go(gave(p,1,Words::Empty,p.paid+identifier_ticks(p.h,word,ins,syntax))),
 {
     let e = Words::Empty;
     let rest = Frames::Above { id: p.id, pc: p.pc, x: e, l: p.l, rest: Box::new(p.rest) };
@@ -3191,6 +3151,15 @@ pub(super) proof fn identifier_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser
     let f = chars_end(fs,bytes,w,d);
     let q = gave(p,1,e,p.paid+identifier_ticks(p.h,word,ins,syntax));
     one_step(fs,bytes,f,q);
+    let x = 21+17*p.h[ins as int].len();
+    let y = 21+17*p.h[syntax as int].len();
+    let z = 8+70*p.h[word as int].len();
+    assert(f.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    d.chain(fs,bytes,z,f,1);
+    c.chain(fs,bytes,y,d,z+1);
+    b.chain(fs,bytes,x,c,y+z+1);
+    a.chain(fs,bytes,35,b,x+y+z+1);
+    p.chain(fs,bytes,1,a,x+y+z+36);
     d.follow(fs,bytes,f,Turn::Go(q));
     c.follow(fs,bytes,d,Turn::Go(q));
     b.follow(fs,bytes,c,Turn::Go(q));
@@ -3260,7 +3229,8 @@ proof fn accept_name(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> 
     requires identifier_code(fs,bytes,w), vars_code(fs),
         p.id == 27, p.pc == 44, p.depth == 4, p.x == Words::Empty, p.l.len() == 30,
         valid_identifier(p.h,p.l[8],p.l[3],p.l[14]),
-    ensures p.leads(fs,bytes,Turn::Go(q)), q == (Plain { pc: 53,
+    ensures p.run(fs,bytes,9+identifier_steps(p.h,p.l[8],p.l[3],p.l[14])) == Turn::Go(q),
+        p.leads(fs,bytes,Turn::Go(q)), q == (Plain { pc: 53,
         paid: p.paid+11+identifier_ticks(p.h,p.l[8],p.l[3],p.l[14]), ..p }),
 {
     let e = Words::Empty;
@@ -3273,6 +3243,11 @@ proof fn accept_name(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> 
     let c = gave(b,0,e,b.paid+7);
     let q = Plain { pc: 53, paid: c.paid+1, ..p };
     one_step(fs,bytes,c,q);
+    let moves = identifier_steps(p.h,p.l[8],p.l[3],p.l[14]);
+    assert(c.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    b.chain(fs,bytes,5,c,1);
+    a.chain(fs,bytes,moves,b,6);
+    p.chain(fs,bytes,3,a,moves+6);
     b.follow(fs,bytes,c,Turn::Go(q));
     a.follow(fs,bytes,b,Turn::Go(q));
     p.follow(fs,bytes,a,Turn::Go(q));
@@ -5140,6 +5115,7 @@ proof fn emit_read_s(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: u64) -> (q:
     q
 }
 
+#[verifier::spinoff_prover]
 proof fn emit_read_let(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
     requires first_emit_code(fs,bytes), p.id == 27, let_site(fs[27].code@,p.pc as int), p.depth == 4,
         p.x == Words::Empty, p.l.len() == 30, p.l[1] == 41, 41 < p.h.len() < u64::MAX,
@@ -8539,6 +8515,7 @@ proof fn branch_failure(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plai
     requires p.id == 27, p.pc < usize::MAX, p.x == Words::Empty, p.l.len() == 30,
         27 < fs.len(), branch_stop(fs[27].code@,p.pc as int),
     ensures p.run(fs,bytes,2) == Turn::Fail(p.l[16],q),
+        branch_error(fs,bytes,p,2,p.l[16],q),
         p.run(fs,bytes,1) == Turn::Go(before_control_fail(q)),
         before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.l[16],q),
         q == (Plain { pc:(p.pc+1) as usize, paid:p.paid+3, ..p }),
@@ -10281,6 +10258,263 @@ pub(super) proof fn function_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
     } else {
         p.chain(fs,bytes,to_limit,b,8);
     }
+    (j,q)
+}
+}
+
+verus! {
+/// PC17 is reached for every nonempty declaration, not just at cursor zero.
+/// The table stores source positions and word handles in adjacent slots.
+pub(super) open spec fn declaration_pair(p: Plain, pos: u64, name: u64) -> bool {
+    let t = p.l[5];
+    let i = p.l[6] as int;
+    let a = p.h[t as int];
+    &&& p.id == 27 && p.depth == 4 && p.x == Words::Empty && p.pc == 17 && p.l.len() == 30
+    &&& held(p.h,t) && i+3 < a.len() <= u64::MAX && a[i] == pos
+    &&& held(p.h,a[i+1]) && p.h[a[i+1] as int] == cells(seq![102u8,110])
+    &&& a[i+3] == name && held(p.h,name)
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn declaration_origin(p: Plain, s: Seq<u8>, i: int)
+    requires p.id == 27, p.depth == 4, p.x == Words::Empty, p.pc == 17, p.l.len() == 30,
+        body_words(p.h,p.l[5] as int,s), p.l[6] == 2*i,
+        0 <= i, i+1 < native_spans(s,0).len(), p.h.len() <= u64::MAX,
+        s.subrange(native_spans(s,0)[i].0,native_spans(s,0)[i].1) == seq![102u8,110],
+    ensures ({
+        let spans = native_spans(s,0);
+        let name = p.l[5]+2+i;
+        &&& declaration_pair(p,spans[i].0 as u64,name as u64)
+        &&& 0 <= spans[i].0 <= u64::MAX && 41 < name < p.h.len()
+        &&& p.h[name] == cells(s.subrange(spans[i+1].0,spans[i+1].1))
+    }),
+{
+    let t = p.l[5] as int;
+    let spans = native_spans(s,0);
+    assert(lex_pair(p.h,t,s,2*i,t+1+i,spans[i]));
+    assert(lex_pair(p.h,t,s,2*(i+1),t+2+i,spans[i+1]));
+}
+
+#[verifier::spinoff_prover]
+proof fn declaration_position(fs: Seq<Function>, bytes: Seq<u8>, p: Plain,
+    pos: u64, name: u64) -> (q: Plain)
+    requires read_head_code(fs,bytes), declaration_pair(p,pos,name), 0 < p.h.len() < u64::MAX,
+    ensures p.run(fs,bytes,12) == Turn::Go(q),
+        q == (Plain { pc:22, l:p.l.update(16,p.h.len() as u64), h:p.h.push(read_diag(pos)),
+            used:p.used+read_diag(pos).len(), paid:p.paid+16, ..p }),
+{
+    let a = Plain { pc:20, x:Words::Put(pos,Box::new(Words::Empty)), paid:p.paid+6, ..p };
+    assert(p.run(fs,bytes,3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,4); }
+    let b = header_error(fs,bytes,a,pos);
+    let q = Plain { pc:22, l:p.l.update(16,p.h.len() as u64), h:p.h.push(read_diag(pos)),
+        used:p.used+read_diag(pos).len(), paid:p.paid+16, ..p };
+    assert(b.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    a.chain(fs,bytes,8,b,1);
+    p.chain(fs,bytes,3,a,9);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn declaration_keyword(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires read_head_code(fs,bytes), p.id == 27, p.depth == 4, p.pc == 22,
+        p.l.len() == 30, p.x == Words::Empty, p.h.len() < u64::MAX, held(p.h,p.l[5]),
+        p.l[6]+1 < p.h[p.l[5] as int].len() <= u64::MAX, held(p.h,p.h[p.l[5] as int][p.l[6]+1]),
+        p.h[p.h[p.l[5] as int][p.l[6]+1] as int] == cells(seq![102u8,110]),
+    ensures p.run(fs,bytes,13) == Turn::Go(q),
+        q == (Plain { pc:34, h:p.h.push(cells(seq![102u8,110])), used:p.used+2, paid:p.paid+24, ..p }),
+{
+    let token = p.h[p.l[5] as int][p.l[6]+1];
+    let e = Words::Empty;
+    let a = Plain { pc:27, x:Words::Put(token,Box::new(e)), paid:p.paid+11, ..p };
+    assert(p.run(fs,bytes,5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,6); }
+    let b = Plain { pc:29, h:p.h.push(cells(seq![102u8,110])), used:a.used+2,
+        x:Words::Put(1u64,Box::new(e)), paid:a.paid+5, ..a };
+    assert(a.run(fs,bytes,2) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,3); }
+    header_not(fs,bytes,b);
+    let c = gave(b,0,e,b.paid+7);
+    let q = Plain { pc:34, x:e, paid:c.paid+1, ..b };
+    assert(c.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    b.chain(fs,bytes,5,c,1);
+    a.chain(fs,bytes,2,b,6);
+    p.chain(fs,bytes,5,a,8);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn declaration_name(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires read_head_code(fs,bytes), p.id == 27, p.depth == 4, p.pc == 34,
+        p.l.len() == 30, p.x == Words::Empty, held(p.h,p.l[5]),
+        p.l[6]+3 < p.h[p.l[5] as int].len() <= u64::MAX,
+    ensures p.run(fs,bytes,24) == Turn::Go(q),
+        q == (Plain { pc:44, l:p.l.update(8,p.h[p.l[5] as int][p.l[6]+3])
+            .update(6,(p.l[6]+4) as u64), paid:p.paid+40, ..p }),
+{
+    let t = p.l[5];
+    let k = (p.l[6]+3) as u64;
+    let x = Words::Put(k,Box::new(Words::Put(t,Box::new(Words::Empty))));
+    let a = Plain { pc:38, x, paid:p.paid+7, ..p };
+    assert(p.run(fs,bytes,4) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,5); }
+    let b = header_token(fs,bytes,a,t,k);
+    let q = Plain { pc:44, l:p.l.update(8,p.h[t as int][k as int]).update(6,(p.l[6]+4) as u64),
+        paid:p.paid+40, ..p };
+    assert(b.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    a.chain(fs,bytes,15,b,5);
+    p.chain(fs,bytes,4,a,20);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn declaration_read(fs: Seq<Function>, bytes: Seq<u8>, p: Plain,
+    pos: u64, name: u64) -> (q: Plain)
+    requires declaration_pair(p,pos,name), read_head_code(fs,bytes), p.h.len()+2 <= u64::MAX,
+    ensures p.run(fs,bytes,49) == Turn::Go(q),
+        q == (Plain { pc:44, l:p.l.update(16,p.h.len() as u64).update(8,name)
+            .update(6,(p.l[6]+4) as u64), paid:p.paid+80, used:p.used+read_diag(pos).len()+2,
+            h:p.h.push(read_diag(pos)).push(cells(seq![102u8,110])), ..p }),
+{
+    hide(Plain::run);
+    hide(read_head_code);
+    let a = declaration_position(fs,bytes,p,pos,name);
+    let b = declaration_keyword(fs,bytes,a);
+    let q = declaration_name(fs,bytes,b);
+    a.chain(fs,bytes,13,b,24);
+    p.chain(fs,bytes,12,a,37);
+    q
+}
+}
+
+verus! {
+/// A declaration checks all earlier names, including names with a
+/// different handle but the same text. Only a miss allocates the table.
+#[verifier::spinoff_prover]
+proof fn declaration_find(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (z: (u64,Plain))
+    requires vars_code(fs), first_key_code(fs), helper_code(fs,bytes,w), w.neg == 0,
+        branch_stop(fs[27].code@,61), p.id == 27, p.pc == 53, p.depth == 4,
+        p.x == Words::Empty, p.l.len() == 30, indexed_slots(p.h,p.l[12]),
+        held(p.h,p.l[8]), p.h.len() < u64::MAX,
+    ensures ({
+        let j = z.0;
+        let q = z.1;
+        &&& slot_result(p.h,p.l[12],p.h[p.l[8] as int],j as int)
+        &&& if j < p.h[p.l[12] as int].len() {
+            branch_error(fs,bytes,p,(28+17*j) as nat,p.l[16],q)
+                && q == (Plain { pc:62, paid:p.paid+47+30*j, ..p })
+        } else {
+            p.run(fs,bytes,(25+17*j) as nat) == Turn::Go(q)
+                && q == (Plain { pc:68, paid:p.paid+37+30*j, h:p.h.push(seq![]),
+                    l:p.l.update(10,p.h.len() as u64).update(11,1), ..p })
+        }
+    }),
+{
+    hide(branch_error);
+    let name = p.l[8];
+    let table = p.l[12];
+    let j = slot_answer(p.h,table,name);
+    let e = Words::Empty;
+    let x = Words::Put(name,Box::new(Words::Put(table,Box::new(e))));
+    let a = Plain { pc:55, x, paid:p.paid+2, ..p };
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    let miss = j == p.h[table as int].len();
+    if miss { find_call(fs,bytes,a,table,name); }
+    else { read_key_hit(fs,bytes,a,table,name,j); }
+    let moves = ((if miss { 10int } else { 15 })+17*j) as nat;
+    let b = gave(a,j,e,a.paid+(if miss { 14nat } else { 26 })+30*j);
+    assert(a.run(fs,bytes,moves) == Turn::Go(b));
+    let c = Plain { pc:59, x:Words::Put(bit(miss),Box::new(e)), paid:b.paid+8, ..p };
+    assert(b.run(fs,bytes,3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,4); }
+    neg_call(fs,bytes,w,c,e,bit(miss));
+    let d = gave(c,bit(!miss),e,c.paid+7);
+    b.chain(fs,bytes,3,c,5);
+    a.chain(fs,bytes,moves,b,8);
+    p.chain(fs,bytes,2,a,moves+8);
+    if miss {
+        let q = vars_allocate(fs,bytes,d);
+        p.chain(fs,bytes,moves+10,d,5);
+        (j,q)
+    } else {
+        let t = Plain { pc:61, paid:d.paid+1, ..p };
+        assert(d.run(fs,bytes,1) == Turn::Go(t)) by { reveal_with_fuel(Plain::run,2); }
+        p.chain(fs,bytes,moves+10,d,1);
+        let q = branch_failure(fs,bytes,t);
+        branch_chain(fs,bytes,p,t,moves+11,2,p.l[16],q);
+        (j,q)
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn declaration_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, pos: u64, name: u64) -> (z: (u64,Plain))
+    requires declaration_pair(p,pos,name), read_head_code(fs,bytes), identifier_code(fs,bytes,w),
+        first_key_code(fs), vars_code(fs), branch_stop(fs[27].code@,61),
+        p.h.len()+3 <= u64::MAX, p.l[1] == 41, 41 < p.h.len(),
+        valid_identifier(p.h,name,p.l[3],p.l[14]), indexed_slots(p.h,p.l[12]),
+    ensures ({
+        let j = z.0;
+        let q = z.1;
+        let d = p.h.len() as u64;
+        let g = p.h.push(read_diag(pos)).push(cells(seq![102u8,110]));
+        let l = p.l.update(16,d).update(8,name).update(6,(p.l[6]+4) as u64);
+        let used = p.used+read_diag(pos).len()+2;
+        let steps = identifier_steps(p.h,name,p.l[3],p.l[14])+17*(j as nat);
+        let ticks = p.paid+identifier_ticks(p.h,name,p.l[3],p.l[14])+30*j;
+        &&& slot_result(p.h,p.l[12],p.h[name as int],j as int)
+        &&& q.l[6] == p.l[6]+4 && q.l[8] == name && q.h[41] == p.h[41]
+        &&& q.h[d as int] == read_diag(pos) && q.used <= p.used+45
+        &&& if j < p.h[p.l[12] as int].len() {
+            branch_error(fs,bytes,p,86+steps,d,q)
+                && q == (Plain { pc:62, l, h:g, used, paid:ticks+138, ..p })
+        } else {
+            p.run(fs,bytes,83+steps) == Turn::Go(q)
+                && q == (Plain { pc:68, l:l.update(10,g.len() as u64).update(11,1),
+                    h:g.push(seq![]), used, paid:ticks+128, ..p })
+        }
+    }),
+        forall |k:int| 0 <= k < p.h.len() ==> #[trigger] z.1.h[k] == p.h[k],
+{
+    hide(Plain::run);
+    hide(branch_error);
+    hide(read_head_code);
+    hide(first_key_code);
+    hide(vars_code);
+    hide(helper_code);
+    hide(chars_code);
+    hide(identifier_head);
+    let a = declaration_read(fs,bytes,p,pos,name);
+    let ins = p.l[3];
+    let syn = p.l[14];
+    let diag = read_diag(pos);
+    let keyword = cells(seq![102u8,110]);
+    read_absent(p.h,ins,name,diag);
+    read_absent(p.h,syn,name,diag);
+    read_absent(p.h.push(diag),ins,name,keyword);
+    read_absent(p.h.push(diag),syn,name,keyword);
+    assert(valid_identifier(a.h,name,ins,syn));
+    let b = accept_name(fs,bytes,w,a);
+    let list = p.l[12];
+    let names = p.h[list as int];
+    assert forall |i:int| 0 <= i < names.len() implies
+        held(b.h,#[trigger] names[i]) && b.h[names[i] as int] == p.h[names[i] as int] by {
+        assert(held(p.h,names[i]));
+    }
+    assert(indexed_slots(b.h,b.l[12]));
+    let (j,q) = declaration_find(fs,bytes,w,b);
+    assert(slot_result(p.h,list,p.h[name as int],j as int)) by {
+        if j < names.len() { assert(b.h[names[j as int] as int] == p.h[names[j as int] as int]); }
+        assert forall |k:int| 0 <= k < j implies
+            p.h[#[trigger] names[k] as int] != p.h[name as int] by {
+            assert(b.h[names[k] as int] != b.h[name as int]);
+        }
+    }
+    let n = identifier_steps(p.h,name,ins,syn);
+    p.chain(fs,bytes,49,a,9+n);
+    if j < names.len() {
+        branch_chain(fs,bytes,p,b,58+n,(28+17*j) as nat,p.h.len() as u64,q);
+    } else {
+        p.chain(fs,bytes,58+n,b,(25+17*j) as nat);
+    }
+    crate::business_bounds::decimal_word(pos);
+    assert(read_diag(pos).len() <= 43);
+    assert forall |k:int| 0 <= k < p.h.len() implies #[trigger] q.h[k] == p.h[k] by {}
     (j,q)
 }
 }
