@@ -306,6 +306,25 @@ fn clip_then_add(h:&mut H,m:&mut ReplayHeap,d:usize,s:usize,k:usize)->(ok:bool)
 }
 }
 verus! {
+spec fn power10(x:u64)->bool decreases x {
+    x==1 || (x>=10 && x%10==0 && power10(x/10))
+}
+proof fn bound(n:u64,p:u64)
+    requires p>0,n/p<10,
+    ensures n<10*p,
+{
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(n as int,p as int);
+    vstd::arithmetic::div_mod::lemma_mod_bound(n as int,p as int);
+    vstd::arithmetic::mul::lemma_mul_inequality((n/p) as int,9,p as int);
+}
+proof fn witness_11()
+    ensures 11u64/11u64<10,scaled(11,11),decimal(11)==tail(11,11),!power10(11),
+{
+    reveal_with_fuel(tail,4);
+    reveal_with_fuel(decimal,4);
+    assert(ext_equal(decimal(11),tail(11,11)));
+    assert(ext_equal(decimal(11),decimal(1).drop_last()+tail(11,11)));
+}
 spec fn lower_place(scale:u64)->u64 { scale/10 }
 spec fn tail(n:u64,p:u64)->Seq<u8> decreases p {
     if p==0 { Seq::empty() }
@@ -746,13 +765,13 @@ let a=s0;let b=s1;let s0=a.wrapping_add(b);
 let a=s0;self.memory=a;
 let s0=0u64;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures *final(self)==*old(self),out>0,scaled(r0,out),decimal(r0)==tail(r0,out),))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures *final(self)==*old(self),out>0,scaled(r0,out),power10(out),r0<10*out,(r0==0 ==> out==1),(r0>0 ==> out<=r0),decimal(r0)==tail(r0,out),))]
 fn decimal_scale(&mut self,mut r0:u64,)->u64{
 let mut r1=0u64;
 let s0=1u64;
 r1=s0;
 proof! {base_scale(r0);}
-#[cfg_attr(verus_keep_ghost, verus_spec(invariant *self==*old(self),scaled(r0,r1),ensures decimal(r0)==tail(r0,r1),decreases u64::MAX-r1,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant *self==*old(self),scaled(r0,r1),power10(r1),r1==1 || r1<=r0,ensures r0<10*r1, decimal(r0)==tail(r0,r1),decreases u64::MAX-r1,))]
 loop{
 let s0=r0;
 let s1=r1;
@@ -760,12 +779,12 @@ let a=s0;let b=s1;let s0=a/b;
 let s1=10u64;
 let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
 if s0!=0{
-proof! {stop_scale(r0,r1);}
+proof! {stop_scale(r0,r1); bound(r0,r1);}
 break;
 }
 let s0=r1;
 let s1=10u64;
-proof! {next_scale(r0,r1);}
+proof! {next_scale(r0,r1); assert(power10((10*r1) as u64));}
 let a=s0;let b=s1;let s0=a.wrapping_mul(b);
 r1=s0;
 }
