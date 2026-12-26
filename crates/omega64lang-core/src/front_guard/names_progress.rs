@@ -1797,6 +1797,7 @@ proof fn lex_comment(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, i:
 }
 
 verus! {
+#[verifier::spinoff_prover]
 proof fn lex_plain(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, i: int) -> (q: Plain)
     requires 9 < fs.len(), space_code(fs, 4), lex_head(fs[9].code@), lex_frame(p, s, i),
         p.pc == 40, i < s.len(), p.l[3] == s[i] as u64, s[i] != 64 && s[i] != 96,
