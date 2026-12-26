@@ -8428,3 +8428,547 @@ pub(super) proof fn control_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, po
     q
 }
 }
+
+verus! {
+/// These two control words use the same output helper, with six bytes
+/// before the newline in both cases.
+pub(super) open spec fn branch_literal(k: u64) -> Seq<u8> {
+    if k == 2 { seq![b'}',b'e',b'l',b's',b'e',b'{'] }
+    else { seq![b'b',b'r',b'e',b'a',b'k',b';'] }
+}
+
+pub(super) open spec fn branch_site(c: Seq<Instruction>, bytes: Seq<u8>, i: int, k: u64) -> bool {
+    &&& 0 <= i && i+4 < c.len()
+    &&& c[i].kind == Kind::Local(Local::Get(1))
+    &&& column_text(c[i+1].kind,bytes,branch_literal(k))
+    &&& c[i+2].kind == Kind::Call(13) && c[i+3].kind == Kind::Op(22)
+    &&& c[i+4].kind == Kind::End(None)
+}
+
+/// Load the diagnostic and stop. The stack must be empty on entry.
+pub(super) open spec fn branch_stop(c: Seq<Instruction>, i: int) -> bool {
+    &&& 0 <= i && i+1 < c.len()
+    &&& c[i].kind == Kind::Local(Local::Get(16)) && c[i+1].kind == Kind::Op(23)
+}
+
+pub(super) open spec fn branch_top(c: Seq<Instruction>, i: int) -> bool {
+    &&& 0 <= i && i+4 < c.len()
+    &&& c[i].kind == Kind::Local(Local::Get(27)) && c[i+1].kind == Kind::Local(Local::Get(27))
+    &&& c[i+2].kind == Kind::Op(13) && c[i+3].kind == Kind::Local(Local::Push(1))
+    &&& c[i+4].kind == Kind::Op(1)
+}
+
+pub(super) open spec fn else_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let c = fs[27].code@;
+    &&& 27 < fs.len() && 315 < c.len()
+    &&& c[287].kind == Kind::Local(Local::Get(27)) && c[288].kind == Kind::Op(13)
+    &&& c[289].kind == Kind::Call(0) && c[290].kind == Kind::If(294) && branch_stop(c,291)
+    &&& branch_top(c,294) && c[299].kind == Kind::Op(14)
+    &&& c[300].kind == Kind::If(304) && branch_stop(c,301)
+    &&& branch_top(c,304) && c[309].kind == Kind::Local(Local::Push(2))
+    &&& c[310].kind == Kind::Op(15) && branch_site(c,bytes,311,2)
+}
+
+pub(super) open spec fn break_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let c = fs[27].code@;
+    &&& 27 < fs.len() && 379 < c.len()
+    &&& c[351].kind == Kind::Local(Local::Push(0)) && c[352].kind == Kind::Local(Local::Set(26))
+    &&& c[353].kind == Kind::Loop && c[354].kind == Kind::Local(Local::Get(26))
+    &&& c[355].kind == Kind::Local(Local::Get(27)) && c[356].kind == Kind::Op(13)
+    &&& c[357].kind == Kind::Op(10) && c[358].kind == Kind::If(362) && branch_stop(c,359)
+    &&& c[362].kind == Kind::Local(Local::Get(27)) && c[363].kind == Kind::Local(Local::Get(26))
+    &&& c[364].kind == Kind::Op(14) && c[365].kind == Kind::Local(Local::Push(1))
+    &&& c[366].kind == Kind::Op(10) && c[367].kind == Kind::If(370)
+    &&& c[368].kind == Kind::Break(375)
+    &&& c[370].kind == Kind::Local(Local::Get(26)) && c[371].kind == Kind::Local(Local::Push(1))
+    &&& c[372].kind == Kind::Op(0) && c[373].kind == Kind::Local(Local::Set(26))
+    &&& c[374].kind == Kind::End(Some(353)) && branch_site(c,bytes,375,5)
+}
+
+pub(super) open spec fn branch_out(h: Seq<Seq<u64>>, k: u64) -> Seq<Seq<u64>> {
+    let text = cells(branch_literal(k));
+    h.push(text).update(41,(h[41]+text).push(10))
+}
+
+#[verifier::spinoff_prover]
+proof fn branch_line(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: u64) -> (q: Plain)
+    requires p.id == 27, p.depth == 4, p.x == Words::Empty, p.l.len() == 30, p.l[1] == 41,
+        (k == 2 && p.pc == 311) || (k == 5 && p.pc == 375),
+        41 < p.h.len() < u64::MAX, nt_helpers(fs), 27 < fs.len(),
+        branch_site(fs[27].code@,bytes,p.pc as int,k),
+    ensures p.run(fs,bytes,18) == Turn::Go(q),
+        q == (Plain { pc:(p.pc+5) as usize, h:branch_out(p.h,k), paid:p.paid+22,
+            used:p.used+13, ..p }),
+{
+    hide(nt_helpers);
+    let t = p.h.len() as u64;
+    let x = Words::Put(t,Box::new(Words::Put(41,Box::new(Words::Empty))));
+    let a = Plain { pc:(p.pc+2) as usize, h:p.h.push(cells(branch_literal(k))), x,
+        paid:p.paid+2, used:p.used+6, ..p };
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    let b = nt_line(fs,bytes,a,t);
+    let q = Plain { pc:(p.pc+5) as usize, h:b.h, paid:b.paid+2, used:b.used, ..p };
+    assert(b.run(fs,bytes,2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,3); }
+    a.chain(fs,bytes,14,b,2);
+    p.chain(fs,bytes,2,a,16);
+    q
+}
+
+proof fn branch_failure(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires p.id == 27, p.pc <= 359, p.x == Words::Empty, p.l.len() == 30,
+        27 < fs.len(), branch_stop(fs[27].code@,p.pc as int),
+    ensures p.run(fs,bytes,2) == Turn::Fail(p.l[16],q),
+        p.run(fs,bytes,1) == Turn::Go(before_control_fail(q)),
+        before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.l[16],q),
+        q == (Plain { pc:(p.pc+1) as usize, paid:p.paid+3, ..p }),
+{
+    let q = Plain { pc:(p.pc+1) as usize, paid:p.paid+3, ..p };
+    assert(p.run(fs,bytes,1) == Turn::Go(before_control_fail(q))) by { reveal_with_fuel(Plain::run,2); }
+    assert(p.run(fs,bytes,2) == Turn::Fail(p.l[16],q)) by { reveal_with_fuel(Plain::run,3); }
+    q
+}
+}
+
+verus! {
+/// PC353 checks for exhaustion before reading the current marker.
+/// The mismatch case advances exactly one slot.
+#[verifier::spinoff_prover]
+proof fn break_step(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: int) -> (q: Plain)
+    requires break_code(fs,bytes), p.id == 27, p.pc == 353, p.x == Words::Empty, p.l.len() == 30,
+        held(p.h,p.l[27]), p.l[26] == i, 0 <= i <= p.h[p.l[27] as int].len() <= 64,
+    ensures ({
+        let s = p.h[p.l[27] as int];
+        if i == s.len() {
+            &&& p.run(fs,bytes,8) == Turn::Fail(p.l[16],q)
+            &&& q == (Plain { pc:360, paid:p.paid+14, ..p })
+            &&& p.run(fs,bytes,7) == Turn::Go(before_control_fail(q))
+            &&& before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.l[16],q)
+        } else if s[i] == 1 {
+            &&& p.run(fs,bytes,13) == Turn::Go(q)
+            &&& q == (Plain { pc:375, paid:p.paid+23, ..p })
+        } else {
+            &&& p.run(fs,bytes,17) == Turn::Go(q)
+            &&& q == (Plain { l:p.l.update(26,(i+1) as u64), paid:p.paid+30, ..p })
+        }
+    }),
+{
+    let s = p.h[p.l[27] as int];
+    let a = Plain { pc:if i == s.len() { 359 } else { 362 }, paid:p.paid+11, ..p };
+    assert(p.run(fs,bytes,6) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,7); }
+    if i == s.len() {
+        let q = branch_failure(fs,bytes,a);
+        p.chain(fs,bytes,6,a,1);
+        p.chain(fs,bytes,6,a,2);
+        return q;
+    }
+    let b = Plain { pc:365, paid:a.paid+6, x:Words::Put(s[i],Box::new(Words::Empty)), ..a };
+    assert(a.run(fs,bytes,3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,4); }
+    let c = Plain { pc:if s[i] == 1 { 368 } else { 370 }, paid:b.paid+6, ..a };
+    assert(b.run(fs,bytes,3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,4); }
+    a.chain(fs,bytes,3,b,3);
+    p.chain(fs,bytes,6,a,6);
+    if s[i] == 1 {
+        let q = Plain { pc:375, ..c };
+        assert(c.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+        p.chain(fs,bytes,12,c,1);
+        q
+    } else {
+        let q = Plain { l:p.l.update(26,(i+1) as u64), paid:p.paid+30, ..p };
+        assert(c.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+        p.chain(fs,bytes,12,c,5);
+        q
+    }
+}
+
+/// The result j is derived by the trace. j == len denotes exhaustion.
+/// No prior marker between i and j can be a loop.
+pub(super) open spec fn loop_stop(s: Seq<u64>, i: int, j: int) -> bool {
+    &&& 0 <= i <= j <= s.len()
+    &&& j < s.len() ==> s[j] == 1
+    &&& forall |t:int| i <= t < j ==> #[trigger] s[t] != 1
+}
+
+#[verifier::spinoff_prover]
+proof fn break_scan(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: int) -> (z: (int, Plain))
+    requires break_code(fs,bytes), p.id == 27, p.pc == 353, p.x == Words::Empty, p.l.len() == 30,
+        held(p.h,p.l[27]), p.l[26] == i, 0 <= i <= p.h[p.l[27] as int].len() <= 64,
+    ensures ({
+        let s = p.h[p.l[27] as int];
+        let j = z.0;
+        let q = z.1;
+        let l = p.l.update(26,j as u64);
+        &&& loop_stop(s,i,j)
+        &&& if j == s.len() {
+            &&& p.run(fs,bytes,(17*(j-i)+8) as nat) == Turn::Fail(p.l[16],q)
+            &&& q == (Plain { pc:360, l, paid:p.paid+30*(j-i)+14, ..p })
+            &&& p.run(fs,bytes,(17*(j-i)+7) as nat) == Turn::Go(before_control_fail(q))
+            &&& before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.l[16],q)
+        } else {
+            &&& p.run(fs,bytes,(17*(j-i)+13) as nat) == Turn::Go(q)
+            &&& q == (Plain { pc:375, l, paid:p.paid+30*(j-i)+23, ..p })
+        }
+    }),
+    decreases p.h[p.l[27] as int].len()-i,
+{
+    hide(Plain::run);
+    hide(Plain::turn);
+    hide(before_control_fail);
+    hide(break_code);
+    let s = p.h[p.l[27] as int];
+    let a = break_step(fs,bytes,p,i);
+    if i == s.len() || s[i] == 1 {
+        assert(ext_equal(p.l.update(26,i as u64),p.l));
+        return (i,a);
+    }
+    let (j,q) = break_scan(fs,bytes,a,i+1);
+    assert(loop_stop(s,i+1,j));
+    assert forall |t:int| i <= t < j implies #[trigger] s[t] != 1 by {
+        if t != i { assert(i+1 <= t); }
+    }
+    assert(ext_equal(a.l.update(26,j as u64),p.l.update(26,j as u64)));
+    if j == s.len() {
+        p.chain(fs,bytes,17,a,(17*(j-i-1)+7) as nat);
+        p.chain(fs,bytes,17,a,(17*(j-i-1)+8) as nat);
+    } else {
+        p.chain(fs,bytes,17,a,(17*(j-i-1)+13) as nat);
+    }
+    (j,q)
+}
+}
+
+verus! {
+/// A failing run alone is insensitive to unused steps. Keep the last
+/// successful state as well as the actual diagnostic instruction.
+pub(super) open spec fn branch_error(fs: Seq<Function>, bytes: Seq<u8>, p: Plain,
+    steps: nat, d: u64, q: Plain) -> bool {
+    &&& steps > 0
+    &&& p.run(fs,bytes,steps) == Turn::Fail(d,q)
+    &&& p.run(fs,bytes,(steps-1) as nat) == Turn::Go(before_control_fail(q))
+    &&& before_control_fail(q).turn(fs,bytes) == Turn::Fail(d,q)
+}
+
+proof fn branch_chain(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, a: Plain,
+    i: nat, j: nat, d: u64, q: Plain)
+    requires p.run(fs,bytes,i) == Turn::Go(a), branch_error(fs,bytes,a,j,d,q),
+    ensures branch_error(fs,bytes,p,i+j,d,q),
+{
+    hide(Plain::run);
+    p.chain(fs,bytes,i,a,j);
+    p.chain(fs,bytes,i,a,(j-1) as nat);
+}
+
+#[verifier::spinoff_prover]
+proof fn branch_guard(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires body_scan_code(fs), control_code(fs,bytes), super::neg_code(fs,0),
+        p.id == 27, p.pc == 211, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        p.l[19] == 2 || p.l[19] == 5, held(p.h,p.l[27]),
+        p.h[p.l[27] as int].len() <= u64::MAX,
+    ensures (if p.l[18] != 0 {
+        branch_error(fs,bytes,p,25,p.l[16],q) && q == (Plain { pc:231, paid:p.paid+49, ..p })
+    } else if p.h[p.l[27] as int].len() > 64 {
+        branch_error(fs,bytes,p,44,p.l[16],q) && q == (Plain { pc:281, paid:p.paid+82, ..p })
+    } else if p.l[19] == 2 {
+        p.run(fs,bytes,46) == Turn::Go(q) && q == (Plain { pc:287, paid:p.paid+86, ..p })
+    } else {
+        p.run(fs,bytes,58) == Turn::Go(q) && q == (Plain { pc:351, paid:p.paid+107, ..p })
+    }),
+{
+    hide(Plain::run);
+    hide(Plain::turn);
+    hide(before_control_fail);
+    hide(control_lines);
+    let a = control_height(fs,bytes,p);
+    if p.l[18] != 0 { return a; }
+    assert(ext_equal(p.l.update(18,0),p.l));
+    let b = end_compare(fs,bytes,a,6,251);
+    let c = end_compare(fs,bytes,b,0,263);
+    let e = end_compare(fs,bytes,c,1,275);
+    b.chain(fs,bytes,4,c,4);
+    a.chain(fs,bytes,4,b,8);
+    p.chain(fs,bytes,25,a,12);
+    let f = control_depth(fs,bytes,e);
+    if p.h[p.l[27] as int].len() > 64 {
+        branch_chain(fs,bytes,p,e,37,7,p.l[16],f);
+        return f;
+    }
+    p.chain(fs,bytes,37,e,5);
+    let g = end_compare(fs,bytes,f,2,316);
+    p.chain(fs,bytes,42,f,4);
+    if p.l[19] == 2 { return g; }
+    let h = end_compare(fs,bytes,g,3,338);
+    let r = end_compare(fs,bytes,h,4,347);
+    let q = end_compare(fs,bytes,r,5,380);
+    h.chain(fs,bytes,4,r,4);
+    g.chain(fs,bytes,4,h,8);
+    p.chain(fs,bytes,46,g,12);
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn marked_else(h: Seq<Seq<u64>>, n: int) -> Seq<Seq<u64>> {
+    h.update(n,h[n].update(h[n].len()-1,2))
+}
+
+/// Only the innermost marker is eligible. A second else must not
+/// fall back to an if further out.
+#[verifier::spinoff_prover]
+proof fn else_mark(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires else_code(fs,bytes), super::neg_code(fs,0),
+        p.id == 27, p.pc == 287, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        held(p.h,p.l[27]), p.h[p.l[27] as int].len() <= 64,
+    ensures ({
+        let n = p.l[27] as int;
+        let s = p.h[n];
+        if s.len() == 0 {
+            branch_error(fs,bytes,p,10,p.l[16],q) && q == (Plain { pc:292, paid:p.paid+15, ..p })
+        } else if s.last() != 0 {
+            branch_error(fs,bytes,p,17,p.l[16],q) && q == (Plain { pc:302, paid:p.paid+30, ..p })
+        } else {
+            p.run(fs,bytes,22) == Turn::Go(q)
+                && q == (Plain { pc:311, h:marked_else(p.h,n), paid:p.paid+42, ..p })
+        }
+    }),
+{
+    let n = p.l[27] as int;
+    let s = p.h[n];
+    let c = Plain { pc:289, x:Words::Put(s.len() as u64,Box::new(Words::Empty)), paid:p.paid+4, ..p };
+    assert(p.run(fs,bytes,2) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,3); }
+    let d = gave(c,if s.len() == 0 { 1 } else { 0 },Words::Empty,c.paid+7);
+    assert(c.run(fs,bytes,5) == Turn::Go(d)) by {
+        reveal_with_fuel(top,2);
+        reveal_with_fuel(Plain::run,6);
+    }
+    let a = Plain { pc:if s.len() == 0 { 291 } else { 294 }, paid:p.paid+12, ..p };
+    assert(d.run(fs,bytes,1) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,2); }
+    c.chain(fs,bytes,5,d,1);
+    p.chain(fs,bytes,2,c,6);
+    if s.len() == 0 {
+        let q = branch_failure(fs,bytes,a);
+        branch_chain(fs,bytes,p,a,8,2,p.l[16],q);
+        return q;
+    }
+    let x = Words::Put((s.len()-1) as u64,Box::new(Words::Put(p.l[27],Box::new(Words::Empty))));
+    let e = Plain { pc:299, x, paid:a.paid+10, ..p };
+    assert(a.run(fs,bytes,5) == Turn::Go(e)) by { reveal_with_fuel(Plain::run,6); }
+    let b = Plain { pc:if s.last() != 0 { 301 } else { 304 }, paid:e.paid+5, ..p };
+    assert(e.run(fs,bytes,2) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,3); }
+    a.chain(fs,bytes,5,e,2);
+    p.chain(fs,bytes,8,a,7);
+    if s.last() != 0 {
+        let q = branch_failure(fs,bytes,b);
+        branch_chain(fs,bytes,p,b,15,2,p.l[16],q);
+        return q;
+    }
+    let f = Plain { pc:309, x, paid:b.paid+10, ..p };
+    assert(b.run(fs,bytes,5) == Turn::Go(f)) by { reveal_with_fuel(Plain::run,6); }
+    let q = Plain { pc:311, h:marked_else(p.h,n), paid:f.paid+5, ..p };
+    assert(f.run(fs,bytes,2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,3); }
+    b.chain(fs,bytes,5,f,2);
+    p.chain(fs,bytes,15,b,7);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn else_body(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires else_code(fs,bytes), end_code(fs,bytes), super::neg_code(fs,0), nt_helpers(fs),
+        p.id == 27, p.pc == 287, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        p.l[19] == 2, p.l[1] == 41, 41 < p.h.len() < u64::MAX,
+        held(p.h,p.l[27]), p.h[p.l[27] as int].len() <= 64,
+    ensures ({
+        let n = p.l[27] as int;
+        let s = p.h[n];
+        if s.len() == 0 {
+            branch_error(fs,bytes,p,10,p.l[16],q) && q == (Plain { pc:292, paid:p.paid+15, ..p })
+        } else if s.last() != 0 {
+            branch_error(fs,bytes,p,17,p.l[16],q) && q == (Plain { pc:302, paid:p.paid+30, ..p })
+        } else {
+            p.run(fs,bytes,55) == Turn::Go(q)
+                && q == (Plain { pc:142, h:branch_out(marked_else(p.h,n),2),
+                    used:p.used+13, paid:p.paid+85, ..p })
+        }
+    }),
+{
+    hide(nt_helpers);
+    hide(branch_out);
+    hide(branch_error);
+    let s = p.h[p.l[27] as int];
+    let a = else_mark(fs,bytes,p);
+    if s.len() == 0 || s.last() != 0 { return a; }
+    let b = branch_line(fs,bytes,a,2);
+    let c = end_compare(fs,bytes,b,3,338);
+    let d = end_compare(fs,bytes,c,4,347);
+    let e = end_compare(fs,bytes,d,5,380);
+    let q = Plain { pc:142, ..e };
+    assert(e.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
+    d.chain(fs,bytes,4,e,3);
+    c.chain(fs,bytes,4,d,7);
+    b.chain(fs,bytes,4,c,11);
+    a.chain(fs,bytes,18,b,15);
+    p.chain(fs,bytes,22,a,33);
+    q
+}
+}
+
+verus! {
+/// Scan from the first slot, independently of the incoming scratch value.
+/// The successful branch exits the search, not the enclosing token reader.
+#[verifier::spinoff_prover]
+proof fn break_body(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (z: (int, Plain))
+    requires break_code(fs,bytes), end_code(fs,bytes), nt_helpers(fs),
+        p.id == 27, p.pc == 351, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        p.l[1] == 41, 41 < p.h.len() < u64::MAX,
+        held(p.h,p.l[27]), p.h[p.l[27] as int].len() <= 64,
+    ensures ({
+        let s = p.h[p.l[27] as int];
+        let j = z.0;
+        let q = z.1;
+        let l = p.l.update(26,j as u64);
+        &&& loop_stop(s,0,j)
+        &&& if j == s.len() {
+            branch_error(fs,bytes,p,(17*j+10) as nat,p.l[16],q)
+                && q == (Plain { pc:360, l, paid:p.paid+30*j+16, ..p })
+        } else {
+            p.run(fs,bytes,(17*j+36) as nat) == Turn::Go(q)
+                && q == (Plain { pc:142, l, h:branch_out(p.h,5),
+                    used:p.used+13, paid:p.paid+30*j+47, ..p })
+        }
+    }),
+{
+    hide(nt_helpers);
+    hide(branch_out);
+    let a = Plain { pc:353, l:p.l.update(26,0), paid:p.paid+2, ..p };
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    let (j,b) = break_scan(fs,bytes,a,0);
+    assert(ext_equal(a.l.update(26,j as u64),p.l.update(26,j as u64)));
+    if j == p.h[p.l[27] as int].len() {
+        branch_chain(fs,bytes,p,a,2,(17*j+8) as nat,p.l[16],b);
+        return (j,b);
+    }
+    let c = branch_line(fs,bytes,b,5);
+    let q = Plain { pc:142, ..c };
+    assert(c.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
+    b.chain(fs,bytes,18,c,3);
+    a.chain(fs,bytes,(17*j+13) as nat,b,21);
+    p.chain(fs,bytes,2,a,(17*j+34) as nat);
+    (j,q)
+}
+}
+
+verus! {
+/// Execute one original else or break. The index j is meaningful only
+/// on the break search path and is derived from the current nesting.
+/// The handle containing the diagnostic is fresh even in failure cases.
+#[verifier::spinoff_prover]
+pub(super) proof fn branch_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u64,
+    w: u64, k: u64) -> (z: (int, Plain))
+    requires body_scan_code(fs), read_head_code(fs,bytes), first_key_code(fs),
+        control_code(fs,bytes), else_code(fs,bytes), break_code(fs,bytes), nt_helpers(fs),
+        p.id == 27, p.pc == 142, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        held(p.h,p.l[5]), p.l[6]+1 < p.h[p.l[5] as int].len() <= u64::MAX,
+        p.h[p.l[5] as int][p.l[6] as int] == pos, p.h[p.l[5] as int][p.l[6]+1] == w,
+        held(p.h,w), control_key(k,p.h[w as int]), k == 2 || k == 5,
+        named_at(p.h,p.l[14],syntax_words()),
+        p.l[1] == 41, 41 < p.h.len(), p.h.len()+2 <= u64::MAX,
+        held(p.h,p.l[27]), p.l[27] != 41, p.h[p.l[27] as int].len() <= u64::MAX,
+    ensures ({
+        let n = p.l[27] as int;
+        let s = p.h[n];
+        let j = z.0;
+        let q = z.1;
+        let d = p.h.len() as u64;
+        let l = p.l.update(7,pos).update(15,w).update(6,(p.l[6]+2) as u64)
+            .update(16,d).update(19,k);
+        let h = p.h.push(read_diag(pos));
+        let used = p.used+read_diag(pos).len();
+        &&& if p.l[18] != 0 {
+            &&& branch_error(fs,bytes,p,(88+17*k) as nat,d,q)
+            &&& q == (Plain { pc:231, l, h, used, paid:p.paid+149+30*k, ..p })
+        } else if s.len() > 64 {
+            &&& branch_error(fs,bytes,p,(107+17*k) as nat,d,q)
+            &&& q == (Plain { pc:281, l, h, used, paid:p.paid+182+30*k, ..p })
+        } else if k == 2 {
+            if s.len() == 0 {
+                branch_error(fs,bytes,p,153,d,q)
+                    && q == (Plain { pc:292, l, h, used, paid:p.paid+261, ..p })
+            } else if s.last() != 0 {
+                branch_error(fs,bytes,p,160,d,q)
+                    && q == (Plain { pc:302, l, h, used, paid:p.paid+276, ..p })
+            } else {
+                p.run(fs,bytes,198) == Turn::Go(q)
+                    && q == (Plain { l, h:branch_out(marked_else(h,n),2),
+                        paid:p.paid+331, used:used+13, ..p })
+            }
+        } else {
+            let r = l.update(26,j as u64);
+            &&& loop_stop(s,0,j)
+            &&& if j == s.len() {
+                &&& 216+17*j <= 1313
+                &&& branch_error(fs,bytes,p,(216+17*j) as nat,d,q)
+                &&& q == (Plain { pc:360, l:r, h, used, paid:p.paid+373+30*j, ..p })
+            } else {
+                &&& 242+17*j <= 1313
+                &&& p.run(fs,bytes,(242+17*j) as nat) == Turn::Go(q)
+                &&& q == (Plain { l:r, h:branch_out(h,5), paid:p.paid+404+30*j, used:used+13, ..p })
+            }
+        }
+        &&& body_preserved(p,q)
+        &&& q.l[6] == p.l[6]+2 && q.l[16] == d && q.h[d as int] == read_diag(pos)
+        &&& q.h.len() <= p.h.len()+2 && q.used <= p.used+56 && q.paid <= p.paid+2294
+        &&& q.pc != 142 ==> q.h[41] == p.h[41] && q.h[n] == s
+        &&& q.pc == 142 ==> q.h[41] == (p.h[41]+cells(branch_literal(k))).push(10)
+            && q.h[n] == (if k == 2 { s.update(s.len()-1,2) } else { s })
+    }),
+{
+    hide(Plain::run);
+    hide(Plain::turn);
+    hide(branch_error);
+    hide(body_scan_code);
+    hide(control_code);
+    hide(nt_helpers);
+    hide(else_code);
+    hide(break_code);
+    hide(first_key_code);
+    hide(control_key);
+    hide(branch_literal);
+    assert(end_code(fs,bytes)) by { reveal(control_code); }
+    let a = control_enter(fs,bytes,p,pos,w,k);
+    let n = p.l[27] as int;
+    let s = p.h[n];
+    let d = p.h.len() as u64;
+    assert(a.h[n] == s);
+    let b = branch_guard(fs,bytes,a);
+    let count = (63+17*k) as nat;
+    crate::business_bounds::decimal_word(pos);
+    assert(read_diag(pos).len() <= 43);
+    if p.l[18] != 0 {
+        branch_chain(fs,bytes,p,a,count,25,d,b);
+        return (0,b);
+    }
+    if s.len() > 64 {
+        branch_chain(fs,bytes,p,a,count,44,d,b);
+        return (0,b);
+    }
+    if k == 2 {
+        p.chain(fs,bytes,count,a,46);
+        let q = else_body(fs,bytes,b);
+        if s.len() == 0 {
+            branch_chain(fs,bytes,p,b,143,10,d,q);
+        } else if s.last() != 0 {
+            branch_chain(fs,bytes,p,b,143,17,d,q);
+        } else {
+            p.chain(fs,bytes,143,b,55);
+        }
+        (0,q)
+    } else {
+        p.chain(fs,bytes,count,a,58);
+        let (j,q) = break_body(fs,bytes,b);
+        if j == s.len() {
+            branch_chain(fs,bytes,p,b,206,(17*j+10) as nat,d,q);
+        } else {
+            p.chain(fs,bytes,206,b,(17*j+36) as nat);
+        }
+        (j,q)
+    }
+}
+}
