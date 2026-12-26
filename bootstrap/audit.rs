@@ -122,7 +122,7 @@ fn binding_error(error: omega64lang_core::procedure_render::BindingFault, user: 
 
 // A stopped model returns a fault. Generated code prints the diagnostic
 // at the first fault and exits. Only erase complete, single annotations.
-// verus-boundary b108f80195e60b66e2b0517e1bc40da41aba369af53d52bc377378b7aa0afa20 用单条注解判据投影固定源码，故障返回替换为对应诊断和退出文字，主机负责映射。
+// verus-boundary c6482d753b13a4ffc7214b1fc9b764945faa8959a9bdd497419c4562c6f9c13a 主机按单条注解投影固定源码，把首错停止及后续返回或退循环映射为生成器的诊断和退出。
 fn project_methods(
     body: &str, diagnostics: &[(&str, &str)], counts: (usize, usize, usize),
 ) -> Result<String, String> {
@@ -144,7 +144,7 @@ fn project_methods(
                 return Err(invalid.into());
             }
             proofs += 1;
-        } else if line == "if self.fault!=0 {return 0;}" {
+        } else if line == "if self.fault!=0 {return 0;}" || line == "if self.fault!=0 {break;}" {
             returns += 1;
         } else if line.starts_with("{self.fault=") {
             let &(stop, message) = stops.next().ok_or(invalid)?;
@@ -168,8 +168,8 @@ fn project_methods(
     Ok(out)
 }
 
-// verus-boundary 7ae055a15daacafb589a7e91f25260bd4e99c88057ce0398afafa36915597b61 选取独立证明的方法体，按生成器固定格式分成连续区间。
-fn runtime_methods() -> Result<[String; 4], String> {
+// verus-boundary 578ba1d1d889213153d335247c600d3687276f0fa6dd62cd00cf5500ff298304 主机按生成器顺序切分独立证明的数值、栈、缓冲区、扣费与复制方法。
+fn runtime_methods() -> Result<[String; 6], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
     let (_, body) = numeric.split_once("\nimpl H {\n").ok_or(invalid)?;
@@ -187,19 +187,25 @@ fn runtime_methods() -> Result<[String; 4], String> {
     let buffers = include_str!("../crates/omega64lang-core/src/procedure_render/buffers.rs");
     let (_, body) = buffers.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
     let body = body.strip_suffix("}\n").ok_or(invalid)?;
-    let cells = project_methods(body, &[("{self.fault=5;return 0;}", "invalid byte")], (9, 7, 0))?;
-    Ok([stack, cells, binary, arm])
+    let mut cells = project_methods(body, &[
+        ("{self.fault=5;return 0;}", "invalid byte"),
+        ("{self.fault=6;return 0;}", "memory limit"),
+        ("{self.fault=5;return 0;}", "invalid byte"),
+    ], (13, 9, 3))?;
+    let mut charge = cells.split_off(cells.find("\nfn charge(").ok_or(invalid)? + 1);
+    let append = charge.split_off(charge.find("\nfn append(").ok_or(invalid)? + 1);
+    Ok([stack, charge, cells, append, binary, arm])
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary b9d24fd0954fb65a2192274567b56e6220369e8e72dbe238d874ed7b57c517bd 按生成器的行格式定位数值、栈、计步与缓冲区方法，依序交给已核验的首差判据。
+// verus-boundary a5f80ce41ab3265124203ac964137b049597cf3e28ea52d0ea60f21ed48842b6 主机定位运行库方法的起止行，依次交给已核验的首差判据核对到原文件偏移。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
-    let labels: [&[u8]; 9] = [
+    let labels: [&[u8]; 11] = [
         b"impl H{\n", b"fn tick(", b"fn p(", b"fn take(", b"fn charge(",
-        b"fn stream_slot(", b"fn append(", b"fn binary(", b"fn op(",
+        b"fn fresh(", b"fn stream_slot(", b"fn append(", b"fn cut_data(", b"fn binary(", b"fn op(",
     ];
-    let mut positions = [(0, 0); 9];
+    let mut positions = [(0, 0); 11];
     let mut next = 0;
     let mut offset = 0;
     for (row, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -211,11 +217,13 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
         offset += line.len();
     }
     if next != labels.len() { return Err(invalid(offset)); }
-    let [stack, cells, binary, arm] = runtime_methods()?;
-    let [owner, tick, _, _, charge, stream, append, start, op] = positions;
+    let [stack, fee, cells, copying, binary, arm] = runtime_methods()?;
+    let [owner, tick, _, _, charge, fresh, stream, append, cut, start, op] = positions;
     if tick.1 != owner.1 + labels[0].len() { return Err(invalid(tick.1)); }
     compare_at("program.rs H::tick/p/take", stack.as_bytes(), &prefix[tick.1..charge.1], tick.0, tick.1)?;
+    compare_at("program.rs H::charge", fee.as_bytes(), &prefix[charge.1..fresh.1], charge.0, charge.1)?;
     compare_at("program.rs H::buffers", cells.as_bytes(), &prefix[stream.1..append.1], stream.0, stream.1)?;
+    compare_at("program.rs H::append/copy", copying.as_bytes(), &prefix[append.1..cut.1], append.0, append.1)?;
     compare_at("program.rs H::binary", binary.as_bytes(), &prefix[start.1..op.1], start.0, start.1)?;
     let dispatch = &prefix[op.1..];
     compare_at("program.rs H::op", arm.as_bytes(), &dispatch[..arm.len().min(dispatch.len())], op.0, op.1)

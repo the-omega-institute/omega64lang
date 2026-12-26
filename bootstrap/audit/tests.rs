@@ -344,7 +344,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         include_str!("../self.o64"),
         include_str!("../compile.o64"),
     );
-    let [stack, cells, method, arm] = super::runtime_methods().unwrap();
+    let [stack, charge, cells, append, method, arm] = super::runtime_methods().unwrap();
     let changed = method.replacen("a^b", "a|b", 1);
     let save = "`program.nodes` nodes save";
     for (body, replacement, expected) in [
@@ -353,7 +353,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
         (&changed, save, Some("program.rs H::binary: line ")),
     ] {
-        let prefix = format!("impl H{{\n{stack}fn charge(&mut self,){{}}\n{cells}fn append(&mut self,){{}}\n{body}{arm}0}}\n}}\n");
+        let prefix = format!("impl H{{\n{stack}{charge}fn fresh(&mut self,){{}}\n{cells}{append}fn cut_data(&mut self,){{}}\n{body}{arm}0}}\n}}\n");
         let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
         let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
         let input = text.as_bytes();
@@ -2247,11 +2247,16 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
 
 #[test]
 fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
-    let [stack, cells, method, arm] = super::runtime_methods().unwrap();
-    let prefix = format!("header\nimpl H{{\n{stack}fn charge(&mut self,){{}}\n{cells}fn append(&mut self,){{}}\n{method}{arm}0}}\n}}\n");
+    let [stack, charge, cells, append, method, arm] = super::runtime_methods().unwrap();
+    let prefix = format!("header\nimpl H{{\n{stack}{charge}fn fresh(&mut self,){{}}\n{cells}{append}fn cut_data(&mut self,){{}}\n{method}{arm}0}}\n}}\n");
     super::check_runtime(prefix.as_bytes()).unwrap();
     for (from, to, subject) in [
         ("a^b", "a|b", "binary"),
+        ("let s0=self.memory;", "let s0=0u64;", "charge"),
+        ("let s0=8u64;\nlet s0=self.charge(", "let s0=7u64;\nlet s0=self.charge(", "append/copy"),
+        ("let s0=1u64;\nlet s0=self.charge(", "let s0=0u64;\nlet s0=self.charge(", "append/copy"),
+        ("let s1=self.raw(s1,s2,);\nlet s0=self.append(", "let s1=self.raw(s1,s0,);\nlet s0=self.append(", "append/copy"),
+        ("let s0=255u64;\nlet s1=r1;", "let s0=256u64;\nlet s1=r1;", "append/copy"),
         ("let s0=255u64;", "let s0=256u64;", "buffers"),
         ("let s1=3u64;", "let s1=2u64;", "buffers"),
         ("self.heap[a as usize]==self.heap[b", "self.heap[a as usize]!=self.heap[b", "buffers"),
@@ -2273,17 +2278,17 @@ fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
         let err = super::check_runtime(changed.as_bytes()).unwrap_err();
         assert!(err.starts_with(&format!("program.rs H::{subject}: line {line}, byte {first}:")), "{err}");
     }
-    let short = format!("impl H{{\n{stack}fn charge(&mut self,){{}}\n{cells}fn append(&mut self,){{}}\n{method}{}", arm.trim_end());
+    let short = format!("impl H{{\n{stack}{charge}fn fresh(&mut self,){{}}\n{cells}{append}fn cut_data(&mut self,){{}}\n{method}{}", arm.trim_end());
     assert!(super::check_runtime(short.as_bytes()).unwrap_err().ends_with("got EOF"));
     super::check_runtime(prefix.as_bytes()).unwrap();
 }
 
 #[test]
 fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
-    let [stack, cells, method, arm] = super::runtime_methods().unwrap();
+    let [stack, charge, cells, append, method, arm] = super::runtime_methods().unwrap();
     let owner = "impl H{\n";
-    let next = "fn charge(&mut self,){}\n";
-    let append = "fn append(&mut self,){}\n";
+    let next = format!("{charge}fn fresh(&mut self,){{}}\n");
+    let append = format!("{append}fn cut_data(&mut self,){{}}\n");
     let start = format!("{owner}{stack}{next}{cells}{append}");
     for prefix in [
         format!("{stack}{next}{method}{arm}"), format!("{start}{arm}"), format!("{start}{method}"),
@@ -2296,6 +2301,8 @@ fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
         format!("{owner}{stack}{next}{append}{method}{arm}"),
         format!("{owner}{stack}{next}{cells}{method}{arm}"),
         format!("{owner}{stack}{next}{cells}{cells}{append}{method}{arm}"),
+        format!("{owner}{stack}{next}{cells}{append}{append}{method}{arm}"),
+        format!("{owner}{stack}{cells}{append}{method}{arm}"),
     ] {
         let file = format!("{prefix}// o64 user functions\n{start}{method}{arm}");
         let rust = file.as_bytes();
