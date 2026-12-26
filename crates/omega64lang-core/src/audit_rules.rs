@@ -246,6 +246,7 @@ proof fn ascii_len(s: &str)
     ensures s.spec_bytes().len() == s@.len(),
         s@.len() > 0 ==> s.spec_bytes()[0] == s@[0] as u8,
         s@.len() > 1 ==> s.spec_bytes()[1] == s@[1] as u8,
+        forall |j:int| 0 <= j < s@.len() ==> #[trigger] s.spec_bytes()[j] == s@[j] as u8,
 {
     assert(vstd::string::is_ascii(s));
     vstd::string::is_ascii_spec_bytes(s);
@@ -261,6 +262,14 @@ pub(crate) proof fn rule_width(i: int)
         97 <= WORD_RULES@[i].0.spec_bytes()[0] <= 122,
         (WORD_RULES@[i].0.spec_bytes()[0] == 101 <==> i == 10),
         i == 10 ==> WORD_RULES@[i].0.spec_bytes().len() == 2 && WORD_RULES@[i].0.spec_bytes()[1] == 113,
+        ({
+            let w = WORD_RULES@[i].0.spec_bytes();
+            &&& w.len() <= 5 && w[0] != b'h'
+            &&& (w[0] == b'l' <==> i == 11)
+            &&& (w[0] == b'm' && w[1] == b'e' <==> i == 7)
+            &&& (i == 11 ==> w == seq![b'l',b't'])
+            &&& (i == 7 ==> w == seq![b'm',b'e',b'e',b't'])
+        }),
 {
     let (name, expr) = WORD_RULES@[i];
     if i == 0 { reveal_strlit("plus"); reveal_strlit("a.wrapping_add(b)"); ascii_len(name); ascii_len(expr); }
@@ -275,6 +284,8 @@ pub(crate) proof fn rule_width(i: int)
     else if i == 9 { reveal_strlit("xor"); reveal_strlit("a^b"); ascii_len(name); ascii_len(expr); }
     else if i == 10 { reveal_strlit("eq"); reveal_strlit("if a==b {1u64}else{0u64}"); ascii_len(name); ascii_len(expr); }
     else { reveal_strlit("lt"); reveal_strlit("if a<b {1u64}else{0u64}"); ascii_len(name); ascii_len(expr); }
+    if i == 7 { assert(ext_equal(name.spec_bytes(),seq![b'm',b'e',b'e',b't'])); }
+    if i == 11 { assert(ext_equal(name.spec_bytes(),seq![b'l',b't'])); }
 }
 
 pub proof fn numeric_row(i: usize)

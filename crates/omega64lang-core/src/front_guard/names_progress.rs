@@ -7265,7 +7265,8 @@ proof fn binary_write(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: u64) -> (q
         p.l.len() == 30, p.l[1] == 41, p.l[18] <= 126, p.l[24] == 2, p.l[26] == 0,
         p.h.len()+4 <= u64::MAX, k < 15, p.l[25] == rule_give(k as int),
         p.l[29] == 3*k, 42 < p.l[3], p.l[4] == p.l[3]+1, entries(p.h,p.l[3] as int,15),
-    ensures p.leads(fs,bytes,Turn::Go(q)), ({
+    ensures p.run(fs,bytes,if p.l[25] == 0 {122nat} else {147nat}) == Turn::Go(q),
+        p.leads(fs,bytes,Turn::Go(q)), ({
         let d = p.l[18];
         let g = p.l[25];
         &&& q == (Plain { pc: 142, h: q.h, l: p.l.update(26,2).update(18,(d+g) as u64),
@@ -7289,6 +7290,7 @@ proof fn binary_write(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: u64) -> (q
     assert(a.h[n+1] == p.h[n+1] && a.h[t] == p.h[t]);
     assert(a.h[n+1][3*k+2] == t && a.h[t] == cells(rule_expr(k as int)));
     let q = op_emit(fs,bytes,a);
+    p.chain(fs,bytes,82,a,if g == 0 {40nat} else {65nat});
     assert(ext_equal(q.h[41],p.h[41]+binary_text(p.l[18],k)));
     assert forall |i:int| 0 <= i < p.h.len() && i != 41 implies #[trigger] q.h[i] == p.h[i] by {
         assert(q.h[i] == a.h[i] && a.h[i] == p.h[i]);
@@ -7327,6 +7329,7 @@ pub(super) proof fn binary_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p:
                 paid: cost+497, used: p.used+read_diag(pos).len(), ..p })
         } else {
             let d = (p.l[18]-2) as u64;
+            &&& p.run(fs,bytes,(422+17*(m+k)+25*g) as nat) == Turn::Go(q)
             &&& p.leads(fs,bytes,Turn::Go(q))
             &&& q == (Plain { l: l.update(26,2).update(18,(d+g) as u64), h: q.h,
                 paid: cost+688+34*g, used: p.used+read_diag(pos).len()+binary_cells(d,k), ..p })
@@ -7367,6 +7370,9 @@ pub(super) proof fn binary_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p:
     assert(body_preserved(p,q));
     body_retain(p,q,s);
     retain_entries(p.h,q.h,p.l[3] as int,15);
+    let steps = (290+17*(p.h[p.l[10] as int].len()+k)) as nat;
+    p.chain(fs,bytes,steps,a,10);
+    p.chain(fs,bytes,steps+10,b,if rule_give(k as int) == 0 {122nat} else {147nat});
     a.follow(fs,bytes,b,Turn::Go(q));
     p.follow(fs,bytes,a,Turn::Go(q));
     q
@@ -12307,6 +12313,7 @@ pub(super) proof fn cross_iteration(fs: Seq<Function>, bytes: Seq<u8>, w: Parser
         let word = cells(entry_word(s,i+1));
         let vars = entry_names(p.l[5],i,n,a);
         &&& p.run(fs,bytes,228) == Turn::Go(b) && entry_source(b,s,i,n,a)
+        &&& cross_saved(p,b) && b.h[f] == p.h[f].push(p.l[8]) && b.h[f+1] == p.h[f+1].push(p.l[9])
         &&& b.h[41] == p.h[41]+seq![115u64,48,125,10] && b.paid == p.paid+383
         &&& b.used == p.used+read_diag(native_spans(s,0)[z].0 as u64).len()+9
         &&& b.h.len() == p.h.len()+2 && b.h[name as int] == word
@@ -12322,6 +12329,7 @@ pub(super) proof fn cross_iteration(fs: Seq<Function>, bytes: Seq<u8>, w: Parser
         &&& r.id == 27 && r.pc == 142 && r.depth == 4 && r.x == Words::Empty && r.rest == p.rest
         &&& body_tables(r,s) && cross_tables(r,s) && cross_saved(p,r)
         &&& r.l[6] == 2*(i+5+n) && r.l[8] == name && r.l[9] == a
+        &&& r.l[10] == b.h.len()+2
         &&& (i+5+n < native_spans(s,0).len() ==> entry_first(r,p.l[5],s,i+5+n))
         &&& r.h[r.l[10] as int] == vars && r.h.len() <= p.h.len()+4*n+18 && r.used <= d.used+85
         &&& r.h[f] == p.h[f].push(p.l[8]) && r.h[f+1] == p.h[f+1].push(p.l[9])
@@ -12395,5 +12403,777 @@ proof fn cross_initial(fs: Seq<Function>, bytes: Seq<u8>, a: Plain, p: Plain,
     assert(ext_equal(cells(seq![b';']),seq![59u64]));
     super::number_progress::cells_same(entry_word(s,8),seq![b';']);
     assert(entry_first(p,p.l[5],s,8));
+}
+}
+
+verus! {
+/// A description of a word, checked against its spelling and the tables
+/// at the beginning of the segment. The call carries its declared arity.
+pub(super) enum WalkStep { Read(u64), Binary(u64), Call(u64,u64) }
+
+pub(super) open spec fn walk_frame(p: Plain, s: Seq<u8>) -> bool {
+    &&& p.id == 27 && p.pc == 142 && p.x == Words::Empty && p.depth == 4
+    &&& cross_tables(p,s) && body_tables(p,s)
+    &&& p.l[14] < p.l[10] && p.l[5] < p.l[8] < p.l[12] && p.l[9] <= 64
+    &&& p.h[p.l[12] as int].len() < u64::MAX && p.l[18] <= 128
+}
+
+/// The pending name and arity, locals, caller and original lookup areas
+/// are shared. In particular retaining the spelling alone is insufficient.
+pub(super) open spec fn walk_saved(p: Plain, q: Plain) -> bool {
+    &&& cross_slots(p,q) && q.rest == p.rest && p.h.len() <= q.h.len()
+    &&& q.l[8] == p.l[8] && q.l[9] == p.l[9] && q.l[10] == p.l[10] && q.l[27] == p.l[27]
+    &&& native_kept(p,q)
+}
+
+pub(super) open spec fn walk_code(fs: Seq<Function>, bytes: Seq<u8>, w: Parser) -> bool {
+    &&& binary_sites(fs,bytes,w) && first_body_code(fs,bytes) && read_head_code(fs,bytes)
+    &&& function_lookup_code(fs) && function_emit_code(fs,bytes)
+}
+
+pub(super) open spec fn walk_height(d: u64, op: WalkStep) -> u64 {
+    match op {
+        WalkStep::Read(_) => (d+1) as u64,
+        WalkStep::Binary(k) => (d-2+rule_give(k as int)) as u64,
+        WalkStep::Call(_,a) => (d-a+1) as u64,
+    }
+}
+
+pub(super) open spec fn walk_valid(p: Plain, s: Seq<u8>, i: int, d: u64, op: WalkStep) -> bool {
+    let word = cells(entry_word(s,i));
+    let v = p.h[p.l[10] as int];
+    let f = p.h[p.l[12] as int];
+    &&& 0 <= i < native_spans(s,0).len() && d <= 128
+    &&& match op {
+        WalkStep::Read(j) => {
+            &&& d < 128 && j < v.len() && cross_identifier(word)
+            &&& p.h[v[j as int] as int] == word
+            &&& forall |u:int| 0 <= u < j ==> p.h[#[trigger] v[u] as int] != word
+        },
+        WalkStep::Binary(k) => {
+            &&& 2 <= d && k < 15 && rule_take(k as int) == 2 && entry_word(s,i) == rule_name(k as int)
+            &&& forall |u:int| 0 <= u < k ==> #[trigger] rule_name(u) != entry_word(s,i)
+            &&& forall |u:int| 0 <= u < syntax_words().len() ==> #[trigger] syntax_words()[u] != entry_word(s,i)
+            &&& forall |u:int| 0 <= u < v.len() ==> p.h[#[trigger] v[u] as int] != word
+        },
+        WalkStep::Call(j,a) => {
+            &&& a <= d && d-a < 128 && j < f.len() && cross_identifier(word)
+            &&& p.h[f[j as int] as int] == word && p.h[p.l[13] as int][j as int] == a
+            &&& forall |u:int| 0 <= u < j ==> p.h[#[trigger] f[u] as int] != word
+            &&& forall |u:int| 0 <= u < v.len() ==> p.h[#[trigger] v[u] as int] != word
+        },
+    }
+}
+
+pub(super) open spec fn walk_plan(p: Plain, s: Seq<u8>, i: int, d: u64, ops: Seq<WalkStep>) -> bool
+    decreases ops.len()
+{
+    ops.len() == 0 || (walk_valid(p,s,i,d,ops[0])
+        && walk_plan(p,s,i+1,walk_height(d,ops[0]),ops.drop_first()))
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn walk_preserve(p: Plain, q: Plain, s: Seq<u8>)
+    requires walk_frame(p,s), walk_saved(p,q), q.id == 27, q.pc == 142, q.depth == 4,
+        q.x == Words::Empty, q.l[18] <= 128,
+    ensures walk_frame(q,s), q.h[p.l[27] as int] == p.h[p.l[27] as int],
+        q.h[p.l[12] as int] == p.h[p.l[12] as int], q.h[p.l[13] as int] == p.h[p.l[13] as int],
+        q.h[p.l[10] as int] == p.h[p.l[10] as int],
+{
+    hide(cells);
+    let f = p.l[12] as int;
+    assert(q.h[f] == p.h[f] && q.h[f+1] == p.h[f+1]);
+    assert(q.h[p.l[27] as int] == p.h[p.l[27] as int]);
+    assert(cross_saved(p,q));
+    cross_retain(p,q,s);
+    body_retain(p,q,s);
+}
+
+#[verifier::spinoff_prover]
+proof fn walk_transfer(p: Plain, q: Plain, s: Seq<u8>, i: int, d: u64, op: WalkStep)
+    requires walk_frame(p,s), walk_saved(p,q), walk_valid(p,s,i,d,op),
+    ensures walk_valid(q,s,i,d,op),
+{
+    hide(cells);
+    let v = p.h[p.l[10] as int];
+    let f = p.l[12] as int;
+    assert(q.h[p.l[10] as int] == v);
+    assert(q.h[f] == p.h[f] && q.h[f+1] == p.h[f+1]);
+    assert forall |j:int| 0 <= j < v.len() implies
+        q.h[#[trigger] v[j] as int] == p.h[v[j] as int] by {
+        assert(p.l[5] < v[j] < f);
+    }
+    assert forall |j:int| 0 <= j < p.h[f].len() implies
+        q.h[#[trigger] p.h[f][j] as int] == p.h[p.h[f][j] as int] by {
+        assert(p.l[5] < p.h[f][j] < f);
+    }
+    match op {
+        WalkStep::Read(j) => { assert(q.h[v[j as int] as int] == p.h[v[j as int] as int]); },
+        WalkStep::Binary(_) => {},
+        WalkStep::Call(j,_) => {
+            assert(q.h[p.h[f][j as int] as int] == p.h[p.h[f][j as int] as int]);
+        },
+    }
+}
+
+/// Before the next dispatch all three branches share the original cursor.
+/// Name lookup uses contents, while the cursor still points to the token
+/// at this occurrence, not the declaration with equal contents.
+#[verifier::spinoff_prover]
+proof fn walk_dispatch(p: Plain, s: Seq<u8>, i: int, op: WalkStep, pos: u64, token: u64)
+    requires walk_frame(p,s), p.l[6] == 2*i, p.h.len()+5 <= u64::MAX,
+        walk_valid(p,s,i,p.l[18],op), pos == native_spans(s,0)[i].0, token == p.l[5]+1+i,
+    ensures p.h[token as int] == cells(entry_word(s,i)), token > 41,
+        (match op {
+            WalkStep::Read(j) => read_pair(p,pos,token) && p.h[token as int][0] != 62
+                && first_at(p.h,p.l[10],token,j),
+            WalkStep::Binary(k) => binary_input(p,s,i,k),
+            WalkStep::Call(j,_) => function_word(p,pos,token)
+                && indexed_at(p.h,p.l[12],token,j),
+        }),
+{
+    hide(cells);
+    let t = p.l[5] as int;
+    assert(lex_pair(p.h,t,s,2*i,t+1+i,native_spans(s,0)[i]));
+    let v = p.h[p.l[10] as int];
+    let f = p.h[p.l[12] as int];
+    cross_lookup(p,s);
+    match op {
+        WalkStep::Read(j) => {
+            cross_word(p,s,i);
+            assert forall |u:int| 0 <= u <= j implies held(p.h,#[trigger] v[u])
+                && (p.h[v[u] as int] == p.h[token as int] <==> u == j) by {
+                assert(t < v[u] < p.h.len());
+            }
+        },
+        WalkStep::Binary(_) => {},
+        WalkStep::Call(j,_) => {
+            cross_word(p,s,i);
+            assert forall |u:int| 0 <= u < v.len() implies held(p.h,#[trigger] v[u])
+                && p.h[v[u] as int] != p.h[token as int] by {
+                assert(t < v[u] < p.h.len());
+            }
+            assert forall |u:int| 0 <= u <= j implies held(p.h,#[trigger] f[u])
+                && (p.h[f[u] as int] == p.h[token as int] <==> u == j) by {
+                assert(t < f[u] < p.h.len());
+            }
+        },
+    }
+}
+}
+
+verus! {
+/// Exact changes for a successful word. The first item in a segment is
+/// charged at the same cursor as all subsequent items.
+pub(super) struct WalkCost {
+    pub height: u64,
+    pub moves: nat,
+    pub text: Seq<u64>,
+    pub paid: int,
+    pub used: int,
+    pub handles: int,
+}
+
+pub(super) open spec fn walk_cost(s: Seq<u8>, i: int, d: u64, m: int, op: WalkStep) -> WalkCost {
+    let pos = native_spans(s,0)[i].0 as u64;
+    let diag = read_diag(pos).len();
+    let height = walk_height(d,op);
+    match op {
+        WalkStep::Read(j) => WalkCost { height, moves:(293+17*j) as nat, text:read_text(d,j), paid:472+30*j,
+            used:read_cells(pos,d,j) as int, handles:3 },
+        WalkStep::Binary(k) => {
+            let g = rule_give(k as int);
+            let t = (d-2) as u64;
+            WalkCost { height, moves:(422+17*(m+k)+25*g) as nat, text:binary_text(t,k), paid:30*(m+k)+688+34*g,
+                used:diag+binary_cells(t,k), handles:4+g }
+        },
+        WalkStep::Call(j,a) => {
+            let text = function_text(cells(entry_word(s,i)),(d-a) as u64,a);
+            WalkCost { height, moves:(642+17*(m+j)+27*a) as nat, text, paid:1067+30*(m+j)+42*a, used:diag+5+text.len() as int, handles:3 }
+        },
+    }
+}
+
+pub(super) open spec fn walk_effect(p: Plain, q: Plain, c: WalkCost) -> bool {
+    &&& q.l[18] == c.height && q.h[41] == p.h[41]+c.text
+    &&& q.paid == p.paid+c.paid && q.used == p.used+c.used && q.h.len() == p.h.len()+c.handles
+}
+
+#[verifier::spinoff_prover]
+proof fn walk_one(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: Seq<u8>,
+    i: int, op: WalkStep) -> (q: Plain)
+    requires walk_code(fs,bytes,w), walk_frame(p,s), p.l[6] == 2*i, p.h.len()+5 <= u64::MAX,
+        walk_valid(p,s,i,p.l[18],op),
+    ensures p.leads(fs,bytes,Turn::Go(q)), walk_saved(p,q), walk_frame(q,s),
+        q.l[6] == 2*(i+1), q.h.len() <= p.h.len()+5,
+        p.run(fs,bytes,walk_cost(s,i,p.l[18],p.h[p.l[10] as int].len() as int,op).moves) == Turn::Go(q),
+        walk_effect(p,q,walk_cost(s,i,p.l[18],p.h[p.l[10] as int].len() as int,op)),
+{
+    hide(Plain::run);
+    hide(first_body_code);
+    hide(read_head_code);
+    hide(decimal_entry);
+    hide(binary_code);
+    hide(function_emit_code);
+    hide(function_lookup_code);
+    hide(binary_cells);
+    hide(binary_text);
+    hide(read_text);
+    hide(read_cells);
+    hide(function_text);
+    hide(cells);
+    hide(nt_helpers);
+    hide(entries);
+    let pos = native_spans(s,0)[i].0 as u64;
+    let token = (p.l[5]+1+i) as u64;
+    let name = cells(entry_word(s,i));
+    let m = p.h[p.l[10] as int].len();
+    walk_dispatch(p,s,i,op,pos,token);
+    let q = match op {
+        WalkStep::Read(j) => {
+            let r = body_read(fs,bytes,p,pos,token,j);
+            assert(p.run(fs,bytes,(293+17*j) as nat) == Turn::Go(r));
+            r
+        },
+        WalkStep::Binary(k) => binary_item(fs,bytes,w,p,s,i,k),
+        WalkStep::Call(j,a) => {
+            let (k,r) = function_item(fs,bytes,w,p,pos,token);
+            let f = p.h[p.l[12] as int];
+            if k < j {
+                assert(p.h[f[k as int] as int] == name && p.h[f[k as int] as int] != name);
+            } else if k > j {
+                assert(p.h[f[j as int] as int] == name && p.h[f[j as int] as int] != name);
+            }
+            assert(k == j);
+            assert(p.run(fs,bytes,642+17*(m+(j as nat))+27*(a as nat)) == Turn::Go(r));
+            r
+        },
+    };
+    assert(walk_saved(p,q));
+    walk_preserve(p,q,s);
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn walk_sum(s: Seq<u8>, i: int, d: u64, m: int, ops: Seq<WalkStep>) -> WalkCost
+    decreases ops.len()
+{
+    if ops.len() == 0 {
+        WalkCost { height:d, moves:0, text:seq![], paid:0, used:0, handles:0 }
+    } else {
+        let c = walk_cost(s,i,d,m,ops[0]);
+        let rest = walk_sum(s,i+1,c.height,m,ops.drop_first());
+        WalkCost { height:rest.height, moves:c.moves+rest.moves, text:c.text+rest.text, paid:c.paid+rest.paid,
+            used:c.used+rest.used, handles:c.handles+rest.handles }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn walk_suffix(p: Plain, q: Plain, s: Seq<u8>, i: int, d: u64, ops: Seq<WalkStep>)
+    requires walk_frame(p,s), walk_saved(p,q), walk_plan(p,s,i,d,ops),
+    ensures walk_plan(q,s,i,d,ops),
+    decreases ops.len(),
+{
+    if ops.len() != 0 {
+        walk_transfer(p,q,s,i,d,ops[0]);
+        walk_suffix(p,q,s,i+1,walk_height(d,ops[0]),ops.drop_first());
+    }
+}
+
+/// All selections refer to the initial tables. No intermediate execution
+/// results are supplied to the induction, even for a later user call.
+#[verifier::spinoff_prover]
+pub(super) proof fn walk_segment(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>, i: int, ops: Seq<WalkStep>) -> (r: Plain)
+    requires walk_code(fs,bytes,w), walk_frame(p,s), p.l[6] == 2*i,
+        p.h.len()+5*ops.len() <= u64::MAX, walk_plan(p,s,i,p.l[18],ops),
+    ensures p.leads(fs,bytes,Turn::Go(r)), walk_saved(p,r), walk_frame(r,s),
+        r.l[6] == 2*(i+ops.len()), r.h.len() <= p.h.len()+5*ops.len(),
+        p.run(fs,bytes,walk_sum(s,i,p.l[18],p.h[p.l[10] as int].len() as int,ops).moves) == Turn::Go(r),
+        walk_effect(p,r,walk_sum(s,i,p.l[18],p.h[p.l[10] as int].len() as int,ops)),
+    decreases ops.len(),
+{
+    hide(binary_sites);
+    hide(first_body_code);
+    hide(nt_helpers);
+    hide(read_head_code);
+    hide(entries);
+    hide(body_words);
+    hide(named_at);
+    hide(cells);
+    if ops.len() == 0 {
+        assert(p.run(fs,bytes,0) == Turn::Go(p));
+        assert(ext_equal(p.h[41]+Seq::<u64>::empty(),p.h[41]));
+        return p;
+    }
+    let m = p.h[p.l[10] as int].len() as int;
+    let c = walk_cost(s,i,p.l[18],m,ops[0]);
+    let tail = ops.drop_first();
+    let q = walk_one(fs,bytes,w,p,s,i,ops[0]);
+    assert(q.h[q.l[10] as int] == p.h[p.l[10] as int]);
+    assert(q.l[18] == walk_height(p.l[18],ops[0])) by {
+        match ops[0] {
+            WalkStep::Read(_) => {},
+            WalkStep::Binary(_) => {},
+            WalkStep::Call(_,_) => {},
+        }
+    }
+    walk_suffix(p,q,s,i+1,q.l[18],tail);
+    let r = walk_segment(fs,bytes,w,q,s,i+1,tail);
+    p.follow(fs,bytes,q,Turn::Go(r));
+    assert forall |j:int| 0 <= j < p.h.len() && j != 41 implies #[trigger] r.h[j] == p.h[j] by {
+        assert(q.h[j] == p.h[j] && r.h[j] == q.h[j]);
+    }
+    let end = walk_sum(s,i+1,c.height,m,tail);
+    p.chain(fs,bytes,c.moves,q,end.moves);
+    assert(ext_equal((p.h[41]+c.text)+end.text,p.h[41]+(c.text+end.text)));
+    r
+}
+}
+
+verus! {
+/// Only spellings in the original token stream. In particular, the two
+/// calls spell the pending first name without reusing its handle.
+pub(super) open spec fn between_source(s: Seq<u8>) -> bool {
+    &&& 25 < native_spans(s,0).len()
+    &&& entry_word(s,9) == seq![b'f',b'n'] && entry_word(s,10) == seq![b'b',b'e',b't',b'w',b'e',b'e',b'n']
+    &&& entry_word(s,11) == seq![b'x'] && entry_word(s,12) == seq![b'l',b'o']
+    &&& entry_word(s,13) == seq![b'h',b'i'] && entry_word(s,14) == seq![b'|']
+    &&& entry_word(s,15) == seq![b':'] && entry_word(s,16) == entry_word(s,11)
+    &&& entry_word(s,17) == entry_word(s,12) && entry_word(s,18) == seq![b'l',b't']
+    &&& entry_word(s,19) == seq![b'n',b'o',b't'] && entry_word(s,20) == entry_word(s,13)
+    &&& entry_word(s,21) == entry_word(s,11) && entry_word(s,22) == entry_word(s,18)
+    &&& entry_word(s,23) == entry_word(s,19) && entry_word(s,24) == seq![b'm',b'e',b'e',b't']
+    &&& entry_word(s,25) == seq![b';']
+}
+
+pub(super) open spec fn between_ops() -> Seq<WalkStep> {
+    seq![WalkStep::Read(1), WalkStep::Binary(11), WalkStep::Call(0,1),
+        WalkStep::Read(2), WalkStep::Read(0), WalkStep::Binary(11),
+        WalkStep::Call(0,1), WalkStep::Binary(7)]
+}
+
+/// Unlike a table miss, a hit need only exclude earlier candidates.
+/// For the three machine-only names their lengths suffice here.
+#[verifier::spinoff_prover]
+proof fn between_rule(k: int)
+    requires 0 <= k < 15,
+    ensures ({
+        let w = rule_name(k);
+        &&& w.len() > 1 && w.len() != 7 && (w.len() == 3 ==> w[0] != b'n')
+        &&& w != seq![b'l',b'o'] && w != seq![b'h',b'i']
+        &&& (k <= 11 ==> (w == seq![b'l',b't'] <==> k == 11))
+        &&& (k <= 7 ==> (w == seq![b'm',b'e',b'e',b't'] <==> k == 7))
+    }),
+{
+    if k >= 12 { return; }
+    rule_width(k);
+    let w = rule_name(k);
+    if k == 11 { assert(w[1] == b't'); }
+    if k < 7 { assert(w[0] != b'm' || w[1] != b'e'); }
+}
+
+#[verifier::spinoff_prover]
+proof fn between_identifier(w: Seq<u8>)
+    requires w == seq![b'b',b'e',b't',b'w',b'e',b'e',b'n'] || w == seq![b'x'] || w == seq![b'l',b'o'] || w == seq![b'h',b'i'] || w == seq![b'n',b'o',b't'],
+    ensures cross_identifier(cells(w)),
+{
+    assert forall |j:int| 0 <= j < w.len() implies 97 <= (#[trigger] w[j]) <= 122 by {
+        assert(j == 0 || j == 1 || j == 2 || j == 3 || j == 4 || j == 5 || j == 6);
+    }
+    assert forall |k:int| 0 <= k < 15 implies cells(w) != cells(#[trigger] rule_name(k)) by {
+        between_rule(k);
+        super::number_progress::cells_same(w,rule_name(k));
+    }
+    assert forall |k:int| 0 <= k < syntax_words().len()
+        implies cells(w) != cells(#[trigger] syntax_words()[k]) by {
+        let t = syntax_words()[k];
+        assert(w.len() != t.len() || w[0] != t[0]);
+        super::number_progress::cells_same(w,t);
+    }
+}
+
+/// The old lists are still empty. The pending name, unlike a list
+/// entry, must be compared separately to the new declaration.
+#[verifier::spinoff_prover]
+pub(super) proof fn between_head(p: Plain, s: Seq<u8>)
+    requires first_pending(p,s), cross_input(p,s,8), between_source(s),
+    ensures cross_source(p,s,9,3,3), start_kind(s,9,3,3,Some(0)),
+        25 < native_spans(s,0).len(), entry_word(s,25) == seq![b';'],
+{
+    hide(cross_input);
+    hide(entry_word);
+    hide(cross_identifier);
+    let name = entry_word(s,10);
+    between_identifier(name);
+    assert(cells(name).len() == 7);
+    assert(cells(seq![b't',b'e',b'x',b't']).len() == 4);
+    assert(cells(seq![b'l',b'a',b'u',b'n',b'c',b'h']).len() == 6);
+    assert(p.h[p.l[8] as int].len() == 3);
+    assert(signature_name(cells(name)));
+    assert(p.h[p.l[8] as int] != cells(name));
+    assert forall |j:int| 0 <= j < 3 implies cross_identifier(#[trigger] cross_var(s,9,j,3))
+        && (forall |u:int| 0 <= u < j ==> #[trigger] cross_var(s,9,u,3) != cross_var(s,9,j,3)) by {
+        let a = entry_word(s,11+j);
+        assert(j == 0 || j == 1 || j == 2);
+        between_identifier(a);
+        assert forall |u:int| 0 <= u < j implies #[trigger] cross_var(s,9,u,3) != cross_var(s,9,j,3) by {
+            assert(entry_word(s,11+u)[0] != a[0]);
+            super::number_progress::cells_same(entry_word(s,11+u),a);
+        }
+    }
+}
+
+/// Names here denote contents, never handle equality. For instance the
+/// variable table contains the *declaration* occurrence of x.
+spec fn between_tables(r: Plain) -> bool {
+    let v = r.h[r.l[10] as int];
+    let f = r.h[r.l[12] as int];
+    &&& v.len() == 3 && r.h[v[0] as int] == cells(seq![b'x'])
+    &&& r.h[v[1] as int] == cells(seq![b'l',b'o']) && r.h[v[2] as int] == cells(seq![b'h',b'i'])
+    &&& f.len() == 1 && r.h[f[0] as int] == cells(seq![b'n',b'o',b't'])
+    &&& r.h[r.l[13] as int][0] == 1
+}
+
+#[verifier::spinoff_prover]
+proof fn between_bindings(p: Plain, r: Plain, s: Seq<u8>)
+    requires first_pending(p,s), between_source(s), cross_tables(r,s), cross_saved(p,r),
+        r.h[r.l[10] as int] == entry_names(p.l[5],9,3,3),
+        r.h[p.l[12] as int] == p.h[p.l[12] as int].push(p.l[8]),
+        r.h[p.l[12]+1] == p.h[p.l[12]+1].push(p.l[9]),
+    ensures between_tables(r),
+{
+    hide(entries);
+    hide(named_at);
+    hide(cells);
+    let t = p.l[5] as int;
+    let v = r.h[r.l[10] as int];
+    assert(v[0] == t+12 && v[1] == t+13 && v[2] == t+14);
+    assert(lex_pair(r.h,t,s,22,t+12,native_spans(s,0)[11]));
+    assert(lex_pair(r.h,t,s,24,t+13,native_spans(s,0)[12]));
+    assert(lex_pair(r.h,t,s,26,t+14,native_spans(s,0)[13]));
+    assert(r.h[t+2] == p.h[t+2]);
+    assert(ext_equal(seq![110u8,111,116],seq![b'n',b'o',b't']));
+}
+
+/// The source identifiers and primitive spellings select exactly these
+/// slots. The variable search always precedes the two operator searches.
+#[verifier::spinoff_prover]
+proof fn between_move(r: Plain, s: Seq<u8>, i: int, d: u64, op: WalkStep)
+    requires between_tables(r), 0 <= i < native_spans(s,0).len(), d <= 3,
+        match op {
+            WalkStep::Read(j) => (j == 0 && entry_word(s,i) == seq![b'x'])
+                || (j == 1 && entry_word(s,i) == seq![b'l',b'o'])
+                || (j == 2 && entry_word(s,i) == seq![b'h',b'i']),
+            WalkStep::Binary(k) => d >= 2 && ((k == 11 && entry_word(s,i) == seq![b'l',b't'])
+                || (k == 7 && entry_word(s,i) == seq![b'm',b'e',b'e',b't'])),
+            WalkStep::Call(j,a) => j == 0 && a == 1 && d >= 1 && entry_word(s,i) == seq![b'n',b'o',b't'],
+        },
+    ensures walk_valid(r,s,i,d,op),
+{
+    hide(entry_word);
+    hide(cross_identifier);
+    let v = r.h[r.l[10] as int];
+    let w = entry_word(s,i);
+    let lim = match op {
+        WalkStep::Read(j) => j as int,
+        _ => v.len() as int,
+    };
+    assert forall |u:int| 0 <= u < lim implies r.h[#[trigger] v[u] as int] != cells(w) by {
+        assert(u == 0 || u == 1 || u == 2);
+        super::number_progress::cells_same(seq![b'x'],w);
+        super::number_progress::cells_same(seq![b'l',b'o'],w);
+        super::number_progress::cells_same(seq![b'h',b'i'],w);
+    }
+    match op {
+        WalkStep::Read(_) | WalkStep::Call(_,_) => { between_identifier(w); },
+        WalkStep::Binary(k) => {
+            between_rule(k as int);
+            assert forall |u:int| 0 <= u < k implies #[trigger] rule_name(u) != w by {
+                between_rule(u);
+            }
+            assert forall |u:int| 0 <= u < syntax_words().len()
+                implies #[trigger] syntax_words()[u] != w by {
+                assert(syntax_words()[u].len() != w.len() || syntax_words()[u][0] != w[0]);
+            }
+        },
+    }
+}
+
+/// The start iteration consumed word 16 (x). Derive the remaining
+/// eight choices before applying the step theorem to any of them.
+#[verifier::spinoff_prover]
+pub(super) proof fn between_plan(p: Plain, r: Plain, s: Seq<u8>)
+    requires first_pending(p,s), between_source(s), cross_tables(r,s), cross_saved(p,r),
+        r.h[r.l[10] as int] == entry_names(p.l[5],9,3,3),
+        r.h[p.l[12] as int] == p.h[p.l[12] as int].push(p.l[8]),
+        r.h[p.l[12]+1] == p.h[p.l[12]+1].push(p.l[9]),
+    ensures walk_plan(r,s,17,1,between_ops()), between_ops().len() == 8,
+{
+    hide(cross_tables);
+    hide(cross_saved);
+    hide(first_pending);
+    hide(between_tables);
+    hide(entry_word);
+    hide(walk_valid);
+    between_bindings(p,r,s);
+    between_move(r,s,17,1,WalkStep::Read(1));
+    between_move(r,s,18,2,WalkStep::Binary(11));
+    between_move(r,s,19,1,WalkStep::Call(0,1));
+    between_move(r,s,20,1,WalkStep::Read(2));
+    between_move(r,s,21,2,WalkStep::Read(0));
+    between_move(r,s,22,3,WalkStep::Binary(11));
+    between_move(r,s,23,2,WalkStep::Call(0,1));
+    between_move(r,s,24,2,WalkStep::Binary(7));
+    reveal_with_fuel(walk_plan,9);
+}
+}
+
+verus! {
+/// The final word is checked in the original source and fetched at the
+/// actual final cursor. In particular, a semicolon in a later function
+/// cannot serve as the delimiter here.
+#[verifier::spinoff_prover]
+pub(super) proof fn walk_finish(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>, i: int, ops: Seq<WalkStep>) -> (r: Plain)
+    requires walk_code(fs,bytes,w), walk_frame(p,s), p.l[6] == 2*i, p.h[p.l[27] as int].len() == 0,
+        p.h.len()+5*ops.len()+2 <= u64::MAX, walk_plan(p,s,i,p.l[18],ops),
+        i+ops.len() < native_spans(s,0).len(), entry_word(s,i+ops.len()) == seq![b';'],
+        walk_sum(s,i,p.l[18],p.h[p.l[10] as int].len() as int,ops).height == 1,
+    ensures p.leads(fs,bytes,Turn::Go(r)), walk_saved(p,r), cross_input(r,s,i+ops.len()), cross_ok(r),
+        p.run(fs,bytes,walk_sum(s,i,p.l[18],p.h[p.l[10] as int].len() as int,ops).moves) == Turn::Go(r),
+        walk_effect(p,r,walk_sum(s,i,p.l[18],p.h[p.l[10] as int].len() as int,ops)),
+        r.h[p.l[12] as int] == p.h[p.l[12] as int], r.h[p.l[13] as int] == p.h[p.l[13] as int],
+{
+    hide(walk_sum);
+    hide(walk_plan);
+    hide(walk_code);
+    hide(cells);
+    hide(entries);
+    hide(named_at);
+    let r = walk_segment(fs,bytes,w,p,s,i,ops);
+    assert(r.h[p.l[27] as int] == p.h[p.l[27] as int]);
+    assert(r.h[p.l[12] as int] == p.h[p.l[12] as int]);
+    assert(r.h[p.l[13] as int] == p.h[p.l[13] as int]);
+    let t = r.l[5] as int;
+    let z = i+ops.len();
+    body_at_cursor(r,s,z);
+    assert(lex_pair(r.h,t,s,2*z,t+1+z,native_spans(s,0)[z]));
+    assert(entry_first(r,r.l[5],s,z));
+    r
+}
+
+/// Evaluate only the finite meter and stack expressions. Byte strings
+/// and source offsets remain those of the original words.
+#[verifier::spinoff_prover]
+proof fn walk_between_cost(s: Seq<u8>)
+    ensures walk_sum(s,17,1,3,between_ops()).height == 1,
+        walk_sum(s,17,1,3,between_ops()).moves == 4357,
+        walk_sum(s,17,1,3,between_ops()).paid == 7210,
+        walk_sum(s,17,1,3,between_ops()).handles == 30,
+{
+    hide(cells);
+    hide(binary_text);
+    hide(function_text);
+    hide(read_text);
+    hide(read_cells);
+    hide(read_diag);
+    hide(binary_cells);
+    hide(entry_word);
+    hide(native_spans);
+    reveal_with_fuel(walk_sum,10);
+}
+}
+
+verus! {
+/// Derive the costs of the declaration from the actual original word
+/// lengths and the table after publishing the first function.
+#[verifier::spinoff_prover]
+proof fn walk_header_cost(b: Plain, c: Plain, s: Seq<u8>)
+    requires entry_source(b,s,9,3,3), between_source(s), b.h[b.l[12] as int].len() == 1,
+        entry_allocated(b,c,9,native_spans(s,0)[9].0 as u64),
+    ensures ({
+        let name = (b.l[5]+11) as u64;
+        let vars = entry_names(b.l[5],9,3,3);
+        &&& entry_distance(b,name) == 1068 && entry_moves(c,vars,3) == 2290
+        &&& c.paid == b.paid+1819 && signature_fee(cells(entry_word(s,10))) == 43
+        &&& parameter_ticks(c,vars,3) == 3568
+    }),
+{
+    hide(valid_identifier);
+    hide(absent);
+    let t = b.l[5] as int;
+    let vars = entry_names(b.l[5],9,3,3);
+    let spans = native_spans(s,0);
+    assert forall |j:int| 10 <= j <= 13 implies
+        c.h[t+1+j] == cells(#[trigger] entry_word(s,j)) && b.h[t+1+j] == c.h[t+1+j] by {
+        assert(lex_pair(b.h,t,s,2*j,t+1+j,spans[j]));
+    }
+    assert(c.h[t+11].len() == 7 && c.h[t+12].len() == 1);
+    assert(c.h[t+13].len() == 2 && c.h[t+14].len() == 2);
+    assert(cells(signature_row()).len() == 5);
+    assert(vars[0] == t+12 && vars[1] == t+13 && vars[2] == t+14);
+    reveal_with_fuel(parameter_bytes,4);
+    reveal_with_fuel(parameter_pairs,4);
+    assert(parameter_bytes(c.h,vars,3) == 5);
+    assert(parameter_pairs(3) == 3);
+}
+
+pub(super) open spec fn walk_header_text(s: Seq<u8>) -> Seq<u64> {
+    seq![115u64,48,125,10]+signature_text(cells(entry_word(s,10)))+numbered_output(3,0)+read_text(0,0)
+}
+
+#[verifier::spinoff_prover]
+proof fn walk_between_start(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, s: Seq<u8>) -> (r: Plain)
+    requires cross_code(fs,bytes), start_code(fs,bytes,w), cross_input(p,s,8), cross_ok(p),
+        first_pending(p,s), between_source(s), p.h.len()+30 <= u64::MAX,
+    ensures p.run(fs,bytes,3879) == Turn::Go(r), walk_frame(r,s), r.l[6] == 34, r.l[18] == 1,
+        cross_saved(p,r), r.rest == p.rest, r.l[8] == p.l[5]+11, r.l[9] == 3,
+        r.h[p.l[12] as int] == p.h[p.l[12] as int].push(p.l[8]),
+        r.h[p.l[12]+1] == p.h[p.l[12]+1].push(p.l[9]),
+        r.h[r.l[10] as int] == entry_names(p.l[5],9,3,3), r.h[r.l[27] as int].len() == 0,
+        r.paid == p.paid+6568, r.h.len() <= p.h.len()+30,
+        r.h[41] == p.h[41]+walk_header_text(s),
+{
+    hide(cross_code);
+    hide(start_code);
+    hide(Plain::run);
+    hide(entry_allocated);
+    hide(entry_distance);
+    hide(entry_moves);
+    hide(parameter_ticks);
+    hide(lex_pair);
+    hide(named_at);
+    hide(entries);
+    hide(cells);
+    hide(signature_text);
+    hide(numbered_output);
+    hide(read_text);
+    hide(between_source);
+    hide(entry_source);
+    between_head(p,s);
+    let (b,c,d,r) = cross_iteration(fs,bytes,w,p,s,8,3,3,Some(0));
+    walk_header_cost(b,c,s);
+    assert(p.run(fs,bytes,3586) == Turn::Go(d));
+    assert(d.run(fs,bytes,293) == Turn::Go(r));
+    p.chain(fs,bytes,3586,d,293);
+    assert(r.l[14] < r.l[10]);
+    assert(ext_equal(r.h[41],p.h[41]+walk_header_text(s)));
+    r
+}
+}
+
+verus! {
+/// From the end of not to the end of between. All lookups in the
+/// remaining eight words use the tables produced by the first crossing.
+#[verifier::spinoff_prover]
+pub(super) proof fn walk_between_body(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, s: Seq<u8>) -> (pair: (Plain,Plain))
+    requires cross_code(fs,bytes), start_code(fs,bytes,w), walk_code(fs,bytes,w),
+        cross_input(p,s,8), cross_ok(p), first_pending(p,s), between_source(s),
+        p.h.len()+72 <= u64::MAX,
+    ensures ({
+        let r = pair.0;
+        let q = pair.1;
+        let f = p.l[12] as int;
+        &&& p.run(fs,bytes,3879) == Turn::Go(r) && p.run(fs,bytes,8236) == Turn::Go(q)
+        &&& r.run(fs,bytes,4357) == Turn::Go(q) && walk_saved(r,q)
+        &&& r.h[41] == p.h[41]+walk_header_text(s)
+        &&& walk_effect(r,q,walk_sum(s,17,1,3,between_ops()))
+        &&& r.paid == p.paid+6568 && q.paid == p.paid+13778 && q.h.len() == r.h.len()+30
+        &&& q.h.len() <= p.h.len()+60 && q.rest == p.rest && cross_saved(p,q)
+        &&& cross_input(q,s,25) && cross_ok(q) && q.l[8] == p.l[5]+11 && q.l[9] == 3
+        &&& q.h[f] == seq![p.l[8]] && q.h[f+1] == seq![1u64]
+    }),
+{
+    hide(cross_code);
+    hide(start_code);
+    hide(walk_code);
+    hide(Plain::run);
+    hide(cells);
+    hide(entries);
+    hide(named_at);
+    hide(body_words);
+    hide(walk_sum);
+    hide(walk_plan);
+    hide(walk_header_text);
+    hide(between_ops);
+    let r = walk_between_start(fs,bytes,w,p,s);
+    let f = p.l[12] as int;
+    assert(ext_equal(r.h[f],seq![p.l[8]]));
+    assert(ext_equal(r.h[f+1],seq![1u64]));
+    between_plan(p,r,s);
+    walk_between_cost(s);
+    assert(r.h[r.l[10] as int].len() == 3);
+    let q = walk_finish(fs,bytes,w,r,s,17,between_ops());
+    p.chain(fs,bytes,3879,r,4357);
+    assert forall |j:int| 0 <= j < p.h.len() && j != 41 && j != f && j != f+1
+        implies #[trigger] q.h[j] == p.h[j] by {
+        assert(q.h[j] == r.h[j] && r.h[j] == p.h[j]);
+    }
+    (r,q)
+}
+
+/// Continue by registering the original declaration occurrence of between,
+/// not any of the equal spellings elsewhere. If the source stops here the
+/// actual caller is restored. Otherwise word 26 is still unread.
+#[verifier::spinoff_prover]
+pub(super) proof fn walk_between(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, s: Seq<u8>, locals: Seq<u64>, rest: Frames) -> (out: (Plain,Plain,Plain))
+    requires cross_code(fs,bytes), start_code(fs,bytes,w), walk_code(fs,bytes,w),
+        cross_input(p,s,8), cross_ok(p), first_pending(p,s), between_source(s),
+        p.h.len()+72 <= u64::MAX,
+        native_spans(s,0).len() == 26 ==> p.rest == (Frames::Above {
+            id:28, pc:41, x:Words::Empty, l:locals, rest:Box::new(rest) }),
+    ensures ({
+        let q = out.0;
+        let b = out.1;
+        let r = out.2;
+        let f = p.l[12] as int;
+        &&& p.run(fs,bytes,8236) == Turn::Go(q) && p.run(fs,bytes,8458) == Turn::Go(b)
+        &&& q.h[41] == (p.h[41]+walk_header_text(s))+walk_sum(s,17,1,3,between_ops()).text
+        &&& q.l[8] == p.l[5]+11 && q.l[9] == 3 && cross_input(q,s,25) && cross_ok(q)
+        &&& cross_written(q,b,s,25) && b.l[6] == 52 && b.rest == p.rest
+        &&& r.h[f] == seq![(p.l[5]+2) as u64,(p.l[5]+11) as u64] && r.h[f+1] == seq![1u64,3]
+        &&& r.h[41] == q.h[41]+seq![115u64,48,125,10] && r.h.len() <= p.h.len()+62
+        &&& b.paid == p.paid+14150
+        &&& if 26 < native_spans(s,0).len() {
+            &&& p.run(fs,bytes,8464) == Turn::Go(r)
+            &&& r == (Plain { pc:17, paid:p.paid+14161, ..b })
+        } else {
+            &&& p.run(fs,bytes,8467) == Turn::Go(r)
+            &&& r == (Plain { id:28, pc:42, depth:3, paid:p.paid+14162,
+                x:Words::Put(0,Box::new(Words::Empty)), l:locals, rest, ..b })
+        }
+    }),
+{
+    hide(cross_code);
+    hide(start_code);
+    hide(walk_code);
+    hide(Plain::run);
+    hide(cells);
+    hide(entries);
+    hide(named_at);
+    hide(body_words);
+    hide(walk_sum);
+    hide(walk_header_text);
+    hide(between_ops);
+    hide(between_source);
+    let (a,q) = walk_between_body(fs,bytes,w,p,s);
+    let (b,r) = cross_boundary(fs,bytes,q,s,25,locals,rest);
+    let f = p.l[12] as int;
+    p.chain(fs,bytes,8236,q,222);
+    if 26 < native_spans(s,0).len() {
+        p.chain(fs,bytes,8236,q,228);
+    } else {
+        p.chain(fs,bytes,8236,q,231);
+    }
+    assert(ext_equal(b.h[f],seq![(p.l[5]+2) as u64,(p.l[5]+11) as u64]));
+    assert(ext_equal(b.h[f+1],seq![1u64,3]));
+    (q,b,r)
 }
 }
