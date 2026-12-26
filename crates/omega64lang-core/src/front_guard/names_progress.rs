@@ -14815,9 +14815,13 @@ proof fn note_after(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
     hide(predicate_run);
     hide(swap_source);
     hide(third_column);
+    hide(fourth_spans);
     hide(third_run);
     hide(fourth_run);
     hide(fourth_source);
+    if fourth_column(fs,bytes) {
+        slice_machine(fs,bytes,source,wrapper,header);
+    }
     if third_column(fs,bytes) {
         note_from_text(fs,bytes,source,wrapper,header);
     }
@@ -14833,6 +14837,7 @@ verus! {
 pub(super) open spec fn note_execution(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
     m: Machine, a: Plain, p: Plain, s: Seq<u8>, k: nat, j: nat) -> bool {
     third_column(fs,bytes) ==> {
+        &&& fourth_column(fs,bytes) ==> (fourth_source(s) && fourth_spans(s))
         &&& swap_source(s) && native_spans(s,0).skip(50) == native_spans(s,396)
         &&& native_spans(s,0)[34] == (317int,321int)
         &&& native_spans(s,0)[35] == (322int,326int)
@@ -15801,5 +15806,232 @@ proof fn fourth_link(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
     assert(u.l[13] == u.l[12]+1) by { reveal(cross_tables); }
     assert(fourth_prior(u));
     fourth_chain(fs,bytes,w,m,z,a,p,s,table,k,j,e,c,u);
+}
+}
+
+verus! {
+/// Start on the LF after the third semicolon. Only these 113 bytes
+/// are constrained here, including the LF at offset 508.
+pub(super) open spec fn fourth_literal(s: Seq<u8>) -> bool {
+    &&& s.len() >= 509
+    &&& s.subrange(396,422) == "\n\nfn m_transpose word | :\n".spec_bytes()
+    &&& s.subrange(422,456) == "  word 7 47851476196393130 m_swap\n".spec_bytes()
+    &&& s.subrange(456,484) == "  14 225176545447116 m_swap\n".spec_bytes()
+    &&& s.subrange(484,509) == "  28 4042322160 m_swap\n;\n".spec_bytes()
+}
+
+/// Relate each source slice to its characters before applying the
+/// actual word scanner. No offsets in the suffix enter this relation.
+proof fn slice_ascii(s: Seq<u8>, i: int, j: int, text: &str)
+    requires 0 <= i <= j <= s.len(), vstd::string::is_ascii(text),
+        s.subrange(i,j) == text.spec_bytes(),
+    ensures forall |k:int| i <= k < j ==> #[trigger] s[k] == text@[k-i] as u8,
+{
+    vstd::string::is_ascii_spec_bytes(text);
+    assert(text.spec_bytes().len() == j-i);
+    assert(text@.len() == j-i);
+    assert forall |k:int| i <= k < j implies #[trigger] s[k] == text@[k-i] as u8 by {
+        assert(0 <= k-i < text@.len());
+        assert(s.subrange(i,j)[k-i] == s[k]);
+        assert(text.spec_bytes()[k-i] == text@[k-i] as u8);
+        assert(text.spec_bytes()[k-i] == s.subrange(i,j)[k-i]);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn slice_header(s: Seq<u8>)
+    requires row_alphabet(s), fourth_literal(s), predicate_cursor(s,50,396),
+    ensures predicate_cursor(s,55,421), s[421] == 10,
+        native_spans(s,0)[50] == (398int,400int), native_spans(s,0)[51] == (401int,412int),
+        native_spans(s,0)[52] == (413int,417int), native_spans(s,0)[53] == (418int,419int),
+        native_spans(s,0)[54] == (420int,421int),
+        entry_word(s,50) == seq![b'f',b'n'],
+        entry_word(s,51) == seq![b'm',b'_',b't',b'r',b'a',b'n',b's',b'p',b'o',b's',b'e'],
+        entry_word(s,52) == swap_slot(0), entry_word(s,53) == seq![b'|'], entry_word(s,54) == seq![b':'],
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_cursor);
+    reveal_strlit("\n\nfn m_transpose word | :\n");
+    slice_ascii(s,396,422,"\n\nfn m_transpose word | :\n");
+    note_space(s,50,396);
+    predicate_next(s,50,398,400);
+    predicate_next(s,51,401,412);
+    predicate_next(s,52,413,417);
+    predicate_next(s,53,418,419);
+    predicate_next(s,54,420,421);
+    assert(ext_equal(s.subrange(398,400),seq![b'f',b'n']));
+    assert(ext_equal(s.subrange(401,412),seq![b'm',b'_',b't',b'r',b'a',b'n',b's',b'p',b'o',b's',b'e']));
+    assert(ext_equal(s.subrange(413,417),swap_slot(0)));
+    assert(ext_equal(s.subrange(418,419),seq![b'|']));
+    assert(ext_equal(s.subrange(420,421),seq![b':']));
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn slice_first(s: Seq<u8>)
+    requires row_alphabet(s), fourth_literal(s), predicate_cursor(s,55,421), s[421] == 10,
+    ensures predicate_cursor(s,59,455), s[455] == 10,
+        native_spans(s,0)[55] == (424int,428int), native_spans(s,0)[56] == (429int,430int),
+        native_spans(s,0)[57] == (431int,448int), native_spans(s,0)[58] == (449int,455int),
+        entry_word(s,55) == swap_slot(0), entry_word(s,56) == seq![b'7'],
+        entry_word(s,57) == seq![b'4',b'7',b'8',b'5',b'1',b'4',b'7',b'6',b'1',b'9',b'6',b'3',b'9',b'3',b'1',b'3',b'0'],
+        entry_word(s,58) == seq![b'm',b'_',b's',b'w',b'a',b'p'],
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_cursor);
+    reveal_strlit("  word 7 47851476196393130 m_swap\n");
+    slice_ascii(s,422,456,"  word 7 47851476196393130 m_swap\n");
+    note_space(s,55,421);
+    note_space(s,55,422);
+    predicate_next(s,55,424,428);
+    predicate_next(s,56,429,430);
+    predicate_next(s,57,431,448);
+    predicate_next(s,58,449,455);
+    assert(ext_equal(s.subrange(424,428),swap_slot(0)));
+    assert(ext_equal(s.subrange(429,430),seq![b'7']));
+    assert(ext_equal(s.subrange(431,448),
+        seq![b'4',b'7',b'8',b'5',b'1',b'4',b'7',b'6',b'1',b'9',b'6',b'3',b'9',b'3',b'1',b'3',b'0']));
+    assert(ext_equal(s.subrange(449,455),seq![b'm',b'_',b's',b'w',b'a',b'p']));
+}
+
+#[verifier::spinoff_prover]
+proof fn slice_second(s: Seq<u8>)
+    requires row_alphabet(s), fourth_literal(s), predicate_cursor(s,59,455), s[455] == 10,
+    ensures predicate_cursor(s,62,483), s[483] == 10,
+        native_spans(s,0)[59] == (458int,460int), native_spans(s,0)[60] == (461int,476int),
+        native_spans(s,0)[61] == (477int,483int), entry_word(s,59) == seq![b'1',b'4'],
+        entry_word(s,60) == seq![b'2',b'2',b'5',b'1',b'7',b'6',b'5',b'4',b'5',b'4',b'4',b'7',b'1',b'1',b'6'],
+        entry_word(s,61) == seq![b'm',b'_',b's',b'w',b'a',b'p'],
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_cursor);
+    reveal_strlit("  14 225176545447116 m_swap\n");
+    slice_ascii(s,456,484,"  14 225176545447116 m_swap\n");
+    note_space(s,59,455);
+    note_space(s,59,456);
+    predicate_next(s,59,458,460);
+    predicate_next(s,60,461,476);
+    predicate_next(s,61,477,483);
+    assert(ext_equal(s.subrange(458,460),seq![b'1',b'4']));
+    assert(ext_equal(s.subrange(461,476),
+        seq![b'2',b'2',b'5',b'1',b'7',b'6',b'5',b'4',b'5',b'4',b'4',b'7',b'1',b'1',b'6']));
+    assert(ext_equal(s.subrange(477,483),seq![b'm',b'_',b's',b'w',b'a',b'p']));
+}
+
+#[verifier::spinoff_prover]
+proof fn slice_last(s: Seq<u8>)
+    requires row_alphabet(s), fourth_literal(s), predicate_cursor(s,62,483), s[483] == 10,
+    ensures predicate_cursor(s,66,509),
+        native_spans(s,0)[62] == (486int,488int), native_spans(s,0)[63] == (489int,499int),
+        native_spans(s,0)[64] == (500int,506int), native_spans(s,0)[65] == (507int,508int),
+        entry_word(s,62) == seq![b'2',b'8'],
+        entry_word(s,63) == seq![b'4',b'0',b'4',b'2',b'3',b'2',b'2',b'1',b'6',b'0'],
+        entry_word(s,64) == seq![b'm',b'_',b's',b'w',b'a',b'p'], entry_word(s,65) == seq![b';'],
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_cursor);
+    reveal_strlit("  28 4042322160 m_swap\n;\n");
+    slice_ascii(s,484,509,"  28 4042322160 m_swap\n;\n");
+    note_space(s,62,483);
+    note_space(s,62,484);
+    predicate_next(s,62,486,488);
+    predicate_next(s,63,489,499);
+    predicate_next(s,64,500,506);
+    predicate_next(s,65,507,508);
+    note_space(s,66,508);
+    assert(ext_equal(s.subrange(486,488),seq![b'2',b'8']));
+    assert(ext_equal(s.subrange(489,499),seq![b'4',b'0',b'4',b'2',b'3',b'2',b'2',b'1',b'6',b'0']));
+    assert(ext_equal(s.subrange(500,506),seq![b'm',b'_',b's',b'w',b'a',b'p']));
+    assert(ext_equal(s.subrange(507,508),seq![b';']));
+}
+}
+
+verus! {
+/// In particular the three call sites and the two occurrences of
+/// "word" have distinct offsets, even when their contents agree.
+pub(super) open spec fn fourth_spans(s: Seq<u8>) -> bool {
+    let a = native_spans(s,0);
+    &&& a.len() >= 66 && a.skip(66) == native_spans(s,509)
+    &&& a[50] == (398int,400int) && a[51] == (401int,412int)
+    &&& a[52] == (413int,417int) && a[53] == (418int,419int) && a[54] == (420int,421int)
+    &&& a[55] == (424int,428int) && a[56] == (429int,430int)
+    &&& a[57] == (431int,448int) && a[58] == (449int,455int)
+    &&& a[59] == (458int,460int) && a[60] == (461int,476int)
+    &&& a[61] == (477int,483int) && a[62] == (486int,488int)
+    &&& a[63] == (489int,499int) && a[64] == (500int,506int)
+    &&& a[65] == (507int,508int)
+}
+
+#[verifier::spinoff_prover]
+proof fn slice_words(s: Seq<u8>)
+    requires row_alphabet(s), first_read_prefix(s), between_source(s), swap_source(s),
+        predicate_cursor(s,50,396), fourth_literal(s),
+    ensures fourth_source(s), fourth_spans(s),
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(fourth_literal);
+    body_head_spans(s);
+    assert(entry_word(s,1) == seq![b'n',b'o',b't']) by {
+        assert(native_spans(s,0)[1] == (4int,7int));
+        assert(ext_equal(s.subrange(4,7),seq![b'n',b'o',b't']));
+        reveal(entry_word);
+    }
+    slice_header(s);
+    slice_first(s);
+    slice_second(s);
+    slice_last(s);
+}
+}
+
+verus! {
+/// Inspect the Text operand before the wrapper is appended. The
+/// existing spelling-based theorem also applies to other separators.
+pub(super) open spec fn fourth_column(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    &&& third_column(fs,bytes)
+    &&& match fs[18].code@[0].kind {
+        Kind::Text { start,end } => fourth_literal(bytes.subrange(start as int,end as int)),
+        _ => false,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn slice_machine(fs: Seq<Function>, bytes: Seq<u8>, source: Seq<u8>,
+    wrapper: Seq<u8>, header: Seq<u8>)
+    requires machine_code(fs,bytes,source,wrapper,header), row_alphabet(source+wrapper),
+        fourth_column(fs,bytes),
+    ensures fourth_source(source+wrapper), fourth_spans(source+wrapper),
+{
+    hide(native_spans);
+    hide(row_alphabet);
+    hide(swap_source);
+    hide(between_source);
+    hide(first_read_prefix);
+    hide(fourth_source);
+    hide(fourth_spans);
+    hide(arithmetic_code);
+    hide(native_tail_code);
+    let s = source+wrapper;
+    assert(fourth_literal(source)) by {
+        match fs[18].code@[0].kind {
+            Kind::Text { start,end } => {
+                assert(source == bytes.subrange(start as int,end as int));
+            },
+            _ => {},
+        }
+    }
+    assert(ext_equal(s.subrange(396,422),source.subrange(396,422)));
+    assert(ext_equal(s.subrange(422,456),source.subrange(422,456)));
+    assert(ext_equal(s.subrange(456,484),source.subrange(456,484)));
+    assert(ext_equal(s.subrange(484,509),source.subrange(484,509)));
+    predicate_from_text(fs,bytes,source,wrapper,header);
+    note_from_text(fs,bytes,source,wrapper,header);
+    assert(50 <= native_spans(s,0).len()) by { reveal(swap_source); }
+    slice_words(s);
 }
 }
