@@ -34,9 +34,13 @@ short stacks and division by zero. With two operands, the result matches
 `buffer_step` agree on the first fault, fuel, heap and returned handle for a
 valid frame with matching initial state. A failed push retains the newly
 allocated buffer. For IDs 13 through 15 the same state drives length, read
-and write. Given enough operands in the frame, mode 3 and a loaded table
+and write. Given enough operands in the frame, mode 3 and no pending table load
 (`table == 0`), the proof compares the stack, provenance, fuel, first fault
-and heap with `buffer_step`. Loading the table is outside this proof.
+and heap with `buffer_step`. Given the indexed source and a replay path,
+the proof locates the emitted call at the current instruction and uses the
+first result as the second input. It covers two successes and a stop at
+the second call. Establishing the first input and loading a table remain
+separate obligations.
 The host locates each range in the
 generated format, projects fault returns into diagnostics and process exit,
 and strips proof text. Other operations, segment checks, rustc and OS

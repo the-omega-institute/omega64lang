@@ -1,5 +1,5 @@
 //! Generated operations 0 through 15 on the same stack, heap and buffer views.
-//! Accesses assume mode 3, an already loaded table and enough frame operands.
+//! Accesses assume mode 3, no pending table load and enough frame operands.
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
 use super::H;
@@ -342,6 +342,214 @@ fn access_step(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,ba
     let out=buffer_step(Kind::Op(i as usize),bytes,m,s,base,f);
     proof {join_access(old(h),h,old(m),m,old(s)@,s@,bytes@,base,*old(f),*f,out.unwrap(),i);}
     out
+}
+}
+use crate::front_guard::{DrivePath,DriveFault,Stopped,RowPoint,record_run};
+use crate::procedure::{Function,PRIMITIVES,Operation,ReplayState};
+use crate::control::ReplayProgress;
+use crate::procedure_render::{self as render,Output,Positions,interval,visit,statement};
+use crate::business_render::decimal;
+verus! {
+spec fn input(h:&H,q:RowPoint)->bool {
+    &&& h.mode==3 && h.table==0 && h.fault==0
+    &&& same(h,&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)
+}
+spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bool {
+    let a=q.active;
+    let pc=a.vm.frame.pc as int;
+    &&& a.id<fs.len() && pc<fs[a.id as int].code@.len()
+    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=15
+    &&& a.vm.frame.base+(i as int-12)<=a.vm.stack.len()<=16384
+    &&& exists |p:Positions| #[trigger] p.located(fs,bytes,a.id,files)
+        && p.at[pc].live && p.emit[pc]
+        && interval(p.at[pc],fs[a.id as int].code@[pc],bytes,true,p.at[pc+1],files)
+        && files.rust.subrange(p.at[pc].out.rust.len() as int,p.at[pc+1].out.rust.len() as int)
+           ==b"h.op("@+decimal(i as u64)+b");\n"@
+}
+#[verifier::spinoff_prover]
+proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H)
+    requires 0<=at<path.v.len(),visit(fs,bytes,files,path,at),
+        path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
+        input(h,path.v[at]),12<=i<=15,path.v[at].active.kind(fs)==Kind::Op(i),
+        path.v[at].active.vm.frame.base+(i as int-12)<=path.v[at].active.vm.stack.len(),
+    ensures site(fs,bytes,files,path.v[at],i),h.ready(),arity(i as u64)<=h.stack@.len(),
+        path.v[at].heaps.len()>0,
+{
+    let a=path.v[at].active;
+    let pc=a.vm.frame.pc as int;
+    let code=fs[a.id as int].code@;
+    let p=choose |p:Positions| #[trigger] p.located(fs,bytes,a.id,files)
+        && p.at[pc].live && p.emit[pc]
+        && p.at[pc].out.rust.len()<p.at[pc+1].out.rust.len()
+        && interval(p.at[pc],code[pc],bytes,p.emit[pc],p.at[pc+1],files);
+    assert(statement::rust_line(code[pc],bytes,true)==b"h.op("@+decimal(i as u64)+b");\n"@);
+    let m=path.v[at].heaps.last();
+    crate::buffer_rules::replay_limits();
+    assert forall|j:int| 0<=j<h.heap@.len() implies #[trigger] h.heap@[j]@.len()<=usize::MAX by {
+        assert(h.heap@[j]@==m.words()[j]@);
+        crate::buffer_rules::buffer_bound(m.words(),j,m.words().len());
+    }
+}
+spec fn compared(h:&H,end:&H,q:RowPoint,next:&ReplayHeap,t:Seq<ReplayWord>,left:usize,out:Answer,i:usize)->bool {
+    let s=q.active.vm.stack;
+    let m=q.heaps.last();
+    &&& h.env(end)
+    &&& (end.fault==0)==out.is_ok()
+    &&& if i==12 {done(h,end,&m,next,s,t,left,out)}
+        else {access_aligned(h,end,&m,next,s,t,left,out,i as u64)}
+}
+#[verifier::spinoff_prover]
+proof fn compare(h:&H,end:&H,q:RowPoint,next:&ReplayHeap,t:Seq<ReplayWord>,left:usize,out:Answer,i:usize,bytes:Seq<u8>)
+    requires 12<=i<=15,h.ready(),input(h,q),q.active.vm.frame.base+(i as int-12)<=q.active.vm.stack.len(),
+        if i==12 {h.op12(end)&&h.env(end)} else {h.ran(end,i as u64)},
+        next.valid(),procedure::buffer_transition(Kind::Op(i),bytes,&q.heaps.last(),next,q.active.vm.frame.base,
+           q.active.vm.stack,t,q.active.vm.fuel,left,out),
+    ensures compared(h,end,q,next,t,left,out,i),
+{
+    let a=q.active.vm;
+    if i==12 {join(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out);}
+    else {join_access(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out,i as u64);}
+}
+spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H,end:&H)->bool {
+    let q=path.v[at];
+    let r=path.v[at+1];
+    let a=q.active.vm;
+    let b=r.active.vm;
+    &&& site(fs,bytes,files,q,i)
+    &&& q.heaps.len()>0 && r.heaps==q.heaps.push(r.heaps.last())
+    &&& r.active.id==q.active.id && r.callers==q.callers && r.active.slots==q.active.slots
+    &&& b.frame.pc==a.frame.pc+1 && b.frame.base==a.frame.base && b.frame.depth==a.frame.depth
+    &&& r.files==q.files && path.seg[at]==path.seg[at+1]
+    &&& end.fault==0 && end.fuel+paid(i)==h.fuel
+    &&& compared(h,end,q,&r.heaps.last(),b.stack,b.fuel,Ok(()),i)
+}
+#[verifier::spinoff_prover]
+fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
+    requires 12<=i<=15, 0<=at<path.v.len()-1,
+        path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
+        record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
+        path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
+    ensures moved(fs,bytes,files,path,at,i,old(h),final(h)),input(final(h),path.v[at+1]),
+{
+    let ghost q=path.v[at];
+    let ghost r=path.v[at+1];
+    let ghost a=q.active.vm;
+    let ghost b=r.active.vm;
+    proof {
+        render::project(fs,bytes,files,path);
+        assert(visit(fs,bytes,files,path,at));
+        assert(statement::buffer_action(fs,bytes,q,r));
+        procedure::buffer_arity(Kind::Op(i));
+        assert(a.frame.base+(i as int-12)<=a.stack.len());
+        from_point(fs,bytes,files,path,at,i,h);
+    }
+    let _=h.op(i as u64);
+    proof {
+        assert(q.record_step(fs,bytes,r,&path.seg[at],&path.seg[at+1]));
+        assert(q.vm_step(fs,bytes,r));
+        let ready=choose |u:ReplayState| #[trigger] q.data_done(fs,bytes,r,u)
+            && procedure::step_result::<()>(fs,q.active.id as int,u,b,Ok(ReplayProgress::Moved));
+        assert(ready.frame==a.frame);
+        assert(ext_equal(b.stack,ready.stack)&&b.fuel==ready.fuel);
+        assert(procedure::buffer_transition(Kind::Op(i),bytes,&q.heaps.last(),&r.heaps.last(),
+            a.frame.base,a.stack,b.stack,a.fuel,b.fuel,Ok(())));
+        compare(old(h),h,q,&r.heaps.last(),b.stack,b.fuel,Ok(()),i,bytes);
+    }
+}
+spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:Stopped,
+        id:usize,pos:usize,op:Operation,i:usize,h:&H,end:&H)->bool {
+    let q=path.v.last();
+    let a=q.active.vm;
+    &&& q.heaps.len()>0 && site(fs,bytes,files,q,i)
+    &&& q.active.id==id && fs[id as int].code@[a.frame.pc as int].pos==pos
+    &&& stop.files==q.files && stop.segment==path.seg.last()
+    &&& end.fault!=0 && stop.fuel==end.fuel
+    &&& match op {
+        Operation::Buffer(ans)=>ans.is_err() &&
+            compared(h,end,q,&stop.heap,stop.stack,stop.fuel,ans,i),
+        _=>false,
+    }
+}
+#[verifier::spinoff_prover]
+fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
+        Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
+    requires 12<=i<=15,path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
+        render::indexed(fs,bytes,files),
+        path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
+    ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
+        same(final(h),&stop.heap,stop.stack,stop.fuel), !input(final(h),path.v.last()),
+{
+    let ghost q=path.v.last();
+    let ghost a=q.active.vm;
+    proof {
+        let at=path.v.len()-1;
+        render::project(fs,bytes,files,path);
+        assert(visit(fs,bytes,files,path,at));
+        assert(procedure::valid_function(fs,PRIMITIVES@,q.active.id as int));
+        assert(procedure::valid_row(fs,PRIMITIVES@,q.active.id as int,a.frame.pc as int));
+        crate::audit_rules::buffer_rows();
+        procedure::buffer_arity(Kind::Op(i));
+        assert(a.frame.base+(i as int-12)<=a.stack.len());
+        from_point(fs,bytes,files,path,at,i,h);
+    }
+    let _=h.op(i as u64);
+    proof {
+        if let Operation::Buffer(ans)=op {
+            assert(ans.is_err());
+            compare(old(h),h,q,&stop.heap,stop.stack,stop.fuel,ans,i,bytes);
+        } else {
+            assert(false);
+        }
+    }
+}
+
+spec fn paid(i:usize) -> int {
+    if i==12 {2} else if i==13 {3} else {4}
+}
+
+// Two adjacent instructions use the same mutable state. The first result
+// supplies the second input, including the heap after a write or allocation.
+#[verifier::spinoff_prover]
+fn two(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+       Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
+    requires 12<=i<=15,12<=j<=15,0<=at<path.v.len()-2,
+        path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
+        record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
+        path.v[at].active.kind(fs)==Kind::Op(i),path.v[at+1].active.kind(fs)==Kind::Op(j),
+        input(old(h),path.v[at]),
+    ensures input(final(h),path.v[at+2]),final(h).fuel+paid(i)+paid(j)==old(h).fuel,
+        path.v[at+2].active.vm.frame.pc==path.v[at].active.vm.frame.pc+2,
+        path.v[at+2].files==path.v[at].files,path.seg[at+2]==path.seg[at],
+        exists |mid:H| #[trigger] moved(fs,bytes,files,path,at,i,old(h),&mid)
+            && moved(fs,bytes,files,path,at+1,j,&mid,final(h)),
+{
+    edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
+    let ghost mid=*h;
+    edge(h,j,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at+1));
+    proof {assert(moved(fs,bytes,files,path,at,i,old(h),&mid));}
+}
+
+#[verifier::spinoff_prover]
+fn then_stop(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
+        Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
+    requires 12<=i<=15,12<=j<=15,path.v.len()>=2,
+        path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),render::indexed(fs,bytes,files),
+        path.v[path.v.len()-2].active.kind(fs)==Kind::Op(i),path.v.last().active.kind(fs)==Kind::Op(j),
+        input(old(h),path.v[path.v.len()-2]),
+    ensures same(final(h),&stop.heap,stop.stack,stop.fuel),!input(final(h),path.v.last()),
+        final(h).fuel+paid(i)<=old(h).fuel,
+        stop.files==path.v[path.v.len()-2].files,stop.segment==path.seg[path.v.len()-2],
+        exists |mid:H| #[trigger] moved(fs,bytes,files,path,path.v.len()-2,i,old(h),&mid)
+            && refused(fs,bytes,files,path,stop,id,pos,op,j,&mid,final(h)),
+{
+    let ghost at=path.v.len()-2;
+    edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
+    let ghost mid=*h;
+    stop_at(h,j,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(stop),Ghost(id),Ghost(pos),Ghost(op));
+    proof {assert(moved(fs,bytes,files,path,at,i,old(h),&mid));}
 }
 }
 impl H {
