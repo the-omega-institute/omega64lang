@@ -3441,6 +3441,7 @@ proof fn arg_read_word(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain
         let v = p.h[p.l[5] as int][p.l[6]+1];
         q == (Plain { pc: 79, l: p.l.update(15,v).update(6,(p.l[6]+2) as u64), paid: p.paid+41, ..p })
     }),
+        p.run(fs,bytes,25) == Turn::Go(q),
 {
     let t = p.l[5];
     let i = p.l[6] as int;
@@ -3452,6 +3453,8 @@ proof fn arg_read_word(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain
     p.follow(fs,bytes,a,Turn::Go(b));
     let v = p.h[t as int][i+1];
     let q = arg_advance(fs,bytes,b,v);
+    a.chain(fs,bytes,15,b,5);
+    p.chain(fs,bytes,5,a,20);
     p.follow(fs,bytes,b,Turn::Go(q));
     q
 }
@@ -3468,6 +3471,7 @@ proof fn arg_read_compare(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, sep: u8) 
         let x = Words::Put(p.l[11],Box::new(Words::Put(equal,Box::new(Words::Empty))));
         q == (Plain { pc: (p.pc+4) as usize, x, h: p.h.push(s), paid: p.paid+7, used: p.used+1, ..p })
     }),
+        p.run(fs,bytes,4) == Turn::Go(q),
 {
     let s = seq![sep as u64];
     let equal = bit(p.h[p.l[15] as int] == s);
@@ -3489,6 +3493,7 @@ proof fn arg_read_colon(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plai
         q == (Plain { pc: if close { 130 } else { 88 }, h: p.h.push(seq![58u64]),
             paid: p.paid+19, used: p.used+1, ..p })
     }),
+        p.run(fs,bytes,if q.pc == 130 { 12 } else { 11 }) == Turn::Go(q),
 {
     let a = arg_read_compare(fs,bytes,p,58);
     let colon = p.h[p.l[15] as int] == seq![58u64];
@@ -3507,6 +3512,8 @@ proof fn arg_read_colon(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plai
     assert(b.run(fs,bytes,if close { 3 } else { 2 }) == Turn::Go(q)) by {
         reveal_with_fuel(Plain::run,4);
     }
+    a.chain(fs,bytes,5,b,if close { 3 } else { 2 });
+    p.chain(fs,bytes,4,a,if close { 8 } else { 7 });
     p.follow(fs,bytes,b,Turn::Go(q));
     q
 }
@@ -3519,6 +3526,7 @@ proof fn arg_read_pipe(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain
         q == (Plain { pc: if split { 94 } else { 100 }, h: p.h.push(seq![124u64]),
             paid: p.paid+12, used: p.used+1, ..p })
     }),
+        p.run(fs,bytes,6) == Turn::Go(q),
 {
     let a = arg_read_compare(fs,bytes,p,124);
     let split = p.l[11] == 1 && p.h[p.l[15] as int] == seq![124u64];
@@ -3528,6 +3536,7 @@ proof fn arg_read_pipe(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain
     assert((0u64 & 0u64) == 0u64 && (1u64 & 0u64) == 0u64
         && (0u64 & 1u64) == 0u64 && (1u64 & 1u64) == 1u64) by (compute);
     assert(a.run(fs,bytes,2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,3); }
+    p.chain(fs,bytes,4,a,2);
     p.follow(fs,bytes,a,Turn::Go(q));
     q
 }
@@ -3551,15 +3560,19 @@ pub(super) proof fn arg_read(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q:
                 paid: p.paid+72, used: p.used+2, ..p }
         }
     }),
+        p.run(fs,bytes,if q.pc == 130 { 37 } else { 42 }) == Turn::Go(q),
 {
     let a = arg_read_word(fs,bytes,p);
     let b = arg_read_colon(fs,bytes,a);
     p.follow(fs,bytes,a,Turn::Go(b));
     if b.pc == 130 {
+        p.chain(fs,bytes,25,a,12);
         b
     } else {
         assert(b.h[a.l[15] as int] == p.h[a.l[15] as int]);
         let q = arg_read_pipe(fs,bytes,b);
+        a.chain(fs,bytes,11,b,6);
+        p.chain(fs,bytes,25,a,17);
         p.follow(fs,bytes,b,Turn::Go(q));
         q
     }
@@ -3591,6 +3604,7 @@ proof fn arg_store_name(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) 
         valid_identifier(p.h,p.l[15],p.l[3],p.l[14]),
     ensures p.leads(fs,bytes,Turn::Go(q)), q == (Plain { pc: 109,
         paid: p.paid+11+identifier_ticks(p.h,p.l[15],p.l[3],p.l[14]), ..p }),
+        p.run(fs,bytes,9+identifier_steps(p.h,p.l[15],p.l[3],p.l[14])) == Turn::Go(q),
 {
     let e = Words::Empty;
     let x = Words::Put(p.l[14],Box::new(Words::Put(p.l[3],Box::new(Words::Put(p.l[15],Box::new(e))))));
@@ -3602,6 +3616,11 @@ proof fn arg_store_name(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) 
     let c = gave(b,0,e,b.paid+7);
     let q = Plain { pc: 109, paid: c.paid+1, ..p };
     one_step(fs,bytes,c,q);
+    assert(c.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    let n = identifier_steps(p.h,p.l[15],p.l[3],p.l[14]);
+    b.chain(fs,bytes,5,c,1);
+    a.chain(fs,bytes,n,b,6);
+    p.chain(fs,bytes,3,a,n+6);
     b.follow(fs,bytes,c,Turn::Go(q));
     a.follow(fs,bytes,b,Turn::Go(q));
     p.follow(fs,bytes,a,Turn::Go(q));
@@ -3616,6 +3635,7 @@ proof fn arg_store_room(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) 
         absent(p.h,p.l[10],p.l[15]), p.h[p.l[10] as int].len() < 64,
     ensures p.leads(fs,bytes,Turn::Go(q)), q == (Plain { pc: 125,
         paid: p.paid+45+30*p.h[p.l[10] as int].len(), ..p }),
+        p.run(fs,bytes,26+17*p.h[p.l[10] as int].len()) == Turn::Go(q),
 {
     let e = Words::Empty;
     let t = p.l[10];
@@ -3632,6 +3652,10 @@ proof fn arg_store_room(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) 
     let q = Plain { pc: 125, paid: d.paid+14, ..p };
     assert((0u64 | 0u64) == 0u64) by (compute);
     assert(d.run(fs,bytes,6) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,7); }
+    c.chain(fs,bytes,5,d,6);
+    b.chain(fs,bytes,3,c,11);
+    a.chain(fs,bytes,17*n+10,b,14);
+    p.chain(fs,bytes,2,a,17*n+24);
     c.follow(fs,bytes,d,Turn::Go(q));
     b.follow(fs,bytes,c,Turn::Go(q));
     a.follow(fs,bytes,b,Turn::Go(q));
@@ -3640,6 +3664,7 @@ proof fn arg_store_room(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) 
 }
 
 /// Append the handle just read from the token table. No copy is allocated.
+#[verifier::spinoff_prover]
 pub(super) proof fn arg_store(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
     requires identifier_code(fs,bytes,w), arg_store_code(fs),
         p.id == 27, p.pc == 100, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
@@ -3650,6 +3675,8 @@ pub(super) proof fn arg_store(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: P
         q == (Plain { pc: 68, h: p.h.update(t,p.h[t].push(p.l[15])), used: p.used+1,
             paid: p.paid+61+identifier_ticks(p.h,p.l[15],p.l[3],p.l[14])+30*p.h[t].len(), ..p })
     }),
+        p.run(fs,bytes,40+identifier_steps(p.h,p.l[15],p.l[3],p.l[14])
+            +17*p.h[p.l[10] as int].len()) == Turn::Go(q),
 {
     let a = arg_store_name(fs,bytes,w,p);
     let b = arg_store_room(fs,bytes,w,a);
@@ -3657,6 +3684,9 @@ pub(super) proof fn arg_store(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: P
     let q = Plain { pc: 68, h: p.h.update(t,p.h[t].push(p.l[15])), used: p.used+1,
         paid: b.paid+5, ..p };
     assert(b.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    let n = p.h[t].len();
+    a.chain(fs,bytes,26+17*n,b,5);
+    p.chain(fs,bytes,9+identifier_steps(p.h,p.l[15],p.l[3],p.l[14]),a,31+17*n);
     a.follow(fs,bytes,b,Turn::Go(q));
     p.follow(fs,bytes,a,Turn::Go(q));
     q
@@ -3683,6 +3713,7 @@ pub(super) proof fn arg_split(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q
         held(p.h,p.l[10]), p.h[p.l[10] as int].len() <= 64,
     ensures p.leads(fs,bytes,Turn::Go(q)), q == (Plain { pc: 68,
         l: p.l.update(9,p.h[p.l[10] as int].len() as u64).update(11,0), paid: p.paid+7, ..p }),
+        p.run(fs,bytes,7) == Turn::Go(q),
 {
     let l = p.l.update(9,p.h[p.l[10] as int].len() as u64).update(11,0);
     let q = Plain { pc: 68, l, paid: p.paid+7, ..p };
@@ -3703,6 +3734,7 @@ pub(super) proof fn arg_call(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q:
     ensures p.leads(fs,bytes,Turn::Go(q)), q == (Plain { pc: 136,
         x: header_args(p.l[1],p.l[8],p.l[9],p.h[p.l[10] as int].len() as u64,p.l[2]),
         paid: p.paid+8, ..p }),
+        p.run(fs,bytes,6) == Turn::Go(q),
 {
     let x = header_args(p.l[1],p.l[8],p.l[9],p.h[p.l[10] as int].len() as u64,p.l[2]);
     let q = Plain { pc: 136, x, paid: p.paid+8, ..p };
@@ -10516,5 +10548,324 @@ pub(super) proof fn declaration_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parse
     assert(read_diag(pos).len() <= 43);
     assert forall |k:int| 0 <= k < p.h.len() implies #[trigger] q.h[k] == p.h[k] by {}
     (j,q)
+}
+}
+
+verus! {
+/// The sequence contains the original argument handles followed by the
+/// local handles, excluding the two separators. The source still contains
+/// both separators, even when either sequence is empty.
+pub(super) open spec fn parameter_code(fs: Seq<Function>, bytes: Seq<u8>, w: Parser) -> bool {
+    arg_read_code(fs,bytes) && arg_store_code(fs) && arg_end_code(fs) && identifier_code(fs,bytes,w)
+}
+
+pub(super) open spec fn parameter_table(h: Seq<Seq<u64>>, table: u64, dst: u64) -> bool {
+    &&& table < dst && held(h,table)
+    &&& forall |j:int| 0 <= j < h[table as int].len() ==>
+        (#[trigger] h[table as int][j]) < dst
+}
+
+pub(super) open spec fn parameter_token(p: Plain, k: int) -> u64 {
+    p.h[p.l[5] as int][p.l[6]+2*k+1]
+}
+
+pub(super) open spec fn parameter_key(p: Plain, names: Seq<u64>, a: int, j: int) -> bool {
+    let v = names[j];
+    &&& v == parameter_token(p,if j < a { j } else { j+1 })
+    &&& v < p.l[10] && valid_identifier(p.h,v,p.l[3],p.l[14])
+    &&& forall |i:int| 0 <= i < j ==> p.h[#[trigger] names[i] as int] != p.h[v as int]
+}
+
+pub(super) open spec fn parameter_input(p: Plain, names: Seq<u64>, a: int) -> bool {
+    let t = p.l[5];
+    let dst = p.l[10];
+    let n = names.len() as int;
+    let pipe = parameter_token(p,a);
+    let colon = parameter_token(p,n+1);
+    &&& p.id == 27 && p.depth == 4 && p.pc == 68 && p.x == Words::Empty
+    &&& p.l.len() == 30 && p.l[11] == 1 && 0 <= a <= n <= 64
+    &&& held(p.h,dst) && p.h[dst as int].len() == 0 && 0 < t < dst && 41 < dst
+    &&& p.h.len()+2*n+4 <= u64::MAX
+    &&& p.l[6]+2*n+4 <= p.h[t as int].len() <= u64::MAX
+    &&& parameter_table(p.h,p.l[3],dst) && parameter_table(p.h,p.l[14],dst)
+    &&& p.h[p.l[3] as int].len() == 15 && p.h[p.l[14] as int].len() == 8
+    &&& 0 < pipe < dst && p.h[pipe as int] == seq![124u64]
+    &&& 0 < colon < dst && p.h[colon as int] == seq![58u64]
+    &&& forall |j:int| 0 <= j < n ==> #[trigger] parameter_key(p,names,a,j)
+}
+
+/// Sum only lengths and preceding-name counts, without executing a parser.
+pub(super) open spec fn parameter_bytes(h: Seq<Seq<u64>>, names: Seq<u64>, j: int) -> nat
+    decreases j,
+{
+    if j <= 0 { 0 } else { parameter_bytes(h,names,j-1)+h[names[j-1] as int].len() }
+}
+
+pub(super) open spec fn parameter_pairs(j: int) -> nat
+    decreases j,
+{
+    if j <= 0 { 0 } else { parameter_pairs(j-1)+(j-1) as nat }
+}
+
+pub(super) open spec fn parameter_moves(p: Plain, names: Seq<u64>, j: int) -> nat {
+    560*(j as nat)+70*parameter_bytes(p.h,names,j)+17*parameter_pairs(j)
+}
+
+pub(super) open spec fn parameter_ticks(p: Plain, names: Seq<u64>, j: int) -> nat {
+    961*(j as nat)+119*parameter_bytes(p.h,names,j)+30*parameter_pairs(j)
+}
+
+/// k is the number of words consumed, excluding the final colon. Once
+/// the pipe has been consumed, exactly k-1 names are in the table.
+pub(super) open spec fn parameter_state(p: Plain, q: Plain, names: Seq<u64>, a: int, k: int) -> bool {
+    let split = k > a;
+    let j = if split { k-1 } else { k };
+    let t = p.l[10] as int;
+    let v = if k == 0 { p.l[15] } else { parameter_token(p,k-1) };
+    let l = p.l.update(6,(p.l[6]+2*k) as u64).update(15,v);
+    &&& 0 <= k <= names.len()+1
+    &&& q == (Plain { h:q.h, l:if split { l.update(9,a as u64).update(11,0) } else { l },
+        used:p.used+2*k+j, paid:p.paid+parameter_ticks(p,names,j)+(if split { 79int } else { 0 }), ..p })
+    &&& q.h.len() == p.h.len()+2*k
+    &&& q.h[t] == names.subrange(0,j)
+    &&& forall |i:int| 0 <= i < p.h.len() && i != t ==> #[trigger] q.h[i] == p.h[i]
+    &&& forall |i:int| 0 <= i < k ==> #[trigger] q.h[p.h.len()+2*i] == seq![58u64]
+        && q.h[p.h.len()+2*i+1] == seq![124u64]
+}
+
+proof fn parameter_clear(h: Seq<Seq<u64>>, g: Seq<Seq<u64>>, list: u64, v: u64, dst: u64)
+    requires parameter_table(h,list,dst), absent(h,list,v), v < dst, dst < g.len(),
+        forall |i:int| 0 <= i < dst ==> #[trigger] g[i] == h[i],
+    ensures absent(g,list,v),
+{
+    assert(g[list as int] == h[list as int] && g[v as int] == h[v as int]);
+    assert forall |i:int| 0 <= i < g[list as int].len() implies
+        held(g,#[trigger] g[list as int][i]) && g[g[list as int][i] as int] != g[v as int] by {
+        let key = h[list as int][i];
+        assert(key < dst && h[key as int] != h[v as int]);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn parameter_valid(p: Plain, g: Seq<Seq<u64>>, names: Seq<u64>, a: int, j: int)
+    requires parameter_input(p,names,a), 0 <= j < names.len(),
+        p.l[10] < g.len(), g[p.l[10] as int] == names.subrange(0,j),
+        forall |i:int| 0 <= i < p.l[10] ==> #[trigger] g[i] == p.h[i],
+    ensures valid_identifier(g,names[j],p.l[3],p.l[14]), absent(g,p.l[10],names[j]),
+        names[j] < p.l[10], 97 <= g[names[j] as int][0] <= 122,
+{
+    let dst = p.l[10];
+    let v = names[j];
+    assert(parameter_key(p,names,a,j));
+    parameter_clear(p.h,g,p.l[3],v,dst);
+    parameter_clear(p.h,g,p.l[14],v,dst);
+    let vars = g[dst as int];
+    assert forall |i:int| 0 <= i < vars.len() implies
+        held(g,#[trigger] vars[i]) && g[vars[i] as int] != g[v as int] by {
+        assert(parameter_key(p,names,a,i));
+        assert(vars[i] == names[i] && names[i] < dst);
+        assert(p.h[names[i] as int] != p.h[v as int]);
+    }
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn parameter_read(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, q: Plain,
+    names: Seq<u64>, a: int, k: int) -> (b: Plain)
+    requires parameter_input(p,names,a), parameter_state(p,q,names,a,k), arg_read_code(fs,bytes),
+    ensures ({
+        let v = parameter_token(p,k);
+        let l = q.l.update(15,v).update(6,(q.l[6]+2) as u64);
+        let g = q.h.push(seq![58u64]);
+        let n = names.len();
+        &&& q.run(fs,bytes,if k == n+1 { 37 } else { 42 }) == Turn::Go(b)
+        &&& if k == n+1 {
+            b == (Plain {pc:130, l, h:g, paid:q.paid+60, used:q.used+1, ..q})
+        } else {
+            b == (Plain {pc:if k == a {94} else {100}, l, h:g.push(seq![124u64]),
+                paid:q.paid+72, used:q.used+2, ..q})
+        }
+    }),
+{
+    hide(Plain::run);
+    hide(arg_read_code);
+    let v = parameter_token(p,k);
+    let dst = p.l[10];
+    let m = names.len();
+    if k != a && k != m+1 {
+        let j = if k < a { k } else { k-1 };
+        assert(parameter_key(p,names,a,j));
+        assert(names[j] == v && held(p.h,v));
+        assert(p.h[v as int] != seq![58u64] && p.h[v as int] != seq![124u64]) by {
+            assert(97 <= p.h[v as int][0] <= 122);
+        }
+    }
+    assert(0 < v < dst);
+    assert(q.h[v as int] == p.h[v as int]);
+    assert(q.h[p.l[5] as int] == p.h[p.l[5] as int]);
+    assert(q.h[q.l[5] as int][q.l[6]+1] == v);
+    arg_read(fs,bytes,q)
+}
+
+#[verifier::spinoff_prover]
+proof fn parameter_append(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, q: Plain,
+    b: Plain, names: Seq<u64>, a: int, k: int) -> (r: Plain)
+    requires parameter_code(fs,bytes,w), parameter_input(p,names,a), parameter_state(p,q,names,a,k),
+        k != a, k <= names.len(),
+        b == (Plain { pc:100, l:q.l.update(15,parameter_token(p,k)).update(6,(q.l[6]+2) as u64),
+            h:q.h.push(seq![58u64]).push(seq![124u64]), paid:q.paid+72, used:q.used+2, ..q }),
+    ensures ({
+        let j = if k < a { k } else { k-1 };
+        &&& b.run(fs,bytes,((parameter_moves(p,names,j+1)-parameter_moves(p,names,j))-42) as nat)
+            == Turn::Go(r)
+        &&& parameter_state(p,r,names,a,k+1)
+    }),
+{
+    hide(Plain::run);
+    hide(arg_read_code);
+    hide(arg_store_code);
+    hide(identifier_code);
+    let j = if k < a { k } else { k-1 };
+    let dst = p.l[10];
+    assert(parameter_key(p,names,a,j));
+    assert(names[j] == b.l[15]);
+    assert forall |i:int| 0 <= i < dst implies #[trigger] b.h[i] == p.h[i] by { assert(q.h[i] == p.h[i]); }
+    parameter_valid(p,b.h,names,a,j);
+    let r = arg_store(fs,bytes,w,b);
+    let v = names[j];
+    assert(b.h[v as int] == p.h[v as int]);
+    assert(b.h[p.l[3] as int] == p.h[p.l[3] as int]);
+    assert(b.h[p.l[14] as int] == p.h[p.l[14] as int]);
+    assert(parameter_pairs(j+1) == parameter_pairs(j)+j);
+    assert(parameter_bytes(p.h,names,j+1) == parameter_bytes(p.h,names,j)+p.h[v as int].len());
+    assert(ext_equal(r.h[dst as int],names.subrange(0,j+1)));
+    assert forall |i:int| 0 <= i < p.h.len() && i != dst implies #[trigger] r.h[i] == p.h[i] by {
+        assert(q.h[i] == p.h[i]);
+    }
+    assert forall |i:int| 0 <= i < k+1 implies #[trigger] r.h[p.h.len()+2*i] == seq![58u64]
+        && r.h[p.h.len()+2*i+1] == seq![124u64] by {
+        if i < k { assert(q.h[p.h.len()+2*i] == seq![58u64]); }
+    }
+    let l = p.l.update(6,(p.l[6]+2*(k+1)) as u64).update(15,v);
+    assert(ext_equal(r.l,if k < a {l} else {l.update(9,a as u64).update(11,0)}));
+    r
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn parameter_pipe(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, q: Plain, b: Plain,
+    names: Seq<u64>, a: int) -> (r: Plain)
+    requires arg_end_code(fs), parameter_input(p,names,a), parameter_state(p,q,names,a,a),
+        b == (Plain { pc:94, l:q.l.update(15,parameter_token(p,a)).update(6,(q.l[6]+2) as u64),
+            h:q.h.push(seq![58u64]).push(seq![124u64]), paid:q.paid+72, used:q.used+2, ..q }),
+    ensures b.run(fs,bytes,7) == Turn::Go(r), parameter_state(p,r,names,a,a+1),
+{
+    hide(Plain::run);
+    hide(arg_end_code);
+    let dst = p.l[10];
+    let r = arg_split(fs,bytes,b);
+    let l = p.l.update(6,(p.l[6]+2*(a+1)) as u64).update(15,parameter_token(p,a));
+    assert(ext_equal(r.l,l.update(9,a as u64).update(11,0)));
+    assert forall |i:int| 0 <= i < p.h.len() && i != dst implies #[trigger] r.h[i] == p.h[i] by {
+        assert(q.h[i] == p.h[i]);
+    }
+    assert forall |i:int| 0 <= i < a+1 implies #[trigger] r.h[p.h.len()+2*i] == seq![58u64]
+        && r.h[p.h.len()+2*i+1] == seq![124u64] by {
+        if i < a { assert(q.h[p.h.len()+2*i] == seq![58u64]); }
+    }
+    r
+}
+
+pub(super) open spec fn parameter_prefix(p: Plain, names: Seq<u64>, a: int, k: int) -> nat {
+    if k <= a { parameter_moves(p,names,k) } else { parameter_moves(p,names,k-1)+49 }
+}
+
+#[verifier::spinoff_prover]
+proof fn parameter_loop(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    names: Seq<u64>, a: int, k: int) -> (q: Plain)
+    requires parameter_code(fs,bytes,w), parameter_input(p,names,a), 0 <= k <= names.len()+1,
+    ensures parameter_state(p,q,names,a,k),
+        p.run(fs,bytes,parameter_prefix(p,names,a,k)) == Turn::Go(q),
+    decreases k,
+{
+    hide(arg_read_code);
+    hide(arg_store_code);
+    hide(arg_end_code);
+    hide(identifier_code);
+    if k == 0 {
+        assert(ext_equal(p.l,p.l.update(6,p.l[6]).update(15,p.l[15])));
+        assert(ext_equal(p.h[p.l[10] as int],names.subrange(0,0)));
+        assert(p.run(fs,bytes,0) == Turn::Go(p));
+        return p;
+    }
+    let r = parameter_loop(fs,bytes,w,p,names,a,k-1);
+    let b = parameter_read(fs,bytes,p,r,names,a,k-1);
+    let q = if k-1 == a { parameter_pipe(fs,bytes,p,r,b,names,a) }
+        else { parameter_append(fs,bytes,w,p,r,b,names,a,k-1) };
+    let x = parameter_prefix(p,names,a,k-1);
+    let y = parameter_prefix(p,names,a,k);
+    if k-1 != a {
+        let j = if k-1 < a { k-1 } else { k-2 };
+        assert(0 <= j < names.len());
+        assert(parameter_pairs(j+1) == parameter_pairs(j)+j);
+        assert(parameter_bytes(p.h,names,j+1) == parameter_bytes(p.h,names,j)+p.h[names[j] as int].len());
+    }
+    assert(y >= x+42);
+    assert(b.run(fs,bytes,(y-x-42) as nat) == Turn::Go(q));
+    r.chain(fs,bytes,42,b,(y-x-42) as nat);
+    p.chain(fs,bytes,x,r,(y-x) as nat);
+    q
+}
+}
+
+verus! {
+/// The colon closes the declaration. The arity passed to f25 comes
+/// from the pipe; total is read from the completed table.
+#[verifier::spinoff_prover]
+pub(super) proof fn parameter_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, names: Seq<u64>, a: int) -> (q: Plain)
+    requires parameter_code(fs,bytes,w), parameter_input(p,names,a),
+    ensures ({
+        let n = names.len() as int;
+        let dst = p.l[10] as int;
+        let l = p.l.update(6,(p.l[6]+2*n+4) as u64).update(15,parameter_token(p,n+1))
+            .update(9,a as u64).update(11,0);
+        let x = header_args(p.l[1],p.l[8],a as u64,n as u64,p.l[2]);
+        &&& p.run(fs,bytes,92+parameter_moves(p,names,n as int)) == Turn::Go(q)
+        &&& q == (Plain {pc:136, l, x, h:q.h, used:p.used+3*n+3,
+            paid:p.paid+147+parameter_ticks(p,names,n as int), ..p})
+        &&& q.h.len() == p.h.len()+2*n+3 && q.h[dst] == names
+        &&& q.l[6] == p.l[6]+2*n+4 && q.l[9] == a && q.h[41] == p.h[41]
+        &&& q.h[q.h.len()-1] == seq![58u64]
+        &&& forall |i:int| 0 <= i < p.h.len() && i != dst ==> #[trigger] q.h[i] == p.h[i]
+        &&& forall |i:int| 0 <= i <= n ==> #[trigger] q.h[p.h.len()+2*i] == seq![58u64]
+            && q.h[p.h.len()+2*i+1] == seq![124u64]
+    }),
+{
+    hide(Plain::run);
+    hide(arg_end_code);
+    hide(arg_read_code);
+    hide(arg_store_code);
+    hide(identifier_code);
+    let n = names.len() as int;
+    let r = parameter_loop(fs,bytes,w,p,names,a,n+1);
+    let b = parameter_read(fs,bytes,p,r,names,a,n+1);
+    assert(ext_equal(names.subrange(0,n as int),names));
+    let q = arg_call(fs,bytes,b);
+    let dst = p.l[10] as int;
+    let l = p.l.update(6,(p.l[6]+2*n+4) as u64).update(15,parameter_token(p,n+1));
+    assert(ext_equal(q.l,l.update(9,a as u64).update(11,0)));
+    assert forall |i:int| 0 <= i < p.h.len() && i != dst implies #[trigger] q.h[i] == p.h[i] by {
+        assert(r.h[i] == p.h[i]);
+    }
+    assert forall |i:int| 0 <= i <= n implies #[trigger] q.h[p.h.len()+2*i] == seq![58u64]
+        && q.h[p.h.len()+2*i+1] == seq![124u64] by {
+        assert(r.h[p.h.len()+2*i] == seq![58u64]);
+    }
+    r.chain(fs,bytes,37,b,6);
+    p.chain(fs,bytes,parameter_prefix(p,names,a,n+1),r,43);
+    q
 }
 }
