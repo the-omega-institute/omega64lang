@@ -12984,14 +12984,7 @@ pub(super) proof fn walk_finish(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p:
     hide(entries);
     hide(named_at);
     let r = walk_segment(fs,bytes,w,p,s,i,ops);
-    assert(r.h[p.l[27] as int] == p.h[p.l[27] as int]);
-    assert(r.h[p.l[12] as int] == p.h[p.l[12] as int]);
-    assert(r.h[p.l[13] as int] == p.h[p.l[13] as int]);
-    let t = r.l[5] as int;
-    let z = i+ops.len();
-    body_at_cursor(r,s,z);
-    assert(lex_pair(r.h,t,s,2*z,t+1+z,native_spans(s,0)[z]));
-    assert(entry_first(r,r.l[5],s,z));
+    pending_end(p,r,s,i+ops.len());
     r
 }
 
@@ -14838,5 +14831,303 @@ pub(super) open spec fn note_execution(fs: Seq<Function>, bytes: Seq<u8>, w: Par
             && walk_code(fs,bytes,w) && placed_code(fs,bytes)
             ==> third_run(fs,bytes,m,a,p,s,k,j)
     }
+}
+}
+
+verus! {
+/// A decimal is selected by its spelling in the original source, not
+/// by an independently supplied value. Store selects the first local.
+pub(super) enum BodyStep { Word(WalkStep), Decimal, Store(u64) }
+
+/// Numeric parsing supplies a tick bound, not an exact instruction
+/// count. Keep it separate from the exact changes to both allocations.
+pub(super) struct BodyChange {
+    pub height: u64,
+    pub text: Seq<u64>,
+    pub ticks: int,
+    pub handles: int,
+    pub used: int,
+}
+
+pub(super) open spec fn bounded_word(c: WalkCost) -> BodyChange {
+    BodyChange { height:c.height, text:c.text, ticks:c.paid, handles:c.handles, used:c.used }
+}
+
+pub(super) open spec fn body_change(s: Seq<u8>, i: int, d: u64, m: int, op: BodyStep) -> BodyChange {
+    match op {
+        BodyStep::Word(k) => bounded_word(walk_cost(s,i,d,m,k)),
+        BodyStep::Store(j) => bounded_word(placed_cost(s,i,d,j)),
+        BodyStep::Decimal => {
+            let word = entry_word(s,i);
+            let value = crate::numeral(word,0,word.len() as int,10) as u64;
+            let diag = read_diag(native_spans(s,0)[i].0 as u64);
+            BodyChange { height:(d+1) as u64, text:decimal_text(d,value),
+                ticks:549+30*m+230*word.len(), handles:3,
+                used:diag.len() as int+19+decimal(d).len()+decimal(value).len() }
+        },
+    }
+}
+
+pub(super) open spec fn body_changed(p: Plain, q: Plain, c: BodyChange) -> bool {
+    &&& q.l[18] == c.height && q.h[41] == p.h[41]+c.text
+    &&& q.paid <= p.paid+c.ticks && q.used == p.used+c.used && q.h.len() == p.h.len()+c.handles
+}
+
+pub(super) open spec fn mixed_valid(p: Plain, s: Seq<u8>, i: int, d: u64, op: BodyStep) -> bool {
+    let locals = p.h[p.l[10] as int];
+    match op {
+        BodyStep::Word(k) => walk_valid(p,s,i,d,k),
+        BodyStep::Store(j) => d > 0 && j < locals.len() && placed_target(p,s,i,j),
+        BodyStep::Decimal => {
+            let text = entry_word(s,i);
+            &&& 0 <= i < native_spans(s,0).len() && s.len() <= u64::MAX && d < 128
+            &&& 0 < text.len() && 48 <= text[0] <= 57 && crate::number_valid(text,0,10)
+            &&& forall |j:int| 0 <= j < locals.len() ==> ({
+                let name = p.h[#[trigger] locals[j] as int];
+                0 < name.len() && 97 <= name[0] <= 122
+            })
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn mixed_decimal(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>, i: int) -> (q: Plain)
+    requires decimal_entry(fs,bytes,w), decimal_suffix_code(fs,bytes), nt_helpers(fs),
+        walk_frame(p,s), p.l[6] == 2*i, p.h.len()+3 <= u64::MAX,
+        mixed_valid(p,s,i,p.l[18],BodyStep::Decimal),
+    ensures p.leads(fs,bytes,Turn::Go(q)), walk_saved(p,q), walk_frame(q,s),
+        q.l[6] == 2*(i+1), q.l[15] == p.l[5]+1+i, q.l[7] == native_spans(s,0)[i].0,
+        q.h.len() == p.h.len()+3, q.used <= p.used+85,
+        body_changed(p,q,body_change(s,i,p.l[18],p.h[p.l[10] as int].len() as int,BodyStep::Decimal)),
+{
+    hide(decimal_entry);
+    hide(decimal_suffix_code);
+    hide(nt_helpers);
+    hide(Plain::leads);
+    hide(decimal_input);
+    hide(crate::number_valid);
+    hide(crate::numeral);
+    hide(native_spans);
+    hide(entries);
+    hide(named_at);
+    hide(cells);
+    hide(decimal);
+    hide(decimal_text);
+    hide(read_diag);
+    let text = entry_word(s,i);
+    let span = native_spans(s,0)[i];
+    let t = p.l[5] as int;
+    body_at_cursor(p,s,i);
+    assert(lex_pair(p.h,t,s,2*i,t+1+i,span));
+    let token = (t+1+i) as u64;
+    let pos = span.0 as u64;
+    decimal_from_tables(p,s,i,pos,token,text);
+    let q = decimal_item(fs,bytes,w,p,pos,token,text);
+    assert(walk_saved(p,q));
+    walk_preserve(p,q,s);
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn mixed_code(fs: Seq<Function>, bytes: Seq<u8>, w: Parser) -> bool {
+    walk_code(fs,bytes,w) && placed_code(fs,bytes) && decimal_entry(fs,bytes,w)
+        && decimal_suffix_code(fs,bytes)
+}
+
+/// Lookup decisions refer to the initial table even when the actual
+/// dispatch follows earlier assignments or literal emission.
+#[verifier::spinoff_prover]
+proof fn mixed_keep(p: Plain, q: Plain, s: Seq<u8>, i: int, d: u64, op: BodyStep)
+    requires walk_frame(p,s), walk_saved(p,q), mixed_valid(p,s,i,d,op),
+    ensures mixed_valid(q,s,i,d,op),
+{
+    hide(walk_valid);
+    hide(placed_target);
+    hide(crate::number_valid);
+    hide(native_spans);
+    hide(entry_word);
+    hide(cells);
+    hide(named_at);
+    hide(entries);
+    match op {
+        BodyStep::Word(k) => walk_transfer(p,q,s,i,d,k),
+        BodyStep::Store(j) => placed_transfer(p,q,s,i,j),
+        BodyStep::Decimal => {
+            let locals = p.h[p.l[10] as int];
+            assert(q.h[q.l[10] as int] == locals);
+            assert forall |j:int| 0 <= j < locals.len() implies
+                q.h[#[trigger] locals[j] as int] == p.h[locals[j] as int] by {
+                assert(p.l[5] < locals[j] < p.l[10]);
+            }
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn mixed_one(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>, i: int, op: BodyStep) -> (q: Plain)
+    requires mixed_code(fs,bytes,w), walk_frame(p,s), p.l[6] == 2*i,
+        p.h.len()+5 <= u64::MAX, mixed_valid(p,s,i,p.l[18],op),
+    ensures p.leads(fs,bytes,Turn::Go(q)), walk_saved(p,q), walk_frame(q,s),
+        q.l[6] == 2*(i+1), q.h.len() <= p.h.len()+5,
+        body_changed(p,q,body_change(s,i,p.l[18],p.h[p.l[10] as int].len() as int,op)),
+{
+    hide(Plain::run);
+    hide(walk_frame);
+    hide(walk_saved);
+    hide(walk_valid);
+    hide(walk_code);
+    hide(walk_cost);
+    hide(nt_helpers);
+    hide(assign_key_code);
+    hide(assign_emit_code);
+    hide(read_head_code);
+    hide(body_scan_code);
+    hide(decimal_entry);
+    hide(decimal_suffix_code);
+    hide(placed_target);
+    hide(placed_cost);
+    hide(crate::numeral);
+    hide(decimal_text);
+    hide(branch_error);
+    match op {
+        BodyStep::Word(k) => walk_one(fs,bytes,w,p,s,i,k),
+        BodyStep::Decimal => mixed_decimal(fs,bytes,w,p,s,i),
+        BodyStep::Store(j) => {
+            let q = placed_item(fs,bytes,p,s,i,j);
+            let cost = placed_cost(s,i,p.l[18],j);
+            assert(p.run(fs,bytes,cost.moves) == Turn::Go(q));
+            q
+        },
+    }
+}
+}
+
+verus! {
+pub(super) open spec fn mixed_plan(p: Plain, s: Seq<u8>, i: int, d: u64, m: int, ops: Seq<BodyStep>) -> bool
+    decreases ops.len(),
+{
+    ops.len() == 0 || (mixed_valid(p,s,i,d,ops[0])
+        && mixed_plan(p,s,i+1,body_change(s,i,d,m,ops[0]).height,m,ops.drop_first()))
+}
+
+pub(super) open spec fn mixed_sum(s: Seq<u8>, i: int, d: u64, m: int, ops: Seq<BodyStep>) -> BodyChange
+    decreases ops.len(),
+{
+    if ops.len() == 0 {
+        BodyChange { height:d, text:seq![], ticks:0, handles:0, used:0 }
+    } else {
+        let a = body_change(s,i,d,m,ops[0]);
+        let b = mixed_sum(s,i+1,a.height,m,ops.drop_first());
+        BodyChange { height:b.height, text:a.text+b.text, ticks:a.ticks+b.ticks,
+            handles:a.handles+b.handles, used:a.used+b.used }
+    }
+}
+
+proof fn mixed_tail(p: Plain, q: Plain, s: Seq<u8>, i: int, d: u64, m: int, ops: Seq<BodyStep>)
+    requires walk_frame(p,s), walk_saved(p,q), mixed_plan(p,s,i,d,m,ops),
+    ensures mixed_plan(q,s,i,d,m,ops),
+    decreases ops.len(),
+{
+    hide(body_change);
+    hide(mixed_valid);
+    hide(walk_frame);
+    hide(walk_saved);
+    if ops.len() != 0 {
+        mixed_keep(p,q,s,i,d,ops[0]);
+        mixed_tail(p,q,s,i+1,body_change(s,i,d,m,ops[0]).height,m,ops.drop_first());
+    }
+}
+
+/// Use one run through the head and the suffix. The segment has a
+/// finite step witness and a separate bound on the amount charged.
+#[verifier::spinoff_prover]
+pub(super) proof fn mixed_segment(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, s: Seq<u8>, i: int, ops: Seq<BodyStep>) -> (r: Plain)
+    requires mixed_code(fs,bytes,w), walk_frame(p,s), p.l[6] == 2*i,
+        p.h.len()+5*ops.len() <= u64::MAX,
+        mixed_plan(p,s,i,p.l[18],p.h[p.l[10] as int].len() as int,ops),
+    ensures p.leads(fs,bytes,Turn::Go(r)), walk_saved(p,r), walk_frame(r,s),
+        r.l[6] == 2*(i+ops.len()), r.h.len() <= p.h.len()+5*ops.len(),
+        body_changed(p,r,mixed_sum(s,i,p.l[18],p.h[p.l[10] as int].len() as int,ops)),
+    decreases ops.len(),
+{
+    hide(mixed_code);
+    hide(body_change);
+    hide(mixed_valid);
+    hide(cross_tables);
+    hide(lex_pair);
+    hide(named_at);
+    hide(cells);
+    if ops.len() == 0 {
+        assert(p.run(fs,bytes,0) == Turn::Go(p));
+        assert(ext_equal(p.h[41]+Seq::<u64>::empty(),p.h[41]));
+        return p;
+    }
+    let m = p.h[p.l[10] as int].len() as int;
+    let a = body_change(s,i,p.l[18],m,ops[0]);
+    let tail = ops.drop_first();
+    let q = mixed_one(fs,bytes,w,p,s,i,ops[0]);
+    assert(q.h[q.l[10] as int] == p.h[p.l[10] as int]);
+    mixed_tail(p,q,s,i+1,a.height,m,tail);
+    let r = mixed_segment(fs,bytes,w,q,s,i+1,tail);
+    p.follow(fs,bytes,q,Turn::Go(r));
+    assert forall |j:int| 0 <= j < p.h.len() && j != 41 implies #[trigger] r.h[j] == p.h[j] by {
+        assert(q.h[j] == p.h[j] && r.h[j] == q.h[j]);
+    }
+    let b = mixed_sum(s,i+1,a.height,m,tail);
+    assert(ext_equal((p.h[41]+a.text)+b.text,p.h[41]+(a.text+b.text)));
+    r
+}
+}
+
+verus! {
+/// All straight-line segments expose the pending name and arity at
+/// the same semicolon. No publication is assumed to have happened yet.
+#[verifier::spinoff_prover]
+proof fn pending_end(p: Plain, r: Plain, s: Seq<u8>, z: int)
+    requires walk_frame(p,s), walk_saved(p,r), walk_frame(r,s), r.l[6] == 2*z,
+        r.l[18] == 1, p.h[p.l[27] as int].len() == 0, r.h.len()+2 <= u64::MAX,
+        z < native_spans(s,0).len(), entry_word(s,z) == seq![b';'],
+    ensures cross_input(r,s,z), cross_ok(r), r.h[p.l[12] as int] == p.h[p.l[12] as int],
+        r.h[p.l[13] as int] == p.h[p.l[13] as int],
+{
+    hide(cells);
+    hide(entries);
+    hide(named_at);
+    assert(r.h[p.l[27] as int] == p.h[p.l[27] as int]);
+    assert(r.h[p.l[12] as int] == p.h[p.l[12] as int]);
+    assert(r.h[p.l[13] as int] == p.h[p.l[13] as int]);
+    let t = r.l[5] as int;
+    body_at_cursor(r,s,z);
+    assert(lex_pair(r.h,t,s,2*z,t+1+z,native_spans(s,0)[z]));
+    assert(entry_first(r,r.l[5],s,z));
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn mixed_finish(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>, i: int, ops: Seq<BodyStep>) -> (r: Plain)
+    requires mixed_code(fs,bytes,w), walk_frame(p,s), p.l[6] == 2*i, p.h[p.l[27] as int].len() == 0,
+        p.h.len()+5*ops.len()+2 <= u64::MAX,
+        mixed_plan(p,s,i,p.l[18],p.h[p.l[10] as int].len() as int,ops),
+        i+ops.len() < native_spans(s,0).len(), entry_word(s,i+ops.len()) == seq![b';'],
+        mixed_sum(s,i,p.l[18],p.h[p.l[10] as int].len() as int,ops).height == 1,
+    ensures p.leads(fs,bytes,Turn::Go(r)), walk_saved(p,r), cross_input(r,s,i+ops.len()), cross_ok(r),
+        body_changed(p,r,mixed_sum(s,i,p.l[18],p.h[p.l[10] as int].len() as int,ops)),
+        r.h[p.l[12] as int] == p.h[p.l[12] as int], r.h[p.l[13] as int] == p.h[p.l[13] as int],
+{
+    hide(mixed_sum);
+    hide(mixed_plan);
+    hide(mixed_code);
+    hide(walk_frame);
+    hide(walk_saved);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(Plain::leads);
+    let r = mixed_segment(fs,bytes,w,p,s,i,ops);
+    pending_end(p,r,s,i+ops.len());
+    r
 }
 }
