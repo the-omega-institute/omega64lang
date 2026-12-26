@@ -35,13 +35,19 @@ generated format, projects fault returns into diagnostics and process exit,
 and strips proof text. Other operations, segment checks, rustc and OS
 effects are outside this method proof.
 
-The same audit checks [eleven buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
+The same audit checks [seventeen buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
 against logical cells, including range and equality checks. In mode 3,
 handles 4 and 5 store words. In other modes they store bytes, so a write
 above 255 must stop. The read and write contracts require valid handles
 and indices. Appending a byte costs one unit and appending a word costs eight.
 A stopped copy retains only the successfully appended prefix. Loading the
 buffers is a separate obligation.
+Shortening a buffer in mode 3 preserves cumulative charges. Other modes refund
+only the removed cells at the corresponding byte or word price. The decimal
+writer appends digits in order and preserves the paid prefix on exhaustion.
+The proof checks the indices for both calls to `shrink_to_fit`. It relies on the
+standard library to preserve length and contents on return. Capacity and actual
+allocator usage are outside this model.
 
 The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output

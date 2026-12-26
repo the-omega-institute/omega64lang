@@ -1,9 +1,14 @@
-//! Logical views and contracts for the generated stream_slot through equal.
+//! Logical buffer views, copying, truncation and decimal output.
 //! The auditor projects the final methods into the self compiler’s text.
 #![allow(unused_mut, dead_code)]
 use alloc::vec::Vec;
 use crate::buffer_rules::{is_stream_spec, logical_buffer, logical_heap, slice_end};
 use crate::buffer_rules::{ReplayHeap, WORD_BYTES, MEMORY_BYTES, buffer_bound, cat_alias_read, slice_copy_index};
+use crate::buffer_rules::cut_cells;
+#[cfg(verus_keep_ghost)]
+use crate::business_render::{decimal, decimal_law};
+#[cfg(verus_keep_ghost)]
+use crate::business_bounds::decimal_word;
 use vstd::prelude::*;
 use vstd::std_specs::cmp::PartialEqSpec;
 
@@ -220,6 +225,186 @@ fn repeat_same(h:&mut H, m:&mut ReplayHeap,d:usize)->(ok:bool)
 {
     if !actual_pair(h,m,d,d) {return false;}
     actual_pair(h,m,d,d)
+}
+}
+verus! {
+spec fn price(m:u64,h:u64,k:int)->int {
+    if m==3 {0} else if is_stream_spec(m,h) {k} else {8*k}
+}
+impl H {
+    spec fn cut_result(&self,new:&H,d:u64,k:u64)->bool {
+        let orig=self.view_cells(d);
+        &&& self.frame(new,d)
+        &&& new.valid(d)
+        &&& if k>orig.len() {
+            new.fault==7 && new.heap==self.heap && new.bytes==self.bytes
+        } else {
+            new.fault==0 && new.view_cells(d)==orig.take(k as int)
+        }
+    }
+    spec fn cut_paid(&self,new:&H,d:u64,k:u64)->bool {
+        self.cut_result(new,d,k) &&
+        new.memory as int == self.memory as int + if new.fault==0 {price(self.mode,d,self.view_cells(d).len()-k)}else{0}
+    }
+}
+}
+verus! {
+fn cut_pair(h:&mut H,m:&mut ReplayHeap,d:usize,k:usize)->(ok:bool)
+    requires aligned(old(h),old(m)),old(h).fault==0,old(m).handle(d),
+    ensures aligned(final(h),final(m)),ok==(final(h).fault==0),!ok==>(final(h).fault==7),
+        final(m).handle(d), final(m).high()==old(m).high(), final(m).used()==old(m).used(),
+        ok==(k<=old(m).words()[d as int]@.len()),
+        ok==>old(m).edited(final(m),d,old(m).words()[d as int]@.take(k as int)),
+        ok==>final(m).active()+old(m).words()[d as int]@.len()==old(m).active()+k,
+        !ok==>*final(m)==*old(m),
+{
+    proof {
+        crate::buffer_rules::byte_units();
+        buffer_bound(m.words(),d as int,m.words().len());
+        assert(h.heap@[d as int]@==m.words()[d as int]@);
+        assert(h.valid(d as u64));
+    }
+    h.shorten(d as u64,k as u64);
+    let ok=m.cut(d,k);
+    proof {
+        assert(h.heap@[d as int]@==m.words()[d as int]@);
+        assert forall|i:int| 0<=i<m.words().len() implies #[trigger] h.heap@[i]@==m.words()[i]@ by {
+            if i!=d {
+                assert(m.words()[i]==old(m).words()[i]);
+                assert(h.heap@[i]==old(h).heap@[i]);
+            }
+        }
+    }
+    ok
+}
+fn all_modes(h:&mut H,d:u64,k:usize)->(r:Option<(usize,usize)>)
+    requires old(h).fault==0,old(h).valid(d),
+        old(h).view_cells(d).len()<=MEMORY_BYTES/WORD_BYTES
+            || is_stream_spec(old(h).mode,d) && old(h).view_cells(d).len()<=MEMORY_BYTES,
+        old(h).memory as int+price(old(h).mode,d,old(h).view_cells(d).len() as int)<=MEMORY_BYTES,
+    ensures
+        old(h).cut_paid(final(h),d,k as u64),
+        r.is_some()==(final(h).fault==0),
+        r.is_some()==>(r.unwrap().0+final(h).view_cells(d).len()==old(h).view_cells(d).len()
+            && final(h).memory as int==old(h).memory as int+r.unwrap().1),
+{
+    proof { crate::buffer_rules::byte_units(); }
+    let n=h.size(d);
+    let result=cut_cells(h.mode,d,n as usize,k);
+    h.shorten(d,k as u64);
+    result
+}
+
+fn clip_then_add(h:&mut H,m:&mut ReplayHeap,d:usize,s:usize,k:usize)->(ok:bool)
+    requires aligned(old(h),old(m)),old(h).fault==0,old(m).handle(d),old(m).handle(s),
+    ensures aligned(final(h),final(m)),ok==(final(h).fault==0),
+        !ok ==> final(h).fault==7 || final(h).fault==6,
+        final(h).fault==7 <==> k>old(m).words()[d as int]@.len(),
+{
+    if !cut_pair(h,m,d,k) {return false;}
+    actual_pair(h,m,d,s)
+}
+}
+verus! {
+spec fn lower_place(scale:u64)->u64 { scale/10 }
+spec fn tail(n:u64,p:u64)->Seq<u8> decreases p {
+    if p==0 { Seq::empty() }
+    else { seq![(48+(n/p)%10) as u8] + tail(n,lower_place(p)) }
+}
+spec fn scaled(n:u64,p:u64)->bool {
+    p>0 && decimal(n)==decimal(n/p).drop_last()+tail(n,p)
+}
+proof fn base_scale(n:u64)
+    ensures scaled(n,1),
+{
+    reveal_with_fuel(tail,2);
+    decimal_law(n);
+    assert(decimal(n).last()==(48+n%10) as u8);
+    assert(ext_equal(decimal(n),decimal(n).drop_last()+tail(n,1)));
+}
+proof fn next_scale(n:u64,p:u64)
+    requires scaled(n,p), n/p>=10,
+    ensures 0<p<10*p<=n,scaled(n,(10*p) as u64),
+{
+    let q=n/p;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(n as int,p as int);
+    vstd::arithmetic::div_mod::lemma_mod_bound(n as int,p as int);
+    vstd::arithmetic::mul::lemma_mul_inequality(10,q as int,p as int);
+    assert(10*p<=n);
+    let next=(10*p) as u64;
+    vstd::arithmetic::div_mod::lemma_div_denominator(n as int,p as int,10);
+    assert(n/next==q/10);
+    let a=decimal(q/10);
+    decimal_law(q/10);
+    assert(a.len()>0);
+    assert(decimal(q)==a.push((48+q%10) as u8));
+    assert(ext_equal(decimal(q).drop_last(),a));
+    assert(next/10==p);
+    assert(a.last()==(48+(q/10)%10) as u8);
+    assert(tail(n,next)==seq![a.last()]+tail(n,p));
+    assert(ext_equal(a.drop_last()+tail(n,next),a+tail(n,p)));
+}
+proof fn stop_scale(n:u64,p:u64)
+    requires scaled(n,p), n/p<10,
+    ensures decimal(n)==tail(n,p),
+{
+    assert(decimal(n/p).len()==1);
+    assert(ext_equal(decimal(n/p).drop_last(),Seq::<u8>::empty()));
+}
+}
+verus! {
+spec fn ascii(n:u64,k:int)->Seq<u64> {
+   Seq::new(k as nat,|i:int| decimal(n)[i] as u64)
+}
+impl H {
+    spec fn written(&self,end:&H,d:u64,n:u64,k:int)->bool {
+        &&& 0<=k<=decimal(n).len()
+        &&& self.frame(end,d)
+        &&& end.valid(d)
+        &&& end.view_cells(d)==self.view_cells(d)+ascii(n,k)
+        &&& end.memory as int+(if is_stream_spec(self.mode,d) {k} else {8*k})==self.memory
+    }
+    spec fn output(&self,end:&H,d:u64,n:u64)->bool {
+        let k=end.view_cells(d).len()-self.view_cells(d).len();
+        &&& self.written(end,d,n,k)
+        &&& if k==decimal(n).len() { end.fault==0 }
+            else { end.fault==6 && end.memory<self.unit_cost(d) }
+    }
+}
+}
+verus! {
+fn jointly_write(h:&mut H,m:&mut ReplayHeap,d:usize,n:u64)->(ok:bool)
+    requires aligned(old(h),old(m)),old(h).fault==0,old(m).handle(d),
+    ensures aligned(final(h),final(m)),final(m).handle(d),old(m).decimal_effect(final(m),d,n,ok),
+            ok==(final(h).fault==0),!ok==>(final(h).fault==6),
+{
+    proof {
+        decimal_law(n);
+        crate::buffer_rules::byte_units();
+        buffer_bound(m.words(),d as int,m.words().len());
+        assert(h.heap@[d as int]@==m.words()[d as int]@);
+        assert(h.valid(d as u64));
+    }
+    h.decimal(d as u64,n);
+    let ok=m.decimal(d,n);
+    proof {
+        let free=MEMORY_BYTES/WORD_BYTES-old(m).used();
+        let k=h.view_cells(d as u64).len()-old(h).view_cells(d as u64).len();
+        let prefix=if decimal(n).len()<=free {decimal(n).len() as int} else {free};
+        if k<decimal(n).len() {
+            assert(h.memory<8);
+            assert(k==free);
+        }
+        assert(k==prefix);
+        assert(h.heap@[d as int]@==m.words()[d as int]@);
+        assert forall|i:int| 0<=i<m.words().len() implies #[trigger] h.heap@[i]@==m.words()[i]@ by {
+            if i!=d {
+                assert(m.words()[i]==old(m).words()[i]);
+                assert(h.heap@[i]==old(h).heap@[i]);
+            }
+        }
+    }
+    ok
 }
 }
 impl H {
@@ -469,5 +654,160 @@ let a=s0;let b=s1;let s0=a.wrapping_add(b);
 r2=s0;
 }
 let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0), ensures old(self).cut_result(final(self),r0,r1),out==0,final(self).memory==old(self).memory, ))]
+fn cut_data(&mut self,mut r0:u64,mut r1:u64,)->u64{
+let s0=r0;
+let s0=self.size(s0,);
+let s1=r1;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=7;return 0;}
+}
+let s0=r0;
+let s0=self.stream(s0,);
+if s0!=0{
+let s0=r0;
+let s1=4u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let s1=r1;
+let a=s0;let b=s1;self.bytes[a as usize].truncate(b as usize);
+}else{
+let s0=r0;
+let s1=r1;
+let a=s0;let b=s1;self.heap[a as usize].truncate(b as usize);
+}
+proof! { assert(old(self).frame(self,r0)); assert(ext_equal(self.view_cells(r0),old(self).view_cells(r0).take(r1 as int))); assert(self.valid(r0)); }
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires price(r0,r1,r2 as int)<=u64::MAX, ensures *final(self)==*old(self),out as int==price(r0,r1,r2 as int), ))]
+fn refund_cut(&mut self,mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
+let s0=r0;
+let s1=3u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=r1;
+let s0=self.stream_slot(s0,s1,);
+if s0!=0{
+let s0=r2;
+return s0;
+}
+let s0=r2;
+let s1=8u64;
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0), r1<=old(self).view_cells(r0).len() ==> old(self).memory as int+price(old(self).mode,r0,old(self).view_cells(r0).len()-r1)<=u64::MAX, ensures old(self).cut_paid(final(self),r0,r1),out==0, ))]
+fn shorten(&mut self,mut r0:u64,mut r1:u64,)->u64{
+let mut r2=0u64;
+let s0=r0;
+let s0=self.size(s0,);
+let s1=r1;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+r2=s0;
+let s0=r0;
+let s1=r1;
+let s0=self.cut_data(s0,s1,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r0;
+let s0=self.stream(s0,);
+if s0!=0{
+let s0=r0;
+let s1=4u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let a=s0;#[cfg(verus_keep_ghost)] {let _b=&self.bytes[a as usize];} #[cfg(not(verus_keep_ghost))] self.bytes[a as usize].shrink_to_fit();
+}else{
+let s0=self.mode;
+let s1=3u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r2;
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a&b;
+if s0!=0{
+let s0=r0;
+let a=s0;#[cfg(verus_keep_ghost)] {let _b=&self.heap[a as usize];} #[cfg(not(verus_keep_ghost))] self.heap[a as usize].shrink_to_fit();
+}
+}
+let s0=self.memory;
+let s1=self.mode;
+let s2=r0;
+let s3=r2;
+let s1=self.refund_cut(s1,s2,s3,);
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+let a=s0;self.memory=a;
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures *final(self)==*old(self),out>0,scaled(r0,out),decimal(r0)==tail(r0,out),))]
+fn decimal_scale(&mut self,mut r0:u64,)->u64{
+let mut r1=0u64;
+let s0=1u64;
+r1=s0;
+proof! {base_scale(r0);}
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant *self==*old(self),scaled(r0,r1),ensures decimal(r0)==tail(r0,r1),decreases u64::MAX-r1,))]
+loop{
+let s0=r0;
+let s1=r1;
+let a=s0;let b=s1;let s0=a/b;
+let s1=10u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+proof! {stop_scale(r0,r1);}
+break;
+}
+let s0=r1;
+let s1=10u64;
+proof! {next_scale(r0,r1);}
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+r1=s0;
+}
+let s0=r1;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).valid(r0),old(self).fault==0, old(self).view_cells(r0).len()+20<=usize::MAX, decimal(r1)==tail(r1,r2), ensures out==0, old(self).output(final(self),r0,r1), ))]
+fn decimal_digits(&mut self,mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
+proof! { decimal_word(r1); assert(ext_equal(self.view_cells(r0),self.view_cells(r0)+ascii(r1,0))); }
+#[cfg_attr(verus_keep_ghost, verus_spec( invariant_except_break old(self).valid(r0),self.fault==0, old(self).view_cells(r0).len()+20<=usize::MAX, decimal(r1).len()<=20, old(self).written(self,r0,r1,decimal(r1).len()-tail(r1,r2).len()), decimal(r1)==decimal(r1).take(decimal(r1).len()-tail(r1,r2).len())+tail(r1,r2), ensures old(self).output(self,r0,r1), decreases r2, ))]
+loop{
+let s0=r2;
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+let s0=r0;
+let s1=r1;
+let s2=r2;
+let a=s1;let b=s2;let s1=a/b;
+let s2=10u64;
+let a=s1;let b=s2;let s1=a%b;
+let s2=48u64;
+let a=s1;let b=s2;let s1=a.wrapping_add(b);
+proof! { let a=old(self); let t=tail(r1,r2); let suffix=tail(r1,lower_place(r2)); let k=decimal(r1).len()-t.len(); assert(t==seq![s1 as u8]+suffix); assert(k<decimal(r1).len()); assert(t[0]==s1); assert(decimal(r1)[k]==s1); assert(ext_equal(decimal(r1).take(k+1)+suffix,decimal(r1))); assert(ext_equal((a.view_cells(r0)+ascii(r1,k)).push(s1), a.view_cells(r0)+ascii(r1,k+1))); }
+let s0=self.append(s0,s1,);
+proof! { let a=old(self); let k=decimal(r1).len()-tail(r1,r2).len(); assert(a.frame(self,r0)); if self.fault==0 { assert(a.written(self,r0,r1,k+1)); } else { assert(a.output(self,r0,r1)); } }
+if self.fault!=0 {break;}
+let a=s0;let _=a;
+let s0=r2;
+let s1=10u64;
+let a=s0;let b=s1;let s0=a/b;
+r2=s0;
+}
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).valid(r0),old(self).fault==0,old(self).view_cells(r0).len()+20<=usize::MAX, ensures out==0, old(self).output(final(self),r0,r1), ))]
+fn decimal(&mut self,mut r0:u64,mut r1:u64,)->u64{
+let s0=r0;
+let s1=r1;
+let s2=r1;
+let s2=self.decimal_scale(s2,);
+let s0=self.decimal_digits(s0,s1,s2,);
 s0}
 }
