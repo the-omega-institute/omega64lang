@@ -2,6 +2,7 @@
 //! production main runs from the state that runtime.o64 launch hands over.
 
 use super::*;
+use omega64lang_core::procedure::buffer_step;
 use crate::meter::COMPILER;
 use crate::source;
 use omega64lang_core::mode_heap::{launch_heap, ModeFault, ModeHeap, MEMORY};
