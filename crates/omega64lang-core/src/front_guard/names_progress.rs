@@ -4062,25 +4062,23 @@ pub(super) open spec fn hdr_start_heap(h: Seq<Seq<u64>>) -> Seq<Seq<u64>> {
 /// The existing output may already contain a header and a line break.
 proof fn hdr_start_write(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
     requires hdr_start_code(fs,bytes), p.id == 25, p.pc == 0, p.x == Words::Empty,
-        p.l.len() == 6, p.l == seq![41u64,p.l[1],1,1,0,0], 41 < p.l[1] < p.h.len(), p.h.len() < u64::MAX,
-        p.h[p.l[1] as int] == cells(seq![110u8,111,116]),
+        p.l.len() == 6, p.l[0] == 41, p.l[4] == 0, 41 < p.l[1] < p.h.len(), p.h.len() < u64::MAX,
     ensures p.run(fs,bytes,11) == Turn::Go(q),
-        q == (Plain { pc: 15, paid: p.paid+17, used: p.used+10,
-            h: p.h.update(41,p.h[41]+cells(seq![102u8,110,32,110,111,116,40])).push(cells(seq![102u8,110,32])), ..p }),
+        q == (Plain { pc: 15, paid: p.paid+17, used: p.used+7+p.h[p.l[1] as int].len(),
+            h: p.h.update(41,p.h[41]+(cells(seq![102u8,110,32])+p.h[p.l[1] as int]).push(40)).push(cells(seq![102u8,110,32])), ..p }),
 {
     let first = cells(seq![102u8,110,32]);
     let name = p.h[p.l[1] as int];
     let h = p.h.push(first);
     let a = Plain { pc: 3, h: h.update(41,p.h[41]+first), paid: p.paid+5, used: p.used+6, ..p };
     assert(p.run(fs,bytes,3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,4); }
-    let b = Plain { pc: 6, h: a.h.update(41,a.h[41]+name), paid: a.paid+5, used: a.used+3, ..a };
+    let b = Plain { pc: 6, h: a.h.update(41,a.h[41]+name), paid: a.paid+5, used: a.used+name.len(), ..a };
     assert(a.h[p.l[1] as int] == name);
     assert(a.run(fs,bytes,3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,4); }
     let q = Plain { pc: 15, h: b.h.update(41,b.h[41].push(40)), paid: b.paid+7, used: b.used+1, ..b };
     assert(b.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
-    hdr_start_bytes();
     assert(ext_equal(q.h[41],p.h[41]+(first+name).push(40)));
-    assert(ext_equal(q.h,p.h.update(41,p.h[41]+cells(seq![102u8,110,32,110,111,116,40])).push(first)));
+    assert(ext_equal(q.h,p.h.update(41,p.h[41]+(cells(seq![102u8,110,32])+p.h[p.l[1] as int]).push(40)).push(first)));
     a.chain(fs,bytes,3,b,5);
     p.chain(fs,bytes,3,a,8);
     q
@@ -4090,7 +4088,7 @@ proof fn hdr_start_skip(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, text: Seq<u
     requires 25 < fs.len(), p.id == 25, p.pc <= 31, p.x == Words::Empty,
         hdr_start_test(fs[25].code@,bytes,p.pc as int,text),
         p.l.len() == 6, held(p.h,p.l[1]), p.h.len() < u64::MAX,
-        p.h[p.l[1] as int].len() != text.len(),
+        p.h[p.l[1] as int] != cells(text),
     ensures p.run(fs,bytes,4) == Turn::Go(q),
         q == (Plain { pc: (p.pc+8) as usize, h: p.h.push(cells(text)), paid: p.paid+7,
             used: p.used+text.len(), ..p }),
@@ -4110,6 +4108,7 @@ pub(super) proof fn hdr_start(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q
     ensures p.run(fs,bytes,23) == Turn::Go(q), p.leads(fs,bytes,Turn::Go(q)),
         q == (Plain { pc: 39, h: hdr_start_heap(p.h), used: p.used+25, paid: p.paid+38, ..p }),
 {
+    hdr_start_bytes();
     let a = hdr_start_write(fs,bytes,p);
     let b = hdr_start_skip(fs,bytes,a,seq![109u8,95,114,111,119]);
     let c = hdr_start_skip(fs,bytes,b,seq![116u8,101,120,116]);
@@ -4249,16 +4248,16 @@ pub(super) open spec fn hdr_tail_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool
     &&& d[142].kind == Kind::Loop
 }
 
-proof fn hdr_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, name: u64) -> (q: Plain)
+proof fn hdr_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, name: u64, arity: u64, total: u64) -> (q: Plain)
     requires hdr_tail_code(fs,bytes), p.id == 27, p.pc == 136, p.depth == 4,
-        p.x == header_args(41,name,1,1,0),
+        p.x == header_args(41,name,arity,total,0),
     ensures p.run(fs,bytes,1) == Turn::Go(q),
-        q == (Plain { id: 25, pc: 0, depth: 5, x: Words::Empty, l: seq![41u64,name,1,1,0,0],
+        q == (Plain { id: 25, pc: 0, depth: 5, x: Words::Empty, l: seq![41u64,name,arity,total,0,0],
             rest: Frames::Above { id: 27, pc: 136, x: Words::Empty, l: p.l, rest: Box::new(p.rest) },
             paid: p.paid+5, ..p }),
 {
     let e = Words::Empty;
-    let q = Plain { id: 25, pc: 0, depth: 5, x: e, l: seq![41u64,name,1,1,0,0],
+    let q = Plain { id: 25, pc: 0, depth: 5, x: e, l: seq![41u64,name,arity,total,0,0],
         rest: Frames::Above { id: 27, pc: 136, x: e, l: p.l, rest: Box::new(p.rest) },
         paid: p.paid+5, ..p };
     assert(p.run(fs,bytes,1) == Turn::Go(q)) by {
@@ -4359,7 +4358,7 @@ pub(super) proof fn hdr_write(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, name:
         41 < name < p.h.len(), p.h[name as int] == cells(seq![110u8,111,116]),
     ensures p.run(fs,bytes,79) == Turn::Go(q), body_ready(p,q),
 {
-    let a = hdr_enter(fs,bytes,p,name);
+    let a = hdr_enter(fs,bytes,p,name,1,1);
     let b = hdr_start(fs,bytes,a);
     let c = hdr_param(fs,bytes,b);
     let d = hdr_line(fs,bytes,c);
@@ -10867,5 +10866,170 @@ pub(super) proof fn parameter_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
     r.chain(fs,bytes,37,b,6);
     p.chain(fs,bytes,parameter_prefix(p,names,a,n+1),r,43);
     q
+}
+}
+
+verus! {
+pub(super) open spec fn signature_row() -> Seq<u8> {
+    seq![b'm',b'_',b'r',b'o',b'w']
+}
+
+pub(super) open spec fn signature_label() -> Seq<u8> {
+    seq![b'l',b'a',b'b',b'e',b'l',b':',b'&',b's',b't',b'r',b',']
+}
+
+/// Only the row branch can emit an extra argument in the ordinary template.
+pub(super) open spec fn signature_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let c = fs[25].code@;
+    &&& hdr_start_code(fs,bytes) && hdr_tail_code(fs,bytes)
+    &&& c[19].kind == Kind::Local(Local::Get(0))
+    &&& column_text(c[20].kind,bytes,signature_label())
+    &&& c[21].kind == Kind::Op(17) && c[22].kind == Kind::End(None)
+}
+
+pub(super) open spec fn signature_is_row(s: Seq<u64>) -> bool {
+    s == cells(signature_row())
+}
+
+pub(super) open spec fn signature_extra(s: Seq<u64>) -> Seq<u64> {
+    if signature_is_row(s) { cells(signature_label()) } else { Seq::empty() }
+}
+
+#[verifier::spinoff_prover]
+proof fn signature_test(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires signature_code(fs,bytes), p.id == 25, p.pc == 15, p.x == Words::Empty,
+        p.l.len() == 6, p.l[0] == 41, 41 < p.l[1] < p.h.len(), p.h.len()+2 <= u64::MAX,
+    ensures ({
+        let s = p.h[p.l[1] as int];
+        let h = p.h.push(cells(signature_row()));
+        &&& p.run(fs,bytes,if signature_is_row(s) {8} else {4}) == Turn::Go(q)
+        &&& q == (Plain { pc: 23, h: if signature_is_row(s) {
+                h.push(cells(signature_label())).update(41,p.h[41]+cells(signature_label()))
+            } else { h }, paid: p.paid+if signature_is_row(s) {12int} else {7int},
+            used: p.used+if signature_is_row(s) {27int} else {5int}, ..p })
+    }),
+{
+    let name = p.l[1] as int;
+    if !signature_is_row(p.h[name]) {
+        return hdr_start_skip(fs,bytes,p,signature_row());
+    }
+    let h = p.h.push(cells(signature_row()));
+    let a = Plain { pc: 19, h, paid: p.paid+7, used: p.used+5, ..p };
+    assert(h[name] == cells(signature_row()));
+    assert(p.run(fs,bytes,4) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,5); }
+    let label = cells(signature_label());
+    let q = Plain { pc: 23, h: h.push(label).update(41,p.h[41]+label),
+        paid: p.paid+12, used: p.used+27, ..p };
+    assert(a.run(fs,bytes,4) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,5); }
+    p.chain(fs,bytes,4,a,4);
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn signature_name(s: Seq<u64>) -> bool {
+    s != cells(seq![b't',b'e',b'x',b't']) && s != cells(seq![b'l',b'a',b'u',b'n',b'c',b'h'])
+}
+
+pub(super) open spec fn signature_text(s: Seq<u64>) -> Seq<u64> {
+    (cells(seq![b'f',b'n',b' '])+s).push(40)+signature_extra(s)
+}
+
+pub(super) open spec fn signature_heap(h: Seq<Seq<u64>>, s: Seq<u64>) -> Seq<Seq<u64>> {
+    let k = h.update(41,h[41]+signature_text(s))
+        .push(cells(seq![b'f',b'n',b' '])).push(cells(signature_row()));
+    let g = if signature_is_row(s) { k.push(cells(signature_label())) } else { k };
+    g.push(cells(seq![b't',b'e',b'x',b't'])).push(cells(seq![b'l',b'a',b'u',b'n',b'c',b'h']))
+}
+
+/// Includes the call at the caller's PC136, excludes the first loop instruction.
+pub(super) open spec fn signature_steps(s: Seq<u64>) -> nat {
+    if signature_is_row(s) { 28 } else { 24 }
+}
+
+pub(super) open spec fn signature_fee(s: Seq<u64>) -> int {
+    if signature_is_row(s) { 48 } else { 43 }
+}
+
+pub(super) open spec fn signature_used(s: Seq<u64>) -> int {
+    22int+s.len()+2*signature_extra(s).len()
+}
+
+#[verifier::spinoff_prover]
+proof fn signature_run(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, name: u64, a: u64, n: u64) -> (q: Plain)
+    requires signature_code(fs,bytes), p.id == 27, p.pc == 136, p.depth == 4,
+        p.x == header_args(41,name,a,n,0), 41 < name < p.h.len(), p.h.len()+5 <= u64::MAX,
+        signature_name(p.h[name as int]),
+    ensures ({
+        let s = p.h[name as int];
+        &&& p.run(fs,bytes,signature_steps(s)) == Turn::Go(q)
+        &&& q == (Plain { id: 25, pc: 39, depth: 5, x: Words::Empty, l: seq![41u64,name,a,n,0,0],
+            rest: Frames::Above { id: 27, pc: 136, x: Words::Empty, l: p.l, rest: Box::new(p.rest) },
+            paid: p.paid+signature_fee(s), used: p.used+signature_used(s), h: signature_heap(p.h,s) })
+    }),
+{
+    hide(Plain::run);
+    let s = p.h[name as int];
+    let r = hdr_enter(fs,bytes,p,name,a,n);
+    let b = hdr_start_write(fs,bytes,r);
+    assert(b.h[name as int] == s);
+    let c = signature_test(fs,bytes,b);
+    assert(c.h[name as int] == s);
+    let d = hdr_start_skip(fs,bytes,c,seq![116u8,101,120,116]);
+    assert(d.h[name as int] == s);
+    let q = hdr_start_skip(fs,bytes,d,seq![108u8,97,117,110,99,104]);
+    assert(ext_equal(q.h[41],p.h[41]+signature_text(s)));
+    assert(ext_equal(q.h,signature_heap(p.h,s)));
+    let test: nat = if signature_is_row(s) {8} else {4};
+    c.chain(fs,bytes,4,d,4);
+    b.chain(fs,bytes,test,c,8);
+    r.chain(fs,bytes,11,b,test+8);
+    p.chain(fs,bytes,1,r,test+19);
+    q
+}
+}
+
+verus! {
+/// Retain the parameter table and the actual caller while emitting the
+/// prefix. The following loop starts at index zero, even for empty tables.
+#[verifier::spinoff_prover]
+pub(super) proof fn signature_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, names: Seq<u64>, a: int) -> (r: (Plain, Plain))
+    requires parameter_code(fs,bytes,w), parameter_input(p,names,a), signature_code(fs,bytes),
+        p.l[1] == 41, p.l[2] == 0, 41 < p.l[8] < p.l[10], signature_name(p.h[p.l[8] as int]),
+        p.h.len()+2*names.len()+8 <= u64::MAX,
+    ensures ({
+        let n = names.len() as int;
+        let s = p.h[p.l[8] as int];
+        let m = 92+parameter_moves(p,names,n);
+        let b = r.0;
+        let q = r.1;
+        &&& p.run(fs,bytes,m) == Turn::Go(b)
+        &&& b.pc == 136 && b.x == header_args(41,p.l[8],a as u64,n as u64,0)
+        &&& b.l[6] == p.l[6]+2*n+4 && b.l[9] == a
+        &&& p.run(fs,bytes,m+signature_steps(s)) == Turn::Go(q)
+        &&& q.id == 25 && q.pc == 39 && q.depth == 5 && q.x == Words::Empty
+        &&& q.l == seq![41u64,p.l[8],a as u64,n as u64,0,0]
+        &&& q.rest == (Frames::Above { id: 27, pc: 136, x: Words::Empty, l: b.l, rest: Box::new(p.rest) })
+        &&& q.h == signature_heap(b.h,s) && q.h[41] == p.h[41]+signature_text(s)
+        &&& q.h[p.l[10] as int] == names
+        &&& q.used == p.used+3*n+3+signature_used(s)
+        &&& q.paid == p.paid+147+parameter_ticks(p,names,n)+signature_fee(s)
+        &&& q.h.len() == p.h.len()+2*n+7+if signature_is_row(s) {1int} else {0int}
+        &&& forall |i:int| 0 <= i < p.h.len() && i != p.l[10] && i != 41 ==> #[trigger] q.h[i] == p.h[i]
+    }),
+{
+    hide(Plain::run);
+    let n = names.len() as int;
+    let b = parameter_item(fs,bytes,w,p,names,a);
+    let s = p.h[p.l[8] as int];
+    assert(b.h[p.l[8] as int] == s);
+    let q = signature_run(fs,bytes,b,p.l[8],a as u64,n as u64);
+    p.chain(fs,bytes,92+parameter_moves(p,names,n),b,signature_steps(s));
+    assert forall |i:int| 0 <= i < p.h.len() && i != p.l[10] && i != 41 implies
+        #[trigger] q.h[i] == p.h[i] by {
+        assert(b.h[i] == p.h[i]);
+    }
+    (b,q)
 }
 }
