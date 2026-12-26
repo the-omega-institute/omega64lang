@@ -16035,3 +16035,213 @@ proof fn slice_machine(fs: Seq<Function>, bytes: Seq<u8>, source: Seq<u8>,
     slice_words(s);
 }
 }
+
+verus! {
+/// While compiling a block, the old nesting buffer may change as well
+/// as the output. The locations of both and the caller stay fixed.
+pub(super) open spec fn nest_saved(p: Plain, q: Plain) -> bool {
+    &&& body_preserved(p,q) && cross_slots(p,q)
+    &&& q.l[8] == p.l[8] && q.l[9] == p.l[9] && q.rest == p.rest
+}
+
+#[verifier::spinoff_prover]
+proof fn nest_preserve(p: Plain, q: Plain, s: Seq<u8>)
+    requires walk_frame(p,s), nest_saved(p,q), q.id == 27, q.pc == 142, q.depth == 4,
+        q.x == Words::Empty, q.l[18] <= 128,
+    ensures walk_frame(q,s), q.h[p.l[12] as int] == p.h[p.l[12] as int],
+        q.h[p.l[13] as int] == p.h[p.l[13] as int], q.h[p.l[10] as int] == p.h[p.l[10] as int],
+{
+    hide(cells);
+    body_retain(p,q,s);
+    let n = p.l[3] as int;
+    let t = p.l[5] as int;
+    let f = p.l[12] as int;
+    assert(q.h[n] == p.h[n] && q.h[n+1] == p.h[n+1]);
+    assert forall |j:int| 0 <= j < 15 implies #[trigger] entry_at(q.h,n,j) by {
+        assert(entry_at(p.h,n,j));
+        let k = name_handle(n,j);
+        assert(n+1 < k && k+1 < t);
+        assert(q.h[k] == p.h[k] && q.h[k+1] == p.h[k+1]);
+    }
+    assert(q.h[f] == p.h[f] && q.h[f+1] == p.h[f+1]);
+    assert forall |j:int| 0 <= j < q.h[f].len() implies held(q.h,#[trigger] q.h[f][j]) by {}
+}
+
+/// Compose straight and control steps. Only a balanced block gives
+/// the stronger relation used to finish an ordinary function.
+#[verifier::spinoff_prover]
+pub(super) proof fn nest_chain(p: Plain, q: Plain, r: Plain)
+    requires p.l.len() == 30, held(p.h,p.l[27]),
+        nest_saved(p,q) || walk_saved(p,q), nest_saved(q,r) || walk_saved(q,r),
+    ensures nest_saved(p,r),
+        r.h[p.l[27] as int] == p.h[p.l[27] as int] ==> walk_saved(p,r),
+{
+    assert forall |j:int| 0 <= j < p.h.len() && j != 41 && j != p.l[27]
+        implies #[trigger] r.h[j] == p.h[j] by {
+        assert(q.h[j] == p.h[j] && r.h[j] == q.h[j]);
+    }
+    if r.h[p.l[27] as int] == p.h[p.l[27] as int] {
+        assert forall |j:int| 0 <= j < p.h.len() && j != 41
+            implies #[trigger] r.h[j] == p.h[j] by {
+            if j == p.l[27] { assert(r.h[j] == p.h[j]); }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn nest_word(p: Plain, s: Seq<u8>, i: int, k: u64)
+    requires walk_frame(p,s), p.l[6] == 2*i, 0 <= i < native_spans(s,0).len(),
+        k < 7, entry_word(s,i) == syntax_words()[k as int],
+    ensures entry_first(p,p.l[5],s,i), control_key(k,p.h[p.l[5]+1+i]),
+        k == 3 ==> p.h[p.l[5]+1+i] == seq![101u64,110,100],
+{
+    let t = p.l[5] as int;
+    body_at_cursor(p,s,i);
+    assert(lex_pair(p.h,t,s,2*i,t+1+i,native_spans(s,0)[i]));
+    if k == 3 {
+        assert(ext_equal(cells(syntax_words()[3]),seq![101u64,110,100]));
+    }
+}
+}
+
+verus! {
+/// The scan checks whether a loop exists, in table order. It does not
+/// resolve which Rust loop a break will leave when the program runs.
+pub(super) open spec fn nest_ready(s: Seq<u8>, i: int, k: u64, d: u64,
+    stack: Seq<u64>, j: int) -> bool {
+    &&& 0 <= i < native_spans(s,0).len()
+    &&& k == 0 || k == 1 || k == 3 || k == 5
+    &&& entry_word(s,i) == syntax_words()[k as int]
+    &&& d == control_need(k)
+    &&& stack.len() <= 64
+    &&& k <= 1 ==> stack.len() < 64
+    &&& k == 3 ==> stack.len() > 0
+    &&& k == 5 ==> loop_stop(stack,0,j) && j < stack.len()
+}
+
+pub(super) open spec fn nest_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    &&& body_scan_code(fs) && read_head_code(fs,bytes) && first_key_code(fs) && nt_helpers(fs)
+    &&& control_code(fs,bytes) && end_code(fs,bytes) && else_code(fs,bytes) && break_code(fs,bytes)
+}
+
+pub(super) open spec fn nest_next(stack: Seq<u64>, k: u64) -> Seq<u64> {
+    if k <= 1 { stack.push(k) }
+    else if k == 3 { stack.take(stack.len()-1) }
+    else { stack }
+}
+
+pub(super) open spec fn nest_cost(s: Seq<u8>, i: int, k: u64, j: int) -> WalkCost {
+    let diag = read_diag(native_spans(s,0)[i].0 as u64).len() as int;
+    if k <= 1 {
+        WalkCost { height:0, handles:2, moves:(145+17*k) as nat, paid:234+30*k,
+            text:control_text(k).push(10), used:diag+control_used(k) }
+    } else if k == 3 {
+        WalkCost { height:0, handles:2, moves:207, paid:344,
+            text:seq![125u64,10], used:diag+3 }
+    } else {
+        WalkCost { height:0, handles:2, moves:(242+17*j) as nat, paid:404+30*j,
+            text:cells(branch_literal(5)).push(10), used:diag+13 }
+    }
+}
+
+/// Each step re-enters the real parser with the next pair. The caller
+/// supplies the first marker index for break, not an execution result.
+#[verifier::spinoff_prover]
+pub(super) proof fn nest_one(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>,
+    i: int, k: u64, j: int) -> (q: Plain)
+    requires nest_code(fs,bytes), walk_frame(p,s), p.l[6] == 2*i, p.h.len()+2 <= u64::MAX,
+        nest_ready(s,i,k,p.l[18],p.h[p.l[27] as int],j),
+    ensures walk_frame(q,s), nest_saved(p,q), q.l[6] == 2*(i+1),
+        q.l[7] == native_spans(s,0)[i].0, q.l[15] == p.l[5]+1+i, q.l[19] == k,
+        k == 5 ==> q.l[26] == j,
+        q.h[q.l[27] as int] == nest_next(p.h[p.l[27] as int],k),
+        p.run(fs,bytes,nest_cost(s,i,k,j).moves) == Turn::Go(q),
+        p.leads(fs,bytes,Turn::Go(q)), walk_effect(p,q,nest_cost(s,i,k,j)),
+{
+    hide(Plain::run);
+    hide(body_scan_code);
+    hide(read_head_code);
+    hide(first_key_code);
+    hide(nt_helpers);
+    hide(control_code);
+    hide(end_code);
+    hide(else_code);
+    hide(break_code);
+    hide(entries);
+    hide(cells);
+    hide(control_literal);
+    hide(branch_literal);
+    hide(branch_error);
+    hide(read_diag);
+    let a = p.h[41];
+    let stack = p.h[p.l[27] as int];
+    let pos = native_spans(s,0)[i].0 as u64;
+    let token = (p.l[5]+1+i) as u64;
+    nest_word(p,s,i,k);
+    let q = if k <= 1 {
+        let r = control_item(fs,bytes,p,pos,token,k);
+        let x = control_text(k);
+        assert(ext_equal((a+x).push(10),a+x.push(10)));
+        r
+    } else if k == 3 {
+        let r = end_item(fs,bytes,p,pos,token);
+        assert(ext_equal(a.push(125).push(10),a+seq![125u64,10]));
+        r
+    } else {
+        let (u,r) = branch_item(fs,bytes,p,pos,token,5);
+        if u < j { assert(stack[u] != 1); }
+        if j < u { assert(stack[j] != 1); }
+        assert(u == j);
+        let x = cells(branch_literal(5));
+        assert(ext_equal((a+x).push(10),a+x.push(10)));
+        r
+    };
+    assert(nest_saved(p,q));
+    assert(p.run(fs,bytes,nest_cost(s,i,k,j).moves) == Turn::Go(q));
+    nest_preserve(p,q,s);
+    q
+}
+}
+
+verus! {
+/// The actual three-token guard in m_count. Closing the if restores
+/// the surrounding loop, so straight-line assignments can follow.
+#[verifier::spinoff_prover]
+pub(super) proof fn nest_guard(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>,
+    i: int) -> (r: Plain)
+    requires nest_code(fs,bytes), walk_frame(p,s), p.l[6] == 2*i, p.h.len()+6 <= u64::MAX,
+        p.h[p.l[27] as int] == seq![1u64], p.l[18] == 1, 0 <= i, i+2 < native_spans(s,0).len(),
+        entry_word(s,i) == syntax_words()[0], entry_word(s,i+1) == syntax_words()[5],
+        entry_word(s,i+2) == syntax_words()[3],
+    ensures p.run(fs,bytes,594) == Turn::Go(r), p.leads(fs,bytes,Turn::Go(r)),
+        walk_frame(r,s), walk_saved(p,r), r.h[r.l[27] as int] == seq![1u64],
+        r.l[6] == 2*(i+3), r.l[18] == 0, r.paid == p.paid+982, r.h.len() == p.h.len()+6,
+        r.used == p.used+36+read_diag(native_spans(s,0)[i].0 as u64).len()
+            +read_diag(native_spans(s,0)[i+1].0 as u64).len()
+            +read_diag(native_spans(s,0)[i+2].0 as u64).len(),
+        r.h[41] == p.h[41]+(control_text(0).push(10)+cells(branch_literal(5)).push(10)+seq![125u64,10]),
+{
+    hide(nest_code);
+    hide(Plain::run);
+    hide(cells);
+    hide(read_diag);
+    hide(control_literal);
+    hide(branch_literal);
+    hide(entries);
+    hide(named_at);
+    let a = nest_one(fs,bytes,p,s,i,0,0);
+    let stack = a.h[a.l[27] as int];
+    assert(stack.len() == 2 && stack[0] == 1 && stack[1] == 0);
+    assert(loop_stop(stack,0,0));
+    let b = nest_one(fs,bytes,a,s,i+1,5,0);
+    let r = nest_one(fs,bytes,b,s,i+2,3,0);
+    assert(ext_equal(stack.take(1),seq![1u64]));
+    nest_chain(p,a,b);
+    nest_chain(p,b,r);
+    p.chain(fs,bytes,145,a,242);
+    p.chain(fs,bytes,387,b,207);
+    let text = control_text(0).push(10)+cells(branch_literal(5)).push(10)+seq![125u64,10];
+    assert(ext_equal(r.h[41],p.h[41]+text));
+    r
+}
+}
