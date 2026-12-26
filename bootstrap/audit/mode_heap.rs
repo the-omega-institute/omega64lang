@@ -11,6 +11,68 @@ use omega64lang_core::scalar_closure::{empty_segment, ReplaySegment, SealFault};
 const GENESIS_BYTES: usize = 25993;
 const OUTPUT_BUDGET: usize = 50331648;
 
+/// A ReplayHeap that repeats each buffer instruction of the metered run.
+/// It keeps its own total and never learns about refunds.
+struct Shadow {
+    heap: ReplayHeap,
+    /// Buffer instructions between two restarts. None never restarts.
+    every: Option<usize>,
+    steps: usize,
+    restarts: usize,
+    /// Largest total any segment reached.
+    total: usize,
+}
+
+impl Shadow {
+    /// The same contents with a total equal to the live size, built from
+    /// ordinary heap operations. The proof calls this heap rebased.
+    fn restart(from: &ModeHeap) -> ReplayHeap {
+        let mut heap = empty_replay_heap();
+        for (i, cells) in from.buffers().iter().enumerate().skip(1) {
+            assert_eq!(heap.allocate(&[]).unwrap(), i);
+            for &cell in cells { assert!(heap.push(i, cell)); }
+        }
+        let (live, peak, used) = heap.counters();
+        assert_eq!((peak, used), (live, live));
+        assert_eq!(live, from.counters().0);
+        heap
+    }
+
+    fn before(&mut self, from: &ModeHeap) {
+        if self.every.is_some_and(|n| self.steps % n == 0) {
+            assert!(self.heap.buffers() == from.buffers());
+            self.heap = Self::restart(from);
+            self.restarts += 1;
+        }
+        self.steps += 1;
+    }
+
+    /// Hold the metered result against the proved rule for this step.
+    fn after(&mut self, kind: Kind, bytes: &[u8], args: &[Word], metered: Option<Word>,
+        now: &ModeHeap) -> Result<()> {
+        let mut stack = args.to_vec();
+        let mut fuel = 8;
+        buffer_step(kind, bytes, &mut self.heap, &mut stack, 0, &mut fuel).unwrap()
+            .map_err(|e| data_error(e, buffer_error))?;
+        assert_eq!(stack.pop(), metered);
+        assert_eq!(self.heap.buffers().len(), now.buffers().len());
+        // Compare the end that this instruction wrote. restart checks the rest.
+        let touched = match kind {
+            Kind::Op(15..=18 | 21) => args[0].value as usize,
+            _ => now.buffers().len() - 1,
+        };
+        let (mine, theirs) = (&self.heap.buffers()[touched], &now.buffers()[touched]);
+        assert_eq!(mine.len(), theirs.len());
+        let tail = mine.len().saturating_sub(32);
+        assert_eq!(mine[tail..], theirs[tail..]);
+        let (live, _, used) = self.heap.counters();
+        assert_eq!(live, now.counters().0);
+        assert!(now.counters().2 <= 8 * used);
+        self.total = self.total.max(used);
+        Ok(())
+    }
+}
+
 struct Business<'a> {
     functions: &'a [Function],
     bytes: &'a [u8],
@@ -23,6 +85,7 @@ struct Business<'a> {
     fuel: usize,
     segment: ReplaySegment,
     peak: usize,
+    shadow: Option<Shadow>,
 }
 
 impl<'a> Business<'a> {
@@ -33,7 +96,7 @@ impl<'a> Business<'a> {
         let peak = heap.counters().2;
         Business {
             functions, bytes, mode, heap, unread: (mode == 1).then_some(table), files: BTreeMap::new(),
-            budget: OUTPUT_BUDGET, fuel: TICK_LIMIT - 3, segment: empty_segment(), peak,
+            budget: OUTPUT_BUDGET, fuel: TICK_LIMIT - 3, segment: empty_segment(), peak, shadow: None,
         }
     }
 
@@ -116,8 +179,12 @@ impl<'a> Business<'a> {
             }
             Kind::Op(27) => Ok(Some(literal(self.mode))),
             _ => {
+                if let Some(shadow) = &mut self.shadow { shadow.before(&self.heap); }
                 let out = self.heap.apply(kind, self.bytes, args).map_err(mode_error);
                 self.peak = self.peak.max(self.heap.counters().2);
+                if let (Some(shadow), Ok(word)) = (&mut self.shadow, &out) {
+                    shadow.after(kind, self.bytes, args, *word, &self.heap)?;
+                }
                 out
             }
         }
@@ -186,6 +253,31 @@ fn ordinary_mode_accepts_4096_borrows() {
 #[test]
 fn ordinary_mode_accepts_4096_cells() {
     accepts_every_row("cell 3 5 0\n");
+}
+
+/// 3,099 rows are the first that one unbroken ReplayHeap cannot carry.
+/// Restarting its total at the live size carries all of them, step for step
+/// with the metered heap. The native compiler accepts this source too.
+#[test]
+fn restarting_the_total_carries_the_rows_that_one_total_cannot() {
+    let functions = source::parse(COMPILER.as_bytes()).unwrap();
+    let source = "plus 18446744073709551615 18446744073709551615 0\n".repeat(3099);
+    let run = |every| {
+        let mut vm = Business::launch(&functions, COMPILER.as_bytes(), 0, source.as_bytes(), &[b' '; GENESIS_BYTES]);
+        vm.shadow = Some(Shadow { heap: Shadow::restart(&vm.heap), every, steps: 0, restarts: 0, total: 0 });
+        let out = vm.main();
+        (out, vm)
+    };
+    let (out, _) = run(None);
+    assert!(out.unwrap_err().ends_with("buffer cell limit exceeded"));
+
+    let (out, vm) = run(Some(1_000_000));
+    out.unwrap();
+    assert_eq!(vm.files.len(), 4);
+    let shadow = vm.shadow.unwrap();
+    assert!(shadow.heap.buffers() == vm.heap.buffers());
+    assert!(shadow.restarts > 1 && shadow.total < 32_000_000);
+    eprintln!("{} steps, {} restarts, largest total {}", shadow.steps, shadow.restarts, shadow.total);
 }
 
 /// In self mode the heap must repeat production replay, cell for cell.

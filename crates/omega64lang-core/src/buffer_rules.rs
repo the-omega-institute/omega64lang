@@ -640,3 +640,32 @@ pub proof fn slice_copy_index(old: Seq<u64>, start: int, count: int, i: int)
 {
 }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Ghost only. The same storage under another running total, so a segment
+/// can be read again from its live size. No executable code builds one.
+pub closed spec fn recounted(cells: Vec<Vec<u64>>, live: usize, used: usize, high: usize) -> ReplayHeap {
+    ReplayHeap { buffers: cells, live, charged: used, peak: high }
+}
+
+pub proof fn recount(cells: Vec<Vec<u64>>, live: usize, used: usize, high: usize)
+    ensures ({
+        let h = recounted(cells, live, used, high);
+        &&& h.words() == cells@ && h.active() == live && h.used() == used && h.high() == high
+        &&& h.valid() <==> {
+            &&& 1 <= cells@.len() <= HANDLE_LIMIT + 1 && cells@[0]@.len() == 0
+            &&& live == cell_sum(cells@, cells@.len())
+            &&& live <= high <= used <= MEMORY_BYTES / WORD_BYTES
+        }
+    }),
+{}
+
+impl ReplayHeap {
+    pub closed spec fn store(&self) -> Vec<Vec<u64>> { self.buffers }
+
+    pub proof fn stored(&self)
+        ensures self.store()@ == self.words(),
+    {}
+}
+}
