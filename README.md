@@ -26,11 +26,14 @@ Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
 Before rustc builds each generation, the auditor compares the emitted
-stack and fuel methods and the numeric dispatch through its return with
+stack, fuel and allocation methods and the first two dispatch arms with
 an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
 Verus checks operation IDs 0 through 11, including operand order, fuel,
 short stacks and division by zero. With two operands, the result matches
-`physical_binary` in the replay proof. The host locates each range in the
+`physical_binary` in the replay proof. For ID 12, the model and the real
+`buffer_step` agree on the first fault, fuel, heap and returned handle for a
+valid frame with matching initial state. A failed push retains the newly
+allocated buffer. The host locates each range in the
 generated format, projects fault returns into diagnostics and process exit,
 and strips proof text. Other operations, segment checks, rustc and OS
 effects are outside this method proof.

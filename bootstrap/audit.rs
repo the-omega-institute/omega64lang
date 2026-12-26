@@ -180,21 +180,23 @@ fn project_methods(
     Ok(out)
 }
 
-// verus-boundary 3c4cc57021bd5af08ac0bf181d59b8eff36458115996badb190cfd74e4814173 主机分段取运行时证明原文，截断时按序核对字节和字两处容量收缩。
-fn runtime_methods() -> Result<[String; 7], String> {
+// verus-boundary 75602ff6e51bd4b5877e9a906122d03d998de0a9995310186ae07994d70d2ded 主机按实际方法分段，包含空缓冲区创建及两个分派分支的诊断和退出文字。
+fn runtime_methods() -> Result<[String; 8], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
-    let (_, body) = numeric.split_once("\nimpl H {\n").ok_or(invalid)?;
-    // End exactly at the unconditional return of the <12 arm.
+    let (_, body) = numeric.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
+    // End exactly at the unconditional return of the allocation arm (ID 12).
     let body = body.strip_suffix("{proof!{assert(false);}0u64}\n}\n}\n").ok_or(invalid)?;
     let mut stack = project_methods(body, &[
         ("{self.fault=1;return 0;}", "step limit"),
         ("{self.fault=2;return 0;}", "stack limit"),
         ("{self.fault=3;return 0;}", "stack underflow"),
         ("{self.fault=4;return 0;}", "division by zero"),
-    ], (5, 1, 7), &[])?;
+        ("{self.fault=7;return 0;}", "buffer limit"),
+    ], (6, 1, 9), &[])?;
     let mut binary = stack.split_off(stack.find("\nfn binary(").ok_or(invalid)? + 1);
-    let arm = binary.split_off(binary.find("\nfn op(").ok_or(invalid)? + 1);
+    let mut fresh = binary.split_off(binary.find("\nfn fresh(").ok_or(invalid)? + 1);
+    let arm = fresh.split_off(fresh.find("\nfn op(").ok_or(invalid)? + 1);
 
     let buffers = include_str!("../crates/omega64lang-core/src/procedure_render/buffers.rs");
     let (_, body) = buffers.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
@@ -208,19 +210,19 @@ fn runtime_methods() -> Result<[String; 7], String> {
     let mut charge = cells.split_off(cells.find("\nfn charge(").ok_or(invalid)? + 1);
     let mut append = charge.split_off(charge.find("\nfn append(").ok_or(invalid)? + 1);
     let formatting = append.split_off(append.find("\nfn cut_data(").ok_or(invalid)? + 1);
-    Ok([stack, charge, cells, append, formatting, binary, arm])
+    Ok([stack, charge, fresh, cells, append, formatting, binary, arm])
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 512a059182f50372954ee31d2b087039fbfe3b26263a2f8190098a3723fa809f 主机定位运行库方法的起止行，含截断与十进制输出段，按原文件坐标调用首差判据。
+// verus-boundary 4d457216a86e2fb4bada2895312294667c6a034473f0c23431a70013fd85f59a 主机定位运行时及创建方法的起止行，按原文件坐标调用首差判据。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
-    let labels: [&[u8]; 12] = [
+    let labels: [&[u8]; 13] = [
         b"impl H{\n", b"fn tick(", b"fn p(", b"fn take(", b"fn charge(",
-        b"fn fresh(", b"fn stream_slot(", b"fn append(", b"fn cut_data(",
+        b"fn fresh(", b"fn text(", b"fn stream_slot(", b"fn append(", b"fn cut_data(",
         b"fn pack(", b"fn binary(", b"fn op(",
     ];
-    let mut positions = [(0, 0); 12];
+    let mut positions = [(0, 0); 13];
     let mut next = 0;
     let mut offset = 0;
     for (row, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -232,11 +234,12 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
         offset += line.len();
     }
     if next != labels.len() { return Err(invalid(offset)); }
-    let [stack, fee, cells, copying, formatting, binary, arm] = runtime_methods()?;
-    let [owner, tick, _, _, charge, fresh, stream, append, cut, pack, start, op] = positions;
+    let [stack, fee, allocation, cells, copying, formatting, binary, arm] = runtime_methods()?;
+    let [owner, tick, _, _, charge, fresh, text, stream, append, cut, pack, start, op] = positions;
     if tick.1 != owner.1 + labels[0].len() { return Err(invalid(tick.1)); }
     compare_at("program.rs H::tick/p/take", stack.as_bytes(), &prefix[tick.1..charge.1], tick.0, tick.1)?;
     compare_at("program.rs H::charge", fee.as_bytes(), &prefix[charge.1..fresh.1], charge.0, charge.1)?;
+    compare_at("program.rs H::fresh", allocation.as_bytes(), &prefix[fresh.1..text.1], fresh.0, fresh.1)?;
     compare_at("program.rs H::buffers", cells.as_bytes(), &prefix[stream.1..append.1], stream.0, stream.1)?;
     compare_at("program.rs H::append/copy", copying.as_bytes(), &prefix[append.1..cut.1], append.0, append.1)?;
     compare_at("program.rs H::cut/decimal", formatting.as_bytes(), &prefix[cut.1..pack.1], cut.0, cut.1)?;
