@@ -2252,6 +2252,12 @@ fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
     super::check_runtime(prefix.as_bytes()).unwrap();
     for (from, to, subject) in [
         ("a^b", "a|b", "binary"),
+        ("let s1=r3;\nlet s0=self.append(", "let s1=0u64;\nlet s0=self.append(", "op"),
+        ("self.handle();\nr2=s0;\nlet s0=self.handle();", "self.take();\nr2=s0;\nlet s0=self.handle();", "op"),
+        ("self.handle();\nr1=s0;\nlet s0=r2;", "self.take();\nr1=s0;\nlet s0=r2;", "op"),
+        ("let s3=self.size(s3,);\nlet s0=self.copy", "let s3=0u64;\nlet s0=self.copy", "op"),
+        ("let s1=r3;\nlet s0=self.shorten", "let s1=0u64;\nlet s0=self.shorten", "op"),
+        ("98,121,116,101,32,115,116,114,101,97,109", "98,121,116,101,32,115,116,114,101,97,110", "op"),
         ("let s1=self.table;", "let s1=0u64;", "handle"),
         ("self.read_into(s0,s1,)", "self.read_into(s1,s0,)", "handle"),
         ("105,110,118,97,108,105,100,32,98", "73,110,118,97,108,105,100,32,98", "handle"),

@@ -245,7 +245,7 @@ impl H {
         &&& self.frame(new,d)
         &&& new.valid(d)
         &&& if k>orig.len() {
-            new.fault==7 && new.heap==self.heap && new.bytes==self.bytes
+            new.fault==10 && new.heap==self.heap && new.bytes==self.bytes
         } else {
             new.fault==0 && new.view_cells(d)==orig.take(k as int)
         }
@@ -259,7 +259,7 @@ impl H {
 verus! {
 fn cut_pair(h:&mut H,m:&mut ReplayHeap,d:usize,k:usize)->(ok:bool)
     requires aligned(old(h),old(m)),old(h).fault==0,old(m).handle(d),
-    ensures aligned(final(h),final(m)),ok==(final(h).fault==0),!ok==>(final(h).fault==7),
+    ensures aligned(final(h),final(m)),ok==(final(h).fault==0),!ok==>(final(h).fault==10),
         final(m).handle(d), final(m).high()==old(m).high(), final(m).used()==old(m).used(),
         ok==(k<=old(m).words()[d as int]@.len()),
         ok==>old(m).edited(final(m),d,old(m).words()[d as int]@.take(k as int)),
@@ -306,8 +306,8 @@ fn all_modes(h:&mut H,d:u64,k:usize)->(r:Option<(usize,usize)>)
 fn clip_then_add(h:&mut H,m:&mut ReplayHeap,d:usize,s:usize,k:usize)->(ok:bool)
     requires aligned(old(h),old(m)),old(h).fault==0,old(m).handle(d),old(m).handle(s),
     ensures aligned(final(h),final(m)),ok==(final(h).fault==0),
-        !ok ==> final(h).fault==7 || final(h).fault==6,
-        final(h).fault==7 <==> k>old(m).words()[d as int]@.len(),
+        !ok ==> final(h).fault==10 || final(h).fault==6,
+        final(h).fault==10 <==> k>old(m).words()[d as int]@.len(),
 {
     if !cut_pair(h,m,d,k) {return false;}
     actual_pair(h,m,d,s)
@@ -791,7 +791,7 @@ let s0=self.size(s0,);
 let s1=r1;
 let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
 if s0!=0{
-{self.fault=7;return 0;}
+{self.fault=10;return 0;}
 }
 let s0=r0;
 let s0=self.stream(s0,);

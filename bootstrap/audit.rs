@@ -180,12 +180,12 @@ fn project_methods(
     Ok(out)
 }
 
-// verus-boundary b1822457e549dd1c1864af73dd74551f2f42c9baf21f75eb7fb6f0f6dd67b163 主机按方法分段，核对已加载表的不可达调用原文及各分派的首错诊断。
+// verus-boundary 3844f908b59a8d31466fe7067356e840347c79245d8a469c2d60634040c9eafb 主机核对同一状态的表调用、追加、拼接和截断分派，保留各分支的首错原文。
 fn runtime_methods() -> Result<[String; 10], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
     let (_, body) = numeric.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
-    // End exactly at the unconditional return of the read and write arm (IDs 14 and 15).
+    // End exactly at the unconditional return of the truncation arm (ID 18).
     let body = body.strip_suffix("{proof!{assert(false);}0u64}\n}\n}\n").ok_or(invalid)?;
     // With table == 0 the load is unreachable. Keep the exact call in the
     // generated text and require the proof of unreachability at that call.
@@ -203,7 +203,8 @@ fn runtime_methods() -> Result<[String; 10], String> {
         ("{self.fault=7;return 0;}", "buffer limit"),
         ("{self.fault=8;return 0;}", "invalid buffer"),
         ("{self.fault=9;return 0;}", "invalid offset"),
-    ], (7, 5, 14), &[])?;
+        ("{self.fault=11;return 0;}", "byte stream requires a byte destination"),
+    ], (7, 7, 20), &[])?;
     let mut binary = stack.split_off(stack.find("\nfn binary(").ok_or(invalid)? + 1);
     let mut fresh = binary.split_off(binary.find("\nfn fresh(").ok_or(invalid)? + 1);
     let mut handle = fresh.split_off(fresh.find("\nfn handle(").ok_or(invalid)? + 1);
@@ -216,7 +217,7 @@ fn runtime_methods() -> Result<[String; 10], String> {
         ("{self.fault=5;return 0;}", "invalid byte"),
         ("{self.fault=6;return 0;}", "memory limit"),
         ("{self.fault=5;return 0;}", "invalid byte"),
-        ("{self.fault=7;return 0;}", "invalid cut"),
+        ("{self.fault=10;return 0;}", "invalid cut"),
         ("{self.fault=5;return 0;}", "invalid byte"),
     ], (23, 17, 5), &["bytes", "heap"])?;
     let mut charge = cells.split_off(cells.find("\nfn charge(").ok_or(invalid)? + 1);
