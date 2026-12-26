@@ -507,21 +507,21 @@ pub(super) proof fn segment_fits(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n:
     }
 }
 
-/// For theorems that ask for p.used + bound <= 32,000,000. They hold for
-/// any total, so apply them to p counted from its live size. That premise
-/// becomes live size + bound, and this gives the original run back.
-pub(super) proof fn restarted(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, o: Turn) -> (n: nat)
-    requires p.counted(p.live() as int).leads(fs, bytes, o),
-        match o { Turn::Go(q) | Turn::Fail(_, q) => q.used <= quota(), Turn::Stuck => false },
-    ensures p.counted(p.live() as int).run(fs, bytes, n) == o,
-        p.run(fs, bytes, n) == o.shifted(p.used - p.live()), p.fits(fs, bytes, n),
+/// carried on the runtime heap. Theorems that lift a phase with carried and
+/// ask for p.used + bound <= 32,000,000 lift the same way with this one and
+/// ask for live size + bound instead.
+pub(super) proof fn mode_carried(fs: Seq<Function>, bytes: Seq<u8>, total: int, a: ModeMachine, p: Plain,
+    o: Turn) -> (n: nat)
+    requires mode_poised(fs, total, a, p), p.leads(fs, bytes, o), match o {
+        Turn::Go(q) | Turn::Fail(_, q) => q.paid <= total && q.h.len() <= 2_000_001
+            && p.live() + (q.used - p.used) <= quota(),
+        Turn::Stuck => false,
+    },
+    ensures mode_surely(fs, bytes, total, a, p, n), p.run(fs, bytes, n) == o,
 {
-    let a = p.counted(p.live() as int);
-    let n = choose |n: nat| #[trigger] a.run(fs, bytes, n) == o;
-    let d = p.used - p.live();
-    assert(a.shifted(d) == p);
-    run_shift(fs, bytes, a, d, n);
+    let n = choose |n: nat| #[trigger] p.run(fs, bytes, n) == o;
     segment_fits(fs, bytes, p, n);
+    mode_carry(fs, bytes, total, a, p, n);
     n
 }
 
@@ -611,6 +611,20 @@ pub(super) proof fn end_on_mode(fs: Seq<Function>, bytes: Seq<u8>, total: int, a
     super::names_progress::end_body_safe(fs, bytes, p);
     mode_carry(fs, bytes, total, a, p, 93);
     q
+}
+
+/// names_always_return on the runtime heap. Its budget p.used + 330 becomes
+/// live size + 330. The plain theorem below it is the same.
+pub(super) proof fn names_on_mode(fs: Seq<Function>, bytes: Seq<u8>, total: int, a: ModeMachine, id: usize,
+    p: Plain) -> (r: (nat, Plain))
+    requires super::names_progress::names_code(fs, bytes, id), mode_poised(fs, total, a, p),
+        super::helper_progress::calls(fs, p, id),
+        0 < p.h.len(), p.paid + 169 <= total, p.h.len() + 34 <= 2_000_001, p.live() + 330 <= quota(),
+    ensures mode_surely(fs, bytes, total, a, p, r.0), p.run(fs, bytes, r.0) == Turn::Go(r.1),
+        super::names_progress::names_built(p, r.1),
+{
+    let q = super::names_progress::names_call(fs, bytes, id, p);
+    (mode_carried(fs, bytes, total, a, p, Turn::Go(q)), q)
 }
 }
 
