@@ -891,4 +891,10 @@ pub proof fn mode_step_valid(kind: Kind, bytes: Seq<u8>, h: &ModeHeap, next: &Mo
         _ => {},
     }
 }
+
+/// The constant is opaque outside this module.
+pub proof fn memory_is_cells()
+    ensures MEMORY == refused(HeapFault::Cells),
+{
+}
 }
