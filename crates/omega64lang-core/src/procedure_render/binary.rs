@@ -350,6 +350,7 @@ use crate::control::ReplayProgress;
 use crate::procedure_render::{self as render,Output,Positions,interval,visit,statement};
 use crate::business_render::decimal;
 verus! {
+spec fn operands(i:usize)->int {if i<=15 {arity(i as u64)} else {2}}
 spec fn input(h:&H,q:RowPoint)->bool {
     &&& h.mode==3 && h.table==0 && h.fault==0
     &&& same(h,&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)
@@ -358,8 +359,8 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
     let a=q.active;
     let pc=a.vm.frame.pc as int;
     &&& a.id<fs.len() && pc<fs[a.id as int].code@.len()
-    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=15
-    &&& a.vm.frame.base+(i as int-12)<=a.vm.stack.len()<=16384
+    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=18
+    &&& a.vm.frame.base+operands(i)<=a.vm.stack.len()<=16384
     &&& exists |p:Positions| #[trigger] p.located(fs,bytes,a.id,files)
         && p.at[pc].live && p.emit[pc]
         && interval(p.at[pc],fs[a.id as int].code@[pc],bytes,true,p.at[pc+1],files)
@@ -370,9 +371,9 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
 proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H)
     requires 0<=at<path.v.len(),visit(fs,bytes,files,path,at),
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
-        input(h,path.v[at]),12<=i<=15,path.v[at].active.kind(fs)==Kind::Op(i),
-        path.v[at].active.vm.frame.base+(i as int-12)<=path.v[at].active.vm.stack.len(),
-    ensures site(fs,bytes,files,path.v[at],i),h.ready(),arity(i as u64)<=h.stack@.len(),
+        input(h,path.v[at]),12<=i<=18,path.v[at].active.kind(fs)==Kind::Op(i),
+        path.v[at].active.vm.frame.base+operands(i)<=path.v[at].active.vm.stack.len(),
+    ensures site(fs,bytes,files,path.v[at],i),h.bounded(),operands(i)<=h.stack@.len(),
         path.v[at].heaps.len()>0,
 {
     let a=path.v[at].active;
@@ -384,31 +385,29 @@ proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,a
         && interval(p.at[pc],code[pc],bytes,p.emit[pc],p.at[pc+1],files);
     assert(statement::rust_line(code[pc],bytes,true)==b"h.op("@+decimal(i as u64)+b");\n"@);
     let m=path.v[at].heaps.last();
-    crate::buffer_rules::replay_limits();
-    assert forall|j:int| 0<=j<h.heap@.len() implies #[trigger] h.heap@[j]@.len()<=usize::MAX by {
-        assert(h.heap@[j]@==m.words()[j]@);
-        crate::buffer_rules::buffer_bound(m.words(),j,m.words().len());
-    }
+    valid(h,&m,a.vm.stack,a.vm.fuel);
 }
 spec fn compared(h:&H,end:&H,q:RowPoint,next:&ReplayHeap,t:Seq<ReplayWord>,left:usize,out:Answer,i:usize)->bool {
     let s=q.active.vm.stack;
     let m=q.heaps.last();
-    &&& h.env(end)
+    &&& i<=15 ==> h.env(end)
     &&& (end.fault==0)==out.is_ok()
     &&& if i==12 {done(h,end,&m,next,s,t,left,out)}
-        else {access_aligned(h,end,&m,next,s,t,left,out,i as u64)}
+        else if i<=15 {access_aligned(h,end,&m,next,s,t,left,out,i as u64)}
+        else {edit_aligned(h,end,&m,next,s,t,left,out,i as u64)}
 }
 #[verifier::spinoff_prover]
 proof fn compare(h:&H,end:&H,q:RowPoint,next:&ReplayHeap,t:Seq<ReplayWord>,left:usize,out:Answer,i:usize,bytes:Seq<u8>)
-    requires 12<=i<=15,h.ready(),input(h,q),q.active.vm.frame.base+(i as int-12)<=q.active.vm.stack.len(),
-        if i==12 {h.op12(end)&&h.env(end)} else {h.ran(end,i as u64)},
+    requires 12<=i<=18,h.bounded(),input(h,q),q.active.vm.frame.base+operands(i)<=q.active.vm.stack.len(),
+        if i==12 {h.op12(end)&&h.env(end)} else if i<=15 {h.ran(end,i as u64)} else {h.edit_result(end,i as u64)},
         next.valid(),procedure::buffer_transition(Kind::Op(i),bytes,&q.heaps.last(),next,q.active.vm.frame.base,
            q.active.vm.stack,t,q.active.vm.fuel,left,out),
     ensures compared(h,end,q,next,t,left,out,i),
 {
     let a=q.active.vm;
     if i==12 {join(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out);}
-    else {join_access(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out,i as u64);}
+    else if i<=15 {join_access(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out,i as u64);}
+    else {join_edit(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out,i as u64);}
 }
 spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H,end:&H)->bool {
     let q=path.v[at];
@@ -426,7 +425,7 @@ spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,
 #[verifier::spinoff_prover]
 fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
-    requires 12<=i<=15, 0<=at<path.v.len()-1,
+    requires 12<=i<=18, 0<=at<path.v.len()-1,
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
         record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
         path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
@@ -441,7 +440,7 @@ fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u
         assert(visit(fs,bytes,files,path,at));
         assert(statement::buffer_action(fs,bytes,q,r));
         procedure::buffer_arity(Kind::Op(i));
-        assert(a.frame.base+(i as int-12)<=a.stack.len());
+        assert(a.frame.base+operands(i)<=a.stack.len());
         from_point(fs,bytes,files,path,at,i,h);
     }
     let _=h.op(i as u64);
@@ -475,7 +474,7 @@ spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:
 fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
-    requires 12<=i<=15,path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
+    requires 12<=i<=18,path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
         render::indexed(fs,bytes,files),
         path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
@@ -491,7 +490,7 @@ fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
         assert(procedure::valid_row(fs,PRIMITIVES@,q.active.id as int,a.frame.pc as int));
         crate::audit_rules::buffer_rows();
         procedure::buffer_arity(Kind::Op(i));
-        assert(a.frame.base+(i as int-12)<=a.stack.len());
+        assert(a.frame.base+operands(i)<=a.stack.len());
         from_point(fs,bytes,files,path,at,i,h);
     }
     let _=h.op(i as u64);
@@ -506,7 +505,7 @@ fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
 }
 
 spec fn paid(i:usize) -> int {
-    if i==12 {2} else if i==13 {3} else {4}
+    if i==12 {2} else if i==13 || i>=16 {3} else {4}
 }
 
 // Two adjacent instructions use the same mutable state. The first result
@@ -514,7 +513,7 @@ spec fn paid(i:usize) -> int {
 #[verifier::spinoff_prover]
 fn two(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
-    requires 12<=i<=15,12<=j<=15,0<=at<path.v.len()-2,
+    requires 12<=i<=18,12<=j<=18,0<=at<path.v.len()-2,
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
         record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
         path.v[at].active.kind(fs)==Kind::Op(i),path.v[at+1].active.kind(fs)==Kind::Op(j),
@@ -535,7 +534,7 @@ fn two(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghos
 fn then_stop(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
-    requires 12<=i<=15,12<=j<=15,path.v.len()>=2,
+    requires 12<=i<=18,12<=j<=18,path.v.len()>=2,
         path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),render::indexed(fs,bytes,files),
         path.v[path.v.len()-2].active.kind(fs)==Kind::Op(i),path.v.last().active.kind(fs)==Kind::Op(j),
         input(old(h),path.v[path.v.len()-2]),
@@ -550,6 +549,90 @@ fn then_stop(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes
     let ghost mid=*h;
     stop_at(h,j,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(stop),Ghost(id),Ghost(pos),Ghost(op));
     proof {assert(moved(fs,bytes,files,path,at,i,old(h),&mid));}
+}
+
+// A prefix of a recorded execution. Each intermediate state is the output
+// of one step and the input of the next, including when a buffer was edited.
+spec fn positions(fs:Seq<Function>,path:DrivePath,at:int,ids:Seq<usize>)->bool {
+    &&& 0<=at && at+ids.len()<path.v.len()
+    &&& forall|k:int| 0<=k<ids.len() ==> 12<=(#[trigger] ids[k])<=18
+        && path.v[at+k].active.kind(fs)==Kind::Op(ids[k])
+}
+spec fn charges(ids:Seq<usize>,n:nat)->int
+    decreases n,
+{
+    if n==0 {0} else {charges(ids,(n-1) as nat)+paid(ids[n-1])}
+}
+spec fn linked(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,
+        ids:Seq<usize>,n:nat,first:&H,end:&H)->bool
+    decreases n,
+{
+    if n==0 {*first==*end}
+    else {
+        exists |mid:H| #[trigger] moved(fs,bytes,files,path,at+n-1,ids[n-1],&mid,end)
+            && linked(fs,bytes,files,path,at,ids,(n-1) as nat,first,&mid)
+    }
+}
+
+#[verifier::spinoff_prover]
+fn run_accesses(h:&mut H,ids:&[usize],Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
+    requires positions(fs,path,at,ids@),input(old(h),path.v[at]),
+        path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
+        record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
+    ensures linked(fs,bytes,files,path,at,ids@,ids@.len(),old(h),final(h)),
+        ids@.len()==0 ==> *final(h)==*old(h),
+        input(final(h),path.v[at+ids@.len()]),
+        final(h).fuel+charges(ids@,ids@.len())==old(h).fuel,
+        path.v[at+ids@.len()].active.vm.frame.pc==path.v[at].active.vm.frame.pc+ids@.len(),
+        path.v[at+ids@.len()].files==path.v[at].files,path.seg[at+ids@.len()]==path.seg[at],
+{
+    let mut k=0usize;
+    while k<ids.len()
+        invariant k<=ids.len(),positions(fs,path,at,ids@),
+            path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
+            record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
+            linked(fs,bytes,files,path,at,ids@,k as nat,old(h),h),
+            input(h,path.v[at+k]),
+            h.fuel+charges(ids@,k as nat)==old(h).fuel,
+            path.v[at+k].active.vm.frame.pc==path.v[at].active.vm.frame.pc+k,
+            path.v[at+k].files==path.v[at].files,path.seg[at+k]==path.seg[at],
+        decreases ids.len()-k,
+    {
+        let ghost mid=*h;
+        let i=ids[k];
+        edge(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at+k));
+        proof {
+            assert(moved(fs,bytes,files,path,at+k,i,&mid,h));
+            let n=(k+1) as nat;
+            assert(linked(fs,bytes,files,path,at,ids@,(n-1) as nat,old(h),&mid));
+            assert(moved(fs,bytes,files,path,at+n-1,ids@[n-1],&mid,h));
+            assert(exists |q:H| #[trigger] moved(fs,bytes,files,path,at+n-1,ids@[n-1],&q,h)
+                && linked(fs,bytes,files,path,at,ids@,(n-1) as nat,old(h),&q));
+            assert(linked(fs,bytes,files,path,at,ids@,(k+1) as nat,old(h),h));
+        }
+        k+=1;
+    }
+}
+
+#[verifier::spinoff_prover]
+fn run_to_stop(h:&mut H,ids:&[usize],last:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>,Ghost(stop):Ghost<Stopped>,
+        Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
+    requires positions(fs,path,at,ids@),input(old(h),path.v[at]),
+        at+ids@.len()==path.v.len()-1,12<=last<=18,path.v.last().active.kind(fs)==Kind::Op(last),
+        path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),render::indexed(fs,bytes,files),
+    ensures same(final(h),&stop.heap,stop.stack,stop.fuel),final(h).fault!=0,
+        stop.files==path.v[at].files,stop.segment==path.seg[at],
+        final(h).fuel+charges(ids@,ids@.len())<=old(h).fuel,
+        exists |mid:H| #[trigger] refused(fs,bytes,files,path,stop,id,pos,op,last,&mid,final(h))
+            && linked(fs,bytes,files,path,at,ids@,ids@.len(),old(h),&mid)
+            && input(&mid,path.v.last()) && mid.fuel+charges(ids@,ids@.len())==old(h).fuel,
+{
+    run_accesses(h,ids,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(at));
+    let ghost mid=*h;
+    stop_at(h,last,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(stop),Ghost(id),Ghost(pos),Ghost(op));
+    proof {assert(refused(fs,bytes,files,path,stop,id,pos,op,last,&mid,h));}
 }
 }
 impl H {

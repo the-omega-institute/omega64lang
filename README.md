@@ -37,11 +37,12 @@ allocated buffer. For IDs 13 through 15 the same state drives length, read
 and write. Given enough operands in the frame, mode 3 and no pending table load
 (`table == 0`), the proof compares the stack, provenance, fuel, first fault
 and heap with `buffer_step`. Given the indexed source and a replay path,
-the proof locates the emitted call at the current instruction and uses the
-first result as the second input. It covers two successes and a stop at
-the second call. For IDs 16 through 18 it compares dispatch with `buffer_step`,
-including the first invalid handle, self-concatenation at the original length,
-the paid prefix on exhaustion and cumulative charges after truncation.
+the proof locates each call at the current instruction. For IDs 16 through
+18 it compares dispatch with `buffer_step`, including the first invalid
+handle, self-concatenation at the original length, the paid prefix on
+exhaustion and cumulative charges after truncation. Any finite sequence of
+successful instructions 12 through 18 uses a single initial state, including
+an empty prefix. The result also supplies the input to a final failed step.
 Establishing the first input and loading a table remain separate obligations.
 The host locates each range in the
 generated format, projects fault returns into diagnostics and process exit,

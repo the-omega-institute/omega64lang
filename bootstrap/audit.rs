@@ -228,7 +228,7 @@ fn runtime_methods() -> Result<[String; 10], String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary b37c79ce703a43737434c64b303fd9c756d07e63900eb411f246ba6b51437fec 主机按生成格式定位句柄和运行时方法的起止行，依次比较到编号 15。
+// verus-boundary b37c79ce703a43737434c64b303fd9c756d07e63900eb411f246ba6b51437fec 主机按生成格式定位句柄和运行时方法的起止行，按实际分派前缀逐段比较。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
     let labels: [&[u8]; 15] = [
