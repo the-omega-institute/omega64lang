@@ -203,6 +203,7 @@ proof fn view_next(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, c: Plain, k: u6
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn view_refused(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, c: Plain, k: u64) -> (r: (u64, Plain))
     requires helper_code(fs, bytes, w), layout_code(fs, bytes, w), c.id == w.layout, c.pc == 10, c.l.len() == 7,
         c.x == Words::Put(1, Box::new(Words::Empty)), c.l[3] == k, k < 3,
