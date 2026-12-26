@@ -7602,11 +7602,18 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
         predicate_column(fs,bytes) && semi_code(fs,bytes) && register_code(fs)
             && start_code(fs,bytes,w) && walk_code(fs,bytes,w)
             ==> predicate_run(fs,bytes,v[8],r.3,source+wrapper,r.0+r.2),
+        predicate_column(fs,bytes) && semi_code(fs,bytes) && register_code(fs)
+            && start_code(fs,bytes,w) && walk_code(fs,bytes,w)
+            && placed_code(fs,bytes) && swap_source(source+wrapper)
+            ==> third_run(fs,bytes,v[8],r.1,r.3,source+wrapper,r.0,r.2),
         surely(fs,bytes,500_000_000,v[8],r.0+r.2,Turn::Go(r.3)),
         exists |p:Plain| poised(fs,500_000_000,v[8],p)
             && #[trigger] p.run(fs,bytes,r.0) == Turn::Go(r.1)
             && p.run(fs,bytes,r.0+r.2) == Turn::Go(r.3),
 {
+    hide(third_run);
+    hide(swap_source);
+    hide(placed_code);
     hide(predicate_column);
     hide(predicate_run);
     hide(between_source);
@@ -7691,6 +7698,11 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
         assert(p.run(fs,bytes,k+m) == Turn::Go(a));
     }
     predicate_after(fs,bytes,w,source+wrapper,table,v[8],p,a,q,k+m+n);
+    if predicate_column(fs,bytes) && semi_code(fs,bytes) && register_code(fs)
+        && start_code(fs,bytes,w) && walk_code(fs,bytes,w)
+        && placed_code(fs,bytes) && swap_source(source+wrapper) {
+        third_link(fs,bytes,w,v[8],p,a,q,source+wrapper,table,k+m,n);
+    }
     (k+m,a,n,q)
 }
 }
@@ -14022,5 +14034,491 @@ pub(super) proof fn swap_body(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: P
     swap_assign(p,s);
     swap_fees(s);
     placed_finish(fs,bytes,w,p,s,34,swap_left(),3,swap_right())
+}
+}
+
+verus! {
+/// The underscore belongs to the body of the name. The first byte
+/// must independently satisfy the lower-case test.
+#[verifier::spinoff_prover]
+proof fn third_identifier(w: Seq<u8>)
+    requires w == seq![b'm',b'_',b's',b'w',b'a',b'p'],
+    ensures cross_identifier(cells(w)), signature_name(cells(w)),
+{
+    assert forall |j:int| 0 <= j < w.len() implies
+        97 <= (#[trigger] w[j]) <= 122 || w[j] == 95 by {
+        assert(j == 0 || j == 1 || j == 2 || j == 3 || j == 4 || j == 5);
+    }
+    let launch = seq![b'l',b'a',b'u',b'n',b'c',b'h'];
+    assert(w[0] != launch[0]);
+    super::number_progress::cells_same(w,launch);
+    assert forall |k:int| 0 <= k < 15 implies cells(w) != cells(#[trigger] rule_name(k)) by {
+        if k < 12 { rule_width(k); }
+        let t = rule_name(k);
+        assert(w.len() != t.len() || w[0] != t[0]);
+        super::number_progress::cells_same(w,t);
+    }
+    assert forall |k:int| 0 <= k < syntax_words().len()
+        implies cells(w) != cells(#[trigger] syntax_words()[k]) by {
+        let t = syntax_words()[k];
+        assert(w.len() != t.len() || w[0] != t[0]);
+        super::number_progress::cells_same(w,t);
+    }
+}
+
+/// Check both names in the order visible at the second semicolon.
+/// Only the first old name is present in the lookup table at that point.
+#[verifier::spinoff_prover]
+proof fn third_source(p: Plain, q: Plain, s: Seq<u8>)
+    requires first_pending(p,s), between_source(s), swap_source(s),
+        cross_input(q,s,25), cross_saved(p,q), q.l[8] == p.l[5]+11,
+        q.h[p.l[12] as int] == seq![p.l[8]],
+    ensures cross_source(q,s,26,4,3),
+{
+    hide(cross_identifier);
+    hide(entries);
+    hide(named_at);
+    let t = p.l[5] as int;
+    let name = entry_word(s,27);
+    third_identifier(name);
+    assert(lex_pair(q.h,t,s,20,t+11,native_spans(s,0)[10]));
+    assert(q.h[t+11] == cells(entry_word(s,10)));
+    assert(q.h[t+2] == p.h[t+2]);
+    assert(q.h[t+2].len() == 3 && q.h[t+11].len() == 7 && cells(name).len() == 6);
+    let old = q.h[q.l[12] as int];
+    assert forall |k:int| 0 <= k < old.len() implies q.h[#[trigger] old[k] as int] != cells(name) by {
+        assert(k == 0 && old[k] == t+2);
+    }
+    assert forall |j:int| 0 <= j < 4 implies cross_identifier(#[trigger] cross_var(s,26,j,3))
+        && (forall |u:int| 0 <= u < j ==> #[trigger] cross_var(s,26,u,3) != cross_var(s,26,j,3)) by {
+        assert(j == 0 || j == 1 || j == 2 || j == 3);
+        swap_identifier(j as u64);
+        assert(cross_var(s,26,j,3) == cells(swap_slot(j)));
+        assert forall |u:int| 0 <= u < j implies #[trigger] cross_var(s,26,u,3) != cross_var(s,26,j,3) by {
+            assert(u == 0 || u == 1 || u == 2);
+            assert(cross_var(s,26,u,3) == cells(swap_slot(u)));
+            assert(swap_slot(u)[0] != swap_slot(j)[0]);
+            super::number_progress::cells_same(swap_slot(u),swap_slot(j));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn third_cost(b: Plain, c: Plain, s: Seq<u8>)
+    requires entry_source(b,s,26,4,3), swap_source(s), b.h[b.l[12] as int].len() == 2,
+        entry_allocated(b,c,26,native_spans(s,0)[26].0 as u64),
+    ensures ({
+        let name = (b.l[5]+28) as u64;
+        let vars = entry_names(b.l[5],26,4,3);
+        &&& entry_distance(b,name) == 1015 && entry_moves(c,vars,3) == 3851
+        &&& c.paid == b.paid+1730 && signature_fee(cells(entry_word(s,27))) == 43
+        &&& parameter_ticks(c,vars,4) == 6166
+        &&& b.h[name as int] == cells(entry_word(s,27))
+        &&& !signature_is_row(cells(entry_word(s,27)))
+    }),
+{
+    hide(valid_identifier);
+    hide(absent);
+    let t = b.l[5] as int;
+    let vars = entry_names(b.l[5],26,4,3);
+    let spans = native_spans(s,0);
+    assert forall |j:int| 27 <= j <= 32 implies
+        c.h[t+1+j] == cells(#[trigger] entry_word(s,j)) && b.h[t+1+j] == c.h[t+1+j] by {
+        assert(lex_pair(b.h,t,s,2*j,t+1+j,spans[j]));
+    }
+    assert(c.h[t+28].len() == 6 && c.h[t+29].len() == 4);
+    assert(c.h[t+30].len() == 5 && c.h[t+31].len() == 4 && c.h[t+33].len() == 5);
+    assert(cells(signature_row()).len() == 5);
+    assert(vars[0] == t+29 && vars[1] == t+30 && vars[2] == t+31 && vars[3] == t+33);
+    reveal_with_fuel(parameter_bytes,5);
+    reveal_with_fuel(parameter_pairs,5);
+    assert(parameter_bytes(c.h,vars,4) == 18);
+    assert(parameter_pairs(4) == 6);
+}
+
+#[verifier::spinoff_prover]
+proof fn third_units(b: Plain, c: Plain, s: Seq<u8>)
+    requires swap_source(s), entry_allocated(b,c,26,native_spans(s,0)[26].0 as u64),
+    ensures c.used <= b.used+45, signature_used(cells(entry_word(s,27))) == 28,
+        numbered_output(3,1).len() == 58,
+{
+    hide(native_spans);
+    predicate_diag(native_spans(s,0)[26].0 as u64);
+    assert(cells(entry_word(s,27)).len() == 6);
+    assert(cells(signature_row()).len() == 5);
+    reveal_with_fuel(numbered_text,5);
+    reveal_with_fuel(local_values_text,2);
+}
+}
+
+verus! {
+/// Stop at the colon, before reading either of the two consecutive
+/// occurrences of word. They have equal spellings but different handles.
+pub(super) open spec fn third_frame(r: Plain, d: Plain, s: Seq<u8>) -> bool {
+    &&& walk_frame(d,s) && d.l[6] == 68 && d.l[18] == 0
+    &&& d.l[8] == r.l[5]+28 && d.l[9] == 3 && d.rest == r.rest
+    &&& d.h[d.l[10] as int] == entry_names(r.l[5],26,4,3)
+    &&& d.h[d.l[27] as int].len() == 0
+    &&& cross_slots(r,d) && native_kept(r,d)
+    &&& d.h[41] == r.h[41]+signature_text(cells(entry_word(s,27)))+numbered_output(3,1)
+    &&& d.h.len() == r.h.len()+28 && d.used <= r.used+200 && d.paid == r.paid+8278
+}
+
+#[verifier::spinoff_prover]
+proof fn third_declare(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, r: Plain, s: Seq<u8>) -> (d: Plain)
+    requires entry_code(fs,bytes,w), entry_source(r,s,26,4,3), cross_tables(r,s), swap_source(s),
+        r.h[r.l[12] as int].len() == 2, r.h.len()+32 <= u64::MAX,
+    ensures r.run(fs,bytes,4866) == Turn::Go(d), third_frame(r,d,s),
+{
+    hide(Plain::run);
+    hide(entry_code);
+    hide(entry_source);
+    hide(entry_allocated);
+    hide(entry_moves);
+    hide(entry_distance);
+    hide(parameter_ticks);
+    hide(signature_fee);
+    hide(signature_used);
+    hide(signature_is_row);
+    hide(signature_text);
+    hide(numbered_output);
+    hide(entries);
+    hide(named_at);
+    hide(lex_pair);
+    hide(cells);
+    hide(swap_source);
+    hide(entry_word);
+    let (c,d) = entry_body(fs,bytes,w,r,s,26,4,3);
+    third_cost(r,c,s);
+    third_units(r,c,s);
+    assert(d.h.len() == r.h.len()+28);
+    start_frame_at(r,d,s,26,4,3);
+    let f = r.l[12] as int;
+    assert(d.h[f] == r.h[f] && d.h[f+1] == r.h[f+1]);
+    assert(cross_saved(r,d));
+    cross_retain(r,d,s);
+    assert(d.l[14] < d.l[10]);
+    assert(walk_frame(d,s));
+    d
+}
+
+/// Reuse the uniquely determined state at 8236 steps. No extra
+/// execution or charge is introduced by projecting the old table.
+#[verifier::spinoff_prover]
+proof fn third_before(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: Seq<u8>,
+    q: Plain, b: Plain, r: Plain)
+    requires cross_code(fs,bytes), start_code(fs,bytes,w), walk_code(fs,bytes,w),
+        cross_input(p,s,8), cross_ok(p), first_pending(p,s), between_source(s), swap_source(s),
+        p.h.len()+94 <= u64::MAX, p.run(fs,bytes,8236) == Turn::Go(q),
+        cross_written(q,b,s,25), r == (Plain {pc:17,paid:p.paid+14161,..b}),
+    ensures entry_source(r,s,26,4,3), cross_tables(r,s), cross_slots(p,r),
+        r.h[r.l[12] as int].len() == 2, r.rest == p.rest, q.paid == p.paid+13778,
+{
+    hide(Plain::run);
+    hide(cross_code);
+    hide(start_code);
+    hide(walk_code);
+    hide(cross_input);
+    hide(cross_tables);
+    hide(cross_source);
+    hide(cross_ok);
+    hide(swap_source);
+    hide(between_source);
+    hide(entry_source);
+    hide(first_pending);
+    hide(walk_effect);
+    hide(walk_sum);
+    let (_,u) = walk_between_body(fs,bytes,w,p,s);
+    assert(u == q);
+    third_source(p,q,s);
+    cross_entry(q,b,r,s,25,4,3);
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn third_binary(k: u64, t: u64)
+    requires 5 <= k <= 7 || k == 9, t <= 1,
+    ensures binary_cells(t,k) <= 80,
+{
+    rule_width(k as int);
+    assert(rule_expr(k as int).len() <= 40);
+}
+
+#[verifier::spinoff_prover]
+proof fn third_left(s: Seq<u8>)
+    requires swap_source(s),
+    ensures walk_sum(s,34,0,4,swap_left()).used <= 617,
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(binary_cells);
+    hide(read_diag);
+    hide(read_cells);
+    hide(binary_text);
+    hide(read_text);
+    hide(cells);
+    hide(swap_source);
+    let v = native_spans(s,0);
+    read_space(v[34].0 as u64,0,0);
+    read_space(v[35].0 as u64,1,0);
+    read_space(v[36].0 as u64,2,1);
+    read_space(v[39].0 as u64,1,2);
+    predicate_diag(v[37].0 as u64);
+    predicate_diag(v[38].0 as u64);
+    predicate_diag(v[40].0 as u64);
+    third_binary(6,1);
+    third_binary(9,0);
+    third_binary(7,0);
+    reveal_with_fuel(walk_sum,8);
+}
+
+#[verifier::spinoff_prover]
+proof fn third_right(s: Seq<u8>)
+    requires swap_source(s),
+    ensures walk_sum(s,42,0,4,swap_right()).used <= 617,
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(binary_cells);
+    hide(read_diag);
+    hide(read_cells);
+    hide(binary_text);
+    hide(read_text);
+    hide(cells);
+    hide(swap_source);
+    let v = native_spans(s,0);
+    read_space(v[42].0 as u64,0,0);
+    read_space(v[43].0 as u64,1,3);
+    read_space(v[45].0 as u64,1,3);
+    read_space(v[46].0 as u64,2,1);
+    predicate_diag(v[44].0 as u64);
+    predicate_diag(v[47].0 as u64);
+    predicate_diag(v[48].0 as u64);
+    third_binary(9,0);
+    third_binary(5,1);
+    reveal_with_fuel(walk_sum,8);
+}
+
+#[verifier::spinoff_prover]
+proof fn third_assignment(p: Plain, s: Seq<u8>)
+    requires swap_source(s), walk_frame(p,s), p.h[p.l[10] as int] == entry_names(p.l[5],26,4,3),
+    ensures placed_cost(s,41,1,3).used <= 56,
+{
+    hide(placed_key);
+    hide(native_spans);
+    hide(walk_frame);
+    hide(swap_source);
+    swap_assign(p,s);
+    predicate_diag(native_spans(s,0)[41].0 as u64);
+    assert(placed_key(s,41).len() == 5);
+}
+}
+
+verus! {
+/// The cursor at 68 precedes both reads. The stored key is the
+/// fourth local, whereas only three names belong to the signature.
+pub(super) open spec fn third_segment(fs: Seq<Function>, bytes: Seq<u8>, r: Plain, s: Seq<u8>,
+    d: Plain, x: Plain, y: Plain, e: Plain) -> bool {
+    let f = r.l[12] as int;
+    let left = walk_sum(s,34,0,4,swap_left());
+    let right = walk_sum(s,42,0,4,swap_right());
+    &&& r.run(fs,bytes,4866) == Turn::Go(d) && third_frame(r,d,s)
+    &&& r.run(fs,bytes,8008) == Turn::Go(x) && x.l[6] == 82
+    &&& r.run(fs,bytes,8359) == Turn::Go(y) && y.l[6] == 84
+    &&& y.l[15] == r.l[5]+42 && y.l[20] == 3 && y.h[y.l[23] as int] == cells(swap_slot(3))
+    &&& r.run(fs,bytes,11586) == Turn::Go(e) && cross_input(e,s,49) && cross_ok(e)
+    &&& cross_slots(r,e) && native_kept(r,e) && e.rest == r.rest
+    &&& e.h[f] == r.h[f] && e.h[f+1] == r.h[f+1]
+    &&& e.l[8] == r.l[5]+28 && e.l[9] == 3
+    &&& e.h[41] == ((d.h[41]+left.text)+assign_text(3,0))+right.text
+    &&& e.paid == r.paid+19332 && e.used <= r.used+1490 && e.h.len() == r.h.len()+85
+}
+
+#[verifier::spinoff_prover]
+proof fn third_body(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, r: Plain, s: Seq<u8>)
+    -> (out: (Plain,Plain,Plain,Plain))
+    requires start_code(fs,bytes,w), walk_code(fs,bytes,w), placed_code(fs,bytes),
+        entry_source(r,s,26,4,3), cross_tables(r,s), swap_source(s),
+        r.h[r.l[12] as int].len() == 2, r.h.len()+103 <= u64::MAX,
+    ensures third_segment(fs,bytes,r,s,out.0,out.1,out.2,out.3),
+{
+    hide(walk_code);
+    hide(entry_code);
+    hide(entry_source);
+    hide(placed_code);
+    hide(Plain::run);
+    hide(walk_frame);
+    hide(walk_sum);
+    hide(placed_cost);
+    hide(cells);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(swap_source);
+    hide(lex_pair);
+    hide(entries);
+    hide(named_at);
+    hide(signature_text);
+    hide(numbered_output);
+    let d = third_declare(fs,bytes,w,r,s);
+    let (x,y,e) = swap_body(fs,bytes,w,d,s);
+    third_assignment(d,s);
+    third_left(s);
+    third_right(s);
+    assert(e.used <= r.used+1490);
+    r.chain(fs,bytes,4866,d,3142);
+    r.chain(fs,bytes,4866,d,3493);
+    r.chain(fs,bytes,4866,d,6720);
+    assert forall |i:int| 0 <= i < r.h.len() && i != 41 implies #[trigger] e.h[i] == r.h[i] by {
+        assert(e.h[i] == d.h[i] && d.h[i] == r.h[i]);
+    }
+    let f = r.l[12] as int;
+    assert(e.h[f] == r.h[f] && e.h[f+1] == r.h[f+1]);
+    (d,x,y,e)
+}
+
+/// The semicolon itself adds two buffers; the return case restores
+/// precisely the suspended caller, not a second copy of the callee.
+pub(super) open spec fn third_published(fs: Seq<Function>, bytes: Seq<u8>, r: Plain, s: Seq<u8>,
+    e: Plain, c: Plain, u: Plain) -> bool {
+    let f = r.l[12] as int;
+    let more = 50 < native_spans(s,0).len();
+    &&& cross_written(e,c,s,49) && c.l[6] == 100
+    &&& r.run(fs,bytes,11808) == Turn::Go(c)
+    &&& r.run(fs,bytes,if more {11814nat} else {11817nat}) == Turn::Go(u)
+    &&& u.h[f] == r.h[f].push((r.l[5]+28) as u64) && u.h[f+1] == r.h[f+1].push(3)
+    &&& u.h[41] == e.h[41]+seq![115u64,48,125,10]
+    &&& u.h.len() == r.h.len()+87 && u.used <= r.used+1542
+    &&& if more {
+        u == (Plain { pc:17, paid:r.paid+19715, ..c })
+    } else {
+        match r.rest {
+            Frames::Above { l, rest, .. } =>
+                u == (Plain { id:28, pc:42, depth:3, paid:r.paid+19716,
+                    x:Words::Put(0,Box::new(Words::Empty)), l, rest:*rest, ..c }),
+            Frames::Bottom => false,
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn third_publish(fs: Seq<Function>, bytes: Seq<u8>, r: Plain, s: Seq<u8>,
+    d: Plain, x: Plain, y: Plain, e: Plain) -> (out: (Plain,Plain))
+    requires cross_code(fs,bytes), third_segment(fs,bytes,r,s,d,x,y,e),
+        49 < native_spans(s,0).len(), match r.rest {
+            Frames::Above { id, pc, x, .. } => id == 28 && pc == 41 && x == Words::Empty,
+            Frames::Bottom => false,
+        },
+    ensures third_published(fs,bytes,r,s,e,out.0,out.1),
+{
+    hide(cross_code);
+    hide(Plain::run);
+    hide(cross_tables);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(walk_sum);
+    hide(third_frame);
+    hide(native_kept);
+    hide(native_spans);
+    hide(cells);
+    hide(read_diag);
+    let (l,v) = match r.rest {
+        Frames::Above { l, rest, .. } => (l,*rest),
+        Frames::Bottom => { assert(false); (seq![],Frames::Bottom) },
+    };
+    let (c,u) = cross_boundary(fs,bytes,e,s,49,l,v);
+    predicate_diag(native_spans(s,0)[49].0 as u64);
+    r.chain(fs,bytes,11586,e,222);
+    if 50 < native_spans(s,0).len() {
+        r.chain(fs,bytes,11586,e,228);
+    } else {
+        r.chain(fs,bytes,11586,e,231);
+    }
+    (c,u)
+}
+}
+
+verus! {
+/// The same witness starts in the host, reaches the equality, and
+/// traverses all three declarations. Counts are relative to the first
+/// semicolon, so neither of the two shared boundaries is paid twice.
+pub(super) open spec fn third_run(fs: Seq<Function>, bytes: Seq<u8>, m: Machine,
+    a: Plain, p: Plain, s: Seq<u8>, k: nat, j: nat) -> bool {
+    let steps = if 50 < native_spans(s,0).len() {20278nat} else {20281nat};
+    let n = k+j;
+    let f = p.l[12] as int;
+    let t = p.l[5] as int;
+    exists |z:Plain,q:Plain,b:Plain,r:Plain,d:Plain,x:Plain,y:Plain,e:Plain,c:Plain,u:Plain|
+        #![trigger z.run(fs,bytes,k), predicate_result(fs,bytes,m,p,s,n,q,b,r),
+            third_segment(fs,bytes,r,s,d,x,y,e), third_published(fs,bytes,r,s,e,c,u)]
+        {
+            &&& poised(fs,500_000_000,m,z) && z.run(fs,bytes,k) == Turn::Go(a)
+            &&& z.run(fs,bytes,n) == Turn::Go(p) && z.run(fs,bytes,n+8464) == Turn::Go(r)
+            &&& predicate_result(fs,bytes,m,p,s,n,q,b,r)
+            &&& third_segment(fs,bytes,r,s,d,x,y,e) && third_published(fs,bytes,r,s,e,c,u)
+            &&& cross_slots(p,r) && r.rest == p.rest && c.rest == p.rest
+            &&& u.h[f] == seq![(t+2) as u64,(t+11) as u64,(t+28) as u64]
+            &&& u.h[f+1] == seq![1u64,3,3]
+            &&& u.paid == p.paid+(if 50 < native_spans(s,0).len() {33876int} else {33877int})
+            &&& u.h.len() <= p.h.len()+149 && u.used <= p.used+2794 && within(500_000_000,u)
+            &&& p.run(fs,bytes,steps) == Turn::Go(u)
+            &&& z.run(fs,bytes,n+steps) == Turn::Go(u)
+            &&& surely(fs,bytes,500_000_000,m,n+steps,Turn::Go(u))
+        }
+}
+
+#[verifier::spinoff_prover]
+proof fn third_link(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
+    z: Plain, a: Plain, p: Plain, s: Seq<u8>, table: Seq<u8>, k: nat, j: nat)
+    requires poised(fs,500_000_000,m,z), z.run(fs,bytes,k) == Turn::Go(a),
+        z.run(fs,bytes,k+j) == Turn::Go(p), comparison(a,p,s,table), table.len() == GENESIS_BYTES,
+        cross_code(fs,bytes), start_code(fs,bytes,w), walk_code(fs,bytes,w), placed_code(fs,bytes),
+        carried_layout(p), cross_input(p,s,8), cross_ok(p), first_pending(p,s),
+        between_source(s), swap_source(s), predicate_run(fs,bytes,m,p,s,k+j),
+    ensures third_run(fs,bytes,m,a,p,s,k,j),
+{
+    hide(Plain::run);
+    hide(poised);
+    hide(surely);
+    hide(cross_code);
+    hide(start_code);
+    hide(walk_code);
+    hide(placed_code);
+    hide(entry_source);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(cross_tables);
+    hide(between_source);
+    hide(first_pending);
+    hide(walk_sum);
+    hide(walk_header_text);
+    hide(third_frame);
+    hide(native_spans);
+    hide(native_kept);
+    hide(lex_pair);
+    hide(entries);
+    hide(named_at);
+    hide(body_tables);
+    hide(cells);
+    hide(entry_word);
+    let n = k+j;
+    let (q,b,r) = choose |q:Plain,b:Plain,r:Plain| #[trigger] predicate_result(fs,bytes,m,p,s,n,q,b,r);
+    assert(49 < native_spans(s,0).len());
+    third_before(fs,bytes,w,p,s,q,b,r);
+    let (d,x,y,e) = third_body(fs,bytes,w,r,s);
+    let (c,u) = third_publish(fs,bytes,r,s,d,x,y,e);
+    let f = p.l[12] as int;
+    let t = p.l[5] as int;
+    assert(ext_equal(u.h[f],seq![(t+2) as u64,(t+11) as u64,(t+28) as u64]));
+    assert(ext_equal(u.h[f+1],seq![1u64,3,3]));
+    let more = 50 < native_spans(s,0).len();
+    let steps = if more {20278nat} else {20281nat};
+    crate::business_bounds::genesis_table_fits();
+    assert(within(500_000_000,u));
+    z.chain(fs,bytes,n,p,8464);
+    p.chain(fs,bytes,8464,r,if more {11814nat} else {11817nat});
+    assert(p.run(fs,bytes,steps) == Turn::Go(u));
+    z.chain(fs,bytes,n,p,steps);
+    carry(fs,bytes,500_000_000,m,z,Turn::Go(u),n+steps);
 }
 }
