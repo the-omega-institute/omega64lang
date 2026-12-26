@@ -183,6 +183,7 @@ pub(super) open spec fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
 pub(super) proof fn neg_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, x: Words, v: u64)
     requires helper_code(fs, bytes, w), calls(fs, p, w.neg), p.x == Words::Put(v, Box::new(x)),
     ensures p.leads(fs, bytes, Turn::Go(gave(p, bit(v == 0), x, p.paid + 7))),
+        p.run(fs, bytes, 5) == Turn::Go(gave(p, bit(v == 0), x, p.paid + 7)),
 {
     let q = gave(p, bit(v == 0), x, p.paid + 7);
     reveal_with_fuel(top, 2);
@@ -194,6 +195,7 @@ pub(super) proof fn between_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p
     requires helper_code(fs, bytes, w), calls(fs, p, w.between),
         p.x == Words::Put(b, Box::new(Words::Put(a, Box::new(Words::Put(v, Box::new(x)))))),
     ensures p.leads(fs, bytes, Turn::Go(gave(p, bit(a <= v <= b), x, p.paid + 33))),
+        p.run(fs, bytes, 19) == Turn::Go(gave(p, bit(a <= v <= b), x, p.paid + 33)),
 {
     let l = seq![v, a, b];
     let rest = Frames::Above { id: p.id, pc: p.pc, x, l: p.l, rest: Box::new(p.rest) };
@@ -219,6 +221,10 @@ pub(super) proof fn between_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p
         && (1u64 & 0u64) == 0u64 && (1u64 & 1u64) == 1u64) by (compute);
     assert(h.run(fs, bytes, 2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 3); }
     p.follow(fs, bytes, h, Turn::Go(q));
+    g.chain(fs, bytes, 5, h, 2);
+    d.chain(fs, bytes, 3, g, 7);
+    c.chain(fs, bytes, 5, d, 10);
+    p.chain(fs, bytes, 4, c, 15);
 }
 
 /// Bytes that end in " on line n".
