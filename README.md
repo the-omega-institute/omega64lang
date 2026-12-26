@@ -25,6 +25,44 @@ This requires Linux with libc and filesystem support for that operation.
 Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
+Before rustc builds each generation, the auditor compares the emitted
+stack, fuel, allocation and handle methods and dispatch through ID 15 with
+an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
+Verus checks operation IDs 0 through 11, including operand order, fuel,
+short stacks and division by zero. With two operands, the result matches
+`physical_binary` in the replay proof. For ID 12, the model and the real
+`buffer_step` agree on the first fault, fuel, heap and returned handle for a
+valid frame with matching initial state. A failed push retains the newly
+allocated buffer. For IDs 13 through 15 the same state drives length, read
+and write. Given enough operands in the frame, mode 3 and no pending table load
+(`table == 0`), the proof compares the stack, provenance, fuel, first fault
+and heap with `buffer_step`. Given the indexed source and a replay path,
+the proof locates the emitted call at the current instruction and uses the
+first result as the second input. It covers two successes and a stop at
+the second call. Establishing the first input and loading a table remain
+separate obligations.
+The host locates each range in the
+generated format, projects fault returns into diagnostics and process exit,
+and strips proof text. Other operations, segment checks, rustc and OS
+effects are outside this method proof.
+
+The same audit checks [eighteen buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
+against logical cells, including range and equality checks. In mode 3,
+handles 4 and 5 store words. In other modes they store bytes, so a write
+above 255 must stop. The read and write contracts require valid handles
+and indices. Appending a byte costs one unit and appending a word costs eight.
+A stopped copy retains only the successfully appended prefix. Loading the
+buffers is a separate obligation.
+Shortening a buffer in mode 3 preserves cumulative charges. Other modes refund
+only the removed cells at the corresponding byte or word price. The decimal
+writer appends digits in order and preserves the paid prefix on exhaustion.
+The proof checks the indices for both calls to `shrink_to_fit`. It relies on the
+standard library to preserve length and contents on return. Capacity and actual
+allocator usage are outside this model.
+Packing clears the pending bytes and stops at the first word larger than 255.
+The model checks the exact prefix against the original input. The file writer
+handles publication separately.
+
 The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output
 byte including the runtime. The verified closure checks scalar and mixed

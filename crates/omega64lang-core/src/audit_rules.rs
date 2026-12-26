@@ -239,6 +239,68 @@ pub const WORD_RULES: [(&str, &str); 12] = word_rules!(rust_word_rules, index, a
 
 #[cfg(verus_keep_ghost)]
 verus! {
+use vstd::string::StringSliceAdditionalSpecFns;
+
+proof fn ascii_len(s: &str)
+    requires forall |j: int| 0 <= j < s@.len() ==> ((#[trigger] s@[j]) as int) < 128,
+    ensures s.spec_bytes().len() == s@.len(),
+        s@.len() > 0 ==> s.spec_bytes()[0] == s@[0] as u8,
+        s@.len() > 1 ==> s.spec_bytes()[1] == s@[1] as u8,
+        forall |j:int| 0 <= j < s@.len() ==> #[trigger] s.spec_bytes()[j] == s@[j] as u8,
+{
+    assert(vstd::string::is_ascii(s));
+    vstd::string::is_ascii_spec_bytes(s);
+    if s@.len() > 0 { assert(s.spec_bytes()[0] == s@[0] as u8); }
+    if s@.len() > 1 { assert(s.spec_bytes()[1] == s@[1] as u8); }
+}
+
+pub(crate) proof fn rule_width(i: int)
+    requires 0 <= i < 12,
+    ensures WORD_RULES@[i].0.spec_bytes().len() + WORD_RULES@[i].1.spec_bytes().len() ==
+        seq![21int,22,22,6,6,33,33,7,5,6,26,25][i],
+        WORD_RULES@[i].0.spec_bytes().len() > 1, WORD_RULES@[i].0.spec_bytes()[0] != 110,
+        97 <= WORD_RULES@[i].0.spec_bytes()[0] <= 122,
+        (WORD_RULES@[i].0.spec_bytes()[0] == 101 <==> i == 10),
+        i == 10 ==> WORD_RULES@[i].0.spec_bytes().len() == 2 && WORD_RULES@[i].0.spec_bytes()[1] == 113,
+        ({
+            let w = WORD_RULES@[i].0.spec_bytes();
+            &&& w.len() <= 5 && w[0] != b'h'
+            &&& w[0] != b'c'
+            &&& (i == 0 ==> w == seq![b'p',b'l',b'u',b's'])
+            &&& (i == 1 ==> w == seq![b'm',b'i',b'n',b'u',b's'])
+            &&& (w[0] == b'l' <==> i == 11)
+            &&& (w[0] == b'm' && w[1] == b'e' <==> i == 7)
+            &&& (i == 11 ==> w == seq![b'l',b't'])
+            &&& (i == 7 ==> w == seq![b'm',b'e',b'e',b't'])
+            &&& w[0] != b'w' && (w[0] == b's' ==> w.len() == 3)
+            &&& (w[0] == b'm' ==> w[1] != b'a') && (w[0] == b'd' ==> w[1] != b'e')
+            &&& (w == seq![b's',b'h',b'l'] <==> i == 5)
+            &&& (w == seq![b's',b'h',b'r'] <==> i == 6)
+            &&& (w == seq![b'x',b'o',b'r'] <==> i == 9)
+        }),
+{
+    let (name, expr) = WORD_RULES@[i];
+    if i == 0 { reveal_strlit("plus"); reveal_strlit("a.wrapping_add(b)"); ascii_len(name); ascii_len(expr); }
+    else if i == 1 { reveal_strlit("minus"); reveal_strlit("a.wrapping_sub(b)"); ascii_len(name); ascii_len(expr); }
+    else if i == 2 { reveal_strlit("times"); reveal_strlit("a.wrapping_mul(b)"); ascii_len(name); ascii_len(expr); }
+    else if i == 3 { reveal_strlit("div"); reveal_strlit("a/b"); ascii_len(name); ascii_len(expr); }
+    else if i == 4 { reveal_strlit("rem"); reveal_strlit("a%b"); ascii_len(name); ascii_len(expr); }
+    else if i == 5 { reveal_strlit("shl"); reveal_strlit("if b<64 {a<<(b as u32)}else{0}"); ascii_len(name); ascii_len(expr); }
+    else if i == 6 { reveal_strlit("shr"); reveal_strlit("if b<64 {a>>(b as u32)}else{0}"); ascii_len(name); ascii_len(expr); }
+    else if i == 7 { reveal_strlit("meet"); reveal_strlit("a&b"); ascii_len(name); ascii_len(expr); }
+    else if i == 8 { reveal_strlit("or"); reveal_strlit("a|b"); ascii_len(name); ascii_len(expr); }
+    else if i == 9 { reveal_strlit("xor"); reveal_strlit("a^b"); ascii_len(name); ascii_len(expr); }
+    else if i == 10 { reveal_strlit("eq"); reveal_strlit("if a==b {1u64}else{0u64}"); ascii_len(name); ascii_len(expr); }
+    else { reveal_strlit("lt"); reveal_strlit("if a<b {1u64}else{0u64}"); ascii_len(name); ascii_len(expr); }
+    if i == 0 { assert(ext_equal(name.spec_bytes(),seq![b'p',b'l',b'u',b's'])); }
+    if i == 1 { assert(ext_equal(name.spec_bytes(),seq![b'm',b'i',b'n',b'u',b's'])); }
+    if i == 5 { assert(ext_equal(name.spec_bytes(),seq![b's',b'h',b'l'])); }
+    if i == 6 { assert(ext_equal(name.spec_bytes(),seq![b's',b'h',b'r'])); }
+    if i == 9 { assert(ext_equal(name.spec_bytes(),seq![b'x',b'o',b'r'])); }
+    if i == 7 { assert(ext_equal(name.spec_bytes(),seq![b'm',b'e',b'e',b't'])); }
+    if i == 11 { assert(ext_equal(name.spec_bytes(),seq![b'l',b't'])); }
+}
+
 pub proof fn numeric_row(i: usize)
     requires i <= 11,
     ensures PRIMITIVES@.len() == 28,
@@ -249,6 +311,14 @@ pub proof fn numeric_row(i: usize)
 
 pub proof fn drop_row()
     ensures PRIMITIVES@.len() == 28, PRIMITIVES@[22].1 == 1 && PRIMITIVES@[22].2 == 0,
+{}
+
+pub proof fn fail_row()
+    ensures PRIMITIVES@.len() == 28, PRIMITIVES@[23].1 == 1 && PRIMITIVES@[23].2 == 0,
+{}
+
+pub proof fn save_row()
+    ensures PRIMITIVES@.len() == 28, PRIMITIVES@[24].1 == 2 && PRIMITIVES@[24].2 == 0,
 {}
 
 pub proof fn mode_row()
