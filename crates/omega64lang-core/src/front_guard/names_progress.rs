@@ -3598,6 +3598,7 @@ pub(super) open spec fn arg_store_code(fs: Seq<Function>) -> bool {
     &&& c[128].kind == Kind::End(None) && c[129].kind == Kind::End(Some(68))
 }
 
+#[verifier::spinoff_prover]
 proof fn arg_store_name(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (q: Plain)
     requires identifier_code(fs,bytes,w), arg_store_code(fs),
         p.id == 27, p.pc == 100, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
@@ -11672,5 +11673,266 @@ pub(super) proof fn entry_body(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
     entry_keep(p,s,i,n,a,q);
     p.chain(fs,bytes,entry_distance(p,name),b,entry_moves(b,vars,a));
     (b,q)
+}
+}
+
+verus! {
+/// The argument index describes the declaration in the source, never the
+/// result of a machine lookup. Non-argument starts in the template are loop
+/// and unsigned decimal literals.
+pub(super) open spec fn start_kind(s: Seq<u8>, i: int, n: nat, a: int, arg: Option<u64>) -> bool {
+    let text = entry_word(s,i+4+n);
+    match arg {
+        Some(j) => j < a && text == entry_word(s,i+2+j),
+        None => text == syntax_words()[1] || (0 < text.len() <= u64::MAX
+            && 48 <= text[0] <= 57 && crate::number_valid(text,0,10)),
+    }
+}
+
+spec fn start_frame(p: Plain, s: Seq<u8>, z: int) -> bool {
+    &&& p.id == 27 && p.pc == 142 && p.depth == 4 && p.x == Words::Empty
+    &&& p.l.len() == 30 && p.l[1] == 41 && p.l[2] == 0 && p.l[18] == 0
+    &&& entry_first(p,p.l[5],s,z) && p.h.len()+3 <= u64::MAX
+    &&& body_tables(p,s)
+    &&& 41 < p.l[10] < p.l[27] < p.h.len() && p.h[p.l[27] as int] == seq![]
+}
+
+#[verifier::spinoff_prover]
+proof fn start_frame_at(p: Plain, q: Plain, s: Seq<u8>, i: int, n: nat, a: int)
+    requires entry_source(p,s,i,n,a), named_at(p.h,p.l[14],syntax_words()),
+        q.id == 27, q.pc == 142, q.depth == 4, q.x == Words::Empty, q.l.len() == 30,
+        q.l[1] == 41, q.l[2] == 0, q.l[18] == 0, q.l[14] == p.l[14],
+        entry_first(q,p.l[5],s,i+4+n), q.h.len()+3 <= u64::MAX,
+        q.h[q.l[10] as int] == entry_names(p.l[5],i,n,a),
+        p.h.len() < q.l[10] < q.l[27] < q.h.len(), q.h[q.l[27] as int] == seq![],
+        forall |x:int| 0 <= x < p.h.len() && x != 41 ==> #[trigger] q.h[x] == p.h[x],
+    ensures start_frame(q,s,i+4+n),
+{
+    let vars = entry_names(p.l[5],i,n,a);
+    assert forall |x:int| 0 <= x < n implies p.l[5] < (#[trigger] vars[x])
+            <= p.l[5]+native_spans(s,0).len() by {}
+    let t = p.l[14];
+    entry_preserve(p.h,q.h,t);
+    assert forall |x:int| 0 <= x < syntax_words().len() implies
+        held(q.h,#[trigger] q.h[t as int][x])
+        && q.h[q.h[t as int][x] as int] == cells(syntax_words()[x]) by {
+        assert(q.h[t as int][x] == p.h[t as int][x]);
+    }
+    assert forall |x:int| 0 <= x < syntax_words().len() implies
+        (#[trigger] q.h[t as int][x]) != 41 && q.h[t as int][x] != q.l[27] by {
+        assert(q.h[t as int][x] == p.h[t as int][x]);
+        assert(held(p.h,p.h[t as int][x]));
+    }
+}
+
+/// The word's own handle follows the declaration. The table contains earlier
+/// handles, so compare their contents and exclude every earlier equal name.
+#[verifier::spinoff_prover]
+proof fn start_argument(p: Plain, q: Plain, s: Seq<u8>, i: int, n: nat, a: int, j: u64)
+    requires entry_source(p,s,i,n,a), start_kind(s,i,n,a,Some(j)),
+        start_frame(q,s,i+4+n), q.l[5] == p.l[5], q.l[14] == p.l[14],
+        q.h[q.l[10] as int] == entry_names(p.l[5],i,n,a), p.h.len() <= q.h.len(),
+        forall |x:int| 0 <= x < p.h.len() && x != 41 ==> #[trigger] q.h[x] == p.h[x],
+    ensures ({
+        let token = (q.l[5]+1+i+4+n) as u64;
+        let pos = native_spans(s,0)[i+4+n].0 as u64;
+        &&& read_pair(q,pos,token) && q.h[token as int][0] != 62
+        &&& first_at(q.h,q.l[10],token,j)
+    }),
+{
+    let t = p.l[5] as int;
+    let z = i+4+n;
+    let v = entry_names(p.l[5],i,n,a);
+    let key = v[j as int];
+    let token = (t+1+z) as u64;
+    let k = i+2+j;
+    let spans = native_spans(s,0);
+    assert(lex_pair(p.h,t,s,2*k,t+1+k,spans[k]));
+    assert(key == t+1+k);
+    assert(valid_identifier(p.h,key,p.l[3],p.l[14]));
+    assert(p.h[key as int] == q.h[token as int]);
+    assert forall |x:int| 0 <= x <= j implies
+        held(q.h,#[trigger] v[x]) && (q.h[v[x] as int] == q.h[token as int] <==> x == j) by {
+        assert(v[x] == t+3+i+x);
+        assert(valid_identifier(p.h,v[x],p.l[3],p.l[14]));
+        if x < j { assert(p.h[v[x] as int] != p.h[key as int]); }
+    }
+    let names = p.l[14];
+    entry_preserve(p.h,q.h,names);
+    assert forall |x:int| 0 <= x < q.h[names as int].len() implies
+        held(q.h,#[trigger] q.h[names as int][x])
+        && q.h[q.h[names as int][x] as int] != q.h[token as int] by {
+        assert(q.h[names as int][x] == p.h[names as int][x]);
+        assert(p.h[p.h[names as int][x] as int] != p.h[key as int]);
+    }
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn start_digits(p: Plain, q: Plain, s: Seq<u8>, i: int, n: nat, a: int)
+    requires entry_source(p,s,i,n,a), start_kind(s,i,n,a,None), entry_word(s,i+4+n) != syntax_words()[1],
+        start_frame(q,s,i+4+n), q.l[5] == p.l[5],
+        q.h[q.l[10] as int] == entry_names(p.l[5],i,n,a), p.h.len() <= q.h.len(),
+        forall |x:int| 0 <= x < p.h.len() && x != 41 ==> #[trigger] q.h[x] == p.h[x],
+    ensures decimal_input(q,native_spans(s,0)[i+4+n].0 as u64,
+        (q.l[5]+1+i+4+n) as u64,entry_word(s,i+4+n)),
+{
+    let z = i+4+n;
+    let token = (q.l[5]+1+z) as u64;
+    let v = entry_names(p.l[5],i,n,a);
+    let text = entry_word(s,z);
+    assert(q.h[token as int][0] == text[0]);
+    assert forall |x:int| 0 <= x < n implies held(q.h,#[trigger] v[x])
+            && q.h[v[x] as int] != q.h[token as int] by {
+        assert(valid_identifier(p.h,v[x],p.l[3],p.l[14]));
+        assert(v[x] > 41);
+        assert(q.h[v[x] as int][0] >= 97);
+    }
+    let keys = q.h[q.l[14] as int];
+    assert forall |x:int| 0 <= x < keys.len() implies held(q.h,#[trigger] keys[x])
+            && q.h[keys[x] as int] != q.h[token as int] by {
+        assert(q.h[keys[x] as int] == cells(syntax_words()[x]));
+        assert(syntax_words()[x].len() > 0 && syntax_words()[x][0] > 57);
+        assert(q.h[keys[x] as int][0] == syntax_words()[x][0]);
+    }
+}
+}
+
+verus! {
+/// One complete word starts at PC142. Its cost already includes fetching the
+/// position / token pair. In particular entry_select is not an extra charge.
+pub(super) open spec fn start_code(fs: Seq<Function>, bytes: Seq<u8>, w: Parser) -> bool {
+    &&& entry_code(fs,bytes,w) && decimal_entry(fs,bytes,w)
+    &&& decimal_suffix_code(fs,bytes) && control_code(fs,bytes)
+}
+
+pub(super) open spec fn start_effect(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, r: Plain,
+    text: Seq<u8>, arg: Option<u64>) -> bool {
+    let nest = p.l[27] as int;
+    let old = p.h[41];
+    match arg {
+        Some(j) => {
+            &&& p.run(fs,bytes,(293+17*j) as nat) == Turn::Go(r)
+            &&& r.h[41] == old+read_text(0,j) && r.l[18] == 1 && r.l[20] == j
+            &&& r.h[nest] == seq![] && r.paid == p.paid+472+30*j
+        },
+        None => if text == syntax_words()[1] {
+            &&& p.run(fs,bytes,162) == Turn::Go(r)
+            &&& r.h[41] == (old+control_text(1)).push(10) && r.l[18] == 0
+            &&& r.h[nest] == seq![1u64] && r.paid == p.paid+264
+        } else {
+            let value = crate::numeral(text,0,text.len() as int,10) as u64;
+            &&& r.h[41] == old+decimal_text(0,value) && r.l[18] == 1 && r.h[nest] == seq![]
+            &&& r.paid <= p.paid+549+30*p.h[p.l[10] as int].len()+230*text.len()
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn start_step(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, q: Plain, s: Seq<u8>, i: int, n: nat, a: int, arg: Option<u64>) -> (r: Plain)
+    requires start_code(fs,bytes,w), entry_source(p,s,i,n,a), start_kind(s,i,n,a,arg),
+        start_frame(q,s,i+4+n), q.l[5] == p.l[5], q.l[14] == p.l[14],
+        q.h[q.l[10] as int] == entry_names(p.l[5],i,n,a), p.h.len() <= q.h.len(),
+        forall |x:int| 0 <= x < p.h.len() && x != 41 ==> #[trigger] q.h[x] == p.h[x],
+    ensures q.leads(fs,bytes,Turn::Go(r)), start_effect(fs,bytes,q,r,entry_word(s,i+4+n),arg),
+        body_preserved(q,r), r.pc == 142, r.id == 27, r.depth == 4, r.x == Words::Empty, r.rest == q.rest,
+        r.l[6] == q.l[6]+2, r.l[2] == q.l[2], r.l[3] == q.l[3], r.l[4] == q.l[4],
+        r.l[8] == q.l[8], r.l[9] == q.l[9], r.l[12] == q.l[12], r.l[13] == q.l[13],
+        r.h.len() <= q.h.len()+3, r.used <= q.used+85,
+{
+    hide(Plain::run);
+    hide(control_code);
+    hide(decimal_suffix_code);
+    hide(Plain::turn);
+    hide(control_text);
+    hide(read_text);
+    hide(decimal_text);
+    let z = i+4+n;
+    let text = entry_word(s,z);
+    let pos = native_spans(s,0)[z].0 as u64;
+    let token = (q.l[5]+1+z) as u64;
+    match arg {
+        Some(j) => {
+            start_argument(p,q,s,i,n,a,j);
+            let r = body_read(fs,bytes,q,pos,token,j);
+            assert(q.run(fs,bytes,(293+17*j) as nat) == Turn::Go(r));
+            r
+        },
+        None => if text == syntax_words()[1] {
+            let r = control_item(fs,bytes,q,pos,token,1);
+            assert(q.run(fs,bytes,162) == Turn::Go(r));
+            assert(ext_equal(q.h[q.l[27] as int].push(1),seq![1u64]));
+            r
+        } else {
+            start_digits(p,q,s,i,n,a);
+            let r = decimal_item(fs,bytes,w,q,pos,token,text);
+            assert(crate::number_valid(text,0,10));
+            assert(r.h[q.l[27] as int] == q.h[q.l[27] as int]);
+            r
+        },
+    }
+}
+}
+
+verus! {
+/// The three additional handles cover the largest successful first-word
+/// branch. The original sources, including the name tables and their keys,
+/// remain available to the next iteration.
+#[verifier::spinoff_prover]
+pub(super) proof fn start_iteration(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, s: Seq<u8>, i: int, n: nat, a: int, arg: Option<u64>) -> (pair: (Plain,Plain,Plain))
+    requires start_code(fs,bytes,w), entry_source(p,s,i,n,a), start_kind(s,i,n,a,arg),
+        named_at(p.h,p.l[14],syntax_words()), p.h.len()+4*n+16 <= u64::MAX,
+    ensures ({
+        let b = pair.0;
+        let q = pair.1;
+        let r = pair.2;
+        let z = i+4+n;
+        let k = (n-a) as nat;
+        let name = (p.l[5]+2+i) as u64;
+        let word = p.h[name as int];
+        let vars = entry_names(p.l[5],i,n,a);
+        &&& entry_allocated(p,b,i,native_spans(s,0)[i].0 as u64)
+        &&& p.run(fs,bytes,entry_distance(p,name)+entry_moves(b,vars,a)) == Turn::Go(q)
+        &&& q.pc == 142 && q.l[18] == 0 && q.l[6] == 2*z && q.l[27] == r.l[27]
+        &&& q.h[41] == p.h[41]+signature_text(word)+numbered_output(a as u64,k)
+        &&& q.paid == b.paid+147+parameter_ticks(b,vars,n as int)+signature_fee(word)+46+30*a+56*k
+        &&& q.used == b.used+3*n+3+signature_used(word)+7+10*a+15*k+numbered_output(a as u64,k).len()
+        &&& q.leads(fs,bytes,Turn::Go(r)) && p.leads(fs,bytes,Turn::Go(r))
+        &&& start_effect(fs,bytes,q,r,entry_word(s,z),arg)
+        &&& r.id == 27 && r.depth == 4 && r.rest == p.rest && r.x == Words::Empty && r.pc == 142
+        &&& body_tables(r,s) && r.l[5] == p.l[5] && r.l[6] == 2*(z+1)
+        &&& (z+1 < native_spans(s,0).len() ==> entry_first(r,p.l[5],s,z+1))
+        &&& r.l[2] == 0 && r.l[3] == p.l[3] && r.l[4] == p.l[4]
+        &&& r.l[8] == name && r.l[9] == a && r.l[10] == p.h.len()+2
+        &&& r.l[12] == p.l[12] && r.l[13] == p.l[13] && r.l[14] == p.l[14]
+        &&& r.h[r.l[10] as int] == vars && r.used <= q.used+85 && r.h.len() <= p.h.len()+4*n+16
+        &&& forall |x:int| 0 <= x < p.h.len() && x != 41 ==> #[trigger] r.h[x] == p.h[x]
+        &&& entry_separate(r.h,r.l[3]) && entry_separate(r.h,r.l[12]) && entry_separate(r.h,r.l[14])
+    }),
+{
+    hide(Plain::run);
+    hide(start_effect);
+    hide(parameter_ticks);
+    hide(entry_moves);
+    let (b,q) = entry_body(fs,bytes,w,p,s,i,n,a);
+    start_frame_at(p,q,s,i,n,a);
+    let r = start_step(fs,bytes,w,p,q,s,i,n,a,arg);
+    let name = (p.l[5]+2+i) as u64;
+    let vars = entry_names(p.l[5],i,n,a);
+    assert(p.run(fs,bytes,entry_distance(p,name)+entry_moves(b,vars,a)) == Turn::Go(q));
+    p.follow(fs,bytes,q,Turn::Go(r));
+    body_retain(q,r,s);
+    body_at_cursor(r,s,i+5+n);
+    assert forall |x:int| 0 <= x < p.h.len() && x != 41 implies #[trigger] r.h[x] == p.h[x] by {
+        assert(r.h[x] == q.h[x]);
+        assert(q.h[x] == p.h[x]);
+    }
+    entry_preserve(p.h,r.h,p.l[3]);
+    entry_preserve(p.h,r.h,p.l[12]);
+    entry_preserve(p.h,r.h,p.l[14]);
+    (b,q,r)
 }
 }
