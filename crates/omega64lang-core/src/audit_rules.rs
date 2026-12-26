@@ -269,6 +269,11 @@ pub(crate) proof fn rule_width(i: int)
             &&& (w[0] == b'm' && w[1] == b'e' <==> i == 7)
             &&& (i == 11 ==> w == seq![b'l',b't'])
             &&& (i == 7 ==> w == seq![b'm',b'e',b'e',b't'])
+            &&& w[0] != b'w' && (w[0] == b's' ==> w.len() == 3)
+            &&& (w[0] == b'm' ==> w[1] != b'a') && (w[0] == b'd' ==> w[1] != b'e')
+            &&& (w == seq![b's',b'h',b'l'] <==> i == 5)
+            &&& (w == seq![b's',b'h',b'r'] <==> i == 6)
+            &&& (w == seq![b'x',b'o',b'r'] <==> i == 9)
         }),
 {
     let (name, expr) = WORD_RULES@[i];
@@ -284,6 +289,9 @@ pub(crate) proof fn rule_width(i: int)
     else if i == 9 { reveal_strlit("xor"); reveal_strlit("a^b"); ascii_len(name); ascii_len(expr); }
     else if i == 10 { reveal_strlit("eq"); reveal_strlit("if a==b {1u64}else{0u64}"); ascii_len(name); ascii_len(expr); }
     else { reveal_strlit("lt"); reveal_strlit("if a<b {1u64}else{0u64}"); ascii_len(name); ascii_len(expr); }
+    if i == 5 { assert(ext_equal(name.spec_bytes(),seq![b's',b'h',b'l'])); }
+    if i == 6 { assert(ext_equal(name.spec_bytes(),seq![b's',b'h',b'r'])); }
+    if i == 9 { assert(ext_equal(name.spec_bytes(),seq![b'x',b'o',b'r'])); }
     if i == 7 { assert(ext_equal(name.spec_bytes(),seq![b'm',b'e',b'e',b't'])); }
     if i == 11 { assert(ext_equal(name.spec_bytes(),seq![b'l',b't'])); }
 }

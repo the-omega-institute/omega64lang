@@ -697,7 +697,7 @@ verus! {
 /// First the shared binary rules, then drop and the two row operations.
 pub(super) open spec fn rule_name(i: int) -> Seq<u8> {
     if i < 12 { crate::audit_rules::WORD_RULES@[i].0.spec_bytes() }
-    else if i == 12 { b"drop"@ }
+    else if i == 12 { seq![b'd',b'r',b'o',b'p'] }
     else if i == 13 { seq![b'r',b'e',b'q',b'u',b'i',b'r',b'e',b'_',b'r',b'o',b'w'] }
     else { seq![b's',b'h',b'o',b'w',b'_',b'r',b'o',b'w'] }
 }
@@ -723,21 +723,32 @@ spec fn literals(n: int) -> int
 
 use crate::audit_rules::rule_width;
 
+/// The table size uses only the two lengths, independently of dispatch.
+#[verifier::spinoff_prover]
+proof fn literal_width(i: int)
+    requires 0 <= i < 12,
+    ensures rule_name(i).len() + rule_expr(i).len() ==
+        seq![21int,22,22,6,6,33,33,7,5,6,26,25][i],
+{
+    rule_width(i);
+}
+
+#[verifier::spinoff_prover]
 proof fn table_bytes()
     ensures literals(13) == 223, literals(15) == 308,
 {
-    rule_width(0); rule_width(1); rule_width(2); rule_width(3);
+    literal_width(0); literal_width(1); literal_width(2); literal_width(3);
     assert(literals(0) == 0);
     assert(literals(1) == 21);
     assert(literals(2) == 43);
     assert(literals(3) == 65);
     assert(literals(4) == 71);
-    rule_width(4); rule_width(5); rule_width(6); rule_width(7);
+    literal_width(4); literal_width(5); literal_width(6); literal_width(7);
     assert(literals(5) == 77);
     assert(literals(6) == 110);
     assert(literals(7) == 143);
     assert(literals(8) == 150);
-    rule_width(8); rule_width(9); rule_width(10); rule_width(11);
+    literal_width(8); literal_width(9); literal_width(10); literal_width(11);
     assert(literals(9) == 155);
     assert(literals(10) == 161);
     assert(literals(11) == 187);
@@ -1911,6 +1922,7 @@ proof fn lex_word_eof(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
 verus! {
 /// A non-EOF iteration peeks at one byte. A separator remains unread
 /// for the outer loop, just like a separator after a comment.
+#[verifier::spinoff_prover]
 proof fn lex_word_peek(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Seq<u8>, i: int) -> (q: Plain)
     requires 9 < fs.len(), word_site(fs[9].code@), space_code(fs, 4),
         p.id == 9, p.pc == 127, p.depth == 5, p.l.len() == 6, p.x == Words::Empty,
@@ -13571,5 +13583,444 @@ proof fn predicate_after(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, text: Seq
             predicate_link(fs,bytes,w,m,z,a,p,text,table,n);
         }
     }
+}
+}
+
+verus! {
+/// The '>' belongs to the source token, but not to the key looked up
+/// in the local table. The declaration and the use have separate handles.
+pub(super) open spec fn placed_key(s: Seq<u8>, i: int) -> Seq<u64> {
+    let span = native_spans(s,0)[i];
+    cells(s.subrange(span.0+1,span.1))
+}
+
+pub(super) open spec fn placed_target(p: Plain, s: Seq<u8>, i: int, j: u64) -> bool {
+    &&& 0 <= i < native_spans(s,0).len() && s.len() <= u64::MAX
+    &&& s[native_spans(s,0)[i].0] == b'>'
+    &&& slot_result(p.h,p.l[10],placed_key(s,i),j as int)
+}
+
+pub(super) open spec fn placed_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    body_scan_code(fs) && read_head_code(fs,bytes) && assign_key_code(fs)
+        && assign_emit_code(fs,bytes) && nt_helpers(fs)
+}
+
+pub(super) open spec fn placed_cost(s: Seq<u8>, i: int, d: u64, j: u64) -> WalkCost {
+    let t = (d-1) as u64;
+    WalkCost { moves:(300+17*j) as nat, paid:486+30*j, height:t, handles:3,
+        used:read_diag(native_spans(s,0)[i].0 as u64).len() as int+placed_key(s,i).len()
+            +6+decimal(j).len()+decimal(t).len(),
+        text:assign_text(j,t) }
+}
+
+/// A key which is absent has index equal to the table length, even
+/// when there is no value on the stack. The empty-stack error is later.
+#[verifier::spinoff_prover]
+pub(super) proof fn placed_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain,
+    s: Seq<u8>, i: int, j: u64) -> (q: Plain)
+    requires placed_code(fs,bytes), walk_frame(p,s), p.l[6] == 2*i,
+        p.h.len()+3 <= u64::MAX, placed_target(p,s,i,j),
+    ensures ({
+        let d = p.h.len() as u64;
+        let cost = placed_cost(s,i,p.l[18],j);
+        &&& q.l[15] == p.l[5]+1+i && q.l[20] == j && q.h[q.l[23] as int] == placed_key(s,i)
+        &&& q.l[6] == 2*(i+1) && walk_saved(p,q)
+        &&& (if j == p.h[p.l[10] as int].len() {
+            &&& branch_error(fs,bytes,p,(239+17*j) as nat,d,q)
+            &&& q.pc == 458 && q.paid == p.paid+400+30*j && q.h[41] == p.h[41]
+        } else if p.l[18] == 0 {
+            &&& branch_error(fs,bytes,p,(251+17*j) as nat,d,q)
+            &&& q.pc == 415 && q.paid == p.paid+421+30*j && q.h[41] == p.h[41]
+        } else {
+            &&& p.run(fs,bytes,cost.moves) == Turn::Go(q) && walk_frame(q,s)
+            &&& walk_effect(p,q,cost) && q.h.len() == p.h.len()+3
+        })
+    }),
+{
+    hide(Plain::run);
+    hide(branch_error);
+    hide(body_scan_code);
+    hide(read_head_code);
+    hide(assign_key_code);
+    hide(assign_emit_code);
+    hide(nt_helpers);
+    hide(read_diag);
+    hide(assign_text);
+    hide(cells);
+    hide(decimal);
+    let t = p.l[5] as int;
+    let span = native_spans(s,0)[i];
+    let pos = span.0 as u64;
+    let token = (t+1+i) as u64;
+    assert(lex_pair(p.h,t,s,2*i,t+1+i,span));
+    assign_from_tables(p,s,i,pos,token);
+    let (k,q) = assign_item(fs,bytes,p,pos,token);
+    let keys = p.h[p.l[10] as int];
+    let key = placed_key(s,i);
+    if k < j {
+        assert(p.h[keys[k as int] as int] == key && p.h[keys[k as int] as int] != key);
+    } else if j < k {
+        assert(p.h[keys[j as int] as int] == key && p.h[keys[j as int] as int] != key);
+    }
+    assert(k == j);
+    assert(walk_saved(p,q));
+    if j < keys.len() && p.l[18] != 0 {
+        walk_preserve(p,q,s);
+    }
+    q
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn placed_transfer(p: Plain, q: Plain, s: Seq<u8>, i: int, j: u64)
+    requires walk_frame(p,s), walk_saved(p,q), placed_target(p,s,i,j),
+    ensures placed_target(q,s,i,j), q.h[q.l[10] as int] == p.h[p.l[10] as int],
+{
+    hide(placed_key);
+    let v = p.h[p.l[10] as int];
+    assert(q.h[q.l[10] as int] == v);
+    assert forall |k:int| 0 <= k < v.len() implies
+        q.h[#[trigger] v[k] as int] == p.h[v[k] as int] by {
+        assert(p.l[5] < v[k] < p.l[12]);
+    }
+    if j < v.len() {
+        assert(q.h[v[j as int] as int] == p.h[v[j as int] as int]);
+    }
+}
+
+pub(super) open spec fn placed_plan(p: Plain, s: Seq<u8>, i: int,
+    left: Seq<WalkStep>, j: u64, right: Seq<WalkStep>) -> bool {
+    let m = p.h[p.l[10] as int].len() as int;
+    let at = i+left.len();
+    let last = at+1+right.len();
+    let a = walk_sum(s,i,p.l[18],m,left);
+    let b = placed_cost(s,at,a.height,j);
+    &&& walk_plan(p,s,i,p.l[18],left) && a.height > 0
+    &&& placed_target(p,s,at,j) && j < m
+    &&& walk_plan(p,s,at+1,b.height,right)
+    &&& walk_sum(s,at+1,b.height,m,right).height == 1
+    &&& last < native_spans(s,0).len() && entry_word(s,last) == seq![b';']
+}
+
+/// A description entirely in terms of the initial table and token stream.
+/// Both sides may have any length, including zero.
+#[verifier::spinoff_prover]
+pub(super) proof fn placed_finish(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>, i: int, left: Seq<WalkStep>, j: u64, right: Seq<WalkStep>)
+    -> (out: (Plain, Plain, Plain))
+    requires walk_code(fs,bytes,w), placed_code(fs,bytes), walk_frame(p,s), p.l[6] == 2*i,
+        p.h[p.l[27] as int].len() == 0, p.h.len()+5*(left.len()+right.len())+5 <= u64::MAX,
+        placed_plan(p,s,i,left,j,right),
+    ensures ({
+        let (x,y,r) = out;
+        let m = p.h[p.l[10] as int].len() as int;
+        let at = i+left.len();
+        let a = walk_sum(s,i,p.l[18],m,left);
+        let b = placed_cost(s,at,a.height,j);
+        let c = walk_sum(s,at+1,b.height,m,right);
+        &&& p.run(fs,bytes,a.moves) == Turn::Go(x) && x.l[6] == 2*at
+        &&& p.run(fs,bytes,a.moves+b.moves) == Turn::Go(y)
+        &&& y.l[15] == p.l[5]+1+at && y.l[20] == j && y.l[6] == 2*(at+1)
+        &&& y.h[y.l[23] as int] == placed_key(s,at)
+        &&& p.run(fs,bytes,a.moves+b.moves+c.moves) == Turn::Go(r)
+        &&& cross_input(r,s,at+1+right.len()) && cross_ok(r) && walk_saved(p,r)
+        &&& r.h[41] == ((p.h[41]+a.text)+b.text)+c.text
+        &&& r.paid == p.paid+a.paid+b.paid+c.paid && r.used == p.used+a.used+b.used+c.used
+        &&& r.h.len() == p.h.len()+a.handles+b.handles+c.handles
+        &&& r.h[p.l[10] as int] == p.h[p.l[10] as int]
+        &&& r.h[p.l[12] as int] == p.h[p.l[12] as int] && r.h[p.l[13] as int] == p.h[p.l[13] as int]
+    }),
+{
+    hide(Plain::run);
+    hide(Plain::leads);
+    hide(placed_code);
+    hide(walk_code);
+    hide(walk_plan);
+    hide(walk_sum);
+    hide(placed_cost);
+    hide(placed_key);
+    hide(placed_target);
+    hide(branch_error);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(entries);
+    hide(cells);
+    hide(body_words);
+    hide(named_at);
+    let m = p.h[p.l[10] as int].len() as int;
+    let at = i+left.len();
+    let a = walk_sum(s,i,p.l[18],m,left);
+    let b = placed_cost(s,at,a.height,j);
+    let c = walk_sum(s,at+1,b.height,m,right);
+    let x = walk_segment(fs,bytes,w,p,s,i,left);
+    placed_transfer(p,x,s,at,j);
+    let y = placed_item(fs,bytes,x,s,at,j);
+    p.chain(fs,bytes,a.moves,x,b.moves);
+    assert(y.h[y.l[10] as int] == p.h[p.l[10] as int]);
+    assert(y.h[y.l[27] as int] == p.h[p.l[27] as int]);
+    walk_suffix(p,x,s,at+1,b.height,right);
+    walk_suffix(x,y,s,at+1,b.height,right);
+    let r = walk_finish(fs,bytes,w,y,s,at+1,right);
+    p.chain(fs,bytes,a.moves+b.moves,y,c.moves);
+    assert forall |k:int| 0 <= k < p.h.len() && k != 41 implies #[trigger] r.h[k] == p.h[k] by {
+        assert(x.h[k] == p.h[k] && y.h[k] == x.h[k] && r.h[k] == y.h[k]);
+    }
+    (x,y,r)
+}
+}
+
+verus! {
+/// The slots for parameters precede the slots for locals. The separator
+/// takes a token position without taking a slot.
+pub(super) open spec fn swap_slot(k: int) -> Seq<u8> {
+    if k == 0 {
+        seq![b'w',b'o',b'r',b'd']
+    } else if k == 1 {
+        seq![b's',b'h',b'i',b'f',b't']
+    } else if k == 2 {
+        seq![b'm',b'a',b's',b'k']
+    } else {
+        seq![b'd',b'e',b'l',b't',b'a']
+    }
+}
+
+spec fn swap_names(p: Plain) -> bool {
+    let v = p.h[p.l[10] as int];
+    &&& v.len() == 4
+    &&& forall |k:int| 0 <= k < 4 ==> p.h[#[trigger] v[k] as int] == cells(swap_slot(k))
+}
+
+pub(super) open spec fn swap_source(s: Seq<u8>) -> bool {
+    &&& s.len() <= u64::MAX && 49 < native_spans(s,0).len()
+    &&& entry_word(s,26) == seq![b'f',b'n']
+    &&& entry_word(s,27) == seq![b'm',b'_',b's',b'w',b'a',b'p']
+    &&& entry_word(s,28) == swap_slot(0) && entry_word(s,29) == swap_slot(1)
+    &&& entry_word(s,30) == swap_slot(2) && entry_word(s,31) == seq![b'|']
+    &&& entry_word(s,32) == swap_slot(3) && entry_word(s,33) == seq![b':']
+    &&& entry_word(s,34) == swap_slot(0) && entry_word(s,35) == swap_slot(0)
+    &&& entry_word(s,36) == swap_slot(1) && entry_word(s,37) == seq![b's',b'h',b'r']
+    &&& entry_word(s,38) == seq![b'x',b'o',b'r'] && entry_word(s,39) == swap_slot(2)
+    &&& entry_word(s,40) == seq![b'm',b'e',b'e',b't']
+    &&& entry_word(s,41) == seq![b'>',b'd',b'e',b'l',b't',b'a']
+    &&& entry_word(s,42) == swap_slot(0) && entry_word(s,43) == swap_slot(3)
+    &&& entry_word(s,44) == entry_word(s,38) && entry_word(s,45) == swap_slot(3)
+    &&& entry_word(s,46) == swap_slot(1) && entry_word(s,47) == seq![b's',b'h',b'l']
+    &&& entry_word(s,48) == entry_word(s,38) && entry_word(s,49) == seq![b';']
+}
+
+pub(super) open spec fn swap_left() -> Seq<WalkStep> {
+    seq![WalkStep::Read(0),WalkStep::Read(0),WalkStep::Read(1),WalkStep::Binary(6),
+        WalkStep::Binary(9),WalkStep::Read(2),WalkStep::Binary(7)]
+}
+
+pub(super) open spec fn swap_right() -> Seq<WalkStep> {
+    seq![WalkStep::Read(0),WalkStep::Read(3),WalkStep::Binary(9),WalkStep::Read(3),
+        WalkStep::Read(1),WalkStep::Binary(5),WalkStep::Binary(9)]
+}
+
+#[verifier::spinoff_prover]
+proof fn swap_assign(p: Plain, s: Seq<u8>)
+    requires walk_frame(p,s), swap_source(s), p.h[p.l[10] as int] == entry_names(p.l[5],26,4,3),
+    ensures swap_names(p), placed_target(p,s,41,3), placed_key(s,41) == cells(swap_slot(3)),
+{
+    hide(cells);
+    hide(entries);
+    hide(named_at);
+    hide(native_spans);
+    let t = p.l[5] as int;
+    let v = p.h[p.l[10] as int];
+    assert forall |k:int| 0 <= k < 4 implies p.h[#[trigger] v[k] as int] == cells(swap_slot(k)) by {
+        let i = 28+k+if k < 3 {0int} else {1int};
+        assert(k == 0 || k == 1 || k == 2 || k == 3);
+        assert(v[k] == t+1+i);
+        assert(lex_pair(p.h,t,s,2*i,t+1+i,native_spans(s,0)[i]));
+        assert(entry_word(s,i) == swap_slot(k));
+    }
+    let span = native_spans(s,0)[41];
+    assert(lex_pair(p.h,t,s,82,t+42,span));
+    assert(s[span.0] == b'>');
+    assert(ext_equal(s.subrange(span.0+1,span.1),swap_slot(3))) by {
+        assert(ext_equal(s.subrange(span.0+1,span.1),entry_word(s,41).drop_first()));
+    }
+    assert forall |k:int| 0 <= k < 3 implies p.h[#[trigger] v[k] as int] != placed_key(s,41) by {
+        assert(swap_slot(k)[0] != swap_slot(3)[0]);
+        super::number_progress::cells_same(swap_slot(k),swap_slot(3));
+    }
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn swap_identifier(j: u64)
+    requires j < 4,
+    ensures cross_identifier(cells(swap_slot(j as int))),
+{
+    let w = swap_slot(j as int);
+    assert(j == 0 || j == 1 || j == 2 || j == 3);
+    assert forall |k:int| 0 <= k < w.len() implies 97 <= (#[trigger] w[k]) <= 122 by {
+        assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4);
+    }
+    assert forall |k:int| 0 <= k < 15 implies cells(w) != cells(#[trigger] rule_name(k)) by {
+        if k < 12 { rule_width(k); }
+        let t = rule_name(k);
+        assert(w.len() != t.len() || w[0] != t[0] || w[1] != t[1]);
+        super::number_progress::cells_same(w,t);
+    }
+    assert forall |k:int| 0 <= k < syntax_words().len()
+        implies cells(w) != cells(#[trigger] syntax_words()[k]) by {
+        let t = syntax_words()[k];
+        assert(w.len() != t.len() || w[0] != t[0]);
+        super::number_progress::cells_same(w,t);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn swap_move(p: Plain, s: Seq<u8>, i: int, d: u64, op: WalkStep)
+    requires swap_names(p), 0 <= i < native_spans(s,0).len(), d <= 3,
+        match op {
+            WalkStep::Read(j) => j < 4 && entry_word(s,i) == swap_slot(j as int),
+            WalkStep::Binary(k) => d >= 2 && (
+                (k == 5 && entry_word(s,i) == seq![b's',b'h',b'l'])
+                || (k == 6 && entry_word(s,i) == seq![b's',b'h',b'r'])
+                || (k == 7 && entry_word(s,i) == seq![b'm',b'e',b'e',b't'])
+                || (k == 9 && entry_word(s,i) == seq![b'x',b'o',b'r'])),
+            _ => false,
+        },
+    ensures walk_valid(p,s,i,d,op),
+{
+    hide(entry_word);
+    hide(cross_identifier);
+    let v = p.h[p.l[10] as int];
+    let w = entry_word(s,i);
+    let lim = match op {
+        WalkStep::Read(j) => j as int,
+        _ => v.len() as int,
+    };
+    assert forall |u:int| 0 <= u < lim implies p.h[#[trigger] v[u] as int] != cells(w) by {
+        assert(u == 0 || u == 1 || u == 2 || u == 3);
+        assert(swap_slot(u).len() != w.len() || swap_slot(u)[0] != w[0] || swap_slot(u)[1] != w[1]);
+        super::number_progress::cells_same(swap_slot(u),w);
+    }
+    match op {
+        WalkStep::Read(j) => {
+            swap_identifier(j);
+            assert(p.h[v[j as int] as int] == cells(w));
+        },
+        WalkStep::Binary(k) => {
+            rule_width(k as int);
+            assert forall |u:int| 0 <= u < k implies #[trigger] rule_name(u) != w by {
+                rule_width(u);
+                if k == 7 { assert(rule_name(u)[0] != b'm' || rule_name(u)[1] != b'e'); }
+            }
+            assert forall |u:int| 0 <= u < syntax_words().len()
+                implies #[trigger] syntax_words()[u] != w by {
+                assert(syntax_words()[u].len() != w.len() || syntax_words()[u][0] != w[0]);
+            }
+        },
+        _ => {},
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn swap_fees(s: Seq<u8>)
+    ensures ({
+        let a = walk_sum(s,34,0,4,swap_left());
+        let b = placed_cost(s,41,1,3);
+        let c = walk_sum(s,42,0,4,swap_right());
+        &&& a.height == 1 && a.moves == 3142 && a.paid == 5164 && a.handles == 27
+        &&& b.height == 0 && b.moves == 351 && b.paid == 576 && b.handles == 3
+        &&& c.height == 1 && c.moves == 3227 && c.paid == 5314 && c.handles == 27
+    }),
+{
+    hide(cells);
+    hide(binary_text);
+    hide(read_text);
+    hide(read_cells);
+    hide(read_diag);
+    hide(binary_cells);
+    hide(entry_word);
+    hide(native_spans);
+    hide(placed_key);
+    hide(assign_text);
+    reveal_with_fuel(walk_sum,8);
+}
+
+#[verifier::spinoff_prover]
+proof fn swap_plan(p: Plain, s: Seq<u8>)
+    requires walk_frame(p,s), swap_source(s), p.h[p.l[10] as int] == entry_names(p.l[5],26,4,3),
+        p.l[18] == 0,
+    ensures placed_plan(p,s,34,swap_left(),3,swap_right()),
+{
+    hide(walk_frame);
+    hide(swap_names);
+    hide(entry_word);
+    hide(walk_valid);
+    hide(walk_sum);
+    hide(placed_cost);
+    hide(placed_target);
+    swap_assign(p,s);
+    swap_fees(s);
+    swap_move(p,s,34,0,WalkStep::Read(0));
+    swap_move(p,s,35,1,WalkStep::Read(0));
+    swap_move(p,s,36,2,WalkStep::Read(1));
+    swap_move(p,s,37,3,WalkStep::Binary(6));
+    swap_move(p,s,38,2,WalkStep::Binary(9));
+    swap_move(p,s,39,1,WalkStep::Read(2));
+    swap_move(p,s,40,2,WalkStep::Binary(7));
+    swap_move(p,s,42,0,WalkStep::Read(0));
+    swap_move(p,s,43,1,WalkStep::Read(3));
+    swap_move(p,s,44,2,WalkStep::Binary(9));
+    swap_move(p,s,45,1,WalkStep::Read(3));
+    swap_move(p,s,46,2,WalkStep::Read(1));
+    swap_move(p,s,47,3,WalkStep::Binary(5));
+    swap_move(p,s,48,2,WalkStep::Binary(9));
+    reveal_with_fuel(walk_plan,8);
+}
+}
+
+verus! {
+/// Start at the body of the third declaration. Four slots participate
+/// in lookup, but only three are parameters when the name is registered.
+#[verifier::spinoff_prover]
+pub(super) proof fn swap_body(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>) -> (out: (Plain, Plain, Plain))
+    requires walk_code(fs,bytes,w), placed_code(fs,bytes), walk_frame(p,s), swap_source(s),
+        p.l[6] == 68, p.l[18] == 0, p.l[8] == p.l[5]+28, p.l[9] == 3,
+        p.h[p.l[10] as int] == entry_names(p.l[5],26,4,3),
+        p.h[p.l[27] as int].len() == 0, p.h.len()+75 <= u64::MAX,
+    ensures ({
+        let (x,y,r) = out;
+        let a = walk_sum(s,34,0,4,swap_left());
+        let b = placed_cost(s,41,1,3);
+        let c = walk_sum(s,42,0,4,swap_right());
+        &&& p.run(fs,bytes,3142) == Turn::Go(x) && x.l[6] == 82
+        &&& p.run(fs,bytes,3493) == Turn::Go(y) && y.l[6] == 84
+        &&& y.l[15] == p.l[5]+42 && y.l[20] == 3
+        &&& y.h[y.l[23] as int] == cells(swap_slot(3))
+        &&& p.run(fs,bytes,6720) == Turn::Go(r) && walk_saved(p,r)
+        &&& r.l[8] == p.l[5]+28 && r.l[9] == 3 && cross_input(r,s,49) && cross_ok(r)
+        &&& r.h[41] == ((p.h[41]+a.text)+assign_text(3,0))+c.text
+        &&& r.paid == p.paid+11054 && r.h.len() == p.h.len()+57
+        &&& r.used == p.used+a.used+b.used+c.used
+    }),
+{
+    hide(walk_code);
+    hide(placed_code);
+    hide(walk_frame);
+    hide(walk_sum);
+    hide(placed_plan);
+    hide(placed_key);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(swap_source);
+    hide(Plain::run);
+    hide(cells);
+    hide(read_diag);
+    hide(assign_text);
+    swap_plan(p,s);
+    swap_assign(p,s);
+    swap_fees(s);
+    placed_finish(fs,bytes,w,p,s,34,swap_left(),3,swap_right())
 }
 }
