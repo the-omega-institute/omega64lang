@@ -728,3 +728,34 @@ fn mode_round(fs: &[Function], bytes: &[u8], heap: &mut ModeHeap, stack: &mut Ve
     }
 }
 }
+
+verus! {
+/// The transfer starts where the launch of issue 282 ends. The two mode
+/// reads and their tests touch no buffer, so the heap from load_inputs is
+/// still the heap of this state. Nothing is asked beyond the premises of
+/// business_branch: the balance in loaded already bounds the live cells.
+pub(super) proof fn mode_launched(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, table: Seq<u8>,
+    root: ReplayStart, mode: u64, r: ReplayHeap, h: ModeHeap, v: Seq<Machine>, out: Seq<Answer>,
+    main: usize, names: usize, render: usize) -> (q: Plain)
+    requires root.initial(fs, s, 500_000_000), main_render_code(fs, bytes, main, names, render),
+        mode <= 1, loaded(mode, s, table, &r, &h), mode_block(fs, bytes, mode, v, out, 0),
+        v[0] == prepared(root, r),
+        out.len() >= 4 && out[3] == Answer::Moved ==> mode_block(fs, bytes, mode, v, out, 4),
+    ensures v.len() > 8, mode_poised(fs, 500_000_000, ModeMachine::of(v[8], h), q),
+        q.id == main, q.pc == 18, q.paid == 19, q.depth == 1, q.rest is Bottom, q.x == Words::Empty,
+        q.h.len() == 6, q.h[1] == cells(s), q.h[2] == cells(startup_table(mode, table)),
+        q.live() == s.len() + startup_table(mode, table).len(), q.live() <= quota(),
+{
+    let q = business_branch(fs, bytes, s, table, root, mode, r, h, v, out, main, names, render);
+    let m = v[8];
+    assert(q.h[0].len() == 0) by { assert(q.h[0] == r.words()[0]@); }
+    assert(q.h[1] == r.words()[1]@ && q.h[2] == r.words()[2]@);
+    assert(q.h[3] == r.words()[3]@ && q.h[4] == r.words()[4]@ && q.h[5] == r.words()[5]@);
+    reveal_with_fuel(live, 7);
+    assert forall |i: int| 0 <= i < h.size() implies (#[trigger] h.words()[i])@ == m.b.heap.words()[i]@ by {
+        assert(h.words()[i]@ == r.words()[i]@ && q.h[i] == r.words()[i]@);
+    }
+    mode_enter(fs, 500_000_000, m, q, h);
+    q
+}
+}
