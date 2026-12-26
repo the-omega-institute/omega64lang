@@ -120,29 +120,18 @@ fn binding_error(error: omega64lang_core::procedure_render::BindingFault, user: 
     }
 }
 
-// The stopped model returns a fault up the call chain. In generated code
-// the first failing primitive writes its diagnostic and exits instead.
-// The proof ends at the return of the <12 arm, before the next operation.
-// verus-boundary a52401ac15c0aa6ee7af6912477349a7695b9c58786bab1837f8f2c08dff846a 按已核验数值片段的行格式剥离合同和证明，将模型首次停止和逐层返回投影为固定的诊断与退出文字。
-fn numeric_methods() -> Result<[String; 3], String> {
+// A stopped model returns a fault. Generated code prints the diagnostic
+// at the first fault and exits. Only erase complete, single annotations.
+// verus-boundary b108f80195e60b66e2b0517e1bc40da41aba369af53d52bc377378b7aa0afa20 用单条注解判据投影固定源码，故障返回替换为对应诊断和退出文字，主机负责映射。
+fn project_methods(
+    body: &str, diagnostics: &[(&str, &str)], counts: (usize, usize, usize),
+) -> Result<String, String> {
     use omega64lang_core::audit_rules::single_annotation;
     use std::fmt::Write;
-    let model = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
-    let invalid = "invalid numeric dispatch proof projection";
-    let (_, body) = model.split_once("\nimpl H {\n").ok_or(invalid)?;
-    let body = body.strip_suffix("{proof!{assert(false);}0u64}\n}\n}\n").ok_or(invalid)?;
-    let mut methods = [String::new(), String::new(), String::new()];
-    let mut part = 0;
-    let mut contracts = 0;
-    let mut proof = false;
-    let mut stops = 0;
-    let mut returns = 0;
-    let mut diagnostics = [
-        ("{self.fault=1;return 0;}", "step limit"),
-        ("{self.fault=2;return 0;}", "stack limit"),
-        ("{self.fault=3;return 0;}", "stack underflow"),
-        ("{self.fault=4;return 0;}", "division by zero"),
-    ].into_iter();
+    let invalid = "invalid runtime proof projection";
+    let mut out = String::with_capacity(body.len());
+    let (mut contracts, mut proofs, mut returns) = (0, 0, 0);
+    let mut stops = diagnostics.iter();
     for line in body.lines() {
         if let Some(attr) = line.strip_prefix('#') {
             if !attr.starts_with("[cfg_attr(verus_keep_ghost, verus_spec(")
@@ -151,17 +140,15 @@ fn numeric_methods() -> Result<[String; 3], String> {
             }
             contracts += 1;
         } else if let Some(block) = line.strip_prefix("proof! ") {
-            if proof || !single_annotation(block.as_bytes(), b'{', b'}') {
+            if !single_annotation(block.as_bytes(), b'{', b'}') {
                 return Err(invalid.into());
             }
-            proof = true;
+            proofs += 1;
         } else if line == "if self.fault!=0 {return 0;}" {
             returns += 1;
         } else if line.starts_with("{self.fault=") {
-            let (stop, message) = diagnostics.next().ok_or(invalid)?;
+            let &(stop, message) = stops.next().ok_or(invalid)?;
             if line != stop { return Err(invalid.into()); }
-            stops += 1;
-            let out = &mut methods[part];
             out.push_str("eprintln!(\"{}\",String::from_utf8_lossy(&[");
             for b in message.bytes() {
                 write!(out, "{b},").map_err(|_| invalid)?;
@@ -171,26 +158,48 @@ fn numeric_methods() -> Result<[String; 3], String> {
             if line.contains("self.fault") || line.contains("#[") || line.contains("proof!") {
                 return Err(invalid.into());
             }
-            if line.starts_with("fn binary(") { part = 1; }
-            if line.starts_with("fn op(") { part = 2; }
-            methods[part].push_str(line);
-            methods[part].push('\n');
+            out.push_str(line);
+            out.push('\n');
         }
     }
-    if !proof || contracts != 5 || stops != 4 || returns != 7 || methods.iter().any(String::is_empty) {
+    if (contracts, proofs, returns) != counts || stops.next().is_some() || out.is_empty() {
         return Err(invalid.into());
     }
-    Ok(methods)
+    Ok(out)
+}
+
+// verus-boundary 7ae055a15daacafb589a7e91f25260bd4e99c88057ce0398afafa36915597b61 选取独立证明的方法体，按生成器固定格式分成连续区间。
+fn runtime_methods() -> Result<[String; 4], String> {
+    let invalid = "missing runtime proof boundary";
+    let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
+    let (_, body) = numeric.split_once("\nimpl H {\n").ok_or(invalid)?;
+    // End exactly at the unconditional return of the <12 arm.
+    let body = body.strip_suffix("{proof!{assert(false);}0u64}\n}\n}\n").ok_or(invalid)?;
+    let mut stack = project_methods(body, &[
+        ("{self.fault=1;return 0;}", "step limit"),
+        ("{self.fault=2;return 0;}", "stack limit"),
+        ("{self.fault=3;return 0;}", "stack underflow"),
+        ("{self.fault=4;return 0;}", "division by zero"),
+    ], (5, 1, 7))?;
+    let mut binary = stack.split_off(stack.find("\nfn binary(").ok_or(invalid)? + 1);
+    let arm = binary.split_off(binary.find("\nfn op(").ok_or(invalid)? + 1);
+
+    let buffers = include_str!("../crates/omega64lang-core/src/procedure_render/buffers.rs");
+    let (_, body) = buffers.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
+    let body = body.strip_suffix("}\n").ok_or(invalid)?;
+    let cells = project_methods(body, &[("{self.fault=5;return 0;}", "invalid byte")], (9, 7, 0))?;
+    Ok([stack, cells, binary, arm])
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 4de2e90774cb71c03db1f9ed73b58701bdf536d6a143e4b8018c1b0d9bf7246e 主机按生成器独立行定位数值分派、栈和计量方法，按文件顺序交给首差判据。
-fn check_binary(prefix: &[u8]) -> Result<(), String> {
-    let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous numeric method boundaries");
-    let labels: [&[u8]; 7] = [
-        b"impl H{\n", b"fn tick(", b"fn p(", b"fn take(", b"fn charge(", b"fn binary(", b"fn op(",
+// verus-boundary b9d24fd0954fb65a2192274567b56e6220369e8e72dbe238d874ed7b57c517bd 按生成器的行格式定位数值、栈、计步与缓冲区方法，依序交给已核验的首差判据。
+fn check_runtime(prefix: &[u8]) -> Result<(), String> {
+    let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
+    let labels: [&[u8]; 9] = [
+        b"impl H{\n", b"fn tick(", b"fn p(", b"fn take(", b"fn charge(",
+        b"fn stream_slot(", b"fn append(", b"fn binary(", b"fn op(",
     ];
-    let mut positions = [(0, 0); 7];
+    let mut positions = [(0, 0); 9];
     let mut next = 0;
     let mut offset = 0;
     for (row, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -202,21 +211,22 @@ fn check_binary(prefix: &[u8]) -> Result<(), String> {
         offset += line.len();
     }
     if next != labels.len() { return Err(invalid(offset)); }
-    let [stack, binary, arm] = numeric_methods()?;
-    let [owner, tick, _, _, charge, start, op] = positions;
+    let [stack, cells, binary, arm] = runtime_methods()?;
+    let [owner, tick, _, _, charge, stream, append, start, op] = positions;
     if tick.1 != owner.1 + labels[0].len() { return Err(invalid(tick.1)); }
     compare_at("program.rs H::tick/p/take", stack.as_bytes(), &prefix[tick.1..charge.1], tick.0, tick.1)?;
+    compare_at("program.rs H::buffers", cells.as_bytes(), &prefix[stream.1..append.1], stream.0, stream.1)?;
     compare_at("program.rs H::binary", binary.as_bytes(), &prefix[start.1..op.1], start.0, start.1)?;
     let dispatch = &prefix[op.1..];
     compare_at("program.rs H::op", arm.as_bytes(), &dispatch[..arm.len().min(dispatch.len())], op.0, op.1)
 }
 
-// verus-boundary 919a125f1181eac8bbc29f1f6640e7d174a6a453d247a8f542ddb27ae5cdb46f 传递同一函数图、源、完整文件和用户区起点，重放成功后对同一前缀独立核对数值方法。
+// verus-boundary ed902d1c393a66d67bff4505188289ee85402972a87f2b3f23425b0214617829 对同一输入和源图检查节点、用户区及整件重放，随后核对同一前缀中的独立运行时片段。
 fn audit(input: &[u8], rust: &[u8], nodes: &[u8]) -> Result<replay::Run, String> {
     let program = source::parse(input)?;
     let start = user_offset(rust)?;
     let run = replay::audit(&program, input, rust, start, nodes)?;
-    check_binary(&rust[..start])?;
+    check_runtime(&rust[..start])?;
     Ok(run)
 }
 
