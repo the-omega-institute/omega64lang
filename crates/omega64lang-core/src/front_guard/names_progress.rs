@@ -8515,7 +8515,7 @@ proof fn branch_line(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: u64) -> (q:
 }
 
 proof fn branch_failure(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
-    requires p.id == 27, p.pc <= 359, p.x == Words::Empty, p.l.len() == 30,
+    requires p.id == 27, p.pc < usize::MAX, p.x == Words::Empty, p.l.len() == 30,
         27 < fs.len(), branch_stop(fs[27].code@,p.pc as int),
     ensures p.run(fs,bytes,2) == Turn::Fail(p.l[16],q),
         p.run(fs,bytes,1) == Turn::Go(before_control_fail(q)),
@@ -8970,5 +8970,461 @@ pub(super) proof fn branch_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos
         }
         (j,q)
     }
+}
+}
+
+verus! {
+pub(super) open spec fn assign_key_code(fs: Seq<Function>) -> bool {
+    let c = fs[27].code@;
+    &&& first_key_code(fs)
+    &&& c[391].kind == Kind::Local(Local::Get(15)) && c[392].kind == Kind::Local(Local::Push(1))
+    &&& c[393].kind == Kind::Local(Local::Get(15)) && c[394].kind == Kind::Op(13)
+    &&& c[395].kind == Kind::Local(Local::Push(1)) && c[396].kind == Kind::Op(1)
+    &&& c[397].kind == Kind::Op(19) && c[398].kind == Kind::Local(Local::Set(23))
+    &&& c[399].kind == Kind::End(None)
+    &&& decimal_miss_site(c) && branch_stop(c,457)
+}
+
+/// A table of actual name handles, not a claimed answer from find.
+pub(super) open spec fn slot_table(h: Seq<Seq<u64>>, a: u64) -> bool {
+    &&& held(h,a) && h[a as int].len() <= 64
+    &&& forall |i:int| 0 <= i < h[a as int].len() ==> held(h,#[trigger] h[a as int][i])
+}
+
+pub(super) open spec fn slot_result(h: Seq<Seq<u64>>, a: u64, text: Seq<u64>, j: int) -> bool {
+    let keys = h[a as int];
+    &&& 0 <= j <= keys.len()
+    &&& j < keys.len() ==> h[keys[j] as int] == text
+    &&& forall |i:int| 0 <= i < j ==> h[#[trigger] keys[i] as int] != text
+}
+
+/// Induct on the table, before constructing either machine trace.
+proof fn slot_index(h: Seq<Seq<u64>>, a: u64, text: Seq<u64>, end: int) -> (j: int)
+    requires slot_table(h,a), 0 <= end <= h[a as int].len(),
+    ensures 0 <= j <= end, j < end ==> h[h[a as int][j] as int] == text,
+        forall |i:int| 0 <= i < j ==> h[#[trigger] h[a as int][i] as int] != text,
+    decreases end,
+{
+    if end == 0 { return 0; }
+    let keys = h[a as int];
+    let r = slot_index(h,a,text,end-1);
+    if r < end-1 || h[keys[end-1] as int] == text {
+        r
+    } else {
+        assert forall |i:int| 0 <= i < end implies h[#[trigger] keys[i] as int] != text by {
+            if i != end-1 { assert(i < r); }
+        }
+        end
+    }
+}
+
+proof fn slot_answer(h: Seq<Seq<u64>>, a: u64, w: u64) -> (j: u64)
+    requires slot_table(h,a), held(h,w),
+    ensures slot_result(h,a,h[w as int],j as int),
+        j < h[a as int].len() ==> first_at(h,a,w,j),
+        j == h[a as int].len() ==> absent(h,a,w),
+{
+    let keys = h[a as int];
+    let j = slot_index(h,a,h[w as int],keys.len() as int);
+    assert forall |i:int| 0 <= i < keys.len() && i <= j implies
+        held(h,#[trigger] keys[i]) && (h[keys[i] as int] == h[w as int] <==> i == j) by {}
+    j as u64
+}
+
+/// A write slices off exactly one byte, also when the suffix is empty.
+#[verifier::spinoff_prover]
+proof fn assign_key(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires assign_key_code(fs), p.id == 27, p.pc == 381, p.l.len() == 30, p.x == Words::Empty,
+        held(p.h,p.l[15]), p.h.len() < u64::MAX,
+        0 < p.h[p.l[15] as int].len() <= u64::MAX, p.h[p.l[15] as int][0] == 62,
+    ensures p.run(fs,bytes,19) == Turn::Go(q), ({
+        let word = p.h[p.l[15] as int];
+        let text = word.subrange(1,word.len() as int);
+        q == (Plain { pc:400, h:p.h.push(text), l:p.l.update(21,1).update(23,p.h.len() as u64),
+            paid:p.paid+33, used:p.used+text.len(), ..p })
+    }),
+{
+    let w = p.l[15];
+    let word = p.h[w as int];
+    let text = word.subrange(1,word.len() as int);
+    let e = Words::Empty;
+    let a = Plain { pc:384, x:Words::Put(62,Box::new(e)), paid:p.paid+6, ..p };
+    assert(p.run(fs,bytes,3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,4); }
+    let b = Plain { pc:387, l:p.l.update(21,1), paid:a.paid+6, ..p };
+    assert(a.run(fs,bytes,3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,4); }
+    let c = Plain { pc:391, l:b.l.update(23,w), paid:b.paid+4, ..b };
+    assert(b.run(fs,bytes,4) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,5); }
+    let x = Words::Put((word.len()-1) as u64,Box::new(Words::Put(1,Box::new(Words::Put(w,Box::new(e))))));
+    let d = Plain { pc:397, x, paid:c.paid+11, ..c };
+    assert(c.run(fs,bytes,6) == Turn::Go(d)) by { reveal_with_fuel(Plain::run,7); }
+    let q = Plain { pc:400, h:p.h.push(text), l:c.l.update(23,p.h.len() as u64),
+        paid:d.paid+6, used:p.used+text.len(), ..p };
+    assert(d.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
+    assert(ext_equal(q.l,b.l.update(23,p.h.len() as u64)));
+    c.chain(fs,bytes,6,d,3);
+    b.chain(fs,bytes,4,c,9);
+    a.chain(fs,bytes,3,b,13);
+    p.chain(fs,bytes,3,a,16);
+    q
+}
+}
+
+verus! {
+/// Compare the returned index with the table length before reading the
+/// height. A miss on a write stops here, unlike the non-write fallback.
+proof fn assign_route(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, j: u64) -> (q: Plain)
+    requires assign_key_code(fs), p.id == 27, p.pc == 403, p.l.len() == 30, p.l[21] == 1,
+        p.x == Words::Put(j,Box::new(Words::Empty)),
+        held(p.h,p.l[10]), j <= p.h[p.l[10] as int].len() <= 64,
+    ensures ({
+        let a = Plain { x:Words::Empty, l:p.l.update(20,j), ..p };
+        if j == p.h[p.l[10] as int].len() {
+            branch_error(fs,bytes,p,10,p.l[16],q) && q == (Plain { pc:458, paid:p.paid+16, ..a })
+        } else {
+            p.run(fs,bytes,8) == Turn::Go(q) && q == (Plain { pc:411, paid:p.paid+13, ..a })
+        }
+    }),
+{
+    let empty = Words::Empty;
+    let miss = j == p.h[p.l[10] as int].len();
+    let l = p.l.update(20,j);
+    let x = Words::Put(p.l[10],Box::new(Words::Put(j,Box::new(empty))));
+    let a = Plain { pc:406, x, l, paid:p.paid+3, ..p };
+    assert(p.run(fs,bytes,3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,4); }
+    let b = Plain { pc:if miss { 455 } else { 409 }, l, x:empty, paid:a.paid+8, ..p };
+    assert(a.run(fs,bytes,3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,4); }
+    let c = Plain { pc:if miss { 457 } else { 411 }, paid:b.paid+2, ..b };
+    assert(b.run(fs,bytes,2) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,3); }
+    a.chain(fs,bytes,3,b,2);
+    p.chain(fs,bytes,3,a,5);
+    if !miss { return c; }
+    let q = branch_failure(fs,bytes,c);
+    branch_chain(fs,bytes,p,c,8,2,p.l[16],q);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn assign_find(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (z: (u64, Plain))
+    requires assign_key_code(fs), p.id == 27, p.pc == 400, p.depth == 4, p.x == Words::Empty,
+        p.l.len() == 30, p.l[21] == 1, held(p.h,p.l[23]), slot_table(p.h,p.l[10]),
+    ensures ({
+        let j = z.0;
+        let q = z.1;
+        let l = p.l.update(20,j);
+        &&& slot_result(p.h,p.l[10],p.h[p.l[23] as int],j as int)
+        &&& if j == p.h[p.l[10] as int].len() {
+            branch_error(fs,bytes,p,(22+17*j) as nat,p.l[16],q)
+                && q == (Plain { pc:458, l, paid:p.paid+32+30*j, ..p })
+        } else {
+            p.run(fs,bytes,(25+17*j) as nat) == Turn::Go(q)
+                && q == (Plain { pc:411, l, paid:p.paid+41+30*j, ..p })
+        }
+    }),
+{
+    hide(branch_error);
+    let list = p.l[10];
+    let key = p.l[23];
+    let j = slot_answer(p.h,list,key);
+    let e = Words::Empty;
+    let x = Words::Put(key,Box::new(Words::Put(list,Box::new(e))));
+    let a = Plain { pc:402, x, paid:p.paid+2, ..p };
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    if j == p.h[list as int].len() {
+        find_call(fs,bytes,a,list,key);
+        let b = gave(a,j,e,a.paid+14+30*j);
+        let q = assign_route(fs,bytes,b,j);
+        p.chain(fs,bytes,2,a,(10+17*j) as nat);
+        branch_chain(fs,bytes,p,b,(12+17*j) as nat,10,p.l[16],q);
+        (j,q)
+    } else {
+        read_key_hit(fs,bytes,a,list,key,j);
+        let b = gave(a,j,e,a.paid+26+30*j);
+        let q = assign_route(fs,bytes,b,j);
+        a.chain(fs,bytes,(15+17*j) as nat,b,8);
+        p.chain(fs,bytes,2,a,(23+17*j) as nat);
+        (j,q)
+    }
+}
+}
+
+verus! {
+pub(super) open spec fn assign_emit_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let c = fs[27].code@;
+    &&& first_emit_code(fs,bytes)
+    &&& c[411].kind == Kind::Local(Local::Get(18)) && c[412].kind == Kind::Call(0)
+    &&& c[413].kind == Kind::If(417) && branch_stop(c,414)
+    &&& c[417].kind == Kind::Local(Local::Get(18)) && c[418].kind == Kind::Local(Local::Push(1))
+    &&& c[419].kind == Kind::Op(1) && c[420].kind == Kind::Local(Local::Set(18))
+    &&& c[421].kind == Kind::Local(Local::Get(1)) && c[422].kind == Kind::Local(Local::Push(114))
+    &&& c[423].kind == Kind::Op(16) && c[424].kind == Kind::Local(Local::Get(1))
+    &&& c[425].kind == Kind::Local(Local::Get(20)) && c[426].kind == Kind::Op(21)
+    &&& c[427].kind == Kind::Local(Local::Get(1)) && c[428].kind == Kind::Local(Local::Push(61))
+    &&& c[429].kind == Kind::Op(16) && c[430].kind == Kind::Local(Local::Get(1))
+    &&& c[431].kind == Kind::Local(Local::Get(18)) && c[432].kind == Kind::Call(20)
+    &&& c[433].kind == Kind::Op(22) && c[434].kind == Kind::Else(450)
+}
+
+#[verifier::spinoff_prover]
+proof fn assign_height(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires assign_emit_code(fs,bytes), super::neg_code(fs,0), p.id == 27, p.pc == 411,
+        p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+    ensures (if p.l[18] == 0 {
+        branch_error(fs,bytes,p,9,p.l[16],q) && q == (Plain { pc:415, paid:p.paid+12, ..p })
+    } else {
+        p.run(fs,bytes,11) == Turn::Go(q)
+            && q == (Plain { pc:421, l:p.l.update(18,(p.l[18]-1) as u64), paid:p.paid+16, ..p })
+    }),
+{
+    let d = p.l[18];
+    let a = Plain { pc:412, x:Words::Put(d,Box::new(Words::Empty)), paid:p.paid+1, ..p };
+    assert(p.run(fs,bytes,1) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,2); }
+    let b = gave(a,if d == 0 { 1 } else { 0 },Words::Empty,a.paid+7);
+    assert(a.run(fs,bytes,5) == Turn::Go(b)) by {
+        reveal_with_fuel(top,2);
+        reveal_with_fuel(Plain::run,6);
+    }
+    let c = Plain { pc:if d == 0 { 414 } else { 417 }, paid:b.paid+1, ..p };
+    assert(b.run(fs,bytes,1) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,2); }
+    a.chain(fs,bytes,5,b,1);
+    p.chain(fs,bytes,1,a,6);
+    if d == 0 {
+        let q = branch_failure(fs,bytes,c);
+        branch_chain(fs,bytes,p,c,7,2,p.l[16],q);
+        return q;
+    }
+    let q = Plain { pc:421, l:p.l.update(18,(d-1) as u64), paid:c.paid+7, ..c };
+    assert(c.run(fs,bytes,4) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,5); }
+    p.chain(fs,bytes,7,c,4);
+    q
+}
+
+/// The index on the left is the lookup result. The temporary on the
+/// right is numbered by the already decremented stack height.
+pub(super) open spec fn assign_text(j: u64, t: u64) -> Seq<u64> {
+    seq![114u64]+cells(decimal(j))+seq![61u64,115]+cells(decimal(t))+seq![59u64,10]
+}
+
+#[verifier::spinoff_prover]
+proof fn assign_emit(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires assign_emit_code(fs,bytes), nt_helpers(fs), p.id == 27, p.pc == 421,
+        p.depth == 4, p.x == Words::Empty, p.l.len() == 30, p.l[1] == 41,
+        p.l[18] < 128, 41 < p.h.len() < u64::MAX,
+    ensures p.run(fs,bytes,47) == Turn::Go(q),
+        q == (Plain { pc:142,
+            h:p.h.push(seq![59u64]).update(41,p.h[41]+assign_text(p.l[20],p.l[18])),
+            used:p.used+6+decimal(p.l[20]).len()+decimal(p.l[18]).len(), paid:p.paid+61, ..p }),
+{
+    hide(nt_helpers);
+    let t = p.l[18];
+    let j = p.l[20];
+    let a = Plain { pc:424, h:p.h.update(41,p.h[41].push(114)),
+        used:p.used+1, paid:p.paid+5, ..p };
+    assert(p.run(fs,bytes,3) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,4); }
+    let b = Plain { pc:427, h:a.h.update(41,a.h[41]+cells(decimal(j))),
+        used:a.used+decimal(j).len(), paid:a.paid+5, ..a };
+    assert(a.run(fs,bytes,3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,4); }
+    let c = Plain { pc:430, h:b.h.update(41,b.h[41].push(61)),
+        used:b.used+1, paid:b.paid+5, ..b };
+    assert(b.run(fs,bytes,3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,4); }
+    let x = Words::Put(t,Box::new(Words::Put(41,Box::new(Words::Empty))));
+    let d = Plain { pc:432, x, paid:c.paid+2, ..c };
+    assert(c.run(fs,bytes,2) == Turn::Go(d)) by { reveal_with_fuel(Plain::run,3); }
+    let e = emit_read_s(fs,bytes,d,t);
+    let f = Plain { pc:450, x:Words::Empty, paid:e.paid+2, ..e };
+    assert(e.run(fs,bytes,2) == Turn::Go(f)) by { reveal_with_fuel(Plain::run,3); }
+    let g = emit_read_line(fs,bytes,f);
+    let q = emit_read_loop(fs,bytes,g);
+    assert(ext_equal(q.h,p.h.push(seq![59u64]).update(41,q.h[41])));
+    assert(ext_equal(q.h[41],p.h[41]+assign_text(j,t)));
+    f.chain(fs,bytes,17,g,8);
+    e.chain(fs,bytes,2,f,25);
+    d.chain(fs,bytes,9,e,27);
+    c.chain(fs,bytes,2,d,36);
+    b.chain(fs,bytes,3,c,38);
+    a.chain(fs,bytes,3,b,41);
+    p.chain(fs,bytes,3,a,44);
+    q
+}
+}
+
+verus! {
+/// At a lexer-produced assignment there is no matching syntax word.
+/// Membership of the variable suffix is deliberately left open.
+#[verifier::spinoff_prover]
+pub(super) proof fn assign_from_tables(p: Plain, s: Seq<u8>, i: int, pos: u64, w: u64)
+    requires body_tables(p,s), p.id == 27, p.pc == 142, p.depth == 4, p.x == Words::Empty,
+        p.h.len()+3 <= u64::MAX, p.l[6] == 2*i, 0 <= i < native_spans(s,0).len(),
+        w == p.l[5]+1+i, s.len() <= u64::MAX, ({
+            let span = native_spans(s,0)[i];
+            &&& 0 <= span.0 < span.1 <= s.len()
+            &&& pos == span.0 && s[span.0] == b'>'
+        }),
+    ensures read_pair(p,pos,w), p.h[w as int][0] == 62, p.h[w as int].len() <= u64::MAX,
+        slot_table(p.h,p.l[10]), ({
+            let span = native_spans(s,0)[i];
+            p.h[w as int].subrange(1,p.h[w as int].len() as int)
+                == cells(s.subrange(span.0+1,span.1))
+        }),
+{
+    body_at_cursor(p,s,i);
+    let span = native_spans(s,0)[i];
+    assert(lex_pair(p.h,p.l[5] as int,s,2*i,w as int,span));
+    let text = s.subrange(span.0,span.1);
+    assert(text[0] == b'>');
+    assert(p.h[w as int][0] == 62);
+    let y = p.h[p.l[14] as int];
+    assert forall |j:int| 0 <= j < y.len() implies held(p.h,#[trigger] y[j])
+        && p.h[y[j] as int] != p.h[w as int] by {
+        assert(held(p.h,y[j]));
+        assert(p.h[y[j] as int] == cells(syntax_words()[j]));
+        assert(syntax_words()[j].len() > 0 && syntax_words()[j][0] != b'>');
+        assert(p.h[y[j] as int][0] == syntax_words()[j][0]);
+    }
+    let vars = p.h[p.l[10] as int];
+    assert forall |j:int| 0 <= j < vars.len() implies held(p.h,#[trigger] vars[j]) by {
+        assert(p.l[5] < vars[j] < p.l[10]);
+    }
+    assert(ext_equal(p.h[w as int].subrange(1,p.h[w as int].len() as int),
+        cells(s.subrange(span.0+1,span.1))));
+}
+
+/// Two fresh allocations (diagnostic and key) cannot affect a lookup
+/// through slots that already referred to the old heap.
+proof fn assign_table(h: Seq<Seq<u64>>, a: u64, diag: Seq<u64>, key: Seq<u64>)
+    requires slot_table(h,a),
+    ensures ({
+        let g = h.push(diag).push(key);
+        &&& slot_table(g,a)
+        &&& forall |i:int| 0 <= i < h[a as int].len() ==>
+            g[#[trigger] h[a as int][i] as int] == h[h[a as int][i] as int]
+    }),
+{
+    let g = h.push(diag).push(key);
+    let vars = h[a as int];
+    assert(g[a as int] == vars);
+    assert forall |i:int| 0 <= i < vars.len() implies
+        held(g,#[trigger] vars[i]) && g[vars[i] as int] == h[vars[i] as int] by {
+        assert(held(h,vars[i]));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn assign_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u64, w: u64)
+    -> (z: (u64, Plain))
+    requires body_scan_code(fs), read_head_code(fs,bytes), assign_key_code(fs),
+        read_pair(p,pos,w), p.h[w as int][0] == 62, p.h[w as int].len() <= u64::MAX,
+        p.h.len()+2 <= u64::MAX, slot_table(p.h,p.l[10]),
+    ensures ({
+        let j = z.0;
+        let q = z.1;
+        let key = p.h[w as int].subrange(1,p.h[w as int].len() as int);
+        let l = p.l.update(7,pos).update(15,w).update(6,(p.l[6]+2) as u64)
+            .update(16,p.h.len() as u64).update(19,8).update(21,1)
+            .update(23,(p.h.len()+1) as u64).update(20,j);
+        let h = p.h.push(read_diag(pos)).push(key);
+        let used = p.used+read_diag(pos).len()+key.len();
+        &&& slot_result(p.h,p.l[10],key,j as int)
+        &&& if j == p.h[p.l[10] as int].len() {
+            branch_error(fs,bytes,p,(239+17*j) as nat,p.h.len() as u64,q)
+                && q == (Plain { pc:458, l, h, used, paid:p.paid+400+30*j, ..p })
+        } else {
+            p.run(fs,bytes,(242+17*j) as nat) == Turn::Go(q)
+                && q == (Plain { pc:411, l, h, used, paid:p.paid+409+30*j, ..p })
+        }
+    }),
+{
+    hide(Plain::run);
+    hide(branch_error);
+    hide(body_scan_code);
+    let word = p.h[w as int];
+    let key = word.subrange(1,word.len() as int);
+    let a = body_dispatch(fs,bytes,p,pos,w);
+    let b = assign_key(fs,bytes,a);
+    let list = p.l[10];
+    assign_table(p.h,list,read_diag(pos),key);
+    let (j,q) = assign_find(fs,bytes,b);
+    let vars = p.h[list as int];
+    assert(b.h[list as int] == vars);
+    assert(slot_result(b.h,list,key,j as int));
+    assert forall |i:int| 0 <= i < j implies p.h[#[trigger] vars[i] as int] != key by {
+        assert(b.h[vars[i] as int] == p.h[vars[i] as int]);
+    }
+    if j == vars.len() {
+        p.chain(fs,bytes,198,a,19);
+        branch_chain(fs,bytes,p,b,217,(22+17*j) as nat,p.h.len() as u64,q);
+    } else {
+        assert(b.h[vars[j as int] as int] == p.h[vars[j as int] as int]);
+        a.chain(fs,bytes,19,b,(25+17*j) as nat);
+        p.chain(fs,bytes,198,a,(44+17*j) as nat);
+    }
+    (j,q)
+}
+}
+
+verus! {
+/// The diagnostic and the sliced key exist even on a failed write.
+/// Neither a lookup miss nor a pop from an empty stack emits any Rust.
+#[verifier::spinoff_prover]
+pub(super) proof fn assign_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u64, w: u64)
+    -> (z: (u64, Plain))
+    requires body_scan_code(fs), read_head_code(fs,bytes), assign_key_code(fs),
+        assign_emit_code(fs,bytes), nt_helpers(fs),
+        read_pair(p,pos,w), p.h[w as int][0] == 62, p.h[w as int].len() <= u64::MAX,
+        p.h.len()+3 <= u64::MAX, slot_table(p.h,p.l[10]),
+        p.l[1] == 41, 41 < p.h.len(), p.l[18] <= 128,
+    ensures ({
+        let j = z.0;
+        let q = z.1;
+        let d = p.h.len() as u64;
+        let key = p.h[w as int].subrange(1,p.h[w as int].len() as int);
+        let l = p.l.update(7,pos).update(15,w).update(6,(p.l[6]+2) as u64)
+            .update(16,d).update(19,8).update(21,1).update(23,(d+1) as u64).update(20,j);
+        let h = p.h.push(read_diag(pos)).push(key);
+        let used = p.used+read_diag(pos).len()+key.len();
+        &&& slot_result(p.h,p.l[10],key,j as int)
+        &&& if j == p.h[p.l[10] as int].len() {
+            &&& 239+17*j <= 1327 && branch_error(fs,bytes,p,(239+17*j) as nat,d,q)
+            &&& q == (Plain { pc:458, l, h, used, paid:p.paid+400+30*j, ..p })
+        } else if p.l[18] == 0 {
+            &&& 251+17*j <= 1322 && branch_error(fs,bytes,p,(251+17*j) as nat,d,q)
+            &&& q == (Plain { pc:415, l, h, used, paid:p.paid+421+30*j, ..p })
+        } else {
+            let t = (p.l[18]-1) as u64;
+            &&& 300+17*j <= 1371 && p.run(fs,bytes,(300+17*j) as nat) == Turn::Go(q)
+            &&& q == (Plain { l:l.update(18,t),
+                h:h.push(seq![59u64]).update(41,p.h[41]+assign_text(j,t)),
+                used:used+6+decimal(j).len()+decimal(t).len(), paid:p.paid+486+30*j, ..p })
+        }
+        &&& body_preserved(p,q)
+        &&& q.l[6] == p.l[6]+2 && q.l[16] == d && q.h[d as int] == read_diag(pos)
+        &&& q.h[q.l[23] as int] == key && q.l[20] == j
+        &&& q.h.len() <= p.h.len()+3 && q.used <= p.used+53+p.h[w as int].len()
+        &&& q.paid <= p.paid+2376
+        &&& forall |i:int| 0 <= i < p.h.len() && i != 41 ==> #[trigger] q.h[i] == p.h[i]
+    }),
+{
+    hide(Plain::run);
+    hide(branch_error);
+    hide(body_scan_code);
+    hide(assign_key_code);
+    hide(assign_emit_code);
+    hide(nt_helpers);
+    hide(assign_text);
+    let (j,a) = assign_enter(fs,bytes,p,pos,w);
+    crate::business_bounds::decimal_word(pos);
+    assert(read_diag(pos).len() <= 43);
+    if j == p.h[p.l[10] as int].len() { return (j,a); }
+    let b = assign_height(fs,bytes,a);
+    let steps = (242+17*j) as nat;
+    if p.l[18] == 0 {
+        branch_chain(fs,bytes,p,a,steps,9,p.h.len() as u64,b);
+        return (j,b);
+    }
+    let q = assign_emit(fs,bytes,b);
+    a.chain(fs,bytes,11,b,47);
+    p.chain(fs,bytes,steps,a,58);
+    read_space(pos,b.l[18],j);
+    assert forall |i:int| 0 <= i < p.h.len() && i != 41 implies #[trigger] q.h[i] == p.h[i] by {}
+    (j,q)
 }
 }
