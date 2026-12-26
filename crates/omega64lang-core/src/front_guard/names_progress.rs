@@ -5511,55 +5511,44 @@ pub(super) proof fn ordinary_first_read(fs: Seq<Function>, bytes: Seq<u8>, s: Se
 }
 
 verus! {
-/// The syntax table is the real eight-word table, including the semicolon.
-/// The entry for end occurs at 3 and none of its predecessors match.
-proof fn end_index(h: Seq<Seq<u64>>, y: u64, w: u64)
-    requires named_at(h,y,syntax_words()), held(h,w), h[w as int] == seq![101u64,110,100],
-    ensures first_at(h,y,w,3),
+/// Each pair of syntax entries differs in one of the first two bytes.
+/// The condition is on the bytes behind the actual input token.
+pub(super) open spec fn control_key(k: u64, word: Seq<u64>) -> bool {
+    k < 7 && word == cells(syntax_words()[k as int])
+}
+
+#[verifier::spinoff_prover]
+proof fn syntax_index(h: Seq<Seq<u64>>, y: u64, w: u64, k: u64)
+    requires named_at(h,y,syntax_words()), held(h,w), control_key(k,h[w as int]),
+    ensures first_at(h,y,w,k),
 {
     let a = h[y as int];
-    assert forall |i: int| 0 <= i <= 3 implies held(h,#[trigger] a[i])
-        && (h[a[i] as int] == h[w as int] <==> i == 3) by {
+    assert forall |i:int| 0 <= i <= k implies held(h,#[trigger] a[i])
+        && (h[a[i] as int] == h[w as int] <==> i == k) by {
         assert(held(h,a[i]));
-        assert(h[a[i] as int] == cells(syntax_words()[i]));
-        if i == 3 {
-            assert(ext_equal(cells(syntax_words()[3]),seq![101u64,110,100]));
-        } else if i == 2 {
-            assert(h[a[i] as int][1] == 108);
-        } else {
-            assert(h[a[i] as int][0] != 101);
+        let u = syntax_words()[i];
+        let v = syntax_words()[k as int];
+        assert(h[a[i] as int] == cells(u));
+        if i != k {
+            assert(u.len() > 0 && v.len() > 0);
+            if u[0] == v[0] {
+                assert(i == 2 && k == 3);
+                assert(cells(u)[1] != cells(v)[1]);
+            } else {
+                assert(cells(u)[0] != cells(v)[0]);
+            }
         }
     }
 }
 
-/// A semicolon occurs after all six longer control words. Its handle
-/// comes from the source token table, not the syntax dictionary.
-proof fn semi_index(h: Seq<Seq<u64>>, y: u64, w: u64)
-    requires named_at(h,y,syntax_words()), held(h,w), h[w as int] == seq![59u64],
-    ensures first_at(h,y,w,6),
-{
-    let a = h[y as int];
-    assert forall |i:int| 0 <= i <= 6 implies held(h,#[trigger] a[i])
-        && (h[a[i] as int] == h[w as int] <==> i == 6) by {
-        assert(held(h,a[i]));
-        assert(h[a[i] as int] == cells(syntax_words()[i]));
-        if i == 6 {
-            assert(ext_equal(cells(syntax_words()[6]),seq![59u64]));
-        } else {
-            assert(syntax_words()[i].len() > 1);
-        }
-    }
-}
-
-/// Find the real syntax index of either closing token. Both cases
+/// Find the real syntax index of the current control word. All cases
 /// reuse the exact first-match loop that also finds variables.
 #[verifier::spinoff_prover]
-proof fn close_lookup(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: u64) -> (q: Plain)
+proof fn control_lookup(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: u64) -> (q: Plain)
     requires body_scan_code(fs), first_key_code(fs), p.id == 27, p.pc == 207, p.depth == 4,
         p.l.len() == 30, p.x == Words::Empty, named_at(p.h,p.l[14],syntax_words()),
         held(p.h,p.l[15]),
-        (k == 3 && p.h[p.l[15] as int] == seq![101u64,110,100])
-            || (k == 6 && p.h[p.l[15] as int] == seq![59u64]),
+        control_key(k,p.h[p.l[15] as int]),
     ensures p.run(fs,bytes,(18+17*k) as nat) == Turn::Go(q),
         q == (Plain { pc: 211, l: p.l.update(19,k), paid: p.paid+29+30*k, ..p }),
 {
@@ -5567,8 +5556,7 @@ proof fn close_lookup(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: u64) -> (q
     let a = Plain { pc: 209, paid: p.paid+2,
         x: Words::Put(p.l[15],Box::new(Words::Put(p.l[14],Box::new(e)))), ..p };
     assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
-    if k == 3 { end_index(p.h,p.l[14],p.l[15]); }
-    else { semi_index(p.h,p.l[14],p.l[15]); }
+    syntax_index(p.h,p.l[14],p.l[15],k);
     read_key_hit(fs,bytes,a,p.l[14],p.l[15],k);
     let b = gave(a,k,e,a.paid+26+30*k);
     let q = Plain { pc: 211, l: p.l.update(19,k), paid: b.paid+1, ..p };
@@ -5802,17 +5790,16 @@ pub(super) proof fn end_body(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q:
 }
 
 verus! {
-/// Read end or semicolon from the current token pair and look up its syntax index.
+/// Read the control word and position from the current token pair.
 /// Syntax is looked up in the original table before the nesting buffer changes.
 #[verifier::spinoff_prover]
-proof fn close_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u64, w: u64, k: u64) -> (q: Plain)
+proof fn control_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u64, w: u64, k: u64) -> (q: Plain)
     requires body_scan_code(fs), read_head_code(fs,bytes), first_key_code(fs),
         p.id == 27, p.pc == 142, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
         held(p.h,p.l[5]), p.l[6]+1 < p.h[p.l[5] as int].len() <= u64::MAX,
         p.h[p.l[5] as int][p.l[6] as int] == pos, p.h[p.l[5] as int][p.l[6]+1] == w,
         held(p.h,w), p.h.len() < u64::MAX,
-        (k == 3 && p.h[w as int] == seq![101u64,110,100])
-            || (k == 6 && p.h[w as int] == seq![59u64]),
+        control_key(k,p.h[w as int]),
         named_at(p.h,p.l[14],syntax_words()),
     ensures p.run(fs,bytes,(63+17*k) as nat) == Turn::Go(q),
         q == (Plain { pc: 211, paid: p.paid+100+30*k, used: p.used+read_diag(pos).len(),
@@ -5828,7 +5815,7 @@ proof fn close_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u64, w: u
         && b.h[table[i] as int] == cells(syntax_words()[i]) by {
         assert(held(p.h,table[i]));
     }
-    let q = close_lookup(fs,bytes,b,k);
+    let q = control_lookup(fs,bytes,b,k);
     a.chain(fs,bytes,15,b,(18+17*k) as nat);
     p.chain(fs,bytes,30,a,(33+17*k) as nat);
     q
@@ -5871,7 +5858,8 @@ pub(super) proof fn end_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u
     hide(body_scan_code);
     hide(end_code);
     hide(first_key_code);
-    let a = close_enter(fs,bytes,p,pos,w,3);
+    assert(ext_equal(cells(syntax_words()[3]),seq![101u64,110,100]));
+    let a = control_enter(fs,bytes,p,pos,w,3);
     let n = p.l[27] as int;
     crate::business_bounds::decimal_word(pos);
     assert(read_diag(pos).len() <= 43);
@@ -7492,31 +7480,45 @@ pub(super) open spec fn semi_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
     &&& c[247].kind == Kind::Call(13) && c[248].kind == Kind::Op(22)
     &&& c[249].kind == Kind::Break(635)
 }
+/// run stops as soon as a failure is reached. Proving Go immediately
+/// before the failing operation distinguishes its exact step from an upper bound.
+pub(super) open spec fn before_control_fail(q: Plain) -> Plain {
+    Plain { x:Words::Put(q.l[16],Box::new(Words::Empty)), paid:q.paid-2, ..q }
+}
+
+
+pub(super) open spec fn control_need(k: u64) -> u64 {
+    if k == 0 || k == 4 || k == 6 { 1 } else { 0 }
+}
 
 /// The stack comparison precedes the nest check, even when both would fail.
 #[verifier::spinoff_prover]
-proof fn semi_height(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+proof fn control_height(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
     requires body_scan_code(fs), semi_code(fs,bytes), super::neg_code(fs,0),
         p.id == 27, p.pc == 211, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
-        p.l[19] == 6,
-    ensures (if p.l[18] == 1 {
+        p.l[19] < 7,
+    ensures (if p.l[18] == control_need(p.l[19]) {
         p.run(fs,bytes,25) == Turn::Go(q)
             && q == (Plain { pc:235, paid:p.paid+48, l:p.l.update(18,0), ..p })
     } else {
         p.run(fs,bytes,25) == Turn::Fail(p.l[16],q)
+            && p.run(fs,bytes,24) == Turn::Go(before_control_fail(q))
+            && before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.l[16],q)
             && q == (Plain { pc:231, paid:p.paid+49, ..p })
     }),
 {
     let e = Words::Empty;
     let a = Plain { pc:215, paid:p.paid+7, ..p };
     assert(p.run(fs,bytes,4) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,5); }
-    let x = Words::Put(0,Box::new(Words::Put(p.l[18],Box::new(e))));
+    let k = p.l[19];
+    let x = Words::Put(if k == 0 { 1 } else { 0 },Box::new(Words::Put(p.l[18],Box::new(e))));
     let b = Plain { pc:219, x, paid:a.paid+7, ..a };
     assert(a.run(fs,bytes,4) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,5); }
-    assert((0u64 | 0u64) == 0u64 && (0u64 | 1u64) == 1u64) by (compute);
-    let c = Plain { pc:223, paid:b.paid+10, ..b };
+    assert((0u64 | 0u64) == 0u64 && (0u64 | 1u64) == 1u64 && (1u64 | 0u64) == 1u64) by (compute);
+    let y = Words::Put(if k == 0 || k == 4 { 1 } else { 0 },Box::new(Words::Put(p.l[18],Box::new(e))));
+    let c = Plain { pc:223, paid:b.paid+10, x:y, ..b };
     assert(b.run(fs,bytes,4) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,5); }
-    let ok = p.l[18] == 1;
+    let ok = p.l[18] == control_need(k);
     let d = Plain { pc:228, x:Words::Put(if ok { 1 } else { 0 },Box::new(e)), paid:c.paid+14, ..c };
     assert(c.run(fs,bytes,5) == Turn::Go(d)) by { reveal_with_fuel(Plain::run,6); }
     let f = gave(d,if ok { 0 } else { 1 },e,d.paid+7);
@@ -7530,6 +7532,14 @@ proof fn semi_height(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
         assert(f.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
     } else {
         q = Plain { pc:231, paid:f.paid+4, ..p };
+        assert(f.run(fs,bytes,2) == Turn::Go(before_control_fail(q))) by {
+            reveal_with_fuel(Plain::run,3);
+        }
+        d.chain(fs,bytes,5,f,2);
+        c.chain(fs,bytes,5,d,7);
+        b.chain(fs,bytes,4,c,12);
+        a.chain(fs,bytes,4,b,16);
+        p.chain(fs,bytes,4,a,20);
         assert(f.run(fs,bytes,3) == Turn::Fail(p.l[16],q)) by { reveal_with_fuel(Plain::run,4); }
     }
     d.chain(fs,bytes,5,f,3);
@@ -7703,7 +7713,7 @@ proof fn semi_body(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
     hide(nt_helpers);
     hide(semi_code);
     hide(body_scan_code);
-    let a = semi_height(fs,bytes,p);
+    let a = control_height(fs,bytes,p);
     if p.l[18] == 1 {
         let b = semi_nest(fs,bytes,a);
         if p.h[p.l[27] as int].len() == 0 {
@@ -7761,7 +7771,8 @@ pub(super) proof fn semi_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: 
     hide(semi_code);
     hide(nt_helpers);
     hide(first_key_code);
-    let a = close_enter(fs,bytes,p,pos,w,6);
+    assert(ext_equal(cells(syntax_words()[6]),seq![59u64]));
+    let a = control_enter(fs,bytes,p,pos,w,6);
     assert(a.h[p.l[27] as int] == p.h[p.l[27] as int]);
     let q = semi_body(fs,bytes,a);
     if p.l[18] != 1 {
@@ -8045,5 +8056,374 @@ proof fn ordinary_semicolon(fs: Seq<Function>, bytes: Seq<u8>, text: Seq<u8>,
     let (q,r) = publish_next(fs,bytes,a,b,text,table);
     link_registered(fs,bytes,m,p,b,q,r,n);
     assert(after_semicolon(b,q,r,text,table));
+}
+}
+verus! {
+/// The three literals passed to output_line. That call supplies the LF.
+pub(super) open spec fn control_literal(k: u64) -> Seq<u8> {
+    if k == 0 {
+        seq![b'i',b'f',b' ',b's',b'0',b'!',b'=',b'0',b'{']
+    } else if k == 1 {
+        seq![b'l',b'o',b'o',b'p',b'{']
+    } else {
+        seq![b'r',b'e',b't',b'u',b'r',b'n',b' ',b's',b'0',b';']
+    }
+}
+
+pub(super) open spec fn control_text(k: u64) -> Seq<u64> {
+    cells(control_literal(k))
+}
+
+/// Both opening arms push their own syntax index after dropping the call result.
+pub(super) open spec fn control_line_site(c: Seq<Instruction>, bytes: Seq<u8>, i: int, k: u64) -> bool {
+    &&& 0 <= i && i+4 < c.len()
+    &&& c[i].kind == Kind::Local(Local::Get(1))
+    &&& column_text(c[i+1].kind,bytes,control_literal(k))
+    &&& c[i+2].kind == Kind::Call(13) && c[i+3].kind == Kind::Op(22)
+    &&& if k == 4 {
+        c[i+4].kind == Kind::End(None)
+    } else {
+        &&& i+7 < c.len()
+        &&& c[i+4].kind == Kind::Local(Local::Get(27))
+        &&& c[i+5].kind == Kind::Local(Local::Push(k))
+        &&& c[i+6].kind == Kind::Op(16) && c[i+7].kind == Kind::End(None)
+    }
+}
+
+pub(super) open spec fn control_lines(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let c = fs[27].code@;
+    &&& 27 < fs.len()
+    &&& control_line_site(c,bytes,255,0)
+    &&& control_line_site(c,bytes,267,1)
+    &&& control_line_site(c,bytes,342,4)
+}
+
+/// One copy for the literal, one for the output, LF, and an optional marker.
+pub(super) open spec fn control_used(k: u64) -> nat {
+    if k == 0 { 20 } else if k == 1 { 12 } else { 21 }
+}
+
+pub(super) open spec fn control_heap(h: Seq<Seq<u64>>, n: int, k: u64) -> Seq<Seq<u64>> {
+    let text = control_text(k);
+    let g = h.push(text).update(41,(h[41]+text).push(10));
+    if k == 4 { g } else { g.update(n,h[n].push(k)) }
+}
+
+/// Enter after the syntax comparison. The depth test is later for if and
+/// loop, so even a push from depth 64 has already changed both buffers.
+#[verifier::spinoff_prover]
+pub(super) proof fn control_line(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: u64) -> (q: Plain)
+    requires control_lines(fs,bytes), nt_helpers(fs),
+        p.id == 27, p.depth == 4, p.x == Words::Empty, p.l.len() == 30, p.l[1] == 41,
+        41 < p.h.len() < u64::MAX, held(p.h,p.l[27]), p.l[27] != 41,
+        (k == 0 && p.pc == 255) || (k == 1 && p.pc == 267) || (k == 4 && p.pc == 342),
+    ensures p.run(fs,bytes,if k == 4 { 18 } else { 21 }) == Turn::Go(q),
+        q == (Plain { pc: if k == 0 { 263 } else if k == 1 { 275 } else { 347 },
+            h: control_heap(p.h,p.l[27] as int,k), used: p.used+control_used(k),
+            paid: p.paid+(if k == 4 { 22nat } else { 27 }), ..p }),
+        q.h.len() == p.h.len()+1, q.h[p.h.len() as int] == control_text(k),
+        q.h[41] == (p.h[41]+control_text(k)).push(10),
+        q.h[p.l[27] as int] == (if k == 4 { p.h[p.l[27] as int] } else { p.h[p.l[27] as int].push(k) }),
+{
+    hide(nt_helpers);
+    let i = p.pc as int;
+    let n = p.l[27] as int;
+    let t = p.h.len() as u64;
+    let text = control_text(k);
+    assert(control_line_site(fs[27].code@,bytes,i,k));
+    assert(control_used(k) == 2*text.len()+(if k == 4 { 1nat } else { 2 }));
+    let x = Words::Put(t,Box::new(Words::Put(41,Box::new(Words::Empty))));
+    let a = Plain { pc: (i+2) as usize, h: p.h.push(text), x,
+        paid: p.paid+2, used: p.used+text.len(), ..p };
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    let b = nt_line(fs,bytes,a,t);
+    assert(b.pc == i+3 && b.h[n] == p.h[n]);
+    let q = Plain { pc: if k == 0 { 263 } else if k == 1 { 275 } else { 347 },
+        h: control_heap(p.h,n,k), used: p.used+control_used(k),
+        paid: p.paid+(if k == 4 { 22nat } else { 27 }), ..p };
+    if k == 4 {
+        assert(b.run(fs,bytes,2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,3); }
+        a.chain(fs,bytes,14,b,2);
+        p.chain(fs,bytes,2,a,16);
+    } else {
+        assert(b.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+        a.chain(fs,bytes,14,b,5);
+        p.chain(fs,bytes,2,a,19);
+    }
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn control_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    &&& semi_code(fs,bytes) && control_lines(fs,bytes)
+    &&& fs[27].code@[280].kind == Kind::Local(Local::Get(16))
+    &&& fs[27].code@[281].kind == Kind::Op(23)
+}
+
+pub(super) open spec fn open_kind(k: u64) -> bool {
+    k == 0 || k == 1 || k == 4
+}
+
+/// Two independent tests precede the depth check. An if still executes the
+/// loop comparison even after pushing its own marker. Return skips both writes.
+#[verifier::spinoff_prover]
+proof fn control_open(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires control_code(fs,bytes), nt_helpers(fs), p.id == 27, p.depth == 4, p.pc == 235,
+        p.x == Words::Empty, p.l.len() == 30, p.l[1] == 41, open_kind(p.l[19]),
+        41 < p.h.len() < u64::MAX, held(p.h,p.l[27]), p.l[27] != 41,
+    ensures ({
+        let k = p.l[19];
+        let n = p.l[27] as int;
+        &&& p.run(fs,bytes,if k == 4 { 12 } else { 33 }) == Turn::Go(q)
+        &&& q == (if k == 4 { Plain { pc:275, paid:p.paid+21, ..p } }
+            else { Plain { pc:275, paid:p.paid+48, used:p.used+control_used(k),
+                h:control_heap(p.h,n,k), ..p } })
+        &&& q.h.len() == p.h.len()+(if k == 4 { 0nat } else { 1 })
+        &&& q.h[n].len() == p.h[n].len()+(if k == 4 { 0nat } else { 1 })
+    }),
+{
+    hide(Plain::run);
+    hide(nt_helpers);
+    hide(control_heap);
+    hide(control_lines);
+    let k = p.l[19];
+    let a = end_compare(fs,bytes,p,6,251);
+    let b = end_compare(fs,bytes,a,0,263);
+    if k == 4 {
+        let q = end_compare(fs,bytes,b,1,275);
+        a.chain(fs,bytes,4,b,4);
+        p.chain(fs,bytes,4,a,8);
+        q
+    } else {
+        let q;
+        if k == 0 {
+            let c = control_line(fs,bytes,b,k);
+            q = end_compare(fs,bytes,c,1,275);
+            b.chain(fs,bytes,21,c,4);
+        } else {
+            let c = end_compare(fs,bytes,b,1,275);
+            q = control_line(fs,bytes,c,k);
+            b.chain(fs,bytes,4,c,21);
+        }
+        a.chain(fs,bytes,4,b,25);
+        p.chain(fs,bytes,4,a,29);
+        q
+    }
+}
+
+/// The two opening words reach this check after writing the line and marker.
+#[verifier::spinoff_prover]
+proof fn control_depth(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires control_code(fs,bytes), p.id == 27, p.pc == 275, p.x == Words::Empty,
+        p.l.len() == 30, held(p.h,p.l[27]), p.h[p.l[27] as int].len() <= u64::MAX,
+    ensures (if p.h[p.l[27] as int].len() <= 64 {
+        p.run(fs,bytes,5) == Turn::Go(q) && q == (Plain { pc:283, paid:p.paid+10, ..p })
+    } else {
+        p.run(fs,bytes,7) == Turn::Fail(p.l[16],q) && q == (Plain { pc:281, paid:p.paid+13, ..p })
+            && p.run(fs,bytes,6) == Turn::Go(before_control_fail(q))
+            && before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.l[16],q)
+    }),
+{
+    hide(control_lines);
+    if p.h[p.l[27] as int].len() <= 64 {
+        let q = Plain { pc:283, paid:p.paid+10, ..p };
+        assert(p.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+        q
+    } else {
+        let a = Plain { pc:280, paid:p.paid+10, ..p };
+        assert(p.run(fs,bytes,5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,6); }
+        let q = Plain { pc:281, paid:a.paid+3, ..p };
+        assert(a.run(fs,bytes,1) == Turn::Go(before_control_fail(q))) by { reveal_with_fuel(Plain::run,2); }
+        p.chain(fs,bytes,5,a,1);
+        assert(a.run(fs,bytes,2) == Turn::Fail(p.l[16],q)) by { reveal_with_fuel(Plain::run,3); }
+        p.chain(fs,bytes,5,a,2);
+        q
+    }
+}
+}
+
+verus! {
+/// Return emits after the depth check. All three kinds skip the break scan
+/// and re-enter the outer word loop without changing the word cursor.
+#[verifier::spinoff_prover]
+proof fn control_close(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires control_code(fs,bytes), nt_helpers(fs), p.id == 27, p.depth == 4, p.pc == 283,
+        p.x == Words::Empty, p.l.len() == 30, p.l[1] == 41, open_kind(p.l[19]),
+        held(p.h,p.l[27]), p.l[27] != 41, 41 < p.h.len(),
+        p.l[19] == 4 ==> p.h.len() < u64::MAX,
+    ensures p.run(fs,bytes,if p.l[19] == 4 { 37 } else { 19 }) == Turn::Go(q),
+        q == (if p.l[19] == 4 { Plain { pc:142, paid:p.paid+50, used:p.used+control_used(4),
+            h:control_heap(p.h,p.l[27] as int,4), ..p } }
+            else { Plain { pc:142, paid:p.paid+28, ..p } }),
+{
+    hide(nt_helpers);
+    hide(control_heap);
+    hide(control_lines);
+    let a = end_compare(fs,bytes,p,2,316);
+    let b = end_compare(fs,bytes,a,3,338);
+    let c = end_compare(fs,bytes,b,4,347);
+    let e = if p.l[19] == 4 { control_line(fs,bytes,c,4) } else { c };
+    let f = end_compare(fs,bytes,e,5,380);
+    let q = Plain { pc:142, ..f };
+    assert(f.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
+    e.chain(fs,bytes,4,f,3);
+    if p.l[19] == 4 { c.chain(fs,bytes,18,e,7); }
+    let n: nat = if p.l[19] == 4 { 25 } else { 7 };
+    b.chain(fs,bytes,4,c,n);
+    a.chain(fs,bytes,4,b,n+4);
+    p.chain(fs,bytes,4,a,n+8);
+    q
+}
+}
+
+verus! {
+/// Start after syntax lookup. With one operand for if or return (none for
+/// loop), the operand count is cleared by PC235 before either possible write.
+#[verifier::spinoff_prover]
+proof fn control_body(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires body_scan_code(fs), control_code(fs,bytes), super::neg_code(fs,0), nt_helpers(fs),
+        p.id == 27, p.depth == 4, p.pc == 211, p.x == Words::Empty, p.l.len() == 30,
+        p.l[1] == 41, open_kind(p.l[19]), 41 < p.h.len() < u64::MAX,
+        held(p.h,p.l[27]), p.l[27] != 41, p.h[p.l[27] as int].len() <= 65,
+    ensures ({
+        let k = p.l[19];
+        let n = p.l[27] as int;
+        let l = p.l.update(18,0);
+        let out = control_heap(p.h,n,k);
+        let used = p.used+control_used(k);
+        if p.l[18] != control_need(k) {
+            &&& p.run(fs,bytes,25) == Turn::Fail(p.l[16],q)
+            &&& p.run(fs,bytes,24) == Turn::Go(before_control_fail(q))
+            &&& before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.l[16],q)
+            &&& q == (Plain { pc:231, paid:p.paid+49, ..p })
+        } else if p.h[n].len() + (if k == 4 { 0nat } else { 1 }) > 64 {
+            &&& p.run(fs,bytes,if k == 4 { 44 } else { 65 }) == Turn::Fail(p.l[16],q)
+            &&& p.run(fs,bytes,if k == 4 { 43 } else { 64 }) == Turn::Go(before_control_fail(q))
+            &&& before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.l[16],q)
+            &&& q == (if k == 4 { Plain { pc:281, l, paid:p.paid+82, ..p } }
+                    else { Plain { pc:281, l, h:out, used, paid:p.paid+109, ..p } })
+        } else {
+            &&& p.run(fs,bytes,if k == 4 { 79 } else { 82 }) == Turn::Go(q)
+            &&& q == (Plain { pc:142, l, h:out, used,
+                paid:p.paid+(if k == 4 { 129nat } else { 134 }), ..p })
+        }
+    }),
+{
+    hide(Plain::run);
+    hide(Plain::turn);
+    hide(before_control_fail);
+    hide(nt_helpers);
+    hide(body_scan_code);
+    hide(semi_code);
+    hide(control_lines);
+    hide(control_heap);
+    let k = p.l[19];
+    let a = control_height(fs,bytes,p);
+    if p.l[18] != control_need(k) { return a; }
+    let b = control_open(fs,bytes,a);
+    let n = p.l[27] as int;
+    let c = control_depth(fs,bytes,b);
+    if b.h[n].len() > 64 {
+        if k == 4 {
+            a.chain(fs,bytes,12,b,6);
+            p.chain(fs,bytes,25,a,18);
+            a.chain(fs,bytes,12,b,7);
+            p.chain(fs,bytes,25,a,19);
+        } else {
+            a.chain(fs,bytes,33,b,6);
+            p.chain(fs,bytes,25,a,39);
+            a.chain(fs,bytes,33,b,7);
+            p.chain(fs,bytes,25,a,40);
+        }
+        c
+    } else {
+        let q = control_close(fs,bytes,c);
+        if k == 4 {
+            b.chain(fs,bytes,5,c,37);
+            a.chain(fs,bytes,12,b,42);
+            p.chain(fs,bytes,25,a,54);
+        } else {
+            b.chain(fs,bytes,5,c,19);
+            a.chain(fs,bytes,33,b,24);
+            p.chain(fs,bytes,25,a,57);
+        }
+        q
+    }
+}
+}
+
+verus! {
+/// One iteration reads the token and position from the supplied pair, constructs
+/// its own diagnostic and looks up the input bytes before testing the stack.
+/// Depth 65 covers the local return check, without claiming it is reachable.
+#[verifier::spinoff_prover]
+pub(super) proof fn control_item(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, pos: u64,
+    w: u64, k: u64) -> (q: Plain)
+    requires body_scan_code(fs), read_head_code(fs,bytes), first_key_code(fs),
+        control_code(fs,bytes), nt_helpers(fs),
+        p.id == 27, p.pc == 142, p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        held(p.h,p.l[5]), p.l[6]+1 < p.h[p.l[5] as int].len() <= u64::MAX,
+        p.h[p.l[5] as int][p.l[6] as int] == pos, p.h[p.l[5] as int][p.l[6]+1] == w,
+        held(p.h,w), control_key(k,p.h[w as int]), open_kind(k), named_at(p.h,p.l[14],syntax_words()),
+        p.l[1] == 41, 41 < p.h.len(), p.h.len()+2 <= u64::MAX,
+        held(p.h,p.l[27]), p.l[27] != 41, p.h[p.l[27] as int].len() <= 65,
+    ensures ({
+        let n = p.l[27] as int;
+        let l = p.l.update(7,pos).update(15,w).update(6,(p.l[6]+2) as u64)
+            .update(16,p.h.len() as u64).update(19,k);
+        let h = p.h.push(read_diag(pos));
+        let used = p.used+read_diag(pos).len();
+        let cost = p.paid+30*k;
+        if p.l[18] != control_need(k) {
+            &&& p.run(fs,bytes,(88+17*k) as nat) == Turn::Fail(p.h.len() as u64,q)
+            &&& p.run(fs,bytes,(87+17*k) as nat) == Turn::Go(before_control_fail(q))
+            &&& before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.h.len() as u64,q)
+            &&& q == (Plain { pc:231, l, h, used, paid:cost+149, ..p })
+        } else if p.h[n].len() + (if k == 4 { 0nat } else { 1 }) > 64 {
+            &&& p.run(fs,bytes,if k == 4 { 174 } else { (127+17*k) as nat })
+                == Turn::Go(before_control_fail(q))
+            &&& before_control_fail(q).turn(fs,bytes) == Turn::Fail(p.h.len() as u64,q)
+            &&& p.run(fs,bytes,if k == 4 { 175 } else { (128+17*k) as nat })
+                == Turn::Fail(p.h.len() as u64,q)
+            &&& q == (if k == 4 { Plain { pc:281, l:l.update(18,0), h, used, paid:p.paid+302, ..p } }
+                else { Plain { pc:281, l:l.update(18,0), h:control_heap(h,n,k),
+                    used:used+control_used(k), paid:cost+209, ..p } })
+        } else {
+            &&& p.run(fs,bytes,if k == 4 { 210 } else { (145+17*k) as nat }) == Turn::Go(q)
+            &&& q == (Plain { l:l.update(18,0), h:control_heap(h,n,k), used:used+control_used(k),
+                paid:if k == 4 { p.paid+349 } else { cost+234 }, ..p })
+        }
+    }),
+        q.l[6] == p.l[6]+2, q.h[q.l[16] as int] == read_diag(pos),
+        q.h.len() <= p.h.len()+2, q.paid <= p.paid+349, q.used <= p.used+64,
+        body_preserved(p,q),
+{
+    hide(Plain::run);
+    hide(Plain::turn);
+    hide(before_control_fail);
+    hide(body_scan_code);
+    hide(control_code);
+    hide(nt_helpers);
+    hide(first_key_code);
+    hide(control_key);
+    hide(control_text);
+    let a = control_enter(fs,bytes,p,pos,w,k);
+    let n = p.l[27] as int;
+    assert(a.h[n] == p.h[n]);
+    let q = control_body(fs,bytes,a);
+    let count = (63+17*k) as nat;
+    if p.l[18] != control_need(k) {
+        p.chain(fs,bytes,count,a,24);
+        p.chain(fs,bytes,count,a,25);
+    } else if p.h[n].len() + (if k == 4 { 0nat } else { 1 }) > 64 {
+        p.chain(fs,bytes,count,a,if k == 4 { 43 } else { 64 });
+        p.chain(fs,bytes,count,a,if k == 4 { 44 } else { 65 });
+    } else {
+        p.chain(fs,bytes,count,a,if k == 4 { 79 } else { 82 });
+    }
+    crate::business_bounds::decimal_word(pos);
+    assert(read_diag(pos).len() <= 43);
+    q
 }
 }
