@@ -144,12 +144,17 @@ proof fn names_pushed(fs: Seq<Function>, bytes: Seq<u8>, id: usize, old: Seq<Seq
     }
 }
 
+/// The names stand right behind their table, in the order of the table.
+pub(super) open spec fn in_row(h: Seq<Seq<u64>>, n: int) -> bool {
+    forall |j: int| 0 <= j < 33 ==> (#[trigger] h[n][j]) == n + 1 + j
+}
+
 /// What a call of op_names leaves: the table on the stack, 34 new buffers,
 /// and every older buffer as it was.
 pub(super) open spec fn names_built(p: Plain, q: Plain) -> bool {
     &&& q == gave(Plain { h: q.h, used: q.used, ..p }, p.h.len() as u64, p.x, p.paid + 169)
     &&& q.h.len() == p.h.len() + 34 && q.used <= p.used + 330
-    &&& named_at(q.h, p.h.len() as u64, names())
+    &&& named_at(q.h, p.h.len() as u64, names()) && in_row(q.h, p.h.len() as int)
     &&& forall |j: int| 0 <= j < p.h.len() ==> #[trigger] q.h[j] == p.h[j]
 }
 
@@ -283,9 +288,11 @@ pub(super) proof fn ordered_opens(fs: Seq<Function>, bytes: Seq<u8>, main: usize
     requires names_code(fs, bytes, id), ordered_entry(fs, main, id, ordered, render), p.id == main, p.pc == 12,
         p.x == Words::Empty, 0 <= p.depth, p.depth + main < 128, 0 < p.h.len(), p.h.len() + 35 <= u64::MAX,
     ensures p.leads(fs, bytes, Turn::Go(q)), calls(fs, q, ordered), named_at(q.h, p.h.len() as u64, names()),
+        in_row(q.h, p.h.len() as int),
         q.x == Words::Put((p.h.len() + 34) as u64, Box::new(Words::Put(p.h.len() as u64,
             Box::new(Words::Put(1, Box::new(Words::Empty)))))),
         q.paid == p.paid + 172, q.h.len() == p.h.len() + 35, q.used <= p.used + 330,
+        q.id == main && q.pc == 15 && q.depth == p.depth && q.rest == p.rest,
         forall |j: int| 0 <= j < p.h.len() ==> #[trigger] q.h[j] == p.h[j],
 {
     let e = Words::Empty;

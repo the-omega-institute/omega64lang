@@ -12,6 +12,8 @@ mod plain;
 #[cfg(verus_keep_ghost)]
 mod replay_link;
 #[cfg(verus_keep_ghost)]
+mod drive_link;
+#[cfg(verus_keep_ghost)]
 mod field_progress;
 #[cfg(verus_keep_ghost)]
 mod helper_progress;
@@ -29,7 +31,11 @@ mod parse_progress;
 mod legal_progress;
 #[cfg(verus_keep_ghost)]
 mod names_progress;
+#[cfg(verus_keep_ghost)]
+mod ordered_progress;
+mod fence;
 mod row_code;
+pub use fence::{check_names_fence, check_plan, fence_plan, Marks, Plan};
 pub use row_code::{check_parser, Parser};
 #[cfg(verus_keep_ghost)]
 use crate::business_graph::{accepts_slot, machine_arity};

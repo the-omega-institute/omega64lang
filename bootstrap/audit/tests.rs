@@ -43,6 +43,32 @@ fn compiler_source_requires_the_proved_parser() {
 }
 
 #[test]
+fn ordered_and_its_callees_leave_the_names_table_alone() {
+    use super::meter::COMPILER;
+    use omega64lang_core::front_guard::check_names_fence;
+    let fenced = |code: &str| {
+        let program = source::parse(code.as_bytes()).unwrap();
+        let ordered = program.iter().position(|f|
+            source::function_name(code.as_bytes(), f).unwrap() == "ordered").unwrap();
+        check_names_fence(&program, ordered)
+    };
+    assert!(fenced(COMPILER));
+    // Each change keeps the number of instructions, so only the write or the
+    // assignment itself can decide. The first one is allowed.
+    for (from, to, allowed) in [
+        ("    parts src push\n", "    index src push\n", true),
+        ("    parts src push\n", "    names src push\n", false),
+        ("    parts src push\n", "    names start cut\n", false),
+        ("operand total first minus num", "names 0 get total num", false),
+        ("err rule 2 div num", "names rule 2 div num", false),
+        ("rules_of >rules buf >index buf >parts", "rules_of >rules buf >index buf >names", false),
+    ] {
+        assert_eq!(COMPILER.matches(from).count(), 1, "{from}");
+        assert_eq!(fenced(&COMPILER.replacen(from, to, 1)), allowed, "{to}");
+    }
+}
+
+#[test]
 fn same_depth_branch_must_match_the_structured_block() {
     let bytes = b"fn main | : 0 if 7 drop end 0 ;";
     let mut program = source::parse(bytes).unwrap();
