@@ -11171,6 +11171,8 @@ pub(super) proof fn signature_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
         &&& p.run(fs,bytes,m) == Turn::Go(b)
         &&& b.id == 27 && b.depth == 4 && b.rest == p.rest && b.l.len() == 30
         &&& b.pc == 136 && b.x == header_args(41,p.l[8],a as u64,n as u64,0)
+        &&& b.l == p.l.update(6,(p.l[6]+2*n+4) as u64).update(15,parameter_token(p,n+1))
+            .update(9,a as u64).update(11,0)
         &&& b.l[6] == p.l[6]+2*n+4 && b.l[9] == a
         &&& p.run(fs,bytes,m+signature_steps(s)) == Turn::Go(q)
         &&& q.id == 25 && q.pc == 39 && q.depth == 5 && q.x == Words::Empty
@@ -11375,6 +11377,8 @@ pub(super) proof fn numbered_declaration(fs: Seq<Function>, bytes: Seq<u8>, w: P
         &&& p.run(fs,bytes,92+parameter_moves(p,names,n)+signature_steps(s)+36+19*(a as nat)+40*k)
             == Turn::Go(q)
         &&& q.id == 27 && q.pc == 142 && q.depth == 4 && q.rest == p.rest && q.x == Words::Empty
+        &&& q.l == p.l.update(6,(p.l[6]+2*n+4) as u64).update(15,parameter_token(p,n+1))
+            .update(9,a as u64).update(11,0).update(18,0).update(27,(q.h.len()-1) as u64)
         &&& q.l.len() == 30 && q.l[6] == p.l[6]+2*n+4 && q.l[9] == a && q.l[18] == 0
         &&& q.l[27] == q.h.len()-1 && q.h[q.h.len()-1] == seq![]
         &&& q.h[p.l[10] as int] == names && q.h[41] == p.h[41]+signature_text(s)+text
@@ -11399,5 +11403,274 @@ pub(super) proof fn numbered_declaration(fs: Seq<Function>, bytes: Seq<u8>, w: P
         assert(c.h[i] == p.h[i]);
     }
     q
+}
+}
+
+verus! {
+/// The lookup records are outside buffer 41. For name lists, preserve
+/// referents as well as the list; the arity and descriptor tables store values.
+pub(super) open spec fn entry_separate(h: Seq<Seq<u64>>, t: u64) -> bool {
+    &&& held(h,t) && t != 41
+    &&& forall |k:int| 0 <= k < h[t as int].len() ==>
+        held(h,#[trigger] h[t as int][k]) && h[t as int][k] != 41
+}
+
+#[verifier::spinoff_prover]
+proof fn entry_preserve(h: Seq<Seq<u64>>, g: Seq<Seq<u64>>, t: u64)
+    requires entry_separate(h,t), h.len() <= g.len(),
+        forall |x:int| 0 <= x < h.len() && x != 41 ==> #[trigger] g[x] == h[x],
+    ensures entry_separate(g,t), g[t as int] == h[t as int],
+        forall |k:int| 0 <= k < h[t as int].len() ==>
+            g[#[trigger] h[t as int][k] as int] == h[h[t as int][k] as int],
+{
+    assert(g[t as int] == h[t as int]);
+    assert forall |k:int| 0 <= k < g[t as int].len() implies
+        held(g,#[trigger] g[t as int][k]) && g[t as int][k] != 41 by {
+        assert(g[t as int][k] == h[t as int][k]);
+    }
+}
+}
+
+verus! {
+/// A lexical position is a word index, before conversion to the pair cursor.
+pub(super) open spec fn entry_word(s: Seq<u8>, i: int) -> Seq<u8> {
+    let span = native_spans(s,0)[i];
+    s.subrange(span.0,span.1)
+}
+
+pub(super) open spec fn entry_names(t: u64, i: int, n: nat, a: int) -> Seq<u64> {
+    Seq::new(n,|j:int| (t+3+i+j+if j < a {0int} else {1int}) as u64)
+}
+
+pub(super) open spec fn entry_code(fs: Seq<Function>, bytes: Seq<u8>, w: Parser) -> bool {
+    &&& read_head_code(fs,bytes) && first_key_code(fs) && vars_code(fs)
+    &&& branch_stop(fs[27].code@,61)
+    &&& parameter_code(fs,bytes,w) && signature_code(fs,bytes)
+    &&& hdr_param_code(fs,bytes) && nt_helpers(fs) && local_values_code(fs,bytes)
+}
+
+/// All name checks here refer to the original tables. No result of executing
+/// the declaration, searching previous definitions or allocating locals is assumed.
+pub(super) open spec fn entry_source(p: Plain, s: Seq<u8>, i: int, n: nat, a: int) -> bool {
+    let t = p.l[5];
+    let name = (t+2+i) as u64;
+    let vars = entry_names(t,i,n,a);
+    &&& p.id == 27 && p.depth == 4 && p.pc == 17 && p.x == Words::Empty
+    &&& p.l.len() == 30 && p.l[1] == 41 && p.l[2] == 0 && p.l[6] == 2*i
+    &&& p.h.len()+4*n+13 <= u64::MAX && 0 <= a <= n <= 64
+    &&& body_words(p.h,t as int,s) && 0 <= i && i+4+n < native_spans(s,0).len()
+    &&& entry_word(s,i) == seq![b'f',b'n']
+    &&& entry_word(s,i+2+a) == seq![b'|'] && entry_word(s,i+3+n) == seq![b':']
+    &&& entry_separate(p.h,p.l[3]) && entry_separate(p.h,p.l[12]) && entry_separate(p.h,p.l[14])
+    &&& held(p.h,p.l[4]) && p.l[4] != 41 && held(p.h,p.l[13]) && p.l[13] != 41
+    &&& indexed_slots(p.h,p.l[3]) && p.h[p.l[3] as int].len() == 15
+    &&& indexed_slots(p.h,p.l[14]) && p.h[p.l[14] as int].len() == 8
+    &&& absent(p.h,p.l[12],name) && valid_identifier(p.h,name,p.l[3],p.l[14])
+    &&& signature_name(p.h[name as int])
+    &&& forall |j:int| 0 <= j < n ==> valid_identifier(p.h,#[trigger] vars[j],p.l[3],p.l[14])
+        && (forall |u:int| 0 <= u < j ==> p.h[#[trigger] vars[u] as int] != p.h[vars[j] as int])
+}
+
+pub(super) open spec fn entry_distance(p: Plain, name: u64) -> nat {
+    83+identifier_steps(p.h,name,p.l[3],p.l[14])+17*p.h[p.l[12] as int].len()
+}
+
+pub(super) open spec fn entry_allocated(p: Plain, b: Plain, i: int, pos: u64) -> bool {
+    let name = (p.l[5]+2+i) as u64;
+    let d = p.h.len() as u64;
+    let g = p.h.push(read_diag(pos)).push(cells(seq![102u8,110]));
+    let l = p.l.update(16,d).update(8,name).update(6,(p.l[6]+4) as u64);
+    let ticks = identifier_ticks(p.h,name,p.l[3],p.l[14])+30*p.h[p.l[12] as int].len();
+    b == (Plain { pc:68, l:l.update(10,g.len() as u64).update(11,1), h:g.push(seq![]),
+        used:p.used+read_diag(pos).len()+2, paid:p.paid+ticks+128, ..p })
+}
+
+#[verifier::spinoff_prover]
+proof fn entry_allocate(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain,
+    s: Seq<u8>, i: int, n: nat, a: int) -> (b: Plain)
+    requires entry_code(fs,bytes,w), entry_source(p,s,i,n,a),
+    ensures entry_allocated(p,b,i,native_spans(s,0)[i].0 as u64),
+        p.run(fs,bytes,entry_distance(p,(p.l[5]+2+i) as u64)) == Turn::Go(b),
+{
+    hide(Plain::run);
+    let pos = native_spans(s,0)[i].0 as u64;
+    let name = (p.l[5]+2+i) as u64;
+    declaration_origin(p,s,i);
+    assert(indexed_slots(p.h,p.l[12]));
+    let (j,b) = declaration_item(fs,bytes,w,p,pos,name);
+    let keys = p.h[p.l[12] as int];
+    if j < keys.len() {
+        assert(p.h[keys[j as int] as int] != p.h[name as int]);
+        assert(false);
+    }
+    b
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn entry_table(h: Seq<Seq<u64>>, g: Seq<Seq<u64>>, table: u64, dst: u64)
+    requires indexed_slots(h,table), h.len() < dst < g.len(),
+        forall |i:int| 0 <= i < h.len() ==> #[trigger] g[i] == h[i],
+    ensures parameter_table(g,table,dst), g[table as int] == h[table as int],
+{
+    assert(g[table as int] == h[table as int]);
+    assert forall |j:int| 0 <= j < g[table as int].len() implies
+        (#[trigger] g[table as int][j]) < dst by {
+        assert(held(h,h[table as int][j]));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn entry_var(p: Plain, s: Seq<u8>, i: int, n: nat, a: int, b: Plain, j: int)
+    requires entry_source(p,s,i,n,a), entry_allocated(p,b,i,native_spans(s,0)[i].0 as u64), 0 <= j < n,
+    ensures parameter_key(b,entry_names(p.l[5],i,n,a),a,j),
+{
+    let vars = entry_names(p.l[5],i,n,a);
+    let v = vars[j];
+    let t = p.l[5] as int;
+    let k = if j < a { j } else { j+1 };
+    let z = i+2+k;
+    let spans = native_spans(s,0);
+    assert(lex_pair(p.h,t,s,2*z,t+1+z,spans[z]));
+    assert(v == t+1+z);
+    assert(v == parameter_token(b,k));
+    assert(valid_identifier(p.h,v,p.l[3],p.l[14]));
+    let d = p.h.len() as u64;
+    assert forall |x:int| 0 <= x < d implies #[trigger] b.h[x] == p.h[x] by {}
+    assert(parameter_table(p.h,p.l[3],d));
+    assert(parameter_table(p.h,p.l[14],d));
+    parameter_clear(p.h,b.h,p.l[3],v,d);
+    parameter_clear(p.h,b.h,p.l[14],v,d);
+    assert forall |u:int| 0 <= u < j implies b.h[#[trigger] vars[u] as int] != b.h[v as int] by {
+        assert(valid_identifier(p.h,vars[u],p.l[3],p.l[14]));
+        assert(p.h[vars[u] as int] != p.h[v as int]);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn entry_parameters(p: Plain, s: Seq<u8>, i: int, n: nat, a: int, b: Plain)
+    requires entry_source(p,s,i,n,a), entry_allocated(p,b,i,native_spans(s,0)[i].0 as u64),
+    ensures parameter_input(b,entry_names(p.l[5],i,n,a),a),
+        b.l[1] == 41, b.l[2] == 0, 41 < b.l[8] < b.l[10], signature_name(b.h[b.l[8] as int]),
+        b.h.len()+4*n+10 <= u64::MAX,
+{
+    let t = p.l[5];
+    let spans = native_spans(s,0);
+    let k = i+2+a;
+    let z = i+3+n;
+    assert(lex_pair(p.h,t as int,s,2*k,t+1+k,spans[k]));
+    assert(lex_pair(p.h,t as int,s,2*z,t+1+z,spans[z]));
+    assert(parameter_token(b,a) == t+1+k);
+    assert(parameter_token(b,(n+1) as int) == t+1+z);
+    assert(ext_equal(cells(seq![124u8]),seq![124u64]));
+    assert(ext_equal(cells(seq![58u8]),seq![58u64]));
+    let vars = entry_names(t,i,n,a);
+    assert forall |j:int| 0 <= j < n implies #[trigger] parameter_key(b,vars,a,j) by {
+        entry_var(p,s,i,n,a,b,j);
+    }
+    assert forall |x:int| 0 <= x < p.h.len() implies #[trigger] b.h[x] == p.h[x] by {}
+    entry_table(p.h,b.h,p.l[3],b.l[10]);
+    entry_table(p.h,b.h,p.l[14],b.l[10]);
+    assert(b.l[8] == t+i+2);
+}
+}
+
+verus! {
+/// Reading a first body word is an extra fact beyond reaching the dispatch PC.
+pub(super) open spec fn entry_first(q: Plain, t: u64, s: Seq<u8>, z: int) -> bool {
+    let spans = native_spans(s,0);
+    let token = t+1+z;
+    let offset = q.l[6] as int;
+    &&& body_words(q.h,t as int,s) && q.l[5] == t && 0 <= z < spans.len()
+    &&& offset == 2*z && offset+1 < q.h[t as int].len() <= u64::MAX
+    &&& q.h[t as int][offset] == spans[z].0 && q.h[t as int][offset+1] == token
+    &&& 41 < token < q.h.len() && q.h[token] == cells(entry_word(s,z))
+}
+
+#[verifier::spinoff_prover]
+proof fn entry_keep(p: Plain, s: Seq<u8>, i: int, n: nat, a: int, q: Plain)
+    requires entry_source(p,s,i,n,a), q.l.len() == 30, q.l[5] == p.l[5], q.l[6] == p.l[6]+2*n+8,
+        p.h.len() <= q.h.len(),
+        forall |x:int| 0 <= x < p.h.len() && x != 41 ==> #[trigger] q.h[x] == p.h[x],
+    ensures entry_first(q,p.l[5],s,i+4+n),
+{
+    let t = p.l[5] as int;
+    let z = i+4+n;
+    let spans = native_spans(s,0);
+    assert forall |x:int| t <= x <= t+spans.len() implies #[trigger] q.h[x] == p.h[x] by {}
+    body_keep_words(p.h,q.h,t,s);
+    assert(lex_pair(q.h,t,s,2*z,t+1+z,spans[z]));
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn entry_select(fs: Seq<Function>, bytes: Seq<u8>, q: Plain, s: Seq<u8>, z: int) -> (r: Plain)
+    requires body_scan_code(fs), native_token_code(fs), super::neg_code(fs,0),
+        q.id == 27, q.depth == 4, q.pc == 142, q.x == Words::Empty, q.l.len() == 30,
+        entry_first(q,q.l[5],s,z),
+    ensures q.run(fs,bytes,30) == Turn::Go(r), r.pc == 158, r.h == q.h, r.l[7] == native_spans(s,0)[z].0,
+        r.l[15] == q.l[5]+1+z, r.h[r.l[15] as int] == cells(entry_word(s,z)),
+        r.l[6] == q.l[6]+2, r.used == q.used, r.paid == q.paid+49,
+{
+    body_pair(fs,bytes,q,q.l[5],q.l[6])
+}
+}
+
+verus! {
+pub(super) open spec fn entry_moves(b: Plain, vars: Seq<u64>, a: int) -> nat {
+    92+parameter_moves(b,vars,vars.len() as int)+signature_steps(b.h[b.l[8] as int])
+        +36+19*(a as nat)+40*((vars.len()-a) as nat)
+}
+
+/// The new variable table comes after the diagnostic and the fn literal.
+/// Restoring the saved frame exposes the original token table at the first
+/// word beyond the colon, and a separate, empty control stack.
+#[verifier::spinoff_prover]
+pub(super) proof fn entry_body(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, s: Seq<u8>, i: int, n: nat, a: int) -> (r: (Plain,Plain))
+    requires entry_code(fs,bytes,w), entry_source(p,s,i,n,a),
+    ensures ({
+        let b = r.0;
+        let q = r.1;
+        let k = (n-a) as nat;
+        let vars = entry_names(p.l[5],i,n,a);
+        let name = (p.l[5]+i+2) as u64;
+        let word = p.h[name as int];
+        let text = numbered_output(a as u64,k);
+        &&& entry_allocated(p,b,i,native_spans(s,0)[i].0 as u64)
+        &&& p.run(fs,bytes,entry_distance(p,name)+entry_moves(b,vars,a)) == Turn::Go(q)
+        &&& q.id == 27 && q.pc == 142 && q.depth == 4 && q.rest == p.rest && q.x == Words::Empty
+        &&& q.l.len() == 30 && q.l[1] == 41 && q.l[2] == 0 && q.l[3] == p.l[3] && q.l[4] == p.l[4]
+        &&& q.l[8] == name && q.l[9] == a && q.l[10] == p.h.len()+2 && q.l[11] == 0
+        &&& q.l[12] == p.l[12] && q.l[13] == p.l[13] && q.l[14] == p.l[14] && q.l[18] == 0
+        &&& q.l[10] < q.l[27] && q.l[27] == q.h.len()-1 && q.h[q.l[27] as int] == seq![]
+        &&& q.h[q.l[10] as int] == vars && q.h[41] == p.h[41]+signature_text(word)+text
+        &&& q.h.len() == p.h.len()+4*n+12+if signature_is_row(word) {1int} else {0int}
+        &&& q.paid == b.paid+147+parameter_ticks(b,vars,n as int)+signature_fee(word)+46+30*a+56*k
+        &&& q.used == b.used+3*n+3+signature_used(word)+7+10*a+15*k+text.len()
+        &&& forall |x:int| 0 <= x < p.h.len() && x != 41 ==> #[trigger] q.h[x] == p.h[x]
+        &&& entry_separate(q.h,q.l[3]) && entry_separate(q.h,q.l[12]) && entry_separate(q.h,q.l[14])
+        &&& q.h[q.l[4] as int] == p.h[p.l[4] as int] && q.h[q.l[13] as int] == p.h[p.l[13] as int]
+        &&& entry_first(q,p.l[5],s,i+4+n)
+    }),
+{
+    hide(Plain::run);
+    hide(parameter_input);
+    let b = entry_allocate(fs,bytes,w,p,s,i,n,a);
+    entry_parameters(p,s,i,n,a,b);
+    let name = (p.l[5]+2+i) as u64;
+    let vars = entry_names(p.l[5],i,n,a);
+    assert(b.h[b.l[8] as int] == p.h[name as int]);
+    let q = numbered_declaration(fs,bytes,w,b,vars,a);
+    assert forall |x:int| 0 <= x < p.h.len() && x != 41 implies #[trigger] q.h[x] == p.h[x] by {
+        assert(b.h[x] == p.h[x]);
+        assert(q.h[x] == b.h[x]);
+    }
+    entry_preserve(p.h,q.h,p.l[3]);
+    entry_preserve(p.h,q.h,p.l[12]);
+    entry_preserve(p.h,q.h,p.l[14]);
+    entry_keep(p,s,i,n,a,q);
+    p.chain(fs,bytes,entry_distance(p,name),b,entry_moves(b,vars,a));
+    (b,q)
 }
 }
