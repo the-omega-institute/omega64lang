@@ -5,6 +5,7 @@ use super::*;
 use crate::meter::COMPILER;
 use crate::source;
 use omega64lang_core::mode_heap::{launch_heap, ModeFault, ModeHeap, MEMORY};
+use omega64lang_core::procedure::buffer_step;
 use omega64lang_core::procedure::{dispatch, numeric_step, raw_step, NumericFault};
 use omega64lang_core::scalar_closure::{empty_segment, ReplaySegment, SealFault};
 
