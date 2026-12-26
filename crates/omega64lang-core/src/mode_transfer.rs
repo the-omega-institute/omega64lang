@@ -7,13 +7,13 @@
 #[cfg(verus_keep_ghost)]
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
-use crate::buffer_rules::{byte_units, cell_sum, recount, recounted, HeapFault, ReplayHeap,
+use crate::buffer_rules::{buffer_bound, byte_units, cell_sum, recount, recounted, HeapFault, ReplayHeap,
     HANDLE_LIMIT, MEMORY_BYTES, WORD_BYTES};
 #[cfg(verus_keep_ghost)]
 use crate::control::ReplayWord;
 #[cfg(verus_keep_ghost)]
-use crate::mode_heap::{cost, covered, covered_step, digits, held, issued, mode_effect,
-    mode_step_valid, refused, same_contents, streamed, wrap, ModeFault, ModeHeap, ModeResult};
+use crate::mode_heap::{cost, covered, covered_step, digits, done, held, mode_effect,
+    memory_is_cells, mode_step_valid, refused, same_contents, streamed, wrap, ModeFault, ModeHeap, ModeResult};
 #[cfg(verus_keep_ghost)]
 use crate::procedure::{appended, buffer_arity, buffer_effect, buffer_kind, data_cost,
     issued as named, BufferFault, BufferResult, Kind, PRIMITIVES};
@@ -402,6 +402,89 @@ proof fn live_growth(bytes: Seq<u8>, ops: Seq<HeapOp>, ms: Seq<ModeHeap>, qs: Se
         live_growth(bytes, ops, ms, qs, k as nat);
         assert(mode_step(ops[k], bytes, &ms[k], &ms[k + 1], qs[k]));
         buffer_arity(ops[k].kind);
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Exactly what the runtime checks on a stream. Put and push write one
+/// value of at most 255. Cat into a stream copies only such cells, and a
+/// stream is never the source of a cat into a word buffer. Slices and
+/// literals open a word buffer, and decimal digits always fit.
+pub open spec fn stream_safe(op: HeapOp, m: &ModeHeap) -> bool {
+    match op.kind {
+        Kind::Op(i) if i == 15 || i == 16 || i == 17 => {
+            let x = op.args[0].value as int;
+            let y = op.args[1].value;
+            m.handle(x) ==> {
+                &&& i == 15 && y < m.words()[x]@.len() && streamed(m.kind(), x) ==> op.args[2].value <= 255
+                &&& i == 16 && streamed(m.kind(), x) ==> y <= 255
+                &&& i == 17 ==> if streamed(m.kind(), x) {
+                    forall |j: int| 0 <= j < m.words()[y as int]@.len()
+                        ==> #[trigger] m.words()[y as int]@[j] <= 255
+                } else { !streamed(m.kind(), y as int) }
+            }
+        },
+        _ => true,
+    }
+}
+
+/// While memory lasts, a stream refuses a step exactly when it is unsafe.
+/// Safety alone rules the refusal out. Only the converse needs the budget,
+/// because an append can run out before it reaches the bad cell.
+pub proof fn stream_exact(op: HeapOp, bytes: Seq<u8>, m: &ModeHeap, m2: &ModeHeap, q: ModeResult)
+    requires m.valid(), mode_step(op, bytes, m, m2, q),
+    ensures stream_safe(op, m) ==> !stream_refusal(q),
+        m.balanced() && m.active() + op.gain(bytes, m.words()) <= quota() && !stream_safe(op, m)
+            ==> stream_refusal(q),
+{
+    byte_units();
+    memory_is_cells();
+    buffer_arity(op.kind);
+    held_words(m.kind(), m.words(), m.size());
+    if !(op.kind is Op) { return; }
+    let i = if let Kind::Op(k) = op.kind { k as int } else { 0 };
+    let x = op.args[0].value as int;
+    if !m.handle(x) { return; }
+    // An index inside a buffer always fits the host.
+    buffer_bound(m.words(), x, m.size());
+    if i == 16 || i == 21 || i == 17 && !(streamed(m.kind(), op.args[1].value as int) && !streamed(m.kind(), x)) {
+        let y = op.args[1].value;
+        let cells = if i == 16 { seq![y] } else if i == 21 { digits(y) } else { m.words()[y as int]@ };
+        let r = choose |r| #[trigger] m.appended(m2, x, cells, r) && q == done(r);
+        let n = choose |n: int| #[trigger] m.stopped(x, cells, n, r) && m.paid(m2, x, n)
+            && m.edited(m2, x, m.words()[x]@ + cells.take(n));
+        assert(r == Err::<(), ModeFault>(ModeFault::Byte) ==> m.unsuitable(x, cells[n]));
+        if i == 16 { assert(cells[0] == y); }
+        if i == 17 && !stream_safe(op, m) {
+            let j = choose |j: int| 0 <= j < cells.len() && #[trigger] cells[j] > 255;
+            assert(j < n ==> !m.unsuitable(x, cells[j]));
+        }
+        assert(op.gain(bytes, m.words()) == cells.len());
+    }
+}
+
+/// With every write safe the runtime can only stop where ReplayHeap stops
+/// too. The caller supplies the live size and the safety of each step.
+pub proof fn safe_run(bytes: Seq<u8>, ops: Seq<HeapOp>, ms: Seq<ModeHeap>, qs: Seq<ModeResult>)
+    requires mode_run(bytes, ops, ms, qs), ms[0].valid(), ms[0].balanced(),
+        within_live(bytes, ops, ms, qs.len()),
+        forall |i: int| 0 <= i < qs.len() ==> stream_safe(ops[i], #[trigger] &ms[i]),
+    ensures
+        forall |i: int| 0 <= i < qs.len() ==> (#[trigger] ms[i]).valid() && ms[i].balanced(),
+        forall |i: int| 0 <= i < qs.len() ==> !stream_refusal(#[trigger] qs[i])
+            && qs[i] != Err::<Option<ReplayWord>, ModeFault>(refused(HeapFault::Cells))
+            && exists |r2: ReplayHeap, a: BufferResult|
+                #[trigger] replay_step(ops[i], bytes, &rebased(&ms[i]), &r2, a)
+                    && qs[i] == wrap(a) && r2.words() == ms[i + 1].words(),
+        ms.last().valid(), qs.len() == 0 || qs.last().is_ok() ==> ms.last().balanced(),
+{
+    live_run(bytes, ops, ms, qs);
+    assert forall |i: int| 0 <= i < qs.len() implies !stream_refusal(#[trigger] qs[i]) by {
+        assert(ms[i].valid());
+        assert(mode_step(ops[i], bytes, &ms[i], &ms[i + 1], qs[i]));
+        stream_exact(ops[i], bytes, &ms[i], &ms[i + 1], qs[i]);
     }
 }
 }
