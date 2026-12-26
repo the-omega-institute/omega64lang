@@ -5393,6 +5393,39 @@ proof fn body_first_read(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Pla
 }
 
 verus! {
+/// Ordinary mode and addresses shared by the declaration loop, together
+/// with the suspended machine caller on this execution.
+pub(super) open spec fn carried_layout(q: Plain) -> bool {
+    &&& q.l.len() == 30 && q.l[2] == 0
+    &&& q.l[4] == q.l[3]+1 && q.l[5] == q.l[3]+35 && q.l[14] == q.l[12]+2
+    &&& match q.rest {
+        Frames::Above { id, pc, x, .. } => id == 28 && pc == 41 && x == Words::Empty,
+        Frames::Bottom => false,
+    }
+}
+
+/// The token array starts at the end of the native heap. The syntax
+/// table is the third allocation after all tokens, before any variables.
+#[verifier::spinoff_prover]
+proof fn layout_after_read(fs: Seq<Function>, m: Plain, a: Plain, b: Plain, c: Plain,
+    d: Plain, e: Plain, f: Plain, q: Plain, source: Seq<u8>, wrapper: Seq<u8>, header: Seq<u8>)
+    requires native_ready(fs,m,a,source,wrapper,header), tokens_ready(a,b,source+wrapper),
+        declaration_ready(b,c), vars_ready(c,d), args_ready(d,e), body_ready(e,f),
+        read_result(f,q), c.h.len() <= u64::MAX,
+    ensures carried_layout(q),
+{
+    hide(named_at);
+    hide(entries);
+    hide(cells);
+    hide(lex_pair);
+    hide(native_spans);
+    let n = b.h.len() as int;
+    assert(c.l[12] == n && c.l[14] == n+2);
+    assert(f.l[2] == 0 && f.l[3] == m.h.len() && f.l[4] == m.h.len()+1);
+    assert(f.l[5] == a.h.len() && f.l[12] == n && f.l[14] == n+2);
+    assert(q.rest == a.rest);
+}
+
 /// Reach the next body item from the original ordinary entry. Keep the
 /// pre-read state for consumers that need the exact append or the old heap.
 #[verifier::spinoff_prover]
@@ -5421,6 +5454,7 @@ pub(super) proof fn ordinary_first_read(fs: Seq<Function>, bytes: Seq<u8>, s: Se
         r.1.h[41] == cells(header).push(10)+hdr_text(), r.1.h[41].len() == 94,
         r.1.run(fs,bytes,293) == Turn::Go(r.2), read_result(r.1,r.2),
         first_pending(r.2,source+wrapper),
+        carried_layout(r.2),
         body_tables(r.1,source+wrapper), body_tables(r.2,source+wrapper),
         42 < r.2.l[3], r.2.l[4] == r.2.l[3]+1, entries(r.2.h,r.2.l[3] as int,15),
         ({
@@ -5456,7 +5490,9 @@ pub(super) proof fn ordinary_first_read(fs: Seq<Function>, bytes: Seq<u8>, s: Se
     hide(find_code);
     hide(tokens_ready);
     hide(first_pending);
+    hide(carried_layout);
     hide(vars_ready);
+    hide(ordered_publication_code);
     hide(args_ready);
     hide(arg_words);
     hide(poised);
@@ -5487,6 +5523,7 @@ pub(super) proof fn ordinary_first_read(fs: Seq<Function>, bytes: Seq<u8>, s: Se
     pending_at_header(a,b,c,d,e,f,source+wrapper);
     assert(held(f.h,f.l[10]));
     let q = body_first_read(fs,bytes,f);
+    layout_after_read(fs,m,a,b,c,d,e,f,q,source,wrapper,header);
     keep_pending(f,q,source+wrapper);
     retain_entries(f.h,q.h,f.l[3] as int,15);
     assert(body_preserved(f,q));
@@ -6496,6 +6533,7 @@ proof fn decimal_zero(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s:
         p.h[p.l[10] as int] == seq![(p.l[5]+3) as u64],
     ensures p.leads(fs,bytes,Turn::Go(q)), body_tables(q,s),
         q.id == 27, q.pc == 142, q.depth == 4, q.x == Words::Empty, q.rest == p.rest,
+        carried_layout(p) ==> carried_layout(q),
         q.l.len() == 30, q.l[1] == 41, q.l[5] == p.l[5], q.l[6] == 14, q.l[7] == 16,
         q.l[3] == p.l[3], q.l[4] == p.l[4],
         q.l[8] == p.l[8], q.l[9] == p.l[9], q.l[12] == p.l[12], q.l[13] == p.l[13],
@@ -6568,6 +6606,7 @@ pub(super) proof fn ordinary_zero(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>,
         r.1.h[41] == cells(header).push(10)+hdr_text()+first_emit_text(), r.1.h[41].len() == 105,
         r.1.run(fs,bytes,r.2) == Turn::Go(r.3), zero_state(r.3,source+wrapper,table),
         first_pending(r.3,source+wrapper),
+        carried_layout(r.3),
         r.3.h[41] == r.1.h[41]+zero_text(), r.3.h[41].len() == 118,
         within(500_000_000,r.3), r.3.h[1] == cells(s), r.3.h[2] == cells(table),
         r.3.h[4].len() == 0, r.3.h[5].len() == 0,
@@ -6580,6 +6619,7 @@ pub(super) proof fn ordinary_zero(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>,
 {
     hide(loaded);
     hide(first_pending);
+    hide(carried_layout);
     hide(legal_source);
     hide(mode_block);
     hide(chars_code);
@@ -7346,6 +7386,7 @@ proof fn binary_eq(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: Se
         s[18] == 101, s[19] == 113, s[20] == 32, s[21] == 59, whitespace(s[22] as u64),
     ensures p.leads(fs,bytes,Turn::Go(q)), body_tables(q,s), q.l[5] == p.l[5],
         q.id == 27, q.pc == 142, q.depth == 4, q.x == Words::Empty, q.rest == p.rest,
+        carried_layout(p) ==> carried_layout(q),
         q.l.len() == 30, q.l[1] == 41, q.l[6] == 16, q.l[7] == 18, q.l[15] == q.l[5]+8,
         q.l[18] == 1, q.l[19] == 10, q.l[24] == 2, q.l[25] == 1, q.l[26] == 2, q.l[29] == 30,
         q.l[3] == p.l[3], q.l[4] == p.l[4], entries(q.h,q.l[3] as int,15),
@@ -7450,12 +7491,14 @@ proof fn compare_after_zero(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
         row_alphabet(s), first_read_prefix(s), equality_prefix(s),
     ensures a.leads(fs,bytes,Turn::Go(q)), comparison(a,q,s,table),
         first_pending(q,s),
+        carried_layout(a) ==> carried_layout(q),
         q.h[42] == a.h[42], q.h[1] == a.h[1], q.h[2] == a.h[2],
         q.h[4] == a.h[4], q.h[5] == a.h[5], named_at(q.h,7,names()),
         within(500_000_000,q),
 {
     hide(native_kept);
     hide(first_pending);
+    hide(carried_layout);
     hide(binary_sites);
     hide(Plain::leads);
     hide(row_alphabet);
@@ -7529,6 +7572,7 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
         r.1.h[41].len() == 118, r.1.run(fs,bytes,r.2) == Turn::Go(r.3),
         comparison(r.1,r.3,source+wrapper,table),
         first_pending(r.3,source+wrapper),
+        carried_layout(r.3),
         within(500_000_000,r.3), r.3.h[1] == cells(s), r.3.h[2] == cells(table),
         r.3.h[4].len() == 0, r.3.h[5].len() == 0, named_at(r.3.h,7,names()),
         bound_rows(s,r.3.h[42],nodes,obs,views),
@@ -7551,6 +7595,7 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
     hide(crate::procedure::ReplayStart::initial);
     hide(comparison);
     hide(first_pending);
+    hide(carried_layout);
     hide(zero_state);
     hide(reads);
     hide(Plain::leads);
