@@ -4917,17 +4917,21 @@ pub(super) open spec fn first_key_code(fs: Seq<Function>) -> bool {
 }
 
 /// Compare word contents in the visited prefix only. A later duplicate is immaterial.
-pub(super) open spec fn first_at(h: Seq<Seq<u64>>, list: u64, word: u64, j: u64) -> bool {
+/// A registered function table can be longer than the local variable table.
+pub(super) open spec fn indexed_at(h: Seq<Seq<u64>>, list: u64, word: u64, j: u64) -> bool {
     let a = h[list as int];
-    &&& held(h,list) && held(h,word) && j < a.len() <= 64
+    &&& held(h,list) && held(h,word) && j < a.len() <= u64::MAX
     &&& forall |i: int| 0 <= i <= j ==> held(h,#[trigger] a[i])
         && (h[a[i] as int] == h[word as int] <==> i == j)
+}
+pub(super) open spec fn first_at(h: Seq<Seq<u64>>, list: u64, word: u64, j: u64) -> bool {
+    indexed_at(h,list,word,j) && h[list as int].len() <= 64
 }
 
 /// Each earlier comparison returns to PC 0. The first equal word takes PC 14.
 proof fn read_key_scan(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, list: u64, word: u64, i: int, j: u64)
     -> (q: Plain)
-    requires find_code(fs), first_at(p.h,list,word,j), p.id == 6, p.pc == 0, p.x == Words::Empty,
+    requires find_code(fs), indexed_at(p.h,list,word,j), p.id == 6, p.pc == 0, p.x == Words::Empty,
         p.l == seq![list,word,i as u64], 0 <= i <= j,
     ensures p.run(fs,bytes,(17*(j-i)+12) as nat) == Turn::Go(q),
         q == (Plain { pc: 14, l: seq![list,word,j], paid: p.paid+30*(j-i)+23, ..p }),
@@ -4953,7 +4957,7 @@ proof fn read_key_scan(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, list: u64, w
 }
 
 proof fn read_key_hit(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, list: u64, word: u64, j: u64)
-    requires first_key_code(fs), calls(fs,p,6), first_at(p.h,list,word,j),
+    requires first_key_code(fs), calls(fs,p,6), indexed_at(p.h,list,word,j),
         p.x == Words::Put(word,Box::new(Words::Put(list,Box::new(Words::Empty)))),
     ensures p.run(fs,bytes,(15+17*j) as nat) == Turn::Go(gave(p,j,Words::Empty,p.paid+26+30*j)),
 {
@@ -9003,9 +9007,12 @@ pub(super) open spec fn assign_key_code(fs: Seq<Function>) -> bool {
 }
 
 /// A table of actual name handles, not a claimed answer from find.
-pub(super) open spec fn slot_table(h: Seq<Seq<u64>>, a: u64) -> bool {
-    &&& held(h,a) && h[a as int].len() <= 64
+pub(super) open spec fn indexed_slots(h: Seq<Seq<u64>>, a: u64) -> bool {
+    &&& held(h,a) && h[a as int].len() <= u64::MAX
     &&& forall |i:int| 0 <= i < h[a as int].len() ==> held(h,#[trigger] h[a as int][i])
+}
+pub(super) open spec fn slot_table(h: Seq<Seq<u64>>, a: u64) -> bool {
+    indexed_slots(h,a) && h[a as int].len() <= 64
 }
 
 pub(super) open spec fn slot_result(h: Seq<Seq<u64>>, a: u64, text: Seq<u64>, j: int) -> bool {
@@ -9017,7 +9024,7 @@ pub(super) open spec fn slot_result(h: Seq<Seq<u64>>, a: u64, text: Seq<u64>, j:
 
 /// Induct on the table, before constructing either machine trace.
 proof fn slot_index(h: Seq<Seq<u64>>, a: u64, text: Seq<u64>, end: int) -> (j: int)
-    requires slot_table(h,a), 0 <= end <= h[a as int].len(),
+    requires indexed_slots(h,a), 0 <= end <= h[a as int].len(),
     ensures 0 <= j <= end, j < end ==> h[h[a as int][j] as int] == text,
         forall |i:int| 0 <= i < j ==> h[#[trigger] h[a as int][i] as int] != text,
     decreases end,
@@ -9036,9 +9043,9 @@ proof fn slot_index(h: Seq<Seq<u64>>, a: u64, text: Seq<u64>, end: int) -> (j: i
 }
 
 proof fn slot_answer(h: Seq<Seq<u64>>, a: u64, w: u64) -> (j: u64)
-    requires slot_table(h,a), held(h,w),
+    requires indexed_slots(h,a), held(h,w),
     ensures slot_result(h,a,h[w as int],j as int),
-        j < h[a as int].len() ==> first_at(h,a,w,j),
+        j < h[a as int].len() ==> indexed_at(h,a,w,j),
         j == h[a as int].len() ==> absent(h,a,w),
 {
     let keys = h[a as int];
@@ -9606,5 +9613,674 @@ pub(super) proof fn show_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: P
     assert(rule_expr(14).len() == 35);
     assert(show_digits(b.l[18]) <= 12) by { reveal_with_fuel(decimal,3); }
     q
+}
+}
+
+verus! {
+/// No built-in operation has this spelling. The comparison at 492
+/// therefore transfers control directly to the function-name lookup.
+#[verifier::spinoff_prover]
+proof fn function_builtin(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires binary_code(fs), find_code(fs), p.id == 27, p.pc == 485,
+        p.depth == 4, p.l.len() == 30, p.x == Words::Empty,
+        absent(p.h,p.l[3],p.l[15]), p.h[p.l[3] as int].len() == 15,
+    ensures p.run(fs,bytes,273) == Turn::Go(q),
+        q == (Plain { pc:576, paid:p.paid+477, l:p.l.update(19,15), ..p }),
+{
+    let list = p.l[3];
+    let word = p.l[15];
+    let e = Words::Empty;
+    let x = Words::Put(word,Box::new(Words::Put(list,Box::new(e))));
+    let a = Plain { pc:487, x, paid:p.paid+2, ..p };
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    find_call(fs,bytes,a,list,word);
+    let b = gave(a,15,e,a.paid+464);
+    let c = Plain { pc:491, l:p.l.update(19,15), paid:b.paid+3,
+        x:Words::Put(list,Box::new(Words::Put(15,Box::new(e)))), ..p };
+    assert(b.run(fs,bytes,3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,4); }
+    let q = Plain { pc:576, x:e, paid:c.paid+8, ..c };
+    assert(c.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
+    b.chain(fs,bytes,3,c,3);
+    a.chain(fs,bytes,265,b,6);
+    p.chain(fs,bytes,2,a,271);
+    q
+}
+
+pub(super) open spec fn function_word(p: Plain, pos: u64, token: u64) -> bool {
+    let c = p.h[token as int][0];
+    &&& read_pair(p,pos,token) && c != 62 && !(48 <= c <= 57)
+    &&& absent(p.h,p.l[10],token) && p.h[p.l[10] as int].len() <= 64
+    &&& absent(p.h,p.l[3],token) && p.h[p.l[3] as int].len() == 15
+}
+
+#[verifier::spinoff_prover]
+proof fn function_enter(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, pos: u64, token: u64) -> (q: Plain)
+    requires decimal_entry(fs,bytes,w), binary_code(fs), function_word(p,pos,token),
+    ensures ({
+        let m = p.h[p.l[10] as int].len();
+        &&& p.run(fs,bytes,526+17*m) == Turn::Go(q)
+        &&& q == (Plain { pc:576, l:unbound_slots(p,pos,token).update(19,15),
+            h:p.h.push(read_diag(pos)), used:p.used+read_diag(pos).len(),
+            paid:p.paid+899+30*m, ..p })
+    }),
+{
+    hide(Plain::run);
+    hide(binary_code);
+    hide(helper_code);
+    hide(number_code);
+    hide(body_scan_code);
+    let a = body_dispatch(fs,bytes,p,pos,token);
+    read_absent(p.h,p.l[10],token,read_diag(pos));
+    read_absent(p.h,p.l[3],token,read_diag(pos));
+    let b = unbound_key(fs,bytes,w,a);
+    let c = digit_branch(fs,bytes,w,b);
+    let q = function_builtin(fs,bytes,c);
+    let m = p.h[p.l[10] as int].len();
+    b.chain(fs,bytes,25,c,273);
+    a.chain(fs,bytes,30+17*m,b,298);
+    p.chain(fs,bytes,198,a,328+17*m);
+    q
+}
+
+pub(super) open spec fn function_lookup_code(fs: Seq<Function>) -> bool {
+    let c = fs[27].code@;
+    &&& 27 < fs.len() && 602 < c.len()
+    &&& c[576].kind == Kind::Local(Local::Get(12)) && c[577].kind == Kind::Local(Local::Get(15))
+    &&& c[578].kind == Kind::Call(6) && c[579].kind == Kind::Local(Local::Set(20))
+    &&& c[580].kind == Kind::Local(Local::Get(20)) && c[581].kind == Kind::Local(Local::Get(12))
+    &&& c[582].kind == Kind::Op(13) && c[583].kind == Kind::Op(10)
+    &&& c[584].kind == Kind::If(588) && branch_stop(c,585)
+    &&& c[588].kind == Kind::Local(Local::Get(13)) && c[589].kind == Kind::Local(Local::Get(20))
+    &&& c[590].kind == Kind::Op(14) && c[591].kind == Kind::Local(Local::Set(24))
+    &&& c[592].kind == Kind::Local(Local::Get(18)) && c[593].kind == Kind::Local(Local::Get(24))
+    &&& c[594].kind == Kind::Op(11) && c[595].kind == Kind::If(599) && branch_stop(c,596)
+    &&& c[599].kind == Kind::Local(Local::Get(18)) && c[600].kind == Kind::Local(Local::Get(24))
+    &&& c[601].kind == Kind::Op(1) && c[602].kind == Kind::Local(Local::Set(18))
+}
+
+/// The search computes j, including the sentinel for a missing name.
+#[verifier::spinoff_prover]
+proof fn function_find(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (z: (u64,Plain))
+    requires first_key_code(fs), function_lookup_code(fs), p.id == 27, p.pc == 576,
+        p.depth == 4, p.x == Words::Empty, p.l.len() == 30,
+        indexed_slots(p.h,p.l[12]), held(p.h,p.l[15]),
+    ensures ({
+        let j = z.0;
+        let q = z.1;
+        let l = p.l.update(20,j);
+        &&& slot_result(p.h,p.l[12],p.h[p.l[15] as int],j as int)
+        &&& if j == p.h[p.l[12] as int].len() {
+            branch_error(fs,bytes,p,(20+17*j) as nat,p.l[16],q)
+                && q == (Plain { pc:586, l, paid:p.paid+30+30*j, ..p })
+        } else {
+            p.run(fs,bytes,(23+17*j) as nat) == Turn::Go(q)
+                && q == (Plain { pc:588, l, paid:p.paid+39+30*j, ..p })
+        }
+    }),
+{
+    let list = p.l[12];
+    let token = p.l[15];
+    let j = slot_answer(p.h,list,token);
+    let e = Words::Empty;
+    let x = Words::Put(token,Box::new(Words::Put(list,Box::new(e))));
+    let a = Plain { pc:578, x, paid:p.paid+2, ..p };
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    let miss = j == p.h[list as int].len();
+    if miss { find_call(fs,bytes,a,list,token); }
+    else { read_key_hit(fs,bytes,a,list,token,j); }
+    let n = ((if miss { 10int } else { 15 })+17*j) as nat;
+    let b = gave(a,j,e,a.paid+(if miss { 14nat } else { 26 })+30*j);
+    assert(a.run(fs,bytes,n) == Turn::Go(b));
+    let c = Plain { pc:582, l:p.l.update(20,j), paid:b.paid+3,
+        x:Words::Put(list,Box::new(Words::Put(j,Box::new(e)))), ..p };
+    assert(b.run(fs,bytes,3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,4); }
+    let t = Plain { pc:if miss { 585 } else { 588 }, x:e, paid:c.paid+8, ..c };
+    assert(c.run(fs,bytes,3) == Turn::Go(t)) by { reveal_with_fuel(Plain::run,4); }
+    b.chain(fs,bytes,3,c,3);
+    a.chain(fs,bytes,n,b,6);
+    p.chain(fs,bytes,2,a,n+6);
+    if miss {
+        let q = branch_failure(fs,bytes,t);
+        branch_chain(fs,bytes,p,t,n+8,2,p.l[16],q);
+        (j,q)
+    } else { (j,t) }
+}
+
+/// Read the arity only after finding a name. Underflow leaves the
+/// temporary height and emitted text unchanged.
+#[verifier::spinoff_prover]
+proof fn function_take(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires function_lookup_code(fs), p.id == 27, p.pc == 588, p.x == Words::Empty,
+        p.l.len() == 30, held(p.h,p.l[13]), p.l[20] < p.h[p.l[13] as int].len(),
+    ensures ({
+        let n = p.h[p.l[13] as int][p.l[20] as int];
+        let l = p.l.update(24,n);
+        if p.l[18] < n {
+            branch_error(fs,bytes,p,10,p.l[16],q)
+                && q == (Plain { pc:597, l, paid:p.paid+17, ..p })
+        } else {
+            p.run(fs,bytes,12) == Turn::Go(q)
+                && q == (Plain { pc:603, l:l.update(18,(p.l[18]-n) as u64), paid:p.paid+21, ..p })
+        }
+    }),
+{
+    let n = p.h[p.l[13] as int][p.l[20] as int];
+    let a = Plain { pc:592, l:p.l.update(24,n), paid:p.paid+7, ..p };
+    assert(p.run(fs,bytes,4) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,5); }
+    let b = Plain { pc:if p.l[18] < n { 596 } else { 599 }, paid:a.paid+7, ..a };
+    assert(a.run(fs,bytes,4) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,5); }
+    p.chain(fs,bytes,4,a,4);
+    if p.l[18] < n {
+        let q = branch_failure(fs,bytes,b);
+        branch_chain(fs,bytes,p,b,8,2,p.l[16],q);
+        return q;
+    }
+    let q = Plain { pc:603, l:b.l.update(18,(p.l[18]-n) as u64), paid:b.paid+7, ..b };
+    assert(b.run(fs,bytes,4) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,5); }
+    p.chain(fs,bytes,8,b,4);
+    q
+}
+}
+
+verus! {
+/// Both tables are the ones built before the current diagnostic was allocated.
+/// Their validity is a premise, whereas the selected index and arity are not.
+pub(super) open spec fn function_tables(p: Plain) -> bool {
+    &&& indexed_slots(p.h,p.l[12]) && held(p.h,p.l[13])
+    &&& p.h[p.l[12] as int].len() == p.h[p.l[13] as int].len()
+}
+
+#[verifier::spinoff_prover]
+proof fn function_pick(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, pos: u64, token: u64) -> (z: (u64,Plain))
+    requires decimal_entry(fs,bytes,w), binary_code(fs), function_lookup_code(fs),
+        function_word(p,pos,token), function_tables(p),
+    ensures ({
+        let j = z.0;
+        let q = z.1;
+        let m = p.h[p.l[10] as int].len() + (j as nat);
+        let d = p.h.len() as u64;
+        let h = p.h.push(read_diag(pos));
+        let used = p.used + read_diag(pos).len();
+        let l = unbound_slots(p,pos,token).update(19,15).update(20,j);
+        &&& slot_result(p.h,p.l[12],p.h[token as int],j as int)
+        &&& if j == p.h[p.l[12] as int].len() {
+            branch_error(fs,bytes,p,546+17*m,d,q)
+                && q == (Plain { pc:586, l, h, used, paid:p.paid+929+30*m, ..p })
+        } else {
+            let n = p.h[p.l[13] as int][j as int];
+            if p.l[18] < n {
+                branch_error(fs,bytes,p,559+17*m,d,q)
+                    && q == (Plain { pc:597, l:l.update(24,n), h, used, paid:p.paid+955+30*m, ..p })
+            } else {
+                p.run(fs,bytes,561+17*m) == Turn::Go(q)
+                    && q == (Plain { pc:603, l:l.update(24,n).update(18,(p.l[18]-n) as u64),
+                        h, used, paid:p.paid+959+30*m, ..p })
+            }
+        }
+    }),
+{
+    hide(Plain::run);
+    hide(branch_error);
+    hide(binary_code);
+    hide(function_lookup_code);
+    let a = function_enter(fs,bytes,w,p,pos,token);
+    let names = p.h[p.l[12] as int];
+    assert forall |i:int| 0 <= i < names.len() implies
+        held(a.h,#[trigger] names[i]) && a.h[names[i] as int] == p.h[names[i] as int] by {
+        assert(held(p.h,names[i]));
+    }
+    assert(indexed_slots(a.h,a.l[12]));
+    let (j,b) = function_find(fs,bytes,a);
+    assert(slot_result(p.h,p.l[12],p.h[token as int],j as int)) by {
+        if j < names.len() { assert(a.h[names[j as int] as int] == p.h[names[j as int] as int]); }
+        assert forall |i:int| 0 <= i < j implies
+            p.h[#[trigger] names[i] as int] != p.h[token as int] by {
+            assert(a.h[names[i] as int] != a.h[token as int]);
+        }
+    }
+    let steps = 526+17*p.h[p.l[10] as int].len();
+    let d = p.h.len() as u64;
+    if j == names.len() {
+        branch_chain(fs,bytes,p,a,steps,(20+17*j) as nat,d,b);
+        return (j,b);
+    }
+    let f = (23+17*j) as nat;
+    p.chain(fs,bytes,steps,a,f);
+    let q = function_take(fs,bytes,b);
+    if p.l[18] < p.h[p.l[13] as int][j as int] {
+        branch_chain(fs,bytes,p,b,steps+f,10,d,q);
+    } else {
+        p.chain(fs,bytes,steps+f,b,12);
+    }
+    (j,q)
+}
+}
+
+verus! {
+/// The ordinary call skips the method prefix and leaves the counter at zero.
+/// Only instructions reached with method = 0 are used below.
+pub(super) open spec fn function_native_code(fs: Seq<Function>) -> bool {
+    let c = fs[21].code@;
+    let d = fs[27].code@;
+    &&& 27 < fs.len() && d.len() > 613 && d[612].kind == Kind::Call(21) && d[613].kind == Kind::Op(22)
+    &&& fs[21].args == 5 && fs[21].slots == 6 && c.len() == 38
+    &&& c[0].kind == Kind::Local(Local::Get(4)) && c[1].kind == Kind::If(6)
+    &&& c[6].kind == Kind::Local(Local::Get(0)) && c[7].kind == Kind::Local(Local::Get(1))
+    &&& c[8].kind == Kind::Op(17) && c[9].kind == Kind::Local(Local::Get(0))
+    &&& c[10].kind == Kind::Local(Local::Push(40)) && c[11].kind == Kind::Op(16)
+    &&& c[12].kind == Kind::Loop && c[13].kind == Kind::Local(Local::Get(5))
+    &&& c[14].kind == Kind::Local(Local::Get(2)) && c[15].kind == Kind::Op(10)
+    &&& c[16].kind == Kind::If(19) && c[17].kind == Kind::Break(33)
+    &&& c[19].kind == Kind::Local(Local::Get(0)) && c[20].kind == Kind::Local(Local::Get(3))
+    &&& c[21].kind == Kind::Local(Local::Get(5)) && c[22].kind == Kind::Op(0)
+    &&& c[23].kind == Kind::Call(20) && c[24].kind == Kind::Op(22)
+    &&& c[25].kind == Kind::Local(Local::Get(0)) && c[26].kind == Kind::Local(Local::Push(44))
+    &&& c[27].kind == Kind::Op(16) && c[28].kind == Kind::Local(Local::Get(5))
+    &&& c[29].kind == Kind::Local(Local::Push(1)) && c[30].kind == Kind::Op(0)
+    &&& c[31].kind == Kind::Local(Local::Set(5)) && c[32].kind == Kind::End(Some(12))
+    &&& c[33].kind == Kind::Local(Local::Get(0)) && c[34].kind == Kind::Local(Local::Push(41))
+    &&& c[35].kind == Kind::Op(16) && c[36].kind == Kind::Local(Local::Push(0))
+    &&& c[37].kind == Kind::Finish
+}
+
+/// Starting at slot d, append each argument to the preceding arguments.
+pub(super) open spec fn function_native_args(d: u64, n: u64) -> Seq<u64>
+    decreases n,
+{
+    if n == 0 { seq![] } else {
+        (function_native_args(d,(n-1) as u64).push(115)+cells(decimal((d+n-1) as u64))).push(44)
+    }
+}
+
+pub(super) open spec fn function_native_text(name: Seq<u64>, d: u64, n: u64) -> Seq<u64> {
+    (name.push(40)+function_native_args(d,n)).push(41)
+}
+
+/// PC612 supplies the five arguments. The sixth local is the loop counter.
+proof fn function_native_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires function_native_code(fs), p.id == 27, p.pc == 612, p.depth == 4, p.l.len() == 30,
+        p.x == header_args(41,p.l[15],p.l[24],p.l[18],0),
+    ensures p.run(fs,bytes,1) == Turn::Go(q),
+        q == (Plain { id: 21, pc: 0, x: Words::Empty, depth: 5,
+            l: seq![41u64,p.l[15],p.l[24],p.l[18],0,0],
+            rest: Frames::Above { id: 27, pc: 612, x: Words::Empty, l: p.l, rest: Box::new(p.rest) },
+            paid: p.paid+5, ..p }),
+{
+    let e = Words::Empty;
+    let q = Plain { id: 21, pc: 0, x: e, depth: 5, l: seq![41u64,p.l[15],p.l[24],p.l[18],0,0],
+        rest: Frames::Above { id: 27, pc: 612, x: e, l: p.l, rest: Box::new(p.rest) },
+        paid: p.paid+5, ..p };
+    assert(p.run(fs,bytes,1) == Turn::Go(q)) by {
+        reveal_with_fuel(top,6);
+        reveal_with_fuel(Plain::run,2);
+        assert(ext_equal(q.l,p.turn(fs,bytes)->Go_0.l));
+    }
+    q
+}
+
+/// The spelling comes from the actual token, even when its handle differs from the declaration.
+proof fn function_native_open(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires function_native_code(fs), p.id == 21, p.pc == 0, p.x == Words::Empty,
+        p.l.len() == 6, p.l[0] == 41, p.l[4] == 0, 41 < p.l[1] < p.h.len(),
+    ensures p.run(fs,bytes,8) == Turn::Go(q), ({
+        let name = p.h[p.l[1] as int];
+        q == (Plain { pc: 12, h: p.h.update(41,(p.h[41]+name).push(40)),
+            used: p.used+name.len()+1, paid: p.paid+12, ..p })
+    }),
+{
+    let name = p.h[p.l[1] as int];
+    let a = Plain { pc: 6, paid: p.paid+2, ..p };
+    let b = Plain { pc: 9, h: p.h.update(41,p.h[41]+name), used: p.used+name.len(), paid: a.paid+5, ..a };
+    let q = Plain { pc: 12, h: b.h.update(41,b.h[41].push(40)), used: b.used+1, paid: b.paid+5, ..b };
+    assert(p.run(fs,bytes,2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,3); }
+    assert(a.run(fs,bytes,3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,4); }
+    assert(b.run(fs,bytes,3) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,4); }
+    assert(ext_equal(q.h,p.h.update(41,q.h[41])));
+    a.chain(fs,bytes,3,b,3);
+    p.chain(fs,bytes,2,a,6);
+    q
+}
+
+/// The argument starts at depth plus the current index. f20 writes s and the digits.
+/// Drop its zero, write the comma, then advance the index.
+#[verifier::spinoff_prover]
+proof fn function_native_one(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires first_emit_code(fs,bytes), function_native_code(fs),
+        p.id == 21, p.pc == 12, p.depth == 5, p.x == Words::Empty,
+        p.l.len() == 6, p.l[0] == 41, 41 < p.h.len(),
+        p.l[5] < p.l[2], p.l[3]+p.l[2] <= 128,
+    ensures p.run(fs,bytes,27) == Turn::Go(q), ({
+        let digits = decimal((p.l[3]+p.l[5]) as u64);
+        q == (Plain { l: p.l.update(5,(p.l[5]+1) as u64),
+            h: p.h.update(41,(p.h[41].push(115)+cells(digits)).push(44)),
+            used: p.used+digits.len()+2, paid: p.paid+42, ..p })
+    }),
+{
+    hide(first_emit_code);
+    let n = (p.l[3]+p.l[5]) as u64;
+    let a = Plain { pc: 19, paid: p.paid+8, ..p };
+    let x = Words::Put(n,Box::new(Words::Put(41,Box::new(Words::Empty))));
+    let b = Plain { pc: 23, x, paid: a.paid+7, ..a };
+    assert(p.run(fs,bytes,5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,6); }
+    assert(a.run(fs,bytes,4) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,5); }
+    let c = emit_read_s(fs,bytes,b,n);
+    let d = Plain { pc: 28, x: Words::Empty, h: c.h.update(41,c.h[41].push(44)),
+        used: c.used+1, paid: c.paid+7, ..c };
+    let q = Plain { pc: 12, l: p.l.update(5,(p.l[5]+1) as u64), paid: d.paid+7, ..d };
+    assert(c.run(fs,bytes,4) == Turn::Go(d)) by { reveal_with_fuel(Plain::run,5); }
+    assert(d.run(fs,bytes,5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,6); }
+    assert(ext_equal(q.h,p.h.update(41,q.h[41])));
+    c.chain(fs,bytes,4,d,5);
+    b.chain(fs,bytes,9,c,9);
+    a.chain(fs,bytes,4,b,18);
+    p.chain(fs,bytes,5,a,22);
+    q
+}
+
+/// Every prefix is reached at the loop head. Each iteration spends 42 ticks;
+/// its only new cells are the letter s, the decimal digits and the comma.
+#[verifier::spinoff_prover]
+proof fn function_native_prefix(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: u64) -> (q: Plain)
+    requires first_emit_code(fs,bytes), function_native_code(fs),
+        p.id == 21, p.pc == 12, p.depth == 5, p.x == Words::Empty,
+        p.l.len() == 6, p.l[0] == 41, 41 < p.h.len(),
+        p.l[5] == 0, n <= p.l[2], p.l[3]+p.l[2] <= 128,
+    ensures p.run(fs,bytes,27*(n as nat)) == Turn::Go(q), ({
+        let t = function_native_args(p.l[3],n);
+        &&& q == (Plain { l: p.l.update(5,n), h: p.h.update(41,p.h[41]+t),
+            used: p.used+t.len(), paid: p.paid+42*n, ..p })
+        &&& t.len() <= 5*n
+    }),
+    decreases n,
+{
+    hide(first_emit_code);
+    hide(function_native_code);
+    hide(Plain::run);
+    let t = function_native_args(p.l[3],n);
+    if n == 0 {
+        reveal(Plain::run);
+        assert(ext_equal(p.l,p.l.update(5,n)));
+        assert(ext_equal(p.h[41],p.h[41]+t));
+        assert(ext_equal(p.h,p.h.update(41,p.h[41])));
+        p
+    } else {
+        let i = (n-1) as u64;
+        let a = function_native_prefix(fs,bytes,p,i);
+        let q = function_native_one(fs,bytes,a);
+        let k = (p.l[3]+i) as u64;
+        assert(decimal(k).len() <= 3) by { reveal_with_fuel(decimal,3); }
+        assert(ext_equal(q.l,p.l.update(5,n)));
+        assert(ext_equal(q.h[41],p.h[41]+t));
+        assert(ext_equal(q.h,p.h.update(41,q.h[41])));
+        p.chain(fs,bytes,27*(i as nat),a,27);
+        q
+    }
+}
+
+/// The terminating test takes Break. f21 appends the right parenthesis, returns
+/// zero to the saved f27 frame and the caller consumes that zero at PC613.
+proof fn function_native_close(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, parent: Plain) -> (q: Plain)
+    requires function_native_code(fs), p.id == 21, p.pc == 12, p.depth == 5, p.x == Words::Empty,
+        p.l.len() == 6, p.l[0] == 41, 41 < p.h.len(), p.l[5] == p.l[2],
+        parent.id == 27, parent.depth == 4,
+        p.rest == (Frames::Above { id: 27, pc: 612, x: Words::Empty, l: parent.l, rest: Box::new(parent.rest) }),
+    ensures p.run(fs,bytes,12) == Turn::Go(q),
+        q == (Plain { pc: 614, x: Words::Empty, h: p.h.update(41,p.h[41].push(41)),
+            paid: p.paid+16, used: p.used+1, ..parent }),
+{
+    let a = Plain { pc: 33, paid: p.paid+8, ..p };
+    let b = Plain { pc: 36, h: a.h.update(41,a.h[41].push(41)), used: a.used+1, paid: a.paid+5, ..a };
+    let c = Plain { pc: 613, h: b.h, x: Words::Put(0,Box::new(Words::Empty)),
+        used: b.used, paid: b.paid+1, ..parent };
+    let q = Plain { pc: 614, x: Words::Empty, paid: c.paid+2, ..c };
+    assert(p.run(fs,bytes,6) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,7); }
+    assert(a.run(fs,bytes,3) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,4); }
+    assert(b.run(fs,bytes,2) == Turn::Go(c)) by { reveal_with_fuel(Plain::run,3); }
+    assert(c.run(fs,bytes,1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,2); }
+    b.chain(fs,bytes,2,c,1);
+    a.chain(fs,bytes,3,b,3);
+    p.chain(fs,bytes,6,a,6);
+    q
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn function_native(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires first_emit_code(fs,bytes), function_native_code(fs), p.id == 27, p.pc == 612, p.depth == 4,
+        p.l.len() == 30, p.l[1] == 41, p.l[2] == 0, 41 < p.l[15] < p.h.len(),
+        p.l[18]+p.l[24] <= 128, p.x == header_args(41,p.l[15],p.l[24],p.l[18],0),
+    ensures p.run(fs,bytes,21+27*(p.l[24] as nat)) == Turn::Go(q), ({
+        let name = p.h[p.l[15] as int];
+        let t = function_native_text(name,p.l[18],p.l[24]);
+        &&& q == (Plain { pc: 614, x: Words::Empty, h: p.h.update(41,p.h[41]+t),
+            used: p.used+t.len(), paid: p.paid+33+42*p.l[24], ..p })
+        &&& t.len() <= name.len()+2+5*p.l[24]
+    }),
+{
+    hide(first_emit_code);
+    hide(function_native_code);
+    hide(Plain::run);
+    let a = function_native_enter(fs,bytes,p);
+    let b = function_native_open(fs,bytes,a);
+    let c = function_native_prefix(fs,bytes,b,p.l[24]);
+    let q = function_native_close(fs,bytes,c,p);
+    let t = function_native_text(p.h[p.l[15] as int],p.l[18],p.l[24]);
+    assert(ext_equal(q.h[41],p.h[41]+t));
+    assert(ext_equal(q.h,p.h.update(41,q.h[41])));
+    let moves = 27*(p.l[24] as nat);
+    b.chain(fs,bytes,moves,c,12);
+    a.chain(fs,bytes,8,b,moves+12);
+    p.chain(fs,bytes,1,a,moves+20);
+    q
+}
+}
+
+verus! {
+pub(super) open spec fn function_emit_code(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    let c = fs[27].code@;
+    &&& first_emit_code(fs,bytes) && nt_helpers(fs) && function_native_code(fs)
+    &&& let_site(c,603) && c[607].kind == Kind::Local(Local::Get(1))
+    &&& c[608].kind == Kind::Local(Local::Get(15)) && c[609].kind == Kind::Local(Local::Get(24))
+    &&& c[610].kind == Kind::Local(Local::Get(18)) && c[611].kind == Kind::Local(Local::Get(2))
+    &&& c[612].kind == Kind::Call(21) && c[613].kind == Kind::Op(22) && line_site(c,bytes,614)
+    &&& c[618].kind == Kind::Local(Local::Get(18)) && c[619].kind == Kind::Local(Local::Push(1))
+    &&& c[620].kind == Kind::Op(0) && c[621].kind == Kind::Local(Local::Set(18))
+    &&& c[622].kind == Kind::End(None) && c[623].kind == Kind::End(None)
+    &&& c[624].kind == Kind::End(None) && branch_stop(c,629)
+}
+
+pub(super) open spec fn function_text(name: Seq<u64>, d: u64, n: u64) -> Seq<u64> {
+    (seq![108u64,101,116,32,115]+cells(decimal(d))).push(61)
+        +function_native_text(name,d,n)+seq![59u64,10]
+}
+
+/// The two fresh buffers contain "let " and ";". The expression is
+/// appended to the existing destination, with no fresh argument buffers.
+pub(super) open spec fn function_heap(h: Seq<Seq<u64>>, text: Seq<u64>) -> Seq<Seq<u64>> {
+    h.push(seq![108u64,101,116,32]).push(seq![59u64]).update(41,h[41]+text)
+}
+
+#[verifier::spinoff_prover]
+proof fn function_arguments(fs: Seq<Function>, bytes: Seq<u8>, a: Plain) -> (b: Plain)
+    requires function_emit_code(fs,bytes), a.id == 27, a.pc == 607, a.x == Words::Empty,
+        a.l.len() == 30, a.l[1] == 41, a.l[2] == 0,
+    ensures a.run(fs,bytes,5) == Turn::Go(b),
+        b == (Plain { pc:612, x:header_args(41,a.l[15],a.l[24],a.l[18],0), paid:a.paid+5, ..a }),
+{
+    let b = Plain { pc:612, x:header_args(41,a.l[15],a.l[24],a.l[18],0), paid:a.paid+5, ..a };
+    assert(a.run(fs,bytes,5) == Turn::Go(b)) by { reveal_with_fuel(Plain::run,6); }
+    b
+}
+
+#[verifier::spinoff_prover]
+proof fn function_increment(fs: Seq<Function>, bytes: Seq<u8>, t: Plain) -> (q: Plain)
+    requires function_emit_code(fs,bytes), t.id == 27, t.pc == 618,
+        t.l.len() == 30, t.l[18] <= 128, t.x == Words::Empty,
+    ensures t.run(fs,bytes,6) == Turn::Go(q),
+        q == (Plain { pc:624, l:t.l.update(18,(t.l[18]+1) as u64), paid:t.paid+7, ..t }),
+{
+    let r = Plain { pc:622, l:t.l.update(18,(t.l[18]+1) as u64), paid:t.paid+7, ..t };
+    assert(t.run(fs,bytes,4) == Turn::Go(r)) by { reveal_with_fuel(Plain::run,5); }
+    let q = Plain { pc:624, ..r };
+    assert(r.run(fs,bytes,2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run,3); }
+    t.chain(fs,bytes,4,r,2);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn function_write(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires function_emit_code(fs,bytes), p.id == 27, p.depth == 4, p.pc == 603,
+        p.l.len() == 30, p.l[1] == 41, p.l[2] == 0, p.x == Words::Empty,
+        41 < p.l[15] < p.h.len(), p.h.len()+2 <= u64::MAX, p.l[18]+p.l[24] <= 128,
+    ensures ({
+        let d = p.l[18];
+        let n = p.l[24];
+        let name = p.h[p.l[15] as int];
+        let text = function_text(name,d,n);
+        &&& p.run(fs,bytes,73+27*(n as nat)) == Turn::Go(q)
+        &&& q == (Plain { pc:624, l:p.l.update(18,(d+1) as u64),
+            h:function_heap(p.h,text), used:p.used+5+text.len(), paid:p.paid+101+42*n, ..p })
+        &&& text.len() <= name.len()+13+5*n
+    }),
+{
+    hide(Plain::run);
+    hide(function_native_code);
+    hide(function_native_args);
+    hide(nt_helpers);
+    assert(27 < fs.len());
+    let d = p.l[18];
+    let n = p.l[24];
+    let name = p.h[p.l[15] as int];
+    let a = emit_read_let(fs,bytes,p);
+    let b = function_arguments(fs,bytes,a);
+    let c = function_native(fs,bytes,b);
+    let t = emit_read_line(fs,bytes,c);
+    let q = function_increment(fs,bytes,t);
+    c.chain(fs,bytes,17,t,6);
+    b.chain(fs,bytes,21+27*(n as nat),c,23);
+    a.chain(fs,bytes,5,b,44+27*(n as nat));
+    p.chain(fs,bytes,24,a,49+27*(n as nat));
+    let text = function_text(name,d,n);
+    assert(b.h[p.l[15] as int] == name);
+    assert(ext_equal(a.h[41],p.h[41]+(seq![108u64,101,116,32,115]+cells(decimal(d))).push(61)));
+    assert(ext_equal(q.h[41],p.h[41]+text));
+    assert(ext_equal(q.h,function_heap(p.h,text)));
+    assert(decimal(d).len() <= 3) by { reveal_with_fuel(decimal,3); }
+    q
+}
+
+/// PC624 is reached after the write even if the result is temporary 128.
+#[verifier::spinoff_prover]
+proof fn function_limit(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires function_emit_code(fs,bytes), p.id == 27, p.pc == 624,
+        p.x == Words::Empty, p.l.len() == 30,
+    ensures if p.l[18] > 128 {
+        branch_error(fs,bytes,p,7,p.l[16],q) && q == (Plain { pc:630, paid:p.paid+10, ..p })
+    } else {
+        p.run(fs,bytes,8) == Turn::Go(q) && q == (Plain { pc:142, paid:p.paid+7, ..p })
+    },
+{
+    if p.l[18] <= 128 { return emit_read_loop(fs,bytes,p); }
+    let a = Plain { pc:629, paid:p.paid+7, ..p };
+    assert(p.run(fs,bytes,5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run,6); }
+    let q = branch_failure(fs,bytes,a);
+    branch_chain(fs,bytes,p,a,5,2,p.l[16],q);
+    q
+}
+}
+
+verus! {
+/// The lookup bound is linear in the actual number of preceding names.
+/// The callee emits at most five bytes per operand, each addressed below
+/// 128. Only a zero-argument function can overflow a valid incoming stack.
+#[verifier::spinoff_prover]
+pub(super) proof fn function_item(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, pos: u64, token: u64) -> (z: (u64,Plain))
+    requires decimal_entry(fs,bytes,w), binary_code(fs), function_lookup_code(fs),
+        function_emit_code(fs,bytes), function_word(p,pos,token), function_tables(p),
+        p.l[1] == 41, p.l[2] == 0, token > 41, p.h.len()+3 <= u64::MAX, p.l[18] <= 128,
+    ensures ({
+        let j = z.0;
+        let q = z.1;
+        let m = p.h[p.l[10] as int].len()+(j as nat);
+        let d = p.h.len() as u64;
+        let h = p.h.push(read_diag(pos));
+        let used = p.used+read_diag(pos).len();
+        let l = unbound_slots(p,pos,token).update(19,15).update(20,j);
+        let name = p.h[token as int];
+        &&& slot_result(p.h,p.l[12],name,j as int)
+        &&& q.l[6] == p.l[6]+2 && q.h[d as int] == read_diag(pos)
+        &&& q.h[token as int] == name && body_preserved(p,q)
+        &&& q.h.len() <= p.h.len()+3 && q.used <= p.used+701+name.len()
+        &&& q.paid <= p.paid+8366+30*j
+        &&& if j == p.h[p.l[12] as int].len() {
+            branch_error(fs,bytes,p,546+17*m,d,q)
+                && q == (Plain { pc:586, l, h, used, paid:p.paid+929+30*m, ..p })
+        } else {
+            let n = p.h[p.l[13] as int][j as int];
+            if p.l[18] < n {
+                branch_error(fs,bytes,p,559+17*m,d,q)
+                    && q == (Plain { pc:597, l:l.update(24,n), h, used, paid:p.paid+955+30*m, ..p })
+            } else {
+                let t = (p.l[18]-n) as u64;
+                let text = function_text(name,t,n);
+                let slots = l.update(24,n).update(18,(t+1) as u64);
+                let heap = function_heap(h,text);
+                let cells = used+5+text.len();
+                let steps = 642+17*m+27*(n as nat);
+                let ticks = p.paid+1067+30*m+42*n;
+                &&& steps <= 5186+17*j && text.len() <= name.len()+13+5*n
+                &&& q.h[41] == p.h[41]+text && q.l[18]+n == p.l[18]+1
+                &&& if p.l[18] == 128 && n == 0 {
+                    branch_error(fs,bytes,p,(steps-1) as nat,d,q)
+                        && q == (Plain { pc:630, l:slots, h:heap, used:cells, paid:ticks+3, ..p })
+                } else {
+                    p.run(fs,bytes,steps) == Turn::Go(q) && q.l[18] <= 128
+                        && q == (Plain { l:slots, h:heap, used:cells, paid:ticks, ..p })
+                }
+            }
+        }
+    }),
+        forall |i:int| 0 <= i < p.h.len() && i != 41 ==> #[trigger] z.1.h[i] == p.h[i],
+{
+    hide(Plain::run);
+    hide(branch_error);
+    hide(decimal_entry);
+    hide(binary_code);
+    hide(function_lookup_code);
+    hide(function_emit_code);
+    hide(function_text);
+    let (j,a) = function_pick(fs,bytes,w,p,pos,token);
+    crate::business_bounds::decimal_word(pos);
+    assert(read_diag(pos).len() <= 43);
+    let names = p.h[p.l[12] as int];
+    let n = p.h[p.l[13] as int][j as int];
+    if j == names.len() || p.l[18] < n {
+        assert forall |i:int| 0 <= i < p.h.len() && i != 41 implies #[trigger] a.h[i] == p.h[i] by {}
+        assert(body_preserved(p,a));
+        return (j,a);
+    }
+    let b = function_write(fs,bytes,a);
+    let q = function_limit(fs,bytes,b);
+    let m = p.h[p.l[10] as int].len()+(j as nat);
+    let t = (p.l[18]-n) as u64;
+    let text = function_text(p.h[token as int],t,n);
+    assert(b.l[18] == t+1);
+    assert(b.h == function_heap(a.h,text));
+    assert(q.h[p.h.len() as int] == read_diag(pos));
+    assert forall |i:int| 0 <= i < p.h.len() && i != 41 implies #[trigger] q.h[i] == p.h[i] by {}
+    assert(body_preserved(p,q));
+    assert(ext_equal(q.l,a.l.update(18,(t+1) as u64)));
+    assert(ext_equal(q.l,unbound_slots(p,pos,token).update(19,15).update(20,j)
+        .update(24,n).update(18,(t+1) as u64)));
+    let to_limit = 634+17*m+27*(n as nat);
+    p.chain(fs,bytes,561+17*m,a,73+27*(n as nat));
+    if b.l[18] > 128 {
+        branch_chain(fs,bytes,p,b,to_limit,7,p.h.len() as u64,q);
+    } else {
+        p.chain(fs,bytes,to_limit,b,8);
+    }
+    (j,q)
 }
 }
