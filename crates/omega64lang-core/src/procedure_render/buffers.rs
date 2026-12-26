@@ -1,10 +1,11 @@
-//! Logical buffer views, copying, truncation and decimal output.
+//! Logical buffer views, copying, truncation, decimal output and byte packing.
 //! The auditor projects the final methods into the self compiler’s text.
 #![allow(unused_mut, dead_code)]
 use alloc::vec::Vec;
 use crate::buffer_rules::{is_stream_spec, logical_buffer, logical_heap, slice_end};
 use crate::buffer_rules::{ReplayHeap, WORD_BYTES, MEMORY_BYTES, buffer_bound, cat_alias_read, slice_copy_index};
 use crate::buffer_rules::cut_cells;
+use crate::procedure::{byte_cells, byte_values, replay_bytes};
 #[cfg(verus_keep_ghost)]
 use crate::business_render::{decimal, decimal_law};
 #[cfg(verus_keep_ghost)]
@@ -12,7 +13,7 @@ use crate::business_bounds::decimal_word;
 use vstd::prelude::*;
 use vstd::std_specs::cmp::PartialEqSpec;
 
-struct H { mode:u64, heap:Vec<Vec<u64>>,bytes:[Vec<u8>;2],memory:u64,fault:u8 }
+struct H { mode:u64, heap:Vec<Vec<u64>>,bytes:[Vec<u8>;2],pending:Vec<u8>,fuel:u64,memory:u64,budget:u64,stack:Vec<u64>,fault:u8 }
 impl H {
 verus! {
 spec fn unit_cost(&self,h:u64)->int { if is_stream_spec(self.mode,h) {1} else {8} }
@@ -21,7 +22,11 @@ spec fn first_fault(&self,h:u64,v:u64)->u8 {
     else if self.memory < self.unit_cost(h) {6}
     else {0}
 }
+spec fn same_aux(&self,end:&H)->bool {
+    self.pending==end.pending && self.fuel==end.fuel && self.stack==end.stack && self.budget==end.budget
+}
 spec fn frame(&self,end:&H,d:u64)->bool {
+    &&& self.same_aux(end)
     &&& end.mode == self.mode
     &&& end.heap@.len() == self.heap@.len()
     &&& if is_stream_spec(self.mode,d) {
@@ -427,6 +432,108 @@ fn jointly_write(h:&mut H,m:&mut ReplayHeap,d:usize,n:u64)->(ok:bool)
 }
 }
 impl H {
+verus!{
+spec fn stable(&self,before:&H)->bool {
+    self.mode==before.mode && self.heap==before.heap && self.bytes==before.bytes &&
+    self.stack==before.stack && self.fuel==before.fuel && self.memory==before.memory && self.budget==before.budget
+}
+}
+}
+verus!{
+pub open spec fn byte_prefix(c:Seq<u64>,p:Seq<u8>)->bool {
+    &&& p.len()<=c.len()
+    &&& forall |j:int| 0<=j<p.len() ==> #[trigger] p[j] as u64==c[j]
+}
+pub open spec fn packed(c:Seq<u64>,p:Seq<u8>,f:u8)->bool {
+    &&& byte_prefix(c,p)
+    &&& if p.len()==c.len() { f==0 }
+        else { f==5 && c[p.len() as int]>255 }
+}
+pub proof fn correspondence(c:Seq<u64>,p:Seq<u8>,f:u8)
+    requires packed(c,p,f),
+    ensures (f==0) <==> byte_cells(c),
+        f==0 ==> p==byte_values(c),
+        f!=0 ==> f==5 && p.len()<c.len() && c[p.len() as int]>255,
+        p==byte_values(c.take(p.len() as int)),
+        forall|j:int| 0<=j<p.len() ==> #[trigger] c[j]<=255,
+{
+    assert forall |j:int| 0<=j<p.len() implies #[trigger] c[j]<=255 by {
+        assert(p[j] as u64==c[j]);
+    }
+    assert(ext_equal(p,byte_values(c.take(p.len() as int))));
+    if p.len()==c.len() {
+        assert(ext_equal(c.take(p.len() as int),c));
+    } else {
+        assert(c[p.len() as int]>255);
+        assert(!byte_cells(c));
+    }
+}
+}
+verus!{
+pub proof fn deterministic(c:Seq<u64>,p:Seq<u8>,q:Seq<u8>,f:u8,g:u8)
+    requires packed(c,p,f), packed(c,q,g),
+    ensures p==q, f==g,
+{
+    correspondence(c,p,f);
+    correspondence(c,q,g);
+    if p.len()<q.len() {
+        assert(c[p.len() as int]<=255);
+        assert(false);
+    }
+    if q.len()<p.len() {
+        assert(c[q.len() as int]<=255);
+        assert(false);
+    }
+}
+pub proof fn witnesses()
+    ensures
+        packed(Seq::empty(),Seq::empty(),0),
+        !packed(Seq::empty(),seq![9u8],0),
+        packed(seq![0u64,255u64],seq![0u8,255u8],0),
+        packed(seq![256u64,4u64],Seq::empty(),5),
+        packed(seq![7u64,255u64,256u64,12u64,300u64],seq![7u8,255u8],5),
+        packed(seq![7u64,255u64,256u64],seq![7u8,255u8],5),
+        !packed(seq![7u64,255u64,256u64],seq![7u8,255u8,0u8],0),
+        !packed(seq![7u64,255u64,256u64],seq![7u8],5),
+{
+    assert(byte_prefix(seq![0u64,255u64],seq![0u8,255u8]));
+    assert(byte_prefix(seq![7u64,255u64,256u64],seq![7u8,255u8]));
+    assert(byte_prefix(seq![7u64,255u64,256u64,12u64,300u64],seq![7u8,255u8]));
+    assert(seq![7u8,255u8,0u8][2]==0);
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(h).valid(id), old(h).fault==0,
+    ensures final(h).stable(old(h)),
+        packed(old(h).view_cells(id),final(h).pending@,final(h).fault),
+        (final(h).fault==0) <==> byte_cells(old(h).view_cells(id)),
+        final(h).fault==0 ==> final(h).pending@ == byte_values(old(h).view_cells(id)),
+        if is_stream_spec(old(h).mode,id) {
+            final(h).fault==0 && final(h).pending@==old(h).bytes@[id-4]@ && out.is_none()
+        } else {
+            (out.is_some() <==> final(h).fault==0)
+             && (out.is_some() ==> out.unwrap()@==final(h).pending@)
+        },
+))]
+fn pack_check(h:&mut H,id:u64)->Option<Vec<u8>> {
+    h.pack(id);
+    #[cfg(verus_keep_ghost)]
+    proof!{ correspondence(h.view_cells(id),h.pending@,h.fault); }
+    if h.stream(id)!=0 {
+        #[cfg(verus_keep_ghost)]
+        proof!{
+            let b=h.bytes@[id-4]@;
+            assert forall |j:int| 0<=j<h.view_cells(id).len() implies
+                #[trigger] h.view_cells(id)[j]<=255 by {assert(h.view_cells(id)[j]==b[j] as u64);}
+            assert(byte_cells(h.view_cells(id)));
+            assert(ext_equal(h.pending@,b));
+        }
+        None
+    } else {
+        replay_bytes(&h.heap[id as usize])
+    }
+}
+impl H {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>  ensures *final(self) == *old(self),out == (if is_stream_spec(r0,r1) {1u64}else{0u64}),))]
 fn stream_slot(&mut self,mut r0:u64,mut r1:u64,)->u64{
 let s0=r0;
@@ -480,7 +587,7 @@ let s0=r0;
 let s1=r1;
 let a=s0;let b=s1;let s0=self.heap[a as usize][b as usize];
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0),r1<old(self).view_cells(r0).len(), ensures out==0,final(self).memory==old(self).memory,final(self).mode==old(self).mode,final(self).fault==(if is_stream_spec(old(self).mode,r0) && r2>255 {5u8}else{0u8}),final(self).fault!=0 ==> *final(self)==(H{memory:old(self).memory,mode:old(self).mode,heap:old(self).heap,bytes:old(self).bytes,fault:5}),final(self).fault==0 ==> if is_stream_spec(old(self).mode,r0) {final(self).heap==old(self).heap && final(self).bytes@[r0-4]@==old(self).bytes@[r0-4]@.update(r1 as int,r2 as u8) && final(self).bytes@[9-r0-4]==old(self).bytes@[9-r0-4]}else{final(self).bytes==old(self).bytes && final(self).heap@.len()==old(self).heap@.len() && final(self).heap@[r0 as int]@==old(self).heap@[r0 as int]@.update(r1 as int,r2) && forall|j:int| 0<=j<old(self).heap@.len() && j!=r0 ==> final(self).heap@[j]==old(self).heap@[j]},))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0),r1<old(self).view_cells(r0).len(), ensures out==0,old(self).same_aux(final(self)),final(self).memory==old(self).memory,final(self).mode==old(self).mode,final(self).fault==(if is_stream_spec(old(self).mode,r0) && r2>255 {5u8}else{0u8}),final(self).fault!=0 ==> *final(self)==(H{pending:old(self).pending,fuel:old(self).fuel,budget:old(self).budget,stack:old(self).stack,memory:old(self).memory,mode:old(self).mode,heap:old(self).heap,bytes:old(self).bytes,fault:5}),final(self).fault==0 ==> if is_stream_spec(old(self).mode,r0) {final(self).heap==old(self).heap && final(self).bytes@[r0-4]@==old(self).bytes@[r0-4]@.update(r1 as int,r2 as u8) && final(self).bytes@[9-r0-4]==old(self).bytes@[9-r0-4]}else{final(self).bytes==old(self).bytes && final(self).heap@.len()==old(self).heap@.len() && final(self).heap@[r0 as int]@==old(self).heap@[r0 as int]@.update(r1 as int,r2) && forall|j:int| 0<=j<old(self).heap@.len() && j!=r0 ==> final(self).heap@[j]==old(self).heap@[j]},))]
 fn replace(&mut self,mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
 let s0=r0;
 let s0=self.stream(s0,);
@@ -598,7 +705,7 @@ let s0=r0;
 let s1=r1;
 let s0=self.equal_cells(s0,s1,);
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, ensures out==0, final(self).mode==old(self).mode,final(self).heap==old(self).heap,final(self).bytes==old(self).bytes, if old(self).memory<r0 {final(self).fault==6 && final(self).memory==old(self).memory} else {final(self).fault==0 && final(self).memory as int+r0==old(self).memory}, ))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, ensures out==0, old(self).same_aux(final(self)),final(self).mode==old(self).mode,final(self).heap==old(self).heap,final(self).bytes==old(self).bytes, if old(self).memory<r0 {final(self).fault==6 && final(self).memory==old(self).memory} else {final(self).fault==0 && final(self).memory as int+r0==old(self).memory}, ))]
 fn charge(&mut self,mut r0:u64,)->u64{
 let s0=self.memory;
 let s1=r0;
@@ -828,5 +935,39 @@ let s1=r1;
 let s2=r1;
 let s2=self.decimal_scale(s2,);
 let s0=self.decimal_digits(s0,s1,s2,);
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).valid(r0), old(self).fault==0, ensures out==0, final(self).stable(old(self)), packed(old(self).view_cells(r0),final(self).pending@,final(self).fault), ))]
+fn pack(&mut self,mut r0:u64,)->u64{
+let mut r1=0u64;
+let mut r2=0u64;
+self.pending.clear();
+#[cfg_attr(verus_keep_ghost, verus_spec( invariant self.stable(old(self)),self.fault==0,self.valid(r0), self.view_cells(r0)==old(self).view_cells(r0), self.pending@.len()==r1<=self.view_cells(r0).len(), byte_prefix(self.view_cells(r0),self.pending@), ensures r1 == self.view_cells(r0).len(), decreases self.view_cells(r0).len()-r1, ))]
+loop{
+let s0=r1;
+let s1=r0;
+let s1=self.size(s1,);
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+let s0=r0;
+let s1=r1;
+let s0=self.raw(s0,s1,);
+r2=s0;
+let s0=255u64;
+let s1=r2;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=5;return 0;}
+}
+let s0=r2;
+let a=s0;self.pending.push(a as u8);
+let s0=r1;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r1=s0;
+proof! { assert forall|j:int| 0<=j<self.pending@.len() implies self.pending@[j] as u64==self.view_cells(r0)[j] by { if j==r1-1 { assert(self.pending@[j] as u64==r2); } } }
+}
+let s0=0u64;
 s0}
 }

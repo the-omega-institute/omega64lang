@@ -38,7 +38,7 @@ generated format, projects fault returns into diagnostics and process exit,
 and strips proof text. Other operations, segment checks, rustc and OS
 effects are outside this method proof.
 
-The same audit checks [seventeen buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
+The same audit checks [eighteen buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
 against logical cells, including range and equality checks. In mode 3,
 handles 4 and 5 store words. In other modes they store bytes, so a write
 above 255 must stop. The read and write contracts require valid handles
@@ -51,6 +51,9 @@ writer appends digits in order and preserves the paid prefix on exhaustion.
 The proof checks the indices for both calls to `shrink_to_fit`. It relies on the
 standard library to preserve length and contents on return. Capacity and actual
 allocator usage are outside this model.
+Packing clears the pending bytes and stops at the first word larger than 255.
+The model checks the exact prefix against the original input. The file writer
+handles publication separately.
 
 The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output
