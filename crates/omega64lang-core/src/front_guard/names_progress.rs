@@ -7565,12 +7565,12 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
         render_runtime_code(fs, bytes, render, 28), legal_source(s, nodes, obs, views),
         machine_code(fs, bytes, source, wrapper, header),
         lexical_code(fs,bytes,w), row_alphabet(source+wrapper),
-        first_read_prefix(source+wrapper), syntax_code(fs,bytes), read_head_code(fs,bytes),
+        syntax_code(fs,bytes), read_head_code(fs,bytes),
         identifier_head(fs,w), chars_code(fs,w), find_code(fs), vars_code(fs),
         arg_read_code(fs,bytes), arg_store_code(fs), arg_end_code(fs),
         hdr_code(fs,bytes), first_body_code(fs,bytes),
         decimal_path(fs,w), decimal_suffix_code(fs,bytes),
-        equality_prefix(source+wrapper),
+        predicate_column(fs,bytes) || (first_read_prefix(source+wrapper) && equality_prefix(source+wrapper)),
         binary_code(fs), op_args_code(fs,bytes), op_emit_code(fs,bytes),
     ensures v.len() > 8, out.len() >= 8, v[8].id == main, v[8].b.vm.frame.pc == 18,
         forall |i:int| 0 <= i < 8 ==> #[trigger] out[i] == Answer::Moved,
@@ -7586,11 +7586,20 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
         bound_rows(s,r.3.h[42],nodes,obs,views),
         next_declaration(source+wrapper) && semi_code(fs,bytes) && register_code(fs)
             ==> published_first(fs,bytes,source+wrapper,table,v[8],r.1,r.3,r.0+r.2),
+        predicate_column(fs,bytes) ==> between_source(source+wrapper),
+        predicate_column(fs,bytes) && semi_code(fs,bytes) && register_code(fs)
+            && start_code(fs,bytes,w) && walk_code(fs,bytes,w)
+            ==> predicate_run(fs,bytes,v[8],r.3,source+wrapper,r.0+r.2),
         surely(fs,bytes,500_000_000,v[8],r.0+r.2,Turn::Go(r.3)),
         exists |p:Plain| poised(fs,500_000_000,v[8],p)
             && #[trigger] p.run(fs,bytes,r.0) == Turn::Go(r.1)
             && p.run(fs,bytes,r.0+r.2) == Turn::Go(r.3),
 {
+    hide(predicate_column);
+    hide(predicate_run);
+    hide(between_source);
+    hide(start_code);
+    hide(walk_code);
     hide(next_declaration);
     hide(semi_code);
     hide(register_code);
@@ -7653,12 +7662,12 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
     hide(Plain::run);
     hide(poised);
     hide(surely);
+    predicate_from_text(fs,bytes,source,wrapper,header);
     before_eq(source+wrapper);
     let (k,f,m,a) = ordinary_zero(fs,bytes,s,table,root,heap,h,v,out,w,main,id,ordered,render,
         parent,pc,nodes,obs,views,source,wrapper,header);
     equality_sites(fs,bytes,w,main,id,ordered,render);
     let q = compare_after_zero(fs,bytes,w,a,source+wrapper,table);
-    cross_initial(fs,bytes,a,q,source+wrapper,table);
     let p = choose |p:Plain| poised(fs,500_000_000,v[8],p)
         && #[trigger] p.run(fs,bytes,k) == Turn::Go(f)
         && p.run(fs,bytes,k+m) == Turn::Go(a);
@@ -7669,9 +7678,7 @@ pub(super) proof fn ordinary_eq(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>, t
         && z.run(fs,bytes,k+m+n) == Turn::Go(q)) by {
         assert(p.run(fs,bytes,k+m) == Turn::Go(a));
     }
-    if next_declaration(source+wrapper) && semi_code(fs,bytes) && register_code(fs) {
-        ordinary_semicolon(fs,bytes,source+wrapper,table,v[8],p,a,q,k+m+n);
-    }
+    predicate_after(fs,bytes,w,source+wrapper,table,v[8],p,a,q,k+m+n);
     (k+m,a,n,q)
 }
 }
@@ -13037,6 +13044,7 @@ proof fn walk_between_start(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
         r.h[p.l[12]+1] == p.h[p.l[12]+1].push(p.l[9]),
         r.h[r.l[10] as int] == entry_names(p.l[5],9,3,3), r.h[r.l[27] as int].len() == 0,
         r.paid == p.paid+6568, r.h.len() <= p.h.len()+30,
+        r.used <= p.used+400,
         r.h[41] == p.h[41]+walk_header_text(s),
 {
     hide(cross_code);
@@ -13058,6 +13066,9 @@ proof fn walk_between_start(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
     between_head(p,s);
     let (b,c,d,r) = cross_iteration(fs,bytes,w,p,s,8,3,3,Some(0));
     walk_header_cost(b,c,s);
+    predicate_header_units(b,c,s);
+    predicate_diag(native_spans(s,0)[8].0 as u64);
+    assert(r.used <= p.used+400);
     assert(p.run(fs,bytes,3586) == Turn::Go(d));
     assert(d.run(fs,bytes,293) == Turn::Go(r));
     p.chain(fs,bytes,3586,d,293);
@@ -13085,6 +13096,7 @@ pub(super) proof fn walk_between_body(fs: Seq<Function>, bytes: Seq<u8>, w: Pars
         &&& r.h[41] == p.h[41]+walk_header_text(s)
         &&& walk_effect(r,q,walk_sum(s,17,1,3,between_ops()))
         &&& r.paid == p.paid+6568 && q.paid == p.paid+13778 && q.h.len() == r.h.len()+30
+        &&& q.used <= p.used+1200
         &&& q.h.len() <= p.h.len()+60 && q.rest == p.rest && cross_saved(p,q)
         &&& cross_input(q,s,25) && cross_ok(q) && q.l[8] == p.l[5]+11 && q.l[9] == 3
         &&& q.h[f] == seq![p.l[8]] && q.h[f+1] == seq![1u64]
@@ -13108,6 +13120,7 @@ pub(super) proof fn walk_between_body(fs: Seq<Function>, bytes: Seq<u8>, w: Pars
     assert(ext_equal(r.h[f+1],seq![1u64]));
     between_plan(p,r,s);
     walk_between_cost(s);
+    predicate_body_units(s);
     assert(r.h[r.l[10] as int].len() == 3);
     let q = walk_finish(fs,bytes,w,r,s,17,between_ops());
     p.chain(fs,bytes,3879,r,4357);
@@ -13141,6 +13154,7 @@ pub(super) proof fn walk_between(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
         &&& r.h[f] == seq![(p.l[5]+2) as u64,(p.l[5]+11) as u64] && r.h[f+1] == seq![1u64,3]
         &&& r.h[41] == q.h[41]+seq![115u64,48,125,10] && r.h.len() <= p.h.len()+62
         &&& b.paid == p.paid+14150
+        &&& r.used <= p.used+1252
         &&& if 26 < native_spans(s,0).len() {
             &&& p.run(fs,bytes,8464) == Turn::Go(r)
             &&& r == (Plain { pc:17, paid:p.paid+14161, ..b })
@@ -13165,6 +13179,7 @@ pub(super) proof fn walk_between(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
     hide(between_source);
     let (a,q) = walk_between_body(fs,bytes,w,p,s);
     let (b,r) = cross_boundary(fs,bytes,q,s,25,locals,rest);
+    predicate_diag(native_spans(s,0)[25].0 as u64);
     let f = p.l[12] as int;
     p.chain(fs,bytes,8236,q,222);
     if 26 < native_spans(s,0).len() {
@@ -13175,5 +13190,386 @@ pub(super) proof fn walk_between(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
     assert(ext_equal(b.h[f],seq![(p.l[5]+2) as u64,(p.l[5]+11) as u64]));
     assert(ext_equal(b.h[f+1],seq![1u64,3]));
     (q,b,r)
+}
+}
+
+verus! {
+/// LF from the wrapper, then the two complete predicate lines. The
+/// suffix of the machine's source is not a part of this equality.
+pub(super) open spec fn predicate_prefix(s: Seq<u8>) -> bool {
+    s.len() >= 77 && s.take(77) ==
+        "\nfn not a | : a 0 eq ;\nfn between x lo hi | : x lo lt not hi x lt not meet ;\n".spec_bytes()
+}
+
+#[verifier::spinoff_prover]
+proof fn predicate_bytes(s: Seq<u8>)
+    requires predicate_prefix(s),
+    ensures s.len() >= 77, first_read_prefix(s), equality_prefix(s), next_declaration(s),
+        s[22] == 10, s[25] == 32,
+        s.subrange(26,48) == seq![98u8,101,116,119,101,101,110,32,120,32,108,111,32,
+            104,105,32,124,32,58,32,120,32],
+        s.subrange(48,77) == seq![108u8,111,32,108,116,32,110,111,116,32,104,105,32,120,32,
+            108,116,32,110,111,116,32,109,101,101,116,32,59,10],
+{
+    let text = "\nfn not a | : a 0 eq ;\nfn between x lo hi | : x lo lt not hi x lt not meet ;\n";
+    reveal_strlit("\nfn not a | : a 0 eq ;\nfn between x lo hi | : x lo lt not hi x lt not meet ;\n");
+    assert(vstd::string::is_ascii(text));
+    vstd::string::is_ascii_spec_bytes(text);
+    assert forall |j:int| 0 <= j < 77 implies #[trigger] s[j] == text@[j] as u8 by {
+        assert(text.spec_bytes()[j] == s.take(77)[j]);
+    }
+    assert(ext_equal(s.take(8),seq![10u8,102,110,32,110,111,116,32]));
+    assert(ext_equal(s.subrange(8,14),seq![97u8,32,124,32,58,32]));
+    assert(ext_equal(s.subrange(26,48),seq![98u8,101,116,119,101,101,110,32,120,32,108,111,32,
+        104,105,32,124,32,58,32,120,32]));
+    assert(ext_equal(s.subrange(48,77),seq![108u8,111,32,108,116,32,110,111,116,32,104,105,32,
+        120,32,108,116,32,110,111,116,32,109,101,101,116,32,59,10]));
+}
+
+/// Exactly i words have been consumed before this separator. The rest
+/// is the actual scanner's result on the unchanged source at offset k.
+spec fn predicate_cursor(s: Seq<u8>, i: int, k: int) -> bool {
+    let v = native_spans(s,0);
+    0 <= i <= v.len() && v.skip(i) == native_spans(s,k)
+}
+
+#[verifier::spinoff_prover]
+proof fn predicate_next(s: Seq<u8>, i: int, a: int, b: int)
+    requires row_alphabet(s), predicate_cursor(s,i,a-1), 0 < a < b < s.len(),
+        whitespace(s[a-1] as u64), whitespace(s[b] as u64), s[a] != b'#',
+        forall |j:int| a <= j < b ==> 33 <= (#[trigger] s[j]) <= 126,
+    ensures predicate_cursor(s,i+1,b), i < native_spans(s,0).len(),
+        native_spans(s,0)[i] == (a,b), entry_word(s,i) == s.subrange(a,b),
+{
+    lex_extent(s,a);
+    let j = lex_end(s,a);
+    if j < b { assert(33 <= s[j] <= 126); }
+    if j > b { assert(33 <= s[b] <= 126); }
+    assert(j == b);
+    reveal_with_fuel(native_spans,2);
+    let v = native_spans(s,0);
+    assert(v.skip(i) == seq![(a,b)] + native_spans(s,b));
+    assert(i < v.len());
+    assert(v[i] == v.skip(i)[0]);
+    assert forall |k:int| 0 <= k < native_spans(s,b).len() implies
+        #[trigger] v.skip(i+1)[k] == native_spans(s,b)[k] by {
+        assert(v.skip(i)[k+1] == v[i+1+k]);
+    }
+    assert(ext_equal(v.skip(i+1),native_spans(s,b)));
+}
+
+#[verifier::spinoff_prover]
+proof fn predicate_declaration(s: Seq<u8>)
+    requires row_alphabet(s), predicate_prefix(s),
+    ensures first_read_prefix(s), equality_prefix(s), next_declaration(s),
+        predicate_cursor(s,17,47), entry_word(s,9) == seq![b'f',b'n'],
+        entry_word(s,10) == seq![b'b',b'e',b't',b'w',b'e',b'e',b'n'],
+        entry_word(s,11) == seq![b'x'], entry_word(s,12) == seq![b'l',b'o'],
+        entry_word(s,13) == seq![b'h',b'i'], entry_word(s,14) == seq![b'|'],
+        entry_word(s,15) == seq![b':'], entry_word(s,16) == entry_word(s,11),
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_prefix);
+    predicate_bytes(s);
+    body_head_spans(s);
+    assert(predicate_cursor(s,6,15)) by {
+        let v = native_spans(s,0);
+        assert(ext_equal(v.skip(6),native_spans(s,15)));
+    }
+    predicate_next(s,6,16,17);
+    predicate_next(s,7,18,20);
+    predicate_next(s,8,21,22);
+    predicate_next(s,9,23,25);
+    predicate_next(s,10,26,33);
+    predicate_next(s,11,34,35);
+    predicate_next(s,12,36,38);
+    predicate_next(s,13,39,41);
+    predicate_next(s,14,42,43);
+    predicate_next(s,15,44,45);
+    predicate_next(s,16,46,47);
+    assert(ext_equal(s.subrange(23,25),seq![b'f',b'n']));
+    assert(ext_equal(s.subrange(26,33),seq![b'b',b'e',b't',b'w',b'e',b'e',b'n']));
+    assert(ext_equal(s.subrange(34,35),seq![b'x']));
+    assert(ext_equal(s.subrange(36,38),seq![b'l',b'o']));
+    assert(ext_equal(s.subrange(39,41),seq![b'h',b'i']));
+    assert(ext_equal(s.subrange(42,43),seq![b'|']));
+    assert(ext_equal(s.subrange(44,45),seq![b':']));
+    assert(ext_equal(s.subrange(46,47),seq![b'x']));
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn predicate_words(s: Seq<u8>)
+    requires row_alphabet(s), predicate_prefix(s),
+    ensures first_read_prefix(s), equality_prefix(s), next_declaration(s), between_source(s),
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(predicate_prefix);
+    hide(predicate_cursor);
+    predicate_bytes(s);
+    predicate_declaration(s);
+    predicate_next(s,17,48,50);
+    predicate_next(s,18,51,53);
+    predicate_next(s,19,54,57);
+    predicate_next(s,20,58,60);
+    predicate_next(s,21,61,62);
+    predicate_next(s,22,63,65);
+    predicate_next(s,23,66,69);
+    predicate_next(s,24,70,74);
+    predicate_next(s,25,75,76);
+    assert(ext_equal(s.subrange(48,50),entry_word(s,12)));
+    assert(ext_equal(s.subrange(51,53),seq![b'l',b't']));
+    assert(ext_equal(s.subrange(54,57),seq![b'n',b'o',b't']));
+    assert(ext_equal(s.subrange(58,60),entry_word(s,13)));
+    assert(ext_equal(s.subrange(61,62),entry_word(s,11)));
+    assert(ext_equal(s.subrange(63,65),entry_word(s,18)));
+    assert(ext_equal(s.subrange(66,69),entry_word(s,19)));
+    assert(ext_equal(s.subrange(70,74),seq![b'm',b'e',b'e',b't']));
+    assert(ext_equal(s.subrange(75,76),seq![b';']));
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn predicate_diag(pos: u64)
+    ensures read_diag(pos).len() <= 43,
+{
+    crate::business_bounds::decimal_word(pos);
+}
+
+#[verifier::spinoff_prover]
+proof fn predicate_header_units(b: Plain, c: Plain, s: Seq<u8>)
+    requires between_source(s), entry_allocated(b,c,9,native_spans(s,0)[9].0 as u64),
+    ensures c.used <= b.used+45, signature_used(cells(entry_word(s,10))) == 29,
+        numbered_output(3,0).len() <= 48,
+{
+    hide(native_spans);
+    predicate_diag(native_spans(s,0)[9].0 as u64);
+    assert(cells(entry_word(s,10)).len() == 7);
+    assert(cells(signature_row()).len() == 5);
+    reveal_with_fuel(numbered_text,4);
+}
+
+#[verifier::spinoff_prover]
+proof fn predicate_binary_units(k: u64, d: u64)
+    requires k == 7 || k == 11, d <= 1,
+    ensures binary_cells(d,k) <= 70,
+{
+    crate::audit_rules::rule_width(k as int);
+    assert(rule_expr(k as int).len() <= 25);
+}
+
+#[verifier::spinoff_prover]
+proof fn predicate_calls(s: Seq<u8>)
+    requires between_source(s),
+    ensures function_text(cells(entry_word(s,19)),0,1).len() == 17,
+        function_text(cells(entry_word(s,23)),1,1).len() == 17,
+{
+    hide(entry_word);
+    hide(native_spans);
+    reveal_with_fuel(function_native_args,2);
+}
+
+/// Bound the fresh cells, including diagnostics on successful words.
+/// The positions need not be replaced by sample offsets.
+#[verifier::spinoff_prover]
+proof fn predicate_body_units(s: Seq<u8>)
+    requires between_source(s),
+    ensures walk_sum(s,17,1,3,between_ops()).used <= 800,
+{
+    hide(native_spans);
+    hide(entry_word);
+    hide(binary_cells);
+    hide(read_diag);
+    hide(read_cells);
+    hide(binary_text);
+    hide(read_text);
+    hide(cells);
+    hide(function_text);
+    hide(between_source);
+    predicate_calls(s);
+    let v = native_spans(s,0);
+    read_space(v[17].0 as u64,1,1);
+    read_space(v[20].0 as u64,1,2);
+    read_space(v[21].0 as u64,2,0);
+    predicate_diag(v[18].0 as u64);
+    predicate_diag(v[19].0 as u64);
+    predicate_diag(v[22].0 as u64);
+    predicate_diag(v[23].0 as u64);
+    predicate_diag(v[24].0 as u64);
+    predicate_binary_units(11,0);
+    predicate_binary_units(11,1);
+    predicate_binary_units(7,0);
+    reveal_with_fuel(walk_sum,10);
+}
+}
+
+verus! {
+/// This is an observation about the bytes of the actual Text operand.
+/// Neither token positions nor a parse result are supplied by the caller.
+pub(super) open spec fn predicate_column(fs: Seq<Function>, bytes: Seq<u8>) -> bool {
+    &&& 18 < fs.len() && fs[18].code@.len() > 0
+    &&& match fs[18].code@[0].kind {
+        Kind::Text { start, end } => start <= end <= bytes.len()
+            && predicate_prefix(bytes.subrange(start as int,end as int)),
+        _ => false,
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn predicate_from_text(fs: Seq<Function>, bytes: Seq<u8>, source: Seq<u8>,
+    wrapper: Seq<u8>, header: Seq<u8>)
+    requires machine_code(fs,bytes,source,wrapper,header),
+        predicate_column(fs,bytes) || (first_read_prefix(source+wrapper) && equality_prefix(source+wrapper)),
+        row_alphabet(source+wrapper),
+    ensures first_read_prefix(source+wrapper), equality_prefix(source+wrapper),
+        predicate_column(fs,bytes) ==> next_declaration(source+wrapper) && between_source(source+wrapper),
+{
+    hide(first_read_prefix);
+    hide(equality_prefix);
+    hide(next_declaration);
+    hide(between_source);
+    hide(row_alphabet);
+    hide(arithmetic_code);
+    hide(native_tail_code);
+    if !predicate_column(fs,bytes) { return; }
+    assert(predicate_prefix(source)) by {
+        match fs[18].code@[0].kind {
+            Kind::Text { start,end } => {
+                assert(source == bytes.subrange(start as int,end as int));
+            },
+            _ => {},
+        }
+    }
+    assert(ext_equal((source+wrapper).take(77),source.take(77)));
+    predicate_words(source+wrapper);
+}
+
+pub(super) open spec fn predicate_result(fs: Seq<Function>, bytes: Seq<u8>, m: Machine,
+    p: Plain, s: Seq<u8>, n: nat, q: Plain, b: Plain, r: Plain) -> bool {
+    let f = p.l[12] as int;
+    let more = 26 < native_spans(s,0).len();
+    let steps = if more {8464nat} else {8467nat};
+    &&& p.run(fs,bytes,8236) == Turn::Go(q) && p.run(fs,bytes,8458) == Turn::Go(b)
+    &&& q.h[41] == (p.h[41]+walk_header_text(s))+walk_sum(s,17,1,3,between_ops()).text
+    &&& q.l[8] == p.l[5]+11 && q.l[9] == 3 && cross_input(q,s,25) && cross_ok(q)
+    &&& cross_written(q,b,s,25) && b.l[6] == 52 && b.rest == p.rest
+    &&& r.h[f] == seq![(p.l[5]+2) as u64,(p.l[5]+11) as u64] && r.h[f+1] == seq![1u64,3]
+    &&& r.h[41] == q.h[41]+seq![115u64,48,125,10] && r.h.len() <= p.h.len()+62
+    &&& r.used <= p.used+1252 && within(500_000_000,r)
+    &&& (if more {
+        r == (Plain { pc:17, paid:p.paid+14161, ..b })
+    } else {
+        match p.rest {
+            Frames::Above { l, rest, .. } =>
+                r == (Plain { id:28, pc:42, depth:3, paid:p.paid+14162,
+                    x:Words::Put(0,Box::new(Words::Empty)), l, rest:*rest, ..b }),
+            Frames::Bottom => false,
+        }
+    })
+    &&& p.run(fs,bytes,steps) == Turn::Go(r)
+    &&& surely(fs,bytes,500_000_000,m,n+steps,Turn::Go(r))
+    &&& exists |z:Plain| poised(fs,500_000_000,m,z)
+        && #[trigger] z.run(fs,bytes,n) == Turn::Go(p)
+        && z.run(fs,bytes,n+steps) == Turn::Go(r)
+}
+
+pub(super) open spec fn predicate_run(fs: Seq<Function>, bytes: Seq<u8>, m: Machine,
+    p: Plain, s: Seq<u8>, n: nat) -> bool {
+    exists |q:Plain,b:Plain,r:Plain| #[trigger] predicate_result(fs,bytes,m,p,s,n,q,b,r)
+}
+
+/// Carry the endpoint to the real host relation at the original quota.
+/// Both branches use the exact same suspended caller and initial witness.
+#[verifier::spinoff_prover]
+proof fn predicate_link(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Machine,
+    z: Plain, a: Plain, p: Plain, s: Seq<u8>, table: Seq<u8>, n: nat)
+    requires poised(fs,500_000_000,m,z), z.run(fs,bytes,n) == Turn::Go(p),
+        comparison(a,p,s,table), table.len() == GENESIS_BYTES, carried_layout(p),
+        cross_code(fs,bytes), start_code(fs,bytes,w), walk_code(fs,bytes,w),
+        cross_input(p,s,8), cross_ok(p), first_pending(p,s), between_source(s),
+    ensures predicate_run(fs,bytes,m,p,s,n),
+{
+    hide(Plain::run);
+    hide(poised);
+    hide(surely);
+    hide(cross_code);
+    hide(start_code);
+    hide(walk_code);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(cross_written);
+    hide(walk_sum);
+    hide(walk_header_text);
+    hide(between_ops);
+    hide(between_source);
+    hide(first_pending);
+    hide(native_spans);
+    hide(body_tables);
+    hide(entries);
+    hide(binary_text);
+    let (l,rest) = match p.rest {
+        Frames::Above { l, rest, .. } => (l,*rest),
+        Frames::Bottom => { assert(false); (seq![],Frames::Bottom) },
+    };
+    let (q,b,r) = walk_between(fs,bytes,w,p,s,l,rest);
+    let steps = if 26 < native_spans(s,0).len() {8464nat} else {8467nat};
+    crate::business_bounds::genesis_table_fits();
+    assert(within(500_000_000,r));
+    assert(p.run(fs,bytes,steps) == Turn::Go(r));
+    z.chain(fs,bytes,n,p,steps);
+    carry(fs,bytes,500_000_000,m,z,Turn::Go(r),n+steps);
+    assert(predicate_result(fs,bytes,m,p,s,n,q,b,r));
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn predicate_after(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, text: Seq<u8>,
+    table: Seq<u8>, m: Machine, z: Plain, a: Plain, p: Plain, n: nat)
+    requires comparison(a,p,text,table), first_pending(p,text), carried_layout(p), named_at(p.h,7,names()),
+        read_head_code(fs,bytes), first_body_code(fs,bytes), nt_helpers(fs),
+        row_alphabet(text), first_read_prefix(text), equality_prefix(text),
+        table.len() == GENESIS_BYTES, poised(fs,500_000_000,m,z), z.run(fs,bytes,n) == Turn::Go(p),
+    ensures cross_input(p,text,8), cross_ok(p),
+        semi_code(fs,bytes) && register_code(fs) ==> cross_code(fs,bytes),
+        next_declaration(text) && semi_code(fs,bytes) && register_code(fs)
+            ==> published_first(fs,bytes,text,table,m,a,p,n),
+        between_source(text) && semi_code(fs,bytes) && register_code(fs)
+            && start_code(fs,bytes,w) && walk_code(fs,bytes,w) ==> predicate_run(fs,bytes,m,p,text,n),
+{
+    hide(Plain::run);
+    hide(poised);
+    hide(comparison);
+    hide(first_pending);
+    hide(carried_layout);
+    hide(named_at);
+    hide(read_head_code);
+    hide(first_body_code);
+    hide(nt_helpers);
+    hide(row_alphabet);
+    hide(first_read_prefix);
+    hide(equality_prefix);
+    hide(next_declaration);
+    hide(between_source);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(cross_code);
+    hide(semi_code);
+    hide(register_code);
+    hide(start_code);
+    hide(walk_code);
+    hide(published_first);
+    hide(predicate_run);
+    cross_initial(fs,bytes,a,p,text,table);
+    if semi_code(fs,bytes) && register_code(fs) {
+        if next_declaration(text) {
+            ordinary_semicolon(fs,bytes,text,table,m,z,a,p,n);
+        }
+        if between_source(text) && start_code(fs,bytes,w) && walk_code(fs,bytes,w) {
+            predicate_link(fs,bytes,w,m,z,a,p,text,table,n);
+        }
+    }
 }
 }
