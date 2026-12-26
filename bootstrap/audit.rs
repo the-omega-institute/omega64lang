@@ -120,10 +120,80 @@ fn binding_error(error: omega64lang_core::procedure_render::BindingFault, user: 
     }
 }
 
-// verus-boundary 9d4d8709225bb4b62838f467abe346d41770346d498c27ee9ea65dbe60efbf44 解析一次输入并传递同一函数图、源、完整文件和用户区起点。
+// Independent of the source being audited. Only the proof block is erased.
+// A stopped model is represented in the generated runtime by this exact
+// diagnostic and exit. Their OS effects are outside the numeric proof.
+// verus-boundary 4aad39cd4bd8b5c4a08196be2bb205d472074d10c2bb515d686b059c76d45139 从已核验方法原文去掉唯一证明块，将停机映射到固定的诊断和退出文字。主机负责源码布局与映射。
+fn binary_method() -> Result<String, String> {
+    use omega64lang_core::audit_rules::single_annotation;
+    let model = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
+    let invalid = "invalid H::binary proof projection";
+    let start = model.find("\nfn binary(").ok_or(invalid)? + 1;
+    let body = model[start..].strip_suffix("}\n").ok_or(invalid)?;
+    let mut method = String::with_capacity(body.len());
+    let mut proof = false;
+    let mut stop = false;
+    for line in body.split_inclusive('\n') {
+        if let Some(block) = line.strip_prefix("proof! ") {
+            let block = block.strip_suffix('\n').ok_or(invalid)?;
+            if proof || !single_annotation(block.as_bytes(), b'{', b'}') {
+                return Err(invalid.into());
+            }
+            proof = true;
+        } else if line == "{self.stopped=true;return 0;}\n" {
+            if stop || !proof {
+                return Err(invalid.into());
+            }
+            stop = true;
+            method.push_str(concat!(
+                "eprintln!(\"{}\",String::from_utf8_lossy(&[100,105,118,105,115,105,111,110,32,98,121,32,122,101,114,111,]));\n",
+                "std::process::exit(1);\n",
+            ));
+        } else {
+            if line.contains("self.") || line.contains("#[") || line.contains("proof!") {
+                return Err(invalid.into());
+            }
+            method.push_str(line);
+        }
+    }
+    if !stop { return Err(invalid.into()); }
+    Ok(method)
+}
+
+// The self compiler emits one impl H, then binary immediately before op.
+// Recognize the generator's standalone boundary lines, not arbitrary Rust.
+// verus-boundary 349cc34c80904a34bf04ebc8c8573e8ab01185053c1f88952b4528ae3a22aa01 在生成器的行格式中定位方法与边界，交给已核验的首差判据，使用完整文件坐标。
+fn check_binary(prefix: &[u8]) -> Result<(), String> {
+    let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous H::binary boundaries");
+    let mut owner = false;
+    let mut method = None;
+    let mut end = None;
+    let mut offset = 0;
+    for (row, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
+        if line == b"impl H{\n" {
+            if owner { return Err(invalid(offset)); }
+            owner = true;
+        } else if line.starts_with(b"fn binary(") {
+            if !owner || method.is_some() { return Err(invalid(offset)); }
+            method = Some((row + 1, offset));
+        } else if line.starts_with(b"fn op(") {
+            if method.is_none() || end.is_some() { return Err(invalid(offset)); }
+            end = Some(offset);
+        }
+        offset += line.len();
+    }
+    let (row, start) = method.ok_or_else(|| invalid(offset))?;
+    let actual = &prefix[start..end.ok_or_else(|| invalid(offset))?];
+    compare_at("program.rs H::binary", binary_method()?.as_bytes(), actual, row, start)
+}
+
+// verus-boundary 919a125f1181eac8bbc29f1f6640e7d174a6a453d247a8f542ddb27ae5cdb46f 传递同一函数图、源、完整文件和用户区起点，重放成功后对同一前缀独立核对数值方法。
 fn audit(input: &[u8], rust: &[u8], nodes: &[u8]) -> Result<replay::Run, String> {
     let program = source::parse(input)?;
-    replay::audit(&program, input, rust, user_offset(rust)?, nodes)
+    let start = user_offset(rust)?;
+    let run = replay::audit(&program, input, rust, start, nodes)?;
+    check_binary(&rust[..start])?;
+    Ok(run)
 }
 
 // verus-boundary 23e8d996249aa0e19ef9bc693e80644cfd9a4385c91d50cd4dfaf74676f9beed 从操作系统路径读取原始字节，最多读取上限加一字节，超限或打开、读取失败时返回路径和错误。

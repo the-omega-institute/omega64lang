@@ -336,26 +336,30 @@ fn replay_requires_self_outputs_and_zero_return() {
 
 #[test]
 fn audit_checks_nodes_after_a_matching_rust_output() {
-    // Keep compile_self's user-code generation, with a short known runtime
-    // prefix. The independent renderer supplies the expected bytes for each
-    // mutated source, so the first mismatch can only occur after replay.
+    // Render the same runtime from the source and the fixture, including
+    // the wrong operator case. Replay alone would accept both versions.
     let compiler = concat!(
         include_str!("../predicates.o64"),
         include_str!("../words.o64"),
         include_str!("../self.o64"),
         include_str!("../compile.o64"),
-    ).replacen("rust runtime drop", "rust `// runtime` output_line drop", 1);
+    );
+    let method = super::binary_method().unwrap();
+    let changed = method.replacen("a^b", "a|b", 1);
     let save = "`program.nodes` nodes save";
-    for (replacement, expected) in [
-        (save, None),
-        ("", Some("replay did not save program.nodes")),
-        ("`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
+    for (body, replacement, expected) in [
+        (&method, save, None),
+        (&method, "", Some("replay did not save program.nodes")),
+        (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
+        (&changed, save, Some("program.rs H::binary: line ")),
     ] {
+        let prefix = format!("impl H{{\n{body}fn op(&mut self,mut r0:u64,)->u64{{\n0}}\n}}\n");
+        let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
         let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
         let input = text.as_bytes();
         let program = source::parse(input).unwrap();
         let (user, nodes) = source::render(&program, input, super::ARTIFACT_LIMIT).unwrap();
-        let rust = [b"// runtime\n".as_slice(), &user].concat();
+        let rust = [prefix.as_bytes(), &user].concat();
         let result = audit(input, &rust, &nodes);
         if let Some(prefix) = expected {
             let err = result.err().unwrap();
@@ -2238,5 +2242,39 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
         );
         assert_eq!((root.segment.ordinal(), root.segment.rows()), (1, 0));
         assert_saved_prefix(&root, INPUT);
+    }
+}
+
+#[test]
+fn binary_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
+    let expected = super::binary_method().unwrap();
+    let prefix = format!("header\nimpl H{{\n{expected}fn op(&mut self,mut r0:u64,)->u64{{\n");
+    super::check_binary(prefix.as_bytes()).unwrap();
+    for (from, to) in [("a^b", "a|b"), ("exit(1)", "exit(0)"), ("100,105,118", "100,105,119"),
+                       ("b<64", "b<63"), ("s0}\nfn op", "fn op")] {
+        let changed = prefix.replacen(from, to, 1);
+        let first = prefix.bytes().zip(changed.bytes()).position(|(a,b)| a != b).unwrap();
+        let line = prefix[..first].bytes().filter(|&b| b == b'\n').count() + 1;
+        let err = super::check_binary(changed.as_bytes()).unwrap_err();
+        assert!(err.starts_with(&format!("program.rs H::binary: line {line}, byte {first}:")), "{err}");
+    }
+    super::check_binary(prefix.as_bytes()).unwrap();
+}
+
+#[test]
+fn binary_method_requires_ordered_unique_boundaries_before_user_functions() {
+    let method = super::binary_method().unwrap();
+    let owner = "impl H{\n";
+    let next = "fn op(&mut self,mut r0:u64,)->u64{\n";
+    for prefix in [
+        format!("{method}{next}"), format!("{owner}{next}"), format!("{owner}{method}"),
+        format!("{owner}{owner}{method}{next}"), format!("{owner}{method}{next}{method}"),
+        format!("{owner}{method}{next}{next}"), format!("{owner}{next}{method}"),
+        format!("{method}{owner}{next}"),
+    ] {
+        let file = format!("{prefix}// o64 user functions\n{owner}{method}{next}");
+        let rust = file.as_bytes();
+        let err = super::check_binary(&rust[..super::user_offset(rust).unwrap()]).unwrap_err();
+        assert!(err.starts_with("program.rs: byte "), "{err}");
     }
 }

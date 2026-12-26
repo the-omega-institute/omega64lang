@@ -25,6 +25,14 @@ This requires Linux with libc and filesystem support for that operation.
 Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
+Before rustc builds each generation, the auditor compares the complete
+`H::binary` method with the [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
+Verus checks operations 0 through 11 on two words, including division
+and remainder by zero. The host locates the method in the generated line
+format, removes the proof and maps a stopped computation to the exact
+diagnostic and process exit. Calling conventions, the rest of the runtime
+and the effects of rustc and the OS are outside this method proof.
+
 The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output
 byte including the runtime. The verified closure checks scalar and mixed

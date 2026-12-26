@@ -60,6 +60,7 @@ B 或 C + 业务程序 -> 行图 -> program.rs、program.nodes、program.mm0、p
 用 `cargo build --locked --release --bin omega64-audit` 可独立构建审计器。
 运行 `target/release/omega64-audit 交付目录/compiler.o64 交付目录/C` 复核源图与执行。
 审计器独立解析源码，先核对全部节点与用户函数文本，再重放控制流、核对含运行时前缀的全部字节，并从段内实际节点、三个实参与来源行核验闭合结果。
+每代调用 rustc 前，审计器还会将整个 `H::binary` 方法与[独立模型](crates/omega64lang-core/src/procedure_render/binary.rs)逐字节比对。Verus 核对两个字上编号 0 至 11 的运算及除法和取余的零除数分支。主机按生成器的行格式定位方法，去掉证明块，把停机映射到固定的诊断和退出文字。调用者取参、其余运行时以及 rustc 和操作系统的实际行为另验。
 分段接续、内存、分支、输入输出和 Rust 语义仍依赖外部检查或工具。
 相同产物可能共有错误。业务语义由 omega64mmX 的独立预期与核验器另验。
 [路线图](https://github.com/the-omega-institute/omega64lang/issues/21) 记录故障对照与实测。
