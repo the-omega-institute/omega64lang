@@ -15131,3 +15131,244 @@ pub(super) proof fn mixed_finish(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p
     r
 }
 }
+
+verus! {
+/// The parser uses a prefix index, whereas the renderer removes the
+/// last digit. The same argument works for noncanonical decimal words.
+proof fn literal_prefix(w: Seq<u8>, n: int)
+    requires 0 <= n <= w.len(),
+        forall |j:int| 0 <= j < w.len() ==> 48 <= #[trigger] w[j] <= 57,
+    ensures crate::numeral(w,0,n,10) == crate::business_render::decimal_value(w.take(n)),
+    decreases n,
+{
+    if n > 0 {
+        literal_prefix(w,n-1);
+        assert(ext_equal(w.take(n).drop_last(),w.take(n-1)));
+        assert(w.take(n).last() == w[n-1]);
+        assert(48 <= w[n-1] <= 57);
+    }
+}
+
+/// A fixed canonical literal satisfies the production test and has the
+/// intended value, irrespective of the height at which it will be emitted.
+proof fn literal_roundtrip(v: u64)
+    ensures crate::number_valid(decimal(v),0,10),
+        0 < decimal(v).len(), 48 <= decimal(v)[0] <= 57,
+        crate::numeral(decimal(v),0,decimal(v).len() as int,10) == v,
+{
+    crate::business_render::decimal_law(v);
+    let w = decimal(v);
+    literal_prefix(w,w.len() as int);
+    assert(ext_equal(w.take(w.len() as int),w));
+    assert forall |j:int| 0 <= j < w.len() implies
+        crate::ascii_digit(#[trigger] w[j] as u64) < 10 by {
+        assert(48 <= w[j] <= 57);
+    }
+}
+}
+
+verus! {
+/// Only source content and incoming handles. In particular the repeated
+/// occurrences of "word" and "m_swap" do not use their declaration handles.
+pub(super) open spec fn transpose_source(s: Seq<u8>) -> bool {
+    &&& s.len() <= u64::MAX && 65 < native_spans(s,0).len()
+    &&& entry_word(s,1) == seq![b'n',b'o',b't']
+    &&& entry_word(s,10) == seq![b'b',b'e',b't',b'w',b'e',b'e',b'n']
+    &&& entry_word(s,27) == seq![b'm',b'_',b's',b'w',b'a',b'p']
+    &&& entry_word(s,52) == swap_slot(0) && entry_word(s,55) == entry_word(s,52)
+    &&& entry_word(s,56) == seq![b'7']
+    &&& entry_word(s,57) == seq![b'4',b'7',b'8',b'5',b'1',b'4',b'7',b'6',b'1',b'9',b'6',b'3',b'9',b'3',b'1',b'3',b'0']
+    &&& entry_word(s,58) == entry_word(s,27)
+    &&& entry_word(s,59) == seq![b'1',b'4']
+    &&& entry_word(s,60) == seq![b'2',b'2',b'5',b'1',b'7',b'6',b'5',b'4',b'5',b'4',b'4',b'7',b'1',b'1',b'6']
+    &&& entry_word(s,61) == entry_word(s,27)
+    &&& entry_word(s,62) == seq![b'2',b'8']
+    &&& entry_word(s,63) == seq![b'4',b'0',b'4',b'2',b'3',b'2',b'2',b'1',b'6',b'0']
+    &&& entry_word(s,64) == entry_word(s,27)
+    &&& entry_word(s,65) == seq![b';']
+}
+
+pub(super) open spec fn transpose_slots(p: Plain) -> bool {
+    let t = p.l[5] as int;
+    &&& p.h[p.l[10] as int] == entry_names(p.l[5],50,1,1)
+    &&& p.h[p.l[12] as int] == seq![(t+2) as u64,(t+11) as u64,(t+28) as u64]
+    &&& p.h[p.l[13] as int] == seq![1u64,3,3]
+}
+
+spec fn transpose_tables(p: Plain, s: Seq<u8>) -> bool {
+    let v = p.h[p.l[10] as int];
+    let f = p.h[p.l[12] as int];
+    &&& v.len() == 1 && p.h[v[0] as int] == cells(swap_slot(0))
+    &&& f.len() == 3 && p.h[f[0] as int].len() == 3 && p.h[f[1] as int].len() == 7
+    &&& p.h[f[2] as int] == cells(entry_word(s,27)) && p.h[p.l[13] as int][2] == 3
+}
+
+#[verifier::spinoff_prover]
+proof fn transpose_bindings(p: Plain, s: Seq<u8>)
+    requires walk_frame(p,s), transpose_source(s), transpose_slots(p),
+    ensures transpose_tables(p,s),
+{
+    hide(named_at);
+    hide(entries);
+    hide(native_spans);
+    let t = p.l[5] as int;
+    assert(lex_pair(p.h,t,s,2,t+2,native_spans(s,0)[1]));
+    assert(lex_pair(p.h,t,s,20,t+11,native_spans(s,0)[10]));
+    assert(lex_pair(p.h,t,s,54,t+28,native_spans(s,0)[27]));
+    assert(lex_pair(p.h,t,s,104,t+53,native_spans(s,0)[52]));
+}
+
+#[verifier::spinoff_prover]
+proof fn transpose_spellings(s: Seq<u8>)
+    requires transpose_source(s),
+    ensures entry_word(s,56) == decimal(7), entry_word(s,57) == decimal(47851476196393130),
+        entry_word(s,59) == decimal(14), entry_word(s,60) == decimal(225176545447116),
+        entry_word(s,62) == decimal(28), entry_word(s,63) == decimal(4042322160),
+        entry_word(s,56).len()+entry_word(s,57).len()+entry_word(s,59).len()
+            +entry_word(s,60).len()+entry_word(s,62).len()+entry_word(s,63).len() == 47,
+{
+    hide(entry_word);
+    reveal_with_fuel(decimal,17);
+}
+}
+
+verus! {
+#[verifier::spinoff_prover]
+proof fn transpose_names(p: Plain, s: Seq<u8>, i: int)
+    requires transpose_tables(p,s), transpose_source(s), i == 58 || i == 61 || i == 64,
+    ensures mixed_valid(p,s,55,0,BodyStep::Word(WalkStep::Read(0))),
+        mixed_valid(p,s,i,3,BodyStep::Word(WalkStep::Call(2,3))),
+{
+    hide(entry_word);
+    hide(cross_identifier);
+    let v = p.h[p.l[10] as int];
+    let f = p.h[p.l[12] as int];
+    let key = cells(entry_word(s,27));
+    swap_identifier(0);
+    third_identifier(entry_word(s,27));
+    assert(key.len() == 6);
+    assert forall |j:int| 0 <= j < v.len() implies p.h[#[trigger] v[j] as int] != key by {
+        assert(p.h[v[j] as int].len() == 4);
+    }
+    assert forall |j:int| 0 <= j < 2 implies p.h[#[trigger] f[j] as int] != key by {
+        assert(j == 0 || j == 1);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn transpose_digit(p: Plain, s: Seq<u8>, i: int, d: u64, v: u64)
+    requires transpose_tables(p,s), s.len() <= u64::MAX,
+        0 <= i < native_spans(s,0).len(), entry_word(s,i) == decimal(v), d == 1 || d == 2,
+    ensures mixed_valid(p,s,i,d,BodyStep::Decimal),
+        body_change(s,i,d,1,BodyStep::Decimal).text == decimal_text(d,v),
+        body_change(s,i,d,1,BodyStep::Decimal).used <= 63 + entry_word(s,i).len(),
+        body_change(s,i,d,1,BodyStep::Decimal).text.len() == 12 + entry_word(s,i).len(),
+{
+    hide(entry_word);
+    hide(native_spans);
+    literal_roundtrip(v);
+    predicate_diag(native_spans(s,0)[i].0 as u64);
+    let a = p.h[p.l[10] as int];
+    assert forall |j:int| 0 <= j < a.len() implies ({
+        let name = p.h[#[trigger] a[j] as int];
+        0 < name.len() && 97 <= name[0] <= 122
+    }) by {
+        assert(j == 0 && p.h[a[j] as int][0] == 119);
+    }
+}
+
+/// Two literals are pushed above the accumulated word. The three-argument
+/// call produces the sole argument to the next group.
+pub(super) open spec fn transpose_group(tail: Seq<BodyStep>) -> Seq<BodyStep> {
+    seq![BodyStep::Decimal,BodyStep::Decimal,BodyStep::Word(WalkStep::Call(2,3))]+tail
+}
+
+pub(super) open spec fn transpose_ops() -> Seq<BodyStep> {
+    seq![BodyStep::Word(WalkStep::Read(0))]+transpose_group(transpose_group(transpose_group(seq![])))
+}
+
+#[verifier::spinoff_prover]
+proof fn transpose_call(s: Seq<u8>, i: int)
+    requires transpose_source(s), i == 58 || i == 61 || i == 64,
+    ensures body_change(s,i,3,1,BodyStep::Word(WalkStep::Call(2,3))).text.len() == 26,
+        body_change(s,i,3,1,BodyStep::Word(WalkStep::Call(2,3))).used <= 74,
+{
+    hide(entry_word);
+    hide(native_spans);
+    predicate_diag(native_spans(s,0)[i].0 as u64);
+    reveal_with_fuel(function_native_args,4);
+}
+}
+
+verus! {
+/// Only the static source and table information is required. The effect
+/// on the stack, including the arity of each call, follows from that data.
+/// Six digit strings contribute 47 bytes. Allowing diagnostic offsets
+/// up to u64::MAX costs at most 62 + (6*63 + 47) + 3*74 cells.
+/// The charge bound is 472 + (6*579 + 47*230) + 3*1283.
+#[verifier::spinoff_prover]
+proof fn transpose_plan(p: Plain, s: Seq<u8>)
+    requires transpose_tables(p,s), transpose_source(s),
+    ensures mixed_plan(p,s,55,0,1,transpose_ops()),
+        mixed_sum(s,55,0,1,transpose_ops()).height == 1,
+        mixed_sum(s,55,0,1,transpose_ops()).ticks == 18605,
+        mixed_sum(s,55,0,1,transpose_ops()).handles == 30,
+        mixed_sum(s,55,0,1,transpose_ops()).text.len() == 208,
+        mixed_sum(s,55,0,1,transpose_ops()).used <= 709,
+{
+    hide(entry_word);
+    hide(native_spans);
+    hide(mixed_valid);
+    hide(crate::numeral);
+    hide(read_diag);
+    hide(read_cells);
+    hide(function_text);
+    hide(decimal_text);
+    hide(cells);
+    hide(decimal);
+    transpose_spellings(s);
+    transpose_names(p,s,58);
+    transpose_names(p,s,61);
+    transpose_names(p,s,64);
+    transpose_digit(p,s,56,1,7);
+    transpose_digit(p,s,57,2,47851476196393130);
+    transpose_digit(p,s,59,1,14);
+    transpose_digit(p,s,60,2,225176545447116);
+    transpose_digit(p,s,62,1,28);
+    transpose_digit(p,s,63,2,4042322160);
+    transpose_call(s,58);
+    transpose_call(s,61);
+    transpose_call(s,64);
+    read_space(native_spans(s,0)[55].0 as u64,0,0);
+    assert(read_text(0,0).len() == 11) by { reveal(cells); reveal(decimal); }
+    reveal_with_fuel(mixed_plan,11);
+    reveal_with_fuel(mixed_sum,11);
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn transpose_body(fs: Seq<Function>, bytes: Seq<u8>, w: Parser,
+    p: Plain, s: Seq<u8>) -> (r: Plain)
+    requires mixed_code(fs,bytes,w), walk_frame(p,s), transpose_source(s), transpose_slots(p),
+        p.l[6] == 110, p.l[18] == 0, p.h[p.l[27] as int].len() == 0,
+        p.h.len()+52 <= u64::MAX,
+    ensures p.leads(fs,bytes,Turn::Go(r)), walk_saved(p,r), cross_input(r,s,65), cross_ok(r),
+        r.h[p.l[12] as int] == p.h[p.l[12] as int], r.h[p.l[13] as int] == p.h[p.l[13] as int],
+        body_changed(p,r,mixed_sum(s,55,0,1,transpose_ops())),
+        r.h[41].len() == p.h[41].len()+208, r.paid <= p.paid+18605,
+        r.h.len() == p.h.len()+30, r.used <= p.used+709,
+{
+    hide(mixed_plan);
+    hide(mixed_sum);
+    hide(mixed_code);
+    hide(walk_frame);
+    hide(walk_saved);
+    hide(Plain::leads);
+    hide(cross_input);
+    hide(cross_ok);
+    hide(entry_word);
+    hide(native_spans);
+    transpose_bindings(p,s);
+    transpose_plan(p,s);
+    mixed_finish(fs,bytes,w,p,s,55,transpose_ops())
+}
+}
