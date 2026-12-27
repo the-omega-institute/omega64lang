@@ -64,8 +64,6 @@
             "--crate-type=lib",
             "--no-cheating",
             "--no-external-by-default",
-            "--num-threads",
-            "2",
             "--output-json",
             "--time",
             "--compile",
