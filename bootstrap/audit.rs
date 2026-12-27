@@ -122,9 +122,9 @@ fn binding_error(error: omega64lang_core::procedure_render::BindingFault, user: 
 
 // A stopped model returns a fault. Generated code prints the diagnostic
 // at the first fault and exits. Only erase complete, single annotations.
-// verus-boundary b108f80195e60b66e2b0517e1bc40da41aba369af53d52bc377378b7aa0afa20 用单条注解判据投影固定源码，故障返回替换为对应诊断和退出文字，主机负责映射。
+// verus-boundary 1ca75fa66ee862269e4cc76377bcf0484a46300a6051afff3dcf60aeee7a15eb 主机按单条注解、首错与两处同目标容量调用的固定语句投影运行时文字。
 fn project_methods(
-    body: &str, diagnostics: &[(&str, &str)], counts: (usize, usize, usize),
+    body: &str, diagnostics: &[(&str, &str)], counts: (usize, usize, usize), shrink_targets: &[&str],
 ) -> Result<String, String> {
     use omega64lang_core::audit_rules::single_annotation;
     use std::fmt::Write;
@@ -132,6 +132,7 @@ fn project_methods(
     let mut out = String::with_capacity(body.len());
     let (mut contracts, mut proofs, mut returns) = (0, 0, 0);
     let mut stops = diagnostics.iter();
+    let mut shrink = shrink_targets.iter();
     for line in body.lines() {
         if let Some(attr) = line.strip_prefix('#') {
             if !attr.starts_with("[cfg_attr(verus_keep_ghost, verus_spec(")
@@ -144,8 +145,18 @@ fn project_methods(
                 return Err(invalid.into());
             }
             proofs += 1;
-        } else if line == "if self.fault!=0 {return 0;}" {
+        } else if line == "if self.fault!=0 {return 0;}" || line == "if self.fault!=0 {break;}" {
             returns += 1;
+        } else if line.starts_with("let a=s0;#[cfg(") {
+            // Verus checks the index. The standard library preserves the elements
+            // on return. Require both branches to name the same vector and index.
+            let field = shrink.next().ok_or(invalid)?;
+            let place = format!("self.{field}[a as usize]");
+            let call = format!("{place}.shrink_to_fit();");
+            if line != format!("let a=s0;#[cfg(verus_keep_ghost)] {{let _b=&{place};}} #[cfg(not(verus_keep_ghost))] {call}") {
+                return Err(invalid.into());
+            }
+            writeln!(out, "let a=s0;{call}").map_err(|_| invalid)?;
         } else if line.starts_with("{self.fault=") {
             let &(stop, message) = stops.next().ok_or(invalid)?;
             if line != stop { return Err(invalid.into()); }
@@ -162,44 +173,138 @@ fn project_methods(
             out.push('\n');
         }
     }
-    if (contracts, proofs, returns) != counts || stops.next().is_some() || out.is_empty() {
+    if (contracts, proofs, returns) != counts || stops.next().is_some()
+        || shrink.next().is_some() || out.is_empty() {
         return Err(invalid.into());
     }
     Ok(out)
 }
 
-// verus-boundary 7ae055a15daacafb589a7e91f25260bd4e99c88057ce0398afafa36915597b61 选取独立证明的方法体，按生成器固定格式分成连续区间。
-fn runtime_methods() -> Result<[String; 4], String> {
+// verus-boundary 7c6de0d4ff9bdb7b97fd3bb55de1c31d4a331eacb6a17ef9335d12fac95163dd 主机按顺序逐行映射文件名转换、文件数、重名判定和入队，核对保存方法的可见性位置。
+fn project_save(body: &str) -> Result<String, String> {
+    let invalid = "invalid save method projection";
+    // Only the model needs visibility from the parent module.
+    if body.matches("\npub(super)\nfn save_file(").count() != 1 {
+        return Err(invalid.into());
+    }
+    let methods = project_methods(body, &[
+        ("{self.fault=9;return 0;}", "invalid output name"),
+        ("{self.fault=9;return 0;}", "invalid output name"),
+        ("{self.fault=10;return 0;}", "output exceeds limit"),
+        ("{self.fault=13;return 0;}", "output exceeds 48 MiB"),
+        ("{self.fault=11;return 0;}", "duplicate output"),
+    ], (3, 19, 2), &[])?;
+    let calls = [
+        ("self.prepare_name(s0);", "let a=s0;self.name=self.heap[a as usize].iter().map(|&v|char::from(v as u8)).collect();\n"),
+        ("pub(super)", ""),
+        ("let s0=self.count();", "let s0=self.files.len() as u64;\n"),
+        ("let s0=self.has_key();", "let s0=u64::from(self.files.contains_key(&self.name));\n"),
+        ("self.enqueue();", "self.files.insert(self.name.clone(),std::mem::take(&mut self.pending));\n"),
+    ];
+    let mut out = String::with_capacity(methods.len());
+    let mut next = 0;
+    for line in methods.lines() {
+        if let Some(i) = calls.iter().position(|&(model, _)| line.contains(model)) {
+            if i != next || line != calls[i].0 { return Err(invalid.into()); }
+            out.push_str(calls[i].1);
+            next += 1;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if next != calls.len() { return Err(invalid.into()); }
+    Ok(out)
+}
+
+// verus-boundary 0220997152e257f081d05cec95a1d53ca62c716302cf5d93a0c7d571b16c14a9 主机按已证循环的同一目标和字节序恢复标准库文本复制，投影分派、表调用和首错原文。
+fn runtime_methods() -> Result<[String; 12], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
-    let (_, body) = numeric.split_once("\nimpl H {\n").ok_or(invalid)?;
-    // End exactly at the unconditional return of the <12 arm.
-    let body = body.strip_suffix("{proof!{assert(false);}0u64}\n}\n}\n").ok_or(invalid)?;
-    let mut stack = project_methods(body, &[
+    let (_, body) = numeric.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
+    // Remove only the impl brace. Keep the final return and brace of op.
+    let body = body.strip_suffix("}\n").ok_or(invalid)?;
+    if !body.ends_with("\nlet s0=0u64;\ns0}\n") { return Err(invalid.into()); }
+    // With table == 0 the load is unreachable. Keep the exact call in the
+    // generated text and require the proof of unreachability at that call.
+    let load = concat!(
+        "\n#[cfg(verus_keep_ghost)] let s0={proof!{assert(false);}0u64};",
+        "#[cfg(not(verus_keep_ghost))] let s0=self.read_into(s0,s1,);\n",
+    );
+    let (before, after) = body.split_once(load).ok_or(invalid)?;
+    // Verus checks the bytes up to the first fault. On complete packing,
+    // the generated program decodes them, writes the diagnostic and exits.
+    let (through_pack, end) = after.split_once("\n{self.fault=23;return 0;}\n").ok_or(invalid)?;
+    let diagnostic = concat!(
+        "let s0=u64::from(std::str::from_utf8(&self.pending).is_ok());\n",
+        "if s0!=0{\n",
+        "eprintln!(\"{}\",String::from_utf8_lossy(&self.pending));\n",
+        "}else{\n",
+        "eprintln!(\"{}\",String::from_utf8_lossy(&[105,110,118,97,108,105,100,32,116,101,120,116,]));\n",
+        "}\nstd::process::exit(1);\n",
+    );
+    let dispatch = format!("{before}\nlet s0=self.read_into(s0,s1,);\n{through_pack}\n{diagnostic}{end}");
+    let mut stack = project_methods(&dispatch, &[
         ("{self.fault=1;return 0;}", "step limit"),
         ("{self.fault=2;return 0;}", "stack limit"),
         ("{self.fault=3;return 0;}", "stack underflow"),
         ("{self.fault=4;return 0;}", "division by zero"),
-    ], (5, 1, 7))?;
+        ("{self.fault=7;return 0;}", "buffer limit"),
+        ("{self.fault=8;return 0;}", "invalid buffer"),
+        ("{self.fault=9;return 0;}", "invalid offset"),
+        ("{self.fault=11;return 0;}", "byte stream requires a byte destination"),
+        ("{self.fault=12;return 0;}", "invalid range"),
+        ("{self.fault=14;return 0;}", "unknown operation"),
+    ], (8, 13, 40), &[])?;
     let mut binary = stack.split_off(stack.find("\nfn binary(").ok_or(invalid)? + 1);
-    let arm = binary.split_off(binary.find("\nfn op(").ok_or(invalid)? + 1);
+    let mut fresh = binary.split_off(binary.find("\nfn fresh(").ok_or(invalid)? + 1);
+    let mut handle = fresh.split_off(fresh.find("\nfn handle(").ok_or(invalid)? + 1);
+    let text = fresh.split_off(fresh.find("\nfn text(").ok_or(invalid)? + 1);
+    // The proved loop widens each byte in order. The generated method
+    // relies on the standard iterator and Vec::extend for this same copy.
+    let copy = "\nlet a=s0;crate::buffer_rules::append_bytes(&mut self.heap[a as usize],l);\n";
+    let (before_copy, after_copy) = text.split_once(copy).ok_or(invalid)?;
+    if after_copy.contains("crate::buffer_rules::append_bytes") { return Err(invalid.into()); }
+    let text = format!("{before_copy}\nlet a=s0;self.heap[a as usize].extend(l.iter().copied().map(u64::from));\n{after_copy}");
+    let arm = handle.split_off(handle.find("\nfn op(").ok_or(invalid)? + 1);
 
     let buffers = include_str!("../crates/omega64lang-core/src/procedure_render/buffers.rs");
     let (_, body) = buffers.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
     let body = body.strip_suffix("}\n").ok_or(invalid)?;
-    let cells = project_methods(body, &[("{self.fault=5;return 0;}", "invalid byte")], (9, 7, 0))?;
-    Ok([stack, cells, binary, arm])
+    let mut cells = project_methods(body, &[
+        ("{self.fault=5;return 0;}", "invalid byte"),
+        ("{self.fault=6;return 0;}", "memory limit"),
+        ("{self.fault=5;return 0;}", "invalid byte"),
+        ("{self.fault=10;return 0;}", "invalid cut"),
+        ("{self.fault=5;return 0;}", "invalid byte"),
+    ], (23, 17, 5), &["bytes", "heap"])?;
+    let mut charge = cells.split_off(cells.find("\nfn charge(").ok_or(invalid)? + 1);
+    let mut append = charge.split_off(charge.find("\nfn append(").ok_or(invalid)? + 1);
+    let mut formatting = append.split_off(append.find("\nfn cut_data(").ok_or(invalid)? + 1);
+    let packing = formatting.split_off(formatting.find("\nfn pack(").ok_or(invalid)? + 1);
+
+    let saving = include_str!("../crates/omega64lang-core/src/procedure_render/save.rs");
+    let (_, body) = saving.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
+    let save = project_save(body.strip_suffix("}\n").ok_or(invalid)?)?;
+    Ok([stack, charge, fresh, text, handle, cells, append, formatting, packing, save, binary, arm])
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary b9d24fd0954fb65a2192274567b56e6220369e8e72dbe238d874ed7b57c517bd 按生成器的行格式定位数值、栈、计步与缓冲区方法，依序交给已核验的首差判据。
+// verus-boundary 4c2dac2d4551e243b8df3221dc38318371ef5af08e416903cf6100a11fd060b1 主机比较数值前缀和运行时各段，文本核对到 io_check 声明，分派核对到 publish 声明。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
+    // The bootstrap shares the numeric methods up to the business-only row wrapper.
+    let proved = omega64lang_core::business_runtime::proved_prefix()?;
+    let end = proved.find("\nfn m_row(").ok_or("missing numeric runtime boundary")? + 1;
+    compare("program.rs numeric", &proved.as_bytes()[..end], &prefix[..end.min(prefix.len())])?;
+
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
-    let labels: [&[u8]; 9] = [
+    let labels: [&[u8]; 18] = [
         b"impl H{\n", b"fn tick(", b"fn p(", b"fn take(", b"fn charge(",
-        b"fn stream_slot(", b"fn append(", b"fn binary(", b"fn op(",
+        b"fn fresh(", b"fn text(", b"fn io_check(", b"fn handle(", b"fn stream_slot(", b"fn append(", b"fn cut_data(",
+        b"fn pack(", b"fn filename(", b"fn save_file(", b"fn binary(", b"fn op(", b"fn publish(",
     ];
-    let mut positions = [(0, 0); 9];
+    // With a missing publish, diagnose a truncated op at EOF before rejecting the boundary.
+    let mut positions = [(0, prefix.len()); 18];
     let mut next = 0;
     let mut offset = 0;
     for (row, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -210,15 +315,25 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
         }
         offset += line.len();
     }
-    if next != labels.len() { return Err(invalid(offset)); }
-    let [stack, cells, binary, arm] = runtime_methods()?;
-    let [owner, tick, _, _, charge, stream, append, start, op] = positions;
+    if next < labels.len() - 1 { return Err(invalid(offset)); }
+    let [stack, fee, allocation, literal, lookup, cells, copying, formatting, packing, save, binary, arm] = runtime_methods()?;
+    let [owner, tick, _, _, charge, fresh, text, io, handle, stream, append, cut, pack, filename, _, start, op, publish] = positions;
     if tick.1 != owner.1 + labels[0].len() { return Err(invalid(tick.1)); }
     compare_at("program.rs H::tick/p/take", stack.as_bytes(), &prefix[tick.1..charge.1], tick.0, tick.1)?;
+    compare_at("program.rs H::charge", fee.as_bytes(), &prefix[charge.1..fresh.1], charge.0, charge.1)?;
+    compare_at("program.rs H::fresh", allocation.as_bytes(), &prefix[fresh.1..text.1], fresh.0, fresh.1)?;
+    compare_at("program.rs H::text", literal.as_bytes(), &prefix[text.1..io.1], text.0, text.1)?;
+    if !prefix[io.1..].starts_with(b"fn io_check(&mut self,mut r0:u64,)->u64{\n") { return Err(invalid(io.1)); }
+    compare_at("program.rs H::handle", lookup.as_bytes(), &prefix[handle.1..stream.1], handle.0, handle.1)?;
     compare_at("program.rs H::buffers", cells.as_bytes(), &prefix[stream.1..append.1], stream.0, stream.1)?;
+    compare_at("program.rs H::append/copy", copying.as_bytes(), &prefix[append.1..cut.1], append.0, append.1)?;
+    compare_at("program.rs H::cut/decimal", formatting.as_bytes(), &prefix[cut.1..pack.1], cut.0, cut.1)?;
+    compare_at("program.rs H::pack", packing.as_bytes(), &prefix[pack.1..filename.1], pack.0, pack.1)?;
+    compare_at("program.rs H::save", save.as_bytes(), &prefix[filename.1..start.1], filename.0, filename.1)?;
     compare_at("program.rs H::binary", binary.as_bytes(), &prefix[start.1..op.1], start.0, start.1)?;
-    let dispatch = &prefix[op.1..];
-    compare_at("program.rs H::op", arm.as_bytes(), &dispatch[..arm.len().min(dispatch.len())], op.0, op.1)
+    compare_at("program.rs H::op", arm.as_bytes(), &prefix[op.1..publish.1], op.0, op.1)?;
+    if !prefix[publish.1..].starts_with(b"fn publish(&mut self,)->u64{\n") { return Err(invalid(publish.1)); }
+    Ok(())
 }
 
 // verus-boundary ed902d1c393a66d67bff4505188289ee85402972a87f2b3f23425b0214617829 对同一输入和源图检查节点、用户区及整件重放，随后核对同一前缀中的独立运行时片段。

@@ -591,7 +591,7 @@ pub const LOCAL_GET: &[u8; 6] = &[b'h', b'.', b'p', b'(', b'r', b'['];
 pub const LOCAL_SET: &[u8; 2] = &[b'r', b'['];
 
 #[cfg(verus_keep_ghost)]
-use crate::business_render::{decimal, decimal_law, decimal_value};
+use crate::business_render::{decimal, decimal_law};
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -614,19 +614,32 @@ pub open spec fn local_node(op: Local) -> Seq<u8> {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+// Recover bytes at their original offsets before interpreting any digits.
+proof fn same_argument(prefix: Seq<u8>, a: Seq<u8>, b: Seq<u8>, suffix: Seq<u8>)
+    requires prefix + a + suffix == prefix + b + suffix,
+    ensures a == b,
+{
+    let left = prefix + a + suffix;
+    let right = prefix + b + suffix;
+    assert((prefix + a).len() == prefix.len() + a.len());
+    assert((prefix + b).len() == prefix.len() + b.len());
+    assert(left.len() == (prefix + a).len() + suffix.len());
+    assert(right.len() == (prefix + b).len() + suffix.len());
+    assert(a.len() == b.len());
+    assert_seqs_equal!(a, b, i => {
+        let k = prefix.len() + i;
+        assert(left[k] == (prefix + a)[k] == a[i]);
+        assert(right[k] == (prefix + b)[k] == b[i]);
+    });
+}
+
 proof fn same_decimal(prefix: Seq<u8>, x: u64, y: u64, suffix: Seq<u8>)
     requires prefix + decimal(x) + suffix == prefix + decimal(y) + suffix,
     ensures x == y,
 {
+    same_argument(prefix, decimal(x), decimal(y), suffix);
     decimal_law(x);
     decimal_law(y);
-    let a = prefix + decimal(x) + suffix;
-    let b = prefix + decimal(y) + suffix;
-    assert(a.len() == b.len());
-    assert(decimal(x).len() == decimal(y).len());
-    assert_seqs_equal!(a.skip(prefix.len() as int).take(decimal(x).len() as int), decimal(x));
-    assert_seqs_equal!(b.skip(prefix.len() as int).take(decimal(y).len() as int), decimal(y));
-    assert(decimal_value(decimal(x)) == decimal_value(decimal(y)));
 }
 
 proof fn local_tag(op: Local)
