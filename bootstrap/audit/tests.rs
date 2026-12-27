@@ -1,6 +1,8 @@
 use omega64lang_core::control::literal;
 use super::{audit, compare, source};
 
+const PUBLISH: &str = "fn publish(&mut self,)->u64{\n";
+
 const SELF: &[u8] = br#"fn main | : `program.rs` 1 save `program.nodes` 1 save 0 ;
 "#;
 
@@ -399,7 +401,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
         (&changed, save, Some("program.rs H::binary: line ")),
     ] {
-        let prefix = format!("{numbers}impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{body}{arm}0}}\n}}\n");
+        let prefix = format!("{numbers}impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{body}{arm}{PUBLISH}0}}\n}}\n");
         let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
         let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
         let input = text.as_bytes();
@@ -2295,7 +2297,7 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
 fn runtime_method_checks_the_complete_numeric_segment_before_dispatch() {
     let numbers = bootstrap_numbers();
     let [stack, charge, fresh, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
-    let suffix = format!("impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}0}}\n}}\n");
+    let suffix = format!("impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}{PUBLISH}0}}\n}}\n");
     let normal = format!("{numbers}{suffix}");
     super::check_runtime(normal.as_bytes()).unwrap();
     let changed = normal.replacen("fn m_valid(", "fn m_eval(", 1);
@@ -2317,7 +2319,7 @@ fn bootstrap_numbers() -> String {
 fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
     let [stack, charge, fresh, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
     let numbers = bootstrap_numbers();
-    let methods = format!("header\nimpl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}0}}\n}}\n");
+    let methods = format!("header\nimpl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}{PUBLISH}0}}\n}}\n");
     let prefix = format!("{numbers}{methods}");
     super::check_runtime(prefix.as_bytes()).unwrap();
     for (from, to, subject) in [
@@ -2396,6 +2398,13 @@ fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
         ("m_eval(a,b,c,d)", "m_valid(a,b,c,d)", "op"),
         ("m_valid(a,b,c,d)", "m_eval(a,b,c,d)", "op"),
         ("let s0=r7;\nlet s0=self.p(s0,);", "let s0=r6;\nlet s0=self.p(s0,);", "op"),
+        ("let s1=27u64;", "let s1=28u64;", "op"),
+        ("let s0=self.mode;\nlet s0=self.p(s0,);", "let s0=3u64;\nlet s0=self.p(s0,);", "op"),
+        ("let s0=27u64;\nlet s1=r0;", "let s0=28u64;\nlet s1=r0;", "op"),
+        ("117,110,107,110,111,119,110,32,111,112", "117,110,107,110,111,119,110,32,111,113", "op"),
+        ("exit(1);\n}\nlet s0=0u64;\ns0}\nfn publish", "exit(0);\n}\nlet s0=0u64;\ns0}\nfn publish", "op"),
+        ("s0}\nfn publish", "1u64}\nfn publish", "op"),
+        ("s0}\nfn publish", "s0}\nconst EXTRA:u64=0;\nfn publish", "op"),
     ] {
         let changed = format!("{numbers}{}", methods.replacen(from, to, 1));
         let first = prefix.bytes().zip(changed.bytes()).position(|(a,b)| a != b).unwrap();
@@ -2421,6 +2430,12 @@ fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
     let no_name = start.replacen("fn filename(", "fn missing(", 1);
     let no_save = start.replacen("fn save_file(", "fn missing(", 1);
     let numbers = bootstrap_numbers();
+    let invalid = |prefix: &str| {
+        let file = format!("{numbers}{prefix}// o64 user functions\n{start}{method}{arm}{PUBLISH}");
+        let rust = file.as_bytes();
+        let err = super::check_runtime(&rust[..super::user_offset(rust).unwrap()]).unwrap_err();
+        assert!(err.starts_with("program.rs: byte "), "{err}");
+    };
     for prefix in [
         format!("{stack}{next}{method}{arm}"), format!("{start}{arm}"), format!("{start}{method}"),
         format!("{owner}{start}{method}{arm}"), format!("{start}{method}{arm}{method}"),
@@ -2441,11 +2456,13 @@ fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
         format!("{owner}{stack}{next}{cells}{cells}{append}{method}{arm}"),
         format!("{owner}{stack}{next}{cells}{append}{append}{method}{arm}"),
         format!("{owner}{stack}{cells}{append}{method}{arm}"),
+        format!("{start}{method}{PUBLISH}{arm}"),
+        format!("{start}{method}{arm}{PUBLISH}0}}\n"),
     ] {
-        let file = format!("{numbers}{prefix}// o64 user functions\n{start}{method}{arm}");
-        let rust = file.as_bytes();
-        let err = super::check_runtime(&rust[..super::user_offset(rust).unwrap()]).unwrap_err();
-        assert!(err.starts_with("program.rs: byte "), "{err}");
+        invalid(&format!("{prefix}{PUBLISH}0}}\n"));
+    }
+    for boundary in ["", "fn publish(&self,)->u64{\n", "fn publish(&mut self,)->u64{0}\n"] {
+        invalid(&format!("{start}{method}{arm}{boundary}"));
     }
 }
 

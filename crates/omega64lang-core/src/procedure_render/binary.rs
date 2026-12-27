@@ -1,4 +1,4 @@
-//! Generated operations 0 through 26 on the same stack, heap and buffer views.
+//! Generated operations 0 through 27 on the same stack, heap and buffer views.
 //! Accesses and edits assume mode 3, no pending table load and enough frame operands.
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
@@ -83,6 +83,12 @@ spec fn dropped(&self,end:&H)->bool {
     &&& end.fuel+(if self.fuel<2 {self.fuel as int} else {2int})==self.fuel
     &&& end.fault==if self.fuel<2 {1u8} else if self.stack@.len()==0 {3u8} else {0u8}
     &&& end.stack@==if end.fault==0 {self.stack@.drop_last()} else {self.stack@}
+}
+spec fn read_mode(&self,end:&H)->bool {
+    &&& self.env(end) && end.heap==self.heap && end.heap@==self.heap@
+    &&& end.fuel+(if self.fuel<2 {self.fuel as int} else {2int})==self.fuel
+    &&& end.fault==if self.fuel<2 {1u8} else if self.stack@.len()==16384 {2u8} else {0u8}
+    &&& end.stack@==if end.fault==0 {self.stack@.push(self.mode)} else {self.stack@}
 }
 spec fn wrote(&self,end:&H,x:u64,y:u64,v:u64)->bool {
     &&& end.heap@.len()==self.heap@.len()
@@ -512,7 +518,7 @@ fn equal_values_distinct_sources(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f
     ensures r.0==DataFault::Host(old(s)@[b as int]),r.0!=DataFault::Host(old(s)@[b-1]),
         final(s)@==old(s)@.take(b as int),final(s)@.last()==old(s)@[b-1],*final(f)+2==*old(f),
 { fail_both(h,m,s,f,b) }
-spec fn operands(i:usize)->int {if i==25 || i==26 {4} else if i<=15 {arity(i as u64)} else if i==19 {3} else if i==22 || i==23 {1} else {2}}
+spec fn operands(i:usize)->int {if i==27 {0} else if i==25 || i==26 {4} else if i<=15 {arity(i as u64)} else if i==19 {3} else if i==22 || i==23 {1} else {2}}
 spec fn input(h:&H,q:RowPoint)->bool {
     &&& h.mode==3 && h.table==0 && h.fault==0
     &&& same(h,&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)
@@ -521,7 +527,7 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
     let a=q.active;
     let pc=a.vm.frame.pc as int;
     &&& a.id<fs.len() && pc<fs[a.id as int].code@.len()
-    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=26
+    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=27
     &&& a.vm.frame.base+operands(i)<=a.vm.stack.len()<=16384
     &&& exists |p:Positions| #[trigger] p.located(fs,bytes,a.id,files)
         && p.at[pc].live && p.emit[pc]
@@ -533,7 +539,7 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
 proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H)
     requires 0<=at<path.v.len(),visit(fs,bytes,files,path,at),
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
-        input(h,path.v[at]),12<=i<=26,path.v[at].active.kind(fs)==Kind::Op(i),
+        input(h,path.v[at]),12<=i<=27,path.v[at].active.kind(fs)==Kind::Op(i),
         path.v[at].active.vm.frame.base+operands(i)<=path.v[at].active.vm.stack.len(),
     ensures site(fs,bytes,files,path.v[at],i),h.bounded(),operands(i)<=h.stack@.len(),
         path.v[at].heaps.len()>0,
@@ -580,8 +586,8 @@ proof fn compare(h:&H,end:&H,q:RowPoint,next:&ReplayHeap,t:Seq<ReplayWord>,left:
     else {join_edit(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out,i as u64);}
 }
 // Unlike a buffer instruction, drop does not append a heap version.
-type DropResult = Result<(),DataFault<()>>;
-spec fn drop_aligned(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:DropResult)->bool {
+type IntrinsicResult = Result<(),DataFault<()>>;
+spec fn drop_aligned(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:IntrinsicResult)->bool {
     &&& h.dropped(end) && end.stack@==values(t) && end.fuel==left
     &&& out==if h.fuel<2 {Err(DataFault::Take(Fault::Fuel))}
         else if s.len()==0 {Err(DataFault::Take(Fault::Stack))} else {Ok(())}
@@ -590,7 +596,7 @@ spec fn drop_aligned(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,
 
 #[verifier::spinoff_prover]
 proof fn join_drop(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,base:usize,
-        slots:Seq<ReplayWord>,locals:Seq<ReplayWord>,f:usize,left:usize,out:DropResult)
+        slots:Seq<ReplayWord>,locals:Seq<ReplayWord>,f:usize,left:usize,out:IntrinsicResult)
     requires h.dropped(end),h.stack@==values(s),h.fuel==f,
         base<=s.len(),base<s.len() || s.len()==0,
         procedure::intrinsic_result(Kind::Op(22),h.mode,base,s,slots,f,t,locals,left,out),
@@ -611,7 +617,7 @@ proof fn join_drop(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,base:usize,
 
 // H.take sees the physical stack only. In a nonempty caller's frame
 // the callee needs its own operand before these two executions agree.
-fn drop_step(h:&mut H,s:&mut Vec<ReplayWord>,slots:&mut [ReplayWord],f:&mut usize,base:usize)->(out:DropResult)
+fn drop_step(h:&mut H,s:&mut Vec<ReplayWord>,slots:&mut [ReplayWord],f:&mut usize,base:usize)->(out:IntrinsicResult)
     requires old(h).fault==0,old(h).stack@==values(old(s)@),old(h).fuel==*old(f),
         base<=old(s)@.len()<=16384,base<old(s)@.len() || old(s)@.len()==0,
     ensures drop_aligned(old(h),final(h),old(s)@,final(s)@,*final(f),out),
@@ -624,7 +630,7 @@ fn drop_step(h:&mut H,s:&mut Vec<ReplayWord>,slots:&mut [ReplayWord],f:&mut usiz
 }
 
 #[verifier::spinoff_prover]
-fn empty_local_frame(h:&mut H,s:&mut Vec<ReplayWord>,slots:&mut [ReplayWord],f:&mut usize,b:usize)->(out:DropResult)
+fn empty_local_frame(h:&mut H,s:&mut Vec<ReplayWord>,slots:&mut [ReplayWord],f:&mut usize,b:usize)->(out:IntrinsicResult)
     requires old(h).fault==0,old(h).stack@==values(old(s)@),old(h).fuel==*old(f),*old(f)>=2,
         0<b<=16384,old(s)@.len()==b,
     ensures out==Err(DataFault::Take(Fault::Stack)),*final(f)+2==*old(f),final(h).fuel==*final(f),
@@ -634,6 +640,65 @@ fn empty_local_frame(h:&mut H,s:&mut Vec<ReplayWord>,slots:&mut [ReplayWord],f:&
     let _=h.op(22);
     proof {assert(ext_equal(old(s)@.take(b as int),old(s)@));}
     out
+}
+
+// Read mode needs no operands, even at an empty entry frame. The native
+// stack stores just the value. Replay must also clear the word's origin.
+spec fn mode_aligned(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:IntrinsicResult)->bool {
+    &&& h.read_mode(end) && end.stack@==values(t) && end.fuel==left
+    &&& out==if h.fuel==0 {Err(DataFault::Take(Fault::Fuel))}
+        else if h.fuel==1 {Err(DataFault::Output(Fault::Fuel))}
+        else if s.len()==16384 {Err(DataFault::Output(Fault::Stack))}
+        else {Ok(())}
+    &&& t==if out.is_ok() {s.push(ReplayWord{value:h.mode,origin:None})} else {s}
+}
+
+#[verifier::spinoff_prover]
+proof fn join_mode(h:&H,end:&H,s:Seq<ReplayWord>,t:Seq<ReplayWord>,base:usize,
+        slots:Seq<ReplayWord>,locals:Seq<ReplayWord>,f:usize,left:usize,out:IntrinsicResult)
+    requires h.read_mode(end),h.stack@==values(s),h.fuel==f,base<=s.len()<=16384,
+        procedure::intrinsic_result(Kind::Op(27),h.mode,base,s,slots,f,t,locals,left,out),
+    ensures mode_aligned(h,end,s,t,left,out),slots==locals,
+        crate::control::frame_prefix(s,t,base as nat),
+{
+    if f==0 {
+        assert(out==Err(DataFault::Take(Fault::Fuel)));
+        assert(ext_equal(s.take(s.len() as int),s));
+    } else if f==1 {
+        assert(out==Err(DataFault::Output(Fault::Fuel)));
+    } else if s.len()==16384 {
+        assert(out==Err(DataFault::Output(Fault::Stack)));
+    } else {
+        assert(out.is_ok());
+        assert(ext_equal(out.unwrap(),()));
+        assert(ext_equal(values(t),values(s).push(h.mode)));
+        assert(ext_equal(s.take(base as int),t.take(base as int)));
+    }
+}
+
+fn mode_step(h:&mut H,s:&mut Vec<ReplayWord>,slots:&mut [ReplayWord],f:&mut usize,base:usize)->(out:IntrinsicResult)
+    requires old(h).fault==0,old(h).stack@==values(old(s)@),old(h).fuel==*old(f),
+        base<=old(s)@.len()<=16384,
+    ensures mode_aligned(old(h),final(h),old(s)@,final(s)@,*final(f),out),
+        final(slots)@==old(slots)@,crate::control::frame_prefix(old(s)@,final(s)@,base as nat),
+{
+    let _=h.op(27);
+    let out=procedure::intrinsic_step(Kind::Op(27),h.mode,s,slots,base,f);
+    proof {join_mode(old(h),h,old(s)@,s@,base,old(slots)@,slots@,*old(f),*f,out);}
+    out
+}
+
+// The local transition allows a full stack. A recorded execution has
+// at most 127 suspended callers and at most 128 words in the active frame.
+#[verifier::spinoff_prover]
+proof fn live_prefix_bound(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,n:int)
+    requires 0<=n<path.v.len(),path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),visit(fs,bytes,files,path,n),
+    ensures path.v[n].callers.len()<=127,path.v[n].active.vm.frame.base<=16129,
+        path.v[n].active.vm.stack.len()<=16257,
+{
+    assert(path.v[0].active.vm.frame.base==0);
+    assert(path.v[n].active.vm.frame.depth==path.v[n].callers.len()+1);
+    assert(path.v[n].active.vm.frame.base<=127*path.v[n].callers.len());
 }
 
 spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H,end:&H)->bool {
@@ -649,6 +714,8 @@ spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,
     &&& end.fault==0 && end.fuel+paid(i)==h.fuel
     &&& if i==22 {
         r.heaps==q.heaps && drop_aligned(h,end,a.stack,b.stack,b.fuel,Ok(()))
+    } else if i==27 {
+        r.heaps==q.heaps && mode_aligned(h,end,a.stack,b.stack,b.fuel,Ok(()))
     } else {
         r.heaps==q.heaps.push(r.heaps.last()) && compared(h,end,q,&r.heaps.last(),b.stack,b.fuel,Ok(()),i)
     }
@@ -656,7 +723,7 @@ spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,
 #[verifier::spinoff_prover]
 fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
-    requires 12<=i<=22, 0<=at<path.v.len()-1,
+    requires (12<=i<=22 || i==27), 0<=at<path.v.len()-1,
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
         record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
         path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
@@ -672,6 +739,8 @@ fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u
         if i==22 {
             assert(q.record_step(fs,bytes,r,&path.seg[at],&path.seg[at+1]));
             assert(a.frame.base<a.stack.len());
+        } else if i==27 {
+            assert(a.frame.base<=a.stack.len());
         } else {
             assert(statement::buffer_action(fs,bytes,q,r));
             procedure::buffer_arity(Kind::Op(i));
@@ -680,6 +749,14 @@ fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u
         from_point(fs,bytes,files,path,at,i,h);
     }
     let _=h.op(i as u64);
+    if i==27 {
+        proof {
+            assert(q.record_step(fs,bytes,r,&path.seg[at],&path.seg[at+1]));
+            procedure::replay_mode();
+            join_mode(old(h),h,a.stack,b.stack,a.frame.base,q.active.slots,r.active.slots,a.fuel,b.fuel,Ok(()));
+        }
+        return;
+    }
     if i==22 {
         proof {
             procedure::replay_mode();
@@ -713,8 +790,11 @@ spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:
             && (forall |r:RowPoint| !(#[trigger] q.vm_step(fs,bytes,r)))
             && 3+crate::front_guard::vm_spent(fs,path.v,(path.v.len()-1) as nat)
                +(if a.fuel<2 {a.fuel as int}else{2int})+stop.fuel==path.budget,
-        Operation::Intrinsic(ans)=>i==22 && ans==Err(DataFault::Take(Fault::Fuel))
-            && stop.heap==q.heaps.last() && drop_aligned(h,end,a.stack,stop.stack,stop.fuel,ans),
+        Operation::Intrinsic(ans)=>stop.heap==q.heaps.last() && if i==27 {
+            a.stack.len()<=16257 && a.fuel<=1 && end.fault==1 && stop.fuel==0
+                && mode_aligned(h,end,a.stack,stop.stack,stop.fuel,ans)
+        } else {i==22 && ans==Err(DataFault::Take(Fault::Fuel))
+            && drop_aligned(h,end,a.stack,stop.stack,stop.fuel,ans)},
         Operation::Buffer(ans)=>i<=21 && ans.is_err() &&
             compared(h,end,q,&stop.heap,stop.stack,stop.fuel,ans,i),
         _=>false,
@@ -724,7 +804,7 @@ spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:
 fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
-    requires 12<=i<=23,path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
+    requires (12<=i<=23 || i==27),path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
         render::indexed(fs,bytes,files),
         path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
@@ -739,6 +819,7 @@ fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
         assert(procedure::valid_function(fs,PRIMITIVES@,q.active.id as int));
         assert(procedure::valid_row(fs,PRIMITIVES@,q.active.id as int,a.frame.pc as int));
         if i==22 {crate::audit_rules::drop_row();}
+        else if i==27 {crate::audit_rules::mode_row();live_prefix_bound(fs,bytes,files,path,at);}
         else if i==23 {crate::audit_rules::fail_row();}
         else {crate::audit_rules::buffer_rows(); procedure::buffer_arity(Kind::Op(i));}
         assert(a.frame.base+operands(i)<=a.stack.len());
@@ -752,9 +833,14 @@ fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
             crate::front_guard::vm_failed(fs,bytes,path.v,stop.stack,stop.fuel,ans);
             join_fail(old(h),h,&q.heaps.last(),a.stack,a.fuel,a.frame.base,stop.stack,stop.fuel,ans);
         } else if let Operation::Intrinsic(ans)=op {
-            assert(i==22 && ans.is_err());
+            assert(ans.is_err());
             procedure::replay_mode();
-            join_drop(old(h),h,a.stack,stop.stack,a.frame.base,q.active.slots,q.active.slots,a.fuel,stop.fuel,ans);
+            if i==27 {
+                join_mode(old(h),h,a.stack,stop.stack,a.frame.base,q.active.slots,q.active.slots,a.fuel,stop.fuel,ans);
+            } else {
+                assert(i==22);
+                join_drop(old(h),h,a.stack,stop.stack,a.frame.base,q.active.slots,q.active.slots,a.fuel,stop.fuel,ans);
+            }
         } else if let Operation::Buffer(ans)=op {
             assert(ans.is_err());
             compare(old(h),h,q,&stop.heap,stop.stack,stop.fuel,ans,i,bytes);
@@ -765,7 +851,7 @@ fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
 }
 
 spec fn paid(i:usize) -> int {
-    if i==12 || i==22 {2} else if i==19 {5} else if i==14 || i==15 || i==20 {4} else {3}
+    if i==12 || i==22 || i==27 {2} else if i==19 {5} else if i==14 || i==15 || i==20 {4} else {3}
 }
 
 // Two adjacent instructions use the same mutable state. The first result
@@ -815,7 +901,7 @@ fn then_stop(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes
 // of one step and the input of the next, including when a buffer was edited.
 spec fn positions(fs:Seq<Function>,path:DrivePath,at:int,ids:Seq<usize>)->bool {
     &&& 0<=at && at+ids.len()<path.v.len()
-    &&& forall|k:int| 0<=k<ids.len() ==> 12<=(#[trigger] ids[k])<=22
+    &&& forall|k:int| 0<=k<ids.len() ==> (12<=(#[trigger] ids[k])<=22 || ids[k]==27)
         && path.v[at+k].active.kind(fs)==Kind::Op(ids[k])
 }
 spec fn charges(ids:Seq<usize>,n:nat)->int
@@ -880,7 +966,7 @@ fn run_to_stop(h:&mut H,ids:&[usize],last:usize,Ghost(fs):Ghost<Seq<Function>>,G
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
     requires positions(fs,path,at,ids@),input(old(h),path.v[at]),
-        at+ids@.len()==path.v.len()-1,12<=last<=23,path.v.last().active.kind(fs)==Kind::Op(last),
+        at+ids@.len()==path.v.len()-1,(12<=last<=23 || last==27),path.v.last().active.kind(fs)==Kind::Op(last),
         path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),render::indexed(fs,bytes,files),
     ensures same(final(h),&stop.heap,stop.stack,stop.fuel),final(h).fault!=0,
         stop.files==path.v[at].files,stop.segment==path.seg[at],
@@ -1961,7 +2047,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=26,25<=r0 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures 25<=r0 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
@@ -2245,7 +2331,7 @@ let s1=r0;
 let s2=26u64;
 let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
 let a=s0;let b=s1;let s0=a|b;
-proof! {assert(s0!=0) by(bit_vector) requires a==1||b==1,s0==a|b;}
+proof! {assert((s0!=0)==(a!=0||b!=0)) by(bit_vector) requires s0==a|b;}
 if s0!=0{
 let s0=self.take();
 if self.fault!=0 {return 0;}
@@ -2285,6 +2371,22 @@ let a=s0;let _=a;
 let s0=0u64;
 return s0;
 }
-{proof!{assert(false);}0u64}
+let s0=r0;
+let s1=27u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.mode;
+let s0=self.p(s0,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
 }
+let s0=27u64;
+let s1=r0;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=14;return 0;}
+}
+let s0=0u64;
+s0}
 }

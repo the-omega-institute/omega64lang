@@ -26,7 +26,7 @@ Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
 Before rustc builds each generation, the auditor compares the emitted
-stack, fuel, allocation and handle methods and dispatch through ID 26 with
+stack, fuel, allocation and handle methods and dispatch through ID 27 with
 an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
 Verus checks operation IDs 0 through 11, including operand order, fuel,
 short stacks and division by zero. With two operands, the result matches
@@ -71,10 +71,16 @@ requires four words in the frame. It matches argument order and the raw
 event with `raw_step`. Five ticks can produce an event without pushing a
 word. Six allow a push, including a zero result for a valid calculation.
 A segment seal failure belongs to replay alone.
+ID 27 reads the mode with an empty or nonempty frame. Dispatch and push
+each cost one tick. The local rule checks available fuel before stack
+capacity. A recorded mode 3 path has at most 16,257 words, so the full
+16,384-word boundary is a local case. The audit checks the entire dispatch
+up to the declaration of `publish`, including the diagnostic for an invalid
+ID. The dispatch proof assumes an ID between 0 and 27.
 Establishing the first input and loading a table remain separate obligations.
 The host locates each range in the
 generated format, projects fault returns into diagnostics and process exit,
-and strips proof text. Other operations, segment checks, rustc and OS
+and strips proof text. Other methods, segment checks, rustc and OS
 effects are outside this method proof.
 
 The same audit checks [eighteen buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)

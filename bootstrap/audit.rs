@@ -217,13 +217,14 @@ fn project_save(body: &str) -> Result<String, String> {
     Ok(out)
 }
 
-// verus-boundary ea0d1719d1faf4e14db851b512eaa9fedde0797e53cc3325f14661a4d4dd387c 主机逐字核对分派到求值和有效性判定的返回，保持表调用和每个分支的首错原文。
+// verus-boundary 8bda6a638a731b4bf75dfdf13a8f4e81b1a75101ad9f1c1e18b1fdf2f39071f6 主机投影完整分派方法，保持表调用和每个分支的首错原文。
 fn runtime_methods() -> Result<[String; 11], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
     let (_, body) = numeric.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
-    // End at the closing brace shared by eval and valid (IDs 25 and 26).
-    let body = body.strip_suffix("{proof!{assert(false);}0u64}\n}\n}\n").ok_or(invalid)?;
+    // Remove only the impl brace. Keep the final return and brace of op.
+    let body = body.strip_suffix("}\n").ok_or(invalid)?;
+    if !body.ends_with("\nlet s0=0u64;\ns0}\n") { return Err(invalid.into()); }
     // With table == 0 the load is unreachable. Keep the exact call in the
     // generated text and require the proof of unreachability at that call.
     let load = concat!(
@@ -253,6 +254,7 @@ fn runtime_methods() -> Result<[String; 11], String> {
         ("{self.fault=9;return 0;}", "invalid offset"),
         ("{self.fault=11;return 0;}", "byte stream requires a byte destination"),
         ("{self.fault=12;return 0;}", "invalid range"),
+        ("{self.fault=14;return 0;}", "unknown operation"),
     ], (7, 13, 38), &[])?;
     let mut binary = stack.split_off(stack.find("\nfn binary(").ok_or(invalid)? + 1);
     let mut fresh = binary.split_off(binary.find("\nfn fresh(").ok_or(invalid)? + 1);
@@ -281,7 +283,7 @@ fn runtime_methods() -> Result<[String; 11], String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 8b751ea2cd6c6f4233470efa3a7a14aa689485fd6b5bcb9fc050bb622985e392 主机比较开头共用的数值方法，再按生成格式定位句柄和运行时方法的起止行，按实际分派前缀逐段比较。
+// verus-boundary 6e0960db82afb186a7344da3941b0b059d358ce6421c33c5d84ca78194b9699d 主机比较开头共用的数值方法，再按生成格式逐段比较运行时方法，分派核对到紧邻的 publish 声明。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
@@ -289,12 +291,13 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     compare("program.rs numeric", &proved.as_bytes()[..end], &prefix[..end.min(prefix.len())])?;
 
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
-    let labels: [&[u8]; 16] = [
+    let labels: [&[u8]; 17] = [
         b"impl H{\n", b"fn tick(", b"fn p(", b"fn take(", b"fn charge(",
         b"fn fresh(", b"fn text(", b"fn handle(", b"fn stream_slot(", b"fn append(", b"fn cut_data(",
-        b"fn pack(", b"fn filename(", b"fn save_file(", b"fn binary(", b"fn op(",
+        b"fn pack(", b"fn filename(", b"fn save_file(", b"fn binary(", b"fn op(", b"fn publish(",
     ];
-    let mut positions = [(0, 0); 16];
+    // With a missing publish, diagnose a truncated op at EOF before rejecting the boundary.
+    let mut positions = [(0, prefix.len()); 17];
     let mut next = 0;
     let mut offset = 0;
     for (row, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -305,9 +308,9 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
         }
         offset += line.len();
     }
-    if next != labels.len() { return Err(invalid(offset)); }
+    if next < labels.len() - 1 { return Err(invalid(offset)); }
     let [stack, fee, allocation, lookup, cells, copying, formatting, packing, save, binary, arm] = runtime_methods()?;
-    let [owner, tick, _, _, charge, fresh, text, handle, stream, append, cut, pack, filename, _, start, op] = positions;
+    let [owner, tick, _, _, charge, fresh, text, handle, stream, append, cut, pack, filename, _, start, op, publish] = positions;
     if tick.1 != owner.1 + labels[0].len() { return Err(invalid(tick.1)); }
     compare_at("program.rs H::tick/p/take", stack.as_bytes(), &prefix[tick.1..charge.1], tick.0, tick.1)?;
     compare_at("program.rs H::charge", fee.as_bytes(), &prefix[charge.1..fresh.1], charge.0, charge.1)?;
@@ -319,8 +322,9 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     compare_at("program.rs H::pack", packing.as_bytes(), &prefix[pack.1..filename.1], pack.0, pack.1)?;
     compare_at("program.rs H::save", save.as_bytes(), &prefix[filename.1..start.1], filename.0, filename.1)?;
     compare_at("program.rs H::binary", binary.as_bytes(), &prefix[start.1..op.1], start.0, start.1)?;
-    let dispatch = &prefix[op.1..];
-    compare_at("program.rs H::op", arm.as_bytes(), &dispatch[..arm.len().min(dispatch.len())], op.0, op.1)
+    compare_at("program.rs H::op", arm.as_bytes(), &prefix[op.1..publish.1], op.0, op.1)?;
+    if !prefix[publish.1..].starts_with(b"fn publish(&mut self,)->u64{\n") { return Err(invalid(publish.1)); }
+    Ok(())
 }
 
 // verus-boundary ed902d1c393a66d67bff4505188289ee85402972a87f2b3f23425b0214617829 对同一输入和源图检查节点、用户区及整件重放，随后核对同一前缀中的独立运行时片段。
