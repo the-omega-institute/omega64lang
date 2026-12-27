@@ -76015,3 +76015,8 @@ mod leaf_buffers;
 
 #[cfg(verus_keep_ghost)]
 mod mode_launch;
+
+mod leaf_text_code;
+pub use leaf_text_code::{check_texts, Texts};
+#[cfg(verus_keep_ghost)]
+mod leaf_text;
