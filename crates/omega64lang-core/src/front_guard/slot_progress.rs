@@ -275,6 +275,31 @@ proof fn slot_prefixed(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, w
     q
 }
 
+// Each five-instruction group reads one byte and leaves the comparison
+// above the previous operands. The second group must retain the first bit.
+#[verifier::spinoff_prover]
+proof fn slot_radix_byte(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Plain, word: u64,
+    s: Seq<u8>, index: int, expected: u8) -> (a: Plain)
+    requires row_code(fs, bytes, w), m.id == w.row, m.l.len() == 24,
+        m.l[11] == word, held(m.h, word), m.h[word as int] == cells(s), 2 <= s.len() <= u64::MAX,
+        (m.pc == 80 && index == 0 && expected == 48) || (m.pc == 85 && index == 1 && expected == 120),
+    ensures m.leads(fs, bytes, Turn::Go(a)), a == (Plain { pc: (m.pc + 5) as usize,
+        x: Words::Put(bit(s[index] == expected), Box::new(m.x)), paid: m.paid + 11, ..m }),
+{
+    hide(numeric);
+    let test = bit(s[index] == expected);
+    assert(cells(s).len() == s.len() && cells(s)[index] == s[index] as u64);
+    assert(numeric(10, s[index] as u64, expected as u64) == Some(test)) by { reveal(numeric); }
+    let a = Plain { pc: (m.pc + 5) as usize, x: Words::Put(test, Box::new(m.x)), paid: m.paid + 11, ..m };
+    if index == 0 {
+        assert(m.run(fs, bytes, 5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 6); }
+    } else {
+        assert(m.run(fs, bytes, 5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 6); }
+    }
+    a
+}
+
+#[verifier::spinoff_prover]
 proof fn slot_radix(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Plain, word: u64, s: Seq<u8>)
     -> (q: Plain)
     requires row_code(fs, bytes, w), m.id == w.row, m.pc == 80, m.l.len() == 24, m.x == Words::Empty,
@@ -287,14 +312,8 @@ proof fn slot_radix(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, m: Plain, word
     let e = Words::Empty;
     let one = s[0] == 48;
     let two = s[1] == 120;
-    assert(cells(s).len() == s.len() && cells(s)[0] == s[0] as u64 && cells(s)[1] == s[1] as u64);
-    assert(numeric(10, s[0] as u64, 48) == Some(bit(one)) && numeric(10, s[1] as u64, 120) == Some(bit(two))) by {
-        reveal(numeric);
-    }
-    let a = Plain { pc: 85, x: Words::Put(bit(one), Box::new(e)), paid: m.paid + 11, ..m };
-    assert(m.run(fs, bytes, 5) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 6); }
-    let b = Plain { pc: 90, x: Words::Put(bit(two), Box::new(a.x)), paid: a.paid + 11, ..a };
-    assert(a.run(fs, bytes, 5) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 6); }
+    let a = slot_radix_byte(fs, bytes, w, m, word, s, 0, 48);
+    let b = slot_radix_byte(fs, bytes, w, a, word, s, 1, 120);
     m.follow(fs, bytes, a, Turn::Go(b));
     bits(one, two);
     let c = Plain { pc: if one && two { 92 } else { 97 }, x: e, paid: b.paid + 5, ..b };

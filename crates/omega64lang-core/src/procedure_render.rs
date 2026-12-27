@@ -14,8 +14,6 @@ use vstd::assert_seqs_equal;
 pub mod flow;
 pub mod statement;
 #[cfg(verus_keep_ghost)]
-mod binary;
-#[cfg(verus_keep_ghost)]
 mod buffers;
 
 pub const USER_FUNCTIONS: &[u8; 22] = b"// o64 user functions\n";

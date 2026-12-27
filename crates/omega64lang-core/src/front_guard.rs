@@ -13244,6 +13244,38 @@ impl SelDigitsCall {
         }
     }
 
+    // A single visit counts down from the remaining width. Relate its
+    // actual write to the forward index before composing the heap edits.
+    #[verifier::spinoff_prover]
+    proof fn digit_at(v: SelDigitsVisit, fs: Seq<Function>, id: usize, bit: usize,
+        next: RowPoint, width: u64, i: int)
+        requires sel_digits_code(fs,id,bit), v.steps(fs,id,bit,next),
+            v.start.active.id == id, v.start.active.vm.frame.pc == 0,
+            v.start.active.vm.stack.len() == v.start.active.vm.frame.base,
+            v.start.heaps.len() > 0, v.start.heaps.last().valid(),
+            v.start.active.slots.len() == 3, 0 <= i, v.start.active.slots[2].value+i == width,
+        ensures ({
+            let a = v.start.active;
+            let b = next.active;
+            let l = a.slots;
+            let m = b.slots;
+            let d = l[0].value as int;
+            let h = v.start.heaps.last();
+            let z = next.heaps.last();
+            let digits = sel_digits(l[1].value,width);
+            &&& b.id == id && b.vm.frame.pc == 0 && b.vm.frame.depth == a.vm.frame.depth
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.stack == a.vm.stack
+            &&& b.vm.fuel + 39 == a.vm.fuel && next.callers == v.start.callers
+            &&& m.len() == 3 && m[0] == l[0] && m[1] == l[1] && m[2].value+i+1 == width
+            &&& next.heaps.len() == v.start.heaps.len()+1 && z.valid() && h.grew(&z,1)
+            &&& i < digits.len() && h.edited(&z,d as usize,h.words()[d]@.push(digits[i]))
+        }),
+    {
+        v.advance(fs,id,bit,next);
+        let l = v.start.active.slots;
+        assert(width-1-i == l[2].value-1);
+    }
+
     #[verifier::spinoff_prover]
     proof fn prefix(self, fs: Seq<Function>, id: usize, bit: usize, n: nat)
         requires sel_digits_code(fs,id,bit), self.steps(fs,id,bit), n <= self.visits.len(),
@@ -13282,7 +13314,7 @@ impl SelDigitsCall {
             let p = self.at(n as int);
             assert(v.steps(fs,id,bit,p));
             assert(v.start == self.at(i as int));
-            v.advance(fs,id,bit,p);
+            Self::digit_at(v,fs,id,bit,p,l[2].value,i as int);
             let b = v.start.heaps.last();
             let z = p.heaps.last();
             assert(n <= digits.len());
@@ -24506,6 +24538,45 @@ impl RowTrace {
         blank_binary(fs,parent,c.active.vm,e.active.vm,s,word,arg(14),10);
     }
 
+    // The recorded If removes the equality result. The value in slot 7
+    // is observed at the successor and is unchanged by this instruction.
+    #[verifier::spinoff_prover]
+    proof fn clock_branch(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,r:int,dst:usize)
+        requires self.table_path(fs,bytes,t), 0 <= r < self.ready.len(),
+            self.points[r].active.kind(fs) == Kind::If(dst),
+            self.points[r].active.vm.stack.len() > 0,
+            self.points[r].active.vm.stack.last().value ==
+                (self.points[r].active.slots[7].value == 14) as u64,
+            self.points[r+1].active.slots[7].value == 14,
+        ensures ({
+            let a = self.points[r];
+            let b = self.points[r+1];
+            &&& b.callers == a.callers && b.heaps == a.heaps
+            &&& b.active.slots == a.active.slots && b.active.id == a.active.id
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
+            &&& b.active.vm.fuel+1 == a.active.vm.fuel
+            &&& b.active.vm.stack == a.active.vm.stack.drop_last()
+        }),
+    {
+        let a = self.points[r];
+        let b = self.points[r+1];
+        assert(self.edge(fs,bytes,r));
+        assert(a.moved(fs,bytes,b,self.ready[r]));
+        assert(a.active.vm.stack.last().value == 1);
+    }
+
+    // Determine the owner from the recorded caller depth, independently
+    // of the stack calculation for the following four instructions.
+    #[verifier::spinoff_prover]
+    proof fn clock_owner(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
+        requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t),
+            self.points[1].active.id == parent, self.points[1].active.slots.len() == 36,
+        ensures self.points[self.ready.len()-12].active.id == parent,
+    {
+        let r = self.ready.len()-12;
+        self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
+    }
+
     #[verifier::spinoff_prover]
     proof fn clock_arm(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
         requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t),
@@ -24526,15 +24597,15 @@ impl RowTrace {
         let r = self.ready.len()-12;
         let a = self.points[r];
         let e = self.points[r+3];
-        let z = self.points[r+4];
         let s = a.active.vm.stack;
-        assert(a.active.id == parent) by {
-            self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
-        }
+        self.clock_owner(fs,bytes,t,parent,clock,p);
+        let pc = a.active.vm.frame.pc as int;
+        let code = fs[parent as int].code@;
+        assert(code[pc+3].kind == Kind::If((pc+15) as usize));
         self.clock_compare(fs,bytes,t,parent,r);
-        assert(self.edge(fs,bytes,r+3));
-        assert(e.moved(fs,bytes,z,self.ready[r+3]));
-        assert(e.active.vm.stack.last().value == 1);
+        assert(e.active.kind(fs) == Kind::If((pc+15) as usize));
+        assert(e.active.vm.stack.len() == s.len()+1);
+        self.clock_branch(fs,bytes,t,r+3,(pc+15) as usize);
         assert(ext_equal(e.active.vm.stack.drop_last(),s));
     }
 
@@ -60725,23 +60796,22 @@ impl SlotsEarlyTrace {
         assert(ext_equal(m,l.update(4,m[4]).update(5,m[5])));
     }
 
+    // The first test can skip both writes. Each negation costs seven
+    // ticks, and each conditional write costs at most eight.
     #[verifier::spinoff_prover]
-    proof fn reach(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+    proof fn reach_parity(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
         requires slots_early_code(fs,id,neg,used),self.reach_steps(fs,id,neg),
             self.code.at[216].active.vm.frame.pc == 216,self.code.at[216].active.slots.len() == 19,
             self.code.at[216].active.slots[13].value == self.code.at[216].active.slots[1].value >> 1,
         ensures ({
             let v = self.code.at[216].active;
             let l = v.slots;
-            let a = l[1].value;
-            let low = l[4].value;
-            let pc = if a >> 63 == 0 || low != 1 {259int} else {303int};
-            let u = self.code.at[pc].active;
-            let m = u.slots;
-            &&& self.code.trial_start_taken(258) == (pc == 259)
-            &&& v.vm.fuel <= u.vm.fuel+96
-            &&& u.vm.frame.pc == pc && u.vm.stack == v.vm.stack
-            &&& m == l.update(0,m[0]) && m[0].value == early_reach(l[0].value,a,low)
+            let w = self.code.at[239].active;
+            let m = w.slots;
+            &&& v.vm.fuel <= w.vm.fuel+44
+            &&& w.vm.frame.pc == 239 && w.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == early_parity(l[0].value,l[1].value,l[4].value)
         }),
     {
         let z = self.code.at;
@@ -60771,6 +60841,28 @@ impl SlotsEarlyTrace {
         let m = z[239].active.slots;
         assert(ext_equal(m,l.update(0,m[0])));
         assert(m[0].value == early_parity(l[0].value,l[1].value,l[4].value));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reach_mask(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.reach_steps(fs,id,neg),
+            self.code.at[216].active.vm.frame.pc == 216,self.code.at[216].active.slots.len() == 19,
+            self.code.at[216].active.slots[13].value == self.code.at[216].active.slots[1].value >> 1,
+        ensures ({
+            let v = self.code.at[216].active;
+            let l = v.slots;
+            let w = self.code.at[249].active;
+            let n = w.slots;
+            &&& v.vm.fuel <= w.vm.fuel+65
+            &&& w.vm.frame.pc == 249 && w.vm.stack == v.vm.stack
+            &&& n == l.update(0,n[0])
+            &&& n[0].value == early_reach(l[0].value,l[1].value,l[4].value)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[216].active.slots;
+        let s = z[216].active.vm.stack;
+        self.reach_parity(fs,id,neg,used);
         self.op(fs,id,neg,used,239);
         self.op(fs,id,neg,used,240);
         self.op(fs,id,neg,used,241);
@@ -60780,6 +60872,32 @@ impl SlotsEarlyTrace {
         assert(ext_equal(z[249].active.vm.stack,s));
         let n = z[249].active.slots;
         assert(ext_equal(n,l.update(0,n[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reach(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.reach_steps(fs,id,neg),
+            self.code.at[216].active.vm.frame.pc == 216,self.code.at[216].active.slots.len() == 19,
+            self.code.at[216].active.slots[13].value == self.code.at[216].active.slots[1].value >> 1,
+        ensures ({
+            let v = self.code.at[216].active;
+            let l = v.slots;
+            let a = l[1].value;
+            let low = l[4].value;
+            let pc = if a >> 63 == 0 || low != 1 {259int} else {303int};
+            let u = self.code.at[pc].active;
+            let m = u.slots;
+            &&& self.code.trial_start_taken(258) == (pc == 259)
+            &&& v.vm.fuel <= u.vm.fuel+96
+            &&& u.vm.frame.pc == pc && u.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0]) && m[0].value == early_reach(l[0].value,a,low)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[216].active.slots;
+        let s = z[216].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.reach_mask(fs,id,neg,used);
         self.op(fs,id,neg,used,249);
         self.op(fs,id,neg,used,250);
         self.op(fs,id,neg,used,251);
@@ -60796,6 +60914,39 @@ impl SlotsEarlyTrace {
         let h = z[252].active.vm.stack.last().value;
         let d = z[256].active.vm.stack.last().value;
         assert((((h == 0) as u64) | ((d == 0) as u64) != 0) == (h == 0 || d == 0)) by(bit_vector);
+    }
+
+    // Two consecutive Get / Push / Or / Set groups, each paying seven.
+    #[verifier::spinoff_prover]
+    proof fn low_masks(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.low_steps(fs,id,neg),
+            self.code.at[259].active.vm.frame.pc == 259,self.code.at[259].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[259].active;
+            let l = v.slots;
+            let w = self.code.at[267].active;
+            let m = w.slots;
+            &&& v.vm.fuel == w.vm.fuel+14
+            &&& w.vm.frame.pc == 267 && w.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == (l[0].value | 1024u64) | 2048u64
+        }),
+    {
+        let z = self.code.at;
+        let l = z[259].active.slots;
+        let s = z[259].active.vm.stack;
+        self.op(fs,id,neg,used,259);
+        self.op(fs,id,neg,used,260);
+        self.op(fs,id,neg,used,261);
+        self.op(fs,id,neg,used,262);
+        assert(ext_equal(z[263].active.vm.stack,s));
+        self.op(fs,id,neg,used,263);
+        self.op(fs,id,neg,used,264);
+        self.op(fs,id,neg,used,265);
+        self.op(fs,id,neg,used,266);
+        assert(ext_equal(z[267].active.vm.stack,s));
+        let m = z[267].active.slots;
+        assert(ext_equal(m,l.update(0,m[0])));
     }
 
     #[verifier::spinoff_prover]
@@ -60818,16 +60969,7 @@ impl SlotsEarlyTrace {
         let z = self.code.at;
         let l = z[259].active.slots;
         let s = z[259].active.vm.stack;
-        self.op(fs,id,neg,used,259);
-        self.op(fs,id,neg,used,260);
-        self.op(fs,id,neg,used,261);
-        self.op(fs,id,neg,used,262);
-        assert(ext_equal(z[263].active.vm.stack,s));
-        self.op(fs,id,neg,used,263);
-        self.op(fs,id,neg,used,264);
-        self.op(fs,id,neg,used,265);
-        self.op(fs,id,neg,used,266);
-        assert(ext_equal(z[267].active.vm.stack,s));
+        self.low_masks(fs,id,neg,used);
         self.op(fs,id,neg,used,267);
         self.op(fs,id,neg,used,268);
         self.op(fs,id,neg,used,269);
