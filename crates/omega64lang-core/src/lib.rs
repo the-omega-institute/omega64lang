@@ -15,6 +15,9 @@ pub mod procedure;
 pub mod mode_heap;
 pub mod procedure_render;
 pub mod front_guard;
+#[cfg(verus_keep_ghost)]
+#[path = "procedure_render/buffers.rs"]
+mod buffer_views;
 pub mod business_graph;
 pub mod business_input;
 pub mod business_bounds;

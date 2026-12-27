@@ -3,7 +3,7 @@
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
 use super::H;
-use super::super::physical_binary;
+use crate::procedure_render::physical_binary;
 use crate::audit_rules::word_result;
 use crate::control::{Fault,ReplayWord,values};
 use crate::buffer_rules::{ReplayHeap,HeapFault};
