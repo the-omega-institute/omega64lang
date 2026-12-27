@@ -76010,6 +76010,8 @@ mod leaf_loops_code;
 pub use leaf_loops_code::{check_loops, Loops};
 #[cfg(verus_keep_ghost)]
 mod leaf_loops;
+#[cfg(verus_keep_ghost)]
+mod leaf_bound;
 
 mod leaf_tables;
 #[cfg(verus_keep_ghost)]
