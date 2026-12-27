@@ -76005,4 +76005,5 @@ impl RowTrace {
 mod leaf_code;
 pub use leaf_code::{check_leaves, Leaves};
 include!("front_guard/leaf_tables.rs");
+#[cfg(verus_keep_ghost)]
 mod leaf_scalars;
