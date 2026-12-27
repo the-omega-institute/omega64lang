@@ -391,6 +391,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
     );
     let [stack, charge, fresh, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
     let changed = method.replacen("a^b", "a|b", 1);
+    let numbers = bootstrap_numbers();
     let save = "`program.nodes` nodes save";
     for (body, replacement, expected) in [
         (&method, save, None),
@@ -398,7 +399,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
         (&changed, save, Some("program.rs H::binary: line ")),
     ] {
-        let prefix = format!("impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{body}{arm}0}}\n}}\n");
+        let prefix = format!("{numbers}impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{body}{arm}0}}\n}}\n");
         let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
         let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
         let input = text.as_bytes();
@@ -2291,9 +2292,33 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
 }
 
 #[test]
+fn runtime_method_checks_the_complete_numeric_segment_before_dispatch() {
+    let numbers = bootstrap_numbers();
+    let [stack, charge, fresh, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
+    let suffix = format!("impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}0}}\n}}\n");
+    let normal = format!("{numbers}{suffix}");
+    super::check_runtime(normal.as_bytes()).unwrap();
+    let changed = normal.replacen("fn m_valid(", "fn m_eval(", 1);
+    assert_eq!(super::check_runtime(changed.as_bytes()).unwrap_err(),
+        "program.rs numeric: line 361, byte 6861: expected 0x76, got 0x65");
+    assert_eq!(super::check_runtime(&numbers.as_bytes()[..numbers.len()-1]).unwrap_err(),
+        "program.rs numeric: line 839, byte 15912: expected 0x0a, got EOF");
+}
+
+fn bootstrap_numbers() -> String {
+    let proved = omega64lang_core::business_runtime::proved_prefix().unwrap();
+    let numbers: String = proved.split_inclusive('\n').take(839).collect();
+    assert_eq!(numbers.len(), 15913);
+    assert!(proved[numbers.len()..].starts_with("fn m_row("));
+    numbers
+}
+
+#[test]
 fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
     let [stack, charge, fresh, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
-    let prefix = format!("header\nimpl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}0}}\n}}\n");
+    let numbers = bootstrap_numbers();
+    let methods = format!("header\nimpl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}0}}\n}}\n");
+    let prefix = format!("{numbers}{methods}");
     super::check_runtime(prefix.as_bytes()).unwrap();
     for (from, to, subject) in [
         ("let s1=128u64;", "let s1=127u64;", "save"),
@@ -2366,14 +2391,19 @@ fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
         ("let s1=r3;\nlet s2=r4;", "let s1=r4;\nlet s2=r3;", "op"),
         ("let mut r7=0u64;\nlet s0=self.tick();", "let mut r7=0u64;\nlet s0=0u64;", "op"),
         ("let s0=self.p(s0,);", "let s0=self.p(0,);", "op"),
+        ("let s2=26u64;", "let s2=25u64;", "op"),
+        ("r5=s0;\nlet s0=self.take();\nr4=s0;", "r4=s0;\nlet s0=self.take();\nr5=s0;", "op"),
+        ("m_eval(a,b,c,d)", "m_valid(a,b,c,d)", "op"),
+        ("m_valid(a,b,c,d)", "m_eval(a,b,c,d)", "op"),
+        ("let s0=r7;\nlet s0=self.p(s0,);", "let s0=r6;\nlet s0=self.p(s0,);", "op"),
     ] {
-        let changed = prefix.replacen(from, to, 1);
+        let changed = format!("{numbers}{}", methods.replacen(from, to, 1));
         let first = prefix.bytes().zip(changed.bytes()).position(|(a,b)| a != b).unwrap();
         let line = prefix[..first].bytes().filter(|&b| b == b'\n').count() + 1;
         let err = super::check_runtime(changed.as_bytes()).unwrap_err();
         assert!(err.starts_with(&format!("program.rs H::{subject}: line {line}, byte {first}:")), "{err}");
     }
-    let short = format!("impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{}", arm.trim_end());
+    let short = format!("{numbers}impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{}", arm.trim_end());
     assert!(super::check_runtime(short.as_bytes()).unwrap_err().ends_with("got EOF"));
     super::check_runtime(prefix.as_bytes()).unwrap();
 }
@@ -2390,6 +2420,7 @@ fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
     let no_pack = start.replacen("fn pack(", "fn missing(", 1);
     let no_name = start.replacen("fn filename(", "fn missing(", 1);
     let no_save = start.replacen("fn save_file(", "fn missing(", 1);
+    let numbers = bootstrap_numbers();
     for prefix in [
         format!("{stack}{next}{method}{arm}"), format!("{start}{arm}"), format!("{start}{method}"),
         format!("{owner}{start}{method}{arm}"), format!("{start}{method}{arm}{method}"),
@@ -2411,7 +2442,7 @@ fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
         format!("{owner}{stack}{next}{cells}{append}{append}{method}{arm}"),
         format!("{owner}{stack}{cells}{append}{method}{arm}"),
     ] {
-        let file = format!("{prefix}// o64 user functions\n{start}{method}{arm}");
+        let file = format!("{numbers}{prefix}// o64 user functions\n{start}{method}{arm}");
         let rust = file.as_bytes();
         let err = super::check_runtime(&rust[..super::user_offset(rust).unwrap()]).unwrap_err();
         assert!(err.starts_with("program.rs: byte "), "{err}");

@@ -26,7 +26,7 @@ Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
 Before rustc builds each generation, the auditor compares the emitted
-stack, fuel, allocation and handle methods and dispatch through ID 24 with
+stack, fuel, allocation and handle methods and dispatch through ID 26 with
 an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
 Verus checks operation IDs 0 through 11, including operand order, fuel,
 short stacks and division by zero. With two operands, the result matches
@@ -65,6 +65,12 @@ precedes duplicate detection. Duplicates spend no bytes. A nonbyte stops
 packing after the budget debit and leaves the queue intact. A successful
 save queues a snapshot. String conversion, map operations and publication
 rely on the host.
+For IDs 25 and 26 the audit also compares the generated numeric functions
+through the end of `m_eval` with the verified source. The [dispatch proof](crates/omega64lang-core/src/procedure_render/raw.rs)
+requires four words in the frame. It matches argument order and the raw
+event with `raw_step`. Five ticks can produce an event without pushing a
+word. Six allow a push, including a zero result for a valid calculation.
+A segment seal failure belongs to replay alone.
 Establishing the first input and loading a table remain separate obligations.
 The host locates each range in the
 generated format, projects fault returns into diagnostics and process exit,

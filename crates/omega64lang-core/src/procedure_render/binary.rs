@@ -1,4 +1,4 @@
-//! Generated operations 0 through 24 on the same stack, heap and buffer views.
+//! Generated operations 0 through 26 on the same stack, heap and buffer views.
 //! Accesses and edits assume mode 3, no pending table load and enough frame operands.
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
@@ -14,6 +14,9 @@ use vstd::prelude::*;
 
 #[path = "save.rs"]
 mod save;
+#[path = "raw.rs"]
+mod raw;
+use crate::native_proof::{dispatch_eval as m_eval, dispatch_valid as m_valid};
 
 verus! {
 pub open spec fn zero(i:u64,s:Seq<u64>)->bool {
@@ -509,7 +512,7 @@ fn equal_values_distinct_sources(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f
     ensures r.0==DataFault::Host(old(s)@[b as int]),r.0!=DataFault::Host(old(s)@[b-1]),
         final(s)@==old(s)@.take(b as int),final(s)@.last()==old(s)@[b-1],*final(f)+2==*old(f),
 { fail_both(h,m,s,f,b) }
-spec fn operands(i:usize)->int {if i<=15 {arity(i as u64)} else if i==19 {3} else if i==22 || i==23 {1} else {2}}
+spec fn operands(i:usize)->int {if i==25 || i==26 {4} else if i<=15 {arity(i as u64)} else if i==19 {3} else if i==22 || i==23 {1} else {2}}
 spec fn input(h:&H,q:RowPoint)->bool {
     &&& h.mode==3 && h.table==0 && h.fault==0
     &&& same(h,&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)
@@ -518,7 +521,7 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
     let a=q.active;
     let pc=a.vm.frame.pc as int;
     &&& a.id<fs.len() && pc<fs[a.id as int].code@.len()
-    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=24
+    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=26
     &&& a.vm.frame.base+operands(i)<=a.vm.stack.len()<=16384
     &&& exists |p:Positions| #[trigger] p.located(fs,bytes,a.id,files)
         && p.at[pc].live && p.emit[pc]
@@ -530,7 +533,7 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
 proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H)
     requires 0<=at<path.v.len(),visit(fs,bytes,files,path,at),
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
-        input(h,path.v[at]),12<=i<=24,path.v[at].active.kind(fs)==Kind::Op(i),
+        input(h,path.v[at]),12<=i<=26,path.v[at].active.kind(fs)==Kind::Op(i),
         path.v[at].active.vm.frame.base+operands(i)<=path.v[at].active.vm.stack.len(),
     ensures site(fs,bytes,files,path.v[at],i),h.bounded(),operands(i)<=h.stack@.len(),
         path.v[at].heaps.len()>0,
@@ -1958,7 +1961,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=24,r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=26,25<=r0 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures 25<=r0 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
@@ -2231,6 +2234,53 @@ let s0=self.handle();
 if self.fault!=0 {return 0;}
 let s0=self.save_file(s0,);
 if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=25u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r0;
+let s2=26u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+proof! {assert(s0!=0) by(bit_vector) requires a==1||b==1,s0==a|b;}
+if s0!=0{
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r5=s0;
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r4=s0;
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r3=s0;
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r6=s0;
+proof! {let s=old(self).stack@;assert(ext_equal(self.stack@,s.take(s.len()-4)));}
+let s0=r0;
+let s1=25u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=r6;
+let s1=r3;
+let s2=r4;
+let s3=r5;
+let a=s0;let b=s1;let c=s2;let d=s3;let s0=m_eval(a,b,c,d);
+r7=s0;
+}else{
+let s0=r6;
+let s1=r3;
+let s2=r4;
+let s3=r5;
+let a=s0;let b=s1;let c=s2;let d=s3;let s0=m_valid(a,b,c,d);
+r7=s0;
+}
+let s0=r7;
+proof! {assert(raw::accepts(r0,old(self).stack@,r7));}
+let s0=self.p(s0,);
 let a=s0;let _=a;
 let s0=0u64;
 return s0;

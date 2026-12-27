@@ -217,12 +217,12 @@ fn project_save(body: &str) -> Result<String, String> {
     Ok(out)
 }
 
-// verus-boundary e9e7999c2d8f1bd516241fc416ac94fe3417fbfbfe27983ff3a53d6c08cb2fed 主机逐字核对分派到保存文件的返回，保持表调用和每个分支的首错原文。
+// verus-boundary ea0d1719d1faf4e14db851b512eaa9fedde0797e53cc3325f14661a4d4dd387c 主机逐字核对分派到求值和有效性判定的返回，保持表调用和每个分支的首错原文。
 fn runtime_methods() -> Result<[String; 11], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
     let (_, body) = numeric.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
-    // End at the closing brace of save (ID 24).
+    // End at the closing brace shared by eval and valid (IDs 25 and 26).
     let body = body.strip_suffix("{proof!{assert(false);}0u64}\n}\n}\n").ok_or(invalid)?;
     // With table == 0 the load is unreachable. Keep the exact call in the
     // generated text and require the proof of unreachability at that call.
@@ -253,7 +253,7 @@ fn runtime_methods() -> Result<[String; 11], String> {
         ("{self.fault=9;return 0;}", "invalid offset"),
         ("{self.fault=11;return 0;}", "byte stream requires a byte destination"),
         ("{self.fault=12;return 0;}", "invalid range"),
-    ], (7, 10, 34), &[])?;
+    ], (7, 13, 38), &[])?;
     let mut binary = stack.split_off(stack.find("\nfn binary(").ok_or(invalid)? + 1);
     let mut fresh = binary.split_off(binary.find("\nfn fresh(").ok_or(invalid)? + 1);
     let mut handle = fresh.split_off(fresh.find("\nfn handle(").ok_or(invalid)? + 1);
@@ -281,8 +281,13 @@ fn runtime_methods() -> Result<[String; 11], String> {
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 27fe68aaa6fe5fd0c26bf34a370ba0e50c28f257bbeef5c4b04bc2ef25dd1aff 主机按生成格式定位句柄和运行时方法的起止行，按实际分派前缀逐段比较。
+// verus-boundary 8b751ea2cd6c6f4233470efa3a7a14aa689485fd6b5bcb9fc050bb622985e392 主机比较开头共用的数值方法，再按生成格式定位句柄和运行时方法的起止行，按实际分派前缀逐段比较。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
+    // The bootstrap shares the numeric methods up to the business-only row wrapper.
+    let proved = omega64lang_core::business_runtime::proved_prefix()?;
+    let end = proved.find("\nfn m_row(").ok_or("missing numeric runtime boundary")? + 1;
+    compare("program.rs numeric", &proved.as_bytes()[..end], &prefix[..end.min(prefix.len())])?;
+
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
     let labels: [&[u8]; 16] = [
         b"impl H{\n", b"fn tick(", b"fn p(", b"fn take(", b"fn charge(",
