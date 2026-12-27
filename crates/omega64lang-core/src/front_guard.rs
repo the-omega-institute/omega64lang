@@ -76009,6 +76009,10 @@ mod leaf_scalars;
 
 mod leaf_tables;
 #[cfg(verus_keep_ghost)]
+mod leaf_clock;
+#[cfg(verus_keep_ghost)]
+mod leaf_clock_code;
+#[cfg(verus_keep_ghost)]
 mod leaf_walks;
 #[cfg(verus_keep_ghost)]
 mod leaf_buffers;
