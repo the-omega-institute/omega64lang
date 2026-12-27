@@ -220,7 +220,7 @@ fn check_spells(k: Kind, t: Kind, bytes: &[u8], word: usize, line: usize) -> boo
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> framed(fs@, id, args, slots) && spelled(fs@[id as int].code@, t@, bytes@, word, line),
 ))]
-fn check_spelled(fs: &[Function], bytes: &[u8], id: usize, args: usize, slots: usize, t: &[Kind], word: usize,
+pub(super) fn check_spelled(fs: &[Function], bytes: &[u8], id: usize, args: usize, slots: usize, t: &[Kind], word: usize,
     line: usize) -> bool {
     if !check_framed(fs, id, args, slots) { return false; }
     let c = &fs[id].code;

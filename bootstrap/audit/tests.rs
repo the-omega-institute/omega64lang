@@ -2352,5 +2352,6 @@ fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
 mod leaf_scalars;
 mod leaf_loops;
 mod leaf_buffers;
+mod leaf_rows;
 mod leaf_text;
 mod leaf_build;
