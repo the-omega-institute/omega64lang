@@ -7,6 +7,7 @@ use super::*;
 use alloc::boxed::Box;
 use super::plain::*;
 use super::helper_progress::{bit, calls, gave, leaves};
+use super::leaf_tables::FACTOR_SLOTS;
 use super::leaf_code::{factor_code, kind_code, ones_code, swap_code, tail_shape};
 
 verus! {
@@ -112,9 +113,9 @@ pub(super) open spec fn inner(p: Plain, id: usize, x: Words, pc: usize, s: Words
 }
 
 /// The instruction i places after p.
-spec fn at(fs: Seq<Function>, p: Plain, i: int) -> Kind { fs[p.id as int].code@[p.pc + i].kind }
+pub(super) open spec fn at(fs: Seq<Function>, p: Plain, i: int) -> Kind { fs[p.id as int].code@[p.pc + i].kind }
 
-spec fn moved(p: Plain, k: int, x: Words, l: Seq<u64>, ticks: int) -> Plain {
+pub(super) open spec fn moved(p: Plain, k: int, x: Words, l: Seq<u64>, ticks: int) -> Plain {
     Plain { pc: (p.pc + k) as usize, x, l, paid: p.paid + ticks, ..p }
 }
 
@@ -129,7 +130,7 @@ pub(super) open spec fn when(c: bool, n: int) -> int { if c { n } else { 0 } }
 // Shared blocks.
 
 /// if s m or >s end
-proof fn mark(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, m: u64, w: u64, e: Words) -> (q: Plain)
+pub(super) proof fn mark(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, m: u64, w: u64, e: Words) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), p.x == Words::Put(w, Box::new(e)),
         at(fs, p, 0) == Kind::If((p.pc + 6) as usize), at(fs, p, 1) == Kind::Local(Local::Get(i)),
         at(fs, p, 2) == Kind::Local(Local::Push(m)), at(fs, p, 3) == Kind::Op(8),
@@ -143,7 +144,7 @@ proof fn mark(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, m: u64, w: 
 }
 
 /// s m or >s
-proof fn joined(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, m: u64) -> (q: Plain)
+pub(super) proof fn joined(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, m: u64) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(),
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Push(m)),
         at(fs, p, 2) == Kind::Op(8), at(fs, p, 3) == Kind::Local(Local::Set(i)),
@@ -154,7 +155,7 @@ proof fn joined(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, m: u64) -
 }
 
 /// a b op, where the operation is one that always has a value.
-proof fn binary_of(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize, k: usize) -> (q: Plain)
+pub(super) proof fn binary_of(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize, k: usize) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), j < p.l.len(), k <= 11, k != 3, k != 4,
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Get(j)),
         at(fs, p, 2) == Kind::Op(k),
@@ -166,7 +167,7 @@ proof fn binary_of(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usi
 }
 
 /// a c op with a constant c.
-proof fn binary_by(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64, k: usize) -> (q: Plain)
+pub(super) proof fn binary_by(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64, k: usize) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), k <= 11, k != 3, k != 4,
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Push(c)),
         at(fs, p, 2) == Kind::Op(k),
@@ -178,7 +179,7 @@ proof fn binary_by(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64
 }
 
 /// a b or b xor
-proof fn missing(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize) -> (q: Plain)
+pub(super) proof fn missing(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), j < p.l.len(),
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Get(j)),
         at(fs, p, 2) == Kind::Op(8), at(fs, p, 3) == Kind::Local(Local::Get(j)), at(fs, p, 4) == Kind::Op(9),
@@ -190,7 +191,7 @@ proof fn missing(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize
 }
 
 /// The condition alone.
-proof fn branch(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, to: usize, w: u64, e: Words) -> (q: Plain)
+pub(super) proof fn branch(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, to: usize, w: u64, e: Words) -> (q: Plain)
     requires p.pc < 1000, p.x == Words::Put(w, Box::new(e)), at(fs, p, 0) == Kind::If(to),
     ensures goes(fs, bytes, p, 1, q),
         q == (Plain { pc: if w != 0 { (p.pc + 1) as usize } else { to }, x: e, paid: p.paid + 1, ..p }),
@@ -199,7 +200,7 @@ proof fn branch(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, to: usize, w: u64, 
     Plain { pc: if w != 0 { (p.pc + 1) as usize } else { to }, x: e, paid: p.paid + 1, ..p }
 }
 
-proof fn close(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+pub(super) proof fn close(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
     requires p.pc < 1000, at(fs, p, 0) == Kind::End(None),
     ensures goes(fs, bytes, p, 1, q), q == moved(p, 1, p.x, p.l, 0),
 {
@@ -207,7 +208,7 @@ proof fn close(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
     moved(p, 1, p.x, p.l, 0)
 }
 
-proof fn load(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize) -> (q: Plain)
+pub(super) proof fn load(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), at(fs, p, 0) == Kind::Local(Local::Get(i)),
     ensures goes(fs, bytes, p, 1, q), q == moved(p, 1, Words::Put(p.l[i as int], Box::new(p.x)), p.l, 1),
 {
@@ -215,7 +216,7 @@ proof fn load(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize) -> (q: Plai
     moved(p, 1, Words::Put(p.l[i as int], Box::new(p.x)), p.l, 1)
 }
 
-proof fn store(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, w: u64, e: Words) -> (q: Plain)
+pub(super) proof fn store(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, w: u64, e: Words) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), at(fs, p, 0) == Kind::Local(Local::Set(i)),
         p.x == Words::Put(w, Box::new(e)),
     ensures goes(fs, bytes, p, 1, q), q == moved(p, 1, e, p.l.update(i as int, w), 1),
@@ -225,7 +226,7 @@ proof fn store(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, w: u64, e:
 }
 
 /// One operation on the two top words.
-proof fn combine(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: usize, a: u64, b: u64, e: Words) -> (q: Plain)
+pub(super) proof fn combine(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: usize, a: u64, b: u64, e: Words) -> (q: Plain)
     requires p.pc < 1000, k <= 11, k != 3, k != 4, at(fs, p, 0) == Kind::Op(k),
         p.x == Words::Put(b, Box::new(Words::Put(a, Box::new(e)))),
     ensures goes(fs, bytes, p, 1, q), q == moved(p, 1, Words::Put(numeric(k, a, b).unwrap(), Box::new(e)), p.l, 4),
@@ -235,7 +236,7 @@ proof fn combine(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: usize, a: u64, 
 }
 
 /// v v 1 op meet
-proof fn beside(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, k: usize) -> (q: Plain)
+pub(super) proof fn beside(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, k: usize) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), k <= 1,
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Get(i)),
         at(fs, p, 2) == Kind::Local(Local::Push(1)), at(fs, p, 3) == Kind::Op(k), at(fs, p, 4) == Kind::Op(7),
@@ -247,7 +248,7 @@ proof fn beside(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, k: usize)
 }
 
 /// v v 1 shr or c eq
-proof fn halves(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64) -> (q: Plain)
+pub(super) proof fn halves(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(),
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Get(i)),
         at(fs, p, 2) == Kind::Local(Local::Push(1)), at(fs, p, 3) == Kind::Op(6), at(fs, p, 4) == Kind::Op(8),
@@ -265,7 +266,7 @@ proof fn halves(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64) -
 }
 
 /// a b or c xor >s
-proof fn outside(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize, c: u64, s: usize) -> (q: Plain)
+pub(super) proof fn outside(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize, c: u64, s: usize) -> (q: Plain)
     requires p.pc < 900, i < p.l.len(), j < p.l.len(), s < p.l.len(),
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Get(j)),
         at(fs, p, 2) == Kind::Op(8), at(fs, p, 3) == Kind::Local(Local::Push(c)), at(fs, p, 4) == Kind::Op(9),
@@ -282,7 +283,7 @@ proof fn outside(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize
 }
 
 /// s m o shl or, then the end of the body.
-proof fn placed(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize, k: usize) -> (q: Plain)
+pub(super) proof fn placed(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize, k: usize) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), j < p.l.len(), k < p.l.len(), p.rest is Above,
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Get(j)),
         at(fs, p, 2) == Kind::Local(Local::Get(k)), at(fs, p, 3) == Kind::Op(5), at(fs, p, 4) == Kind::Op(8),
@@ -295,7 +296,7 @@ proof fn placed(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize,
 }
 
 /// The one word on the stack is the result.
-proof fn result(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, v: u64) -> (q: Plain)
+pub(super) proof fn result(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, v: u64) -> (q: Plain)
     requires p.pc < 1000, p.x == one(v), p.rest is Above, at(fs, p, 0) == Kind::Finish,
     ensures goes(fs, bytes, p, 1, q), q == leaves(p, v, p.paid),
 {
@@ -304,7 +305,7 @@ proof fn result(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, v: u64) -> (q: Plai
 }
 
 /// The local at the end of the body is the result.
-proof fn last(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize) -> (q: Plain)
+pub(super) proof fn last(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), p.rest is Above,
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Finish,
     ensures goes(fs, bytes, p, 2, q), q == leaves(p, p.l[i as int], p.paid + 1),
@@ -314,7 +315,7 @@ proof fn last(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize) -> (q: Plai
 }
 
 /// The call instruction. Locals after the arguments start at zero.
-proof fn enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, id: usize, a: Seq<u64>, l: Seq<u64>)
+pub(super) proof fn enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, id: usize, a: Seq<u64>, l: Seq<u64>)
     -> (q: Plain)
     requires calls(fs, p, id), top(p.x, fs[id as int].args as nat) == Some((a, x)),
         a.len() == fs[id as int].args <= l.len() == fs[id as int].slots,
@@ -327,7 +328,7 @@ proof fn enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, id: usize,
     q
 }
 
-proof fn neg_goes(fs: Seq<Function>, bytes: Seq<u8>, id: usize, p: Plain, x: Words, v: u64)
+pub(super) proof fn neg_goes(fs: Seq<Function>, bytes: Seq<u8>, id: usize, p: Plain, x: Words, v: u64)
     requires super::neg_code(fs, id), calls(fs, p, id), p.x == Words::Put(v, Box::new(x)),
     ensures goes(fs, bytes, p, 5, gave(p, bit(v == 0), x, p.paid + 7)),
 {
@@ -338,14 +339,14 @@ proof fn neg_goes(fs: Seq<Function>, bytes: Seq<u8>, id: usize, p: Plain, x: Wor
     goes_on(fs, bytes, p, 1, a, 4, q);
 }
 
-proof fn both_bits(a: bool, b: bool)
+pub(super) proof fn both_bits(a: bool, b: bool)
     ensures bit(a) | bit(b) == bit(a || b), bit(a) & bit(b) == bit(a && b),
 {
     assert((0u64 | 0u64) == 0 && (0u64 | 1u64) == 1 && (1u64 | 0u64) == 1 && (1u64 | 1u64) == 1
         && (0u64 & 0u64) == 0 && (0u64 & 1u64) == 0 && (1u64 & 0u64) == 0 && (1u64 & 1u64) == 1) by (bit_vector);
 }
 
-proof fn between_goes(fs: Seq<Function>, bytes: Seq<u8>, id: usize, neg: usize, p: Plain, x: Words,
+pub(super) proof fn between_goes(fs: Seq<Function>, bytes: Seq<u8>, id: usize, neg: usize, p: Plain, x: Words,
     v: u64, a: u64, b: u64)
     requires super::between_code(fs, id, neg), calls(fs, p, id),
         p.x == Words::Put(b, Box::new(Words::Put(a, Box::new(Words::Put(v, Box::new(x)))))),

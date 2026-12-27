@@ -13,12 +13,12 @@ use omega64lang_core::procedure::{
 const FUEL: usize = 100_000;
 
 /// Words with empty, full, sparse and dense halves.
-const WORDS: [u64; 12] = [
+pub(super) const WORDS: [u64; 12] = [
     0, 1, 2, 3, 6, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0xaaaa_aaaa_aaaa_aaaa,
     0x5555_5555_5555_5555, 0x8000_0000_0000_0001, 0x0123_4567_89ab_cdef, u64::MAX,
 ];
 
-fn program() -> Vec<Function> { source::parse(COMPILER.as_bytes()).unwrap() }
+pub(super) fn program() -> Vec<Function> { source::parse(COMPILER.as_bytes()).unwrap() }
 
 fn leaves(program: &[Function]) -> Leaves {
     let id = |name: &str| program.iter()
@@ -31,7 +31,7 @@ fn leaves(program: &[Function]) -> Leaves {
 }
 
 #[derive(Default)]
-struct Count { steps: usize }
+pub(super) struct Count { pub(super) steps: usize }
 
 impl ReplayObserver for Count {
     fn instruction(&mut self, _: &Instruction, _: usize, _: usize) { self.steps += 1; }
@@ -80,6 +80,27 @@ impl Bench {
 
 fn digit(word: u64, column: usize) -> usize { (word >> column & 1) as usize }
 
+/// A different instruction in the place of kind: a negated condition, a
+/// wrong local, constant or target, or another operation.
+pub(super) fn altered(kind: Kind) -> Kind {
+    match kind {
+        Kind::Local(Local::Get(i)) => Kind::Local(Local::Get(i + 1)),
+        Kind::Local(Local::Set(i)) => Kind::Local(Local::Set(i + 1)),
+        Kind::Local(Local::Push(v)) => Kind::Local(Local::Push(v ^ 1)),
+        Kind::Op(10) => Kind::Op(9),
+        Kind::Op(n) => Kind::Op(n + 1),
+        Kind::If(to) => Kind::If(to - 1),
+        Kind::Else(to) => Kind::Else(to - 1),
+        Kind::Break(to) => Kind::Break(to - 1),
+        Kind::End(Some(to)) => Kind::End(Some(to + 1)),
+        Kind::Call(callee) => Kind::Call(callee + 1),
+        Kind::Return => Kind::Finish,
+        Kind::Finish => Kind::Return,
+        Kind::Loop => Kind::End(None),
+        _ => Kind::Loop,
+    }
+}
+
 #[test]
 fn the_production_program_has_the_nine_proved_functions() {
     let mut program = program();
@@ -89,21 +110,7 @@ fn the_production_program_has_the_nine_proved_functions() {
     for id in [w.neg, w.between, w.bit, w.kind, w.swap, w.factor, w.used, w.trial, w.rise, w.ones, w.tail] {
         for pc in 0..program[id].code.len() {
             let kind = program[id].code[pc].kind;
-            // A negated condition, a wrong local, constant or target, and a
-            // different operation are all refused.
-            let other = match kind {
-                Kind::Local(Local::Get(i)) => Kind::Local(Local::Get(i + 1)),
-                Kind::Local(Local::Set(i)) => Kind::Local(Local::Set(i + 1)),
-                Kind::Local(Local::Push(v)) => Kind::Local(Local::Push(v ^ 1)),
-                Kind::Op(10) => Kind::Op(9),
-                Kind::Op(n) => Kind::Op(n + 1),
-                Kind::If(to) => Kind::If(to - 1),
-                Kind::Call(callee) => Kind::Call(callee + 1),
-                Kind::Return => Kind::Finish,
-                Kind::Finish => Kind::Return,
-                _ => Kind::Loop,
-            };
-            program[id].code[pc].kind = other;
+            program[id].code[pc].kind = altered(kind);
             assert!(!check_leaves(&program, &w), "function {id} instruction {pc}");
             program[id].code[pc].kind = kind;
             checked += 1;
