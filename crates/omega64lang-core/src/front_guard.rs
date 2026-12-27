@@ -76052,3 +76052,6 @@ const FACTOR_SLOTS: [Kind; 28] = {
         L(Get(0)), Finish,
     ]
 };
+
+#[cfg(verus_keep_ghost)]
+mod mode_launch;
