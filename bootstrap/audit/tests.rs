@@ -2306,6 +2306,8 @@ fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
         ("let s3=r4;\nlet s0=self.copy", "let s3=0u64;\nlet s0=self.copy", "op"),
         ("let s1=r2;\nlet s0=self.equal(", "let s1=1u64;\nlet s0=self.equal(", "op"),
         ("let s1=r3;\nlet s0=self.decimal(", "let s1=0u64;\nlet s0=self.decimal(", "op"),
+        ("let s0=self.take();\nlet a=s0;let _=a;\nlet s0=0u64;\nreturn s0;",
+         "let s0=self.tick();\nlet a=s0;let _=a;\nlet s0=0u64;\nreturn s0;", "op"),
         ("let s0=r1;\nlet s0=self.p(s0,);", "let s0=r2;\nlet s0=self.p(s0,);", "op"),
         ("98,121,116,101,32,115,116,114,101,97,109", "98,121,116,101,32,115,116,114,101,97,110", "op"),
         ("let s1=self.table;", "let s1=0u64;", "handle"),

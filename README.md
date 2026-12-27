@@ -26,7 +26,7 @@ Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
 Before rustc builds each generation, the auditor compares the emitted
-stack, fuel, allocation and handle methods and dispatch through ID 21 with
+stack, fuel, allocation and handle methods and dispatch through ID 22 with
 an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
 Verus checks operation IDs 0 through 11, including operand order, fuel,
 short stacks and division by zero. With two operands, the result matches
@@ -45,8 +45,11 @@ new handle and the paid prefix on copy exhaustion. If only the final push
 runs out of fuel, the full copy remains in the heap. ID 20 checks the right
 handle first and compares the contents even for distinct buffers. ID 21
 appends decimal digits in order and keeps the paid prefix on exhaustion.
+ID 22 spends one tick on dispatch and one on taking the top word. In a
+frame with an operand it preserves all remaining words and their origins.
+If fuel runs out on either tick, the stack is unchanged.
 Any finite sequence of
-successful instructions 12 through 21 uses a single initial state, including
+successful instructions 12 through 22 uses a single initial state, including
 an empty prefix. The result also supplies the input to a final failed step.
 Establishing the first input and loading a table remain separate obligations.
 The host locates each range in the
