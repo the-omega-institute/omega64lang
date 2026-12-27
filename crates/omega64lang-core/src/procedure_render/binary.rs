@@ -1,4 +1,4 @@
-//! Generated operations 0 through 19 on the same stack, heap and buffer views.
+//! Generated operations 0 through 21 on the same stack, heap and buffer views.
 //! Accesses and edits assume mode 3, no pending table load and enough frame operands.
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
@@ -359,7 +359,7 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
     let a=q.active;
     let pc=a.vm.frame.pc as int;
     &&& a.id<fs.len() && pc<fs[a.id as int].code@.len()
-    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=19
+    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=21
     &&& a.vm.frame.base+operands(i)<=a.vm.stack.len()<=16384
     &&& exists |p:Positions| #[trigger] p.located(fs,bytes,a.id,files)
         && p.at[pc].live && p.emit[pc]
@@ -371,7 +371,7 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
 proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H)
     requires 0<=at<path.v.len(),visit(fs,bytes,files,path,at),
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
-        input(h,path.v[at]),12<=i<=19,path.v[at].active.kind(fs)==Kind::Op(i),
+        input(h,path.v[at]),12<=i<=21,path.v[at].active.kind(fs)==Kind::Op(i),
         path.v[at].active.vm.frame.base+operands(i)<=path.v[at].active.vm.stack.len(),
     ensures site(fs,bytes,files,path.v[at],i),h.bounded(),operands(i)<=h.stack@.len(),
         path.v[at].heaps.len()>0,
@@ -395,12 +395,16 @@ spec fn compared(h:&H,end:&H,q:RowPoint,next:&ReplayHeap,t:Seq<ReplayWord>,left:
     &&& if i==12 {done(h,end,&m,next,s,t,left,out)}
         else if i<=15 {access_aligned(h,end,&m,next,s,t,left,out,i as u64)}
         else if i==19 {slice_aligned(h,end,&m,next,s,t,left,out)}
+        else if i==20 {equal_aligned(h,end,&m,next,s,t,left,out)}
+        else if i==21 {print_aligned(h,end,&m,next,s,t,left,out)}
         else {edit_aligned(h,end,&m,next,s,t,left,out,i as u64)}
 }
 #[verifier::spinoff_prover]
 proof fn compare(h:&H,end:&H,q:RowPoint,next:&ReplayHeap,t:Seq<ReplayWord>,left:usize,out:Answer,i:usize,bytes:Seq<u8>)
-    requires 12<=i<=19,h.bounded(),input(h,q),q.active.vm.frame.base+operands(i)<=q.active.vm.stack.len(),
-        if i==12 {h.op12(end)&&h.env(end)} else if i<=15 {h.ran(end,i as u64)} else if i==19 {h.sliced(end)} else {h.edit_result(end,i as u64)},
+    requires 12<=i<=21,h.bounded(),input(h,q),q.active.vm.frame.base+operands(i)<=q.active.vm.stack.len(),
+        if i==12 {h.op12(end)&&h.env(end)} else if i<=15 {h.ran(end,i as u64)}
+        else if i==19 {h.sliced(end)} else if i==20 {h.equal_result(end)}
+        else if i==21 {h.printed(end)} else {h.edit_result(end,i as u64)},
         next.valid(),procedure::buffer_transition(Kind::Op(i),bytes,&q.heaps.last(),next,q.active.vm.frame.base,
            q.active.vm.stack,t,q.active.vm.fuel,left,out),
     ensures compared(h,end,q,next,t,left,out,i),
@@ -409,6 +413,8 @@ proof fn compare(h:&H,end:&H,q:RowPoint,next:&ReplayHeap,t:Seq<ReplayWord>,left:
     if i==12 {join(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out);}
     else if i<=15 {join_access(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out,i as u64);}
     else if i==19 {join_slice(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out);}
+    else if i==20 {join_equal(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out);}
+    else if i==21 {join_print(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out);}
     else {join_edit(h,end,&q.heaps.last(),next,a.stack,t,bytes,a.frame.base,a.fuel,left,out,i as u64);}
 }
 spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H,end:&H)->bool {
@@ -427,7 +433,7 @@ spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,
 #[verifier::spinoff_prover]
 fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
-    requires 12<=i<=19, 0<=at<path.v.len()-1,
+    requires 12<=i<=21, 0<=at<path.v.len()-1,
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
         record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
         path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
@@ -476,7 +482,7 @@ spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:
 fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
-    requires 12<=i<=19,path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
+    requires 12<=i<=21,path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
         render::indexed(fs,bytes,files),
         path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
@@ -507,7 +513,7 @@ fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
 }
 
 spec fn paid(i:usize) -> int {
-    if i==19 {5} else if i==12 {2} else if i==13 || i>=16 {3} else {4}
+    if i==12 {2} else if i==19 {5} else if i==14 || i==15 || i==20 {4} else {3}
 }
 
 // Two adjacent instructions use the same mutable state. The first result
@@ -515,7 +521,7 @@ spec fn paid(i:usize) -> int {
 #[verifier::spinoff_prover]
 fn two(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
-    requires 12<=i<=19,12<=j<=19,0<=at<path.v.len()-2,
+    requires 12<=i<=21,12<=j<=21,0<=at<path.v.len()-2,
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
         record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
         path.v[at].active.kind(fs)==Kind::Op(i),path.v[at+1].active.kind(fs)==Kind::Op(j),
@@ -536,7 +542,7 @@ fn two(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghos
 fn then_stop(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
-    requires 12<=i<=19,12<=j<=19,path.v.len()>=2,
+    requires 12<=i<=21,12<=j<=21,path.v.len()>=2,
         path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),render::indexed(fs,bytes,files),
         path.v[path.v.len()-2].active.kind(fs)==Kind::Op(i),path.v.last().active.kind(fs)==Kind::Op(j),
         input(old(h),path.v[path.v.len()-2]),
@@ -557,7 +563,7 @@ fn then_stop(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes
 // of one step and the input of the next, including when a buffer was edited.
 spec fn positions(fs:Seq<Function>,path:DrivePath,at:int,ids:Seq<usize>)->bool {
     &&& 0<=at && at+ids.len()<path.v.len()
-    &&& forall|k:int| 0<=k<ids.len() ==> 12<=(#[trigger] ids[k])<=19
+    &&& forall|k:int| 0<=k<ids.len() ==> 12<=(#[trigger] ids[k])<=21
         && path.v[at+k].active.kind(fs)==Kind::Op(ids[k])
 }
 spec fn charges(ids:Seq<usize>,n:nat)->int
@@ -622,7 +628,7 @@ fn run_to_stop(h:&mut H,ids:&[usize],last:usize,Ghost(fs):Ghost<Seq<Function>>,G
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
     requires positions(fs,path,at,ids@),input(old(h),path.v[at]),
-        at+ids@.len()==path.v.len()-1,12<=last<=19,path.v.last().active.kind(fs)==Kind::Op(last),
+        at+ids@.len()==path.v.len()-1,12<=last<=21,path.v.last().active.kind(fs)==Kind::Op(last),
         path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),render::indexed(fs,bytes,files),
     ensures same(final(h),&stop.heap,stop.stack,stop.fuel),final(h).fault!=0,
         stop.files==path.v[at].files,stop.segment==path.seg[at],
@@ -1097,6 +1103,395 @@ fn range_first(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:
 }
 }
 impl H {
+verus! {
+// Both operations take two arguments. Equality can stop on the right
+// handle before consuming the left. Decimal output always takes a value.
+spec fn bit(&self)->u64 {
+    let s=self.stack@;
+    if self.heap@[s[s.len()-2] as int]@==self.heap@[s.last() as int]@ {1} else {0}
+}
+spec fn equal_pops(&self)->int {
+    if self.fuel<2 {0} else if self.fuel==2 || !self.good(self.stack@.last()) {1} else {2}
+}
+spec fn equal_result(&self,end:&H)->bool {
+    let s=self.stack@;
+    let x=s[s.len()-2];
+    let y=s.last();
+    let f=self.fuel;
+    let done=f>=4 && self.good(y) && self.good(x);
+    &&& self.env(end) && end.heap==self.heap
+    &&& end.fault==if f<2 {1u8} else if !self.good(y) {8u8} else if f==2 {1u8}
+        else if !self.good(x) {8u8} else if f==3 {1u8} else {0u8}
+    &&& end.fuel+(if f<2 {f as int}else if !self.good(y) || f==2 {2int}else if done {4int}else{3int})==f
+    &&& end.stack@==if done {s.take(s.len()-2).push(self.bit())} else {s.take(s.len()-self.equal_pops())}
+}
+spec fn print_pops(&self)->int {
+    if self.fuel<2 {0} else if self.fuel==2 {1} else {2}
+}
+spec fn printed(&self,end:&H)->bool {
+    let s=self.stack@;
+    let x=s[s.len()-2];
+    let y=s.last();
+    let f=self.fuel;
+    &&& self.budget==end.budget && self.pending==end.pending
+    &&& self.mode==end.mode && self.bytes==end.bytes && self.table==end.table
+    &&& end.fuel+(if f<3 {f as int}else{3int})==f
+    &&& end.stack@==s.take(s.len()-self.print_pops())
+    &&& end.fault==if f<3 {1u8} else if !self.good(x) {8u8}
+        else if 8*decimal(y).len()>self.memory {6u8} else {0u8}
+    &&& if f>=3 && self.good(x) {self.after_args(end).output(end,x,y)}
+        else {end.heap==self.heap && end.memory==self.memory}
+}
+}
+}
+verus! {
+spec fn equal_status(h:&H)->Answer {
+    let x=h.stack@[h.stack@.len()-2];
+    let y=h.stack@.last();
+    if h.fuel<2 {Err(DataFault::Take(Fault::Fuel))}
+    else if y>usize::MAX {Err(DataFault::Index)}
+    else if !h.good(y) {Err(DataFault::Handle(y))}
+    else if h.fuel==2 {Err(DataFault::Take(Fault::Fuel))}
+    else if x>usize::MAX {Err(DataFault::Host(BufferFault::Index))}
+    else if !h.good(x) {Err(DataFault::Host(BufferFault::Handle(x)))}
+    else if h.fuel==3 {Err(DataFault::Output(Fault::Fuel))}
+    else {Ok(())}
+}
+spec fn equal_tag(out:Answer)->u8 {
+    match out {
+        Ok(())=>0,
+        Err(DataFault::Take(Fault::Fuel)) | Err(DataFault::Output(Fault::Fuel))=>1,
+        Err(DataFault::Handle(_)) | Err(DataFault::Index) |
+        Err(DataFault::Host(BufferFault::Handle(_))) | Err(DataFault::Host(BufferFault::Index))=>8,
+        _=>255,
+    }
+}
+spec fn equal_aligned(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer)->bool {
+    let n=s.len()-2;
+    &&& h.equal_result(end) && same(end,next,t,left) && *next==*m
+    &&& out==equal_status(h) && end.fault==equal_tag(out)
+    &&& t==if out.is_ok(){s.take(n).push(ReplayWord{value:h.bit(),origin:None})}
+        else{s.take(s.len()-h.equal_pops())}
+}
+#[verifier::spinoff_prover]
+proof fn join_equal(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+        bytes:Seq<u8>,base:usize,f:usize,left:usize,out:Answer)
+    requires h.bounded(),same(h,m,s,f),base+2<=s.len(),h.equal_result(end),next.valid(),
+        procedure::buffer_transition(Kind::Op(20),bytes,m,next,base,s,t,f,left,out),
+    ensures equal_aligned(h,end,m,next,s,t,left,out),
+{
+    let op=Kind::Op(20);
+    let n=s.len()-2;
+    let x=s[n].value;
+    let y=s.last().value;
+    procedure::buffer_arity(op);
+    crate::audit_rules::buffer_rows();
+    assert(h.stack@[n]==x && h.stack@.last()==y);
+    if f>=3 && h.good(y) {
+        assert(procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        let r=choose |r:procedure::BufferResult| procedure::buffer_completion(op,bytes,m,next,s,t,f,left,r,out);
+        let args=s.subrange(n,s.len() as int);
+        assert(args[0].value==x && args[1].value==y);
+        assert(procedure::buffer_effect(op,bytes,m,next,args,r));
+        if h.good(x) {
+            assert(h.heap@[x as int]@==m.words()[x as int]@);
+            assert(h.heap@[y as int]@==m.words()[y as int]@);
+            assert(r==procedure::returned(h.bit()));
+        }
+    } else {
+        assert(!procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+    }
+    assert(*next==*m);
+    assert(out==equal_status(h));
+    assert(left==end.fuel);
+    if out.is_ok() {
+        assert(t==s.take(n).push(ReplayWord{value:h.bit(),origin:None}));
+        assert(ext_equal(values(t),values(s).take(n).push(h.bit())));
+    } else {
+        let p=s.len()-h.equal_pops();
+        assert(t==s.take(p));
+        assert(ext_equal(values(t),values(s).take(p)));
+    }
+}
+fn equal_step(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,base:usize,bytes:&[u8],i:u64)->(result:Option<Answer>)
+    requires i==20,same(old(h),old(m),old(s)@,*old(f)),base+2<=old(s)@.len()<=16384,
+        old(h).mode==3,old(h).fault==0,old(h).table==0,
+    ensures result.is_some(),equal_aligned(old(h),final(h),old(m),final(m),old(s)@,final(s)@,*final(f),result.unwrap()),
+{
+    proof {valid(h,m,s@,*f);}
+    let _=h.op(i);
+    let out=buffer_step(Kind::Op(i as usize),bytes,m,s,base,f);
+    proof {join_equal(old(h),h,old(m),m,old(s)@,s@,bytes@,base,*old(f),*f,out.unwrap());}
+    out
+}
+}
+verus! {
+spec fn comparable(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize,x:u64,y:u64)->bool {
+    &&& same(h,m,s,f) && b+2<=s.len()<=16384 && s.len()==h.stack@.len()
+    &&& h.mode==3 && h.fault==0 && h.table==0
+    &&& h.stack@[s.len()-2]==x && h.stack@[s.len()-1]==y
+}
+#[verifier::spinoff_prover]
+fn equal_two_ticks(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,x,0),*old(f)==2,
+    ensures r==Some(Err(DataFault::Handle(0))),final(h).fault==8,*final(f)==0,
+        final(s)@==old(s)@.take(old(s)@.len()-1),*final(m)==*old(m),
+{
+    equal_step(h,m,s,f,b,bytes,20)
+}
+#[verifier::spinoff_prover]
+fn left_after_right(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],y:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,0,y),*old(f)>=2,old(h).good(y),
+    ensures r==if *old(f)==2 {Some(Err(DataFault::Take(Fault::Fuel)))}else{Some(Err(DataFault::Host(BufferFault::Handle(0))))},
+        *final(f)+(if *old(f)==2 {2int}else{3int})==*old(f),*final(m)==*old(m),
+{
+    equal_step(h,m,s,f,b,bytes,20)
+}
+#[verifier::spinoff_prover]
+fn last_tick_missing(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64,y:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,x,y),*old(f)==3,old(h).good(x),old(h).good(y),
+    ensures r==Some(Err(DataFault::Output(Fault::Fuel))),final(h).fault==1,*final(f)==0,
+        final(s)@==old(s)@.take(old(s)@.len()-2),*final(m)==*old(m),
+{
+    equal_step(h,m,s,f,b,bytes,20)
+}
+#[verifier::spinoff_prover]
+fn same_handle(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,x,x),*old(f)>=4,old(h).good(x),
+    ensures r==Some(Ok(())),final(h).fault==0,*final(f)+4==*old(f),*final(m)==*old(m),
+        final(s)@==old(s)@.take(old(s)@.len()-2).push(ReplayWord{value:1,origin:None}),
+{
+    equal_step(h,m,s,f,b,bytes,20)
+}
+#[verifier::spinoff_prover]
+fn distinct_same(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64,y:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,x,y),*old(f)>=4,old(h).good(x),old(h).good(y),x!=y,
+        old(m).words()[x as int]@==old(m).words()[y as int]@,
+    ensures r==Some(Ok(())),final(h).fault==0,*final(f)+4==*old(f),*final(m)==*old(m),
+        final(s)@==old(s)@.take(old(s)@.len()-2).push(ReplayWord{value:1,origin:None}),
+{
+    proof {assert(h.heap@[x as int]@==m.words()[x as int]@);assert(h.heap@[y as int]@==m.words()[y as int]@);}
+    equal_step(h,m,s,f,b,bytes,20)
+}
+#[verifier::spinoff_prover]
+fn different_contents(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64,y:u64)->(r:Option<Answer>)
+    requires comparable(old(h),old(m),old(s)@,*old(f),b,x,y),*old(f)>=4,old(h).good(x),old(h).good(y),
+        old(m).words()[x as int]@!=old(m).words()[y as int]@,
+    ensures r==Some(Ok(())),final(h).fault==0,*final(f)+4==*old(f),*final(m)==*old(m),
+        final(s)@==old(s)@.take(old(s)@.len()-2).push(ReplayWord{value:0,origin:None}),
+{
+    proof {assert(h.heap@[x as int]@==m.words()[x as int]@);assert(h.heap@[y as int]@==m.words()[y as int]@);}
+    equal_step(h,m,s,f,b,bytes,20)
+}
+}
+#[cfg(verus_keep_ghost)]
+use super::{ascii,decimal_law,MEMORY_BYTES,WORD_BYTES};
+verus! {
+spec fn print_status(h:&H)->Answer {
+    let x=h.stack@[h.stack@.len()-2];
+    let y=h.stack@.last();
+    if h.fuel<3 {Err(DataFault::Take(Fault::Fuel))}
+    else if x>usize::MAX {Err(DataFault::Host(BufferFault::Index))}
+    else if !h.good(x) {Err(DataFault::Host(BufferFault::Handle(x)))}
+    else if h.memory<8*decimal(y).len() {Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))}
+    else {Ok(())}
+}
+spec fn print_tag(out:Answer)->u8 {
+    match out {
+        Ok(())=>0,
+        Err(DataFault::Take(Fault::Fuel))=>1,
+        Err(DataFault::Host(BufferFault::Handle(_))) | Err(DataFault::Host(BufferFault::Index))=>8,
+        Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))=>6,
+        _=>255,
+    }
+}
+spec fn print_aligned(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer)->bool {
+    let x=h.stack@[h.stack@.len()-2];
+    let y=h.stack@.last();
+    &&& h.printed(end) && same(end,next,t,left)
+    &&& out==print_status(h) && end.fault==print_tag(out)
+    &&& t==s.take(s.len()-h.print_pops())
+    &&& if h.fuel>=3 && h.good(x) {m.decimal_effect(next,x as usize,y,out.is_ok())} else {*next==*m}
+}
+#[verifier::spinoff_prover]
+proof fn print_content(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,d:u64,y:u64,ok:bool)
+    requires matched(h,m),h.mode==3,h.good(d),h.after_args(end).output(end,d,y),next.valid(),
+        m.decimal_effect(next,d as usize,y,ok),
+    ensures ok==(end.fault==0),matched(end,next),
+{
+    crate::buffer_rules::replay_limits();
+    let free=MEMORY_BYTES/WORD_BYTES-m.used();
+    let k=end.view_cells(d).len()-h.view_cells(d).len();
+    let prefix=if decimal(y).len()<=free {decimal(y).len() as int} else {free};
+    if k<decimal(y).len() {
+        assert(end.memory<8);
+        assert(k==free);
+    }
+    assert(k==prefix);
+    assert(h.heap@[d as int]@==m.words()[d as int]@);
+    assert(end.heap@[d as int]@==next.words()[d as int]@);
+    assert forall|i:int| 0<=i<next.words().len() implies #[trigger] end.heap@[i]@==next.words()[i]@ by {
+        if i!=d {
+            assert(next.words()[i]==m.words()[i]);
+            assert(end.heap@[i]==h.heap@[i]);
+        }
+    }
+}
+#[verifier::spinoff_prover]
+proof fn join_print(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+        bytes:Seq<u8>,base:usize,f:usize,left:usize,out:Answer)
+    requires h.bounded(),same(h,m,s,f),base+2<=s.len(),h.printed(end),next.valid(),
+        procedure::buffer_transition(Kind::Op(21),bytes,m,next,base,s,t,f,left,out),
+    ensures print_aligned(h,end,m,next,s,t,left,out),
+{
+    let op=Kind::Op(21);
+    let n=s.len()-2;
+    let x=s[n].value;
+    let y=s.last().value;
+    procedure::buffer_arity(op);
+    crate::audit_rules::buffer_rows();
+    assert(h.stack@[n]==x && h.stack@.last()==y);
+    if f>=3 {
+        assert(procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        let r=choose |r:procedure::BufferResult| procedure::buffer_completion(op,bytes,m,next,s,t,f,left,r,out);
+        let args=s.subrange(n,s.len() as int);
+        assert(args[0].value==x && args[1].value==y);
+        assert(procedure::buffer_effect(op,bytes,m,next,args,r));
+        if h.good(x) {
+            assert(m.decimal_effect(next,x as usize,y,r.is_ok()));
+            print_content(h,end,m,next,x,y,r.is_ok());
+        } else {
+            assert(*m==*next);
+        }
+    } else {
+        assert(!procedure::can_invoke(op,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+        assert(*m==*next);
+    }
+    assert(out==print_status(h));
+    assert(left==end.fuel);
+    let p=s.len()-h.print_pops();
+    assert(t==s.take(p));
+    assert(ext_equal(values(t),values(s).take(p)));
+}
+fn print_step(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,base:usize,bytes:&[u8],i:u64)->(result:Option<Answer>)
+    requires i==21,same(old(h),old(m),old(s)@,*old(f)),base+2<=old(s)@.len()<=16384,
+        old(h).mode==3,old(h).fault==0,old(h).table==0,
+    ensures result.is_some(),print_aligned(old(h),final(h),old(m),final(m),old(s)@,final(s)@,*final(f),result.unwrap()),
+{
+    proof {valid(h,m,s@,*f);}
+    let _=h.op(i);
+    let out=buffer_step(Kind::Op(i as usize),bytes,m,s,base,f);
+    proof {join_print(old(h),h,old(m),m,old(s)@,s@,bytes@,base,*old(f),*f,out.unwrap());}
+    out
+}
+}
+verus! {
+spec fn at_pair(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize,x:u64,y:u64)->bool {
+    &&& same(h,m,s,f) && b+2<=s.len()<=16384 && s.len()==h.stack@.len()
+    &&& h.mode==3 && h.fault==0 && h.table==0
+    &&& h.stack@[s.len()-2]==x && h.stack@[s.len()-1]==y
+}
+#[verifier::spinoff_prover]
+fn print_two_ticks(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],x:u64,y:u64)->(r:Option<Answer>)
+    requires at_pair(old(h),old(m),old(s)@,*old(f),b,x,y),*old(f)==2,
+    ensures r==Some(Err(DataFault::Take(Fault::Fuel))),final(h).fault==1,*final(f)==0,
+        final(s)@==old(s)@.take(old(s)@.len()-1),final(h).heap==old(h).heap,final(h).memory==old(h).memory,
+{
+    print_step(h,m,s,f,b,bytes,21)
+}
+#[verifier::spinoff_prover]
+fn no_target(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8],y:u64)->(r:Option<Answer>)
+    requires at_pair(old(h),old(m),old(s)@,*old(f),b,0,y),*old(f)>=3,
+    ensures r==Some(Err(DataFault::Host(BufferFault::Handle(0)))),final(h).fault==8,
+        *final(f)+3==*old(f),final(s)@==old(s)@.take(old(s)@.len()-2),
+        final(h).heap==old(h).heap,final(h).memory==old(h).memory,
+{
+    print_step(h,m,s,f,b,bytes,21)
+}
+#[verifier::spinoff_prover]
+fn partial_105(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8])->(r:Option<Answer>)
+    requires at_pair(old(h),old(m),old(s)@,*old(f),b,1,105),*old(f)>=3,
+        old(h).good(1),old(h).memory==16,
+    ensures r==Some(Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))),
+        final(h).fault==6,*final(f)+3==*old(f),final(s)@==old(s)@.take(old(s)@.len()-2),
+        final(h).memory==0,final(m).used()==old(m).used()+2,
+        final(h).heap@[1]@==old(h).heap@[1]@+seq![49u64,48u64],
+        final(m).words()[1]@==final(h).heap@[1]@,
+{
+    let r=print_step(h,m,s,f,b,bytes,21);
+    proof {
+        assert(decimal(1)==seq![49u8]);
+        assert(decimal(10)==decimal(1).push(48u8));
+        assert(decimal(105)==decimal(10).push(53u8));
+        assert(decimal(105).len()==3);
+        assert(old(h).after_args(h).output(h,1,105));
+        assert(h.heap@[1]@.len()==old(h).heap@[1]@.len()+2);
+        assert(decimal(105)[0]==49 && decimal(105)[1]==48);
+        assert(ext_equal(ascii(105,2),seq![49u64,48u64]));
+        assert(h.heap@[1]@==m.words()[1]@);
+    }
+    r
+}
+#[verifier::spinoff_prover]
+fn zero_input(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8])->(r:Option<Answer>)
+    requires at_pair(old(h),old(m),old(s)@,*old(f),b,1,0),*old(f)>=3,
+        old(h).good(1),old(h).memory==8,
+    ensures r==Some(Ok(())),final(h).fault==0,*final(f)+3==*old(f),final(m).used()==old(m).used()+1,
+        final(h).heap@[1]@==old(h).heap@[1]@+seq![48u64],final(h).memory==0,
+{
+    let r=print_step(h,m,s,f,b,bytes,21);
+    proof {
+        decimal_law(0);
+        assert(old(h).after_args(h).output(h,1,0));
+        assert(h.heap@[1]@.len()==old(h).heap@[1]@.len()+1);
+        assert(ext_equal(ascii(0,1),seq![48u64]));
+    }
+    r
+}
+#[verifier::spinoff_prover]
+proof fn max_length()
+    ensures decimal(u64::MAX).len()==20
+{
+    assert(decimal(1).len()==1);
+    assert(decimal(18446744073709551615).len()==decimal(1844674407370955161).len()+1);
+    assert(decimal(1844674407370955161).len()==decimal(184467440737095516).len()+1);
+    assert(decimal(184467440737095516).len()==decimal(18446744073709551).len()+1);
+    assert(decimal(18446744073709551).len()==decimal(1844674407370955).len()+1);
+    assert(decimal(1844674407370955).len()==decimal(184467440737095).len()+1);
+    assert(decimal(184467440737095).len()==decimal(18446744073709).len()+1);
+    assert(decimal(18446744073709).len()==decimal(1844674407370).len()+1);
+    assert(decimal(1844674407370).len()==decimal(184467440737).len()+1);
+    assert(decimal(184467440737).len()==decimal(18446744073).len()+1);
+    assert(decimal(18446744073).len()==decimal(1844674407).len()+1);
+    assert(decimal(1844674407).len()==decimal(184467440).len()+1);
+    assert(decimal(184467440).len()==decimal(18446744).len()+1);
+    assert(decimal(18446744).len()==decimal(1844674).len()+1);
+    assert(decimal(1844674).len()==decimal(184467).len()+1);
+    assert(decimal(184467).len()==decimal(18446).len()+1);
+    assert(decimal(18446).len()==decimal(1844).len()+1);
+    assert(decimal(1844).len()==decimal(184).len()+1);
+    assert(decimal(184).len()==decimal(18).len()+1);
+    assert(decimal(18).len()==decimal(1).len()+1);
+}
+#[verifier::spinoff_prover]
+fn maximum_input(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize,bytes:&[u8])->(r:Option<Answer>)
+    requires at_pair(old(h),old(m),old(s)@,*old(f),b,1,u64::MAX),*old(f)>=3,
+        old(h).good(1),old(h).memory==160,
+    ensures r==Some(Ok(())),final(h).fault==0,*final(f)+3==*old(f),final(m).used()==old(m).used()+20,
+        final(h).heap@[1]@==old(h).heap@[1]@+ascii(u64::MAX,20),final(h).memory==0,
+        crate::business_render::decimal_value(decimal(u64::MAX))==u64::MAX,
+{
+    let r=print_step(h,m,s,f,b,bytes,21);
+    proof {
+        max_length();
+        decimal_law(u64::MAX);
+        assert(old(h).after_args(h).output(h,1,u64::MAX));
+        assert(h.heap@[1]@.len()==old(h).heap@[1]@.len()+20);
+    }
+    r
+}
+}
+impl H {
 #[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, ensures old(self).env(final(self)),final(self).heap==old(self).heap,final(self).heap@==old(self).heap@,final(self).memory==old(self).memory,final(self).fault==(if old(self).fuel==0 {1u8}else{0u8}),final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1},final(self).stack@==old(self).stack@,out==0,))]
 fn tick(&mut self,)->u64{
 let s0=self.fuel;
@@ -1314,7 +1709,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=19,r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=18 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=21,r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
@@ -1522,6 +1917,38 @@ if self.fault!=0 {return 0;}
 let a=s0;let _=a;
 let s0=r1;
 let s0=self.p(s0,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=20u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+r2=s0;
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s1=r2;
+let s0=self.equal(s0,s1,);
+let s0=self.p(s0,);
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=21u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.take();
+if self.fault!=0 {return 0;}
+r3=s0;
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s1=r3;
+let s0=self.decimal(s0,s1,);
+proof! { let d=old(self).stack@[old(self).stack@.len()-2]; let y=old(self).stack@.last(); assert(old(self).after_args(self).output(self,d,y)); assert((self.fault==0)==(old(self).memory>=8*decimal(y).len())); }
 let a=s0;let _=a;
 let s0=0u64;
 return s0;
