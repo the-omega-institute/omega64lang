@@ -76012,3 +76012,6 @@ mod leaf_tables;
 mod leaf_walks;
 #[cfg(verus_keep_ghost)]
 mod leaf_buffers;
+
+#[cfg(verus_keep_ghost)]
+mod mode_launch;
