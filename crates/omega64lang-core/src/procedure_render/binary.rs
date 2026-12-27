@@ -170,6 +170,7 @@ spec fn projected(x:Answer)->u8 {
         Err(DataFault::Take(Fault::Fuel)) | Err(DataFault::Output(Fault::Fuel)) => 1,
         Err(DataFault::Output(Fault::Stack)) => 2,
         Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles))) => 7,
+        Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells))) => 6,
         _ => 255,
     }
 }
@@ -1829,6 +1830,133 @@ fn maximum_input(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,
     r
 }
 }
+mod literal {
+use super::*;
+// For a validated literal range the physical and replay calls use the same bytes.
+impl H {
+verus! {
+pub(super) open spec fn text_result(&self,l:Seq<u8>,end:&H)->bool {
+    let paid=8*l.len()<=self.memory;
+    let made=paid && self.heap@.len()<=2000000;
+    &&& end.files==self.files && end.name==self.name && end.budget==self.budget
+    &&& end.pending==self.pending && end.table==self.table && end.mode==self.mode && end.bytes==self.bytes
+    &&& end.memory as int==if paid {self.memory-8*l.len()}else{self.memory as int}
+    &&& end.fault==if !paid {6u8} else if !made {7u8} else if self.fuel==0 {1u8}
+        else if self.stack@.len()==16384 {2u8} else {0u8}
+    &&& end.fuel as int==if made && self.fuel>0 {self.fuel-1}else{self.fuel as int}
+    &&& if made {
+        &&& end.heap@.len()==self.heap@.len()+1
+        &&& end.heap@[self.heap@.len() as int]@==Seq::new(l.len(),|i:int|l[i] as u64)
+        &&& forall |i:int| 0<=i<self.heap@.len() ==> #[trigger] end.heap@[i]==self.heap@[i]
+    }else{end.heap@==self.heap@}
+    &&& end.stack@==if end.fault==0 {self.stack@.push(self.heap@.len() as u64)}else{self.stack@}
+}
+}
+}
+verus! {
+spec fn text_status(h:&H,n:nat)->Answer {
+    if h.memory<8*n {Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))}
+    else if h.heap@.len()>2000000 {Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles)))}
+    else if h.fuel==0 {Err(DataFault::Output(Fault::Fuel))}
+    else if h.stack@.len()==16384 {Err(DataFault::Output(Fault::Stack))}
+    else {Ok(())}
+}
+spec fn text_done(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer,l:Seq<u8>)->bool {
+    let paid=8*l.len()<=h.memory;
+    let made=paid && m.words().len()<=2000000;
+    &&& h.text_result(l,end)
+    &&& out==text_status(h,l.len()) && end.fault==projected(out)
+    &&& same(end,next,t,left)
+    &&& next.used()==m.used()+if paid {l.len() as int}else{0int}
+    &&& next.active()==m.active()+if made {l.len() as int}else{0int}
+    &&& next.high()==if next.active()>m.high(){next.active()}else{m.high()}
+    &&& t==if out.is_ok() {s.push(ReplayWord{value:m.words().len() as u64,origin:None})}else{s}
+    &&& next.words().len()==m.words().len()+if made {1int}else{0int}
+}
+#[verifier::spinoff_prover]
+proof fn text_heap_agrees(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,a:Result<usize,HeapFault>,l:Seq<u8>)
+    requires h.admissible(),matched(h,m),h.text_result(l,end),next.valid(),m.allocate_effect(next,l,a),
+    ensures matched(end,next),
+        next.used()==m.used()+if 8*l.len()<=h.memory {l.len() as int}else{0int},
+        next.active()==m.active()+if 8*l.len()<=h.memory && m.words().len()<=2000000 {l.len() as int}else{0int},
+        next.high()==if next.active()>m.high(){next.active()}else{m.high()},
+        a==if 8*l.len()>h.memory {Err(HeapFault::Cells)} else if m.words().len()<=2000000
+            {Ok(m.words().len() as usize)}else{Err(HeapFault::Handles)},
+{
+    crate::buffer_rules::replay_limits();
+    if 8*l.len()>h.memory {
+        assert(a==Err(HeapFault::Cells));
+    }else if m.words().len()<=2000000 {
+        if let Err(e)=a { match e { HeapFault::Cells=>{},HeapFault::Range=>{},HeapFault::Handles=>{} } assert(false); }
+        assert(a.is_ok());
+        assert forall |i:int| 0<=i<next.words().len() implies #[trigger] end.heap@[i]@==next.words()[i]@ by {
+            if i<m.words().len() {
+                assert(h.heap@[i]@==m.words()[i]@);
+                assert(next.words()[i]==m.words()[i]);
+                assert(end.heap@[i]==h.heap@[i]);
+            } else {
+                assert(i==m.words().len());
+                assert(ext_equal(end.heap@[i]@,next.words()[i]@));
+            }
+        }
+    } else {
+        assert(a==Err(HeapFault::Handles));
+    }
+}
+#[verifier::spinoff_prover]
+proof fn text_join(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+              bytes:Seq<u8>,start:usize,stop:usize,base:usize,f:usize,left:usize,out:Answer)
+    requires h.admissible(),same(h,m,s,f),base<=s.len(),start<=stop<=bytes.len(),
+        h.text_result(bytes.subrange(start as int,stop as int),end),next.valid(),
+        procedure::buffer_transition(Kind::Text{start,end:stop},bytes,m,next,base,s,t,f,left,out),
+    ensures text_done(h,end,m,next,s,t,left,out,bytes.subrange(start as int,stop as int)),
+{
+    let k=Kind::Text{start,end:stop};
+    let l=bytes.subrange(start as int,stop as int);
+    procedure::buffer_arity(k);
+    assert(ext_equal(s.take(s.len() as int),s));
+    assert(procedure::can_invoke(k,procedure::PRIMITIVES@,m.words().len() as usize,base,s,f));
+    let r=choose |r:procedure::BufferResult| procedure::buffer_completion(k,bytes,m,next,s,t,f,left,r,out);
+    assert(procedure::buffer_effect(k,bytes,m,next,s.subrange(s.len() as int,s.len() as int),r));
+    let a=choose |a:Result<usize,HeapFault>| #[trigger] procedure::issued(a)==r && m.allocate_effect(next,l,a);
+    text_heap_agrees(h,end,m,next,a,l);
+    if 8*l.len()<=h.memory && m.words().len()<=2000000 {
+        assert(r==procedure::returned(m.words().len() as u64));
+    }
+    assert(out==text_status(h,l.len()));
+    assert(t==if out.is_ok(){s.push(ReplayWord{value:m.words().len() as u64,origin:None})}else{s});
+    if out.is_ok() {assert(ext_equal(values(t),values(s).push(m.words().len() as u64)));}
+}
+#[verifier::spinoff_prover]
+fn text_step(h:&mut H,m:&mut ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,base:usize,
+        bytes:&[u8],start:usize,stop:usize)->(result:Option<Answer>)
+    requires old(h).admissible(),same(old(h),old(m),old(s)@,*old(f)),base<=old(s)@.len(),
+        start<=stop<=bytes.len(),stop-start<=524288,
+    ensures result.is_some(),text_done(old(h),final(h),old(m),final(m),old(s)@,final(s)@,*final(f),
+        result.unwrap(),bytes@.subrange(start as int,stop as int)),
+{
+    let _=h.text(&bytes[start..stop]);
+    let out=buffer_step(Kind::Text{start,end:stop},bytes,m,s,base,f);
+    proof {text_join(old(h),h,old(m),m,old(s)@,s@,bytes@,start,stop,base,*old(f),*f,out.unwrap());}
+    out
+}
+
+#[verifier::spinoff_prover]
+proof fn text_limits(q:&H,r:&H,l:Seq<u8>)
+    requires q.admissible(),q.text_result(l,r),
+    ensures
+        l.len()==0 && q.heap@.len()<=2000000 ==> r.memory==q.memory
+            && r.heap@.len()==q.heap@.len()+1 && r.heap@[q.heap@.len() as int]@.len()==0,
+        q.memory<8*l.len() ==> r.fault==6 && r.memory==q.memory && r.fuel==q.fuel,
+        q.memory==8*l.len() && q.heap@.len()==2000001 ==> r.fault==7
+            && r.memory==0 && r.fuel==q.fuel && r.heap@==q.heap@,
+        q.memory==8*l.len() && q.heap@.len()<=2000000 && q.fuel==0 ==>
+            r.memory==0 && r.fault==1 && r.stack@==q.stack@ && r.heap@.len()==q.heap@.len()+1,
+        q.memory>=8*l.len() && q.heap@.len()==2000000 && q.fuel==1 && q.stack@.len()==16384 ==>
+            r.fault==2 && r.fuel==0 && r.stack@==q.stack@ && r.heap@.len()==2000001,
+{}
+}
+}
 impl H {
 #[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, ensures old(self).env(final(self)),final(self).heap==old(self).heap,final(self).heap@==old(self).heap@,final(self).memory==old(self).memory,final(self).fault==(if old(self).fuel==0 {1u8}else{0u8}),final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1},final(self).stack@==old(self).stack@,out==0,))]
 fn tick(&mut self,)->u64{
@@ -2007,6 +2135,25 @@ if s0!=0{
 }
 self.heap.push(Vec::new());
 let s0=r0;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).admissible(), l@.len()<=524288, ensures old(self).text_result(l@,final(self)),out==0,))]
+fn text(&mut self,l:&[u8],)->u64{
+let mut r0=0u64;
+let s0=l.len() as u64;
+let s1=8u64;
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+let s0=self.charge(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=self.fresh();
+if self.fault!=0 {return 0;}
+r0=s0;
+let s0=r0;
+let a=s0;crate::buffer_rules::append_bytes(&mut self.heap[a as usize],l);
+let s0=r0;
+let s0=self.p(s0,);
+let a=s0;let _=a;
+let s0=0u64;
 s0}
 #[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).ready(),old(self).stack@.len()>0, ensures old(self).env(final(self)), final(self).heap==old(self).heap,final(self).heap@==old(self).heap@, final(self).fault==(if old(self).fuel==0 {1u8} else if old(self).good(old(self).stack@.last()) {0u8} else {8u8}), final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1}, final(self).fault==0 ==> out==old(self).stack@.last() && old(self).valid(out), final(self).stack@==(if old(self).fuel==0 {old(self).stack@}else{old(self).stack@.drop_last()}), ))]
 fn handle(&mut self,)->u64{
