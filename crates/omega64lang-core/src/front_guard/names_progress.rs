@@ -17449,3 +17449,5 @@ proof fn column_machine(fs: Seq<Function>, bytes: Seq<u8>, source: Seq<u8>,
     column_words(s);
 }
 }
+#[cfg(verus_keep_ghost)]
+include!("names_progress/end_stream.rs");
