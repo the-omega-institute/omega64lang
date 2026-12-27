@@ -76012,3 +76012,7 @@ mod leaf_tables;
 mod leaf_walks;
 #[cfg(verus_keep_ghost)]
 mod leaf_buffers;
+mod leaf_text_code;
+pub use leaf_text_code::{check_texts, Texts};
+#[cfg(verus_keep_ghost)]
+mod leaf_text;
