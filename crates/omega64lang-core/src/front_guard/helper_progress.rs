@@ -190,6 +190,44 @@ pub(super) proof fn neg_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Pl
     assert(p.run(fs, bytes, 5) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 6); }
 }
 
+/// Both bounds read two slots, compare in the given order, and retain the previous stack.
+#[verifier::spinoff_prover]
+proof fn between_compare(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize) -> (q: Plain)
+    requires p.id < fs.len(), p.pc + 3 <= usize::MAX, i < p.l.len(), j < p.l.len(), ({
+        let code = fs[p.id as int].code@;
+        &&& p.pc + 2 < code.len()
+        &&& code[p.pc as int].kind == Kind::Local(Local::Get(i))
+        &&& code[p.pc + 1].kind == Kind::Local(Local::Get(j))
+        &&& code[p.pc + 2].kind == Kind::Op(11)
+    }),
+    ensures p.run(fs, bytes, 3) == Turn::Go(q),
+        q == (Plain { pc: (p.pc + 3) as usize, paid: p.paid + 6,
+            x: Words::Put(bit(p.l[i as int] < p.l[j as int]), Box::new(p.x)), ..p }),
+{
+    let q = Plain { pc: (p.pc + 3) as usize, paid: p.paid + 6,
+        x: Words::Put(bit(p.l[i as int] < p.l[j as int]), Box::new(p.x)), ..p };
+    reveal_with_fuel(Plain::run, 4);
+    assert(p.run(fs, bytes, 3) == Turn::Go(q));
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn between_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, lo: bool, hi: bool)
+    requires p.id < fs.len(), p.pc < usize::MAX, p.rest is Above,
+        p.x == Words::Put(bit(hi), Box::new(Words::Put(bit(lo), Box::new(Words::Empty)))),
+        ({
+            let code = fs[p.id as int].code@;
+            &&& p.pc + 1 < code.len()
+            &&& code[p.pc as int].kind == Kind::Op(7)
+            &&& code[p.pc + 1].kind == Kind::Finish
+        }),
+    ensures p.run(fs, bytes, 2) == Turn::Go(leaves(p, bit(lo && hi), p.paid + 4)),
+{
+    assert((0u64 & 0u64) == 0u64 && (0u64 & 1u64) == 0u64
+        && (1u64 & 0u64) == 0u64 && (1u64 & 1u64) == 1u64) by (compute);
+    reveal_with_fuel(Plain::run, 3);
+}
+
 pub(super) proof fn between_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, x: Words,
     v: u64, a: u64, b: u64)
     requires helper_code(fs, bytes, w), calls(fs, p, w.between),
@@ -197,34 +235,27 @@ pub(super) proof fn between_call(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p
     ensures p.leads(fs, bytes, Turn::Go(gave(p, bit(a <= v <= b), x, p.paid + 33))),
         p.run(fs, bytes, 19) == Turn::Go(gave(p, bit(a <= v <= b), x, p.paid + 33)),
 {
-    let l = seq![v, a, b];
-    let rest = Frames::Above { id: p.id, pc: p.pc, x, l: p.l, rest: Box::new(p.rest) };
-    let e = Words::Empty;
-    let c = Plain { id: w.between, pc: 3, x: Words::Put(bit(v < a), Box::new(e)), l, rest,
-        depth: p.depth + 1, paid: p.paid + 9, ..p };
-    assert(p.run(fs, bytes, 4) == Turn::Go(c)) by {
+    let start = Plain { id: w.between, pc: 0, x: Words::Empty, l: seq![v, a, b],
+        rest: Frames::Above { id: p.id, pc: p.pc, x, l: p.l, rest: Box::new(p.rest) },
+        depth: p.depth + 1, paid: p.paid + 3, ..p };
+    assert(p.run(fs, bytes, 1) == Turn::Go(start)) by {
         reveal_with_fuel(top, 4);
-        reveal_with_fuel(Plain::run, 5);
-        assert(c.l =~= p.turn(fs, bytes)->Go_0.l);
+        reveal_with_fuel(Plain::run, 2);
+        assert(ext_equal(start.l, p.turn(fs, bytes)->Go_0.l));
     }
-    neg_call(fs, bytes, w, c, e, bit(v < a));
-    let d = gave(c, bit(a <= v), e, c.paid + 7);
-    p.follow(fs, bytes, c, Turn::Go(d));
-    let g = Plain { pc: 7, x: Words::Put(bit(b < v), Box::new(d.x)), paid: d.paid + 6, ..d };
-    assert(d.run(fs, bytes, 3) == Turn::Go(g)) by { reveal_with_fuel(Plain::run, 4); }
-    p.follow(fs, bytes, d, Turn::Go(g));
+    let c = between_compare(fs, bytes, start, 0, 1);
+    neg_call(fs, bytes, w, c, Words::Empty, bit(v < a));
+    let d = gave(c, bit(a <= v), Words::Empty, c.paid + 7);
+    let g = between_compare(fs, bytes, d, 2, 0);
     neg_call(fs, bytes, w, g, d.x, bit(b < v));
     let h = gave(g, bit(v <= b), d.x, g.paid + 7);
-    p.follow(fs, bytes, g, Turn::Go(h));
-    let q = gave(p, bit(a <= v <= b), x, p.paid + 33);
-    assert((0u64 & 0u64) == 0u64 && (0u64 & 1u64) == 0u64
-        && (1u64 & 0u64) == 0u64 && (1u64 & 1u64) == 1u64) by (compute);
-    assert(h.run(fs, bytes, 2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 3); }
-    p.follow(fs, bytes, h, Turn::Go(q));
+    between_return(fs, bytes, h, a <= v, v <= b);
     g.chain(fs, bytes, 5, h, 2);
     d.chain(fs, bytes, 3, g, 7);
     c.chain(fs, bytes, 5, d, 10);
-    p.chain(fs, bytes, 4, c, 15);
+    start.chain(fs, bytes, 3, c, 15);
+    p.chain(fs, bytes, 1, start, 18);
+    assert(p.run(fs, bytes, 19) == Turn::Go(gave(p, bit(a <= v <= b), x, p.paid + 33)));
 }
 
 /// Bytes that end in " on line n".
