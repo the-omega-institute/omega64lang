@@ -344,4 +344,65 @@ pub(super) proof fn repeat(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, head: us
     reveal_with_fuel(goes, 2);
     Plain { pc: head, ..p }
 }
+
+// Fresh buffers and drop.
+
+proof fn live_pushed(h: Seq<Seq<u64>>, c: Seq<u64>, n: nat)
+    requires n <= h.len(),
+    ensures live(h.push(c), n) == live(h, n),
+    decreases n,
+{
+    if n > 0 { live_pushed(h, c, (n - 1) as nat); }
+}
+
+/// p with a new buffer at the end of the heap and its handle on the stack.
+pub(super) open spec fn made(p: Plain, c: Seq<u64>, ticks: int) -> Plain {
+    Plain { h: p.h.push(c), used: p.used + c.len(),
+        ..moved(p, 1, Words::Put(p.h.len() as u64, Box::new(p.x)), p.l, ticks) }
+}
+
+pub(super) proof fn made_live(p: Plain, c: Seq<u64>, ticks: int)
+    ensures made(p, c, ticks).live() == p.live() + c.len(),
+        0 < p.h.len() <= u64::MAX ==> held(made(p, c, ticks).h, p.h.len() as u64)
+            && made(p, c, ticks).h[p.h.len() as u64 as int] == c,
+{
+    live_pushed(p.h, c, p.h.len());
+}
+
+/// A text constant. Its range must lie in the source.
+pub(super) proof fn place_text(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, start: usize, end: usize) -> (q: Plain)
+    requires p.pc < 1000, at(fs, p, 0) == (Kind::Text { start, end }), start <= end <= bytes.len(),
+    ensures walks(fs, bytes, p, 1, q), q == made(p, cells(bytes.subrange(start as int, end as int)), 1),
+        writes(fs, bytes, p, 1, q, (end - start) as nat),
+{
+    reveal_with_fuel(walks, 2);
+    let c = cells(bytes.subrange(start as int, end as int));
+    let q = made(p, c, 1);
+    made_live(p, c, 1);
+    written(fs, bytes, p, 1, q, c.len());
+    q
+}
+
+/// buffer
+pub(super) proof fn make_buffer(fs: Seq<Function>, bytes: Seq<u8>, p: Plain) -> (q: Plain)
+    requires p.pc < 1000, at(fs, p, 0) == Kind::Op(12),
+    ensures walks(fs, bytes, p, 1, q), q == made(p, seq![], 2), writes(fs, bytes, p, 1, q, 0),
+{
+    reveal_with_fuel(walks, 2);
+    let q = made(p, seq![], 2);
+    made_live(p, seq![], 2);
+    written(fs, bytes, p, 1, q, 0);
+    q
+}
+
+/// drop
+pub(super) proof fn drop_word(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, w: u64, e: Words) -> (q: Plain)
+    requires p.pc < 1000, at(fs, p, 0) == Kind::Op(22), p.x == Words::Put(w, Box::new(e)),
+    ensures walks(fs, bytes, p, 1, q), q == moved(p, 1, e, p.l, 2), writes(fs, bytes, p, 1, q, 0),
+{
+    reveal_with_fuel(walks, 2);
+    let q = moved(p, 1, e, p.l, 2);
+    written(fs, bytes, p, 1, q, 0);
+    q
+}
 }
