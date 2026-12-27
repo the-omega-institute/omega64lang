@@ -16,7 +16,7 @@ use vstd::std_specs::cmp::PartialEqSpec;
 #[path = "binary.rs"]
 mod binary;
 
-struct H { table:u64,mode:u64, heap:Vec<Vec<u64>>,bytes:[Vec<u8>;2],pending:Vec<u8>,fuel:u64,memory:u64,budget:u64,stack:Vec<u64>,fault:u8 }
+struct H { table:u64,mode:u64, heap:Vec<Vec<u64>>,bytes:[Vec<u8>;2],pending:Vec<u8>,fuel:u64,memory:u64,budget:u64,name:Vec<u8>,files:crate::procedure::ReplayOutputs,stack:Vec<u64>,fault:u8 }
 impl H {
 verus! {
 spec fn unit_cost(&self,h:u64)->int { if is_stream_spec(self.mode,h) {1} else {8} }
@@ -26,6 +26,7 @@ spec fn first_fault(&self,h:u64,v:u64)->u8 {
     else {0}
 }
 spec fn same_aux(&self,end:&H)->bool {
+    self.name==end.name && self.files==end.files &&
     self.table==end.table && self.pending==end.pending && self.fuel==end.fuel && self.stack==end.stack && self.budget==end.budget
 }
 spec fn frame(&self,end:&H,d:u64)->bool {
@@ -437,6 +438,7 @@ fn jointly_write(h:&mut H,m:&mut ReplayHeap,d:usize,n:u64)->(ok:bool)
 impl H {
 verus!{
 spec fn stable(&self,before:&H)->bool {
+    self.name==before.name && self.files==before.files &&
     self.table==before.table && self.mode==before.mode && self.heap==before.heap && self.bytes==before.bytes &&
     self.stack==before.stack && self.fuel==before.fuel && self.memory==before.memory && self.budget==before.budget
 }
@@ -590,7 +592,7 @@ let s0=r0;
 let s1=r1;
 let a=s0;let b=s1;let s0=self.heap[a as usize][b as usize];
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0),r1<old(self).view_cells(r0).len(), ensures out==0,old(self).same_aux(final(self)),final(self).memory==old(self).memory,final(self).mode==old(self).mode,final(self).fault==(if is_stream_spec(old(self).mode,r0) && r2>255 {5u8}else{0u8}),final(self).fault!=0 ==> *final(self)==(H{table:old(self).table,pending:old(self).pending,fuel:old(self).fuel,budget:old(self).budget,stack:old(self).stack,memory:old(self).memory,mode:old(self).mode,heap:old(self).heap,bytes:old(self).bytes,fault:5}),final(self).fault==0 ==> if is_stream_spec(old(self).mode,r0) {final(self).heap==old(self).heap && final(self).bytes@[r0-4]@==old(self).bytes@[r0-4]@.update(r1 as int,r2 as u8) && final(self).bytes@[9-r0-4]==old(self).bytes@[9-r0-4]}else{final(self).bytes==old(self).bytes && final(self).heap@.len()==old(self).heap@.len() && final(self).heap@[r0 as int]@==old(self).heap@[r0 as int]@.update(r1 as int,r2) && forall|j:int| 0<=j<old(self).heap@.len() && j!=r0 ==> final(self).heap@[j]==old(self).heap@[j]},))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0),r1<old(self).view_cells(r0).len(), ensures out==0,old(self).same_aux(final(self)),final(self).memory==old(self).memory,final(self).mode==old(self).mode,final(self).fault==(if is_stream_spec(old(self).mode,r0) && r2>255 {5u8}else{0u8}),final(self).fault!=0 ==> *final(self)==(H{name:old(self).name,files:old(self).files,table:old(self).table,pending:old(self).pending,fuel:old(self).fuel,budget:old(self).budget,stack:old(self).stack,memory:old(self).memory,mode:old(self).mode,heap:old(self).heap,bytes:old(self).bytes,fault:5}),final(self).fault==0 ==> if is_stream_spec(old(self).mode,r0) {final(self).heap==old(self).heap && final(self).bytes@[r0-4]@==old(self).bytes@[r0-4]@.update(r1 as int,r2 as u8) && final(self).bytes@[9-r0-4]==old(self).bytes@[9-r0-4]}else{final(self).bytes==old(self).bytes && final(self).heap@.len()==old(self).heap@.len() && final(self).heap@[r0 as int]@==old(self).heap@[r0 as int]@.update(r1 as int,r2) && forall|j:int| 0<=j<old(self).heap@.len() && j!=r0 ==> final(self).heap@[j]==old(self).heap@[j]},))]
 fn replace(&mut self,mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
 let s0=r0;
 let s0=self.stream(s0,);

@@ -1,4 +1,4 @@
-//! Generated operations 0 through 23 on the same stack, heap and buffer views.
+//! Generated operations 0 through 24 on the same stack, heap and buffer views.
 //! Accesses and edits assume mode 3, no pending table load and enough frame operands.
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
@@ -11,6 +11,9 @@ use crate::buffer_rules::{ReplayHeap,HeapFault};
 use crate::procedure::{self,Kind,buffer_step,BufferFault,DataFault};
 use alloc::vec::Vec;
 use vstd::prelude::*;
+
+#[path = "save.rs"]
+mod save;
 
 verus! {
 pub open spec fn zero(i:u64,s:Seq<u64>)->bool {
@@ -50,6 +53,7 @@ spec fn consumed(op:u64,f:u64)->int {
 impl H {
 verus! {
 spec fn env(&self,end:&H)->bool {
+    end.files==self.files && end.name==self.name &&
     end.budget==self.budget && end.pending==self.pending &&
     end.memory==self.memory && end.table==self.table && end.mode==self.mode && end.bytes==self.bytes
 }
@@ -61,6 +65,7 @@ spec fn ready(&self)->bool {
 spec fn good(&self,x:u64)->bool {0<x<self.heap@.len()}
 spec fn halted(&self,e:&H)->bool {
     let x=self.stack@.last();
+    &&& e.files==self.files && e.name==self.name
     &&& e.memory==self.memory && e.budget==self.budget && e.table==self.table
     &&& e.mode==self.mode && e.bytes==self.bytes && e.heap==self.heap
     &&& e.fuel+(if self.fuel<2 {self.fuel as int} else {2int})==self.fuel
@@ -513,7 +518,7 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
     let a=q.active;
     let pc=a.vm.frame.pc as int;
     &&& a.id<fs.len() && pc<fs[a.id as int].code@.len()
-    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=23
+    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=24
     &&& a.vm.frame.base+operands(i)<=a.vm.stack.len()<=16384
     &&& exists |p:Positions| #[trigger] p.located(fs,bytes,a.id,files)
         && p.at[pc].live && p.emit[pc]
@@ -525,7 +530,7 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
 proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H)
     requires 0<=at<path.v.len(),visit(fs,bytes,files,path,at),
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
-        input(h,path.v[at]),12<=i<=23,path.v[at].active.kind(fs)==Kind::Op(i),
+        input(h,path.v[at]),12<=i<=24,path.v[at].active.kind(fs)==Kind::Op(i),
         path.v[at].active.vm.frame.base+operands(i)<=path.v[at].active.vm.stack.len(),
     ensures site(fs,bytes,files,path.v[at],i),h.bounded(),operands(i)<=h.stack@.len(),
         path.v[at].heaps.len()>0,
@@ -1953,7 +1958,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=23,r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=24,r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
@@ -2217,6 +2222,18 @@ let s0=self.pack(s0,);
 if self.fault!=0 {return 0;}
 let a=s0;let _=a;
 {self.fault=23;return 0;}
+}
+let s0=r0;
+let s1=24u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s0=self.save_file(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=0u64;
+return s0;
 }
 {proof!{assert(false);}0u64}
 }

@@ -26,7 +26,7 @@ Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
 Before rustc builds each generation, the auditor compares the emitted
-stack, fuel, allocation and handle methods and dispatch through ID 23 with
+stack, fuel, allocation and handle methods and dispatch through ID 24 with
 an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
 Verus checks operation IDs 0 through 11, including operand order, fuel,
 short stacks and division by zero. With two operands, the result matches
@@ -56,6 +56,15 @@ the word and its origin, the two ticks or earlier exhaustion, invalid
 handles, the prefix before a nonbyte and the bytes delivered on success.
 The audit checks the generated UTF-8 test, diagnostic and exit text.
 Decoding, stderr and process termination rely on the host.
+ID 24 checks the data handle first, then the name. The
+[save model](crates/omega64lang-core/src/procedure_render/save.rs) checks
+the general name grammar separately. Replay agrees on the two bootstrap
+names, with two operands, matching queued files, a 64-bit target and the
+remaining part of the original 48 MiB budget. The 16 MiB per-file limit
+precedes duplicate detection. Duplicates spend no bytes. A nonbyte stops
+packing after the budget debit and leaves the queue intact. A successful
+save queues a snapshot. String conversion, map operations and publication
+rely on the host.
 Establishing the first input and loading a table remain separate obligations.
 The host locates each range in the
 generated format, projects fault returns into diagnostics and process exit,

@@ -180,12 +180,49 @@ fn project_methods(
     Ok(out)
 }
 
-// verus-boundary d411b8a5b384c444e6765f2c0f089f29af341b19b6b421908bd25fb037cffc6c 主机逐字核对分派到 fail 的文本诊断与退出，保持表调用和每个分支的首错原文。
-fn runtime_methods() -> Result<[String; 10], String> {
+// verus-boundary 7c6de0d4ff9bdb7b97fd3bb55de1c31d4a331eacb6a17ef9335d12fac95163dd 主机按顺序逐行映射文件名转换、文件数、重名判定和入队，核对保存方法的可见性位置。
+fn project_save(body: &str) -> Result<String, String> {
+    let invalid = "invalid save method projection";
+    // Only the model needs visibility from the parent module.
+    if body.matches("\npub(super)\nfn save_file(").count() != 1 {
+        return Err(invalid.into());
+    }
+    let methods = project_methods(body, &[
+        ("{self.fault=9;return 0;}", "invalid output name"),
+        ("{self.fault=9;return 0;}", "invalid output name"),
+        ("{self.fault=10;return 0;}", "output exceeds limit"),
+        ("{self.fault=13;return 0;}", "output exceeds 48 MiB"),
+        ("{self.fault=11;return 0;}", "duplicate output"),
+    ], (3, 19, 2), &[])?;
+    let calls = [
+        ("self.prepare_name(s0);", "let a=s0;self.name=self.heap[a as usize].iter().map(|&v|char::from(v as u8)).collect();\n"),
+        ("pub(super)", ""),
+        ("let s0=self.count();", "let s0=self.files.len() as u64;\n"),
+        ("let s0=self.has_key();", "let s0=u64::from(self.files.contains_key(&self.name));\n"),
+        ("self.enqueue();", "self.files.insert(self.name.clone(),std::mem::take(&mut self.pending));\n"),
+    ];
+    let mut out = String::with_capacity(methods.len());
+    let mut next = 0;
+    for line in methods.lines() {
+        if let Some(i) = calls.iter().position(|&(model, _)| line.contains(model)) {
+            if i != next || line != calls[i].0 { return Err(invalid.into()); }
+            out.push_str(calls[i].1);
+            next += 1;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if next != calls.len() { return Err(invalid.into()); }
+    Ok(out)
+}
+
+// verus-boundary e9e7999c2d8f1bd516241fc416ac94fe3417fbfbfe27983ff3a53d6c08cb2fed 主机逐字核对分派到保存文件的返回，保持表调用和每个分支的首错原文。
+fn runtime_methods() -> Result<[String; 11], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
     let (_, body) = numeric.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
-    // End at the closing brace of fail (ID 23).
+    // End at the closing brace of save (ID 24).
     let body = body.strip_suffix("{proof!{assert(false);}0u64}\n}\n}\n").ok_or(invalid)?;
     // With table == 0 the load is unreachable. Keep the exact call in the
     // generated text and require the proof of unreachability at that call.
@@ -216,7 +253,7 @@ fn runtime_methods() -> Result<[String; 10], String> {
         ("{self.fault=9;return 0;}", "invalid offset"),
         ("{self.fault=11;return 0;}", "byte stream requires a byte destination"),
         ("{self.fault=12;return 0;}", "invalid range"),
-    ], (7, 10, 32), &[])?;
+    ], (7, 10, 34), &[])?;
     let mut binary = stack.split_off(stack.find("\nfn binary(").ok_or(invalid)? + 1);
     let mut fresh = binary.split_off(binary.find("\nfn fresh(").ok_or(invalid)? + 1);
     let mut handle = fresh.split_off(fresh.find("\nfn handle(").ok_or(invalid)? + 1);
@@ -236,19 +273,23 @@ fn runtime_methods() -> Result<[String; 10], String> {
     let mut append = charge.split_off(charge.find("\nfn append(").ok_or(invalid)? + 1);
     let mut formatting = append.split_off(append.find("\nfn cut_data(").ok_or(invalid)? + 1);
     let packing = formatting.split_off(formatting.find("\nfn pack(").ok_or(invalid)? + 1);
-    Ok([stack, charge, fresh, handle, cells, append, formatting, packing, binary, arm])
+
+    let saving = include_str!("../crates/omega64lang-core/src/procedure_render/save.rs");
+    let (_, body) = saving.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
+    let save = project_save(body.strip_suffix("}\n").ok_or(invalid)?)?;
+    Ok([stack, charge, fresh, handle, cells, append, formatting, packing, save, binary, arm])
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary b37c79ce703a43737434c64b303fd9c756d07e63900eb411f246ba6b51437fec 主机按生成格式定位句柄和运行时方法的起止行，按实际分派前缀逐段比较。
+// verus-boundary 27fe68aaa6fe5fd0c26bf34a370ba0e50c28f257bbeef5c4b04bc2ef25dd1aff 主机按生成格式定位句柄和运行时方法的起止行，按实际分派前缀逐段比较。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
-    let labels: [&[u8]; 15] = [
+    let labels: [&[u8]; 16] = [
         b"impl H{\n", b"fn tick(", b"fn p(", b"fn take(", b"fn charge(",
         b"fn fresh(", b"fn text(", b"fn handle(", b"fn stream_slot(", b"fn append(", b"fn cut_data(",
-        b"fn pack(", b"fn filename(", b"fn binary(", b"fn op(",
+        b"fn pack(", b"fn filename(", b"fn save_file(", b"fn binary(", b"fn op(",
     ];
-    let mut positions = [(0, 0); 15];
+    let mut positions = [(0, 0); 16];
     let mut next = 0;
     let mut offset = 0;
     for (row, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -260,8 +301,8 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
         offset += line.len();
     }
     if next != labels.len() { return Err(invalid(offset)); }
-    let [stack, fee, allocation, lookup, cells, copying, formatting, packing, binary, arm] = runtime_methods()?;
-    let [owner, tick, _, _, charge, fresh, text, handle, stream, append, cut, pack, filename, start, op] = positions;
+    let [stack, fee, allocation, lookup, cells, copying, formatting, packing, save, binary, arm] = runtime_methods()?;
+    let [owner, tick, _, _, charge, fresh, text, handle, stream, append, cut, pack, filename, _, start, op] = positions;
     if tick.1 != owner.1 + labels[0].len() { return Err(invalid(tick.1)); }
     compare_at("program.rs H::tick/p/take", stack.as_bytes(), &prefix[tick.1..charge.1], tick.0, tick.1)?;
     compare_at("program.rs H::charge", fee.as_bytes(), &prefix[charge.1..fresh.1], charge.0, charge.1)?;
@@ -271,6 +312,7 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     compare_at("program.rs H::append/copy", copying.as_bytes(), &prefix[append.1..cut.1], append.0, append.1)?;
     compare_at("program.rs H::cut/decimal", formatting.as_bytes(), &prefix[cut.1..pack.1], cut.0, cut.1)?;
     compare_at("program.rs H::pack", packing.as_bytes(), &prefix[pack.1..filename.1], pack.0, pack.1)?;
+    compare_at("program.rs H::save", save.as_bytes(), &prefix[filename.1..start.1], filename.0, filename.1)?;
     compare_at("program.rs H::binary", binary.as_bytes(), &prefix[start.1..op.1], start.0, start.1)?;
     let dispatch = &prefix[op.1..];
     compare_at("program.rs H::op", arm.as_bytes(), &dispatch[..arm.len().min(dispatch.len())], op.0, op.1)
