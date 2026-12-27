@@ -10,7 +10,7 @@ use omega64lang_core::control::Local;
 use omega64lang_core::front_guard::{check_buffers, drive_replay, Buffers, DriveFault};
 use omega64lang_core::procedure::{begin_replay, FinishFault, Function, Instruction, Kind};
 
-const FUEL: usize = 100_000;
+pub(super) const FUEL: usize = 100_000;
 
 fn buffers(program: &[Function]) -> Buffers {
     let id = |name: &str| program.iter()
@@ -19,15 +19,15 @@ fn buffers(program: &[Function]) -> Buffers {
         part: id("sel_no11_part") }
 }
 
-struct End { value: u64, steps: usize, ticks: usize, cells: usize, heap: Vec<Vec<u64>> }
+pub(super) struct End { value: u64, steps: usize, ticks: usize, cells: usize, heap: Vec<Vec<u64>> }
 
 /// The production functions up to id and a main that first makes buffers
 /// with the given contents. Their handles count from 4, and 4 and 5 are the
 /// streams.
-struct Bench { program: Vec<Function>, id: usize }
+pub(super) struct Bench { pub(super) program: Vec<Function>, id: usize }
 
 impl Bench {
-    fn new(id: usize) -> Self {
+    pub(super) fn new(id: usize) -> Self {
         let mut program = program();
         program.truncate(id + 1);
         Bench { program, id }
@@ -68,7 +68,7 @@ impl Bench {
     }
 
     /// The call alone: the same main without it is taken off.
-    fn call(&mut self, heap: &[Vec<u64>], args: &[u64]) -> Result<End, ()> {
+    pub(super) fn call(&mut self, heap: &[Vec<u64>], args: &[u64]) -> Result<End, ()> {
         let bare = self.run(heap, &[Kind::Local(Local::Push(0))]).unwrap();
         assert_eq!(bare.heap, heap);
         let mut tail: Vec<_> = args.iter().map(|&v| Kind::Local(Local::Push(v))).collect();
@@ -79,9 +79,9 @@ impl Bench {
     }
 }
 
-fn text(s: &str) -> Vec<u64> { s.bytes().map(u64::from).collect() }
+pub(super) fn text(s: &str) -> Vec<u64> { s.bytes().map(u64::from).collect() }
 
-fn check(end: End, value: u64, steps: usize, ticks: usize, cells: usize, heap: &[Vec<u64>]) {
+pub(super) fn check(end: End, value: u64, steps: usize, ticks: usize, cells: usize, heap: &[Vec<u64>]) {
     assert_eq!((end.value, end.steps, end.ticks, end.cells), (value, steps, ticks, cells));
     assert_eq!(end.heap, heap);
 }
