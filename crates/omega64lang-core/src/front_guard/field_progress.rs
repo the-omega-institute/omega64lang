@@ -42,7 +42,34 @@ impl Line {
     }
 }
 
+/// Each extra byte test compares the argument and folds it into the previous bit.
+#[verifier::spinoff_prover]
+proof fn space_or(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, prev: bool, k: u64) -> (q: Plain)
+    requires p.id < fs.len(), p.l.len() == 1, p.pc <= 11,
+        p.x == Words::Put(if prev { 1 } else { 0 }, Box::new(Words::Empty)), ({
+            let c = fs[p.id as int].code@;
+            &&& p.pc + 3 < c.len()
+            &&& c[p.pc as int].kind == Kind::Local(Local::Get(0))
+            &&& c[p.pc + 1].kind == Kind::Local(Local::Push(k))
+            &&& c[p.pc + 2].kind == Kind::Op(10)
+            &&& c[p.pc + 3].kind == Kind::Op(8)
+        }),
+    ensures p.leads(fs, bytes, Turn::Go(q)), q == (Plain { pc: (p.pc + 4) as usize,
+        x: Words::Put(if prev || p.l[0] == k { 1 } else { 0 }, Box::new(Words::Empty)),
+        paid: p.paid + 10, ..p }),
+{
+    let q = Plain { pc: (p.pc + 4) as usize,
+        x: Words::Put(if prev || p.l[0] == k { 1 } else { 0 }, Box::new(Words::Empty)),
+        paid: p.paid + 10, ..p };
+    assert((0u64 | 0u64) == 0u64 && (0u64 | 1u64) == 1u64
+        && (1u64 | 0u64) == 1u64 && (1u64 | 1u64) == 1u64) by (compute);
+    reveal_with_fuel(Plain::run, 5);
+    assert(p.run(fs, bytes, 4) == Turn::Go(q));
+    q
+}
+
 /// The whole call of space, from its Call instruction to the next one.
+#[verifier::spinoff_prover]
 pub(super) proof fn space_call(fs: Seq<Function>, bytes: Seq<u8>, space: usize, p: Plain, b: u64, x: Words)
     -> (q: Plain)
     requires space_code(fs, space), space < p.id, p.depth < 128, b < 256,
@@ -52,15 +79,26 @@ pub(super) proof fn space_call(fs: Seq<Function>, bytes: Seq<u8>, space: usize, 
         q == (Plain { pc: (p.pc + 1) as usize, paid: p.paid + 37,
             x: Words::Put(if whitespace(b) { 1 } else { 0 }, Box::new(x)), ..p }),
 {
+    // Enter, then compare against the ordinary space. Subsequent tests
+    // keep one accumulated bit on this frame until Finish returns it.
+    let a = Plain { id: space, pc: 3, l: seq![b], depth: p.depth + 1, paid: p.paid + 7,
+        x: Words::Put(if b == 32 { 1 } else { 0 }, Box::new(Words::Empty)),
+        rest: Frames::Above { id: p.id, pc: p.pc, x, l: p.l, rest: Box::new(p.rest) }, ..p };
+    assert(p.run(fs, bytes, 4) == Turn::Go(a)) by {
+        reveal_with_fuel(top, 2);
+        assert(ext_equal(p.turn(fs, bytes)->Go_0.l, a.l));
+        reveal_with_fuel(Plain::run, 5);
+    }
+    let t = space_or(fs, bytes, a, b == 32, 9);
+    let n = space_or(fs, bytes, t, b == 32 || b == 9, 10);
+    let r = space_or(fs, bytes, n, b == 32 || b == 9 || b == 10, 13);
     let q = Plain { pc: (p.pc + 1) as usize, paid: p.paid + 37,
         x: Words::Put(if whitespace(b) { 1 } else { 0 }, Box::new(x)), ..p };
-    assert((0u64 | 0u64) == 0u64 && (0u64 | 1u64) == 1u64
-        && (1u64 | 0u64) == 1u64 && (1u64 | 1u64) == 1u64) by (compute);
-    reveal_with_fuel(top, 2);
-    let a = p.turn(fs, bytes)->Go_0;
-    assert(a.l =~= seq![b]);
-    reveal_with_fuel(Plain::run, 18);
-    assert(p.run(fs, bytes, 17) == Turn::Go(q));
+    assert(r.run(fs, bytes, 1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 2); }
+    n.follow(fs, bytes, r, Turn::Go(q));
+    t.follow(fs, bytes, n, Turn::Go(q));
+    a.follow(fs, bytes, t, Turn::Go(q));
+    p.follow(fs, bytes, a, Turn::Go(q));
     q
 }
 

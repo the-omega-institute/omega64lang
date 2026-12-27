@@ -135,13 +135,12 @@ proof fn row_op(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, s: Seq<u
     q
 }
 
-/// Store the operation and a place for the marks, then open the views.
-proof fn row_opened(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, op: u64) -> (q: Plain)
+/// The call to width returns before any cells are appended to the row.
+#[verifier::spinoff_prover]
+proof fn row_width(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, op: u64) -> (c: Plain)
     requires helper_code(fs, bytes, w), row_code(fs, bytes, w), staged(p, w, 27), p.l[6] == op, 1 <= op <= 33,
-        held(p.h, p.l[1]), p.h.len() < u64::MAX,
-    ensures p.leads(fs, bytes, Turn::Go(q)), q.paid <= p.paid + 220, q == (Plain { pc: 38, paid: q.paid,
-        l: p.l.update(7, machine_arity(op)).update(20, p.h.len() as u64), used: p.used + 2,
-        h: p.h.update(p.l[1] as int, p.h[p.l[1] as int].push(op).push(0)).push(seq![]), ..p }),
+    ensures p.leads(fs, bytes, Turn::Go(c)), c.paid <= p.paid + WIDTH_TICKS + 2,
+        c == (Plain { pc: 30, l: p.l.update(7, machine_arity(op)), paid: c.paid, ..p }),
 {
     let e = Words::Empty;
     let n = machine_arity(op);
@@ -155,13 +154,38 @@ proof fn row_opened(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, op: 
     let c = Plain { pc: 30, x: e, l: p.l.update(7, n), paid: b.paid + 1, ..b };
     one_step(fs, bytes, b, c);
     p.follow(fs, bytes, b, Turn::Go(c));
-    let d = appended(fs, bytes, c, 1, 6);
-    p.follow(fs, bytes, c, Turn::Go(d));
-    let g = Plain { pc: 36, used: d.used + 1, h: p.h.update(p.l[1] as int, p.h[p.l[1] as int].push(op).push(0)),
+    c
+}
+
+/// Store the operation before reserving its mark cell.
+#[verifier::spinoff_prover]
+proof fn row_header(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (g: Plain)
+    requires row_code(fs, bytes, w), staged(p, w, 30), held(p.h, p.l[1]),
+    ensures p.leads(fs, bytes, Turn::Go(g)),
+        g == (Plain { pc: 36, used: p.used + 2, paid: p.paid + 10,
+            h: p.h.update(p.l[1] as int, p.h[p.l[1] as int].push(p.l[6]).push(0)), ..p }),
+{
+    let d = appended(fs, bytes, p, 1, 6);
+    let g = Plain { pc: 36, used: d.used + 1, h: p.h.update(p.l[1] as int, p.h[p.l[1] as int].push(p.l[6]).push(0)),
         paid: d.paid + 5, ..d };
-    assert(d.h.update(p.l[1] as int, d.h[p.l[1] as int].push(0)) =~= g.h);
+    assert(ext_equal(d.h.update(p.l[1] as int, d.h[p.l[1] as int].push(0)), g.h));
     assert(d.run(fs, bytes, 3) == Turn::Go(g)) by { reveal_with_fuel(Plain::run, 4); }
     p.follow(fs, bytes, d, Turn::Go(g));
+    g
+}
+
+/// Store the operation and a place for the marks, then open the views.
+proof fn row_opened(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, op: u64) -> (q: Plain)
+    requires helper_code(fs, bytes, w), row_code(fs, bytes, w), staged(p, w, 27), p.l[6] == op, 1 <= op <= 33,
+        held(p.h, p.l[1]), p.h.len() < u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(q)), q.paid <= p.paid + 220, q == (Plain { pc: 38, paid: q.paid,
+        l: p.l.update(7, machine_arity(op)).update(20, p.h.len() as u64), used: p.used + 2,
+        h: p.h.update(p.l[1] as int, p.h[p.l[1] as int].push(op).push(0)).push(seq![]), ..p }),
+{
+    let c = row_width(fs, bytes, w, p, op);
+    assert(c.l[1] == p.l[1] && c.l[6] == op);
+    let g = row_header(fs, bytes, w, c);
+    p.follow(fs, bytes, c, Turn::Go(g));
     let q = Plain { pc: 38, h: g.h.push(seq![]), l: c.l.update(20, p.h.len() as u64), paid: g.paid + 3, ..g };
     assert(g.run(fs, bytes, 2) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 3); }
     p.follow(fs, bytes, g, Turn::Go(q));
@@ -237,7 +261,50 @@ proof fn row_judged(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (
     q
 }
 
+/// Save the prefix and append the operation name from the first field.
+#[verifier::spinoff_prover]
+proof fn row_outside_name(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, word: u64, s: Seq<u8>)
+    -> (b: Plain)
+    requires row_code(fs, bytes, w), staged(p, w, 213), held(p.h, p.l[0]),
+        0 < p.h[p.l[0] as int].len(), p.h[p.l[0] as int][0] == word, held(p.h, word),
+        p.h[word as int] == cells(s), p.h.len() < u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(b)),
+        b == (Plain { pc: 220, l: p.l.update(12, p.h.len() as u64), h: p.h.push(cells(INVALID@ + s)),
+            used: p.used + 8 + s.len(), paid: p.paid + 12, ..p }),
+{
+    let v = p.h.len() as u64;
+    assert(INVALID@.len() == 8 && cells(INVALID@).len() == 8 && cells(s).len() == s.len());
+    cells_add(INVALID@, s);
+    let one = INVALID@ + s;
+    let a = Plain { pc: 215, l: p.l.update(12, v), h: p.h.push(cells(INVALID@)), used: p.used + 8,
+        paid: p.paid + 2, ..p };
+    assert(p.run(fs, bytes, 2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 3); }
+    let b = Plain { pc: 220, h: p.h.push(cells(one)), used: a.used + s.len(), paid: a.paid + 10, ..a };
+    assert(ext_equal(a.h.update(v as int, cells(one)), b.h));
+    assert(a.run(fs, bytes, 5) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 6); }
+    p.follow(fs, bytes, a, Turn::Go(b));
+    b
+}
+
+/// Appending the suffix pays for both the literal and its copy.
+#[verifier::spinoff_prover]
+proof fn row_outside_suffix(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, b: Plain, s: Seq<u8>)
+    -> (c: Plain)
+    requires row_code(fs, bytes, w), staged(b, w, 220), held(b.h, b.l[12]),
+        b.h[b.l[12] as int] == cells(s), b.h.len() < u64::MAX,
+    ensures b.leads(fs, bytes, Turn::Go(c)), c == (Plain { pc: 223, paid: b.paid + 5, used: b.used + 28,
+        h: b.h.push(cells(OPERANDS@)).update(b.l[12] as int, cells(s + OPERANDS@)), ..b }),
+{
+    assert(OPERANDS@.len() == 14 && cells(OPERANDS@).len() == 14);
+    cells_add(s, OPERANDS@);
+    let c = Plain { pc: 223, paid: b.paid + 5, used: b.used + 28,
+        h: b.h.push(cells(OPERANDS@)).update(b.l[12] as int, cells(s + OPERANDS@)), ..b };
+    assert(b.run(fs, bytes, 3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 4); }
+    c
+}
+
 /// The message that repeats the name of the operation.
+#[verifier::spinoff_prover]
 proof fn row_outside(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, word: u64, s: Seq<u8>)
     -> (r: (u64, Plain))
     requires helper_code(fs, bytes, w), row_code(fs, bytes, w), staged(p, w, 213), held(p.h, p.l[0]),
@@ -249,23 +316,10 @@ proof fn row_outside(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, wor
 {
     let e = Words::Empty;
     let v = p.h.len() as u64;
-    assert(INVALID@.len() == 8 && OPERANDS@.len() == 14);
-    assert(cells(INVALID@).len() == 8 && cells(OPERANDS@).len() == 14 && cells(s).len() == s.len());
-    cells_add(INVALID@, s);
-    cells_add(INVALID@ + s, OPERANDS@);
     let one = INVALID@ + s;
     let two = one + OPERANDS@;
-    let a = Plain { pc: 215, l: p.l.update(12, v), h: p.h.push(cells(INVALID@)), used: p.used + 8,
-        paid: p.paid + 2, ..p };
-    assert(p.run(fs, bytes, 2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 3); }
-    let b = Plain { pc: 220, h: p.h.push(cells(one)), used: a.used + s.len(), paid: a.paid + 10, ..a };
-    assert(a.h.update(v as int, cells(one)) =~= b.h);
-    assert(a.run(fs, bytes, 5) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 6); }
-    p.follow(fs, bytes, a, Turn::Go(b));
-    let c = Plain { pc: 223, h: p.h.push(cells(two)).push(cells(OPERANDS@)), used: b.used + 28,
-        paid: b.paid + 5, ..b };
-    assert(b.h.push(cells(OPERANDS@)).update(v as int, cells(two)) =~= c.h);
-    assert(b.run(fs, bytes, 3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 4); }
+    let b = row_outside_name(fs, bytes, w, p, word, s);
+    let c = row_outside_suffix(fs, bytes, w, b, one);
     p.follow(fs, bytes, b, Turn::Go(c));
     let d = Plain { pc: 225, x: Words::Put(p.l[4], Box::new(Words::Put(v, Box::new(e)))), paid: c.paid + 2, ..c };
     assert(c.run(fs, bytes, 2) == Turn::Go(d)) by { reveal_with_fuel(Plain::run, 3); }
