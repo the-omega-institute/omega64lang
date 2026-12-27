@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crate::audit_rules::first_difference;
 use crate::business_graph::{Observation, RawNode, reference_slot};
 #[cfg(verus_keep_ghost)]
-use crate::business_graph::reference_at;
+use crate::business_graph::{operand_view, reference_at};
 #[cfg(verus_keep_ghost)]
 use crate::business_render::catalogue;
 #[cfg(verus_keep_ghost)]
@@ -60,6 +60,7 @@ pub(crate) proof fn mnemonic_at(k: int)
     requires 0 <= k < NAMES@.len(),
     ensures render::mnemonic(NAMES@[k].spec_bytes()), NAMES@[k].spec_bytes().len() <= 9,
 {
+    if k >= 24 { final_mnemonic(k); return; }
     if k >= 16 { later_mnemonic(k); return; }
     if k == 0 { reveal_strlit("pinch"); spelling(NAMES@[0]); }
     if k == 1 { reveal_strlit("coherence"); spelling(NAMES@[1]); }
@@ -80,7 +81,7 @@ pub(crate) proof fn mnemonic_at(k: int)
 }
 
 proof fn later_mnemonic(k: int)
-    requires 16 <= k < NAMES@.len(),
+    requires 16 <= k < 24,
     ensures render::mnemonic(NAMES@[k].spec_bytes()), NAMES@[k].spec_bytes().len() <= 9,
 {
     if k == 16 { reveal_strlit("shell"); spelling(NAMES@[16]); }
@@ -91,6 +92,12 @@ proof fn later_mnemonic(k: int)
     if k == 21 { reveal_strlit("plus"); spelling(NAMES@[21]); }
     if k == 22 { reveal_strlit("times"); spelling(NAMES@[22]); }
     if k == 23 { reveal_strlit("minus"); spelling(NAMES@[23]); }
+}
+
+proof fn final_mnemonic(k: int)
+    requires 24 <= k < NAMES@.len(),
+    ensures render::mnemonic(NAMES@[k].spec_bytes()), NAMES@[k].spec_bytes().len() <= 9,
+{
     if k == 24 { reveal_strlit("and"); spelling(NAMES@[24]); }
     if k == 25 { reveal_strlit("or"); spelling(NAMES@[25]); }
     if k == 26 { reveal_strlit("xor"); spelling(NAMES@[26]); }
@@ -495,12 +502,244 @@ proof fn slot_bound(word: Seq<u8>)
     assert(n & 63u64 < 64u64) by(bit_vector);
 }
 
-spec fn indexed(index: Seq<u8>, names: Seq<Seq<u8>>, i: int) -> bool {
+/// The slot of each name, from its first byte, last byte and length.
+pub(crate) open spec fn name_slot(k: int) -> int {
+    match k as u8 {
+        0 => 44, 1 => 63, 2 => 16, 3 => 31, 4 => 26, 5 => 37, 6 => 35, 7 => 12,
+        8 => 8, 9 => 3, 10 => 33, 11 => 6, 12 => 7, 13 => 52, 14 => 28, 15 => 19,
+        16 => 47, 17 => 51, 18 => 14, 19 => 11, 20 => 29, 21 => 48, 22 => 0, 23 => 57,
+        24 => 5, 25 => 39, 26 => 60, 27 => 23, 28 => 55, 29 => 40, 30 => 17, 31 => 34,
+        _ => 13,
+    }
+}
+
+spec fn placed(a: u64, z: u64, n: u64) -> u64 {
+    a.wrapping_add(n.wrapping_mul(12)).wrapping_sub(z << 4) & 63
+}
+
+proof fn slotted(s: &str, a: u64, z: u64, n: u64, k: int)
+    requires 2 <= n <= 9, s@.len() == n, s@[0] as int == a, s@.last() as int == z,
+        placed(a, z, n) == name_slot(k), 0 <= k < 33, NAMES@[k] == s,
+        forall |j: int| 0 <= j < s@.len() ==> ((#[trigger] s@[j]) as int) < 128,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    assert(vstd::string::is_ascii(s));
+    vstd::string::is_ascii_spec_bytes(s);
+    let w = crate::business_verdict::names()[k];
+    assert(w == s.spec_bytes());
+    assert(w.len() == n && w[0] == s@[0] as u8 && w.last() == s@.last() as u8);
+}
+
+/// Each spelling decides its own slot.
+pub(crate) proof fn name_placed(k: int)
+    requires 0 <= k < 33,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    if k < 17 { name_placed_low(k); } else { name_placed_high(k); }
+}
+
+proof fn name_placed_low(k: int)
+    requires 0 <= k < 17,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    if k == 0 {
+        reveal_strlit("pinch");
+        assert(placed(112, 104, 5) == 44) by (compute_only);
+        slotted(NAMES@[0], 112, 104, 5, 0);
+    }
+    if k == 1 {
+        reveal_strlit("coherence");
+        assert(placed(99, 101, 9) == 63) by (compute_only);
+        slotted(NAMES@[1], 99, 101, 9, 1);
+    }
+    if k == 2 {
+        reveal_strlit("transpose");
+        assert(placed(116, 101, 9) == 16) by (compute_only);
+        slotted(NAMES@[2], 116, 101, 9, 2);
+    }
+    if k == 3 {
+        reveal_strlit("count");
+        assert(placed(99, 116, 5) == 31) by (compute_only);
+        slotted(NAMES@[3], 99, 116, 5, 3);
+    }
+    if k == 4 {
+        reveal_strlit("zoom");
+        assert(placed(122, 109, 4) == 26) by (compute_only);
+        slotted(NAMES@[4], 122, 109, 4, 4);
+    }
+    if k == 5 {
+        reveal_strlit("eyes");
+        assert(placed(101, 115, 4) == 37) by (compute_only);
+        slotted(NAMES@[5], 101, 115, 4, 5);
+    }
+    if k == 6 {
+        reveal_strlit("step");
+        assert(placed(115, 112, 4) == 35) by (compute_only);
+        slotted(NAMES@[6], 115, 112, 4, 6);
+    }
+    if k == 7 {
+        reveal_strlit("hit");
+        assert(placed(104, 116, 3) == 12) by (compute_only);
+        slotted(NAMES@[7], 104, 116, 3, 7);
+    }
+    if k == 8 {
+        reveal_strlit("dot");
+        assert(placed(100, 116, 3) == 8) by (compute_only);
+        slotted(NAMES@[8], 100, 116, 3, 8);
+    }
+    if k == 9 {
+        reveal_strlit("spin");
+        assert(placed(115, 110, 4) == 3) by (compute_only);
+        slotted(NAMES@[9], 115, 110, 4, 9);
+    }
+    if k == 10 {
+        reveal_strlit("quot");
+        assert(placed(113, 116, 4) == 33) by (compute_only);
+        slotted(NAMES@[10], 113, 116, 4, 10);
+    }
+    if k == 11 {
+        reveal_strlit("rem");
+        assert(placed(114, 109, 3) == 6) by (compute_only);
+        slotted(NAMES@[11], 114, 109, 3, 11);
+    }
+    if k == 12 {
+        reveal_strlit("crt");
+        assert(placed(99, 116, 3) == 7) by (compute_only);
+        slotted(NAMES@[12], 99, 116, 3, 12);
+    }
+    if k == 13 {
+        reveal_strlit("tick");
+        assert(placed(116, 107, 4) == 52) by (compute_only);
+        slotted(NAMES@[13], 116, 107, 4, 13);
+    }
+    if k == 14 {
+        reveal_strlit("plane");
+        assert(placed(112, 101, 5) == 28) by (compute_only);
+        slotted(NAMES@[14], 112, 101, 5, 14);
+    }
+    if k == 15 {
+        reveal_strlit("cell");
+        assert(placed(99, 108, 4) == 19) by (compute_only);
+        slotted(NAMES@[15], 99, 108, 4, 15);
+    }
+    if k == 16 {
+        reveal_strlit("shell");
+        assert(placed(115, 108, 5) == 47) by (compute_only);
+        slotted(NAMES@[16], 115, 108, 5, 16);
+    }
+}
+
+proof fn name_placed_high(k: int)
+    requires 17 <= k < 33,
+    ensures crate::business_verdict::names()[k].len() >= 2,
+        front_slot(crate::business_verdict::names()[k]) == name_slot(k),
+{
+    if k == 17 {
+        reveal_strlit("conj");
+        assert(placed(99, 106, 4) == 51) by (compute_only);
+        slotted(NAMES@[17], 99, 106, 4, 17);
+    }
+    if k == 18 {
+        reveal_strlit("no11");
+        assert(placed(110, 49, 4) == 14) by (compute_only);
+        slotted(NAMES@[18], 110, 49, 4, 18);
+    }
+    if k == 19 {
+        reveal_strlit("shadow");
+        assert(placed(115, 119, 6) == 11) by (compute_only);
+        slotted(NAMES@[19], 115, 119, 6, 19);
+    }
+    if k == 20 {
+        reveal_strlit("meet");
+        assert(placed(109, 116, 4) == 29) by (compute_only);
+        slotted(NAMES@[20], 109, 116, 4, 20);
+    }
+    if k == 21 {
+        reveal_strlit("plus");
+        assert(placed(112, 115, 4) == 48) by (compute_only);
+        slotted(NAMES@[21], 112, 115, 4, 21);
+    }
+    if k == 22 {
+        reveal_strlit("times");
+        assert(placed(116, 115, 5) == 0) by (compute_only);
+        slotted(NAMES@[22], 116, 115, 5, 22);
+    }
+    if k == 23 {
+        reveal_strlit("minus");
+        assert(placed(109, 115, 5) == 57) by (compute_only);
+        slotted(NAMES@[23], 109, 115, 5, 23);
+    }
+    if k == 24 {
+        reveal_strlit("and");
+        assert(placed(97, 100, 3) == 5) by (compute_only);
+        slotted(NAMES@[24], 97, 100, 3, 24);
+    }
+    if k == 25 {
+        reveal_strlit("or");
+        assert(placed(111, 114, 2) == 39) by (compute_only);
+        slotted(NAMES@[25], 111, 114, 2, 25);
+    }
+    if k == 26 {
+        reveal_strlit("xor");
+        assert(placed(120, 114, 3) == 60) by (compute_only);
+        slotted(NAMES@[26], 120, 114, 3, 26);
+    }
+    if k == 27 {
+        reveal_strlit("shl");
+        assert(placed(115, 108, 3) == 23) by (compute_only);
+        slotted(NAMES@[27], 115, 108, 3, 27);
+    }
+    if k == 28 {
+        reveal_strlit("shr");
+        assert(placed(115, 114, 3) == 55) by (compute_only);
+        slotted(NAMES@[28], 115, 114, 3, 28);
+    }
+    if k == 29 {
+        reveal_strlit("div");
+        assert(placed(100, 118, 3) == 40) by (compute_only);
+        slotted(NAMES@[29], 100, 118, 3, 29);
+    }
+    if k == 30 {
+        reveal_strlit("mod");
+        assert(placed(109, 100, 3) == 17) by (compute_only);
+        slotted(NAMES@[30], 109, 100, 3, 30);
+    }
+    if k == 31 {
+        reveal_strlit("neg");
+        assert(placed(110, 103, 3) == 34) by (compute_only);
+        slotted(NAMES@[31], 110, 103, 3, 31);
+    }
+    if k == 32 {
+        reveal_strlit("mulq");
+        assert(placed(109, 113, 4) == 13) by (compute_only);
+        slotted(NAMES@[32], 109, 113, 4, 32);
+    }
+}
+
+pub(crate) open spec fn indexed(index: Seq<u8>, names: Seq<Seq<u8>>, i: int) -> bool {
     &&& names[i].len() >= 2
     &&& front_hit(index, names[i]) == i + 1
 }
 
-proof fn index_sound(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>)
+pub closed spec fn catalogue_index(index:Seq<u8>,names:Seq<Seq<u8>>) -> bool {
+    forall |i:int| 0 <= i < names.len() ==> #[trigger] indexed(index,names,i)
+}
+
+// Distinct numbers cannot be assigned to the same byte string. This
+// uses known names only, not injectivity of the slot on arbitrary words.
+pub(crate) proof fn catalogue_unique(index:Seq<u8>,names:Seq<Seq<u8>>,i:int,j:int)
+    requires catalogue_index(index,names), 0 <= i < names.len(), 0 <= j < names.len(),
+        names[i] == names[j],
+    ensures i == j,
+{
+    assert(indexed(index,names,i));
+    assert(indexed(index,names,j));
+}
+
+pub(crate) proof fn index_sound(index: Seq<u8>, names: Seq<Seq<u8>>, word: Seq<u8>)
     requires index.len() == 64, names.len() == 33,
         forall |j:int| 0 <= j < 64 ==> (#[trigger] index[j] as u64).wrapping_sub(48) <= 33,
         forall |i:int| 0 <= i < names.len() ==> #[trigger] indexed(index, names, i),
@@ -537,6 +776,7 @@ pub open spec fn lookup_agrees(index: Seq<u8>, table: Seq<Seq<u8>>, word: Seq<u8
 /// Check all offsets, including slots not reached by a known mnemonic.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok ==> index.len() == 64 && names.len() == 33 &&
+        catalogue_index(index@,catalogue(names@)) &&
         forall |word: Seq<u8>| #[trigger] lookup_agrees(index@, catalogue(names@), word),
 ))]
 pub fn check_operation_index(index: &[u8], names: &[&[u8]]) -> bool {
@@ -1078,17 +1318,212 @@ pub open spec fn packed_row(
     &&& cells[b+8] == g.out && cells[b+9] == crate::front_guard::view_word(Some(v))
 }
 
+/// Source semantics independent of the parser's heap and write trace.
+pub closed spec fn source_graph(
+    s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, views: Seq<crate::Layout>,
+) -> bool {
+    &&& s.len() <= 524288
+    &&& remaining(s, crate::business_verdict::names(), nodes, obs, false, 0, 0)
+    &&& crate::business_graph::closed(nodes, obs)
+    &&& views.len() == nodes.len() && crate::business_graph::view_prefix(nodes, views)
+}
+
+// Only physical lines increment on blank or comment-only input. As in
+// remaining, a last line without LF ends at s.len().
+// Return the physical line number and the half-open range before the first comment.
+spec fn source_line(s: Seq<u8>, p: int, i: int, line: int, k: int) -> (u64, int, int)
+    decreases s.len() - p,
+{
+    if p >= s.len() { (0, 0, 0) }
+    else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let skip = stop(s, p, end, Scan::Blank) == end;
+        if !skip && i == k { ((line + 1) as u64, p, end) }
+        else if p < next <= s.len() { source_line(s, next, if skip { i } else { i+1 }, line+1, k) }
+        else { (0, 0, 0) }
+    }
+}
+
+pub closed spec fn source_table(
+    s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, views: Seq<crate::Layout>,
+) -> Seq<u64> {
+    Seq::new(11 * nodes.len(), |j: int| {
+        let i = j / 11;
+        let n = nodes[i];
+        let g = obs[i];
+        match (j % 11) as u8 {
+            0 => n.op, 1 => n.refs, 2 => n.x, 3 => n.y, 4 => n.z,
+            5 => g.x, 6 => g.y, 7 => g.z, 8 => g.out,
+            9 => crate::front_guard::view_word(Some(views[i])),
+            _ => source_line(s, 0, 0, 0, i).0,
+        }
+    })
+}
+
+proof fn source_lines(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    cells: Seq<u64>, p: int, i: int, line: int)
+    requires 0 <= line <= p <= s.len() <= 524288, 0 <= i <= nodes.len(),
+        remaining(s, crate::business_verdict::names(), nodes, obs, false, p, i),
+        cells.len() == 11*nodes.len(),
+        forall |k: int| i <= k < nodes.len() ==>
+            (#[trigger] cells[11*k+10]) == source_line(s, p, i, line, k).0,
+    ensures lines(s, cells, p, i, line),
+    decreases s.len() - p,
+{
+    reveal(lines);
+    reveal(remaining);
+    if p < s.len() {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let skip = stop(s, p, end, Scan::Blank) == end;
+        let j = if skip { i } else { i+1 };
+        if !skip { assert(cells[11*i+10] == line+1) by { reveal(source_line); } }
+        assert forall |k: int| j <= k < nodes.len() implies
+            (#[trigger] cells[11*k+10]) == source_line(s, next, j, line+1, k).0 by {
+            reveal(source_line);
+        }
+        source_lines(s, nodes, obs, cells, next, j, line+1);
+    }
+}
+
 pub closed spec fn bound_rows(
     s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
     views: Seq<crate::Layout>,
 ) -> bool {
-    &&& s.len() <= 524288 && cells.len() == 11*nodes.len()
-    &&& remaining(s, crate::business_verdict::names(), nodes, obs, false, 0, 0)
-    &&& lines(s, cells, 0, 0, 0)
-    &&& crate::business_graph::closed(nodes, obs)
-    &&& views.len() == nodes.len() && crate::business_graph::view_prefix(nodes, views)
+    &&& source_graph(s, nodes, obs, views)
+    &&& cells.len() == 11*nodes.len() && lines(s, cells, 0, 0, 0)
     &&& forall |i:int| 0 <= i < nodes.len() ==>
         #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])
+}
+
+#[verifier::spinoff_prover]
+proof fn source_table_line_values(s: Seq<u8>, nodes: Seq<RawNode>,
+    obs: Seq<Observation>, views: Seq<crate::Layout>, c: Seq<u64>)
+    requires source_graph(s, nodes, obs, views), c == source_table(s, nodes, obs, views),
+        c.len() == 11*nodes.len(),
+    ensures forall |i: int| 0 <= i < nodes.len() ==>
+        (#[trigger] c[11*i+10]) == source_line(s, 0, 0, 0, i).0,
+{
+    assert forall |i: int| 0 <= i < nodes.len() implies
+        (#[trigger] c[11*i+10]) == source_line(s, 0, 0, 0, i).0 by {}
+}
+
+#[verifier::spinoff_prover]
+proof fn source_table_rows(s: Seq<u8>, nodes: Seq<RawNode>,
+    obs: Seq<Observation>, views: Seq<crate::Layout>, c: Seq<u64>)
+    requires source_graph(s, nodes, obs, views), c == source_table(s, nodes, obs, views),
+        c.len() == 11*nodes.len(),
+    ensures forall |i: int| 0 <= i < nodes.len() ==>
+        #[trigger] packed_row(c, i, nodes[i], obs[i], views[i]),
+{
+    assert forall |i: int| 0 <= i < nodes.len() implies
+        #[trigger] packed_row(c, i, nodes[i], obs[i], views[i]) by {}
+}
+
+#[verifier::spinoff_prover]
+pub(crate) proof fn source_table_bound(s: Seq<u8>, nodes: Seq<RawNode>,
+    obs: Seq<Observation>, views: Seq<crate::Layout>)
+    requires source_graph(s, nodes, obs, views),
+    ensures bound_rows(s, source_table(s, nodes, obs, views), nodes, obs, views),
+{
+    let c = source_table(s, nodes, obs, views);
+    source_table_line_values(s, nodes, obs, views, c);
+    source_lines(s, nodes, obs, c, 0, 0, 0);
+    source_table_rows(s, nodes, obs, views, c);
+}
+
+/// A physical row table admits a binding only if it matches the original source.
+pub closed spec fn binding(s: Seq<u8>, c: Seq<u64>) -> bool {
+    exists |n: Seq<RawNode>, g: Seq<Observation>, v: Seq<crate::Layout>|
+        #[trigger] bound_rows(s, c, n, g, v)
+}
+
+pub closed spec fn projection(s: Seq<u8>, c: Seq<u64>) ->
+    (Seq<RawNode>, Seq<Observation>, Seq<crate::Layout>) {
+    choose |n: Seq<RawNode>, g: Seq<Observation>, v: Seq<crate::Layout>|
+        #[trigger] bound_rows(s, c, n, g, v)
+}
+
+pub(crate) proof fn project_bound(s: Seq<u8>, c: Seq<u64>)
+    requires binding(s, c),
+    ensures ({
+        let (n, g, v) = projection(s, c);
+        bound_rows(s, c, n, g, v)
+    }),
+{}
+
+// The operation belongs to both projections. The raw operands retain the
+// original wiring even when two earlier rows have equal outputs.
+spec fn unpack(c: Seq<u64>, i: int) -> (RawNode, Observation) {
+    let b = 11*i;
+    (RawNode { op: c[b], refs: c[b+1], x: c[b+2], y: c[b+3], z: c[b+4] },
+     Observation { op: c[b], x: c[b+5], y: c[b+6], z: c[b+7], out: c[b+8] })
+}
+
+proof fn project_data(s: Seq<u8>, c: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>)
+    requires binding(s, c), c.len() == 11*nodes.len(), nodes.len() == obs.len(),
+        forall |i: int| 0 <= i < nodes.len() ==>
+            ((#[trigger] nodes[i]), obs[i]) == unpack(c, i),
+    ensures nodes == projection(s, c).0, obs == projection(s, c).1,
+{
+    project_bound(s, c);
+    let (n, g, v) = projection(s, c);
+    assert forall |i: int| #![trigger n[i]] #![trigger g[i]]
+        0 <= i < nodes.len() implies n[i] == nodes[i] && g[i] == obs[i] by {
+        bound_row(s, c, n, g, v, i);
+    }
+    assert(nodes =~= n);
+    assert(obs =~= g);
+}
+
+pub proof fn project_unique(s: Seq<u8>, c: Seq<u64>, nodes: Seq<RawNode>,
+    obs: Seq<Observation>, views: Seq<crate::Layout>)
+    requires bound_rows(s, c, nodes, obs, views),
+    ensures binding(s, c), projection(s, c) == (nodes, obs, views),
+{
+    assert forall |i: int| 0 <= i < nodes.len() implies
+        ((#[trigger] nodes[i]), obs[i]) == unpack(c, i) by {
+        bound_row(s, c, nodes, obs, views, i);
+    }
+    project_data(s, c, nodes, obs);
+    project_bound(s, c);
+    let v = projection(s, c).2;
+    crate::business_graph::view_prefixes_agree(nodes, views, v, nodes.len() as int);
+    assert(views =~= v);
+}
+
+/// A receiver supplies its own goal file. The source half is already
+/// available from the packed rows of this run.
+pub closed spec fn matches_target(expected:Seq<u8>,nodes:Seq<RawNode>,goals:Seq<Observation>) -> bool {
+    expected.len() <= 524288
+        && remaining(expected,crate::business_verdict::names(),nodes,goals,true,0,0)
+}
+
+// Use an independent source/goal pair to discharge the source premise of
+// ordinary_save_rust. A source graph alone does not validate the goal file.
+pub proof fn source_graph_inputs(s: Seq<u8>, expected: Seq<u8>, nodes: Seq<RawNode>,
+    obs: Seq<Observation>, views: Seq<crate::Layout>)
+    requires crate::business_graph::closed(nodes, obs),
+        views.len() == nodes.len(), crate::business_graph::view_prefix(nodes, views),
+    ensures inputs(s, expected, nodes, obs, crate::business_verdict::names())
+        <==> source_graph(s, nodes, obs, views) && matches_target(expected, nodes, obs),
+{}
+
+pub(crate) proof fn bound_graph(source:Seq<u8>,cells:Seq<u64>,nodes:Seq<RawNode>,
+    goals:Seq<Observation>,views:Seq<crate::Layout>)
+    requires bound_rows(source,cells,nodes,goals,views),
+    ensures crate::business_graph::closed(nodes,goals),
+        views.len() == nodes.len(), crate::business_graph::view_prefix(nodes,views),
+        forall |expected:Seq<u8>| #[trigger] matches_target(expected,nodes,goals)
+            ==> inputs(source,expected,nodes,goals,crate::business_verdict::names()),
+{
+    assert forall |expected: Seq<u8>| #[trigger] matches_target(expected,nodes,goals)
+        implies inputs(source,expected,nodes,goals,crate::business_verdict::names()) by {
+        source_graph_inputs(source, expected, nodes, goals, views);
+    }
 }
 
 pub(crate) proof fn bound_lines(s:Seq<u8>, cells:Seq<u64>, nodes:Seq<RawNode>,
@@ -1109,6 +1544,217 @@ pub proof fn bound_row(
     assert(crate::business_graph::closed_row(nodes, obs, i));
 }
 
+// A literal is accepted in any slot. Keeping just one reference also
+// removes the pair check, so only the forward implication holds.
+pub(crate) proof fn bound_slots(
+    s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>, k: int,
+)
+    requires bound_rows(s, cells, nodes, obs, views), 0 <= k < nodes.len(),
+    ensures ({
+        let n = nodes[k];
+        let x = operand_view(n.refs, 0, n.x, views, k);
+        let y = operand_view(n.refs, 1, n.y, views, k);
+        let z = operand_view(n.refs, 2, n.z, views, k);
+        &&& x is Ok && y is Ok && z is Ok
+        &&& crate::layout_spec(n.op, x.unwrap(), y.unwrap(), z.unwrap()) == Ok(views[k])
+        &&& crate::layout_spec(n.op, x.unwrap(), None, None).is_ok()
+        &&& crate::layout_spec(n.op, None, y.unwrap(), None).is_ok()
+        &&& crate::layout_spec(n.op, None, None, z.unwrap()).is_ok()
+    }),
+{
+    assert(crate::business_graph::row_view(nodes[k], views, k) == Ok(views[k]));
+    reveal(crate::layout_spec);
+}
+
+// Follow exactly the skipped and occupied lines consumed by remaining.
+// Only an occupied line advances the logical row index.
+proof fn source_row(
+    s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, p: int, i: int, line: int, k: int,
+)
+    requires 0 <= i <= k < nodes.len(),
+        remaining(s, crate::business_verdict::names(), nodes, obs, false, p, i),
+    ensures ({
+        let (_, start, end) = source_line(s, p, i, line, k);
+        row(s, start, end, crate::business_verdict::names(), nodes[k], None)
+    }),
+    decreases s.len() - p,
+{
+    reveal(remaining);
+    let lf = stop(s, p, s.len() as int, Scan::Line);
+    let next = if lf < s.len() { lf+1 } else { lf };
+    let end = stop(s, p, lf, Scan::Content);
+    let skip = stop(s, p, end, Scan::Blank) == end;
+    if skip || i < k {
+        source_row(s, nodes, obs, next, if skip { i } else { i+1 }, line+1, k);
+    }
+}
+
+// A mnemonic is field zero of the same logical row as its three operands.
+pub(crate) closed spec fn operation_text(s:Seq<u8>,k:int) -> Seq<u8> {
+    let (_,p,end) = source_line(s,0,0,0,k);
+    let (a,b) = field(s,p,end);
+    s.subrange(a,b)
+}
+
+pub(crate) proof fn bound_name(s:Seq<u8>,cells:Seq<u64>,nodes:Seq<RawNode>,
+    obs:Seq<Observation>,views:Seq<crate::Layout>,k:int)
+    requires bound_rows(s,cells,nodes,obs,views),0 <= k < nodes.len(),
+    ensures named(operation_text(s,k),crate::business_verdict::names(),nodes[k].op),
+{
+    source_row(s,nodes,obs,0,0,0,k);
+    let op = nodes[k].op;
+    mnemonic_at(op as int-1);
+    assert(operation_text(s,k) == NAMES@[op as int-1].spec_bytes());
+    assert(operation_text(s,k).len() > 0);
+}
+
+// Moving over a blank physical line does not consume a logical row. All
+// later source positions must agree with the original scan from byte zero.
+pub(crate) closed spec fn line_cursor(s:Seq<u8>,p:int,k:int,n:int) -> bool {
+    forall |h:int| k <= h ==> #[trigger] source_line(s,p,k,n,h) == source_line(s,0,0,0,h)
+}
+
+pub(crate) proof fn line_cursor_start(s:Seq<u8>)
+    ensures line_cursor(s,0,0,0),
+{}
+
+pub(crate) proof fn line_cursor_step(s:Seq<u8>,p:int,k:int,n:int)
+    requires line_cursor(s,p,k,n),0 <= p < s.len(), ({
+        let lf = stop(s,p,s.len() as int,Scan::Line);
+        p < (if lf < s.len() {lf+1} else {lf}) <= s.len()
+    }),
+    ensures ({
+        let lf = stop(s,p,s.len() as int,Scan::Line);
+        let next = if lf < s.len() {lf+1} else {lf};
+        let end = stop(s,p,lf,Scan::Content);
+        let skip = stop(s,p,end,Scan::Blank) == end;
+        &&& line_cursor(s,next,if skip {k} else {k+1},n+1)
+        &&& !skip ==> operation_text(s,k) == s.subrange(field(s,p,end).0,field(s,p,end).1)
+        &&& !skip ==> forall |j:int| 0 <= j < 3 ==> {
+            let (a,b) = crate::front_guard::field_at(s,p,end,(j+1) as nat);
+            #[trigger] operand_text(s,k,j) == s.subrange(a,b)
+        }
+    }),
+{
+    let lf = stop(s,p,s.len() as int,Scan::Line);
+    let next = if lf < s.len() {lf+1} else {lf};
+    let end = stop(s,p,lf,Scan::Content);
+    let skip = stop(s,p,end,Scan::Blank) == end;
+    let r = if skip {k} else {k+1};
+    assert forall |h:int| r <= h implies
+        #[trigger] source_line(s,next,r,n+1,h) == source_line(s,0,0,0,h) by {
+        assert(source_line(s,p,k,n,h) == source_line(s,0,0,0,h));
+    }
+    if !skip {
+        assert(source_line(s,0,0,0,k) == source_line(s,p,k,n,k));
+    }
+}
+
+/// Operand zero follows the instruction name. Keep the original reference
+/// and radix prefixes in the returned slice.
+pub(crate) closed spec fn operand_text(s: Seq<u8>, k: int, n: int) -> Seq<u8> {
+    let (_, p, end) = source_line(s, 0, 0, 0, k);
+    let (a, b) = crate::front_guard::field_at(s, p, end, (n+1) as nat);
+    s.subrange(a, b)
+}
+
+pub(crate) proof fn bound_operand(
+    s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>, k: int, n: int,
+)
+    requires bound_rows(s, cells, nodes, obs, views), 0 <= k < nodes.len(), 0 <= n < 3,
+    ensures ({
+        let w = operand_text(s, k, n);
+        let (edge, start, base) = crate::operand_prefix(w);
+        &&& edge == reference_at(nodes[k].refs, n)
+        &&& crate::number_valid(w, start, base)
+        &&& crate::numeral(w, start as int, w.len() as int, base) == cells[11*k+2+n]
+    }),
+{
+    source_row(s, nodes, obs, 0, 0, 0, k);
+    bound_row(s, cells, nodes, obs, views, k);
+    reveal_with_fuel(crate::front_guard::field_at, 4);
+    assert(n == 0 || n == 1 || n == 2);
+}
+
+/// One operand word of the source, in the grammar that check_row reads.
+pub(crate) open spec fn source_word(word: Seq<u8>, edge: bool, value: u64) -> bool {
+    let (reference, start, radix) = crate::operand_prefix(word);
+    &&& reference == edge && crate::number_valid(word, start, radix)
+    &&& crate::numeral(word, start as int, word.len() as int, radix) == value
+}
+
+/// The source from byte p on spells the nodes from i on.
+pub(crate) closed spec fn source_rows(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, p: int, i: int)
+    -> bool {
+    remaining(s, crate::business_verdict::names(), nodes, obs, false, p, i)
+}
+
+/// The conditions of bound_rows on the text. The cells are left out, so
+/// nothing here speaks about a run of the compiler.
+pub(crate) open spec fn legal_source(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>) -> bool {
+    &&& s.len() <= 524288 && source_rows(s, nodes, obs, 0, 0)
+    &&& crate::business_graph::closed(nodes, obs)
+    &&& views.len() == nodes.len() && crate::business_graph::view_prefix(nodes, views)
+}
+
+/// With the packed rows and their lines this is bound_rows again.
+pub(crate) proof fn bound_source(s: Seq<u8>, cells: Seq<u64>, nodes: Seq<RawNode>, obs: Seq<Observation>,
+    views: Seq<crate::Layout>)
+    ensures bound_rows(s, cells, nodes, obs, views) == (legal_source(s, nodes, obs, views)
+        && cells.len() == 11*nodes.len() && lines(s, cells, 0, 0, 0)
+        && forall |i:int| 0 <= i < nodes.len() ==>
+            #[trigger] packed_row(cells, i, nodes[i], obs[i], views[i])),
+{
+}
+
+/// One line of the source: blank or comment, or the four fields of a row.
+pub(crate) proof fn next_source_row(s: Seq<u8>, nodes: Seq<RawNode>, obs: Seq<Observation>, p: int, i: int)
+    requires source_rows(s, nodes, obs, p, i),
+    ensures if p >= s.len() { p == s.len() && i == nodes.len() } else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let a = field(s, p, end);
+        let x = field(s, a.1, end);
+        let y = field(s, x.1, end);
+        let z = field(s, y.1, end);
+        let n = nodes[i];
+        &&& p < next <= s.len()
+        &&& if a.0 == end { a.1 == end && source_rows(s, nodes, obs, next, i) } else {
+            &&& 0 <= i < nodes.len() && a.0 < a.1 && n.refs < 8 && 1 <= n.op <= 33
+            &&& s.subrange(a.0, a.1) == crate::business_verdict::names()[n.op - 1]
+            &&& forall |k: int| 0 <= k < n.op - 1 ==>
+                s.subrange(a.0, a.1) != #[trigger] crate::business_verdict::names()[k]
+            &&& source_word(s.subrange(x.0, x.1), reference_at(n.refs, 0), n.x)
+            &&& source_word(s.subrange(y.0, y.1), reference_at(n.refs, 1), n.y)
+            &&& source_word(s.subrange(z.0, z.1), reference_at(n.refs, 2), n.z)
+            &&& field(s, z.1, end) == (end, end)
+            &&& source_rows(s, nodes, obs, next, i + 1)
+        }
+    },
+{
+    reveal(remaining);
+}
+
+/// The opposite direction of advance_line.
+pub(crate) proof fn extend_line(s: Seq<u8>, cells: Seq<u64>, p: int, i: int, line: int)
+    requires if p >= s.len() { p == s.len() && 11*i == cells.len() } else {
+        let lf = stop(s, p, s.len() as int, Scan::Line);
+        let next = if lf < s.len() { lf + 1 } else { lf };
+        let end = stop(s, p, lf, Scan::Content);
+        let skip = stop(s, p, end, Scan::Blank) == end;
+        &&& p < next <= s.len()
+        &&& skip || (0 <= 11*i && 11*i+10 < cells.len() && cells[11*i+10] == line+1)
+        &&& lines(s, cells, next, if skip { i } else { i + 1 }, line + 1)
+    },
+    ensures lines(s, cells, p, i, line),
+{
+    reveal(lines);
+}
+
 // A separately accepted source/goal pair cannot select a different graph,
 // even when two source rows evaluate to the same word.
 pub proof fn same_source_graph(
@@ -1117,7 +1763,7 @@ pub proof fn same_source_graph(
 )
     requires bound_rows(s, cells, nodes, obs, views),
         inputs(s, expected, other, goals, crate::business_verdict::names()),
-    ensures nodes == other,
+    ensures nodes == other, matches_target(expected, nodes, goals),
 {
     same_remaining(s, crate::business_verdict::names(), nodes, obs, other, goals, false, 0, 0);
     vstd::assert_seqs_equal!(nodes, other);
@@ -1157,12 +1803,10 @@ fn check_lines(s: &[u8], cells: &[u64]) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    requires i < 4096, 11*i+11 <= cells.len(),
-    ensures ok == packed_row(cells@, i as int, n, g, v),
+    ensures ok == (tag == crate::front_guard::view_word(Some(v))),
 ))]
-fn check_packed(cells: &[u64], i: usize, n: RawNode, g: Observation, v: crate::Layout) -> bool {
-    let b = 11*i;
-    let tag: u64 = match v {
+pub(crate) fn check_view(tag: u64, v: crate::Layout) -> bool {
+    tag == match v {
         crate::Layout::Word => 0,
         crate::Layout::Matrix => 1,
         crate::Layout::Board => 2,
@@ -1171,47 +1815,97 @@ fn check_packed(cells: &[u64], i: usize, n: RawNode, g: Observation, v: crate::L
         crate::Layout::Bool => 5,
         crate::Layout::Signed => 6,
         crate::Layout::Slots => 7,
-    };
-    cells[b] == n.op && cells[b+1] == n.refs
-        && cells[b+2] == n.x && cells[b+3] == n.y && cells[b+4] == n.z
-        && cells[b+5] == g.x && cells[b+6] == g.y && cells[b+7] == g.z
-        && cells[b+8] == g.out && cells[b+9] == tag
+    }
 }
 
-/// Validate the VM parse buffer against the original source. Both projections
-/// may come from the untrusted buffer. No independent goal file is required.
+/// Check the original source against the VM table, including physical line
+/// numbers. The table supplies the untrusted inputs and outputs of each row.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r.is_some() ==> bound_rows(source@, cells@, nodes@, obs@, r.unwrap()@),
+    ensures
+        r.is_some() <==> binding(source@, cells@),
+        r.is_some() ==> r.unwrap()@ == projection(source@, cells@).2,
 ))]
-pub fn bind_parsed_rows(
-    source: &[u8], cells: &[u64], nodes: &[RawNode], obs: &[Observation],
-) -> Option<Vec<crate::Layout>> {
-    if source.len() > 524288 || nodes.is_empty() || nodes.len() > 4096
-        || obs.len() != nodes.len() || cells.len() != 11*nodes.len() {
+pub fn bind_parsed_rows(source: &[u8], cells: &[u64]) -> Option<Vec<crate::Layout>> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if binding(source@, cells@) { project_bound(source@, cells@); }
+    }
+    if source.len() > 524288 || cells.is_empty() || cells.len() > 45056 || cells.len() % 11 != 0 {
         return None;
     }
-    let names = crate::business_verdict::receiver_labels();
-    if !check_file(source, &names, nodes, obs, false) || !check_lines(source, cells)
-        || crate::business_graph::check_observations(nodes, obs).is_err() {
-        return None;
-    }
-    let views = match crate::business_graph::graph_views(nodes) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
+    let count = cells.len() / 11;
+    let mut nodes = Vec::with_capacity(count);
+    let mut obs = Vec::with_capacity(count);
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= nodes.len() <= 4096, cells.len() == 11*nodes.len(),
-            obs.len() == nodes.len() == views.len(),
-            forall |j:int| 0 <= j < i ==>
-                #[trigger] packed_row(cells@, j, nodes@[j], obs@[j], views@[j]),
-        decreases nodes.len() - i,
+        invariant i <= count <= 4096, cells.len() == 11*count,
+            nodes.len() == i, obs.len() == i,
+            forall |j: int| 0 <= j < i ==>
+                ((#[trigger] nodes@[j]), obs@[j]) == unpack(cells@, j),
+        decreases count - i,
     ))]
-    while i < nodes.len() {
-        if !check_packed(cells, i, nodes[i], obs[i], views[i]) {
-            return None;
-        }
+    while i < count {
+        let b = 11*i;
+        let op = cells[b];
+        nodes.push(RawNode { op, refs: cells[b+1], x: cells[b+2], y: cells[b+3], z: cells[b+4] });
+        obs.push(Observation { op, x: cells[b+5], y: cells[b+6], z: cells[b+7], out: cells[b+8] });
         i += 1;
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if binding(source@, cells@) {
+            project_data(source@, cells@, nodes@, obs@);
+        }
+    }
+    let names = crate::business_verdict::receiver_labels();
+    if !check_file(source, &names, &nodes, &obs, false) || !check_lines(source, cells)
+        || crate::business_graph::check_observations(&nodes, &obs).is_err() {
+        return None;
+    }
+    let views = match crate::business_graph::graph_views(&nodes) {
+        Ok(v) => v,
+        Err(_error) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if binding(source@, cells@) {
+                    crate::business_graph::valid_views_exclude_error(nodes@, projection(source@, cells@).2, _error);
+                }
+            }
+            return None;
+        }
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if binding(source@, cells@) {
+            let v = projection(source@, cells@).2;
+            crate::business_graph::view_prefixes_agree(nodes@, views@, v, count as int);
+            assert(ext_equal(views@, v));
+        }
+    }
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant j <= count <= 4096, cells.len() == 11*count,
+            nodes.len() == count, obs.len() == count, views.len() == count,
+            forall |k: int| 0 <= k < count ==>
+                ((#[trigger] nodes@[k]), obs@[k]) == unpack(cells@, k),
+            forall |k: int| 0 <= k < j ==>
+                #[trigger] packed_row(cells@, k, nodes@[k], obs@[k], views@[k]),
+            binding(source@, cells@) ==> bound_rows(source@, cells@, nodes@, obs@, views@),
+        decreases count - j,
+    ))]
+    while j < count {
+        if !check_view(cells[11*j+9], views[j]) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if binding(source@, cells@) {
+                    bound_row(source@, cells@, nodes@, obs@, views@, j as int);
+                }
+            }
+            return None;
+        }
+        j += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { project_unique(source@, cells@, nodes@, obs@, views@); }
     Some(views)
 }

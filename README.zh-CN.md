@@ -60,6 +60,8 @@ B 或 C + 业务程序 -> 行图 -> program.rs、program.nodes、program.mm0、p
 用 `cargo build --locked --release --bin omega64-audit` 可独立构建审计器。
 运行 `target/release/omega64-audit 交付目录/compiler.o64 交付目录/C` 复核源图与执行。
 审计器独立解析源码，先核对全部节点与用户函数文本，再重放控制流、核对含运行时前缀的全部字节，并从段内实际节点、三个实参与来源行核验闭合结果。
+每代调用 rustc 前，审计器还将计步、压栈、取参、二元计算与分派到数值返回的原文同[独立模型](crates/omega64lang-core/src/procedure_render/binary.rs)逐字节比对。Verus 核对编号 0 至 11 的取参顺序、扣费、短栈、零除和结果。至少有两个操作数时，模型满足重放的 `physical_binary` 关系。主机按生成器的行格式定位方法，去掉证明，将首错返回映射到诊断和进程退出。其他分派、封段、rustc 与操作系统效果另验。
+同一入口还核对[八个缓冲区方法](crates/omega64lang-core/src/procedure_render/buffers.rs)，包括范围和相等判断。模式 3 下句柄 4、5 存放字，其他模式存放字节，写入超过 255 的值时须停止。读写合同以句柄和索引有效为前提，缓冲区加载过程另验。
 分段接续、内存、分支、输入输出和 Rust 语义仍依赖外部检查或工具。
 相同产物可能共有错误。业务语义由 omega64mmX 的独立预期与核验器另验。
 [路线图](https://github.com/the-omega-institute/omega64lang/issues/21) 记录故障对照与实测。
@@ -82,7 +84,7 @@ B 或 C + 业务程序 -> 行图 -> program.rs、program.nodes、program.mm0、p
 
 ## 按列证明
 
-用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/dff407b0dd02a31917eb22912208b707689fd3e5/spec/genesis.mm0)
+用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/2b4d25d80e1f60c864180e64abf5964afb4ea23d/spec/genesis.mm0)
 编译使用 33 条指令中任意指令的程序。普通入口和 `--selectors INPUT genesis.mm0 NEW_DIR` 使用同一份规格。
 输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
 用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
@@ -134,7 +136,7 @@ target/release/omega64lang-cli tests/example.o64 column-genesis.mm0 target/examp
 
 每行一条指令，助记符后跟三个操作数。支持十进制、0x 十六进制和从零编号的前行引用，例如 `$0`。井号开始注释。程序限制 512 KiB 和 4096 条指令。输出目录必须尚不存在，失败时不使用任何残留产物。
 
-编译器一次解析所有节点。输入不可为空。前导零和同值十六进制写法表示相同的数值。插入空行或注释行会改变后续节点记录的源行号和诊断位置。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/dff407b0dd02a31917eb22912208b707689fd3e5/spec/judgments.md#primitive-relations)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，所有产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
+编译器一次解析所有节点。输入不可为空。前导零和同值十六进制写法表示相同的数值。插入空行或注释行会改变后续节点记录的源行号和诊断位置。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/2b4d25d80e1f60c864180e64abf5964afb4ea23d/spec/judgments.md#primitive-relations)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，所有产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
 
 ## 有序轨迹
 

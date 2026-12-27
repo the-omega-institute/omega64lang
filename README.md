@@ -25,6 +25,22 @@ This requires Linux with libc and filesystem support for that operation.
 Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
+Before rustc builds each generation, the auditor compares the emitted
+stack and fuel methods and the numeric dispatch through its return with
+an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
+Verus checks operation IDs 0 through 11, including operand order, fuel,
+short stacks and division by zero. With two operands, the result matches
+`physical_binary` in the replay proof. The host locates each range in the
+generated format, projects fault returns into diagnostics and process exit,
+and strips proof text. Other operations, segment checks, rustc and OS
+effects are outside this method proof.
+
+The same audit checks [eight buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
+against logical cells, including range and equality checks. In mode 3,
+handles 4 and 5 store words. In other modes they store bytes, so a write
+above 255 must stop. The read and write contracts require valid handles
+and indices. Loading the buffers is a separate obligation.
+
 The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output
 byte including the runtime. The verified closure checks scalar and mixed
@@ -143,7 +159,7 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 
 For a program using any of the 33 operations, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
-[64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/dff407b0dd02a31917eb22912208b707689fd3e5/spec/genesis.mm0).
+[64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/2b4d25d80e1f60c864180e64abf5964afb4ea23d/spec/genesis.mm0).
 The ordinary entry and `--selectors INPUT genesis.mm0 NEW_DIR` use the same
 specification. Both produce
 `program.rs`, `program.nodes`, `program.mm0` and `program.mm1`. Compile MM1
@@ -228,7 +244,7 @@ as `column-genesis.mm0` and run C with a fresh output path.
 target/release/omega64lang-cli tests/example.o64 column-genesis.mm0 target/example
 ```
 
-Each nonempty line is one mnemonic from the [kernel operation table](https://github.com/the-omega-institute/omega64mm0/blob/dff407b0dd02a31917eb22912208b707689fd3e5/spec/judgments.md#primitive-relations)
+Each nonempty line is one mnemonic from the [kernel operation table](https://github.com/the-omega-institute/omega64mm0/blob/2b4d25d80e1f60c864180e64abf5964afb4ea23d/spec/judgments.md#primitive-relations)
 and three operands. Use unsigned decimal, 0x hex or $N to refer to a previous
 zero-based row. A hash starts a comment. Maximum 4096 instructions and 512 KiB.
 The compiler rejects undefined instructions. Generated Rust
