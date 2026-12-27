@@ -46,7 +46,7 @@ proof fn live_joined(h: Seq<Seq<u64>>, e: Seq<Seq<u64>>, n: nat)
     if n > 0 { live_joined(h, e, (n - 1) as nat); } else { live_prefix(h, e, h.len()); }
 }
 
-proof fn laid_live(b: Plain, c: Plain, a: u64, s: Seq<u64>, e: Seq<Seq<u64>>)
+pub(super) proof fn laid_live(b: Plain, c: Plain, a: u64, s: Seq<u64>, e: Seq<Seq<u64>>)
     requires laid(b, c, a, s, e), held(b.h, a),
     ensures c.live() == b.live() + s.len() + total(e),
 {
@@ -56,7 +56,7 @@ proof fn laid_live(b: Plain, c: Plain, a: u64, s: Seq<u64>, e: Seq<Seq<u64>>)
     assert((h + e).len() == h.len() + e.len());
 }
 
-proof fn total_pushed(e: Seq<Seq<u64>>, t: Seq<u64>)
+pub(super) proof fn total_pushed(e: Seq<Seq<u64>>, t: Seq<u64>)
     ensures total(e.push(t)) == total(e) + t.len(),
 {
     live_prefix(e, seq![t], e.len());
@@ -64,7 +64,7 @@ proof fn total_pushed(e: Seq<Seq<u64>>, t: Seq<u64>)
 }
 
 /// The start of a stretch: nothing is added yet.
-proof fn laid_none(b: Plain, a: u64)
+pub(super) proof fn laid_none(b: Plain, a: u64)
     requires held(b.h, a),
     ensures laid(b, b, a, seq![], seq![]),
 {
@@ -72,7 +72,7 @@ proof fn laid_none(b: Plain, a: u64)
     assert(b.h.update(a as int, b.h[a as int] + seq![]) + seq![] =~= b.h);
 }
 
-proof fn laid_more(b: Plain, c: Plain, a: u64, s: Seq<u64>, e: Seq<Seq<u64>>, t: Seq<u64>)
+pub(super) proof fn laid_more(b: Plain, c: Plain, a: u64, s: Seq<u64>, e: Seq<Seq<u64>>, t: Seq<u64>)
     requires laid(b, c, a, s, e), held(b.h, a),
     ensures c.h[a as int] == b.h[a as int] + s, c.h.len() == b.h.len() + e.len(),
         c.h.update(a as int, c.h[a as int] + t) == b.h.update(a as int, b.h[a as int] + (s + t)) + e,
@@ -166,7 +166,7 @@ impl Stretch {
     }
 
     /// Local i, local j, cat. The source is another buffer.
-    proof fn buffer(self, c: Plain, n: nat, pc: int, ticks: int, s: Seq<u64>, e: Seq<Seq<u64>>, i: usize, j: usize)
+    pub(super) proof fn buffer(self, c: Plain, n: nat, pc: int, ticks: int, s: Seq<u64>, e: Seq<Seq<u64>>, i: usize, j: usize)
         -> (q: Plain)
         requires self.stands(c, n, pc, ticks, s, e), i < self.l.len(), self.l[i as int] == self.a, j < self.l.len(),
             pc < 900, self.code(pc) == Kind::Local(Local::Get(i)), self.code(pc + 1) == Kind::Local(Local::Get(j)),
@@ -187,7 +187,7 @@ impl Stretch {
     }
 
     /// Local i, local j, num.
-    proof fn number(self, c: Plain, n: nat, pc: int, ticks: int, s: Seq<u64>, e: Seq<Seq<u64>>, i: usize, j: usize)
+    pub(super) proof fn number(self, c: Plain, n: nat, pc: int, ticks: int, s: Seq<u64>, e: Seq<Seq<u64>>, i: usize, j: usize)
         -> (q: Plain)
         requires self.stands(c, n, pc, ticks, s, e), i < self.l.len(), self.l[i as int] == self.a, j < self.l.len(),
             pc < 900, self.code(pc) == Kind::Local(Local::Get(i)), self.code(pc + 1) == Kind::Local(Local::Get(j)),
@@ -205,7 +205,7 @@ impl Stretch {
     }
 
     /// Local i, a literal, push.
-    proof fn word(self, c: Plain, n: nat, pc: int, ticks: int, s: Seq<u64>, e: Seq<Seq<u64>>, i: usize, w: u64)
+    pub(super) proof fn word(self, c: Plain, n: nat, pc: int, ticks: int, s: Seq<u64>, e: Seq<Seq<u64>>, i: usize, w: u64)
         -> (q: Plain)
         requires self.stands(c, n, pc, ticks, s, e), i < self.l.len(), self.l[i as int] == self.a, pc < 900,
             self.code(pc) == Kind::Local(Local::Get(i)), self.code(pc + 1) == Kind::Local(Local::Push(w)),
