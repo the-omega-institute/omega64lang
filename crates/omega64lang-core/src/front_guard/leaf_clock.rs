@@ -7,8 +7,8 @@ use alloc::boxed::Box;
 use super::plain::*;
 use super::helper_progress::{calls, gave, leaves};
 use super::leaf_clock_code::*;
-use super::leaf_scalars::{at, binary_by, binary_of, branch, combine, enter, goes, goes_on, inner, left, load, moved, one,
-    result, right, store};
+use super::leaf_scalars::{at, binary_by, binary_of, branch, combine, enter, goes, goes_on, inner, left, load,
+    moved, one, result, right, store};
 use super::leaf_walks::{goes_walks, literal, repeat, stores, walks_back, walks_run};
 use super::single_missing::last_hit;
 
@@ -460,22 +460,27 @@ proof fn paired(p: u64, e: u64, t: u64, w: u64, i: nat) -> (v: u64)
     assert(w <= y && y <= x >> 7 && x & x.wrapping_sub(1) == 0 && p & x != 0) by (bit_vector)
         requires e != 0, e == ee & 0u64.wrapping_sub(w), x == e & 0u64.wrapping_sub(e), z == p ^ u64::MAX,
             ee == p & (z << 1) & (z << 2) & (z << 3) & (z << 4) & (z << 5) & (z << 6) & (z << 7) & 18446744073709551488,
-            r == p & x.wrapping_sub(1), y & y.wrapping_sub(1) == 0, y != 0, r < y, r == 0 && y == 1 || r & (y >> 1) != 0,
+            r == p & x.wrapping_sub(1), y & y.wrapping_sub(1) == 0, y != 0, r < y,
+            r == 0 && y == 1 || r & (y >> 1) != 0,
             w & w.wrapping_sub(1) == 0, w == 1 || p & (w >> 1) != 0, w != 0;
     let a = z & (z >> 1);
     let c = a & (a >> 2);
     assert(tt & y != 0 && tt & x.wrapping_sub(y << 1) == 0 && tt & x == 0) by (bit_vector)
         requires z == p ^ u64::MAX, a == z & (z >> 1), c == a & (a >> 2), tt == (c & (c >> 3)) & ((p << 1) | 1),
-            r == p & x.wrapping_sub(1), y & y.wrapping_sub(1) == 0, y != 0, r < y, r == 0 && y == 1 || r & (y >> 1) != 0,
+            r == p & x.wrapping_sub(1), y & y.wrapping_sub(1) == 0, y != 0, r < y,
+            r == 0 && y == 1 || r & (y >> 1) != 0,
             y <= x >> 7, x & x.wrapping_sub(1) == 0, p & x != 0;
     // Each start between the cut and y would need an end below x.
     lower_start(p, e, w, x, y);
     let s = t & 0u64.wrapping_sub(t);
     assert(s == y && t ^ s == tt & 0u64.wrapping_sub(v) && e & e.wrapping_sub(1) == ee & 0u64.wrapping_sub(v))
         by (bit_vector)
-        requires t == tt & 0u64.wrapping_sub(w), e == ee & 0u64.wrapping_sub(w), x == e & 0u64.wrapping_sub(e), v == x << 1,
-            tt & y != 0, tt & x.wrapping_sub(y << 1) == 0, tt & x == 0, tt & y.wrapping_sub(w) == 0, w <= y, y <= x >> 7,
-            x & x.wrapping_sub(1) == 0, y & y.wrapping_sub(1) == 0, w & w.wrapping_sub(1) == 0, w != 0, s == t & 0u64.wrapping_sub(t);
+        requires t == tt & 0u64.wrapping_sub(w), e == ee & 0u64.wrapping_sub(w), x == e & 0u64.wrapping_sub(e),
+            v == x << 1,
+            tt & y != 0, tt & x.wrapping_sub(y << 1) == 0, tt & x == 0, tt & y.wrapping_sub(w) == 0,
+            w <= y, y <= x >> 7,
+            x & x.wrapping_sub(1) == 0, y & y.wrapping_sub(1) == 0, w & w.wrapping_sub(1) == 0, w != 0,
+            s == t & 0u64.wrapping_sub(t);
     assert(v & v.wrapping_sub(1) == 0 && (v == 0 || v >> 1 == x) && (v == 0 || v >> 8 >= w)) by (bit_vector)
         requires v == x << 1, w <= x >> 7, x & x.wrapping_sub(1) == 0;
     if v != 0 {
@@ -710,9 +715,11 @@ proof fn near_walk(fs: Seq<Function>, bytes: Seq<u8>, small: usize, r: Plain, p:
 }
 
 /// A call with two arguments on an empty stack, from a frame that is itself above a caller.
-proof fn nested(fs: Seq<Function>, bytes: Seq<u8>, r: Plain, id: usize, p: u64, b: u64, l: Seq<u64>, s: Scan) -> (q: Plain)
+proof fn nested(fs: Seq<Function>, bytes: Seq<u8>, r: Plain, id: usize, p: u64, b: u64, l: Seq<u64>, s: Scan)
+    -> (q: Plain)
     requires calls(fs, r, id), r.pc < 1000, r.x == Words::Put(b, Box::new(one(p))), fs[id as int].args == 2,
-        2 <= l.len() == fs[id as int].slots, l[0] == p, l[1] == b, forall |i: int| 2 <= i < l.len() ==> #[trigger] l[i] == 0,
+        2 <= l.len() == fs[id as int].slots, l[0] == p, l[1] == b,
+        forall |i: int| 2 <= i < l.len() ==> #[trigger] l[i] == 0,
         scans(fs, bytes, inner(r, id, Words::Empty, 0, Words::Empty, l, 2), s),
     ensures goes(fs, bytes, r, 1 + s.steps, q), q == moved(r, 1, one(s.value), r.l, 2 + s.ticks),
 {
@@ -890,9 +897,11 @@ proof fn last_walk(fs: Seq<Function>, bytes: Seq<u8>, tail: usize, small: usize,
 // The three calls.
 
 /// The call at p returns the value of s, and it changes no buffer.
-proof fn call_back(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, a: u64, b: u64, id: usize, l: Seq<u64>, s: Scan)
+proof fn call_back(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, a: u64, b: u64, id: usize,
+    l: Seq<u64>, s: Scan)
     requires calls(fs, p, id), p.x == Words::Put(b, Box::new(Words::Put(a, Box::new(x)))), fs[id as int].args == 2,
-        2 <= l.len() == fs[id as int].slots, l[0] == a, l[1] == b, forall |i: int| 2 <= i < l.len() ==> #[trigger] l[i] == 0,
+        2 <= l.len() == fs[id as int].slots, l[0] == a, l[1] == b,
+        forall |i: int| 2 <= i < l.len() ==> #[trigger] l[i] == 0,
         scans(fs, bytes, inner(p, id, x, 0, Words::Empty, l, 2), s),
     ensures stores(fs, bytes, p, x, s.value, 1 + s.steps, 2 + s.ticks, p.h, 0),
 {
