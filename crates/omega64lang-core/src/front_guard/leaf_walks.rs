@@ -405,4 +405,116 @@ pub(super) proof fn drop_word(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, w: u6
     written(fs, bytes, p, 1, q, 0);
     q
 }
+
+// Length and cut. A cut makes the contents smaller, but the running total
+// keeps the charge. So the two numbers of a segment are stated apart.
+
+/// The segment from p to q adds cells to the running total and changes the
+/// live size by change. The live size never exceeds its start by more than
+/// cells, so that much room is enough.
+pub(super) open spec fn shifts(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: nat, q: Plain, cells: nat,
+    change: int) -> bool {
+    &&& q.used == p.used + cells && q.live() == p.live() + change && p.safe(fs, bytes, n)
+    &&& p.live() + cells <= quota() ==> p.fits(fs, bytes, n)
+}
+
+pub(super) proof fn shifted(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: nat, q: Plain, cells: nat, change: int)
+    requires walks(fs, bytes, p, n, q), q.used == p.used + cells, q.live() == p.live() + change,
+    ensures shifts(fs, bytes, p, n, q, cells, change),
+{
+    walks_run(fs, bytes, p, n, q);
+    if p.live() + cells <= quota() { segment_fits(fs, bytes, p, n); }
+}
+
+/// The conclusion of a function theorem like stores, for a call that may
+/// also cut a buffer. The running total grows by cells, and the live size
+/// changes by change.
+pub(super) open spec fn reshapes(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, v: u64, n: nat, ticks: int,
+    h: Seq<Seq<u64>>, cells: nat, change: int) -> bool {
+    let q = Plain { h, used: p.used + cells, ..gave(p, v, x, p.paid + ticks) };
+    &&& p.run(fs, bytes, n) == Turn::Go(q) && p.leads(fs, bytes, Turn::Go(q))
+    &&& shifts(fs, bytes, p, n, q, cells, change)
+}
+
+/// Without a loss in the contents this is stores.
+pub(super) proof fn reshapes_stores(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, v: u64, n: nat,
+    ticks: int, h: Seq<Seq<u64>>, cells: nat)
+    ensures reshapes(fs, bytes, p, x, v, n, ticks, h, cells, cells as int)
+        <==> stores(fs, bytes, p, x, v, n, ticks, h, cells),
+{}
+
+pub(super) proof fn reshapes_back(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, v: u64, n: nat, ticks: int,
+    h: Seq<Seq<u64>>, cells: nat, change: int)
+    requires live(h, h.len()) == p.live() + change, walks(fs, bytes, p, n,
+        Plain { h, used: p.used + cells, ..gave(p, v, x, p.paid + ticks) }),
+    ensures reshapes(fs, bytes, p, x, v, n, ticks, h, cells, change),
+{
+    let q = Plain { h, used: p.used + cells, ..gave(p, v, x, p.paid + ticks) };
+    walks_run(fs, bytes, p, n, q);
+    shifted(fs, bytes, p, n, q, cells, change);
+}
+
+/// A proved call is a segment of its caller.
+pub(super) proof fn reshapes_walks(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, v: u64, n: nat, ticks: int,
+    h: Seq<Seq<u64>>, cells: nat, change: int)
+    requires reshapes(fs, bytes, p, x, v, n, ticks, h, cells, change),
+    ensures walks(fs, bytes, p, n, Plain { h, used: p.used + cells, ..gave(p, v, x, p.paid + ticks) }),
+{
+    walks_run(fs, bytes, p, n, Plain { h, used: p.used + cells, ..gave(p, v, x, p.paid + ticks) });
+}
+
+/// b len. The length is taken as a word.
+pub(super) proof fn read_length(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, a: u64, e: Words) -> (q: Plain)
+    requires p.pc < 1000, at(fs, p, 0) == Kind::Op(13), p.x == Words::Put(a, Box::new(e)), held(p.h, a),
+    ensures walks(fs, bytes, p, 1, q), shifts(fs, bytes, p, 1, q, 0, 0),
+        q == moved(p, 1, Words::Put(p.h[a as int].len() as u64, Box::new(e)), p.l, 3),
+{
+    reveal_with_fuel(walks, 2);
+    let q = moved(p, 1, Words::Put(p.h[a as int].len() as u64, Box::new(e)), p.l, 3);
+    shifted(fs, bytes, p, 1, q, 0, 0);
+    q
+}
+
+/// b n cut. The first n words stay. The running total stays too.
+pub(super) proof fn cut_buffer(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, a: u64, n: u64, e: Words) -> (q: Plain)
+    requires p.pc < 1000, at(fs, p, 0) == Kind::Op(18), p.x == Words::Put(n, Box::new(Words::Put(a, Box::new(e)))),
+        held(p.h, a), n <= p.h[a as int].len(),
+    ensures walks(fs, bytes, p, 1, q), shifts(fs, bytes, p, 1, q, 0, n - p.h[a as int].len()),
+        q == moved(Plain { h: p.h.update(a as int, p.h[a as int].take(n as int)), ..p }, 1, e, p.l, 3),
+{
+    reveal_with_fuel(walks, 2);
+    let q = moved(Plain { h: p.h.update(a as int, p.h[a as int].take(n as int)), ..p }, 1, e, p.l, 3);
+    live_changed(p.h, a as int, p.h[a as int].take(n as int), p.h.len());
+    shifted(fs, bytes, p, 1, q, 0, n - p.h[a as int].len());
+    q
+}
+
+/// loop i len c eq if break end: the length of a buffer ends the loop. An
+/// invariant of counted that fixes this length gives the number of rounds.
+pub(super) proof fn head_length(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64, out: usize)
+    -> (q: Plain)
+    requires p.pc < 900, i < p.l.len(), at(fs, p, 0) == Kind::Loop, at(fs, p, 1) == Kind::Local(Local::Get(i)),
+        at(fs, p, 2) == Kind::Op(13), at(fs, p, 3) == Kind::Local(Local::Push(c)), at(fs, p, 4) == Kind::Op(10),
+        at(fs, p, 5) == Kind::If((p.pc + 8) as usize), at(fs, p, 6) == Kind::Break(out),
+        held(p.h, p.l[i as int]), p.h[p.l[i as int] as int].len() <= u64::MAX,
+    ensures p.h[p.l[i as int] as int].len() == c ==> walks(fs, bytes, p, 7, q)
+            && q == (Plain { pc: out, ..moved(p, 0, p.x, p.l, 11) }),
+        p.h[p.l[i as int] as int].len() != c ==> walks(fs, bytes, p, 6, q) && q == moved(p, 8, p.x, p.l, 11),
+{
+    let v = p.h[p.l[i as int] as int].len() as u64;
+    let a = moved(p, 2, Words::Put(p.l[i as int], Box::new(p.x)), p.l, 2);
+    assert(goes(fs, bytes, p, 2, a)) by { reveal_with_fuel(goes, 3); }
+    let b = read_length(fs, bytes, a, p.l[i as int], p.x);
+    goes_walks(fs, bytes, p, 2, a);
+    walks_on(fs, bytes, p, 2, a, 1, b);
+    let q = if v == c { Plain { pc: out, ..moved(p, 0, p.x, p.l, 11) } } else { moved(p, 8, p.x, p.l, 11) };
+    if v == c {
+        assert(goes(fs, bytes, b, 4, q)) by { reveal_with_fuel(goes, 5); }
+        walks_goes(fs, bytes, p, 3, b, 4, q);
+    } else {
+        assert(goes(fs, bytes, b, 3, q)) by { reveal_with_fuel(goes, 4); }
+        walks_goes(fs, bytes, p, 3, b, 3, q);
+    }
+    q
+}
 }
