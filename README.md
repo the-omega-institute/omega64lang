@@ -26,7 +26,7 @@ Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
 Before rustc builds each generation, the auditor compares the emitted
-stack, fuel, allocation and handle methods and dispatch through ID 22 with
+stack, fuel, allocation and handle methods and dispatch through ID 23 with
 an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
 Verus checks operation IDs 0 through 11, including operand order, fuel,
 short stacks and division by zero. With two operands, the result matches
@@ -51,6 +51,11 @@ If fuel runs out on either tick, the stack is unchanged.
 Any finite sequence of
 successful instructions 12 through 22 uses a single initial state, including
 an empty prefix. The result also supplies the input to a final failed step.
+ID 23 always stops. With an operand in the frame, the model matches
+the word and its origin, the two ticks or earlier exhaustion, invalid
+handles, the prefix before a nonbyte and the bytes delivered on success.
+The audit checks the generated UTF-8 test, diagnostic and exit text.
+Decoding, stderr and process termination rely on the host.
 Establishing the first input and loading a table remain separate obligations.
 The host locates each range in the
 generated format, projects fault returns into diagnostics and process exit,

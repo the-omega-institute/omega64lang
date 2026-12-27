@@ -1,8 +1,9 @@
-//! Generated operations 0 through 22 on the same stack, heap and buffer views.
+//! Generated operations 0 through 23 on the same stack, heap and buffer views.
 //! Accesses and edits assume mode 3, no pending table load and enough frame operands.
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
-use super::H;
+use super::{H,packed,correspondence};
+use crate::procedure::{fail_step,byte_cells,byte_values,replay_bytes};
 use super::super::physical_binary;
 use crate::audit_rules::word_result;
 use crate::control::{Fault,ReplayWord,values};
@@ -58,6 +59,17 @@ spec fn ready(&self)->bool {
     &&& forall|j:int| 0<=j<self.heap@.len() ==> #[trigger] self.heap@[j]@.len()<=usize::MAX
 }
 spec fn good(&self,x:u64)->bool {0<x<self.heap@.len()}
+spec fn halted(&self,e:&H)->bool {
+    let x=self.stack@.last();
+    &&& e.memory==self.memory && e.budget==self.budget && e.table==self.table
+    &&& e.mode==self.mode && e.bytes==self.bytes && e.heap==self.heap
+    &&& e.fuel+(if self.fuel<2 {self.fuel as int} else {2int})==self.fuel
+    &&& e.stack@==if self.fuel<2 {self.stack@}else{self.stack@.drop_last()}
+    &&& if self.fuel<2 {e.fault==1 && e.pending==self.pending}
+        else if !self.good(x) {e.fault==8 && e.pending==self.pending}
+        else {(e.fault==5 || e.fault==23) &&
+             packed(self.heap@[x as int]@,e.pending@,if e.fault==23 {0u8}else{5u8})}
+}
 spec fn dropped(&self,end:&H)->bool {
     &&& self.env(end) && end.heap==self.heap && end.heap@==self.heap@
     &&& end.fuel+(if self.fuel<2 {self.fuel as int} else {2int})==self.fuel
@@ -356,7 +368,143 @@ use crate::control::ReplayProgress;
 use crate::procedure_render::{self as render,Output,Positions,interval,visit,statement};
 use crate::business_render::decimal;
 verus! {
-spec fn operands(i:usize)->int {if i<=15 {arity(i as u64)} else if i==19 {3} else if i==22 {1} else {2}}
+type Result23=DataFault<ReplayWord>;
+spec fn fail_input(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize)->bool {
+    &&& same(h,m,s,f) && h.mode==3 && h.table==0 && h.fault==0
+    &&& b<s.len()<=16384
+}
+proof fn prepared(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize)
+    requires fail_input(h,m,s,f,b),
+    ensures h.ready(),0<h.stack@.len(),h.stack@.last()==s.last().value,
+{
+    valid(h,m,s,f);
+}
+spec fn classified(h:&H,e:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,t:Seq<ReplayWord>,left:usize,r:Result23)->bool {
+    let w=s.last();
+    let j=w.value as int;
+    let p=e.pending@;
+    &&& h.halted(e) && same(e,m,t,left) && e.fault!=0
+    &&& left+(if f<2 {f as int}else{2int})==f
+    &&& if f<2 {r==DataFault::Take(Fault::Fuel) && e.fault==1 && t==s && p==h.pending@}
+        else {
+            &&& r==DataFault::Host(w) && t==s.drop_last()
+            &&& if j==0 || j>=m.words().len(){e.fault==8 && p==h.pending@}
+                else {
+                    let c=m.words()[j]@;
+                    &&& (e.fault==23 <==> byte_cells(c))
+                    &&& p==byte_values(c.take(p.len() as int))
+                    &&& forall |i:int| 0<=i<p.len() ==> #[trigger] c[i]<=255
+                    &&& if e.fault==23 {p==byte_values(c)}
+                        else {e.fault==5 && p.len()<c.len() && c[p.len() as int]>255}
+                }
+        }
+}
+#[verifier::spinoff_prover]
+proof fn join_fail(h:&H,e:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize,t:Seq<ReplayWord>,left:usize,r:Result23)
+    requires fail_input(h,m,s,f,b),h.halted(e),procedure::fail_transition(b,s,f,t,left,r),
+    ensures classified(h,e,m,s,f,t,left,r),
+{
+    prepared(h,m,s,f,b);
+    let j=s.last().value as int;
+    if f<2 {
+        assert(ext_equal(s.take(s.len() as int),s));
+        assert(r==DataFault::Take(Fault::Fuel));
+    } else {
+        assert(ext_equal(s.take(s.len()-1),s.drop_last()));
+        assert(ext_equal(values(s.drop_last()),values(s).drop_last()));
+        assert(r==DataFault::Host(s.last()));
+        if 0<j<m.words().len() {
+            assert(h.heap@[j]@==m.words()[j]@);
+            correspondence(m.words()[j]@,e.pending@,if e.fault==23 {0u8}else{5u8});
+        }
+    }
+}
+#[verifier::spinoff_prover]
+fn fail_both(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize)
+    ->(out:(Result23,Option<Vec<u8>>))
+    requires fail_input(old(h),m,old(s)@,*old(f),b),usize::BITS==64,
+    ensures classified(old(h),final(h),m,old(s)@,*old(f),final(s)@,*final(f),out.0),
+        out.1.is_some() <==> final(h).fault==23,
+        out.1.is_some() ==> out.1.unwrap()@==final(h).pending@,
+{
+    proof {prepared(h,m,s@,*f,b);}
+    let _=h.op(23);
+    let r=fail_step(s,b,f);
+    proof {join_fail(old(h),h,m,old(s)@,*old(f),b,s@,*f,r);}
+    let msg=match &r {
+        DataFault::Host(w)=>{
+            let i=w.value as usize;
+            let heap=m.buffers();
+            if crate::audit_rules::valid_handle(i,heap.len()) {
+                replay_bytes(&heap[i])
+            } else {None}
+        }
+        _=>None,
+    };
+    (r,msg)
+}
+type Observed23=(Result23,Option<Vec<u8>>);
+
+#[verifier::spinoff_prover]
+fn empty_is_some(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize)->(r:Observed23)
+    requires fail_input(old(h),m,old(s)@,*old(f),b), usize::BITS==64,*old(f)>=2,
+        old(s)@.last().value==1,1<m.words().len(),m.words()[1]@.len()==0,
+    ensures r.0==DataFault::Host(old(s)@.last()),r.1.is_some(),r.1.unwrap()@.len()==0,
+        final(h).fault==23,final(h).pending@.len()==0,final(s)@==old(s)@.drop_last(),
+        final(h).heap==old(h).heap,*final(f)+2==*old(f),final(h).fuel==*final(f),
+{
+    proof { assert(byte_cells(m.words()[1]@)); }
+    fail_both(h,m,s,f,b)
+}
+
+#[verifier::spinoff_prover]
+fn invalid_text_still_bytes(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize)->(r:Observed23)
+    requires fail_input(old(h),m,old(s)@,*old(f),b), usize::BITS==64,*old(f)==2,
+        old(s)@.last().value==1,1<m.words().len(),m.words()[1]@==seq![255u64],
+    ensures r.0==DataFault::Host(old(s)@.last()),r.1.is_some(),r.1.unwrap()@==seq![255u8],
+        final(h).fault==23,final(h).pending@==seq![255u8],*final(f)==0,
+{
+    proof {
+        assert forall|i:int| 0<=i<m.words()[1]@.len() implies #[trigger] m.words()[1]@[i]<=255 by {assert(i==0);}
+        assert(byte_cells(m.words()[1]@));
+        assert(ext_equal(byte_values(m.words()[1]@),seq![255u8]));
+    }
+    fail_both(h,m,s,f,b)
+}
+
+#[verifier::spinoff_prover]
+fn first_nonbyte(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize)->(r:Observed23)
+    requires fail_input(old(h),m,old(s)@,*old(f),b),usize::BITS==64,*old(f)>=2,
+        old(s)@.last().value==1,1<m.words().len(),
+        m.words()[1]@==seq![65u64,255u64,256u64,66u64,901u64],
+    ensures r.0==DataFault::Host(old(s)@.last()),r.1.is_none(),final(h).fault==5,
+        final(h).pending@==seq![65u8,255u8],final(h).heap==old(h).heap,
+        *final(f)+2==*old(f),final(s)@==old(s)@.drop_last(),final(h).fuel==*final(f),
+{
+    let r=fail_both(h,m,s,f,b);
+    proof {
+        let c=m.words()[1]@;
+        let p=h.pending@;
+        assert(c[2]==256);
+        assert(!byte_cells(c));
+        assert(h.fault==5);
+        assert(p.len()<=2) by {if 2<p.len() { assert(c[2]<=255); }}
+        assert(c[p.len() as int]>255);
+        assert(p.len()==2) by { if p.len()==0 {assert(c[0]==65);} else if p.len()==1 {assert(c[1]==255);} }
+        assert(ext_equal(p,seq![65u8,255u8]));
+    }
+    r
+}
+
+#[verifier::spinoff_prover]
+fn equal_values_distinct_sources(h:&mut H,m:&ReplayHeap,s:&mut Vec<ReplayWord>,f:&mut usize,b:usize)->(r:Observed23)
+    requires fail_input(old(h),m,old(s)@,*old(f),b),usize::BITS==64,*old(f)>=2,
+        old(s)@.len()==b+1, b>0,old(s)@[b-1].value==old(s)@[b as int].value,
+        old(s)@[b-1].origin!=old(s)@[b as int].origin,
+    ensures r.0==DataFault::Host(old(s)@[b as int]),r.0!=DataFault::Host(old(s)@[b-1]),
+        final(s)@==old(s)@.take(b as int),final(s)@.last()==old(s)@[b-1],*final(f)+2==*old(f),
+{ fail_both(h,m,s,f,b) }
+spec fn operands(i:usize)->int {if i<=15 {arity(i as u64)} else if i==19 {3} else if i==22 || i==23 {1} else {2}}
 spec fn input(h:&H,q:RowPoint)->bool {
     &&& h.mode==3 && h.table==0 && h.fault==0
     &&& same(h,&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)
@@ -365,7 +513,7 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
     let a=q.active;
     let pc=a.vm.frame.pc as int;
     &&& a.id<fs.len() && pc<fs[a.id as int].code@.len()
-    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=22
+    &&& a.kind(fs)==Kind::Op(i) && 12<=i<=23
     &&& a.vm.frame.base+operands(i)<=a.vm.stack.len()<=16384
     &&& exists |p:Positions| #[trigger] p.located(fs,bytes,a.id,files)
         && p.at[pc].live && p.emit[pc]
@@ -377,7 +525,7 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
 proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H)
     requires 0<=at<path.v.len(),visit(fs,bytes,files,path,at),
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
-        input(h,path.v[at]),12<=i<=22,path.v[at].active.kind(fs)==Kind::Op(i),
+        input(h,path.v[at]),12<=i<=23,path.v[at].active.kind(fs)==Kind::Op(i),
         path.v[at].active.vm.frame.base+operands(i)<=path.v[at].active.vm.stack.len(),
     ensures site(fs,bytes,files,path.v[at],i),h.bounded(),operands(i)<=h.stack@.len(),
         path.v[at].heaps.len()>0,
@@ -552,6 +700,11 @@ spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:
     &&& stop.files==q.files && stop.segment==path.seg.last()
     &&& end.fault!=0 && stop.fuel==end.fuel
     &&& match op {
+        Operation::Fail(ans)=>i==23 && stop.heap==q.heaps.last()
+            && classified(h,end,&stop.heap,a.stack,a.fuel,stop.stack,stop.fuel,ans)
+            && (forall |r:RowPoint| !(#[trigger] q.vm_step(fs,bytes,r)))
+            && 3+crate::front_guard::vm_spent(fs,path.v,(path.v.len()-1) as nat)
+               +(if a.fuel<2 {a.fuel as int}else{2int})+stop.fuel==path.budget,
         Operation::Intrinsic(ans)=>i==22 && ans==Err(DataFault::Take(Fault::Fuel))
             && stop.heap==q.heaps.last() && drop_aligned(h,end,a.stack,stop.stack,stop.fuel,ans),
         Operation::Buffer(ans)=>i<=21 && ans.is_err() &&
@@ -563,7 +716,7 @@ spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:
 fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
-    requires 12<=i<=22,path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
+    requires 12<=i<=23,path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
         render::indexed(fs,bytes,files),
         path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
@@ -578,13 +731,19 @@ fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
         assert(procedure::valid_function(fs,PRIMITIVES@,q.active.id as int));
         assert(procedure::valid_row(fs,PRIMITIVES@,q.active.id as int,a.frame.pc as int));
         if i==22 {crate::audit_rules::drop_row();}
+        else if i==23 {crate::audit_rules::fail_row();}
         else {crate::audit_rules::buffer_rows(); procedure::buffer_arity(Kind::Op(i));}
         assert(a.frame.base+operands(i)<=a.stack.len());
         from_point(fs,bytes,files,path,at,i,h);
     }
     let _=h.op(i as u64);
     proof {
-        if let Operation::Intrinsic(ans)=op {
+        if let Operation::Fail(ans)=op {
+            assert(i==23);
+            crate::front_guard::record_prefix(fs,bytes,path.v,path.seg);
+            crate::front_guard::vm_failed(fs,bytes,path.v,stop.stack,stop.fuel,ans);
+            join_fail(old(h),h,&q.heaps.last(),a.stack,a.fuel,a.frame.base,stop.stack,stop.fuel,ans);
+        } else if let Operation::Intrinsic(ans)=op {
             assert(i==22 && ans.is_err());
             procedure::replay_mode();
             join_drop(old(h),h,a.stack,stop.stack,a.frame.base,q.active.slots,q.active.slots,a.fuel,stop.fuel,ans);
@@ -627,7 +786,7 @@ fn two(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghos
 fn then_stop(h:&mut H,i:usize,j:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
-    requires 12<=i<=22,12<=j<=22,path.v.len()>=2,
+    requires 12<=i<=22,12<=j<=23,path.v.len()>=2,
         path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),render::indexed(fs,bytes,files),
         path.v[path.v.len()-2].active.kind(fs)==Kind::Op(i),path.v.last().active.kind(fs)==Kind::Op(j),
         input(old(h),path.v[path.v.len()-2]),
@@ -713,7 +872,7 @@ fn run_to_stop(h:&mut H,ids:&[usize],last:usize,Ghost(fs):Ghost<Seq<Function>>,G
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
     requires positions(fs,path,at,ids@),input(old(h),path.v[at]),
-        at+ids@.len()==path.v.len()-1,12<=last<=22,path.v.last().active.kind(fs)==Kind::Op(last),
+        at+ids@.len()==path.v.len()-1,12<=last<=23,path.v.last().active.kind(fs)==Kind::Op(last),
         path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),render::indexed(fs,bytes,files),
     ensures same(final(h),&stop.heap,stop.stack,stop.fuel),final(h).fault!=0,
         stop.files==path.v[at].files,stop.segment==path.seg[at],
@@ -1794,7 +1953,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=22,r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=23,r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
@@ -2047,6 +2206,17 @@ if self.fault!=0 {return 0;}
 let a=s0;let _=a;
 let s0=0u64;
 return s0;
+}
+let s0=r0;
+let s1=23u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.handle();
+if self.fault!=0 {return 0;}
+let s0=self.pack(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+{self.fault=23;return 0;}
 }
 {proof!{assert(false);}0u64}
 }

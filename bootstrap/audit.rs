@@ -180,12 +180,12 @@ fn project_methods(
     Ok(out)
 }
 
-// verus-boundary bd87ef625ae2c8e4fecd232baf3cabcc2056d8a194ad2e38b15d1d5bef20c74a 主机逐字核对运行时分派到丢弃栈顶返回处，保持表调用和每个分支的首错原文。
+// verus-boundary d411b8a5b384c444e6765f2c0f089f29af341b19b6b421908bd25fb037cffc6c 主机逐字核对分派到 fail 的文本诊断与退出，保持表调用和每个分支的首错原文。
 fn runtime_methods() -> Result<[String; 10], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
     let (_, body) = numeric.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
-    // End exactly at the unconditional return of the drop arm (ID 22).
+    // End at the closing brace of fail (ID 23).
     let body = body.strip_suffix("{proof!{assert(false);}0u64}\n}\n}\n").ok_or(invalid)?;
     // With table == 0 the load is unreachable. Keep the exact call in the
     // generated text and require the proof of unreachability at that call.
@@ -194,7 +194,18 @@ fn runtime_methods() -> Result<[String; 10], String> {
         "#[cfg(not(verus_keep_ghost))] let s0=self.read_into(s0,s1,);\n",
     );
     let (before, after) = body.split_once(load).ok_or(invalid)?;
-    let dispatch = format!("{before}\nlet s0=self.read_into(s0,s1,);\n{after}");
+    // Verus checks the bytes up to the first fault. On complete packing,
+    // the generated program decodes them, writes the diagnostic and exits.
+    let (through_pack, end) = after.split_once("\n{self.fault=23;return 0;}\n").ok_or(invalid)?;
+    let diagnostic = concat!(
+        "let s0=u64::from(std::str::from_utf8(&self.pending).is_ok());\n",
+        "if s0!=0{\n",
+        "eprintln!(\"{}\",String::from_utf8_lossy(&self.pending));\n",
+        "}else{\n",
+        "eprintln!(\"{}\",String::from_utf8_lossy(&[105,110,118,97,108,105,100,32,116,101,120,116,]));\n",
+        "}\nstd::process::exit(1);\n",
+    );
+    let dispatch = format!("{before}\nlet s0=self.read_into(s0,s1,);\n{through_pack}\n{diagnostic}{end}");
     let mut stack = project_methods(&dispatch, &[
         ("{self.fault=1;return 0;}", "step limit"),
         ("{self.fault=2;return 0;}", "stack limit"),
@@ -205,7 +216,7 @@ fn runtime_methods() -> Result<[String; 10], String> {
         ("{self.fault=9;return 0;}", "invalid offset"),
         ("{self.fault=11;return 0;}", "byte stream requires a byte destination"),
         ("{self.fault=12;return 0;}", "invalid range"),
-    ], (7, 10, 30), &[])?;
+    ], (7, 10, 32), &[])?;
     let mut binary = stack.split_off(stack.find("\nfn binary(").ok_or(invalid)? + 1);
     let mut fresh = binary.split_off(binary.find("\nfn fresh(").ok_or(invalid)? + 1);
     let mut handle = fresh.split_off(fresh.find("\nfn handle(").ok_or(invalid)? + 1);
