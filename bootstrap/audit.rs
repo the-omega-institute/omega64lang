@@ -180,7 +180,7 @@ fn project_methods(
     Ok(out)
 }
 
-// verus-boundary 7c6de0d4ff9bdb7b97fd3bb55de1c31d4a331eacb6a17ef9335d12fac95163dd 主机按顺序逐行映射文件名转换、文件数、重名判定和入队，核对保存方法的可见性位置。
+// verus-boundary 32de2e8b5e70141ff77f359717a578acb02d2e2635b06aa0e05da81f2565449a 主机按顺序逐行映射文件名转换、文件数、重名判定和入队，核对保存方法的可见性位置。
 fn project_save(body: &str) -> Result<String, String> {
     let invalid = "invalid save method projection";
     // Only the model needs visibility from the parent module.
@@ -201,6 +201,13 @@ fn project_save(body: &str) -> Result<String, String> {
         ("let s0=self.has_key();", "let s0=u64::from(self.files.contains_key(&self.name));\n"),
         ("self.enqueue();", "self.files.insert(self.name.clone(),std::mem::take(&mut self.pending));\n"),
     ];
+    project_host_calls(&methods, &calls)
+}
+
+// Each modeled operation must occupy one whole line and occur once, in order.
+// verus-boundary edff9aa41422116b52ded617716c9cb102396eb2be0bf059fc1d3b9809c5fd2f 宿主按已知次序将完整的输入或保存语句转换为标准库调用，核对各出现一次。
+fn project_host_calls(methods: &str, calls: &[(&str, &str)]) -> Result<String, String> {
+    let invalid = "invalid runtime host call projection";
     let mut out = String::with_capacity(methods.len());
     let mut next = 0;
     for line in methods.lines() {
@@ -217,8 +224,48 @@ fn project_save(body: &str) -> Result<String, String> {
     Ok(out)
 }
 
-// verus-boundary 0220997152e257f081d05cec95a1d53ca62c716302cf5d93a0c7d571b16c14a9 主机按已证循环的同一目标和字节序恢复标准库文本复制，投影分派、表调用和首错原文。
-fn runtime_methods() -> Result<[String; 12], String> {
+// File access and UTF-8 decoding are host operations. The model consumes
+// their status and bytes and records the request for cleanup on failure.
+// verus-boundary 1fe5a0f64cb806c13de4262d1364eadaf1eeea2d8f54bab414e25f362b206392 宿主按输入模型投影限长读取、解码结果、清理请求、报错退出与字节扩展，实际库和文件系统效果为外部前提。
+fn project_input(src: &str) -> Result<(String, String), String> {
+    let invalid = "invalid input method projection";
+    let (_, block) = src.split_once("\n// Begin input methods\n").ok_or(invalid)?;
+    let (body, after) = block.split_once("// End input methods\n").ok_or(invalid)?;
+    if !body.ends_with("\ns0}\n") || after.contains("// Begin input methods") {
+        return Err(invalid.into());
+    }
+    for call in ["let s0=self.io_check(s0,failed,cleanup,);", "let s0=self.charge(s0,);"] {
+        if !body.contains(&format!("\n{call}\nif self.fault!=0 {{return 0;}}\n")) {
+            return Err(invalid.into());
+        }
+    }
+    let methods = project_host_calls(body, &[
+        ("fn io_check(&mut self,mut r0:u64,failed:bool,cleanup:&mut bool,)->u64{",
+         "fn io_check(&mut self,mut r0:u64,)->u64{\n"),
+        ("let s0=if failed {1u64}else{0u64};", "let s0=u64::from(self.io.is_err());\n"),
+        ("*cleanup=true;", "drop(std::fs::remove_dir_all(&self.stage).or_else(|_|std::fs::remove_dir(&self.stage)));\n"),
+        ("{self.fault=15;return 0;}", "eprintln!(\"{}\",self.io.as_ref().unwrap_err());\nstd::process::exit(1);\n"),
+        ("fn read_into(&mut self,mut r0:u64,mut r1:u64,failed:bool,bytes:&[u8],cleanup:&mut bool,)->u64{",
+         "fn read_into(&mut self,mut r0:u64,mut r1:u64,)->u64{\n"),
+        ("let mut input:&[u8]=&[];", "self.input.clear();\n"),
+        ("let a=s0;let b=s1;input=bytes;",
+         "let a=s0;let b=s1;self.io=std::fs::File::open(&self.args[a as usize]).and_then(|f|f.take(b).read_to_string(&mut self.input)).map(drop);\n"),
+        ("let s0=self.io_check(s0,failed,cleanup,);", "let s0=self.io_check(s0,);\n"),
+        ("let s1=input.len() as u64;", "let s1=self.input.len() as u64;\n"),
+        ("let s0=input.len() as u64;", "let s0=self.input.len() as u64;\n"),
+        ("let s0=self.charge(s0,);", "let s0=self.charge(s0,);\n"),
+        ("let a=s0;crate::buffer_rules::append_bytes(&mut self.heap[a as usize],input);",
+         "let a=s0;self.heap[a as usize].extend(self.input.bytes().map(u64::from));\n"),
+    ])?;
+    let mut io = project_methods(&methods, &[
+        ("{self.fault=16;return 0;}", "input exceeds 512 KiB"),
+    ], (2, 1, 2), &[])?;
+    let read = io.split_off(io.find("\nfn read_into(").ok_or(invalid)? + 1);
+    Ok((io, read))
+}
+
+// verus-boundary 413abc8129cf192098ab3b42f6e847e093a6e7fb11f8f093a9cd50e9f0bd3c6d 主机按已证循环的同一目标和字节序恢复标准库文本复制，投影分派、表调用和首错原文。
+fn runtime_methods() -> Result<[String; 14], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
     let (_, body) = numeric.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
@@ -269,6 +316,7 @@ fn runtime_methods() -> Result<[String; 12], String> {
     let arm = handle.split_off(handle.find("\nfn op(").ok_or(invalid)? + 1);
 
     let buffers = include_str!("../crates/omega64lang-core/src/procedure_render/buffers.rs");
+    let (io, read) = project_input(buffers)?;
     let (_, body) = buffers.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
     let body = body.strip_suffix("}\n").ok_or(invalid)?;
     let mut cells = project_methods(body, &[
@@ -286,11 +334,11 @@ fn runtime_methods() -> Result<[String; 12], String> {
     let saving = include_str!("../crates/omega64lang-core/src/procedure_render/save.rs");
     let (_, body) = saving.rsplit_once("\nimpl H {\n").ok_or(invalid)?;
     let save = project_save(body.strip_suffix("}\n").ok_or(invalid)?)?;
-    Ok([stack, charge, fresh, text, handle, cells, append, formatting, packing, save, binary, arm])
+    Ok([stack, charge, fresh, text, io, read, handle, cells, append, formatting, packing, save, binary, arm])
 }
 
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 4c2dac2d4551e243b8df3221dc38318371ef5af08e416903cf6100a11fd060b1 主机比较数值前缀和运行时各段，文本核对到 io_check 声明，分派核对到 publish 声明。
+// verus-boundary 9c586c6ad82e7a105ad8e43ecc6a68ea082fc5a664285ab49e28ed6296ddc4b3 主机比较数值前缀和运行时各段，文本、输入错误与读入核对到 handle，分派核对到 publish 声明。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
@@ -298,13 +346,13 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     compare("program.rs numeric", &proved.as_bytes()[..end], &prefix[..end.min(prefix.len())])?;
 
     let invalid = |offset| format!("program.rs: byte {offset}: missing or ambiguous runtime method boundaries");
-    let labels: [&[u8]; 18] = [
+    let labels: [&[u8]; 19] = [
         b"impl H{\n", b"fn tick(", b"fn p(", b"fn take(", b"fn charge(",
-        b"fn fresh(", b"fn text(", b"fn io_check(", b"fn handle(", b"fn stream_slot(", b"fn append(", b"fn cut_data(",
+        b"fn fresh(", b"fn text(", b"fn io_check(", b"fn read_into(", b"fn handle(", b"fn stream_slot(", b"fn append(", b"fn cut_data(",
         b"fn pack(", b"fn filename(", b"fn save_file(", b"fn binary(", b"fn op(", b"fn publish(",
     ];
     // With a missing publish, diagnose a truncated op at EOF before rejecting the boundary.
-    let mut positions = [(0, prefix.len()); 18];
+    let mut positions = [(0, prefix.len()); 19];
     let mut next = 0;
     let mut offset = 0;
     for (row, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -316,14 +364,15 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
         offset += line.len();
     }
     if next < labels.len() - 1 { return Err(invalid(offset)); }
-    let [stack, fee, allocation, literal, lookup, cells, copying, formatting, packing, save, binary, arm] = runtime_methods()?;
-    let [owner, tick, _, _, charge, fresh, text, io, handle, stream, append, cut, pack, filename, _, start, op, publish] = positions;
+    let [stack, fee, allocation, literal, status, input, lookup, cells, copying, formatting, packing, save, binary, arm] = runtime_methods()?;
+    let [owner, tick, _, _, charge, fresh, text, io, read, handle, stream, append, cut, pack, filename, _, start, op, publish] = positions;
     if tick.1 != owner.1 + labels[0].len() { return Err(invalid(tick.1)); }
     compare_at("program.rs H::tick/p/take", stack.as_bytes(), &prefix[tick.1..charge.1], tick.0, tick.1)?;
     compare_at("program.rs H::charge", fee.as_bytes(), &prefix[charge.1..fresh.1], charge.0, charge.1)?;
     compare_at("program.rs H::fresh", allocation.as_bytes(), &prefix[fresh.1..text.1], fresh.0, fresh.1)?;
     compare_at("program.rs H::text", literal.as_bytes(), &prefix[text.1..io.1], text.0, text.1)?;
-    if !prefix[io.1..].starts_with(b"fn io_check(&mut self,mut r0:u64,)->u64{\n") { return Err(invalid(io.1)); }
+    compare_at("program.rs H::io_check", status.as_bytes(), &prefix[io.1..read.1], io.0, io.1)?;
+    compare_at("program.rs H::read_into", input.as_bytes(), &prefix[read.1..handle.1], read.0, read.1)?;
     compare_at("program.rs H::handle", lookup.as_bytes(), &prefix[handle.1..stream.1], handle.0, handle.1)?;
     compare_at("program.rs H::buffers", cells.as_bytes(), &prefix[stream.1..append.1], stream.0, stream.1)?;
     compare_at("program.rs H::append/copy", copying.as_bytes(), &prefix[append.1..cut.1], append.0, append.1)?;

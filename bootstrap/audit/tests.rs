@@ -392,7 +392,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         include_str!("../self.o64"),
         include_str!("../compile.o64"),
     );
-    let [stack, charge, fresh, text, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
+    let [stack, charge, fresh, text, io, read, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
     let changed = method.replacen("a^b", "a|b", 1);
     let numbers = bootstrap_numbers();
     let save = "`program.nodes` nodes save";
@@ -402,7 +402,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
         (&changed, save, Some("program.rs H::binary: line ")),
     ] {
-        let prefix = format!("{numbers}impl H{{\n{stack}{charge}{fresh}{text}{IO_CHECK}0}}\n{handle}{cells}{append}{formatting}{packing}{saving}{body}{arm}{PUBLISH}0}}\n}}\n");
+        let prefix = format!("{numbers}impl H{{\n{stack}{charge}{fresh}{text}{io}{read}{handle}{cells}{append}{formatting}{packing}{saving}{body}{arm}{PUBLISH}0}}\n}}\n");
         let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
         let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
         let input = text.as_bytes();
@@ -2297,8 +2297,8 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
 #[test]
 fn runtime_method_checks_the_complete_numeric_segment_before_dispatch() {
     let numbers = bootstrap_numbers();
-    let [stack, charge, fresh, text, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
-    let suffix = format!("impl H{{\n{stack}{charge}{fresh}{text}{IO_CHECK}0}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}{PUBLISH}0}}\n}}\n");
+    let [stack, charge, fresh, text, io, read, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
+    let suffix = format!("impl H{{\n{stack}{charge}{fresh}{text}{io}{read}{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}{PUBLISH}0}}\n}}\n");
     let normal = format!("{numbers}{suffix}");
     super::check_runtime(normal.as_bytes()).unwrap();
     let changed = normal.replacen("fn m_valid(", "fn m_eval(", 1);
@@ -2318,9 +2318,9 @@ fn bootstrap_numbers() -> String {
 
 #[test]
 fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
-    let [stack, charge, fresh, text, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
+    let [stack, charge, fresh, text, io, read, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
     let numbers = bootstrap_numbers();
-    let methods = format!("header\nimpl H{{\n{stack}{charge}{fresh}{text}{IO_CHECK}0}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}{PUBLISH}0}}\n}}\n");
+    let methods = format!("header\nimpl H{{\n{stack}{charge}{fresh}{text}{io}{read}{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}{PUBLISH}0}}\n}}\n");
     let prefix = format!("{numbers}{methods}");
     super::check_runtime(prefix.as_bytes()).unwrap();
     for (from, to, subject) in [
@@ -2371,6 +2371,18 @@ fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
         ("let s0=r0;\nlet s0=self.p(s0,);", "let s0=r0;\nlet s0=self.p(0,);", "text"),
         ("s0}\nfn io_check", "1u64}\nfn io_check", "text"),
         ("s0}\nfn io_check", "s0}\nconst EXTRA:u64=0;\nfn io_check", "text"),
+        ("u64::from(self.io.is_err())", "0u64", "io_check"),
+        ("let s0=r0;\nif s0!=0{\ndrop(std::fs", "let s0=0u64;\nif s0!=0{\ndrop(std::fs", "io_check"),
+        ("self.io.as_ref().unwrap_err()", "0", "io_check"),
+        ("s0}\nfn read_into", "1u64}\nfn read_into", "io_check"),
+        ("self.input.clear();", "", "read_into"),
+        ("let s1=524289u64;", "let s1=524288u64;", "read_into"),
+        ("f.take(b)", "f.take(a)", "read_into"),
+        ("let s0=self.io_check(s0,);", "let s0=self.io_check(1,);", "read_into"),
+        ("let s0=524288u64;", "let s0=524287u64;", "read_into"),
+        ("self.input.len() as u64;\nlet s1=8u64;", "self.input.len() as u64;\nlet s1=7u64;", "read_into"),
+        ("self.heap[a as usize].extend(self.input", "self.heap[0].extend(self.input", "read_into"),
+        ("s0}\nfn handle", "1u64}\nfn handle", "read_into"),
         ("self.heap.push(Vec::new());\nlet s0=r0;", "self.heap.push(Vec::new());\nlet s0=0u64;", "fresh"),
         ("98,117,102,102,101,114", "66,117,102,102,101,114", "fresh"),
         ("let s0=self.fresh();\nlet s0=self.p(s0,);", "let s0=self.fresh();\nlet s0=self.p(0,);", "op"),
@@ -2420,22 +2432,22 @@ fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
         let err = super::check_runtime(changed.as_bytes()).unwrap_err();
         assert!(err.starts_with(&format!("program.rs H::{subject}: line {line}, byte {first}:")), "{err}");
     }
-    let short = format!("{numbers}impl H{{\n{stack}{charge}{fresh}{text}{IO_CHECK}0}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{}", arm.trim_end());
+    let short = format!("{numbers}impl H{{\n{stack}{charge}{fresh}{text}{io}{read}{handle}{cells}{append}{formatting}{packing}{saving}{method}{}", arm.trim_end());
     assert!(super::check_runtime(short.as_bytes()).unwrap_err().ends_with("got EOF"));
     super::check_runtime(prefix.as_bytes()).unwrap();
 }
 
 #[test]
 fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
-    let [stack, charge, fresh, text, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
+    let [stack, charge, fresh, text, io, read, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
     let owner = "impl H{\n";
-    let next = format!("{charge}{fresh}{text}{IO_CHECK}0}}\n{handle}");
+    let next = format!("{charge}{fresh}{text}{io}{read}{handle}");
     let append = format!("{append}{formatting}{packing}{saving}");
     let start = format!("{owner}{stack}{next}{cells}{append}");
     let no_handle = start.replacen("fn handle(", "fn wrong(", 1);
     let no_text = start.replacen("fn text(", "fn other(", 1);
     let no_io = start.replacen("fn io_check(", "fn missing(", 1);
-    let wrong_io = start.replacen(IO_CHECK, "fn io_check(\n", 1);
+    let no_read = start.replacen("fn read_into(", "fn missing(", 1);
     let no_pack = start.replacen("fn pack(", "fn missing(", 1);
     let no_name = start.replacen("fn filename(", "fn missing(", 1);
     let no_save = start.replacen("fn save_file(", "fn missing(", 1);
@@ -2454,7 +2466,7 @@ fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
         format!("{start}{next}{method}{arm}"), format!("{owner}{method}{arm}"),
         format!("{no_handle}{method}{arm}"), format!("{start}{handle}{method}{arm}"),
         format!("{no_text}{method}{arm}"), format!("{start}fn text(\n{method}{arm}"),
-        format!("{no_io}{method}{arm}"), format!("{wrong_io}{method}{arm}"),
+        format!("{no_io}{method}{arm}"), format!("{no_read}{method}{arm}"),
         format!("{start}{IO_CHECK}{method}{arm}"),
         format!("{no_pack}{method}{arm}"), format!("{start}{packing}{method}{arm}"),
         format!("{start}fn filename(\n{method}{arm}"),
@@ -2518,3 +2530,34 @@ mod leaf_scalars;
 mod leaf_loops;
 mod leaf_buffers;
 mod leaf_text;
+
+#[test]
+fn runtime_method_rejects_incomplete_input_before_handle() {
+    let [stack, charge, fresh, text, _, _, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
+    let numbers = bootstrap_numbers();
+    let incomplete = format!("{numbers}impl H{{\n{stack}{charge}{fresh}{text}{IO_CHECK}0}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}{PUBLISH}0}}\n}}\n");
+    assert!(super::check_runtime(incomplete.as_bytes()).is_err());
+}
+
+#[test]
+fn runtime_method_projects_input_only_with_the_same_host_calls_and_stops() {
+    let src = include_str!("../../crates/omega64lang-core/src/procedure_render/buffers.rs");
+    let (io, read) = super::project_input(src).unwrap();
+    assert!(io.contains("eprintln!(\"{}\",self.io.as_ref().unwrap_err());\nstd::process::exit(1);"));
+    assert!(read.contains("f.take(b).read_to_string(&mut self.input)"));
+    assert!(read.contains("self.heap[a as usize].extend(self.input.bytes().map(u64::from));"));
+    let start = src.find("\n// Begin input methods\n").unwrap();
+    let body = &src[start..];
+    for line in ["*cleanup=true;", "{self.fault=15;return 0;}", "let a=s0;let b=s1;input=bytes;",
+        "let s0=self.io_check(s0,failed,cleanup,);", "let s0=self.charge(s0,);",
+        "if self.fault!=0 {return 0;}", "let s0=input.len() as u64;"] {
+        for replacement in [String::new(), format!("{line}\n{line}"), format!("{line}return 0;")] {
+            let changed = body.replacen(line, &replacement, 1);
+            assert_ne!(body, changed);
+            assert!(super::project_input(&changed).is_err(), "{line} -> {replacement}");
+        }
+    }
+    let swapped = body.replace("let s0=input.len()", "TEMP").replace("let s1=input.len()", "let s0=input.len()")
+        .replace("TEMP", "let s1=input.len()");
+    assert!(super::project_input(&swapped).is_err());
+}

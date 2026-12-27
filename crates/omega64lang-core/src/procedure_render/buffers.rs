@@ -538,6 +538,128 @@ fn pack_check(h:&mut H,id:u64)->Option<Vec<u8>> {
         replay_bytes(&h.heap[id as usize])
     }
 }
+// The argument slot is supplied by the caller. The host returns the UTF-8 bytes
+// from the cleared input (bounded by take), or an I/O or decoding error.
+// A fresh cleanup flag records a request, independent of the filesystem result.
+mod input {
+use super::*;
+
+impl H {
+verus! {
+spec fn input_frame(&self, end: &H) -> bool {
+    self.same_aux(end) && end.mode == self.mode && end.bytes == self.bytes
+}
+spec fn read_result(&self, end: &H, dst: u64, failed: bool, data: Seq<u8>) -> bool {
+    let cost = 8 * data.len();
+    &&& self.input_frame(end)
+    &&& end.fault == if failed { 15u8 } else if data.len() > 524288 { 16u8 }
+        else if self.memory < cost { 6u8 } else { 0u8 }
+    &&& if end.fault != 0 {
+        end.memory == self.memory && end.heap == self.heap
+    } else {
+        &&& end.memory as int + cost == self.memory
+        &&& end.heap@.len() == self.heap@.len()
+        &&& forall |i: int| 0 <= i < self.heap@.len() && i != dst ==>
+            #[trigger] end.heap@[i] == self.heap@[i]
+        &&& end.heap@[dst as int]@ == self.heap@[dst as int]@
+            + Seq::new(data.len(), |i: int| data[i] as u64)
+    }
+}
+}
+// Begin input methods
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,!*old(cleanup), ensures out==0,old(self).input_frame(final(self)),final(self).memory==old(self).memory,final(self).heap==old(self).heap,final(self).fault==(if failed {15u8}else{0u8}),*final(cleanup)==(failed && r0!=0),))]
+fn io_check(&mut self,mut r0:u64,failed:bool,cleanup:&mut bool,)->u64{
+let s0=if failed {1u64}else{0u64};
+if s0!=0{
+let s0=r0;
+if s0!=0{
+*cleanup=true;
+}
+{self.fault=15;return 0;}
+}
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,!*old(cleanup),0<r1<old(self).heap@.len()<=usize::MAX,bytes@.len()<=524289, ensures out==0,!*final(cleanup),old(self).read_result(final(self),r1,failed,bytes@),))]
+fn read_into(&mut self,mut r0:u64,mut r1:u64,failed:bool,bytes:&[u8],cleanup:&mut bool,)->u64{
+let mut input:&[u8]=&[];
+let s0=r0;
+let s1=524289u64;
+let a=s0;let b=s1;input=bytes;
+proof! { assert(a==r0 && b==524289); }
+let s0=0u64;
+let s0=self.io_check(s0,failed,cleanup,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=524288u64;
+let s1=input.len() as u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=16;return 0;}
+}
+let s0=input.len() as u64;
+let s1=8u64;
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+let s0=self.charge(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r1;
+let a=s0;crate::buffer_rules::append_bytes(&mut self.heap[a as usize],input);
+let s0=0u64;
+s0}
+// End input methods
+}
+
+verus! {
+// Startup reads argument 2 into the fresh heap slot 1. This instance concerns
+// that one call and assumes the host outcome, including the byte bound.
+#[verifier::spinoff_prover]
+fn read_source(h: &mut H, failed: bool, bytes: &[u8]) -> (cleanup: bool)
+    requires
+        old(h).fault == 0, old(h).memory == 256000000,
+        old(h).heap@.len() == 2, old(h).heap@[1]@.len() == 0,
+        bytes@.len() <= 524289,
+    ensures
+        !cleanup, old(h).read_result(final(h), 1, failed, bytes@),
+        final(h).heap@.len() == 2, final(h).heap@[0] == old(h).heap@[0],
+        final(h).fault == (if failed { 15u8 } else if bytes@.len() > 524288 { 16u8 } else { 0u8 }),
+        if failed || bytes@.len() > 524288 {
+            final(h).memory == 256000000 && final(h).heap == old(h).heap
+        } else {
+            final(h).memory as int + 8 * bytes@.len() == 256000000 &&
+            final(h).heap@[1]@ == Seq::new(bytes@.len(), |i: int| bytes@[i] as u64)
+        },
+{
+    let mut requested = false;
+    h.read_into(2, 1, failed, bytes, &mut requested);
+    proof {
+        if !failed && bytes@.len() <= 524288 {
+            assert(ext_equal(h.heap@[1]@, Seq::new(bytes@.len(), |i: int| bytes@[i] as u64)));
+        }
+    }
+    requested
+}
+
+#[verifier::spinoff_prover]
+proof fn read_boundaries(h: &H, e: &H, d: u64, failed: bool, data: Seq<u8>)
+    requires 0 < d < h.heap@.len(), h.read_result(e, d, failed, data),
+    ensures
+        failed ==> e.fault == 15 && e.heap == h.heap && e.memory == h.memory,
+        !failed && data.len() == 524289 ==> e.fault == 16 && e.heap == h.heap && e.memory == h.memory,
+        !failed && data.len() == 524288 && h.memory == 4194304 ==>
+            e.fault == 0 && e.memory == 0 && e.heap@[d as int]@.len() == h.heap@[d as int]@.len() + 524288,
+        !failed && data.len() == 524288 && h.memory == 4194303 ==>
+            e.fault == 6 && e.heap == h.heap && e.memory == h.memory,
+        !failed && data.len() == 0 ==>
+            e.fault == 0 && e.memory == h.memory && e.heap@[d as int]@ == h.heap@[d as int]@,
+        e.fault == 0 ==> forall |i: int| 0 <= i < data.len() ==>
+            #[trigger] e.heap@[d as int]@[h.heap@[d as int]@.len()+i] == data[i] as u64,
+{
+    if !failed && data.len() == 0 {
+        assert(ext_equal(e.heap@[d as int]@, h.heap@[d as int]@));
+    }
+}
+}
+}
 impl H {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>  ensures *final(self) == *old(self),out == (if is_stream_spec(r0,r1) {1u64}else{0u64}),))]
 fn stream_slot(&mut self,mut r0:u64,mut r1:u64,)->u64{
