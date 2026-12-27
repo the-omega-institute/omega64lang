@@ -3,6 +3,7 @@
 //! theorems in leaf_scalars.rs start from.
 use super::*;
 use crate::procedure::Instruction;
+use super::leaf_tables::*;
 
 /// Function numbers in the decoded program.
 pub struct Leaves {
@@ -77,7 +78,8 @@ pub(super) proof fn leaf_facts(fs: Seq<Function>, w: Leaves)
 fn same_kind(a: Kind, b: Kind, callee: usize) -> bool {
     match (a, b) {
         (Kind::Call(a), Kind::Call(_)) => a == callee,
-        (Kind::Return, Kind::Return) | (Kind::Finish, Kind::Finish) => true,
+        (Kind::Return, Kind::Return) | (Kind::Finish, Kind::Finish) | (Kind::Loop, Kind::Loop) => true,
+        (Kind::Break(a), Kind::Break(b)) | (Kind::End(Some(a)), Kind::End(Some(b))) => a == b,
         (_, Kind::Call(_)) => false,
         _ => same_div_op(a, b),
     }
@@ -121,4 +123,41 @@ pub fn check_leaves(fs: &[Function], w: &Leaves) -> bool {
     w.neg < w.tail && check_neg_call(fs, w.neg) && check_framed(fs, w.tail, 4, 4)
         && fs[w.tail].code.len() == 64 && matches!(fs[w.tail].code[63].kind, Kind::Finish)
         && check_listed(&fs[w.tail].code, CLOCK_TAIL.as_slice(), w.neg)
+}
+
+/// Function numbers of the four functions that use buffers or a loop.
+pub struct Buffers { pub word: usize, pub bit: usize, pub pair: usize, pub digits: usize, pub part: usize }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(super) open spec fn sel_pair_code(fs: Seq<Function>, id: usize) -> bool {
+    let c = fs[id as int].code@;
+    framed(fs, id, 4, 4) && c.len() == 12 && c[11].kind == Kind::Finish && listed(c, SEL_PAIR@, 0)
+}
+
+pub(super) open spec fn no11_code(fs: Seq<Function>, id: usize) -> bool {
+    framed(fs, id, 3, 5) && listed(fs[id as int].code@, NO11_PART@, 0)
+}
+
+pub closed spec fn buffer_code(fs: Seq<Function>, w: Buffers) -> bool {
+    &&& append_code(fs, w.word) && sel_pair_code(fs, w.pair)
+    &&& sel_digits_code(fs, w.digits, w.bit) && no11_code(fs, w.part)
+}
+
+/// What the recogniser gives to the return theorems.
+pub(super) proof fn buffer_facts(fs: Seq<Function>, w: Buffers)
+    requires buffer_code(fs, w),
+    ensures append_code(fs, w.word), sel_pair_code(fs, w.pair), sel_digits_code(fs, w.digits, w.bit),
+        no11_code(fs, w.part),
+{}
+}
+
+/// Compare the four functions of a decoded program with the proved ones.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> buffer_code(fs@, *w)))]
+pub fn check_buffers(fs: &[Function], w: &Buffers) -> bool {
+    check_append_word(fs, w.word) && check_sel_digits(fs, w.digits, w.bit)
+        && check_framed(fs, w.pair, 4, 4) && fs[w.pair].code.len() == 12
+        && matches!(fs[w.pair].code[11].kind, Kind::Finish)
+        && check_listed(&fs[w.pair].code, SEL_PAIR.as_slice(), 0)
+        && check_framed(fs, w.part, 3, 5) && check_listed(&fs[w.part].code, NO11_PART.as_slice(), 0)
 }
