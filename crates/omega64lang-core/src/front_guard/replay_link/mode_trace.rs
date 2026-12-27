@@ -239,7 +239,7 @@ pub(super) open spec fn stream_stop(fs: Seq<Function>, p: Plain, out: ModeAnswer
         && (out.fault == Some(ModeFault::Byte) || out.fault == Some(ModeFault::Source))
 }
 
-proof fn same_heap(fs: Seq<Function>, total: int, a: ModeMachine, h: ReplayHeap, k: ReplayHeap, p: Plain)
+pub(super) proof fn same_heap(fs: Seq<Function>, total: int, a: ModeMachine, h: ReplayHeap, k: ReplayHeap, p: Plain)
     requires poised(fs, total, a.on(h), p), k.valid(), k.words().len() == h.words().len(),
         forall |i: int| 0 <= i < h.words().len() ==> (#[trigger] k.words()[i])@ == h.words()[i]@,
     ensures poised(fs, total, a.on(k), p.counted(k.used() as int)),
@@ -250,7 +250,7 @@ proof fn same_heap(fs: Seq<Function>, total: int, a: ModeMachine, h: ReplayHeap,
     }
 }
 
-proof fn poised_live(fs: Seq<Function>, total: int, a: ModeMachine, p: Plain)
+pub(super) proof fn poised_live(fs: Seq<Function>, total: int, a: ModeMachine, p: Plain)
     requires mode_poised(fs, total, a, p),
     ensures p.live() == a.heap.active(), a.heap.size() == p.h.len(), rebased(&a.heap).valid(),
         rebased(&a.heap).words() == a.heap.words(), rebased(&a.heap).used() == a.heap.active(),
@@ -826,5 +826,24 @@ pub(super) proof fn mode_launched(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8>,
     }
     mode_enter(fs, 500_000_000, m, q, h);
     q
+}
+}
+
+verus! {
+/// One replay round that leaves the buffers alone, with the mode that the
+/// host gives to instruction 27. The mode reads of the launch need it.
+pub(super) proof fn round_moves(fs: Seq<Function>, bytes: Seq<u8>, mode: u64, total: int, m: Machine,
+    n: Machine, p: Plain, q: Plain, out: Answer)
+    requires poised(fs, total, m, p), q.paid <= total, q.h == p.h, q.used == p.used,
+        if fs[p.id as int].code@[p.pc as int].kind == Kind::Op(27) {
+            &&& mode_read(fs, bytes, mode, m, n, out) && p.x == Words::Empty && p.depth == 1
+            &&& q == Plain { pc: (p.pc + 1) as usize, x: Words::Put(mode, Box::new(p.x)), paid: p.paid + 2, ..p }
+        } else { host(fs, bytes, m, n, out) && p.turn(fs, bytes) == Turn::Go(q) },
+    ensures out == Answer::Moved, poised(fs, total, n, q),
+{
+    if kind_at(fs, p) == Kind::Op(27) { read_value(fs, bytes, mode, total, m, n, p, out); } else {
+        sized(fs, total, m, p);
+        mirrored(fs, bytes, total, m, n, p, q, out);
+    }
 }
 }
