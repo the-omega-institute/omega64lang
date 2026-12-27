@@ -1346,5 +1346,3 @@ pub(super) proof fn business_branch(fs: Seq<Function>, bytes: Seq<u8>, s: Seq<u8
 }
 #[cfg(verus_keep_ghost)]
 include!("replay_link/mode_trace.rs");
-
-mod leaf_scalars;

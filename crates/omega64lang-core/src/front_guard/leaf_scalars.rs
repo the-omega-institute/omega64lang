@@ -4,8 +4,10 @@
 //! for a finished run. Blocks of instructions that these functions share
 //! have one lemma each, so a longer function costs one line per block.
 use super::*;
-use super::super::helper_progress::{bit, calls, gave, leaves};
-use super::super::leaf_code::{factor_code, kind_code, ones_code, swap_code, tail_shape};
+use alloc::boxed::Box;
+use super::plain::*;
+use super::helper_progress::{bit, calls, gave, leaves};
+use super::leaf_code::{factor_code, kind_code, ones_code, swap_code, tail_shape};
 
 verus! {
 /// n instructions lead from p to q, and none of them is a buffer
@@ -15,7 +17,7 @@ pub(super) open spec fn goes(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: nat
     decreases n,
 {
     if n == 0 { q == p } else {
-        &&& !crate::procedure::buffer_kind(kind_at(fs, p))
+        &&& !crate::procedure::buffer_kind(fs[p.id as int].code@[p.pc as int].kind)
         &&& match p.turn(fs, bytes) {
             Turn::Go(r) => goes(fs, bytes, r, (n - 1) as nat, q),
             _ => false,
@@ -50,19 +52,28 @@ pub(super) open spec fn yields(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: W
     let q = gave(p, v, x, p.paid + ticks);
     &&& p.run(fs, bytes, n) == Turn::Go(q) && p.leads(fs, bytes, Turn::Go(q))
     &&& q.h == p.h && q.used == p.used && untouched(fs, bytes, p, n)
-    &&& p.safe(fs, bytes, n) && (p.live() <= quota() ==> p.fits(fs, bytes, n))
+    &&& p.safe(fs, bytes, n) && (p.fits(fs, bytes, 0) ==> p.fits(fs, bytes, n))
+}
+
+/// Only buffer instructions change contents or the total.
+proof fn quiet(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, q: Plain)
+    requires p.turn(fs, bytes) == Turn::Go(q),
+        !crate::procedure::buffer_kind(fs[p.id as int].code@[p.pc as int].kind),
+    ensures q.h == p.h, q.used == p.used, p.safe(fs, bytes, 1),
+{
+    reveal_with_fuel(Plain::safe, 2);
 }
 
 proof fn goes_quiet(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: nat, q: Plain)
     requires goes(fs, bytes, p, n, q),
     ensures p.run(fs, bytes, n) == Turn::Go(q), q.h == p.h, q.used == p.used, p.safe(fs, bytes, n),
-        p.live() <= quota() ==> p.fits(fs, bytes, n),
+        p.fits(fs, bytes, 0) ==> p.fits(fs, bytes, n),
     decreases n,
 {
     reveal_with_fuel(goes, 2);
     if n > 0 {
         let r = p.turn(fs, bytes)->Go_0;
-        turn_live(fs, bytes, p, r);
+        quiet(fs, bytes, p, r);
         goes_quiet(fs, bytes, r, (n - 1) as nat, q);
     }
 }
@@ -283,6 +294,15 @@ proof fn placed(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize,
     leaves(p, p.l[i as int] | left(p.l[j as int], p.l[k as int]), p.paid + 11)
 }
 
+/// The one word on the stack is the result.
+proof fn result(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, v: u64) -> (q: Plain)
+    requires p.pc < 1000, p.x == one(v), p.rest is Above, at(fs, p, 0) == Kind::Finish,
+    ensures goes(fs, bytes, p, 1, q), q == leaves(p, v, p.paid),
+{
+    reveal_with_fuel(goes, 2);
+    leaves(p, v, p.paid)
+}
+
 /// The local at the end of the body is the result.
 proof fn last(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), p.rest is Above,
@@ -308,7 +328,7 @@ proof fn enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, id: usize,
 }
 
 proof fn neg_goes(fs: Seq<Function>, bytes: Seq<u8>, id: usize, p: Plain, x: Words, v: u64)
-    requires super::super::neg_code(fs, id), calls(fs, p, id), p.x == Words::Put(v, Box::new(x)),
+    requires super::neg_code(fs, id), calls(fs, p, id), p.x == Words::Put(v, Box::new(x)),
     ensures goes(fs, bytes, p, 5, gave(p, bit(v == 0), x, p.paid + 7)),
 {
     reveal_with_fuel(top, 2);
@@ -327,7 +347,7 @@ proof fn both_bits(a: bool, b: bool)
 
 proof fn between_goes(fs: Seq<Function>, bytes: Seq<u8>, id: usize, neg: usize, p: Plain, x: Words,
     v: u64, a: u64, b: u64)
-    requires super::super::between_code(fs, id, neg), calls(fs, p, id),
+    requires super::between_code(fs, id, neg), calls(fs, p, id),
         p.x == Words::Put(b, Box::new(Words::Put(a, Box::new(Words::Put(v, Box::new(x)))))),
     ensures goes(fs, bytes, p, 19, gave(p, bit(a <= v <= b), x, p.paid + 33)),
 {
@@ -369,7 +389,9 @@ pub(super) proof fn bit_call(fs: Seq<Function>, bytes: Seq<u8>, id: usize, p: Pl
     }
     let a = enter(fs, bytes, p, x, id, l, l);
     let q = gave(p, bit_value(word, pos), x, p.paid + 13);
-    assert(goes(fs, bytes, a, 6, q)) by { reveal_with_fuel(goes, 7); }
+    let b = binary_of(fs, bytes, a, 0, 1, 6);
+    assert(goes(fs, bytes, b, 3, q)) by { reveal_with_fuel(goes, 4); }
+    goes_on(fs, bytes, a, 3, b, 3, q);
     goes_on(fs, bytes, p, 1, a, 6, q);
     goes_back(fs, bytes, p, x, bit_value(word, pos), 7, 13);
 }
@@ -393,17 +415,32 @@ pub(super) proof fn swap_call(fs: Seq<Function>, bytes: Seq<u8>, id: usize, p: P
         assert(top(p.x, 3)->Some_0.0 =~= l);
     }
     let a = enter(fs, bytes, p, x, id, l, seq![word, distance, mask, 0]);
-    let d = (word ^ right(word, distance)) & mask;
-    let b = inner(p, id, x, 8, Words::Empty, seq![word, distance, mask, d], 20);
-    assert(goes(fs, bytes, a, 8, b)) by {
-        reveal_with_fuel(goes, 9);
-        assert(a.l.update(3, d) =~= b.l);
-    }
-    let q = gave(p, swap_value(word, distance, mask), x, p.paid + 36);
-    assert(goes(fs, bytes, b, 8, q)) by { reveal_with_fuel(goes, 9); }
-    goes_on(fs, bytes, p, 1, a, 8, b);
-    goes_on(fs, bytes, p, 9, b, 8, q);
-    goes_back(fs, bytes, p, x, swap_value(word, distance, mask), 17, 36);
+    let e = Words::Empty;
+    let s = right(word, distance);
+    let d = (word ^ s) & mask;
+    let b1 = load(fs, bytes, a, 0);
+    let b2 = binary_of(fs, bytes, b1, 0, 1, 6);
+    let b3 = combine(fs, bytes, b2, 9, word, s, e);
+    let b4 = load(fs, bytes, b3, 2);
+    let b5 = combine(fs, bytes, b4, 7, word ^ s, mask, e);
+    let b6 = store(fs, bytes, b5, 3, d, e);
+    let c1 = binary_of(fs, bytes, b6, 0, 3, 9);
+    let c2 = binary_of(fs, bytes, c1, 3, 1, 5);
+    let c3 = combine(fs, bytes, c2, 9, word ^ d, left(d, distance), e);
+    let v = swap_value(word, distance, mask);
+    let q = result(fs, bytes, c3, v);
+    goes_on(fs, bytes, p, 1, a, 1, b1);
+    goes_on(fs, bytes, p, 2, b1, 3, b2);
+    goes_on(fs, bytes, p, 5, b2, 1, b3);
+    goes_on(fs, bytes, p, 6, b3, 1, b4);
+    goes_on(fs, bytes, p, 7, b4, 1, b5);
+    goes_on(fs, bytes, p, 8, b5, 1, b6);
+    goes_on(fs, bytes, p, 9, b6, 3, c1);
+    goes_on(fs, bytes, p, 12, c1, 3, c2);
+    goes_on(fs, bytes, p, 15, c2, 1, c3);
+    goes_on(fs, bytes, p, 16, c3, 1, q);
+    assert(q == gave(p, v, x, p.paid + 36));
+    goes_back(fs, bytes, p, x, v, 17, 36);
 }
 
 // 70 factor_slots and 78 trial_slots. Only the distance of the two slots
@@ -982,7 +1019,7 @@ proof fn or_equal(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, c: u64, b: bool) 
 /// op a z between or
 proof fn or_between(fs: Seq<Function>, bytes: Seq<u8>, between: usize, neg: usize, p: Plain, a: u64, z: u64, b: bool)
     -> (q: Plain)
-    requires p.pc < 1000, p.l.len() == 1, p.x == one(bit(b)), super::super::between_code(fs, between, neg),
+    requires p.pc < 1000, p.l.len() == 1, p.x == one(bit(b)), super::between_code(fs, between, neg),
         between < p.id, 0 <= p.depth, p.depth + p.id < 128,
         at(fs, p, 0) == Kind::Local(Local::Get(0)), at(fs, p, 1) == Kind::Local(Local::Push(a)),
         at(fs, p, 2) == Kind::Local(Local::Push(z)), at(fs, p, 3) == Kind::Call(between), at(fs, p, 4) == Kind::Op(8),

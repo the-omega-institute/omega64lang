@@ -1,6 +1,6 @@
 //! The nine selector functions without a loop, a buffer or a failure. One
 //! check compares each of them with the instructions that the return
-//! theorems in replay_link/leaf_scalars.rs start from.
+//! theorems in leaf_scalars.rs start from.
 use super::*;
 use crate::procedure::Instruction;
 

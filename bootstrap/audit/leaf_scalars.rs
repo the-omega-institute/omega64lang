@@ -1,7 +1,7 @@
 //! The nine selector functions without a loop. Each one runs in the
 //! production program through the proved driver. The expected values are
 //! counted column by column here and do not come from the proof. The steps
-//! and ticks are the exact numbers in replay_link/leaf_scalars.rs.
+//! and ticks are the exact numbers in front_guard/leaf_scalars.rs.
 
 use crate::{meter::COMPILER, source};
 use omega64lang_core::control::Local;
