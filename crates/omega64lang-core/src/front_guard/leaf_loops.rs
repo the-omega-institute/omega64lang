@@ -131,6 +131,13 @@ pub(super) open spec fn supplied(h: Seq<Seq<u64>>, a: u64, t: u64, slots: Seq<u6
         && joins_buffer(h, a, h[t as int][slots[i] as int])
 }
 
+proof fn supplied_held(h: Seq<Seq<u64>>, a: u64, t: u64, slots: Seq<u64>)
+    requires supplied(h, a, t, slots),
+    ensures slots.len() > 0 ==> held(h, a),
+{
+    if slots.len() > 0 { assert(slots[0] < h[t as int].len()); }
+}
+
 /// get cat, with the target, the table and position i of the list on the
 /// stack. b has the contents of the call. The first i buffers are appended.
 proof fn pour(fs: Seq<Function>, bytes: Seq<u8>, b: Plain, a: u64, t: u64, slots: Seq<u64>, i: nat) -> (q: Plain)
@@ -343,6 +350,7 @@ spec fn sums_locals(goal: u64, sums: u64, a: u64, b: u64, c: u64, width: u64, i:
     seq![goal, sums, a, b, c, width, i]
 }
 
+#[verifier::opaque]
 spec fn sums_head(p: Plain, id: usize, x: Words, goal: u64, sums: u64, a: u64, b: u64, c: u64, width: u64, i: nat)
     -> Plain {
     filled(inner(p, id, x, 0, Words::Empty, sums_locals(goal, sums, a, b, c, width, (2 * i) as u64), 6 + 80 * i as int),
@@ -407,7 +415,14 @@ proof fn sums_round(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, x: W
     requires sums_code(fs, id), supplied(p.h, goal, sums, sum_slots(a, b, c, width)), i < width / 2,
     ensures walks(fs, bytes, sums_head(p, id, x, goal, sums, a, b, c, width, i), 37,
         sums_head(p, id, x, goal, sums, a, b, c, width, i + 1)),
+        ({
+            let r = sums_head(p, id, x, goal, sums, a, b, c, width, i);
+            let q = sums_head(p, id, x, goal, sums, a, b, c, width, i + 1);
+            &&& q.paid == r.paid + 80
+            &&& q.used == r.used + poured_by(p.h, goal, sources(p.h, sums, sum_slots(a, b, c, width)))(i)
+        }),
 {
+    reveal(sums_head);
     let slots = sum_slots(a, b, c, width);
     let s = sources(p.h, sums, slots);
     let r = sums_head(p, id, x, goal, sums, a, b, c, width, i);
@@ -426,6 +441,7 @@ proof fn sums_round(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, x: W
     walks_goes(fs, bytes, r, 35, a3, 1, a4);
     walks_goes(fs, bytes, r, 36, a4, 1, z);
     assert(z.l =~= q.l);
+    assert(s.take(i as int + 1).drop_last() =~= s.take(i as int));
 }
 
 proof fn sums_exit(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, x: Words, goal: u64, sums: u64, a: u64,
@@ -433,9 +449,12 @@ proof fn sums_exit(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, x: Wo
     requires sums_code(fs, id), 2 * n == width,
     ensures walks(fs, bytes, sums_head(p, id, x, goal, sums, a, b, c, width, n), 8, q), ({
             let s = sources(p.h, sums, sum_slots(a, b, c, width));
-            q == filled(gave(p, 0, x, p.paid + 15 + 80 * n), goal, s)
+            let r = sums_head(p, id, x, goal, sums, a, b, c, width, n);
+            &&& q == filled(gave(p, 0, x, p.paid + 15 + 80 * n), goal, s)
+            &&& q.paid == r.paid + 9 && q.used == r.used
         }),
 {
+    reveal(sums_head);
     let s = sources(p.h, sums, sum_slots(a, b, c, width));
     assert(s.take(n as int) =~= s);
     let r = sums_head(p, id, x, goal, sums, a, b, c, width, n);
@@ -455,6 +474,7 @@ proof fn sums_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, x: W
             Box::new(Words::Put(sums, Box::new(Words::Put(goal, Box::new(x)))))))))))),
     ensures walks(fs, bytes, p, 1, sums_head(p, id, x, goal, sums, a, b, c, width, 0)),
 {
+    reveal(sums_head);
     let l = seq![goal, sums, a, b, c, width];
     assert(top(p.x, 6) == Some((l, x))) by {
         reveal_with_fuel(top, 7);
@@ -464,6 +484,32 @@ proof fn sums_enter(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, x: W
     assert(sources(p.h, sums, sum_slots(a, b, c, width)).take(0) =~= seq![]);
     assert(q == sums_head(p, id, x, goal, sums, a, b, c, width, 0));
     goes_walks(fs, bytes, p, 1, q);
+}
+
+/// The loop alone, seen only through its head states.
+proof fn sums_loop(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, x: Words, goal: u64, sums: u64, a: u64,
+    b: u64, c: u64, width: u64, n: nat)
+    requires sums_code(fs, id), 2 * n == width, supplied(p.h, goal, sums, sum_slots(a, b, c, width)),
+    ensures ({
+        let s = sources(p.h, sums, sum_slots(a, b, c, width));
+        walks(fs, bytes, sums_head(p, id, x, goal, sums, a, b, c, width, 0), 37 * n + 8,
+            filled(gave(p, 0, x, p.paid + 15 + 80 * n), goal, s))
+    }),
+{
+    let more = poured_by(p.h, goal, sources(p.h, sums, sum_slots(a, b, c, width)));
+    let inv = |i: nat, r: Plain| r == sums_head(p, id, x, goal, sums, a, b, c, width, i);
+    let (steps, ticks) = (|i: nat| 37nat, |i: nat| 80nat);
+    assert forall |i: nat, r: Plain| i < n && #[trigger] inv(i, r) implies
+        segment(fs, bytes, r, steps(i), ticks(i), more(i), |t: Plain| inv(i + 1, t)) by {
+        sums_round(fs, bytes, p, id, x, goal, sums, a, b, c, width, i);
+        assert(inv(i + 1, sums_head(p, id, x, goal, sums, a, b, c, width, i + 1)));
+    }
+    let head = sums_head(p, id, x, goal, sums, a, b, c, width, 0);
+    let q = sums_exit(fs, bytes, p, id, x, goal, sums, a, b, c, width, n);
+    let end = |t: Plain| t == q;
+    assert forall |r: Plain| #[trigger] inv(n, r) implies segment(fs, bytes, r, 8, 9, 0, end) by { assert(end(q)); }
+    let z = counted(fs, bytes, inv, steps, ticks, more, n, 8, 9, 0, end, head);
+    sum_same(37, n);
 }
 
 /// The counter grows by two and leaves the loop only when it equals width.
@@ -483,31 +529,14 @@ pub(super) proof fn sums_call(fs: Seq<Function>, bytes: Seq<u8>, id: usize, p: P
     let n = (width / 2) as nat;
     let slots = sum_slots(a, b, c, width);
     let s = sources(p.h, sums, slots);
-    let head = sums_head(p, id, x, goal, sums, a, b, c, width, 0);
     sums_enter(fs, bytes, p, id, x, goal, sums, a, b, c, width);
-    let inv = |i: nat, r: Plain| r == sums_head(p, id, x, goal, sums, a, b, c, width, i);
-    let (steps, ticks, more) = (|i: nat| 37nat, |i: nat| 80nat, poured_by(p.h, goal, s));
-    assert forall |i: nat, r: Plain| i < n && #[trigger] inv(i, r) implies
-        segment(fs, bytes, r, steps(i), ticks(i), more(i), |t: Plain| inv(i + 1, t)) by {
-        sums_round(fs, bytes, p, id, x, goal, sums, a, b, c, width, i);
-        assert(s.take(i as int + 1).drop_last() =~= s.take(i as int));
-        assert(inv(i + 1, sums_head(p, id, x, goal, sums, a, b, c, width, i + 1)));
-    }
-    let h = poured(p.h, goal, s);
-    let k = poured_cells(p.h, goal, s);
-    let q = filled(gave(p, 0, x, p.paid + 15 + 80 * n), goal, s);
-    let end = |t: Plain| t == q;
-    assert(s.take(n as int) =~= s);
-    assert forall |r: Plain| #[trigger] inv(n, r) implies segment(fs, bytes, r, 8, 9, 0, end) by {
-        let b3 = sums_exit(fs, bytes, p, id, x, goal, sums, a, b, c, width, n);
-        assert(end(b3));
-    }
-    let z = counted(fs, bytes, inv, steps, ticks, more, n, 8, 9, 0, end, head);
-    sum_same(37, n);
-    walks_on(fs, bytes, p, 1, head, 37 * n + 8, z);
-    assert(n > 0 ==> slots[0] == sum_slot(a, b, c, 0));
+    sums_loop(fs, bytes, p, id, x, goal, sums, a, b, c, width, n);
+    walks_on(fs, bytes, p, 1, sums_head(p, id, x, goal, sums, a, b, c, width, 0), 37 * n + 8,
+        filled(gave(p, 0, x, p.paid + 15 + 80 * n), goal, s));
+    supplied_held(p.h, goal, sums, slots);
     filled_live(p, goal, s);
-    walks_back(fs, bytes, p, x, 0, (9 + 37 * n) as nat, 15 + 80 * n as int, h, k);
+    walks_back(fs, bytes, p, x, 0, (9 + 37 * n) as nat, 15 + 80 * n as int, poured(p.h, goal, s),
+        poured_cells(p.h, goal, s));
 }
 
 // 76 sum_word: sum_digits for all 64 columns
@@ -552,7 +581,7 @@ pub(super) proof fn word_sum_call(fs: Seq<Function>, bytes: Seq<u8>, id: usize, 
     walks_goes(fs, bytes, p, 6, a5, 1, a6);
     walks_on(fs, bytes, p, 7, a6, 1193, a7);
     walks_goes(fs, bytes, p, 1200, a7, 1, q);
-    assert(sum_slots(a, b, c, 64)[0] == sum_slot(a, b, c, 0));
+    supplied_held(p.h, goal, sums, sum_slots(a, b, c, 64));
     filled_live(p, goal, s);
     walks_back(fs, bytes, p, x, 0, 1201, 2586, h, k);
 }
