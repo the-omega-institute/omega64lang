@@ -609,6 +609,302 @@ s0}
 // End input methods
 }
 
+// Publish consumes path and I/O observations from the host. The stage trace
+// covers the probes actually needed, including a final probe at zero fuel.
+// Write results follow the host's ordered snapshot of the file map. The
+// selected path and key are host scratch, recorded here by index. A cleanup
+// request does not imply that the host removed the directory.
+mod publish {
+use super::*;
+
+struct Stage { same: bool, exists: bool, failed: bool }
+struct Host {
+    argc: u64, no_leaf: bool, occupied: bool, stages: Vec<Stage>,
+    writes: Vec<bool>, rename_failed: bool,
+}
+struct Requests {
+    dest: u64, stage: u64, writes: Vec<u64>, commit: bool, cleanup: bool,
+}
+
+verus! {
+spec fn collision(s: Stage) -> bool {
+    s.same || s.exists
+}
+spec fn before_writes(req: &Requests) -> bool {
+    req.writes@.len() == 0 && !req.commit && !req.cleanup
+}
+spec fn supplied(h: &H, host: &Host, req: &Requests) -> bool {
+    &&& h.fault == 0 && host.stages@.len() <= usize::MAX
+    &&& before_writes(req) && req.stage == u64::MAX
+    &&& host.argc > 0 && host.writes@.len() <= usize::MAX
+    &&& !host.no_leaf && !host.occupied ==> (
+        host.stages@.len() > h.fuel ||
+        (host.stages@.len() > 0 && !collision(host.stages@.last())))
+    &&& h.mode == 3 ==> host.writes@.len() ==
+        (if h.files.rust.is_some() {1int} else {0int}) +
+        (if h.files.nodes.is_some() {1int} else {0int})
+}
+spec fn retained(h: &H, e: &H) -> bool {
+    h.env(e) && h.heap == e.heap && h.stack@ == e.stack@
+}
+spec fn skipped(host: &Host, n: int) -> bool {
+    &&& 0 <= n < host.stages@.len()
+    &&& forall |k:int| 0 <= k < n ==> collision(#[trigger] host.stages@[k])
+}
+spec fn inspected(h: &H, e: &H, host: &Host, req: &Requests) -> bool {
+    &&& retained(h, e)
+    &&& req.dest as int + 1 == host.argc
+    &&& skipped(host, req.stage as int)
+    &&& req.stage as int + e.fuel == h.fuel
+}
+spec fn created(h: &H, e: &H, host: &Host, req: &Requests) -> bool {
+    &&& !host.no_leaf && !host.occupied
+    &&& inspected(h, e, host, req)
+    &&& !collision(host.stages@[req.stage as int])
+    &&& !host.stages@[req.stage as int].failed
+}
+spec fn ordered(host: &Host, req: &Requests) -> bool {
+    &&& req.writes@.len() <= host.writes@.len()
+    &&& forall |i:int| 0 <= i < req.writes@.len() ==> #[trigger] req.writes@[i] == i
+}
+spec fn done(host: &Host, n: int) -> bool {
+    forall |i:int| 0 <= i < n ==> !(#[trigger] host.writes@[i])
+}
+spec fn publication(h: &H, e: &H, host: &Host, req: &Requests) -> bool {
+    let n = req.writes@.len();
+    &&& retained(h, e)
+    &&& req.dest as int + 1 == host.argc
+    &&& if host.no_leaf || host.occupied {
+        req.stage == u64::MAX && e.fuel == h.fuel && e.fault == 17 && before_writes(req)
+    } else {
+        let s = host.stages@[req.stage as int];
+        &&& inspected(h, e, host, req)
+        &&& if collision(s) {
+            e.fuel == 0 && e.fault == 1 && before_writes(req)
+        } else if s.failed {
+            e.fault == 15 && before_writes(req)
+        } else {
+            &&& ordered(host, req)
+            &&& if req.commit {
+                &&& n == host.writes@.len() && done(host, n as int)
+                &&& req.cleanup == host.rename_failed
+                &&& e.fault == if host.rename_failed {15u8} else {0u8}
+            } else {
+                &&& 0 < n && done(host, n-1) && host.writes@[n-1]
+                &&& e.fault == 15 && req.cleanup
+            }
+        }
+    }
+}
+}
+impl H {
+// Begin publish methods
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires supplied(old(self),host,old(req)), ensures out==0,publication(old(self),final(self),host,final(req)),))]
+fn publish(&mut self,host:&Host,req:&mut Requests,)->u64{
+let mut r0=0u64;
+let mut r1=0u64;
+let s0=host.argc;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let a=s0;req.dest=a;
+let s0=if host.no_leaf {1u64}else{0u64};
+let s1=if host.occupied {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+proof! { assert((s0!=0)==(a!=0 || b!=0)) by(bit_vector) requires s0==a|b; }
+if s0!=0{
+{self.fault=17;return 0;}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant_except_break supplied(old(self),host,old(req)),!host.no_leaf,!host.occupied,retained(old(self),self),self.fault==0,r1 as int+self.fuel==old(self).fuel,skipped(host,r1 as int),req.dest as int+1==host.argc,before_writes(req), ensures inspected(old(self),self,host,req),!collision(host.stages@[req.stage as int]),before_writes(req),self.fault==0, decreases self.fuel,))]
+loop{
+let s0=r1;
+let a=s0;req.stage=a;
+let s0=if host.stages[req.stage as usize].same {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let created=&host.stages[req.stage as usize];
+let s0=if created.exists {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+}
+let s0=self.tick();
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r1;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r1=s0;
+}
+let s0=0u64;
+let s0=self.io_check(s0,host.stages[req.stage as usize].failed,&mut req.cleanup,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let keys=&host.writes;
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant *keys==host.writes,created(old(self),self,host,req),self.fault==0,!req.commit,!req.cleanup,r0==req.writes@.len(),ordered(host,req),done(host,r0 as int),host.writes@.len()<=usize::MAX, ensures req.writes@.len()==host.writes@.len(), decreases host.writes@.len()-r0,))]
+loop{
+let s0=r0;
+let s1=host.writes.len() as u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+let s0=r0;
+let a=s0;req.writes.push(a);
+let failed=keys[a as usize];
+let s0=1u64;
+let s0=self.io_check(s0,failed,&mut req.cleanup,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r0;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r0=s0;
+}
+req.commit=true;let s0=if host.rename_failed {1u64}else{0u64};
+if s0!=0{
+let rename_error=true;
+let s0=1u64;
+let s0=self.io_check(s0,rename_error,&mut req.cleanup,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+}
+let s0=0u64;
+s0}
+// End publish methods
+}
+
+verus! {
+// A failed claim (other than AlreadyExists) still ends the name search.
+// Only equality with the destination or AlreadyExists spends a step.
+#[verifier::spinoff_prover]
+proof fn probe_bound(h: &H, e: &H, host: &Host, req: &Requests)
+    requires publication(h, e, host, req), !host.no_leaf, !host.occupied,
+    ensures
+        req.stage <= h.fuel,
+        ({
+            let stopped = collision(host.stages@[req.stage as int]);
+            let collisions = req.stage as nat + if stopped {1nat} else {0nat};
+            let probe = crate::business_bounds::publication_probe(h.fuel as nat, collisions);
+            &&& probe == (req.stage as nat + 1, e.fuel as nat, !stopped)
+            &&& stopped == (e.fault == 1)
+            &&& stopped ==> !req.cleanup && !req.commit && e.fuel == 0
+        }),
+{
+    let stopped = collision(host.stages@[req.stage as int]);
+    let collisions = req.stage as nat + if stopped {1nat} else {0nat};
+    crate::business_bounds::publication_probe_bound(h.fuel as nat, collisions);
+}
+
+// Even when the rename would fail, a write error precludes any rename call.
+#[verifier::spinoff_prover]
+proof fn first_write_error(h: &H, e: &H, host: &Host, req: &Requests, i: int)
+    requires publication(h, e, host, req), created(h, e, host, req),
+        0 <= i < host.writes@.len(), done(host, i), host.writes@[i],
+    ensures
+        e.fault == 15, req.cleanup, !req.commit,
+        req.writes@.len() == i + 1, req.writes@[i] == i,
+{
+    let n = req.writes@.len();
+    if n > i + 1 || req.commit {
+        assert(!host.writes@[i]);
+    } else if n <= i {
+        assert(!host.writes@[n-1]);
+    }
+}
+
+// Mode 3 has two keys in the complete snapshot. A collision can consume the
+// last tick, yet a fresh candidate is still tried before the next tick.
+#[verifier::spinoff_prover]
+fn last_tick(h: &mut H, host: &Host, req: &mut Requests)
+    requires
+        supplied(old(h), host, old(req)), old(h).fuel == 1, old(h).mode == 3,
+        old(h).files.nodes.is_some(), old(h).files.rust.is_some(),
+        !host.no_leaf, !host.occupied, host.stages@.len() == 2, collision(host.stages@[0]),
+        !host.writes@[0], !host.writes@[1],
+    ensures
+        final(req).stage == 1, final(h).fuel == 0,
+        if collision(host.stages@[1]) {
+            final(h).fault == 1 && before_writes(final(req))
+        } else if host.stages@[1].failed {
+            final(h).fault == 15 && before_writes(final(req))
+        } else {
+            &&& final(req).commit && final(req).cleanup == host.rename_failed
+            &&& final(req).writes@ == seq![0u64, 1u64]
+            &&& final(h).fault == if host.rename_failed {15u8} else {0u8}
+        },
+{
+    h.publish(host, req);
+    proof {
+        probe_bound(old(h), h, host, req);
+        if !collision(host.stages@[1]) && !host.stages@[1].failed {
+            if !req.commit {
+                assert(host.writes@[req.writes@.len()-1]);
+            }
+            assert(req.writes@[0] == 0 && req.writes@[1] == 1);
+            assert(ext_equal(req.writes@,seq![0u64, 1u64]));
+        }
+    }
+}
+}
+
+// Use the return state supplied by the caller of the user entry. In
+// particular no host observation can turn an empty output into a request.
+// The model's stack pop has happened before the first publication probe.
+verus! {
+spec fn can_publish(end: &crate::procedure::ReplayStart) -> bool {
+    end.stack@.len() == 1 && end.stack@[0].value == 0 &&
+        (end.files.rust.is_some() || end.files.nodes.is_some())
+}
+
+#[verifier::spinoff_prover]
+fn finish_self(h: &mut H, end: &crate::procedure::ReplayStart, host: &Host, req: &mut Requests)
+    -> (entered: bool)
+    requires
+        old(h).mode == 3, old(h).fault == 0, old(h).fuel == end.fuel,
+        old(h).files.view() == end.files.view(),
+        old(h).stack@ == crate::control::values(end.stack@),
+        host.argc == 4, before_writes(old(req)), old(req).stage == u64::MAX,
+        can_publish(end) ==> supplied(old(h), host, old(req)),
+    ensures
+        entered == can_publish(end),
+        old(h).env(final(h)), final(h).heap == old(h).heap,
+        final(h).files.view() == end.files.view(),
+        if entered {
+            &&& final(h).stack@.len() == 0 && final(req).dest == 3
+            &&& host.writes@.len() == (if end.files.rust.is_some() {1int} else {0int})
+                + (if end.files.nodes.is_some() {1int} else {0int})
+            &&& publication(&H { stack: final(h).stack, ..*old(h) }, final(h), host, final(req))
+            &&& if host.no_leaf || host.occupied {
+                final(h).fuel == end.fuel
+            } else {
+                final(req).stage as int + final(h).fuel == end.fuel
+            }
+        } else {
+            &&& final(h).fault == 25 && final(h).fuel == end.fuel
+            &&& *final(req) == *old(req)
+            &&& final(h).stack@ == if end.stack@.len() == 1 &&
+                    (end.files.rust.is_some() || end.files.nodes.is_some()) {
+                old(h).stack@.drop_last()
+            } else {
+                old(h).stack@
+            }
+        },
+        end.files.nodes.is_none() && end.files.rust.is_none() ==>
+            !entered && before_writes(final(req)) && final(h).stack@ == old(h).stack@,
+{
+    if h.launch_self_return() {
+        h.publish(host, req);
+        true
+    } else {
+        false
+    }
+}
+}
+}
+
 verus! {
 // Startup reads argument 2 into the fresh heap slot 1. This instance concerns
 // that one call and assumes the host outcome, including the byte bound.
@@ -657,6 +953,284 @@ proof fn read_boundaries(h: &H, e: &H, d: u64, failed: bool, data: Seq<u8>)
     if !failed && data.len() == 0 {
         assert(ext_equal(e.heap@[d as int]@, h.heap@[d as int]@));
     }
+}
+}
+
+// External observations used by launch. Argument tags are 3 for --self,
+// 1 for --selectors, 2 for --ordered and 0 for all other strings. Inputs
+// describe the outcomes of the bounded reads at the selected positions.
+impl H {
+verus! {
+    pub(super) open spec fn launch_clear(&self) -> bool {
+        &&& self.stack@.len() == 0 && self.name@.len() == 0 && self.pending@.len() == 0
+        &&& self.files.rust.is_none() && self.files.nodes.is_none()
+        &&& self.bytes@[0]@.len() == 0 && self.bytes@[1]@.len() == 0
+        &&& self.heap@.len() >= 1 && self.heap@[0]@.len() == 0
+    }
+
+    pub(super) open spec fn launch_initial(&self) -> bool {
+        &&& self.launch_clear() && self.heap@.len() == 1
+        &&& self.fault == 0 && self.mode == 0 && self.table == 0
+    }
+
+    pub(super) open spec fn boot_loaded(&self, source: Seq<u8>) -> bool {
+        &&& self.launch_clear()
+        &&& self.fault == 0 && self.mode == 3 && self.table == 0
+        &&& self.fuel == 499999997 && self.budget == 50331648
+        &&& source.len() <= 524288 && self.memory as int + 8 * source.len() == 256000000
+        &&& self.heap@.len() == 4
+        &&& self.heap@[1]@ == Seq::new(source.len(), |i: int| source[i] as u64)
+        &&& self.heap@[2]@.len() == 0 && self.heap@[3]@.len() == 0
+    }
+}
+}
+
+mod launch {
+use super::*;
+
+struct Arguments<'a> {
+    count: u64,
+    tag: u8,
+    src_error: bool,
+    source: &'a [u8],
+    aux_error: bool,
+    extra: &'a [u8],
+}
+
+verus! {
+proof fn neither(a: u64, b: u64)
+    ensures ((a | b) == 0) == (a == 0 && b == 0),
+{
+    assert(((a | b) == 0) == (a == 0 && b == 0)) by(bit_vector);
+}
+
+impl Arguments<'_> {
+    spec fn bounded(&self) -> bool {
+        self.tag <= 3 && self.source@.len() <= 524289 && self.extra@.len() <= 524289
+    }
+
+    spec fn valid(&self) -> bool {
+        self.count == 4 || (self.count == 5 && (self.tag == 1 || self.tag == 2))
+    }
+
+    spec fn mode(&self) -> u64 {
+        if self.count == 4 && self.tag == 3 { 3 }
+        else if self.count == 5 && (self.tag == 1 || self.tag == 2) { self.tag as u64 }
+        else { 0 }
+    }
+
+    spec fn second(&self) -> bool {
+        self.mode() == 0 || self.mode() == 2
+    }
+
+    spec fn status(&self) -> u8 {
+        if !self.valid() { 24 }
+        else if self.src_error { 15 }
+        else if self.source@.len() > 524288 { 16 }
+        else if self.second() && self.aux_error { 15 }
+        else if self.second() && self.extra@.len() > 524288 { 16 }
+        else { 0 }
+    }
+
+    spec fn started(&self, h: &H) -> bool {
+        let source = self.source@;
+        let extra = self.extra@;
+        &&& h.fault == self.status()
+        &&& h.launch_clear() && h.fuel == 499999997 && h.budget == 50331648
+        &&& h.mode == self.mode() && h.table == if h.mode == 1 { 3u64 } else { 0u64 }
+        &&& if !self.valid() {
+            h.heap@.len() == 1 && h.memory == 256000000
+        } else if self.src_error || source.len() > 524288 {
+            h.heap@.len() == 2 && h.heap@[1]@.len() == 0 && h.memory == 256000000
+        } else {
+            &&& h.heap@[1]@ == Seq::new(source.len(), |i: int| source[i] as u64)
+            &&& if h.fault != 0 {
+                h.heap@.len() == 3 && h.heap@[2]@.len() == 0 &&
+                h.memory as int + 8 * source.len() == 256000000
+            } else {
+                &&& h.heap@[3]@.len() == 0
+                &&& if h.mode == 3 {
+                    h.boot_loaded(source)
+                } else {
+                    h.heap@.len() == 6 && h.heap@[4]@.len() == 0 && h.heap@[5]@.len() == 0
+                }
+                &&& if self.second() {
+                    h.heap@[2]@ == Seq::new(extra.len(), |i: int| extra[i] as u64) &&
+                    h.memory as int + 8 * (source.len() + extra.len()) == 256000000
+                } else {
+                    h.heap@[2]@.len() == 0 && h.memory as int + 8 * source.len() == 256000000
+                }
+            }
+        }
+    }
+}
+}
+
+impl H {
+verus! {
+    spec fn returned(&self, h: &H, count: u64, publish: bool) -> bool {
+        let pop = self.stack@.len() == 1 && count != 0;
+        &&& self.env(h) && self.heap == h.heap && self.fuel == h.fuel
+        &&& h.stack@ == if pop { self.stack@.drop_last() } else { self.stack@ }
+        &&& publish == (pop && self.stack@[0] == 0)
+        &&& h.fault == if publish { 0u8 } else { 25u8 }
+    }
+}
+// Begin launch methods
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).launch_initial(),args.bounded(), ensures out==0,args.started(final(self)),))]
+fn launch_before(&mut self,args:&Arguments,)->u64{
+let mut r0=0u64;
+let mut r1=0u64;
+let s0=500000000u64;
+let s1=3u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let a=s0;self.fuel=a;
+let s0=256000000u64;
+let a=s0;self.memory=a;
+let s0=50331648u64;
+let a=s0;self.budget=a;
+let mut cleanup=false;
+let s0=args.count as u64;
+let s1=4u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=if args.tag==3 {1u64}else{0u64};
+if s0!=0{
+let s0=3u64;
+let a=s0;self.mode=a;
+let s0=2u64;
+r0=s0;
+}else{
+let s0=1u64;
+r0=s0;
+let s0=2u64;
+r1=s0;
+}
+}
+let s0=args.count;
+let s1=5u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=if args.tag==1 {1u64}else{0u64};
+if s0!=0{
+let s0=1u64;
+let a=s0;self.mode=a;
+let s0=2u64;
+r0=s0;
+let s0=3u64;
+let a=s0;self.table=a;
+}
+let s0=if args.tag==2 {1u64}else{0u64};
+if s0!=0{
+let s0=2u64;
+let a=s0;self.mode=a;
+let s0=2u64;
+r0=s0;
+let s0=3u64;
+r1=s0;
+}
+}
+let s0=r0;
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+{self.fault=24;return 0;}
+}
+let s0=r0;
+let s1=self.fresh();
+proof! { assert(s0==(if args.mode()==0 {1u64}else{2u64}) && s0<args.count && s1==1); }
+let s0=self.read_into(s0,s1,args.src_error,&args.source,&mut cleanup,);
+if self.fault!=0 {return 0;}
+proof! { assert(ext_equal(self.heap@[1]@,Seq::new(args.source@.len(),|i:int|args.source@[i] as u64))); }
+let a=s0;let _=a;
+let s0=self.fresh();
+let a=s0;let _=a;
+let s0=r1;
+if s0!=0{
+let s0=r1;
+let s1=2u64;
+proof! { assert(s0==(if args.mode()==0 {2u64}else{3u64}) && s0<args.count && s1==2); }
+let s0=self.read_into(s0,s1,args.aux_error,&args.extra,&mut cleanup,);
+if self.fault!=0 {return 0;}
+proof! { assert(ext_equal(self.heap@[2]@,Seq::new(args.extra@.len(),|i:int|args.extra@[i] as u64))); }
+let a=s0;let _=a;
+}
+let s0=self.fresh();
+let a=s0;let _=a;
+let s0=self.mode;
+let s1=3u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.fresh();
+let a=s0;let _=a;
+let s0=self.fresh();
+let a=s0;let _=a;
+}
+return 0u64;}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,!*old(publish), ensures out==0,old(self).returned(final(self),count,*final(publish)),))]
+fn launch_after(&mut self,count:u64,publish:&mut bool,)->u64{
+let s0=self.stack.len() as u64;
+let s1=1u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=count;
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+proof! { neither(s0,s1); }
+let a=s0;let b=s1;let s0=a|b;
+if s0!=0{
+{self.fault=25;return 0;}
+}
+let s0=self.stack.pop().unwrap();
+if s0!=0{
+{self.fault=25;return 0;}
+}
+let s0={*publish=true;0u64};
+s0}
+// End launch methods
+}
+
+// The host supplies the decoded second argument after a successful read.
+// No state is supplied by the caller for the two unused input slots.
+verus! {
+impl H {
+    pub(in super::super) fn launch_self(&mut self, source: &[u8])
+        requires old(self).launch_initial(), source@.len() <= 524288,
+        ensures final(self).boot_loaded(source@),
+    {
+        let args = Arguments {
+            count: 4, tag: 3, src_error: false, source, aux_error: false, extra: &[],
+        };
+        self.launch_before(&args);
+    }
+
+    // The bootstrap's map can only hold the two modeled output keys.
+    // True here means the publish call is reached, not that any I/O succeeded.
+    pub(in super::super) fn launch_self_return(&mut self) -> (publish: bool)
+        requires old(self).fault == 0, old(self).mode == 3,
+        ensures
+            publish == (old(self).stack@.len() == 1 && old(self).stack@[0] == 0 &&
+                        (old(self).files.rust.is_some() || old(self).files.nodes.is_some())),
+            final(self).fault == if publish { 0u8 } else { 25u8 },
+            final(self).stack@ == if old(self).stack@.len() == 1 &&
+                    (old(self).files.rust.is_some() || old(self).files.nodes.is_some()) {
+                old(self).stack@.drop_last()
+            } else {
+                old(self).stack@
+            },
+            old(self).env(final(self)), final(self).heap == old(self).heap,
+            final(self).fuel == old(self).fuel,
+    {
+        let r = if self.files.rust.is_some() { 1u64 } else { 0u64 };
+        let n = if self.files.nodes.is_some() { 1u64 } else { 0u64 };
+        let mut requested = false;
+        self.launch_after(r + n, &mut requested);
+        requested
+    }
+}
 }
 }
 }

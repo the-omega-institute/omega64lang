@@ -55,7 +55,7 @@ spec fn consumed(op:u64,f:u64)->int {
 }
 impl H {
 verus! {
-spec fn env(&self,end:&H)->bool {
+pub(super) open spec fn env(&self,end:&H)->bool {
     end.files==self.files && end.name==self.name &&
     end.budget==self.budget && end.pending==self.pending &&
     end.memory==self.memory && end.table==self.table && end.mode==self.mode && end.bytes==self.bytes
@@ -118,12 +118,12 @@ spec fn ran(&self,end:&H,op:u64)->bool {
 }
 impl H {
 verus! {
-spec fn admissible(&self)->bool {
+pub(super) open spec fn admissible(&self)->bool {
     &&& self.fault == 0
     &&& self.stack@.len() <= 16384
     &&& 1 <= self.heap@.len() <= 2000001
 }
-spec fn empty_added(&self,end:&H)->bool {
+pub(super) open spec fn empty_added(&self,end:&H)->bool {
     &&& end.heap@.len() == self.heap@.len()+1
     &&& end.heap@[self.heap@.len() as int]@.len()==0
     &&& forall |i:int| 0<=i<self.heap@.len() ==> #[trigger] end.heap@[i]==self.heap@[i]
@@ -1957,8 +1957,93 @@ proof fn text_limits(q:&H,r:&H,l:Seq<u8>)
 {}
 }
 }
+// The host wrapper supplies empty standard-library values. The one
+// sentinel word vector is present before the first call to fresh.
+mod startup {
+use super::*;
+use crate::procedure::{Function, ReplayStart, ReplayOutputs, FinishFault};
+use crate::scalar_closure::{ReplaySegment, Seal};
+
+// Begin run constructor
+#[cfg_attr(verus_keep_ghost, verus_spec(h => ensures h.launch_initial(),h.fuel==0,h.memory==0,h.budget==0,))]
+fn start_machine()->H{
+let mut heap=Vec::new();
+heap.push(Vec::new());
+H{
+mode: 0,
+fuel: 0,
+memory: 0,
+budget: 0,
+table: 0,
+stack: Vec::new(),
+heap: heap,
+bytes: [Vec::new(),Vec::new()],
+pending: Vec::new(),
+name: Vec::new(),
+files: ReplayOutputs{rust:None,nodes:None},
+fault: 0,
+}
+}
+// End run constructor
+
+verus! {
+// No entry state is supplied for the generated machine. Compare the result
+// of actually running its startup with any successful replay initialization
+// for these same bytes. Slot zero is the sentinel on both sides.
+#[verifier::spinoff_prover]
+fn start_self(fs:&[Function], source:&[u8], root:&ReplayStart) -> (h:H)
+    requires source@.len() <= 524288, root.initial(fs@,source@,500000000),
+    ensures h.boot_loaded(source@), h.ready(),
+        same(&h,&root.heap,root.stack@,root.fuel),
+        h.files.view()==root.files.view(), h.budget==50331648,
+{
+    let mut machine=start_machine();
+    machine.launch_self(source);
+    proof {
+        assert(ext_equal(values(root.stack@),machine.stack@));
+        assert forall |i:int| 0<=i<root.heap.words().len() implies
+            #[trigger] machine.heap@[i]@==root.heap.words()[i]@ by {
+            if i!=1 {
+                assert(machine.heap@[i]@.len()==0 && root.heap.words()[i]@.len()==0);
+                assert(ext_equal(machine.heap@[i]@,root.heap.words()[i]@));
+            }
+        }
+        assert forall |i:int| 0<=i<machine.heap@.len() implies
+            #[trigger] machine.heap@[i]@.len()<=usize::MAX by {
+            if i==1 { assert(machine.heap@[1]@.len()==source@.len()); }
+        }
+    }
+    machine
+}
+
+// The caller must still establish that the user's code returns the same
+// stack and files. The generated machine has no seal operation. A failed
+// seal in replay cannot justify accepting a generated result.
+#[verifier::spinoff_prover]
+fn return_self(h:&mut H, end:&ReplayStart, prior:&ReplaySegment,
+    result: &Result<Option<Seal>,FinishFault>) -> (request:bool)
+    requires
+        old(h).mode==3, old(h).fault==0,
+        same(old(h),&end.heap,end.stack@,end.fuel),
+        old(h).files.view()==end.files.view(),
+        procedure::completed(end.stack@,prior,&end.segment,*result),
+    ensures
+        request == ((end.files.rust.is_some() || end.files.nodes.is_some()) &&
+            end.stack@.len()==1 && end.stack@[0].value==0),
+        result.is_ok() ==> request == (end.files.rust.is_some() || end.files.nodes.is_some()),
+        matches!(*result,Err(FinishFault::Stack) | Err(FinishFault::Nonzero(_))) ==> !request,
+        final(h).fault == if request { 0u8 } else { 25u8 },
+        request ==> final(h).stack@.len()==0,
+        final(h).files.view()==end.files.view(),final(h).fuel==end.fuel,
+{
+    h.launch_self_return()
+}
+}
+}
+
 impl H {
 #[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, ensures old(self).env(final(self)),final(self).heap==old(self).heap,final(self).heap@==old(self).heap@,final(self).memory==old(self).memory,final(self).fault==(if old(self).fuel==0 {1u8}else{0u8}),final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1},final(self).stack@==old(self).stack@,out==0,))]
+pub(super)
 fn tick(&mut self,)->u64{
 let s0=self.fuel;
 let s1=0u64;
@@ -2123,6 +2208,7 @@ let s1=r2;
 let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
 s0}
 #[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).admissible(), ensures old(self).env(final(self)),final(self).memory==old(self).memory,final(self).fuel==old(self).fuel, final(self).stack@==old(self).stack@, if old(self).heap@.len() > 2000000 { final(self).fault==7 && final(self).heap@==old(self).heap@ }else{ final(self).fault==0 && out as int==old(self).heap@.len() && old(self).empty_added(final(self)) }, ))]
+pub(super)
 fn fresh(&mut self,)->u64{
 let mut r0=0u64;
 let s0=self.heap.len() as u64;

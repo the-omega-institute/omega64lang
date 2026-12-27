@@ -264,7 +264,7 @@ fn project_input(src: &str) -> Result<(String, String), String> {
     Ok((io, read))
 }
 
-// verus-boundary 413abc8129cf192098ab3b42f6e847e093a6e7fb11f8f093a9cd50e9f0bd3c6d 主机按已证循环的同一目标和字节序恢复标准库文本复制，投影分派、表调用和首错原文。
+// verus-boundary e4375de4647a87c2f7ec1b59c30cc946c1aa9faddfdafd757c4a487d46174479 主机核对 tick 和 fresh 的验证可见性，按已证循环的目标及字节序恢复复制，投影分派、表调用和首错。
 fn runtime_methods() -> Result<[String; 14], String> {
     let invalid = "missing runtime proof boundary";
     let numeric = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
@@ -291,6 +291,15 @@ fn runtime_methods() -> Result<[String; 14], String> {
         "}\nstd::process::exit(1);\n",
     );
     let dispatch = format!("{before}\nlet s0=self.read_into(s0,s1,);\n{through_pack}\n{diagnostic}{end}");
+    // Sibling proofs call just tick and fresh. Rust emits both as private
+    // methods. Strip the visibility only in those two exact positions.
+    let tick = "pub(super)\nfn tick(";
+    let fresh = "pub(super)\nfn fresh(";
+    if dispatch.matches("pub(super)").count() != 2
+        || !dispatch.contains(&format!("\n{tick}")) || !dispatch.contains(&format!("\n{fresh}")) {
+        return Err(invalid.into());
+    }
+    let dispatch = dispatch.replace(tick, "fn tick(").replace(fresh, "fn fresh(");
     let mut stack = project_methods(&dispatch, &[
         ("{self.fault=1;return 0;}", "step limit"),
         ("{self.fault=2;return 0;}", "stack limit"),
@@ -337,8 +346,123 @@ fn runtime_methods() -> Result<[String; 14], String> {
     Ok([stack, charge, fresh, text, io, read, handle, cells, append, formatting, packing, save, binary, arm])
 }
 
+// System-only fields are supplied by the host. Bind both their declarations
+// and the conversion from the verified constructor at the call to launch.
+const STATE: &str = concat!(
+    "use std::{io::Read,ffi::{CString,c_char},os::unix::ffi::OsStrExt};\n",
+    "extern \"C\"{fn renameat2(fd:i32,old:*const c_char,to:i32,new:*const c_char,flags:u32)->i32;}\n",
+    "struct H{\nmode:u64,\nfuel:u64,\nmemory:u64,\nbudget:u64,\ntable:u64,\n",
+    "stack:Vec<u64>,\nheap:Vec<Vec<u64>>,\nbytes:[Vec<u8>;2],\n",
+    "args:Vec<String>,\ninput:String,\npending:Vec<u8>,\nname:String,\n",
+    "keys:Vec<String>,\nfiles:std::collections::BTreeMap<String,Vec<u8>>,\n",
+    "dest:std::path::PathBuf,\nstage:std::path::PathBuf,\nio:std::io::Result<()>,\n}\n",
+);
+
+// verus-boundary f15ff4a40ec632f0f5d1669afba6e2c6d61a322b5d7e4d0e774f721755d79cd7 将空机器构造和宿主初始值转换为入口包装，核对一次启动调用。
+fn project_run(src: &str) -> Result<String, String> {
+    let invalid = "invalid run constructor";
+    let (_, rest) = src.split_once("\n// Begin run constructor\n").ok_or(invalid)?;
+    let (model, tail) = rest.split_once("// End run constructor\n").ok_or(invalid)?;
+    if tail.contains("// Begin run constructor") { return Err(invalid.into()); }
+    let body = project_methods(model, &[], (1, 0, 0), &[])?;
+    let body = body.strip_prefix(concat!(
+        "fn start_machine()->H{\nlet mut heap=Vec::new();\nheap.push(Vec::new());\nH{\n"
+    )).and_then(|s| s.strip_suffix("fault: 0,\n}\n}\n")).ok_or(invalid)?;
+    let fields = project_host_calls(body, &[
+        ("stack: Vec::new(),", "stack: vec![],\n"),
+        ("heap: heap,", "heap: vec![vec![]],\n"),
+        ("bytes: [Vec::new(),Vec::new()],", "bytes: [vec![],vec![]],\n"),
+        ("pending: Vec::new(),", "args: vec![],\ninput: String::new(),\npending: vec![],\n"),
+        ("name: Vec::new(),", "name: String::new(),\nkeys: vec![],\n"),
+        ("files: ReplayOutputs{rust:None,nodes:None},", concat!(
+            "files: Default::default(),\ndest: Default::default(),\nstage: Default::default(),\nio: Ok(()),\n"
+        )),
+    ])?;
+    Ok(format!("}}\nfn run(entry:fn(&mut H)){{\nlet mut h=H{{\n{fields}}};\nh.launch(entry);\n}}\n"))
+}
+
+// The two halves of the launch contract meet at the user entry. No claim
+// about the user code or the host filesystem is inferred from this splice.
+// verus-boundary 02806e74e5afdb91ceeacd0d7cb9aadb0e13960885fb9fd09d32fcba99deaf7b 按实参和输入顺序恢复入口前后的标准库调用、用户函数调用、首错和发布请求。
+fn project_launch(src: &str) -> Result<String, String> {
+    let invalid = "invalid launch method projection";
+    let (_, rest) = src.split_once("\n// Begin launch methods\n").ok_or(invalid)?;
+    let (body, tail) = rest.split_once("// End launch methods\n").ok_or(invalid)?;
+    if !body.ends_with("\ns0}\n") || tail.contains("// Begin launch methods") {
+        return Err(invalid.into());
+    }
+    let methods = project_host_calls(body, &[
+        ("fn launch_before(&mut self,args:&Arguments,)->u64{", "fn launch(&mut self,entry:fn(&mut H),)->u64{\n"),
+        ("let mut cleanup=false;", "self.args=std::env::args().collect();\n"),
+        ("let s0=args.count as u64;", "let s0=self.args.len() as u64;\n"),
+        ("let s0=if args.tag==3 {1u64}else{0u64};", "let s0=u64::from(self.args[1]==\"--self\");\n"),
+        ("let s0=args.count;", "let s0=self.args.len() as u64;\n"),
+        ("let s0=if args.tag==1 {1u64}else{0u64};", "let s0=u64::from(self.args[1]==\"--selectors\");\n"),
+        ("let s0=if args.tag==2 {1u64}else{0u64};", "let s0=u64::from(self.args[1]==\"--ordered\");\n"),
+        ("let s0=self.read_into(s0,s1,args.src_error,&args.source,&mut cleanup,);", "let s0=self.read_into(s0,s1,);\n"),
+        ("let s0=self.read_into(s0,s1,args.aux_error,&args.extra,&mut cleanup,);", "let s0=self.read_into(s0,s1,);\n"),
+        ("return 0u64;}", ""),
+        ("fn launch_after(&mut self,count:u64,publish:&mut bool,)->u64{", "entry(self);\n"),
+        ("let s1=count;", "let s1=self.files.len() as u64;\n"),
+        ("let s0={*publish=true;0u64};", "let s0=self.publish();\n"),
+    ])?;
+    check_stops(&methods, &["let s0=self.read_into(s0,s1,);"])?;
+    project_methods(&methods, &[
+        ("{self.fault=24;return 0;}", "usage: omega64lang-cli [--ordered] INPUT genesis.mm0 NEW_DIR | --selectors INPUT genesis.mm0 NEW_DIR"),
+        ("{self.fault=25;return 0;}", "invalid program result"),
+        ("{self.fault=25;return 0;}", "invalid program result"),
+    ], (2, 5, 2), &[])
+}
+
+// The caller passes a result for each requested host operation, in order.
+// The indexed key is scratch space in the host, separate from saved output.
+// verus-boundary d8148a80392bc342e3ad7eea43665b30cdcd5a08bd413e242dd7013b105ad3a3 将暂存、文件键序、写入和提交的逐项观察映射为原宿主语句，保留首错。
+fn project_publish(src: &str) -> Result<String, String> {
+    let invalid = "invalid publish method projection";
+    let (_, rest) = src.split_once("\n// Begin publish methods\n").ok_or(invalid)?;
+    let (body, tail) = rest.split_once("// End publish methods\n").ok_or(invalid)?;
+    if !body.ends_with("\ns0}\n") || tail.contains("// Begin publish methods") {
+        return Err(invalid.into());
+    }
+    let methods = project_host_calls(body, &[
+        ("fn publish(&mut self,host:&Host,req:&mut Requests,)->u64{", "fn publish(&mut self,)->u64{\n"),
+        ("let s0=host.argc;", "let s0=self.args.len() as u64;\n"),
+        ("let a=s0;req.dest=a;", "let a=s0;self.dest=std::path::PathBuf::from(&self.args[a as usize]);\n"),
+        ("let s0=if host.no_leaf {1u64}else{0u64};", "let s0=u64::from(self.dest.file_name().is_none());\n"),
+        ("let s1=if host.occupied {1u64}else{0u64};", "let s1=u64::from(self.dest.symlink_metadata().is_ok());\n"),
+        ("let a=s0;req.stage=a;", "let a=s0;self.stage=self.dest.with_file_name(format!(\".omega64lang-{}-{}.tmp\",std::process::id(),a));\n"),
+        ("let s0=if host.stages[req.stage as usize].same {1u64}else{0u64};", "let s0=u64::from(self.stage==self.dest);\n"),
+        ("let created=&host.stages[req.stage as usize];", "self.io=std::fs::create_dir(&self.stage);\n"),
+        ("let s0=if created.exists {1u64}else{0u64};", "let s0=u64::from(self.io.as_ref().is_err_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists));\n"),
+        ("let s0=self.io_check(s0,host.stages[req.stage as usize].failed,&mut req.cleanup,);", "let s0=self.io_check(s0,);\n"),
+        ("let keys=&host.writes;", "self.keys=self.files.keys().cloned().collect();\n"),
+        ("let s1=host.writes.len() as u64;", "let s1=self.files.len() as u64;\n"),
+        ("let a=s0;req.writes.push(a);", "let a=s0;self.name=self.keys[a as usize].clone();\n"),
+        ("let failed=keys[a as usize];", "self.io=std::fs::write(self.stage.join(&self.name),&self.files[&self.name]);\n"),
+        ("let s0=self.io_check(s0,failed,&mut req.cleanup,);", "let s0=self.io_check(s0,);\n"),
+        ("req.commit=true;let s0=if host.rename_failed {1u64}else{0u64};", "let s0=u64::from(unsafe{renameat2(-100,CString::new(self.stage.as_os_str().as_bytes()).unwrap().as_ptr(),-100,CString::new(self.dest.as_os_str().as_bytes()).unwrap().as_ptr(),1)}!=0);\n"),
+        ("let rename_error=true;", "self.io=Err(std::io::Error::last_os_error());\n"),
+        ("let s0=self.io_check(s0,rename_error,&mut req.cleanup,);", "let s0=self.io_check(s0,);\n"),
+    ])?;
+    check_stops(&methods, &["let s0=self.tick();", "let s0=self.io_check(s0,);"])?;
+    project_methods(&methods, &[
+        ("{self.fault=17;return 0;}", "output must be a fresh path"),
+    ], (3, 1, 4), &[])
+}
+
+// verus-boundary 4c8d54a86d0844c00dc0c963ac5df16e423a829b2eb601c63e6118a6ffa0bdfc 转换宿主调用时核对可省略的首错返回语句是否紧邻目标行。
+fn check_stops(methods: &str, calls: &[&str]) -> Result<(), String> {
+    let mut lines = methods.lines().peekable();
+    while let Some(line) = lines.next() {
+        if calls.contains(&line) && lines.peek() != Some(&"if self.fault!=0 {return 0;}") {
+            return Err("misplaced runtime stop".into());
+        }
+    }
+    Ok(())
+}
+
 // Recognize the generator's standalone boundary lines, not arbitrary Rust.
-// verus-boundary 9c586c6ad82e7a105ad8e43ecc6a68ea082fc5a664285ab49e28ed6296ddc4b3 主机比较数值前缀和运行时各段，文本、输入错误与读入核对到 handle，分派核对到 publish 声明。
+// verus-boundary bbcf52a4f4c0fab17b93ab731204e057919a83e6fa2fc3eabc9fc45c2d16d61c 主机逐段转换运行时及宿主边界，将数值函数、结构、方法和入口包装连续核对到用户区，输出首差。
 fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     // The bootstrap shares the numeric methods up to the business-only row wrapper.
     let proved = omega64lang_core::business_runtime::proved_prefix()?;
@@ -367,6 +491,9 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     let [stack, fee, allocation, literal, status, input, lookup, cells, copying, formatting, packing, save, binary, arm] = runtime_methods()?;
     let [owner, tick, _, _, charge, fresh, text, io, read, handle, stream, append, cut, pack, filename, _, start, op, publish] = positions;
     if tick.1 != owner.1 + labels[0].len() { return Err(invalid(tick.1)); }
+    if owner.1 < end { return Err(invalid(owner.1)); }
+    compare_at("program.rs H::state", STATE.as_bytes(), &prefix[end..owner.1],
+        proved[..end].lines().count() + 1, end)?;
     compare_at("program.rs H::tick/p/take", stack.as_bytes(), &prefix[tick.1..charge.1], tick.0, tick.1)?;
     compare_at("program.rs H::charge", fee.as_bytes(), &prefix[charge.1..fresh.1], charge.0, charge.1)?;
     compare_at("program.rs H::fresh", allocation.as_bytes(), &prefix[fresh.1..text.1], fresh.0, fresh.1)?;
@@ -382,7 +509,21 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     compare_at("program.rs H::binary", binary.as_bytes(), &prefix[start.1..op.1], start.0, start.1)?;
     compare_at("program.rs H::op", arm.as_bytes(), &prefix[op.1..publish.1], op.0, op.1)?;
     if !prefix[publish.1..].starts_with(b"fn publish(&mut self,)->u64{\n") { return Err(invalid(publish.1)); }
-    Ok(())
+    // Every byte between the numeric code and the user marker has an owner.
+    // Use the projected lengths, not a search for launch/run in unverified text.
+    let buffers = include_str!("../crates/omega64lang-core/src/procedure_render/buffers.rs");
+    let binary = include_str!("../crates/omega64lang-core/src/procedure_render/binary.rs");
+    let (mut line, mut at) = publish;
+    for (subject, text) in [
+        ("program.rs H::publish", project_publish(buffers)?),
+        ("program.rs H::launch", project_launch(buffers)?),
+    ] {
+        let last = at.saturating_add(text.len()).min(prefix.len());
+        compare_at(subject, text.as_bytes(), &prefix[at..last], line, at)?;
+        line += text.lines().count();
+        at = last;
+    }
+    compare_at("program.rs H::run", project_run(binary)?.as_bytes(), &prefix[at..], line, at)
 }
 
 // verus-boundary ed902d1c393a66d67bff4505188289ee85402972a87f2b3f23425b0214617829 对同一输入和源图检查节点、用户区及整件重放，随后核对同一前缀中的独立运行时片段。
