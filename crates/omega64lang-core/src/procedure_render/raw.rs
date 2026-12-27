@@ -134,7 +134,7 @@ use crate::procedure::{Function,ReplayState};
 use crate::control::ReplayProgress;
 use crate::procedure_render::{self as render,Output,visit};
 verus! {
-spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H,end:&H)->bool {
+pub(super) closed spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H,end:&H)->bool {
     let q=path.v[at];
     let r=path.v[at+1];
     let a=q.active.vm;
@@ -149,13 +149,15 @@ spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,
     &&& exists |status:RawStatus| #[trigger] aligned(h,end,i,a.stack,a.fuel,a.frame.base,b.stack,b.fuel,&path.seg[at],&path.seg[at+1],status) && status.0.is_ok()
 }
 #[verifier::spinoff_prover]
-fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+pub(super) fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
     requires (i==25 || i==26), 0<=at<path.v.len()-1,
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
         record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
         path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
     ensures moved(fs,bytes,files,path,at,i,old(h),final(h)),
+        input(final(h),path.v[at+1]),site(fs,bytes,files,path.v[at],i),
+        final(h).files==old(h).files,final(h).budget==old(h).budget,
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];

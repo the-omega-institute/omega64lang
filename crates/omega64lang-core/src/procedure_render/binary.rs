@@ -729,6 +729,7 @@ fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u
         record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
         path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
     ensures moved(fs,bytes,files,path,at,i,old(h),final(h)),input(final(h),path.v[at+1]),
+        final(h).files==old(h).files,final(h).budget==old(h).budget,
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];
@@ -1241,7 +1242,7 @@ spec fn sliced(&self,end:&H)->bool {
     let issue=f>=4 && self.good(x) && y+z<=src.len() && d<=2000000;
     let built=issue && self.memory>=8*z;
     let push=built && f>4;
-    &&& end.budget==self.budget && end.pending==self.pending
+    &&& end.files==self.files && end.budget==self.budget && end.pending==self.pending
     &&& end.mode==self.mode && end.table==self.table && end.bytes==self.bytes
     &&& end.fuel+(if f<4 {f as int} else if push {5int}else{4int})==f
     &&& end.fault==if f<4 {1u8} else if !self.good(x) {8u8} else if y+z>src.len() {12u8}
@@ -1854,14 +1855,14 @@ pub(super) open spec fn text_result(&self,l:Seq<u8>,end:&H)->bool {
 }
 }
 verus! {
-spec fn text_status(h:&H,n:nat)->Answer {
+pub(super) open spec fn text_status(h:&H,n:nat)->Answer {
     if h.memory<8*n {Err(DataFault::Host(BufferFault::Heap(HeapFault::Cells)))}
     else if h.heap@.len()>2000000 {Err(DataFault::Host(BufferFault::Heap(HeapFault::Handles)))}
     else if h.fuel==0 {Err(DataFault::Output(Fault::Fuel))}
     else if h.stack@.len()==16384 {Err(DataFault::Output(Fault::Stack))}
     else {Ok(())}
 }
-spec fn text_done(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer,l:Seq<u8>)->bool {
+pub(super) open spec fn text_done(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,left:usize,out:Answer,l:Seq<u8>)->bool {
     let paid=8*l.len()<=h.memory;
     let made=paid && m.words().len()<=2000000;
     &&& h.text_result(l,end)
@@ -1904,7 +1905,7 @@ proof fn text_heap_agrees(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,a:Result<us
     }
 }
 #[verifier::spinoff_prover]
-proof fn text_join(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
+pub(super) proof fn text_join(h:&H,end:&H,m:&ReplayHeap,next:&ReplayHeap,s:Seq<ReplayWord>,t:Seq<ReplayWord>,
               bytes:Seq<u8>,start:usize,stop:usize,base:usize,f:usize,left:usize,out:Answer)
     requires h.admissible(),same(h,m,s,f),base<=s.len(),start<=stop<=bytes.len(),
         h.text_result(bytes.subrange(start as int,stop as int),end),next.valid(),
@@ -1957,6 +1958,23 @@ proof fn text_limits(q:&H,r:&H,l:Seq<u8>)
 {}
 }
 }
+
+verus! {
+// Same mode, input, heap, operand stack, fuel and output state before a
+// user statement. In particular saving a file is visible to the next op.
+spec fn state_linked(h:&H,q:RowPoint)->bool {
+    &&& input(h,q)
+    &&& h.files.view()==q.files && save::valid_files(q.files,h.budget)
+}
+spec fn route(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath)->bool {
+    &&& path.start.initial(fs,bytes,path.budget) && path.start.starts(fs,path.v,path.seg)
+    &&& record_run(fs,bytes,path.v,path.seg) && render::indexed(fs,bytes,files)
+}
+}
+
+#[path = "relay.rs"]
+mod relay;
+
 // The host wrapper supplies empty standard-library values. The one
 // sentinel word vector is present before the first call to fresh.
 mod startup {
@@ -1991,7 +2009,7 @@ verus! {
 // of actually running its startup with any successful replay initialization
 // for these same bytes. Slot zero is the sentinel on both sides.
 #[verifier::spinoff_prover]
-fn start_self(fs:&[Function], source:&[u8], root:&ReplayStart) -> (h:H)
+pub(super) fn start_self(fs:&[Function], source:&[u8], Ghost(root):Ghost<ReplayStart>) -> (h:H)
     requires source@.len() <= 524288, root.initial(fs@,source@,500000000),
     ensures h.boot_loaded(source@), h.ready(),
         same(&h,&root.heap,root.stack@,root.fuel),

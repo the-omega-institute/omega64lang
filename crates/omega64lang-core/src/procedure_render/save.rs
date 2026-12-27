@@ -1,6 +1,7 @@
 //! File names, the two bootstrap outputs and their in-memory snapshots.
 //! The host maps the two keys to a string map. Publication is separate.
 use super::{H, from_point, site, same, packed, correspondence};
+use super::state_linked as input;
 use alloc::vec::Vec;
 use vstd::prelude::*;
 use crate::control::{ReplayWord,Fault,values};
@@ -258,7 +259,7 @@ spec fn aligned(h:&H,e:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,t:Seq<ReplayWo
 #[verifier::spinoff_prover]
 proof fn compare(h:&H,e:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize,t:Seq<ReplayWord>,left:usize,
           v:ReplayFiles,z:ReplayFiles,r:Answer)
-    requires frame(h,m,s,f,b,v),h.stored(e),usize::BITS==64,
+    requires frame(h,m,s,f,b,v),h.stored(e),r.is_ok() || usize::BITS==64,
         procedure::save_commit(m,b,s,f,ARTIFACT_LIMIT,v,t,left,z,r),
     ensures aligned(h,e,m,s,f,t,left,v,z,r),
 {
@@ -299,10 +300,6 @@ use crate::procedure::{Function,PRIMITIVES,Operation,ReplayState};
 use crate::control::ReplayProgress;
 use crate::procedure_render::{self as render,Output,visit};
 verus! {
-spec fn input(h:&H,q:RowPoint)->bool {
-    &&& h.mode==3 && h.fault==0 && h.table==0 && valid_files(q.files,h.budget) && h.files.view()==q.files
-    &&& same(h,&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)
-}
 #[verifier::spinoff_prover]
 proof fn prior(fs:Seq<Function>,bytes:Seq<u8>,q:RowPoint,r:RowPoint)
     requires q.vm_step(fs,bytes,r), q.active.kind(fs)==Kind::Op(24),
@@ -330,7 +327,7 @@ proof fn prior(fs:Seq<Function>,bytes:Seq<u8>,q:RowPoint,r:RowPoint)
     assert(procedure::save_plan(m,k,d,ARTIFACT_LIMIT,q.files.present())==Ok((f.nodes,f.bytes@)));
     assert(boot(m.words()[k as int]@));
 }
-spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H,end:&H)->bool {
+pub(super) closed spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H,end:&H)->bool {
     let q=path.v[at];
     let r=path.v[at+1];
     let a=q.active.vm;
@@ -345,13 +342,15 @@ spec fn moved(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,
     &&& aligned(h,end,&q.heaps.last(),a.stack,a.fuel,b.stack,b.fuel,q.files,r.files,Ok(()))
 }
 #[verifier::spinoff_prover]
-fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+pub(super) fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
-    requires i==24, usize::BITS==64, 0<=at<path.v.len()-1,
+    requires i==24, 0<=at<path.v.len()-1,
         path.start.initial(fs,bytes,path.budget),path.start.starts(fs,path.v,path.seg),
         record_run(fs,bytes,path.v,path.seg),render::indexed(fs,bytes,files),
         path.v[at].active.kind(fs)==Kind::Op(i),input(old(h),path.v[at]),
     ensures moved(fs,bytes,files,path,at,i,old(h),final(h)),
+        input(final(h),path.v[at+1]),site(fs,bytes,files,path.v[at],i),
+        final(h).budget<=old(h).budget,final(h).files.view()!=old(h).files.view(),
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];

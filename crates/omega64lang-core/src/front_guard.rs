@@ -70799,6 +70799,96 @@ impl SumPart {
         } else {self.steps(fs,id,9,10)}
     }
 
+    // At the first join either return zero or carry b+1 into the shift test.
+    #[verifier::spinoff_prover]
+    proof fn zero_entry_test(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_entry_steps(fs,id),
+            self.at[0].active.vm.frame.pc == 0,self.at[0].active.slots.len() == 18,
+        ensures ({
+            let x = self.at[0].active;
+            let b = x.slots[1].value;
+            let y = self.at[12].active;
+            &&& self.trial_start_taken(7) == (b & b.wrapping_add(1) != 0)
+            &&& if self.trial_start_taken(7) {
+                &&& y.vm.frame.pc == 12 && x.vm.fuel == y.vm.fuel+14
+                &&& y.slots.len() == 18 && y.slots[0] == x.slots[0] && y.slots[1] == x.slots[1]
+                &&& y.slots[16].value == b.wrapping_add(1)
+            } else {
+                &&& x.vm.fuel == self.at[10].active.vm.fuel+15
+                &&& self.at[10].active.vm.stack.last().value == 0
+            }
+        }),
+    {
+        reveal(SumPart::zero_entry_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        c.zero_op(fs,id,0);
+        c.zero_op(fs,id,1);
+        c.zero_op(fs,id,2);
+        c.zero_op(fs,id,3);
+        let l = c.at[0].active.slots;
+        let b = l[1].value;
+        assert(c.at[4].active.slots[16].value == b.wrapping_add(1));
+        assert(c.at[4].active.slots[1] == l[1]);
+        c.zero_op(fs,id,4);
+        c.zero_op(fs,id,5);
+        c.zero_op(fs,id,6);
+        let test = c.at[7].active;
+        assert(test.vm.frame.pc == 7 && test.vm.fuel+13 == c.at[0].active.vm.fuel);
+        assert(test.vm.stack.last().value == b & b.wrapping_add(1));
+        assert(code[7].kind == Kind::If(9));
+        let next = c.at[if c.trial_start_taken(7) {8int} else {9int}].active;
+        assert(next.vm.fuel+1 == test.vm.fuel && next.slots == test.slots);
+        if c.trial_start_taken(7) {
+            assert(code[8].kind == Kind::Else(12));
+        } else {c.zero_op(fs,id,9);}
+    }
+
+    // The high bit selects saturation or the doubled word. Both branches
+    // reach the same PC and pay the same number of ticks.
+    #[verifier::spinoff_prover]
+    proof fn zero_entry_twice(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_entry_steps(fs,id),
+            self.trial_start_taken(7),self.at[12].active.vm.frame.pc == 12,
+            self.at[12].active.slots.len() == 18,self.at[12].active.slots[1].value > 0,
+            self.at[12].active.slots[16].value == self.at[12].active.slots[1].value.wrapping_add(1),
+        ensures ({
+            let x = self.at[12].active;
+            let b = x.slots[1].value;
+            let y = self.at[30].active;
+            &&& y.vm.frame.pc == 30 && x.vm.fuel == y.vm.fuel+23
+            &&& zero_setup(y.slots) && y.slots[0] == x.slots[0] && y.slots[1] == x.slots[1]
+            &&& y.slots[4].value == if b >> 63 == 0 {b << 1} else {u64::MAX}
+        }),
+    {
+        reveal(SumPart::zero_entry_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        c.zero_op(fs,id,12);
+        c.zero_op(fs,id,13);
+        c.zero_op(fs,id,14);
+        c.zero_op(fs,id,15);
+        c.zero_op(fs,id,16);
+        c.zero_op(fs,id,17);
+        c.zero_op(fs,id,18);
+        c.zero_op(fs,id,19);
+        assert(zero_setup(c.at[20].active.slots));
+        c.zero_op(fs,id,20);
+        c.zero_op(fs,id,21);
+        c.zero_op(fs,id,22);
+        assert(c.at[23].active.vm.stack.last().value == c.at[12].active.slots[1].value >> 63);
+        assert(code[23].kind == Kind::If(27));
+        if c.trial_start_taken(23) {
+            c.zero_op(fs,id,24);
+            c.zero_op(fs,id,25);
+            assert(code[26].kind == Kind::Else(30));
+        } else {
+            c.zero_op(fs,id,27);
+            c.zero_op(fs,id,28);
+            assert(code[29].kind == Kind::End(None));
+        }
+    }
+
     #[verifier::spinoff_prover]
     proof fn zero_entry(self,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_entry_steps(fs,id),
@@ -70821,43 +70911,14 @@ impl SumPart {
     {
         reveal(SumPart::zero_entry_steps);
         let c = self;
-        let code = fs[id as int].code@;
-        c.zero_op(fs,id,0);
-        c.zero_op(fs,id,1);
-        c.zero_op(fs,id,2);
-        c.zero_op(fs,id,3);
-        c.zero_op(fs,id,4);
-        c.zero_op(fs,id,5);
-        c.zero_op(fs,id,6);
-        assert(code[7].kind == Kind::If(9));
+        c.zero_entry_test(fs,id);
         if c.trial_start_taken(7) {
-            assert(code[8].kind == Kind::Else(12));
-            c.zero_op(fs,id,12);
-            c.zero_op(fs,id,13);
-            c.zero_op(fs,id,14);
-            c.zero_op(fs,id,15);
-            c.zero_op(fs,id,16);
-            c.zero_op(fs,id,17);
-            c.zero_op(fs,id,18);
-            c.zero_op(fs,id,19);
-            c.zero_op(fs,id,20);
-            c.zero_op(fs,id,21);
-            c.zero_op(fs,id,22);
-            assert(code[23].kind == Kind::If(27));
-            if c.trial_start_taken(23) {
-                c.zero_op(fs,id,24);
-                c.zero_op(fs,id,25);
-                assert(code[26].kind == Kind::Else(30));
-            } else {
-                c.zero_op(fs,id,27);
-                c.zero_op(fs,id,28);
-                assert(code[29].kind == Kind::End(None));
-            }
+            c.zero_entry_twice(fs,id);
             c.zero_op(fs,id,30);
             c.zero_op(fs,id,31);
             c.zero_op(fs,id,32);
             c.zero_op(fs,id,33);
-        } else {c.zero_op(fs,id,9);}
+        }
     }
 
     #[verifier::opaque]

@@ -59,8 +59,9 @@ Decoding, stderr and process termination rely on the host.
 ID 24 checks the data handle first, then the name. The
 [save model](crates/omega64lang-core/src/procedure_render/save.rs) checks
 the general name grammar separately. Replay agrees on the two bootstrap
-names, with two operands, matching queued files, a 64-bit target and the
-remaining part of the original 48 MiB budget. The 16 MiB per-file limit
+names, with two operands, matching queued files and the
+remaining part of the original 48 MiB budget. Success establishes valid
+indices. Failure classification still assumes a 64-bit target. The 16 MiB per-file limit
 precedes duplicate detection. Duplicates spend no bytes. A nonbyte stops
 packing after the budget debit and leaves the queue intact. A successful
 save queues a snapshot. String conversion, map operations and publication
@@ -74,14 +75,30 @@ A segment seal failure belongs to replay alone.
 ID 27 reads the mode with an empty or nonempty frame. Dispatch and push
 each cost one tick. The local rule checks available fuel before stack
 capacity. A recorded mode 3 path has at most 16,257 words, so the full
-16,384-word boundary is a local case. The audit checks the entire dispatch
-up to the declaration of `publish`, including the diagnostic for an invalid
-ID. The dispatch proof assumes an ID between 0 and 27.
-Establishing the first input and loading a table remain separate obligations.
-The host locates each range in the
+16,384-word boundary is a local case. The audit compares the complete runtime
+through the start of the user functions. It covers dispatch, including the
+invalid-ID diagnostic, startup, the result check and publication. The dispatch
+proof assumes an ID between 0 and 27. The host locates each range in the
 generated format, projects fault returns into diagnostics and process exit,
-and strips proof text. Other methods, segment checks, rustc and OS
-effects are outside this method proof.
+and strips proof text.
+
+The startup model distinguishes four command lines and immediate or deferred
+table reads. In self mode it connects a successful read to the initial replay
+stack, heap, files and budgets for the same bytes. The return check uses the
+stack and files left by the user program. The publication model accounts for
+staging retries, the first failed write, commit and cleanup requests using
+the supplied host results. It does not guarantee filesystem effects. The
+correspondence of user steps, segment checks, decoding, rustc and the host
+operations need their own evidence.
+
+The [self-mode proof](crates/omega64lang-core/src/procedure_render/relay.rs)
+starts with a successful audit of both files, a source of at most 524288 bytes
+and a budget of 500000000 ticks. Given function IDs, instruction positions
+and local slots matching each edge of the same replay, it runs the verified
+methods on one machine from startup to the publication request. It keeps
+the stack, heap, files, fuel and output allowance across calls and returns.
+It does not construct the observations, prove every failure path or replace
+the host check of the runtime prefix.
 
 The same audit checks [eighteen buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
 against logical cells, including range and equality checks. In mode 3,
