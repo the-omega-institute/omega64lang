@@ -2414,3 +2414,5 @@ fn runtime_method_requires_the_same_shrink_target_and_no_extra_statements() {
         assert!(project(&changed).is_err());
     }
 }
+
+mod leaf_scalars;
