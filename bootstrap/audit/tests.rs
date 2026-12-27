@@ -2348,3 +2348,5 @@ fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
         assert!(err.starts_with("program.rs: byte "), "{err}");
     }
 }
+
+mod leaf_scalars;
