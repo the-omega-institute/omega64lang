@@ -76019,6 +76019,10 @@ mod leaf_buffers;
 
 #[cfg(verus_keep_ghost)]
 mod mode_launch;
+mod leaf_rows_code;
+pub use leaf_rows_code::{check_rows, RowWriters};
+#[cfg(verus_keep_ghost)]
+mod leaf_rows;
 
 mod leaf_text_code;
 pub use leaf_text_code::{check_texts, Texts};
