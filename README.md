@@ -92,24 +92,24 @@ correspondence of user steps, segment checks, decoding, rustc and the host
 operations need their own evidence.
 
 The [self-mode proof](crates/omega64lang-core/src/procedure_render/relay.rs)
-starts with a successful audit of both files, a source of at most 524288 bytes
-and a budget of 500000000 ticks. Given function IDs, instruction positions
-and local slots matching each edge of the same replay, it runs the verified
-methods on one machine from startup to the publication request. It keeps
-the stack, heap, files, fuel and output allowance across calls and returns.
-It does not construct the observations, prove every failure path or replace
-the host check of the runtime prefix.
+runs a finite prefix from the last function, zeroed locals, at most 524288
+source bytes and 500000000 ticks. It needs an audit witness and the number
+of successful edges in that prefix. The current instruction and stack
+determine local writes, branch targets and call arguments. Each nested return
+restores the caller's slots and resumes just after its call. One machine
+retains the stack, heap, output allowance and files throughout.
 
-For a failed instruction the observations include that final attempt.
-At root return or file comparison only the prefix is required. The proof
-keeps the effects of arguments already taken. A save
-that encounters a non-byte element spends the output allowance for the
-data even though it queues no file. This case assumes a 64-bit target
-and a recognized bootstrap name when the name and data handles are valid
-and at least three ticks remain. Replay also enforces a call limit and
-seals segments. A refusal there can leave the generated machine without
-a runtime fault. On a zero root return it can request publication with
-one file while the receiver checks both files byte for byte.
+On a drive failure the resulting frame determines whether to attempt
+the next instruction or finish the root. Argument pops already paid for
+stay in effect. A save encountering a non-byte element spends the output
+allowance for the data even though it queues no file. A failing save
+assumes a 64-bit target and, when both handles are valid and at least
+three ticks remain, a recognized bootstrap name. Replay may also refuse
+a call depth or a segment seal while the runtime has no fault. On a zero
+root return the runtime can request publication with one file, while
+the receiver checks both files in full. The proof leaves the prefix
+length, the host comparison of the runtime prelude and filesystem
+effects to separate checks.
 
 The same audit checks [eighteen buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
 against logical cells, including range and equality checks. In mode 3,

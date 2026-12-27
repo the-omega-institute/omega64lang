@@ -261,7 +261,50 @@ proof fn row_judged(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain) -> (
     q
 }
 
+/// Save the prefix and append the operation name from the first field.
+#[verifier::spinoff_prover]
+proof fn row_outside_name(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, word: u64, s: Seq<u8>)
+    -> (b: Plain)
+    requires row_code(fs, bytes, w), staged(p, w, 213), held(p.h, p.l[0]),
+        0 < p.h[p.l[0] as int].len(), p.h[p.l[0] as int][0] == word, held(p.h, word),
+        p.h[word as int] == cells(s), p.h.len() < u64::MAX,
+    ensures p.leads(fs, bytes, Turn::Go(b)),
+        b == (Plain { pc: 220, l: p.l.update(12, p.h.len() as u64), h: p.h.push(cells(INVALID@ + s)),
+            used: p.used + 8 + s.len(), paid: p.paid + 12, ..p }),
+{
+    let v = p.h.len() as u64;
+    assert(INVALID@.len() == 8 && cells(INVALID@).len() == 8 && cells(s).len() == s.len());
+    cells_add(INVALID@, s);
+    let one = INVALID@ + s;
+    let a = Plain { pc: 215, l: p.l.update(12, v), h: p.h.push(cells(INVALID@)), used: p.used + 8,
+        paid: p.paid + 2, ..p };
+    assert(p.run(fs, bytes, 2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 3); }
+    let b = Plain { pc: 220, h: p.h.push(cells(one)), used: a.used + s.len(), paid: a.paid + 10, ..a };
+    assert(ext_equal(a.h.update(v as int, cells(one)), b.h));
+    assert(a.run(fs, bytes, 5) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 6); }
+    p.follow(fs, bytes, a, Turn::Go(b));
+    b
+}
+
+/// Appending the suffix pays for both the literal and its copy.
+#[verifier::spinoff_prover]
+proof fn row_outside_suffix(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, b: Plain, s: Seq<u8>)
+    -> (c: Plain)
+    requires row_code(fs, bytes, w), staged(b, w, 220), held(b.h, b.l[12]),
+        b.h[b.l[12] as int] == cells(s), b.h.len() < u64::MAX,
+    ensures b.leads(fs, bytes, Turn::Go(c)), c == (Plain { pc: 223, paid: b.paid + 5, used: b.used + 28,
+        h: b.h.push(cells(OPERANDS@)).update(b.l[12] as int, cells(s + OPERANDS@)), ..b }),
+{
+    assert(OPERANDS@.len() == 14 && cells(OPERANDS@).len() == 14);
+    cells_add(s, OPERANDS@);
+    let c = Plain { pc: 223, paid: b.paid + 5, used: b.used + 28,
+        h: b.h.push(cells(OPERANDS@)).update(b.l[12] as int, cells(s + OPERANDS@)), ..b };
+    assert(b.run(fs, bytes, 3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 4); }
+    c
+}
+
 /// The message that repeats the name of the operation.
+#[verifier::spinoff_prover]
 proof fn row_outside(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, word: u64, s: Seq<u8>)
     -> (r: (u64, Plain))
     requires helper_code(fs, bytes, w), row_code(fs, bytes, w), staged(p, w, 213), held(p.h, p.l[0]),
@@ -273,23 +316,10 @@ proof fn row_outside(fs: Seq<Function>, bytes: Seq<u8>, w: Parser, p: Plain, wor
 {
     let e = Words::Empty;
     let v = p.h.len() as u64;
-    assert(INVALID@.len() == 8 && OPERANDS@.len() == 14);
-    assert(cells(INVALID@).len() == 8 && cells(OPERANDS@).len() == 14 && cells(s).len() == s.len());
-    cells_add(INVALID@, s);
-    cells_add(INVALID@ + s, OPERANDS@);
     let one = INVALID@ + s;
     let two = one + OPERANDS@;
-    let a = Plain { pc: 215, l: p.l.update(12, v), h: p.h.push(cells(INVALID@)), used: p.used + 8,
-        paid: p.paid + 2, ..p };
-    assert(p.run(fs, bytes, 2) == Turn::Go(a)) by { reveal_with_fuel(Plain::run, 3); }
-    let b = Plain { pc: 220, h: p.h.push(cells(one)), used: a.used + s.len(), paid: a.paid + 10, ..a };
-    assert(a.h.update(v as int, cells(one)) =~= b.h);
-    assert(a.run(fs, bytes, 5) == Turn::Go(b)) by { reveal_with_fuel(Plain::run, 6); }
-    p.follow(fs, bytes, a, Turn::Go(b));
-    let c = Plain { pc: 223, h: p.h.push(cells(two)).push(cells(OPERANDS@)), used: b.used + 28,
-        paid: b.paid + 5, ..b };
-    assert(b.h.push(cells(OPERANDS@)).update(v as int, cells(two)) =~= c.h);
-    assert(b.run(fs, bytes, 3) == Turn::Go(c)) by { reveal_with_fuel(Plain::run, 4); }
+    let b = row_outside_name(fs, bytes, w, p, word, s);
+    let c = row_outside_suffix(fs, bytes, w, b, one);
     p.follow(fs, bytes, b, Turn::Go(c));
     let d = Plain { pc: 225, x: Words::Put(p.l[4], Box::new(Words::Put(v, Box::new(e)))), paid: c.paid + 2, ..c };
     assert(c.run(fs, bytes, 2) == Turn::Go(d)) by { reveal_with_fuel(Plain::run, 3); }

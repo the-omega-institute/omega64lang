@@ -17574,6 +17574,89 @@ impl SumPart {
 }
 
 impl SumPart {
+    // Each two-bit contribution leaves the two handles below the
+    // partial key. The cost is cumulative from the entry at PC 7.
+    spec fn digit_state(self,p:int,cost:int) -> bool {
+        let a = self.at[7];
+        let b = self.at[p];
+        let l = a.active.slots;
+        let s = b.active.vm.stack;
+        &&& a.heaps == b.heaps && a.callers == b.callers && b.active.slots == l
+        &&& b.active.id == a.active.id && b.active.vm.frame.pc == p
+        &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+        &&& b.active.vm.frame.base == a.active.vm.frame.base
+        &&& b.active.vm.fuel+cost == a.active.vm.fuel
+        &&& s == a.active.vm.stack.push(l[0]).push(l[1]).push(s.last())
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn digit_key_high(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63,
+        ensures self.digit_state(16,18), ({
+            let l = self.at[7].active.slots;
+            self.at[16].active.vm.stack.last().value == (((l[2].value >> l[6].value) & 3u64) << 4u64)
+        }),
+    {
+        self.digit_op(fs,id,7);
+        self.digit_op(fs,id,8);
+        self.digit_op(fs,id,9);
+        self.digit_op(fs,id,10);
+        self.digit_op(fs,id,11);
+        self.digit_op(fs,id,12);
+        self.digit_op(fs,id,13);
+        self.digit_op(fs,id,14);
+        self.digit_op(fs,id,15);
+        let l = self.at[7].active.slots;
+        let s = self.at[16].active.vm.stack;
+        assert(ext_equal(s,self.at[7].active.vm.stack.push(l[0]).push(l[1]).push(s.last())));
+        assert(self.at[16].active.vm.fuel+18 == self.at[7].active.vm.fuel);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn digit_key_middle(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63, self.digit_state(16,18),
+        ensures self.digit_state(24,38), ({
+            let l = self.at[7].active.slots;
+            self.at[24].active.vm.stack.last().value == self.at[16].active.vm.stack.last().value
+                | (((l[3].value >> l[6].value) & 3u64) << 2u64)
+        }),
+    {
+        self.digit_op(fs,id,16);
+        self.digit_op(fs,id,17);
+        self.digit_op(fs,id,18);
+        self.digit_op(fs,id,19);
+        self.digit_op(fs,id,20);
+        self.digit_op(fs,id,21);
+        self.digit_op(fs,id,22);
+        self.digit_op(fs,id,23);
+        let l = self.at[7].active.slots;
+        let s = self.at[24].active.vm.stack;
+        assert(ext_equal(s,self.at[7].active.vm.stack.push(l[0]).push(l[1]).push(s.last())));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn digit_key_low(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63, self.digit_state(24,38),
+        ensures self.digit_state(30,53), ({
+            let l = self.at[7].active.slots;
+            self.at[30].active.vm.stack.last().value == self.at[24].active.vm.stack.last().value
+                | ((l[4].value >> l[6].value) & 3u64)
+        }),
+    {
+        self.digit_op(fs,id,24);
+        self.digit_op(fs,id,25);
+        self.digit_op(fs,id,26);
+        self.digit_op(fs,id,27);
+        self.digit_op(fs,id,28);
+        self.digit_op(fs,id,29);
+        let l = self.at[7].active.slots;
+        let s = self.at[30].active.vm.stack;
+        assert(ext_equal(s,self.at[7].active.vm.stack.push(l[0]).push(l[1]).push(s.last())));
+    }
+
     /// At get, the caller's stack is followed by destination, table and
     /// the exact key. The shift count comes from the running counter.
     #[verifier::spinoff_prover]
@@ -17595,29 +17678,9 @@ impl SumPart {
             &&& s.last().value == 48+k && k < 64
         }),
     {
-        self.digit_op(fs,id,7);
-        self.digit_op(fs,id,8);
-        self.digit_op(fs,id,9);
-        self.digit_op(fs,id,10);
-        self.digit_op(fs,id,11);
-        self.digit_op(fs,id,12);
-        self.digit_op(fs,id,13);
-        self.digit_op(fs,id,14);
-        self.digit_op(fs,id,15);
-        self.digit_op(fs,id,16);
-        self.digit_op(fs,id,17);
-        self.digit_op(fs,id,18);
-        self.digit_op(fs,id,19);
-        self.digit_op(fs,id,20);
-        self.digit_op(fs,id,21);
-        self.digit_op(fs,id,22);
-        self.digit_op(fs,id,23);
-        self.digit_op(fs,id,24);
-        self.digit_op(fs,id,25);
-        self.digit_op(fs,id,26);
-        self.digit_op(fs,id,27);
-        self.digit_op(fs,id,28);
-        self.digit_op(fs,id,29);
+        self.digit_key_high(fs,id);
+        self.digit_key_middle(fs,id);
+        self.digit_key_low(fs,id);
         self.digit_op(fs,id,30);
         self.digit_op(fs,id,31);
         let l = self.at[7].active.slots;
@@ -62549,6 +62612,55 @@ impl ClockTailTrace {
         assert(ext_equal(z[14].active.slots,z[0].active.slots.update(0,z[14].active.slots[0])));
     }
 
+    // PC 16..19 updates the selector, leaving the operand stack intact.
+    #[verifier::spinoff_prover]
+    proof fn middle_first_mask(self,fs:Seq<Function>,t:usize,neg:usize)
+        requires tail_code(fs,t,neg),self.code.steps(fs,t,16,25),
+            self.code.at[16].active.vm.frame.pc == 16,self.code.at[16].active.slots.len() == 4,
+        ensures ({
+            let a = self.code.at[16].active;
+            let b = self.code.at[20].active;
+            &&& b.vm.frame.pc == 20 && b.vm.stack == a.vm.stack
+            &&& a.vm.fuel == b.vm.fuel+7
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == a.slots[0].value | 16640u64
+        }),
+    {
+        let z = self.code.at;
+        self.op(fs,t,neg,16);
+        self.op(fs,t,neg,17);
+        self.op(fs,t,neg,18);
+        assert(z[19].active.vm.stack.last().value == z[16].active.slots[0].value | 16640u64);
+        self.op(fs,t,neg,19);
+        assert(ext_equal(z[20].active.vm.stack,z[16].active.vm.stack));
+    }
+
+    // PC 20..24 leaves the prefix test on top for the conditional at PC 25.
+    #[verifier::spinoff_prover]
+    proof fn middle_first_test(self,fs:Seq<Function>,t:usize,neg:usize)
+        requires tail_code(fs,t,neg),self.code.steps(fs,t,16,25),
+            self.code.at[20].active.vm.frame.pc == 20,self.code.at[20].active.slots.len() == 4,
+        ensures ({
+            let a = self.code.at[20].active;
+            let b = self.code.at[25].active;
+            let p = a.slots[3].value;
+            &&& b.vm.frame.pc == 25 && b.vm.stack.drop_last() == a.vm.stack
+            &&& a.vm.fuel == b.vm.fuel+11 && b.slots == a.slots
+            &&& self.code.trial_start_taken(25) == (p & p.wrapping_sub(1) != 0)
+        }),
+    {
+        let z = self.code.at;
+        let p = z[20].active.slots[3].value;
+        self.op(fs,t,neg,20);
+        self.op(fs,t,neg,21);
+        self.op(fs,t,neg,22);
+        self.op(fs,t,neg,23);
+        assert(z[24].active.vm.stack.last().value == p.wrapping_sub(1));
+        self.op(fs,t,neg,24);
+        assert(z[25].active.vm.stack.last().value == p & p.wrapping_sub(1));
+        assert(ext_equal(z[25].active.vm.stack.drop_last(),z[20].active.vm.stack));
+    }
+
     #[verifier::spinoff_prover]
     proof fn middle_first(self,fs:Seq<Function>,t:usize,neg:usize)
         requires tail_code(fs,t,neg),self.steps(fs,t,neg),self.code.trial_start_taken(15),
@@ -62566,17 +62678,9 @@ impl ClockTailTrace {
     {
         reveal(ClockTailTrace::steps);
         let z = self.code.at;
-        self.op(fs,t,neg,16);
-        self.op(fs,t,neg,17);
-        self.op(fs,t,neg,18);
-        self.op(fs,t,neg,19);
-        self.op(fs,t,neg,20);
-        self.op(fs,t,neg,21);
-        self.op(fs,t,neg,22);
-        self.op(fs,t,neg,23);
-        self.op(fs,t,neg,24);
+        self.middle_first_mask(fs,t,neg);
+        self.middle_first_test(fs,t,neg);
         self.flag(fs,t,neg,25,4096);
-        assert(ext_equal(z[31].active.vm.stack,z[16].active.vm.stack));
         assert(ext_equal(z[31].active.slots,z[16].active.slots.update(0,z[31].active.slots[0])));
     }
 
