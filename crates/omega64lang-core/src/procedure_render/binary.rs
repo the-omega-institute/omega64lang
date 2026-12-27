@@ -811,6 +811,7 @@ fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
         path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
         same(final(h),&stop.heap,stop.stack,stop.fuel), !input(final(h),path.v.last()),
+        final(h).files==old(h).files,final(h).budget==old(h).budget,
 {
     let ghost q=path.v.last();
     let ghost a=q.active.vm;
@@ -1002,7 +1003,7 @@ spec fn edit_result(&self,new:&H,i:u64)->bool {
     let drop=if f<2 {0int}else if f==2 || right {1int}else{2int};
     &&& new.stack@==self.stack@.take(n-drop)
     &&& new.fuel as int+(if f<3 {f as int}else if right {2int}else{3int})==f
-    &&& new.budget==self.budget && new.pending==self.pending
+    &&& new.files==self.files && new.budget==self.budget && new.pending==self.pending
     &&& new.table==self.table && new.mode==self.mode && new.bytes==self.bytes
     &&& if f<3 || right || !self.good(x) {
         &&& new.fault==if f<2 {1u8} else if right {8u8} else if f==2 {1u8} else {8u8}
@@ -1473,7 +1474,7 @@ spec fn printed(&self,end:&H)->bool {
     let x=s[s.len()-2];
     let y=s.last();
     let f=self.fuel;
-    &&& self.budget==end.budget && self.pending==end.pending
+    &&& self.files==end.files && self.budget==end.budget && self.pending==end.pending
     &&& self.mode==end.mode && self.bytes==end.bytes && self.table==end.table
     &&& end.fuel+(if f<3 {f as int}else{3int})==f
     &&& end.stack@==s.take(s.len()-self.print_pops())

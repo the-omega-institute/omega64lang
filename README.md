@@ -100,6 +100,17 @@ the stack, heap, files, fuel and output allowance across calls and returns.
 It does not construct the observations, prove every failure path or replace
 the host check of the runtime prefix.
 
+For a failed instruction the observations include that final attempt.
+At root return or file comparison only the prefix is required. The proof
+keeps the effects of arguments already taken. A save
+that encounters a non-byte element spends the output allowance for the
+data even though it queues no file. This case assumes a 64-bit target
+and a recognized bootstrap name when the name and data handles are valid
+and at least three ticks remain. Replay also enforces a call limit and
+seals segments. A refusal there can leave the generated machine without
+a runtime fault. On a zero root return it can request publication with
+one file while the receiver checks both files byte for byte.
+
 The same audit checks [eighteen buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
 against logical cells, including range and equality checks. In mode 3,
 handles 4 and 5 store words. In other modes they store bytes, so a write

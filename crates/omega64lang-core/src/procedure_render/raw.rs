@@ -181,7 +181,12 @@ pub(super) fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
         compare(old(h),h,i,a.stack,a.fuel,a.frame.base,b.stack,b.fuel,u,v,status);
     }
 }
-spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:Stopped,
+// Sealing is a replay obligation. At five ticks the generated code also
+// runs out of fuel while pushing, but this is a separate diagnosis.
+pub(super) open spec fn seal(op:Operation)->bool {
+    matches!(op,Operation::Raw((Err(DataFault::Host(_)),_)))
+}
+pub(super) closed spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:Stopped,
         id:usize,pos:usize,op:Operation,i:usize,h:&H,end:&H)->bool {
     let q=path.v.last();
     let a=q.active.vm;
@@ -197,13 +202,24 @@ spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:
     }
 }
 #[verifier::spinoff_prover]
-fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+pub(super) fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
     requires (i==25 || i==26),path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
         render::indexed(fs,bytes,files),
         path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
+        old(h).changed(final(h),i as u64),
+        !seal(op) ==> final(h).fault==1,
+        final(h).fault!=0 ==> same(final(h),&stop.heap,stop.stack,stop.fuel),
+        seal(op) ==> ({
+            let s=path.v.last().active.vm.stack;
+            &&& stop.segment==path.seg.last() && stop.fuel+5==old(h).fuel
+            &&& stop.stack==s.take(s.len()-4) && stop.heap==path.v.last().heaps.last()
+            &&& if old(h).fuel==5 {final(h).fault==1 && final(h).fuel==0}
+                else {final(h).fault==0 && final(h).fuel+1==stop.fuel &&
+                    final(h).stack@==values(stop.stack).push(final(h).stack@.last())}
+        }),
 {
     let ghost q=path.v.last();
     let ghost a=q.active.vm;
@@ -222,6 +238,11 @@ fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
         if let Operation::Raw(ans)=op {
             assert(ans.0.is_err());
             compare(old(h),h,i,a.stack,a.fuel,a.frame.base,stop.stack,stop.fuel,&path.seg.last(),&stop.segment,ans);
+            if seal(op) {
+                let n=a.stack.len()-4;
+                assert(a.fuel>=5 && stop.stack==a.stack.take(n));
+                assert(ext_equal(values(stop.stack),values(a.stack).take(n)));
+            }
         } else {
             assert(false);
         }

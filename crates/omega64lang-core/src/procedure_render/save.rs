@@ -213,7 +213,7 @@ verus!{
 }
 }
 verus!{
-spec fn condition(m:&ReplayHeap,s:Seq<ReplayWord>,f:usize)->bool {
+pub(super) open spec fn condition(m:&ReplayHeap,s:Seq<ReplayWord>,f:usize)->bool {
     let k=s[s.len()-2].value as int;
     let x=s.last().value as int;
     f>=3 && 0<x<m.words().len() && 0<k<m.words().len() ==> boot(m.words()[k]@)
@@ -369,7 +369,7 @@ pub(super) fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
         compare(old(h),h,&q.heaps.last(),a.stack,a.fuel,a.frame.base,b.stack,b.fuel,q.files,r.files,Ok(()));
     }
 }
-spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:Stopped,
+pub(super) closed spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:Stopped,
         id:usize,pos:usize,op:Operation,i:usize,h:&H,end:&H)->bool {
     let q=path.v.last();
     let a=q.active.vm;
@@ -385,7 +385,7 @@ spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:
     }
 }
 #[verifier::spinoff_prover]
-fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
+pub(super) fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(stop):Ghost<Stopped>,
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
     requires i==24,usize::BITS==64,path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
@@ -393,6 +393,12 @@ fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
         ({let q=path.v.last();condition(&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)}),
         path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
+        old(h).stored(final(h)),final(h).fault!=0,
+        same(final(h),&stop.heap,stop.stack,stop.fuel),
+        final(h).files==old(h).files,final(h).budget<=old(h).budget,
+        final(h).budget+(if final(h).fault==5 {
+            old(h).heap@[old(h).stack@.last() as int]@.len() as int
+        }else{0int})==old(h).budget,
 {
     let ghost q=path.v.last();
     let ghost a=q.active.vm;
