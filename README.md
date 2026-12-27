@@ -26,20 +26,50 @@ Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
 Before rustc builds each generation, the auditor compares the emitted
-stack and fuel methods and the numeric dispatch through its return with
+stack, fuel, allocation and handle methods and dispatch through ID 21 with
 an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
 Verus checks operation IDs 0 through 11, including operand order, fuel,
 short stacks and division by zero. With two operands, the result matches
-`physical_binary` in the replay proof. The host locates each range in the
+`physical_binary` in the replay proof. For ID 12, the model and the real
+`buffer_step` agree on the first fault, fuel, heap and returned handle for a
+valid frame with matching initial state. A failed push retains the newly
+allocated buffer. For IDs 13 through 15 the same state drives length, read
+and write. Given enough operands in the frame, mode 3 and no pending table load
+(`table == 0`), the proof compares the stack, provenance, fuel, first fault
+and heap with `buffer_step`. Given the indexed source and a replay path,
+the proof locates each call at the current instruction. For IDs 16 through
+18 it compares dispatch with `buffer_step`, including the first invalid
+handle, self-concatenation at the original length, the paid prefix on
+exhaustion and cumulative charges after truncation. For ID 19 a slice keeps the
+new handle and the paid prefix on copy exhaustion. If only the final push
+runs out of fuel, the full copy remains in the heap. ID 20 checks the right
+handle first and compares the contents even for distinct buffers. ID 21
+appends decimal digits in order and keeps the paid prefix on exhaustion.
+Any finite sequence of
+successful instructions 12 through 21 uses a single initial state, including
+an empty prefix. The result also supplies the input to a final failed step.
+Establishing the first input and loading a table remain separate obligations.
+The host locates each range in the
 generated format, projects fault returns into diagnostics and process exit,
 and strips proof text. Other operations, segment checks, rustc and OS
 effects are outside this method proof.
 
-The same audit checks [eight buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
+The same audit checks [eighteen buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
 against logical cells, including range and equality checks. In mode 3,
 handles 4 and 5 store words. In other modes they store bytes, so a write
 above 255 must stop. The read and write contracts require valid handles
-and indices. Loading the buffers is a separate obligation.
+and indices. Appending a byte costs one unit and appending a word costs eight.
+A stopped copy retains only the successfully appended prefix. Loading the
+buffers is a separate obligation.
+Shortening a buffer in mode 3 preserves cumulative charges. Other modes refund
+only the removed cells at the corresponding byte or word price. The decimal
+writer appends digits in order and preserves the paid prefix on exhaustion.
+The proof checks the indices for both calls to `shrink_to_fit`. It relies on the
+standard library to preserve length and contents on return. Capacity and actual
+allocator usage are outside this model.
+Packing clears the pending bytes and stops at the first word larger than 255.
+The model checks the exact prefix against the original input. The file writer
+handles publication separately.
 
 The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output
