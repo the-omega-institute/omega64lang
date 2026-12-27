@@ -75,7 +75,7 @@ pub(super) proof fn leaf_facts(fs: Seq<Function>, w: Leaves)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> a == bound(b, callee)))]
-fn same_kind(a: Kind, b: Kind, callee: usize) -> bool {
+pub(super) fn same_kind(a: Kind, b: Kind, callee: usize) -> bool {
     match (a, b) {
         (Kind::Call(a), Kind::Call(_)) => a == callee,
         (Kind::Return, Kind::Return) | (Kind::Finish, Kind::Finish) | (Kind::Loop, Kind::Loop) => true,
@@ -86,7 +86,7 @@ fn same_kind(a: Kind, b: Kind, callee: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> listed(c@, t@, callee)))]
-fn check_listed(c: &[Instruction], t: &[Kind], callee: usize) -> bool {
+pub(super) fn check_listed(c: &[Instruction], t: &[Kind], callee: usize) -> bool {
     if c.len() < t.len() { return false; }
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -102,7 +102,7 @@ fn check_listed(c: &[Instruction], t: &[Kind], callee: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==> framed(fs@, id, args, slots)))]
-fn check_framed(fs: &[Function], id: usize, args: usize, slots: usize) -> bool {
+pub(super) fn check_framed(fs: &[Function], id: usize, args: usize, slots: usize) -> bool {
     id < fs.len() && fs[id].args == args && fs[id].slots == slots
 }
 
