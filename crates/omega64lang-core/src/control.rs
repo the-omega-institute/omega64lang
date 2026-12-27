@@ -591,7 +591,7 @@ pub const LOCAL_GET: &[u8; 6] = &[b'h', b'.', b'p', b'(', b'r', b'['];
 pub const LOCAL_SET: &[u8; 2] = &[b'r', b'['];
 
 #[cfg(verus_keep_ghost)]
-use crate::business_render::{decimal, decimal_law, decimal_value};
+use crate::business_render::{decimal, decimal_law};
 
 #[cfg(verus_keep_ghost)]
 verus! {
