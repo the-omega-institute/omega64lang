@@ -389,7 +389,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         include_str!("../self.o64"),
         include_str!("../compile.o64"),
     );
-    let [stack, cells, method, arm] = super::runtime_methods().unwrap();
+    let [stack, charge, fresh, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
     let changed = method.replacen("a^b", "a|b", 1);
     let save = "`program.nodes` nodes save";
     for (body, replacement, expected) in [
@@ -398,7 +398,7 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         (&method, "`program.nodes` buf save", Some("replay -> program.nodes: line 1, byte 0: expected EOF,")),
         (&changed, save, Some("program.rs H::binary: line ")),
     ] {
-        let prefix = format!("impl H{{\n{stack}fn charge(&mut self,){{}}\n{cells}fn append(&mut self,){{}}\n{body}{arm}0}}\n}}\n");
+        let prefix = format!("impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{body}{arm}0}}\n}}\n");
         let compiler = compiler.replacen("rust runtime drop", &format!("rust @{prefix}@ cat"), 1);
         let text = format!("{}fn main | : 1 compile_self ;\n", compiler.replacen(save, replacement, 1));
         let input = text.as_bytes();
@@ -2292,15 +2292,70 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
 
 #[test]
 fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
-    let [stack, cells, method, arm] = super::runtime_methods().unwrap();
-    let prefix = format!("header\nimpl H{{\n{stack}fn charge(&mut self,){{}}\n{cells}fn append(&mut self,){{}}\n{method}{arm}0}}\n}}\n");
+    let [stack, charge, fresh, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
+    let prefix = format!("header\nimpl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{arm}0}}\n}}\n");
     super::check_runtime(prefix.as_bytes()).unwrap();
     for (from, to, subject) in [
+        ("let s1=128u64;", "let s1=127u64;", "save"),
+        ("let s2=46u64;", "let s2=47u64;", "save"),
+        ("self.name=self.heap[a as usize]", "self.name=self.heap[0]", "save"),
+        ("self.filename(s0,)", "self.filename(r0,)", "save"),
+        ("self.files.len() as u64", "0u64", "save"),
+        ("let s1=4096u64;", "let s1=4097u64;", "save"),
+        ("let s2=16777216u64;", "let s2=16777215u64;", "save"),
+        ("self.files.contains_key(&self.name)", "false", "save"),
+        ("self.budget=a;", "self.budget=0;", "save"),
+        ("self.files.insert(self.name.clone(),std::mem::take(&mut self.pending));", "", "save"),
+        ("let s0=self.handle();\nlet s0=self.save_file(s0,);", "let s0=self.take();\nlet s0=self.save_file(s0,);", "op"),
+        ("let s0=self.save_file(s0,);", "let s0=self.save_file(0,);", "op"),
         ("a^b", "a|b", "binary"),
+        ("let s1=r3;\nlet s0=self.append(", "let s1=0u64;\nlet s0=self.append(", "op"),
+        ("self.handle();\nr2=s0;\nlet s0=self.handle();", "self.take();\nr2=s0;\nlet s0=self.handle();", "op"),
+        ("self.handle();\nr1=s0;\nlet s0=r2;", "self.take();\nr1=s0;\nlet s0=r2;", "op"),
+        ("let s3=self.size(s3,);\nlet s0=self.copy", "let s3=0u64;\nlet s0=self.copy", "op"),
+        ("let s1=r3;\nlet s0=self.shorten", "let s1=0u64;\nlet s0=self.shorten", "op"),
+        ("let s2=r4;\nlet s0=self.valid_range", "let s2=r3;\nlet s0=self.valid_range", "op"),
+        ("let s3=r4;\nlet s0=self.copy", "let s3=0u64;\nlet s0=self.copy", "op"),
+        ("let s1=r2;\nlet s0=self.equal(", "let s1=1u64;\nlet s0=self.equal(", "op"),
+        ("let s1=r3;\nlet s0=self.decimal(", "let s1=0u64;\nlet s0=self.decimal(", "op"),
+        ("let s0=self.take();\nlet a=s0;let _=a;\nlet s0=0u64;\nreturn s0;",
+         "let s0=self.tick();\nlet a=s0;let _=a;\nlet s0=0u64;\nreturn s0;", "op"),
+        ("let s0=self.handle();\nlet s0=self.pack(", "let s0=self.take();\nlet s0=self.pack(", "op"),
+        ("from_utf8(&self.pending).is_ok()", "from_utf8(&self.pending).is_err()", "op"),
+        ("100,32,116,101,120,116,", "100,32,116,101,115,116,", "op"),
+        ("let s0=r1;\nlet s0=self.p(s0,);", "let s0=r2;\nlet s0=self.p(s0,);", "op"),
+        ("98,121,116,101,32,115,116,114,101,97,109", "98,121,116,101,32,115,116,114,101,97,110", "op"),
+        ("let s1=self.table;", "let s1=0u64;", "handle"),
+        ("self.read_into(s0,s1,)", "self.read_into(s1,s0,)", "handle"),
+        ("105,110,118,97,108,105,100,32,98", "73,110,118,97,108,105,100,32,98", "handle"),
+        ("self.handle();\nlet s0=self.size(s0,);", "self.take();\nlet s0=self.size(s0,);", "op"),
+        ("r6=s0;\nlet s0=self.handle();", "r6=s0;\nlet s0=self.take();", "op"),
+        ("let s1=r6;\nlet s0=self.raw", "let s1=0u64;\nlet s0=self.raw", "op"),
+        ("let s1=r6;\nlet s2=r3;\nlet s0=self.replace", "let s1=0u64;\nlet s2=r3;\nlet s0=self.replace", "op"),
+        ("32,111,102,102,115,101,116", "32,111,102,102,115,101,117", "op"),
+        ("self.pending.clear();", "", "pack"),
+        ("self.pending.push(a as u8);", "self.pending.push(0u8);", "pack"),
+        ("let s0=2000000u64;", "let s0=1999999u64;", "fresh"),
+        ("self.heap.push(Vec::new());\nlet s0=r0;", "self.heap.push(Vec::new());\nlet s0=0u64;", "fresh"),
+        ("98,117,102,102,101,114", "66,117,102,102,101,114", "fresh"),
+        ("let s0=self.fresh();\nlet s0=self.p(s0,);", "let s0=self.fresh();\nlet s0=self.p(0,);", "op"),
+        ("let s0=self.fresh();", "let s0=self.tick();", "op"),
+        ("let s1=12u64;\nlet a=s0;let b=s1;let s0=if a==b", "let s1=13u64;\nlet a=s0;let b=s1;let s0=if a==b", "op"),
+        ("let s0=0u64;\nreturn s0;\n}\nlet s0=r0;\nlet s1=r1;\nlet s0=self.stream_slot", "let s0=r2;\nreturn s0;\n}\nlet s0=r0;\nlet s1=r1;\nlet s0=self.stream_slot", "cut/decimal"),
+        ("let s2=48u64;", "let s2=49u64;", "cut/decimal"),
+        ("self.bytes[a as usize].shrink_to_fit()", "self.bytes[a as usize].clear()", "cut/decimal"),
+        ("self.heap[a as usize].shrink_to_fit()", "self.heap[a as usize].clear()", "cut/decimal"),
+        ("let s0=self.cut_data(s0,s1,);", "let s0=self.cut_data(s1,s0,);", "cut/decimal"),
+        ("let s2=self.decimal_scale(s2,);", "let s2=self.decimal_scale(s1,);", "cut/decimal"),
+        ("let s0=self.memory;", "let s0=0u64;", "charge"),
+        ("let s0=8u64;\nlet s0=self.charge(", "let s0=7u64;\nlet s0=self.charge(", "append/copy"),
+        ("let s0=1u64;\nlet s0=self.charge(", "let s0=0u64;\nlet s0=self.charge(", "append/copy"),
+        ("let s1=self.raw(s1,s2,);\nlet s0=self.append(", "let s1=self.raw(s1,s0,);\nlet s0=self.append(", "append/copy"),
+        ("let s0=255u64;\nlet s1=r1;", "let s0=256u64;\nlet s1=r1;", "append/copy"),
         ("let s0=255u64;", "let s0=256u64;", "buffers"),
         ("let s1=3u64;", "let s1=2u64;", "buffers"),
         ("self.heap[a as usize]==self.heap[b", "self.heap[a as usize]!=self.heap[b", "buffers"),
-        ("105,110,118,97,108,105,100", "105,110,118,97,108,105,101", "buffers"),
+        ("105,110,118,97,108,105,100,32,98,121", "105,110,118,97,108,105,101,32,98,121", "buffers"),
         ("100,105,118", "100,105,119", "binary"),
         ("b<64", "b<63", "binary"),
         ("s0}\nfn op", "fn op", "binary"),
@@ -2318,34 +2373,84 @@ fn runtime_method_detects_wrong_operator_and_wrong_stop_at_file_offset() {
         let err = super::check_runtime(changed.as_bytes()).unwrap_err();
         assert!(err.starts_with(&format!("program.rs H::{subject}: line {line}, byte {first}:")), "{err}");
     }
-    let short = format!("impl H{{\n{stack}fn charge(&mut self,){{}}\n{cells}fn append(&mut self,){{}}\n{method}{}", arm.trim_end());
+    let short = format!("impl H{{\n{stack}{charge}{fresh}fn text(&mut self,){{}}\n{handle}{cells}{append}{formatting}{packing}{saving}{method}{}", arm.trim_end());
     assert!(super::check_runtime(short.as_bytes()).unwrap_err().ends_with("got EOF"));
     super::check_runtime(prefix.as_bytes()).unwrap();
 }
 
 #[test]
 fn runtime_method_requires_ordered_unique_boundaries_before_user_functions() {
-    let [stack, cells, method, arm] = super::runtime_methods().unwrap();
+    let [stack, charge, fresh, handle, cells, append, formatting, packing, saving, method, arm] = super::runtime_methods().unwrap();
     let owner = "impl H{\n";
-    let next = "fn charge(&mut self,){}\n";
-    let append = "fn append(&mut self,){}\n";
+    let next = format!("{charge}{fresh}fn text(&mut self,){{}}\n{handle}");
+    let append = format!("{append}{formatting}{packing}{saving}");
     let start = format!("{owner}{stack}{next}{cells}{append}");
+    let no_handle = start.replacen("fn handle(", "fn wrong(", 1);
+    let no_text = start.replacen("fn text(", "fn other(", 1);
+    let no_pack = start.replacen("fn pack(", "fn missing(", 1);
+    let no_name = start.replacen("fn filename(", "fn missing(", 1);
+    let no_save = start.replacen("fn save_file(", "fn missing(", 1);
     for prefix in [
         format!("{stack}{next}{method}{arm}"), format!("{start}{arm}"), format!("{start}{method}"),
         format!("{owner}{start}{method}{arm}"), format!("{start}{method}{arm}{method}"),
         format!("{start}{method}{arm}{arm}"), format!("{start}{arm}{method}"),
         format!("{method}{start}{arm}"), format!("{owner}{stack}{method}{arm}"),
         format!("{start}{next}{method}{arm}"), format!("{owner}{method}{arm}"),
+        format!("{no_handle}{method}{arm}"), format!("{start}{handle}{method}{arm}"),
+        format!("{no_text}{method}{arm}"), format!("{start}fn text(\n{method}{arm}"),
+        format!("{no_pack}{method}{arm}"), format!("{start}{packing}{method}{arm}"),
+        format!("{start}fn filename(\n{method}{arm}"),
+        format!("{no_name}{method}{arm}"), format!("{no_save}{method}{arm}"),
+        format!("{start}fn save_file(\n{method}{arm}"),
+        format!("{start}{fresh}{method}{arm}"),
         format!("{owner}// gap\n{stack}{next}{cells}{append}{method}{arm}"),
         format!("{owner}{stack}{stack}{next}{cells}{append}{method}{arm}"),
         format!("{owner}{stack}{next}{append}{method}{arm}"),
         format!("{owner}{stack}{next}{cells}{method}{arm}"),
         format!("{owner}{stack}{next}{cells}{cells}{append}{method}{arm}"),
+        format!("{owner}{stack}{next}{cells}{append}{append}{method}{arm}"),
+        format!("{owner}{stack}{cells}{append}{method}{arm}"),
     ] {
         let file = format!("{prefix}// o64 user functions\n{start}{method}{arm}");
         let rust = file.as_bytes();
         let err = super::check_runtime(&rust[..super::user_offset(rust).unwrap()]).unwrap_err();
         assert!(err.starts_with("program.rs: byte "), "{err}");
+    }
+}
+
+#[test]
+fn runtime_method_projects_save_calls_once_in_order() {
+    let source = include_str!("../../crates/omega64lang-core/src/procedure_render/save.rs");
+    let body = source.rsplit_once("\nimpl H {\n").unwrap().1.strip_suffix("}\n").unwrap();
+    let save = super::project_save(body).unwrap();
+    assert!(save.contains("self.files.insert(self.name.clone(),std::mem::take(&mut self.pending));"));
+    for line in ["self.prepare_name(s0);", "pub(super)", "let s0=self.count();",
+                 "let s0=self.has_key();", "self.enqueue();"] {
+        for replacement in [String::new(), format!("{line}\n{line}"), format!("{line}return 0;")] {
+            assert!(super::project_save(&body.replacen(line, &replacement, 1)).is_err());
+        }
+    }
+    let swapped = body.replace("self.count()", "TEMP").replace("self.has_key()", "self.count()")
+        .replace("TEMP", "self.has_key()");
+    assert!(super::project_save(&swapped).is_err());
+    assert!(super::project_save(&body.replace("pub(super)\n", "pub(super)\n\n")).is_err());
+}
+
+#[test]
+fn runtime_method_requires_the_same_shrink_target_and_no_extra_statements() {
+    let line = "let a=s0;#[cfg(verus_keep_ghost)] {let _b=&self.bytes[a as usize];} #[cfg(not(verus_keep_ghost))] self.bytes[a as usize].shrink_to_fit();";
+    let project = |body: &str| super::project_methods(body, &[], (0, 0, 0), &["bytes"]);
+    assert_eq!(project(line).unwrap(), "let a=s0;self.bytes[a as usize].shrink_to_fit();\n");
+    for changed in [
+        line.replacen("bytes", "heap", 1),
+        line.replace("shrink_to_fit", "clear"),
+        line.replace("a as usize", "0"),
+        line.replace("not(verus_keep_ghost)", "verus_keep_ghost"),
+        format!("{line}\n{line}"),
+        format!("{line}self.memory=0;"),
+        "let a=s0;self.bytes[a as usize].shrink_to_fit();".to_owned(),
+    ] {
+        assert!(project(&changed).is_err());
     }
 }
 
