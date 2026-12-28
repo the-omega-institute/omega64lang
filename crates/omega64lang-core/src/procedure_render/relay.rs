@@ -587,10 +587,10 @@ fn at_return(fs:&[Function],bytes:&[u8],initial:H,
 }
 }
 verus! {
-spec fn applicable(fs:Seq<Function>,path:DrivePath)->bool {
+spec fn applicable(fs:Seq<Function>,path:DrivePath,fault:DriveFault)->bool {
     let q=path.v.last();
-    match q.active.kind(fs) {
-        Kind::Op(i)=>data_stop::allowed(q,i),
+    match (q.active.kind(fs),fault) {
+        (Kind::Op(i),DriveFault::Data(_,_,op))=>data_stop::allowed(q,i,op),
         _=>true,
     }
 }
@@ -636,7 +636,7 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
         render::instruction_stop(fs@,bytes@,files,path,end,fault),
         route(fs@,bytes@,files,path),state_linked(&initial,path.v.last()),
         cursor::tracks(&c,path.v.last()),
-        applicable(fs@,path),
+        applicable(fs@,path,fault),
     ensures compared_stop(&h,end,fault),h.budget<=50331648,
         accounted(fs@,path.v.last(),&h),
         h.budget+save::size_of_msg(end.files.rust)+save::size_of_msg(end.files.nodes)<=50331648,
@@ -701,7 +701,7 @@ spec fn endpoint(fs:Seq<Function>,bytes:Seq<u8>,files:Output,fault:DriveFault,
     let (start,end)=ends(fs,bytes,files,fault,heap,ordinal);
     let path=witness(fs,bytes,files,fault,start,end);
     if fault is Finish { before_fault is None }
-    else { before_fault is Some && before_fault.unwrap()+1==path.v.len() && applicable(fs,path) }
+    else { before_fault is Some && before_fault.unwrap()+1==path.v.len() && applicable(fs,path,fault) }
 }
 
 #[verifier::spinoff_prover]
@@ -927,8 +927,8 @@ pub(super) fn attempt(h:&mut H,fs:&[Function],row:&Fetch,depth:usize,
 mod data_stop {
 use super::*;
 verus! {
-pub(super) open spec fn allowed(q:RowPoint,i:usize)->bool {
-    i==24 ==> usize::BITS==64 && save::condition(&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)
+pub(super) open spec fn allowed(q:RowPoint,i:usize,op:Operation)->bool {
+    i==24 ==> usize::BITS==64 && save::name_scope(&q.heaps.last(),q.active.vm.stack,op)
 }
 pub(super) open spec fn seal(op:Operation)->bool { raw::seal(op) }
 
@@ -939,7 +939,7 @@ pub(super) fn attempt(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
     requires route(fs,bytes,files,path),path.failed(fs,bytes,end,DriveFault::Data(id,pos,op)),
         render::instruction_stop(fs,bytes,files,path,end,DriveFault::Data(id,pos,op)),
         state_linked(old(h),path.v.last()),path.v.last().active.kind(fs)==Kind::Op(i),
-        12<=i<=27,allowed(path.v.last(),i),
+        12<=i<=27,allowed(path.v.last(),i,op),
     ensures
         runtime==(final(h).fault!=0),!seal(op) ==> runtime,
         i==24 && final(h).fault==5 ==> old(h).stack@.len()>=2

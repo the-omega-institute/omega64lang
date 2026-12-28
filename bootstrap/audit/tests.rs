@@ -2113,6 +2113,45 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
     }
 
     #[test]
+    fn save_failure_preserves_the_paid_prefix() {
+        use omega64lang_core::procedure::SaveFault::{Duplicate, Name, NonByte};
+        use DataFault::{Handle, Host, Take};
+
+        // Startup and the first save spend 8 ticks. Building [256] spends 8
+        // more. The prefix word and both operands bring the total to 19.
+        for (args, fuel, fault, left, keeps_name) in [
+            ("bad `program.nodes`", 23, Host(NonByte), 1, false),
+            ("`program.nodes` bad", 23, Host(NonByte), 1, false),
+            ("`other` bad", 23, Host(Name), 1, false),
+            ("`program.rs` bad", 23, Host(Duplicate(false)), 1, false),
+            ("bad `program.nodes`", 21, Take(Fault::Fuel), 0, true),
+            ("bad 0", 23, Handle(0), 2, true),
+            ("0 bad", 23, Handle(0), 1, false),
+        ] {
+            let input = format!(
+                "fn main | bad : `program.rs` `kept` save buf >bad bad 256 push 99 {args} save ;"
+            );
+            let (root, observer, result) = run(&input, fuel);
+            let Err(DriveFault::Data(0, pos, Operation::Save(status))) = result else {
+                panic!("expected second save to fail for {args} with {fuel} ticks");
+            };
+            assert_eq!(pos, input.rfind("save").unwrap());
+            assert_eq!(observer.last_fetch, Some((pos, 1, 0)));
+            assert_eq!(status, Err(fault), "{args} with {fuel} ticks");
+            assert_eq!(root.fuel, left);
+            let bad = root.slots[0];
+            assert_eq!(root.heap.buffers()[bad.value as usize], [256]);
+            if keeps_name {
+                assert_eq!(root.stack, [literal(99), bad]);
+            } else {
+                assert_eq!(root.stack, [literal(99)]);
+            }
+            assert_eq!(root.files.rust.as_deref(), Some(b"kept".as_slice()));
+            assert!(root.files.nodes.is_none());
+        }
+    }
+
+    #[test]
     fn audit_boundary_preserves_the_childs_first_fault() {
         // The saved bytes already differ from the rendered files, but the
         // leaf's paid plus fails before replay can reach the file checks.

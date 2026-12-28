@@ -369,6 +369,36 @@ pub(super) fn edge(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
         compare(old(h),h,&q.heaps.last(),a.stack,a.fuel,a.frame.base,b.stack,b.fuel,q.files,r.files,Ok(()));
     }
 }
+// The replay checker accepts only the two bootstrap names. NonByte can
+// refer to either operand. Only the data case charges the file budget.
+pub(super) open spec fn name_scope(m:&ReplayHeap,s:Seq<ReplayWord>,op:Operation)->bool {
+    match op {
+        Operation::Save(Err(DataFault::Host(SaveFault::Name)))=>false,
+        Operation::Save(Err(DataFault::Host(SaveFault::NonByte)))=>{
+            let k=s[s.len()-2].value as int;
+            0<k<m.words().len() ==> byte_cells(m.words()[k]@)
+        },
+        _=>true,
+    }
+}
+
+// For this actual refusal the error tells us whether the checker has
+// passed the name test. No caller has to reconstruct the filename.
+#[verifier::spinoff_prover]
+proof fn refused_name(m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize,v:ReplayFiles,
+        t:Seq<ReplayWord>,left:usize,z:ReplayFiles,e:DataFault<SaveFault>)
+    requires usize::BITS==64,b+2<=s.len(),m.words().len()<=usize::MAX,
+        procedure::save_commit(m,b,s,f,ARTIFACT_LIMIT,v,t,left,z,Err(e)),
+    ensures condition(m,s,f)==name_scope(m,s,Operation::Save(Err(e))),
+{
+    let x=s.last().value;
+    let k=s[s.len()-2].value;
+    assert(procedure::save_transition(m,b,s,f,ARTIFACT_LIMIT,v.present(),t,left,Err(e)));
+    if f>=3 && 0<x<m.words().len() {
+        assert(procedure::save_plan(m,k,x,ARTIFACT_LIMIT,v.present())==Err(e));
+    }
+}
+
 pub(super) closed spec fn refused(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,stop:Stopped,
         id:usize,pos:usize,op:Operation,i:usize,h:&H,end:&H)->bool {
     let q=path.v.last();
@@ -390,7 +420,7 @@ pub(super) fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
         Ghost(id):Ghost<usize>,Ghost(pos):Ghost<usize>,Ghost(op):Ghost<Operation>)
     requires i==24,usize::BITS==64,path.failed(fs,bytes,stop,DriveFault::Data(id,pos,op)),
         render::indexed(fs,bytes,files),
-        ({let q=path.v.last();condition(&q.heaps.last(),q.active.vm.stack,q.active.vm.fuel)}),
+        ({let q=path.v.last();name_scope(&q.heaps.last(),q.active.vm.stack,op)}),
         path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
         old(h).stored(final(h)),final(h).fault!=0,
@@ -411,6 +441,12 @@ pub(super) fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
         render::project(fs,bytes,files,path);
         assert(visit(fs,bytes,files,path,at));
         from_point(fs,bytes,files,path,at,i,h);
+        if let Operation::Save(Err(e))=op {
+            refused_name(&q.heaps.last(),a.stack,a.fuel,a.frame.base,q.files,
+                stop.stack,stop.fuel,stop.files,e);
+        } else {
+            assert(false);
+        }
         prepared(h,&q.heaps.last(),a.stack,a.fuel,a.frame.base,q.files);
     }
     let _=h.op(i as u64);
