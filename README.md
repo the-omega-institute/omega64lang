@@ -26,20 +26,107 @@ Business Rust needs only the standard library. It recomputes rows from
 operands and previous outputs, using the same .o64 word definitions.
 
 Before rustc builds each generation, the auditor compares the emitted
-stack and fuel methods and the numeric dispatch through its return with
+stack, fuel, allocation and handle methods and dispatch through ID 27 with
 an [independent model](crates/omega64lang-core/src/procedure_render/binary.rs).
 Verus checks operation IDs 0 through 11, including operand order, fuel,
 short stacks and division by zero. With two operands, the result matches
-`physical_binary` in the replay proof. The host locates each range in the
+`physical_binary` in the replay proof. For ID 12, the model and the real
+`buffer_step` agree on the first fault, fuel, heap and returned handle for a
+valid frame with matching initial state. A failed push retains the newly
+allocated buffer. For IDs 13 through 15 the same state drives length, read
+and write. Given enough operands in the frame, mode 3 and no pending table load
+(`table == 0`), the proof compares the stack, provenance, fuel, first fault
+and heap with `buffer_step`. Given the indexed source and a replay path,
+the proof locates each call at the current instruction. For IDs 16 through
+18 it compares dispatch with `buffer_step`, including the first invalid
+handle, self-concatenation at the original length, the paid prefix on
+exhaustion and cumulative charges after truncation. For ID 19 a slice keeps the
+new handle and the paid prefix on copy exhaustion. If only the final push
+runs out of fuel, the full copy remains in the heap. ID 20 checks the right
+handle first and compares the contents even for distinct buffers. ID 21
+appends decimal digits in order and keeps the paid prefix on exhaustion.
+ID 22 spends one tick on dispatch and one on taking the top word. In a
+frame with an operand it preserves all remaining words and their origins.
+If fuel runs out on either tick, the stack is unchanged.
+Any finite sequence of
+successful instructions 12 through 22 uses a single initial state, including
+an empty prefix. The result also supplies the input to a final failed step.
+ID 23 always stops. With an operand in the frame, the model matches
+the word and its origin, the two ticks or earlier exhaustion, invalid
+handles, the prefix before a nonbyte and the bytes delivered on success.
+The audit checks the generated UTF-8 test, diagnostic and exit text.
+Decoding, stderr and process termination rely on the host.
+ID 24 checks the data handle first, then the name. The
+[save model](crates/omega64lang-core/src/procedure_render/save.rs) checks
+the general name grammar separately. Replay agrees on the two bootstrap
+names, with two operands, matching queued files and the
+remaining part of the original 48 MiB budget. Success establishes valid
+indices. Failure classification still assumes a 64-bit target. The 16 MiB per-file limit
+precedes duplicate detection. Duplicates spend no bytes. A nonbyte stops
+packing after the budget debit and leaves the queue intact. A successful
+save queues a snapshot. String conversion, map operations and publication
+rely on the host.
+For IDs 25 and 26 the audit also compares the generated numeric functions
+through the end of `m_eval` with the verified source. The [dispatch proof](crates/omega64lang-core/src/procedure_render/raw.rs)
+requires four words in the frame. It matches argument order and the raw
+event with `raw_step`. Five ticks can produce an event without pushing a
+word. Six allow a push, including a zero result for a valid calculation.
+A segment seal failure belongs to replay alone.
+ID 27 reads the mode with an empty or nonempty frame. Dispatch and push
+each cost one tick. The local rule checks available fuel before stack
+capacity. A recorded mode 3 path has at most 16,257 words, so the full
+16,384-word boundary is a local case. The audit compares the complete runtime
+through the start of the user functions. It covers dispatch, including the
+invalid-ID diagnostic, startup, the result check and publication. The dispatch
+proof assumes an ID between 0 and 27. The host locates each range in the
 generated format, projects fault returns into diagnostics and process exit,
-and strips proof text. Other operations, segment checks, rustc and OS
-effects are outside this method proof.
+and strips proof text.
 
-The same audit checks [eight buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
+The startup model distinguishes four command lines and immediate or deferred
+table reads. In self mode it connects a successful read to the initial replay
+stack, heap, files and budgets for the same bytes. The return check uses the
+stack and files left by the user program. The publication model accounts for
+staging retries, the first failed write, commit and cleanup requests using
+the supplied host results. It does not guarantee filesystem effects. The
+correspondence of user steps, segment checks, decoding, rustc and the host
+operations need their own evidence.
+
+The [self-mode proof](crates/omega64lang-core/src/procedure_render/relay.rs)
+runs a finite prefix from the last function, zeroed locals, at most 524288
+source bytes and 500000000 ticks. It needs an audit witness and the number
+of successful edges in that prefix. The current instruction and stack
+determine local writes, branch targets and call arguments. Each nested return
+restores the caller's slots and resumes just after its call. One machine
+retains the stack, heap, output allowance and files throughout.
+
+On a drive failure the resulting frame determines whether to attempt
+the next instruction or finish the root. Argument pops already paid for
+stay in effect. A save encountering a non-byte element spends the output
+allowance for the data even though it queues no file. A failing save
+assumes a 64-bit target and, when both handles are valid and at least
+three ticks remain, a recognized bootstrap name. Replay may also refuse
+a call depth or a segment seal while the runtime has no fault. On a zero
+root return the runtime can request publication with one file, while
+the receiver checks both files in full. The proof leaves the prefix
+length, the host comparison of the runtime prelude and filesystem
+effects to separate checks.
+
+The same audit checks [eighteen buffer methods](crates/omega64lang-core/src/procedure_render/buffers.rs)
 against logical cells, including range and equality checks. In mode 3,
 handles 4 and 5 store words. In other modes they store bytes, so a write
 above 255 must stop. The read and write contracts require valid handles
-and indices. Loading the buffers is a separate obligation.
+and indices. Appending a byte costs one unit and appending a word costs eight.
+A stopped copy retains only the successfully appended prefix. Loading the
+buffers is a separate obligation.
+Shortening a buffer in mode 3 preserves cumulative charges. Other modes refund
+only the removed cells at the corresponding byte or word price. The decimal
+writer appends digits in order and preserves the paid prefix on exhaustion.
+The proof checks the indices for both calls to `shrink_to_fit`. It relies on the
+standard library to preserve length and contents on return. Capacity and actual
+allocator usage are outside this model.
+Packing clears the pending bytes and stops at the first word larger than 255.
+The model checks the exact prefix against the original input. The file writer
+handles publication separately.
 
 The [independent replayer](bootstrap/audit.rs) checks nodes and user code
 against the source, then replays the entire source and checks every output
@@ -159,7 +246,7 @@ correctness requires additional proofs. See [the verification roadmap](https://g
 
 For a program using any of the 33 operations, use
 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` with the
-[64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/2b4d25d80e1f60c864180e64abf5964afb4ea23d/spec/genesis.mm0).
+[64-bit genesis](https://github.com/the-omega-institute/omega64mm0/blob/05dfdb5322481e192915ddcb288464fcfa9b178d/spec/genesis.mm0).
 The ordinary entry and `--selectors INPUT genesis.mm0 NEW_DIR` use the same
 specification. Both produce
 `program.rs`, `program.nodes`, `program.mm0` and `program.mm1`. Compile MM1
@@ -244,7 +331,7 @@ as `column-genesis.mm0` and run C with a fresh output path.
 target/release/omega64lang-cli tests/example.o64 column-genesis.mm0 target/example
 ```
 
-Each nonempty line is one mnemonic from the [kernel operation table](https://github.com/the-omega-institute/omega64mm0/blob/2b4d25d80e1f60c864180e64abf5964afb4ea23d/spec/judgments.md#primitive-relations)
+Each nonempty line is one mnemonic from the [kernel operation table](https://github.com/the-omega-institute/omega64mm0/blob/05dfdb5322481e192915ddcb288464fcfa9b178d/spec/judgments.md#primitive-relations)
 and three operands. Use unsigned decimal, 0x hex or $N to refer to a previous
 zero-based row. A hash starts a comment. Maximum 4096 instructions and 512 KiB.
 The compiler rejects undefined instructions. Generated Rust

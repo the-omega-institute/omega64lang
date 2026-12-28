@@ -1911,6 +1911,10 @@ pub(crate) proof fn rust_output_name()
     ensures RUST_NAME@ == seq![b'p', b'r', b'o', b'g', b'r', b'a', b'm', b'.', b'r', b's'],
 {}
 
+pub(crate) proof fn bootstrap_output_bounds()
+    ensures ARTIFACT_LIMIT == 16777216, NODES_NAME@ == b"program.nodes"@,
+{}
+
 /// Erased view shared with the instruction trace.
 pub struct ReplayFiles {
     pub rust: Option<Seq<u8>>,

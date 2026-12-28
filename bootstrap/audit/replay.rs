@@ -286,22 +286,27 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     Ok(report(root, seal, fuel, observe))
 }
 
-// verus-boundary b1b03483738daa151974d765cc159b1478265bdd8e8dbe298043d0ce62a92f73 将同一份源与产物交给 core 绑定、重放并比较保存字节，将拒绝原因转成宿主首错诊断。
+// verus-boundary cde073e2ce0d22a345238081f622b1864c3877640cb5a3fd926a01fe7f3bb89f 传入宿主运行时投影检查，联合审计成功后汇总统计，保留核心和运行时首错。
 pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: usize, nodes: &[u8])
     -> Result<Run>
 {
-    use omega64lang_core::procedure_render::{self, AuditError};
+    use omega64lang_core::procedure_render::{self, AuditError, RuntimeAuditError};
     let mut observe = RunObserver::default();
-    match procedure_render::audit(functions, bytes, super::ARTIFACT_LIMIT, rust, split, nodes,
-        TICK_LIMIT, &mut observe)
-    {
-        Ok((root, seal)) => Ok(report(root, seal, TICK_LIMIT, observe)),
-        Err(AuditError::Marker) => Err("program.rs: invalid user function offset".into()),
-        Err(AuditError::Binding(e)) => Err(super::binding_error(e, &rust[split..], nodes)),
-        Err(AuditError::Start(e)) => Err(start_error(e)),
-        Err(AuditError::Drive(fault, heap, ordinal)) =>
+    let error = match procedure_render::audit_with_runtime(
+        functions, bytes, super::ARTIFACT_LIMIT, rust, split, nodes, TICK_LIMIT, &mut observe,
+        super::check_runtime,
+    ) {
+        Ok((root, seal)) => return Ok(report(root, seal, TICK_LIMIT, observe)),
+        Err(RuntimeAuditError::Runtime(e)) => return Err(e),
+        Err(RuntimeAuditError::Core(e)) => e,
+    };
+    match error {
+        AuditError::Marker => Err("program.rs: invalid user function offset".into()),
+        AuditError::Binding(e) => Err(super::binding_error(e, &rust[split..], nodes)),
+        AuditError::Start(e) => Err(start_error(e)),
+        AuditError::Drive(fault, heap, ordinal, _) =>
             Err(drive_error(fault, &heap, ordinal, &mut observe.stats)),
-        Err(AuditError::Files(files)) => {
+        AuditError::Files(files) => {
             for (name, actual, saved) in [
                 ("program.rs", rust, &files.rust),
                 ("program.nodes", nodes, &files.nodes),
@@ -9412,6 +9417,111 @@ mod call_regressions {
         let mut stack = vec![];
         let err = vm.function(fs.len() - 1, &mut [Word::default(); 64], ROOT_FRAME, &mut stack).unwrap_err();
         (vm, stack, err)
+    }
+
+    #[test]
+    fn parse_line_walk_charges_eof_and_parent_frame_separately() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let line_end = front_id(&fs, "fn line_end ");
+        assert_eq!(fs[parse].code[19].kind, Kind::Call(line_end));
+
+        for (src, lines, visits, child_ticks, parent_ticks) in [
+            (b"".as_slice(), 0, 0, 0, 0),
+            (b"\n", 1, 1, 26, 2),
+            (b"plus 0 0 0", 1, 11, 314, 2),
+            (b"plus 0 0 0\n", 1, 11, 326, 2),
+            (b"\nplus 0 0 0", 2, 12, 340, 4),
+            (b"\nplus 0 0 0\n", 2, 12, 352, 4),
+        ] {
+            let (vm, _, error) = ordinary_render(traced_interpreter(&fs, TICK_LIMIT), COMPILER, src);
+            if src.is_empty() || src == b"\n" {
+                assert!(error.ends_with("empty program"), "{error}");
+            } else {
+                assert!(error.ends_with("unexpected self output name"), "{error}");
+            }
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            let mut totals = (0, 0, 0, 0);
+            for (i, call) in steps.iter().enumerate()
+                .filter(|(_, step)| step.id == parse && step.frame.pc == 19)
+            {
+                let setup = &steps[i - 2];
+                let resumed = &steps[call.after.unwrap().end];
+                assert_eq!((setup.id, setup.frame.pc), (parse, 17));
+                assert_eq!((resumed.id, resumed.frame.pc), (parse, 20));
+                assert_eq!(setup.frame_start, call.frame_start);
+                assert_eq!(resumed.frame_start, call.frame_start);
+                totals.0 += 1;
+                totals.1 += steps[i + 1..call.after.unwrap().end].iter()
+                    .filter(|step| step.id == line_end && step.frame.pc == 0).count();
+                totals.2 += resumed.ticks - call.ticks;
+                totals.3 += call.ticks - setup.ticks;
+            }
+            assert_eq!(totals, (lines, visits, child_ticks, parent_ticks), "{src:?}");
+            assert_eq!(
+                steps.iter().filter(|step| step.id == parse && step.frame.pc == 4).count(),
+                lines + 1,
+                "the final parse guard is outside the child calls"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cost_partitions_the_recorded_child_calls() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let line_end = front_id(&fs, "fn line_end ");
+        let fields = front_id(&fs, "fn fields_of ");
+        assert_eq!(fs[parse].code[19].kind, Kind::Call(line_end));
+        assert_eq!(fs[parse].code[25].kind, Kind::Call(fields));
+
+        // A blank line spends 7 in the field loop; a leading comment spends 26.
+        // The four-token row spends 528 + 353 + 353 + 282 and a final 7.
+        for (src, expected_line, expected_body) in [
+            (b"plus 0 0 0".as_slice(), &[314][..], &[1523][..]),
+            (b"\nplus 0 0 0\n", &[26, 326][..], &[7, 1523][..]),
+            (b"#\nplus 0 0 0", &[56, 314][..], &[26, 1523][..]),
+            (b"plus 0 0 0\n#", &[326, 44][..], &[1523, 26][..]),
+        ] {
+            let (vm, _, error) = ordinary_render(traced_interpreter(&fs, TICK_LIMIT), COMPILER, src);
+            assert!(error.ends_with("unexpected self output name"), "{error}");
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            let entry = steps.iter().position(|s| s.id == parse && s.frame.pc == 0).unwrap();
+            let exit = steps.iter().position(|s| s.id == parse && s.frame.pc == 50).unwrap();
+            let owner = steps[entry].frame_start;
+            assert_eq!(steps[exit].frame_start, owner);
+            let mut gap_start = steps[entry].ticks;
+            let (mut line_ticks, mut field_ticks, mut other_ticks, mut n) = (0, 0, 0, 0);
+            for (i, line) in steps.iter().enumerate().take(exit).skip(entry)
+                .filter(|(_, s)| s.frame_start == owner && s.id == parse && s.frame.pc == 19)
+            {
+                let line_return = line.after.unwrap().end;
+                let field_call = line_return + 5;
+                let field = &steps[field_call];
+                let field_return = field.after.unwrap().end;
+                assert!(entry < i && i < line_return && field_call < field_return && field_return <= exit);
+                for (at, pc) in [(line_return, 20), (field_call, 25), (field_return, 26)] {
+                    assert_eq!((steps[at].id, steps[at].frame_start, steps[at].frame.pc), (parse, owner, pc));
+                }
+                let child = &steps[field_call + 1..field_return];
+                assert_eq!((child[0].id, child[0].frame.pc), (fields, 0));
+                let first = child.iter().find(|s| s.id == fields && s.frame.pc == 3).unwrap();
+                let load = child.iter().find(|s| s.id == fields && s.frame.pc == 83).unwrap();
+                assert_eq!(load.ticks - first.ticks, expected_body[n], "{src:?}");
+                let line_paid = steps[line_return].ticks - line.ticks;
+                let field_paid = steps[field_return].ticks - field.ticks;
+                assert_eq!(line_paid, expected_line[n], "{src:?}");
+                assert_eq!(field_paid, 9 + expected_body[n], "{src:?}");
+                line_ticks += line_paid;
+                field_ticks += field_paid;
+                other_ticks += line.ticks - gap_start + field.ticks - steps[line_return].ticks;
+                gap_start = steps[field_return].ticks;
+                n += 1;
+            }
+            assert_eq!(n, expected_line.len(), "{src:?}");
+            other_ticks += steps[exit].ticks - gap_start;
+            assert_eq!(steps[exit].ticks - steps[entry].ticks, line_ticks + field_ticks + other_ticks);
+        }
     }
 
     fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {

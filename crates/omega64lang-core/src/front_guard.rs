@@ -5156,6 +5156,38 @@ impl RowTrace {
         a.call(fs, b) || a.resume(fs, b) || a.moved(fs, bytes, b, self.ready[i])
     }
 
+    spec fn fuel_at(self, i: int) -> int {
+        self.points[i].active.vm.fuel as int
+    }
+
+    proof fn edge_fuel(self, fs: Seq<Function>, bytes: Seq<u8>, i: int)
+        requires self.edge(fs,bytes,i),
+        ensures self.fuel_at(i+1) <= self.fuel_at(i),
+    {
+        let a = self.points[i];
+        let b = self.points[i+1];
+        if !a.call(fs,b) {
+            if a.resume(fs,b) {
+                let p = a.callers.last();
+                let ready = ReplayState { frame: p.vm.frame, ..a.active.vm };
+                assert(step_result::<()>(fs,p.id as int,ready,b.active.vm,Ok(ReplayProgress::Moved)));
+            } else {
+                assert(a.moved(fs,bytes,b,self.ready[i]));
+            }
+        }
+    }
+
+    proof fn fuel_between(self, fs: Seq<Function>, bytes: Seq<u8>, t: u64, start: int, end: int)
+        requires self.parse_steps(fs,bytes,t), 0 <= start <= end < self.points.len(),
+        ensures self.fuel_at(end) <= self.fuel_at(start),
+        decreases end-start,
+    {
+        if start < end {
+            self.edge_fuel(fs,bytes,start);
+            self.fuel_between(fs,bytes,t,start+1,end);
+        }
+    }
+
     pub open spec fn replay(self, fs: Seq<Function>, w: Writers,
         first: ReplayHeap, bytes: Seq<u8>) -> bool {
         let start = self.points[0];
@@ -7574,15 +7606,16 @@ impl DrivePath {
     }
 
     spec fn stopped_below(self, fs: Seq<Function>, bytes: Seq<u8>, end: Stopped,
-        fault: DriveFault, frame: crate::control::ReplayFrame, slots: Seq<ReplayWord>) -> bool {
+        fault: DriveFault, before_fuel: usize, frame: crate::control::ReplayFrame,
+        slots: Seq<ReplayWord>) -> bool {
         exists |p: DrivePath| #[trigger] p.failed(fs, bytes, end, fault)
-            && p.unwinds(self, frame, slots)
+            && p.unwinds(self, frame, slots) && p.v.last().active.vm.fuel == before_fuel
     }
 
     proof fn local_stop(self, first: Self, fs: Seq<Function>, bytes: Seq<u8>,
         end: Stopped, fault: DriveFault)
         requires self.failed(fs, bytes, end, fault), self.same_frame(first),
-        ensures first.stopped_below(fs, bytes, end, fault,
+        ensures first.stopped_below(fs, bytes, end, fault, self.v.last().active.vm.fuel,
             self.v.last().active.vm.frame, self.v.last().active.slots),
     {
         let p = self.v.last();
@@ -7591,15 +7624,16 @@ impl DrivePath {
     }
 
     proof fn propagate(self, parent: Self, first: Self, fs: Seq<Function>, bytes: Seq<u8>,
-        end: Stopped, fault: DriveFault, child: crate::control::ReplayFrame, slots: Seq<ReplayWord>)
-        requires self.stopped_below(fs, bytes, end, fault, child, slots),
+        end: Stopped, fault: DriveFault, before_fuel: usize, child: crate::control::ReplayFrame,
+        slots: Seq<ReplayWord>)
+        requires self.stopped_below(fs, bytes, end, fault, before_fuel, child, slots),
             self.follows(parent), parent.same_frame(first),
             self.v.last().callers == parent.v.last().callers.push(parent.v.last().active),
-        ensures first.stopped_below(fs, bytes, end, fault,
+        ensures first.stopped_below(fs, bytes, end, fault, before_fuel,
             parent.v.last().active.vm.frame, parent.v.last().active.slots),
     {
         let p = choose |p: DrivePath| #[trigger] p.failed(fs, bytes, end, fault)
-            && p.unwinds(self, child, slots);
+            && p.unwinds(self, child, slots) && p.v.last().active.vm.fuel == before_fuel;
         p.transitive(self, parent);
         p.transitive(parent, first);
         let saved = p.v.last().callers;
@@ -7642,6 +7676,28 @@ pub open spec fn drive_failed(start: &crate::procedure::ReplayStart,
         },
     }
 }
+
+/// The same failure witness as `drive_failed`, with the machine fuel held
+/// immediately before the failed instruction was fetched. `None` is reserved
+/// for a root finish failure, which has no failing instruction.
+pub open spec fn drive_failed_at(start: &crate::procedure::ReplayStart,
+    end: &crate::procedure::ReplayStart, fs: Seq<Function>, bytes: Seq<u8>, budget: usize,
+    fault: DriveFault, before_fault: Option<usize>) -> bool {
+    let state = Stopped { stack: end.stack@, fuel: end.fuel, heap: end.heap,
+        segment: end.segment, files: end.files.view() };
+    &&& drive_failed(start, end, fs, bytes, budget, fault)
+    &&& match fault {
+        DriveFault::Finish(_) => before_fault is None,
+        _ => exists |p: DrivePath| {
+            let last = p.v.last();
+            let root = if last.callers.len() == 0 { last.active } else { last.callers[0] };
+            &&& #[trigger] p.failed(fs, bytes, state, fault)
+            &&& p.start == *start && p.budget == budget
+            &&& root.id == start.id && root.slots == end.slots@.take(fs[start.id as int].slots as int)
+            &&& before_fault == Some(last.active.vm.fuel)
+        },
+    }
+}
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -7655,6 +7711,25 @@ pub open spec fn drive_failed(start: &crate::procedure::ReplayStart,
 pub fn drive_replay<O: ReplayObserver>(fs: &[Function], bytes: &[u8], budget: usize,
     root: &mut crate::procedure::ReplayStart, observe: &mut O,
 ) -> Result<Option<crate::scalar_closure::Seal>, DriveFault> {
+    match drive_replay_with_fault_fuel(fs, bytes, budget, root, observe) {
+        Ok(seal) => Ok(seal),
+        Err((fault, _)) => Err(fault),
+    }
+}
+
+/// Retain the balance at the failed fetch through any suspended callers.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(root).initial(fs@, bytes@, budget),
+    ensures match out {
+        Ok(s) => drive_success(old(root), final(root), fs@, bytes@, budget, s),
+        Err((fault, before_fuel)) =>
+            drive_failed_at(old(root), final(root), fs@, bytes@, budget, fault, before_fuel),
+    },
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+pub fn drive_replay_with_fault_fuel<O: ReplayObserver>(fs: &[Function], bytes: &[u8], budget: usize,
+    root: &mut crate::procedure::ReplayStart, observe: &mut O,
+) -> Result<Option<crate::scalar_closure::Seal>, (DriveFault, Option<usize>)> {
     let _ = budget;
     #[cfg(verus_keep_ghost)]
     proof_decl! {
@@ -7666,16 +7741,19 @@ pub fn drive_replay<O: ReplayObserver>(fs: &[Function], bytes: &[u8], budget: us
     let _returned = match drive_frame(fs, bytes, root.id, &mut frame, &mut root.slots[..n],
         &mut root.heap, &mut root.segment, &mut root.files, &mut root.stack,
         &mut root.fuel, observe, #[cfg(verus_keep_ghost)] verus_exec_expr!(Ghost(first))) {
-        Err(e) => {
+        Err((fault, before_fuel)) => {
             #[cfg(verus_keep_ghost)]
             proof! {
                 let end = stopped(root.stack@, root.fuel, root.heap, root.segment, root.files.view());
-                let p = choose |p: DrivePath| #[trigger] p.failed(fs@, bytes@, end, e)
-                    && p.unwinds(first, frame, root.slots@.take(n as int));
-                assert(p.failed(fs@, bytes@, end, e));
-                assert(drive_failed(&start, root, fs@, bytes@, budget, e));
+                let p = choose |p: DrivePath| #[trigger] p.failed(fs@, bytes@, end, fault)
+                    && p.unwinds(first, frame, root.slots@.take(n as int))
+                    && p.v.last().active.vm.fuel == before_fuel;
+                assert(!(fault is Finish));
+                assert(p.failed(fs@, bytes@, end, fault));
+                assert(drive_failed(&start, root, fs@, bytes@, budget, fault));
+                assert(drive_failed_at(&start, root, fs@, bytes@, budget, fault, Some(before_fuel)));
             }
-            return Err(e);
+            return Err((fault, Some(before_fuel)));
         },
         Ok(receipt) => receipt,
     };
@@ -7694,7 +7772,7 @@ pub fn drive_replay<O: ReplayObserver>(fs: &[Function], bytes: &[u8], budget: us
     }
     match result {
         Ok(seal) => Ok(seal),
-        Err(f) => Err(DriveFault::Finish(f)),
+        Err(f) => Err((DriveFault::Finish(f), None)),
     }
 }
 
@@ -7704,8 +7782,8 @@ pub fn drive_replay<O: ReplayObserver>(fs: &[Function], bytes: &[u8], budget: us
     ensures match out {
         Ok(done) => done.path().returned(initial_path@, fs@, bytes@, drive_boundary(*final(frame),
             final(stack)@, *final(fuel), final(slots)@, *final(heap), *final(segment), final(files).view()), done),
-        Err(e) => initial_path@.stopped_below(fs@, bytes@, stopped(final(stack)@, *final(fuel),
-            *final(heap), *final(segment), final(files).view()), e, *final(frame), final(slots)@),
+        Err((fault, before_fuel)) => initial_path@.stopped_below(fs@, bytes@, stopped(final(stack)@, *final(fuel),
+            *final(heap), *final(segment), final(files).view()), fault, before_fuel, *final(frame), final(slots)@),
     },
     decreases id,
 ))]
@@ -7715,7 +7793,7 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
     heap: &mut crate::buffer_rules::ReplayHeap, segment: &mut crate::scalar_closure::ReplaySegment,
     files: &mut ReplayOutputs, stack: &mut Vec<ReplayWord>, fuel: &mut usize, observe: &mut O,
     #[cfg(verus_keep_ghost)] initial_path: Ghost<DrivePath>,
-) -> Result<return_step::Returned, DriveFault> {
+) -> Result<return_step::Returned, (DriveFault, usize)> {
     let code = &fs[id].code;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost mut path = initial_path@; }
@@ -7737,15 +7815,17 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
             let ghost before = path;
             let ghost a = drive_boundary(*frame, stack@, *fuel, slots@, *heap, *segment, files.view());
         }
+        let before_fuel = *fuel;
         let fetched = crate::procedure::fetch_instruction(code, *frame, stack.len());
         #[cfg(verus_keep_ghost)]
         proof! {
+            assert(before.v.last().active.vm.fuel == before_fuel);
             before.start.active_fetch(fs@, bytes@, before.budget, before.v, before.seg, fetched);
             assert(crate::procedure::valid_function(fs@, PRIMITIVES@, id as int));
             assert(crate::procedure::valid_row(fs@, PRIMITIVES@, id as int, frame.pc as int));
         }
         let (ins, local) = match fetched {
-            Err(e) => return Err(DriveFault::Fetch(id, e)),
+            Err(e) => return Err((DriveFault::Fetch(id, e), before_fuel)),
             Ok(pair) => pair,
         };
         observe.instruction(&ins, frame.depth, segment.rows());
@@ -7765,10 +7845,12 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
                                 stopped(stack@, *fuel, *heap, *segment, files.view()),
                                 DriveFault::Data(id, ins.pos, op));
                         }
-                        return Err(DriveFault::Data(id, ins.pos, op));
+                        return Err((DriveFault::Data(id, ins.pos, op), before_fuel));
                     },
                     Some((Ok(ReplayProgress::Moved), _)) => {},
-                    Some((other, _)) => return Err(DriveFault::Control(id, ins.pos, ins.kind, local, other)),
+                    Some((other, _)) => {
+                        return Err((DriveFault::Control(id, ins.pos, ins.kind, local, other), before_fuel));
+                    },
                 }
                 #[cfg(verus_keep_ghost)]
                 proof! {
@@ -7780,7 +7862,7 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
                 if let Kind::Call(callee) = ins.kind {
                     let mut child_slots = [crate::control::literal(0); 64];
                     let mut child = match enter_call(fs, id, callee, *frame, stack, &mut child_slots, fuel) {
-                        None => return Err(DriveFault::Enter(id, ins.pos, None)),
+                        None => return Err((DriveFault::Enter(id, ins.pos, None), before_fuel)),
                         Some(Err(e)) => {
                             #[cfg(verus_keep_ghost)]
                             proof! {
@@ -7788,7 +7870,7 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
                                     stopped(stack@, *fuel, *heap, *segment, files.view()),
                                     DriveFault::Enter(id, ins.pos, Some(e)));
                             }
-                            return Err(DriveFault::Enter(id, ins.pos, Some(e)));
+                            return Err((DriveFault::Enter(id, ins.pos, Some(e)), before_fuel));
                         },
                         Some(Ok(f)) => f,
                     };
@@ -7804,14 +7886,14 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
                     let _returned = match drive_frame(fs, bytes, callee, &mut child, &mut child_slots[..count],
                         heap, segment, files, stack, fuel, observe,
                         #[cfg(verus_keep_ghost)] verus_exec_expr!(Ghost(entry))) {
-                        Err(e) => {
+                        Err((fault, child_fuel)) => {
                             #[cfg(verus_keep_ghost)]
                             proof! {
                                 entry.propagate(before, initial_path@, fs@, bytes@,
-                                    stopped(stack@, *fuel, *heap, *segment, files.view()), e,
-                                    child, child_slots@.take(count as int));
+                                    stopped(stack@, *fuel, *heap, *segment, files.view()), fault,
+                                    child_fuel, child, child_slots@.take(count as int));
                             }
-                            return Err(e);
+                            return Err((fault, child_fuel));
                         },
                         Ok(receipt) => receipt,
                     };
@@ -7857,7 +7939,7 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
                                 stopped(stack@, *fuel, *heap, *segment, files.view()),
                                 DriveFault::Control(id, ins.pos, ins.kind, local, other));
                         }
-                        return Err(DriveFault::Control(id, ins.pos, ins.kind, local, other));
+                        return Err((DriveFault::Control(id, ins.pos, ins.kind, local, other), before_fuel));
                     },
                 }
             },
@@ -7869,11 +7951,11 @@ fn drive_frame<O: ReplayObserver>(fs: &[Function], bytes: &[u8], id: usize,
             assert(path.v[0] == before.v[0]);
         }
         let Some(height) = crate::charge(stack.len(), frame.base) else {
-            return Err(DriveFault::Fetch(id, crate::procedure::FetchFault::Frame));
+            return Err((DriveFault::Fetch(id, crate::procedure::FetchFault::Frame), before_fuel));
         };
         observe.moved(height, stack.len());
         if height > VALUE_LIMIT {
-            return Err(DriveFault::Limit(id, ins.pos));
+            return Err((DriveFault::Limit(id, ins.pos), before_fuel));
         }
     }
 }
@@ -8721,8 +8803,58 @@ pub struct LineCall {
 }
 
 impl LineCall {
-    pub open spec fn observed(self, fs: Seq<Function>, parse: usize, line: usize, frame: Seq<u64>,
-        before: &ReplayHeap, setup: FieldSetup, next: RowPoint) -> bool {
+    /// A completed scan pays for every continuing byte and the final
+    /// visit. The two loads before the call stay in the parser's span.
+    #[verifier::spinoff_prover]
+    pub proof fn line_charge(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int, number: usize, layout: usize, render: usize, paths: RowPaths,
+        q: RowCharges, scan: ScanCharges)
+        requires field_sites(fs, parse, line, fields, row), frame.len() == 8,
+            frame[0] == src, frame[3] == p, token_bytes(before, src, s), 0 <= p <= s.len(),
+            run.line.steps(fs, line, before, src, p, run.line_visits, run.stop),
+            self.scan == run.line, self.scan_return(fs, parse, line, frame, before),
+            outside_priced(fs, fields, number, row, layout, render, paths, line, parse, q, Some(scan)),
+        ensures run.stop == line_limit(s, p), run.line_visits == run.stop - p + 1,
+            scan.line >= 30, scan.line_fixed == 3,
+            self.caller.active.vm.frame.pc == 19, self.resumed.active.vm.frame.pc == 20,
+            self.caller.active.vm.fuel + 2 == self.start.fuel,
+            line_prefix_paid(fs[parse as int].code@, line, fields, row, scan.parse_line,
+                self.start.fuel - self.caller.active.vm.fuel),
+            self.resumed.active.vm.fuel + 30 * (run.stop-p)
+                + (if run.stop == s.len() { 14int } else { 26int })
+                == self.caller.active.vm.fuel,
+            self.caller.active.vm.fuel <= self.resumed.active.vm.fuel
+                + run.line_visits * scan.line + scan.line_fixed,
+    {
+        self.line_debit(fs, parse, line, fields, row, frame, run, before, s, src, p);
+        line_charge_quote(fs, parse, line, fields, row, number, layout, render, paths, q, scan, frame);
+        vstd::arithmetic::mul::lemma_mul_inequality(30,scan.line as int,run.line_visits as int);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(scan.line as int,run.line_visits as int);
+    }
+
+    proof fn line_debit(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int)
+        requires field_sites(fs, parse, line, fields, row), frame.len() == 8,
+            frame[0] == src, frame[3] == p, token_bytes(before, src, s), 0 <= p <= s.len(),
+            run.line.steps(fs, line, before, src, p, run.line_visits, run.stop),
+            self.scan == run.line, self.scan_return(fs, parse, line, frame, before),
+        ensures run.stop == line_limit(s, p), run.line_visits == run.stop - p + 1,
+            self.caller.active.vm.frame.pc == 19, self.resumed.active.vm.frame.pc == 20,
+            self.caller.active.vm.fuel + 2 == self.start.fuel,
+            self.resumed.active.vm.fuel + line_progress::line_price(s, p)
+                == self.caller.active.vm.fuel,
+    {
+        let setup = FieldSetup { states: seq![self.resumed.active.vm], old: self.resumed.active.slots };
+        self.resume(fs, parse, line, fields, row, frame, before, setup,
+            self.resumed, s, src, p, run, 0);
+        assert(self.resumed.active.vm.fuel + line_progress::line_price(s, p)
+            == self.caller.active.vm.fuel);
+    }
+
+    pub open spec fn scan_return(self, fs: Seq<Function>, parse: usize, line: usize, frame: Seq<u64>,
+        before: &ReplayHeap) -> bool {
         let p = self.caller.active;
         let end = self.scan.end;
         let c = self.exit.active;
@@ -8735,21 +8867,28 @@ impl LineCall {
         &&& self.exit.callers == self.entered.callers && self.exit.heaps == self.entered.heaps
         &&& c.id == line && parse_local(fs, line, end.vm, c.vm, end.slots, c.slots)
         &&& self.exit.resume(fs, self.resumed)
+    }
+
+    pub open spec fn observed(self, fs: Seq<Function>, parse: usize, line: usize, frame: Seq<u64>,
+        before: &ReplayHeap, setup: FieldSetup, next: RowPoint) -> bool {
+        &&& self.scan_return(fs, parse, line, frame, before)
         &&& self.resumed.active.vm == setup.states[0] && self.resumed.active.slots == setup.old
         &&& self.resumed.callers == next.callers && self.resumed.heaps == next.heaps
     }
 
     pub proof fn resume(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
         row: usize, frame: Seq<u64>, before: &ReplayHeap, setup: FieldSetup, next: RowPoint,
-        s: Seq<u8>, src: u64, p: int, run: FieldTrace)
+        s: Seq<u8>, src: u64, p: int, run: FieldTrace, n: int)
         requires field_sites(fs, parse, line, fields, row),
             frame.len() == 8, frame[0] == src, frame[3] == p,
             token_bytes(before, src, s), 0 <= p <= s.len(),
             self.observed(fs, parse, line, frame, before, setup, next),
             self.scan == run.line, self.scan.steps(fs, line, before, src, p, run.line_visits, run.stop),
-            setup.locals(fs, parse, next.active.slots, 5),
-        ensures setup.prefix(fs, parse, frame, run.stop, next.active.slots, 5),
+            setup.locals(fs, parse, next.active.slots, n),
+        ensures setup.prefix(fs, parse, frame, run.stop, next.active.slots, n),
             self.caller.active.vm.frame.pc == 19,
+            self.caller.active.vm.fuel + 2 == self.start.fuel, setup.states[0].frame.pc == 20,
+            run.stop == line_limit(s,p), run.line_visits == run.stop-p+1,
             self.scan.start.slots[0] == self.caller.active.slots[0],
             self.scan.start.slots[1] == self.caller.active.slots[3],
             self.exit.active.vm.frame.pc == 22 && self.resumed.active.id == parse,
@@ -13244,6 +13383,38 @@ impl SelDigitsCall {
         }
     }
 
+    // A single visit counts down from the remaining width. Relate its
+    // actual write to the forward index before composing the heap edits.
+    #[verifier::spinoff_prover]
+    proof fn digit_at(v: SelDigitsVisit, fs: Seq<Function>, id: usize, bit: usize,
+        next: RowPoint, width: u64, i: int)
+        requires sel_digits_code(fs,id,bit), v.steps(fs,id,bit,next),
+            v.start.active.id == id, v.start.active.vm.frame.pc == 0,
+            v.start.active.vm.stack.len() == v.start.active.vm.frame.base,
+            v.start.heaps.len() > 0, v.start.heaps.last().valid(),
+            v.start.active.slots.len() == 3, 0 <= i, v.start.active.slots[2].value+i == width,
+        ensures ({
+            let a = v.start.active;
+            let b = next.active;
+            let l = a.slots;
+            let m = b.slots;
+            let d = l[0].value as int;
+            let h = v.start.heaps.last();
+            let z = next.heaps.last();
+            let digits = sel_digits(l[1].value,width);
+            &&& b.id == id && b.vm.frame.pc == 0 && b.vm.frame.depth == a.vm.frame.depth
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.stack == a.vm.stack
+            &&& b.vm.fuel + 39 == a.vm.fuel && next.callers == v.start.callers
+            &&& m.len() == 3 && m[0] == l[0] && m[1] == l[1] && m[2].value+i+1 == width
+            &&& next.heaps.len() == v.start.heaps.len()+1 && z.valid() && h.grew(&z,1)
+            &&& i < digits.len() && h.edited(&z,d as usize,h.words()[d]@.push(digits[i]))
+        }),
+    {
+        v.advance(fs,id,bit,next);
+        let l = v.start.active.slots;
+        assert(width-1-i == l[2].value-1);
+    }
+
     #[verifier::spinoff_prover]
     proof fn prefix(self, fs: Seq<Function>, id: usize, bit: usize, n: nat)
         requires sel_digits_code(fs,id,bit), self.steps(fs,id,bit), n <= self.visits.len(),
@@ -13282,7 +13453,7 @@ impl SelDigitsCall {
             let p = self.at(n as int);
             assert(v.steps(fs,id,bit,p));
             assert(v.start == self.at(i as int));
-            v.advance(fs,id,bit,p);
+            Self::digit_at(v,fs,id,bit,p,l[2].value,i as int);
             let b = v.start.heaps.last();
             let z = p.heaps.last();
             assert(n <= digits.len());
@@ -17542,6 +17713,89 @@ impl SumPart {
 }
 
 impl SumPart {
+    // Each two-bit contribution leaves the two handles below the
+    // partial key. The cost is cumulative from the entry at PC 7.
+    spec fn digit_state(self,p:int,cost:int) -> bool {
+        let a = self.at[7];
+        let b = self.at[p];
+        let l = a.active.slots;
+        let s = b.active.vm.stack;
+        &&& a.heaps == b.heaps && a.callers == b.callers && b.active.slots == l
+        &&& b.active.id == a.active.id && b.active.vm.frame.pc == p
+        &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+        &&& b.active.vm.frame.base == a.active.vm.frame.base
+        &&& b.active.vm.fuel+cost == a.active.vm.fuel
+        &&& s == a.active.vm.stack.push(l[0]).push(l[1]).push(s.last())
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn digit_key_high(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63,
+        ensures self.digit_state(16,18), ({
+            let l = self.at[7].active.slots;
+            self.at[16].active.vm.stack.last().value == (((l[2].value >> l[6].value) & 3u64) << 4u64)
+        }),
+    {
+        self.digit_op(fs,id,7);
+        self.digit_op(fs,id,8);
+        self.digit_op(fs,id,9);
+        self.digit_op(fs,id,10);
+        self.digit_op(fs,id,11);
+        self.digit_op(fs,id,12);
+        self.digit_op(fs,id,13);
+        self.digit_op(fs,id,14);
+        self.digit_op(fs,id,15);
+        let l = self.at[7].active.slots;
+        let s = self.at[16].active.vm.stack;
+        assert(ext_equal(s,self.at[7].active.vm.stack.push(l[0]).push(l[1]).push(s.last())));
+        assert(self.at[16].active.vm.fuel+18 == self.at[7].active.vm.fuel);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn digit_key_middle(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63, self.digit_state(16,18),
+        ensures self.digit_state(24,38), ({
+            let l = self.at[7].active.slots;
+            self.at[24].active.vm.stack.last().value == self.at[16].active.vm.stack.last().value
+                | (((l[3].value >> l[6].value) & 3u64) << 2u64)
+        }),
+    {
+        self.digit_op(fs,id,16);
+        self.digit_op(fs,id,17);
+        self.digit_op(fs,id,18);
+        self.digit_op(fs,id,19);
+        self.digit_op(fs,id,20);
+        self.digit_op(fs,id,21);
+        self.digit_op(fs,id,22);
+        self.digit_op(fs,id,23);
+        let l = self.at[7].active.slots;
+        let s = self.at[24].active.vm.stack;
+        assert(ext_equal(s,self.at[7].active.vm.stack.push(l[0]).push(l[1]).push(s.last())));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn digit_key_low(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63, self.digit_state(24,38),
+        ensures self.digit_state(30,53), ({
+            let l = self.at[7].active.slots;
+            self.at[30].active.vm.stack.last().value == self.at[24].active.vm.stack.last().value
+                | ((l[4].value >> l[6].value) & 3u64)
+        }),
+    {
+        self.digit_op(fs,id,24);
+        self.digit_op(fs,id,25);
+        self.digit_op(fs,id,26);
+        self.digit_op(fs,id,27);
+        self.digit_op(fs,id,28);
+        self.digit_op(fs,id,29);
+        let l = self.at[7].active.slots;
+        let s = self.at[30].active.vm.stack;
+        assert(ext_equal(s,self.at[7].active.vm.stack.push(l[0]).push(l[1]).push(s.last())));
+    }
+
     /// At get, the caller's stack is followed by destination, table and
     /// the exact key. The shift count comes from the running counter.
     #[verifier::spinoff_prover]
@@ -17563,29 +17817,9 @@ impl SumPart {
             &&& s.last().value == 48+k && k < 64
         }),
     {
-        self.digit_op(fs,id,7);
-        self.digit_op(fs,id,8);
-        self.digit_op(fs,id,9);
-        self.digit_op(fs,id,10);
-        self.digit_op(fs,id,11);
-        self.digit_op(fs,id,12);
-        self.digit_op(fs,id,13);
-        self.digit_op(fs,id,14);
-        self.digit_op(fs,id,15);
-        self.digit_op(fs,id,16);
-        self.digit_op(fs,id,17);
-        self.digit_op(fs,id,18);
-        self.digit_op(fs,id,19);
-        self.digit_op(fs,id,20);
-        self.digit_op(fs,id,21);
-        self.digit_op(fs,id,22);
-        self.digit_op(fs,id,23);
-        self.digit_op(fs,id,24);
-        self.digit_op(fs,id,25);
-        self.digit_op(fs,id,26);
-        self.digit_op(fs,id,27);
-        self.digit_op(fs,id,28);
-        self.digit_op(fs,id,29);
+        self.digit_key_high(fs,id);
+        self.digit_key_middle(fs,id);
+        self.digit_key_low(fs,id);
         self.digit_op(fs,id,30);
         self.digit_op(fs,id,31);
         let l = self.at[7].active.slots;
@@ -23407,6 +23641,143 @@ pub closed spec fn outside_priced(fs:Seq<Function>,fields:usize,number:usize,row
         #[trigger] outside_quotes(fs,fields,number,row,layout,render,paths,fees,head,end,writer,ret,q)
         && (scan.is_some() ==> scan_quotes(fs,fees,line,fields,number,parser,row,scan.unwrap()))
 }
+
+// The reversed span stores the price from pc at 20-pc. Only
+// instantiate the recurrence at the instructions we actually follow.
+spec fn line_rates(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>) -> bool {
+    rev.len() == 21 && rev[0] == 0 && forall |p: int| 0 <= p < 20 ==> #[trigger] rev[20-p]
+        == row_step(c[p].kind, p, 20, fees, rev, None, SpanSplit::Regular(None), false)
+}
+
+proof fn line_charge_at(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>, p: int)
+    requires line_rates(c, fees, rev), 0 <= p < 20,
+    ensures rev[20-p] == row_step(c[p].kind, p, 20, fees, rev, None, SpanSplit::Regular(None), false),
+{
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_advance(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>)
+    requires line_steps(c), line_rates(c, fees, rev),
+    ensures rev[4] == 7,
+{
+    crate::audit_rules::numeric_row(0);
+    assert(selector_tick(c[18].kind, fees) == 4);
+    line_charge_at(c, fees, rev, 19);
+    line_charge_at(c, fees, rev, 18);
+    line_charge_at(c, fees, rev, 17);
+    line_charge_at(c, fees, rev, 16);
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_byte(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>)
+    requires line_steps(c), line_rates(c, fees, rev),
+    ensures rev[12] >= rev[4] + 12,
+{
+    crate::audit_rules::numeric_row(10);
+    crate::audit_rules::buffer_rows();
+    assert(selector_tick(c[10].kind, fees) == 4);
+    assert(selector_tick(c[12].kind, fees) == 4);
+    line_charge_at(c, fees, rev, 13);
+    assert(rev[7] >= 1 + rev[4]);
+    line_charge_at(c, fees, rev, 12);
+    line_charge_at(c, fees, rev, 11);
+    line_charge_at(c, fees, rev, 10);
+    line_charge_at(c, fees, rev, 9);
+    line_charge_at(c, fees, rev, 8);
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_head(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>)
+    requires line_steps(c), line_rates(c, fees, rev),
+    ensures rev[20] >= rev[12] + 11,
+{
+    crate::audit_rules::numeric_row(10);
+    crate::audit_rules::buffer_rows();
+    assert(selector_tick(c[3].kind, fees) == 3);
+    assert(selector_tick(c[4].kind, fees) == 4);
+    line_charge_at(c, fees, rev, 5);
+    assert(rev[15] >= 1 + rev[12]);
+    line_charge_at(c, fees, rev, 4);
+    line_charge_at(c, fees, rev, 3);
+    line_charge_at(c, fees, rev, 2);
+    line_charge_at(c, fees, rev, 1);
+    line_charge_at(c, fees, rev, 0);
+}
+
+/// The parser span ends at PC 42. Its entries 25, 24, 23 and 22
+/// therefore price the continuations from PC 17, 18, 19 and 20.
+pub closed spec fn line_prefix_paid(c: Seq<Instruction>, line: usize, fields: usize,
+    row: usize, total: u64, paid: int) -> bool {
+    let split = SpanSplit::Parse(line, fields, row);
+    exists |fees: Seq<u64>, rev: Seq<u64>|
+        #[trigger] row_step(c[19].kind, 19, 42, fees, rev, None, split, false) == rev[23]
+        && rev.len() == 39 && rev[0] == 0 && rev[38] == total
+        && rev[25] == rev[22] + paid && rev[23] == rev[22]
+        && forall |pc: int| 4 <= pc < 42 ==> #[trigger] rev[42-pc]
+            == row_step(c[pc].kind, pc, 42, fees, rev, None, split, false)
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_parser(c: Seq<Instruction>, line: usize, fields: usize, row: usize,
+    fees: Seq<u64>, total: u64)
+    requires c[17].kind == Kind::Local(Local::Get(0)), c[18].kind == Kind::Local(Local::Get(3)),
+        c[19].kind == Kind::Call(line),
+        row_span_quote(c, fees, 4, 42, 0, None, SpanSplit::Parse(line, fields, row), false, total),
+    ensures line_prefix_paid(c, line, fields, row, total, 2),
+{
+    reveal(row_span_quote);
+    let split = SpanSplit::Parse(line, fields, row);
+    let rev = choose |rev: Seq<u64>| rev.len() == 39 && rev[0] == 0 && rev[38] == total
+        && forall |pc: int| 4 <= pc < 42 ==> #[trigger] rev[42-pc]
+            == row_step(c[pc].kind, pc, 42, fees, rev, None, split, false);
+    assert(rev[23] == row_step(c[19].kind, 19, 42, fees, rev, None, split, false));
+    assert(rev[24] == row_step(c[18].kind, 18, 42, fees, rev, None, split, false));
+    assert(rev[25] == row_step(c[17].kind, 17, 42, fees, rev, None, split, false));
+    assert(rev[23] == rev[22] && rev[24] == rev[23] + 1 && rev[25] == rev[24] + 1);
+    assert(line_prefix_paid(c, line, fields, row, total, 2));
+}
+
+
+// Follow the continuing arm at both Ifs. The other arm can cost more,
+// so the continuing path gives a lower bound on the static quote.
+#[verifier::spinoff_prover]
+proof fn line_charge_pass(c:Seq<Instruction>, fees:Seq<u64>, total:u64)
+    requires line_steps(c),
+        row_span_quote(c,fees,0,20,0,None,SpanSplit::Regular(None),false,total),
+    ensures total >= 30,
+{
+    reveal(row_span_quote);
+    let rev = choose |rev:Seq<u64>| rev.len() == 21 && rev[0] == 0 && rev[20] == total
+        && forall |p:int| 0 <= p < 20 ==> #[trigger] rev[20-p]
+            == row_step(c[p].kind,p,20,fees,rev,None,SpanSplit::Regular(None),false);
+    assert(rev[0] == 0 && rev[20] == total);
+    line_charge_advance(c, fees, rev);
+    line_charge_byte(c, fees, rev);
+    line_charge_head(c, fees, rev);
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_quote(fs:Seq<Function>, parse:usize, line:usize, fields:usize,
+    row:usize, number:usize, layout:usize, render:usize, paths:RowPaths,
+    q:RowCharges, scan:ScanCharges, frame:Seq<u64>)
+    requires field_sites(fs,parse,line,fields,row), frame.len() == 8,
+        outside_priced(fs,fields,number,row,layout,render,paths,line,parse,q,Some(scan)),
+    ensures scan.line >= 30, scan.line_fixed == 3,
+        line_prefix_paid(fs[parse as int].code@, line, fields, row, scan.parse_line, 2),
+{
+    reveal(outside_priced);
+    reveal(scan_quotes);
+    let (fees,head,end,writer,ret) = choose |fees:Seq<u64>,head:usize,end:usize,writer:usize,ret:u64|
+        #[trigger] outside_quotes(fs,fields,number,row,layout,render,paths,fees,head,end,writer,ret,q)
+        && scan_quotes(fs,fees,line,fields,number,parse,row,scan);
+    let c = fs[line as int].code@;
+    line_charge_pass(c,fees,scan.line);
+    let parser = fs[parse as int].code@;
+    assert(dispatch(parser, frame, 0, 0, false, line, fields, row));
+    line_charge_parser(parser, line, fields, row, fees, scan.parse_line);
+    reveal_with_fuel(selector_sum,2);
+    assert(selector_sum(c,fees,21,22) == 1);
+}
 }
 
 /// Called after check_ordered_publication and check_operand_graph, on
@@ -24506,6 +24877,45 @@ impl RowTrace {
         blank_binary(fs,parent,c.active.vm,e.active.vm,s,word,arg(14),10);
     }
 
+    // The recorded If removes the equality result. The value in slot 7
+    // is observed at the successor and is unchanged by this instruction.
+    #[verifier::spinoff_prover]
+    proof fn clock_branch(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,r:int,dst:usize)
+        requires self.table_path(fs,bytes,t), 0 <= r < self.ready.len(),
+            self.points[r].active.kind(fs) == Kind::If(dst),
+            self.points[r].active.vm.stack.len() > 0,
+            self.points[r].active.vm.stack.last().value ==
+                (self.points[r].active.slots[7].value == 14) as u64,
+            self.points[r+1].active.slots[7].value == 14,
+        ensures ({
+            let a = self.points[r];
+            let b = self.points[r+1];
+            &&& b.callers == a.callers && b.heaps == a.heaps
+            &&& b.active.slots == a.active.slots && b.active.id == a.active.id
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
+            &&& b.active.vm.fuel+1 == a.active.vm.fuel
+            &&& b.active.vm.stack == a.active.vm.stack.drop_last()
+        }),
+    {
+        let a = self.points[r];
+        let b = self.points[r+1];
+        assert(self.edge(fs,bytes,r));
+        assert(a.moved(fs,bytes,b,self.ready[r]));
+        assert(a.active.vm.stack.last().value == 1);
+    }
+
+    // Determine the owner from the recorded caller depth, independently
+    // of the stack calculation for the following four instructions.
+    #[verifier::spinoff_prover]
+    proof fn clock_owner(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
+        requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t),
+            self.points[1].active.id == parent, self.points[1].active.slots.len() == 36,
+        ensures self.points[self.ready.len()-12].active.id == parent,
+    {
+        let r = self.ready.len()-12;
+        self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
+    }
+
     #[verifier::spinoff_prover]
     proof fn clock_arm(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
         requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t),
@@ -24526,15 +24936,15 @@ impl RowTrace {
         let r = self.ready.len()-12;
         let a = self.points[r];
         let e = self.points[r+3];
-        let z = self.points[r+4];
         let s = a.active.vm.stack;
-        assert(a.active.id == parent) by {
-            self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
-        }
+        self.clock_owner(fs,bytes,t,parent,clock,p);
+        let pc = a.active.vm.frame.pc as int;
+        let code = fs[parent as int].code@;
+        assert(code[pc+3].kind == Kind::If((pc+15) as usize));
         self.clock_compare(fs,bytes,t,parent,r);
-        assert(self.edge(fs,bytes,r+3));
-        assert(e.moved(fs,bytes,z,self.ready[r+3]));
-        assert(e.active.vm.stack.last().value == 1);
+        assert(e.active.kind(fs) == Kind::If((pc+15) as usize));
+        assert(e.active.vm.stack.len() == s.len()+1);
+        self.clock_branch(fs,bytes,t,r+3,(pc+15) as usize);
         assert(ext_equal(e.active.vm.stack.drop_last(),s));
     }
 
@@ -31165,6 +31575,51 @@ pub struct ParseLines {
 }
 
 impl ParseLines {
+    pub open spec fn complete_scan(self, source: Seq<u8>) -> bool {
+        let lines = crate::business_bounds::source_line_count(source);
+        let eof = crate::business_bounds::final_eof_visit(source);
+        let total = self.scan_totals(0);
+        &&& self.visits.len() == lines
+        &&& total.0 == source.len() + eof
+        &&& total.1 == 30 * total.0 - 4 * lines - 12 * eof
+        &&& total.2 == 2 * lines
+    }
+
+    /// Visits, child fuel (PC19 to PC20) and the separate parent setup.
+    pub closed spec fn scan_totals(self, from: int) -> (int, int, int)
+        decreases self.visits.len() - from,
+    {
+        if 0 <= from < self.visits.len() {
+            let v = self.visits[from];
+            let call = v.ret.line_call;
+            let tail = self.scan_totals(from + 1);
+            (v.run.line_visits + tail.0,
+                call.caller.active.vm.fuel - call.resumed.active.vm.fuel + tail.1,
+                call.start.fuel - call.caller.active.vm.fuel + tail.2)
+        } else {
+            (0, 0, 0)
+        }
+    }
+
+    /// Fuel between the recorded fields_of call and its caller's return.
+    pub closed spec fn field_call_ticks(self, from: int) -> int
+        decreases self.visits.len() - from,
+    {
+        if 0 <= from < self.visits.len() {
+            let ret = self.visits[from].ret;
+            ret.caller.active.vm.fuel - ret.resumed.active.vm.fuel + self.field_call_ticks(from+1)
+        } else { 0 }
+    }
+
+    pub closed spec fn field_call_priced(self, i: int) -> bool {
+        let v = self.visits[i];
+        let ret = v.ret;
+        let cursor = ret.line_call.caller.active.slots[3].value as int;
+        &&& ret.caller.active.vm.frame.pc == 25 && ret.resumed.active.vm.frame.pc == 26
+        &&& ret.caller.active.slots[3].value == cursor
+        &&& ret.resumed.active.vm.fuel + 9 + v.run.field_ticks(cursor) == ret.caller.active.vm.fuel
+    }
+
     // Observe the two local instructions. Their indices, reads, and
     // the shape of the caller stack follow from the decoded code.
     pub closed spec fn render_steps(self,fs:Seq<Function>) -> bool {
@@ -31566,6 +32021,88 @@ impl RowTrace {
         assert(slots[0] == caller.active.vm.stack[entry.active.vm.frame.base as int]);
         assert(slots[1] == caller.active.vm.stack[entry.active.vm.frame.base+1]);
         assert(slots[3] == arg(0) && slots[4] == arg(0));
+    }
+}
+
+impl RowTrace {
+    /// PC20 and PC25 are checked against the same parent frame as the
+    /// observed calls. The trace may retain more heap history than the
+    /// individual call records, so compare the frame and its callers.
+    pub closed spec fn parse_call_cuts(self, scan: ParseLines, line_returns: Seq<int>) -> bool {
+        &&& 0 < self.points.len() && line_returns.len() == scan.visits.len()
+        &&& forall |i:int| 0 <= i < line_returns.len() ==> {
+            let v = #[trigger] scan.visits[i];
+            let mid = line_returns[i];
+            let field = mid+5;
+            let line = v.inc+6;
+            let ret = v.ret;
+            let previous = if i == 0 { 0 } else { scan.visits[i-1].store };
+            let call = ret.line_call;
+            &&& 0 <= previous <= line && line+1 < mid
+            &&& field+1 < v.store < self.points.len()
+            &&& self.points[line] == call.caller
+            &&& self.points[line+1].active == call.entered.active
+            &&& self.points[line+1].callers == call.entered.callers
+            &&& self.points[mid-1].active == call.exit.active
+            &&& self.points[mid-1].callers == call.exit.callers
+            &&& self.points[mid].active == call.resumed.active
+            &&& self.points[mid].callers == call.resumed.callers
+            &&& self.points[field].active == ret.caller.active
+            &&& self.points[field].callers == ret.caller.callers
+            &&& self.points[field+1].active == ret.entered.active
+            &&& self.points[field+1].callers == ret.entered.callers
+            &&& self.points[v.store-1].active == ret.exit.active
+            &&& self.points[v.store-1].callers == ret.exit.callers
+            &&& self.points[v.store].active == ret.resumed.active
+            &&& self.points[v.store].callers == ret.resumed.callers
+        }
+    }
+
+    /// Sum the gaps outside both child intervals through the final Get.
+    pub closed spec fn parse_gap_ticks(self, scan: ParseLines, line_returns: Seq<int>, i: int) -> int
+        decreases scan.visits.len()-i,
+    {
+        let start = if i == 0 { 0 } else { scan.visits[i-1].store };
+        if 0 <= i < scan.visits.len() {
+            let v = scan.visits[i];
+            let mid = line_returns[i];
+            self.fuel_at(start) - self.fuel_at(v.inc+6)
+                + self.fuel_at(mid) - self.fuel_at(mid+5)
+                + self.parse_gap_ticks(scan,line_returns,i+1)
+        } else {
+            self.fuel_at(start) - self.points.last().active.vm.fuel
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_cost_partition_suffix(self, fs: Seq<Function>, bytes: Seq<u8>, t: u64,
+        scan: ParseLines, line_returns: Seq<int>, i: int)
+        requires self.parse_steps(fs,bytes,t), self.parse_call_cuts(scan,line_returns),
+            0 <= i <= scan.visits.len(),
+        ensures ({
+            let start = if i == 0 { 0 } else { scan.visits[i-1].store };
+            &&& self.parse_gap_ticks(scan,line_returns,i) >= 0
+            &&& self.fuel_at(start) == self.points.last().active.vm.fuel
+                + scan.scan_totals(i).1 + scan.field_call_ticks(i)
+                + self.parse_gap_ticks(scan,line_returns,i)
+        }),
+        decreases scan.visits.len()-i,
+    {
+        reveal(RowTrace::parse_call_cuts);
+        reveal(RowTrace::parse_gap_ticks);
+        reveal(ParseLines::scan_totals);
+        reveal(ParseLines::field_call_ticks);
+        let start = if i == 0 { 0 } else { scan.visits[i-1].store };
+        if i < scan.visits.len() {
+            let v = scan.visits[i];
+            let mid = line_returns[i];
+            self.fuel_between(fs,bytes,t,start,v.inc+6);
+            self.fuel_between(fs,bytes,t,mid,mid+5);
+            self.parse_cost_partition_suffix(fs,bytes,t,scan,line_returns,i+1);
+        } else {
+            if i > 0 { assert(scan.visits[i-1].store < self.points.len()); }
+            self.fuel_between(fs,bytes,t,start,self.points.len()-1);
+        }
     }
 }
 
@@ -32091,6 +32628,15 @@ impl RowTrace {
                 &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
             }),
         ensures ({
+            let call = v.ret.line_call;
+            &&& v.run.line_visits == line_limit(s,p) - p + 1
+            &&& call.caller.active.vm.fuel + 2 == call.start.fuel
+            &&& call.resumed.active.vm.fuel + line_progress::line_price(s,p)
+                == call.caller.active.vm.fuel
+            &&& v.ret.caller.active.vm.frame.pc == 25 && v.ret.resumed.active.vm.frame.pc == 26
+            &&& v.ret.caller.active.slots[3].value == p && call.caller.active.slots[3].value == p
+            &&& v.ret.resumed.active.vm.fuel + 9 + v.run.field_ticks(p) == v.ret.caller.active.vm.fuel
+        }), ({
             let a = self.points[v.store+4];
             let end = content_limit(s,p);
             let start = self.points[v.inc+4];
@@ -32123,6 +32669,8 @@ impl RowTrace {
         self.read_table(fs,bytes,t,v.inc+5,3);
         assert(v.ret.line_call.caller.active.slots == a.active.slots);
         assert(v.ret.line_call.caller.callers == a.callers);
+        v.ret.scan_debit(fs,parse,scan.line,scan.fields,row,frame,run,&h,s,p,
+            z.active.vm,z.active.slots);
         v.ret.resume_table(fs,parse,scan.line,scan.fields,row,frame,run,table,
             z.active.vm,z.active.slots,&h,s,frame[0],p);
         assert(z.active.id == parse);
@@ -32235,6 +32783,16 @@ impl RowTrace {
                 &&& token_bytes(&self.points[0].heaps.last(),src,s)
             }),
         ensures forall |h:int| k <= h < rows.len() ==> #[trigger] self.row_fields(t,rows[h],s,h),
+            forall |i:int| n <= i < scan.visits.len() ==> #[trigger] scan.field_call_priced(i),
+            ({
+                let total = scan.scan_totals(n);
+                let lines = crate::business_bounds::physical_lines_left(s,p);
+                let eof = if p < s.len() { crate::business_bounds::final_eof_visit(s) } else { 0nat };
+                &&& scan.visits.len() - n == lines
+                &&& total.0 == s.len() - p + eof
+                &&& total.1 == 30 * total.0 - 4 * lines - 12 * eof
+                &&& total.2 == 2 * lines
+            }),
             self.parse_line_walk(fs,s,rows,scan,n,k,p,start,true), ({
             let z = self.points.last();
             &&& z.active.id == self.points[0].active.id
@@ -32247,7 +32805,14 @@ impl RowTrace {
         decreases s.len()-p,
     {
         crate::business_input::advance_line(s,c,p,k,n);
+        reveal(ParseLines::scan_totals);
         reveal(RowTrace::parse_line_walk);
+        if p >= s.len() {
+            assert(n == scan.visits.len());
+            assert(scan.scan_totals(n) == (0int, 0int, 0int));
+            crate::business_bounds::physical_lines_end(s);
+            assert(crate::business_bounds::physical_lines_left(s,p) == 0);
+        }
         let id = self.points[0].active.id;
         let neg = called_at(fs,id,9);
         self.parse_line_at(fs,bytes,t,s,start);
@@ -32279,12 +32844,19 @@ impl RowTrace {
         let end = content_limit(s,p);
         let skip = stop(s,p,end,Scan::Blank) == end;
         let next = if lf < s.len() {lf+1} else {lf};
+        extent(s,p,s.len() as int,Scan::Line);
+        assert forall |j:int| p <= j < lf implies #[trigger] s[j] != 10 by {
+            assert(crate::business_input::continues(s[j],Scan::Line));
+        }
+        crate::business_bounds::physical_lines_step(s,p,lf);
         let r = if skip {k} else {k+1};
         if !skip { self.parse_line_resume(fs,bytes,t,row,j+4,v.advance); }
         if !recorded { self.parse_line_pair(fs,bytes,t,v.advance); }
         self.parse_line_advance(fs,bytes,t,v.advance);
         assert(self.parse_line_head(t,n+1,next,s.len(),v.advance+5));
         self.parse_line_suffix(fs,bytes,t,row,rows,c,s,scan,n+1,r,next,v.advance+5,recorded);
+        assert(scan.field_call_priced(n));
+        assert(scan.scan_totals(n).0 == v.run.line_visits + scan.scan_totals(n+1).0);
         assert forall |h:int| k <= h < rows.len() implies
             #[trigger] self.row_fields(t,rows[h],s,h) by {
             if h < r {
@@ -32318,7 +32890,9 @@ impl RowTrace {
         requires parse_write_code(fs,row), c.len() == 11*rows.len(),
             self.parse_line_observation(fs,bytes,t,row,s,rows,scan,recorded), recorded || self.parse_line_numbers(fs),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
-        ensures self.parse_steps(fs,bytes,t), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
+        ensures scan.complete_scan(s),
+            forall |i:int| 0 <= i < scan.visits.len() ==> #[trigger] scan.field_call_priced(i),
+            self.parse_steps(fs,bytes,t), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
             forall |k:int| 0 <= k < rows.len() ==> #[trigger] self.row_fields(t,rows[k],s,k),
             forall |k:int| 0 <= k < rows.len() ==>
                 #[trigger] self.parse_write_caller(t,row,rows[k],c[11*k+10]), ({
@@ -32342,6 +32916,8 @@ impl RowTrace {
         crate::business_input::bound_lines(s,c,nodes,obs,views);
         crate::business_input::line_cursor_start(s);
         self.parse_line_suffix(fs,bytes,t,row,rows,c,s,scan,0,0,0,5,recorded);
+        crate::business_bounds::physical_lines_start(s);
+        if s.len() == 0 { assert(crate::business_bounds::final_eof_visit(s) == 0); }
     }
 
     #[verifier::spinoff_prover]
@@ -32351,7 +32927,9 @@ impl RowTrace {
         requires self.parse_write_shape(fs,t,row,rows,c),
             self.parse_line_input(fs,bytes,t,row,s,rows,scan),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
-        ensures self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,row,rows,c), ({
+        ensures scan.complete_scan(s),
+            forall |i:int| 0 <= i < scan.visits.len() ==> #[trigger] scan.field_call_priced(i),
+            self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,row,rows,c), ({
             let z = self.points.last();
             &&& z.active.id == scan.entry.active.id
             &&& self.points[0].active.slots[1] == scan.entry.active.slots[1]
@@ -42527,7 +43105,10 @@ impl RenderParse {
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
         requires self.parsing(fs,bytes,render,t,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
-        ensures ({
+        ensures self.scan.complete_scan(source),
+            forall |i:int| 0 <= i < self.scan.visits.len() ==> #[trigger] self.scan.field_call_priced(i),
+            self.scan.entry.active.vm.fuel == self.writes.points[0].active.vm.fuel + 2,
+            ({
             let w = self.writes;
             let e = self.scan.entry;
             let h = e.heaps.last();
@@ -42576,6 +43157,68 @@ impl RenderParse {
         self.scan.entry.active.vm.fuel - self.writes.points.last().active.vm.fuel
     }
 
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_cost_partition(self, fs: Seq<Function>, bytes: Seq<u8>,
+        render: usize, t: u64, row: usize, source: Seq<u8>, cells: Seq<u64>,
+        nodes: Seq<crate::business_graph::RawNode>, obs: Seq<crate::business_graph::Observation>,
+        views: Seq<Layout>, line_returns: Seq<int>)
+        requires self.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            self.writes.parse_call_cuts(self.scan,line_returns),
+        ensures self.scan.complete_scan(source),
+            forall |i:int| 0 <= i < self.scan.visits.len() ==> #[trigger] self.scan.field_call_priced(i),
+            self.writes.parse_gap_ticks(self.scan,line_returns,0) >= 0,
+            self.parse_cost() == self.scan.scan_totals(0).1 + self.scan.field_call_ticks(0)
+                + 2 + self.writes.parse_gap_ticks(self.scan,line_returns,0),
+    {
+        self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        self.writes.parse_cost_partition_suffix(fs,bytes,t,self.scan,line_returns,0);
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_scan_charge(self, fs: Seq<Function>, bytes: Seq<u8>,
+        render: usize, t: u64, row: usize, source: Seq<u8>, cells: Seq<u64>,
+        nodes: Seq<crate::business_graph::RawNode>, obs: Seq<crate::business_graph::Observation>,
+        views: Seq<Layout>, number: usize, layout: usize, paths: RowPaths, q: RowCharges,
+        quote: ScanCharges)
+        requires self.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            outside_priced(fs,self.scan.fields,number,row,layout,render,paths,self.scan.line,
+                self.writes.points[0].active.id,q,Some(quote)),
+        ensures self.scan.complete_scan(source),
+            ({
+                let total = self.scan.scan_totals(0);
+                let lines = self.scan.visits.len();
+                &&& total.1 <= total.0 * quote.line + lines * quote.line_fixed
+                &&& total.1 <= source.len() * quote.line + lines * (quote.line + quote.line_fixed)
+            }),
+    {
+        self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        reveal(RenderParse::parsing);
+        reveal(RowTrace::parse_line_input);
+        let w = self.writes;
+        let scan = self.scan;
+        let parse = w.points[0].active.id;
+        let frame = Seq::new(8, |i:int| 0u64);
+        line_charge_quote(fs,parse,scan.line,scan.fields,row,number,layout,render,paths,
+            q,quote,frame);
+        let visits = scan.scan_totals(0).0;
+        let lines = scan.visits.len() as int;
+        let rate = quote.line as int;
+        let fixed = quote.line_fixed as int;
+        let n = source.len() as int;
+        let eof = crate::business_bounds::final_eof_visit(source) as int;
+        vstd::arithmetic::mul::lemma_mul_inequality(30,rate,visits);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(rate,visits);
+        if eof == 1 {
+            crate::business_bounds::final_eof_has_line(source);
+        }
+        assert(visits <= n + lines);
+        vstd::arithmetic::mul::lemma_mul_inequality(visits,n+lines,rate);
+        assert((n+lines)*rate + lines*fixed == n*rate + lines*(rate+fixed))
+            by(nonlinear_arith);
+    }
+
     pub closed spec fn returning(self,fs:Seq<Function>,parse:usize,render:usize) -> bool {
         &&& string_local(fs,parse,self.writes.points.last(),self.returned)
         &&& self.returned.resume(fs,self.body.at[3]) && self.body.steps(fs,render,3,4)
@@ -42591,7 +43234,7 @@ impl RenderParse {
         requires valid_program(fs,PRIMITIVES@), render_masks(fs,m,render),
             render_rows(fs,parse,render,parent,pc), self.parsing(fs,bytes,render,t,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views), self.returning(fs,parse,render),
-        ensures self.scan.request.call(fs,self.scan.render), self.scan.render_input(fs,render,parse,source), ({
+        ensures self.scan.complete_scan(source), self.scan.request.call(fs,self.scan.render), self.scan.render_input(fs,render,parse,source), ({
             let entry = self.scan.render;
             let a = self.writes.points.last();
             let b = self.body.at[4];
@@ -42662,7 +43305,7 @@ impl RenderParse {
             render_rows(fs,parse,render,parent,pc), self.parsing(fs,bytes,render,t,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
             self.returning(fs,parse,render), self.guard(fs,render,to),
-        ensures self.scan.render_input(fs,render,parse,source), self.parse_cost() >= 0, ({
+        ensures self.scan.complete_scan(source), self.scan.render_input(fs,render,parse,source), self.parse_cost() >= 0, ({
             let request = self.scan.request;
             let args = request.active.vm.stack;
             let start = self.scan.render;
@@ -42727,7 +43370,7 @@ impl RenderLoop {
             run.input(runtime,prefix), run.parsing(fs,bytes,render,t,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
             run.returning(fs,parse,render), run.guard(fs,render,init.body.at[13]),
-        ensures run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0,
+        ensures run.scan.complete_scan(source), run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0,
             init.input(render,source,nodes,obs,views,runtime,prefix),
             0 < run.visits.len() == nodes.len(), ({
                 let p = run.scan.request;
@@ -42782,7 +43425,7 @@ impl RenderLoop {
             init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
             copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
             self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
-        ensures run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0, init.first() ==> init.machine_cost() >= 2,
+        ensures run.scan.complete_scan(source), run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0, init.first() ==> init.machine_cost() >= 2,
             init.input(render,source,nodes,obs,views,runtime,prefix),
             0 < run.visits.len() == self.visits.len() == nodes.len(), ({
             let p = run.scan.request;
@@ -60725,23 +61368,22 @@ impl SlotsEarlyTrace {
         assert(ext_equal(m,l.update(4,m[4]).update(5,m[5])));
     }
 
+    // The first test can skip both writes. Each negation costs seven
+    // ticks, and each conditional write costs at most eight.
     #[verifier::spinoff_prover]
-    proof fn reach(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+    proof fn reach_parity(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
         requires slots_early_code(fs,id,neg,used),self.reach_steps(fs,id,neg),
             self.code.at[216].active.vm.frame.pc == 216,self.code.at[216].active.slots.len() == 19,
             self.code.at[216].active.slots[13].value == self.code.at[216].active.slots[1].value >> 1,
         ensures ({
             let v = self.code.at[216].active;
             let l = v.slots;
-            let a = l[1].value;
-            let low = l[4].value;
-            let pc = if a >> 63 == 0 || low != 1 {259int} else {303int};
-            let u = self.code.at[pc].active;
-            let m = u.slots;
-            &&& self.code.trial_start_taken(258) == (pc == 259)
-            &&& v.vm.fuel <= u.vm.fuel+96
-            &&& u.vm.frame.pc == pc && u.vm.stack == v.vm.stack
-            &&& m == l.update(0,m[0]) && m[0].value == early_reach(l[0].value,a,low)
+            let w = self.code.at[239].active;
+            let m = w.slots;
+            &&& v.vm.fuel <= w.vm.fuel+44
+            &&& w.vm.frame.pc == 239 && w.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == early_parity(l[0].value,l[1].value,l[4].value)
         }),
     {
         let z = self.code.at;
@@ -60771,6 +61413,28 @@ impl SlotsEarlyTrace {
         let m = z[239].active.slots;
         assert(ext_equal(m,l.update(0,m[0])));
         assert(m[0].value == early_parity(l[0].value,l[1].value,l[4].value));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reach_mask(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.reach_steps(fs,id,neg),
+            self.code.at[216].active.vm.frame.pc == 216,self.code.at[216].active.slots.len() == 19,
+            self.code.at[216].active.slots[13].value == self.code.at[216].active.slots[1].value >> 1,
+        ensures ({
+            let v = self.code.at[216].active;
+            let l = v.slots;
+            let w = self.code.at[249].active;
+            let n = w.slots;
+            &&& v.vm.fuel <= w.vm.fuel+65
+            &&& w.vm.frame.pc == 249 && w.vm.stack == v.vm.stack
+            &&& n == l.update(0,n[0])
+            &&& n[0].value == early_reach(l[0].value,l[1].value,l[4].value)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[216].active.slots;
+        let s = z[216].active.vm.stack;
+        self.reach_parity(fs,id,neg,used);
         self.op(fs,id,neg,used,239);
         self.op(fs,id,neg,used,240);
         self.op(fs,id,neg,used,241);
@@ -60780,6 +61444,32 @@ impl SlotsEarlyTrace {
         assert(ext_equal(z[249].active.vm.stack,s));
         let n = z[249].active.slots;
         assert(ext_equal(n,l.update(0,n[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reach(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.reach_steps(fs,id,neg),
+            self.code.at[216].active.vm.frame.pc == 216,self.code.at[216].active.slots.len() == 19,
+            self.code.at[216].active.slots[13].value == self.code.at[216].active.slots[1].value >> 1,
+        ensures ({
+            let v = self.code.at[216].active;
+            let l = v.slots;
+            let a = l[1].value;
+            let low = l[4].value;
+            let pc = if a >> 63 == 0 || low != 1 {259int} else {303int};
+            let u = self.code.at[pc].active;
+            let m = u.slots;
+            &&& self.code.trial_start_taken(258) == (pc == 259)
+            &&& v.vm.fuel <= u.vm.fuel+96
+            &&& u.vm.frame.pc == pc && u.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0]) && m[0].value == early_reach(l[0].value,a,low)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[216].active.slots;
+        let s = z[216].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.reach_mask(fs,id,neg,used);
         self.op(fs,id,neg,used,249);
         self.op(fs,id,neg,used,250);
         self.op(fs,id,neg,used,251);
@@ -60796,6 +61486,39 @@ impl SlotsEarlyTrace {
         let h = z[252].active.vm.stack.last().value;
         let d = z[256].active.vm.stack.last().value;
         assert((((h == 0) as u64) | ((d == 0) as u64) != 0) == (h == 0 || d == 0)) by(bit_vector);
+    }
+
+    // Two consecutive Get / Push / Or / Set groups, each paying seven.
+    #[verifier::spinoff_prover]
+    proof fn low_masks(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.low_steps(fs,id,neg),
+            self.code.at[259].active.vm.frame.pc == 259,self.code.at[259].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[259].active;
+            let l = v.slots;
+            let w = self.code.at[267].active;
+            let m = w.slots;
+            &&& v.vm.fuel == w.vm.fuel+14
+            &&& w.vm.frame.pc == 267 && w.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == (l[0].value | 1024u64) | 2048u64
+        }),
+    {
+        let z = self.code.at;
+        let l = z[259].active.slots;
+        let s = z[259].active.vm.stack;
+        self.op(fs,id,neg,used,259);
+        self.op(fs,id,neg,used,260);
+        self.op(fs,id,neg,used,261);
+        self.op(fs,id,neg,used,262);
+        assert(ext_equal(z[263].active.vm.stack,s));
+        self.op(fs,id,neg,used,263);
+        self.op(fs,id,neg,used,264);
+        self.op(fs,id,neg,used,265);
+        self.op(fs,id,neg,used,266);
+        assert(ext_equal(z[267].active.vm.stack,s));
+        let m = z[267].active.slots;
+        assert(ext_equal(m,l.update(0,m[0])));
     }
 
     #[verifier::spinoff_prover]
@@ -60818,16 +61541,7 @@ impl SlotsEarlyTrace {
         let z = self.code.at;
         let l = z[259].active.slots;
         let s = z[259].active.vm.stack;
-        self.op(fs,id,neg,used,259);
-        self.op(fs,id,neg,used,260);
-        self.op(fs,id,neg,used,261);
-        self.op(fs,id,neg,used,262);
-        assert(ext_equal(z[263].active.vm.stack,s));
-        self.op(fs,id,neg,used,263);
-        self.op(fs,id,neg,used,264);
-        self.op(fs,id,neg,used,265);
-        self.op(fs,id,neg,used,266);
-        assert(ext_equal(z[267].active.vm.stack,s));
+        self.low_masks(fs,id,neg,used);
         self.op(fs,id,neg,used,267);
         self.op(fs,id,neg,used,268);
         self.op(fs,id,neg,used,269);
@@ -62416,6 +63130,55 @@ impl ClockTailTrace {
         assert(ext_equal(z[14].active.slots,z[0].active.slots.update(0,z[14].active.slots[0])));
     }
 
+    // PC 16..19 updates the selector, leaving the operand stack intact.
+    #[verifier::spinoff_prover]
+    proof fn middle_first_mask(self,fs:Seq<Function>,t:usize,neg:usize)
+        requires tail_code(fs,t,neg),self.code.steps(fs,t,16,25),
+            self.code.at[16].active.vm.frame.pc == 16,self.code.at[16].active.slots.len() == 4,
+        ensures ({
+            let a = self.code.at[16].active;
+            let b = self.code.at[20].active;
+            &&& b.vm.frame.pc == 20 && b.vm.stack == a.vm.stack
+            &&& a.vm.fuel == b.vm.fuel+7
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == a.slots[0].value | 16640u64
+        }),
+    {
+        let z = self.code.at;
+        self.op(fs,t,neg,16);
+        self.op(fs,t,neg,17);
+        self.op(fs,t,neg,18);
+        assert(z[19].active.vm.stack.last().value == z[16].active.slots[0].value | 16640u64);
+        self.op(fs,t,neg,19);
+        assert(ext_equal(z[20].active.vm.stack,z[16].active.vm.stack));
+    }
+
+    // PC 20..24 leaves the prefix test on top for the conditional at PC 25.
+    #[verifier::spinoff_prover]
+    proof fn middle_first_test(self,fs:Seq<Function>,t:usize,neg:usize)
+        requires tail_code(fs,t,neg),self.code.steps(fs,t,16,25),
+            self.code.at[20].active.vm.frame.pc == 20,self.code.at[20].active.slots.len() == 4,
+        ensures ({
+            let a = self.code.at[20].active;
+            let b = self.code.at[25].active;
+            let p = a.slots[3].value;
+            &&& b.vm.frame.pc == 25 && b.vm.stack.drop_last() == a.vm.stack
+            &&& a.vm.fuel == b.vm.fuel+11 && b.slots == a.slots
+            &&& self.code.trial_start_taken(25) == (p & p.wrapping_sub(1) != 0)
+        }),
+    {
+        let z = self.code.at;
+        let p = z[20].active.slots[3].value;
+        self.op(fs,t,neg,20);
+        self.op(fs,t,neg,21);
+        self.op(fs,t,neg,22);
+        self.op(fs,t,neg,23);
+        assert(z[24].active.vm.stack.last().value == p.wrapping_sub(1));
+        self.op(fs,t,neg,24);
+        assert(z[25].active.vm.stack.last().value == p & p.wrapping_sub(1));
+        assert(ext_equal(z[25].active.vm.stack.drop_last(),z[20].active.vm.stack));
+    }
+
     #[verifier::spinoff_prover]
     proof fn middle_first(self,fs:Seq<Function>,t:usize,neg:usize)
         requires tail_code(fs,t,neg),self.steps(fs,t,neg),self.code.trial_start_taken(15),
@@ -62433,17 +63196,9 @@ impl ClockTailTrace {
     {
         reveal(ClockTailTrace::steps);
         let z = self.code.at;
-        self.op(fs,t,neg,16);
-        self.op(fs,t,neg,17);
-        self.op(fs,t,neg,18);
-        self.op(fs,t,neg,19);
-        self.op(fs,t,neg,20);
-        self.op(fs,t,neg,21);
-        self.op(fs,t,neg,22);
-        self.op(fs,t,neg,23);
-        self.op(fs,t,neg,24);
+        self.middle_first_mask(fs,t,neg);
+        self.middle_first_test(fs,t,neg);
         self.flag(fs,t,neg,25,4096);
-        assert(ext_equal(z[31].active.vm.stack,z[16].active.vm.stack));
         assert(ext_equal(z[31].active.slots,z[16].active.slots.update(0,z[31].active.slots[0])));
     }
 
@@ -70666,6 +71421,96 @@ impl SumPart {
         } else {self.steps(fs,id,9,10)}
     }
 
+    // At the first join either return zero or carry b+1 into the shift test.
+    #[verifier::spinoff_prover]
+    proof fn zero_entry_test(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_entry_steps(fs,id),
+            self.at[0].active.vm.frame.pc == 0,self.at[0].active.slots.len() == 18,
+        ensures ({
+            let x = self.at[0].active;
+            let b = x.slots[1].value;
+            let y = self.at[12].active;
+            &&& self.trial_start_taken(7) == (b & b.wrapping_add(1) != 0)
+            &&& if self.trial_start_taken(7) {
+                &&& y.vm.frame.pc == 12 && x.vm.fuel == y.vm.fuel+14
+                &&& y.slots.len() == 18 && y.slots[0] == x.slots[0] && y.slots[1] == x.slots[1]
+                &&& y.slots[16].value == b.wrapping_add(1)
+            } else {
+                &&& x.vm.fuel == self.at[10].active.vm.fuel+15
+                &&& self.at[10].active.vm.stack.last().value == 0
+            }
+        }),
+    {
+        reveal(SumPart::zero_entry_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        c.zero_op(fs,id,0);
+        c.zero_op(fs,id,1);
+        c.zero_op(fs,id,2);
+        c.zero_op(fs,id,3);
+        let l = c.at[0].active.slots;
+        let b = l[1].value;
+        assert(c.at[4].active.slots[16].value == b.wrapping_add(1));
+        assert(c.at[4].active.slots[1] == l[1]);
+        c.zero_op(fs,id,4);
+        c.zero_op(fs,id,5);
+        c.zero_op(fs,id,6);
+        let test = c.at[7].active;
+        assert(test.vm.frame.pc == 7 && test.vm.fuel+13 == c.at[0].active.vm.fuel);
+        assert(test.vm.stack.last().value == b & b.wrapping_add(1));
+        assert(code[7].kind == Kind::If(9));
+        let next = c.at[if c.trial_start_taken(7) {8int} else {9int}].active;
+        assert(next.vm.fuel+1 == test.vm.fuel && next.slots == test.slots);
+        if c.trial_start_taken(7) {
+            assert(code[8].kind == Kind::Else(12));
+        } else {c.zero_op(fs,id,9);}
+    }
+
+    // The high bit selects saturation or the doubled word. Both branches
+    // reach the same PC and pay the same number of ticks.
+    #[verifier::spinoff_prover]
+    proof fn zero_entry_twice(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_entry_steps(fs,id),
+            self.trial_start_taken(7),self.at[12].active.vm.frame.pc == 12,
+            self.at[12].active.slots.len() == 18,self.at[12].active.slots[1].value > 0,
+            self.at[12].active.slots[16].value == self.at[12].active.slots[1].value.wrapping_add(1),
+        ensures ({
+            let x = self.at[12].active;
+            let b = x.slots[1].value;
+            let y = self.at[30].active;
+            &&& y.vm.frame.pc == 30 && x.vm.fuel == y.vm.fuel+23
+            &&& zero_setup(y.slots) && y.slots[0] == x.slots[0] && y.slots[1] == x.slots[1]
+            &&& y.slots[4].value == if b >> 63 == 0 {b << 1} else {u64::MAX}
+        }),
+    {
+        reveal(SumPart::zero_entry_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        c.zero_op(fs,id,12);
+        c.zero_op(fs,id,13);
+        c.zero_op(fs,id,14);
+        c.zero_op(fs,id,15);
+        c.zero_op(fs,id,16);
+        c.zero_op(fs,id,17);
+        c.zero_op(fs,id,18);
+        c.zero_op(fs,id,19);
+        assert(zero_setup(c.at[20].active.slots));
+        c.zero_op(fs,id,20);
+        c.zero_op(fs,id,21);
+        c.zero_op(fs,id,22);
+        assert(c.at[23].active.vm.stack.last().value == c.at[12].active.slots[1].value >> 63);
+        assert(code[23].kind == Kind::If(27));
+        if c.trial_start_taken(23) {
+            c.zero_op(fs,id,24);
+            c.zero_op(fs,id,25);
+            assert(code[26].kind == Kind::Else(30));
+        } else {
+            c.zero_op(fs,id,27);
+            c.zero_op(fs,id,28);
+            assert(code[29].kind == Kind::End(None));
+        }
+    }
+
     #[verifier::spinoff_prover]
     proof fn zero_entry(self,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_entry_steps(fs,id),
@@ -70688,43 +71533,14 @@ impl SumPart {
     {
         reveal(SumPart::zero_entry_steps);
         let c = self;
-        let code = fs[id as int].code@;
-        c.zero_op(fs,id,0);
-        c.zero_op(fs,id,1);
-        c.zero_op(fs,id,2);
-        c.zero_op(fs,id,3);
-        c.zero_op(fs,id,4);
-        c.zero_op(fs,id,5);
-        c.zero_op(fs,id,6);
-        assert(code[7].kind == Kind::If(9));
+        c.zero_entry_test(fs,id);
         if c.trial_start_taken(7) {
-            assert(code[8].kind == Kind::Else(12));
-            c.zero_op(fs,id,12);
-            c.zero_op(fs,id,13);
-            c.zero_op(fs,id,14);
-            c.zero_op(fs,id,15);
-            c.zero_op(fs,id,16);
-            c.zero_op(fs,id,17);
-            c.zero_op(fs,id,18);
-            c.zero_op(fs,id,19);
-            c.zero_op(fs,id,20);
-            c.zero_op(fs,id,21);
-            c.zero_op(fs,id,22);
-            assert(code[23].kind == Kind::If(27));
-            if c.trial_start_taken(23) {
-                c.zero_op(fs,id,24);
-                c.zero_op(fs,id,25);
-                assert(code[26].kind == Kind::Else(30));
-            } else {
-                c.zero_op(fs,id,27);
-                c.zero_op(fs,id,28);
-                assert(code[29].kind == Kind::End(None));
-            }
+            c.zero_entry_twice(fs,id);
             c.zero_op(fs,id,30);
             c.zero_op(fs,id,31);
             c.zero_op(fs,id,32);
             c.zero_op(fs,id,33);
-        } else {c.zero_op(fs,id,9);}
+        }
     }
 
     #[verifier::opaque]
@@ -74412,6 +75228,23 @@ impl FieldReturn {
         &&& self.caller.call(fs, self.entered) && a.id == fields && a == run.entry.start
     }
 
+    pub(super) proof fn scan_debit(self, fs: Seq<Function>, parse: usize, line: usize,
+        fields: usize, row: usize, frame: Seq<u64>, run: FieldTrace, before: &ReplayHeap,
+        s: Seq<u8>, p: int, store: ReplayState, old: Seq<ReplayWord>)
+        requires field_sites(fs,parse,line,fields,row), frame.len() == 8, frame[3] == p,
+            token_bytes(before,frame[0],s), 0 <= p <= s.len(),
+            run.line.steps(fs,line,before,frame[0],p,run.line_visits,run.stop),
+            self.observed(fs,parse,line,fields,frame,run,store,old,before),
+        ensures run.line_visits == line_limit(s,p) - p + 1,
+            self.line_call.caller.active.vm.fuel + 2 == self.line_call.start.fuel,
+            self.line_call.resumed.active.vm.fuel + line_progress::line_price(s,p)
+                == self.line_call.caller.active.vm.fuel,
+    {
+        reveal(FieldReturn::observed);
+        reveal(FieldReturn::called);
+        self.line_call.line_debit(fs,parse,line,fields,row,frame,run,before,s,frame[0],p);
+    }
+
     /// The call already binds the source and line limit when the first
     /// allocation fails. No table handle or post-allocation heap is needed.
     proof fn before_table(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
@@ -74454,7 +75287,7 @@ impl FieldReturn {
     {
         reveal(FieldReturn::called);
         self.line_call.resume(fs, parse, line, fields, row, frame, before, self.setup,
-            self.caller, s, src, p, run);
+            self.caller, s, src, p, run, 5);
         let a = self.entered.active;
         let b = self.caller.active;
         self.setup.replay(fs, parse, line, fields, row, frame, run.stop, b.slots, 5);
@@ -74634,6 +75467,9 @@ impl FieldReturn {
             self.observed(fs, parse, line, fields, frame, run, store, old, before),
         ensures front_execution(fs, line, fields, s, p, src, t, before, run),
             self.load.vm.fuel + run.field_ticks(p) == run.entry.first.fuel,
+            self.caller.active.vm.frame.pc == 25,
+            self.caller.active.slots[3].value == p,
+            store.fuel + 9 + run.field_ticks(p) == self.caller.active.vm.fuel,
             store.frame.pc == 26, store.stack.len() == store.frame.base + 1,
             store.stack.last().value == t, store.stack == self.entered.active.vm.stack.push(self.load.slots[4]),
             crate::control::values(old) == frame.update(5, run.stop),

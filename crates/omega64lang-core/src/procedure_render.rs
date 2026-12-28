@@ -14,8 +14,6 @@ use vstd::assert_seqs_equal;
 pub mod flow;
 pub mod statement;
 #[cfg(verus_keep_ghost)]
-mod binary;
-#[cfg(verus_keep_ghost)]
 mod buffers;
 
 pub const USER_FUNCTIONS: &[u8; 22] = b"// o64 user functions\n";
@@ -2089,14 +2087,15 @@ proof fn bootstrap_stopped(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
 /// Consume the very witness returned by drive_failed. The active frame
 /// in a nested instruction error differs from the restored root frame.
 pub open spec fn failed_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
-    start: ReplayStart, end: ReplayStart, budget: usize, fault: DriveFault) -> bool {
+    start: ReplayStart, end: ReplayStart, budget: usize, fault: DriveFault, before: Option<usize>) -> bool {
     let state = Stopped { stack: end.stack@, fuel: end.fuel, heap: end.heap,
         segment: end.segment, files: end.files.view() };
     match fault {
-        DriveFault::Finish(f) => exists |p: DrivePath|
+        DriveFault::Finish(f) => before.is_none() && exists |p: DrivePath|
             #[trigger] root_outcome(fs, bytes, files, p, end, Err(f))
             && p.start == start && p.budget == budget,
         _ => exists |p: DrivePath| #[trigger] p.failed(fs, bytes, state, fault)
+            && before == Some(p.v.last().active.vm.fuel)
             && p.start == start && p.budget == budget
             && projected(fs, bytes, files, p)
             && instruction_stop(fs, bytes, files, p, state, fault),
@@ -2105,10 +2104,10 @@ pub open spec fn failed_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output
 
 #[verifier::spinoff_prover]
 proof fn prove_failed_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
-    start: ReplayStart, end: ReplayStart, budget: usize, fault: DriveFault)
+    start: ReplayStart, end: ReplayStart, budget: usize, fault: DriveFault, before: Option<usize>)
     requires indexed(fs, bytes, files),
-        crate::front_guard::drive_failed(&start, &end, fs, bytes, budget, fault),
-    ensures failed_outcome(fs, bytes, files, start, end, budget, fault),
+        crate::front_guard::drive_failed_at(&start, &end, fs, bytes, budget, fault, before),
+    ensures failed_outcome(fs, bytes, files, start, end, budget, fault, before),
 {
     let state = Stopped { stack: end.stack@, fuel: end.fuel, heap: end.heap,
         segment: end.segment, files: end.files.view() };
@@ -2128,7 +2127,8 @@ proof fn prove_failed_outcome(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
         prove_root_outcome(fs, bytes, files, p, end, Err(f));
     } else {
         let p = choose |p: DrivePath| #[trigger] p.failed(fs, bytes, state, fault)
-            && p.start == start && p.budget == budget;
+            && p.start == start && p.budget == budget
+            && before == Some(p.v.last().active.vm.fuel);
         project(fs, bytes, files, p);
         stopped_instruction(fs, bytes, files, p, state, fault);
     }
@@ -2149,7 +2149,7 @@ pub enum AuditError {
     Marker,
     Binding(BindingFault),
     Start(StartFault),
-    Drive(DriveFault, crate::buffer_rules::ReplayHeap, usize),
+    Drive(DriveFault, crate::buffer_rules::ReplayHeap, usize, Option<usize>),
     Files(crate::procedure::ReplayOutputs),
 }
 
@@ -2178,12 +2178,12 @@ pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, spli
                 && budget < 3
                 && bytes.len() <= crate::buffer_rules::MEMORY_BYTES / crate::buffer_rules::WORD_BYTES,
         },
-        AuditError::Drive(fault, heap, number) => {
+        AuditError::Drive(fault, heap, number, before) => {
             &&& bound
             &&& exists |start: ReplayStart, end: ReplayStart|
-                #[trigger] crate::front_guard::drive_failed(&start, &end, fs, bytes, budget, fault)
+                #[trigger] crate::front_guard::drive_failed_at(&start, &end, fs, bytes, budget, fault, before)
                 && start.initial(fs, bytes, budget) && end.heap == heap && end.segment.number() == number
-                && failed_outcome(fs, bytes, files, start, end, budget, fault)
+                && failed_outcome(fs, bytes, files, start, end, budget, fault, before)
             &&& forall |path: DrivePath| #[trigger] record_run(fs, bytes, path.v, path.seg)
                 ==> projected(fs, bytes, files, path)
             &&& forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs, bytes, end, fault)
@@ -2197,6 +2197,33 @@ pub open spec fn rejected(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, spli
                 && path.budget == budget && root_outcome(fs, bytes, files, path, end, Ok(seal))
                 && end.files == saved
         },
+    }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+#[verifier::spinoff_prover]
+proof fn project_failed_audit(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>,
+    split: usize, nodes: Seq<u8>, budget: usize, start: ReplayStart, end: ReplayStart,
+    fault: DriveFault, before: Option<usize>)
+    requires split <= rust.len(),
+        encoded(fs, bytes, rust.skip(split as int), nodes),
+        indexed(fs, bytes, Output { rust: rust.skip(split as int), nodes }),
+        start.initial(fs, bytes, budget),
+        crate::front_guard::drive_failed_at(&start, &end, fs, bytes, budget, fault, before),
+    ensures rejected(fs, bytes, rust, split, nodes, budget,
+        AuditError::Drive(fault, end.heap, end.segment.number(), before)),
+{
+    let files = Output { rust: rust.skip(split as int), nodes };
+    prove_failed_outcome(fs, bytes, files, start, end, budget, fault, before);
+    assert forall |path: DrivePath| #[trigger] record_run(fs, bytes, path.v, path.seg)
+        implies projected(fs, bytes, files, path) by {
+        project(fs, bytes, files, path);
+    }
+    assert forall |path: DrivePath, state: Stopped| #[trigger] path.failed(fs, bytes, state, fault)
+        implies instruction_stop(fs, bytes, files, path, state, fault) by {
+        stopped_instruction(fs, bytes, files, path, state, fault);
     }
 }
 }
@@ -2226,24 +2253,14 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = root; }
-    let seal = match crate::front_guard::drive_replay(fs, bytes, budget, &mut root, observe) {
+    let seal = match crate::front_guard::drive_replay_with_fault_fuel(fs, bytes, budget, &mut root, observe) {
         Ok(s) => s,
-        Err(e) => {
+        Err((e, before)) => {
             #[cfg(verus_keep_ghost)]
             proof! {
-                let files = Output { rust: user@, nodes: nodes@ };
-                assert forall |path: DrivePath| #[trigger] record_run(fs@, bytes@, path.v, path.seg)
-                    implies projected(fs@, bytes@, files, path) by {
-                    project(fs@, bytes@, files, path);
-                }
-                assert(crate::front_guard::drive_failed(&start, &root, fs@, bytes@, budget, e));
-                prove_failed_outcome(fs@, bytes@, files, start, root, budget, e);
-                assert forall |path: DrivePath, end: Stopped| #[trigger] path.failed(fs@, bytes@, end, e)
-                    implies instruction_stop(fs@, bytes@, files, path, end, e) by {
-                    stopped_instruction(fs@, bytes@, files, path, end, e);
-                }
+                project_failed_audit(fs@, bytes@, rust@, split, nodes@, budget, start, root, e, before);
             }
-            return Err(AuditError::Drive(e, root.heap, root.segment.ordinal()));
+            return Err(AuditError::Drive(e, root.heap, root.segment.ordinal(), before));
         },
     };
     #[cfg(verus_keep_ghost)]
@@ -2257,4 +2274,60 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
     let Some(ref n) = root.files.nodes else { return Err(AuditError::Files(root.files)); };
     if first_difference(n, nodes).is_some() { return Err(AuditError::Files(root.files)); }
     Ok((root, seal))
+}
+
+pub enum RuntimeAuditError<E> {
+    Core(AuditError),
+    Runtime(E),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The host checker accepted the entire runtime slice of this file.
+#[verifier::prophetic]
+pub open spec fn runtime_checked<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
+    rust: Seq<u8>, split: usize, check: C,
+) -> bool {
+    &&& split <= rust.len()
+    &&& exists |prefix: &'a [u8], result: Result<(), E>| #[trigger] check.ensures((prefix,), result)
+        && result.is_ok() && prefix@ == rust.take(split as int)
+}
+}
+
+/// Run the independent host check on the same split used by the core audit.
+/// A core rejection takes priority over any runtime discrepancy.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall |prefix: &'a [u8]| #[trigger] check_runtime.requires((prefix,)),
+    ensures match out {
+        Ok((root, seal)) =>
+            audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
+            && runtime_checked(rust@, split, check_runtime),
+        Err(RuntimeAuditError::Core(e)) => rejected(fs@, bytes@, rust@, split, nodes@, budget, e),
+        Err(RuntimeAuditError::Runtime(_)) => true,
+    },
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
+    fs: &[Function], bytes: &[u8], limit: usize, rust: &'a [u8], split: usize, nodes: &[u8],
+    budget: usize, observe: &mut O, check_runtime: C,
+) -> Result<(ReplayStart, Option<Seal>), RuntimeAuditError<E>> {
+    let (root, seal) = match audit(fs, bytes, limit, rust, split, nodes, budget, observe) {
+        Ok(result) => result,
+        Err(e) => return Err(RuntimeAuditError::Core(e)),
+    };
+    let prefix = &rust[..split];
+    let checked = check_runtime(prefix);
+    match checked {
+        Ok(_) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(checked.is_ok());
+                assert(prefix@ == rust@.take(split as int));
+                assert(check_runtime.ensures((prefix,), checked));
+                assert(runtime_checked(rust@, split, check_runtime));
+            }
+            Ok((root, seal))
+        },
+        Err(e) => Err(RuntimeAuditError::Runtime(e)),
+    }
 }
