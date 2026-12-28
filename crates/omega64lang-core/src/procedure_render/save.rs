@@ -382,6 +382,56 @@ pub(super) open spec fn name_scope(m:&ReplayHeap,s:Seq<ReplayWord>,op:Operation)
     }
 }
 
+// The rejection occurs at the name check, before inspecting the data bytes.
+pub(super) closed spec fn replay_name_fault(m: &ReplayHeap, name: u64, fault: SaveFault) -> bool {
+    let cells = m.words()[name as int]@;
+    &&& 0 < name < m.words().len() && name <= usize::MAX
+    &&& match fault {
+        SaveFault::Name => byte_cells(cells) && !boot(cells),
+        SaveFault::NonByte => !byte_cells(cells),
+        _ => false,
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn replay_name_refusal(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    end: Stopped, id: usize, pos: usize, fault: SaveFault)
+    requires
+        path.v.last().active.kind(fs) == Kind::Op(24),
+        path.failed(fs, bytes, end, DriveFault::Data(id, pos,
+            Operation::Save(Err(DataFault::Host(fault))))),
+        !name_scope(&path.v.last().heaps.last(), path.v.last().active.vm.stack,
+            Operation::Save(Err(DataFault::Host(fault)))),
+    ensures ({
+        let q = path.v.last();
+        let a = q.active.vm;
+        let m = &q.heaps.last();
+        let name = a.stack[a.stack.len() - 2].value;
+        let data = a.stack.last().value;
+        &&& id == q.active.id && pos == fs[id as int].code@[a.frame.pc as int].pos
+        &&& a.frame.base + 2 <= a.stack.len() && 0 < data < m.words().len()
+        &&& replay_name_fault(m, name, fault)
+        &&& procedure::save_plan(m, name, data, ARTIFACT_LIMIT, q.files.present())
+            == Err(DataFault::Host(fault))
+        &&& end.fuel + 3 == a.fuel && end.stack == a.stack.take(a.stack.len() - 2)
+        &&& end.heap == *m && end.files == q.files && end.segment == path.seg.last()
+    }),
+{
+    let q = path.v.last();
+    let a = q.active.vm;
+    let m = &q.heaps.last();
+    let error = DataFault::Host(fault);
+    assert(procedure::save_commit(m, a.frame.base, a.stack, a.fuel, ARTIFACT_LIMIT,
+        q.files, end.stack, end.fuel, end.files, Err(error)));
+    assert(procedure::save_transition(m, a.frame.base, a.stack, a.fuel, ARTIFACT_LIMIT,
+        q.files.present(), end.stack, end.fuel, Err(error)));
+    assert(procedure::argument_status::<SaveFault>(24, 2, m.words().len() as usize,
+        a.frame.base, a.stack, a.fuel).0.is_ok());
+    let name = a.stack[a.stack.len() - 2].value;
+    let data = a.stack.last().value;
+    assert(procedure::save_plan(m, name, data, ARTIFACT_LIMIT, q.files.present()) == Err(error));
+}
+
 // For this actual refusal the error tells us whether the checker has
 // passed the name test. No caller has to reconstruct the filename.
 #[verifier::spinoff_prover]
