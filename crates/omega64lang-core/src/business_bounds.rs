@@ -281,6 +281,45 @@ pub closed spec fn source_line_count(source: Seq<u8>) -> nat {
     line_feeds(source, source.len()) + final_eof_visit(source)
 }
 
+pub(crate) closed spec fn physical_lines_left(source: Seq<u8>, cursor: int) -> int {
+    if cursor < source.len() {
+        source_line_count(source) - line_feeds(source, cursor as nat)
+    } else {
+        0
+    }
+}
+
+pub(crate) proof fn physical_lines_step(source: Seq<u8>, cursor: int, end: int)
+    requires 0 <= cursor < source.len(), cursor <= end <= source.len(),
+        end < source.len() ==> source[end] == 10,
+        forall |i: int| cursor <= i < end ==> #[trigger] source[i] != 10,
+    ensures physical_lines_left(source, cursor)
+        == 1 + physical_lines_left(source, if end < source.len() { end + 1 } else { end }),
+        end == source.len() ==> final_eof_visit(source) == 1,
+{
+    no_line_feeds(source, cursor as nat, end as nat);
+    if end < source.len() {
+        assert(line_feeds(source, (end + 1) as nat) == line_feeds(source, end as nat) + 1);
+        if end + 1 == source.len() {
+            assert(final_eof_visit(source) == 0);
+        }
+    } else {
+        assert(source[source.len() - 1] != 10);
+    }
+}
+
+pub(crate) proof fn physical_lines_end(source: Seq<u8>)
+    ensures physical_lines_left(source, source.len() as int) == 0,
+{}
+
+pub(crate) proof fn physical_lines_start(source: Seq<u8>)
+    ensures physical_lines_left(source, 0) == source_line_count(source),
+{}
+
+pub(crate) proof fn final_eof_has_line(source: Seq<u8>)
+    ensures final_eof_visit(source) <= source_line_count(source),
+{}
+
 proof fn no_line_feeds(source: Seq<u8>, start: nat, end: nat)
     requires
         start <= end <= source.len(),
