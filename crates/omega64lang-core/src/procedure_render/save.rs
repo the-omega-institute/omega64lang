@@ -423,6 +423,7 @@ pub(super) fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
         ({let q=path.v.last();name_scope(&q.heaps.last(),q.active.vm.stack,op)}),
         path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
+        site(fs,bytes,files,path.v.last(),i),
         old(h).stored(final(h)),final(h).fault!=0,
         same(final(h),&stop.heap,stop.stack,stop.fuel),
         final(h).files==old(h).files,final(h).budget<=old(h).budget,

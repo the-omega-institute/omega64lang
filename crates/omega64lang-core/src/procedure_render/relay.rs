@@ -9,6 +9,7 @@ fn number(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq
     requires route(fs,bytes,files,path),0<=at<path.v.len()-1,state_linked(old(h),path.v[at]),
         i<12,path.v[at].active.kind(fs)==Kind::Op(i),
     ensures state_linked(final(h),path.v[at+1]),
+        render::binary_site(fs,bytes,files,path.v[at],i),
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];
@@ -195,7 +196,7 @@ pub(super) fn step(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):
 }
 
 use crate::procedure::ReplayStart;
-use crate::scalar_closure::Seal;
+use crate::scalar_closure::{ReplaySegment, Seal};
 
 // Evaluate the local operand before the cursor moves. No row table or
 // slot snapshot is passed to the machine by the observer.
@@ -235,6 +236,108 @@ fn fetch(c:&cursor::Cursor,fs:&[Function],Ghost(q):Ghost<RowPoint>)->(row:Fetch)
     Fetch{id,pc,local}
 }
 
+// A successful dispatch only advances the PC. Its data snapshot has the
+// same shape as a refused attempt, including any newly recorded segment.
+spec fn snapshot(q: RowPoint, segment: ReplaySegment) -> Stopped {
+    Stopped { heap: q.heaps.last(), segment, files: q.files,
+        stack: q.active.vm.stack, fuel: q.active.vm.fuel }
+}
+
+spec fn operation(q: RowPoint, k: Kind, bytes: Seq<u8>, s: &ReplaySegment,
+    end: Stopped, op: Operation) -> bool {
+    let a = q.active.vm;
+    procedure::operation_result(k, procedure::REPLAY_MODE, bytes, a.frame.base,
+        &q.heaps.last(), &end.heap, s, &end.segment, q.files, end.files,
+        a.stack, end.stack, q.active.slots, q.active.slots, a.fuel, end.fuel, op)
+}
+
+// Physical execution has no segment sealer. A replay seal can leave
+// a successful physical push one tick ahead of the replay snapshot.
+spec fn op_seal(op: Operation) -> bool {
+    matches!(op, Operation::Numeric((Err(DataFault::Host(procedure::NumericFault::Seal(_))), _)))
+        || raw::seal(op)
+}
+
+spec fn observed_op(q: RowPoint, i: usize, bytes: Seq<u8>,
+    s: &ReplaySegment, end: Stopped, op: Operation, before: &H, h: &H) -> bool {
+    &&& state_linked(before,q)
+    &&& operation(q,Kind::Op(i),bytes,s,end,op)
+    &&& h.files.view() == end.files && matched(h,&end.heap)
+    &&& (op.completed() ==> h.fault == 0 && save::valid_files(end.files,h.budget))
+    &&& if !op.completed() && h.fault == 0 {
+        &&& op_seal(op)
+        &&& h.fuel + 1 == end.fuel
+        &&& h.stack@.len() == end.stack.len() + 1
+        &&& h.stack@.drop_last() == values(end.stack)
+    } else {
+        same(h,&end.heap,end.stack,end.fuel)
+    }
+}
+
+spec fn op_site(fs: Seq<Function>, bytes: Seq<u8>, files: Output, q: RowPoint, i: usize) -> bool {
+    if i < 12 { render::binary_site(fs,bytes,files,q,i) } else { site(fs,bytes,files,q,i) }
+}
+
+// Each edge retains a replay result and its matching H observation.
+spec fn completed_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath, at: int) -> bool {
+    let q = path.v[at];
+    if let Kind::Op(i) = q.active.kind(fs) {
+        &&& op_site(fs,bytes,files,q,i)
+        &&& exists |op: Operation, before: H, h: H| #[trigger] observed_op(q,i,bytes,&path.seg[at],
+            snapshot(path.v[at+1],path.seg[at+1]),op,&before,&h) && op.completed()
+    } else {
+        true
+    }
+}
+
+spec fn completed_prefix(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath, through: int) -> bool {
+    forall |at: int| 0 <= at < through ==> #[trigger] completed_at(fs,bytes,files,path,at)
+}
+
+// Recover the actual operation from the recorded edge. Numeric and raw
+// receipts come from the segment transition, never from the bare H word.
+#[verifier::spinoff_prover]
+proof fn completed_op(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath, at: int, i: usize)
+    -> (op: Operation)
+    requires 0 <= at < path.v.len()-1, record_run(fs,bytes,path.v,path.seg),
+        path.v[at].active.kind(fs) == Kind::Op(i), i <= 27,
+        path.v[at].heaps.len() > 0, path.v[at].heaps.last().valid(),
+        path.v[at].vm_step(fs,bytes,path.v[at+1]),
+        path.v[at].active.slots == path.v[at+1].active.slots,
+    ensures op.completed(), i != 23,
+        operation(path.v[at],Kind::Op(i),bytes,&path.seg[at],
+            snapshot(path.v[at+1],path.seg[at+1]),op),
+{
+    let q = path.v[at];
+    let r = path.v[at+1];
+    let a = q.active.vm;
+    let b = r.active.vm;
+    let k = Kind::Op(i);
+    let s = &path.seg[at];
+    let t = &path.seg[at+1];
+    assert(q.record_step(fs,bytes,r,s,t));
+    assert(t.shaped());
+    if i < 12 {
+        let status = choose |status: procedure::NumericStatus|
+            #[trigger] procedure::numeric_instruction(i,s,t,a.frame.base,a.stack,b.stack,
+                a.fuel,b.fuel,status) && status.0.is_ok();
+        Operation::Numeric(status)
+    } else if i == 25 || i == 26 {
+        let status = choose |status: procedure::RawStatus|
+            #[trigger] procedure::raw_instruction(k,s,t,a.frame.base,a.stack,b.stack,
+                a.fuel,b.fuel,status) && status.0.is_ok();
+        Operation::Raw(status)
+    } else if i == 22 || i == 27 {
+        Operation::Intrinsic(Ok(()))
+    } else {
+        assert(i != 23);
+        let u = choose |u: ReplayState| #[trigger] q.data_done(fs,bytes,r,u)
+            && procedure::step_result::<()>(fs,q.active.id as int,u,b,Ok(ReplayProgress::Moved));
+        assert(u.frame == a.frame && u.stack == b.stack && u.fuel == b.fuel);
+        if i == 24 { Operation::Save(Ok(())) } else { Operation::Buffer(Ok(())) }
+    }
+}
+
 #[verifier::spinoff_prover]
 fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(at):Ghost<int>)
@@ -243,7 +346,15 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
     ensures state_linked(final(h),path.v[at+1]),
         visit(fs@,bytes@,files,path,at),
         path.v[at].record_answer(fs@,path.v[at+1],&path.seg[at],&path.seg[at+1]),
+        completed_at(fs@,bytes@,files,path,at),
+        if let Kind::Op(i) = path.v[at].active.kind(fs@) {
+            exists |op: Operation| #[trigger] observed_op(path.v[at],i,bytes@,&path.seg[at],
+                snapshot(path.v[at+1],path.seg[at+1]),op,old(h),final(h)) && op.completed()
+        } else { true },
 {
+    let ghost q = path.v[at];
+    let ghost r = path.v[at+1];
+    let ghost before = *h;
     proof {
         render::project(fs@,bytes@,files,path);
         assert(visit(fs@,bytes@,files,path,at));
@@ -259,6 +370,13 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
             text(h,bytes,start,end,Ghost(fs@),Ghost(files),Ghost(path),Ghost(at)),
         _ => control_relay::step(h,fs,row.id,row.pc,row.local,
             Ghost(bytes@),Ghost(files),Ghost(path),Ghost(at)),
+    }
+    proof {
+        if let Kind::Op(i) = q.active.kind(fs@) {
+            let op = completed_op(fs@,bytes@,path,at,i);
+            assert(observed_op(q,i,bytes@,&path.seg[at],snapshot(r,path.seg[at+1]),op,&before,h));
+            assert(completed_at(fs@,bytes@,files,path,at));
+        }
     }
 }
 
@@ -355,6 +473,7 @@ fn prefix(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,Ghost(files):Gho
     ensures state_linked(&pair.0,path.v.last()),cursor::tracks(&pair.1,path.v.last()),
         3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+pair.0.fuel==path.budget,
         visit(fs@,bytes@,files,path,path.v.len()-1),
+        completed_prefix(fs@,bytes@,files,path,path.v.len()-1),
 {
     let mut machine=startup::start_self(fs,bytes,Ghost(path.start));
     let mut c=cursor::start(fs,Ghost(bytes@),Ghost(files),Ghost(path));
@@ -371,6 +490,7 @@ fn prefix(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,Ghost(files):Gho
             render::projected(fs@,bytes@,files,path),0<=i<path.v.len(),
             state_linked(&machine,path.v[i]),cursor::tracks(&c,path.v[i]),
             endpoint_matches(fs@,path,before_fault),
+            completed_prefix(fs@,bytes@,files,path,i),
         decreases path.v.len()-i,
     {
         assert(visit(fs@,bytes@,files,path,i));
@@ -387,7 +507,15 @@ fn prefix(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,Ghost(files):Gho
             _=>cursor::ordinary(&mut c,fs,&machine,Ghost(bytes@),Ghost(files),Ghost(path),Ghost(i)),
         }
         advance(&mut machine,fs,bytes,&row,Ghost(files),Ghost(path),Ghost(i));
-        proof { i=i+1; }
+        proof {
+            assert forall |at: int| 0 <= at < i + 1 implies
+                #[trigger] completed_at(fs@,bytes@,files,path,at) by {
+                if at < i {
+                    assert(completed_at(fs@,bytes@,files,path,at));
+                }
+            }
+            i = i + 1;
+        }
     }
 }
 
@@ -406,6 +534,7 @@ fn complete(fs:&[Function],bytes:&[u8],end:&ReplayStart,
         machine.files.view()==end.files.view(),machine.fuel==end.fuel,
         matched(&machine,&end.heap),machine.budget+rust.len()+nodes.len()==50331648,
         3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000,
+        completed_prefix(fs@,bytes@,Output{rust:rust.skip(split as int),nodes},path,path.v.len()-1),
 {
     let ghost files=Output{rust:rust.skip(split as int),nodes};
     let (mut h,_)=prefix(fs,bytes,None,Ghost(files),Ghost(path));
@@ -446,6 +575,7 @@ fn from_audit(fs:&[Function],bytes:&[u8],end:&ReplayStart,
             let files=Output{rust:rust.skip(split as int),nodes};
             &&& render::encoded(fs@,bytes@,files.rust,files.nodes)
             &&& render::indexed(fs@,bytes@,files)
+            &&& completed_prefix(fs@,bytes@,files,path,path.v.len()-1)
             &&& 3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000
         }),
 {
@@ -458,13 +588,6 @@ fn from_audit(fs:&[Function],bytes:&[u8],end:&ReplayStart,
 mod last {
 use super::*;
 verus! {
-spec fn numeric_seal(op:Operation)->bool {
-    match op {
-        Operation::Numeric(r)=>matches!(r.0,Err(DataFault::Host(procedure::NumericFault::Seal(_)))),
-        _=>false,
-    }
-}
-
 // A failed replay seal consumes the two operands before any physical
 // result is pushed. The generated machine does not run a seal itself.
 #[verifier::spinoff_prover]
@@ -474,8 +597,9 @@ fn numeric(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
     requires route(fs,bytes,files,path),path.failed(fs,bytes,end,DriveFault::Data(id,pos,op)),
         render::instruction_stop(fs,bytes,files,path,end,DriveFault::Data(id,pos,op)),
         state_linked(old(h),path.v.last()),path.v.last().active.kind(fs)==Kind::Op(i),i<12,
-    ensures old(h).env(final(h)),final(h).files.view()==end.files,matched(final(h),&end.heap),
-        !numeric_seal(op) ==> final(h).fault!=0,
+    ensures render::binary_site(fs,bytes,files,path.v.last(),i),
+        old(h).env(final(h)),final(h).files.view()==end.files,matched(final(h),&end.heap),
+        !op_seal(op) ==> final(h).fault!=0,
         final(h).fault!=0 ==> same(final(h),&end.heap,end.stack,end.fuel),
         final(h).fault==0 ==> final(h).fuel+1==end.fuel &&
             final(h).stack@.drop_last()==values(end.stack),
@@ -494,7 +618,7 @@ fn numeric(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Se
         assert(end.heap==q.heaps.last());
         if let Operation::Numeric(r)=op {
             assert(render::binary_refusal(i,a,&path.seg.last(),end,r));
-            if numeric_seal(op) {
+            if op_seal(op) {
                 assert(ext_equal(t,s.take(s.len()-2)));
                 if h.fault==0 {assert(ext_equal(h.stack@.drop_last(),t));}
             } else {
@@ -640,7 +764,7 @@ spec fn applicable(fs:Seq<Function>,path:DrivePath,fault:DriveFault)->bool {
 
 spec fn seal_event(fault:DriveFault)->bool {
     match fault {
-        DriveFault::Data(_,_,op)=>numeric_seal(op) || data_stop::seal(op),
+        DriveFault::Data(_,_,op)=>op_seal(op),
         _=>false,
     }
 }
@@ -656,8 +780,31 @@ spec fn accounted(fs:Seq<Function>,q:RowPoint,h:&H)->bool {
         +(if bad_save {m[k]@.len() as int} else {0int})==50331648
 }
 
+// Use the fault and snapshot supplied by this execution, including the
+// source position and any state committed before the refusal.
+spec fn refused_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
+    end: Stopped, fault: DriveFault, h: &H) -> bool {
+    let q = path.v.last();
+    if let (Kind::Op(i), DriveFault::Data(id,pos,op)) = (q.active.kind(fs),fault) {
+        &&& op_site(fs,bytes,files,q,i)
+        &&& id == q.active.id && pos == fs[id as int].code@[q.active.vm.frame.pc as int].pos
+        &&& !op.completed()
+        &&& exists |before: H|
+            #[trigger] observed_op(q,i,bytes,&path.seg.last(),end,op,&before,h)
+            && if i < 12 {
+                physical_binary(i,before.stack@,before.fuel,h.stack@,h.fuel,h.fault)
+            } else if i == 24 {
+                save::refused(fs,bytes,files,path,end,id,pos,op,i,&before,h)
+            } else if i == 25 || i == 26 {
+                raw::refused(fs,bytes,files,path,end,id,pos,op,i,&before,h)
+            } else {
+                refused(fs,bytes,files,path,end,id,pos,op,i,&before,h)
+            }
+    } else { true }
+}
+
 // Replay can reject a segment after the operands are popped. When the
-// generated operation itself succeeds it also spends a tick on its result.
+// generated operation succeeds it also spends a tick on its result.
 spec fn compared_stop(h:&H,end:Stopped,fault:DriveFault)->bool {
     &&& h.files.view()==end.files
     &&& matched(h,&end.heap)
@@ -684,6 +831,7 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
         accounted(fs@,path.v.last(),&h),
         h.budget+save::size_of_msg(end.files.rust)+save::size_of_msg(end.files.nodes)<=50331648,
         path.v.last().active.kind(fs@)!=Kind::Op(24) ==> save::valid_files(end.files,h.budget),
+        refused_at(fs@,bytes@,files,path,end,fault,&h),
 {
     let ghost q=path.v.last();
     let mut machine=initial;
@@ -720,6 +868,8 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
                     assert(machine.stack@.len()==end.stack.len()+1);
                     assert(ext_equal(machine.stack@.drop_last(),values(end.stack)));
                 }
+                assert(observed_op(q,i,bytes@,&path.seg.last(),end,op,&before,&machine));
+                assert(refused_at(fs@,bytes@,files,path,end,fault,&machine));
             }
         },
         Kind::Text{start,end:limit} => {
@@ -803,6 +953,7 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
         let path=witness(fs@,bytes@,files,fault,start,end,before_fault);
         &&& render::encoded(fs@,bytes@,files.rust,files.nodes)
         &&& end.heap==heap && end.segment.number()==ordinal
+        &&& completed_prefix(fs@,bytes@,files,path,path.v.len()-1)
         &&& machine.files.view()==end.files.view()
         &&& machine.budget+save::size_of_msg(end.files.view().rust)
             +save::size_of_msg(end.files.view().nodes)<=50331648
@@ -815,7 +966,8 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
             _=>path.failed(fs@,bytes@,stopped(end),fault)
                 && render::instruction_stop(fs@,bytes@,files,path,stopped(end),fault)
                 && accounted(fs@,path.v.last(),&machine)
-                && compared_stop(&machine,stopped(end),fault),
+                && compared_stop(&machine,stopped(end),fault)
+                && refused_at(fs@,bytes@,files,path,stopped(end),fault,&machine),
         }
     }),
 {
@@ -878,6 +1030,7 @@ fn from_files(fs:&[Function],bytes:&[u8],
             let files=Output{rust:rust.skip(split as int),nodes};
             let (path,end,seal)=saved_run(fs@,bytes@,files,saved);
             &&& render::root_outcome(fs@,bytes@,files,path,end,Ok(seal))
+            &&& completed_prefix(fs@,bytes@,files,path,path.v.len()-1)
             &&& machine.fuel==end.fuel && matched(&machine,&end.heap)
             &&& 3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000
         }),
@@ -1021,7 +1174,6 @@ verus! {
 pub(super) open spec fn allowed(q:RowPoint,i:usize,op:Operation)->bool {
     i==24 ==> usize::BITS==64 && save::name_scope(&q.heaps.last(),q.active.vm.stack,op)
 }
-pub(super) open spec fn seal(op:Operation)->bool { raw::seal(op) }
 
 #[verifier::spinoff_prover]
 pub(super) fn attempt(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
@@ -1032,7 +1184,8 @@ pub(super) fn attempt(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
         state_linked(old(h),path.v.last()),path.v.last().active.kind(fs)==Kind::Op(i),
         12<=i<=27,allowed(path.v.last(),i,op),
     ensures
-        runtime==(final(h).fault!=0),!seal(op) ==> runtime,
+        site(fs,bytes,files,path.v.last(),i),
+        runtime==(final(h).fault!=0),!op_seal(op) ==> runtime,
         i==24 && final(h).fault==5 ==> old(h).stack@.len()>=2
             && 0<old(h).stack@.last()<old(h).heap@.len(),
         matched(final(h),&end.heap),
@@ -1044,7 +1197,7 @@ pub(super) fn attempt(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
         }else{0int})==old(h).budget,
         final(h).fuel<=end.fuel<=final(h).fuel+1,
         render::paid_suffix(path.v.last().active.vm,end,true,render::output_charged(op)),
-        seal(op) ==> (i==25 || i==26) && end.segment==path.seg.last()
+        op_seal(op) ==> (i==25 || i==26) && end.segment==path.seg.last()
             && end.fuel+5==old(h).fuel && (runtime <==> old(h).fuel==5),
         !runtime ==> final(h).fuel+1==end.fuel
             && final(h).stack@==values(end.stack).push(final(h).stack@.last()),

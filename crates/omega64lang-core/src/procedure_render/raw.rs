@@ -209,6 +209,7 @@ pub(super) fn stop_at(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
         render::indexed(fs,bytes,files),
         path.v.last().active.kind(fs)==Kind::Op(i),input(old(h),path.v.last()),
     ensures refused(fs,bytes,files,path,stop,id,pos,op,i,old(h),final(h)),
+        site(fs,bytes,files,path.v.last(),i),
         old(h).changed(final(h),i as u64),
         !seal(op) ==> final(h).fault==1,
         final(h).fault!=0 ==> same(final(h),&stop.heap,stop.stack,stop.fuel),
