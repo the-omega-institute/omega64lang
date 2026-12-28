@@ -785,10 +785,18 @@ fn at_return(fs:&[Function],bytes:&[u8],initial:H,
 }
 }
 verus! {
+spec fn save_name_rejected(q: RowPoint, fault: DriveFault) -> bool {
+    match fault {
+        DriveFault::Data(_, _, op) => !save::name_scope(&q.heaps.last(), q.active.vm.stack, op),
+        _ => false,
+    }
+}
+
 spec fn applicable(fs:Seq<Function>,path:DrivePath,fault:DriveFault)->bool {
     let q=path.v.last();
     match (q.active.kind(fs),fault) {
-        (Kind::Op(i),DriveFault::Data(_,_,op))=>data_stop::allowed(q,i,op),
+        (Kind::Op(i),DriveFault::Data(_,_,op))=>
+            data_stop::allowed(q,i,op) || (i==24 && save_name_rejected(q,fault)),
         _=>true,
     }
 }
@@ -849,21 +857,71 @@ spec fn compared_stop(h:&H,end:Stopped,fault:DriveFault)->bool {
     }
 }
 
+// Name validation can stop replay before there is a corresponding H operation.
+// The returned H is the input state, and end records the paid replay attempt.
+#[verifier::opaque]
+spec fn instruction_refusal(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
+    end: Stopped, fault: DriveFault, before: &H, h: &H) -> bool {
+    let q = path.v.last();
+    let a = q.active.vm;
+    let heap = q.heaps.last();
+    let name = a.stack[a.stack.len() - 2].value;
+    let data = a.stack.last().value;
+    &&& state_linked(before, q)
+    &&& accounted(fs, q, h)
+    &&& if q.active.kind(fs) == Kind::Op(24) && save_name_rejected(q, fault) {
+        &&& *h == *before
+        &&& end.fuel + 3 == a.fuel && end.stack == a.stack.take(a.stack.len() - 2)
+        &&& end.heap == heap && end.files == q.files && end.segment == path.seg.last()
+        &&& match fault {
+            DriveFault::Data(id, pos, Operation::Save(Err(DataFault::Host(reason)))) =>
+                id == q.active.id && pos == fs[id as int].code@[a.frame.pc as int].pos
+                    && save::replay_name_fault(&heap, name, reason)
+                    && procedure::save_plan(&heap, name, data, procedure::ARTIFACT_LIMIT,
+                        q.files.present()) == Err(DataFault::Host(reason)),
+            _ => false,
+        }
+    } else {
+        compared_stop(h, end, fault) && refused_at(fs, bytes, files, path, end, fault, before, h)
+    }
+}
+
+#[verifier::spinoff_prover]
+fn replay_save_name_rejected(h: &H, fault: &DriveFault, Ghost(q): Ghost<RowPoint>) -> (only: bool)
+    requires state_linked(h, q), 2 <= q.active.vm.stack.len(),
+    ensures only == save_name_rejected(q, *fault),
+{
+    use crate::procedure::SaveFault;
+    match fault {
+        DriveFault::Data(_, _, Operation::Save(Err(DataFault::Host(SaveFault::Name)))) => true,
+        DriveFault::Data(_, _, Operation::Save(Err(DataFault::Host(SaveFault::NonByte)))) => {
+            let name = h.stack[h.stack.len() - 2];
+            if name == 0 || name >= h.heap.len() as u64 {
+                return false;
+            }
+            assert(h.heap@[name as int]@ == q.heaps.last().words()[name as int]@);
+            procedure::replay_bytes(&h.heap[name as usize]).is_none()
+        },
+        _ => false,
+    }
+}
+
 #[verifier::spinoff_prover]
 fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost<Output>,
-        Ghost(path):Ghost<DrivePath>,Ghost(end):Ghost<Stopped>,Ghost(fault):Ghost<DriveFault>)->(h:H)
+        Ghost(path):Ghost<DrivePath>,Ghost(end):Ghost<Stopped>,refusal:&DriveFault)->(h:H)
     requires bytes@.len()<=524288,path.budget==500000000,
-        path.failed(fs@,bytes@,end,fault),render::indexed(fs@,bytes@,files),
-        render::instruction_stop(fs@,bytes@,files,path,end,fault),
+        path.failed(fs@,bytes@,end,*refusal),render::indexed(fs@,bytes@,files),
+        render::instruction_stop(fs@,bytes@,files,path,end,*refusal),
         route(fs@,bytes@,files,path),state_linked(&initial,path.v.last()),
         cursor::tracks(&c,path.v.last()),
-        applicable(fs@,path,fault),
-    ensures compared_stop(&h,end,fault),h.budget<=50331648,
-        accounted(fs@,path.v.last(),&h),
+        applicable(fs@,path,*refusal),
+    ensures instruction_refusal(fs@,bytes@,files,path,end,*refusal,&initial,&h),h.budget<=50331648,
+        h.files.view()==end.files,
         h.budget+save::size_of_msg(end.files.rust)+save::size_of_msg(end.files.nodes)<=50331648,
         path.v.last().active.kind(fs@)!=Kind::Op(24) ==> save::valid_files(end.files,h.budget),
-        refused_at(fs@,bytes@,files,path,end,fault,&initial,&h),
 {
+    reveal(instruction_refusal);
+    let ghost fault=*refusal;
     let ghost q=path.v.last();
     let mut machine=initial;
     assert(render::local_stop(fs@,path,end,fault));
@@ -879,6 +937,20 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
     match fs[row.id].code[row.pc].kind {
         Kind::Op(i) => {
             assert(fault==DriveFault::Data(row.id,pos,op));
+            if i==24 {
+                proof {
+                    crate::audit_rules::save_row();
+                    assert(2<=q.active.vm.stack.len());
+                }
+                if replay_save_name_rejected(&machine, refusal, Ghost(q)) {
+                    proof {
+                        if let DriveFault::Data(id,pos,Operation::Save(Err(DataFault::Host(reason)))) = fault {
+                            save::replay_name_refusal(fs@,bytes@,path,end,id,pos,reason);
+                        } else { assert(false); }
+                    }
+                    return machine;
+                }
+            }
             if i<12 {
                 numeric(&mut machine,i,Ghost(fs@),Ghost(bytes@),Ghost(files),Ghost(path),
                     Ghost(end),Ghost(row.id),Ghost(pos),Ghost(op));
@@ -968,18 +1040,20 @@ proof fn terminal_failure(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:Drive
 }
 
 #[verifier::spinoff_prover]
-fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
+fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,refusal:&DriveFault,
         Ghost(rust):Ghost<Seq<u8>>,Ghost(split):Ghost<usize>,Ghost(nodes):Ghost<Seq<u8>>,
-        Ghost(fault):Ghost<DriveFault>,Ghost(heap):Ghost<ReplayHeap>,Ghost(ordinal):Ghost<usize>)
+        Ghost(heap):Ghost<ReplayHeap>,Ghost(ordinal):Ghost<usize>)
         ->(machine:H)
     requires bytes@.len()<=524288,
-        render::rejected(fs@,bytes@,rust,split,nodes,500000000,AuditError::Drive(fault,heap,ordinal,before_fault)),
+        render::rejected(fs@,bytes@,rust,split,nodes,500000000,AuditError::Drive(*refusal,heap,ordinal,before_fault)),
         ({let files=Output{rust:rust.skip(split as int),nodes};
+            let fault=*refusal;
             let (start,end)=ends(fs@,bytes@,files,fault,heap,ordinal,before_fault);
             let path=witness(fs@,bytes@,files,fault,start,end,before_fault);
             (fault is Finish) || applicable(fs@,path,fault)}),
     ensures ({
         let files=Output{rust:rust.skip(split as int),nodes};
+        let fault=*refusal;
         let (start,end)=ends(fs@,bytes@,files,fault,heap,ordinal,before_fault);
         let path=witness(fs@,bytes@,files,fault,start,end,before_fault);
         &&& render::encoded(fs@,bytes@,files.rust,files.nodes)
@@ -988,7 +1062,7 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
             && if fault is Finish {
                 root_return(&states.last(),&machine,machine.fault==0)
             } else {
-                refused_at(fs@,bytes@,files,path,stopped(end),fault,&states.last(),&machine)
+                instruction_refusal(fs@,bytes@,files,path,stopped(end),fault,&states.last(),&machine)
             })
         &&& machine.files.view()==end.files.view()
         &&& machine.budget+save::size_of_msg(end.files.view().rust)
@@ -1000,12 +1074,11 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
                 && (machine.fault==0 <==> (f is Seal && (end.files.rust.is_some() || end.files.nodes.is_some())))
                 && (machine.fault==0 || machine.fault==25),
             _=>path.failed(fs@,bytes@,stopped(end),fault)
-                && render::instruction_stop(fs@,bytes@,files,path,stopped(end),fault)
-                && accounted(fs@,path.v.last(),&machine)
-                && compared_stop(&machine,stopped(end),fault),
+                && render::instruction_stop(fs@,bytes@,files,path,stopped(end),fault),
         }
     }),
 {
+    let ghost fault=*refusal;
     let ghost files=Output{rust:rust.skip(split as int),nodes};
     proof {selected(fs@,bytes@,rust,split,nodes,fault,heap,ordinal,before_fault);}
     let ghost (start,end)=ends(fs@,bytes@,files,fault,heap,ordinal,before_fault);
@@ -1033,7 +1106,7 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
         let ghost f=match fault {DriveFault::Finish(f)=>f,_=>FinishFault::Stack};
         at_return(fs,bytes,machine,Ghost(files),Ghost(path),Ghost(end),Ghost(f))
     } else {
-        stop(fs,bytes,machine,c,Ghost(files),Ghost(path),Ghost(stopped(end)),Ghost(fault))
+        stop(fs,bytes,machine,c,Ghost(files),Ghost(path),Ghost(stopped(end)),refusal)
     }
 }
 }
