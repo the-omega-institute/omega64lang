@@ -8721,8 +8721,42 @@ pub struct LineCall {
 }
 
 impl LineCall {
-    pub open spec fn observed(self, fs: Seq<Function>, parse: usize, line: usize, frame: Seq<u64>,
-        before: &ReplayHeap, setup: FieldSetup, next: RowPoint) -> bool {
+    /// A completed scan pays for every continuing byte and the final
+    /// visit. The two loads before the call stay in the parser's span.
+    #[verifier::spinoff_prover]
+    pub proof fn line_charge(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int, number: usize, layout: usize, render: usize, paths: RowPaths,
+        q: RowCharges, scan: ScanCharges)
+        requires field_sites(fs, parse, line, fields, row), frame.len() == 8,
+            frame[0] == src, frame[3] == p, token_bytes(before, src, s), 0 <= p <= s.len(),
+            run.line.steps(fs, line, before, src, p, run.line_visits, run.stop),
+            self.scan == run.line, self.scan_return(fs, parse, line, frame, before),
+            outside_priced(fs, fields, number, row, layout, render, paths, line, parse, q, Some(scan)),
+        ensures run.stop == line_limit(s, p), run.line_visits == run.stop - p + 1,
+            scan.line >= 30, scan.line_fixed == 3,
+            self.caller.active.vm.frame.pc == 19, self.resumed.active.vm.frame.pc == 20,
+            self.caller.active.vm.fuel + 2 == self.start.fuel,
+            line_prefix_paid(fs[parse as int].code@, line, fields, row, scan.parse_line,
+                self.start.fuel - self.caller.active.vm.fuel),
+            self.resumed.active.vm.fuel + 30 * (run.stop-p)
+                + (if run.stop == s.len() { 14int } else { 26int })
+                == self.caller.active.vm.fuel,
+            self.caller.active.vm.fuel <= self.resumed.active.vm.fuel
+                + run.line_visits * scan.line + scan.line_fixed,
+    {
+        let setup = FieldSetup { states: seq![self.resumed.active.vm], old: self.resumed.active.slots };
+        self.resume(fs, parse, line, fields, row, frame, before, setup,
+            self.resumed, s, src, p, run, 0);
+        assert(self.resumed.active.vm.fuel + line_progress::line_price(s, p)
+            == self.caller.active.vm.fuel);
+        line_charge_quote(fs, parse, line, fields, row, number, layout, render, paths, q, scan, frame);
+        vstd::arithmetic::mul::lemma_mul_inequality(30,scan.line as int,run.line_visits as int);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(scan.line as int,run.line_visits as int);
+    }
+
+    pub open spec fn scan_return(self, fs: Seq<Function>, parse: usize, line: usize, frame: Seq<u64>,
+        before: &ReplayHeap) -> bool {
         let p = self.caller.active;
         let end = self.scan.end;
         let c = self.exit.active;
@@ -8735,21 +8769,28 @@ impl LineCall {
         &&& self.exit.callers == self.entered.callers && self.exit.heaps == self.entered.heaps
         &&& c.id == line && parse_local(fs, line, end.vm, c.vm, end.slots, c.slots)
         &&& self.exit.resume(fs, self.resumed)
+    }
+
+    pub open spec fn observed(self, fs: Seq<Function>, parse: usize, line: usize, frame: Seq<u64>,
+        before: &ReplayHeap, setup: FieldSetup, next: RowPoint) -> bool {
+        &&& self.scan_return(fs, parse, line, frame, before)
         &&& self.resumed.active.vm == setup.states[0] && self.resumed.active.slots == setup.old
         &&& self.resumed.callers == next.callers && self.resumed.heaps == next.heaps
     }
 
     pub proof fn resume(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
         row: usize, frame: Seq<u64>, before: &ReplayHeap, setup: FieldSetup, next: RowPoint,
-        s: Seq<u8>, src: u64, p: int, run: FieldTrace)
+        s: Seq<u8>, src: u64, p: int, run: FieldTrace, n: int)
         requires field_sites(fs, parse, line, fields, row),
             frame.len() == 8, frame[0] == src, frame[3] == p,
             token_bytes(before, src, s), 0 <= p <= s.len(),
             self.observed(fs, parse, line, frame, before, setup, next),
             self.scan == run.line, self.scan.steps(fs, line, before, src, p, run.line_visits, run.stop),
-            setup.locals(fs, parse, next.active.slots, 5),
-        ensures setup.prefix(fs, parse, frame, run.stop, next.active.slots, 5),
+            setup.locals(fs, parse, next.active.slots, n),
+        ensures setup.prefix(fs, parse, frame, run.stop, next.active.slots, n),
             self.caller.active.vm.frame.pc == 19,
+            self.caller.active.vm.fuel + 2 == self.start.fuel, setup.states[0].frame.pc == 20,
+            run.stop == line_limit(s,p), run.line_visits == run.stop-p+1,
             self.scan.start.slots[0] == self.caller.active.slots[0],
             self.scan.start.slots[1] == self.caller.active.slots[3],
             self.exit.active.vm.frame.pc == 22 && self.resumed.active.id == parse,
@@ -13244,6 +13285,38 @@ impl SelDigitsCall {
         }
     }
 
+    // A single visit counts down from the remaining width. Relate its
+    // actual write to the forward index before composing the heap edits.
+    #[verifier::spinoff_prover]
+    proof fn digit_at(v: SelDigitsVisit, fs: Seq<Function>, id: usize, bit: usize,
+        next: RowPoint, width: u64, i: int)
+        requires sel_digits_code(fs,id,bit), v.steps(fs,id,bit,next),
+            v.start.active.id == id, v.start.active.vm.frame.pc == 0,
+            v.start.active.vm.stack.len() == v.start.active.vm.frame.base,
+            v.start.heaps.len() > 0, v.start.heaps.last().valid(),
+            v.start.active.slots.len() == 3, 0 <= i, v.start.active.slots[2].value+i == width,
+        ensures ({
+            let a = v.start.active;
+            let b = next.active;
+            let l = a.slots;
+            let m = b.slots;
+            let d = l[0].value as int;
+            let h = v.start.heaps.last();
+            let z = next.heaps.last();
+            let digits = sel_digits(l[1].value,width);
+            &&& b.id == id && b.vm.frame.pc == 0 && b.vm.frame.depth == a.vm.frame.depth
+            &&& b.vm.frame.base == a.vm.frame.base && b.vm.stack == a.vm.stack
+            &&& b.vm.fuel + 39 == a.vm.fuel && next.callers == v.start.callers
+            &&& m.len() == 3 && m[0] == l[0] && m[1] == l[1] && m[2].value+i+1 == width
+            &&& next.heaps.len() == v.start.heaps.len()+1 && z.valid() && h.grew(&z,1)
+            &&& i < digits.len() && h.edited(&z,d as usize,h.words()[d]@.push(digits[i]))
+        }),
+    {
+        v.advance(fs,id,bit,next);
+        let l = v.start.active.slots;
+        assert(width-1-i == l[2].value-1);
+    }
+
     #[verifier::spinoff_prover]
     proof fn prefix(self, fs: Seq<Function>, id: usize, bit: usize, n: nat)
         requires sel_digits_code(fs,id,bit), self.steps(fs,id,bit), n <= self.visits.len(),
@@ -13282,7 +13355,7 @@ impl SelDigitsCall {
             let p = self.at(n as int);
             assert(v.steps(fs,id,bit,p));
             assert(v.start == self.at(i as int));
-            v.advance(fs,id,bit,p);
+            Self::digit_at(v,fs,id,bit,p,l[2].value,i as int);
             let b = v.start.heaps.last();
             let z = p.heaps.last();
             assert(n <= digits.len());
@@ -17542,6 +17615,89 @@ impl SumPart {
 }
 
 impl SumPart {
+    // Each two-bit contribution leaves the two handles below the
+    // partial key. The cost is cumulative from the entry at PC 7.
+    spec fn digit_state(self,p:int,cost:int) -> bool {
+        let a = self.at[7];
+        let b = self.at[p];
+        let l = a.active.slots;
+        let s = b.active.vm.stack;
+        &&& a.heaps == b.heaps && a.callers == b.callers && b.active.slots == l
+        &&& b.active.id == a.active.id && b.active.vm.frame.pc == p
+        &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+        &&& b.active.vm.frame.base == a.active.vm.frame.base
+        &&& b.active.vm.fuel+cost == a.active.vm.fuel
+        &&& s == a.active.vm.stack.push(l[0]).push(l[1]).push(s.last())
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn digit_key_high(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63,
+        ensures self.digit_state(16,18), ({
+            let l = self.at[7].active.slots;
+            self.at[16].active.vm.stack.last().value == (((l[2].value >> l[6].value) & 3u64) << 4u64)
+        }),
+    {
+        self.digit_op(fs,id,7);
+        self.digit_op(fs,id,8);
+        self.digit_op(fs,id,9);
+        self.digit_op(fs,id,10);
+        self.digit_op(fs,id,11);
+        self.digit_op(fs,id,12);
+        self.digit_op(fs,id,13);
+        self.digit_op(fs,id,14);
+        self.digit_op(fs,id,15);
+        let l = self.at[7].active.slots;
+        let s = self.at[16].active.vm.stack;
+        assert(ext_equal(s,self.at[7].active.vm.stack.push(l[0]).push(l[1]).push(s.last())));
+        assert(self.at[16].active.vm.fuel+18 == self.at[7].active.vm.fuel);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn digit_key_middle(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63, self.digit_state(16,18),
+        ensures self.digit_state(24,38), ({
+            let l = self.at[7].active.slots;
+            self.at[24].active.vm.stack.last().value == self.at[16].active.vm.stack.last().value
+                | (((l[3].value >> l[6].value) & 3u64) << 2u64)
+        }),
+    {
+        self.digit_op(fs,id,16);
+        self.digit_op(fs,id,17);
+        self.digit_op(fs,id,18);
+        self.digit_op(fs,id,19);
+        self.digit_op(fs,id,20);
+        self.digit_op(fs,id,21);
+        self.digit_op(fs,id,22);
+        self.digit_op(fs,id,23);
+        let l = self.at[7].active.slots;
+        let s = self.at[24].active.vm.stack;
+        assert(ext_equal(s,self.at[7].active.vm.stack.push(l[0]).push(l[1]).push(s.last())));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn digit_key_low(self,fs:Seq<Function>,id:usize)
+        requires digit_code(fs,id), self.steps(fs,id,7,34), sum_start(self.at[7],id,7),
+            self.at[7].active.slots[6].value < 63, self.digit_state(24,38),
+        ensures self.digit_state(30,53), ({
+            let l = self.at[7].active.slots;
+            self.at[30].active.vm.stack.last().value == self.at[24].active.vm.stack.last().value
+                | ((l[4].value >> l[6].value) & 3u64)
+        }),
+    {
+        self.digit_op(fs,id,24);
+        self.digit_op(fs,id,25);
+        self.digit_op(fs,id,26);
+        self.digit_op(fs,id,27);
+        self.digit_op(fs,id,28);
+        self.digit_op(fs,id,29);
+        let l = self.at[7].active.slots;
+        let s = self.at[30].active.vm.stack;
+        assert(ext_equal(s,self.at[7].active.vm.stack.push(l[0]).push(l[1]).push(s.last())));
+    }
+
     /// At get, the caller's stack is followed by destination, table and
     /// the exact key. The shift count comes from the running counter.
     #[verifier::spinoff_prover]
@@ -17563,29 +17719,9 @@ impl SumPart {
             &&& s.last().value == 48+k && k < 64
         }),
     {
-        self.digit_op(fs,id,7);
-        self.digit_op(fs,id,8);
-        self.digit_op(fs,id,9);
-        self.digit_op(fs,id,10);
-        self.digit_op(fs,id,11);
-        self.digit_op(fs,id,12);
-        self.digit_op(fs,id,13);
-        self.digit_op(fs,id,14);
-        self.digit_op(fs,id,15);
-        self.digit_op(fs,id,16);
-        self.digit_op(fs,id,17);
-        self.digit_op(fs,id,18);
-        self.digit_op(fs,id,19);
-        self.digit_op(fs,id,20);
-        self.digit_op(fs,id,21);
-        self.digit_op(fs,id,22);
-        self.digit_op(fs,id,23);
-        self.digit_op(fs,id,24);
-        self.digit_op(fs,id,25);
-        self.digit_op(fs,id,26);
-        self.digit_op(fs,id,27);
-        self.digit_op(fs,id,28);
-        self.digit_op(fs,id,29);
+        self.digit_key_high(fs,id);
+        self.digit_key_middle(fs,id);
+        self.digit_key_low(fs,id);
         self.digit_op(fs,id,30);
         self.digit_op(fs,id,31);
         let l = self.at[7].active.slots;
@@ -23407,6 +23543,143 @@ pub closed spec fn outside_priced(fs:Seq<Function>,fields:usize,number:usize,row
         #[trigger] outside_quotes(fs,fields,number,row,layout,render,paths,fees,head,end,writer,ret,q)
         && (scan.is_some() ==> scan_quotes(fs,fees,line,fields,number,parser,row,scan.unwrap()))
 }
+
+// The reversed span stores the price from pc at 20-pc. Only
+// instantiate the recurrence at the instructions we actually follow.
+spec fn line_rates(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>) -> bool {
+    rev.len() == 21 && rev[0] == 0 && forall |p: int| 0 <= p < 20 ==> #[trigger] rev[20-p]
+        == row_step(c[p].kind, p, 20, fees, rev, None, SpanSplit::Regular(None), false)
+}
+
+proof fn line_charge_at(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>, p: int)
+    requires line_rates(c, fees, rev), 0 <= p < 20,
+    ensures rev[20-p] == row_step(c[p].kind, p, 20, fees, rev, None, SpanSplit::Regular(None), false),
+{
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_advance(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>)
+    requires line_steps(c), line_rates(c, fees, rev),
+    ensures rev[4] == 7,
+{
+    crate::audit_rules::numeric_row(0);
+    assert(selector_tick(c[18].kind, fees) == 4);
+    line_charge_at(c, fees, rev, 19);
+    line_charge_at(c, fees, rev, 18);
+    line_charge_at(c, fees, rev, 17);
+    line_charge_at(c, fees, rev, 16);
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_byte(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>)
+    requires line_steps(c), line_rates(c, fees, rev),
+    ensures rev[12] >= rev[4] + 12,
+{
+    crate::audit_rules::numeric_row(10);
+    crate::audit_rules::buffer_rows();
+    assert(selector_tick(c[10].kind, fees) == 4);
+    assert(selector_tick(c[12].kind, fees) == 4);
+    line_charge_at(c, fees, rev, 13);
+    assert(rev[7] >= 1 + rev[4]);
+    line_charge_at(c, fees, rev, 12);
+    line_charge_at(c, fees, rev, 11);
+    line_charge_at(c, fees, rev, 10);
+    line_charge_at(c, fees, rev, 9);
+    line_charge_at(c, fees, rev, 8);
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_head(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>)
+    requires line_steps(c), line_rates(c, fees, rev),
+    ensures rev[20] >= rev[12] + 11,
+{
+    crate::audit_rules::numeric_row(10);
+    crate::audit_rules::buffer_rows();
+    assert(selector_tick(c[3].kind, fees) == 3);
+    assert(selector_tick(c[4].kind, fees) == 4);
+    line_charge_at(c, fees, rev, 5);
+    assert(rev[15] >= 1 + rev[12]);
+    line_charge_at(c, fees, rev, 4);
+    line_charge_at(c, fees, rev, 3);
+    line_charge_at(c, fees, rev, 2);
+    line_charge_at(c, fees, rev, 1);
+    line_charge_at(c, fees, rev, 0);
+}
+
+/// The parser span ends at PC 42. Its entries 25, 24, 23 and 22
+/// therefore price the continuations from PC 17, 18, 19 and 20.
+pub closed spec fn line_prefix_paid(c: Seq<Instruction>, line: usize, fields: usize,
+    row: usize, total: u64, paid: int) -> bool {
+    let split = SpanSplit::Parse(line, fields, row);
+    exists |fees: Seq<u64>, rev: Seq<u64>|
+        #[trigger] row_step(c[19].kind, 19, 42, fees, rev, None, split, false) == rev[23]
+        && rev.len() == 39 && rev[0] == 0 && rev[38] == total
+        && rev[25] == rev[22] + paid && rev[23] == rev[22]
+        && forall |pc: int| 4 <= pc < 42 ==> #[trigger] rev[42-pc]
+            == row_step(c[pc].kind, pc, 42, fees, rev, None, split, false)
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_parser(c: Seq<Instruction>, line: usize, fields: usize, row: usize,
+    fees: Seq<u64>, total: u64)
+    requires c[17].kind == Kind::Local(Local::Get(0)), c[18].kind == Kind::Local(Local::Get(3)),
+        c[19].kind == Kind::Call(line),
+        row_span_quote(c, fees, 4, 42, 0, None, SpanSplit::Parse(line, fields, row), false, total),
+    ensures line_prefix_paid(c, line, fields, row, total, 2),
+{
+    reveal(row_span_quote);
+    let split = SpanSplit::Parse(line, fields, row);
+    let rev = choose |rev: Seq<u64>| rev.len() == 39 && rev[0] == 0 && rev[38] == total
+        && forall |pc: int| 4 <= pc < 42 ==> #[trigger] rev[42-pc]
+            == row_step(c[pc].kind, pc, 42, fees, rev, None, split, false);
+    assert(rev[23] == row_step(c[19].kind, 19, 42, fees, rev, None, split, false));
+    assert(rev[24] == row_step(c[18].kind, 18, 42, fees, rev, None, split, false));
+    assert(rev[25] == row_step(c[17].kind, 17, 42, fees, rev, None, split, false));
+    assert(rev[23] == rev[22] && rev[24] == rev[23] + 1 && rev[25] == rev[24] + 1);
+    assert(line_prefix_paid(c, line, fields, row, total, 2));
+}
+
+
+// Follow the continuing arm at both Ifs. The other arm can cost more,
+// so the continuing path gives a lower bound on the static quote.
+#[verifier::spinoff_prover]
+proof fn line_charge_pass(c:Seq<Instruction>, fees:Seq<u64>, total:u64)
+    requires line_steps(c),
+        row_span_quote(c,fees,0,20,0,None,SpanSplit::Regular(None),false,total),
+    ensures total >= 30,
+{
+    reveal(row_span_quote);
+    let rev = choose |rev:Seq<u64>| rev.len() == 21 && rev[0] == 0 && rev[20] == total
+        && forall |p:int| 0 <= p < 20 ==> #[trigger] rev[20-p]
+            == row_step(c[p].kind,p,20,fees,rev,None,SpanSplit::Regular(None),false);
+    assert(rev[0] == 0 && rev[20] == total);
+    line_charge_advance(c, fees, rev);
+    line_charge_byte(c, fees, rev);
+    line_charge_head(c, fees, rev);
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_quote(fs:Seq<Function>, parse:usize, line:usize, fields:usize,
+    row:usize, number:usize, layout:usize, render:usize, paths:RowPaths,
+    q:RowCharges, scan:ScanCharges, frame:Seq<u64>)
+    requires field_sites(fs,parse,line,fields,row), frame.len() == 8,
+        outside_priced(fs,fields,number,row,layout,render,paths,line,parse,q,Some(scan)),
+    ensures scan.line >= 30, scan.line_fixed == 3,
+        line_prefix_paid(fs[parse as int].code@, line, fields, row, scan.parse_line, 2),
+{
+    reveal(outside_priced);
+    reveal(scan_quotes);
+    let (fees,head,end,writer,ret) = choose |fees:Seq<u64>,head:usize,end:usize,writer:usize,ret:u64|
+        #[trigger] outside_quotes(fs,fields,number,row,layout,render,paths,fees,head,end,writer,ret,q)
+        && scan_quotes(fs,fees,line,fields,number,parse,row,scan);
+    let c = fs[line as int].code@;
+    line_charge_pass(c,fees,scan.line);
+    let parser = fs[parse as int].code@;
+    assert(dispatch(parser, frame, 0, 0, false, line, fields, row));
+    line_charge_parser(parser, line, fields, row, fees, scan.parse_line);
+    reveal_with_fuel(selector_sum,2);
+    assert(selector_sum(c,fees,21,22) == 1);
+}
 }
 
 /// Called after check_ordered_publication and check_operand_graph, on
@@ -24506,6 +24779,45 @@ impl RowTrace {
         blank_binary(fs,parent,c.active.vm,e.active.vm,s,word,arg(14),10);
     }
 
+    // The recorded If removes the equality result. The value in slot 7
+    // is observed at the successor and is unchanged by this instruction.
+    #[verifier::spinoff_prover]
+    proof fn clock_branch(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,r:int,dst:usize)
+        requires self.table_path(fs,bytes,t), 0 <= r < self.ready.len(),
+            self.points[r].active.kind(fs) == Kind::If(dst),
+            self.points[r].active.vm.stack.len() > 0,
+            self.points[r].active.vm.stack.last().value ==
+                (self.points[r].active.slots[7].value == 14) as u64,
+            self.points[r+1].active.slots[7].value == 14,
+        ensures ({
+            let a = self.points[r];
+            let b = self.points[r+1];
+            &&& b.callers == a.callers && b.heaps == a.heaps
+            &&& b.active.slots == a.active.slots && b.active.id == a.active.id
+            &&& b.active.vm.frame.pc == a.active.vm.frame.pc+1
+            &&& b.active.vm.fuel+1 == a.active.vm.fuel
+            &&& b.active.vm.stack == a.active.vm.stack.drop_last()
+        }),
+    {
+        let a = self.points[r];
+        let b = self.points[r+1];
+        assert(self.edge(fs,bytes,r));
+        assert(a.moved(fs,bytes,b,self.ready[r]));
+        assert(a.active.vm.stack.last().value == 1);
+    }
+
+    // Determine the owner from the recorded caller depth, independently
+    // of the stack calculation for the following four instructions.
+    #[verifier::spinoff_prover]
+    proof fn clock_owner(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
+        requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t),
+            self.points[1].active.id == parent, self.points[1].active.slots.len() == 36,
+        ensures self.points[self.ready.len()-12].active.id == parent,
+    {
+        let r = self.ready.len()-12;
+        self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
+    }
+
     #[verifier::spinoff_prover]
     proof fn clock_arm(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,parent:usize,clock:usize,p:int)
         requires self.clock_scope(fs,parent,clock,p), self.table_path(fs,bytes,t),
@@ -24526,15 +24838,15 @@ impl RowTrace {
         let r = self.ready.len()-12;
         let a = self.points[r];
         let e = self.points[r+3];
-        let z = self.points[r+4];
         let s = a.active.vm.stack;
-        assert(a.active.id == parent) by {
-            self.saved_slot(fs,bytes,t,1,r+4,self.points[1].callers.len(),3,r);
-        }
+        self.clock_owner(fs,bytes,t,parent,clock,p);
+        let pc = a.active.vm.frame.pc as int;
+        let code = fs[parent as int].code@;
+        assert(code[pc+3].kind == Kind::If((pc+15) as usize));
         self.clock_compare(fs,bytes,t,parent,r);
-        assert(self.edge(fs,bytes,r+3));
-        assert(e.moved(fs,bytes,z,self.ready[r+3]));
-        assert(e.active.vm.stack.last().value == 1);
+        assert(e.active.kind(fs) == Kind::If((pc+15) as usize));
+        assert(e.active.vm.stack.len() == s.len()+1);
+        self.clock_branch(fs,bytes,t,r+3,(pc+15) as usize);
         assert(ext_equal(e.active.vm.stack.drop_last(),s));
     }
 
@@ -60725,23 +61037,22 @@ impl SlotsEarlyTrace {
         assert(ext_equal(m,l.update(4,m[4]).update(5,m[5])));
     }
 
+    // The first test can skip both writes. Each negation costs seven
+    // ticks, and each conditional write costs at most eight.
     #[verifier::spinoff_prover]
-    proof fn reach(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+    proof fn reach_parity(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
         requires slots_early_code(fs,id,neg,used),self.reach_steps(fs,id,neg),
             self.code.at[216].active.vm.frame.pc == 216,self.code.at[216].active.slots.len() == 19,
             self.code.at[216].active.slots[13].value == self.code.at[216].active.slots[1].value >> 1,
         ensures ({
             let v = self.code.at[216].active;
             let l = v.slots;
-            let a = l[1].value;
-            let low = l[4].value;
-            let pc = if a >> 63 == 0 || low != 1 {259int} else {303int};
-            let u = self.code.at[pc].active;
-            let m = u.slots;
-            &&& self.code.trial_start_taken(258) == (pc == 259)
-            &&& v.vm.fuel <= u.vm.fuel+96
-            &&& u.vm.frame.pc == pc && u.vm.stack == v.vm.stack
-            &&& m == l.update(0,m[0]) && m[0].value == early_reach(l[0].value,a,low)
+            let w = self.code.at[239].active;
+            let m = w.slots;
+            &&& v.vm.fuel <= w.vm.fuel+44
+            &&& w.vm.frame.pc == 239 && w.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == early_parity(l[0].value,l[1].value,l[4].value)
         }),
     {
         let z = self.code.at;
@@ -60771,6 +61082,28 @@ impl SlotsEarlyTrace {
         let m = z[239].active.slots;
         assert(ext_equal(m,l.update(0,m[0])));
         assert(m[0].value == early_parity(l[0].value,l[1].value,l[4].value));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reach_mask(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.reach_steps(fs,id,neg),
+            self.code.at[216].active.vm.frame.pc == 216,self.code.at[216].active.slots.len() == 19,
+            self.code.at[216].active.slots[13].value == self.code.at[216].active.slots[1].value >> 1,
+        ensures ({
+            let v = self.code.at[216].active;
+            let l = v.slots;
+            let w = self.code.at[249].active;
+            let n = w.slots;
+            &&& v.vm.fuel <= w.vm.fuel+65
+            &&& w.vm.frame.pc == 249 && w.vm.stack == v.vm.stack
+            &&& n == l.update(0,n[0])
+            &&& n[0].value == early_reach(l[0].value,l[1].value,l[4].value)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[216].active.slots;
+        let s = z[216].active.vm.stack;
+        self.reach_parity(fs,id,neg,used);
         self.op(fs,id,neg,used,239);
         self.op(fs,id,neg,used,240);
         self.op(fs,id,neg,used,241);
@@ -60780,6 +61113,32 @@ impl SlotsEarlyTrace {
         assert(ext_equal(z[249].active.vm.stack,s));
         let n = z[249].active.slots;
         assert(ext_equal(n,l.update(0,n[0])));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn reach(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.reach_steps(fs,id,neg),
+            self.code.at[216].active.vm.frame.pc == 216,self.code.at[216].active.slots.len() == 19,
+            self.code.at[216].active.slots[13].value == self.code.at[216].active.slots[1].value >> 1,
+        ensures ({
+            let v = self.code.at[216].active;
+            let l = v.slots;
+            let a = l[1].value;
+            let low = l[4].value;
+            let pc = if a >> 63 == 0 || low != 1 {259int} else {303int};
+            let u = self.code.at[pc].active;
+            let m = u.slots;
+            &&& self.code.trial_start_taken(258) == (pc == 259)
+            &&& v.vm.fuel <= u.vm.fuel+96
+            &&& u.vm.frame.pc == pc && u.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0]) && m[0].value == early_reach(l[0].value,a,low)
+        }),
+    {
+        let z = self.code.at;
+        let l = z[216].active.slots;
+        let s = z[216].active.vm.stack;
+        let c = fs[id as int].code@;
+        self.reach_mask(fs,id,neg,used);
         self.op(fs,id,neg,used,249);
         self.op(fs,id,neg,used,250);
         self.op(fs,id,neg,used,251);
@@ -60796,6 +61155,39 @@ impl SlotsEarlyTrace {
         let h = z[252].active.vm.stack.last().value;
         let d = z[256].active.vm.stack.last().value;
         assert((((h == 0) as u64) | ((d == 0) as u64) != 0) == (h == 0 || d == 0)) by(bit_vector);
+    }
+
+    // Two consecutive Get / Push / Or / Set groups, each paying seven.
+    #[verifier::spinoff_prover]
+    proof fn low_masks(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_early_code(fs,id,neg,used),self.low_steps(fs,id,neg),
+            self.code.at[259].active.vm.frame.pc == 259,self.code.at[259].active.slots.len() == 19,
+        ensures ({
+            let v = self.code.at[259].active;
+            let l = v.slots;
+            let w = self.code.at[267].active;
+            let m = w.slots;
+            &&& v.vm.fuel == w.vm.fuel+14
+            &&& w.vm.frame.pc == 267 && w.vm.stack == v.vm.stack
+            &&& m == l.update(0,m[0])
+            &&& m[0].value == (l[0].value | 1024u64) | 2048u64
+        }),
+    {
+        let z = self.code.at;
+        let l = z[259].active.slots;
+        let s = z[259].active.vm.stack;
+        self.op(fs,id,neg,used,259);
+        self.op(fs,id,neg,used,260);
+        self.op(fs,id,neg,used,261);
+        self.op(fs,id,neg,used,262);
+        assert(ext_equal(z[263].active.vm.stack,s));
+        self.op(fs,id,neg,used,263);
+        self.op(fs,id,neg,used,264);
+        self.op(fs,id,neg,used,265);
+        self.op(fs,id,neg,used,266);
+        assert(ext_equal(z[267].active.vm.stack,s));
+        let m = z[267].active.slots;
+        assert(ext_equal(m,l.update(0,m[0])));
     }
 
     #[verifier::spinoff_prover]
@@ -60818,16 +61210,7 @@ impl SlotsEarlyTrace {
         let z = self.code.at;
         let l = z[259].active.slots;
         let s = z[259].active.vm.stack;
-        self.op(fs,id,neg,used,259);
-        self.op(fs,id,neg,used,260);
-        self.op(fs,id,neg,used,261);
-        self.op(fs,id,neg,used,262);
-        assert(ext_equal(z[263].active.vm.stack,s));
-        self.op(fs,id,neg,used,263);
-        self.op(fs,id,neg,used,264);
-        self.op(fs,id,neg,used,265);
-        self.op(fs,id,neg,used,266);
-        assert(ext_equal(z[267].active.vm.stack,s));
+        self.low_masks(fs,id,neg,used);
         self.op(fs,id,neg,used,267);
         self.op(fs,id,neg,used,268);
         self.op(fs,id,neg,used,269);
@@ -62407,6 +62790,55 @@ impl ClockTailTrace {
         assert(ext_equal(z[14].active.slots,z[0].active.slots.update(0,z[14].active.slots[0])));
     }
 
+    // PC 16..19 updates the selector, leaving the operand stack intact.
+    #[verifier::spinoff_prover]
+    proof fn middle_first_mask(self,fs:Seq<Function>,t:usize,neg:usize)
+        requires tail_code(fs,t,neg),self.code.steps(fs,t,16,25),
+            self.code.at[16].active.vm.frame.pc == 16,self.code.at[16].active.slots.len() == 4,
+        ensures ({
+            let a = self.code.at[16].active;
+            let b = self.code.at[20].active;
+            &&& b.vm.frame.pc == 20 && b.vm.stack == a.vm.stack
+            &&& a.vm.fuel == b.vm.fuel+7
+            &&& b.slots == a.slots.update(0,b.slots[0])
+            &&& b.slots[0].value == a.slots[0].value | 16640u64
+        }),
+    {
+        let z = self.code.at;
+        self.op(fs,t,neg,16);
+        self.op(fs,t,neg,17);
+        self.op(fs,t,neg,18);
+        assert(z[19].active.vm.stack.last().value == z[16].active.slots[0].value | 16640u64);
+        self.op(fs,t,neg,19);
+        assert(ext_equal(z[20].active.vm.stack,z[16].active.vm.stack));
+    }
+
+    // PC 20..24 leaves the prefix test on top for the conditional at PC 25.
+    #[verifier::spinoff_prover]
+    proof fn middle_first_test(self,fs:Seq<Function>,t:usize,neg:usize)
+        requires tail_code(fs,t,neg),self.code.steps(fs,t,16,25),
+            self.code.at[20].active.vm.frame.pc == 20,self.code.at[20].active.slots.len() == 4,
+        ensures ({
+            let a = self.code.at[20].active;
+            let b = self.code.at[25].active;
+            let p = a.slots[3].value;
+            &&& b.vm.frame.pc == 25 && b.vm.stack.drop_last() == a.vm.stack
+            &&& a.vm.fuel == b.vm.fuel+11 && b.slots == a.slots
+            &&& self.code.trial_start_taken(25) == (p & p.wrapping_sub(1) != 0)
+        }),
+    {
+        let z = self.code.at;
+        let p = z[20].active.slots[3].value;
+        self.op(fs,t,neg,20);
+        self.op(fs,t,neg,21);
+        self.op(fs,t,neg,22);
+        self.op(fs,t,neg,23);
+        assert(z[24].active.vm.stack.last().value == p.wrapping_sub(1));
+        self.op(fs,t,neg,24);
+        assert(z[25].active.vm.stack.last().value == p & p.wrapping_sub(1));
+        assert(ext_equal(z[25].active.vm.stack.drop_last(),z[20].active.vm.stack));
+    }
+
     #[verifier::spinoff_prover]
     proof fn middle_first(self,fs:Seq<Function>,t:usize,neg:usize)
         requires tail_code(fs,t,neg),self.steps(fs,t,neg),self.code.trial_start_taken(15),
@@ -62424,17 +62856,9 @@ impl ClockTailTrace {
     {
         reveal(ClockTailTrace::steps);
         let z = self.code.at;
-        self.op(fs,t,neg,16);
-        self.op(fs,t,neg,17);
-        self.op(fs,t,neg,18);
-        self.op(fs,t,neg,19);
-        self.op(fs,t,neg,20);
-        self.op(fs,t,neg,21);
-        self.op(fs,t,neg,22);
-        self.op(fs,t,neg,23);
-        self.op(fs,t,neg,24);
+        self.middle_first_mask(fs,t,neg);
+        self.middle_first_test(fs,t,neg);
         self.flag(fs,t,neg,25,4096);
-        assert(ext_equal(z[31].active.vm.stack,z[16].active.vm.stack));
         assert(ext_equal(z[31].active.slots,z[16].active.slots.update(0,z[31].active.slots[0])));
     }
 
@@ -70657,6 +71081,96 @@ impl SumPart {
         } else {self.steps(fs,id,9,10)}
     }
 
+    // At the first join either return zero or carry b+1 into the shift test.
+    #[verifier::spinoff_prover]
+    proof fn zero_entry_test(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_entry_steps(fs,id),
+            self.at[0].active.vm.frame.pc == 0,self.at[0].active.slots.len() == 18,
+        ensures ({
+            let x = self.at[0].active;
+            let b = x.slots[1].value;
+            let y = self.at[12].active;
+            &&& self.trial_start_taken(7) == (b & b.wrapping_add(1) != 0)
+            &&& if self.trial_start_taken(7) {
+                &&& y.vm.frame.pc == 12 && x.vm.fuel == y.vm.fuel+14
+                &&& y.slots.len() == 18 && y.slots[0] == x.slots[0] && y.slots[1] == x.slots[1]
+                &&& y.slots[16].value == b.wrapping_add(1)
+            } else {
+                &&& x.vm.fuel == self.at[10].active.vm.fuel+15
+                &&& self.at[10].active.vm.stack.last().value == 0
+            }
+        }),
+    {
+        reveal(SumPart::zero_entry_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        c.zero_op(fs,id,0);
+        c.zero_op(fs,id,1);
+        c.zero_op(fs,id,2);
+        c.zero_op(fs,id,3);
+        let l = c.at[0].active.slots;
+        let b = l[1].value;
+        assert(c.at[4].active.slots[16].value == b.wrapping_add(1));
+        assert(c.at[4].active.slots[1] == l[1]);
+        c.zero_op(fs,id,4);
+        c.zero_op(fs,id,5);
+        c.zero_op(fs,id,6);
+        let test = c.at[7].active;
+        assert(test.vm.frame.pc == 7 && test.vm.fuel+13 == c.at[0].active.vm.fuel);
+        assert(test.vm.stack.last().value == b & b.wrapping_add(1));
+        assert(code[7].kind == Kind::If(9));
+        let next = c.at[if c.trial_start_taken(7) {8int} else {9int}].active;
+        assert(next.vm.fuel+1 == test.vm.fuel && next.slots == test.slots);
+        if c.trial_start_taken(7) {
+            assert(code[8].kind == Kind::Else(12));
+        } else {c.zero_op(fs,id,9);}
+    }
+
+    // The high bit selects saturation or the doubled word. Both branches
+    // reach the same PC and pay the same number of ticks.
+    #[verifier::spinoff_prover]
+    proof fn zero_entry_twice(self,fs:Seq<Function>,id:usize)
+        requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_entry_steps(fs,id),
+            self.trial_start_taken(7),self.at[12].active.vm.frame.pc == 12,
+            self.at[12].active.slots.len() == 18,self.at[12].active.slots[1].value > 0,
+            self.at[12].active.slots[16].value == self.at[12].active.slots[1].value.wrapping_add(1),
+        ensures ({
+            let x = self.at[12].active;
+            let b = x.slots[1].value;
+            let y = self.at[30].active;
+            &&& y.vm.frame.pc == 30 && x.vm.fuel == y.vm.fuel+23
+            &&& zero_setup(y.slots) && y.slots[0] == x.slots[0] && y.slots[1] == x.slots[1]
+            &&& y.slots[4].value == if b >> 63 == 0 {b << 1} else {u64::MAX}
+        }),
+    {
+        reveal(SumPart::zero_entry_steps);
+        let c = self;
+        let code = fs[id as int].code@;
+        c.zero_op(fs,id,12);
+        c.zero_op(fs,id,13);
+        c.zero_op(fs,id,14);
+        c.zero_op(fs,id,15);
+        c.zero_op(fs,id,16);
+        c.zero_op(fs,id,17);
+        c.zero_op(fs,id,18);
+        c.zero_op(fs,id,19);
+        assert(zero_setup(c.at[20].active.slots));
+        c.zero_op(fs,id,20);
+        c.zero_op(fs,id,21);
+        c.zero_op(fs,id,22);
+        assert(c.at[23].active.vm.stack.last().value == c.at[12].active.slots[1].value >> 63);
+        assert(code[23].kind == Kind::If(27));
+        if c.trial_start_taken(23) {
+            c.zero_op(fs,id,24);
+            c.zero_op(fs,id,25);
+            assert(code[26].kind == Kind::Else(30));
+        } else {
+            c.zero_op(fs,id,27);
+            c.zero_op(fs,id,28);
+            assert(code[29].kind == Kind::End(None));
+        }
+    }
+
     #[verifier::spinoff_prover]
     proof fn zero_entry(self,fs:Seq<Function>,id:usize)
         requires last_block(fs,id,CLOCK_ZERO@,0),self.zero_entry_steps(fs,id),
@@ -70679,43 +71193,14 @@ impl SumPart {
     {
         reveal(SumPart::zero_entry_steps);
         let c = self;
-        let code = fs[id as int].code@;
-        c.zero_op(fs,id,0);
-        c.zero_op(fs,id,1);
-        c.zero_op(fs,id,2);
-        c.zero_op(fs,id,3);
-        c.zero_op(fs,id,4);
-        c.zero_op(fs,id,5);
-        c.zero_op(fs,id,6);
-        assert(code[7].kind == Kind::If(9));
+        c.zero_entry_test(fs,id);
         if c.trial_start_taken(7) {
-            assert(code[8].kind == Kind::Else(12));
-            c.zero_op(fs,id,12);
-            c.zero_op(fs,id,13);
-            c.zero_op(fs,id,14);
-            c.zero_op(fs,id,15);
-            c.zero_op(fs,id,16);
-            c.zero_op(fs,id,17);
-            c.zero_op(fs,id,18);
-            c.zero_op(fs,id,19);
-            c.zero_op(fs,id,20);
-            c.zero_op(fs,id,21);
-            c.zero_op(fs,id,22);
-            assert(code[23].kind == Kind::If(27));
-            if c.trial_start_taken(23) {
-                c.zero_op(fs,id,24);
-                c.zero_op(fs,id,25);
-                assert(code[26].kind == Kind::Else(30));
-            } else {
-                c.zero_op(fs,id,27);
-                c.zero_op(fs,id,28);
-                assert(code[29].kind == Kind::End(None));
-            }
+            c.zero_entry_twice(fs,id);
             c.zero_op(fs,id,30);
             c.zero_op(fs,id,31);
             c.zero_op(fs,id,32);
             c.zero_op(fs,id,33);
-        } else {c.zero_op(fs,id,9);}
+        }
     }
 
     #[verifier::opaque]
@@ -74445,7 +74930,7 @@ impl FieldReturn {
     {
         reveal(FieldReturn::called);
         self.line_call.resume(fs, parse, line, fields, row, frame, before, self.setup,
-            self.caller, s, src, p, run);
+            self.caller, s, src, p, run, 5);
         let a = self.entered.active;
         let b = self.caller.active;
         self.setup.replay(fs, parse, line, fields, row, frame, run.stop, b.slots, 5);

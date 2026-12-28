@@ -1,13 +1,60 @@
-//! Logical views and contracts for the generated stream_slot through equal.
-//! The auditor projects the final impl block into the self compiler's text.
+//! Logical buffer views, copying, truncation, decimal output and byte packing.
+//! The auditor projects the final methods into the self compiler’s text.
 #![allow(unused_mut, dead_code)]
 use alloc::vec::Vec;
 use crate::buffer_rules::{is_stream_spec, logical_buffer, logical_heap, slice_end};
+use crate::buffer_rules::{ReplayHeap, WORD_BYTES, MEMORY_BYTES, buffer_bound, cat_alias_read, slice_copy_index};
+use crate::buffer_rules::cut_cells;
+use crate::procedure::{byte_cells, byte_values, replay_bytes};
+#[cfg(verus_keep_ghost)]
+use crate::business_render::{decimal, decimal_law};
+#[cfg(verus_keep_ghost)]
+use crate::business_bounds::decimal_word;
 use vstd::prelude::*;
 use vstd::std_specs::cmp::PartialEqSpec;
 
-struct H { mode:u64, heap:Vec<Vec<u64>>,bytes:[Vec<u8>;2],fault:u8 }
+#[path = "binary.rs"]
+mod binary;
+
+struct H { table:u64,mode:u64, heap:Vec<Vec<u64>>,bytes:[Vec<u8>;2],pending:Vec<u8>,fuel:u64,memory:u64,budget:u64,name:Vec<u8>,files:crate::procedure::ReplayOutputs,stack:Vec<u64>,fault:u8 }
 impl H {
+verus! {
+spec fn unit_cost(&self,h:u64)->int { if is_stream_spec(self.mode,h) {1} else {8} }
+spec fn first_fault(&self,h:u64,v:u64)->u8 {
+    if is_stream_spec(self.mode,h) && v>255 {5}
+    else if self.memory < self.unit_cost(h) {6}
+    else {0}
+}
+spec fn same_aux(&self,end:&H)->bool {
+    self.name==end.name && self.files==end.files &&
+    self.table==end.table && self.pending==end.pending && self.fuel==end.fuel && self.stack==end.stack && self.budget==end.budget
+}
+spec fn frame(&self,end:&H,d:u64)->bool {
+    &&& self.same_aux(end)
+    &&& end.mode == self.mode
+    &&& end.heap@.len() == self.heap@.len()
+    &&& if is_stream_spec(self.mode,d) {
+        end.heap == self.heap && end.bytes@[5-d] == self.bytes@[5-d]
+    } else {
+        end.bytes == self.bytes &&
+        forall|j:int| 0 <= j < self.heap@.len() && j!=d ==> #[trigger] end.heap@[j] == self.heap@[j]
+    }
+}
+spec fn prefix(&self,end:&H,d:u64,s:u64,first:int,pos:int)->bool {
+    &&& self.frame(end,d)
+    &&& end.valid(d)
+    &&& end.valid(s)
+    &&& end.view_cells(d)==self.view_cells(d) + self.view_cells(s).subrange(first,pos)
+    &&& end.memory as int + (if is_stream_spec(self.mode,d) {pos-first} else {8*(pos-first)}) == self.memory
+}
+spec fn complete(&self,end:&H,d:u64,s:u64,first:int,n:int)->bool {
+    let pos = first + end.view_cells(d).len() - self.view_cells(d).len();
+    &&& first <= pos <= first+n
+    &&& self.prefix(end,d,s,first,pos)
+    &&& if pos == first+n { end.fault==0 }
+        else {end.fault!=0 && end.fault==end.first_fault(d,self.view_cells(s)[pos])}
+}
+}
 verus! {
 spec fn valid(&self,h:u64)->bool { 0 < h < self.heap@.len() <= usize::MAX && self.view_cells(h).len() <= usize::MAX }
 spec fn view_cells(&self,h:u64)-> Seq<u64> {
@@ -114,6 +161,1079 @@ fn read(h:&mut H,b:u64,at:u64)->(u64,u64) {
     proof!{h.bridge(b);}
     (h.size(b),h.raw(b,at))
 }
+verus! {
+proof fn matched_count(h:&H, new:&H, d:u64, s:u64, paid:usize)
+    requires h.mode==3, h.valid(d),h.valid(s),
+        h.memory as int+8*paid==MEMORY_BYTES,
+        h.complete(new,d,s,0,h.view_cells(s).len() as int),
+    ensures ({
+        let room=MEMORY_BYTES/WORD_BYTES-paid;
+        let n=h.view_cells(s).len();
+        let k=if n<=room {n as int} else {room};
+        &&& (new.fault==0)==(n<=room)
+        &&& new.fault==0 || new.fault==6
+        &&& new.memory as int+8*(paid+k)==MEMORY_BYTES
+        &&& new.view_cells(d)==h.view_cells(d)+h.view_cells(s).take(k)
+    }),
+{
+    crate::buffer_rules::byte_units();
+    let pos=new.view_cells(d).len()-h.view_cells(d).len();
+    let room=MEMORY_BYTES/WORD_BYTES-paid;
+    let n=h.view_cells(s).len();
+    if pos<n {
+        assert(new.memory < 8);
+        assert(pos==room);
+    }
+    assert(ext_equal(h.view_cells(s).subrange(0,pos),h.view_cells(s).take(pos)));
+}
+
+}
+verus! {
+spec fn aligned(h:&H,m:&ReplayHeap)->bool {
+    &&& m.valid()
+    &&& h.mode==3
+    &&& h.heap@.len()==m.words().len()
+    &&& forall|j:int| 0<=j<m.words().len() ==> #[trigger] h.heap@[j]@==m.words()[j]@
+    &&& h.memory as int+8*m.used()==MEMORY_BYTES
+}
+
+fn actual_pair(h:&mut H, m:&mut ReplayHeap, d:usize, s:usize)->(ok:bool)
+    requires aligned(old(h),old(m)),old(h).fault==0,old(m).handle(d),old(m).handle(s),
+    ensures aligned(final(h),final(m)),ok==(final(h).fault==0),!ok==>(final(h).fault==6),
+        final(m).handle(d),final(m).handle(s),
+        old(m).cat_effect(final(m),d,s,ok),
+{
+    proof {
+        crate::buffer_rules::byte_units();
+        buffer_bound(m.words(),d as int,m.words().len());
+        buffer_bound(m.words(),s as int,m.words().len());
+        assert(h.heap@[d as int]@==m.words()[d as int]@);
+        assert(h.heap@[s as int]@==m.words()[s as int]@);
+        assert(h.valid(d as u64));
+        assert(h.valid(s as u64));
+    }
+    let n=h.size(s as u64);
+    h.copy(d as u64,s as u64,0,n);
+    proof { matched_count(old(h),h,d as u64,s as u64,old(m).used()); }
+    let ok=m.cat(d,s);
+    assert(h.heap@[d as int]@==m.words()[d as int]@);
+    assert forall|i:int| 0<=i<m.words().len() implies #[trigger] h.heap@[i]@==m.words()[i]@ by {
+        if i!=d {
+            assert(m.words()[i]==old(m).words()[i]);
+            assert(h.heap@[i]==old(h).heap@[i]);
+        }
+    }
+    ok
+}
+
+fn repeat_same(h:&mut H, m:&mut ReplayHeap,d:usize)->(ok:bool)
+    requires aligned(old(h),old(m)),old(h).fault==0,old(m).handle(d),
+    ensures aligned(final(h),final(m)),ok==(final(h).fault==0),!ok==>(final(h).fault==6),
+        final(m).handle(d),
+        ok ==> final(m).words()[d as int]@.len()==4*old(m).words()[d as int]@.len(),
+{
+    if !actual_pair(h,m,d,d) {return false;}
+    actual_pair(h,m,d,d)
+}
+}
+verus! {
+spec fn price(m:u64,h:u64,k:int)->int {
+    if m==3 {0} else if is_stream_spec(m,h) {k} else {8*k}
+}
+impl H {
+    spec fn cut_result(&self,new:&H,d:u64,k:u64)->bool {
+        let orig=self.view_cells(d);
+        &&& self.frame(new,d)
+        &&& new.valid(d)
+        &&& if k>orig.len() {
+            new.fault==10 && new.heap==self.heap && new.bytes==self.bytes
+        } else {
+            new.fault==0 && new.view_cells(d)==orig.take(k as int)
+        }
+    }
+    spec fn cut_paid(&self,new:&H,d:u64,k:u64)->bool {
+        self.cut_result(new,d,k) &&
+        new.memory as int == self.memory as int + if new.fault==0 {price(self.mode,d,self.view_cells(d).len()-k)}else{0}
+    }
+}
+}
+verus! {
+fn cut_pair(h:&mut H,m:&mut ReplayHeap,d:usize,k:usize)->(ok:bool)
+    requires aligned(old(h),old(m)),old(h).fault==0,old(m).handle(d),
+    ensures aligned(final(h),final(m)),ok==(final(h).fault==0),!ok==>(final(h).fault==10),
+        final(m).handle(d), final(m).high()==old(m).high(), final(m).used()==old(m).used(),
+        ok==(k<=old(m).words()[d as int]@.len()),
+        ok==>old(m).edited(final(m),d,old(m).words()[d as int]@.take(k as int)),
+        ok==>final(m).active()+old(m).words()[d as int]@.len()==old(m).active()+k,
+        !ok==>*final(m)==*old(m),
+{
+    proof {
+        crate::buffer_rules::byte_units();
+        buffer_bound(m.words(),d as int,m.words().len());
+        assert(h.heap@[d as int]@==m.words()[d as int]@);
+        assert(h.valid(d as u64));
+    }
+    h.shorten(d as u64,k as u64);
+    let ok=m.cut(d,k);
+    proof {
+        assert(h.heap@[d as int]@==m.words()[d as int]@);
+        assert forall|i:int| 0<=i<m.words().len() implies #[trigger] h.heap@[i]@==m.words()[i]@ by {
+            if i!=d {
+                assert(m.words()[i]==old(m).words()[i]);
+                assert(h.heap@[i]==old(h).heap@[i]);
+            }
+        }
+    }
+    ok
+}
+fn all_modes(h:&mut H,d:u64,k:usize)->(r:Option<(usize,usize)>)
+    requires old(h).fault==0,old(h).valid(d),
+        old(h).view_cells(d).len()<=MEMORY_BYTES/WORD_BYTES
+            || is_stream_spec(old(h).mode,d) && old(h).view_cells(d).len()<=MEMORY_BYTES,
+        old(h).memory as int+price(old(h).mode,d,old(h).view_cells(d).len() as int)<=MEMORY_BYTES,
+    ensures
+        old(h).cut_paid(final(h),d,k as u64),
+        r.is_some()==(final(h).fault==0),
+        r.is_some()==>(r.unwrap().0+final(h).view_cells(d).len()==old(h).view_cells(d).len()
+            && final(h).memory as int==old(h).memory as int+r.unwrap().1),
+{
+    proof { crate::buffer_rules::byte_units(); }
+    let n=h.size(d);
+    let result=cut_cells(h.mode,d,n as usize,k);
+    h.shorten(d,k as u64);
+    result
+}
+
+fn clip_then_add(h:&mut H,m:&mut ReplayHeap,d:usize,s:usize,k:usize)->(ok:bool)
+    requires aligned(old(h),old(m)),old(h).fault==0,old(m).handle(d),old(m).handle(s),
+    ensures aligned(final(h),final(m)),ok==(final(h).fault==0),
+        !ok ==> final(h).fault==10 || final(h).fault==6,
+        final(h).fault==10 <==> k>old(m).words()[d as int]@.len(),
+{
+    if !cut_pair(h,m,d,k) {return false;}
+    actual_pair(h,m,d,s)
+}
+}
+verus! {
+spec fn power10(x:u64)->bool decreases x {
+    x==1 || (x>=10 && x%10==0 && power10(x/10))
+}
+proof fn bound(n:u64,p:u64)
+    requires p>0,n/p<10,
+    ensures n<10*p,
+{
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(n as int,p as int);
+    vstd::arithmetic::div_mod::lemma_mod_bound(n as int,p as int);
+    vstd::arithmetic::mul::lemma_mul_inequality((n/p) as int,9,p as int);
+}
+proof fn witness_11()
+    ensures 11u64/11u64<10,scaled(11,11),decimal(11)==tail(11,11),!power10(11),
+{
+    reveal_with_fuel(tail,4);
+    reveal_with_fuel(decimal,4);
+    assert(ext_equal(decimal(11),tail(11,11)));
+    assert(ext_equal(decimal(11),decimal(1).drop_last()+tail(11,11)));
+}
+spec fn lower_place(scale:u64)->u64 { scale/10 }
+spec fn tail(n:u64,p:u64)->Seq<u8> decreases p {
+    if p==0 { Seq::empty() }
+    else { seq![(48+(n/p)%10) as u8] + tail(n,lower_place(p)) }
+}
+spec fn scaled(n:u64,p:u64)->bool {
+    p>0 && decimal(n)==decimal(n/p).drop_last()+tail(n,p)
+}
+proof fn base_scale(n:u64)
+    ensures scaled(n,1),
+{
+    reveal_with_fuel(tail,2);
+    decimal_law(n);
+    assert(decimal(n).last()==(48+n%10) as u8);
+    assert(ext_equal(decimal(n),decimal(n).drop_last()+tail(n,1)));
+}
+proof fn next_scale(n:u64,p:u64)
+    requires scaled(n,p), n/p>=10,
+    ensures 0<p<10*p<=n,scaled(n,(10*p) as u64),
+{
+    let q=n/p;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(n as int,p as int);
+    vstd::arithmetic::div_mod::lemma_mod_bound(n as int,p as int);
+    vstd::arithmetic::mul::lemma_mul_inequality(10,q as int,p as int);
+    assert(10*p<=n);
+    let next=(10*p) as u64;
+    vstd::arithmetic::div_mod::lemma_div_denominator(n as int,p as int,10);
+    assert(n/next==q/10);
+    let a=decimal(q/10);
+    decimal_law(q/10);
+    assert(a.len()>0);
+    assert(decimal(q)==a.push((48+q%10) as u8));
+    assert(ext_equal(decimal(q).drop_last(),a));
+    assert(next/10==p);
+    assert(a.last()==(48+(q/10)%10) as u8);
+    assert(tail(n,next)==seq![a.last()]+tail(n,p));
+    assert(ext_equal(a.drop_last()+tail(n,next),a+tail(n,p)));
+}
+proof fn stop_scale(n:u64,p:u64)
+    requires scaled(n,p), n/p<10,
+    ensures decimal(n)==tail(n,p),
+{
+    assert(decimal(n/p).len()==1);
+    assert(ext_equal(decimal(n/p).drop_last(),Seq::<u8>::empty()));
+}
+}
+verus! {
+spec fn ascii(n:u64,k:int)->Seq<u64> {
+   Seq::new(k as nat,|i:int| decimal(n)[i] as u64)
+}
+impl H {
+    spec fn written(&self,end:&H,d:u64,n:u64,k:int)->bool {
+        &&& 0<=k<=decimal(n).len()
+        &&& self.frame(end,d)
+        &&& end.valid(d)
+        &&& end.view_cells(d)==self.view_cells(d)+ascii(n,k)
+        &&& end.memory as int+(if is_stream_spec(self.mode,d) {k} else {8*k})==self.memory
+    }
+    spec fn output(&self,end:&H,d:u64,n:u64)->bool {
+        let k=end.view_cells(d).len()-self.view_cells(d).len();
+        &&& self.written(end,d,n,k)
+        &&& if k==decimal(n).len() { end.fault==0 }
+            else { end.fault==6 && end.memory<self.unit_cost(d) }
+    }
+}
+}
+verus! {
+fn jointly_write(h:&mut H,m:&mut ReplayHeap,d:usize,n:u64)->(ok:bool)
+    requires aligned(old(h),old(m)),old(h).fault==0,old(m).handle(d),
+    ensures aligned(final(h),final(m)),final(m).handle(d),old(m).decimal_effect(final(m),d,n,ok),
+            ok==(final(h).fault==0),!ok==>(final(h).fault==6),
+{
+    proof {
+        decimal_law(n);
+        crate::buffer_rules::byte_units();
+        buffer_bound(m.words(),d as int,m.words().len());
+        assert(h.heap@[d as int]@==m.words()[d as int]@);
+        assert(h.valid(d as u64));
+    }
+    h.decimal(d as u64,n);
+    let ok=m.decimal(d,n);
+    proof {
+        let free=MEMORY_BYTES/WORD_BYTES-old(m).used();
+        let k=h.view_cells(d as u64).len()-old(h).view_cells(d as u64).len();
+        let prefix=if decimal(n).len()<=free {decimal(n).len() as int} else {free};
+        if k<decimal(n).len() {
+            assert(h.memory<8);
+            assert(k==free);
+        }
+        assert(k==prefix);
+        assert(h.heap@[d as int]@==m.words()[d as int]@);
+        assert forall|i:int| 0<=i<m.words().len() implies #[trigger] h.heap@[i]@==m.words()[i]@ by {
+            if i!=d {
+                assert(m.words()[i]==old(m).words()[i]);
+                assert(h.heap@[i]==old(h).heap@[i]);
+            }
+        }
+    }
+    ok
+}
+}
+impl H {
+verus!{
+spec fn stable(&self,before:&H)->bool {
+    self.name==before.name && self.files==before.files &&
+    self.table==before.table && self.mode==before.mode && self.heap==before.heap && self.bytes==before.bytes &&
+    self.stack==before.stack && self.fuel==before.fuel && self.memory==before.memory && self.budget==before.budget
+}
+}
+}
+verus!{
+pub open spec fn byte_prefix(c:Seq<u64>,p:Seq<u8>)->bool {
+    &&& p.len()<=c.len()
+    &&& forall |j:int| 0<=j<p.len() ==> #[trigger] p[j] as u64==c[j]
+}
+pub open spec fn packed(c:Seq<u64>,p:Seq<u8>,f:u8)->bool {
+    &&& byte_prefix(c,p)
+    &&& if p.len()==c.len() { f==0 }
+        else { f==5 && c[p.len() as int]>255 }
+}
+pub proof fn correspondence(c:Seq<u64>,p:Seq<u8>,f:u8)
+    requires packed(c,p,f),
+    ensures (f==0) <==> byte_cells(c),
+        f==0 ==> p==byte_values(c),
+        f!=0 ==> f==5 && p.len()<c.len() && c[p.len() as int]>255,
+        p==byte_values(c.take(p.len() as int)),
+        forall|j:int| 0<=j<p.len() ==> #[trigger] c[j]<=255,
+{
+    assert forall |j:int| 0<=j<p.len() implies #[trigger] c[j]<=255 by {
+        assert(p[j] as u64==c[j]);
+    }
+    assert(ext_equal(p,byte_values(c.take(p.len() as int))));
+    if p.len()==c.len() {
+        assert(ext_equal(c.take(p.len() as int),c));
+    } else {
+        assert(c[p.len() as int]>255);
+        assert(!byte_cells(c));
+    }
+}
+}
+verus!{
+pub proof fn deterministic(c:Seq<u64>,p:Seq<u8>,q:Seq<u8>,f:u8,g:u8)
+    requires packed(c,p,f), packed(c,q,g),
+    ensures p==q, f==g,
+{
+    correspondence(c,p,f);
+    correspondence(c,q,g);
+    if p.len()<q.len() {
+        assert(c[p.len() as int]<=255);
+        assert(false);
+    }
+    if q.len()<p.len() {
+        assert(c[q.len() as int]<=255);
+        assert(false);
+    }
+}
+pub proof fn witnesses()
+    ensures
+        packed(Seq::empty(),Seq::empty(),0),
+        !packed(Seq::empty(),seq![9u8],0),
+        packed(seq![0u64,255u64],seq![0u8,255u8],0),
+        packed(seq![256u64,4u64],Seq::empty(),5),
+        packed(seq![7u64,255u64,256u64,12u64,300u64],seq![7u8,255u8],5),
+        packed(seq![7u64,255u64,256u64],seq![7u8,255u8],5),
+        !packed(seq![7u64,255u64,256u64],seq![7u8,255u8,0u8],0),
+        !packed(seq![7u64,255u64,256u64],seq![7u8],5),
+{
+    assert(byte_prefix(seq![0u64,255u64],seq![0u8,255u8]));
+    assert(byte_prefix(seq![7u64,255u64,256u64],seq![7u8,255u8]));
+    assert(byte_prefix(seq![7u64,255u64,256u64,12u64,300u64],seq![7u8,255u8]));
+    assert(seq![7u8,255u8,0u8][2]==0);
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(h).valid(id), old(h).fault==0,
+    ensures final(h).stable(old(h)),
+        packed(old(h).view_cells(id),final(h).pending@,final(h).fault),
+        (final(h).fault==0) <==> byte_cells(old(h).view_cells(id)),
+        final(h).fault==0 ==> final(h).pending@ == byte_values(old(h).view_cells(id)),
+        if is_stream_spec(old(h).mode,id) {
+            final(h).fault==0 && final(h).pending@==old(h).bytes@[id-4]@ && out.is_none()
+        } else {
+            (out.is_some() <==> final(h).fault==0)
+             && (out.is_some() ==> out.unwrap()@==final(h).pending@)
+        },
+))]
+fn pack_check(h:&mut H,id:u64)->Option<Vec<u8>> {
+    h.pack(id);
+    #[cfg(verus_keep_ghost)]
+    proof!{ correspondence(h.view_cells(id),h.pending@,h.fault); }
+    if h.stream(id)!=0 {
+        #[cfg(verus_keep_ghost)]
+        proof!{
+            let b=h.bytes@[id-4]@;
+            assert forall |j:int| 0<=j<h.view_cells(id).len() implies
+                #[trigger] h.view_cells(id)[j]<=255 by {assert(h.view_cells(id)[j]==b[j] as u64);}
+            assert(byte_cells(h.view_cells(id)));
+            assert(ext_equal(h.pending@,b));
+        }
+        None
+    } else {
+        replay_bytes(&h.heap[id as usize])
+    }
+}
+// The argument slot is supplied by the caller. The host returns the UTF-8 bytes
+// from the cleared input (bounded by take), or an I/O or decoding error.
+// A fresh cleanup flag records a request, independent of the filesystem result.
+mod input {
+use super::*;
+
+impl H {
+verus! {
+spec fn input_frame(&self, end: &H) -> bool {
+    self.same_aux(end) && end.mode == self.mode && end.bytes == self.bytes
+}
+spec fn read_result(&self, end: &H, dst: u64, failed: bool, data: Seq<u8>) -> bool {
+    let cost = 8 * data.len();
+    &&& self.input_frame(end)
+    &&& end.fault == if failed { 15u8 } else if data.len() > 524288 { 16u8 }
+        else if self.memory < cost { 6u8 } else { 0u8 }
+    &&& if end.fault != 0 {
+        end.memory == self.memory && end.heap == self.heap
+    } else {
+        &&& end.memory as int + cost == self.memory
+        &&& end.heap@.len() == self.heap@.len()
+        &&& forall |i: int| 0 <= i < self.heap@.len() && i != dst ==>
+            #[trigger] end.heap@[i] == self.heap@[i]
+        &&& end.heap@[dst as int]@ == self.heap@[dst as int]@
+            + Seq::new(data.len(), |i: int| data[i] as u64)
+    }
+}
+}
+// Begin input methods
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,!*old(cleanup), ensures out==0,old(self).input_frame(final(self)),final(self).memory==old(self).memory,final(self).heap==old(self).heap,final(self).fault==(if failed {15u8}else{0u8}),*final(cleanup)==(failed && r0!=0),))]
+fn io_check(&mut self,mut r0:u64,failed:bool,cleanup:&mut bool,)->u64{
+let s0=if failed {1u64}else{0u64};
+if s0!=0{
+let s0=r0;
+if s0!=0{
+*cleanup=true;
+}
+{self.fault=15;return 0;}
+}
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,!*old(cleanup),0<r1<old(self).heap@.len()<=usize::MAX,bytes@.len()<=524289, ensures out==0,!*final(cleanup),old(self).read_result(final(self),r1,failed,bytes@),))]
+fn read_into(&mut self,mut r0:u64,mut r1:u64,failed:bool,bytes:&[u8],cleanup:&mut bool,)->u64{
+let mut input:&[u8]=&[];
+let s0=r0;
+let s1=524289u64;
+let a=s0;let b=s1;input=bytes;
+proof! { assert(a==r0 && b==524289); }
+let s0=0u64;
+let s0=self.io_check(s0,failed,cleanup,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=524288u64;
+let s1=input.len() as u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=16;return 0;}
+}
+let s0=input.len() as u64;
+let s1=8u64;
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+let s0=self.charge(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r1;
+let a=s0;crate::buffer_rules::append_bytes(&mut self.heap[a as usize],input);
+let s0=0u64;
+s0}
+// End input methods
+}
+
+// Publish consumes path and I/O observations from the host. The stage trace
+// covers the probes actually needed, including a final probe at zero fuel.
+// Write results follow the host's ordered snapshot of the file map. The
+// selected path and key are host scratch, recorded here by index. A cleanup
+// request does not imply that the host removed the directory.
+mod publish {
+use super::*;
+
+struct Stage { same: bool, exists: bool, failed: bool }
+struct Host {
+    argc: u64, no_leaf: bool, occupied: bool, stages: Vec<Stage>,
+    writes: Vec<bool>, rename_failed: bool,
+}
+struct Requests {
+    dest: u64, stage: u64, writes: Vec<u64>, commit: bool, cleanup: bool,
+}
+
+verus! {
+spec fn collision(s: Stage) -> bool {
+    s.same || s.exists
+}
+spec fn before_writes(req: &Requests) -> bool {
+    req.writes@.len() == 0 && !req.commit && !req.cleanup
+}
+spec fn supplied(h: &H, host: &Host, req: &Requests) -> bool {
+    &&& h.fault == 0 && host.stages@.len() <= usize::MAX
+    &&& before_writes(req) && req.stage == u64::MAX
+    &&& host.argc > 0 && host.writes@.len() <= usize::MAX
+    &&& !host.no_leaf && !host.occupied ==> (
+        host.stages@.len() > h.fuel ||
+        (host.stages@.len() > 0 && !collision(host.stages@.last())))
+    &&& h.mode == 3 ==> host.writes@.len() ==
+        (if h.files.rust.is_some() {1int} else {0int}) +
+        (if h.files.nodes.is_some() {1int} else {0int})
+}
+spec fn retained(h: &H, e: &H) -> bool {
+    h.env(e) && h.heap == e.heap && h.stack@ == e.stack@
+}
+spec fn skipped(host: &Host, n: int) -> bool {
+    &&& 0 <= n < host.stages@.len()
+    &&& forall |k:int| 0 <= k < n ==> collision(#[trigger] host.stages@[k])
+}
+spec fn inspected(h: &H, e: &H, host: &Host, req: &Requests) -> bool {
+    &&& retained(h, e)
+    &&& req.dest as int + 1 == host.argc
+    &&& skipped(host, req.stage as int)
+    &&& req.stage as int + e.fuel == h.fuel
+}
+spec fn created(h: &H, e: &H, host: &Host, req: &Requests) -> bool {
+    &&& !host.no_leaf && !host.occupied
+    &&& inspected(h, e, host, req)
+    &&& !collision(host.stages@[req.stage as int])
+    &&& !host.stages@[req.stage as int].failed
+}
+spec fn ordered(host: &Host, req: &Requests) -> bool {
+    &&& req.writes@.len() <= host.writes@.len()
+    &&& forall |i:int| 0 <= i < req.writes@.len() ==> #[trigger] req.writes@[i] == i
+}
+spec fn done(host: &Host, n: int) -> bool {
+    forall |i:int| 0 <= i < n ==> !(#[trigger] host.writes@[i])
+}
+spec fn publication(h: &H, e: &H, host: &Host, req: &Requests) -> bool {
+    let n = req.writes@.len();
+    &&& retained(h, e)
+    &&& req.dest as int + 1 == host.argc
+    &&& if host.no_leaf || host.occupied {
+        req.stage == u64::MAX && e.fuel == h.fuel && e.fault == 17 && before_writes(req)
+    } else {
+        let s = host.stages@[req.stage as int];
+        &&& inspected(h, e, host, req)
+        &&& if collision(s) {
+            e.fuel == 0 && e.fault == 1 && before_writes(req)
+        } else if s.failed {
+            e.fault == 15 && before_writes(req)
+        } else {
+            &&& ordered(host, req)
+            &&& if req.commit {
+                &&& n == host.writes@.len() && done(host, n as int)
+                &&& req.cleanup == host.rename_failed
+                &&& e.fault == if host.rename_failed {15u8} else {0u8}
+            } else {
+                &&& 0 < n && done(host, n-1) && host.writes@[n-1]
+                &&& e.fault == 15 && req.cleanup
+            }
+        }
+    }
+}
+}
+impl H {
+// Begin publish methods
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires supplied(old(self),host,old(req)), ensures out==0,publication(old(self),final(self),host,final(req)),))]
+fn publish(&mut self,host:&Host,req:&mut Requests,)->u64{
+let mut r0=0u64;
+let mut r1=0u64;
+let s0=host.argc;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let a=s0;req.dest=a;
+let s0=if host.no_leaf {1u64}else{0u64};
+let s1=if host.occupied {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a|b;
+proof! { assert((s0!=0)==(a!=0 || b!=0)) by(bit_vector) requires s0==a|b; }
+if s0!=0{
+{self.fault=17;return 0;}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant_except_break supplied(old(self),host,old(req)),!host.no_leaf,!host.occupied,retained(old(self),self),self.fault==0,r1 as int+self.fuel==old(self).fuel,skipped(host,r1 as int),req.dest as int+1==host.argc,before_writes(req), ensures inspected(old(self),self,host,req),!collision(host.stages@[req.stage as int]),before_writes(req),self.fault==0, decreases self.fuel,))]
+loop{
+let s0=r1;
+let a=s0;req.stage=a;
+let s0=if host.stages[req.stage as usize].same {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let created=&host.stages[req.stage as usize];
+let s0=if created.exists {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+}
+let s0=self.tick();
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r1;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r1=s0;
+}
+let s0=0u64;
+let s0=self.io_check(s0,host.stages[req.stage as usize].failed,&mut req.cleanup,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let keys=&host.writes;
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant *keys==host.writes,created(old(self),self,host,req),self.fault==0,!req.commit,!req.cleanup,r0==req.writes@.len(),ordered(host,req),done(host,r0 as int),host.writes@.len()<=usize::MAX, ensures req.writes@.len()==host.writes@.len(), decreases host.writes@.len()-r0,))]
+loop{
+let s0=r0;
+let s1=host.writes.len() as u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+let s0=r0;
+let a=s0;req.writes.push(a);
+let failed=keys[a as usize];
+let s0=1u64;
+let s0=self.io_check(s0,failed,&mut req.cleanup,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r0;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r0=s0;
+}
+req.commit=true;let s0=if host.rename_failed {1u64}else{0u64};
+if s0!=0{
+let rename_error=true;
+let s0=1u64;
+let s0=self.io_check(s0,rename_error,&mut req.cleanup,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+}
+let s0=0u64;
+s0}
+// End publish methods
+}
+
+verus! {
+// A failed claim (other than AlreadyExists) still ends the name search.
+// Only equality with the destination or AlreadyExists spends a step.
+#[verifier::spinoff_prover]
+proof fn probe_bound(h: &H, e: &H, host: &Host, req: &Requests)
+    requires publication(h, e, host, req), !host.no_leaf, !host.occupied,
+    ensures
+        req.stage <= h.fuel,
+        ({
+            let stopped = collision(host.stages@[req.stage as int]);
+            let collisions = req.stage as nat + if stopped {1nat} else {0nat};
+            let probe = crate::business_bounds::publication_probe(h.fuel as nat, collisions);
+            &&& probe == (req.stage as nat + 1, e.fuel as nat, !stopped)
+            &&& stopped == (e.fault == 1)
+            &&& stopped ==> !req.cleanup && !req.commit && e.fuel == 0
+        }),
+{
+    let stopped = collision(host.stages@[req.stage as int]);
+    let collisions = req.stage as nat + if stopped {1nat} else {0nat};
+    crate::business_bounds::publication_probe_bound(h.fuel as nat, collisions);
+}
+
+// Even when the rename would fail, a write error precludes any rename call.
+#[verifier::spinoff_prover]
+proof fn first_write_error(h: &H, e: &H, host: &Host, req: &Requests, i: int)
+    requires publication(h, e, host, req), created(h, e, host, req),
+        0 <= i < host.writes@.len(), done(host, i), host.writes@[i],
+    ensures
+        e.fault == 15, req.cleanup, !req.commit,
+        req.writes@.len() == i + 1, req.writes@[i] == i,
+{
+    let n = req.writes@.len();
+    if n > i + 1 || req.commit {
+        assert(!host.writes@[i]);
+    } else if n <= i {
+        assert(!host.writes@[n-1]);
+    }
+}
+
+// Mode 3 has two keys in the complete snapshot. A collision can consume the
+// last tick, yet a fresh candidate is still tried before the next tick.
+#[verifier::spinoff_prover]
+fn last_tick(h: &mut H, host: &Host, req: &mut Requests)
+    requires
+        supplied(old(h), host, old(req)), old(h).fuel == 1, old(h).mode == 3,
+        old(h).files.nodes.is_some(), old(h).files.rust.is_some(),
+        !host.no_leaf, !host.occupied, host.stages@.len() == 2, collision(host.stages@[0]),
+        !host.writes@[0], !host.writes@[1],
+    ensures
+        final(req).stage == 1, final(h).fuel == 0,
+        if collision(host.stages@[1]) {
+            final(h).fault == 1 && before_writes(final(req))
+        } else if host.stages@[1].failed {
+            final(h).fault == 15 && before_writes(final(req))
+        } else {
+            &&& final(req).commit && final(req).cleanup == host.rename_failed
+            &&& final(req).writes@ == seq![0u64, 1u64]
+            &&& final(h).fault == if host.rename_failed {15u8} else {0u8}
+        },
+{
+    h.publish(host, req);
+    proof {
+        probe_bound(old(h), h, host, req);
+        if !collision(host.stages@[1]) && !host.stages@[1].failed {
+            if !req.commit {
+                assert(host.writes@[req.writes@.len()-1]);
+            }
+            assert(req.writes@[0] == 0 && req.writes@[1] == 1);
+            assert(ext_equal(req.writes@,seq![0u64, 1u64]));
+        }
+    }
+}
+}
+
+// Use the return state supplied by the caller of the user entry. In
+// particular no host observation can turn an empty output into a request.
+// The model's stack pop has happened before the first publication probe.
+verus! {
+spec fn can_publish(end: &crate::procedure::ReplayStart) -> bool {
+    end.stack@.len() == 1 && end.stack@[0].value == 0 &&
+        (end.files.rust.is_some() || end.files.nodes.is_some())
+}
+
+#[verifier::spinoff_prover]
+fn finish_self(h: &mut H, end: &crate::procedure::ReplayStart, host: &Host, req: &mut Requests)
+    -> (entered: bool)
+    requires
+        old(h).mode == 3, old(h).fault == 0, old(h).fuel == end.fuel,
+        old(h).files.view() == end.files.view(),
+        old(h).stack@ == crate::control::values(end.stack@),
+        host.argc == 4, before_writes(old(req)), old(req).stage == u64::MAX,
+        can_publish(end) ==> supplied(old(h), host, old(req)),
+    ensures
+        entered == can_publish(end),
+        old(h).env(final(h)), final(h).heap == old(h).heap,
+        final(h).files.view() == end.files.view(),
+        if entered {
+            &&& final(h).stack@.len() == 0 && final(req).dest == 3
+            &&& host.writes@.len() == (if end.files.rust.is_some() {1int} else {0int})
+                + (if end.files.nodes.is_some() {1int} else {0int})
+            &&& publication(&H { stack: final(h).stack, ..*old(h) }, final(h), host, final(req))
+            &&& if host.no_leaf || host.occupied {
+                final(h).fuel == end.fuel
+            } else {
+                final(req).stage as int + final(h).fuel == end.fuel
+            }
+        } else {
+            &&& final(h).fault == 25 && final(h).fuel == end.fuel
+            &&& *final(req) == *old(req)
+            &&& final(h).stack@ == if end.stack@.len() == 1 &&
+                    (end.files.rust.is_some() || end.files.nodes.is_some()) {
+                old(h).stack@.drop_last()
+            } else {
+                old(h).stack@
+            }
+        },
+        end.files.nodes.is_none() && end.files.rust.is_none() ==>
+            !entered && before_writes(final(req)) && final(h).stack@ == old(h).stack@,
+{
+    if h.launch_self_return() {
+        h.publish(host, req);
+        true
+    } else {
+        false
+    }
+}
+}
+}
+
+verus! {
+// Startup reads argument 2 into the fresh heap slot 1. This instance concerns
+// that one call and assumes the host outcome, including the byte bound.
+#[verifier::spinoff_prover]
+fn read_source(h: &mut H, failed: bool, bytes: &[u8]) -> (cleanup: bool)
+    requires
+        old(h).fault == 0, old(h).memory == 256000000,
+        old(h).heap@.len() == 2, old(h).heap@[1]@.len() == 0,
+        bytes@.len() <= 524289,
+    ensures
+        !cleanup, old(h).read_result(final(h), 1, failed, bytes@),
+        final(h).heap@.len() == 2, final(h).heap@[0] == old(h).heap@[0],
+        final(h).fault == (if failed { 15u8 } else if bytes@.len() > 524288 { 16u8 } else { 0u8 }),
+        if failed || bytes@.len() > 524288 {
+            final(h).memory == 256000000 && final(h).heap == old(h).heap
+        } else {
+            final(h).memory as int + 8 * bytes@.len() == 256000000 &&
+            final(h).heap@[1]@ == Seq::new(bytes@.len(), |i: int| bytes@[i] as u64)
+        },
+{
+    let mut requested = false;
+    h.read_into(2, 1, failed, bytes, &mut requested);
+    proof {
+        if !failed && bytes@.len() <= 524288 {
+            assert(ext_equal(h.heap@[1]@, Seq::new(bytes@.len(), |i: int| bytes@[i] as u64)));
+        }
+    }
+    requested
+}
+
+#[verifier::spinoff_prover]
+proof fn read_boundaries(h: &H, e: &H, d: u64, failed: bool, data: Seq<u8>)
+    requires 0 < d < h.heap@.len(), h.read_result(e, d, failed, data),
+    ensures
+        failed ==> e.fault == 15 && e.heap == h.heap && e.memory == h.memory,
+        !failed && data.len() == 524289 ==> e.fault == 16 && e.heap == h.heap && e.memory == h.memory,
+        !failed && data.len() == 524288 && h.memory == 4194304 ==>
+            e.fault == 0 && e.memory == 0 && e.heap@[d as int]@.len() == h.heap@[d as int]@.len() + 524288,
+        !failed && data.len() == 524288 && h.memory == 4194303 ==>
+            e.fault == 6 && e.heap == h.heap && e.memory == h.memory,
+        !failed && data.len() == 0 ==>
+            e.fault == 0 && e.memory == h.memory && e.heap@[d as int]@ == h.heap@[d as int]@,
+        e.fault == 0 ==> forall |i: int| 0 <= i < data.len() ==>
+            #[trigger] e.heap@[d as int]@[h.heap@[d as int]@.len()+i] == data[i] as u64,
+{
+    if !failed && data.len() == 0 {
+        assert(ext_equal(e.heap@[d as int]@, h.heap@[d as int]@));
+    }
+}
+}
+
+// External observations used by launch. Argument tags are 3 for --self,
+// 1 for --selectors, 2 for --ordered and 0 for all other strings. Inputs
+// describe the outcomes of the bounded reads at the selected positions.
+impl H {
+verus! {
+    pub(super) open spec fn launch_clear(&self) -> bool {
+        &&& self.stack@.len() == 0 && self.name@.len() == 0 && self.pending@.len() == 0
+        &&& self.files.rust.is_none() && self.files.nodes.is_none()
+        &&& self.bytes@[0]@.len() == 0 && self.bytes@[1]@.len() == 0
+        &&& self.heap@.len() >= 1 && self.heap@[0]@.len() == 0
+    }
+
+    pub(super) open spec fn launch_initial(&self) -> bool {
+        &&& self.launch_clear() && self.heap@.len() == 1
+        &&& self.fault == 0 && self.mode == 0 && self.table == 0
+    }
+
+    pub(super) open spec fn boot_loaded(&self, source: Seq<u8>) -> bool {
+        &&& self.launch_clear()
+        &&& self.fault == 0 && self.mode == 3 && self.table == 0
+        &&& self.fuel == 499999997 && self.budget == 50331648
+        &&& source.len() <= 524288 && self.memory as int + 8 * source.len() == 256000000
+        &&& self.heap@.len() == 4
+        &&& self.heap@[1]@ == Seq::new(source.len(), |i: int| source[i] as u64)
+        &&& self.heap@[2]@.len() == 0 && self.heap@[3]@.len() == 0
+    }
+}
+}
+
+mod launch {
+use super::*;
+
+struct Arguments<'a> {
+    count: u64,
+    tag: u8,
+    src_error: bool,
+    source: &'a [u8],
+    aux_error: bool,
+    extra: &'a [u8],
+}
+
+verus! {
+proof fn neither(a: u64, b: u64)
+    ensures ((a | b) == 0) == (a == 0 && b == 0),
+{
+    assert(((a | b) == 0) == (a == 0 && b == 0)) by(bit_vector);
+}
+
+impl Arguments<'_> {
+    spec fn bounded(&self) -> bool {
+        self.tag <= 3 && self.source@.len() <= 524289 && self.extra@.len() <= 524289
+    }
+
+    spec fn valid(&self) -> bool {
+        self.count == 4 || (self.count == 5 && (self.tag == 1 || self.tag == 2))
+    }
+
+    spec fn mode(&self) -> u64 {
+        if self.count == 4 && self.tag == 3 { 3 }
+        else if self.count == 5 && (self.tag == 1 || self.tag == 2) { self.tag as u64 }
+        else { 0 }
+    }
+
+    spec fn second(&self) -> bool {
+        self.mode() == 0 || self.mode() == 2
+    }
+
+    spec fn status(&self) -> u8 {
+        if !self.valid() { 24 }
+        else if self.src_error { 15 }
+        else if self.source@.len() > 524288 { 16 }
+        else if self.second() && self.aux_error { 15 }
+        else if self.second() && self.extra@.len() > 524288 { 16 }
+        else { 0 }
+    }
+
+    spec fn started(&self, h: &H) -> bool {
+        let source = self.source@;
+        let extra = self.extra@;
+        &&& h.fault == self.status()
+        &&& h.launch_clear() && h.fuel == 499999997 && h.budget == 50331648
+        &&& h.mode == self.mode() && h.table == if h.mode == 1 { 3u64 } else { 0u64 }
+        &&& if !self.valid() {
+            h.heap@.len() == 1 && h.memory == 256000000
+        } else if self.src_error || source.len() > 524288 {
+            h.heap@.len() == 2 && h.heap@[1]@.len() == 0 && h.memory == 256000000
+        } else {
+            &&& h.heap@[1]@ == Seq::new(source.len(), |i: int| source[i] as u64)
+            &&& if h.fault != 0 {
+                h.heap@.len() == 3 && h.heap@[2]@.len() == 0 &&
+                h.memory as int + 8 * source.len() == 256000000
+            } else {
+                &&& h.heap@[3]@.len() == 0
+                &&& if h.mode == 3 {
+                    h.boot_loaded(source)
+                } else {
+                    h.heap@.len() == 6 && h.heap@[4]@.len() == 0 && h.heap@[5]@.len() == 0
+                }
+                &&& if self.second() {
+                    h.heap@[2]@ == Seq::new(extra.len(), |i: int| extra[i] as u64) &&
+                    h.memory as int + 8 * (source.len() + extra.len()) == 256000000
+                } else {
+                    h.heap@[2]@.len() == 0 && h.memory as int + 8 * source.len() == 256000000
+                }
+            }
+        }
+    }
+}
+}
+
+impl H {
+verus! {
+    spec fn returned(&self, h: &H, count: u64, publish: bool) -> bool {
+        let pop = self.stack@.len() == 1 && count != 0;
+        &&& self.env(h) && self.heap == h.heap && self.fuel == h.fuel
+        &&& h.stack@ == if pop { self.stack@.drop_last() } else { self.stack@ }
+        &&& publish == (pop && self.stack@[0] == 0)
+        &&& h.fault == if publish { 0u8 } else { 25u8 }
+    }
+}
+// Begin launch methods
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).launch_initial(),args.bounded(), ensures out==0,args.started(final(self)),))]
+fn launch_before(&mut self,args:&Arguments,)->u64{
+let mut r0=0u64;
+let mut r1=0u64;
+let s0=500000000u64;
+let s1=3u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let a=s0;self.fuel=a;
+let s0=256000000u64;
+let a=s0;self.memory=a;
+let s0=50331648u64;
+let a=s0;self.budget=a;
+let mut cleanup=false;
+let s0=args.count as u64;
+let s1=4u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=if args.tag==3 {1u64}else{0u64};
+if s0!=0{
+let s0=3u64;
+let a=s0;self.mode=a;
+let s0=2u64;
+r0=s0;
+}else{
+let s0=1u64;
+r0=s0;
+let s0=2u64;
+r1=s0;
+}
+}
+let s0=args.count;
+let s1=5u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=if args.tag==1 {1u64}else{0u64};
+if s0!=0{
+let s0=1u64;
+let a=s0;self.mode=a;
+let s0=2u64;
+r0=s0;
+let s0=3u64;
+let a=s0;self.table=a;
+}
+let s0=if args.tag==2 {1u64}else{0u64};
+if s0!=0{
+let s0=2u64;
+let a=s0;self.mode=a;
+let s0=2u64;
+r0=s0;
+let s0=3u64;
+r1=s0;
+}
+}
+let s0=r0;
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+{self.fault=24;return 0;}
+}
+let s0=r0;
+let s1=self.fresh();
+proof! { assert(s0==(if args.mode()==0 {1u64}else{2u64}) && s0<args.count && s1==1); }
+let s0=self.read_into(s0,s1,args.src_error,&args.source,&mut cleanup,);
+if self.fault!=0 {return 0;}
+proof! { assert(ext_equal(self.heap@[1]@,Seq::new(args.source@.len(),|i:int|args.source@[i] as u64))); }
+let a=s0;let _=a;
+let s0=self.fresh();
+let a=s0;let _=a;
+let s0=r1;
+if s0!=0{
+let s0=r1;
+let s1=2u64;
+proof! { assert(s0==(if args.mode()==0 {2u64}else{3u64}) && s0<args.count && s1==2); }
+let s0=self.read_into(s0,s1,args.aux_error,&args.extra,&mut cleanup,);
+if self.fault!=0 {return 0;}
+proof! { assert(ext_equal(self.heap@[2]@,Seq::new(args.extra@.len(),|i:int|args.extra@[i] as u64))); }
+let a=s0;let _=a;
+}
+let s0=self.fresh();
+let a=s0;let _=a;
+let s0=self.mode;
+let s1=3u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=self.fresh();
+let a=s0;let _=a;
+let s0=self.fresh();
+let a=s0;let _=a;
+}
+return 0u64;}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,!*old(publish), ensures out==0,old(self).returned(final(self),count,*final(publish)),))]
+fn launch_after(&mut self,count:u64,publish:&mut bool,)->u64{
+let s0=self.stack.len() as u64;
+let s1=1u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=count;
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+proof! { neither(s0,s1); }
+let a=s0;let b=s1;let s0=a|b;
+if s0!=0{
+{self.fault=25;return 0;}
+}
+let s0=self.stack.pop().unwrap();
+if s0!=0{
+{self.fault=25;return 0;}
+}
+let s0={*publish=true;0u64};
+s0}
+// End launch methods
+}
+
+// The host supplies the decoded second argument after a successful read.
+// No state is supplied by the caller for the two unused input slots.
+verus! {
+impl H {
+    pub(in super::super) fn launch_self(&mut self, source: &[u8])
+        requires old(self).launch_initial(), source@.len() <= 524288,
+        ensures final(self).boot_loaded(source@),
+    {
+        let args = Arguments {
+            count: 4, tag: 3, src_error: false, source, aux_error: false, extra: &[],
+        };
+        self.launch_before(&args);
+    }
+
+    // The bootstrap's map can only hold the two modeled output keys.
+    // True here means the publish call is reached, not that any I/O succeeded.
+    pub(in super::super) fn launch_self_return(&mut self) -> (publish: bool)
+        requires old(self).fault == 0, old(self).mode == 3,
+        ensures
+            publish == (old(self).stack@.len() == 1 && old(self).stack@[0] == 0 &&
+                        (old(self).files.rust.is_some() || old(self).files.nodes.is_some())),
+            final(self).fault == if publish { 0u8 } else { 25u8 },
+            final(self).stack@ == if old(self).stack@.len() == 1 &&
+                    (old(self).files.rust.is_some() || old(self).files.nodes.is_some()) {
+                old(self).stack@.drop_last()
+            } else {
+                old(self).stack@
+            },
+            old(self).env(final(self)), final(self).heap == old(self).heap,
+            final(self).fuel == old(self).fuel,
+    {
+        let r = if self.files.rust.is_some() { 1u64 } else { 0u64 };
+        let n = if self.files.nodes.is_some() { 1u64 } else { 0u64 };
+        let mut requested = false;
+        self.launch_after(r + n, &mut requested);
+        requested
+    }
+}
+}
+}
+}
 impl H {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>  ensures *final(self) == *old(self),out == (if is_stream_spec(r0,r1) {1u64}else{0u64}),))]
 fn stream_slot(&mut self,mut r0:u64,mut r1:u64,)->u64{
@@ -168,7 +1288,7 @@ let s0=r0;
 let s1=r1;
 let a=s0;let b=s1;let s0=self.heap[a as usize][b as usize];
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0),r1<old(self).view_cells(r0).len(), ensures out==0,final(self).mode==old(self).mode,final(self).fault==(if is_stream_spec(old(self).mode,r0) && r2>255 {5u8}else{0u8}),final(self).fault!=0 ==> *final(self)==(H{mode:old(self).mode,heap:old(self).heap,bytes:old(self).bytes,fault:5}),final(self).fault==0 ==> if is_stream_spec(old(self).mode,r0) {final(self).heap==old(self).heap && final(self).bytes@[r0-4]@==old(self).bytes@[r0-4]@.update(r1 as int,r2 as u8) && final(self).bytes@[9-r0-4]==old(self).bytes@[9-r0-4]}else{final(self).bytes==old(self).bytes && final(self).heap@.len()==old(self).heap@.len() && final(self).heap@[r0 as int]@==old(self).heap@[r0 as int]@.update(r1 as int,r2) && forall|j:int| 0<=j<old(self).heap@.len() && j!=r0 ==> final(self).heap@[j]==old(self).heap@[j]},))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0),r1<old(self).view_cells(r0).len(), ensures out==0,old(self).same_aux(final(self)),final(self).memory==old(self).memory,final(self).mode==old(self).mode,final(self).fault==(if is_stream_spec(old(self).mode,r0) && r2>255 {5u8}else{0u8}),final(self).fault!=0 ==> *final(self)==(H{name:old(self).name,files:old(self).files,table:old(self).table,pending:old(self).pending,fuel:old(self).fuel,budget:old(self).budget,stack:old(self).stack,memory:old(self).memory,mode:old(self).mode,heap:old(self).heap,bytes:old(self).bytes,fault:5}),final(self).fault==0 ==> if is_stream_spec(old(self).mode,r0) {final(self).heap==old(self).heap && final(self).bytes@[r0-4]@==old(self).bytes@[r0-4]@.update(r1 as int,r2 as u8) && final(self).bytes@[9-r0-4]==old(self).bytes@[9-r0-4]}else{final(self).bytes==old(self).bytes && final(self).heap@.len()==old(self).heap@.len() && final(self).heap@[r0 as int]@==old(self).heap@[r0 as int]@.update(r1 as int,r2) && forall|j:int| 0<=j<old(self).heap@.len() && j!=r0 ==> final(self).heap@[j]==old(self).heap@[j]},))]
 fn replace(&mut self,mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
 let s0=r0;
 let s0=self.stream(s0,);
@@ -285,5 +1405,270 @@ return s0;
 let s0=r0;
 let s1=r1;
 let s0=self.equal_cells(s0,s1,);
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, ensures out==0, old(self).same_aux(final(self)),final(self).mode==old(self).mode,final(self).heap==old(self).heap,final(self).bytes==old(self).bytes, if old(self).memory<r0 {final(self).fault==6 && final(self).memory==old(self).memory} else {final(self).fault==0 && final(self).memory as int+r0==old(self).memory}, ))]
+fn charge(&mut self,mut r0:u64,)->u64{
+let s0=self.memory;
+let s1=r0;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=6;return 0;}
+}
+let s0=self.memory;
+let s1=r0;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let a=s0;self.memory=a;
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0, old(self).valid(r0),old(self).view_cells(r0).len()<usize::MAX, ensures out==0,old(self).frame(final(self),r0),final(self).fault==old(self).first_fault(r0,r1), if final(self).fault==0 { final(self).memory as int+old(self).unit_cost(r0)==old(self).memory && final(self).view_cells(r0)==old(self).view_cells(r0).push(r1) } else {final(self).memory==old(self).memory && final(self).heap==old(self).heap && final(self).bytes==old(self).bytes}, ))]
+fn append(&mut self,mut r0:u64,mut r1:u64,)->u64{
+let s0=r0;
+let s0=self.stream(s0,);
+if s0!=0{
+let s0=255u64;
+let s1=r1;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=5;return 0;}
+}
+let s0=1u64;
+let s0=self.charge(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r0;
+let s1=4u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let s1=r1;
+let a=s0;let b=s1;self.bytes[a as usize].push(b as u8);
+}else{
+let s0=8u64;
+let s0=self.charge(s0,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r0;
+let s1=r1;
+let a=s0;let b=s1;self.heap[a as usize].push(b);
+}
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0),old(self).valid(r1), r2 as int+r3<=old(self).view_cells(r1).len(), old(self).view_cells(r0).len()+r3<=usize::MAX, ensures out==0,old(self).complete(final(self),r0,r1,r2 as int,r3 as int), ))]
+fn copy(&mut self,mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,)->u64{
+let mut r4=0u64;
+let s0=r2;
+let s1=r3;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r4=s0;
+#[cfg_attr(verus_keep_ghost, verus_spec( invariant_except_break old(self).valid(r0),old(self).valid(r1),self.fault==0, r3<=r4<=old(self).view_cells(r1).len(), r4-r3<=r2<=r4, old(self).view_cells(r0).len()+r3<=usize::MAX, old(self).prefix(self,r0,r1,r4-r3,r2 as int), ensures old(self).complete(self,r0,r1,r4-r3,r3 as int), decreases r4-r2, ))]
+loop{
+let s0=r2;
+let s1=r4;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+let s0=r0;
+let s1=r1;
+let s2=r2;
+let s1=self.raw(s1,s2,);
+proof! { let a=old(self); let start=r4-r3; let k=r2 as int; let src=a.view_cells(r1); assert(self.view_cells(r1)[k]==src[k]) by { if r0==r1 { cat_alias_read(src,src.subrange(start,k),k); } else { if is_stream_spec(a.mode,r1) && is_stream_spec(a.mode,r0) { assert(r1-4 == 5-r0); } assert(self.view_cells(r1)==src); } } slice_copy_index(src,start,r3 as int,k-start); assert(s1==src[k]); assert(ext_equal((a.view_cells(r0)+src.subrange(start,k)).push(s1), a.view_cells(r0)+src.subrange(start,k+1))); }
+let s0=self.append(s0,s1,);
+proof! { let a=old(self); let start=r4-r3; let k=r2 as int; assert(a.frame(self,r0)); if self.fault!=0 { assert(a.prefix(self,r0,r1,start,k)); assert(self.fault==self.first_fault(r0,a.view_cells(r1)[k])); assert(a.complete(self,r0,r1,start,r3 as int)); } else { assert(self.view_cells(r0)==a.view_cells(r0)+a.view_cells(r1).subrange(start,k+1)); assert(self.valid(r0)); if r0!=r1 { assert(self.view_cells(r1)==a.view_cells(r1)); } assert(self.valid(r1)); assert(a.prefix(self,r0,r1,start,k+1)); } }
+if self.fault!=0 {break;}
+let a=s0;let _=a;
+let s0=r2;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r2=s0;
+}
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0), ensures old(self).cut_result(final(self),r0,r1),out==0,final(self).memory==old(self).memory, ))]
+fn cut_data(&mut self,mut r0:u64,mut r1:u64,)->u64{
+let s0=r0;
+let s0=self.size(s0,);
+let s1=r1;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=10;return 0;}
+}
+let s0=r0;
+let s0=self.stream(s0,);
+if s0!=0{
+let s0=r0;
+let s1=4u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let s1=r1;
+let a=s0;let b=s1;self.bytes[a as usize].truncate(b as usize);
+}else{
+let s0=r0;
+let s1=r1;
+let a=s0;let b=s1;self.heap[a as usize].truncate(b as usize);
+}
+proof! { assert(old(self).frame(self,r0)); assert(ext_equal(self.view_cells(r0),old(self).view_cells(r0).take(r1 as int))); assert(self.valid(r0)); }
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires price(r0,r1,r2 as int)<=u64::MAX, ensures *final(self)==*old(self),out as int==price(r0,r1,r2 as int), ))]
+fn refund_cut(&mut self,mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
+let s0=r0;
+let s1=3u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+let s0=0u64;
+return s0;
+}
+let s0=r0;
+let s1=r1;
+let s0=self.stream_slot(s0,s1,);
+if s0!=0{
+let s0=r2;
+return s0;
+}
+let s0=r2;
+let s1=8u64;
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).fault==0,old(self).valid(r0), r1<=old(self).view_cells(r0).len() ==> old(self).memory as int+price(old(self).mode,r0,old(self).view_cells(r0).len()-r1)<=u64::MAX, ensures old(self).cut_paid(final(self),r0,r1),out==0, ))]
+fn shorten(&mut self,mut r0:u64,mut r1:u64,)->u64{
+let mut r2=0u64;
+let s0=r0;
+let s0=self.size(s0,);
+let s1=r1;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+r2=s0;
+let s0=r0;
+let s1=r1;
+let s0=self.cut_data(s0,s1,);
+if self.fault!=0 {return 0;}
+let a=s0;let _=a;
+let s0=r0;
+let s0=self.stream(s0,);
+if s0!=0{
+let s0=r0;
+let s1=4u64;
+let a=s0;let b=s1;let s0=a.wrapping_sub(b);
+let a=s0;#[cfg(verus_keep_ghost)] {let _b=&self.bytes[a as usize];} #[cfg(not(verus_keep_ghost))] self.bytes[a as usize].shrink_to_fit();
+}else{
+let s0=self.mode;
+let s1=3u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+let s1=r2;
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let s2=0u64;
+let a=s1;let b=s2;let s1=if a==b {1u64}else{0u64};
+let a=s0;let b=s1;let s0=a&b;
+if s0!=0{
+let s0=r0;
+let a=s0;#[cfg(verus_keep_ghost)] {let _b=&self.heap[a as usize];} #[cfg(not(verus_keep_ghost))] self.heap[a as usize].shrink_to_fit();
+}
+}
+let s0=self.memory;
+let s1=self.mode;
+let s2=r0;
+let s3=r2;
+let s1=self.refund_cut(s1,s2,s3,);
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+let a=s0;self.memory=a;
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures *final(self)==*old(self),out>0,scaled(r0,out),power10(out),r0<10*out,(r0==0 ==> out==1),(r0>0 ==> out<=r0),decimal(r0)==tail(r0,out),))]
+fn decimal_scale(&mut self,mut r0:u64,)->u64{
+let mut r1=0u64;
+let s0=1u64;
+r1=s0;
+proof! {base_scale(r0);}
+#[cfg_attr(verus_keep_ghost, verus_spec(invariant *self==*old(self),scaled(r0,r1),power10(r1),r1==1 || r1<=r0,ensures r0<10*r1, decimal(r0)==tail(r0,r1),decreases u64::MAX-r1,))]
+loop{
+let s0=r0;
+let s1=r1;
+let a=s0;let b=s1;let s0=a/b;
+let s1=10u64;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+proof! {stop_scale(r0,r1); bound(r0,r1);}
+break;
+}
+let s0=r1;
+let s1=10u64;
+proof! {next_scale(r0,r1); assert(power10((10*r1) as u64));}
+let a=s0;let b=s1;let s0=a.wrapping_mul(b);
+r1=s0;
+}
+let s0=r1;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).valid(r0),old(self).fault==0, old(self).view_cells(r0).len()+20<=usize::MAX, decimal(r1)==tail(r1,r2), ensures out==0, old(self).output(final(self),r0,r1), ))]
+fn decimal_digits(&mut self,mut r0:u64,mut r1:u64,mut r2:u64,)->u64{
+proof! { decimal_word(r1); assert(ext_equal(self.view_cells(r0),self.view_cells(r0)+ascii(r1,0))); }
+#[cfg_attr(verus_keep_ghost, verus_spec( invariant_except_break old(self).valid(r0),self.fault==0, old(self).view_cells(r0).len()+20<=usize::MAX, decimal(r1).len()<=20, old(self).written(self,r0,r1,decimal(r1).len()-tail(r1,r2).len()), decimal(r1)==decimal(r1).take(decimal(r1).len()-tail(r1,r2).len())+tail(r1,r2), ensures old(self).output(self,r0,r1), decreases r2, ))]
+loop{
+let s0=r2;
+let s1=0u64;
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+let s0=r0;
+let s1=r1;
+let s2=r2;
+let a=s1;let b=s2;let s1=a/b;
+let s2=10u64;
+let a=s1;let b=s2;let s1=a%b;
+let s2=48u64;
+let a=s1;let b=s2;let s1=a.wrapping_add(b);
+proof! { let a=old(self); let t=tail(r1,r2); let suffix=tail(r1,lower_place(r2)); let k=decimal(r1).len()-t.len(); assert(t==seq![s1 as u8]+suffix); assert(k<decimal(r1).len()); assert(t[0]==s1); assert(decimal(r1)[k]==s1); assert(ext_equal(decimal(r1).take(k+1)+suffix,decimal(r1))); assert(ext_equal((a.view_cells(r0)+ascii(r1,k)).push(s1), a.view_cells(r0)+ascii(r1,k+1))); }
+let s0=self.append(s0,s1,);
+proof! { let a=old(self); let k=decimal(r1).len()-tail(r1,r2).len(); assert(a.frame(self,r0)); if self.fault==0 { assert(a.written(self,r0,r1,k+1)); } else { assert(a.output(self,r0,r1)); } }
+if self.fault!=0 {break;}
+let a=s0;let _=a;
+let s0=r2;
+let s1=10u64;
+let a=s0;let b=s1;let s0=a/b;
+r2=s0;
+}
+let s0=0u64;
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).valid(r0),old(self).fault==0,old(self).view_cells(r0).len()+20<=usize::MAX, ensures out==0, old(self).output(final(self),r0,r1), ))]
+fn decimal(&mut self,mut r0:u64,mut r1:u64,)->u64{
+let s0=r0;
+let s1=r1;
+let s2=r1;
+let s2=self.decimal_scale(s2,);
+let s0=self.decimal_digits(s0,s1,s2,);
+s0}
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).valid(r0), old(self).fault==0, ensures out==0, final(self).stable(old(self)), packed(old(self).view_cells(r0),final(self).pending@,final(self).fault), ))]
+fn pack(&mut self,mut r0:u64,)->u64{
+let mut r1=0u64;
+let mut r2=0u64;
+self.pending.clear();
+#[cfg_attr(verus_keep_ghost, verus_spec( invariant self.stable(old(self)),self.fault==0,self.valid(r0), self.view_cells(r0)==old(self).view_cells(r0), self.pending@.len()==r1<=self.view_cells(r0).len(), byte_prefix(self.view_cells(r0),self.pending@), ensures r1 == self.view_cells(r0).len(), decreases self.view_cells(r0).len()-r1, ))]
+loop{
+let s0=r1;
+let s1=r0;
+let s1=self.size(s1,);
+let a=s0;let b=s1;let s0=if a==b {1u64}else{0u64};
+if s0!=0{
+break;
+}
+let s0=r0;
+let s1=r1;
+let s0=self.raw(s0,s1,);
+r2=s0;
+let s0=255u64;
+let s1=r2;
+let a=s0;let b=s1;let s0=if a<b {1u64}else{0u64};
+if s0!=0{
+{self.fault=5;return 0;}
+}
+let s0=r2;
+let a=s0;self.pending.push(a as u8);
+let s0=r1;
+let s1=1u64;
+let a=s0;let b=s1;let s0=a.wrapping_add(b);
+r1=s0;
+proof! { assert forall|j:int| 0<=j<self.pending@.len() implies self.pending@[j] as u64==self.view_cells(r0)[j] by { if j==r1-1 { assert(self.pending@[j] as u64==r2); } } }
+}
+let s0=0u64;
 s0}
 }

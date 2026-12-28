@@ -1206,6 +1206,22 @@ s0}
 #[cfg(verus_keep_ghost)]
 use crate::business_graph::{checked_domain, replay_accepts, result_unique, row_domain};
 
+// Proof-only access to the very functions projected into the generated prefix.
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(crate) fn dispatch_eval(k:u64,x:u64,y:u64,z:u64)->(v:u64)
+    ensures if row_domain(k,x,y,z) {replay_accepts(k,x,y,z,v)} else {v==0},
+{
+    m_eval(k,x,y,z)
+}
+
+pub(crate) fn dispatch_valid(k:u64,x:u64,y:u64,z:u64)->(v:u64)
+    ensures v==if row_domain(k,x,y,z) {1u64}else{0u64},
+{
+    m_valid(k,x,y,z)
+}
+}
+
 /// Check all three inputs before forgetting the origins of unused zero slots.
 /// The returned pair contains the actual result (even for a validity query)
 /// and the number of slots whose references must be retained.
