@@ -9466,6 +9466,64 @@ mod call_regressions {
         }
     }
 
+    #[test]
+    fn parse_cost_partitions_the_recorded_child_calls() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let line_end = front_id(&fs, "fn line_end ");
+        let fields = front_id(&fs, "fn fields_of ");
+        assert_eq!(fs[parse].code[19].kind, Kind::Call(line_end));
+        assert_eq!(fs[parse].code[25].kind, Kind::Call(fields));
+
+        // A blank line spends 7 in the field loop; a leading comment spends 26.
+        // The four-token row spends 528 + 353 + 353 + 282 and a final 7.
+        for (src, expected_line, expected_body) in [
+            (b"plus 0 0 0".as_slice(), &[314][..], &[1523][..]),
+            (b"\nplus 0 0 0\n", &[26, 326][..], &[7, 1523][..]),
+            (b"#\nplus 0 0 0", &[56, 314][..], &[26, 1523][..]),
+            (b"plus 0 0 0\n#", &[326, 44][..], &[1523, 26][..]),
+        ] {
+            let (vm, _, error) = ordinary_render(traced_interpreter(&fs, TICK_LIMIT), COMPILER, src);
+            assert!(error.ends_with("unexpected self output name"), "{error}");
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            let entry = steps.iter().position(|s| s.id == parse && s.frame.pc == 0).unwrap();
+            let exit = steps.iter().position(|s| s.id == parse && s.frame.pc == 50).unwrap();
+            let owner = steps[entry].frame_start;
+            assert_eq!(steps[exit].frame_start, owner);
+            let mut gap_start = steps[entry].ticks;
+            let (mut line_ticks, mut field_ticks, mut other_ticks, mut n) = (0, 0, 0, 0);
+            for (i, line) in steps.iter().enumerate().take(exit).skip(entry)
+                .filter(|(_, s)| s.frame_start == owner && s.id == parse && s.frame.pc == 19)
+            {
+                let line_return = line.after.unwrap().end;
+                let field_call = line_return + 5;
+                let field = &steps[field_call];
+                let field_return = field.after.unwrap().end;
+                assert!(entry < i && i < line_return && field_call < field_return && field_return <= exit);
+                for (at, pc) in [(line_return, 20), (field_call, 25), (field_return, 26)] {
+                    assert_eq!((steps[at].id, steps[at].frame_start, steps[at].frame.pc), (parse, owner, pc));
+                }
+                let child = &steps[field_call + 1..field_return];
+                assert_eq!((child[0].id, child[0].frame.pc), (fields, 0));
+                let first = child.iter().find(|s| s.id == fields && s.frame.pc == 3).unwrap();
+                let load = child.iter().find(|s| s.id == fields && s.frame.pc == 83).unwrap();
+                assert_eq!(load.ticks - first.ticks, expected_body[n], "{src:?}");
+                let line_paid = steps[line_return].ticks - line.ticks;
+                let field_paid = steps[field_return].ticks - field.ticks;
+                assert_eq!(line_paid, expected_line[n], "{src:?}");
+                assert_eq!(field_paid, 9 + expected_body[n], "{src:?}");
+                line_ticks += line_paid;
+                field_ticks += field_paid;
+                other_ticks += line.ticks - gap_start + field.ticks - steps[line_return].ticks;
+                gap_start = steps[field_return].ticks;
+                n += 1;
+            }
+            assert_eq!(n, expected_line.len(), "{src:?}");
+            other_ticks += steps[exit].ticks - gap_start;
+            assert_eq!(steps[exit].ticks - steps[entry].ticks, line_ticks + field_ticks + other_ticks);
+        }
+    }
+
     fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
         let fs = source::parse(code.as_bytes()).unwrap();
         let (vm, _, err) = ordinary_render(interpreter(&fs, TICK_LIMIT), code, src);

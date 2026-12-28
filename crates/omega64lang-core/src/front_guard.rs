@@ -5156,6 +5156,38 @@ impl RowTrace {
         a.call(fs, b) || a.resume(fs, b) || a.moved(fs, bytes, b, self.ready[i])
     }
 
+    spec fn fuel_at(self, i: int) -> int {
+        self.points[i].active.vm.fuel as int
+    }
+
+    proof fn edge_fuel(self, fs: Seq<Function>, bytes: Seq<u8>, i: int)
+        requires self.edge(fs,bytes,i),
+        ensures self.fuel_at(i+1) <= self.fuel_at(i),
+    {
+        let a = self.points[i];
+        let b = self.points[i+1];
+        if !a.call(fs,b) {
+            if a.resume(fs,b) {
+                let p = a.callers.last();
+                let ready = ReplayState { frame: p.vm.frame, ..a.active.vm };
+                assert(step_result::<()>(fs,p.id as int,ready,b.active.vm,Ok(ReplayProgress::Moved)));
+            } else {
+                assert(a.moved(fs,bytes,b,self.ready[i]));
+            }
+        }
+    }
+
+    proof fn fuel_between(self, fs: Seq<Function>, bytes: Seq<u8>, t: u64, start: int, end: int)
+        requires self.parse_steps(fs,bytes,t), 0 <= start <= end < self.points.len(),
+        ensures self.fuel_at(end) <= self.fuel_at(start),
+        decreases end-start,
+    {
+        if start < end {
+            self.edge_fuel(fs,bytes,start);
+            self.fuel_between(fs,bytes,t,start+1,end);
+        }
+    }
+
     pub open spec fn replay(self, fs: Seq<Function>, w: Writers,
         first: ReplayHeap, bytes: Seq<u8>) -> bool {
         let start = self.points[0];
@@ -31569,6 +31601,25 @@ impl ParseLines {
         }
     }
 
+    /// Fuel between the recorded fields_of call and its caller's return.
+    pub closed spec fn field_call_ticks(self, from: int) -> int
+        decreases self.visits.len() - from,
+    {
+        if 0 <= from < self.visits.len() {
+            let ret = self.visits[from].ret;
+            ret.caller.active.vm.fuel - ret.resumed.active.vm.fuel + self.field_call_ticks(from+1)
+        } else { 0 }
+    }
+
+    pub closed spec fn field_call_priced(self, i: int) -> bool {
+        let v = self.visits[i];
+        let ret = v.ret;
+        let cursor = ret.line_call.caller.active.slots[3].value as int;
+        &&& ret.caller.active.vm.frame.pc == 25 && ret.resumed.active.vm.frame.pc == 26
+        &&& ret.caller.active.slots[3].value == cursor
+        &&& ret.resumed.active.vm.fuel + 9 + v.run.field_ticks(cursor) == ret.caller.active.vm.fuel
+    }
+
     // Observe the two local instructions. Their indices, reads, and
     // the shape of the caller stack follow from the decoded code.
     pub closed spec fn render_steps(self,fs:Seq<Function>) -> bool {
@@ -31970,6 +32021,88 @@ impl RowTrace {
         assert(slots[0] == caller.active.vm.stack[entry.active.vm.frame.base as int]);
         assert(slots[1] == caller.active.vm.stack[entry.active.vm.frame.base+1]);
         assert(slots[3] == arg(0) && slots[4] == arg(0));
+    }
+}
+
+impl RowTrace {
+    /// PC20 and PC25 are checked against the same parent frame as the
+    /// observed calls. The trace may retain more heap history than the
+    /// individual call records, so compare the frame and its callers.
+    pub closed spec fn parse_call_cuts(self, scan: ParseLines, line_returns: Seq<int>) -> bool {
+        &&& 0 < self.points.len() && line_returns.len() == scan.visits.len()
+        &&& forall |i:int| 0 <= i < line_returns.len() ==> {
+            let v = #[trigger] scan.visits[i];
+            let mid = line_returns[i];
+            let field = mid+5;
+            let line = v.inc+6;
+            let ret = v.ret;
+            let previous = if i == 0 { 0 } else { scan.visits[i-1].store };
+            let call = ret.line_call;
+            &&& 0 <= previous <= line && line+1 < mid
+            &&& field+1 < v.store < self.points.len()
+            &&& self.points[line] == call.caller
+            &&& self.points[line+1].active == call.entered.active
+            &&& self.points[line+1].callers == call.entered.callers
+            &&& self.points[mid-1].active == call.exit.active
+            &&& self.points[mid-1].callers == call.exit.callers
+            &&& self.points[mid].active == call.resumed.active
+            &&& self.points[mid].callers == call.resumed.callers
+            &&& self.points[field].active == ret.caller.active
+            &&& self.points[field].callers == ret.caller.callers
+            &&& self.points[field+1].active == ret.entered.active
+            &&& self.points[field+1].callers == ret.entered.callers
+            &&& self.points[v.store-1].active == ret.exit.active
+            &&& self.points[v.store-1].callers == ret.exit.callers
+            &&& self.points[v.store].active == ret.resumed.active
+            &&& self.points[v.store].callers == ret.resumed.callers
+        }
+    }
+
+    /// Sum the gaps outside both child intervals through the final Get.
+    pub closed spec fn parse_gap_ticks(self, scan: ParseLines, line_returns: Seq<int>, i: int) -> int
+        decreases scan.visits.len()-i,
+    {
+        let start = if i == 0 { 0 } else { scan.visits[i-1].store };
+        if 0 <= i < scan.visits.len() {
+            let v = scan.visits[i];
+            let mid = line_returns[i];
+            self.fuel_at(start) - self.fuel_at(v.inc+6)
+                + self.fuel_at(mid) - self.fuel_at(mid+5)
+                + self.parse_gap_ticks(scan,line_returns,i+1)
+        } else {
+            self.fuel_at(start) - self.points.last().active.vm.fuel
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_cost_partition_suffix(self, fs: Seq<Function>, bytes: Seq<u8>, t: u64,
+        scan: ParseLines, line_returns: Seq<int>, i: int)
+        requires self.parse_steps(fs,bytes,t), self.parse_call_cuts(scan,line_returns),
+            0 <= i <= scan.visits.len(),
+        ensures ({
+            let start = if i == 0 { 0 } else { scan.visits[i-1].store };
+            &&& self.parse_gap_ticks(scan,line_returns,i) >= 0
+            &&& self.fuel_at(start) == self.points.last().active.vm.fuel
+                + scan.scan_totals(i).1 + scan.field_call_ticks(i)
+                + self.parse_gap_ticks(scan,line_returns,i)
+        }),
+        decreases scan.visits.len()-i,
+    {
+        reveal(RowTrace::parse_call_cuts);
+        reveal(RowTrace::parse_gap_ticks);
+        reveal(ParseLines::scan_totals);
+        reveal(ParseLines::field_call_ticks);
+        let start = if i == 0 { 0 } else { scan.visits[i-1].store };
+        if i < scan.visits.len() {
+            let v = scan.visits[i];
+            let mid = line_returns[i];
+            self.fuel_between(fs,bytes,t,start,v.inc+6);
+            self.fuel_between(fs,bytes,t,mid,mid+5);
+            self.parse_cost_partition_suffix(fs,bytes,t,scan,line_returns,i+1);
+        } else {
+            if i > 0 { assert(scan.visits[i-1].store < self.points.len()); }
+            self.fuel_between(fs,bytes,t,start,self.points.len()-1);
+        }
     }
 }
 
@@ -32500,6 +32633,9 @@ impl RowTrace {
             &&& call.caller.active.vm.fuel + 2 == call.start.fuel
             &&& call.resumed.active.vm.fuel + line_progress::line_price(s,p)
                 == call.caller.active.vm.fuel
+            &&& v.ret.caller.active.vm.frame.pc == 25 && v.ret.resumed.active.vm.frame.pc == 26
+            &&& v.ret.caller.active.slots[3].value == p && call.caller.active.slots[3].value == p
+            &&& v.ret.resumed.active.vm.fuel + 9 + v.run.field_ticks(p) == v.ret.caller.active.vm.fuel
         }), ({
             let a = self.points[v.store+4];
             let end = content_limit(s,p);
@@ -32647,6 +32783,7 @@ impl RowTrace {
                 &&& token_bytes(&self.points[0].heaps.last(),src,s)
             }),
         ensures forall |h:int| k <= h < rows.len() ==> #[trigger] self.row_fields(t,rows[h],s,h),
+            forall |i:int| n <= i < scan.visits.len() ==> #[trigger] scan.field_call_priced(i),
             ({
                 let total = scan.scan_totals(n);
                 let lines = crate::business_bounds::physical_lines_left(s,p);
@@ -32718,6 +32855,7 @@ impl RowTrace {
         self.parse_line_advance(fs,bytes,t,v.advance);
         assert(self.parse_line_head(t,n+1,next,s.len(),v.advance+5));
         self.parse_line_suffix(fs,bytes,t,row,rows,c,s,scan,n+1,r,next,v.advance+5,recorded);
+        assert(scan.field_call_priced(n));
         assert(scan.scan_totals(n).0 == v.run.line_visits + scan.scan_totals(n+1).0);
         assert forall |h:int| k <= h < rows.len() implies
             #[trigger] self.row_fields(t,rows[h],s,h) by {
@@ -32753,6 +32891,7 @@ impl RowTrace {
             self.parse_line_observation(fs,bytes,t,row,s,rows,scan,recorded), recorded || self.parse_line_numbers(fs),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
         ensures scan.complete_scan(s),
+            forall |i:int| 0 <= i < scan.visits.len() ==> #[trigger] scan.field_call_priced(i),
             self.parse_steps(fs,bytes,t), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
             forall |k:int| 0 <= k < rows.len() ==> #[trigger] self.row_fields(t,rows[k],s,k),
             forall |k:int| 0 <= k < rows.len() ==>
@@ -32789,6 +32928,7 @@ impl RowTrace {
             self.parse_line_input(fs,bytes,t,row,s,rows,scan),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
         ensures scan.complete_scan(s),
+            forall |i:int| 0 <= i < scan.visits.len() ==> #[trigger] scan.field_call_priced(i),
             self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,row,rows,c), ({
             let z = self.points.last();
             &&& z.active.id == scan.entry.active.id
@@ -42965,7 +43105,10 @@ impl RenderParse {
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
         requires self.parsing(fs,bytes,render,t,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
-        ensures self.scan.complete_scan(source), ({
+        ensures self.scan.complete_scan(source),
+            forall |i:int| 0 <= i < self.scan.visits.len() ==> #[trigger] self.scan.field_call_priced(i),
+            self.scan.entry.active.vm.fuel == self.writes.points[0].active.vm.fuel + 2,
+            ({
             let w = self.writes;
             let e = self.scan.entry;
             let h = e.heaps.last();
@@ -43012,6 +43155,24 @@ impl RenderParse {
     // Actual fuel spent from parse entry up to its final Get (exclusive).
     pub closed spec fn parse_cost(self) -> int {
         self.scan.entry.active.vm.fuel - self.writes.points.last().active.vm.fuel
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_cost_partition(self, fs: Seq<Function>, bytes: Seq<u8>,
+        render: usize, t: u64, row: usize, source: Seq<u8>, cells: Seq<u64>,
+        nodes: Seq<crate::business_graph::RawNode>, obs: Seq<crate::business_graph::Observation>,
+        views: Seq<Layout>, line_returns: Seq<int>)
+        requires self.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            self.writes.parse_call_cuts(self.scan,line_returns),
+        ensures self.scan.complete_scan(source),
+            forall |i:int| 0 <= i < self.scan.visits.len() ==> #[trigger] self.scan.field_call_priced(i),
+            self.writes.parse_gap_ticks(self.scan,line_returns,0) >= 0,
+            self.parse_cost() == self.scan.scan_totals(0).1 + self.scan.field_call_ticks(0)
+                + 2 + self.writes.parse_gap_ticks(self.scan,line_returns,0),
+    {
+        self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        self.writes.parse_cost_partition_suffix(fs,bytes,t,self.scan,line_returns,0);
     }
 
     #[verifier::spinoff_prover]
@@ -75297,6 +75458,9 @@ impl FieldReturn {
             self.observed(fs, parse, line, fields, frame, run, store, old, before),
         ensures front_execution(fs, line, fields, s, p, src, t, before, run),
             self.load.vm.fuel + run.field_ticks(p) == run.entry.first.fuel,
+            self.caller.active.vm.frame.pc == 25,
+            self.caller.active.slots[3].value == p,
+            store.fuel + 9 + run.field_ticks(p) == self.caller.active.vm.fuel,
             store.frame.pc == 26, store.stack.len() == store.frame.base + 1,
             store.stack.last().value == t, store.stack == self.entered.active.vm.stack.push(self.load.slots[4]),
             crate::control::values(old) == frame.update(5, run.stop),
