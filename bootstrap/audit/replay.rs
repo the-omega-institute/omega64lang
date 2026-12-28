@@ -286,7 +286,7 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     Ok(report(root, seal, fuel, observe))
 }
 
-// verus-boundary b1b03483738daa151974d765cc159b1478265bdd8e8dbe298043d0ce62a92f73 将同一份源与产物交给 core 绑定、重放并比较保存字节，将拒绝原因转成宿主首错诊断。
+// verus-boundary dce5db65087af8dc3ed3181165e5cb5f1c7190479a9bd1e87f6af4b2975bfe52 将同一份源与产物交给 core 绑定、重放并比较保存字节，将拒绝原因转成宿主首错诊断。
 pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: usize, nodes: &[u8])
     -> Result<Run>
 {
@@ -299,7 +299,7 @@ pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: us
         Err(AuditError::Marker) => Err("program.rs: invalid user function offset".into()),
         Err(AuditError::Binding(e)) => Err(super::binding_error(e, &rust[split..], nodes)),
         Err(AuditError::Start(e)) => Err(start_error(e)),
-        Err(AuditError::Drive(fault, heap, ordinal)) =>
+        Err(AuditError::Drive(fault, heap, ordinal, _)) =>
             Err(drive_error(fault, &heap, ordinal, &mut observe.stats)),
         Err(AuditError::Files(files)) => {
             for (name, actual, saved) in [

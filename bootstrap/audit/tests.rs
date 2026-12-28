@@ -2159,13 +2159,14 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
         // leaf's paid plus fails before replay can reach the file checks.
         let (observer, result) = audit_run(INPUT, 33);
         let plus = INPUT.find("plus").unwrap();
-        let Err(AuditError::Drive(DriveFault::Data(0, pos, Operation::Numeric(status)), heap, ordinal)) =
+        let Err(AuditError::Drive(DriveFault::Data(0, pos, Operation::Numeric(status)), heap, ordinal, before)) =
             result
         else {
             panic!("audit must report the leaf's numeric fault at source byte {plus}");
         };
         assert_eq!(pos, plus);
         assert_eq!(status, (Err(DataFault::Output(Fault::Fuel)), Some((None, 1))));
+        assert_eq!(before, Some(3));
         assert_eq!(ordinal, 0);
         assert_saved_heap(&heap, INPUT);
         assert_eq!(observer.last_fetch, Some((plus, 3, 2)));
@@ -2174,15 +2175,76 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
     }
 
     #[test]
+    fn audit_records_the_paid_fault_after_a_zero_price_return() {
+        let input = "fn leaf | : 7 ;\nfn main | : leaf fail 0 ;";
+        let (observer, result) = audit_run(input, 11);
+        let pos = input.find("fail").unwrap();
+        match result {
+            Err(AuditError::Drive(
+                DriveFault::Data(1, reported, Operation::Fail(DataFault::Host(word))),
+                _, 0, Some(before),
+            )) => {
+                assert_eq!(reported, pos);
+                assert_eq!(before, 7);
+                assert_eq!(word.value, 7);
+            },
+            _ => panic!("expected the paid fault after the child return"),
+        }
+        assert_eq!(observer.last_fetch, Some((pos, 1, 0)));
+        assert!(observer.control.contains(&ControlEvent::Finish { depth: 2 }));
+    }
+
+    #[test]
+    fn zero_argument_call_at_depth_limit_keeps_the_fetch_balance() {
+        use omega64lang_core::control::Local;
+        use omega64lang_core::front_guard::drive_replay_with_fault_fuel;
+        use omega64lang_core::procedure::Function;
+
+        // The source reader enforces the depth statically. The checked
+        // driver also serves callers supplying a graph directly.
+        let functions: Vec<Function> = (0..=128)
+            .map(|id| Function {
+                pos: id,
+                args: 0,
+                slots: 0,
+                code: vec![
+                    Instruction {
+                        pos: id,
+                        depth: 0,
+                        kind: if id == 0 {
+                            Kind::Local(Local::Push(0))
+                        } else {
+                            Kind::Call(id - 1)
+                        },
+                    },
+                    Instruction {
+                        pos: id,
+                        depth: 1,
+                        kind: Kind::Finish,
+                    },
+                ],
+            })
+            .collect();
+        let mut root = begin_replay(&functions, b"", 7).unwrap();
+        let mut observer = StopObserver::default();
+        let outcome = drive_replay_with_fault_fuel(&functions, b"", 7, &mut root, &mut observer);
+        assert!(matches!(outcome, Err((DriveFault::Enter(1, 1, Some(Fault::Stack)), Some(4)))));
+        assert_eq!(observer.last_fetch, Some((1, 128, 0)));
+        assert_eq!(root.fuel, 4);
+        assert!(root.stack.is_empty());
+    }
+
+    #[test]
     fn audit_boundary_preserves_nonzero_closure() {
         let input = INPUT.replace("0 0 plus relay", "0 1 plus relay");
         let (observer, result) = audit_run(&input, 41);
-        let Err(AuditError::Drive(DriveFault::Finish(FinishFault::Nonzero(1)), heap, ordinal)) =
+        let Err(AuditError::Drive(DriveFault::Finish(FinishFault::Nonzero(1)), heap, ordinal, before)) =
             result
         else {
             panic!("audit must report the nonzero root closure");
         };
         assert_eq!(ordinal, 0);
+        assert_eq!(before, None);
         assert_saved_heap(&heap, &input);
         assert_eq!(observer.last_fetch, Some((input.rfind(';').unwrap(), 1, 4)));
         assert_eq!(observer.control.last(), Some(&ControlEvent::Finishing));
@@ -2202,7 +2264,7 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
         assert!(
             matches!(result, Err(AuditError::Drive(
                 DriveFault::Data(0, pos, Operation::Intrinsic(Err(DataFault::Local(LocalFault::Fuel)))),
-                _, 0,
+                _, 0, Some(0),
             )) if pos == first),
             "audit must report execution fuel exhaustion after startup",
         );

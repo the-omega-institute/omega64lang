@@ -268,23 +268,40 @@ spec fn returned(fs:Seq<Function>,path:DrivePath)->bool {
     &&& matches!(q.active.kind(fs),Kind::Return|Kind::Finish)
 }
 
-// A successful step must pay its entire stack effect. A short balance
-// locates the last attempt. The attempt itself still decides the fault.
-spec fn short(fs:Seq<Function>,path:DrivePath)->bool {
-    let a=path.v.last().active;
-    a.vm.fuel<a.vm_ticks(fs)
+// A call at the depth limit cannot extend the trace, including when it
+// has no arguments and so would have zero price.
+spec fn terminal_attempt(fs:Seq<Function>,q:RowPoint)->bool {
+    q.active.vm_ticks(fs)>0 || (q.active.kind(fs) is Call && q.callers.len()==127)
 }
 
-spec fn automatic(fs:Seq<Function>,path:DrivePath)->bool {
-    returned(fs,path) || short(fs,path)
+spec fn endpoint_matches(fs:Seq<Function>,path:DrivePath,before:Option<usize>)->bool {
+    let q=path.v.last();
+    match before {
+        None=>returned(fs,path),
+        Some(fuel)=>q.active.vm.fuel==fuel && terminal_attempt(fs,q),
+    }
 }
 
 #[verifier::spinoff_prover]
-fn automatic_stop(fs:&[Function],c:&cursor::Cursor,h:&H,Ghost(bytes):Ghost<Seq<u8>>,
-        Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(i):Ghost<int>)->(done:bool)
+proof fn spent_monotone(fs:Seq<Function>,v:Seq<RowPoint>,i:nat,j:nat)
+    requires i<=j<v.len(),
+    ensures crate::front_guard::vm_spent(fs,v,i)<=crate::front_guard::vm_spent(fs,v,j),
+    decreases j-i,
+{
+    if i<j {
+        spent_monotone(fs,v,i,(j-1) as nat);
+        assert(crate::front_guard::vm_spent(fs,v,j)
+            ==crate::front_guard::vm_spent(fs,v,(j-1) as nat)+v[j-1].active.vm_ticks(fs));
+    }
+}
+
+#[verifier::spinoff_prover]
+fn reached_endpoint(fs:&[Function],c:&cursor::Cursor,h:&H,before:Option<usize>,
+        Ghost(bytes):Ghost<Seq<u8>>,Ghost(files):Ghost<Output>,
+        Ghost(path):Ghost<DrivePath>,Ghost(i):Ghost<int>)->(done:bool)
     requires route(fs@,bytes,files,path),render::projected(fs@,bytes,files,path),
         0<=i<path.v.len(),visit(fs@,bytes,files,path,i),
-        cursor::tracks(c,path.v[i]),state_linked(h,path.v[i]),automatic(fs@,path),
+        cursor::tracks(c,path.v[i]),state_linked(h,path.v[i]),endpoint_matches(fs@,path,before),
     ensures done==(i+1==path.v.len()),
 {
     let ghost q=path.v[i];
@@ -294,36 +311,47 @@ fn automatic_stop(fs:&[Function],c:&cursor::Cursor,h:&H,Ghost(bytes):Ghost<Seq<u
         assert(procedure::valid_function(fs@,PRIMITIVES@,c.live.id as int));
         assert(procedure::valid_row(fs@,PRIMITIVES@,c.live.id as int,c.live.pc as int));
         if i+1<path.v.len() {
-            assert(render::flow::action(fs@,q,path.v[i+1]));
-            assert(visit(fs@,bytes,files,path,i+1));
-            assert(crate::front_guard::vm_spent(fs@,path.v,(i+1) as nat)
-                ==crate::front_guard::vm_spent(fs@,path.v,i as nat)+q.active.vm_ticks(fs@));
-            assert(q.active.vm_ticks(fs@)<=q.active.vm.fuel);
+            let r=path.v[i+1];
+            assert(render::flow::action(fs@,q,r));
+            if before.is_some() {
+                let end=path.v.len()-1;
+                assert(visit(fs@,bytes,files,path,end));
+                assert(crate::front_guard::vm_spent(fs@,path.v,(i+1) as nat)
+                    ==crate::front_guard::vm_spent(fs@,path.v,i as nat)+q.active.vm_ticks(fs@));
+                spent_monotone(fs@,path.v,(i+1) as nat,end as nat);
+                if let Kind::Call(callee)=k {
+                    assert(q.call(fs@,r));
+                    assert(procedure::entered(fs@,q.active.id,callee,q.active.vm,r.active.vm,r.active.slots));
+                    assert(q.active.vm.frame.depth<128);
+                    assert(q.active.vm.frame.depth==1+q.callers.len());
+                }
+                assert(q.active.vm.fuel==before.unwrap() ==> !terminal_attempt(fs@,q));
+            }
         } else {
             assert(q==path.v.last());
         }
     }
-    let ticks=match k {
-        Kind::Call(id)=>fs[id].args as u128,
-        Kind::Loop|Kind::If(_)|Kind::Local(_)|Kind::Text{..}=>1u128,
-        Kind::Op(i)=>1u128 + PRIMITIVES[i].1 as u128 + PRIMITIVES[i].2 as u128,
-        _=>0u128,
-    };
-    assert(ticks==q.active.vm_ticks(fs@));
-    (c.held.len()==0 && matches!(k,Kind::Return|Kind::Finish)) || (h.fuel as u128)<ticks
+    match before {
+        None=>c.held.is_empty() && matches!(k,Kind::Return|Kind::Finish),
+        Some(fuel)=> {
+            let can_fail_here=match k {
+                Kind::Call(id)=>fs[id].args>0 || c.held.len()==127,
+                Kind::Loop|Kind::If(_)|Kind::Local(_)|Kind::Text{..}|Kind::Op(_)=>true,
+                _=>false,
+            };
+            assert(can_fail_here==terminal_attempt(fs@,q));
+            h.fuel==fuel as u64 && can_fail_here
+        },
+    }
 }
 
-// Root returns and attempts that cannot pay the successful price are
-// identified from the running machine. Other failures can still supply
-// the number of preceding edges. Witness indices stay in the proof.
+// The runtime takes the failing attempt from the audit result. Witness
+// indices exist only in this proof, including on zero-price returns.
 #[verifier::spinoff_prover]
-fn prefix(fs:&[Function],bytes:&[u8],mut before_fault:Option<usize>,Ghost(files):Ghost<Output>,
+fn prefix(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,Ghost(files):Ghost<Output>,
         Ghost(path):Ghost<DrivePath>)->(pair:(H,cursor::Cursor))
     requires route(fs@,bytes@,files,path),bytes@.len()<=524288,path.budget==500000000,
-        match before_fault {
-            None=>automatic(fs@,path),
-            Some(n)=>n+1==path.v.len(),
-        },
+        endpoint_matches(fs@,path,before_fault),
     ensures state_linked(&pair.0,path.v.last()),cursor::tracks(&pair.1,path.v.last()),
         3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+pair.0.fuel==path.budget,
         visit(fs@,bytes@,files,path,path.v.len()-1),
@@ -342,21 +370,11 @@ fn prefix(fs:&[Function],bytes:&[u8],mut before_fault:Option<usize>,Ghost(files)
             route(fs@,bytes@,files,path),bytes@.len()<=524288,path.budget==500000000,
             render::projected(fs@,bytes@,files,path),0<=i<path.v.len(),
             state_linked(&machine,path.v[i]),cursor::tracks(&c,path.v[i]),
-            match before_fault {
-                None=>automatic(fs@,path),
-                Some(left)=>i+left+1==path.v.len(),
-            },
+            endpoint_matches(fs@,path,before_fault),
         decreases path.v.len()-i,
     {
         assert(visit(fs@,bytes@,files,path,i));
-        let done=match before_fault {
-            None=>automatic_stop(fs,&c,&machine,Ghost(bytes@),Ghost(files),Ghost(path),Ghost(i)),
-            Some(0)=>true,
-            Some(left)=>{
-                before_fault=Some(left-1);
-                false
-            },
-        };
+        let done=reached_endpoint(fs,&c,&machine,before_fault,Ghost(bytes@),Ghost(files),Ghost(path),Ghost(i));
         if done {
             assert(i==path.v.len()-1);
             return (machine,c);
@@ -533,22 +551,23 @@ verus! {
 // Derive the terminal frame from the failed audit. An external sequence
 // of observations cannot pick the endpoint or the drive witness.
 spec fn ends(fs:Seq<Function>,bytes:Seq<u8>,files:Output,fault:DriveFault,
-        heap:ReplayHeap,ordinal:usize)->(ReplayStart,ReplayStart) {
+        heap:ReplayHeap,ordinal:usize,before:Option<usize>)->(ReplayStart,ReplayStart) {
     choose |start:ReplayStart,end:ReplayStart|
-        #[trigger] crate::front_guard::drive_failed(&start,&end,fs,bytes,500000000,fault)
+        #[trigger] crate::front_guard::drive_failed_at(&start,&end,fs,bytes,500000000,fault,before)
         && start.initial(fs,bytes,500000000) && end.heap==heap && end.segment.number()==ordinal
-        && render::failed_outcome(fs,bytes,files,start,end,500000000,fault)
+        && render::failed_outcome(fs,bytes,files,start,end,500000000,fault,before)
 }
 spec fn stopped(end:ReplayStart)->Stopped {
     Stopped{stack:end.stack@,fuel:end.fuel,heap:end.heap,segment:end.segment,files:end.files.view()}
 }
 spec fn witness(fs:Seq<Function>,bytes:Seq<u8>,files:Output,fault:DriveFault,
-        start:ReplayStart,end:ReplayStart)->DrivePath {
+        start:ReplayStart,end:ReplayStart,before:Option<usize>)->DrivePath {
     match fault {
         DriveFault::Finish(f)=>choose |p:DrivePath|
             #[trigger] render::root_outcome(fs,bytes,files,p,end,Err(f))
             && p.start==start && p.budget==500000000,
         _=>choose |p:DrivePath| #[trigger] p.failed(fs,bytes,stopped(end),fault)
+            && before==Some(p.v.last().active.vm.fuel)
             && p.start==start && p.budget==500000000
             && render::projected(fs,bytes,files,p)
             && render::instruction_stop(fs,bytes,files,p,stopped(end),fault),
@@ -557,26 +576,27 @@ spec fn witness(fs:Seq<Function>,bytes:Seq<u8>,files:Output,fault:DriveFault,
 
 #[verifier::spinoff_prover]
 proof fn selected(fs:Seq<Function>,bytes:Seq<u8>,rust:Seq<u8>,split:usize,nodes:Seq<u8>,
-        fault:DriveFault,heap:ReplayHeap,ordinal:usize)
-    requires render::rejected(fs,bytes,rust,split,nodes,500000000,AuditError::Drive(fault,heap,ordinal)),
+        fault:DriveFault,heap:ReplayHeap,ordinal:usize,before:Option<usize>)
+    requires render::rejected(fs,bytes,rust,split,nodes,500000000,AuditError::Drive(fault,heap,ordinal,before)),
     ensures ({
         let files=Output{rust:rust.skip(split as int),nodes};
-        let (start,end)=ends(fs,bytes,files,fault,heap,ordinal);
-        let path=witness(fs,bytes,files,fault,start,end);
+        let (start,end)=ends(fs,bytes,files,fault,heap,ordinal,before);
+        let path=witness(fs,bytes,files,fault,start,end,before);
         &&& render::encoded(fs,bytes,files.rust,files.nodes)
         &&& route(fs,bytes,files,path) && path.start==start && path.budget==500000000
         &&& end.heap==heap && end.segment.number()==ordinal
         &&& match fault {
-            DriveFault::Finish(f)=>render::root_outcome(fs,bytes,files,path,end,Err(f)),
+            DriveFault::Finish(f)=>before.is_none() && render::root_outcome(fs,bytes,files,path,end,Err(f)),
             _=>path.failed(fs,bytes,stopped(end),fault)
+                && before==Some(path.v.last().active.vm.fuel)
                 && render::instruction_stop(fs,bytes,files,path,stopped(end),fault),
         }
     }),
 {
     let files=Output{rust:rust.skip(split as int),nodes};
-    let (start,end)=ends(fs,bytes,files,fault,heap,ordinal);
-    assert(render::failed_outcome(fs,bytes,files,start,end,500000000,fault));
-    let p=witness(fs,bytes,files,fault,start,end);
+    let (start,end)=ends(fs,bytes,files,fault,heap,ordinal,before);
+    assert(render::failed_outcome(fs,bytes,files,start,end,500000000,fault,before));
+    let p=witness(fs,bytes,files,fault,start,end,before);
     if let DriveFault::Finish(f)=fault {
         assert(render::root_outcome(fs,bytes,files,p,end,Err(f)));
     } else {
@@ -717,18 +737,52 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
     machine
 }
 
-// One rejected audit supplies the endpoint, last successful boundary and
-// segment ordinal. The last instruction is fetched from the live frame.
-spec fn endpoint(fs:Seq<Function>,bytes:Seq<u8>,files:Output,fault:DriveFault,
-        heap:ReplayHeap,ordinal:usize,before_fault:Option<usize>)->bool {
-    let (start,end)=ends(fs,bytes,files,fault,heap,ordinal);
-    let path=witness(fs,bytes,files,fault,start,end);
-    if fault is Finish { before_fault is None }
-    else {
-        applicable(fs,path,fault) && match before_fault {
-            Some(n)=>n+1==path.v.len(),
-            None=>short(fs,path) || matches!(fault,DriveFault::Enter(_,_,Some(crate::control::Fault::Fuel))),
-        }
+#[verifier::spinoff_prover]
+proof fn terminal_failure(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,
+        end:Stopped,fault:DriveFault)
+    requires route(fs,bytes,files,path),path.failed(fs,bytes,end,fault),
+        render::instruction_stop(fs,bytes,files,path,end,fault),
+    ensures terminal_attempt(fs,path.v.last()),
+{
+    let q=path.v.last();
+    let a=q.active.vm;
+    let id=q.active.id;
+    let pc=a.frame.pc;
+    let ins=fs[id as int].code@[pc as int];
+    assert(visit(fs,bytes,files,path,path.v.len()-1));
+    assert(procedure::valid_function(fs,PRIMITIVES@,id as int));
+    assert(procedure::valid_row(fs,PRIMITIVES@,id as int,pc as int));
+    match fault {
+        DriveFault::Enter(_,_,Some(e)) => {
+            assert(ins.kind is Call);
+            let target=match ins.kind { Kind::Call(target)=>target, _=>0 };
+            let n=fs[target as int].args;
+            assert(procedure::valid_function(fs,PRIMITIVES@,target as int));
+            assert(render::entry_stop(fs,bytes,files,path,end,fault));
+            if e is Fuel {
+                assert(a.fuel<n);
+            } else {
+                let next=procedure::Point{pc:(pc+1) as usize,
+                    height:(ins.depth-n+1) as nat,truth:false};
+                procedure::destination_arrived(fs,PRIMITIVES@,id as int,next);
+                procedure::arrived_height(fs,PRIMITIVES@,id as int,next);
+                assert(a.stack.len()==a.frame.base+ins.depth);
+                assert(n<=ins.depth<=128 && ins.depth-n<128);
+                assert(path.v[0].active.vm.frame.base==0);
+                assert(a.frame.depth==q.callers.len()+1 && a.frame.depth<=128);
+                assert(a.frame.base<=127*q.callers.len());
+                assert(crate::control::shared_call_allowed(id,target,n,
+                    a.frame.depth,a.frame.base,a.stack.len())==(a.frame.depth<128));
+                assert(q.callers.len()==127);
+            }
+        },
+        DriveFault::Data(_,_,_)=>{
+            assert(matches!(ins.kind,Kind::Local(_)|Kind::Text{..}|Kind::Op(_)));
+        },
+        DriveFault::Control(_,_,_,_,_)=>{
+            assert(matches!(ins.kind,Kind::If(_)|Kind::Loop));
+        },
+        _=>{assert(false);},
     }
 }
 
@@ -738,12 +792,15 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
         Ghost(fault):Ghost<DriveFault>,Ghost(heap):Ghost<ReplayHeap>,Ghost(ordinal):Ghost<usize>)
         ->(machine:H)
     requires bytes@.len()<=524288,
-        render::rejected(fs@,bytes@,rust,split,nodes,500000000,AuditError::Drive(fault,heap,ordinal)),
-        endpoint(fs@,bytes@,Output{rust:rust.skip(split as int),nodes},fault,heap,ordinal,before_fault),
+        render::rejected(fs@,bytes@,rust,split,nodes,500000000,AuditError::Drive(fault,heap,ordinal,before_fault)),
+        ({let files=Output{rust:rust.skip(split as int),nodes};
+            let (start,end)=ends(fs@,bytes@,files,fault,heap,ordinal,before_fault);
+            let path=witness(fs@,bytes@,files,fault,start,end,before_fault);
+            (fault is Finish) || applicable(fs@,path,fault)}),
     ensures ({
         let files=Output{rust:rust.skip(split as int),nodes};
-        let (start,end)=ends(fs@,bytes@,files,fault,heap,ordinal);
-        let path=witness(fs@,bytes@,files,fault,start,end);
+        let (start,end)=ends(fs@,bytes@,files,fault,heap,ordinal,before_fault);
+        let path=witness(fs@,bytes@,files,fault,start,end,before_fault);
         &&& render::encoded(fs@,bytes@,files.rust,files.nodes)
         &&& end.heap==heap && end.segment.number()==ordinal
         &&& machine.files.view()==end.files.view()
@@ -763,20 +820,14 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
     }),
 {
     let ghost files=Output{rust:rust.skip(split as int),nodes};
-    proof {selected(fs@,bytes@,rust,split,nodes,fault,heap,ordinal);}
-    let ghost (start,end)=ends(fs@,bytes@,files,fault,heap,ordinal);
-    let ghost path=witness(fs@,bytes@,files,fault,start,end);
+    proof {selected(fs@,bytes@,rust,split,nodes,fault,heap,ordinal,before_fault);}
+    let ghost (start,end)=ends(fs@,bytes@,files,fault,heap,ordinal,before_fault);
+    let ghost path=witness(fs@,bytes@,files,fault,start,end,before_fault);
     proof {
-        if before_fault.is_none() && !(fault is Finish) {
-            let q=path.v.last();
-            assert(render::instruction_stop(fs@,bytes@,files,path,stopped(end),fault));
-            if let DriveFault::Enter(_,_,Some(crate::control::Fault::Fuel))=fault {
-                assert(q.active.kind(fs@) is Call);
-                assert(render::entry_stop(fs@,bytes@,files,path,stopped(end),fault));
-                assert(q.active.vm.fuel<q.active.vm_ticks(fs@));
-            }
-            assert(short(fs@,path));
+        if !(fault is Finish) {
+            terminal_failure(fs@,bytes@,files,path,stopped(end),fault);
         }
+        assert(endpoint_matches(fs@,path,before_fault));
     }
     let (machine,c)=prefix(fs,bytes,before_fault,Ghost(files),Ghost(path));
     let ghost q=path.v.last();
