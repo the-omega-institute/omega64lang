@@ -42,7 +42,7 @@ pub(super) proof fn divide_zero(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, k: 
 // Shared blocks.
 
 /// The one word on the stack is the result of an early return.
-proof fn returned(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, v: u64) -> (q: Plain)
+pub(super) proof fn returned(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, v: u64) -> (q: Plain)
     requires p.pc < 1000, p.x == one(v), p.rest is Above, at(fs, p, 0) == Kind::Return,
     ensures goes(fs, bytes, p, 1, q), q == leaves(p, v, p.paid),
 {
@@ -50,19 +50,20 @@ proof fn returned(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, v: u64) -> (q: Pl
     leaves(p, v, p.paid)
 }
 
-/// if 32768 return end
-proof fn found(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, w: u64) -> (q: Plain)
+/// if c return end
+pub(super) proof fn found(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, w: u64, c: u64) -> (q: Plain)
     requires p.pc < 1000, p.x == one(w), p.rest is Above, at(fs, p, 0) == Kind::If((p.pc + 4) as usize),
-        at(fs, p, 1) == Kind::Local(Local::Push(32768)), at(fs, p, 2) == Kind::Return,
-    ensures w != 0 ==> goes(fs, bytes, p, 3, q) && q == leaves(p, 32768, p.paid + 2),
+        at(fs, p, 1) == Kind::Local(Local::Push(c)), at(fs, p, 2) == Kind::Return,
+    ensures w != 0 ==> goes(fs, bytes, p, 3, q) && q == leaves(p, c, p.paid + 2),
         w == 0 ==> goes(fs, bytes, p, 1, q) && q == moved(p, 4, Words::Empty, p.l, 1),
 {
     reveal_with_fuel(goes, 4);
-    if w != 0 { leaves(p, 32768, p.paid + 2) } else { moved(p, 4, Words::Empty, p.l, 1) }
+    if w != 0 { leaves(p, c, p.paid + 2) } else { moved(p, 4, Words::Empty, p.l, 1) }
 }
 
 /// v c op >s
-proof fn kept_by(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64, k: usize, s: usize) -> (q: Plain)
+pub(super) proof fn kept_by(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64, k: usize, s: usize)
+    -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), s < p.l.len(), k <= 11, k != 3, k != 4,
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Push(c)),
         at(fs, p, 2) == Kind::Op(k), at(fs, p, 3) == Kind::Local(Local::Set(s)),
@@ -74,7 +75,8 @@ proof fn kept_by(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64, 
 }
 
 /// v w op >s
-proof fn kept(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize, k: usize, s: usize) -> (q: Plain)
+pub(super) proof fn kept(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize, k: usize, s: usize)
+    -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), j < p.l.len(), s < p.l.len(), k <= 11, k != 3, k != 4,
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Get(j)),
         at(fs, p, 2) == Kind::Op(k), at(fs, p, 3) == Kind::Local(Local::Set(s)),
@@ -86,7 +88,8 @@ proof fn kept(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize, k
 }
 
 /// v c op d op2 >s
-proof fn packed(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64, k: usize, d: u64, m: usize, s: usize)
+pub(super) proof fn packed(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, c: u64, k: usize, d: u64,
+    m: usize, s: usize)
     -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), s < p.l.len(), k <= 11, k != 3, k != 4, m <= 11, m != 3, m != 4,
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Local(Local::Push(c)),
@@ -123,7 +126,8 @@ proof fn shifted(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, j: usize
 }
 
 /// v op, with the top word as the first operand
-proof fn with_local(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, a: u64, e: Words, i: usize, k: usize) -> (q: Plain)
+pub(super) proof fn with_local(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, a: u64, e: Words, i: usize, k: usize)
+    -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), k <= 11, k != 3, k != 4, p.x == Words::Put(a, Box::new(e)),
         at(fs, p, 0) == Kind::Local(Local::Get(i)), at(fs, p, 1) == Kind::Op(k),
     ensures goes(fs, bytes, p, 2, q),
@@ -134,7 +138,7 @@ proof fn with_local(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, a: u64, e: Word
 }
 
 /// loop v if else break end, for a word that is or is not zero
-proof fn head_word(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, out: usize) -> (q: Plain)
+pub(super) proof fn head_word(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, i: usize, out: usize) -> (q: Plain)
     requires p.pc < 1000, i < p.l.len(), at(fs, p, 0) == Kind::Loop, at(fs, p, 1) == Kind::Local(Local::Get(i)),
         at(fs, p, 2) == Kind::If((p.pc + 4) as usize), at(fs, p, 3) == Kind::Else((p.pc + 6) as usize),
         at(fs, p, 4) == Kind::Break(out),
@@ -155,12 +159,12 @@ impl Scan {
 }
 
 /// From p the function of the frame returns as s says.
-spec fn scans(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Scan) -> bool {
+pub(super) open spec fn scans(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, s: Scan) -> bool {
     goes(fs, bytes, p, s.steps, leaves(p, s.value, p.paid + s.ticks))
 }
 
 /// The return of a frame depends on nothing else in it.
-proof fn scans_after(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: nat, t: int, q: Plain, s: Scan)
+pub(super) proof fn scans_after(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: nat, t: int, q: Plain, s: Scan)
     requires p.rest is Above, goes(fs, bytes, p, n, q), scans(fs, bytes, q, s), q.paid == p.paid + t,
         q.rest == p.rest, q.depth == p.depth, q.h == p.h, q.used == p.used,
     ensures scans(fs, bytes, p, s.after(n, t)),
@@ -220,7 +224,7 @@ pub(super) closed spec fn small_body(p: u64, b: u64) -> Scan {
 }
 
 /// 0, and the end of the body
-proof fn nothing(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
+pub(super) proof fn nothing(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
     requires p.pc < 900, p.x == Words::Empty, p.rest is Above, at(fs, p, 0) == Kind::Local(Local::Push(0)),
         at(fs, p, 1) == Kind::Finish || at(fs, p, 1) == Kind::Return,
     ensures scans(fs, bytes, p, Scan { steps: 2, ticks: 1, value: 0 }),
@@ -231,15 +235,15 @@ proof fn nothing(fs: Seq<Function>, bytes: Seq<u8>, p: Plain)
 }
 
 /// The test at the end of a round. A hit ends the function.
-proof fn hit(fs: Seq<Function>, bytes: Seq<u8>, r: Plain, n: nat, t: int, p: Plain, w: u64)
+pub(super) proof fn hit(fs: Seq<Function>, bytes: Seq<u8>, r: Plain, n: nat, t: int, p: Plain, w: u64, c: u64)
     requires r.rest is Above, goes(fs, bytes, r, n, p), p.paid == r.paid + t, p.rest == r.rest, p.depth == r.depth,
         p.h == r.h, p.used == r.used, p.pc < 1000, p.x == one(w), w != 0,
         at(fs, p, 0) == Kind::If((p.pc + 4) as usize),
-        at(fs, p, 1) == Kind::Local(Local::Push(32768)), at(fs, p, 2) == Kind::Return,
-    ensures scans(fs, bytes, r, Scan { steps: n + 3, ticks: t + 2, value: 32768 }),
+        at(fs, p, 1) == Kind::Local(Local::Push(c)), at(fs, p, 2) == Kind::Return,
+    ensures scans(fs, bytes, r, Scan { steps: n + 3, ticks: t + 2, value: c }),
 {
-    let q = found(fs, bytes, p, w);
-    let s = Scan { steps: 3, ticks: 2, value: 32768 };
+    let q = found(fs, bytes, p, w, c);
+    let s = Scan { steps: 3, ticks: 2, value: c };
     assert(scans(fs, bytes, p, s));
     scans_after(fs, bytes, r, n, t, p, s);
 }
@@ -268,10 +272,10 @@ proof fn small_loop(fs: Seq<Function>, bytes: Seq<u8>, r: Plain, k: nat)
     goes_on(fs, bytes, r, 9, a2, 2, a3);
     let w = y & x & d;
     if w != 0 {
-        hit(fs, bytes, r, 11, 19, a3, w);
+        hit(fs, bytes, r, 11, 19, a3, w, 32768);
         return;
     }
-    let f = found(fs, bytes, a3, w);
+    let f = found(fs, bytes, a3, w, 32768);
     let v = small_next(x);
     let g = packed(fs, bytes, f, 2, 4, 6, 576188069258921983, 7, 2);
     let h = repeat(fs, bytes, g, 48);
@@ -320,9 +324,9 @@ proof fn small_bytes(fs: Seq<Function>, bytes: Seq<u8>, r: Plain)
     goes_on(fs, bytes, r, 17, a4, 2, a5);
     goes_on(fs, bytes, r, 19, a5, 2, a6);
     if w != 0 {
-        hit(fs, bytes, r, 21, 45, a6, w);
+        hit(fs, bytes, r, 21, 45, a6, w, 32768);
     } else {
-        let f = found(fs, bytes, a6, w);
+        let f = found(fs, bytes, a6, w, 32768);
         goes_on(fs, bytes, r, 21, a6, 1, f);
         nothing(fs, bytes, f);
         scans_after(fs, bytes, r, 22, 46, f, Scan { steps: 2, ticks: 1, value: 0 });
@@ -587,10 +591,10 @@ proof fn pair_loop(fs: Seq<Function>, bytes: Seq<u8>, small: usize, r: Plain, k:
     goes_on(fs, bytes, r, 33, c6, 2, c7);
     let h = pair_word(b, e, t);
     if h != 0 {
-        hit(fs, bytes, r, 35, 64, c7, h);
+        hit(fs, bytes, r, 35, 64, c7, h, 32768);
         return;
     }
-    let f = found(fs, bytes, c7, h);
+    let f = found(fs, bytes, c7, h, 32768);
     let g = kept(fs, bytes, f, 5, 7, 9, 5);
     let q = repeat(fs, bytes, g, 193);
     goes_on(fs, bytes, r, 35, c7, 1, f);
@@ -707,8 +711,8 @@ proof fn near_walk(fs: Seq<Function>, bytes: Seq<u8>, small: usize, r: Plain, p:
     near_listed(fs, small, r, d);
     let a = near_test(fs, bytes, r, d as u64);
     let w = near_word(edges(p, d), near(b, d as u64));
-    if w != 0 { hit(fs, bytes, r, 19, 40, a, w); return; }
-    let q = found(fs, bytes, a, w);
+    if w != 0 { hit(fs, bytes, r, 19, 40, a, w, 32768); return; }
+    let q = found(fs, bytes, a, w, 32768);
     goes_on(fs, bytes, r, 19, a, 1, q);
     near_walk(fs, bytes, small, q, p, d + 1);
     scans_after(fs, bytes, r, 20, 41, q, near_scan(p, b, d + 1));
@@ -831,8 +835,8 @@ proof fn last_loop(fs: Seq<Function>, bytes: Seq<u8>, tail: usize, small: usize,
     goes_on(fs, bytes, r, 12, b5, 3, b6);
     goes_on(fs, bytes, r, 15, b6, 1, b7);
     let h = n & b & n.wrapping_sub(b);
-    if h != 0 { hit(fs, bytes, r, 16, 31, b7, h); return; }
-    let f = found(fs, bytes, b7, h);
+    if h != 0 { hit(fs, bytes, r, 16, 31, b7, h, 32768); return; }
+    let f = found(fs, bytes, b7, h, 32768);
     let g = kept_by(fs, bytes, f, 2, 1, 6, 2);
     let q = repeat(fs, bytes, g, 19);
     goes_on(fs, bytes, r, 16, b7, 1, f);
@@ -897,7 +901,7 @@ proof fn last_walk(fs: Seq<Function>, bytes: Seq<u8>, tail: usize, small: usize,
 // The three calls.
 
 /// The call at p returns the value of s, and it changes no buffer.
-proof fn call_back(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, a: u64, b: u64, id: usize,
+pub(super) proof fn call_back(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, x: Words, a: u64, b: u64, id: usize,
     l: Seq<u64>, s: Scan)
     requires calls(fs, p, id), p.x == Words::Put(b, Box::new(Words::Put(a, Box::new(x)))), fs[id as int].args == 2,
         2 <= l.len() == fs[id as int].slots, l[0] == a, l[1] == b,
