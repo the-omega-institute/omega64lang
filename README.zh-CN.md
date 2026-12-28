@@ -93,7 +93,7 @@ B 或 C + 业务程序 -> 行图 -> program.rs、program.nodes、program.mm0、p
 
 ## 按列证明
 
-用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/2b4d25d80e1f60c864180e64abf5964afb4ea23d/spec/genesis.mm0)
+用 `omega64lang-cli INPUT genesis.mm0 NEW_DIR` 和[原生 64 位创世规格](https://github.com/the-omega-institute/omega64mm0/blob/05dfdb5322481e192915ddcb288464fcfa9b178d/spec/genesis.mm0)
 编译使用 33 条指令中任意指令的程序。普通入口和 `--selectors INPUT genesis.mm0 NEW_DIR` 使用同一份规格。
 输出为 `program.rs`、`program.nodes`、`program.mm0`、`program.mm1`。
 用 `mm0-rs compile -W -s NEW_DIR/program.mm1 NEW_DIR/program.mmb` 编制二进制证明。
@@ -145,7 +145,7 @@ target/release/omega64lang-cli tests/example.o64 column-genesis.mm0 target/examp
 
 每行一条指令，助记符后跟三个操作数。支持十进制、0x 十六进制和从零编号的前行引用，例如 `$0`。井号开始注释。程序限制 512 KiB 和 4096 条指令。输出目录必须尚不存在，失败时不使用任何残留产物。
 
-编译器一次解析所有节点。输入不可为空。前导零和同值十六进制写法表示相同的数值。插入空行或注释行会改变后续节点记录的源行号和诊断位置。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/2b4d25d80e1f60c864180e64abf5964afb4ea23d/spec/judgments.md#primitive-relations)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，所有产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
+编译器一次解析所有节点。输入不可为空。前导零和同值十六进制写法表示相同的数值。插入空行或注释行会改变后续节点记录的源行号和诊断位置。前行引用和同值字面量的接线不同。位宽与定义域按[内核的操作表](https://github.com/the-omega-institute/omega64mm0/blob/05dfdb5322481e192915ddcb288464fcfa9b178d/spec/judgments.md#primitive-relations)解释，未用参数必须是字面零。越界、非法域或前向引用中止编译。先写同级临时目录，所有产物写完才重命名为请求的新目录。写入失败会尝试清理临时目录。
 
 ## 有序轨迹
 
