@@ -468,6 +468,51 @@ fn reached_endpoint(fs:&[Function],c:&cursor::Cursor,h:&H,before:Option<usize>,
     }
 }
 
+// Erasable projection of the fields consumed by state_linked.
+struct HStateProjection {
+    mode: u64,
+    table: u64,
+    fault: u8,
+    heap: Seq<Vec<u64>>,
+    stack: Seq<u64>,
+    fuel: u64,
+    memory: u64,
+    files: procedure::ReplayFiles,
+    budget: u64,
+}
+
+spec fn projection_linked(p: &HStateProjection, q: RowPoint) -> bool {
+    let m = q.heaps.last();
+    &&& p.mode == 3 && p.table == 0 && p.fault == 0
+    &&& m.valid() && p.heap.len() == m.words().len()
+    &&& forall |i: int| 0 <= i < m.words().len() ==> #[trigger] p.heap[i]@ == m.words()[i]@
+    &&& p.memory as int + 8 * m.used() == 256000000
+    &&& values(q.active.vm.stack) == p.stack && p.fuel == q.active.vm.fuel
+    &&& p.files == q.files && save::valid_files(q.files, p.budget)
+}
+
+#[verifier::spinoff_prover]
+proof fn initial_h_projection(fs: Seq<Function>, source: Seq<u8>, path: DrivePath)
+    -> (p: HStateProjection)
+    requires source.len() <= 524288, path.budget == 500000000,
+        path.start.initial(fs, source, path.budget), path.start.starts(fs, path.v, path.seg),
+    ensures projection_linked(&p, path.v[0]), path.v[0] == path.start.first_point(fs),
+        p.heap[1]@ == Seq::new(source.len(), |i: int| source[i] as u64),
+        p.fuel == path.start.fuel, p.fuel + 3 == path.budget,
+{
+    let root = &path.start;
+    let q = path.v[0];
+    let heap = root.heap.words();
+    assert(q == root.first_point(fs));
+    assert(q.heaps.last() == root.heap);
+    HStateProjection {
+        mode: 3, table: 0, fault: 0, heap,
+        stack: values(root.stack@), fuel: root.fuel as u64,
+        memory: (256000000 - 8 * source.len()) as u64,
+        files: root.files.view(), budget: 50331648,
+    }
+}
+
 // The runtime takes the failing attempt from the audit result. Witness
 // indices exist only in this proof, including on zero-price returns.
 #[verifier::spinoff_prover]
