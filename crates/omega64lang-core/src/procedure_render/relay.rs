@@ -278,20 +278,29 @@ spec fn op_site(fs: Seq<Function>, bytes: Seq<u8>, files: Output, q: RowPoint, i
     if i < 12 { render::binary_site(fs,bytes,files,q,i) } else { site(fs,bytes,files,q,i) }
 }
 
-// Each edge retains a replay result and its matching H observation.
-spec fn completed_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath, at: int) -> bool {
+// Each edge relates its replay result to the two adjacent H snapshots.
+spec fn completed_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
+    at: int, before: &H, after: &H) -> bool {
     let q = path.v[at];
-    if let Kind::Op(i) = q.active.kind(fs) {
+    &&& state_linked(before,q)
+    &&& state_linked(after,path.v[at+1])
+    &&& if let Kind::Op(i) = q.active.kind(fs) {
         &&& op_site(fs,bytes,files,q,i)
-        &&& exists |op: Operation, before: H, h: H| #[trigger] observed_op(q,i,bytes,&path.seg[at],
-            snapshot(path.v[at+1],path.seg[at+1]),op,&before,&h) && op.completed()
+        &&& exists |op: Operation| #[trigger] observed_op(q,i,bytes,&path.seg[at],
+            snapshot(path.v[at+1],path.seg[at+1]),op,before,after) && op.completed()
     } else {
         true
     }
 }
 
-spec fn completed_prefix(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath, through: int) -> bool {
-    forall |at: int| 0 <= at < through ==> #[trigger] completed_at(fs,bytes,files,path,at)
+spec fn completed_prefix(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
+    through: int, states: Seq<H>) -> bool {
+    &&& 0 <= through < path.v.len()
+    &&& states.len() == through + 1
+    &&& states[0].boot_loaded(bytes)
+    &&& state_linked(&states[0],path.v[0])
+    &&& forall |at: int| 0 <= at < through ==>
+        #[trigger] completed_at(fs,bytes,files,path,at,&states[at],&states[at+1])
 }
 
 // Recover the actual operation from the recorded edge. Numeric and raw
@@ -346,11 +355,7 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
     ensures state_linked(final(h),path.v[at+1]),
         visit(fs@,bytes@,files,path,at),
         path.v[at].record_answer(fs@,path.v[at+1],&path.seg[at],&path.seg[at+1]),
-        completed_at(fs@,bytes@,files,path,at),
-        if let Kind::Op(i) = path.v[at].active.kind(fs@) {
-            exists |op: Operation| #[trigger] observed_op(path.v[at],i,bytes@,&path.seg[at],
-                snapshot(path.v[at+1],path.seg[at+1]),op,old(h),final(h)) && op.completed()
-        } else { true },
+        completed_at(fs@,bytes@,files,path,at,old(h),final(h)),
 {
     let ghost q = path.v[at];
     let ghost r = path.v[at+1];
@@ -375,8 +380,8 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
         if let Kind::Op(i) = q.active.kind(fs@) {
             let op = completed_op(fs@,bytes@,path,at,i);
             assert(observed_op(q,i,bytes@,&path.seg[at],snapshot(r,path.seg[at+1]),op,&before,h));
-            assert(completed_at(fs@,bytes@,files,path,at));
         }
+        assert(completed_at(fs@,bytes@,files,path,at,&before,h));
     }
 }
 
@@ -467,17 +472,19 @@ fn reached_endpoint(fs:&[Function],c:&cursor::Cursor,h:&H,before:Option<usize>,
 // indices exist only in this proof, including on zero-price returns.
 #[verifier::spinoff_prover]
 fn prefix(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,Ghost(files):Ghost<Output>,
-        Ghost(path):Ghost<DrivePath>)->(pair:(H,cursor::Cursor))
+        Ghost(path):Ghost<DrivePath>)->(pair:(H,cursor::Cursor,Ghost<Seq<H>>))
     requires route(fs@,bytes@,files,path),bytes@.len()<=524288,path.budget==500000000,
         endpoint_matches(fs@,path,before_fault),
     ensures state_linked(&pair.0,path.v.last()),cursor::tracks(&pair.1,path.v.last()),
         3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+pair.0.fuel==path.budget,
         visit(fs@,bytes@,files,path,path.v.len()-1),
-        completed_prefix(fs@,bytes@,files,path,path.v.len()-1),
+        completed_prefix(fs@,bytes@,files,path,path.v.len()-1,pair.2@),
+        pair.2@.last() == pair.0,
 {
     let mut machine=startup::start_self(fs,bytes,Ghost(path.start));
     let mut c=cursor::start(fs,Ghost(bytes@),Ghost(files),Ghost(path));
     let ghost mut i=0int;
+    let ghost mut states=seq![machine];
     proof {
         assert(path.v[0]==path.start.first_point(fs@));
         assert(path.v[0].heaps.last()==path.start.heap);
@@ -490,14 +497,14 @@ fn prefix(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,Ghost(files):Gho
             render::projected(fs@,bytes@,files,path),0<=i<path.v.len(),
             state_linked(&machine,path.v[i]),cursor::tracks(&c,path.v[i]),
             endpoint_matches(fs@,path,before_fault),
-            completed_prefix(fs@,bytes@,files,path,i),
+            completed_prefix(fs@,bytes@,files,path,i,states),states.last()==machine,
         decreases path.v.len()-i,
     {
         assert(visit(fs@,bytes@,files,path,i));
         let done=reached_endpoint(fs,&c,&machine,before_fault,Ghost(bytes@),Ghost(files),Ghost(path),Ghost(i));
         if done {
             assert(i==path.v.len()-1);
-            return (machine,c);
+            return (machine,c,Ghost(states));
         }
         assert(render::local_effect(fs@,path.v[i],path.v[i+1]));
         let row=fetch(&c,fs,Ghost(path.v[i]));
@@ -506,17 +513,32 @@ fn prefix(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,Ghost(files):Gho
                 cursor::nested(&mut c,fs,&machine,Ghost(bytes@),Ghost(files),Ghost(path),Ghost(i)),
             _=>cursor::ordinary(&mut c,fs,&machine,Ghost(bytes@),Ghost(files),Ghost(path),Ghost(i)),
         }
+        let ghost before=machine;
         advance(&mut machine,fs,bytes,&row,Ghost(files),Ghost(path),Ghost(i));
         proof {
+            let next=states.push(machine);
             assert forall |at: int| 0 <= at < i + 1 implies
-                #[trigger] completed_at(fs@,bytes@,files,path,at) by {
+                #[trigger] completed_at(fs@,bytes@,files,path,at,&next[at],&next[at+1]) by {
                 if at < i {
-                    assert(completed_at(fs@,bytes@,files,path,at));
+                    assert(completed_at(fs@,bytes@,files,path,at,&states[at],&states[at+1]));
+                } else {
+                    assert(states[i]==before);
+                    assert(completed_at(fs@,bytes@,files,path,i,&before,&machine));
                 }
             }
+            states = next;
             i = i + 1;
         }
     }
+}
+
+spec fn root_return(before: &H, after: &H, request: bool) -> bool {
+    let pop = before.stack@.len() == 1
+        && (before.files.rust.is_some() || before.files.nodes.is_some());
+    &&& before.env(after) && after.heap == before.heap && after.fuel == before.fuel
+    &&& request == (pop && before.stack@[0] == 0)
+    &&& after.fault == if request { 0u8 } else { 25u8 }
+    &&& after.stack@ == if pop { before.stack@.drop_last() } else { before.stack@ }
 }
 
 // Use the actual successful audit witness and both complete outputs. The
@@ -534,10 +556,12 @@ fn complete(fs:&[Function],bytes:&[u8],end:&ReplayStart,
         machine.files.view()==end.files.view(),machine.fuel==end.fuel,
         matched(&machine,&end.heap),machine.budget+rust.len()+nodes.len()==50331648,
         3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000,
-        completed_prefix(fs@,bytes@,Output{rust:rust.skip(split as int),nodes},path,path.v.len()-1),
+        exists |states: Seq<H>| #[trigger]
+            completed_prefix(fs@,bytes@,Output{rust:rust.skip(split as int),nodes},path,path.v.len()-1,states)
+            && root_return(&states.last(),&machine,true),
 {
     let ghost files=Output{rust:rust.skip(split as int),nodes};
-    let (mut h,_)=prefix(fs,bytes,None,Ghost(files),Ghost(path));
+    let (mut h,_,Ghost(states))=prefix(fs,bytes,None,Ghost(files),Ghost(path));
     proof {
         assert(same(&h,&end.heap,end.stack@,end.fuel));
         assert(h.stack@[0]==end.stack@[0].value);
@@ -545,6 +569,7 @@ fn complete(fs:&[Function],bytes:&[u8],end:&ReplayStart,
     }
     let request=h.launch_self_return();
     assert(request);
+    assert(root_return(&states.last(),&h,request));
     h
 }
 
@@ -577,7 +602,9 @@ fn from_audit<'a,E,C:FnOnce(&'a [u8])->Result<(),E>>(fs:&[Function],bytes:&[u8],
             let files=Output{rust:rust.skip(split as int),nodes};
             &&& render::encoded(fs@,bytes@,files.rust,files.nodes)
             &&& render::indexed(fs@,bytes@,files)
-            &&& completed_prefix(fs@,bytes@,files,path,path.v.len()-1)
+            &&& exists |states: Seq<H>| #[trigger]
+                completed_prefix(fs@,bytes@,files,path,path.v.len()-1,states)
+                && root_return(&states.last(),&machine,true)
             &&& 3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000
         }),
 {
@@ -745,6 +772,7 @@ fn at_return(fs:&[Function],bytes:&[u8],initial:H,
         (machine.fault==0)==(f is Seal && (end.files.rust.is_some() || end.files.nodes.is_some())),
         machine.fault==0 ==> machine.stack@.len()==0,
         machine.fault==0 || machine.fault==25,
+        root_return(&initial,&machine,machine.fault==0),
 {
     let mut h=initial;
     proof {
@@ -752,6 +780,7 @@ fn at_return(fs:&[Function],bytes:&[u8],initial:H,
         assert(h.stack@[0]==end.stack@[0].value);
     }
     let _=h.launch_self_return();
+    assert(root_return(&initial,&h,h.fault==0));
     h
 }
 }
@@ -785,23 +814,23 @@ spec fn accounted(fs:Seq<Function>,q:RowPoint,h:&H)->bool {
 // Use the fault and snapshot supplied by this execution, including the
 // source position and any state committed before the refusal.
 spec fn refused_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
-    end: Stopped, fault: DriveFault, h: &H) -> bool {
+    end: Stopped, fault: DriveFault, before: &H, h: &H) -> bool {
     let q = path.v.last();
-    if let (Kind::Op(i), DriveFault::Data(id,pos,op)) = (q.active.kind(fs),fault) {
+    &&& state_linked(before,q)
+    &&& if let (Kind::Op(i), DriveFault::Data(id,pos,op)) = (q.active.kind(fs),fault) {
         &&& op_site(fs,bytes,files,q,i)
         &&& id == q.active.id && pos == fs[id as int].code@[q.active.vm.frame.pc as int].pos
         &&& !op.completed()
-        &&& exists |before: H|
-            #[trigger] observed_op(q,i,bytes,&path.seg.last(),end,op,&before,h)
-            && if i < 12 {
-                physical_binary(i,before.stack@,before.fuel,h.stack@,h.fuel,h.fault)
-            } else if i == 24 {
-                save::refused(fs,bytes,files,path,end,id,pos,op,i,&before,h)
-            } else if i == 25 || i == 26 {
-                raw::refused(fs,bytes,files,path,end,id,pos,op,i,&before,h)
-            } else {
-                refused(fs,bytes,files,path,end,id,pos,op,i,&before,h)
-            }
+        &&& observed_op(q,i,bytes,&path.seg.last(),end,op,before,h)
+        &&& if i < 12 {
+            physical_binary(i,before.stack@,before.fuel,h.stack@,h.fuel,h.fault)
+        } else if i == 24 {
+            save::refused(fs,bytes,files,path,end,id,pos,op,i,before,h)
+        } else if i == 25 || i == 26 {
+            raw::refused(fs,bytes,files,path,end,id,pos,op,i,before,h)
+        } else {
+            refused(fs,bytes,files,path,end,id,pos,op,i,before,h)
+        }
     } else { true }
 }
 
@@ -833,7 +862,7 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
         accounted(fs@,path.v.last(),&h),
         h.budget+save::size_of_msg(end.files.rust)+save::size_of_msg(end.files.nodes)<=50331648,
         path.v.last().active.kind(fs@)!=Kind::Op(24) ==> save::valid_files(end.files,h.budget),
-        refused_at(fs@,bytes@,files,path,end,fault,&h),
+        refused_at(fs@,bytes@,files,path,end,fault,&initial,&h),
 {
     let ghost q=path.v.last();
     let mut machine=initial;
@@ -871,7 +900,7 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
                     assert(ext_equal(machine.stack@.drop_last(),values(end.stack)));
                 }
                 assert(observed_op(q,i,bytes@,&path.seg.last(),end,op,&before,&machine));
-                assert(refused_at(fs@,bytes@,files,path,end,fault,&machine));
+                assert(refused_at(fs@,bytes@,files,path,end,fault,&before,&machine));
             }
         },
         Kind::Text{start,end:limit} => {
@@ -955,7 +984,12 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
         let path=witness(fs@,bytes@,files,fault,start,end,before_fault);
         &&& render::encoded(fs@,bytes@,files.rust,files.nodes)
         &&& end.heap==heap && end.segment.number()==ordinal
-        &&& completed_prefix(fs@,bytes@,files,path,path.v.len()-1)
+        &&& (exists |states: Seq<H>| #[trigger] completed_prefix(fs@,bytes@,files,path,path.v.len()-1,states)
+            && if fault is Finish {
+                root_return(&states.last(),&machine,machine.fault==0)
+            } else {
+                refused_at(fs@,bytes@,files,path,stopped(end),fault,&states.last(),&machine)
+            })
         &&& machine.files.view()==end.files.view()
         &&& machine.budget+save::size_of_msg(end.files.view().rust)
             +save::size_of_msg(end.files.view().nodes)<=50331648
@@ -968,8 +1002,7 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
             _=>path.failed(fs@,bytes@,stopped(end),fault)
                 && render::instruction_stop(fs@,bytes@,files,path,stopped(end),fault)
                 && accounted(fs@,path.v.last(),&machine)
-                && compared_stop(&machine,stopped(end),fault)
-                && refused_at(fs@,bytes@,files,path,stopped(end),fault,&machine),
+                && compared_stop(&machine,stopped(end),fault),
         }
     }),
 {
@@ -983,7 +1016,7 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
         }
         assert(endpoint_matches(fs@,path,before_fault));
     }
-    let (machine,c)=prefix(fs,bytes,before_fault,Ghost(files),Ghost(path));
+    let (machine,c,Ghost(states))=prefix(fs,bytes,before_fault,Ghost(files),Ghost(path));
     let ghost q=path.v.last();
     let k=fs[c.live.id].code[c.live.pc].kind;
     let root=c.held.len()==0 && matches!(k,Kind::Return|Kind::Finish);
@@ -994,6 +1027,7 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
             assert(!(k is Return) && !(k is Finish));
         }
         assert(root==(fault is Finish));
+        assert(states.last()==machine);
     }
     if root {
         let ghost f=match fault {DriveFault::Finish(f)=>f,_=>FinishFault::Stack};
@@ -1032,7 +1066,9 @@ fn from_files(fs:&[Function],bytes:&[u8],
             let files=Output{rust:rust.skip(split as int),nodes};
             let (path,end,seal)=saved_run(fs@,bytes@,files,saved);
             &&& render::root_outcome(fs@,bytes@,files,path,end,Ok(seal))
-            &&& completed_prefix(fs@,bytes@,files,path,path.v.len()-1)
+            &&& exists |states: Seq<H>| #[trigger]
+                completed_prefix(fs@,bytes@,files,path,path.v.len()-1,states)
+                && root_return(&states.last(),&machine,machine.fault==0)
             &&& machine.fuel==end.fuel && matched(&machine,&end.heap)
             &&& 3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000
         }),
@@ -1040,12 +1076,13 @@ fn from_files(fs:&[Function],bytes:&[u8],
     let ghost files=Output{rust:rust.skip(split as int),nodes};
     let ghost (path,end,seal)=saved_run(fs@,bytes@,files,saved);
     assert(crate::front_guard::drive_delivered(path,&end,fs@,bytes@,seal));
-    let (mut h,_)=prefix(fs,bytes,None,Ghost(files),Ghost(path));
+    let (mut h,_,Ghost(states))=prefix(fs,bytes,None,Ghost(files),Ghost(path));
     proof {
         assert(same(&h,&end.heap,end.stack@,end.fuel));
         assert(h.stack@[0]==end.stack@[0].value);
     }
     let _=h.launch_self_return();
+    assert(root_return(&states.last(),&h,h.fault==0));
     h
 }
 }
