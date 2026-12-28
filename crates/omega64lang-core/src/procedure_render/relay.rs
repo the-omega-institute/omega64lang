@@ -558,14 +558,16 @@ spec fn audit_path(fs:Seq<Function>,bytes:Seq<u8>,rust:Seq<u8>,split:usize,
         && p.budget==500000000 && render::root_outcome(fs,bytes,files,p,end,Ok(seal))
 }
 
-// The caller supplies the audit result without an execution length.
+// The successful audit and host projection concern the same complete file.
 #[verifier::spinoff_prover]
-fn from_audit(fs:&[Function],bytes:&[u8],end:&ReplayStart,
+fn from_audit<'a,E,C:FnOnce(&'a [u8])->Result<(),E>>(fs:&[Function],bytes:&[u8],end:&ReplayStart,
         Ghost(rust):Ghost<Seq<u8>>,Ghost(split):Ghost<usize>,Ghost(nodes):Ghost<Seq<u8>>,
-        Ghost(seal):Ghost<Option<Seal>>)->(machine:H)
+        Ghost(seal):Ghost<Option<Seal>>,Ghost(check):Ghost<C>)->(machine:H)
     requires bytes@.len()<=524288,
         render::audited(fs@,bytes@,rust,split,nodes,500000000,*end,seal),
+        render::runtime_checked(rust,split,check),
     ensures
+        render::runtime_checked(rust,split,check),
         machine.fault==0,machine.mode==3,machine.stack@.len()==0,
         machine.files.view().rust==Some(rust),machine.files.view().nodes==Some(nodes),
         matched(&machine,&end.heap),machine.fuel==end.fuel,

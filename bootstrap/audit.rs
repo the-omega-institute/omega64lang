@@ -526,13 +526,11 @@ fn check_runtime(prefix: &[u8]) -> Result<(), String> {
     compare_at("program.rs H::run", project_run(binary)?.as_bytes(), &prefix[at..], line, at)
 }
 
-// verus-boundary ed902d1c393a66d67bff4505188289ee85402972a87f2b3f23425b0214617829 对同一输入和源图检查节点、用户区及整件重放，随后核对同一前缀中的独立运行时片段。
+// verus-boundary 740fd9730144c2267ef86d4f94d87e06e47a8d7a78f6da5f01143204e08209aa 解析同一源码并定位用户区，把完整文件和分割位置交给联合审计。
 fn audit(input: &[u8], rust: &[u8], nodes: &[u8]) -> Result<replay::Run, String> {
     let program = source::parse(input)?;
     let start = user_offset(rust)?;
-    let run = replay::audit(&program, input, rust, start, nodes)?;
-    check_runtime(&rust[..start])?;
-    Ok(run)
+    replay::audit(&program, input, rust, start, nodes)
 }
 
 // verus-boundary 23e8d996249aa0e19ef9bc693e80644cfd9a4385c91d50cd4dfaf74676f9beed 从操作系统路径读取原始字节，最多读取上限加一字节，超限或打开、读取失败时返回路径和错误。

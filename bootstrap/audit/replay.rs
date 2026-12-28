@@ -286,22 +286,27 @@ pub fn replay(functions: &[Function], bytes: &[u8], fuel: usize) -> Result<Run> 
     Ok(report(root, seal, fuel, observe))
 }
 
-// verus-boundary dce5db65087af8dc3ed3181165e5cb5f1c7190479a9bd1e87f6af4b2975bfe52 将同一份源与产物交给 core 绑定、重放并比较保存字节，将拒绝原因转成宿主首错诊断。
+// verus-boundary cde073e2ce0d22a345238081f622b1864c3877640cb5a3fd926a01fe7f3bb89f 传入宿主运行时投影检查，联合审计成功后汇总统计，保留核心和运行时首错。
 pub(super) fn audit(functions: &[Function], bytes: &[u8], rust: &[u8], split: usize, nodes: &[u8])
     -> Result<Run>
 {
-    use omega64lang_core::procedure_render::{self, AuditError};
+    use omega64lang_core::procedure_render::{self, AuditError, RuntimeAuditError};
     let mut observe = RunObserver::default();
-    match procedure_render::audit(functions, bytes, super::ARTIFACT_LIMIT, rust, split, nodes,
-        TICK_LIMIT, &mut observe)
-    {
-        Ok((root, seal)) => Ok(report(root, seal, TICK_LIMIT, observe)),
-        Err(AuditError::Marker) => Err("program.rs: invalid user function offset".into()),
-        Err(AuditError::Binding(e)) => Err(super::binding_error(e, &rust[split..], nodes)),
-        Err(AuditError::Start(e)) => Err(start_error(e)),
-        Err(AuditError::Drive(fault, heap, ordinal, _)) =>
+    let error = match procedure_render::audit_with_runtime(
+        functions, bytes, super::ARTIFACT_LIMIT, rust, split, nodes, TICK_LIMIT, &mut observe,
+        super::check_runtime,
+    ) {
+        Ok((root, seal)) => return Ok(report(root, seal, TICK_LIMIT, observe)),
+        Err(RuntimeAuditError::Runtime(e)) => return Err(e),
+        Err(RuntimeAuditError::Core(e)) => e,
+    };
+    match error {
+        AuditError::Marker => Err("program.rs: invalid user function offset".into()),
+        AuditError::Binding(e) => Err(super::binding_error(e, &rust[split..], nodes)),
+        AuditError::Start(e) => Err(start_error(e)),
+        AuditError::Drive(fault, heap, ordinal, _) =>
             Err(drive_error(fault, &heap, ordinal, &mut observe.stats)),
-        Err(AuditError::Files(files)) => {
+        AuditError::Files(files) => {
             for (name, actual, saved) in [
                 ("program.rs", rust, &files.rust),
                 ("program.nodes", nodes, &files.nodes),

@@ -2275,3 +2275,59 @@ pub fn audit<O: ReplayObserver>(fs: &[Function], bytes: &[u8], limit: usize, rus
     if first_difference(n, nodes).is_some() { return Err(AuditError::Files(root.files)); }
     Ok((root, seal))
 }
+
+pub enum RuntimeAuditError<E> {
+    Core(AuditError),
+    Runtime(E),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The host checker accepted the entire runtime slice of this file.
+#[verifier::prophetic]
+pub open spec fn runtime_checked<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
+    rust: Seq<u8>, split: usize, check: C,
+) -> bool {
+    &&& split <= rust.len()
+    &&& exists |prefix: &'a [u8], result: Result<(), E>| #[trigger] check.ensures((prefix,), result)
+        && result.is_ok() && prefix@ == rust.take(split as int)
+}
+}
+
+/// Run the independent host check on the same split used by the core audit.
+/// A core rejection takes priority over any runtime discrepancy.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall |prefix: &'a [u8]| #[trigger] check_runtime.requires((prefix,)),
+    ensures match out {
+        Ok((root, seal)) =>
+            audited(fs@, bytes@, rust@, split, nodes@, budget, root, seal)
+            && runtime_checked(rust@, split, check_runtime),
+        Err(RuntimeAuditError::Core(e)) => rejected(fs@, bytes@, rust@, split, nodes@, budget, e),
+        Err(RuntimeAuditError::Runtime(_)) => true,
+    },
+))]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
+pub fn audit_with_runtime<'a, O: ReplayObserver, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
+    fs: &[Function], bytes: &[u8], limit: usize, rust: &'a [u8], split: usize, nodes: &[u8],
+    budget: usize, observe: &mut O, check_runtime: C,
+) -> Result<(ReplayStart, Option<Seal>), RuntimeAuditError<E>> {
+    let (root, seal) = match audit(fs, bytes, limit, rust, split, nodes, budget, observe) {
+        Ok(result) => result,
+        Err(e) => return Err(RuntimeAuditError::Core(e)),
+    };
+    let prefix = &rust[..split];
+    let checked = check_runtime(prefix);
+    match checked {
+        Ok(_) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(checked.is_ok());
+                assert(prefix@ == rust@.take(split as int));
+                assert(check_runtime.ensures((prefix,), checked));
+                assert(runtime_checked(rust@, split, check_runtime));
+            }
+            Ok((root, seal))
+        },
+        Err(e) => Err(RuntimeAuditError::Runtime(e)),
+    }
+}

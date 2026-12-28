@@ -419,6 +419,18 @@ fn audit_checks_nodes_after_a_matching_rust_output() {
         let (user, nodes) = source::render(&program, input, super::ARTIFACT_LIMIT).unwrap();
         let rust = [prefix.as_bytes(), &user].concat();
         let result = audit(input, &rust, &nodes);
+        if body == &changed {
+            let mut bad_nodes = nodes.clone();
+            bad_nodes[0] = b'9';
+            let error = audit(input, &rust, &bad_nodes).err().unwrap();
+            assert_eq!(error, "source -> program.nodes: line 1, byte 0: expected 0x30, got 0x39");
+
+            // Core replay must reject the same runtime-prefix mutation before
+            // its result can be consumed as an H-state witness.
+            let replay_error = super::replay::audit(&program, input, &rust, prefix.len(), &nodes)
+                .err().expect("runtime prefix mutation must fail the replay bridge");
+            assert!(replay_error.starts_with("program.rs H::binary: line "), "{replay_error}");
+        }
         if let Some(prefix) = expected {
             let err = result.err().unwrap();
             assert!(err.starts_with(prefix), "{err}");
