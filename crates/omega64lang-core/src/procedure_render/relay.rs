@@ -1,7 +1,9 @@
 //! Run self-hosting methods from the root. Live frames decide when to
 //! return. A rejected instruction before that point has a separate prefix.
 use super::*;
+use crate::control::Local;
 verus! {
+spec fn is_push(kind: Kind) -> bool { matches!(kind, Kind::Local(Local::Push(_))) }
 // The numeric result uses the operands of this exact statement.
 #[verifier::spinoff_prover]
 fn number(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(bytes):Ghost<Seq<u8>>,
@@ -106,6 +108,8 @@ pub(super) fn step(h:&mut H,fs:&[Function],id:usize,pc:usize,local:u64,
         operand(path.v[at].active.kind(fs@),values(path.v[at].active.slots),local),
         !(path.v[at].active.kind(fs@) is Op),!(path.v[at].active.kind(fs@) is Text),
     ensures state_linked(final(h),path.v[at+1]),
+        is_push(path.v[at].active.kind(fs@)) ==>
+            h_projection(final(h)) == push_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q=path.v[at];
     let ghost r=path.v[at+1];
@@ -356,6 +360,8 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
         visit(fs@,bytes@,files,path,at),
         path.v[at].record_answer(fs@,path.v[at+1],&path.seg[at],&path.seg[at+1]),
         completed_at(fs@,bytes@,files,path,at,old(h),final(h)),
+        is_push(path.v[at].active.kind(fs@)) ==>
+            h_projection(final(h)) == push_projection(h_projection(old(h)), path.v[at+1]),
 {
     let ghost q = path.v[at];
     let ghost r = path.v[at+1];
@@ -526,6 +532,22 @@ spec fn projection_linked(p: &HStateProjection, q: RowPoint) -> bool {
     &&& values(q.active.vm.stack) == p.stack && p.fuel == q.active.vm.fuel
     &&& p.files == q.files && save::valid_files(q.files, p.budget)
 }
+
+// Row points carry the new stack and fuel. The other H fields come from
+// the incoming projection, including the buffers the replay does not record.
+spec fn push_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
+    HStateProjection { stack: values(next.active.vm.stack), fuel: next.active.vm.fuel as u64, ..p }
+}
+
+proof fn push_projection_link(fs: Seq<Function>, q: RowPoint, r: RowPoint,
+    p: HStateProjection, v: u64)
+    requires projection_linked(&p, q),
+        q.active.kind(fs) == Kind::Local(crate::control::Local::Push(v)),
+        render::local_effect(fs, q, r),
+    ensures projection_linked(&push_projection(p, r), r),
+        push_projection(p, r).stack == p.stack.push(v),
+        push_projection(p, r).fuel + 1 == p.fuel,
+{}
 
 proof fn replay_boot_projection(fs: Seq<Function>, root: &ReplayStart, source: Seq<u8>)
     requires source.len() <= 524288, root.initial(fs, source, 500000000),
