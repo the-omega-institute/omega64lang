@@ -9419,6 +9419,53 @@ mod call_regressions {
         (vm, stack, err)
     }
 
+    #[test]
+    fn parse_line_walk_charges_eof_and_parent_frame_separately() {
+        let fs = source::parse(COMPILER.as_bytes()).unwrap();
+        let parse = front_id(&fs, "fn parse ");
+        let line_end = front_id(&fs, "fn line_end ");
+        assert_eq!(fs[parse].code[19].kind, Kind::Call(line_end));
+
+        for (src, lines, visits, child_ticks, parent_ticks) in [
+            (b"".as_slice(), 0, 0, 0, 0),
+            (b"\n", 1, 1, 26, 2),
+            (b"plus 0 0 0", 1, 11, 314, 2),
+            (b"plus 0 0 0\n", 1, 11, 326, 2),
+            (b"\nplus 0 0 0", 2, 12, 340, 4),
+            (b"\nplus 0 0 0\n", 2, 12, 352, 4),
+        ] {
+            let (vm, _, error) = ordinary_render(traced_interpreter(&fs, TICK_LIMIT), COMPILER, src);
+            if src.is_empty() || src == b"\n" {
+                assert!(error.ends_with("empty program"), "{error}");
+            } else {
+                assert!(error.ends_with("unexpected self output name"), "{error}");
+            }
+            let steps = &vm.stats.selector.as_ref().unwrap().steps;
+            let mut totals = (0, 0, 0, 0);
+            for (i, call) in steps.iter().enumerate()
+                .filter(|(_, step)| step.id == parse && step.frame.pc == 19)
+            {
+                let setup = &steps[i - 2];
+                let resumed = &steps[call.after.unwrap().end];
+                assert_eq!((setup.id, setup.frame.pc), (parse, 17));
+                assert_eq!((resumed.id, resumed.frame.pc), (parse, 20));
+                assert_eq!(setup.frame_start, call.frame_start);
+                assert_eq!(resumed.frame_start, call.frame_start);
+                totals.0 += 1;
+                totals.1 += steps[i + 1..call.after.unwrap().end].iter()
+                    .filter(|step| step.id == line_end && step.frame.pc == 0).count();
+                totals.2 += resumed.ticks - call.ticks;
+                totals.3 += call.ticks - setup.ticks;
+            }
+            assert_eq!(totals, (lines, visits, child_ticks, parent_ticks), "{src:?}");
+            assert_eq!(
+                steps.iter().filter(|step| step.id == parse && step.frame.pc == 4).count(),
+                lines + 1,
+                "the final parse guard is outside the child calls"
+            );
+        }
+    }
+
     fn saved_render(code: &str, src: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
         let fs = source::parse(code.as_bytes()).unwrap();
         let (vm, _, err) = ordinary_render(interpreter(&fs, TICK_LIMIT), code, src);

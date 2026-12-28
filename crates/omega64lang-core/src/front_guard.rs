@@ -8795,14 +8795,30 @@ impl LineCall {
             self.caller.active.vm.fuel <= self.resumed.active.vm.fuel
                 + run.line_visits * scan.line + scan.line_fixed,
     {
+        self.line_debit(fs, parse, line, fields, row, frame, run, before, s, src, p);
+        line_charge_quote(fs, parse, line, fields, row, number, layout, render, paths, q, scan, frame);
+        vstd::arithmetic::mul::lemma_mul_inequality(30,scan.line as int,run.line_visits as int);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(scan.line as int,run.line_visits as int);
+    }
+
+    proof fn line_debit(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int)
+        requires field_sites(fs, parse, line, fields, row), frame.len() == 8,
+            frame[0] == src, frame[3] == p, token_bytes(before, src, s), 0 <= p <= s.len(),
+            run.line.steps(fs, line, before, src, p, run.line_visits, run.stop),
+            self.scan == run.line, self.scan_return(fs, parse, line, frame, before),
+        ensures run.stop == line_limit(s, p), run.line_visits == run.stop - p + 1,
+            self.caller.active.vm.frame.pc == 19, self.resumed.active.vm.frame.pc == 20,
+            self.caller.active.vm.fuel + 2 == self.start.fuel,
+            self.resumed.active.vm.fuel + line_progress::line_price(s, p)
+                == self.caller.active.vm.fuel,
+    {
         let setup = FieldSetup { states: seq![self.resumed.active.vm], old: self.resumed.active.slots };
         self.resume(fs, parse, line, fields, row, frame, before, setup,
             self.resumed, s, src, p, run, 0);
         assert(self.resumed.active.vm.fuel + line_progress::line_price(s, p)
             == self.caller.active.vm.fuel);
-        line_charge_quote(fs, parse, line, fields, row, number, layout, render, paths, q, scan, frame);
-        vstd::arithmetic::mul::lemma_mul_inequality(30,scan.line as int,run.line_visits as int);
-        vstd::arithmetic::mul::lemma_mul_is_commutative(scan.line as int,run.line_visits as int);
     }
 
     pub open spec fn scan_return(self, fs: Seq<Function>, parse: usize, line: usize, frame: Seq<u64>,
@@ -31527,6 +31543,32 @@ pub struct ParseLines {
 }
 
 impl ParseLines {
+    pub open spec fn complete_scan(self, source: Seq<u8>) -> bool {
+        let lines = crate::business_bounds::source_line_count(source);
+        let eof = crate::business_bounds::final_eof_visit(source);
+        let total = self.scan_totals(0);
+        &&& self.visits.len() == lines
+        &&& total.0 == source.len() + eof
+        &&& total.1 == 30 * total.0 - 4 * lines - 12 * eof
+        &&& total.2 == 2 * lines
+    }
+
+    /// Visits, child fuel (PC19 to PC20) and the separate parent setup.
+    pub closed spec fn scan_totals(self, from: int) -> (int, int, int)
+        decreases self.visits.len() - from,
+    {
+        if 0 <= from < self.visits.len() {
+            let v = self.visits[from];
+            let call = v.ret.line_call;
+            let tail = self.scan_totals(from + 1);
+            (v.run.line_visits + tail.0,
+                call.caller.active.vm.fuel - call.resumed.active.vm.fuel + tail.1,
+                call.start.fuel - call.caller.active.vm.fuel + tail.2)
+        } else {
+            (0, 0, 0)
+        }
+    }
+
     // Observe the two local instructions. Their indices, reads, and
     // the shape of the caller stack follow from the decoded code.
     pub closed spec fn render_steps(self,fs:Seq<Function>) -> bool {
@@ -32453,6 +32495,12 @@ impl RowTrace {
                 &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
             }),
         ensures ({
+            let call = v.ret.line_call;
+            &&& v.run.line_visits == line_limit(s,p) - p + 1
+            &&& call.caller.active.vm.fuel + 2 == call.start.fuel
+            &&& call.resumed.active.vm.fuel + line_progress::line_price(s,p)
+                == call.caller.active.vm.fuel
+        }), ({
             let a = self.points[v.store+4];
             let end = content_limit(s,p);
             let start = self.points[v.inc+4];
@@ -32485,6 +32533,8 @@ impl RowTrace {
         self.read_table(fs,bytes,t,v.inc+5,3);
         assert(v.ret.line_call.caller.active.slots == a.active.slots);
         assert(v.ret.line_call.caller.callers == a.callers);
+        v.ret.scan_debit(fs,parse,scan.line,scan.fields,row,frame,run,&h,s,p,
+            z.active.vm,z.active.slots);
         v.ret.resume_table(fs,parse,scan.line,scan.fields,row,frame,run,table,
             z.active.vm,z.active.slots,&h,s,frame[0],p);
         assert(z.active.id == parse);
@@ -32597,6 +32647,15 @@ impl RowTrace {
                 &&& token_bytes(&self.points[0].heaps.last(),src,s)
             }),
         ensures forall |h:int| k <= h < rows.len() ==> #[trigger] self.row_fields(t,rows[h],s,h),
+            ({
+                let total = scan.scan_totals(n);
+                let lines = crate::business_bounds::physical_lines_left(s,p);
+                let eof = if p < s.len() { crate::business_bounds::final_eof_visit(s) } else { 0nat };
+                &&& scan.visits.len() - n == lines
+                &&& total.0 == s.len() - p + eof
+                &&& total.1 == 30 * total.0 - 4 * lines - 12 * eof
+                &&& total.2 == 2 * lines
+            }),
             self.parse_line_walk(fs,s,rows,scan,n,k,p,start,true), ({
             let z = self.points.last();
             &&& z.active.id == self.points[0].active.id
@@ -32609,7 +32668,14 @@ impl RowTrace {
         decreases s.len()-p,
     {
         crate::business_input::advance_line(s,c,p,k,n);
+        reveal(ParseLines::scan_totals);
         reveal(RowTrace::parse_line_walk);
+        if p >= s.len() {
+            assert(n == scan.visits.len());
+            assert(scan.scan_totals(n) == (0int, 0int, 0int));
+            crate::business_bounds::physical_lines_end(s);
+            assert(crate::business_bounds::physical_lines_left(s,p) == 0);
+        }
         let id = self.points[0].active.id;
         let neg = called_at(fs,id,9);
         self.parse_line_at(fs,bytes,t,s,start);
@@ -32641,12 +32707,18 @@ impl RowTrace {
         let end = content_limit(s,p);
         let skip = stop(s,p,end,Scan::Blank) == end;
         let next = if lf < s.len() {lf+1} else {lf};
+        extent(s,p,s.len() as int,Scan::Line);
+        assert forall |j:int| p <= j < lf implies #[trigger] s[j] != 10 by {
+            assert(crate::business_input::continues(s[j],Scan::Line));
+        }
+        crate::business_bounds::physical_lines_step(s,p,lf);
         let r = if skip {k} else {k+1};
         if !skip { self.parse_line_resume(fs,bytes,t,row,j+4,v.advance); }
         if !recorded { self.parse_line_pair(fs,bytes,t,v.advance); }
         self.parse_line_advance(fs,bytes,t,v.advance);
         assert(self.parse_line_head(t,n+1,next,s.len(),v.advance+5));
         self.parse_line_suffix(fs,bytes,t,row,rows,c,s,scan,n+1,r,next,v.advance+5,recorded);
+        assert(scan.scan_totals(n).0 == v.run.line_visits + scan.scan_totals(n+1).0);
         assert forall |h:int| k <= h < rows.len() implies
             #[trigger] self.row_fields(t,rows[h],s,h) by {
             if h < r {
@@ -32680,7 +32752,8 @@ impl RowTrace {
         requires parse_write_code(fs,row), c.len() == 11*rows.len(),
             self.parse_line_observation(fs,bytes,t,row,s,rows,scan,recorded), recorded || self.parse_line_numbers(fs),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
-        ensures self.parse_steps(fs,bytes,t), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
+        ensures scan.complete_scan(s),
+            self.parse_steps(fs,bytes,t), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
             forall |k:int| 0 <= k < rows.len() ==> #[trigger] self.row_fields(t,rows[k],s,k),
             forall |k:int| 0 <= k < rows.len() ==>
                 #[trigger] self.parse_write_caller(t,row,rows[k],c[11*k+10]), ({
@@ -32704,6 +32777,8 @@ impl RowTrace {
         crate::business_input::bound_lines(s,c,nodes,obs,views);
         crate::business_input::line_cursor_start(s);
         self.parse_line_suffix(fs,bytes,t,row,rows,c,s,scan,0,0,0,5,recorded);
+        crate::business_bounds::physical_lines_start(s);
+        if s.len() == 0 { assert(crate::business_bounds::final_eof_visit(s) == 0); }
     }
 
     #[verifier::spinoff_prover]
@@ -32713,7 +32788,8 @@ impl RowTrace {
         requires self.parse_write_shape(fs,t,row,rows,c),
             self.parse_line_input(fs,bytes,t,row,s,rows,scan),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
-        ensures self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,row,rows,c), ({
+        ensures scan.complete_scan(s),
+            self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,row,rows,c), ({
             let z = self.points.last();
             &&& z.active.id == scan.entry.active.id
             &&& self.points[0].active.slots[1] == scan.entry.active.slots[1]
@@ -42889,7 +42965,7 @@ impl RenderParse {
         obs:Seq<crate::business_graph::Observation>,views:Seq<Layout>)
         requires self.parsing(fs,bytes,render,t,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
-        ensures ({
+        ensures self.scan.complete_scan(source), ({
             let w = self.writes;
             let e = self.scan.entry;
             let h = e.heaps.last();
@@ -42938,6 +43014,50 @@ impl RenderParse {
         self.scan.entry.active.vm.fuel - self.writes.points.last().active.vm.fuel
     }
 
+    #[verifier::spinoff_prover]
+    pub proof fn render_parse_scan_charge(self, fs: Seq<Function>, bytes: Seq<u8>,
+        render: usize, t: u64, row: usize, source: Seq<u8>, cells: Seq<u64>,
+        nodes: Seq<crate::business_graph::RawNode>, obs: Seq<crate::business_graph::Observation>,
+        views: Seq<Layout>, number: usize, layout: usize, paths: RowPaths, q: RowCharges,
+        quote: ScanCharges)
+        requires self.parsing(fs,bytes,render,t,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+            outside_priced(fs,self.scan.fields,number,row,layout,render,paths,self.scan.line,
+                self.writes.points[0].active.id,q,Some(quote)),
+        ensures self.scan.complete_scan(source),
+            ({
+                let total = self.scan.scan_totals(0);
+                let lines = self.scan.visits.len();
+                &&& total.1 <= total.0 * quote.line + lines * quote.line_fixed
+                &&& total.1 <= source.len() * quote.line + lines * (quote.line + quote.line_fixed)
+            }),
+    {
+        self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        reveal(RenderParse::parsing);
+        reveal(RowTrace::parse_line_input);
+        let w = self.writes;
+        let scan = self.scan;
+        let parse = w.points[0].active.id;
+        let frame = Seq::new(8, |i:int| 0u64);
+        line_charge_quote(fs,parse,scan.line,scan.fields,row,number,layout,render,paths,
+            q,quote,frame);
+        let visits = scan.scan_totals(0).0;
+        let lines = scan.visits.len() as int;
+        let rate = quote.line as int;
+        let fixed = quote.line_fixed as int;
+        let n = source.len() as int;
+        let eof = crate::business_bounds::final_eof_visit(source) as int;
+        vstd::arithmetic::mul::lemma_mul_inequality(30,rate,visits);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(rate,visits);
+        if eof == 1 {
+            crate::business_bounds::final_eof_has_line(source);
+        }
+        assert(visits <= n + lines);
+        vstd::arithmetic::mul::lemma_mul_inequality(visits,n+lines,rate);
+        assert((n+lines)*rate + lines*fixed == n*rate + lines*(rate+fixed))
+            by(nonlinear_arith);
+    }
+
     pub closed spec fn returning(self,fs:Seq<Function>,parse:usize,render:usize) -> bool {
         &&& string_local(fs,parse,self.writes.points.last(),self.returned)
         &&& self.returned.resume(fs,self.body.at[3]) && self.body.steps(fs,render,3,4)
@@ -42953,7 +43073,7 @@ impl RenderParse {
         requires valid_program(fs,PRIMITIVES@), render_masks(fs,m,render),
             render_rows(fs,parse,render,parent,pc), self.parsing(fs,bytes,render,t,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views), self.returning(fs,parse,render),
-        ensures self.scan.request.call(fs,self.scan.render), self.scan.render_input(fs,render,parse,source), ({
+        ensures self.scan.complete_scan(source), self.scan.request.call(fs,self.scan.render), self.scan.render_input(fs,render,parse,source), ({
             let entry = self.scan.render;
             let a = self.writes.points.last();
             let b = self.body.at[4];
@@ -43024,7 +43144,7 @@ impl RenderParse {
             render_rows(fs,parse,render,parent,pc), self.parsing(fs,bytes,render,t,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
             self.returning(fs,parse,render), self.guard(fs,render,to),
-        ensures self.scan.render_input(fs,render,parse,source), self.parse_cost() >= 0, ({
+        ensures self.scan.complete_scan(source), self.scan.render_input(fs,render,parse,source), self.parse_cost() >= 0, ({
             let request = self.scan.request;
             let args = request.active.vm.stack;
             let start = self.scan.render;
@@ -43089,7 +43209,7 @@ impl RenderLoop {
             run.input(runtime,prefix), run.parsing(fs,bytes,render,t,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
             run.returning(fs,parse,render), run.guard(fs,render,init.body.at[13]),
-        ensures run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0,
+        ensures run.scan.complete_scan(source), run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0,
             init.input(render,source,nodes,obs,views,runtime,prefix),
             0 < run.visits.len() == nodes.len(), ({
                 let p = run.scan.request;
@@ -43144,7 +43264,7 @@ impl RenderLoop {
             init.steps(fs,bytes,render,runtime), init.body.at[26] == copy.at[26],
             copy.steps(fs,render,26,31), copy.at[31] == self.at(0),
             self.steps(fs,bytes,render), tail.steps(fs,bytes,render,self.exit),
-        ensures run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0, init.first() ==> init.machine_cost() >= 2,
+        ensures run.scan.complete_scan(source), run.scan.render_input(fs,render,parse,source), run.parse_cost() >= 0, init.first() ==> init.machine_cost() >= 2,
             init.input(render,source,nodes,obs,views,runtime,prefix),
             0 < run.visits.len() == self.visits.len() == nodes.len(), ({
             let p = run.scan.request;
@@ -74936,6 +75056,23 @@ impl FieldReturn {
         &&& self.line_call.observed(fs, parse, line, frame, before, self.setup, self.caller)
         &&& self.setup.locals(fs, parse, p.slots, 5)
         &&& self.caller.call(fs, self.entered) && a.id == fields && a == run.entry.start
+    }
+
+    pub(super) proof fn scan_debit(self, fs: Seq<Function>, parse: usize, line: usize,
+        fields: usize, row: usize, frame: Seq<u64>, run: FieldTrace, before: &ReplayHeap,
+        s: Seq<u8>, p: int, store: ReplayState, old: Seq<ReplayWord>)
+        requires field_sites(fs,parse,line,fields,row), frame.len() == 8, frame[3] == p,
+            token_bytes(before,frame[0],s), 0 <= p <= s.len(),
+            run.line.steps(fs,line,before,frame[0],p,run.line_visits,run.stop),
+            self.observed(fs,parse,line,fields,frame,run,store,old,before),
+        ensures run.line_visits == line_limit(s,p) - p + 1,
+            self.line_call.caller.active.vm.fuel + 2 == self.line_call.start.fuel,
+            self.line_call.resumed.active.vm.fuel + line_progress::line_price(s,p)
+                == self.line_call.caller.active.vm.fuel,
+    {
+        reveal(FieldReturn::observed);
+        reveal(FieldReturn::called);
+        self.line_call.line_debit(fs,parse,line,fields,row,frame,run,before,s,frame[0],p);
     }
 
     /// The call already binds the source and line limit when the first
