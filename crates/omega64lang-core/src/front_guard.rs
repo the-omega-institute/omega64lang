@@ -61181,6 +61181,15 @@ pub struct SlotsOnesTrace {
 }
 
 impl SlotsOnesTrace {
+    spec fn contiguous_steps(self,fs:Seq<Function>,id:usize,neg:usize) -> bool {
+        let c = self.code;
+        &&& c.steps(fs,id,402,413)
+        &&& self.contiguous.caller == c.at[413]
+        &&& self.contiguous.steps(fs,neg)
+        &&& self.contiguous.next == c.at[414]
+        &&& c.trial_start_if(fs,id,414,500)
+    }
+
     spec fn flag_steps(self,fs:Seq<Function>,id:usize,p:int) -> bool {
         let c = self.code;
         &&& c.trial_start_if(fs,id,p,p+6)
@@ -61778,9 +61787,9 @@ impl SlotsOnesTrace {
     }
 
     #[verifier::spinoff_prover]
-    proof fn contiguous_test(self,r:TrialDispatch,fs:Seq<Function>,id:usize,neg:usize,used:usize)
-        requires slots_ones_code(fs,id,neg,used),self.shifted_steps(r,fs,id,neg),
-            self.code.trial_start_taken(401),self.code.at[402].active.vm.frame.pc == 402,
+    proof fn contiguous_test(self,fs:Seq<Function>,id:usize,neg:usize,used:usize)
+        requires slots_ones_code(fs,id,neg,used),self.contiguous_steps(fs,id,neg),
+            self.code.at[402].active.vm.frame.pc == 402,
             self.code.at[402].active.slots.len() == 19,
         ensures ({
             let c = self.code;
@@ -61796,7 +61805,6 @@ impl SlotsOnesTrace {
             &&& w.vm.fuel + 31 == v.vm.fuel
         }),
     {
-        reveal(SlotsOnesTrace::shifted_steps);
         let z = self.code.at;
         let s = z[402].active.vm.stack;
         let code = fs[id as int].code@;
@@ -61848,7 +61856,8 @@ impl SlotsOnesTrace {
         let code = fs[id as int].code@;
         self.shifted_start(r,fs,id,neg,used);
         if !c.trial_start_taken(401) { return; }
-        self.contiguous_test(r,fs,id,neg,used);
+        assert(self.contiguous_steps(fs,id,neg));
+        self.contiguous_test(fs,id,neg,used);
         if c.trial_start_taken(414) {
             self.op(fs,id,neg,used,415);
             self.op(fs,id,neg,used,416);
@@ -76018,6 +76027,14 @@ mod leaf_tables;
 mod leaf_clock;
 #[cfg(verus_keep_ghost)]
 mod leaf_clock_code;
+#[cfg(verus_keep_ghost)]
+mod leaf_clock_100;
+#[cfg(verus_keep_ghost)]
+mod leaf_clock_100_code;
+#[cfg(verus_keep_ghost)]
+mod leaf_clock_mixed;
+#[cfg(verus_keep_ghost)]
+mod leaf_clock_mixed_code;
 #[cfg(verus_keep_ghost)]
 mod leaf_walks;
 #[cfg(verus_keep_ghost)]
