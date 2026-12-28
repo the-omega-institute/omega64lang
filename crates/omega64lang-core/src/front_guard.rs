@@ -8721,8 +8721,42 @@ pub struct LineCall {
 }
 
 impl LineCall {
-    pub open spec fn observed(self, fs: Seq<Function>, parse: usize, line: usize, frame: Seq<u64>,
-        before: &ReplayHeap, setup: FieldSetup, next: RowPoint) -> bool {
+    /// A completed scan pays for every continuing byte and the final
+    /// visit. The two loads before the call stay in the parser's span.
+    #[verifier::spinoff_prover]
+    pub proof fn line_charge(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
+        row: usize, frame: Seq<u64>, run: FieldTrace, before: &ReplayHeap, s: Seq<u8>,
+        src: u64, p: int, number: usize, layout: usize, render: usize, paths: RowPaths,
+        q: RowCharges, scan: ScanCharges)
+        requires field_sites(fs, parse, line, fields, row), frame.len() == 8,
+            frame[0] == src, frame[3] == p, token_bytes(before, src, s), 0 <= p <= s.len(),
+            run.line.steps(fs, line, before, src, p, run.line_visits, run.stop),
+            self.scan == run.line, self.scan_return(fs, parse, line, frame, before),
+            outside_priced(fs, fields, number, row, layout, render, paths, line, parse, q, Some(scan)),
+        ensures run.stop == line_limit(s, p), run.line_visits == run.stop - p + 1,
+            scan.line >= 30, scan.line_fixed == 3,
+            self.caller.active.vm.frame.pc == 19, self.resumed.active.vm.frame.pc == 20,
+            self.caller.active.vm.fuel + 2 == self.start.fuel,
+            line_prefix_paid(fs[parse as int].code@, line, fields, row, scan.parse_line,
+                self.start.fuel - self.caller.active.vm.fuel),
+            self.resumed.active.vm.fuel + 30 * (run.stop-p)
+                + (if run.stop == s.len() { 14int } else { 26int })
+                == self.caller.active.vm.fuel,
+            self.caller.active.vm.fuel <= self.resumed.active.vm.fuel
+                + run.line_visits * scan.line + scan.line_fixed,
+    {
+        let setup = FieldSetup { states: seq![self.resumed.active.vm], old: self.resumed.active.slots };
+        self.resume(fs, parse, line, fields, row, frame, before, setup,
+            self.resumed, s, src, p, run, 0);
+        assert(self.resumed.active.vm.fuel + line_progress::line_price(s, p)
+            == self.caller.active.vm.fuel);
+        line_charge_quote(fs, parse, line, fields, row, number, layout, render, paths, q, scan, frame);
+        vstd::arithmetic::mul::lemma_mul_inequality(30,scan.line as int,run.line_visits as int);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(scan.line as int,run.line_visits as int);
+    }
+
+    pub open spec fn scan_return(self, fs: Seq<Function>, parse: usize, line: usize, frame: Seq<u64>,
+        before: &ReplayHeap) -> bool {
         let p = self.caller.active;
         let end = self.scan.end;
         let c = self.exit.active;
@@ -8735,21 +8769,28 @@ impl LineCall {
         &&& self.exit.callers == self.entered.callers && self.exit.heaps == self.entered.heaps
         &&& c.id == line && parse_local(fs, line, end.vm, c.vm, end.slots, c.slots)
         &&& self.exit.resume(fs, self.resumed)
+    }
+
+    pub open spec fn observed(self, fs: Seq<Function>, parse: usize, line: usize, frame: Seq<u64>,
+        before: &ReplayHeap, setup: FieldSetup, next: RowPoint) -> bool {
+        &&& self.scan_return(fs, parse, line, frame, before)
         &&& self.resumed.active.vm == setup.states[0] && self.resumed.active.slots == setup.old
         &&& self.resumed.callers == next.callers && self.resumed.heaps == next.heaps
     }
 
     pub proof fn resume(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
         row: usize, frame: Seq<u64>, before: &ReplayHeap, setup: FieldSetup, next: RowPoint,
-        s: Seq<u8>, src: u64, p: int, run: FieldTrace)
+        s: Seq<u8>, src: u64, p: int, run: FieldTrace, n: int)
         requires field_sites(fs, parse, line, fields, row),
             frame.len() == 8, frame[0] == src, frame[3] == p,
             token_bytes(before, src, s), 0 <= p <= s.len(),
             self.observed(fs, parse, line, frame, before, setup, next),
             self.scan == run.line, self.scan.steps(fs, line, before, src, p, run.line_visits, run.stop),
-            setup.locals(fs, parse, next.active.slots, 5),
-        ensures setup.prefix(fs, parse, frame, run.stop, next.active.slots, 5),
+            setup.locals(fs, parse, next.active.slots, n),
+        ensures setup.prefix(fs, parse, frame, run.stop, next.active.slots, n),
             self.caller.active.vm.frame.pc == 19,
+            self.caller.active.vm.fuel + 2 == self.start.fuel, setup.states[0].frame.pc == 20,
+            run.stop == line_limit(s,p), run.line_visits == run.stop-p+1,
             self.scan.start.slots[0] == self.caller.active.slots[0],
             self.scan.start.slots[1] == self.caller.active.slots[3],
             self.exit.active.vm.frame.pc == 22 && self.resumed.active.id == parse,
@@ -23501,6 +23542,143 @@ pub closed spec fn outside_priced(fs:Seq<Function>,fields:usize,number:usize,row
     exists |fees:Seq<u64>,head:usize,end:usize,writer:usize,ret:u64|
         #[trigger] outside_quotes(fs,fields,number,row,layout,render,paths,fees,head,end,writer,ret,q)
         && (scan.is_some() ==> scan_quotes(fs,fees,line,fields,number,parser,row,scan.unwrap()))
+}
+
+// The reversed span stores the price from pc at 20-pc. Only
+// instantiate the recurrence at the instructions we actually follow.
+spec fn line_rates(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>) -> bool {
+    rev.len() == 21 && rev[0] == 0 && forall |p: int| 0 <= p < 20 ==> #[trigger] rev[20-p]
+        == row_step(c[p].kind, p, 20, fees, rev, None, SpanSplit::Regular(None), false)
+}
+
+proof fn line_charge_at(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>, p: int)
+    requires line_rates(c, fees, rev), 0 <= p < 20,
+    ensures rev[20-p] == row_step(c[p].kind, p, 20, fees, rev, None, SpanSplit::Regular(None), false),
+{
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_advance(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>)
+    requires line_steps(c), line_rates(c, fees, rev),
+    ensures rev[4] == 7,
+{
+    crate::audit_rules::numeric_row(0);
+    assert(selector_tick(c[18].kind, fees) == 4);
+    line_charge_at(c, fees, rev, 19);
+    line_charge_at(c, fees, rev, 18);
+    line_charge_at(c, fees, rev, 17);
+    line_charge_at(c, fees, rev, 16);
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_byte(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>)
+    requires line_steps(c), line_rates(c, fees, rev),
+    ensures rev[12] >= rev[4] + 12,
+{
+    crate::audit_rules::numeric_row(10);
+    crate::audit_rules::buffer_rows();
+    assert(selector_tick(c[10].kind, fees) == 4);
+    assert(selector_tick(c[12].kind, fees) == 4);
+    line_charge_at(c, fees, rev, 13);
+    assert(rev[7] >= 1 + rev[4]);
+    line_charge_at(c, fees, rev, 12);
+    line_charge_at(c, fees, rev, 11);
+    line_charge_at(c, fees, rev, 10);
+    line_charge_at(c, fees, rev, 9);
+    line_charge_at(c, fees, rev, 8);
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_head(c: Seq<Instruction>, fees: Seq<u64>, rev: Seq<u64>)
+    requires line_steps(c), line_rates(c, fees, rev),
+    ensures rev[20] >= rev[12] + 11,
+{
+    crate::audit_rules::numeric_row(10);
+    crate::audit_rules::buffer_rows();
+    assert(selector_tick(c[3].kind, fees) == 3);
+    assert(selector_tick(c[4].kind, fees) == 4);
+    line_charge_at(c, fees, rev, 5);
+    assert(rev[15] >= 1 + rev[12]);
+    line_charge_at(c, fees, rev, 4);
+    line_charge_at(c, fees, rev, 3);
+    line_charge_at(c, fees, rev, 2);
+    line_charge_at(c, fees, rev, 1);
+    line_charge_at(c, fees, rev, 0);
+}
+
+/// The parser span ends at PC 42. Its entries 25, 24, 23 and 22
+/// therefore price the continuations from PC 17, 18, 19 and 20.
+pub closed spec fn line_prefix_paid(c: Seq<Instruction>, line: usize, fields: usize,
+    row: usize, total: u64, paid: int) -> bool {
+    let split = SpanSplit::Parse(line, fields, row);
+    exists |fees: Seq<u64>, rev: Seq<u64>|
+        #[trigger] row_step(c[19].kind, 19, 42, fees, rev, None, split, false) == rev[23]
+        && rev.len() == 39 && rev[0] == 0 && rev[38] == total
+        && rev[25] == rev[22] + paid && rev[23] == rev[22]
+        && forall |pc: int| 4 <= pc < 42 ==> #[trigger] rev[42-pc]
+            == row_step(c[pc].kind, pc, 42, fees, rev, None, split, false)
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_parser(c: Seq<Instruction>, line: usize, fields: usize, row: usize,
+    fees: Seq<u64>, total: u64)
+    requires c[17].kind == Kind::Local(Local::Get(0)), c[18].kind == Kind::Local(Local::Get(3)),
+        c[19].kind == Kind::Call(line),
+        row_span_quote(c, fees, 4, 42, 0, None, SpanSplit::Parse(line, fields, row), false, total),
+    ensures line_prefix_paid(c, line, fields, row, total, 2),
+{
+    reveal(row_span_quote);
+    let split = SpanSplit::Parse(line, fields, row);
+    let rev = choose |rev: Seq<u64>| rev.len() == 39 && rev[0] == 0 && rev[38] == total
+        && forall |pc: int| 4 <= pc < 42 ==> #[trigger] rev[42-pc]
+            == row_step(c[pc].kind, pc, 42, fees, rev, None, split, false);
+    assert(rev[23] == row_step(c[19].kind, 19, 42, fees, rev, None, split, false));
+    assert(rev[24] == row_step(c[18].kind, 18, 42, fees, rev, None, split, false));
+    assert(rev[25] == row_step(c[17].kind, 17, 42, fees, rev, None, split, false));
+    assert(rev[23] == rev[22] && rev[24] == rev[23] + 1 && rev[25] == rev[24] + 1);
+    assert(line_prefix_paid(c, line, fields, row, total, 2));
+}
+
+
+// Follow the continuing arm at both Ifs. The other arm can cost more,
+// so the continuing path gives a lower bound on the static quote.
+#[verifier::spinoff_prover]
+proof fn line_charge_pass(c:Seq<Instruction>, fees:Seq<u64>, total:u64)
+    requires line_steps(c),
+        row_span_quote(c,fees,0,20,0,None,SpanSplit::Regular(None),false,total),
+    ensures total >= 30,
+{
+    reveal(row_span_quote);
+    let rev = choose |rev:Seq<u64>| rev.len() == 21 && rev[0] == 0 && rev[20] == total
+        && forall |p:int| 0 <= p < 20 ==> #[trigger] rev[20-p]
+            == row_step(c[p].kind,p,20,fees,rev,None,SpanSplit::Regular(None),false);
+    assert(rev[0] == 0 && rev[20] == total);
+    line_charge_advance(c, fees, rev);
+    line_charge_byte(c, fees, rev);
+    line_charge_head(c, fees, rev);
+}
+
+#[verifier::spinoff_prover]
+proof fn line_charge_quote(fs:Seq<Function>, parse:usize, line:usize, fields:usize,
+    row:usize, number:usize, layout:usize, render:usize, paths:RowPaths,
+    q:RowCharges, scan:ScanCharges, frame:Seq<u64>)
+    requires field_sites(fs,parse,line,fields,row), frame.len() == 8,
+        outside_priced(fs,fields,number,row,layout,render,paths,line,parse,q,Some(scan)),
+    ensures scan.line >= 30, scan.line_fixed == 3,
+        line_prefix_paid(fs[parse as int].code@, line, fields, row, scan.parse_line, 2),
+{
+    reveal(outside_priced);
+    reveal(scan_quotes);
+    let (fees,head,end,writer,ret) = choose |fees:Seq<u64>,head:usize,end:usize,writer:usize,ret:u64|
+        #[trigger] outside_quotes(fs,fields,number,row,layout,render,paths,fees,head,end,writer,ret,q)
+        && scan_quotes(fs,fees,line,fields,number,parse,row,scan);
+    let c = fs[line as int].code@;
+    line_charge_pass(c,fees,scan.line);
+    let parser = fs[parse as int].code@;
+    assert(dispatch(parser, frame, 0, 0, false, line, fields, row));
+    line_charge_parser(parser, line, fields, row, fees, scan.parse_line);
+    reveal_with_fuel(selector_sum,2);
+    assert(selector_sum(c,fees,21,22) == 1);
 }
 }
 
@@ -74752,7 +74930,7 @@ impl FieldReturn {
     {
         reveal(FieldReturn::called);
         self.line_call.resume(fs, parse, line, fields, row, frame, before, self.setup,
-            self.caller, s, src, p, run);
+            self.caller, s, src, p, run, 5);
         let a = self.entered.active;
         let b = self.caller.active;
         self.setup.replay(fs, parse, line, fields, row, frame, run.stop, b.slots, 5);
