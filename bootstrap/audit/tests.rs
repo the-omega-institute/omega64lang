@@ -2125,6 +2125,8 @@ fn main | : `program.rs` `saved` save `program.nodes` 1 save 0 0 plus relay plus
             ("`other` bad", 23, Host(Name), 1, false),
             ("`program.rs` bad", 23, Host(Duplicate(false)), 1, false),
             ("bad `program.nodes`", 21, Take(Fault::Fuel), 0, true),
+            // The right handle fails before the unpaid left pop.
+            ("bad 0", 21, Handle(0), 0, true),
             ("bad 0", 23, Handle(0), 2, true),
             ("0 bad", 23, Handle(0), 1, false),
         ] {

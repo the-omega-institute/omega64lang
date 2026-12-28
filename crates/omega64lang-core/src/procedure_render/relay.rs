@@ -262,43 +262,66 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
     }
 }
 
-// The audit witness is used to prove that this is the last instruction.
-// Only the current instruction and the suspended callers decide to stop.
 spec fn returned(fs:Seq<Function>,path:DrivePath)->bool {
     let q=path.v.last();
     &&& q.callers.len()==0
     &&& matches!(q.active.kind(fs),Kind::Return|Kind::Finish)
 }
 
+// A successful step must pay its entire stack effect. A short balance
+// locates the last attempt. The attempt itself still decides the fault.
+spec fn short(fs:Seq<Function>,path:DrivePath)->bool {
+    let a=path.v.last().active;
+    a.vm.fuel<a.vm_ticks(fs)
+}
+
+spec fn automatic(fs:Seq<Function>,path:DrivePath)->bool {
+    returned(fs,path) || short(fs,path)
+}
+
 #[verifier::spinoff_prover]
-fn root_return(fs:&[Function],c:&cursor::Cursor,Ghost(bytes):Ghost<Seq<u8>>,
+fn automatic_stop(fs:&[Function],c:&cursor::Cursor,h:&H,Ghost(bytes):Ghost<Seq<u8>>,
         Ghost(files):Ghost<Output>,Ghost(path):Ghost<DrivePath>,Ghost(i):Ghost<int>)->(done:bool)
-    requires 0<=i<path.v.len(),visit(fs@,bytes,files,path,i),
-        cursor::tracks(c,path.v[i]),returned(fs@,path),
+    requires route(fs@,bytes,files,path),render::projected(fs@,bytes,files,path),
+        0<=i<path.v.len(),visit(fs@,bytes,files,path,i),
+        cursor::tracks(c,path.v[i]),state_linked(h,path.v[i]),automatic(fs@,path),
     ensures done==(i+1==path.v.len()),
 {
+    let ghost q=path.v[i];
     let k=fs[c.live.id].code[c.live.pc].kind;
     proof {
-        let q=path.v[i];
         assert(k==q.active.kind(fs@));
+        assert(procedure::valid_function(fs@,PRIMITIVES@,c.live.id as int));
+        assert(procedure::valid_row(fs@,PRIMITIVES@,c.live.id as int,c.live.pc as int));
         if i+1<path.v.len() {
             assert(render::flow::action(fs@,q,path.v[i+1]));
+            assert(visit(fs@,bytes,files,path,i+1));
+            assert(crate::front_guard::vm_spent(fs@,path.v,(i+1) as nat)
+                ==crate::front_guard::vm_spent(fs@,path.v,i as nat)+q.active.vm_ticks(fs@));
+            assert(q.active.vm_ticks(fs@)<=q.active.vm.fuel);
         } else {
             assert(q==path.v.last());
         }
     }
-    c.held.len()==0 && matches!(k,Kind::Return|Kind::Finish)
+    let ticks=match k {
+        Kind::Call(id)=>fs[id].args as u128,
+        Kind::Loop|Kind::If(_)|Kind::Local(_)|Kind::Text{..}=>1u128,
+        Kind::Op(i)=>1u128 + PRIMITIVES[i].1 as u128 + PRIMITIVES[i].2 as u128,
+        _=>0u128,
+    };
+    assert(ticks==q.active.vm_ticks(fs@));
+    (c.held.len()==0 && matches!(k,Kind::Return|Kind::Finish)) || (h.fuel as u128)<ticks
 }
 
-// Successful returns stop on the live root. Only a failure before that
-// return needs the number of edges preceding its last attempted operation.
-// The index into the comparison witness never enters the executable state.
+// Root returns and attempts that cannot pay the successful price are
+// identified from the running machine. Other failures can still supply
+// the number of preceding edges. Witness indices stay in the proof.
 #[verifier::spinoff_prover]
 fn prefix(fs:&[Function],bytes:&[u8],mut before_fault:Option<usize>,Ghost(files):Ghost<Output>,
         Ghost(path):Ghost<DrivePath>)->(pair:(H,cursor::Cursor))
     requires route(fs@,bytes@,files,path),bytes@.len()<=524288,path.budget==500000000,
         match before_fault {
-            None=>returned(fs@,path),
+            None=>automatic(fs@,path),
             Some(n)=>n+1==path.v.len(),
         },
     ensures state_linked(&pair.0,path.v.last()),cursor::tracks(&pair.1,path.v.last()),
@@ -320,14 +343,14 @@ fn prefix(fs:&[Function],bytes:&[u8],mut before_fault:Option<usize>,Ghost(files)
             render::projected(fs@,bytes@,files,path),0<=i<path.v.len(),
             state_linked(&machine,path.v[i]),cursor::tracks(&c,path.v[i]),
             match before_fault {
-                None=>returned(fs@,path),
+                None=>automatic(fs@,path),
                 Some(left)=>i+left+1==path.v.len(),
             },
         decreases path.v.len()-i,
     {
         assert(visit(fs@,bytes@,files,path,i));
         let done=match before_fault {
-            None=>root_return(fs,&c,Ghost(bytes@),Ghost(files),Ghost(path),Ghost(i)),
+            None=>automatic_stop(fs,&c,&machine,Ghost(bytes@),Ghost(files),Ghost(path),Ghost(i)),
             Some(0)=>true,
             Some(left)=>{
                 before_fault=Some(left-1);
@@ -701,7 +724,12 @@ spec fn endpoint(fs:Seq<Function>,bytes:Seq<u8>,files:Output,fault:DriveFault,
     let (start,end)=ends(fs,bytes,files,fault,heap,ordinal);
     let path=witness(fs,bytes,files,fault,start,end);
     if fault is Finish { before_fault is None }
-    else { before_fault is Some && before_fault.unwrap()+1==path.v.len() && applicable(fs,path,fault) }
+    else {
+        applicable(fs,path,fault) && match before_fault {
+            Some(n)=>n+1==path.v.len(),
+            None=>short(fs,path) || matches!(fault,DriveFault::Enter(_,_,Some(crate::control::Fault::Fuel))),
+        }
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -738,6 +766,18 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
     proof {selected(fs@,bytes@,rust,split,nodes,fault,heap,ordinal);}
     let ghost (start,end)=ends(fs@,bytes@,files,fault,heap,ordinal);
     let ghost path=witness(fs@,bytes@,files,fault,start,end);
+    proof {
+        if before_fault.is_none() && !(fault is Finish) {
+            let q=path.v.last();
+            assert(render::instruction_stop(fs@,bytes@,files,path,stopped(end),fault));
+            if let DriveFault::Enter(_,_,Some(crate::control::Fault::Fuel))=fault {
+                assert(q.active.kind(fs@) is Call);
+                assert(render::entry_stop(fs@,bytes@,files,path,stopped(end),fault));
+                assert(q.active.vm.fuel<q.active.vm_ticks(fs@));
+            }
+            assert(short(fs@,path));
+        }
+    }
     let (machine,c)=prefix(fs,bytes,before_fault,Ghost(files),Ghost(path));
     let ghost q=path.v.last();
     let k=fs[c.live.id].code[c.live.pc].kind;
