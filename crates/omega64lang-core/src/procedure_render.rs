@@ -271,6 +271,23 @@ pub open spec fn indexed(fs: Seq<Function>, bytes: Seq<u8>, files: Output) -> bo
     forall |id: usize| id < fs.len() ==> #[trigger] has_positions(fs, bytes, files, id)
 }
 
+// Index the function named by the actual generated main on the same split
+// accepted by the runtime checker.
+#[verifier::spinoff_prover]
+proof fn indexed_root(fs: Seq<Function>, bytes: Seq<u8>, files: Output, id: usize)
+    requires id + 1 == fs.len() <= usize::MAX, indexed(fs, bytes, files),
+        encoded(fs, bytes, files.rust, files.nodes),
+    ensures has_positions(fs, bytes, files, id),
+        files.rust.skip(files.rust.len() - entry(fs.len()).len())
+            == b"fn main(){run(f"@ + decimal(id as u64) + b");}\n"@,
+{
+    assert(has_positions(fs, bytes, files, id));
+    let part = choose |out: Output| #[trigger] functions(fs, bytes, fs.len(), out)
+        && files.rust == out.rust + entry(fs.len()) && files.nodes == out.nodes;
+    assert(files.rust.len() - entry(fs.len()).len() == part.rust.len());
+    assert_seqs_equal!(files.rust.skip(part.rust.len() as int), entry(fs.len()));
+}
+
 proof fn index_files(fs: Seq<Function>, bytes: Seq<u8>, files: Output)
     requires encoded(fs, bytes, files.rust, files.nodes), fs.len() <= usize::MAX,
     ensures indexed(fs, bytes, files),
@@ -823,6 +840,33 @@ proof fn entry_done_proof(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
             else { assert((args+zeros)[j] == 0u64); }
         });
     }
+}
+
+// The ordinary main-to-render call uses the indexed callee's four takes.
+#[verifier::spinoff_prover]
+pub(crate) proof fn indexed_ordinary_main_call(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    v: Seq<RowPoint>, main: usize, render: usize)
+    requires indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        116 < v.len(), v[0].active.id == main, v[115].active.id == main,
+        main < fs.len(), 22 < fs[main as int].code@.len(),
+        v[115].active.vm.frame.pc == 22 && v[115].active.kind(fs) == Kind::Call(render),
+        render < fs.len(), fs[render as int].args == 4,
+        values(v[115].active.vm.stack) == seq![1u64, 6u64, 7u64, 41u64],
+    ensures entry_done(fs, bytes, files, v[115], v[116]),
+        values(v[116].active.slots).take(4) == seq![1u64, 6u64, 7u64, 41u64],
+        v[116].callers == v[115].callers.push(v[115].active),
+{
+    let q = v[115];
+    let r = v[116];
+    assert(q.vm_step(fs, bytes, r));
+    flow::prove_action(fs, bytes, q, r);
+    entry_done_proof(fs, bytes, files, q, r);
+    let slots = values(r.active.slots);
+    let args = values(q.active.vm.stack);
+    assert_seqs_equal!(slots.take(4), args, i => {
+        assert(slots[i] == entry_slots(fs[render as int], args, 4)[i]);
+        assert(slots[i] == args[i]);
+    });
 }
 
 /// Frame rejection precedes every take. Exhaustion stops exactly at k=fuel

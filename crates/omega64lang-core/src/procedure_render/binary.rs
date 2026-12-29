@@ -1,5 +1,6 @@
 //! Generated operations 0 through 27 on the same stack, heap and buffer views.
-//! Accesses and edits assume mode 3, no pending table load and enough frame operands.
+//! The replay access and edit contracts use mode 3. Ordinary Len and word
+//! append can also use the dispatcher with no pending table load.
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
 use super::{H,packed,correspondence};
@@ -66,6 +67,23 @@ spec fn ready(&self)->bool {
     &&& forall|j:int| 0<=j<self.heap@.len() ==> #[trigger] self.heap@[j]@.len()<=usize::MAX
 }
 spec fn good(&self,x:u64)->bool {0<x<self.heap@.len()}
+spec fn ordinary_len_input(&self)->bool {
+    &&& self.mode==0 && self.table==0 && self.fault==0
+    &&& 0<self.stack@.len()<=16384 && self.valid(self.stack@.last())
+}
+spec fn ordinary_word_append_input(&self)->bool {
+    let s=self.stack@;
+    let dst=s[s.len()-2];
+    &&& self.mode==0 && self.table==0 && self.fault==0
+    &&& 2<=s.len()<=16384 && self.valid(dst)
+    &&& !crate::buffer_rules::is_stream_spec(self.mode,dst)
+    &&& self.view_cells(dst).len()<usize::MAX
+}
+pub(super) open spec fn ordinary_len_read(&self,end:&H)->bool {
+    &&& self.env(end) && end.heap==self.heap && end.heap@==self.heap@
+    &&& end.fault==0 && end.fuel as int+3==self.fuel
+    &&& end.stack@==self.stack@.drop_last().push(self.view_cells(self.stack@.last()).len() as u64)
+}
 spec fn halted(&self,e:&H)->bool {
     let x=self.stack@.last();
     &&& e.files==self.files && e.name==self.name
@@ -536,6 +554,218 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
         && files.rust.subrange(p.at[pc].out.rust.len() as int,p.at[pc+1].out.rust.len() as int)
            ==b"h.op("@+decimal(i as u64)+b");\n"@
 }
+
+// The first append belongs to the child entered by main PC20. Carry that
+// saved caller through the original buf, Set, Get and Text before dispatch.
+#[verifier::spinoff_prover]
+proof fn ordinary_names_first_append(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    v: Seq<RowPoint>, names: usize, before: &H, after: &H) -> (next: ReplayState)
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        v.len() == 16, v[10].active.id == v[0].active.id && v[10].callers.len() == 0,
+        v[10].active.vm.frame.pc == 20 && v[10].active.kind(fs) == Kind::Call(names),
+        names < fs.len() && 5 < fs[names as int].code@.len() <= usize::MAX,
+        fs[names as int].args == 0 && fs[names as int].slots == 1, ({
+            let code = fs[names as int].code@;
+            &&& code[0].kind == Kind::Op(12)
+            &&& code[1].kind == Kind::Local(crate::control::Local::Set(0))
+            &&& code[2].kind == Kind::Local(crate::control::Local::Get(0))
+            &&& code[3].kind is Text && code[4].kind == Kind::Op(16)
+        }),
+        before.ordinary_word_append_input(), before.edit_result(after, 16),
+        3 <= before.fuel, values(v[15].active.vm.stack) == before.stack@,
+        before.fuel == v[15].active.vm.fuel && before.files.view() == v[15].files,
+        v[15].heaps.len() > 0 && matched(before, &v[15].heaps.last()),
+    ensures ({
+        let q = v[15];
+        let s = q.active.vm.stack;
+        let n = s.len()-2;
+        let d = s[n].value;
+        &&& site(fs, bytes, files, q, 16)
+        &&& q.active.id == names && q.active.vm.frame == (crate::control::ReplayFrame {
+            pc: 4, ..v[11].active.vm.frame
+        })
+        &&& v[10].call(fs, v[11]) && q.callers == v[10].callers.push(v[10].active)
+        &&& s[n] == q.active.slots[0]
+        &&& next.stack == s.take(n) && values(next.stack) == after.stack@
+        &&& next.fuel + 3 == q.active.vm.fuel && next.fuel == after.fuel
+        &&& after.fault == if before.memory >= 8 { 0u8 } else { 6u8 }
+        &&& before.after_args(after).frame(after, d)
+        &&& if after.fault == 0 {
+            &&& after.memory + 8 == before.memory
+            &&& after.heap@[d as int]@ == before.heap@[d as int]@.push(s.last().value)
+            &&& next.frame == (crate::control::ReplayFrame { pc: 5, ..q.active.vm.frame })
+            &&& procedure::step_result::<()>(fs, names as int,
+                ReplayState { frame: q.active.vm.frame, ..next }, next, Ok(ReplayProgress::Moved))
+        } else {
+            after.heap@ == before.heap@ && after.memory == before.memory
+                && next.frame == q.active.vm.frame
+        }
+    }),
+{
+    let q = v[15];
+    let a = q.active;
+    let code = fs[names as int].code@;
+    assert(v[10].call(fs, v[11]));
+    assert(v[11].active.id == names && v[11].active.vm.frame.pc == 0);
+    v[11].launch_vm_data(fs, bytes, v[12]);
+    v[12].launch_vm_data(fs, bytes, v[13]);
+    v[13].launch_vm_data(fs, bytes, v[14]);
+    v[14].launch_vm_data(fs, bytes, q);
+    assert(a.id == names && a.vm.frame.pc == 4 && q.callers == v[11].callers);
+    assert(a.vm.frame.base == v[11].active.vm.frame.base && a.vm.frame.depth == v[11].active.vm.frame.depth);
+
+    let trace = crate::front_guard::vm_trace(fs, v, 15);
+    crate::front_guard::vm_project(fs, bytes, v, 15);
+    trace.bounded_execution(fs, bytes, 14);
+    trace.bounded_execution(fs, bytes, 15);
+    assert(procedure::arrived(fs, PRIMITIVES@, names as int, procedure::point(a.vm)));
+    assert(a.vm.frame.base + 2 <= a.vm.stack.len() <= 16384);
+    render::stack_visible(fs, bytes, files, v, 15);
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, names, files) && p.at[4].live;
+    assert(procedure::valid_function(fs, PRIMITIVES@, names as int));
+    render::flow::emitted(p, fs, bytes, files, names, 4);
+    assert(interval(p.at[4], code[4], bytes, true, p.at[5], files));
+    assert(statement::rust_line(code[4], bytes, true) == b"h.op("@ + decimal(16u64) + b");\n"@);
+    assert(site(fs, bytes, files, q, 16));
+
+    let local = v[13];
+    let text = v[14];
+    let ready = text.dispatch_input(fs, q);
+    let old_heap = text.heaps.last();
+    let new_heap = q.heaps.last();
+    let k = code[3].kind;
+    assert(text.active.vm.stack == local.active.vm.stack.push(local.active.slots[0]));
+    assert(text.active.slots == local.active.slots && a.slots == text.active.slots);
+    procedure::buffer_arity(k);
+    assert(procedure::can_invoke(k, PRIMITIVES@, old_heap.words().len() as usize,
+        text.active.vm.frame.base, text.active.vm.stack, text.active.vm.fuel));
+    let output = choose |output: procedure::BufferResult|
+        #[trigger] procedure::buffer_completion(k, bytes, &old_heap, &new_heap, text.active.vm.stack,
+            ready.stack, text.active.vm.fuel, ready.fuel, output, Ok(()));
+    assert(output.is_ok() && output.unwrap().is_some());
+    assert(a.vm.stack == text.active.vm.stack.push(output.unwrap().unwrap()));
+
+    let n = a.vm.stack.len()-2;
+    let stack = a.vm.stack.take(n);
+    assert(a.vm.stack[n] == a.slots[0]);
+    assert(after.stack@ == before.stack@.take(n));
+    assert forall |i: int| 0 <= i < n implies #[trigger] values(stack)[i] == after.stack@[i] by {
+        assert(stack[i] == a.vm.stack[i]);
+    }
+    assert(ext_equal(values(stack), after.stack@));
+    assert(after.fuel <= a.vm.fuel <= usize::MAX);
+    let ready = ReplayState { stack, fuel: after.fuel as usize, ..a.vm };
+    if after.fault == 0 {
+        let next = ReplayState { frame: crate::control::ReplayFrame { pc: 5, ..a.vm.frame }, ..ready };
+        assert(procedure::step_result::<()>(fs, names as int, ready, next, Ok(ReplayProgress::Moved)));
+        next
+    } else {
+        ready
+    }
+}
+
+// The indexed Rust interval belongs to the fetched instruction at the last
+// point of the ordinary prefix. Static emission does not witness execution.
+#[verifier::spinoff_prover]
+proof fn ordinary_parse_len_site(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    v: Seq<RowPoint>)
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        v.len() == 129, v[128].active.vm.frame.pc == 7,
+        v[128].active.kind(fs) == Kind::Op(13),
+        v[128].active.vm.frame.base + 1 <= v[128].active.vm.stack.len() <= 16384,
+    ensures site(fs, bytes, files, v[128], 13),
+{
+    crate::front_guard::vm_project(fs, bytes, v, 128);
+    render::stack_visible(fs, bytes, files, v, 128);
+    let a = v[128].active;
+    let id = a.id;
+    let code = fs[id as int].code@;
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files) && p.at[7].live;
+    assert(procedure::valid_function(fs, PRIMITIVES@, id as int));
+    render::flow::emitted(p, fs, bytes, files, id, 7);
+    assert(interval(p.at[7], code[7], bytes, true, p.at[8], files));
+    assert(render::statement::rust_line(code[7], bytes, true)
+        == b"h.op("@ + decimal(13u64) + b");\n"@);
+}
+
+// Project the original native Len completion at parse PC7 into its decoded
+// continuation. The physical stack cannot supply origins for the old words.
+#[verifier::spinoff_prover]
+proof fn ordinary_parse_len_edge(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    parse: usize, source: Seq<u8>, v: Seq<RowPoint>, q: RowPoint, seg: ReplaySegment,
+    before: &H, after: &H)
+    -> (next: RowPoint)
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        v.len() == 129, q == v[128],
+        q.active.id == parse, q.active.vm.frame.pc == 7, q.active.kind(fs) == Kind::Op(13),
+        q.active.vm.frame.base + 1 <= q.active.vm.stack.len() <= 16384,
+        8 < fs[parse as int].code@.len() <= usize::MAX,
+        fs[parse as int].code@[8].kind == Kind::Op(11),
+        seg.shaped(), before.ordinary_len_input(), before.ordinary_len_read(after),
+        q.active.slots.len() > 0 && q.active.slots[0].value == 1,
+        q.active.vm.stack.last() == q.active.slots[0],
+        q.heaps.len() > 0 && crate::front_guard::token_bytes(&q.heaps.last(), 1, source),
+        before.heap@[1]@ == q.heaps.last().words()[1]@,
+        values(q.active.vm.stack) == before.stack@,
+        before.fuel == q.active.vm.fuel && before.files.view() == q.files,
+    ensures q.vm_step(fs, bytes, next),
+        site(fs, bytes, files, q, 13),
+        relay::h_projection(after) == relay::source_len_projection(relay::h_projection(before)),
+        crate::front_guard::RowTrace::ordinary_operation(fs, bytes, q, next, seg, seg),
+        next.active.id == q.active.id && next.active.slots == q.active.slots,
+        next.active.vm.frame == (crate::control::ReplayFrame { pc: 8, ..q.active.vm.frame }),
+        next.callers == q.callers && next.heaps == q.heaps.push(q.heaps.last()),
+        crate::front_guard::token_bytes(&next.heaps.last(), next.active.slots[0].value, source),
+        next.active.vm.stack == q.active.vm.stack.drop_last()
+            .push(ReplayWord { value: source.len() as u64, origin: None }),
+        values(next.active.vm.stack) == after.stack@ && next.files == after.files.view(),
+        next.active.vm.fuel == after.fuel && next.active.vm.fuel + 3 == q.active.vm.fuel,
+{
+    ordinary_parse_len_site(fs, bytes, files, v);
+    let a = q.active;
+    let m = q.heaps.last();
+    let n = a.vm.stack.len() - 1;
+    let word = ReplayWord { value: source.len() as u64, origin: None };
+    let stack = a.vm.stack.drop_last().push(word);
+    let ready = ReplayState { stack, fuel: after.fuel as usize, ..a.vm };
+    let vm = ReplayState { frame: crate::control::ReplayFrame { pc: 8, ..a.vm.frame }, ..ready };
+    let next = RowPoint { active: crate::front_guard::RowFrame { vm, ..a },
+        heaps: q.heaps.push(m), ..q };
+
+    assert(before.stack@.len() == a.vm.stack.len() && before.stack@.last() == 1);
+    assert(1 < before.heap@.len());
+    relay::source_len_projection_matches(before, after);
+    assert(after.stack@ == before.stack@.drop_last().push(word.value));
+    assert(after.fuel <= a.vm.fuel <= usize::MAX);
+    assert forall |i: int| 0 <= i < stack.len() implies
+        #[trigger] values(stack)[i] == after.stack@[i] by {
+        if i < n {
+            assert(stack[i] == a.vm.stack[i]);
+            assert(after.stack@[i] == before.stack@[i]);
+        }
+    }
+    assert(ext_equal(values(stack), after.stack@));
+
+    let k = Kind::Op(13);
+    let r = procedure::returned(word.value);
+    let args = a.vm.stack.subrange(n, a.vm.stack.len() as int);
+    assert(a.kind(fs) == k);
+    procedure::buffer_arity(k);
+    assert(args[0] == a.vm.stack.last());
+    assert(a.vm.stack.take(n) =~= a.vm.stack.drop_last());
+    assert(procedure::buffer_effect(k, bytes, &m, &m, args, r));
+    assert(procedure::can_invoke(k, PRIMITIVES@, m.words().len() as usize,
+        a.vm.frame.base, a.vm.stack, a.vm.fuel));
+    assert(procedure::buffer_completion(k, bytes, &m, &m, a.vm.stack, stack,
+        a.vm.fuel, ready.fuel, r, Ok(())));
+    assert(procedure::buffer_transition(k, bytes, &m, &m, a.vm.frame.base, a.vm.stack,
+        stack, a.vm.fuel, ready.fuel, Ok(())));
+    assert(q.data_done(fs, bytes, next, ready));
+    assert(procedure::step_result::<()>(fs, parse as int, ready, vm, Ok(ReplayProgress::Moved)));
+    assert(q.vm_step(fs, bytes, next));
+    next
+}
+
 #[verifier::spinoff_prover]
 proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H)
     requires 0<=at<path.v.len(),visit(fs,bytes,files,path,at),
@@ -2261,7 +2491,7 @@ let s0=self.p(s0,);
 let a=s0;let _=a;
 let s0=0u64;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).ready(),old(self).stack@.len()>0, ensures old(self).env(final(self)), final(self).heap==old(self).heap,final(self).heap@==old(self).heap@, final(self).fault==(if old(self).fuel==0 {1u8} else if old(self).good(old(self).stack@.last()) {0u8} else {8u8}), final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1}, final(self).fault==0 ==> out==old(self).stack@.last() && old(self).valid(out), final(self).stack@==(if old(self).fuel==0 {old(self).stack@}else{old(self).stack@.drop_last()}), ))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).ready() || old(self).ordinary_len_input(),old(self).stack@.len()>0, ensures old(self).env(final(self)), final(self).heap==old(self).heap,final(self).heap@==old(self).heap@, final(self).fault==(if old(self).fuel==0 {1u8} else if old(self).good(old(self).stack@.last()) {0u8} else {8u8}), final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1}, final(self).fault==0 ==> out==old(self).stack@.last() && old(self).valid(out), final(self).stack@==(if old(self).fuel==0 {old(self).stack@}else{old(self).stack@.drop_last()}), ))]
 fn handle(&mut self,)->u64{
 let mut r0=0u64;
 let s0=self.take();
@@ -2300,7 +2530,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel)),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
