@@ -1,6 +1,6 @@
 //! Generated operations 0 through 27 on the same stack, heap and buffer views.
-//! The replay access and edit contracts use mode 3. A successful ordinary Len
-//! also has a pure-read contract on the logical buffer, with no pending table load.
+//! The replay access and edit contracts use mode 3. Ordinary Len and word
+//! append can also use the dispatcher with no pending table load.
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
 use super::{H,packed,correspondence};
@@ -70,6 +70,14 @@ spec fn good(&self,x:u64)->bool {0<x<self.heap@.len()}
 spec fn ordinary_len_input(&self)->bool {
     &&& self.mode==0 && self.table==0 && self.fault==0
     &&& 0<self.stack@.len()<=16384 && self.valid(self.stack@.last())
+}
+spec fn ordinary_word_append_input(&self)->bool {
+    let s=self.stack@;
+    let dst=s[s.len()-2];
+    &&& self.mode==0 && self.table==0 && self.fault==0
+    &&& 2<=s.len()<=16384 && self.valid(dst)
+    &&& !crate::buffer_rules::is_stream_spec(self.mode,dst)
+    &&& self.view_cells(dst).len()<usize::MAX
 }
 pub(super) open spec fn ordinary_len_read(&self,end:&H)->bool {
     &&& self.env(end) && end.heap==self.heap && end.heap@==self.heap@
@@ -545,6 +553,115 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
         && interval(p.at[pc],fs[a.id as int].code@[pc],bytes,true,p.at[pc+1],files)
         && files.rust.subrange(p.at[pc].out.rust.len() as int,p.at[pc+1].out.rust.len() as int)
            ==b"h.op("@+decimal(i as u64)+b");\n"@
+}
+
+// The first append belongs to the child entered by main PC20. Carry that
+// saved caller through the original buf, Set, Get and Text before dispatch.
+#[verifier::spinoff_prover]
+proof fn ordinary_names_first_append(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    v: Seq<RowPoint>, names: usize, before: &H, after: &H) -> (next: ReplayState)
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        v.len() == 16, v[10].active.id == v[0].active.id && v[10].callers.len() == 0,
+        v[10].active.vm.frame.pc == 20 && v[10].active.kind(fs) == Kind::Call(names),
+        names < fs.len() && 5 < fs[names as int].code@.len() <= usize::MAX,
+        fs[names as int].args == 0 && fs[names as int].slots == 1, ({
+            let code = fs[names as int].code@;
+            &&& code[0].kind == Kind::Op(12)
+            &&& code[1].kind == Kind::Local(crate::control::Local::Set(0))
+            &&& code[2].kind == Kind::Local(crate::control::Local::Get(0))
+            &&& code[3].kind is Text && code[4].kind == Kind::Op(16)
+        }),
+        before.ordinary_word_append_input(), before.edit_result(after, 16),
+        3 <= before.fuel, values(v[15].active.vm.stack) == before.stack@,
+        before.fuel == v[15].active.vm.fuel && before.files.view() == v[15].files,
+        v[15].heaps.len() > 0 && matched(before, &v[15].heaps.last()),
+    ensures ({
+        let q = v[15];
+        let s = q.active.vm.stack;
+        let n = s.len()-2;
+        let d = s[n].value;
+        &&& site(fs, bytes, files, q, 16)
+        &&& q.active.id == names && q.active.vm.frame == (crate::control::ReplayFrame {
+            pc: 4, ..v[11].active.vm.frame
+        })
+        &&& v[10].call(fs, v[11]) && q.callers == v[10].callers.push(v[10].active)
+        &&& s[n] == q.active.slots[0]
+        &&& next.stack == s.take(n) && values(next.stack) == after.stack@
+        &&& next.fuel + 3 == q.active.vm.fuel && next.fuel == after.fuel
+        &&& after.fault == if before.memory >= 8 { 0u8 } else { 6u8 }
+        &&& before.after_args(after).frame(after, d)
+        &&& if after.fault == 0 {
+            &&& after.memory + 8 == before.memory
+            &&& after.heap@[d as int]@ == before.heap@[d as int]@.push(s.last().value)
+            &&& next.frame == (crate::control::ReplayFrame { pc: 5, ..q.active.vm.frame })
+            &&& procedure::step_result::<()>(fs, names as int,
+                ReplayState { frame: q.active.vm.frame, ..next }, next, Ok(ReplayProgress::Moved))
+        } else {
+            after.heap@ == before.heap@ && after.memory == before.memory
+                && next.frame == q.active.vm.frame
+        }
+    }),
+{
+    let q = v[15];
+    let a = q.active;
+    let code = fs[names as int].code@;
+    assert(v[10].call(fs, v[11]));
+    assert(v[11].active.id == names && v[11].active.vm.frame.pc == 0);
+    v[11].launch_vm_data(fs, bytes, v[12]);
+    v[12].launch_vm_data(fs, bytes, v[13]);
+    v[13].launch_vm_data(fs, bytes, v[14]);
+    v[14].launch_vm_data(fs, bytes, q);
+    assert(a.id == names && a.vm.frame.pc == 4 && q.callers == v[11].callers);
+    assert(a.vm.frame.base == v[11].active.vm.frame.base && a.vm.frame.depth == v[11].active.vm.frame.depth);
+
+    let trace = crate::front_guard::vm_trace(fs, v, 15);
+    crate::front_guard::vm_project(fs, bytes, v, 15);
+    trace.bounded_execution(fs, bytes, 14);
+    trace.bounded_execution(fs, bytes, 15);
+    assert(procedure::arrived(fs, PRIMITIVES@, names as int, procedure::point(a.vm)));
+    assert(a.vm.frame.base + 2 <= a.vm.stack.len() <= 16384);
+    render::stack_visible(fs, bytes, files, v, 15);
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, names, files) && p.at[4].live;
+    assert(procedure::valid_function(fs, PRIMITIVES@, names as int));
+    render::flow::emitted(p, fs, bytes, files, names, 4);
+    assert(interval(p.at[4], code[4], bytes, true, p.at[5], files));
+    assert(statement::rust_line(code[4], bytes, true) == b"h.op("@ + decimal(16u64) + b");\n"@);
+    assert(site(fs, bytes, files, q, 16));
+
+    let local = v[13];
+    let text = v[14];
+    let ready = text.dispatch_input(fs, q);
+    let old_heap = text.heaps.last();
+    let new_heap = q.heaps.last();
+    let k = code[3].kind;
+    assert(text.active.vm.stack == local.active.vm.stack.push(local.active.slots[0]));
+    assert(text.active.slots == local.active.slots && a.slots == text.active.slots);
+    procedure::buffer_arity(k);
+    assert(procedure::can_invoke(k, PRIMITIVES@, old_heap.words().len() as usize,
+        text.active.vm.frame.base, text.active.vm.stack, text.active.vm.fuel));
+    let output = choose |output: procedure::BufferResult|
+        #[trigger] procedure::buffer_completion(k, bytes, &old_heap, &new_heap, text.active.vm.stack,
+            ready.stack, text.active.vm.fuel, ready.fuel, output, Ok(()));
+    assert(output.is_ok() && output.unwrap().is_some());
+    assert(a.vm.stack == text.active.vm.stack.push(output.unwrap().unwrap()));
+
+    let n = a.vm.stack.len()-2;
+    let stack = a.vm.stack.take(n);
+    assert(a.vm.stack[n] == a.slots[0]);
+    assert(after.stack@ == before.stack@.take(n));
+    assert forall |i: int| 0 <= i < n implies #[trigger] values(stack)[i] == after.stack@[i] by {
+        assert(stack[i] == a.vm.stack[i]);
+    }
+    assert(ext_equal(values(stack), after.stack@));
+    assert(after.fuel <= a.vm.fuel <= usize::MAX);
+    let ready = ReplayState { stack, fuel: after.fuel as usize, ..a.vm };
+    if after.fault == 0 {
+        let next = ReplayState { frame: crate::control::ReplayFrame { pc: 5, ..a.vm.frame }, ..ready };
+        assert(procedure::step_result::<()>(fs, names as int, ready, next, Ok(ReplayProgress::Moved)));
+        next
+    } else {
+        ready
+    }
 }
 
 // The indexed Rust interval belongs to the fetched instruction at the last
@@ -2413,7 +2530,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel)),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> 2<=old(self).stack@.len() && (old(self).bounded() || (r0==16 && old(self).ordinary_word_append_input())),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel)),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;

@@ -44726,7 +44726,7 @@ impl RowPoint {
     // The prefix records the post-dispatch VM state. Recover the data
     // result with the original PC, including the charged fuel and slots.
     #[verifier::spinoff_prover]
-    proof fn launch_vm_data(self,fs:Seq<Function>,bytes:Seq<u8>,b:RowPoint)
+    pub(crate) proof fn launch_vm_data(self,fs:Seq<Function>,bytes:Seq<u8>,b:RowPoint)
         requires self.vm_step(fs,bytes,b),
             matches!(self.active.kind(fs),Kind::Local(_) | Kind::Text{..} | Kind::Op(_)),
             self.active.kind(fs) != Kind::Op(23),
