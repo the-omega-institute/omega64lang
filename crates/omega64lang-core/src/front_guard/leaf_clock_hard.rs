@@ -3827,4 +3827,52 @@ pub(super) proof fn short_board_table_returns(fs: Seq<Function>, bytes: Seq<u8>,
     (q, n + 9 + tail)
 }
 
+/// Carry the same bounded return on the live runtime heap. The caller
+/// supplies the original table receipt and the remaining fuel and space.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_table_on_mode(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain,
+    m: super::replay_link::ModeMachine, total: int, tables: ColumnCall, suffix: SumSuffix)
+    -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128, p.rest is Above,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+        super::replay_link::mode_poised(fs, total, m, p), p.paid + 18160 <= total,
+        p.live() + 1776 <= crate::mode_transfer::quota(), p.h.len() <= 2_000_001,
+        tables.clock_tables(suffix), suffix.start().heaps.len() > 0, suffix.exit().heaps.len() > 0,
+        tables.next.active.slots.len() > 26,
+        board_suffix(&suffix.start().heaps.last(), p.l[5]),
+        ({
+            let t = tables.next.active.slots;
+            let original = suffix.exit().heaps.last();
+            let live = crate::mode_transfer::rebased(&m.heap);
+            &&& p.l[2] == t[23].value && p.l[3] == t[24].value
+            &&& p.l[4] == t[25].value && p.l[5] == t[26].value && p.l[2] > 5
+            &&& retains(&original, &live, p.l[4], original.words().len())
+        }),
+    ensures ({
+        let (q, n) = out;
+        &&& n > 0 && p.run(fs, bytes, n) == Turn::Go(q)
+        &&& q == (Plain { h: q.h, used: q.used, ..leaves(p, 0, q.paid) })
+        &&& q.paid - p.paid <= 18160 && q.used - p.used <= 1776
+        &&& q.h.len() == p.h.len()
+        &&& super::replay_link::mode_surely(fs, bytes, total, m, p, n)
+    }),
+{
+    super::replay_link::poised_live(fs, total, m, p);
+    let h = crate::mode_transfer::rebased(&m.heap);
+    assert forall |i: int| 0 <= i < p.h.len() implies (#[trigger] h.words()[i])@ == p.h[i] by {
+        assert(h.words()[i] == m.heap.words()[i]);
+        assert(m.heap.words()[i]@ == p.h[i]);
+    }
+    let (q, n) = short_board_table_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc,
+        reader, board, p, h, tables, suffix);
+    super::replay_link::segment_fits(fs, bytes, p, n);
+    super::replay_link::mode_carry(fs, bytes, total, m, p, n);
+    (q, n)
+}
+
 }
