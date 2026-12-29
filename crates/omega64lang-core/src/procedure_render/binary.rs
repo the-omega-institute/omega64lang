@@ -546,6 +546,77 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
         && files.rust.subrange(p.at[pc].out.rust.len() as int,p.at[pc+1].out.rust.len() as int)
            ==b"h.op("@+decimal(i as u64)+b");\n"@
 }
+
+// Project the original native Len completion at parse PC7 into its decoded
+// continuation. The physical stack cannot supply origins for the old words.
+#[verifier::spinoff_prover]
+proof fn ordinary_parse_len_edge(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    parse: usize, source: Seq<u8>, q: RowPoint, seg: ReplaySegment, before: &H, after: &H)
+    -> (next: RowPoint)
+    requires q.active.id == parse, q.active.vm.frame.pc == 7, site(fs, bytes, files, q, 13),
+        8 < fs[parse as int].code@.len() <= usize::MAX,
+        fs[parse as int].code@[8].kind == Kind::Op(11),
+        seg.shaped(), before.ordinary_len_input(), before.ordinary_len_read(after),
+        q.active.slots.len() > 0 && q.active.slots[0].value == 1,
+        q.active.vm.stack.last() == q.active.slots[0],
+        q.heaps.len() > 0 && crate::front_guard::token_bytes(&q.heaps.last(), 1, source),
+        before.heap@[1]@ == q.heaps.last().words()[1]@,
+        values(q.active.vm.stack) == before.stack@,
+        before.fuel == q.active.vm.fuel && before.files.view() == q.files,
+    ensures q.vm_step(fs, bytes, next),
+        crate::front_guard::RowTrace::ordinary_operation(fs, bytes, q, next, seg, seg),
+        next.active.id == q.active.id && next.active.slots == q.active.slots,
+        next.active.vm.frame == (crate::control::ReplayFrame { pc: 8, ..q.active.vm.frame }),
+        next.callers == q.callers && next.heaps == q.heaps.push(q.heaps.last()),
+        crate::front_guard::token_bytes(&next.heaps.last(), next.active.slots[0].value, source),
+        next.active.vm.stack == q.active.vm.stack.drop_last()
+            .push(ReplayWord { value: source.len() as u64, origin: None }),
+        values(next.active.vm.stack) == after.stack@ && next.files == after.files.view(),
+        next.active.vm.fuel == after.fuel && next.active.vm.fuel + 3 == q.active.vm.fuel,
+{
+    let a = q.active;
+    let m = q.heaps.last();
+    let n = a.vm.stack.len() - 1;
+    let word = ReplayWord { value: source.len() as u64, origin: None };
+    let stack = a.vm.stack.drop_last().push(word);
+    let ready = ReplayState { stack, fuel: after.fuel as usize, ..a.vm };
+    let vm = ReplayState { frame: crate::control::ReplayFrame { pc: 8, ..a.vm.frame }, ..ready };
+    let next = RowPoint { active: crate::front_guard::RowFrame { vm, ..a },
+        heaps: q.heaps.push(m), ..q };
+
+    assert(before.stack@.len() == a.vm.stack.len() && before.stack@.last() == 1);
+    assert(before.view_cells(1) == m.words()[1]@);
+    assert(after.stack@ == before.stack@.drop_last().push(word.value));
+    assert(after.fuel <= a.vm.fuel <= usize::MAX);
+    assert forall |i: int| 0 <= i < stack.len() implies
+        #[trigger] values(stack)[i] == after.stack@[i] by {
+        if i < n {
+            assert(stack[i] == a.vm.stack[i]);
+            assert(after.stack@[i] == before.stack@[i]);
+        }
+    }
+    assert(ext_equal(values(stack), after.stack@));
+
+    let k = Kind::Op(13);
+    let r = procedure::returned(word.value);
+    let args = a.vm.stack.subrange(n, a.vm.stack.len() as int);
+    assert(a.kind(fs) == k);
+    procedure::buffer_arity(k);
+    assert(args[0] == a.vm.stack.last());
+    assert(a.vm.stack.take(n) =~= a.vm.stack.drop_last());
+    assert(procedure::buffer_effect(k, bytes, &m, &m, args, r));
+    assert(procedure::can_invoke(k, PRIMITIVES@, m.words().len() as usize,
+        a.vm.frame.base, a.vm.stack, a.vm.fuel));
+    assert(procedure::buffer_completion(k, bytes, &m, &m, a.vm.stack, stack,
+        a.vm.fuel, ready.fuel, r, Ok(())));
+    assert(procedure::buffer_transition(k, bytes, &m, &m, a.vm.frame.base, a.vm.stack,
+        stack, a.vm.fuel, ready.fuel, Ok(())));
+    assert(q.data_done(fs, bytes, next, ready));
+    assert(procedure::step_result::<()>(fs, parse as int, ready, vm, Ok(ReplayProgress::Moved)));
+    assert(q.vm_step(fs, bytes, next));
+    next
+}
+
 #[verifier::spinoff_prover]
 proof fn from_point(fs:Seq<Function>,bytes:Seq<u8>,files:Output,path:DrivePath,at:int,i:usize,h:&H)
     requires 0<=at<path.v.len(),visit(fs,bytes,files,path,at),
