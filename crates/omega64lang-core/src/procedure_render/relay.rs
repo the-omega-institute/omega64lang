@@ -560,6 +560,30 @@ spec fn stack_fuel_projection(p: HStateProjection, next: RowPoint) -> HStateProj
     HStateProjection { stack: values(next.active.vm.stack), fuel: next.active.vm.fuel as u64, ..p }
 }
 
+spec fn local_fuel_projection(p: HStateProjection) -> HStateProjection {
+    HStateProjection { fault: 1, ..p }
+}
+
+spec fn local_fuel_refusal(fs: Seq<Function>, path: DrivePath, end: Stopped,
+    fault: DriveFault, p: HStateProjection) -> bool {
+    let next = local_fuel_projection(p);
+    &&& path.v.last().active.kind(fs) is Local
+    &&& render::local_stop(fs,path,end,fault)
+    &&& projection_linked(&p,path.v.last())
+    &&& p.fuel == 0
+    &&& next.stack == values(end.stack) && next.fuel == end.fuel
+    &&& next.files == end.files && save::valid_files(end.files,next.budget)
+    &&& 3 + crate::front_guard::vm_spent(fs,path.v,(path.v.len()-1) as nat)
+        + (p.fuel - next.fuel) + next.fuel == path.budget
+}
+
+proof fn local_fuel_projection_link(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    end: Stopped, fault: DriveFault, p: HStateProjection)
+    requires path.failed(fs,bytes,end,fault), path.v.last().active.kind(fs) is Local,
+        render::local_stop(fs,path,end,fault), projection_linked(&p,path.v.last()),
+    ensures local_fuel_refusal(fs,path,end,fault,p),
+{}
+
 spec fn projects_buffer_op(i: usize) -> bool {
     12 <= i <= 22 || i == 27
 }
@@ -1194,6 +1218,9 @@ spec fn refused_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Drive
         } else {
             refused(fs,bytes,files,path,end,id,pos,op,i,before,h)
         }
+    } else if q.active.kind(fs) is Local {
+        &&& local_fuel_refusal(fs,path,end,fault,h_projection(before))
+        &&& h_projection(h) == local_fuel_projection(h_projection(before))
     } else { true }
 }
 
@@ -1276,6 +1303,18 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
             let d=c.held.len()+1;
             let _=control_stop::attempt(&mut machine,fs,&row,d,Ghost(bytes@),Ghost(files),
                 Ghost(path),Ghost(end),Ghost(fault));
+            proof {
+                if q.active.kind(fs@) is Local {
+                    let p = h_projection(&before);
+                    let words = q.heaps.last().words();
+                    assert forall |i: int| 0 <= i < words.len() implies
+                        #[trigger] p.heap[i] == words[i]@ by {
+                        assert(before.heap@[i]@ == words[i]@);
+                    };
+                    local_fuel_projection_link(fs@,bytes@,path,end,fault,p);
+                    assert(refused_at(fs@,bytes@,files,path,end,fault,&before,&machine));
+                }
+            }
         },
     }
     machine
@@ -1502,6 +1541,8 @@ pub(super) fn attempt(h:&mut H,fs:&[Function],row:&Fetch,depth:usize,
         final(h).fault==if runtime {1u8} else {0u8},
         same(final(h),&end.heap,end.stack,end.fuel),
         final(h).files.view()==end.files,final(h).budget==old(h).budget,
+        path.v.last().active.kind(fs@) is Local ==>
+            h_projection(final(h)) == local_fuel_projection(h_projection(old(h))),
 {
     let ghost q=path.v.last();
     let ghost a=q.active.vm;
@@ -1528,6 +1569,7 @@ pub(super) fn attempt(h:&mut H,fs:&[Function],row:&Fetch,depth:usize,
                 Local::Push(v) => { let _=h.p(v); },
                 Local::Get(i) => { let _=h.p(row.local); },
             }
+            assert(old(h).env(h) && h.heap == old(h).heap);
         },
         Kind::If(_) => {
             let v=h.take();
