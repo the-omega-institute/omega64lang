@@ -919,6 +919,138 @@ proof fn slots_accum_returns(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: u
     out
 }
 
+// Give a mathematical copy of the run a caller that stops at Finish.
+// The active frame and all nested frames keep their words and storage.
+spec fn accum_stop_parent(rest: Frames, nested: nat, id: usize) -> Frames
+    decreases nested,
+{
+    if nested == 0 {
+        Frames::Above { id, pc: 983, x: Words::Empty, l: Seq::empty(),
+            rest: Box::new(Frames::Bottom) }
+    } else if let Frames::Above { id: caller, pc, x, l, rest } = rest {
+        Frames::Above { id: caller, pc, x, l,
+            rest: Box::new(accum_stop_parent(*rest, (nested-1) as nat, id)) }
+    } else {
+        rest
+    }
+}
+
+// A prefix that reaches the cut with that caller cannot have left the frame.
+// Calls push above the replaced caller, and only a return can read it.
+#[verifier::spinoff_prover]
+proof fn slots_accum_stays(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, depth: int,
+    n: nat, cut: Plain)
+    requires p.depth >= depth, cut.depth >= depth, fs[id as int].code@[984].kind == Kind::Finish,
+        (Plain { rest: accum_stop_parent(p.rest, (p.depth-depth) as nat, id), ..p })
+            .run(fs, bytes, n) == Turn::Go(cut),
+    ensures super::fence::stays(fs, bytes, p, n, depth, id, -1),
+    decreases n,
+{
+    reveal_with_fuel(super::fence::stays, 2);
+    if n == 0 { return; }
+    let nested = (p.depth-depth) as nat;
+    let stop = Plain { rest: accum_stop_parent(p.rest, nested, id), ..p };
+    let step = stop.turn(fs, bytes)->Go_0;
+    let remaining = (n-1) as nat;
+    assert(stop.turn(fs, bytes) == Turn::Go(step)
+        && step.run(fs, bytes, remaining) == Turn::Go(cut)) by {
+        reveal_with_fuel(Plain::run, 2);
+    }
+    let kind = at(fs, p, 0);
+    if nested == 0 && (kind is Return || kind is Finish) {
+        assert(step.id == id && step.pc == 984 && step.rest == Frames::Bottom
+            && step.depth == depth-1);
+        if remaining == 0 {
+            assert(step == cut);
+        } else {
+            assert(step.turn(fs, bytes) == Turn::Stuck);
+            assert(step.run(fs, bytes, remaining) == Turn::Stuck) by {
+                reveal_with_fuel(Plain::run, 2);
+            }
+        }
+        assert(false);
+        return;
+    }
+    let q = p.turn(fs, bytes)->Go_0;
+    match kind {
+        Kind::Return | Kind::Finish => {
+            assert(nested > 0);
+            assert(p.rest is Above) by {
+                reveal_with_fuel(accum_stop_parent, 2);
+                if p.rest is Bottom {
+                    assert(stop.turn(fs, bytes) == Turn::Stuck);
+                }
+            }
+            assert(p.turn(fs, bytes) == Turn::Go(q) && q.depth == p.depth-1);
+            assert(step == (Plain { rest: accum_stop_parent(q.rest, (nested-1) as nat, id), ..q })) by {
+                reveal_with_fuel(accum_stop_parent, 2);
+            }
+        },
+        Kind::Call(_) => {
+            assert(p.turn(fs, bytes) == Turn::Go(q) && q.depth == p.depth+1);
+            assert(step == (Plain { rest: accum_stop_parent(q.rest, nested+1, id), ..q })) by {
+                reveal_with_fuel(accum_stop_parent, 2);
+            }
+        },
+        _ => {
+            assert(p.turn(fs, bytes) == Turn::Go(q) && q.depth == p.depth && q.rest == p.rest);
+            assert(step == (Plain { rest: stop.rest, ..q }));
+        },
+    }
+    assert(p.turn(fs, bytes) == Turn::Go(q));
+    assert(q.depth >= depth);
+    assert(step == (Plain { rest: accum_stop_parent(q.rest, (q.depth-depth) as nat, id), ..q }));
+    slots_accum_stays(fs, bytes, q, id, depth, remaining, cut);
+}
+
+/// Start at the actual easy-mask guard and return to the same saved caller.
+#[verifier::spinoff_prover]
+proof fn slots_accum_from_909(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: usize, used: usize)
+    -> (out: (Plain, Plain))
+    requires slots_ones_code(fs,p.id,neg,used), tail_shape(fs,tail_id(fs,p.id),neg),
+        ones_code(fs,accum_id(fs,p.id)), neg_code(fs,neg), neg < p.id,
+        p.pc == 909, p.l.len() == 19, p.x == Words::Empty, p.rest is Above,
+        0 <= p.depth, p.depth + p.id < 128, p.l[0] & 20224u64 == 20224u64,
+        p.l[5] != 0, p.l[17] != 0, p.l[13] < 9223372036854775808u64,
+    ensures ({
+        let r = slots_accum_receipt(p.l).after(11,19);
+        let (cut,q) = out;
+        &&& super::fence::stays(fs, bytes, p, (r.steps-1) as nat, p.depth, p.id, -1)
+        &&& p.run(fs,bytes,(r.steps-1) as nat) == Turn::Go(cut)
+        &&& p.run(fs,bytes,r.steps) == Turn::Go(q)
+        &&& cut.id == p.id && cut.depth == p.depth
+        &&& (cut.pc == 981 && at(fs,cut,0) == Kind::Return
+            || cut.pc == 984 && at(fs,cut,0) == Kind::Finish)
+        &&& cut.turn(fs,bytes) == Turn::Go(q)
+        &&& q == leaves(p,r.value,p.paid+r.ticks)
+        &&& q.h == p.h && q.used == p.used
+    }),
+{
+    reveal(slots_ones_code);
+    reveal(slots_single_code);
+    let ready = slots_accum_gate(fs,bytes,p,neg);
+    let out = slots_accum_returns(fs,bytes,ready,neg,used);
+    let r = slots_accum_receipt(p.l);
+    assert(r.steps > 0);
+    let prior = (r.steps-1) as nat;
+    goes_walks(fs,bytes,p,11,ready);
+    walks_run(fs,bytes,p,11,ready);
+    p.chain(fs,bytes,11,ready,prior);
+    p.chain(fs,bytes,11,ready,r.steps);
+    assert(out.0.depth == p.depth);
+
+    let fenced = Plain { rest: accum_stop_parent(p.rest, 0, p.id), ..p };
+    let entered = slots_accum_gate(fs,bytes,fenced,neg);
+    let (cut,q) = slots_accum_returns(fs,bytes,entered,neg,used);
+    assert(q.depth == p.depth-1);
+    assert(cut.depth == p.depth);
+    goes_walks(fs,bytes,fenced,11,entered);
+    walks_run(fs,bytes,fenced,11,entered);
+    fenced.chain(fs,bytes,11,entered,prior);
+    slots_accum_stays(fs,bytes,p,p.id,p.depth,11+prior,cut);
+    out
+}
+
 /// Probing retains a nonzero threshold for each class of missing bits.
 /// PC785 picks the minimum nonzero threshold, then writes it to stop.
 /// From PC644 the actual frame either skips the probe, inspects the
@@ -2142,6 +2274,8 @@ proof fn slots_probe_finish(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: us
         &&& (at(fs, cut, 0) == Kind::Return || at(fs, cut, 0) == Kind::Finish)
         &&& cut.turn(fs, bytes) == Turn::Go(q)
         &&& q.x is Put && q == leaves(p, q.x->Put_0, q.paid)
+        &&& (p.l[10] & p.l[10].wrapping_sub(1) != 0 && p.l[0] & 20224u64 == 20224u64
+            ==> super::fence::stays(fs, bytes, p, (steps - 1) as nat, p.depth, p.id, -1))
     }),
 {
     reveal(slots_ones_code);
@@ -2153,27 +2287,35 @@ proof fn slots_probe_finish(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, neg: us
         p.chain(fs, bytes, 11, first, (steps-1) as nat);
         p.chain(fs, bytes, 11, first, steps);
         (q, 11+steps, cut)
+    } else if first.l[0] & 20224u64 == 20224u64 {
+        let (cut, q) = slots_accum_from_909(fs, bytes, first, neg, used);
+        let s = slots_accum_receipt(first.l).after(11, 19);
+        let prior = (s.steps - 1) as nat;
+        p.chain(fs, bytes, 11, first, prior);
+        p.chain(fs, bytes, 11, first, s.steps);
+
+        let fenced = Plain { rest: accum_stop_parent(p.rest, 0, p.id), ..p };
+        let initial = slots_probe_dispatch(fs, bytes, fenced, neg);
+        goes_walks(fs, bytes, fenced, 11, initial);
+        walks_run(fs, bytes, fenced, 11, initial);
+        let (terminal, _) = slots_accum_from_909(fs, bytes, initial, neg, used);
+        assert(initial.l == first.l && terminal.depth == p.depth);
+        fenced.chain(fs, bytes, 11, initial, prior);
+        reveal(slots_single_code);
+        slots_accum_stays(fs, bytes, p, p.id, p.depth, 11 + prior, terminal);
+        (q, 11 + s.steps, cut)
     } else {
         let ready = slots_accum_gate(fs, bytes, first, neg);
         goes_walks(fs, bytes, first, 11, ready);
         walks_run(fs, bytes, first, 11, ready);
         p.chain(fs, bytes, 11, first, 11);
-        if ready.pc == 933 {
-            let (cut, q) = slots_accum_returns(fs, bytes, ready, neg, used);
-            let s = slots_accum_receipt(ready.l);
-            assert(s.steps > 0);
-            p.chain(fs, bytes, 22, ready, (s.steps-1) as nat);
-            p.chain(fs, bytes, 22, ready, s.steps);
-            (q, 22+s.steps, cut)
-        } else {
-            let (cut, q) = slots_probe_mixed_return(fs, bytes, ready, neg, used);
-            let l = mix_slots(ready.l[0], ready.l[1], ready.l[2], ready.l[13],
-                ready.l[17], ready.l[5], ready.l[14]);
-            let s = mix_body(l).after(13, 21);
-            p.chain(fs, bytes, 22, ready, (s.steps-1) as nat);
-            p.chain(fs, bytes, 22, ready, s.steps);
-            (q, 22+s.steps, cut)
-        }
+        let (cut, q) = slots_probe_mixed_return(fs, bytes, ready, neg, used);
+        let l = mix_slots(ready.l[0], ready.l[1], ready.l[2], ready.l[13],
+            ready.l[17], ready.l[5], ready.l[14]);
+        let s = mix_body(l).after(13, 21);
+        p.chain(fs, bytes, 22, ready, (s.steps-1) as nat);
+        p.chain(fs, bytes, 22, ready, s.steps);
+        (q, 22+s.steps, cut)
     }
 }
 
