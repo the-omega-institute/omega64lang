@@ -77500,6 +77500,10 @@ impl ParseLineCalls {
         RowTrace::launch_vm_step(fs, bytes, v, f+3);
         assert(v[f+4].active == (RowFrame { vm: run.entry.first, ..run.entry.head }));
         assert(a == lead.heads[0] && b == lead.heads.last());
+        assert(v[k-2].active.id == fields) by {
+            reveal(scan_steps);
+            lead.finish(fs, fields, a, s, p, stop as int);
+        }
         reveal(FieldScan::rounds);
         reveal(FieldScan::steps);
         assert(scan.rounds(fs, fields, a, run));
@@ -77559,8 +77563,7 @@ impl ParseLineCalls {
             &&& token_bytes(&z, v[j].active.slots[0].value, s)
             &&& a.active.vm.frame.pc == 3 && a.callers == v[j].callers && a.files == v[j].files
             &&& lead.steps(fs, fields, a) && lead.heads == seq![a, b] && lead.visits.len() == 1
-            &&& b.active.id == fields && b.active.vm.frame.pc == 83
-            &&& b.callers == a.callers && b.files == a.files
+            &&& b.active.vm.frame.pc == 83 && b.callers == a.callers && b.files == a.files
             &&& b.active.slots[1].value == p && b.active.slots[4].value == t
             &&& v[k-1].active.vm.frame.pc == 84 && v[k-1].resume(fs, v[k])
             &&& v[k].heaps.len() > 0 && v[k].active.vm.stack.len() > 0
@@ -77601,17 +77604,16 @@ impl ParseLineCalls {
         assert(v[j+1].vm_step(fs, bytes, v[j+2]));
         assert(v[j+2].vm_step(fs, bytes, v[j+3]));
         assert(v[j+3].heaps == v[j+1].heaps && a.files == caller.files);
-        assert(a.active.id == fields);
-        let lead = if p == lf {
+        if p == lf {
             let lead = self.ordinary_walk_field_limit(fs, bytes, path, line, fields, row, k, s, p);
             assert(token_bytes(&z, src, s));
-            assert(k-2 == j+8 && a.active.slots[1].value == a.active.slots[2].value);
             // The lead exposes the local heap. Recover the corresponding
             // raw history from the guard's consecutive edges.
-            let guard = FieldGuard::recover_outer(fs, bytes, path, j+3, k-1, a);
-            assert(guard.next.active.id == fields && v[k-2].active.id == fields);
-            RowTrace::launch_vm_step(fs, bytes, v, k-2);
-            assert(v[k-2].heaps == v[j+3].heaps && v[k].heaps == v[j+1].heaps);
+            assert(v[k].heaps == v[j+1].heaps) by {
+                FieldGuard::recover_outer(fs, bytes, path, j+3, k-1, a);
+                RowTrace::launch_vm_step(fs, bytes, v, k-2);
+                assert(v[k-2].heaps == v[j+3].heaps);
+            }
             lead
         } else {
             reveal(ParseLineCalls::at);
@@ -77626,7 +77628,6 @@ impl ParseLineCalls {
             let lead = FieldLead::recover_comment(fs, bytes, path, j+3, k-1, a, s, p);
             let b = lead.heads.last();
             assert(b == (RowPoint { heaps: seq![z], ..v[j+18] }));
-            assert(b.active.id == fields);
             RowTrace::parse_recover_line_local(fs, bytes, v, j+18, k-1);
             assert(v[j+19].active.vm.frame.pc == 84 && v[j+19].active.kind(fs) == Kind::Finish);
             assert(v[j+19].callers.len() == caller.callers.len()+1);
@@ -77637,11 +77638,7 @@ impl ParseLineCalls {
             assert(v[k-1].active.vm.stack == b.active.vm.stack.push(b.active.slots[4]));
             assert(v[k].active.vm.stack == v[k-1].active.vm.stack);
             lead
-        };
-        let b = RowPoint { heaps: seq![z], ..v[k-2] };
-        assert(lead.heads == seq![a, b] && b.active.id == fields);
-        assert(v[k].heaps.len() > 0 && v[k].active.vm.stack.len() > 0);
-        lead
+        }
     }
 
     // The empty line reaches the load of the table without reading a byte.
