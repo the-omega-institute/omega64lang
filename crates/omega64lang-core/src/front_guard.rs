@@ -32058,6 +32058,39 @@ impl RowTrace {
         }
     }
 
+    // The original snapshot contract supplies both fuel differences.
+    // The sum uses these differences and the ordered trace indices.
+    closed spec fn parse_visit_debits(self, v:ParseLine, mid:int) -> bool {
+        let line = v.inc+6;
+        let f = mid+5;
+        let ret = v.ret;
+        let call = ret.line_call;
+        &&& 0 <= line && line+1 < mid && f+1 < v.store < self.points.len()
+        &&& self.fuel_at(line) - self.fuel_at(mid)
+            == call.caller.active.vm.fuel - call.resumed.active.vm.fuel
+        &&& self.fuel_at(f) - self.fuel_at(v.store)
+            == ret.caller.active.vm.fuel - ret.resumed.active.vm.fuel
+    }
+
+    closed spec fn parse_call_debits(self, scan:ParseLines, line_returns:Seq<int>) -> bool {
+        &&& 0 < self.points.len() && line_returns.len() == scan.visits.len()
+        &&& forall |i:int| 0 <= i < scan.visits.len() ==> {
+            let v = #[trigger] scan.visits[i];
+            let previous = if i == 0 { 0 } else { scan.visits[i-1].store };
+            &&& 0 <= previous <= v.inc+6
+            &&& self.parse_visit_debits(v,line_returns[i])
+        }
+    }
+
+    proof fn parse_recover_cut_debits(self, scan:ParseLines, line_returns:Seq<int>)
+        requires self.parse_call_cuts(scan,line_returns),
+        ensures self.parse_call_debits(scan,line_returns),
+    {
+        reveal(RowTrace::parse_call_cuts);
+        reveal(RowTrace::parse_call_debits);
+        reveal(RowTrace::parse_visit_debits);
+    }
+
     /// Sum the gaps outside both child intervals through the final Get.
     pub closed spec fn parse_gap_ticks(self, scan: ParseLines, line_returns: Seq<int>, i: int) -> int
         decreases scan.visits.len()-i,
@@ -32075,9 +32108,9 @@ impl RowTrace {
     }
 
     #[verifier::spinoff_prover]
-    proof fn parse_cost_partition_suffix(self, fs: Seq<Function>, bytes: Seq<u8>, t: u64,
+    proof fn parse_recover_cost_suffix(self, fs: Seq<Function>, bytes: Seq<u8>, t: u64,
         scan: ParseLines, line_returns: Seq<int>, i: int)
-        requires self.parse_steps(fs,bytes,t), self.parse_call_cuts(scan,line_returns),
+        requires self.parse_steps(fs,bytes,t), self.parse_call_debits(scan,line_returns),
             0 <= i <= scan.visits.len(),
         ensures ({
             let start = if i == 0 { 0 } else { scan.visits[i-1].store };
@@ -32088,7 +32121,8 @@ impl RowTrace {
         }),
         decreases scan.visits.len()-i,
     {
-        reveal(RowTrace::parse_call_cuts);
+        reveal(RowTrace::parse_call_debits);
+        reveal(RowTrace::parse_visit_debits);
         reveal(RowTrace::parse_gap_ticks);
         reveal(ParseLines::scan_totals);
         reveal(ParseLines::field_call_ticks);
@@ -32098,7 +32132,7 @@ impl RowTrace {
             let mid = line_returns[i];
             self.fuel_between(fs,bytes,t,start,v.inc+6);
             self.fuel_between(fs,bytes,t,mid,mid+5);
-            self.parse_cost_partition_suffix(fs,bytes,t,scan,line_returns,i+1);
+            self.parse_recover_cost_suffix(fs,bytes,t,scan,line_returns,i+1);
         } else {
             if i > 0 { assert(scan.visits[i-1].store < self.points.len()); }
             self.fuel_between(fs,bytes,t,start,self.points.len()-1);
@@ -32430,6 +32464,48 @@ impl RowTrace {
         &&& z.heaps.len() > 0 && z.heaps.last() == run.heap.last()
     }
 
+    #[verifier::opaque]
+    spec fn parse_recover_site(self, fs:Seq<Function>, scan:ParseLines, v:ParseLine, s:Seq<u8>) -> bool {
+        let a = self.points[v.inc+4];
+        &&& 0 <= v.inc && v.inc+6 < self.points.len()
+        &&& self.parse_line_scan(fs,scan,v)
+        &&& a.active.id == self.points[0].active.id && self.points[v.inc+6].active.id == a.active.id
+        &&& a.active.slots.len() == 8 && a.active.slots[3].value < s.len() <= 524288
+        &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
+    }
+
+    #[verifier::opaque]
+    spec fn parse_recovery_sites(self, fs:Seq<Function>, scan:ParseLines, s:Seq<u8>, n:int, start:int)
+        -> bool {
+        forall |i:int| n <= i < scan.visits.len() ==> {
+            let v = #[trigger] scan.visits[i];
+            let previous = if i == n { start } else { scan.visits[i-1].store };
+            &&& self.parse_recover_site(fs,scan,v,s)
+            &&& 0 <= previous <= v.inc
+        }
+    }
+
+    proof fn parse_recover_no_sites(self,fs:Seq<Function>,scan:ParseLines,s:Seq<u8>,n:int,start:int)
+        requires scan.visits.len() <= n,
+        ensures self.parse_recovery_sites(fs,scan,s,n,start),
+    { reveal(RowTrace::parse_recovery_sites); }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_recover_prepend(self,fs:Seq<Function>,scan:ParseLines,s:Seq<u8>,n:int,start:int,next:int)
+        requires 0 <= n < scan.visits.len(), 0 <= start <= scan.visits[n].inc,
+            self.parse_recover_site(fs,scan,scan.visits[n],s),
+            0 <= scan.visits[n].store <= next, self.parse_recovery_sites(fs,scan,s,n+1,next),
+        ensures self.parse_recovery_sites(fs,scan,s,n,start),
+    {
+        reveal(RowTrace::parse_recovery_sites);
+        assert forall |i:int| n <= i < scan.visits.len() implies {
+            let v = #[trigger] scan.visits[i];
+            let previous = if i == n { start } else { scan.visits[i-1].store };
+            &&& self.parse_recover_site(fs,scan,v,s)
+            &&& 0 <= previous <= v.inc
+        } by { if i == n { assert(scan.visits[i] == scan.visits[n]); } }
+    }
+
     // One projection for every numeric instruction in the parser slice.
     // Its use still requires the actual function and PC at each site.
     #[verifier::opaque]
@@ -32618,7 +32694,7 @@ impl RowTrace {
     #[verifier::spinoff_prover]
     proof fn parse_line_decide(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,
         s:Seq<u8>,p:int,scan:ParseLines,v:ParseLine)
-        requires self.parse_steps(fs,bytes,t), 0 <= p < s.len(), 0 <= v.inc,
+        requires self.parse_steps(fs,bytes,t), 0 <= p < s.len() <= 524288, 0 <= v.inc,
             field_sites(fs,self.points[0].active.id,scan.line,scan.fields,row),
             self.parse_line_scan(fs,scan,v), ({
                 let a = self.points[v.inc+4];
@@ -32627,7 +32703,7 @@ impl RowTrace {
                 &&& a.active.slots[3].value == p && a.active.vm.frame.pc == 17
                 &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
             }),
-        ensures ({
+        ensures self.parse_recover_site(fs,scan,v,s), ({
             let call = v.ret.line_call;
             &&& v.run.line_visits == line_limit(s,p) - p + 1
             &&& call.caller.active.vm.fuel + 2 == call.start.fuel
@@ -32656,6 +32732,7 @@ impl RowTrace {
         }),
     {
         reveal(RowTrace::parse_line_scan);
+        reveal(RowTrace::parse_recover_site);
         let a = self.points[v.inc+4];
         let frame = crate::control::values(a.active.slots);
         let h = a.heaps.last();
@@ -32782,7 +32859,8 @@ impl RowTrace {
                 &&& self.kept_path(fs,bytes,src,src as nat+1)
                 &&& token_bytes(&self.points[0].heaps.last(),src,s)
             }),
-        ensures forall |h:int| k <= h < rows.len() ==> #[trigger] self.row_fields(t,rows[h],s,h),
+        ensures self.parse_recovery_sites(fs,scan,s,n,start),
+            forall |h:int| k <= h < rows.len() ==> #[trigger] self.row_fields(t,rows[h],s,h),
             forall |i:int| n <= i < scan.visits.len() ==> #[trigger] scan.field_call_priced(i),
             ({
                 let total = scan.scan_totals(n);
@@ -32809,6 +32887,7 @@ impl RowTrace {
         reveal(RowTrace::parse_line_walk);
         if p >= s.len() {
             assert(n == scan.visits.len());
+            self.parse_recover_no_sites(fs,scan,s,n,start);
             assert(scan.scan_totals(n) == (0int, 0int, 0int));
             crate::business_bounds::physical_lines_end(s);
             assert(crate::business_bounds::physical_lines_left(s,p) == 0);
@@ -32856,6 +32935,7 @@ impl RowTrace {
         assert(self.parse_line_head(t,n+1,next,s.len(),v.advance+5));
         self.parse_line_suffix(fs,bytes,t,row,rows,c,s,scan,n+1,r,next,v.advance+5,recorded);
         assert(scan.field_call_priced(n));
+        self.parse_recover_prepend(fs,scan,s,n,start,v.advance+5);
         assert(scan.scan_totals(n).0 == v.run.line_visits + scan.scan_totals(n+1).0);
         assert forall |h:int| k <= h < rows.len() implies
             #[trigger] self.row_fields(t,rows[h],s,h) by {
@@ -32890,7 +32970,7 @@ impl RowTrace {
         requires parse_write_code(fs,row), c.len() == 11*rows.len(),
             self.parse_line_observation(fs,bytes,t,row,s,rows,scan,recorded), recorded || self.parse_line_numbers(fs),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
-        ensures scan.complete_scan(s),
+        ensures scan.complete_scan(s), self.parse_recovery_sites(fs,scan,s,0,5),
             forall |i:int| 0 <= i < scan.visits.len() ==> #[trigger] scan.field_call_priced(i),
             self.parse_steps(fs,bytes,t), self.parse_line_input(fs,bytes,t,row,s,rows,scan),
             forall |k:int| 0 <= k < rows.len() ==> #[trigger] self.row_fields(t,rows[k],s,k),
@@ -32927,7 +33007,7 @@ impl RowTrace {
         requires self.parse_write_shape(fs,t,row,rows,c),
             self.parse_line_input(fs,bytes,t,row,s,rows,scan),
             crate::business_input::bound_rows(s,c,nodes,obs,views),
-        ensures scan.complete_scan(s),
+        ensures scan.complete_scan(s), self.parse_recovery_sites(fs,scan,s,0,5),
             forall |i:int| 0 <= i < scan.visits.len() ==> #[trigger] scan.field_call_priced(i),
             self.parse_steps(fs,bytes,t), self.parse_write_run(fs,t,row,rows,c), ({
             let z = self.points.last();
@@ -43106,6 +43186,7 @@ impl RenderParse {
         requires self.parsing(fs,bytes,render,t,row,source,cells),
             crate::business_input::bound_rows(source,cells,nodes,obs,views),
         ensures self.scan.complete_scan(source),
+            self.writes.parse_recovery_sites(fs,self.scan,source,0,5),
             forall |i:int| 0 <= i < self.scan.visits.len() ==> #[trigger] self.scan.field_call_priced(i),
             self.scan.entry.active.vm.fuel == self.writes.points[0].active.vm.fuel + 2,
             ({
@@ -43157,6 +43238,126 @@ impl RenderParse {
         self.scan.entry.active.vm.fuel - self.writes.points.last().active.vm.fuel
     }
 
+    /// Select the two first returns in the execution that supplied this
+    /// parser slice. This is a ghost projection of existing snapshots.
+    pub closed spec fn recovered_parse_calls(self, whole:Seq<RowPoint>) -> Seq<(int,int)> {
+        Seq::new(self.scan.visits.len(), |i:int| {
+            let line = self.scan.visits[i].inc+6;
+            let mid = line+1+RowTrace::ordinary_shallower(whole,121+line).index_of_first(true).unwrap();
+            let field = mid+5;
+            let end = field+1+RowTrace::ordinary_shallower(whole,121+field).index_of_first(true).unwrap();
+            (mid,end)
+        })
+    }
+
+    #[verifier::opaque]
+    spec fn recovered_parse_visit(self,fs:Seq<Function>,whole:Seq<RowPoint>,i:int) -> bool {
+        let w = self.writes;
+        let v = self.scan.visits[i];
+        let (mid,end) = self.recovered_parse_calls(whole)[i];
+        let line = v.inc+6;
+        let field = mid+5;
+        &&& line+1 < mid && field+1 < end <= v.store
+        &&& w.points[line].call(fs,w.points[line+1])
+        &&& w.points[mid-1].resume(fs,w.points[mid])
+        &&& w.points[field].call(fs,w.points[field+1])
+        &&& w.points[end-1].resume(fs,w.points[end])
+        &&& w.fuel_at(mid)-w.fuel_at(field) == 5
+        &&& end == v.store ==> w.parse_visit_debits(v,mid)
+    }
+
+    /// The canonical field debit applies when the first actual return is
+    /// the store endpoint of the field certificate.
+    pub closed spec fn recovered_parse_cost(self,fs:Seq<Function>,whole:Seq<RowPoint>) -> bool {
+        let cuts = self.recovered_parse_calls(whole);
+        let w = self.writes;
+        let scan = self.scan;
+        let mids = Seq::new(cuts.len(), |i:int| cuts[i].0);
+        &&& cuts.len() == scan.visits.len()
+        &&& forall |i:int| 0 <= i < cuts.len() ==> #[trigger] self.recovered_parse_visit(fs,whole,i)
+        &&& (forall |i:int| 0 <= i < cuts.len() ==> (#[trigger] cuts[i]).1 == scan.visits[i].store)
+            ==> self.parse_cost() == scan.scan_totals(0).1 + scan.field_call_ticks(0)
+                + 2 + w.parse_gap_ticks(scan,mids,0)
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_parse_recover_visit(self,fs:Seq<Function>,bytes:Seq<u8>,whole:Seq<RowPoint>,
+        t:u64,row:usize,source:Seq<u8>,i:int)
+        requires vm_prefix(fs,bytes,whole), self.writes.ordinary_parse_slice(fs,whole,t),
+            self.writes.parse_steps(fs,bytes,t),
+            field_sites(fs,self.writes.points[0].active.id,self.scan.line,self.scan.fields,row),
+            0 <= i < self.scan.visits.len(),
+            self.writes.parse_recover_site(fs,self.scan,self.scan.visits[i],source),
+        ensures self.recovered_parse_visit(fs,whole,i),
+    {
+        reveal(RenderParse::recovered_parse_visit);
+        reveal(RowTrace::parse_recover_site);
+        reveal(RenderParse::recovered_parse_calls);
+        let w = self.writes;
+        let v = self.scan.visits[i];
+        let cursor = w.points[v.inc+4].active.slots[3].value as int;
+        let (mid,end) = w.parse_recover_calls(fs,bytes,whole,t,self.scan,v,row,source,cursor);
+        assert(self.recovered_parse_calls(whole)[i] == (mid,end));
+    }
+
+    proof fn render_parse_recover_debit(self,fs:Seq<Function>,whole:Seq<RowPoint>,i:int)
+        requires self.recovered_parse_visit(fs,whole,i),
+            self.recovered_parse_calls(whole)[i].1 == self.scan.visits[i].store,
+        ensures self.writes.parse_visit_debits(self.scan.visits[i],self.recovered_parse_calls(whole)[i].0),
+    {
+        reveal(RenderParse::recovered_parse_visit);
+    }
+
+    // Keep the quantified index projection separate from the fuel sum.
+    #[verifier::spinoff_prover]
+    proof fn render_parse_recover_spans(self,fs:Seq<Function>,bytes:Seq<u8>,whole:Seq<RowPoint>,
+        t:u64,row:usize,source:Seq<u8>)
+        requires vm_prefix(fs,bytes,whole), self.writes.ordinary_parse_slice(fs,whole,t),
+            self.writes.parse_steps(fs,bytes,t), self.writes.parse_recovery_sites(fs,self.scan,source,0,5),
+            field_sites(fs,self.writes.points[0].active.id,self.scan.line,self.scan.fields,row),
+        ensures self.recovered_parse_calls(whole).len() == self.scan.visits.len(),
+            forall |i:int| 0 <= i < self.scan.visits.len() ==> #[trigger] self.recovered_parse_visit(fs,whole,i),
+    {
+        reveal(RenderParse::recovered_parse_calls);
+        reveal(RowTrace::parse_recovery_sites);
+        assert forall |i:int| 0 <= i < self.scan.visits.len() implies
+            #[trigger] self.recovered_parse_visit(fs,whole,i) by {
+            assert(self.writes.parse_recover_site(fs,self.scan,self.scan.visits[i],source));
+            self.render_parse_recover_visit(fs,bytes,whole,t,row,source,i);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn render_parse_recover_cost(self,fs:Seq<Function>,bytes:Seq<u8>,whole:Seq<RowPoint>,
+        t:u64,row:usize,source:Seq<u8>)
+        requires vm_prefix(fs,bytes,whole), self.writes.ordinary_parse_slice(fs,whole,t),
+            self.writes.parse_steps(fs,bytes,t), self.writes.parse_recovery_sites(fs,self.scan,source,0,5),
+            field_sites(fs,self.writes.points[0].active.id,self.scan.line,self.scan.fields,row),
+            self.scan.entry.active.vm.fuel == self.writes.fuel_at(0)+2,
+        ensures self.recovered_parse_cost(fs,whole),
+    {
+        reveal(RowTrace::parse_call_debits);
+        reveal(RowTrace::parse_recovery_sites);
+        reveal(RenderParse::recovered_parse_cost);
+        self.render_parse_recover_spans(fs,bytes,whole,t,row,source);
+        let w = self.writes;
+        let scan = self.scan;
+        let cuts = self.recovered_parse_calls(whole);
+        let mids = Seq::new(cuts.len(), |i:int| cuts[i].0);
+        if forall |i:int| 0 <= i < cuts.len() ==> (#[trigger] cuts[i]).1 == scan.visits[i].store {
+            assert forall |i:int| 0 <= i < scan.visits.len() implies {
+                let v = #[trigger] scan.visits[i];
+                let previous = if i == 0 { 0 } else { scan.visits[i-1].store };
+                &&& 0 <= previous <= v.inc+6
+                &&& w.parse_visit_debits(v,mids[i])
+            } by {
+                assert(w.parse_recover_site(fs,scan,scan.visits[i],source));
+                self.render_parse_recover_debit(fs,whole,i);
+            }
+            w.parse_recover_cost_suffix(fs,bytes,t,scan,mids,0);
+        }
+    }
+
     #[verifier::spinoff_prover]
     pub proof fn render_parse_cost_partition(self, fs: Seq<Function>, bytes: Seq<u8>,
         render: usize, t: u64, row: usize, source: Seq<u8>, cells: Seq<u64>,
@@ -43172,7 +43373,8 @@ impl RenderParse {
                 + 2 + self.writes.parse_gap_ticks(self.scan,line_returns,0),
     {
         self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
-        self.writes.parse_cost_partition_suffix(fs,bytes,t,self.scan,line_returns,0);
+        self.writes.parse_recover_cut_debits(self.scan,line_returns);
+        self.writes.parse_recover_cost_suffix(fs,bytes,t,self.scan,line_returns,0);
     }
 
     #[verifier::spinoff_prover]
@@ -44979,7 +45181,7 @@ impl RenderParse {
                 let h = v[0].heaps.last();
                 &&& token_bytes(&h,1,source) && 2 < h.words().len() && h.words()[2]@.len() == GENESIS_BYTES
             }),
-        ensures self.input(runtime,main_prefix()), Self::ordinary_parse_result(v,parse),
+        ensures self.input(runtime,main_prefix()), self.recovered_parse_cost(fs,v), Self::ordinary_parse_result(v,parse),
             forall |k:int| 0 <= k < self.visits.len() ==>
                 #[trigger] self.writes.row_view_inputs(fs,row,self.visits[k],nodes[k],views,k,cells[11*k+10]),
             self.returning(fs,parse,render), self.ordinary_parse_restored(v,parse,render,cells),
@@ -45032,6 +45234,7 @@ impl RenderParse {
         assert(w.points.last().active.id == parse);
         assert(self.parsing(fs,bytes,render,t,row,source,cells));
         self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        self.render_parse_recover_cost(fs,bytes,v,t,row,source);
         assert(fs[parse as int].code@.len() == 52);
         self.ordinary_parse_resume(fs,bytes,v,parse,render,parent,pc,cells);
     }
@@ -45353,6 +45556,563 @@ impl RowTrace {
     // outer return. Search the caller depths, not the dispatched opcodes.
     spec fn ordinary_shallower(v:Seq<RowPoint>,m:int) -> Seq<bool> {
         Seq::new((v.len()-m) as nat,|j:int| v[m+j].callers.len() < v[m].callers.len())
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_recover_line(self, fs:Seq<Function>, bytes:Seq<u8>, whole:Seq<RowPoint>,
+        t:u64, scan:ParseLines, v:ParseLine, row:usize) -> (mid:int)
+        requires vm_prefix(fs,bytes,whole), self.ordinary_parse_slice(fs,whole,t),
+            self.parse_steps(fs,bytes,t), self.parse_line_scan(fs,scan,v),
+            field_sites(fs,self.points[0].active.id,scan.line,scan.fields,row),
+            0 <= v.inc && v.inc+6 < self.points.len(), self.points[v.inc+6].active.id == self.points[0].active.id,
+            self.points[v.inc+4].active.slots.len() == 8,
+        ensures ({
+            let line = v.inc+6;
+            let m = 121+line;
+            let a = self.points[line];
+            let b = self.points[mid];
+            &&& line+1 < mid < v.store < self.points.len()
+            &&& a.active.vm.frame.pc == 19 &&& a.call(fs,self.points[line+1])
+            &&& a.callers == self.points[v.store].callers
+            &&& Self::ordinary_shallower(whole,m).index_of_first(true) == Some(mid+120-m)
+            &&& self.points[line+1].active == v.ret.line_call.entered.active
+            &&& self.points[line+1].callers == v.ret.line_call.entered.callers
+            &&& self.points[mid-1].resume(fs,b)
+            &&& self.points[mid-1].callers == a.callers.push(a.active)
+            &&& b.active.id == a.active.id && b.active.vm.frame.pc == 20
+            &&& b.active.slots == a.active.slots && b.callers == a.callers
+        }),
+    {
+        reveal(RowTrace::parse_line_scan);
+        let line = v.inc+6;
+        let m = 121+line;
+        let a = self.points[line];
+        let z = self.points[v.store];
+        let b = self.points[line+1];
+        let f = a.active.id;
+        let frame = crate::control::values(self.points[v.inc+4].active.slots);
+        v.ret.parse_call_links(fs,f,scan.line,scan.fields,row,frame,v.run,z.active.vm,z.active.slots,
+            &self.points[v.inc+4].heaps.last());
+        assert(dispatch(fs[f as int].code@,frame,v.run.stop,0,false,scan.line,scan.fields,row));
+        assert(a.active.vm.frame.pc == 19);
+        assert(a.active.kind(fs) == Kind::Call(scan.line));
+        assert(a == whole[m-1] && b == whole[m] && z == whole[120+v.store]);
+        Self::launch_vm_step(fs,bytes,whole,m-1);
+        assert(a.call(fs,b));
+        let entered = v.ret.line_call.entered;
+        assert(a.call(fs,entered));
+        assert(ext_equal(b.active.slots,entered.active.slots));
+        assert(b.active == entered.active && b.callers == entered.callers);
+        assert(z.callers == a.callers);
+        assert(b.callers.len() == a.callers.len()+1);
+        assert(line+1 < v.store);
+        Self::ordinary_first_shallow(fs,bytes,whole,m);
+        let k = Self::ordinary_shallower(whole,m).index_of_first(true);
+        assert(k is Some);
+        let mid = m+k.unwrap()-120;
+        assert(mid <= v.store) by {
+            if mid > v.store { assert(b.callers.len() <= z.callers.len()); }
+        }
+        assert forall |j:int| line+1 <= j <= mid-1 implies
+            (#[trigger] self.points[j]).callers.len() >= b.callers.len() by {
+            assert(self.points[j] == whole[120+j]);
+        }
+        self.parse_line_saved(fs,bytes,t,line+1,mid-1);
+        let y = self.points[mid-1];
+        let r = self.points[mid];
+        assert(y == whole[119+mid] && r == whole[120+mid]);
+        assert(y.callers.len() == b.callers.len() && y.callers == b.callers);
+        assert(y.resume(fs,r));
+        assert(y.callers.last() == a.active && r.callers == a.callers);
+        assert(r.active.vm.frame.pc == 20);
+        assert(z.active.vm.frame.pc == 26);
+        mid
+    }
+
+    // Use the return word already on the actual parser stack through all five
+    // local instructions. PC26 bounds the work even if its matching call
+    // has not yet been identified.
+    #[verifier::spinoff_prover]
+    proof fn parse_recover_setup(self, fs:Seq<Function>, bytes:Seq<u8>, t:u64,
+        scan:ParseLines, v:ParseLine, row:usize, whole:Seq<RowPoint>, mid:int)
+        requires vm_prefix(fs,bytes,whole), self.ordinary_parse_slice(fs,whole,t),
+            self.parse_steps(fs,bytes,t), self.parse_line_scan(fs,scan,v),
+            field_sites(fs,self.points[0].active.id,scan.line,scan.fields,row),
+            0 <= v.inc && v.inc+4 < self.points.len(), self.points[v.inc+4].active.slots.len() == 8,
+            v.inc+7 < mid < v.store < self.points.len(),
+            self.points[mid].active.id == self.points[0].active.id,
+            self.points[mid].active.vm.frame.pc == 20,
+            self.points[mid].active.slots.len() == 8,
+            self.points[mid].callers == self.points[v.store].callers,
+        ensures ({
+            let a = self.points[mid];
+            let f = self.points[mid+5];
+            let e = self.points[mid+6];
+            let c = a.active.vm.stack.last();
+            &&& mid+6 < v.store
+            &&& f.active.id == a.active.id && f.active.vm.frame.pc == 25
+            &&& f.callers == a.callers && f.heaps == a.heaps
+            &&& f.active.slots == a.active.slots.update(5,c)
+            &&& f.active.vm.stack == a.active.vm.stack.drop_last()
+                + seq![a.active.slots[0],a.active.slots[3],c,arg(1)]
+            &&& f.active.vm.fuel+5 == a.active.vm.fuel
+            &&& f.call(fs,e) && e.active.id == scan.fields
+        }),
+    {
+        reveal(RowTrace::parse_line_scan);
+        let a = self.points[mid];
+        let p = a.active.id;
+        let c = fs[p as int].code@;
+        let frame = crate::control::values(self.points[v.inc+4].active.slots);
+        assert(dispatch(c,frame,v.run.stop,0,false,scan.line,scan.fields,row));
+        assert(v.ret.resumed.active.vm.frame.pc == 26) by {
+            v.ret.parse_call_links(fs,p,scan.line,scan.fields,row,frame,v.run,
+                self.points[v.store].active.vm,self.points[v.store].active.slots,
+                &self.points[v.inc+4].heaps.last());
+        }
+        assert(self.points[mid] == whole[120+mid]
+            && self.points[mid+1] == whole[121+mid]);
+        Self::launch_vm_step(fs,bytes,whole,120+mid);
+        self.points[mid].launch_vm_data(fs,bytes,self.points[mid+1]);
+        assert(mid+1 < v.store);
+        assert(self.points[mid+1] == whole[120+mid+1]
+            && self.points[mid+1+1] == whole[121+mid+1]);
+        Self::launch_vm_step(fs,bytes,whole,120+mid+1);
+        self.points[mid+1].launch_vm_data(fs,bytes,self.points[mid+1+1]);
+        assert(mid+2 < v.store);
+        assert(self.points[mid+2] == whole[120+mid+2]
+            && self.points[mid+2+1] == whole[121+mid+2]);
+        Self::launch_vm_step(fs,bytes,whole,120+mid+2);
+        self.points[mid+2].launch_vm_data(fs,bytes,self.points[mid+2+1]);
+        assert(mid+3 < v.store);
+        assert(self.points[mid+3] == whole[120+mid+3]
+            && self.points[mid+3+1] == whole[121+mid+3]);
+        Self::launch_vm_step(fs,bytes,whole,120+mid+3);
+        self.points[mid+3].launch_vm_data(fs,bytes,self.points[mid+3+1]);
+        assert(mid+4 < v.store);
+        assert(self.points[mid+4] == whole[120+mid+4]
+            && self.points[mid+4+1] == whole[121+mid+4]);
+        Self::launch_vm_step(fs,bytes,whole,120+mid+4);
+        self.points[mid+4].launch_vm_data(fs,bytes,self.points[mid+4+1]);
+        assert(mid+5 < v.store);
+        let f = self.points[mid+5];
+        let e = self.points[mid+6];
+        let b = self.points[mid+1];
+        let d = self.points[mid+2];
+        let e3 = self.points[mid+3];
+        let e4 = self.points[mid+4];
+        let word = a.active.vm.stack.last();
+        assert(b.active.slots == a.active.slots.update(5,word));
+        assert(f.active.slots == e4.active.slots && e4.active.slots == e3.active.slots);
+        assert(e3.active.slots == d.active.slots && d.active.slots == b.active.slots);
+        assert(b.active.vm.stack == a.active.vm.stack.drop_last());
+        assert(d.active.vm.stack == b.active.vm.stack.push(a.active.slots[0]));
+        assert(e3.active.vm.stack == d.active.vm.stack.push(a.active.slots[3]));
+        assert(b.active.slots[5] == word);
+        assert(e3.active.slots[5] == word);
+        assert(e4.active.vm.stack == e3.active.vm.stack.push(word));
+        assert(f.active.vm.stack == e4.active.vm.stack.push(arg(1)));
+        assert(self.edge(fs,bytes,mid+5));
+        assert(f.call(fs,e));
+        assert(e.callers.len() == f.callers.len()+1);
+        assert(ext_equal(f.active.vm.stack,a.active.vm.stack.drop_last()
+            + seq![a.active.slots[0],a.active.slots[3],a.active.vm.stack.last(),arg(1)]));
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_recover_field(self, fs:Seq<Function>, bytes:Seq<u8>, whole:Seq<RowPoint>,
+        t:u64, mid:int, store:int) -> (end:int)
+        requires vm_prefix(fs,bytes,whole), self.ordinary_parse_slice(fs,whole,t),
+            self.parse_steps(fs,bytes,t), 0 <= mid && mid+6 < store < self.points.len(),
+            self.points[mid+5].call(fs,self.points[mid+6]),
+            self.points[mid+5].active.vm.frame.pc == 25,
+            self.points[mid+5].callers == self.points[store].callers,
+        ensures ({
+            let f = self.points[mid+5];
+            let e = self.points[end];
+            &&& mid+6 < end <= store
+            &&& Self::ordinary_shallower(whole,126+mid).index_of_first(true) == Some(end-mid-6)
+            &&& self.points[end-1].resume(fs,e)
+            &&& self.points[end-1].callers == f.callers.push(f.active)
+            &&& e.active.id == f.active.id && e.active.vm.frame.pc == 26
+            &&& e.active.slots == f.active.slots && e.callers == f.callers
+        }),
+    {
+        let m = 126+mid;
+        let f = self.points[mid+5];
+        let z = self.points[store];
+        let b = self.points[mid+6];
+        assert(b == whole[m] && z == whole[120+store]);
+        Self::ordinary_first_shallow(fs,bytes,whole,m);
+        let k = Self::ordinary_shallower(whole,m).index_of_first(true);
+        assert(k is Some);
+        let end = m+k.unwrap()-120;
+        assert(end <= store) by {
+            if end > store { assert(b.callers.len() <= z.callers.len()); }
+        }
+        assert forall |j:int| mid+6 <= j <= end-1 implies
+            (#[trigger] self.points[j]).callers.len() >= b.callers.len() by {
+            assert(self.points[j] == whole[120+j]);
+        }
+        self.parse_line_saved(fs,bytes,t,mid+6,end-1);
+        let y = self.points[end-1];
+        let e = self.points[end];
+        assert(y == whole[119+end] && e == whole[120+end]);
+        assert(y.callers.len() == b.callers.len() && y.callers == b.callers);
+        assert(y.resume(fs,e));
+        end
+    }
+
+    // Project the read or numeric result of one actual line_end edge.
+    #[verifier::spinoff_prover]
+    proof fn parse_recover_line_value(fs:Seq<Function>, bytes:Seq<u8>, a:RowPoint, b:RowPoint,
+        h:&ReplayHeap, k:usize, args:Seq<ReplayWord>)
+        requires a.vm_step(fs,bytes,b), a.active.kind(fs) == Kind::Op(k),
+            matches!(k,0 | 10 | 13 | 14), a.heaps.len() > 0, a.heaps.last() == *h,
+            args.len() == if k == 13 { 1nat } else { 2nat },
+            args.len() <= a.active.vm.stack.len(),
+            args.last() == a.active.vm.stack.last(),
+            k != 13 ==> args[0] == a.active.vm.stack[a.active.vm.stack.len()-2],
+        ensures ({
+            let x = a.active.vm;
+            let y = b.active.vm;
+            let n = args.len();
+            let v = y.stack.last().value;
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.heaps.len() > 0 && b.heaps.last() == *h
+            &&& b.active.slots == a.active.slots
+            &&& y.frame.pc == x.frame.pc+1 && y.frame.base == x.frame.base
+            &&& y.frame.depth == x.frame.depth
+            &&& y.fuel+n+2 == x.fuel
+            &&& y.stack == x.stack.take(x.stack.len()-n).push(y.stack.last())
+            &&& if k == 13 {
+                y.stack.last().origin.is_none() && v == h.words()[args[0].value as int]@.len() as u64
+            } else if k == 14 {
+                y.stack.last().origin.is_none() && v == h.words()[args[0].value as int]@[args[1].value as int]
+            } else {
+                crate::audit_rules::word_result(k,args[0].value,args[1].value,v)
+            }
+        }),
+    {
+        a.launch_vm_data(fs,bytes,b);
+        let x = a.active.vm;
+        let y = b.active.vm;
+        let ready = a.dispatch_input(fs,b);
+        assert(a.data_done(fs,bytes,b,ready));
+        assert(ready.stack == y.stack && ready.fuel == y.fuel);
+        assert(y.frame.base == x.frame.base && y.frame.depth == x.frame.depth);
+        if k == 0 || k == 10 {
+            crate::audit_rules::numeric_row(k);
+            assert(y.stack == x.stack.take(x.stack.len()-2).push(y.stack.last()));
+            assert(crate::audit_rules::word_result(k,args[0].value,args[1].value,y.stack.last().value));
+        } else {
+            let op = Kind::Op(k);
+            buffer_arity(op);
+            let z = &b.heaps.last();
+            let r = choose |r| #[trigger] buffer_completion(op,bytes,h,z,x.stack,y.stack,x.fuel,
+                y.fuel,r,Ok(()));
+            let actual = x.stack.subrange(x.stack.len()-args.len(),x.stack.len() as int);
+            assert(actual.last() == args.last());
+            if k == 14 { assert(actual[0] == args[0]); }
+            assert(ext_equal(actual,args));
+            assert(buffer_effect(op,bytes,h,z,args,r));
+            assert(crate::procedure::output_status(op,x.stack,x.fuel,
+                crate::procedure::data_cost(op,PRIMITIVES@).unwrap(),r) == Ok(()));
+            assert(r is Ok);
+            assert(y.stack.last() == r.unwrap().unwrap());
+            assert(*z == *h);
+            assert(y.stack.last().origin.is_none());
+            assert(y.stack == x.stack.take(x.stack.len()-args.len()).push(y.stack.last()));
+            assert(if k == 13 {
+                y.stack.last().value == h.words()[args[0].value as int]@.len() as u64
+            } else { y.stack.last().value == h.words()[args[0].value as int]@[args[1].value as int] });
+        }
+        assert(b.heaps.len() > 0 && b.heaps.last() == *h);
+        assert(y.fuel+args.len()+2 == x.fuel);
+    }
+
+    // Control, including the taken branch, is read from the same edge.
+    proof fn parse_recover_line_control(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, last:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Finish | Kind::Return),
+            matches!(v.index(i).active.kind(fs),Kind::Loop | Kind::If(_) | Kind::Break(_) | Kind::End(_)),
+        ensures i < last, ({
+            let a = v[i];
+            let b = v[i+1];
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.heaps == a.heaps && b.active.slots == a.active.slots
+            &&& step_result::<()>(fs,a.active.id as int,a.active.vm,b.active.vm,
+                Ok(ReplayProgress::Moved))
+        }),
+    { Self::launch_vm_step(fs,bytes,v,i); }
+
+    proof fn parse_recover_line_local(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>, i:int, last:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Finish | Kind::Return), v[i].active.kind(fs) is Local,
+        ensures i < last, string_local(fs,v[i].active.id,v[i],v[i+1]),
+    {
+        Self::launch_vm_step(fs,bytes,v,i);
+        v[i].launch_vm_data(fs,bytes,v[i+1]);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_recover_line_test(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, last:int, s:Seq<u8>, eof:bool)
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish), ({
+                let a = v[i].active;
+                &&& line_progress::line_code(fs,a.id) && a.vm.frame.pc == if eof {0usize} else {8}
+                &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 2
+                &&& v[i].heaps.len() > 0 && token_bytes(&v[i].heaps.last(),a.slots[0].value,s)
+                &&& if eof { a.slots[1].value <= s.len() } else { a.slots[1].value < s.len() }
+            }),
+        ensures i+6 <= last, ({
+            let a = v[i];
+            let b = v[i+6];
+            let p = a.active.slots[1].value as int;
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.heaps.len() > 0 && b.heaps.last() == a.heaps.last()
+            &&& b.active.slots == a.active.slots && b.active.vm.stack == a.active.vm.stack
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.fuel+(if eof {11int} else {12int}) == a.active.vm.fuel
+            &&& b.active.vm.frame.pc == if eof {
+                if p == s.len() {6usize} else {8}
+            } else if s[p] == 10 {14usize} else {16}
+        }),
+    {
+        let a = v[i];
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let x = a.active.vm.stack;
+        let p = l[1].value as int;
+        if eof {
+            Self::parse_recover_line_control(fs,bytes,v,i,last);
+            Self::parse_recover_line_local(fs,bytes,v,i+1,last);
+            Self::parse_recover_line_local(fs,bytes,v,i+2,last);
+            assert(i+3 < last);
+            Self::launch_vm_step(fs,bytes,v,i+3);
+            Self::parse_recover_line_value(fs,bytes,v[i+3],v[i+4],&h,13,seq![l[0]]);
+            assert(v[i+4].active.vm.stack == x.push(l[1]).push(arg(s.len() as u64)));
+            assert(i+4 < last);
+            Self::launch_vm_step(fs,bytes,v,i+4);
+            Self::parse_recover_line_value(fs,bytes,v[i+4],v[i+5],&h,10,
+                seq![l[1],arg(s.len() as u64)]);
+        } else {
+            Self::parse_recover_line_local(fs,bytes,v,i,last);
+            Self::parse_recover_line_local(fs,bytes,v,i+1,last);
+            assert(i+2 < last);
+            Self::launch_vm_step(fs,bytes,v,i+2);
+            Self::parse_recover_line_value(fs,bytes,v[i+2],v[i+3],&h,14,seq![l[0],l[1]]);
+            let word = v[i+3].active.vm.stack.last();
+            assert(word.value == s[p]);
+            Self::parse_recover_line_local(fs,bytes,v,i+3,last);
+            assert(i+4 < last);
+            Self::launch_vm_step(fs,bytes,v,i+4);
+            Self::parse_recover_line_value(fs,bytes,v[i+4],v[i+5],&h,10,seq![word,arg(10)]);
+        }
+        Self::parse_recover_line_control(fs,bytes,v,i+5,last);
+        assert(ext_equal(v[i+6].active.vm.stack,x));
+    }
+
+    // One pass selects the successor from actual control edges before
+    // the observed terminal position.
+    #[verifier::spinoff_prover]
+    proof fn parse_recover_line_pass(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, last:int, s:Seq<u8>) -> (next:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish), ({
+                let a = v[i].active;
+                &&& line_progress::line_code(fs,a.id) && a.vm.frame.pc == 0
+                &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 2
+                &&& v[i].heaps.len() > 0 && token_bytes(&v[i].heaps.last(),a.slots[0].value,s)
+                &&& a.slots[1].value <= s.len() <= 524288
+            }),
+        ensures i < next <= last, ({
+            let a = v[i];
+            let b = v[next];
+            let p = a.active.slots[1].value;
+            &&& b.active.id == a.active.id && b.callers == a.callers
+            &&& b.heaps.len() > 0 && b.heaps.last() == a.heaps.last()
+            &&& b.active.slots.len() == 2 && b.active.slots[0] == a.active.slots[0]
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.vm.stack == a.active.vm.stack
+            &&& if p == s.len() || s[p as int] == 10 {
+                &&& b.active.slots == a.active.slots && b.active.vm.frame.pc == 21
+                &&& b.active.vm.fuel + (if p == s.len() {11int} else {23int}) == a.active.vm.fuel
+            } else {
+                &&& b.active.slots[1].value == p+1 && b.active.vm.frame.pc == 0
+                &&& b.active.vm.fuel+30 == a.active.vm.fuel
+            }
+        }),
+    {
+        let a = v[i];
+        let l = a.active.slots;
+        let h = a.heaps.last();
+        let p = l[1].value;
+        Self::parse_recover_line_test(fs,bytes,v,i,last,s,true);
+        if p == s.len() {
+            Self::parse_recover_line_control(fs,bytes,v,i+6,last);
+            return i+7;
+        }
+        Self::parse_recover_line_test(fs,bytes,v,i+6,last,s,false);
+        if s[p as int] == 10 {
+            Self::parse_recover_line_control(fs,bytes,v,i+12,last);
+            return i+13;
+        }
+        Self::parse_recover_line_local(fs,bytes,v,i+12,last);
+        Self::parse_recover_line_local(fs,bytes,v,i+13,last);
+        assert(i+14 < last);
+        Self::launch_vm_step(fs,bytes,v,i+14);
+        Self::parse_recover_line_value(fs,bytes,v[i+14],v[i+15],&h,0,seq![l[1],arg(1)]);
+        assert(v[i+15].active.vm.stack.last().value == p+1);
+        Self::parse_recover_line_local(fs,bytes,v,i+15,last);
+        Self::parse_recover_line_control(fs,bytes,v,i+16,last);
+        i+17
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn parse_recover_line_total(fs:Seq<Function>, bytes:Seq<u8>, v:Seq<RowPoint>,
+        i:int, last:int, s:Seq<u8>)
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish), ({
+                let a = v[i].active;
+                &&& line_progress::line_code(fs,a.id) && a.vm.frame.pc == 0
+                &&& a.vm.frame.base == a.vm.stack.len() && a.slots.len() == 2
+                &&& v[i].heaps.len() > 0 && token_bytes(&v[i].heaps.last(),a.slots[0].value,s)
+                &&& a.slots[1].value <= s.len() <= 524288
+            }),
+            forall |j:int| i <= j < last ==> {
+                let a = #[trigger] v[j];
+                &&& v[i].callers.len() <= a.callers.len()
+                &&& a.callers.len() == v[i].callers.len() ==>
+                    !matches!(a.active.kind(fs),Kind::Return | Kind::Finish)
+            },
+        ensures ({
+            let a = v[i];
+            let b = v[last].active;
+            let p = a.active.slots[1].value as int;
+            &&& b.vm.frame.pc == 22 && b.id == a.active.id
+            &&& b.vm.stack.last() == b.slots[1] && b.vm.stack.last().value == line_limit(s,p)
+            &&& b.vm.fuel+line_progress::line_price(s,p)-2 == a.active.vm.fuel
+        }),
+        decreases last-i,
+    {
+        let a = v[i].active;
+        let p = a.slots[1].value as int;
+        extent(s,p,s.len() as int,Scan::Line);
+        let j = Self::parse_recover_line_pass(fs,bytes,v,i,last,s);
+        let b = v[j];
+        if p == s.len() || s[p] == 10 {
+            Self::parse_recover_line_local(fs,bytes,v,j,last);
+            assert(v[j+1].active.kind(fs) == Kind::Finish);
+            assert(j+1 == last) by {
+                if j+1 < last { assert(v[j+1].callers.len() == v[i].callers.len()); }
+            }
+        } else {
+            assert forall |k:int| j <= k < last implies ({
+                let z = #[trigger] v[k];
+                &&& b.callers.len() <= z.callers.len()
+                &&& z.callers.len() == b.callers.len() ==>
+                    !matches!(z.active.kind(fs),Kind::Return | Kind::Finish)
+            }) by { assert(v[i].callers.len() <= v[k].callers.len()); }
+            Self::parse_recover_line_total(fs,bytes,v,j,last,s);
+        }
+    }
+
+    // Recover both child spans from the same VM trace as the parse. The
+    // field record already anchors its resumed state at store. Until we
+    // can identify that state with the first return of this invocation,
+    // the sum uses the debit certificates only under the stated links.
+    #[verifier::spinoff_prover]
+    proof fn parse_recover_calls(self, fs:Seq<Function>, bytes:Seq<u8>, whole:Seq<RowPoint>,
+        t:u64, scan:ParseLines, v:ParseLine, row:usize, source:Seq<u8>, cursor:int)
+        -> (cuts:(int,int))
+        requires vm_prefix(fs,bytes,whole), self.ordinary_parse_slice(fs,whole,t),
+            self.parse_steps(fs,bytes,t), self.parse_line_scan(fs,scan,v),
+            field_sites(fs,self.points[0].active.id,scan.line,scan.fields,row),
+            0 <= cursor < source.len() <= 524288,
+            0 <= v.inc < v.inc+6 < self.points.len(),
+            ({
+                let a = self.points[v.inc+4];
+                &&& a.active.id == self.points[0].active.id
+                &&& self.points[v.inc+6].active.id == a.active.id
+                &&& a.active.slots.len() == 8 && a.active.slots[3].value == cursor
+                &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,source)
+            }),
+        ensures ({
+            let (mid,end) = cuts;
+            let i = v.inc+6;
+            let f = mid+5;
+            let a = self.points[i];
+            let b = self.points[mid];
+            let c = self.points[f];
+            let d = self.points[end];
+            &&& i+1 < mid && f+1 < end <= v.store < self.points.len()
+            &&& a.call(fs,self.points[i+1]) && a.active.vm.frame.pc == 19
+            &&& self.points[mid-1].resume(fs,b)
+            &&& self.points[mid-1].callers == a.callers.push(a.active)
+            &&& Self::ordinary_shallower(whole,121+i).index_of_first(true) == Some(mid-i-1)
+            &&& b.active.id == a.active.id && b.active.vm.frame.pc == 20
+            &&& c.active.id == a.active.id && c.active.vm.frame.pc == 25
+            &&& c.active.vm.fuel+5 == b.active.vm.fuel
+            &&& c.active.slots == a.active.slots.update(5,b.active.vm.stack.last())
+            &&& c.call(fs,self.points[f+1]) && self.points[f+1].active.id == scan.fields
+            &&& self.points[end-1].resume(fs,d)
+            &&& self.points[end-1].callers == c.callers.push(c.active)
+            &&& Self::ordinary_shallower(whole,121+f).index_of_first(true) == Some(end-f-1)
+            &&& d.active.id == a.active.id && d.active.vm.frame.pc == 26
+            &&& b.active.vm.stack.last().value == line_limit(source,cursor)
+            &&& b.active.vm.fuel+line_progress::line_price(source,cursor) == a.active.vm.fuel
+            &&& end == v.store ==> {
+                &&& self.parse_visit_debits(v,mid)
+                &&& c.active.vm.fuel == d.active.vm.fuel+9+v.run.field_ticks(cursor)
+            }
+        }),
+    {
+        reveal(RowTrace::parse_line_scan);
+        reveal(RowTrace::parse_visit_debits);
+        let i = v.inc+6;
+        let start = self.points[v.inc+4];
+        let parse = start.active.id;
+        let frame = crate::control::values(start.active.slots);
+        let h = start.heaps.last();
+        let z = self.points[v.store];
+        v.ret.parse_call_links(fs,parse,scan.line,scan.fields,row,frame,v.run,z.active.vm,z.active.slots,&h);
+        assert(start.active.vm.frame.pc == 17);
+        assert(dispatch(fs[parse as int].code@,frame,v.run.stop,0,false,scan.line,scan.fields,row));
+        let mid = self.parse_recover_line(fs,bytes,whole,t,scan,v,row);
+        self.read_table(fs,bytes,t,v.inc+4,0);
+        self.read_table(fs,bytes,t,v.inc+5,3);
+        assert(self.points[mid].active.slots.len() == 8);
+        self.parse_recover_setup(fs,bytes,t,scan,v,row,whole,mid);
+        let end = self.parse_recover_field(fs,bytes,whole,t,mid,v.store);
+        let a = self.points[i];
+        let b = self.points[mid];
+        assert(self.edge(fs,bytes,i));
+        assert(a.call(fs,self.points[i+1]));
+        v.ret.scan_debit(fs,parse,scan.line,scan.fields,row,frame,v.run,&h,source,cursor,
+            z.active.vm,z.active.slots);
+        v.ret.resume_table(fs,parse,scan.line,scan.fields,row,frame,v.run,z.active.vm.stack.last().value,
+            z.active.vm,z.active.slots,&h,source,frame[0],cursor);
+        let entry = self.points[i+1];
+        let m = 121+i;
+        assert(entry == whole[m] && self.points[mid-1] == whole[119+mid]);
+        Self::ordinary_first_shallow(fs,bytes,whole,m);
+        let child = entry.active;
+        field_progress::parse_calls(fs,parse,scan.line,scan.fields,row);
+        assert(child.slots.len() == 2 && child.vm.frame.base == child.vm.stack.len());
+        assert(entry.heaps == self.points[i].heaps && self.points[i].heaps == start.heaps);
+        assert(child.slots[0] == a.active.slots[0] && child.slots[1] == a.active.slots[3]);
+        assert(child.slots[1].value == cursor && child.slots[0].value == frame[0]);
+        assert(child.vm.fuel+2 == a.active.vm.fuel);
+        Self::parse_recover_line_total(fs,bytes,whole,m,119+mid,source);
+        assert(b.active.vm.stack == whole[119+mid].active.vm.stack);
+        assert(b.active.vm.fuel == whole[119+mid].active.vm.fuel);
+        assert(b.active.vm.fuel+line_progress::line_price(source,cursor) == a.active.vm.fuel);
+        (mid,end)
     }
 
     #[verifier::spinoff_prover]
@@ -75199,6 +75959,36 @@ pub struct FieldReturn {
 }
 
 impl FieldReturn {
+    pub(super) proof fn parse_call_links(self, fs:Seq<Function>, parse:usize, line:usize,
+        fields:usize, row:usize, frame:Seq<u64>, run:FieldTrace,
+        store:ReplayState, old:Seq<ReplayWord>, before:&ReplayHeap)
+        requires self.observed(fs,parse,line,fields,frame,run,store,old,before),
+            field_sites(fs,parse,line,fields,row), frame.len() == 8,
+        ensures self.line_call.scan_return(fs,parse,line,frame,before),
+            self.resumed.callers == self.line_call.caller.callers,
+            self.resumed.active.vm.frame.pc == 26,
+            self.caller.active.vm.fuel+5 == self.line_call.resumed.active.vm.fuel,
+    {
+        reveal(FieldReturn::observed);
+        reveal(FieldReturn::called);
+        let a = self.line_call;
+        assert(dispatch(fs[parse as int].code@,frame,run.stop,0,false,line,fields,row));
+        assert(a.caller.active.vm.frame.pc == 19);
+        assert(a.exit.callers.last() == a.caller.active);
+        assert(a.resumed.active.vm.frame.pc == 20);
+        let steps = self.setup.states;
+        assert(steps[0].frame.pc == 20);
+        assert(steps[1].frame.pc == 21);
+        assert(steps[2].frame.pc == 22);
+        assert(steps[3].frame.pc == 23);
+        assert(steps[4].frame.pc == 24);
+        assert(steps[5].frame.pc == 25);
+        assert(a.exit.callers == a.caller.callers.push(a.caller.active));
+        assert(self.exit.callers == self.caller.callers.push(self.caller.active));
+        assert(self.exit.callers.last() == self.caller.active);
+        assert(self.caller.active.vm.frame.pc == 25);
+    }
+
     pub open spec fn lead(self) -> FieldLead {
         if self.scan.words.len() == 0 { self.scan.tail.unwrap() } else { self.scan.words[0].lead }
     }
