@@ -1912,6 +1912,63 @@ fn machine_call_uses_the_resolved_name_and_consecutive_stack_slots() {
 }
 
 #[test]
+fn machine_instructions_carry_their_linear_stack_depth() {
+    use omega64lang_core::control::Local;
+    use source::{Kind, PRIMITIVES, REQUIRE_ROW, SHOW_ROW, VALUE_LIMIT};
+
+    let machine = [
+        include_bytes!("../predicates.o64").as_slice(),
+        b"\n",
+        include_bytes!("../machine.o64").as_slice(),
+        b"\n",
+        source::machine_row(include_bytes!("../native.o64")).unwrap(),
+    ]
+    .concat();
+    let functions = source::parse_machine(&machine).unwrap();
+    assert_eq!(functions.last().unwrap().args, 5);
+    let mut counts = [0; 10];
+    for (id, function) in functions.iter().enumerate() {
+        let mut depth = 0;
+        for instruction in &function.code {
+            assert_eq!(instruction.depth, depth, "source byte {}", instruction.pos);
+            let (group, take, give) = match instruction.kind {
+                Kind::Local(Local::Push(_) | Local::Get(_)) => (0, 0, 1),
+                Kind::Local(Local::Set(_)) => (1, 1, 0),
+                Kind::Call(callee) => {
+                    assert!(callee < id);
+                    (2, functions[callee].args, 1)
+                }
+                Kind::Op(REQUIRE_ROW) => (3, 2, 0),
+                Kind::Op(SHOW_ROW) => (4, 4, 0),
+                Kind::Op(op) => {
+                    let (_, take, give) = PRIMITIVES[op];
+                    (5, take, give)
+                }
+                Kind::If(_) => {
+                    assert_eq!(depth, 1);
+                    (6, 1, 0)
+                }
+                Kind::Else(_) | Kind::End(_) | Kind::Loop | Kind::Break(_) => {
+                    assert_eq!(depth, 0);
+                    (7, 0, 0)
+                }
+                Kind::Return | Kind::Finish => {
+                    assert_eq!(depth, 1);
+                    (if matches!(instruction.kind, Kind::Finish) { 9 } else { 8 }, 1, 0)
+                }
+                Kind::Text { .. } => panic!("text at source byte {}", instruction.pos),
+            };
+            counts[group] += 1;
+            depth = depth.checked_sub(take).unwrap() + give;
+            assert!(depth <= VALUE_LIMIT);
+        }
+        assert!(matches!(function.code.last().unwrap().kind, Kind::Finish));
+        assert_eq!(depth, 0);
+    }
+    assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+}
+
+#[test]
 fn machine_validation_checks_operand_order_and_row_wrapper() {
     let predicates = include_bytes!("../predicates.o64");
     let machine = include_str!("../machine.o64");
