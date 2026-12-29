@@ -554,6 +554,18 @@ spec fn projection_linked(p: &HStateProjection, q: RowPoint) -> bool {
     &&& p.files == q.files && save::valid_files(q.files, p.budget)
 }
 
+proof fn h_projection_linked(h: &H, q: RowPoint)
+    requires state_linked(h,q),
+    ensures projection_linked(&h_projection(h),q),
+{
+    let p = h_projection(h);
+    let words = q.heaps.last().words();
+    assert forall |i: int| 0 <= i < words.len() implies
+        #[trigger] p.heap[i] == words[i]@ by {
+        assert(h.heap@[i]@ == words[i]@);
+    };
+}
+
 // Row points carry the new stack and fuel. The other H fields come from
 // the incoming projection, including the buffers the replay does not record.
 spec fn stack_fuel_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
@@ -583,6 +595,55 @@ proof fn local_fuel_projection_link(fs: Seq<Function>, bytes: Seq<u8>, path: Dri
         render::local_stop(fs,path,end,fault), projection_linked(&p,path.v.last()),
     ensures local_fuel_refusal(fs,path,end,fault,p),
 {}
+
+spec fn raw_output_fuel(op: Operation) -> bool {
+    matches!(op, Operation::Raw((Err(DataFault::Output(Fault::Fuel)), _)))
+}
+
+spec fn raw_output_projection(p: HStateProjection) -> HStateProjection {
+    HStateProjection { fault: 1, fuel: 0, stack: p.stack.take(p.stack.len()-4), ..p }
+}
+
+spec fn raw_output_refusal(fs: Seq<Function>, path: DrivePath, end: Stopped,
+    fault: DriveFault, p: HStateProjection) -> bool {
+    let q = path.v.last();
+    let a = q.active.vm;
+    let k = q.active.kind(fs);
+    let next = raw_output_projection(p);
+    &&& projection_linked(&p,q)
+    &&& match fault {
+        DriveFault::Data(id,pos,Operation::Raw(status)) => {
+            &&& matches!(k, Kind::Op(25 | 26))
+            &&& id == q.active.id && pos == fs[id as int].code@[a.frame.pc as int].pos
+            &&& status.0 == Err(DataFault::Output(Fault::Fuel)) && status.1.is_some()
+            &&& procedure::raw_instruction(k,&path.seg.last(),&end.segment,a.frame.base,
+                a.stack,end.stack,a.fuel,end.fuel,status)
+        },
+        _ => false,
+    }
+    &&& p.stack.len() >= 4 && p.fuel == 5
+    &&& next.stack == values(end.stack) && next.fuel == end.fuel
+    &&& end.heap == q.heaps.last()
+    &&& next.files == end.files && save::valid_files(end.files,next.budget)
+    &&& 3 + crate::front_guard::vm_spent(fs,path.v,(path.v.len()-1) as nat)
+        + (p.fuel - next.fuel) + next.fuel == path.budget
+}
+
+#[verifier::spinoff_prover]
+proof fn raw_output_projection_link(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, end: Stopped, id: usize, pos: usize, op: Operation, p: HStateProjection)
+    requires matches!(path.v.last().active.kind(fs), Kind::Op(25 | 26)),
+        raw_output_fuel(op), projection_linked(&p,path.v.last()),
+        path.failed(fs,bytes,end,DriveFault::Data(id,pos,op)),
+        render::instruction_stop(fs,bytes,files,path,end,DriveFault::Data(id,pos,op)),
+    ensures raw_output_refusal(fs,path,end,DriveFault::Data(id,pos,op),p),
+{
+    let a = path.v.last().active.vm;
+    assert(a.fuel == 5 && end.fuel == 0);
+    assert(render::paid_suffix(a,end,true,false));
+    assert(end.stack == a.stack.take(a.stack.len()-4));
+    vstd::assert_seqs_equal!(values(end.stack), values(a.stack).take(a.stack.len()-4));
+}
 
 spec fn projects_buffer_op(i: usize) -> bool {
     12 <= i <= 22 || i == 27
@@ -1214,7 +1275,11 @@ spec fn refused_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Drive
         } else if i == 24 {
             save::refused(fs,bytes,files,path,end,id,pos,op,i,before,h)
         } else if i == 25 || i == 26 {
-            raw::refused(fs,bytes,files,path,end,id,pos,op,i,before,h)
+            &&& raw::refused(fs,bytes,files,path,end,id,pos,op,i,before,h)
+            &&& raw_output_fuel(op) ==> {
+                &&& raw_output_refusal(fs,path,end,fault,h_projection(before))
+                &&& h_projection(h) == raw_output_projection(h_projection(before))
+            }
         } else {
             refused(fs,bytes,files,path,end,id,pos,op,i,before,h)
         }
@@ -1284,6 +1349,10 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
                 }
             }
             proof {
+                if (i == 25 || i == 26) && raw_output_fuel(op) {
+                    h_projection_linked(&before,q);
+                    raw_output_projection_link(fs@,bytes@,files,path,end,row.id,pos,op,h_projection(&before));
+                }
                 if machine.fault==0 {
                     assert(seal_event(fault));
                     assert(machine.stack@.len()==end.stack.len()+1);
@@ -1305,13 +1374,8 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
                 Ghost(path),Ghost(end),Ghost(fault));
             proof {
                 if q.active.kind(fs@) is Local {
-                    let p = h_projection(&before);
-                    let words = q.heaps.last().words();
-                    assert forall |i: int| 0 <= i < words.len() implies
-                        #[trigger] p.heap[i] == words[i]@ by {
-                        assert(before.heap@[i]@ == words[i]@);
-                    };
-                    local_fuel_projection_link(fs@,bytes@,path,end,fault,p);
+                    h_projection_linked(&before,q);
+                    local_fuel_projection_link(fs@,bytes@,path,end,fault,h_projection(&before));
                     assert(refused_at(fs@,bytes@,files,path,end,fault,&before,&machine));
                 }
             }
@@ -1640,6 +1704,8 @@ pub(super) fn attempt(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
             old(h).heap@[old(h).stack@.last() as int]@.len() as int
         }else{0int})==old(h).budget,
         final(h).fuel<=end.fuel<=final(h).fuel+1,
+        (i == 25 || i == 26) && raw_output_fuel(op) ==>
+            h_projection(final(h)) == raw_output_projection(h_projection(old(h))),
         render::paid_suffix(path.v.last().active.vm,end,true,render::output_charged(op)),
         op_seal(op) ==> (i==25 || i==26) && end.segment==path.seg.last()
             && end.fuel+5==old(h).fuel && (runtime <==> old(h).fuel==5),
@@ -1653,6 +1719,12 @@ pub(super) fn attempt(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
         save::stop_at(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(end),Ghost(id),Ghost(pos),Ghost(op));
     } else if i==25 || i==26 {
         raw::stop_at(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(end),Ghost(id),Ghost(pos),Ghost(op));
+        proof {
+            if raw_output_fuel(op) {
+                assert(old(h).fuel == 5);
+                assert(old(h).env(h) && old(h).heap == h.heap);
+            }
+        }
     } else {
         stop_at(h,i,Ghost(fs),Ghost(bytes),Ghost(files),Ghost(path),Ghost(end),Ghost(id),Ghost(pos),Ghost(op));
     }
