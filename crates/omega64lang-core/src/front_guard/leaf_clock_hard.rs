@@ -15,7 +15,7 @@ use super::leaf_clock_slots::{slots_args, slots_power_call, slots_power_receipt,
     slots_power_receipt_bound, slots_probe_general_call, slots_three_call, slots_three_receipt,
     slots_three_receipt_bound};
 use super::leaf_scalars::{at, binary_by, binary_of, both_bits, branch, close, combine, enter,
-    goes, goes_on, inner, load, mark, moved, neg_goes, one, ones_call, ones_hits, result, store,
+    goes, goes_on, inner, load, mark, moved, neg_goes, one, ones_call, ones_hits, result, rise_steps, store,
     used_call as proof_used_call, used_steps, used_ticks as proof_used_ticks, when};
 use super::leaf_walks::{drop_word, goes_walks, grown, joins_buffer, literal, read_cell, repeat, stores,
     stores_walks, sum, walks, walks_back, walks_goes, walks_on, walks_run, write_buffer, yields_walks};
@@ -3357,6 +3357,123 @@ pub(super) proof fn short_board_finish(fs: Seq<Function>, bytes: Seq<u8>,
     p.chain(fs, bytes, n, resumed, 1);
     short_board_column_budget(sel, 20);
     (q, n + 1)
+}
+
+/// Three divisions use the packed guard update selected by the actual divisor mask.
+#[verifier::spinoff_prover]
+proof fn short_board_three_guards(fs: Seq<Function>, bytes: Seq<u8>,
+    trial: usize, guard: usize, neg: usize, p: Plain) -> (out: (Plain, nat))
+    requires select_clock_code(fs, p.id, trial, guard, neg), p.pc == 60,
+        p.x == Words::Empty, p.l.len() == 15, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+    ensures ({
+        let (q, n) = out;
+        let extra = p.l[12] == 0;
+        let sel = clock_guards(p.l[0], p.l[1], p.l[8]);
+        &&& n == if extra { 21nat } else { 16nat }
+        &&& p.run(fs, bytes, n) == Turn::Go(q)
+        &&& q == (Plain { pc: 93, l: p.l.update(8, sel), paid: p.paid + 23 + when(extra, 7), ..p })
+    }),
+{
+    reveal(select_clock_code);
+    reveal(guard_code);
+    let e = Words::Empty;
+    let cmp = binary_by(fs, bytes, p, 11, 3, 11);
+    let ready = branch(fs, bytes, cmp, 80, 0, e);
+    let marked = kept_by(fs, bytes, ready, 8, 917504, 8, 8);
+    let mask = load(fs, bytes, marked, 12);
+    let extra = p.l[12] == 0;
+    neg_goes(fs, bytes, neg, mask, e, p.l[12]);
+    let test = gave(mask, bit(extra), e, mask.paid + 7);
+    let tail = mark(fs, bytes, test, 8, 65536, bit(extra), e);
+    let q = close(fs, bytes, tail);
+    let n = (16 + when(extra, 5)) as nat;
+    goes_on(fs, bytes, p, 3, cmp, 1, ready);
+    goes_on(fs, bytes, p, 4, ready, 4, marked);
+    goes_on(fs, bytes, p, 8, marked, 1, mask);
+    goes_on(fs, bytes, p, 9, mask, 5, test);
+    goes_on(fs, bytes, p, 14, test, (1 + when(extra, 5)) as nat, tail);
+    goes_on(fs, bytes, p, (n - 1) as nat, tail, 1, q);
+    goes_walks(fs, bytes, p, n, q);
+    walks_run(fs, bytes, p, n, q);
+    clock_guard_mask(p.l[0], p.l[1], p.l[8]);
+    let before = p.l[8] | 917504u64;
+    assert(before | 0u64 == before) by (bit_vector);
+    assert(q.l =~= p.l.update(8, clock_guards(p.l[0], p.l[1], p.l[8])));
+    (q, n)
+}
+
+/// The three-division trial, guard, and increment reach the original digits stage.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_three_before_digits(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+    ensures ({
+        let (q, n) = out;
+        &&& p.run(fs, bytes, n) == Turn::Go(q)
+        &&& q == (Plain { pc: 97, l: p.l.update(8, q.l[8]), paid: q.paid, ..p })
+        &&& q.paid - p.paid <= 16745
+    }),
+{
+    reveal(clock_graph);
+    let (trial_end, t) = short_board_trial(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, p);
+    let (guard_end, g) = short_board_three_guards(fs, bytes, trial, guard, neg, trial_end);
+    let sel = guard_end.l[8];
+    let loaded = load(fs, bytes, guard_end, 8);
+    let rise = load(fs, bytes, loaded, 11);
+    let e = Words::Empty;
+    assert(crate::procedure::valid_function(fs, ops, clock as int));
+    assert(crate::procedure::valid_row(fs, ops, clock as int, 95));
+    assert(inc < clock);
+    super::leaf_bound::graph_rise_call(fs, bytes, clock, neg, word, trial, guard, inc, reader, board, rise, e, sel, 3);
+    let n = rise_steps(3);
+    let value = increment_bits(sel, 3);
+    let resumed = gave(rise, value, e, rise.paid + increment_ticks(3));
+    let q = store(fs, bytes, resumed, 8, value, e);
+    goes_on(fs, bytes, guard_end, 1, loaded, 1, rise);
+    goes_walks(fs, bytes, guard_end, 2, rise);
+    walks_run(fs, bytes, guard_end, 2, rise);
+    goes_walks(fs, bytes, resumed, 1, q);
+    walks_run(fs, bytes, resumed, 1, q);
+    p.chain(fs, bytes, t, trial_end, g);
+    p.chain(fs, bytes, t + g, guard_end, 2);
+    p.chain(fs, bytes, t + g + 2, rise, n);
+    p.chain(fs, bytes, t + g + 2 + n, resumed, 1);
+    assert(q.l =~= p.l.update(8, value));
+    (q, t + g + 3 + n)
+}
+
+/// Run the three-division selector and emit its first eight digits.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_three_through_digits(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+        supplied(p.h, p.l[2], p.l[4], sum_slots(2, 1, 0, 8)),
+    ensures ({
+        let (q, steps) = out;
+        let s = sources(p.h, p.l[4], sum_slots(2, 1, 0, 8));
+        &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q == (Plain { pc: 112, l: p.l.update(8, q.l[8]).update(10, 2), x: one(0),
+            h: poured(p.h, p.l[2], s), used: p.used + poured_cells(p.h, p.l[2], s), paid: q.paid, ..p })
+        &&& q.paid - p.paid <= 17103
+    }),
+{
+    let (head, n) = short_board_three_before_digits(fs, bytes, ops, clock, neg, word, trial,
+        guard, inc, reader, board, p);
+    let digits = short_board_digits(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, head);
+    p.chain(fs, bytes, n, head, 171);
+    (digits, n + 171)
 }
 
 }
