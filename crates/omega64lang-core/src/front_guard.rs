@@ -32469,7 +32469,7 @@ impl RowTrace {
         let a = self.points[v.inc+4];
         &&& 0 <= v.inc && v.inc+6 < self.points.len()
         &&& self.parse_line_scan(fs,scan,v)
-        &&& a.active.id == self.points[0].active.id && self.points[v.inc+6].active.id == a.active.id
+        &&& a.active.id == self.points[0].active.id && a.callers == self.points[0].callers && self.points[v.inc+6].active.id == a.active.id
         &&& a.active.slots.len() == 8 && a.active.slots[3].value < s.len() <= 524288
         &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
     }
@@ -32700,6 +32700,7 @@ impl RowTrace {
                 let a = self.points[v.inc+4];
                 &&& t < a.heaps.last().words().len()
                 &&& a.active.slots.len() == 8 && a.active.id == self.points[0].active.id
+                &&& a.callers == self.points[0].callers
                 &&& a.active.slots[3].value == p && a.active.vm.frame.pc == 17
                 &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,s)
             }),
@@ -43262,6 +43263,7 @@ impl RenderParse {
         &&& w.points[mid-1].resume(fs,w.points[mid])
         &&& w.points[field].call(fs,w.points[field+1])
         &&& w.points[end-1].resume(fs,w.points[end])
+        &&& field_return_anchor(w, v, end)
         &&& w.fuel_at(mid)-w.fuel_at(field) == 5
         &&& end == v.store ==> w.parse_visit_debits(v,mid)
     }
@@ -43356,6 +43358,136 @@ impl RenderParse {
             }
             w.parse_recover_cost_suffix(fs,bytes,t,scan,mids,0);
         }
+    }
+
+    /// Recover the field endpoint and consume the exact parser fuel
+    /// partition using the original ordinary parse certificate.
+    #[verifier::spinoff_prover]
+    pub proof fn join_field_returns(self,fs:Seq<Function>,bytes:Seq<u8>,whole:Seq<RowPoint>,
+        row:usize,render:usize,source:Seq<u8>,cells:Seq<u64>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>)
+        requires vm_prefix(fs,bytes,whole), 120 < whole.len(),
+            RowTrace::field_return_code(fs,whole[120].active.id),
+            self.ordinary_parse_suffix(fs,whole,whole[120].active.id,row,source,cells),
+            self.parsing(fs,bytes,render,whole[120].active.vm.stack.last().value,row,source,cells),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+        ensures ({
+            let cuts = self.recovered_parse_calls(whole);
+            let w = self.writes;
+            let scan = self.scan;
+            let mids = Seq::new(cuts.len(), |i:int| cuts[i].0);
+            &&& cuts.len() == scan.visits.len()
+            &&& forall |i:int| 0 <= i < scan.visits.len() ==> (#[trigger] cuts[i]).1 == scan.visits[i].store
+            &&& self.recovered_parse_cost(fs,whole)
+            &&& scan.complete_scan(source)
+            &&& w.parse_gap_ticks(scan,mids,0) >= 0
+            &&& self.parse_cost() == scan.scan_totals(0).1 + scan.field_call_ticks(0)
+                + 2 + w.parse_gap_ticks(scan,mids,0)
+        }),
+    {
+        reveal(RenderParse::ordinary_parse_suffix);
+        let w = self.writes;
+        let scan = self.scan;
+        let t = whole[120].active.vm.stack.last().value;
+
+        reveal(RenderParse::parsing);
+        self.field_return_parse_depth(fs,bytes,t,row,source);
+        self.render_parse_table(fs,bytes,render,t,row,source,cells,nodes,obs,views);
+        assert(w.points[0] == whole[120] && scan.entry == whole[119]);
+        self.render_parse_recover_cost(fs,bytes,whole,t,row,source);
+        self.bind_field_return_indices(fs,bytes,whole,t);
+        self.sum_field_return_debits(fs,bytes,whole,t,source);
+        reveal(RenderParse::recovered_parse_cost);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn field_return_parse_depth(self,fs:Seq<Function>,bytes:Seq<u8>,t:u64,row:usize,source:Seq<u8>)
+        requires self.writes.parse_line_input(fs,bytes,t,row,source,self.visits,self.scan),
+        ensures self.writes.points[0].callers == self.scan.entry.callers,
+            field_sites(fs,self.writes.points[0].active.id,self.scan.line,self.scan.fields,row),
+    {
+        reveal(RowTrace::parse_line_input);
+        reveal(RowTrace::parse_line_observation);
+        let w = self.writes;
+        let scan = self.scan;
+        assert(w.parse_line_origin(fs,bytes,t,scan.caller,scan.entry));
+        let ready = choose |r:ReplayState| #[trigger] scan.entry.moved(fs,bytes,w.points[0],r);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn sum_field_return_debits(self,fs:Seq<Function>,bytes:Seq<u8>,whole:Seq<RowPoint>,t:u64,source:Seq<u8>)
+        requires self.recovered_parse_cost(fs,whole), self.writes.parse_steps(fs,bytes,t),
+            self.writes.parse_recovery_sites(fs,self.scan,source,0,5),
+            self.scan.entry.active.vm.fuel == self.writes.fuel_at(0)+2,
+            forall |i:int| 0 <= i < self.scan.visits.len() ==>
+                (#[trigger] self.recovered_parse_calls(whole)[i]).1 == self.scan.visits[i].store,
+        ensures ({
+            let cuts = self.recovered_parse_calls(whole);
+            let mids = Seq::new(cuts.len(), |i:int| cuts[i].0);
+            &&& self.writes.parse_gap_ticks(self.scan,mids,0) >= 0
+            &&& self.parse_cost() == self.scan.scan_totals(0).1 + self.scan.field_call_ticks(0)
+                + 2 + self.writes.parse_gap_ticks(self.scan,mids,0)
+        }),
+    {
+        reveal(RenderParse::recovered_parse_cost);
+        reveal(RowTrace::parse_call_debits);
+        let scan = self.scan;
+        let w = self.writes;
+        reveal(RowTrace::parse_recovery_sites);
+        let cuts = self.recovered_parse_calls(whole);
+        let mids = Seq::new(cuts.len(), |i:int| cuts[i].0);
+        assert forall |i:int| 0 <= i < scan.visits.len() implies {
+            let v = #[trigger] scan.visits[i];
+            let previous = if i == 0 { 0 } else { scan.visits[i-1].store };
+            &&& 0 <= previous <= v.inc+6
+            &&& w.parse_visit_debits(v,mids[i])
+        } by {
+            assert(w.parse_recover_site(fs,scan,scan.visits[i],source));
+            self.render_parse_recover_debit(fs,whole,i);
+        }
+        w.parse_recover_cost_suffix(fs,bytes,t,scan,mids,0);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn bind_field_return_indices(self,fs:Seq<Function>,bytes:Seq<u8>,whole:Seq<RowPoint>,t:u64)
+        requires vm_prefix(fs,bytes,whole), self.writes.ordinary_parse_slice(fs,whole,t),
+            self.recovered_parse_cost(fs,whole),
+            RowTrace::field_return_code(fs,self.writes.points[0].active.id),
+            self.writes.parse_write_inside(fs,0,self.writes.ready.len() as int,
+                self.writes.points[0].callers.len()),
+        ensures forall |i:int| 0 <= i < self.scan.visits.len() ==>
+            (#[trigger] self.recovered_parse_calls(whole)[i]).1 == self.scan.visits[i].store,
+    {
+        reveal(RenderParse::recovered_parse_cost);
+        assert forall |i:int| 0 <= i < self.scan.visits.len() implies
+            (#[trigger] self.recovered_parse_calls(whole)[i]).1 == self.scan.visits[i].store by {
+            self.bind_field_return_index(fs,bytes,whole,t,i);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn bind_field_return_index(self,fs:Seq<Function>,bytes:Seq<u8>,whole:Seq<RowPoint>,t:u64,i:int)
+        requires vm_prefix(fs,bytes,whole), self.writes.ordinary_parse_slice(fs,whole,t),
+            self.recovered_parse_visit(fs,whole,i), 0 <= i < self.scan.visits.len(),
+            RowTrace::field_return_code(fs,self.writes.points[0].active.id),
+            self.writes.parse_write_inside(fs,0,self.writes.ready.len() as int,
+                self.writes.points[0].callers.len()),
+        ensures self.recovered_parse_calls(whole)[i].1 == self.scan.visits[i].store,
+    {
+        reveal(RenderParse::recovered_parse_visit);
+        let w = self.writes;
+        let v = self.scan.visits[i];
+        let end = self.recovered_parse_calls(whole)[i].1;
+        assert(field_return_anchor(w,v,end));
+        let first = 120+end;
+        let store = 120+v.store;
+        assert(whole[first] == w.points[end] && whole[store] == w.points[v.store]);
+        assert forall |j:int| first <= j <= store implies
+            whole[first].callers.len() <= (#[trigger] whole[j]).callers.len() by {
+            if j < store { assert(w.points[j-120] == whole[j]); }
+        }
+        RowTrace::field_return_no_repeat(fs,bytes,whole,first,store);
     }
 
     #[verifier::spinoff_prover]
@@ -45551,6 +45683,17 @@ impl RenderRuntime {
     }
 }
 
+spec fn field_return_anchor(w:RowTrace, v:ParseLine, end:int) -> bool {
+    let a = w.points[end];
+    let z = w.points[v.store];
+    &&& 0 <= end <= v.store < w.points.len()
+    &&& a.active.id == w.points[0].active.id && z.active.id == a.active.id
+    &&& a.callers == w.points[0].callers && z.callers == a.callers
+    &&& a.active.vm.frame.pc == 26 && z.active.vm.frame.pc == 26
+    &&& a.active.slots.len() == 8 && z.active.slots.len() == 8
+    &&& a.active.slots[4].value == z.active.slots[4].value
+}
+
 impl RowTrace {
     // An inner return can have the very same value and price as an
     // outer return. Search the caller depths, not the dispatched opcodes.
@@ -45717,6 +45860,272 @@ impl RowTrace {
         assert(e.callers.len() == f.callers.len()+1);
         assert(ext_equal(f.active.vm.stack,a.active.vm.stack.drop_last()
             + seq![a.active.slots[0],a.active.slots[3],a.active.vm.stack.last(),arg(1)]));
+    }
+
+    // Project only the parser instructions needed to distinguish visits to
+    // PC26. The full decoded-code contract already comes from check_parser.
+    pub closed spec fn field_return_code(fs:Seq<Function>,parse:usize) -> bool {
+        let c = fs[parse as int].code@;
+        &&& parse < fs.len() && fs[parse as int].slots == 8 && c.len() == 52
+        &&& c[4].kind == Kind::Loop && c[9].kind is Call && c[10].kind == Kind::If(13)
+        &&& c[11].kind == Kind::Break(43) && c[12].kind == Kind::End(None)
+        &&& counter(c,13,4,1)
+        &&& c[26].kind == Kind::Local(Local::Set(6)) && c[29].kind == Kind::If(38)
+        &&& c[37].kind == Kind::End(None) && c[42].kind == Kind::End(Some(4))
+        &&& c[45].kind is Call && c[46].kind == Kind::If(50)
+        &&& c[48].kind == Kind::Op(23) && c[49].kind == Kind::End(None)
+        &&& c[51].kind == Kind::Finish
+        &&& forall |pc:int| 4 <= pc < 52 && pc != 10 && pc != 11 && pc != 29
+            && pc != 42 && pc != 46 && pc != 51 ==> {
+            let kind = (#[trigger] c[pc]).kind;
+            &&& !matches!(kind,Kind::If(_) | Kind::Else(_) | Kind::Break(_)
+                | Kind::End(Some(_)) | Kind::Return | Kind::Finish)
+            &&& (kind == Kind::Local(Local::Set(4)) <==> pc == 16)
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    pub proof fn checked_field_return_code(fs:Seq<Function>, bytes:Seq<u8>, w:Parser)
+        requires row_code::parser_code(fs,bytes,w), field_sites(fs,w.parse,w.line,w.fields,w.row),
+        ensures Self::field_return_code(fs,w.parse),
+    {
+        reveal(RowTrace::field_return_code);
+        reveal(field_sites);
+        row_code::parser_facts(fs,bytes,w);
+        let c = fs[w.parse as int].code@;
+        assert(row_code::parse_head(c,bytes,w) && row_code::parse_line(c,bytes,w)
+            && row_code::parse_tail(c,bytes,w));
+        assert(c[47].kind is Text);
+        assert forall |pc:int| 4 <= pc < 52 && pc != 10 && pc != 11 && pc != 29
+            && pc != 42 && pc != 46 && pc != 51 implies {
+            let kind = (#[trigger] c[pc]).kind;
+            &&& !matches!(kind,Kind::If(_) | Kind::Else(_) | Kind::Break(_)
+                | Kind::End(Some(_)) | Kind::Return | Kind::Finish)
+            &&& (kind == Kind::Local(Local::Set(4)) <==> pc == 16)
+        } by {}
+    }
+
+    // Project a step at the owning frame, including the saved PC during
+    // a child. All moves other than the loop backedge either advance or
+    // take one of the checked forward arms.
+    #[verifier::spinoff_prover]
+    proof fn field_return_step(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,d:nat)
+        requires vm_prefix(fs,bytes,v), 0 <= i < v.len()-1,
+            d <= v[i].callers.len(), d <= v[i+1].callers.len(),
+            Self::field_return_code(fs,Self::field_return_owner(v,i,d).id),
+            4 <= Self::field_return_owner(v,i,d).vm.frame.pc < 52,
+            Self::field_return_owner(v,i,d).slots.len() == 8,
+            v[i].callers.len() > d ==> Self::field_return_owner(v,i,d).kind(fs) is Call,
+        ensures ({
+            let a = v[i];
+            let b = v[i+1];
+            let p = Self::field_return_owner(v,i,d);
+            let q = Self::field_return_owner(v,i+1,d);
+            let x = p.vm.frame.pc;
+            let y = q.vm.frame.pc;
+            &&& q.id == p.id && q.slots.len() == 8 && 4 <= y < 52
+            &&& b.callers.len() > d ==> q.kind(fs) is Call
+            &&& y == x || y == x+1 || (x == 10 && y == 13)
+                || (x == 11 && y == 43) || (x == 29 && y == 38)
+                || (x == 42 && y == 4) || (x == 46 && y == 50)
+            &&& x == 26 ==> y == 27
+            &&& x == 11 ==> y == 43
+            &&& (x != 16 || y != 17) ==> q.slots[4] == p.slots[4]
+            &&& x == 16 && y == 17 ==> {
+                &&& a.callers.len() == d && b.callers.len() == d
+                &&& q.slots[4] == p.vm.stack.last()
+            }
+        }),
+    {
+        reveal(RowTrace::field_return_code);
+        let a = v[i];
+        let b = v[i+1];
+        let p = Self::field_return_owner(v,i,d);
+        let q = Self::field_return_owner(v,i+1,d);
+        let c = fs[p.id as int].code@;
+        let pc = p.vm.frame.pc;
+        assert(c[pc as int] == fs[p.id as int].code@[pc as int]);
+        assert(c[pc as int].kind == p.kind(fs));
+        Self::launch_vm_step(fs,bytes,v,i);
+        vm_project(fs,bytes,v,(i+1) as nat);
+        let r = vm_trace(fs,v,(i+1) as nat);
+        assert(r.from_entry(fs,bytes));
+        assert(r.edge(fs,bytes,i));
+        assert(r.points[i as int] == a && r.points[i+1] == b);
+        assert(r.ready[i] == a.dispatch_input(fs,b));
+        if a.call(fs,b) {
+            assert(q == p);
+        } else if a.resume(fs,b) {
+            if b.callers.len() == d {
+                assert(a.callers.len() == d+1);
+                assert(a.callers.last() == p && p.kind(fs) is Call);
+                assert(q.vm.frame.pc == pc+1);
+            } else { assert(q == p); }
+        } else {
+            let ready = a.dispatch_input(fs,b);
+            assert(a.moved(fs,bytes,b,ready));
+            if a.callers.len() == d {
+                let k = a.active.kind(fs);
+                assert(crate::procedure::committed::<()>(fs,PRIMITIVES@,p.id as int,p.vm,ready,q.vm));
+                assert(step_result::<()>(fs,p.id as int,ready,q.vm,Ok(ReplayProgress::Moved)));
+                if k is Local {
+                    a.launch_vm_data(fs,bytes,b);
+                    if pc == 16 { assert(k == Kind::Local(Local::Set(4))); }
+                }
+                assert(!matches!(k,Kind::Return | Kind::Finish));
+            } else { assert(q == p); }
+        }
+    }
+
+    spec fn field_return_counter(a:RowFrame) -> bool {
+        let pc = a.vm.frame.pc;
+        let stack = a.vm.stack;
+        let line = a.slots[4].value;
+        &&& pc == 14 ==> stack.len() > 0 && stack.last().value == line
+        &&& pc == 15 ==> stack.len() >= 2
+            && stack[stack.len()-2].value == line && stack.last().value == 1
+        &&& pc == 16 ==> stack.len() > 0
+            && crate::audit_rules::word_result(0,line,1,stack.last().value)
+    }
+
+    // Ghost count of actual counter writes. One write costs at least one
+    // tick, so the count cannot span a complete u64 cycle.
+    #[verifier::spinoff_prover]
+    proof fn field_return_count(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        start:int,end:int,d:nat) -> (count:int)
+        requires vm_prefix(fs,bytes,v), 0 <= start <= end < v.len(),
+            forall |j:int| start <= j <= end ==> d <= (#[trigger] v[j]).callers.len(),
+            v[start].callers.len() == d, v[start].active.slots.len() == 8,
+            v[start].active.vm.frame.pc == 26,
+            Self::field_return_code(fs,v[start].active.id),
+        ensures ({
+            let owner = Self::field_return_owner(v,end,d);
+            let pc = owner.vm.frame.pc;
+            &&& owner.id == v[start].active.id && owner.slots.len() == 8
+            &&& 4 <= pc < 52 && pc != 12
+            &&& v[end].callers.len() > d ==> owner.kind(fs) is Call
+            &&& Self::field_return_counter(owner)
+            &&& 0 <= count && count+v[end].active.vm.fuel <= v[start].active.vm.fuel
+            &&& owner.slots[4].value == (v[start].active.slots[4].value+count) % 0x10000000000000000int
+            &&& end > start && count == 0 ==> pc <= 16 || pc > 26
+        }),
+        decreases end-start,
+    {
+        use vstd::arithmetic::div_mod::{lemma_add_mod_noop_right,lemma_small_mod};
+        reveal(RowTrace::field_return_code);
+        let first = v[start].active.slots[4].value as int;
+        if end == start {
+            lemma_small_mod(first as nat,0x10000000000000000nat);
+            return 0;
+        }
+        let i = end-1;
+        let n = Self::field_return_count(fs,bytes,v,start,i,d);
+        let p = Self::field_return_owner(v,i,d);
+        let q = Self::field_return_owner(v,end,d);
+        Self::field_return_step(fs,bytes,v,i,d);
+        let pc = p.vm.frame.pc;
+        let next = q.vm.frame.pc;
+        Self::field_return_counter_step(fs,bytes,v,i,d);
+        if pc == 16 && next == 17 {
+            assert(q.slots[4] == p.vm.stack.last());
+            assert(crate::audit_rules::word_result(0,p.slots[4].value,1,q.slots[4].value));
+            lemma_add_mod_noop_right(1,first+n,0x10000000000000000int);
+            return n+1;
+        }
+        n
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn field_return_no_repeat(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        first:int,store:int)
+        requires vm_prefix(fs,bytes,v), 0 <= first <= store < v.len(),
+            forall |j:int| first <= j <= store ==> v[first].callers.len() <= (#[trigger] v[j]).callers.len(),
+            v[first].callers == v[store].callers,
+            v[first].active.vm.frame.pc == 26 && v[store].active.vm.frame.pc == 26,
+            v[first].active.slots.len() == 8 && v[store].active.slots.len() == 8,
+            v[first].active.slots[4].value == v[store].active.slots[4].value,
+            Self::field_return_code(fs,v[first].active.id),
+        ensures first == store,
+    {
+        use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse;
+        if first < store {
+            let n = Self::field_return_count(fs,bytes,v,first,store,v[first].callers.len());
+            let value = v[first].active.slots[4].value as int;
+            let m = 0x10000000000000000int;
+            assert(0 < n < m);
+            if value+n < m {
+                lemma_fundamental_div_mod_converse(value+n,m,0,value+n);
+            } else {
+                lemma_fundamental_div_mod_converse(value+n,m,1,value+n-m);
+            }
+            assert(false);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn field_return_counter_step(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,d:nat)
+        requires vm_prefix(fs,bytes,v), 0 <= i < v.len()-1,
+            d <= v[i].callers.len(), d <= v[i+1].callers.len(),
+            Self::field_return_code(fs,Self::field_return_owner(v,i,d).id),
+            4 <= Self::field_return_owner(v,i,d).vm.frame.pc < 52,
+            Self::field_return_owner(v,i,d).slots.len() == 8,
+            v[i].callers.len() > d ==> Self::field_return_owner(v,i,d).kind(fs) is Call,
+            Self::field_return_owner(v,i,d).vm.frame.pc != 12,
+            Self::field_return_counter(Self::field_return_owner(v,i,d)),
+        ensures ({
+            let a = v[i];
+            let b = v[i+1];
+            let p = Self::field_return_owner(v,i,d);
+            let q = Self::field_return_owner(v,i+1,d);
+            &&& Self::field_return_counter(q)
+            &&& b.active.vm.fuel <= a.active.vm.fuel
+            &&& p.vm.frame.pc == 16 && q.vm.frame.pc == 17 ==> b.active.vm.fuel+1 == a.active.vm.fuel
+        }),
+    {
+        reveal(RowTrace::field_return_code);
+        let a = v[i];
+        let b = v[i+1];
+        let p = Self::field_return_owner(v,i,d);
+        let q = Self::field_return_owner(v,i+1,d);
+        let pc = p.vm.frame.pc;
+        let next = q.vm.frame.pc;
+        Self::field_return_step(fs,bytes,v,i,d);
+        vm_project(fs,bytes,v,i as nat);
+        vm_project(fs,bytes,v,(i+1) as nat);
+        assert(vm_spent(fs,v,(i+1) as nat) == vm_spent(fs,v,i as nat)+a.active.vm_ticks(fs));
+        if 13 <= pc <= 16 {
+            Self::launch_vm_step(fs,bytes,v,i);
+            assert(a.callers.len() == d);
+            assert(matches!(p.kind(fs),Kind::Local(_) | Kind::Op(0)));
+            a.launch_vm_data(fs,bytes,b);
+            let r = a.dispatch_input(fs,b);
+            assert(a.data_done(fs,bytes,b,r));
+            assert(r.stack == q.vm.stack && r.fuel == q.vm.fuel);
+            assert(p == a.active && q == b.active && b.callers.len() == d);
+            assert(q.slots[4] == p.slots[4] || pc == 16);
+            if pc == 13 {
+                assert(q.vm.stack == p.vm.stack.push(p.slots[4]));
+            } else if pc == 14 {
+                assert(q.vm.stack == p.vm.stack.push(arg(1)));
+                assert(q.vm.stack[q.vm.stack.len()-2] == p.vm.stack.last());
+            } else if pc == 16 {
+                assert(q.vm.fuel+1 == p.vm.fuel);
+            }
+            assert(next == pc+1);
+            if pc == 15 {
+                crate::audit_rules::numeric_row(0);
+                assert(q.vm.stack.len() == p.vm.stack.len()-1);
+                assert(crate::audit_rules::word_result(0,p.slots[4].value,1,q.vm.stack.last().value));
+            }
+        } else {
+            assert(next != 14 && next != 15 && next != 16);
+        }
+        assert(Self::field_return_counter(q));
+    }
+
+    spec fn field_return_owner(v:Seq<RowPoint>,i:int,d:nat) -> RowFrame {
+        let a = v[i];
+        if a.callers.len() == d { a.active } else { a.callers[d as int] }
     }
 
     #[verifier::spinoff_prover]
@@ -46037,7 +46446,7 @@ impl RowTrace {
             0 <= v.inc < v.inc+6 < self.points.len(),
             ({
                 let a = self.points[v.inc+4];
-                &&& a.active.id == self.points[0].active.id
+                &&& a.active.id == self.points[0].active.id && a.callers == self.points[0].callers
                 &&& self.points[v.inc+6].active.id == a.active.id
                 &&& a.active.slots.len() == 8 && a.active.slots[3].value == cursor
                 &&& a.heaps.len() > 0 && token_bytes(&a.heaps.last(),a.active.slots[0].value,source)
@@ -46064,6 +46473,7 @@ impl RowTrace {
             &&& self.points[end-1].callers == c.callers.push(c.active)
             &&& Self::ordinary_shallower(whole,121+f).index_of_first(true) == Some(end-f-1)
             &&& d.active.id == a.active.id && d.active.vm.frame.pc == 26
+            &&& field_return_anchor(self, v, end)
             &&& b.active.vm.stack.last().value == line_limit(source,cursor)
             &&& b.active.vm.fuel+line_progress::line_price(source,cursor) == a.active.vm.fuel
             &&& end == v.store ==> {
@@ -46098,6 +46508,10 @@ impl RowTrace {
         v.ret.resume_table(fs,parse,scan.line,scan.fields,row,frame,v.run,z.active.vm.stack.last().value,
             z.active.vm,z.active.slots,&h,source,frame[0],cursor);
         let entry = self.points[i+1];
+        let e = self.points[end];
+        assert(e.active.slots[4] == a.active.slots[4]);
+        assert(z.active.slots[4].value == frame[4]);
+        assert(field_return_anchor(self,v,end));
         let m = 121+i;
         assert(entry == whole[m] && self.points[mid-1] == whole[119+mid]);
         Self::ordinary_first_shallow(fs,bytes,whole,m);
