@@ -349,8 +349,8 @@ struct RunFieldSpan {
     from: usize,
     end: usize,
     after: usize,
-    output_from: usize,
-    output_end: usize,
+    output_from: nat,
+    output_end: nat,
 }
 
 spec fn run_field_written(body: Seq<u8>, out: Seq<u8>, at: RunFieldSpan, i: int) -> bool {
@@ -566,19 +566,30 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
             if i != next_rule {
                 return Err(invalid);
             }
-            let (model, replacement) = RUN_FIELDS[i];
-            let replacement = project_host_line(line, model.as_bytes(), replacement).ok_or(invalid)?;
+            let (model, expected_replacement) = RUN_FIELDS[i];
+            let model_bytes = model.as_bytes();
+            let replacement = project_host_line(line, model_bytes, expected_replacement).ok_or(invalid)?;
             append(&mut out, replacement.as_bytes());
             #[cfg(verus_keep_ghost)]
             proof! {
                 let span = RunFieldSpan {
                     from: cursor, end, after,
-                    output_from: previous.len() as usize, output_end: out@.len() as usize,
+                    output_from: previous.len(), output_end: out@.len(),
                 };
+                let input = body@.subrange(cursor as int, end as int);
+                assert(physical_line(body@, cursor as int, end as int, after as int));
+                assert(line@ == input && line@ == model_bytes@);
+                assert(model_bytes@ == RUN_FIELDS@[i as int].0.spec_bytes());
+                assert(replacement == expected_replacement
+                    && replacement.spec_bytes() == RUN_FIELDS@[i as int].1.spec_bytes());
+                assert forall |j: int| 0 <= j < i implies
+                    !#[trigger] contains_run_field(input, j) by {
+                    assert(!contains_run_field(line@, j));
+                }
                 assert(out@.take(previous.len() as int) == previous);
+                assert(RUN_HEAD.spec_bytes().len() <= span.output_from <= span.output_end);
                 assert(out@.subrange(previous.len() as int, out@.len() as int)
                     == replacement.spec_bytes());
-                assert(line@ == body@.subrange(cursor as int, end as int));
                 assert(run_field_written(body@, out@, span, i as int));
                 advance_run_fields(body@, previous, out@, spans, cursor as int, after as int, Some(span));
                 spans = spans.push(span);
