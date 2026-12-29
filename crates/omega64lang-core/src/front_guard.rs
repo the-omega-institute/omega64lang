@@ -44831,8 +44831,25 @@ impl RowTrace {
         }),
     {
         reveal(RowTrace::ordinary_operations);
-        assert(v[i].vm_step(fs,bytes,v[i+1]));
         let seg = choose |seg:Seq<ReplaySegment>| #[trigger] Self::ordinary_edges(fs,bytes,v,seg);
+        Self::ordinary_operation_on(fs,bytes,v,seg,i);
+    }
+
+    // Keep the caller's segment pair when a certificate refers to a specific drive.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_operation_on(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        seg:Seq<ReplaySegment>,i:int)
+        requires vm_prefix(fs,bytes,v), Self::ordinary_edges(fs,bytes,v,seg), 0 <= i < v.len()-1,
+        ensures ({
+            let k = v[i].active.kind(fs);
+            let x = v[i].active.vm;
+            let y = v[i+1].active.vm;
+            &&& k == Kind::Op(27) ==> y.stack == x.stack.push(ReplayWord {value:0,origin:None})
+                && x.frame.base <= x.stack.len() && y.stack.len() <= 16384 && y.fuel+2 == x.fuel
+            &&& matches!(k,Kind::Op(0..=11)) ==> record_result(k,x,y,&seg[i],&seg[i+1])
+        }),
+    {
+        assert(v[i].vm_step(fs,bytes,v[i+1]));
         let p = v[i];
         let q = v[i+1];
         let k = p.active.kind(fs);
@@ -76342,6 +76359,78 @@ pub struct FieldGuard {
 }
 
 impl FieldGuard {
+    // The two Get instructions, equality event and branch are consecutive
+    // edges of one drive. Only the scanner's heap history is local.
+    #[verifier::spinoff_prover]
+    proof fn recover_outer(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+        i: int, last: int, start: RowPoint) -> (guard: FieldGuard)
+        requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+            0 <= i <= last < path.v.len(),
+            matches!(path.v[last].active.kind(fs), Kind::Return | Kind::Finish),
+            scan_steps(fs, start.active.id), start.active.vm.frame.pc == 3,
+            start.active.vm.frame.base == start.active.vm.stack.len(), start.active.slots.len() == 7,
+            start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
+            start.heaps.len() > 0 && path.v[i].heaps.len() > 0,
+            start.heaps.last() == path.v[i].heaps.last(),
+        ensures guard.steps(fs, start.active.id, start), ({
+            let v = path.v;
+            let taken = start.active.slots[1].value == start.active.slots[2].value;
+            let end = if taken { i+5 } else { i+4 };
+            &&& end <= last
+            &&& guard.limit == v[i+1].active.vm && guard.limit.frame.pc == 4
+            &&& guard.compare == v[i+2].active.vm && guard.compare.frame.pc == 5
+            &&& guard.test == v[i+3].active.vm && guard.test.frame.pc == 6
+            &&& guard.jump == if taken { Some(v[i+4].active.vm) } else { None }
+            &&& (taken ==> v[i+4].active.vm.frame.pc == 7)
+            &&& guard.next == (RowPoint { heaps: start.heaps, ..v[end] })
+            &&& v[end].heaps == v[i].heaps && guard.next.files == start.files
+            &&& guard.next.active.vm.frame.pc == if taken { 83usize } else { 9usize }
+            &&& guard.next.active.vm.fuel + 7 == start.active.vm.fuel
+            &&& guard.next.active.vm.stack == start.active.vm.stack
+            &&& guard.next.active.vm.frame.base == start.active.vm.frame.base
+            &&& guard.next.active.vm.frame.depth == start.active.vm.frame.depth
+            &&& guard.next.active.id == start.active.id && guard.next.active.slots == start.active.slots
+            &&& guard.next.callers == start.callers
+        }),
+    {
+        reveal(scan_steps);
+        let v = path.v;
+        let seg = path.seg;
+        let id = start.active.id;
+        RowTrace::parse_recover_line_local(fs, bytes, v, i, last);
+        assert(v[i+1].active.vm.frame.pc == 4);
+        RowTrace::parse_recover_line_local(fs, bytes, v, i+1, last);
+        assert(v[i+2].active.vm.frame.pc == 5);
+        let a = v[i+2];
+        let b = v[i+3];
+        assert(a.active.kind(fs) == Kind::Op(10) && i+2 < last);
+        RowTrace::launch_vm_step(fs, bytes, v, i+2);
+        RowTrace::ordinary_operation_on(fs, bytes, v, seg, i+2);
+        assert(record_result(Kind::Op(10), a.active.vm, b.active.vm, &seg[i+2], &seg[i+3]));
+        RowTrace::launch_vm_numeric(fs, bytes, a, b, 10);
+        assert(b.active.vm.frame.pc == 6);
+        RowTrace::parse_recover_line_control(fs, bytes, v, i+3, last);
+        assert(RowTrace::ordinary_operation(fs, bytes, b, v[i+4], seg[i+3], seg[i+4]));
+        assert(b.record_step(fs, bytes, v[i+4], &seg[i+3], &seg[i+4]));
+        b.record_move(fs, bytes, v[i+4], &seg[i+3], &seg[i+4]);
+        let taken = b.active.vm.stack.last().value != 0;
+        if taken {
+            assert(v[i+4].active.vm.frame.pc == 7);
+            RowTrace::parse_recover_line_control(fs, bytes, v, i+4, last);
+        }
+        let end = if taken { i+5 } else { i+4 };
+        let guard = FieldGuard {
+            limit: v[i+1].active.vm, compare: a.active.vm, test: b.active.vm,
+            jump: if taken { Some(v[i+4].active.vm) } else { None },
+            next: RowPoint { heaps: start.heaps, ..v[end] },
+        };
+        reveal(FieldGuard::steps);
+        assert(guard.steps(fs, id, start));
+        guard.advance(fs, id, start);
+        assert(taken == (start.active.slots[1].value == start.active.slots[2].value));
+        guard
+    }
+
     #[verifier::opaque]
     pub open spec fn steps(self, fs: Seq<Function>, id: usize, point: RowPoint) -> bool {
         let slots = point.active.slots;
@@ -76619,6 +76708,120 @@ impl FieldLead {
         assert(self.heads[i+1] == self.heads.last());
         assert(p+i == lf || !separator(s, p+i));
         assert(stop(s, p+i, lf, Scan::Blank) == p+i);
+    }
+}
+
+impl ParseLineCalls {
+    // The empty line reaches the load of the table without reading a byte.
+    // Bind the lead to the allocation and to the first return of this call.
+    #[verifier::spinoff_prover]
+    pub proof fn ordinary_walk_field_limit(self, fs: Seq<Function>, bytes: Seq<u8>,
+        path: DrivePath, line: usize, fields: usize, row: usize, end: int,
+        s: Seq<u8>, p: int) -> (lead: FieldLead)
+        requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+            self == ParseLineCalls::at(path.v, self.line),
+            self.actual(fs, path.v, line, fields, end),
+            field_sites(fs, path.v[self.line].active.id, line, fields, row),
+            ({
+                let caller = path.v[self.fields];
+                let slots = path.v[self.fields+1].active.slots;
+                &&& caller.heaps.len() > 0 && slots.len() == 7
+                &&& token_bytes(&caller.heaps.last(), slots[0].value, s)
+                &&& 0 <= p <= s.len() && line_limit(s, p) == p
+                &&& slots[1].value == p && slots[2].value == p && slots[3].value == 1
+            }),
+        ensures ({
+            let v = path.v;
+            let j = self.fields+1;
+            let k = self.fields_back;
+            let h = v[j].heaps.last();
+            let z = v[j+1].heaps.last();
+            let src = v[j].active.slots[0].value;
+            let t = v[j+1].active.vm.stack.last().value;
+            let a = RowPoint { heaps: seq![z], ..v[j+3] };
+            let b = RowPoint { heaps: seq![z], ..v[k-2] };
+            &&& self.field_entry(v).steps(fs, fields, &h, &z, t)
+            &&& t == h.words().len() && field_table(&z, src, t, s, p, content_limit(s, p), 0)
+            &&& a.active.vm.frame.pc == 3 && a.active.id == fields
+            &&& a.active.vm.stack == v[j].active.vm.stack
+            &&& a.active.vm.frame.depth == v[j].active.vm.frame.depth
+            &&& a.active.vm.frame.base == v[j].active.vm.frame.base
+            &&& crate::control::values(a.active.slots) == entry_locals(src, p, p, t)
+            &&& a.callers == v[j].callers && a.files == v[j].files
+            &&& a.active.vm.fuel + 4 == v[j].active.vm.fuel
+            &&& lead.steps(fs, fields, a) && lead.heads == seq![a, b]
+            &&& lead.visits.len() == 1 && lead.visits[0].read is None
+            &&& lead.visits[0].blank is None && lead.visits[0].skip is None
+            &&& field_walk(fs, fields, &z, s, crate::control::values(a.active.slots),
+                false, 1, crate::control::values(b.active.slots))
+            &&& k-2 == j+8 && b.active.vm.frame.pc == 83
+            &&& b.active.vm.frame.base == a.active.vm.frame.base
+            &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+            &&& b.active.slots == a.active.slots && b.active.vm.stack == a.active.vm.stack
+            &&& b.callers == a.callers && b.files == a.files && b.active.vm.fuel + 7 == a.active.vm.fuel
+            &&& v[k-1].active.vm.frame.pc == 84 && v[k-1].resume(fs, v[k])
+            &&& v[k].active.vm.frame.pc == 26 && v[k].callers == v[self.fields].callers
+            &&& v[k].files == v[self.fields].files
+            &&& v[k].heaps.last() == z && v[k].active.vm.stack.last().value == t
+            &&& v[k].active.vm.fuel + 9 + 7 == v[self.fields].active.vm.fuel
+        }),
+    {
+        let v = path.v;
+        let j = self.fields+1;
+        let k = self.fields_back;
+        let caller = v[self.fields];
+        let entered = v[j];
+        reveal(RowTrace::ordinary_operations);
+        assert(RowTrace::ordinary_prefix(fs, bytes, v));
+        field_progress::parse_calls(fs, v[self.line].active.id, line, fields, row);
+        reveal(scan_steps);
+        reveal(table_sites);
+        reveal(ParseLineCalls::at);
+        let back = RowTrace::ordinary_walk_call_return(fs, bytes, v, self.fields, k);
+        assert(back == k);
+        RowTrace::ordinary_walk_field_entry(fs, bytes, v, self, line, fields, row, end);
+        let h = entered.heaps.last();
+        let z = v[j+1].heaps.last();
+        let t = v[j+1].active.vm.stack.last().value;
+        let src = entered.active.slots[0].value;
+        self.field_entry(v).replay(fs, fields, &h, &z, t);
+        assert(z.words()[src as int] == h.words()[src as int]);
+        assert(token_bytes(&z, src, s));
+        extent(s, p, p, Scan::Content);
+        assert(content_limit(s, p) == p);
+        assert(field_table(&z, src, t, s, p, p, 0));
+        RowTrace::launch_vm_step(fs, bytes, v, self.fields);
+        RowTrace::launch_vm_step(fs, bytes, v, j);
+        RowTrace::parse_recover_line_local(fs, bytes, v, j+1, k-1);
+        RowTrace::parse_recover_line_control(fs, bytes, v, j+2, k-1);
+        assert(v[j+3].heaps == v[j+1].heaps);
+        assert(v[j+3].active == (RowFrame { vm: self.field_entry(v).first, ..self.field_entry(v).head }));
+        let a = RowPoint { heaps: seq![z], ..v[j+3] };
+        assert(crate::control::values(a.active.slots) =~= entry_locals(src, p, p, t));
+        assert(FieldLead::ready(a, fields, s, p, p));
+        let guard = FieldGuard::recover_outer(fs, bytes, path, j+3, k-1, a);
+        let b = guard.next;
+        let visit = FieldVisit { guard, read: None, blank: None, skip: None };
+        let lead = FieldLead { heads: seq![a, b], visits: seq![visit] };
+        reveal(FieldVisit::steps);
+        reveal(FieldLead::steps);
+        assert(visit.steps(fs, fields, a, b));
+        assert(lead.visit(fs, fields, 0));
+        assert(lead.steps(fs, fields, a));
+        lead.finish(fs, fields, a, s, p, p);
+        lead.project(fs, fields, a, s, p, p);
+        RowTrace::parse_recover_line_local(fs, bytes, v, j+8, k-1);
+        assert(v[j+9].active.vm.frame.pc == 84);
+        assert(v[j+9].active.kind(fs) == Kind::Finish);
+        assert(v[j+9].callers.len() == caller.callers.len()+1);
+        assert(j+9 == k-1);
+        RowTrace::launch_vm_step(fs, bytes, v, k-2);
+        RowTrace::launch_vm_step(fs, bytes, v, k-1);
+        assert(v[k-1].active.vm.stack == b.active.vm.stack.push(b.active.slots[4]));
+        assert(v[k].active.vm.stack == v[k-1].active.vm.stack);
+        assert(v[k].active.vm.fuel == v[k-1].active.vm.fuel);
+        assert(caller.active.vm.fuel == entered.active.vm.fuel + 4);
+        lead
     }
 }
 
