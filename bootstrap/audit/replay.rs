@@ -3100,6 +3100,72 @@ mod call_regressions {
         }
     }
 
+    fn assert_accumulation_returns_first(fs: &[Function], id: usize, a: u64, seed: u64, write: usize) {
+        let trial = front_id(fs, "fn clock_trials ");
+        let parent = ReplayFrame { pc: 146, ..ROOT_FRAME };
+        assert_eq!(fs[trial].code[parent.pc].kind, Kind::Call(id));
+        let prefix = [Word { value: 42, origin: Some((1, 7)) }];
+        let frame = ReplayFrame { pc: 0, depth: parent.depth + 1, base: prefix.len() };
+        let run = |fuel| {
+            let mut vm = traced_interpreter(fs, fuel);
+            let trace = vm.stats.selector.as_mut().unwrap();
+            trace.parent = id;
+            trace.cuts.extend([909, 933]);
+            let mut stack = prefix.to_vec();
+            stack.extend([seed, a, 5, 0].map(literal));
+            let result = vm.call(trial, id, parent, &mut stack, |reason| reason);
+            (vm, stack, result)
+        };
+
+        let (vm, _, result) = run(29240);
+        result.unwrap();
+        let steps = &vm.stats.selector.as_ref().unwrap().steps;
+        let (end, budget) = checked_selector_frame(fs, steps, 0, id, frame, fs[id].args).unwrap();
+        assert_eq!(end, steps.len());
+        let at_pc = |pc| steps.iter().position(|s| s.id == id && s.frame_start == 0 && s.frame.pc == pc)
+            .unwrap_or_else(|| panic!("{a}/5: clock_slots did not reach PC{pc}"));
+        let (gate, branch, accum, write) = (at_pc(909), at_pc(915), at_pc(933), at_pc(write));
+        assert!(gate < branch && branch < accum && accum < write && write < end - 1);
+        assert_eq!(steps[branch].after.unwrap().next, Some(933));
+        assert_eq!(steps[accum].ticks - steps[gate].ticks, 19);
+        for i in [gate, accum] {
+            assert_eq!(steps[i].cut.as_ref().unwrap().stack, prefix);
+        }
+        assert_eq!(steps[gate].cut.as_ref().unwrap().table.value & 20224, 20224);
+        assert!(steps[gate..end].iter().all(|s| s.frame.depth > frame.depth
+            || (s.frame.depth == frame.depth && s.id == id && s.frame_start == 0 && s.frame.base == frame.base)));
+        let ret = &steps[end - 1];
+        assert_eq!((ret.id, ret.frame.pc, fs[id].code[ret.frame.pc].kind), (id, 981, Kind::Return));
+        assert_eq!(ret.after.unwrap().next, None);
+
+        let want = (0..64).fold(seed, |mask, shift| mask | scalar_final(a >> shift, 5, true).1);
+        let (exact, stack, result) = run(budget);
+        result.unwrap();
+        assert_eq!((exact.stats.ticks, exact.fuel), (budget, 0));
+        assert_eq!(stack.len(), prefix.len() + 1);
+        assert_eq!(stack[..prefix.len()], prefix);
+        assert_eq!(stack[prefix.len()].value, want);
+
+        // Return and Finish are free. The short run must stop at the last
+        // charged instruction in the successful trace, before the return.
+        let last_paid = steps.iter().rposition(|s| s.after.unwrap().ticks > s.ticks).unwrap();
+        let paid = &steps[last_paid];
+        let (short, stack, result) = run(budget - 1);
+        let short_steps = &short.stats.selector.as_ref().unwrap().steps;
+        assert_eq!(short_steps.len(), last_paid + 1);
+        let stopped = &short_steps[last_paid];
+        assert_eq!((stopped.id, stopped.frame_start, stopped.frame, stopped.ticks),
+            (paid.id, paid.frame_start, paid.frame, paid.ticks));
+        assert!(stopped.after.is_none());
+        assert_eq!(result.unwrap_err(),
+            at_instruction(paid.id, fs[paid.id].code[paid.frame.pc].pos, "tick limit exceeded".into()));
+        assert_eq!((short.stats.ticks, short.fuel), (budget - 1, 0));
+        assert_eq!(stack, prefix);
+        println!("{a}/5: PC909 -> PC933, write PC{}, first return PC{}, mask {want:#06x}, \
+            {budget} ticks ({} from PC909), short at fn {} PC{}",
+            steps[write].frame.pc, ret.frame.pc, budget - steps[gate].ticks, paid.id, paid.frame.pc);
+    }
+
     #[test]
     fn accumulated_trials_and_tail_use_the_actual_remaining_prefix() {
         use omega64lang_core::{control::Local,front_guard::check_slots_ones};
@@ -3132,6 +3198,9 @@ mod call_regressions {
         for (pc,a,seed,want,bad) in [(969,8,0x6f00,0xef00,0x6f00),
             (970,24,0xcf00,0xff00,0xdf00),(977,u64::MAX-1,0xf700,0xf700,0xff00),
             (979,10,0x4f00,0x6f00,0x4f00)] {
+            if matches!(pc, 969 | 970) {
+                assert_accumulation_returns_first(&fs, id, a, seed, pc);
+            }
             assert_eq!(run(&fs,a,5,seed),want);
             let old=std::mem::replace(&mut fs[id].code[pc].kind,Kind::Local(Local::Push(0)));
             assert_eq!(run(&fs,a,5,seed),bad,"pc {pc}");
