@@ -14897,7 +14897,7 @@ impl RowPoint {
     }
 }
 
-spec fn string_local(fs: Seq<Function>, id: usize, a: RowPoint, b: RowPoint) -> bool {
+pub(crate) closed spec fn string_local(fs: Seq<Function>, id: usize, a: RowPoint, b: RowPoint) -> bool {
     &&& a.active.id == id && b.active.id == id && a.heaps == b.heaps && a.callers == b.callers
     &&& parse_local(fs,id,a.active.vm,b.active.vm,a.active.slots,b.active.slots)
 }
