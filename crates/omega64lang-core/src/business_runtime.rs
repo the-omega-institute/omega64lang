@@ -36,16 +36,16 @@ const RUN_REOPEN: [u8; 24] = *b"// Begin run constructor";
 pub const RUN_CONSTRUCTOR_HEAD: &str =
     "fn start_machine()->H{\nlet mut heap=Vec::new();\nheap.push(Vec::new());\nH{\n";
 pub const RUN_CONSTRUCTOR_TAIL: &str = "fault: 0,\n}\n}\n";
-const RUN_HEAD: &[u8] = b"}\nfn run(entry:fn(&mut H)){\nlet mut h=H{\n";
-const RUN_TAIL: &[u8] = b"};\nh.launch(entry);\n}\n";
-const INVALID_RUN_FIELDS: &str = "invalid runtime host call projection";
-const RUN_FIELDS: [(&[u8], &str); 6] = [
-    (b"stack: Vec::new(),", "stack: vec![],\n"),
-    (b"heap: heap,", "heap: vec![vec![]],\n"),
-    (b"bytes: [Vec::new(),Vec::new()],", "bytes: [vec![],vec![]],\n"),
-    (b"pending: Vec::new(),", "args: vec![],\ninput: String::new(),\npending: vec![],\n"),
-    (b"name: Vec::new(),", "name: String::new(),\nkeys: vec![],\n"),
-    (b"files: ReplayOutputs{rust:None,nodes:None},",
+const RUN_HEAD: &str = "}\nfn run(entry:fn(&mut H)){\nlet mut h=H{\n";
+const RUN_TAIL: &str = "};\nh.launch(entry);\n}\n";
+pub const INVALID_RUN_FIELDS: &str = "invalid runtime host call projection";
+const RUN_FIELDS: [(&str, &str); 6] = [
+    ("stack: Vec::new(),", "stack: vec![],\n"),
+    ("heap: heap,", "heap: vec![vec![]],\n"),
+    ("bytes: [Vec::new(),Vec::new()],", "bytes: [vec![],vec![]],\n"),
+    ("pending: Vec::new(),", "args: vec![],\ninput: String::new(),\npending: vec![],\n"),
+    ("name: Vec::new(),", "name: String::new(),\nkeys: vec![],\n"),
+    ("files: ReplayOutputs{rust:None,nodes:None},",
         "files: Default::default(),\ndest: Default::default(),\nstage: Default::default(),\nio: Ok(()),\n"),
 ];
 
@@ -342,7 +342,7 @@ fn line_bounds(source: &[u8], from: usize) -> (usize, usize) {
 verus! {
 
 spec fn contains_run_field(line: Seq<u8>, rule: int) -> bool {
-    exists |at: int| #[trigger] marker_at(line, RUN_FIELDS@[rule].0@, at, line.len() as int)
+    exists |at: int| #[trigger] marker_at(line, RUN_FIELDS@[rule].0.spec_bytes(), at, line.len() as int)
 }
 
 struct RunFieldSpan {
@@ -355,8 +355,8 @@ struct RunFieldSpan {
 
 spec fn run_field_written(body: Seq<u8>, out: Seq<u8>, at: RunFieldSpan, i: int) -> bool {
     &&& physical_line(body, at.from as int, at.end as int, at.after as int)
-    &&& RUN_HEAD@.len() <= at.output_from <= at.output_end <= out.len()
-    &&& body.subrange(at.from as int, at.end as int) == RUN_FIELDS@[i].0@
+    &&& RUN_HEAD.spec_bytes().len() <= at.output_from <= at.output_end <= out.len()
+    &&& body.subrange(at.from as int, at.end as int) == RUN_FIELDS@[i].0.spec_bytes()
     &&& forall |j: int| 0 <= j < i ==>
         !#[trigger] contains_run_field(body.subrange(at.from as int, at.end as int), j)
     &&& out.subrange(at.output_from as int, at.output_end as int) == RUN_FIELDS@[i].1.spec_bytes()
@@ -377,10 +377,10 @@ spec fn run_fields_written(
 }
 
 pub closed spec fn run_fields_projected(body: Seq<u8>, out: Seq<u8>) -> bool {
-    let end = out.len() - RUN_TAIL@.len();
-    &&& RUN_HEAD@.len() <= end
-    &&& out.take(RUN_HEAD@.len() as int) == RUN_HEAD@
-    &&& out.skip(end) == RUN_TAIL@
+    let end = out.len() - RUN_TAIL.spec_bytes().len();
+    &&& RUN_HEAD.spec_bytes().len() <= end
+    &&& out.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes()
+    &&& out.skip(end) == RUN_TAIL.spec_bytes()
     &&& exists |spans: Seq<RunFieldSpan>| spans.len() == RUN_FIELDS@.len()
         && #[trigger] run_fields_written(body, out.take(end), spans, body.len() as int)
 }
@@ -401,7 +401,7 @@ spec fn run_files_span(
     source: Seq<u8>, from: int, stop: int, out: Seq<u8>, at: RunFieldSpan,
 ) -> bool {
     &&& from <= from + at.from <= from + at.end <= stop
-    &&& source.subrange(from + at.from, from + at.end) == RUN_FIELDS@[5].0@
+    &&& source.subrange(from + at.from, from + at.end) == RUN_FIELDS@[5].0.spec_bytes()
     &&& out.subrange(at.output_from as int, at.output_end as int) == RUN_FIELDS@[5].1.spec_bytes()
 }
 
@@ -410,7 +410,7 @@ pub closed spec fn run_files_projected_from_source(
 ) -> bool {
     let stop = end - RUN_CONSTRUCTOR_TAIL.spec_bytes().len();
     let from = stop - body.len();
-    let projected = out.take(out.len() - RUN_TAIL@.len());
+    let projected = out.take(out.len() - RUN_TAIL.spec_bytes().len());
     &&& run_constructor_span_at(source, begin, end)
     &&& run_source_aligned(source, begin, end, body)
     &&& run_fields_projected(body, out)
@@ -430,7 +430,7 @@ proof fn bind_run_files_source(
 {
     let stop = end - RUN_CONSTRUCTOR_TAIL.spec_bytes().len();
     let from = stop - body.len();
-    let projected = out.take(out.len() - RUN_TAIL@.len());
+    let projected = out.take(out.len() - RUN_TAIL.spec_bytes().len());
     let spans = choose |spans: Seq<RunFieldSpan>| spans.len() == RUN_FIELDS@.len()
         && #[trigger] run_fields_written(body, projected, spans, body.len() as int);
     assert(spans.len() == 6);
@@ -505,7 +505,7 @@ fn run_field_index(line: &[u8]) -> Option<usize> {
         decreases RUN_FIELDS.len() - i,
     ))]
     while i < RUN_FIELDS.len() {
-        let model = RUN_FIELDS[i].0;
+        let model = RUN_FIELDS[i].0.as_bytes();
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5);
@@ -534,7 +534,7 @@ fn run_field_index(line: &[u8]) -> Option<usize> {
 pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
     let invalid = INVALID_RUN_FIELDS;
     let mut out = Vec::new();
-    append(&mut out, RUN_HEAD);
+    append(&mut out, RUN_HEAD.as_bytes());
     let mut cursor = 0;
     let mut next_rule = 0;
     #[cfg(verus_keep_ghost)]
@@ -542,8 +542,8 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             cursor <= body.len(), next_rule == spans.len(),
-            out@.take(RUN_HEAD@.len() as int) == RUN_HEAD@,
-            RUN_HEAD@.len() <= out.len(),
+            out@.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes(),
+            RUN_HEAD.spec_bytes().len() <= out.len(),
             run_fields_written(body@, out@, spans, cursor as int),
         decreases body.len() - cursor,
     ))]
@@ -557,7 +557,7 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
                 return Err(invalid);
             }
             let (model, replacement) = RUN_FIELDS[i];
-            let replacement = project_host_line(line, model, replacement).ok_or(invalid)?;
+            let replacement = project_host_line(line, model.as_bytes(), replacement).ok_or(invalid)?;
             append(&mut out, replacement.as_bytes());
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -584,7 +584,7 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
             }
         }
         #[cfg(verus_keep_ghost)]
-        proof! { assert(out@.take(RUN_HEAD@.len() as int) == previous.take(RUN_HEAD@.len() as int)); }
+        proof! { assert(out@.take(RUN_HEAD.spec_bytes().len() as int) == previous.take(RUN_HEAD.spec_bytes().len() as int)); }
         cursor = after;
     }
     if next_rule != RUN_FIELDS.len() {
@@ -592,12 +592,12 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
     #[cfg(verus_keep_ghost)]
     vstd::prelude::proof_decl! { let ghost body_out = out@; }
-    append(&mut out, RUN_TAIL);
+    append(&mut out, RUN_TAIL.as_bytes());
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(out@.take(body_out.len() as int) == body_out);
-        assert(out@.skip(body_out.len() as int) == RUN_TAIL@);
-        assert(out@.take(RUN_HEAD@.len() as int) == RUN_HEAD@);
+        assert(out@.skip(body_out.len() as int) == RUN_TAIL.spec_bytes());
+        assert(out@.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes());
         assert(exists |matches: Seq<RunFieldSpan>| matches.len() == RUN_FIELDS@.len()
             && #[trigger] run_fields_written(body@, body_out, matches, body@.len() as int)) by {
             assert(run_fields_written(body@, body_out, spans, body@.len() as int));
