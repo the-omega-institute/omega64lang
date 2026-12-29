@@ -52915,8 +52915,12 @@ pub open spec fn slots_three_sparse(p:u64) -> bool {
     p & p.wrapping_add(p & 0u64.wrapping_sub(p)) != 0
 }
 
+pub open spec fn slots_three_mask_residue(residue:u64) -> u64 {
+    (28478732096638464u64 >> (residue << 3)) & 65280u64
+}
+
 pub open spec fn slots_three_mask(p:u64) -> u64 {
-    (28478732096638464u64 >> (((p%6) as u64) << 3)) & 65280u64
+    slots_three_mask_residue(p%6)
 }
 
 pub proof fn slots_three_lookup(p:u64)
@@ -59420,16 +59424,51 @@ impl TrialDispatch {
     }
 }
 
-pub open spec fn slots_three_run(sel:u64,p:u64) -> u64 {
+pub open spec fn slots_three_run_residue(sel:u64,p:u64,residue:u64) -> u64 {
     let c = p & 0u64.wrapping_sub(p);
     let a = if p != 0 { sel | 17920u64 } else { sel };
     let b = if p != c { a | 16640u64 } else { a };
     if 1 < c {
-        if p%6 != 0 {
+        if residue != 0 {
             let d = b | 34304u64;
             if 2 < c { d | 11520u64 } else { d }
         } else { b | 3584u64 }
     } else { b }
+}
+
+pub open spec fn slots_three_run(sel:u64,p:u64) -> u64 {
+    slots_three_run_residue(sel,p,p%6)
+}
+
+// Isolate the small residue arithmetic from the full-width bit-vector
+// calculation. Neither solver query needs to bit-blast division of a word.
+#[verifier::spinoff_prover]
+proof fn slots_three_run_residue_step(sel:u64,p:u64,q:u64,r:u64,t:u64)
+    requires
+        p > 0, q == p >> 1, r < 6, t < 6,
+        p & 1 == 1 ==> r == 1 || r == 3,
+        p & 1 == 1 && p > 1 ==> q & 1 == 1,
+        q & 1 == t & 1,
+        q & 1 == 1 ==> t == 1 || t == 3,
+        q & 3 == 2 ==> t == 0 || t == 2,
+        q == 0 ==> t == 0,
+        q == 1 ==> t == 1,
+        r == (if 2*t+(p&1) >= 6 { 2*t+(p&1)-6 } else { 2*t+(p&1) }),
+    ensures
+        slots_three_run_residue(sel,p,r) == slots_three_run_residue(
+            sel | slots_three_mask_residue(r),q,t),
+{
+    assert(slots_three_run_residue(sel,p,r) == slots_three_run_residue(
+        sel | slots_three_mask_residue(r),q,t)) by (bit_vector)
+        requires p > 0, q == p >> 1, r < 6, t < 6,
+            p & 1 == 1 ==> r == 1 || r == 3,
+            p & 1 == 1 && p > 1 ==> q & 1 == 1,
+            q & 1 == t & 1,
+            q & 1 == 1 ==> t == 1 || t == 3,
+            q & 3 == 2 ==> t == 0 || t == 2,
+            q == 0 ==> t == 0,
+            q == 1 ==> t == 1,
+            r == (if 2*t+(p&1) >= 6 { 2*t+(p&1)-6 } else { 2*t+(p&1) });
 }
 
 // A positive odd run is 1 or 3 mod 6. Shifting it left once
@@ -59455,12 +59494,14 @@ pub proof fn slots_three_run_exact(sel:u64,p:u64)
     assert(p%6 == (2*(q%6)+p%2)%6);
     assert(p%2 == 1 ==> p%6 == 1 || p%6 == 3);
     assert(p%4 == 2 ==> p%6 == 0 || p%6 == 2);
-    assert(slots_three_run(sel,p) == slots_three_run(sel | slots_three_mask(p),q)) by (bit_vector)
-        requires p > 0, q == p >> 1, !slots_three_sparse(p),
-            p%2 == 1 ==> p%6 == 1 || p%6 == 3,
-            q%2 == 1 ==> q%6 == 1 || q%6 == 3,
-            q%4 == 2 ==> q%6 == 0 || q%6 == 2,
-            p%6 == (2*(q%6)+p%2)%6;
+    assert(p%2 == p & 1 && q%2 == q & 1 && q%4 == q & 3) by (bit_vector);
+    let t = q%6;
+    let r = p%6;
+    assert(t < 6 && r < 6);
+    assert(t%2 == q%2);
+    assert(t%2 == t & 1) by (bit_vector);
+    assert(r == (if 2*t+(p&1) >= 6 { 2*t+(p&1)-6 } else { 2*t+(p&1) }));
+    slots_three_run_residue_step(sel,p,q,r,t);
 }
 
 pub open spec fn run_middle_ticks(p:u64,c:u64) -> int {
