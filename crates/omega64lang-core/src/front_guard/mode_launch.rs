@@ -987,8 +987,20 @@ pub(super) proof fn mode_zero_parse_project_edge(fs: Seq<Function>, bytes: Seq<u
     (y, ys)
 }
 
-// The guard reads the source length but allocates no cells. Its turns
-// include the back edge at PC42 and, at EOF, the break at PC11.
+// The loop guard and the final rows test both read a length without
+// allocating cells. Keep the same projection available for either test.
+pub(super) open spec fn mode_zero_parse_prefix(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, path: DrivePath) -> bool {
+    let i = path.v.len()-1;
+    let a = w[i];
+    let h = &path.v.last().heaps.last();
+    &&& 121 <= path.v.len() && projected_launch(w, path.v, path.seg)
+    &&& vm_prefix(fs, bytes, path.v) && RowTrace::ordinary_edges(fs, bytes, path.v, path.seg)
+    &&& a.heap.kind() == 0 && a.heap.valid() && a.segment.shaped()
+    &&& h.valid() && h.words() == a.heap.words() && crate::mode_heap::covered(h, &a.heap)
+    &&& h.used() <= quota()
+}
+
 pub(super) open spec fn guard_turns(fs: Seq<Function>, bytes: Seq<u8>,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, first: int, n: nat) -> bool {
     forall |i: int| first <= i < first+n ==> {
@@ -1003,19 +1015,11 @@ pub(super) open spec fn guard_turns(fs: Seq<Function>, bytes: Seq<u8>,
 #[verifier::spinoff_prover]
 proof fn mode_zero_parse_project_guard(fs: Seq<Function>, bytes: Seq<u8>,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, n: nat) -> (out: DrivePath)
-    requires 121 <= path.v.len(), path.v.len()+n <= w.len(), path.v.len()-1+n <= o.len(),
-        projected_launch(w, path.v, path.seg), vm_prefix(fs, bytes, path.v),
-        RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
-        guard_turns(fs, bytes, w, o, path.v.len()-1, n), ({
-            let a = w[path.v.len()-1];
-            let h = &path.v.last().heaps.last();
-            &&& a.heap.kind() == 0 && a.heap.valid() && a.segment.shaped()
-            &&& h.valid() && h.words() == a.heap.words() && crate::mode_heap::covered(h, &a.heap)
-            &&& h.used() <= quota()
-        }),
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
+        path.v.len()+n <= w.len(), path.v.len()-1+n <= o.len(),
+        guard_turns(fs, bytes, w, o, path.v.len()-1, n),
     ensures out.follows(path), out.v.len() == path.v.len()+n,
-        projected_launch(w, out.v, out.seg), vm_prefix(fs, bytes, out.v),
-        RowTrace::ordinary_edges(fs, bytes, out.v, out.seg),
+        mode_zero_parse_prefix(fs, bytes, w, out),
         out.v.last().heaps.last().used() <= path.v.last().heaps.last().used(),
         n > 0 && path.v.last().active.kind(fs) == Kind::End(Some(4)) ==> ({
             let i = path.v.len()-1;
@@ -1033,6 +1037,7 @@ proof fn mode_zero_parse_project_guard(fs: Seq<Function>, bytes: Seq<u8>,
     assert(turned(fs, bytes, w, o, i) && o[i] == moved());
     let (v, seg) = mode_zero_parse_project_edge(fs, bytes, w, o, path.v, path.seg);
     let next = DrivePath { v, seg, ..path };
+    assert(mode_zero_parse_prefix(fs, bytes, w, next));
     assert(guard_turns(fs, bytes, w, o, i+1, (n-1) as nat));
     let out = mode_zero_parse_project_guard(fs, bytes, w, o, next, (n-1) as nat);
     assert(out.v.take(path.v.len() as int) =~= path.v);
@@ -1066,8 +1071,7 @@ pub(super) proof fn mode_zero_parse_zero_skip(fs: Seq<Function>, bytes: Seq<u8>,
     w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, scan: ParseLines,
     render: usize, parse: usize, row: usize, source: Seq<u8>, cut: ParseLineCalls, p: int)
     -> (out: (DrivePath, RowTrace, ParseLine))
-    requires projected_launch(w, path.v, path.seg), vm_prefix(fs, bytes, path.v),
-        RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
         RowTrace::ordinary_walk_entry(path.v, path.v.take(121), parse),
         scan.ordinary_parse_at(path.v.take(121)), scan.render_input(fs, render, parse, source),
         field_sites(fs, parse, scan.line, scan.fields, row),
@@ -1087,15 +1091,10 @@ pub(super) proof fn mode_zero_parse_zero_skip(fs: Seq<Function>, bytes: Seq<u8>,
             &&& token_bytes(&a.heaps.last(), l[0].value, source)
         }), ({
             let i = path.v.len()-1;
-            let a = w[i];
-            let h = &path.v.last().heaps.last();
             let n = if line_limit(source, p)+1 < source.len() { 12nat } else { 13nat };
             &&& path.v.last().active.id == parse && path.v.last().active.vm.frame.pc == 42
             &&& path.v.len()+n <= w.len() && i+n <= o.len()
             &&& guard_turns(fs, bytes, w, o, i, n)
-            &&& a.heap.kind() == 0 && a.heap.valid() && a.segment.shaped()
-            &&& h.valid() && h.words() == a.heap.words() && crate::mode_heap::covered(h, &a.heap)
-            &&& h.used() <= quota()
         }),
     ensures ({
         let (extended, trace, line) = out;
@@ -1106,8 +1105,7 @@ pub(super) proof fn mode_zero_parse_zero_skip(fs: Seq<Function>, bytes: Seq<u8>,
         let t = v[120].active.vm.stack.last().value;
         &&& v.take(path.v.len() as int) == path.v
         &&& extended.seg.take(path.seg.len() as int) == path.seg
-        &&& projected_launch(w, v, extended.seg) && vm_prefix(fs, bytes, v)
-        &&& RowTrace::ordinary_edges(fs, bytes, v, extended.seg)
+        &&& mode_zero_parse_prefix(fs, bytes, w, extended)
         &&& trace.ordinary_walk_ready(fs, bytes, v, t) && trace.parse_line_scan(fs, scan, line)
         &&& line.store == k-120 && line.advance == line.store+4
         &&& line.run.log.len() == 0 && line.run.stop == lf && parse_skips_line(source, p)
@@ -1121,6 +1119,9 @@ pub(super) proof fn mode_zero_parse_zero_skip(fs: Seq<Function>, bytes: Seq<u8>,
         &&& v.len() == k + (if more { 21int } else { 22int })
         &&& v.last().active.id == parse && v.last().callers == v[k].callers
         &&& v.last().active.vm.frame.pc == if more { 13usize } else { 43usize }
+        &&& v.last().active.vm.stack.len() == v.last().active.vm.frame.base
+        &&& v.last().active.slots.len() == 8 && v.last().active.slots[2].value == t
+        &&& 0 < t < v.last().heaps.last().words().len()
         &&& v.last().active.slots == v[k+9].active.slots && v.last().active.vm.stack == v[k+9].active.vm.stack
         &&& v.last().heaps.last() == v[k].heaps.last()
         &&& trace.ordinary_walk_guard_events(fs, line.advance+5)
@@ -1150,5 +1151,60 @@ pub(super) proof fn mode_zero_parse_zero_skip(fs: Seq<Function>, bytes: Seq<u8>,
     assert(end == trace.ready.len() && 120+end == v.len()-1);
     assert(v.last() == v[v.len()-1]);
     (extended, trace, line)
+}
+
+// Consume the PC43 prefix only through the branch on the rows table.
+// The following diagnostic or return belongs to the next operation.
+#[verifier::spinoff_prover]
+pub(super) proof fn mode_zero_parse_exit(fs: Seq<Function>, bytes: Seq<u8>,
+    w: Seq<ModeMachine>, o: Seq<ModeAnswer>, path: DrivePath, scan: ParseLines,
+    render: usize, parse: usize, row: usize, source: Seq<u8>) -> (out: (DrivePath, RowTrace))
+    requires mode_zero_parse_prefix(fs, bytes, w, path),
+        RowTrace::ordinary_walk_entry(path.v, path.v.take(121), parse),
+        scan.ordinary_parse_at(path.v.take(121)), scan.render_input(fs, render, parse, source),
+        field_sites(fs, parse, scan.line, scan.fields, row),
+        path.v.len()+8 <= w.len() && path.v.len()-1+8 <= o.len(),
+        guard_turns(fs, bytes, w, o, path.v.len()-1, 8), ({
+            let a = path.v.last();
+            let t = path.v[120].active.vm.stack.last().value;
+            &&& a.active.id == parse && a.active.vm.frame.pc == 43
+            &&& a.active.vm.stack.len() == a.active.vm.frame.base
+            &&& a.active.slots.len() == 8 && a.active.slots[2].value == t
+            &&& 0 < t < a.heaps.last().words().len()
+        }),
+    ensures ({
+        let (extended, trace) = out;
+        let a = path.v.last();
+        let b = extended.v.last();
+        let t = path.v[120].active.vm.stack.last().value;
+        let rows = a.heaps.last().words()[t as int]@;
+        &&& mode_zero_parse_prefix(fs, bytes, w, extended)
+        &&& extended.v.len() == path.v.len()+8
+        &&& extended.v.take(path.v.len() as int) == path.v
+        &&& extended.seg.take(path.seg.len() as int) == path.seg
+        &&& trace.ordinary_walk_ready(fs, bytes, extended.v, t) && trace.points.last() == b
+        &&& trace.column_add(fs, called_at(fs, parse, 9), trace.ready.len()-3)
+        &&& b.active.vm.frame.pc == if rows.len() == 0 { 47usize } else { 50usize }
+        &&& b.active.id == parse && b.callers == a.callers && b.active.slots == a.active.slots
+        &&& b.active.vm.stack == a.active.vm.stack && b.active.vm.frame.base == a.active.vm.frame.base
+        &&& b.active.vm.frame.depth == a.active.vm.frame.depth
+        &&& b.heaps == a.heaps.push(a.heaps.last()) && b.heaps.last().words()[t as int]@ == rows
+    }),
+{
+    reveal(field_sites);
+    reveal(parse_loop_code);
+    reveal(RowTrace::ordinary_operations);
+    reveal(RowTrace::ordinary_walk_ready);
+    let extended = mode_zero_parse_project_guard(fs, bytes, w, o, path, 8);
+    let v = extended.v;
+    assert(v.take(121) =~= path.v.take(121));
+    let trace = RowTrace::ordinary_walk_project(fs, bytes, v.take(121), v,
+        scan, render, parse, row, source, (v.len()-121) as nat);
+    let t = v[120].active.vm.stack.last().value;
+    let j = path.v.len()-121;
+    assert(j+8 == trace.ready.len());
+    assert(trace.points[j] == path.v.last() && trace.points[j+8] == v.last());
+    trace.parse_line_exit(fs, bytes, t, j, called_at(fs, parse, 9));
+    (extended, trace)
 }
 }

@@ -32165,9 +32165,9 @@ impl RowTrace {
             &&& a.active.slots.len() == 8 && a.active.vm.stack.len() == a.active.vm.frame.base
             &&& a.heaps.len() > 0 && a.heaps.last().valid()
             &&& 0 < a.active.slots[2].value < a.heaps.last().words().len()
-            &&& blank_op(fs,neg,self.points[j+5].active.vm,self.points[j+6].active.vm)
+            &&& (self.column_add(fs,neg,j+5) || self.parse_line_numbers(fs))
         }),
-        ensures ({
+        ensures self.column_add(fs,neg,j+5), ({
             let a = self.points[j];
             let b = self.points[j+8];
             let h = a.heaps.last();
@@ -32192,6 +32192,11 @@ impl RowTrace {
         assert(call.heaps == a.heaps.push(h));
         assert(n == h.words()[a.active.slots[2].value as int].len());
         assert(call.active.vm.stack == s.push(arg(n as u64)));
+        // A recorded walk already supplies the Eq inside not. A projected
+        // walk selects that event from the actual call at PC45.
+        if !self.column_add(fs,neg,j+5) {
+            self.parse_line_neg(fs,bytes,t,j+2,neg);
+        }
         let e = self.points[j+3];
         assert(self.edge(fs,bytes,j+2));
         assert(call.call(fs,e) && e.active.id == neg);
@@ -32914,11 +32919,6 @@ impl RowTrace {
         if p == s.len() {
             assert(k == rows.len());
             self.parse_line_at(fs,bytes,t,s,start+12);
-            if !recorded {
-                self.ordinary(fs,bytes,t,start+12);
-                self.ordinary(fs,bytes,t,start+13);
-                self.parse_line_neg(fs,bytes,t,start+14,neg);
-            }
             self.parse_line_exit(fs,bytes,t,start+12,neg);
             assert(self.points.last() == self.points[start+20]);
             return;
@@ -46715,6 +46715,7 @@ impl RowTrace {
                 &&& skip.active.slots.len() == 8 && skip.active.slots[2].value == t
                 &&& skip.active.slots[5].value == lf && skip.active.slots[6] == z.active.vm.stack.last()
                 &&& skip.heaps == z.heaps.push(z.heaps.last()) && skip.heaps.last() == z.heaps.last()
+                &&& skip.heaps.last().valid() && 0 < t < skip.heaps.last().words().len()
                 &&& skip.heaps.last().words()[skip.active.slots[6].value as int]@.len() == 0
                 &&& end <= self.ready.len() ==> {
                     let head = path.v[120+next];
@@ -46725,9 +46726,12 @@ impl RowTrace {
                     &&& head.active.vm.frame.pc == 4 && head.active.slots[3].value == lf+1
                     &&& head.active.id == skip.active.id && head.callers == skip.callers
                     &&& head.heaps == skip.heaps && head.active.slots[2].value == t
+                    &&& head.active.slots.len() == 8
+                    &&& head.active.vm.stack.len() == head.active.vm.frame.base
                     &&& dst.active.vm.frame.pc == if more {13usize} else {43usize}
                     &&& dst.active.id == head.active.id && dst.callers == head.callers
                     &&& dst.active.slots == head.active.slots && dst.active.vm.stack == head.active.vm.stack
+                    &&& dst.active.vm.frame.base == head.active.vm.frame.base
                     &&& dst.heaps.last() == skip.heaps.last()
                 }
             }),
