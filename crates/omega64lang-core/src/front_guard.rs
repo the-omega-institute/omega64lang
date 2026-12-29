@@ -44481,6 +44481,34 @@ impl RenderLoop {
         }
     }
 
+    proof fn ordinary_frame_visits(fs:Seq<Function>,v:Seq<RowPoint>,line:usize,fields:usize,
+        walk:Seq<ParseLine>,rows:Seq<ParseVisits>)
+        ensures Self::ordinary_frames(fs,v,line,fields,walk,rows).0.visits == rows,
+    {
+        reveal(RenderLoop::ordinary_frames);
+        reveal(RenderParse::ordinary_make_parse);
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_table(source:Seq<u8>,cells:Seq<u64>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,v:Seq<RowPoint>,w:nat)
+        requires
+            120+w < v.len(),
+            w == RowTrace::ordinary_span(v,120,2),
+            v[120].active.vm.stack.len() > 0,
+            v[120+w as int].heaps.len() > 0,
+            0 < v[120].active.vm.stack.last().value < v[120+w as int].heaps.last().words().len(),
+            cells == v[120+w as int].heaps.last().words()[v[120].active.vm.stack.last().value as int]@,
+            crate::business_input::bound_rows(source,cells,nodes,obs,views),
+        ensures Self::ordinary_table(v) == cells,
+            crate::business_input::binding(source,cells),
+            crate::business_input::projection(source,cells) == (nodes,obs,views),
+    {
+        reveal(RenderLoop::ordinary_table);
+        crate::business_input::project_unique(source,cells,nodes,obs,views);
+    }
+
     /// The ordinary Rust writer pays the parse partition from its own
     /// trace, both before save and after its successful three-tick edge.
     pub open spec fn ordinary_save_debits(run:RenderParse,init:RenderRuntime,fs:Seq<Function>,
@@ -44503,6 +44531,69 @@ impl RenderLoop {
         }),
         ensures Self::ordinary_save_debits(run,init,fs,v,source,count),
     {}
+
+    // The writer entry has already been located. Keep the publish and
+    // receiver facts in a separate context from the parser and render walk.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_save_writer_result(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,
+        source:Seq<u8>,cells:Seq<u64>,runtime:Seq<u8>,
+        nodes:Seq<crate::business_graph::RawNode>,obs:Seq<crate::business_graph::Observation>,
+        views:Seq<Layout>,paid:int)
+        requires vm_prefix(fs,bytes,v), v[0].files.rust.is_none(),
+            crate::business_input::bound_rows(source,cells,nodes,obs,views), ({
+                let w = v[i];
+                let z = w.heaps.last();
+                let l = w.active.slots;
+                let rust = runtime + crate::business_render::statement_body(
+                    crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+                &&& 0 <= i && i+10 < v.len()
+                &&& w.active.vm.fuel+paid == v[0].active.vm.fuel
+                &&& publish_code(fs,w.active.id) && w.active.vm.frame.pc == 0
+                &&& w.active.vm.frame.base == 0 && w.active.vm.stack.len() == 0
+                &&& w.heaps.len() > 0 && z.valid() && l.len() == 4
+                &&& 0 < l[0].value < l[2].value < l[1].value < z.words().len()
+                &&& z.words()[l[0].value as int]@ == ascii_column(main_prefix())
+                &&& z.words()[l[1].value as int]@ == ascii_column(RUST_EXTENSION@)
+                &&& z.words()[l[2].value as int]@ == ascii_column(rust)
+            }),
+        ensures ({
+            let rust = runtime + crate::business_render::statement_body(
+                crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+            let j = i+10;
+            let a = v[j];
+            let s = a.active.vm.stack;
+            let h = a.heaps.last();
+            &&& 0 <= j < v.len()
+            &&& a.active.kind(fs) == Kind::Op(24) && a.active.vm.frame.pc == 10 && s.len() == 2
+            &&& h.words()[s[0].value as int]@ == ascii_column(crate::procedure::RUST_NAME@)
+            &&& h.words()[s[1].value as int]@ == ascii_column(rust)
+            &&& a.active.vm.fuel+paid+15 == v[0].active.vm.fuel
+            &&& Self::ordinary_program(source,rust,runtime,nodes,obs)
+            &&& matches!(v.last().active.kind(fs), Kind::Finish | Kind::Return) ==> {
+                let file = v.last().files.rust;
+                &&& file == Some(rust) && file_source(fs,v,j,false,file.unwrap())
+                &&& forall |k:int| 0 <= k <= j ==> (#[trigger] v[k].files.rust).is_none()
+                &&& forall |k:int,b:Seq<u8>| #[trigger] file_source(fs,v,k,false,b) ==> k == j && b == rust
+                &&& Self::ordinary_agreement(source,file.unwrap(),runtime,nodes,obs)
+            }
+            &&& j+1 < v.len() ==> {
+                &&& file_source(fs,v,j,false,rust)
+                &&& v[j+1].active.vm.frame.pc == 11 && v[j+1].active.vm.stack.len() == 0
+                &&& v[j+1].active.vm.fuel+paid+18 == v[0].active.vm.fuel
+                &&& v[j+1].files.nodes == a.files.nodes
+                &&& forall |k:int| j < k < v.len() ==> (#[trigger] v[k].files.rust) == Some(rust)
+            }
+        }),
+    {
+        let rust = runtime + crate::business_render::statement_body(
+            crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
+        RowTrace::ordinary_save_from_writer(fs,bytes,v,i,rust);
+        Self::ordinary_saved_program(source,cells,nodes,obs,views,runtime,rust);
+        if matches!(v.last().active.kind(fs), Kind::Finish | Kind::Return) {
+            Self::ordinary_returned_file(fs,bytes,v,i+10,rust);
+            Self::ordinary_agree(source,rust,runtime,nodes,obs);
+        }
+    }
 
     /// Follow the preloaded ordinary path to the save instruction. The
     /// VM prefix supplies both calls and the first rows allocation.
@@ -44606,22 +44697,15 @@ impl RenderLoop {
         crate::business_input::bound_lines(source,cells,nodes,obs,views);
         Self::ordinary_make_frames(fs,bytes,v,parse,render,row,source,cells,runtime,nodes.len(),line,fields,walk,rows);
         let (run,init) = Self::ordinary_frames(fs,v,line,fields,walk,rows);
-        assert(run.visits == rows) by { reveal(RenderLoop::ordinary_frames); reveal(RenderParse::ordinary_make_parse); }
+        Self::ordinary_frame_visits(fs,v,line,fields,walk,rows);
         Self::ordinary_save_to_writer(fs,bytes,main,names,ordered,render,machine,parse,parent,pc,row,
             source,cells,nodes,obs,views,runtime,run,init,v);
         run.bind_ordinary_parse_debits(fs,bytes,v,parse,row,render,source,cells,nodes,obs,views);
-        assert(Self::ordinary_table(v) == cells) by { reveal(RenderLoop::ordinary_table); }
-        crate::business_input::project_unique(source,cells,nodes,obs,views);
+        Self::ordinary_save_table(source,cells,nodes,obs,views,v,run.writes.ready.len());
         let i = Self::ordinary_start(run,init)+207*nodes.len()+28;
-        let rust = runtime + crate::business_render::statement_body(
-            crate::business_render::canonical_statements(nodes),crate::business_verdict::names());
-        RowTrace::ordinary_save_from_writer(fs,bytes,v,i,rust);
+        let paid = run.parse_cost()+346int*nodes.len()+init.machine_cost()+301;
+        Self::ordinary_save_writer_result(fs,bytes,v,i,source,cells,runtime,nodes,obs,views,paid);
         Self::ordinary_save_charge(run,init,fs,v,source,nodes.len());
-        Self::ordinary_saved_program(source,cells,nodes,obs,views,runtime,rust);
-        if matches!(v.last().active.kind(fs), Kind::Finish | Kind::Return) {
-            Self::ordinary_returned_file(fs,bytes,v,i+10,rust);
-            Self::ordinary_agree(source,rust,runtime,nodes,obs);
-        }
     }
 }
 
@@ -45029,7 +45113,7 @@ impl RowTrace {
 impl ParseLines {
     // Retain only positions in the same VM. The intermediate Get(0)
     // state, actual calls and frame boundaries follow from the code.
-    spec fn ordinary_parse_at(self,v:Seq<RowPoint>) -> bool {
+    pub closed spec fn ordinary_parse_at(self,v:Seq<RowPoint>) -> bool {
         &&& 120 < v.len() && self.request == v[115] && self.render == v[116]
         &&& self.caller == v[118] && self.entry == v[119]
     }
@@ -45059,6 +45143,43 @@ impl ParseLines {
         assert(string_local(fs,render,v[117],self.caller));
         assert(self.caller.active.kind(fs) == Kind::Call(parse));
         RowTrace::launch_vm_step(fs,bytes,v,118);
+    }
+}
+
+impl RenderParse {
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_entry(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        main:usize,names:usize,render:usize,parse:usize,parent:usize,pc:int,
+        line:usize,fields:usize,row:usize,source:Seq<u8>) -> (scan: ParseLines)
+        requires RowTrace::ordinary_prefix(fs,bytes,v), RowTrace::launch_vm_observed(main,v),
+            120 < v.len(), main_render_code(fs,bytes,main,names,render),
+            render_rows(fs,parse,render,parent,pc), field_sites(fs,parse,line,fields,row),
+            token_bytes(&v[0].heaps.last(),1,source),
+        ensures scan.ordinary_parse_at(v), scan.render_input(fs,render,parse,source),
+            RenderParse::ordinary_parse_result(v,parse),
+            v[119].heaps.last().added(&v[120].heaps.last(),seq![]),
+            scan.line == line && scan.fields == fields && scan.visits.len() == 0,
+    {
+        let scan = ParseLines { request: v[115], render: v[116], caller: v[118],
+            entry: v[119], line, fields, visits: seq![] };
+        RowTrace::launch_vm_steps(fs,bytes,main,names,render,v,scan);
+        let launch = RowTrace::launch_vm_main(fs,v);
+        let table = RowTrace::launch_vm_names(fs,v);
+        launch.main_ordinary_request(fs,bytes,main,names,render,table,scan);
+        scan.ordinary_parse_calls(fs,bytes,v,parse,render,parent,pc);
+        launch.main_ordinary_input(fs,bytes,main,names,render,table,scan,parse,parent,pc,source);
+        let a = v[119];
+        let b = v[120];
+        reveal(field_sites);
+        reveal(parse_loop_code);
+        assert(a.active.kind(fs) == Kind::Op(12));
+        RowTrace::launch_vm_step(fs,bytes,v,119);
+        a.launch_vm_data(fs,bytes,b);
+        let ready = a.dispatch_input(fs,b);
+        assert(a.moved(fs,bytes,b,ready));
+        a.allocate_word(fs,bytes,b,ready);
+        assert(b.active.vm.stack =~= seq![arg(b.active.vm.stack.last().value)]);
+        scan
     }
 }
 
@@ -78303,6 +78424,8 @@ mod leaf_clock_code;
 mod leaf_clock_100;
 #[cfg(verus_keep_ghost)]
 mod leaf_clock_100_code;
+#[cfg(verus_keep_ghost)]
+mod leaf_clock_hard;
 #[cfg(verus_keep_ghost)]
 mod leaf_clock_mixed;
 #[cfg(verus_keep_ghost)]
