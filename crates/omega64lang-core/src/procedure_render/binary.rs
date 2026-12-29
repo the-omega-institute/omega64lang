@@ -547,13 +547,41 @@ spec fn site(fs:Seq<Function>,bytes:Seq<u8>,files:Output,q:RowPoint,i:usize)->bo
            ==b"h.op("@+decimal(i as u64)+b");\n"@
 }
 
+// The indexed Rust interval belongs to the fetched instruction at the last
+// point of the ordinary prefix. Static emission does not witness execution.
+#[verifier::spinoff_prover]
+proof fn ordinary_parse_len_site(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    v: Seq<RowPoint>)
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        v.len() == 129, v[128].active.vm.frame.pc == 7,
+        v[128].active.kind(fs) == Kind::Op(13),
+        v[128].active.vm.frame.base + 1 <= v[128].active.vm.stack.len() <= 16384,
+    ensures site(fs, bytes, files, v[128], 13),
+{
+    crate::front_guard::vm_project(fs, bytes, v, 128);
+    render::stack_visible(fs, bytes, files, v, 128);
+    let a = v[128].active;
+    let id = a.id;
+    let code = fs[id as int].code@;
+    let p = choose |p: Positions| #[trigger] p.located(fs, bytes, id, files) && p.at[7].live;
+    assert(procedure::valid_function(fs, PRIMITIVES@, id as int));
+    render::flow::emitted(p, fs, bytes, files, id, 7);
+    assert(interval(p.at[7], code[7], bytes, true, p.at[8], files));
+    assert(render::statement::rust_line(code[7], bytes, true)
+        == b"h.op("@ + decimal(13u64) + b");\n"@);
+}
+
 // Project the original native Len completion at parse PC7 into its decoded
 // continuation. The physical stack cannot supply origins for the old words.
 #[verifier::spinoff_prover]
 proof fn ordinary_parse_len_edge(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
-    parse: usize, source: Seq<u8>, q: RowPoint, seg: ReplaySegment, before: &H, after: &H)
+    parse: usize, source: Seq<u8>, v: Seq<RowPoint>, q: RowPoint, seg: ReplaySegment,
+    before: &H, after: &H)
     -> (next: RowPoint)
-    requires q.active.id == parse, q.active.vm.frame.pc == 7, site(fs, bytes, files, q, 13),
+    requires render::indexed(fs, bytes, files), crate::front_guard::vm_prefix(fs, bytes, v),
+        v.len() == 129, q == v[128],
+        q.active.id == parse, q.active.vm.frame.pc == 7, q.active.kind(fs) == Kind::Op(13),
+        q.active.vm.frame.base + 1 <= q.active.vm.stack.len() <= 16384,
         8 < fs[parse as int].code@.len() <= usize::MAX,
         fs[parse as int].code@[8].kind == Kind::Op(11),
         seg.shaped(), before.ordinary_len_input(), before.ordinary_len_read(after),
@@ -564,6 +592,7 @@ proof fn ordinary_parse_len_edge(fs: Seq<Function>, bytes: Seq<u8>, files: Outpu
         values(q.active.vm.stack) == before.stack@,
         before.fuel == q.active.vm.fuel && before.files.view() == q.files,
     ensures q.vm_step(fs, bytes, next),
+        site(fs, bytes, files, q, 13),
         crate::front_guard::RowTrace::ordinary_operation(fs, bytes, q, next, seg, seg),
         next.active.id == q.active.id && next.active.slots == q.active.slots,
         next.active.vm.frame == (crate::control::ReplayFrame { pc: 8, ..q.active.vm.frame }),
@@ -574,6 +603,7 @@ proof fn ordinary_parse_len_edge(fs: Seq<Function>, bytes: Seq<u8>, files: Outpu
         values(next.active.vm.stack) == after.stack@ && next.files == after.files.view(),
         next.active.vm.fuel == after.fuel && next.active.vm.fuel + 3 == q.active.vm.fuel,
 {
+    ordinary_parse_len_site(fs, bytes, files, v);
     let a = q.active;
     let m = q.heaps.last();
     let n = a.vm.stack.len() - 1;
