@@ -596,6 +596,63 @@ proof fn local_fuel_projection_link(fs: Seq<Function>, bytes: Seq<u8>, path: Dri
     ensures local_fuel_refusal(fs,path,end,fault,p),
 {}
 
+spec fn raw_take_fuel(op: Operation) -> bool {
+    matches!(op, Operation::Raw((Err(DataFault::Take(Fault::Fuel)), _)))
+}
+
+spec fn raw_take_projection(p: HStateProjection) -> HStateProjection {
+    HStateProjection { fault: 1, fuel: 0, stack: p.stack.take(p.stack.len()-raw::popped(p.fuel)), ..p }
+}
+
+spec fn raw_take_refusal(fs: Seq<Function>, path: DrivePath, end: Stopped,
+    op: Operation, p: HStateProjection) -> bool {
+    let q = path.v.last();
+    let a = q.active.vm;
+    let k = q.active.kind(fs);
+    let next = raw_take_projection(p);
+    &&& matches!(k, Kind::Op(25 | 26)) && projection_linked(&p,q)
+    &&& op == Operation::Raw((Err(DataFault::Take(Fault::Fuel)),None))
+    &&& a.frame.base + 4 <= p.stack.len() && p.fuel < 5
+    &&& end.segment == path.seg.last() && end.heap == q.heaps.last()
+    &&& end.stack == a.stack.take(a.stack.len()-raw::popped(p.fuel))
+    &&& next.stack == values(end.stack) && next.fuel == end.fuel
+    &&& next.files == end.files && save::valid_files(end.files,next.budget)
+    &&& 3 + crate::front_guard::vm_spent(fs,path.v,(path.v.len()-1) as nat)
+        + (p.fuel - next.fuel) + next.fuel == path.budget
+}
+
+#[verifier::spinoff_prover]
+proof fn raw_take_projection_link(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    end: Stopped, id: usize, pos: usize, i: usize, op: Operation, before: &H, after: &H)
+    requires raw_take_fuel(op), path.failed(fs,bytes,end,DriveFault::Data(id,pos,op)),
+        path.v.len() > 0, i == 25 || i == 26, path.v.last().active.kind(fs) == Kind::Op(i),
+        procedure::valid_row(fs,PRIMITIVES@,path.v.last().active.id as int,
+            path.v.last().active.vm.frame.pc as int),
+        state_linked(before,path.v.last()), before.changed(after,i as u64),
+    ensures raw_take_refusal(fs,path,end,op,h_projection(before)),
+        h_projection(after) == raw_take_projection(h_projection(before)),
+{
+    let q = path.v.last();
+    let a = q.active.vm;
+    let k = Kind::Op(i);
+    let seg = path.seg.last();
+    h_projection_linked(before,q);
+    crate::audit_rules::raw_rows();
+    assert(a.frame.base+4 <= a.stack.len());
+    if let Operation::Raw(status) = op {
+        assert(procedure::raw_instruction(k,&seg,&end.segment,a.frame.base,
+            a.stack,end.stack,a.fuel,end.fuel,status));
+        if a.fuel >= 5 {
+            let r = choose |r| #[trigger] procedure::raw_completion(k,&seg,&end.segment,
+                a.stack,end.stack,a.fuel,end.fuel,r,status);
+            assert(false);
+        }
+        let n = a.stack.len()-raw::popped(before.fuel);
+        assert(end.stack == a.stack.take(n) && end.fuel == 0);
+        vstd::assert_seqs_equal!(values(end.stack), values(a.stack).take(n));
+    }
+}
+
 spec fn raw_output_fuel(op: Operation) -> bool {
     matches!(op, Operation::Raw((Err(DataFault::Output(Fault::Fuel)), _)))
 }
@@ -1459,6 +1516,10 @@ spec fn refused_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Drive
             }
         } else if i == 25 || i == 26 {
             &&& raw::refused(fs,bytes,files,path,end,id,pos,op,i,before,h)
+            &&& raw_take_fuel(op) ==> {
+                &&& raw_take_refusal(fs,path,end,op,h_projection(before))
+                &&& h_projection(h) == raw_take_projection(h_projection(before))
+            }
             &&& raw::seal(op) ==>
                 raw_seal_refusal(fs,path,end,op,h_projection(before),h_projection(h))
             &&& raw_output_fuel(op) ==> {
@@ -1542,6 +1603,14 @@ fn stop(fs:&[Function],bytes:&[u8],initial:H,c:cursor::Cursor,Ghost(files):Ghost
                     assert(machine.fault == 5);
                     assert(before.stored(&machine));
                     save_nonbyte_projection_link(fs@,bytes@,path,end,row.id,pos,op,&before,&machine);
+                }
+                if (i == 25 || i == 26) && raw_take_fuel(op) {
+                    raw_take_projection_link(fs@,bytes@,path,end,row.id,pos,i,op,&before,&machine);
+                    let p = h_projection(&before);
+                    assert(h_projection(&machine) == (HStateProjection {
+                        fault: 1, fuel: 0,
+                        stack: p.stack.take(p.stack.len()-raw::popped(p.fuel)), ..p
+                    }));
                 }
                 if (i == 25 || i == 26) && raw_output_fuel(op) {
                     h_projection_linked(&before,q);
@@ -1653,6 +1722,20 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
         &&& machine.files.view()==end.files.view()
         &&& machine.budget+save::size_of_msg(end.files.view().rust)
             +save::size_of_msg(end.files.view().nodes)<=50331648
+        &&& if let (Kind::Op(25 | 26), DriveFault::Data(_,_,op)) =
+            (path.v.last().active.kind(fs@),fault) {
+            raw_take_fuel(op) ==> {
+                let a = path.v.last().active.vm;
+                &&& before_fault == Some(a.fuel) && a.fuel < 5
+                &&& op == Operation::Raw((Err(DataFault::Take(Fault::Fuel)),None))
+                &&& end.segment == path.seg.last()
+                &&& machine.fault == 1 && machine.fuel == 0
+                &&& same(&machine,&end.heap,end.stack@,end.fuel)
+                &&& save::valid_files(end.files.view(),machine.budget)
+                &&& 3 + crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)
+                    + (a.fuel - machine.fuel) + machine.fuel == path.budget
+            }
+        } else { true }
         &&& match fault {
             DriveFault::Finish(f)=>render::root_outcome(fs@,bytes@,files,path,end,Err(f))
                 && matched(&machine,&end.heap) && machine.fuel==end.fuel
@@ -1693,7 +1776,18 @@ fn from_drive(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,
         let ghost f=match fault {DriveFault::Finish(f)=>f,_=>FinishFault::Stack};
         at_return(fs,bytes,machine,Ghost(files),Ghost(path),Ghost(end),Ghost(f))
     } else {
-        stop(fs,bytes,machine,c,Ghost(files),Ghost(path),Ghost(stopped(end)),Ghost(fault))
+        let h = stop(fs,bytes,machine,c,Ghost(files),Ghost(path),Ghost(stopped(end)),Ghost(fault));
+        proof {
+            if let (Kind::Op(25 | 26), DriveFault::Data(_,_,op)) = (q.active.kind(fs@),fault) {
+                if raw_take_fuel(op) {
+                    let p = h_projection(&states.last());
+                    assert(refused_at(fs@,bytes@,files,path,stopped(end),fault,&states.last(),&h));
+                    assert(raw_take_refusal(fs@,path,stopped(end),op,p));
+                    assert(h_projection(&h) == raw_take_projection(p));
+                }
+            }
+        }
+        h
     }
 }
 }
@@ -1900,7 +1994,8 @@ pub(super) fn attempt(h:&mut H,i:usize,Ghost(fs):Ghost<Seq<Function>>,Ghost(byte
         final(h).fuel<=end.fuel<=final(h).fuel+1,
         i == 24 && save::nonbyte(op) ==>
             old(h).stored(final(h)) && final(h).fault == 5,
-        (i == 25 || i == 26) && raw::seal(op) ==> old(h).changed(final(h),i as u64),
+        (i == 25 || i == 26) && (raw::seal(op) || raw_take_fuel(op)) ==>
+            old(h).changed(final(h),i as u64),
         (i == 25 || i == 26) && raw_output_fuel(op) ==>
             h_projection(final(h)) == raw_output_projection(h_projection(old(h))),
         render::paid_suffix(path.v.last().active.vm,end,true,render::output_charged(op)),
