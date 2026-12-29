@@ -365,12 +365,12 @@ const STATE: &str = concat!(
     "dest:std::path::PathBuf,\nstage:std::path::PathBuf,\nio:std::io::Result<()>,\n}\n",
 );
 
-// verus-boundary f15ff4a40ec632f0f5d1669afba6e2c6d61a322b5d7e4d0e774f721755d79cd7 将空机器构造和宿主初始值转换为入口包装，核对一次启动调用。
+// verus-boundary dfb932ab465617ec3607aaeaa2cf9bd183d8bbf726e559bf19e31d0be3d870c9 选取构造器源码范围后，将空机器构造和宿主初始值转换为入口包装，核对一次启动调用。
 fn project_run(src: &str) -> Result<String, String> {
     let invalid = "invalid run constructor";
-    let (_, rest) = src.split_once("\n// Begin run constructor\n").ok_or(invalid)?;
-    let (model, tail) = rest.split_once("// End run constructor\n").ok_or(invalid)?;
-    if tail.contains("// Begin run constructor") { return Err(invalid.into()); }
+    let (begin, end) = omega64lang_core::business_runtime::run_constructor_span(src.as_bytes())
+        .ok_or(invalid)?;
+    let model = src.get(begin..end).ok_or(invalid)?;
     let body = project_methods(model, &[], (1, 0, 0), &[])?;
     let body = body.strip_prefix(concat!(
         "fn start_machine()->H{\nlet mut heap=Vec::new();\nheap.push(Vec::new());\nH{\n"

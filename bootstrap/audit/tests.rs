@@ -2918,3 +2918,42 @@ fn source_binding_checks_run_against_canonical_constructor() {
     assert_eq!(error, format!("program.rs H::run: line {line}, byte {first}: expected 0x30, got 0x31"));
     println!("{error}");
 }
+
+#[test]
+fn run_constructor_preserves_marker_order_and_line_endings() {
+    let source = include_str!("../../crates/omega64lang-core/src/procedure_render/binary.rs");
+    let begin = "\n// Begin run constructor\n";
+    let end = "// End run constructor\n";
+    let (_, rest) = source.split_once(begin).unwrap();
+    let (model, _) = rest.split_once(end).unwrap();
+    let canonical = format!("{begin}{model}{end}");
+    let expected = super::project_run(&canonical).unwrap();
+
+    for accepted in [
+        format!("{end}{canonical}{end}"),
+        format!("{begin}{}{end}", model.replace('\n', "\r\n")),
+    ] {
+        assert_eq!(super::project_run(&accepted).unwrap(), expected);
+    }
+
+    for rejected in [
+        canonical[1..].to_owned(),
+        format!("{begin}{model}"),
+        format!("{canonical}tail // Begin run constructor"),
+        format!("{}{model}{end}", begin.replace('\n', "\r\n")),
+        format!("{begin}{model}{}", end.replace('\n', "\r\n")),
+    ] {
+        assert_eq!(super::project_run(&rejected).unwrap_err(), "invalid run constructor");
+    }
+
+    let first_end = format!("{begin}malformed\n{end}{model}{end}");
+    assert_eq!(super::project_run(&first_end).unwrap_err(), "invalid runtime proof projection");
+
+    let wrong_shell = canonical.replace("heap.push(Vec::new());", "heap.push(Vec::with_capacity(1));");
+    assert_eq!(super::project_run(&wrong_shell).unwrap_err(), "invalid run constructor");
+    let wrong_order = canonical.replace(
+        "stack: Vec::new(),\nheap: heap,",
+        "heap: heap,\nstack: Vec::new(),",
+    );
+    assert_eq!(super::project_run(&wrong_order).unwrap_err(), "invalid runtime host call projection");
+}
