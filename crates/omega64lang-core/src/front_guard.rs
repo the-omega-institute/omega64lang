@@ -76721,7 +76721,7 @@ impl FieldGuard {
         i: int, last: int, start: RowPoint) -> (guard: FieldGuard)
         requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
             0 <= i <= last < path.v.len(),
-            matches!(path.v[last].active.kind(fs), Kind::Return | Kind::Finish),
+            matches!(path.v.index(last).active.kind(fs), Kind::Return | Kind::Finish),
             scan_steps(fs, start.active.id), start.active.vm.frame.pc == 3,
             start.active.vm.frame.base == start.active.vm.stack.len(), start.active.slots.len() == 7,
             start == (RowPoint { heaps: start.heaps, ..path.v[i] }),
@@ -76774,6 +76774,16 @@ impl FieldGuard {
             RowTrace::parse_recover_line_control(fs, bytes, v, i+4, last);
         }
         let end = if taken { i+5 } else { i+4 };
+        // The local/control projections retain the frame and heap. File
+        // preservation comes from the original non-Save VM edges.
+        assert(v[i].vm_step(fs, bytes, v[i+1]));
+        assert(v[i+1].vm_step(fs, bytes, v[i+2]));
+        assert(b.vm_step(fs, bytes, v[i+4]));
+        if taken {
+            assert(v[i+4].vm_step(fs, bytes, v[i+5]));
+        }
+        assert(v[end].files == start.files);
+        assert(v[end].heaps == v[i].heaps);
         let guard = FieldGuard {
             limit: v[i+1].active.vm, compare: a.active.vm, test: b.active.vm,
             jump: if taken { Some(v[i+4].active.vm) } else { None },
@@ -77070,7 +77080,7 @@ impl ParseLineCalls {
     // The empty line reaches the load of the table without reading a byte.
     // Bind the lead to the allocation and to the first return of this call.
     #[verifier::spinoff_prover]
-    pub proof fn ordinary_walk_field_limit(self, fs: Seq<Function>, bytes: Seq<u8>,
+    pub(super) proof fn ordinary_walk_field_limit(self, fs: Seq<Function>, bytes: Seq<u8>,
         path: DrivePath, line: usize, fields: usize, row: usize, end: int,
         s: Seq<u8>, p: int) -> (lead: FieldLead)
         requires vm_prefix(fs, bytes, path.v), RowTrace::ordinary_edges(fs, bytes, path.v, path.seg),
@@ -77135,6 +77145,11 @@ impl ParseLineCalls {
         let back = RowTrace::ordinary_walk_call_return(fs, bytes, v, self.fields, k);
         assert(back == k);
         RowTrace::ordinary_walk_field_entry(fs, bytes, v, self, line, fields, row, end);
+        RowTrace::launch_vm_step(fs, bytes, v, self.fields);
+        RowTrace::launch_vm_step(fs, bytes, v, j);
+        assert(entered.active.kind(fs) == Kind::Op(12));
+        entered.launch_vm_data(fs, bytes, v[j+1]);
+        assert(v[j+1].heaps.len() > 0 && v[j+1].active.vm.stack.len() > 0);
         let h = entered.heaps.last();
         let z = v[j+1].heaps.last();
         let t = v[j+1].active.vm.stack.last().value;
@@ -77145,10 +77160,11 @@ impl ParseLineCalls {
         extent(s, p, p, Scan::Content);
         assert(content_limit(s, p) == p);
         assert(field_table(&z, src, t, s, p, p, 0));
-        RowTrace::launch_vm_step(fs, bytes, v, self.fields);
-        RowTrace::launch_vm_step(fs, bytes, v, j);
         RowTrace::parse_recover_line_local(fs, bytes, v, j+1, k-1);
         RowTrace::parse_recover_line_control(fs, bytes, v, j+2, k-1);
+        assert(v[j+1].vm_step(fs, bytes, v[j+2]));
+        assert(v[j+2].vm_step(fs, bytes, v[j+3]));
+        assert(v[j+3].files == caller.files);
         assert(v[j+3].heaps == v[j+1].heaps);
         assert(v[j+3].active == (RowFrame { vm: self.field_entry(v).first, ..self.field_entry(v).head }));
         let a = RowPoint { heaps: seq![z], ..v[j+3] };
@@ -77172,6 +77188,9 @@ impl ParseLineCalls {
         assert(j+9 == k-1);
         RowTrace::launch_vm_step(fs, bytes, v, k-2);
         RowTrace::launch_vm_step(fs, bytes, v, k-1);
+        assert(v[k].files == caller.files);
+        assert(v[k].heaps == v[j+1].heaps);
+        assert(v[k-1].active.vm.fuel + 1 == b.active.vm.fuel);
         assert(v[k-1].active.vm.stack == b.active.vm.stack.push(b.active.slots[4]));
         assert(v[k].active.vm.stack == v[k-1].active.vm.stack);
         assert(v[k].active.vm.fuel == v[k-1].active.vm.fuel);
