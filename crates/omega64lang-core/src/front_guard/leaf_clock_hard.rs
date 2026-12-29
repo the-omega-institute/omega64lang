@@ -3095,4 +3095,90 @@ pub(super) proof fn trial_call_fuel(fs: Seq<Function>, bytes: Seq<u8>,
     (cut, q, n, unpaid)
 }
 
+/// Execute the actual count test and operand loads before the trial call.
+#[verifier::spinoff_prover]
+proof fn short_board_trial_entry(fs: Seq<Function>, bytes: Seq<u8>, trial: usize, guard: usize,
+    neg: usize, p: Plain) -> (call: Plain)
+    requires select_clock_code(fs, p.id, trial, guard, neg), p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, p.l[11] < 4, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let args = Words::Put(p.l[11], Box::new(Words::Put(p.l[1],
+            Box::new(Words::Put(p.l[0], Box::new(Words::Empty))))));
+        &&& p.run(fs, bytes, 7) == Turn::Go(call)
+        &&& call == (Plain { pc: 54, x: args, paid: p.paid + 10, ..p })
+        &&& calls(fs, call, trial)
+    }),
+{
+    reveal(select_clock_code);
+    let cmp = binary_by(fs, bytes, p, 11, 28, 11);
+    let start = branch(fs, bytes, cmp, 57, 1, Words::Empty);
+    let a = load(fs, bytes, start, 0);
+    let b = load(fs, bytes, a, 1);
+    let call = load(fs, bytes, b, 11);
+    goes_on(fs, bytes, p, 3, cmp, 1, start);
+    goes_on(fs, bytes, p, 4, start, 1, a);
+    goes_on(fs, bytes, p, 5, a, 1, b);
+    goes_on(fs, bytes, p, 6, b, 1, call);
+    goes_walks(fs, bytes, p, 7, call);
+    walks_run(fs, bytes, p, 7, call);
+    call
+}
+
+/// The board's short trial stage charges exactly the original call plus
+/// the selector edges and stores the returned mask in the original frame.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_trial(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[11] < 4, crate::native_k5::divisions(p.l[0], p.l[1]) == p.l[11],
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 9 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q == (Plain { pc: 60, l: p.l.update(8, q.l[8]), paid: q.paid, ..p })
+        &&& q.paid - p.paid <= 16658
+    }),
+{
+    reveal(clock_graph);
+    let call = short_board_trial_entry(fs, bytes, trial, guard, neg, p);
+    let (_, resumed, n) = trial_call_returns(fs, bytes, ops, clock, neg, word, trial, guard,
+        inc, reader, board, call, Words::Empty, p.l[0], p.l[1], p.l[11]);
+    let mask = resumed.x->Put_0;
+    reveal(select_clock_code);
+    let saved = store(fs, bytes, resumed, 8, mask, Words::Empty);
+    let q = stepped(fs, bytes, saved);
+    goes_on(fs, bytes, resumed, 1, saved, 1, q);
+    goes_walks(fs, bytes, resumed, 2, q);
+    walks_run(fs, bytes, resumed, 2, q);
+    p.chain(fs, bytes, 7, call, n);
+    p.chain(fs, bytes, 7 + n, resumed, 2);
+    (q, 9 + n)
+}
+
+/// The ordinary mode consumes the same board trial if its budget covers it.
+pub(super) proof fn short_board_trial_funded(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain,
+    m: super::replay_link::ModeMachine, total: int) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128,
+        p.l[11] < 4, crate::native_k5::divisions(p.l[0], p.l[1]) == p.l[11],
+        super::replay_link::mode_poised(fs, total, m, p), p.paid + 16658 <= total,
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 9 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q == (Plain { pc: 60, l: p.l.update(8, q.l[8]), paid: q.paid, ..p })
+        &&& q.paid - p.paid <= 16658
+        &&& super::replay_link::mode_surely(fs, bytes, total, m, p, steps)
+    }),
+{
+    let (q, n) = short_board_trial(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, p);
+    let pfx = super::replay_link::mode_funded_call(fs, bytes, total, m, p, n, q);
+    assert(pfx is None);
+    (q, n)
+}
+
 }
