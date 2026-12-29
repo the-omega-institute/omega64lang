@@ -21,6 +21,12 @@ const PROOF: [u8; 8] = *b"proof! {";
 const PROOF_MARK: [u8; 6] = *b"proof!";
 const PRINT: [u8; 74] =
     *b"{let a=s0;let b=s1;let c=s2;let d=s3;println!(\"{label} {a} {b} {c} {d}\");}";
+const GATE_HEAD: [u8; 12] = *b"fn row_gate(";
+const GATE_BODY: [u8; 10] = *b" -> u64 {\n";
+const GATE_END: [u8; 5] = *b"\ns0}\n";
+const ROW_HEAD: [u8; 9] = *b"fn m_row(";
+const ROW_BODY: [u8; 8] = *b")->u64{\n";
+const ROW_ASSERTION: [u8; 52] = *b"\nlet a=s0;let b=s1;assert!(a!=0,\"row {b} {label}\");\n";
 
 enum Emission {
     Omit,
@@ -376,6 +382,43 @@ proof fn finish_reference(source: Seq<u8>, out: Seq<u8>, begin: int, end: int)
     assert(exists |lo: int, hi: int| #[trigger] marked_region(source, lo, hi)
         && complete_projection(source.subrange(lo, hi), out));
 }
+
+spec fn first_bytes(source: Seq<u8>, marker: Seq<u8>, from: int, at: int) -> bool {
+    first_marker_at(source, marker, from, source.len() as int, at)
+}
+
+spec fn selected_body(
+    source: Seq<u8>, head: Seq<u8>, body: Seq<u8>, end: Seq<u8>, bytes: Seq<u8>,
+) -> bool {
+    exists |h: int, b: int, e: int|
+        #![trigger first_bytes(source, head, 0, h),
+            first_bytes(source, body, h + head.len(), b),
+            first_bytes(source, end, b + body.len(), e)]
+        first_bytes(source, head, 0, h)
+        && first_bytes(source, body, h + head.len(), b)
+        && first_bytes(source, end, b + body.len(), e)
+        && bytes == source.subrange(b + body.len(), e)
+}
+
+#[verifier::opaque]
+spec fn matching_row_guard(source: Seq<u8>, prefix: Seq<u8>) -> bool {
+    exists |gate: Seq<u8>| #![trigger selected_body(source, GATE_HEAD@, GATE_BODY@, GATE_END@, gate)]
+        selected_body(source, GATE_HEAD@, GATE_BODY@, GATE_END@, gate)
+        && selected_body(prefix, ROW_HEAD@, ROW_BODY@, ROW_ASSERTION@, gate)
+}
+
+proof fn finish_row_guard(source: Seq<u8>, prefix: Seq<u8>, gate: Seq<u8>, guard: Seq<u8>)
+    requires
+        selected_body(source, GATE_HEAD@, GATE_BODY@, GATE_END@, gate),
+        selected_body(prefix, ROW_HEAD@, ROW_BODY@, ROW_ASSERTION@, guard),
+        gate == guard,
+    ensures matching_row_guard(source, prefix),
+{
+    reveal(matching_row_guard);
+    assert(exists |bytes: Seq<u8>| #![trigger selected_body(source, GATE_HEAD@, GATE_BODY@, GATE_END@, bytes)]
+        selected_body(source, GATE_HEAD@, GATE_BODY@, GATE_END@, bytes)
+        && selected_body(prefix, ROW_HEAD@, ROW_BODY@, ROW_ASSERTION@, bytes));
+}
 }
 
 /// Copy the verified runtime bytes, preserving the original line grammar.
@@ -433,14 +476,62 @@ fn project_runtime(source: &[u8]) -> Result<Vec<u8>, &'static str> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    ensures result.is_ok() ==> source_projection(source@, result.unwrap()@),
+    ensures result.is_ok() ==> source_projection(source@, result.unwrap()@)
+        && matching_row_guard(source@, result.unwrap()@),
 ))]
 fn project_reference(source: &[u8]) -> Result<Vec<u8>, &'static str> {
     let (begin, end) = runtime_region(source)?;
     let out = project_runtime(&source[begin..end])?;
+    check_row_guard(source, out.as_slice())?;
     #[cfg(verus_keep_ghost)]
     proof! { finish_reference(source@, out@, begin as int, end as int); }
     Ok(out)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires head.len() > 0, body.len() > 0, end.len() > 0,
+    ensures result.is_ok() ==> selected_body(source@, head@, body@, end@, result.unwrap()@),
+))]
+fn guard_body<'a>(
+    source: &'a [u8],
+    head: &[u8],
+    body: &[u8],
+    end: &[u8],
+    missing: [&'static str; 3],
+) -> Result<&'a [u8], &'static str> {
+    let h = first_marker(source, head, 0, source.len()).ok_or(missing[0])?;
+    let b = first_marker(source, body, h + head.len(), source.len()).ok_or(missing[1])?;
+    let from = b + body.len();
+    let e = first_marker(source, end, from, source.len()).ok_or(missing[2])?;
+    let bytes = &source[from..e];
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(first_bytes(source@, head@, 0, h as int));
+        assert(first_bytes(source@, body@, h as int + head.len(), b as int));
+        assert(first_bytes(source@, end@, from as int, e as int));
+        assert(selected_body(source@, head@, body@, end@, bytes@));
+    }
+    Ok(bytes)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() ==> matching_row_guard(source@, prefix@),
+))]
+fn check_row_guard(source: &[u8], prefix: &[u8]) -> Result<(), &'static str> {
+    let gate = guard_body(
+        source, &GATE_HEAD, &GATE_BODY, &GATE_END,
+        ["missing gate", "missing gate body", "missing gate end"],
+    )?;
+    let guard = guard_body(
+        prefix, &ROW_HEAD, &ROW_BODY, &ROW_ASSERTION,
+        ["missing row", "missing row body", "missing row assertion"],
+    )?;
+    if first_difference(gate, guard).is_some() {
+        return Err("row gate differs from proof");
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { finish_row_guard(source@, prefix@, gate@, guard@); }
+    Ok(())
 }
 
 /// Reconstruct the standalone Rust runtime prefix from the embedded proof source.
@@ -452,27 +543,45 @@ pub fn proved_prefix() -> Result<String, &'static str> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2b1a898527272cf74e625d75a5daa626b67f8a0244a3c988d7288e5063ee1f8a 将已证明的参考前缀转成 UTF-8，用原诊断核对 row_gate 与 m_row 守卫。
+// verus-boundary 73e1cf1ef05482d329addd4889c559b77e77ca188e35133735977f1e82c78ed0 把已经核对守卫的参考前缀转成 UTF-8 字符串。
 fn extract_prefix(proof: &str) -> Result<String, &'static str> {
-    let prefix = String::from_utf8(project_reference(proof.as_bytes())?)
-        .map_err(|_| "runtime projection is not UTF-8")?;
-    let (_, gate) = proof.split_once("fn row_gate(").ok_or("missing gate")?;
-    let (_, gate) = gate.split_once(" -> u64 {\n").ok_or("missing gate body")?;
-    let (gate, _) = gate.split_once("\ns0}\n").ok_or("missing gate end")?;
-    let (_, row) = prefix.split_once("fn m_row(").ok_or("missing row")?;
-    let (_, row) = row.split_once(")->u64{\n").ok_or("missing row body")?;
-    let (guard, _) = row
-        .split_once("\nlet a=s0;let b=s1;assert!(a!=0,\"row {b} {label}\");\n")
-        .ok_or("missing row assertion")?;
-    if gate != guard {
-        return Err("row gate differs from proof");
-    }
-    Ok(prefix)
+    String::from_utf8(project_reference(proof.as_bytes())?)
+        .map_err(|_| "runtime projection is not UTF-8")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_prefix, project_runtime, runtime_region};
+    use super::{check_row_guard, extract_prefix, project_reference, project_runtime, runtime_region};
+
+    #[test]
+    fn row_guard_compares_the_first_bodies_and_preserves_diagnostics() {
+        let source = b"fn row_gate(args) -> u64 {\nlet s0=1u64;\ns0}\n";
+        let prefix = b"fn m_row(args)->u64{\nlet s0=1u64;\nlet a=s0;let b=s1;assert!(a!=0,\"row {b} {label}\");\n";
+        assert_eq!(check_row_guard(source, prefix), Ok(()));
+        for (source, prefix, error) in [
+            (&b""[..], &b""[..], "missing gate"),
+            (&b"fn row_gate(args)"[..], &b""[..], "missing gate body"),
+            (&b"fn row_gate(args) -> u64 {\n"[..], &b""[..], "missing gate end"),
+            (&source[..], &b""[..], "missing row"),
+            (&source[..], &b"fn m_row(args)"[..], "missing row body"),
+            (&source[..], &b"fn m_row(args)->u64{\n"[..], "missing row assertion"),
+            (&b"fn row_gate(args) -> u64 {\nlet s0=2u64;\ns0}\n"[..], &prefix[..],
+                "row gate differs from proof"),
+        ] {
+            assert_eq!(check_row_guard(source, prefix), Err(error));
+        }
+        let two = [b"fn row_gate(args) -> u64 {\nlet s0=2u64;\ns0}\n".as_slice(), source].concat();
+        assert_eq!(check_row_guard(&two, prefix), Err("row gate differs from proof"));
+
+        let proof = include_str!("native_proof.rs");
+        let actual = project_reference(proof.as_bytes()).unwrap();
+        assert_eq!(check_row_guard(proof.as_bytes(), &actual), Ok(()));
+        let gate = proof.find("fn row_gate(").unwrap();
+        let changed = alloc::format!("{}{}", &proof[..gate],
+            proof[gate..].replacen("let s1=r0;", "let s1=r1;", 1));
+        assert_eq!(extract_prefix(&changed), Err("row gate differs from proof"));
+        assert!(extract_prefix(proof).is_ok());
+    }
 
     #[test]
     fn runtime_projection_tracks_each_line_and_requires_one_print() {
