@@ -45922,11 +45922,460 @@ spec fn field_return_anchor(w:RowTrace, v:ParseLine, end:int) -> bool {
     &&& a.active.slots[4].value == z.active.slots[4].value
 }
 
+/// The two completed child calls of a physical line. Indices are into
+/// the original VM prefix, including the launch at offsets 0 through 120.
+pub struct ParseLineCalls {
+    pub line: int,
+    pub line_back: int,
+    pub fields: int,
+    pub fields_back: int,
+}
+
+impl ParseLineCalls {
+    pub closed spec fn at(v:Seq<RowPoint>,i:int) -> Self {
+        let l = i+1;
+        let b = l+RowTrace::ordinary_shallower(v,l).index_of_first(true).unwrap();
+        let f = b+5;
+        let r = f+1;
+        Self { line: i, line_back: b, fields: f,
+            fields_back: r+RowTrace::ordinary_shallower(v,r).index_of_first(true).unwrap() }
+    }
+
+    pub open spec fn field_setup(self,v:Seq<RowPoint>) -> FieldSetup {
+        let m = self.line_back;
+        FieldSetup { states: Seq::new(6, |j:int| v[m+j].active.vm), old: v[m].active.slots }
+    }
+
+    pub open spec fn field_entry(self,v:Seq<RowPoint>) -> FieldEntry {
+        let j = self.fields+1;
+        FieldEntry { start: v[j].active, store: v[j+1].active.vm,
+            head: v[j+2].active, first: v[j+3].active.vm }
+    }
+
+    pub open spec fn actual(self,fs:Seq<Function>,v:Seq<RowPoint>,line:usize,fields:usize,end:int) -> bool {
+        let a = v[self.line];
+        let b = v[self.line_back];
+        let c = v[self.fields];
+        let d = v[self.fields_back];
+        &&& 120 <= self.line && self.line+1 < self.line_back
+        &&& self.fields == self.line_back+5 && self.fields+1 < self.fields_back <= end < v.len()
+        &&& a.active.vm.frame.pc == 19 && b.active.vm.frame.pc == 20
+        &&& c.active.vm.frame.pc == 25 && d.active.vm.frame.pc == 26
+        &&& a.active.id == b.active.id == c.active.id == d.active.id
+        &&& a.callers == b.callers && b.callers == c.callers && c.callers == d.callers
+        &&& a.call(fs,v[self.line+1]) && v[self.line+1].active.id == line
+        &&& v[self.line_back-1].resume(fs,b)
+        &&& v[self.line_back-1].callers == a.callers.push(a.active)
+        &&& c.call(fs,v[self.fields+1]) && v[self.fields+1].active.id == fields
+        &&& v[self.fields_back-1].resume(fs,d)
+        &&& v[self.fields_back-1].callers == c.callers.push(c.active)
+        &&& self.field_setup(v).locals(fs,a.active.id,c.active.slots,5)
+        &&& c.active.vm.fuel+5 == b.active.vm.fuel
+    }
+
+    /// Attach a checked internal field scan to the actual call endpoints.
+    /// No write of the caller's rows table is used to certify the scan.
+    pub open spec fn parent_receipt(self,v:Seq<RowPoint>,run:FieldTrace,scan:FieldScan) -> FieldReturn {
+        let i = self.line;
+        let m = self.line_back;
+        let j = self.fields;
+        let k = self.fields_back;
+        let h = v[i].heaps;
+        FieldReturn {
+            line_call: LineCall { start: v[i-2].active.vm, read: v[i-1].active.vm,
+                caller: v[i], entered: v[i+1], scan: run.line,
+                exit: RowPoint { heaps: h, ..v[m-1] }, resumed: RowPoint { heaps: h, ..v[m] } },
+            setup: self.field_setup(v), caller: RowPoint { heaps: h, ..v[j] },
+            entered: RowPoint { heaps: h, ..v[j+1] }, scan, load: v[k-2].active,
+            exit: RowPoint { heaps: run.heap, ..v[k-1] }, resumed: RowPoint { heaps: run.heap, ..v[k] },
+        }
+    }
+}
+
 impl RowTrace {
     // An inner return can have the very same value and price as an
     // outer return. Search the caller depths, not the dispatched opcodes.
-    spec fn ordinary_shallower(v:Seq<RowPoint>,m:int) -> Seq<bool> {
+    pub closed spec fn ordinary_shallower(v:Seq<RowPoint>,m:int) -> Seq<bool> {
         Seq::new((v.len()-m) as nat,|j:int| v[m+j].callers.len() < v[m].callers.len())
+    }
+
+    // Stack prefixes stay fixed until a frame at that depth returns. Buffer
+    // accounting and the publishing footprint are irrelevant to this link.
+    #[verifier::spinoff_prover]
+    proof fn ordinary_walk_saved_callers(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,start:int,end:int,d:nat)
+        requires vm_prefix(fs,bytes,v), 0 <= start <= end < v.len(),
+            forall |j:int| start <= j <= end ==> d <= (#[trigger] v[j]).callers.len(),
+        ensures v[end].callers.take(d as int) == v[start].callers.take(d as int),
+        decreases end-start,
+    {
+        if start < end {
+            let i = end-1;
+            Self::ordinary_walk_saved_callers(fs,bytes,v,start,i,d);
+            Self::launch_vm_step(fs,bytes,v,i);
+            let a = v[i];
+            let b = v[end];
+            assert(d <= a.callers.len() && d <= b.callers.len());
+            assert forall |j:int| 0 <= j < d implies (#[trigger] b.callers[j]) == a.callers[j] by {
+                if a.call(fs,b) {
+                    assert(b.callers == a.callers.push(a.active));
+                } else if a.resume(fs,b) {
+                    assert(b.callers == a.callers.drop_last());
+                }
+            }
+            assert(b.callers.take(d as int) =~= a.callers.take(d as int));
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_walk_call_return(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,limit:int)
+        -> (back:int)
+        requires vm_prefix(fs,bytes,v), 0 <= i < limit < v.len(),
+            v[i].active.kind(fs) is Call, v[limit].callers.len() <= v[i].callers.len(),
+            v[i].active.id < fs.len(), v[i].active.vm.frame.pc < fs[v[i].active.id as int].code@.len() <= usize::MAX,
+        ensures ({
+            let a = v[i];
+            let b = v[back];
+            let d = a.callers.len();
+            &&& i+1 < back <= limit
+            &&& Self::ordinary_shallower(v,i+1).index_of_first(true) == Some(back-i-1)
+            &&& a.call(fs,v[i+1]) && v[back-1].resume(fs,b)
+            &&& v[back-1].callers == a.callers.push(a.active)
+            &&& b.active.id == a.active.id && b.active.vm.frame.pc == a.active.vm.frame.pc+1
+            &&& b.active.slots == a.active.slots && b.callers == a.callers
+            &&& forall |j:int| i+1 <= j < back ==> (#[trigger] v[j]).callers.len() > d
+            &&& forall |j:int| i+1 <= j < back-1 ==> ({
+                let x = #[trigger] v[j];
+                x.callers.len() == d+1 ==> !matches!(x.active.kind(fs),Kind::Return | Kind::Finish)
+            })
+        }),
+    {
+        let a = v[i];
+        let child = v[i+1];
+        Self::launch_vm_step(fs,bytes,v,i);
+        assert(a.call(fs,child));
+        Self::ordinary_first_shallow(fs,bytes,v,i+1);
+        let ret = Self::ordinary_shallower(v,i+1).index_of_first(true);
+        assert(ret is Some) by { if ret is None { assert(child.callers.len() <= v[limit].callers.len()); } }
+        let b = i+1+ret.unwrap();
+        assert(b <= limit) by { if b > limit { assert(child.callers.len() <= v[limit].callers.len()); } }
+        let d = child.callers.len();
+        assert(v[b-1].callers.len() == d && v[b].callers.len()+1 == d);
+        Self::ordinary_walk_saved_callers(fs,bytes,v,i+1,b-1,d);
+        assert(v[b-1].callers.take(d as int) =~= v[b-1].callers);
+        assert(child.callers.take(d as int) =~= child.callers);
+        assert(v[b-1].callers == child.callers);
+        assert(v[b].callers =~= a.callers);
+        b
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn ordinary_walk_field_setup(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,last:int)
+        -> (setup:FieldSetup)
+        requires vm_prefix(fs,bytes,v), 0 <= i <= last < v.len(),
+            matches!(v.index(last).active.kind(fs),Kind::Return | Kind::Finish),
+            v[i].active.id < fs.len(), v[i].active.vm.frame.pc == 20, ({
+                let c = fs[v[i].active.id as int].code@;
+                &&& c[20].kind == Kind::Local(Local::Set(5))
+                &&& c[21].kind == Kind::Local(Local::Get(0))
+                &&& c[22].kind == Kind::Local(Local::Get(3))
+                &&& c[23].kind == Kind::Local(Local::Get(5))
+                &&& c[24].kind == Kind::Local(Local::Push(1))
+            }),
+        ensures i+5 <= last, ({
+            let a = v[i];
+            let b = v[i+5];
+            &&& setup.states == Seq::new(6,|j:int| v[i+j].active.vm) && setup.old == a.active.slots
+            &&& setup.locals(fs,a.active.id,b.active.slots,5)
+            &&& b.active.id == a.active.id && b.active.vm.frame.pc == 25 && b.callers == a.callers
+            &&& b.active.vm.fuel+5 == a.active.vm.fuel
+        }),
+    {
+        Self::parse_recover_line_local(fs,bytes,v,i,last);
+        Self::parse_recover_line_local(fs,bytes,v,i+1,last);
+        Self::parse_recover_line_local(fs,bytes,v,i+2,last);
+        Self::parse_recover_line_local(fs,bytes,v,i+3,last);
+        Self::parse_recover_line_local(fs,bytes,v,i+4,last);
+        FieldSetup { states: Seq::new(6,|j:int| v[i+j].active.vm), old: v[i].active.slots }
+    }
+
+    // The actual first loop head follows the operation_index return.
+    #[verifier::spinoff_prover]
+    pub proof fn ordinary_walk_start(fs:Seq<Function>,bytes:Seq<u8>,launch:Seq<RowPoint>,
+        v:Seq<RowPoint>,scan:ParseLines,render:usize,parse:usize,row:usize,source:Seq<u8>) -> (r:RowTrace)
+        requires launch.len() == 121, 125 < v.len(), v.take(121) == launch,
+            scan.ordinary_parse_at(launch), RenderParse::ordinary_parse_result(launch,parse),
+            scan.render_input(fs,render,parse,source),
+            Self::ordinary_prefix(fs,bytes,v), field_sites(fs,parse,scan.line,scan.fields,row),
+        ensures ({
+            let t = v[120].active.vm.stack.last().value;
+            let first = v[125];
+            &&& r.points == v.subrange(120,126)
+            &&& r.ready == Seq::new(5,|j:int| v[120+j].dispatch_input(fs,v[121+j]))
+            &&& r.parse_steps(fs,bytes,t)
+            &&& first.active.id == parse && first.active.vm.frame.pc == 4
+            &&& first.callers == v[120].callers && first.active.slots[2].value == t
+            &&& first.active.slots[3].value == 0 && first.active.slots[4].value == 0
+            &&& first.active.slots[0] == v[120].active.slots[0]
+            &&& first.active.slots[1] == v[120].active.slots[1]
+            &&& first.heaps.last().words()[1] == v[120].heaps.last().words()[1]
+        }),
+    {
+        reveal(ParseLines::ordinary_parse_at);
+        reveal(field_sites);
+        reveal(parse_loop_code);
+        let whole = vm_trace(fs,v,125);
+        vm_project(fs,bytes,v,125);
+        let r = RowTrace { points: v.subrange(120,126),
+            ready: Seq::new(5,|j:int| v[120+j].dispatch_input(fs,v[121+j])) };
+        assert forall |i:int| 0 <= i < 5 implies #[trigger] r.edge(fs,bytes,i) by {
+            assert(whole.edge(fs,bytes,120+i));
+            assert(r.points[i] == whole.points[120+i] && r.points[i+1] == whole.points[121+i]);
+            assert(r.ready[i] == whole.ready[120+i]);
+        }
+        let a = v[119];
+        let b = v[120];
+        let t = b.active.vm.stack.last().value;
+        assert(v[118] == scan.caller && a == scan.entry && b == launch[120]);
+        assert(whole.edge(fs,bytes,118) && whole.edge(fs,bytes,119));
+        assert(v[118].active.kind(fs) == Kind::Call(parse));
+        assert(v[118].call(fs,a));
+        let ready = a.dispatch_input(fs,b);
+        assert(a.active.kind(fs) == Kind::Op(12));
+        Self::launch_vm_step(fs,bytes,v,119);
+        a.launch_vm_data(fs,bytes,b);
+        assert(a.moved(fs,bytes,b,ready));
+        assert(a.heaps == scan.request.heaps);
+        a.allocate_word(fs,bytes,b,ready);
+        assert(t == a.heaps.last().words().len());
+        assert(r.points[0] == b);
+        assert(exists |s:ReplayState| #[trigger] a.moved(fs,bytes,r.points[0],s)) by {
+            assert(a.moved(fs,bytes,r.points[0],ready));
+        }
+        assert(r.parse_line_origin(fs,bytes,t,scan.caller,scan.entry));
+        r.parse_line_enter(fs,bytes,t,scan.caller,scan.entry);
+        assert(r.parse_steps(fs,bytes,t));
+        r.parse_line_init(fs,bytes,t,called_at(fs,parse,2));
+        assert(r.points[5] == v[125]);
+        r
+    }
+
+    // Every visit is selected by the actual parser frame. A nested
+    // PC19 cannot contribute a visit. Closing the parser bounds both calls.
+    #[verifier::spinoff_prover]
+    pub proof fn ordinary_walk_calls(fs:Seq<Function>,bytes:Seq<u8>,launch:Seq<RowPoint>,
+        v:Seq<RowPoint>,parse:usize,line:usize,fields:usize,row:usize)
+        requires launch.len() == 121, 121 <= v.len(), v.take(121) == launch,
+            RenderParse::ordinary_parse_result(launch,parse),
+            Self::ordinary_prefix(fs,bytes,v), field_sites(fs,parse,line,fields,row),
+            Self::ordinary_shallower(v,120).index_of_first(true) is Some,
+        ensures ({
+            let end = 120+Self::ordinary_shallower(v,120).index_of_first(true).unwrap()-1;
+            &&& 120 <= end < v.len()
+            &&& forall |i:int| 120 <= i < end && (#[trigger] v[i]).callers == v[120].callers
+                && v[i].active.id == parse && v[i].active.vm.frame.pc == 19 ==>
+                #[trigger] ParseLineCalls::at(v,i).actual(fs,v,line,fields,end)
+        }),
+    {
+        Self::ordinary_first_shallow(fs,bytes,v,120);
+        let end = 120+Self::ordinary_shallower(v,120).index_of_first(true).unwrap()-1;
+        assert(matches!(v.index(end).active.kind(fs),Kind::Return | Kind::Finish));
+        assert(v[end].callers.len() == v[120].callers.len());
+        field_progress::parse_calls(fs,parse,line,fields,row);
+        assert forall |i:int| 120 <= i < end && (#[trigger] v[i]).callers == v[120].callers
+                && v[i].active.id == parse && v[i].active.vm.frame.pc == 19 implies
+                #[trigger] ParseLineCalls::at(v,i).actual(fs,v,line,fields,end) by {
+            let b = Self::ordinary_walk_call_return(fs,bytes,v,i,end);
+            assert(v[b].active.id == parse && v[b].active.vm.frame.pc == 20);
+            let l = Seq::new(8, |j:int| 0u64);
+            assert(dispatch(fs[parse as int].code@,l,0,0,false,line,fields,row));
+            let setup = Self::ordinary_walk_field_setup(fs,bytes,v,b,end);
+            let c = b+5;
+            assert(v[c].active.id == parse && v[c].active.kind(fs) == Kind::Call(fields));
+            assert(c < end);
+            let d = Self::ordinary_walk_call_return(fs,bytes,v,c,end);
+            let cut = ParseLineCalls::at(v,i);
+            assert(cut.line_back == b && cut.fields == c && cut.fields_back == d);
+            assert(cut.field_setup(v) == setup);
+        }
+    }
+
+    /// Reuse line_end's byte/EOF theorem on the actual completed call.
+    /// The source premise identifies the existing source handle at entry.
+    #[verifier::spinoff_prover]
+    pub proof fn ordinary_walk_line(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,i:int,
+        limit:int,line:usize,fields:usize,row:usize,source:Seq<u8>)
+        requires Self::ordinary_prefix(fs,bytes,v), 120 <= i < limit < v.len(),
+            v[i].active.vm.frame.pc == 19, v[i].active.kind(fs) == Kind::Call(line),
+            v[i].active.id < fs.len(), v[i].active.vm.frame.pc < fs[v[i].active.id as int].code@.len() <= usize::MAX,
+            v[limit].callers.len() <= v[i].callers.len(),
+            field_sites(fs,v[i].active.id,line,fields,row), source.len() <= 524288,
+            ({
+                let a = v[i];
+                let s = a.active.vm.stack;
+                &&& s.len() >= 2 && a.heaps.len() > 0
+                &&& token_bytes(&a.heaps.last(),s[s.len()-2].value,source)
+                &&& s.last().value <= source.len()
+            }),
+        ensures ({
+            let m = ParseLineCalls::at(v,i).line_back;
+            let p = v[i].active.vm.stack.last().value as int;
+            let q = line_limit(source,p);
+            &&& i+1 < m <= limit && v[m-1].resume(fs,v[m])
+            &&& v[m].active.vm.stack.last().value == q
+            &&& v[m].active.vm.fuel + 30*(q-p) + (if q == source.len() {14int} else {26int})
+                == v[i].active.vm.fuel
+        }),
+    {
+        field_progress::parse_calls(fs,v[i].active.id,line,fields,row);
+        let m = Self::ordinary_walk_call_return(fs,bytes,v,i,limit);
+        let a = v[i];
+        let e = v[i+1];
+        let h = a.heaps.last();
+        let s = a.active.vm.stack;
+        reveal(line_progress::line_code);
+        assert(e.active.id == line && e.active.vm.frame.pc == 0 && e.active.slots.len() == 2);
+        assert(e.active.vm.frame.base == e.active.vm.stack.len() && e.heaps == a.heaps);
+        assert(e.active.slots[0] == s[s.len()-2] && e.active.slots[1] == s.last());
+        assert(e.active.vm.fuel+2 == a.active.vm.fuel);
+        let d = e.callers.len();
+        assert forall |j:int| i+1 <= j < m-1 implies ({
+            let x = #[trigger] v[j];
+            &&& d <= x.callers.len()
+            &&& d == x.callers.len() ==> !matches!(x.active.kind(fs),Kind::Return | Kind::Finish)
+        }) by {}
+        Self::parse_recover_line_total(fs,bytes,v,i+1,m-1,source);
+        assert(v[m].active.vm.stack == v[m-1].active.vm.stack);
+        assert(v[m].active.vm.fuel == v[m-1].active.vm.fuel);
+    }
+
+    /// Bind the field certificate's first heap to the actual allocation.
+    /// This follows the selected call and uses its already completed edges.
+    #[verifier::spinoff_prover]
+    pub proof fn ordinary_walk_field_entry(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        cut:ParseLineCalls,line:usize,fields:usize,row:usize,end:int)
+        requires Self::ordinary_prefix(fs,bytes,v), cut.actual(fs,v,line,fields,end),
+            field_sites(fs,v[cut.line].active.id,line,fields,row), fields < fs.len(),
+            v[cut.fields].heaps.len() > 0 && v[cut.fields].heaps.last().valid(),
+            valid_program(fs,PRIMITIVES@),
+            forall |j:int| 0 <= j < fs.len() ==> #[trigger] fs[j].code@.len() <= usize::MAX,
+        ensures ({
+            let j = cut.fields+1;
+            let h = v[j].heaps.last();
+            let z = v[j+1].heaps.last();
+            let t = v[j+1].active.vm.stack.last().value;
+            &&& j+3 < cut.fields_back && h.valid() && z.valid()
+            &&& cut.field_entry(v).steps(fs,fields,&h,&z,t)
+            &&& t == h.words().len() && h.added(&z,seq![])
+            &&& v[j+3].active.vm.frame.pc == 3
+            &&& v[j+3].active.slots[4].value == t
+            &&& v[j+3].active.vm.fuel+4 == v[j].active.vm.fuel
+        }),
+    {
+        field_progress::parse_calls(fs,v[cut.line].active.id,line,fields,row);
+        reveal(scan_steps);
+        reveal(table_sites);
+        let j = cut.fields+1;
+        let limit = cut.fields_back-1;
+        let a = v[j];
+        let h = a.heaps.last();
+        assert(matches!(v.index(limit).active.kind(fs),Kind::Return | Kind::Finish));
+        assert(a.active.kind(fs) == Kind::Op(12));
+        assert(j < limit);
+        Self::launch_vm_step(fs,bytes,v,j);
+        a.launch_vm_data(fs,bytes,v[j+1]);
+        let ready = a.dispatch_input(fs,v[j+1]);
+        assert(a.moved(fs,bytes,v[j+1],ready));
+        a.allocate_word(fs,bytes,v[j+1],ready);
+        a.launch_vm_buffer(fs,bytes,v[j+1],ready);
+        Self::parse_recover_line_local(fs,bytes,v,j+1,limit);
+        Self::parse_recover_line_control(fs,bytes,v,j+2,limit);
+        let entry = cut.field_entry(v);
+        reveal(FieldEntry::steps);
+        let z = v[j+1].heaps.last();
+        let t = v[j+1].active.vm.stack.last().value;
+        assert(entry.steps(fs,fields,&h,&z,t));
+        entry.replay(fs,fields,&h,&z,t);
+    }
+
+    /// Reuse the completed internal scanner certificates at their original
+    /// call boundaries. The supplied scan describes only the child bodies.
+    #[verifier::spinoff_prover]
+    pub proof fn ordinary_walk_bind_field(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        cut:ParseLineCalls,line:usize,fields:usize,row:usize,end:int,run:FieldTrace,scan:FieldScan)
+        requires Self::ordinary_prefix(fs,bytes,v), cut.actual(fs,v,line,fields,end),
+            field_sites(fs,v[cut.line].active.id,line,fields,row), fields < fs.len(),
+            ({
+                let i = cut.line;
+                let m = cut.line_back;
+                let j = cut.fields;
+                let k = cut.fields_back;
+                let parse = v[i].active.id;
+                let h = v[i].heaps.last();
+                let ret = cut.parent_receipt(v,run,scan);
+                &&& v[i-2].active.id == parse && v[i-2].active.vm.frame.pc == 17
+                &&& v[i-2].active.vm.stack.len() == v[i-2].active.vm.frame.base
+                &&& v[i-2].active.slots == v[i-1].active.slots && v[i-1].active.slots == v[i].active.slots
+                &&& v[i].heaps.len() > 0 && h.valid()
+                &&& i+2 < m && v[i+1].active == run.line.start && v[m-2].active == run.line.end
+                &&& run.line.end.id == line && run.line.end.vm.frame.pc == 21
+                &&& v[m-1].heaps.last() == h && v[j+1].heaps.last() == h
+                &&& run.entry == cut.field_entry(v)
+                &&& run.heap.len() > 0 && run.heap[0] == v[j+2].heaps.last()
+                &&& run.heap.last() == v[k].heaps.last()
+                &&& v[k-2].active.id == fields && v[k-2].active.vm.frame.pc == 83
+                &&& scan.steps(fs,fields,ret.begin(run),RowPoint {
+                    active: v[k-2].active, heaps: run.heap, ..ret.entered
+                },run)
+            }),
+        ensures ({
+            let i = cut.line;
+            let k = cut.fields_back;
+            let a = v[i].active;
+            let z = v[k].active;
+            &&& cut.parent_receipt(v,run,scan).observed(fs,a.id,line,fields,
+                crate::control::values(a.slots),run,z.vm,z.slots,&v[i].heaps.last())
+            &&& cut.parent_receipt(v,run,scan).resumed.active == z
+            &&& cut.parent_receipt(v,run,scan).resumed.heaps.last() == v[k].heaps.last()
+        }),
+    {
+        let i = cut.line;
+        let m = cut.line_back;
+        let j = cut.fields;
+        let k = cut.fields_back;
+        let a = v[i].active;
+        let c = fs[a.id as int].code@;
+        let frame = crate::control::values(a.slots);
+        let h = &v[i].heaps.last();
+        let ret = cut.parent_receipt(v,run,scan);
+        reveal(FieldReturn::observed);
+        reveal(table_sites);
+        reveal(line_progress::line_code);
+        field_progress::parse_calls(fs,a.id,line,fields,row);
+        let locals = Seq::new(8, |u:int| 0u64);
+        assert(dispatch(c,locals,0,0,false,line,fields,row));
+        let p = v[i-2];
+        let q = v[i-1];
+        Self::launch_vm_step(fs,bytes,v,i-2);
+        p.launch_vm_data(fs,bytes,q);
+        Self::launch_vm_step(fs,bytes,v,i-1);
+        q.launch_vm_data(fs,bytes,v[i]);
+        assert(v[m-2].active.vm.frame.pc == 21);
+        assert(v[m-2].active.id == line && v[m-2].active.kind(fs) == Kind::Local(Local::Get(1)));
+        Self::launch_vm_step(fs,bytes,v,m-2);
+        v[m-2].launch_vm_data(fs,bytes,v[m-1]);
+        assert(v[m-1].active.id == line);
+        assert(ret.line_call.scan_return(fs,a.id,line,frame,h));
+        assert(ret.line_call.observed(fs,a.id,line,frame,h,ret.setup,ret.caller));
+        ret.ordinary_walk_bind_projected_call(fs,a.id,line,fields,frame,run,h);
+        assert(v[k-2].active.vm.frame.pc == 83);
+        Self::launch_vm_step(fs,bytes,v,k-2);
+        v[k-2].launch_vm_data(fs,bytes,v[k-1]);
+        assert(ret.exit.resume(fs,ret.resumed));
+        assert(ret.exit.callers == ret.entered.callers);
+        assert(scan.steps(fs,fields,ret.begin(run),RowPoint {
+            active: ret.load, heaps: run.heap, ..ret.entered
+        },run));
+        assert(ret.observed(fs,a.id,line,fields,frame,run,v[k].active.vm,v[k].active.slots,h));
     }
 
     #[verifier::spinoff_prover]
@@ -76687,6 +77136,16 @@ impl FieldReturn {
             ..self.entered
         }
     }
+
+    pub(super) proof fn ordinary_walk_bind_projected_call(self,fs:Seq<Function>,parse:usize,line:usize,fields:usize,
+        frame:Seq<u64>,run:FieldTrace,before:&ReplayHeap)
+        requires self.caller.active.id == parse && self.setup.states[5] == self.caller.active.vm,
+            self.line_call.scan == run.line,
+            self.line_call.observed(fs,parse,line,frame,before,self.setup,self.caller),
+            self.setup.locals(fs,parse,self.caller.active.slots,5),
+            self.caller.call(fs,self.entered) && self.entered.active.id == fields && self.entered.active == run.entry.start,
+        ensures self.called(fs,parse,line,fields,frame,run,before),
+    { reveal(FieldReturn::called); }
 
     #[verifier::opaque]
     pub closed spec fn called(self, fs: Seq<Function>, parse: usize, line: usize, fields: usize,
