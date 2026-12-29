@@ -4,8 +4,8 @@ use alloc::boxed::Box;
 use super::helper_progress::{bit, calls, gave, leaves};
 use super::leaf_bound::{graph_ones, hard_at, ones_at, slots_at};
 use super::leaf_clock::{divide, divide_zero, kept, kept_by, last_body, last_call, packed, prefix_body, prefix_call,
-    returned, with_local};
-use super::leaf_clock_100::{head_below, zero_body, zero_call};
+    returned, with_local, Scan};
+use super::leaf_clock_100::{head_below, stepped, zero_body, zero_call};
 use super::leaf_clock_100_code::{zero_audited, zero_id};
 use super::leaf_clock_code::{clock_audited, clock_code, last_id, prefix_id};
 use super::leaf_code::ones_code;
@@ -1590,5 +1590,173 @@ pub(super) proof fn hard_normal_call(fs: Seq<Function>, bytes: Seq<u8>, hard: us
     assert(v < 9223372036854775808 && stop != 0) by (bit_vector)
         requires v <= a >> 1, stop == first_one(b), b != 0;
     hard_close_normal(fs, bytes, hard, neg, ones, p, x, m, q)
+}
+
+/// The receipt starts at 90's Call at PC156 and includes 89's terminator.
+pub(super) closed spec fn trial_hard_receipt(sel: u64, a: u64, b: u64) -> Scan {
+    if sel == 61184 {
+        let s = zero_body(a, b);
+        Scan { value: sel | s.value, steps: 11 + s.steps, ticks: 19int + s.ticks }
+    } else if sel == 32512 {
+        let s = last_body(a, b);
+        Scan { value: sel | s.value, steps: 15 + s.steps, ticks: 26int + s.ticks }
+    } else {
+        let s = hard_normal_receipt(sel, a, b);
+        Scan { value: s.value.unwrap(), steps: 1 + s.steps, ticks: s.ticks }
+    }
+}
+
+/// The current y in local slot 1 is the word tested by not at PC134.
+/// A zero word breaks to PC174 without preparing any call arguments.
+#[verifier::spinoff_prover]
+proof fn trial_y_guard(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
+    requires proper_scan_code(fs, p.id, neg), p.pc == 132, p.x == Words::Empty,
+        p.l.len() == 14, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let zero = p.l[1] == 0;
+        &&& goes(fs, bytes, p, if zero { 9nat } else { 8nat }, q)
+        &&& q == (Plain { pc: if zero { 174 } else { 138 }, paid: p.paid + 10, ..p })
+    }),
+{
+    reveal(proper_scan_code);
+    let head = stepped(fs, bytes, p);
+    let arg = load(fs, bytes, head, 1);
+    let test = bit(p.l[1] == 0);
+    neg_goes(fs, bytes, neg, arg, Words::Empty, p.l[1]);
+    let after = gave(arg, test, Words::Empty, arg.paid + 7);
+    let next = branch(fs, bytes, after, 138, test, Words::Empty);
+    goes_on(fs, bytes, p, 1, head, 1, arg);
+    goes_on(fs, bytes, p, 2, arg, 5, after);
+    goes_on(fs, bytes, p, 7, after, 1, next);
+    if p.l[1] != 0 { return next; }
+    let q = stepped(fs, bytes, next);
+    goes_on(fs, bytes, p, 8, next, 1, q);
+    q
+}
+
+pub(super) open spec fn trial_arguments(l: Seq<u64>, slots: bool) -> Words {
+    let args = Words::Put(l[1], Box::new(Words::Put(l[0], Box::new(one(l[8])))));
+    if slots { Words::Put(l[9], Box::new(args)) } else { args }
+}
+
+/// Execute the count comparison and the actual loads for the selected call.
+#[verifier::spinoff_prover]
+proof fn trial_prepare(fs: Seq<Function>, bytes: Seq<u8>, slots: usize, hard: usize, p: Plain)
+    -> (q: Plain)
+    requires trial_dispatch_code(fs, p.id, slots, hard), p.pc == 138,
+        p.x == Words::Empty, p.l.len() == 14, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let short = p.l[2] < 4;
+        &&& goes(fs, bytes, p, if short { 8nat } else { 7nat }, q)
+        &&& q == (Plain { pc: if short { 146 } else { 156 }, x: trial_arguments(p.l, short),
+            paid: p.paid + if short { 11int } else { 10int }, ..p })
+        &&& calls(fs, q, if short { slots } else { hard })
+    }),
+{
+    reveal(trial_dispatch_code);
+    let short = p.l[2] < 4;
+    let cmp = binary_by(fs, bytes, p, 2, 4, 11);
+    let start = branch(fs, bytes, cmp, 153, bit(short), Words::Empty);
+    goes_on(fs, bytes, p, 3, cmp, 1, start);
+    let sel = load(fs, bytes, start, 8);
+    let x = load(fs, bytes, sel, 0);
+    let y = load(fs, bytes, x, 1);
+    goes_on(fs, bytes, p, 4, start, 1, sel);
+    goes_on(fs, bytes, p, 5, sel, 1, x);
+    goes_on(fs, bytes, p, 6, x, 1, y);
+    if !short { return y; }
+    let q = load(fs, bytes, y, 9);
+    goes_on(fs, bytes, p, 7, y, 1, q);
+    q
+}
+
+/// Consume the matching 89 terminator, then execute 90's Set8 and End.
+#[verifier::spinoff_prover]
+proof fn trial_store_hard(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, ones: usize,
+    slots: usize, hard: usize, p: Plain) -> (q: Plain)
+    requires trial_dispatch_code(fs, p.id, slots, hard), hard_middle_code(fs, hard, neg, ones),
+        p.pc == 156, p.l.len() == 14, p.x == trial_arguments(p.l, false),
+        p.l[1] != 0, calls(fs, p, hard),
+    ensures ({
+        let r = trial_hard_receipt(p.l[8], p.l[0], p.l[1]);
+        &&& p.run(fs, bytes, r.steps) == Turn::Go(gave(p, r.value, Words::Empty, p.paid + r.ticks))
+        &&& p.run(fs, bytes, r.steps + 2) == Turn::Go(q)
+        &&& q == (Plain { pc: 159, x: Words::Empty, l: p.l.update(8, r.value),
+            paid: p.paid + r.ticks + 1, ..p })
+    }),
+{
+    reveal(trial_dispatch_code);
+    let (sel, a, b) = (p.l[8], p.l[0], p.l[1]);
+    if sel == 61184 || sel == 32512 {
+        hard_early_call(fs, bytes, hard, p, Words::Empty, sel, a, b);
+    } else {
+        hard_normal_call(fs, bytes, hard, neg, ones, p, Words::Empty, sel, a, b);
+    }
+    let r = trial_hard_receipt(sel, a, b);
+    let resumed = gave(p, r.value, Words::Empty, p.paid + r.ticks);
+    let saved = store(fs, bytes, resumed, 8, r.value, Words::Empty);
+    let q = close(fs, bytes, saved);
+    goes_on(fs, bytes, resumed, 1, saved, 1, q);
+    goes_walks(fs, bytes, resumed, 2, q);
+    walks_run(fs, bytes, resumed, 2, q);
+    p.chain(fs, bytes, r.steps, resumed, 2);
+    q
+}
+
+/// One dispatcher visit of the actual 90 frame. The hard arm consumes the
+/// returned word at PC157. The slots arm exposes its real call at PC146.
+#[verifier::spinoff_prover]
+pub(super) proof fn trial_dispatch_visit(fs: Seq<Function>, bytes: Seq<u8>, ops: Seq<(&str, usize, usize)>,
+    clock: usize, neg: usize, word: usize, trial: usize, guard: usize, inc: usize,
+    reader: usize, board: usize, p: Plain) -> (q: Plain)
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == trial, p.pc == 132,
+        p.x == Words::Empty, p.l.len() == 14, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        if p.l[1] == 0 {
+            &&& p.run(fs, bytes, 9) == Turn::Go(q)
+            &&& q == (Plain { pc: 174, paid: p.paid + 10, ..p })
+        } else if p.l[2] < 4 {
+            &&& p.run(fs, bytes, 16) == Turn::Go(q)
+            &&& q == (Plain { pc: 146, x: trial_arguments(p.l, true), paid: p.paid + 21, ..p })
+            &&& calls(fs, q, slots_at(fs, trial))
+        } else {
+            let r = trial_hard_receipt(p.l[8], p.l[0], p.l[1]);
+            let call = Plain { pc: 156, x: trial_arguments(p.l, false), paid: p.paid + 20, ..p };
+            let resumed = gave(call, r.value, Words::Empty, call.paid + r.ticks);
+            &&& p.run(fs, bytes, 15) == Turn::Go(call)
+            &&& calls(fs, call, hard_at(fs, trial))
+            &&& p.run(fs, bytes, 15 + r.steps) == Turn::Go(resumed)
+            &&& p.run(fs, bytes, 17 + r.steps) == Turn::Go(q)
+            &&& q == (Plain { pc: 159, l: p.l.update(8, r.value), paid: p.paid + 21 + r.ticks, ..p })
+        }
+    }),
+{
+    reveal(clock_graph);
+    reveal(trial_graph);
+    let start = trial_y_guard(fs, bytes, neg, p);
+    if p.l[1] == 0 {
+        goes_walks(fs, bytes, p, 9, start);
+        walks_run(fs, bytes, p, 9, start);
+        return start;
+    }
+    let hard = hard_at(fs, trial);
+    let slots = slots_at(fs, trial);
+    let call = trial_prepare(fs, bytes, slots, hard, start);
+    if p.l[2] < 4 {
+        goes_on(fs, bytes, p, 8, start, 8, call);
+        goes_walks(fs, bytes, p, 16, call);
+        walks_run(fs, bytes, p, 16, call);
+        return call;
+    }
+    goes_on(fs, bytes, p, 8, start, 7, call);
+    goes_walks(fs, bytes, p, 15, call);
+    walks_run(fs, bytes, p, 15, call);
+    hard_middle_audited(fs, ops, clock, neg, word, trial, guard, inc, reader, board);
+    let q = trial_store_hard(fs, bytes, neg, ones_at(fs, trial), slots, hard, call);
+    let r = trial_hard_receipt(p.l[8], p.l[0], p.l[1]);
+    p.chain(fs, bytes, 15, call, r.steps);
+    p.chain(fs, bytes, 15, call, r.steps + 2);
+    q
 }
 }
