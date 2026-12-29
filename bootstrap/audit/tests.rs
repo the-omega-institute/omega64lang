@@ -1894,6 +1894,24 @@ fn machine_local_instruction_uses_the_selected_slots_and_decimal_bytes() {
 }
 
 #[test]
+fn machine_call_uses_the_resolved_name_and_consecutive_stack_slots() {
+    use omega64lang_core::audit_rules::append_machine_call;
+
+    let mut bytes = b"prefix\n".to_vec();
+    assert_eq!(append_machine_call(&mut bytes, b"zero", 3, 0, 128), Some(4));
+    assert_eq!(append_machine_call(&mut bytes, b"choose", 13, 3, 128), Some(11));
+    assert_eq!(&bytes, b"prefix\nlet s3=zero();\nlet s10=choose(s10,s11,s12,);\n");
+
+    assert_eq!(append_machine_call(&mut bytes, b"one", 128, 1, 128), Some(128));
+    assert!(bytes.ends_with(b"let s127=one(s127,);\n"));
+    let before = bytes.clone();
+    for (depth, args, limit) in [(1, 2, 128), (128, 0, 128), (129, 2, 128), (usize::MAX, 0, usize::MAX)] {
+        assert_eq!(append_machine_call(&mut bytes, b"call", depth, args, limit), None);
+        assert_eq!(bytes, before);
+    }
+}
+
+#[test]
 fn machine_validation_checks_operand_order_and_row_wrapper() {
     let predicates = include_bytes!("../predicates.o64");
     let machine = include_str!("../machine.o64");
@@ -1904,7 +1922,12 @@ fn machine_validation_checks_operand_order_and_row_wrapper() {
     };
     check(machine, native, &target).unwrap();
 
-    for (old, new) in [("let s0=r1;", "let s0=r2;"), ("let s0=0u64;", "let s0=1u64;")] {
+    for (old, new) in [
+        ("let s0=r1;", "let s0=r2;"),
+        ("let s0=0u64;", "let s0=1u64;"),
+        ("=m_valid(s0,s1,s2,s3,);", "=m_vxlid(s0,s1,s2,s3,);"),
+        ("=m_valid(s0,s1,s2,s3,);", "=m_valid(s1,s0,s2,s3,);"),
+    ] {
         let changed = target.replacen(old, new, 1);
         assert_ne!(target, changed);
         let reference = target.as_bytes().iter().zip(changed.as_bytes())
@@ -1912,6 +1935,7 @@ fn machine_validation_checks_operand_order_and_row_wrapper() {
         let error = check(machine, native, &changed).unwrap_err();
         assert!(error.contains(&format!("byte {reference}:")), "{error}");
     }
+    check(machine, native, &target).unwrap();
 
     let rewired = machine.replace("x 1 minus y div return", "y 1 minus x div return");
     assert_ne!(rewired, machine);

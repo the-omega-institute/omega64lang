@@ -526,6 +526,70 @@ pub fn append_machine_local(
     Some(next)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn machine_arguments(start: int, end: int) -> Seq<u8>
+    decreases end - start,
+{
+    if start >= end {
+        Seq::empty()
+    } else {
+        machine_arguments(start, end - 1)
+            + b"s"@ + crate::business_render::decimal((end - 1) as u64) + b","@
+    }
+}
+
+pub open spec fn machine_call_head(name: Seq<u8>, start: usize) -> Seq<u8> {
+    b"let s"@ + crate::business_render::decimal(start as u64) + b"="@ + name + b"("@
+}
+}
+
+/// Render the parser-selected function and the contiguous argument slots it consumes.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_some() <==> args <= depth <= limit && depth as int - args < limit,
+        result.is_some() ==> result.unwrap() as int == depth as int - args + 1,
+        ext_equal(final(out)@, match result {
+            Some(next) => old(out)@ + machine_call_head(name@, (next - 1) as usize)
+                + machine_arguments(next as int - 1, depth as int) + b");\n"@,
+            None => old(out)@,
+        }),
+))]
+pub fn append_machine_call(
+    out: &mut alloc::vec::Vec<u8>,
+    name: &[u8],
+    depth: usize,
+    args: usize,
+    limit: usize,
+) -> Option<usize> {
+    use crate::business_render::{append, write_decimal};
+    if depth > limit {
+        return None;
+    }
+    let next = stack_after(depth, args, 1, limit)?;
+    let start = next - 1;
+    append(out, b"let s");
+    write_decimal(out, start as u64);
+    append(out, b"=");
+    append(out, name);
+    append(out, b"(");
+    let mut slot = start;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant start <= slot <= depth,
+            out@ == old(out)@ + machine_call_head(name@, start)
+                + machine_arguments(start as int, slot as int),
+        decreases depth - slot,
+    ))]
+    while slot < depth {
+        append(out, b"s");
+        write_decimal(out, slot as u64);
+        append(out, b",");
+        slot += 1;
+    }
+    append(out, b");\n");
+    Some(next)
+}
+
 /// Append one binary instruction to the exact byte stream later compared with
 /// the generated prefix. Both reading a and writing the result use left.
 #[cfg_attr(verus_keep_ghost, verus_spec(

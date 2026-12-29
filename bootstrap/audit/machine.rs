@@ -3,7 +3,7 @@
 
 use super::source::{self, Kind, PRIMITIVES, REQUIRE_ROW, SHOW_ROW, VALUE_LIMIT};
 use omega64lang_core::audit_rules::{
-    append_machine_local, append_word_instruction, word_lowering, WORD_RULES,
+    append_machine_call, append_machine_local, append_word_instruction, word_lowering, WORD_RULES,
 };
 use std::io::Write as _;
 
@@ -22,7 +22,7 @@ pub(super) fn bind_machine(target: &[u8]) -> Result<(), String> {
 
 /// Reconstruct each target instruction from source identity and stack slots.
 /// This uses the audit parser's resolved calls and checked control structure.
-// verus-boundary badbe8777ffc1b19cd3f944eafbcdfba52721d177edbf32e6ca862f76e3edebc 独立解析机器和包装，调用已证的局部及二元指令写入，串接其余目标语句，再比较实际前缀。
+// verus-boundary 44f3204055ae629ef55447d5d8e74bc670df58fd248971777a61bee41b6bdf9a 独立解析机器和包装，调用已证的局部、调用及二元指令写入，串接其余目标语句，再比较实际前缀。
 pub(super) fn validate(
     predicates: &[u8],
     machine: &[u8],
@@ -46,8 +46,7 @@ pub(super) fn validate(
         .iter()
         .map(|function| source::function_name(&source, function))
         .collect::<Result<Vec<_>, _>>()?;
-    // Local and binary instructions use the checked operand stack and
-    // instruction writers. Other instructions follow the parsed graph.
+    // Local instructions, calls and binary operations use the checked operand stack.
     let mut expected = HEADER.as_bytes().to_vec();
     for (function, name) in functions.iter().zip(&names) {
         write!(expected, "fn {name}(").unwrap();
@@ -72,14 +71,17 @@ pub(super) fn validate(
                         ))?;
                 }
                 Kind::Call(callee) => {
-                    let argc = functions[callee].args;
-                    depth -= argc;
-                    write!(expected, "let s{depth}={}(", names[callee]).unwrap();
-                    for arg in depth..depth + argc {
-                        write!(expected, "s{arg},").unwrap();
-                    }
-                    expected.extend_from_slice(b");\n");
-                    depth += 1;
+                    depth = append_machine_call(
+                        &mut expected,
+                        names[callee].as_bytes(),
+                        depth,
+                        functions[callee].args,
+                        VALUE_LIMIT,
+                    )
+                    .ok_or_else(|| format!(
+                        "machine source byte {}: call stack depth differs",
+                        instruction.pos
+                    ))?;
                 }
                 Kind::Op(op) => {
                     if op < WORD_RULES.len() {
