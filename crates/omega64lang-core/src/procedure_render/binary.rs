@@ -1,5 +1,6 @@
 //! Generated operations 0 through 27 on the same stack, heap and buffer views.
-//! Accesses and edits assume mode 3, no pending table load and enough frame operands.
+//! The replay access and edit contracts use mode 3. A successful ordinary Len
+//! also has a pure-read contract on the logical buffer, with no pending table load.
 //! Each modeled fault corresponds to the first diagnostic followed by exit.
 #![allow(unused_mut, unused_variables, unused_assignments, dead_code)]
 use super::{H,packed,correspondence};
@@ -66,6 +67,15 @@ spec fn ready(&self)->bool {
     &&& forall|j:int| 0<=j<self.heap@.len() ==> #[trigger] self.heap@[j]@.len()<=usize::MAX
 }
 spec fn good(&self,x:u64)->bool {0<x<self.heap@.len()}
+spec fn ordinary_len_input(&self)->bool {
+    &&& self.mode==0 && self.table==0 && self.fault==0
+    &&& 0<self.stack@.len()<=16384 && self.valid(self.stack@.last())
+}
+pub(super) open spec fn ordinary_len_read(&self,end:&H)->bool {
+    &&& self.env(end) && end.heap==self.heap && end.heap@==self.heap@
+    &&& end.fault==0 && end.fuel as int+3==self.fuel
+    &&& end.stack@==self.stack@.drop_last().push(self.view_cells(self.stack@.last()).len() as u64)
+}
 spec fn halted(&self,e:&H)->bool {
     let x=self.stack@.last();
     &&& e.files==self.files && e.name==self.name
@@ -2261,7 +2271,7 @@ let s0=self.p(s0,);
 let a=s0;let _=a;
 let s0=0u64;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).ready(),old(self).stack@.len()>0, ensures old(self).env(final(self)), final(self).heap==old(self).heap,final(self).heap@==old(self).heap@, final(self).fault==(if old(self).fuel==0 {1u8} else if old(self).good(old(self).stack@.last()) {0u8} else {8u8}), final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1}, final(self).fault==0 ==> out==old(self).stack@.last() && old(self).valid(out), final(self).stack@==(if old(self).fuel==0 {old(self).stack@}else{old(self).stack@.drop_last()}), ))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires old(self).ready() || old(self).ordinary_len_input(),old(self).stack@.len()>0, ensures old(self).env(final(self)), final(self).heap==old(self).heap,final(self).heap@==old(self).heap@, final(self).fault==(if old(self).fuel==0 {1u8} else if old(self).good(old(self).stack@.last()) {0u8} else {8u8}), final(self).fuel as int==if old(self).fuel==0 {0int}else{old(self).fuel-1}, final(self).fault==0 ==> out==old(self).stack@.last() && old(self).valid(out), final(self).stack@==(if old(self).fuel==0 {old(self).stack@}else{old(self).stack@.drop_last()}), ))]
 fn handle(&mut self,)->u64{
 let mut r0=0u64;
 let s0=self.take();
@@ -2300,7 +2310,7 @@ let a=s0;self.table=a;
 }
 let s0=r0;
 s0}
-#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> old(self).ready() && arity(r0)<=old(self).stack@.len(),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 ==> old(self).ran(final(self),r0),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => requires r0<=27,25<=r0<=26 ==> 4<=old(self).stack@.len(),r0==24 ==> old(self).save_ready(),r0==23 ==> old(self).ready() && 0<old(self).stack@.len(),r0==19 ==> old(self).bounded() && 3<=old(self).stack@.len(),16<=r0<=21 ==> old(self).bounded() && 2<=old(self).stack@.len(),13<=r0<=15 ==> arity(r0)<=old(self).stack@.len() && (old(self).ready() || (r0==13 && old(self).ordinary_len_input() && 3<=old(self).fuel)),old(self).fault==0,old(self).stack@.len()<=16384,r0==12 ==> old(self).admissible(),ensures r0==27 ==> old(self).read_mode(final(self)),25<=r0<=26 ==> old(self).changed(final(self),r0),r0==24 ==> old(self).stored(final(self)),r0==23 ==> old(self).halted(final(self)),r0==22 ==> old(self).dropped(final(self)),r0==21 ==> old(self).printed(final(self)),r0==20 ==> old(self).equal_result(final(self)),r0==19 ==> old(self).sliced(final(self)),16<=r0<=18 ==> old(self).edit_result(final(self),r0),r0<=15 ==> old(self).env(final(self)),13<=r0<=15 && old(self).ready() ==> old(self).ran(final(self),r0),r0==13 && old(self).ordinary_len_input() ==> old(self).ordinary_len_read(final(self)),r0<12 ==> effect(r0,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 && old(self).stack@.len()>=2 ==> physical_binary(r0 as usize,old(self).stack@,old(self).fuel,final(self).stack@,final(self).fuel,final(self).fault),r0<12 ==> final(self).heap@==old(self).heap@ && final(self).memory==old(self).memory,r0==12 ==> old(self).op12(final(self)),out==0,))]
 fn op(&mut self,mut r0:u64,)->u64{
 proof! { parts(self.stack@); }
 let mut r1=0u64;
