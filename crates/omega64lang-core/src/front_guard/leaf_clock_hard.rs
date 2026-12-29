@@ -11,8 +11,9 @@ use super::leaf_clock_code::{clock_audited, clock_code, last_id, prefix_id};
 use super::leaf_code::{ones_code, tail_shape};
 use super::leaf_clock_slots::{slots_args, slots_power_call, slots_power_receipt,
     slots_probe_general_call, slots_three_call, slots_three_receipt};
-use super::leaf_scalars::{at, binary_by, binary_of, branch, close, combine, enter, goes, goes_on, inner,
-    load, mark, moved, neg_goes, one, ones_call, ones_hits, store, when};
+use super::leaf_scalars::{at, binary_by, binary_of, both_bits, branch, close, combine, enter,
+    goes, goes_on, inner, load, mark, moved, neg_goes, one, ones_call, ones_hits, store,
+    used_call as proof_used_call, used_steps, used_ticks as proof_used_ticks, when};
 use super::leaf_walks::{goes_walks, literal, repeat, stores, stores_walks, walks, walks_back, walks_goes,
     walks_on, walks_run, yields_walks};
 use super::plain::*;
@@ -2299,6 +2300,559 @@ pub(super) proof fn trial_slots_graph_returns(fs: Seq<Function>, bytes: Seq<u8>,
     assert(crate::procedure::valid_row(fs, ops, slots as int, 317));
     assert(used < slots);
     trial_slots_loop_returns(fs, bytes, neg, slots, used, hard, p)
+}
+
+/// Number of source instructions in the selected bootstrap prefix.
+spec fn trial_setup_steps(x: u64, y: u64, count: u64) -> nat {
+    if count < 4 { 15 }
+    else if count == 4 { (41 + when(trial_start_exception(x,y), 3)) as nat }
+    else { (30 + when(count > 18, 3) + when(count > 21, 3)) as nat }
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_setup_guard(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
+    requires trial_start_code(fs, p.id, neg), p.pc == 0, p.l.len() == 14, p.x == Words::Empty,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let short = p.l[2] < 4;
+        &&& goes(fs, bytes, p, 11, q)
+        &&& q == (Plain { pc: if short { 42 } else { 7 }, l: p.l.update(10, bit(short)),
+            paid: p.paid + 16, ..p })
+    }),
+{
+    reveal(trial_start_code);
+    let short = p.l[2] < 4;
+    let a = kept_by(fs, bytes, p, 2, 4, 11, 10);
+    let b = load(fs, bytes, a, 10);
+    neg_goes(fs, bytes, neg, b, Words::Empty, bit(short));
+    assert(bit(bit(short) == 0) == bit(!short));
+    let c = gave(b, bit(!short), Words::Empty, b.paid + 7);
+    let q = branch(fs, bytes, c, 42, bit(!short), Words::Empty);
+    goes_on(fs, bytes, p, 4, a, 1, b);
+    goes_on(fs, bytes, p, 5, b, 5, c);
+    goes_on(fs, bytes, p, 10, c, 1, q);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_set_preset(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
+    requires trial_start_code(fs, p.id, neg), p.pc == 7, p.l.len() == 14, p.x == Words::Empty,
+    ensures ({
+        let count = p.l[2];
+        let s = if count > 21 { 57088u64 } else if count > 18 { 24320u64 } else { 20224u64 };
+        &&& goes(fs, bytes, p, (10 + when(count > 18, 3) + when(count > 21, 3)) as nat, q)
+        &&& q == (Plain { pc: 23, l: p.l.update(8,s),
+            paid: p.paid + 16 + when(count > 18, 2) + when(count > 21, 2), ..p })
+    }),
+{
+    reveal(trial_start_code);
+    let count = p.l[2];
+    let a = moved(p, 2, Words::Empty, p.l.update(8,20224), 2);
+    assert(goes(fs, bytes, p, 2, a)) by { reveal_with_fuel(goes, 3); }
+    let b = moved(a, 3, one(bit(count > 18)), a.l, 6);
+    assert(goes(fs, bytes, a, 3, b)) by { reveal_with_fuel(goes, 4); }
+    let c = branch(fs, bytes, b, 16, bit(count > 18), Words::Empty);
+    goes_on(fs, bytes, p, 2, a, 3, b);
+    goes_on(fs, bytes, p, 5, b, 1, c);
+    let d = if count > 18 {
+        let out = moved(c, 3, Words::Empty, c.l.update(8,24320), 2);
+        assert(goes(fs, bytes, c, 3, out)) by { reveal_with_fuel(goes, 4); }
+        goes_on(fs, bytes, p, 6, c, 3, out);
+        out
+    } else { c };
+    let i = (6 + when(count > 18, 3)) as nat;
+    let e = moved(d, 3, one(bit(count > 21)), d.l, 6);
+    assert(goes(fs, bytes, d, 3, e)) by { reveal_with_fuel(goes, 4); }
+    let f = branch(fs, bytes, e, 23, bit(count > 21), Words::Empty);
+    goes_on(fs, bytes, p, i, d, 3, e);
+    goes_on(fs, bytes, p, i + 3, e, 1, f);
+    if count <= 21 {
+        assert(f.l =~= p.l.update(8, if count > 18 { 24320u64 } else { 20224u64 }));
+        return f;
+    }
+    let q = moved(f, 3, Words::Empty, f.l.update(8,57088), 2);
+    assert(goes(fs, bytes, f, 3, q)) by { reveal_with_fuel(goes, 4); }
+    goes_on(fs, bytes, p, i + 4, f, 3, q);
+    assert(q.l =~= p.l.update(8,57088));
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_exception_goes(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
+    requires trial_start_code(fs, p.id, neg), p.pc == 23, p.l.len() == 14, p.x == Words::Empty,
+    ensures ({
+        let four = p.l[2] == 4;
+        let hit = four && trial_start_exception(p.l[0],p.l[1]);
+        &&& goes(fs, bytes, p, (5 + when(four, 11) + when(hit, 3)) as nat, q)
+        &&& q == (Plain { pc: 42, l: if hit { p.l.update(8,18176) } else { p.l },
+            paid: p.paid + 7 + when(four, 22) + when(hit,2), ..p })
+    }),
+{
+    reveal(trial_start_code);
+    let four = p.l[2] == 4;
+    let a = binary_by(fs, bytes, p, 2, 4, 10);
+    let b = branch(fs, bytes, a, 41, bit(four), Words::Empty);
+    goes_on(fs, bytes, p, 3, a, 1, b);
+    if !four {
+        let q = close(fs, bytes, b);
+        goes_on(fs, bytes, p, 4, b, 1, q);
+        return q;
+    }
+    let c = binary_by(fs, bytes, b, 1, 9223372036854775809, 10);
+    let d = binary_of(fs, bytes, c, 0, 1, 1);
+    let e = moved(d, 2, Words::Put(bit(p.l[0].wrapping_sub(p.l[1]) == 4611686018427387905),
+        Box::new(c.x)), d.l, 5);
+    assert(goes(fs, bytes, d, 2, e)) by { reveal_with_fuel(goes, 3); }
+    let h1 = p.l[1] == 9223372036854775809;
+    let h2 = p.l[0].wrapping_sub(p.l[1]) == 4611686018427387905;
+    let test = combine(fs, bytes, e, 7, bit(h1), bit(h2), Words::Empty);
+    both_bits(h1,h2);
+    let f = branch(fs, bytes, test, 40, bit(h1 && h2), Words::Empty);
+    goes_on(fs, bytes, p, 4, b, 3, c);
+    goes_on(fs, bytes, p, 7, c, 3, d);
+    goes_on(fs, bytes, p, 10, d, 2, e);
+    goes_on(fs, bytes, p, 12, e, 1, test);
+    goes_on(fs, bytes, p, 13, test, 1, f);
+    let g = if h1 && h2 {
+        let out = moved(f, 3, Words::Empty, f.l.update(8,18176), 2);
+        assert(goes(fs, bytes, f, 3, out)) by { reveal_with_fuel(goes, 4); }
+        goes_on(fs, bytes, p, 14, f, 3, out);
+        out
+    } else { f };
+    let h = close(fs, bytes, g);
+    let q = close(fs, bytes, h);
+    let n = (14 + when(h1 && h2, 3)) as nat;
+    goes_on(fs, bytes, p, n, g, 1, h);
+    goes_on(fs, bytes, p, n + 1, h, 1, q);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_setup(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, p: Plain) -> (q: Plain)
+    requires trial_start_code(fs, p.id, neg), p.pc == 0, p.l.len() == 14, p.x == Words::Empty,
+        p.l[8] == 0, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (x,y,count) = (p.l[0],p.l[1],p.l[2]);
+        let l = p.l.update(10,bit(count < 4)).update(8,trial_start_mask(x,y,count)).update(3,x).update(4,y);
+        &&& goes(fs, bytes, p, trial_setup_steps(x,y,count), q)
+        &&& q == (Plain { pc: 46, l, paid: p.paid + trial_start_cost(x,y,count), ..p })
+    }),
+{
+    reveal(trial_start_code);
+    let q = trial_setup_guard(fs, bytes, neg, p);
+    let (x,y,count) = (p.l[0],p.l[1],p.l[2]);
+    let n: nat = if count < 4 { 11 } else {
+        (26 + when(count > 18, 3) + when(count > 21, 3)
+            + when(count == 4, 11) + when(count == 4 && trial_start_exception(x,y), 3)) as nat
+    };
+    let start = if count < 4 { q } else {
+        let a = trial_set_preset(fs, bytes, neg, q);
+        let b = trial_exception_goes(fs, bytes, neg, a);
+        let m = (10 + when(count > 18, 3) + when(count > 21, 3)) as nat;
+        goes_on(fs, bytes, p, 11, q, m, a);
+        goes_on(fs, bytes, p, 11 + m, a, (5 + when(count == 4, 11)
+            + when(count == 4 && trial_start_exception(x,y), 3)) as nat, b);
+        b
+    };
+    let out = moved(start, 4, Words::Empty, start.l.update(3,x).update(4,y), 4);
+    assert(goes(fs, bytes, start, 4, out)) by { reveal_with_fuel(goes, 5); }
+    goes_on(fs, bytes, p, n, start, 4, out);
+    assert(out.l =~= p.l.update(10,bit(count < 4)).update(8,trial_start_mask(x,y,count)).update(3,x).update(4,y));
+    out
+}
+
+/// The same first-scan guard as the proper scan, on the separate divisor b.
+#[verifier::spinoff_prover]
+proof fn trial_first_guard(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, used: usize, p: Plain) -> (q: Plain)
+    requires final_scan_code(fs, p.id, neg, used), p.pc == 46, p.l.len() == 14, p.x == Words::Empty,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let zero = p.l[4] == 0;
+        &&& goes(fs, bytes, p, if zero { 9nat } else { 8nat }, q)
+        &&& q == (Plain { pc: if zero { 132 } else { 52 }, paid: p.paid + 10, ..p })
+    }),
+{
+    reveal(final_scan_code);
+    let head = stepped(fs, bytes, p);
+    let arg = load(fs, bytes, head, 4);
+    let test = bit(p.l[4] == 0);
+    neg_goes(fs, bytes, neg, arg, Words::Empty, p.l[4]);
+    let after = gave(arg, test, Words::Empty, arg.paid + 7);
+    let next = branch(fs, bytes, after, 52, test, Words::Empty);
+    goes_on(fs, bytes, p, 1, head, 1, arg);
+    goes_on(fs, bytes, p, 2, arg, 5, after);
+    goes_on(fs, bytes, p, 7, after, 1, next);
+    if p.l[4] != 0 { return next; }
+    let q = stepped(fs, bytes, next);
+    goes_on(fs, bytes, p, 8, next, 1, q);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_first_restore(fs: Seq<Function>, bytes: Seq<u8>, used: usize, p: Plain) -> (q: Plain)
+    requires clock_final_code(fs, p.id, used), p.pc == 52, p.l.len() == 14, p.x == Words::Empty,
+        p.l[4] != 0,
+    ensures ({
+        let b = p.l[4];
+        let n = crate::division_proof::trial_word(p.l[3],b,0);
+        let short = p.l[10] != 0;
+        &&& goes(fs, bytes, p, 18, q)
+        &&& q == (Plain { pc: if short { 70 } else { 78 }, l: p.l.update(6,n).update(7,n.wrapping_sub(b)),
+            paid: p.paid + 36, ..p })
+    }),
+{
+    reveal(clock_final_code);
+    let a = p.l[3];
+    let b = p.l[4];
+    let start = binary_by(fs, bytes, p, 3, 1, 6);
+    let divisor = load(fs, bytes, start, 4);
+    let rem = divide(fs, bytes, divisor, 4, a >> 1, b, Words::Empty);
+    let v = ((a >> 1u64) % b) << 1u64;
+    let w = a & 1u64;
+    let hi = moved(rem, 2, one(v), p.l, 5);
+    assert(goes(fs, bytes, rem, 2, hi)) by { reveal_with_fuel(goes, 3); }
+    let lo = binary_by(fs, bytes, hi, 3, 1, 7);
+    let merged = combine(fs, bytes, lo, 8, v, w, Words::Empty);
+    let n = crate::division_proof::trial_word(a,b,0);
+    let z = a >> 0u64;
+    assert(z == a) by (bit_vector) requires z == a >> 0u64;
+    assert(n == ((((z >> 1u64) % b) << 1u64) | (z & 1u64)));
+    assert(n == v | w);
+    let put = store(fs, bytes, merged, 6, n, Words::Empty);
+    let sub = kept(fs, bytes, put, 6, 4, 1, 7);
+    let flag = load(fs, bytes, sub, 10);
+    let q = branch(fs, bytes, flag, 78, p.l[10], Words::Empty);
+    goes_on(fs, bytes, p, 3, start, 1, divisor);
+    goes_on(fs, bytes, p, 4, divisor, 1, rem);
+    goes_on(fs, bytes, p, 5, rem, 2, hi);
+    goes_on(fs, bytes, p, 7, hi, 3, lo);
+    goes_on(fs, bytes, p, 10, lo, 1, merged);
+    goes_on(fs, bytes, p, 11, merged, 1, put);
+    goes_on(fs, bytes, p, 12, put, 4, sub);
+    goes_on(fs, bytes, p, 16, sub, 1, flag);
+    goes_on(fs, bytes, p, 17, flag, 1, q);
+    q
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_first_used(fs: Seq<Function>, bytes: Seq<u8>, used: usize, p: Plain) -> (q: Plain)
+    requires clock_final_code(fs, p.id, used), p.pc == 70, p.l.len() == 14, p.x == Words::Empty,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (sel,n,b,d) = (p.l[8],p.l[6],p.l[4],p.l[7]);
+        let r = used_bits(sel,n,b,d,8);
+        &&& p.run(fs, bytes, 7 + used_steps(n,b,d)) == Turn::Go(q)
+        &&& q == (Plain { pc: 116, l: p.l.update(8,r), paid: p.paid + 6 + proof_used_ticks(n,b,d), ..p })
+    }),
+{
+    reveal(clock_final_code);
+    let (sel,n,b,d) = (p.l[8],p.l[6],p.l[4],p.l[7]);
+    let a = load(fs, bytes, p, 8);
+    let b1 = load(fs, bytes, a, 6);
+    let c = load(fs, bytes, b1, 4);
+    let e = load(fs, bytes, c, 7);
+    let call = literal(fs, bytes, e, 8);
+    goes_on(fs, bytes, p, 1, a, 1, b1);
+    goes_on(fs, bytes, p, 2, b1, 1, c);
+    goes_on(fs, bytes, p, 3, c, 1, e);
+    goes_on(fs, bytes, p, 4, e, 1, call);
+    goes_walks(fs, bytes, p, 5, call);
+    walks_run(fs, bytes, p, 5, call);
+    proof_used_call(fs, bytes, used, call, Words::Empty, sel,n,b,d,8);
+    let r = used_bits(sel,n,b,d,8);
+    let resumed = gave(call, r, Words::Empty, call.paid + proof_used_ticks(n,b,d));
+    let saved = store(fs, bytes, resumed, 8, r, Words::Empty);
+    let q = stepped(fs, bytes, saved);
+    goes_on(fs, bytes, resumed, 1, saved, 1, q);
+    goes_walks(fs, bytes, resumed, 2, q);
+    walks_run(fs, bytes, resumed, 2, q);
+    p.chain(fs, bytes, 5, call, used_steps(n,b,d));
+    p.chain(fs, bytes, 5 + used_steps(n,b,d), resumed, 2);
+    q
+}
+
+spec fn trial_first_flags_steps(n: u64, b: u64) -> nat {
+    let d = n.wrapping_sub(b);
+    let common = n & b;
+    let only = n ^ common;
+    let keep = only & d;
+    (41 + (5 * (when(keep != 0,1) + when(only ^ keep != 0,1) + when(common & d != 0,1)))) as nat
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_first_marks(fs: Seq<Function>, bytes: Seq<u8>, used: usize, p: Plain) -> (q: Plain)
+    requires clock_final_code(fs, p.id, used), p.pc == 78, p.l.len() == 14, p.x == Words::Empty,
+        p.l[7] == p.l[6].wrapping_sub(p.l[4]),
+    ensures ({
+        let (n,b,d) = (p.l[6],p.l[4],p.l[7]);
+        let c = n & b;
+        let o = n ^ c;
+        let k = o & d;
+        let s = if k != 0 {p.l[8] | 4096} else {p.l[8]};
+        let s = if o ^ k != 0 {s | 8192} else {s};
+        let s = if c & d != 0 {s | 32768} else {s};
+        &&& goes(fs, bytes, p, (trial_first_flags_steps(n,b) - 18) as nat, q)
+        &&& q == (Plain { pc: 116, l: p.l.update(11,c).update(12,o).update(13,k).update(8,s),
+            paid: p.paid + clock_final_ticks(n,b,false) - 36, ..p })
+    }),
+{
+    reveal(clock_final_code);
+    let a = kept(fs, bytes, p, 6, 4, 7, 11);
+    let b = kept(fs, bytes, a, 6, 11, 9, 12);
+    let c = kept(fs, bytes, b, 12, 7, 7, 13);
+    let d = load(fs, bytes, c, 13);
+    let keep = c.l[13];
+    let e = mark(fs, bytes, d, 8, 4096, keep, Words::Empty);
+    let f = binary_of(fs, bytes, e, 12, 13, 9);
+    let only = c.l[12] ^ keep;
+    let g = mark(fs, bytes, f, 8, 8192, only, Words::Empty);
+    let h = binary_of(fs, bytes, g, 11, 7, 7);
+    let both = c.l[11] & c.l[7];
+    let i = mark(fs, bytes, h, 8, 32768, both, Words::Empty);
+    let q = close(fs, bytes, i);
+    let j = when(keep != 0, 5);
+    let m = when(only != 0, 5);
+    let n = when(both != 0, 5);
+    goes_on(fs, bytes, p, 4, a, 4, b);
+    goes_on(fs, bytes, p, 8, b, 4, c);
+    goes_on(fs, bytes, p, 12, c, 1, d);
+    goes_on(fs, bytes, p, 13, d, (1 + j) as nat, e);
+    goes_on(fs, bytes, p, (14 + j) as nat, e, 3, f);
+    goes_on(fs, bytes, p, (17 + j) as nat, f, (1 + m) as nat, g);
+    goes_on(fs, bytes, p, (18 + j + m) as nat, g, 3, h);
+    goes_on(fs, bytes, p, (21 + j + m) as nat, h, (1 + n) as nat, i);
+    goes_on(fs, bytes, p, (22 + j + m + n) as nat, i, 1, q);
+    assert(q.l =~= c.l.update(8,q.l[8]));
+    q
+}
+
+spec fn trial_first_receipt(sel: u64, a: u64, b: u64, short: bool) -> Scan {
+    let n = crate::division_proof::trial_word(a,b,0);
+    let d = n.wrapping_sub(b);
+    Scan {
+        value: clock_final_bits(sel,a,b,short),
+        steps: if short { 25 + used_steps(n,b,d) } else { trial_first_flags_steps(n,b) },
+        ticks: if short { 42 + proof_used_ticks(n,b,d) } else { clock_final_ticks(n,b,false) },
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_first_visit(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, used: usize, p: Plain) -> (q: Plain)
+    requires final_scan_code(fs, p.id, neg, used), p.pc == 46, p.l.len() == 14, p.x == Words::Empty,
+        p.l[4] != 0, 0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let r = trial_first_receipt(p.l[8],p.l[3],p.l[4],p.l[10] != 0);
+        &&& p.run(fs, bytes, 8 + r.steps) == Turn::Go(q)
+        &&& q == (Plain { pc: 116, l: q.l, paid: p.paid + 10 + r.ticks, ..p })
+        &&& q.l.len() == 14 && q.l[8] == r.value
+        &&& forall |i: int| 0 <= i < 14 && i != 6 && i != 7 && i != 8 && i != 11 && i != 12 && i != 13
+            ==> #[trigger] q.l[i] == p.l[i]
+    }),
+{
+    reveal(final_scan_code);
+    let g = trial_first_guard(fs, bytes, neg, used, p);
+    let restored = trial_first_restore(fs, bytes, used, g);
+    goes_on(fs, bytes, p, 8, g, 18, restored);
+    goes_walks(fs, bytes, p, 26, restored);
+    walks_run(fs, bytes, p, 26, restored);
+    let n = restored.l[6];
+    let b = restored.l[4];
+    let d = restored.l[7];
+    let q = if p.l[10] != 0 {
+        let z = trial_first_used(fs, bytes, used, restored);
+        p.chain(fs, bytes, 26, restored, 7 + used_steps(n,b,d));
+        z
+    } else {
+        let z = trial_first_marks(fs, bytes, used, restored);
+        let m = (trial_first_flags_steps(n,b) - 18) as nat;
+        goes_on(fs, bytes, p, 26, restored, m, z);
+        goes_walks(fs, bytes, p, 26 + m, z);
+        walks_run(fs, bytes, p, 26 + m, z);
+        z
+    };
+    q
+}
+
+spec fn trial_first_next(l: Seq<u64>) -> Seq<u64> {
+    let r = l[3] % l[4];
+    l.update(5,r).update(3,l[4]).update(4,r)
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_first_tail(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, used: usize, p: Plain) -> (q: Plain)
+    requires final_scan_code(fs, p.id, neg, used), p.pc == 116, p.l.len() == 14, p.x == Words::Empty,
+        p.l[4] != 0,
+    ensures ({
+        let done = p.l[8] == 65280;
+        &&& goes(fs, bytes, p, if done { 5nat } else { 13nat }, q)
+        &&& if done {
+            &&& q == moved(p, 5, one(65280), p.l, 8)
+            &&& at(fs, q, 0) == Return
+        } else {
+            &&& q == (Plain { pc: 46, l: trial_first_next(p.l), paid: p.paid + 18, ..p })
+            &&& q.l.len() == 14 && q.l[4] < p.l[4]
+        }
+    }),
+{
+    reveal(final_scan_code);
+    let done = p.l[8] == 65280;
+    let test = binary_by(fs, bytes, p, 8, 65280, 10);
+    let next = branch(fs, bytes, test, 123, bit(done), Words::Empty);
+    goes_on(fs, bytes, p, 3, test, 1, next);
+    if done {
+        let q = load(fs, bytes, next, 8);
+        goes_on(fs, bytes, p, 4, next, 1, q);
+        return q;
+    }
+    let a = load(fs, bytes, next, 3);
+    let b = load(fs, bytes, a, 4);
+    let r = p.l[3] % p.l[4];
+    let rem = divide(fs, bytes, b, 4, p.l[3], p.l[4], Words::Empty);
+    let saved = store(fs, bytes, rem, 5, r, Words::Empty);
+    let c = load(fs, bytes, saved, 4);
+    let d = store(fs, bytes, c, 3, p.l[4], Words::Empty);
+    let e = load(fs, bytes, d, 5);
+    let f = store(fs, bytes, e, 4, r, Words::Empty);
+    let q = repeat(fs, bytes, f, 46);
+    goes_on(fs, bytes, p, 4, next, 1, a);
+    goes_on(fs, bytes, p, 5, a, 1, b);
+    goes_on(fs, bytes, p, 6, b, 1, rem);
+    goes_on(fs, bytes, p, 7, rem, 1, saved);
+    goes_on(fs, bytes, p, 8, saved, 1, c);
+    goes_on(fs, bytes, p, 9, c, 1, d);
+    goes_on(fs, bytes, p, 10, d, 1, e);
+    goes_on(fs, bytes, p, 11, e, 1, f);
+    goes_on(fs, bytes, p, 12, f, 1, q);
+    vstd::arithmetic::div_mod::lemma_mod_bound(p.l[3] as int, p.l[4] as int);
+    q
+}
+
+spec fn trial_sweep(sel: u64, a: u64, b: u64, short: bool) -> (Scan, bool)
+    decreases b,
+{
+    if b == 0 { (Scan { value: sel, steps: 9, ticks: 10 }, false) }
+    else {
+        let r = trial_first_receipt(sel,a,b,short);
+        if r.value == 65280 { (r.after(13,18), true) }
+        else {
+            let (s, stop) = trial_sweep(r.value, b, a % b, short);
+            (s.after(21 + r.steps,28 + r.ticks), stop)
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn trial_sweep_walk(fs: Seq<Function>, bytes: Seq<u8>, neg: usize, used: usize, p: Plain) -> (q: Plain)
+    requires final_scan_code(fs, p.id, neg, used), p.pc == 46, p.l.len() == 14, p.x == Words::Empty,
+        0 <= p.depth, p.depth + p.id < 128,
+    ensures ({
+        let (r, stop) = trial_sweep(p.l[8],p.l[3],p.l[4],p.l[10] != 0);
+        &&& p.run(fs, bytes, r.steps) == Turn::Go(q)
+        &&& q == (Plain { pc: if stop { 121 } else { 132 }, l: q.l,
+            x: if stop { one(65280) } else { Words::Empty }, paid: p.paid + r.ticks, ..p })
+        &&& q.l.len() == 14 && q.l[8] == r.value
+        &&& q.l[0] == p.l[0] && q.l[1] == p.l[1] && q.l[2] == p.l[2] && q.l[9] == p.l[9]
+        &&& if stop { r.value == 65280 && at(fs, q, 0) == Return } else { q.l[4] == 0 }
+    }),
+    decreases p.l[4],
+{
+    let (sel,a,b,short) = (p.l[8],p.l[3],p.l[4],p.l[10] != 0);
+    if b == 0 {
+        let q = trial_first_guard(fs, bytes, neg, used, p);
+        goes_walks(fs, bytes, p, 9, q);
+        walks_run(fs, bytes, p, 9, q);
+        return q;
+    }
+    let visit = trial_first_visit(fs, bytes, neg, used, p);
+    let next = trial_first_tail(fs, bytes, neg, used, visit);
+    let r = trial_first_receipt(sel,a,b,short);
+    let n = if r.value == 65280 { 5nat } else { 13nat };
+    goes_walks(fs, bytes, visit, n, next);
+    walks_run(fs, bytes, visit, n, next);
+    p.chain(fs, bytes, 8 + r.steps, visit, n);
+    if r.value == 65280 { return next; }
+    let q = trial_sweep_walk(fs, bytes, neg, used, next);
+    let (tail, _) = trial_sweep(next.l[8], next.l[3], next.l[4], next.l[10] != 0);
+    p.chain(fs, bytes, 21 + r.steps, next, tail.steps);
+    q
+}
+
+/// Enter 90 and run its independent restoring-trial sweep to PC121 or PC132.
+#[verifier::spinoff_prover]
+proof fn trial_call_prefix(fs: Seq<Function>, bytes: Seq<u8>, trial: usize, neg: usize, used: usize,
+    p: Plain, x: Words, a: u64, b: u64, count: u64) -> (q: Plain)
+    requires trial_start_code(fs,trial,neg), final_scan_code(fs,trial,neg,used), calls(fs,p,trial),
+        p.x == Words::Put(count, Box::new(Words::Put(b, Box::new(Words::Put(a, Box::new(x)))))),
+    ensures ({
+        let (r, stop) = trial_sweep(trial_start_mask(a,b,count),a,b,count < 4);
+        let n = 1 + trial_setup_steps(a,b,count) + r.steps;
+        let t = 3 + trial_start_cost(a,b,count) + r.ticks;
+        &&& p.run(fs,bytes,n) == Turn::Go(q)
+        &&& q == inner(p,trial,x,if stop { 121 } else { 132 },
+            if stop { one(65280) } else { Words::Empty }, q.l, t)
+        &&& q.l.len() == 14 && q.l[0] == a && q.l[1] == b && q.l[2] == count && q.l[8] == r.value
+        &&& if stop { r.value == 65280 && at(fs,q,0) == Return } else { q.l[9] == 0 }
+    }),
+{
+    reveal(trial_start_code);
+    let args = seq![a,b,count];
+    let l = seq![a,b,count,0,0,0,0,0,0,0,0,0,0,0];
+    assert(top(p.x,3) == Some((args,x))) by {
+        reveal_with_fuel(top,4);
+        assert(top(p.x,3)->Some_0.0 =~= args);
+    }
+    let entry = enter(fs,bytes,p,x,trial,args,l);
+    assert(entry.depth + trial <= p.depth + p.id);
+    let head = trial_setup(fs,bytes,neg,entry);
+    let n = 1 + trial_setup_steps(a,b,count);
+    goes_on(fs,bytes,p,1,entry,trial_setup_steps(a,b,count),head);
+    goes_walks(fs,bytes,p,n,head);
+    walks_run(fs,bytes,p,n,head);
+    let q = trial_sweep_walk(fs,bytes,neg,used,head);
+    let (r,_) = trial_sweep(trial_start_mask(a,b,count),a,b,count < 4);
+    p.chain(fs,bytes,n,head,r.steps);
+    q
+}
+
+/// Start at the selected call of clock_trials and follow the actual small-count path.
+#[verifier::spinoff_prover]
+pub(super) proof fn trial_small_count_call_returns(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize,
+    p: Plain, x: Words, a: u64, b: u64, count: u64) -> (out: (Plain, Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), calls(fs, p, trial),
+        p.x == Words::Put(count, Box::new(Words::Put(b, Box::new(Words::Put(a, Box::new(x)))))),
+        count < 4,
+    ensures ({
+        let (cut, q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, (steps - 1) as nat) == Turn::Go(cut)
+        &&& p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& cut.id == trial && (cut.pc == 121 && at(fs, cut, 0) == Return
+            || cut.pc == 177 && at(fs, cut, 0) == Finish)
+        &&& cut.turn(fs, bytes) == Turn::Go(q)
+        &&& q.x is Put && q == gave(p, q.x->Put_0, x, q.paid)
+    }),
+{
+    reveal(clock_graph);
+    reveal(trial_graph);
+    let end = trial_call_prefix(fs, bytes, trial, neg, used_at(fs, trial), p, x, a, b, count);
+    let (first, stop) = trial_sweep(trial_start_mask(a, b, count), a, b, true);
+    let before = 1 + trial_setup_steps(a, b, count) + first.steps;
+    if stop {
+        let q = returned(fs, bytes, end, 65280);
+        assert(end.turn(fs, bytes) == Turn::Go(q)) by { reveal_with_fuel(goes, 2); }
+        assert(end.run(fs, bytes, 1) == Turn::Go(q)) by { reveal_with_fuel(Plain::run, 2); }
+        p.chain(fs, bytes, before, end, 1);
+        return (end, q, before + 1);
+    }
+
+    assert(end.depth + trial <= p.depth + p.id);
+    let (cut, q, remaining) =
+        trial_slots_graph_returns(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, end);
+    p.chain(fs, bytes, before, end, (remaining - 1) as nat);
+    p.chain(fs, bytes, before, end, remaining);
+    (cut, q, before + remaining)
 }
 
 }
