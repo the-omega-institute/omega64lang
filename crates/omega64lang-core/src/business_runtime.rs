@@ -509,6 +509,15 @@ fn run_field_index(line: &[u8]) -> Option<usize> {
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4 || i == 5);
+            reveal_strlit("stack: Vec::new(),");
+            reveal_strlit("heap: heap,");
+            reveal_strlit("bytes: [Vec::new(),Vec::new()],");
+            reveal_strlit("pending: Vec::new(),");
+            reveal_strlit("name: Vec::new(),");
+            reveal_strlit("files: ReplayOutputs{rust:None,nodes:None},");
+            let text = RUN_FIELDS@[i as int].0;
+            assert(vstd::string::is_ascii(text));
+            vstd::string::is_ascii_spec_bytes(text);
             assert(model@.len() > 0);
         }
         if let Some(_at) = first_marker(line, model, 0, line.len()) {
@@ -542,6 +551,7 @@ pub fn project_run_fields(body: &[u8]) -> Result<Vec<u8>, &'static str> {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             cursor <= body.len(), next_rule == spans.len(),
+            invalid == INVALID_RUN_FIELDS,
             out@.take(RUN_HEAD.spec_bytes().len() as int) == RUN_HEAD.spec_bytes(),
             RUN_HEAD.spec_bytes().len() <= out.len(),
             run_fields_written(body@, out@, spans, cursor as int),
