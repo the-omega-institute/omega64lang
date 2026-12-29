@@ -1695,12 +1695,24 @@ pub(super) proof fn trial_hard_101_receipt_bound(a: u64, b: u64, ha: u64, hb: u6
     }),
 {
     let l = hard_slots(0xdf00, a, b);
+    assert(l.len() == 16 && l[0] == 0xdf00) by {
+        reveal(hard_slots);
+        broadcast use vstd::array::group_array_axioms;
+    }
     let start = hard_prefix_receipt(l);
+    assert(start.slots.len() == 16) by {
+        reveal(hard_prefix_receipt);
+        broadcast use vstd::seq::group_seq_lemmas;
+    }
+    assert(start.slots[0] == 0xdf00) by {
+        reveal(hard_prefix_receipt);
+        broadcast use vstd::seq::group_seq_lemmas;
+        assert(0xdf00u64 | 4096 == 0xdf00) by (bit_vector);
+    }
     let receipt = trial_hard_receipt(0xdf00, a, b);
     let general = hard_general_receipt(l);
     let normal = hard_normal_receipt(0xdf00, a, b);
     assert(receipt.value == normal.value.unwrap() && receipt.ticks == normal.ticks);
-    assert(start.slots.len() == 16 && start.slots[0] == 0xdf00);
     if start.value.is_some() {
         assert(start.value == Some(0xdf00u64) && 0 <= start.ticks <= 86);
         assert(general == start && normal == start.after(9, 17));
@@ -1716,11 +1728,28 @@ pub(super) proof fn trial_hard_101_receipt_bound(a: u64, b: u64, ha: u64, hb: u6
         assert(next < u64::MAX) by (bit_vector) requires next == (a >> 1) >> cap;
     } else {
         assert(hb < 63) by (bit_vector) requires hb < 64, b >> hb == 1, b >> 63 == 0;
-        let total = 1int + cap + hb;
+        let first_shift = (1int + cap) as u64;
+        let total = first_shift as int + hb;
         assert(ha <= total <= 63);
         let shift = total as u64;
-        assert(next >> hb == a >> shift) by (bit_vector)
-            requires next == (a >> 1) >> cap, shift == 1 + cap + hb, shift <= 63;
+        assert(next == a >> first_shift) by (bit_vector)
+            requires next == (a >> 1) >> cap, first_shift == cap + 1, first_shift <= 63;
+        assert(next >> hb == a >> shift) by {
+            use vstd::arithmetic::div_mod::lemma_div_denominator;
+            use vstd::arithmetic::power2::{lemma_pow2_adds, lemma_pow2_pos, pow2};
+            use vstd::bits::lemma_u64_shr_is_div;
+
+            lemma_u64_shr_is_div(a, first_shift);
+            lemma_u64_shr_is_div(next, hb);
+            lemma_u64_shr_is_div(a, shift);
+            let first = first_shift as nat;
+            let second = hb as nat;
+            assert(shift as nat == first + second);
+            lemma_pow2_adds(first, second);
+            lemma_pow2_pos(first);
+            lemma_pow2_pos(second);
+            lemma_div_denominator(a as int, pow2(first) as int, pow2(second) as int);
+        }
         assert(a >> shift <= 1) by (bit_vector)
             requires ha <= shift < 64, a >> ha == 1;
         assert((b << 1) >> hb >= 2) by (bit_vector)
