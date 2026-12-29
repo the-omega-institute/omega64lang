@@ -3609,6 +3609,147 @@ proof fn short_board_table_ready(p: Plain)
     }
 }
 
+/// Read the same table entries in a projected heap and in the producer.
+proof fn short_board_retained_text(h: Seq<Seq<u64>>, z: ReplayHeap, t: u64,
+    keys: Seq<u64>, n: nat)
+    requires 0 < t < z.words().len() <= h.len(), n <= keys.len(),
+        forall |j: int| t <= j < z.words().len() ==> #[trigger] h[j] == z.words()[j]@,
+        forall |i: int| 0 <= i < keys.len() ==> {
+            let k = #[trigger] keys[i];
+            &&& k < z.words()[t as int]@.len()
+            &&& t < z.words()[t as int]@[k as int] < z.words().len()
+        },
+    ensures joined_text(h, sources(h, t, keys).take(n as int)) == cat_words(&z, t, keys, n),
+    decreases n,
+{
+    let s = sources(h, t, keys);
+    if n > 0 {
+        short_board_retained_text(h, z, t, keys, (n - 1) as nat);
+        assert(s.take(n as int).drop_last() =~= s.take(n - 1));
+        let k = keys[n - 1];
+        let src = z.words()[t as int]@[k as int];
+        assert(h[t as int] == z.words()[t as int]@);
+        assert(s.take(n as int).last() == src);
+        assert(h[src as int] == z.words()[src as int]@);
+    }
+}
+
+/// The fixed three-division digit suffix appends 144 cells before
+/// reading the producer's 1008-cell padding at table position 112.
+#[verifier::spinoff_prover]
+proof fn short_board_digit_text(h: Seq<Seq<u64>>, start: ReplayHeap, z: ReplayHeap, g: u64, t: u64)
+    requires 0 < g < t < start.words().len(), z.words().len() <= h.len(), built_pairs(start, z, t),
+        forall |j: int| t <= j < z.words().len() ==> #[trigger] h[j] == z.words()[j]@,
+    ensures ({
+        let s = sources(h, t, sum_slots(2, 1, 0, 8));
+        let digits = poured(h, g, s);
+        let pad = digits[digits[t as int][112] as int];
+        &&& digits == h.update(g as int, h[g as int] + sum_text(2, 1, 0, 8))
+        &&& poured_cells(h, g, s) == 144
+        &&& pad == sum_text(0, 0, 0, 56) && pad.len() == 1008
+    }),
+{
+    let keys = sum_keys(2, 1, 0, 4);
+    let slots = sum_slots(2, 1, 0, 8);
+    assert forall |i: int| 0 <= i < 4 implies #[trigger] slots[i] == keys[i] by {
+        let col = (2*i) as u64;
+        assert(col < 64);
+    }
+    assert(slots =~= keys);
+    pair_text(z, t, 2, 1, 0, 4, 4);
+    let s = sources(h, t, keys);
+    let base = start.words().len() as int;
+    let entries = z.words()[t as int]@;
+    assert(h[t as int] == entries);
+    assert forall |i: int| 0 <= i < keys.len() implies {
+        let k = #[trigger] keys[i];
+        &&& k < entries.len() && t < entries[k as int] < z.words().len()
+    } by {
+        assert(48 <= keys[i] < 112);
+        assert(entries[keys[i] as int] == base + keys[i] - 48);
+    }
+    assert forall |i: int| 0 <= i < s.len() implies held(h, #[trigger] s[i]) && s[i] != g by {
+        assert(s[i] == entries[keys[i] as int]);
+    }
+    assert(s.take(4) =~= s);
+    short_board_retained_text(h, z, t, keys, 4);
+    poured_apart(h, g, s);
+    sum_size(2, 1, 0, 8);
+    sum_size(0, 0, 0, 56);
+    assert(entries[112] == base + 64);
+    assert(t < base + 64 < z.words().len());
+    assert(h[base + 64] == z.words()[base + 64]@);
+}
+
+/// Bound the text appended by the board from the same producer as the digits.
+#[verifier::spinoff_prover]
+proof fn short_board_sound_text(h: Seq<Seq<u64>>, tables: ColumnCall, tail: SumSuffix,
+    sound: u64, sel: u64)
+    requires tables.next.active.slots.len() > 26, tail.start().heaps.len() > 0,
+        tail.exit().heaps.len() > 0, tables.clock_tables(tail),
+        ({
+            let u = tables.next.active.slots[26].value;
+            let z = tail.exit().heaps.last();
+            &&& 0 < sound < u < z.words().len() <= h.len()
+            &&& board_suffix(&tail.start().heaps.last(), u)
+            &&& forall |j: int| u <= j < z.words().len() ==> #[trigger] h[j] == z.words()[j]@
+        }),
+    ensures ({
+        let u = tables.next.active.slots[26].value;
+        let s = sources(h, u, board_slots(sel));
+        let text = board_text(board_flags(sel), 21);
+        &&& poured(h, sound, s) == h.update(sound as int, h[sound as int] + text)
+        &&& poured_cells(h, sound, s) <= 624
+    }),
+{
+    let u = tables.next.active.slots[26].value;
+    let z = tail.exit().heaps.last();
+    let keys = board_flags(sel);
+    let slots = board_slots(sel);
+    assert forall |i: int| 0 <= i < 21 implies #[trigger] slots[i] == keys[i] by {
+        assert(slots[i] == board_slot(sel, i));
+        if i < 20 {
+            assert(keys[i] == board_index(sel, i as u64));
+            assert(super::leaf_scalars::right(sel, i as u64) == sel >> (i as u64));
+        } else {
+            assert(i == 20 && slots[i] == 41 && keys[i] == 41);
+        }
+    }
+    assert(slots =~= keys);
+    tables.proof_entries(tail);
+    proof_text(z, u, sel, 21);
+    clock_keys(sel);
+    let entries = z.words()[u as int]@;
+    assert(h[u as int] == entries);
+    assert forall |i: int| 0 <= i < keys.len() implies {
+        let k = #[trigger] keys[i];
+        &&& k < entries.len() && u < entries[k as int] < z.words().len()
+    } by {
+        assert(div_key(keys[i], true));
+        assert(board_entry(z, u, keys[i]));
+    }
+    let s = sources(h, u, keys);
+    assert forall |i: int| 0 <= i < s.len() implies held(h, #[trigger] s[i]) && s[i] != sound by {
+        assert(s[i] == entries[keys[i] as int]);
+    }
+    assert(s.take(21) =~= s);
+    short_board_retained_text(h, z, u, keys, 21);
+    poured_apart(h, sound, s);
+}
+
+/// Transport a retained region to the plain projection used by the clock.
+proof fn short_board_project_retained(z: ReplayHeap, h: ReplayHeap, p: Plain, t: u64)
+    requires h.words().len() == p.h.len(), retains(&z, &h, t, z.words().len()),
+        forall |i: int| 0 <= i < p.h.len() ==> (#[trigger] h.words()[i])@ == p.h[i],
+    ensures z.words().len() <= p.h.len(),
+        forall |j: int| t <= j < z.words().len() ==> #[trigger] p.h[j] == z.words()[j]@,
+{
+    assert forall |j: int| t <= j < z.words().len() implies #[trigger] p.h[j] == z.words()[j]@ by {
+        assert(h.words()[j] == z.words()[j]);
+        assert(h.words()[j]@ == p.h[j]);
+    }
+}
+
 /// From selector entry to board return, use the retained heap of the
 /// original column-table producer, including the padding at index 112.
 #[verifier::spinoff_prover]
@@ -3636,6 +3777,13 @@ pub(super) proof fn short_board_table_returns(fs: Seq<Function>, bytes: Seq<u8>,
         &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
         &&& q == (Plain { h: q.h, used: q.used, ..leaves(p, 0, q.paid) })
         &&& q.paid - p.paid <= 18160
+        &&& (board_suffix(&suffix.start().heaps.last(), p.l[5]) ==> {
+            let g = p.l[2] as int;
+            let s = p.l[3] as int;
+            &&& q.used - p.used <= 1776 && q.h.len() == p.h.len()
+            &&& q.h[g] == (p.h[g] + sum_text(2, 1, 0, 8)) + sum_text(0, 0, 0, 56)
+            &&& forall |i: int| 0 <= i < p.h.len() && i != g && i != s ==> #[trigger] q.h[i] == p.h[i]
+        })
     }),
 {
     short_board_table_inputs(p, h, tables, suffix);
@@ -3656,6 +3804,26 @@ pub(super) proof fn short_board_table_returns(fs: Seq<Function>, bytes: Seq<u8>,
         reader, board, call);
     p.chain(fs, bytes, n, digits, 9);
     p.chain(fs, bytes, n + 9, call, tail);
+    if board_suffix(&suffix.start().heaps.last(), pairs) {
+        let start = suffix.start().heaps.last();
+        let original = suffix.exit().heaps.last();
+        short_board_project_retained(original, h, p, t);
+        short_board_digit_text(p.h, start, original, g, t);
+        assert(call.h.len() == p.h.len() && call.used == p.used + 1152);
+        assert forall |i: int| pairs <= i < original.words().len() implies
+            #[trigger] call.h[i] == original.words()[i]@ by {
+            assert(i != g && call.h[i] == p.h[i]);
+        }
+        short_board_sound_text(call.h, tables, suffix, sound, call.l[8]);
+        let rows = sources(call.h, pairs, board_slots(call.l[8]));
+        assert(q.h == poured(call.h, sound, rows));
+        assert(q.used == call.used + poured_cells(call.h, sound, rows));
+        assert(q.h[g as int] == call.h[g as int]);
+        assert forall |i: int| 0 <= i < p.h.len() && i != g && i != sound implies
+            #[trigger] q.h[i] == p.h[i] by {
+            assert(q.h[i] == call.h[i] && call.h[i] == p.h[i]);
+        }
+    }
     (q, n + 9 + tail)
 }
 
