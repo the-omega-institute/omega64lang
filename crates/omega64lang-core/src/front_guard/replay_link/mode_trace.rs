@@ -634,6 +634,113 @@ pub(super) proof fn mode_unfunded_scalar(fs: Seq<Function>, bytes: Seq<u8>, tota
     }
 }
 
+/// Streams 4 and 5 account for the difference between cell and byte totals.
+proof fn mode_live_bytes(h: Seq<alloc::vec::Vec<u64>>, mode: u64, n: nat)
+    requires mode != 3, n <= h.len(),
+    ensures crate::mode_heap::held(mode, h, n)
+        + (if n > 4 { 7 * h[4]@.len() as int } else { 0 })
+        + (if n > 5 { 7 * h[5]@.len() as int } else { 0 })
+        == 8 * crate::buffer_rules::cell_sum(h, n),
+    decreases n,
+{
+    if n > 0 {
+        mode_live_bytes(h, mode, (n - 1) as nat);
+    }
+}
+
+/// Compute the space debited between two balanced runtime states whose
+/// stream contents were preserved. Ordinary cells count eight bytes.
+pub(super) proof fn mode_free_delta(a: &ModeHeap, b: &ModeHeap)
+    requires a.valid(), b.valid(), a.balanced(), b.balanced(),
+        a.words()[4]@ == b.words()[4]@, a.words()[5]@ == b.words()[5]@,
+    ensures b.free() + 8 * (b.active() - a.active()) == a.free(),
+{
+    mode_live_bytes(a.words(), a.kind(), a.size());
+    mode_live_bytes(b.words(), b.kind(), b.size());
+}
+
+/// Settle an ordinary cat at its last-cell boundary after the operand
+/// and fuel checks. The host keeps the cells it has already appended.
+#[verifier::spinoff_prover]
+pub(super) proof fn mode_cat_capacity_edge(fs: Seq<Function>, bytes: Seq<u8>, total: int,
+    a: ModeMachine, b: ModeMachine, p: Plain, q: Plain, out: ModeAnswer,
+    dst: u64, src: u64, rest: Words)
+    requires mode_poised(fs, total, a, p), mode_host(fs, bytes, a, b, out),
+        super::leaf_scalars::at(fs, p, 0) == Kind::Op(17),
+        p.turn(fs, bytes) == Turn::Go(q), q.paid <= total,
+        p.pc + 1 < fs[p.id as int].code@.len(),
+        p.x == Words::Put(src, Box::new(Words::Put(dst, Box::new(rest)))),
+        5 < dst < p.h.len(), 5 < src < p.h.len(), src != dst,
+        p.h[src as int].len() > 0,
+        8 * (p.h[src as int].len() - 1) <= a.heap.free(),
+    ensures ({
+        let text = p.h[src as int];
+        if a.heap.free() >= 8 * text.len() {
+            &&& out == (ModeAnswer { told: Answer::Moved, fault: None })
+            &&& a.heap.appended(&b.heap, dst as int, text, Ok::<(), ModeFault>(()))
+            &&& b.heap.words()[dst as int]@ == p.h[dst as int] + text
+            &&& b.heap.free() + 8 * text.len() == a.heap.free()
+            &&& b.vm.frame.pc == a.vm.frame.pc + 1
+        } else {
+            &&& out == (ModeAnswer { told: Answer::Stopped, fault: Some(crate::mode_heap::MEMORY) })
+            &&& a.heap.appended(&b.heap, dst as int, text, Err::<(), ModeFault>(crate::mode_heap::MEMORY))
+            &&& b.heap.words()[dst as int]@ == p.h[dst as int] + text.drop_last()
+            &&& b.heap.active() + 1 == a.heap.active() + text.len()
+            &&& b.vm.frame == a.vm.frame
+        }
+    }),
+        b.vm.fuel + 3 == a.vm.fuel,
+        b.heap.valid() && b.heap.balanced(),
+{
+    let kind = Kind::Op(17);
+    let len = fs[p.id as int].code@.len() as usize;
+    let h = rebased(&a.heap);
+    let error = crate::mode_heap::MEMORY;
+    let cells = p.h[src as int];
+    let s = a.vm.stack;
+    crate::audit_rules::buffer_rows();
+    crate::buffer_rules::byte_units();
+    crate::mode_heap::memory_is_cells();
+    mode_taken(fs, bytes, total, a, p, q);
+    let (told, r) = choose |told: Result<(), crate::procedure::DataFault<ModeFault>>, r: Option<DispatchStatus>| {
+        &&& #[trigger] mode_buffered(kind, bytes, a, b, told)
+        &&& #[trigger] a.on(h).b.control(kind, len, b.on(h).b, finished(told), r)
+        &&& out == match r {
+            Some(v) => ModeAnswer { told: answer(v, b.vm), fault: None },
+            None => ModeAnswer { told: Answer::Stopped, fault: match told {
+                Err(crate::procedure::DataFault::Host(e)) => Some(e), _ => None } },
+        }
+    };
+    let w = choose |w: ModeResult| #[trigger] mode_completion(kind, bytes, a, b, w, told);
+    let args = s.subrange(s.len() - 2, s.len() as int);
+    assert(crate::mode_heap::mode_effect(kind, bytes, &a.heap, &b.heap, args, w));
+    reveal_with_fuel(stands, 3);
+    assert(args[0].value == dst && args[1].value == src);
+    poised_live(fs, total, a, p);
+    assert(a.heap.words()[src as int]@ == cells);
+    assert(a.heap.words()[dst as int]@ == p.h[dst as int]);
+    assert(!crate::mode_heap::streamed(a.heap.kind(), src as int));
+    assert(!crate::mode_heap::streamed(a.heap.kind(), dst as int));
+    let result = choose |result: Result<(), ModeFault>|
+        #[trigger] a.heap.appended(&b.heap, dst as int, cells, result) && w == crate::mode_heap::done(result);
+    let k = choose |k: int| #[trigger] a.heap.stopped(dst as int, cells, k, result)
+        && a.heap.paid(&b.heap, dst as int, k)
+        && a.heap.edited(&b.heap, dst as int, p.h[dst as int] + cells.take(k));
+    if a.heap.free() >= 8 * cells.len() {
+        assert(k == cells.len() && result == Ok::<(), ModeFault>(()));
+        assert(cells.take(k) =~= cells);
+        assert(told == Ok::<(), _>(()));
+        assert(r.is_some() && r.unwrap().0 == Ok(ReplayProgress::Moved));
+    } else {
+        assert(k == cells.len() - 1 && result == Err::<(), ModeFault>(error));
+        assert(cells.take(k) =~= cells.drop_last());
+        assert(told == Err::<(), _>(crate::procedure::DataFault::Host(error)));
+    }
+    assert(w != Err::<Option<ReplayWord>, ModeFault>(ModeFault::Buffer(
+        crate::procedure::BufferFault::Heap(crate::buffer_rules::HeapFault::Handles))));
+    crate::mode_heap::mode_step_valid(kind, bytes, &a.heap, &b.heap, args, w);
+}
+
 /// The transfer. Nothing is assumed about the outcome on the runtime heap.
 pub(super) proof fn mode_carry(fs: Seq<Function>, bytes: Seq<u8>, total: int, a: ModeMachine, p: Plain, n: nat)
     requires mode_poised(fs, total, a, p), p.fits(fs, bytes, n), match p.run(fs, bytes, n) {
@@ -804,6 +911,37 @@ pub(super) proof fn safe_chain(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: n
     if n > 0 {
         if let Turn::Go(r) = p.turn(fs, bytes) { safe_chain(fs, bytes, r, (n - 1) as nat, q, k); }
     }
+}
+
+proof fn safe_prefix(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, n: nat, k: nat)
+    requires k <= n, p.safe(fs, bytes, n),
+    ensures p.safe(fs, bytes, k),
+    decreases k,
+{
+    if k > 0 {
+        if let Turn::Go(q) = p.turn(fs, bytes) {
+            safe_prefix(fs, bytes, q, (n - 1) as nat, (k - 1) as nat);
+        }
+    }
+}
+
+/// Compare the observed funded prefix of a longer plain run. The planned
+/// remainder may have a resource refusal outside this prefix.
+pub(super) proof fn mode_exact_paid_prefix(fs: Seq<Function>, bytes: Seq<u8>, total: int,
+    p: Plain, n: nat, k: nat, q: Plain, v: Seq<ModeMachine>, out: Seq<ModeAnswer>)
+    requires k <= n, p.safe(fs, bytes, n), p.run(fs, bytes, k) == Turn::Go(q),
+        mode_poised(fs, total, v[0], p), p.live() + (q.used - p.used) <= quota(),
+        q.paid <= total && q.h.len() <= 2_000_001, v.len() == k + 1, out.len() == k,
+        forall |i: int| 0 <= i < k ==> #[trigger] mode_host(fs, bytes, v[i], v[i + 1], out[i]),
+    ensures forall |i: int| 0 <= i < k ==> #[trigger] out[i] == (ModeAnswer { told: Answer::Moved, fault: None }),
+        mode_poised(fs, total, v[k as int], q),
+        v[k as int].heap.active() == q.live(),
+        forall |i: int| 0 <= i < q.h.len() ==> (#[trigger] v[k as int].heap.words()[i])@ == q.h[i],
+{
+    safe_prefix(fs, bytes, p, n, k);
+    segment_fits(fs, bytes, p, k);
+    mode_carry(fs, bytes, total, v[0], p, k);
+    mode_exact(fs, bytes, total, p, k, q, v, out, k);
 }
 
 /// The closing end of a block (issue 302) on the runtime heap. The segment

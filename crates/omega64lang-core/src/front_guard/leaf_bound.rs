@@ -16,11 +16,11 @@ use super::leaf_code::{bound, ones_code, tail_shape};
 use super::leaf_loops::{board_call, board_slots, board_steps, board_ticks, poured, poured_cells, sources, sum_slots,
     sums_call, supplied};
 use super::leaf_loops_code::{board_code, sums_code, DIV_BOARD, SUM_DIGITS};
-use super::leaf_scalars::{bit_call, bit_value, ones_call, ones_hits, rise_call, rise_steps, tail_call, tail_steps,
+use super::leaf_scalars::{bit_call, bit_value, one, ones_call, ones_hits, rise_call, rise_steps, tail_call, tail_steps,
     tail_ticks, used_call, used_steps, used_ticks, yields};
 use super::leaf_text::{five, step_call, step_cells};
 use super::leaf_text_code::{line_code, spells, step_code, LINE, STEP};
-use super::leaf_walks::{joins_buffer, stores, sum};
+use super::leaf_walks::{joins_buffer, stores, sum, writes};
 
 verus! {
 // Functions that the audit reaches through a call. trial is clock_trials.
@@ -220,18 +220,34 @@ pub(super) proof fn graph_sums_call(fs: Seq<Function>, bytes: Seq<u8>, clock: us
 /// 77 div_board.
 pub(super) proof fn graph_board_call(fs: Seq<Function>, bytes: Seq<u8>, clock: usize, neg: usize, word: usize,
     trial: usize, guard: usize, inc: usize, reader: usize, board: usize, p: Plain, x: Words, dst: u64, sel: u64,
-    pairs: u64)
+    pairs: u64) -> (cuts: (Plain, Plain))
     requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board), calls(fs, p, board),
         p.x == Words::Put(pairs, Box::new(Words::Put(sel, Box::new(Words::Put(dst, Box::new(x)))))),
         supplied(p.h, dst, pairs, board_slots(sel)),
     ensures ({
         let s = sources(p.h, pairs, board_slots(sel));
-        stores(fs, bytes, p, x, 0, 14 + sum(board_steps(sel), 20), 22 + sum(board_ticks(sel), 20) as int,
+        let (cat, push) = cuts;
+        let n = 14 + sum(board_steps(sel), 20);
+        let prefix = poured_cells(p.h, dst, s.take(20));
+        let src = p.h[pairs as int][41];
+        &&& stores(fs, bytes, p, x, 0, n, 22 + sum(board_ticks(sel), 20) as int,
             poured(p.h, dst, s), poured_cells(p.h, dst, s))
+        &&& p.run(fs, bytes, (n - 3) as nat) == Turn::Go(cat)
+        &&& p.run(fs, bytes, (n - 2) as nat) == Turn::Go(push)
+        &&& cat.id == board && cat.pc == 49 && cat.x == Words::Put(src, Box::new(one(dst)))
+        &&& super::leaf_scalars::at(fs, cat, 0) == Kind::Op(17)
+        &&& cat.h == poured(p.h, dst, s.take(20)) && writes(fs, bytes, p, (n - 3) as nat, cat, prefix)
+        &&& cat.turn(fs, bytes) == Turn::Go(push) && push.paid == cat.paid + 3
+        &&& push.pc == 50 && super::leaf_scalars::at(fs, push, 0) == Kind::Local(Local::Push(0))
+        &&& push.used == p.used + poured_cells(p.h, dst, s)
+        &&& push.h == poured(p.h, dst, s) && push.live() == p.live() + poured_cells(p.h, dst, s)
+        &&& push.turn(fs, bytes) is Go && push.turn(fs, bytes)->Go_0.paid == push.paid + 1
+        &&& push.paid + 1 == p.paid + 22 + sum(board_ticks(sel), 20) as int
+        &&& writes(fs, bytes, cat, 1, push, cat.h[src as int].len())
     }),
 {
     graph_board(fs, clock, neg, word, trial, guard, inc, reader, board);
-    board_call(fs, bytes, board, 53, p, x, dst, sel, pairs);
+    board_call(fs, bytes, board, 53, p, x, dst, sel, pairs)
 }
 
 /// 72 div_used.

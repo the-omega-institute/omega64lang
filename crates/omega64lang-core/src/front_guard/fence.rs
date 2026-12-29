@@ -22,6 +22,8 @@ use super::plain::*;
 #[cfg(verus_keep_ghost)]
 use super::leaf_scalars::at;
 #[cfg(verus_keep_ghost)]
+use super::replay_link::spills;
+#[cfg(verus_keep_ghost)]
 use alloc::boxed::Box;
 
 #[cfg(verus_keep_ghost)]
@@ -630,6 +632,7 @@ pub(super) proof fn prefix_stays_with_stopping_parent(fs: Seq<Function>, bytes: 
 
 /// Lift a returning run to its real saved caller. The resumed shadow caller
 /// can take no steps, so the original frame's return occurs at the last step.
+/// Before that return, replacing the saved caller preserves the inputs to spills.
 #[verifier::spinoff_prover]
 proof fn lift_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, depth: int, id: usize,
     stop: usize, n: nat, end: Plain) -> (out: (Plain, Plain))
@@ -642,15 +645,16 @@ proof fn lift_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, depth: int, id
         let (cut, returned) = out;
         let saved = saved_parent(p.rest, (p.depth - depth) as nat);
         let root = Plain { rest: saved, depth, h: end.h, used: end.used, ..p };
+        let shadow = Plain { rest: stopping_parent(p.rest, (p.depth - depth) as nat, id, stop), ..p };
         &&& stays(fs, bytes, p, (n - 1) as nat, depth, id, -1)
         &&& p.run(fs, bytes, (n - 1) as nat) == Turn::Go(cut)
         &&& p.run(fs, bytes, n) == Turn::Go(returned)
         &&& cut.id == frame_at_depth(p, depth) && cut.depth == depth && leaving(at(fs, cut, 0))
-        &&& (Plain { rest: stopping_parent(p.rest, (p.depth - depth) as nat, id, stop), ..p })
-            .run(fs, bytes, (n - 1) as nat)
+        &&& shadow.run(fs, bytes, (n - 1) as nat)
             == Turn::Go(Plain { rest: stopping_parent(cut.rest, 0, id, stop), ..cut })
         &&& cut.turn(fs, bytes) == Turn::Go(returned)
         &&& returned == super::helper_progress::leaves(root, end.x->Put_0, end.paid)
+        &&& (shadow.safe(fs, bytes, n) ==> p.safe(fs, bytes, n))
     }),
     decreases n,
 {
@@ -669,10 +673,11 @@ proof fn lift_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, depth: int, id
             assert(step.run(fs, bytes, rest) == Turn::Stuck) by { reveal_with_fuel(Plain::run, 2); }
             assert(false);
         }
-        assert(step == end);
+        assert(rest == 0 && step == end);
         assert(p.rest is Above && p.x is Put);
         let q = p.turn(fs, bytes)->Go_0;
         assert(p.turn(fs, bytes) == Turn::Go(q));
+        assert(p.safe(fs, bytes, n)) by { reveal_with_fuel(Plain::safe, 2); }
         reveal_with_fuel(stays, 2);
         reveal_with_fuel(Plain::run, 2);
         return (p, q);
@@ -683,6 +688,14 @@ proof fn lift_return(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, depth: int, id
         if rest == 0 { assert(step == end); }
     }
     let out = lift_return(fs, bytes, q, depth, id, stop, rest, end);
+    assert(shadow.safe(fs, bytes, n) ==> p.safe(fs, bytes, n)) by {
+        if shadow.safe(fs, bytes, n) {
+            reveal_with_fuel(Plain::safe, 2);
+            assert(spills(fs, p) == spills(fs, shadow));
+            assert(step.safe(fs, bytes, rest));
+            assert(q.safe(fs, bytes, rest));
+        }
+    };
     reveal_with_fuel(stays, 2);
     reveal_with_fuel(Plain::run, 2);
     out
@@ -696,14 +709,15 @@ pub(super) proof fn first_return_from_shadow(fs: Seq<Function>, bytes: Seq<u8>, 
         end.h == p.h, end.used == p.used,
     ensures ({
         let (cut, returned) = out;
+        let shadow = Plain { rest: stopping_parent(p.rest, 0, p.id, stop), ..p };
         &&& stays(fs, bytes, p, (n - 1) as nat, p.depth, p.id, -1)
         &&& p.run(fs, bytes, (n - 1) as nat) == Turn::Go(cut) && p.run(fs, bytes, n) == Turn::Go(returned)
         &&& cut.id == p.id && cut.depth == p.depth && leaving(at(fs, cut, 0))
-        &&& (Plain { rest: stopping_parent(p.rest, 0, p.id, stop), ..p })
-            .run(fs, bytes, (n - 1) as nat)
+        &&& shadow.run(fs, bytes, (n - 1) as nat)
             == Turn::Go(Plain { rest: stopping_parent(cut.rest, 0, p.id, stop), ..cut })
         &&& cut.turn(fs, bytes) == Turn::Go(returned)
         &&& returned == super::helper_progress::leaves(p, end.x->Put_0, end.paid)
+        &&& (shadow.safe(fs, bytes, n) ==> p.safe(fs, bytes, n))
     }),
 {
     lift_return(fs, bytes, p, p.depth, p.id, stop, n, end)

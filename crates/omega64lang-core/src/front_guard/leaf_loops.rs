@@ -11,7 +11,7 @@ use super::leaf_scalars::{at, binary_by, binary_of, bit_call, bit_value, branch,
     inner, last, load, moved, neg_goes, one, result, right, store};
 use super::leaf_walks::{counted, goes_walks, grown, grown_live, head_literal, head_local, joins_buffer, literal,
     read_cell, repeat, segment, stores, stores_walks, sum, sum_same, walks, walks_back, walks_goes, walks_on,
-    write_buffer, yields_walks};
+    walks_run, write_buffer, writes, written, yields_walks};
 use super::replay_link::live;
 
 verus! {
@@ -85,7 +85,7 @@ pub(super) proof fn poured_apart(h: Seq<Seq<u64>>, a: u64, s: Seq<u64>)
 }
 
 /// Appending leaves every other buffer alone and keeps what the target had.
-proof fn poured_keeps(h: Seq<Seq<u64>>, a: u64, s: Seq<u64>)
+pub(super) proof fn poured_keeps(h: Seq<Seq<u64>>, a: u64, s: Seq<u64>)
     requires s.len() > 0 ==> held(h, a),
     ensures ({
         let g = poured(h, a, s);
@@ -702,15 +702,39 @@ proof fn board_round(fs: Seq<Function>, bytes: Seq<u8>, p: Plain, id: usize, bit
     assert(c.l =~= q.l);
 }
 
+/// The last get resolves key 41 before cat at n - 3. At n - 2 the
+/// append is complete and the callee is about to push its return value.
 pub(super) proof fn board_call(fs: Seq<Function>, bytes: Seq<u8>, id: usize, bit: usize, p: Plain, x: Words,
-    dst: u64, sel: u64, pairs: u64)
+    dst: u64, sel: u64, pairs: u64) -> (cuts: (Plain, Plain))
     requires board_code(fs, id, bit), calls(fs, p, id),
         p.x == Words::Put(pairs, Box::new(Words::Put(sel, Box::new(Words::Put(dst, Box::new(x)))))),
         supplied(p.h, dst, pairs, board_slots(sel)),
     ensures ({
+        let (cat, push) = cuts;
+        let n = 14 + sum(board_steps(sel), 20);
+        let ticks = 22 + sum(board_ticks(sel), 20) as int;
         let s = sources(p.h, pairs, board_slots(sel));
-        stores(fs, bytes, p, x, 0, 14 + sum(board_steps(sel), 20), 22 + sum(board_ticks(sel), 20) as int,
-            poured(p.h, dst, s), poured_cells(p.h, dst, s))
+        let q = Plain { h: poured(p.h, dst, s), used: p.used + poured_cells(p.h, dst, s),
+            ..gave(p, 0, x, p.paid + ticks) };
+        let src = cat.h[pairs as int][41];
+        let tail = cat.h[src as int];
+        &&& stores(fs, bytes, p, x, 0, n, ticks, q.h, poured_cells(p.h, dst, s))
+        &&& p.run(fs, bytes, (n - 3) as nat) == Turn::Go(cat)
+        &&& p.run(fs, bytes, (n - 2) as nat) == Turn::Go(push)
+        &&& cat.id == id && cat.pc == 49 && at(fs, cat, 0) == Kind::Op(17)
+        &&& held(cat.h, pairs) && 41 < cat.h[pairs as int].len() && src == p.h[pairs as int][41]
+        &&& cat.x == Words::Put(src, Box::new(one(dst))) && joins_buffer(cat.h, dst, src)
+        &&& cat.h == poured(p.h, dst, s.take(20))
+        &&& writes(fs, bytes, p, (n - 3) as nat, cat, poured_cells(p.h, dst, s.take(20)))
+        &&& cat.turn(fs, bytes) == Turn::Go(push)
+        &&& push == moved(grown(cat, dst, tail), 1, Words::Empty, cat.l, 3)
+        &&& push.paid == cat.paid + 3
+        &&& push.pc == 50 && at(fs, push, 0) == Kind::Local(Local::Push(0))
+        &&& writes(fs, bytes, cat, 1, push, tail.len())
+        &&& writes(fs, bytes, p, (n - 2) as nat, push, poured_cells(p.h, dst, s))
+        &&& push.turn(fs, bytes) == Turn::Go(moved(push, 1, one(0), push.l, 1))
+        &&& push.run(fs, bytes, 2) == Turn::Go(q) && q.paid == push.paid + 1
+        &&& q.h == push.h && q.used == push.used
     }),
 {
     let e = Words::Empty;
@@ -734,38 +758,66 @@ pub(super) proof fn board_call(fs: Seq<Function>, bytes: Seq<u8>, id: usize, bit
         assert(s.take(i as int + 1).drop_last() =~= s.take(i as int));
         assert(inv(i + 1, board_head(p, id, x, dst, sel, pairs, i + 1)));
     }
-    let h = poured(p.h, dst, s);
-    let k = poured_cells(p.h, dst, s);
-    let t = sum(ticks, 20);
-    let q = Plain { h, used: p.used + k, ..gave(p, 0, x, p.paid + 22 + t) };
-    let end = |t: Plain| t == q;
-    assert(s.take(21) =~= s);
-    assert(s.drop_last() =~= s.take(20));
-    assert forall |r: Plain| #[trigger] inv(20, r) implies segment(fs, bytes, r, 13, 19, more(20), end) by {
-        let b1 = head_literal(fs, bytes, r, 3, 20, 45);
-        let b2 = load(fs, bytes, b1, 0);
-        let b3 = load(fs, bytes, b2, 2);
-        let b4 = literal(fs, bytes, b3, 41);
-        let b = Plain { h: p.h, used: p.used, ..b4 };
-        assert(slots[20] == 41);
-        assert(filled(b, dst, s.take(20)) == b4);
-        let b5 = pour(fs, bytes, b, dst, pairs, slots, 20);
-        let b6 = literal(fs, bytes, b5, 0);
-        let b7 = result(fs, bytes, b6, 0);
-        goes_walks(fs, bytes, r, 6, b1);
-        walks_goes(fs, bytes, r, 6, b1, 1, b2);
-        walks_goes(fs, bytes, r, 7, b2, 1, b3);
-        walks_goes(fs, bytes, r, 8, b3, 1, b4);
-        walks_on(fs, bytes, r, 9, b4, 2, b5);
-        walks_goes(fs, bytes, r, 11, b5, 1, b6);
-        walks_goes(fs, bytes, r, 12, b6, 1, b7);
-        assert(end(b7));
-    }
-    let z = counted(fs, bytes, inv, steps, ticks, more, 20, 13, 19, more(20), end, head);
-    walks_on(fs, bytes, p, 1, head, sum(steps, 20) + 13, z);
+    let prefix = s.take(20);
+    let r = board_head(p, id, x, dst, sel, pairs, 20);
+    let b1 = head_literal(fs, bytes, r, 3, 20, 45);
+    let b2 = load(fs, bytes, b1, 0);
+    let b3 = load(fs, bytes, b2, 2);
+    let b4 = literal(fs, bytes, b3, 41);
     assert(slots[20] == 41);
+    assert(held(p.h, pairs) && 41 < p.h[pairs as int].len());
+    let src = p.h[pairs as int][41];
+    assert(joins_buffer(p.h, dst, src));
+    poured_keeps(p.h, dst, prefix);
+    assert(b4.h == poured(p.h, dst, prefix));
+    assert(held(b4.h, pairs) && 41 < b4.h[pairs as int].len());
+    assert(b4.h[pairs as int][41] == src);
+    let cat = read_cell(fs, bytes, b4, pairs, 41, one(dst));
+    assert(joins_buffer(cat.h, dst, src));
+    goes_walks(fs, bytes, r, 6, b1);
+    walks_goes(fs, bytes, r, 6, b1, 1, b2);
+    walks_goes(fs, bytes, r, 7, b2, 1, b3);
+    walks_goes(fs, bytes, r, 8, b3, 1, b4);
+    walks_on(fs, bytes, r, 9, b4, 1, cat);
+    assert(cat.paid == r.paid + 15 && cat.used == r.used);
+    let end = |z: Plain| z == cat;
+    assert forall |z: Plain| #[trigger] inv(20, z) implies segment(fs, bytes, z, 10, 15, 0, end) by {
+        assert(z == r && end(cat));
+        assert(walks(fs, bytes, z, 10, cat));
+    }
+    let z = counted(fs, bytes, inv, steps, ticks, more, 20, 10, 15, 0, end, head);
+    assert(z == cat);
+    let n = 14 + sum(steps, 20);
+    walks_on(fs, bytes, p, 1, head, sum(steps, 20) + 10, cat);
+    assert(walks(fs, bytes, p, (n - 3) as nat, cat));
+    assert(cat.h == r.h && cat.used == p.used + poured_cells(p.h, dst, prefix));
+    filled_live(p, dst, prefix);
+    written(fs, bytes, p, (n - 3) as nat, cat, poured_cells(p.h, dst, prefix));
+    walks_run(fs, bytes, p, (n - 3) as nat, cat);
+
+    let push = write_buffer(fs, bytes, cat, dst, src, e);
+    walks_run(fs, bytes, cat, 1, push);
+    assert(cat.turn(fs, bytes) == Turn::Go(push)) by { reveal_with_fuel(Plain::run, 2); }
+    walks_on(fs, bytes, p, (n - 3) as nat, cat, 1, push);
+    walks_run(fs, bytes, p, (n - 2) as nat, push);
+
+    let t = sum(ticks, 20);
+    let q = filled(gave(p, 0, x, p.paid + 22 + t), dst, s);
+    assert(s.drop_last() =~= prefix);
+    assert(s.last() == src);
+    assert(push.h == q.h && push.used == q.used);
     filled_live(p, dst, s);
-    walks_back(fs, bytes, p, x, 0, 14 + sum(steps, 20), 22 + t as int, h, k);
+    written(fs, bytes, p, (n - 2) as nat, push, poured_cells(p.h, dst, s));
+    let ret = literal(fs, bytes, push, 0);
+    assert(push.turn(fs, bytes) == Turn::Go(ret)) by { reveal_with_fuel(goes, 2); }
+    let resumed = result(fs, bytes, ret, 0);
+    assert(resumed == q);
+    goes_walks(fs, bytes, push, 1, ret);
+    walks_goes(fs, bytes, push, 1, ret, 1, q);
+    walks_run(fs, bytes, push, 2, q);
+    walks_on(fs, bytes, p, (n - 2) as nat, push, 2, q);
+    walks_back(fs, bytes, p, x, 0, n, 22 + t as int, q.h, poured_cells(p.h, dst, s));
+    (cat, push)
 }
 
 // 65 sel_plane_part: the columns that every selected entry admits
