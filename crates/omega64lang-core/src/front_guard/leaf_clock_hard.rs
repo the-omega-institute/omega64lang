@@ -9,8 +9,8 @@ use super::leaf_clock_100::{head_below, stepped, zero_body, zero_call};
 use super::leaf_clock_100_code::{zero_audited, zero_id};
 use super::leaf_clock_code::{clock_audited, clock_code, last_id, prefix_id};
 use super::leaf_code::{ones_code, tail_shape};
-use super::leaf_loops::{board_slots, board_steps, board_ticks as per_board_tick, poured, poured_cells,
-    sources, sum_slots, supplied};
+use super::leaf_loops::{board_slot, board_slots, board_steps, board_ticks as per_board_tick,
+    poured, poured_apart, poured_cells, joined_text, sources, sum_slots, supplied};
 use super::leaf_clock_slots::{slots_args, slots_power_call, slots_power_receipt,
     slots_power_receipt_bound, slots_probe_general_call, slots_three_call, slots_three_receipt,
     slots_three_receipt_bound};
@@ -3474,6 +3474,189 @@ pub(super) proof fn short_board_three_through_digits(fs: Seq<Function>, bytes: S
     let digits = short_board_digits(fs, bytes, ops, clock, neg, word, trial, guard, inc, reader, board, head);
     p.chain(fs, bytes, n, head, 171);
     (digits, n + 171)
+}
+
+#[verifier::opaque]
+spec fn short_sum_sources(h: Seq<Seq<u64>>, t: u64) -> bool {
+    forall |k: int| 48 <= k < 113 ==> {
+        &&& k < h[t as int].len()
+        &&& t < #[trigger] h[t as int][k] < h.len()
+    }
+}
+
+/// Transfer the checked source tables to the actual heap projection.
+/// Proof strings are read from the table's real handles, all beyond
+/// the two output buffers.
+proof fn short_board_table_inputs(p: Plain, h: ReplayHeap, tables: ColumnCall, tail: SumSuffix)
+    requires p.l.len() == 15, tables.clock_tables(tail),
+        tail.start().heaps.len() > 0, tail.exit().heaps.len() > 0, tables.next.active.slots.len() > 26,
+        h.valid(), h.words().len() == p.h.len(),
+        forall |i: int| 0 <= i < p.h.len() ==> (#[trigger] h.words()[i])@ == p.h[i],
+        ({
+            let t = tables.next.active.slots;
+            let original = tail.exit().heaps.last();
+            &&& p.l[2] == t[23].value && p.l[3] == t[24].value
+            &&& p.l[4] == t[25].value && p.l[5] == t[26].value
+            &&& p.l[2] > 5 && retains(&original, &h, p.l[4], original.words().len())
+            &&& original.words().len() <= h.words().len()
+        }),
+    ensures ({
+        let t = p.l[4];
+        let u = p.l[5];
+        let g = p.l[2];
+        let sound = p.l[3];
+        &&& 5 < g < sound < t < u < p.h.len()
+        &&& short_sum_sources(p.h, t)
+        &&& forall |k: u64| #[trigger] div_key(k, true) ==> {
+            &&& k < p.h[u as int].len()
+            &&& u < p.h[u as int][k as int] < p.h.len()
+        }
+    }),
+{
+    reveal(short_sum_sources);
+    let original = tail.exit().heaps.last();
+    let start = tail.start().heaps.last();
+    let (g, sound, t, u) = (p.l[2], p.l[3], p.l[4], p.l[5]);
+    let n = start.words().len() as int;
+    assert(t < u < original.words().len() <= h.words().len());
+    assert(retains(&original, &h, t, original.words().len()));
+    assert(h.words()[t as int] == original.words()[t as int]);
+    assert(h.words()[u as int] == original.words()[u as int]);
+    assert(h.words()[t as int]@ == p.h[t as int]);
+    assert(h.words()[u as int]@ == p.h[u as int]);
+    assert(p.h[t as int] == original.words()[t as int]@);
+    assert(p.h[u as int] == original.words()[u as int]@);
+    assert forall |k: int| 48 <= k < 113 implies {
+        &&& k < p.h[t as int].len()
+        &&& t < #[trigger] p.h[t as int][k] < p.h.len()
+    } by {
+        assert(original.words()[t as int]@[k] == n+k-48);
+    }
+    assert forall |k: u64| #[trigger] div_key(k, true) implies {
+        &&& k < p.h[u as int].len()
+        &&& u < p.h[u as int][k as int] < p.h.len()
+    } by {
+        assert(k < original.words()[u as int]@.len());
+    }
+}
+
+/// The three-division digits and pair tables share no output handles.
+/// Once their actual table entries are known, all reads remain valid
+/// through the digits and padding append.
+#[verifier::spinoff_prover]
+proof fn short_board_table_ready(p: Plain)
+    requires p.l.len() == 15,
+        5 < p.l[2] < p.l[3] < p.l[4] < p.l[5] < p.h.len(),
+        short_sum_sources(p.h, p.l[4]),
+        forall |k: u64| #[trigger] div_key(k, true) ==> {
+            &&& k < p.h[p.l[5] as int].len()
+            &&& p.l[5] < p.h[p.l[5] as int][k as int] < p.h.len()
+        },
+    ensures ({
+        let (g, sound, t, pairs) = (p.l[2], p.l[3], p.l[4], p.l[5]);
+        let ds = sum_slots(2, 1, 0, 8);
+        let s = sources(p.h, t, ds);
+        let h = poured(p.h, g, s);
+        let pad = h[h[t as int][112] as int];
+        let next = h.update(g as int, h[g as int] + pad);
+        &&& supplied(p.h, g, t, ds)
+        &&& held(h, t) && 112 < h[t as int].len()
+        &&& joins_buffer(h, g, h[t as int][112])
+        &&& forall |sel: u64| #[trigger] supplied(next, sound, pairs, board_slots(sel))
+    }),
+{
+    reveal(short_sum_sources);
+    let (g, sound, t, pairs) = (p.l[2], p.l[3], p.l[4], p.l[5]);
+    let ds = sum_slots(2, 1, 0, 8);
+    assert forall |i: int| 0 <= i < ds.len() implies 48 <= #[trigger] ds[i] < 112 by {
+        reveal(super::leaf_loops::sum_slots);
+        reveal(super::leaf_loops::sum_slot);
+        let col = (2*i) as u64;
+        let (a, b, c) = (super::leaf_scalars::right(2, col),
+            super::leaf_scalars::right(1, col), super::leaf_scalars::right(0, col));
+        let packed = ((a & 3) << 4) | ((b & 3) << 2) | (c & 3);
+        assert(packed < 64) by (bit_vector)
+            requires packed == ((a & 3) << 4) | ((b & 3) << 2) | (c & 3);
+        assert(ds[i] == (packed + 48) as u64);
+    }
+    assert forall |i: int| 0 <= i < ds.len() implies {
+        &&& held(p.h, t) && #[trigger] ds[i] < p.h[t as int].len()
+        &&& joins_buffer(p.h, g, p.h[t as int][ds[i] as int])
+    } by {
+        assert(48 <= ds[i] < 113);
+        assert(t < p.h[t as int][ds[i] as int] < p.h.len());
+    }
+    let s = sources(p.h, t, ds);
+    assert forall |i: int| 0 <= i < s.len() implies held(p.h, #[trigger] s[i]) && s[i] != g by {
+        assert(s[i] == p.h[t as int][ds[i] as int]);
+    }
+    poured_apart(p.h, g, s);
+    let h = poured(p.h, g, s);
+    assert(h[t as int] == p.h[t as int]);
+    let pad = h[h[t as int][112] as int];
+    let next = h.update(g as int, h[g as int] + pad);
+    assert(next[pairs as int] == p.h[pairs as int]);
+    assert forall |sel: u64| #[trigger] supplied(next, sound, pairs, board_slots(sel)) by {
+        let slots = board_slots(sel);
+        assert forall |i: int| 0 <= i < slots.len() implies {
+            &&& held(next, pairs) && #[trigger] slots[i] < next[pairs as int].len()
+            &&& joins_buffer(next, sound, next[pairs as int][slots[i] as int])
+        } by {
+            assert(slots[i] == board_slot(sel, i));
+            assert(div_key(slots[i], true));
+            assert(pairs < p.h[pairs as int][slots[i] as int] < p.h.len());
+        }
+    }
+}
+
+/// From selector entry to board return, use the retained heap of the
+/// original column-table producer, including the padding at index 112.
+#[verifier::spinoff_prover]
+pub(super) proof fn short_board_table_returns(fs: Seq<Function>, bytes: Seq<u8>,
+    ops: Seq<(&str, usize, usize)>, clock: usize, neg: usize, word: usize, trial: usize,
+    guard: usize, inc: usize, reader: usize, board: usize, p: Plain,
+    h: ReplayHeap, tables: ColumnCall, suffix: SumSuffix) -> (out: (Plain, nat))
+    requires clock_graph(fs, clock, neg, word, trial, guard, inc, reader, board),
+        crate::procedure::valid_program(fs, ops), p.id == clock, p.pc == 47,
+        p.l.len() == 15, p.x == Words::Empty, 0 <= p.depth, p.depth + p.id < 128, p.rest is Above,
+        p.l[11] == 3, crate::native_k5::divisions(p.l[0], p.l[1]) == 3,
+        p.l[12] == divisor_mask(p.l[0], p.l[1], 1),
+        tables.clock_tables(suffix), suffix.start().heaps.len() > 0, suffix.exit().heaps.len() > 0,
+        tables.next.active.slots.len() > 26, h.valid(), h.words().len() == p.h.len(),
+        forall |i: int| 0 <= i < p.h.len() ==> (#[trigger] h.words()[i])@ == p.h[i],
+        ({
+            let t = tables.next.active.slots;
+            let original = suffix.exit().heaps.last();
+            &&& p.l[2] == t[23].value && p.l[3] == t[24].value
+            &&& p.l[4] == t[25].value && p.l[5] == t[26].value && p.l[2] > 5
+            &&& retains(&original, &h, p.l[4], original.words().len())
+        }),
+    ensures ({
+        let (q, steps) = out;
+        &&& steps > 0 && p.run(fs, bytes, steps) == Turn::Go(q)
+        &&& q == (Plain { h: q.h, used: q.used, ..leaves(p, 0, q.paid) })
+        &&& q.paid - p.paid <= 18160
+    }),
+{
+    short_board_table_inputs(p, h, tables, suffix);
+    let (g, sound, t, pairs) = (p.l[2], p.l[3], p.l[4], p.l[5]);
+    short_board_table_ready(p);
+    let (digits, n) = short_board_three_through_digits(fs, bytes, ops, clock, neg, word,
+        trial, guard, inc, reader, board, p);
+    reveal(clock_graph);
+    let call = short_board_digits_padding(fs, bytes, reader, board, digits);
+    let sums = sources(p.h, t, sum_slots(2, 1, 0, 8));
+    let sums_heap = poured(p.h, g, sums);
+    let pad = sums_heap[sums_heap[t as int][112] as int];
+    let next = sums_heap.update(g as int, sums_heap[g as int] + pad);
+    assert(digits.h == sums_heap && digits.l[2] == g && digits.l[4] == t);
+    assert(call.h == next && call.l[3] == sound && call.l[5] == pairs);
+    assert(supplied(next, sound, pairs, board_slots(call.l[8])));
+    let (q, tail) = short_board_finish(fs, bytes, ops, clock, neg, word, trial, guard, inc,
+        reader, board, call);
+    p.chain(fs, bytes, n, digits, 9);
+    p.chain(fs, bytes, n + 9, call, tail);
+    (q, n + 9 + tail)
 }
 
 }
