@@ -256,6 +256,43 @@ fn ordinary_mode_accepts_4096_cells() {
     accepts_every_row("cell 3 5 0\n");
 }
 
+#[test]
+fn ordinary_mode_heap_reaches_the_original_parse_allocation() {
+    use omega64lang_core::control::Local;
+    let src = b"plus 1 0 0\ntimes $0 2 0\n";
+    let table = [b' '; GENESIS_BYTES];
+    let bytes = COMPILER.as_bytes();
+    let functions = source::parse(bytes).unwrap();
+    let parse = functions.iter().position(|f| bytes[f.pos..].starts_with(b"fn parse ")).unwrap();
+    assert_eq!(functions[parse].code[0].kind, Kind::Op(12));
+    assert_eq!(functions[parse].code[1].kind, Kind::Local(Local::Set(2)));
+    for (fuel, handles, stopped_at, stack) in [
+        (197, 42, 0, vec![]),
+        (198, 43, 0, vec![]),
+        (199, 43, 1, vec![literal(42)]),
+    ] {
+        let mut vm = Business::launch(&functions, bytes, 0, src, &table);
+        vm.fuel = fuel;
+        let mut observed = Vec::new();
+        let mut slots = [Word::default(); 64];
+        let err = vm.function(functions.len() - 1, &mut slots, ROOT_FRAME, &mut observed).unwrap_err();
+        assert_eq!(observed, stack);
+        assert_eq!(vm.fuel, 0);
+        assert_eq!(vm.heap.buffers().len(), handles);
+        assert_eq!(vm.contents(1).unwrap(), src);
+        assert_eq!(vm.contents(2).unwrap(), table);
+        assert_eq!(vm.contents(6).unwrap(), b"program");
+        let names = &vm.heap.buffers()[7];
+        assert_eq!(names.len(), omega64lang_core::business_input::NAMES.len());
+        for (&handle, expected) in names.iter().zip(omega64lang_core::business_input::NAMES) {
+            assert_eq!(vm.contents(handle).unwrap(), expected.as_bytes());
+        }
+        if handles == 43 { assert!(vm.heap.buffers()[42].is_empty()); }
+        assert!(vm.files.is_empty());
+        assert!(err.starts_with(&format!("fn {parse}, source byte {}: ", functions[parse].code[stopped_at].pos)), "{err}");
+    }
+}
+
 /// 3,099 rows are the first that one unbroken ReplayHeap cannot carry.
 /// Restarting its total at the live size carries all of them, step for step
 /// with the metered heap. The native compiler accepts this source too.

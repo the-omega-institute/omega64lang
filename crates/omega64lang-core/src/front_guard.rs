@@ -45029,7 +45029,7 @@ impl RowTrace {
 impl ParseLines {
     // Retain only positions in the same VM. The intermediate Get(0)
     // state, actual calls and frame boundaries follow from the code.
-    spec fn ordinary_parse_at(self,v:Seq<RowPoint>) -> bool {
+    pub closed spec fn ordinary_parse_at(self,v:Seq<RowPoint>) -> bool {
         &&& 120 < v.len() && self.request == v[115] && self.render == v[116]
         &&& self.caller == v[118] && self.entry == v[119]
     }
@@ -45059,6 +45059,43 @@ impl ParseLines {
         assert(string_local(fs,render,v[117],self.caller));
         assert(self.caller.active.kind(fs) == Kind::Call(parse));
         RowTrace::launch_vm_step(fs,bytes,v,118);
+    }
+}
+
+impl RenderParse {
+    #[verifier::spinoff_prover]
+    proof fn ordinary_parse_entry(fs:Seq<Function>,bytes:Seq<u8>,v:Seq<RowPoint>,
+        main:usize,names:usize,render:usize,parse:usize,parent:usize,pc:int,
+        line:usize,fields:usize,row:usize,source:Seq<u8>) -> (scan: ParseLines)
+        requires RowTrace::ordinary_prefix(fs,bytes,v), RowTrace::launch_vm_observed(main,v),
+            120 < v.len(), main_render_code(fs,bytes,main,names,render),
+            render_rows(fs,parse,render,parent,pc), field_sites(fs,parse,line,fields,row),
+            token_bytes(&v[0].heaps.last(),1,source),
+        ensures scan.ordinary_parse_at(v), scan.render_input(fs,render,parse,source),
+            RenderParse::ordinary_parse_result(v,parse),
+            v[119].heaps.last().added(&v[120].heaps.last(),seq![]),
+            scan.line == line && scan.fields == fields && scan.visits.len() == 0,
+    {
+        let scan = ParseLines { request: v[115], render: v[116], caller: v[118],
+            entry: v[119], line, fields, visits: seq![] };
+        RowTrace::launch_vm_steps(fs,bytes,main,names,render,v,scan);
+        let launch = RowTrace::launch_vm_main(fs,v);
+        let table = RowTrace::launch_vm_names(fs,v);
+        launch.main_ordinary_request(fs,bytes,main,names,render,table,scan);
+        scan.ordinary_parse_calls(fs,bytes,v,parse,render,parent,pc);
+        launch.main_ordinary_input(fs,bytes,main,names,render,table,scan,parse,parent,pc,source);
+        let a = v[119];
+        let b = v[120];
+        reveal(field_sites);
+        reveal(parse_loop_code);
+        assert(a.active.kind(fs) == Kind::Op(12));
+        RowTrace::launch_vm_step(fs,bytes,v,119);
+        a.launch_vm_data(fs,bytes,b);
+        let ready = a.dispatch_input(fs,b);
+        assert(a.moved(fs,bytes,b,ready));
+        a.allocate_word(fs,bytes,b,ready);
+        assert(b.active.vm.stack =~= seq![arg(b.active.vm.stack.last().value)]);
+        scan
     }
 }
 
