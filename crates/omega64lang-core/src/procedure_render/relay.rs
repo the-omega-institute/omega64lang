@@ -299,6 +299,7 @@ spec fn completed_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Dri
     let q = path.v[at];
     &&& state_linked(before,q)
     &&& state_linked(after,path.v[at+1])
+    &&& h_projection(after) == projected_successor(q.active.kind(fs),q,path.v[at+1],h_projection(before))
     &&& if let Kind::Op(i) = q.active.kind(fs) {
         &&& op_site(fs,bytes,files,q,i)
         &&& exists |op: Operation| #[trigger] observed_op(q,i,bytes,&path.seg[at],
@@ -308,12 +309,23 @@ spec fn completed_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: Dri
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn completed_projection_at(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, at: int, before: &H, after: &H)
+    requires 0 <= at < path.v.len()-1,
+        path.v[at].active.kind(fs) == Kind::Op(24),
+        completed_at(fs,bytes,files,path,at,before,after),
+    ensures h_projection(after) ==
+        save_projection(h_projection(before), path.v[at], path.v[at+1]),
+{}
+
 spec fn completed_prefix(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
     through: int, states: Seq<H>) -> bool {
     &&& 0 <= through < path.v.len()
     &&& states.len() == through + 1
     &&& states[0].boot_loaded(bytes)
     &&& state_linked(&states[0],path.v[0])
+    &&& h_projection(&states[0]) == root_projection(&path.start,bytes)
     &&& forall |at: int| 0 <= at < through ==>
         #[trigger] completed_at(fs,bytes,files,path,at,&states[at],&states[at+1])
 }
@@ -404,6 +416,7 @@ fn advance(h:&mut H,fs:&[Function],bytes:&[u8],row:&Fetch,
             Ghost(bytes@),Ghost(files),Ghost(path),Ghost(at)),
     }
     proof {
+        assert(h_projection(h) == projected_successor(q.active.kind(fs@),q,r,h_projection(&before)));
         if let Kind::Op(i) = q.active.kind(fs@) {
             let op = completed_op(fs@,bytes@,path,at,i);
             assert(observed_op(q,i,bytes@,&path.seg[at],snapshot(r,path.seg[at+1]),op,&before,h));
@@ -496,22 +509,22 @@ fn reached_endpoint(fs:&[Function],c:&cursor::Cursor,h:&H,before:Option<usize>,
 }
 
 // Erasable field views for the boot and state_linked checks.
-struct HStateProjection {
-    mode: u64,
-    table: u64,
-    fault: u8,
-    heap: Seq<Seq<u64>>,
-    stack: Seq<u64>,
-    fuel: u64,
-    memory: u64,
-    files: procedure::ReplayFiles,
-    budget: u64,
-    bytes: (Seq<u8>, Seq<u8>),
-    pending: Seq<u8>,
-    name: Seq<u8>,
+pub struct HStateProjection {
+    pub mode: u64,
+    pub table: u64,
+    pub fault: u8,
+    pub heap: Seq<Seq<u64>>,
+    pub stack: Seq<u64>,
+    pub fuel: u64,
+    pub memory: u64,
+    pub files: procedure::ReplayFiles,
+    pub budget: u64,
+    pub bytes: (Seq<u8>, Seq<u8>),
+    pub pending: Seq<u8>,
+    pub name: Seq<u8>,
 }
 
-spec fn root_projection(root: &ReplayStart, source: Seq<u8>) -> HStateProjection {
+pub closed spec fn root_projection(root: &ReplayStart, source: Seq<u8>) -> HStateProjection {
     HStateProjection {
         mode: 3, table: 0, fault: 0,
         heap: Seq::new(root.heap.words().len(), |i: int| root.heap.words()[i]@),
@@ -532,7 +545,7 @@ spec fn h_projection(h: &H) -> HStateProjection {
     }
 }
 
-spec fn boot_projection_loaded(p: &HStateProjection, source: Seq<u8>) -> bool {
+pub closed spec fn boot_projection_loaded(p: &HStateProjection, source: Seq<u8>) -> bool {
     &&& p.mode == 3 && p.table == 0 && p.fault == 0
     &&& p.stack.len() == 0 && p.files == (procedure::ReplayFiles { rust: None, nodes: None })
     &&& p.bytes.0.len() == 0 && p.bytes.1.len() == 0
@@ -544,7 +557,7 @@ spec fn boot_projection_loaded(p: &HStateProjection, source: Seq<u8>) -> bool {
     &&& p.heap[2].len() == 0 && p.heap[3].len() == 0
 }
 
-spec fn projection_linked(p: &HStateProjection, q: RowPoint) -> bool {
+pub closed spec fn projection_linked(p: &HStateProjection, q: RowPoint) -> bool {
     let m = q.heaps.last();
     &&& p.mode == 3 && p.table == 0 && p.fault == 0
     &&& m.valid() && p.heap.len() == m.words().len()
@@ -1149,6 +1162,150 @@ proof fn start_self_projection(fs: Seq<Function>, root: &ReplayStart, source: Se
     assert(actual.name =~= expected.name);
 }
 
+pub closed spec fn projected_successor(kind: Kind, q: RowPoint, r: RowPoint,
+    before: HStateProjection) -> HStateProjection {
+    match kind {
+        Kind::Op(24) => save_projection(before,q,r),
+        Kind::Text { .. } => buffer_projection(before,r),
+        Kind::Op(i) if projects_buffer_op(i) => buffer_projection(before,r),
+        _ => stack_fuel_projection(before,r),
+    }
+}
+
+pub open spec fn erased_file_step(fs: Seq<Function>, path: DrivePath, at: int,
+    before: HStateProjection, after: HStateProjection) -> bool {
+    let q = path.v[at];
+    let s = q.active.vm.stack;
+    if q.active.kind(fs) == Kind::Op(24) {
+        let data = s.last().value as int;
+        let nodes = after.name == procedure::NODES_NAME@;
+        let contents = procedure::byte_values(q.heaps.last().words()[data]@);
+        &&& (nodes || after.name == procedure::RUST_NAME@)
+        &&& before.files.at(nodes).is_none()
+        &&& after.files.at(nodes) == Some(contents)
+        &&& after.files.at(!nodes) == before.files.at(!nodes)
+        &&& after.budget + contents.len() == before.budget
+        &&& after.pending.len() == 0
+    } else {
+        after.files == before.files && after.budget == before.budget
+    }
+}
+
+pub open spec fn erased_step(fs: Seq<Function>, path: DrivePath, at: int,
+    before: HStateProjection, after: HStateProjection) -> bool {
+    let q = path.v[at];
+    let r = path.v[at+1];
+    &&& projection_linked(&before,q) && projection_linked(&after,r)
+    &&& before.files == q.files && after.files == r.files
+    &&& before.fuel == q.active.vm.fuel && after.fuel == r.active.vm.fuel
+    &&& q.record_answer(fs,r,&path.seg[at],&path.seg[at+1])
+    &&& after == projected_successor(q.active.kind(fs),q,r,before)
+    &&& erased_file_step(fs,path,at,before,after)
+}
+
+#[verifier::spinoff_prover]
+proof fn completed_erased_step(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, at: int, before: &H, after: &H)
+    requires route(fs,bytes,files,path), 0 <= at < path.v.len()-1,
+        visit(fs,bytes,files,path,at), completed_at(fs,bytes,files,path,at,before,after),
+    ensures erased_step(fs,path,at,h_projection(before),h_projection(after)),
+{
+    h_projection_linked(before,path.v[at]);
+    h_projection_linked(after,path.v[at+1]);
+    if path.v[at].active.kind(fs) == Kind::Op(24) {
+        save_projection_link(fs,bytes,files,path,at,h_projection(before));
+    }
+}
+
+pub open spec fn erased_prefix(fs: Seq<Function>, bytes: Seq<u8>, path: DrivePath,
+    through: int, states: Seq<HStateProjection>) -> bool {
+    &&& 0 <= through < path.v.len() && states.len() == through + 1
+    &&& states[0] == root_projection(&path.start,bytes)
+    &&& boot_projection_loaded(&states[0],bytes)
+    &&& projection_linked(&states.last(),path.v[through])
+    &&& forall |at: int| 0 <= at < through ==>
+        #[trigger] erased_step(fs,path,at,states[at],states[at+1])
+}
+
+#[verifier::spinoff_prover]
+proof fn project_erased_step(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, at: int, before: HStateProjection) -> (after: HStateProjection)
+    requires route(fs,bytes,files,path), 0 <= at < path.v.len()-1,
+        visit(fs,bytes,files,path,at), projection_linked(&before,path.v[at]),
+    ensures erased_step(fs,path,at,before,after),
+        projection_linked(&after,path.v[at+1]),
+{
+    let q = path.v[at];
+    let r = path.v[at+1];
+    let k = q.active.kind(fs);
+    let after = projected_successor(k,q,r,before);
+    assert(q.vm_step(fs,bytes,r));
+    if k == Kind::Op(24) {
+        save_projection_link(fs,bytes,files,path,at,before);
+    } else {
+        assert(q.files == r.files);
+        if matches!(k, Kind::Text { .. }) || matches!(k, Kind::Op(i) if projects_buffer_op(i)) {
+            assert(r.heaps.last().valid());
+            buffer_projection_link(before,q,r);
+        } else {
+            assert(q.heaps == r.heaps);
+        }
+    }
+    after
+}
+
+#[verifier::spinoff_prover]
+proof fn project_erased_prefix(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, through: nat) -> (states: Seq<HStateProjection>)
+    requires bytes.len() <= 524288, path.budget == 500000000,
+        route(fs,bytes,files,path), render::projected(fs,bytes,files,path), through < path.v.len(),
+    ensures erased_prefix(fs,bytes,path,through as int,states),
+    decreases through,
+{
+    if through == 0 {
+        let start = initial_h_projection(fs,bytes,path);
+        seq![start]
+    } else {
+        let at = through - 1;
+        let earlier = project_erased_prefix(fs,bytes,files,path,at as nat);
+        assert(visit(fs,bytes,files,path,at));
+        let next = project_erased_step(fs,bytes,files,path,at,earlier.last());
+        let states = earlier.push(next);
+        assert forall |i: int| 0 <= i < through implies
+            #[trigger] erased_step(fs,path,i,states[i],states[i+1]) by {
+            if i < at {
+                assert(erased_step(fs,path,i,earlier[i],earlier[i+1]));
+            } else {
+                assert(earlier[i] == earlier.last());
+            }
+        };
+        states
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn erase_completed_prefix(fs: Seq<Function>, bytes: Seq<u8>, files: Output,
+    path: DrivePath, through: int, states: Seq<H>)
+    requires bytes.len() <= 524288, path.budget == 500000000,
+        route(fs,bytes,files,path), completed_prefix(fs,bytes,files,path,through,states),
+        render::projected(fs,bytes,files,path),
+    ensures erased_prefix(fs,bytes,path,through,Seq::new(states.len(), |i: int| h_projection(&states[i]))),
+{
+    let erased = Seq::new(states.len(), |i: int| h_projection(&states[i]));
+    if through > 0 {
+        assert(completed_at(fs,bytes,files,path,through-1,&states[through-1],&states[through]));
+    }
+    assert(states.last() == states[through] && erased.last() == h_projection(&states[through]));
+    h_projection_linked(&states[through],path.v[through]);
+    replay_boot_projection(fs,&path.start,bytes);
+    assert forall |i: int| 0 <= i < through implies
+        #[trigger] erased_step(fs,path,i,erased[i],erased[i+1]) by {
+        assert(completed_at(fs,bytes,files,path,i,&states[i],&states[i+1]));
+        assert(visit(fs,bytes,files,path,i));
+        completed_erased_step(fs,bytes,files,path,i,&states[i],&states[i+1]);
+    };
+}
+
 // The runtime takes the failing attempt from the audit result. Witness
 // indices exist only in this proof, including on zero-price returns.
 #[verifier::spinoff_prover]
@@ -1216,6 +1373,118 @@ fn prefix(fs:&[Function],bytes:&[u8],before_fault:Option<usize>,Ghost(files):Gho
     }
 }
 
+spec fn root_return_projection(before: HStateProjection) -> HStateProjection {
+    let pop = before.stack.len() == 1 && (before.files.rust.is_some() || before.files.nodes.is_some());
+    let request = pop && before.stack[0] == 0;
+    HStateProjection {
+        fault: if request { 0 } else { 25 },
+        stack: if pop { before.stack.drop_last() } else { before.stack },
+        ..before
+    }
+}
+
+proof fn root_return_projection_matches(before: &H, after: &H, request: bool)
+    requires root_return(before,after,request),
+    ensures h_projection(after) == root_return_projection(h_projection(before)),
+{}
+
+// The retained last replay row is the input of the generated root return.
+// The replay seal belongs to root_outcome, and the return preserves the saved bytes.
+pub closed spec fn erased_root(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
+    end: ReplayStart, seal: Option<Seal>, states: Seq<HStateProjection>, finish: HStateProjection) -> bool {
+    let n = path.v.len()-1;
+    &&& render::root_outcome(fs,bytes,files,path,end,Ok(seal))
+    &&& erased_prefix(fs,bytes,path,n,states)
+    &&& finish == root_return_projection(states.last())
+    &&& finish.mode == 3 && finish.table == 0
+    &&& finish.files == end.files.view() && save::valid_files(finish.files,finish.budget)
+    &&& finish.fuel == end.fuel
+    &&& finish.heap.len() == end.heap.words().len()
+    &&& forall |i: int| 0 <= i < finish.heap.len() ==> #[trigger] finish.heap[i] == end.heap.words()[i]@
+    &&& finish.memory as int + 8 * end.heap.used() == 256000000
+    &&& 3 + crate::front_guard::vm_spent(fs,path.v,n as nat) + finish.fuel == path.budget
+    &&& if finish.files.rust.is_some() || finish.files.nodes.is_some() {
+        finish.fault == 0 && finish.stack.len() == 0
+    } else {
+        finish.fault == 25 && finish.stack == seq![0u64]
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn project_erased_root(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
+    end: ReplayStart, seal: Option<Seal>) -> (result: (Seq<HStateProjection>,HStateProjection))
+    requires bytes.len() <= 524288, path.budget == 500000000,
+        render::indexed(fs,bytes,files), render::root_outcome(fs,bytes,files,path,end,Ok(seal)),
+    ensures erased_root(fs,bytes,files,path,end,seal,result.0,result.1),
+{
+    let n = path.v.len()-1;
+    let states = project_erased_prefix(fs,bytes,files,path,n as nat);
+    let finish = root_return_projection(states.last());
+    assert(values(end.stack@) =~= seq![0u64]);
+    (states,finish)
+}
+
+#[verifier::spinoff_prover]
+proof fn erase_completed_root(fs: Seq<Function>, bytes: Seq<u8>, files: Output, path: DrivePath,
+    end: ReplayStart, seal: Option<Seal>, states: Seq<H>, h: &H)
+    requires bytes.len() <= 524288, path.budget == 500000000,
+        render::indexed(fs,bytes,files), render::root_outcome(fs,bytes,files,path,end,Ok(seal)),
+        completed_prefix(fs,bytes,files,path,path.v.len()-1,states),
+        root_return(&states.last(),h,h.fault==0),
+    ensures erased_root(fs,bytes,files,path,end,seal,
+        Seq::new(states.len(), |i: int| h_projection(&states[i])),h_projection(h)),
+{
+    let n = path.v.len()-1;
+    let projected = Seq::new(states.len(), |i: int| h_projection(&states[i]));
+    erase_completed_prefix(fs,bytes,files,path,n,states);
+    root_return_projection_matches(&states.last(),h,h.fault==0);
+    assert(projected.last() == h_projection(&states.last()));
+    assert(values(end.stack@) =~= seq![0u64]);
+}
+
+/// The successful core audit has a mathematical execution on the same source
+/// and artifacts, ending with a generated request to publish both full files.
+pub open spec fn audited_erasure(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
+    nodes: Seq<u8>, budget: usize, end: ReplayStart, seal: Option<Seal>) -> bool {
+    let files = Output { rust: rust.skip(split as int), nodes };
+    exists |path: DrivePath, states: Seq<HStateProjection>, finish: HStateProjection|
+        #[trigger] erased_root(fs,bytes,files,path,end,seal,states,finish)
+        && crate::front_guard::drive_delivered(path,&end,fs,bytes,seal)
+        && erased_prefix(fs,bytes,path,path.v.len()-1,states)
+        && path.budget == budget
+        && finish.fault == 0 && finish.stack.len() == 0
+        && finish.files.rust == Some(rust) && finish.files.nodes == Some(nodes)
+        && finish.budget + rust.len() + nodes.len() == 50331648
+        && finish.fuel == end.fuel
+}
+
+#[verifier::spinoff_prover]
+pub proof fn prove_audited_erasure(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
+    nodes: Seq<u8>, end: ReplayStart, seal: Option<Seal>)
+    requires bytes.len() <= 524288, render::audited(fs,bytes,rust,split,nodes,500000000,end,seal),
+    ensures audited_erasure(fs,bytes,rust,split,nodes,500000000,end,seal),
+{
+    let path = audit_path(fs,bytes,rust,split,nodes,end,seal);
+    let files = Output { rust: rust.skip(split as int), nodes };
+    let (states,finish) = project_erased_root(fs,bytes,files,path,end,seal);
+    assert(erased_root(fs,bytes,files,path,end,seal,states,finish));
+}
+
+/// An audit file discrepancy preserves the exact files already saved. A
+/// generated request can still occur if either saved file is present.
+pub open spec fn saved_replay_erasure(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
+    nodes: Seq<u8>, budget: usize, saved: procedure::ReplayFiles) -> bool {
+    let files = Output { rust: rust.skip(split as int), nodes };
+    exists |path: DrivePath, end: ReplayStart, seal: Option<Seal>, states: Seq<HStateProjection>,
+        finish: HStateProjection|
+        #[trigger] erased_root(fs,bytes,files,path,end,seal,states,finish)
+        && crate::front_guard::drive_delivered(path,&end,fs,bytes,seal)
+        && erased_prefix(fs,bytes,path,path.v.len()-1,states)
+        && path.budget == budget && finish.files == saved
+        && render::first_saved_discrepancy(saved,rust,nodes).is_some()
+        && (finish.fault == 0 <==> saved.rust.is_some() || saved.nodes.is_some())
+}
+
 spec fn root_return(before: &H, after: &H, request: bool) -> bool {
     let pop = before.stack@.len() == 1
         && (before.files.rust.is_some() || before.files.nodes.is_some());
@@ -1242,7 +1511,9 @@ fn complete(fs:&[Function],bytes:&[u8],end:&ReplayStart,
         3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000,
         exists |states: Seq<H>| #[trigger]
             completed_prefix(fs@,bytes@,Output{rust:rust.skip(split as int),nodes},path,path.v.len()-1,states)
-            && root_return(&states.last(),&machine,true),
+            && root_return(&states.last(),&machine,true)
+            && erased_root(fs@,bytes@,Output{rust:rust.skip(split as int),nodes},path,*end,seal,
+                Seq::new(states.len(), |i: int| h_projection(&states[i])),h_projection(&machine)),
 {
     let ghost files=Output{rust:rust.skip(split as int),nodes};
     let (mut h,_,Ghost(states))=prefix(fs,bytes,None,Ghost(files),Ghost(path));
@@ -1254,6 +1525,7 @@ fn complete(fs:&[Function],bytes:&[u8],end:&ReplayStart,
     let request=h.launch_self_return();
     assert(request);
     assert(root_return(&states.last(),&h,request));
+    proof { erase_completed_root(fs@,bytes@,files,path,*end,seal,states,&h); }
     h
 }
 
@@ -1289,6 +1561,8 @@ fn from_audit<'a,E,C:FnOnce(&'a [u8])->Result<(),E>>(fs:&[Function],bytes:&[u8],
             &&& exists |states: Seq<H>| #[trigger]
                 completed_prefix(fs@,bytes@,files,path,path.v.len()-1,states)
                 && root_return(&states.last(),&machine,true)
+                && erased_root(fs@,bytes@,files,path,*end,seal,
+                    Seq::new(states.len(), |i: int| h_projection(&states[i])),h_projection(&machine))
             &&& 3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000
         }),
 {
@@ -1298,6 +1572,7 @@ fn from_audit<'a,E,C:FnOnce(&'a [u8])->Result<(),E>>(fs:&[Function],bytes:&[u8],
 }
 
 // The last failed attempt is outside the prefix of successful edges.
+pub use last::prove_saved_replay_erasure;
 mod last {
 use super::*;
 verus! {
@@ -1908,6 +2183,19 @@ spec fn saved_run(fs:Seq<Function>,bytes:Seq<u8>,files:Output,
 }
 
 #[verifier::spinoff_prover]
+pub proof fn prove_saved_replay_erasure(fs: Seq<Function>, bytes: Seq<u8>, rust: Seq<u8>, split: usize,
+    nodes: Seq<u8>, saved: procedure::ReplayOutputs)
+    requires bytes.len() <= 524288,
+        render::rejected(fs,bytes,rust,split,nodes,500000000,AuditError::Files(saved)),
+    ensures saved_replay_erasure(fs,bytes,rust,split,nodes,500000000,saved.view()),
+{
+    let files = Output { rust: rust.skip(split as int), nodes };
+    let (path,end,seal) = saved_run(fs,bytes,files,saved);
+    let (states,finish) = project_erased_root(fs,bytes,files,path,end,seal);
+    assert(erased_root(fs,bytes,files,path,end,seal,states,finish));
+}
+
+#[verifier::spinoff_prover]
 fn from_files(fs:&[Function],bytes:&[u8],
         Ghost(rust):Ghost<Seq<u8>>,Ghost(split):Ghost<usize>,Ghost(nodes):Ghost<Seq<u8>>,
         Ghost(saved):Ghost<procedure::ReplayOutputs>)->(machine:H)
@@ -1926,6 +2214,8 @@ fn from_files(fs:&[Function],bytes:&[u8],
             &&& exists |states: Seq<H>| #[trigger]
                 completed_prefix(fs@,bytes@,files,path,path.v.len()-1,states)
                 && root_return(&states.last(),&machine,machine.fault==0)
+                && erased_root(fs@,bytes@,files,path,end,seal,
+                    Seq::new(states.len(), |i: int| h_projection(&states[i])),h_projection(&machine))
             &&& machine.fuel==end.fuel && matched(&machine,&end.heap)
             &&& 3+crate::front_guard::vm_spent(fs@,path.v,(path.v.len()-1) as nat)+machine.fuel==500000000
         }),
@@ -1940,6 +2230,7 @@ fn from_files(fs:&[Function],bytes:&[u8],
     }
     let _=h.launch_self_return();
     assert(root_return(&states.last(),&h,h.fault==0));
+    proof { erase_completed_root(fs@,bytes@,files,path,end,seal,states,&h); }
     h
 }
 }
