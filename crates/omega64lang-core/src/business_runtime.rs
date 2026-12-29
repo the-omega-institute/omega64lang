@@ -1,15 +1,32 @@
-//! Host boundary for extracting the executable prefix from the verified runtime.
+//! Byte projection of the verified runtime and host comparison of the row guard.
 
-use crate::audit_rules::first_difference;
-#[cfg(not(verus_keep_ghost))]
-use crate::audit_rules::single_annotation;
+use crate::audit_rules::{first_difference, single_annotation};
+use crate::business_render::append;
 #[cfg(not(verus_keep_ghost))]
 use alloc::string::String;
+use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 const START: [u8; 34] = *b"// Generated runtime starts here.\n";
 const END: [u8; 29] = *b"// End of generated runtime.\n";
+const HEADER: [u8; 68] = *b"#![allow(unused_mut,unused_variables,unused_assignments,dead_code)]\n";
+const CONTRACT: [u8; 40] = *b"#[cfg_attr(verus_keep_ghost, verus_spec(";
+const CONTRACT_END: [u8; 3] = *b"))]";
+const GHOST: [u8; 24] = *b"#[cfg(verus_keep_ghost)]";
+const PRINT_GUARD: [u8; 29] = *b"#[cfg(not(verus_keep_ghost))]";
+const ROW: [u8; 82] =
+    *b"fn m_row(label:&str,mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,mut r4:u64,)->u64{";
+const PROOF: [u8; 8] = *b"proof! {";
+const PROOF_MARK: [u8; 6] = *b"proof!";
+const PRINT: [u8; 74] =
+    *b"{let a=s0;let b=s1;let c=s2;let d=s3;println!(\"{label} {a} {b} {c} {d}\");}";
+
+enum Emission {
+    Omit,
+    Copy(usize, usize),
+    Print,
+}
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -38,6 +55,108 @@ spec fn marked_region(source: Seq<u8>, begin: int, end: int) -> bool {
     &&& forall |i: int| 0 <= i ==> !#[trigger] marker_at(source, END@, i, open)
     &&& forall |i: int| begin <= i ==> !#[trigger] marker_at(source, START@, i, source.len() as int)
     &&& forall |i: int| close <= i ==> !#[trigger] marker_at(source, END@, i, source.len() as int)
+}
+
+spec fn starts(line: Seq<u8>, prefix: Seq<u8>) -> bool {
+    prefix.len() <= line.len() && line.take(prefix.len() as int) == prefix
+}
+
+spec fn one_annotation(bytes: Seq<u8>, open: u8, close: u8) -> bool {
+    &&& bytes.len() >= 2
+    &&& bytes[0] == open && bytes.last() == close
+    &&& crate::audit_rules::nesting(bytes, bytes.len(), open, close) == 0
+    &&& forall |j: int| 0 < j < bytes.len() ==>
+        #[trigger] crate::audit_rules::nesting(bytes, j as nat, open, close) > 0
+    &&& forall |j: int| 0 <= j < bytes.len() ==> crate::audit_rules::plain_token(#[trigger] bytes[j])
+}
+
+spec fn physical_line(source: Seq<u8>, from: int, end: int, next: int) -> bool {
+    &&& 0 <= from <= end <= next <= source.len()
+    &&& from < next
+    &&& if next == end {
+        next == source.len()
+    } else {
+        &&& source[next - 1] == b'\n'
+        &&& end == if next - 1 > from && source[next - 2] == b'\r' { next - 2 } else { next - 1 }
+    }
+    &&& forall |i: int| from <= i < next - (if next == end { 0int } else { 1int }) ==>
+        #[trigger] source[i] != b'\n'
+}
+
+#[verifier::opaque]
+spec fn projects_piece(source: Seq<u8>, from: int, next: int, emission: Emission) -> bool {
+    exists |end: int, after: int|
+        #![trigger physical_line(source, from, end, after)]
+        physical_line(source, from, end, after) && {
+            let line = source.subrange(from, end);
+            match emission {
+                Emission::Omit =>
+                    (after == next && starts(line, CONTRACT@)
+                        && line.skip(line.len() - CONTRACT_END@.len()) == CONTRACT_END@
+                        && one_annotation(line.skip(1), b'[', b']'))
+                    || (line == GHOST@ && exists |stop: int| {
+                        &&& #[trigger] physical_line(source, after, stop, next)
+                        &&& starts(source.subrange(after, stop), PROOF@)
+                        &&& one_annotation(source.subrange(after + 7, stop), b'{', b'}')
+                    }),
+                Emission::Copy(lo, hi) => {
+                    ||| lo as int == from && hi as int == end && next == after
+                        && (line.len() == 0 || line[0] != b'#') && !starts(line, PROOF_MARK@)
+                    ||| line == GHOST@ && lo as int == after
+                        && physical_line(source, after, hi as int, next)
+                        && source.subrange(after, hi as int) == ROW@
+                },
+                Emission::Print => line == PRINT_GUARD@ && exists |stop: int| {
+                    &&& #[trigger] physical_line(source, after, stop, next)
+                    &&& source.subrange(after, stop) == PRINT@
+                },
+            }
+        }
+}
+
+spec fn emitted(source: Seq<u8>, emission: Emission) -> Seq<u8> {
+    match emission {
+        Emission::Omit => seq![],
+        Emission::Copy(lo, hi) => source.subrange(lo as int, hi as int).push(b'\n'),
+        Emission::Print => PRINT@.subrange(1, PRINT@.len() - 1).push(b'\n'),
+    }
+}
+
+spec fn is_print(emission: Emission) -> bool {
+    matches!(emission, Emission::Print)
+}
+
+struct ProjectionStep {
+    next: usize,
+    output_end: usize,
+    printed: bool,
+    emission: Emission,
+}
+
+#[verifier::opaque]
+spec fn projected(
+    source: Seq<u8>, out: Seq<u8>, steps: Seq<ProjectionStep>, cursor: int, printed: bool,
+) -> bool
+    decreases steps.len(),
+{
+    if steps.len() == 0 {
+        cursor == 0 && out == HEADER@ && !printed
+    } else {
+        let step = steps.last();
+        let prefix = steps.drop_last();
+        let from = if prefix.len() == 0 { 0int } else { prefix.last().next as int };
+        let start = if prefix.len() == 0 { HEADER@.len() as int } else { prefix.last().output_end as int };
+        let was_printed = prefix.len() != 0 && prefix.last().printed;
+        &&& 0 <= from < cursor <= source.len()
+        &&& cursor == step.next
+        &&& 0 <= start <= step.output_end == out.len()
+        &&& step.printed == printed
+        &&& printed == (was_printed || is_print(step.emission))
+        &&& is_print(step.emission) ==> !was_printed
+        &&& projects_piece(source, from, cursor, step.emission)
+        &&& out.skip(start) == emitted(source, step.emission)
+        &&& projected(source, out.take(start), prefix, from, was_printed)
+    }
 }
 }
 
@@ -102,6 +221,228 @@ fn runtime_region(source: &[u8]) -> Result<(usize, usize), &'static str> {
     Ok((begin, end))
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(found =>
+    ensures found <==> starts(line@, prefix@),
+))]
+fn starts_with(line: &[u8], prefix: &[u8]) -> bool {
+    prefix.len() <= line.len() && first_difference(&line[..prefix.len()], prefix).is_none()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires from < source.len(),
+    ensures physical_line(source@, from as int, result.0 as int, result.1 as int),
+))]
+fn line_bounds(source: &[u8], from: usize) -> (usize, usize) {
+    let mut lf = from;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant from <= lf <= source.len(), from < source.len(),
+            forall |i: int| from <= i < lf ==> #[trigger] source@[i] != b'\n',
+        decreases source.len() - lf,
+    ))]
+    while lf < source.len() && source[lf] != b'\n' {
+        lf += 1;
+    }
+    if lf == source.len() {
+        return (source.len(), source.len());
+    }
+    let end = if lf > from && source[lf - 1] == b'\r' { lf - 1 } else { lf };
+    (end, lf + 1)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires from < source.len(),
+    ensures
+        result.is_ok() ==> {
+            let (next, emission) = result.unwrap();
+            &&& from < next <= source.len()
+            &&& projects_piece(source@, from as int, next as int, emission)
+            &&& is_print(emission) ==> !printed
+            &&& match emission {
+                Emission::Copy(lo, hi) => from <= lo <= hi <= next,
+                _ => true,
+            }
+        },
+))]
+fn project_piece(
+    source: &[u8], from: usize, printed: bool,
+) -> Result<(usize, Emission), &'static str> {
+    let (end, next) = line_bounds(source, from);
+    let line = &source[from..end];
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(projects_piece); }
+    if starts_with(line, &CONTRACT)
+        && first_difference(&line[line.len() - CONTRACT_END.len()..], &CONTRACT_END).is_none()
+        && single_annotation(&line[1..], b'[', b']')
+    {
+        return Ok((next, Emission::Omit));
+    }
+    if first_difference(line, &GHOST).is_none() {
+        if next == source.len() {
+            return Err("missing proof");
+        }
+        let (stop, after) = line_bounds(source, next);
+        let payload = &source[next..stop];
+        if first_difference(payload, &ROW).is_none() {
+            return Ok((after, Emission::Copy(next, stop)));
+        }
+        if starts_with(payload, &PROOF) {
+            let annotation = &payload[7..];
+            if single_annotation(annotation, b'{', b'}') {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(annotation@ == source@.subrange(next as int + 7, stop as int));
+                    assert(one_annotation(annotation@, b'{', b'}'));
+                    assert(exists |cut: int| #[trigger] physical_line(source@, next as int, cut, after as int)
+                        && starts(source@.subrange(next as int, cut), PROOF@)
+                        && one_annotation(source@.subrange(next as int + 7, cut), b'{', b'}'));
+                }
+                return Ok((after, Emission::Omit));
+            }
+        }
+        return Err("unrecognized proof annotation");
+    }
+    if first_difference(line, &PRINT_GUARD).is_none() {
+        if next == source.len() {
+            return Err("missing print");
+        }
+        let (stop, after) = line_bounds(source, next);
+        if printed || first_difference(&source[next..stop], &PRINT).is_some() {
+            return Err("unrecognized external statement");
+        }
+        return Ok((after, Emission::Print));
+    }
+    if (!line.is_empty() && line[0] == b'#') || starts_with(line, &PROOF_MARK) {
+        return Err("unknown annotation");
+    }
+    Ok((next, Emission::Copy(from, end)))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn extend_projection(
+    source: Seq<u8>, old: Seq<u8>, out: Seq<u8>, steps: Seq<ProjectionStep>,
+    cursor: int, printed: bool, step: ProjectionStep,
+)
+    requires
+        projected(source, old, steps, cursor, printed),
+        projects_piece(source, cursor, step.next as int, step.emission),
+        out == old + emitted(source, step.emission),
+        0 <= cursor < step.next <= source.len(),
+        step.output_end == out.len(),
+        step.printed == (printed || is_print(step.emission)),
+        is_print(step.emission) ==> !printed,
+    ensures
+        projected(source, out, steps.push(step), step.next as int, step.printed),
+{
+    reveal(projected);
+    assert(steps.push(step).drop_last() == steps);
+    assert(out.take(old.len() as int) == old);
+    assert(out.skip(old.len() as int) == emitted(source, step.emission));
+}
+
+proof fn initial_projection(source: Seq<u8>)
+    ensures projected(source, HEADER@, Seq::<ProjectionStep>::empty(), 0, false),
+{
+    reveal(projected);
+}
+
+#[verifier::opaque]
+spec fn complete_projection(source: Seq<u8>, out: Seq<u8>) -> bool {
+    exists |steps: Seq<ProjectionStep>| #[trigger] projected(source, out, steps, source.len() as int, true)
+}
+
+proof fn finish_projection(source: Seq<u8>, out: Seq<u8>, steps: Seq<ProjectionStep>)
+    requires projected(source, out, steps, source.len() as int, true),
+    ensures complete_projection(source, out),
+{
+    reveal(complete_projection);
+    assert(exists |history: Seq<ProjectionStep>|
+        #[trigger] projected(source, out, history, source.len() as int, true));
+}
+
+#[verifier::opaque]
+spec fn source_projection(source: Seq<u8>, out: Seq<u8>) -> bool {
+    exists |begin: int, end: int| #[trigger] marked_region(source, begin, end)
+        && complete_projection(source.subrange(begin, end), out)
+}
+
+proof fn finish_reference(source: Seq<u8>, out: Seq<u8>, begin: int, end: int)
+    requires
+        marked_region(source, begin, end),
+        complete_projection(source.subrange(begin, end), out),
+    ensures source_projection(source, out),
+{
+    reveal(source_projection);
+    assert(exists |lo: int, hi: int| #[trigger] marked_region(source, lo, hi)
+        && complete_projection(source.subrange(lo, hi), out));
+}
+}
+
+/// Copy the verified runtime bytes, preserving the original line grammar.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() ==> complete_projection(source@, result.unwrap()@),
+))]
+fn project_runtime(source: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    append(&mut out, &HEADER);
+    let mut cursor = 0;
+    let mut printed = false;
+    #[cfg(verus_keep_ghost)]
+    vstd::prelude::proof_decl! { let ghost mut steps = Seq::<ProjectionStep>::empty(); }
+    #[cfg(verus_keep_ghost)]
+    proof! { initial_projection(source@); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant cursor <= source.len(), projected(source@, out@, steps, cursor as int, printed),
+        decreases source.len() - cursor,
+    ))]
+    while cursor < source.len() {
+        let (next, emission) = project_piece(source, cursor, printed)?;
+        #[cfg(verus_keep_ghost)]
+        vstd::prelude::proof_decl! {
+            let ghost previous = out@;
+            let ghost was_printed = printed;
+        }
+        match emission {
+            Emission::Omit => {}
+            Emission::Copy(lo, hi) => {
+                append(&mut out, &source[lo..hi]);
+                out.push(b'\n');
+            }
+            Emission::Print => {
+                append(&mut out, &PRINT[1..PRINT.len() - 1]);
+                out.push(b'\n');
+                printed = true;
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let step = ProjectionStep { next, output_end: out.len(), printed, emission };
+            extend_projection(source@, previous, out@, steps, cursor as int, was_printed, step);
+            steps = steps.push(step);
+        }
+        cursor = next;
+    }
+    if !printed {
+        return Err("no external print");
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        finish_projection(source@, out@, steps);
+    }
+    Ok(out)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() ==> source_projection(source@, result.unwrap()@),
+))]
+fn project_reference(source: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let (begin, end) = runtime_region(source)?;
+    let out = project_runtime(&source[begin..end])?;
+    #[cfg(verus_keep_ghost)]
+    proof! { finish_reference(source@, out@, begin as int, end as int); }
+    Ok(out)
+}
+
 /// Reconstruct the standalone Rust runtime prefix from the embedded proof source.
 /// Extraction and the fixed output statement are host boundaries.
 #[cfg(not(verus_keep_ghost))]
@@ -111,52 +452,10 @@ pub fn proved_prefix() -> Result<String, &'static str> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 348d735c992df51f8bad37ec19927354129654aa794c3316ca58eba0c8ee2117 将已证明的区间用于原源码切片。行注解擦除、固定打印与守卫仍由宿主检查。
+// verus-boundary 2b1a898527272cf74e625d75a5daa626b67f8a0244a3c988d7288e5063ee1f8a 将已证明的参考前缀转成 UTF-8，用原诊断核对 row_gate 与 m_row 守卫。
 fn extract_prefix(proof: &str) -> Result<String, &'static str> {
-    let (begin, end) = runtime_region(proof.as_bytes())?;
-    // Both bounds are adjacent to ASCII marker lines in the same source.
-    let body = &proof[begin..end];
-    let mut prefix =
-        String::from("#![allow(unused_mut,unused_variables,unused_assignments,dead_code)]\n");
-    let mut lines = body.lines();
-    let mut printed = false;
-    while let Some(line) = lines.next() {
-        if line.starts_with("#[cfg_attr(verus_keep_ghost, verus_spec(") && line.ends_with("))]")
-            && single_annotation(&line.as_bytes()[1..], b'[', b']')
-        {
-            continue;
-        }
-        if line == "#[cfg(verus_keep_ghost)]" {
-            let ghost = lines.next().ok_or("missing proof")?;
-            // Only the standalone program prints. Preserve the entire row
-            // function when stripping its no_std receiver build guard.
-            if ghost == "fn m_row(label:&str,mut r0:u64,mut r1:u64,mut r2:u64,mut r3:u64,mut r4:u64,)->u64{" {
-                prefix.push_str(ghost);
-                prefix.push('\n');
-                continue;
-            }
-            if !ghost.starts_with("proof! {") || !single_annotation(&ghost.as_bytes()[7..], b'{', b'}') {
-                return Err("unrecognized proof annotation");
-            }
-            continue;
-        }
-        if line == "#[cfg(not(verus_keep_ghost))]" {
-            let print = lines.next().ok_or("missing print")?;
-            if printed || print != "{let a=s0;let b=s1;let c=s2;let d=s3;println!(\"{label} {a} {b} {c} {d}\");}" {
-                return Err("unrecognized external statement");
-            }
-            printed = true;
-            prefix.push_str(&print[1..print.len() - 1]);
-        } else if line.starts_with('#') || line.starts_with("proof!") {
-            return Err("unknown annotation");
-        } else {
-            prefix.push_str(line);
-        }
-        prefix.push('\n');
-    }
-    if !printed {
-        return Err("no external print");
-    }
+    let prefix = String::from_utf8(project_reference(proof.as_bytes())?)
+        .map_err(|_| "runtime projection is not UTF-8")?;
     let (_, gate) = proof.split_once("fn row_gate(").ok_or("missing gate")?;
     let (_, gate) = gate.split_once(" -> u64 {\n").ok_or("missing gate body")?;
     let (gate, _) = gate.split_once("\ns0}\n").ok_or("missing gate end")?;
@@ -173,7 +472,32 @@ fn extract_prefix(proof: &str) -> Result<String, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_prefix, runtime_region};
+    use super::{extract_prefix, project_runtime, runtime_region};
+
+    #[test]
+    fn runtime_projection_tracks_each_line_and_requires_one_print() {
+        let contract = "#[cfg_attr(verus_keep_ghost, verus_spec())]\n";
+        let proof = "#[cfg(verus_keep_ghost)]\nproof! { assert(true); }\n";
+        let print = "#[cfg(not(verus_keep_ghost))]\n{let a=s0;let b=s1;let c=s2;let d=s3;println!(\"{label} {a} {b} {c} {d}\");}\n";
+        let source = alloc::format!("// λ\r\n{contract}\n{proof}{print}s0}}\n");
+        let expected = concat!(
+            "#![allow(unused_mut,unused_variables,unused_assignments,dead_code)]\n",
+            "// λ\n\n",
+            "let a=s0;let b=s1;let c=s2;let d=s3;println!(\"{label} {a} {b} {c} {d}\");\n",
+            "s0}\n"
+        );
+        assert_eq!(project_runtime(source.as_bytes()).unwrap(), expected.as_bytes());
+        assert_eq!(
+            project_runtime(alloc::format!("{source}{print}").as_bytes()),
+            Err("unrecognized external statement")
+        );
+        assert_eq!(project_runtime(b"// ordinary\n"), Err("no external print"));
+        assert_eq!(project_runtime(b"#[cfg(verus_keep_ghost)]"), Err("missing proof"));
+        assert_eq!(
+            project_runtime(b"#[cfg(not(verus_keep_ghost))]\n"),
+            Err("missing print")
+        );
+    }
 
     #[test]
     fn runtime_region_preserves_original_marker_selection() {
