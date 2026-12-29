@@ -1003,6 +1003,7 @@ verus! {
 
 mod launch {
 use super::*;
+use crate::procedure_render as render;
 
 struct Arguments<'a> {
     count: u64,
@@ -1084,29 +1085,29 @@ impl Arguments<'_> {
 // At the original entry(self), link the successful launch to the indexed
 // Rust suffix and precisely the root that the ordinary prefix consumes.
 #[verifier::spinoff_prover]
-proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
+proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRun, E>>(
     source: Seq<u8>, table: Seq<u8>, h: &H, fs: Seq<crate::procedure::Function>, bytes: Seq<u8>,
     rust: Seq<u8>, split: usize, nodes: Seq<u8>, check: C,
     root: crate::procedure::ReplayStart,
 ) -> (out: (Seq<crate::front_guard::RowPoint>, Seq<crate::front_guard::ModeMachine>,
     Seq<crate::front_guard::ModeAnswer>, (HStateProjection, HStateProjection)))
     requires h.ordinary_loaded(source, table),
-        super::super::runtime_checked(rust, split, check),
-        super::super::encoded(fs, bytes, rust.skip(split as int), nodes),
-        super::super::indexed(fs, bytes, super::super::Output { rust: rust.skip(split as int), nodes }),
+        render::runtime_checked(rust, split, check),
+        render::encoded(fs, bytes, rust.skip(split as int), nodes),
+        render::indexed(fs, bytes, render::Output { rust: rust.skip(split as int), nodes }),
         root.initial(fs, bytes, 500_000_000), fs.len() <= usize::MAX,
         fs[root.id as int].slots == 0,
         fs[root.id as int].code@[0].kind == crate::procedure::Kind::Op(27),
     ensures ({
-        let files = super::super::Output { rust: rust.skip(split as int), nodes };
+        let files = render::Output { rust: rust.skip(split as int), nodes };
         let (v, w, o, states) = out;
         let main = root.id;
         let heap = w[0].heap;
         let r = crate::mode_transfer::rebased(&heap);
         let first = v[0];
         &&& h.ordinary_loaded(source, table)
-        &&& super::super::has_positions(fs, bytes, files, main)
-        &&& files.rust.skip(files.rust.len() - super::super::entry(fs.len()).len())
+        &&& render::has_positions(fs, bytes, files, main)
+        &&& files.rust.skip(files.rust.len() - render::entry(fs.len()).len())
             == b"fn main(){run(f"@ + crate::business_render::decimal(main as u64) + b");}\n"@
         &&& fs[main as int].args == 0 && first.active.id == main
         &&& first.active.slots.len() == 0 && first.callers.len() == 0
@@ -1114,7 +1115,7 @@ proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
         &&& first == (crate::front_guard::RowPoint { heaps: seq![r], ..root.first_point(fs) })
         &&& v.len() == 2 && crate::front_guard::vm_prefix(fs, bytes, v)
         &&& crate::front_guard::RowTrace::ordinary_edges(fs, bytes, v, seq![root.segment, root.segment])
-        &&& super::super::entry_prefix(fs, bytes, files, main, first.active.vm)
+        &&& render::entry_prefix(fs, bytes, files, main, first.active.vm)
         &&& crate::control::values(first.active.vm.stack) == h.stack@ && first.active.vm.fuel == h.fuel
         &&& first.files == h.files.view()
         &&& h.memory as int + 8 * r.used() == 256000000
@@ -1140,12 +1141,12 @@ proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
         &&& binary::first_mode_physical_result(h, states)
     }),
 {
-    let files = super::super::Output { rust: rust.skip(split as int), nodes };
+    let files = render::Output { rust: rust.skip(split as int), nodes };
     assert(h.heap@[0]@.len() == 0 && h.memory <= usize::MAX);
     let heap = crate::mode_heap::ordinary_entry_heap(h.heap, h.memory as usize);
     crate::mode_transfer::rebase(&heap);
     let r = crate::mode_transfer::rebased(&heap);
-    super::super::indexed_root(fs, bytes, files, root.id);
+    render::indexed_root(fs, bytes, files, root.id);
     assert(crate::procedure::valid_function(fs, crate::procedure::PRIMITIVES@, root.id as int));
     assert(crate::procedure::valid_row(fs, crate::procedure::PRIMITIVES@, root.id as int, 0));
     assert(1 < fs[root.id as int].code@.len());
@@ -1155,7 +1156,7 @@ proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
     assert(first.files == h.files.view());
     assert(first.active.vm.stack.len() == 0 && h.stack@.len() == 0);
     assert(crate::control::values(first.active.vm.stack) =~= h.stack@);
-    super::super::entry_prefix_proof(fs, bytes, files, root.id, first.active.vm);
+    render::entry_prefix_proof(fs, bytes, files, root.id, first.active.vm);
     assert forall |i: int| 0 <= i < r.words().len() implies
         #[trigger] h.view_cells(i as u64) == r.words()[i]@ by {
         if i == 4 || i == 5 {
@@ -1174,31 +1175,31 @@ proof fn ordinary_indexed_entry<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
 // The successful audit supplies the checked root for the compiler bytes.
 // Only the actual ordinary entry supplies the runtime source and table.
 #[verifier::spinoff_prover]
-proof fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
+proof fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<render::RuntimeRun, E>>(
     source: Seq<u8>, table: Seq<u8>, h: &H, fs: Seq<crate::procedure::Function>, bytes: Seq<u8>,
     rust: Seq<u8>, split: usize, nodes: Seq<u8>, check: C,
     end: crate::procedure::ReplayStart, seal: Option<crate::scalar_closure::Seal>,
 ) -> (out: (Seq<crate::front_guard::RowPoint>, Seq<HStateProjection>,
     Seq<crate::front_guard::ModeMachine>, Seq<crate::front_guard::ModeAnswer>))
     requires h.ordinary_loaded(source, table),
-        super::super::runtime_checked(rust, split, check),
-        super::super::audited(fs, bytes, rust, split, nodes, 500_000_000, end, seal),
+        render::runtime_checked(rust, split, check),
+        render::audited(fs, bytes, rust, split, nodes, 500_000_000, end, seal),
         fs.len() <= usize::MAX,
         (exists |names: usize, render: usize|
             #[trigger] crate::front_guard::main_render_code(fs, bytes, end.id, names, render)),
     ensures ({
-        let files = super::super::Output { rust: rust.skip(split as int), nodes };
+        let files = render::Output { rust: rust.skip(split as int), nodes };
         let (v, states, w, o) = out;
         let id = end.id;
         &&& v.len() == 5 && states.len() == v.len()
         &&& h.ordinary_loaded(source, table)
         &&& binary::relay::ordinary_entry_projection(h, source, table, states[0])
-        &&& files.rust.skip(files.rust.len() - super::super::entry(fs.len()).len())
+        &&& files.rust.skip(files.rust.len() - render::entry(fs.len()).len())
             == b"fn main(){run(f"@ + crate::business_render::decimal(id as u64) + b");}\n"@
         &&& v[0].active.id == id && v[0].active.slots.len() == 0 && v[0].callers.len() == 0
         &&& v[0].active.vm.frame
             == (crate::control::ReplayFrame { pc: 0, base: 0, depth: 1 })
-        &&& super::super::entry_prefix(fs, bytes, files, id, v[0].active.vm)
+        &&& render::entry_prefix(fs, bytes, files, id, v[0].active.vm)
         &&& binary::site(fs, bytes, files, v[0], 27)
         &&& binary::first_mode_physical_result(h, (states[0], states[1]))
         &&& crate::front_guard::ordinary_first_turn(fs, bytes, w, o)
@@ -1215,10 +1216,10 @@ proof fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
         &&& states[2] == (HStateProjection { stack: seq![0u64, 3u64], fuel: 499999994, ..states[1] })
         &&& states[3] == (HStateProjection { stack: seq![0u64], fuel: 499999990, ..states[1] })
         &&& states[4] == (HStateProjection { stack: Seq::empty(), fuel: 499999989, ..states[1] })
-        &&& super::super::local_effect(fs, v[1], v[2])
-        &&& super::super::physical_binary(10, states[2].stack, states[2].fuel, states[3].stack,
+        &&& render::local_effect(fs, v[1], v[2])
+        &&& render::physical_binary(10, states[2].stack, states[2].fuel, states[3].stack,
             states[3].fuel, states[3].fault)
-        &&& super::super::flow::action(fs, v[3], v[4])
+        &&& render::flow::action(fs, v[3], v[4])
         &&& v[4].active.kind(fs) == crate::procedure::Kind::Op(27)
         &&& v[4].active.id == id && v[4].callers == v[1].callers
         &&& v[4].active.slots == v[1].active.slots && v[4].heaps == v[1].heaps && v[4].files == v[1].files
@@ -1231,10 +1232,10 @@ proof fn ordinary_indexed_guard<'a, E, C: FnOnce(&'a [u8]) -> Result<(), E>>(
         }
     }),
 {
-    let files = super::super::Output { rust: rust.skip(split as int), nodes };
+    let files = render::Output { rust: rust.skip(split as int), nodes };
     let witness = choose |p: crate::front_guard::DrivePath|
         #[trigger] crate::front_guard::drive_delivered(p, &end, fs, bytes, seal)
-        && p.budget == 500_000_000 && super::super::root_outcome(fs, bytes, files, p, end, Ok(seal));
+        && p.budget == 500_000_000 && render::root_outcome(fs, bytes, files, p, end, Ok(seal));
     let root = witness.start;
     assert(root.initial(fs, bytes, 500_000_000) && root.id == end.id);
     let (names, render) = choose |names: usize, render: usize|

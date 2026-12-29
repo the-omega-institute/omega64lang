@@ -400,6 +400,7 @@ use crate::procedure::{Function,PRIMITIVES,Operation,ReplayState};
 use crate::control::ReplayProgress;
 use crate::procedure_render::{self as render,Output,Positions,interval,visit,statement};
 use crate::business_render::decimal;
+use crate::scalar_closure::ReplaySegment;
 verus! {
 type Result23=DataFault<ReplayWord>;
 spec fn fail_input(h:&H,m:&ReplayHeap,s:Seq<ReplayWord>,f:usize,b:usize)->bool {
