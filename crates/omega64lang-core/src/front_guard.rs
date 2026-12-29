@@ -45156,7 +45156,7 @@ impl RenderParse {
 
 impl RowTrace {
     // Use the original positions and pre-dispatch data of the same parse.
-    open spec fn ordinary_parse_indices(self,fs:Seq<Function>,v:Seq<RowPoint>) -> bool {
+    spec fn ordinary_parse_indices(self,fs:Seq<Function>,v:Seq<RowPoint>) -> bool {
         let n = self.ready.len();
         &&& 120+n < v.len()
         &&& self.points == v.subrange(120,121+n as int)
@@ -46529,7 +46529,7 @@ impl RowTrace {
         ensures ({
             let i = 120+j+5;
             &&& advance == i+3+Self::ordinary_shallower(v,i+1).index_of_first(true).unwrap()-120
-            &&& self.parse_line_extent(j,advance)
+            &&& advance < last && self.parse_line_extent(j,advance)
         }),
     {
         let at = 120+j;
@@ -46638,14 +46638,16 @@ impl RowTrace {
         }
         let head = self.ordinary_walk_scan_at(fs,bytes,t,v,scan,row,s,end,cut,run,field);
         assert(self.points[head.inc+4] == a);
+        self.field_scope_heaps(fs,bytes,t,0,head.inc+4);
+        assert(a.heaps.len() > 0);
         self.parse_line_decide(fs,bytes,t,row,s,p,scan,head);
         let j = head.store+4;
+        assert(j < last);
         let advance = if parse_skips_line(s,p) {
             j
         } else {
             reveal(parse_write_code);
             assert(self.points[j] == v[120+j]);
-            assert(j < last);
             let back = self.ordinary_walk_row_extent(fs,bytes,t,v,row,j,last);
             self.parse_line_resume(fs,bytes,t,row,j,back);
             back
@@ -46653,6 +46655,7 @@ impl RowTrace {
         let before = self.points[advance].active;
         assert(before.id == id && before.vm.frame.pc == 38 && before.slots[5].value == line_limit(s,p));
         let h = 120+advance;
+        assert(0 <= advance < last);
         assert(v[h] == self.points[advance]);
         Self::parse_recover_line_local(fs,bytes,v,h,end);
         Self::parse_recover_line_local(fs,bytes,v,h+1,end);
