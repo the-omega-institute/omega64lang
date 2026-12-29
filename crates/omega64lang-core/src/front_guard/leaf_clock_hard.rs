@@ -3289,6 +3289,123 @@ pub(super) proof fn short_board_trial_mask_on_trace(fs: Seq<Function>, bytes: Se
     }
 }
 
+/// Each observed edge preserves the stack below both frame bases.
+#[verifier::spinoff_prover]
+proof fn ordinary_slot_stack_edge(fs: Seq<Function>, bytes: Seq<u8>, a: RowPoint, b: RowPoint, base: nat)
+    requires a.vm_step(fs, bytes, b),
+        base <= a.active.vm.frame.base && base <= b.active.vm.frame.base,
+        a.active.vm.frame.base <= a.active.vm.stack.len(),
+        b.active.vm.frame.base <= b.active.vm.stack.len(),
+        matches!(a.active.kind(fs), Kind::Return | Kind::Finish) ==>
+            a.callers.len() > 0 && a.callers.last().kind(fs) is Call,
+    ensures crate::control::frame_prefix(a.active.vm.stack, b.active.vm.stack, base),
+{
+    let x = a.active.vm;
+    let y = b.active.vm;
+    let k = a.active.kind(fs);
+    match k {
+        Kind::Call(_) => {
+            assert(a.call(fs, b));
+            assert(y.stack == x.stack.take(y.frame.base as int));
+        },
+        Kind::Return | Kind::Finish => {
+            assert(a.resume(fs, b));
+            assert(y.stack == x.stack);
+        },
+        Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } => {
+            assert(k != Kind::Op(23));
+            a.launch_vm_data(fs, bytes, b);
+            let r = a.dispatch_input(fs, b);
+            let (take, _, _) = crate::procedure::data_cost(k, PRIMITIVES@).unwrap();
+            let left = x.stack.len() - take;
+            assert(r.stack == y.stack && base <= left);
+            if crate::procedure::buffer_kind(k) {
+                assert(crate::procedure::can_invoke(k, PRIMITIVES@,
+                    a.heaps.last().words().len() as usize, x.frame.base, x.stack, x.fuel));
+                let result = choose |result| #[trigger] buffer_completion(k, bytes, &a.heaps.last(),
+                    &b.heaps.last(), x.stack, y.stack, x.fuel, y.fuel, result, Ok(()));
+                assert(buffer_completion(k, bytes, &a.heaps.last(), &b.heaps.last(), x.stack,
+                    y.stack, x.fuel, y.fuel, result, Ok(())));
+            }
+            assert(y.stack.take(left) =~= x.stack.take(left));
+            shorter_prefix(x.stack, y.stack, left as nat, base);
+        },
+        _ => {
+            if k is If {
+                assert(x.frame.base < x.stack.len());
+                assert(y.stack =~= x.stack.drop_last());
+            } else {
+                assert(y.stack == x.stack);
+            }
+        },
+    }
+    assert(y.stack.take(base as int) =~= x.stack.take(base as int));
+}
+
+/// Preserve the original child input across the actual nested calls.
+/// The heap history stays equal when the observed interval has no buffer step.
+#[verifier::spinoff_prover]
+proof fn ordinary_slot_child_context(fs: Seq<Function>, bytes: Seq<u8>, v: Seq<RowPoint>,
+    first: int, last: int)
+    requires vm_prefix(fs, bytes, v), 0 <= first <= last < v.len(),
+        forall |i: int| first <= i <= last ==> v[first].callers.len() <= (#[trigger] v[i]).callers.len(),
+    ensures ({
+        let d = v[first].callers.len();
+        let base = v[first].active.vm.frame.base as nat;
+        &&& base <= v[last].active.vm.frame.base
+        &&& crate::control::frame_prefix(v[first].active.vm.stack, v[last].active.vm.stack, base)
+        &&& forall |j: int| d <= j < v[last].callers.len() ==> base <= (#[trigger] v[last].callers[j]).vm.frame.base
+        &&& v[first].heaps.len() <= v[last].heaps.len()
+        &&& (v[last].heaps == v[first].heaps <==>
+            forall |j: int| first <= j < last ==> !crate::procedure::buffer_kind((#[trigger] v[j]).active.kind(fs)))
+    }),
+    decreases last - first,
+{
+    let d = v[first].callers.len();
+    let base = v[first].active.vm.frame.base as nat;
+    vm_project(fs, bytes, v, last as nat);
+    if first < last {
+        let i = last - 1;
+        ordinary_slot_child_context(fs, bytes, v, first, i);
+        vm_project(fs, bytes, v, i as nat);
+        let a = v[i];
+        let b = v[last];
+        let k = a.active.kind(fs);
+        assert(a.vm_step(fs, bytes, b));
+        match k {
+            Kind::Call(_) => {
+                assert(b.callers == a.callers.push(a.active));
+                assert(a.active.vm.frame.base <= b.active.vm.frame.base);
+            },
+            Kind::Return | Kind::Finish => {
+                assert(b.callers == a.callers.drop_last());
+                assert(d <= a.callers.len() - 1);
+                assert(b.active.vm.frame.base == a.callers.last().vm.frame.base);
+                vm_trace(fs, v, i as nat).nested_progress(fs, bytes, i as nat);
+                assert(a.active.linked(fs, a.callers, v[0].active));
+            },
+            Kind::Local(_) | Kind::Op(_) | Kind::Text { .. } => {
+                assert(k != Kind::Op(23));
+                a.launch_vm_data(fs, bytes, b);
+                assert(b.callers == a.callers && b.active.vm.frame.base == a.active.vm.frame.base);
+                assert(!crate::procedure::buffer_kind(k) ==> a.heaps == b.heaps);
+            },
+            _ => {
+                assert(b.callers == a.callers && b.active.vm.frame.base == a.active.vm.frame.base);
+            },
+        }
+        assert forall |j: int| d <= j < b.callers.len() implies
+            base <= (#[trigger] b.callers[j]).vm.frame.base by {
+            if j < a.callers.len() {
+                assert(b.callers[j] == a.callers[j]);
+            } else {
+                assert(b.callers[j] == a.active);
+            }
+        }
+        ordinary_slot_stack_edge(fs, bytes, a, b, base);
+    }
+}
+
 /// Recover the short slot call and its mask store from an ordinary
 /// execution. The return index is selected by saved frame depth.
 #[verifier::spinoff_prover]
@@ -3329,6 +3446,10 @@ pub(super) proof fn ordinary_short_slot_return(fs: Seq<Function>, bytes: Seq<u8>
         &&& exit.active.id == slots && exit.callers == c.callers.push(c.active)
         &&& exit.active.vm.frame.base == entered.active.vm.frame.base
         &&& exit.active.vm.frame.depth == entered.active.vm.frame.depth
+        &&& exit.active.vm.stack == entered.active.vm.stack.push(exit.active.vm.stack.last())
+        &&& (forall |j: int| call + 1 <= j < back - 1 ==>
+            !crate::procedure::buffer_kind((#[trigger] v[j]).active.kind(fs)))
+            ==> exit.heaps == entered.heaps
         &&& exit.resume(fs, resumed) && exit.heaps == resumed.heaps
         &&& exit.active.vm.fuel <= entered.active.vm.fuel
         &&& resumed.active.id == trial && resumed.active.vm.frame.pc == 147 && resumed.callers == a.callers
@@ -3336,6 +3457,7 @@ pub(super) proof fn ordinary_short_slot_return(fs: Seq<Function>, bytes: Seq<u8>
         &&& resumed.active.vm.fuel == exit.active.vm.fuel
         &&& string_local(fs, trial, resumed, saved) && saved.active.vm.frame.pc == 148
         &&& saved.active.slots == l.update(8, exit.active.vm.stack.last())
+        &&& saved.active.vm.stack == a.active.vm.stack
         &&& saved.active.vm.fuel + 1 == exit.active.vm.fuel
         &&& path.seg[back - 1] == path.seg[back] && path.seg[back] == path.seg[back + 1]
     }),
@@ -3380,6 +3502,16 @@ pub(super) proof fn ordinary_short_slot_return(fs: Seq<Function>, bytes: Seq<u8>
         vm_project(fs, bytes, v, (i + 1) as nat);
         assert(exit.callers == entered.callers);
     }
+    assert forall |j: int| i + 1 <= j <= back - 1 implies
+        entered.callers.len() <= (#[trigger] v[j]).callers.len() by {
+        assert(entered.callers.len() == c.callers.len() + 1);
+    }
+    ordinary_slot_child_context(fs, bytes, v, i + 1, back - 1);
+    assert(step_result::<()>(fs, slots as int, exit.active.vm, exit.active.vm, Ok(ReplayProgress::Returned)));
+    assert(exit.active.vm.stack.len() == exit.active.vm.frame.base + 1);
+    assert(entered.active.vm.frame.base == entered.active.vm.stack.len());
+    assert(exit.active.vm.stack.take(exit.active.vm.frame.base as int) == entered.active.vm.stack);
+    assert(exit.active.vm.stack =~= entered.active.vm.stack.push(exit.active.vm.stack.last()));
     RowTrace::ordinary_parse_fuel(fs, bytes, v, i + 1, back - 1);
     assert(resumed.active.vm.stack == exit.active.vm.stack && resumed.active.vm.fuel == exit.active.vm.fuel);
     RowTrace::parse_recover_line_local(fs, bytes, v, back, limit);
