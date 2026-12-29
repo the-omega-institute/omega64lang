@@ -657,7 +657,7 @@ proof fn h_projection_linked(h: &H, q: RowPoint)
 
 // Row points carry the new stack and fuel. The other H fields come from
 // the incoming projection, including the buffers the replay does not record.
-spec fn stack_fuel_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
+pub(super) open spec fn stack_fuel_projection(p: HStateProjection, next: RowPoint) -> HStateProjection {
     HStateProjection { stack: values(next.active.vm.stack), fuel: next.active.vm.fuel as u64, ..p }
 }
 
